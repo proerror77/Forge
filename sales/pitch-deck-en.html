@@ -1,0 +1,937 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Operation Front</title>
+<meta name="description" content="Operation Front — AI-Native Software Delivery System by ManDoNothing. Helping software companies build governed, scalable AI delivery systems.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet">
+<style>@font-face { font-display: swap; }</style>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+:root {
+  --navy: #0A2540;
+  --navy-mid: #0D2D4A;
+  --navy-light: #1E3A5A;
+  --navy-muted: #2A4A6A;
+  --gold: #F5A623;
+  --gold-dim: #C4841A;
+  --text: #E8EEF4;
+  --text-muted: #93ABC2;
+  --text-dim: #6E8FB2;
+  --rule: #1E3A5A;
+}
+body {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(245, 166, 35, 0.08), transparent 28%),
+    radial-gradient(circle at 18% 78%, rgba(255, 255, 255, 0.05), transparent 24%),
+    linear-gradient(180deg, #102c4a 0%, #0A2540 58%, #081d32 100%);
+  color: var(--text);
+  font-family: 'Noto Sans SC', 'IBM Plex Sans', sans-serif;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+}
+.deck { width:100%; height:100vh; position:relative; }
+.deck::before {
+  content: "";
+  position: absolute;
+  inset: 24px;
+  border: 1px solid rgba(255,255,255,0.03);
+  pointer-events: none;
+}
+
+/* ── Slide base ── */
+.slide {
+  position: absolute; inset: 0;
+  display: grid;
+  grid-template-columns: 38% 62%;
+  opacity: 0; pointer-events: none;
+  transition: opacity 0.5s ease;
+}
+.slide.active { opacity:1; pointer-events:all; }
+
+/* ── Left column ── */
+.col-left {
+  border-right: 1px solid var(--rule);
+  padding: 64px 48px 64px 72px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.col-left .eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 500;
+}
+.col-left .rule-gold {
+  width: 28px; height: 2px;
+  background: var(--gold);
+  margin: 20px 0;
+}
+.col-left h1 {
+  font-size: 70px;
+  font-weight: 600;
+  line-height: 1.04;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.col-left h2 {
+  font-size: 56px;
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.col-left .sub {
+  font-size: 18px;
+  color: var(--text-muted);
+  line-height: 1.65;
+  margin-top: 16px;
+  max-width: 340px;
+}
+.col-left .meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.08em;
+}
+
+/* ── Right column ── */
+.col-right {
+  padding: 64px 72px 64px 56px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+/* ── List items ── */
+.item-list { display:flex; flex-direction:column; gap:0; }
+.item {
+  display: flex;
+  gap: 20px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--rule);
+  align-items: flex-start;
+}
+.item:first-child { border-top: 1px solid var(--rule); }
+.item .num {
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.1em;
+  min-width: 32px;
+  padding-top: 2px;
+  font-weight: 600;
+}
+.item.highlight .num { color: var(--gold); }
+.item .item-bar {
+  width: 2px;
+  min-height: 100%;
+  background: var(--rule);
+  flex-shrink: 0;
+  align-self: stretch;
+}
+.item.highlight .item-bar { background: var(--gold); }
+.item .item-body {}
+.item .item-title {
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+.item .item-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* ── Stage blocks ── */
+.stage-list { display:flex; flex-direction:column; gap:0; }
+.stage {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+  display: grid;
+  grid-template-columns: 120px 1fr auto;
+  gap: 16px;
+  align-items: start;
+}
+.stage:first-child { border-top: 1px solid var(--rule); }
+.stage .stage-label {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  padding-top: 2px;
+  font-weight: 600;
+}
+.stage.hl .stage-label { color: var(--gold); }
+.stage .stage-name {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+.stage .stage-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+.stage .stage-dur {
+  font-size: 13px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  padding-top: 2px;
+  font-weight: 500;
+}
+.stage.hl .stage-dur { color: var(--gold); }
+
+/* ── Compare table ── */
+.compare { width:100%; border-collapse:collapse; }
+.compare th {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 400;
+  padding: 0 0 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--rule);
+}
+.compare th.hl { color: var(--gold); }
+.compare td {
+  font-size: 17px;
+  color: var(--text-muted);
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: top;
+  line-height: 1.5;
+}
+.compare td.hl { color: var(--text); }
+.compare td:first-child { color: var(--text-dim); font-size: 12px; padding-right: 20px; white-space: nowrap; }
+
+/* ── Systems grid ── */
+.sys-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 1px;
+  background: var(--rule);
+}
+.sys-cell {
+  background: var(--navy);
+  padding: 20px 18px;
+}
+.sys-cell .sys-n {
+  font-size: 10px;
+  color: var(--gold);
+  letter-spacing: 0.18em;
+  margin-bottom: 8px;
+}
+.sys-cell .sys-name {
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 8px;
+  line-height: 1.3;
+}
+.sys-cell .sys-desc {
+  font-size: 14px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* ── Stats row ── */
+.stats { display:flex; gap:0; margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--rule); }
+.stat { flex:1; padding-right: 24px; border-right: 1px solid var(--rule); margin-right: 24px; }
+.stat:last-child { border-right:none; margin-right:0; padding-right:0; }
+.stat .stat-n { font-size: 40px; font-weight: 600; color: var(--gold); line-height: 1; }
+.stat .stat-l { font-size: 11px; color: var(--text-dim); letter-spacing: 0.12em; margin-top: 7px; }
+
+/* ── CTA ── */
+.cta-block { margin-top: 40px; }
+.cta-block .cta-line { font-size: 12px; color: var(--text-muted); line-height: 2.2; }
+.cta-block .cta-line span { color: var(--text); }
+
+.cover-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.cover-note {
+  padding: 18px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(7, 24, 41, 0.34);
+  backdrop-filter: blur(6px);
+}
+.cover-note .cover-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 10px;
+}
+.cover-note .cover-title {
+  font-size: 36px;
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.cover-points {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  background: var(--rule);
+}
+.cover-point {
+  background: rgba(7, 24, 41, 0.34);
+  padding: 16px 18px;
+}
+.cover-point .cover-point-label {
+  font-size: 10px;
+  color: var(--text-dim);
+  letter-spacing: 0.16em;
+  margin-bottom: 8px;
+}
+.cover-point .cover-point-text {
+  font-size: 16px;
+  line-height: 1.7;
+  color: var(--text-muted);
+}
+
+.focus-strip {
+  margin-top: 20px;
+  border: 1px solid rgba(245, 166, 35, 0.28);
+  background: linear-gradient(90deg, rgba(245, 166, 35, 0.16), rgba(245, 166, 35, 0.03));
+  padding: 16px 18px;
+}
+.focus-strip .focus-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 8px;
+}
+.focus-strip .focus-text {
+  font-size: 18px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.stage-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  width: 100%;
+}
+.stage-card {
+  display: grid;
+  grid-template-columns: 116px 1fr 130px;
+  gap: 22px;
+  align-items: start;
+  padding: 22px 22px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(10, 28, 46, 0.42);
+}
+.stage-card.active {
+  border-color: rgba(245, 166, 35, 0.38);
+  background: linear-gradient(90deg, rgba(245,166,35,0.08), rgba(10,28,46,0.42));
+}
+.stage-card-label {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 600;
+  padding-top: 6px;
+}
+.stage-card.active .stage-card-label {
+  color: var(--gold);
+}
+.stage-card-title {
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+.stage-card-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.65;
+}
+.stage-card-duration {
+  text-align: right;
+  font-size: 14px;
+  color: var(--text-dim);
+  font-weight: 500;
+  padding-top: 6px;
+}
+.timeline-notes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 18px;
+}
+.timeline-note {
+  padding: 18px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(8, 24, 39, 0.32);
+}
+.timeline-note-kicker {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 8px;
+}
+.timeline-note-text {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+.price-topline {
+  padding: 0 0 18px;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 8px;
+}
+.price-topline-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 10px;
+}
+.price-topline-title {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.26;
+  color: var(--text);
+  letter-spacing: -0.03em;
+}
+.price-footer-note {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+}
+.price-footer-copy {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+/* ── Cover special ── */
+#s1 .col-right {
+  justify-content: flex-end;
+  padding-bottom: 72px;
+}
+
+/* ── Fixed chrome ── */
+.brand {
+  position: fixed; top: 32px; left: 72px;
+  display: flex; align-items: center; gap: 10px;
+  font-size: 9px; letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--text-dim); z-index: 100;
+}
+.brand img {
+  width: 26px; height: 20px; object-fit: contain; opacity: .86;
+  filter: invert(1);
+}
+.brand span { white-space: nowrap; }
+.counter {
+  position: fixed; top: 32px; right: 72px;
+  font-size: 9px; letter-spacing: 0.12em;
+  color: var(--text-dim); z-index: 100;
+}
+.nav {
+  position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 8px; z-index: 100;
+}
+.dot { width:4px; height:4px; border-radius:50%; background:var(--navy-muted); cursor:pointer; transition:all .3s; }
+.dot.active { background:var(--gold); width:18px; border-radius:2px; }
+.arrows {
+  position: fixed; bottom: 28px; right: 72px;
+  display: flex; gap: 10px; z-index: 100;
+}
+.arrow {
+  width: 36px; height: 36px;
+  border: 1px solid var(--rule);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; color: var(--text-dim); font-size: 13px;
+  transition: all .3s;
+}
+.arrow:hover { border-color: var(--gold); color: var(--gold); }
+</style>
+</head>
+<body>
+<div class="brand"><img src="../brand/assets/logo-primary.svg" alt="ManDoNothing logo"><span>ManDoNothing · Operation Front</span></div>
+<div class="counter" id="counter">01 / 08</div>
+<div class="deck">
+
+<!-- S1: Cover -->
+<div class="slide active" id="s1">
+  <div class="col-left">
+    <div class="eyebrow">Enterprise Advisory</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h1>Operation<br>Front</h1>
+      <p class="sub" style="font-size:13px;color:#8899AA;margin-top:12px;line-height:1.6;">AI-Native Software Delivery System</p>
+      <p class="sub" style="margin-top:12px;">Helping software companies embed AI deeply into workflows — building a governed, scalable, and repeatable delivery operating system</p>
+    </div>
+    <div class="meta">Confidential · 2026</div>
+  </div>
+  <div class="col-right">
+    <div class="cover-stack">
+      <div class="cover-note">
+        <div class="cover-kicker">Core Thesis</div>
+        <div class="cover-title">This is not AI training.<br>It is a delivery operating system that lets your team ship reliably with AI.</div>
+      </div>
+      <div class="cover-points">
+        <div class="cover-point">
+          <div class="cover-point-label">Entry Point</div>
+          <div class="cover-point-text">Start with a 2–4 week assessment, then decide whether to commit long-term.</div>
+        </div>
+        <div class="cover-point">
+          <div class="cover-point-label">First 90 Days</div>
+          <div class="cover-point-text">Deploy 1–2 critical systems, run a real pilot end-to-end, establish Governance v1.</div>
+        </div>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-n">11%</div>
+        <div class="stat-l">OF AI PILOTS REACH PRODUCTION</div>
+      </div>
+      <div class="stat">
+        <div class="stat-n">70%</div>
+        <div class="stat-l">SUCCESS DEPENDS ON PEOPLE & PROCESS</div>
+      </div>
+      <div class="stat">
+        <div class="stat-n">6</div>
+        <div class="stat-l">CORE DELIVERY SYSTEMS</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S2: Problem -->
+<div class="slide" id="s2">
+  <div class="col-left">
+    <div class="eyebrow">The Problem</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>Your team<br>started using AI.<br>But—</h2>
+    </div>
+    <div class="meta">02 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">No unified standards</div>
+          <div class="item-desc">Engineers use different tools independently — no one knows where the boundaries are</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">No quality assurance</div>
+          <div class="item-desc">AI writes fast, but review can't keep up — when things break, no one owns it</div>
+        </div>
+      </div>
+      <div class="item highlight">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Pilots don't institutionalize</div>
+          <div class="item-desc">One scenario works, but after the pilot ends the team reverts to old habits</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Leadership can't measure</div>
+          <div class="item-desc">Want to drive AI transformation but don't know where to start or how to measure impact</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S3: Six Systems -->
+<div class="slide" id="s3">
+  <div class="col-left">
+    <div class="eyebrow">Our Approach</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>Six systems<br>that make AI<br>work reliably</h2>
+      <p class="sub">Not tool recommendations. Not training courses. A complete operating system for reliable AI-assisted delivery.</p>
+    </div>
+    <div class="meta">03 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="sys-grid">
+      <div class="sys-cell">
+        <div class="sys-n">SYS 01</div>
+        <div class="sys-name">Harness<br>Constraint System</div>
+        <div class="sys-desc">Rules encoded in the repo — AI follows them automatically</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 02</div>
+        <div class="sys-name">Context<br>Knowledge System</div>
+        <div class="sys-desc">AI understands your architecture — no more guessing</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 03</div>
+        <div class="sys-name">Review Pipeline<br>Quality Gate</div>
+        <div class="sys-desc">Three-pass AI review — humans focus on strategic risk</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 04</div>
+        <div class="sys-name">CI/CD Harness<br>Delivery Pipeline</div>
+        <div class="sys-desc">Six-stage enforced pipeline — predictable outcomes</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 05</div>
+        <div class="sys-name">Observability<br>Detection System</div>
+        <div class="sys-desc">AI auto-diagnoses — engineers just verify the fix</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 06</div>
+        <div class="sys-name">Feature Flag<br>Release Control</div>
+        <div class="sys-desc">Every feature ships with an instant kill switch</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S4: Process -->
+<div class="slide" id="s4">
+  <div class="col-left">
+    <div class="eyebrow">The Process</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>Use-case first,<br>systemized next,<br>managed later</h2>
+      <p class="sub">Six systems is the full target architecture. Phase 1 focuses on proving the first real delivery loop.</p>
+      <div class="focus-strip">
+        <div class="focus-kicker">Core Thesis</div>
+        <div class="focus-text">Month 1 deploys into the real repo, issues, CI/CD, and review flow, then the work shifts toward an Agent OS pilot.</div>
+      </div>
+    </div>
+    <div class="meta">04 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="stage-list">
+      <div class="stage hl">
+        <div class="stage-label">Phase 1</div>
+        <div>
+          <div class="stage-name">Training + SDD/TDD Pilot</div>
+          <div class="stage-desc">Month 1 use-case deployment · Pilot scoping · SDD/TDD workflow · Review Pipeline v1 · Governance v1</div>
+        </div>
+        <div class="stage-dur">Months 1–3</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Phase 2</div>
+        <div>
+          <div class="stage-name">AI-Assisted Delivery System + Agent System Design</div>
+          <div class="stage-desc">Delivery-system reviews · Governance v2 · Agent System Design · Adoption Scorecard · Improvement Backlog</div>
+        </div>
+        <div class="stage-dur">Months 4–6</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Phase 3</div>
+        <div>
+          <div class="stage-name">Agent OS Pilot Implementation</div>
+          <div class="stage-desc">Agent OS workspace · connectors · workflows · approval gates · audit model · readiness package</div>
+        </div>
+        <div class="stage-dur">Months 6–9</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Optional</div>
+        <div>
+          <div class="stage-name">Managed Agent OS Retainer</div>
+          <div class="stage-desc">Agent OS Health Review · governance updates · minor workflow adjustments · quarterly roadmap review</div>
+        </div>
+        <div class="stage-dur">Months 10–15</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S5: Why Us (now 05/08) -->
+<div class="slide" id="s5">
+  <div class="col-left">
+    <div class="eyebrow">Why Us</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>This is not<br>AI training</h2>
+      <p class="sub">Our deliverables include deployable configurations, workflows, and governance boundaries, not just advisory documents.</p>
+    </div>
+    <div class="meta">05 / 08</div>
+  </div>
+  <div class="col-right">
+    <table class="compare">
+      <thead>
+        <tr>
+          <th></th>
+          <th>AI Training / Coaches</th>
+          <th class="hl">Us</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>Delivery</td><td>Tool usage guidance</td><td class="hl">Deliver an operating system</td></tr>
+        <tr><td>Duration</td><td>Short-term engagement</td><td class="hl">Phased system deployment</td></tr>
+        <tr><td>Governance</td><td>Not covered</td><td class="hl">Governance-first, built from day one</td></tr>
+        <tr><td>Measurement</td><td>Not covered</td><td class="hl">Monthly metrics tracking</td></tr>
+        <tr><td>Continuity</td><td>Ends with the project</td><td class="hl">Continuous iteration, evolving with AI</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- S6: First 90 Days Deliverables -->
+<div class="slide" id="s6">
+  <div class="col-left">
+    <div class="eyebrow">Deliverables</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>What you get<br>in the first<br>90 days</h2>
+      <p class="sub">Not 'AI support in principle' — your team will have run a real delivery cycle on the new workflow.</p>
+    </div>
+    <div class="meta">06 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item highlight">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Diagnostic Report & Pilot Scope</div>
+          <div class="item-desc">Current-state diagnostic, AI Readiness, pilot scope, and success criteria — actionable for leadership</div>
+        </div>
+      </div>
+      <div class="item highlight">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Working Workflow in Pilot Repo</div>
+          <div class="item-desc">1–2 critical systems deployed, one real AI-assisted delivery loop completed end-to-end</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Governance Framework v1</div>
+          <div class="item-desc">Usage boundaries, permission model, review gates, audit trails — governance built from day one, not bolted on after</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">SOPs, Templates & Training</div>
+          <div class="item-desc">AI Coding SOP v1, prompt/spec templates, training recordings — team can maintain and replicate independently</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">05</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">First Quantified Results</div>
+          <div class="item-desc">Reviewable pilot results report and capability transfer report — data-driven decisions</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S7: Pricing -->
+<div class="slide" id="s7">
+  <div class="col-left">
+    <div class="eyebrow">Investment</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>Transparent pricing,<br>outcome-based,<br>not an hour pack</h2>
+      <p class="sub">The 9-month program builds the AI-native engineering operating system; the retainer is an optional managed operations phase.</p>
+    </div>
+    <div class="meta">07 / 08</div>
+  </div>
+  <div class="col-right">
+    <div style="display:flex;flex-direction:column;gap:0;">
+      <div class="price-topline">
+        <div class="price-topline-kicker">15-Month Roadmap</div>
+        <div class="price-topline-title">9-month initial program + optional 6-month Managed Agent OS Retainer.</div>
+      </div>
+
+      <!-- Header -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:0 0 10px;border-bottom:1px solid var(--rule);">
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;">Stage · Deliverables</div>
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;">Duration</div>
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;text-align:right;">Fee</div>
+      </div>
+
+      <!-- Initial Program -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--gold);letter-spacing:0.15em;margin-bottom:5px;">INITIAL PROGRAM</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">SDD/TDD + Agent OS Adoption</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Phases 1–3 · Use-case deployment · Pilot · Agent OS Pilot</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">9 months</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--gold);">$135,000</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">$15,000 / month</div>
+        </div>
+      </div>
+
+      <!-- Retainer -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">OPTIONAL PHASE 4</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Managed Agent OS Retainer</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Ongoing governance · Agent behavior review · light maintenance · roadmap review</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">6 months</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$60,000</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">$10,000 / month</div>
+        </div>
+      </div>
+
+      <!-- Assessment -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">SEPARATE SOW</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Microservice Assessment</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Service inventory · dependency map · risk classification · roadmap</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">2–4 weeks</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$10K–20K</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">separate</div>
+        </div>
+      </div>
+
+      <!-- Implementation -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">SEPARATE SOW</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Refactoring Implementation</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Microservice consolidation · database migration · architecture-level refactoring · cutover planning</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">By project</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$20K–250K+</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">by scope</div>
+        </div>
+      </div>
+
+      <!-- Total + note -->
+      <div class="price-footer-note">
+        <div class="price-footer-copy">The investment logic: do not sell hours; deploy into a real use case, systemize it, operationalize an Agent OS pilot, and price large refactors separately.</div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- S8: Next Steps -->
+<div class="slide" id="s8">
+  <div class="col-left">
+    <div class="eyebrow">Next Steps</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>Start with<br>SOW #001<br>and a real pilot</h2>
+      <p class="sub">Month 1 deploys into the real workflow to prove a governed SDD/TDD pilot.</p>
+    </div>
+    <div class="meta">08 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item highlight">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Sign MSA + SOW</div>
+          <div class="item-desc">Confirm scope, fees, and timeline</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Launch Month 1 use-case deployment</div>
+          <div class="item-desc">Work inside the real repo, issues, CI/CD, testing, and review flow</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Scope the pilot and set up workflow</div>
+          <div class="item-desc">Create the SDD/TDD Workflow Pack, Review Pipeline v1, and Governance v1</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Enter the 9-month program cadence</div>
+          <div class="item-desc">Months 2–9 systemize and operationalize; retainer requires written confirmation</div>
+        </div>
+      </div>
+    </div>
+    <div class="cta-block" style="padding:24px 28px;border:1px solid rgba(245,166,35,0.28);background:linear-gradient(90deg,rgba(245,166,35,0.1),rgba(245,166,35,0.02));">
+      <div style="font-size:10px;letter-spacing:0.16em;text-transform:uppercase;color:var(--gold);margin-bottom:12px;">Contact</div>
+      <div style="font-size:24px;font-weight:600;color:var(--text);margin-bottom:8px;">Sonic Shih</div>
+      <div style="font-size:15px;color:var(--text-muted);line-height:2;">Proerror@gmail.com<br>Independent Advisor</div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /deck -->
+
+<div class="nav" id="nav">
+  <div class="dot active" onclick="goTo(0)"></div>
+  <div class="dot" onclick="goTo(1)"></div>
+  <div class="dot" onclick="goTo(2)"></div>
+  <div class="dot" onclick="goTo(3)"></div>
+  <div class="dot" onclick="goTo(4)"></div>
+  <div class="dot" onclick="goTo(5)"></div>
+  <div class="dot" onclick="goTo(6)"></div>
+  <div class="dot" onclick="goTo(7)"></div>
+</div>
+<div class="arrows">
+  <div class="arrow" onclick="prev()">←</div>
+  <div class="arrow" onclick="next()">→</div>
+</div>
+
+<script>
+let cur = 0;
+const total = 8;
+function goTo(n) {
+  document.querySelectorAll('.slide')[cur].classList.remove('active');
+  document.querySelectorAll('.dot')[cur].classList.remove('active');
+  cur = n;
+  document.querySelectorAll('.slide')[cur].classList.add('active');
+  document.querySelectorAll('.dot')[cur].classList.add('active');
+  document.getElementById('counter').textContent =
+    String(cur+1).padStart(2,'0') + ' / ' + String(total).padStart(2,'0');
+}
+function next() { if (cur < total-1) goTo(cur+1); }
+function prev() { if (cur > 0) goTo(cur-1); }
+document.addEventListener('keydown', e => {
+  if (e.key==='ArrowRight'||e.key===' ') { e.preventDefault(); next(); }
+  if (e.key==='ArrowLeft') prev();
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Payment Instruction - Abundant Wins Limited</title>
+  <style>
+    :root {
+      --ink: #111827;
+      --muted: #5f6776;
+      --line: #d7dbe2;
+      --paper: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      background: #f2f2f2;
+      color: var(--ink);
+      font-family: "Helvetica Neue", "Arial", "PingFang TC", "Noto Sans CJK TC", "Microsoft JhengHei", sans-serif;
+    }
+
+    body { padding: 28px; }
+
+    .page {
+      width: 794px;
+      min-height: 1123px;
+      margin: 0 auto;
+      background: var(--paper);
+      padding: 80px 92px 54px;
+      position: relative;
+      box-shadow: 0 10px 34px rgba(17, 24, 39, .08);
+    }
+
+    .masthead {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: start;
+    }
+
+    .logo {
+      width: 64px;
+      height: auto;
+      display: block;
+    }
+
+    .right-brand {
+      text-align: right;
+      padding-top: 4px;
+    }
+
+    .right-brand .service {
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    .right-brand .doc-type {
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      letter-spacing: .02em;
+    }
+
+    .title-block {
+      margin-top: 130px;
+      text-align: center;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 45px;
+      line-height: 1.08;
+      font-weight: 800;
+      letter-spacing: 0;
+    }
+
+    h1 span {
+      display: block;
+      margin-top: 12px;
+      font-size: 39px;
+      font-weight: 800;
+    }
+
+    .rule {
+      height: 8px;
+      width: 100%;
+      background: var(--ink);
+      margin: 28px auto 20px;
+    }
+
+    .subtitle {
+      margin: 0 auto;
+      max-width: 560px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.65;
+      text-align: center;
+    }
+
+    .details {
+      margin-top: 30px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 190px 1fr;
+      min-height: 41px;
+      border-top: 1px solid var(--line);
+      align-items: center;
+    }
+
+    .row:first-child { border-top: 0; }
+
+    .label {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.32;
+      letter-spacing: .03em;
+      padding: 8px 22px 8px 0;
+    }
+
+    .label strong {
+      display: block;
+      color: var(--ink);
+      font-size: 13px;
+      letter-spacing: 0;
+      margin-bottom: 2px;
+    }
+
+    .value {
+      padding: 8px 0;
+      font-size: 16px;
+      line-height: 1.38;
+      font-weight: 700;
+    }
+
+    .value .sub {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 400;
+      margin-top: 2px;
+    }
+
+    .mono {
+      font-family: "SF Mono", "IBM Plex Mono", "Menlo", monospace;
+      letter-spacing: .02em;
+    }
+
+    .notes {
+      margin-top: 18px;
+      color: var(--muted);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+
+    .notes p {
+      margin: 0 0 8px;
+    }
+
+    .footer-rule {
+      position: absolute;
+      left: 72px;
+      right: 72px;
+      bottom: 38px;
+      height: 1px;
+      background: var(--line);
+    }
+
+    @page {
+      size: A4;
+      margin: 0;
+    }
+
+    @media print {
+      html, body {
+        width: 210mm;
+        height: 297mm;
+        padding: 0;
+        background: white;
+      }
+
+      .page {
+        width: 210mm;
+        height: 297mm;
+        margin: 0;
+        box-shadow: none;
+        overflow: hidden;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="masthead">
+      <img class="logo" src="../../brand/assets/logo-primary-1024.png" alt="ManDoNothing logo">
+      <div class="right-brand">
+        <div class="service">Operation Forge</div>
+        <div class="doc-type">Payment Instruction</div>
+      </div>
+    </header>
+
+    <section class="title-block">
+      <h1>Payment Instruction<span>匯款指示</span></h1>
+      <div class="rule"></div>
+      <p class="subtitle">
+        Please use the following bank details for remittance to the beneficiary account.<br>
+        請使用以下銀行資料匯款至受款人帳戶。
+      </p>
+    </section>
+
+    <section class="details" aria-label="Bank details">
+      <div class="row">
+        <div class="label"><strong>Beneficiary</strong>受款人</div>
+        <div class="value">ABUNDANT WINS LIMITED</div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Bank Name</strong>受款銀行</div>
+        <div class="value">Bank of Panhsin<span class="sub">板信商業銀行</span></div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>SWIFT / BIC</strong>國際匯款代碼</div>
+        <div class="value mono">BBBKTWTP<span class="sub">Use BBBKTWTPXXX if 11 characters are required.</span></div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Bank Code</strong>銀行代號</div>
+        <div class="value mono">118</div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Branch</strong>分行</div>
+        <div class="value">Minzu Branch<span class="sub">民族分行</span></div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Deposit Type</strong>存款別</div>
+        <div class="value">Foreign Currency Deposit<span class="sub">外匯</span></div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Account No.</strong>帳號</div>
+        <div class="value mono">0491-136-001181-7<span class="sub">If the bank form does not accept hyphens, enter 04911360011817.</span></div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Payment Reference</strong>付款備註</div>
+        <div class="value">Invoice No. / Contract No. / Project Name</div>
+      </div>
+    </section>
+
+    <section class="notes">
+      <p>Please ensure the beneficiary name, bank name, SWIFT/BIC, and account number match exactly.</p>
+      <p>請確保受款人名稱、銀行名稱、SWIFT 與帳號完全一致。銀行手續費由匯款方承擔，除非雙方書面另有約定。</p>
+    </section>
+
+    <div class="footer-rule"></div>
+  </main>
+</body>
+</html>

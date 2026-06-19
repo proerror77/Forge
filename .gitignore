@@ -1,9 +1,14 @@
 .DS_Store
 .gstack/
 .omx/
+.superpowers/
 .tmp-*.png
 .deck-*.png
 .slides-*.png
+**/.gstack/
+**/.DS_Store
+**/.thumbnails/
+**/capture/screenshots/
 node_modules/
 dist/
 build/

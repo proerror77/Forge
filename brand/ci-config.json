@@ -1,0 +1,56 @@
+{
+  "brand": {
+    "company": "ManDoNothing",
+    "service": "Operation Forge",
+    "workspace": "Forge",
+    "lockup": "ManDoNothing presents Operation Forge",
+    "slogan": "Human Thinks. Agents Execute.",
+    "slogan_zh": "人为而治，让系统自动运行。"
+  },
+  "assets": {
+    "logo_primary": "brand/assets/logo-primary.svg",
+    "logo_inverted": "brand/assets/logo-inverted.svg",
+    "logo_icon": "brand/assets/logo-icon.svg",
+    "logo_primary_png": "brand/assets/logo-primary-1024.png"
+  },
+  "colors": {
+    "ink": "#0D1117",
+    "graphite": "#161A20",
+    "paper": "#F7F4EF",
+    "white": "#FFFFFF",
+    "line": "#D9D7D2",
+    "muted": "#6B7280",
+    "blue": "#2F6FED",
+    "signal_green": "#16A34A",
+    "warning_amber": "#D97706",
+    "danger_red": "#DC2626"
+  },
+  "typography": {
+    "latin": "Inter",
+    "cjk": "Noto Sans SC",
+    "mono": "IBM Plex Mono"
+  },
+  "usage": {
+    "sales_deck": {
+      "background": "graphite",
+      "logo": "logo_inverted",
+      "accent": "blue"
+    },
+    "proposal_pdf": {
+      "background": "paper",
+      "logo": "logo_primary",
+      "accent": "ink"
+    },
+    "contract_body": {
+      "background": "white",
+      "logo": "logo_primary",
+      "accent": "ink",
+      "visual_weight": "minimal"
+    },
+    "quotation": {
+      "background": "paper",
+      "logo": "logo_primary",
+      "accent": "blue"
+    }
+  }
+}

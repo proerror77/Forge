@@ -1,0 +1,511 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operation Forge Pilot Package Quotation</title>
+  <style>
+    :root {
+      --ink: #111827;
+      --muted: #5f6776;
+      --line: #d7dbe2;
+      --paper: #ffffff;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      background: #f2f2f2;
+      color: var(--ink);
+      font-family: "Helvetica Neue", "Arial", "PingFang TC", "Noto Sans CJK TC", "Microsoft JhengHei", sans-serif;
+    }
+
+    body { padding: 28px; }
+
+    .page {
+      width: 794px;
+      min-height: 1123px;
+      margin: 0 auto 28px;
+      background: var(--paper);
+      padding: 78px 92px 58px;
+      position: relative;
+      box-shadow: 0 10px 34px rgba(17, 24, 39, .08);
+      page-break-after: always;
+    }
+
+    .page:last-child { page-break-after: auto; }
+
+    .masthead {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      align-items: start;
+    }
+
+    .logo {
+      width: 64px;
+      height: auto;
+      display: block;
+    }
+
+    .right-brand {
+      text-align: right;
+      padding-top: 4px;
+    }
+
+    .right-brand .service {
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    .right-brand .doc-type {
+      margin-top: 8px;
+      color: var(--muted);
+      font-size: 13px;
+      letter-spacing: .02em;
+    }
+
+    .title-block {
+      margin-top: 178px;
+      text-align: center;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 45px;
+      line-height: 1.08;
+      font-weight: 800;
+      letter-spacing: 0;
+    }
+
+    h1 span {
+      display: block;
+      margin-top: 12px;
+      font-size: 38px;
+      font-weight: 800;
+    }
+
+    .rule {
+      height: 8px;
+      width: 100%;
+      background: var(--ink);
+      margin: 36px auto 28px;
+    }
+
+    .subtitle {
+      margin: 0 auto;
+      max-width: 560px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.7;
+      text-align: center;
+    }
+
+    .meta {
+      margin-top: 76px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 188px 1fr;
+      min-height: 44px;
+      border-top: 1px solid var(--line);
+      align-items: center;
+    }
+
+    .row:first-child { border-top: 0; }
+
+    .label {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.32;
+      padding: 10px 22px 10px 0;
+    }
+
+    .label strong {
+      display: block;
+      color: var(--ink);
+      font-size: 13px;
+      margin-bottom: 2px;
+    }
+
+    .value {
+      padding: 10px 0;
+      font-size: 15px;
+      line-height: 1.45;
+      font-weight: 700;
+    }
+
+    .footer-rule {
+      position: absolute;
+      left: 72px;
+      right: 72px;
+      bottom: 38px;
+      height: 1px;
+      background: var(--line);
+    }
+
+    .section-title {
+      margin: 0 0 24px;
+      font-size: 25px;
+      line-height: 1.2;
+      font-weight: 800;
+    }
+
+    .section-kicker {
+      margin: 0 0 8px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+    }
+
+    .pricing {
+      border-top: 2px solid var(--ink);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .package {
+      display: grid;
+      grid-template-columns: 108px 1.15fr 1fr;
+      gap: 18px;
+      padding: 18px 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .package:first-child { border-top: 0; }
+
+    .code {
+      font-size: 17px;
+      font-weight: 850;
+      letter-spacing: .05em;
+    }
+
+    .name {
+      font-size: 18px;
+      font-weight: 800;
+      line-height: 1.25;
+    }
+
+    .price {
+      font-size: 20px;
+      font-weight: 850;
+      text-align: right;
+    }
+
+    .desc {
+      grid-column: 2 / 4;
+      color: var(--muted);
+      font-size: 12.5px;
+      line-height: 1.58;
+      margin-top: -8px;
+    }
+
+    .scope-table {
+      margin-top: 18px;
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11.5px;
+      line-height: 1.35;
+    }
+
+    .scope-table th,
+    .scope-table td {
+      border-top: 1px solid var(--line);
+      padding: 9px 7px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    .scope-table th {
+      color: var(--ink);
+      font-weight: 800;
+    }
+
+    .scope-table td {
+      color: var(--muted);
+    }
+
+    .scope-table td strong {
+      color: var(--ink);
+      font-weight: 800;
+    }
+
+    .zh {
+      display: block;
+      color: var(--muted);
+      font-size: .92em;
+      font-weight: 400;
+      margin-top: 3px;
+    }
+
+    .terms {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 24px;
+      margin-top: 24px;
+    }
+
+    .term-block {
+      border-top: 2px solid var(--ink);
+      padding-top: 14px;
+    }
+
+    .term-block h3 {
+      margin: 0 0 10px;
+      font-size: 16px;
+      line-height: 1.25;
+    }
+
+    .term-block ul {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+
+    .note {
+      margin-top: 26px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+
+    .scope-page {
+      padding-top: 92px;
+    }
+
+    @page {
+      size: A4;
+      margin: 0;
+    }
+
+    @media print {
+      html, body {
+        width: 210mm;
+        min-height: 297mm;
+        padding: 0;
+        background: white;
+      }
+
+      .page {
+        width: 210mm;
+        min-height: 297mm;
+        margin: 0;
+        box-shadow: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="masthead">
+      <img class="logo" src="../../brand/assets/logo-primary-1024.png" alt="ManDoNothing logo">
+      <div class="right-brand">
+        <div class="service">Operation Forge</div>
+        <div class="doc-type">Pilot Package Quotation</div>
+      </div>
+    </header>
+
+    <section class="title-block">
+      <h1>Pilot Package Quotation<span>試點導入報價單</span></h1>
+      <div class="rule"></div>
+      <p class="subtitle">
+        AI-native software delivery transformation pilot packages for controlled team, department, and pre-production adoption.<br>
+        面向軟體企業 AI-native 研發作業系統導入的四檔試點報價。
+      </p>
+    </section>
+
+    <section class="meta" aria-label="Quotation metadata">
+      <div class="row">
+        <div class="label"><strong>Provider</strong>服務提供方</div>
+        <div class="value">ManDoNothing / Operation Forge</div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Currency</strong>報價幣種</div>
+        <div class="value">USD, net to Provider</div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Quote Type</strong>報價類型</div>
+        <div class="value">Fixed-scope pilot package quotation; final scope subject to signed SOW.</div>
+      </div>
+      <div class="row">
+        <div class="label"><strong>Validity</strong>有效期</div>
+        <div class="value">30 days from issue date, unless otherwise agreed in writing.</div>
+      </div>
+    </section>
+
+    <div class="footer-rule"></div>
+  </main>
+
+  <section class="page">
+    <p class="section-kicker">Quotation</p>
+    <h2 class="section-title">Pilot Package Options</h2>
+
+    <section class="pricing" aria-label="Pilot package pricing">
+      <div class="package">
+        <div class="code">PILOT-1</div>
+        <div class="name">Team Pilot<br>單團隊試點</div>
+        <div class="price">USD 30,000</div>
+        <div class="desc">For one focused team and one controlled workflow. Best for proving SDD/TDD, review discipline, and AI-assisted delivery on a narrow business case.<span class="zh">適用於一個指定團隊與一條受控工作流，用於驗證 SDD/TDD、review 紀律與 AI 輔助交付是否可在真實業務場景中運作。</span></div>
+      </div>
+      <div class="package">
+        <div class="code">PILOT-2</div>
+        <div class="name">Department Pilot<br>部門級試點</div>
+        <div class="price">USD 75,000</div>
+        <div class="desc">For two to three workflows across a department. Adds multi-source context, approval flow, and a repeatable governance model.<span class="zh">適用於部門內二至三條工作流，加入多資料源 context、審批流程與可複製的治理模型。</span></div>
+      </div>
+      <div class="package">
+        <div class="code">PILOT-3</div>
+        <div class="name">Pre-Production Pilot<br>生產前試點</div>
+        <div class="price">USD 150,000</div>
+        <div class="desc">For production-adjacent use cases requiring audit, role-based access, evaluation criteria, and controlled integration with operating systems.<span class="zh">適用於接近生產環境的場景，包含審計、角色權限、評估標準，以及與營運系統的受控整合。</span></div>
+      </div>
+      <div class="package">
+        <div class="code">PILOT-4</div>
+        <div class="name">Enterprise Pilot<br>企業級試點</div>
+        <div class="price">From USD 250,000</div>
+        <div class="desc">For multi-department, multi-agent, and multi-system adoption. Requires assessment and separate SOW before commencement.<span class="zh">適用於多部門、多 Agent、多系統整合導入，需先完成評估並另行簽署 SOW。</span></div>
+      </div>
+    </section>
+
+    </section>
+
+    <section class="page scope-page">
+    <p class="section-kicker">Scope Matrix</p>
+    <h2 class="section-title">Pilot Scope Comparison<br><span class="zh">試點範圍比較</span></h2>
+
+    <table class="scope-table">
+      <thead>
+        <tr>
+          <th>Scope Variable<br><span class="zh">範圍變數</span></th>
+          <th>PILOT-1</th>
+          <th>PILOT-2</th>
+          <th>PILOT-3</th>
+          <th>PILOT-4</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Workflow</strong><br>工作流</td>
+          <td>1 workflow<br><span class="zh">1 條工作流</span></td>
+          <td>2-3 workflows<br><span class="zh">2-3 條工作流</span></td>
+          <td>3-5 workflows<br><span class="zh">3-5 條工作流</span></td>
+          <td>Custom<br><span class="zh">客製範圍</span></td>
+        </tr>
+        <tr>
+          <td><strong>Data Source</strong><br>資料源</td>
+          <td>1 source, read-only<br><span class="zh">1 個資料源，只讀</span></td>
+          <td>Multiple sources<br><span class="zh">多資料源</span></td>
+          <td>Production-adjacent sources<br><span class="zh">接近生產資料源</span></td>
+          <td>Multi-system<br><span class="zh">多系統資料</span></td>
+        </tr>
+        <tr>
+          <td><strong>Agent / Automation</strong><br>Agent 範圍</td>
+          <td>1 assisted workflow<br><span class="zh">1 條輔助工作流</span></td>
+          <td>2-3 assisted workflows<br><span class="zh">2-3 條輔助工作流</span></td>
+          <td>Controlled agent workflow<br><span class="zh">受控 Agent 工作流</span></td>
+          <td>Multi-agent system<br><span class="zh">多 Agent 系統</span></td>
+        </tr>
+        <tr>
+          <td><strong>Production Write-back</strong><br>寫回生產</td>
+          <td>No<br><span class="zh">不包含</span></td>
+          <td>Usually no<br><span class="zh">通常不包含</span></td>
+          <td>Controlled, if approved<br><span class="zh">經核准後受控寫回</span></td>
+          <td>Custom governance<br><span class="zh">客製治理機制</span></td>
+        </tr>
+        <tr>
+          <td><strong>Security / Audit</strong><br>安全與審計</td>
+          <td>Basic controls<br><span class="zh">基本控制</span></td>
+          <td>Approval flow<br><span class="zh">審批流程</span></td>
+          <td>RBAC + audit model<br><span class="zh">角色權限與審計模型</span></td>
+          <td>Enterprise governance<br><span class="zh">企業級治理</span></td>
+        </tr>
+        <tr>
+          <td><strong>On-site</strong><br>現場參與</td>
+          <td>Remote-first<br><span class="zh">遠端優先</span></td>
+          <td>Optional<br><span class="zh">可選</span></td>
+          <td>Optional<br><span class="zh">可選</span></td>
+          <td>By SOW<br><span class="zh">依 SOW 約定</span></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="footer-rule"></div>
+  </section>
+
+  <section class="page">
+    <p class="section-kicker">Commercial Terms</p>
+    <h2 class="section-title">Included Scope and Commercial Boundaries<br><span class="zh">包含範圍與商業邊界</span></h2>
+
+    <div class="terms">
+      <section class="term-block">
+        <h3>Included<br><span class="zh">包含項目</span></h3>
+        <ul>
+          <li>Pilot kickoff, stakeholder alignment, and workflow selection.<span class="zh">試點啟動、利害關係人對齊與工作流選題。</span></li>
+          <li>SDD/TDD workflow design, prompt/spec/review templates, and adoption guidance.<span class="zh">SDD/TDD 工作流設計、prompt/spec/review 模板與導入指引。</span></li>
+          <li>Repository or process context mapping within the agreed pilot scope.<span class="zh">在約定試點範圍內進行 repository 或流程 context 梳理。</span></li>
+          <li>Governance recommendations, approval gates, and evaluation criteria.<span class="zh">治理建議、審批關卡與評估標準。</span></li>
+          <li>Final pilot readout and next-phase adoption roadmap.<span class="zh">試點結案說明與下一階段導入路線圖。</span></li>
+        </ul>
+      </section>
+
+      <section class="term-block">
+        <h3>Excluded Unless Separately Agreed<br><span class="zh">除非另行約定，否則不包含</span></h3>
+        <ul>
+          <li>Third-party LLM, cloud, API, SaaS, or infrastructure fees.<span class="zh">第三方 LLM、雲端、API、SaaS 或基礎設施費用。</span></li>
+          <li>Production incident response, 24/7 support, or managed operations.<span class="zh">生產事故處理、7x24 支援或託管營運。</span></li>
+          <li>Large-scale software development, staff augmentation, or outsourced engineering.<span class="zh">大型軟體開發、人力派遣或外包工程服務。</span></li>
+          <li>Complex data migration, microservice refactoring, or private deployment.<span class="zh">複雜資料遷移、微服務重構或私有化部署。</span></li>
+          <li>Travel, lodging, and out-of-pocket expenses outside the primary engagement city.<span class="zh">主要服務城市以外的差旅、住宿與實報實銷費用。</span></li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="footer-rule"></div>
+  </section>
+
+  <section class="page">
+    <p class="section-kicker">Payment and Upgrade</p>
+    <h2 class="section-title">Payment and Upgrade Terms<br><span class="zh">付款與升級條款</span></h2>
+
+    <div class="terms">
+      <section class="term-block">
+        <h3>Payment<br><span class="zh">付款安排</span></h3>
+        <ul>
+          <li>PILOT-1 and PILOT-2: 50% upon signing, 50% upon pilot kickoff or milestone agreed in the SOW.<span class="zh">PILOT-1 與 PILOT-2：簽署時支付 50%，試點啟動或 SOW 約定里程碑時支付 50%。</span></li>
+          <li>PILOT-3: milestone payment schedule to be agreed in the SOW.<span class="zh">PILOT-3：依 SOW 約定里程碑付款。</span></li>
+          <li>PILOT-4: assessment and implementation SOW required before final pricing.<span class="zh">PILOT-4：需先完成評估並簽署導入 SOW 後確認最終報價。</span></li>
+          <li>Prices are net to Provider and exclusive of taxes, withholding, and bank charges.<span class="zh">以上價格為服務提供方實收淨額，不含稅費、預扣稅與銀行手續費。</span></li>
+        </ul>
+      </section>
+
+      <section class="term-block">
+        <h3>Upgrade Path<br><span class="zh">升級路徑</span></h3>
+        <ul>
+          <li>Pilot may convert into a 9-month AI Engineering & Agent OS Adoption Program.<span class="zh">試點可升級為 9 個月 AI Engineering & Agent OS Adoption Program。</span></li>
+          <li>If signed within 30 days after pilot completion, part of the pilot fee may be credited against the next SOW by written agreement.<span class="zh">如客戶於試點完成後 30 日內簽署下一階段 SOW，部分試點費用可依書面約定抵扣下一階段費用。</span></li>
+          <li>Managed Agent OS Retainer can be added after pilot or main program completion.<span class="zh">試點或主項目完成後，可另行加入 Managed Agent OS Retainer。</span></li>
+          <li>Any credit, discount, or retainer offset must be stated in the signed SOW.<span class="zh">任何抵扣、折扣或 retainer 抵扣，均須明確寫入已簽署 SOW。</span></li>
+        </ul>
+      </section>
+    </div>
+
+    <p class="note">
+      This quotation is a commercial offer framework, not a software license schedule and not a staff augmentation arrangement.
+      Final deliverables, client responsibilities, acceptance criteria, dates, payment schedule, and legal terms must be confirmed in a signed SOW or services agreement.
+      <span class="zh">本報價單為商業報價框架，並非軟體授權價目表，也不構成人力派遣安排。最終交付物、客戶責任、驗收標準、日期、付款安排與法律條款，均須以雙方簽署的 SOW 或服務協議為準。</span>
+    </p>
+
+    <div class="footer-rule"></div>
+  </section>
+</body>
+</html>

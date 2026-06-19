@@ -1,0 +1,1241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>SOW #001 - SDD/TDD AI Engineering & Agent OS Adoption Program</title>
+<style>
+@page { size: A4; margin: 18mm 15mm 18mm 15mm; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  color: #111827;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Arial, sans-serif;
+  font-size: 12px;
+  line-height: 1.58;
+}
+h1, h2, h3 { color: #0f172a; line-height: 1.25; page-break-after: avoid; }
+h1 { font-size: 22px; margin: 0 0 16px; padding-bottom: 10px; border-bottom: 2px solid #111827; }
+h2 { font-size: 17px; margin: 24px 0 10px; padding-bottom: 5px; border-bottom: 1px solid #d1d5db; }
+h3 { font-size: 14px; margin: 18px 0 8px; }
+p { margin: 7px 0; }
+ul { margin: 6px 0 10px 22px; padding: 0; }
+li { margin: 3px 0; }
+code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 11px; background: #f3f4f6; padding: 1px 4px; border-radius: 3px; }
+pre { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 12px; overflow: hidden; white-space: pre-wrap; page-break-inside: avoid; }
+pre code { background: transparent; padding: 0; }
+table { width: 100%; border-collapse: collapse; margin: 10px 0 16px; font-size: 10.2px; page-break-inside: auto; }
+thead { display: table-header-group; }
+tr { page-break-inside: avoid; page-break-after: auto; }
+th, td { border: 1px solid #cbd5e1; padding: 5px 6px; vertical-align: top; }
+th { background: #f1f5f9; color: #0f172a; font-weight: 700; }
+hr { border: 0; border-top: 1px solid #e5e7eb; margin: 18px 0; }
+strong { font-weight: 700; }
+.page-break { break-before: page; page-break-before: always; }
+</style>
+</head>
+<body>
+<!-- Generated client package: SOW + Deliverables Appendix --><h1>SOW #001 — 9 个月 SDD/TDD AI Engineering &amp; Agent OS Adoption Program</h1>
+<p><strong>依据双方于 [DATE] 签订的主服务协议</strong><br><strong>[CONSULTANT] 与 [CLIENT] 之间</strong></p>
+<hr>
+<h2>1. 项目定位</h2>
+<p>本 SOW 是一项基于阶段的 <strong>AI-native 研发交付系统导入项目</strong>。顾问方将在客户方真实 repo、Issue、CI/CD、测试、review 和研发管理流程之上，导入一套面向软件开发组织的 SDD/TDD AI Engineering 工作系统，并逐步扩展为可运行、可治理、可审计、可复制的 Agent OS Pilot。</p>
+<p>本项目的重点是把 AI-assisted software delivery 从个人工具使用，升级为团队级研发作业系统：将需求、规格、测试、实现、代码审查、风险审批、审计记录和能力转移组织成一套可执行的交付流程。客户方团队在该流程中保留业务判断、代码所有权、内部审批和生产发布责任；顾问方负责系统导入、流程设计、治理机制、审查框架、模板资产、Agent System 设计和 Pilot 落地支持。</p>
+<p>本项目的核心成果包括：</p>
+<ul>
+<li>SDD/TDD 工作流</li>
+<li>Review Pipeline</li>
+<li>Governance Framework</li>
+<li>Prompt / Spec / SOP / Review Checklist</li>
+<li>Agent System Design</li>
+<li>Agent OS Pilot</li>
+<li>Capability Transfer</li>
+</ul>
+<p>本 SOW 的详细交付物、格式、客户依赖和验收标准见附件：<code>deliverables-appendix-zh-v2.md</code>。</p>
+<hr>
+<h2>2. 项目结构、期限与商业条款</h2>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>时间</th>
+<th>目标</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Phase 1：SDD/TDD AI Engineering Foundation</td>
+<td>Month 1-3</td>
+<td>真实 Pilot 选题、SDD/TDD 工作流、Review Pipeline、Governance v1</td>
+</tr>
+<tr>
+<td>Phase 2：AI-Assisted Delivery System + Agent System Design</td>
+<td>Month 4-6</td>
+<td>将 Pilot 固化为可复制交付系统，并抽象 Agent System</td>
+</tr>
+<tr>
+<td>Phase 3：Agent OS Pilot for Software Engineering</td>
+<td>Month 6-9</td>
+<td>导入有限范围 Agent OS Pilot、workflow、connector、approval、audit</td>
+</tr>
+<tr>
+<td>Optional Phase 4：Managed Agent OS Retainer</td>
+<td>Month 10-15</td>
+<td>持续治理、轻量维护、小范围优化、路线图审查</td>
+</tr>
+</tbody></table>
+<p>初始项目期限为九（9）个月，覆盖 Phase 1 至 Phase 3。</p>
+<p>本 SOW 不载明具体费用、付款节点、税费或发票安排。该等商业条款以双方另行签署或书面确认的商业条款附件、订单、付款附件或其他书面文件为准。</p>
+<p>如商业条款文件与本 SOW 存在不一致：服务范围、交付物、验收标准、责任边界及排除事项以本 SOW 及其附件为准；费用、付款节点、税费及发票安排以双方另行确认的商业条款文件为准。</p>
+<p>初始项目完成后，客户方可经双方书面确认进入六（6）个月 Managed Agent OS Retainer。该 Retainer 不自动启动，且须以双方另行签署或书面确认的商业条款为准。</p>
+<hr>
+<h2>3. 交付强度与服务模式</h2>
+<p>第 1 个月为高强度场景导入与系统搭建期，可包括每周最多四（4）个工作日的远程或现场协作，具体安排以双方排期和客户方准备情况为准。</p>
+<p>第 1 个月工作可包括：kickoff、利益相关方访谈、工程师培训、代码库审查、Pilot 范围定义、SDD/TDD 工作流搭建及 Review Pipeline 设计。</p>
+<p>自第 2 个月起，服务强度将逐步转向结构化工作坊、交付系统审查、治理设计、交付物编制、Agent System 设计、Agent OS Pilot 实施及能力转移。</p>
+<p>本项目与阶段交付物和项目成果绑定，而非固定小时额度。双方确认，每周投入时间可根据项目需要、客户方可用性和交付进度有所变化。</p>
+<hr>
+<h2>4. 1-9 个月路线图摘要</h2>
+<table>
+<thead>
+<tr>
+<th>月份</th>
+<th>重点</th>
+<th>主要结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Month 1</td>
+<td>工程诊断、场景导入、Pilot 选题</td>
+<td>AI Engineering Readiness Assessment、Pilot Scope、SDD/TDD Workflow v1</td>
+</tr>
+<tr>
+<td>Month 2</td>
+<td>Spec + TDD + AI-assisted implementation</td>
+<td>Approved Pilot Spec、Test Plan、Repo Context、PR Review Checklist</td>
+</tr>
+<tr>
+<td>Month 3</td>
+<td>Pilot 完成、治理、Agent OS readiness</td>
+<td>Completed Pilot Delivery、Review Pipeline、SDD/TDD SOP、AI Coding Governance</td>
+</tr>
+<tr>
+<td>Month 4</td>
+<td>将 SDD/TDD 方法应用到更多软件开发工作流</td>
+<td>Delivery System Application Plan、SOP v2 draft、Agent Role Design</td>
+</tr>
+<tr>
+<td>Month 5</td>
+<td>软件工程对象模型、权限、审批</td>
+<td>Software Engineering Ontology、Permission &amp; Approval Model、Agent Workflow Candidate List</td>
+</tr>
+<tr>
+<td>Month 6</td>
+<td>Agent System MVP 设计与 Agent OS Pilot 准备</td>
+<td>Agent System MVP Design、Dry Run Report、Agent OS Pilot Scope</td>
+</tr>
+<tr>
+<td>Month 7</td>
+<td>Agent OS workspace、connector、context</td>
+<td>Workspace、Role/Permission、Context Ingestion、First Connector</td>
+</tr>
+<tr>
+<td>Month 8</td>
+<td>第一个 Agent workflow、审批、审计</td>
+<td>First Agent Workflow、Approval Flow、Audit Event Log、Agent Behavior Review</td>
+</tr>
+<tr>
+<td>Month 9</td>
+<td>小范围扩展、总结、后续托管计划</td>
+<td>Second Workflow or Second Repo、Runbook、Final Adoption Report、Managed Operations Proposal</td>
+</tr>
+</tbody></table>
+<hr>
+<h2>5. 非劳务派遣与责任边界</h2>
+<p>本项目不构成：</p>
+<ul>
+<li>人力派遣</li>
+<li>全职工程师派驻</li>
+<li>外包开发团队</li>
+<li>客户方工程经理或 CTO 替代</li>
+<li>生产环境值班支持</li>
+<li>7x24 事故响应</li>
+</ul>
+<p>客户方团队仍负责生产代码所有权、业务判断、内部审批、最终执行和生产发布责任。顾问方负责交付系统设计、流程治理、模板、审查机制、Agent OS Pilot 设计和能力转移。</p>
+<hr>
+<h2>6. Retainer 范围</h2>
+<p>Managed Agent OS Retainer 仅用于已部署 Agent OS 工作流的持续治理、审查、轻量维护及小幅优化。</p>
+<p>Retainer 包含：</p>
+<ul>
+<li>Agent OS Health Review</li>
+<li>Governance Update</li>
+<li>Agent Behavior Review</li>
+<li>Minor Workflow Adjustments</li>
+<li>Prompt / Spec / SOP / Review Checklist 更新</li>
+<li>Monthly Advisory</li>
+<li>Improvement Backlog</li>
+<li>Quarterly Roadmap Review</li>
+</ul>
+<p>Retainer 不包含：</p>
+<ul>
+<li>新的大型 Agent workflow</li>
+<li>新的复杂 connector</li>
+<li>新团队或新 repo onboarding</li>
+<li>大规模软件重构</li>
+<li>微服务重构或数据库迁移</li>
+<li>生产事故响应或 7x24 支持</li>
+<li>私有化部署、企业级 SLA 或自定义平台开发</li>
+<li>全企业推广</li>
+</ul>
+<p>任何范围外工作须通过变更单或单独 SOW 处理。</p>
+<hr>
+<h2>7. 微服务重构与大型项目</h2>
+<p>微服务整合、数据库重组、架构级重构、生产迁移及大规模服务重设不包含在本 SOW 的初始项目或 Managed Agent OS Retainer 中。</p>
+<h3>7.1 Microservice Refactoring Assessment</h3>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>时长</td>
+<td>2-4 周</td>
+</tr>
+<tr>
+<td>商业条款</td>
+<td>通过单独 SOW、Change Order 或双方另行书面确认的商业条款确定</td>
+</tr>
+<tr>
+<td>交付物</td>
+<td>Service Inventory、Dependency Map、Risk Classification、Refactoring Roadmap、Implementation Proposal</td>
+</tr>
+</tbody></table>
+<p>如客户方在评估完成后三十（30）天内继续进入重构实施，任何费用抵扣、付款节点或商业安排均须由双方另行书面确认。</p>
+<h3>7.2 Refactoring Implementation</h3>
+<table>
+<thead>
+<tr>
+<th>等级</th>
+<th>范围</th>
+<th>周期</th>
+<th>处理方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>P2 — 小型多服务重构</td>
+<td>2-5 个服务；接口清楚；低生产风险；无重大数据库变更</td>
+<td>4-8 周</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+<tr>
+<td>P3 — 中型微服务整合或重构</td>
+<td>5-15 个服务；跨服务依赖；API 合约；测试和部署流程</td>
+<td>8-16 周</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+<tr>
+<td>P4 — 架构级重构</td>
+<td>15+ 个服务；核心链路；数据库、权限、部署策略或迁移风险</td>
+<td>3-6+ 个月</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+</tbody></table>
+<p>任何重构实施项目的范围、交付物、验收标准、资源安排、排期及商业条款，均须通过单独 SOW 或 Change Order 另行书面约定。</p>
+<hr>
+<h2>8. Change Order 机制</h2>
+<p>以下事项需要通过 Change Order 或单独 SOW 处理：</p>
+<ul>
+<li>新增团队或大量新增 repo</li>
+<li>新增大型 Agent workflow</li>
+<li>新增复杂 connector</li>
+<li>明显加速交付节奏</li>
+<li>新增专家资源</li>
+<li>微服务重构、数据库迁移、架构级改造</li>
+<li>生产事故响应或 SLA</li>
+<li>超出附件交付物范围的新增交付物</li>
+</ul>
+<hr>
+<h2>9. 现场与差旅</h2>
+<p>现场参与须经双方排期确认。主要服务城市以外的差旅、住宿及合理自付费用不包含在本 SOW 范围内，经客户方事先批准后按双方另行确认的商业条款处理。</p>
+<hr>
+<h2>10. 验收</h2>
+<p>客户方应在交付物提交后五（5）个工作日内完成审查，书面接受或提供具体、可操作的修改意见。每项交付物最多两（2）轮合理修改。审查期内未回复视为接受。</p>
+<hr>
+<h2>11. 签字</h2>
+<table>
+<thead>
+<tr>
+<th></th>
+<th></th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>顾问方</strong></td>
+<td><strong>客户方</strong></td>
+</tr>
+<tr>
+<td>签字：_________________</td>
+<td>签字：_________________</td>
+</tr>
+<tr>
+<td>姓名：_________________</td>
+<td>姓名：_________________</td>
+</tr>
+<tr>
+<td>日期：_________________</td>
+<td>日期：_________________</td>
+</tr>
+</tbody></table>
+<div class="page-break"></div><h1>附件 B — 软件开发客户交付物清单与验收标准</h1>
+<p>本附件适用于 <code>SOW-001-zh-v2.md</code>。本附件围绕软件开发组织的真实工程流程设计：repo、Issue / Requirement、Spec / Design Doc、TDD、自动化测试、PR / Code Review、CI/CD、架构治理、微服务 / 模块重构边界，以及 Agent OS 在软件开发流程中的有限范围导入。</p>
+<p>本附件不构成外包开发承诺。客户方团队仍负责生产代码所有权、业务判断、内部审批、最终执行和生产发布责任。</p>
+<hr>
+<h2>Phase 1：SDD/TDD AI Engineering Foundation（Month 1-3）</h2>
+<p>目标：建立软件开发团队的 SDD/TDD AI-native engineering workflow，并用一个真实小项目跑通完整闭环。</p>
+<p>闭环路径：</p>
+<pre><code class="language-text">Issue / Requirement
+→ Spec
+→ Test Plan
+→ Failing Tests
+→ AI-assisted Implementation
+→ PR
+→ AI + Human Review
+→ Refactor
+→ Acceptance
+→ SOP / Governance Update
+</code></pre>
+<h3>Month 1：工程诊断 + 场景导入 + Pilot 选题</h3>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M1-D1</td>
+<td>AI Engineering Readiness Assessment</td>
+<td>代码库、CI/CD、测试、文档、Issue / PR、AI 工具现状诊断</td>
+<td>PDF / Markdown</td>
+<td>提供 1-3 个代表性 repo、CI/CD、Issue tracker、文档访问</td>
+<td>报告覆盖约定范围，并列出主要风险和优先级</td>
+</tr>
+<tr>
+<td>M1-D2</td>
+<td>Pilot Candidate List</td>
+<td>3-5 个适合做 Pilot 的开发任务候选</td>
+<td>Markdown / Table</td>
+<td>CTO / Tech Lead 提供候选任务和业务优先级</td>
+<td>每个候选项有适合度、风险、预计范围</td>
+</tr>
+<tr>
+<td>M1-D3</td>
+<td>Pilot Scope Spec</td>
+<td>选定一个 P1/P2-lite 项目，定义范围、非范围、验收标准</td>
+<td>Markdown / PDF</td>
+<td>指定业务 owner、技术 owner、pilot repo</td>
+<td>双方确认 Pilot 范围、非范围和验收标准</td>
+</tr>
+<tr>
+<td>M1-D4</td>
+<td>SDD/TDD Workflow v1</td>
+<td>软件开发专用 Spec -&gt; Test -&gt; Code -&gt; Review 流程</td>
+<td>Repo 文件 + Runbook</td>
+<td>客户确认现有开发流程和审批规则</td>
+<td>工作流可被 pilot 团队按步骤执行</td>
+</tr>
+<tr>
+<td>M1-D5</td>
+<td>Training Pack v1</td>
+<td>管理层与工程师培训材料</td>
+<td>Slides / Markdown</td>
+<td>安排管理层和工程师参加培训</td>
+<td>培训材料覆盖目标、流程、边界和角色</td>
+</tr>
+<tr>
+<td>M1-D6</td>
+<td>Tooling &amp; Access Memo</td>
+<td>AI 工具、repo 权限、CI/CD、协作工具访问清单</td>
+<td>Markdown</td>
+<td>提供工具、权限、owner 信息</td>
+<td>权限和工具缺口被明确记录</td>
+</tr>
+</tbody></table>
+<p>适合第一个 Pilot 的类型：</p>
+<table>
+<thead>
+<tr>
+<th>类型</th>
+<th>适合度</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>单模块重构</td>
+<td>高</td>
+<td>容易验证，不影响大范围系统</td>
+</tr>
+<tr>
+<td>测试补全</td>
+<td>高</td>
+<td>适合 TDD 和 AI-assisted workflow</td>
+</tr>
+<tr>
+<td>小功能迭代</td>
+<td>高</td>
+<td>业务价值清楚</td>
+</tr>
+<tr>
+<td>依赖升级</td>
+<td>中</td>
+<td>可控，但需确认兼容性</td>
+</tr>
+<tr>
+<td>单服务框架升级</td>
+<td>中</td>
+<td>取决于 CI/CD 和测试基础</td>
+</tr>
+<tr>
+<td>多服务重构</td>
+<td>低</td>
+<td>不适合前三个月直接做</td>
+</tr>
+<tr>
+<td>数据库重构</td>
+<td>低</td>
+<td>风险高，须单独 SOW 或 Change Order</td>
+</tr>
+</tbody></table>
+<h3>Month 2：Spec + TDD + AI-assisted Implementation</h3>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M2-D1</td>
+<td>Approved Pilot Spec</td>
+<td>背景、目标、范围、非范围、功能需求、验收标准、风险</td>
+<td>Markdown / PDF</td>
+<td>业务 owner 和技术 owner 审阅</td>
+<td>Spec 被客户书面确认</td>
+</tr>
+<tr>
+<td>M2-D2</td>
+<td>Test Plan + Traceability Matrix</td>
+<td>Acceptance Criteria 对应 Unit / Integration / Regression Test</td>
+<td>Spreadsheet / Markdown</td>
+<td>提供现有测试结构和 CI 约束</td>
+<td>每项验收标准有对应测试策略</td>
+</tr>
+<tr>
+<td>M2-D3</td>
+<td>Spec Template Pack</td>
+<td>Feature Spec、Refactor Spec、Bug Fix Spec、Technical Task Spec</td>
+<td>Repo 文件</td>
+<td>提供典型任务样本</td>
+<td>模板覆盖约定任务类型</td>
+</tr>
+<tr>
+<td>M2-D4</td>
+<td>Repository Context Package</td>
+<td>CLAUDE.md / Cursor Rules / Repo Guide / ADR / README Checklist</td>
+<td>Repo 文件</td>
+<td>提供架构文档、ADR、README、代码边界</td>
+<td>AI 可读上下文文件在 pilot repo 可用</td>
+</tr>
+<tr>
+<td>M2-D5</td>
+<td>AI-assisted Implementation Notes</td>
+<td>记录 AI 如何参与实现、人工决策、风险与限制</td>
+<td>Markdown</td>
+<td>提供实现过程记录和 review 反馈</td>
+<td>关键 AI 决策和人工判断可追溯</td>
+</tr>
+<tr>
+<td>M2-D6</td>
+<td>PR Review Checklist v1</td>
+<td>Spec Compliance、Test Adequacy、Security、Architecture Review</td>
+<td>Markdown / PR template</td>
+<td>提供当前 PR 模板和 review 规则</td>
+<td>Checklist 可用于 pilot PR 审查</td>
+</tr>
+<tr>
+<td>M2-D7</td>
+<td>Mid-Pilot Review Memo</td>
+<td>中期进度、问题、范围变化、下月计划</td>
+<td>Markdown / PDF</td>
+<td>提供 pilot 状态和阻塞信息</td>
+<td>明确是否调整范围或节奏</td>
+</tr>
+</tbody></table>
+<p>Month 2 原则：</p>
+<p>AI 不应直接无约束修改代码。进入 AI-assisted implementation 前，必须具备：</p>
+<ul>
+<li>Approved Spec</li>
+<li>Test Plan</li>
+<li>Repo Context</li>
+<li>Coding Rules</li>
+<li>Architecture Constraints</li>
+<li>Non-Scope</li>
+<li>Risk Boundary</li>
+</ul>
+<h3>Month 3：Pilot 完成 + 治理 + Agent OS Readiness</h3>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M3-D1</td>
+<td>Completed Pilot Delivery</td>
+<td>一个 P1/P2-lite 小项目完成到约定验收点；不等于生产上线承诺</td>
+<td>Demo / PR / Report</td>
+<td>客户工程团队执行、review、验收</td>
+<td>达到 Pilot Scope Spec 的约定验收点</td>
+</tr>
+<tr>
+<td>M3-D2</td>
+<td>Review Pipeline v1</td>
+<td>Spec Review、Test Review、Code Review、Security Review、Architecture Review</td>
+<td>Repo 配置 / Markdown</td>
+<td>提供 review owner 和分支规则</td>
+<td>Pipeline 可被执行或模拟执行</td>
+</tr>
+<tr>
+<td>M3-D3</td>
+<td>SDD/TDD SOP v1</td>
+<td>客户后续如何按 SDD/TDD 流程进行 AI-assisted development</td>
+<td>Markdown / Runbook</td>
+<td>客户确认内部流程</td>
+<td>SOP 可被工程团队复用</td>
+</tr>
+<tr>
+<td>M3-D4</td>
+<td>AI Coding Governance Framework v1</td>
+<td>AI 使用边界、数据策略、Prompt 策略、工具规则、审批、审计</td>
+<td>Markdown / PDF</td>
+<td>提供安全、合规、权限要求</td>
+<td>Governance v1 被客户核心 owner 审阅</td>
+</tr>
+<tr>
+<td>M3-D5</td>
+<td>Pilot Result Report</td>
+<td>完成内容、测试结果、问题、风险、经验</td>
+<td>PDF / Markdown</td>
+<td>提供测试、PR、review 记录</td>
+<td>报告能支持 Phase 2 决策</td>
+</tr>
+<tr>
+<td>M3-D6</td>
+<td>Capability Transfer Report</td>
+<td>客户团队能自己做什么，还需要什么支持</td>
+<td>PDF / Markdown</td>
+<td>指定内部 owner</td>
+<td>明确可独立运营范围</td>
+</tr>
+<tr>
+<td>M3-D7</td>
+<td>Agent OS Readiness Memo</td>
+<td>哪些开发流程适合 Agent 化，哪些不适合</td>
+<td>Markdown / PDF</td>
+<td>提供候选流程和风险偏好</td>
+<td>明确 Phase 2 / 3 的 Agent 方向</td>
+</tr>
+</tbody></table>
+<p>Phase 1 完成后，客户应获得：</p>
+<ul>
+<li>一个真实小项目完成到约定验收点</li>
+<li>一套 SDD/TDD AI 工程流程</li>
+<li>一组 Spec / Test / Review 模板</li>
+<li>一个 pilot repo 的 AI context package</li>
+<li>AI coding governance v1</li>
+<li>Agent OS readiness 判断</li>
+</ul>
+<hr>
+<h2>Phase 2：AI-Assisted Delivery System + Agent System Design（Month 4-6）</h2>
+<p>目标：把 Phase 1 的 SDD/TDD AI 工程方法应用到更多软件开发工作流，并把这些流程抽象成 Agent System 架构。该阶段从“人执行流程”过渡到“流程可被 Agent 理解、调用、审查和记录”。</p>
+<h3>Month 4：更多软件开发工作流应用 + Agent 角色设计</h3>
+<p>可进入本月范围的项目类型：</p>
+<ul>
+<li>小功能迭代</li>
+<li>测试补全</li>
+<li>单模块重构</li>
+<li>依赖升级</li>
+<li>CI/CD 小改造</li>
+<li>代码质量治理</li>
+<li>技术债梳理</li>
+</ul>
+<p>不包含：</p>
+<ul>
+<li>大规模微服务重构</li>
+<li>数据库迁移</li>
+<li>核心系统改造</li>
+<li>生产事故处理</li>
+<li>全新产品模块开发</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M4-D1</td>
+<td>Delivery System Application Plan</td>
+<td>选择 1-2 个开发工作流，定义应用方式、范围、风险</td>
+<td>Markdown / Plan</td>
+<td>提供候选项目、owner、优先级</td>
+<td>范围、非范围和风险清楚</td>
+</tr>
+<tr>
+<td>M4-D2</td>
+<td>SDD/TDD SOP v2 Draft</td>
+<td>基于 Pilot 经验更新 SOP</td>
+<td>Markdown / Redline</td>
+<td>提供 Phase 1 使用反馈</td>
+<td>v2 draft 反映真实使用问题</td>
+</tr>
+<tr>
+<td>M4-D3</td>
+<td>Monthly Delivery System Review Report #1</td>
+<td>进度、阻塞、风险、建议</td>
+<td>PDF / Markdown</td>
+<td>提供项目反馈、PR / issue 样本</td>
+<td>给出可执行改进建议</td>
+</tr>
+<tr>
+<td>M4-D4</td>
+<td>Agent Role Design v1</td>
+<td>Manager Agent、Spec Agent、Test Agent、Review Agent、Governance Agent</td>
+<td>Markdown / Diagram</td>
+<td>客户确认角色边界</td>
+<td>每个 Agent 角色有输入、输出、权限、风险</td>
+</tr>
+<tr>
+<td>M4-D5</td>
+<td>Tool / Connector Inventory v1</td>
+<td>GitHub/GitLab、Jira、Slack/飞书、CI/CD、文档库清单</td>
+<td>Spreadsheet / Markdown</td>
+<td>提供工具和 owner 信息</td>
+<td>工具、权限和集成风险清楚</td>
+</tr>
+</tbody></table>
+<h3>Month 5：Software Engineering Ontology + 权限 / 审批模型</h3>
+<p>软件开发对象模型：</p>
+<table>
+<thead>
+<tr>
+<th>对象</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Repository</td>
+<td>代码库</td>
+</tr>
+<tr>
+<td>Service</td>
+<td>服务 / 微服务</td>
+</tr>
+<tr>
+<td>Module</td>
+<td>模块</td>
+</tr>
+<tr>
+<td>Issue</td>
+<td>需求 / Bug / Task</td>
+</tr>
+<tr>
+<td>Spec</td>
+<td>规格文档</td>
+</tr>
+<tr>
+<td>Test Case</td>
+<td>测试用例</td>
+</tr>
+<tr>
+<td>Pull Request</td>
+<td>PR</td>
+</tr>
+<tr>
+<td>Build</td>
+<td>CI build</td>
+</tr>
+<tr>
+<td>Deployment</td>
+<td>部署</td>
+</tr>
+<tr>
+<td>Owner</td>
+<td>负责人</td>
+</tr>
+<tr>
+<td>Risk</td>
+<td>风险等级</td>
+</tr>
+<tr>
+<td>Approval</td>
+<td>审批</td>
+</tr>
+<tr>
+<td>Audit Event</td>
+<td>审计事件</td>
+</tr>
+</tbody></table>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M5-D1</td>
+<td>Software Engineering Ontology v1</td>
+<td>Repo、Service、Issue、Spec、Test、PR、Build、Owner、Risk、Approval 等对象关系</td>
+<td>Markdown + Diagram</td>
+<td>提供系统结构和流程样本</td>
+<td>对象、关系、动作和安全边界清楚</td>
+</tr>
+<tr>
+<td>M5-D2</td>
+<td>Permission &amp; Approval Model v1</td>
+<td>Agent 可读、可写、可执行、必须人工审批的动作</td>
+<td>Markdown / Matrix</td>
+<td>客户确认权限和审批责任人</td>
+<td>每类动作有权限和审批规则</td>
+</tr>
+<tr>
+<td>M5-D3</td>
+<td>Agent Workflow Candidate List</td>
+<td>3-5 个软件开发 Agent workflow 候选</td>
+<td>Markdown / Table</td>
+<td>提供流程痛点和优先级</td>
+<td>每个 workflow 有价值、风险和复杂度判断</td>
+</tr>
+<tr>
+<td>M5-D4</td>
+<td>Agent Workflow Prototype Spec</td>
+<td>选择第一个 workflow，定义输入、输出、步骤、风险</td>
+<td>Markdown</td>
+<td>确认目标 workflow</td>
+<td>可作为 Month 6 dry run 依据</td>
+</tr>
+<tr>
+<td>M5-D5</td>
+<td>Monthly Delivery System Review Report #2</td>
+<td>项目进度、经验、治理调整建议</td>
+<td>PDF / Markdown</td>
+<td>提供项目反馈和异常案例</td>
+<td>明确下一步治理和系统设计调整</td>
+</tr>
+</tbody></table>
+<h3>Month 6：Agent System MVP Design + Agent OS Pilot 准备</h3>
+<p>推荐第一个 Agent workflow：</p>
+<table>
+<thead>
+<tr>
+<th>Workflow</th>
+<th>推荐度</th>
+<th>原因</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Issue Triage Agent</td>
+<td>高</td>
+<td>风险低，能减轻工程管理负担</td>
+</tr>
+<tr>
+<td>Spec Draft Agent</td>
+<td>高</td>
+<td>直接连接 SDD</td>
+</tr>
+<tr>
+<td>Test Plan Agent</td>
+<td>高</td>
+<td>直接连接 TDD</td>
+</tr>
+<tr>
+<td>PR Review Agent</td>
+<td>中高</td>
+<td>价值高，但必须人工审批</td>
+</tr>
+<tr>
+<td>Codebase Q&amp;A Agent</td>
+<td>高</td>
+<td>安全，适合内部知识查询</td>
+</tr>
+<tr>
+<td>Auto-fix Agent</td>
+<td>低</td>
+<td>初期不建议</td>
+</tr>
+</tbody></table>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M6-D1</td>
+<td>Agent System MVP Design</td>
+<td>架构图、数据流、工具流、审批流、事件流</td>
+<td>Markdown + Architecture Diagram</td>
+<td>确认目标系统和权限边界</td>
+<td>设计可进入 Phase 3 Pilot</td>
+</tr>
+<tr>
+<td>M6-D2</td>
+<td>Agent Workflow Dry Run Report</td>
+<td>半自动模拟 Issue -&gt; Spec -&gt; Test -&gt; Review 流程</td>
+<td>PDF / Markdown</td>
+<td>提供样本 issue、spec、测试资料</td>
+<td>dry run 结果、失败点和限制清楚</td>
+</tr>
+<tr>
+<td>M6-D3</td>
+<td>Agent OS Pilot Scope</td>
+<td>定义 Phase 3 的 workspace、repo、connector、workflow 范围</td>
+<td>Markdown / PDF</td>
+<td>确认 pilot repo、connector、owner</td>
+<td>Scope 被双方确认</td>
+</tr>
+<tr>
+<td>M6-D4</td>
+<td>Risk &amp; Automation Boundary Memo</td>
+<td>哪些动作可自动化，哪些必须 human-in-the-loop</td>
+<td>Markdown / Matrix</td>
+<td>提供风险偏好和审批要求</td>
+<td>自动化边界明确</td>
+</tr>
+<tr>
+<td>M6-D5</td>
+<td>Agent OS Deployment Plan</td>
+<td>Month 6-9 的部署计划</td>
+<td>Roadmap / Markdown</td>
+<td>确认排期和资源</td>
+<td>计划包含里程碑、依赖、风险</td>
+</tr>
+</tbody></table>
+<p>Phase 2 完成后，客户应获得：</p>
+<ul>
+<li>SDD/TDD 方法开始应用到更多软件开发工作流</li>
+<li>软件开发对象模型初版</li>
+<li>Agent 角色设计</li>
+<li>Agent workflow 候选清单</li>
+<li>权限和审批模型</li>
+<li>Agent OS Pilot 范围和部署计划</li>
+</ul>
+<hr>
+<h2>Phase 3：Agent OS Pilot for Software Engineering（Month 6-9）</h2>
+<p>目标：导入软件开发场景下的有限范围 Agent OS Pilot。</p>
+<p>范围限定：</p>
+<ul>
+<li>1 个工程团队</li>
+<li>1-2 个代码库</li>
+<li>1-2 个连接器</li>
+<li>1-2 个 Agent workflow</li>
+<li>human-in-the-loop</li>
+<li>audit event log</li>
+<li>不承诺全企业 rollout</li>
+<li>不承诺生产级 SLA</li>
+<li>不做自动生产部署</li>
+<li>不做数据库自动变更</li>
+</ul>
+<h3>Month 6-7：Agent OS Workspace + Connector + Context</h3>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M7-D1</td>
+<td>Agent OS Workspace Setup</td>
+<td>客户独立 workspace / project space</td>
+<td>配置说明 / Runbook</td>
+<td>确认 workspace owner</td>
+<td>workspace 可用于 pilot</td>
+</tr>
+<tr>
+<td>M7-D2</td>
+<td>User / Role / Permission Setup</td>
+<td>管理员、工程师、Reviewer、Agent 权限</td>
+<td>Matrix / 配置说明</td>
+<td>提供用户和角色清单</td>
+<td>权限符合 Permission Model</td>
+</tr>
+<tr>
+<td>M7-D3</td>
+<td>Context Ingestion v1</td>
+<td>repo docs、ADR、Issue、PR、Spec、SOP 接入</td>
+<td>配置说明 / Index</td>
+<td>提供文档和访问权限</td>
+<td>关键上下文可被查询</td>
+</tr>
+<tr>
+<td>M7-D4</td>
+<td>First Connector v1</td>
+<td>GitHub/GitLab/Jira/Slack/飞书/CI/CD 中接入 1-2 个</td>
+<td>配置说明</td>
+<td>提供 API/token/权限</td>
+<td>connector 在约定范围内可运行</td>
+</tr>
+<tr>
+<td>M7-D5</td>
+<td>Security &amp; Data Boundary Review</td>
+<td>token、权限、敏感数据、禁止动作 review</td>
+<td>PDF / Markdown</td>
+<td>提供安全要求</td>
+<td>无越权动作进入 pilot</td>
+</tr>
+</tbody></table>
+<h3>Month 8：第一个 Agent Workflow + 审批 + 审计</h3>
+<p>建议第一个正式 workflow：</p>
+<pre><code class="language-text">Issue Triage Agent
++ Spec Draft Agent
++ Review / Governance Gate
+</code></pre>
+<p>如客户测试基础较好，可加入 Test Plan Agent。</p>
+<p>示例流程：</p>
+<pre><code class="language-text">Jira / GitHub Issue 创建
+→ Agent 读取 Issue
+→ 判断类型：Bug / Feature / Refactor / Test
+→ 生成 Spec Draft
+→ 生成 Test Plan Draft
+→ 标记风险等级
+→ 请求 Tech Lead 审批
+→ 通过后进入工程师实现或 AI-assisted implementation
+→ PR 阶段由 Review Agent 做初审
+→ 所有动作写入 Audit Log
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M8-D1</td>
+<td>First Agent Workflow v1</td>
+<td>第一个正式软件开发 Agent workflow</td>
+<td>配置说明 / Runbook</td>
+<td>确认 workflow owner 和权限</td>
+<td>workflow 可在受控环境中运行</td>
+</tr>
+<tr>
+<td>M8-D2</td>
+<td>Approval Flow v1</td>
+<td>高风险动作人工审批流程</td>
+<td>Matrix / SOP</td>
+<td>指定审批人</td>
+<td>高风险动作必须 human-in-the-loop</td>
+</tr>
+<tr>
+<td>M8-D3</td>
+<td>Audit Event Log v1</td>
+<td>Agent 决策、工具调用、审批、错误留痕</td>
+<td>Log schema / 配置说明</td>
+<td>确认审计字段</td>
+<td>关键动作可追踪</td>
+</tr>
+<tr>
+<td>M8-D4</td>
+<td>Agent Behavior Review #1</td>
+<td>输出质量、错误案例、越权风险、改进建议</td>
+<td>PDF / Markdown</td>
+<td>提供运行样本和失败案例</td>
+<td>风险和改进建议明确</td>
+</tr>
+<tr>
+<td>M8-D5</td>
+<td>User Training for Agent Workflow</td>
+<td>教客户使用和审批 Agent workflow</td>
+<td>Training Pack / Runbook</td>
+<td>安排使用者和审批人</td>
+<td>用户能按 runbook 操作</td>
+</tr>
+</tbody></table>
+<h3>Month 9：第二个 Workflow 或第二个 Repo + 总结</h3>
+<p>本月只承诺二选一：</p>
+<ul>
+<li>A. 第二个 Agent workflow</li>
+<li>B. 第二个 repo onboarding</li>
+</ul>
+<p>除非双方通过 Change Order 扩大范围，否则不同时承诺两者。</p>
+<table>
+<thead>
+<tr>
+<th>编号</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>M9-D1</td>
+<td>Second Workflow or Second Repo Onboarding</td>
+<td>第二个 workflow 或第二个 repo，二选一</td>
+<td>配置说明 / Report</td>
+<td>确认扩展选项</td>
+<td>小范围扩展完成或完成模拟验证</td>
+</tr>
+<tr>
+<td>M9-D2</td>
+<td>Agent OS Runbook</td>
+<td>使用手册、异常处理、权限维护、升级流程</td>
+<td>Runbook</td>
+<td>指定内部 owner</td>
+<td>客户可按 runbook 运营 pilot</td>
+</tr>
+<tr>
+<td>M9-D3</td>
+<td>Final Adoption Report</td>
+<td>9 个月总结、采纳情况、风险、建议</td>
+<td>PDF / Markdown</td>
+<td>提供最终反馈</td>
+<td>可支持管理层决策</td>
+</tr>
+<tr>
+<td>M9-D4</td>
+<td>Managed Operations Proposal</td>
+<td>后续 retainer 方案</td>
+<td>Proposal / Markdown</td>
+<td>确认后续目标</td>
+<td>Retainer 范围和排除项清楚</td>
+</tr>
+<tr>
+<td>M9-D5</td>
+<td>Roadmap v2</td>
+<td>下一 6-12 个月 Agent OS 扩展路线</td>
+<td>Roadmap</td>
+<td>提供业务优先级</td>
+<td>下一阶段选项明确</td>
+</tr>
+</tbody></table>
+<p>Phase 3 完成后，客户应获得：</p>
+<ul>
+<li>一个有限范围 Agent OS workspace</li>
+<li>1-2 个工具连接</li>
+<li>1 个正式 Agent workflow</li>
+<li>第二 workflow 或第二 repo 的小范围扩展</li>
+<li>审批流程</li>
+<li>审计日志</li>
+<li>Agent OS Runbook</li>
+<li>后续 Managed Operations 计划</li>
+</ul>
+<hr>
+<h2>Optional Phase 4：Managed Agent OS Retainer（Month 10-15）</h2>
+<p>Retainer 目标：托管维护、治理、轻量优化，不是继续大开发。</p>
+<table>
+<thead>
+<tr>
+<th>频率</th>
+<th>交付物</th>
+<th>内容</th>
+<th>格式</th>
+<th>客户依赖</th>
+<th>验收标准</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>每月</td>
+<td>Agent OS Health Review</td>
+<td>workflow、错误、权限、审计检查</td>
+<td>PDF / Markdown</td>
+<td>提供运行记录和异常案例</td>
+<td>明确健康状态、风险和建议动作</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Governance Update</td>
+<td>权限、审批、数据边界更新</td>
+<td>Changelog / Markdown</td>
+<td>提供政策或流程变化</td>
+<td>更新不引入新大型实施范围</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Agent Behavior Review</td>
+<td>Agent 输出质量、越权风险、错误模式</td>
+<td>Markdown</td>
+<td>提供样本和反馈</td>
+<td>明确是否需修正 workflow</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Minor Workflow Adjustments</td>
+<td>小幅调整已有 workflow</td>
+<td>Changelog</td>
+<td>确认调整范围</td>
+<td>不涉及新大型 workflow、复杂 connector 或新团队 onboarding</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Prompt / Spec / SOP Update</td>
+<td>更新模板、SOP、Review Checklist</td>
+<td>Repo 文件 / Markdown</td>
+<td>提供使用反馈</td>
+<td>更新可被现有团队使用</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Monthly Advisory</td>
+<td>adoption、风险、路线图讨论</td>
+<td>Meeting Notes</td>
+<td>核心 owner 参与</td>
+<td>形成当月决策和 backlog</td>
+</tr>
+<tr>
+<td>每月</td>
+<td>Improvement Backlog</td>
+<td>优化列表</td>
+<td>Backlog / Markdown</td>
+<td>提供反馈</td>
+<td>backlog 有优先级</td>
+</tr>
+<tr>
+<td>每季度</td>
+<td>Quarterly Roadmap Review</td>
+<td>扩展路线、风险、后续 SOW / Change Order 建议</td>
+<td>PDF / Roadmap</td>
+<td>确认业务优先级</td>
+<td>形成下一季度决策清单</td>
+</tr>
+</tbody></table>
+<p>Retainer 不包含：</p>
+<ul>
+<li>新的大型 Agent workflow</li>
+<li>复杂 connector</li>
+<li>新团队 onboarding</li>
+<li>微服务重构</li>
+<li>数据库迁移</li>
+<li>生产事故响应</li>
+<li>私有化部署</li>
+<li>企业级 SLA</li>
+<li>大规模平台功能开发</li>
+</ul>
+<hr>
+<h2>微服务重构与大型项目</h2>
+<p>以下事项不包含在 9 个月主项目或 Retainer 内：</p>
+<ul>
+<li>微服务整合</li>
+<li>数据库重组</li>
+<li>架构级重构</li>
+<li>生产迁移</li>
+<li>核心链路重构</li>
+<li>大规模服务拆分 / 合并</li>
+</ul>
+<h3>Microservice Refactoring Assessment</h3>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>时长</td>
+<td>2-4 周</td>
+</tr>
+<tr>
+<td>商业条款</td>
+<td>通过单独 SOW、Change Order 或双方另行书面确认的商业条款确定</td>
+</tr>
+<tr>
+<td>交付物</td>
+<td>Service Inventory、Dependency Map、Risk Classification、Refactoring Roadmap、Implementation Proposal</td>
+</tr>
+</tbody></table>
+<h3>Refactoring Implementation 复杂度分级</h3>
+<table>
+<thead>
+<tr>
+<th>等级</th>
+<th>范围</th>
+<th>典型风险</th>
+<th>处理方式</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>P2</td>
+<td>2-5 个服务，小型多服务重构，无重大 DB 变更</td>
+<td>接口兼容、测试覆盖、部署顺序</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+<tr>
+<td>P3</td>
+<td>5-15 个服务，涉及跨服务依赖、API 合约、测试策略</td>
+<td>跨服务依赖、回归测试、CI/CD 与灰度发布</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+<tr>
+<td>P4</td>
+<td>15+ 服务，涉及核心链路、DB、权限、生产迁移</td>
+<td>核心业务链路、数据迁移、权限模型、生产切换</td>
+<td>单独 SOW 或 Change Order</td>
+</tr>
+</tbody></table>
+<p>任何 Refactoring Implementation 的范围、交付物、验收标准、资源安排、排期及商业条款，均须通过单独 SOW 或 Change Order 另行书面约定。</p>
+<hr>
+<h2>明确不包含</h2>
+<p>以下事项不属于本附件交付物范围：</p>
+<ul>
+<li>新的大型 Agent workflow</li>
+<li>新复杂 connector</li>
+<li>新团队或大量新 repo onboarding</li>
+<li>微服务重构、数据库迁移、架构级改造</li>
+<li>生产事故响应或 7x24 SLA</li>
+<li>私有化部署或企业级平台开发</li>
+<li>自动生产部署</li>
+<li>数据库自动变更</li>
+<li>客户生产代码所有权、业务判断和最终发布责任</li>
+</ul>
+<p>以上事项须通过 Change Order 或单独 SOW 处理。</p>
+
+</body>
+</html>

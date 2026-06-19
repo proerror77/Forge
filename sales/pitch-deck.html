@@ -1,0 +1,937 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Operation Front</title>
+<meta name="description" content="Operation Front — AI-Native 研发导入与交付体系构建。ManDoNothing 帮助软件企业建立可治理、可规模化的 AI 交付系统。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet">
+<style>@font-face { font-display: swap; }</style>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+:root {
+  --navy: #0A2540;
+  --navy-mid: #0D2D4A;
+  --navy-light: #1E3A5A;
+  --navy-muted: #2A4A6A;
+  --gold: #F5A623;
+  --gold-dim: #C4841A;
+  --text: #E8EEF4;
+  --text-muted: #93ABC2;
+  --text-dim: #6E8FB2;
+  --rule: #1E3A5A;
+}
+body {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(245, 166, 35, 0.08), transparent 28%),
+    radial-gradient(circle at 18% 78%, rgba(255, 255, 255, 0.05), transparent 24%),
+    linear-gradient(180deg, #102c4a 0%, #0A2540 58%, #081d32 100%);
+  color: var(--text);
+  font-family: 'Noto Sans SC', 'IBM Plex Sans', sans-serif;
+  height: 100vh;
+  overflow: hidden;
+  user-select: none;
+}
+.deck { width:100%; height:100vh; position:relative; }
+.deck::before {
+  content: "";
+  position: absolute;
+  inset: 24px;
+  border: 1px solid rgba(255,255,255,0.03);
+  pointer-events: none;
+}
+
+/* ── Slide base ── */
+.slide {
+  position: absolute; inset: 0;
+  display: grid;
+  grid-template-columns: 38% 62%;
+  opacity: 0; pointer-events: none;
+  transition: opacity 0.5s ease;
+}
+.slide.active { opacity:1; pointer-events:all; }
+
+/* ── Left column ── */
+.col-left {
+  border-right: 1px solid var(--rule);
+  padding: 64px 48px 64px 72px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.col-left .eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 500;
+}
+.col-left .rule-gold {
+  width: 28px; height: 2px;
+  background: var(--gold);
+  margin: 20px 0;
+}
+.col-left h1 {
+  font-size: 70px;
+  font-weight: 600;
+  line-height: 1.04;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.col-left h2 {
+  font-size: 56px;
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.col-left .sub {
+  font-size: 18px;
+  color: var(--text-muted);
+  line-height: 1.65;
+  margin-top: 16px;
+  max-width: 340px;
+}
+.col-left .meta {
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.08em;
+}
+
+/* ── Right column ── */
+.col-right {
+  padding: 64px 72px 64px 56px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+/* ── List items ── */
+.item-list { display:flex; flex-direction:column; gap:0; }
+.item {
+  display: flex;
+  gap: 20px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--rule);
+  align-items: flex-start;
+}
+.item:first-child { border-top: 1px solid var(--rule); }
+.item .num {
+  font-size: 11px;
+  color: var(--text-dim);
+  letter-spacing: 0.1em;
+  min-width: 32px;
+  padding-top: 2px;
+  font-weight: 600;
+}
+.item.highlight .num { color: var(--gold); }
+.item .item-bar {
+  width: 2px;
+  min-height: 100%;
+  background: var(--rule);
+  flex-shrink: 0;
+  align-self: stretch;
+}
+.item.highlight .item-bar { background: var(--gold); }
+.item .item-body {}
+.item .item-title {
+  font-size: 22px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+.item .item-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* ── Stage blocks ── */
+.stage-list { display:flex; flex-direction:column; gap:0; }
+.stage {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+  display: grid;
+  grid-template-columns: 120px 1fr auto;
+  gap: 16px;
+  align-items: start;
+}
+.stage:first-child { border-top: 1px solid var(--rule); }
+.stage .stage-label {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  padding-top: 2px;
+  font-weight: 600;
+}
+.stage.hl .stage-label { color: var(--gold); }
+.stage .stage-name {
+  font-size: 24px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+.stage .stage-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+.stage .stage-dur {
+  font-size: 13px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  padding-top: 2px;
+  font-weight: 500;
+}
+.stage.hl .stage-dur { color: var(--gold); }
+
+/* ── Compare table ── */
+.compare { width:100%; border-collapse:collapse; }
+.compare th {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 400;
+  padding: 0 0 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--rule);
+}
+.compare th.hl { color: var(--gold); }
+.compare td {
+  font-size: 17px;
+  color: var(--text-muted);
+  padding: 16px 0;
+  border-bottom: 1px solid var(--rule);
+  vertical-align: top;
+  line-height: 1.5;
+}
+.compare td.hl { color: var(--text); }
+.compare td:first-child { color: var(--text-dim); font-size: 12px; padding-right: 20px; white-space: nowrap; }
+
+/* ── Systems grid ── */
+.sys-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 1px;
+  background: var(--rule);
+}
+.sys-cell {
+  background: var(--navy);
+  padding: 20px 18px;
+}
+.sys-cell .sys-n {
+  font-size: 10px;
+  color: var(--gold);
+  letter-spacing: 0.18em;
+  margin-bottom: 8px;
+}
+.sys-cell .sys-name {
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 8px;
+  line-height: 1.3;
+}
+.sys-cell .sys-desc {
+  font-size: 14px;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* ── Stats row ── */
+.stats { display:flex; gap:0; margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--rule); }
+.stat { flex:1; padding-right: 24px; border-right: 1px solid var(--rule); margin-right: 24px; }
+.stat:last-child { border-right:none; margin-right:0; padding-right:0; }
+.stat .stat-n { font-size: 40px; font-weight: 600; color: var(--gold); line-height: 1; }
+.stat .stat-l { font-size: 11px; color: var(--text-dim); letter-spacing: 0.12em; margin-top: 7px; }
+
+/* ── CTA ── */
+.cta-block { margin-top: 40px; }
+.cta-block .cta-line { font-size: 12px; color: var(--text-muted); line-height: 2.2; }
+.cta-block .cta-line span { color: var(--text); }
+
+.cover-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.cover-note {
+  padding: 18px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(7, 24, 41, 0.34);
+  backdrop-filter: blur(6px);
+}
+.cover-note .cover-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 10px;
+}
+.cover-note .cover-title {
+  font-size: 36px;
+  font-weight: 600;
+  line-height: 1.22;
+  letter-spacing: -0.03em;
+  color: var(--text);
+}
+.cover-points {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 1px;
+  background: var(--rule);
+}
+.cover-point {
+  background: rgba(7, 24, 41, 0.34);
+  padding: 16px 18px;
+}
+.cover-point .cover-point-label {
+  font-size: 10px;
+  color: var(--text-dim);
+  letter-spacing: 0.16em;
+  margin-bottom: 8px;
+}
+.cover-point .cover-point-text {
+  font-size: 16px;
+  line-height: 1.7;
+  color: var(--text-muted);
+}
+
+.focus-strip {
+  margin-top: 20px;
+  border: 1px solid rgba(245, 166, 35, 0.28);
+  background: linear-gradient(90deg, rgba(245, 166, 35, 0.16), rgba(245, 166, 35, 0.03));
+  padding: 16px 18px;
+}
+.focus-strip .focus-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 8px;
+}
+.focus-strip .focus-text {
+  font-size: 18px;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.stage-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  width: 100%;
+}
+.stage-card {
+  display: grid;
+  grid-template-columns: 116px 1fr 130px;
+  gap: 22px;
+  align-items: start;
+  padding: 22px 22px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(10, 28, 46, 0.42);
+}
+.stage-card.active {
+  border-color: rgba(245, 166, 35, 0.38);
+  background: linear-gradient(90deg, rgba(245,166,35,0.08), rgba(10,28,46,0.42));
+}
+.stage-card-label {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  font-weight: 600;
+  padding-top: 6px;
+}
+.stage-card.active .stage-card-label {
+  color: var(--gold);
+}
+.stage-card-title {
+  font-size: 28px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+.stage-card-desc {
+  font-size: 15px;
+  color: var(--text-muted);
+  line-height: 1.65;
+}
+.stage-card-duration {
+  text-align: right;
+  font-size: 14px;
+  color: var(--text-dim);
+  font-weight: 500;
+  padding-top: 6px;
+}
+.timeline-notes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 18px;
+}
+.timeline-note {
+  padding: 18px 20px;
+  border: 1px solid var(--rule);
+  background: rgba(8, 24, 39, 0.32);
+}
+.timeline-note-kicker {
+  font-size: 10px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 8px;
+}
+.timeline-note-text {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+.price-topline {
+  padding: 0 0 18px;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 8px;
+}
+.price-topline-kicker {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: 10px;
+}
+.price-topline-title {
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.26;
+  color: var(--text);
+  letter-spacing: -0.03em;
+}
+.price-footer-note {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--rule);
+}
+.price-footer-copy {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-muted);
+}
+
+/* ── Cover special ── */
+#s1 .col-right {
+  justify-content: flex-end;
+  padding-bottom: 72px;
+}
+
+/* ── Fixed chrome ── */
+.brand {
+  position: fixed; top: 32px; left: 72px;
+  display: flex; align-items: center; gap: 10px;
+  font-size: 9px; letter-spacing: 0.22em; text-transform: uppercase;
+  color: var(--text-dim); z-index: 100;
+}
+.brand img {
+  width: 26px; height: 20px; object-fit: contain; opacity: .86;
+  filter: invert(1);
+}
+.brand span { white-space: nowrap; }
+.counter {
+  position: fixed; top: 32px; right: 72px;
+  font-size: 9px; letter-spacing: 0.12em;
+  color: var(--text-dim); z-index: 100;
+}
+.nav {
+  position: fixed; bottom: 36px; left: 50%; transform: translateX(-50%);
+  display: flex; gap: 8px; z-index: 100;
+}
+.dot { width:4px; height:4px; border-radius:50%; background:var(--navy-muted); cursor:pointer; transition:all .3s; }
+.dot.active { background:var(--gold); width:18px; border-radius:2px; }
+.arrows {
+  position: fixed; bottom: 28px; right: 72px;
+  display: flex; gap: 10px; z-index: 100;
+}
+.arrow {
+  width: 36px; height: 36px;
+  border: 1px solid var(--rule);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; color: var(--text-dim); font-size: 13px;
+  transition: all .3s;
+}
+.arrow:hover { border-color: var(--gold); color: var(--gold); }
+</style>
+</head>
+<body>
+<div class="brand"><img src="../brand/assets/logo-primary.svg" alt="ManDoNothing logo"><span>ManDoNothing · Operation Front</span></div>
+<div class="counter" id="counter">01 / 08</div>
+<div class="deck">
+
+<!-- S1: Cover -->
+<div class="slide active" id="s1">
+  <div class="col-left">
+    <div class="eyebrow">Enterprise Advisory</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h1>Operation<br>Front</h1>
+      <p class="sub" style="font-size:13px;color:#8899AA;margin-top:12px;line-height:1.6;">AI-Native 研发导入与交付体系构建</p>
+      <p class="sub" style="margin-top:12px;">帮助软件企业建立 AI 可参与、可治理、可规模化、可复制的交付操作系统</p>
+    </div>
+    <div class="meta">Confidential · 2026</div>
+  </div>
+  <div class="col-right">
+    <div class="cover-stack">
+      <div class="cover-note">
+        <div class="cover-kicker">核心判断</div>
+        <div class="cover-title">你买的不是 AI 培训，<br>而是一套能让团队稳定交付的软件交付系统。</div>
+      </div>
+      <div class="cover-points">
+        <div class="cover-point">
+          <div class="cover-point-label">进入方式</div>
+          <div class="cover-point-text">先用 2–4 周看清现状，再决定是否进入长期建设。</div>
+        </div>
+        <div class="cover-point">
+          <div class="cover-point-label">前 90 天</div>
+          <div class="cover-point-text">优先落地 1–2 套关键系统，跑通一个真实 pilot，建立 Governance v1。</div>
+        </div>
+      </div>
+    </div>
+    <div class="stats">
+      <div class="stat">
+        <div class="stat-n">11%</div>
+        <div class="stat-l">AI PILOT 进入生产的比例</div>
+      </div>
+      <div class="stat">
+        <div class="stat-n">70%</div>
+        <div class="stat-l">成功导入靠人与流程</div>
+      </div>
+      <div class="stat">
+        <div class="stat-n">6</div>
+        <div class="stat-l">核心交付系统</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S2: Problem -->
+<div class="slide" id="s2">
+  <div class="col-left">
+    <div class="eyebrow">The Problem</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>你的团队<br>开始用 AI 了。<br>但——</h2>
+    </div>
+    <div class="meta">02 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">没有统一规范</div>
+          <div class="item-desc">工程师各自用各自的工具，没有人知道边界在哪里</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">质量没有保障</div>
+          <div class="item-desc">AI 写得快，但 review 跟不上，出了问题不知道谁负责</div>
+        </div>
+      </div>
+      <div class="item highlight">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Pilot 无法制度化</div>
+          <div class="item-desc">跑通了一个场景，但 Pilot 结束后团队回到原来的方式</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">管理层无从度量</div>
+          <div class="item-desc">想推动 AI 转型，但不知道从哪里开始，也不知道怎么衡量效果</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S3: Six Systems -->
+<div class="slide" id="s3">
+  <div class="col-left">
+    <div class="eyebrow">Our Approach</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>六个系统，<br>让 AI 可以<br>可靠工作</h2>
+      <p class="sub">不是工具推荐，不是培训课程。是一套让 AI coding 在企业里稳定运转的作业体系。</p>
+    </div>
+    <div class="meta">03 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="sys-grid">
+      <div class="sys-cell">
+        <div class="sys-n">SYS 01</div>
+        <div class="sys-name">Harness<br>约束系统</div>
+        <div class="sys-desc">把规则写进代码库，AI 自动遵守</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 02</div>
+        <div class="sys-name">Context<br>上下文系统</div>
+        <div class="sys-desc">让 AI 读懂你的架构，不再靠猜</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 03</div>
+        <div class="sys-name">Review Pipeline<br>审查流水线</div>
+        <div class="sys-desc">三路并行 AI review，人工只看战略风险</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 04</div>
+        <div class="sys-name">CI/CD Harness<br>交付流水线</div>
+        <div class="sys-desc">六阶段强制 pipeline，结果可预测</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 05</div>
+        <div class="sys-name">Observability<br>可观测系统</div>
+        <div class="sys-desc">AI 自动诊断，工程师只需验证修复</div>
+      </div>
+      <div class="sys-cell">
+        <div class="sys-n">SYS 06</div>
+        <div class="sys-name">Feature Flag<br>发布控制</div>
+        <div class="sys-desc">每个功能都有即时 kill switch</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S4: Process -->
+<div class="slide" id="s4">
+  <div class="col-left">
+    <div class="eyebrow">The Process</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>场景导入，<br>中期系统化，<br>后期托管运营</h2>
+      <p class="sub">六个系统是完整目标架构。Phase 1 的重点是先用真实 Pilot 跑通第一条闭环。</p>
+      <div class="focus-strip">
+        <div class="focus-kicker">核心判断</div>
+        <div class="focus-text">第一个月高强度导入真实 repo、Issue、CI/CD 和 review 流程，再逐步转成 Agent OS Pilot。</div>
+      </div>
+    </div>
+    <div class="meta">04 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="stage-list">
+      <div class="stage hl">
+        <div class="stage-label">Phase 1</div>
+        <div>
+          <div class="stage-name">Training + SDD/TDD Pilot</div>
+          <div class="stage-desc">Month 1 高强度场景导入 · Pilot 选题 · SDD/TDD 工作流 · Review Pipeline v1 · Governance v1</div>
+        </div>
+        <div class="stage-dur">Month 1–3</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Phase 2</div>
+        <div>
+          <div class="stage-name">AI-Assisted Delivery System + Agent System Design</div>
+          <div class="stage-desc">交付系统审查 · Governance v2 · Agent System Design · Adoption Scorecard · Improvement Backlog</div>
+        </div>
+        <div class="stage-dur">Month 4–6</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Phase 3</div>
+        <div>
+          <div class="stage-name">Agent OS Pilot Implementation</div>
+          <div class="stage-desc">Agent OS workspace · connector · workflow · approval gate · audit model · readiness package</div>
+        </div>
+        <div class="stage-dur">Month 6–9</div>
+      </div>
+      <div class="stage">
+        <div class="stage-label">Optional</div>
+        <div>
+          <div class="stage-name">Managed Agent OS Retainer</div>
+          <div class="stage-desc">Agent OS Health Review · governance update · 小范围 workflow 调整 · quarterly roadmap review</div>
+        </div>
+        <div class="stage-dur">Month 10–15</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S5: Why Us (now 05/08) -->
+<div class="slide" id="s5">
+  <div class="col-left">
+    <div class="eyebrow">Why Us</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>这不是<br>AI 培训</h2>
+      <p class="sub">我们的交付物里有可落地的配置、流程和治理边界，不只是建议文档。</p>
+    </div>
+    <div class="meta">05 / 08</div>
+  </div>
+  <div class="col-right">
+    <table class="compare">
+      <thead>
+        <tr>
+          <th></th>
+          <th>AI 培训 / 讲师</th>
+          <th class="hl">我们</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>交付方式</td><td>工具使用指导</td><td class="hl">交付一套作业系统</td></tr>
+        <tr><td>服务周期</td><td>短期集中交付</td><td class="hl">按阶段完成系统导入</td></tr>
+        <tr><td>治理</td><td>不涉及</td><td class="hl">治理先行，第一天就建</td></tr>
+        <tr><td>度量</td><td>不涉及</td><td class="hl">月度指标追踪</td></tr>
+        <tr><td>持续性</td><td>项目制结束</td><td class="hl">持续迭代，随 AI 演进</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- S6: First 90 Days Deliverables -->
+<div class="slide" id="s6">
+  <div class="col-left">
+    <div class="eyebrow">Deliverables</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>前 90 天，<br>你们会<br>拿到什么</h2>
+      <p class="sub">不是"原则上支持 AI"，而是已经按新流程跑过一次真实交付。</p>
+    </div>
+    <div class="meta">06 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item highlight">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">诊断报告与 Pilot 范围</div>
+          <div class="item-desc">当前工程状态诊断、AI Readiness、Pilot 范围与成功标准——管理层可以据此做决策</div>
+        </div>
+      </div>
+      <div class="item highlight">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Pilot Repo 内可运行的工作流</div>
+          <div class="item-desc">1–2 套关键系统已落地，一条真实的 AI-assisted 交付闭环已跑通</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">Governance Framework v1</div>
+          <div class="item-desc">使用边界、权限模型、审查机制、审计留痕——治理不是事后补的，是第一天就建的</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">SOP、模板包与培训材料</div>
+          <div class="item-desc">AI Coding SOP v1、Prompt/Spec 模板、培训录屏——团队可以独立维护和复制</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">05</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">第一批量化数据</div>
+          <div class="item-desc">可复盘的 Pilot 成效报告与能力转移报告，用数据说话</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S7: Pricing -->
+<div class="slide" id="s7">
+  <div class="col-left">
+    <div class="eyebrow">Investment</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>透明定价，<br>按成果推进，<br>不是小时包</h2>
+      <p class="sub">9 个月主项目建立 AI-native 研发作业系统；Retainer 作为可选托管运营阶段。</p>
+    </div>
+    <div class="meta">07 / 08</div>
+  </div>
+  <div class="col-right">
+    <div style="display:flex;flex-direction:column;gap:0;">
+      <div class="price-topline">
+        <div class="price-topline-kicker">15 个月路线图</div>
+        <div class="price-topline-title">9 个月主项目 + 6 个月可选 Managed Agent OS Retainer。</div>
+      </div>
+
+      <!-- Header -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:0 0 10px;border-bottom:1px solid var(--rule);">
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;">阶段 · 交付成果</div>
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;">周期</div>
+        <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;text-transform:uppercase;text-align:right;">费用</div>
+      </div>
+
+      <!-- Initial Program -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--gold);letter-spacing:0.15em;margin-bottom:5px;">INITIAL PROGRAM</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">SDD/TDD + Agent OS Adoption</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Phase 1–3 · 场景导入 · Pilot · Agent OS Pilot</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">9 个月</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--gold);">$135,000</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">$15,000 / 月</div>
+        </div>
+      </div>
+
+      <!-- Retainer -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">OPTIONAL PHASE 4</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Managed Agent OS Retainer</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">持续治理 · Agent 行为审查 · 轻量维护 · 路线图审查</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">6 个月</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$60,000</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">$10,000 / 月</div>
+        </div>
+      </div>
+
+      <!-- Assessment -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">SEPARATE SOW</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Microservice Assessment</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">Service inventory · dependency map · risk classification · roadmap</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">2–4 周</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$10K–20K</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">separate</div>
+        </div>
+      </div>
+
+      <!-- Implementation -->
+      <div style="display:grid;grid-template-columns:1fr 90px 130px;padding:16px 0;border-bottom:1px solid var(--rule);align-items:center;">
+        <div>
+          <div style="font-size:9px;color:var(--text-dim);letter-spacing:0.15em;margin-bottom:5px;">SEPARATE SOW</div>
+          <div style="font-size:20px;color:var(--text);font-weight:600;margin-bottom:6px;">Refactoring Implementation</div>
+          <div style="font-size:13px;color:var(--text-muted);line-height:1.7;">微服务整合 · 数据库迁移 · 架构级重构 · 生产迁移</div>
+        </div>
+        <div style="font-size:13px;color:var(--text-muted);">按项目</div>
+        <div style="text-align:right;">
+          <div style="font-size:34px;font-weight:600;color:var(--text);">$20K–250K+</div>
+          <div style="font-size:11px;color:var(--text-dim);margin-top:5px;">by scope</div>
+        </div>
+      </div>
+
+      <!-- Total + note -->
+      <div class="price-footer-note">
+        <div class="price-footer-copy">这套投入结构的逻辑是：不卖小时，先高强度导入真实场景，再逐步系统化、平台化、托管运营；大型重构另行报价。</div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<!-- S8: Next Steps -->
+<div class="slide" id="s8">
+  <div class="col-left">
+    <div class="eyebrow">Next Steps</div>
+    <div>
+      <div class="rule-gold"></div>
+      <h2>从 SOW #001<br>和真实 Pilot<br>开始</h2>
+      <p class="sub">第一个月高强度导入真实工作流，先跑通可治理的 SDD/TDD Pilot。</p>
+    </div>
+    <div class="meta">08 / 08</div>
+  </div>
+  <div class="col-right">
+    <div class="item-list">
+      <div class="item highlight">
+        <div class="num">01</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">签署 MSA + SOW</div>
+          <div class="item-desc">确认范围、费用和时间线</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">02</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">启动 Month 1 高强度场景导入</div>
+          <div class="item-desc">进入真实 repo、Issue、CI/CD、测试和 review 流程</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">03</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">完成 Pilot 选题和工作流搭建</div>
+          <div class="item-desc">形成 SDD/TDD Workflow Pack、Review Pipeline v1 和 Governance v1</div>
+        </div>
+      </div>
+      <div class="item">
+        <div class="num">04</div>
+        <div class="item-bar"></div>
+        <div class="item-body">
+          <div class="item-title">进入 9 个月主项目节奏</div>
+          <div class="item-desc">Month 2–9 逐步系统化、平台化；Retainer 另行书面确认</div>
+        </div>
+      </div>
+    </div>
+    <div class="cta-block" style="padding:24px 28px;border:1px solid rgba(245,166,35,0.28);background:linear-gradient(90deg,rgba(245,166,35,0.1),rgba(245,166,35,0.02));">
+      <div style="font-size:10px;letter-spacing:0.16em;text-transform:uppercase;color:var(--gold);margin-bottom:12px;">Contact</div>
+      <div style="font-size:24px;font-weight:600;color:var(--text);margin-bottom:8px;">Sonic Shih</div>
+      <div style="font-size:15px;color:var(--text-muted);line-height:2;">Proerror@gmail.com<br>Independent Advisor</div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /deck -->
+
+<div class="nav" id="nav">
+  <div class="dot active" onclick="goTo(0)"></div>
+  <div class="dot" onclick="goTo(1)"></div>
+  <div class="dot" onclick="goTo(2)"></div>
+  <div class="dot" onclick="goTo(3)"></div>
+  <div class="dot" onclick="goTo(4)"></div>
+  <div class="dot" onclick="goTo(5)"></div>
+  <div class="dot" onclick="goTo(6)"></div>
+  <div class="dot" onclick="goTo(7)"></div>
+</div>
+<div class="arrows">
+  <div class="arrow" onclick="prev()">←</div>
+  <div class="arrow" onclick="next()">→</div>
+</div>
+
+<script>
+let cur = 0;
+const total = 8;
+function goTo(n) {
+  document.querySelectorAll('.slide')[cur].classList.remove('active');
+  document.querySelectorAll('.dot')[cur].classList.remove('active');
+  cur = n;
+  document.querySelectorAll('.slide')[cur].classList.add('active');
+  document.querySelectorAll('.dot')[cur].classList.add('active');
+  document.getElementById('counter').textContent =
+    String(cur+1).padStart(2,'0') + ' / ' + String(total).padStart(2,'0');
+}
+function next() { if (cur < total-1) goTo(cur+1); }
+function prev() { if (cur > 0) goTo(cur-1); }
+document.addEventListener('keydown', e => {
+  if (e.key==='ArrowRight'||e.key===' ') { e.preventDefault(); next(); }
+  if (e.key==='ArrowLeft') prev();
+});
+</script>
+</body>
+</html>
