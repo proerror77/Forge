@@ -9,6 +9,8 @@
 **/.DS_Store
 **/.thumbnails/
 **/capture/screenshots/
+**/__pycache__/
+*.pyc
 node_modules/
 dist/
 build/
