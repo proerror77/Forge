@@ -1,0 +1,1132 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>盈舟贸易电商 AI 业务优化与内容生产自动化顾问合作方案</title>
+  <style>
+    :root {
+      --ink: #111827;
+      --muted: #606878;
+      --soft: #8a92a0;
+      --line: #d8dce3;
+      --hairline: #eceff3;
+      --paper: #ffffff;
+      --shade: #f6f7f8;
+      --paper-tone: #f7f4ef;
+      --accent: #2f6fed;
+    }
+
+    * { box-sizing: border-box; }
+
+    html,
+    body {
+      margin: 0;
+      background: #eeeeee;
+      color: var(--ink);
+      font-family: "Helvetica Neue", "Arial", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    }
+
+    body { padding: 24px; }
+
+    .page {
+      width: 794px;
+      height: 1123px;
+      margin: 0 auto 24px;
+      background: var(--paper);
+      padding: 48px 66px 52px;
+      position: relative;
+      box-shadow: 0 10px 32px rgba(17, 24, 39, .08);
+      page-break-after: always;
+      overflow: hidden;
+    }
+
+    .page:last-child { page-break-after: auto; }
+
+    .doc-head {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 18px;
+      align-items: start;
+      padding-bottom: 14px;
+      border-bottom: 2px solid var(--ink);
+    }
+
+    .logo {
+      width: 54px;
+      height: auto;
+      display: block;
+    }
+
+    .brand {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 18px;
+      align-items: start;
+    }
+
+    .brand-title {
+      font-size: 12px;
+      font-weight: 850;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    .brand-sub {
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.45;
+    }
+
+    .doc-type {
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.45;
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .cover {
+      display: grid;
+      grid-template-columns: 1.18fr .82fr;
+      gap: 34px;
+      margin-top: 62px;
+      align-items: start;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 34px;
+      line-height: 1.14;
+      font-weight: 850;
+      letter-spacing: 0;
+    }
+
+    .cover-en {
+      margin-top: 14px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.5;
+      font-weight: 700;
+    }
+
+    .cover-rule {
+      width: 100%;
+      height: 7px;
+      margin: 28px 0 23px;
+      background: var(--ink);
+    }
+
+    .cover-copy {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12.3px;
+      line-height: 1.78;
+    }
+
+    .cover-brief {
+      margin-top: 46px;
+      display: grid;
+      grid-template-columns: 118px 1fr;
+      gap: 24px;
+      padding: 16px 0 18px;
+      border-top: 2px solid var(--ink);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .brief-heading {
+      color: var(--ink);
+      font-size: 11px;
+      line-height: 1.35;
+      font-weight: 850;
+      letter-spacing: .08em;
+      text-transform: uppercase;
+    }
+
+    .brief-copy {
+      margin: 0;
+      color: var(--muted);
+      font-size: 11.1px;
+      line-height: 1.68;
+    }
+
+    .cover-grid {
+      margin-top: 18px;
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr 1fr;
+      gap: 14px;
+    }
+
+    .cover-tile {
+      border-top: 1px solid var(--ink);
+      padding-top: 10px;
+      min-height: 118px;
+    }
+
+    .cover-tile h3 {
+      margin: 0 0 6px;
+      font-size: 12px;
+      line-height: 1.35;
+      font-weight: 850;
+    }
+
+    .cover-tile p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 9.9px;
+      line-height: 1.55;
+    }
+
+    .side-panel {
+      border-top: 2px solid var(--ink);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .side-row {
+      padding: 12px 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .side-row:first-child { border-top: 0; }
+
+    .side-label {
+      color: var(--muted);
+      font-size: 9.5px;
+      line-height: 1.3;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      font-weight: 850;
+    }
+
+    .side-value {
+      margin-top: 4px;
+      font-size: 14px;
+      line-height: 1.42;
+      font-weight: 800;
+    }
+
+    .side-value.small {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .cover-bottom {
+      position: absolute;
+      left: 66px;
+      right: 66px;
+      bottom: 52px;
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 18px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+    }
+
+    .micro-label {
+      color: var(--soft);
+      font-size: 9.5px;
+      line-height: 1.35;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      font-weight: 850;
+    }
+
+    .micro-value {
+      margin-top: 5px;
+      font-size: 11px;
+      line-height: 1.45;
+      font-weight: 700;
+    }
+
+    .page-title {
+      margin: 26px 0 16px;
+      display: grid;
+      grid-template-columns: 142px 1fr;
+      gap: 24px;
+      align-items: start;
+    }
+
+    .kicker {
+      color: var(--muted);
+      font-size: 9.5px;
+      font-weight: 850;
+      letter-spacing: .1em;
+      text-transform: uppercase;
+      line-height: 1.4;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 22px;
+      line-height: 1.22;
+      font-weight: 850;
+    }
+
+    .intro {
+      display: grid;
+      grid-template-columns: 142px 1fr;
+      gap: 24px;
+      margin-bottom: 18px;
+    }
+
+    .intro p,
+    .body-copy {
+      margin: 0;
+      color: var(--muted);
+      font-size: 11.3px;
+      line-height: 1.72;
+    }
+
+    .rule {
+      height: 2px;
+      background: var(--ink);
+      margin: 16px 0;
+    }
+
+    .grid-2,
+    .grid-3 {
+      display: grid;
+      gap: 18px;
+    }
+
+    .grid-2 { grid-template-columns: 1fr 1fr; }
+    .grid-3 { grid-template-columns: 1fr 1fr 1fr; }
+
+    .module {
+      border-top: 2px solid var(--ink);
+      padding-top: 12px;
+      min-height: 0;
+    }
+
+    .module.soft {
+      border-top-color: var(--line);
+    }
+
+    .module h3 {
+      margin: 0 0 8px;
+      font-size: 14px;
+      line-height: 1.34;
+      font-weight: 850;
+    }
+
+    .module p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 10.6px;
+      line-height: 1.62;
+    }
+
+    .module ul,
+    .tight-list {
+      margin: 8px 0 0;
+      padding-left: 16px;
+      color: var(--muted);
+      font-size: 10.3px;
+      line-height: 1.55;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10.5px;
+      line-height: 1.42;
+    }
+
+    th,
+    td {
+      padding: 7px 7px;
+      border-top: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      color: var(--ink);
+      font-weight: 850;
+    }
+
+    td {
+      color: var(--muted);
+    }
+
+    td strong {
+      color: var(--ink);
+      font-weight: 850;
+    }
+
+    .commercial {
+      display: grid;
+      grid-template-columns: .95fr 1.05fr;
+      gap: 24px;
+      margin-top: 20px;
+    }
+
+    .price-stack {
+      border-top: 2px solid var(--ink);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .price-item {
+      padding: 14px 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .price-item:first-child { border-top: 0; }
+
+    .price-name {
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.35;
+      text-transform: uppercase;
+      letter-spacing: .08em;
+      font-weight: 850;
+    }
+
+    .price-value {
+      margin-top: 5px;
+      font-size: 20px;
+      line-height: 1.2;
+      font-weight: 850;
+    }
+
+    .price-note {
+      margin-top: 6px;
+      color: var(--muted);
+      font-size: 10.5px;
+      line-height: 1.5;
+    }
+
+    .phase {
+      display: grid;
+      grid-template-columns: 96px 1fr;
+      gap: 18px;
+      padding: 13px 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .phase:first-of-type { border-top: 2px solid var(--ink); }
+
+    .phase-no {
+      font-size: 13px;
+      font-weight: 850;
+      line-height: 1.25;
+    }
+
+    .phase h3 {
+      margin: 0 0 5px;
+      font-size: 13.5px;
+      line-height: 1.32;
+    }
+
+    .phase p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 10.5px;
+      line-height: 1.58;
+    }
+
+    .output {
+      margin-top: 6px;
+      color: var(--ink);
+      font-size: 10.2px;
+      line-height: 1.55;
+      font-weight: 750;
+    }
+
+    .note {
+      margin-top: 18px;
+      padding-top: 12px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 10.5px;
+      line-height: 1.62;
+    }
+
+    .validation-strip {
+      margin-top: 20px;
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 14px;
+      border-top: 2px solid var(--ink);
+      padding-top: 12px;
+    }
+
+    .validation-item {
+      border-top: 1px solid var(--line);
+      padding-top: 10px;
+    }
+
+    .validation-item .num {
+      font-size: 18px;
+      line-height: 1.2;
+      font-weight: 850;
+    }
+
+    .validation-item .label {
+      margin-top: 5px;
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.5;
+      padding: 0;
+    }
+
+    .footer {
+      position: absolute;
+      left: 66px;
+      right: 66px;
+      bottom: 32px;
+      display: flex;
+      justify-content: space-between;
+      gap: 20px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+      color: var(--soft);
+      font-size: 9px;
+      line-height: 1.4;
+    }
+
+    @page {
+      size: A4;
+      margin: 15mm 18mm 14mm;
+    }
+
+    @media print {
+      html,
+      body {
+        width: auto;
+        min-height: 0;
+        padding: 0;
+        background: white;
+      }
+
+      body {
+        color: var(--ink);
+      }
+
+      .page {
+        width: auto;
+        height: auto;
+        min-height: 0;
+        margin: 0;
+        padding: 0;
+        box-shadow: none;
+        page-break-after: auto;
+        break-after: auto;
+        overflow: visible;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+
+      main.page {
+        min-height: 268mm;
+        break-after: page;
+        page-break-after: always;
+        display: flex;
+        flex-direction: column;
+      }
+
+      main.page .cover {
+        margin-top: 34mm;
+      }
+
+      .cover-brief {
+        margin-top: 18mm;
+      }
+
+      .cover-bottom {
+        position: static;
+        margin-top: auto;
+      }
+
+      .page + .page {
+        margin-top: 9mm;
+      }
+
+      section.page:nth-of-type(2),
+      section.page:nth-of-type(3),
+      section.page:nth-of-type(4),
+      section.page:nth-of-type(5) {
+        break-before: page;
+        page-break-before: always;
+      }
+
+      .doc-head {
+        padding-bottom: 4mm;
+        margin-bottom: 7mm;
+        break-after: avoid;
+      }
+
+      .page-title {
+        margin: 0 0 5mm;
+        break-after: avoid;
+      }
+
+      .intro,
+      .grid-2,
+      .grid-3,
+      .commercial,
+      table,
+      .phase,
+      .module,
+      .note {
+        break-inside: avoid;
+      }
+
+      .footer {
+        position: static;
+        margin-top: 5mm;
+      }
+
+      section.page .footer {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="ManDoNothing logo">
+      <div class="brand">
+        <div>
+          <div class="brand-title">ManDoNothing / Operation Forge</div>
+          <div class="brand-sub">AI business efficiency and content automation consulting</div>
+        </div>
+        <div class="doc-type">Consulting Proposal<br>For Client Review</div>
+      </div>
+    </header>
+
+    <section class="cover">
+      <div>
+        <h1>电商 AI 业务优化与内容生产自动化顾问合作方案</h1>
+        <div class="cover-en">E-commerce AI Business Optimization & Content Production Automation Consulting</div>
+        <div class="cover-rule"></div>
+        <p class="cover-copy">
+          面向盈舟贸易的 3 个月轻量顾问合作方案。重点不是一开始建设大型系统，也不是每月代运营或批量制作素材，而是先把业务流程、数据条件、内容生产流程和 AI 自动化机会梳理清楚，形成可落地的试点方案与后续建设报价依据。
+        </p>
+      </div>
+
+      <aside class="side-panel">
+        <div class="side-row">
+          <div class="side-label">Client</div>
+          <div class="side-value">盈舟贸易<br>Yingzhou Trading</div>
+        </div>
+        <div class="side-row">
+          <div class="side-label">Phase</div>
+          <div class="side-value">3 个月诊断与试点设计</div>
+        </div>
+        <div class="side-row">
+          <div class="side-label">Fee</div>
+          <div class="side-value">RMB 35,000 / 月</div>
+          <div class="side-value small">首期总额 RMB 105,000，每月预付</div>
+        </div>
+        <div class="side-row">
+          <div class="side-label">Delivery Rhythm</div>
+          <div class="side-value">4 天现场 / 月<br>1 次远程会议 / 月</div>
+        </div>
+      </aside>
+    </section>
+
+    <section class="cover-brief">
+      <div class="brief-heading">Service Definition<br>服务定义</div>
+      <p class="brief-copy">
+        本方案是一项电商公司的 AI 业务效率与内容生产效率前期诊断服务。交付重点是把流程、数据、内容生产、工具选型、人工审核和后续建设路径梳理成可执行方案；不是直接承诺完整系统开发，也不是每月代做素材或代运营。
+      </p>
+    </section>
+
+    <section class="cover-grid">
+      <div class="cover-tile">
+        <h3>业务流程诊断</h3>
+        <p>梳理订单、商品、库存、客服、投放复盘、经营报表和利润核算中的重复人工与数据断点。</p>
+      </div>
+      <div class="cover-tile">
+        <h3>内容生产自动化</h3>
+        <p>盘点商品图、短视频脚本、广告素材变体、内容选题、素材库和审核流程的 AI 提效机会。</p>
+      </div>
+      <div class="cover-tile">
+        <h3>试点方案设计</h3>
+        <p>在 3 个月内筛选 1-2 个优先试点方向，明确 MVP、数据条件、素材条件和后续报价依据。</p>
+      </div>
+      <div class="cover-tile">
+        <h3>范围边界控制</h3>
+        <p>本阶段不包含完整开发、大批量设计、短视频代剪、广告账户托管、投放代运营或外部成本。</p>
+      </div>
+    </section>
+
+    <div class="cover-bottom">
+      <div>
+        <div class="micro-label">Positioning</div>
+        <div class="micro-value">AI 业务效率 + 内容生产效率前期诊断与试点设计</div>
+      </div>
+      <div>
+        <div class="micro-label">Boundary</div>
+        <div class="micro-value">不是代运营、不是批量设计外包、不是完整系统开发</div>
+      </div>
+      <div>
+        <div class="micro-label">Validity</div>
+        <div class="micro-value">自出具日起 30 日内有效，最终以双方签署文件为准</div>
+      </div>
+    </div>
+  </main>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 01</div></div>
+        <div class="doc-type">Context</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">Why This Matters</div>
+      <h2>为什么电商客户需要把“业务效率”和“内容效率”一起诊断</h2>
+    </div>
+
+    <div class="intro">
+      <div class="kicker">Working thesis</div>
+      <p>
+        电商公司的 AI 机会通常不是单点工具替换，而是由运营流程、数据质量、内容生产、投放复盘和人工审核共同决定。如果只看系统，不看内容生产，客户很难感知短期价值；如果只做内容素材，又容易变成代运营或设计外包。
+      </p>
+    </div>
+
+    <div class="grid-3">
+      <section class="module">
+        <h3>业务流程存在重复劳动</h3>
+        <p>订单、商品、库存、客服、投放复盘、经营报表和利润核算中，往往存在大量跨表格、跨后台、跨人员的重复操作。</p>
+        <ul>
+          <li>人工汇总报表</li>
+          <li>异常发现滞后</li>
+          <li>复盘依赖经验</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>内容生产越来越成为瓶颈</h3>
+        <p>商品主图、场景图、短视频脚本、口播稿、广告素材变体、内容选题和平台适配，都会影响转化和投放效率。</p>
+        <ul>
+          <li>素材产能不足</li>
+          <li>爆款经验难复用</li>
+          <li>平台表达差异大</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>AI 需要被放进流程，而不是单独购买工具</h3>
+        <p>AI 工具可以生成图片、文案、脚本和分析，但客户仍需要数据输入、品牌规则、人工审核、发布流程和效果反馈。</p>
+        <ul>
+          <li>AI 负责生成与提效</li>
+          <li>人负责审核与发布</li>
+          <li>流程负责持续复用</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="rule"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>客户容易感知的价值</th>
+          <th>顾问阶段应该交付的判断</th>
+          <th>不应在本阶段承诺的事项</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>哪些流程能减少重复人工、减少跨表格操作、提高复盘速度。</td>
+          <td>业务流程图、系统与数据来源清单、AI 机会地图、试点优先级。</td>
+          <td>完整 ERP / CRM / 数据中台建设。</td>
+        </tr>
+        <tr>
+          <td>哪些商品图、广告图、短视频脚本和内容选题能用 AI 提效。</td>
+          <td>内容生产流程盘点、Prompt 模板方向、素材库与审核流程建议。</td>
+          <td>每月大量图片、视频、详情页或广告素材制作。</td>
+        </tr>
+        <tr>
+          <td>哪些试点最适合先做，后续预算和技术路径是什么。</td>
+          <td>1-2 个试点方案、数据/素材/接口需求、后续 SOW 与报价依据。</td>
+          <td>未经需求澄清直接承诺开发周期、ROI 或平台投放结果。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>盈舟贸易顾问合作方案</span></div>
+  </section>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 02</div></div>
+        <div class="doc-type">Service Model</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">Service Architecture</div>
+      <h2>本阶段的服务结构：五个诊断模块，一个试点出口</h2>
+    </div>
+
+    <div class="intro">
+      <div class="kicker">Operating model</div>
+      <p>
+        本阶段不是从“我要开发什么系统”开始，而是从“哪些环节值得优化、哪些数据可用、哪些内容流程可复制、哪些 AI 自动化可控”开始。3 个月结束时，应形成一个可执行的业务 AI 或内容 AI 试点方向。
+      </p>
+    </div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>模块</th>
+          <th>诊断内容</th>
+          <th>输出形式</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>1. 业务流程诊断</strong></td>
+          <td>订单、商品、库存、客服、投放复盘、经营报表、财务与利润核算。</td>
+          <td>流程梳理、痛点清单、重复劳动识别。</td>
+        </tr>
+        <tr>
+          <td><strong>2. 系统与数据盘点</strong></td>
+          <td>现有后台、表格、报表、数据来源、字段质量、数据流转方式。</td>
+          <td>系统与数据来源清单、数据条件评估。</td>
+        </tr>
+        <tr>
+          <td><strong>3. 内容生产流程诊断</strong></td>
+          <td>商品图、场景图、详情页素材、短视频脚本、广告素材、内容选题。</td>
+          <td>内容流程图、素材瓶颈、可自动化环节。</td>
+        </tr>
+        <tr>
+          <td><strong>4. AI 机会评估</strong></td>
+          <td>业务 AI、内容 AI、客服辅助、报表自动化、投放复盘、素材变体。</td>
+          <td>价值/难度/风险/优先级评估表。</td>
+        </tr>
+        <tr>
+          <td><strong>5. 试点方案设计</strong></td>
+          <td>选择 1-2 个优先场景，明确流程、素材、数据、权限、审核和后续建设范围。</td>
+          <td>MVP 建议、自动化流程方案、后续 SOW 与报价基础。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="commercial">
+      <section class="module">
+        <h3>顾问合作中可以包含的内容</h3>
+        <ul>
+          <li>业务访谈与流程梳理。</li>
+          <li>系统、表格、报表和数据来源盘点。</li>
+          <li>商品图片、短视频、广告素材生产流程盘点。</li>
+          <li>AI 工具选型建议和 Prompt 模板方向。</li>
+          <li>1-2 个小型自动化流程原型设计。</li>
+          <li>少量 AI 生成样例，用于验证流程可行性。</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>顾问合作中必须控制的边界</h3>
+        <ul>
+          <li>不承诺每月代剪视频、代做广告图或代运营。</li>
+          <li>不托管投放账户，不承担广告投放费用。</li>
+          <li>不包含商业拍摄、模特、达人、摄影棚等成本。</li>
+          <li>不包含完整系统开发、生产部署或深度 API 对接。</li>
+          <li>不替代客户内部对品牌、合规、功效表达和平台规则的审核。</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>服务结构</span></div>
+  </section>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 03</div></div>
+        <div class="doc-type">Content Automation</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">Content Module</div>
+      <h2>内容生产自动化诊断：从“做素材”转为“设计可复用生产流程”</h2>
+    </div>
+
+    <div class="intro">
+      <div class="kicker">Important distinction</div>
+      <p>
+        本模块不是把顾问服务变成内容代工，而是帮助客户识别哪些内容生产环节可以标准化、模板化、批量生成和人工审核。客户后续可以选择建设工具、购买第三方工具、或建立内部 SOP。
+      </p>
+    </div>
+
+    <div class="grid-2">
+      <section class="module">
+        <h3>商品图片与详情页素材</h3>
+        <p>诊断商品主图、场景图、背景替换、详情页素材、活动图和商品卖点视觉化的生产流程。</p>
+        <ul>
+          <li>商品图换背景与场景化方向。</li>
+          <li>详情页素材变体与卖点表达。</li>
+          <li>品牌风格、清晰度、构图和平台规范检查。</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>短视频脚本与分镜</h3>
+        <p>诊断短视频选题、商品卖点脚本、分镜、口播稿、字幕和剪辑流程，明确哪些步骤适合 AI 参与。</p>
+        <ul>
+          <li>短视频脚本结构和卖点提炼。</li>
+          <li>分镜模板、口播稿和字幕生成。</li>
+          <li>概念样片或脚本分镜验证。</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>广告素材与文案变体</h3>
+        <p>诊断广告图、广告文案、创意角度、轮播素材、短视频广告脚本和平台差异化表达。</p>
+        <ul>
+          <li>广告文案和版式方向变体。</li>
+          <li>不同平台内容适配。</li>
+          <li>投放复盘反馈如何回流到素材生产。</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>素材库、内容日历与审核机制</h3>
+        <p>诊断历史爆款素材、商品图、视频、投放素材和品牌规范如何分类、复用和审核。</p>
+        <ul>
+          <li>素材库标签体系和复用规则。</li>
+          <li>内容选题日历和活动节点策划。</li>
+          <li>禁用词、夸大宣传、价格承诺和品牌一致性审核。</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="note">
+      如需在顾问阶段制作样例素材，建议仅作为流程验证，不作为批量交付。建议控制在：商品图方向 10 张以内、短视频方向 1-2 条概念样片或脚本分镜、广告素材方向 3-5 组文案或版式方向。最终数量以双方书面确认的 SOW 为准。
+    </div>
+
+    <div class="validation-strip">
+      <div class="validation-item">
+        <div class="num">10 张以内</div>
+        <div class="label">商品图方向，仅用于验证换背景、场景图、详情页素材变体流程。</div>
+      </div>
+      <div class="validation-item">
+        <div class="num">1-2 条</div>
+        <div class="label">短视频方向，仅限概念样片、脚本分镜或口播稿结构验证。</div>
+      </div>
+      <div class="validation-item">
+        <div class="num">3-5 组</div>
+        <div class="label">广告素材方向，用于验证文案角度、版式方向和人工审核流程。</div>
+      </div>
+    </div>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>内容生产自动化模块</span></div>
+  </section>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 04</div></div>
+        <div class="doc-type">Roadmap</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">3-Month Roadmap</div>
+      <h2>三个月工作安排与阶段产出</h2>
+    </div>
+
+    <section class="phase">
+      <div class="phase-no">Month 1<br>第 1 月</div>
+      <div>
+        <h3>业务与内容生产现状诊断</h3>
+        <p>访谈管理层、运营、客服、商品、投放、仓储、财务和内容相关人员；梳理订单、商品、库存、客服、投放、报表等核心业务流程；盘点当前使用的系统、工具、表格和数据来源；梳理图片、短视频、广告素材、内容选题的生产流程。</p>
+        <div class="output">产出：业务流程初步梳理、系统与数据来源清单、内容生产流程初步梳理、主要业务痛点清单、初步 AI 优化机会地图。</div>
+      </div>
+    </section>
+
+    <section class="phase">
+      <div class="phase-no">Month 2<br>第 2 月</div>
+      <div>
+        <h3>AI 机会评估与优先级排序</h3>
+        <p>分析业务 AI 和内容 AI 场景可行性；评估每个场景的业务价值、数据条件、实现难度和风险；筛选 3-5 个候选优化方向；推荐 1-2 个优先试点场景；初步设计商品图生成、短视频脚本生成、广告素材变体生成等流程。</p>
+        <div class="output">产出：AI 机会优先级表、候选试点场景说明、数据与系统条件评估、内容生产自动化建议、推荐试点方向。</div>
+      </div>
+    </section>
+
+    <section class="phase">
+      <div class="phase-no">Month 3<br>第 3 月</div>
+      <div>
+        <h3>试点方案与后续建设建议</h3>
+        <p>明确最适合优先落地的试点场景；设计 MVP 系统或自动化流程方案；梳理系统建设所需数据、权限、接口和业务规则；梳理内容自动化所需素材、品牌规范、平台规则和人工审核流程；形成后续系统建设或内容自动化建设 SOW 与报价。</p>
+        <div class="output">产出：推荐试点方案、系统 MVP 建设建议、内容生产自动化试点建议、数据/素材/接口需求清单、后续建设路线图、正式报价依据。</div>
+      </div>
+    </section>
+
+    <div class="rule"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>可能优先评估的试点方向</th>
+          <th>说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>每日经营日报自动化</td><td>减少人工汇总，提升管理层复盘速度。</td></tr>
+        <tr><td>商品爆品 / 滞销分析</td><td>结合商品、订单、库存、投放和内容表现进行判断。</td></tr>
+        <tr><td>客服知识库与客服辅助 Agent</td><td>提升常见问题响应一致性，保留人工确认。</td></tr>
+        <tr><td>商品图片批量生成与优化流程</td><td>建立商品图、场景图和详情素材的模板化生产流程。</td></tr>
+        <tr><td>短视频脚本与分镜自动化</td><td>把商品卖点转成可复用脚本结构和分镜方向。</td></tr>
+        <tr><td>广告素材变体生成</td><td>支持不同平台、活动节点和投放角度的素材变体设计。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>三个月路线图</span></div>
+  </section>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 05</div></div>
+        <div class="doc-type">Commercial</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">Commercial Terms</div>
+      <h2>报价、服务节奏与后续抵扣机制</h2>
+    </div>
+
+    <div class="commercial">
+      <section class="price-stack">
+        <div class="price-item">
+          <div class="price-name">Monthly Consulting Fee</div>
+          <div class="price-value">RMB 35,000 / 月</div>
+          <div class="price-note">每月预付；不含第三方软件、云服务、广告投放、拍摄、达人及其他外部成本。</div>
+        </div>
+        <div class="price-item">
+          <div class="price-name">Initial Term</div>
+          <div class="price-value">3 个月</div>
+          <div class="price-note">首期总金额 RMB 105,000。</div>
+        </div>
+        <div class="price-item">
+          <div class="price-name">On-site Rhythm</div>
+          <div class="price-value">4 天现场 / 月</div>
+          <div class="price-note">可连续 4 天、每月 2 次每次 2 天，或按业务访谈安排灵活调整。</div>
+        </div>
+        <div class="price-item">
+          <div class="price-name">Remote Meeting</div>
+          <div class="price-value">1 次 / 月</div>
+          <div class="price-note">约 60-90 分钟，用于管理层同步、阶段反馈和后续方向讨论。</div>
+        </div>
+      </section>
+
+      <section class="module">
+        <h3>后续建设费用抵扣机制</h3>
+        <p>若贵司在本顾问合作期结束后 90 天内，确认进入后续系统建设、内容自动化工具建设或 AI 应用开发项目，并签署独立合同，则本阶段已支付顾问服务费的一部分可用于抵扣后续建设费用。</p>
+        <ul>
+          <li>可抵扣比例：已支付顾问服务费的 30%。</li>
+          <li>首期 3 个月最高可抵扣金额：RMB 31,500。</li>
+          <li>抵扣仅适用于后续系统开发、自动化工具建设或 AI 应用开发项目。</li>
+          <li>抵扣不适用于第三方软件、云服务、服务器、外部 API、广告投放、拍摄、达人或其他代垫成本。</li>
+          <li>若后续未进入系统或自动化建设项目，本阶段顾问服务费不退还。</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="rule"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>后续可独立报价方向</th>
+          <th>典型范围</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>商品图自动化模板库</td><td>商品图换背景、场景图生成、详情页素材模板、批量生成规则。</td></tr>
+        <tr><td>短视频脚本生成工具</td><td>商品卖点输入、脚本结构、分镜、口播稿、字幕草稿。</td></tr>
+        <tr><td>商品卖点提炼 Agent</td><td>从商品资料、评价、竞品和历史素材中提炼卖点与内容角度。</td></tr>
+        <tr><td>广告素材生成工作流</td><td>广告文案、图片方向、短视频广告脚本、素材变体与审核流程。</td></tr>
+        <tr><td>素材库 + 标签系统</td><td>历史素材分类、标签、复用规则、爆款素材沉淀。</td></tr>
+        <tr><td>内容审核 / 违禁词检查 Agent</td><td>品牌一致性、平台规则、禁用词、夸大宣传和人工审核机制。</td></tr>
+      </tbody>
+    </table>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>商业条款</span></div>
+  </section>
+
+  <section class="page">
+    <header class="doc-head">
+      <img class="logo" src="../../../../brand/assets/logo-primary-1024.png" alt="">
+      <div class="brand">
+        <div><div class="brand-title">Operation Forge</div><div class="brand-sub">Proposal section 06</div></div>
+        <div class="doc-type">Scope Boundary</div>
+      </div>
+    </header>
+
+    <div class="page-title">
+      <div class="kicker">Included / Excluded</div>
+      <h2>本阶段包含范围、排除范围与客户配合事项</h2>
+    </div>
+
+    <div class="grid-2">
+      <section class="module">
+        <h3>本阶段包含</h3>
+        <ul>
+          <li>业务访谈、业务流程梳理、系统现状盘点。</li>
+          <li>数据来源盘点、AI 机会识别、优先级排序。</li>
+          <li>内容生产流程盘点与内容自动化机会识别。</li>
+          <li>商品图片、短视频、广告素材自动化试点设计。</li>
+          <li>工具选型建议、Prompt 模板方向、人工审核流程建议。</li>
+          <li>系统或自动化建设建议、阶段性文档输出、管理层沟通。</li>
+        </ul>
+      </section>
+
+      <section class="module">
+        <h3>本阶段不包含</h3>
+        <ul>
+          <li>完整系统开发、生产环境部署、长期运维。</li>
+          <li>ERP、CRM、电商平台后台定制开发或深度 API 对接。</li>
+          <li>数据中台完整建设、Agent 工作台开发、报表系统开发。</li>
+          <li>大批量图片制作、大批量短视频剪辑、商品详情页批量设计。</li>
+          <li>代运营、广告账户托管、广告投放费用。</li>
+          <li>拍摄、模特、达人、摄影棚等内容制作成本。</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="rule"></div>
+
+    <table>
+      <thead>
+        <tr>
+          <th>客户配合事项</th>
+          <th>说明</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>关键人员访谈时间</td><td>管理层、运营、客服、商品、投放、库存、仓储、财务和内容人员。</td></tr>
+        <tr><td>业务流程和系统资料</td><td>当前流程、表格、报表、系统截图、数据来源说明。</td></tr>
+        <tr><td>内容生产资料</td><td>商品图片、短视频、广告素材、历史投放素材、爆款内容样本。</td></tr>
+        <tr><td>品牌与平台规则</td><td>品牌规范、商品卖点、平台内容规则、禁用表达、审核标准。</td></tr>
+        <tr><td>数据样本</td><td>必要的数据样本可脱敏后提供；敏感数据不应直接提供给第三方工具，除非另行授权。</td></tr>
+        <tr><td>管理层沟通会议</td><td>每月一次阶段同步，用于确认优先级、排期、风险和后续方向。</td></tr>
+      </tbody>
+    </table>
+
+    <p class="note">
+      本方案为商业报价与服务说明框架，并非完整系统建设 SOW，也不构成代运营、设计外包或广告投放服务承诺。最终交付物、客户责任、验收标准、日期、付款安排与法律条款，均须以双方签署的 SOW 或服务协议为准。
+    </p>
+
+    <div class="footer"><span>ManDoNothing / Operation Forge</span><span>范围边界</span></div>
+  </section>
+</body>
+</html>

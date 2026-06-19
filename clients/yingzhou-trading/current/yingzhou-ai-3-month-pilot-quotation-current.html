@@ -1,0 +1,818 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>盈舟贸易 AI 业务优化与内容自动化三个月试点报价与执行计划</title>
+  <style>
+    :root {
+      --ink: #0D1117;
+      --graphite: #161A20;
+      --paper: #F7F4EF;
+      --white: #FFFFFF;
+      --line: #D9D7D2;
+      --muted: #6B7280;
+      --blue: #2F6FED;
+      --green: #16A34A;
+      --soft-blue: #EAF1FF;
+      --soft-gray: #F2F1EE;
+      --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Arial, sans-serif;
+      --font-mono: "IBM Plex Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html,
+    body {
+      margin: 0;
+      background: #e8e6e1;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      print-color-adjust: exact;
+      -webkit-print-color-adjust: exact;
+    }
+
+    body { padding: 24px 0; }
+
+    .page {
+      width: 210mm;
+      min-height: 297mm;
+      margin: 0 auto 24px;
+      padding: 22mm 20mm 18mm;
+      position: relative;
+      overflow: hidden;
+      background: var(--paper);
+      box-shadow: 0 16px 44px rgba(13, 17, 23, 0.16);
+      page-break-after: always;
+    }
+
+    .page:last-child { page-break-after: auto; }
+
+    @page {
+      size: A4;
+      margin: 0;
+    }
+
+    @media print {
+      body { padding: 0; background: var(--paper); }
+      .page { margin: 0; box-shadow: none; }
+    }
+
+    .logo {
+      width: 78px;
+      height: auto;
+      display: block;
+    }
+
+    .header {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: start;
+      gap: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1.5px solid var(--ink);
+    }
+
+    .brand-mark {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+      line-height: 1.45;
+    }
+
+    .brand-sub {
+      margin-top: 4px;
+      color: var(--muted);
+      font-size: 10px;
+      line-height: 1.5;
+    }
+
+    .doc-meta {
+      min-width: 130px;
+      color: var(--muted);
+      font-size: 9.5px;
+      line-height: 1.55;
+      text-align: right;
+      font-family: var(--font-mono);
+      text-transform: uppercase;
+    }
+
+    .cover-grid {
+      display: grid;
+      grid-template-columns: 1.15fr .85fr;
+      gap: 42px;
+      margin-top: 54px;
+    }
+
+    .eyebrow {
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: .18em;
+      text-transform: uppercase;
+    }
+
+    h1,
+    h2,
+    h3,
+    p { margin-top: 0; }
+
+    h1 {
+      margin: 18px 0 18px;
+      font-size: 35px;
+      line-height: 1.16;
+      font-weight: 850;
+      letter-spacing: 0;
+    }
+
+    h2 {
+      margin: 0 0 18px;
+      font-size: 22px;
+      line-height: 1.25;
+      font-weight: 850;
+    }
+
+    h3 {
+      margin: 0 0 8px;
+      font-size: 13px;
+      line-height: 1.35;
+      font-weight: 850;
+    }
+
+    p,
+    li,
+    td,
+    th {
+      font-size: 12px;
+      line-height: 1.72;
+    }
+
+    .lead {
+      max-width: 455px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.78;
+    }
+
+    .black-rule {
+      width: 100%;
+      height: 7px;
+      margin: 28px 0 26px;
+      background: var(--ink);
+    }
+
+    .side-panel {
+      border-top: 2px solid var(--ink);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .side-row {
+      padding: 13px 0;
+      border-top: 1px solid var(--line);
+    }
+
+    .side-row:first-child { border-top: 0; }
+
+    .label {
+      color: var(--muted);
+      font-size: 9px;
+      line-height: 1.35;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    .value {
+      margin-top: 5px;
+      font-size: 15px;
+      line-height: 1.4;
+      font-weight: 820;
+    }
+
+    .value.small {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .cover-tiles {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      margin-top: 44px;
+    }
+
+    .tile {
+      min-height: 128px;
+      padding-top: 12px;
+      border-top: 1.5px solid var(--ink);
+    }
+
+    .tile p {
+      margin-bottom: 0;
+      color: var(--muted);
+      font-size: 10.8px;
+      line-height: 1.62;
+    }
+
+    .footer {
+      position: absolute;
+      left: 20mm;
+      right: 20mm;
+      bottom: 12mm;
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 16px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 9px;
+      font-family: var(--font-mono);
+      letter-spacing: .04em;
+      text-transform: uppercase;
+    }
+
+    .section-head {
+      display: grid;
+      grid-template-columns: 128px 1fr;
+      gap: 24px;
+      padding-bottom: 14px;
+      margin-bottom: 22px;
+      border-bottom: 1.5px solid var(--ink);
+    }
+
+    .section-no {
+      color: var(--muted);
+      font-size: 10px;
+      font-family: var(--font-mono);
+      font-weight: 700;
+      letter-spacing: .12em;
+      text-transform: uppercase;
+    }
+
+    .callout {
+      padding: 16px 18px;
+      margin: 18px 0;
+      background: var(--soft-gray);
+      border-left: 4px solid var(--ink);
+    }
+
+    .callout.blue {
+      background: var(--soft-blue);
+      border-left-color: var(--blue);
+    }
+
+    .callout p { margin-bottom: 0; }
+
+    .metric-strip {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 14px;
+      margin: 18px 0 24px;
+    }
+
+    .metric {
+      min-height: 96px;
+      padding: 14px 14px 12px;
+      background: var(--white);
+      border: 1px solid var(--line);
+    }
+
+    .metric strong {
+      display: block;
+      margin-top: 8px;
+      color: var(--ink);
+      font-size: 19px;
+      line-height: 1.2;
+      font-weight: 850;
+    }
+
+    .metric span {
+      color: var(--muted);
+      font-size: 10.5px;
+      line-height: 1.45;
+    }
+
+    .price {
+      color: var(--blue);
+      font-family: var(--font-mono);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 22px;
+      background: var(--white);
+    }
+
+    th,
+    td {
+      padding: 10px 12px;
+      border: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: rgba(13, 17, 23, .045);
+      font-size: 10.5px;
+      font-weight: 850;
+      letter-spacing: .04em;
+    }
+
+    td:first-child { font-weight: 760; }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      margin-top: 12px;
+    }
+
+    .panel {
+      padding: 16px 16px 14px;
+      background: var(--white);
+      border: 1px solid var(--line);
+    }
+
+    .panel p,
+    .panel ul { margin-bottom: 0; }
+
+    ul {
+      margin: 0;
+      padding-left: 18px;
+    }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0;
+      margin-top: 18px;
+      border: 1px solid var(--line);
+      background: var(--white);
+    }
+
+    .flow-step {
+      min-height: 150px;
+      padding: 16px;
+      border-left: 1px solid var(--line);
+    }
+
+    .flow-step:first-child { border-left: 0; }
+
+    .flow-step .num {
+      color: var(--blue);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: .08em;
+    }
+
+    .flow-step p {
+      margin-bottom: 0;
+      color: var(--muted);
+      font-size: 11.2px;
+    }
+
+    .note {
+      color: var(--muted);
+      font-size: 10.6px;
+      line-height: 1.65;
+    }
+  </style>
+</head>
+<body>
+  <section class="page">
+    <header class="header">
+      <img class="logo" src="../../../../brand/assets/logo-primary.svg" alt="ManDoNothing logo">
+      <div>
+        <div class="brand-mark">ManDoNothing presents Operation Front</div>
+        <div class="brand-sub">AI Agent Infrastructure for Enterprise Operations</div>
+      </div>
+      <div class="doc-meta">Quotation + SOW<br>2026.06.18</div>
+    </header>
+
+    <div class="cover-grid">
+      <main>
+        <div class="eyebrow">Three-Month Pilot Proposal + Month-1 SOW</div>
+        <h1>盈舟贸易 AI 业务优化与内容自动化三个月试点报价与执行计划</h1>
+        <p class="lead">以三个月试点方式，优先跑通第一批可落地的 AI 业务优化与内容自动化流程；第一个月先完成现场调研、工具 / Prompt / Agent 导入、内部试用和建议书输出，再基于实际结果规划后续两个月。</p>
+        <div class="black-rule"></div>
+        <p class="lead"><strong>Human Thinks. Agents Execute.</strong><br>人为而治，让系统自动运行。</p>
+      </main>
+
+      <aside class="side-panel">
+        <div class="side-row">
+          <div class="label">Client</div>
+          <div class="value">盈舟贸易</div>
+        </div>
+        <div class="side-row">
+          <div class="label">Engagement</div>
+          <div class="value">三个月试点合作</div>
+        </div>
+        <div class="side-row">
+          <div class="label">Monthly Fee</div>
+          <div class="value price">¥68,000 / 月</div>
+        </div>
+        <div class="side-row">
+          <div class="label">Pilot Total</div>
+          <div class="value price">¥204,000</div>
+        </div>
+        <div class="side-row">
+          <div class="label">Valid For</div>
+          <div class="value small">7 天</div>
+        </div>
+      </aside>
+    </div>
+
+    <div class="cover-tiles">
+      <div class="tile">
+        <h3>先签试点</h3>
+        <p>降低决策门槛，用 3 个月快速验证业务价值和团队协作方式。</p>
+      </div>
+      <div class="tile">
+        <h3>先写细第一个月</h3>
+        <p>Week 1-4 明确现场驻点、工具导入、内部试用和月底建议书。</p>
+      </div>
+      <div class="tile">
+        <h3>再谈长期</h3>
+        <p>第一个月建议书作为后续两个月和长期合作的判断依据。</p>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span>ManDoNothing / Operation Front</span>
+      <span>01</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">01 / Summary</div>
+      <div>
+        <h2>合作摘要</h2>
+        <p class="note">本方案将三个月合作定义为一个可验证试点，并把第一个月执行计划细化为可交付、可复盘的 SOW 摘要。</p>
+      </div>
+    </header>
+
+    <div class="metric-strip">
+      <div class="metric">
+        <span>第一阶段目标</span>
+        <strong>跑通首批 AI 流程</strong>
+      </div>
+      <div class="metric">
+        <span>合作费用</span>
+        <strong class="price">¥68,000/月</strong>
+      </div>
+      <div class="metric">
+        <span>三个月合计</span>
+        <strong class="price">¥204,000</strong>
+      </div>
+    </div>
+
+    <div class="callout blue">
+      <p><strong>报价重点：</strong>客户购买的是三个月试点合作与首期系统化导入，不是按小时顾问服务。AI Content Agent 作为首期试点中的启动配置，帮助客户更快看到内容自动化的实际效果。</p>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>项目</th><th>说明</th><th>金额</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>AI 业务优化与内容自动化试点</td>
+          <td>三个月试点合作，包含诊断、流程分析、场景规划、第一个月建议书、落地辅导与管理层汇报。</td>
+          <td class="price">¥68,000/月</td>
+        </tr>
+        <tr>
+          <td>三个月试点总额</td>
+          <td>按月付款，降低一次性决策压力。</td>
+          <td class="price">¥204,000</td>
+        </tr>
+        <tr>
+          <td>AI Content Agent 启动配置</td>
+          <td>纳入首期试点范围，用于快速启动内容生产自动化能力。</td>
+          <td>首期包含</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3>客户信息</h3>
+        <table>
+          <tbody>
+            <tr><td>客户名称</td><td>盈舟贸易</td></tr>
+            <tr><td>报价日期</td><td>2026 年 6 月 17 日</td></tr>
+            <tr><td>合作类型</td><td>三个月试点合作</td></tr>
+            <tr><td>报价有效期</td><td>7 天</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h3>服务方</h3>
+        <table>
+          <tbody>
+            <tr><td>公司 / 顾问品牌</td><td>ManDoNothing</td></tr>
+            <tr><td>服务体系</td><td>Operation Front</td></tr>
+            <tr><td>服务定位</td><td>AI 业务优化与内容自动化试点导入</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span>Quotation / Three-Month Pilot</span>
+      <span>02</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">02 / Scope</div>
+      <div>
+        <h2>三个月试点范围</h2>
+        <p class="note">试点范围控制在能快速产生真实反馈的工作流上，先建立可验证的第一批成果。</p>
+      </div>
+    </header>
+
+    <table>
+      <thead>
+        <tr><th>模块</th><th>交付内容</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>诊断与场景选择</td>
+          <td>企业 AI 现状诊断、业务流程分析、内容生产流程分析、AI 应用机会地图、场景优先级规划。</td>
+        </tr>
+        <tr>
+          <td>流程与系统设计</td>
+          <td>AI 落地路线图、自动化工作流设计、企业知识库规划建议、AI Agent 规划方案、AI 工具选型建议。</td>
+        </tr>
+        <tr>
+          <td>试点落地与辅导</td>
+          <td>AI 试点项目设计、落地培训与辅导、关键流程复盘、管理层汇报材料。</td>
+        </tr>
+        <tr>
+          <td>内容自动化启动</td>
+          <td>AI Content Agent 启动配置，覆盖数字人视频、广告视频、图片生成、多语言内容与使用培训等首期能力。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>AI Content Agent 启动配置</h2>
+    <div class="callout">
+      <p>AI Content Agent 是三个月试点中的启动配置，用于帮助盈舟贸易把内容生产流程从“人工单点制作”推进到“人做判断、Agent 辅助生产、结果可复用”的工作方式。</p>
+    </div>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3>内容生成能力</h3>
+        <ul>
+          <li>数字人视频生成</li>
+          <li>AI 广告视频生成</li>
+          <li>AI 图片生成</li>
+          <li>AI 视频编辑</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>部署与转移</h3>
+        <ul>
+          <li>多语言内容生成</li>
+          <li>企业专属账号配置</li>
+          <li>Agent 部署指导</li>
+          <li>使用培训与试点复盘</li>
+        </ul>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span>Scope / Agent Configuration</span>
+      <span>03</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">03 / Month-1 Plan</div>
+      <div>
+        <h2>第一个月执行计划与建议书交付</h2>
+        <p class="note">群组文档更新后的核心变化：第一个月必须写细，并在月底形成管理层可用于判断后续投入方向的建议书。</p>
+      </div>
+    </header>
+
+    <div class="callout blue">
+      <p><strong>第一个月执行逻辑：</strong>现场调研 → 工具 / Prompt / Agent 导入 → 内部试用与流程调整 → 阶段总结与建议书输出。本月导入内容用于内部试用和流程验证，不等同于完整系统开发、生产环境部署或长期运维。</p>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>周次</th><th>工作重点</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 1 周</td>
+          <td>现场驻点与业务调研</td>
+          <td>进入客户现场，访谈管理层和关键业务人员，梳理业务流程、系统工具、数据来源和内容生产流程。</td>
+        </tr>
+        <tr>
+          <td>第 2 周</td>
+          <td>AI 工具 / Prompt / Agent 导入与团队培训</td>
+          <td>根据调研结果选择快速验证场景，导入轻量级 AI 工具、Prompt 模板或基础 Agent 工作流，并进行团队培训。</td>
+        </tr>
+        <tr>
+          <td>第 3 周</td>
+          <td>内部试用与流程优化</td>
+          <td>组织客户团队小范围试用，观察效果并优化输入格式、输出格式、人工审核节点和 Agent 流程。</td>
+        </tr>
+        <tr>
+          <td>第 4 周</td>
+          <td>阶段总结与建议书输出</td>
+          <td>汇总调研和试用结果，向管理层汇报问题、机会、优先级，并提交后续企划建议书。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="two-col">
+      <div class="panel">
+        <h3>服务执行节奏</h3>
+        <ul>
+          <li>现场工作：4 天 / 月，可连续安排，也可分为每月 2 次、每次 2 天。</li>
+          <li>管理层会议：1 次 / 月，远程会议，约 60-90 分钟。</li>
+          <li>后台工作：资料整理、内部分析、文档撰写、Prompt / Agent 工作流优化及方案准备。</li>
+        </ul>
+      </div>
+      <div class="panel">
+        <h3>月底交付重点</h3>
+        <ul>
+          <li>月度阶段总结。</li>
+          <li>AI 机会优先级建议。</li>
+          <li>推荐试点方向说明。</li>
+          <li>后续 MVP 建设建议。</li>
+          <li>《第一个月 AI 业务效率与内容生产自动化建议书》。</li>
+        </ul>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span>Month-1 SOW / Weekly Plan</span>
+      <span>04</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">04 / Month-1 Deliverables</div>
+      <div>
+        <h2>第一个月阶段产出与执行边界</h2>
+        <p class="note">这页用于把“做什么”和“不做什么”讲清楚，降低后续交付争议。</p>
+      </div>
+    </header>
+
+    <table>
+      <thead>
+        <tr><th>阶段</th><th>产出</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>第 1 周产出</td>
+          <td>业务访谈记录、核心流程初步梳理、系统 / 表格 / 数据来源清单、内容生产流程梳理、重复人工和效率瓶颈清单、初步 AI 优化机会清单。</td>
+        </tr>
+        <tr>
+          <td>第 2 周产出</td>
+          <td>AI 工具导入建议、第一批 Prompt 模板或基础 Agent 工作流说明、AI Content Agent 启动配置说明、团队培训记录、内部试用说明。</td>
+        </tr>
+        <tr>
+          <td>第 3 周产出</td>
+          <td>使用流程优化建议、输入资料格式和输出标准优化建议、内部试用反馈记录、少量样例输出、可继续推进与暂不建议推进的场景清单。</td>
+        </tr>
+        <tr>
+          <td>第 4 周产出</td>
+          <td>业务流程优化建议、AI 机会优先级建议、推荐试点方向说明、后续 MVP 建设建议、数据 / 素材 / 权限 / 接口需求清单、下阶段执行计划。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <p><strong>执行边界：</strong>第一个月导入的工具、Prompt 或 Agent 工作流主要用于内部试用和流程验证；不等同于完整系统开发、生产环境部署、批量素材交付或长期运维。若后续进入 MVP 或系统化建设，应基于第一个月建议书另行确认范围与报价。</p>
+    </div>
+
+    <div class="flow">
+      <div class="flow-step">
+        <div class="num">M1</div>
+        <h3>看清现状</h3>
+        <p>完成现场调研、流程梳理、系统与数据盘点，并导入轻量级 AI 工具或 AI Content Agent 启动配置。</p>
+      </div>
+      <div class="flow-step">
+        <div class="num">M2</div>
+        <h3>深化验证</h3>
+        <p>围绕第一个月筛选出的候选场景继续试用和优化，明确业务价值、数据条件、实现难度和风险。</p>
+      </div>
+      <div class="flow-step">
+        <div class="num">M3</div>
+        <h3>固化方案</h3>
+        <p>形成后续建设建议，包括优先方向、MVP 范围、所需数据权限、建设步骤、风险点、预算依据和后续 SOW 草案。</p>
+      </div>
+    </div>
+
+    <footer class="footer">
+      <span>Month-1 Deliverables / Boundaries</span>
+      <span>05</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">05 / Payment</div>
+      <div>
+        <h2>付款方式与保障机制</h2>
+        <p class="note">按月付款降低一次性决策压力；首月结束时用已完成成果判断是否继续推进。</p>
+      </div>
+    </header>
+
+    <table>
+      <thead>
+        <tr><th>付款节点</th><th>金额</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>合同签署后 5 个工作日内</td>
+          <td class="price">¥68,000</td>
+          <td>启动第 1 个月试点合作。</td>
+        </tr>
+        <tr>
+          <td>第 2 个月开始前</td>
+          <td class="price">¥68,000</td>
+          <td>继续推进流程设计、内容自动化与试点落地。</td>
+        </tr>
+        <tr>
+          <td>第 3 个月开始前</td>
+          <td class="price">¥68,000</td>
+          <td>完成试点复盘、管理层汇报与后续合作建议。</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <p><strong>首月满意保障：</strong>如客户在首月结束后认为试点方向与企业目标明显不匹配，可终止后续合作，无需支付后续月份费用；已完成服务部分不退款。</p>
+    </div>
+
+    <ul>
+      <li>双方将在首月结束时基于已完成诊断、场景选择与启动配置评估是否继续推进。</li>
+      <li>如继续合作，后续两个月按既定试点范围推进。</li>
+      <li>如需新增大型系统建设、复杂集成、跨平台深度开发或生产级 SLA，双方另行确认范围与费用。</li>
+    </ul>
+
+    <footer class="footer">
+      <span>Payment / Assurance</span>
+      <span>06</span>
+    </footer>
+  </section>
+
+  <section class="page">
+    <header class="section-head">
+      <div class="section-no">06 / Long-Term Path</div>
+      <div>
+        <h2>三个月后的长期合作路径</h2>
+        <p class="note">试点不是终点，而是后续六个月持续优化合作的证据基础。</p>
+      </div>
+    </header>
+
+    <div class="flow">
+      <div class="flow-step">
+        <div class="num">01</div>
+        <h3>试点复盘</h3>
+        <p>评估三个月试点中已跑通的 AI 内容生产流程、业务优化机会、团队使用反馈与投入产出。</p>
+      </div>
+      <div class="flow-step">
+        <div class="num">02</div>
+        <h3>持续优化合作</h3>
+        <p>进入 6 个月持续优化合作，扩展内容生产工作流、Agent 流程固化、企业知识库沉淀、跨平台内容运营自动化。</p>
+      </div>
+      <div class="flow-step">
+        <div class="num">03</div>
+        <h3>长期系统化</h3>
+        <p>逐步形成企业级 AI 运营体系，让内容、流程、知识库和 Agent 协作机制稳定复用。</p>
+      </div>
+    </div>
+
+    <h2 style="margin-top: 32px;">特别说明</h2>
+    <table>
+      <tbody>
+        <tr><td>服务性质</td><td>本项目属于企业 AI 咨询、流程设计与试点落地辅导服务。</td></tr>
+        <tr><td>Agent 配置</td><td>AI Content Agent 启动配置纳入首期试点范围，不作为独立售卖产品承诺。</td></tr>
+        <tr><td>项目重点</td><td>帮助企业建立长期可持续的 AI 运营体系、自动化工作流体系及 Agent 应用体系。</td></tr>
+        <tr><td>最终边界</td><td>最终服务范围、交付标准及验收标准以双方正式签署的服务协议为准。</td></tr>
+      </tbody>
+    </table>
+
+    <footer class="footer">
+      <span>Long-Term Path / Notes</span>
+      <span>07</span>
+    </footer>
+  </section>
+</body>
+</html>

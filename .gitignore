@@ -1,0 +1,11 @@
+.DS_Store
+.gstack/
+.omx/
+.tmp-*.png
+.deck-*.png
+.slides-*.png
+node_modules/
+dist/
+build/
+.env
+.env.*
