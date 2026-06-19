@@ -1,0 +1,2872 @@
+<!doctype html>
+<html lang="zh-Hans" class="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>保险业务执行层 | Nova 提案</title>
+  <style>
+    :root {
+      --ink: #0d1117;
+      --graphite: #171a1f;
+      --paper: #f7f4ef;
+      --paper-2: #eee8df;
+      --white: #ffffff;
+      --line: #d8d2c8;
+      --muted: #667085;
+      --blue: #2f6fed;
+      --blue-soft: #dfe9ff;
+      --rust: #b46a38;
+      --rust-soft: #f0dfd2;
+      --green: #4f7d5a;
+      --slide-w: min(100vw, calc(100vh * 16 / 9));
+      --slide-h: calc(var(--slide-w) * 9 / 16);
+      --body: "Avenir 下一页", "Inter", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      --mono: "IBM Plex Mono", "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      overflow: hidden;
+      background: #101318;
+      color: var(--ink);
+      font-family: var(--body);
+    }
+
+    .shell {
+      width: 100vw;
+      height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+
+    .deck {
+      position: relative;
+      width: var(--slide-w);
+      height: var(--slide-h);
+      overflow: hidden;
+      background: var(--paper);
+      box-shadow: 0 28px 90px rgba(0, 0, 0, 0.38);
+    }
+
+    .slide {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 24px;
+      padding: 46px 58px 36px;
+      opacity: 0;
+      transform: translateX(26px);
+      pointer-events: none;
+      transition: opacity 300ms ease, transform 300ms ease;
+      background: var(--paper);
+    }
+
+    .slide.active {
+      opacity: 1;
+      transform: translateX(0);
+      pointer-events: auto;
+      z-index: 2;
+    }
+
+    .topbar,
+    .footbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand img {
+      width: 34px;
+      height: auto;
+      display: block;
+    }
+
+    .rule {
+      height: 1px;
+      background: var(--line);
+      flex: 1;
+      opacity: 0.9;
+    }
+
+    .kicker {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+    }
+
+    h1,
+    h2,
+    h3,
+    p {
+      margin: 0;
+    }
+
+    h1 {
+      font-family: var(--body);
+      font-size: clamp(50px, 5vw, 76px);
+      line-height: 0.98;
+      font-weight: 780;
+      letter-spacing: 0;
+      max-width: 760px;
+    }
+
+    h2 {
+      font-size: clamp(31px, 3vw, 44px);
+      line-height: 1.08;
+      font-weight: 760;
+      letter-spacing: 0;
+      max-width: 1120px;
+    }
+
+    h3 {
+      font-size: 21px;
+      line-height: 1.25;
+      font-weight: 740;
+    }
+
+    .lead {
+      font-size: 24px;
+      line-height: 1.5;
+      max-width: 820px;
+      color: inherit;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .slide-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 0.42fr 0.58fr;
+      gap: 34px;
+      align-items: stretch;
+    }
+
+    .slide-grid.wide-left {
+      grid-template-columns: 0.52fr 0.48fr;
+    }
+
+    .narrative {
+      min-width: 0;
+      display: grid;
+      align-content: start;
+      gap: 20px;
+    }
+
+    .title-block {
+      display: grid;
+      gap: 12px;
+    }
+
+    .exhibit {
+      min-width: 0;
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.56);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .exhibit-label {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      z-index: 2;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .so-what {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+      display: grid;
+      grid-template-columns: 90px 1fr;
+      gap: 12px;
+      align-items: start;
+      font-size: 16px;
+      line-height: 1.42;
+      color: var(--muted);
+    }
+
+    .so-what {
+      display: none !important;
+    }
+
+    .slide:not(.cover) {
+      grid-template-rows: auto 1fr;
+    }
+
+    .so-what strong {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--blue);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      padding-top: 4px;
+    }
+
+    .fact-stack {
+      display: grid;
+      gap: 10px;
+    }
+
+    .fact {
+      border-left: 3px solid var(--blue);
+      background: rgba(255, 255, 255, 0.62);
+      padding: 14px 16px;
+      display: grid;
+      gap: 4px;
+    }
+
+    .fact.rust {
+      border-color: var(--rust);
+    }
+
+    .fact .label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .fact .value {
+      font-size: 18px;
+      line-height: 1.35;
+      font-weight: 680;
+    }
+
+    .company-body {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 20px;
+    }
+
+    .company-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 0.92fr 1.08fr;
+      gap: 28px;
+      align-items: stretch;
+    }
+
+    .company-statement {
+      background: #0d1117;
+      color: var(--white);
+      padding: 30px;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 24px;
+    }
+
+    .company-statement .kicker,
+    .company-statement .statement-meta {
+      color: rgba(255, 255, 255, 0.66);
+    }
+
+    .company-statement h2 {
+      color: var(--white);
+      font-size: 42px;
+      line-height: 1.04;
+    }
+
+    .statement-meta {
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      line-height: 1.45;
+    }
+
+    .company-tiles {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+    }
+
+    .company-tile {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.68);
+      padding: 18px;
+      display: grid;
+      align-content: start;
+      gap: 10px;
+    }
+
+    .company-tile.rust {
+      border-color: #d7bba6;
+      background: rgba(240, 223, 210, 0.68);
+    }
+
+    .company-tile.dark {
+      background: #0d1117;
+      border-color: #0d1117;
+      color: var(--white);
+    }
+
+    .company-tile .num {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+    }
+
+    .company-tile.dark .num,
+    .company-tile.dark p {
+      color: rgba(255, 255, 255, 0.66);
+    }
+
+    .company-tile p {
+      font-size: 17px;
+      line-height: 1.38;
+      color: var(--muted);
+    }
+
+    .agented-strip {
+      border: 1px solid var(--line);
+      background: var(--white);
+      display: grid;
+      grid-template-columns: 1fr auto 1fr auto 1fr;
+      align-items: center;
+      gap: 14px;
+      padding: 16px 18px;
+    }
+
+    .agented-strip strong {
+      font-size: 18px;
+      line-height: 1.2;
+    }
+
+    .agented-strip span {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .agented-arrow {
+      width: 42px;
+      height: 1px;
+      background: var(--blue);
+      position: relative;
+    }
+
+    .agented-arrow::after {
+      content: "";
+      position: absolute;
+      right: 0;
+      top: -4px;
+      border-left: 8px solid var(--blue);
+      border-top: 4px solid transparent;
+      border-bottom: 4px solid transparent;
+    }
+
+    .state-machine-exhibit,
+    .reframe-exhibit {
+      min-width: 0;
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.62);
+      padding: 28px;
+      display: grid;
+      align-content: stretch;
+      gap: 18px;
+      position: relative;
+    }
+
+    .state-machine-exhibit {
+      padding-top: 42px;
+    }
+
+    .state-rail {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0;
+      border: 1px solid var(--line);
+      background: var(--white);
+      min-width: 0;
+    }
+
+    .state-step {
+      min-height: 74px;
+      min-width: 0;
+      padding: 12px 14px 12px 56px;
+      border-bottom: 1px solid var(--line);
+      display: grid;
+      align-content: start;
+      gap: 4px;
+      position: relative;
+    }
+
+    .state-step:last-child {
+      border-bottom: 0;
+    }
+
+    .state-step::after {
+      content: "";
+      position: absolute;
+      left: 20px;
+      bottom: -7px;
+      width: 12px;
+      height: 12px;
+      background: var(--blue);
+      z-index: 2;
+    }
+
+    .state-step:last-child::after {
+      display: none;
+    }
+
+    .state-step.rust::after {
+      background: var(--rust);
+    }
+
+    .state-step .index,
+    .reframe-card .index {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .state-step .index {
+      position: absolute;
+      left: 16px;
+      top: 14px;
+    }
+
+    .state-step strong {
+      font-size: 17px;
+      line-height: 1.15;
+    }
+
+    .state-step p {
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    .state-foundation {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+
+    .foundation-pill {
+      border-top: 3px solid var(--blue);
+      background: rgba(233, 240, 255, 0.72);
+      padding: 12px;
+      display: grid;
+      gap: 5px;
+    }
+
+    .foundation-pill.rust {
+      border-top-color: var(--rust);
+      background: rgba(240, 223, 210, 0.72);
+    }
+
+    .foundation-pill strong {
+      font-size: 14px;
+      line-height: 1.2;
+    }
+
+    .foundation-pill span {
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.3;
+      color: var(--muted);
+    }
+
+    .reframe-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+      align-items: stretch;
+      min-height: 0;
+    }
+
+    .reframe-card {
+      border: 1px solid var(--line);
+      background: var(--white);
+      padding: 16px;
+      display: grid;
+      grid-template-rows: auto auto auto;
+      gap: 10px;
+    }
+
+    .reframe-card.dark {
+      background: #0d1117;
+      border-color: #0d1117;
+      color: var(--white);
+    }
+
+    .reframe-card.dark .index,
+    .reframe-card.dark li,
+    .reframe-card.dark .outcome {
+      color: rgba(255, 255, 255, 0.68);
+    }
+
+    .reframe-card h3 {
+      font-size: 22px;
+    }
+
+    .reframe-card ul {
+      margin: 0;
+      padding-left: 18px;
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.35;
+    }
+
+    .reframe-card .outcome {
+      border-top: 1px solid var(--line);
+      padding-top: 12px;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .reframe-card.dark .outcome {
+      border-top-color: rgba(255, 255, 255, 0.22);
+    }
+
+    .reframe-shift {
+      min-height: 30px;
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--blue);
+    }
+
+    .reframe-shift::before,
+    .reframe-shift::after {
+      content: "";
+      display: block;
+      width: 120px;
+      height: 1px;
+      background: var(--line);
+    }
+
+    .authority-band {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      border: 1px solid var(--line);
+      background: var(--white);
+    }
+
+    .authority-band div {
+      padding: 14px 16px;
+      border-right: 1px solid var(--line);
+      display: grid;
+      gap: 6px;
+    }
+
+    .authority-band div:last-child {
+      border-right: 0;
+    }
+
+    .authority-band strong {
+      font-size: 15px;
+    }
+
+    .authority-band span {
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.3;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    html.zh {
+      --body: "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", "Avenir 下一页", "Inter", "Helvetica Neue", Arial, sans-serif;
+      --mono: "IBM Plex Mono", "JetBrains Mono", "SFMono-Regular", "PingFang SC", Menlo, Consolas, monospace;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    html.zh h1 {
+      font-size: clamp(48px, 4.6vw, 70px);
+      line-height: 1.08;
+      font-weight: 760;
+    }
+
+    html.zh h2 {
+      font-size: clamp(28px, 2.55vw, 39px);
+      line-height: 1.16;
+      font-weight: 740;
+    }
+
+    html.zh h3 {
+      font-size: 20px;
+      line-height: 1.32;
+    }
+
+    html.zh .cover-sub,
+    html.zh .lead,
+    html.zh .fact .value,
+    html.zh .visual-note,
+    html.zh .company-tile p,
+    html.zh .state-step p,
+    html.zh .reframe-card li,
+    html.zh .so-what,
+    html.zh .loss-case-card .value {
+      line-height: 1.48;
+      word-break: keep-all;
+      overflow-wrap: break-word;
+    }
+
+    html.zh .visual-title h2,
+    html.zh .detail-title h2 {
+      font-size: 32px;
+      line-height: 1.14;
+    }
+
+    html.zh .system-map-body .visual-title h2,
+    html.zh .image-detail-body .detail-title h2 {
+      font-size: 28px;
+      line-height: 1.14;
+    }
+
+    html.zh .company-statement h2 {
+      font-size: 38px;
+      line-height: 1.12;
+    }
+
+    html.zh .state-step strong,
+    html.zh .agented-strip strong {
+      font-size: 17px;
+      line-height: 1.25;
+    }
+
+    html.zh .kicker,
+    html.zh .topbar,
+    html.zh .footbar,
+    html.zh .label,
+    html.zh .path,
+    html.zh .gate-note,
+    html.zh .level,
+    html.zh .statement-meta,
+    html.zh .company-tile .num,
+    html.zh .state-step .index,
+    html.zh .reframe-card .index,
+    html.zh .reframe-card .outcome,
+    html.zh .agented-strip span,
+    html.zh .foundation-pill span,
+    html.zh .authority-band span {
+      letter-spacing: 0.04em;
+    }
+
+    .mck-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 15px;
+      background: rgba(255, 255, 255, 0.52);
+      border: 1px solid var(--line);
+    }
+
+    .mck-table th,
+    .mck-table td {
+      border-bottom: 1px solid var(--line);
+      border-right: 1px solid var(--line);
+      padding: 12px 13px;
+      text-align: left;
+      vertical-align: top;
+      line-height: 1.34;
+    }
+
+    .mck-table th {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .mck-table tr:last-child td {
+      border-bottom: 0;
+    }
+
+    .mck-table th:last-child,
+    .mck-table td:last-child {
+      border-right: 0;
+    }
+
+    .nav {
+      position: fixed;
+      left: 50%;
+      bottom: 16px;
+      transform: translateX(-50%);
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px;
+      background: rgba(13, 17, 23, 0.8);
+      color: var(--paper);
+      font-family: var(--mono);
+      font-size: 12px;
+      backdrop-filter: blur(10px);
+    }
+
+    .nav button {
+      appearance: none;
+      border: 1px solid rgba(247, 244, 239, 0.22);
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      padding: 9px 12px;
+      cursor: pointer;
+    }
+
+    .nav button:focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 2px;
+    }
+
+    .progress {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 3px;
+      z-index: 11;
+      background: rgba(247, 244, 239, 0.16);
+    }
+
+    .bar {
+      height: 100%;
+      width: 0;
+      background: var(--blue);
+      transition: width 180ms ease;
+    }
+
+    .cover {
+      grid-template-rows: 1fr auto;
+      padding: 58px 62px 44px;
+      background: var(--paper);
+      color: var(--ink);
+    }
+
+    .cover-grid {
+      display: grid;
+      grid-template-columns: 0.42fr 0.58fr;
+      gap: 38px;
+      align-items: center;
+      min-height: 0;
+    }
+
+    .cover-copy {
+      display: grid;
+      gap: 24px;
+      align-content: center;
+      z-index: 2;
+    }
+
+    .cover-copy .brand img {
+      width: 76px;
+    }
+
+    .cover-copy .brand {
+      gap: 18px;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .cover-sub {
+      font-size: 23px;
+      line-height: 1.5;
+      max-width: 620px;
+      color: var(--muted);
+    }
+
+    .cover-meta {
+      display: flex;
+      gap: 18px;
+      align-items: center;
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .cover-visual {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      min-height: 0;
+      align-self: center;
+      position: relative;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.56);
+    }
+
+    .cover .footbar {
+      color: var(--muted);
+    }
+
+    .cover-visual img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+    }
+
+    .exhibit > img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      padding: 18px;
+    }
+
+    .visual-body,
+    .library-body,
+    .detail-body {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 14px;
+    }
+
+    .visual-title,
+    .detail-title {
+      display: grid;
+      grid-template-columns: 0.68fr 0.32fr;
+      gap: 28px;
+      align-items: end;
+    }
+
+    .visual-title h2,
+    .detail-title h2 {
+      font-size: 36px;
+      line-height: 1.08;
+      max-width: none;
+    }
+
+    .system-map-body,
+    .image-detail-body {
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    .system-map-body .visual-title,
+    .image-detail-body .detail-title {
+      grid-template-columns: 0.72fr 0.28fr;
+      gap: 22px;
+      align-items: start;
+    }
+
+    .system-map-body .visual-title h2,
+    .image-detail-body .detail-title h2 {
+      font-size: 30px;
+      line-height: 1.07;
+    }
+
+    .system-map-body .visual-note,
+    .image-detail-body .visual-note {
+      font-size: 14px;
+      line-height: 1.38;
+    }
+
+    .system-map-body .annotation-row,
+    .image-detail-body .annotation-row,
+    .image-detail-body .loss-case-row {
+      display: none;
+    }
+
+    .system-map-body .generated-raster .exhibit-label,
+    .image-detail-body .generated-raster .exhibit-label {
+      display: none;
+    }
+
+    .visual-note {
+      font-size: 15px;
+      line-height: 1.45;
+      color: var(--muted);
+      border-left: 3px solid var(--blue);
+      padding-left: 14px;
+    }
+
+    .exhibit-hero {
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.56);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .exhibit-hero img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      padding: 14px;
+    }
+
+    .exhibit-hero.tight img {
+      padding: 8px;
+    }
+
+    .generated-raster {
+      background: var(--white);
+    }
+
+    .generated-raster img {
+      padding: 0;
+      object-fit: contain;
+      transform: none;
+    }
+
+    .zh-raster-figure {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      min-height: 0;
+      align-self: stretch;
+    }
+
+    .zh-raster-figure img {
+      padding: 0;
+      object-fit: contain;
+    }
+
+    .module-map-figure {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      align-self: center;
+    }
+
+    .map-exhibit img {
+      transform: none;
+      transform-origin: center;
+    }
+
+    .examples-exhibit img,
+    .loss-exhibit img {
+      transform: none;
+      transform-origin: center;
+    }
+
+    .example-gallery {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1.15fr 0.85fr;
+      gap: 12px;
+    }
+
+    .example-stack {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .example-tile {
+      min-width: 0;
+      min-height: 0;
+      margin: 0;
+      border: 1px solid var(--line);
+      background: var(--white);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .example-tile img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+      object-position: top center;
+    }
+
+    .example-tile.main img {
+      object-fit: contain;
+      padding: 0;
+    }
+
+    .example-tile figcaption {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.9);
+      border-top: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.25;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+
+    .example-tile figcaption strong {
+      color: var(--ink);
+      font-size: 11px;
+    }
+
+    .annotation-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+
+    .annotation-card {
+      min-width: 0;
+      background: rgba(255, 255, 255, 0.7);
+      border-top: 3px solid var(--blue);
+      padding: 11px 12px 12px;
+      display: grid;
+      gap: 5px;
+    }
+
+    .annotation-card.rust {
+      border-top-color: var(--rust);
+      background: rgba(240, 223, 210, 0.64);
+    }
+
+    .annotation-card strong,
+    .catalog-col strong,
+    .node strong,
+    .work-panel strong,
+    .roadmap-card strong {
+      font-size: 14px;
+      line-height: 1.2;
+      font-weight: 760;
+    }
+
+    .annotation-card span,
+    .node span,
+    .work-panel span,
+    .roadmap-card span,
+    .timeline-tick span {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      letter-spacing: 0.02em;
+    }
+
+    .library-body {
+      grid-template-rows: auto minmax(0, 1fr) auto;
+    }
+
+    .case-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+
+    .case-metric {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.64);
+      padding: 10px 12px;
+      display: grid;
+      gap: 6px;
+    }
+
+    .case-metric .path {
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.35;
+      color: var(--muted);
+    }
+
+    .loss-case-row {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr 0.95fr 0.95fr;
+      gap: 12px;
+    }
+
+    .loss-case-card {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.68);
+      padding: 11px 12px;
+      display: grid;
+      gap: 7px;
+    }
+
+    .loss-case-card.rust {
+      border-color: #d7bba6;
+      background: rgba(240, 223, 210, 0.64);
+    }
+
+    .loss-case-card .tag {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .loss-case-card .value {
+      font-size: 15px;
+      line-height: 1.3;
+      font-weight: 690;
+    }
+
+    .object-constellation {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      grid-template-rows: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .node {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.68);
+      padding: 16px;
+      display: grid;
+      align-content: start;
+      gap: 8px;
+      position: relative;
+    }
+
+    .node.center {
+      background: #0d1117;
+      color: var(--white);
+      border-color: #0d1117;
+    }
+
+    .node.center span {
+      color: rgba(255, 255, 255, 0.68);
+    }
+
+    .node.blue {
+      border-color: #c6d6ff;
+      background: var(--blue-soft);
+    }
+
+    .node.rust {
+      border-color: #d7bba6;
+      background: var(--rust-soft);
+    }
+
+    .catalog-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 12px;
+    }
+
+    .catalog-col {
+      min-width: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.7);
+      padding: 14px;
+      display: grid;
+      grid-template-rows: auto auto 1fr auto;
+      gap: 10px;
+    }
+
+    .catalog-col.rust {
+      border-color: #d7bba6;
+      background: rgba(240, 223, 210, 0.7);
+    }
+
+    .catalog-col.dark {
+      background: #0d1117;
+      border-color: #0d1117;
+      color: var(--white);
+    }
+
+    .catalog-col.dark .level,
+    .catalog-col.dark .action-pill,
+    .catalog-col.dark .gate-note {
+      color: rgba(255, 255, 255, 0.72);
+    }
+
+    .level,
+    .gate-note {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    .action-list {
+      display: grid;
+      gap: 7px;
+      align-content: start;
+    }
+
+    .action-pill {
+      border: 1px solid rgba(216, 210, 200, 0.9);
+      background: rgba(255, 255, 255, 0.5);
+      padding: 7px 8px;
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.25;
+      color: var(--graphite);
+      overflow-wrap: anywhere;
+    }
+
+    .workbench-screen {
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: var(--white);
+      display: grid;
+      grid-template-rows: 42px 1fr;
+    }
+
+    .workbench-top {
+      background: #0d1117;
+      color: var(--white);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0 18px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+    }
+
+    .workbench-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 0.96fr 1.08fr 1.05fr 0.91fr;
+      gap: 12px;
+      padding: 14px;
+      background: #fbfaf7;
+    }
+
+    .work-panel {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      padding: 13px;
+      display: grid;
+      align-content: start;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .work-panel.highlight {
+      border-color: #c6d6ff;
+      background: var(--blue-soft);
+    }
+
+    .work-panel.review {
+      border-color: #d7bba6;
+      background: var(--rust-soft);
+    }
+
+    .field-row,
+    .timeline-row {
+      display: grid;
+      gap: 3px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid rgba(216, 210, 200, 0.8);
+    }
+
+    .field-row:last-child,
+    .timeline-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .control-stack {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+    }
+
+    .control-card {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.7);
+      padding: 16px;
+      display: grid;
+      grid-template-rows: auto auto 1fr;
+      gap: 12px;
+    }
+
+    .control-card.rust {
+      border-color: #d7bba6;
+      background: rgba(240, 223, 210, 0.68);
+    }
+
+    .control-card .num {
+      font-family: var(--mono);
+      font-size: 28px;
+      line-height: 1;
+      color: var(--blue);
+    }
+
+    .control-card.rust .num {
+      color: var(--rust);
+    }
+
+    .control-card p {
+      font-size: 14px;
+      line-height: 1.4;
+      color: var(--muted);
+    }
+
+    .roadmap-board {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 14px;
+    }
+
+    .roadmap-card {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.7);
+      padding: 16px;
+      display: grid;
+      grid-template-rows: auto 1fr;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .roadmap-card.rust {
+      border-color: #d7bba6;
+      background: rgba(240, 223, 210, 0.68);
+    }
+
+    .roadmap-list {
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+
+    .timeline-band {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.62);
+    }
+
+    .timeline-tick {
+      padding: 11px 12px;
+      border-right: 1px solid var(--line);
+      display: grid;
+      gap: 4px;
+    }
+
+    .timeline-tick:last-child {
+      border-right: 0;
+    }
+
+    .decision-body {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: auto auto 1fr auto;
+      gap: 13px;
+    }
+
+    .decision-body .detail-title {
+      grid-template-columns: 0.68fr 0.32fr;
+      align-items: start;
+    }
+
+    .decision-body .detail-title h2 {
+      font-size: 30px;
+      line-height: 1.12;
+    }
+
+    .decision-ask-row {
+      display: grid;
+      grid-template-columns: 1.24fr 1fr 1fr 1fr;
+      gap: 12px;
+    }
+
+    .decision-ask {
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-top: 3px solid var(--blue);
+      background: rgba(255, 255, 255, 0.72);
+      padding: 12px 14px;
+      display: grid;
+      gap: 5px;
+    }
+
+    .decision-ask.dark {
+      background: var(--ink);
+      color: var(--white);
+      border-color: var(--ink);
+      border-top-color: var(--ink);
+    }
+
+    .decision-ask.rust {
+      border-top-color: var(--rust);
+      background: rgba(240, 223, 210, 0.68);
+    }
+
+    .decision-ask strong {
+      font-size: 16px;
+      line-height: 1.2;
+      font-weight: 760;
+    }
+
+    .decision-ask span,
+    .phase-card .meta,
+    .phase-list li,
+    .gate-card span {
+      font-size: 11px;
+      line-height: 1.35;
+      color: var(--muted);
+      letter-spacing: 0.01em;
+    }
+
+    .decision-ask.dark span {
+      color: rgba(255, 255, 255, 0.68);
+    }
+
+    .phase-roadmap {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+
+    .phase-card {
+      min-width: 0;
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.66);
+      display: grid;
+      grid-template-rows: auto 1fr;
+    }
+
+    .phase-card.active {
+      background: rgba(223, 233, 255, 0.72);
+      border-color: #adc5f7;
+    }
+
+    .phase-card.rust {
+      background: rgba(240, 223, 210, 0.68);
+      border-color: #d7bba6;
+    }
+
+    .phase-head {
+      padding: 13px 14px 12px;
+      border-bottom: 1px solid var(--line);
+      display: grid;
+      gap: 6px;
+    }
+
+    .phase-head .phase-no {
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1;
+      color: var(--muted);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .phase-head h3 {
+      font-size: 22px;
+      line-height: 1.12;
+    }
+
+    .phase-head .duration {
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .phase-list {
+      margin: 0;
+      padding: 12px 14px 14px 28px;
+      display: grid;
+      align-content: start;
+      gap: 9px;
+    }
+
+    .phase-list li::marker {
+      color: var(--blue);
+    }
+
+    .phase-card.rust .phase-list li::marker {
+      color: var(--rust);
+    }
+
+    .gate-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+
+    .gate-card {
+      min-width: 0;
+      border-left: 3px solid var(--blue);
+      background: rgba(255, 255, 255, 0.72);
+      padding: 10px 12px;
+      display: grid;
+      gap: 4px;
+    }
+
+    .gate-card.rust {
+      border-left-color: var(--rust);
+      background: rgba(240, 223, 210, 0.68);
+    }
+
+    .gate-card strong {
+      font-size: 13px;
+      line-height: 1.2;
+    }
+
+    .native-exhibit-body {
+      min-height: 0;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    .native-exhibit-body .detail-title,
+    .native-exhibit-body .visual-title {
+      grid-template-columns: 0.72fr 0.28fr;
+      align-items: start;
+    }
+
+    .native-exhibit-body h2 {
+      font-size: 30px;
+      line-height: 1.1;
+    }
+
+    .native-board {
+      min-height: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.62);
+      padding: 18px;
+      display: grid;
+      gap: 12px;
+      overflow: hidden;
+    }
+
+    .mini-label {
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1;
+      color: var(--muted);
+      letter-spacing: 0.07em;
+      text-transform: uppercase;
+    }
+
+    .arch-modules {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 8px;
+    }
+
+    .arch-module,
+    .arch-side-card,
+    .arch-object,
+    .loss-step,
+    .loss-panel,
+    .object-card,
+    .workbench-panel,
+    .workbench-table {
+      min-width: 0;
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      padding: 10px 11px;
+    }
+
+    .arch-module strong,
+    .arch-side-card strong,
+    .loss-step strong,
+    .loss-panel strong,
+    .object-card strong,
+    .workbench-panel strong {
+      display: block;
+      font-size: 13px;
+      line-height: 1.18;
+      margin-top: 4px;
+    }
+
+    .arch-module span,
+    .arch-side-card span,
+    .arch-object span,
+    .loss-step span,
+    .loss-panel span,
+    .object-card span,
+    .workbench-panel span,
+    .workbench-table span {
+      display: block;
+      font-size: 10px;
+      line-height: 1.32;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
+    .arch-core-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr 280px;
+      gap: 12px;
+    }
+
+    .arch-core {
+      min-height: 0;
+      border: 1px solid #d7bba6;
+      background: rgba(240, 223, 210, 0.68);
+      padding: 16px;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 13px;
+    }
+
+    .arch-core h3 {
+      font-size: 25px;
+      line-height: 1.1;
+    }
+
+    .core-pill-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
+      align-content: center;
+    }
+
+    .core-pill,
+    .object-pill,
+    .system-pill {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.86);
+      padding: 8px 9px;
+      text-align: center;
+      font-size: 11px;
+      line-height: 1.2;
+      font-weight: 680;
+    }
+
+    .arch-side-stack {
+      display: grid;
+      grid-template-rows: 1fr 1fr 1fr;
+      gap: 10px;
+    }
+
+    .arch-side-card.dark {
+      background: var(--ink);
+      color: var(--white);
+      border-color: var(--ink);
+    }
+
+    .arch-side-card.dark span {
+      color: rgba(255, 255, 255, 0.68);
+    }
+
+    .arch-object-row,
+    .arch-system-row {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 7px;
+      border: 1px solid var(--line);
+      padding: 10px;
+      background: rgba(223, 233, 255, 0.55);
+    }
+
+    .arch-system-row {
+      background: rgba(255, 255, 255, 0.56);
+    }
+
+    .loss-flow-board {
+      grid-template-rows: auto minmax(0, 1fr) auto;
+    }
+
+    .loss-steps {
+      display: grid;
+      grid-template-columns: repeat(9, 1fr);
+      gap: 6px;
+    }
+
+    .loss-step {
+      padding: 9px 8px;
+      position: relative;
+    }
+
+    .loss-step:not(:last-child)::after {
+      content: "";
+      position: absolute;
+      right: -7px;
+      top: 50%;
+      width: 8px;
+      height: 2px;
+      background: var(--blue);
+    }
+
+    .loss-step.rust:not(:last-child)::after {
+      background: var(--rust);
+    }
+
+    .loss-middle {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 220px 1fr 220px;
+      gap: 12px;
+    }
+
+    .loss-panel {
+      display: grid;
+      align-content: start;
+      gap: 8px;
+    }
+
+    .loss-panel.dark {
+      background: var(--ink);
+      color: var(--white);
+      border-color: var(--ink);
+    }
+
+    .loss-panel.dark span,
+    .loss-panel.dark li {
+      color: rgba(255, 255, 255, 0.68);
+    }
+
+    .loss-panel ul,
+    .object-card ul,
+    .workbench-panel ul {
+      margin: 0;
+      padding-left: 17px;
+      display: grid;
+      gap: 6px;
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.28;
+    }
+
+    .loss-core {
+      border: 1px solid #adc5f7;
+      background: rgba(223, 233, 255, 0.62);
+      padding: 14px;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 12px;
+    }
+
+    .loss-agent-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 9px;
+      align-content: stretch;
+    }
+
+    .agent-box,
+    .loop-box {
+      border: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.82);
+      padding: 10px;
+      display: grid;
+      gap: 5px;
+      min-width: 0;
+    }
+
+    .agent-box strong,
+    .loop-box strong {
+      font-size: 13px;
+      line-height: 1.15;
+    }
+
+    .agent-box span,
+    .loop-box span {
+      font-size: 10px;
+      line-height: 1.3;
+      color: var(--muted);
+    }
+
+    .loss-loop-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    .loop-box {
+      background: rgba(240, 223, 210, 0.68);
+      border-color: #d7bba6;
+    }
+
+    .object-board {
+      grid-template-columns: 1fr 1.15fr 1fr;
+      align-items: center;
+      gap: 18px;
+    }
+
+    .object-side {
+      display: grid;
+      gap: 12px;
+    }
+
+    .object-card {
+      display: grid;
+      gap: 5px;
+    }
+
+    .object-center {
+      background: var(--ink);
+      color: var(--white);
+      border-color: var(--ink);
+      padding: 34px 26px;
+      text-align: center;
+      min-height: 310px;
+      align-content: center;
+    }
+
+    .object-center h3 {
+      font-size: 31px;
+      line-height: 1.12;
+      margin-bottom: 8px;
+    }
+
+    .object-center p {
+      color: rgba(255, 255, 255, 0.74);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+
+    .object-mini-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-top: 20px;
+    }
+
+    .workbench-native {
+      grid-template-columns: 140px 1fr;
+      gap: 0;
+      padding: 0;
+      background: var(--white);
+    }
+
+    .workbench-sidebar {
+      background: var(--ink);
+      color: var(--white);
+      padding: 18px;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      gap: 18px;
+    }
+
+    .workbench-sidebar strong {
+      font-size: 16px;
+    }
+
+    .workbench-sidebar span {
+      display: block;
+      color: rgba(255, 255, 255, 0.68);
+      font-size: 11px;
+      line-height: 1.4;
+      margin-bottom: 9px;
+    }
+
+    .workbench-main {
+      min-height: 0;
+      padding: 18px;
+      display: grid;
+      grid-template-rows: auto 1fr 1fr;
+      gap: 12px;
+    }
+
+    .workbench-top {
+      display: flex;
+      align-items: start;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .workbench-top h3 {
+      font-size: 21px;
+      line-height: 1.1;
+    }
+
+    .status-chip {
+      border: 1px solid #d7bba6;
+      background: rgba(240, 223, 210, 0.68);
+      padding: 7px 9px;
+      font-size: 11px;
+      font-weight: 720;
+    }
+
+    .workbench-grid {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr 180px 1fr;
+      gap: 10px;
+    }
+
+    .workbench-lower {
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .risk-score {
+      display: grid;
+      place-items: center;
+      text-align: center;
+      background: rgba(240, 223, 210, 0.68);
+      border-color: #d7bba6;
+    }
+
+    .risk-score .score {
+      font-size: 56px;
+      line-height: 1;
+      color: var(--rust);
+      font-weight: 780;
+    }
+
+    .workbench-table {
+      display: grid;
+      gap: 8px;
+    }
+
+    .table-row {
+      display: grid;
+      grid-template-columns: 90px 1fr 70px;
+      gap: 8px;
+      padding: 6px 0;
+      border-top: 1px solid var(--line);
+      font-size: 10px;
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .topo-line {
+      fill: none;
+      stroke: rgba(247, 244, 239, 0.18);
+      stroke-width: 1.1;
+    }
+
+    .topo-strong {
+      stroke: rgba(247, 244, 239, 0.42);
+      stroke-width: 1.5;
+    }
+
+    .map-card {
+      fill: rgba(247, 244, 239, 0.92);
+      stroke: rgba(247, 244, 239, 0.32);
+      stroke-width: 1;
+    }
+
+    .map-dark-card {
+      fill: rgba(13, 17, 23, 0.86);
+      stroke: rgba(247, 244, 239, 0.22);
+      stroke-width: 1;
+    }
+
+    .svg-label {
+      font-family: var(--mono);
+      font-size: 12px;
+      fill: #0d1117;
+      letter-spacing: 0.03em;
+    }
+
+    .svg-small {
+      font-family: var(--mono);
+      font-size: 10px;
+      fill: var(--muted);
+    }
+
+    .svg-dark {
+      fill: rgba(247, 244, 239, 0.84);
+    }
+
+    .svg-muted-dark {
+      fill: rgba(247, 244, 239, 0.52);
+    }
+
+    .blue-line {
+      stroke: var(--blue);
+      stroke-width: 3;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    .rust-line {
+      stroke: var(--rust);
+      stroke-width: 3;
+      fill: none;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .slide,
+      .bar {
+        transition: none;
+      }
+    }
+
+    @media print {
+      body {
+        overflow: visible;
+        background: white;
+      }
+
+      .shell {
+        display: block;
+        padding: 0;
+        height: auto;
+      }
+
+      .deck {
+        width: 100%;
+        height: auto;
+        overflow: visible;
+        box-shadow: none;
+      }
+
+      .slide {
+        position: relative;
+        opacity: 1;
+        transform: none;
+        page-break-after: always;
+        width: 100%;
+        height: 100vh;
+      }
+
+      .nav,
+      .progress {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <article class="deck" aria-live="polite">
+      <section class="slide cover active" data-title="封面">
+        <div class="cover-grid">
+          <div class="cover-copy">
+            <div class="brand">
+              <img src="../../../../brand/assets/logo-primary.svg" alt="ManDoNothing logo">
+              <span>Nova Tech x ManDoNothing</span>
+            </div>
+            <div class="kicker">董事会提案 / 保险业务执行层</div>
+            <h1>智能体化保险业务执行系统</h1>
+            <p class="cover-sub">一个覆盖核保、保全、理赔、反欺诈、追偿与组合经营的可治理执行架构。</p>
+            <div class="cover-meta"><span>Operation Front</span><span>2026</span><span>保密</span></div>
+          </div>
+          <div class="cover-visual generated-raster" aria-hidden="true">
+            <img src="assets/generated/15-agentic-insurance-system-map-zh.png" alt="智能体化保险参考系统图">
+          </div>
+        </div>
+        <footer class="footbar">
+          <span>ManDoNothing 呈现 Operation Front</span>
+          <span>01 / 12</span>
+        </footer>
+      </section>
+
+      <section class="slide" data-title="ManDoNothing">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>ManDoNothing</span></div>
+          <div class="rule"></div>
+          <span>02 / 13</span>
+        </header>
+        <div class="company-body">
+          <div class="visual-title">
+            <div class="title-block">
+              <div class="kicker">我们是谁</div>
+              <h2>ManDoNothing 帮助企业成为智能体化组织。</h2>
+            </div>
+            <p class="visual-note">我们不是销售孤立的 AI 工具，而是帮助客户部署企业级 AI 智能体，并围绕可治理执行重建 IT 与运营架构。</p>
+          </div>
+          <div class="company-grid">
+            <div class="company-statement">
+              <div class="kicker">愿景</div>
+              <h2>成为面向下一代企业运营模型的 AI 原生公司。</h2>
+              <div class="statement-meta">从软件交付转型，到企业级智能体基础设施。</div>
+            </div>
+            <div class="company-tiles">
+              <div class="company-tile">
+                <span class="num">01 / 部署</span>
+                <h3>企业级 AI 智能体</h3>
+                <p>我们把 AI 智能体放进真实业务流程，并配套权限、证据、审计与人工授权。</p>
+              </div>
+              <div class="company-tile rust">
+                <span class="num">02 / 重建</span>
+                <h3>IT 基础设施</h3>
+                <p>我们重设计记录系统之上的执行层，让工作围绕对象、状态与受控动作流转。</p>
+              </div>
+              <div class="company-tile">
+                <span class="num">03 / 转型</span>
+                <h3>运营结构</h3>
+                <p>我们帮助团队从部门工具，转向可跨场景复用和复利增长的共享执行系统。</p>
+              </div>
+              <div class="company-tile dark">
+                <span class="num">04 / 复利</span>
+                <h3>智能体化业务</h3>
+                <p>终局不是自动化，而是核心业务流程从设计上就具备智能体就绪能力的企业。</p>
+              </div>
+            </div>
+          </div>
+          <div class="agented-strip" role="img" aria-label="Enterprise transformation from systems to agents to agented business">
+            <div><strong>记录系统</strong><span>保单、理赔、CRM、数据仓库</span></div>
+            <div class="agented-arrow"></div>
+            <div><strong>智能体化执行层</strong><span>对象、状态、证据、动作、权限</span></div>
+            <div class="agented-arrow"></div>
+            <div><strong>智能体化业务</strong><span>可治理的业务工作，以软件速度流转</span></div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>Nova 看到的不是一份反欺诈简报，而是 ManDoNothing 如何帮助保险运营变成智能体化执行系统。</span></footer>
+      </section>
+
+      <section class="slide" data-title="现状">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>现状</span></div>
+          <div class="rule"></div>
+          <span>02 / 12</span>
+        </header>
+        <div class="slide-grid">
+          <div class="narrative">
+            <div class="title-block">
+              <div class="kicker">现状</div>
+              <h2>保险 AI 应围绕状态流转构建，而不是围绕部门构建。</h2>
+            </div>
+            <div class="fact-stack">
+              <div class="fact"><span class="label">保险现实</span><span class="value">风险被承保，承诺被形成，事件触发义务，损失被控制，结果再反馈到组合经营。</span></div>
+              <div class="fact rust"><span class="label">设计错误</span><span class="value">如果核保、保全、理赔、反欺诈各自拥有一个 AI 智能体，最终只会形成一堆局部工具。</span></div>
+              <div class="fact"><span class="label">系统答案</span><span class="value">统一的业务对象、状态流转和授权模型，应当位于所有保险流程之上。</span></div>
+            </div>
+          </div>
+          <div class="state-machine-exhibit" role="img" aria-label="Insurance state transition system">
+            <div class="exhibit-label">图 1 / 保险是状态机，不是任务队列</div>
+            <div class="state-rail">
+              <div class="state-step">
+                <span class="index">01</span>
+                <strong>风险被承保</strong>
+                <p>投保、核保、定价与承保决定，都成为可治理的对象状态。</p>
+              </div>
+              <div class="state-step">
+                <span class="index">02</span>
+                <strong>承诺被形成</strong>
+                <p>责任、除外、限额、续保与批改，定义保险公司承诺承担什么。</p>
+              </div>
+              <div class="state-step">
+                <span class="index">03</span>
+                <strong>事件被报告</strong>
+                <p>理赔、损失、服务请求或异常信号，作为业务事件进入系统。</p>
+              </div>
+              <div class="state-step rust">
+                <span class="index">04</span>
+                <strong>义务被验证</strong>
+                <p>AI 智能体汇集证据并准备动作；敏感状态流转由人工授权。</p>
+              </div>
+              <div class="state-step">
+                <span class="index">05</span>
+                <strong>组合被经营</strong>
+                <p>结果、漏损、欺诈模式与规则反馈，进入下一轮优化。</p>
+              </div>
+            </div>
+            <div class="state-foundation">
+              <div class="foundation-pill"><strong>业务对象</strong><span>保单、理赔、服务方、证据、决定</span></div>
+              <div class="foundation-pill"><strong>状态模型</strong><span>允许的流转与校验</span></div>
+              <div class="foundation-pill rust"><strong>授权</strong><span>谁可以批准、拒绝、暂停或写回</span></div>
+              <div class="foundation-pill"><strong>审计记忆</strong><span>可回放的动作与证据历史</span></div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>战略叙事应是保险业务执行系统，而不是某个部门的 AI 自动化。</span></footer>
+      </section>
+
+      <section class="slide" data-title="问题">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>问题</span></div>
+          <div class="rule"></div>
+          <span>03 / 12</span>
+        </header>
+        <div class="slide-grid wide-left">
+          <div class="narrative">
+            <div class="title-block">
+              <div class="kicker">问题</div>
+              <h2>智能体化保险不是让 AI 智能体做最终决定，而是让 AI 智能体推动受控状态向前流转。</h2>
+            </div>
+            <table class="mck-table">
+              <thead><tr><th>常见陷阱</th><th>为什么失败</th><th>系统化表述</th></tr></thead>
+              <tbody>
+                <tr><td>部门 AI 智能体</td><td>每个团队都有工具，但治理被切碎</td><td>统一业务对象层</td></tr>
+                <tr><td>流程自动化</td><td>局部步骤变快，但执行能力没有形成</td><td>状态流转与动作目录</td></tr>
+                <tr><td>AI 决策者</td><td>责任、合规和审计风险同时上升</td><td>AI 智能体准备动作，人工授权</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="reframe-exhibit" role="img" aria-label="Automation framing versus execution framing">
+            <div class="exhibit-label">图 2 / 从自动化改写为执行系统</div>
+            <div class="reframe-grid">
+              <div class="reframe-card">
+                <span class="index">常见陷阱</span>
+                <h3>部门自动化</h3>
+                <ul>
+                  <li>AI 智能体被挂在局部流程上。</li>
+                  <li>产出被理解为已完成任务。</li>
+                  <li>治理因团队和工具而不同。</li>
+                  <li>责任边界变得不清楚。</li>
+                </ul>
+                <div class="outcome">结果：动作更快，但执行更碎。</div>
+              </div>
+              <div class="reframe-shift">转换</div>
+              <div class="reframe-card dark">
+                <span class="index">系统答案</span>
+                <h3>智能体化执行</h3>
+                <ul>
+                  <li>AI 智能体作用于共享业务对象。</li>
+                  <li>每个动作都推动一个受控状态。</li>
+                  <li>证据与权限被显性化。</li>
+                  <li>审计回放内置在流程中。</li>
+                </ul>
+                <div class="outcome">结果：规模化的可治理业务结果。</div>
+              </div>
+            </div>
+            <div class="authority-band">
+              <div><strong>AI 智能体准备</strong><span>推理、证据、下一步动作包</span></div>
+              <div><strong>人工授权</strong><span>拒赔、暂停、放款、调整、写回</span></div>
+              <div><strong>系统记录</strong><span>决定、理由、审批人、模型与规则版本</span></div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>提案必须明确排除自动拒赔、自动支付或自动暂停支付。可信度来自边界。</span></footer>
+      </section>
+
+      <section class="slide" data-title="答案">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>答案</span></div>
+          <div class="rule"></div>
+          <span>04 / 12</span>
+        </header>
+        <div class="slide-grid">
+          <div class="narrative">
+            <div class="title-block">
+              <div class="kicker">解决方案</div>
+              <h2>Nova 需要先讲清完整保险执行系统 再从一个模块切入并扩展平台能力</h2>
+            </div>
+            <div class="fact-stack">
+              <div class="fact"><span class="label">参考模块</span><span class="value">风险准入、承诺管理、事件到义务、损失完整性、追偿 / 代位、组合经营。</span></div>
+              <div class="fact"><span class="label">共享控制平面</span><span class="value">业务对象层、动作目录、授权模型、证据 / 审计层。</span></div>
+              <div class="fact rust"><span class="label">商业逻辑</span><span class="value">先用一个模块证明执行系统，再扩展成更完整的保险执行平台。</span></div>
+            </div>
+          </div>
+          <figure class="exhibit-hero tight generated-raster module-map-figure">
+            <img src="assets/generated/09-insurance-system-terrain-zh.png" alt="六个保险执行模块与共享执行核心">
+          </figure>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>客户需要先看到完整系统图，才会接受为什么第一阶段从单一模块开始。</span></footer>
+      </section>
+
+      <section class="slide" data-title="架构">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>架构</span></div>
+          <div class="rule"></div>
+          <span>05 / 12</span>
+        </header>
+        <div class="native-exhibit-body">
+          <div class="visual-title">
+            <div class="title-block">
+              <div class="kicker">目标架构</div>
+              <h2>用系统图作为锚点：记录系统保持原位，执行能力上移。</h2>
+            </div>
+            <p class="visual-note">这是董事会层级的架构图：说明 Nova 如何从一个保险模块扩展为可治理执行平台。</p>
+          </div>
+          <figure class="exhibit-hero tight generated-raster zh-raster-figure">
+            <img src="assets/generated/16-system-map-zh-raster.png" alt="智能体化保险业务执行系统参考架构">
+          </figure>
+          <div class="native-board" hidden role="img" aria-label="智能体化保险业务执行系统参考架构">
+            <div class="arch-modules">
+              <div class="arch-module"><span class="mini-label">01</span><strong>风险准入</strong><span>投保、核保、定价</span></div>
+              <div class="arch-module"><span class="mini-label">02</span><strong>承诺管理</strong><span>批改、续保、服务</span></div>
+              <div class="arch-module"><span class="mini-label">03</span><strong>事件到义务</strong><span>报案、责任、准备金</span></div>
+              <div class="arch-module"><span class="mini-label">04</span><strong>损失完整性</strong><span>FWA、漏损、复核</span></div>
+              <div class="arch-module"><span class="mini-label">05</span><strong>追偿代位</strong><span>识别、协同、回收</span></div>
+              <div class="arch-module"><span class="mini-label">06</span><strong>组合经营</strong><span>规则、容量、反馈</span></div>
+            </div>
+            <div class="arch-core-grid">
+              <div class="arch-core">
+                <div>
+                  <span class="mini-label">智能体化执行核心</span>
+                  <h3>编排人、AI 智能体、规则和系统</h3>
+                </div>
+                <div class="core-pill-grid">
+                  <div class="core-pill">对象模型</div>
+                  <div class="core-pill">状态机</div>
+                  <div class="core-pill">动作目录</div>
+                  <div class="core-pill">授权路由</div>
+                  <div class="core-pill">证据链</div>
+                  <div class="core-pill">审计回放</div>
+                </div>
+                <div class="arch-side-card rust"><strong>执行原则</strong><span>AI 智能体准备动作；高影响写回必须经过人工授权。</span></div>
+              </div>
+              <div class="arch-side-stack">
+                <div class="arch-side-card dark"><span class="mini-label">控制面</span><strong>角色与审批</strong><span>核保、理赔调整、SIU、法务、财务审批。</span></div>
+                <div class="arch-side-card"><strong>证据与审计</strong><span>不可变日志、证据库、监管报表。</span></div>
+                <div class="arch-side-card rust"><strong>计划与推理</strong><span>上下文组装、风险评分、下一步动作、执行计划。</span></div>
+              </div>
+            </div>
+            <div class="arch-object-row">
+              <div class="object-pill">风险</div>
+              <div class="object-pill">承诺</div>
+              <div class="object-pill">事件</div>
+              <div class="object-pill">义务</div>
+              <div class="object-pill">损失</div>
+              <div class="object-pill">证据</div>
+              <div class="object-pill">决定</div>
+              <div class="object-pill">权限</div>
+            </div>
+            <div class="arch-system-row">
+              <div class="system-pill">保单系统</div>
+              <div class="system-pill">理赔核心</div>
+              <div class="system-pill">FWA 平台</div>
+              <div class="system-pill">CRM</div>
+              <div class="system-pill">数据仓库</div>
+              <div class="system-pill">规则引擎</div>
+              <div class="system-pill">支付系统</div>
+              <div class="system-pill">外部数据</div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>这张参考架构图是核心图；FWA 只是其中一个应用表面。</span></footer>
+      </section>
+
+      <section class="slide" data-title="案例">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>案例</span></div>
+          <div class="rule"></div>
+          <span>06 / 12</span>
+        </header>
+        <div class="library-body">
+          <div class="visual-title">
+            <div class="title-block">
+              <div class="kicker">具体使用场景</div>
+              <h2>PRD 已经包含同一执行层的四个具体切入点。</h2>
+            </div>
+            <p class="visual-note">每个案例都遵循同一模式：识别业务对象、推动状态、构建证据、路由权限。</p>
+          </div>
+          <div class="example-gallery" role="img" aria-label="Four concrete insurance execution examples">
+            <figure class="example-tile main">
+              <img src="assets/generated/11-risk-admission-zh.png" alt="风险准入执行流程">
+              <figcaption><strong>风险准入</strong><span>从投保到承保</span></figcaption>
+            </figure>
+            <div class="example-stack">
+              <figure class="example-tile">
+                <img src="assets/generated/14-promise-management-zh.png" alt="承诺管理执行流程">
+                <figcaption><strong>承诺管理</strong><span>保单变更</span></figcaption>
+              </figure>
+              <figure class="example-tile">
+                <img src="assets/generated/12-event-obligation-zh.png" alt="事件到义务执行流程">
+                <figcaption><strong>事件到义务</strong><span>理赔结算</span></figcaption>
+              </figure>
+              <figure class="example-tile">
+                <img src="assets/generated/13-loss-integrity-example-zh.png" alt="损失完整性执行流程">
+                <figcaption><strong>损失完整性</strong><span>可审计决定</span></figcaption>
+              </figure>
+            </div>
+          </div>
+          <div class="case-metrics">
+            <div class="case-metric"><strong>风险准入</strong><span class="path">投保 -> 风险评估 -> 条款建议 -> 承保</span></div>
+            <div class="case-metric"><strong>承诺管理</strong><span class="path">变更申请 -> 证据完整 -> 批准 -> 完成变更</span></div>
+            <div class="case-metric"><strong>事件到义务</strong><span class="path">事件报告 -> 责任确认 -> 应付 -> 支付</span></div>
+            <div class="case-metric"><strong>损失完整性</strong><span class="path">损失发现 -> 证据构建 -> 人工复核 -> 反馈</span></div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>案例让提案不再像抽象基础设施理论；每个模块都对应客户熟悉的业务流程。</span></footer>
+      </section>
+
+      <section class="slide" data-title="演示案例">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>演示案例</span></div>
+          <div class="rule"></div>
+          <span>07 / 12</span>
+        </header>
+        <div class="native-exhibit-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">损失完整性案例</div>
+              <h2>一个可疑 FWA 案件，会变成有证据、有授权、可审计的执行流程。</h2>
+            </div>
+            <p class="visual-note">这个演示场景不是“发现欺诈”，而是证明信号如何变成可治理业务动作。</p>
+          </div>
+          <figure class="exhibit-hero tight generated-raster zh-raster-figure">
+            <img src="assets/generated/17-loss-flow-zh-raster.png" alt="从可疑理赔到可审计决定的损失完整性流程">
+          </figure>
+          <div class="native-board loss-flow-board" hidden role="img" aria-label="从可疑理赔到可审计决定的损失完整性流程">
+            <div class="loss-steps">
+              <div class="loss-step"><span class="mini-label">01</span><strong>损失发现</strong><span>异常信号进入</span></div>
+              <div class="loss-step"><span class="mini-label">02</span><strong>完整性检查</strong><span>规则和数据校验</span></div>
+              <div class="loss-step"><span class="mini-label">03</span><strong>异常命中</strong><span>高风险模式</span></div>
+              <div class="loss-step"><span class="mini-label">04</span><strong>建立调查</strong><span>打开案件状态</span></div>
+              <div class="loss-step"><span class="mini-label">05</span><strong>证据构建</strong><span>关联证据链</span></div>
+              <div class="loss-step rust"><span class="mini-label">06</span><strong>人工复核</strong><span>经理审批</span></div>
+              <div class="loss-step"><span class="mini-label">07</span><strong>授权支付</strong><span>受控写回</span></div>
+              <div class="loss-step"><span class="mini-label">08</span><strong>反馈生成</strong><span>规则学习</span></div>
+              <div class="loss-step"><span class="mini-label">09</span><strong>案件关闭</strong><span>审计留痕</span></div>
+            </div>
+            <div class="loss-middle">
+              <div class="loss-panel dark">
+                <strong>业务对象</strong>
+                <ul>
+                  <li>理赔 C-4821</li>
+                  <li>服务方模式异常</li>
+                  <li>规则命中 FWA-19</li>
+                  <li>模型评分 0.87</li>
+                  <li>调查与决定状态</li>
+                </ul>
+              </div>
+              <div class="loss-core">
+                <div><span class="mini-label">智能体化执行核心</span></div>
+                <div class="loss-agent-grid">
+                  <div class="agent-box"><strong>案件上下文</strong><span>汇总理赔、保单、服务方和历史模式。</span></div>
+                  <div class="agent-box"><strong>证据链智能体</strong><span>区分支持、矛盾和缺失证据。</span></div>
+                  <div class="agent-box"><strong>损失模式智能体</strong><span>解释异常模式和规则命中原因。</span></div>
+                  <div class="agent-box"><strong>下一步动作</strong><span>生成补件、暂停、升级等建议。</span></div>
+                  <div class="agent-box"><strong>授权路由</strong><span>把动作发给正确审批角色。</span></div>
+                  <div class="agent-box"><strong>审计回放</strong><span>记录证据、审批人、动作和模型版本。</span></div>
+                </div>
+                <div class="arch-side-card rust"><strong>执行编排器</strong><span>计划、协调，并只执行已授权动作。</span></div>
+              </div>
+              <div class="loss-panel">
+                <strong>外部系统</strong>
+                <ul>
+                  <li>理赔核心</li>
+                  <li>保单系统</li>
+                  <li>服务方系统</li>
+                  <li>支付系统</li>
+                  <li>文档库与外部数据</li>
+                </ul>
+              </div>
+            </div>
+            <div class="loss-loop-row">
+              <div class="loop-box"><strong>规则反馈</strong><span>捕捉结果、标签与洞察。</span></div>
+              <div class="loop-box"><strong>模型改进</strong><span>调整规则、阈值和特征。</span></div>
+              <div class="loop-box"><strong>治理审批</strong><span>验证变更、批准并发布。</span></div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>损失完整性适合作为第一个演示场景，因为它能证明完整执行模式，同时不替换理赔或支付系统。</span></footer>
+      </section>
+
+      <section class="slide" data-title="对象模型">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>对象模型</span></div>
+          <div class="rule"></div>
+          <span>08 / 12</span>
+        </header>
+        <div class="native-exhibit-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">关键设计选择</div>
+              <h2>在演示中，核心对象不是一笔理赔，而是一个受治理的损失完整性案件。</h2>
+            </div>
+            <p class="visual-note">只有当 AI 智能体能把理赔、保单、服务方、支付、证据、决定和权限绑定成一个业务状态时，才可以行动。</p>
+          </div>
+          <figure class="exhibit-hero tight generated-raster zh-raster-figure">
+            <img src="assets/generated/18-object-model-zh-raster.png" alt="损失完整性案件业务对象模型">
+          </figure>
+          <div class="native-board object-board" hidden role="img" aria-label="损失完整性案件业务对象模型">
+            <div class="object-side">
+              <div class="object-card"><span class="mini-label">输入对象</span><strong>理赔</strong><span>金额、日期、责任、当前状态。</span></div>
+              <div class="object-card"><strong>保单</strong><span>责任、除外、限额、免赔和承诺边界。</span></div>
+              <div class="object-card"><strong>服务方</strong><span>历史模式、同群对比和异常信号。</span></div>
+            </div>
+            <div class="object-card object-center">
+              <span class="mini-label">核心业务对象</span>
+              <h3>损失完整性案件</h3>
+              <p>把理赔、保单、服务方、证据、调查、决定和授权合并成一个可治理业务状态。</p>
+              <div class="object-mini-grid">
+                <div class="core-pill">当前状态</div>
+                <div class="core-pill">允许动作</div>
+                <div class="core-pill">审批角色</div>
+                <div class="core-pill">审计回放</div>
+              </div>
+            </div>
+            <div class="object-side">
+              <div class="object-card rust"><span class="mini-label">治理对象</span><strong>证据链</strong><span>支持证据、矛盾证据、缺失证据。</span></div>
+              <div class="object-card rust"><strong>决定</strong><span>建议、理由、审批人、执行结果。</span></div>
+              <div class="object-card rust"><strong>权限</strong><span>谁可以批准、拒绝、升级或写回。</span></div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>这个对象模型会成为 Nova 后续保险模块可复用的产品基础。</span></footer>
+      </section>
+
+      <section class="slide" data-title="运营模型">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>运营模型</span></div>
+          <div class="rule"></div>
+          <span>09 / 12</span>
+        </header>
+        <div class="detail-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">动作目录</div>
+              <h2>动作目录是智能体能力变成可治理产品行为的地方。</h2>
+            </div>
+            <p class="visual-note">每个动作都记录目标对象、输入、前置条件、规则、权限、复核、写回、审计记录与回滚。</p>
+          </div>
+          <div class="catalog-grid" role="img" aria-label="动作目录授权等级">
+            <div class="catalog-col">
+              <span class="level">L1 读取</span>
+              <strong>仅查询</strong>
+              <div class="action-list">
+                <span class="action-pill">查询保单</span>
+                <span class="action-pill">查询案件</span>
+                <span class="action-pill">查询服务方</span>
+              </div>
+              <span class="gate-note">无需复核</span>
+            </div>
+            <div class="catalog-col">
+              <span class="level">L2 推理</span>
+              <strong>结构化证据</strong>
+              <div class="action-list">
+                <span class="action-pill">构建证据链</span>
+                <span class="action-pill">识别损失模式</span>
+                <span class="action-pill">汇总案件</span>
+              </div>
+              <span class="gate-note">不写回</span>
+            </div>
+            <div class="catalog-col">
+              <span class="level">L3 建议</span>
+              <strong>建议下一步</strong>
+              <div class="action-list">
+                <span class="action-pill">请求补充证据</span>
+                <span class="action-pill">生成规则反馈</span>
+                <span class="action-pill">建议 SIU 复核</span>
+              </div>
+              <span class="gate-note">按风险复核</span>
+            </div>
+            <div class="catalog-col rust">
+              <span class="level">L4 准备</span>
+              <strong>准备受控动作</strong>
+              <div class="action-list">
+                <span class="action-pill">建立调查案件</span>
+                <span class="action-pill">建议暂停支付</span>
+                <span class="action-pill">升级至 SIU</span>
+              </div>
+              <span class="gate-note">需要人工复核</span>
+            </div>
+            <div class="catalog-col dark">
+              <span class="level">L5 执行</span>
+              <strong>写回动作</strong>
+              <div class="action-list">
+                <span class="action-pill">批准付款释放</span>
+                <span class="action-pill">调整支付金额</span>
+                <span class="action-pill">关闭案件</span>
+              </div>
+              <span class="gate-note">必须人工批准</span>
+            </div>
+          </div>
+          <div class="annotation-row">
+            <div class="annotation-card"><strong>前置条件</strong><span>提出动作前必须满足什么条件。</span></div>
+            <div class="annotation-card"><strong>业务规则</strong><span>AI 智能体使用的规则 / 模型版本与阈值。</span></div>
+            <div class="annotation-card rust"><strong>权限</strong><span>哪个角色可以批准、拒绝或升级。</span></div>
+            <div class="annotation-card"><strong>回滚</strong><span>写回失败或审批变化时如何处理。</span></div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>智能体能力不是回答问题的能力，而是在治理边界内推进下一个业务状态的能力。</span></footer>
+      </section>
+
+      <section class="slide" data-title="工作台">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>工作台</span></div>
+          <div class="rule"></div>
+          <span>10 / 12</span>
+        </header>
+        <div class="native-exhibit-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">产品表面</div>
+              <h2>第一个界面应展示案件详情、证据链、建议动作与审计时间线。</h2>
+            </div>
+            <p class="visual-note">Nova 不需要通用 AI 对话演示，而需要一个每个 AI 智能体输出都有下一步动作和复核路径的业务工作台。</p>
+          </div>
+          <figure class="exhibit-hero tight generated-raster zh-raster-figure">
+            <img src="assets/generated/19-workbench-zh-raster.png" alt="损失完整性工作台产品概念">
+          </figure>
+          <div class="native-board workbench-native" hidden role="img" aria-label="损失完整性工作台产品概念">
+            <aside class="workbench-sidebar">
+              <strong>控制台</strong>
+              <div>
+                <span>工作台</span>
+                <span>案件</span>
+                <span>预警</span>
+                <span>服务方</span>
+                <span>分析</span>
+                <span>模型</span>
+                <span>审计</span>
+              </div>
+              <span>生产环境</span>
+            </aside>
+            <div class="workbench-main">
+              <div class="workbench-top">
+                <div>
+                  <span class="mini-label">FWA 调查控制台</span>
+                  <h3>案件 C-4821</h3>
+                </div>
+                <div class="status-chip">等待经理审批</div>
+              </div>
+              <div class="workbench-grid">
+                <div class="workbench-panel">
+                  <strong>案件详情</strong>
+                  <span>服务方：MetroHealth Diagnostics</span>
+                  <span>理赔金额：$18,450</span>
+                  <span>当前状态：人工复核中</span>
+                </div>
+                <div class="workbench-panel risk-score">
+                  <span class="mini-label">FWA 风险分</span>
+                  <div class="score">86</div>
+                  <span>高风险</span>
+                </div>
+                <div class="workbench-table">
+                  <strong>证据链</strong>
+                  <div class="table-row"><span>理赔发票</span><span>服务方门户</span><span>强相关</span></div>
+                  <div class="table-row"><span>规则命中</span><span>规则引擎</span><span>强相关</span></div>
+                  <div class="table-row"><span>服务方历史</span><span>数据仓库</span><span>中相关</span></div>
+                  <div class="table-row"><span>同群对比</span><span>分析引擎</span><span>矛盾</span></div>
+                </div>
+              </div>
+              <div class="workbench-lower">
+                <div class="workbench-panel">
+                  <strong>智能体建议动作</strong>
+                  <ul>
+                    <li>请求补充医疗文档。</li>
+                    <li>检查服务方同群模式。</li>
+                    <li>建议暂停预付款，升级 SIU。</li>
+                  </ul>
+                  <div class="status-chip">提交审批</div>
+                </div>
+                <div class="workbench-panel">
+                  <strong>审计时间线</strong>
+                  <ul>
+                    <li>案件由规则命中自动创建。</li>
+                    <li>证据链智能体关联 6 个证据项。</li>
+                    <li>模型评分 86，高风险。</li>
+                    <li>动作建议等待经理审批。</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>对 Nova 来说，产品机会是一组工作台，而不是单一 FWA 页面。</span></footer>
+      </section>
+
+      <section class="slide" data-title="治理">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>治理</span></div>
+          <div class="rule"></div>
+          <span>11 / 12</span>
+        </header>
+        <div class="detail-body image-detail-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">风险控制</div>
+              <h2>治理不是附录，而是产品能够进入保险企业的前提。</h2>
+            </div>
+            <p class="visual-note">信任叙事必须具体：AI 智能体工作受到前置条件、复核路径、审计回放和规则反馈的约束。</p>
+          </div>
+          <figure class="exhibit-hero tight generated-raster">
+            <figcaption class="exhibit-label">图 10 / 五层控制框架</figcaption>
+            <img src="assets/generated/07-governance-zh.png" alt="保险智能体动作治理模型">
+          </figure>
+          <div class="annotation-row">
+            <div class="annotation-card"><strong>不做 AI 最终拒赔</strong><span>AI 智能体不能独立拒赔、放款或暂停支付。</span></div>
+            <div class="annotation-card"><strong>不允许黑箱动作</strong><span>建议必须展示证据和状态流转依据。</span></div>
+            <div class="annotation-card rust"><strong>不静默写回</strong><span>核心系统更新必须经过明确人工授权。</span></div>
+            <div class="annotation-card"><strong>上下文不丢失</strong><span>审计回放保留完整执行记忆。</span></div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>这是信任页：产品不做最终决定，而是让最终决定更可解释、更可追责。</span></footer>
+      </section>
+
+      <section class="slide" data-title="路线图">
+        <header class="topbar">
+          <div class="brand"><img src="../../../../brand/assets/logo-primary.svg" alt=""><span>决策请求</span></div>
+          <div class="rule"></div>
+          <span>12 / 12</span>
+        </header>
+        <div class="decision-body">
+          <div class="detail-title">
+            <div class="title-block">
+              <div class="kicker">实施路径</div>
+              <h2>第 0 阶段应把 PRD 转化为参考架构和一个真实演示场景。</h2>
+            </div>
+            <p class="visual-note">当前请求不是立刻构建整个平台，而是让系统蓝图足够具体，使 Nova 能可信地销售第一个模块。</p>
+          </div>
+          <div class="decision-ask-row">
+            <div class="decision-ask dark"><strong>本次决策请求</strong><span>批准 4-6 周 Phase 0，先把 PRD 变成可销售、可演示、可治理的系统蓝图。</span></div>
+            <div class="decision-ask"><strong>交付物</strong><span>参考架构、业务对象模型、状态模型、动作目录和权限边界。</span></div>
+            <div class="decision-ask rust"><strong>第一个演示场景</strong><span>建议从损失完整性切入，证明证据链、人工闸口和审计回放。</span></div>
+            <div class="decision-ask"><strong>通过标准</strong><span>Nova 能用一页系统图和一个真实流程，可信地销售第一个模块。</span></div>
+          </div>
+          <div class="phase-roadmap" role="img" aria-label="Nova 智能体化保险执行层四阶段路线图">
+            <div class="phase-card active">
+              <div class="phase-head">
+                <span class="phase-no">Phase 0</span>
+                <h3>蓝图</h3>
+                <span class="duration">4-6 周</span>
+              </div>
+              <ul class="phase-list">
+                <li>确定 3-5 个损失完整性场景。</li>
+                <li>定义对象、状态、动作与审批角色。</li>
+                <li>形成参考架构和系统叙事。</li>
+                <li>做出可讲给客户看的演示脚本。</li>
+              </ul>
+            </div>
+            <div class="phase-card rust">
+              <div class="phase-head">
+                <span class="phase-no">Phase 1</span>
+                <h3>MVP 工作台</h3>
+                <span class="duration">8-12 周</span>
+              </div>
+              <ul class="phase-list">
+                <li>上线案件详情、证据链、建议动作。</li>
+                <li>建立人工审批闸口与审计时间线。</li>
+                <li>接入最小数据集和核心系统接口。</li>
+                <li>用真实案件跑通闭环。</li>
+              </ul>
+            </div>
+            <div class="phase-card">
+              <div class="phase-head">
+                <span class="phase-no">Phase 2</span>
+                <h3>生产试点</h3>
+                <span class="duration">12-16 周</span>
+              </div>
+              <ul class="phase-list">
+                <li>选择 1-2 个业务单元试点。</li>
+                <li>度量影响、复核负载与误报成本。</li>
+                <li>加固可靠性、权限和监控。</li>
+                <li>扩展到更多用例。</li>
+              </ul>
+            </div>
+            <div class="phase-card">
+              <div class="phase-head">
+                <span class="phase-no">Phase 3</span>
+                <h3>平台扩展</h3>
+                <span class="duration">持续</span>
+              </div>
+              <ul class="phase-list">
+                <li>复用执行核心到核保、理赔和保全。</li>
+                <li>沉淀规则反馈和组合经营洞察。</li>
+                <li>建立多区域、高可用平台能力。</li>
+                <li>进入持续治理和产品化运营。</li>
+              </ul>
+            </div>
+          </div>
+          <div class="gate-row">
+            <div class="gate-card"><strong>G0 / 现在</strong><span>确认 Phase 0 范围、负责人和样例数据。</span></div>
+            <div class="gate-card rust"><strong>G1 / 蓝图审批</strong><span>选择第一个流程、3-5 个动作和授权边界。</span></div>
+            <div class="gate-card"><strong>G2 / MVP Go-No-Go</strong><span>以真实案件验证工作台闭环和人工闸口。</span></div>
+            <div class="gate-card"><strong>G3 / 扩展判断</strong><span>决定是否复制到更多保险执行模块。</span></div>
+          </div>
+        </div>
+        <footer class="so-what"><strong>所以</strong><span>先销售系统蓝图，再用一个真实场景证明它能落地。</span></footer>
+      </section>
+    </article>
+  </main>
+
+  <nav class="nav" aria-label="Slide navigation">
+    <button type="button" data-prev>上一页</button>
+    <span data-counter>01 / 12</span>
+    <button type="button" data-next>下一页</button>
+  </nav>
+  <div class="progress" aria-hidden="true"><div class="bar" data-progress></div></div>
+
+  <script>
+    const slides = Array.from(document.querySelectorAll(".slide"));
+    const counter = document.querySelector("[data-counter]");
+    const progress = document.querySelector("[data-progress]");
+    const requestedSlide = Number(new URLSearchParams(window.location.search).get("slide"));
+    let current = Number.isFinite(requestedSlide)
+      ? Math.max(0, Math.min(slides.length - 1, requestedSlide - 1))
+      : 0;
+
+    function render() {
+      slides.forEach((slide, index) => {
+        slide.classList.toggle("active", index === current);
+        const pageMarker = slide.querySelector(".topbar > span:last-child, .footbar > span:last-child");
+        if (pageMarker) {
+          pageMarker.textContent = `${String(index + 1).padStart(2, "0")} / ${String(slides.length).padStart(2, "0")}`;
+        }
+      });
+      counter.textContent = `${String(current + 1).padStart(2, "0")} / ${String(slides.length).padStart(2, "0")}`;
+      progress.style.width = `${((current + 1) / slides.length) * 100}%`;
+      document.title = `${slides[current].dataset.title} | 保险业务执行层`;
+    }
+
+    function go(delta) {
+      current = Math.max(0, Math.min(slides.length - 1, current + delta));
+      render();
+    }
+
+    document.querySelector("[data-prev]").addEventListener("click", () => go(-1));
+    document.querySelector("[data-next]").addEventListener("click", () => go(1));
+    document.addEventListener("keydown", (event) => {
+      if (["ArrowRight", "PageDown", " "].includes(event.key)) {
+        event.preventDefault();
+        go(1);
+      }
+      if (["ArrowLeft", "PageUp", "Backspace"].includes(event.key)) {
+        event.preventDefault();
+        go(-1);
+      }
+      if (event.key === "Home") {
+        current = 0;
+        render();
+      }
+      if (event.key === "End") {
+        current = slides.length - 1;
+        render();
+      }
+    });
+
+    render();
+  </script>
+</body>
+</html>

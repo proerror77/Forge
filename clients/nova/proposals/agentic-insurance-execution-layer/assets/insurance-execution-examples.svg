@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-label="Four concrete insurance execution examples">
+  <defs>
+    <style>
+      .bg{fill:#f7f4ef}.card{fill:#fff;stroke:#d8d2c8;stroke-width:1.2}.blueBox{fill:#e9f0ff;stroke:#2f6fed;stroke-width:1.4}.rustBox{fill:#f0dfd2;stroke:#b46a38;stroke-width:1.4}.line{stroke:#d8d2c8;stroke-width:1}.blue{stroke:#2f6fed;stroke-width:3;fill:none;stroke-linecap:round}.rust{stroke:#b46a38;stroke-width:3;fill:none;stroke-linecap:round}.h{font-family:Avenir Next,Inter,Helvetica,Arial,sans-serif;font-size:25px;font-weight:800;fill:#0d1117}.label{font-family:IBM Plex Mono,Menlo,Consolas,monospace;font-size:13px;letter-spacing:.04em;fill:#667085}.small{font-family:Avenir Next,Inter,Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;fill:#0d1117}.tiny{font-family:IBM Plex Mono,Menlo,Consolas,monospace;font-size:11px;letter-spacing:.03em;fill:#667085}
+    </style>
+  </defs>
+  <rect class="bg" width="1280" height="720"/>
+  <text x="70" y="58" class="label">EXAMPLE LIBRARY / FROM PRD STATE MODELS</text>
+  <path class="line" d="M70 82H1210M70 638H1210"/>
+
+  <g transform="translate(70 112)">
+    <rect class="card" width="540" height="220"/>
+    <text x="28" y="42" class="h">Risk Admission</text>
+    <text x="28" y="70" class="label">UNDERWRITING / PRICING</text>
+    <path class="blue" d="M34 118H492"/>
+    <circle cx="88" cy="118" r="8" fill="#2f6fed"/><circle cx="206" cy="118" r="8" fill="#2f6fed"/><circle cx="324" cy="118" r="8" fill="#b46a38"/><circle cx="442" cy="118" r="8" fill="#2f6fed"/>
+    <text x="42" y="150" class="tiny">Submission</text><text x="166" y="150" class="tiny">Risk assessed</text><text x="286" y="150" class="tiny">Terms proposed</text><text x="410" y="150" class="tiny">Bound</text>
+    <rect class="blueBox" x="28" y="174" width="228" height="30"/><text x="42" y="194" class="tiny">Agent prepares terms &amp; constraints</text>
+    <rect class="rustBox" x="280" y="174" width="230" height="30"/><text x="294" y="194" class="tiny">Human approves / declines</text>
+  </g>
+
+  <g transform="translate(670 112)">
+    <rect class="card" width="540" height="220"/>
+    <text x="28" y="42" class="h">Promise Management</text>
+    <text x="28" y="70" class="label">POLICY SERVICING / ENDORSEMENT</text>
+    <path class="blue" d="M34 118H492"/>
+    <circle cx="88" cy="118" r="8" fill="#2f6fed"/><circle cx="206" cy="118" r="8" fill="#2f6fed"/><circle cx="324" cy="118" r="8" fill="#b46a38"/><circle cx="442" cy="118" r="8" fill="#2f6fed"/>
+    <text x="42" y="150" class="tiny">Active policy</text><text x="166" y="150" class="tiny">Mutation request</text><text x="286" y="150" class="tiny">Evidence complete</text><text x="418" y="150" class="tiny">Mutated</text>
+    <rect class="blueBox" x="28" y="174" width="228" height="30"/><text x="42" y="194" class="tiny">Agent checks contract support</text>
+    <rect class="rustBox" x="280" y="174" width="230" height="30"/><text x="294" y="194" class="tiny">Authority approves endorsement</text>
+  </g>
+
+  <g transform="translate(70 376)">
+    <rect class="card" width="540" height="220"/>
+    <text x="28" y="42" class="h">Event-to-Obligation</text>
+    <text x="28" y="70" class="label">CLAIMS / COVERAGE / PAYMENT</text>
+    <path class="blue" d="M34 118H492"/>
+    <circle cx="88" cy="118" r="8" fill="#2f6fed"/><circle cx="206" cy="118" r="8" fill="#2f6fed"/><circle cx="324" cy="118" r="8" fill="#b46a38"/><circle cx="442" cy="118" r="8" fill="#2f6fed"/>
+    <text x="42" y="150" class="tiny">Event reported</text><text x="164" y="150" class="tiny">Evidence verified</text><text x="290" y="150" class="tiny">Reserve set</text><text x="420" y="150" class="tiny">Paid</text>
+    <rect class="blueBox" x="28" y="174" width="228" height="30"/><text x="42" y="194" class="tiny">Agent builds obligation record</text>
+    <rect class="rustBox" x="280" y="174" width="230" height="30"/><text x="294" y="194" class="tiny">Human gates payment / denial</text>
+  </g>
+
+  <g transform="translate(670 376)">
+    <rect class="card" width="540" height="220"/>
+    <text x="28" y="42" class="h">Loss Integrity</text>
+    <text x="28" y="70" class="label">FWA / SIU / PAYMENT INTEGRITY</text>
+    <path class="blue" d="M34 118H492"/>
+    <circle cx="88" cy="118" r="8" fill="#2f6fed"/><circle cx="206" cy="118" r="8" fill="#2f6fed"/><circle cx="324" cy="118" r="8" fill="#b46a38"/><circle cx="442" cy="118" r="8" fill="#2f6fed"/>
+    <text x="42" y="150" class="tiny">Loss detected</text><text x="168" y="150" class="tiny">Evidence built</text><text x="286" y="150" class="tiny">Human review</text><text x="408" y="150" class="tiny">Feedback</text>
+    <rect class="blueBox" x="28" y="174" width="228" height="30"/><text x="42" y="194" class="tiny">Agent recommends next action</text>
+    <rect class="rustBox" x="280" y="174" width="230" height="30"/><text x="294" y="194" class="tiny">Authority gates hold / release</text>
+  </g>
+</svg>

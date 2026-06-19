@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>INV-NOVA-2026-002 - Second Payment Invoice</title>
+<style>
+@page { size: A4; margin: 14mm; }
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: #f7f4ef;
+  color: #0d1117;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans TC", "Noto Sans SC", Arial, sans-serif;
+  font-size: 11.6px;
+  line-height: 1.55;
+}
+.page {
+  min-height: 269mm;
+  display: flex;
+  flex-direction: column;
+}
+header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid #d9d7d2;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.brand img {
+  width: 66px;
+  height: auto;
+}
+.brand-name {
+  font-size: 15px;
+  font-weight: 750;
+}
+.brand-sub {
+  margin-top: 3px;
+  color: #59616d;
+  font-size: 11px;
+}
+.invoice-word {
+  text-align: right;
+}
+.invoice-word h1 {
+  margin: 0;
+  font-size: 32px;
+  line-height: 1;
+  letter-spacing: 0;
+}
+.invoice-word div {
+  margin-top: 7px;
+  color: #59616d;
+  font-weight: 650;
+}
+.meta {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 12px;
+  margin: 22px 0;
+}
+.box {
+  min-height: 70px;
+  padding: 12px 13px;
+  border: 1px solid #d9d7d2;
+  background: #fffdf9;
+}
+.label {
+  display: block;
+  margin-bottom: 5px;
+  color: #68717d;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+.value {
+  font-size: 13px;
+  font-weight: 700;
+}
+.muted {
+  color: #59616d;
+}
+.parties {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  margin-bottom: 22px;
+}
+h2 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+  color: #46505d;
+}
+p {
+  margin: 0 0 4px;
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  background: #fffdf9;
+  border: 1px solid #d9d7d2;
+}
+th {
+  padding: 10px 12px;
+  border-bottom: 1px solid #d9d7d2;
+  color: #46505d;
+  font-size: 9px;
+  letter-spacing: .12em;
+  text-align: left;
+  text-transform: uppercase;
+}
+td {
+  padding: 13px 12px;
+  border-bottom: 1px solid #ebe7df;
+  vertical-align: top;
+}
+th:last-child,
+td:last-child {
+  text-align: right;
+}
+.description {
+  width: 59%;
+}
+.amount {
+  font-weight: 750;
+  white-space: nowrap;
+}
+.total-row td {
+  border-bottom: 0;
+  background: #f1ece4;
+  font-size: 13px;
+  font-weight: 800;
+}
+.notes-grid {
+  display: grid;
+  grid-template-columns: 1.05fr .95fr;
+  gap: 18px;
+  margin-top: 22px;
+}
+.note {
+  padding: 13px 14px;
+  background: #fffdf9;
+  border: 1px solid #d9d7d2;
+}
+.bank-grid {
+  display: grid;
+  grid-template-columns: 29mm 1fr;
+  gap: 5px 10px;
+}
+.bank-grid span:nth-child(odd) {
+  color: #68717d;
+}
+.payment-ref {
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid #ebe7df;
+}
+.terms {
+  margin-top: auto;
+  padding-top: 16px;
+  color: #59616d;
+  border-top: 1px solid #d9d7d2;
+  font-size: 10px;
+}
+.terms strong {
+  color: #0d1117;
+}
+</style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div class="brand">
+      <img src="file:///Users/proerror/Documents/Forge/brand/assets/logo-primary.svg" alt="ManDoNothing logo">
+      <div>
+        <div class="brand-name">ManDoNothing / Operation Forge</div>
+        <div class="brand-sub">Abundant Wins Limited</div>
+      </div>
+    </div>
+    <div class="invoice-word">
+      <h1>Invoice</h1>
+      <div>Second Payment Invoice</div>
+    </div>
+  </header>
+
+  <section class="meta">
+    <div class="box">
+      <span class="label">Invoice No.</span>
+      <div class="value">INV-NOVA-2026-002</div>
+    </div>
+    <div class="box">
+      <span class="label">Issue Date</span>
+      <div class="value">June 17, 2026</div>
+    </div>
+    <div class="box">
+      <span class="label">Due Date</span>
+      <div class="value">June 24, 2026</div>
+    </div>
+  </section>
+
+  <section class="parties">
+    <div>
+      <h2>From</h2>
+      <p><strong>Abundant Wins Limited (Samoa)</strong></p>
+      <p>ManDoNothing / Operation Forge</p>
+      <p class="muted">Vistra Corporate Services Centre, Ground Floor NPF Building, Beach Road, Apia, Samoa</p>
+      <p class="muted">sonic.shih@mandonothing.com</p>
+    </div>
+    <div>
+      <h2>Bill To</h2>
+      <p><strong>Nova Technology International Limited / 暖哇科技國際有限公司</strong></p>
+      <p class="muted">Attn: Ma Weigang &lt;maweigang@nuanwa.net&gt;</p>
+    </div>
+  </section>
+
+  <table>
+    <thead>
+      <tr>
+        <th class="description">Description</th>
+        <th>Installment</th>
+        <th>Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>
+          <strong>Operation Forge Stage One: 90-Day LLM-Assisted Engineering Workflow Pilot</strong><br>
+          <span class="muted">Operation Forge Services Agreement and Attachment A / Statement of Work</span><br>
+          <span class="muted">Effective Date: May 25, 2026. Due on or before Day 30 after the Effective Date.</span>
+        </td>
+        <td>Second payment</td>
+        <td class="amount">USD 20,000.00</td>
+      </tr>
+      <tr class="total-row">
+        <td colspan="2">Amount Due</td>
+        <td>USD 20,000.00</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <section class="notes-grid">
+    <div class="note">
+      <h2>Payment Terms</h2>
+      <p>All amounts are net amounts to be received by Provider. Client will gross up any tax, bank charge, remittance fee, payment processing fee, currency conversion fee, withholding, or other deduction so that Provider receives the invoice amount in full.</p>
+      <p>Please send remittance confirmation once payment has been completed.</p>
+      <p class="payment-ref"><strong>Payment reference:</strong> INV-NOVA-2026-002 / Operation Forge Stage One</p>
+    </div>
+    <div class="note">
+      <h2>Bank Details</h2>
+      <div class="bank-grid">
+        <span>Beneficiary</span><strong>Abundant Wins Limited</strong>
+        <span>Bank</span><strong>Bank of Panhsin</strong>
+        <span>SWIFT / BIC</span><strong>BBBKTWTP</strong>
+        <span>Bank Code</span><strong>118</strong>
+        <span>Branch</span><strong>Minzu Branch</strong>
+        <span>Account Type</span><strong>Foreign Currency Deposit / Account</strong>
+        <span>Account No.</span><strong>0491-136-001181-7</strong>
+      </div>
+      <p class="muted payment-ref">Use BBBKTWTPXXX if 11 characters are required. If the bank form does not accept hyphens, enter 04911360011817.</p>
+    </div>
+  </section>
+
+  <section class="terms">
+    <p><strong>Reference:</strong> USD 45,000 net to Provider under the Operation Forge Services Agreement and Attachment A / SOW. This invoice covers only the installment identified above and does not amend the Agreement or SOW.</p>
+  </section>
+</main>
+</body>
+</html>

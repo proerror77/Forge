@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" role="img" aria-label="Agentic Insurance reference system map">
+  <defs>
+    <style>
+      .bg{fill:#f7f4ef}
+      .panel{fill:#fff;stroke:#d8d2c8;stroke-width:1.2}
+      .soft{fill:#e9f0ff;stroke:#2f6fed;stroke-width:2}
+      .rust{fill:#f0dfd2;stroke:#b46a38;stroke-width:1.4}
+      .ink{fill:#0d1117}
+      .line{stroke:#d8d2c8;stroke-width:1.2}
+      .blue{stroke:#2f6fed;stroke-width:3;fill:none;stroke-linecap:round;stroke-linejoin:round}
+      .gate{stroke:#b46a38;stroke-width:3;fill:none;stroke-linecap:round}
+      .label{font-family:Avenir Next,Inter,Helvetica,Arial,sans-serif;font-size:22px;font-weight:700;fill:#0d1117}
+      .small{font-family:IBM Plex Mono,Menlo,Consolas,monospace;font-size:14px;letter-spacing:.04em;fill:#667085}
+      .tiny{font-family:IBM Plex Mono,Menlo,Consolas,monospace;font-size:11px;letter-spacing:.04em;fill:#667085}
+      .darkText{fill:#fff}
+      .mutedDark{fill:rgba(255,255,255,.65)}
+    </style>
+  </defs>
+  <rect class="bg" width="1280" height="720"/>
+  <path class="line" d="M82 88H1198M82 628H1198"/>
+  <text x="82" y="64" class="small">REFERENCE SYSTEM MAP</text>
+  <text x="895" y="64" class="small">EXECUTION CORE / MODULES / GOVERNANCE</text>
+
+  <g>
+    <rect class="panel" x="78" y="104" width="1124" height="88"/>
+    <text x="104" y="138" class="small">BUSINESS WORKBENCH FAMILY</text>
+    <g>
+      <rect class="panel" x="104" y="152" width="158" height="26"/>
+      <rect class="panel" x="278" y="152" width="170" height="26"/>
+      <rect class="panel" x="464" y="152" width="190" height="26"/>
+      <rect class="rust" x="670" y="152" width="150" height="26"/>
+      <rect class="panel" x="836" y="152" width="182" height="26"/>
+      <rect class="panel" x="1034" y="152" width="142" height="26"/>
+      <text x="116" y="170" class="tiny">Risk Admission</text>
+      <text x="290" y="170" class="tiny">Promise Mgmt.</text>
+      <text x="476" y="170" class="tiny">Event-to-Obligation</text>
+      <text x="682" y="170" class="tiny">Loss Integrity</text>
+      <text x="848" y="170" class="tiny">Recovery / Subrogation</text>
+      <text x="1046" y="170" class="tiny">Portfolio</text>
+    </g>
+  </g>
+
+  <g>
+    <rect class="panel" x="78" y="226" width="284" height="286"/>
+    <text x="104" y="260" class="small">EXISTING SYSTEMS</text>
+    <rect class="panel" x="104" y="286" width="96" height="42"/>
+    <rect class="panel" x="220" y="286" width="96" height="42"/>
+    <rect class="panel" x="104" y="350" width="96" height="42"/>
+    <rect class="panel" x="220" y="350" width="96" height="42"/>
+    <rect class="panel" x="104" y="414" width="96" height="42"/>
+    <rect class="panel" x="220" y="414" width="96" height="42"/>
+    <text x="124" y="313" class="tiny">Policy</text>
+    <text x="244" y="313" class="tiny">Claims</text>
+    <text x="132" y="377" class="tiny">CRM</text>
+    <text x="246" y="377" class="tiny">DWH</text>
+    <text x="126" y="441" class="tiny">Rules</text>
+    <text x="238" y="441" class="tiny">Payment</text>
+    <path class="blue" d="M362 369H442"/>
+  </g>
+
+  <g>
+    <rect class="soft" x="442" y="226" width="398" height="286" rx="2"/>
+    <text x="480" y="260" class="small">AGENTIC EXECUTION CORE</text>
+    <circle cx="642" cy="376" r="92" fill="#fff" stroke="#2f6fed" stroke-width="2"/>
+    <text x="588" y="366" class="label">Execution</text>
+    <text x="612" y="394" class="label">Core</text>
+    <text x="576" y="424" class="tiny">objects / actions / authority</text>
+    <g>
+      <rect class="panel" x="474" y="294" width="94" height="44"/>
+      <rect class="panel" x="710" y="294" width="94" height="44"/>
+      <rect class="panel" x="474" y="414" width="94" height="44"/>
+      <rect class="panel" x="710" y="414" width="94" height="44"/>
+      <text x="500" y="322" class="tiny">Object</text>
+      <text x="738" y="322" class="tiny">State</text>
+      <text x="496" y="442" class="tiny">Action</text>
+      <text x="732" y="442" class="tiny">Replay</text>
+    </g>
+    <path class="blue" d="M568 316C594 318 606 326 620 350"/>
+    <path class="blue" d="M710 316C688 322 672 334 662 350"/>
+    <path class="blue" d="M568 436C594 430 610 414 620 398"/>
+    <path class="blue" d="M710 436C688 428 672 414 662 398"/>
+  </g>
+
+  <g>
+    <rect class="panel" x="888" y="226" width="314" height="286"/>
+    <text x="914" y="260" class="small">AUTHORITY &amp; EVIDENCE</text>
+    <rect class="ink" x="914" y="288" width="238" height="44"/>
+    <text x="934" y="316" class="tiny darkText">Human authority boundary</text>
+    <rect class="panel" x="914" y="354" width="238" height="44"/>
+    <text x="934" y="382" class="tiny">Evidence chain</text>
+    <rect class="panel" x="914" y="420" width="238" height="44"/>
+    <text x="934" y="448" class="tiny">Audit replay</text>
+    <path class="gate" d="M840 370C866 354 878 330 888 306"/>
+    <path class="blue" d="M840 396H888"/>
+  </g>
+
+  <g>
+    <rect class="panel" x="210" y="554" width="860" height="52"/>
+    <text x="236" y="586" class="small">SHARED BUSINESS OBJECT LAYER</text>
+    <text x="536" y="586" class="tiny">Risk / Promise / Event / Obligation / Loss / Evidence / Decision / Authority / Portfolio Signal</text>
+  </g>
+
+  <path class="blue" d="M642 226V192"/>
+  <path class="blue" d="M642 512V554"/>
+  <path class="blue" d="M742 226C746 206 746 196 746 192"/>
+  <path class="blue" d="M542 226C536 206 536 196 536 192"/>
+  <path class="gate" d="M788 512C824 540 860 552 910 554"/>
+</svg>

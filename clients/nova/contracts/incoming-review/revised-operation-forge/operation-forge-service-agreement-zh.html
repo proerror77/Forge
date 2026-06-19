@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <title>Operation Forge 服务契约</title>
+  <style>
+  :root { --ink:#0D1117; --paper:#F7F4EF; --white:#FFFFFF; --line:#D9D7D2; --muted:#6B7280; --blue:#2F6FED; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font-family:Inter, Arial, "Noto Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", "Noto Sans TC", "PingFang TC", sans-serif; font-size:10.2pt; line-height:1.42; }
+  main { max-width:960px; margin:0 auto; padding:28px 0 64px; }
+  section.page { background:var(--white); border:1px solid var(--line); margin:0 auto 22px; padding:44px 58px 50px; box-shadow:0 10px 26px rgba(13,17,23,.06); }
+  .cover { min-height:860px; display:flex; flex-direction:column; justify-content:space-between; background:var(--paper); }
+  .brand { display:flex; justify-content:space-between; align-items:flex-start; gap:24px; border-bottom:1.5px solid var(--ink); padding-bottom:18px; margin-bottom:44px; }
+  .lockup { display:flex; align-items:center; gap:14px; }
+  .logo { width:48px; height:48px; object-fit:contain; }
+  .brand-name { font-weight:700; letter-spacing:.13em; text-transform:uppercase; font-size:9.5pt; }
+  .brand-service { color:var(--muted); margin-top:3px; font-size:9.8pt; }
+  .doc-label { color:var(--muted); text-align:right; letter-spacing:.1em; text-transform:uppercase; font-size:8.8pt; }
+  .cover-title { margin-top:96px; max-width:760px; }
+  .cover-title h1 { font-size:30pt; line-height:1.1; margin:0 0 14px; letter-spacing:0; }
+  .subtitle { font-size:13pt; color:var(--muted); margin-top:0; }
+  .note { background:#FBFAF7; border-left:3px solid var(--blue); padding:9px 12px; color:#34383d; margin:12px 0; }
+  .cover-meta { display:grid; grid-template-columns:1fr 1fr; gap:10px 28px; margin-top:42px; max-width:700px; color:var(--muted); font-size:9.8pt; }
+  .cover-meta strong { display:block; color:var(--ink); font-size:8.8pt; text-transform:uppercase; letter-spacing:.08em; margin-bottom:3px; }
+  .small { color:var(--muted); font-size:8.8pt; }
+  h2 { font-size:11.6pt; line-height:1.28; margin:14px 0 5px; padding-top:0; border-top:0; break-after:avoid; }
+  h3 { font-size:10.4pt; margin:11px 0 4px; break-after:avoid; }
+  p { margin:4px 0; orphans:3; widows:3; }
+  ol, ul { margin:4px 0 8px 19px; padding:0; }
+  li { margin:2px 0; orphans:2; widows:2; }
+  table { width:100%; border-collapse:collapse; margin:7px 0 11px; font-size:9.1pt; break-inside:auto; }
+  th, td { border:1px solid var(--line); padding:6px 8px; vertical-align:top; }
+  th { background:#FBFAF7; text-align:left; font-weight:700; }
+  .narrow th { width:28%; }
+  .signature td { height:38px; }
+  @media print {
+    @page { size: Letter; margin:0.72in 0.78in 0.72in; }
+    body { background:white; }
+    main { max-width:none; padding:0; }
+    section.page { margin:0; border:0; box-shadow:none; padding:0; }
+    section.cover { min-height:calc(100vh - 1.3in); break-after:page; }
+    section.appendix { break-before:page; }
+    tr { break-inside:avoid; break-after:auto; }
+    .signature { break-inside:avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+  
+  <section class="page cover">
+    <div>
+      <div class="brand">
+        <div class="lockup">
+          <img class="logo" src="file:///Users/proerror/Documents/Forge/brand/assets/logo-primary-1024.png" alt="ManDoNothing logo">
+          <div><div class="brand-name">ManDoNothing</div><div class="brand-service">Operation Forge</div></div>
+        </div>
+        
+      </div>
+      <div class="cover-title">
+        <h1>Operation Forge 服务契约</h1>
+        <p class="subtitle">中文版本</p>
+      </div>
+      <div class="cover-meta">
+        <div><strong>服务</strong>Operation Forge</div><div><strong>项目</strong>90 日导入计划</div><div><strong>客户</strong>[Client Legal Name]</div><div><strong>服务提供者</strong>[Provider Legal Name]</div>
+      </div>
+    </div>
+  </section>
+  <section class="page body">
+    <h2>Operation Forge 服务契约</h2>
+    <p>本 Operation Forge 服务契约（「本契约」）由 [Provider Legal Name]（服务提供者指定之 offshore 签约主体，以下称「服务提供者」）与 [Client Legal Name]（客户指定之签约主体，以下称「客户」）于 [Effective Date] 签订。客户可选择以香港或新加坡主体签约。服务提供者与客户各称「一方」，合称「双方」。</p>
+    <h2>1. 契约架构</h2><p>本契约约定服务提供者提供 Operation Forge 服务之一般法律条款。附件 A 为初始 90 日导入工作说明书（「SOW」）。日后合作可由双方另行签署新的 SOW 进行。文件间如有冲突，适用 SOW 就该 SOW 事项优先；本契约则适用于一般法律条款。客户采购单、采购系统条款、电子邮件、会议记录、提案或简报均不得修改本契约，除非双方以修正案、SOW 或变更单形式签署同意。</p>
+<h2>2. 服务及范围控管</h2><p>服务提供者仅提供适用 SOW 明确列载之专业服务及交付项目。初始服务限于附件 A 所述之 LLM 辅助研发工作流程导入、AI-native 软件交付 enablement、训练、pilot 工作流程设计、治理建议及导入支持。</p><p>任何未于适用 SOW 明确列明之工作均不包含在服务范围内，包括 production operations、全职工程人力、外包开发、大型重构、代管服务、资安审计、法律或合规建议、持续监控、维护、额外 repositories、额外团队、新整合、source code 交付、escrow 或 handover package。任何范围、交付项目、验收标准、系统、权限、支持、时程、假设、费用或客户责任之变更，均须由双方以书面变更单或新 SOW 确认。</p>
+<h2>3. 客户责任</h2><p>客户应及时提供服务所需之人员、repositories、系统、文件、技术脉络、批准、sandbox 或 staging 环境、第三方帐号、LLM 辅助研发工具席次、model/API keys、token 或 credit 预算及基础设施。客户仍负责其商业决策、人员管理、production systems、安全态势、内部政策、法律与合规审阅、open-source 审阅、部署决策，以及所有 LLM 输出或建议之人为审查。</p>
+<h2>4. 交付项目及验收</h2><p>交付项目仅依适用 SOW 载明之验收标准评估。客户应于各交付项目交付后十 (10) 个营业日内审阅；如认为有重大不符合，应于该期间内以合理细节书面说明。客户书面同意、将交付项目用于 production、基于交付项目要求后续工作，或审阅期间届满且未有效拒收者，均视为验收。</p><p>一般不满意、偏好变更、内部阻力、采纳率低、AI 输出不完美或未达成预期商业结果，不构成不符合，亦不得作为拒收、退款、减费、不付款或抵销之理由。</p>
+<h2>5. 费用、税费及第三方成本</h2><p>客户应支付适用 SOW 所载费用。初始 SOW 下，服务提供者应实收 USD 45,000 净额固定导入费用。费用不以客户满意度、采纳率、营收增加、成本降低、工程速度、代码质量或 AI 输出质量为条件。</p><p>费用不含税费、关税、VAT、GST、预提税、银行费用、银行转账费用、汇率兑换费用、付款处理费、第三方服务费、云端成本、model/API 成本、token 或 credit 使用费及类似费用。客户应补足或偿还该等金额，使服务提供者实收适用 SOW 所载净额费用。</p>
+<h2>6. LLM 及第三方工具条款</h2><p>客户确认 LLM 辅助研发工具、AI 模型及相关第三方服务可能产生不正确、不完整、不安全、非确定性、不适当、侵权或不合规之输出，且可能因模型更新、供应商条款、API 变更、价格变更、中断或平台限制而变动。客户在依赖、merge、deploy、ship 或采取任何 LLM 输出行动前，必须进行适当人为审查。</p><p>LLM 辅助研发工具仅得使用客户批准并载于适用 SOW 或变更单之权限。客户负责最小权限、批准数据来源、repository 权限、credentials、政策，以及判断任何输出是否适合用于客户业务或 production environment。</p>
+<h2>7. 保密、数据及安全</h2><p>双方均应以至少合理注意义务保护他方非公开之商业、技术、财务、产品、source code、workflow、prompt、configuration 及契约信息，并仅得为履行或接受服务而使用。客户不得提供法律特权数据、受管制个人数据、production secrets、production credentials 或其他高度敏感信息，除非已事前书面识别并经服务提供者同意。</p><p>服务提供者将对其因服务访问之客户数据采取商业上合理之保护措施。客户仍负责客户控制之系统、repositories、权限、credentials、endpoints、identity systems、备份、保存、审计记录及使用者活动。如适用法律要求，双方应另行签署数据处理附加协议。</p>
+<h2>8. 智慧财产权</h2><p>客户保留客户材料之一切权利。服务提供者保留 Operation Forge、服务提供者既有或独立开发之方法、模板、prompts、workflows、工具、代码、脚本、训练材料、治理模型、review checklists、know-how、改良及可复用材料（「服务提供者材料」）之一切权利。</p><p>于客户全额付款之前提下，服务提供者授予客户非专属、不可转让、不可再授权、永久之授权，供客户为自身内部业务目的使用最终交付项目。除非 SOW 明确约定，不移转所有权，亦不授予 source code 交付、repository 访问、内部工具交付、模型设置交付或更广泛授权。</p>
+<h2>9. 声明及免责</h2><p>服务提供者将以专业且符合业界惯例之方式提供服务。除本契约明确约定外，服务提供者不作任何明示、默示、法定或其他保证，包括适销性、特定目的适用性、不侵权、正确性、不中断、无错误、安全、符合客户政策或达成任何商业结果之保证。任何预测、范例、展示、benchmark 或 ROI 讨论均仅供说明，不构成保证或承诺。</p>
+<h2>10. 责任上限</h2><p>于法律允许最大范围内，任何一方均不对间接、附随、特殊、衍生、惩罚性、惩戒性或加重损害，或所失利益、营收损失、节省损失、商誉损失、营业中断、数据遗失、source code 遗失、repository access 遗失或替代服务成本负责。服务提供者因本契约、任何 SOW、服务、交付项目、LLM 辅助研发工具或相关导入所生或与其相关之累计总责任，不得超过适用 SOW 所载责任上限。就附件 A 而言，服务提供者之累计总责任上限为 USD 45,000。</p>
+<h2>11. 期间、终止及支持</h2><p>本契约自生效日起生效并持续有效至终止为止。如违约方于收到书面通知后三十 (30) 日内未补救重大违约，任一方得终止本契约或 SOW。除非附件 A 明确另有约定，客户不得无故终止初始 90 日 SOW。终止不免除客户于终止前已发生或已承诺之付款义务，包括任何固定、不可取消或不可退还费用。</p><p>除非 SOW 明确约定，服务提供者不提供 uptime、response time、SLA、production incident response、持续监控、维护、代管服务或交付后运营支持。</p>
+<h2>12. 后续合作</h2><p>本契约可作为双方后续合作之法律基础。初始委托完成后，如客户希望服务提供者提供延伸导入、额外训练、更多 repository 或团队 rollout、持续顾问、代管支持、维护、监控、优化、整合、重构、实施或其他服务，双方应另行签署新的 SOW、变更单或服务契约。除非双方另有书面约定，本契约及初始 SOW 不构成续约义务、最低采购承诺、排他合作、retainer、代管服务承诺或后续服务承诺。</p>
+<h2>13. 准据法及争议解决</h2><p>本契约受香港法律管辖，不适用冲突法原则。双方应先以善意透过高阶主管协商解决争议。如三十 (30) 日内未解决，争议应依香港国际仲裁中心（HKIAC）届时有效之机构仲裁规则，由 HKIAC 最终仲裁解决。仲裁地为香港。仲裁语言为英文。</p>
+<h2>14. 一般条款</h2><p>本契约仅得由双方签署书面文件修改。除让与予关系企业或因合并、重组或出售实质全部资产外，任一方未经他方事前书面同意不得让与本契约。任何一方均不对超出其合理控制事件造成之迟延或未履行负责。如任何条款被认定无效，其余条款仍有效。本契约连同已签署 SOW 及变更单，构成双方就其标的事项之完整协议。英文版本及中文版本均可用于签署；如英文版本与中文版本不一致，除非双方另有书面约定，以英文版本为准。</p>
+    <h2>签署</h2>
+    <table><tr><th>服务提供者</th><th>客户</th></tr><tr><td>Legal Name: [Provider Legal Name]</td><td>Legal Name: [Client Legal Name]</td></tr><tr><td>Signature:</td><td>Signature:</td></tr><tr><td>Name:</td><td>Name:</td></tr><tr><td>Title:</td><td>Title:</td></tr><tr><td>Date:</td><td>Date:</td></tr></table>
+  </section>
+  <section class="page appendix">
+    <h2>附件 A：初始 90 日 Operation Forge 导入计划及 SOW</h2>
+    <h2>1. 项目摘要</h2><p>服务提供者将提供 90 日 Operation Forge 导入服务，协助客户在受控 pilot 中导入 LLM 辅助研发工作流程。服务提供者将训练 pilot 团队、设计实用工作流程、支持一条受控 pilot path，并交付治理建议及最终 pilot 报告。客户仍负责审阅、批准、监督、production 决策及 production deployment。</p>
+<h2>2. 包含服务</h2><ol><li>与客户 sponsor、产品负责人、技术负责人、reviewers 及 pilot 工程师进行远端 discovery 与 readiness 会议。</li><li>审阅客户提供之工程流程文件、repository context、issue tracking flow、CI/CD flow、测试实务及 review 实务。</li><li>设计 Operation Forge pilot 工作流程，涵盖 issue intake、规格、测试规划、LLM 辅助实施实务、pull request 准备、review、验收及作业程序更新。</li><li>就 LLM 辅助研发工具使用、prompt 纪律、repository context、SDD/TDD 工作流程、review 纪律及风险控制提供训练与 enablement。</li><li>支持一个指定工程团队及客户选定之一至两个 repositories 进行受控 pilot。</li><li>提供导入记录、工作流程文件、治理建议及最终 pilot 报告。</li></ol>
+<h2>3. 交付项目及验收标准</h2><table><tr><th>交付项目</th><th>描述</th><th>验收标准</th></tr><tr><td>Readiness and Scope Pack</td><td>Readiness notes、stakeholder interview summary、pilot scope definition。</td><td>识别 pilot team、repository/repositories、workflow goal、假设、依赖事项及排除事项。</td></tr><tr><td>Training and Enablement Pack</td><td>训练材料与远端 enablement sessions。</td><td>材料已交付，且约定 sessions 已完成或提供录影。</td></tr><tr><td>Workflow Pack</td><td>Pilot workflow、SDD/TDD process notes、repository context guidance、specification template、review checklist。</td><td>识别 workflow steps、human review points、required artifacts、approval gates 及 excluded activities。</td></tr><tr><td>Pilot Execution Pack</td><td>已批准 pilot specification、test planning notes、LLM 辅助实施 notes、pull request/review traceability notes。</td><td>记录从选定 issue 或 use case 到 specification、test planning、implementation support、review 及 acceptance notes 之 pilot path。</td></tr><tr><td>Governance and Final Pack</td><td>LLM 治理建议、permission principles、usage restrictions、risk controls、pilot result report、Phase 2 readiness memo。</td><td>总结已完成工作、未解依赖事项、观察限制、风险、控制措施及建议下一步。</td></tr></table>
+<h2>4. 客户责任</h2><p>客户应指定 executive sponsor、day-to-day owner、technical owner、pilot owner 及 reviewers；及时提供约定 repositories、CI/CD systems、issue trackers、文件、架构材料、staging 或 sandbox 环境、工具帐号、model/API keys、token 或 credit 预算及基础设施；并依客户政策提供法律、资安、隐私、合规、open-source 及工程批准。</p>
+<h2>5. 排除事项</h2><ol><li>全职工程人力、staff augmentation、外包开发团队或 production operations team。</li><li>Production incident response、24/7 支持、SLA、production deployment ownership、紧急维护或代管运营。</li><li>大型 microservice 重构、数据库迁移、架构重写、企业全面 rollout 或超出 pilot 范围之 rollout。</li><li>法律、税务、法规、医疗、保险、财务、正式资安审计、渗透测试或合规认证建议。</li><li>第三方授权、云端成本、LLM 工具订阅、model/API/token 成本或客户端基础设施成本。</li><li>超出列载交付项目之 source code 交付、repository ownership transfer、source code license、technical escrow 或 handover package。</li></ol>
+<h2>6. 时程</h2><table class="narrow"><tr><th>Kickoff and readiness review</th><td>第 1 周</td></tr><tr><th>Workflow and pilot scope approved</th><td>第 2-3 周</td></tr><tr><th>Training and enablement sessions</th><td>第 2-5 周</td></tr><tr><th>Pilot execution support</th><td>第 4-10 周</td></tr><tr><th>Governance and final report</th><td>第 10-12 周</td></tr></table><p>除非明确标示为固定期限，所有日期均为预估。</p>
+<h2>7. 费用及付款</h2><p>导入费用：服务提供者实收净额 USD 45,000。</p><table><tr><th>分期</th><th>金额</th><th>到期日</th></tr><tr><td>头期款</td><td>USD 5,000 net to Provider</td><td>本契约签署日起 5 日内</td></tr><tr><td>第二期</td><td>USD 15,000 net to Provider</td><td>本契约签署日起第 30 日</td></tr><tr><td>第三期</td><td>USD 20,000 net to Provider</td><td>本契约签署日起第 60 日</td></tr><tr><td>尾款</td><td>USD 5,000 net to Provider</td><td>本契约签署日起第 90 日</td></tr></table><p>导入费用为固定、不可取消且不可依里程碑、交付项目或使用情形分割之费用。客户不得以终止、不满意、未使用、迟延、业务变更、预算问题或类似理由，减少、按比例计算、抵销、追回、要求退款或避免支付 USD 45,000 导入费用。客户应补足付款，使服务提供者实际收到 USD 45,000 净额。</p>
+<h2>8. 责任上限、支持及后续工作</h2><p>服务提供者因本 SOW、本契约、服务、交付项目、LLM 辅助研发工具、工作流程或相关导入所生或与其相关之累计总责任，以 USD 45,000 为上限。</p><p>服务提供者将就本 SOW 范围内之重大不符合事项，提供十四 (14) 日有限交付后支持。新功能、新工作流程、新 repositories、新整合、持续监控、优化、维护或代管服务均须另以变更单、SOW 或服务契约约定。</p>
+  </section>
+</main>
+</body>
+</html>

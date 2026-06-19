@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 523.92 407.36">
+  <defs>
+    <filter id="logo-white">
+      <feColorMatrix type="matrix" values="0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0"/>
+    </filter>
+  </defs>
+  <image href="logo-primary.svg" width="523.92" height="407.36" filter="url(#logo-white)"/>
+</svg>

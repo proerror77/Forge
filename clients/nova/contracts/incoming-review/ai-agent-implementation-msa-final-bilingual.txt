@@ -1,0 +1,725 @@
+AI Agent Implementation Master Services Agreement
+AI Agent 導入主服務契約
+English Controlling Version with Chinese Reference Translation
+英文正式版本；中文翻譯僅供參考
+Master Services Agreement
+主服務契約
+This Master Services Agreement ("Agreement") is entered into as of [Effective Date] ("Effective Date") by and between [Provider Legal Name], a [jurisdiction/entity type] with offices at [address] ("Provider"), and [Client Legal Name], a [jurisdiction/entity type] with offices at [address] ("Client"). Provider and Client are each a "Party" and together the "Parties."
+本主服務契約（「本契約」）由 [Provider Legal Name]（依 [jurisdiction] 法設立之 [entity type]，地址為 [address]，以下稱「服務提供者」）與 [Client Legal Name]（依 [jurisdiction] 法設立之 [entity type]，地址為 [address]，以下稱「客戶」）於 [Effective Date]（「生效日」）簽訂。服務提供者與客戶各稱「一方」，合稱「雙方」。
+1. Definitions
+1. 定義
+1.1 "Acceptance Criteria" means the objective criteria expressly stated in an applicable SOW for determining whether a Deliverable materially conforms to such SOW.
+1.1 「驗收標準」 指適用工作說明書中明確載明、用以判斷交付項目是否實質符合該工作說明書之客觀標準。
+1.2 "AI Agent" means an AI-enabled software agent, automation, workflow, tool chain, prompt configuration, model interface, or related system configured or implemented by Provider under an applicable SOW.
+1.2 「AI Agent」 指服務提供者依適用工作說明書設定或導入之 AI 軟體代理、 automation、工作流程、工具鏈、提示詞設定、模型介面或相關系統。
+1.3 "Client Data" means data, documents, prompts, instructions, credentials, content, system outputs, records, and other materials provided by or on behalf of Client or accessed from Client systems in connection with the Services.
+1.3 「客戶資料」 指客戶或其代表提供，或因服務而自客戶系統存取之資料、文件、提示詞、指示、憑證、內容、系統輸出、紀錄及其他材料。
+1.4 "Client Materials" means Client Data, Client systems, Client software, Client workflows, Client policies, Client documentation, Client-provided third-party technology, and other materials supplied by or on behalf of Client.
+1.4 「客戶材料」 指客戶資料、客戶系統、客戶軟體、客戶工作流程、客戶政策、客戶文件、客戶提供之第三方技術及由客戶或代表客戶提供之其他材料。
+1.5 "Deliverables" means the specific tangible deliverables expressly identified as deliverables in an applicable SOW.
+1.5 「交付項目」 指適用工作說明書中明確列為交付項目之具體有形成果。
+1.6 "Documentation" means user-facing documentation, implementation notes, workflow descriptions, or operating instructions expressly required under an applicable SOW.
+1.6 「文件」 指適用工作說明書明確要求之面向使用者文件、導入紀錄、工作流程描述或操作指示。
+1.7 "Provider Materials" means Provider's pre-existing technology, software, templates, tools, libraries, prompts, methods, know-how, workflows, agent frameworks, training materials, documentation structures, code, scripts, connectors, processes, and other materials not created uniquely for Client under an applicable SOW.
+1.7 「服務提供者材料」 指服務提供者既有之技術、軟體、範本、工具、程式庫、提示詞、方法、know-how、工作流程、agent 框架、訓練材料、文件架構、程式碼、腳本、連接器、流程及其他非依適用工作說明書專為客戶創作之材料。
+1.8 "Services" means the professional services expressly described in an applicable SOW.
+1.8 「服務」 指適用工作說明書中明確描述之專業服務。
+1.9 "SOW" means a written statement of work executed by both Parties under this Agreement.
+1.9 「工作說明書」或「SOW」 指雙方依本契約簽署之書面工作說明書。
+1.10 "Third-Party Services" means third-party software, AI models, APIs, platforms, cloud services, SaaS tools, data sources, connectors, applications, and other third-party products or services used in connection with the Services.
+1.10 「第三方服務」 指與服務相關使用之第三方軟體、AI 模型、API、平台、雲端服務、SaaS 工具、資料來源、連接器、應用程式及其他第三方產品或服務。
+2. Agreement Structure; Order of Precedence
+2. 契約架構；優先順序
+2.1 SOW Requirement. Provider will perform Services only pursuant to one or more SOWs signed by both Parties. Each SOW will be governed by this Agreement.
+2.1 工作說明書要求。 服務提供者僅依雙方簽署之一份或多份工作說明書提供服務。各工作說明書均受本契約拘束。
+2.2 Exhibits; Equal Effect. All exhibits attached to or referenced in this Agreement, including Exhibit A, Exhibit B, Exhibit C, and Exhibit D, are incorporated into and form part of this Agreement. Each exhibit has the same contractual force and effect as the body of this Agreement, and all references to this "Agreement" include the exhibits unless the context expressly requires otherwise.
+2.2 附件；同等效力。 本契約所附或所引用之所有附件，包括附件 A、附件 B、附件 C 及附件 D，均併入本契約並構成本契約之一部分。各附件與本契約本文具有相同契約效力；除非上下文明確另有要求，凡提及「本契約」均包括各附件。
+2.3 Order of Precedence. If there is a conflict among documents, the following order controls: (a) an executed change order, but only for the SOW it modifies; (b) the applicable SOW; (c) this Agreement, including all exhibits; and (d) any proposal, quote, purchase order, email, meeting note, or other document.
+2.3 優先順序。 如文件間有衝突，以下列順序為準：(a) 已簽署之變更單，但僅限於其所修改之工作說明書；(b) 適用工作說明書；(c) 本契約，包括所有附件；及 (d) 任何提案、報價、採購單、電子郵件、會議紀錄或其他文件。
+2.4 Purchase Orders. Client purchase orders are for administrative convenience only. Any preprinted or referenced terms in a purchase order or procurement portal are rejected and have no effect unless signed by Provider as an amendment to this Agreement.
+2.4 採購單。 客戶採購單僅為行政便利。採購單或採購系統中任何預印或引用之條款均不適用，除非服務提供者以本契約修正案形式簽署同意。
+2.5 Specific Exhibit References. Exhibit A provides the general SOW template to be used for future SOWs. Exhibit B is the Initial AI Agent Implementation SOW for the initial engagement. Exhibit C provides the required change order form for changes to scope, fees, timing, deliverables, assumptions, dependencies, or acceptance criteria. Exhibit D sets forth AI Agent governance and use restrictions applicable to all AI Agents and related implementation.
+2.5 特定附件引用。 附件 A 為日後工作說明書使用之一般 SOW 範本。附件 B 為初始委任之 Initial AI Agent Implementation SOW。附件 C 為變更範圍、費用、時程、交付項目、假設、依賴事項或驗收標準所需之變更單格式。附件 D 載明適用於所有 AI Agent 及相關導入成果之 AI Agent 治理及使用限制。
+3. Services; Scope Control
+3. 服務；範圍控管
+3.1 Limited Scope. Provider's obligations are limited solely to the Services, Deliverables, systems, integrations, workflows, milestones, dependencies, support obligations, and responsibilities expressly listed in the applicable SOW. For the initial engagement, the applicable SOW is Exhibit B.
+3.1 有限範圍。 服務提供者之義務僅限於適用工作說明書中明確列載之服務、交付項目、系統、整合、工作流程、里程碑、依賴事項、支援義務及責任。就初始委任而言，適用工作說明書為附件 B。
+3.2 Express Exclusion of Unlisted Work. Any service, deliverable, system integration, workflow, feature, functionality, configuration, data processing activity, training, support, documentation, advisory service, compliance review, legal review, security review, optimization, monitoring, maintenance, or other task not expressly listed in the applicable SOW is expressly excluded.
+3.2 未列明工作之明示排除。 凡未於適用工作說明書中明確列載之任何服務、交付項目、系統整合、工作流程、功能、設定、資料處理活動、訓練、支援、文件、顧問服務、合規審查、法律審查、安全審查、優化、監控、維護或其他任務，均明示排除於服務提供者工作範圍外。
+3.3 No Expansion by Informal Communications. No general project description, sales discussion, proposal, demonstration, estimate, roadmap, example, benchmark, anticipated benefit, email, meeting note, slide deck, or informal communication expands Provider's obligations unless expressly incorporated into an SOW or change order signed by both Parties.
+3.3 非正式溝通不擴張義務。 任何一般專案描述、銷售討論、提案、展示、估算、roadmap、範例、benchmark、預期利益、電子郵件、會議紀錄、簡報或非正式溝通，均不得擴張服務提供者義務，除非明確納入雙方簽署之工作說明書或變更單。
+3.4 No Managed Service Unless Stated. Unless expressly stated in an SOW, Provider is not responsible for operating Client's business, managing Client personnel, supervising Client users, monitoring AI Agents after delivery, providing managed services, or making business, employment, legal, compliance, financial, or executive decisions for Client.
+3.4 非明定不提供代管服務。 除非工作說明書另有明確約定，服務提供者不負責營運客戶業務、管理客戶人員、監督客戶使用者、交付後監控 AI Agent、提供代管服務，或為客戶作成商業、雇用、法律、合規、財務或經營決策。
+3.5 Ninety-Day Initial Engagement Only. This Agreement covers only the 90-day initial implementation engagement described in Exhibit B, together with the rights, restrictions, payment obligations, and remedies expressly stated in this Agreement and its exhibits. Any additional service, deliverable, support, maintenance, monitoring, optimization, troubleshooting, training, modification, integration, consulting, managed service, source code delivery, repository access, source code license, ownership transfer, escrow, handover package, or other work or right not expressly included in Exhibit B must be agreed in a separate written service agreement or SOW signed by both Parties. Provider has no obligation to begin or provide any such additional work or right unless and until such separate written agreement is executed.
+3.5 僅限 90 日初始委任。 本契約僅涵蓋附件 B 所述之 90 日初始導入委任，以及本契約及其附件中明確載明之權利、限制、付款義務及救濟。任何未於附件 B 明確包含之額外服務、交付項目、支援、維護、監控、優化、疑難排解、訓練、修改、整合、顧問、代管服務、source code 交付、repository 存取、source code 授權、所有權移轉、escrow、handover package 或其他工作或權利，均須由雙方另行簽署書面服務契約或工作說明書約定。除非且直到該另行書面契約簽署，服務提供者無義務開始或提供任何該等額外工作或權利。
+4. Client Responsibilities
+4. 客戶責任
+4.1 General Responsibilities. Client will:
+4.1 一般責任。 客戶應：
+(1) provide timely access to personnel, systems, data, documentation, business requirements, and approvals;
+及時提供人員、系統、資料、文件、業務需求及核准；
+(2) ensure that all Client Materials are accurate, complete, lawful, and authorized for Provider's use;
+確保所有客戶材料正確、完整、合法且已授權服務提供者使用；
+(3) obtain and maintain all rights, licenses, consents, notices, and permissions required for Provider to access and use Client Materials and Third-Party Services;
+取得並維持服務提供者存取及使用客戶材料與第三方服務所需之一切權利、授權、同意、通知及許可；
+(4) identify all sensitive, regulated, personal, confidential, privileged, or restricted information before providing it to Provider;
+於提供服務提供者前識別所有敏感、受管制、個人、機密、具特權或受限制資訊；
+(5) review and approve AI Agent permissions, workflows, prompts, instructions, escalation rules, access rights, and deployment decisions;
+審閱並核准 AI Agent 權限、工作流程、提示詞、指示、升級規則、存取權及部署決策；
+(6) maintain human oversight over AI Agent outputs, recommendations, and actions;
+對 AI Agent 輸出、建議及行動維持人為監督；
+(7) validate compliance with Client policies, third-party contracts, employment obligations, privacy obligations, industry rules, and applicable law.
+確認符合客戶政策、第三方契約、雇用義務、隱私義務、產業規範及適用法律。
+4.2 Provider is not responsible for delays, defects, non-performance, security issues, or increased costs caused by Client's failure to perform its obligations, inaccurate instructions, unavailable personnel, lack of approvals, deficient data, system limitations, or Third-Party Services.
+4.2 對於因客戶未履行其義務、指示不正確、人員不可得、未提供核准、資料瑕疵、系統限制或第三方服務所造成之遲延、瑕疵、未履行、安全問題或成本增加，服務提供者不負責任。
+4.3 Client Systems and Credentials. Client is responsible for account administration, access permissions, credentials, identity management, endpoint security, backups, data retention, audit logs, and user conduct in Client-controlled systems.
+4.3 客戶系統及憑證。 客戶負責其控制系統中之帳號管理、存取權限、憑證、身分管理、端點安全、備份、資料保存、稽核紀錄及使用者行為。
+5. AI Agent Terms
+5. AI Agent 條款
+The AI Agents and related implementation are subject to the AI Agent governance and use restrictions set forth in Exhibit D.
+AI Agent 及相關導入成果均受附件 D 所載 AI Agent 治理及使用限制約束。
+5.1 Client acknowledges that AI Agents and AI models may produce inaccurate, incomplete, biased, unexpected, non-deterministic, unsuitable, or non-compliant outputs. AI outputs may vary across time, prompts, users, data, model versions, system configurations, and Third-Party Services.
+5.1 客戶確認 AI Agent 及 AI 模型可能產生不正確、不完整、有偏誤、非預期、非確定性、不適當或不合規之輸出。AI 輸出可能因時間、提示詞、使用者、資料、模型版本、系統設定及第三方服務而異。
+5.2 Client must apply appropriate human review before relying on or acting on AI Agent outputs. Client will not use AI Agent outputs without human review for employment, compensation, discipline, termination, legal rights, compliance, financial commitments, customer rights, regulated activities, or other material decisions.
+5.2 客戶於依賴或採取 AI Agent 輸出行動前，必須進行適當人為審查。客戶不得在未經人為審查下，將 AI Agent 輸出用於雇用、薪酬、懲戒、終止聘雇、法律權利、合規、財務承諾、客戶權利、受管制活動或其他重大決策。
+5.3 AI Agents will have only the permissions expressly approved by Client and stated in the applicable SOW or change order. Client is responsible for determining whether such permissions are appropriate.
+5.3 AI Agent 僅得具有客戶明確核准並載於適用工作說明書或變更單之權限。客戶負責判斷該等權限是否適當。
+5.4 Unless expressly stated in an SOW and subject to Client's human review and legal validation, AI Agents will not be configured to make final employment, legal, financial, compliance, executive, or management decisions.
+5.4 除非工作說明書明確約定且經客戶人為審查及法律確認，AI Agent 不得被設定為作成最終雇用、法律、財務、合規、執行或管理決策。
+5.5 Model and Platform Changes. Provider is not responsible for changes in performance, output quality, availability, pricing, functionality, or terms caused by AI model updates, vendor changes, API changes, platform limitations, outages, or Third-Party Services.
+5.5 模型及平台變更。 對於因 AI 模型更新、供應商變更、API 變更、平台限制、中斷或第三方服務所造成之效能、輸出品質、可用性、價格、功能或條款變更，服務提供者不負責任。
+5.6 Client or Third-Party Modifications. Client will not, and will not permit any third party to, modify, revise, reconfigure, connect, disconnect, disable, copy, migrate, replace, or otherwise alter any AI Agent, workflow, prompt, connector, integration, permission setting, hosted component, configuration, or Deliverable implemented by Provider, except with Provider's prior written consent or pursuant to a separate written agreement. Provider is not responsible for, and will have no obligation to support, repair, correct, maintain, or restore, any AI Agent, workflow, configuration, integration, Deliverable, system behavior, output, error, security issue, data issue, downtime, incompatibility, or other problem caused by or relating to Client's or any third party's modification, revision, reconfiguration, connection, disconnection, disablement, migration, replacement, misuse, unauthorized access, or use outside the applicable SOW.
+5.6 客戶或第三方修改。 除非經服務提供者事前書面同意或依另行書面契約，客戶不得且不得允許任何第三方修改、修訂、重新設定、連接、斷開、停用、複製、遷移、替換或以其他方式變更服務提供者導入之任何 AI Agent、工作流程、提示詞、連接器、整合、權限設定、託管元件、設定或交付項目。對於因客戶或任何第三方之修改、修訂、重新設定、連接、斷開、停用、遷移、替換、誤用、未授權存取或超出適用工作說明書範圍使用所造成或相關之任何 AI Agent、工作流程、設定、整合、交付項目、系統行為、輸出、錯誤、安全問題、資料問題、停機、不相容或其他問題，服務提供者不負責任，亦無義務支援、修復、改正、維護或還原。
+5.7 Client Operating Environment; Usage Capacity. Client is solely responsible for obtaining, funding, maintaining, and monitoring all accounts, subscriptions, licenses, API access, model access, token balances, usage credits, compute capacity, storage capacity, rate limits, permissions, credentials, billing settings, and Third-Party Services required for the AI Agents and related implementation to operate. Provider is not responsible for any failure, degradation, delay, incomplete output, interruption, loss of functionality, inability to process requests, or failure to meet Client's demand caused by insufficient tokens, usage credits, API budget, subscriptions, licenses, compute resources, storage, rate limits, permissions, credentials, billing issues, Client account restrictions, Client configuration changes, or Third-Party Service limitations. Client acknowledges that AI Agent performance and availability may depend on variable usage-based resources, including tokens, API calls, model access, and third-party platform capacity, and Client is responsible for determining and maintaining sufficient usage capacity for its actual and anticipated business needs.
+5.7 客戶營運環境；使用容量。 客戶應自行負責取得、支付、維持及監控 AI Agent 及相關導入成果運作所需之一切帳號、訂閱、授權、API 存取、模型存取、token 餘額、使用額度、運算容量、儲存容量、速率限制、權限、憑證、帳務設定及第三方服務。對於因 token 不足、使用額度不足、API 預算不足、訂閱或授權未維持、運算資源不足、儲存不足、速率限制、權限或憑證問題、帳務問題、客戶帳號限制、客戶設定變更或第三方服務限制所造成之任何故障、效能下降、遲延、輸出不完整、中斷、功能喪失、無法處理請求或無法滿足客戶需求，服務提供者不負責任。客戶確認 AI Agent 之效能及可用性可能取決於變動性使用資源，包括 token、API calls、模型存取及第三方平台容量；客戶應自行判斷並維持足以支應其實際及預期業務需求之使用容量。
+6. No Business Outcome or Satisfaction Guarantee
+6. 不保證商業成果或滿意度
+6.1 Provider does not warrant, represent, or guarantee that the Services, Deliverables, AI Agents, automations, workflows, recommendations, or implementation will increase Client's efficiency, productivity, management effectiveness, revenue, profit, valuation, customer acquisition, customer retention, or business performance.
+6.1 服務提供者不保證、陳述或承諾服務、交付項目、AI Agent、automation、工作流程、建議或導入將增加客戶之效率、生產力、管理效能、營收、利潤、估值、客戶取得、客戶留存或商業表現。
+6.2 Provider does not warrant, represent, or guarantee that the Services, Deliverables, AI Agents, automations, workflows, or implementation will reduce Client's costs, expenses, headcount, labor requirements, processing time, error rates, compliance burden, or operational risk.
+6.2 服務提供者不保證、陳述或承諾服務、交付項目、AI Agent、automation、工作流程或導入將降低客戶之成本、費用、人力、勞務需求、處理時間、錯誤率、合規負擔或營運風險。
+6.3 Provider does not warrant or guarantee Client's subjective satisfaction with the Services, Deliverables, AI Agents, workflows, implementation, outputs, adoption, or business impact.
+6.3 服務提供者不保證客戶對服務、交付項目、AI Agent、工作流程、導入、輸出、採用情形或商業影響之主觀滿意度。
+6.4 Any projections, estimates, examples, demonstrations, benchmarks, proposals, anticipated benefits, ROI discussions, or similar materials are illustrative only and do not create any warranty, guarantee, representation, commitment, or acceptance criterion.
+6.4 任何預測、估算、範例、展示、benchmark、提案、預期利益、投資報酬率討論或類似材料，均僅供說明，不構成任何保證、承諾、陳述、義務或驗收標準。
+7. Acceptance
+7. 驗收
+7.1 Deliverables will be evaluated solely against the Acceptance Criteria expressly stated in the applicable SOW, including the Acceptance Criteria in Exhibit B for the initial engagement. If no Acceptance Criteria are stated, acceptance will be based on whether Provider has delivered the applicable Deliverable in material conformity with the applicable SOW.
+7.1 交付項目僅依適用工作說明書明確載明之驗收標準評估，包括初始委任附件 B 所載之驗收標準。如未載明驗收標準，則以服務提供者是否已交付實質符合適用工作說明書之交付項目為驗收依據。
+7.2 Client will review each Deliverable within [10] business days after delivery. To reject a Deliverable, Client must provide written notice during the review period identifying the specific material non-conformity in reasonable detail.
+7.2 客戶應於各交付項目交付後 [10] 個營業日內審閱。如欲拒收，客戶必須於審閱期間內提供書面通知，並以合理詳細程度指出具體重大不符合事項。
+7.3 General dissatisfaction, preference changes, internal resistance, low user adoption, AI output imperfections, business disappointment, failure to achieve expected efficiency, revenue, cost savings, headcount reduction, or other business results do not constitute non-conformity and are not grounds for rejection, refund, fee reduction, non-payment, or setoff.
+7.3 一般不滿意、偏好變更、內部阻力、使用者採用率低、AI 輸出不完美、商業期待落空、未達預期效率、營收、成本節省、人力減少或其他商業結果，均不構成不符合事項，亦不得作為拒收、退款、減價、不付款或抵銷之理由。
+7.4 For a valid and timely rejection, Provider's sole obligation and Client's exclusive remedy is for Provider to use commercially reasonable efforts to correct the material non-conformity.
+7.4 對於有效且及時之拒收，服務提供者唯一義務及客戶唯一救濟為服務提供者以商業上合理努力修正重大不符合事項。
+7.5 Deliverables are deemed accepted upon the earliest of: (a) Client's written approval; (b) Client's production use; (c) expiration of the review period without valid rejection; or (d) Client's request for additional work based on the Deliverable.
+7.5 交付項目於下列最早發生者視為驗收：(a) 客戶書面核准；(b) 客戶於正式環境使用；(c) 審閱期間屆滿而未有效拒收；或 (d) 客戶基於該交付項目請求追加工作。
+8. Change Control
+8. 變更控管
+Any change to scope, Deliverables, Acceptance Criteria, integrations, data sources, systems, permissions, support, schedule, assumptions, dependencies, or Client responsibilities requires a written change order approved by both Parties, substantially in the form attached as Exhibit C or otherwise expressly referencing this Agreement and the applicable SOW. Provider is not required to begin out-of-scope work until the change order is approved.
+任何對範圍、交付項目、驗收標準、整合、資料來源、系統、權限、支援、時程、假設、依賴事項或客戶責任之變更，均須經雙方核准之書面變更單，該變更單應實質採用附件 C 格式，或以其他方式明確引用本契約及適用工作說明書。服務提供者無義務於變更單核准前開始範圍外工作。
+9. Fees; Payment; Taxes
+9. 費用；付款；稅費
+9.1 Client will pay Provider the fees stated in the applicable SOW. For the initial engagement, the applicable fees and payment schedule are set forth in Exhibit B. Fees are not contingent on Client satisfaction, business outcomes, revenue increase, cost reduction, internal adoption, or AI Agent output quality.
+9.1 客戶應支付適用工作說明書所載費用。就初始委任而言，適用費用及付款時程載於附件 B。費用不以客戶滿意度、商業成果、營收增加、成本降低、內部採用或 AI Agent 輸出品質為條件。
+9.2 Unless otherwise stated in an SOW, invoices are due within [30] days after invoice date. Late amounts may accrue interest at [1.5% per month] or the maximum rate permitted by law, whichever is lower.
+9.2 除工作說明書另有約定外，發票應於發票日後 [30] 日內支付。逾期款項得按每月 [1.5%] 或法律允許之最高利率孳息，以較低者為準。
+9.3 Any down payment, retainer, deposit, or other amount identified as non-refundable in an SOW is earned by Provider upon receipt and is non-refundable except to the extent refundability is required by applicable law.
+9.3 工作說明書中列為不可退還之任何頭期款、預付款、訂金或其他款項，於服務提供者收受時即視為已賺取且不可退還，但適用法律強制要求可退還者除外。
+9.4 Provider may suspend Services upon [5] business days' written notice if undisputed fees are overdue. If Client fails to make full and timely payment of any amount due under an SOW, Client expressly authorizes Provider, during the period of non-payment and to the extent technically feasible, to access the applicable implementation environment, AI Agents, workflows, connectors, credentials, configurations, hosted components, or Provider-controlled components as reasonably necessary to suspend, disable, disconnect, revoke access to, or otherwise prevent use of the applicable implementation until all overdue amounts are paid in full. Provider will not intentionally delete Client Data when exercising this right, but Provider is not responsible for interruption, loss of use, business impact, or other consequences resulting from suspension or disablement for non-payment. Suspension or disablement does not waive, reduce, defer, or otherwise affect Client's payment obligations.
+9.4 如無爭議費用逾期未付，服務提供者得於提前 [5] 個營業日書面通知後暫停服務。如客戶未依工作說明書全額且準時支付任何到期款項，客戶明示授權服務提供者於未付款期間內，在技術上可行範圍內，為暫停、停用、斷開、撤銷存取或以其他方式阻止使用適用導入成果之合理必要目的，存取適用之導入環境、AI Agent、工作流程、連接器、憑證、設定、託管元件或服務提供者控制之元件，直至所有逾期款項全額付清。服務提供者行使本權利時不會故意刪除客戶資料；但服務提供者不對因未付款而暫停或停用所造成之中斷、無法使用、商業影響或其他後果負責。暫停或停用不構成對客戶付款義務之拋棄、減少、遞延或其他影響。
+9.5 Fees exclude taxes, duties, levies, value-added tax, goods and services tax, sales tax, use tax, withholding tax, bank charges, wire transfer fees, foreign exchange fees, payment processing fees, and similar governmental or transactional assessments. Client is responsible for all such amounts, excluding taxes based solely on Provider's net income.
+9.5 費用不含稅捐、關稅、徵費、加值稅、商品及服務稅、銷售稅、使用稅、扣繳稅、銀行費用、電匯費用、外匯費用、付款處理費用及類似政府或交易費用。除僅以服務提供者淨所得為基礎之稅捐外，客戶應負擔所有該等款項。
+9.6 Unless the applicable SOW states otherwise, all fees are payable net of taxes, withholdings, deductions, offsets, bank charges, wire fees, payment processing fees, currency conversion costs, and other charges. If Client is required by law, payment method, bank, intermediary bank, or any other circumstance to withhold, deduct, offset, or pay any such amount, Client will gross up the payment so that Provider receives the full amount of fees stated in the applicable SOW, free and clear of such amounts. For clarity, if an SOW states that Provider's fee is USD 45,000 net, Client must pay all additional amounts necessary so that Provider actually receives exactly USD 45,000 as service fees.
+9.6 除適用工作說明書另有約定外，所有費用均為扣除稅費、扣繳、扣除、抵銷、銀行費用、電匯費用、付款處理費、匯兌成本及其他費用後之淨額。如客戶因法律、付款方式、銀行、中介銀行或任何其他情況須扣繳、扣除、抵銷或支付任何該等款項，客戶應將付款金額補足，使服務提供者得以不受該等款項影響而全額收取適用工作說明書所載費用。為免疑義，如工作說明書載明服務提供者費用為 USD 45,000 淨額，客戶必須支付所有必要額外款項，使服務提供者實際收取正好 USD 45,000 作為服務費。
+9.7 Client is responsible for Third-Party Service fees, licenses, usage charges, API charges, cloud costs, and pass-through expenses unless the applicable SOW states otherwise.
+9.7 除適用工作說明書另有約定外，客戶負責第三方服務費、授權費、使用費、API 費用、雲端成本及轉付費用。
+9.8 Client may not withhold, offset, or reduce payment based on dissatisfaction, disputed business outcomes, or claims not finally adjudicated.
+9.8 客戶不得基於不滿意、有爭議之商業結果或尚未經最終裁判之請求而扣留、抵銷或減少付款。
+10. Confidentiality
+10. 保密
+10.1 Confidential Information. "Confidential Information" means non-public information disclosed by or on behalf of a Party that is marked confidential or should reasonably be understood to be confidential given its nature and the circumstances of disclosure, including business, technical, financial, customer, employee, security, product, pricing, workflow, prompt, configuration, and contract information.
+10.1 機密資訊。 「機密資訊」指由一方或代表一方揭露、標示為機密或依其性質及揭露情況應合理理解為機密之非公開資訊，包括商業、技術、財務、客戶、員工、安全、產品、價格、工作流程、提示詞、設定及契約資訊。
+10.2 Obligations. The receiving Party will use Confidential Information only to perform or receive Services under this Agreement and will protect it using at least reasonable care. The receiving Party may disclose Confidential Information to its employees, contractors, advisors, and representatives who need to know it and are bound by confidentiality obligations at least as protective as this Agreement.
+10.2 義務。 接收方僅得為履行或接受本契約項下服務而使用機密資訊，並應至少以合理注意保護之。接收方得向有知悉必要且受不低於本契約保密義務拘束之員工、承包商、顧問及代表揭露機密資訊。
+10.3 Exclusions. Confidential Information does not include information that is publicly available without breach, already known without restriction, independently developed without use of Confidential Information, or lawfully received from a third party without confidentiality obligations.
+10.3 排除。 機密資訊不包括非因違約而公開、已無限制知悉、未使用機密資訊而獨立開發，或合法自無保密義務第三方取得之資訊。
+10.4 Compelled Disclosure. The receiving Party may disclose Confidential Information to the extent required by law or court order, provided it gives prompt notice when legally permitted and reasonably cooperates with efforts to limit disclosure.
+10.4 強制揭露。 接收方得於法律或法院命令要求範圍內揭露機密資訊，但於法律允許時應及時通知，並合理配合限制揭露之努力。
+10.5 Equitable Relief. Unauthorized disclosure of Confidential Information may cause irreparable harm for which monetary damages may be inadequate. The disclosing Party may seek injunctive relief without posting bond, in addition to other remedies.
+10.5 衡平救濟。 未經授權揭露機密資訊可能造成金錢損害不足以補償之不可回復損害。揭露方得在無須提供擔保下請求禁制令救濟，並得請求其他救濟。
+11. Privileged and Highly Sensitive Information
+11. 具特權及高度敏感資訊
+Client will not provide attorney-client privileged materials, legal advice, litigation materials, trade secrets, regulated personal data, health data, payment card data, financial account data, government identification numbers, biometric data, children's data, or other highly sensitive information unless expressly identified in writing and approved by Provider in advance. If Client provides such information without prior written approval, Provider is not responsible for loss of privilege, waiver, compliance issues, confidentiality issues, or related harm arising from Client's disclosure.
+除非已事先以書面明確識別並經服務提供者核准，客戶不得提供受律師客戶特權保護之材料、法律意見、訴訟材料、營業秘密、受管制個人資料、健康資料、支付卡資料、金融帳戶資料、政府身分證件號碼、生物特徵資料、兒童資料或其他高度敏感資訊。如客戶未經事前書面核准即提供該等資訊，服務提供者對因此產生之特權喪失、棄權、合規問題、保密問題或相關損害不負責任。
+12. Data Security; Privacy
+12. 資料安全；隱私
+12.1 Security Measures. Provider will use commercially reasonable administrative, technical, and organizational safeguards designed to protect Client Data accessed or processed by Provider in connection with the Services.
+12.1 安全措施。 服務提供者應採取商業上合理之行政、技術及組織性保護措施，以保護服務相關由服務提供者存取或處理之客戶資料。
+12.2 Client-Controlled Environments. Client remains responsible for security of Client-controlled systems, permissions, credentials, endpoints, networks, identity systems, data classification, backups, retention, and user activity.
+12.2 客戶控制環境。 客戶仍負責其控制系統、權限、憑證、端點、網路、身分系統、資料分類、備份、保存及使用者活動之安全。
+12.3 No Security Audit Unless Stated. Unless expressly stated in an SOW, Provider is not responsible for penetration testing, formal security audits, security certifications, vulnerability scanning, managed detection, incident response, security monitoring, or compliance with a specific security framework.
+12.3 非明定不提供安全稽核。 除工作說明書明確約定外，服務提供者不負責滲透測試、正式安全稽核、安全認證、弱點掃描、代管偵測、事件應變、安全監控或符合特定安全框架。
+12.4 Privacy Laws. Client is responsible for determining whether privacy laws apply to Client Data and for providing required notices, obtaining required consents, establishing lawful bases for processing, and instructing Provider regarding legally required restrictions. If required by applicable law, the Parties will enter into a separate data processing addendum.
+12.4 隱私法。 客戶負責判斷隱私法是否適用於客戶資料，並負責提供必要通知、取得必要同意、建立處理之合法基礎，及就法律要求之限制指示服務提供者。如適用法律要求，雙方應另行簽署資料處理附約。
+12.5 Security Incidents. Provider will notify Client without undue delay after confirming unauthorized access to Client Data in Provider's possession or control. Provider's notice is not an admission of fault or liability.
+12.5 安全事件。 服務提供者於確認其持有或控制之客戶資料遭未授權存取後，將無不當遲延通知客戶。服務提供者之通知不構成承認過失或責任。
+13. Third-Party Services
+13. 第三方服務
+13.1 Third-Party Terms. Third-Party Services are governed by their own terms, privacy policies, data processing terms, service levels, support terms, and fees. Client is responsible for reviewing and accepting such terms unless otherwise stated in an SOW.
+13.1 第三方條款。 第三方服務受其自身條款、隱私政策、資料處理條款、服務水準、支援條款及費用約束。除工作說明書另有約定外，客戶負責審閱並接受該等條款。
+13.2 No Responsibility for Third Parties. Provider is not responsible for Third-Party Service failures, outages, security incidents, data handling practices, model training practices, API changes, pricing changes, discontinued features, output quality, service levels, or terms.
+13.2 不對第三方負責。 服務提供者不負責第三方服務故障、中斷、安全事件、資料處理作法、模型訓練作法、API 變更、價格變更、功能終止、輸出品質、服務水準或條款。
+13.3 Third-Party Access. Provider may configure AI Agents to use Third-Party Services only as expressly authorized by Client in the applicable SOW or change order.
+13.3 第三方存取。 服務提供者僅得依客戶於適用工作說明書或變更單中之明確授權，設定 AI Agent 使用第三方服務。
+14. Intellectual Property
+14. 智慧財產權
+14.1 Provider Materials. Provider retains all right, title, and interest in and to Provider Materials, including improvements, modifications, derivative works, know-how, and general skills developed or used in connection with the Services.
+14.1 服務提供者材料。 服務提供者保留服務提供者材料之一切權利、所有權及利益，包括與服務相關開發或使用之改良、修改、衍生作品、know-how 及一般技能。
+14.2 Client Materials. Client retains all right, title, and interest in and to Client Materials. Client grants Provider a limited license to use Client Materials solely to perform the Services.
+14.2 客戶材料。 客戶保留客戶材料之一切權利、所有權及利益。客戶授予服務提供者有限授權，僅得為履行服務而使用客戶材料。
+14.3 Deliverables License. Subject to Client's full payment of all applicable fees, Provider grants Client a non-exclusive, non-transferable, non-sublicensable license to use the Deliverables for Client's internal business purposes in accordance with this Agreement and the applicable SOW.
+14.3 交付項目授權。 於客戶全額支付所有適用費用之前提下，服務提供者授予客戶一項非專屬、不得轉讓、不得再授權之授權，使客戶得依本契約及適用工作說明書為內部業務目的使用交付項目。
+14.4 No Implied Assignment. No intellectual property rights are assigned unless an SOW expressly states that specific Deliverables are assigned to Client and identifies them with particularity.
+14.4 無默示讓與。 除非工作說明書明確載明特定交付項目讓與客戶並具體識別該等項目，否則不發生任何智慧財產權讓與。
+14.5 No Source Code or Repository Delivery. Unless expressly agreed in a separate written service agreement or SOW signed by both Parties, Provider is not required to deliver, disclose, license, assign, escrow, transfer, export, or provide access to any source code, repositories, scripts, libraries, prompts, system prompts, agent frameworks, internal tools, connectors, credentials, deployment pipelines, infrastructure configuration, model configuration, training materials, implementation methods, or other Provider Materials. Any request for source code, repository access, source code license, ownership transfer, escrow, technical handover package, or similar materials or rights is outside the scope of this Agreement and must be separately negotiated and documented in writing.
+14.5 不交付 source code 或 repository。 除非雙方另行簽署書面服務契約或工作說明書明確約定，服務提供者無義務交付、揭露、授權、讓與、escrow、移轉、匯出或提供任何 source code、repository、script、library、prompt、system prompt、agent framework、內部工具、connector、credential、deployment pipeline、infrastructure configuration、model configuration、訓練材料、導入方法或其他服務提供者材料之存取。任何 source code、repository 存取、source code 授權、所有權移轉、escrow、technical handover package 或類似材料或權利之請求，均不屬本契約範圍，並須另行協商及以書面記載。
+14.6 Feedback. Provider may freely use suggestions, feedback, ideas, or recommendations provided by Client, provided Provider does not disclose Client's Confidential Information.
+14.6 回饋。 服務提供者得自由使用客戶提供之建議、回饋、想法或推薦，但不得揭露客戶機密資訊。
+14.7 Residual Knowledge. Provider may use general knowledge, skills, experience, ideas, concepts, methods, workflows, and know-how retained in unaided memory, provided Provider does not disclose Client's Confidential Information.
+14.7 殘留知識。 服務提供者得使用憑無輔助記憶保留之一般知識、技能、經驗、想法、概念、方法、工作流程及 know-how，但不得揭露客戶機密資訊。
+15. Warranties; Disclaimer
+15. 保證；免責聲明
+Provider warrants that it will perform the Services in a professional and workmanlike manner. Client's sole remedy for breach of this warranty is re-performance of the non-conforming Services, if Client gives written notice describing the non-conformity within [10] business days after performance.
+服務提供者保證將以專業且符合工作標準之方式提供服務。如違反本保證，客戶唯一救濟為要求服務提供者重新履行不符合之服務，但客戶須於履行後 [10] 個營業日內以書面通知描述不符合事項。
+Except as expressly stated in this Agreement, Provider disclaims all warranties, representations, and conditions, whether express, implied, statutory, or otherwise, including warranties of merchantability, fitness for a particular purpose, title, non-infringement, accuracy, uninterrupted operation, error-free performance, satisfaction, cost savings, revenue increase, efficiency improvement, compliance, or business results. AI Agent outputs are provided "as is" and must be reviewed by Client before reliance or use.
+除本契約明確約定外，服務提供者否認所有明示、默示、法定或其他保證、陳述及條件，包括適售性、特定目的適用性、權利、未侵權、正確性、不中斷運作、無錯誤運作、滿意度、成本節省、營收增加、效率提升、合規或商業結果之保證。AI Agent 輸出係按「現狀」提供，客戶於依賴或使用前必須自行審查。
+16. Indemnification
+16. 補償
+16.1 Client Indemnity. Client will indemnify, defend, and hold harmless Provider and its officers, directors, employees, contractors, representatives, and agents from and against all third-party claims, damages, liabilities, losses, costs, and expenses, including reasonable attorneys' fees, arising out of or relating to:
+16.1 客戶補償。 客戶應就因下列事項所生或相關之一切第三方請求、損害、責任、損失、成本及費用（包括合理律師費），為服務提供者及其高級職員、董事、員工、承包商、代表及代理人進行補償、抗辯並使其免受損害：
+(1) Client Materials;
+客戶材料；
+(2) Client's instructions, business processes, management decisions, employment decisions, or use of AI Agent outputs;
+客戶指示、業務流程、管理決策、雇用決策或使用 AI Agent 輸出；
+(3) Client's violation of law, regulation, third-party rights, Third-Party Service terms, employment obligations, privacy obligations, or Client policies;
+客戶違反法律、法規、第三方權利、第三方服務條款、雇用義務、隱私義務或客戶政策；
+(4) Client's unauthorized disclosure of confidential, privileged, regulated, personal, or sensitive information;
+客戶未經授權揭露機密、具特權、受管制、個人或敏感資訊；
+(5) Client's modification, misuse, or deployment of Deliverables outside the applicable SOW;
+客戶於適用工作說明書範圍外修改、誤用或部署交付項目；
+(6) Client's failure to maintain human oversight, access controls, approvals, or supervision over AI Agents and users.
+客戶未維持對 AI Agent 及使用者之人為監督、存取控管、核准或監督。
+16.2 Provider IP Indemnity. Provider will indemnify Client from third-party claims alleging that Deliverables created by Provider and used by Client within the applicable SOW infringe third-party intellectual property rights.
+16.2 服務提供者智慧財產補償。 服務提供者應就第三方主張由服務提供者創作且客戶於適用工作說明書範圍內使用之交付項目侵害第三方智慧財產權之請求，補償客戶。
+16.3 Exclusions. Provider has no indemnity obligation for claims arising from Client Materials, Client instructions, Third-Party Services, open-source software, Client modifications, use outside the applicable SOW, combination with items not provided by Provider, or continued use after Provider provides a non-infringing alternative.
+16.3 排除。 對於因客戶材料、客戶指示、第三方服務、開源軟體、客戶修改、超出適用工作說明書範圍使用、與非服務提供者提供項目組合，或服務提供者提供非侵權替代方案後仍繼續使用所生請求，服務提供者無補償義務。
+16.4 Indemnity Procedure. The indemnified Party must provide prompt written notice, reasonable cooperation, and sole control of the defense and settlement to the indemnifying Party. The indemnifying Party may not settle a claim in a manner that admits fault by the indemnified Party or imposes non-monetary obligations on the indemnified Party without its prior written consent.
+16.4 補償程序。 受補償方必須及時提供書面通知、合理合作，並將抗辯及和解之單獨控制權交予補償方。未經受補償方事前書面同意，補償方不得以承認受補償方過失或對受補償方施加非金錢義務之方式和解請求。
+17. Limitation of Liability
+17. 責任限制
+To the maximum extent permitted by applicable law, Provider's total aggregate liability arising out of or relating to this Agreement, any SOW, the Services, Deliverables, AI Agents, or Client's use of any AI Agent, whether in contract, tort, negligence, strict liability, statute, equity, or otherwise, will not exceed the total amount of service fees actually received by Provider from Client under the applicable SOW.
+於適用法律允許之最大範圍內，服務提供者因本契約、任何工作說明書、服務、交付項目、AI Agent 或客戶使用任何 AI Agent 所生或相關之全部累計責任，不論基於契約、侵權、過失、無過失責任、法規、衡平法或其他原因，均不得超過服務提供者依適用工作說明書實際自客戶收取之服務費總額。
+Amounts invoiced but not actually paid to Provider, reimbursed expenses, taxes, Third-Party Service fees, pass-through costs, and amounts paid directly by Client to third-party providers are excluded from the liability cap calculation.
+已開立發票但服務提供者未實際收取之款項、 reimbursed expenses、稅費、第三方服務費、轉付成本及客戶直接支付予第三方提供者之款項，均不納入責任上限計算。
+Provider will not be liable for indirect, incidental, consequential, special, exemplary, punitive, enhanced, or lost-profit damages, or for loss of revenue, business opportunity, anticipated savings, goodwill, data, reputation, business interruption, or damages arising from Client's business, employment, compliance, operational, or management decisions.
+服務提供者不對間接、附帶、衍生、特殊、示範性、懲罰性、加重或所失利益損害負責，亦不對營收損失、商業機會損失、預期節省損失、商譽損失、資料損失、聲譽損害、業務中斷或因客戶商業、雇用、合規、營運或管理決策所生損害負責。
+18. Term; Termination
+18. 期間；終止
+18.1 This Agreement begins on the Effective Date and continues until terminated.
+18.1 本契約自生效日起生效，並持續至終止為止。
+18.2 Either Party may terminate this Agreement or any SOW for convenience upon [30] days' written notice unless the applicable SOW states otherwise. If an SOW states that fees are a fixed, non-cancellable, lump-sum commitment or are subject to a minimum commitment period, including the fee and 90-day commitment in Exhibit B, Client may not terminate such SOW for convenience during the minimum commitment period or otherwise use termination to reduce, prorate, avoid, refund, or defer the fixed fee commitment.
+18.2 除適用工作說明書另有約定外，任一方得提前 [30] 日書面通知，無故終止本契約或任何工作說明書。如工作說明書載明費用為固定、不可取消、總額承諾或受最低承諾期間限制，包括附件 B 所載費用及 90 日承諾期間，客戶不得於最低承諾期間內無故終止該工作說明書，亦不得以終止作為減少、按比例計算、避免、退款或遞延該固定費用承諾之方式。
+18.3 Either Party may terminate this Agreement or any SOW if the other Party materially breaches and fails to cure within [15] days after written notice.
+18.3 如一方重大違約且於書面通知後 [15] 日內未補正，他方得終止本契約或任何工作說明書。
+18.4 Upon termination, Client will pay Provider for all Services performed, accepted or deemed accepted Deliverables, work in progress, approved expenses, and non-cancellable commitments incurred through the effective termination date.
+18.4 終止時，客戶應支付服務提供者截至終止生效日已履行之所有服務、已驗收或視為驗收之交付項目、進行中工作、已核准費用及不可取消承諾。
+19. General
+19. 一般條款
+19.1 Non-Solicitation. During the term of this Agreement and for [12] months thereafter, Client will not directly solicit for employment or engagement any Provider personnel materially involved in the Services without Provider's prior written consent. This restriction does not apply to general solicitations not targeted at Provider personnel.
+19.1 禁止招攬。 於本契約期間及其後 [12] 個月內，未經服務提供者事前書面同意，客戶不得直接招攬實質參與服務之服務提供者人員受僱或受委任。本限制不適用於非針對服務提供者人員之一般招募。
+19.2 Publicity. Neither Party may use the other Party's name, logo, or trademarks in publicity without prior written consent. Notwithstanding the foregoing, Provider may identify Client as a customer in confidential investor, advisor, or financing discussions, subject to confidentiality obligations.
+19.2 公開使用。 未經事前書面同意，任一方不得於公開宣傳中使用他方名稱、標誌或商標。儘管有前述規定，服務提供者得於受保密義務拘束之投資人、顧問或融資討論中將客戶識別為客戶。
+19.3 Compliance. Each Party will comply with laws applicable to its own performance under this Agreement. Client will not use the Services, Deliverables, or AI Agents in violation of export controls, sanctions, or restricted party rules. Each Party will comply with applicable anti-bribery and anti-corruption laws.
+19.3 合規。 各方應遵守適用於其本契約履行之法律。客戶不得以違反出口管制、制裁或受限制對象規則之方式使用服務、交付項目或 AI Agent。各方應遵守適用之反賄賂及反貪腐法律。
+19.4 Independent Contractor. Provider is an independent contractor. Nothing in this Agreement creates an employment, partnership, joint venture, fiduciary, agency, or franchise relationship. Provider has no authority to bind Client, operate Client's business, supervise Client personnel, or make decisions on Client's behalf unless expressly authorized in writing.
+19.4 獨立承包商。 服務提供者為獨立承包商。本契約不成立任何雇用、合夥、合資、受託、代理或加盟關係。除非經書面明確授權，服務提供者無權拘束客戶、營運客戶業務、監督客戶人員或代表客戶作成決策。
+19.5 Assignment. Neither Party may assign this Agreement without the other Party's prior written consent, except to an affiliate or in connection with a merger, reorganization, sale of substantially all assets, or change of control. Any prohibited assignment is void.
+19.5 讓與。 除讓與予關係企業或因合併、重組、出售實質全部資產或控制權變更外，任一方未經他方事前書面同意不得讓與本契約。任何被禁止之讓與均屬無效。
+19.6 Force Majeure. Neither Party is liable for delay or failure to perform caused by events beyond its reasonable control, including acts of God, labor disputes, internet failures, cloud outages, cyberattacks, war, terrorism, government action, or Third-Party Service failures.
+19.6 不可抗力。 任一方不對因超出其合理控制之事件所造成之遲延或未履行負責，包括天災、勞資爭議、網路故障、雲端中斷、網路攻擊、戰爭、恐怖主義、政府行為或第三方服務故障。
+19.7 Notices. Notices must be in writing and delivered to the addresses stated above or other addresses designated by notice. Email notices are effective only if the receiving Party confirms receipt or if the Agreement specifies notice email addresses.
+19.7 通知。 通知必須以書面作成並送達上述地址或依通知指定之其他地址。電子郵件通知僅於接收方確認收到或本契約指定通知電子郵件地址時有效。
+19.8 Governing Law; Venue. This Agreement is governed by the laws of [California/Delaware/New York/Other], excluding conflict of law rules. The Parties consent to exclusive jurisdiction and venue in the state and federal courts located in [County, State].
+19.8 準據法；管轄。 本契約受 [California/Delaware/New York/Other] 法律管轄，但不適用其法律衝突規則。雙方同意位於 [County, State] 之州及聯邦法院具有專屬管轄權及審判地。
+19.9 Injunctive Relief. Either Party may seek injunctive or equitable relief for misuse of intellectual property, breach of confidentiality, or unauthorized data use without first following dispute escalation procedures.
+19.9 禁制令救濟。 任一方得就智慧財產誤用、違反保密或未授權資料使用請求禁制令或衡平救濟，而無須先遵循爭議升級程序。
+19.10 Severability. If any provision is unenforceable, it will be modified to the minimum extent necessary to make it enforceable, and the remaining provisions will remain in effect.
+19.10 可分割性。 如任何條款不可執行，應於使其可執行所需之最低程度內修改，其他條款仍維持有效。
+19.11 Waiver. Failure to enforce a provision is not a waiver. A waiver must be in writing and signed by the waiving Party.
+19.11 棄權。 未執行某條款不構成棄權。棄權必須以書面作成並由棄權方簽署。
+19.12 Counterparts; Electronic Signature. This Agreement may be executed in counterparts and by electronic signature, each of which is deemed an original.
+19.12 複本；電子簽名。 本契約得以複本及電子簽名簽署，各份均視為正本。
+19.13 Controlling Language. This Agreement is prepared in English and Chinese. The Chinese version is provided for reference only. In the event of any inconsistency, conflict, ambiguity, or discrepancy between the English version and the Chinese version, the English version shall prevail.
+19.13 準據語言。 本契約以英文及中文作成。中文版本僅供參考。如英文版本與中文版本之間有任何不一致、衝突、歧義或差異，應以英文版本為準。
+19.14 Entire Agreement. This Agreement, including Exhibit A, Exhibit B, Exhibit C, Exhibit D, all SOWs, and all approved change orders, constitutes the entire agreement between the Parties regarding the Services and supersedes all prior or contemporaneous discussions, proposals, negotiations, demonstrations, and understandings.
+19.14 完整合意。 本契約，包括附件 A、附件 B、附件 C、附件 D、所有工作說明書及所有已核准變更單，構成雙方就服務之完整合意，並取代所有先前或同時之討論、提案、協商、展示及理解。
+20. Signatures
+20. 簽署
+Provider / 服務提供者
+Name / 姓名: __________________________
+Title / 職稱: __________________________
+Signature / 簽名: ______________________
+Date / 日期: __________________________
+Client / 客戶
+Name / 姓名: __________________________
+Title / 職稱: __________________________
+Signature / 簽名: ______________________
+Date / 日期: __________________________
+
+Exhibit A: Statement of Work Template
+附件 A：工作說明書範本
+This Statement of Work ("SOW") is entered into under the Master Services Agreement dated [Date] between [Provider] and [Client].
+本工作說明書（「SOW」）係依 [Provider] 與 [Client] 於 [Date] 簽署之主服務契約訂立。
+1. Project Summary
+1. 專案摘要
+Provider will assist Client in designing, configuring, and deploying AI Agents for the specific internal management workflows expressly listed in this SOW. This SOW is not intended to guarantee business performance, cost reduction, revenue increase, personnel reduction, management success, user adoption, output accuracy, or subjective satisfaction.
+服務提供者將協助客戶就本工作說明書明確列載之特定內部管理工作流程設計、設定及部署 AI Agent。本工作說明書不保證商業表現、成本降低、營收增加、人員減少、管理成功、使用者採用、輸出正確性或主觀滿意度。
+2. Services Included
+2. 包含服務
+Provider will perform only the following Services:
+服務提供者僅提供下列服務：
+(1) [Discovery session details.]
+[Discovery 會議細節。]
+(2) [Workflow assessment details.]
+[工作流程評估細節。]
+(3) [AI Agent design details.]
+[AI Agent 設計細節。]
+(4) [Configuration details.]
+[設定細節。]
+(5) [Integration details.]
+[整合細節。]
+(6) [Testing details.]
+[測試細節。]
+(7) [Training details.]
+[訓練細節。]
+(8) [Documentation details.]
+[文件細節。]
+(9) [Limited support details.]
+[有限支援細節。]
+3. Deliverables and Acceptance Criteria
+3. 交付項目及驗收標準
+Deliverable 交付項目
+Description 描述
+Acceptance Criteria 驗收標準
+Delivery Method 交付方式
+[Deliverable 1]
+[Description]
+[Objective pass/fail criteria]
+[Document/system/demo]
+[Deliverable 2]
+[Description]
+[Objective pass/fail criteria]
+[Document/system/demo]
+[Deliverable 3]
+[Description]
+[Objective pass/fail criteria]
+[Document/system/demo]
+
+4. Approved Use Cases
+4. 核准用例
+The Services are limited to the following use cases:
+服務僅限於下列用例：
+(1) [Use Case 1]: [Specific workflow, input, output, and human review requirement.]
+[用例 1]：[特定工作流程、輸入、輸出及人為審查要求。]
+(2) [Use Case 2]: [Specific workflow, input, output, and human review requirement.]
+[用例 2]：[特定工作流程、輸入、輸出及人為審查要求。]
+(3) [Use Case 3]: [Specific workflow, input, output, and human review requirement.]
+[用例 3]：[特定工作流程、輸入、輸出及人為審查要求。]
+5. Approved Systems, Access, and Permissions
+5. 核准系統、存取及權限
+Provider may configure AI Agents only for the following systems and permissions:
+服務提供者僅得就下列系統及權限設定 AI Agent：
+System 系統
+Purpose 目的
+Access Level 存取等級
+Client Owner 客戶負責人
+Notes 備註
+[System 1]
+[Purpose]
+[Read-only / draft only / limited write]
+[Name/role]
+[Limits]
+[System 2]
+[Purpose]
+[Read-only / draft only / limited write]
+[Name/role]
+[Limits]
+
+6. Express Exclusion of Unlisted Services
+6. 未列明服務之明示排除
+Provider's obligations are limited solely to the Services, Deliverables, systems, integrations, workflows, milestones, and responsibilities expressly listed in this SOW.
+服務提供者之義務僅限於本工作說明書明確列載之服務、交付項目、系統、整合、工作流程、里程碑及責任。
+Any service, deliverable, system integration, workflow, feature, functionality, configuration, data processing activity, training, support, documentation, advisory service, compliance review, legal review, security review, optimization, monitoring, maintenance, or other task not expressly listed in this SOW is expressly excluded.
+凡未於本工作說明書中明確列載之任何服務、交付項目、系統整合、工作流程、功能、設定、資料處理活動、訓練、支援、文件、顧問服務、合規審查、法律審查、安全審查、優化、監控、維護或其他任務，均明示排除。
+No general project description, proposal, sales discussion, demonstration, estimate, roadmap, example, anticipated benefit, email, meeting note, or informal communication expands Provider's obligations unless expressly incorporated into this SOW by written amendment or approved change order.
+除非以書面修正或核准變更單明確納入本工作說明書，任何一般專案描述、提案、銷售討論、展示、估算、roadmap、範例、預期利益、電子郵件、會議紀錄或非正式溝通均不擴張服務提供者義務。
+7. Additional Exclusions
+7. 其他排除事項
+The following are excluded unless added by written change order:
+除非以書面變更單新增，下列事項均屬排除：
+(1) Custom software development beyond the configurations expressly listed above.
+超出上列明確設定範圍之客製軟體開發。
+(2) Full data migration, data cleansing, or database restructuring.
+完整資料遷移、資料清理或資料庫重組。
+(3) Legal, regulatory, tax, employment, HR, or compliance advice.
+法律、法規、稅務、雇用、人資或合規建議。
+(4) Cybersecurity audit, penetration testing, incident response, or formal security certification.
+資安稽核、滲透測試、事件應變或正式安全認證。
+(5) Ongoing monitoring, managed services, or operation of AI Agents after the support period.
+支援期間後之持續監控、代管服務或 AI Agent 營運。
+(6) Integration with systems not listed in Section 5.
+與第 5 條未列系統之整合。
+(7) Support for Third-Party Service outages, API changes, platform failures, or pricing changes.
+第三方服務中斷、API 變更、平台故障或價格變更之支援。
+(8) Creation of company policies, employee handbooks, legal notices, or governance documents.
+公司政策、員工手冊、法律通知或治理文件之製作。
+(9) Processing of attorney-client privileged, highly regulated, or highly sensitive personal data unless separately approved in writing.
+未另以書面核准而處理受律師客戶特權保護、高度受管制或高度敏感之個人資料。
+(10) Any guarantee of accuracy, efficiency improvement, cost savings, revenue increase, headcount reduction, adoption, or business outcome.
+任何正確性、效率提升、成本節省、營收增加、人力減少、採用率或商業成果保證。
+8. Client Responsibilities and Dependencies
+8. 客戶責任及依賴事項
+Client will:
+客戶應：
+(1) provide system access by [date];
+於 [date] 前提供系統存取；
+(2) identify Client project owner and decision-makers;
+指定客戶專案負責人及決策者；
+(3) provide sample data and workflow documentation;
+提供樣本資料及工作流程文件；
+(4) obtain required third-party licenses and permissions;
+取得必要第三方授權及許可；
+(5) review and approve agent permissions and workflows;
+審閱並核准 agent 權限及工作流程；
+(6) provide feedback within [number] business days;
+於 [number] 個營業日內提供回饋；
+(7) maintain human review and final decision-making.
+維持人為審查及最終決策。
+Provider's timeline and obligations depend on timely performance of the above Client responsibilities.
+服務提供者之時程及義務取決於客戶及時履行上述責任。
+9. Timeline and Milestones
+9. 時程及里程碑
+Milestone 里程碑
+Target Date 目標日期
+Dependency 依賴事項
+Kickoff 啟動
+[Date]
+Signed SOW and initial payment 已簽署 SOW 及初始付款
+Discovery Complete Discovery 完成
+[Date]
+Stakeholder availability 利害關係人可用性
+Configuration Complete 設定完成
+[Date]
+System access and approvals 系統存取及核准
+Testing Complete 測試完成
+[Date]
+Test users and sample data 測試使用者及樣本資料
+Handover 移交
+[Date]
+Client review and approvals 客戶審閱及核准
+
+All dates are estimates unless expressly identified as fixed deadlines.
+除非明確標示為固定期限，所有日期均為預估。
+10. Fees and Payment
+10. 費用及付款
+Fee Item 費用項目
+Amount 金額
+Payment Trigger 付款條件
+[Fee item] [費用項目]
+[Amount] [金額]
+[Payment trigger] [付款條件]
+[Fee item] [費用項目]
+[Amount] [金額]
+[Payment trigger] [付款條件]
+Additional Work 額外工作
+[Rate]
+Approved change order
+
+If an SOW provides for a fixed, non-cancellable, lump-sum fee, the SOW should state the total fee, payment schedule, non-refundable amounts, gross-up treatment, and any minimum commitment period.
+如工作說明書約定固定、不可取消之總額費用，該工作說明書應載明總費用、付款時程、不可退還款項、gross-up 處理及任何最低承諾期間。
+For the initial engagement, the actual fees, payment schedule, non-refundable down payment, gross-up treatment, fixed lump-sum commitment, and 90-day minimum commitment are set forth in Exhibit B.
+就初始委任而言，實際費用、付款時程、不可退還頭期款、gross-up 處理、固定總額承諾及 90 日最低承諾期間均載於附件 B。
+11. Support Period
+11. 支援期間
+Provider will provide [number] days of limited post-delivery support. Support includes correction of material configuration non-conformities within the scope of this SOW and reasonable implementation questions.
+服務提供者將提供 [number] 日有限交付後支援。支援包括修正本工作說明書範圍內之重大設定不符合事項及合理導入問題。
+Support excludes new features, new integrations, workflow redesign, managed services, ongoing monitoring, and business process consulting outside this SOW.
+支援不包括新功能、新整合、工作流程重新設計、代管服務、持續監控及本工作說明書外之業務流程顧問。
+12. Special Terms
+12. 特別條款
+[Insert any SOW-specific terms, such as approved data types, prohibited data, security requirements, deployment limitations, or support channels.]
+[插入任何工作說明書特定條款，例如核准資料類型、禁止資料、安全要求、部署限制或支援管道。]
+13. SOW Signatures
+13. 工作說明書簽署
+Provider / 服務提供者
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+Client / 客戶
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+
+Exhibit B: Initial AI Agent Implementation SOW
+附件 B：初始 AI Agent 導入工作說明書
+This Statement of Work ("SOW") is entered into under the Master Services Agreement dated [Date] between [Provider] and [Client].
+本工作說明書（「SOW」）係依 [Provider] 與 [Client] 於 [Date] 簽署之主服務契約訂立。
+1. Project Summary
+1. 專案摘要
+Provider will configure up to three AI Agents to assist Client with internal task routing, management follow-up tracking, and draft status reporting for Client's [department/team]. The AI Agents will support Client personnel by generating recommendations, reminders, drafts, and summaries. Client remains responsible for review, approval, supervision, and final decisions.
+服務提供者將設定最多三個 AI Agent，以協助客戶 [department/team] 之內部任務分派、管理追蹤及狀態報告草稿。AI Agent 將透過產生建議、提醒、草稿及摘要支援客戶人員。客戶仍負責審閱、核准、監督及最終決策。
+2. Services Included
+2. 包含服務
+Provider will perform only the following Services:
+服務提供者僅提供下列服務：
+(1) Conduct up to four remote discovery sessions of up to 90 minutes each.
+進行最多四次遠端 discovery 會議，每次最多 90 分鐘。
+(2) Review workflow documentation provided by Client for the [department/team].
+審閱客戶就 [department/team] 提供之工作流程文件。
+(3) Define up to three approved AI Agent workflows.
+定義最多三個經核准之 AI Agent 工作流程。
+(4) Configure up to three AI Agents in [platform/tool].
+於 [platform/tool] 中設定最多三個 AI Agent。
+(5) Configure prompts, instructions, escalation rules, and approval gates for the approved use cases.
+為經核准用例設定提示詞、指示、升級規則及核准關卡。
+(6) Connect the AI Agents to the approved systems listed in Section 5.
+將 AI Agent 連接至第 5 條所列經核准系統。
+(7) Conduct functional testing using sample data provided by Client.
+使用客戶提供之樣本資料進行功能測試。
+(8) Provide one remote training session of up to 90 minutes for up to [number] designated Client users.
+為最多 [number] 名客戶指定使用者提供一次最多 90 分鐘之遠端訓練。
+(9) Provide implementation notes describing the configured workflows, permissions, and known limitations.
+提供導入紀錄，描述已設定工作流程、權限及已知限制。
+3. Deliverables and Acceptance Criteria
+3. 交付項目及驗收標準
+Deliverable 交付項目
+Description 描述
+Acceptance Criteria 驗收標準
+Workflow Design Summary 工作流程設計摘要
+Written summary of up to three approved workflows 最多三個經核准工作流程之書面摘要
+Identifies workflow purpose, inputs, outputs, human review points, and exclusions 識別工作流程目的、輸入、輸出、人為審查點及排除事項
+AI Agent Configuration AI Agent 設定
+Up to three configured AI Agents 最多三個已設定 AI Agent
+Agents are configured with approved prompts, permissions, and escalation rules Agent 已依核准提示詞、權限及升級規則設定
+Integration Setup 整合設定
+Connection to approved systems 連接至經核准系統
+AI Agents can access approved systems at approved access levels, subject to third-party availability AI Agent 可依核准權限存取經核准系統，但受第三方可用性限制
+Functional Test Summary 功能測試摘要
+Summary of test cases and results 測試案例及結果摘要
+Identifies tested workflows, observed limitations, and unresolved items 識別已測試工作流程、觀察到之限制及未解事項
+Training Session 訓練會議
+Remote user training 遠端使用者訓練
+One training session completed or made available as a recording 完成一次訓練或提供錄影
+Implementation Notes 導入紀錄
+Operating notes 操作紀錄
+Notes identify configured workflows, permissions, and known limitations 載明已設定工作流程、權限及已知限制
+
+4. Approved Use Cases
+4. 核准用例
+(1) Internal Task Routing. AI Agent reviews designated internal requests and suggests routing to a responsible team based on categories approved by Client.
+內部任務分派。 AI Agent 審閱指定內部請求，並依客戶核准分類建議分派至負責團隊。
+(2) Management Follow-Up Tracking. AI Agent reviews approved task lists and drafts reminders or status summaries for human review.
+管理追蹤。 AI Agent 審閱經核准任務清單，並草擬提醒或狀態摘要供人為審查。
+(3) Draft Status Reporting. AI Agent generates draft management summaries from approved data sources for Client review.
+狀態報告草稿。 AI Agent 依經核准資料來源產生管理摘要草稿供客戶審閱。
+The AI Agents will not make final employment, disciplinary, legal, compliance, financial, executive, or management decisions.
+AI Agent 不會作成最終雇用、懲戒、法律、合規、財務、執行或管理決策。
+5. Approved Systems, Access, and Permissions
+5. 核准系統、存取及權限
+System 系統
+Purpose 目的
+Access Level 存取等級
+Client Owner 客戶負責人
+[Microsoft Outlook]
+Review designated management mailbox/folder 審閱指定管理信箱/資料夾
+Read-only 唯讀
+[Name/role]
+[Teams/Slack]
+Draft internal reminders 草擬內部提醒
+Draft only 僅草稿
+[Name/role]
+[Asana/Jira/Monday]
+Read tasks and update approved status fields 讀取任務並更新核准狀態欄位
+Limited read/write 有限讀寫
+[Name/role]
+[SharePoint/Google Drive]
+Read approved workflow documents 讀取經核准工作流程文件
+Specific folders only 僅特定資料夾
+[Name/role]
+
+6. Express Exclusion of Unlisted Services
+6. 未列明服務之明示排除
+Provider's obligations are limited solely to the Services, Deliverables, systems, integrations, workflows, milestones, and responsibilities expressly listed in this SOW. Any unlisted work is expressly excluded and requires a written change order.
+服務提供者之義務僅限於本工作說明書明確列載之服務、交付項目、系統、整合、工作流程、里程碑及責任。任何未列明工作均明示排除，且須以書面變更單另行約定。
+7. Additional Exclusions
+7. 其他排除事項
+Excluded work includes custom software development, data cleansing, legal or HR advice, cybersecurity audits, ongoing monitoring, managed operation, integrations not listed above, formal compliance review, employee handbook drafting, and any guarantee of business outcomes, cost savings, revenue increase, headcount reduction, adoption, accuracy, or satisfaction.
+排除工作包括客製軟體開發、資料清理、法律或人資建議、資安稽核、持續監控、代管營運、上列以外之整合、正式合規審查、員工手冊草擬，以及任何商業成果、成本節省、營收增加、人力減少、採用率、正確性或滿意度保證。
+8. Client Responsibilities and Dependencies
+8. 客戶責任及依賴事項
+Client will provide system access, sample data, workflow documentation, stakeholder availability, legal and compliance review, feedback, and final approval. Client will maintain human review over all AI Agent outputs.
+客戶應提供系統存取、樣本資料、工作流程文件、利害關係人可用性、法律及合規審查、回饋及最終核准。客戶應對所有 AI Agent 輸出維持人為審查。
+9. Timeline
+9. 時程
+Estimated project duration: 90 days from the Agreement's execution date.
+預估專案期間：自本契約簽署日起 90 日。
+Milestone 里程碑
+Target Timing 目標時程
+Kickoff 啟動
+Week 1 第 1 週
+Discovery Complete Discovery 完成
+Week 2 第 2 週
+Workflow Design Approved 工作流程設計核准
+Week 3 第 3 週
+Configuration Complete 設定完成
+Week 4 第 4 週
+Testing Complete 測試完成
+Week 5 第 5 週
+Training and Handover 訓練及移交
+Week 6 第 6 週
+
+All dates are estimates unless expressly identified as fixed deadlines.
+除非明確標示為固定期限，所有日期均為預估。
+10. Fees
+10. 費用
+Implementation fee: USD 45,000 net to Provider.
+導入費用：服務提供者實收淨額 USD 45,000。
+Payment schedule:
+付款時程：
+(1) USD 5,000 net to Provider as a non-refundable down payment, due within 5 days after the Agreement's execution date.
+USD 5,000 作為不可退還頭期款，應於本契約簽署日起 5 日內支付，且為服務提供者實收淨額。
+(2) USD 15,000 net to Provider, due on the 30th day after the Agreement's execution date.
+USD 15,000 應於本契約簽署日起第 30 日支付，且為服務提供者實收淨額。
+(3) USD 20,000 net to Provider, due on the 60th day after the Agreement's execution date.
+USD 20,000 應於本契約簽署日起第 60 日支付，且為服務提供者實收淨額。
+(4) USD 5,000 net to Provider, due on the 90th day after the Agreement's execution date.
+USD 5,000 應於本契約簽署日起第 90 日支付，且為服務提供者實收淨額。
+The Implementation Fee is a fixed, non-cancellable, lump-sum fee. The installment schedule above is a payment schedule only and does not divide the Services into separate billable milestones, separate deliverables, or severable fee components.
+導入費用為固定、不可取消之總額費用。上述分期時程僅為付款時程，並不將服務拆分為個別可計費里程碑、個別交付項目或可分割費用組成。
+Client may not terminate this SOW or the Agreement for convenience during the 90-day period beginning on the Agreement's execution date. Client may not use termination, dissatisfaction, non-use, delay, change in business needs, internal budget issues, or any other reason to reduce, prorate, offset, claw back, refund, or avoid payment of the USD 45,000 lump-sum Implementation Fee.
+自本契約簽署日起 90 日內，客戶不得無故終止本工作說明書或本契約。客戶不得以終止、不滿意、未使用、遲延、業務需求變更、內部預算問題或任何其他理由，減少、按比例計算、抵銷、追回、要求退款或避免支付 USD 45,000 總額導入費用。
+The USD 5,000 down payment is non-refundable and is earned by Provider upon receipt, except to the extent refundability is required by applicable law.
+USD 5,000 頭期款不可退還，且於服務提供者收受時即視為已賺取，但適用法律強制要求可退還者除外。
+The Implementation Fee is net of all taxes, VAT, GST, withholding, deductions, offsets, bank charges, wire transfer fees, payment processing fees, currency conversion costs, and other charges. Client shall gross up all payments as necessary so that Provider actually receives exactly USD 45,000 as service fees for the Implementation Fee.
+導入費用為扣除所有稅費、VAT、GST、扣繳、扣除、抵銷、銀行費用、電匯費用、付款處理費、匯兌成本及其他費用後之淨額。客戶應視需要補足所有付款，使服務提供者就導入費用實際收到正好 USD 45,000 作為服務費。
+11. Support
+11. 支援
+Provider will provide [14] days of limited post-delivery support for material configuration non-conformities within this SOW. New features, new workflows, new integrations, and ongoing monitoring require a change order.
+服務提供者將就本工作說明書範圍內之重大設定不符合事項，提供 [14] 日有限交付後支援。新功能、新工作流程、新整合及持續監控均須另以變更單約定。
+The Services under this SOW are limited to the 90-day service period beginning on the Agreement's execution date. After the 90-day service period, Provider has no obligation to provide additional support, maintenance, monitoring, optimization, troubleshooting, training, modification, integration, consulting, managed services, source code delivery, repository access, technical handover, or other services or rights unless the Parties enter into a separate written service agreement or statement of work signed by both Parties. Any post-90-day services, source code delivery, repository access, technical handover, or additional rights may be charged on an hourly basis, monthly fee basis, retainer basis, fixed fee basis, license fee basis, or other fee structure, subject to the Parties' further discussion and written agreement.
+本工作說明書項下服務限於自本契約簽署日起算之 90 日服務期間。90 日服務期間屆滿後，除非雙方另行簽署書面服務契約或工作說明書，服務提供者無義務提供任何額外支援、維護、監控、優化、疑難排解、訓練、修改、整合、顧問、代管服務、source code 交付、repository 存取、technical handover 或其他服務或權利。任何 90 日後服務、source code 交付、repository 存取、technical handover 或額外權利，得按小時計費、月費、預付款、固定費用、授權費或其他費用結構收費，並以雙方進一步討論及書面約定為準。
+12. SOW Signatures
+12. 工作說明書簽署
+Provider / 服務提供者
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+Client / 客戶
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+
+Exhibit C: Change Order Template
+附件 C：變更單範本
+This Change Order modifies the SOW dated [SOW Date] between [Provider] and [Client].
+本變更單修改 [Provider] 與 [Client] 於 [SOW Date] 簽署之工作說明書。
+1. Requested Change
+1. 請求變更
+[Describe the requested change.]
+[描述請求變更。]
+2. Added or Modified Services
+2. 新增或修改服務
+[List only the added or modified Services.]
+[僅列出新增或修改之服務。]
+3. Added or Modified Deliverables
+3. 新增或修改交付項目
+[List deliverables and objective acceptance criteria.]
+[列出交付項目及客觀驗收標準。]
+4. Exclusions
+4. 排除事項
+Any work not expressly listed in this Change Order remains excluded.
+任何未於本變更單明確列載之工作仍屬排除事項。
+5. Fee Adjustment
+5. 費用調整
+[Describe additional fees, hourly rates, expenses, third-party costs, or payment changes.]
+[描述額外費用、時薪、支出、第三方成本或付款變更。]
+6. Timeline Adjustment
+6. 時程調整
+[Describe schedule impact.]
+[描述時程影響。]
+7. Effect on Agreement
+7. 對契約之效力
+Except as expressly modified by this Change Order, the Agreement and applicable SOW remain unchanged and in full force and effect.
+除本變更單明確修改者外，本契約及適用工作說明書維持不變且完全有效。
+8. Signatures
+8. 簽署
+Provider / 服務提供者
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+Client / 客戶
+Name / 姓名: __________________
+Title / 職稱: __________________
+Signature / 簽名: ______________
+Date / 日期: ___________________
+
+Exhibit D: AI Agent Governance and Use Restrictions
+附件 D：AI Agent 治理及使用限制
+This Exhibit D applies to all AI Agents, automations, workflows, integrations, connectors, prompts, tools, and related implementation configured or delivered by Provider under the Agreement or any SOW.
+本附件 D 適用於服務提供者依本契約或任何工作說明書設定或交付之所有 AI Agent、automation、工作流程、整合、連接器、提示詞、工具及相關導入成果。
+1. No External Commitments Without Express Approval
+1. 未經明確核准不得對外承諾
+Unless expressly stated in an SOW, Client will not configure, deploy, or use any AI Agent to make, approve, communicate, or appear to make or approve any external commitment, representation, warranty, quote, pricing term, discount, refund, credit, policy statement, contractual term, legal position, regulatory position, employment decision, customer commitment, or other statement that could reasonably bind or be attributed to Client.
+除非工作說明書明確約定，客戶不得設定、部署或使用任何 AI Agent 作出、核准、傳達或看似作出或核准任何可能合理拘束客戶或歸屬於客戶之外部承諾、陳述、保證、報價、價格條款、折扣、退款、折讓、政策聲明、契約條款、法律立場、法規立場、雇用決策、客戶承諾或其他聲明。
+2. No Autonomous Pricing, Discounts, or Contract Changes
+2. 不得自主決定價格、折扣或契約變更
+AI Agents will not be used to set, approve, negotiate, offer, or modify prices, fees, discounts, refunds, credits, payment terms, order terms, subscription terms, contract terms, service levels, or customer entitlements unless expressly authorized in an SOW and subject to Client's human review and approval.
+除非工作說明書明確授權且經客戶人為審查及核准，AI Agent 不得用於設定、核准、協商、提供或修改價格、費用、折扣、退款、折讓、付款條件、訂單條款、訂閱條款、契約條款、服務水準或客戶權益。
+3. High-Risk Decisions Reserved to Client
+3. 高風險決策由客戶保留
+AI Agents will not make final decisions regarding employment, hiring, termination, compensation, discipline, promotion, legal rights, legal advice, regulatory compliance, financial commitments, credit, insurance, healthcare, safety, security, access to essential services, or other high-impact matters. Client remains solely responsible for human review, approval, documentation, and final decision-making for such matters.
+AI Agent 不得就雇用、聘用、終止聘雇、薪酬、懲戒、升遷、法律權利、法律意見、法規合規、財務承諾、信用、保險、醫療、安衛、安全、基本服務存取或其他高影響事項作成最終決策。客戶仍應就該等事項之人為審查、核准、文件紀錄及最終決策負全部責任。
+4. Least-Privilege Access
+4. 最小權限存取
+Client is responsible for ensuring that each AI Agent is granted only the minimum access, permissions, credentials, tools, systems, data sources, and action rights necessary for the approved use cases in the applicable SOW. Client will not grant broad, administrative, production, financial, HR, legal, security, or external communication permissions unless expressly stated in the SOW and approved by Client's authorized personnel.
+客戶負責確保各 AI Agent 僅取得適用工作說明書中核准用例所必要之最低存取、權限、憑證、工具、系統、資料來源及行動權限。除非工作說明書明確載明且經客戶授權人員核准，客戶不得授予廣泛、管理員、生產環境、財務、人資、法律、安全或對外通訊權限。
+5. Approved Data Sources and Knowledge Bases
+5. 核准資料來源及知識庫
+Client is responsible for maintaining approved data sources, knowledge bases, policies, procedures, and reference materials that are accurate, current, complete, authorized, and appropriate for AI Agent use. Provider is not responsible for inaccurate, outdated, incomplete, conflicting, unauthorized, or improperly classified Client content used by or made available to any AI Agent.
+客戶負責維持經核准資料來源、知識庫、政策、程序及參考材料之正確性、即時性、完整性、授權狀態及適合 AI Agent 使用性。對於任何 AI Agent 使用或可存取之客戶內容如不正確、過時、不完整、相互衝突、未授權或分類不當，服務提供者不負責任。
+6. Prompt Injection, Malicious Input, and Data Exfiltration Risks
+6. Prompt Injection、惡意輸入及資料外洩風險
+Client acknowledges that AI Agents may be exposed to prompt injection, malicious instructions, adversarial inputs, social engineering, unauthorized tool use attempts, data exfiltration attempts, model manipulation, or other attacks. Provider does not warrant that the AI Agents or related implementation will prevent all such risks. Client is responsible for maintaining appropriate access controls, monitoring, user training, data classification, approval gates, and incident response procedures.
+客戶確認 AI Agent 可能遭遇 prompt injection、惡意指示、對抗性輸入、社交工程、未授權工具使用嘗試、資料外洩嘗試、模型操縱或其他攻擊。服務提供者不保證 AI Agent 或相關導入成果能防止所有該等風險。客戶負責維持適當之存取控管、監控、使用者訓練、資料分類、核准關卡及事件應變程序。
+7. Monitoring, Logs, and Auditability
+7. 監控、紀錄及可稽核性
+Unless expressly stated in an SOW, Provider is not responsible for ongoing monitoring, log review, audit review, anomaly detection, quality assurance, incident investigation, or record retention after delivery. Client is responsible for determining what logs, approvals, records, and audit trails are required for its business, legal, compliance, employment, privacy, security, and operational needs.
+除非工作說明書明確約定，服務提供者不負責交付後之持續監控、紀錄審閱、稽核審閱、異常偵測、品質保證、事件調查或紀錄保存。客戶負責判斷其商業、法律、合規、雇用、隱私、安全及營運需求所需之紀錄、核准、文件及稽核軌跡。
+8. Emergency Disablement
+8. 緊急停用
+Provider may suspend, disable, disconnect, or limit an AI Agent, connector, workflow, tool, or integration if Provider reasonably believes that continued operation may create a security risk, data risk, unauthorized access risk, third-party service violation, legal risk, material system malfunction, or risk of material harm. Provider will use commercially reasonable efforts to notify Client promptly after taking such action, unless delayed notice is reasonably necessary to reduce risk.
+如服務提供者合理認為繼續運作可能造成安全風險、資料風險、未授權存取風險、第三方服務違反、法律風險、重大系統故障或重大損害風險，服務提供者得暫停、停用、斷開或限制 AI Agent、連接器、工作流程、工具或整合。服務提供者將以商業上合理努力於採取該等行動後及時通知客戶，但為降低風險而合理需要延後通知者除外。
+9. No Service Level Agreement Unless Expressly Stated
+9. 非明定不提供服務水準承諾
+Unless expressly stated in an SOW, Provider does not provide any uptime, response time, resolution time, throughput, accuracy rate, completion rate, availability, support coverage, monitoring coverage, or service level commitment for any AI Agent, Third-Party Service, integration, workflow, or related implementation.
+除非工作說明書明確約定，服務提供者不就任何 AI Agent、第三方服務、整合、工作流程或相關導入成果提供任何上線率、回應時間、解決時間、處理量、正確率、完成率、可用性、支援覆蓋、監控覆蓋或服務水準承諾。
+10. Client Deployment Responsibility
+10. 客戶部署責任
+Client is solely responsible for deciding whether, when, where, and how to deploy or use any AI Agent in Client's business. Client is responsible for testing, approving, supervising, and validating the AI Agent in the context of Client's actual business environment, users, data, policies, legal obligations, and risk tolerance.
+客戶應自行負責決定是否、何時、何地及如何於客戶業務中部署或使用任何 AI Agent。客戶負責在其實際業務環境、使用者、資料、政策、法律義務及風險承受度脈絡下，測試、核准、監督及驗證 AI Agent。
