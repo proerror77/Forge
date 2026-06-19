@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+  <style>
+    body {
+      margin: 0;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #0A2540;
+      font-family: 'IBM Plex Sans', sans-serif;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"
+       data-composition-id="pitch-deck"
+       data-width="1920"
+       data-height="1080"
+       data-start="0"
+       data-duration="25">
+
+    <!-- Narration audio -->
+    <audio id="narration"
+           src="narration.wav"
+           data-start="0"
+           data-duration="20.12"
+           data-track-index="0"
+           data-volume="1">
+    </audio>
+
+    <!-- Beat 1: Hook (0.00 - 3.04s) -->
+    <div id="beat-1"
+         data-composition-id="beat-1-hook"
+         data-composition-src="compositions/beat-1-hook.html"
+         data-start="0"
+         data-duration="3.04"
+         data-track-index="1">
+    </div>
+
+    <!-- Beat 2: Problem (3.07 - 8.40s) -->
+    <div id="beat-2"
+         data-composition-id="beat-2-problem"
+         data-composition-src="compositions/beat-2-problem.html"
+         data-start="3.07"
+         data-duration="5.33"
+         data-track-index="1">
+    </div>
+
+    <!-- Beat 3: Solution (8.43 - 13.01s) -->
+    <div id="beat-3"
+         data-composition-id="beat-3-solution"
+         data-composition-src="compositions/beat-3-solution.html"
+         data-start="8.43"
+         data-duration="4.58"
+         data-track-index="1">
+    </div>
+
+    <!-- Beat 4: Process (13.05 - 17.47s) -->
+    <div id="beat-4"
+         data-composition-id="beat-4-process"
+         data-composition-src="compositions/beat-4-process.html"
+         data-start="13.05"
+         data-duration="4.42"
+         data-track-index="1">
+    </div>
+
+    <!-- Beat 5: CTA (17.47 - 25.00s) -->
+    <div id="beat-5"
+         data-composition-id="beat-5-cta"
+         data-composition-src="compositions/beat-5-cta.html"
+         data-start="17.47"
+         data-duration="7.53"
+         data-track-index="1">
+    </div>
+  </div>
+
+  <script>
+    window.__timelines = window.__timelines || {};
+    var tl = gsap.timeline({ paused: true });
+    window.__timelines["pitch-deck"] = tl;
+  </script>
+</body>
+</html>

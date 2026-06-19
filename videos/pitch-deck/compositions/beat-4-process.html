@@ -1,0 +1,282 @@
+<template id="beat-4-process-template">
+  <div data-composition-id="beat-4-process" data-width="1920" data-height="1080" data-start="0" data-duration="4.42">
+
+    <div class="bg-layer">
+      <div class="grid-pattern"></div>
+      <div class="glow-center"></div>
+      <div class="noise-overlay"></div>
+      <div class="vert-line vl-1"></div>
+      <div class="vert-line vl-2"></div>
+      <div class="vert-line vl-3"></div>
+      <div class="float-dot fd-1"></div>
+      <div class="float-dot fd-2"></div>
+      <div class="float-dot fd-3"></div>
+      <div class="float-dot fd-4"></div>
+      <div class="float-dot fd-5"></div>
+    </div>
+
+    <div class="pan-wrapper" id="b4-pan">
+      <div class="timeline-container">
+        <div class="timeline-bar" id="b4-bar"></div>
+
+        <div class="stage-card gold-card" id="b4-s0">
+          <div class="stage-label">STAGE 0</div>
+          <div class="stage-name">Discovery Sprint</div>
+          <div class="stage-duration">2–4 weeks</div>
+          <div class="stage-price" id="b4-price">$0</div>
+        </div>
+
+        <div class="stage-card" id="b4-s1">
+          <div class="stage-label">STAGE 1</div>
+          <div class="stage-name">Foundation</div>
+          <div class="stage-duration">Month 1–3</div>
+        </div>
+
+        <div class="stage-card" id="b4-s2">
+          <div class="stage-label">STAGE 2</div>
+          <div class="stage-name">Execution</div>
+          <div class="stage-duration">Month 4–6</div>
+        </div>
+
+        <div class="stage-card" id="b4-s3">
+          <div class="stage-label">STAGE 3</div>
+          <div class="stage-name">Automation</div>
+          <div class="stage-duration">Month 7+</div>
+        </div>
+
+        <div class="stage-dots">
+          <div class="dot dot-0"></div>
+          <div class="dot dot-1"></div>
+          <div class="dot dot-2"></div>
+          <div class="dot dot-3"></div>
+        </div>
+      </div>
+
+      <div class="focus-strip" id="b4-focus">
+        <span class="focus-text">Start small. Validate. Then scale.</span>
+      </div>
+    </div>
+
+    <div class="border-frame"></div>
+
+    <style>
+      [data-composition-id="beat-4-process"] {
+        position: relative;
+        width: 1920px; height: 1080px;
+        overflow: hidden;
+        background: #0A2540;
+        font-family: 'IBM Plex Sans', sans-serif;
+      }
+      .bg-layer {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+      }
+      .grid-pattern {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background-image:
+          linear-gradient(rgba(30,58,90,0.15) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(30,58,90,0.15) 1px, transparent 1px);
+        background-size: 80px 80px;
+        opacity: 0.4;
+      }
+      .glow-center {
+        position: absolute;
+        top: 50%; left: 40%;
+        width: 800px; height: 800px;
+        margin-left: -400px; margin-top: -400px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(245,166,35,0.07) 0%, transparent 60%);
+      }
+      .noise-overlay {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+        opacity: 0.5;
+      }
+      .vert-line {
+        position: absolute;
+        width: 1px;
+        background: linear-gradient(180deg, transparent, rgba(30,58,90,0.4), transparent);
+        height: 300px;
+      }
+      .vl-1 { left: 480px; top: 100px; }
+      .vl-2 { left: 960px; top: 200px; }
+      .vl-3 { left: 1440px; top: 50px; }
+      .float-dot {
+        position: absolute;
+        width: 5px; height: 5px;
+        border-radius: 50%;
+        background: rgba(147,171,194,0.3);
+      }
+      .fd-1 { left: 150px; top: 200px; }
+      .fd-2 { left: 1700px; top: 300px; }
+      .fd-3 { left: 300px; top: 850px; }
+      .fd-4 { left: 1600px; top: 800px; }
+      .fd-5 { left: 960px; top: 150px; width: 4px; height: 4px; background: rgba(245,166,35,0.3); }
+      .pan-wrapper {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 60px;
+      }
+      .timeline-container {
+        position: relative;
+        width: 1400px;
+        height: 320px;
+      }
+      .timeline-bar {
+        position: absolute;
+        top: 140px; left: 60px;
+        width: 0;
+        height: 3px;
+        background: linear-gradient(90deg, #F5A623, #1E3A5A);
+      }
+      .stage-dots {
+        position: absolute;
+        top: 134px; left: 60px;
+        width: 1280px;
+        display: flex;
+        justify-content: space-between;
+      }
+      .dot {
+        width: 14px; height: 14px;
+        border-radius: 50%;
+        background: #1E3A5A;
+        border: 2px solid #1E3A5A;
+        opacity: 0;
+      }
+      .dot-0 { background: #F5A623; border-color: #F5A623; }
+      .stage-card {
+        position: absolute;
+        top: 170px;
+        padding: 20px 24px;
+        border: 1px solid #1E3A5A;
+        background: rgba(10,37,64,0.8);
+        min-width: 220px;
+        opacity: 0;
+      }
+      .gold-card {
+        border-color: #F5A623;
+      }
+      #b4-s0 { left: 20px; }
+      #b4-s1 { left: 350px; }
+      #b4-s2 { left: 700px; }
+      #b4-s3 { left: 1050px; }
+      .stage-label {
+        font-size: 16px;
+        font-weight: 600;
+        color: #6E8FB2;
+        letter-spacing: 0.15em;
+        text-transform: uppercase;
+        margin-bottom: 6px;
+      }
+      .gold-card .stage-label { color: #F5A623; }
+      .stage-name {
+        font-size: 28px;
+        font-weight: 500;
+        color: #E8EEF4;
+        line-height: 1.2;
+        margin-bottom: 4px;
+      }
+      .stage-duration {
+        font-size: 18px;
+        font-weight: 300;
+        color: #93ABC2;
+      }
+      .stage-price {
+        font-size: 42px;
+        font-weight: 600;
+        color: #F5A623;
+        margin-top: 8px;
+        font-variant-numeric: tabular-nums;
+      }
+      .focus-strip {
+        padding: 16px 40px;
+        border: 1px solid #F5A623;
+        background: linear-gradient(90deg, rgba(245,166,35,0.16), rgba(245,166,35,0.03));
+        opacity: 0;
+      }
+      .focus-text {
+        font-size: 22px;
+        font-weight: 400;
+        color: #E8EEF4;
+        letter-spacing: 0.04em;
+      }
+      .border-frame {
+        position: absolute;
+        top: 24px; left: 24px;
+        right: 24px; bottom: 24px;
+        border: 1px solid rgba(30,58,90,0.6);
+        pointer-events: none;
+      }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      var tl = gsap.timeline({ paused: true });
+
+      // Slow pan left-to-right
+      tl.fromTo("#b4-pan", { x: -20 }, { x: 20, duration: 4.42, ease: "none" }, 0);
+
+      // Timeline bar draws left to right, 1.2s
+      tl.to("#b4-bar", {
+        width: 1280, duration: 1.2, ease: "power2.inOut"
+      }, 0.15);
+
+      // Dots appear as bar reaches them
+      tl.to(".dot-0", { opacity: 1, duration: 0.15, ease: "power2.out" }, 0.3);
+      tl.to(".dot-1", { opacity: 1, duration: 0.15, ease: "power2.out" }, 0.6);
+      tl.to(".dot-2", { opacity: 1, duration: 0.15, ease: "power2.out" }, 0.9);
+      tl.to(".dot-3", { opacity: 1, duration: 0.15, ease: "power2.out" }, 1.2);
+
+      // Stage cards drop in
+      tl.to("#b4-s0", { opacity: 1, duration: 0.3, ease: "power2.out" }, 0.4);
+      tl.from("#b4-s0", { y: -30, duration: 0.4, ease: "power2.out" }, 0.4);
+
+      tl.to("#b4-s1", { opacity: 1, duration: 0.3, ease: "power3.out" }, 0.8);
+      tl.from("#b4-s1", { y: -30, duration: 0.4, ease: "power3.out" }, 0.8);
+
+      tl.to("#b4-s2", { opacity: 1, duration: 0.3, ease: "expo.out" }, 1.2);
+      tl.from("#b4-s2", { y: -30, duration: 0.4, ease: "expo.out" }, 1.2);
+
+      tl.to("#b4-s3", { opacity: 1, duration: 0.3, ease: "power2.out" }, 1.6);
+      tl.from("#b4-s3", { y: -30, duration: 0.4, ease: "power2.out" }, 1.6);
+
+      // $10,000 counter animation from $0
+      var priceEl = document.getElementById("b4-price");
+      var priceProxy = { val: 0 };
+      tl.to(priceProxy, {
+        val: 10000,
+        duration: 0.6,
+        ease: "power2.out",
+        onUpdate: function() {
+          priceEl.textContent = "$" + Math.round(priceProxy.val).toLocaleString("en-US");
+        }
+      }, 0.6);
+
+      // Focus strip fades in at 2.5s
+      tl.to("#b4-focus", { opacity: 1, duration: 0.4, ease: "power1.out" }, 2.5);
+      tl.from("#b4-focus", { y: 10, duration: 0.4, ease: "power1.out" }, 2.5);
+
+      // Mid-scene: gold card subtle pulse
+      tl.to("#b4-s0", {
+        borderColor: "rgba(245,166,35,0.6)", duration: 0.8,
+        ease: "sine.inOut", yoyo: true, repeat: 2
+      }, 1.5);
+
+      // Grid pattern slow drift
+      tl.to(".grid-pattern", { x: 15, y: 8, duration: 4.42, ease: "none" }, 0);
+
+      window.__timelines["beat-4-process"] = tl;
+    </script>
+  </div>
+</template>

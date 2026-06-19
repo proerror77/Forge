@@ -1,0 +1,307 @@
+[
+  {
+    "text": "Only",
+    "start": 0.03,
+    "end": 0.31
+  },
+  {
+    "text": "11%",
+    "start": 0.31,
+    "end": 0.84
+  },
+  {
+    "text": "of",
+    "start": 0.84,
+    "end": 0.99
+  },
+  {
+    "text": "iPilots",
+    "start": 0.99,
+    "end": 1.51
+  },
+  {
+    "text": "ever",
+    "start": 1.51,
+    "end": 1.81
+  },
+  {
+    "text": "reach",
+    "start": 1.81,
+    "end": 2.16
+  },
+  {
+    "text": "production.",
+    "start": 2.24,
+    "end": 3.04
+  },
+  {
+    "text": "The",
+    "start": 3.07,
+    "end": 3.18
+  },
+  {
+    "text": "bottleneck",
+    "start": 3.18,
+    "end": 3.64
+  },
+  {
+    "text": "isn't",
+    "start": 3.64,
+    "end": 3.86
+  },
+  {
+    "text": "the",
+    "start": 3.86,
+    "end": 4.01
+  },
+  {
+    "text": "model.",
+    "start": 4.01,
+    "end": 4.38
+  },
+  {
+    "text": "It's",
+    "start": 4.43,
+    "end": 4.55
+  },
+  {
+    "text": "the",
+    "start": 4.55,
+    "end": 4.67
+  },
+  {
+    "text": "missing",
+    "start": 4.67,
+    "end": 4.93
+  },
+  {
+    "text": "system,",
+    "start": 4.93,
+    "end": 5.28
+  },
+  {
+    "text": "no",
+    "start": 5.28,
+    "end": 5.38
+  },
+  {
+    "text": "governance,",
+    "start": 5.38,
+    "end": 5.99
+  },
+  {
+    "text": "no",
+    "start": 6.03,
+    "end": 6.14
+  },
+  {
+    "text": "review",
+    "start": 6.14,
+    "end": 6.54
+  },
+  {
+    "text": "pipeline,",
+    "start": 6.57,
+    "end": 7.25
+  },
+  {
+    "text": "no",
+    "start": 7.32,
+    "end": 7.43
+  },
+  {
+    "text": "way",
+    "start": 7.43,
+    "end": 7.59
+  },
+  {
+    "text": "to",
+    "start": 7.65,
+    "end": 7.78
+  },
+  {
+    "text": "scale.",
+    "start": 7.78,
+    "end": 8.4
+  },
+  {
+    "text": "Operation",
+    "start": 8.43,
+    "end": 8.93
+  },
+  {
+    "text": "Forge",
+    "start": 8.93,
+    "end": 9.21
+  },
+  {
+    "text": "builds",
+    "start": 9.21,
+    "end": 9.58
+  },
+  {
+    "text": "six",
+    "start": 9.58,
+    "end": 9.74
+  },
+  {
+    "text": "core",
+    "start": 9.78,
+    "end": 9.99
+  },
+  {
+    "text": "systems",
+    "start": 10.06,
+    "end": 10.44
+  },
+  {
+    "text": "that",
+    "start": 10.47,
+    "end": 10.65
+  },
+  {
+    "text": "make",
+    "start": 10.65,
+    "end": 10.86
+  },
+  {
+    "text": "iWork",
+    "start": 10.86,
+    "end": 11.12
+  },
+  {
+    "text": "reliably",
+    "start": 11.12,
+    "end": 11.51
+  },
+  {
+    "text": "inside",
+    "start": 11.55,
+    "end": 11.86
+  },
+  {
+    "text": "your",
+    "start": 11.86,
+    "end": 12.03
+  },
+  {
+    "text": "engineering",
+    "start": 12.09,
+    "end": 12.6
+  },
+  {
+    "text": "org.",
+    "start": 12.68,
+    "end": 13.01
+  },
+  {
+    "text": "Start",
+    "start": 13.05,
+    "end": 13.32
+  },
+  {
+    "text": "with",
+    "start": 13.32,
+    "end": 13.56
+  },
+  {
+    "text": "a",
+    "start": 13.56,
+    "end": 13.62
+  },
+  {
+    "text": "two",
+    "start": 13.62,
+    "end": 13.8
+  },
+  {
+    "text": "to",
+    "start": 13.8,
+    "end": 13.91
+  },
+  {
+    "text": "four",
+    "start": 13.94,
+    "end": 14.16
+  },
+  {
+    "text": "week",
+    "start": 14.16,
+    "end": 14.36
+  },
+  {
+    "text": "discovery",
+    "start": 14.4,
+    "end": 14.95
+  },
+  {
+    "text": "sprint.",
+    "start": 14.95,
+    "end": 15.36
+  },
+  {
+    "text": "Validate",
+    "start": 15.39,
+    "end": 15.79
+  },
+  {
+    "text": "in",
+    "start": 15.79,
+    "end": 15.9
+  },
+  {
+    "text": "90",
+    "start": 15.9,
+    "end": 16.2
+  },
+  {
+    "text": "days.",
+    "start": 16.23,
+    "end": 16.61
+  },
+  {
+    "text": "Scale",
+    "start": 16.67,
+    "end": 16.94
+  },
+  {
+    "text": "from",
+    "start": 16.94,
+    "end": 17.18
+  },
+  {
+    "text": "there",
+    "start": 17.18,
+    "end": 17.47
+  },
+  {
+    "text": "from",
+    "start": 17.47,
+    "end": 17.71
+  },
+  {
+    "text": "pilot",
+    "start": 17.72,
+    "end": 17.98
+  },
+  {
+    "text": "to",
+    "start": 18.02,
+    "end": 18.14
+  },
+  {
+    "text": "production.",
+    "start": 18.14,
+    "end": 18.92
+  },
+  {
+    "text": "Operation",
+    "start": 18.95,
+    "end": 19.61
+  },
+  {
+    "text": "Forge.",
+    "start": 19.65,
+    "end": 20.12
+  }
+]

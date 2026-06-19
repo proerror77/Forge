@@ -1,0 +1,237 @@
+<template id="beat-2-problem-template">
+  <div data-composition-id="beat-2-problem" data-width="1920" data-height="1080" data-start="0" data-duration="5.33">
+
+    <div class="bg-layer">
+      <div class="grid-texture"></div>
+      <div class="glow-red"></div>
+      <div class="noise-overlay"></div>
+      <div class="particle p1"></div>
+      <div class="particle p2"></div>
+      <div class="particle p3"></div>
+      <div class="particle p4"></div>
+      <div class="particle p5"></div>
+      <div class="particle p6"></div>
+      <div class="particle p7"></div>
+      <div class="particle p8"></div>
+      <div class="particle p9"></div>
+      <div class="particle p10"></div>
+      <div class="scan-line"></div>
+    </div>
+
+    <div class="drift-wrapper" id="b2-drift">
+      <div class="items-container">
+        <div class="item" id="b2-item1">
+          <div class="item-number">01</div>
+          <div class="item-bar"></div>
+          <div class="item-text">
+            <div class="item-title">No governance</div>
+            <div class="item-desc">No framework to control AI output quality</div>
+          </div>
+        </div>
+        <div class="item-rule" id="b2-rule1"></div>
+
+        <div class="item" id="b2-item2">
+          <div class="item-number">02</div>
+          <div class="item-bar"></div>
+          <div class="item-text">
+            <div class="item-title">No review pipeline</div>
+            <div class="item-desc">AI-generated code bypasses engineering standards</div>
+          </div>
+        </div>
+        <div class="item-rule" id="b2-rule2"></div>
+
+        <div class="item" id="b2-item3">
+          <div class="item-number">03</div>
+          <div class="item-bar"></div>
+          <div class="item-text">
+            <div class="item-title">No way to scale</div>
+            <div class="item-desc">Pilots stay siloed, never reach production</div>
+          </div>
+        </div>
+        <div class="item-rule" id="b2-rule3"></div>
+      </div>
+    </div>
+
+    <div class="border-frame"></div>
+
+    <style>
+      [data-composition-id="beat-2-problem"] {
+        position: relative;
+        width: 1920px; height: 1080px;
+        overflow: hidden;
+        background: #0A2540;
+        font-family: 'IBM Plex Sans', sans-serif;
+      }
+      .bg-layer {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+      }
+      .grid-texture {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background-image:
+          linear-gradient(rgba(30,58,90,0.12) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(30,58,90,0.12) 1px, transparent 1px);
+        background-size: 80px 80px;
+        opacity: 0.3;
+      }
+      .glow-red {
+        position: absolute;
+        top: 40%; left: 30%;
+        width: 800px; height: 800px;
+        margin-left: -400px; margin-top: -400px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(200,80,60,0.06) 0%, transparent 60%);
+      }
+      .noise-overlay {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+        opacity: 0.5;
+      }
+      .scan-line {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 2px;
+        background: linear-gradient(90deg, transparent, rgba(245,166,35,0.15), transparent);
+        opacity: 0;
+      }
+      .particle {
+        position: absolute;
+        width: 4px; height: 4px;
+        border-radius: 50%;
+        background: rgba(147,171,194,0.4);
+      }
+      .p1 { left: 120px; top: 800px; }
+      .p2 { left: 400px; top: 900px; }
+      .p3 { left: 700px; top: 850px; }
+      .p4 { left: 1000px; top: 920px; }
+      .p5 { left: 1300px; top: 780px; }
+      .p6 { left: 1600px; top: 860px; }
+      .p7 { left: 250px; top: 950px; width: 3px; height: 3px; }
+      .p8 { left: 550px; top: 820px; width: 3px; height: 3px; }
+      .p9 { left: 1150px; top: 900px; width: 5px; height: 5px; background: rgba(245,166,35,0.3); }
+      .p10 { left: 1450px; top: 830px; width: 3px; height: 3px; }
+      .drift-wrapper {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .items-container {
+        display: flex;
+        flex-direction: column;
+        gap: 0;
+        padding: 0 200px;
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .item {
+        display: flex;
+        align-items: flex-start;
+        gap: 20px;
+        padding: 28px 0;
+      }
+      .item-number {
+        font-size: 24px;
+        font-weight: 600;
+        color: #F5A623;
+        min-width: 48px;
+        letter-spacing: 0.05em;
+      }
+      .item-bar {
+        width: 2px;
+        height: 48px;
+        background: #F5A623;
+        flex-shrink: 0;
+        margin-top: 2px;
+      }
+      .item-text {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .item-title {
+        font-size: 36px;
+        font-weight: 500;
+        color: #E8EEF4;
+        line-height: 1.2;
+      }
+      .item-desc {
+        font-size: 20px;
+        font-weight: 300;
+        color: #93ABC2;
+        line-height: 1.4;
+      }
+      .item-rule {
+        width: 0;
+        height: 1px;
+        background: #1E3A5A;
+        margin-left: 68px;
+      }
+      .border-frame {
+        position: absolute;
+        top: 24px; left: 24px;
+        right: 24px; bottom: 24px;
+        border: 1px solid rgba(30,58,90,0.6);
+        pointer-events: none;
+      }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      var tl = gsap.timeline({ paused: true });
+
+      // Particles float upward slowly
+      tl.to(".p1", { y: -300, opacity: 0, duration: 5, ease: "none" }, 0);
+      tl.to(".p2", { y: -250, opacity: 0, duration: 5, ease: "none" }, 0.3);
+      tl.to(".p3", { y: -280, opacity: 0, duration: 5, ease: "none" }, 0.1);
+      tl.to(".p4", { y: -220, opacity: 0, duration: 5, ease: "none" }, 0.5);
+      tl.to(".p5", { y: -260, opacity: 0, duration: 5, ease: "none" }, 0.2);
+      tl.to(".p6", { y: -240, opacity: 0, duration: 5, ease: "none" }, 0.4);
+      tl.to(".p7", { y: -200, opacity: 0, duration: 5, ease: "none" }, 0.6);
+      tl.to(".p8", { y: -270, opacity: 0, duration: 5, ease: "none" }, 0.15);
+      tl.to(".p9", { y: -230, opacity: 0, duration: 5, ease: "none" }, 0.35);
+      tl.to(".p10", { y: -210, opacity: 0, duration: 5, ease: "none" }, 0.45);
+
+      // Grid texture fades in
+      tl.from(".grid-texture", { opacity: 0, duration: 0.6, ease: "power1.out" }, 0);
+
+      // Scan line sweeps down
+      tl.to(".scan-line", { opacity: 1, duration: 0.1 }, 0.3);
+      tl.to(".scan-line", { top: 1080, duration: 2.5, ease: "power1.inOut" }, 0.3);
+      tl.to(".scan-line", { opacity: 0, duration: 0.3 }, 2.5);
+
+      // Red glow pulses subtly
+      tl.fromTo(".glow-red", { scale: 0.8, opacity: 0 }, { scale: 1.2, opacity: 1, duration: 2, ease: "sine.inOut" }, 0.5);
+
+      // Slow drift rightward on content
+      tl.fromTo("#b2-drift", { x: 0 }, { x: 20, duration: 5.33, ease: "none" }, 0);
+
+      // Item 1 slides in from right at 0.15s
+      tl.from("#b2-item1", { x: 80, opacity: 0, duration: 0.5, ease: "power2.out" }, 0.15);
+      tl.fromTo("#b2-rule1", { width: 0 }, { width: "80%", duration: 0.4, ease: "power2.out" }, 0.35);
+
+      // Item 2 slides in at 0.75s
+      tl.from("#b2-item2", { x: 80, opacity: 0, duration: 0.5, ease: "power3.out" }, 0.75);
+      tl.fromTo("#b2-rule2", { width: 0 }, { width: "80%", duration: 0.4, ease: "power3.out" }, 0.95);
+
+      // Item 3 slides in at 1.35s
+      tl.from("#b2-item3", { x: 80, opacity: 0, duration: 0.5, ease: "expo.out" }, 1.35);
+      tl.fromTo("#b2-rule3", { width: 0 }, { width: "80%", duration: 0.4, ease: "expo.out" }, 1.55);
+
+      // Mid-scene: items have subtle float
+      tl.to("#b2-item1", { y: -4, duration: 1.8, ease: "sine.inOut", yoyo: true, repeat: 1 }, 1.5);
+      tl.to("#b2-item2", { y: -3, duration: 2.0, ease: "sine.inOut", yoyo: true, repeat: 1 }, 1.8);
+      tl.to("#b2-item3", { y: -5, duration: 1.6, ease: "sine.inOut", yoyo: true, repeat: 1 }, 2.1);
+
+      window.__timelines["beat-2-problem"] = tl;
+    </script>
+  </div>
+</template>

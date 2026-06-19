@@ -9,6 +9,7 @@
 **/.DS_Store
 **/.thumbnails/
 **/capture/screenshots/
+videos/pitch-deck/capture/assets/fonts/
 **/__pycache__/
 *.pyc
 node_modules/

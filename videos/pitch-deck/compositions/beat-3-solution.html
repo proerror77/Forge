@@ -1,0 +1,278 @@
+<template id="beat-3-solution-template">
+  <div data-composition-id="beat-3-solution" data-width="1920" data-height="1080" data-start="0" data-duration="4.58">
+
+    <div class="bg-layer">
+      <div class="grid-texture"></div>
+      <div class="diagonal-stripe"></div>
+      <div class="glow-gold"></div>
+      <div class="glow-blue"></div>
+      <div class="noise-overlay"></div>
+      <div class="connector-line cl-1"></div>
+      <div class="connector-line cl-2"></div>
+      <div class="connector-line cl-3"></div>
+      <div class="dot-accent da-1"></div>
+      <div class="dot-accent da-2"></div>
+      <div class="dot-accent da-3"></div>
+      <div class="dot-accent da-4"></div>
+    </div>
+
+    <div class="grid-container" id="b3-grid">
+      <svg class="grid-lines" viewBox="0 0 1200 560" xmlns="http://www.w3.org/2000/svg">
+        <path class="grid-path" d="M 0 0 L 1200 0 L 1200 560 L 0 560 Z M 400 0 L 400 560 M 800 0 L 800 560 M 0 280 L 1200 280" stroke="#1E3A5A" stroke-width="1" fill="none" />
+      </svg>
+
+      <div class="cell" id="b3-c1">
+        <div class="cell-num">SYS 01</div>
+        <div class="cell-name">Prompt Governance</div>
+        <div class="cell-desc">Standards & guardrails</div>
+      </div>
+      <div class="cell" id="b3-c2">
+        <div class="cell-num">SYS 02</div>
+        <div class="cell-name">Review Pipeline</div>
+        <div class="cell-desc">AI code quality gates</div>
+      </div>
+      <div class="cell" id="b3-c3">
+        <div class="cell-num">SYS 03</div>
+        <div class="cell-name">Knowledge Capture</div>
+        <div class="cell-desc">Institutional memory</div>
+      </div>
+      <div class="cell" id="b3-c4">
+        <div class="cell-num">SYS 04</div>
+        <div class="cell-name">Metrics & Reporting</div>
+        <div class="cell-desc">Measurable outcomes</div>
+      </div>
+      <div class="cell" id="b3-c5">
+        <div class="cell-num">SYS 05</div>
+        <div class="cell-name">Team Enablement</div>
+        <div class="cell-desc">Skills & workflows</div>
+      </div>
+      <div class="cell" id="b3-c6">
+        <div class="cell-num">SYS 06</div>
+        <div class="cell-name">Scale Automation</div>
+        <div class="cell-desc">Self-sustaining ops</div>
+      </div>
+    </div>
+
+    <div class="wordmark" id="b3-wordmark">OPERATION FORGE</div>
+    <div class="border-frame"></div>
+
+    <style>
+      [data-composition-id="beat-3-solution"] {
+        position: relative;
+        width: 1920px; height: 1080px;
+        overflow: hidden;
+        background: #0A2540;
+        font-family: 'IBM Plex Sans', sans-serif;
+      }
+      .bg-layer {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+      }
+      .grid-texture {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background-image:
+          linear-gradient(rgba(30,58,90,0.12) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(30,58,90,0.12) 1px, transparent 1px);
+        background-size: 80px 80px;
+        opacity: 0.35;
+      }
+      .glow-gold {
+        position: absolute;
+        top: 50%; left: 50%;
+        width: 900px; height: 900px;
+        margin-left: -450px; margin-top: -450px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(245,166,35,0.08) 0%, transparent 60%);
+      }
+      .glow-blue {
+        position: absolute;
+        top: 30%; left: 75%;
+        width: 500px; height: 500px;
+        margin-left: -250px; margin-top: -250px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(110,143,178,0.06) 0%, transparent 70%);
+      }
+      .noise-overlay {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+        opacity: 0.5;
+      }
+      .connector-line {
+        position: absolute;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, rgba(245,166,35,0.25), transparent);
+        opacity: 0;
+      }
+      .cl-1 { top: 150px; left: 100px; width: 350px; }
+      .cl-2 { top: 930px; right: 80px; width: 280px; left: auto; }
+      .cl-3 { top: 540px; left: 50px; width: 200px; }
+      .dot-accent {
+        position: absolute;
+        width: 6px; height: 6px;
+        border-radius: 50%;
+        background: rgba(245,166,35,0.35);
+        opacity: 0;
+      }
+      .da-1 { top: 150px; left: 450px; }
+      .da-2 { top: 930px; right: 360px; left: auto; }
+      .da-3 { top: 200px; right: 200px; left: auto; }
+      .da-4 { top: 880px; left: 300px; }
+      .diagonal-stripe {
+        position: absolute;
+        top: -200px; left: -200px;
+        width: 2400px; height: 2400px;
+        background: repeating-linear-gradient(
+          135deg,
+          rgba(30,58,90,0.04) 0px,
+          rgba(30,58,90,0.04) 1px,
+          transparent 1px,
+          transparent 80px
+        );
+      }
+      .grid-container {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .grid-lines {
+        position: absolute;
+        width: 1200px; height: 560px;
+      }
+      .grid-path {
+        stroke-dasharray: 4720;
+        stroke-dashoffset: 4720;
+      }
+      .cell {
+        position: absolute;
+        width: 380px; height: 260px;
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        padding: 32px;
+        box-sizing: border-box;
+        opacity: 0;
+      }
+      #b3-c1 { left: 360px; top: 260px; }
+      #b3-c2 { left: 760px; top: 260px; }
+      #b3-c3 { left: 1160px; top: 260px; }
+      #b3-c4 { left: 360px; top: 540px; }
+      #b3-c5 { left: 760px; top: 540px; }
+      #b3-c6 { left: 1160px; top: 540px; }
+      .cell-num {
+        font-size: 16px;
+        font-weight: 600;
+        color: #F5A623;
+        letter-spacing: 0.15em;
+        text-transform: uppercase;
+        margin-bottom: 10px;
+      }
+      .cell-name {
+        font-size: 28px;
+        font-weight: 500;
+        color: #E8EEF4;
+        line-height: 1.2;
+        margin-bottom: 6px;
+      }
+      .cell-desc {
+        font-size: 18px;
+        font-weight: 300;
+        color: #93ABC2;
+        line-height: 1.3;
+      }
+      .wordmark {
+        position: absolute;
+        bottom: 40px; left: 48px;
+        font-size: 12px;
+        font-weight: 500;
+        color: #6E8FB2;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+        opacity: 0.6;
+      }
+      .border-frame {
+        position: absolute;
+        top: 24px; left: 24px;
+        right: 24px; bottom: 24px;
+        border: 1px solid rgba(30,58,90,0.6);
+        pointer-events: none;
+      }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      var tl = gsap.timeline({ paused: true });
+
+      // Slight zoom out over full beat
+      tl.fromTo("#b3-grid", { scale: 1.05 }, {
+        scale: 1.0, duration: 4.58, ease: "power1.out"
+      }, 0);
+
+      // Grid borders SVG path draw, 0.8s from top-left
+      tl.to(".grid-path", {
+        strokeDashoffset: 0, duration: 0.8, ease: "power2.inOut"
+      }, 0.15);
+
+      // Cells fade in staggered 0.25s each, starting at 0.8s
+      var cells = ["#b3-c1", "#b3-c2", "#b3-c3", "#b3-c4", "#b3-c5", "#b3-c6"];
+      var cellEases = ["power2.out", "power3.out", "expo.out", "power2.out", "power3.out", "expo.out"];
+      for (var i = 0; i < cells.length; i++) {
+        tl.to(cells[i], {
+          opacity: 1, duration: 0.35, ease: cellEases[i]
+        }, 0.8 + i * 0.25);
+        tl.from(cells[i], {
+          y: 15, duration: 0.35, ease: cellEases[i]
+        }, 0.8 + i * 0.25);
+      }
+
+      // Gold pulse along borders after all cells visible (~2.5s)
+      tl.to(".grid-path", {
+        stroke: "#F5A623", duration: 0.3, ease: "power2.in"
+      }, 2.8);
+      tl.to(".grid-path", {
+        stroke: "#1E3A5A", duration: 0.5, ease: "power2.out"
+      }, 3.1);
+
+      // Mid-scene: cells have subtle float
+      tl.to("#b3-c1", { y: -3, duration: 1.5, ease: "sine.inOut", yoyo: true, repeat: 1 }, 2.0);
+      tl.to("#b3-c3", { y: -4, duration: 1.3, ease: "sine.inOut", yoyo: true, repeat: 1 }, 2.2);
+      tl.to("#b3-c5", { y: -3, duration: 1.4, ease: "sine.inOut", yoyo: true, repeat: 1 }, 2.4);
+
+      // Diagonal stripe slow drift
+      tl.to(".diagonal-stripe", { x: 30, y: 15, duration: 4.58, ease: "none" }, 0);
+
+      // Grid texture fades in
+      tl.from(".grid-texture", { opacity: 0, duration: 0.6, ease: "power1.out" }, 0);
+
+      // Connector lines draw in
+      tl.to(".cl-1", { opacity: 1, duration: 0.1 }, 0.4);
+      tl.from(".cl-1", { width: 0, duration: 0.6, ease: "power2.out" }, 0.4);
+      tl.to(".cl-2", { opacity: 1, duration: 0.1 }, 0.8);
+      tl.from(".cl-2", { width: 0, duration: 0.5, ease: "power2.out" }, 0.8);
+      tl.to(".cl-3", { opacity: 1, duration: 0.1 }, 1.2);
+      tl.from(".cl-3", { width: 0, duration: 0.4, ease: "power2.out" }, 1.2);
+
+      // Dot accents pop in
+      tl.to(".da-1", { opacity: 1, scale: 1.5, duration: 0.3, ease: "back.out(2)" }, 0.6);
+      tl.to(".da-1", { scale: 1, duration: 0.2 }, 0.9);
+      tl.to(".da-2", { opacity: 1, scale: 1.5, duration: 0.3, ease: "back.out(2)" }, 1.0);
+      tl.to(".da-2", { scale: 1, duration: 0.2 }, 1.3);
+      tl.to(".da-3", { opacity: 1, duration: 0.4, ease: "power1.out" }, 1.4);
+      tl.to(".da-4", { opacity: 1, duration: 0.4, ease: "power1.out" }, 1.8);
+
+      // Gold glow breathes
+      tl.fromTo(".glow-gold", { scale: 0.9 }, { scale: 1.1, duration: 3, ease: "sine.inOut" }, 0.5);
+      tl.to(".glow-blue", { x: -20, y: 15, duration: 4, ease: "sine.inOut" }, 0);
+
+      window.__timelines["beat-3-solution"] = tl;
+    </script>
+  </div>
+</template>

@@ -1,0 +1,264 @@
+<template id="beat-1-hook-template">
+  <div data-composition-id="beat-1-hook" data-width="1920" data-height="1080" data-start="0" data-duration="3.04">
+
+    <div class="bg-layer">
+      <div class="grid-texture"></div>
+      <div class="radial-glow"></div>
+      <div class="radial-glow-2"></div>
+      <div class="noise-overlay"></div>
+    </div>
+
+    <div class="floating-lines">
+      <div class="fl fl-1"></div>
+      <div class="fl fl-2"></div>
+      <div class="fl fl-3"></div>
+      <div class="fl fl-4"></div>
+      <div class="fl fl-5"></div>
+      <div class="fl fl-6"></div>
+    </div>
+
+    <div class="corner-accent tl"></div>
+    <div class="corner-accent tr"></div>
+    <div class="corner-accent bl"></div>
+    <div class="corner-accent br"></div>
+
+    <div class="pulse-container">
+      <div class="pulse-ring ring-1"></div>
+      <div class="pulse-ring ring-2"></div>
+      <div class="pulse-ring ring-3"></div>
+      <div class="pulse-ring ring-4"></div>
+      <div class="pulse-ring ring-5"></div>
+    </div>
+
+    <div class="orbit-dots">
+      <div class="orbit-dot od-1"></div>
+      <div class="orbit-dot od-2"></div>
+      <div class="orbit-dot od-3"></div>
+    </div>
+
+    <div class="stat-container">
+      <div class="stat-number" id="b1-stat">11%</div>
+      <div class="stat-subtitle" id="b1-subtitle"></div>
+    </div>
+
+    <div class="wordmark" id="b1-wordmark">OPERATION FORGE</div>
+
+    <div class="border-frame"></div>
+
+    <style>
+      [data-composition-id="beat-1-hook"] {
+        position: relative;
+        width: 1920px;
+        height: 1080px;
+        overflow: hidden;
+        background: #0A2540;
+        font-family: 'IBM Plex Sans', sans-serif;
+      }
+      .bg-layer {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+      }
+      .grid-texture {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background-image:
+          linear-gradient(rgba(30,58,90,0.15) 1px, transparent 1px),
+          linear-gradient(90deg, rgba(30,58,90,0.15) 1px, transparent 1px);
+        background-size: 80px 80px;
+        opacity: 0.4;
+      }
+      .radial-glow {
+        position: absolute;
+        top: 50%; left: 50%;
+        width: 1000px; height: 1000px;
+        margin-left: -500px; margin-top: -500px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(245,166,35,0.12) 0%, rgba(10,37,64,0) 60%);
+      }
+      .radial-glow-2 {
+        position: absolute;
+        top: 20%; left: 70%;
+        width: 600px; height: 600px;
+        margin-left: -300px; margin-top: -300px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(147,171,194,0.06) 0%, transparent 70%);
+      }
+      .noise-overlay {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        background: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E");
+        opacity: 0.5;
+      }
+      .floating-lines {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        pointer-events: none;
+      }
+      .fl {
+        position: absolute;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, rgba(245,166,35,0.2), transparent);
+      }
+      .fl-1 { top: 180px; left: 100px; width: 300px; }
+      .fl-2 { top: 350px; right: 150px; width: 250px; left: auto; }
+      .fl-3 { top: 720px; left: 200px; width: 400px; }
+      .fl-4 { top: 900px; right: 100px; width: 200px; left: auto; }
+      .fl-5 { top: 500px; left: 50px; width: 150px; }
+      .fl-6 { top: 600px; right: 200px; width: 350px; left: auto; }
+      .corner-accent {
+        position: absolute;
+        width: 40px; height: 40px;
+        border-color: rgba(245,166,35,0.3);
+        border-style: solid;
+        border-width: 0;
+      }
+      .corner-accent.tl { top: 60px; left: 60px; border-top-width: 1px; border-left-width: 1px; }
+      .corner-accent.tr { top: 60px; right: 60px; border-top-width: 1px; border-right-width: 1px; }
+      .corner-accent.bl { bottom: 60px; left: 60px; border-bottom-width: 1px; border-left-width: 1px; }
+      .corner-accent.br { bottom: 60px; right: 60px; border-bottom-width: 1px; border-right-width: 1px; }
+      .orbit-dots {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        pointer-events: none;
+      }
+      .orbit-dot {
+        position: absolute;
+        width: 6px; height: 6px;
+        border-radius: 50%;
+        background: rgba(245,166,35,0.4);
+      }
+      .od-1 { top: 300px; left: 400px; }
+      .od-2 { top: 700px; right: 350px; left: auto; }
+      .od-3 { top: 200px; right: 500px; left: auto; }
+      .pulse-container {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        display: flex; align-items: center; justify-content: center;
+        pointer-events: none;
+      }
+      .pulse-ring {
+        position: absolute;
+        width: 100px; height: 100px;
+        border-radius: 50%;
+        border: 1px solid rgba(245,166,35,0.1);
+        opacity: 0;
+      }
+      .stat-container {
+        position: absolute;
+        top: 0; left: 0;
+        width: 1920px; height: 1080px;
+        display: flex; flex-direction: column;
+        align-items: center; justify-content: center;
+        gap: 16px;
+      }
+      .stat-number {
+        font-size: 280px;
+        font-weight: 600;
+        color: #F5A623;
+        line-height: 1;
+        letter-spacing: -0.02em;
+      }
+      .stat-subtitle {
+        font-size: 20px;
+        color: #93ABC2;
+        letter-spacing: 0.08em;
+        min-height: 28px;
+      }
+      .wordmark {
+        position: absolute;
+        bottom: 40px; left: 48px;
+        font-size: 12px;
+        font-weight: 500;
+        color: #6E8FB2;
+        letter-spacing: 0.22em;
+        text-transform: uppercase;
+      }
+      .border-frame {
+        position: absolute;
+        top: 24px; left: 24px;
+        right: 24px; bottom: 24px;
+        border: 1px solid rgba(30,58,90,0.6);
+        pointer-events: none;
+      }
+    </style>
+
+    <script src="https://cdn.jsdelivr.net/npm/gsap@3.14.2/dist/gsap.min.js"></script>
+    <script>
+      window.__timelines = window.__timelines || {};
+      var tl = gsap.timeline({ paused: true });
+
+      // "11%" SLAMS in from scale 1.5, 0.3s power3.out at 0.15s offset
+      tl.from("#b1-stat", {
+        scale: 1.5, opacity: 0, duration: 0.3, ease: "power3.out"
+      }, 0.15);
+
+      // Radial pulse rings expand from center on impact
+      tl.fromTo(".ring-1", { scale: 1, opacity: 0.3 }, {
+        scale: 8, opacity: 0, duration: 0.8, ease: "power2.out"
+      }, 0.2);
+      tl.fromTo(".ring-2", { scale: 1, opacity: 0.25 }, {
+        scale: 10, opacity: 0, duration: 0.8, ease: "power2.out"
+      }, 0.35);
+      tl.fromTo(".ring-3", { scale: 1, opacity: 0.2 }, {
+        scale: 12, opacity: 0, duration: 0.8, ease: "power2.out"
+      }, 0.5);
+
+      // Subtitle types on character-by-character after 1.2s
+      var SUBTITLE_TEXT = "of AI pilots reach production";
+      var subtitleEl = document.getElementById("b1-subtitle");
+      for (var i = 0; i < SUBTITLE_TEXT.length; i++) {
+        (function(idx) {
+          tl.call(function() {
+            subtitleEl.textContent = SUBTITLE_TEXT.substring(0, idx + 1);
+          }, null, 1.2 + idx * 0.04);
+        })(i);
+      }
+
+      // Wordmark fades in
+      tl.from("#b1-wordmark", {
+        opacity: 0, duration: 0.5, ease: "power1.out"
+      }, 0.5);
+      tl.to("#b1-wordmark", { opacity: 0.6, duration: 0.01 }, 1.0);
+
+      // Mid-scene: subtle float on stat
+      tl.to("#b1-stat", {
+        y: -5, duration: 1.2, ease: "sine.inOut", yoyo: true, repeat: 1
+      }, 0.8);
+
+      // Radial glow breathes
+      tl.fromTo(".radial-glow", { scale: 1 }, {
+        scale: 1.15, duration: 1.5, ease: "sine.inOut", yoyo: true, repeat: 0
+      }, 0.3);
+
+      // Grid texture fades in
+      tl.from(".grid-texture", { opacity: 0, duration: 0.8, ease: "power1.out" }, 0);
+
+      // Floating lines slide in
+      tl.from(".fl-1", { width: 0, duration: 0.6, ease: "power2.out" }, 0.3);
+      tl.from(".fl-2", { width: 0, duration: 0.5, ease: "power2.out" }, 0.5);
+      tl.from(".fl-3", { width: 0, duration: 0.7, ease: "power2.out" }, 0.4);
+      tl.from(".fl-4", { width: 0, duration: 0.4, ease: "power2.out" }, 0.6);
+      tl.from(".fl-5", { width: 0, duration: 0.5, ease: "power2.out" }, 0.7);
+      tl.from(".fl-6", { width: 0, duration: 0.6, ease: "power2.out" }, 0.8);
+
+      // Corner accents fade in
+      tl.from(".corner-accent", { opacity: 0, duration: 0.4, ease: "power1.out", stagger: 0.1 }, 0.2);
+
+      // Orbit dots float
+      tl.to(".od-1", { y: -40, x: 20, duration: 3, ease: "sine.inOut" }, 0);
+      tl.to(".od-2", { y: 30, x: -15, duration: 2.5, ease: "sine.inOut" }, 0.2);
+      tl.to(".od-3", { y: -25, x: -30, duration: 2.8, ease: "sine.inOut" }, 0.1);
+
+      // Second glow drifts
+      tl.to(".radial-glow-2", { x: 30, y: -20, duration: 3, ease: "sine.inOut" }, 0);
+
+      window.__timelines["beat-1-hook"] = tl;
+    </script>
+  </div>
+</template>

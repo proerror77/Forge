@@ -1,0 +1,175 @@
+[div] Operation Forge
+[div] 01 / 08
+[div] Enterprise Advisory
+[h1] Operation
+[h1] Forge
+[p] AI-Native 研发导入与交付体系构建
+[p] 帮助软件企业将 AI 深度嵌入工作流，建立可治理、可规模化、可复制的交付操作系统
+[div] Confidential · 2026
+[div] 核心判断
+[div] 你买的不是 AI 培训，
+[div] 而是一套能让团队稳定交付的软件交付系统。
+[div] 进入方式
+[div] 先用 2–4 周看清现状，再决定是否进入长期建设。
+[div] 前 90 天
+[div] 优先落地 1–2 套关键系统，跑通一个真实 pilot，建立 Governance v1。
+[div] 11%
+[div] AI PILOT 进入生产的比例
+[div] 70%
+[div] 成功导入靠人与流程
+[div] 核心交付系统
+[div] The Problem
+[h2] 你的团队
+[h2] 开始用 AI 了。
+[h2] 但——
+[div] 02 / 08
+[div] 没有统一规范
+[div] 工程师各自用各自的工具，没有人知道边界在哪里
+[div] 质量没有保障
+[div] AI 写得快，但 review 跟不上，出了问题不知道谁负责
+[div] Pilot 无法制度化
+[div] 跑通了一个场景，但 Pilot 结束后团队回到原来的方式
+[div] 管理层无从度量
+[div] 想推动 AI 转型，但不知道从哪里开始，也不知道怎么衡量效果
+[div] Our Approach
+[h2] 六个系统，
+[h2] 让 AI 可以
+[h2] 可靠工作
+[p] 不是工具推荐，不是培训课程。是一套让 AI coding 在企业里稳定运转的作业体系。
+[div] 03 / 08
+[div] SYS 01
+[div] Harness
+[div] 约束系统
+[div] 把规则写进代码库，AI 自动遵守
+[div] SYS 02
+[div] Context
+[div] 上下文系统
+[div] 让 AI 读懂你的架构，不再靠猜
+[div] SYS 03
+[div] Review Pipeline
+[div] 审查流水线
+[div] 三路并行 AI review，人工只看战略风险
+[div] SYS 04
+[div] CI/CD Harness
+[div] 交付流水线
+[div] 六阶段强制 pipeline，结果可预测
+[div] SYS 05
+[div] Observability
+[div] 可观测系统
+[div] AI 自动诊断，工程师只需验证修复
+[div] SYS 06
+[div] Feature Flag
+[div] 发布控制
+[div] 每个功能都有即时 kill switch
+[div] The Process
+[h2] 分阶段导入，
+[h2] 每阶段有
+[h2] 明确成果
+[p] 六个系统是完整目标架构。Foundation 的重点是先把 1–2 套关键系统真正落地。
+[div] 核心判断
+[div] 先做 Stage 0 看清风险与机会，再用前 90 天验证这套交付体系值不值得继续扩大。
+[div] 04 / 08
+[div] Stage 0
+[div] Discovery Sprint
+[div] 现况诊断报告 · 架构差距分析 · Stage 1 路线图 · 首个 Pilot 建议
+[div] 2–4 周
+[div] Stage 1
+[div] Foundation
+[div] 优先落地 1–2 套关键系统 · AI Coding SOP v1 · Governance Framework v1 · 首个 Pilot 跑通 · 培训
+[div] 典型前 3 个月
+[div] Stage 2
+[div] Execution
+[div] 2–4 个真实项目带跑 · 可复制作业规范 SOP v2 · 月度 Governance Review · Adoption Scorecard
+[div] 典型再 3 个月
+[div] Stage 3
+[div] Automation
+[div] 月度治理报告 · AI 工具与政策持续更新 · 新团队 Onboarding · 管理层可汇报量化指标体系
+[div] 月 7 起
+[div] Why Us
+[h2] 这不是
+[h2] AI 培训
+[p] 我们的交付物里有「configured in repo」——不只是文档，是真的帮你改了系统。
+[div] 05 / 08
+[th] AI 培训 / 讲师
+[td] 交付方式
+[td] 工具使用指导
+[td] 帮你建作业系统
+[td] 服务周期
+[td] 短期集中交付
+[td] 伴飞到系统跑起来
+[td] 不涉及
+[td] 治理先行，第一天就建
+[td] 不涉及
+[td] 月度指标追踪
+[td] 持续性
+[td] 项目制结束
+[td] 持续迭代，随 AI 演进
+[div] Deliverables
+[h2] 前 90 天，
+[h2] 你们会
+[h2] 拿到什么
+[p] 不是"原则上支持 AI"，而是已经按新流程跑过一次真实交付。
+[div] 06 / 08
+[div] 诊断报告与路线图
+[div] 现况诊断、架构差距分析、Stage 1 路线图、首个 Pilot 建议——管理层可以据此做决策
+[div] Pilot Repo 内可运行的工作流
+[div] 1–2 套关键系统已落地，一条真实的 AI-assisted 交付闭环已跑通
+[div] Governance Framework v1
+[div] 使用边界、权限模型、审查机制、审计留痕——治理不是事后补的，是第一天就建的
+[div] SOP、模板包与培训材料
+[div] AI Coding SOP v1、Prompt/Spec 模板、培训录屏——团队可以独立维护和复制
+[div] 第一批量化数据
+[div] 可复盘的 Pilot 成效报告与能力转移报告，用数据说话
+[div] Investment
+[h2] 透明定价，
+[h2] 按阶段推进，
+[h2] 不是一次性押大注
+[p] Stage 1 最低承诺 3 个月。若 Discovery Sprint 进入 Foundation，Stage 0 fee 可折抵。
+[div] 07 / 08
+[div] 前 90 天
+[div] 先做 Discovery Sprint，再用 Foundation 跑通第一条闭环。
+[div] 阶段 · 交付成果
+[div] STAGE 0
+[div] Discovery Sprint
+[div] 现况诊断报告 · 架构差距分析
+[div] Stage 1 路线图 · 首个 Pilot 建议
+[div] 2–4 周
+[div] $10,000
+[div] fixed · 可折抵 Stage 1
+[div] STAGE 1 · 最低 3 个月
+[div] Foundation
+[div] 优先落地 1–2 套关键系统 · AI Coding SOP v1
+[div] Governance Framework v1 · 首个 Pilot 跑通 · 培训
+[div] 典型前 3 个月
+[div] $15,000
+[div] / 月
+[div] STAGE 2 · 按月续约
+[div] Execution
+[div] 真实项目带跑 · 可复制 SOP v2 · Adoption Scorecard
+[div] 典型再 3 个月
+[div] $12,000
+[div] / 月
+[div] STAGE 3 · 按月续约
+[div] Automation
+[div] 月度治理 · 自动化扩展 · 新团队 Onboarding
+[div] 月 7 起
+[div] $10,000
+[div] / 月
+[div] 这套投入结构的逻辑是：先用 Stage 0 看清楚，再用 Stage 1 验证首个闭环，确认值得后再进入 Stage 2。
+[div] Next Steps
+[h2] 从一次
+[h2] Discovery Sprint
+[p] 2–4 周，先花小成本看清楚现状，再决定要不要做大的。
+[div] 08 / 08
+[div] 签署 MSA + SOW
+[div] 确认范围、费用和时间线
+[div] 启动 Discovery Sprint
+[div] 第 1 周开始现况访谈和系统评估
+[div] 拿到诊断报告和路线图
+[div] 2–4 周后，你们拿到完整的现况诊断和 90 天路线图
+[div] 决定是否进入 Foundation
+[div] 基于诊断结果，你们决定下一步
+[div] Contact
+[div] Sonic Shih
+[div] Proerror@gmail.com
+[div] Independent Advisor
