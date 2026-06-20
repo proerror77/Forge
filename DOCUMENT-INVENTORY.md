@@ -23,6 +23,7 @@
 | 商业文件模板 | `templates/commercial/` | 报价单、请款单、发票与收款追踪。 |
 | 交付管理模板 | `templates/delivery/` | 周报、证据索引、验收单和交付物 README。 |
 | 飞书备份模板 | `templates/feishu/backup-manifest-template.md` | 飞书文件夹、协作文档、备份文件 token 和同步规则。 |
+| 法律模板包 | `templates/legal/` | 中国法和新加坡法版本的客户合同、员工合同、外包服务合同、员工手册、保密/IP/数据附件。 |
 
 ## Client Workspaces
 

@@ -14,6 +14,8 @@
 | `../../contracts/change-order-template.md` | 英文 Change Order 模板 |
 | `../../contracts/change-order-template-zh.md` | 中文 Change Order 模板 |
 | `current-contract-package-template.md` | 当前签约包索引模板 |
+| `../legal/china/` | 中国法客户合同、SOW、劳动合同、外包合同、员工手册 |
+| `../legal/singapore/` | 新加坡法客户合同、SOW、雇佣合同、外包合同、员工手册 |
 
 ## Template Rule
 

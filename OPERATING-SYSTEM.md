@@ -19,6 +19,7 @@
 | 04 请款付款 | 发出请款、付款通知、汇款指示 | `clients/<client>/invoices/` 或 `contracts/generated/` | payment request, invoice, payment instruction |
 | 05 交付执行 | 管理交付物和周报 | `clients/<client>/deliverables/` | delivery index, weekly log, evidence index |
 | 06 归档备份 | 飞书和本地双侧备份 | `clients/<client>/current/`, manifest | `FEISHU_BACKUP_MANIFEST.md`, `CURRENT-PACKAGE.md` |
+| 07 内部 HR | 管理员工和顾问合同 | `templates/legal/`, `hr/` | employment agreement, handbook, contractor agreement |
 
 ## 标准客户目录
 
@@ -80,6 +81,7 @@ clients/<client-slug>/
 | 汇款指示模板 | 已有 |
 | 销售材料 | 已有 capability sheet、proposal deck、FAQ、服务页 |
 | 飞书备份 manifest | 盈舟贸易已有，NOVA 有飞书链接但还可进一步标准化 |
+| 法律模板包 | 已补中国法和新加坡法两套客户侧 + 员工侧模板 |
 
 ## 当前补齐重点
 
@@ -93,6 +95,8 @@ clients/<client-slug>/
 | 交付验收模板 | `templates/delivery/acceptance-note-template.md` |
 | 周报与证据索引模板 | `templates/delivery/weekly-log-template.md`, `templates/delivery/evidence-index-template.md` |
 | 飞书备份 manifest 模板 | `templates/feishu/backup-manifest-template.md` |
+| 中国法合同包 | `templates/legal/china/` |
+| 新加坡法合同包 | `templates/legal/singapore/` |
 
 ## 不轻易删除的文件
 
