@@ -13,6 +13,7 @@
 | `../../contracts/msa-draft-zh.md` | 中文 MSA 草稿 |
 | `../../contracts/change-order-template.md` | 英文 Change Order 模板 |
 | `../../contracts/change-order-template-zh.md` | 中文 Change Order 模板 |
+| `current-contract-package-template.md` | 当前签约包索引模板 |
 
 ## Template Rule
 

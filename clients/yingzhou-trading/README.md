@@ -32,6 +32,8 @@
 | `proposals/rendered/` | 封面、页面截图、视觉检查产物 |
 | `notes/` | 客户背景、会议要点、内部判断 |
 | `contracts/` | 后续合同、SOW、签署版与修订稿 |
+| `invoices/` | 请款、发票、付款追踪 |
+| `deliverables/` | 周报、交付物、验收和证据链 |
 
 ## 工作原则
 

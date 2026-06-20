@@ -19,6 +19,10 @@
 | 标准模板索引 | `templates/contracts/README.md` | 将可复用合同/商业文件抽象成模板入口。 |
 | 汇款指示模板 | `templates/contracts/payment-instruction-template.md` | 不含真实银行资料，只保留字段结构和出件规则。 |
 | Assessment 模板 | `templates/assessment/` | Discovery questionnaire 等售前诊断模板。 |
+| 客户工作区模板 | `templates/client-workspace/` | 新客户目录、客户简报、联系人、需求、current 入口和 checklist。 |
+| 商业文件模板 | `templates/commercial/` | 报价单、请款单、发票与收款追踪。 |
+| 交付管理模板 | `templates/delivery/` | 周报、证据索引、验收单和交付物 README。 |
+| 飞书备份模板 | `templates/feishu/backup-manifest-template.md` | 飞书文件夹、协作文档、备份文件 token 和同步规则。 |
 
 ## Client Workspaces
 
@@ -26,6 +30,14 @@
 |---|---|---|
 | NOVA / 暖哇 | `clients/nova/README.md` | 当前客户主体为 `Nova Technology International Limited / 暖哇科技國際有限公司`。 |
 | 盈舟贸易 | `clients/yingzhou-trading/README.md` | 当前处于电商 AI 业务优化与内容生产自动化顾问报价提案阶段。 |
+
+## Operating System
+
+| 文件 | 说明 |
+|---|---|
+| `README.md` | Forge 工作区入口。 |
+| `OPERATING-SYSTEM.md` | 从客户建档、报价、合同、请款、交付到归档的完整业务文件系统规则。 |
+| `scripts/scaffold_client_workspace.py` | 新客户工作区脚手架。 |
 
 ## NOVA Current Package
 
