@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commitmentMachinery, ontology } from './ontology.mjs';
+import { commitmentMachinery, decisionMachinery, ontology } from './ontology.mjs';
 
 const [engineDirectory, outputDirectory] = process.argv.slice(2);
 if (!engineDirectory || !outputDirectory) {
@@ -15,8 +15,12 @@ const [{ Ontology }, { addProcessLogs }] = await Promise.all([
   fromEngine('packages/ontology/process-definition.js'),
 ]);
 const definition = structuredClone(ontology);
-addProcessLogs(definition, [{ type: 'Commitment', property: 'state' }]);
+addProcessLogs(definition, [
+  { type: 'Commitment', property: 'state' },
+  { type: 'Decision', property: 'status' },
+]);
 definition.objectTypes.find(type => type.apiName === 'CommitmentStateLog').machinery = commitmentMachinery;
+definition.objectTypes.find(type => type.apiName === 'DecisionStatusLog').machinery = decisionMachinery;
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));
 const bundle = {
