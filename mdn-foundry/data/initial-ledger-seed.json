@@ -3034,7 +3034,7 @@
       "disclosureLevel": "company_internal",
       "status": "active",
       "evidenceRef": "/Users/proerror/Documents/eigo8/vendor/mdn-foundry/manifest.json",
-      "dedupeKey": "eigos-primary:Eigos:eigos:release:v0.2.0:2026-11-28-audit-v1"
+      "dedupeKey": "eigos-primary::Eigos::eigos:release:v0.2.0::2026-11-28-audit-v1"
     },
     {
       "id": "ps-toc-2026-11-28",
@@ -3050,7 +3050,7 @@
       "disclosureLevel": "company_internal",
       "status": "active",
       "evidenceRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json",
-      "dedupeKey": "toc-primary:TOCOperations:toc:solution:1.0.0:2026-11-28-audit-v1"
+      "dedupeKey": "toc-primary::TOCOperations::toc:solution:1.0.0::2026-11-28-audit-v1"
     },
     {
       "id": "ps-nova-p1-2026-11-28",
@@ -3066,7 +3066,7 @@
       "disclosureLevel": "company_internal",
       "status": "active",
       "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
-      "dedupeKey": "forge-validation-replay:MDNCompany:del_recvlIDdQQPRak:2026-11-28-audit-v1"
+      "dedupeKey": "forge-validation-replay::MDNCompany::del_recvlIDdQQPRak::2026-11-28-audit-v1"
     }
   ],
   "earlyResearchAndDiscussions": [
