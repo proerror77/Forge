@@ -1,0 +1,324 @@
+{
+  "schemaVersion": "1.0.0",
+  "ontology": {
+    "id": "MDNCompany",
+    "supportedVersions": ["0.1.0", "0.2.0"],
+    "foundryEngineVersion": "0.3.0",
+    "foundrySourceCommit": "5b8a42c"
+  },
+  "enforcementModel": {
+    "principle": "Server-side hard enforcement only; client prompts are advisory and never trusted as security boundaries.",
+    "layers": [
+      {
+        "layer": 1,
+        "name": "oauth_transport_scopes",
+        "sourceRef": "MDN-Man-Do-Nothing-Foundry/apps/gateway/host.ts & packages/core/identity.ts",
+        "mechanism": "Gateway validates Bearer token into Principal { owner, scopes, clientId } and calls requireScope() before route or MCP tool execution. Missing scope returns HTTP 403 / MCP isError=true with structuredContent.status=403."
+      },
+      {
+        "layer": 2,
+        "name": "resource_grants",
+        "sourceRef": "MDN-Man-Do-Nothing-Foundry/packages/runtime/access.ts",
+        "mechanism": "PostgreSQL resource_grants(subject, resource, permission) enforces per-object view_objects, per-property view_property, per-function execute_function, per-action apply_action, and per-source read_source/dispatch_source. Missing grant throws PermissionDenied (403)."
+      },
+      {
+        "layer": 3,
+        "name": "gateway_action_policy",
+        "sourceRef": "mdn-foundry/pa/mcp-permissions-matrix.json (shared-owner policy gate)",
+        "mechanism": "In Foundry v0.3.0, objects.owner and resource_grants.subject both bind to principal.owner. When multiple client roles (pa_curator and operator) share one company ledger owner, a server-side Gateway policy gate enforces clientId-to-profile Action/tool allowlists and denylists before createHostApp() executes, returning 403 on unauthorized Actions such as RecordAcceptance."
+      }
+    ],
+    "v030ArchitectureNote": "For isolated subjects, Foundry v0.3.0 enforces per-Action apply_action grants natively in Access.action(). For a shared company owner (single-ledger multi-PA deployment), pair native OAuth scopes (blocking pa_readonly writes) with Layer 3 gateway_action_policy (blocking pa_curator from RecordAcceptance and commercial/external actions) until multi-principal workspace tenancy or Scenario Review merge gates are adopted."
+  },
+  "externalSideEffectBoundary": {
+    "description": "MDNCompany Ontology Actions never implicitly authorize external communications (email/Feishu/WeChat), contract signing, billing dispatch, or production deployments.",
+    "requiredControls": [
+      "External dispatch requires explicit Foundry dispatch_source grant and ActionConfirmation / webhookApprovalCapability.",
+      "Commercial terms changes, external sending, and production release actions remain outside PA autonomy and follow Forge AGENTS.md explicit user authorization."
+    ]
+  },
+  "profiles": {
+    "pa_readonly": {
+      "displayName": "只读 PA 入口（Dots / Grok / Hermes 只读查询模式）",
+      "description": "仅可读取获准的公司经营对象、承诺、交付版本、验收结论、证据与流程日志；调用任何写 Action、创建 Scenario 或修改服务均在服务端被 403 拒绝。",
+      "clients": [
+        { "clientId": "pa-dots-readonly", "entrypoint": "Dots", "transport": "mcp+http" },
+        { "clientId": "pa-grok-readonly", "entrypoint": "Grok", "transport": "mcp+http" },
+        { "clientId": "pa-hermes-readonly", "entrypoint": "Hermes", "transport": "mcp+http" }
+      ],
+      "oauthScopes": ["ontology:read"],
+      "forbiddenScopes": ["ontology:write", "tasks:write"],
+      "resourceGrants": {
+        "definition": [
+          { "resource": "MDNCompany", "permission": "view_definition" }
+        ],
+        "objects": {
+          "permission": "view_objects",
+          "v0_1_0": [
+            "MDNCompany/object/Project",
+            "MDNCompany/object/Commitment",
+            "MDNCompany/object/AcceptanceCriterion",
+            "MDNCompany/object/DeliverableVersion",
+            "MDNCompany/object/Evidence",
+            "MDNCompany/object/AcceptanceReview",
+            "MDNCompany/object/CommitmentStateLog"
+          ],
+          "v0_2_0_planned": [
+            "MDNCompany/object/Organization",
+            "MDNCompany/object/Person",
+            "MDNCompany/object/Opportunity",
+            "MDNCompany/object/WorkItem",
+            "MDNCompany/object/PendingDecision",
+            "MDNCompany/object/Asset",
+            "MDNCompany/object/ProjectSummary"
+          ],
+          "rowAndPropertyControls": "Apply object_policies on ProjectSummary.disclosureLevel (e.g., exclude executive_only if needed) and property_security on sensitive commercial/contact fields."
+        },
+        "functions": {
+          "permission": "execute_function",
+          "policy": "read_only_functions_only",
+          "v0_1_0": [
+            "MDNCompany/function/CanSubmitDeliverable",
+            "MDNCompany/function/CanRecordAcceptance"
+          ],
+          "v0_2_0_planned": [
+            "MDNCompany/function/GetCompanyOperatingSummary",
+            "MDNCompany/function/GetProjectDeliverySummary"
+          ]
+        },
+        "actions": []
+      },
+      "allowedHttpEndpoints": [
+        "GET /health",
+        "GET /identity",
+        "GET /ontology",
+        "POST /ontology/query",
+        "POST /ontology/functions",
+        "POST /ontology/services/read_object",
+        "POST /ontology/services/follow_links",
+        "POST /ontology/services/evaluate_set",
+        "POST /ontology/services/aggregate_set",
+        "POST /ontology/services/list_action_log",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_processes",
+        "POST /ontology/services/machinery_next_actions",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/explore_graph",
+        "POST /ontology/services/workbench_access",
+        "POST /mcp"
+      ],
+      "deniedHttpEndpoints": [
+        "POST /ontology/actions",
+        "POST /ontology/scenarios",
+        "POST /ontology/scenarios/:id/discard",
+        "POST /ontology/function-artifacts",
+        "POST /ontology/media",
+        "POST /ontology/services/apply_action_batch",
+        "POST /ontology/services/undo_action",
+        "POST /tasks",
+        "POST /a2a"
+      ],
+      "allowedMcpTools": [
+        "describe_ontology",
+        "query_ontology",
+        "execute_ontology",
+        "evaluate_ontology",
+        "stream_ontology_function",
+        "ontology_read_object",
+        "ontology_follow_links",
+        "ontology_evaluate_set",
+        "ontology_aggregate_set",
+        "ontology_list_action_log",
+        "ontology_process_status",
+        "ontology_machinery_processes",
+        "ontology_machinery_next_actions",
+        "ontology_machinery_analysis",
+        "ontology_explore_graph",
+        "ontology_workbench_access"
+      ],
+      "deniedMcpTools": [
+        "apply_ontology_action",
+        "complete_with_action",
+        "execute_ontology_action",
+        "create_scenario",
+        "discard_scenario",
+        "submit_task",
+        "respond_to_task",
+        "ontology_validate_action",
+        "ontology_apply_action_batch",
+        "ontology_undo_action",
+        "ontology_save_set",
+        "ontology_delete_set",
+        "ontology_create_branch",
+        "ontology_update_branch",
+        "ontology_prepare_branch",
+        "ontology_review_branch",
+        "ontology_merge_branch",
+        "ontology_save_workflow",
+        "ontology_publish_workflow",
+        "ontology_save_rule"
+      ],
+      "allowedActions": [],
+      "deniedActions": ["*"],
+      "expectedDenyStatus": 403
+    },
+    "pa_curator": {
+      "displayName": "受控整理 PA（内部整理 / 交付助手模式）",
+      "description": "可读取获准经营数据，并执行受白名单约束的内部整理写入（创建/更新内部 WorkItem、附加内部 Evidence、报告阻塞或登记待决事项、提交内部交付版本草案）；服务端硬性禁止调用 RecordAcceptance、合同/范围变更、商业条件变更及对外动作。",
+      "clients": [
+        { "clientId": "pa-curator-internal", "entrypoint": "Internal Delivery Assistant", "transport": "mcp+http" },
+        { "clientId": "pa-dots-curator", "entrypoint": "Dots (Curator Mode)", "transport": "mcp+http" },
+        { "clientId": "pa-grok-curator", "entrypoint": "Grok (Curator Mode)", "transport": "mcp+http" },
+        { "clientId": "pa-hermes-curator", "entrypoint": "Hermes (Curator Mode)", "transport": "mcp+http" }
+      ],
+      "oauthScopes": ["ontology:read", "ontology:write"],
+      "forbiddenScopes": ["tasks:write"],
+      "resourceGrants": {
+        "definition": [
+          { "resource": "MDNCompany", "permission": "view_definition" }
+        ],
+        "objects": {
+          "permission": "view_objects",
+          "policy": "all_authorized_company_objects"
+        },
+        "functions": {
+          "permission": "execute_function",
+          "policy": "read_only_functions_and_allowlisted_action_handlers_only",
+          "exclude": ["MDNCompany/function/RecordAcceptance"]
+        },
+        "actions": {
+          "permission": "apply_action",
+          "policy": "explicit_allowlist_only",
+          "v0_1_0_compat": [
+            "MDNCompany/action/SubmitDeliverable"
+          ],
+          "v0_2_0_planned": [
+            "MDNCompany/action/CreateWorkItem",
+            "MDNCompany/action/UpdateWorkItem",
+            "MDNCompany/action/AttachEvidence",
+            "MDNCompany/action/ReportBlocker",
+            "MDNCompany/action/RaisePendingDecision",
+            "MDNCompany/action/RecordPendingDecision",
+            "MDNCompany/action/PublishProjectSummary",
+            "MDNCompany/action/SubmitDeliverable"
+          ],
+          "explicitlyExcluded": [
+            "MDNCompany/action/RecordAcceptance",
+            "MDNCompany/action/RegisterProject",
+            "MDNCompany/action/RecordCommitment"
+          ]
+        }
+      },
+      "allowedActions": {
+        "v0_1_0": ["SubmitDeliverable"],
+        "v0_2_0_planned": [
+          "CreateWorkItem",
+          "UpdateWorkItem",
+          "AttachEvidence",
+          "ReportBlocker",
+          "RaisePendingDecision",
+          "RecordPendingDecision",
+          "PublishProjectSummary",
+          "SubmitDeliverable"
+        ]
+      },
+      "deniedActions": [
+        "RecordAcceptance",
+        "RegisterProject",
+        "RecordCommitment",
+        "ApproveCommercialChange",
+        "RecordCommercialMilestone",
+        "SendExternalMessage",
+        "PublishProductionRelease"
+      ],
+      "actionPolicyMode": "default_deny_outside_allowlist",
+      "allowedMcpTools": [
+        "describe_ontology",
+        "query_ontology",
+        "execute_ontology",
+        "evaluate_ontology",
+        "apply_ontology_action",
+        "create_scenario",
+        "list_scenarios",
+        "inspect_scenario",
+        "discard_scenario",
+        "ontology_read_object",
+        "ontology_follow_links",
+        "ontology_evaluate_set",
+        "ontology_aggregate_set",
+        "ontology_list_action_log",
+        "ontology_process_status",
+        "ontology_machinery_processes",
+        "ontology_machinery_next_actions",
+        "ontology_validate_action"
+      ],
+      "deniedMcpTools": [
+        "complete_with_action",
+        "execute_ontology_action",
+        "submit_task",
+        "respond_to_task",
+        "ontology_apply_action_batch",
+        "ontology_undo_action",
+        "ontology_create_branch",
+        "ontology_update_branch",
+        "ontology_prepare_branch",
+        "ontology_review_branch",
+        "ontology_merge_branch",
+        "ontology_save_workflow",
+        "ontology_publish_workflow",
+        "ontology_withdraw_workflow",
+        "ontology_run_workflow",
+        "ontology_save_rule",
+        "ontology_edit_policy"
+      ],
+      "deniedHttpEndpoints": [
+        "POST /ontology/function-artifacts",
+        "POST /ontology/services/apply_action_batch",
+        "POST /ontology/services/undo_action",
+        "POST /ontology/services/create_branch",
+        "POST /ontology/services/merge_branch",
+        "POST /tasks",
+        "POST /a2a"
+      ],
+      "expectedDenyStatus": 403,
+      "auditRequirement": "Every accepted write records executor_kind='client' and executor_id=principal.clientId in actions and edit_history."
+    },
+    "operator": {
+      "displayName": "经营操作者（Sonic / Operator）",
+      "description": "公司经营台账主操作者，拥有完整的经营读写权限、RecordAcceptance 独占权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / Machinery Log）。定义发布（manage_definition）建议与日常经营身份分离。",
+      "clients": [
+        { "clientId": "sonic-operator", "entrypoint": "Operator CLI / Workbench", "transport": "mcp+http+sdk" },
+        { "clientId": "operator-workbench", "entrypoint": "Foundry Workbench", "transport": "http" }
+      ],
+      "oauthScopes": ["ontology:read", "ontology:write", "tasks:read", "tasks:write"],
+      "resourceGrants": {
+        "preset": "businessGrants(model)",
+        "includes": [
+          "view_definition on MDNCompany",
+          "view_objects on all MDNCompany objectTypes",
+          "execute_function on all MDNCompany functionTypes",
+          "apply_action on all MDNCompany actionTypes (including exclusive MDNCompany/action/RecordAcceptance)"
+        ],
+        "schemaAdministrationNote": "edit_definition and manage_definition should remain on the dedicated deployment/publisher subject rather than daily interactive PA tokens."
+      },
+      "exclusiveActions": [
+        "RecordAcceptance",
+        "RegisterProject",
+        "RecordCommitment"
+      ],
+      "allowedActions": ["*"],
+      "auditReadbackEndpoints": [
+        "POST /ontology/services/list_action_log",
+        "POST /ontology/services/edit_history",
+        "POST /ontology/services/execution_trace",
+        "POST /ontology/query (type: CommitmentStateLog)"
+      ],
+      "auditReadbackMcpTools": [
+        "ontology_list_action_log",
+        "ontology_edit_history",
+        "ontology_execution_trace",
+        "query_ontology"
+      ]
+    }
+  }
+}
