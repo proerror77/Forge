@@ -92,9 +92,9 @@ stateDiagram-v2
 | （合同原件补充，非 CRM） | — | `legalName` | 可选；签署合同后以签约主体为准（如 `Nova Technology International Limited`） |
 | `of:alias` | `别名` | `aliases` | 多值以数组或分号归一保存，用于搜索与人工核对 |
 | `of:hasCustomerStatus` | `客户状态` | `customerStatus`（来源快照）+ 推导默认 `orgRole` | 见下表枚举映射；若 `sourceChannel` 标明招聘线，则 `orgRole = 'prospect'` 或标注 `notes` 不混为顾问客户 |
-| `of:customerType` | `客户类型` | `notes` / 分类标签 | 保留原始分类语义 |
-| `of:industry` | `行业` | `industry` | 按 `VT_Industry` 文本归一 |
-| `of:sourceChannel` | `来源渠道` | `sourceChannel` | 用于区分招聘线公司与商务客户（`of:Account` 注释明确招聘线公司也存于此表） |
+| `of:customerType` | `客户类型` | `notes`（结构化摘要） | 保留原始分类语义 |
+| `of:industry` | `行业` | `notes`（结构化摘要，按 `VT_Industry` 归一） | `0.2.0` `Organization` 保持精简核心属性，行业标签落 `notes` 并在 CRM 保留原列 |
+| `of:sourceChannel` | `来源渠道` | `notes`（结构化摘要） | 用于区分招聘线公司与商务客户（`of:Account` 注释明确招聘线公司也存于此表） |
 | `of:lastContactDate` | `最近沟通日期` | `occurredAt`（最近接触参考） | ISO 8601 日期转时间；缺失保留空 |
 | `of:notes` | `备注` | `notes`（脱敏摘要） | **过滤**私人手机号、银行账号或未脱敏聊天原文 |
 | — | — | `sourceSystem` / `sourceVersion` / `confirmationState` | `operation_forge_crm` / 快照版本 / `provisional`（签约核对后升 `confirmed`） |
@@ -154,12 +154,13 @@ CRM 中 `Account` 与 `Partner` 均为 `of:Organization` 子类且在 OWL 中互
 | `of:hasStage` | `销售阶段` | `stage`（见下表枚举映射）+ 可选备注保留原始阶段 | **重要**：CRM 有 7 个阶段，而 `MDNCompany 0.2.0` 枚举为 7 个（增加 `research`，合并 `SS_Lead`/`SS_Contacted` 为 `lead`） |
 | `of:opportunityType` | `机会类型` | `opportunityType` | `OT_Sales→sales`、`OT_Recruiting→recruiting`、`OT_Financing→financing`、`OT_Channel→channel`（早期研究由 MDNCompany 标 `research`） |
 | `of:amountUSD` + `of:currency` | `金额 USD` + `币种` | `amountUsd` + `currency` | 对齐 FIBO `MonetaryAmount`：非销售型（渠道合作）允许为空；若 `amountUsd` 有值而 `currency` 缺省，按 `of-crm-spt.ttl` 规则默认 `USD` 并标注来源口径 |
-| `of:pricingStatus` | `定价状态` | `pricingStatus` | `PS_Priced→priced`、`PS_Unpriced→unpriced`、`PS_NA→na` |
-| `of:winRate` + `of:winRateBasis` | `赢率 %` + `赢率口径` | `winRate`（0–100）+ `notes` 保留口径 | 区分“阶段基准”与“手工评估”，不把预测赢率当承诺收入 |
-| `of:riskLevel` | `风险等级` | `riskLevel` | 保留 `低/中/高/未评` 或英文归一 `low/medium/high/unrated` |
+| `of:pricingStatus` | `定价状态` | `pricingStatus`（可选，枚举 `unpriced \| indicative \| quoted \| contracted`） | `PS_Priced → quoted`（已签约时 `contracted`）、`PS_Unpriced → unpriced`、`PS_NA → 省略/空`（非报价类商机不强填） |
+| `of:winRate` + `of:winRateBasis` | `赢率 %` + `赢率口径` | `winRate`（0–100）；口径留存 CRM 或关联证据 | 区分“阶段基准”与“手工评估”，不把预测赢率当承诺收入 |
+| `of:riskLevel` | `风险等级` | 留存 CRM 或关联风险 `Evidence` / `Decision` | `0.2.0` `Opportunity` 不单设字段，高风险项可提升为 `Decision` 或 `Dependency` |
 | `of:nextAction` + `of:nextActionDue` | `下一步动作` + `下一步截止日期` | `nextAction` + `nextActionDue` | **人拥有字段**（见 `pack.json ownership`）：Stage 1 只读同步自 CRM，PA 只能提案不得直写 |
-| `of:closedOn` + `of:closedReason` | 关闭日期 / `关闭原因` | `closedOn` + `closedReason` | 闭环审计留痕 |
-| `of:spicedSituation` ~ `of:spicedDecision` | SPICED 资格要素 | `notes` / `Evidence` 摘要（不膨胀核心 Schema） | 保持公司经营对象精简，SPICED 细节留在 CRM 或按需以引用查看 |
+| `of:closedOn` + `of:closedReason` | 关闭日期 / `关闭原因` | 留存 CRM 与闭环 `Evidence`（并可记入 `occurredAt`） | 闭环审计留痕 |
+| `of:spicedSituation` ~ `of:spicedDecision` | SPICED 资格要素 | 留存 CRM 或按需引用为 `Evidence`（不膨胀核心 Schema） | 保持公司经营对象精简，SPICED 细节留在 CRM 或按需以引用查看 |
+| （Account 首要联系人 / 商机对接人） | 首要联系人 | Link `OpportunityPrimaryContact`（`Opportunity.primaryContact → Person.opportunities`，可选） | 有明确商机主联系人时绑定 |
 | — | — | `primaryOwner` | CRM 单人默认映射为当前经营操作者；多成员扩展后按真实归属填写 |
 
 **`of:SalesStage` → `MDNCompany.Opportunity.stage` 精确枚举映射**：
@@ -200,12 +201,12 @@ CRM 中 `Account` 与 `Partner` 均为 `of:Organization` 子类且在 OWL 中互
 | URI 本地名 / `feishuRecordId` | `record_id` | `id`（`proj.crm.del_<recordId>`）+ `sourceId` | 稳定主键 |
 | `of:name` | `交付名称` | `name` | 必填显示名 |
 | — | — | `kind` | 默认 `client_delivery` |
-| `of:deliveryOfAccount` | `客户` | Link `ProjectOrganization` + `commissioner`（核对合同后取 `legalName`） | 客户主体以签署协议为准 |
-| `of:deliveryOfOpportunity` | `机会` | Link `ProjectOpportunity` | 追溯赢单商机 |
+| `of:deliveryOfAccount` | `客户` | Link `ProjectOrganization`（`Project.clientOrganization → Organization.projects`）+ `commissioner`（核对合同后取 `legalName`） | 客户主体以签署协议为准 |
+| `of:deliveryOfOpportunity` | `机会` | Link `ProjectOpportunity`（`Project.originOpportunity → Opportunity.projects`） | 追溯赢单商机 |
 | `of:hasProjectStatus` | `项目状态` | `deliveryStage`（见下表枚举映射） | **铁律**：仅映射 `deliveryStage`；**绝不**自动写入 `acceptanceStage`、`deploymentStage` 或 `billingStage` |
 | `of:actualStartDate` / `of:actualEndDate` | `实际开始日` / `实际结束日` | 保留于项目时间参考 / 核对记录 | 实际结束日不等于客户验收日或收款结清日 |
-| — | — | `businessOwner` / `primaryOwner` / `executor` / `objective` | 初始可由核对清单填充；未经 SOW 确认的 `objective` 标为 `provisional` |
-| — | — | `commercialStage` / `acceptanceStage` / `deploymentStage` / `billingStage` | **不从 CRM 猜测**：初始置 `discussion` 或 `not_started` / `not_applicable`，须分别由合同原件、验收记录、部署回执、收款凭证独立更新 |
+| — | — | `businessOwner` / `primaryOwner` / `executor` / `objective` / `dataScope` / `ipReusePolicy` | 初始可由核对清单填充；`dataScope` 枚举 `company_internal \| project_restricted \| client_confidential \| public_safe`，`ipReusePolicy` 枚举 `company_reusable \| client_exclusive \| joint_licensed \| open_source \| undetermined` |
+| — | — | `commercialStage` / `acceptanceStage` / `deploymentStage` / `billingStage` | **不从 CRM 猜测**；严格遵循 `0.2.0` 枚举：`commercialStage` (`uncontracted \| discussion \| scoping \| contracted \| amendment \| closed`)、`deliveryStage` (`not_started \| in_progress \| waiting_client \| blocked \| handover \| delivered \| paused \| cancelled`)、`deploymentStage` (`not_applicable \| staging \| pilot \| production \| retired`)、`acceptanceStage` (`not_started \| pending_review \| partial \| accepted \| needs_changes`)、`billingStage` (`not_applicable \| unbilled \| invoiced \| partial_paid \| paid \| disputed`) |
 
 **`of:ProjectStatus` → `MDNCompany.Project.deliveryStage` 枚举映射**：
 
@@ -248,7 +249,7 @@ CRM 中 `Account` 与 `Partner` 均为 `of:Organization` 子类且在 OWL 中互
 | `已发送待确认` | `in_review` | `waiting_client` / `delivered` | `pending_review` | `SubmitDeliverable`（绑定 `version` + `internal_verification`）+ 另存 `delivery_dispatch` 证据 |
 | `需补充` | `needs_changes` | `in_progress` | `needs_changes` | `RecordAcceptance(result='needs_changes')`（保留旧版本，下一次须提交新 `version`） |
 | `已验收` | `fulfilled` | `delivered` | `accepted`（或 `partial` 若仅单项） | `RecordAcceptance(result='accepted')`（须绑定独立 `acceptance_decision` 与 `authorityBasis`） |
-| `不适用` | 不建 `Commitment` 或单独标注范围依据 | 按 SOW 记录 | `not_applicable` | 留证说明不适用及范围依据 |
+| `不适用` | 不建 `Commitment` 或单独标注范围依据 | 按 SOW 记录 | 省略（不填 `acceptanceStage`） | 留证说明不适用及范围依据 |
 
 ### 3.3 端到端实证映射示例（NOVA 一期 SOW #001A，依据 2026-11-28 回放报告）
 
@@ -272,15 +273,16 @@ CRM 中 `Account` 与 `Partner` 均为 `of:Organization` 子类且在 OWL 中互
 
 | 字段 | 类型 / 枚举 | 必填 | 说明与校验规则 |
 | --- | --- | --- | --- |
-| `id` | `string`（稳定键） | 是 | 推荐由四元组确定性生成（或服务端按四元组唯一索引校验） |
+| `id` | `string`（稳定键） | 是 | 推荐由四元组确定性生成（或服务端按 `dedupeKey` 唯一校验） |
 | `name` | `string`（1–2000） | 是 | 经营可读的简短摘要标题 |
-| `project` | `Link: SummaryProject → Project` | 是 | 必须指向 `MDNCompany` 中已存在的 `Project`（如 `EIGOS` 自有产品项目或 `TOC` 独立项目） |
+| `project` | `Link: ProjectSummaryProject → Project`（`ProjectSummary.project → Project.summaries`） | 是 | 必须指向 `MDNCompany` 中已存在的 `Project`（如 `EIGOS` 自有产品项目或 `TOC` 独立项目） |
 | `sourceInstallation` | `string`（1–200） | 是 | 来源安装唯一标识，如 `eigos-prod`、`toc-foundry-pilot`、`client-nova-foundry` |
 | `sourceOntology` | `string`（1–200） | 是 | 来源本体名及发布版本，如 `EigosCore@0.4.0`、`TocSolution@0.2.1` |
 | `sourceObjectId` | `string`（1–200） | 是 | 来源本体中的稳定对象 ID（如 `Goal:q4-travel-loop`、`Event:golf-2026`、`Release:2026.11.28`） |
 | `summaryVersion` | `string`（`^[A-Za-z0-9][A-Za-z0-9._-]*$`） | 是 | 来源方发布的单调版本号或内容摘要版本（如 `v1`、`2026-11-28.1`） |
-| `summaryKind` | `milestone` \| `blocker` \| `risk` \| `release` \| `status_snapshot` | 推荐（可选默认 `status_snapshot`） | 摘要类别，支撑经营首页按阻塞/风险/里程碑聚合 |
-| `summaryText` | `string`（1–2000） | 推荐（可选） | 经脱敏的经营摘要正文，**禁止包含客户原始业务数据、凭据、token、私人对话或未授权 PII** |
+| `dedupeKey` | `string`（1–2000） | 是（由 `PublishProjectSummary` 持久化写入） | 基于四元组 `(sourceInstallation, sourceOntology, sourceObjectId, summaryVersion)` 生成的持久化去重键，用于防重、同键内容冲突校验（409）与历史回查 |
+| `summaryKind` | `milestone` \| `blocker` \| `risk` \| `release` \| `status_snapshot` | 可选（推荐默认 `status_snapshot`） | 摘要类别，支撑经营首页按阻塞/风险/里程碑聚合 |
+| `summaryText` | `string`（1–8000） | 可选（推荐） | 经脱敏的经营摘要正文，**禁止包含客户原始业务数据、凭据、token、私人对话或未授权 PII** |
 | `occurredAt` | ISO 8601 `date-time` | 是 | 项目内该事实实际发生时间 |
 | `recordedAt` | ISO 8601 `date-time` | 是（服务端自动写入） | 进入 `MDNCompany` 的记录时间 |
 | `expiresAt` | ISO 8601 `date-time` | 可选 | 摘要有效期截止时间；动态快照（`status_snapshot`/`blocker`）推荐设置 TTL（默认 14 天），不可变回执（`release`/`milestone`）可不设过期 |
@@ -306,21 +308,21 @@ CRM 中 `Account` 与 `Partner` 均为 `of:Organization` 子类且在 OWL 中互
    - **版本篡改冲突**：同一四元组但内容不一致时，服务端返回 **HTTP 409 Conflict**（要求发布方递增 `summaryVersion`，严禁原地篡改已发布版本）；
    - **自动替代链**：当同一 `(sourceInstallation, sourceOntology, sourceObjectId)` 发布更新的 `summaryVersion` 时，新版本以 `status = 'active'` 入库并通过 `supersedesId` 指向前序 `active` 版本，前序版本同步标记为 `status = 'stale'`（保留历史可追溯）。
 
-2. **过期语义（`stale`）**：
-   - 以下两种情况 `ProjectSummary` 进入或被视为 `stale`：
-     1. 已被同来源对象的更新版本替代（存在指向它的 `supersedesId`）；
-     2. 当前时间已超过 `expiresAt`（巡检任务调用状态更新或查询层实时判定为过期）。
+2. **过期语义（`stale` · `MarkProjectSummaryStale`）**：
+   - 以下两种情况 `ProjectSummary` 进入 `stale`：
+     1. 同 `(sourceInstallation, sourceOntology, sourceObjectId)` 通过 `PublishProjectSummary` 发布新 `summaryVersion` 并声明 `supersedesId`，自动将前序 `active` 版本置为 `stale`；
+     2. 超过 `expiresAt` 或经巡检确认已过期时，显式调用 `MarkProjectSummaryStale`（校验 `CanMarkProjectSummaryStale`：仅 `active` 状态可标旧）将 `status` 转为 `stale`。
    - **可读性与消费规则**：`stale` 摘要**保留可读**，但在公司经营首页默认标注“已过期/非最新”，提醒经营操作者向项目方核实最新进展；**绝不**将 `stale` 摘要当作当前有效阻塞或最新进展汇报给 PA。
 
-3. **撤销语义（`revoked`）**：
-   - 当项目方发现事实勘误、撤回披露授权或来源对象作废时，通过 `RevokeProjectSummary`（携带 `summary` 引用、`expectedRevision`、`revocationReason`）将 `status` 转为 `revoked`；
+3. **撤销语义（`revoked` · `RevokeProjectSummary`）**：
+   - 当项目方发现事实勘误、撤回披露授权或来源对象作废时，通过 `RevokeProjectSummary`（校验 `CanRevokeProjectSummary`，携带 `summary` 引用、`expectedRevision`、`revocationReason`）将 `status` 转为 `revoked`；
    - **不可物理删除**：已撤销记录永久保留在 PG 审计历史中，且 `status = 'revoked'` 为终态（不可再复活为 `active`；如需更正须发布新 `summaryVersion`）；
    - **查询隔离**：经营总览与通用只读 PA 默认过滤 `status === 'revoked'` 的记录，仅在显式审计回看模式展示撤销原因与时间。
 
 ```mermaid
 stateDiagram-v2
-    [*] --> active : PublishProjectSummary（四元组唯一校验通过）
-    active --> stale : 同对象发布新 summaryVersion（supersedesId）或超过 expiresAt
+    [*] --> active : PublishProjectSummary（dedupeKey 四元组唯一校验通过）
+    active --> stale : PublishProjectSummary(supersedesId) 或 MarkProjectSummaryStale（超时/巡检）
     active --> revoked : RevokeProjectSummary（必填 revocationReason）
     stale --> revoked : RevokeProjectSummary（事后撤回授权/勘误作废）
     revoked --> [*] : 终态（保留审计，禁止物理删除或复活）
@@ -335,5 +337,5 @@ stateDiagram-v2
    - 检查无任何 `of:PS_Delivered` 直接写入 `AcceptanceReview`；
    - 检查无任何 `DeliverableVersion.verification` 被复用为 `AcceptanceReview.decisionEvidence`；
    - 检查无任何私人 `wechatId` / 私人手机号 / 未归户信号正文进入 `MDNCompany`；
-   - 检查所有 `ProjectSummary` 均具备 `sourceInstallation`、`sourceOntology`、`sourceObjectId`、`summaryVersion`、`occurredAt`、`disclosureLevel`、`status`、`evidenceRef`。
-3. **跨模块对齐核查点**：本规范的对象名、核心字段、Provenance 字段与 `ProjectSummary` 契约与 `MDNCompany 0.2.0`（`ontology.mjs`）、首版台账种子（`data/initial-ledger-seed.json`）及 PA 权限矩阵（`pa/mcp-permissions-matrix.json`）保持一致；若 `0.2.0` 实施过程中对具体属性名有微调，以最终通过 `verifier` 验收的契约版本同步修订。
+   - 检查所有 `ProjectSummary` 均具备 `sourceInstallation`、`sourceOntology`、`sourceObjectId`、`summaryVersion`、`dedupeKey`、`occurredAt`、`disclosureLevel`、`status`、`evidenceRef`，并经 `ProjectSummaryProject` 关联至公司侧 `Project`。
+3. **跨模块对齐核查点**：本规范的对象名、核心字段、枚举、Link 名、Action 名（含 `PublishProjectSummary` / `MarkProjectSummaryStale` / `RevokeProjectSummary`）、Provenance 6 字段与 `ProjectSummary` 契约均已对齐 `MDNCompany 0.2.0`（`ontology.mjs`），并与首版台账种子（`data/initial-ledger-seed.json`）及 PA 权限矩阵（`pa/mcp-permissions-matrix.json`）保持一致。
