@@ -1296,7 +1296,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1315,7 +1315,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "货代报价/比价自动化：我方先出「询价→试算→自动报价→自动调度」最小 Demo 范围说明并演示；同时向 Franziska 索取内部痛点清单、11-26 与 CMO 的沟通结果，并明确接口开放或指定业务规则校验人（她尚未点头）"
     },
     {
       "id": "opp-opp_recvk7RPbPi1R4",
@@ -1331,7 +1333,7 @@
       "executor": "ManDoNothing",
       "amountUsd": 45000.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": "contracted",
       "winRate": 0.6,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1350,7 +1352,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "confirmed"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无（项目已闭环收档）。"
     },
     {
       "id": "opp-opp_recvk8HftpDBnC",
@@ -1366,7 +1370,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1385,7 +1389,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_recvk8Hh9IQBOr",
@@ -1401,7 +1407,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1420,7 +1426,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "后续如有沟通，确认其 AI 应用优化范围和是否适合 Operation Forge。"
     },
     {
       "id": "opp-opp_recvk8HiGGP9lc",
@@ -1436,7 +1444,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1455,7 +1463,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_recvk8Hkg9HyCa",
@@ -1471,7 +1481,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1490,7 +1500,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "如有后续联系，确认是否可从招聘关系转为顾问服务讨论。"
     },
     {
       "id": "opp-opp_recvk8HlVMbkWC",
@@ -1506,7 +1518,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.3,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1529,7 +1541,9 @@
       "forgeWorkspaceRef": "Forge/clients/yingzhou-trading/README.md",
       "hygieneFlags": [
         "Forge DOCUMENT-INVENTORY.md 与 clients/yingzhou-trading/README.md 仍标报价阶段，滞后于 CRM 2026-08-04 Lost 关闭事实"
-      ]
+      ],
+      "sourcePricingStatus": "待确认",
+      "nextAction": "Rose/Sonic 做 go/no-go：若继续，只走高价年框且 SOW 边界清楚；若客户仍按工具/陪跑价比较，则暂停或放弃，不再按低价承诺执行。"
     },
     {
       "id": "opp-opp_recvk8HnxLNaiW",
@@ -1545,7 +1559,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.15,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1564,7 +1578,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "本周未联系；下周轻量触达维蔬鲜/卢勇荣，确认是否仍有 AI Agent 后端或 agent 系统建设需求。"
     },
     {
       "id": "opp-opp_recvk8Hp7kdh4W",
@@ -1580,7 +1596,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1599,7 +1615,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需主动销售推进；仅保留来源记录。"
     },
     {
       "id": "opp-opp_recvk8JFH4uR1x",
@@ -1615,7 +1633,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1634,7 +1652,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "补齐联系人、业务模式、具体系统需求和是否需要 AI/电商自动化。"
     },
     {
       "id": "opp-opp_recvk8JHbomXUL",
@@ -1650,7 +1670,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1669,7 +1689,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "判断乐言科技是否只是招聘接触，或是否存在 AI 客服/企业 AI 系统咨询机会。"
     },
     {
       "id": "opp-opp_recvk8M13aVibl",
@@ -1685,7 +1707,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.0,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1708,7 +1730,9 @@
       "forgeWorkspaceRef": "Forge/clients/pay-it-forward/proposals/pif-merchant-app-stabilization-pilot-quotation.pdf",
       "hygieneFlags": [
         "Forge clients/pay-it-forward 缺 README.md 及与上海怀已付信息科技的实体映射说明"
-      ]
+      ],
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_recvkjBO5CgOe8",
@@ -1724,7 +1748,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.15,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1743,7 +1767,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "复盘今天 10 点线上面试内容：确认其业财 AI / Agent 智能体需求是否只是招聘岗位，还是可以转化为 AI-native 研发流程、Agent 系统设计或内部工作流导入咨询机会。"
     },
     {
       "id": "opp-opp_recvqVfI2W0MwD",
@@ -1759,7 +1785,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.0,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1778,7 +1804,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_recvsTjP202io2",
@@ -1794,7 +1822,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1813,7 +1841,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP205oLm",
@@ -1829,7 +1859,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1848,7 +1878,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20Ar8E",
@@ -1864,7 +1896,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1883,7 +1915,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20BgMJ",
@@ -1899,7 +1933,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1918,7 +1952,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20gHqr",
@@ -1934,7 +1970,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1953,7 +1989,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20iODw",
@@ -1969,7 +2007,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -1988,7 +2026,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20pzC1",
@@ -2004,7 +2044,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2023,7 +2063,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20qpC7",
@@ -2039,7 +2081,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2058,7 +2100,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvsTjP20yHjN",
@@ -2074,7 +2118,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2093,7 +2137,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvuIBdZchgFm",
@@ -2109,7 +2155,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2128,7 +2174,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": null
     },
     {
       "id": "opp-opp_recvv4w226h7RP",
@@ -2144,7 +2192,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2163,7 +2211,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_recvvnHNRnHXPm",
@@ -2179,7 +2229,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2198,7 +2248,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_reczz28SPLyp1uT7",
@@ -2214,7 +2266,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 800000.0,
       "currency": "USD",
-      "pricingStatus": "PS_Priced",
+      "pricingStatus": "quoted",
       "winRate": 40.0,
       "winRateBasis": "阶段基准",
       "riskLevel": "中",
@@ -2240,7 +2292,9 @@
       "dispatchNote": "2026-10-30 邮件投递成功（status=4），投递成功不代表客户接受或签约",
       "hygieneFlags": [
         "CRM hasEvidenceAnchor 残留测试标记（mail:proposal-test、wechat:L2-approval-test），正式导入前须剔除"
-      ]
+      ],
+      "sourcePricingStatus": "PS_Priced",
+      "nextAction": "跟进 Lucy 12 月圣诞节前访华窗口：确认到访日期、试车车辆与 App 验证范围；同场推进小费/支付反向合作议题（报价暂不发，按分包口径）"
     },
     {
       "id": "opp-opp_reczz28T4olCEjHP",
@@ -2256,7 +2310,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "待确认",
+      "pricingStatus": null,
       "winRate": 0.1,
       "winRateBasis": null,
       "riskLevel": null,
@@ -2275,7 +2329,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "待确认",
+      "nextAction": "无需继续推进。"
     },
     {
       "id": "opp-opp_reczz28X3sCd9cj6",
@@ -2291,7 +2347,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": 0.0,
       "currency": "USD",
-      "pricingStatus": "PS_NA",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": "不适用（合作型）",
       "riskLevel": "中",
@@ -2310,7 +2366,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_NA",
+      "nextAction": "先做海外开放服务（Kevin 11-24 建议）：国内携程/美团 To C API 已收紧，分销接入暂缓；等我方自建推出后再定海外垂直并出 1 页接入要点发 Kevin、请其引荐"
     },
     {
       "id": "opp-opp_reczz28X6wdrpMSj",
@@ -2326,7 +2384,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "PS_Unpriced",
+      "pricingStatus": "unpriced",
       "winRate": 10.0,
       "winRateBasis": "阶段基准",
       "riskLevel": "高",
@@ -2345,7 +2403,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_Unpriced",
+      "nextAction": "长周期观察（11-26 计划窗口到期仍零回应）：不主动催，等 Walter 主动发其 AI+Ontology 多资产配置优化项目资料；12-10 前后复盘一次"
     },
     {
       "id": "opp-opp_reczz28X70z0ZhHE",
@@ -2361,7 +2421,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "PS_NA",
+      "pricingStatus": null,
       "winRate": null,
       "winRateBasis": "不适用（合作型）",
       "riskLevel": "高",
@@ -2380,7 +2440,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_NA",
+      "nextAction": "下下周再追（12-08 起）：向戒。要 Manner 侧对接人与 API 决策人；期间不催。11-24 与戒。微信仅聊 AI/工具，无 Manner 新信息"
     },
     {
       "id": "opp-opp_reczz28YzYCNq06g",
@@ -2396,7 +2458,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "PS_Unpriced",
+      "pricingStatus": "unpriced",
       "winRate": null,
       "winRateBasis": "手工填报",
       "riskLevel": "高",
@@ -2415,7 +2477,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_Unpriced",
+      "nextAction": "降温：11月26日已主动发消息跟进，截至记录时未回复，暂停主动推进；等客户主动再启"
     },
     {
       "id": "opp-opp_reczz28aaOj8cRDu",
@@ -2431,7 +2495,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "PS_Unpriced",
+      "pricingStatus": "unpriced",
       "winRate": null,
       "winRateBasis": "手工填报",
       "riskLevel": "中",
@@ -2450,7 +2514,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_Unpriced",
+      "nextAction": "转观察（11-26 到期零回应）：刘经纬 Wayne 自 11-19 会后未回；To C API 停对外、企业版准入与 A2A 文档口径均未书面确认，不再催；12-10 前后复盘，仍无回应即按 Lost 收口"
     },
     {
       "id": "opp-opp_reczz28dLjdWGGJT",
@@ -2466,7 +2532,7 @@
       "executor": "ManDoNothing（仅签约后生效；当前未签约）",
       "amountUsd": null,
       "currency": null,
-      "pricingStatus": "PS_Unpriced",
+      "pricingStatus": "unpriced",
       "winRate": null,
       "winRateBasis": "手工填报",
       "riskLevel": "中",
@@ -2485,7 +2551,9 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "sourcePricingStatus": "PS_Unpriced",
+      "nextAction": "等 [已脱敏邮箱] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）"
     }
   ],
   "projects": [
@@ -2500,11 +2568,11 @@
       "commissionerOrgId": "org-acc_recvk7RE13eb36",
       "executor": "ManDoNothing（服务方签约法律主体与收款主体 Abundant Wins Limited 对应关系待确认）",
       "primaryOwner": "Sonic",
-      "commercialStage": "signed_and_closed_won",
-      "deliveryStage": "closeout_package_dispatched_crm_ps_delivered",
-      "deploymentStage": "not_in_scope_client_repo_rollout_unconfirmed",
-      "acceptanceStage": "partial_fulfilled_fwa_repo_only_closeout_zip_in_review",
-      "billingStage": "final_payment_reported_received_first_invoice_unarchived",
+      "commercialStage": "closed",
+      "deliveryStage": "delivered",
+      "deploymentStage": "not_applicable",
+      "acceptanceStage": "partial",
+      "billingStage": "paid",
       "contractRef": {
         "signedAgreementPath": "Forge/clients/nova/20260604205134390.pdf",
         "signedAgreementSha256": "5eb468f124b5f93cfeaa21a078c7d038bd3d8b3acde39d5137dc629e5bff294c",
@@ -2521,7 +2589,7 @@
         ]
       },
       "dataIsolationBoundary": "客户涉保险/医疗风控默认敏感数据边界；不访问客户生产环境，不复制客户私有 GitLab 代码/日志/私有编号/凭据，仅保留非敏感索引与哈希",
-      "ipReusePolicy": "通用 SDD/TDD 方法论与模板归 ManDoNothing 可复用；不含源代码/仓库所有权移交，不含 Foundry 引擎商业许可",
+      "ipReusePolicy": "company_reusable",
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "del_recvlIDdQQPRak",
@@ -2538,7 +2606,16 @@
         "首笔 USD 5,000 发票及全部收款水单本地未编目归档",
         "服务方签约法律主体与收款主体 Abundant Wins Limited 的书面对应说明待补充",
         "客户私有 repo 规则落地（E-08）、Multica 持续运行（E-09）与风险整改（E-10）未核实"
-      ]
+      ],
+      "dataScope": "client_confidential",
+      "ipReuseNotes": "通用 SDD/TDD 方法论与模板归 ManDoNothing 可复用；不含源代码/仓库所有权移交，不含 Foundry 引擎商业许可",
+      "stageNotes": {
+        "commercialStage": "已签约、Phase 1 商机 SS_Won 已闭环（Phase 2 商机 opp_recvqVfI2W0MwD 已于 2026-09-06 关闭 Lost）",
+        "deliveryStage": "五类 SOW 交付包及补充评估已整理发出，CRM 来源状态 PS_Delivered",
+        "deploymentStage": "本阶段不承接生产部署；repo 规则文件仅确认模板交付，客户正式 repo 落地与 Multica 持续运行未核实",
+        "acceptanceStage": "按承诺分项判定：FWA 基准仓库回放达 fulfilled；8 月结案包缺客户收悉独立依据保持 in_review（0 验收记录）；一期整体书面签收待确认",
+        "billingStage": "CRM 记录 2026-09-25 用户确认尾款全额收到；本地已编目发票 002/003/004 共 $40,000，首笔 $5,000 发票及银行回单本地未归档待确认"
+      }
     },
     {
       "id": "proj-eigos",
@@ -2551,11 +2628,11 @@
       "commissionerOrgId": "org-mandonothing",
       "executor": "ManDoNothing / EIGOS 研发团队",
       "primaryOwner": "Sonic",
-      "commercialStage": "internal_product_commercial_model_tbd",
-      "deliveryStage": "active_development_v0.2.0_on_foundry_v0.3.0",
-      "deploymentStage": "beta_onboarding_in_progress_prod_acceptance_tbd",
-      "acceptanceStage": "synthetic_regression_separate_from_live_fulfillment",
-      "billingStage": "not_applicable_or_tbd",
+      "commercialStage": "uncontracted",
+      "deliveryStage": "in_progress",
+      "deploymentStage": "pilot",
+      "acceptanceStage": "not_started",
+      "billingStage": "not_applicable",
       "repoRef": {
         "path": "/Users/proerror/Documents/eigo8",
         "packageVersion": "0.2.0",
@@ -2565,7 +2642,7 @@
         "lockedFoundryCommit": "5b8a42ce5a28d097adb798660b78544d32e8361e"
       },
       "dataIsolationBoundary": "独立 PG17 schema 与 owner 级行隔离/RLS；供应商凭据、用户日历与真实订单留在 EIGOS 独立运行环境或 PA 侧，MDNCompany 仅消费获准发布的 ProjectSummary",
-      "ipReusePolicy": "通用引擎/SDK/Kernel 沉淀并锁定自 MDN Foundry；生活服务本体定义与供应商连接器归 EIGOS 自有产品资产",
+      "ipReusePolicy": "company_reusable",
       "provenance": {
         "sourceSystem": "eigos_foundry",
         "sourceId": "eigos:repo:v0.2.0",
@@ -2578,7 +2655,16 @@
         "正式商业运营法律主体、定价模式与生产用户 SLA 待确认",
         "外部生态供应链（滴滴/去哪儿/Manner/TableCheck 等）正式商业准入仍在进行中",
         "向 MDNCompany 自动发布 ProjectSummary 的授权身份与节奏待确认"
-      ]
+      ],
+      "dataScope": "project_restricted",
+      "ipReuseNotes": "通用引擎/SDK/Kernel 沉淀并锁定自 MDN Foundry；生活服务本体定义与供应商连接器归 EIGOS 自有产品资产",
+      "stageNotes": {
+        "commercialStage": "内部自有产品立项，商业化运营法律主体与收费模式待确认",
+        "deliveryStage": "v0.2.0 已锁定 MDN Foundry v0.3.0 (5b8a42ce) 持续迭代",
+        "deploymentStage": "Beta onboarding 进行中，生产环境用户验收回执待确认",
+        "acceptanceStage": "工程 synthetic 回归与真实生产履约严格分离，生产验收待确认",
+        "billingStage": "暂无对外商业结算记录，收费模式待确认"
+      }
     },
     {
       "id": "proj-toc",
@@ -2591,11 +2677,11 @@
       "commissionerOrgId": null,
       "executor": "ManDoNothing / TOC 研发团队",
       "primaryOwner": "Sonic",
-      "commercialStage": "unconfirmed_no_local_contract_or_sow",
-      "deliveryStage": "active_engineering_v1.0.0_solution_pack_and_edge_bridge",
-      "deploymentStage": "local_and_hk_pilot_mentioned_prod_receipt_unconfirmed",
-      "acceptanceStage": "unconfirmed",
-      "billingStage": "unconfirmed",
+      "commercialStage": "uncontracted",
+      "deliveryStage": "in_progress",
+      "deploymentStage": "pilot",
+      "acceptanceStage": "not_started",
+      "billingStage": "not_applicable",
       "repoRef": {
         "workspacePath": "/Users/proerror/Documents/toc",
         "solutionPackageName": "@toc/foundry-solution",
@@ -2608,7 +2694,7 @@
         "primaryGitHostHead": "3deaa03"
       },
       "dataIsolationBoundary": "独立 PG17（toc_foundry）、Edge Bridge 与 OpenTAKServer/LiveKit/RNS 通信边界；现场人员位置、航班观测与语音流不进入 MDNCompany，公司侧仅经 ProjectSummary 获取摘要",
-      "ipReusePolicy": "底层消费 MDN Foundry 引擎契约；@toc/foundry-solution 与 Protocol X 边缘端的对外 IP 归属与许可条款待确认",
+      "ipReusePolicy": "undetermined",
       "provenance": {
         "sourceSystem": "toc_foundry",
         "sourceId": "toc:foundry-solution:1.0.0",
@@ -2622,7 +2708,16 @@
         "香港试点真实部署与现场验收证据待确认",
         "golf-ops-starter 未合入 Passkey 分支与 11 个已合入 worktree 清理执行状态待确认",
         "@toc/foundry-solution 从 Foundry v0.2.1 升级对齐 v0.3.0 的计划待确认"
-      ]
+      ],
+      "dataScope": "project_restricted",
+      "ipReuseNotes": "底层消费 MDN Foundry 引擎契约；@toc/foundry-solution 与 Protocol X 边缘端的对外 IP 归属与许可条款待确认",
+      "stageNotes": {
+        "commercialStage": "待确认：本地未见已签商业合同、SOW、委托方主体或报价记录",
+        "deliveryStage": "@toc/foundry-solution v1.0.0 与 Protocol X RNS/Foundry Edge Bridge 持续开发中",
+        "deploymentStage": "仓库提及香港试点与本机原型，生产部署与真机验收回执待确认",
+        "acceptanceStage": "待确认：未见正式客户验收标准或验收记录",
+        "billingStage": "待确认：未见报价、开票或收款记录"
+      }
     }
   ],
   "cancelledDeliveryCandidates": [
@@ -2680,7 +2775,7 @@
         "verificationEvidence": {
           "kind": "internal_verification",
           "sourceRef": "Forge/clients/nova/deliverables/evidence-index.md#E-03",
-          "sourceVersion": "feishu-chat:oc_2fc2c63453f529f2648f19f85803bdbe:pos=433",
+          "sourceVersion": "feishu-chat:nova-project-group#pos=433",
           "occurredAt": "2026-06-23T08:47:00+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00"
         }
@@ -2691,7 +2786,7 @@
         "authorityBasis": "Exhibit A A.3(2) & A.7 合同完成条件（合理提供训练材料）；客户于 2026-06-25 回传同名 fork 分支并于 06-26 说明因缺少原仓库写权限而 fork，独立印证当时可获取该基准仓库",
         "decisionEvidence": {
           "kind": "acceptance_decision",
-          "sourceRef": "feishu-chat:oc_2fc2c63453f529f2648f19f85803bdbe:pos=460,468; Forge/clients/nova/deliverables/evidence-index.md#E-03..E-07",
+          "sourceRef": "feishu-chat:nova-project-group#pos=460,468; Forge/clients/nova/deliverables/evidence-index.md#E-03..E-07; forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
           "sourceVersion": "commit:d33bcf7e4b693b77f412c34bea84b4b78c337492",
           "occurredAt": "2026-06-26T00:00:00+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00"
@@ -2711,7 +2806,7 @@
       "criterion": "整合既有一期五类 SOW 交付材料形成最终结案包并有独立依据证明客户可获取或已收悉",
       "scopeEvidence": {
         "kind": "confirmed_scope",
-        "sourceRef": "feishu-chat:oc_77e9941a2a6f3bc224e5b77e004498cd:pos=323,325",
+        "sourceRef": "feishu-chat:nova-client-coordination-group#pos=323,325; forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
         "sourceVersion": "2026-08-12-scope-confirmation",
         "occurredAt": "2026-08-12T00:00:00+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00"
@@ -2746,7 +2841,7 @@
       "assetType": "corporate_website",
       "canonicalIdentity": "https://www.mandonothing.com/",
       "localPath": "/Users/proerror/Documents/mandonothingpage",
-      "version": "0.1.0 (git:da654d2; origin/main:7ad58d0)",
+      "version": "0.1.0-da654d2",
       "businessOwner": "ManDoNothing",
       "commissioner": "ManDoNothing（公司内部）",
       "executor": "ManDoNothing",
@@ -2765,7 +2860,15 @@
       "openQuestions": [
         "分支 codex/answer-first-seo-geo-2026-11-23 是否已合入 main 并部署 Cloudflare 生产",
         "官网 MandoForge 与 Forge Operation Front 命名统一口径待确认"
-      ]
+      ],
+      "assetKind": "website",
+      "versionDetail": "0.1.0 (git:da654d2; origin/main:7ad58d0)",
+      "owner": "ManDoNothing",
+      "maintainer": "Sonic",
+      "reuseScope": "company_internal",
+      "status": "active",
+      "canonicalRef": "https://www.mandonothing.com/",
+      "description": "ManDoNothing 中英双语企业官网（原 Forge Landing page 实际网站身份），含 Cloudflare Pages、私有邮件/CRM Workers 与 SEO/GEO 巡检。"
     },
     {
       "id": "asset-mdn-foundry",
@@ -2773,7 +2876,7 @@
       "assetType": "reusable_platform_engine",
       "canonicalIdentity": "@mdn-foundry/engine",
       "localPath": "/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry",
-      "version": "0.3.0 (git:5b8a42c, tag:v0.3.0)",
+      "version": "0.3.0",
       "businessOwner": "proerror77 / ManDoNothing（书面公司许可待确认）",
       "commissioner": "内部核心平台研发",
       "executor": "ManDoNothing",
@@ -2804,7 +2907,15 @@
       },
       "openQuestions": [
         "仓库所有者 proerror77 向公司法律主体的书面商业授权/IP 协议待补齐归档"
-      ]
+      ],
+      "assetKind": "engine",
+      "versionDetail": "0.3.0 (git:5b8a42c, tag:v0.3.0)",
+      "owner": "proerror77 / ManDoNothing（书面公司许可待确认）",
+      "maintainer": "Sonic",
+      "reuseScope": "company_internal",
+      "status": "active",
+      "canonicalRef": "github:proerror77/MDN-Man-Do-Nothing-Foundry@v0.3.0",
+      "description": "可安装 Ontology Engine、TypeScript SDK、Browser Workbench 与 Rust Kernel/Function Host 核心平台底座（专有授权）。"
     },
     {
       "id": "asset-operation-forge-crm",
@@ -2812,7 +2923,7 @@
       "assetType": "internal_crm_system_and_pack",
       "canonicalIdentity": "packs/operation-forge@1.0.0",
       "localPath": "/Users/proerror/Documents/operation-forge-ontology",
-      "version": "1.0.0 (state.ttl mtime 2026-11-27T19:22:55+08:00)",
+      "version": "1.0.0",
       "businessOwner": "ManDoNothing",
       "commissioner": "ManDoNothing（公司经营）",
       "executor": "ManDoNothing",
@@ -2831,7 +2942,15 @@
       "openQuestions": [
         "仓库当前未纳入 Git 管理，版本追踪仅依赖快照文件",
         "与 MDNCompany 0.2.0 的单写权威与切换点按 CRM-INTEGRATION-ADR.md 最终定案"
-      ]
+      ],
+      "assetKind": "ontology_pack",
+      "versionDetail": "1.0.0 (state.ttl mtime 2026-11-27T19:22:55+08:00)",
+      "owner": "ManDoNothing",
+      "maintainer": "Sonic",
+      "reuseScope": "company_internal",
+      "status": "active",
+      "canonicalRef": "feishu-base:XVInbfyvlaQpVRsp1A4cKI3vnXb#packs/operation-forge@1.0.0",
+      "description": "Operation Forge Python/OWL/SHACL/MCP 通用 CRM 引擎及 packs/operation-forge 行业本体包。"
     },
     {
       "id": "asset-forge-operating-system",
@@ -2839,7 +2958,7 @@
       "assetType": "methodology_and_templates",
       "canonicalIdentity": "Forge/OPERATING-SYSTEM.md",
       "localPath": "/Users/proerror/Documents/Forge",
-      "version": "main:d833a66 / ontology-base:a770ab2",
+      "version": "2026.11.28-a770ab2",
       "businessOwner": "ManDoNothing",
       "commissioner": "ManDoNothing（顾问交付体系）",
       "executor": "ManDoNothing",
@@ -2856,7 +2975,15 @@
       },
       "openQuestions": [
         "主工作区未提交改动与多条 codex 分支的收敛发布顺序待按 release checklist 执行"
-      ]
+      ],
+      "assetKind": "methodology",
+      "versionDetail": "main:d833a66 / ontology-base:a770ab2",
+      "owner": "ManDoNothing",
+      "maintainer": "Sonic",
+      "reuseScope": "client_reusable",
+      "status": "active",
+      "canonicalRef": "Forge/OPERATING-SYSTEM.md",
+      "description": "Forge 客户业务文件系统、脚手架、D/E/A/P/H 交付闭环模板与中国法/新加坡法合同模板包。"
     },
     {
       "id": "asset-toc-foundry-solution",
@@ -2864,7 +2991,7 @@
       "assetType": "domain_solution_package",
       "canonicalIdentity": "@toc/foundry-solution@1.0.0",
       "localPath": "/Users/proerror/Documents/toc/toc-foundry-solution",
-      "version": "1.0.0 (definitionDigest:fdf68bebe5a9)",
+      "version": "1.0.0",
       "businessOwner": "待确认（技术维护方 ManDoNothing）",
       "commissioner": "待确认",
       "executor": "ManDoNothing / TOC 研发团队",
@@ -2881,7 +3008,15 @@
       },
       "openQuestions": [
         "商业 IP 归属及从 Foundry v0.2.1 升级至 v0.3.0 的排期待确认"
-      ]
+      ],
+      "assetKind": "ontology_pack",
+      "versionDetail": "1.0.0 (definitionDigest:fdf68bebe5a9)",
+      "owner": "待确认（技术维护方 ManDoNothing）",
+      "maintainer": "Sonic",
+      "reuseScope": "project_bound",
+      "status": "beta",
+      "canonicalRef": "toc/toc-foundry-solution/manifest.json#fdf68bebe5a9",
+      "description": "Project TOC 高尔夫与会议双域 Foundry 业务解决方案包（11 ObjectType / 4 Interface / Machinery / HITL Scenario）。"
     }
   ],
   "projectSummaries": [
@@ -2898,7 +3033,8 @@
       "recordedAt": "2026-11-28T18:30:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/eigo8/vendor/mdn-foundry/manifest.json"
+      "evidenceRef": "/Users/proerror/Documents/eigo8/vendor/mdn-foundry/manifest.json",
+      "dedupeKey": "eigos-primary:Eigos:eigos:release:v0.2.0:2026-11-28-audit-v1"
     },
     {
       "id": "ps-toc-2026-11-28",
@@ -2913,7 +3049,8 @@
       "recordedAt": "2026-11-28T18:30:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json"
+      "evidenceRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json",
+      "dedupeKey": "toc-primary:TOCOperations:toc:solution:1.0.0:2026-11-28-audit-v1"
     },
     {
       "id": "ps-nova-p1-2026-11-28",
@@ -2928,7 +3065,8 @@
       "recordedAt": "2026-11-28T18:30:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md"
+      "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
+      "dedupeKey": "forge-validation-replay:MDNCompany:del_recvlIDdQQPRak:2026-11-28-audit-v1"
     }
   ],
   "earlyResearchAndDiscussions": [
