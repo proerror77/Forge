@@ -1,0 +1,969 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const mdnFoundryDir = resolve(scriptDir, '..');
+
+const DEFAULT_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine';
+const DEFAULT_HOME_DIR = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+const DEFAULT_SEED_PATH = join(mdnFoundryDir, 'data', 'initial-ledger-seed.json');
+
+const PG_CONTAINER = 'mdn-company-pg17';
+const PG_VOLUME = 'mdn_company_pg17_data';
+const PG_HOST = '127.0.0.1';
+const PG_PORT = 5439;
+const PG_USER = 'mdn_company';
+const PG_DB = 'mdn_company';
+const PG_SCHEMA = 'eigos';
+
+const GATEWAY_HOST = '127.0.0.1';
+const GATEWAY_PORT = 4780;
+const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
+const COMPANY_OWNER = 'sonic';
+
+const LAUNCHD_LABELS = {
+  gateway: 'com.mandonothing.mdn-company.gateway',
+  worker: 'com.mandonothing.mdn-company.worker',
+  indexer: 'com.mandonothing.mdn-company.indexer',
+};
+
+const FORBIDDEN_PATH_FRAGMENTS = [
+  '.gemini/antigravity-cli/worktrees',
+  'swarm-local-resident',
+];
+
+function parseArgs(argv) {
+  const opts = {
+    engineDir: DEFAULT_ENGINE_DIR,
+    homeDir: DEFAULT_HOME_DIR,
+    seedPath: DEFAULT_SEED_PATH,
+    skipSeed: false,
+    skipLaunchd: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--engine') opts.engineDir = resolve(argv[++i] ?? '');
+    else if (arg === '--home') opts.homeDir = resolve(argv[++i] ?? '');
+    else if (arg === '--seed') opts.seedPath = resolve(argv[++i] ?? '');
+    else if (arg === '--skip-seed') opts.skipSeed = true;
+    else if (arg === '--skip-launchd') opts.skipLaunchd = true;
+    else throw new Error(`未知参数: ${arg}`);
+  }
+  return opts;
+}
+
+function parseEnvFile(content) {
+  const parsed = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let value = line.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    parsed[key] = value;
+  }
+  return parsed;
+}
+
+function generateSecret(prefix) {
+  return `${prefix}_${randomBytes(32).toString('hex')}`;
+}
+
+async function writePrivateFile(filePath, content, mode = 0o600) {
+  await writeFile(filePath, content, { encoding: 'utf8', mode });
+  await chmod(filePath, mode);
+}
+
+function assertNoTempWorktreeRef(label, text) {
+  for (const fragment of FORBIDDEN_PATH_FRAGMENTS) {
+    if (text.includes(fragment)) {
+      throw new Error(`安全校验失败：${label} 引用了临时 worktree 路径片段 '${fragment}'`);
+    }
+  }
+}
+
+function xmlEscape(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function buildLaunchdPlist({ label, nodeBin, hostScript, role, homeDir, logsDir }) {
+  const pathEnv = [
+    dirname(nodeBin),
+    '/usr/local/bin',
+    '/opt/homebrew/bin',
+    '/usr/bin',
+    '/bin',
+  ].join(':');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(nodeBin)}</string>
+    <string>${xmlEscape(hostScript)}</string>
+    <string>${xmlEscape(role)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(homeDir)}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(join(logsDir, `${role}.out.log`))}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(join(logsDir, `${role}.err.log`))}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${xmlEscape(homedir())}</string>
+    <key>MDN_COMPANY_HOME</key>
+    <string>${xmlEscape(homeDir)}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(pathEnv)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function dockerInspectContainer(name) {
+  try {
+    const out = execFileSync('docker', ['inspect', '--format', '{{.State.Running}}', name], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return { exists: true, running: out === 'true' };
+  } catch {
+    return { exists: false, running: false };
+  }
+}
+
+async function ensurePersistentPostgres(pgClientCtor, pgPassword, databaseUrl) {
+  const state = dockerInspectContainer(PG_CONTAINER);
+  let containerAction = 'reused_running';
+
+  if (!state.exists) {
+    execFileSync('docker', ['volume', 'create', PG_VOLUME], { stdio: 'ignore' });
+    execFileSync(
+      'docker',
+      [
+        'run',
+        '--detach',
+        '--name', PG_CONTAINER,
+        '--restart', 'unless-stopped',
+        '--publish', `${PG_HOST}:${PG_PORT}:5432`,
+        '--volume', `${PG_VOLUME}:/var/lib/postgresql/data`,
+        '--env', `POSTGRES_DB=${PG_DB}`,
+        '--env', `POSTGRES_USER=${PG_USER}`,
+        '--env', `POSTGRES_PASSWORD=${pgPassword}`,
+        'postgres:17',
+      ],
+      { stdio: 'ignore' },
+    );
+    containerAction = 'created_and_started';
+  } else if (!state.running) {
+    execFileSync('docker', ['start', PG_CONTAINER], { stdio: 'ignore' });
+    containerAction = 'started_existing';
+  }
+
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const probe = new pgClientCtor({ connectionString: databaseUrl, connectionTimeoutMillis: 1500 });
+    probe.on('error', () => {});
+    try {
+      await probe.connect();
+      await probe.query('SELECT 1');
+      await probe.end();
+      break;
+    } catch (error) {
+      await probe.end().catch(() => {});
+      if (Date.now() >= deadline) {
+        throw new Error(`等待持久化 PostgreSQL 17 (${PG_CONTAINER}) 就绪超时: ${error.message}`);
+      }
+      await delay(300);
+    }
+  }
+  return containerAction;
+}
+
+function compact(fields) {
+  return Object.fromEntries(
+    Object.entries(fields).filter(([, value]) => {
+      if (value === undefined || value === null) return false;
+      if (typeof value === 'string' && value.trim().length === 0) return false;
+      return true;
+    }),
+  );
+}
+
+function isIsoDateTime(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(value);
+}
+
+function extractProvenance(provenance) {
+  if (!provenance || typeof provenance !== 'object') return {};
+  return compact({
+    sourceSystem: provenance.sourceSystem,
+    sourceId: provenance.sourceId,
+    sourceVersion: provenance.sourceVersion,
+    occurredAt: isIsoDateTime(provenance.occurredAt) ? provenance.occurredAt : undefined,
+    confirmationState: provenance.confirmationState,
+  });
+}
+
+function sanitizeEvidence(ev) {
+  assert(ev && typeof ev === 'object', '缺少证据对象');
+  return compact({
+    sourceRef: ev.sourceRef,
+    sourceVersion: ev.sourceVersion,
+    occurredAt: ev.occurredAt,
+    sourceSystem: ev.sourceSystem,
+    sourceId: ev.sourceId,
+    confirmationState: ev.confirmationState,
+    notes: ev.notes,
+  });
+}
+
+const CLOSED_QUESTION_STATUSES = new Set([
+  'resolved',
+  'closed',
+  'decided',
+  'superseded',
+  'confirmed',
+  'done',
+  'closed_by_operator',
+  'operator_confirmed',
+]);
+
+function isOpenQuestionPending(oq) {
+  if (!oq || typeof oq !== 'object') return false;
+  if (oq.resolved === true || oq.closed === true) return false;
+  if (typeof oq.status === 'string' && CLOSED_QUESTION_STATUSES.has(oq.status.toLowerCase())) return false;
+  return true;
+}
+
+function toDecisionId(rawId) {
+  const cleaned = String(rawId).toLowerCase().replace(/[^a-z0-9._-]/g, '-');
+  return `dec-${cleaned}`.slice(0, 80);
+}
+
+async function waitForGatewayHealth(expectedDigest) {
+  const deadline = Date.now() + 90_000;
+  let lastError = 'gateway not reachable';
+  for (;;) {
+    try {
+      const res = await fetch(`${PUBLIC_URL}/health`, { signal: AbortSignal.timeout(3000) });
+      if (res.status === 200) {
+        const data = await res.json();
+        if (data.status === 'ok' && data.definitionDigest === expectedDigest) {
+          return data;
+        }
+        lastError = `unexpected health payload: ${JSON.stringify(data)}`;
+      } else {
+        lastError = `HTTP ${res.status}`;
+      }
+    } catch (error) {
+      lastError = error.message;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`等待常驻 Gateway (${PUBLIC_URL}/health) 就绪超时: ${lastError}`);
+    }
+    await delay(300);
+  }
+}
+
+async function seedLedgerViaGateway(seedPath, operatorToken) {
+  const seed = JSON.parse(await readFile(seedPath, 'utf8'));
+  assert.equal(seed.targetOntology, 'MDNCompany');
+  assert.equal(seed.targetOntologyVersion, '0.2.0');
+
+  async function call(path, body) {
+    const res = await fetch(PUBLIC_URL + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        authorization: 'Bearer ' + operatorToken,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    return { status: res.status, data };
+  }
+
+  async function ok(path, body, label) {
+    const { status, data } = await call(path, body);
+    assert.equal(status, 200, `${label} expected 200, got ${status}: ${JSON.stringify(data)}`);
+    return data;
+  }
+
+  const runAction = (action, requestId, input) =>
+    ok('/ontology/actions', { action, requestId, input }, `${action}(${requestId})`);
+  const query = q => ok('/ontology/query', { query: q }, `query(${q.type})`).then(r => r.items);
+  const follow = (object, link, type) => query({ type, from: { object, link } });
+  const readOne = async (type, id) => {
+    const [item] = await query({ type, where: { id } });
+    assert(item, `Missing ${type}:${id}`);
+    return item;
+  };
+  const evalFn = (name, input = {}) =>
+    ok('/ontology/functions', { function: name, input }, `fn(${name})`);
+
+  let actionCalls = 0;
+
+  // Step 1: Organizations (47)
+  const orgRefs = new Map();
+  for (const org of seed.organizations ?? []) {
+    const aliases = Array.isArray(org.aliases)
+      ? org.aliases.filter(a => typeof a === 'string' && a.trim().length > 0)
+      : undefined;
+    const mergedSources = Array.isArray(org.additionalProvenance) && org.additionalProvenance.length > 0
+      ? `归并来源: ${org.additionalProvenance.map(p => p.sourceId).filter(Boolean).join(', ')}`
+      : undefined;
+    const notes = org.notes ?? mergedSources;
+    const ref = await runAction(
+      'RegisterOrganization',
+      `seed:org:${org.id}`,
+      compact({
+        id: org.id,
+        name: org.name,
+        orgRole: org.orgRole,
+        legalName: org.legalName,
+        aliases: aliases?.length ? aliases : undefined,
+        partnerType: org.partnerType,
+        customerStatus: org.customerStatus,
+        notes,
+        ...extractProvenance(org.provenance),
+      }),
+    );
+    actionCalls += 1;
+    orgRefs.set(org.id, ref);
+  }
+
+  // Step 2: Opportunities (35)
+  const oppRefs = new Map();
+  for (const opp of seed.opportunities ?? []) {
+    const organization = opp.organizationId ? orgRefs.get(opp.organizationId) : undefined;
+    assert(!opp.organizationId || organization, `商机 ${opp.id} 引用了不存在的组织 ${opp.organizationId}`);
+    const ref = await runAction(
+      'RecordOpportunity',
+      `seed:opp:${opp.id}`,
+      compact({
+        id: opp.id,
+        name: opp.name,
+        stage: opp.stage,
+        primaryOwner: opp.primaryOwner,
+        organization,
+        opportunityType: opp.opportunityType,
+        amountUsd: typeof opp.amountUsd === 'number' && opp.amountUsd >= 0 ? opp.amountUsd : undefined,
+        currency: opp.currency,
+        pricingStatus: opp.pricingStatus,
+        winRate: typeof opp.winRate === 'number' && opp.winRate >= 0 && opp.winRate <= 100 ? opp.winRate : undefined,
+        nextAction: opp.nextAction ?? opp.nextActionSummary,
+        nextActionDue: opp.nextActionDue,
+        ...extractProvenance(opp.provenance),
+      }),
+    );
+    actionCalls += 1;
+    oppRefs.set(opp.id, ref);
+  }
+
+  // Step 3: Projects (2)
+  const projectRefs = new Map();
+  const projectNames = new Map();
+  for (const proj of seed.projects ?? []) {
+    const clientOrgId = proj.commissionerOrgId ?? proj.clientOrganizationId;
+    const clientOrganization = clientOrgId && orgRefs.has(clientOrgId) ? orgRefs.get(clientOrgId) : undefined;
+    const rawOppId = proj.originOpportunityId ?? proj.provenance?.linkedOpportunityId;
+    let originOpportunity;
+    if (rawOppId) {
+      if (oppRefs.has(rawOppId)) originOpportunity = oppRefs.get(rawOppId);
+      else if (oppRefs.has(`opp-${rawOppId}`)) originOpportunity = oppRefs.get(`opp-${rawOppId}`);
+    }
+    const ref = await runAction(
+      'RegisterProject',
+      `seed:proj:${proj.id}`,
+      compact({
+        id: proj.id,
+        name: proj.name,
+        kind: proj.kind,
+        objective: proj.objective,
+        businessOwner: proj.businessOwner,
+        primaryOwner: proj.primaryOwner,
+        commissioner: proj.commissioner,
+        executor: proj.executor,
+        dataScope: proj.dataScope,
+        ipReusePolicy: proj.ipReusePolicy,
+        commercialStage: proj.commercialStage,
+        deliveryStage: proj.deliveryStage,
+        deploymentStage: proj.deploymentStage,
+        acceptanceStage: proj.acceptanceStage,
+        billingStage: proj.billingStage,
+        clientOrganization,
+        originOpportunity,
+        ...extractProvenance(proj.provenance),
+      }),
+    );
+    actionCalls += 1;
+    projectRefs.set(proj.id, ref);
+    projectNames.set(proj.id, proj.name);
+  }
+
+  // Step 4: Commitments -> DeliverableVersion -> AcceptanceReview (idempotent on re-run!)
+  for (const c of seed.commitments ?? []) {
+    const project = projectRefs.get(c.projectId);
+    assert(project, `承诺 ${c.id} 引用了不存在的项目 ${c.projectId}`);
+    const commitmentRef = await runAction(
+      'RecordCommitment',
+      `seed:commit:${c.id}`,
+      compact({
+        project,
+        id: c.id,
+        name: c.name,
+        recipient: c.recipient,
+        primaryOwner: c.primaryOwner,
+        dueCondition: c.dueCondition,
+        criterion: c.criterion,
+        scopeEvidence: sanitizeEvidence(c.scopeEvidence),
+        dueAt: isIsoDateTime(c.dueAt) ? c.dueAt : undefined,
+        ...extractProvenance(c.provenance),
+      }),
+    );
+    actionCalls += 1;
+
+    let deliveryRef = null;
+    if (c.deliverableVersion) {
+      const dv = c.deliverableVersion;
+      const existingDeliveries = await follow(commitmentRef, 'deliveryVersions', 'DeliverableVersion');
+      const foundDelivery = existingDeliveries.find(item => item.properties.version === dv.version);
+      if (foundDelivery) {
+        deliveryRef = foundDelivery.ref;
+      } else {
+        const current = await readOne('Commitment', c.id);
+        deliveryRef = await runAction(
+          'SubmitDeliverable',
+          `seed:deliver:${c.id}:${dv.version}`,
+          compact({
+            commitment: commitmentRef,
+            expectedRevision: current.revision,
+            version: dv.version,
+            name: dv.name ?? `${c.name} (${dv.version})`,
+            artifactRef: dv.artifactRef,
+            verification: sanitizeEvidence(dv.verificationEvidence),
+          }),
+        );
+        actionCalls += 1;
+      }
+    }
+
+    if (c.acceptanceReview) {
+      assert(deliveryRef, `承诺 ${c.id} 有验收记录但缺少 deliverableVersion`);
+      const existingReviews = await follow(deliveryRef, 'review', 'AcceptanceReview');
+      if (existingReviews.length === 0) {
+        const ar = c.acceptanceReview;
+        const current = await readOne('Commitment', c.id);
+        await runAction(
+          'RecordAcceptance',
+          `seed:accept:${c.id}:${c.deliverableVersion.version}`,
+          compact({
+            commitment: commitmentRef,
+            expectedRevision: current.revision,
+            delivery: deliveryRef,
+            result: ar.result,
+            reviewer: ar.reviewer,
+            authorityBasis: ar.authorityBasis,
+            decisionEvidence: sanitizeEvidence(ar.decisionEvidence),
+          }),
+        );
+        actionCalls += 1;
+      }
+    }
+  }
+
+  // Step 5: Assets (5)
+  for (const asset of seed.assets ?? []) {
+    const linkedProjectId = asset.projectId ?? asset.linkedProjectId;
+    const project = linkedProjectId && projectRefs.has(linkedProjectId) ? projectRefs.get(linkedProjectId) : undefined;
+    await runAction(
+      'RegisterAsset',
+      `seed:asset:${asset.id}`,
+      compact({
+        id: asset.id,
+        name: asset.name,
+        assetKind: asset.assetKind,
+        version: asset.version,
+        owner: asset.owner ?? asset.businessOwner,
+        maintainer: asset.maintainer ?? asset.primaryOwner,
+        reuseScope: asset.reuseScope,
+        status: asset.status,
+        project,
+        canonicalRef: asset.canonicalRef,
+        description: asset.description,
+        ...extractProvenance(asset.provenance),
+      }),
+    );
+    actionCalls += 1;
+  }
+
+  // Step 6: ProjectSummaries (2)
+  for (const summary of seed.projectSummaries ?? []) {
+    const project = summary.projectId ? projectRefs.get(summary.projectId) : undefined;
+    assert(!summary.projectId || project, `ProjectSummary ${summary.id} 引用了不存在的项目 ${summary.projectId}`);
+    await runAction(
+      'PublishProjectSummary',
+      `seed:summary:${summary.id}`,
+      compact({
+        id: summary.id,
+        project,
+        sourceInstallation: summary.sourceInstallation,
+        sourceOntology: summary.sourceOntology,
+        sourceObjectId: summary.sourceObjectId,
+        summaryVersion: summary.summaryVersion,
+        name: summary.name ?? `${projectNames.get(summary.projectId) ?? summary.projectId ?? 'Company'} — ${summary.summaryKind ?? summary.summaryVersion}`,
+        occurredAt: summary.occurredAt,
+        disclosureLevel: summary.disclosureLevel,
+        evidenceRef: summary.evidenceRef,
+        summaryKind: summary.summaryKind,
+        summaryText: summary.summaryText,
+        expiresAt: isIsoDateTime(summary.expiresAt) ? summary.expiresAt : undefined,
+        supersedesId: summary.supersedesId,
+      }),
+    );
+    actionCalls += 1;
+  }
+
+  // Step 7: Pending Decisions (8)
+  const referenceTime = isIsoDateTime(seed.generatedAt) ? seed.generatedAt : new Date().toISOString();
+  const pendingQuestions = (seed.openQuestions ?? []).filter(isOpenQuestionPending);
+  for (const oq of pendingQuestions) {
+    const decisionId = toDecisionId(oq.id);
+    const matchedProjectId = (oq.relatedEntityIds ?? []).find(entityId => projectRefs.has(entityId));
+    const project = matchedProjectId ? projectRefs.get(matchedProjectId) : undefined;
+    const affectedScope = oq.affectedScope
+      ?? (Array.isArray(oq.relatedEntityIds) && oq.relatedEntityIds.length > 0
+        ? oq.relatedEntityIds.join(', ')
+        : (oq.category ?? 'MDNCompany'));
+    const titleSuffix = oq.title ?? oq.category ?? 'pending_decision';
+    await runAction(
+      'RecordDecision',
+      `seed:decision:${oq.id}`,
+      compact({
+        id: decisionId,
+        name: `[${oq.id}/${oq.severity ?? 'P1'}] ${titleSuffix}`,
+        question: oq.summary,
+        decider: oq.decider ?? 'Sonic (MDN Operator)',
+        affectedScope,
+        project,
+        optionsSummary: oq.recommendedResolution,
+        dueAt: isIsoDateTime(oq.dueAt) ? oq.dueAt : undefined,
+        sourceSystem: 'initial_ledger_audit',
+        sourceId: oq.id,
+        sourceVersion: seed.generatedAt ?? '2026-11-28',
+        occurredAt: referenceTime,
+        confirmationState: 'provisional',
+      }),
+    );
+    actionCalls += 1;
+  }
+
+  const [orgs, opps, projects, commitments, assets, summaries, decisions, overview] = await Promise.all([
+    query({ type: 'Organization' }),
+    query({ type: 'Opportunity' }),
+    query({ type: 'Project' }),
+    query({ type: 'Commitment' }),
+    query({ type: 'Asset' }),
+    query({ type: 'ProjectSummary' }),
+    query({ type: 'Decision' }),
+    evalFn('GetExecutiveOverview', { referenceTime, withinDays: 14 }),
+  ]);
+
+  return {
+    actionCalls,
+    counts: {
+      Organization: orgs.length,
+      Opportunity: opps.length,
+      Project: projects.length,
+      Commitment: commitments.length,
+      Asset: assets.length,
+      ProjectSummary: summaries.length,
+      Decision: decisions.length,
+    },
+    executiveOverview: {
+      pendingDecisionsCount: overview.pendingDecisions?.count ?? null,
+      attentionCommitmentsCount: overview.attentionCommitments?.count ?? null,
+      activeOpportunitiesCount: overview.activeOpportunities?.count ?? null,
+      activeOpportunitiesTotalAmountUsd: overview.activeOpportunities?.totalAmountUsd ?? null,
+      pendingAcceptancesCount: overview.pendingAcceptances?.count ?? null,
+      ownedProductsCount: overview.ownedProductsAndAssets?.ownedProducts?.length ?? null,
+      assetsCount: overview.ownedProductsAndAssets?.assets?.length ?? null,
+      activeProjectSummariesCount: overview.activeProjectSummariesCount ?? null,
+    },
+  };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  assert(existsSync(opts.engineDir), `找不到 Foundry 引擎目录: ${opts.engineDir}`);
+  assertNoTempWorktreeRef('engineDir', opts.engineDir);
+  assertNoTempWorktreeRef('homeDir', opts.homeDir);
+
+  const installDir = join(opts.homeDir, 'installation');
+  const runtimeDir = join(opts.homeDir, 'runtime');
+  const logsDir = join(opts.homeDir, 'logs');
+  const stateDir = join(opts.homeDir, 'state');
+  const mcpClientsDir = join(opts.homeDir, 'mcp-clients');
+  const envFile = join(opts.homeDir, 'env');
+  const tokensFile = join(opts.homeDir, 'tokens.json');
+
+  // 1. Create ~/.mdn-company/ with strict 0700 permissions
+  for (const dir of [opts.homeDir, installDir, runtimeDir, logsDir, stateDir, mcpClientsDir]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+  }
+
+  // 2. Load or generate strong random DB password & 5 Bearer tokens (idempotent, never overwrite existing!)
+  const existingEnv = existsSync(envFile) ? parseEnvFile(readFileSync(envFile, 'utf8')) : {};
+  let pgPassword = existingEnv.MDN_PG_PASSWORD;
+  if (!pgPassword && existingEnv.DATABASE_URL) {
+    try {
+      pgPassword = decodeURIComponent(new URL(existingEnv.DATABASE_URL).password);
+    } catch {
+      pgPassword = undefined;
+    }
+  }
+  if (!pgPassword) {
+    pgPassword = randomBytes(24).toString('hex');
+  }
+  const databaseUrl = `postgres://${PG_USER}:${pgPassword}@${PG_HOST}:${PG_PORT}/${PG_DB}`;
+
+  const existingTokensDoc = existsSync(tokensFile)
+    ? JSON.parse(readFileSync(tokensFile, 'utf8'))
+    : { tokens: {} };
+  const existingTokens = existingTokensDoc.tokens ?? {};
+
+  const roleSpecs = {
+    operator: {
+      owner: COMPANY_OWNER,
+      clientId: 'sonic-operator',
+      profile: 'operator',
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    },
+    'dots-readonly': {
+      owner: COMPANY_OWNER,
+      clientId: 'pa-dots-readonly',
+      profile: 'pa_readonly',
+      scopes: ['ontology:read'],
+    },
+    'grok-readonly': {
+      owner: COMPANY_OWNER,
+      clientId: 'pa-grok-readonly',
+      profile: 'pa_readonly',
+      scopes: ['ontology:read'],
+    },
+    'hermes-readonly': {
+      owner: COMPANY_OWNER,
+      clientId: 'pa-hermes-readonly',
+      profile: 'pa_readonly',
+      scopes: ['ontology:read'],
+    },
+    'pa-curator': {
+      owner: COMPANY_OWNER,
+      clientId: 'pa-curator-internal',
+      profile: 'pa_curator',
+      scopes: ['ontology:read', 'ontology:write'],
+    },
+  };
+
+  const tokens = {};
+  for (const [alias, spec] of Object.entries(roleSpecs)) {
+    const prev = existingTokens[alias];
+    const tokenValue =
+      typeof prev?.token === 'string' && prev.token.length >= 32
+        ? prev.token
+        : generateSecret(`mdn_${alias.replaceAll('-', '_')}`);
+    tokens[alias] = {
+      token: tokenValue,
+      owner: spec.owner,
+      clientId: spec.clientId,
+      profile: spec.profile,
+      scopes: spec.scopes,
+    };
+  }
+
+  const tokensDoc = {
+    schemaVersion: '1.0.0',
+    gatewayUrl: PUBLIC_URL,
+    mcpUrl: `${PUBLIC_URL}/mcp`,
+    owner: COMPANY_OWNER,
+    tokens,
+  };
+  await writePrivateFile(tokensFile, JSON.stringify(tokensDoc, null, 2) + '\n', 0o600);
+
+  const manifestPath = join(installDir, 'installation.json');
+  const runtimePolicyPath = join(runtimeDir, 'mcp-permissions-matrix.json');
+  const envContent = [
+    '# MDNCompany 0.2.0 local resident runtime environment (chmod 600, never commit to git)',
+    `MDN_COMPANY_HOME=${opts.homeDir}`,
+    `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
+    `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,
+    `MDN_COMPANY_TOKENS_FILE=${tokensFile}`,
+    `MDN_COMPANY_POLICY_FILE=${runtimePolicyPath}`,
+    `MDN_COMPANY_OWNER=${COMPANY_OWNER}`,
+    `MDN_PG_CONTAINER=${PG_CONTAINER}`,
+    `MDN_PG_VOLUME=${PG_VOLUME}`,
+    `MDN_PG_PORT=${PG_PORT}`,
+    `MDN_PG_PASSWORD=${pgPassword}`,
+    `DATABASE_URL=${databaseUrl}`,
+    `EIGOS_PG_SCHEMA=${PG_SCHEMA}`,
+    `HOST=${GATEWAY_HOST}`,
+    `PORT=${GATEWAY_PORT}`,
+    `PUBLIC_URL=${PUBLIC_URL}`,
+    'EIGOS_AUTH_MODE=development',
+    `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
+    '',
+  ].join('\n');
+  assertNoTempWorktreeRef('~/.mdn-company/env', envContent);
+  await writePrivateFile(envFile, envContent, 0o600);
+
+  // 3. Write local MCP client config files (chmod 600)
+  const mcpClientFiles = {};
+  for (const [alias, record] of Object.entries(tokens)) {
+    const clientFile = join(mcpClientsDir, `${alias}.json`);
+    const configPayload = {
+      mcpServers: {
+        'mdn-company': {
+          transport: 'streamable-http',
+          url: `${PUBLIC_URL}/mcp`,
+          headers: {
+            Authorization: `Bearer ${record.token}`,
+          },
+        },
+      },
+    };
+    await writePrivateFile(clientFile, JSON.stringify(configPayload, null, 2) + '\n', 0o600);
+    mcpClientFiles[alias] = clientFile;
+  }
+
+  // 4. Package MDNCompany 0.2.0 into ~/.mdn-company/installation/ and copy runtime files into ~/.mdn-company/runtime/
+  const packagedManifest = execFileSync(
+    process.execPath,
+    [join(mdnFoundryDir, 'package-installation.mjs'), opts.engineDir, installDir],
+    { encoding: 'utf8' },
+  ).trim();
+  assert.equal(resolve(packagedManifest), resolve(manifestPath));
+
+  const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
+  const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
+  await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
+  await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyPath);
+  await copyFile(join(scriptDir, 'mdn-company-ctl.sh'), runtimeCtlDst);
+  await chmod(runtimeHostDst, 0o644);
+  await chmod(runtimePolicyPath, 0o644);
+  await chmod(runtimeCtlDst, 0o755);
+
+  assertNoTempWorktreeRef('installation.json', await readFile(manifestPath, 'utf8'));
+  assertNoTempWorktreeRef('runtime/resident-host.mjs', await readFile(runtimeHostDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/mcp-permissions-matrix.json', await readFile(runtimePolicyPath, 'utf8'));
+
+  // 5. Load Foundry engine helpers and start persistent PostgreSQL 17 container
+  const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
+  const engineRequire = createRequire(resolve(opts.engineDir, 'apps/gateway/host.js'));
+  const importEngineDep = async name => import(pathToFileURL(engineRequire.resolve(name)).href);
+
+  const [
+    { loadInstallation },
+    { openInstallation },
+    { Access, businessGrants, setGrants },
+    pgModule,
+  ] = await Promise.all([
+    fromEngine('packages/runtime/installation.js'),
+    fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/access.js'),
+    importEngineDep('pg'),
+  ]);
+  const pg = pgModule.default;
+
+  const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl);
+
+  // 6. Initialize DB, publish MDNCompany 0.2.0 (idempotent), configure grants for owner 'sonic'
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.EIGOS_PG_SCHEMA = PG_SCHEMA;
+  const installation = await loadInstallation(manifestPath);
+  const { model } = installation;
+  const ontologyId = model.document.id;
+  assert.equal(ontologyId, 'MDNCompany');
+  assert.equal(model.document.version, '0.2.0');
+
+  const { db, metadata } = openInstallation(installation);
+  let publishStatus = 'published_new';
+  let activeRelease;
+  try {
+    await db.initialize();
+    const publisher = { owner: 'deployment', scopes: [] };
+    await setGrants(db, publisher.owner, [{ resource: ontologyId, permission: 'manage_definition' }]);
+    const capabilities = installation.assemble(db);
+
+    let existingActive = null;
+    try {
+      existingActive = await metadata.active();
+    } catch {
+      existingActive = null;
+    }
+
+    if (
+      existingActive &&
+      existingActive.digest === model.digest &&
+      existingActive.runtimeId === db.runtimeId
+    ) {
+      metadata.checkBindings(existingActive, capabilities);
+      activeRelease = existingActive.release;
+      publishStatus = 'reused_active';
+    } else {
+      const published = await metadata.publish(
+        model.document,
+        capabilities,
+        await Access.load(db, publisher),
+      );
+      activeRelease = published.release;
+    }
+
+    await setGrants(db, COMPANY_OWNER, [
+      ...businessGrants(model),
+      { resource: ontologyId, permission: 'edit_definition' },
+      { resource: ontologyId, permission: 'manage_definition' },
+    ]);
+  } finally {
+    await db.close();
+  }
+
+  // 7. Generate and load macOS launchd plists (gateway, worker, indexer)
+  const launchAgentsDir = join(homedir(), 'Library', 'LaunchAgents');
+  const plistPaths = {};
+  if (!opts.skipLaunchd) {
+    await mkdir(launchAgentsDir, { recursive: true });
+    const uid = process.getuid();
+    const nodeBin = process.execPath;
+    assertNoTempWorktreeRef('nodeBin', nodeBin);
+
+    for (const [role, label] of Object.entries(LAUNCHD_LABELS)) {
+      const plistPath = join(launchAgentsDir, `${label}.plist`);
+      const plistXml = buildLaunchdPlist({
+        label,
+        nodeBin,
+        hostScript: runtimeHostDst,
+        role,
+        homeDir: opts.homeDir,
+        logsDir,
+      });
+      assertNoTempWorktreeRef(label, plistXml);
+      await writePrivateFile(plistPath, plistXml, 0o600);
+      plistPaths[role] = plistPath;
+
+      try {
+        execFileSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' });
+      } catch {
+        // Not loaded yet; safe to ignore
+      }
+      let bootstrapped = false;
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        try {
+          execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'inherit' });
+          bootstrapped = true;
+          break;
+        } catch (err) {
+          if (attempt === 5) throw err;
+          await delay(400 * attempt);
+        }
+      }
+      assert(bootstrapped, `无法加载 launchd 服务 ${label}`);
+    }
+  }
+
+  // 8. Wait for Gateway /health and verify /workbench/ returns 200
+  const health = await waitForGatewayHealth(model.digest);
+  const workbenchRes = await fetch(`${PUBLIC_URL}/workbench/`, { signal: AbortSignal.timeout(5000) });
+  assert.equal(workbenchRes.status, 200, `GET /workbench/ expected 200, got ${workbenchRes.status}`);
+
+  // 9. Idempotently import initial-ledger-seed.json via real Gateway HTTP
+  let seedResult = null;
+  if (!opts.skipSeed) {
+    seedResult = await seedLedgerViaGateway(opts.seedPath, tokens.operator.token);
+  }
+
+  const receipt = {
+    status: 'ok',
+    installedAt: new Date().toISOString(),
+    ontology: {
+      id: ontologyId,
+      version: model.document.version,
+      definitionDigest: model.digest,
+      activeRelease,
+      publishStatus,
+    },
+    postgres: {
+      container: PG_CONTAINER,
+      volume: PG_VOLUME,
+      host: PG_HOST,
+      port: PG_PORT,
+      schema: PG_SCHEMA,
+      action: pgAction,
+    },
+    gateway: {
+      url: PUBLIC_URL,
+      health,
+      workbenchStatus: workbenchRes.status,
+    },
+    paths: {
+      homeDir: opts.homeDir,
+      envFile,
+      tokensFile,
+      manifestPath,
+      runtimeDir,
+      logsDir,
+      stateDir,
+      mcpClientFiles,
+      plists: plistPaths,
+    },
+    seed: seedResult,
+  };
+
+  await writePrivateFile(
+    join(stateDir, 'setup-receipt.json'),
+    JSON.stringify(receipt, null, 2) + '\n',
+    0o600,
+  );
+  console.log(JSON.stringify(receipt, null, 2));
+}
+
+main().catch(error => {
+  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+  process.exit(1);
+});
