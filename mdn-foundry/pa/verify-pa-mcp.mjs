@@ -63,8 +63,7 @@ function allowedActionsFor(profile, ontologyVersion) {
   if (ontologyVersion.startsWith('0.1.')) {
     for (const name of profile.allowedActions?.v0_1_0 ?? []) actions.add(name);
   } else {
-    for (const name of profile.allowedActions?.v0_2_0_planned ?? []) actions.add(name);
-    for (const name of profile.allowedActions?.v0_1_0 ?? []) actions.add(name);
+    for (const name of profile.allowedActions?.v0_2_0 ?? []) actions.add(name);
   }
   return actions;
 }
@@ -706,10 +705,136 @@ try {
   });
   assert.equal(opAcceptRes.status, 200, JSON.stringify(opAcceptRes));
 
-  // Optional 0.2.0 internal curation check if 0.2.0 WorkItem action is published
+  // 0.2.0 extended PA checks (automatically exercised when running against MDNCompany 0.2.0+)
   const v020Checks = [];
-  if (model.actions.has('CreateWorkItem')) {
-    v020Checks.push('detected:CreateWorkItem');
+  if (model.actions.has('RecordWorkItem') && model.actions.has('RecordDecision')) {
+    // Curator PA can create & update internal WorkItem, record Dependency, and raise pending Decision
+    const wiRes = await mcpCurator.call('apply_ontology_action', {
+      action: 'RecordWorkItem',
+      requestId: 'curator-workitem-1',
+      input: {
+        project: projectRef,
+        commitment: commitmentRef,
+        id: 'pa-wi-1',
+        name: '整理交付证据与验收核对表',
+        primaryOwner: 'Sonic',
+        status: 'in_progress',
+      },
+    });
+    assert.equal(wiRes.status, 200, JSON.stringify(wiRes));
+    const wiItem = (await mcpCurator.call('query_ontology', {
+      query: { type: 'WorkItem', where: { id: 'pa-wi-1' } },
+    })).data.items[0];
+    const wiDone = await mcpCurator.call('apply_ontology_action', {
+      action: 'UpdateWorkItemStatus',
+      requestId: 'curator-workitem-1-done',
+      input: { workItem: wiRes.data, expectedRevision: wiItem.revision, status: 'done' },
+    });
+    assert.equal(wiDone.status, 200, JSON.stringify(wiDone));
+
+    const depRes = await mcpCurator.call('apply_ontology_action', {
+      action: 'RecordDependency',
+      requestId: 'curator-dep-1',
+      input: {
+        id: 'pa-dep-1',
+        name: '等待客户回执确认',
+        kind: 'external_wait',
+        blockingTargetType: 'Commitment',
+        blockingTargetId: commitmentRef.id,
+        reason: '需客户邮件确认收悉',
+        project: projectRef,
+        blockedCommitment: commitmentRef,
+      },
+    });
+    assert.equal(depRes.status, 200, JSON.stringify(depRes));
+
+    const decRes = await mcpCurator.call('apply_ontology_action', {
+      action: 'RecordDecision',
+      requestId: 'curator-decision-1',
+      input: {
+        id: 'pa-dec-1',
+        name: '是否开放外部 PA 整理写权限',
+        question: '是否允许整理 PA 写入项目工作项？',
+        decider: 'Sonic',
+        affectedScope: 'MDNCompany PA 接入',
+        project: projectRef,
+      },
+    });
+    assert.equal(decRes.status, 200, JSON.stringify(decRes));
+    const decItem = (await mcpOperator.call('query_ontology', {
+      query: { type: 'Decision', where: { id: 'pa-dec-1' } },
+    })).data.items[0];
+
+    // Curator PA MUST get 403 on ResolveDecision & RecordCommercialMilestone
+    const curatorDenyResolve = await mcpCurator.call('apply_ontology_action', {
+      action: 'ResolveDecision',
+      requestId: 'curator-deny-resolve-decision',
+      input: {
+        decision: decRes.data,
+        expectedRevision: decItem.revision,
+        status: 'decided',
+        decisionOutcome: '越权定案',
+        rationale: '不应允许整理 PA 定案',
+      },
+    });
+    assert.equal(curatorDenyResolve.isError, true);
+    assert.equal(curatorDenyResolve.status, 403, JSON.stringify(curatorDenyResolve));
+
+    const curatorDenyMilestone = await mcpCurator.call('apply_ontology_action', {
+      action: 'RecordCommercialMilestone',
+      requestId: 'curator-deny-milestone',
+      input: {
+        project: projectRef,
+        id: 'pa-ms-denied',
+        name: '未授权商业节点',
+        contractRef: 'synthetic:sow',
+        triggerCondition: '验收后开票',
+      },
+    });
+    assert.equal(curatorDenyMilestone.isError, true);
+    assert.equal(curatorDenyMilestone.status, 403, JSON.stringify(curatorDenyMilestone));
+
+    // Read-only PAs (Dots / Grok / Hermes) call 0.2.0 read-only executive query Functions and get identical results
+    const [dotsPendingDec, grokPendingDec, hermesPendingDec] = await Promise.all([
+      mcpDots.call('evaluate_ontology', { function: 'ListPendingDecisions', input: {} }),
+      mcpGrok.call('evaluate_ontology', { function: 'ListPendingDecisions', input: {} }),
+      mcpHermes.call('evaluate_ontology', { function: 'ListPendingDecisions', input: {} }),
+    ]);
+    assert.equal(dotsPendingDec.status, 200, JSON.stringify(dotsPendingDec));
+    assert.equal(dotsPendingDec.data.count, 1);
+    assert.deepEqual(grokPendingDec.data, dotsPendingDec.data);
+    assert.deepEqual(hermesPendingDec.data, dotsPendingDec.data);
+
+    const [dotsOverview, grokOverview, hermesOverview] = await Promise.all([
+      mcpDots.call('evaluate_ontology', { function: 'GetExecutiveOverview', input: { referenceTime: '2026-11-28T09:00:00Z' } }),
+      mcpGrok.call('evaluate_ontology', { function: 'GetExecutiveOverview', input: { referenceTime: '2026-11-28T09:00:00Z' } }),
+      mcpHermes.call('evaluate_ontology', { function: 'GetExecutiveOverview', input: { referenceTime: '2026-11-28T09:00:00Z' } }),
+    ]);
+    assert.equal(dotsOverview.status, 200, JSON.stringify(dotsOverview));
+    const stripGeneratedAt = o => ({ ...o, generatedAt: '<normalized>' });
+    assert.deepEqual(stripGeneratedAt(grokOverview.data), stripGeneratedAt(dotsOverview.data));
+    assert.deepEqual(stripGeneratedAt(hermesOverview.data), stripGeneratedAt(dotsOverview.data));
+
+    // Operator resolves the pending decision -> 200
+    const opResolveDec = await mcpOperator.call('apply_ontology_action', {
+      action: 'ResolveDecision',
+      requestId: 'op-resolve-decision-1',
+      input: {
+        decision: decRes.data,
+        expectedRevision: decItem.revision,
+        status: 'decided',
+        decisionOutcome: '仅允许白名单内部整理动作，禁止越权验收与定案',
+        rationale: '服务端策略门禁验证通过',
+      },
+    });
+    assert.equal(opResolveDec.status, 200, JSON.stringify(opResolveDec));
+
+    v020Checks.push(
+      'v020-curator-workitem-dependency-pending-decision-200',
+      'v020-curator-resolve-decision-and-milestone-denied-403',
+      'v020-readonly-pa-executive-query-functions-consistent-200',
+      'v020-operator-resolve-decision-200',
+    );
   }
 
   // 6. Dots / Grok / Hermes post-acceptance consistency check via REAL MCP

@@ -79,11 +79,11 @@ Foundry `v0.3.0` 提供两类官方 TypeScript 客户端：
 
 | 入口 | 推荐 `clientId` | OAuth `scopes` | 写 Action 行为 |
 | --- | --- | --- | --- |
-| Dots（只读） | `pa-dots-readonly` | `ontology:read` | 服务端返回 `403` |
-| Grok（只读） | `pa-grok-readonly` | `ontology:read` | 服务端返回 `403` |
-| Hermes（只读） | `pa-hermes-readonly` | `ontology:read` | 服务端返回 `403` |
-| 内部整理助手（受控） | `pa-curator-internal` | `ontology:read ontology:write` | 仅白名单内部整理 Action 放行；`RecordAcceptance` 及商业/外部 Action 返回 `403` |
-| Sonic（经营操作者） | `sonic-operator` | `ontology:read ontology:write tasks:read tasks:write` | 完整经营写权限 + `RecordAcceptance` 独占权限 + 全量审计回读 |
+| Dots（只读） | `pa-dots-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
+| Grok（只读） | `pa-grok-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
+| Hermes（只读） | `pa-hermes-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
+| 内部整理助手（受控） | `pa-curator-internal` | `ontology:read ontology:write` | 仅放行 7 个内部整理 Action（`RecordWorkItem` / `UpdateWorkItemStatus` / `RecordDependency` / `ResolveDependency` / `RecordDecision` / `PublishProjectSummary` / `SubmitDeliverable`）；`RecordAcceptance`、`ResolveDecision` 及商业/款项/CRM Action 一律返回 `403` |
+| Sonic（经营操作者） | `sonic-operator` | `ontology:read ontology:write tasks:read tasks:write` | 完整 21 个经营 Action 写权限 + `RecordAcceptance` / `ResolveDecision` / `CommercialMilestone` 独占权限 + 全量审计回读 |
 
 ### 3.2 MCP 客户端配置模板（Dots / Grok / Hermes 通用）
 
@@ -115,13 +115,20 @@ Foundry `v0.3.0` 提供两类官方 TypeScript 客户端：
      }
    }
    ```
-3. **沿图关系回查当前版本与证据**：调用 `ontology_follow_links`（或使用 `execute_ontology` 在单次只读 Code Mode 中组合最多 12 次查询，减少多轮往返）：
+3. **调用 `MDNCompany 0.2.0` 只读经营查询函数（无需写权限，仅需 `ontology:read`）**：通过 MCP `evaluate_ontology`（或 HTTP `POST /ontology/functions`）一键拉取经营首页五问：
+   - `GetExecutiveOverview`（聚合全部经营指标与待办）
+   - `ListPendingDecisions`（待决定事项）
+   - `ListAttentionCommitments`（未兑现且受阻或临近到期的承诺）
+   - `ListActiveOpportunities`（推进中商机）
+   - `ListPendingAcceptances`（已内部验证、等待正式验收的交付版本）
+   - `ListOwnedProductsAndAssets`（自有产品目标与公司资产台账）
+4. **沿图关系回查当前版本与证据**：调用 `ontology_follow_links`（或使用 `execute_ontology` 在单次只读 Code Mode 中组合最多 12 次查询，减少多轮往返）：
    - `Commitment` → `scopeEvidence`（范围确认来源 `confirmed_scope`）
    - `Commitment` → `deliveryVersions`（全部交付版本与 `currentDeliveryId`）
    - `DeliverableVersion` → `verification`（内部验证证据 `internal_verification`）
    - `DeliverableVersion` → `review` → `decisionEvidence`（独立验收结论与 `acceptance_decision` 证据）
-   - `Commitment` → `stateLogs`（`CommitmentStateLog` 流程状态变迁）
-4. **回答用户时必须附带**：`Commitment.revision`、当前 `DeliverableVersion.version` 与 `artifactRef`、以及对应 `Evidence.sourceRef` / `sourceVersion` / `occurredAt`。若无独立 `acceptance_decision` 证据，**不得**将内部验证表述为“客户已验收”。
+   - `Commitment` → `stateLogs`（`CommitmentStateLog` 流程状态变迁）与 `Decision` → `statusLogs`（`DecisionStatusLog`）
+5. **回答用户时必须附带**：`Commitment.revision`、当前 `DeliverableVersion.version` 与 `artifactRef`、以及对应 `Evidence.sourceRef` / `sourceVersion` / `occurredAt`。若无独立 `acceptance_decision` 证据，**不得**将内部验证表述为“客户已验收”。
 
 ---
 

@@ -1,8 +1,9 @@
 {
-  "schemaVersion": "1.0.0",
+  "schemaVersion": "1.1.0",
   "ontology": {
     "id": "MDNCompany",
     "supportedVersions": ["0.1.0", "0.2.0"],
+    "alignedOntologyCommit": "aaeebff115e33b7240f6dd624b335616abc3af6b",
     "foundryEngineVersion": "0.3.0",
     "foundrySourceCommit": "5b8a42c"
   },
@@ -25,10 +26,10 @@
         "layer": 3,
         "name": "gateway_action_policy",
         "sourceRef": "mdn-foundry/pa/mcp-permissions-matrix.json (shared-owner policy gate)",
-        "mechanism": "In Foundry v0.3.0, objects.owner and resource_grants.subject both bind to principal.owner. When multiple client roles (pa_curator and operator) share one company ledger owner, a server-side Gateway policy gate enforces clientId-to-profile Action/tool allowlists and denylists before createHostApp() executes, returning 403 on unauthorized Actions such as RecordAcceptance."
+        "mechanism": "In Foundry v0.3.0, objects.owner and resource_grants.subject both bind to principal.owner. When multiple client roles (pa_curator and operator) share one company ledger owner, a server-side Gateway policy gate enforces clientId-to-profile Action/tool allowlists and denylists before createHostApp() executes, returning 403 on unauthorized Actions such as RecordAcceptance, ResolveDecision, or CommercialMilestone changes."
       }
     ],
-    "v030ArchitectureNote": "For isolated subjects, Foundry v0.3.0 enforces per-Action apply_action grants natively in Access.action(). For a shared company owner (single-ledger multi-PA deployment), pair native OAuth scopes (blocking pa_readonly writes) with Layer 3 gateway_action_policy (blocking pa_curator from RecordAcceptance and commercial/external actions) until multi-principal workspace tenancy or Scenario Review merge gates are adopted."
+    "v030ArchitectureNote": "For isolated subjects, Foundry v0.3.0 enforces per-Action apply_action grants natively in Access.action(). For a shared company owner (single-ledger multi-PA deployment), pair native OAuth scopes (blocking pa_readonly writes) with Layer 3 gateway_action_policy (blocking pa_curator from RecordAcceptance, ResolveDecision, and commercial/external actions) until multi-principal workspace tenancy or Scenario Review merge gates are adopted."
   },
   "externalSideEffectBoundary": {
     "description": "MDNCompany Ontology Actions never implicitly authorize external communications (email/Feishu/WeChat), contract signing, billing dispatch, or production deployments.",
@@ -40,7 +41,7 @@
   "profiles": {
     "pa_readonly": {
       "displayName": "只读 PA 入口（Dots / Grok / Hermes 只读查询模式）",
-      "description": "仅可读取获准的公司经营对象、承诺、交付版本、验收结论、证据与流程日志；调用任何写 Action、创建 Scenario 或修改服务均在服务端被 403 拒绝。",
+      "description": "仅可读取获准的公司经营对象、承诺、交付版本、验收结论、证据、流程日志及 6 个只读经营查询函数；调用任何写 Action、创建 Scenario 或修改服务均在服务端被 403 拒绝。",
       "clients": [
         { "clientId": "pa-dots-readonly", "entrypoint": "Dots", "transport": "mcp+http" },
         { "clientId": "pa-grok-readonly", "entrypoint": "Grok", "transport": "mcp+http" },
@@ -63,16 +64,26 @@
             "MDNCompany/object/AcceptanceReview",
             "MDNCompany/object/CommitmentStateLog"
           ],
-          "v0_2_0_planned": [
+          "v0_2_0": [
+            "MDNCompany/object/Project",
+            "MDNCompany/object/Commitment",
+            "MDNCompany/object/AcceptanceCriterion",
+            "MDNCompany/object/DeliverableVersion",
+            "MDNCompany/object/Evidence",
+            "MDNCompany/object/AcceptanceReview",
             "MDNCompany/object/Organization",
             "MDNCompany/object/Person",
             "MDNCompany/object/Opportunity",
             "MDNCompany/object/WorkItem",
-            "MDNCompany/object/PendingDecision",
+            "MDNCompany/object/Dependency",
+            "MDNCompany/object/Decision",
             "MDNCompany/object/Asset",
-            "MDNCompany/object/ProjectSummary"
+            "MDNCompany/object/ProjectSummary",
+            "MDNCompany/object/CommercialMilestone",
+            "MDNCompany/object/CommitmentStateLog",
+            "MDNCompany/object/DecisionStatusLog"
           ],
-          "rowAndPropertyControls": "Apply object_policies on ProjectSummary.disclosureLevel (e.g., exclude executive_only if needed) and property_security on sensitive commercial/contact fields."
+          "rowAndPropertyControls": "Apply object_policies on ProjectSummary.disclosureLevel (e.g., filter executive_only when delegating) and property_security on CommercialMilestone.amount / Person.channelRef if restricted."
         },
         "functions": {
           "permission": "execute_function",
@@ -81,9 +92,22 @@
             "MDNCompany/function/CanSubmitDeliverable",
             "MDNCompany/function/CanRecordAcceptance"
           ],
-          "v0_2_0_planned": [
-            "MDNCompany/function/GetCompanyOperatingSummary",
-            "MDNCompany/function/GetProjectDeliverySummary"
+          "v0_2_0": [
+            "MDNCompany/function/ListPendingDecisions",
+            "MDNCompany/function/ListAttentionCommitments",
+            "MDNCompany/function/ListActiveOpportunities",
+            "MDNCompany/function/ListPendingAcceptances",
+            "MDNCompany/function/ListOwnedProductsAndAssets",
+            "MDNCompany/function/GetExecutiveOverview",
+            "MDNCompany/function/CanSubmitDeliverable",
+            "MDNCompany/function/CanRecordAcceptance",
+            "MDNCompany/function/CanAdvanceOpportunityStage",
+            "MDNCompany/function/CanResolveDependency",
+            "MDNCompany/function/CanResolveDecision",
+            "MDNCompany/function/CanPublishProjectSummary",
+            "MDNCompany/function/CanMarkProjectSummaryStale",
+            "MDNCompany/function/CanRevokeProjectSummary",
+            "MDNCompany/function/CanAdvanceCommercialMilestone"
           ]
         },
         "actions": []
@@ -164,7 +188,7 @@
     },
     "pa_curator": {
       "displayName": "受控整理 PA（内部整理 / 交付助手模式）",
-      "description": "可读取获准经营数据，并执行受白名单约束的内部整理写入（创建/更新内部 WorkItem、附加内部 Evidence、报告阻塞或登记待决事项、提交内部交付版本草案）；服务端硬性禁止调用 RecordAcceptance、合同/范围变更、商业条件变更及对外动作。",
+      "description": "可读取获准经营数据，并执行受白名单约束的内部整理写入（创建/更新内部 WorkItem、登记/解除阻塞 Dependency、提交待决 Decision、接收获准 ProjectSummary、提交带内部验证证据的 DeliverableVersion）；服务端硬性禁止调用 RecordAcceptance、ResolveDecision、商业/CRM/款项节点变更及对外动作。",
       "clients": [
         { "clientId": "pa-curator-internal", "entrypoint": "Internal Delivery Assistant", "transport": "mcp+http" },
         { "clientId": "pa-dots-curator", "entrypoint": "Dots (Curator Mode)", "transport": "mcp+http" },
@@ -184,52 +208,83 @@
         "functions": {
           "permission": "execute_function",
           "policy": "read_only_functions_and_allowlisted_action_handlers_only",
-          "exclude": ["MDNCompany/function/RecordAcceptance"]
+          "exclude": [
+            "MDNCompany/function/RecordAcceptance",
+            "MDNCompany/function/ResolveDecision",
+            "MDNCompany/function/RegisterProject",
+            "MDNCompany/function/RecordCommitment",
+            "MDNCompany/function/UpdateProjectDimensions",
+            "MDNCompany/function/RegisterOrganization",
+            "MDNCompany/function/RegisterPerson",
+            "MDNCompany/function/RecordOpportunity",
+            "MDNCompany/function/AdvanceOpportunityStage",
+            "MDNCompany/function/RegisterAsset",
+            "MDNCompany/function/MarkProjectSummaryStale",
+            "MDNCompany/function/RevokeProjectSummary",
+            "MDNCompany/function/RecordCommercialMilestone",
+            "MDNCompany/function/AdvanceCommercialMilestone"
+          ]
         },
         "actions": {
           "permission": "apply_action",
           "policy": "explicit_allowlist_only",
-          "v0_1_0_compat": [
+          "v0_1_0": [
             "MDNCompany/action/SubmitDeliverable"
           ],
-          "v0_2_0_planned": [
-            "MDNCompany/action/CreateWorkItem",
-            "MDNCompany/action/UpdateWorkItem",
-            "MDNCompany/action/AttachEvidence",
-            "MDNCompany/action/ReportBlocker",
-            "MDNCompany/action/RaisePendingDecision",
-            "MDNCompany/action/RecordPendingDecision",
+          "v0_2_0": [
+            "MDNCompany/action/RecordWorkItem",
+            "MDNCompany/action/UpdateWorkItemStatus",
+            "MDNCompany/action/RecordDependency",
+            "MDNCompany/action/ResolveDependency",
+            "MDNCompany/action/RecordDecision",
             "MDNCompany/action/PublishProjectSummary",
             "MDNCompany/action/SubmitDeliverable"
           ],
           "explicitlyExcluded": [
             "MDNCompany/action/RecordAcceptance",
+            "MDNCompany/action/ResolveDecision",
             "MDNCompany/action/RegisterProject",
-            "MDNCompany/action/RecordCommitment"
+            "MDNCompany/action/RecordCommitment",
+            "MDNCompany/action/UpdateProjectDimensions",
+            "MDNCompany/action/RegisterOrganization",
+            "MDNCompany/action/RegisterPerson",
+            "MDNCompany/action/RecordOpportunity",
+            "MDNCompany/action/AdvanceOpportunityStage",
+            "MDNCompany/action/RegisterAsset",
+            "MDNCompany/action/MarkProjectSummaryStale",
+            "MDNCompany/action/RevokeProjectSummary",
+            "MDNCompany/action/RecordCommercialMilestone",
+            "MDNCompany/action/AdvanceCommercialMilestone"
           ]
         }
       },
       "allowedActions": {
         "v0_1_0": ["SubmitDeliverable"],
-        "v0_2_0_planned": [
-          "CreateWorkItem",
-          "UpdateWorkItem",
-          "AttachEvidence",
-          "ReportBlocker",
-          "RaisePendingDecision",
-          "RecordPendingDecision",
+        "v0_2_0": [
+          "RecordWorkItem",
+          "UpdateWorkItemStatus",
+          "RecordDependency",
+          "ResolveDependency",
+          "RecordDecision",
           "PublishProjectSummary",
           "SubmitDeliverable"
         ]
       },
       "deniedActions": [
         "RecordAcceptance",
+        "ResolveDecision",
         "RegisterProject",
         "RecordCommitment",
-        "ApproveCommercialChange",
+        "UpdateProjectDimensions",
+        "RegisterOrganization",
+        "RegisterPerson",
+        "RecordOpportunity",
+        "AdvanceOpportunityStage",
+        "RegisterAsset",
+        "MarkProjectSummaryStale",
+        "RevokeProjectSummary",
         "RecordCommercialMilestone",
-        "SendExternalMessage",
-        "PublishProductionRelease"
+        "AdvanceCommercialMilestone"
       ],
       "actionPolicyMode": "default_deny_outside_allowlist",
       "allowedMcpTools": [
@@ -285,7 +340,7 @@
     },
     "operator": {
       "displayName": "经营操作者（Sonic / Operator）",
-      "description": "公司经营台账主操作者，拥有完整的经营读写权限、RecordAcceptance 独占权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / Machinery Log）。定义发布（manage_definition）建议与日常经营身份分离。",
+      "description": "公司经营台账主操作者，拥有完整的经营读写权限、RecordAcceptance / ResolveDecision / CommercialMilestone 独占权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / Machinery Log）。定义发布（manage_definition）建议与日常经营身份分离。",
       "clients": [
         { "clientId": "sonic-operator", "entrypoint": "Operator CLI / Workbench", "transport": "mcp+http+sdk" },
         { "clientId": "operator-workbench", "entrypoint": "Foundry Workbench", "transport": "http" }
@@ -295,23 +350,34 @@
         "preset": "businessGrants(model)",
         "includes": [
           "view_definition on MDNCompany",
-          "view_objects on all MDNCompany objectTypes",
-          "execute_function on all MDNCompany functionTypes",
-          "apply_action on all MDNCompany actionTypes (including exclusive MDNCompany/action/RecordAcceptance)"
+          "view_objects on all 17 MDNCompany 0.2.0 objectTypes",
+          "execute_function on all 36 MDNCompany 0.2.0 functionTypes",
+          "apply_action on all 21 MDNCompany 0.2.0 actionTypes (including exclusive RecordAcceptance, ResolveDecision, RecordCommercialMilestone, AdvanceCommercialMilestone)"
         ],
         "schemaAdministrationNote": "edit_definition and manage_definition should remain on the dedicated deployment/publisher subject rather than daily interactive PA tokens."
       },
       "exclusiveActions": [
         "RecordAcceptance",
+        "ResolveDecision",
         "RegisterProject",
-        "RecordCommitment"
+        "RecordCommitment",
+        "UpdateProjectDimensions",
+        "RegisterOrganization",
+        "RegisterPerson",
+        "RecordOpportunity",
+        "AdvanceOpportunityStage",
+        "RegisterAsset",
+        "MarkProjectSummaryStale",
+        "RevokeProjectSummary",
+        "RecordCommercialMilestone",
+        "AdvanceCommercialMilestone"
       ],
       "allowedActions": ["*"],
       "auditReadbackEndpoints": [
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/edit_history",
         "POST /ontology/services/execution_trace",
-        "POST /ontology/query (type: CommitmentStateLog)"
+        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog)"
       ],
       "auditReadbackMcpTools": [
         "ontology_list_action_log",
