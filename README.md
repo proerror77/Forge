@@ -10,6 +10,7 @@ Forge 是 ManDoNothing / Operation Front 的企业 AI 顾问业务文件系统�
 |---|---|
 | `OPERATING-SYSTEM.md` | 业务文件系统总规则 |
 | `DOCUMENT-INVENTORY.md` | 当前可用文件、模板和客户工作区索引 |
+| [MDN Foundry 公司经营本体](mdn-foundry/README.md) | 内部经营与交付系统的架构、业务定义和安装验证 |
 | `templates/` | 可复制的标准模板 |
 | `clients/` | 客户专属工作区 |
 | `contracts/` | 主合同、SOW、变更单和签署文件模板 |
