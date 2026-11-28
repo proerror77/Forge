@@ -13,12 +13,12 @@ ManDoNothing 当前并行存在两套经过真实业务验证的本体与工作�
 
 | 体系 | 技术栈与存储 | 当前真实规模与成熟能力 | 核心强项 | 结构性局限 |
 | --- | --- | --- | --- | --- |
-| **Operation Forge CRM**（`operation-forge-ontology`） | Python 引擎（`of_*.py`）+ OWL 2 DL / SHACL（`of-crm*.ttl`）+ 本地 RDF 快照（`data/state.ttl`）+ 飞书 Base 13 表 / 3 看板 | 91 类、32 对象属性、70 数据属性、40 Action、35 Function、6 Interface；**31 客户、43 联系人、30 商机、89 活动、4 交付、5 合作方、3,984 信号（233 已归户）**；19 项每日体检、微信/飞书/邮箱/任务/日历采集与归户、`of_watch` + 快照 diff、提案审批流、`as_of` 时间旅行 | 面向一线 BD/获客的高频信号采集、归户、飞书 Base 双向协作与时间载体（任务/日历）同步；每日自动化运维闭环极成熟 | 以单文件 Turtle + 飞书 Base 为存储，缺乏强事务乐观锁、版本化交付与验收状态机、细粒度多 PA 服务端授权（MCP/A2A）与跨项目联邦抽象 |
+| **Operation Forge CRM**（`operation-forge-ontology`） | Python 引擎（`of_*.py`）+ OWL 2 DL / SHACL（`of-crm*.ttl`）+ 本地 RDF 快照（`data/state.ttl`）+ 飞书 Base 13 表 / 3 看板 | 91 类、32 对象属性、70 数据属性、40 Action、35 Function、6 Interface；当前 `data/state.ttl` 实盘已有 **35 客户、46 联系人、34 商机、95 活动、4 交付、13 合作方**（`ARCHITECTURE-ONEPAGER.md` 2026-11-10 文档基线为 31 客户 / 43 联系人 / 30 商机 / 89 活动 / 4 交付 / 5 合作方、3,984 信号中 233 已归户）；19 项每日体检、微信/飞书/邮箱/任务/日历采集与归户、`of_watch` + 快照 diff、提案审批流、`as_of` 时间旅行 | 面向一线 BD/获客的高频信号采集、归户、飞书 Base 双向协作与时间载体（任务/日历）同步；每日自动化运维闭环极成熟 | 以单文件 Turtle + 飞书 Base 为存储，缺乏强事务乐观锁、版本化交付与验收状态机、细粒度多 PA 服务端授权（MCP/A2A）与跨项目联邦抽象 |
 | **MDNCompany**（`Forge/mdn-foundry/` on Foundry `v0.3.0`） | MDN Man Do Nothing Foundry Engine（TypeScript + Rust Query Kernel + WASM Function Host）+ 独立 PostgreSQL 17 + Gateway（HTTP / MCP / A2A）+ Workbench | `0.1.0` 已打通 `Project → Commitment → DeliverableVersion → AcceptanceReview` 交付验收闭环，并在 NOVA 一期隔离回放中实证验证（乐观锁 409、幂等重放、内部验证不可冒充验收）；`0.2.0` 扩展至全公司经营层 | 强一致 PG17 事务、原生 Machinery 流程状态机、声明式 Guard、服务端 Principal/Scope/Grant 硬权限边界、多 PA（Dots/Grok/Hermes）同源只读与受控写入、Apollo 风格版本锁定安装 | 尚无微信/飞书消息采集器与低摩擦表格看板 UI，不适合在早期直接替代一线 CRM 的高频信号归户工作流 |
 | **Forge 业务文件系统**（`Forge/clients/`） | Git 仓库 Markdown + PDF/DOCX/ZIP 归档 | 标准化客户工作区（`contracts/`、`proposals/`、`invoices/`、`deliverables/`）与 `D / E / A / P / H` 交付闭环模板 | 合同原件、SHA-256 归档、交付索引、验收原话与 POC/交接记录的可审计底稿 | 文件系统是记录与检查流程，不是实时查询与并发写入控制平面 |
 | **独立项目本体**（`EIGOS`、`TOC`、客户独立本体） | 各自独立的 Foundry 安装与 PG17 数据库 | `EIGOS`（生活服务与个人/朋友 PA 协作）、`TOC`（Golf + Conference 双域调度与 TAK/LiveKit 边缘桥接）、客户私有部署 | 领域深度高，独立管理凭据、数据隔离、发布周期与 SLA | 绝不能与公司经营库混表或共享凭据，但公司负责人需要跨项目查看里程碑、阻塞与风险摘要 |
 
-**核心架构问题**：如何让 `MDNCompany` 成为公司统一的“承诺、交付、验收与跨项目经营事实底座”，同时避免破坏 `operation-forge-ontology` 已稳定运行的 31 客户 / 30 商机 / 飞书 Base 协作与多渠道信号采集体系？
+**核心架构问题**：如何让 `MDNCompany` 成为公司统一的“承诺、交付、验收与跨项目经营事实底座”，同时避免破坏 `operation-forge-ontology` 已稳定运行的 35 客户 / 34 商机 / 13 合作方（按 `data/state.ttl` 实盘；2026-11-10 文档基线为 31 客户 / 30 商机）与飞书 Base 协作及多渠道信号采集体系？
 
 ---
 
@@ -151,7 +151,7 @@ flowchart TB
 ## 7. 演进后果与残余风险
 
 - **正面收益**：
-  1. 零停机保护既有 31 客户 / 30 商机 / 飞书 13 表日常运作；
+  1. 零停机保护既有 35 客户 / 34 商机 / 13 合作方（`data/state.ttl` 实盘）与飞书 13 表日常运作；
   2. 交付与验收的强一致状态机和独立证据门禁立即可用于真实客户（如 NOVA 及后续项目）；
   3. 清晰隔离公司经营、项目业务（EIGOS/TOC/客户本体）与个人私域，防止多项目扩展时的模型膨胀与凭据泄露。
 - **已知代价与残余风险**：
