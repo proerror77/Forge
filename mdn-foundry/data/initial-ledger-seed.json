@@ -2,7 +2,7 @@
   "schemaVersion": "mdn-company-ledger-seed-v0.2.0",
   "targetOntology": "MDNCompany",
   "targetOntologyVersion": "0.2.0",
-  "generatedAt": "2026-11-28T10:30:00Z",
+  "generatedAt": "2026-11-28T11:45:00Z",
   "sanitizationPolicy": {
     "readOnlyAudit": true,
     "containsCredentialsOrSecrets": false,
@@ -55,6 +55,8 @@
     },
     "tocProject": {
       "path": "/Users/proerror/Documents/toc",
+      "presalesPrototypePath": "/Users/proerror/Documents/toc/toc-foundry-solution",
+      "classificationStatus": "reclassified_to_lead_opportunity_and_presales_prototype_asset",
       "solutionVersion": "1.0.0",
       "rnsMainHead": "483b571",
       "primaryGitHostHead": "3deaa03"
@@ -67,24 +69,42 @@
     "novaReplayReport": {
       "path": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
       "date": "2026-11-28"
+    },
+    "operatorConfirmation20261128": {
+      "date": "2026-11-28",
+      "operator": "Sonic (MDN Operator)",
+      "confirmations": [
+        {
+          "id": "operator-confirmation:2026-11-28:nova-phase1-closeout",
+          "topic": "NOVA 一期已结案",
+          "summary": "经营操作者（Sonic）于 2026-11-28 明确确认 NOVA 一期已结案；更新 nova-p1-final-closeout-pack 为 fulfilled 并补录操作者确认验收记录，更新 proj-nova-phase1.acceptanceStage 为 accepted；同时如实保留历史飞书发件会话原消息归档仍未自动查回客户侧书面回执的诚实说明"
+        },
+        {
+          "id": "operator-confirmation:2026-11-28:toc-lead",
+          "topic": "TOC 当前仅为 lead 商机",
+          "summary": "经营操作者（Sonic）于 2026-11-28 确认 TOC 当前仅为一个 lead，将 TOC 从 projects[] 与 projectSummaries[] 移出，重分类为 opportunities[] 中的 opp-toc-lead（stage=lead），保留 /Users/proerror/Documents/toc/toc-foundry-solution 为售前技术原型/方案参考资产"
+        }
+      ]
     }
   },
   "summaryCounts": {
-    "organizations": 46,
+    "organizations": 47,
     "crmAccountsCovered": 35,
     "crmPartnersCovered": 13,
     "crmDualIdentityMerged": 3,
-    "opportunities": 34,
-    "opportunitiesActive": 8,
+    "opportunities": 35,
+    "opportunitiesActive": 9,
     "opportunitiesWon": 1,
     "opportunitiesLost": 25,
-    "projects": 3,
+    "projects": 2,
     "cancelledDeliveryCandidates": 3,
     "commitments": 2,
     "assets": 5,
-    "projectSummaries": 3,
+    "projectSummaries": 2,
     "earlyResearchAndDiscussions": 4,
-    "openQuestions": 10
+    "openQuestions": 10,
+    "openQuestionsPending": 8,
+    "openQuestionsResolved": 2
   },
   "organizations": [
     {
@@ -1279,6 +1299,30 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       }
+    },
+    {
+      "id": "org-toc-lead",
+      "name": "TOC（潜在客户主体待确认）",
+      "legalName": "待确认",
+      "aliases": [
+        "Project TOC",
+        "TOC"
+      ],
+      "orgRole": "prospect",
+      "customerStatus": null,
+      "partnerType": null,
+      "partnerStatus": null,
+      "industry": "高尔夫与会议活动运营（待确认）",
+      "notes": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为 lead 商机，潜在委托与签约主体待确认；尚未签约立项，不作为已签约客户。",
+      "provenance": {
+        "sourceSystem": "mdn_operator_confirmation",
+        "sourceId": "operator-confirmation:2026-11-28:toc-lead",
+        "sourceVersion": "operator-confirmation-2026-11-28-v1",
+        "occurredAt": "2026-11-28T19:40:00+08:00",
+        "recordedAt": "2026-11-28T19:45:00+08:00",
+        "confirmationState": "unconfirmed"
+      },
+      "additionalProvenance": []
     }
   ],
   "opportunities": [
@@ -2554,6 +2598,57 @@
       },
       "sourcePricingStatus": "PS_Unpriced",
       "nextAction": "等 [已脱敏邮箱] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）"
+    },
+    {
+      "id": "opp-toc-lead",
+      "name": "TOC — 高尔夫与会议双域调度及 Protocol X 方案（售前 Lead）",
+      "category": "active_opportunity",
+      "organizationId": "org-toc-lead",
+      "stage": "lead",
+      "crmStage": null,
+      "opportunityType": "待确认",
+      "primaryOwner": "Sonic",
+      "businessOwner": "ManDoNothing",
+      "commissioner": "待确认（TOC 潜在委托方主体待确认）",
+      "executor": "ManDoNothing（仅签约后生效；当前为 lead 未签约）",
+      "amountUsd": null,
+      "currency": null,
+      "pricingStatus": "unpriced",
+      "winRate": null,
+      "winRateBasis": null,
+      "riskLevel": "中",
+      "nextActionSummary": "2026-11-28 经营操作者确认当前仅为 lead：待明确潜在客户签约主体、试点范围、报价及商业模式；本地 /Users/proerror/Documents/toc/toc-foundry-solution 仅作售前技术原型与方案参考资产保留，未正式立项前不作为已签约客户交付项目",
+      "nextActionDue": null,
+      "nextActionStatus": "待推进",
+      "closedReason": null,
+      "contractSigned": false,
+      "presalesPrototypeRef": "/Users/proerror/Documents/toc/toc-foundry-solution",
+      "relatedAssetIds": [
+        "asset-toc-foundry-solution"
+      ],
+      "workspaceSnapshotRef": {
+        "workspacePath": "/Users/proerror/Documents/toc",
+        "solutionPackageName": "@toc/foundry-solution",
+        "solutionPackageVersion": "1.0.0",
+        "targetFoundryVersion": "0.2.1",
+        "definitionDigest": "fdf68bebe5a9912b1e7fec54baa2211a2fea56eaaa8a134777ca271247eb074a",
+        "implementationSha256": "879dcfd79534114647fbec730c6173110503e487968f115ffda7df9db374bd99",
+        "rnsMainHead": "483b571",
+        "primaryGitHostPath": "/Users/proerror/Documents/toc/golf-ops-starter",
+        "primaryGitHostHead": "3deaa03"
+      },
+      "dataIsolationBoundary": "售前商机与技术原型限于公司经营层与本地隔离原型环境；未立项签约前不建正式交付项目，亦不挂接 MDNCompany 正式 ProjectSummary",
+      "ipReusePolicy": "本地 toc-foundry-solution 与 Protocol X 原型当前作为售前技术原型/方案参考资产由 ManDoNothing 维护；如后续签约立项另行书面约定 IP 归属与许可",
+      "provenance": {
+        "sourceSystem": "mdn_operator_confirmation",
+        "sourceId": "operator-confirmation:2026-11-28:toc-lead",
+        "sourceVersion": "operator-confirmation-2026-11-28-v1;toc-solution-sha256:fdf68bebe5a9",
+        "occurredAt": "2026-11-28T19:40:00+08:00",
+        "recordedAt": "2026-11-28T19:45:00+08:00",
+        "confirmationState": "confirmed"
+      },
+      "sourcePricingStatus": "PS_Unpriced",
+      "nextAction": "2026-11-28 经营操作者确认当前仅为 lead：待明确潜在客户签约主体、试点范围、报价及商业模式；本地 /Users/proerror/Documents/toc/toc-foundry-solution 仅作售前技术原型与方案参考资产保留，未正式立项前不作为已签约客户交付项目"
     }
   ],
   "projects": [
@@ -2571,7 +2666,7 @@
       "commercialStage": "closed",
       "deliveryStage": "delivered",
       "deploymentStage": "not_applicable",
-      "acceptanceStage": "partial",
+      "acceptanceStage": "accepted",
       "billingStage": "paid",
       "contractRef": {
         "signedAgreementPath": "Forge/clients/nova/20260604205134390.pdf",
@@ -2596,13 +2691,12 @@
         "feishuRecordId": "recvlIDdQQPRak",
         "linkedAccountId": "acc_recvk7RE13eb36",
         "linkedOpportunityId": "opp_recvk7RPbPi1R4",
-        "sourceVersion": "ttl-2026-11-27:724dfd85d537",
+        "sourceVersion": "ttl-2026-11-27:724dfd85d537;operator-confirmation:2026-11-28:nova-phase1-closeout",
         "occurredAt": "2026-06-04T00:00:00+08:00",
-        "recordedAt": "2026-11-28T18:30:00+08:00",
+        "recordedAt": "2026-11-28T19:45:00+08:00",
         "confirmationState": "confirmed"
       },
       "openQuestions": [
-        "8 月最终结案包（SHA-256 b54c8c5b...）缺少客户收悉或可获取的独立证据",
         "首笔 USD 5,000 发票及全部收款水单本地未编目归档",
         "服务方签约法律主体与收款主体 Abundant Wins Limited 的书面对应说明待补充",
         "客户私有 repo 规则落地（E-08）、Multica 持续运行（E-09）与风险整改（E-10）未核实"
@@ -2611,9 +2705,9 @@
       "ipReuseNotes": "通用 SDD/TDD 方法论与模板归 ManDoNothing 可复用；不含源代码/仓库所有权移交，不含 Foundry 引擎商业许可",
       "stageNotes": {
         "commercialStage": "已签约、Phase 1 商机 SS_Won 已闭环（Phase 2 商机 opp_recvqVfI2W0MwD 已于 2026-09-06 关闭 Lost）",
-        "deliveryStage": "五类 SOW 交付包及补充评估已整理发出，CRM 来源状态 PS_Delivered",
+        "deliveryStage": "五类 SOW 交付包及补充评估已整理发出，CRM 来源状态 PS_Delivered，2026-11-28 经营操作者确认一期已结案",
         "deploymentStage": "本阶段不承接生产部署；repo 规则文件仅确认模板交付，客户正式 repo 落地与 Multica 持续运行未核实",
-        "acceptanceStage": "按承诺分项判定：FWA 基准仓库回放达 fulfilled；8 月结案包缺客户收悉独立依据保持 in_review（0 验收记录）；一期整体书面签收待确认",
+        "acceptanceStage": "两项承诺均已达 fulfilled：1) FWA 基准仓库依 Exhibit A A.3(2)&A.7 经客户回传 fork 独立印证；2) 8 月最终结案包于 2026-11-28 经经营操作者（Sonic）明确确认 NOVA 一期已结案并补录独立验收记录（operator-confirmation:2026-11-28:nova-phase1-closeout）。诚实说明：历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息。",
         "billingStage": "CRM 记录 2026-09-25 用户确认尾款全额收到；本地已编目发票 002/003/004 共 $40,000，首笔 $5,000 发票及银行回单本地未归档待确认"
       }
     },
@@ -2664,59 +2758,6 @@
         "deploymentStage": "Beta onboarding 进行中，生产环境用户验收回执待确认",
         "acceptanceStage": "工程 synthetic 回归与真实生产履约严格分离，生产验收待确认",
         "billingStage": "暂无对外商业结算记录，收费模式待确认"
-      }
-    },
-    {
-      "id": "proj-toc",
-      "name": "Project TOC（Protocol X & TOC Foundry Solution）",
-      "kind": "owned_product",
-      "classification": "independent_business_project",
-      "objective": "高尔夫与会议活动双域现场调度、应急通信（Android/Web/RNS/TAK/LiveKit PTT）及基于 MDN Foundry 的 HITL 调度本体方案",
-      "businessOwner": "待确认（技术资产由 ManDoNothing / proerror77 维护，商业归属待确认）",
-      "commissioner": "待确认（本地未见已签合同、SOW 或书面委托方）",
-      "commissionerOrgId": null,
-      "executor": "ManDoNothing / TOC 研发团队",
-      "primaryOwner": "Sonic",
-      "commercialStage": "uncontracted",
-      "deliveryStage": "in_progress",
-      "deploymentStage": "pilot",
-      "acceptanceStage": "not_started",
-      "billingStage": "not_applicable",
-      "repoRef": {
-        "workspacePath": "/Users/proerror/Documents/toc",
-        "solutionPackageName": "@toc/foundry-solution",
-        "solutionPackageVersion": "1.0.0",
-        "targetFoundryVersion": "0.2.1",
-        "definitionDigest": "fdf68bebe5a9912b1e7fec54baa2211a2fea56eaaa8a134777ca271247eb074a",
-        "implementationSha256": "879dcfd79534114647fbec730c6173110503e487968f115ffda7df9db374bd99",
-        "rnsMainHead": "483b571",
-        "primaryGitHostPath": "/Users/proerror/Documents/toc/golf-ops-starter",
-        "primaryGitHostHead": "3deaa03"
-      },
-      "dataIsolationBoundary": "独立 PG17（toc_foundry）、Edge Bridge 与 OpenTAKServer/LiveKit/RNS 通信边界；现场人员位置、航班观测与语音流不进入 MDNCompany，公司侧仅经 ProjectSummary 获取摘要",
-      "ipReusePolicy": "undetermined",
-      "provenance": {
-        "sourceSystem": "toc_foundry",
-        "sourceId": "toc:foundry-solution:1.0.0",
-        "sourceVersion": "sha256:fdf68bebe5a9",
-        "occurredAt": "2026-11-28T13:57:00+08:00",
-        "recordedAt": "2026-11-28T18:30:00+08:00",
-        "confirmationState": "provisional"
-      },
-      "openQuestions": [
-        "商业阶段、客户/委托方主体、是否签约及费用模式全部待确认",
-        "香港试点真实部署与现场验收证据待确认",
-        "golf-ops-starter 未合入 Passkey 分支与 11 个已合入 worktree 清理执行状态待确认",
-        "@toc/foundry-solution 从 Foundry v0.2.1 升级对齐 v0.3.0 的计划待确认"
-      ],
-      "dataScope": "project_restricted",
-      "ipReuseNotes": "底层消费 MDN Foundry 引擎契约；@toc/foundry-solution 与 Protocol X 边缘端的对外 IP 归属与许可条款待确认",
-      "stageNotes": {
-        "commercialStage": "待确认：本地未见已签商业合同、SOW、委托方主体或报价记录",
-        "deliveryStage": "@toc/foundry-solution v1.0.0 与 Protocol X RNS/Foundry Edge Bridge 持续开发中",
-        "deploymentStage": "仓库提及香港试点与本机原型，生产部署与真机验收回执待确认",
-        "acceptanceStage": "待确认：未见正式客户验收标准或验收记录",
-        "billingStage": "待确认：未见报价、开票或收款记录"
       }
     }
   ],
@@ -2802,8 +2843,8 @@
       "recipient": "Nova Technology International Limited / 暖哇科技國際有限公司",
       "primaryOwner": "Sonic",
       "dueCondition": "2026-08-12 范围确认后整理既有一期材料并合理提供最终结案包",
-      "state": "in_review",
-      "criterion": "整合既有一期五类 SOW 交付材料形成最终结案包并有独立依据证明客户可获取或已收悉",
+      "state": "fulfilled",
+      "criterion": "整合既有一期五类 SOW 交付材料形成最终结案包并按合同合理提供条件完成一期结案确认",
       "scopeEvidence": {
         "kind": "confirmed_scope",
         "sourceRef": "feishu-chat:nova-client-coordination-group#pos=323,325; forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
@@ -2829,8 +2870,24 @@
           "recordedAt": "2026-11-28T18:30:00+08:00"
         }
       },
-      "acceptanceReview": null,
-      "evidenceGap": "已发送邮件但飞书投递状态无法查回，且核对期间飞书/微信均未检出客户收悉或确认，故隔离回放保持 in_review、验收记录数为 0",
+      "acceptanceReview": {
+        "result": "accepted",
+        "reviewer": "Sonic (MDN Operator)",
+        "authorityBasis": "2026-11-28 经营操作者确认 NOVA 一期已结案；合同 Exhibit A 采用合理提供条件",
+        "decisionEvidence": {
+          "kind": "acceptance_decision",
+          "sourceRef": "operator-confirmation:2026-11-28:nova-phase1-closeout",
+          "sourceVersion": "operator-confirmation-2026-11-28-v1",
+          "occurredAt": "2026-11-28T19:40:00+08:00",
+          "recordedAt": "2026-11-28T19:45:00+08:00",
+          "sourceSystem": "mdn_operator_confirmation",
+          "sourceId": "operator-confirmation:2026-11-28:nova-phase1-closeout",
+          "confirmationState": "confirmed",
+          "notes": "2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案；历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息"
+        },
+        "scopeCaveat": "历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录；客户私有 repo 规则落地（E-08）、Multica 持续运行（E-09）与风险整改（E-10）仍独立保持未核实状态"
+      },
+      "evidenceGap": "历史飞书发件会话原消息归档仍未自动查回客户侧书面回执；2026-11-28 已依据经营操作者（Sonic）确认记录 NOVA 一期结案并登记独立验收结论，保留历史回执归档备查备注",
       "replayValidationRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md"
     }
   ],
@@ -2887,7 +2944,9 @@
           "version": "0.3.0"
         },
         {
-          "projectId": "proj-toc",
+          "assetId": "asset-toc-foundry-solution",
+          "opportunityId": "opp-toc-lead",
+          "note": "TOC 当前为 lead 商机，该包作为售前技术原型/方案参考资产保留",
           "version": "0.2.1 (target)"
         },
         {
@@ -2987,36 +3046,37 @@
     },
     {
       "id": "asset-toc-foundry-solution",
-      "name": "TOC Foundry Solution 领域本体包",
-      "assetType": "domain_solution_package",
+      "name": "TOC Foundry Solution 售前技术原型与领域方案参考包",
+      "assetType": "presales_prototype_solution_package",
       "canonicalIdentity": "@toc/foundry-solution@1.0.0",
       "localPath": "/Users/proerror/Documents/toc/toc-foundry-solution",
       "version": "1.0.0",
-      "businessOwner": "待确认（技术维护方 ManDoNothing）",
-      "commissioner": "待确认",
-      "executor": "ManDoNothing / TOC 研发团队",
+      "businessOwner": "ManDoNothing（售前技术原型资产；如 TOC 后续立项签约再约定商业归属）",
+      "commissioner": "ManDoNothing（公司内部售前技术原型，关联商机 opp-toc-lead，非已签约客户交付项目）",
+      "executor": "ManDoNothing / TOC 售前研发团队",
       "primaryOwner": "Sonic",
-      "dataIsolationBoundary": "仅含高尔夫/会议双域本体定义与实现绑定，不含现场个人实时数据",
-      "ipReusePolicy": "领域包归属与跨客户复用条款待确认（需先明确 TOC 商业主体与委托方关系）",
+      "linkedOpportunityId": "opp-toc-lead",
+      "dataIsolationBoundary": "仅含高尔夫/会议双域售前本体原型与实现绑定，不含现场个人实时数据；未立项签约前不建正式项目或 ProjectSummary",
+      "ipReusePolicy": "当前作为售前技术原型/方案参考资产由 ManDoNothing 内部维护；如后续 TOC 推进立项签约再书面明确 IP 归属与对外许可条款",
       "provenance": {
         "sourceSystem": "toc_foundry",
         "sourceId": "package:@toc/foundry-solution",
-        "sourceVersion": "sha256:fdf68bebe5a9",
+        "sourceVersion": "sha256:fdf68bebe5a9;operator-confirmation:2026-11-28:toc-lead",
         "occurredAt": "2026-11-28T13:57:00+08:00",
-        "recordedAt": "2026-11-28T18:30:00+08:00",
-        "confirmationState": "provisional"
+        "recordedAt": "2026-11-28T19:45:00+08:00",
+        "confirmationState": "confirmed"
       },
       "openQuestions": [
-        "商业 IP 归属及从 Foundry v0.2.1 升级至 v0.3.0 的排期待确认"
+        "TOC 如从 lead 推进至正式立项签约，须同步明确商业 IP 归属及从 Foundry v0.2.1 升级至 v0.3.0 的排期"
       ],
       "assetKind": "ontology_pack",
       "versionDetail": "1.0.0 (definitionDigest:fdf68bebe5a9)",
-      "owner": "待确认（技术维护方 ManDoNothing）",
+      "owner": "ManDoNothing（售前原型维护方）",
       "maintainer": "Sonic",
-      "reuseScope": "project_bound",
+      "reuseScope": "company_internal",
       "status": "beta",
-      "canonicalRef": "toc/toc-foundry-solution/manifest.json#fdf68bebe5a9",
-      "description": "Project TOC 高尔夫与会议双域 Foundry 业务解决方案包（11 ObjectType / 4 Interface / Machinery / HITL Scenario）。"
+      "canonicalRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json#fdf68bebe5a9",
+      "description": "TOC 售前技术原型与高尔夫/会议双域 Foundry 方案参考包（11 ObjectType / 4 Interface / Machinery / HITL Scenario），对应商机 opp-toc-lead，不作为已签约客户交付项目。"
     }
   ],
   "projectSummaries": [
@@ -3037,36 +3097,28 @@
       "dedupeKey": "eigos-primary::Eigos::eigos:release:v0.2.0::2026-11-28-audit-v1"
     },
     {
-      "id": "ps-toc-2026-11-28",
-      "projectId": "proj-toc",
-      "sourceInstallation": "toc-primary",
-      "sourceOntology": "TOCOperations",
-      "sourceObjectId": "toc:solution:1.0.0",
-      "summaryVersion": "2026-11-28-audit-v1",
-      "summaryKind": "engineering_and_commercial_gap",
-      "summaryText": "Project TOC 已产出 @toc/foundry-solution v1.0.0（11 ObjectType / 4 Interface / HITL Scenario）及 Protocol X RNS/Foundry Edge Bridge (main 483b571)，并完成 14 个 worktree 体检；商业阶段、委托方与合同验收均待确认。",
-      "occurredAt": "2026-11-28T13:57:00+08:00",
-      "recordedAt": "2026-11-28T18:30:00+08:00",
-      "disclosureLevel": "company_internal",
-      "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json",
-      "dedupeKey": "toc-primary::TOCOperations::toc:solution:1.0.0::2026-11-28-audit-v1"
-    },
-    {
       "id": "ps-nova-p1-2026-11-28",
       "projectId": "proj-nova-phase1",
       "sourceInstallation": "forge-validation-replay",
       "sourceOntology": "MDNCompany",
       "sourceObjectId": "del_recvlIDdQQPRak",
-      "summaryVersion": "2026-11-28-audit-v1",
+      "summaryVersion": "2026-11-28-audit-v2",
       "summaryKind": "delivery_and_acceptance_audit",
-      "summaryText": "NOVA Phase 1 SOW #001A ($45,000) 隔离回放完成：FWA 基准仓库依 Exhibit A A.3(2)&A.7 达 fulfilled（1 条验收记录）；8 月结案包仅证发件、缺客户收悉独立依据，保持 in_review（0 条验收记录）；CRM 记尾款已收，二期商机已 Lost。",
-      "occurredAt": "2026-11-28T00:00:00+08:00",
-      "recordedAt": "2026-11-28T18:30:00+08:00",
+      "summaryText": "NOVA Phase 1 SOW #001A ($45,000) 两项承诺均已达 fulfilled：1) FWA 基准仓库依 Exhibit A A.3(2)&A.7 经客户回传 fork 独立印证；2) 8 月结案包经 2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案并补录独立验收记录（历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据操作者确认记录）；CRM 记尾款已收，二期商机已 Lost。",
+      "occurredAt": "2026-11-28T19:40:00+08:00",
+      "recordedAt": "2026-11-28T19:45:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
-      "dedupeKey": "forge-validation-replay::MDNCompany::del_recvlIDdQQPRak::2026-11-28-audit-v1"
+      "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md#operator-confirmation:2026-11-28:nova-phase1-closeout",
+      "dedupeKey": "forge-validation-replay::MDNCompany::del_recvlIDdQQPRak::2026-11-28-audit-v2"
+    }
+  ],
+  "deferredProjectSummaries": [
+    {
+      "formerId": "ps-toc-2026-11-28",
+      "linkedOpportunityId": "opp-toc-lead",
+      "linkedAssetId": "asset-toc-foundry-solution",
+      "reason": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为 lead 商机，已移出 projects[] 与正式 projectSummaries[]，避免回放时产生悬空项目引用；待 TOC 正式立项后再挂接独立项目本体 ProjectSummary。"
     }
   ],
   "earlyResearchAndDiscussions": [
@@ -3115,33 +3167,43 @@
     {
       "id": "OQ-01",
       "severity": "P0",
+      "status": "resolved",
       "category": "commercial_ownership",
       "relatedEntityIds": [
-        "proj-toc",
+        "opp-toc-lead",
+        "org-toc-lead",
         "asset-toc-foundry-solution"
       ],
-      "summary": "Project TOC 缺少商业合同、委托方主体、报价与验收记录，商业阶段与项目归属（自有产品 vs 客户交付）待确认。",
-      "recommendedResolution": "由经营负责人确认 TOC 商业身份与签约主体，在获得书面依据前保持 commercialStage=unconfirmed。"
+      "summary": "TOC 商业归属与阶段确认（原暂归正式项目，需确认是否为自有产品、客户交付或售前商机）。",
+      "recommendedResolution": "已由经营操作者确认当前为 lead；后续如推进正式立项再补齐签约主体、合同范围、报价与验收标准。",
+      "resolvedAt": "2026-11-28T19:40:00+08:00",
+      "resolvedBy": "Sonic (MDN Operator)",
+      "resolution": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为一个 lead 商机，已从 projects[] 与 projectSummaries[] 移出并重分类为 opp-toc-lead（stage=lead），本地 /Users/proerror/Documents/toc/toc-foundry-solution 保留为售前技术原型/方案参考资产；后续如推进立项再补签约主体与范围。"
     },
     {
       "id": "OQ-02",
       "severity": "P0",
+      "status": "resolved",
       "category": "acceptance_evidence",
       "relatedEntityIds": [
         "proj-nova-phase1",
         "nova-p1-final-closeout-pack"
       ],
-      "summary": "NOVA 8 月最终结案包（SHA-256 b54c8c5b...）仅有发件记录，无飞书投递成功状态或客户收悉确认，隔离回放保持 in_review。",
-      "recommendedResolution": "决定是否向客户补取书面收悉确认，或在台账中长期保留独立收悉证据缺口，不将其改写为 fulfilled。"
+      "summary": "NOVA 一期 8 月最终结案包（SHA-256 b54c8c5b...）结案确认与历史发件回执核对。",
+      "recommendedResolution": "已由经营操作者于 2026-11-28 确认 NOVA 一期结案闭环；保留历史飞书发件会话原消息归档未自动查回客户侧书面回执的备查备注。",
+      "resolvedAt": "2026-11-28T19:40:00+08:00",
+      "resolvedBy": "Sonic (MDN Operator)",
+      "resolution": "2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案，已补录独立验收记录（operator-confirmation:2026-11-28:nova-phase1-closeout）并将 nova-p1-final-closeout-pack 更新为 fulfilled、proj-nova-phase1.acceptanceStage 更新为 accepted。备查备注：历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次闭环系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息。"
     },
     {
       "id": "OQ-03",
       "severity": "P0",
+      "status": "pending",
       "category": "ip_licensing",
       "relatedEntityIds": [
         "asset-mdn-foundry",
         "proj-eigos",
-        "proj-toc"
+        "asset-toc-foundry-solution"
       ],
       "summary": "MDN Foundry v0.3.0 为 proerror77 专有授权，未经事先书面同意禁止商业运营与客户交付。",
       "recommendedResolution": "起草并归档仓库所有者向 ManDoNothing 法律主体的书面商业使用与客户交付授权协议。"
@@ -3149,6 +3211,7 @@
     {
       "id": "OQ-04",
       "severity": "P1",
+      "status": "pending",
       "category": "legal_and_billing",
       "relatedEntityIds": [
         "proj-nova-phase1",
@@ -3160,6 +3223,7 @@
     {
       "id": "OQ-05",
       "severity": "P1",
+      "status": "pending",
       "category": "cross_source_drift",
       "relatedEntityIds": [
         "org-acc_recvk8Hl7gVcan",
@@ -3172,6 +3236,7 @@
     {
       "id": "OQ-06",
       "severity": "P1",
+      "status": "pending",
       "category": "crm_data_hygiene",
       "relatedEntityIds": [
         "org-acc_reczz28aaOaKk7pq",
@@ -3185,6 +3250,7 @@
     {
       "id": "OQ-07",
       "severity": "P1",
+      "status": "pending",
       "category": "product_governance",
       "relatedEntityIds": [
         "proj-eigos",
@@ -3196,6 +3262,7 @@
     {
       "id": "OQ-08",
       "severity": "P2",
+      "status": "pending",
       "category": "brand_and_deployment",
       "relatedEntityIds": [
         "asset-mdn-website",
@@ -3207,26 +3274,30 @@
     {
       "id": "OQ-09",
       "severity": "P2",
+      "status": "pending",
       "category": "repo_hygiene",
       "relatedEntityIds": [
         "asset-operation-forge-crm",
-        "proj-toc"
+        "asset-toc-foundry-solution",
+        "opp-toc-lead"
       ],
-      "summary": "operation-forge-ontology 目录未纳入 Git 版本控制；TOC 11 个已合入 worktree 清理与 Foundry v0.3.0 升级排期待确认。",
-      "recommendedResolution": "为 CRM 仓库建立快照哈希校验或版本控制；核实 TOC 清理脚本执行与 Passkey 分支合入。"
+      "summary": "operation-forge-ontology 目录未纳入 Git 版本控制；TOC 售前原型仓 11 个已合入 worktree 清理与 Foundry v0.3.0 升级排期待确认。",
+      "recommendedResolution": "为 CRM 仓库建立快照哈希校验或版本控制；核实 TOC 原型仓清理脚本执行与 Passkey 分支合入。"
     },
     {
       "id": "OQ-10",
       "severity": "P2",
+      "status": "pending",
       "category": "prospect_legal_entity",
       "relatedEntityIds": [
         "org-acc_reczz28SPLoX9vsF",
         "org-acc_local-310847655db74e5526c8",
         "org-acc_reczz28X6wQAHYJJ",
         "org-acc_reczz28X70vYikOd",
-        "org-acc_reczz28YzY5G7FWE"
+        "org-acc_reczz28YzY5G7FWE",
+        "org-toc-lead"
       ],
-      "summary": "5 个活跃商机的目标方工商法定全称或签约主体均未确认。",
+      "summary": "6 个活跃商机（含 TOC lead）的目标方工商法定全称或签约主体均未确认。",
       "recommendedResolution": "进入正式合同/SOW 阶段前完成主体尽调并回填 Organization.legalName。"
     }
   ]
