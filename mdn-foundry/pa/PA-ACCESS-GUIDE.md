@@ -1,200 +1,170 @@
-# Dots / Grok / Hermes 接入 MDN Foundry（PA MCP / SDK 指南）
+# MDNCompany 0.3.0 多入口 PA 受控接入、动态安全与 Scoped OSDK 指南
 
-本指南定义 Dots、Grok、Hermes 等个人/团队 PA 接入 `MDNCompany` 本体（运行于 **MDN Foundry `v0.3.0`**，源码提交 `5b8a42c`）的统一协议、认证与服务端硬权限边界。配套权限矩阵见 [mcp-permissions-matrix.json](mcp-permissions-matrix.json)，自动化端到端验证脚本见 [verify-pa-mcp.mjs](verify-pa-mcp.mjs)。
+本指南定义 Dots、Grok、Hermes 及垂直角色 PA（销售 / 交付 / 高管看板 / 受控整理助手）接入 **`MDNCompany 0.3.0`**（运行于 **MDN Foundry `v0.3.0`**，源码提交 `5b8a42c`）的统一协议、最小权限子集、Fail-Closed 动态安全边界、Scoped OSDK 绑定与 HITL Scenario Review 闭环。
 
-## 1. 架构总览：多入口共享同一事实底座
+配套文件：
+- 权限矩阵与角色子集定义：[mcp-permissions-matrix.json](mcp-permissions-matrix.json)（`schemaVersion: 2.0.0`）
+- 角色子集强类型 OSDK 封装：[scoped-osdk.mjs](scoped-osdk.mjs)
+- 服务端 Fail-Closed 策略与原生安全配置宿主：[resident-host.mjs](../deploy/resident-host.mjs)
+- 自动化端到端安全与 HITL 验证套件：[verify-pa-mcp.mjs](verify-pa-mcp.mjs)
 
-Dots、Grok、Hermes 均不维护独立的经营状态副本，也不直接读/写 PostgreSQL 或客户交付目录。三者通过同一个 Foundry `v0.3.0` Gateway 访问当前已激活（active）的 `MDNCompany` release 与 projection：
+---
+
+## 1. 架构总览：四层 Fail-Closed 纵深防御
+
+所有 PA 均不维护独立经营状态副本，也不直连 PostgreSQL 或客户目录，统一通过 Foundry `v0.3.0` Gateway 访问当前已激活（active）的 `MDNCompany 0.3.0` release 与 projection：
 
 ```mermaid
 flowchart LR
-    Dots["Dots PA\nclientId: pa-dots-readonly"] --> Gate["Gateway + Action Policy Gate"]
-    Grok["Grok PA\nclientId: pa-grok-readonly"] --> Gate
-    Hermes["Hermes PA\nclientId: pa-hermes-readonly"] --> Gate
-    Curator["受控整理 PA\nclientId: pa-curator-internal"] --> Gate
-    Sonic["经营操作者 Sonic\nclientId: sonic-operator"] --> Gate
-    Gate --> Host["MDN Foundry v0.3.0 Gateway\nPOST /mcp · /ontology/* · /a2a"]
-    Host --> Access["Runtime Access\nOAuth Scopes + resource_grants"]
-    Access --> PG[("MDNCompany 专属 PostgreSQL 17\nobjects · links · actions · edit_history")]
+    Sales["Sales PA\npa-sales-readonly"] --> Gate["Layer 3: Fail-Closed Policy Gate\nresident-host.mjs"]
+    Delivery["Delivery PA\npa-delivery-readonly"] --> Gate
+    Exec["Executive / Dots / Grok / Hermes\npa-executive-readonly · pa-*-readonly"] --> Gate
+    Curator["Curator PA\npa-curator-internal"] --> Gate
+    Reviewer["HITL Reviewer\nsonic-operator-reviewer\nowner: sonic-reviewer"] --> Gate
+    Sonic["Operator\nsonic-operator\nowner: sonic"] --> Gate
+    Unknown["Unregistered clientId"] -. "403 Fail-Closed" .-> Gate
+    Gate --> Host["Layer 1: Foundry v0.3.0 Gateway\nOAuth Scopes · /mcp · /ontology/*"]
+    Host --> Access["Layer 2: Runtime Access\nresource_grants · object_policies · property_security"]
+    Access --> PG[("PostgreSQL 17\nobjects · links · scenarios · edit_history")]
 ```
 
-一致性保障来自引擎本身：
-1. **单发布源**：每次读回均绑定同一活动发布哈希 `release` 与定义摘要 `definitionDigest`（可通过 `GET /health` 或 MCP `describe_ontology` 核对）。
-2. **对象修订与证据同源**：`Commitment.revision`、`DeliverableVersion.version`、`DeliverableVersion.artifactRef` 及关联 `Evidence`（`sourceRef`、`sourceVersion`、`occurredAt`、`recordedAt`）全部直接从同一 `owner` 视图的 PostgreSQL 投影实时查询，无客户端私有缓存分叉。
-3. **写操作原子性与乐观并发**：所有变更必须经过发布后的 Action 提交，带 `requestId` 幂等键和 `expectedRevision` 修订检查；提交后自动落盘 `actions`、`action_changes`、`edit_history` 与 `CommitmentStateLog`。
+### 四层服务端硬边界（绝不依赖 Prompt）
+
+1. **Layer 1 — OAuth Transport Scopes（Gateway 硬门禁）**：
+   - 所有只读 PA Token 仅含 `ontology:read`，不含 `ontology:write` / `tasks:write`；任何写端点、Scenario 或写服务均被 `requireScope()` 直接拦截返回 `403`。
+2. **Layer 2 — Foundry 原生行级与字段级安全（PostgreSQL 级强制执行）**：
+   - `eigos.resource_grants`：精确控制 `view_definition`、`view_objects`、`view_property`、`execute_function`、`apply_action`。
+   - `eigos.object_policies` + `eigos.security_memberships`：
+     - `ProjectSummary` 强制按 `disclosureLevel` 的 `member` 组策略过滤——无 `executive_only` 组的主体在 SQL `WHERE` 阶段即不可见 `executive_only` 摘要，`read_object` 直接抛 `PermissionDenied (403)`。
+     - `Project` 按 `dataScope`（`null` 或 `member` 组策略）过滤——无 `client_confidential` 组的主体在 SQL 层不可见客户机密项目。
+   - `eigos.property_security`：保护 `CommercialMilestone.amount`、`CommercialMilestone.invoiceRef`、`CommercialMilestone.paymentEvidenceRef` 与 `Person.channelRef`；缺乏显式 `view_property` 授权的主体读取这些字段时由引擎原生置为 `null`。
+3. **Layer 3 — Fail-Closed Gateway 子集与响应脱敏门禁（`resident-host.mjs`）**：
+   - **P0 Fail-Closed**：任何已认证 Token，只要其 `clientId` **未注册**于 `mcp-permissions-matrix.json`，在 HTTP 与 MCP 均立即返回 **`403 Forbidden`**，绝不放行。
+   - **共享 Owner 场景完整对齐**：在多 PA 共享同一公司台账 `owner: "sonic"` 时，对每个请求与响应强制执行角色最小子集白名单（ObjectType / Interface / Link / Function / Action / MCP Tool）、阻断批量 JSON-RPC 偷渡、阻断针对脱敏字段的 `where`/`filter`/`orderBy`/`aggregate_set` 侧信道枚举（403）、阻断受限角色调用 `execute_ontology` Code Mode 旁路（403）、并在 `/ontology/query`、`/ontology/services/read_object`、`/ontology/services/follow_links`、`/ontology/services/evaluate_set`、`/ontology/services/explore_graph`、`/ontology/functions`（含 `GetExecutiveOverview`）与 `/mcp` 全路径强制过滤 `executive_only` 摘要、`client_confidential` 项目与敏感字段。
+4. **Layer 4 — HITL Scenario Review 审批合入闭环**：
+   - 受控整理助手 `pa_curator` 无法直接对现网修改商机/组织/项目维度等高影响字段，也无法直接调用 `MergeScenarioProposal` 或自批自审；必须在持久化 Scenario 内起草变更，通过 `SubmitScenarioReviewForMerge` 邀请独立主体 `sonic-reviewer`（`clientId: sonic-operator-reviewer`）核对精确 diff 快照并调用 `ApproveAndMergeScenarioReview` 原子合入。
 
 ---
 
-## 2. Foundry `v0.3.0` 真实端点与认证机制
+## 2. 最小权限角色子集矩阵（`MDNCompany 0.3.0`）
 
-以下路由直接核对自 `MDN-Man-Do-Nothing-Foundry/apps/gateway/host.ts`、`auth.ts` 与 `packages/sdk/`：
+新接入场景应按职责选用最窄角色子集；原有 `pa_readonly`（`pa-dots-readonly` / `pa-grok-readonly` / `pa-hermes-readonly`）保留作为兼容别名，但默认开启全部行级与字段级脱敏保护：
 
-### 2.1 Gateway 端点清单
+| Profile | 推荐 `clientId` | `owner` | 最小对象/函数子集 | 行级可见性 | 字段级脱敏（强制 `null`） | 写入与 Scenario 策略 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `pa_sales_readonly` | `pa-sales-readonly` | `sonic` | `Organization`, `Person`, `Opportunity`, `OpportunityStageLog`, `Evidence`, `Project`, `ProjectSummary`；函数限 `ListActiveOpportunities` 等 3 个 | 隐藏 `executive_only` 摘要；隐藏 `client_confidential` 与 `project_restricted` 项目 | `Person.channelRef`（`CommercialMilestone` 整表 `403`） | 全部写 Action 与 Scenario `403` |
+| `pa_delivery_readonly` | `pa-delivery-readonly` | `sonic` | `Project`, `Commitment`, `AcceptanceCriterion`, `DeliverableVersion`, `Evidence`, `AcceptanceReview`, `WorkItem`, `Dependency`, `Decision`, `Asset`, `ProjectSummary`, `Organization`, `Person`, `CommitmentStateLog`, `DecisionStatusLog`；函数限交付/待决/验收/资产 4 个 | 隐藏 `executive_only` 摘要；允许查看交付 `client_confidential` 项目 | `Person.channelRef`（`Opportunity` / `CommercialMilestone` 整表 `403`） | 全部写 Action 与 Scenario `403` |
+| `pa_executive_readonly` | `pa-executive-readonly` | `sonic` | 15 类经营对象 + 4 个 Machinery ProcessLog + 6 个看板只读函数 | 隐藏 `executive_only` 摘要；拒绝 `GetExecutiveOverview(includeExecutiveOnly:true)` (`403`) | `CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}`, `Person.channelRef` | 全部写 Action 与 Scenario `403` |
+| `pa_readonly`（兼容别名） | `pa-dots-readonly`<br>`pa-grok-readonly`<br>`pa-hermes-readonly` | `sonic` | 同 `pa_executive_readonly`（向后兼容 Dots/Grok/Hermes） | 隐藏 `executive_only` 摘要；隐藏 `client_confidential` 项目 | `CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}`, `Person.channelRef` | 全部写 Action 与 Scenario `403` |
+| `pa_curator` | `pa-curator-internal` | `sonic` | 15 类经营对象 + `OntologyScenario` + 4 个 ProcessLog | 隐藏 `executive_only` 摘要；拒绝 `includeExecutiveOnly:true` | `CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}`, `Person.channelRef` | 现网仅放行 7 个内部整理 Action + `SubmitScenarioReview*`；Scenario 内可起草 8 个高影响更新提案；`RecordAcceptance` / `ResolveDecision` / `CommercialMilestone` / `MergeScenarioProposal` / `Approve*` / `merge_branch` 一律 `403` |
+| `operator_reviewer` | `sonic-operator-reviewer` | `sonic-reviewer`（独立审阅主体） | 全量只读审阅视图 + Scenario Review 服务 | 完整可见待审提案与关联上下文 | 无脱敏（用于人工核验真实 diff） | 仅放行 `ApproveScenarioReview` / `ApproveAndMergeScenarioReview` / `RejectScenarioReview`；禁止直接写业务对象 |
+| `operator` | `sonic-operator` | `sonic` | 全量 20 个 ObjectTypes / 5 个 Interfaces / 49 个 LinkTypes / 61 个 Functions / 38 个 Actions | 完整可见（含 `executive_only` 与 `client_confidential`） | 无脱敏 | 完整独占治理权限 + 全量审计回读 |
 
-| 协议 | 端点 | 所需 Scope / 认证 | 用途 |
-| --- | --- | --- | --- |
-| Health / 发现 | `GET /health`、`GET /.well-known/oauth-protected-resource`、`GET /.well-known/agent-card.json` | 公开（无鉴权） | 校验当前 `ontologyRelease`、`definitionDigest` 与 OAuth/A2A 元数据 |
-| 身份回查 | `GET /identity` | Bearer Token | 回读 Gateway 解析后的 `{ owner, scopes, clientId }` |
-| **MCP（主力 PA 入口）** | **`POST /mcp`**（Streamable HTTP；`GET /mcp` 返回 `405 Allow: POST`） | Bearer Token + 工具级 Scope | 暴露 `describe_ontology`、`query_ontology`、`execute_ontology`、`evaluate_ontology`、`apply_ontology_action`、`ontology_*` 服务工具 |
-| HTTP 只读 | `GET /ontology`、`POST /ontology/query`、`POST /ontology/functions` | `ontology:read` | 获取权限裁剪后的定义、查询对象/链接、调用只读 Function |
-| HTTP 写入 | `POST /ontology/actions` | `ontology:write` + `apply_action` grant | 提交已发布的 Action（须含 `action`、`requestId`、`input`） |
-| HTTP 平台服务 | `POST /ontology/services/:operation` | 按服务区分 `ontology:read` / `ontology:write` | `read_object`、`follow_links`、`list_action_log`、`edit_history`、`execution_trace`、`validate_action` 等 |
-| A2A | `POST /a2a`（须带请求头 `A2A-Version: 1.0`） | Bearer Token + `tasks:*` / `ontology:write` | 异步 Agent 任务编排（`SendMessage` / `GetTask` / `CancelTask`） |
-
-> 注意：`host.ts` 强制校验 `Host` 头与 `PUBLIC_URL` 的主机名一致，并拒绝非 `PUBLIC_URL` 的浏览器 `Origin`（返回 `403`）。
-
-### 2.2 认证与 Principal 映射（`apps/gateway/auth.ts`）
-
-生产环境必须使用 `EIGOS_AUTH_MODE=jwt`（仅 `RS256`、`ES256`、`EdDSA`，校验 `exp`、`iat`、`sub`、`tenant_id`、`scope`）：
-- `owner = sha256(canonical([issuer, tenant_id, sub]))`
-- `scopes = payload.scope.split(/\s+/).filter(Boolean)`
-- `clientId = payload.client_id ?? payload.azp`（长度 1–200，**将写入 `actions.executor_id` 与 `edit_history.executor_id` 用于操作者审计归因**）
-
-本地回环隔离验证可使用 `EIGOS_AUTH_MODE=development`（或测试中向 `createHostApp(..., verify)` 注入多 Principal 解析器）。
-
-### 2.3 SDK 接入方式（`@mdn-foundry/sdk`）
-
-Foundry `v0.3.0` 提供两类官方 TypeScript 客户端：
-1. **`OntologyClient`（`packages/sdk/client.ts`）**：面向确定性 HTTP 调用（CLI、批处理、内部整理脚本、操作者审计台）：
-   ```ts
-   import { OntologyClient } from '@mdn-foundry/sdk';
-
-   const client = new OntologyClient({
-     baseUrl: 'https://foundry.internal.example',
-     token: () => fetchScopedAccessToken('pa-dots-readonly', ['ontology:read']),
-     ontology: 'MDNCompany',
-   });
-
-   const { items: commitments } = await client.query({ type: 'Commitment', where: { state: 'in_review' } });
-   ```
-2. **`PersonalAgentClient`（`packages/sdk/pa-client.ts`）**：面向 PA 客户端，其中 `query()` 直接使用 `@modelcontextprotocol/client` 的 `StreamableHTTPClientTransport` 连接 `${baseUrl}/mcp` 调用 `query_ontology`，A2A 任务通过 `/a2a` 提交。
+> **为什么共享 Owner 下的受限 PA 禁用 `execute_ontology`（Code Mode）？**  
+> 在共享 `owner: "sonic"` 模式下，`execute_ontology` 运行在 `owner` 的完整数据库上下文中且可返回任意自定义 JSON 结构，外层策略网关无法对任意拼接字符串实施防泄漏审计。因此受限角色统一使用受策略保护的 `query_ontology`、`ontology_read_object`、`ontology_follow_links`、`ontology_evaluate_set`、`ontology_aggregate_set` 与 `evaluate_ontology`；仅 `operator`（或采用独立 `owner` + 原生 PG `object_policies`/`property_security` 的隔离部署）可安全启用 `execute_ontology`。
 
 ---
 
-## 3. Dots / Grok / Hermes 接入配置与标准查询流
+## 3. Role-Scoped Typed OSDK（`scoped-osdk.mjs`）使用指南
 
-### 3.1 身份与 Scope 分配
+`mdn-foundry/pa/scoped-osdk.mjs` 提供绑定到 **`MDNCompany 0.3.0` + 固定 `definitionDigest` + 角色子集清单** 的轻量客户端封装，并可直接联动 Foundry `v0.3.0` 原生 `packages/sdk/generate.js` 输出角色裁剪版 TypeScript `Bindings`：
 
-三个 PA 入口在默认只读模式下**必须各自使用独立的 OAuth Client ID**（便于审计与单端吊销），但读取同一个公司台账 `owner`：
+```js
+import { createScopedOntologyClient, generateScopedTypeBindings } from './scoped-osdk.mjs';
 
-| 入口 | 推荐 `clientId` | OAuth `scopes` | 写 Action 行为 |
-| --- | --- | --- | --- |
-| Dots（只读） | `pa-dots-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
-| Grok（只读） | `pa-grok-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
-| Hermes（只读） | `pa-hermes-readonly` | `ontology:read` | 服务端返回 `403`；可调用 6 个只读经营查询函数（`GetExecutiveOverview` 等） |
-| 内部整理助手（受控） | `pa-curator-internal` | `ontology:read ontology:write` | 仅放行 7 个内部整理 Action（`RecordWorkItem` / `UpdateWorkItemStatus` / `RecordDependency` / `ResolveDependency` / `RecordDecision` / `PublishProjectSummary` / `SubmitDeliverable`）；`RecordAcceptance`、`ResolveDecision` 及商业/款项/CRM Action 一律返回 `403` |
-| Sonic（经营操作者） | `sonic-operator` | `ontology:read ontology:write tasks:read tasks:write` | 完整 21 个经营 Action 写权限 + `RecordAcceptance` / `ResolveDecision` / `CommercialMilestone` 独占权限 + 全量审计回读 |
+const salesClient = await createScopedOntologyClient({
+  baseUrl: 'http://127.0.0.1:4780',
+  token: () => process.env.MDN_SALES_PA_TOKEN,
+  profile: 'pa_sales_readonly',
+  expectedOntology: 'MDNCompany',
+  expectedVersion: '0.3.0',
+  expectedDefinitionDigest: 'bc0b3bf832b54da1406fd63cb3a6f26045b874afa179118fdde5844ffd50922c',
+});
 
-### 3.2 MCP 客户端配置模板（Dots / Grok / Hermes 通用）
+// 1. 强契约校验（核对 /health definitionDigest 与 /identity clientId）
+await salesClient.verifyContract();
 
-任何支持 MCP Streamable HTTP（`POST /mcp`）的宿主（Dots / Grok / Hermes）均可采用同一配置结构，仅替换独立颁发的 Bearer Token：
+// 2. 子集内对象查询 + 原生 Object Set Search Around (traverse)
+const activeDeals = await salesClient.objects.Opportunity.list({ where: { stage: 'proposal' } });
+const dealOrgs = await salesClient.objects.Opportunity
+  .where({ stage: 'proposal' })
+  .traverse('organization')
+  .evaluate();
 
-```json
-{
-  "mcpServers": {
-    "mdn-company": {
-      "transport": "streamable-http",
-      "url": "https://<gateway-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer ${MDN_PA_READONLY_TOKEN}"
-      }
-    }
-  }
-}
+// 3. 越界访问在客户端立即抛 ScopeBoundaryError；即使绕过 SDK 直调 HTTP，服务端仍返回 403
+// salesClient.objects.CommercialMilestone -> throws ScopeBoundaryError
+// salesClient.actions.RecordAcceptance    -> throws ScopeBoundaryError
 ```
 
-### 3.3 推荐只读查询流（确保版本与证据一致）
+导出角色裁剪版 TypeScript 类型绑定：
 
-1. **发现当前定义与摘要**：调用 `describe_ontology`（不带参数获取目录索引和 `definition` 摘要，或带 `names: ["Project", "Commitment", "DeliverableVersion", "Evidence", "AcceptanceReview"]` 读取精确字段契约）。
-2. **读取在办承诺**：调用 `query_ontology`，例如：
+```js
+const tsSource = await generateScopedTypeBindings({
+  engineDir: '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine',
+  document: publishedDocument,
+  definitionDigest,
+  profile: 'pa_sales_readonly',
+});
+```
+
+---
+
+## 4. HITL Scenario Review 审批合入标准闭环
+
+当 `pa_curator` 需要提出现网受限的高影响变更（例如更新商机赢单率/跟进计划 `UpdateOpportunityDetails`、修订组织画像 `UpdateOrganizationProfile` 或项目维度 `UpdateProjectDimensions`）时，严格按以下 4 步执行：
+
+1. **创建持久化 Scenario（`pa_curator`）**：调用 MCP `create_scenario`（`kind: "persisted"`），获得 `{ id: scenarioId, revision: 1 }`。
+2. **在隔离 Scenario 内起草变更（`pa_curator`）**：调用 `apply_ontology_action` 并携带 `scenarioId`（例如 `UpdateOpportunityDetails`），现网数据保持不变，Scenario 推进至 `revision: 2`。尝试在 Scenario 内起草 `RecordAcceptance` / `ResolveDecision` / `AdvanceCommercialMilestone` 仍会被网关 `403` 拦截。
+3. **提交审批并绑定唯一合法合入动作（`pa_curator`）**：调用 `apply_ontology_action` 执行 `SubmitScenarioReviewForMerge`：
    ```json
    {
-     "query": {
-       "type": "Commitment",
-       "where": { "state": "in_review" }
+     "action": "SubmitScenarioReviewForMerge",
+     "requestId": "curator-submit-<slug>",
+     "input": {
+       "id": "<scenarioId>",
+       "revision": 2,
+       "reviewers": ["sonic-reviewer"],
+       "merge": {
+         "action": "MergeScenarioProposal",
+         "input": { "scenarioId": "<scenarioId>", "expectedRevision": 3 }
+       }
      }
    }
    ```
-3. **调用 `MDNCompany 0.2.0` 只读经营查询函数（无需写权限，仅需 `ontology:read`）**：通过 MCP `evaluate_ontology`（或 HTTP `POST /ontology/functions`）一键拉取经营首页五问：
-   - `GetExecutiveOverview`（聚合全部经营指标与待办）
-   - `ListPendingDecisions`（待决定事项）
-   - `ListAttentionCommitments`（未兑现且受阻或临近到期的承诺）
-   - `ListActiveOpportunities`（推进中商机）
-   - `ListPendingAcceptances`（已内部验证、等待正式验收的交付版本）
-   - `ListOwnedProductsAndAssets`（自有产品目标与公司资产台账）
-4. **沿图关系回查当前版本与证据**：调用 `ontology_follow_links`（或使用 `execute_ontology` 在单次只读 Code Mode 中组合最多 12 次查询，减少多轮往返）：
-   - `Commitment` → `scopeEvidence`（范围确认来源 `confirmed_scope`）
-   - `Commitment` → `deliveryVersions`（全部交付版本与 `currentDeliveryId`）
-   - `DeliverableVersion` → `verification`（内部验证证据 `internal_verification`）
-   - `DeliverableVersion` → `review` → `decisionEvidence`（独立验收结论与 `acceptance_decision` 证据）
-   - `Commitment` → `stateLogs`（`CommitmentStateLog` 流程状态变迁）与 `Decision` → `statusLogs`（`DecisionStatusLog`）
-5. **回答用户时必须附带**：`Commitment.revision`、当前 `DeliverableVersion.version` 与 `artifactRef`、以及对应 `Evidence.sourceRef` / `sourceVersion` / `occurredAt`。若无独立 `acceptance_decision` 证据，**不得**将内部验证表述为“客户已验收”。
+   > 注意：`merge.input.expectedRevision` 必须为提交后的新修订号 `revision + 1`；`pa_curator` 无法邀请自己，也无法直接调用 `MergeScenarioProposal` 或 `ApproveAndMergeScenarioReview`（均返回 `403`）。
+4. **独立人工审阅者检查 Diff 并原子合入（`operator_reviewer`，`owner: "sonic-reviewer"`）**：
+   - 调用 `ontology_pending_scenario_reviews` 查看待审列表；
+   - 调用 `ontology_inspect_scenario_review({ id: scenarioId })` 逐字段核验 `before`/`after`、`conflicts: false` 与精确哈希 `snapshot`；
+   - 调用 `apply_ontology_action` 执行 `ApproveAndMergeScenarioReview({ id: scenarioId, revision: 3, snapshot })`；
+   - Foundry 原子批准并把提案合入 `owner: "sonic"` 的现网账本，同时在 `edit_history` 中记录 `action: "MergeScenarioProposal"`、`executor: { kind: "client", id: "sonic-operator-reviewer" }`。
 
 ---
 
-## 4. 服务端硬边界：为什么绝不能只靠 Prompt 限制 PA 权限
+## 5. 标准只读查询流与审计回读（`MDNCompany 0.3.0`）
 
-仅在 System Prompt 或 Agent 指令中写“请勿调用 `RecordAcceptance` / 请勿修改数据”**不是安全控制**：
-- 外部文档、邮件、聊天记录或客户消息可能触发间接提示词注入（Indirect Prompt Injection）；
-- 长对话上下文压缩后，模型可能遗忘软约束或误判工具语义；
-- 不同 PA 宿主（Dots / Grok / Hermes）的插件层或重试逻辑可能直接拼装工具调用参数。
-
-因此，所有权限边界必须在服务端强制执行，形成**三层纵深防御**（详见 [mcp-permissions-matrix.json](mcp-permissions-matrix.json)）：
-
-1. **第一层：OAuth Transport Scopes（Gateway 硬门禁）**
-   - 只读 PA 的 Token 仅包含 `ontology:read`，不含 `ontology:write` 与 `tasks:write`。
-   - 调用 `POST /ontology/actions`、MCP `apply_ontology_action` / `complete_with_action` / `create_scenario` 或任何写 `ontology_*` 服务时，Gateway 在进入 runtime 前直接执行 `requireScope(p, 'ontology:write')` 并返回 **`403`**（MCP 返回 `isError: true` 且 `structuredContent.status = 403`）。
-   - 同时，缺少 `ontology:write + tasks:write` 时，`host.ts` 根本不会为该会话注册 `execute_ontology_action` 工具。
-
-2. **第二层：Foundry Runtime `resource_grants`（PostgreSQL 细粒度资源授权）**
-   - `packages/runtime/access.ts` 对每次读/写逐项核验 `view_definition`、`view_objects`、`view_property`、`execute_function`、`apply_action` 与 `dispatch_source`。
-   - 若主体缺少 `apply_action` on `MDNCompany/action/RecordAcceptance`，即使拥有 `ontology:write`，`Access.action()` 仍会抛出 `PermissionDenied`（**`403`**）。
-   - 敏感对象或字段可进一步在 PostgreSQL 配置 `object_policies`（如按 `disclosureLevel` 过滤 `ProjectSummary`）和 `property_security`（屏蔽敏感字段）。
-
-3. **第三层：共享 Owner 场景下的 Gateway Action Policy Gate（针对 `v0.3.0` 架构边界的显式加固）**
-   - **如实记录 Foundry `v0.3.0` 的当前边界**：在 `v0.3.0` 中，`objects.owner` 与 `resource_grants.subject` 均以 `principal.owner` 为键（且开启 `EIGOS_ENFORCE_OWNER_RLS=true` 后由 PG RLS 强制按 `owner` 隔离）。
-   - 这意味着：如果受控整理 PA（`pa_curator`）与经营操作者（`operator`）需要在**同一个公司台账 `owner`** 上协作（整理 PA 为 Sonic 的项目创建/更新 `WorkItem`、附加内部 `Evidence` 或提交内部草案），仅靠 `resource_grants` 无法把同一个 `owner` 拆成两套 `apply_action` 集合。
-   - **当前推荐落地方式（零引擎魔改、立即可用）**：在 Foundry Gateway 入口层挂载基于 [mcp-permissions-matrix.json](mcp-permissions-matrix.json) 的服务端 Policy Gate（Express 中间件或前置 `agentgateway` 策略层），按已验证的 `(clientId, scopes)` 解析角色：
-     - `pa_curator` 仅放行白名单内的内部整理 Action；任何不在白名单内的 Action（尤其是 `RecordAcceptance`、`RegisterProject`、`RecordCommitment` 及商业/外部变更动作）在 HTTP `/ontology/actions`、批量 `/ontology/services/apply_action_batch`、MCP `apply_ontology_action` / `complete_with_action` / `execute_ontology_action` 以及 `/a2a` 上一律直接返回 **`403`**。
-   - **后续演进路径**：待公司进入多成员协作阶段，可结合 Foundry 原生的 **Scenario Review**（`create_scenario` → `invite_scenario_reviewers` → 操作者 `ApproveAndMergeScenarioReview`）或引擎层将 `workspace/tenant` 与 `principal.subject` 解耦，使跨身份协作和原生按用户 `resource_grants` 一体化。
-
-4. **对外副作用隔离红线**
-   - 即使操作者具备 `MDNCompany` 写权限，对外发送消息/邮件、商务条件变更、生产环境发布仍须遵守 `AGENTS.md` 与 Foundry `dispatch_source` + `ActionConfirmation`（`webhookApprovalCapability`）审批机制，绝不因 PA 接入而自动获得对外执行权。
+1. **版本与证据回查**：
+   - `Commitment` → `currentDelivery` Link（已取代 `0.2.0` 的 `currentDeliveryId` 字符串字段）→ `verification` / `review` → `decisionEvidence`；
+   - `Commitment` → `criteria`（1:N 验收标准）与 `scopeEvidence`；
+   - 优先使用原生 Object Set（`ontology_evaluate_set` / `ontology_aggregate_set` + `traverse`）执行跨对象图遍历与聚合，减少 N+1 往返。
+2. **经营操作者审计回读（`sonic-operator`）**：
+   - `ontology_list_action_log`：全量 Action 提交收据与 release 绑定；
+   - `ontology_edit_history`：逐修订属性 `before`/`after` 快照与精确 `executor.id`（区分 `pa-curator-internal`、`sonic-operator-reviewer` 与 `sonic-operator`）；
+   - `ontology_execution_trace`：因果链追踪；
+   - **4 个 Machinery ProcessLog**：`CommitmentStateLog`、`DecisionStatusLog`、`OpportunityStageLog`、`CommercialMilestoneStatusLog`。
 
 ---
 
-## 5. 经营操作者（Sonic）审计回读方式
-
-Foundry `v0.3.0` 在 Action 提交事务内原子记录审计证据，操作者（需 `ontology:read`，追踪执行链还需 `tasks:read`）可通过四条互补路径回读：
-
-| 审计维度 | HTTP 端点 | MCP 工具 | 回读字段与核查点 |
-| --- | --- | --- | --- |
-| **Action 流水** | `POST /ontology/services/list_action_log` | `ontology_list_action_log` | `release`、`items[].{ requestId, action, appliedAt, executorKind }`；核查是否出现异常 Action 或非预期 release 写入 |
-| **对象级变更与执行者归因** | `POST /ontology/services/edit_history` | `ontology_edit_history` | 传 `{ object: { type, id } }`；逐修订回读 `before` / `after` 属性快照、`action`、`requestId` 与 **`executor: { kind, id }`（其中 `id` 即发起请求的 `clientId`）**，精确区分是 `pa-curator-internal` 还是 `sonic-operator` 所写 |
-| **因果执行追踪** | `POST /ontology/services/execution_trace` | `ontology_execution_trace` | 传 `{ requestId }` 或 `{ taskId }`（需 `ontology:read + tasks:read`）；追查关联 Scenario、审批快照、外部 Source 调用及读取依赖 |
-| **Machinery 流程日志** | `POST /ontology/query`（`type: "CommitmentStateLog"`） | `query_ontology` / `ontology_follow_links`（`stateLogs`） | 核对承诺每次状态跃迁（`open → in_review → needs_changes → fulfilled`）的顺序与绑定 `release` |
-
----
-
-## 6. 自动化端到端验证
-
-运行 [verify-pa-mcp.mjs](verify-pa-mcp.mjs) 即可在回环临时 PostgreSQL 17 + 真实 Foundry `v0.3.0` Gateway（含真实 MCP Streamable HTTP 客户端）上复现全部验收场景：
+## 6. 自动化端到端安全验收
 
 ```sh
-# 方式 A：脚本自动拉起并清理临时 Docker postgres:17 容器
-node mdn-foundry/pa/verify-pa-mcp.mjs /Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine
-
-# 方式 B：复用已启动的回环临时 PG17（口令须为 synthetic-only）
-MDN_TEST_DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:5432/postgres" \
-  node mdn-foundry/pa/verify-pa-mcp.mjs /Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine
-
-# 方式 C：指定外部/集成后的 mdn-foundry 目录（兼容 0.1.0 与 0.2.0）
-node mdn-foundry/pa/verify-pa-mcp.mjs /Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine /path/to/mdn-foundry
+node mdn-foundry/pa/verify-pa-mcp.mjs \
+  /Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine \
+  "$PWD/mdn-foundry"
 ```
 
-验证覆盖：
-1. Dots / Grok / Hermes 三个独立只读 MCP 客户端读回完全一致的 `Commitment`、`DeliverableVersion`、`Evidence` 与 `CommitmentStateLog`；
-2. 三个只读 PA 在 HTTP `/ontology/actions` 与 MCP `apply_ontology_action` / `create_scenario` 上均被服务端 `403` 拒绝；
-3. Foundry `v0.3.0` 原生 `resource_grants` 缺少 `apply_action:MDNCompany/action/RecordAcceptance` 时直接返回 `403`；
-4. 共享公司台账的受控整理 PA 允许执行白名单内部整理动作，但调用 `RecordAcceptance` 在 HTTP 与 MCP 均被 `403` 拒绝；
-5. 经营操作者 `sonic-operator` 正常完成 `RecordAcceptance`，三只读 PA 立即读回 `fulfilled` 与独立验收证据，操作者通过 `list_action_log` 与 `edit_history` 回读完整 `executor.id`（`clientId`）归因。
+验证套件在临时回环 Docker PostgreSQL 17（口令 `synthetic-only`，结束后自动清理）与真实 Foundry `v0.3.0` Gateway 上完整验证：
+1. 未注册 `clientId` 在 HTTP 与 MCP 全部 Fail-Closed `403`；
+2. 共享 Owner 网关层 + Foundry 原生 SQL 层（`object_policies` / `property_security` / `security_memberships` / `resource_grants`）双重验证：`executive_only` `ProjectSummary` 彻底隐藏、`client_confidential` `Project` 按角色隔离、`CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}` 与 `Person.channelRef` 置空脱敏、侧信道过滤/聚合与 Code Mode 旁路均 `403`；
+3. `pa_sales_readonly` / `pa_delivery_readonly` 最小子集越权 `403` 及 `scoped-osdk.mjs` 摘要锁定、Search Around 与裁剪 TS Bindings 生成；
+4. 批量 JSON-RPC 偷渡阻断、`pa_curator` 白名单内部整理与独占动作 `403`；
+5. `pa_curator → sonic-operator-reviewer` 完整 HITL Scenario Review（起草 → 提审 → 禁止自批/直合 → 独立审阅 Diff → `ApproveAndMergeScenarioReview` 原子合入 → `edit_history` 归因）闭环。
