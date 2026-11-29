@@ -87,7 +87,7 @@ export function createGatewayClient(baseUrl, token) {
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(30_000),
     });
     const text = await response.text();
     let data = null;
@@ -629,8 +629,8 @@ export function buildEvaluationTrialFromLiveObjects({
     {
       kind: 'check',
       name: 'AssertZeroBlockedCommitments',
-      function: 'GetExecutiveOverview',
-      path: ['attentionCommitments', 'blockedCount'],
+      function: 'ListAttentionCommitments',
+      path: ['blockedCount'],
       input: {
         referenceTime: { value: referenceTime },
         withinDays: { value: 14 },
@@ -712,9 +712,9 @@ export function buildEvaluationTrialFromLiveObjects({
   const metrics = [
     {
       name: 'activeUsdPipeline',
-      function: 'GetExecutiveOverview',
-      path: ['activeOpportunities', 'totalsByCurrency', 0, 'totalAmount'],
-      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+      function: 'ListActiveOpportunities',
+      path: ['totalsByCurrency', 0, 'totalAmount'],
+      input: {},
     },
     {
       name: 'qualifiedOpportunitiesCount',
@@ -730,14 +730,14 @@ export function buildEvaluationTrialFromLiveObjects({
     },
     {
       name: 'pendingDecisionsCount',
-      function: 'GetExecutiveOverview',
-      path: ['pendingDecisions', 'count'],
-      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+      function: 'ListPendingDecisions',
+      path: ['count'],
+      input: {},
     },
     {
       name: 'blockedCommitmentsCount',
-      function: 'GetExecutiveOverview',
-      path: ['attentionCommitments', 'blockedCount'],
+      function: 'ListAttentionCommitments',
+      path: ['blockedCount'],
       input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
     },
     {
@@ -1077,7 +1077,7 @@ export async function provisionAdvancedCapabilities(options = {}) {
       savedSuite = await client.service('save_evaluation_suite', {
         id: existingSuite.id,
         revision: existingSuite.revision,
-        requestId: CAPABILITY_RESOURCE_IDS.evaluationSuite.requestId,
+        requestId: `${CAPABILITY_RESOURCE_IDS.evaluationSuite.requestId}-r${existingSuite.revision + 1}`,
         name: CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
         machinerySet: activeOppsSet.id,
         trial,

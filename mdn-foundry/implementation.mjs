@@ -72,6 +72,15 @@ const nowIso = context =>
     ? SCENARIO_EVAL_TIMESTAMP
     : new Date().toISOString();
 
+async function allOrSerial(tasks) {
+  if (scenarioEvalClock.getStore()) {
+    const out = [];
+    for (const task of tasks) out.push(await task());
+    return out;
+  }
+  return Promise.all(tasks.map(task => task()));
+}
+
 function withScenarioEvaluation(fn) {
   const wrapped = (input, context) => {
     const inEval = Boolean(context?.scenarioEvaluation);
@@ -229,7 +238,7 @@ async function batchFollow(objects, items, linkName) {
       return result;
     }
   }
-  const followed = await Promise.all(unique.map(r => objects.follow(r, linkName)));
+  const followed = await allOrSerial(unique.map(r => () => objects.follow(r, linkName)));
   for (let i = 0; i < unique.length; i += 1) {
     result.set(unique[i].id, followed[i] ?? []);
   }
@@ -906,9 +915,9 @@ async function canPublishProjectSummary(input, { objects }) {
     },
   });
   if (existing.length === 0) return true;
-  const [[existingProj], [existingEvidence]] = await Promise.all([
-    objects.follow(existing[0].ref, 'project'),
-    objects.follow(existing[0].ref, 'evidence'),
+  const [[existingProj], [existingEvidence]] = await allOrSerial([
+    () => objects.follow(existing[0].ref, 'project'),
+    () => objects.follow(existing[0].ref, 'evidence'),
   ]);
   return summaryContentMatches(existing[0], existingProj?.ref.id ?? null, existingEvidence ?? null, input);
 }
@@ -1106,9 +1115,9 @@ function makeCrmSourceProjection(objectType, allowedFields) {
 
 async function listPendingDecisions({ projectId } = {}, { objects }) {
   const decisions = await objects.queryAll({ type: 'Decision', where: { status: 'pending' } });
-  const [projectsByDec, decidersByDec] = await Promise.all([
-    batchFollow(objects, decisions, 'project'),
-    batchFollow(objects, decisions, 'deciderPerson'),
+  const [projectsByDec, decidersByDec] = await allOrSerial([
+    () => batchFollow(objects, decisions, 'project'),
+    () => batchFollow(objects, decisions, 'deciderPerson'),
   ]);
   const items = [];
   for (const decision of decisions) {
@@ -1138,18 +1147,18 @@ async function listPendingDecisions({ projectId } = {}, { objects }) {
 async function listAttentionCommitments({ projectId, withinDays = 14, referenceTime } = {}, { objects }) {
   const refMs = Date.parse(referenceTime ?? nowIso());
   const horizonMs = refMs + withinDays * 24 * 60 * 60 * 1000;
-  const [commitments, activeDeps] = await Promise.all([
-    objects.queryAll({ type: 'Commitment' }),
-    objects.queryAll({ type: 'Dependency', where: { status: 'active' } }),
+  const [commitments, activeDeps] = await allOrSerial([
+    () => objects.queryAll({ type: 'Commitment' }),
+    () => objects.queryAll({ type: 'Dependency', where: { status: 'active' } }),
   ]);
   const openCommitments = commitments.filter(c => c.properties.state !== 'fulfilled');
 
-  const [blockedCommitmentsByDep, depOwnersByDep, projectsByComm, ownersByComm, recipientsByComm] = await Promise.all([
-    batchFollow(objects, activeDeps, 'blockedCommitment'),
-    batchFollow(objects, activeDeps, 'blockerOwnerPerson'),
-    batchFollow(objects, openCommitments, 'project'),
-    batchFollow(objects, openCommitments, 'ownerPerson'),
-    batchFollow(objects, openCommitments, 'recipientOrg'),
+  const [blockedCommitmentsByDep, depOwnersByDep, projectsByComm, ownersByComm, recipientsByComm] = await allOrSerial([
+    () => batchFollow(objects, activeDeps, 'blockedCommitment'),
+    () => batchFollow(objects, activeDeps, 'blockerOwnerPerson'),
+    () => batchFollow(objects, openCommitments, 'project'),
+    () => batchFollow(objects, openCommitments, 'ownerPerson'),
+    () => batchFollow(objects, openCommitments, 'recipientOrg'),
   ]);
 
   const blockersByCommitment = new Map();
@@ -1220,10 +1229,10 @@ async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {},
   const allOpps = await objects.queryAll({ type: 'Opportunity', ...(stage ? { where: { stage } } : {}) });
   const stageFiltered = allOpps.filter(opp => stage || !OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage));
 
-  const [orgsByOpp, ownersByOpp, contactsByOpp] = await Promise.all([
-    batchFollow(objects, stageFiltered, 'organization'),
-    batchFollow(objects, stageFiltered, 'ownerPerson'),
-    batchFollow(objects, stageFiltered, 'primaryContact'),
+  const [orgsByOpp, ownersByOpp, contactsByOpp] = await allOrSerial([
+    () => batchFollow(objects, stageFiltered, 'organization'),
+    () => batchFollow(objects, stageFiltered, 'ownerPerson'),
+    () => batchFollow(objects, stageFiltered, 'primaryContact'),
   ]);
 
   const currencyTotals = new Map();
@@ -1272,11 +1281,11 @@ async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {},
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {
   const commitments = await objects.queryAll({ type: 'Commitment', where: { state: 'in_review' } });
-  const [projectsByComm, deliveriesByComm, ownersByComm, recipientsByComm] = await Promise.all([
-    batchFollow(objects, commitments, 'project'),
-    batchFollow(objects, commitments, 'currentDelivery'),
-    batchFollow(objects, commitments, 'ownerPerson'),
-    batchFollow(objects, commitments, 'recipientOrg'),
+  const [projectsByComm, deliveriesByComm, ownersByComm, recipientsByComm] = await allOrSerial([
+    () => batchFollow(objects, commitments, 'project'),
+    () => batchFollow(objects, commitments, 'currentDelivery'),
+    () => batchFollow(objects, commitments, 'ownerPerson'),
+    () => batchFollow(objects, commitments, 'recipientOrg'),
   ]);
 
   const candidates = [];
@@ -1293,9 +1302,9 @@ async function listPendingAcceptances({ projectId } = {}, { objects }) {
     deliveries.push(delivery);
   }
 
-  const [reviewsByDelivery, verificationsByDelivery] = await Promise.all([
-    batchFollow(objects, deliveries, 'review'),
-    batchFollow(objects, deliveries, 'verification'),
+  const [reviewsByDelivery, verificationsByDelivery] = await allOrSerial([
+    () => batchFollow(objects, deliveries, 'review'),
+    () => batchFollow(objects, deliveries, 'verification'),
   ]);
 
   const items = [];
@@ -1327,9 +1336,9 @@ async function listPendingAcceptances({ projectId } = {}, { objects }) {
 }
 
 async function listOwnedProductsAndAssets({ assetKind, reuseScope } = {}, { objects }) {
-  const [projects, allAssets] = await Promise.all([
-    objects.queryAll({ type: 'Project', where: { kind: 'owned_product' } }),
-    objects.queryAll({ type: 'Asset' }),
+  const [projects, allAssets] = await allOrSerial([
+    () => objects.queryAll({ type: 'Project', where: { kind: 'owned_product' } }),
+    () => objects.queryAll({ type: 'Asset' }),
   ]);
 
   const [
@@ -1340,14 +1349,14 @@ async function listOwnedProductsAndAssets({ assetKind, reuseScope } = {}, { obje
     ownerPersonsByProject,
     commissionersByProject,
     executorsByProject,
-  ] = await Promise.all([
-    batchFollow(objects, allAssets, 'project'),
-    batchFollow(objects, allAssets, 'ownerOrg'),
-    batchFollow(objects, allAssets, 'maintainerPerson'),
-    batchFollow(objects, projects, 'businessOwnerOrg'),
-    batchFollow(objects, projects, 'primaryOwnerPerson'),
-    batchFollow(objects, projects, 'commissionerOrg'),
-    batchFollow(objects, projects, 'executorOrg'),
+  ] = await allOrSerial([
+    () => batchFollow(objects, allAssets, 'project'),
+    () => batchFollow(objects, allAssets, 'ownerOrg'),
+    () => batchFollow(objects, allAssets, 'maintainerPerson'),
+    () => batchFollow(objects, projects, 'businessOwnerOrg'),
+    () => batchFollow(objects, projects, 'primaryOwnerPerson'),
+    () => batchFollow(objects, projects, 'commissionerOrg'),
+    () => batchFollow(objects, projects, 'executorOrg'),
   ]);
 
   const assetCountByProject = new Map();
@@ -1419,15 +1428,15 @@ async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, c
     ownedProductsAndAssetsRaw,
     activeSummaries,
     milestones,
-  ] = await Promise.all([
-    objects.queryAll({ type: 'Project' }),
-    listPendingDecisions({}, context),
-    listAttentionCommitments({ referenceTime, withinDays }, context),
-    listActiveOpportunities({}, context),
-    listPendingAcceptances({}, context),
-    listOwnedProductsAndAssets({}, context),
-    objects.queryAll({ type: 'ProjectSummary', where: { status: 'active' } }),
-    objects.queryAll({ type: 'CommercialMilestone' }),
+  ] = await allOrSerial([
+    () => objects.queryAll({ type: 'Project' }),
+    () => listPendingDecisions({}, context),
+    () => listAttentionCommitments({ referenceTime, withinDays }, context),
+    () => listActiveOpportunities({}, context),
+    () => listPendingAcceptances({}, context),
+    () => listOwnedProductsAndAssets({}, context),
+    () => objects.queryAll({ type: 'ProjectSummary', where: { status: 'active' } }),
+    () => objects.queryAll({ type: 'CommercialMilestone' }),
   ]);
 
   const restrictedProjectIds = includeRestricted
@@ -1435,9 +1444,9 @@ async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, c
     : new Set(allProjects.filter(p => p.properties.dataScope === 'client_confidential').map(p => p.ref.id));
 
   const [projectsBySummary, projectsByMilestone] = restrictedProjectIds.size > 0
-    ? await Promise.all([
-        batchFollow(objects, activeSummaries, 'project'),
-        batchFollow(objects, milestones, 'project'),
+    ? await allOrSerial([
+        () => batchFollow(objects, activeSummaries, 'project'),
+        () => batchFollow(objects, milestones, 'project'),
       ])
     : [new Map(), new Map()];
 
