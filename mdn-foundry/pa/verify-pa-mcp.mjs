@@ -757,10 +757,95 @@ try {
   }, 'token-sales');
   assert.equal(oraclePersonWhere.status, 403, `Redacted Person.channelRef where oracle must be 403`);
 
+  // P0 Regression: aggregate_set MUST block traverse & Interface bypasses for redacted properties AND row-policy-protected types (HTTP & MCP)
+  const traverseMilestoneAgg = {
+    set: {
+      op: 'traverse',
+      set: { op: 'query', query: { type: 'Project' } },
+      path: [{ link: 'commercialMilestones' }],
+    },
+    metrics: { leaked: { op: 'sum', property: 'amount' } },
+  };
+  const traversePeopleAgg = {
+    set: {
+      op: 'traverse',
+      set: { op: 'query', query: { type: 'Organization' } },
+      path: [{ link: 'people' }],
+    },
+    groupBy: ['channelRef'],
+    metrics: { total: { op: 'count' } },
+  };
+  const traverseSummariesAgg = {
+    set: {
+      op: 'traverse',
+      set: { op: 'query', query: { type: 'Project' } },
+      path: [{ link: 'summaries' }],
+    },
+    metrics: { total: { op: 'count' } },
+  };
+  const interfaceAgg = {
+    set: { op: 'query', query: { type: 'ProvenanceTracked' } },
+    metrics: { total: { op: 'count' } },
+  };
+
+  for (const [label, token, mcpClient] of [
+    ['pa_readonly(dots)', 'token-dots', mcpDots],
+    ['pa_executive_readonly', 'token-executive', mcpExecutive],
+    ['pa_curator', 'token-curator', mcpCurator],
+  ]) {
+    assert.equal(
+      (await httpCall('/ontology/services/aggregate_set', traverseMilestoneAgg, token)).status,
+      403,
+      `${label} HTTP traverse->commercialMilestones sum(amount) must be 403`,
+    );
+    const mcpMsAgg = await mcpClient.call('ontology_aggregate_set', traverseMilestoneAgg);
+    assert.equal(mcpMsAgg.isError, true);
+    assert.equal(mcpMsAgg.status, 403, `${label} MCP traverse->commercialMilestones sum(amount) must be 403`);
+
+    assert.equal(
+      (await httpCall('/ontology/services/aggregate_set', traversePeopleAgg, token)).status,
+      403,
+      `${label} HTTP traverse->people groupBy(channelRef) must be 403`,
+    );
+    const mcpPeopleAgg = await mcpClient.call('ontology_aggregate_set', traversePeopleAgg);
+    assert.equal(mcpPeopleAgg.isError, true);
+    assert.equal(mcpPeopleAgg.status, 403, `${label} MCP traverse->people groupBy(channelRef) must be 403`);
+
+    assert.equal(
+      (await httpCall('/ontology/services/aggregate_set', traverseSummariesAgg, token)).status,
+      403,
+      `${label} HTTP traverse->summaries count must be 403`,
+    );
+    const mcpSumAgg = await mcpClient.call('ontology_aggregate_set', traverseSummariesAgg);
+    assert.equal(mcpSumAgg.isError, true);
+    assert.equal(mcpSumAgg.status, 403, `${label} MCP traverse->summaries count must be 403`);
+
+    assert.equal(
+      (await httpCall('/ontology/services/aggregate_set', interfaceAgg, token)).status,
+      403,
+      `${label} HTTP interface ProvenanceTracked aggregate_set must be 403`,
+    );
+    const mcpIfaceAgg = await mcpClient.call('ontology_aggregate_set', interfaceAgg);
+    assert.equal(mcpIfaceAgg.isError, true);
+    assert.equal(mcpIfaceAgg.status, 403, `${label} MCP interface ProvenanceTracked aggregate_set must be 403`);
+  }
+
+  // Also verify pa_sales_readonly cannot leak via traverse->summaries or interface aggregate_set,
+  // while safe concrete ProjectSummary aggregate_set excludes executive_only (count === 1)
+  assert.equal((await httpCall('/ontology/services/aggregate_set', traverseSummariesAgg, 'token-sales')).status, 403);
+  assert.equal((await httpCall('/ontology/services/aggregate_set', interfaceAgg, 'token-sales')).status, 403);
+  const safeSummaryAgg = await httpCall('/ontology/services/aggregate_set', {
+    set: { op: 'query', query: { type: 'ProjectSummary' } },
+    metrics: { total: { op: 'count' } },
+  }, 'token-dots');
+  assert.equal(safeSummaryAgg.status, 200, JSON.stringify(safeSummaryAgg));
+  assert.equal(safeSummaryAgg.data.count, 1, 'Safe concrete ProjectSummary aggregate_set must exclude executive_only');
+
   verifiedCases.push(
     'p0-gateway-executive-only-project-summary-hidden-across-http-and-mcp',
     'p0-gateway-client-confidential-project-visibility-enforced',
     'p0-gateway-sensitive-properties-redacted-and-oracles-blocked-403',
+    'p0-gateway-aggregate-set-traverse-and-interface-bypasses-blocked-403',
   );
 
   // =========================================================================
