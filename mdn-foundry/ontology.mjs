@@ -1,3 +1,19 @@
+import {
+  MILESTONE_LEGAL_TRANSITIONS,
+  MILESTONE_TERMINAL_STATUSES,
+  OPPORTUNITY_ACTIVE_STAGES,
+  OPPORTUNITY_LEGAL_TRANSITIONS,
+  OPPORTUNITY_TERMINAL_STAGES,
+} from './implementation.mjs';
+
+export {
+  MILESTONE_LEGAL_TRANSITIONS,
+  MILESTONE_TERMINAL_STATUSES,
+  OPPORTUNITY_ACTIVE_STAGES,
+  OPPORTUNITY_LEGAL_TRANSITIONS,
+  OPPORTUNITY_TERMINAL_STAGES,
+};
+
 const text = { type: 'string', minLength: 1, maxLength: 2000 };
 const longText = { type: 'string', minLength: 1, maxLength: 8000 };
 const id = { type: 'string', minLength: 1, maxLength: 200 };
@@ -84,7 +100,6 @@ export const sharedProperties = [
   { apiName: 'recordedAt', description: '首次记录时间（创建后不可篡改）', schema: timestamp, required: false },
   { apiName: 'updatedAt', description: '最后更新时间', schema: timestamp, required: false },
   { apiName: 'confirmationState', description: '确认状态', schema: confirmationState, required: false },
-  { apiName: 'primaryOwner', description: '主负责人显示名（规范归属请优先遍历 Person 链接）', schema: text, required: false },
   { apiName: 'dueAt', description: '结构化到期时间', schema: timestamp, required: false },
 ];
 
@@ -119,16 +134,54 @@ const provenanceInterfaceMapping = (overrides = {}) => ({
   actions: {},
 });
 
-const ownedRecordInterfaceMapping = (ownerProp = 'primaryOwner', ownerLink = 'ownerPerson') => ({
-  properties: { primaryOwner: ownerProp },
-  links: { ownerPerson: ownerLink },
+const accountableInterfaceMapping = (personLink) => ({
+  properties: {},
+  links: { accountablePerson: personLink },
   actions: {},
 });
+
+const provenanceInput = {
+  sourceSystem: id,
+  sourceId: id,
+  sourceVersion: text,
+  occurredAt: timestamp,
+  confirmationState,
+};
+const provenanceInputKeys = Object.keys(provenanceInput);
+
+const recordBlockerInterfaceParams = record({
+  id: key,
+  name: text,
+  kind: dependencyKind,
+  target: ref(),
+  reason: text,
+  project: ref('Project'),
+  blockerOwnerPerson: ref('Person'),
+  ...provenanceInput,
+}, ['project', 'blockerOwnerPerson', ...provenanceInputKeys]);
 
 const blockableInterfaceMapping = () => ({
   properties: { id: 'id', name: 'name' },
   links: { blockingDependencies: 'blockingDependencies' },
-  actions: {},
+  actions: {
+    recordBlocker: {
+      action: 'RecordDependency',
+      parameters: {
+        id: 'id',
+        name: 'name',
+        kind: 'kind',
+        target: 'blockedTarget',
+        reason: 'reason',
+        project: 'project',
+        blockerOwnerPerson: 'blockerOwnerPerson',
+        sourceSystem: 'sourceSystem',
+        sourceId: 'sourceId',
+        sourceVersion: 'sourceVersion',
+        occurredAt: 'occurredAt',
+        confirmationState: 'confirmationState',
+      },
+    },
+  },
 });
 
 export const interfaceTypes = [
@@ -149,14 +202,12 @@ export const interfaceTypes = [
     actions: {},
   },
   {
-    apiName: 'OwnedRecord',
-    description: '具备明确主负责人显示名与规范 Person 归属链接的经营或执行对象接口',
-    properties: {
-      primaryOwner: sharedProp('primaryOwner', true),
-    },
+    apiName: 'Accountable',
+    description: '具备规范责任人链接（accountablePerson → Person）的对象接口',
+    properties: {},
     optionalProperties: [],
     links: {
-      ownerPerson: { target: 'Person', cardinality: 'one', required: true },
+      accountablePerson: { target: 'Person', cardinality: 'one', required: false },
     },
     actions: {},
   },
@@ -171,18 +222,15 @@ export const interfaceTypes = [
     links: {
       blockingDependencies: { target: 'Dependency', cardinality: 'many', required: true },
     },
-    actions: {},
+    actions: {
+      recordBlocker: {
+        parameters: recordBlockerInterfaceParams,
+        objectParameters: { target: 'Blockable' },
+        required: true,
+      },
+    },
   },
 ];
-
-const provenanceInput = {
-  sourceSystem: id,
-  sourceId: id,
-  sourceVersion: text,
-  occurredAt: timestamp,
-  confirmationState,
-};
-const provenanceInputKeys = Object.keys(provenanceInput);
 
 const prop = (description, schema, required = true) => ({ description, schema, required });
 
@@ -208,10 +256,6 @@ const objects = [
   object('Project', '项目', '有明确目标、归属边界、业务所有者和主负责人的工作范围', {
     kind: prop('项目类别', projectKind),
     objective: prop('目标', text),
-    businessOwner: prop('业务所有者显示名（规范组织请遍历 businessOwnerOrg）', text),
-    primaryOwner: sharedProp('primaryOwner', true),
-    commissioner: prop('委托方', text, false),
-    executor: prop('执行方', text, false),
     dataScope: prop('数据披露范围', dataScope, false),
     ipReusePolicy: prop('IP 复用策略', ipReusePolicy, false),
     commercialStage: prop('商务阶段', commercialStage, false),
@@ -222,20 +266,18 @@ const objects = [
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
-    OwnedRecord: ownedRecordInterfaceMapping('primaryOwner', 'primaryOwnerPerson'),
+    Accountable: accountableInterfaceMapping('primaryOwnerPerson'),
     Blockable: blockableInterfaceMapping(),
   }),
 
   object('Commitment', '承诺', '对明确对象作出、有责任人和交付条件的承诺', {
-    recipient: prop('承诺对象', text),
-    primaryOwner: sharedProp('primaryOwner', true),
     dueCondition: prop('日期或触发条件', text),
     state: prop('承诺状态', commitmentState),
     dueAt: sharedProp('dueAt', false),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
-    OwnedRecord: ownedRecordInterfaceMapping('primaryOwner', 'ownerPerson'),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
     Blockable: blockableInterfaceMapping(),
   }),
 
@@ -266,7 +308,6 @@ const objects = [
 
   object('AcceptanceReview', '验收结论', '授权人员依据约定标准对指定交付版本作出的结论', {
     result: prop('验收结论', outcome),
-    reviewer: prop('作出结论的人或约定主体显示名（规范联系人请遍历 reviewerPerson）', text),
     authorityBasis: prop('结论确认权的依据', text),
     recordedBy: prop('登记结论的身份', id),
   }),
@@ -299,7 +340,6 @@ const objects = [
 
   object('Opportunity', '商机', '有出处、责任人和下一步推进计划的潜在商业合作', {
     stage: prop('商机阶段', opportunityStage),
-    primaryOwner: sharedProp('primaryOwner', true),
     opportunityType: prop('商机类别', opportunityType, false),
     amount: prop('预计金额（配合 ISO 4217 currency 使用）', nonNegativeNumber, false),
     currency: prop('ISO 4217 币种', isoCurrency, false),
@@ -310,11 +350,10 @@ const objects = [
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
-    OwnedRecord: ownedRecordInterfaceMapping('primaryOwner', 'ownerPerson'),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
   }),
 
   object('WorkItem', '工作项', '为兑现承诺或推进项目安排的具体执行事项', {
-    primaryOwner: sharedProp('primaryOwner', true),
     status: prop('工作项状态', workItemStatus),
     description: prop('工作内容说明', text, false),
     dueCondition: prop('日期或触发条件', text, false),
@@ -322,26 +361,25 @@ const objects = [
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
-    OwnedRecord: ownedRecordInterfaceMapping('primaryOwner', 'ownerPerson'),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
     Blockable: blockableInterfaceMapping(),
   }),
 
-  object('Dependency', '依赖与阻塞', '影响承诺、工作项、项目或商业节点推进的前置依赖与阻塞关系（通过显式链接指向 Blockable 对象）', {
+  object('Dependency', '依赖与阻塞', '影响承诺、工作项、项目或商业节点推进的前置依赖与阻塞关系（通过唯一显式链接指向 Blockable 对象）', {
     kind: prop('依赖类型', dependencyKind),
     status: prop('依赖状态', dependencyStatus),
     reason: prop('阻塞或依赖原因', text),
-    blockerOwner: prop('解除阻塞责任人显示名（规范联系人请遍历 blockerOwnerPerson）', text, false),
     resolvedAt: prop('解除时间', timestamp, false),
     resolutionNote: prop('解除说明', text, false),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
+    Accountable: accountableInterfaceMapping('blockerOwnerPerson'),
   }),
 
   object('Decision', '决定事项', '需要明确决策人、影响范围与依据的经营或交付决定', {
     question: prop('待决问题', text),
     status: prop('决定状态', decisionStatus),
-    decider: prop('决策人显示名（规范联系人请遍历 deciderPerson）', text),
     affectedScope: prop('影响范围', text),
     optionsSummary: prop('候选方案摘要', text, false),
     decisionOutcome: prop('最终决定（被替代时永久保留原定案结论）', text, false),
@@ -355,13 +393,12 @@ const objects = [
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
+    Accountable: accountableInterfaceMapping('deciderPerson'),
   }),
 
   object('Asset', '公司资产', '公司拥有或获准维护复用的网站、引擎、连接器、模板与方法论资产', {
     assetKind: prop('资产类别', assetKind),
     version: prop('资产版本', key),
-    owner: prop('资产所有者显示名（规范组织请遍历 ownerOrg）', text),
-    maintainer: sharedProp('primaryOwner', true, '维护责任人显示名（规范联系人请遍历 maintainerPerson）'),
     reuseScope: prop('复用范围', reuseScope),
     status: prop('资产状态', assetStatus),
     canonicalRef: prop('规范定位或网址引用', text, false),
@@ -369,7 +406,7 @@ const objects = [
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
-    OwnedRecord: ownedRecordInterfaceMapping('maintainer', 'maintainerPerson'),
+    Accountable: accountableInterfaceMapping('maintainerPerson'),
   }),
 
   object('ProjectSummary', '项目摘要', '来自独立项目本体获准发布的跨项目经营摘要', {
@@ -380,7 +417,6 @@ const objects = [
     occurredAt: sharedProp('occurredAt', true),
     disclosureLevel: prop('披露级别', disclosureLevel),
     status: prop('摘要状态', summaryStatus),
-    evidenceRef: prop('跨安装证据引用 URI（并同步建立 ProjectSummaryEvidence 链接）', text),
     summaryKind: prop('摘要类别', summaryKind, false),
     summaryText: prop('摘要正文', longText, false),
     expiresAt: prop('过期时间（须晚于 occurredAt）', timestamp, false),
@@ -453,7 +489,7 @@ export const typeGroups = [
 ];
 
 // ---------------------------------------------------------------------------
-// Link Types (45 explicit typed graph relationships — zero string pseudo-FKs)
+// Link Types (48 explicit typed graph relationships — zero string pseudo-FKs)
 // ---------------------------------------------------------------------------
 
 const link = (apiName, description, fromType, fromName, toType, toName, toCard = 'many', fromCard = 'one') => ({
@@ -464,7 +500,7 @@ const link = (apiName, description, fromType, fromName, toType, toName, toCard =
 });
 
 const links = [
-  // Core delivery loop (0.1.0 preserved + 0.3.0 upgrades)
+  // Core delivery loop
   link('CommitmentProject', '承诺归属项目', 'Commitment', 'project', 'Project', 'commitments'),
   link('CriterionCommitment', '承诺对应的已确认验收标准（1:N）', 'AcceptanceCriterion', 'commitment', 'Commitment', 'criteria', 'many', 'one'),
   link('CommitmentScopeEvidence', '承诺的范围来源', 'Commitment', 'scopeEvidence', 'Evidence', 'confirmedCommitment', 'one'),
@@ -507,10 +543,13 @@ const links = [
   link('CommercialMilestoneCommitment', '商业节点关联的验收承诺', 'CommercialMilestone', 'commitment', 'Commitment', 'commercialMilestones'),
   link('CommercialMilestoneReceipt', '商业节点收款凭证', 'CommercialMilestone', 'paymentReceipt', 'Evidence', 'recordedMilestone', 'one'),
 
-  // Canonical Person / Organization Ownership, Decision & Review Links
+  // Canonical Person / Organization Ownership, Decision & Review Links (13 links — single source of truth)
   link('ProjectBusinessOwnerOrg', '项目业务所有者规范组织', 'Project', 'businessOwnerOrg', 'Organization', 'ownedProjects'),
   link('ProjectPrimaryOwnerPerson', '项目主负责人规范联系人', 'Project', 'primaryOwnerPerson', 'Person', 'ownedProjects'),
+  link('ProjectCommissionerOrg', '项目委托方规范组织', 'Project', 'commissionerOrg', 'Organization', 'commissionedProjects'),
+  link('ProjectExecutorOrg', '项目执行方规范组织', 'Project', 'executorOrg', 'Organization', 'executedProjects'),
   link('CommitmentOwnerPerson', '承诺主负责人规范联系人', 'Commitment', 'ownerPerson', 'Person', 'ownedCommitments'),
+  link('CommitmentRecipientOrg', '承诺对象规范组织', 'Commitment', 'recipientOrg', 'Organization', 'receivedCommitments'),
   link('OpportunityOwnerPerson', '商机主负责人规范联系人', 'Opportunity', 'ownerPerson', 'Person', 'ownedOpportunities'),
   link('WorkItemOwnerPerson', '工作项主负责人规范联系人', 'WorkItem', 'ownerPerson', 'Person', 'ownedWorkItems'),
   link('DependencyBlockerOwnerPerson', '解除阻塞责任人规范联系人', 'Dependency', 'blockerOwnerPerson', 'Person', 'ownedBlockers'),
@@ -523,7 +562,7 @@ const links = [
 export const businessLinkTypeNames = links.map(item => item.apiName);
 
 // ---------------------------------------------------------------------------
-// Backing Data Sources (Pipeline vs Human-Owned Edit Separation)
+// Backing Data Sources (Real Indexing Ingestion Only; Edit-Only Fields Excluded)
 // ---------------------------------------------------------------------------
 
 const sourceSnapshotParams = record({
@@ -537,25 +576,13 @@ const sourceSnapshotReturns = record({
 const sourceFunctions = [
   {
     apiName: 'ReadCrmOrganizationSnapshot',
-    description: '读取外部 CRM 组织主数据快照（仅覆盖系统同步字段，不触碰人工确认 legalName）',
+    description: '读取外部 CRM 组织主数据快照（仅覆盖系统同步字段，排除人工核实与编辑态字段）',
     parameters: sourceSnapshotParams,
     returns: sourceSnapshotReturns,
   },
   {
     apiName: 'ReadCrmPersonSnapshot',
-    description: '读取外部 CRM 脱敏联系人快照',
-    parameters: sourceSnapshotParams,
-    returns: sourceSnapshotReturns,
-  },
-  {
-    apiName: 'ReadCrmOpportunitySnapshot',
-    description: '读取外部 CRM 商机推进快照',
-    parameters: sourceSnapshotParams,
-    returns: sourceSnapshotReturns,
-  },
-  {
-    apiName: 'ReadCrmActivityEvidenceSnapshot',
-    description: '读取外部 CRM 脱敏接触活动证据快照',
+    description: '读取外部 CRM 脱敏联系人快照（仅覆盖系统同步字段，排除人工编辑态字段）',
     parameters: sourceSnapshotParams,
     returns: sourceSnapshotReturns,
   },
@@ -583,8 +610,7 @@ export const dataSources = [
       sourceId: 'sourceId',
       sourceVersion: 'sourceVersion',
       occurredAt: 'occurredAt',
-      confirmationState: 'confirmationState',
-      // Intentionally excludes human-owned edit-only `legalName`
+      // Intentionally excludes human-owned/edit-only fields: legalName, confirmationState, recordedAt, updatedAt
     },
   },
   {
@@ -601,48 +627,7 @@ export const dataSources = [
       sourceId: 'sourceId',
       sourceVersion: 'sourceVersion',
       occurredAt: 'occurredAt',
-      confirmationState: 'confirmationState',
-    },
-  },
-  {
-    apiName: 'CrmOpportunitySource',
-    objectType: 'Opportunity',
-    function: 'ReadCrmOpportunitySnapshot',
-    properties: {
-      id: 'id',
-      name: 'name',
-      stage: 'stage',
-      primaryOwner: 'primaryOwner',
-      opportunityType: 'opportunityType',
-      amount: 'amount',
-      currency: 'currency',
-      pricingStatus: 'pricingStatus',
-      winRate: 'winRate',
-      nextAction: 'nextAction',
-      nextActionDue: 'nextActionDue',
-      sourceSystem: 'sourceSystem',
-      sourceId: 'sourceId',
-      sourceVersion: 'sourceVersion',
-      occurredAt: 'occurredAt',
-      confirmationState: 'confirmationState',
-    },
-  },
-  {
-    apiName: 'CrmActivityEvidenceSource',
-    objectType: 'Evidence',
-    function: 'ReadCrmActivityEvidenceSnapshot',
-    properties: {
-      id: 'id',
-      name: 'name',
-      kind: 'kind',
-      sourceRef: 'sourceRef',
-      sourceVersion: 'sourceVersion',
-      occurredAt: 'occurredAt',
-      recordedAt: 'recordedAt',
-      sourceSystem: 'sourceSystem',
-      sourceId: 'sourceId',
-      confirmationState: 'confirmationState',
-      notes: 'notes',
+      // Intentionally excludes human-owned/edit-only fields: confirmationState, recordedAt, updatedAt
     },
   },
 ];
@@ -657,58 +642,60 @@ const evidence = record(
 );
 
 // [apiName, description, fields, optionalFields, objectParameters]
-// NOTE: Foundry v0.3.0 actions.js unconditionally validates all keys in objectParameters;
-// therefore ALL required ObjectRef parameters MUST be declared in objectParameters, while
+// Foundry v0.3.0 actions.js unconditionally validates all keys in objectParameters;
+// therefore ALL required ObjectRef parameters are declared in objectParameters, while
 // optional ObjectRef parameters are validated explicitly in Guards & handlers.
 const operations = [
-  // Core delivery loop (0.1.0 backward-compatible + 0.3.0 extensions)
-  ['RegisterProject', '登记明确的项目目标、归属边界与多维初始状态', {
-    id: key, name: text, kind: projectKind, objective: text, businessOwner: text, primaryOwner: text,
-    commissioner: text, executor: text, dataScope, ipReusePolicy,
+  // Core delivery loop
+  ['RegisterProject', '登记明确的项目目标、规范组织/责任人链接与多维初始状态', {
+    id: key, name: text, kind: projectKind, objective: text,
+    businessOwnerOrg: ref('Organization'), primaryOwnerPerson: ref('Person'),
+    commissionerOrg: ref('Organization'), executorOrg: ref('Organization'),
+    dataScope, ipReusePolicy,
     commercialStage, deliveryStage, deploymentStage, acceptanceStage, billingStage,
     clientOrganization: ref('Organization'), originOpportunity: ref('Opportunity'),
-    businessOwnerOrg: ref('Organization'), primaryOwnerPerson: ref('Person'),
     ...provenanceInput,
   }, [
-    'commissioner', 'executor', 'dataScope', 'ipReusePolicy',
+    'commissionerOrg', 'executorOrg', 'dataScope', 'ipReusePolicy',
     'commercialStage', 'deliveryStage', 'deploymentStage', 'acceptanceStage', 'billingStage',
-    'clientOrganization', 'originOpportunity', 'businessOwnerOrg', 'primaryOwnerPerson',
+    'clientOrganization', 'originOpportunity',
     ...provenanceInputKeys,
-  ]],
+  ], { businessOwnerOrg: 'Organization', primaryOwnerPerson: 'Person' }],
 
-  ['UpdateProjectDimensions', '按维度独立更新项目归属边界、关系链接与商务/实施/部署/验收/款项状态', {
+  ['UpdateProjectDimensions', '按维度独立更新项目归属链接与商务/实施/部署/验收/款项状态', {
     project: ref('Project'), expectedRevision: revision,
-    name: text, objective: text, businessOwner: text, primaryOwner: text,
-    commissioner: text, executor: text, dataScope, ipReusePolicy,
+    name: text, objective: text, dataScope, ipReusePolicy,
     commercialStage, deliveryStage, deploymentStage, acceptanceStage, billingStage,
     clientOrganization: ref('Organization'), originOpportunity: ref('Opportunity'),
     businessOwnerOrg: ref('Organization'), primaryOwnerPerson: ref('Person'),
+    commissionerOrg: ref('Organization'), executorOrg: ref('Organization'),
     confirmationState, sourceVersion: text,
   }, [
-    'name', 'objective', 'businessOwner', 'primaryOwner',
-    'commissioner', 'executor', 'dataScope', 'ipReusePolicy',
+    'name', 'objective', 'dataScope', 'ipReusePolicy',
     'commercialStage', 'deliveryStage', 'deploymentStage', 'acceptanceStage', 'billingStage',
     'clientOrganization', 'originOpportunity', 'businessOwnerOrg', 'primaryOwnerPerson',
-    'confirmationState', 'sourceVersion',
+    'commissionerOrg', 'executorOrg', 'confirmationState', 'sourceVersion',
   ], { project: 'Project' }],
 
-  ['RecordCommitment', '登记已确认的承诺、初始验收标准和范围来源', {
-    project: ref('Project'), id: key, name: text, recipient: text, primaryOwner: text,
+  ['RecordCommitment', '登记已确认的承诺、规范责任人与承诺对象链接、初始验收标准和范围来源', {
+    project: ref('Project'), id: key, name: text,
+    ownerPerson: ref('Person'), recipientOrg: ref('Organization'),
     dueCondition: text, criterion: text, scopeEvidence: evidence,
-    dueAt: timestamp, ownerPerson: ref('Person'), ...provenanceInput,
-  }, ['dueAt', 'ownerPerson', ...provenanceInputKeys], { project: 'Project' }],
+    dueAt: timestamp, ...provenanceInput,
+  }, ['dueAt', ...provenanceInputKeys], { project: 'Project', ownerPerson: 'Person', recipientOrg: 'Organization' }],
 
   ['AddAcceptanceCriterion', '为未完结承诺追加额外的已确认验收标准（支持 1:N）', {
     commitment: ref('Commitment'), id: key, name: text, requirement: text,
   }, [], { commitment: 'Commitment' }],
 
-  ['UpdateCommitmentMetadata', '更新未完结承诺的到期条件、责任人或确认状态', {
+  ['UpdateCommitmentMetadata', '更新未完结承诺的到期条件、规范责任人/承诺对象链接或确认状态', {
     commitment: ref('Commitment'), expectedRevision: revision,
-    name: text, recipient: text, primaryOwner: text, dueCondition: text, dueAt: timestamp,
-    ownerPerson: ref('Person'), confirmationState, sourceVersion: text,
+    name: text, dueCondition: text, dueAt: timestamp,
+    ownerPerson: ref('Person'), recipientOrg: ref('Organization'),
+    confirmationState, sourceVersion: text,
   }, [
-    'name', 'recipient', 'primaryOwner', 'dueCondition', 'dueAt',
-    'ownerPerson', 'confirmationState', 'sourceVersion',
+    'name', 'dueCondition', 'dueAt',
+    'ownerPerson', 'recipientOrg', 'confirmationState', 'sourceVersion',
   ], { commitment: 'Commitment' }],
 
   ['SubmitDeliverable', '登记指定版本、内部验证证据并进入待验收', {
@@ -716,14 +703,14 @@ const operations = [
     artifactRef: text, verification: evidence,
   }, [], { commitment: 'Commitment' }],
 
-  ['RecordAcceptance', '登记已有的验收结论并更新承诺状态', {
+  ['RecordAcceptance', '登记已有的验收结论并更新承诺状态（强制绑定规范验收人 Person）', {
     commitment: ref('Commitment'), expectedRevision: revision, delivery: ref('DeliverableVersion'),
-    result: outcome, reviewer: text, authorityBasis: text, decisionEvidence: evidence,
-    criterion: ref('AcceptanceCriterion'), reviewerPerson: ref('Person'),
-  }, ['criterion', 'reviewerPerson'], { commitment: 'Commitment', delivery: 'DeliverableVersion' }],
+    result: outcome, reviewerPerson: ref('Person'), authorityBasis: text, decisionEvidence: evidence,
+    criterion: ref('AcceptanceCriterion'),
+  }, ['criterion'], { commitment: 'Commitment', delivery: 'DeliverableVersion', reviewerPerson: 'Person' }],
 
-  // CRM Master Entities: Human-Owned Actions vs Sync-Safe Pipeline Actions
-  ['RegisterOrganization', '人工登记客户、合作方、供应商或内部组织及来源映射', {
+  // CRM Master Entities: Manual Registration, Profile Editing, Link-Only Sync & Org Merge
+  ['RegisterOrganization', '人工登记非 CRM 保留前缀的组织及来源映射', {
     id: key, name: text, orgRole,
     legalName: text, aliases: stringList, partnerType, customerStatus, partnerStatus,
     industry: text, sourceChannel: text, customerType: text, cooperationMode: text, notes: text,
@@ -745,18 +732,6 @@ const operations = [
     'confirmationState', 'sourceVersion',
   ], { organization: 'Organization' }],
 
-  ['SyncOrganizationFromSource', '来源管道安全同步组织主数据（幂等新增/增量更新；严禁覆盖人工核实 legalName 或已确认 confirmationState）', {
-    id: key, name: text, orgRole,
-    sourceSystem: id, sourceId: id, sourceVersion: text,
-    aliases: stringList, partnerType, customerStatus, partnerStatus,
-    industry: text, sourceChannel: text, customerType: text, cooperationMode: text, notes: text,
-    occurredAt: timestamp, confirmationState, expectedRevision: revision,
-  }, [
-    'aliases', 'partnerType', 'customerStatus', 'partnerStatus',
-    'industry', 'sourceChannel', 'customerType', 'cooperationMode', 'notes',
-    'occurredAt', 'confirmationState', 'expectedRevision',
-  ]],
-
   ['MergeOrganizations', '依据已定案治理 Decision 将重复或双身份组织归并至主组织', {
     sourceOrganization: ref('Organization'), sourceExpectedRevision: revision,
     targetOrganization: ref('Organization'), targetExpectedRevision: revision,
@@ -768,7 +743,7 @@ const operations = [
     decision: 'Decision',
   }],
 
-  ['RegisterPerson', '登记业务联系人并关联一个或多个所属组织（仅存脱敏渠道引用）', {
+  ['RegisterPerson', '人工登记非 CRM 保留前缀的业务联系人并关联所属组织（仅存脱敏渠道引用）', {
     id: key, name: text,
     organization: ref('Organization'), organizations: refList('Organization'),
     roleTitle: text, contactValidity, channelRef: text,
@@ -785,30 +760,27 @@ const operations = [
     'addOrganizations', 'removeOrganizations', 'confirmationState', 'sourceVersion',
   ], { person: 'Person' }],
 
-  ['SyncPersonFromSource', '来源管道安全同步脱敏联系人及组织归属（不降级已确认 confirmationState）', {
-    id: key, name: text,
-    sourceSystem: id, sourceId: id, sourceVersion: text,
-    organization: ref('Organization'), organizations: refList('Organization'),
-    roleTitle: text, contactValidity, channelRef: text,
-    occurredAt: timestamp, confirmationState, expectedRevision: revision,
-  }, [
-    'organization', 'organizations', 'roleTitle', 'contactValidity', 'channelRef',
-    'occurredAt', 'confirmationState', 'expectedRevision',
-  ]],
+  ['LinkCrmRelationships', '为 CRM 入库的联系人与商机幂等维护图谱关系链接（纯链接写操作，不修改对象属性）', {
+    person: ref('Person'),
+    organizations: refList('Organization'),
+    opportunity: ref('Opportunity'),
+    organization: ref('Organization'),
+    primaryContact: ref('Person'),
+  }, ['person', 'organizations', 'opportunity', 'organization', 'primaryContact'], {}],
 
-  ['RecordOpportunity', '登记带来源映射、ISO 币种金额与推进阶段的商机', {
-    id: key, name: text, stage: opportunityStage, primaryOwner: text,
-    organization: ref('Organization'), primaryContact: ref('Person'), ownerPerson: ref('Person'),
+  ['RecordOpportunity', '登记带来源映射、规范责任人、ISO 币种金额与推进阶段的商机', {
+    id: key, name: text, stage: opportunityStage, ownerPerson: ref('Person'),
+    organization: ref('Organization'), primaryContact: ref('Person'),
     opportunityType, amount: nonNegativeNumber, currency: isoCurrency,
     pricingStatus, winRate: percentage, nextAction: text, nextActionDue: text,
     ...provenanceInput,
   }, [
-    'organization', 'primaryContact', 'ownerPerson', 'opportunityType',
+    'organization', 'primaryContact', 'opportunityType',
     'amount', 'currency', 'pricingStatus', 'winRate', 'nextAction', 'nextActionDue',
     ...provenanceInputKeys,
-  ]],
+  ], { ownerPerson: 'Person' }],
 
-  ['AdvanceOpportunityStage', '推进未终结商机至新阶段并更新下一步计划', {
+  ['AdvanceOpportunityStage', '按合法状态机推进未终结商机至新阶段并更新下一步计划', {
     opportunity: ref('Opportunity'), expectedRevision: revision, stage: opportunityStage,
     nextAction: text, nextActionDue: text, pricingStatus, winRate: percentage,
     amount: nonNegativeNumber, currency: isoCurrency, sourceVersion: text,
@@ -818,29 +790,16 @@ const operations = [
 
   ['UpdateOpportunityDetails', '同阶段更新商机的下一步动作、金额、币种、报价状态、赢率或归属链接', {
     opportunity: ref('Opportunity'), expectedRevision: revision,
-    name: text, primaryOwner: text, opportunityType,
+    name: text, opportunityType,
     amount: nonNegativeNumber, currency: isoCurrency,
     pricingStatus, winRate: percentage, nextAction: text, nextActionDue: text,
     organization: ref('Organization'), primaryContact: ref('Person'), ownerPerson: ref('Person'),
     confirmationState, sourceVersion: text,
   }, [
-    'name', 'primaryOwner', 'opportunityType', 'amount', 'currency',
+    'name', 'opportunityType', 'amount', 'currency',
     'pricingStatus', 'winRate', 'nextAction', 'nextActionDue',
     'organization', 'primaryContact', 'ownerPerson', 'confirmationState', 'sourceVersion',
   ], { opportunity: 'Opportunity' }],
-
-  ['SyncOpportunityFromSource', '来源管道安全同步商机（支持同阶段更新与未终结推进；严禁篡改终态或降级已确认状态）', {
-    id: key, name: text, stage: opportunityStage, primaryOwner: text,
-    sourceSystem: id, sourceId: id, sourceVersion: text,
-    organization: ref('Organization'), primaryContact: ref('Person'), ownerPerson: ref('Person'),
-    opportunityType, amount: nonNegativeNumber, currency: isoCurrency,
-    pricingStatus, winRate: percentage, nextAction: text, nextActionDue: text,
-    occurredAt: timestamp, confirmationState, expectedRevision: revision,
-  }, [
-    'organization', 'primaryContact', 'ownerPerson', 'opportunityType',
-    'amount', 'currency', 'pricingStatus', 'winRate', 'nextAction', 'nextActionDue',
-    'occurredAt', 'confirmationState', 'expectedRevision',
-  ]],
 
   ['RecordEvidence', '独立登记可追溯证据（如 CRM 接触活动、发件记录、POC 学习或交接演练）并关联组织/商机', {
     id: key, name: text, kind: evidenceKind, sourceRef: text, sourceVersion: text, occurredAt: timestamp,
@@ -849,27 +808,27 @@ const operations = [
   }, ['organization', 'opportunity', 'sourceSystem', 'sourceId', 'confirmationState', 'notes']],
 
   // Execution, Blockable Dependency & Decision Actions
-  ['RecordWorkItem', '在项目下登记执行工作项并可选关联承诺与主负责人', {
-    project: ref('Project'), id: key, name: text, primaryOwner: text,
-    commitment: ref('Commitment'), ownerPerson: ref('Person'),
+  ['RecordWorkItem', '在项目下登记执行工作项并绑定规范主负责人与可选承诺', {
+    project: ref('Project'), id: key, name: text, ownerPerson: ref('Person'),
+    commitment: ref('Commitment'),
     status: workItemStatus, description: text, dueCondition: text, dueAt: timestamp,
     ...provenanceInput,
-  }, ['commitment', 'ownerPerson', 'status', 'description', 'dueCondition', 'dueAt', ...provenanceInputKeys], { project: 'Project' }],
+  }, ['commitment', 'status', 'description', 'dueCondition', 'dueAt', ...provenanceInputKeys], {
+    project: 'Project', ownerPerson: 'Person',
+  }],
 
   ['UpdateWorkItemStatus', '更新工作项执行状态与负责人链接', {
     workItem: ref('WorkItem'), expectedRevision: revision, status: workItemStatus,
     description: text, dueCondition: text, dueAt: timestamp, ownerPerson: ref('Person'),
   }, ['description', 'dueCondition', 'dueAt', 'ownerPerson'], { workItem: 'WorkItem' }],
 
-  ['RecordDependency', '登记阻塞或前置依赖关系并通过强类型链接绑定受影响 Blockable 对象', {
+  ['RecordDependency', '登记阻塞或前置依赖关系并通过唯一强类型链接绑定受影响 Blockable 对象', {
     id: key, name: text, kind: dependencyKind, blockedTarget: ref(), reason: text,
     project: ref('Project'),
-    blockedCommitment: ref('Commitment'), blockedWorkItem: ref('WorkItem'),
-    blockedProject: ref('Project'), blockedMilestone: ref('CommercialMilestone'),
-    blockerOwner: text, blockerOwnerPerson: ref('Person'), ...provenanceInput,
+    blockerOwnerPerson: ref('Person'),
+    ...provenanceInput,
   }, [
-    'project', 'blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone',
-    'blockerOwner', 'blockerOwnerPerson', ...provenanceInputKeys,
+    'project', 'blockerOwnerPerson', ...provenanceInputKeys,
   ], { blockedTarget: 'Blockable' }],
 
   ['ResolveDependency', '解除或豁免一条活动依赖/阻塞', {
@@ -877,10 +836,10 @@ const operations = [
     resolutionNote: text,
   }, ['resolutionNote'], { dependency: 'Dependency' }],
 
-  ['RecordDecision', '登记待决经营或交付事项', {
-    id: key, name: text, question: text, decider: text, affectedScope: text,
-    project: ref('Project'), deciderPerson: ref('Person'), optionsSummary: text, dueAt: timestamp, ...provenanceInput,
-  }, ['project', 'deciderPerson', 'optionsSummary', 'dueAt', ...provenanceInputKeys]],
+  ['RecordDecision', '登记待决经营或交付事项（强制绑定规范决策人 Person）', {
+    id: key, name: text, question: text, deciderPerson: ref('Person'), affectedScope: text,
+    project: ref('Project'), optionsSummary: text, dueAt: timestamp, ...provenanceInput,
+  }, ['project', 'optionsSummary', 'dueAt', ...provenanceInputKeys], { deciderPerson: 'Person' }],
 
   ['ResolveDecision', '作出决定或将既有决定标记为被新决定替代（被替代时永久保留原定案记录）', {
     decision: ref('Decision'), expectedRevision: revision, status: choices('decided', 'superseded'),
@@ -888,30 +847,34 @@ const operations = [
   }, ['decisionOutcome', 'rationale', 'supersededBy', 'supersededReason', 'basisEvidence'], { decision: 'Decision' }],
 
   // Company Assets, Federated Summaries & Commercial Milestones
-  ['RegisterAsset', '登记公司资产、版本、归属与复用范围', {
-    id: key, name: text, assetKind, version: key, owner: text, maintainer: text, reuseScope, status: assetStatus,
-    project: ref('Project'), ownerOrg: ref('Organization'), maintainerPerson: ref('Person'),
+  ['RegisterAsset', '登记公司资产、版本、规范所有组织/维护人链接与复用范围', {
+    id: key, name: text, assetKind, version: key,
+    ownerOrg: ref('Organization'), maintainerPerson: ref('Person'),
+    reuseScope, status: assetStatus,
+    project: ref('Project'),
     canonicalRef: text, description: text, ...provenanceInput,
-  }, ['project', 'ownerOrg', 'maintainerPerson', 'canonicalRef', 'description', ...provenanceInputKeys]],
+  }, ['project', 'canonicalRef', 'description', ...provenanceInputKeys], {
+    ownerOrg: 'Organization', maintainerPerson: 'Person',
+  }],
 
   ['UpdateAsset', '更新公司资产版本、状态、归属组织或维护人链接', {
     asset: ref('Asset'), expectedRevision: revision,
-    name: text, assetKind, version: key, owner: text, maintainer: text, reuseScope, status: assetStatus,
+    name: text, assetKind, version: key, reuseScope, status: assetStatus,
     project: ref('Project'), ownerOrg: ref('Organization'), maintainerPerson: ref('Person'),
     canonicalRef: text, description: text, confirmationState, sourceVersion: text,
   }, [
-    'name', 'assetKind', 'version', 'owner', 'maintainer', 'reuseScope', 'status',
+    'name', 'assetKind', 'version', 'reuseScope', 'status',
     'project', 'ownerOrg', 'maintainerPerson', 'canonicalRef', 'description',
     'confirmationState', 'sourceVersion',
   ], { asset: 'Asset' }],
 
-  ['PublishProjectSummary', '接收独立项目本体获准发布的摘要（强制关联 Project、校验有效期并支持同内容幂等重放）', {
+  ['PublishProjectSummary', '接收独立项目本体获准发布的摘要（强制关联 Project 与新建来源 Evidence，支持同内容幂等重放）', {
     project: ref('Project'),
     sourceInstallation: id, sourceOntology: id, sourceObjectId: id, summaryVersion: key,
-    name: text, occurredAt: timestamp, disclosureLevel, evidenceRef: text,
+    name: text, occurredAt: timestamp, disclosureLevel, evidence,
     id: key, summaryKind, summaryText: longText, expiresAt: timestamp,
-    supersedes: ref('ProjectSummary'), evidence: ref('Evidence'), confirmationState,
-  }, ['id', 'summaryKind', 'summaryText', 'expiresAt', 'supersedes', 'evidence', 'confirmationState'], { project: 'Project' }],
+    supersedes: ref('ProjectSummary'), confirmationState,
+  }, ['id', 'summaryKind', 'summaryText', 'expiresAt', 'supersedes', 'confirmationState'], { project: 'Project' }],
 
   ['MarkProjectSummaryStale', '将活动中的项目摘要标记为已过期或非最新', {
     summary: ref('ProjectSummary'), expectedRevision: revision,
@@ -964,17 +927,17 @@ const guards = {
     parameters: record({ commitment: ref('Commitment') }),
     message: '已兑现的承诺元数据已冻结，不可修改',
   },
+  RegisterOrganization: {
+    apiName: 'CanRegisterOrganization',
+    description: '人工登记组织不得使用 CRM 数据源保留前缀（org-acc_ / org-par_ / person-con_）',
+    parameters: record({ id: key }),
+    message: 'CRM 保留前缀（org-acc_ / org-par_ / person-con_）须通过数据源管道入库，禁止手工 RegisterOrganization',
+  },
   UpdateOrganizationProfile: {
     apiName: 'CanUpdateOrganizationProfile',
     description: '已归并或作废组织不可直接编辑',
     parameters: record({ organization: ref('Organization') }),
     message: '该组织已处于 superseded 或 revoked 状态，不可编辑',
-  },
-  SyncOrganizationFromSource: {
-    apiName: 'CanSyncOrganizationFromSource',
-    description: '来源同步不得覆盖已归并或已作废组织',
-    parameters: record({ id: key }),
-    message: '目标组织已处于 superseded 或 revoked 状态，拒绝来源覆盖',
   },
   MergeOrganizations: {
     apiName: 'CanMergeOrganizations',
@@ -986,27 +949,35 @@ const guards = {
     }),
     message: '组织归并需指定两个不同的有效组织，且必须由状态为 decided 的治理决定背书',
   },
+  RegisterPerson: {
+    apiName: 'CanRegisterPerson',
+    description: '人工登记联系人不得使用 CRM 数据源保留前缀（org-acc_ / org-par_ / person-con_）',
+    parameters: record({ id: key }),
+    message: 'CRM 保留前缀（org-acc_ / org-par_ / person-con_）须通过数据源管道入库，禁止手工 RegisterPerson',
+  },
   UpdatePersonProfile: {
     apiName: 'CanUpdatePersonProfile',
     description: '已替代或作废联系人不可编辑',
     parameters: record({ person: ref('Person') }),
     message: '该联系人已处于 superseded 或 revoked 状态，不可编辑',
   },
-  SyncPersonFromSource: {
-    apiName: 'CanSyncPersonFromSource',
-    description: '来源同步不得覆盖已作废联系人，且所有引用组织须存在',
+  LinkCrmRelationships: {
+    apiName: 'CanLinkCrmRelationships',
+    description: '校验至少指定一项链接操作且所有引用对象均已存在',
     parameters: record({
-      id: key,
-      organization: ref('Organization'),
+      person: ref('Person'),
       organizations: refList('Organization'),
-    }, ['organization', 'organizations']),
-    message: '目标联系人不可被来源覆盖或引用的组织不存在',
+      opportunity: ref('Opportunity'),
+      organization: ref('Organization'),
+      primaryContact: ref('Person'),
+    }, ['person', 'organizations', 'opportunity', 'organization', 'primaryContact']),
+    message: 'CRM 关系链接参数不完整或存在不存在的对象引用',
   },
   AdvanceOpportunityStage: {
     apiName: 'CanAdvanceOpportunityStage',
-    description: '仅未终结商机可推进到新阶段',
+    description: '按共享状态机表校验商机推进合法性（允许前推/赢单/输单/回退一步，禁止回退两步以上或修改终态）',
     parameters: record({ opportunity: ref('Opportunity'), stage: opportunityStage }),
-    message: '商机已终结或目标阶段与当前阶段相同，不可推进',
+    message: '商机阶段跃迁不合法：禁止修改终态（won/lost）、同阶段空转或跨两步及以上回退',
   },
   UpdateOpportunityDetails: {
     apiName: 'CanUpdateOpportunityDetails',
@@ -1014,25 +985,15 @@ const guards = {
     parameters: record({ opportunity: ref('Opportunity') }),
     message: '已终结（won / lost）商机不可修改商机明细',
   },
-  SyncOpportunityFromSource: {
-    apiName: 'CanSyncOpportunityFromSource',
-    description: '来源同步不得修改已终结商机的阶段，亦不得覆盖已作废记录',
-    parameters: record({ id: key, stage: opportunityStage }),
-    message: '目标商机已终结或已作废，拒绝来源篡改阶段',
-  },
   RecordDependency: {
     apiName: 'CanRecordDependency',
-    description: '校验受阻 Blockable 目标与附加链接无类型冲突且引用有效',
+    description: '校验唯一受阻 Blockable 目标与可选关联对象存在',
     parameters: record({
       blockedTarget: ref(),
       project: ref('Project'),
-      blockedCommitment: ref('Commitment'),
-      blockedWorkItem: ref('WorkItem'),
-      blockedProject: ref('Project'),
-      blockedMilestone: ref('CommercialMilestone'),
       blockerOwnerPerson: ref('Person'),
-    }, ['project', 'blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone', 'blockerOwnerPerson']),
-    message: '依赖关系受阻目标无效或存在同类型冲突引用',
+    }, ['project', 'blockerOwnerPerson']),
+    message: '依赖关系受阻目标无效或关联对象不存在',
   },
   ResolveDependency: {
     apiName: 'CanResolveDependency',
@@ -1055,7 +1016,7 @@ const guards = {
   },
   PublishProjectSummary: {
     apiName: 'CanPublishProjectSummary',
-    description: '校验过期时间晚于发生时间、引用对象存在，并按四元组实现同内容幂等/异内容 409 防篡改',
+    description: '校验过期时间晚于发生时间、引用对象存在，并按四元组与关联证据实现同内容幂等/异内容 409 防篡改',
     parameters: record({
       project: ref('Project'),
       sourceInstallation: id,
@@ -1065,14 +1026,13 @@ const guards = {
       name: text,
       occurredAt: timestamp,
       disclosureLevel,
-      evidenceRef: text,
+      evidence,
       summaryKind,
       summaryText: longText,
       expiresAt: timestamp,
       supersedes: ref('ProjectSummary'),
-      evidence: ref('Evidence'),
-    }, ['summaryKind', 'summaryText', 'expiresAt', 'supersedes', 'evidence']),
-    message: '项目摘要校验失败：过期时间须晚于发生时间、引用对象须存在，且同一来源与版本禁止不同内容篡改',
+    }, ['summaryKind', 'summaryText', 'expiresAt', 'supersedes']),
+    message: '项目摘要校验失败：过期时间须晚于发生时间、引用对象须存在，且同一来源与版本禁止不同内容或证据篡改',
   },
   MarkProjectSummaryStale: {
     apiName: 'CanMarkProjectSummaryStale',
@@ -1088,7 +1048,7 @@ const guards = {
   },
   AdvanceCommercialMilestone: {
     apiName: 'CanAdvanceCommercialMilestone',
-    description: '严格校验合法状态机流转、正式验收结论、开票引用与收款凭证',
+    description: '按共享状态机表严格校验商业节点流转（paid 仅可由 invoiced 到达）、正式验收结论、开票引用与收款凭证',
     parameters: record({
       milestone: ref('CommercialMilestone'),
       status: choices('trigger_met', 'invoiced', 'paid', 'disputed', 'waived'),
@@ -1101,7 +1061,7 @@ const guards = {
 };
 
 // ---------------------------------------------------------------------------
-// Read-Only Executive Query Functions (6 optimized batch-traversal views)
+// Read-Only Executive Query Functions (7 optimized batch-traversal views)
 // ---------------------------------------------------------------------------
 
 const nullableText = { type: ['string', 'null'] };
@@ -1109,8 +1069,8 @@ const nullableNumber = { type: ['number', 'null'] };
 const nullableRef = type => ({ anyOf: [ref(type), { type: 'null' }] });
 
 const pendingDecisionItem = record({
-  id, ref: ref('Decision'), name: text, question: text, decider: text,
-  deciderPersonRef: nullableRef('Person'),
+  id, ref: ref('Decision'), name: text, question: text,
+  deciderName: nullableText, deciderPersonRef: nullableRef('Person'),
   affectedScope: text, status: decisionStatus, dueAt: nullableText,
   projectId: nullableText, projectRef: nullableRef('Project'), revision,
 });
@@ -1121,12 +1081,13 @@ const pendingDecisionsResult = record({
 
 const blockerItem = record({
   id, ref: ref('Dependency'), name: text, kind: dependencyKind, reason: text,
-  blockerOwner: nullableText, blockerOwnerPersonRef: nullableRef('Person'),
+  blockerOwnerName: nullableText, blockerOwnerPersonRef: nullableRef('Person'),
 });
 const attentionCommitmentItem = record({
   id, ref: ref('Commitment'), name: text,
   projectId: nullableText, projectRef: nullableRef('Project'),
-  recipient: text, primaryOwner: text, ownerPersonRef: nullableRef('Person'),
+  recipientName: nullableText, recipientOrgRef: nullableRef('Organization'),
+  primaryOwnerName: nullableText, ownerPersonRef: nullableRef('Person'),
   state: commitmentState, dueCondition: text, dueAt: nullableText,
   isBlocked: bool, isDueSoon: bool,
   activeBlockers: { type: 'array', items: blockerItem },
@@ -1144,9 +1105,9 @@ const currencyTotalItem = record({
 });
 const activeOpportunityItem = record({
   id, ref: ref('Opportunity'), name: text, stage: opportunityStage,
-  primaryOwner: text, ownerPersonRef: nullableRef('Person'),
+  primaryOwnerName: nullableText, ownerPersonRef: nullableRef('Person'),
   organizationId: nullableText, organizationRef: nullableRef('Organization'), organizationName: nullableText,
-  primaryContactRef: nullableRef('Person'),
+  primaryContactRef: nullableRef('Person'), primaryContactName: nullableText,
   opportunityType: nullableText,
   amount: nullableNumber, currency: nullableText, pricingStatus: nullableText,
   winRate: nullableNumber, nextAction: nullableText, nextActionDue: nullableText,
@@ -1161,7 +1122,8 @@ const activeOpportunitiesResult = record({
 const pendingAcceptanceItem = record({
   commitmentId: id, commitmentRef: ref('Commitment'), commitmentName: text,
   projectId: nullableText, projectRef: nullableRef('Project'),
-  recipient: text, primaryOwner: text,
+  recipientName: nullableText, recipientOrgRef: nullableRef('Organization'),
+  primaryOwnerName: nullableText, ownerPersonRef: nullableRef('Person'),
   deliveryId: id, deliveryRef: ref('DeliverableVersion'), deliveryName: text,
   version: key, artifactRef: text,
   verificationSourceRef: nullableText, verificationOccurredAt: nullableText,
@@ -1173,15 +1135,17 @@ const pendingAcceptancesResult = record({
 
 const ownedProductItem = record({
   id, ref: ref('Project'), name: text, objective: text,
-  businessOwner: text, businessOwnerOrgRef: nullableRef('Organization'),
-  primaryOwner: text, primaryOwnerPersonRef: nullableRef('Person'),
+  businessOwnerName: nullableText, businessOwnerOrgRef: nullableRef('Organization'),
+  primaryOwnerName: nullableText, primaryOwnerPersonRef: nullableRef('Person'),
+  commissionerName: nullableText, commissionerOrgRef: nullableRef('Organization'),
+  executorName: nullableText, executorOrgRef: nullableRef('Organization'),
   deliveryStage: nullableText, deploymentStage: nullableText,
   assetCount: { type: 'integer', minimum: 0 },
 });
 const assetItem = record({
   id, ref: ref('Asset'), name: text, assetKind, version: key,
-  owner: text, ownerOrgRef: nullableRef('Organization'),
-  maintainer: text, maintainerPersonRef: nullableRef('Person'),
+  ownerName: nullableText, ownerOrgRef: nullableRef('Organization'),
+  maintainerName: nullableText, maintainerPersonRef: nullableRef('Person'),
   reuseScope, status: assetStatus, canonicalRef: nullableText,
   projectId: nullableText, projectRef: nullableRef('Project'),
 });
@@ -1190,9 +1154,14 @@ const ownedProductsAndAssetsResult = record({
   assets: { type: 'array', items: assetItem },
 });
 
+const executiveOverviewParams = record({
+  referenceTime: timestamp,
+  withinDays: { type: 'integer', minimum: 1, maximum: 365 },
+}, ['referenceTime', 'withinDays']);
+
 const executiveOverviewResult = record({
   generatedAt: timestamp,
-  disclosureContext: choices('standard', 'executive_only_included'),
+  disclosureContext: choices('standard', 'restricted_included'),
   pendingDecisions: pendingDecisionsResult,
   attentionCommitments: attentionCommitmentsResult,
   activeOpportunities: activeOpportunitiesResult,
@@ -1205,7 +1174,7 @@ const executiveOverviewResult = record({
 const readQueries = [
   {
     apiName: 'ListPendingDecisions',
-    description: '经营首页问题 1：批量查询待决定事项列表（含强类型 ref 与项目/决策人链接）',
+    description: '经营首页问题 1：批量查询待决定事项列表（按规范链接派生决策人名称与项目引用）',
     parameters: record({ projectId: id }, ['projectId']),
     returns: pendingDecisionsResult,
   },
@@ -1222,7 +1191,11 @@ const readQueries = [
   {
     apiName: 'ListActiveOpportunities',
     description: '经营首页问题 3：批量查询推进中的商机列表与按币种汇总金额',
-    parameters: record({ owner: text, stage: opportunityStage }, ['owner', 'stage']),
+    parameters: record({
+      ownerPersonId: id,
+      ownerName: text,
+      stage: opportunityStage,
+    }, ['ownerPersonId', 'ownerName', 'stage']),
     returns: activeOpportunitiesResult,
   },
   {
@@ -1239,18 +1212,20 @@ const readQueries = [
   },
   {
     apiName: 'GetExecutiveOverview',
-    description: '一键聚合经营首页五问及联邦摘要、商业节点汇总指标（默认过滤 executive_only 摘要，仅授权操作者可显式包含）',
-    parameters: record({
-      referenceTime: timestamp,
-      withinDays: { type: 'integer', minimum: 1, maximum: 365 },
-      includeExecutiveOnly: bool,
-    }, ['referenceTime', 'withinDays', 'includeExecutiveOnly']),
+    description: '标准经营首页聚合视图（始终排除 executive_only 摘要与 client_confidential 项目及其关联项）',
+    parameters: executiveOverviewParams,
+    returns: executiveOverviewResult,
+  },
+  {
+    apiName: 'GetExecutiveOverviewIncludingRestricted',
+    description: '全量经营首页聚合视图（含 executive_only 摘要与 client_confidential 项目；仅通过 Foundry 授权与网关白名单授予操作者）',
+    parameters: executiveOverviewParams,
     returns: executiveOverviewResult,
   },
 ];
 
 // ---------------------------------------------------------------------------
-// Machinery State Machines (4 ProcessLogs: Commitment, Decision, Opportunity, CommercialMilestone)
+// Machinery State Machines (4 ProcessLogs; transitions derived from shared tables)
 // ---------------------------------------------------------------------------
 
 export const commitmentMachinery = {
@@ -1274,16 +1249,12 @@ export const decisionMachinery = {
   ],
 };
 
-const activeOpportunityStages = ['research', 'lead', 'qualified', 'proposal', 'negotiation'];
-const terminalOpportunityStages = new Set(['won', 'lost']);
 export const opportunityMachinery = {
-  states: opportunityStage.enum.map(name => ({ name, ...(terminalOpportunityStages.has(name) && { terminal: true }) })),
+  states: opportunityStage.enum.map(name => ({ name, ...(OPPORTUNITY_TERMINAL_STAGES.has(name) && { terminal: true }) })),
   transitions: [
     ...opportunityStage.enum.map(stage => ({ from: null, to: stage, action: 'RecordOpportunity' })),
-    ...activeOpportunityStages.flatMap(from =>
-      opportunityStage.enum
-        .filter(to => to !== from)
-        .map(to => ({ from, to, action: 'AdvanceOpportunityStage', execution: { subject: 'opportunity' } })),
+    ...[...OPPORTUNITY_LEGAL_TRANSITIONS.entries()].flatMap(([from, targets]) =>
+      [...targets].map(to => ({ from, to, action: 'AdvanceOpportunityStage', execution: { subject: 'opportunity' } })),
     ),
   ],
   metrics: {
@@ -1291,24 +1262,13 @@ export const opportunityMachinery = {
   },
 };
 
-const terminalMilestoneStatuses = new Set(['paid', 'waived']);
 export const commercialMilestoneMachinery = {
-  states: milestoneStatus.enum.map(name => ({ name, ...(terminalMilestoneStatuses.has(name) && { terminal: true }) })),
+  states: milestoneStatus.enum.map(name => ({ name, ...(MILESTONE_TERMINAL_STATUSES.has(name) && { terminal: true }) })),
   transitions: [
     { from: null, to: 'scheduled', action: 'RecordCommercialMilestone' },
-    { from: 'scheduled', to: 'trigger_met', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'trigger_met', to: 'invoiced', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'invoiced', to: 'paid', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'scheduled', to: 'disputed', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'trigger_met', to: 'disputed', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'invoiced', to: 'disputed', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'disputed', to: 'trigger_met', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'disputed', to: 'invoiced', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'disputed', to: 'paid', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'disputed', to: 'waived', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'scheduled', to: 'waived', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'trigger_met', to: 'waived', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
-    { from: 'invoiced', to: 'waived', action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } },
+    ...[...MILESTONE_LEGAL_TRANSITIONS.entries()].flatMap(([from, targets]) =>
+      [...targets].map(to => ({ from, to, action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } })),
+    ),
   ],
   metrics: {
     node: { label: '商业节点金额', aggregation: { op: 'sum', property: 'amount' }, decimals: 0 },
