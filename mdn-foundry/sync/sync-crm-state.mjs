@@ -2,12 +2,16 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { OPPORTUNITY_LEGAL_TRANSITIONS, OPPORTUNITY_TERMINAL_STAGES } from '../implementation.mjs';
 
 export const DEFAULT_STATE_PATH = '/Users/proerror/Documents/operation-forge-ontology/data/state.ttl';
 export const SOURCE_SYSTEM = 'operation_forge_crm';
-export const DEFAULT_PRIMARY_OWNER = 'Sonic';
 export const DEFAULT_OWNER_PERSON_ID = 'person-sonic';
+export const DEFAULT_STREAM_NAME = 'crm-state';
+export const CRM_ORG_SOURCE = 'CrmOrganizationSource';
+export const CRM_PERSON_SOURCE = 'CrmPersonSource';
 
 // Explicitly approved Account + Partner dual-identity merges (aligned with initial-ledger-seed.json & G-05).
 // Per CRM-MAPPING-SPEC.md §1.3, cross-source merges are strictly ID-table driven; fuzzy name merging is forbidden.
@@ -91,6 +95,39 @@ const SENSITIVE_PATTERNS = [
   { name: 'feishu_open_id', regex: /\bou_[A-Za-z0-9_-]+/g },
   { name: 'wechat_chatroom', regex: /[A-Za-z0-9_-]+@chatroom/gi },
   { name: 'raw_email', regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+];
+
+// Datasource field allowlists (strictly aligned with ontology.mjs CrmOrganizationSource & CrmPersonSource;
+// intentionally excludes human-owned/edit-only fields: legalName, confirmationState, recordedAt, updatedAt).
+const CRM_ORG_SOURCE_FIELDS = [
+  'id',
+  'name',
+  'orgRole',
+  'aliases',
+  'partnerType',
+  'customerStatus',
+  'partnerStatus',
+  'industry',
+  'sourceChannel',
+  'customerType',
+  'cooperationMode',
+  'notes',
+  'sourceSystem',
+  'sourceId',
+  'sourceVersion',
+  'occurredAt',
+];
+
+const CRM_PERSON_SOURCE_FIELDS = [
+  'id',
+  'name',
+  'roleTitle',
+  'contactValidity',
+  'channelRef',
+  'sourceSystem',
+  'sourceId',
+  'sourceVersion',
+  'occurredAt',
 ];
 
 // ---------------------------------------------------------------------------
@@ -297,7 +334,6 @@ export function parseTurtle(text) {
 export function sanitizeText(value, maxLength = 1900) {
   if (value === undefined || value === null) return undefined;
   let text = String(value);
-  // Redact explicit handle patterns and sensitive identifiers
   text = text.replace(/微信(?:号)?\s*[:：]?\s*[A-Za-z0-9._-]{4,}/gi, '微信[已脱敏]');
   text = text.replace(/\bwxid_[A-Za-z0-9_-]+/gi, '[wxid已脱敏]');
   text = text.replace(/\bou_[A-Za-z0-9_-]+/g, '[feishu_open_id已脱敏]');
@@ -360,6 +396,18 @@ function compact(obj) {
   );
 }
 
+function pickFields(obj, allowlist) {
+  const out = {};
+  for (const field of allowlist) {
+    const v = obj[field];
+    if (v === undefined || v === null) continue;
+    if (typeof v === 'string' && v.trim().length === 0) continue;
+    if (Array.isArray(v) && v.length === 0) continue;
+    out[field] = v;
+  }
+  return out;
+}
+
 function stripOfPrefix(value) {
   if (typeof value !== 'string') return '';
   if (value.startsWith('of:')) return value.slice(3);
@@ -397,7 +445,6 @@ function sha256Hex(text) {
 }
 
 function entityDigest(payload) {
-  // Exclude volatile provenance timestamps/sourceVersion when hashing logical payload for change tracking
   const { sourceVersion: _sv, recordedAt: _ra, ...core } = payload;
   return sha256Hex(stableJson(core)).slice(0, 16);
 }
@@ -428,7 +475,7 @@ function isNonBusinessPersonalContact(pm, hasBusinessLink) {
   if (/非客户|同行\/朋友|私域往来/.test(combined)) {
     return {
       excluded: true,
-      reason: 'CRM-MAPPING-SPEC §2.3: unlinked contact explicitly marked non-client/personal',
+      reason: 'CRM-MAPPING-SPEC §3.3: unlinked contact explicitly marked non-client/personal',
     };
   }
   return { excluded: false };
@@ -446,7 +493,6 @@ function normalizeCurrency(raw, hasAmount = false) {
 function extractPartnerStatus(pm) {
   const direct = (pm.get('of:partnerStatus') ?? []).map(t => String(t.value ?? '').trim()).find(Boolean);
   if (direct) return PARTNER_STATUS_MAP.get(direct) ?? undefined;
-  // Legacy fallback: rdflib stored standalone status string in of:notes alongside long memo
   const legacy = (pm.get('of:notes') ?? [])
     .map(t => String(t.value ?? '').trim())
     .find(v => LEGACY_PARTNER_STATUSES.has(v));
@@ -456,13 +502,20 @@ function extractPartnerStatus(pm) {
 function extractCooperationMode(pm) {
   const direct = sanitizeText(pm.get('of:cooperationMode')?.[0]?.value, 200);
   if (direct) return direct;
-  // Legacy fallback: standalone short "合作模式 ..." line in of:notes
   for (const term of pm.get('of:notes') ?? []) {
     const raw = String(term.value ?? '').trim();
     const match = raw.match(/^合作模式[:：\s]+(.{1,120})$/);
     if (match) return sanitizeText(match[1], 120);
   }
   return undefined;
+}
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -545,7 +598,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
   const orgIdByCrmSourceId = new Map();
   const organizations = [];
 
-  // 1) Map Accounts (merging dual-identity Partners where approved; structured fields ONLY, zero Kitchen Sink)
+  // 1) Map Accounts -> CrmOrganizationSource rows (strictly excluding edit-only fields)
   for (const [accId, pm] of [...accounts.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const id = canonicalOrgId(accId);
     orgIdByCrmSourceId.set(accId, id);
@@ -588,7 +641,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const name = sanitizeText(firstVal(pm, 'of:name'), 200) ?? accId;
     const occurredAt = normalizeIsoDateTime(firstVal(pm, 'of:lastContactDate'), mtimeIso);
 
-    const payload = compact({
+    const payload = pickFields({
       id,
       name,
       orgRole,
@@ -605,8 +658,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
       sourceId: accId,
       sourceVersion,
       occurredAt,
-      confirmationState: 'provisional',
-    });
+    }, CRM_ORG_SOURCE_FIELDS);
 
     assertNoSensitiveLeakage(payload, `Organization:${id}`);
     organizations.push({
@@ -618,7 +670,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     });
   }
 
-  // 2) Map standalone Partners (excluding those merged into Accounts; partnerStatus enum, zero Kitchen Sink)
+  // 2) Map standalone Partners -> CrmOrganizationSource rows
   for (const [parId, pm] of [...partners.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     if (orgIdByCrmSourceId.has(parId)) continue;
     const id = canonicalOrgId(parId);
@@ -631,7 +683,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const cooperationMode = extractCooperationMode(pm);
     const name = sanitizeText(firstVal(pm, 'of:name'), 200) ?? parId;
 
-    const payload = compact({
+    const payload = pickFields({
       id,
       name,
       orgRole,
@@ -642,8 +694,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
       sourceId: parId,
       sourceVersion,
       occurredAt: mtimeIso,
-      confirmationState: 'provisional',
-    });
+    }, CRM_ORG_SOURCE_FIELDS);
 
     assertNoSensitiveLeakage(payload, `Organization:${id}`);
     organizations.push({
@@ -655,7 +706,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     });
   }
 
-  // 3) Map Contacts -> Person + M:N PersonOrganization (with §2.3 private-domain filter & strict channelRef desensitization)
+  // 3) Map Contacts -> CrmPersonSource rows + M:N PersonOrganization targets (via LinkCrmRelationships)
   const persons = [];
   const excludedNonBusinessContacts = [];
   const personIdByCrmSourceId = new Map();
@@ -678,7 +729,6 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const id = canonicalPersonId(conId);
     personIdByCrmSourceId.set(conId, id);
 
-    // Resolve ALL linked Organizations via Accounts & Partners (M:N, honoring dual-identity merges!)
     const resolvedOrgIds = [...new Set(
       [...accRefs, ...parRefs]
         .map(refId => orgIdByCrmSourceId.get(refId))
@@ -688,7 +738,6 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const rawValidity = stripOfPrefix(String(firstVal(pm, 'of:contactValidity') ?? ''));
     const contactValidity = rawValidity === 'CV_Reachable' ? 'reachable' : 'pending';
 
-    // Strictly desensitized channelRef: channel types ONLY, never raw handle/openId/email/phone
     const channelTypes = [];
     if (pm.has('of:email')) channelTypes.push('email');
     if (pm.has('of:feishuOpenId')) channelTypes.push('feishu');
@@ -703,12 +752,9 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const roleTitle = roleParts.length ? sanitizeText([...new Set(roleParts)].join(' | '), 500) : undefined;
     const name = sanitizeText(firstVal(pm, 'of:name'), 200) ?? conId;
 
-    const payload = compact({
+    const payload = pickFields({
       id,
       name,
-      organizations: resolvedOrgIds.length
-        ? resolvedOrgIds.map(oid => ({ type: 'Organization', id: oid }))
-        : undefined,
       roleTitle,
       contactValidity,
       channelRef,
@@ -716,20 +762,19 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
       sourceId: conId,
       sourceVersion,
       occurredAt: mtimeIso,
-      confirmationState: 'provisional',
-    });
+    }, CRM_PERSON_SOURCE_FIELDS);
 
     assertNoSensitiveLeakage(payload, `Person:${id}`);
     persons.push({
       id,
       sourceId: conId,
       organizationIds: resolvedOrgIds,
-      digest: entityDigest(payload),
+      digest: entityDigest({ ...payload, organizationIds: resolvedOrgIds }),
       payload,
     });
   }
 
-  // 4) Map Opportunities (amount + ISO 4217 currency enum, zero amountUsd misnomer)
+  // 4) Map Opportunities (Process Object exception: Action-driven with Machinery OpportunityStageLog)
   const mappedOpportunities = [];
   const oppStageByCrmId = new Map();
 
@@ -742,7 +787,6 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     const accId = stripOfPrefix(String(firstVal(pm, 'of:opportunityOfAccount') ?? ''));
     const resolvedOrgId = accId ? orgIdByCrmSourceId.get(accId) : undefined;
 
-    // Optional primary contact if Account declares of:hasPrimaryContact and it was synced
     let primaryContact;
     if (accId && accounts.has(accId)) {
       const primaryConId = stripOfPrefix(String(firstVal(accounts.get(accId), 'of:hasPrimaryContact') ?? ''));
@@ -762,7 +806,6 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     let pricingStatus;
     if (rawPricing === 'PS_Priced') pricingStatus = stage === 'won' ? 'contracted' : 'quoted';
     else if (rawPricing === 'PS_Unpriced') pricingStatus = 'unpriced';
-    // PS_NA -> intentionally omitted per CRM-MAPPING-SPEC §2.4
 
     const rawWinRate = firstVal(pm, 'of:winRate');
     const winRate = normalizeWinRate(rawWinRate);
@@ -781,7 +824,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
       id,
       name,
       stage,
-      primaryOwner: DEFAULT_PRIMARY_OWNER,
+      ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
       organization: resolvedOrgId ? { type: 'Organization', id: resolvedOrgId } : undefined,
       primaryContact,
       opportunityType,
@@ -842,7 +885,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     deliveryCandidates.push(candidate);
   }
 
-  // 6) Activity -> read-only summary statistics (never copying raw chat/activity bodies)
+  // 6) Activity -> read-only summary statistics (intentionally excluded from datasource ingestion)
   const activityByType = {};
   const accountsWithActivity = new Set();
   const oppsWithActivity = new Set();
@@ -876,7 +919,7 @@ export function buildSyncModel(ttlText, { statePath = DEFAULT_STATE_PATH, mtimeI
     linkedOpportunitiesCount: oppsWithActivity.size,
     earliestAt,
     latestAt,
-    policy: 'summary_only_no_raw_chat_content',
+    policy: 'summary_only_excluded_from_datasource_ingestion',
   };
 
   return {
@@ -980,9 +1023,51 @@ export function createGatewayClient(gatewayUrl, token) {
     assertNoSensitiveLeakage(input, `Action:${action}(${requestId})`);
     const { status, data } = await requestJson('/ontology/actions', { action, requestId, input });
     if (status !== 200) {
-      throw new Error(`Gateway action ${action}(${requestId}) failed with HTTP ${status}: ${JSON.stringify(data)}`);
+      const err = new Error(`Gateway action ${action}(${requestId}) failed with HTTP ${status}: ${JSON.stringify(data)}`);
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
     }
     return data;
+  }
+
+  async function callService(serviceName, input) {
+    assertNoSensitiveLeakage(input, `Service:${serviceName}`);
+    const { status, data } = await requestJson(`/ontology/services/${serviceName}`, input);
+    if (status !== 200) {
+      const err = new Error(`Gateway service ${serviceName} failed with HTTP ${status}: ${JSON.stringify(data)}`);
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function submitIndex(input) {
+    return callService('submit_index', input);
+  }
+
+  async function indexStatus(id) {
+    return callService('index_status', { id });
+  }
+
+  async function waitForIndexApplied(id, { timeoutMs = 30_000, pollMs = 40 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const status = await indexStatus(id);
+      if (status.state === 'applied') return status;
+      if (status.state === 'failed' || status.state === 'canceled') {
+        throw new Error(
+          `Index transaction ${id} (${status.source}/${status.stream}@${status.offset}) ended in state=${status.state}: ${status.error ?? 'unknown error'}`,
+        );
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Timed out after ${timeoutMs}ms waiting for index transaction ${id} (${status.source}/${status.stream}@${status.offset}, current state=${status.state}, applied_offset=${status.applied_offset})`,
+        );
+      }
+      await delay(pollMs);
+    }
   }
 
   async function health() {
@@ -993,11 +1078,11 @@ export function createGatewayClient(gatewayUrl, token) {
     return data;
   }
 
-  return { health, queryAll, follow, invokeAction };
+  return { health, queryAll, follow, invokeAction, callService, submitIndex, indexStatus, waitForIndexApplied };
 }
 
 // ---------------------------------------------------------------------------
-// Diff & Plan Computation (MDNCompany 0.3.0 Incremental Sync, Human-Field Safe)
+// Diff & Plan Computation (MDNCompany 0.3.0: submit_index + LinkCrmRelationships + Opportunity Actions)
 // ---------------------------------------------------------------------------
 
 const ORG_SYNC_SCALAR_FIELDS = [
@@ -1050,6 +1135,15 @@ function hasNewAliases(existingAliases, desiredAliases) {
   return desiredAliases.some(alias => !existingSet.has(alias));
 }
 
+function mergeAliases(existingAliases, desiredAliases) {
+  const combined = new Set([
+    ...(Array.isArray(existingAliases) ? existingAliases : []),
+    ...(Array.isArray(desiredAliases) ? desiredAliases : []),
+  ]);
+  const sorted = [...combined].filter(Boolean).sort();
+  return sorted.length > 0 ? sorted : undefined;
+}
+
 export function computeSyncPlan(model, existing = null) {
   const existingOrgs = existing?.organizations ?? [];
   const existingPersons = existing?.persons ?? [];
@@ -1087,16 +1181,19 @@ export function computeSyncPlan(model, existing = null) {
     if (item.properties?.sourceId) projectBySourceId.set(item.properties.sourceId, item);
   }
 
-  const defaultOwnerPersonRef = personById.has(DEFAULT_OWNER_PERSON_ID)
-    ? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID }
-    : undefined;
+  const defaultOwnerPersonRef = { type: 'Person', id: DEFAULT_OWNER_PERSON_ID };
 
-  const operations = [];
+  const orgIndexRows = [];
+  const personIndexRows = [];
+  const linkOperations = [];
+  const opportunityOperations = [];
+  const illegalTransitions = [];
   const skipped = [];
   const resolvedOrgIdByPlannedId = new Map();
   const resolvedPersonIdByPlannedId = new Map();
 
-  // 1) Organizations -> SyncOrganizationFromSource (create OR incremental update; NEVER touches legalName or downgrades confirmed)
+  // 1) Organizations -> CrmOrganizationSource via submit_index
+  //    (edit_policy: user_wins preserves human-owned legalName & confirmationState='confirmed')
   for (const org of model.organizations) {
     const match =
       orgById.get(org.id) ??
@@ -1105,14 +1202,13 @@ export function computeSyncPlan(model, existing = null) {
 
     if (!match) {
       resolvedOrgIdByPlannedId.set(org.id, org.id);
-      operations.push({
+      orgIndexRows.push({
         op: 'create',
         objectType: 'Organization',
-        action: 'SyncOrganizationFromSource',
+        source: CRM_ORG_SOURCE,
         id: org.id,
         sourceId: org.sourceId,
-        requestId: `crm-sync:Organization:create:${org.id}:${org.digest.slice(0, 12)}`,
-        input: org.payload,
+        row: pickFields(org.payload, CRM_ORG_SOURCE_FIELDS),
       });
       continue;
     }
@@ -1157,52 +1253,59 @@ export function computeSyncPlan(model, existing = null) {
       continue;
     }
 
-    // Strictly omit legalName (human-owned) and never downgrade confirmed confirmationState
-    const updateInput = compact({
+    // Build full datasource row preserving existing aliases + omitting human-owned edit-only fields
+    const mergedAliases = mergeAliases(match.properties?.aliases, desiredComparable.aliases);
+    const row = pickFields({
       ...desiredComparable,
       id: existingId,
-      expectedRevision: match.revision,
-      confirmationState: existingConfirmation === 'confirmed' ? undefined : desiredComparable.confirmationState,
-    });
-    const patchDigest = sha256Hex(stableJson({ id: existingId, rev: match.revision, changedFields, updateInput })).slice(0, 12);
+      aliases: mergedAliases,
+    }, CRM_ORG_SOURCE_FIELDS);
 
-    operations.push({
+    orgIndexRows.push({
       op: 'update',
       objectType: 'Organization',
-      action: 'SyncOrganizationFromSource',
+      source: CRM_ORG_SOURCE,
       id: existingId,
       sourceId: org.sourceId,
       changedFields,
-      requestId: `crm-sync:Organization:update:${existingId}:r${match.revision}:${patchDigest}`,
-      input: updateInput,
+      row,
     });
   }
 
-  // 2) Persons -> SyncPersonFromSource (create OR incremental update with M:N PersonOrganization links)
+  // 2) Persons -> CrmPersonSource via submit_index + M:N PersonOrganization via LinkCrmRelationships
   for (const person of model.persons) {
     const match = personById.get(person.id) ?? personBySourceId.get(person.sourceId);
     const resolvedOrgIds = [...new Set(
       (person.organizationIds ?? []).map(oid => resolvedOrgIdByPlannedId.get(oid) ?? oid),
     )].sort();
-    const resolvedOrgRefs = resolvedOrgIds.length
-      ? resolvedOrgIds.map(oid => ({ type: 'Organization', id: oid }))
-      : undefined;
+    const resolvedOrgRefs = resolvedOrgIds.map(oid => ({ type: 'Organization', id: oid }));
 
     if (!match) {
       resolvedPersonIdByPlannedId.set(person.id, person.id);
-      const input = compact({
-        ...person.payload,
-        organizations: resolvedOrgRefs,
-      });
-      operations.push({
+      personIndexRows.push({
         op: 'create',
         objectType: 'Person',
-        action: 'SyncPersonFromSource',
+        source: CRM_PERSON_SOURCE,
         id: person.id,
         sourceId: person.sourceId,
-        requestId: `crm-sync:Person:create:${person.id}:${person.digest.slice(0, 12)}`,
-        input,
+        row: pickFields(person.payload, CRM_PERSON_SOURCE_FIELDS),
       });
+      if (resolvedOrgRefs.length > 0) {
+        const linkDigest = sha256Hex(stableJson({ person: person.id, orgs: resolvedOrgIds })).slice(0, 12);
+        linkOperations.push({
+          op: 'link',
+          objectType: 'Person',
+          action: 'LinkCrmRelationships',
+          id: person.id,
+          sourceId: person.sourceId,
+          changedFields: ['organizations'],
+          requestId: `crm-sync:Link:Person:${person.id}:${linkDigest}`,
+          input: {
+            person: { type: 'Person', id: person.id },
+            organizations: resolvedOrgRefs,
+          },
+        });
+      }
       continue;
     }
 
@@ -1220,13 +1323,12 @@ export function computeSyncPlan(model, existing = null) {
       continue;
     }
 
-    const changedFields = diffScalarFields(match.properties, person.payload, PERSON_SYNC_SCALAR_FIELDS);
-    const linkedOrgSet = existingPersonOrgIds?.get(existingId);
-    if (linkedOrgSet && resolvedOrgIds.some(oid => !linkedOrgSet.has(oid))) {
-      changedFields.push('organizations');
-    }
+    const changedScalarFields = diffScalarFields(match.properties, person.payload, PERSON_SYNC_SCALAR_FIELDS);
+    const linkedOrgSet = existingPersonOrgIds?.get(existingId) ?? new Set();
+    const desiredOrgSet = new Set(resolvedOrgIds);
+    const orgLinksChanged = existingPersonOrgIds !== null && !setsEqual(linkedOrgSet, desiredOrgSet);
 
-    if (changedFields.length === 0) {
+    if (changedScalarFields.length === 0 && !orgLinksChanged) {
       skipped.push({
         objectType: 'Person',
         id: existingId,
@@ -1236,28 +1338,41 @@ export function computeSyncPlan(model, existing = null) {
       continue;
     }
 
-    const updateInput = compact({
-      ...person.payload,
-      id: existingId,
-      expectedRevision: match.revision,
-      organizations: resolvedOrgRefs,
-      confirmationState: existingConfirmation === 'confirmed' ? undefined : person.payload.confirmationState,
-    });
-    const patchDigest = sha256Hex(stableJson({ id: existingId, rev: match.revision, changedFields, updateInput })).slice(0, 12);
+    if (changedScalarFields.length > 0) {
+      personIndexRows.push({
+        op: 'update',
+        objectType: 'Person',
+        source: CRM_PERSON_SOURCE,
+        id: existingId,
+        sourceId: person.sourceId,
+        changedFields: changedScalarFields,
+        row: pickFields({
+          ...person.payload,
+          id: existingId,
+        }, CRM_PERSON_SOURCE_FIELDS),
+      });
+    }
 
-    operations.push({
-      op: 'update',
-      objectType: 'Person',
-      action: 'SyncPersonFromSource',
-      id: existingId,
-      sourceId: person.sourceId,
-      changedFields,
-      requestId: `crm-sync:Person:update:${existingId}:r${match.revision}:${patchDigest}`,
-      input: updateInput,
-    });
+    if (orgLinksChanged) {
+      const linkDigest = sha256Hex(stableJson({ person: existingId, orgs: resolvedOrgIds })).slice(0, 12);
+      linkOperations.push({
+        op: 'link',
+        objectType: 'Person',
+        action: 'LinkCrmRelationships',
+        id: existingId,
+        sourceId: person.sourceId,
+        changedFields: ['organizations'],
+        requestId: `crm-sync:Link:Person:${existingId}:${linkDigest}`,
+        input: {
+          person: { type: 'Person', id: existingId },
+          organizations: resolvedOrgRefs,
+        },
+      });
+    }
   }
 
-  // 3) Opportunities -> SyncOpportunityFromSource (create / same-stage update) OR AdvanceOpportunityStage (stage change)
+  // 3) Opportunities -> Process-Object exception: RecordOpportunity / AdvanceOpportunityStage /
+  //    UpdateOpportunityDetails / LinkCrmRelationships (with Item 6 illegal_transition guard)
   for (const opp of model.opportunities) {
     const match = oppById.get(opp.id) ?? oppBySourceId.get(opp.sourceId);
     const resolvedOrgRef = opp.payload.organization?.id
@@ -1270,14 +1385,14 @@ export function computeSyncPlan(model, existing = null) {
     if (!match) {
       const input = compact({
         ...opp.payload,
+        ownerPerson: defaultOwnerPersonRef,
         organization: resolvedOrgRef,
         primaryContact: resolvedContactRef,
-        ownerPerson: defaultOwnerPersonRef,
       });
-      operations.push({
+      opportunityOperations.push({
         op: 'create',
         objectType: 'Opportunity',
-        action: 'SyncOpportunityFromSource',
+        action: 'RecordOpportunity',
         id: opp.id,
         sourceId: opp.sourceId,
         requestId: `crm-sync:Opportunity:create:${opp.id}:${opp.digest.slice(0, 12)}`,
@@ -1299,31 +1414,29 @@ export function computeSyncPlan(model, existing = null) {
     }
 
     const currentStage = match.properties?.stage;
-    if (['won', 'lost'].includes(currentStage)) {
-      skipped.push({
-        objectType: 'Opportunity',
-        id: existingId,
-        sourceId: opp.sourceId,
-        reason: `terminal_stage_locked:${currentStage}`,
-      });
-      continue;
-    }
+    const isTerminal = OPPORTUNITY_TERMINAL_STAGES.has(currentStage);
 
-    const changedFields = diffScalarFields(match.properties, opp.payload, OPP_SYNC_SCALAR_FIELDS);
-    const existingLinks = existingOppLinks?.get(existingId);
-    if (existingLinks) {
-      if (resolvedOrgRef && existingLinks.organizationId !== resolvedOrgRef.id) {
-        changedFields.push('organization');
-      }
-      if (resolvedContactRef && existingLinks.primaryContactId !== resolvedContactRef.id) {
-        changedFields.push('primaryContact');
-      }
-      if (defaultOwnerPersonRef && !existingLinks.ownerPersonId) {
-        changedFields.push('ownerPerson');
-      }
-    }
-
+    // Stage change validation against the canonical 0.3.0 Opportunity transition table
     if (currentStage !== opp.stage) {
+      const allowedNext = OPPORTUNITY_LEGAL_TRANSITIONS.get(currentStage) ?? new Set();
+      if (!allowedNext.has(opp.stage)) {
+        const entry = {
+          objectType: 'Opportunity',
+          id: existingId,
+          sourceId: opp.sourceId,
+          fromStage: currentStage,
+          toStage: opp.stage,
+          allowedNextStages: [...allowedNext].sort(),
+          reason: 'illegal_transition',
+          detail: isTerminal
+            ? `terminal_stage_locked:${currentStage}`
+            : `disallowed_stage_transition:${currentStage}->${opp.stage}`,
+        };
+        illegalTransitions.push(entry);
+        skipped.push(entry);
+        continue;
+      }
+
       const advanceInput = compact({
         opportunity: { type: 'Opportunity', id: existingId },
         expectedRevision: match.revision,
@@ -1336,7 +1449,7 @@ export function computeSyncPlan(model, existing = null) {
         currency: opp.payload.currency,
         sourceVersion: opp.payload.sourceVersion,
       });
-      operations.push({
+      opportunityOperations.push({
         op: 'advance_stage',
         objectType: 'Opportunity',
         action: 'AdvanceOpportunityStage',
@@ -1344,14 +1457,63 @@ export function computeSyncPlan(model, existing = null) {
         sourceId: opp.sourceId,
         fromStage: currentStage,
         toStage: opp.stage,
-        changedFields: ['stage', ...changedFields],
+        changedFields: ['stage'],
         requestId: `crm-sync:Opportunity:advance:${existingId}:${currentStage}-to-${opp.stage}:r${match.revision}`,
         input: advanceInput,
+      });
+
+      const existingLinks = existingOppLinks?.get(existingId);
+      const linkPatch = {};
+      if (existingLinks && resolvedOrgRef && existingLinks.organizationId !== resolvedOrgRef.id) {
+        linkPatch.organization = resolvedOrgRef;
+      }
+      if (existingLinks && resolvedContactRef && existingLinks.primaryContactId !== resolvedContactRef.id) {
+        linkPatch.primaryContact = resolvedContactRef;
+      }
+      if (Object.keys(linkPatch).length > 0) {
+        const linkDigest = sha256Hex(stableJson({ opp: existingId, ...linkPatch })).slice(0, 12);
+        linkOperations.push({
+          op: 'link',
+          objectType: 'Opportunity',
+          action: 'LinkCrmRelationships',
+          id: existingId,
+          sourceId: opp.sourceId,
+          changedFields: Object.keys(linkPatch),
+          requestId: `crm-sync:Link:Opportunity:${existingId}:${linkDigest}`,
+          input: {
+            opportunity: { type: 'Opportunity', id: existingId },
+            ...linkPatch,
+          },
+        });
+      }
+      continue;
+    }
+
+    // Same stage: terminal won/lost records are immutable
+    if (isTerminal) {
+      skipped.push({
+        objectType: 'Opportunity',
+        id: existingId,
+        sourceId: opp.sourceId,
+        reason: `terminal_stage_locked:${currentStage}`,
       });
       continue;
     }
 
-    if (changedFields.length === 0) {
+    const changedScalarFields = diffScalarFields(match.properties, opp.payload, OPP_SYNC_SCALAR_FIELDS);
+    const existingLinks = existingOppLinks?.get(existingId);
+    const oppLinkPatch = {};
+    if (existingLinks) {
+      if (resolvedOrgRef && existingLinks.organizationId !== resolvedOrgRef.id) {
+        oppLinkPatch.organization = resolvedOrgRef;
+      }
+      if (resolvedContactRef && existingLinks.primaryContactId !== resolvedContactRef.id) {
+        oppLinkPatch.primaryContact = resolvedContactRef;
+      }
+    }
+    const needsOwnerLink = existingLinks ? !existingLinks.ownerPersonId : false;
+
+    if (changedScalarFields.length === 0 && Object.keys(oppLinkPatch).length === 0 && !needsOwnerLink) {
       skipped.push({
         objectType: 'Opportunity',
         id: existingId,
@@ -1361,27 +1523,52 @@ export function computeSyncPlan(model, existing = null) {
       continue;
     }
 
-    const updateInput = compact({
-      ...opp.payload,
-      id: existingId,
-      expectedRevision: match.revision,
-      organization: resolvedOrgRef,
-      primaryContact: resolvedContactRef,
-      ownerPerson: existingLinks?.ownerPersonId ? undefined : defaultOwnerPersonRef,
-      confirmationState: existingConfirmation === 'confirmed' ? undefined : opp.payload.confirmationState,
-    });
-    const patchDigest = sha256Hex(stableJson({ id: existingId, rev: match.revision, changedFields, updateInput })).slice(0, 12);
+    if (changedScalarFields.length > 0 || needsOwnerLink) {
+      const updateInput = compact({
+        opportunity: { type: 'Opportunity', id: existingId },
+        expectedRevision: match.revision,
+        name: opp.payload.name,
+        opportunityType: opp.payload.opportunityType,
+        amount: opp.payload.amount,
+        currency: opp.payload.currency,
+        pricingStatus: opp.payload.pricingStatus,
+        winRate: opp.payload.winRate,
+        nextAction: opp.payload.nextAction,
+        nextActionDue: opp.payload.nextActionDue,
+        ownerPerson: needsOwnerLink ? defaultOwnerPersonRef : undefined,
+        sourceVersion: opp.payload.sourceVersion,
+      });
+      const changedFields = [...changedScalarFields, ...(needsOwnerLink ? ['ownerPerson'] : [])];
+      const patchDigest = sha256Hex(stableJson({ id: existingId, rev: match.revision, changedFields, updateInput })).slice(0, 12);
 
-    operations.push({
-      op: 'update',
-      objectType: 'Opportunity',
-      action: 'SyncOpportunityFromSource',
-      id: existingId,
-      sourceId: opp.sourceId,
-      changedFields,
-      requestId: `crm-sync:Opportunity:update:${existingId}:r${match.revision}:${patchDigest}`,
-      input: updateInput,
-    });
+      opportunityOperations.push({
+        op: 'update',
+        objectType: 'Opportunity',
+        action: 'UpdateOpportunityDetails',
+        id: existingId,
+        sourceId: opp.sourceId,
+        changedFields,
+        requestId: `crm-sync:Opportunity:update:${existingId}:r${match.revision}:${patchDigest}`,
+        input: updateInput,
+      });
+    }
+
+    if (Object.keys(oppLinkPatch).length > 0) {
+      const linkDigest = sha256Hex(stableJson({ opp: existingId, ...oppLinkPatch })).slice(0, 12);
+      linkOperations.push({
+        op: 'link',
+        objectType: 'Opportunity',
+        action: 'LinkCrmRelationships',
+        id: existingId,
+        sourceId: opp.sourceId,
+        changedFields: Object.keys(oppLinkPatch),
+        requestId: `crm-sync:Link:Opportunity:${existingId}:${linkDigest}`,
+        input: {
+          opportunity: { type: 'Opportunity', id: existingId },
+          ...oppLinkPatch,
+        },
+      });
+    }
   }
 
   // 4) Cross-reference Delivery candidates read-only against existing Projects
@@ -1399,19 +1586,28 @@ export function computeSyncPlan(model, existing = null) {
     return candidate;
   });
 
+  const plannedIndexRows = orgIndexRows.length + personIndexRows.length;
   const summary = {
-    plannedWrites: operations.length,
+    plannedWrites: plannedIndexRows + linkOperations.length + opportunityOperations.length,
+    plannedIndexRows,
+    plannedIndexRowsBySource: {
+      [CRM_ORG_SOURCE]: orgIndexRows.length,
+      [CRM_PERSON_SOURCE]: personIndexRows.length,
+    },
+    plannedLinkActions: linkOperations.length,
+    plannedOpportunityActions: opportunityOperations.length,
     createsByType: {
-      Organization: operations.filter(o => o.op === 'create' && o.objectType === 'Organization').length,
-      Person: operations.filter(o => o.op === 'create' && o.objectType === 'Person').length,
-      Opportunity: operations.filter(o => o.op === 'create' && o.objectType === 'Opportunity').length,
+      Organization: orgIndexRows.filter(r => r.op === 'create').length,
+      Person: personIndexRows.filter(r => r.op === 'create').length,
+      Opportunity: opportunityOperations.filter(o => o.op === 'create').length,
     },
     updatesByType: {
-      Organization: operations.filter(o => o.op === 'update' && o.objectType === 'Organization').length,
-      Person: operations.filter(o => o.op === 'update' && o.objectType === 'Person').length,
-      Opportunity: operations.filter(o => o.op === 'update' && o.objectType === 'Opportunity').length,
+      Organization: orgIndexRows.filter(r => r.op === 'update').length,
+      Person: personIndexRows.filter(r => r.op === 'update').length,
+      Opportunity: opportunityOperations.filter(o => o.op === 'update').length,
     },
-    stageAdvances: operations.filter(o => o.op === 'advance_stage').length,
+    stageAdvances: opportunityOperations.filter(o => o.op === 'advance_stage').length,
+    illegalTransitionsCount: illegalTransitions.length,
     skippedCount: skipped.length,
     skippedByType: {
       Organization: skipped.filter(s => s.objectType === 'Organization').length,
@@ -1421,11 +1617,22 @@ export function computeSyncPlan(model, existing = null) {
     deliveryCandidatesReadOnly: deliveryCandidates.length,
   };
 
-  return { summary, operations, skipped, deliveryCandidates };
+  return {
+    summary,
+    indexBatches: {
+      [CRM_ORG_SOURCE]: orgIndexRows,
+      [CRM_PERSON_SOURCE]: personIndexRows,
+    },
+    linkOperations,
+    opportunityOperations,
+    illegalTransitions,
+    skipped,
+    deliveryCandidates,
+  };
 }
 
 // ---------------------------------------------------------------------------
-// Checkpoint Read/Write
+// Checkpoint Read/Write (persists streamOffsets, streamObservedAt, streamTransactionIds)
 // ---------------------------------------------------------------------------
 
 async function loadCheckpoint(checkpointPath) {
@@ -1439,7 +1646,7 @@ async function loadCheckpoint(checkpointPath) {
   }
 }
 
-async function saveCheckpoint(checkpointPath, model, executionSummary) {
+async function saveCheckpoint(checkpointPath, model, streamState, executionSummary) {
   if (!checkpointPath) return;
   const entityDigests = {};
   for (const org of model.organizations) entityDigests[`Organization:${org.id}`] = org.digest;
@@ -1447,13 +1654,17 @@ async function saveCheckpoint(checkpointPath, model, executionSummary) {
   for (const opp of model.opportunities) entityDigests[`Opportunity:${opp.id}`] = opp.digest;
 
   const checkpoint = {
-    schemaVersion: 'mdn-crm-sync-checkpoint-v2',
+    schemaVersion: 'mdn-crm-sync-checkpoint-v3',
     ontologyVersion: '0.3.0',
     sourceSystem: SOURCE_SYSTEM,
     statePath: model.statePath,
     stateSha256: model.stateSha256,
     sourceVersion: model.sourceVersion,
     syncedAt: new Date().toISOString(),
+    streamName: streamState.streamName,
+    streamOffsets: streamState.streamOffsets,
+    streamObservedAt: streamState.streamObservedAt,
+    streamTransactionIds: streamState.streamTransactionIds,
     counts: {
       organizations: model.organizations.length,
       persons: model.persons.length,
@@ -1481,8 +1692,10 @@ export function parseCliArgs(argv) {
   let statePath = DEFAULT_STATE_PATH;
   let mode = 'dry-run';
   let gatewayUrl = process.env.MDN_GATEWAY_URL ?? null;
-  let token = process.env.MDN_OPERATOR_TOKEN ?? null;
+  let token = process.env.MDN_CRM_SYNC_TOKEN ?? process.env.MDN_OPERATOR_TOKEN ?? null;
   let checkpointPath = null;
+  let streamName = DEFAULT_STREAM_NAME;
+  let indexTimeoutMs = 30_000;
   let force = false;
   let help = false;
 
@@ -1494,12 +1707,14 @@ export function parseCliArgs(argv) {
     else if (arg === '--gateway') gatewayUrl = argv[++i] ?? null;
     else if (arg === '--token') token = argv[++i] ?? null;
     else if (arg === '--checkpoint') checkpointPath = resolve(argv[++i] ?? '');
+    else if (arg === '--stream') streamName = argv[++i] ?? DEFAULT_STREAM_NAME;
+    else if (arg === '--index-timeout-ms') indexTimeoutMs = Number.parseInt(argv[++i] ?? '30000', 10);
     else if (arg === '--force') force = true;
     else if (arg === '--help' || arg === '-h') help = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
 
-  return { statePath, mode, gatewayUrl, token, checkpointPath, force, help };
+  return { statePath, mode, gatewayUrl, token, checkpointPath, streamName, indexTimeoutMs, force, help };
 }
 
 function usageText() {
@@ -1507,14 +1722,16 @@ function usageText() {
     'Usage: node mdn-foundry/sync/sync-crm-state.mjs [options]',
     '',
     'Options:',
-    `  --state <path>        Path to Operation Forge CRM state.ttl (default: ${DEFAULT_STATE_PATH})`,
-    '  --dry-run             Parse, diff, and print JSON sync plan without writing (default)',
-    '  --apply               Execute incremental idempotent sync against MDNCompany Gateway',
-    '  --gateway <url>       MDNCompany Gateway base URL (or env MDN_GATEWAY_URL)',
-    '  --token <token>       Operator bearer token (or env MDN_OPERATOR_TOKEN)',
-    '  --checkpoint <path>   Watermark file storing stateSha256, syncedAt & entityDigests',
-    '  --force               Reconcile against Gateway even if stateSha256 matches checkpoint',
-    '  -h, --help            Show this help message',
+    `  --state <path>             Path to Operation Forge CRM state.ttl (default: ${DEFAULT_STATE_PATH})`,
+    '  --dry-run                  Parse, diff, and print JSON sync plan without writing (default)',
+    '  --apply                    Execute datasource submit_index + LinkCrmRelationships + Opportunity Actions',
+    '  --gateway <url>            MDNCompany Gateway base URL (or env MDN_GATEWAY_URL)',
+    '  --token <token>            Bearer token (or env MDN_CRM_SYNC_TOKEN, fallback MDN_OPERATOR_TOKEN)',
+    '  --checkpoint <path>        Watermark file storing stateSha256, streamOffsets & entityDigests',
+    `  --stream <name>            Indexing stream name for submit_index (default: ${DEFAULT_STREAM_NAME})`,
+    '  --index-timeout-ms <ms>    Max wait per submit_index transaction to reach applied (default: 30000)',
+    '  --force                    Reconcile against Gateway even if stateSha256 matches checkpoint',
+    '  -h, --help                 Show this help message',
   ].join('\n');
 }
 
@@ -1527,10 +1744,26 @@ async function mapInBatches(items, batchSize, worker) {
   return results;
 }
 
+function nextMonotonicObservedAt(previousIso) {
+  const prevMs = previousIso ? Date.parse(previousIso) : 0;
+  const nowMs = Date.now();
+  const nextMs = Number.isFinite(prevMs) && nowMs <= prevMs ? prevMs + 1000 : nowMs;
+  return new Date(nextMs).toISOString();
+}
+
 export async function runSync(options) {
-  const { statePath, mode, gatewayUrl, token, checkpointPath, force } = options;
+  const {
+    statePath,
+    mode,
+    gatewayUrl,
+    token,
+    checkpointPath,
+    streamName = DEFAULT_STREAM_NAME,
+    indexTimeoutMs = 30_000,
+    force,
+  } = options;
   if (mode === 'apply' && (!gatewayUrl || !token)) {
-    throw new Error('--apply requires --gateway (or MDN_GATEWAY_URL) and --token (or MDN_OPERATOR_TOKEN)');
+    throw new Error('--apply requires --gateway (or MDN_GATEWAY_URL) and --token (or MDN_CRM_SYNC_TOKEN / MDN_OPERATOR_TOKEN)');
   }
 
   const [ttlText, fileStat, checkpoint] = await Promise.all([
@@ -1554,7 +1787,11 @@ export async function runSync(options) {
       skippedByCheckpoint: true,
       checkpointPath,
       previousSyncedAt: checkpoint.syncedAt ?? null,
+      streamName: checkpoint.streamName ?? streamName,
+      streamOffsets: checkpoint.streamOffsets ?? {},
       executedWrites: 0,
+      executedIndexTransactions: [],
+      illegalTransitions: [],
       errors: [],
       singleWriterProtected: true,
     };
@@ -1577,7 +1814,7 @@ export async function runSync(options) {
       client.queryAll('Project'),
     ]);
 
-    // Load M:N PersonOrganization links for existing persons so org link additions sync incrementally
+    // Load M:N PersonOrganization links for existing CRM persons
     const personOrgIds = new Map();
     const crmPersonIds = new Set(model.persons.map(p => p.id));
     const crmPersonSourceIds = new Set(model.persons.map(p => p.sourceId));
@@ -1591,7 +1828,7 @@ export async function runSync(options) {
 
     // Load Organization / PrimaryContact / OwnerPerson links for active CRM opportunities
     const opportunityLinks = new Map();
-    const activeOpps = opportunities.filter(opp => !['won', 'lost'].includes(opp.properties?.stage));
+    const activeOpps = opportunities.filter(opp => !OPPORTUNITY_TERMINAL_STAGES.has(opp.properties?.stage));
     await mapInBatches(activeOpps, 8, async opp => {
       const [orgs, contacts, owners] = await Promise.all([
         client.follow(opp.ref, 'organization', 'Organization'),
@@ -1610,45 +1847,222 @@ export async function runSync(options) {
 
   const plan = computeSyncPlan(model, existing);
 
-  const executed = [];
+  // Initialize stream offset state from checkpoint (same stream)
+  const sameStreamCheckpoint = checkpoint && (checkpoint.streamName ?? DEFAULT_STREAM_NAME) === streamName;
+  const streamOffsets = {
+    [CRM_ORG_SOURCE]: sameStreamCheckpoint ? Number(checkpoint.streamOffsets?.[CRM_ORG_SOURCE] ?? 0) : 0,
+    [CRM_PERSON_SOURCE]: sameStreamCheckpoint ? Number(checkpoint.streamOffsets?.[CRM_PERSON_SOURCE] ?? 0) : 0,
+  };
+  const streamObservedAt = {
+    ...(sameStreamCheckpoint && checkpoint.streamObservedAt ? checkpoint.streamObservedAt : {}),
+  };
+  const streamTransactionIds = {
+    ...(sameStreamCheckpoint && checkpoint.streamTransactionIds ? checkpoint.streamTransactionIds : {}),
+  };
+
+  const executedIndexTransactions = [];
+  const executedActions = [];
   const errors = [];
 
   if (mode === 'apply') {
-    for (const op of plan.operations) {
-      try {
-        const result = await client.invokeAction(op.action, op.requestId, op.input);
-        executed.push({
-          op: op.op,
-          action: op.action,
-          objectType: op.objectType,
-          id: op.id,
-          sourceId: op.sourceId,
-          requestId: op.requestId,
-          ...(op.changedFields ? { changedFields: op.changedFields } : {}),
-          resultRef: result,
-        });
-      } catch (error) {
-        errors.push({
-          op: op.op,
-          action: op.action,
-          objectType: op.objectType,
-          id: op.id,
-          sourceId: op.sourceId,
-          requestId: op.requestId,
-          message: sanitizeText(error instanceof Error ? error.message : String(error), 500),
-        });
+    // Verify current applied_offset via index_status when checkpoint has a prior transaction ID
+    for (const source of [CRM_ORG_SOURCE, CRM_PERSON_SOURCE]) {
+      const priorTxId = streamTransactionIds[source];
+      if (priorTxId && plan.indexBatches[source].length > 0) {
+        try {
+          const status = await client.indexStatus(priorTxId);
+          const serverApplied = Number(status.applied_offset);
+          if (Number.isInteger(serverApplied) && serverApplied > streamOffsets[source]) {
+            streamOffsets[source] = serverApplied;
+          }
+        } catch {
+          // Prior transaction ID may belong to a recreated schema; fall back to checkpoint offset
+        }
       }
     }
 
+    // 1) Ingest Organization & Person batches via POST /ontology/services/submit_index
+    const CHUNK_SIZE = 500;
+    for (const source of [CRM_ORG_SOURCE, CRM_PERSON_SOURCE]) {
+      const entries = plan.indexBatches[source];
+      if (entries.length === 0) continue;
+
+      for (let start = 0; start < entries.length; start += CHUNK_SIZE) {
+        const chunk = entries.slice(start, start + CHUNK_SIZE);
+        const offset = streamOffsets[source] + 1;
+        const observedAt = nextMonotonicObservedAt(streamObservedAt[source]);
+        const hadCheckpointOffset = sameStreamCheckpoint && Number.isInteger(checkpoint?.streamOffsets?.[source]);
+
+        try {
+          const submitted = await client.submitIndex({
+            source,
+            stream: streamName,
+            offset,
+            mode: 'batch',
+            observedAt,
+            rows: chunk.map(item => item.row),
+            deleted: [],
+          });
+          const appliedStatus = await client.waitForIndexApplied(submitted.id, { timeoutMs: indexTimeoutMs });
+          const serverAppliedOffset = Number(appliedStatus.applied_offset);
+          streamOffsets[source] = Number.isInteger(serverAppliedOffset)
+            ? Math.max(offset, serverAppliedOffset)
+            : offset;
+          streamObservedAt[source] = observedAt;
+          streamTransactionIds[source] = submitted.id;
+
+          executedIndexTransactions.push({
+            source,
+            stream: streamName,
+            offset,
+            transactionId: submitted.id,
+            state: appliedStatus.state,
+            appliedOffset: streamOffsets[source],
+            rowCount: chunk.length,
+            creates: chunk.filter(item => item.op === 'create').length,
+            updates: chunk.filter(item => item.op === 'update').length,
+          });
+        } catch (error) {
+          const rawMsg = error instanceof Error ? error.message : String(error);
+          if (error?.httpStatus === 409 && /offset/i.test(rawMsg) && !hadCheckpointOffset) {
+            throw new Error(
+              `Missing or out-of-sync checkpoint for ${source} stream "${streamName}": offset ${offset} is already occupied on the server. ` +
+              'Foundry v0.3.0 does not expose a stream-offset listing service without a prior transaction ID; ' +
+              'provide the existing --checkpoint file containing streamOffsets or run with a fresh --stream <name>.',
+            );
+          }
+          errors.push({
+            op: 'submit_index',
+            source,
+            stream: streamName,
+            offset,
+            rowCount: chunk.length,
+            message: sanitizeText(rawMsg, 600),
+          });
+          break;
+        }
+      }
+    }
+
+    // 2) Reconcile M:N PersonOrganization links after Organization & Person ingestion is applied
+    if (errors.length === 0) {
+      const personLinkOps = plan.linkOperations.filter(op => op.objectType === 'Person');
+      for (const op of personLinkOps) {
+        try {
+          const result = await client.invokeAction(op.action, op.requestId, op.input);
+          executedActions.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            changedFields: op.changedFields,
+            resultRef: result,
+          });
+        } catch (error) {
+          errors.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            message: sanitizeText(error instanceof Error ? error.message : String(error), 500),
+          });
+        }
+      }
+    }
+
+    // 3) Execute Opportunity Actions (RecordOpportunity / AdvanceOpportunityStage / UpdateOpportunityDetails)
+    if (errors.length === 0) {
+      for (const op of plan.opportunityOperations) {
+        try {
+          const result = await client.invokeAction(op.action, op.requestId, op.input);
+          executedActions.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            ...(op.changedFields ? { changedFields: op.changedFields } : {}),
+            ...(op.fromStage ? { fromStage: op.fromStage, toStage: op.toStage } : {}),
+            resultRef: result,
+          });
+        } catch (error) {
+          errors.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            message: sanitizeText(error instanceof Error ? error.message : String(error), 500),
+          });
+        }
+      }
+    }
+
+    // 4) Reconcile Opportunity organization / primaryContact links via LinkCrmRelationships
+    if (errors.length === 0) {
+      const oppLinkOps = plan.linkOperations.filter(op => op.objectType === 'Opportunity');
+      for (const op of oppLinkOps) {
+        try {
+          const result = await client.invokeAction(op.action, op.requestId, op.input);
+          executedActions.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            changedFields: op.changedFields,
+            resultRef: result,
+          });
+        } catch (error) {
+          errors.push({
+            op: op.op,
+            action: op.action,
+            objectType: op.objectType,
+            id: op.id,
+            sourceId: op.sourceId,
+            requestId: op.requestId,
+            message: sanitizeText(error instanceof Error ? error.message : String(error), 500),
+          });
+        }
+      }
+    }
+
+    const totalExecutedRows = executedIndexTransactions.reduce((sum, tx) => sum + tx.rowCount, 0);
     if (errors.length === 0 && checkpointPath) {
-      await saveCheckpoint(checkpointPath, model, {
-        mode,
-        force,
-        executedWrites: executed.length,
-        skippedCount: plan.summary.skippedCount,
-      });
+      await saveCheckpoint(
+        checkpointPath,
+        model,
+        { streamName, streamOffsets, streamObservedAt, streamTransactionIds },
+        {
+          mode,
+          force,
+          executedIndexRows: totalExecutedRows,
+          executedIndexTransactions: executedIndexTransactions.length,
+          executedActions: executedActions.length,
+          executedWrites: totalExecutedRows + executedActions.length,
+          illegalTransitionsCount: plan.illegalTransitions.length,
+          skippedCount: plan.summary.skippedCount,
+        },
+      );
     }
   }
+
+  const executedIndexRows = executedIndexTransactions.reduce((sum, tx) => sum + tx.rowCount, 0);
+  const executedByAction = executedActions.reduce((acc, item) => {
+    acc[item.action] = (acc[item.action] ?? 0) + 1;
+    return acc;
+  }, {});
+  const executedIndexRowsBySource = executedIndexTransactions.reduce((acc, tx) => {
+    acc[tx.source] = (acc[tx.source] ?? 0) + tx.rowCount;
+    return acc;
+  }, {});
 
   const report = {
     status: errors.length === 0 ? 'ok' : 'partial_error',
@@ -1661,15 +2075,18 @@ export async function runSync(options) {
     recordedAt: model.recordedAt,
     skippedByCheckpoint: false,
     checkpointPath: checkpointPath ?? null,
+    streamName,
+    streamOffsets,
     gatewayConnected: Boolean(client),
     gatewayRelease: gatewayHealth?.ontologyRelease ?? null,
     parsedCounts: model.parsedCounts,
     planSummary: plan.summary,
-    executedWrites: executed.length,
-    executedByAction: executed.reduce((acc, item) => {
-      acc[item.action] = (acc[item.action] ?? 0) + 1;
-      return acc;
-    }, {}),
+    executedWrites: executedIndexRows + executedActions.length,
+    executedIndexRows,
+    executedIndexRowsBySource,
+    executedIndexTransactions,
+    executedByAction,
+    illegalTransitions: plan.illegalTransitions,
     excludedNonBusinessContacts: model.excludedNonBusinessContacts,
     deliveryCandidates: plan.deliveryCandidates,
     activitySummary: model.activitySummary,
@@ -1678,7 +2095,21 @@ export async function runSync(options) {
     errors,
     ...(mode === 'dry-run'
       ? {
-          plannedOperationsPreview: plan.operations.slice(0, 20).map(op => ({
+          plannedIndexPreview: {
+            [CRM_ORG_SOURCE]: plan.indexBatches[CRM_ORG_SOURCE].slice(0, 10).map(item => ({
+              op: item.op,
+              id: item.id,
+              sourceId: item.sourceId,
+              ...(item.changedFields ? { changedFields: item.changedFields } : {}),
+            })),
+            [CRM_PERSON_SOURCE]: plan.indexBatches[CRM_PERSON_SOURCE].slice(0, 10).map(item => ({
+              op: item.op,
+              id: item.id,
+              sourceId: item.sourceId,
+              ...(item.changedFields ? { changedFields: item.changedFields } : {}),
+            })),
+          },
+          plannedOperationsPreview: [...plan.linkOperations, ...plan.opportunityOperations].slice(0, 20).map(op => ({
             op: op.op,
             action: op.action,
             objectType: op.objectType,
