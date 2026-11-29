@@ -10,7 +10,13 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { CRM_ORG_SOURCE, CRM_PERSON_SOURCE, DEFAULT_STATE_PATH, scanSensitiveLeakage } from './sync-crm-state.mjs';
+import {
+  CRM_ORG_SOURCE,
+  CRM_PERSON_SOURCE,
+  DEFAULT_STATE_PATH,
+  assertNoSensitiveLeakage,
+  scanSensitiveLeakage,
+} from './sync-crm-state.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -198,6 +204,27 @@ async function runSyncCliExpectFailure(args, env = {}) {
 }
 
 const seed = JSON.parse(await readFile(seedPath, 'utf8'));
+
+// Regression check: cryptographic hex digests & UUIDs containing 1[3-9]\d{9} must NOT false-positive,
+// while real Chinese mobile phone numbers in free text MUST still be blocked!
+{
+  const safeCryptoSample = {
+    entityDigest16: 'a13812345678bcde',
+    gatewayRelease64: '0123456789abcdefa13812345678bcde0123456789abcdef0123456789abcdef',
+    sourceVersionTtl: 'ttl:a13812345678',
+    transactionUuid: '00000000-0000-4000-8000-a13812345678',
+  };
+  assertNoSensitiveLeakage(safeCryptoSample, 'safe_crypto_sample');
+  assertNoSensitiveLeakage(JSON.stringify(safeCryptoSample), 'safe_crypto_json');
+  for (const leaky of ['13812345678', '手机13812345678', 'VX13812345678', 'tel:13812345678', '备注 13900139000 测试']) {
+    assert.throws(
+      () => assertNoSensitiveLeakage({ text: leaky }, 'leaky_mobile_regression'),
+      /cn_mobile_phone/,
+      `Expected assertNoSensitiveLeakage to catch real mobile number in: ${leaky}`,
+    );
+  }
+}
+
 const workDir = await mkdtemp(join(tmpdir(), 'mdn-crm-sync-verify-'));
 const installDir = join(workDir, 'installation');
 const checkpointPath = join(workDir, 'crm-sync-checkpoint.json');
