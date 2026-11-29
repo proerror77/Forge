@@ -334,9 +334,10 @@ function normalizePath(rawPath) {
 function matchesEndpointRule(rule, method, path) {
   const [ruleMethod, rulePath] = rule.split(' ');
   if (ruleMethod !== '*' && ruleMethod !== method) return false;
-  if (rulePath === path) return true;
+  if (rulePath === '*' || rulePath === path) return true;
   if (rulePath === '/a2a' && (path === '/a2a' || path.startsWith('/a2a/'))) return true;
   if (rulePath === '/tasks' && (path === '/tasks' || path.startsWith('/tasks/'))) return true;
+  if (rulePath === '/ingest' && (path === '/ingest' || path.startsWith('/ingest/'))) return true;
   if (rulePath === '/ontology/scenarios/:id' && /^\/ontology\/scenarios\/[^/]+$/.test(path)) return true;
   if (rulePath === '/ontology/scenarios/:id/discard' && /^\/ontology\/scenarios\/[^/]+\/discard$/.test(path)) return true;
   if (rulePath === '/ontology/services/:operation' && path.startsWith('/ontology/services/')) return true;
@@ -617,6 +618,180 @@ function wrapPolicyResponse(res, { roleName, transformFn }) {
   };
 }
 
+export function resolveActionCallAgainstModel(model, call) {
+  if (!call || typeof call !== 'object' || Array.isArray(call)) {
+    return { ok: false, error: 'Action call payload is required', deniedAction: null };
+  }
+  if (call.interface === undefined || call.interface === null) {
+    return {
+      ok: true,
+      isInterface: false,
+      actionName: call.action,
+      mappedInput: call.input,
+      ifaceName: null,
+      ifaceAction: null,
+      implType: null,
+      targetObject: null,
+      normalizedInterface: null,
+    };
+  }
+
+  let ifaceName = null;
+  let ifaceAction = null;
+  let targetObject = null;
+  let explicitImpl = null;
+  let normalizedInterface = null;
+
+  if (typeof call.interface === 'object' && !Array.isArray(call.interface)) {
+    // Foundry 0.7.0+ structured InterfaceActionCall: { interface: { type, action, object? | implementation? }, input }
+    if (call.action !== undefined) {
+      return {
+        ok: false,
+        error: 'Structured InterfaceActionCall cannot also specify top-level action',
+        deniedAction: null,
+      };
+    }
+    ifaceName = typeof call.interface.type === 'string' ? call.interface.type : null;
+    ifaceAction = typeof call.interface.action === 'string' ? call.interface.action : null;
+    const hasObj = Boolean(
+      call.interface.object &&
+      typeof call.interface.object === 'object' &&
+      typeof call.interface.object.type === 'string' &&
+      typeof call.interface.object.id === 'string',
+    );
+    const hasImpl = typeof call.interface.implementation === 'string' && call.interface.implementation.length > 0;
+    if (!ifaceName || !ifaceAction || hasObj === hasImpl) {
+      return {
+        ok: false,
+        error: 'Structured InterfaceActionCall requires interface.{type, action} and exactly one of object or implementation',
+        deniedAction: ifaceName && ifaceAction ? `${ifaceName}.${ifaceAction}` : null,
+      };
+    }
+    if (hasObj) targetObject = call.interface.object;
+    else explicitImpl = call.interface.implementation;
+  } else if (typeof call.interface === 'string' && typeof call.action === 'string') {
+    // Legacy { interface: "<InterfaceApiName>", action: "<ifaceActionName>", object?, implementation?, input }
+    ifaceName = call.interface;
+    ifaceAction = call.action;
+    if (
+      call.object &&
+      typeof call.object === 'object' &&
+      typeof call.object.type === 'string' &&
+      typeof call.object.id === 'string'
+    ) {
+      targetObject = call.object;
+    } else if (typeof call.implementation === 'string' && call.implementation.length > 0) {
+      explicitImpl = call.implementation;
+    } else {
+      const contract = model?.interfaces?.get?.(ifaceName)?.actions?.[ifaceAction];
+      for (const [paramName, expectedType] of Object.entries(contract?.objectParameters ?? {})) {
+        const candidate = call.input?.[paramName];
+        if (
+          candidate &&
+          typeof candidate === 'object' &&
+          typeof candidate.type === 'string' &&
+          typeof candidate.id === 'string' &&
+          (typeof model?.implements === 'function' ? model.implements(candidate.type, expectedType) : true)
+        ) {
+          targetObject = candidate;
+          break;
+        }
+      }
+      if (!targetObject && typeof model?.concreteTypes === 'function') {
+        const concretes = model.concreteTypes(ifaceName);
+        if (concretes.length === 1) explicitImpl = concretes[0];
+      }
+    }
+    if (!targetObject && !explicitImpl) {
+      return {
+        ok: false,
+        error: `Unable to resolve implementing object type for interface action '${ifaceName}.${ifaceAction}'`,
+        deniedAction: `${ifaceName}.${ifaceAction}`,
+      };
+    }
+    normalizedInterface = targetObject
+      ? { type: ifaceName, action: ifaceAction, object: targetObject }
+      : { type: ifaceName, action: ifaceAction, implementation: explicitImpl };
+  } else {
+    return {
+      ok: false,
+      error: 'Malformed interface action invocation',
+      deniedAction: null,
+    };
+  }
+
+  const implType = explicitImpl ?? targetObject?.type ?? null;
+  if (!model || !implType) {
+    return {
+      ok: false,
+      error: `Ontology model is required to resolve interface action '${ifaceName}.${ifaceAction}'`,
+      deniedAction: `${ifaceName}.${ifaceAction}`,
+    };
+  }
+
+  const contract = model.interfaces?.get?.(ifaceName)?.actions?.[ifaceAction];
+  const objDef = model.objects?.get?.(implType);
+  const mapping = objDef?.interfaces?.[ifaceName]?.actions?.[ifaceAction];
+  if (!contract || !mapping || typeof mapping.action !== 'string' || !model.actions?.has?.(mapping.action)) {
+    return {
+      ok: false,
+      error: `Unmapped interface action '${ifaceName}.${ifaceAction}' on '${implType}'`,
+      deniedAction: `${ifaceName}.${ifaceAction}`,
+    };
+  }
+
+  if (targetObject) {
+    const subjects = Object.keys(contract.objectParameters ?? {}).filter(param =>
+      typeof model.implements === 'function'
+        ? model.implements(targetObject.type, contract.objectParameters[param])
+        : true,
+    );
+    if (
+      subjects.length > 0 &&
+      !subjects.some(param => {
+        const val = call.input?.[param];
+        return val?.type === targetObject.type && val?.id === targetObject.id;
+      })
+    ) {
+      return {
+        ok: false,
+        error: `Interface action '${ifaceName}.${ifaceAction}' must bind selected object ${targetObject.type}:${targetObject.id}`,
+        deniedAction: mapping.action,
+      };
+    }
+  }
+
+  const rawInput = call.input && typeof call.input === 'object' ? call.input : {};
+  const mappedInput = Object.fromEntries(
+    Object.entries(mapping.parameters ?? {}).flatMap(([alias, local]) =>
+      rawInput[alias] === undefined ? [] : [[local, rawInput[alias]]],
+    ),
+  );
+
+  return {
+    ok: true,
+    isInterface: true,
+    actionName: mapping.action,
+    mappedInput,
+    ifaceName,
+    ifaceAction,
+    implType,
+    targetObject,
+    normalizedInterface,
+  };
+}
+
+function normalizeLegacyInterfaceCallInPlace(model, payload) {
+  if (!payload || typeof payload !== 'object' || typeof payload.interface !== 'string') return;
+  const resolved = resolveActionCallAgainstModel(model, payload);
+  if (resolved.ok && resolved.normalizedInterface) {
+    payload.interface = resolved.normalizedInterface;
+    delete payload.action;
+    delete payload.object;
+    delete payload.implementation;
+  }
+}
+
 export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion, options = {}) {
   const { dbReader = null, model = null } = options;
 
@@ -645,7 +820,22 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     }
 
     const { roleName, profile } = resolved;
-    if (roleName === 'operator') return next();
+    if (roleName === 'operator') {
+      if (req.method === 'POST' && (req.path === '/ontology/actions' || req.path === '/ontology/services/validate_action')) {
+        normalizeLegacyInterfaceCallInPlace(model, req.body);
+      } else if (req.method === 'POST' && req.path === '/mcp') {
+        const rpcs = Array.isArray(req.body) ? req.body : [req.body];
+        for (const rpc of rpcs) {
+          if (
+            rpc?.method === 'tools/call' &&
+            (rpc.params?.name === 'apply_ontology_action' || rpc.params?.name === 'ontology_validate_action')
+          ) {
+            normalizeLegacyInterfaceCallInPlace(model, rpc.params.arguments);
+          }
+        }
+      }
+      return next();
+    }
 
     const denyHttp = (message, details = {}) => {
       res.status(403).json({
@@ -1293,6 +1483,12 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         if (typeof next.count === 'number') {
           next.count = next.items.length;
         }
+        if (typeof next.blockedCount === 'number') {
+          next.blockedCount = next.items.filter(i => i?.isBlocked).length;
+        }
+        if (typeof next.dueSoonCount === 'number') {
+          next.dueSoonCount = next.items.filter(i => i?.isDueSoon).length;
+        }
       }
       return { denied: false, dropped: false, value: next };
     };
@@ -1450,22 +1646,62 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       return next();
     }
 
-    // 4. POST /ontology/actions -> enforce live vs scenario action allowlist, interface-action block, review policy
-    if (req.method === 'POST' && reqPath === '/ontology/actions') {
-      if (req.body?.interface) {
-        return denyHttp(`Policy role '${roleName}' is denied unmapped interface action invocation`);
+    const evaluateActionCallPolicy = async (callPayload, { isValidate = false } = {}) => {
+      const resolvedCall = resolveActionCallAgainstModel(model, callPayload);
+      if (!resolvedCall.ok) {
+        return {
+          error: `Policy role '${roleName}' is denied interface action invocation: ${resolvedCall.error}`,
+          deniedAction: resolvedCall.deniedAction ?? null,
+        };
       }
-      const actionName = req.body?.action;
-      const scenarioId = req.body?.scenarioId;
+      if (resolvedCall.isInterface) {
+        if (!allowedInterfaces.has('*') && !allowedInterfaces.has(resolvedCall.ifaceName)) {
+          return {
+            error: `Policy role '${roleName}' is denied interface '${resolvedCall.ifaceName}'`,
+            deniedAction: resolvedCall.actionName,
+          };
+        }
+        if (!isObjectAllowed(resolvedCall.implType)) {
+          return {
+            error: `Policy role '${roleName}' is denied object type '${resolvedCall.implType}'`,
+            deniedAction: resolvedCall.actionName,
+          };
+        }
+        if (resolvedCall.targetObject) {
+          const srcErr = await checkSourceRowAccess(resolvedCall.targetObject);
+          if (srcErr) {
+            return { error: srcErr, deniedAction: resolvedCall.actionName };
+          }
+        }
+      }
+      const actionName = resolvedCall.actionName;
+      const scenarioId = callPayload?.scenarioId;
       if (isActionDenied(actionName, { scenarioId })) {
-        return denyHttp(
-          `Policy role '${roleName}' is denied action '${actionName ?? '<unspecified>'}'`,
-          { deniedAction: actionName ?? null },
-        );
+        return {
+          error: `Policy role '${roleName}' is denied ${isValidate ? 'validating ' : ''}action '${actionName ?? '<unspecified>'}'`,
+          deniedAction: actionName ?? null,
+        };
       }
-      const scenarioSubmitErr = checkScenarioSubmitPolicy(actionName, req.body?.input);
-      if (scenarioSubmitErr) {
-        return denyHttp(scenarioSubmitErr, { deniedAction: actionName });
+      if (!isValidate) {
+        const scenarioSubmitErr = checkScenarioSubmitPolicy(actionName, resolvedCall.mappedInput);
+        if (scenarioSubmitErr) {
+          return { error: scenarioSubmitErr, deniedAction: actionName };
+        }
+      }
+      if (resolvedCall.normalizedInterface) {
+        callPayload.interface = resolvedCall.normalizedInterface;
+        delete callPayload.action;
+        delete callPayload.object;
+        delete callPayload.implementation;
+      }
+      return null;
+    };
+
+    // 4. POST /ontology/actions -> enforce live vs scenario action allowlist, mapped interface-action resolution, review policy
+    if (req.method === 'POST' && reqPath === '/ontology/actions') {
+      const actionPolicyErr = await evaluateActionCallPolicy(req.body, { isValidate: false });
+      if (actionPolicyErr) {
+        return denyHttp(actionPolicyErr.error, { deniedAction: actionPolicyErr.deniedAction });
       }
       wrapPolicyResponse(res, {
         roleName,
@@ -1506,11 +1742,9 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         return denyHttp(`Policy role '${roleName}' is denied service '${operation}'`);
       }
       if (operation === 'validate_action') {
-        if (req.body?.interface || isActionDenied(req.body?.action, { scenarioId: req.body?.scenarioId })) {
-          return denyHttp(
-            `Policy role '${roleName}' is denied validating action '${req.body?.action ?? '<unspecified>'}'`,
-            { deniedAction: req.body?.action ?? null },
-          );
+        const validateErr = await evaluateActionCallPolicy(req.body, { isValidate: true });
+        if (validateErr) {
+          return denyHttp(validateErr.error, { deniedAction: validateErr.deniedAction });
         }
       } else if (operation === 'read_object') {
         if (!isObjectAllowed(req.body?.object?.type)) {
@@ -1588,21 +1822,12 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
           );
         }
         if (toolName === 'apply_ontology_action' || toolName === 'ontology_validate_action') {
-          if (toolArgs.interface) {
-            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied unmapped interface action invocation`);
-          }
-          const actionName = toolArgs.action;
-          const scenarioId = toolArgs.scenarioId;
-          if (isActionDenied(actionName, { scenarioId })) {
-            return buildMcpDenyPayload(
-              rpc.id,
-              `Policy role '${roleName}' is denied action '${actionName ?? '<unspecified>'}'`,
-              { deniedAction: actionName ?? null },
-            );
-          }
-          const scenarioSubmitErr = checkScenarioSubmitPolicy(actionName, toolArgs.input);
-          if (scenarioSubmitErr) {
-            return buildMcpDenyPayload(rpc.id, scenarioSubmitErr, { deniedAction: actionName });
+          const isValidate = toolName === 'ontology_validate_action';
+          const actionPolicyErr = await evaluateActionCallPolicy(toolArgs, { isValidate });
+          if (actionPolicyErr) {
+            return buildMcpDenyPayload(rpc.id, actionPolicyErr.error, {
+              deniedAction: actionPolicyErr.deniedAction,
+            });
           }
         } else if (toolName === 'evaluate_ontology' || toolName === 'stream_ontology_function') {
           const fnName = toolArgs.function;

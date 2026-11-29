@@ -22,6 +22,7 @@ const timestamp = { type: 'string', format: 'date-time' };
 const revision = { type: 'integer', minimum: 1 };
 const nonNegativeNumber = { type: 'number', minimum: 0 };
 const percentage = { type: 'number', minimum: 0, maximum: 100 };
+const unitRatio = { type: 'number', minimum: 0, maximum: 1 };
 const bool = { type: 'boolean' };
 const stringList = { type: 'array', items: text, maxItems: 50 };
 const choices = (...values) => ({ type: 'string', enum: values });
@@ -91,22 +92,122 @@ const refList = type => ({ type: 'array', items: ref(type), maxItems: 20 });
 // ---------------------------------------------------------------------------
 
 export const sharedProperties = [
-  { apiName: 'id', description: '稳定标识', schema: id, required: true },
-  { apiName: 'name', description: '显示名称', schema: text, required: true },
-  { apiName: 'sourceSystem', description: '来源系统', schema: id, required: false },
-  { apiName: 'sourceId', description: '来源稳定标识', schema: id, required: false },
-  { apiName: 'sourceVersion', description: '来源修订或内容摘要', schema: text, required: false },
-  { apiName: 'occurredAt', description: '事实发生时间', schema: timestamp, required: false },
-  { apiName: 'recordedAt', description: '首次记录时间（创建后不可篡改）', schema: timestamp, required: false },
-  { apiName: 'updatedAt', description: '最后更新时间', schema: timestamp, required: false },
-  { apiName: 'confirmationState', description: '确认状态', schema: confirmationState, required: false },
-  { apiName: 'dueAt', description: '结构化到期时间', schema: timestamp, required: false },
+  {
+    apiName: 'id',
+    description: '稳定标识',
+    schema: id,
+    required: true,
+    typeClasses: [{ kind: 'identity', name: 'primary-key' }],
+    renderHints: { prominent: true, group: 'identity' },
+  },
+  {
+    apiName: 'name',
+    description: '显示名称',
+    schema: text,
+    required: true,
+    typeClasses: [{ kind: 'identity', name: 'display-title' }],
+    renderHints: { prominent: true, group: 'identity' },
+  },
+  {
+    apiName: 'sourceSystem',
+    description: '来源系统',
+    schema: id,
+    required: false,
+    typeClasses: [
+      { kind: 'provenance', name: 'source-system' },
+      { kind: 'provenance', name: 'source-tracking' },
+    ],
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'sourceId',
+    description: '来源稳定标识',
+    schema: id,
+    required: false,
+    typeClasses: [
+      { kind: 'provenance', name: 'source-id' },
+      { kind: 'provenance', name: 'source-tracking' },
+    ],
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'sourceVersion',
+    description: '来源修订或内容摘要',
+    schema: text,
+    required: false,
+    typeClasses: [
+      { kind: 'provenance', name: 'source-version' },
+      { kind: 'provenance', name: 'source-tracking' },
+    ],
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'occurredAt',
+    description: '事实发生时间',
+    schema: timestamp,
+    required: false,
+    typeClasses: [
+      { kind: 'temporal', name: 'occurred-at' },
+      { kind: 'temporal', name: 'timestamp' },
+    ],
+    format: { kind: 'date', locale: 'zh-CN' },
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'recordedAt',
+    description: '首次记录时间（创建后不可篡改）',
+    schema: timestamp,
+    required: false,
+    typeClasses: [
+      { kind: 'temporal', name: 'recorded-at' },
+      { kind: 'temporal', name: 'timestamp' },
+    ],
+    format: { kind: 'date', locale: 'zh-CN' },
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'updatedAt',
+    description: '最后更新时间',
+    schema: timestamp,
+    required: false,
+    typeClasses: [
+      { kind: 'temporal', name: 'updated-at' },
+      { kind: 'temporal', name: 'timestamp' },
+    ],
+    format: { kind: 'date', locale: 'zh-CN' },
+    renderHints: { group: 'provenance' },
+  },
+  {
+    apiName: 'confirmationState',
+    description: '确认状态',
+    schema: confirmationState,
+    required: false,
+    typeClasses: [
+      { kind: 'hubble', name: 'status' },
+      { kind: 'formatting', name: 'badge' },
+      { kind: 'governance', name: 'confirmation-state' },
+    ],
+    renderHints: { badge: true, tone: 'status', group: 'governance' },
+  },
+  {
+    apiName: 'dueAt',
+    description: '结构化到期时间',
+    schema: timestamp,
+    required: false,
+    typeClasses: [
+      { kind: 'temporal', name: 'deadline' },
+      { kind: 'temporal', name: 'timestamp' },
+    ],
+    format: { kind: 'date', locale: 'zh-CN' },
+    renderHints: { prominent: true, group: 'schedule' },
+  },
 ];
 
-const sharedProp = (sharedProperty, required = false, description) => ({
+const sharedProp = (sharedProperty, required = false, description, meta = {}) => ({
   sharedProperty,
   required,
   ...(description ? { description } : {}),
+  ...meta,
 });
 
 const provenanceProperties = {
@@ -188,6 +289,11 @@ export const interfaceTypes = [
   {
     apiName: 'ProvenanceTracked',
     description: '具备统一来源溯源、不可变首次记录时间、更新时间与确认状态的对象接口',
+    typeClasses: [
+      { kind: 'role', name: 'lineage' },
+      { kind: 'domain', name: 'governance' },
+    ],
+    renderHints: { prominent: true, category: 'provenance' },
     properties: {
       sourceSystem: sharedProp('sourceSystem', false),
       sourceId: sharedProp('sourceId', false),
@@ -204,6 +310,11 @@ export const interfaceTypes = [
   {
     apiName: 'Accountable',
     description: '具备规范责任人链接（accountablePerson → Person）的对象接口',
+    typeClasses: [
+      { kind: 'role', name: 'accountability' },
+      { kind: 'domain', name: 'governance' },
+    ],
+    renderHints: { prominent: true, category: 'ownership' },
     properties: {},
     optionalProperties: [],
     links: {
@@ -214,6 +325,11 @@ export const interfaceTypes = [
   {
     apiName: 'Blockable',
     description: '可被前置依赖或阻塞关系（Dependency）阻断的业务对象接口',
+    typeClasses: [
+      { kind: 'role', name: 'execution-gate' },
+      { kind: 'domain', name: 'delivery' },
+    ],
+    renderHints: { prominent: true, category: 'execution' },
     properties: {
       id: sharedProp('id', true),
       name: sharedProp('name', true),
@@ -232,15 +348,61 @@ export const interfaceTypes = [
   },
 ];
 
-const prop = (description, schema, required = true) => ({ description, schema, required });
+const prop = (description, schema, required = true, meta = {}) => ({
+  description,
+  schema,
+  required,
+  ...meta,
+});
 
-const object = (apiName, displayName, description, properties, interfaces = {}) => ({
+const statusMeta = (group = 'lifecycle', prominent = true) => ({
+  typeClasses: [
+    { kind: 'hubble', name: 'status' },
+    { kind: 'formatting', name: 'badge' },
+  ],
+  renderHints: { prominent, badge: true, tone: 'status', group },
+});
+
+const dateMeta = (group = 'schedule', prominent = false) => ({
+  typeClasses: [{ kind: 'temporal', name: 'timestamp' }],
+  format: { kind: 'date', locale: 'zh-CN' },
+  renderHints: { ...(prominent ? { prominent: true } : {}), group },
+});
+
+const currencyAmountMeta = (sensitive = false) => ({
+  typeClasses: [
+    { kind: 'hubble', name: 'currency-amount' },
+    { kind: 'metric', name: 'monetary-value' },
+    ...(sensitive ? [{ kind: 'security', name: 'sensitive-property' }] : []),
+  ],
+  format: {
+    kind: 'currency',
+    currency: 'USD',
+    locale: 'en-US',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  },
+  renderHints: { prominent: true, group: 'commercial', sensitive },
+});
+
+const actorAuditMeta = {
+  typeClasses: [{ kind: 'audit', name: 'actor-client-id' }],
+  renderHints: { group: 'governance' },
+};
+
+const sensitiveTextMeta = (group = 'commercial') => ({
+  typeClasses: [{ kind: 'security', name: 'sensitive-property' }],
+  renderHints: { group, sensitive: true },
+});
+
+const object = (apiName, displayName, description, properties, interfaces = {}, meta = {}) => ({
   apiName,
   displayName,
   description,
   primaryKey: 'id',
   titleProperty: 'name',
   interfaces,
+  ...meta,
   properties: {
     id: sharedProp('id', true),
     name: sharedProp('name', true),
@@ -254,46 +416,89 @@ const object = (apiName, displayName, description, properties, interfaces = {}) 
 
 const objects = [
   object('Project', '项目', '有明确目标、归属边界、业务所有者和主负责人的工作范围', {
-    kind: prop('项目类别', projectKind),
-    objective: prop('目标', text),
-    dataScope: prop('数据披露范围', dataScope, false),
-    ipReusePolicy: prop('IP 复用策略', ipReusePolicy, false),
-    commercialStage: prop('商务阶段', commercialStage, false),
-    deliveryStage: prop('实施交付阶段', deliveryStage, false),
-    deploymentStage: prop('部署阶段', deploymentStage, false),
-    acceptanceStage: prop('验收阶段', acceptanceStage, false),
-    billingStage: prop('款项阶段', billingStage, false),
+    kind: prop('项目类别', projectKind, true, statusMeta('classification', true)),
+    objective: prop('目标', text, true, { renderHints: { prominent: true, group: 'summary' } }),
+    dataScope: prop('数据披露范围', dataScope, false, {
+      typeClasses: [
+        { kind: 'hubble', name: 'status' },
+        { kind: 'formatting', name: 'badge' },
+        { kind: 'security', name: 'row-policy-attribute' },
+      ],
+      renderHints: { prominent: true, badge: true, tone: 'security', group: 'governance' },
+    }),
+    ipReusePolicy: prop('IP 复用策略', ipReusePolicy, false, statusMeta('governance', false)),
+    commercialStage: prop('商务阶段', commercialStage, false, statusMeta('commercial', true)),
+    deliveryStage: prop('实施交付阶段', deliveryStage, false, statusMeta('delivery', true)),
+    deploymentStage: prop('部署阶段', deploymentStage, false, statusMeta('delivery', false)),
+    acceptanceStage: prop('验收阶段', acceptanceStage, false, statusMeta('delivery', true)),
+    billingStage: prop('款项阶段', billingStage, false, statusMeta('commercial', false)),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('primaryOwnerPerson'),
     Blockable: blockableInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'role', name: 'accountability' },
+      { kind: 'security', name: 'row-policy-protected' },
+    ],
+    renderHints: { prominent: true, group: 'delivery', icon: 'briefcase' },
   }),
 
   object('Commitment', '承诺', '对明确对象作出、有责任人和交付条件的承诺', {
-    dueCondition: prop('日期或触发条件', text),
-    state: prop('承诺状态', commitmentState),
+    dueCondition: prop('日期或触发条件', text, true, { renderHints: { prominent: true, group: 'schedule' } }),
+    state: prop('承诺状态', commitmentState, true, statusMeta('delivery', true)),
     dueAt: sharedProp('dueAt', false),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('ownerPerson'),
     Blockable: blockableInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { prominent: true, group: 'delivery', icon: 'check-circle' },
   }),
 
   object('AcceptanceCriterion', '验收标准', '来自已确认范围、可用于判断交付版本的条件（支持 1:N 多项标准）', {
-    requirement: prop('应验证的条件', text),
+    requirement: prop('应验证的条件', text, true, { renderHints: { prominent: true, group: 'delivery' } }),
+  }, {}, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'governance', name: 'acceptance-contract' },
+    ],
+    renderHints: { group: 'delivery', icon: 'list-checks' },
   }),
 
   object('DeliverableVersion', '交付版本', '带制品和版本标识的一次提交', {
-    artifactRef: prop('制品引用', text),
-    version: prop('制品版本', key),
-    submittedAgainstRevision: prop('提交时核对的承诺修订', revision),
+    artifactRef: prop('制品引用', text, true, {
+      typeClasses: [{ kind: 'provenance', name: 'artifact-locator' }],
+      renderHints: { prominent: true, group: 'delivery' },
+    }),
+    version: prop('制品版本', key, true, statusMeta('delivery', true)),
+    submittedAgainstRevision: prop('提交时核对的承诺修订', revision, true, {
+      typeClasses: [{ kind: 'audit', name: 'revision-pin' }],
+      format: { kind: 'number', locale: 'zh-CN', maximumFractionDigits: 0 },
+      renderHints: { group: 'governance' },
+    }),
+  }, {}, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'role', name: 'lineage' },
+    ],
+    renderHints: { group: 'delivery', icon: 'package' },
   }),
 
   object('Evidence', '证据', '与已知业务事实关联的可追溯来源引用', {
-    kind: prop('证据类别', evidenceKind),
-    sourceRef: prop('来源定位', text),
+    kind: prop('证据类别', evidenceKind, true, statusMeta('provenance', true)),
+    sourceRef: prop('来源定位', text, true, {
+      typeClasses: [{ kind: 'provenance', name: 'source-locator' }],
+      renderHints: { prominent: true, group: 'provenance' },
+    }),
     sourceVersion: sharedProp('sourceVersion', true),
     occurredAt: sharedProp('occurredAt', true),
     recordedAt: sharedProp('recordedAt', true),
@@ -301,126 +506,211 @@ const objects = [
     sourceSystem: sharedProp('sourceSystem', false),
     sourceId: sharedProp('sourceId', false),
     confirmationState: sharedProp('confirmationState', false),
-    notes: prop('脱敏关键结论或说明', text, false),
+    notes: prop('脱敏关键结论或说明', text, false, { renderHints: { group: 'summary' } }),
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'governance' },
+      { kind: 'role', name: 'lineage' },
+    ],
+    renderHints: { group: 'governance', icon: 'file-check' },
   }),
 
   object('AcceptanceReview', '验收结论', '授权人员依据约定标准对指定交付版本作出的结论', {
-    result: prop('验收结论', outcome),
-    authorityBasis: prop('结论确认权的依据', text),
-    recordedBy: prop('登记结论的身份', id),
+    result: prop('验收结论', outcome, true, statusMeta('governance', true)),
+    authorityBasis: prop('结论确认权的依据', text, true, { renderHints: { prominent: true, group: 'governance' } }),
+    recordedBy: prop('登记结论的身份', id, true, actorAuditMeta),
+  }, {}, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'governance', name: 'hitl-gated' },
+    ],
+    renderHints: { prominent: true, group: 'delivery', icon: 'shield-check' },
   }),
 
   object('Organization', '组织', '可作为客户、合作方、供应商、潜在客户或内部主体的机构', {
-    orgRole: prop('组织角色', orgRole),
-    legalName: prop('法定名称（人工/合同核实字段，来源同步严禁覆盖）', text, false),
-    aliases: prop('别名列表', stringList, false),
-    partnerType: prop('合作方类别', partnerType, false),
-    customerStatus: prop('CRM 客户阶段状态', customerStatus, false),
-    partnerStatus: prop('合作方推进状态', partnerStatus, false),
-    industry: prop('所属行业', text, false),
-    sourceChannel: prop('来源渠道', text, false),
-    customerType: prop('客户类型', text, false),
-    cooperationMode: prop('合作模式', text, false),
-    notes: prop('非结构化备注（严禁堆砌结构化字段或敏感原文）', text, false),
+    orgRole: prop('组织角色', orgRole, true, statusMeta('crm', true)),
+    legalName: prop('法定名称（人工/合同核实字段，来源同步严禁覆盖）', text, false, {
+      typeClasses: [{ kind: 'governance', name: 'user-wins-protected' }],
+      renderHints: { prominent: true, group: 'identity' },
+    }),
+    aliases: prop('别名列表', stringList, false, { renderHints: { group: 'identity' } }),
+    partnerType: prop('合作方类别', partnerType, false, statusMeta('crm', false)),
+    customerStatus: prop('CRM 客户阶段状态', customerStatus, false, statusMeta('crm', true)),
+    partnerStatus: prop('合作方推进状态', partnerStatus, false, statusMeta('crm', true)),
+    industry: prop('所属行业', text, false, { renderHints: { prominent: true, group: 'crm' } }),
+    sourceChannel: prop('来源渠道', text, false, { renderHints: { group: 'crm' } }),
+    customerType: prop('客户类型', text, false, { renderHints: { group: 'crm' } }),
+    cooperationMode: prop('合作模式', text, false, { renderHints: { group: 'crm' } }),
+    notes: prop('非结构化备注（严禁堆砌结构化字段或敏感原文）', text, false, { renderHints: { group: 'summary' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'crm' },
+      { kind: 'ingestion', name: 'datasource-backed' },
+    ],
+    renderHints: { prominent: true, group: 'crm', icon: 'building' },
   }),
 
   object('Person', '联系人', '参与商业协作或项目交付的自然人（支持 M:N 归属多个组织）', {
-    roleTitle: prop('岗位或业务角色', text, false),
-    contactValidity: prop('联系可达性', contactValidity, false),
-    channelRef: prop('脱敏渠道引用', text, false),
+    roleTitle: prop('岗位或业务角色', text, false, { renderHints: { prominent: true, group: 'crm' } }),
+    contactValidity: prop('联系可达性', contactValidity, false, statusMeta('crm', true)),
+    channelRef: prop('脱敏渠道引用', text, false, sensitiveTextMeta('crm')),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'crm' },
+      { kind: 'ingestion', name: 'datasource-backed' },
+      { kind: 'security', name: 'property-redacted' },
+    ],
+    renderHints: { prominent: true, group: 'crm', icon: 'user' },
   }),
 
   object('Opportunity', '商机', '有出处、责任人和下一步推进计划的潜在商业合作', {
-    stage: prop('商机阶段', opportunityStage),
-    opportunityType: prop('商机类别', opportunityType, false),
-    amount: prop('预计金额（配合 ISO 4217 currency 使用）', nonNegativeNumber, false),
-    currency: prop('ISO 4217 币种', isoCurrency, false),
-    pricingStatus: prop('报价状态', pricingStatus, false),
-    winRate: prop('预计赢单率（0-100）', percentage, false),
-    nextAction: prop('下一步动作', text, false),
-    nextActionDue: prop('下一步目标日期或条件', text, false),
+    stage: prop('商机阶段', opportunityStage, true, statusMeta('commercial', true)),
+    opportunityType: prop('商机类别', opportunityType, false, statusMeta('commercial', true)),
+    amount: prop('预计金额（配合 ISO 4217 currency 使用）', nonNegativeNumber, false, currencyAmountMeta(false)),
+    currency: prop('ISO 4217 币种', isoCurrency, false, statusMeta('commercial', true)),
+    pricingStatus: prop('报价状态', pricingStatus, false, statusMeta('commercial', false)),
+    winRate: prop('预计赢单率（0-100）', percentage, false, {
+      typeClasses: [
+        { kind: 'hubble', name: 'percentage' },
+        { kind: 'metric', name: 'win-rate' },
+      ],
+      format: { kind: 'number', locale: 'zh-CN', minimumFractionDigits: 0, maximumFractionDigits: 1 },
+      renderHints: { prominent: true, unit: '%', group: 'commercial' },
+    }),
+    nextAction: prop('下一步动作', text, false, { renderHints: { prominent: true, group: 'execution' } }),
+    nextActionDue: prop('下一步目标日期或条件', text, false, { renderHints: { group: 'schedule' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('ownerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'crm' },
+      { kind: 'domain', name: 'commercial' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { prominent: true, group: 'crm', icon: 'trending-up' },
   }),
 
   object('WorkItem', '工作项', '为兑现承诺或推进项目安排的具体执行事项', {
-    status: prop('工作项状态', workItemStatus),
-    description: prop('工作内容说明', text, false),
-    dueCondition: prop('日期或触发条件', text, false),
+    status: prop('工作项状态', workItemStatus, true, statusMeta('execution', true)),
+    progressRatio: prop('完成进度比例（0-1）', unitRatio, false, {
+      typeClasses: [
+        { kind: 'hubble', name: 'percentage' },
+        { kind: 'metric', name: 'completion-ratio' },
+      ],
+      format: { kind: 'percent', locale: 'zh-CN', minimumFractionDigits: 0, maximumFractionDigits: 1 },
+      renderHints: { prominent: true, group: 'execution' },
+    }),
+    description: prop('工作内容说明', text, false, { renderHints: { prominent: true, group: 'execution' } }),
+    dueCondition: prop('日期或触发条件', text, false, { renderHints: { group: 'schedule' } }),
     dueAt: sharedProp('dueAt', false),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('ownerPerson'),
     Blockable: blockableInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { group: 'execution', icon: 'check-square' },
   }),
 
   object('Dependency', '依赖与阻塞', '影响承诺、工作项、项目或商业节点推进的前置依赖与阻塞关系（通过唯一显式链接指向 Blockable 对象）', {
-    kind: prop('依赖类型', dependencyKind),
-    status: prop('依赖状态', dependencyStatus),
-    reason: prop('阻塞或依赖原因', text),
-    resolvedAt: prop('解除时间', timestamp, false),
-    resolutionNote: prop('解除说明', text, false),
+    kind: prop('依赖类型', dependencyKind, true, statusMeta('execution', true)),
+    status: prop('依赖状态', dependencyStatus, true, statusMeta('execution', true)),
+    reason: prop('阻塞或依赖原因', text, true, { renderHints: { prominent: true, group: 'execution' } }),
+    resolvedAt: prop('解除时间', timestamp, false, dateMeta('schedule', false)),
+    resolutionNote: prop('解除说明', text, false, { renderHints: { group: 'execution' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('blockerOwnerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'role', name: 'execution-gate' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { prominent: true, group: 'execution', icon: 'alert-triangle' },
   }),
 
   object('Decision', '决定事项', '需要明确决策人、影响范围与依据的经营或交付决定', {
-    question: prop('待决问题', text),
-    status: prop('决定状态', decisionStatus),
-    affectedScope: prop('影响范围', text),
-    optionsSummary: prop('候选方案摘要', text, false),
-    decisionOutcome: prop('最终决定（被替代时永久保留原定案结论）', text, false),
-    rationale: prop('决策依据（被替代时永久保留原定案依据）', text, false),
+    question: prop('待决问题', text, true, { renderHints: { prominent: true, group: 'governance' } }),
+    status: prop('决定状态', decisionStatus, true, statusMeta('governance', true)),
+    affectedScope: prop('影响范围', text, true, { renderHints: { prominent: true, group: 'governance' } }),
+    optionsSummary: prop('候选方案摘要', text, false, { renderHints: { group: 'governance' } }),
+    decisionOutcome: prop('最终决定（被替代时永久保留原定案结论）', text, false, { renderHints: { prominent: true, group: 'governance' } }),
+    rationale: prop('决策依据（被替代时永久保留原定案依据）', text, false, { renderHints: { group: 'governance' } }),
     dueAt: sharedProp('dueAt', false),
-    decidedAt: prop('作出决定时间（被替代时永久保留）', timestamp, false),
-    decidedBy: prop('登记决定身份（被替代时永久保留）', id, false),
-    supersededAt: prop('被替代时间', timestamp, false),
-    supersededByActor: prop('执行替代操作的身份', id, false),
-    supersededReason: prop('替代原因说明', text, false),
+    decidedAt: prop('作出决定时间（被替代时永久保留）', timestamp, false, dateMeta('governance', false)),
+    decidedBy: prop('登记决定身份（被替代时永久保留）', id, false, actorAuditMeta),
+    supersededAt: prop('被替代时间', timestamp, false, dateMeta('governance', false)),
+    supersededByActor: prop('执行替代操作的身份', id, false, actorAuditMeta),
+    supersededReason: prop('替代原因说明', text, false, { renderHints: { group: 'governance' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('deciderPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'governance' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'governance', name: 'hitl-gated' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { prominent: true, group: 'governance', icon: 'scale' },
   }),
 
   object('Asset', '公司资产', '公司拥有或获准维护复用的网站、引擎、连接器、模板与方法论资产', {
-    assetKind: prop('资产类别', assetKind),
-    version: prop('资产版本', key),
-    reuseScope: prop('复用范围', reuseScope),
-    status: prop('资产状态', assetStatus),
-    canonicalRef: prop('规范定位或网址引用', text, false),
-    description: prop('资产说明', text, false),
+    assetKind: prop('资产类别', assetKind, true, statusMeta('assets', true)),
+    version: prop('资产版本', key, true, statusMeta('assets', true)),
+    reuseScope: prop('复用范围', reuseScope, true, statusMeta('governance', true)),
+    status: prop('资产状态', assetStatus, true, statusMeta('assets', true)),
+    canonicalRef: prop('规范定位或网址引用', text, false, { renderHints: { prominent: true, group: 'assets' } }),
+    description: prop('资产说明', text, false, { renderHints: { group: 'summary' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Accountable: accountableInterfaceMapping('maintainerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'commercial' },
+      { kind: 'role', name: 'accountability' },
+    ],
+    renderHints: { group: 'assets', icon: 'layers' },
   }),
 
   object('ProjectSummary', '项目摘要', '来自独立项目本体获准发布的跨项目经营摘要', {
-    sourceInstallation: prop('来源安装标识', id),
-    sourceOntology: prop('来源本体标识', id),
-    sourceObjectId: prop('来源对象标识', id),
-    summaryVersion: prop('摘要版本', key),
+    sourceInstallation: prop('来源安装标识', id, true, { renderHints: { group: 'provenance' } }),
+    sourceOntology: prop('来源本体标识', id, true, { renderHints: { group: 'provenance' } }),
+    sourceObjectId: prop('来源对象标识', id, true, { renderHints: { group: 'provenance' } }),
+    summaryVersion: prop('摘要版本', key, true, statusMeta('federation', true)),
     occurredAt: sharedProp('occurredAt', true),
-    disclosureLevel: prop('披露级别', disclosureLevel),
-    status: prop('摘要状态', summaryStatus),
-    summaryKind: prop('摘要类别', summaryKind, false),
-    summaryText: prop('摘要正文', longText, false),
-    expiresAt: prop('过期时间（须晚于 occurredAt）', timestamp, false),
-    revocationReason: prop('撤销原因', text, false),
+    disclosureLevel: prop('披露级别', disclosureLevel, true, {
+      typeClasses: [
+        { kind: 'hubble', name: 'status' },
+        { kind: 'formatting', name: 'badge' },
+        { kind: 'security', name: 'row-policy-attribute' },
+      ],
+      renderHints: { prominent: true, badge: true, tone: 'security', group: 'governance' },
+    }),
+    status: prop('摘要状态', summaryStatus, true, statusMeta('federation', true)),
+    summaryKind: prop('摘要类别', summaryKind, false, statusMeta('federation', true)),
+    summaryText: prop('摘要正文', longText, false, { renderHints: { prominent: true, group: 'summary' } }),
+    expiresAt: prop('过期时间（须晚于 occurredAt）', timestamp, false, dateMeta('schedule', false)),
+    revocationReason: prop('撤销原因', text, false, { renderHints: { group: 'governance' } }),
     recordedAt: sharedProp('recordedAt', false),
     updatedAt: sharedProp('updatedAt', false),
     confirmationState: sharedProp('confirmationState', false),
@@ -430,22 +720,39 @@ const objects = [
       sourceId: 'sourceObjectId',
       sourceVersion: 'summaryVersion',
     }),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'federation' },
+      { kind: 'security', name: 'row-policy-protected' },
+      { kind: 'role', name: 'lineage' },
+    ],
+    renderHints: { prominent: true, group: 'federation', icon: 'file-text' },
   }),
 
   object('CommercialMilestone', '商业节点', '衔接合同或 SOW 条款、付款触发条件、承诺与收款状态的商业节点', {
-    contractRef: prop('合同或 SOW 引用', text),
-    triggerCondition: prop('付款触发条件', text),
-    status: prop('款项节点状态', milestoneStatus),
-    amount: prop('节点金额', nonNegativeNumber, false),
-    currency: prop('ISO 4217 币种', isoCurrency, false),
+    contractRef: prop('合同或 SOW 引用', text, true, { renderHints: { prominent: true, group: 'commercial' } }),
+    triggerCondition: prop('付款触发条件', text, true, { renderHints: { prominent: true, group: 'commercial' } }),
+    status: prop('款项节点状态', milestoneStatus, true, statusMeta('commercial', true)),
+    amount: prop('节点金额', nonNegativeNumber, false, currencyAmountMeta(true)),
+    currency: prop('ISO 4217 币种', isoCurrency, false, statusMeta('commercial', true)),
     dueAt: sharedProp('dueAt', false),
-    invoiceRef: prop('发票或账单引用', text, false),
-    paymentEvidenceRef: prop('收款凭证引用', text, false),
-    requiresAcceptedCommitment: prop('是否要求关联承诺已获正式验收', bool, false),
+    invoiceRef: prop('发票或账单引用', text, false, sensitiveTextMeta('commercial')),
+    paymentEvidenceRef: prop('收款凭证引用', text, false, sensitiveTextMeta('commercial')),
+    requiresAcceptedCommitment: prop('是否要求关联承诺已获正式验收', bool, false, {
+      typeClasses: [{ kind: 'governance', name: 'cross-process-gate' }],
+      renderHints: { prominent: true, group: 'governance' },
+    }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
     Blockable: blockableInterfaceMapping(),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'commercial' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'security', name: 'property-redacted' },
+    ],
+    renderHints: { prominent: true, group: 'commercial', icon: 'dollar-sign' },
   }),
 ];
 
@@ -492,11 +799,78 @@ export const typeGroups = [
 // Link Types (48 explicit typed graph relationships — zero string pseudo-FKs)
 // ---------------------------------------------------------------------------
 
+function classifyLink(apiName, fromType, toType) {
+  if (toType === 'Person' || fromType === 'Person') {
+    const isAccountable = /(?:Owner|Decider|Maintainer|Reviewer)Person$/.test(apiName);
+    return {
+      typeClasses: [
+        { kind: 'domain', name: isAccountable ? 'governance' : 'crm' },
+        { kind: 'role', name: isAccountable ? 'accountability' : 'crm-relationship' },
+      ],
+      renderHints: { prominent: true, category: isAccountable ? 'accountability' : 'crm' },
+    };
+  }
+  if (toType === 'Evidence' || fromType === 'Evidence') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'governance' },
+        { kind: 'role', name: 'lineage' },
+      ],
+      renderHints: { prominent: true, category: 'evidence' },
+    };
+  }
+  if (apiName.startsWith('DependencyBlocked')) {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'delivery' },
+        { kind: 'role', name: 'execution-gate' },
+      ],
+      renderHints: { prominent: true, category: 'blocker' },
+    };
+  }
+  if (fromType === 'CommercialMilestone' || toType === 'CommercialMilestone') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'commercial' },
+        { kind: 'role', name: 'commercial-settlement' },
+      ],
+      renderHints: { prominent: true, category: 'commercial' },
+    };
+  }
+  if (fromType === 'ProjectSummary' || toType === 'ProjectSummary') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'federation' },
+        { kind: 'role', name: 'lineage' },
+      ],
+      renderHints: { prominent: true, category: 'federation' },
+    };
+  }
+  if (fromType === 'Organization' || toType === 'Organization') {
+    const isOwnership = /(?:Owner|Commissioner|Executor|Recipient)Org$/.test(apiName);
+    return {
+      typeClasses: [
+        { kind: 'domain', name: isOwnership ? 'governance' : 'crm' },
+        { kind: 'role', name: isOwnership ? 'accountability' : 'crm-relationship' },
+      ],
+      renderHints: { prominent: true, category: isOwnership ? 'accountability' : 'crm' },
+    };
+  }
+  return {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'role', name: 'delivery-hierarchy' },
+    ],
+    renderHints: { prominent: true, category: 'delivery' },
+  };
+}
+
 const link = (apiName, description, fromType, fromName, toType, toName, toCard = 'many', fromCard = 'one') => ({
   apiName,
   description,
   from: { type: fromType, name: fromName, cardinality: fromCard },
   to: { type: toType, name: toName, cardinality: toCard },
+  ...classifyLink(apiName, fromType, toType),
 });
 
 const links = [
@@ -811,16 +1185,16 @@ const operations = [
   ['RecordWorkItem', '在项目下登记执行工作项并绑定规范主负责人与可选承诺', {
     project: ref('Project'), id: key, name: text, ownerPerson: ref('Person'),
     commitment: ref('Commitment'),
-    status: workItemStatus, description: text, dueCondition: text, dueAt: timestamp,
+    status: workItemStatus, progressRatio: unitRatio, description: text, dueCondition: text, dueAt: timestamp,
     ...provenanceInput,
-  }, ['commitment', 'status', 'description', 'dueCondition', 'dueAt', ...provenanceInputKeys], {
+  }, ['commitment', 'status', 'progressRatio', 'description', 'dueCondition', 'dueAt', ...provenanceInputKeys], {
     project: 'Project', ownerPerson: 'Person',
   }],
 
   ['UpdateWorkItemStatus', '更新工作项执行状态与负责人链接', {
     workItem: ref('WorkItem'), expectedRevision: revision, status: workItemStatus,
-    description: text, dueCondition: text, dueAt: timestamp, ownerPerson: ref('Person'),
-  }, ['description', 'dueCondition', 'dueAt', 'ownerPerson'], { workItem: 'WorkItem' }],
+    progressRatio: unitRatio, description: text, dueCondition: text, dueAt: timestamp, ownerPerson: ref('Person'),
+  }, ['progressRatio', 'description', 'dueCondition', 'dueAt', 'ownerPerson'], { workItem: 'WorkItem' }],
 
   ['RecordDependency', '登记阻塞或前置依赖关系并通过唯一强类型链接绑定受影响 Blockable 对象', {
     id: key, name: text, kind: dependencyKind, blockedTarget: ref(), reason: text,
@@ -1225,11 +1599,22 @@ const readQueries = [
 ];
 
 // ---------------------------------------------------------------------------
-// Machinery State Machines (4 ProcessLogs; transitions derived from shared tables)
+// Machinery State Machines (4 ProcessLogs; SLA dwellSeconds, subprocesses, cross-process requires & color-band metrics)
 // ---------------------------------------------------------------------------
 
+const COMMITMENT_DWELL_SECONDS = {
+  open: 604800,          // 7d SLA
+  in_review: 259200,     // 3d SLA
+  needs_changes: 172800, // 2d SLA
+};
+
 export const commitmentMachinery = {
-  states: commitmentState.enum.map(name => ({ name, ...(name === 'fulfilled' && { terminal: true }) })),
+  states: commitmentState.enum.map(name => ({
+    name,
+    ...(name === 'fulfilled'
+      ? { terminal: true }
+      : { dwellSeconds: COMMITMENT_DWELL_SECONDS[name] ?? 604800 }),
+  })),
   transitions: [
     { from: null, to: 'open', action: 'RecordCommitment' },
     { from: 'open', to: 'in_review', action: 'SubmitDeliverable', execution: { subject: 'commitment' } },
@@ -1237,20 +1622,94 @@ export const commitmentMachinery = {
     { from: 'needs_changes', to: 'in_review', action: 'SubmitDeliverable', execution: { subject: 'commitment' } },
     { from: 'in_review', to: 'fulfilled', action: 'RecordAcceptance', execution: { subject: 'commitment' } },
   ],
+  subprocesses: [
+    { link: 'commercialMilestones', process: 'CommercialMilestoneStatusLog' },
+  ],
+  metrics: {
+    node: {
+      label: '阶段承诺数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '项',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 3, color: 'amber' },
+        { min: 6, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '承诺流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 3, color: 'amber' },
+        { min: 6, color: 'red' },
+      ],
+    },
+  },
+};
+
+const DECISION_DWELL_SECONDS = {
+  pending: 259200,  // 3d SLA
+  decided: 2592000, // 30d review horizon
 };
 
 export const decisionMachinery = {
-  states: decisionStatus.enum.map(name => ({ name, ...(name === 'superseded' && { terminal: true }) })),
+  states: decisionStatus.enum.map(name => ({
+    name,
+    ...(name === 'superseded'
+      ? { terminal: true }
+      : { dwellSeconds: DECISION_DWELL_SECONDS[name] ?? 259200 }),
+  })),
   transitions: [
     { from: null, to: 'pending', action: 'RecordDecision' },
     { from: 'pending', to: 'decided', action: 'ResolveDecision', execution: { subject: 'decision' } },
     { from: 'pending', to: 'superseded', action: 'ResolveDecision', execution: { subject: 'decision' } },
     { from: 'decided', to: 'superseded', action: 'ResolveDecision', execution: { subject: 'decision' } },
   ],
+  metrics: {
+    node: {
+      label: '决策事项数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '项',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 4, color: 'amber' },
+        { min: 8, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '决策流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 3, color: 'amber' },
+        { min: 6, color: 'red' },
+      ],
+    },
+  },
+};
+
+const OPPORTUNITY_DWELL_SECONDS = {
+  research: 1209600,   // 14d
+  lead: 1209600,       // 14d
+  qualified: 864000,   // 10d
+  proposal: 604800,    // 7d
+  negotiation: 604800, // 7d
 };
 
 export const opportunityMachinery = {
-  states: opportunityStage.enum.map(name => ({ name, ...(OPPORTUNITY_TERMINAL_STAGES.has(name) && { terminal: true }) })),
+  states: opportunityStage.enum.map(name => ({
+    name,
+    ...(OPPORTUNITY_TERMINAL_STAGES.has(name)
+      ? { terminal: true }
+      : { dwellSeconds: OPPORTUNITY_DWELL_SECONDS[name] ?? 604800 }),
+  })),
   transitions: [
     ...opportunityStage.enum.map(stage => ({ from: null, to: stage, action: 'RecordOpportunity' })),
     ...[...OPPORTUNITY_LEGAL_TRANSITIONS.entries()].flatMap(([from, targets]) =>
@@ -1258,26 +1717,155 @@ export const opportunityMachinery = {
     ),
   ],
   metrics: {
-    node: { label: '预计商机金额', aggregation: { op: 'sum', property: 'amount' }, decimals: 0 },
+    node: {
+      label: '预计商机金额',
+      aggregation: { op: 'sum', property: 'amount' },
+      decimals: 0,
+      unit: 'USD',
+      colors: [
+        { min: 0, color: 'red' },
+        { min: 50000, color: 'amber' },
+        { min: 200000, color: 'green' },
+      ],
+    },
+    edge: {
+      label: '阶段推进次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
   },
 };
 
+const MILESTONE_DWELL_SECONDS = {
+  scheduled: 1209600,  // 14d
+  trigger_met: 432000, // 5d to invoice
+  invoiced: 1296000,   // 15d payment term
+  disputed: 259200,    // 3d urgent dispute SLA
+};
+
+const FULFILLMENT_GATED_MILESTONE_TARGETS = new Set(['trigger_met', 'invoiced', 'paid']);
+
 export const commercialMilestoneMachinery = {
-  states: milestoneStatus.enum.map(name => ({ name, ...(MILESTONE_TERMINAL_STATUSES.has(name) && { terminal: true }) })),
+  states: milestoneStatus.enum.map(name => ({
+    name,
+    ...(MILESTONE_TERMINAL_STATUSES.has(name)
+      ? { terminal: true }
+      : { dwellSeconds: MILESTONE_DWELL_SECONDS[name] ?? 604800 }),
+  })),
   transitions: [
     { from: null, to: 'scheduled', action: 'RecordCommercialMilestone' },
     ...[...MILESTONE_LEGAL_TRANSITIONS.entries()].flatMap(([from, targets]) =>
-      [...targets].map(to => ({ from, to, action: 'AdvanceCommercialMilestone', execution: { subject: 'milestone' } })),
+      [...targets].map(to => ({
+        from,
+        to,
+        action: 'AdvanceCommercialMilestone',
+        execution: FULFILLMENT_GATED_MILESTONE_TARGETS.has(to)
+          ? {
+              subject: 'milestone',
+              requires: [
+                {
+                  process: 'CommitmentStateLog',
+                  link: 'commitment',
+                  states: ['fulfilled'],
+                  match: 'all',
+                },
+              ],
+            }
+          : { subject: 'milestone' },
+      })),
     ),
   ],
   metrics: {
-    node: { label: '商业节点金额', aggregation: { op: 'sum', property: 'amount' }, decimals: 0 },
+    node: {
+      label: '商业节点金额',
+      aggregation: { op: 'sum', property: 'amount' },
+      decimals: 0,
+      unit: 'USD',
+      colors: [
+        { min: 0, color: 'amber' },
+        { min: 20000, color: 'green' },
+        { min: 250000, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '结算流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 3, color: 'amber' },
+        { min: 8, color: 'red' },
+      ],
+    },
   },
 };
+
+const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
+  'RecordAcceptance',
+  'ResolveDecision',
+  'RecordCommercialMilestone',
+  'AdvanceCommercialMilestone',
+  'MergeOrganizations',
+  'RegisterProject',
+  'RecordCommitment',
+  'RegisterOrganization',
+  'RegisterPerson',
+  'RegisterAsset',
+  'MarkProjectSummaryStale',
+  'RevokeProjectSummary',
+]);
+
+function classifyAction(apiName) {
+  const domain = /(?:Organization|Person|Opportunity|Crm)/.test(apiName)
+    ? 'crm'
+    : /(?:CommercialMilestone|Asset)/.test(apiName)
+      ? 'commercial'
+      : /(?:ProjectSummary)/.test(apiName)
+        ? 'federation'
+        : /(?:Decision)/.test(apiName)
+          ? 'governance'
+          : 'delivery';
+
+  const actionKind = apiName === 'LinkCrmRelationships'
+    ? 'relationship-sync'
+    : /^(?:Advance|Submit|Resolve|RecordAcceptance|Mark|Revoke|Merge)/.test(apiName)
+      ? 'state-transition'
+      : /^Update/.test(apiName)
+        ? 'profile-update'
+        : 'registration';
+
+  const exclusive = OPERATOR_EXCLUSIVE_ACTIONS.has(apiName);
+  return {
+    typeClasses: [
+      { kind: 'domain', name: domain },
+      { kind: 'action-kind', name: actionKind },
+      ...(exclusive ? [{ kind: 'governance', name: 'operator-exclusive' }] : []),
+    ],
+    renderHints: {
+      prominent: true,
+      category: domain,
+      confirmRequired: exclusive,
+    },
+  };
+}
 
 export const scenarioMergeAction = {
   apiName: 'MergeScenarioProposal',
   description: '将已审阅批准的 Scenario 变更提案原子合并至 MDNCompany 实时账本',
+  typeClasses: [
+    { kind: 'domain', name: 'governance' },
+    { kind: 'action-kind', name: 'scenario-merge' },
+    { kind: 'governance', name: 'hitl-gated' },
+    { kind: 'governance', name: 'operator-exclusive' },
+  ],
+  renderHints: { prominent: true, category: 'governance', confirmRequired: true },
   parameters: record({
     scenarioId: { type: 'string', format: 'uuid' },
     expectedRevision: revision,
@@ -1295,7 +1883,7 @@ export const scenarioMergeAction = {
 };
 
 // ---------------------------------------------------------------------------
-// Published MDNCompany 0.3.0 Ontology Document
+// Published MDNCompany 0.3.0 Ontology Document (Foundry 0.8.1 Enriched)
 // ---------------------------------------------------------------------------
 
 export const ontology = {
@@ -1308,13 +1896,37 @@ export const ontology = {
   linkTypes: links,
   functionTypes: [
     ...operations.map(([apiName, description, fields, optional = []]) => ({
-      apiName, description, parameters: record(fields, optional), returns: ref(), edits: true,
+      apiName,
+      description,
+      parameters: record(fields, optional),
+      returns: ref(),
+      edits: true,
+      typeClasses: [{ kind: 'function-kind', name: 'action-mutation' }],
+      renderHints: { category: 'mutation' },
     })),
     ...Object.values(guards).map(({ apiName, description, parameters }) => ({
-      apiName, description, parameters, returns: { type: 'boolean' },
+      apiName,
+      description,
+      parameters,
+      returns: { type: 'boolean' },
+      typeClasses: [{ kind: 'function-kind', name: 'submission-guard' }],
+      renderHints: { category: 'guard' },
     })),
-    ...readQueries,
-    ...sourceFunctions,
+    ...readQueries.map(q => ({
+      ...q,
+      typeClasses: [
+        { kind: 'function-kind', name: 'executive-query' },
+        ...(q.apiName === 'GetExecutiveOverviewIncludingRestricted'
+          ? [{ kind: 'security', name: 'operator-restricted-view' }]
+          : []),
+      ],
+      renderHints: { prominent: true, category: 'executive' },
+    })),
+    ...sourceFunctions.map(fn => ({
+      ...fn,
+      typeClasses: [{ kind: 'function-kind', name: 'datasource-reader' }],
+      renderHints: { category: 'ingestion' },
+    })),
   ],
   actionTypes: operations.map(([apiName, description, fields, optional = [], objectParameters = {}]) => {
     const guard = guards[apiName];
@@ -1330,6 +1942,7 @@ export const ontology = {
       objectParameters,
       submissionCriteria,
       function: apiName,
+      ...classifyAction(apiName),
     };
   }),
   dataSources,

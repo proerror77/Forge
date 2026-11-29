@@ -511,6 +511,39 @@ export async function createScopedOntologyClient(options) {
       });
     },
 
+    async applyInterfaceAction(interfaceTarget, input, { requestId, scenarioId, concreteAction } = {}) {
+      if (!interfaceTarget || typeof interfaceTarget !== 'object' || typeof interfaceTarget.type !== 'string' || typeof interfaceTarget.action !== 'string') {
+        throw new ScopeBoundaryError('applyInterfaceAction() requires { type, action, object | implementation }');
+      }
+      this._assertObjectAllowed(interfaceTarget.type);
+      if (interfaceTarget.object?.type) this._assertObjectAllowed(interfaceTarget.object.type);
+      if (typeof interfaceTarget.implementation === 'string') {
+        this._assertObjectAllowed(interfaceTarget.implementation);
+      }
+      if (concreteAction) {
+        if (!spec.canUseAction(concreteAction, { scenarioId })) {
+          throw new ScopeBoundaryError(
+            `Profile '${profileName}' is not permitted to apply concrete action '${concreteAction}' via '${interfaceTarget.type}.${interfaceTarget.action}'`,
+            { profile: profileName, resourceKind: 'action', resource: concreteAction, scenarioId: scenarioId ?? null },
+          );
+        }
+      } else if (spec.deniedActions.has('*') || (!spec.allowAllActions && spec.allowedActions.size === 0 && (!scenarioId || spec.allowedScenarioActions.size === 0))) {
+        throw new ScopeBoundaryError(
+          `Profile '${profileName}' is not permitted to apply interface action '${interfaceTarget.type}.${interfaceTarget.action}'`,
+          { profile: profileName, resourceKind: 'action', resource: `${interfaceTarget.type}.${interfaceTarget.action}`, scenarioId: scenarioId ?? null },
+        );
+      }
+      if (!requestId) {
+        throw new ScopeBoundaryError(`applyInterfaceAction('${interfaceTarget.type}.${interfaceTarget.action}') requires a deterministic requestId`);
+      }
+      return requestJson('/ontology/actions', {
+        interface: interfaceTarget,
+        requestId,
+        input,
+        ...(scenarioId ? { scenarioId } : {}),
+      });
+    },
+
     objectSet(typeName, { where, filter, orderBy, intervalOverlap, from } = {}) {
       this._assertObjectAllowed(typeName);
       if (from?.object?.type) this._assertObjectAllowed(from.object.type);
@@ -673,7 +706,7 @@ export async function createScopedOntologyClient(options) {
 }
 
 /**
- * Emit a profile-scoped TypeScript Bindings module using Foundry v0.3.0's native
+ * Emit a profile-scoped TypeScript Bindings module using Foundry v0.8.1's native
  * `packages/sdk/generate.js` (`generateOntologyTypes(document, selection)`).
  */
 export async function generateScopedTypeBindings({

@@ -1,12 +1,12 @@
 # MDN Foundry 公司经营与项目交付（`MDNCompany 0.3.0`）
 
-以 MDN Foundry Engine（`v0.3.0`）、Indexing / Object Set / Machinery / Scenario Review 运行时与受限 OSDK 承载独立的 `MDNCompany` Ontology。操作者与经分级授权的 PA 用它统一查看待决定事项、临近或受阻承诺、推进中商机、待验收交付物以及自有产品目标与资产清单。Forge 私有仓库持有业务定义及安装验证，Foundry 引擎沿用独立发行和升级流程。[领域术语与规范](CONTEXT.md)
+以 MDN Foundry Engine（`v0.8.1`，提交 `c84a150`）、Indexing / Object Set / Machinery / Scenario Review / Scenario Evaluation / Automate 运行时与受限 OSDK 承载独立的 `MDNCompany` Ontology。操作者与经分级授权的 PA 用它统一查看待决定事项、临近或受阻承诺、推进中商机、待验收交付物以及自有产品目标与资产清单。Forge 私有仓库持有业务定义及安装验证，Foundry 引擎沿用独立发行和升级流程。[领域术语与规范](CONTEXT.md)
 
 ## 系统边界
 
 ```mermaid
 flowchart LR
-    Operator["经营操作者 / Foundry Workbench"] --> Gateway["MDN Foundry Gateway (v0.3.0)"]
+    Operator["经营操作者 / Foundry Workbench"] --> Gateway["MDN Foundry Gateway (v0.8.1)"]
     PA["Scoped PA Profiles (Sales / Delivery / Executive / Curator)"] -.->|"Default-Deny Allowlist + Sanitizer + Scenario Review HITL"| Gateway
     Gateway --> Company["MDNCompany 0.3.0 · 公司经营本体"]
     Company --> Store[("公司安装专属 PostgreSQL 17")]
@@ -56,7 +56,8 @@ flowchart LR
   - **`CommercialMilestone`**：`paid` **仅**可由 `invoiced` 到达（移除 `disputed → paid`）；`disputed` 仅可恢复至 `trigger_met | invoiced | waived`；前置校验正式验收结论、发票引用与收款凭证。
 - **核心 Action 必填规范引用**：`RegisterProject`（`businessOwnerOrg`、`primaryOwnerPerson`，可选 `commissionerOrg`/`executorOrg`）、`RecordCommitment`（`ownerPerson`、`recipientOrg`）、`RecordOpportunity`（`ownerPerson`）、`RecordWorkItem`（`ownerPerson`）、`RecordDecision`（`deciderPerson`）、`RegisterAsset`（`ownerOrg`、`maintainerPerson`）、`RecordAcceptance`（`reviewerPerson`）全部在 `parameters.required` 与 `objectParameters` 强制声明。
 - **联邦摘要证据闭环**：`PublishProjectSummary` 接收结构化 `evidence` 记录（`sourceRef`、`sourceVersion`、`occurredAt` 等），自动创建 `Evidence(kind: 'project_summary_source')` 并绑定 `ProjectSummaryEvidence`；按四元组与关联证据字段实施同内容幂等返回（200）与篡改拒绝（409）。
-- **原生 HITL Scenario Review + Merge**：内置 `Scenario`、`OntologyScenario`、5 个规范审阅 Action 与声明式合并 Action `MergeScenarioProposal`。
+- **原生 HITL Scenario Review + Merge + Scenario Evaluation**：内置 `Scenario`、`OntologyScenario`、5 个规范审阅 Action 与声明式合并 Action `MergeScenarioProposal`；全部非数据源 JS handler 声明 `scenarioEvaluation = true` 与确定性评估时间戳，并在多实体写入中原生采用 `graph.createBatch` / `graph.linkBatch`。
+- **Workbench 渲染语义与跨流程 Machinery 度量**：共享属性、接口、业务对象与核心属性全面声明 `typeClasses`、`format`（`currency`、`percent`、`number`、`date`）与 `renderHints`；4 套 Machinery 状态机均配备非终态 `dwellSeconds` SLA、`CommitmentStateLog → CommercialMilestoneStatusLog` 子流程（`subprocesses`）、跨流程前置条件（`execution.requires`）以及 `green / amber / red` 颜色阈值度量。
 
 ### 4. 只读查询 Functions 与授权解耦
 
@@ -73,14 +74,14 @@ flowchart LR
 | `GetExecutiveOverviewIncludingRestricted` | 全量经营首页聚合 | 与 `GetExecutiveOverview` 返回结构一致，包含 `executive_only` 摘要与 `client_confidential` 项目（`disclosureContext: 'restricted_included'`）；**严格通过 Foundry Grants 与 Gateway 白名单仅授予 `operator` / `operator_reviewer`** |
 
 > **原生 Object Set API 使用指南**：
-> 日常过滤、聚合与图谱遍历优先使用 Foundry `v0.3.0` 原生端点：
+> 日常过滤、聚合与图谱遍历优先使用 Foundry `v0.8.1` 原生端点：
 > - 多态接口查询：`POST /ontology/query`（支持 `type: 'ProvenanceTracked' | 'Accountable' | 'Blockable'`）；
 > - 多跳 Search Around：`POST /ontology/services/evaluate_set`（如 `{ op: 'traverse', set: { op: 'query', query: { type: 'Blockable' } }, path: [{ link: 'blockingDependencies', as: 'Blockable' }] }`）；
 > - 原生分组聚合：`POST /ontology/services/aggregate_set`（如按 `currency` 对 `Opportunity` 做 `sum(amount)`）。
 
-## 用 Foundry `v0.3.0` 验证
+## 用 Foundry `v0.8.1` 验证
 
-本版本核对的引擎为 **Foundry `v0.3.0`**，使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
+本版本核对的引擎为 **Foundry `v0.8.1`**（源码提交 `c84a150`），使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
 
 从 Forge 仓库根目录打包并运行 `engine.js check`（`MDN_PACKAGE_DIR` 需为绝对路径）：
 
@@ -98,7 +99,7 @@ MDN_TEST_DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:<port>/postg
   node mdn-foundry/verify-installation.mjs "$FOUNDRY_ENGINE_DIR"
 ```
 
-验证脚本全部使用合成数据，启动真实 Foundry `v0.3.0` Gateway HTTP 入口并在退出时自动清理临时 schema 与打包目录，覆盖 24 组用例：
+验证脚本全部使用合成数据，启动真实 Foundry `v0.8.1` Gateway HTTP 入口并在退出时自动清理临时 schema 与打包目录，覆盖核心验收用例：
 - 数据源入库与边界：`crm-submit-index-and-user-wins`、`crm-prefix-guards`、`link-crm-relationships`；
 - 规范关系与接口：`canonical-links-zero-text-dups`、`dependency-single-target-and-blockable-action`、`accountable-7-types-and-object-sets`；
 - 强约束状态机与交付闭环：`opportunity-strict-machinery`、`commercial-milestone-strict-machinery`、`authorization`、`owner-isolation`、`acceptance-evidence`、`revision-conflict`、`concurrent-submit`、`idempotency`、`version-lineage`、`commitment-1n-criteria`、`immutable-recorded-at`、`evidence-links`、`org-merge-governance`、`decision-supersedes-preserves-outcome`、`owned-products-assets-update`、`project-summary-evidence-record-and-idempotency`；

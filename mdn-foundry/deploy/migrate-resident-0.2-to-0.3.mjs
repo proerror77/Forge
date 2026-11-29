@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
-import { chmod, copyFile, cp, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -76,7 +76,7 @@ function usageText() {
     '  --dry-run                    Read-only export + derivability diff report (default; zero writes)',
     '  --apply                      Execute backup, fresh-schema 0.3.0 replay, verification, and switch',
     `  --home <dir>                 Resident home directory (default: ${DEFAULT_HOME_DIR})`,
-    `  --engine <dir>               Foundry v0.3.0 dist/engine directory (default: ${DEFAULT_ENGINE_DIR})`,
+    `  --engine <dir>               Foundry v0.8.1 dist/engine directory (default: ${DEFAULT_ENGINE_DIR})`,
     `  --seed <path>                0.3.0 initial-ledger-seed.json path (default: ${DEFAULT_SEED_PATH})`,
     `  --crm-state <path>           CRM state.ttl path (default: ${DEFAULT_STATE_PATH})`,
     `  --target-schema <name>       New PostgreSQL schema name matching /^eigos(?:_[a-z0-9]+)*$/ (default: ${DEFAULT_TARGET_SCHEMA})`,
@@ -1746,19 +1746,34 @@ export async function runMigration(opts) {
       await rm(prevInstallTmp, { recursive: true, force: true });
     }
 
-    // Update runtime files
+    // Update runtime files (including runtime/sync/sync-crm-state.mjs & runtime/implementation.mjs symlink)
+    const runtimeSyncDir = join(runtimeDir, 'sync');
+    await mkdirPrivate(runtimeSyncDir);
     const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
     const runtimePolicyDst = join(runtimeDir, 'mcp-permissions-matrix.json');
     const runtimeOsdkDst = join(runtimeDir, 'scoped-osdk.mjs');
     const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
+    const runtimeSyncDst = join(runtimeSyncDir, 'sync-crm-state.mjs');
+    const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
+
     await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
     await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyDst);
     await copyFile(join(mdnFoundryDir, 'pa', 'scoped-osdk.mjs'), runtimeOsdkDst);
     await copyFile(join(scriptDir, 'mdn-company-ctl.sh'), runtimeCtlDst);
+    await copyFile(join(mdnFoundryDir, 'sync', 'sync-crm-state.mjs'), runtimeSyncDst);
     await chmod(runtimeHostDst, 0o644);
     await chmod(runtimePolicyDst, 0o644);
     await chmod(runtimeOsdkDst, 0o644);
     await chmod(runtimeCtlDst, 0o755);
+    await chmod(runtimeSyncDst, 0o755);
+
+    try {
+      await lstat(runtimeImplLink);
+      await unlink(runtimeImplLink);
+    } catch {
+      // Does not exist yet
+    }
+    await symlink('../installation/implementation.mjs', runtimeImplLink);
 
     // Move staged CRM checkpoint into place if generated
     if (existsSync(stagedCheckpointPath)) {
@@ -1791,7 +1806,7 @@ export async function runMigration(opts) {
     const manifestPath = join(installDir, 'installation.json');
     const pgUrlParsed = new URL(databaseUrl);
     const nextEnvLines = [
-      '# MDNCompany 0.3.0 local resident runtime environment (chmod 600, never commit to git)',
+      '# MDNCompany 0.3.0 (Foundry 0.8.1) local resident runtime environment (chmod 600, never commit to git)',
       `MDN_COMPANY_HOME=${opts.homeDir}`,
       `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
       `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,

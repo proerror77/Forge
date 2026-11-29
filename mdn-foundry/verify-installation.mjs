@@ -160,6 +160,37 @@ try {
   assert(model.actions.has('SubmitScenarioReviewForMerge'));
   assert(model.actions.has('ApproveAndMergeScenarioReview'));
 
+  // Palantir Capability #1: Workbench typeClasses, format, and renderHints
+  for (const objType of model.resolvedDocument.objectTypes) {
+    if (ENGINE_BUILT_IN_TYPES.has(objType.apiName)) continue;
+    assert(Array.isArray(objType.typeClasses) && objType.typeClasses.length > 0, `${objType.apiName} missing typeClasses`);
+    assert(objType.renderHints?.icon && objType.renderHints?.group, `${objType.apiName} missing renderHints`);
+  }
+  assert.equal(model.objects.get('Opportunity').properties.amount.format?.kind, 'currency');
+  assert.equal(model.objects.get('Opportunity').properties.winRate.format?.kind, 'number');
+  assert.equal(model.objects.get('CommercialMilestone').properties.amount.format?.kind, 'currency');
+  assert.equal(model.objects.get('WorkItem').properties.progressRatio.format?.kind, 'percent');
+  assert.equal(model.objects.get('Commitment').properties.dueAt.format?.kind, 'date');
+
+  // Palantir Capability #2: Machinery dwellSeconds, subprocesses, cross-process requires & metric colors
+  const machByApi = new Map(
+    model.resolvedDocument.objectTypes
+      .filter(o => o.machinery)
+      .map(o => [o.apiName, o.machinery]),
+  );
+  assert.equal(machByApi.size, 4);
+  for (const [procName, proc] of machByApi) {
+    const nonTerminalWithDwell = proc.states.filter(s => !s.terminal && typeof s.dwellSeconds === 'number' && s.dwellSeconds > 0);
+    assert(nonTerminalWithDwell.length > 0, `${procName} missing dwellSeconds on non-terminal states`);
+    assert(proc.metrics?.node?.colors?.some(c => c.color === 'green'), `${procName} missing node metric colors`);
+  }
+  assert.equal(machByApi.get('CommitmentStateLog').subprocesses?.[0]?.process, 'CommercialMilestoneStatusLog');
+  assert(
+    machByApi.get('CommercialMilestoneStatusLog').transitions.some(
+      t => t.to === 'trigger_met' && t.execution?.requires?.[0]?.process === 'CommitmentStateLog',
+    ),
+  );
+
   db = new Database(databaseUrl, 'eigos_mdn_' + randomUUID().replaceAll('-', ''), installation.runtimeId('mdn-company-test'));
   await db.initialize();
   const publisher = { owner: 'fixture-publisher', scopes: [] };
@@ -569,6 +600,7 @@ try {
   const review = await ok(action('RecordAcceptance', 'accepted', decision));
   assert.deepEqual(await ok(action('RecordAcceptance', 'accepted', decision)), review);
   assert.equal((await currentCommitment()).properties.state, 'fulfilled');
+  assert.equal((await readOne('AcceptanceReview', review.id)).properties.recordedBy, 'fixture-console');
   assert.equal((await follow(review, 'reviewerPerson', 'Person'))[0].ref.id, person.id);
   assert.equal((await follow(v1, 'review', 'AcceptanceReview'))[0].ref.id, changes.id);
   assert.equal((await follow(review, 'criterion', 'AcceptanceCriterion'))[0].ref.id, extraCriterion.id);
@@ -911,6 +943,12 @@ try {
   assert.equal((await follow(milestone, 'blockingDependencies', 'Dependency'))[0].ref.id, depMs.id);
 
   const msDoc1 = await readOne('CommercialMilestone', milestone.id);
+  const machProcesses = await service('machinery_processes', {});
+  const commProc = (machProcesses.items ?? []).find(p => p.type === 'CommitmentStateLog');
+  assert.equal(commProc?.reference?.subprocesses?.[0]?.process, 'CommercialMilestoneStatusLog');
+  const msNextBeforeAccept = await service('machinery_next_actions', { object: milestone });
+  const triggerBefore = (msNextBeforeAccept.items ?? []).find(t => t.to === 'trigger_met');
+  assert.equal(triggerBefore?.status, 'blocked');
   assert.equal((await action('AdvanceCommercialMilestone', 'ms-premature-trigger', {
     milestone, expectedRevision: msDoc1.revision, status: 'trigger_met',
   })).status, 409);
@@ -926,6 +964,9 @@ try {
     authorityBasis: 'SOW-SYNTH-2026-02 第 4 条',
     decisionEvidence: source('client-signoff-c2', 'signed-2026-12-04'),
   }));
+  const msNextAfterAccept = await service('machinery_next_actions', { object: milestone });
+  const triggerAfter = (msNextAfterAccept.items ?? []).find(t => t.to === 'trigger_met');
+  assert(triggerAfter && triggerAfter.status !== 'blocked', `Expected trigger_met unblocked, got ${JSON.stringify(triggerAfter)}`);
 
   // Illegal skip scheduled -> invoiced -> 409
   assert.equal((await action('AdvanceCommercialMilestone', 'ms-skip-trigger', {
@@ -1111,8 +1152,9 @@ try {
   assert.equal(dec1Superseded.properties.decisionOutcome, dec1Decided.properties.decisionOutcome);
   assert.equal(dec1Superseded.properties.rationale, dec1Decided.properties.rationale);
   assert.equal(dec1Superseded.properties.decidedAt, dec1Decided.properties.decidedAt);
+  assert.equal(dec1Decided.properties.decidedBy, 'fixture-console');
   assert.equal(dec1Superseded.properties.decidedBy, dec1Decided.properties.decidedBy);
-  assert.equal(dec1Superseded.properties.supersededByActor, owner);
+  assert.equal(dec1Superseded.properties.supersededByActor, 'fixture-console');
   assert.equal((await follow(dec1, 'supersededBy', 'Decision'))[0].ref.id, dec2.id);
 
   // =========================================================================

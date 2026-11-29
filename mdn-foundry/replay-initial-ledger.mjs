@@ -772,6 +772,7 @@ try {
       assert.equal(revList.length, 1);
       storedReview = revList[0].properties;
       assert.equal(storedReview.result, c.acceptanceReview.result);
+      assert.equal(storedReview.recordedBy, 'mdn-replay-operator');
       const decEvList = await follow(reviewRef, 'decisionEvidence', 'Evidence');
       assert.equal(decEvList.length, 1);
       assert.equal(decEvList[0].properties.kind, 'acceptance_decision');

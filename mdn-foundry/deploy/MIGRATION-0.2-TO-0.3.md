@@ -4,7 +4,7 @@
 
 ## 迁移策略：Backup + Fresh-Schema Replay + Switch
 
-- **不修改、不删除旧 schema（`eigos`）**：整个升级过程在全新 schema（默认 `eigos_v030`，通过 Foundry v0.3.0 的 `EIGOS_PG_SCHEMA` 环境变量配置，须满足引擎约束 `/^eigos(?:_[a-z0-9]+)*$/`）中完成构建、发布、种子回放、CRM 同步与完整性验收。
+- **不修改、不删除旧 schema（`eigos`）**：整个升级过程在全新 schema（默认 `eigos_v030`，通过 Foundry v0.8.1（`c84a150`）的 `EIGOS_PG_SCHEMA` 环境变量配置，须满足引擎约束 `/^eigos(?:_[a-z0-9]+)*$/`）中完成构建、发布、种子回放、CRM 同步与完整性验收。
 - **严格可推导性闸门（Strict Derivability Gate）**：升级前通过运行中的 0.2.0 Gateway 只读导出全部对象与链接，并与 0.3.0 种子（`mdn-foundry/data/initial-ledger-seed.json`）+ CRM 状态文件（`state.ttl`）可推导的对象集合逐一比对。默认情况下，**任何不可推导的业务对象都会触发非零退出并中止迁移**，防止误丢人工录入数据；操作者必须通过精确匹配参数 `--allow-drop-id <Type:id>`（禁止通配符）显式确认方可放行，被确认舍弃的对象原文会完整归档到 `dropped-objects.json` 并继续保留在旧 schema `eigos` 中。
 - **原子切换与一键回滚**：仅当新 schema 验收 100% 通过后，才原子切换 `~/.mdn-company/installation/`、`~/.mdn-company/runtime/`、`~/.mdn-company/tokens.json`（保留全部已有 Bearer token 不变，仅补齐 0.3.0 新增角色 token）与 `~/.mdn-company/env`（将 `EIGOS_PG_SCHEMA` 指向 `eigos_v030`），随后重启 launchd 服务并打印一行式回滚命令。
 
@@ -14,7 +14,7 @@
 
 1. 当前 0.2.0 本地常驻服务运行正常（`http://127.0.0.1:4780/health` 返回 `200` 且 `status: "ok"`）。
 2. 持久化 PostgreSQL 17 容器（默认 `mdn-company-pg17`）处于运行状态。
-3. Foundry v0.3.0 引擎产物目录就绪（默认 `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine`）。
+3. Foundry v0.8.1（`c84a150`）引擎产物目录就绪（默认 `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine`）。
 4. 0.3.0 种子与 CRM 数据源可读：
    - 默认种子：`mdn-foundry/data/initial-ledger-seed.json`
    - 默认 CRM 状态：`/Users/proerror/Documents/operation-forge-ontology/data/state.ttl`
@@ -91,7 +91,7 @@ node mdn-foundry/deploy/migrate-resident-0.2-to-0.3.mjs \
 3. **暂存构建 0.3.0 安装包**：在 `~/.mdn-company/installation.staging.<timestamp>/` 打包 `MDNCompany 0.3.0`，不覆盖运行中的 0.2.0 安装目录。
 4. **初始化全新 schema `eigos_v030`**：
    - 校验目标 schema 不存在已有发布（防止意外覆盖）；
-   - 初始化 Foundry v0.3.0 表结构并发布 `MDNCompany 0.3.0`；
+   - 初始化 Foundry v0.8.1 表结构并发布 `MDNCompany 0.3.0`；
    - 配置主体授权（含 `ingest_source` 权限、`operator-reviewer` 审阅主体）与原生 `object_policies` / `property_security` / `security_memberships`；
    - 为 `Organization` 和 `Person` 配置 `edit_policy = user_wins`。
 5. **全新回放与 CRM 同步（使用临时回环 Gateway + 进程内 Indexing 队列排空）**：
@@ -111,7 +111,7 @@ node mdn-foundry/deploy/migrate-resident-0.2-to-0.3.mjs \
 | `--dry-run` | 开启（默认） | 只读预检与差异报告，零写入 |
 | `--apply` | 关闭 | 执行备份、新 schema 回放、验收与原子切换 |
 | `--home <dir>` | `~/.mdn-company` | 常驻目录 |
-| `--engine <dir>` | `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine` | Foundry v0.3.0 引擎目录 |
+| `--engine <dir>` | `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine` | Foundry v0.8.1 引擎目录 |
 | `--seed <path>` | `mdn-foundry/data/initial-ledger-seed.json` | 0.3.0 初始种子路径 |
 | `--crm-state <path>` | `/Users/proerror/Documents/operation-forge-ontology/data/state.ttl` | CRM `state.ttl` 路径 |
 | `--target-schema <name>` | `eigos_v030` | 目标 PostgreSQL schema（须匹配 `/^eigos(?:_[a-z0-9]+)*$/`） |

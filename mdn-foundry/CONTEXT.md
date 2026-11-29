@@ -13,7 +13,7 @@ ManDoNothing 用 `MDNCompany 0.3.0` 统一管理客户关系、商机推进、�
 | `ProvenanceTracked` | 统一来源系统、来源标识、来源版本、发生时间、不可变首次记录时间（`recordedAt`）、最后更新时间（`updatedAt`）与确认状态（`confirmationState`） | `Project`、`Commitment`、`Evidence`、`Organization`、`Person`、`Opportunity`、`WorkItem`、`Dependency`、`Decision`、`Asset`、`ProjectSummary`、`CommercialMilestone`（12 类） |
 | `Accountable` | 无冗余文本属性，声明规范责任人链接 `accountablePerson → Person`（`cardinality: 'one', required: false`） | `Project`、`Commitment`、`Opportunity`、`WorkItem`、`Decision`、`Dependency`、`Asset`（7 类） |
 | `Blockable` | 可被前置依赖或阻塞关系阻断的对象接口，声明 `blockingDependencies → Dependency` 反向链接与 `recordBlocker` 接口 Action（映射至 `RecordDependency.blockedTarget`） | `Commitment`、`WorkItem`、`Project`、`CommercialMilestone`（4 类） |
-| `Scenario` | Foundry `v0.3.0` 原生提案审阅接口，配合 `OntologyScenario` 支撑 HITL `Scenario Review` + `MergeScenarioProposal` 闭环 | `OntologyScenario` |
+| `Scenario` | Foundry `v0.8.1` 原生提案审阅接口，配合 `OntologyScenario` 支撑 HITL `Scenario Review` + `MergeScenarioProposal` 闭环 | `OntologyScenario` |
 | `ProcessLog` | Foundry Machinery 不可变流程日志接口 | `CommitmentStateLog`、`DecisionStatusLog`、`OpportunityStageLog`、`CommercialMilestoneStatusLog`（4 类） |
 
 ### Canonical ID 规范
@@ -33,7 +33,7 @@ ManDoNothing 用 `MDNCompany 0.3.0` 统一管理客户关系、商机推进、�
 - **仅声明 2 个真实 CRM Backing Data Sources**：`CrmOrganizationSource`（绑定 `Organization`）与 `CrmPersonSource`（绑定 `Person`），通过 `POST /ontology/services/submit_index` 提交有序批次并由 Foundry Indexer 落盘。
 - **人工编辑字段隔离**：两类数据源的 `properties` 映射与投影白名单均**不包含** `legalName`、`confirmationState`、`recordedAt`、`updatedAt`；运行时为 `Organization` 与 `Person` 配置 `edit_policy: 'user_wins'`，确保 `UpdateOrganizationProfile` / `UpdatePersonProfile` / `MergeOrganizations` 写入的人工核实值在后续 `submit_index` 重放后持续保留。
 - **保留前缀守卫**：`CanRegisterOrganization` 与 `CanRegisterPerson` 拒绝手工登记 `org-acc_`、`org-par_`、`person-con_` 前缀 ID；CRM 实体间图谱关系（`PersonOrganization`、`OpportunityOrganization`、`OpportunityPrimaryContact`）由纯链接幂等 Action `LinkCrmRelationships` 维护，不触碰对象属性。
-- **人/组织/证据单一事实源**：所有业务对象不存冗余的负责人/组织/验收人/证据 URI 文本属性，统一通过强类型 `Person`、`Organization`、`Evidence` 链接表达，只读查询按需遍历派生显示名。审计身份字段（`Decision.decidedBy`、`Decision.supersededByActor`、`AcceptanceReview.recordedBy`）记录操作主体标识（`principal.owner`），不属于自然人链接。
+- **人/组织/证据单一事实源**：所有业务对象不存冗余的负责人/组织/验收人/证据 URI 文本属性，统一通过强类型 `Person`、`Organization`、`Evidence` 链接表达，只读查询按需遍历派生显示名。审计身份字段（`Decision.decidedBy`、`Decision.supersededByActor`、`AcceptanceReview.recordedBy`）记录操作主体标识（`principal.clientId ?? principal.owner`），不属于自然人链接。
 
 ## 经营与关系层
 

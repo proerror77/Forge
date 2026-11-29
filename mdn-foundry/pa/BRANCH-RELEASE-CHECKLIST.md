@@ -1,6 +1,6 @@
 # MDNCompany 0.3.0 分支整合与发布门禁核查清单
 
-> 适用版本：`MDNCompany 0.3.0`（运行于 MDN Foundry `v0.3.0`，基准分支 `codex/mdn-foundry-company-ontology @ a14e6fd`）  
+> 适用版本：`MDNCompany 0.3.0`（运行于 MDN Foundry `v0.8.1`，源码提交 `c84a150`）  
 > 适用范围：将 `MDNCompany 0.3.0` 深化整改的四条并行工作线无冲突合入集成验证分支 `swarm/v2-integration`，完成全部 6 项端到端门禁验收，并为后续人工批准合入及常驻迁移提供发布清单。  
 > **安全红线：本清单全部步骤严禁自动执行 `git push`，严禁修改主工作区 `/Users/proerror/Documents/Forge`、`/Users/proerror/.codex/worktrees/mdn-foundry-company/Forge`、`/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry`、`/Users/proerror/Documents/operation-forge-ontology`，严禁在未经人工批准前对现网 `~/.mdn-company` 执行 `--apply`。**
 
@@ -50,7 +50,7 @@ git status -sb
   - 代码文件（`mdn-foundry/*.mjs`, `pa/*.mjs`, `pa/*.json`, `deploy/*.mjs`, `sync/*.mjs`）静态扫描确认零历史废弃符号残留；
   - 未执行任何未经授权的 `git push`。
 
-- [ ] **Gate 2 — Foundry `v0.3.0` 安装打包与静态定义校验**：
+- [ ] **Gate 2 — Foundry `v0.8.1` 安装打包与静态定义校验**：
   - `MANIFEST="$(node mdn-foundry/package-installation.mjs "$FOUNDRY_ENGINE_DIR" "$TMP_PKG")"` 成功产出 `ontology.json`、`implementation.mjs`、`installation.json`；
   - `EIGOS_SOLUTION_MANIFEST="$MANIFEST" node "$FOUNDRY_ENGINE_DIR/apps/engine.js" check` 退出码 `0`。
 

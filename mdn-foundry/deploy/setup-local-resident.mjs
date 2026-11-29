@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readFile, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -67,11 +67,14 @@ const VALID_SUMMARY_KINDS = new Set([
   'milestone', 'blocker', 'risk', 'release', 'status_snapshot',
 ]);
 
+const PG_SCHEMA_RE = /^eigos(?:_[a-z0-9]+)*$/;
+
 function parseArgs(argv) {
   const opts = {
     engineDir: DEFAULT_ENGINE_DIR,
     homeDir: DEFAULT_HOME_DIR,
     seedPath: DEFAULT_SEED_PATH,
+    schema: null,
     skipSeed: false,
     skipLaunchd: false,
   };
@@ -80,9 +83,13 @@ function parseArgs(argv) {
     if (arg === '--engine') opts.engineDir = resolve(argv[++i] ?? '');
     else if (arg === '--home') opts.homeDir = resolve(argv[++i] ?? '');
     else if (arg === '--seed') opts.seedPath = resolve(argv[++i] ?? '');
+    else if (arg === '--schema') opts.schema = String(argv[++i] ?? '').trim();
     else if (arg === '--skip-seed') opts.skipSeed = true;
     else if (arg === '--skip-launchd') opts.skipLaunchd = true;
     else throw new Error(`未知参数: ${arg}`);
+  }
+  if (opts.schema !== null && !PG_SCHEMA_RE.test(opts.schema)) {
+    throw new Error(`非法 --schema '${opts.schema}'，必须匹配 ${PG_SCHEMA_RE}`);
   }
   return opts;
 }
@@ -191,21 +198,24 @@ function dockerInspectContainer(name) {
   }
 }
 
-async function ensurePersistentPostgres(pgClientCtor, pgPassword, databaseUrl) {
-  const state = dockerInspectContainer(PG_CONTAINER);
+async function ensurePersistentPostgres(pgClientCtor, pgPassword, databaseUrl, pgContainer = PG_CONTAINER, pgVolume = PG_VOLUME) {
+  const state = dockerInspectContainer(pgContainer);
   let containerAction = 'reused_running';
 
   if (!state.exists) {
-    execFileSync('docker', ['volume', 'create', PG_VOLUME], { stdio: 'ignore' });
+    if (pgContainer !== PG_CONTAINER) {
+      throw new Error(`找不到已配置的 PostgreSQL 容器 '${pgContainer}'`);
+    }
+    execFileSync('docker', ['volume', 'create', pgVolume], { stdio: 'ignore' });
     execFileSync(
       'docker',
       [
         'run',
         '--detach',
-        '--name', PG_CONTAINER,
+        '--name', pgContainer,
         '--restart', 'unless-stopped',
         '--publish', `${PG_HOST}:${PG_PORT}:5432`,
-        '--volume', `${PG_VOLUME}:/var/lib/postgresql/data`,
+        '--volume', `${pgVolume}:/var/lib/postgresql/data`,
         '--env', `POSTGRES_DB=${PG_DB}`,
         '--env', `POSTGRES_USER=${PG_USER}`,
         '--env', `POSTGRES_PASSWORD=${pgPassword}`,
@@ -215,7 +225,7 @@ async function ensurePersistentPostgres(pgClientCtor, pgPassword, databaseUrl) {
     );
     containerAction = 'created_and_started';
   } else if (!state.running) {
-    execFileSync('docker', ['start', PG_CONTAINER], { stdio: 'ignore' });
+    execFileSync('docker', ['start', pgContainer], { stdio: 'ignore' });
     containerAction = 'started_existing';
   }
 
@@ -231,7 +241,7 @@ async function ensurePersistentPostgres(pgClientCtor, pgPassword, databaseUrl) {
     } catch (error) {
       await probe.end().catch(() => {});
       if (Date.now() >= deadline) {
-        throw new Error(`等待持久化 PostgreSQL 17 (${PG_CONTAINER}) 就绪超时: ${error.message}`);
+        throw new Error(`等待持久化 PostgreSQL 17 (${pgContainer}) 就绪超时: ${error.message}`);
       }
       await delay(300);
     }
@@ -300,12 +310,12 @@ function toDecisionId(rawId) {
   return `dec-${cleaned}`.slice(0, 80);
 }
 
-async function waitForGatewayHealth(expectedDigest) {
+async function waitForGatewayHealth(publicUrl, expectedDigest) {
   const deadline = Date.now() + 90_000;
   let lastError = 'gateway not reachable';
   for (;;) {
     try {
-      const res = await fetch(`${PUBLIC_URL}/health`, { signal: AbortSignal.timeout(3000) });
+      const res = await fetch(`${publicUrl}/health`, { signal: AbortSignal.timeout(3000) });
       if (res.status === 200) {
         const data = await res.json();
         if (data.status === 'ok' && data.definitionDigest === expectedDigest) {
@@ -319,7 +329,7 @@ async function waitForGatewayHealth(expectedDigest) {
       lastError = error.message;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`等待常驻 Gateway (${PUBLIC_URL}/health) 就绪超时: ${lastError}`);
+      throw new Error(`等待常驻 Gateway (${publicUrl}/health) 就绪超时: ${lastError}`);
     }
     await delay(300);
   }
@@ -328,13 +338,13 @@ async function waitForGatewayHealth(expectedDigest) {
 const CRM_ORG_PREFIX_RE = /^org-(?:acc_|par_)/;
 const CRM_PERSON_PREFIX_RE = /^person-con_/;
 
-async function seedLedgerViaGateway(seedPath, operatorToken, crmSyncToken = operatorToken) {
+async function seedLedgerViaGateway(seedPath, operatorToken, crmSyncToken = operatorToken, publicUrl = PUBLIC_URL) {
   const seed = JSON.parse(await readFile(seedPath, 'utf8'));
   assert.equal(seed.targetOntology, 'MDNCompany');
   assert.equal(seed.targetOntologyVersion, '0.3.0', `Unsupported seed targetOntologyVersion: ${seed.targetOntologyVersion}`);
 
   async function call(path, body, token = operatorToken) {
-    const res = await fetch(PUBLIC_URL + path, {
+    const res = await fetch(publicUrl + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         authorization: 'Bearer ' + token,
@@ -889,7 +899,23 @@ async function main() {
   if (!pgPassword) {
     pgPassword = randomBytes(24).toString('hex');
   }
-  const databaseUrl = `postgres://${PG_USER}:${pgPassword}@${PG_HOST}:${PG_PORT}/${PG_DB}`;
+  const databaseUrl = existingEnv.DATABASE_URL || `postgres://${PG_USER}:${pgPassword}@${PG_HOST}:${PG_PORT}/${PG_DB}`;
+  const parsedDbUrl = new URL(databaseUrl);
+  const pgContainer = existingEnv.MDN_PG_CONTAINER || PG_CONTAINER;
+  const pgVolume = existingEnv.MDN_PG_VOLUME || PG_VOLUME;
+  const pgHost = parsedDbUrl.hostname || PG_HOST;
+  const pgPort = Number(existingEnv.MDN_PG_PORT || parsedDbUrl.port || PG_PORT);
+  const pgSchema = opts.schema || existingEnv.EIGOS_PG_SCHEMA || PG_SCHEMA;
+  assert(PG_SCHEMA_RE.test(pgSchema), `非法 PostgreSQL schema '${pgSchema}'，必须匹配 ${PG_SCHEMA_RE}`);
+
+  const gatewayHost = existingEnv.HOST || GATEWAY_HOST;
+  const gatewayPort = Number(existingEnv.PORT || GATEWAY_PORT);
+  const publicUrl = (existingEnv.PUBLIC_URL || `http://${gatewayHost}:${gatewayPort}`).replace(/\/+$/, '');
+  const companyOwner = existingEnv.MDN_COMPANY_OWNER || COMPANY_OWNER;
+  const reviewerOwner = existingEnv.MDN_COMPANY_REVIEWER_OWNER || REVIEWER_OWNER;
+  const authMode = existingEnv.EIGOS_AUTH_MODE || 'development';
+  const ownerIsolationEnabled =
+    existingEnv.EIGOS_OWNER_ISOLATION === 'true' || process.env.EIGOS_OWNER_ISOLATION === 'true';
 
   const existingTokensDoc = existsSync(tokensFile)
     ? JSON.parse(readFileSync(tokensFile, 'utf8'))
@@ -898,61 +924,61 @@ async function main() {
 
   const roleSpecs = {
     operator: {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'sonic-operator',
       profile: 'operator',
       scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
     },
     'operator-reviewer': {
-      owner: REVIEWER_OWNER,
+      owner: reviewerOwner,
       clientId: 'sonic-operator-reviewer',
       profile: 'operator_reviewer',
       scopes: ['ontology:read', 'ontology:write'],
     },
     'dots-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-dots-readonly',
       profile: 'pa_readonly',
       scopes: ['ontology:read'],
     },
     'grok-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-grok-readonly',
       profile: 'pa_readonly',
       scopes: ['ontology:read'],
     },
     'hermes-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-hermes-readonly',
       profile: 'pa_readonly',
       scopes: ['ontology:read'],
     },
     'sales-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-sales-readonly',
       profile: 'pa_sales_readonly',
       scopes: ['ontology:read'],
     },
     'delivery-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-delivery-readonly',
       profile: 'pa_delivery_readonly',
       scopes: ['ontology:read'],
     },
     'executive-readonly': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-executive-readonly',
       profile: 'pa_executive_readonly',
       scopes: ['ontology:read'],
     },
     'pa-curator': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'pa-curator-internal',
       profile: 'pa_curator',
       scopes: ['ontology:read', 'ontology:write'],
     },
     'crm-sync': {
-      owner: COMPANY_OWNER,
+      owner: companyOwner,
       clientId: 'crm-sync-ingest',
       profile: 'crm_sync',
       scopes: ['ontology:read', 'ontology:write'],
@@ -960,6 +986,11 @@ async function main() {
   };
 
   const tokens = {};
+  for (const [alias, record] of Object.entries(existingTokens)) {
+    if (!Object.hasOwn(roleSpecs, alias) && record && typeof record.token === 'string') {
+      tokens[alias] = { ...record };
+    }
+  }
   for (const [alias, spec] of Object.entries(roleSpecs)) {
     const prev = existingTokens[alias];
     const tokenValue =
@@ -977,10 +1008,10 @@ async function main() {
 
   const tokensDoc = {
     schemaVersion: '2.0.0',
-    gatewayUrl: PUBLIC_URL,
-    mcpUrl: `${PUBLIC_URL}/mcp`,
-    owner: COMPANY_OWNER,
-    reviewerOwner: REVIEWER_OWNER,
+    gatewayUrl: publicUrl,
+    mcpUrl: `${publicUrl}/mcp`,
+    owner: companyOwner,
+    reviewerOwner,
     tokens,
   };
   await writePrivateFile(tokensFile, JSON.stringify(tokensDoc, null, 2) + '\n', 0o600);
@@ -988,24 +1019,25 @@ async function main() {
   const manifestPath = join(installDir, 'installation.json');
   const runtimePolicyPath = join(runtimeDir, 'mcp-permissions-matrix.json');
   const envContent = [
-    '# MDNCompany 0.3.0 local resident runtime environment (chmod 600, never commit to git)',
+    '# MDNCompany 0.3.0 (Foundry 0.8.1) local resident runtime environment (chmod 600, never commit to git)',
     `MDN_COMPANY_HOME=${opts.homeDir}`,
     `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
     `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,
     `MDN_COMPANY_TOKENS_FILE=${tokensFile}`,
     `MDN_COMPANY_POLICY_FILE=${runtimePolicyPath}`,
-    `MDN_COMPANY_OWNER=${COMPANY_OWNER}`,
-    `MDN_COMPANY_REVIEWER_OWNER=${REVIEWER_OWNER}`,
-    `MDN_PG_CONTAINER=${PG_CONTAINER}`,
-    `MDN_PG_VOLUME=${PG_VOLUME}`,
-    `MDN_PG_PORT=${PG_PORT}`,
+    `MDN_COMPANY_OWNER=${companyOwner}`,
+    `MDN_COMPANY_REVIEWER_OWNER=${reviewerOwner}`,
+    `MDN_PG_CONTAINER=${pgContainer}`,
+    `MDN_PG_VOLUME=${pgVolume}`,
+    `MDN_PG_PORT=${pgPort}`,
     `MDN_PG_PASSWORD=${pgPassword}`,
     `DATABASE_URL=${databaseUrl}`,
-    `EIGOS_PG_SCHEMA=${PG_SCHEMA}`,
-    `HOST=${GATEWAY_HOST}`,
-    `PORT=${GATEWAY_PORT}`,
-    `PUBLIC_URL=${PUBLIC_URL}`,
-    'EIGOS_AUTH_MODE=development',
+    `EIGOS_PG_SCHEMA=${pgSchema}`,
+    ...(ownerIsolationEnabled ? ['EIGOS_OWNER_ISOLATION=true'] : []),
+    `HOST=${gatewayHost}`,
+    `PORT=${gatewayPort}`,
+    `PUBLIC_URL=${publicUrl}`,
+    `EIGOS_AUTH_MODE=${authMode}`,
     `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
     `MDN_CRM_SYNC_TOKEN=${tokens['crm-sync'].token}`,
     '',
@@ -1021,7 +1053,7 @@ async function main() {
       mcpServers: {
         'mdn-company': {
           transport: 'streamable-http',
-          url: `${PUBLIC_URL}/mcp`,
+          url: `${publicUrl}/mcp`,
           headers: {
             Authorization: `Bearer ${record.token}`,
           },
@@ -1032,7 +1064,7 @@ async function main() {
     mcpClientFiles[alias] = clientFile;
   }
 
-  // 4. Package MDNCompany 0.3.0 into ~/.mdn-company/installation/ and copy runtime files into ~/.mdn-company/runtime/
+  // 4. Package MDNCompany 0.3.0 (Foundry 0.8.1) into ~/.mdn-company/installation/ and copy runtime files into ~/.mdn-company/runtime/
   const packagedManifest = execFileSync(
     process.execPath,
     [join(mdnFoundryDir, 'package-installation.mjs'), opts.engineDir, installDir],
@@ -1040,24 +1072,42 @@ async function main() {
   ).trim();
   assert.equal(resolve(packagedManifest), resolve(manifestPath));
 
+  const runtimeSyncDir = join(runtimeDir, 'sync');
+  await mkdir(runtimeSyncDir, { recursive: true, mode: 0o700 });
+  await chmod(runtimeSyncDir, 0o700);
+
   const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
   const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
   const runtimeOsdkDst = join(runtimeDir, 'scoped-osdk.mjs');
+  const runtimeSyncDst = join(runtimeSyncDir, 'sync-crm-state.mjs');
+  const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
+
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
   await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyPath);
   await copyFile(join(mdnFoundryDir, 'pa', 'scoped-osdk.mjs'), runtimeOsdkDst);
   await copyFile(join(scriptDir, 'mdn-company-ctl.sh'), runtimeCtlDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'sync-crm-state.mjs'), runtimeSyncDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimePolicyPath, 0o644);
   await chmod(runtimeOsdkDst, 0o644);
   await chmod(runtimeCtlDst, 0o755);
+  await chmod(runtimeSyncDst, 0o755);
+
+  try {
+    await lstat(runtimeImplLink);
+    await unlink(runtimeImplLink);
+  } catch {
+    // Does not exist yet
+  }
+  await symlink('../installation/implementation.mjs', runtimeImplLink);
 
   assertNoTempWorktreeRef('installation.json', await readFile(manifestPath, 'utf8'));
   assertNoTempWorktreeRef('runtime/resident-host.mjs', await readFile(runtimeHostDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/mcp-permissions-matrix.json', await readFile(runtimePolicyPath, 'utf8'));
   assertNoTempWorktreeRef('runtime/scoped-osdk.mjs', await readFile(runtimeOsdkDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/sync-crm-state.mjs', await readFile(runtimeSyncDst, 'utf8'));
 
-  // 5. Load Foundry engine helpers and start persistent PostgreSQL 17 container
+  // 5. Load Foundry 0.8.1 engine helpers and start/reuse persistent PostgreSQL 17 container
   const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
   const engineRequire = createRequire(resolve(opts.engineDir, 'apps/gateway/host.js'));
   const importEngineDep = async name => import(pathToFileURL(engineRequire.resolve(name)).href);
@@ -1065,23 +1115,25 @@ async function main() {
   const [
     { loadInstallation },
     { openInstallation },
+    { installOwnerIsolation },
     { Access, businessGrants, resource, setGrants },
     { setConflictPolicy },
     pgModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
     fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/owner-isolation.js'),
     fromEngine('packages/runtime/access.js'),
     fromEngine('packages/runtime/edit-history.js'),
     importEngineDep('pg'),
   ]);
   const pg = pgModule.default;
 
-  const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl);
+  const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl, pgContainer, pgVolume);
 
-  // 6. Initialize DB, publish MDNCompany 0.3.0 (idempotent), configure grants + native row/property security
+  // 6. Initialize/upgrade DB schema (0.3.0 -> 0.8.1 idempotent), publish MDNCompany 0.3.0, configure grants + native security
   process.env.DATABASE_URL = databaseUrl;
-  process.env.EIGOS_PG_SCHEMA = PG_SCHEMA;
+  process.env.EIGOS_PG_SCHEMA = pgSchema;
   const installation = await loadInstallation(manifestPath);
   const { model } = installation;
   const ontologyId = model.document.id;
@@ -1093,6 +1145,9 @@ async function main() {
   let activeRelease;
   try {
     await db.initialize();
+    if (ownerIsolationEnabled) {
+      await installOwnerIsolation(db);
+    }
     const publisher = { owner: 'deployment', scopes: [] };
     await setGrants(db, publisher.owner, [{ resource: ontologyId, permission: 'manage_definition' }]);
     const capabilities = installation.assemble(db);
@@ -1119,10 +1174,13 @@ async function main() {
         await Access.load(db, publisher),
       );
       activeRelease = published.release;
+      if (existingActive) {
+        publishStatus = 'upgraded_release';
+      }
     }
 
-    // Grant full business + view_property + datasource ingest + definition permissions to COMPANY_OWNER
-    await setGrants(db, COMPANY_OWNER, [
+    // Grant full business + view_property + datasource ingest + definition permissions to companyOwner
+    await setGrants(db, companyOwner, [
       ...businessGrants(model),
       ...propertySecurityGrants(ontologyId),
       ...datasourceIngestGrants(ontologyId, model),
@@ -1136,7 +1194,7 @@ async function main() {
     await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
     await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
 
-    // Grant distinct HITL reviewer identity (REVIEWER_OWNER) read + view_property + scenario approval actions ONLY
+    // Grant distinct HITL reviewer identity (reviewerOwner) read + view_property + scenario approval actions ONLY
     const reviewerGrants = [
       { resource: ontologyId, permission: 'view_definition' },
       ...model.resolvedDocument.objectTypes.map(t => ({
@@ -1157,14 +1215,14 @@ async function main() {
           permission: 'apply_action',
         })),
     ];
-    await setGrants(db, REVIEWER_OWNER, reviewerGrants);
+    await setGrants(db, reviewerOwner, reviewerGrants);
 
-    // Provision native Foundry v0.3.0 row-level (`object_policies`), property-level (`property_security`),
+    // Provision native Foundry v0.8.1 row-level (`object_policies`), property-level (`property_security`),
     // and security group memberships (`security_memberships`)
     await configureNativeFoundrySecurity(db, ontologyId, {
       memberships: [
-        { subject: COMPANY_OWNER, groups: [...ALL_SECURITY_GROUPS] },
-        { subject: REVIEWER_OWNER, groups: [...ALL_SECURITY_GROUPS] },
+        { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS] },
+        { subject: reviewerOwner, groups: [...ALL_SECURITY_GROUPS] },
       ],
     });
   } finally {
@@ -1214,15 +1272,20 @@ async function main() {
     }
   }
 
-  // 8. Wait for Gateway /health and verify /workbench/ returns 200
-  const health = await waitForGatewayHealth(model.digest);
-  const workbenchRes = await fetch(`${PUBLIC_URL}/workbench/`, { signal: AbortSignal.timeout(5000) });
-  assert.equal(workbenchRes.status, 200, `GET /workbench/ expected 200, got ${workbenchRes.status}`);
+  // 8. Wait for Gateway /health and verify /workbench/ returns 200 when launchd or seeding is active
+  let health = null;
+  let workbenchStatus = null;
+  if (!opts.skipLaunchd || !opts.skipSeed) {
+    health = await waitForGatewayHealth(publicUrl, model.digest);
+    const workbenchRes = await fetch(`${publicUrl}/workbench/`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(workbenchRes.status, 200, `GET /workbench/ expected 200, got ${workbenchRes.status}`);
+    workbenchStatus = workbenchRes.status;
+  }
 
   // 9. Idempotently import initial-ledger-seed.json via real Gateway HTTP
   let seedResult = null;
   if (!opts.skipSeed) {
-    seedResult = await seedLedgerViaGateway(opts.seedPath, tokens.operator.token, tokens['crm-sync'].token);
+    seedResult = await seedLedgerViaGateway(opts.seedPath, tokens.operator.token, tokens['crm-sync'].token, publicUrl);
   }
 
   const receipt = {
@@ -1232,6 +1295,7 @@ async function main() {
       id: ontologyId,
       version: model.document.version,
       definitionDigest: model.digest,
+      runtimeId: db.runtimeId,
       activeRelease,
       publishStatus,
     },
@@ -1242,21 +1306,21 @@ async function main() {
       nativeObjectPoliciesForDistinctOwners: true,
       conflictPolicies: { Organization: 'user_wins', Person: 'user_wins' },
       datasourceIngestGrants: ['CrmOrganizationSource', 'CrmPersonSource'],
-      reviewerOwner: REVIEWER_OWNER,
+      reviewerOwner,
       profilesProvisioned: Object.keys(tokens),
     },
     postgres: {
-      container: PG_CONTAINER,
-      volume: PG_VOLUME,
-      host: PG_HOST,
-      port: PG_PORT,
-      schema: PG_SCHEMA,
+      container: pgContainer,
+      volume: pgVolume,
+      host: pgHost,
+      port: pgPort,
+      schema: pgSchema,
       action: pgAction,
     },
     gateway: {
-      url: PUBLIC_URL,
+      url: publicUrl,
       health,
-      workbenchStatus: workbenchRes.status,
+      workbenchStatus,
     },
     paths: {
       homeDir: opts.homeDir,
@@ -1264,6 +1328,8 @@ async function main() {
       tokensFile,
       manifestPath,
       runtimeDir,
+      runtimeSyncPath: runtimeSyncDst,
+      runtimeImplementationLink: runtimeImplLink,
       logsDir,
       stateDir,
       mcpClientFiles,
