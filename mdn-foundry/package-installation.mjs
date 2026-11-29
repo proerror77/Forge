@@ -2,7 +2,14 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { commitmentMachinery, decisionMachinery, ontology } from './ontology.mjs';
+import {
+  commercialMilestoneMachinery,
+  commitmentMachinery,
+  decisionMachinery,
+  ontology,
+  opportunityMachinery,
+  scenarioMergeAction,
+} from './ontology.mjs';
 
 const [engineDirectory, outputDirectory] = process.argv.slice(2);
 if (!engineDirectory || !outputDirectory) {
@@ -10,21 +17,43 @@ if (!engineDirectory || !outputDirectory) {
 }
 
 const fromEngine = path => import(pathToFileURL(resolve(engineDirectory, path)).href);
-const [{ Ontology }, { addProcessLogs }] = await Promise.all([
+const [
+  { Ontology },
+  { addProcessLogs },
+  { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions },
+] = await Promise.all([
   fromEngine('packages/ontology/model.js'),
   fromEngine('packages/ontology/process-definition.js'),
+  fromEngine('packages/ontology/scenario-definition.js'),
 ]);
+
 const definition = structuredClone(ontology);
+
+// Attach Foundry v0.3.0 native Scenario & HITL Scenario Review + Merge contract
+definition.interfaceTypes.push(structuredClone(scenarioInterface));
+definition.objectTypes.push(structuredClone(scenarioObjectType));
+definition.actionTypes.push(...structuredClone(scenarioReviewDefinitions), structuredClone(scenarioMergeAction));
+
+// Attach all 4 Machinery ProcessLogs & state machines
 addProcessLogs(definition, [
   { type: 'Commitment', property: 'state' },
   { type: 'Decision', property: 'status' },
+  { type: 'Opportunity', property: 'stage' },
+  { type: 'CommercialMilestone', property: 'status' },
 ]);
 definition.objectTypes.find(type => type.apiName === 'CommitmentStateLog').machinery = commitmentMachinery;
 definition.objectTypes.find(type => type.apiName === 'DecisionStatusLog').machinery = decisionMachinery;
+definition.objectTypes.find(type => type.apiName === 'OpportunityStageLog').machinery = opportunityMachinery;
+definition.objectTypes.find(type => type.apiName === 'CommercialMilestoneStatusLog').machinery = commercialMilestoneMachinery;
+
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));
 const bundle = {
-  format: 'eigos-ontology-package-v1', ontology: document.id, version: document.version, digest, document,
+  format: 'eigos-ontology-package-v1',
+  ontology: document.id,
+  version: document.version,
+  digest,
+  document,
 };
 const manifest = {
   format: 'ontology-installation-v1',
