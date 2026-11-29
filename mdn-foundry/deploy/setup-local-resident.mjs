@@ -406,9 +406,9 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
     orgRefs.set(org.id, ref);
   }
 
-  // Step 1.5: People (optional in 0.2.0 seed, canonical in 0.3.0 seed)
+  // Step 1.5: Persons (seed uses top-level `persons` in 0.3.0; fallback to `people` if provided)
   const personRefs = new Map();
-  for (const person of seed.people ?? []) {
+  for (const person of seed.persons ?? seed.people ?? []) {
     const organizations = Array.isArray(person.organizationIds)
       ? person.organizationIds.map(oid => orgRefs.get(oid)).filter(Boolean)
       : undefined;
@@ -670,7 +670,7 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         id: decisionId,
         name: `[${oq.id}/${oq.severity ?? 'P1'}] ${titleSuffix}`,
         question: oq.summary,
-        decider: oq.decider ?? 'Sonic (MDN Operator)',
+        decider: oq.decider ?? 'Sonic',
         deciderPerson,
         affectedScope,
         project,

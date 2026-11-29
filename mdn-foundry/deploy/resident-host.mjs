@@ -740,63 +740,196 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       return null;
     };
 
-    const validateAndHardenSetExpression = async (expr, referencedTypes = new Set()) => {
-      if (!expr || typeof expr !== 'object') return 'Invalid object set expression';
+    const KNOWN_INTERFACES = new Set(['ProvenanceTracked', 'OwnedRecord', 'Blockable', 'Scenario', 'ProcessLog']);
+    const isInterfaceType = typeName => {
+      if (!typeName || typeof typeName !== 'string') return false;
+      if (model?.interfaces) return model.interfaces.has(typeName);
+      return KNOWN_INTERFACES.has(typeName);
+    };
+    const concreteTypesFor = typeName => {
+      if (!typeName || typeof typeName !== 'string') return [];
+      if (model && typeof model.concreteTypes === 'function') {
+        try {
+          return [...model.concreteTypes(typeName)];
+        } catch {
+          return [];
+        }
+      }
+      return isInterfaceType(typeName) ? [] : [typeName];
+    };
+    const resolveNavTargets = (sourceTypes, linkName, asInterface) => {
+      const targets = new Set();
+      if (!model) return targets;
+      const candidates = sourceTypes.size > 0
+        ? [...sourceTypes]
+        : [...(model.objects?.keys?.() ?? [])];
+      if (asInterface && model.interfaces?.has(asInterface)) {
+        const ifaceLink = model.interfaces.get(asInterface)?.links?.[linkName];
+        if (ifaceLink?.target) {
+          for (const t of concreteTypesFor(ifaceLink.target)) targets.add(t);
+        }
+      }
+      for (const srcType of candidates) {
+        if (typeof model.navigation === 'function') {
+          try {
+            const nav = model.navigation(srcType, linkName);
+            if (nav?.target) {
+              for (const t of concreteTypesFor(nav.target)) targets.add(t);
+            }
+          } catch {
+            // Link nav name does not exist on this source type
+          }
+        }
+      }
+      if (targets.size === 0 && model.links) {
+        for (const linkDef of model.links.values()) {
+          if (linkDef.from?.name === linkName && linkDef.to?.type) targets.add(linkDef.to.type);
+          if (linkDef.to?.name === linkName && linkDef.from?.type) targets.add(linkDef.from.type);
+          if (linkDef.apiName === linkName) {
+            if (linkDef.from?.type) targets.add(linkDef.from.type);
+            if (linkDef.to?.type) targets.add(linkDef.to.type);
+          }
+        }
+      }
+      return targets;
+    };
+
+    const rowProtectedTypes = new Set();
+    if (Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels)) {
+      rowProtectedTypes.add('ProjectSummary');
+    }
+    if (Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes)) {
+      rowProtectedTypes.add('Project');
+    }
+
+    const createSetStats = () => ({
+      referencedTypes: new Set(),
+      traversedTypes: new Set(),
+      interfaceNames: new Set(),
+      hasTraverse: false,
+      hasInterfaceQuery: false,
+      unresolvedTraverse: false,
+    });
+
+    const validateAndHardenSetExpression = async (expr, stats = createSetStats()) => {
+      if (!expr || typeof expr !== 'object') {
+        return { error: 'Invalid object set expression', outputTypes: new Set() };
+      }
       switch (expr.op) {
         case 'query': {
-          if (typeof expr.query?.type === 'string') referencedTypes.add(expr.query.type);
-          return validateAndHardenQuery(expr.query);
+          const err = await validateAndHardenQuery(expr.query);
+          if (err) return { error: err, outputTypes: new Set() };
+          const qType = expr.query?.type;
+          const outputTypes = new Set();
+          if (typeof qType === 'string') {
+            if (isInterfaceType(qType)) {
+              stats.hasInterfaceQuery = true;
+              stats.interfaceNames.add(qType);
+              for (const concrete of concreteTypesFor(qType)) {
+                stats.referencedTypes.add(concrete);
+                outputTypes.add(concrete);
+              }
+            } else {
+              stats.referencedTypes.add(qType);
+              outputTypes.add(qType);
+            }
+          }
+          return { error: null, outputTypes };
         }
         case 'refs': {
+          const outputTypes = new Set();
           for (const refObj of expr.objects ?? []) {
             if (!isObjectAllowed(refObj?.type)) {
-              return `Policy role '${roleName}' is denied object type '${refObj?.type ?? '<unspecified>'}'`;
+              return {
+                error: `Policy role '${roleName}' is denied object type '${refObj?.type ?? '<unspecified>'}'`,
+                outputTypes: new Set(),
+              };
             }
-            referencedTypes.add(refObj.type);
+            stats.referencedTypes.add(refObj.type);
+            outputTypes.add(refObj.type);
             const sourceDeny = await checkSourceRowAccess(refObj);
-            if (sourceDeny) return sourceDeny;
+            if (sourceDeny) return { error: sourceDeny, outputTypes: new Set() };
           }
-          return null;
+          return { error: null, outputTypes };
         }
         case 'traverse': {
-          const innerErr = await validateAndHardenSetExpression(expr.set, referencedTypes);
-          if (innerErr) return innerErr;
+          stats.hasTraverse = true;
+          const inner = await validateAndHardenSetExpression(expr.set, stats);
+          if (inner.error) return inner;
+          let currentTypes = new Set(inner.outputTypes);
           for (const step of expr.path ?? []) {
             if (!isLinkAllowed(step?.link)) {
-              return `Policy role '${roleName}' is denied link '${step?.link ?? '<unspecified>'}'`;
+              return {
+                error: `Policy role '${roleName}' is denied link '${step?.link ?? '<unspecified>'}'`,
+                outputTypes: new Set(),
+              };
             }
+            const nextTypes = resolveNavTargets(currentTypes, step.link, step.as);
+            if (nextTypes.size === 0) {
+              stats.unresolvedTraverse = true;
+            } else {
+              for (const targetType of nextTypes) {
+                if (!isObjectAllowed(targetType)) {
+                  return {
+                    error: `Policy role '${roleName}' is denied traversed object type '${targetType}' via link '${step.link}'`,
+                    outputTypes: new Set(),
+                  };
+                }
+                stats.referencedTypes.add(targetType);
+                stats.traversedTypes.add(targetType);
+              }
+            }
+            currentTypes = nextTypes;
           }
-          return null;
+          return { error: null, outputTypes: currentTypes };
         }
         case 'union':
         case 'intersection': {
+          const combined = new Set();
           for (const child of expr.sets ?? []) {
-            const err = await validateAndHardenSetExpression(child, referencedTypes);
-            if (err) return err;
+            const res = await validateAndHardenSetExpression(child, stats);
+            if (res.error) return res;
+            for (const t of res.outputTypes) combined.add(t);
           }
-          return null;
+          return { error: null, outputTypes: combined };
         }
         case 'difference': {
-          const leftErr = await validateAndHardenSetExpression(expr.left, referencedTypes);
-          if (leftErr) return leftErr;
-          return validateAndHardenSetExpression(expr.right, referencedTypes);
+          const leftRes = await validateAndHardenSetExpression(expr.left, stats);
+          if (leftRes.error) return leftRes;
+          const rightRes = await validateAndHardenSetExpression(expr.right, stats);
+          if (rightRes.error) return rightRes;
+          return { error: null, outputTypes: leftRes.outputTypes };
         }
         case 'machinery': {
           const targetType = expr.analysis?.type;
           if (targetType && !isObjectAllowed(targetType)) {
-            return `Policy role '${roleName}' is denied machinery type '${targetType}'`;
+            return {
+              error: `Policy role '${roleName}' is denied machinery type '${targetType}'`,
+              outputTypes: new Set(),
+            };
           }
-          if (targetType) referencedTypes.add(targetType);
-          return null;
+          const outputTypes = new Set();
+          if (targetType) {
+            stats.referencedTypes.add(targetType);
+            outputTypes.add(targetType);
+          }
+          return { error: null, outputTypes };
         }
         case 'saved':
-          return `Policy role '${roleName}' cannot evaluate arbitrary saved sets across policy boundaries`;
+          return {
+            error: `Policy role '${roleName}' cannot evaluate arbitrary saved sets across policy boundaries`,
+            outputTypes: new Set(),
+          };
         default:
-          return `Unsupported object set operation '${expr.op}'`;
+          return {
+            error: `Unsupported object set operation '${expr.op}'`,
+            outputTypes: new Set(),
+          };
       }
     };
 
-    const checkAggregateRedactedFields = (input, referencedTypes) => {
+    const checkAggregatePolicy = (input, stats) => {
+      // 1. Block redacted-property leaks (including via traverse / Interface queries!)
       const props = new Set();
       for (const field of input?.groupBy ?? []) {
         if (typeof field === 'string') props.add(field.split('.')[0]);
@@ -804,14 +937,50 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       for (const metric of Object.values(input?.metrics ?? {})) {
         if (typeof metric?.property === 'string') props.add(metric.property.split('.')[0]);
       }
-      const typesToCheck = referencedTypes.size > 0
-        ? [...referencedTypes]
-        : Object.keys(propertyRedactions);
+      const typesToCheck = new Set(stats.referencedTypes);
+      if (
+        stats.hasTraverse ||
+        stats.hasInterfaceQuery ||
+        stats.unresolvedTraverse ||
+        typesToCheck.size === 0
+      ) {
+        for (const t of Object.keys(propertyRedactions)) typesToCheck.add(t);
+      }
       for (const typeName of typesToCheck) {
         const redacted = new Set(propertyRedactions[typeName] ?? []);
         for (const prop of props) {
           if (redacted.has(prop)) {
             return `Policy role '${roleName}' cannot aggregate or group by redacted property '${typeName}.${prop}'`;
+          }
+        }
+      }
+
+      // 2. Block row-policy bypasses in SQL aggregate_set (traverse or Interface spanning row-protected types)
+      if (rowProtectedTypes.size > 0) {
+        if (stats.hasInterfaceQuery) {
+          for (const ifaceName of stats.interfaceNames) {
+            const concretes = concreteTypesFor(ifaceName);
+            const hitsProtected =
+              concretes.length === 0 || concretes.some(t => rowProtectedTypes.has(t));
+            if (hitsProtected) {
+              return `Policy role '${roleName}' cannot run aggregate_set over interface '${ifaceName}' spanning row-policy-protected types`;
+            }
+          }
+        }
+        if (stats.hasTraverse) {
+          if (stats.unresolvedTraverse || stats.traversedTypes.size === 0) {
+            return `Policy role '${roleName}' cannot run aggregate_set over unresolved traverse when row policies are active`;
+          }
+          for (const t of stats.traversedTypes) {
+            if (rowProtectedTypes.has(t)) {
+              return `Policy role '${roleName}' cannot run aggregate_set over traverse reaching row-policy-protected type '${t}'`;
+            }
+          }
+        }
+        if (input?.view && isInterfaceType(input.view)) {
+          const concretes = concreteTypesFor(input.view);
+          if (concretes.length === 0 || concretes.some(t => rowProtectedTypes.has(t))) {
+            return `Policy role '${roleName}' cannot run aggregate_set with interface view '${input.view}' spanning row-policy-protected types`;
           }
         }
       }
@@ -1108,16 +1277,16 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         if (req.body?.view && !isQueryTargetAllowed(req.body.view)) {
           return denyHttp(`Policy role '${roleName}' is denied view '${req.body.view}'`);
         }
-        const setErr = await validateAndHardenSetExpression(req.body?.set);
+        const { error: setErr } = await validateAndHardenSetExpression(req.body?.set);
         if (setErr) return denyHttp(setErr);
       } else if (operation === 'aggregate_set') {
         if (req.body?.view && !isQueryTargetAllowed(req.body.view)) {
           return denyHttp(`Policy role '${roleName}' is denied view '${req.body.view}'`);
         }
-        const referencedTypes = new Set();
-        const setErr = await validateAndHardenSetExpression(req.body?.set, referencedTypes);
+        const stats = createSetStats();
+        const { error: setErr } = await validateAndHardenSetExpression(req.body?.set, stats);
         if (setErr) return denyHttp(setErr);
-        const aggErr = checkAggregateRedactedFields(req.body, referencedTypes);
+        const aggErr = checkAggregatePolicy(req.body, stats);
         if (aggErr) return denyHttp(aggErr);
       } else if (operation === 'invite_scenario_reviewers') {
         if (Array.isArray(req.body?.reviewers) && req.body.reviewers.includes(principal.owner)) {
@@ -1232,16 +1401,16 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
           if (toolArgs.view && !isQueryTargetAllowed(toolArgs.view)) {
             return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied view '${toolArgs.view}'`);
           }
-          const setErr = await validateAndHardenSetExpression(toolArgs.set);
+          const { error: setErr } = await validateAndHardenSetExpression(toolArgs.set);
           if (setErr) return buildMcpDenyPayload(rpc.id, setErr);
         } else if (toolName === 'ontology_aggregate_set') {
           if (toolArgs.view && !isQueryTargetAllowed(toolArgs.view)) {
             return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied view '${toolArgs.view}'`);
           }
-          const referencedTypes = new Set();
-          const setErr = await validateAndHardenSetExpression(toolArgs.set, referencedTypes);
+          const stats = createSetStats();
+          const { error: setErr } = await validateAndHardenSetExpression(toolArgs.set, stats);
           if (setErr) return buildMcpDenyPayload(rpc.id, setErr);
-          const aggErr = checkAggregateRedactedFields(toolArgs, referencedTypes);
+          const aggErr = checkAggregatePolicy(toolArgs, stats);
           if (aggErr) return buildMcpDenyPayload(rpc.id, aggErr);
         } else if (toolName === 'ontology_invite_scenario_reviewers') {
           if (Array.isArray(toolArgs.reviewers) && toolArgs.reviewers.includes(principal.owner)) {
