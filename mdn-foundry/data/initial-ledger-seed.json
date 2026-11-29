@@ -1,14 +1,14 @@
 {
-  "schemaVersion": "mdn-company-ledger-seed-v0.2.0",
+  "schemaVersion": "mdn-company-ledger-seed-v0.3.0",
   "targetOntology": "MDNCompany",
-  "targetOntologyVersion": "0.2.0",
+  "targetOntologyVersion": "0.3.0",
   "generatedAt": "2026-11-28T11:45:00Z",
   "sanitizationPolicy": {
     "readOnlyAudit": true,
     "containsCredentialsOrSecrets": false,
     "containsRawPrivateContactsOrChatQuotes": false,
     "containsBankAccountNumbers": false,
-    "unconfirmedFieldsMarker": "待确认"
+    "unconfirmedFieldsPolicy": "null_when_unconfirmed_no_placeholder_prose"
   },
   "sourceSnapshots": {
     "operationForgeCrm": {
@@ -72,7 +72,7 @@
     },
     "operatorConfirmation20261128": {
       "date": "2026-11-28",
-      "operator": "Sonic (MDN Operator)",
+      "operator": "Sonic",
       "confirmations": [
         {
           "id": "operator-confirmation:2026-11-28:nova-phase1-closeout",
@@ -84,11 +84,13 @@
           "topic": "TOC 当前仅为 lead 商机",
           "summary": "经营操作者（Sonic）于 2026-11-28 确认 TOC 当前仅为一个 lead，将 TOC 从 projects[] 与 projectSummaries[] 移出，重分类为 opportunities[] 中的 opp-toc-lead（stage=lead），保留 /Users/proerror/Documents/toc/toc-foundry-solution 为售前技术原型/方案参考资产"
         }
-      ]
+      ],
+      "operatorPersonId": "person-sonic"
     }
   },
   "summaryCounts": {
     "organizations": 47,
+    "persons": 2,
     "crmAccountsCovered": 35,
     "crmPartnersCovered": 13,
     "crmDualIdentityMerged": 3,
@@ -110,7 +112,7 @@
     {
       "id": "org-mandonothing",
       "name": "ManDoNothing",
-      "legalName": "待确认（对外服务品牌 ManDoNothing / Operation Front；全局汇款指示收款主体另见 contracts/generated/payment-instruction-abundant-wins-limited.pdf）",
+      "legalName": null,
       "aliases": [
         "Man Do Nothing",
         "Operation Front",
@@ -133,21 +135,28 @@
       "openQuestions": [
         "对外签约法律主体与收款主体 Abundant Wins Limited 的对应关系待确认",
         "官网 MandoForge 与 Forge 内部 Operation Front 的对外品牌口径统一待确认"
-      ]
+      ],
+      "notes": "对外服务品牌 ManDoNothing / Operation Front；对外签约法律主体与全局汇款指示收款主体（contracts/generated/payment-instruction-abundant-wins-limited.pdf）对应关系待确认（见 OQ-04）。",
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null
     },
     {
       "id": "org-acc_local-310847655db74e5526c8",
       "name": "美设国际物流",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_TargetCustomer",
+      "customerStatus": "target",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": null,
+      "industry": null,
       "sourceChannel": null,
-      "identificationStatus": "待确认",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": null,
+      "identificationStatus": null,
       "lastContactDate": "2026-11-22",
       "provenance": {
         "sourceSystem": "operation_forge_crm",
@@ -165,19 +174,22 @@
       "name": "上海暖哇科技有限公司 / 暖哇科技 / NOVA",
       "legalName": "Nova Technology International Limited / 暖哇科技國際有限公司",
       "aliases": [
-        "上海暖哇科技有限公司（历史公开名称）",
-        "暖哇科技（无锡）有限公司（历史公开名称）",
         "NOVA",
-        "暖哇科技"
+        "上海暖哇科技有限公司（历史公开名称）",
+        "暖哇科技",
+        "暖哇科技（无锡）有限公司（历史公开名称）"
       ],
       "orgRole": "client",
-      "customerStatus": "CS_Signed",
+      "customerStatus": "signed",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": null,
+      "industry": null,
       "sourceChannel": null,
-      "identificationStatus": "待确认",
+      "customerType": "保险科技",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": null,
+      "identificationStatus": null,
       "lastContactDate": "2026-10-20",
       "provenance": {
         "sourceSystem": "operation_forge_crm",
@@ -193,15 +205,18 @@
     {
       "id": "org-acc_recvk8HeAWqTU1",
       "name": "上海二三四五网络科技有限公司 / STONEHILL",
-      "legalName": "上海二三四五网络科技有限公司 / STONEHILL",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "软件/互联网",
-      "companyNature": "已排除",
       "sourceChannel": "招聘/面试",
+      "customerType": "软件企业",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "已排除",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-04-23",
       "provenance": {
@@ -218,15 +233,18 @@
     {
       "id": "org-acc_recvk8HgqwmpE8",
       "name": "纳纳科技",
-      "legalName": "纳纳科技",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": null,
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": null,
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-04-24",
       "provenance": {
@@ -243,15 +261,18 @@
     {
       "id": "org-acc_recvk8HhUm0Yip",
       "name": "上海六信合投资",
-      "legalName": "上海六信合投资",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "金融/投资",
-      "companyNature": "已排除",
       "sourceChannel": "招聘/面试",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "已排除",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-04-28",
       "provenance": {
@@ -268,15 +289,18 @@
     {
       "id": "org-acc_recvk8HjwpZlXH",
       "name": "博远微加",
-      "legalName": "博远微加",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": null,
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": null,
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-05-07",
       "provenance": {
@@ -293,18 +317,21 @@
     {
       "id": "org-acc_recvk8Hl7gVcan",
       "name": "盈舟贸易",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
-        "盈舟贸易",
-        "Yingzhou Trading"
+        "Yingzhou Trading",
+        "盈舟贸易"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "电商/零售",
-      "companyNature": "商务约谈 / 电商客户 / 潜在客户",
       "sourceChannel": "日历导入",
+      "customerType": "电商",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈 / 电商客户 / 潜在客户",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-07-10",
       "provenance": {
@@ -321,15 +348,18 @@
     {
       "id": "org-acc_recvk8HmFmowY2",
       "name": "上海维蔬鲜商贸",
-      "legalName": "上海维蔬鲜商贸",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "电商/零售",
-      "companyNature": "潜在客户 / 招聘接触 / AI自动化需求",
       "sourceChannel": "日历导入",
+      "customerType": "软件企业",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "潜在客户 / 招聘接触 / AI自动化需求",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-05-20",
       "provenance": {
@@ -346,15 +376,18 @@
     {
       "id": "org-acc_recvk8Hoq6Y8Dm",
       "name": "上海东浩兰生威客引力信息科技有限公司 / WAIC CONNECT",
-      "legalName": "上海东浩兰生威客引力信息科技有限公司 / WAIC CONNECT",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "活动/会展",
-      "companyNature": "非硬线索",
       "sourceChannel": "活动/社群",
+      "customerType": "其他",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "非硬线索",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-04-27",
       "provenance": {
@@ -371,15 +404,18 @@
     {
       "id": "org-acc_recvk8JFkfUo9P",
       "name": "上海流曜光年科技有限公司",
-      "legalName": "上海流曜光年科技有限公司",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "电商/零售",
-      "companyNature": "电商客户 / 潜在客户",
       "sourceChannel": "用户补充",
+      "customerType": "其他",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "电商客户 / 潜在客户",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-05-20",
       "provenance": {
@@ -396,15 +432,18 @@
     {
       "id": "org-acc_recvk8JGrWjb5F",
       "name": "乐言科技 / LeyanTech",
-      "legalName": "乐言科技 / LeyanTech",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "AI/SaaS",
-      "companyNature": "招聘接触 / AI自动化需求 / 潜在客户",
       "sourceChannel": "邮件/招聘接触",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触 / AI自动化需求 / 潜在客户",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-05-15",
       "provenance": {
@@ -421,18 +460,21 @@
     {
       "id": "org-acc_recvk8LZVdqrzQ",
       "name": "上海怀已付信息科技",
-      "legalName": "上海怀已付信息科技",
+      "legalName": null,
       "aliases": [
-        "Pay It Forward",
-        "PIF"
+        "PIF",
+        "Pay It Forward"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "电商/零售",
-      "companyNature": "商务约谈 / 电商客户 / AI自动化需求 / 潜在客户",
       "sourceChannel": "招聘/面试",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈 / 电商客户 / AI自动化需求 / 潜在客户",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-07-14",
       "provenance": {
@@ -449,15 +491,18 @@
     {
       "id": "org-acc_recvkjBN3tP1ET",
       "name": "上海遥点信息技术",
-      "legalName": "上海遥点信息技术",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "AI/SaaS",
-      "companyNature": "招聘接触 / AI自动化需求 / 潜在客户",
       "sourceChannel": "日历导入",
+      "customerType": "AI转型客户",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触 / AI自动化需求 / 潜在客户",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-05-22",
       "provenance": {
@@ -474,15 +519,18 @@
     {
       "id": "org-acc_recvsTjDsJBH5x",
       "name": "PEAK3.COM / 众世科技（众安国际旗下）",
-      "legalName": "PEAK3.COM / 众世科技（众安国际旗下）",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "保险/医疗健康",
-      "companyNature": "招聘接触",
       "sourceChannel": "招聘/面试",
+      "customerType": "保险科技",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-09-16",
       "provenance": {
@@ -499,15 +547,18 @@
     {
       "id": "org-acc_recvsTjDsJJoqX",
       "name": "Atomic（猎头）",
-      "legalName": "Atomic（猎头）",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-20",
       "provenance": {
@@ -524,15 +575,18 @@
     {
       "id": "org-acc_recvsTjDsJKKX6",
       "name": "蜀砻科技",
-      "legalName": "蜀砻科技",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-20",
       "provenance": {
@@ -549,15 +603,18 @@
     {
       "id": "org-acc_recvsTjDsJRAXX",
       "name": "华苏科技",
-      "legalName": "华苏科技",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-19",
       "provenance": {
@@ -574,15 +631,18 @@
     {
       "id": "org-acc_recvsTjDsJTHYt",
       "name": "上海畅写科技发展",
-      "legalName": "上海畅写科技发展",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-20",
       "provenance": {
@@ -599,15 +659,18 @@
     {
       "id": "org-acc_recvsTjDsJVKzN",
       "name": "上海威廉欧奈尔信息…（BOSS 名称截断）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-08-20",
       "provenance": {
@@ -624,15 +687,18 @@
     {
       "id": "org-acc_recvsTjDsJeqil",
       "name": "上海棱镜思维教育科技",
-      "legalName": "上海棱镜思维教育科技",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-19",
       "provenance": {
@@ -649,15 +715,18 @@
     {
       "id": "org-acc_recvsTjDsJu0fh",
       "name": "安势信息",
-      "legalName": "安势信息",
+      "legalName": null,
       "aliases": [],
       "orgRole": "mixed",
-      "customerStatus": "CS_Churned",
-      "partnerType": "PT_Other",
-      "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "customerStatus": "churned",
+      "partnerType": "other",
+      "partnerStatus": "discussing",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": "归并来源: par_recvw2tSIZJUmb",
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-21",
       "provenance": {
@@ -678,22 +747,25 @@
           "occurredAt": "2026-11-27T19:22:55+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00",
           "confirmationState": "provisional",
-          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.2.0 时按单一 Organization 归并"
+          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.3.0 时按单一 Organization 归并"
         }
       ]
     },
     {
       "id": "org-acc_recvsTjDsJz7y5",
       "name": "毛毛虫电商",
-      "legalName": "毛毛虫电商",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "电商/零售",
-      "companyNature": "招聘接触",
       "sourceChannel": "招聘/面试",
+      "customerType": "电商",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-08-19",
       "provenance": {
@@ -710,15 +782,18 @@
     {
       "id": "org-acc_recvuIBaBazXEv",
       "name": "致拓（HR 陈晨接触）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-09-08",
       "provenance": {
@@ -735,16 +810,19 @@
     {
       "id": "org-acc_recvuOAiPyZfgQ",
       "name": "上海烈熊科技股份有限公司 / 上海烈熊网络技术有限公司 / 烈熊科技",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "待确认",
-      "companyNature": "招聘接触",
+      "industry": null,
       "sourceChannel": "招聘/面试",
-      "identificationStatus": "待确认",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
+      "identificationStatus": null,
       "lastContactDate": "2026-09-14",
       "provenance": {
         "sourceSystem": "operation_forge_crm",
@@ -760,19 +838,22 @@
     {
       "id": "org-acc_recvvV3tmWFScE",
       "name": "上海百型智能科技有限公司 / 百型智能",
-      "legalName": "上海百型智能科技有限公司",
+      "legalName": null,
       "aliases": [
-        "百型智能",
         "Baixyn",
+        "百型智能",
         "百行智能（Forge目录旧拼写）"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "AI/SaaS",
-      "companyNature": "招聘接触",
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-10-08",
       "provenance": {
@@ -789,19 +870,23 @@
     {
       "id": "org-acc_recvvnHKh3otnR",
       "name": "长沙烟火工厂（工商全名待确认）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
-        "长沙烟火厂",
         "烟火工厂",
-        "长沙制造业 FDE 客户"
+        "长沙制造业 FDE 客户",
+        "长沙烟火厂",
+        "长沙烟火厂 / 烟火工厂 / 长沙制造业 FDE 客户"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "其他",
-      "companyNature": "商务约谈 / 潜在客户 / AI自动化需求",
       "sourceChannel": "朋友介绍",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈 / 潜在客户 / AI自动化需求",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-09-17",
       "provenance": {
@@ -818,25 +903,29 @@
     {
       "id": "org-acc_reczz28KxSJCfgO7",
       "name": "业基科技股份有限公司 / 业基科技 / Honlitech",
-      "legalName": "业基科技股份有限公司 / 业基科技 / Honlitech",
+      "legalName": null,
       "aliases": [
-        "业基科技",
-        "业基",
-        "Honlitech",
         "Honli Technology",
         "Honli Technology Company",
-        "虹品信息科技（上海）有限公司",
-        "虹品",
+        "Honlitech",
         "上海奕品信息科技有限公司",
-        "奕品"
+        "业基",
+        "业基科技",
+        "业基科技，业基，Honlitech，Honli Technology，Honli Technology Company，虹品信息科技（上海）有限公司，虹品，上海奕品信息科技有限公司，奕品",
+        "奕品",
+        "虹品",
+        "虹品信息科技（上海）有限公司"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "软件/互联网",
-      "companyNature": "商务约谈",
       "sourceChannel": "用户补充",
+      "customerType": "软件企业",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈",
       "identificationStatus": "明确公司",
       "lastContactDate": null,
       "provenance": {
@@ -853,19 +942,23 @@
     {
       "id": "org-acc_reczz28SPLoX9vsF",
       "name": "南非车机 TPS 平台（主体待确认）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
-        "祿喜",
         "Lucy",
-        "南非车机 TPS 平台"
+        "南非车机 TPS 平台",
+        "祿喜",
+        "祿喜 / Lucy"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Contacted",
+      "customerStatus": "contacted",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "其他",
-      "companyNature": "潜在客户",
       "sourceChannel": "朋友介绍",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "潜在客户",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-11-20",
       "provenance": {
@@ -882,19 +975,23 @@
     {
       "id": "org-acc_reczz28T4o6TZjbc",
       "name": "润米传媒",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
         "上海润米文化传媒有限公司",
+        "上海润米文化传媒有限公司 / 刘润",
         "刘润"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Churned",
+      "customerStatus": "churned",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "其他",
-      "companyNature": "招聘接触",
       "sourceChannel": "招聘/面试",
-      "identificationStatus": "待确认",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
+      "identificationStatus": null,
       "lastContactDate": "2026-10-29",
       "provenance": {
         "sourceSystem": "operation_forge_crm",
@@ -910,18 +1007,22 @@
     {
       "id": "org-acc_reczz28X3s773ocb",
       "name": "王琦 Kevin（VC / Angel Investor）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
         "Kevin",
+        "Kevin / 王琦 / 微信[已脱敏]",
         "王琦"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Contacted",
+      "customerStatus": "contacted",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "金融/投资",
-      "companyNature": "商务约谈",
       "sourceChannel": "朋友介绍",
+      "customerType": "其他",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-11-05",
       "provenance": {
@@ -938,18 +1039,22 @@
     {
       "id": "org-acc_reczz28X6wQAHYJJ",
       "name": "Walter（港理工·金融 FDE）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
+        "Wallet.WALTER",
         "Walter",
-        "Wallet.WALTER"
+        "Walter / Wallet.WALTER / 微信[已脱敏]"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_Contacted",
+      "customerStatus": "contacted",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "金融/投资",
-      "companyNature": "商务约谈",
       "sourceChannel": "朋友介绍",
+      "customerType": "其他",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-11-05",
       "provenance": {
@@ -966,18 +1071,22 @@
     {
       "id": "org-acc_reczz28X70vYikOd",
       "name": "Manner（咖啡）— 主体待确认",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
         "Manner",
+        "Manner / Manner Coffee",
         "Manner Coffee"
       ],
       "orgRole": "prospect",
-      "customerStatus": "CS_TargetCustomer",
+      "customerStatus": "target",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "其他",
-      "companyNature": "商务约谈",
       "sourceChannel": "朋友介绍",
+      "customerType": "其他",
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "商务约谈",
       "identificationStatus": "公司名待确认",
       "lastContactDate": "2026-11-07",
       "provenance": {
@@ -994,15 +1103,18 @@
     {
       "id": "org-acc_reczz28YzY5G7FWE",
       "name": "律保",
-      "legalName": "律保",
+      "legalName": null,
       "aliases": [],
       "orgRole": "prospect",
-      "customerStatus": "CS_Contacted",
+      "customerStatus": "contacted",
       "partnerType": null,
       "partnerStatus": null,
       "industry": "法律科技",
-      "companyNature": "招聘接触",
       "sourceChannel": "招聘/面试",
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
+      "companyNature": "招聘接触",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-11-13",
       "provenance": {
@@ -1019,15 +1131,18 @@
     {
       "id": "org-acc_reczz28aaOaKk7pq",
       "name": "滴滴出行",
-      "legalName": "滴滴出行",
+      "legalName": null,
       "aliases": [],
       "orgRole": "mixed",
-      "customerStatus": "CS_Contacted",
-      "partnerType": "PT_Channel",
-      "partnerStatus": null,
+      "customerStatus": "contacted",
+      "partnerType": "channel",
+      "partnerStatus": "onboarding",
       "industry": "出行平台",
-      "companyNature": "平台/生态",
       "sourceChannel": "朋友介绍",
+      "customerType": null,
+      "cooperationMode": "分销／生态接入",
+      "notes": "归并来源: par_reczz28acbuvoC9e",
+      "companyNature": "平台/生态",
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-11-16",
       "provenance": {
@@ -1048,22 +1163,27 @@
           "occurredAt": "2026-11-27T19:22:55+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00",
           "confirmationState": "provisional",
-          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.2.0 时按单一 Organization 归并"
+          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.3.0 时按单一 Organization 归并"
         }
       ]
     },
     {
       "id": "org-acc_reczz28dLjVVX9ft",
       "name": "去哪儿网（Qunar）",
-      "legalName": "去哪儿网（Qunar）",
-      "aliases": [],
+      "legalName": null,
+      "aliases": [
+        "去哪儿"
+      ],
       "orgRole": "mixed",
-      "customerStatus": "CS_Target",
-      "partnerType": "PT_Channel",
-      "partnerStatus": "洽谈中",
+      "customerStatus": "target",
+      "partnerType": "channel",
+      "partnerStatus": "discussing",
       "industry": "OTA/在线旅游",
-      "companyNature": null,
       "sourceChannel": "其他",
+      "customerType": null,
+      "cooperationMode": "未定",
+      "notes": "归并来源: par_local-1c4f39d88a32799c783b",
+      "companyNature": null,
       "identificationStatus": "明确公司",
       "lastContactDate": "2026-11-24",
       "provenance": {
@@ -1084,21 +1204,24 @@
           "occurredAt": "2026-11-27T19:22:55+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00",
           "confirmationState": "provisional",
-          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.2.0 时按单一 Organization 归并"
+          "mergeNote": "CRM 中同时存在 Account 与 Partner 记录，导入 MDNCompany 0.3.0 时按单一 Organization 归并"
         }
       ]
     },
     {
       "id": "org-par_local-49552fa8092436b2c7e9",
       "name": "麦当劳中国",
-      "legalName": "麦当劳中国",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Tech",
-      "partnerStatus": "洽谈中",
+      "partnerType": "tech",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-49552fa8092436b2c7e9",
@@ -1107,19 +1230,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_local-66562fa70ddf49114280",
       "name": "美团",
-      "legalName": "美团",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Channel",
-      "partnerStatus": "洽谈中",
+      "partnerType": "channel",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-66562fa70ddf49114280",
@@ -1128,19 +1255,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_local-8b7a6a81261bb337e56a",
       "name": "TableCheck",
-      "legalName": "TableCheck",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Tech",
-      "partnerStatus": "洽谈中",
+      "partnerType": "tech",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-8b7a6a81261bb337e56a",
@@ -1149,19 +1280,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_local-d300f32aa3d13ab323e6",
       "name": "Shopify",
-      "legalName": "Shopify",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Tech",
-      "partnerStatus": "对接中",
+      "partnerType": "tech",
+      "partnerStatus": "onboarding",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-d300f32aa3d13ab323e6",
@@ -1170,19 +1305,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_local-d6740ac3e6db2b4e650b",
       "name": "OpenAI",
-      "legalName": "OpenAI",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Channel",
-      "partnerStatus": "合作中",
+      "partnerType": "channel",
+      "partnerStatus": "active",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-d6740ac3e6db2b4e650b",
@@ -1191,19 +1330,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_local-e32fc03302954e7b0132",
       "name": "Uber",
-      "legalName": "Uber",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Channel",
-      "partnerStatus": "暂停",
+      "partnerType": "channel",
+      "partnerStatus": "paused",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
       "cooperationMode": "未定",
-      "industry": "待确认",
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_local-e32fc03302954e7b0132",
@@ -1212,19 +1355,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_recvwcFyHBDtLO",
       "name": "上海合毅盈教育科技有限公司",
-      "legalName": "上海合毅盈教育科技有限公司",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Delivery",
-      "partnerStatus": "待确认",
-      "cooperationMode": "待确认",
-      "industry": "待确认",
+      "partnerType": "delivery",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_recvwcFyHBDtLO",
@@ -1233,21 +1380,25 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_reczz28X3acMnhF5",
       "name": "爱雅斯",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
         "科灵氪（飞书团队名，主体关系待确认）"
       ],
       "orgRole": "vendor",
       "customerStatus": null,
-      "partnerType": "PT_Supplier",
-      "partnerStatus": "待确认",
-      "cooperationMode": "待确认",
-      "industry": "待确认",
+      "partnerType": "supplier",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_reczz28X3acMnhF5",
@@ -1256,19 +1407,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_reczz28X54m0JXWP",
       "name": "支付宝（蚂蚁集团）开放平台",
-      "legalName": "支付宝（蚂蚁集团）开放平台",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Tech",
-      "partnerStatus": "待确认",
-      "cooperationMode": "待确认",
-      "industry": "待确认",
+      "partnerType": "tech",
+      "partnerStatus": "discussing",
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_reczz28X54m0JXWP",
@@ -1277,19 +1432,23 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-par_reczz28XB4HRdRP7",
       "name": "RollingGo",
-      "legalName": "RollingGo",
+      "legalName": null,
       "aliases": [],
       "orgRole": "partner",
       "customerStatus": null,
-      "partnerType": "PT_Tech",
-      "partnerStatus": "待确认",
-      "cooperationMode": "待确认",
-      "industry": "待确认",
+      "partnerType": "tech",
+      "partnerStatus": null,
+      "industry": null,
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null,
+      "notes": null,
       "provenance": {
         "sourceSystem": "operation_forge_crm",
         "sourceId": "par_reczz28XB4HRdRP7",
@@ -1298,12 +1457,13 @@
         "occurredAt": "2026-11-27T19:22:55+08:00",
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
-      }
+      },
+      "additionalProvenance": []
     },
     {
       "id": "org-toc-lead",
       "name": "TOC（潜在客户主体待确认）",
-      "legalName": "待确认",
+      "legalName": null,
       "aliases": [
         "Project TOC",
         "TOC"
@@ -1312,7 +1472,7 @@
       "customerStatus": null,
       "partnerType": null,
       "partnerStatus": null,
-      "industry": "高尔夫与会议活动运营（待确认）",
+      "industry": null,
       "notes": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为 lead 商机，潜在委托与签约主体待确认；尚未签约立项，不作为已签约客户。",
       "provenance": {
         "sourceSystem": "mdn_operator_confirmation",
@@ -1322,7 +1482,48 @@
         "recordedAt": "2026-11-28T19:45:00+08:00",
         "confirmationState": "unconfirmed"
       },
-      "additionalProvenance": []
+      "additionalProvenance": [],
+      "sourceChannel": null,
+      "customerType": null,
+      "cooperationMode": null
+    }
+  ],
+  "persons": [
+    {
+      "id": "person-sonic",
+      "name": "Sonic",
+      "organizationIds": [
+        "org-mandonothing"
+      ],
+      "roleTitle": "MDN Operator / 经营操作者",
+      "contactValidity": "reachable",
+      "channelRef": "internal:mdn-company-operator",
+      "provenance": {
+        "sourceSystem": "mdn_company_manual",
+        "sourceId": "internal:person:sonic",
+        "sourceVersion": "2026-11-28-v0.3.0",
+        "occurredAt": "2026-11-28T00:00:00+08:00",
+        "recordedAt": "2026-11-28T18:30:00+08:00",
+        "confirmationState": "confirmed"
+      }
+    },
+    {
+      "id": "person-nova-client-engineer",
+      "name": "NOVA 客户工程师（演练回传侧）",
+      "organizationIds": [
+        "org-acc_recvk7RE13eb36"
+      ],
+      "roleTitle": "客户工程师（FWA 演练回传侧）",
+      "contactValidity": "pending",
+      "channelRef": "forge:nova:feishu-group-evidence:pos=460,468",
+      "provenance": {
+        "sourceSystem": "forge_repo",
+        "sourceId": "Forge/clients/nova/deliverables/evidence-index.md#E-03..E-07",
+        "sourceVersion": "commit:d33bcf7e4b693b77f412c34bea84b4b78c337492",
+        "occurredAt": "2026-06-26T00:00:00+08:00",
+        "recordedAt": "2026-11-29T00:00:00+08:00",
+        "confirmationState": "provisional"
+      }
     }
   ],
   "opportunities": [
@@ -1333,15 +1534,10 @@
       "organizationId": "org-acc_local-310847655db74e5526c8",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "美设国际物流",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
-      "pricingStatus": null,
-      "winRate": null,
+      "pricingStatus": "unpriced",
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "货代报价/比价自动化：我方先出「询价→试算→自动报价→自动调度」最小 Demo 范围说明并演示；同时向 Franziska 索取内部痛点清单、11-26 与 CMO 的沟通结果，并明确接口开放或指定业务规则校验人（她尚未点头）",
@@ -1360,8 +1556,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "货代报价/比价自动化：我方先出「询价→试算→自动报价→自动调度」最小 Demo 范围说明并演示；同时向 Franziska 索取内部痛点清单、11-26 与 CMO 的沟通结果，并明确接口开放或指定业务规则校验人（她尚未点头）"
+      "sourcePricingStatus": null,
+      "nextAction": "货代报价/比价自动化：我方先出「询价→试算→自动报价→自动调度」最小 Demo 范围说明并演示；同时向 Franziska 索取内部痛点清单、11-26 与 CMO 的沟通结果，并明确接口开放或指定业务规则校验人（她尚未点头）",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvk7RPbPi1R4",
@@ -1370,15 +1568,10 @@
       "organizationId": "org-acc_recvk7RE13eb36",
       "stage": "won",
       "crmStage": "SS_Won",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海暖哇科技有限公司 / 暖哇科技 / NOVA",
-      "executor": "ManDoNothing",
-      "amountUsd": 45000.0,
+      "opportunityType": null,
       "currency": "USD",
-      "pricingStatus": "contracted",
-      "winRate": 0.6,
+      "pricingStatus": null,
+      "winRate": 60,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无（项目已闭环收档）。",
@@ -1397,8 +1590,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "confirmed"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无（项目已闭环收档）。"
+      "sourcePricingStatus": null,
+      "nextAction": "无（项目已闭环收档）。",
+      "ownerPersonId": "person-sonic",
+      "amount": 45000
     },
     {
       "id": "opp-opp_recvk8HftpDBnC",
@@ -1407,15 +1602,10 @@
       "organizationId": "org-acc_recvk8HeAWqTU1",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海二三四五网络科技有限公司 / STONEHILL",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -1434,8 +1624,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8Hh9IQBOr",
@@ -1444,15 +1636,10 @@
       "organizationId": "org-acc_recvk8HgqwmpE8",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "纳纳科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "后续如有沟通，确认其 AI 应用优化范围和是否适合 Operation Forge。",
@@ -1471,8 +1658,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "后续如有沟通，确认其 AI 应用优化范围和是否适合 Operation Forge。"
+      "sourcePricingStatus": null,
+      "nextAction": "后续如有沟通，确认其 AI 应用优化范围和是否适合 Operation Forge。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8HiGGP9lc",
@@ -1481,15 +1670,10 @@
       "organizationId": "org-acc_recvk8HhUm0Yip",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海六信合投资",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -1508,8 +1692,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8Hkg9HyCa",
@@ -1518,15 +1704,10 @@
       "organizationId": "org-acc_recvk8HjwpZlXH",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "博远微加",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "如有后续联系，确认是否可从招聘关系转为顾问服务讨论。",
@@ -1545,8 +1726,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "如有后续联系，确认是否可从招聘关系转为顾问服务讨论。"
+      "sourcePricingStatus": null,
+      "nextAction": "如有后续联系，确认是否可从招聘关系转为顾问服务讨论。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8HlVMbkWC",
@@ -1555,15 +1738,10 @@
       "organizationId": "org-acc_recvk8Hl7gVcan",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "盈舟贸易",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.3,
+      "winRate": 30,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "Rose/Sonic 做 go/no-go：若继续，只走高价年框且 SOW 边界清楚；若客户仍按工具/陪跑价比较，则暂停或放弃，不再按低价承诺执行。",
@@ -1586,8 +1764,10 @@
       "hygieneFlags": [
         "Forge DOCUMENT-INVENTORY.md 与 clients/yingzhou-trading/README.md 仍标报价阶段，滞后于 CRM 2026-08-04 Lost 关闭事实"
       ],
-      "sourcePricingStatus": "待确认",
-      "nextAction": "Rose/Sonic 做 go/no-go：若继续，只走高价年框且 SOW 边界清楚；若客户仍按工具/陪跑价比较，则暂停或放弃，不再按低价承诺执行。"
+      "sourcePricingStatus": null,
+      "nextAction": "Rose/Sonic 做 go/no-go：若继续，只走高价年框且 SOW 边界清楚；若客户仍按工具/陪跑价比较，则暂停或放弃，不再按低价承诺执行。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8HnxLNaiW",
@@ -1596,15 +1776,10 @@
       "organizationId": "org-acc_recvk8HmFmowY2",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海维蔬鲜商贸",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.15,
+      "winRate": 15,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "本周未联系；下周轻量触达维蔬鲜/卢勇荣，确认是否仍有 AI Agent 后端或 agent 系统建设需求。",
@@ -1623,8 +1798,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "本周未联系；下周轻量触达维蔬鲜/卢勇荣，确认是否仍有 AI Agent 后端或 agent 系统建设需求。"
+      "sourcePricingStatus": null,
+      "nextAction": "本周未联系；下周轻量触达维蔬鲜/卢勇荣，确认是否仍有 AI Agent 后端或 agent 系统建设需求。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8Hp7kdh4W",
@@ -1633,15 +1810,10 @@
       "organizationId": "org-acc_recvk8Hoq6Y8Dm",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海东浩兰生威客引力信息科技有限公司 / WAIC CONNECT",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需主动销售推进；仅保留来源记录。",
@@ -1660,8 +1832,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需主动销售推进；仅保留来源记录。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需主动销售推进；仅保留来源记录。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8JFH4uR1x",
@@ -1670,15 +1844,10 @@
       "organizationId": "org-acc_recvk8JFkfUo9P",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海流曜光年科技有限公司",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "补齐联系人、业务模式、具体系统需求和是否需要 AI/电商自动化。",
@@ -1697,8 +1866,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "补齐联系人、业务模式、具体系统需求和是否需要 AI/电商自动化。"
+      "sourcePricingStatus": null,
+      "nextAction": "补齐联系人、业务模式、具体系统需求和是否需要 AI/电商自动化。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8JHbomXUL",
@@ -1707,15 +1878,10 @@
       "organizationId": "org-acc_recvk8JGrWjb5F",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "乐言科技 / LeyanTech",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "判断乐言科技是否只是招聘接触，或是否存在 AI 客服/企业 AI 系统咨询机会。",
@@ -1734,8 +1900,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "判断乐言科技是否只是招聘接触，或是否存在 AI 客服/企业 AI 系统咨询机会。"
+      "sourcePricingStatus": null,
+      "nextAction": "判断乐言科技是否只是招聘接触，或是否存在 AI 客服/企业 AI 系统咨询机会。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvk8M13aVibl",
@@ -1744,15 +1912,10 @@
       "organizationId": "org-acc_recvk8LZVdqrzQ",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海怀已付信息科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.0,
+      "winRate": 0,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -1775,8 +1938,10 @@
       "hygieneFlags": [
         "Forge clients/pay-it-forward 缺 README.md 及与上海怀已付信息科技的实体映射说明"
       ],
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvkjBO5CgOe8",
@@ -1785,15 +1950,10 @@
       "organizationId": "org-acc_recvkjBN3tP1ET",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海遥点信息技术",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.15,
+      "winRate": 15,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "复盘今天 10 点线上面试内容：确认其业财 AI / Agent 智能体需求是否只是招聘岗位，还是可以转化为 AI-native 研发流程、Agent 系统设计或内部工作流导入咨询机会。",
@@ -1812,8 +1972,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "复盘今天 10 点线上面试内容：确认其业财 AI / Agent 智能体需求是否只是招聘岗位，还是可以转化为 AI-native 研发流程、Agent 系统设计或内部工作流导入咨询机会。"
+      "sourcePricingStatus": null,
+      "nextAction": "复盘今天 10 点线上面试内容：确认其业财 AI / Agent 智能体需求是否只是招聘岗位，还是可以转化为 AI-native 研发流程、Agent 系统设计或内部工作流导入咨询机会。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvqVfI2W0MwD",
@@ -1822,15 +1984,10 @@
       "organizationId": "org-acc_recvk7RE13eb36",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海暖哇科技有限公司 / 暖哇科技 / NOVA",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.0,
+      "winRate": 0,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -1849,8 +2006,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvsTjP202io2",
@@ -1859,12 +2018,7 @@
       "organizationId": "org-acc_recvsTjDsJKKX6",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "蜀砻科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -1886,8 +2040,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP205oLm",
@@ -1896,12 +2052,7 @@
       "organizationId": "org-acc_recvsTjDsJVKzN",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海威廉欧奈尔信息…（BOSS 名称截断）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -1923,8 +2074,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20Ar8E",
@@ -1933,12 +2086,7 @@
       "organizationId": "org-acc_recvsTjDsJeqil",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海棱镜思维教育科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -1960,8 +2108,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20BgMJ",
@@ -1970,12 +2120,7 @@
       "organizationId": "org-acc_recvsTjDsJu0fh",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "安势信息",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -1997,8 +2142,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20gHqr",
@@ -2007,12 +2154,7 @@
       "organizationId": "org-acc_recvsTjDsJRAXX",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "华苏科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2034,8 +2176,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20iODw",
@@ -2044,12 +2188,7 @@
       "organizationId": "org-acc_recvsTjDsJTHYt",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海畅写科技发展",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2071,8 +2210,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20pzC1",
@@ -2081,12 +2222,7 @@
       "organizationId": "org-acc_recvsTjDsJJoqX",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "Atomic（猎头）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2108,8 +2244,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20qpC7",
@@ -2118,12 +2256,7 @@
       "organizationId": "org-acc_recvsTjDsJBH5x",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "PEAK3.COM / 众世科技（众安国际旗下）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2145,8 +2278,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvsTjP20yHjN",
@@ -2155,12 +2290,7 @@
       "organizationId": "org-acc_recvsTjDsJz7y5",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "毛毛虫电商",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2182,8 +2312,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvuIBdZchgFm",
@@ -2192,12 +2324,7 @@
       "organizationId": "org-acc_recvuIBaBazXEv",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "致拓（HR 陈晨接触）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2219,8 +2346,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": null
+      "sourcePricingStatus": null,
+      "nextAction": null,
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_recvv4w226h7RP",
@@ -2229,15 +2358,10 @@
       "organizationId": "org-acc_recvuOAiPyZfgQ",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "上海烈熊科技股份有限公司 / 上海烈熊网络技术有限公司 / 烈熊科技",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -2256,8 +2380,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_recvvnHNRnHXPm",
@@ -2266,15 +2392,10 @@
       "organizationId": "org-acc_recvvnHKh3otnR",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "长沙烟火工厂（工商全名待确认）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -2293,8 +2414,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_reczz28SPLyp1uT7",
@@ -2303,15 +2426,10 @@
       "organizationId": "org-acc_reczz28SPLoX9vsF",
       "stage": "qualified",
       "crmStage": "SS_Qualified",
-      "opportunityType": "OT_Sales",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "南非车机 TPS 平台（主体待确认）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 800000.0,
+      "opportunityType": "sales",
       "currency": "USD",
       "pricingStatus": "quoted",
-      "winRate": 40.0,
+      "winRate": 40,
       "winRateBasis": "阶段基准",
       "riskLevel": "中",
       "nextActionSummary": "跟进 Lucy 12 月圣诞节前访华窗口：确认到访日期、试车车辆与 App 验证范围；同场推进小费/支付反向合作议题（报价暂不发，按分包口径）",
@@ -2338,7 +2456,9 @@
         "CRM hasEvidenceAnchor 残留测试标记（mail:proposal-test、wechat:L2-approval-test），正式导入前须剔除"
       ],
       "sourcePricingStatus": "PS_Priced",
-      "nextAction": "跟进 Lucy 12 月圣诞节前访华窗口：确认到访日期、试车车辆与 App 验证范围；同场推进小费/支付反向合作议题（报价暂不发，按分包口径）"
+      "nextAction": "跟进 Lucy 12 月圣诞节前访华窗口：确认到访日期、试车车辆与 App 验证范围；同场推进小费/支付反向合作议题（报价暂不发，按分包口径）",
+      "ownerPersonId": "person-sonic",
+      "amount": 800000
     },
     {
       "id": "opp-opp_reczz28T4olCEjHP",
@@ -2347,15 +2467,10 @@
       "organizationId": "org-acc_reczz28T4o6TZjbc",
       "stage": "lost",
       "crmStage": "SS_Lost",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "润米传媒",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": null,
       "currency": "USD",
       "pricingStatus": null,
-      "winRate": 0.1,
+      "winRate": 10,
       "winRateBasis": null,
       "riskLevel": null,
       "nextActionSummary": "无需继续推进。",
@@ -2374,8 +2489,10 @@
         "recordedAt": "2026-11-28T18:30:00+08:00",
         "confirmationState": "provisional"
       },
-      "sourcePricingStatus": "待确认",
-      "nextAction": "无需继续推进。"
+      "sourcePricingStatus": null,
+      "nextAction": "无需继续推进。",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_reczz28X3sCd9cj6",
@@ -2384,12 +2501,7 @@
       "organizationId": "org-acc_reczz28X3s773ocb",
       "stage": "lead",
       "crmStage": "SS_Contacted",
-      "opportunityType": "OT_Financing",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "王琦 Kevin（VC / Angel Investor）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": 0.0,
+      "opportunityType": "financing",
       "currency": "USD",
       "pricingStatus": null,
       "winRate": null,
@@ -2412,7 +2524,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_NA",
-      "nextAction": "先做海外开放服务（Kevin 11-24 建议）：国内携程/美团 To C API 已收紧，分销接入暂缓；等我方自建推出后再定海外垂直并出 1 页接入要点发 Kevin、请其引荐"
+      "nextAction": "先做海外开放服务（Kevin 11-24 建议）：国内携程/美团 To C API 已收紧，分销接入暂缓；等我方自建推出后再定海外垂直并出 1 页接入要点发 Kevin、请其引荐",
+      "ownerPersonId": "person-sonic",
+      "amount": 0
     },
     {
       "id": "opp-opp_reczz28X6wdrpMSj",
@@ -2421,15 +2535,10 @@
       "organizationId": "org-acc_reczz28X6wQAHYJJ",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "OT_Sales",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "Walter（港理工·金融 FDE）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": "sales",
       "currency": null,
       "pricingStatus": "unpriced",
-      "winRate": 10.0,
+      "winRate": 10,
       "winRateBasis": "阶段基准",
       "riskLevel": "高",
       "nextActionSummary": "长周期观察（11-26 计划窗口到期仍零回应）：不主动催，等 Walter 主动发其 AI+Ontology 多资产配置优化项目资料；12-10 前后复盘一次",
@@ -2449,7 +2558,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_Unpriced",
-      "nextAction": "长周期观察（11-26 计划窗口到期仍零回应）：不主动催，等 Walter 主动发其 AI+Ontology 多资产配置优化项目资料；12-10 前后复盘一次"
+      "nextAction": "长周期观察（11-26 计划窗口到期仍零回应）：不主动催，等 Walter 主动发其 AI+Ontology 多资产配置优化项目资料；12-10 前后复盘一次",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_reczz28X70z0ZhHE",
@@ -2458,12 +2569,7 @@
       "organizationId": "org-acc_reczz28X70vYikOd",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "OT_Channel",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "Manner（咖啡）— 主体待确认",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": "channel",
       "currency": null,
       "pricingStatus": null,
       "winRate": null,
@@ -2486,7 +2592,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_NA",
-      "nextAction": "下下周再追（12-08 起）：向戒。要 Manner 侧对接人与 API 决策人；期间不催。11-24 与戒。微信仅聊 AI/工具，无 Manner 新信息"
+      "nextAction": "下下周再追（12-08 起）：向戒。要 Manner 侧对接人与 API 决策人；期间不催。11-24 与戒。微信仅聊 AI/工具，无 Manner 新信息",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_reczz28YzYCNq06g",
@@ -2495,12 +2603,7 @@
       "organizationId": "org-acc_reczz28YzY5G7FWE",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "律保",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": "unpriced",
       "winRate": null,
@@ -2523,7 +2626,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_Unpriced",
-      "nextAction": "降温：11月26日已主动发消息跟进，截至记录时未回复，暂停主动推进；等客户主动再启"
+      "nextAction": "降温：11月26日已主动发消息跟进，截至记录时未回复，暂停主动推进；等客户主动再启",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_reczz28aaOj8cRDu",
@@ -2532,12 +2637,7 @@
       "organizationId": "org-acc_reczz28aaOaKk7pq",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "滴滴出行",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": "unpriced",
       "winRate": null,
@@ -2560,7 +2660,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_Unpriced",
-      "nextAction": "转观察（11-26 到期零回应）：刘经纬 Wayne 自 11-19 会后未回；To C API 停对外、企业版准入与 A2A 文档口径均未书面确认，不再催；12-10 前后复盘，仍无回应即按 Lost 收口"
+      "nextAction": "转观察（11-26 到期零回应）：刘经纬 Wayne 自 11-19 会后未回；To C API 停对外、企业版准入与 A2A 文档口径均未书面确认，不再催；12-10 前后复盘，仍无回应即按 Lost 收口",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-opp_reczz28dLjdWGGJT",
@@ -2569,18 +2671,13 @@
       "organizationId": "org-acc_reczz28dLjVVX9ft",
       "stage": "lead",
       "crmStage": "SS_Lead",
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "去哪儿网（Qunar）",
-      "executor": "ManDoNothing（仅签约后生效；当前未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": "unpriced",
       "winRate": null,
       "winRateBasis": "手工填报",
       "riskLevel": "中",
-      "nextActionSummary": "等 [已脱敏邮箱] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）",
+      "nextActionSummary": "等 [邮箱已脱敏] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）",
       "nextActionDue": "2026-12-01T10:00:00+08:00",
       "nextActionStatus": "等待客户",
       "closedReason": null,
@@ -2597,7 +2694,9 @@
         "confirmationState": "provisional"
       },
       "sourcePricingStatus": "PS_Unpriced",
-      "nextAction": "等 [已脱敏邮箱] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）"
+      "nextAction": "等 [邮箱已脱敏] 回复：企业资质、申请入口、接口文档、测试环境与联调流程、结算/保证金要求，以及 AI 代办预订是否可接受；同时找机票/酒店供应链对口人（flight 两个邮件组只收内网认证发件人）",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     },
     {
       "id": "opp-toc-lead",
@@ -2606,12 +2705,7 @@
       "organizationId": "org-toc-lead",
       "stage": "lead",
       "crmStage": null,
-      "opportunityType": "待确认",
-      "primaryOwner": "Sonic",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "待确认（TOC 潜在委托方主体待确认）",
-      "executor": "ManDoNothing（仅签约后生效；当前为 lead 未签约）",
-      "amountUsd": null,
+      "opportunityType": null,
       "currency": null,
       "pricingStatus": "unpriced",
       "winRate": null,
@@ -2648,7 +2742,9 @@
         "confirmationState": "confirmed"
       },
       "sourcePricingStatus": "PS_Unpriced",
-      "nextAction": "2026-11-28 经营操作者确认当前仅为 lead：待明确潜在客户签约主体、试点范围、报价及商业模式；本地 /Users/proerror/Documents/toc/toc-foundry-solution 仅作售前技术原型与方案参考资产保留，未正式立项前不作为已签约客户交付项目"
+      "nextAction": "2026-11-28 经营操作者确认当前仅为 lead：待明确潜在客户签约主体、试点范围、报价及商业模式；本地 /Users/proerror/Documents/toc/toc-foundry-solution 仅作售前技术原型与方案参考资产保留，未正式立项前不作为已签约客户交付项目",
+      "ownerPersonId": "person-sonic",
+      "amount": null
     }
   ],
   "projects": [
@@ -2658,11 +2754,7 @@
       "kind": "client_delivery",
       "classification": "confirmed_client_delivery",
       "objective": "按已签 90 天 Services Agreement Exhibit A 交付五类 SOW 咨询/培训/工作流/受控 Pilot/治理建议材料，不含生产级 Agent OS、源代码移交或生产运维",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "Nova Technology International Limited / 暖哇科技國際有限公司",
       "commissionerOrgId": "org-acc_recvk7RE13eb36",
-      "executor": "ManDoNothing（服务方签约法律主体与收款主体 Abundant Wins Limited 对应关系待确认）",
-      "primaryOwner": "Sonic",
       "commercialStage": "closed",
       "deliveryStage": "delivered",
       "deploymentStage": "not_applicable",
@@ -2709,7 +2801,10 @@
         "deploymentStage": "本阶段不承接生产部署；repo 规则文件仅确认模板交付，客户正式 repo 落地与 Multica 持续运行未核实",
         "acceptanceStage": "两项承诺均已达 fulfilled：1) FWA 基准仓库依 Exhibit A A.3(2)&A.7 经客户回传 fork 独立印证；2) 8 月最终结案包于 2026-11-28 经经营操作者（Sonic）明确确认 NOVA 一期已结案并补录独立验收记录（operator-confirmation:2026-11-28:nova-phase1-closeout）。诚实说明：历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息。",
         "billingStage": "CRM 记录 2026-09-25 用户确认尾款全额收到；本地已编目发票 002/003/004 共 $40,000，首笔 $5,000 发票及银行回单本地未归档待确认"
-      }
+      },
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic",
+      "executorOrgId": "org-mandonothing"
     },
     {
       "id": "proj-eigos",
@@ -2717,11 +2812,7 @@
       "kind": "owned_product",
       "classification": "owned_product",
       "objective": "基于 MDN Man Do Nothing Foundry（v0.3.0）构建个人与生活服务 Ontology 应用，覆盖出行、餐饮、活动、酒店、商品、本地配送与 PA 日历排程",
-      "businessOwner": "ManDoNothing（具体商业运营法律主体待确认）",
-      "commissioner": "ManDoNothing（内部自有产品立项）",
       "commissionerOrgId": "org-mandonothing",
-      "executor": "ManDoNothing / EIGOS 研发团队",
-      "primaryOwner": "Sonic",
       "commercialStage": "uncontracted",
       "deliveryStage": "in_progress",
       "deploymentStage": "pilot",
@@ -2758,7 +2849,10 @@
         "deploymentStage": "Beta onboarding 进行中，生产环境用户验收回执待确认",
         "acceptanceStage": "工程 synthetic 回归与真实生产履约严格分离，生产验收待确认",
         "billingStage": "暂无对外商业结算记录，收费模式待确认"
-      }
+      },
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic",
+      "executorOrgId": "org-mandonothing"
     }
   ],
   "cancelledDeliveryCandidates": [
@@ -2798,8 +2892,6 @@
       "id": "nova-p1-fwa-benchmark-repo",
       "projectId": "proj-nova-phase1",
       "name": "提供 FWA 手动演练基准仓库",
-      "recipient": "Nova Technology International Limited / 暖哇科技國際有限公司",
-      "primaryOwner": "Sonic",
       "dueCondition": "按已签协议 Exhibit A A.3(2) 与 A.7 在一期培训阶段合理提供训练材料及基准仓库",
       "state": "fulfilled",
       "criterion": "合理提供 FWA 手动演练基准仓库并使客户团队可获取用于演练（Exhibit A A.3(2) & A.7）",
@@ -2823,7 +2915,6 @@
       },
       "acceptanceReview": {
         "result": "accepted",
-        "reviewer": "客户工程师（演练回传侧独立证据，非一期整体书面签收）",
         "authorityBasis": "Exhibit A A.3(2) & A.7 合同完成条件（合理提供训练材料）；客户于 2026-06-25 回传同名 fork 分支并于 06-26 说明因缺少原仓库写权限而 fork，独立印证当时可获取该基准仓库",
         "decisionEvidence": {
           "kind": "acceptance_decision",
@@ -2832,16 +2923,17 @@
           "occurredAt": "2026-06-26T00:00:00+08:00",
           "recordedAt": "2026-11-28T18:30:00+08:00"
         },
-        "scopeCaveat": "仅判定“提供 FWA 基准仓库”这一单项材料；客户代码评审、回源 PR、合并、Actions staging-proof 失败项及一期整体签收均独立保持未完成/未确认"
+        "scopeCaveat": "仅判定“提供 FWA 基准仓库”这一单项材料；客户代码评审、回源 PR、合并、Actions staging-proof 失败项及一期整体签收均独立保持未完成/未确认",
+        "reviewerPersonId": "person-nova-client-engineer"
       },
-      "replayValidationRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md"
+      "replayValidationRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
+      "ownerPersonId": "person-sonic",
+      "recipientOrgId": "org-acc_recvk7RE13eb36"
     },
     {
       "id": "nova-p1-final-closeout-pack",
       "projectId": "proj-nova-phase1",
       "name": "整理并提供 NOVA 一期最终结案包",
-      "recipient": "Nova Technology International Limited / 暖哇科技國際有限公司",
-      "primaryOwner": "Sonic",
       "dueCondition": "2026-08-12 范围确认后整理既有一期材料并合理提供最终结案包",
       "state": "fulfilled",
       "criterion": "整合既有一期五类 SOW 交付材料形成最终结案包并按合同合理提供条件完成一期结案确认",
@@ -2872,7 +2964,6 @@
       },
       "acceptanceReview": {
         "result": "accepted",
-        "reviewer": "Sonic (MDN Operator)",
         "authorityBasis": "2026-11-28 经营操作者确认 NOVA 一期已结案；合同 Exhibit A 采用合理提供条件",
         "decisionEvidence": {
           "kind": "acceptance_decision",
@@ -2885,10 +2976,13 @@
           "confirmationState": "confirmed",
           "notes": "2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案；历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息"
         },
-        "scopeCaveat": "历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录；客户私有 repo 规则落地（E-08）、Multica 持续运行（E-09）与风险整改（E-10）仍独立保持未核实状态"
+        "scopeCaveat": "历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据 2026-11-28 经营操作者确认记录；客户私有 repo 规则落地（E-08）、Multica 持续运行（E-09）与风险整改（E-10）仍独立保持未核实状态",
+        "reviewerPersonId": "person-sonic"
       },
       "evidenceGap": "历史飞书发件会话原消息归档仍未自动查回客户侧书面回执；2026-11-28 已依据经营操作者（Sonic）确认记录 NOVA 一期结案并登记独立验收结论，保留历史回执归档备查备注",
-      "replayValidationRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md"
+      "replayValidationRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md",
+      "ownerPersonId": "person-sonic",
+      "recipientOrgId": "org-acc_recvk7RE13eb36"
     }
   ],
   "assets": [
@@ -2899,12 +2993,8 @@
       "canonicalIdentity": "https://www.mandonothing.com/",
       "localPath": "/Users/proerror/Documents/mandonothingpage",
       "version": "0.1.0-da654d2",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "ManDoNothing（公司内部）",
-      "executor": "ManDoNothing",
-      "primaryOwner": "Sonic",
       "verificationStatus": "本地 check/build 通过；邮件 Worker 2026-09-12 实时入箱验证通过；CRM Worker 2026-09-26 幂等入库验证通过；OpenAI Ads 2026-10-12 仅模拟验证；当前分支 da654d2 线上部署状态待确认",
-      "dataIsolationBoundary": "公开网站不含客户机密；访客询盘经私有 Workers 与独立应用权限进入 info@mandonothing.com 与飞书 CRM，归因事件不含联系明细",
+      "dataIsolationBoundary": "公开网站不含客户机密；访客询盘经私有 Workers 与独立应用权限进入 公司公开询盘邮箱 与飞书 CRM，归因事件不含联系明细",
       "ipReusePolicy": "源码、文案、tokens 与视觉资产归 ManDoNothing；行业配图与 Ontology 图示仅为示意，不作客户案例背书",
       "provenance": {
         "sourceSystem": "mdn_company_manual",
@@ -2920,12 +3010,12 @@
       ],
       "assetKind": "website",
       "versionDetail": "0.1.0 (git:da654d2; origin/main:7ad58d0)",
-      "owner": "ManDoNothing",
-      "maintainer": "Sonic",
       "reuseScope": "company_internal",
       "status": "active",
       "canonicalRef": "https://www.mandonothing.com/",
-      "description": "ManDoNothing 中英双语企业官网（原 Forge Landing page 实际网站身份），含 Cloudflare Pages、私有邮件/CRM Workers 与 SEO/GEO 巡检。"
+      "description": "ManDoNothing 中英双语企业官网（原 Forge Landing page 实际网站身份），含 Cloudflare Pages、私有邮件/CRM Workers 与 SEO/GEO 巡检。",
+      "ownerOrgId": "org-mandonothing",
+      "maintainerPersonId": "person-sonic"
     },
     {
       "id": "asset-mdn-foundry",
@@ -2934,10 +3024,6 @@
       "canonicalIdentity": "@mdn-foundry/engine",
       "localPath": "/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry",
       "version": "0.3.0",
-      "businessOwner": "proerror77 / ManDoNothing（书面公司许可待确认）",
-      "commissioner": "内部核心平台研发",
-      "executor": "ManDoNothing",
-      "primaryOwner": "Sonic",
       "consumers": [
         {
           "projectId": "proj-eigos",
@@ -2969,12 +3055,12 @@
       ],
       "assetKind": "engine",
       "versionDetail": "0.3.0 (git:5b8a42c, tag:v0.3.0)",
-      "owner": "proerror77 / ManDoNothing（书面公司许可待确认）",
-      "maintainer": "Sonic",
       "reuseScope": "company_internal",
       "status": "active",
       "canonicalRef": "github:proerror77/MDN-Man-Do-Nothing-Foundry@v0.3.0",
-      "description": "可安装 Ontology Engine、TypeScript SDK、Browser Workbench 与 Rust Kernel/Function Host 核心平台底座（专有授权）。"
+      "description": "可安装 Ontology Engine、TypeScript SDK、Browser Workbench 与 Rust Kernel/Function Host 核心平台底座（专有授权）。",
+      "ownerOrgId": "org-mandonothing",
+      "maintainerPersonId": "person-sonic"
     },
     {
       "id": "asset-operation-forge-crm",
@@ -2983,10 +3069,6 @@
       "canonicalIdentity": "packs/operation-forge@1.0.0",
       "localPath": "/Users/proerror/Documents/operation-forge-ontology",
       "version": "1.0.0",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "ManDoNothing（公司经营）",
-      "executor": "ManDoNothing",
-      "primaryOwner": "Sonic",
       "storageBackend": "feishu-base:XVInbfyvlaQpVRsp1A4cKI3vnXb",
       "dataIsolationBoundary": "公司内部高敏经营库；向 MDNCompany 同步时须执行字段级脱敏，严禁导出私人微信 ID、手机号、邮箱、OpenID 与聊天原文",
       "ipReusePolicy": "通用 Python/OWL/SHACL 引擎（of_*.py）与 pack 契约归 ManDoNothing 可复用；CRM 实例数据严禁对外共享",
@@ -3000,16 +3082,16 @@
       },
       "openQuestions": [
         "仓库当前未纳入 Git 管理，版本追踪仅依赖快照文件",
-        "与 MDNCompany 0.2.0 的单写权威与切换点按 CRM-INTEGRATION-ADR.md 最终定案"
+        "与 MDNCompany 0.3.0 的单写权威与切换点按 CRM-INTEGRATION-ADR.md 最终定案"
       ],
       "assetKind": "ontology_pack",
       "versionDetail": "1.0.0 (state.ttl mtime 2026-11-27T19:22:55+08:00)",
-      "owner": "ManDoNothing",
-      "maintainer": "Sonic",
       "reuseScope": "company_internal",
       "status": "active",
       "canonicalRef": "feishu-base:XVInbfyvlaQpVRsp1A4cKI3vnXb#packs/operation-forge@1.0.0",
-      "description": "Operation Forge Python/OWL/SHACL/MCP 通用 CRM 引擎及 packs/operation-forge 行业本体包。"
+      "description": "Operation Forge Python/OWL/SHACL/MCP 通用 CRM 引擎及 packs/operation-forge 行业本体包。",
+      "ownerOrgId": "org-mandonothing",
+      "maintainerPersonId": "person-sonic"
     },
     {
       "id": "asset-forge-operating-system",
@@ -3018,10 +3100,6 @@
       "canonicalIdentity": "Forge/OPERATING-SYSTEM.md",
       "localPath": "/Users/proerror/Documents/Forge",
       "version": "2026.11.28-a770ab2",
-      "businessOwner": "ManDoNothing",
-      "commissioner": "ManDoNothing（顾问交付体系）",
-      "executor": "ManDoNothing",
-      "primaryOwner": "Sonic",
       "dataIsolationBoundary": "模板与客户工作区目录隔离；全局汇款指示含银行资料仅作独立文件引用，不进入本体文本",
       "ipReusePolicy": "方法论、脚手架、D/E/A/P/H 交付模板及中/新法律模板包归 ManDoNothing 跨客户复用",
       "provenance": {
@@ -3037,12 +3115,12 @@
       ],
       "assetKind": "methodology",
       "versionDetail": "main:d833a66 / ontology-base:a770ab2",
-      "owner": "ManDoNothing",
-      "maintainer": "Sonic",
       "reuseScope": "client_reusable",
       "status": "active",
       "canonicalRef": "Forge/OPERATING-SYSTEM.md",
-      "description": "Forge 客户业务文件系统、脚手架、D/E/A/P/H 交付闭环模板与中国法/新加坡法合同模板包。"
+      "description": "Forge 客户业务文件系统、脚手架、D/E/A/P/H 交付闭环模板与中国法/新加坡法合同模板包。",
+      "ownerOrgId": "org-mandonothing",
+      "maintainerPersonId": "person-sonic"
     },
     {
       "id": "asset-toc-foundry-solution",
@@ -3051,10 +3129,6 @@
       "canonicalIdentity": "@toc/foundry-solution@1.0.0",
       "localPath": "/Users/proerror/Documents/toc/toc-foundry-solution",
       "version": "1.0.0",
-      "businessOwner": "ManDoNothing（售前技术原型资产；如 TOC 后续立项签约再约定商业归属）",
-      "commissioner": "ManDoNothing（公司内部售前技术原型，关联商机 opp-toc-lead，非已签约客户交付项目）",
-      "executor": "ManDoNothing / TOC 售前研发团队",
-      "primaryOwner": "Sonic",
       "linkedOpportunityId": "opp-toc-lead",
       "dataIsolationBoundary": "仅含高尔夫/会议双域售前本体原型与实现绑定，不含现场个人实时数据；未立项签约前不建正式项目或 ProjectSummary",
       "ipReusePolicy": "当前作为售前技术原型/方案参考资产由 ManDoNothing 内部维护；如后续 TOC 推进立项签约再书面明确 IP 归属与对外许可条款",
@@ -3071,12 +3145,12 @@
       ],
       "assetKind": "ontology_pack",
       "versionDetail": "1.0.0 (definitionDigest:fdf68bebe5a9)",
-      "owner": "ManDoNothing（售前原型维护方）",
-      "maintainer": "Sonic",
       "reuseScope": "company_internal",
       "status": "beta",
       "canonicalRef": "/Users/proerror/Documents/toc/toc-foundry-solution/manifest.json#fdf68bebe5a9",
-      "description": "TOC 售前技术原型与高尔夫/会议双域 Foundry 方案参考包（11 ObjectType / 4 Interface / Machinery / HITL Scenario），对应商机 opp-toc-lead，不作为已签约客户交付项目。"
+      "description": "TOC 售前技术原型与高尔夫/会议双域 Foundry 方案参考包（11 ObjectType / 4 Interface / Machinery / HITL Scenario），对应商机 opp-toc-lead，不作为已签约客户交付项目。",
+      "ownerOrgId": "org-mandonothing",
+      "maintainerPersonId": "person-sonic"
     }
   ],
   "projectSummaries": [
@@ -3087,14 +3161,21 @@
       "sourceOntology": "Eigos",
       "sourceObjectId": "eigos:release:v0.2.0",
       "summaryVersion": "2026-11-28-audit-v1",
-      "summaryKind": "release_and_readiness",
+      "summaryKind": "release",
       "summaryText": "EIGOS v0.2.0 已锁定 MDN Foundry v0.3.0 (5b8a42ce)，覆盖出行/餐饮/活动/酒店/商品/本地配送与 PA 日历排程；工程 synthetic 回归与生产真实履约严格分离，商业化主体与生产验收待确认。",
       "occurredAt": "2026-11-28T00:00:00+08:00",
       "recordedAt": "2026-11-28T18:30:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/eigo8/vendor/mdn-foundry/manifest.json",
-      "dedupeKey": "eigos-primary::Eigos::eigos:release:v0.2.0::2026-11-28-audit-v1"
+      "evidence": {
+        "sourceRef": "/Users/proerror/Documents/eigo8/vendor/mdn-foundry/manifest.json",
+        "sourceVersion": "git:cb6b7d78",
+        "occurredAt": "2026-11-28T00:00:00+08:00",
+        "sourceSystem": "eigos_foundry",
+        "sourceId": "eigos:release:v0.2.0",
+        "confirmationState": "confirmed",
+        "notes": "EIGOS v0.2.0 锁定 MDN Foundry v0.3.0 (5b8a42ce) 的发布清单证据"
+      }
     },
     {
       "id": "ps-nova-p1-2026-11-28",
@@ -3103,14 +3184,21 @@
       "sourceOntology": "MDNCompany",
       "sourceObjectId": "del_recvlIDdQQPRak",
       "summaryVersion": "2026-11-28-audit-v2",
-      "summaryKind": "delivery_and_acceptance_audit",
+      "summaryKind": "status_snapshot",
       "summaryText": "NOVA Phase 1 SOW #001A ($45,000) 两项承诺均已达 fulfilled：1) FWA 基准仓库依 Exhibit A A.3(2)&A.7 经客户回传 fork 独立印证；2) 8 月结案包经 2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案并补录独立验收记录（历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次结案状态系依据操作者确认记录）；CRM 记尾款已收，二期商机已 Lost。",
       "occurredAt": "2026-11-28T19:40:00+08:00",
       "recordedAt": "2026-11-28T19:45:00+08:00",
       "disclosureLevel": "company_internal",
       "status": "active",
-      "evidenceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md#operator-confirmation:2026-11-28:nova-phase1-closeout",
-      "dedupeKey": "forge-validation-replay::MDNCompany::del_recvlIDdQQPRak::2026-11-28-audit-v2"
+      "evidence": {
+        "sourceRef": "/Users/proerror/Documents/forge-validation/2026-11-28-mdn-foundry-nova/REPORT.md#operator-confirmation:2026-11-28:nova-phase1-closeout",
+        "sourceVersion": "2026-11-28-audit-v2",
+        "occurredAt": "2026-11-28T19:40:00+08:00",
+        "sourceSystem": "mdn_operator_confirmation",
+        "sourceId": "operator-confirmation:2026-11-28:nova-phase1-closeout",
+        "confirmationState": "confirmed",
+        "notes": "2026-11-28 经营操作者确认 NOVA 一期结案并核对隔离回放报告的摘要来源证据"
+      }
     }
   ],
   "deferredProjectSummaries": [
@@ -3128,9 +3216,9 @@
       "kind": "early_research",
       "path": "Forge/research/2026-04-29-yc-ai-native-company-os.md",
       "date": "2026-04-29",
-      "businessOwner": "ManDoNothing",
-      "primaryOwner": "Sonic",
-      "note": "内部方法论输入笔记，未做外部原文核验，非正式项目"
+      "note": "内部方法论输入笔记，未做外部原文核验，非正式项目",
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic"
     },
     {
       "id": "res-palantir-ontology",
@@ -3138,9 +3226,9 @@
       "kind": "early_research",
       "path": "Forge/research/ontology/README.md",
       "date": "2026-08-12",
-      "businessOwner": "ManDoNothing",
-      "primaryOwner": "Sonic",
-      "note": "官方资料与案例索引，明确标注暂不做 Forge 产品映射或服务方案设计"
+      "note": "官方资料与案例索引，明确标注暂不做 Forge 产品映射或服务方案设计",
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic"
     },
     {
       "id": "res-fde-oss-comparison",
@@ -3148,9 +3236,9 @@
       "kind": "early_research",
       "path": "Forge/research/2026-09-09-fde-open-source-comparison.md",
       "date": "2026-09-09",
-      "businessOwner": "ManDoNothing",
-      "primaryOwner": "Sonic",
-      "note": "静态源码研究报告，未投入生产运行；部分交付记录思路已吸收进 Forge 模板"
+      "note": "静态源码研究报告，未投入生产运行；部分交付记录思路已吸收进 Forge 模板",
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic"
     },
     {
       "id": "disc-baixyn-deck",
@@ -3158,9 +3246,9 @@
       "kind": "early_discussion_private_draft",
       "path": "Forge/for百行智能/README.md",
       "linkedOrganizationId": "org-acc_recvvV3tmWFScE",
-      "businessOwner": "ManDoNothing",
-      "primaryOwner": "Sonic",
-      "note": "私有演示稿未添加外部读者、未发送；CRM 归类为招聘接触非销售漏斗且已 Churned"
+      "note": "私有演示稿未添加外部读者、未发送；CRM 归类为招聘接触非销售漏斗且已 Churned",
+      "businessOwnerOrgId": "org-mandonothing",
+      "primaryOwnerPersonId": "person-sonic"
     }
   ],
   "openQuestions": [
@@ -3177,8 +3265,9 @@
       "summary": "TOC 商业归属与阶段确认（原暂归正式项目，需确认是否为自有产品、客户交付或售前商机）。",
       "recommendedResolution": "已由经营操作者确认当前为 lead；后续如推进正式立项再补齐签约主体、合同范围、报价与验收标准。",
       "resolvedAt": "2026-11-28T19:40:00+08:00",
-      "resolvedBy": "Sonic (MDN Operator)",
-      "resolution": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为一个 lead 商机，已从 projects[] 与 projectSummaries[] 移出并重分类为 opp-toc-lead（stage=lead），本地 /Users/proerror/Documents/toc/toc-foundry-solution 保留为售前技术原型/方案参考资产；后续如推进立项再补签约主体与范围。"
+      "resolvedBy": "Sonic",
+      "resolution": "2026-11-28 经营操作者（Sonic）确认 TOC 当前仅为一个 lead 商机，已从 projects[] 与 projectSummaries[] 移出并重分类为 opp-toc-lead（stage=lead），本地 /Users/proerror/Documents/toc/toc-foundry-solution 保留为售前技术原型/方案参考资产；后续如推进立项再补签约主体与范围。",
+      "resolvedByPersonId": "person-sonic"
     },
     {
       "id": "OQ-02",
@@ -3192,8 +3281,9 @@
       "summary": "NOVA 一期 8 月最终结案包（SHA-256 b54c8c5b...）结案确认与历史发件回执核对。",
       "recommendedResolution": "已由经营操作者于 2026-11-28 确认 NOVA 一期结案闭环；保留历史飞书发件会话原消息归档未自动查回客户侧书面回执的备查备注。",
       "resolvedAt": "2026-11-28T19:40:00+08:00",
-      "resolvedBy": "Sonic (MDN Operator)",
-      "resolution": "2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案，已补录独立验收记录（operator-confirmation:2026-11-28:nova-phase1-closeout）并将 nova-p1-final-closeout-pack 更新为 fulfilled、proj-nova-phase1.acceptanceStage 更新为 accepted。备查备注：历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次闭环系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息。"
+      "resolvedBy": "Sonic",
+      "resolution": "2026-11-28 经营操作者（Sonic）明确确认 NOVA 一期已结案，已补录独立验收记录（operator-confirmation:2026-11-28:nova-phase1-closeout）并将 nova-p1-final-closeout-pack 更新为 fulfilled、proj-nova-phase1.acceptanceStage 更新为 accepted。备查备注：历史飞书发件会话原消息归档仍未自动查回客户侧书面回执，本次闭环系依据 2026-11-28 经营操作者确认记录，绝不编造客户书面原消息。",
+      "resolvedByPersonId": "person-sonic"
     },
     {
       "id": "OQ-03",
@@ -3206,7 +3296,8 @@
         "asset-toc-foundry-solution"
       ],
       "summary": "MDN Foundry v0.3.0 为 proerror77 专有授权，未经事先书面同意禁止商业运营与客户交付。",
-      "recommendedResolution": "起草并归档仓库所有者向 ManDoNothing 法律主体的书面商业使用与客户交付授权协议。"
+      "recommendedResolution": "起草并归档仓库所有者向 ManDoNothing 法律主体的书面商业使用与客户交付授权协议。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-04",
@@ -3218,7 +3309,8 @@
         "org-mandonothing"
       ],
       "summary": "NOVA 首笔 USD 5,000 发票与全额收款水单本地未编目归档；服务方签约法律主体与收款主体 Abundant Wins Limited 的对应关系未写入索引。",
-      "recommendedResolution": "补录首笔发票与脱敏收款凭证索引（不含银行账号明文），在合同包索引中写明签约与收款主体关系。"
+      "recommendedResolution": "补录首笔发票与脱敏收款凭证索引（不含银行账号明文），在合同包索引中写明签约与收款主体关系。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-05",
@@ -3231,7 +3323,8 @@
         "asset-forge-operating-system"
       ],
       "summary": "Forge 文档（DOCUMENT-INVENTORY.md、盈舟 README）滞后于 CRM 关闭事实，且漏列 lucy 与 pay-it-forward 工作区。",
-      "recommendedResolution": "同步更新 Forge 索引文件，明确标注盈舟贸易与 PIF 已于 CRM 关闭 Lost，并补建 PIF README 映射上海怀已付信息科技。"
+      "recommendedResolution": "同步更新 Forge 索引文件，明确标注盈舟贸易与 PIF 已于 CRM 关闭 Lost，并补建 PIF README 映射上海怀已付信息科技。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-06",
@@ -3245,7 +3338,8 @@
         "opp-opp_reczz28SPLyp1uT7"
       ],
       "summary": "CRM 存在 3 组 Account/Partner 双身份重复记录（滴滴/去哪儿/安势）、local-* 前缀混用以及 Lucy 商机残留测试锚点（mail:proposal-test、wechat:L2-approval-test）。",
-      "recommendedResolution": "按 CRM-MAPPING-SPEC.md 执行归并规则并在正式导入前剔除测试锚点。"
+      "recommendedResolution": "按 CRM-MAPPING-SPEC.md 执行归并规则并在正式导入前剔除测试锚点。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-07",
@@ -3257,7 +3351,8 @@
         "ps-eigos-2026-11-28"
       ],
       "summary": "EIGOS 商业化运营主体、定价模式、生产用户验收及自动发布 ProjectSummary 的授权身份待确认。",
-      "recommendedResolution": "在 EIGOS 生产上线前补齐运营主体与摘要发布契约配置。"
+      "recommendedResolution": "在 EIGOS 生产上线前补齐运营主体与摘要发布契约配置。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-08",
@@ -3269,7 +3364,8 @@
         "org-par_local-d6740ac3e6db2b4e650b"
       ],
       "summary": "官网分支 da654d2 线上部署状态、MandoForge 与 Operation Front 品牌口径统一，以及 OpenAI Select Partner 授权证明归档均待确认。",
-      "recommendedResolution": "核对 Cloudflare Pages 当前线上版本并统一对外品牌与合作伙伴证明归档。"
+      "recommendedResolution": "核对 Cloudflare Pages 当前线上版本并统一对外品牌与合作伙伴证明归档。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-09",
@@ -3282,7 +3378,8 @@
         "opp-toc-lead"
       ],
       "summary": "operation-forge-ontology 目录未纳入 Git 版本控制；TOC 售前原型仓 11 个已合入 worktree 清理与 Foundry v0.3.0 升级排期待确认。",
-      "recommendedResolution": "为 CRM 仓库建立快照哈希校验或版本控制；核实 TOC 原型仓清理脚本执行与 Passkey 分支合入。"
+      "recommendedResolution": "为 CRM 仓库建立快照哈希校验或版本控制；核实 TOC 原型仓清理脚本执行与 Passkey 分支合入。",
+      "deciderPersonId": "person-sonic"
     },
     {
       "id": "OQ-10",
@@ -3298,7 +3395,8 @@
         "org-toc-lead"
       ],
       "summary": "6 个活跃商机（含 TOC lead）的目标方工商法定全称或签约主体均未确认。",
-      "recommendedResolution": "进入正式合同/SOW 阶段前完成主体尽调并回填 Organization.legalName。"
+      "recommendedResolution": "进入正式合同/SOW 阶段前完成主体尽调并回填 Organization.legalName。",
+      "deciderPersonId": "person-sonic"
     }
   ]
 }

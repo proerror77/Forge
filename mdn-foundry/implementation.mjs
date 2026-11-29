@@ -1,5 +1,54 @@
 import { createHash } from 'node:crypto';
 
+// ---------------------------------------------------------------------------
+// Shared State Machine Transition Tables (Single Source of Truth for Machinery & Guards)
+// ---------------------------------------------------------------------------
+
+export const OPPORTUNITY_ACTIVE_STAGES = Object.freeze([
+  'research',
+  'lead',
+  'qualified',
+  'proposal',
+  'negotiation',
+]);
+
+export const OPPORTUNITY_TERMINAL_STAGES = new Set(['won', 'lost']);
+
+export const OPPORTUNITY_LEGAL_TRANSITIONS = new Map([
+  ...OPPORTUNITY_ACTIVE_STAGES.map((stage, index) => {
+    const allowed = new Set([
+      ...OPPORTUNITY_ACTIVE_STAGES.slice(index + 1),
+      'won',
+      'lost',
+      ...(index > 0 ? [OPPORTUNITY_ACTIVE_STAGES[index - 1]] : []),
+    ]);
+    return [stage, allowed];
+  }),
+  ['won', new Set()],
+  ['lost', new Set()],
+]);
+
+export const MILESTONE_TERMINAL_STATUSES = new Set(['paid', 'waived']);
+
+export const MILESTONE_LEGAL_TRANSITIONS = new Map([
+  ['scheduled', new Set(['trigger_met', 'disputed', 'waived'])],
+  ['trigger_met', new Set(['invoiced', 'disputed', 'waived'])],
+  ['invoiced', new Set(['paid', 'disputed', 'waived'])],
+  ['disputed', new Set(['trigger_met', 'invoiced', 'waived'])],
+  ['paid', new Set()],
+  ['waived', new Set()],
+]);
+
+const CRM_RESERVED_ID_PREFIXES = Object.freeze(['org-acc_', 'org-par_', 'person-con_']);
+
+function hasReservedCrmPrefix(id) {
+  return CRM_RESERVED_ID_PREFIXES.some(prefix => id.startsWith(prefix));
+}
+
+// ---------------------------------------------------------------------------
+// Shared Graph & Utility Helpers
+// ---------------------------------------------------------------------------
+
 const ref = (type, id) => ({ type, id });
 const link = (graph, type, from, to) => graph.link({ type, from, to });
 const nowIso = () => new Date().toISOString();
@@ -8,34 +57,153 @@ function compact(fields) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
 }
 
-function withRecordedAt(fields) {
-  return compact({ ...fields, recordedAt: fields.recordedAt ?? nowIso() });
+function withCreateTimestamps(fields) {
+  const ts = nowIso();
+  return compact({
+    ...fields,
+    recordedAt: fields.recordedAt ?? ts,
+    updatedAt: fields.updatedAt ?? ts,
+  });
 }
 
-function summaryDedupeKey({ sourceInstallation, sourceOntology, sourceObjectId, summaryVersion }) {
+function withUpdatedAt(fields) {
+  return compact({ ...fields, updatedAt: nowIso() });
+}
+
+function dedupeStrings(values = []) {
+  return [...new Set(values.filter(v => typeof v === 'string' && v.length > 0))].sort();
+}
+
+function dedupeRefs(refs = []) {
+  const seen = new Set();
+  const out = [];
+  for (const r of refs) {
+    if (!r) continue;
+    const key = `${r.type}:${r.id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+function summaryKey({ sourceInstallation, sourceOntology, sourceObjectId, summaryVersion }) {
   return `${sourceInstallation}::${sourceOntology}::${sourceObjectId}::${summaryVersion}`;
 }
 
-function deterministicSummaryId(dedupeKey) {
-  return 'ps-' + createHash('sha256').update(dedupeKey).digest('hex').slice(0, 24);
+function deterministicSummaryId(keyStr) {
+  return 'ps-' + createHash('sha256').update(keyStr).digest('hex').slice(0, 24);
+}
+
+async function readIfExists(objects, targetRef) {
+  try {
+    return await objects.read(targetRef);
+  } catch (error) {
+    if (error?.name === 'NotFound' || error?.status === 404 || /unavailable/i.test(String(error?.message))) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function replaceSingleLink(graph, linkType, navName, fromRef, nextTargetRef) {
+  if (!nextTargetRef) return;
+  await graph.read(nextTargetRef);
+  const existing = await graph.follow(fromRef, navName);
+  for (const prev of existing) {
+    if (prev.ref.type === nextTargetRef.type && prev.ref.id === nextTargetRef.id) return;
+    await graph.unlink({ type: linkType, from: fromRef, to: prev.ref });
+  }
+  await link(graph, linkType, fromRef, nextTargetRef);
+}
+
+async function ensureManyLinks(graph, linkType, navName, fromRef, targetRefs) {
+  const deduped = dedupeRefs(targetRefs);
+  if (!deduped.length) return;
+  const existing = await graph.follow(fromRef, navName);
+  const existingKeys = new Set(existing.map(item => `${item.ref.type}:${item.ref.id}`));
+  for (const target of deduped) {
+    await graph.read(target);
+    if (!existingKeys.has(`${target.type}:${target.id}`)) {
+      await link(graph, linkType, fromRef, target);
+    }
+  }
+}
+
+async function replaceManyLinks(graph, linkType, navName, fromRef, targetRefs) {
+  const desired = dedupeRefs(targetRefs);
+  const desiredKeys = new Set(desired.map(item => `${item.type}:${item.id}`));
+  for (const target of desired) {
+    await graph.read(target);
+  }
+  const existing = await graph.follow(fromRef, navName);
+  const existingKeys = new Set(existing.map(item => `${item.ref.type}:${item.ref.id}`));
+  for (const prev of existing) {
+    const key = `${prev.ref.type}:${prev.ref.id}`;
+    if (!desiredKeys.has(key)) {
+      await graph.unlink({ type: linkType, from: fromRef, to: prev.ref });
+    }
+  }
+  for (const target of desired) {
+    const key = `${target.type}:${target.id}`;
+    if (!existingKeys.has(key)) {
+      await link(graph, linkType, fromRef, target);
+    }
+  }
 }
 
 async function addEvidence(graph, id, name, kind, source) {
   const evidence = ref('Evidence', id);
-  await graph.create(evidence, compact({ id, name, kind, ...source, recordedAt: nowIso() }));
+  const ts = nowIso();
+  await graph.create(evidence, compact({
+    id,
+    name,
+    kind,
+    ...source,
+    recordedAt: ts,
+    updatedAt: ts,
+  }));
   return evidence;
 }
 
+async function batchFollow(objects, items, linkName) {
+  const result = new Map();
+  if (!items.length) return result;
+  const unique = dedupeRefs(items.map(item => item.ref ?? item));
+  if (typeof objects.linkedTargets === 'function') {
+    const map = await objects.linkedTargets(unique, linkName);
+    if (map) {
+      const values = [...map.values()];
+      for (let i = 0; i < unique.length; i += 1) {
+        result.set(unique[i].id, values[i] ?? []);
+      }
+      return result;
+    }
+  }
+  const followed = await Promise.all(unique.map(r => objects.follow(r, linkName)));
+  for (let i = 0; i < unique.length; i += 1) {
+    result.set(unique[i].id, followed[i] ?? []);
+  }
+  return result;
+}
+
 // ---------------------------------------------------------------------------
-// 0.1.0 preserved core delivery actions & guards
+// Core Delivery Actions & Guards
 // ---------------------------------------------------------------------------
 
 function registerProject(input, context) {
-  const { clientOrganization, originOpportunity, ...fields } = input;
+  const {
+    clientOrganization,
+    originOpportunity,
+    businessOwnerOrg,
+    primaryOwnerPerson,
+    commissionerOrg,
+    executorOrg,
+    ...fields
+  } = input;
   const project = ref('Project', fields.id);
-  const properties = withRecordedAt({
-    commissioner: fields.businessOwner,
-    executor: 'ManDoNothing',
+  const properties = withCreateTimestamps({
     dataScope: 'company_internal',
     ipReusePolicy: 'undetermined',
     commercialStage: 'uncontracted',
@@ -46,24 +214,86 @@ function registerProject(input, context) {
     ...fields,
   });
   return context.edit(project, async graph => {
+    await graph.read(businessOwnerOrg);
+    await graph.read(primaryOwnerPerson);
     if (clientOrganization) await graph.read(clientOrganization);
     if (originOpportunity) await graph.read(originOpportunity);
+    if (commissionerOrg) await graph.read(commissionerOrg);
+    if (executorOrg) await graph.read(executorOrg);
     await graph.create(project, properties);
+    await link(graph, 'ProjectBusinessOwnerOrg', project, businessOwnerOrg);
+    await link(graph, 'ProjectPrimaryOwnerPerson', project, primaryOwnerPerson);
     if (clientOrganization) await link(graph, 'ProjectOrganization', project, clientOrganization);
     if (originOpportunity) await link(graph, 'ProjectOpportunity', project, originOpportunity);
+    if (commissionerOrg) await link(graph, 'ProjectCommissionerOrg', project, commissionerOrg);
+    if (executorOrg) await link(graph, 'ProjectExecutorOrg', project, executorOrg);
   });
 }
 
-function recordCommitment({ project, criterion, scopeEvidence, ...fields }, context) {
+function updateProjectDimensions({
+  project,
+  expectedRevision,
+  clientOrganization,
+  originOpportunity,
+  businessOwnerOrg,
+  primaryOwnerPerson,
+  commissionerOrg,
+  executorOrg,
+  ...updates
+}, context) {
+  const patch = compact(updates);
+  return context.edit(project, async graph => {
+    await graph.edit(project, expectedRevision, withUpdatedAt(patch));
+    await replaceSingleLink(graph, 'ProjectOrganization', 'clientOrganization', project, clientOrganization);
+    await replaceSingleLink(graph, 'ProjectOpportunity', 'originOpportunity', project, originOpportunity);
+    await replaceSingleLink(graph, 'ProjectBusinessOwnerOrg', 'businessOwnerOrg', project, businessOwnerOrg);
+    await replaceSingleLink(graph, 'ProjectPrimaryOwnerPerson', 'primaryOwnerPerson', project, primaryOwnerPerson);
+    await replaceSingleLink(graph, 'ProjectCommissionerOrg', 'commissionerOrg', project, commissionerOrg);
+    await replaceSingleLink(graph, 'ProjectExecutorOrg', 'executorOrg', project, executorOrg);
+  });
+}
+
+function recordCommitment({ project, criterion, scopeEvidence, ownerPerson, recipientOrg, ...fields }, context) {
   const commitment = ref('Commitment', fields.id);
   const standard = ref('AcceptanceCriterion', fields.id);
   return context.edit(commitment, async graph => {
-    await graph.create(commitment, withRecordedAt({ ...fields, state: 'open' }));
+    await graph.read(ownerPerson);
+    await graph.read(recipientOrg);
+    await graph.create(commitment, withCreateTimestamps({ ...fields, state: 'open' }));
     await graph.create(standard, { id: standard.id, name: '约定验收标准', requirement: criterion });
     const source = await addEvidence(graph, 'scope:' + fields.id, '范围确认来源', 'confirmed_scope', scopeEvidence);
     await link(graph, 'CommitmentProject', commitment, project);
     await link(graph, 'CriterionCommitment', standard, commitment);
     await link(graph, 'CommitmentScopeEvidence', commitment, source);
+    await link(graph, 'CommitmentOwnerPerson', commitment, ownerPerson);
+    await link(graph, 'CommitmentRecipientOrg', commitment, recipientOrg);
+  });
+}
+
+async function canAddAcceptanceCriterion({ commitment }, { objects }) {
+  const { properties } = await objects.read(commitment);
+  return properties.state !== 'fulfilled';
+}
+
+function addAcceptanceCriterion({ commitment, id, name, requirement }, context) {
+  const criterion = ref('AcceptanceCriterion', id);
+  return context.edit(criterion, async graph => {
+    await graph.create(criterion, { id, name, requirement });
+    await link(graph, 'CriterionCommitment', criterion, commitment);
+  });
+}
+
+async function canUpdateCommitmentMetadata({ commitment }, { objects }) {
+  const { properties } = await objects.read(commitment);
+  return properties.state !== 'fulfilled';
+}
+
+function updateCommitmentMetadata({ commitment, expectedRevision, ownerPerson, recipientOrg, ...updates }, context) {
+  const patch = compact(updates);
+  return context.edit(commitment, async graph => {
+    await graph.edit(commitment, expectedRevision, withUpdatedAt(patch));
+    await replaceSingleLink(graph, 'CommitmentOwnerPerson', 'ownerPerson', commitment, ownerPerson);
+    await replaceSingleLink(graph, 'CommitmentRecipientOrg', 'recipientOrg', commitment, recipientOrg);
   });
 }
 
@@ -77,17 +307,26 @@ async function canSubmitDeliverable({ commitment }, { objects }) {
 function submitDeliverable({ commitment, expectedRevision, version, name, artifactRef, verification }, context) {
   const delivery = ref('DeliverableVersion', deliveryId(commitment, version));
   return context.edit(delivery, async graph => {
-    await graph.edit(commitment, expectedRevision, { state: 'in_review', currentDeliveryId: delivery.id });
+    await graph.edit(commitment, expectedRevision, withUpdatedAt({ state: 'in_review' }));
     await graph.create(delivery, { id: delivery.id, name, artifactRef, version, submittedAgainstRevision: expectedRevision });
     const source = await addEvidence(graph, 'verification:' + delivery.id, '版本内部验证', 'internal_verification', verification);
     await link(graph, 'DeliveryCommitment', delivery, commitment);
     await link(graph, 'DeliveryVerification', delivery, source);
+    await replaceSingleLink(graph, 'CommitmentCurrentDelivery', 'currentDelivery', commitment, delivery);
   });
 }
 
-async function canRecordAcceptance({ commitment, delivery, decisionEvidence }, { objects }) {
+async function canRecordAcceptance({ commitment, delivery, decisionEvidence, criterion }, { objects }) {
   const { properties } = await objects.read(commitment);
-  if (properties.state !== 'in_review' || properties.currentDeliveryId !== delivery.id) return false;
+  if (properties.state !== 'in_review') return false;
+  const [currentDelivery] = await objects.follow(commitment, 'currentDelivery');
+  if (!currentDelivery || currentDelivery.ref.id !== delivery.id) return false;
+  if (criterion) {
+    const criterionObj = await readIfExists(objects, criterion);
+    if (!criterionObj) return false;
+    const [linkedCommitment] = await objects.follow(criterion, 'commitment');
+    if (!linkedCommitment || linkedCommitment.ref.id !== commitment.id) return false;
+  }
   const [verification] = await objects.follow(delivery, 'verification');
   return Boolean(verification && (
     decisionEvidence.sourceRef !== verification.properties.sourceRef ||
@@ -95,51 +334,226 @@ async function canRecordAcceptance({ commitment, delivery, decisionEvidence }, {
   ));
 }
 
-function recordAcceptance({ commitment, expectedRevision, delivery, result, reviewer, authorityBasis, decisionEvidence }, context) {
+function recordAcceptance({
+  commitment,
+  expectedRevision,
+  delivery,
+  result,
+  authorityBasis,
+  decisionEvidence,
+  criterion,
+  reviewerPerson,
+}, context) {
   const review = ref('AcceptanceReview', delivery.id);
   return context.edit(review, async graph => {
-    const [criterion] = await graph.follow(commitment, 'criterion');
-    if (!criterion) throw new Error('找不到承诺的验收标准');
-    await graph.edit(commitment, expectedRevision, { state: result === 'accepted' ? 'fulfilled' : 'needs_changes' });
-    await graph.create(review, { id: review.id, name: '交付验收结论', result, reviewer, authorityBasis, recordedBy: context.principal.owner });
+    await graph.read(reviewerPerson);
+    let targetCriterionRef = criterion;
+    if (!targetCriterionRef) {
+      const criteria = await graph.follow(commitment, 'criteria');
+      if (!criteria.length) throw new Error('找不到承诺的验收标准');
+      targetCriterionRef = criteria[0].ref;
+    } else {
+      await graph.read(targetCriterionRef);
+    }
+    await graph.edit(commitment, expectedRevision, withUpdatedAt({
+      state: result === 'accepted' ? 'fulfilled' : 'needs_changes',
+    }));
+    await graph.create(review, {
+      id: review.id,
+      name: '交付验收结论',
+      result,
+      authorityBasis,
+      recordedBy: context.principal.owner,
+    });
     const source = await addEvidence(graph, 'decision:' + delivery.id, '验收记录来源', 'acceptance_decision', decisionEvidence);
     await link(graph, 'ReviewDelivery', review, delivery);
-    await link(graph, 'ReviewCriterion', review, criterion.ref);
+    await link(graph, 'ReviewCriterion', review, targetCriterionRef);
     await link(graph, 'ReviewEvidence', review, source);
+    await link(graph, 'ReviewReviewerPerson', review, reviewerPerson);
   });
 }
 
 // ---------------------------------------------------------------------------
-// 0.2.0 project dimensions & CRM actions
+// CRM Master Entities: Manual Registration, Profile Editing, Link-Only Sync & Merge
 // ---------------------------------------------------------------------------
 
-function updateProjectDimensions({ project, expectedRevision, ...updates }, context) {
-  const patch = compact(updates);
-  return context.edit(project, async graph => {
-    await graph.edit(project, expectedRevision, { ...patch, recordedAt: nowIso() });
-  });
+async function canRegisterOrganization({ id }) {
+  return !hasReservedCrmPrefix(id);
 }
 
 function registerOrganization(input, context) {
   const organization = ref('Organization', input.id);
-  return context.edit(organization, graph => graph.create(organization, withRecordedAt(input)));
+  const aliases = input.aliases ? dedupeStrings(input.aliases) : undefined;
+  return context.edit(organization, graph =>
+    graph.create(organization, withCreateTimestamps({ ...input, ...(aliases ? { aliases } : {}) })),
+  );
 }
 
-function registerPerson({ organization, ...fields }, context) {
-  const person = ref('Person', fields.id);
-  return context.edit(person, async graph => {
-    if (organization) await graph.read(organization);
-    await graph.create(person, withRecordedAt(fields));
-    if (organization) await link(graph, 'PersonOrganization', person, organization);
+async function canUpdateOrganizationProfile({ organization }, { objects }) {
+  const { properties } = await objects.read(organization);
+  return !['superseded', 'revoked'].includes(properties.confirmationState);
+}
+
+function updateOrganizationProfile({ organization, expectedRevision, aliases, ...updates }, context) {
+  const patch = compact({
+    ...updates,
+    ...(aliases ? { aliases: dedupeStrings(aliases) } : {}),
+  });
+  return context.edit(organization, async graph => {
+    await graph.edit(organization, expectedRevision, withUpdatedAt(patch));
   });
 }
 
-function recordOpportunity({ organization, primaryContact, ...fields }, context) {
+async function canMergeOrganizations({ sourceOrganization, targetOrganization, decision }, { objects }) {
+  if (sourceOrganization.id === targetOrganization.id) return false;
+  const src = await objects.read(sourceOrganization);
+  const dst = await objects.read(targetOrganization);
+  const dec = await objects.read(decision);
+  if (['superseded', 'revoked'].includes(src.properties.confirmationState)) return false;
+  if (['superseded', 'revoked'].includes(dst.properties.confirmationState)) return false;
+  return dec.properties.status === 'decided';
+}
+
+function mergeOrganizations({
+  sourceOrganization,
+  sourceExpectedRevision,
+  targetOrganization,
+  targetExpectedRevision,
+  decision,
+  targetOrgRole,
+  notes,
+}, context) {
+  return context.edit(targetOrganization, async graph => {
+    const src = await graph.read(sourceOrganization);
+    const dst = await graph.read(targetOrganization);
+    const combinedAliases = dedupeStrings([
+      ...(dst.properties.aliases ?? []),
+      ...(src.properties.aliases ?? []),
+      ...(src.properties.name !== dst.properties.name ? [src.properties.name] : []),
+    ]);
+    let resolvedRole = targetOrgRole;
+    if (!resolvedRole && src.properties.orgRole !== dst.properties.orgRole) {
+      const roles = new Set([src.properties.orgRole, dst.properties.orgRole]);
+      if ((roles.has('partner') || roles.has('vendor')) && (roles.has('client') || roles.has('prospect'))) {
+        resolvedRole = 'mixed';
+      }
+    }
+    const targetPatch = compact({
+      aliases: combinedAliases,
+      orgRole: resolvedRole,
+      partnerType: dst.properties.partnerType ?? src.properties.partnerType,
+      partnerStatus: dst.properties.partnerStatus ?? src.properties.partnerStatus,
+      cooperationMode: dst.properties.cooperationMode ?? src.properties.cooperationMode,
+      notes: notes ?? dst.properties.notes,
+    });
+    await graph.edit(sourceOrganization, sourceExpectedRevision, withUpdatedAt({
+      confirmationState: 'superseded',
+    }));
+    await graph.edit(targetOrganization, targetExpectedRevision, withUpdatedAt(targetPatch));
+    await replaceSingleLink(graph, 'OrganizationMergedInto', 'mergedInto', sourceOrganization, targetOrganization);
+    await replaceSingleLink(graph, 'OrganizationMergeDecision', 'mergeDecision', sourceOrganization, decision);
+  });
+}
+
+async function canRegisterPerson({ id }) {
+  return !hasReservedCrmPrefix(id);
+}
+
+function registerPerson({ organization, organizations, ...fields }, context) {
+  const person = ref('Person', fields.id);
+  const orgRefs = dedupeRefs([organization, ...(organizations ?? [])]);
+  return context.edit(person, async graph => {
+    for (const orgRef of orgRefs) await graph.read(orgRef);
+    await graph.create(person, withCreateTimestamps(fields));
+    for (const orgRef of orgRefs) await link(graph, 'PersonOrganization', person, orgRef);
+  });
+}
+
+async function canUpdatePersonProfile({ person }, { objects }) {
+  const { properties } = await objects.read(person);
+  return !['superseded', 'revoked'].includes(properties.confirmationState);
+}
+
+function updatePersonProfile({
+  person,
+  expectedRevision,
+  addOrganizations,
+  removeOrganizations,
+  ...updates
+}, context) {
+  const patch = compact(updates);
+  return context.edit(person, async graph => {
+    await graph.edit(person, expectedRevision, withUpdatedAt(patch));
+    if (addOrganizations?.length) {
+      await ensureManyLinks(graph, 'PersonOrganization', 'organizations', person, addOrganizations);
+    }
+    if (removeOrganizations?.length) {
+      for (const orgRef of dedupeRefs(removeOrganizations)) {
+        await graph.unlink({ type: 'PersonOrganization', from: person, to: orgRef });
+      }
+    }
+  });
+}
+
+async function canLinkCrmRelationships({
+  person,
+  organizations,
+  opportunity,
+  organization,
+  primaryContact,
+}, { objects }) {
+  const hasPersonOp = person !== undefined || organizations !== undefined;
+  if (hasPersonOp && (person === undefined || organizations === undefined)) return false;
+
+  const hasOppOp = opportunity !== undefined || organization !== undefined || primaryContact !== undefined;
+  if (hasOppOp && (opportunity === undefined || (organization === undefined && primaryContact === undefined))) {
+    return false;
+  }
+
+  if (!hasPersonOp && !hasOppOp) return false;
+
+  const refsToCheck = dedupeRefs([
+    person,
+    ...(organizations ?? []),
+    opportunity,
+    organization,
+    primaryContact,
+  ]);
+  for (const r of refsToCheck) {
+    if (!(await readIfExists(objects, r))) return false;
+  }
+  return true;
+}
+
+function linkCrmRelationships({
+  person,
+  organizations,
+  opportunity,
+  organization,
+  primaryContact,
+}, context) {
+  const anchor = person ?? opportunity;
+  return context.edit(anchor, async graph => {
+    if (person && organizations !== undefined) {
+      await graph.read(person);
+      await replaceManyLinks(graph, 'PersonOrganization', 'organizations', person, organizations);
+    }
+    if (opportunity) {
+      await graph.read(opportunity);
+      await replaceSingleLink(graph, 'OpportunityOrganization', 'organization', opportunity, organization);
+      await replaceSingleLink(graph, 'OpportunityPrimaryContact', 'primaryContact', opportunity, primaryContact);
+    }
+  });
+}
+
+function recordOpportunity({ organization, primaryContact, ownerPerson, ...fields }, context) {
   const opportunity = ref('Opportunity', fields.id);
   return context.edit(opportunity, async graph => {
+    await graph.read(ownerPerson);
     if (organization) await graph.read(organization);
     if (primaryContact) await graph.read(primaryContact);
-    await graph.create(opportunity, withRecordedAt(fields));
+    await graph.create(opportunity, withCreateTimestamps(fields));
+    await link(graph, 'OpportunityOwnerPerson', opportunity, ownerPerson);
     if (organization) await link(graph, 'OpportunityOrganization', opportunity, organization);
     if (primaryContact) await link(graph, 'OpportunityPrimaryContact', opportunity, primaryContact);
   });
@@ -147,46 +561,106 @@ function recordOpportunity({ organization, primaryContact, ...fields }, context)
 
 async function canAdvanceOpportunityStage({ opportunity, stage }, { objects }) {
   const { properties } = await objects.read(opportunity);
-  if (['won', 'lost'].includes(properties.stage)) return false;
-  return properties.stage !== stage;
+  return Boolean(OPPORTUNITY_LEGAL_TRANSITIONS.get(properties.stage)?.has(stage));
 }
 
 function advanceOpportunityStage({ opportunity, expectedRevision, ...updates }, context) {
   return context.edit(opportunity, async graph => {
-    await graph.edit(opportunity, expectedRevision, compact({ ...updates, recordedAt: nowIso() }));
+    await graph.edit(opportunity, expectedRevision, withUpdatedAt(updates));
+  });
+}
+
+async function canUpdateOpportunityDetails({ opportunity }, { objects }) {
+  const { properties } = await objects.read(opportunity);
+  return !OPPORTUNITY_TERMINAL_STAGES.has(properties.stage);
+}
+
+function updateOpportunityDetails({
+  opportunity,
+  expectedRevision,
+  organization,
+  primaryContact,
+  ownerPerson,
+  ...updates
+}, context) {
+  return context.edit(opportunity, async graph => {
+    await graph.edit(opportunity, expectedRevision, withUpdatedAt(updates));
+    await replaceSingleLink(graph, 'OpportunityOrganization', 'organization', opportunity, organization);
+    await replaceSingleLink(graph, 'OpportunityPrimaryContact', 'primaryContact', opportunity, primaryContact);
+    await replaceSingleLink(graph, 'OpportunityOwnerPerson', 'ownerPerson', opportunity, ownerPerson);
+  });
+}
+
+function recordEvidence({ organization, opportunity, ...fields }, context) {
+  const ev = ref('Evidence', fields.id);
+  return context.edit(ev, async graph => {
+    if (organization) await graph.read(organization);
+    if (opportunity) await graph.read(opportunity);
+    await graph.create(ev, withCreateTimestamps(fields));
+    if (organization) await link(graph, 'EvidenceOrganization', ev, organization);
+    if (opportunity) await link(graph, 'EvidenceOpportunity', ev, opportunity);
   });
 }
 
 // ---------------------------------------------------------------------------
-// 0.2.0 execution, dependency & decision actions
+// Execution, Blockable Dependency & Decision Actions
 // ---------------------------------------------------------------------------
 
-function recordWorkItem({ project, commitment, status = 'todo', ...fields }, context) {
+function recordWorkItem({ project, commitment, ownerPerson, status = 'todo', ...fields }, context) {
   const workItem = ref('WorkItem', fields.id);
   return context.edit(workItem, async graph => {
+    await graph.read(ownerPerson);
     if (commitment) await graph.read(commitment);
-    await graph.create(workItem, withRecordedAt({ ...fields, status }));
+    await graph.create(workItem, withCreateTimestamps({ ...fields, status }));
     await link(graph, 'WorkItemProject', workItem, project);
+    await link(graph, 'WorkItemOwnerPerson', workItem, ownerPerson);
     if (commitment) await link(graph, 'WorkItemCommitment', workItem, commitment);
   });
 }
 
-function updateWorkItemStatus({ workItem, expectedRevision, ...updates }, context) {
+function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...updates }, context) {
   return context.edit(workItem, async graph => {
-    await graph.edit(workItem, expectedRevision, compact({ ...updates, recordedAt: nowIso() }));
+    await graph.edit(workItem, expectedRevision, withUpdatedAt(updates));
+    await replaceSingleLink(graph, 'WorkItemOwnerPerson', 'ownerPerson', workItem, ownerPerson);
   });
 }
 
-function recordDependency({ project, blockedCommitment, blockedWorkItem, ...fields }, context) {
+const BLOCKABLE_LINK_BY_TYPE = {
+  Commitment: 'DependencyBlockedCommitment',
+  WorkItem: 'DependencyBlockedWorkItem',
+  Project: 'DependencyBlockedProject',
+  CommercialMilestone: 'DependencyBlockedMilestone',
+};
+
+async function canRecordDependency({
+  blockedTarget,
+  project,
+  blockerOwnerPerson,
+}, { objects }) {
+  if (!BLOCKABLE_LINK_BY_TYPE[blockedTarget.type]) return false;
+  const optionalRefs = [project, blockerOwnerPerson].filter(Boolean);
+  for (const r of optionalRefs) {
+    if (!(await readIfExists(objects, r))) return false;
+  }
+  return true;
+}
+
+function recordDependency({
+  blockedTarget,
+  project,
+  blockerOwnerPerson,
+  ...fields
+}, context) {
   const dependency = ref('Dependency', fields.id);
+  const concreteLinkType = BLOCKABLE_LINK_BY_TYPE[blockedTarget.type];
   return context.edit(dependency, async graph => {
+    await graph.read(blockedTarget);
     if (project) await graph.read(project);
-    if (blockedCommitment) await graph.read(blockedCommitment);
-    if (blockedWorkItem) await graph.read(blockedWorkItem);
-    await graph.create(dependency, withRecordedAt({ ...fields, status: 'active' }));
+    if (blockerOwnerPerson) await graph.read(blockerOwnerPerson);
+    await graph.create(dependency, withCreateTimestamps({ ...fields, status: 'active' }));
+    await link(graph, concreteLinkType, dependency, blockedTarget);
     if (project) await link(graph, 'DependencyProject', dependency, project);
-    if (blockedCommitment) await link(graph, 'DependencyBlockedCommitment', dependency, blockedCommitment);
-    if (blockedWorkItem) await link(graph, 'DependencyBlockedWorkItem', dependency, blockedWorkItem);
+    if (blockerOwnerPerson) await link(graph, 'DependencyBlockerOwnerPerson', dependency, blockerOwnerPerson);
   });
 }
 
@@ -197,96 +671,210 @@ async function canResolveDependency({ dependency }, { objects }) {
 
 function resolveDependency({ dependency, expectedRevision, status, resolutionNote }, context) {
   return context.edit(dependency, async graph => {
-    await graph.edit(dependency, expectedRevision, compact({
+    await graph.edit(dependency, expectedRevision, withUpdatedAt({
       status,
       resolvedAt: nowIso(),
       resolutionNote,
-      recordedAt: nowIso(),
     }));
   });
 }
 
-function recordDecision({ project, ...fields }, context) {
+function recordDecision({ project, deciderPerson, ...fields }, context) {
   const decision = ref('Decision', fields.id);
   return context.edit(decision, async graph => {
-    await graph.create(decision, withRecordedAt({ ...fields, status: 'pending' }));
-    if (project) {
-      await graph.read(project);
-      await link(graph, 'DecisionProject', decision, project);
-    }
+    await graph.read(deciderPerson);
+    if (project) await graph.read(project);
+    await graph.create(decision, withCreateTimestamps({ ...fields, status: 'pending' }));
+    await link(graph, 'DecisionDeciderPerson', decision, deciderPerson);
+    if (project) await link(graph, 'DecisionProject', decision, project);
   });
 }
 
-async function canResolveDecision({ decision, status }, { objects }) {
+async function canResolveDecision({
+  decision,
+  status,
+  decisionOutcome,
+  rationale,
+  supersededBy,
+  supersededReason,
+}, { objects }) {
   const { properties } = await objects.read(decision);
-  if (status === 'decided') return properties.status === 'pending';
-  if (status === 'superseded') return properties.status === 'pending' || properties.status === 'decided';
+  if (status === 'decided') {
+    return properties.status === 'pending' && Boolean(decisionOutcome && rationale);
+  }
+  if (status === 'superseded') {
+    if (properties.status !== 'pending' && properties.status !== 'decided') return false;
+    if (!supersededBy || supersededBy.type !== 'Decision' || supersededBy.id === decision.id) return false;
+    if (!(supersededReason || rationale)) return false;
+    const replacement = await readIfExists(objects, supersededBy);
+    return Boolean(replacement);
+  }
   return false;
 }
 
-function resolveDecision({ decision, expectedRevision, status, decisionOutcome, rationale, supersededById, basisEvidence }, context) {
+function resolveDecision({
+  decision,
+  expectedRevision,
+  status,
+  decisionOutcome,
+  rationale,
+  supersededBy,
+  supersededReason,
+  basisEvidence,
+}, context) {
   return context.edit(decision, async graph => {
-    await graph.edit(decision, expectedRevision, compact({
-      status,
-      decisionOutcome,
-      rationale,
-      supersededById,
-      decidedAt: nowIso(),
-      decidedBy: context.principal.owner,
-      recordedAt: nowIso(),
-    }));
-    if (basisEvidence) {
-      const [previousEvidence] = await graph.follow(decision, 'basisEvidence');
-      if (previousEvidence) {
-        await graph.unlink({ type: 'DecisionEvidence', from: decision, to: previousEvidence.ref });
+    const ts = nowIso();
+    if (status === 'decided') {
+      await graph.edit(decision, expectedRevision, compact({
+        status: 'decided',
+        decisionOutcome,
+        rationale,
+        decidedAt: ts,
+        decidedBy: context.principal.owner,
+        updatedAt: ts,
+      }));
+      if (basisEvidence) {
+        const evidenceId = 'decision-basis:' + decision.id + ':' + expectedRevision;
+        const source = await addEvidence(graph, evidenceId, '决定依据来源', 'confirmed_scope', basisEvidence);
+        await replaceSingleLink(graph, 'DecisionEvidence', 'basisEvidence', decision, source);
       }
-      const evidenceId = 'decision-basis:' + decision.id + ':' + expectedRevision;
-      const source = await addEvidence(graph, evidenceId, '决定依据来源', 'confirmed_scope', basisEvidence);
-      await link(graph, 'DecisionEvidence', decision, source);
+      return;
+    }
+
+    // status === 'superseded': NEVER overwrite original decisionOutcome / rationale / decidedAt / decidedBy!
+    await graph.edit(decision, expectedRevision, compact({
+      status: 'superseded',
+      supersededAt: ts,
+      supersededByActor: context.principal.owner,
+      supersededReason: supersededReason ?? rationale,
+      updatedAt: ts,
+    }));
+    await replaceSingleLink(graph, 'DecisionSupersedes', 'supersededBy', decision, supersededBy);
+    if (basisEvidence) {
+      const [existingEvidence] = await graph.follow(decision, 'basisEvidence');
+      if (!existingEvidence) {
+        const evidenceId = 'decision-basis:' + decision.id + ':' + expectedRevision;
+        const source = await addEvidence(graph, evidenceId, '决定依据来源', 'confirmed_scope', basisEvidence);
+        await link(graph, 'DecisionEvidence', decision, source);
+      }
     }
   });
 }
 
 // ---------------------------------------------------------------------------
-// 0.2.0 assets, federated project summaries & commercial milestones
+// Assets, Federated Project Summaries & Commercial Milestones
 // ---------------------------------------------------------------------------
 
-function registerAsset({ project, ...fields }, context) {
+function registerAsset({ project, ownerOrg, maintainerPerson, ...fields }, context) {
   const asset = ref('Asset', fields.id);
   return context.edit(asset, async graph => {
+    await graph.read(ownerOrg);
+    await graph.read(maintainerPerson);
     if (project) await graph.read(project);
-    await graph.create(asset, withRecordedAt(fields));
+    await graph.create(asset, withCreateTimestamps(fields));
+    await link(graph, 'AssetOwnerOrg', asset, ownerOrg);
+    await link(graph, 'AssetMaintainerPerson', asset, maintainerPerson);
     if (project) await link(graph, 'AssetProject', asset, project);
   });
 }
 
-async function canPublishProjectSummary(input, { objects }) {
-  const dedupeKey = summaryDedupeKey(input);
-  const existing = await objects.queryAll({ type: 'ProjectSummary', where: { dedupeKey } });
-  return existing.length === 0;
+function updateAsset({ asset, expectedRevision, project, ownerOrg, maintainerPerson, ...updates }, context) {
+  return context.edit(asset, async graph => {
+    await graph.edit(asset, expectedRevision, withUpdatedAt(updates));
+    await replaceSingleLink(graph, 'AssetProject', 'project', asset, project);
+    await replaceSingleLink(graph, 'AssetOwnerOrg', 'ownerOrg', asset, ownerOrg);
+    await replaceSingleLink(graph, 'AssetMaintainerPerson', 'maintainerPerson', asset, maintainerPerson);
+  });
 }
 
-function publishProjectSummary({ id, project, supersedesId, ...fields }, context) {
-  const dedupeKey = summaryDedupeKey(fields);
-  const summaryId = id ?? deterministicSummaryId(dedupeKey);
+function summaryContentMatches(existing, existingProjectId, existingEvidence, input) {
+  const p = existing.properties;
+  const ev = existingEvidence?.properties;
+  return Boolean(
+    existingProjectId === input.project.id &&
+    p.name === input.name &&
+    (p.summaryKind ?? null) === (input.summaryKind ?? null) &&
+    (p.summaryText ?? null) === (input.summaryText ?? null) &&
+    p.occurredAt === input.occurredAt &&
+    (p.expiresAt ?? null) === (input.expiresAt ?? null) &&
+    p.disclosureLevel === input.disclosureLevel &&
+    ev &&
+    ev.sourceRef === input.evidence.sourceRef &&
+    ev.sourceVersion === input.evidence.sourceVersion &&
+    ev.occurredAt === input.evidence.occurredAt &&
+    (ev.notes ?? null) === (input.evidence.notes ?? null)
+  );
+}
+
+async function canPublishProjectSummary(input, { objects }) {
+  if (input.expiresAt && !(Date.parse(input.expiresAt) > Date.parse(input.occurredAt))) {
+    return false;
+  }
+  if (input.supersedes && !(await readIfExists(objects, input.supersedes))) {
+    return false;
+  }
+  const existing = await objects.queryAll({
+    type: 'ProjectSummary',
+    where: {
+      sourceInstallation: input.sourceInstallation,
+      sourceOntology: input.sourceOntology,
+      sourceObjectId: input.sourceObjectId,
+      summaryVersion: input.summaryVersion,
+    },
+  });
+  if (existing.length === 0) return true;
+  const [[existingProj], [existingEvidence]] = await Promise.all([
+    objects.follow(existing[0].ref, 'project'),
+    objects.follow(existing[0].ref, 'evidence'),
+  ]);
+  return summaryContentMatches(existing[0], existingProj?.ref.id ?? null, existingEvidence ?? null, input);
+}
+
+async function publishProjectSummary(input, context) {
+  const { id, project, supersedes, evidence, confirmationState, ...fields } = input;
+  const existingList = await context.objects.queryAll({
+    type: 'ProjectSummary',
+    where: {
+      sourceInstallation: fields.sourceInstallation,
+      sourceOntology: fields.sourceOntology,
+      sourceObjectId: fields.sourceObjectId,
+      summaryVersion: fields.summaryVersion,
+    },
+  });
+  if (existingList.length > 0) {
+    // Same 4-tuple + identical content & linked evidence (verified by CanPublishProjectSummary) -> idempotent return
+    return context.edit(existingList[0].ref, async () => {});
+  }
+
+  const keyStr = summaryKey(fields);
+  const summaryId = id ?? deterministicSummaryId(keyStr);
   const summary = ref('ProjectSummary', summaryId);
   return context.edit(summary, async graph => {
-    if (project) await graph.read(project);
-    if (supersedesId) {
-      const prior = await graph.read(ref('ProjectSummary', supersedesId));
+    await graph.read(project);
+    if (supersedes) {
+      const prior = await graph.read(supersedes);
       if (prior.properties.status === 'active') {
-        await graph.edit(prior.ref, prior.revision, { status: 'stale', recordedAt: nowIso() });
+        await graph.edit(prior.ref, prior.revision, withUpdatedAt({ status: 'stale' }));
       }
     }
+    const ts = nowIso();
     await graph.create(summary, compact({
       id: summaryId,
       ...fields,
-      dedupeKey,
-      supersedesId,
       status: 'active',
-      recordedAt: nowIso(),
+      recordedAt: ts,
+      updatedAt: ts,
+      confirmationState: confirmationState ?? 'confirmed',
     }));
-    if (project) await link(graph, 'ProjectSummaryProject', summary, project);
+    await link(graph, 'ProjectSummaryProject', summary, project);
+    if (supersedes) await link(graph, 'SummarySupersedes', summary, supersedes);
+    const createdEvidence = await addEvidence(graph, 'summary-source:' + summaryId, '项目摘要来源证据', 'project_summary_source', {
+      ...evidence,
+      sourceSystem: evidence.sourceSystem ?? fields.sourceInstallation,
+      sourceId: evidence.sourceId ?? fields.sourceObjectId,
+      confirmationState: evidence.confirmationState ?? confirmationState ?? 'confirmed',
+    });
+    await link(graph, 'ProjectSummaryEvidence', summary, createdEvidence);
   });
 }
 
@@ -297,7 +885,7 @@ async function canMarkProjectSummaryStale({ summary }, { objects }) {
 
 function markProjectSummaryStale({ summary, expectedRevision }, context) {
   return context.edit(summary, async graph => {
-    await graph.edit(summary, expectedRevision, { status: 'stale', recordedAt: nowIso() });
+    await graph.edit(summary, expectedRevision, withUpdatedAt({ status: 'stale' }));
   });
 }
 
@@ -308,11 +896,10 @@ async function canRevokeProjectSummary({ summary }, { objects }) {
 
 function revokeProjectSummary({ summary, expectedRevision, revocationReason }, context) {
   return context.edit(summary, async graph => {
-    await graph.edit(summary, expectedRevision, {
+    await graph.edit(summary, expectedRevision, withUpdatedAt({
       status: 'revoked',
       revocationReason,
-      recordedAt: nowIso(),
-    });
+    }));
   });
 }
 
@@ -321,7 +908,7 @@ function recordCommercialMilestone({ project, commitment, requiresAcceptedCommit
   const needsAcceptance = requiresAcceptedCommitment ?? Boolean(commitment);
   return context.edit(milestone, async graph => {
     if (commitment) await graph.read(commitment);
-    await graph.create(milestone, withRecordedAt({
+    await graph.create(milestone, withCreateTimestamps({
       ...fields,
       status: 'scheduled',
       requiresAcceptedCommitment: needsAcceptance,
@@ -331,32 +918,41 @@ function recordCommercialMilestone({ project, commitment, requiresAcceptedCommit
   });
 }
 
-async function canAdvanceCommercialMilestone({ milestone, status }, { objects }) {
+async function canAdvanceCommercialMilestone({
+  milestone,
+  status,
+  invoiceRef,
+  paymentEvidenceRef,
+  paymentReceipt,
+}, { objects }) {
   const { properties } = await objects.read(milestone);
-  if (['paid', 'waived'].includes(properties.status)) return false;
-  if (properties.status === status) return false;
+  if (!MILESTONE_LEGAL_TRANSITIONS.get(properties.status)?.has(status)) return false;
+  if (status === 'invoiced' && !invoiceRef && !properties.invoiceRef) return false;
+  if (status === 'paid' && !paymentReceipt && !paymentEvidenceRef && !properties.paymentEvidenceRef) return false;
   if (['trigger_met', 'invoiced', 'paid'].includes(status) && properties.requiresAcceptedCommitment) {
     const [commitment] = await objects.follow(milestone, 'commitment');
-    if (!commitment || commitment.properties.state !== 'fulfilled' || !commitment.properties.currentDeliveryId) {
-      return false;
-    }
-    const delivery = ref('DeliverableVersion', commitment.properties.currentDeliveryId);
-    const [review] = await objects.follow(delivery, 'review');
+    if (!commitment || commitment.properties.state !== 'fulfilled') return false;
+    const [delivery] = await objects.follow(commitment.ref, 'currentDelivery');
+    if (!delivery) return false;
+    const [review] = await objects.follow(delivery.ref, 'review');
     if (!review || review.properties.result !== 'accepted') return false;
   }
   return true;
 }
 
-function advanceCommercialMilestone({ milestone, expectedRevision, status, invoiceRef, paymentEvidenceRef, paymentReceipt }, context) {
+function advanceCommercialMilestone({
+  milestone,
+  expectedRevision,
+  status,
+  invoiceRef,
+  paymentEvidenceRef,
+  paymentReceipt,
+}, context) {
   return context.edit(milestone, async graph => {
-    if (status === 'paid' && !paymentReceipt && !paymentEvidenceRef) {
-      throw new Error('标记已收款需要提供收款凭证引用或收款证据');
-    }
-    await graph.edit(milestone, expectedRevision, compact({
+    await graph.edit(milestone, expectedRevision, withUpdatedAt({
       status,
       invoiceRef,
       paymentEvidenceRef: paymentEvidenceRef ?? paymentReceipt?.sourceRef,
-      recordedAt: nowIso(),
     }));
     if (paymentReceipt) {
       const receipt = await addEvidence(
@@ -366,31 +962,74 @@ function advanceCommercialMilestone({ milestone, expectedRevision, status, invoi
         'billing_receipt',
         paymentReceipt,
       );
-      await link(graph, 'CommercialMilestoneReceipt', milestone, receipt);
+      await replaceSingleLink(graph, 'CommercialMilestoneReceipt', 'paymentReceipt', milestone, receipt);
     }
   });
 }
 
 // ---------------------------------------------------------------------------
-// 0.2.0 read-only executive dashboard query Functions (5 core questions + overview)
+// Backing Data Source Readers & Projections (CRM Ingestion Only, Edit-Only Fields Excluded)
+// ---------------------------------------------------------------------------
+
+function makeCrmSnapshotReader() {
+  return async ({ items = [] } = {}) => ({
+    sourceSystem: 'operation_forge_crm',
+    items,
+  });
+}
+
+function makeCrmSourceProjection(objectType, allowedFields) {
+  const allowed = new Set(allowedFields);
+  return {
+    async assertCurrent() {},
+    async apply(graph, name, _input, result) {
+      const rows = Array.isArray(result?.items) ? result.items : [];
+      const batch = [];
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || typeof row.id !== 'string') continue;
+        const filtered = Object.fromEntries(
+          Object.entries(row).filter(([k, v]) => allowed.has(k) && v !== undefined),
+        );
+        batch.push({ ref: ref(objectType, row.id), properties: filtered });
+      }
+      if (batch.length) {
+        await graph.ingestBatch(batch, name);
+      }
+      return {
+        receipt: batch[0]?.ref ?? ref('Evidence', 'source-sync:' + name),
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Read-Only Executive Dashboard Query Functions (batch-traversal, canonical links)
 // ---------------------------------------------------------------------------
 
 async function listPendingDecisions({ projectId } = {}, { objects }) {
   const decisions = await objects.queryAll({ type: 'Decision', where: { status: 'pending' } });
+  const [projectsByDec, decidersByDec] = await Promise.all([
+    batchFollow(objects, decisions, 'project'),
+    batchFollow(objects, decisions, 'deciderPerson'),
+  ]);
   const items = [];
   for (const decision of decisions) {
-    const [project] = await objects.follow(decision.ref, 'project');
+    const project = projectsByDec.get(decision.ref.id)?.[0] ?? null;
+    const deciderPerson = decidersByDec.get(decision.ref.id)?.[0] ?? null;
     const linkedProjectId = project?.ref.id ?? null;
     if (projectId && linkedProjectId !== projectId) continue;
     items.push({
       id: decision.ref.id,
+      ref: decision.ref,
       name: decision.properties.name,
       question: decision.properties.question,
-      decider: decision.properties.decider,
+      deciderName: deciderPerson?.properties.name ?? null,
+      deciderPersonRef: deciderPerson?.ref ?? null,
       affectedScope: decision.properties.affectedScope,
       status: decision.properties.status,
       dueAt: decision.properties.dueAt ?? null,
       projectId: linkedProjectId,
+      projectRef: project?.ref ?? null,
       revision: decision.revision,
     });
   }
@@ -405,31 +1044,41 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
     objects.queryAll({ type: 'Commitment' }),
     objects.queryAll({ type: 'Dependency', where: { status: 'active' } }),
   ]);
+  const openCommitments = commitments.filter(c => c.properties.state !== 'fulfilled');
+
+  const [blockedCommitmentsByDep, depOwnersByDep, projectsByComm, ownersByComm, recipientsByComm] = await Promise.all([
+    batchFollow(objects, activeDeps, 'blockedCommitment'),
+    batchFollow(objects, activeDeps, 'blockerOwnerPerson'),
+    batchFollow(objects, openCommitments, 'project'),
+    batchFollow(objects, openCommitments, 'ownerPerson'),
+    batchFollow(objects, openCommitments, 'recipientOrg'),
+  ]);
 
   const blockersByCommitment = new Map();
   for (const dep of activeDeps) {
+    const blockerOwnerPerson = depOwnersByDep.get(dep.ref.id)?.[0] ?? null;
     const summary = {
       id: dep.ref.id,
+      ref: dep.ref,
       name: dep.properties.name,
       kind: dep.properties.kind,
       reason: dep.properties.reason,
-      blockerOwner: dep.properties.blockerOwner ?? null,
+      blockerOwnerName: blockerOwnerPerson?.properties.name ?? null,
+      blockerOwnerPersonRef: blockerOwnerPerson?.ref ?? null,
     };
-    const targets = new Set();
-    if (dep.properties.blockingTargetType === 'Commitment') targets.add(dep.properties.blockingTargetId);
-    const [linkedCommitment] = await objects.follow(dep.ref, 'blockedCommitment');
-    if (linkedCommitment) targets.add(linkedCommitment.ref.id);
-    for (const targetId of targets) {
-      const list = blockersByCommitment.get(targetId) ?? [];
+    const linkedCommitments = blockedCommitmentsByDep.get(dep.ref.id) ?? [];
+    for (const target of linkedCommitments) {
+      const list = blockersByCommitment.get(target.ref.id) ?? [];
       list.push(summary);
-      blockersByCommitment.set(targetId, list);
+      blockersByCommitment.set(target.ref.id, list);
     }
   }
 
   const items = [];
-  for (const commitment of commitments) {
-    if (commitment.properties.state === 'fulfilled') continue;
-    const [project] = await objects.follow(commitment.ref, 'project');
+  for (const commitment of openCommitments) {
+    const project = projectsByComm.get(commitment.ref.id)?.[0] ?? null;
+    const ownerPerson = ownersByComm.get(commitment.ref.id)?.[0] ?? null;
+    const recipientOrg = recipientsByComm.get(commitment.ref.id)?.[0] ?? null;
     const linkedProjectId = project?.ref.id ?? null;
     if (projectId && linkedProjectId !== projectId) continue;
     const activeBlockers = blockersByCommitment.get(commitment.ref.id) ?? [];
@@ -438,10 +1087,14 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
     const isDueSoon = Boolean(dueAt && Date.parse(dueAt) <= horizonMs);
     items.push({
       id: commitment.ref.id,
+      ref: commitment.ref,
       name: commitment.properties.name,
       projectId: linkedProjectId,
-      recipient: commitment.properties.recipient,
-      primaryOwner: commitment.properties.primaryOwner,
+      projectRef: project?.ref ?? null,
+      recipientName: recipientOrg?.properties.name ?? null,
+      recipientOrgRef: recipientOrg?.ref ?? null,
+      primaryOwnerName: ownerPerson?.properties.name ?? null,
+      ownerPersonRef: ownerPerson?.ref ?? null,
       state: commitment.properties.state,
       dueCondition: commitment.properties.dueCondition,
       dueAt,
@@ -465,25 +1118,45 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
   };
 }
 
-async function listActiveOpportunities({ owner, stage } = {}, { objects }) {
-  const opportunities = await objects.queryAll({ type: 'Opportunity', ...(stage ? { where: { stage } } : {}) });
+async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {}, { objects }) {
+  const allOpps = await objects.queryAll({ type: 'Opportunity', ...(stage ? { where: { stage } } : {}) });
+  const stageFiltered = allOpps.filter(opp => stage || !OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage));
+
+  const [orgsByOpp, ownersByOpp, contactsByOpp] = await Promise.all([
+    batchFollow(objects, stageFiltered, 'organization'),
+    batchFollow(objects, stageFiltered, 'ownerPerson'),
+    batchFollow(objects, stageFiltered, 'primaryContact'),
+  ]);
+
+  const currencyTotals = new Map();
   const items = [];
-  let totalAmountUsd = 0;
-  for (const opp of opportunities) {
-    if (!stage && ['won', 'lost'].includes(opp.properties.stage)) continue;
-    if (owner && opp.properties.primaryOwner !== owner) continue;
-    const [org] = await objects.follow(opp.ref, 'organization');
-    const amountUsd = opp.properties.amountUsd ?? null;
-    if (typeof amountUsd === 'number') totalAmountUsd += amountUsd;
+  for (const opp of stageFiltered) {
+    const org = orgsByOpp.get(opp.ref.id)?.[0] ?? null;
+    const ownerPerson = ownersByOpp.get(opp.ref.id)?.[0] ?? null;
+    const primaryContact = contactsByOpp.get(opp.ref.id)?.[0] ?? null;
+    if (ownerPersonId && ownerPerson?.ref.id !== ownerPersonId) continue;
+    if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
+    const amount = opp.properties.amount ?? null;
+    const currency = opp.properties.currency ?? null;
+    if (typeof amount === 'number') {
+      const bucket = currency ?? 'UNSPECIFIED';
+      currencyTotals.set(bucket, (currencyTotals.get(bucket) ?? 0) + amount);
+    }
     items.push({
       id: opp.ref.id,
+      ref: opp.ref,
       name: opp.properties.name,
       stage: opp.properties.stage,
-      primaryOwner: opp.properties.primaryOwner,
+      primaryOwnerName: ownerPerson?.properties.name ?? null,
+      ownerPersonRef: ownerPerson?.ref ?? null,
       organizationId: org?.ref.id ?? null,
+      organizationRef: org?.ref ?? null,
       organizationName: org?.properties.name ?? null,
-      amountUsd,
-      currency: opp.properties.currency ?? null,
+      primaryContactRef: primaryContact?.ref ?? null,
+      primaryContactName: primaryContact?.properties.name ?? null,
+      opportunityType: opp.properties.opportunityType ?? null,
+      amount,
+      currency,
       pricingStatus: opp.properties.pricingStatus ?? null,
       winRate: opp.properties.winRate ?? null,
       nextAction: opp.properties.nextAction ?? null,
@@ -492,30 +1165,58 @@ async function listActiveOpportunities({ owner, stage } = {}, { objects }) {
       sourceId: opp.properties.sourceId ?? null,
     });
   }
-  items.sort((a, b) => (b.amountUsd ?? -1) - (a.amountUsd ?? -1) || a.id.localeCompare(b.id));
-  return { count: items.length, totalAmountUsd, items };
+  items.sort((a, b) => (b.amount ?? -1) - (a.amount ?? -1) || a.id.localeCompare(b.id));
+  const totalsByCurrency = [...currencyTotals.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
+  return { count: items.length, totalsByCurrency, items };
 }
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {
   const commitments = await objects.queryAll({ type: 'Commitment', where: { state: 'in_review' } });
-  const items = [];
+  const [projectsByComm, deliveriesByComm, ownersByComm, recipientsByComm] = await Promise.all([
+    batchFollow(objects, commitments, 'project'),
+    batchFollow(objects, commitments, 'currentDelivery'),
+    batchFollow(objects, commitments, 'ownerPerson'),
+    batchFollow(objects, commitments, 'recipientOrg'),
+  ]);
+
+  const candidates = [];
+  const deliveries = [];
   for (const commitment of commitments) {
-    const [project] = await objects.follow(commitment.ref, 'project');
+    const project = projectsByComm.get(commitment.ref.id)?.[0] ?? null;
     const linkedProjectId = project?.ref.id ?? null;
     if (projectId && linkedProjectId !== projectId) continue;
-    const currentDeliveryId = commitment.properties.currentDeliveryId;
-    if (!currentDeliveryId) continue;
-    const delivery = await objects.read(ref('DeliverableVersion', currentDeliveryId));
-    const [review] = await objects.follow(delivery.ref, 'review');
+    const delivery = deliveriesByComm.get(commitment.ref.id)?.[0] ?? null;
+    if (!delivery) continue;
+    const ownerPerson = ownersByComm.get(commitment.ref.id)?.[0] ?? null;
+    const recipientOrg = recipientsByComm.get(commitment.ref.id)?.[0] ?? null;
+    candidates.push({ commitment, project, delivery, ownerPerson, recipientOrg });
+    deliveries.push(delivery);
+  }
+
+  const [reviewsByDelivery, verificationsByDelivery] = await Promise.all([
+    batchFollow(objects, deliveries, 'review'),
+    batchFollow(objects, deliveries, 'verification'),
+  ]);
+
+  const items = [];
+  for (const { commitment, project, delivery, ownerPerson, recipientOrg } of candidates) {
+    const review = reviewsByDelivery.get(delivery.ref.id)?.[0] ?? null;
     if (review) continue;
-    const [verification] = await objects.follow(delivery.ref, 'verification');
+    const verification = verificationsByDelivery.get(delivery.ref.id)?.[0] ?? null;
     items.push({
       commitmentId: commitment.ref.id,
+      commitmentRef: commitment.ref,
       commitmentName: commitment.properties.name,
-      projectId: linkedProjectId,
-      recipient: commitment.properties.recipient,
-      primaryOwner: commitment.properties.primaryOwner,
+      projectId: project?.ref.id ?? null,
+      projectRef: project?.ref ?? null,
+      recipientName: recipientOrg?.properties.name ?? null,
+      recipientOrgRef: recipientOrg?.ref ?? null,
+      primaryOwnerName: ownerPerson?.properties.name ?? null,
+      ownerPersonRef: ownerPerson?.ref ?? null,
       deliveryId: delivery.ref.id,
+      deliveryRef: delivery.ref,
       deliveryName: delivery.properties.name,
       version: delivery.properties.version,
       artifactRef: delivery.properties.artifactRef,
@@ -533,10 +1234,30 @@ async function listOwnedProductsAndAssets({ assetKind, reuseScope } = {}, { obje
     objects.queryAll({ type: 'Asset' }),
   ]);
 
+  const [
+    projectsByAsset,
+    ownerOrgsByAsset,
+    maintainersByAsset,
+    ownerOrgsByProject,
+    ownerPersonsByProject,
+    commissionersByProject,
+    executorsByProject,
+  ] = await Promise.all([
+    batchFollow(objects, allAssets, 'project'),
+    batchFollow(objects, allAssets, 'ownerOrg'),
+    batchFollow(objects, allAssets, 'maintainerPerson'),
+    batchFollow(objects, projects, 'businessOwnerOrg'),
+    batchFollow(objects, projects, 'primaryOwnerPerson'),
+    batchFollow(objects, projects, 'commissionerOrg'),
+    batchFollow(objects, projects, 'executorOrg'),
+  ]);
+
   const assetCountByProject = new Map();
   const assets = [];
   for (const asset of allAssets) {
-    const [project] = await objects.follow(asset.ref, 'project');
+    const project = projectsByAsset.get(asset.ref.id)?.[0] ?? null;
+    const ownerOrg = ownerOrgsByAsset.get(asset.ref.id)?.[0] ?? null;
+    const maintainerPerson = maintainersByAsset.get(asset.ref.id)?.[0] ?? null;
     const linkedProjectId = project?.ref.id ?? null;
     if (linkedProjectId) {
       assetCountByProject.set(linkedProjectId, (assetCountByProject.get(linkedProjectId) ?? 0) + 1);
@@ -545,44 +1266,63 @@ async function listOwnedProductsAndAssets({ assetKind, reuseScope } = {}, { obje
     if (reuseScope && asset.properties.reuseScope !== reuseScope) continue;
     assets.push({
       id: asset.ref.id,
+      ref: asset.ref,
       name: asset.properties.name,
       assetKind: asset.properties.assetKind,
       version: asset.properties.version,
-      owner: asset.properties.owner,
-      maintainer: asset.properties.maintainer,
+      ownerName: ownerOrg?.properties.name ?? null,
+      ownerOrgRef: ownerOrg?.ref ?? null,
+      maintainerName: maintainerPerson?.properties.name ?? null,
+      maintainerPersonRef: maintainerPerson?.ref ?? null,
       reuseScope: asset.properties.reuseScope,
       status: asset.properties.status,
       canonicalRef: asset.properties.canonicalRef ?? null,
       projectId: linkedProjectId,
+      projectRef: project?.ref ?? null,
     });
   }
 
-  const ownedProducts = projects.map(project => ({
-    id: project.ref.id,
-    name: project.properties.name,
-    objective: project.properties.objective,
-    businessOwner: project.properties.businessOwner,
-    primaryOwner: project.properties.primaryOwner,
-    deliveryStage: project.properties.deliveryStage ?? null,
-    deploymentStage: project.properties.deploymentStage ?? null,
-    assetCount: assetCountByProject.get(project.ref.id) ?? 0,
-  })).sort((a, b) => a.id.localeCompare(b.id));
+  const ownedProducts = projects.map(project => {
+    const businessOwnerOrg = ownerOrgsByProject.get(project.ref.id)?.[0] ?? null;
+    const primaryOwnerPerson = ownerPersonsByProject.get(project.ref.id)?.[0] ?? null;
+    const commissionerOrg = commissionersByProject.get(project.ref.id)?.[0] ?? null;
+    const executorOrg = executorsByProject.get(project.ref.id)?.[0] ?? null;
+    return {
+      id: project.ref.id,
+      ref: project.ref,
+      name: project.properties.name,
+      objective: project.properties.objective,
+      businessOwnerName: businessOwnerOrg?.properties.name ?? null,
+      businessOwnerOrgRef: businessOwnerOrg?.ref ?? null,
+      primaryOwnerName: primaryOwnerPerson?.properties.name ?? null,
+      primaryOwnerPersonRef: primaryOwnerPerson?.ref ?? null,
+      commissionerName: commissionerOrg?.properties.name ?? null,
+      commissionerOrgRef: commissionerOrg?.ref ?? null,
+      executorName: executorOrg?.properties.name ?? null,
+      executorOrgRef: executorOrg?.ref ?? null,
+      deliveryStage: project.properties.deliveryStage ?? null,
+      deploymentStage: project.properties.deploymentStage ?? null,
+      assetCount: assetCountByProject.get(project.ref.id) ?? 0,
+    };
+  }).sort((a, b) => a.id.localeCompare(b.id));
 
   assets.sort((a, b) => a.id.localeCompare(b.id));
   return { ownedProducts, assets };
 }
 
-async function getExecutiveOverview({ referenceTime, withinDays = 14 } = {}, context) {
+async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, context, includeRestricted) {
   const { objects } = context;
   const [
-    pendingDecisions,
-    attentionCommitments,
+    allProjects,
+    pendingDecisionsRaw,
+    attentionCommitmentsRaw,
     activeOpportunities,
-    pendingAcceptances,
-    ownedProductsAndAssets,
+    pendingAcceptancesRaw,
+    ownedProductsAndAssetsRaw,
     activeSummaries,
     milestones,
   ] = await Promise.all([
+    objects.queryAll({ type: 'Project' }),
     listPendingDecisions({}, context),
     listAttentionCommitments({ referenceTime, withinDays }, context),
     listActiveOpportunities({}, context),
@@ -592,17 +1332,67 @@ async function getExecutiveOverview({ referenceTime, withinDays = 14 } = {}, con
     objects.queryAll({ type: 'CommercialMilestone' }),
   ]);
 
+  const restrictedProjectIds = includeRestricted
+    ? new Set()
+    : new Set(allProjects.filter(p => p.properties.dataScope === 'client_confidential').map(p => p.ref.id));
+
+  const [projectsBySummary, projectsByMilestone] = restrictedProjectIds.size > 0
+    ? await Promise.all([
+        batchFollow(objects, activeSummaries, 'project'),
+        batchFollow(objects, milestones, 'project'),
+      ])
+    : [new Map(), new Map()];
+
+  const pendingDecisionsItems = restrictedProjectIds.size > 0
+    ? pendingDecisionsRaw.items.filter(item => !item.projectId || !restrictedProjectIds.has(item.projectId))
+    : pendingDecisionsRaw.items;
+  const pendingDecisions = { count: pendingDecisionsItems.length, items: pendingDecisionsItems };
+
+  const attentionCommitmentsItems = restrictedProjectIds.size > 0
+    ? attentionCommitmentsRaw.items.filter(item => !item.projectId || !restrictedProjectIds.has(item.projectId))
+    : attentionCommitmentsRaw.items;
+  const attentionCommitments = {
+    count: attentionCommitmentsItems.length,
+    blockedCount: attentionCommitmentsItems.filter(item => item.isBlocked).length,
+    dueSoonCount: attentionCommitmentsItems.filter(item => item.isDueSoon).length,
+    items: attentionCommitmentsItems,
+  };
+
+  const pendingAcceptancesItems = restrictedProjectIds.size > 0
+    ? pendingAcceptancesRaw.items.filter(item => !item.projectId || !restrictedProjectIds.has(item.projectId))
+    : pendingAcceptancesRaw.items;
+  const pendingAcceptances = { count: pendingAcceptancesItems.length, items: pendingAcceptancesItems };
+
+  const ownedProductsAndAssets = restrictedProjectIds.size > 0
+    ? {
+        ownedProducts: ownedProductsAndAssetsRaw.ownedProducts.filter(item => !restrictedProjectIds.has(item.id)),
+        assets: ownedProductsAndAssetsRaw.assets.filter(item => !item.projectId || !restrictedProjectIds.has(item.projectId)),
+      }
+    : ownedProductsAndAssetsRaw;
+
   const effectiveReferenceTime = referenceTime ?? nowIso();
   const refMs = Date.parse(effectiveReferenceTime);
-  const activeProjectSummariesCount = activeSummaries.filter(
-    item => !item.properties.expiresAt || Date.parse(item.properties.expiresAt) > refMs,
-  ).length;
-  const pendingCommercialMilestonesCount = milestones.filter(
-    item => !['paid', 'waived'].includes(item.properties.status),
-  ).length;
+  const activeProjectSummariesCount = activeSummaries.filter(item => {
+    if (!includeRestricted && item.properties.disclosureLevel === 'executive_only') return false;
+    if (restrictedProjectIds.size > 0) {
+      const linkedProjId = projectsBySummary.get(item.ref.id)?.[0]?.ref.id ?? null;
+      if (linkedProjId && restrictedProjectIds.has(linkedProjId)) return false;
+    }
+    return !item.properties.expiresAt || Date.parse(item.properties.expiresAt) > refMs;
+  }).length;
+
+  const pendingCommercialMilestonesCount = milestones.filter(item => {
+    if (MILESTONE_TERMINAL_STATUSES.has(item.properties.status)) return false;
+    if (restrictedProjectIds.size > 0) {
+      const linkedProjId = projectsByMilestone.get(item.ref.id)?.[0]?.ref.id ?? null;
+      if (linkedProjId && restrictedProjectIds.has(linkedProjId)) return false;
+    }
+    return true;
+  }).length;
 
   return {
     generatedAt: effectiveReferenceTime,
+    disclosureContext: includeRestricted ? 'restricted_included' : 'standard',
     pendingDecisions,
     attentionCommitments,
     activeOpportunities,
@@ -613,34 +1403,68 @@ async function getExecutiveOverview({ referenceTime, withinDays = 14 } = {}, con
   };
 }
 
+async function getExecutiveOverview(input = {}, context) {
+  return buildExecutiveOverview(input, context, false);
+}
+
+async function getExecutiveOverviewIncludingRestricted(input = {}, context) {
+  return buildExecutiveOverview(input, context, true);
+}
+
+// ---------------------------------------------------------------------------
+// Module Registration
+// ---------------------------------------------------------------------------
+
 export function register() {
   return {
     handlers: new Map([
-      // 0.1.0 core delivery actions & guards
+      // Core delivery actions & guards
       ['RegisterProject', registerProject],
-      ['RecordCommitment', recordCommitment],
-      ['SubmitDeliverable', submitDeliverable],
-      ['RecordAcceptance', recordAcceptance],
-      ['CanSubmitDeliverable', canSubmitDeliverable],
-      ['CanRecordAcceptance', canRecordAcceptance],
-      // 0.2.0 dimensions & CRM
       ['UpdateProjectDimensions', updateProjectDimensions],
+      ['RecordCommitment', recordCommitment],
+      ['AddAcceptanceCriterion', addAcceptanceCriterion],
+      ['CanAddAcceptanceCriterion', canAddAcceptanceCriterion],
+      ['UpdateCommitmentMetadata', updateCommitmentMetadata],
+      ['CanUpdateCommitmentMetadata', canUpdateCommitmentMetadata],
+      ['SubmitDeliverable', submitDeliverable],
+      ['CanSubmitDeliverable', canSubmitDeliverable],
+      ['RecordAcceptance', recordAcceptance],
+      ['CanRecordAcceptance', canRecordAcceptance],
+
+      // CRM master data: manual registration, profile editing, link-only sync & org merge
       ['RegisterOrganization', registerOrganization],
+      ['CanRegisterOrganization', canRegisterOrganization],
+      ['UpdateOrganizationProfile', updateOrganizationProfile],
+      ['CanUpdateOrganizationProfile', canUpdateOrganizationProfile],
+      ['MergeOrganizations', mergeOrganizations],
+      ['CanMergeOrganizations', canMergeOrganizations],
       ['RegisterPerson', registerPerson],
+      ['CanRegisterPerson', canRegisterPerson],
+      ['UpdatePersonProfile', updatePersonProfile],
+      ['CanUpdatePersonProfile', canUpdatePersonProfile],
+      ['LinkCrmRelationships', linkCrmRelationships],
+      ['CanLinkCrmRelationships', canLinkCrmRelationships],
       ['RecordOpportunity', recordOpportunity],
       ['AdvanceOpportunityStage', advanceOpportunityStage],
       ['CanAdvanceOpportunityStage', canAdvanceOpportunityStage],
-      // 0.2.0 execution, dependency & decision
+      ['UpdateOpportunityDetails', updateOpportunityDetails],
+      ['CanUpdateOpportunityDetails', canUpdateOpportunityDetails],
+      ['RecordEvidence', recordEvidence],
+
+      // Execution, Blockable Dependency & Decision
       ['RecordWorkItem', recordWorkItem],
       ['UpdateWorkItemStatus', updateWorkItemStatus],
       ['RecordDependency', recordDependency],
+      ['CanRecordDependency', canRecordDependency],
       ['ResolveDependency', resolveDependency],
       ['CanResolveDependency', canResolveDependency],
       ['RecordDecision', recordDecision],
       ['ResolveDecision', resolveDecision],
       ['CanResolveDecision', canResolveDecision],
-      // 0.2.0 assets, federated summaries & commercial milestones
+
+      // Assets, Federated Summaries & Commercial Milestones
       ['RegisterAsset', registerAsset],
+      ['UpdateAsset', updateAsset],
       ['PublishProjectSummary', publishProjectSummary],
       ['CanPublishProjectSummary', canPublishProjectSummary],
       ['MarkProjectSummaryStale', markProjectSummaryStale],
@@ -650,13 +1474,30 @@ export function register() {
       ['RecordCommercialMilestone', recordCommercialMilestone],
       ['AdvanceCommercialMilestone', advanceCommercialMilestone],
       ['CanAdvanceCommercialMilestone', canAdvanceCommercialMilestone],
-      // 0.2.0 executive read-only query functions
+
+      // Backing Data Source readers (CRM Organization & Person only)
+      ['ReadCrmOrganizationSnapshot', makeCrmSnapshotReader()],
+      ['ReadCrmPersonSnapshot', makeCrmSnapshotReader()],
+
+      // Executive read-only query functions
       ['ListPendingDecisions', listPendingDecisions],
       ['ListAttentionCommitments', listAttentionCommitments],
       ['ListActiveOpportunities', listActiveOpportunities],
       ['ListPendingAcceptances', listPendingAcceptances],
       ['ListOwnedProductsAndAssets', listOwnedProductsAndAssets],
       ['GetExecutiveOverview', getExecutiveOverview],
+      ['GetExecutiveOverviewIncludingRestricted', getExecutiveOverviewIncludingRestricted],
+    ]),
+    sources: new Map([
+      ['CrmOrganizationSource', makeCrmSourceProjection('Organization', [
+        'id', 'name', 'orgRole', 'aliases', 'partnerType', 'customerStatus', 'partnerStatus',
+        'industry', 'sourceChannel', 'customerType', 'cooperationMode', 'notes',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+      ])],
+      ['CrmPersonSource', makeCrmSourceProjection('Person', [
+        'id', 'name', 'roleTitle', 'contactValidity', 'channelRef',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+      ])],
     ]),
   };
 }

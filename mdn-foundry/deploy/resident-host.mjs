@@ -4,7 +4,157 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+export const DEFAULT_SENSITIVE_PROPERTIES = Object.freeze([
+  { type: 'CommercialMilestone', property: 'amount' },
+  { type: 'CommercialMilestone', property: 'invoiceRef' },
+  { type: 'CommercialMilestone', property: 'paymentEvidenceRef' },
+  { type: 'Person', property: 'channelRef' },
+]);
+
+export const DEFAULT_OBJECT_POLICIES = Object.freeze([
+  {
+    type: 'ProjectSummary',
+    policy: {
+      read: {
+        all: [{ op: 'member', property: 'disclosureLevel' }],
+        any: [],
+      },
+      properties: {},
+    },
+  },
+  {
+    type: 'Project',
+    policy: {
+      read: {
+        all: [],
+        any: [
+          { op: 'equals', property: 'dataScope', value: null },
+          { op: 'member', property: 'dataScope' },
+        ],
+      },
+      properties: {},
+    },
+  },
+]);
+
+export const ALL_SECURITY_GROUPS = Object.freeze([
+  'company_internal',
+  'project_restricted',
+  'client_confidential',
+  'public_safe',
+  'executive_only',
+  'partner_shareable',
+  'public',
+]);
+
+export const MACHINERY_RESTRICTED_SERVICES = Object.freeze([
+  'machinery_analysis',
+  'save_machinery_cases',
+  'process_status',
+  'machinery_next_actions',
+]);
+const MACHINERY_RESTRICTED_SERVICES_SET = new Set(MACHINERY_RESTRICTED_SERVICES);
+
+export function propertySecurityGrants(ontologyId, sensitiveProperties = DEFAULT_SENSITIVE_PROPERTIES) {
+  return sensitiveProperties.map(({ type, property }) => ({
+    resource: `${ontologyId}/property/${type}/${property}`,
+    permission: 'view_property',
+  }));
+}
+
+export function datasourceIngestGrants(ontologyId, model = null) {
+  const grants = [];
+  const seen = new Set();
+  const push = (res, permission) => {
+    const key = `${permission}:${res}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    grants.push({ resource: res, permission });
+  };
+  const dataSources = model?.resolvedDocument?.dataSources ?? model?.document?.dataSources ?? [];
+  for (const ds of dataSources) {
+    if (!ds?.apiName) continue;
+    push(`${ontologyId}/datasource/${ds.apiName}`, 'ingest_source');
+    const readerFn = model?.functions?.get?.(ds.function);
+    if (readerFn?.source) {
+      push(`${ontologyId}/source/${readerFn.source}`, 'read_source');
+    }
+    if (ds.function) {
+      push(`${ontologyId}/function/${ds.function}`, 'execute_function');
+    }
+  }
+  for (const canonical of ['CrmOrganizationSource', 'CrmPersonSource']) {
+    push(`${ontologyId}/datasource/${canonical}`, 'ingest_source');
+  }
+  return grants;
+}
+
+/**
+ * Provision Foundry v0.3.0 native row-level (`object_policies`), property-level
+ * (`property_security`), and subject group/marking (`security_memberships`) tables
+ * idempotently in PostgreSQL.
+ */
+export async function configureNativeFoundrySecurity(db, ontologyId, options = {}) {
+  const {
+    sensitiveProperties = DEFAULT_SENSITIVE_PROPERTIES,
+    objectPolicies = DEFAULT_OBJECT_POLICIES,
+    memberships = [],
+  } = options;
+
+  await db.transaction(async client => {
+    for (const { type, property } of sensitiveProperties) {
+      await db.query(
+        `INSERT INTO ${db.schema}.property_security(ontology, type, property)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (ontology, type, property) DO NOTHING`,
+        [ontologyId, type, property],
+        client,
+      );
+    }
+
+    for (const { type, policy } of objectPolicies) {
+      await db.query(
+        `INSERT INTO ${db.schema}.object_policies(ontology, type, policy)
+         VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (ontology, type) DO UPDATE SET policy = EXCLUDED.policy`,
+        [ontologyId, type, JSON.stringify(policy)],
+        client,
+      );
+    }
+
+    for (const entry of memberships) {
+      const subject = entry?.subject;
+      if (!subject) continue;
+      const groups = [...new Set(entry.groups ?? [])];
+      const markings = [...new Set(entry.markings ?? [])];
+      await db.query(
+        `DELETE FROM ${db.schema}.security_memberships WHERE subject = $1`,
+        [subject],
+        client,
+      );
+      for (const name of groups) {
+        await db.query(
+          `INSERT INTO ${db.schema}.security_memberships(subject, kind, name)
+           VALUES ($1, 'group', $2)
+           ON CONFLICT DO NOTHING`,
+          [subject, name],
+          client,
+        );
+      }
+      for (const name of markings) {
+        await db.query(
+          `INSERT INTO ${db.schema}.security_memberships(subject, kind, name)
+           VALUES ($1, 'marking', $2)
+           ON CONFLICT DO NOTHING`,
+          [subject, name],
+          client,
+        );
+      }
+    }
+  });
+}
 
 function parseEnvFile(content) {
   const parsed = {};
@@ -64,7 +214,7 @@ function sha256Buffer(text) {
   return createHash('sha256').update(String(text)).digest();
 }
 
-function createTokenVerifier(tokensDoc) {
+export function createTokenVerifier(tokensDoc) {
   const entries = [];
   for (const [alias, record] of Object.entries(tokensDoc.tokens ?? {})) {
     if (!record || typeof record.token !== 'string' || record.token.length < 16) continue;
@@ -92,7 +242,8 @@ function createTokenVerifier(tokensDoc) {
   };
 }
 
-function resolveRoleForPrincipal(matrix, principal) {
+export function resolveRoleForPrincipal(matrix, principal) {
+  if (!principal?.clientId || typeof principal.clientId !== 'string') return null;
   for (const [roleName, profile] of Object.entries(matrix.profiles ?? {})) {
     if (profile.clients?.some(entry => entry.clientId === principal.clientId)) {
       return { roleName, profile };
@@ -101,21 +252,75 @@ function resolveRoleForPrincipal(matrix, principal) {
   return null;
 }
 
+function resolveVersionedList(value, ontologyVersion) {
+  if (Array.isArray(value)) return [...value];
+  if (!value || typeof value !== 'object') return [];
+  const versionKey = ontologyVersion.startsWith('0.1.')
+    ? 'v0_1_0'
+    : ontologyVersion.startsWith('0.2.')
+      ? 'v0_2_0'
+      : 'v0_3_0';
+  if (Array.isArray(value[versionKey])) return [...value[versionKey]];
+  return [...(value.v0_3_0 ?? value.v0_2_0 ?? value.v0_1_0 ?? [])];
+}
+
 function allowedActionsFor(profile, ontologyVersion) {
-  if (Array.isArray(profile.allowedActions)) return new Set(profile.allowedActions);
-  const actions = new Set();
-  if (ontologyVersion.startsWith('0.1.')) {
-    for (const name of profile.allowedActions?.v0_1_0 ?? []) actions.add(name);
-  } else {
-    for (const name of profile.allowedActions?.v0_2_0 ?? []) actions.add(name);
+  return new Set(resolveVersionedList(profile.allowedActions, ontologyVersion));
+}
+
+function allowedScenarioActionsFor(profile, ontologyVersion) {
+  return new Set(resolveVersionedList(profile.allowedScenarioActions, ontologyVersion));
+}
+
+function allowedObjectsFor(profile, ontologyVersion) {
+  if (profile.allowedObjects !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedObjects, ontologyVersion));
   }
-  return actions;
+  return new Set();
+}
+
+function allowedInterfacesFor(profile, ontologyVersion) {
+  if (profile.allowedInterfaces !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedInterfaces, ontologyVersion));
+  }
+  return new Set();
+}
+
+function allowedLinksFor(profile, ontologyVersion) {
+  if (profile.allowedLinks !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedLinks, ontologyVersion));
+  }
+  return new Set();
+}
+
+function allowedFunctionsFor(profile, ontologyVersion) {
+  if (profile.allowedFunctions !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedFunctions, ontologyVersion));
+  }
+  return new Set();
+}
+
+function allowedServicesFor(profile, ontologyVersion) {
+  if (profile.allowedServices !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedServices, ontologyVersion));
+  }
+  return new Set();
+}
+
+function allowedMcpToolsFor(profile, ontologyVersion) {
+  if (profile.allowedMcpTools !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedMcpTools, ontologyVersion));
+  }
+  return new Set();
 }
 
 function excludedFunctionsFor(profile, ontologyId) {
   const excluded = new Set();
   const prefix = `${ontologyId}/function/`;
   for (const entry of profile.resourceGrants?.functions?.exclude ?? []) {
+    excluded.add(entry.startsWith(prefix) ? entry.slice(prefix.length) : entry);
+  }
+  for (const entry of profile.deniedFunctions ?? []) {
     excluded.add(entry.startsWith(prefix) ? entry.slice(prefix.length) : entry);
   }
   return excluded;
@@ -126,24 +331,295 @@ function normalizePath(rawPath) {
   return rawPath.length > 1 && rawPath.endsWith('/') ? rawPath.slice(0, -1) : rawPath;
 }
 
-function matchesDeniedEndpoint(deniedEndpoints, method, rawPath) {
+function matchesEndpointRule(rule, method, path) {
+  const [ruleMethod, rulePath] = rule.split(' ');
+  if (ruleMethod !== '*' && ruleMethod !== method) return false;
+  if (rulePath === path) return true;
+  if (rulePath === '/a2a' && (path === '/a2a' || path.startsWith('/a2a/'))) return true;
+  if (rulePath === '/tasks' && (path === '/tasks' || path.startsWith('/tasks/'))) return true;
+  if (rulePath === '/ontology/scenarios/:id' && /^\/ontology\/scenarios\/[^/]+$/.test(path)) return true;
+  if (rulePath === '/ontology/scenarios/:id/discard' && /^\/ontology\/scenarios\/[^/]+\/discard$/.test(path)) return true;
+  if (rulePath === '/ontology/services/:operation' && path.startsWith('/ontology/services/')) return true;
+  return false;
+}
+
+function matchesEndpointList(rules, method, rawPath) {
   const path = normalizePath(rawPath);
-  const exact = `${method} ${path}`;
-  if (deniedEndpoints.has(exact)) return true;
-  if ((path === '/a2a' || path.startsWith('/a2a/')) && deniedEndpoints.has(`${method} /a2a`)) {
-    return true;
-  }
-  if (
-    method === 'POST' &&
-    /^\/ontology\/scenarios\/[^/]+\/discard$/.test(path) &&
-    deniedEndpoints.has('POST /ontology/scenarios/:id/discard')
-  ) {
-    return true;
+  for (const rule of rules) {
+    if (matchesEndpointRule(rule, method, path)) return true;
   }
   return false;
 }
 
-function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion) {
+function collectPredicateFields(predicate, out = new Set()) {
+  if (!predicate || typeof predicate !== 'object') return out;
+  if ((predicate.op === 'all' || predicate.op === 'any') && Array.isArray(predicate.predicates)) {
+    for (const child of predicate.predicates) collectPredicateFields(child, out);
+  } else if (predicate.op === 'not' && predicate.predicate) {
+    collectPredicateFields(predicate.predicate, out);
+  } else if (typeof predicate.property === 'string') {
+    out.add(predicate.property.split('.')[0]);
+  }
+  return out;
+}
+
+function buildRowPolicyPredicate(profile, objectType) {
+  const rowPolicies = profile.rowPolicies ?? {};
+  if (objectType === 'ProjectSummary' && Array.isArray(rowPolicies.ProjectSummary?.allowedDisclosureLevels)) {
+    return {
+      op: 'in',
+      property: 'disclosureLevel',
+      values: [...rowPolicies.ProjectSummary.allowedDisclosureLevels],
+    };
+  }
+  if (objectType === 'Project' && Array.isArray(rowPolicies.Project?.allowedDataScopes)) {
+    return {
+      op: 'in',
+      property: 'dataScope',
+      values: [null, ...rowPolicies.Project.allowedDataScopes],
+    };
+  }
+  return null;
+}
+
+function injectRowPolicyIntoQuery(query, profile) {
+  if (!query || typeof query !== 'object' || typeof query.type !== 'string') return;
+  const injected = buildRowPolicyPredicate(profile, query.type);
+  if (!injected) return;
+  if (!query.filter) {
+    query.filter = injected;
+  } else {
+    query.filter = { op: 'all', predicates: [query.filter, injected] };
+  }
+}
+
+export function rowAllowedForProfile(profile, type, properties) {
+  const rowPolicies = profile.rowPolicies ?? {};
+  if (type === 'ProjectSummary' && Array.isArray(rowPolicies.ProjectSummary?.allowedDisclosureLevels)) {
+    const allowed = new Set(rowPolicies.ProjectSummary.allowedDisclosureLevels);
+    const level = properties?.disclosureLevel;
+    // Fail-closed: if disclosureLevel is missing or not in the allowlist, hide the row
+    if (typeof level !== 'string' || !allowed.has(level)) return false;
+  }
+  if (type === 'Project' && Array.isArray(rowPolicies.Project?.allowedDataScopes)) {
+    const allowed = new Set(rowPolicies.Project.allowedDataScopes);
+    const scope = properties?.dataScope;
+    // Null/omitted dataScope defaults to allowed unless explicitly restricted; any string scope must be in allowlist
+    if (scope !== undefined && scope !== null && (typeof scope !== 'string' || !allowed.has(scope))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function redactObjectForProfile(profile, item) {
+  if (!item || typeof item !== 'object' || !item.ref || !item.properties || typeof item.properties !== 'object') {
+    return item;
+  }
+  const redactedFields = profile.propertyRedactions?.[item.ref.type];
+  if (!Array.isArray(redactedFields) || redactedFields.length === 0) return item;
+  const nextProps = { ...item.properties };
+  let changed = false;
+  for (const field of redactedFields) {
+    if (Object.hasOwn(nextProps, field) && nextProps[field] !== null) {
+      nextProps[field] = null;
+      changed = true;
+    }
+  }
+  return changed ? { ...item, properties: nextProps } : item;
+}
+
+/**
+ * Create a lightweight raw object reader backed by PostgreSQL so Gateway middleware
+ * can verify row-policy attributes even on Interface queries, projected `select` queries,
+ * `follow_links` / `explore_graph` source refs, and `GetExecutiveOverview` counts.
+ */
+export function createDbPolicyReader(db, metadata, ontologyId) {
+  const runAsOwner = (owner, fn) =>
+    typeof db.withOwner === 'function' ? db.withOwner(owner, fn) : fn();
+
+  return {
+    async readRawObject(owner, ref) {
+      if (!ref?.type || !ref?.id) return null;
+      return runAsOwner(owner, async () => {
+        const active = await metadata.active(ontologyId);
+        const res = await db.query(
+          `SELECT properties FROM ${db.schema}.objects
+           WHERE projection = $1 AND owner = $2 AND type = $3 AND id = $4`,
+          [active.projection, owner, ref.type, ref.id],
+        );
+        return res.rows[0]?.properties ?? null;
+      });
+    },
+    async listRawObjectsByType(owner, type) {
+      return runAsOwner(owner, async () => {
+        const active = await metadata.active(ontologyId);
+        const res = await db.query(
+          `SELECT id, properties FROM ${db.schema}.objects
+           WHERE projection = $1 AND owner = $2 AND type = $3`,
+          [active.projection, owner, type],
+        );
+        return res.rows.map(row => ({ id: String(row.id), properties: row.properties }));
+      });
+    },
+  };
+}
+
+function wrapPolicyResponse(res, { roleName, transformFn }) {
+  const origWriteHead = res.writeHead.bind(res);
+  const origWrite = res.write.bind(res);
+  const origEnd = res.end.bind(res);
+
+  let capturedStatus = null;
+  let capturedReason = undefined;
+  let capturedHeaders = {};
+  const chunks = [];
+  let finished = false;
+
+  res.writeHead = (statusCode, reasonOrHeaders, maybeHeaders) => {
+    capturedStatus = statusCode;
+    let headersObj = null;
+    if (typeof reasonOrHeaders === 'string') {
+      capturedReason = reasonOrHeaders;
+      headersObj = maybeHeaders;
+    } else {
+      headersObj = reasonOrHeaders;
+    }
+    if (headersObj && typeof headersObj === 'object') {
+      if (Array.isArray(headersObj)) {
+        for (let i = 0; i < headersObj.length; i += 2) {
+          capturedHeaders[String(headersObj[i]).toLowerCase()] = headersObj[i + 1];
+        }
+      } else {
+        for (const [k, v] of Object.entries(headersObj)) {
+          capturedHeaders[k.toLowerCase()] = v;
+        }
+      }
+    }
+    return res;
+  };
+
+  const toBuffer = (chunk, encoding) => {
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    return Buffer.from(String(chunk), typeof encoding === 'string' ? encoding : 'utf8');
+  };
+
+  res.write = (chunk, encoding) => {
+    if (chunk !== undefined && chunk !== null) {
+      chunks.push(toBuffer(chunk, encoding));
+    }
+    return true;
+  };
+
+  res.end = (chunk, encoding, callback) => {
+    if (finished) return res;
+    finished = true;
+
+    let cb = callback;
+    let enc = encoding;
+    if (typeof chunk === 'function') {
+      cb = chunk;
+      chunk = undefined;
+      enc = undefined;
+    } else if (typeof encoding === 'function') {
+      cb = encoding;
+      enc = undefined;
+    }
+    if (chunk !== undefined && chunk !== null) {
+      chunks.push(toBuffer(chunk, enc));
+    }
+
+    const rawBuf = Buffer.concat(chunks);
+    const statusCode = capturedStatus ?? res.statusCode ?? 200;
+    const mergedHeaders = {};
+    for (const [k, v] of Object.entries(res.getHeaders())) {
+      mergedHeaders[k.toLowerCase()] = v;
+    }
+    Object.assign(mergedHeaders, capturedHeaders);
+    const contentType = String(mergedHeaders['content-type'] ?? '');
+
+    const flush = (finalStatus, outBuf, overrideContentType) => {
+      for (const name of res.getHeaderNames()) {
+        res.removeHeader(name);
+      }
+      delete mergedHeaders['content-length'];
+      delete mergedHeaders['transfer-encoding'];
+      if (overrideContentType) {
+        mergedHeaders['content-type'] = overrideContentType;
+      }
+      mergedHeaders['content-length'] = String(outBuf.length);
+      if (capturedReason !== undefined && finalStatus === statusCode) {
+        origWriteHead(finalStatus, capturedReason, mergedHeaders);
+      } else {
+        origWriteHead(finalStatus, mergedHeaders);
+      }
+      origEnd(outBuf, cb);
+    };
+
+    const failClosed = message => {
+      const failBuf = Buffer.from(
+        JSON.stringify({
+          error: message,
+          policyRole: roleName,
+        }),
+        'utf8',
+      );
+      flush(403, failBuf, 'application/json; charset=utf-8');
+    };
+
+    if (statusCode < 200 || statusCode >= 300) {
+      flush(statusCode, rawBuf);
+      return res;
+    }
+
+    // Allow empty 202/204 acks (e.g. MCP notifications/initialized)
+    if (rawBuf.length === 0 && (statusCode === 202 || statusCode === 204)) {
+      flush(statusCode, rawBuf);
+      return res;
+    }
+
+    // Fail-closed: non-JSON 2xx responses (including text/event-stream) cannot be sanitized and MUST be rejected with 403
+    if (!contentType.toLowerCase().includes('application/json')) {
+      failClosed(
+        `Policy role '${roleName}' rejected non-JSON response content-type '${contentType || '<missing>'}'`,
+      );
+      return res;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawBuf.toString('utf8'));
+    } catch {
+      failClosed(`Policy role '${roleName}' rejected malformed JSON response`);
+      return res;
+    }
+
+    Promise.resolve()
+      .then(() => transformFn(statusCode, parsed))
+      .then(result => {
+        if (!result) {
+          flush(statusCode, rawBuf);
+          return;
+        }
+        const finalStatus = result.status ?? statusCode;
+        const outBuf = Buffer.from(JSON.stringify(result.body), 'utf8');
+        flush(finalStatus, outBuf, 'application/json; charset=utf-8');
+      })
+      .catch(error => {
+        // Fail-closed: never emit unfiltered body if policy transformation fails
+        failClosed(
+          `Response policy filter failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+
+    return res;
+  };
+}
+
+export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion, options = {}) {
+  const { dbReader = null, model = null } = options;
+
   return async (req, res, next) => {
     const token = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
     if (!token) return next();
@@ -157,17 +633,29 @@ function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion
     if (!principal) return next();
 
     const resolved = resolveRoleForPrincipal(matrix, principal);
-    if (!resolved || resolved.roleName === 'operator') return next();
+
+    // P0 FAIL-CLOSED: Any authenticated token whose clientId is NOT registered in matrix MUST get 403!
+    if (!resolved) {
+      const message = `Unregistered clientId '${principal.clientId ?? '<missing>'}' is denied by fail-closed policy gate`;
+      return res.status(403).json({
+        error: message,
+        policyRole: 'unregistered',
+        clientId: principal.clientId ?? null,
+      });
+    }
 
     const { roleName, profile } = resolved;
-    const denyHttp = (message, actionName) => {
+    if (roleName === 'operator') return next();
+
+    const denyHttp = (message, details = {}) => {
       res.status(403).json({
         error: message,
         policyRole: roleName,
-        ...(actionName ? { deniedAction: actionName } : {}),
+        ...details,
       });
     };
-    const buildMcpDenyPayload = (id, message, actionName) => ({
+
+    const buildMcpDenyPayload = (id, message, details = {}) => ({
       jsonrpc: '2.0',
       id: id ?? null,
       result: {
@@ -177,112 +665,1138 @@ function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion
           status: 403,
           error: message,
           policyRole: roleName,
-          ...(actionName ? { deniedAction: actionName } : {}),
+          ...details,
         },
       },
     });
 
-    const allowedActions = allowedActionsFor(profile, ontologyVersion);
-    const deniedActions = new Set(profile.deniedActions ?? []);
-    const deniedTools = new Set(profile.deniedMcpTools ?? []);
-    const deniedEndpoints = new Set(profile.deniedHttpEndpoints ?? []);
+    const allowedObjects = allowedObjectsFor(profile, ontologyVersion);
+    const allowedInterfaces = allowedInterfacesFor(profile, ontologyVersion);
+    const allowedLinks = allowedLinksFor(profile, ontologyVersion);
+    const allowedFunctions = allowedFunctionsFor(profile, ontologyVersion);
     const excludedFunctions = excludedFunctionsFor(profile, ontologyId);
+    const allowedActions = allowedActionsFor(profile, ontologyVersion);
+    const allowedScenarioActions = allowedScenarioActionsFor(profile, ontologyVersion);
+    const deniedActions = new Set(profile.deniedActions ?? []);
+    const allowedServices = allowedServicesFor(profile, ontologyVersion);
+    const deniedServices = new Set(profile.deniedServices ?? []);
+    const allowedTools = allowedMcpToolsFor(profile, ontologyVersion);
+    const deniedTools = new Set(profile.deniedMcpTools ?? []);
+    const allowedEndpoints = Array.isArray(profile.allowedHttpEndpoints) ? profile.allowedHttpEndpoints : [];
+    const deniedEndpoints = Array.isArray(profile.deniedHttpEndpoints) ? profile.deniedHttpEndpoints : [];
+    const propertyRedactions = profile.propertyRedactions ?? {};
+    const hasPropertyRedactions = Object.values(propertyRedactions).some(
+      fields => Array.isArray(fields) && fields.length > 0,
+    );
+    const hasRowPolicies =
+      Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
+      Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes);
+    const hasDataRestrictions = hasPropertyRedactions || hasRowPolicies;
+    const allowsExecutiveOnly =
+      !Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
+      profile.rowPolicies.ProjectSummary.allowedDisclosureLevels.includes('executive_only');
 
-    const isActionDenied = actionName => {
+    const isObjectAllowed = typeName => {
+      if (!typeName || typeof typeName !== 'string') return false;
+      return allowedObjects.has('*') || allowedObjects.has(typeName);
+    };
+    const isQueryTargetAllowed = typeName => {
+      if (!typeName || typeof typeName !== 'string') return false;
+      return isObjectAllowed(typeName) || allowedInterfaces.has('*') || allowedInterfaces.has(typeName);
+    };
+    const isLinkAllowed = linkName => {
+      if (!linkName || typeof linkName !== 'string') return false;
+      return allowedLinks.has('*') || allowedLinks.has(linkName);
+    };
+    const isFunctionAllowed = fnName => {
+      if (!fnName || typeof fnName !== 'string') return false;
+      if (excludedFunctions.has('*') || excludedFunctions.has(fnName)) return false;
+      if (
+        fnName === 'GetExecutiveOverviewIncludingRestricted' &&
+        roleName !== 'operator' &&
+        roleName !== 'operator_reviewer'
+      ) {
+        return false;
+      }
+      return allowedFunctions.has(fnName);
+    };
+    const isServiceAllowed = serviceName => {
+      if (!serviceName || typeof serviceName !== 'string') return false;
+      if (deniedServices.has('*') || deniedServices.has(serviceName)) return false;
+      if (hasDataRestrictions && MACHINERY_RESTRICTED_SERVICES_SET.has(serviceName)) return false;
+      return allowedServices.has(serviceName);
+    };
+    const isToolAllowed = toolName => {
+      if (!toolName || typeof toolName !== 'string') return false;
+      if (deniedTools.has('*') || deniedTools.has(toolName)) return false;
+      if (toolName.startsWith('ontology_') && !isServiceAllowed(toolName.slice('ontology_'.length))) {
+        return false;
+      }
+      return allowedTools.has(toolName);
+    };
+    const isActionDenied = (actionName, { scenarioId } = {}) => {
       if (!actionName || typeof actionName !== 'string') return true;
       if (deniedActions.has('*') || deniedActions.has(actionName)) return true;
-      if (allowedActions.has('*')) return false;
-      return !allowedActions.has(actionName);
+      if (allowedActions.has(actionName)) return false;
+      if (scenarioId && allowedScenarioActions.has(actionName)) return false;
+      return true;
+    };
+
+    const checkScenarioSubmitPolicy = (actionName, input) => {
+      if (actionName !== 'SubmitScenarioReviewForMerge' && actionName !== 'SubmitScenarioReview') {
+        return null;
+      }
+      if (Array.isArray(input?.reviewers)) {
+        if (input.reviewers.includes(principal.owner)) {
+          return `Policy role '${roleName}' cannot invite itself as scenario reviewer`;
+        }
+        if (Array.isArray(profile.allowedScenarioReviewers) && profile.allowedScenarioReviewers.length > 0) {
+          const allowedReviewers = new Set(profile.allowedScenarioReviewers);
+          const unauthorized = input.reviewers.find(r => !allowedReviewers.has(r));
+          if (unauthorized) {
+            return `Policy role '${roleName}' cannot invite unauthorized reviewer '${unauthorized}'`;
+          }
+        }
+      }
+      if (actionName === 'SubmitScenarioReviewForMerge') {
+        const mergeAction = input?.merge?.action;
+        const allowedMergeTargets = new Set(
+          profile.allowedAuthorizedMergeActions ?? ['MergeScenarioProposal', 'ApplyMDNCompanyScenario'],
+        );
+        if (!mergeAction || !allowedMergeTargets.has(mergeAction)) {
+          return `Policy role '${roleName}' cannot authorize scenario merge action '${mergeAction ?? '<unspecified>'}'`;
+        }
+      }
+      return null;
+    };
+
+    const checkRedactedQueryOracle = (typeName, queryObj) => {
+      if (!typeName || !queryObj || typeof queryObj !== 'object') return null;
+      const redacted = new Set(propertyRedactions[typeName] ?? []);
+      if (redacted.size === 0) return null;
+      const referenced = new Set();
+      if (queryObj.where && typeof queryObj.where === 'object') {
+        for (const k of Object.keys(queryObj.where)) referenced.add(k.split('.')[0]);
+      }
+      collectPredicateFields(queryObj.filter, referenced);
+      if (Array.isArray(queryObj.orderBy)) {
+        for (const item of queryObj.orderBy) {
+          if (typeof item?.property === 'string') referenced.add(item.property.split('.')[0]);
+        }
+      }
+      for (const prop of referenced) {
+        if (redacted.has(prop)) {
+          return `Policy role '${roleName}' cannot filter or sort on redacted property '${typeName}.${prop}'`;
+        }
+      }
+      return null;
+    };
+
+    const validateAndHardenQuery = async queryObj => {
+      if (!queryObj || typeof queryObj !== 'object') {
+        return 'Query object is required';
+      }
+      if (!isQueryTargetAllowed(queryObj.type)) {
+        return `Policy role '${roleName}' is denied object/interface '${queryObj.type ?? '<unspecified>'}'`;
+      }
+      if (queryObj.from) {
+        if (!isQueryTargetAllowed(queryObj.from.object?.type)) {
+          return `Policy role '${roleName}' is denied traversal from object '${queryObj.from.object?.type ?? '<unspecified>'}'`;
+        }
+        if (!isLinkAllowed(queryObj.from.link)) {
+          return `Policy role '${roleName}' is denied link '${queryObj.from.link ?? '<unspecified>'}'`;
+        }
+        const sourceDeny = await checkSourceRowAccess(queryObj.from.object);
+        if (sourceDeny) return sourceDeny;
+      }
+      const oracleDeny = checkRedactedQueryOracle(queryObj.type, queryObj);
+      if (oracleDeny) return oracleDeny;
+      // Inject row-policy filter directly onto query so pagination/total/aggregates never include hidden rows
+      injectRowPolicyIntoQuery(queryObj, profile);
+      return null;
+    };
+
+    const checkSourceRowAccess = async refObj => {
+      if (!refObj?.type || !refObj?.id) return null;
+      if (!isObjectAllowed(refObj.type)) {
+        return `Policy role '${roleName}' is denied object type '${refObj.type}'`;
+      }
+      const hasRowPolicy =
+        (refObj.type === 'ProjectSummary' && profile.rowPolicies?.ProjectSummary) ||
+        (refObj.type === 'Project' && profile.rowPolicies?.Project);
+      if (!hasRowPolicy || !dbReader) return null;
+      const rawProps = await dbReader.readRawObject(principal.owner, refObj);
+      if (rawProps && !rowAllowedForProfile(profile, refObj.type, rawProps)) {
+        return `Object policy denied access to ${refObj.type}:${refObj.id}`;
+      }
+      return null;
+    };
+
+    const KNOWN_INTERFACES = new Set(['ProvenanceTracked', 'Accountable', 'Blockable', 'Scenario', 'ProcessLog']);
+    const isInterfaceType = typeName => {
+      if (!typeName || typeof typeName !== 'string') return false;
+      if (model?.interfaces) return model.interfaces.has(typeName);
+      return KNOWN_INTERFACES.has(typeName);
+    };
+    const concreteTypesFor = typeName => {
+      if (!typeName || typeof typeName !== 'string') return [];
+      if (model && typeof model.concreteTypes === 'function') {
+        try {
+          return [...model.concreteTypes(typeName)];
+        } catch {
+          return [];
+        }
+      }
+      return isInterfaceType(typeName) ? [] : [typeName];
+    };
+    const resolveNavTargets = (sourceTypes, linkName, asInterface) => {
+      const targets = new Set();
+      if (!model) return targets;
+      const candidates = sourceTypes.size > 0
+        ? [...sourceTypes]
+        : [...(model.objects?.keys?.() ?? [])];
+      if (asInterface && model.interfaces?.has(asInterface)) {
+        const ifaceLink = model.interfaces.get(asInterface)?.links?.[linkName];
+        if (ifaceLink?.target) {
+          for (const t of concreteTypesFor(ifaceLink.target)) targets.add(t);
+        }
+      }
+      for (const srcType of candidates) {
+        if (typeof model.navigation === 'function') {
+          try {
+            const nav = model.navigation(srcType, linkName);
+            if (nav?.target) {
+              for (const t of concreteTypesFor(nav.target)) targets.add(t);
+            }
+          } catch {
+            // Link nav name does not exist on this source type
+          }
+        }
+      }
+      if (targets.size === 0 && model.links) {
+        for (const linkDef of model.links.values()) {
+          if (linkDef.from?.name === linkName && linkDef.to?.type) targets.add(linkDef.to.type);
+          if (linkDef.to?.name === linkName && linkDef.from?.type) targets.add(linkDef.from.type);
+          if (linkDef.apiName === linkName) {
+            if (linkDef.from?.type) targets.add(linkDef.from.type);
+            if (linkDef.to?.type) targets.add(linkDef.to.type);
+          }
+        }
+      }
+      return targets;
+    };
+
+    const rowProtectedTypes = new Set();
+    if (Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels)) {
+      rowProtectedTypes.add('ProjectSummary');
+    }
+    if (Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes)) {
+      rowProtectedTypes.add('Project');
+    }
+
+    const createSetStats = () => ({
+      referencedTypes: new Set(),
+      traversedTypes: new Set(),
+      interfaceNames: new Set(),
+      hasTraverse: false,
+      hasInterfaceQuery: false,
+      unresolvedTraverse: false,
+    });
+
+    const validateAndHardenSetExpression = async (expr, stats = createSetStats()) => {
+      if (!expr || typeof expr !== 'object') {
+        return { error: 'Invalid object set expression', outputTypes: new Set() };
+      }
+      switch (expr.op) {
+        case 'query': {
+          const err = await validateAndHardenQuery(expr.query);
+          if (err) return { error: err, outputTypes: new Set() };
+          const qType = expr.query?.type;
+          const outputTypes = new Set();
+          if (typeof qType === 'string') {
+            if (isInterfaceType(qType)) {
+              stats.hasInterfaceQuery = true;
+              stats.interfaceNames.add(qType);
+              for (const concrete of concreteTypesFor(qType)) {
+                stats.referencedTypes.add(concrete);
+                outputTypes.add(concrete);
+              }
+            } else {
+              stats.referencedTypes.add(qType);
+              outputTypes.add(qType);
+            }
+          }
+          return { error: null, outputTypes };
+        }
+        case 'refs': {
+          const outputTypes = new Set();
+          for (const refObj of expr.objects ?? []) {
+            if (!isObjectAllowed(refObj?.type)) {
+              return {
+                error: `Policy role '${roleName}' is denied object type '${refObj?.type ?? '<unspecified>'}'`,
+                outputTypes: new Set(),
+              };
+            }
+            stats.referencedTypes.add(refObj.type);
+            outputTypes.add(refObj.type);
+            const sourceDeny = await checkSourceRowAccess(refObj);
+            if (sourceDeny) return { error: sourceDeny, outputTypes: new Set() };
+          }
+          return { error: null, outputTypes };
+        }
+        case 'traverse': {
+          stats.hasTraverse = true;
+          const inner = await validateAndHardenSetExpression(expr.set, stats);
+          if (inner.error) return inner;
+          let currentTypes = new Set(inner.outputTypes);
+          for (const step of expr.path ?? []) {
+            if (!isLinkAllowed(step?.link)) {
+              return {
+                error: `Policy role '${roleName}' is denied link '${step?.link ?? '<unspecified>'}'`,
+                outputTypes: new Set(),
+              };
+            }
+            const nextTypes = resolveNavTargets(currentTypes, step.link, step.as);
+            if (nextTypes.size === 0) {
+              stats.unresolvedTraverse = true;
+            } else {
+              for (const targetType of nextTypes) {
+                if (!isObjectAllowed(targetType)) {
+                  return {
+                    error: `Policy role '${roleName}' is denied traversed object type '${targetType}' via link '${step.link}'`,
+                    outputTypes: new Set(),
+                  };
+                }
+                stats.referencedTypes.add(targetType);
+                stats.traversedTypes.add(targetType);
+              }
+            }
+            currentTypes = nextTypes;
+          }
+          return { error: null, outputTypes: currentTypes };
+        }
+        case 'union':
+        case 'intersection': {
+          const combined = new Set();
+          for (const child of expr.sets ?? []) {
+            const res = await validateAndHardenSetExpression(child, stats);
+            if (res.error) return res;
+            for (const t of res.outputTypes) combined.add(t);
+          }
+          return { error: null, outputTypes: combined };
+        }
+        case 'difference': {
+          const leftRes = await validateAndHardenSetExpression(expr.left, stats);
+          if (leftRes.error) return leftRes;
+          const rightRes = await validateAndHardenSetExpression(expr.right, stats);
+          if (rightRes.error) return rightRes;
+          return { error: null, outputTypes: leftRes.outputTypes };
+        }
+        case 'machinery': {
+          const targetType = expr.analysis?.type;
+          if (targetType && !isObjectAllowed(targetType)) {
+            return {
+              error: `Policy role '${roleName}' is denied machinery type '${targetType}'`,
+              outputTypes: new Set(),
+            };
+          }
+          const outputTypes = new Set();
+          if (targetType) {
+            stats.referencedTypes.add(targetType);
+            outputTypes.add(targetType);
+          }
+          return { error: null, outputTypes };
+        }
+        case 'saved':
+          return {
+            error: `Policy role '${roleName}' cannot evaluate arbitrary saved sets across policy boundaries`,
+            outputTypes: new Set(),
+          };
+        default:
+          return {
+            error: `Unsupported object set operation '${expr.op}'`,
+            outputTypes: new Set(),
+          };
+      }
+    };
+
+    const checkAggregatePolicy = (input, stats) => {
+      // 1. Block redacted-property leaks (including via traverse / Interface queries!)
+      const props = new Set();
+      for (const field of input?.groupBy ?? []) {
+        if (typeof field === 'string') props.add(field.split('.')[0]);
+      }
+      for (const metric of Object.values(input?.metrics ?? {})) {
+        if (typeof metric?.property === 'string') props.add(metric.property.split('.')[0]);
+      }
+      const typesToCheck = new Set(stats.referencedTypes);
+      if (
+        stats.hasTraverse ||
+        stats.hasInterfaceQuery ||
+        stats.unresolvedTraverse ||
+        typesToCheck.size === 0
+      ) {
+        for (const t of Object.keys(propertyRedactions)) typesToCheck.add(t);
+      }
+      for (const typeName of typesToCheck) {
+        const redacted = new Set(propertyRedactions[typeName] ?? []);
+        for (const prop of props) {
+          if (redacted.has(prop)) {
+            return `Policy role '${roleName}' cannot aggregate or group by redacted property '${typeName}.${prop}'`;
+          }
+        }
+      }
+
+      // 2. Block row-policy bypasses in SQL aggregate_set (traverse or Interface spanning row-protected types)
+      if (rowProtectedTypes.size > 0) {
+        if (stats.hasInterfaceQuery) {
+          for (const ifaceName of stats.interfaceNames) {
+            const concretes = concreteTypesFor(ifaceName);
+            const hitsProtected =
+              concretes.length === 0 || concretes.some(t => rowProtectedTypes.has(t));
+            if (hitsProtected) {
+              return `Policy role '${roleName}' cannot run aggregate_set over interface '${ifaceName}' spanning row-policy-protected types`;
+            }
+          }
+        }
+        if (stats.hasTraverse) {
+          if (stats.unresolvedTraverse || stats.traversedTypes.size === 0) {
+            return `Policy role '${roleName}' cannot run aggregate_set over unresolved traverse when row policies are active`;
+          }
+          for (const t of stats.traversedTypes) {
+            if (rowProtectedTypes.has(t)) {
+              return `Policy role '${roleName}' cannot run aggregate_set over traverse reaching row-policy-protected type '${t}'`;
+            }
+          }
+        }
+        if (input?.view && isInterfaceType(input.view)) {
+          const concretes = concreteTypesFor(input.view);
+          if (concretes.length === 0 || concretes.some(t => rowProtectedTypes.has(t))) {
+            return `Policy role '${roleName}' cannot run aggregate_set with interface view '${input.view}' spanning row-policy-protected types`;
+          }
+        }
+      }
+      return null;
+    };
+
+    const ensurePolicyPropsForItem = async item => {
+      if (!item?.ref?.type || !item?.ref?.id) return item?.properties ?? null;
+      const props = item.properties ?? {};
+      if (
+        item.ref.type === 'ProjectSummary' &&
+        profile.rowPolicies?.ProjectSummary &&
+        typeof props.disclosureLevel !== 'string' &&
+        dbReader
+      ) {
+        const raw = await dbReader.readRawObject(principal.owner, item.ref);
+        return raw ? { ...props, disclosureLevel: raw.disclosureLevel } : props;
+      }
+      if (
+        item.ref.type === 'Project' &&
+        profile.rowPolicies?.Project &&
+        !Object.hasOwn(props, 'dataScope') &&
+        dbReader
+      ) {
+        const raw = await dbReader.readRawObject(principal.owner, item.ref);
+        return raw ? { ...props, dataScope: raw.dataScope } : props;
+      }
+      return props;
+    };
+
+    const redactPropertiesMap = (typeName, props) => {
+      if (!props || typeof props !== 'object' || Array.isArray(props)) return props;
+      const redactedFields = propertyRedactions[typeName];
+      if (!Array.isArray(redactedFields) || redactedFields.length === 0) return props;
+      const nextProps = { ...props };
+      let changed = false;
+      for (const field of redactedFields) {
+        if (Object.hasOwn(nextProps, field) && nextProps[field] !== null) {
+          nextProps[field] = null;
+          changed = true;
+        }
+      }
+      return changed ? nextProps : props;
+    };
+
+    const extractObjectRecord = node => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+      if (
+        node.ref &&
+        typeof node.ref === 'object' &&
+        typeof node.ref.type === 'string' &&
+        typeof node.ref.id === 'string' &&
+        node.properties &&
+        typeof node.properties === 'object' &&
+        !Array.isArray(node.properties)
+      ) {
+        return { kind: 'ref', type: node.ref.type, id: node.ref.id, properties: node.properties };
+      }
+      if (
+        typeof node.type === 'string' &&
+        typeof node.id === 'string' &&
+        node.properties &&
+        typeof node.properties === 'object' &&
+        !Array.isArray(node.properties)
+      ) {
+        return { kind: 'flat', type: node.type, id: node.id, properties: node.properties };
+      }
+      return null;
+    };
+
+    const isRefVisibleByRowPolicy = async (refObj, inlineProps = {}) => {
+      if (!refObj?.type || !refObj?.id) return true;
+      if (!isObjectAllowed(refObj.type)) return false;
+      const policyProps = await ensurePolicyPropsForItem({ ref: refObj, properties: inlineProps });
+      return rowAllowedForProfile(profile, refObj.type, policyProps);
+    };
+
+    /**
+     * Generic recursive response sanitizer for all restricted profiles.
+     * - Drops object records (`{ ref: { type, id }, properties }` or `{ type, id, properties }`)
+     *   failing allowedObjects or rowPolicies (and returns `{ denied: true }` if root single object fails).
+     * - Nulls out any redacted properties per `propertyRedactions` recursively.
+     * - Filters explore_graph edges whose endpoints or link types were dropped.
+     * - Adjusts pagination `total` / `count` when items are dropped.
+     */
+    const sanitizeNode = async (node, isRoot) => {
+      if (node === null || node === undefined || typeof node !== 'object') {
+        return { denied: false, dropped: false, value: node };
+      }
+
+      if (Array.isArray(node)) {
+        const out = [];
+        let droppedCount = 0;
+        for (const el of node) {
+          const res = await sanitizeNode(el, false);
+          if (res.denied || res.dropped) {
+            droppedCount += 1;
+            continue;
+          }
+          out.push(res.value);
+        }
+        return { denied: false, dropped: false, value: out, droppedCount };
+      }
+
+      // 1. Object record (`{ ref: { type, id }, properties }` or `{ type, id, properties }`)
+      const rec = extractObjectRecord(node);
+      if (rec) {
+        if (!isObjectAllowed(rec.type)) {
+          if (isRoot) {
+            return {
+              denied: true,
+              dropped: true,
+              message: `Policy role '${roleName}' is denied object type '${rec.type}'`,
+            };
+          }
+          return { denied: false, dropped: true, value: undefined };
+        }
+        const policyProps = await ensurePolicyPropsForItem({
+          ref: { type: rec.type, id: rec.id },
+          properties: rec.properties,
+        });
+        if (!rowAllowedForProfile(profile, rec.type, policyProps)) {
+          if (isRoot) {
+            return { denied: true, dropped: true, message: 'Object policy denied access' };
+          }
+          return { denied: false, dropped: true, value: undefined };
+        }
+        const redactedProps = redactPropertiesMap(rec.type, rec.properties);
+        const sanitizedProps = (await sanitizeNode(redactedProps, false)).value;
+        const next = {};
+        for (const [k, v] of Object.entries(node)) {
+          if (k === 'properties') {
+            next.properties = sanitizedProps;
+          } else {
+            const child = await sanitizeNode(v, false);
+            next[k] = child.dropped || child.denied ? null : child.value;
+          }
+        }
+        return { denied: false, dropped: false, value: next };
+      }
+
+      // 2. Non-record flat projection / scenario-diff object checks
+      if (!isRoot) {
+        if (
+          node.ref &&
+          typeof node.ref === 'object' &&
+          typeof node.ref.type === 'string' &&
+          typeof node.ref.id === 'string'
+        ) {
+          if (
+            (node.ref.type === 'ProjectSummary' && profile.rowPolicies?.ProjectSummary) ||
+            (node.ref.type === 'Project' && profile.rowPolicies?.Project) ||
+            !isObjectAllowed(node.ref.type)
+          ) {
+            const visible = await isRefVisibleByRowPolicy(node.ref, node);
+            if (!visible) return { denied: false, dropped: true, value: undefined };
+          }
+        }
+        if (
+          node.projectRef &&
+          typeof node.projectRef === 'object' &&
+          node.projectRef.type === 'Project' &&
+          typeof node.projectRef.id === 'string' &&
+          profile.rowPolicies?.Project &&
+          dbReader
+        ) {
+          const visible = await isRefVisibleByRowPolicy(node.projectRef, {});
+          if (!visible) return { denied: false, dropped: true, value: undefined };
+        }
+      }
+
+      // 3. Graph response `{ nodes, edges }`
+      if (Array.isArray(node.nodes) && Array.isArray(node.edges)) {
+        const nodesRes = await sanitizeNode(node.nodes, false);
+        const nodes = nodesRes.value;
+        const allowedKeys = new Set(
+          nodes
+            .map(n => {
+              const r = extractObjectRecord(n);
+              return r ? `${r.type}:${r.id}` : null;
+            })
+            .filter(Boolean),
+        );
+        const edges = node.edges.filter(
+          e =>
+            allowedKeys.has(`${e.from?.type}:${e.from?.id}`) &&
+            allowedKeys.has(`${e.to?.type}:${e.to?.id}`) &&
+            (isLinkAllowed(e.type) || isLinkAllowed(e.name)),
+        );
+        const next = { ...node, nodes, edges };
+        return { denied: false, dropped: false, value: next };
+      }
+
+      // 4. Generic plain object recursion (including scenario diff `before`/`after` redaction)
+      const diffRefType =
+        node.ref && typeof node.ref === 'object' && typeof node.ref.type === 'string'
+          ? node.ref.type
+          : null;
+      const next = {};
+      let itemsDroppedCount = 0;
+      for (const [k, v] of Object.entries(node)) {
+        if (diffRefType && (k === 'before' || k === 'after') && v && typeof v === 'object' && !Array.isArray(v)) {
+          const redacted = redactPropertiesMap(diffRefType, v);
+          const child = await sanitizeNode(redacted, false);
+          next[k] = child.dropped || child.denied ? null : child.value;
+          continue;
+        }
+        const child = await sanitizeNode(v, false);
+        if (k === 'items' && typeof child.droppedCount === 'number') {
+          itemsDroppedCount = child.droppedCount;
+        }
+        next[k] = child.dropped || child.denied ? null : child.value;
+      }
+      if (itemsDroppedCount > 0 && Array.isArray(next.items)) {
+        if (typeof next.total === 'number') {
+          next.total = Math.max(0, next.total - itemsDroppedCount);
+        }
+        if (typeof next.count === 'number') {
+          next.count = next.items.length;
+        }
+      }
+      return { denied: false, dropped: false, value: next };
+    };
+
+    const sanitizePayload = async payload => sanitizeNode(payload, true);
+
+    const filterMachineryProcesses = data => {
+      if (!data || typeof data !== 'object' || !Array.isArray(data.items)) return data;
+      return {
+        ...data,
+        items: data.items.filter(
+          item => isObjectAllowed(item?.type) && isObjectAllowed(item?.objectType),
+        ),
+      };
+    };
+
+    const filterOntologyDocument = doc => {
+      if (!doc || typeof doc !== 'object') return doc;
+      const next = structuredClone(doc);
+      if (Array.isArray(next.objectTypes)) {
+        next.objectTypes = next.objectTypes.filter(t => isObjectAllowed(t.apiName));
+      }
+      if (Array.isArray(next.interfaceTypes) && !allowedObjects.has('*') && !allowedInterfaces.has('*')) {
+        next.interfaceTypes = next.interfaceTypes.filter(i => allowedInterfaces.has(i.apiName));
+      }
+      const visibleObjects = new Set((next.objectTypes ?? []).map(t => t.apiName));
+      if (Array.isArray(next.linkTypes)) {
+        next.linkTypes = next.linkTypes.filter(
+          l =>
+            visibleObjects.has(l.from?.type) &&
+            visibleObjects.has(l.to?.type) &&
+            (isLinkAllowed(l.apiName) || isLinkAllowed(l.from?.name) || isLinkAllowed(l.to?.name)),
+        );
+      }
+      if (Array.isArray(next.functionTypes)) {
+        next.functionTypes = next.functionTypes.filter(f => !f.edits && isFunctionAllowed(f.apiName));
+      }
+      if (Array.isArray(next.actionTypes)) {
+        next.actionTypes = next.actionTypes.filter(
+          a => !isActionDenied(a.apiName) || !isActionDenied(a.apiName, { scenarioId: 'scenario' }),
+        );
+      }
+      return next;
+    };
+
+    const filterDescribeResult = data => {
+      if (!data || typeof data !== 'object') return data;
+      // Full ontology document
+      if (Array.isArray(data.objectTypes)) return filterOntologyDocument(data);
+      // Compact ontologyIndex / discoverOntology result
+      const next = structuredClone(data);
+      if (Array.isArray(next.objects)) {
+        next.objects = next.objects.filter(name => isObjectAllowed(typeof name === 'string' ? name : name?.apiName));
+      }
+      if (Array.isArray(next.interfaces) && !allowedObjects.has('*') && !allowedInterfaces.has('*')) {
+        next.interfaces = next.interfaces.filter(name => allowedInterfaces.has(typeof name === 'string' ? name : name?.apiName));
+      }
+      if (Array.isArray(next.links)) {
+        next.links = next.links.filter(name => isLinkAllowed(typeof name === 'string' ? name : name?.apiName));
+      }
+      if (Array.isArray(next.functions)) {
+        next.functions = next.functions.filter(name => isFunctionAllowed(typeof name === 'string' ? name : name?.apiName));
+      }
+      if (Array.isArray(next.actions)) {
+        next.actions = next.actions.filter(entry => {
+          const name = typeof entry === 'string' ? entry : entry?.apiName;
+          return !isActionDenied(name) || !isActionDenied(name, { scenarioId: 'scenario' });
+        });
+      }
+      if (Array.isArray(next.matches)) {
+        next.matches = next.matches.filter(item => {
+          if (item.kind === 'object') return isObjectAllowed(item.apiName);
+          if (item.kind === 'interface') return isQueryTargetAllowed(item.apiName);
+          if (item.kind === 'link') return isLinkAllowed(item.apiName);
+          if (item.kind === 'function') return isFunctionAllowed(item.apiName);
+          if (item.kind === 'action') return !isActionDenied(item.apiName) || !isActionDenied(item.apiName, { scenarioId: 'scenario' });
+          return true;
+        });
+      }
+      return next;
+    };
+
+    const filterFunctionOutput = async (fnName, fnInput, data) => {
+      if (!data || typeof data !== 'object') return data;
+      const next = structuredClone(data);
+      if (fnName === 'GetExecutiveOverview' && !allowsExecutiveOnly) {
+        if (Array.isArray(next.activeProjectSummaries)) {
+          next.activeProjectSummaries = next.activeProjectSummaries.filter(
+            item => rowAllowedForProfile(profile, 'ProjectSummary', item.properties ?? item),
+          );
+          if (typeof next.activeProjectSummariesCount === 'number') {
+            next.activeProjectSummariesCount = next.activeProjectSummaries.length;
+          }
+        } else if (typeof next.activeProjectSummariesCount === 'number' && dbReader) {
+          const refMs = Date.parse(fnInput?.referenceTime ?? next.generatedAt ?? new Date().toISOString());
+          const allSummaries = await dbReader.listRawObjectsByType(principal.owner, 'ProjectSummary');
+          next.activeProjectSummariesCount = allSummaries.filter(row => {
+            const p = row.properties;
+            if (!p || p.status !== 'active') return false;
+            if (p.expiresAt && Date.parse(p.expiresAt) <= refMs) return false;
+            return rowAllowedForProfile(profile, 'ProjectSummary', p);
+          }).length;
+        }
+      }
+      const outcome = await sanitizePayload(next);
+      return outcome.denied ? null : outcome.value;
     };
 
     const reqPath = normalizePath(req.path);
 
-    // 1. Enforce denied HTTP endpoints (including /a2a, /tasks, /ontology/function-artifacts, /ontology/scenarios, etc.)
-    if (matchesDeniedEndpoint(deniedEndpoints, req.method, reqPath)) {
+    // 0. Reject SSE / text/event-stream requests for restricted profiles
+    const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+    const wantsSse = acceptHeader.includes('text/event-stream');
+    const wantsJson = acceptHeader.includes('application/json');
+    if (wantsSse && (reqPath !== '/mcp' || !wantsJson)) {
+      return denyHttp(`Policy role '${roleName}' is denied streaming (text/event-stream) responses`);
+    }
+
+    // 1. Default-deny HTTP endpoint allowlist + explicit denylist
+    if (matchesEndpointList(deniedEndpoints, req.method, reqPath)) {
       return denyHttp(`Policy role '${roleName}' is denied endpoint '${req.method} ${reqPath}'`);
     }
+    if (allowedEndpoints.length === 0 || !matchesEndpointList(allowedEndpoints, req.method, reqPath)) {
+      return denyHttp(`Policy role '${roleName}' is not allowlisted for endpoint '${req.method} ${reqPath}'`);
+    }
 
-    // 2. Enforce action-level policy on HTTP POST /ontology/actions
+    // Prevent switching ontology away from pinned ontologyId on restricted profiles
+    if (typeof req.query?.ontology === 'string' && req.query.ontology !== ontologyId) {
+      return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query.ontology}'`);
+    }
+
+    // 2. GET /ontology -> filter returned Ontology document to role's minimal subset
+    if (req.method === 'GET' && reqPath === '/ontology') {
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => ({ body: filterOntologyDocument(body) }),
+      });
+      return next();
+    }
+
+    // 3. POST /ontology/query -> enforce Object/Interface/Link allowlist, oracle block, generic sanitizer
+    if (req.method === 'POST' && reqPath === '/ontology/query') {
+      const err = await validateAndHardenQuery(req.body?.query);
+      if (err) return denyHttp(err);
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const outcome = await sanitizePayload(body);
+          if (outcome.denied) {
+            return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+          }
+          return { body: outcome.value };
+        },
+      });
+      return next();
+    }
+
+    // 4. POST /ontology/actions -> enforce live vs scenario action allowlist, interface-action block, review policy
     if (req.method === 'POST' && reqPath === '/ontology/actions') {
+      if (req.body?.interface) {
+        return denyHttp(`Policy role '${roleName}' is denied unmapped interface action invocation`);
+      }
       const actionName = req.body?.action;
-      if (isActionDenied(actionName)) {
+      const scenarioId = req.body?.scenarioId;
+      if (isActionDenied(actionName, { scenarioId })) {
         return denyHttp(
           `Policy role '${roleName}' is denied action '${actionName ?? '<unspecified>'}'`,
-          actionName,
+          { deniedAction: actionName ?? null },
         );
       }
+      const scenarioSubmitErr = checkScenarioSubmitPolicy(actionName, req.body?.input);
+      if (scenarioSubmitErr) {
+        return denyHttp(scenarioSubmitErr, { deniedAction: actionName });
+      }
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const outcome = await sanitizePayload(body);
+          if (outcome.denied) {
+            return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+          }
+          return { body: outcome.value };
+        },
+      });
       return next();
     }
 
-    // 3. Enforce function-level policy on HTTP POST /ontology/functions
+    // 5. POST /ontology/functions -> enforce default-deny Function allowlist + generic sanitizer
     if (req.method === 'POST' && reqPath === '/ontology/functions') {
       const fnName = req.body?.function;
-      if (typeof fnName === 'string' && excludedFunctions.has(fnName)) {
-        return denyHttp(`Policy role '${roleName}' is denied function '${fnName}'`);
+      if (!isFunctionAllowed(fnName)) {
+        return denyHttp(`Policy role '${roleName}' is denied function '${fnName ?? '<unspecified>'}'`);
       }
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const filtered = await filterFunctionOutput(fnName, req.body?.input, body);
+          if (filtered === null) {
+            return { status: 403, body: { error: 'Object policy denied access', policyRole: roleName } };
+          }
+          return { body: filtered };
+        },
+      });
       return next();
     }
 
-    // 4. Enforce service-level policy on HTTP POST /ontology/services/:operation
+    // 6. POST /ontology/services/:operation -> default-deny service allowlist + operation checks + generic sanitizer
     if (req.method === 'POST' && reqPath.startsWith('/ontology/services/')) {
       const operation = reqPath.slice('/ontology/services/'.length);
-      if (deniedTools.has('ontology_' + operation)) {
+      if (!isServiceAllowed(operation)) {
         return denyHttp(`Policy role '${roleName}' is denied service '${operation}'`);
       }
-      if (operation === 'validate_action' && isActionDenied(req.body?.action)) {
-        return denyHttp(
-          `Policy role '${roleName}' is denied validating action '${req.body?.action ?? '<unspecified>'}'`,
-          req.body?.action,
-        );
+      if (operation === 'validate_action') {
+        if (req.body?.interface || isActionDenied(req.body?.action, { scenarioId: req.body?.scenarioId })) {
+          return denyHttp(
+            `Policy role '${roleName}' is denied validating action '${req.body?.action ?? '<unspecified>'}'`,
+            { deniedAction: req.body?.action ?? null },
+          );
+        }
+      } else if (operation === 'read_object') {
+        if (!isObjectAllowed(req.body?.object?.type)) {
+          return denyHttp(`Policy role '${roleName}' is denied object type '${req.body?.object?.type ?? '<unspecified>'}'`);
+        }
+      } else if (operation === 'follow_links') {
+        if (!isObjectAllowed(req.body?.object?.type)) {
+          return denyHttp(`Policy role '${roleName}' is denied object type '${req.body?.object?.type ?? '<unspecified>'}'`);
+        }
+        if (!isLinkAllowed(req.body?.link)) {
+          return denyHttp(`Policy role '${roleName}' is denied link '${req.body?.link ?? '<unspecified>'}'`);
+        }
+        const srcErr = await checkSourceRowAccess(req.body?.object);
+        if (srcErr) return denyHttp(srcErr);
+      } else if (operation === 'explore_graph') {
+        if (!isObjectAllowed(req.body?.object?.type)) {
+          return denyHttp(`Policy role '${roleName}' is denied object type '${req.body?.object?.type ?? '<unspecified>'}'`);
+        }
+        const srcErr = await checkSourceRowAccess(req.body?.object);
+        if (srcErr) return denyHttp(srcErr);
+      } else if (operation === 'evaluate_set') {
+        if (req.body?.view && !isQueryTargetAllowed(req.body.view)) {
+          return denyHttp(`Policy role '${roleName}' is denied view '${req.body.view}'`);
+        }
+        const { error: setErr } = await validateAndHardenSetExpression(req.body?.set);
+        if (setErr) return denyHttp(setErr);
+      } else if (operation === 'aggregate_set') {
+        if (req.body?.view && !isQueryTargetAllowed(req.body.view)) {
+          return denyHttp(`Policy role '${roleName}' is denied view '${req.body.view}'`);
+        }
+        const stats = createSetStats();
+        const { error: setErr } = await validateAndHardenSetExpression(req.body?.set, stats);
+        if (setErr) return denyHttp(setErr);
+        const aggErr = checkAggregatePolicy(req.body, stats);
+        if (aggErr) return denyHttp(aggErr);
+      } else if (operation === 'invite_scenario_reviewers') {
+        if (Array.isArray(req.body?.reviewers) && req.body.reviewers.includes(principal.owner)) {
+          return denyHttp(`Policy role '${roleName}' cannot invite itself as scenario reviewer`);
+        }
       }
+
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const pre = operation === 'machinery_processes' ? filterMachineryProcesses(body) : body;
+          const outcome = await sanitizePayload(pre);
+          if (outcome.denied) {
+            return {
+              status: 403,
+              body: { error: outcome.message, policyRole: roleName },
+            };
+          }
+          return { body: outcome.value };
+        },
+      });
       return next();
     }
 
-    // 5. Enforce tool/action/function policy on MCP POST /mcp (supports single and batch JSON-RPC calls)
+    // 7. POST /mcp -> default-deny MCP tool allowlist + batch hardening + generic sanitizer (structuredContent & content[].text)
     if (req.method === 'POST' && reqPath === '/mcp') {
-      const evaluateRpc = rpc => {
+      const evaluateRpc = async rpc => {
         if (!rpc || typeof rpc !== 'object' || rpc.method !== 'tools/call') return null;
         const toolName = rpc.params?.name;
         const toolArgs = rpc.params?.arguments ?? {};
-        if (deniedTools.has(toolName)) {
-          return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied MCP tool '${toolName}'`);
+        if (!isToolAllowed(toolName)) {
+          return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied MCP tool '${toolName ?? '<unspecified>'}'`);
+        }
+        if (
+          (typeof toolArgs._ontology === 'string' && toolArgs._ontology !== ontologyId) ||
+          (typeof toolArgs.ontology === 'string' && toolArgs.ontology !== ontologyId)
+        ) {
+          return buildMcpDenyPayload(
+            rpc.id,
+            `Policy role '${roleName}' is denied ontology '${toolArgs._ontology ?? toolArgs.ontology}'`,
+          );
         }
         if (toolName === 'apply_ontology_action' || toolName === 'ontology_validate_action') {
+          if (toolArgs.interface) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied unmapped interface action invocation`);
+          }
           const actionName = toolArgs.action;
-          if (isActionDenied(actionName)) {
+          const scenarioId = toolArgs.scenarioId;
+          if (isActionDenied(actionName, { scenarioId })) {
             return buildMcpDenyPayload(
               rpc.id,
               `Policy role '${roleName}' is denied action '${actionName ?? '<unspecified>'}'`,
-              actionName,
+              { deniedAction: actionName ?? null },
             );
           }
-        }
-        if (toolName === 'evaluate_ontology' || toolName === 'stream_ontology_function') {
+          const scenarioSubmitErr = checkScenarioSubmitPolicy(actionName, toolArgs.input);
+          if (scenarioSubmitErr) {
+            return buildMcpDenyPayload(rpc.id, scenarioSubmitErr, { deniedAction: actionName });
+          }
+        } else if (toolName === 'evaluate_ontology' || toolName === 'stream_ontology_function') {
           const fnName = toolArgs.function;
-          if (typeof fnName === 'string' && excludedFunctions.has(fnName)) {
-            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied function '${fnName}'`);
+          if (!isFunctionAllowed(fnName)) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied function '${fnName ?? '<unspecified>'}'`);
+          }
+        } else if (toolName === 'query_ontology') {
+          const err = await validateAndHardenQuery(toolArgs.query);
+          if (err) return buildMcpDenyPayload(rpc.id, err);
+        } else if (toolName === 'ontology_read_object') {
+          if (!isObjectAllowed(toolArgs.object?.type)) {
+            return buildMcpDenyPayload(
+              rpc.id,
+              `Policy role '${roleName}' is denied object type '${toolArgs.object?.type ?? '<unspecified>'}'`,
+            );
+          }
+        } else if (toolName === 'ontology_follow_links') {
+          if (!isObjectAllowed(toolArgs.object?.type)) {
+            return buildMcpDenyPayload(
+              rpc.id,
+              `Policy role '${roleName}' is denied object type '${toolArgs.object?.type ?? '<unspecified>'}'`,
+            );
+          }
+          if (!isLinkAllowed(toolArgs.link)) {
+            return buildMcpDenyPayload(
+              rpc.id,
+              `Policy role '${roleName}' is denied link '${toolArgs.link ?? '<unspecified>'}'`,
+            );
+          }
+          const srcErr = await checkSourceRowAccess(toolArgs.object);
+          if (srcErr) return buildMcpDenyPayload(rpc.id, srcErr);
+        } else if (toolName === 'ontology_explore_graph') {
+          if (!isObjectAllowed(toolArgs.object?.type)) {
+            return buildMcpDenyPayload(
+              rpc.id,
+              `Policy role '${roleName}' is denied object type '${toolArgs.object?.type ?? '<unspecified>'}'`,
+            );
+          }
+          const srcErr = await checkSourceRowAccess(toolArgs.object);
+          if (srcErr) return buildMcpDenyPayload(rpc.id, srcErr);
+        } else if (toolName === 'ontology_evaluate_set') {
+          if (toolArgs.view && !isQueryTargetAllowed(toolArgs.view)) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied view '${toolArgs.view}'`);
+          }
+          const { error: setErr } = await validateAndHardenSetExpression(toolArgs.set);
+          if (setErr) return buildMcpDenyPayload(rpc.id, setErr);
+        } else if (toolName === 'ontology_aggregate_set') {
+          if (toolArgs.view && !isQueryTargetAllowed(toolArgs.view)) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied view '${toolArgs.view}'`);
+          }
+          const stats = createSetStats();
+          const { error: setErr } = await validateAndHardenSetExpression(toolArgs.set, stats);
+          if (setErr) return buildMcpDenyPayload(rpc.id, setErr);
+          const aggErr = checkAggregatePolicy(toolArgs, stats);
+          if (aggErr) return buildMcpDenyPayload(rpc.id, aggErr);
+        } else if (toolName === 'ontology_invite_scenario_reviewers') {
+          if (Array.isArray(toolArgs.reviewers) && toolArgs.reviewers.includes(principal.owner)) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' cannot invite itself as scenario reviewer`);
           }
         }
         return null;
       };
 
+      const rpcRequests = Array.isArray(req.body) ? req.body : [req.body];
       if (Array.isArray(req.body)) {
-        for (const item of req.body) {
-          const denied = evaluateRpc(item);
-          if (denied) {
-            res.status(200).json(req.body.map(entry => evaluateRpc(entry) ?? denied));
-            return;
-          }
+        const denials = await Promise.all(req.body.map(entry => evaluateRpc(entry)));
+        const firstDenied = denials.find(Boolean);
+        if (firstDenied) {
+          res.status(200).json(
+            req.body.map((entry, idx) =>
+              denials[idx] ??
+              buildMcpDenyPayload(
+                entry?.id,
+                `Batch rejected because another JSON-RPC call violated policy for role '${roleName}'`,
+              ),
+            ),
+          );
+          return;
         }
       } else {
-        const denied = evaluateRpc(req.body);
+        const denied = await evaluateRpc(req.body);
         if (denied) {
           res.status(200).json(denied);
           return;
         }
       }
+
+      const rpcById = new Map();
+      for (const rpc of rpcRequests) {
+        if (rpc && typeof rpc === 'object' && rpc.id !== undefined) {
+          rpcById.set(rpc.id, rpc);
+        }
+      }
+
+      const sanitizeMcpToolPayload = async (toolName, toolArgs, payload) => {
+        if (toolName === 'describe_ontology') {
+          return { denied: false, value: filterDescribeResult(payload) };
+        }
+        if (toolName === 'evaluate_ontology') {
+          const filtered = await filterFunctionOutput(toolArgs.function, toolArgs.input, payload);
+          if (filtered === null) return { denied: true, message: 'Object policy denied access' };
+          return { denied: false, value: filtered };
+        }
+        const pre = toolName === 'ontology_machinery_processes' ? filterMachineryProcesses(payload) : payload;
+        return sanitizePayload(pre);
+      };
+
+      const transformSingleMcpResponse = async rpcRes => {
+        if (!rpcRes || typeof rpcRes !== 'object' || !rpcRes.result) return rpcRes;
+        const rpcReq = rpcById.get(rpcRes.id) ?? (rpcRequests.length === 1 ? rpcRequests[0] : null);
+        if (!rpcReq) return rpcRes;
+
+        if (rpcReq.method === 'tools/list' && Array.isArray(rpcRes.result.tools)) {
+          return {
+            ...rpcRes,
+            result: {
+              ...rpcRes.result,
+              tools: rpcRes.result.tools.filter(tool => isToolAllowed(tool.name)),
+            },
+          };
+        }
+
+        if (rpcReq.method !== 'tools/call' || rpcRes.result.isError) return rpcRes;
+
+        const toolName = rpcReq.params?.name;
+        const toolArgs = rpcReq.params?.arguments ?? {};
+        const nextResult = { ...rpcRes.result };
+
+        // Sanitize structuredContent if present
+        if (nextResult.structuredContent !== undefined) {
+          const scOutcome = await sanitizeMcpToolPayload(toolName, toolArgs, nextResult.structuredContent);
+          if (scOutcome.denied) {
+            return buildMcpDenyPayload(rpcRes.id, scOutcome.message);
+          }
+          nextResult.structuredContent = scOutcome.value;
+        }
+
+        // Sanitize EVERY JSON payload inside content[].text
+        if (Array.isArray(nextResult.content)) {
+          const nextContent = [];
+          for (const item of nextResult.content) {
+            if (item?.type === 'text' && typeof item.text === 'string') {
+              let parsed;
+              try {
+                parsed = JSON.parse(item.text);
+              } catch {
+                if (hasDataRestrictions) {
+                  return buildMcpDenyPayload(
+                    rpcRes.id,
+                    `Policy role '${roleName}' rejected non-JSON MCP tool output from '${toolName}'`,
+                  );
+                }
+                nextContent.push(item);
+                continue;
+              }
+              const outcome = await sanitizeMcpToolPayload(toolName, toolArgs, parsed);
+              if (outcome.denied) {
+                return buildMcpDenyPayload(rpcRes.id, outcome.message);
+              }
+              nextContent.push({ ...item, text: JSON.stringify(outcome.value) });
+            } else {
+              nextContent.push(item);
+            }
+          }
+          nextResult.content = nextContent;
+        }
+
+        return { ...rpcRes, result: nextResult };
+      };
+
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          if (Array.isArray(body)) {
+            const filtered = await Promise.all(body.map(item => transformSingleMcpResponse(item)));
+            return { body: filtered };
+          }
+          return { body: await transformSingleMcpResponse(body) };
+        },
+      });
+      return next();
     }
 
+    // 8. Any other allowed HTTP endpoint (e.g. /health, /identity, /ontology/scenarios*) -> generic sanitizer + non-JSON rejection
+    wrapPolicyResponse(res, {
+      roleName,
+      transformFn: async (_status, body) => {
+        const outcome = await sanitizePayload(body);
+        if (outcome.denied) {
+          return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+        }
+        return { body: outcome.value };
+      },
+    });
     return next();
   };
 }
@@ -331,7 +1845,7 @@ async function main() {
     return;
   }
 
-  // Gateway mode with Layer 3 Action Policy Gate
+  // Gateway mode with Fail-Closed Layer 3 Action + Row + Property Policy Gate
   const [
     { readConfig },
     { openInstallation, checkInstallation },
@@ -361,6 +1875,8 @@ async function main() {
   const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken);
   await checkInstallation(installation, gateway.metadata, capabilities);
 
+  const dbReader = createDbPolicyReader(db, gateway.metadata, ontologyId);
+
   const outerApp = express();
   outerApp.disable('x-powered-by');
   outerApp.use(
@@ -376,7 +1892,12 @@ async function main() {
     ],
     express.json({ limit: '2mb' }),
   );
-  outerApp.use(createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion));
+  outerApp.use(
+    createPolicyMiddleware(verifyToken, matrix, ontologyId, ontologyVersion, {
+      dbReader,
+      model: installation.model,
+    }),
+  );
   outerApp.use(gateway.app);
 
   const server = outerApp.listen(config.PORT, config.HOST, () => {
@@ -392,6 +1913,7 @@ async function main() {
       owner: tokensDoc.owner ?? process.env.MDN_COMPANY_OWNER ?? 'sonic',
       profilesLoaded: Object.keys(matrix.profiles ?? {}),
       identitiesLoaded: Object.keys(tokensDoc.tokens ?? {}),
+      failClosed: true,
       startedAt: new Date().toISOString(),
     }));
   });
@@ -408,7 +1930,11 @@ async function main() {
   process.on('SIGINT', close);
 }
 
-main().catch(error => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    process.exit(1);
+  });
+}

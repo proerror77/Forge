@@ -26,7 +26,8 @@ usage() {
 命令:
   status                    查看 PG17 容器、launchd 常驻服务与 Gateway 健康状态
   health                    检查 /health 与 /workbench/ HTTP 200
-  overview [withinDays]     调用 GetExecutiveOverview 输出当前经营首页摘要 JSON
+  overview [withinDays]     以 operator 身份调用 GetExecutiveOverviewIncludingRestricted 输出经营首页摘要 JSON
+  reviews [page]            以 operator-reviewer 身份列出待审阅的 HITL Scenario 提案
   logs [role] [lines]       查看日志（role: gateway|worker|indexer|crm-sync|all，默认 all；默认 40 行）
   start                     确保 PG17 启动并加载/启动 launchd 常驻服务
   stop [--with-pg]          卸载停止 launchd 常驻服务（默认保留 PG17；加 --with-pg 同时停止容器）
@@ -45,7 +46,8 @@ find_node() {
   fi
 }
 
-read_operator_token() {
+read_token_alias() {
+  local alias="$1"
   local node_bin
   node_bin="$(find_node)"
   if [[ ! -f "$TOKENS_FILE" ]]; then
@@ -55,10 +57,14 @@ read_operator_token() {
   "$node_bin" -e '
     const fs = require("node:fs");
     const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    const token = doc?.tokens?.operator?.token;
+    const token = doc?.tokens?.[process.argv[2]]?.token;
     if (!token) process.exit(1);
     process.stdout.write(token);
-  ' "$TOKENS_FILE"
+  ' "$TOKENS_FILE" "$alias"
+}
+
+read_operator_token() {
+  read_token_alias "operator"
 }
 
 check_health() {
@@ -113,7 +119,27 @@ cmd_overview() {
     -X POST "$GATEWAY_URL/ontology/functions" \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
-    -d "{\"function\":\"GetExecutiveOverview\",\"input\":{\"withinDays\":${within_days}}}" \
+    -d "{\"function\":\"GetExecutiveOverviewIncludingRestricted\",\"input\":{\"withinDays\":${within_days}}}" \
+    | "$node_bin" -e '
+        const chunks = [];
+        process.stdin.on("data", c => chunks.push(c));
+        process.stdin.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          console.log(JSON.stringify(JSON.parse(text), null, 2));
+        });
+      '
+}
+
+cmd_reviews() {
+  local page="${1:-1}"
+  local token node_bin
+  token="$(read_token_alias "operator-reviewer")"
+  node_bin="$(find_node)"
+  curl -fsS --max-time 10 \
+    -X POST "$GATEWAY_URL/ontology/services/pending_scenario_reviews" \
+    -H "Authorization: Bearer $token" \
+    -H "Content-Type: application/json" \
+    -d "{\"page\":${page}}" \
     | "$node_bin" -e '
         const chunks = [];
         process.stdin.on("data", c => chunks.push(c));
@@ -227,6 +253,10 @@ case "${1:-}" in
   overview)
     shift
     cmd_overview "$@"
+    ;;
+  reviews)
+    shift
+    cmd_reviews "$@"
     ;;
   logs)
     shift
