@@ -29,7 +29,7 @@ const [
 
 const definition = structuredClone(ontology);
 
-// Attach Foundry v0.3.0 native Scenario & HITL Scenario Review + Merge contract
+// Attach Foundry v0.8.1 native Scenario & HITL Scenario Review + Merge contract
 definition.interfaceTypes.push(structuredClone(scenarioInterface));
 definition.objectTypes.push(structuredClone(scenarioObjectType));
 definition.actionTypes.push(...structuredClone(scenarioReviewDefinitions), structuredClone(scenarioMergeAction));

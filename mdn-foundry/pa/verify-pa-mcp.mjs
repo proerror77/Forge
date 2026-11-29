@@ -199,7 +199,7 @@ try {
     ...propertySecurityGrants(ontologyId),
   ]);
 
-  // Provision REAL Foundry v0.3.0 native object_policies, property_security & security_memberships
+  // Provision REAL Foundry v0.8.1 native object_policies, property_security & security_memberships
   await configureNativeFoundrySecurity(db, ontologyId, {
     memberships: [
       { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS] },
@@ -253,7 +253,7 @@ try {
   await once(gatewayServer, 'listening');
   const baseUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
 
-  // Server B: Pure Foundry v0.3.0 Host WITHOUT Layer 3 middleware (proves native Layer 2 PG policies/grants)
+  // Server B: Pure Foundry v0.8.1 Host WITHOUT Layer 3 middleware (proves native Layer 2 PG policies/grants)
   const nativeHost = createHostApp(config, db, capabilities, ontologyId, verifyToken);
   nativeServer = nativeHost.app.listen(0, '127.0.0.1');
   await once(nativeServer, 'listening');
@@ -1970,6 +1970,217 @@ try {
   assert(opAccountable.data.items.length >= 4, 'Accountable interface query should return multiple accountable objects');
 
   verifiedCases.push('item3-crm-sync-least-privilege-submit-index-link-and-denials-403');
+
+  // 9F. Polish A2 Regression: Interface Action (`Blockable.recordBlocker` -> `RecordDependency`)
+  //     Allowed for pa_curator (live & Scenario, structured 0.7.0+ & legacy), Denied 403 for pa_readonly & crm_sync!
+  const curatorIfaceScenario = await mcpCurator.call('create_scenario', {
+    requestId: 'curator-a2-iface-scenario',
+    name: 'A2 Blockable.recordBlocker Scenario 校验',
+    kind: 'persisted',
+  });
+  assert.equal(curatorIfaceScenario.status, 200, JSON.stringify(curatorIfaceScenario));
+
+  // Validate action (structured 0.7.0+ HTTP & legacy MCP) -> 200 valid
+  const curatorValIfaceHttp = await httpCall('/ontology/services/validate_action', {
+    interface: { type: 'Blockable', action: 'recordBlocker', object: commitmentRef },
+    input: {
+      id: 'dep-a2-val-http',
+      name: 'A2 结构化接口校验',
+      kind: 'blocks',
+      target: commitmentRef,
+      reason: '验证 pa_curator 允许通过 Blockable.recordBlocker 映射至 RecordDependency',
+      project: projectRef,
+    },
+  }, 'token-curator');
+  assert.equal(curatorValIfaceHttp.status, 200, JSON.stringify(curatorValIfaceHttp));
+  assert.equal(curatorValIfaceHttp.data.valid, true, JSON.stringify(curatorValIfaceHttp.data));
+
+  const curatorValIfaceMcp = await mcpCurator.call('ontology_validate_action', {
+    interface: 'Blockable',
+    action: 'recordBlocker',
+    input: {
+      id: 'dep-a2-val-mcp',
+      name: 'A2 旧格式接口校验',
+      kind: 'blocks',
+      target: commitmentRef,
+      reason: '验证旧格式自动归一化与权限映射',
+      project: projectRef,
+    },
+  });
+  assert.equal(curatorValIfaceMcp.status, 200, JSON.stringify(curatorValIfaceMcp));
+  assert.equal(curatorValIfaceMcp.data.valid, true, JSON.stringify(curatorValIfaceMcp.data));
+
+  // Apply Blockable.recordBlocker inside Scenario via MCP (structured 0.7.0+) -> 200
+  const curatorScenIfaceRes = await mcpCurator.call('apply_ontology_action', {
+    interface: { type: 'Blockable', action: 'recordBlocker', object: commitmentRef },
+    requestId: 'curator-a2-scen-iface-1',
+    scenarioId: curatorIfaceScenario.data.id,
+    input: {
+      id: 'dep-a2-scen-1',
+      name: 'Scenario 内接口阻塞登记',
+      kind: 'blocks',
+      target: commitmentRef,
+      reason: '在隔离 Scenario 中通过 Blockable.recordBlocker 登记阻塞',
+      project: projectRef,
+    },
+  });
+  assert.equal(curatorScenIfaceRes.status, 200, JSON.stringify(curatorScenIfaceRes));
+
+  // Apply Blockable.recordBlocker LIVE via Scoped OSDK (structured 0.7.0+) & legacy HTTP -> 200
+  const curatorSdk = await createScopedOntologyClient({
+    baseUrl,
+    token: 'token-curator',
+    profile: 'pa_curator',
+    expectedOntology: 'MDNCompany',
+    expectedVersion: '0.3.0',
+    expectedDefinitionDigest: model.digest,
+  });
+  const curatorLiveIfaceSdk = await curatorSdk.applyInterfaceAction(
+    { type: 'Blockable', action: 'recordBlocker', object: commitmentRef },
+    {
+      id: 'dep-a2-live-sdk',
+      name: '现网结构化接口阻塞登记',
+      kind: 'external_wait',
+      target: commitmentRef,
+      reason: '验证 pa_curator 现网调用 Blockable.recordBlocker 放行',
+      project: projectRef,
+    },
+    { requestId: 'curator-a2-live-sdk-1', concreteAction: 'RecordDependency' },
+  );
+  assert.equal(curatorLiveIfaceSdk.id, 'dep-a2-live-sdk');
+
+  const curatorLiveLegacyHttp = await httpCall('/ontology/actions', {
+    interface: 'Blockable',
+    action: 'recordBlocker',
+    requestId: 'curator-a2-live-legacy-1',
+    input: {
+      id: 'dep-a2-live-legacy',
+      name: '现网旧格式接口阻塞登记',
+      kind: 'requires_input',
+      target: projectRef,
+      reason: '验证旧格式接口调用归一化至 0.8.1 结构化调用',
+      project: projectRef,
+    },
+  }, 'token-curator');
+  assert.equal(curatorLiveLegacyHttp.status, 200, JSON.stringify(curatorLiveLegacyHttp));
+
+  // pa_readonly AND crm_sync MUST get 403 on Blockable.recordBlocker (HTTP & MCP, structured & legacy)!
+  for (const [label, tok, mcpCli] of [
+    ['pa_readonly(dots)', 'token-dots', mcpDots],
+    ['crm_sync', 'token-crm-sync', mcpCrmSync],
+  ]) {
+    const hStructDeny = await httpCall('/ontology/actions', {
+      interface: { type: 'Blockable', action: 'recordBlocker', object: commitmentRef },
+      requestId: `deny-a2-struct-${label}`,
+      input: {
+        id: 'dep-a2-denied-1',
+        name: '越权接口调用',
+        kind: 'blocks',
+        target: commitmentRef,
+        reason: '应返回 403',
+      },
+    }, tok);
+    assert.equal(hStructDeny.status, 403, `${label} HTTP structured Blockable.recordBlocker must be 403: ${JSON.stringify(hStructDeny)}`);
+
+    const hLegacyDeny = await httpCall('/ontology/actions', {
+      interface: 'Blockable',
+      action: 'recordBlocker',
+      requestId: `deny-a2-legacy-${label}`,
+      input: {
+        id: 'dep-a2-denied-2',
+        name: '越权旧格式接口调用',
+        kind: 'blocks',
+        target: commitmentRef,
+        reason: '应返回 403',
+      },
+    }, tok);
+    assert.equal(hLegacyDeny.status, 403, `${label} HTTP legacy Blockable.recordBlocker must be 403: ${JSON.stringify(hLegacyDeny)}`);
+
+    const mStructDeny = await mcpCli.call('apply_ontology_action', {
+      interface: { type: 'Blockable', action: 'recordBlocker', object: commitmentRef },
+      requestId: `deny-a2-mcp-${label}`,
+      input: {
+        id: 'dep-a2-denied-3',
+        name: '越权 MCP 接口调用',
+        kind: 'blocks',
+        target: commitmentRef,
+        reason: '应返回 403',
+      },
+    });
+    assert.equal(mStructDeny.isError, true);
+    assert.equal(mStructDeny.status, 403, `${label} MCP structured Blockable.recordBlocker must be 403: ${JSON.stringify(mStructDeny)}`);
+  }
+  verifiedCases.push('a2-interface-action-blockable-record-blocker-mapped-permission-200-curator-403-readonly-and-crm-sync');
+
+  // 9G. Polish A3 Regression: sanitizeNode recomputes blockedCount & dueSoonCount when restricted items are dropped!
+  const confAttnCommitRes = await mcpOperator.call('apply_ontology_action', {
+    action: 'RecordCommitment',
+    requestId: 'op-a3-conf-commitment',
+    input: {
+      project: confidentialProjRef,
+      id: 'comm-pa-conf-attn',
+      name: '机密项目受阻且临期承诺（验证 A3 脱敏计数重算）',
+      recipientOrg: orgRef,
+      ownerPerson: sonicRef,
+      dueCondition: '7 天内完成机密安全评估',
+      dueAt: '2026-12-03T08:00:00Z',
+      criterion: '机密评估完成',
+      scopeEvidence: source('scope', 'a3-conf-v1'),
+    },
+  });
+  assert.equal(confAttnCommitRes.status, 200, JSON.stringify(confAttnCommitRes));
+  const confAttnCommitRef = confAttnCommitRes.data;
+
+  const confAttnDepRes = await mcpOperator.call('apply_ontology_action', {
+    action: 'RecordDependency',
+    requestId: 'op-a3-conf-dep',
+    input: {
+      id: 'dep-pa-conf-attn',
+      name: '机密项目专属安全审批阻塞',
+      kind: 'blocks',
+      blockedTarget: confAttnCommitRef,
+      reason: '等待客户 CISO 签字',
+      project: confidentialProjRef,
+    },
+  });
+  assert.equal(confAttnDepRes.status, 200, JSON.stringify(confAttnDepRes));
+
+  const opAttn = await httpCall('/ontology/functions', {
+    function: 'ListAttentionCommitments',
+    input: { referenceTime: '2026-11-28T10:00:00Z', withinDays: 14 },
+  }, 'token-operator');
+  assert.equal(opAttn.status, 200, JSON.stringify(opAttn));
+  assert(opAttn.data.items.some(i => i.id === 'comm-pa-conf-attn' && i.isBlocked && i.isDueSoon));
+  assert(opAttn.data.blockedCount >= 1 && opAttn.data.dueSoonCount >= 1);
+
+  const dotsAttnHttp = await httpCall('/ontology/functions', {
+    function: 'ListAttentionCommitments',
+    input: { referenceTime: '2026-11-28T10:00:00Z', withinDays: 14 },
+  }, 'token-dots');
+  assert.equal(dotsAttnHttp.status, 200, JSON.stringify(dotsAttnHttp));
+  assert(!dotsAttnHttp.data.items.some(i => i.id === 'comm-pa-conf-attn'), 'pa_readonly leaked client_confidential commitment');
+  assert.equal(dotsAttnHttp.data.count, dotsAttnHttp.data.items.length);
+  assert.equal(
+    dotsAttnHttp.data.blockedCount,
+    dotsAttnHttp.data.items.filter(i => i?.isBlocked).length,
+    `Stale blockedCount on HTTP: ${JSON.stringify(dotsAttnHttp.data)}`,
+  );
+  assert.equal(
+    dotsAttnHttp.data.dueSoonCount,
+    dotsAttnHttp.data.items.filter(i => i?.isDueSoon).length,
+    `Stale dueSoonCount on HTTP: ${JSON.stringify(dotsAttnHttp.data)}`,
+  );
+
+  const dotsAttnMcp = await mcpDots.call('evaluate_ontology', {
+    function: 'ListAttentionCommitments',
+    input: { referenceTime: '2026-11-28T10:00:00Z', withinDays: 14 },
+  });
+  assert.equal(dotsAttnMcp.status, 200, JSON.stringify(dotsAttnMcp));
+  assert(!dotsAttnMcp.data.items.some(i => i.id === 'comm-pa-conf-attn'));
+  assert.equal(dotsAttnMcp.data.count, dotsAttnMcp.data.items.length);
+  assert.equal(dotsAttnMcp.data.blockedCount, dotsAttnMcp.data.items.filter(i => i?.isBlocked).length);
+  assert.equal(dotsAttnMcp.data.dueSoonCount, dotsAttnMcp.data.items.filter(i => i?.isDueSoon).length);
+  verifiedCases.push('a3-sanitize-node-recomputes-blocked-count-and-due-soon-count-on-restricted-drop');
 
   console.log(JSON.stringify({
     status: 'ok',

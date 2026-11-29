@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 
 // ---------------------------------------------------------------------------
@@ -51,7 +52,32 @@ function hasReservedCrmPrefix(id) {
 
 const ref = (type, id) => ({ type, id });
 const link = (graph, type, from, to) => graph.link({ type, from, to });
-const nowIso = () => new Date().toISOString();
+const linkBatch = (graph, edges) => {
+  const valid = edges.filter(Boolean);
+  if (!valid.length) return Promise.resolve();
+  if (typeof graph.linkBatch === 'function') return graph.linkBatch(valid);
+  return valid.reduce((chain, edge) => chain.then(() => graph.link(edge)), Promise.resolve());
+};
+const createBatch = (graph, items) => {
+  const valid = items.filter(Boolean);
+  if (!valid.length) return Promise.resolve();
+  if (typeof graph.createBatch === 'function') return graph.createBatch(valid);
+  return valid.reduce((chain, item) => chain.then(() => graph.create(item.ref, item.properties)), Promise.resolve());
+};
+const actorId = context => context.principal.clientId ?? context.principal.owner;
+const SCENARIO_EVAL_TIMESTAMP = '2026-01-01T00:00:00.000Z';
+const scenarioEvalClock = new AsyncLocalStorage();
+const nowIso = context =>
+  context?.scenarioEvaluation || scenarioEvalClock.getStore()
+    ? SCENARIO_EVAL_TIMESTAMP
+    : new Date().toISOString();
+
+function withScenarioEvaluation(fn) {
+  const wrapped = (input, context) =>
+    scenarioEvalClock.run(Boolean(context?.scenarioEvaluation), () => fn(input, context));
+  wrapped.scenarioEvaluation = true;
+  return wrapped;
+}
 
 function compact(fields) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
@@ -123,12 +149,14 @@ async function ensureManyLinks(graph, linkType, navName, fromRef, targetRefs) {
   if (!deduped.length) return;
   const existing = await graph.follow(fromRef, navName);
   const existingKeys = new Set(existing.map(item => `${item.ref.type}:${item.ref.id}`));
+  const edges = [];
   for (const target of deduped) {
     await graph.read(target);
     if (!existingKeys.has(`${target.type}:${target.id}`)) {
-      await link(graph, linkType, fromRef, target);
+      edges.push({ type: linkType, from: fromRef, to: target });
     }
   }
+  await linkBatch(graph, edges);
 }
 
 async function replaceManyLinks(graph, linkType, navName, fromRef, targetRefs) {
@@ -145,26 +173,36 @@ async function replaceManyLinks(graph, linkType, navName, fromRef, targetRefs) {
       await graph.unlink({ type: linkType, from: fromRef, to: prev.ref });
     }
   }
+  const edges = [];
   for (const target of desired) {
     const key = `${target.type}:${target.id}`;
     if (!existingKeys.has(key)) {
-      await link(graph, linkType, fromRef, target);
+      edges.push({ type: linkType, from: fromRef, to: target });
     }
   }
+  await linkBatch(graph, edges);
+}
+
+function buildEvidenceItem(id, name, kind, source) {
+  const evidence = ref('Evidence', id);
+  const ts = nowIso();
+  return {
+    ref: evidence,
+    properties: compact({
+      id,
+      name,
+      kind,
+      ...source,
+      recordedAt: ts,
+      updatedAt: ts,
+    }),
+  };
 }
 
 async function addEvidence(graph, id, name, kind, source) {
-  const evidence = ref('Evidence', id);
-  const ts = nowIso();
-  await graph.create(evidence, compact({
-    id,
-    name,
-    kind,
-    ...source,
-    recordedAt: ts,
-    updatedAt: ts,
-  }));
-  return evidence;
+  const item = buildEvidenceItem(id, name, kind, source);
+  await graph.create(item.ref, item.properties);
+  return item.ref;
 }
 
 async function batchFollow(objects, items, linkName) {
@@ -221,12 +259,14 @@ function registerProject(input, context) {
     if (commissionerOrg) await graph.read(commissionerOrg);
     if (executorOrg) await graph.read(executorOrg);
     await graph.create(project, properties);
-    await link(graph, 'ProjectBusinessOwnerOrg', project, businessOwnerOrg);
-    await link(graph, 'ProjectPrimaryOwnerPerson', project, primaryOwnerPerson);
-    if (clientOrganization) await link(graph, 'ProjectOrganization', project, clientOrganization);
-    if (originOpportunity) await link(graph, 'ProjectOpportunity', project, originOpportunity);
-    if (commissionerOrg) await link(graph, 'ProjectCommissionerOrg', project, commissionerOrg);
-    if (executorOrg) await link(graph, 'ProjectExecutorOrg', project, executorOrg);
+    await linkBatch(graph, [
+      { type: 'ProjectBusinessOwnerOrg', from: project, to: businessOwnerOrg },
+      { type: 'ProjectPrimaryOwnerPerson', from: project, to: primaryOwnerPerson },
+      clientOrganization && { type: 'ProjectOrganization', from: project, to: clientOrganization },
+      originOpportunity && { type: 'ProjectOpportunity', from: project, to: originOpportunity },
+      commissionerOrg && { type: 'ProjectCommissionerOrg', from: project, to: commissionerOrg },
+      executorOrg && { type: 'ProjectExecutorOrg', from: project, to: executorOrg },
+    ]);
   });
 }
 
@@ -259,14 +299,19 @@ function recordCommitment({ project, criterion, scopeEvidence, ownerPerson, reci
   return context.edit(commitment, async graph => {
     await graph.read(ownerPerson);
     await graph.read(recipientOrg);
-    await graph.create(commitment, withCreateTimestamps({ ...fields, state: 'open' }));
-    await graph.create(standard, { id: standard.id, name: '约定验收标准', requirement: criterion });
-    const source = await addEvidence(graph, 'scope:' + fields.id, '范围确认来源', 'confirmed_scope', scopeEvidence);
-    await link(graph, 'CommitmentProject', commitment, project);
-    await link(graph, 'CriterionCommitment', standard, commitment);
-    await link(graph, 'CommitmentScopeEvidence', commitment, source);
-    await link(graph, 'CommitmentOwnerPerson', commitment, ownerPerson);
-    await link(graph, 'CommitmentRecipientOrg', commitment, recipientOrg);
+    const sourceItem = buildEvidenceItem('scope:' + fields.id, '范围确认来源', 'confirmed_scope', scopeEvidence);
+    await createBatch(graph, [
+      { ref: commitment, properties: withCreateTimestamps({ ...fields, state: 'open' }) },
+      { ref: standard, properties: { id: standard.id, name: '约定验收标准', requirement: criterion } },
+      sourceItem,
+    ]);
+    await linkBatch(graph, [
+      { type: 'CommitmentProject', from: commitment, to: project },
+      { type: 'CriterionCommitment', from: standard, to: commitment },
+      { type: 'CommitmentScopeEvidence', from: commitment, to: sourceItem.ref },
+      { type: 'CommitmentOwnerPerson', from: commitment, to: ownerPerson },
+      { type: 'CommitmentRecipientOrg', from: commitment, to: recipientOrg },
+    ]);
   });
 }
 
@@ -308,10 +353,15 @@ function submitDeliverable({ commitment, expectedRevision, version, name, artifa
   const delivery = ref('DeliverableVersion', deliveryId(commitment, version));
   return context.edit(delivery, async graph => {
     await graph.edit(commitment, expectedRevision, withUpdatedAt({ state: 'in_review' }));
-    await graph.create(delivery, { id: delivery.id, name, artifactRef, version, submittedAgainstRevision: expectedRevision });
-    const source = await addEvidence(graph, 'verification:' + delivery.id, '版本内部验证', 'internal_verification', verification);
-    await link(graph, 'DeliveryCommitment', delivery, commitment);
-    await link(graph, 'DeliveryVerification', delivery, source);
+    const sourceItem = buildEvidenceItem('verification:' + delivery.id, '版本内部验证', 'internal_verification', verification);
+    await createBatch(graph, [
+      { ref: delivery, properties: { id: delivery.id, name, artifactRef, version, submittedAgainstRevision: expectedRevision } },
+      sourceItem,
+    ]);
+    await linkBatch(graph, [
+      { type: 'DeliveryCommitment', from: delivery, to: commitment },
+      { type: 'DeliveryVerification', from: delivery, to: sourceItem.ref },
+    ]);
     await replaceSingleLink(graph, 'CommitmentCurrentDelivery', 'currentDelivery', commitment, delivery);
   });
 }
@@ -358,18 +408,26 @@ function recordAcceptance({
     await graph.edit(commitment, expectedRevision, withUpdatedAt({
       state: result === 'accepted' ? 'fulfilled' : 'needs_changes',
     }));
-    await graph.create(review, {
-      id: review.id,
-      name: '交付验收结论',
-      result,
-      authorityBasis,
-      recordedBy: context.principal.owner,
-    });
-    const source = await addEvidence(graph, 'decision:' + delivery.id, '验收记录来源', 'acceptance_decision', decisionEvidence);
-    await link(graph, 'ReviewDelivery', review, delivery);
-    await link(graph, 'ReviewCriterion', review, targetCriterionRef);
-    await link(graph, 'ReviewEvidence', review, source);
-    await link(graph, 'ReviewReviewerPerson', review, reviewerPerson);
+    const sourceItem = buildEvidenceItem('decision:' + delivery.id, '验收记录来源', 'acceptance_decision', decisionEvidence);
+    await createBatch(graph, [
+      {
+        ref: review,
+        properties: {
+          id: review.id,
+          name: '交付验收结论',
+          result,
+          authorityBasis,
+          recordedBy: actorId(context),
+        },
+      },
+      sourceItem,
+    ]);
+    await linkBatch(graph, [
+      { type: 'ReviewDelivery', from: review, to: delivery },
+      { type: 'ReviewCriterion', from: review, to: targetCriterionRef },
+      { type: 'ReviewEvidence', from: review, to: sourceItem.ref },
+      { type: 'ReviewReviewerPerson', from: review, to: reviewerPerson },
+    ]);
   });
 }
 
@@ -465,7 +523,10 @@ function registerPerson({ organization, organizations, ...fields }, context) {
   return context.edit(person, async graph => {
     for (const orgRef of orgRefs) await graph.read(orgRef);
     await graph.create(person, withCreateTimestamps(fields));
-    for (const orgRef of orgRefs) await link(graph, 'PersonOrganization', person, orgRef);
+    await linkBatch(
+      graph,
+      orgRefs.map(orgRef => ({ type: 'PersonOrganization', from: person, to: orgRef })),
+    );
   });
 }
 
@@ -553,9 +614,11 @@ function recordOpportunity({ organization, primaryContact, ownerPerson, ...field
     if (organization) await graph.read(organization);
     if (primaryContact) await graph.read(primaryContact);
     await graph.create(opportunity, withCreateTimestamps(fields));
-    await link(graph, 'OpportunityOwnerPerson', opportunity, ownerPerson);
-    if (organization) await link(graph, 'OpportunityOrganization', opportunity, organization);
-    if (primaryContact) await link(graph, 'OpportunityPrimaryContact', opportunity, primaryContact);
+    await linkBatch(graph, [
+      { type: 'OpportunityOwnerPerson', from: opportunity, to: ownerPerson },
+      organization && { type: 'OpportunityOrganization', from: opportunity, to: organization },
+      primaryContact && { type: 'OpportunityPrimaryContact', from: opportunity, to: primaryContact },
+    ]);
   });
 }
 
@@ -597,8 +660,10 @@ function recordEvidence({ organization, opportunity, ...fields }, context) {
     if (organization) await graph.read(organization);
     if (opportunity) await graph.read(opportunity);
     await graph.create(ev, withCreateTimestamps(fields));
-    if (organization) await link(graph, 'EvidenceOrganization', ev, organization);
-    if (opportunity) await link(graph, 'EvidenceOpportunity', ev, opportunity);
+    await linkBatch(graph, [
+      organization && { type: 'EvidenceOrganization', from: ev, to: organization },
+      opportunity && { type: 'EvidenceOpportunity', from: ev, to: opportunity },
+    ]);
   });
 }
 
@@ -612,9 +677,11 @@ function recordWorkItem({ project, commitment, ownerPerson, status = 'todo', ...
     await graph.read(ownerPerson);
     if (commitment) await graph.read(commitment);
     await graph.create(workItem, withCreateTimestamps({ ...fields, status }));
-    await link(graph, 'WorkItemProject', workItem, project);
-    await link(graph, 'WorkItemOwnerPerson', workItem, ownerPerson);
-    if (commitment) await link(graph, 'WorkItemCommitment', workItem, commitment);
+    await linkBatch(graph, [
+      { type: 'WorkItemProject', from: workItem, to: project },
+      { type: 'WorkItemOwnerPerson', from: workItem, to: ownerPerson },
+      commitment && { type: 'WorkItemCommitment', from: workItem, to: commitment },
+    ]);
   });
 }
 
@@ -658,9 +725,11 @@ function recordDependency({
     if (project) await graph.read(project);
     if (blockerOwnerPerson) await graph.read(blockerOwnerPerson);
     await graph.create(dependency, withCreateTimestamps({ ...fields, status: 'active' }));
-    await link(graph, concreteLinkType, dependency, blockedTarget);
-    if (project) await link(graph, 'DependencyProject', dependency, project);
-    if (blockerOwnerPerson) await link(graph, 'DependencyBlockerOwnerPerson', dependency, blockerOwnerPerson);
+    await linkBatch(graph, [
+      { type: concreteLinkType, from: dependency, to: blockedTarget },
+      project && { type: 'DependencyProject', from: dependency, to: project },
+      blockerOwnerPerson && { type: 'DependencyBlockerOwnerPerson', from: dependency, to: blockerOwnerPerson },
+    ]);
   });
 }
 
@@ -685,8 +754,10 @@ function recordDecision({ project, deciderPerson, ...fields }, context) {
     await graph.read(deciderPerson);
     if (project) await graph.read(project);
     await graph.create(decision, withCreateTimestamps({ ...fields, status: 'pending' }));
-    await link(graph, 'DecisionDeciderPerson', decision, deciderPerson);
-    if (project) await link(graph, 'DecisionProject', decision, project);
+    await linkBatch(graph, [
+      { type: 'DecisionDeciderPerson', from: decision, to: deciderPerson },
+      project && { type: 'DecisionProject', from: decision, to: project },
+    ]);
   });
 }
 
@@ -730,7 +801,7 @@ function resolveDecision({
         decisionOutcome,
         rationale,
         decidedAt: ts,
-        decidedBy: context.principal.owner,
+        decidedBy: actorId(context),
         updatedAt: ts,
       }));
       if (basisEvidence) {
@@ -745,7 +816,7 @@ function resolveDecision({
     await graph.edit(decision, expectedRevision, compact({
       status: 'superseded',
       supersededAt: ts,
-      supersededByActor: context.principal.owner,
+      supersededByActor: actorId(context),
       supersededReason: supersededReason ?? rationale,
       updatedAt: ts,
     }));
@@ -772,9 +843,11 @@ function registerAsset({ project, ownerOrg, maintainerPerson, ...fields }, conte
     await graph.read(maintainerPerson);
     if (project) await graph.read(project);
     await graph.create(asset, withCreateTimestamps(fields));
-    await link(graph, 'AssetOwnerOrg', asset, ownerOrg);
-    await link(graph, 'AssetMaintainerPerson', asset, maintainerPerson);
-    if (project) await link(graph, 'AssetProject', asset, project);
+    await linkBatch(graph, [
+      { type: 'AssetOwnerOrg', from: asset, to: ownerOrg },
+      { type: 'AssetMaintainerPerson', from: asset, to: maintainerPerson },
+      project && { type: 'AssetProject', from: asset, to: project },
+    ]);
   });
 }
 
@@ -858,23 +931,36 @@ async function publishProjectSummary(input, context) {
       }
     }
     const ts = nowIso();
-    await graph.create(summary, compact({
-      id: summaryId,
-      ...fields,
-      status: 'active',
-      recordedAt: ts,
-      updatedAt: ts,
-      confirmationState: confirmationState ?? 'confirmed',
-    }));
-    await link(graph, 'ProjectSummaryProject', summary, project);
-    if (supersedes) await link(graph, 'SummarySupersedes', summary, supersedes);
-    const createdEvidence = await addEvidence(graph, 'summary-source:' + summaryId, '项目摘要来源证据', 'project_summary_source', {
-      ...evidence,
-      sourceSystem: evidence.sourceSystem ?? fields.sourceInstallation,
-      sourceId: evidence.sourceId ?? fields.sourceObjectId,
-      confirmationState: evidence.confirmationState ?? confirmationState ?? 'confirmed',
-    });
-    await link(graph, 'ProjectSummaryEvidence', summary, createdEvidence);
+    const createdEvidence = buildEvidenceItem(
+      'summary-source:' + summaryId,
+      '项目摘要来源证据',
+      'project_summary_source',
+      {
+        ...evidence,
+        sourceSystem: evidence.sourceSystem ?? fields.sourceInstallation,
+        sourceId: evidence.sourceId ?? fields.sourceObjectId,
+        confirmationState: evidence.confirmationState ?? confirmationState ?? 'confirmed',
+      },
+    );
+    await createBatch(graph, [
+      {
+        ref: summary,
+        properties: compact({
+          id: summaryId,
+          ...fields,
+          status: 'active',
+          recordedAt: ts,
+          updatedAt: ts,
+          confirmationState: confirmationState ?? 'confirmed',
+        }),
+      },
+      createdEvidence,
+    ]);
+    await linkBatch(graph, [
+      { type: 'ProjectSummaryProject', from: summary, to: project },
+      supersedes && { type: 'SummarySupersedes', from: summary, to: supersedes },
+      { type: 'ProjectSummaryEvidence', from: summary, to: createdEvidence.ref },
+    ]);
   });
 }
 
@@ -913,8 +999,10 @@ function recordCommercialMilestone({ project, commitment, requiresAcceptedCommit
       status: 'scheduled',
       requiresAcceptedCommitment: needsAcceptance,
     }));
-    await link(graph, 'CommercialMilestoneProject', milestone, project);
-    if (commitment) await link(graph, 'CommercialMilestoneCommitment', milestone, commitment);
+    await linkBatch(graph, [
+      { type: 'CommercialMilestoneProject', from: milestone, to: project },
+      commitment && { type: 'CommercialMilestoneCommitment', from: milestone, to: commitment },
+    ]);
   });
 }
 
@@ -1416,77 +1504,80 @@ async function getExecutiveOverviewIncludingRestricted(input = {}, context) {
 // ---------------------------------------------------------------------------
 
 export function register() {
+  const evalEntries = [
+    // Core delivery actions & guards
+    ['RegisterProject', registerProject],
+    ['UpdateProjectDimensions', updateProjectDimensions],
+    ['RecordCommitment', recordCommitment],
+    ['AddAcceptanceCriterion', addAcceptanceCriterion],
+    ['CanAddAcceptanceCriterion', canAddAcceptanceCriterion],
+    ['UpdateCommitmentMetadata', updateCommitmentMetadata],
+    ['CanUpdateCommitmentMetadata', canUpdateCommitmentMetadata],
+    ['SubmitDeliverable', submitDeliverable],
+    ['CanSubmitDeliverable', canSubmitDeliverable],
+    ['RecordAcceptance', recordAcceptance],
+    ['CanRecordAcceptance', canRecordAcceptance],
+
+    // CRM master data: manual registration, profile editing, link-only sync & org merge
+    ['RegisterOrganization', registerOrganization],
+    ['CanRegisterOrganization', canRegisterOrganization],
+    ['UpdateOrganizationProfile', updateOrganizationProfile],
+    ['CanUpdateOrganizationProfile', canUpdateOrganizationProfile],
+    ['MergeOrganizations', mergeOrganizations],
+    ['CanMergeOrganizations', canMergeOrganizations],
+    ['RegisterPerson', registerPerson],
+    ['CanRegisterPerson', canRegisterPerson],
+    ['UpdatePersonProfile', updatePersonProfile],
+    ['CanUpdatePersonProfile', canUpdatePersonProfile],
+    ['LinkCrmRelationships', linkCrmRelationships],
+    ['CanLinkCrmRelationships', canLinkCrmRelationships],
+    ['RecordOpportunity', recordOpportunity],
+    ['AdvanceOpportunityStage', advanceOpportunityStage],
+    ['CanAdvanceOpportunityStage', canAdvanceOpportunityStage],
+    ['UpdateOpportunityDetails', updateOpportunityDetails],
+    ['CanUpdateOpportunityDetails', canUpdateOpportunityDetails],
+    ['RecordEvidence', recordEvidence],
+
+    // Execution, Blockable Dependency & Decision
+    ['RecordWorkItem', recordWorkItem],
+    ['UpdateWorkItemStatus', updateWorkItemStatus],
+    ['RecordDependency', recordDependency],
+    ['CanRecordDependency', canRecordDependency],
+    ['ResolveDependency', resolveDependency],
+    ['CanResolveDependency', canResolveDependency],
+    ['RecordDecision', recordDecision],
+    ['ResolveDecision', resolveDecision],
+    ['CanResolveDecision', canResolveDecision],
+
+    // Assets, Federated Summaries & Commercial Milestones
+    ['RegisterAsset', registerAsset],
+    ['UpdateAsset', updateAsset],
+    ['PublishProjectSummary', publishProjectSummary],
+    ['CanPublishProjectSummary', canPublishProjectSummary],
+    ['MarkProjectSummaryStale', markProjectSummaryStale],
+    ['CanMarkProjectSummaryStale', canMarkProjectSummaryStale],
+    ['RevokeProjectSummary', revokeProjectSummary],
+    ['CanRevokeProjectSummary', canRevokeProjectSummary],
+    ['RecordCommercialMilestone', recordCommercialMilestone],
+    ['AdvanceCommercialMilestone', advanceCommercialMilestone],
+    ['CanAdvanceCommercialMilestone', canAdvanceCommercialMilestone],
+
+    // Executive read-only query functions
+    ['ListPendingDecisions', listPendingDecisions],
+    ['ListAttentionCommitments', listAttentionCommitments],
+    ['ListActiveOpportunities', listActiveOpportunities],
+    ['ListPendingAcceptances', listPendingAcceptances],
+    ['ListOwnedProductsAndAssets', listOwnedProductsAndAssets],
+    ['GetExecutiveOverview', getExecutiveOverview],
+    ['GetExecutiveOverviewIncludingRestricted', getExecutiveOverviewIncludingRestricted],
+  ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
+
   return {
     handlers: new Map([
-      // Core delivery actions & guards
-      ['RegisterProject', registerProject],
-      ['UpdateProjectDimensions', updateProjectDimensions],
-      ['RecordCommitment', recordCommitment],
-      ['AddAcceptanceCriterion', addAcceptanceCriterion],
-      ['CanAddAcceptanceCriterion', canAddAcceptanceCriterion],
-      ['UpdateCommitmentMetadata', updateCommitmentMetadata],
-      ['CanUpdateCommitmentMetadata', canUpdateCommitmentMetadata],
-      ['SubmitDeliverable', submitDeliverable],
-      ['CanSubmitDeliverable', canSubmitDeliverable],
-      ['RecordAcceptance', recordAcceptance],
-      ['CanRecordAcceptance', canRecordAcceptance],
-
-      // CRM master data: manual registration, profile editing, link-only sync & org merge
-      ['RegisterOrganization', registerOrganization],
-      ['CanRegisterOrganization', canRegisterOrganization],
-      ['UpdateOrganizationProfile', updateOrganizationProfile],
-      ['CanUpdateOrganizationProfile', canUpdateOrganizationProfile],
-      ['MergeOrganizations', mergeOrganizations],
-      ['CanMergeOrganizations', canMergeOrganizations],
-      ['RegisterPerson', registerPerson],
-      ['CanRegisterPerson', canRegisterPerson],
-      ['UpdatePersonProfile', updatePersonProfile],
-      ['CanUpdatePersonProfile', canUpdatePersonProfile],
-      ['LinkCrmRelationships', linkCrmRelationships],
-      ['CanLinkCrmRelationships', canLinkCrmRelationships],
-      ['RecordOpportunity', recordOpportunity],
-      ['AdvanceOpportunityStage', advanceOpportunityStage],
-      ['CanAdvanceOpportunityStage', canAdvanceOpportunityStage],
-      ['UpdateOpportunityDetails', updateOpportunityDetails],
-      ['CanUpdateOpportunityDetails', canUpdateOpportunityDetails],
-      ['RecordEvidence', recordEvidence],
-
-      // Execution, Blockable Dependency & Decision
-      ['RecordWorkItem', recordWorkItem],
-      ['UpdateWorkItemStatus', updateWorkItemStatus],
-      ['RecordDependency', recordDependency],
-      ['CanRecordDependency', canRecordDependency],
-      ['ResolveDependency', resolveDependency],
-      ['CanResolveDependency', canResolveDependency],
-      ['RecordDecision', recordDecision],
-      ['ResolveDecision', resolveDecision],
-      ['CanResolveDecision', canResolveDecision],
-
-      // Assets, Federated Summaries & Commercial Milestones
-      ['RegisterAsset', registerAsset],
-      ['UpdateAsset', updateAsset],
-      ['PublishProjectSummary', publishProjectSummary],
-      ['CanPublishProjectSummary', canPublishProjectSummary],
-      ['MarkProjectSummaryStale', markProjectSummaryStale],
-      ['CanMarkProjectSummaryStale', canMarkProjectSummaryStale],
-      ['RevokeProjectSummary', revokeProjectSummary],
-      ['CanRevokeProjectSummary', canRevokeProjectSummary],
-      ['RecordCommercialMilestone', recordCommercialMilestone],
-      ['AdvanceCommercialMilestone', advanceCommercialMilestone],
-      ['CanAdvanceCommercialMilestone', canAdvanceCommercialMilestone],
-
-      // Backing Data Source readers (CRM Organization & Person only)
+      ...evalEntries,
+      // Backing Data Source readers (CRM Organization & Person only — NOT marked scenarioEvaluation)
       ['ReadCrmOrganizationSnapshot', makeCrmSnapshotReader()],
       ['ReadCrmPersonSnapshot', makeCrmSnapshotReader()],
-
-      // Executive read-only query functions
-      ['ListPendingDecisions', listPendingDecisions],
-      ['ListAttentionCommitments', listAttentionCommitments],
-      ['ListActiveOpportunities', listActiveOpportunities],
-      ['ListPendingAcceptances', listPendingAcceptances],
-      ['ListOwnedProductsAndAssets', listOwnedProductsAndAssets],
-      ['GetExecutiveOverview', getExecutiveOverview],
-      ['GetExecutiveOverviewIncludingRestricted', getExecutiveOverviewIncludingRestricted],
     ]),
     sources: new Map([
       ['CrmOrganizationSource', makeCrmSourceProjection('Organization', [

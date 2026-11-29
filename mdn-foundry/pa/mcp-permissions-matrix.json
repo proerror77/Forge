@@ -5,9 +5,9 @@
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "16b3661a73f9d08a010ebf4e8b58b557be9d583010b340735ed702c5c637fda2",
-    "foundryEngineVersion": "0.3.0",
-    "foundrySourceCommit": "5b8a42c"
+    "definitionDigest": "7010d9d81d1d5a43294ed8ac6963646b72c129b0b6153b3f95b622f9674dfb4c",
+    "foundryEngineVersion": "0.8.1",
+    "foundrySourceCommit": "c84a150"
   },
   "enforcementModel": {
     "principle": "Fail-closed, default-deny server-side enforcement only. Unknown clientIds always receive 403 Forbidden. Any HTTP endpoint, engine service, MCP tool, function, or action not explicitly listed in a non-operator profile's allowlists is denied with 403. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
@@ -1155,7 +1155,7 @@
     },
     "operator_reviewer": {
       "displayName": "HITL 提案审阅者（独立审阅主体 sonic-reviewer）",
-      "description": "满足 Foundry v0.3.0 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
+      "description": "满足 Foundry v0.8.1 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照、只读审阅 Scenario Evaluation / Automate 状态并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
       "clients": [
         { "clientId": "sonic-operator-reviewer", "entrypoint": "Operator Scenario Reviewer CLI / MCP", "transport": "mcp+http+osdk", "ownerMode": "distinct_reviewer" }
       ],
@@ -1200,6 +1200,12 @@
         "inspect_scenario_review",
         "approve_scenario_review",
         "reject_scenario_review",
+        "evaluation_suites",
+        "compare_scenarios",
+        "published_workflows",
+        "workflow_runs",
+        "machinery_rule_bindings",
+        "process_notifications",
         "list_action_log",
         "workbench_access"
       ],
@@ -1209,7 +1215,14 @@
         "create_branch",
         "merge_branch",
         "edit_policy",
-        "submit_index"
+        "submit_index",
+        "save_evaluation_suite",
+        "run_evaluation_suite",
+        "promote_evaluation_candidate",
+        "save_workflow",
+        "publish_workflow",
+        "run_published_workflow",
+        "save_rule"
       ],
       "allowedHttpEndpoints": [
         "GET /health",
@@ -1226,6 +1239,12 @@
         "POST /ontology/services/inspect_scenario_review",
         "POST /ontology/services/approve_scenario_review",
         "POST /ontology/services/reject_scenario_review",
+        "POST /ontology/services/evaluation_suites",
+        "POST /ontology/services/compare_scenarios",
+        "POST /ontology/services/published_workflows",
+        "POST /ontology/services/workflow_runs",
+        "POST /ontology/services/machinery_rule_bindings",
+        "POST /ontology/services/process_notifications",
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/workbench_access",
         "POST /mcp"
@@ -1252,6 +1271,12 @@
         "ontology_inspect_scenario_review",
         "ontology_approve_scenario_review",
         "ontology_reject_scenario_review",
+        "ontology_evaluation_suites",
+        "ontology_compare_scenarios",
+        "ontology_published_workflows",
+        "ontology_workflow_runs",
+        "ontology_machinery_rule_bindings",
+        "ontology_process_notifications",
         "ontology_list_action_log",
         "ontology_workbench_access"
       ],
