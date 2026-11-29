@@ -1,0 +1,1288 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const CAPABILITY_RESOURCE_IDS = Object.freeze({
+  objectSets: Object.freeze({
+    activePipelineOpportunities: {
+      name: 'ActivePipelineOpportunities',
+      requestId: 'mdn-cap-set-active-opportunities-v1',
+    },
+    pendingGovernanceDecisions: {
+      name: 'PendingGovernanceDecisions',
+      requestId: 'mdn-cap-set-pending-decisions-v1',
+    },
+  }),
+  evaluationSuite: Object.freeze({
+    name: 'MDN_Q4_Operating_Plan_Evaluation_Suite',
+    requestId: 'mdn-cap-eval-suite-q4-operating-plan-v1',
+    caseName: 'PortfolioOperatingPlan_2026Q4',
+    variants: Object.freeze({
+      enterpriseDelivery: 'PlanA_EnterpriseDeliveryFocus',
+      productEcosystem: 'PlanB_ProductEcosystemFocus',
+      riskMitigation: 'PlanC_ConservativeRiskMitigation',
+    }),
+  }),
+  workflows: Object.freeze({
+    blockedCommitmentTriage: {
+      name: 'BlockedCommitmentTriageWorkflow',
+      targetType: 'Commitment',
+    },
+    opportunityQualificationPlaybook: {
+      name: 'OpportunityQualificationPlaybookWorkflow',
+      targetType: 'Opportunity',
+    },
+  }),
+  rules: Object.freeze({
+    commitmentNeedsChangesTriage: 'CommitmentNeedsChangesTriageRule',
+    commitmentInReviewNotification: 'CommitmentInReviewNotificationRule',
+    opportunityProposalNotification: 'OpportunityProposalNotificationRule',
+    highValueProposalOpportunity: 'HighValueProposalOpportunityRule',
+  }),
+});
+
+const DEFAULT_BASE_URL = 'http://127.0.0.1:4780';
+const DEFAULT_REFERENCE_TIME = '2026-12-01T00:00:00Z';
+const DEFAULT_EVALUATED_AT = '2026-11-28T12:00:00Z';
+
+function stableJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const keys = Object.keys(value)
+    .filter(k => value[k] !== undefined)
+    .sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;
+}
+
+export async function resolveOperatorToken({ token, tokensFile } = {}) {
+  if (typeof token === 'string' && token.trim().length > 0) return token.trim();
+  if (typeof process.env.MDN_OPERATOR_TOKEN === 'string' && process.env.MDN_OPERATOR_TOKEN.trim().length > 0) {
+    return process.env.MDN_OPERATOR_TOKEN.trim();
+  }
+  const homeDir = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+  const candidatePath = resolve(tokensFile ?? process.env.MDN_COMPANY_TOKENS_FILE ?? join(homeDir, 'tokens.json'));
+  if (existsSync(candidatePath)) {
+    const raw = JSON.parse(await readFile(candidatePath, 'utf8'));
+    const resolved = raw?.tokens?.operator?.token ?? raw?.tokens?.['sonic-operator']?.token ?? null;
+    if (typeof resolved === 'string' && resolved.length >= 16) {
+      return resolved;
+    }
+  }
+  throw new Error(
+    '缺少 Operator 访问令牌：请通过 --token <token>、环境变量 MDN_OPERATOR_TOKEN 或 --tokens-file 指定',
+  );
+}
+
+export function createGatewayClient(baseUrl, token) {
+  const normalizedBase = baseUrl.replace(/\/+$/, '');
+
+  async function request(path, body) {
+    const response = await fetch(normalizedBase + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    return { status: response.status, data };
+  }
+
+  async function ok(path, body, label = path) {
+    const res = await request(path, body);
+    assert.equal(res.status, 200, `${label} 期望 HTTP 200，收到 ${res.status}: ${JSON.stringify(res.data)}`);
+    return res.data;
+  }
+
+  async function queryAll(queryInput) {
+    const items = [];
+    let cursor = queryInput.cursor;
+    for (let page = 0; page < 100; page += 1) {
+      const res = await ok(
+        '/ontology/query',
+        { query: cursor ? { ...queryInput, cursor } : queryInput },
+        `query ${queryInput.type}`,
+      );
+      if (Array.isArray(res.items)) items.push(...res.items);
+      const next = res.nextCursor ?? res.cursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return items;
+  }
+
+  async function readOne(type, id) {
+    const items = await queryAll({ type, where: { id } });
+    assert(items[0], `账本中缺少必需种子对象 ${type}:${id}`);
+    return items[0];
+  }
+
+  return {
+    baseUrl: normalizedBase,
+    request,
+    ok,
+    service: (op, body = {}) => ok(`/ontology/services/${op}`, body, `service ${op}`),
+    serviceRaw: (op, body = {}) => request(`/ontology/services/${op}`, body),
+    action: (name, requestId, input, scenarioId) =>
+      ok(
+        '/ontology/actions',
+        { action: name, requestId, input, ...(scenarioId ? { scenarioId } : {}) },
+        `action ${name}(${requestId})`,
+      ),
+    actionRaw: (name, requestId, input, scenarioId) =>
+      request('/ontology/actions', { action: name, requestId, input, ...(scenarioId ? { scenarioId } : {}) }),
+    fn: (name, input = {}) => ok('/ontology/functions', { function: name, input }, `function ${name}`),
+    queryAll,
+    readOne,
+  };
+}
+
+function buildWorkflowSpecs() {
+  return [
+    {
+      name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
+      targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
+      description:
+        '当承诺（Commitment）验收结论为需整改（needs_changes）或交付受阻时，自动创建整改执行工作项（WorkItem）并升级经营决定事项（Decision）。',
+      steps: [
+        {
+          name: 'CreateRemediationWorkItem',
+          action: 'RecordWorkItem',
+          input: {
+            project: { literal: { type: 'Project', id: 'proj-eigos' } },
+            id: { property: 'id' },
+            name: { property: 'name' },
+            ownerPerson: { literal: { type: 'Person', id: 'person-sonic' } },
+            commitment: { object: true },
+            status: { literal: 'in_progress' },
+            description: {
+              literal: 'Automate 自动分诊生成：针对需整改或受阻承诺的专项修复与复验工作项',
+            },
+            dueCondition: { property: 'dueCondition' },
+            sourceSystem: { literal: 'foundry_automate' },
+            sourceId: { property: 'id' },
+            confirmationState: { literal: 'provisional' },
+          },
+        },
+        {
+          name: 'EscalateRemediationDecision',
+          action: 'RecordDecision',
+          input: {
+            id: { property: 'id' },
+            name: { property: 'name' },
+            question: { property: 'dueCondition' },
+            deciderPerson: { literal: { type: 'Person', id: 'person-sonic' } },
+            affectedScope: { literal: '承诺交付整改与关联商业节点收款触发门禁' },
+            project: { literal: { type: 'Project', id: 'proj-eigos' } },
+            optionsSummary: {
+              literal: '方案1：限期补交验证制品重新提审；方案2：调整范围与商业节点触发条件',
+            },
+            sourceSystem: { literal: 'foundry_automate' },
+            sourceId: { property: 'id' },
+            confirmationState: { literal: 'provisional' },
+          },
+        },
+      ],
+    },
+    {
+      name: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name,
+      targetType: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.targetType,
+      description:
+        '当高价值商机推进至方案报价/商务谈判阶段（proposal / negotiation）或由销售手册触发时，自动建档范围梳理工作项（WorkItem）、登记接触追踪证据（Evidence）并打标跟进版本。',
+      steps: [
+        {
+          name: 'CreateQualificationScopingWorkItem',
+          action: 'RecordWorkItem',
+          input: {
+            project: { literal: { type: 'Project', id: 'proj-eigos' } },
+            id: { property: 'id' },
+            name: { property: 'name' },
+            ownerPerson: { literal: { type: 'Person', id: 'person-sonic' } },
+            status: { literal: 'todo' },
+            description: {
+              literal: 'Automate 商机推进手册自动创建：完成客户签约主体核验、SOW 边界梳理与里程碑报价复核',
+            },
+            dueCondition: { literal: '进入方案/谈判阶段后 5 个工作日内完成范围与法务主体核验' },
+            sourceSystem: { literal: 'foundry_automate' },
+            sourceId: { property: 'id' },
+            confirmationState: { literal: 'provisional' },
+          },
+        },
+        {
+          name: 'RecordQualificationOutreachEvidence',
+          action: 'RecordEvidence',
+          input: {
+            id: { property: 'id' },
+            name: { property: 'name' },
+            kind: { literal: 'outreach_activity' },
+            sourceRef: { literal: 'automate://playbook/opportunity-qualification-v1' },
+            sourceVersion: { literal: 'playbook-v1' },
+            occurredAt: { literal: '2026-11-29T00:00:00Z' },
+            opportunity: { object: true },
+            sourceSystem: { literal: 'foundry_automate' },
+            sourceId: { property: 'id' },
+            confirmationState: { literal: 'provisional' },
+            notes: {
+              literal: 'Automate 实时监测规则触发：记录高价值商机阶段推进与售前资格核验留痕',
+            },
+          },
+        },
+        {
+          name: 'StampPlaybookNextAction',
+          action: 'UpdateOpportunityDetails',
+          input: {
+            opportunity: { object: true },
+            expectedRevision: { property: '$revision' },
+            confirmationState: { literal: 'provisional' },
+            sourceVersion: { literal: 'automate:qualification-playbook-v1' },
+          },
+        },
+      ],
+    },
+  ];
+}
+
+function buildRuleSpecs(workflowsByName) {
+  const blockedTriageWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name);
+  const oppPlaybookWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name);
+  assert(blockedTriageWf?.id, '缺少已保存的 BlockedCommitmentTriageWorkflow');
+  assert(oppPlaybookWf?.id, '缺少已保存的 OpportunityQualificationPlaybookWorkflow');
+
+  return [
+    {
+      name: CAPABILITY_RESOURCE_IDS.rules.commitmentNeedsChangesTriage,
+      enabled: true,
+      process: {
+        type: 'CommitmentStateLog',
+        to: 'needs_changes',
+      },
+      workflow: blockedTriageWf.id,
+    },
+    {
+      name: CAPABILITY_RESOURCE_IDS.rules.commitmentInReviewNotification,
+      enabled: true,
+      process: {
+        type: 'CommitmentStateLog',
+        to: 'in_review',
+      },
+      notify: {
+        message: '承诺已提交交付物进入待验收（in_review），请指派独立于内部验证的验收人完成评审。',
+      },
+    },
+    {
+      name: CAPABILITY_RESOURCE_IDS.rules.opportunityProposalNotification,
+      enabled: true,
+      process: {
+        type: 'OpportunityStageLog',
+        to: 'proposal',
+      },
+      notify: {
+        message: '商机已进入正式方案报价阶段（proposal），请同步核对签约法律主体（legalName）与商业节点触发条件。',
+      },
+    },
+    {
+      name: CAPABILITY_RESOURCE_IDS.rules.highValueProposalOpportunity,
+      enabled: true,
+      workflow: oppPlaybookWf.id,
+      query: {
+        type: 'Opportunity',
+        where: {},
+        filter: {
+          op: 'all',
+          predicates: [
+            { op: 'gte', property: 'amount', value: 100_000 },
+            { op: 'in', property: 'stage', values: ['proposal', 'negotiation'] },
+          ],
+        },
+      },
+    },
+  ];
+}
+
+function nextLegalOpportunityStep(opp, preferredTargetStage) {
+  const current = opp.properties.stage;
+  if (current === 'lead' && preferredTargetStage === 'qualified') return 'qualified';
+  if (current === 'qualified' && preferredTargetStage === 'proposal') return 'proposal';
+  if (current === 'proposal' && preferredTargetStage === 'negotiation') return 'negotiation';
+  if (current === 'research') return 'lead';
+  if (current === 'lead') return 'qualified';
+  if (current === 'qualified') return 'proposal';
+  if (current === 'proposal') return 'negotiation';
+  return null;
+}
+
+export function buildEvaluationTrialFromLiveObjects({
+  setCases,
+  lucyOpp,
+  meisheOpp,
+  qunarOpp,
+  didiOpp,
+  eigosProj,
+  mdnOrg,
+  lucyOrg,
+  sonicPerson,
+  dec03,
+  dec07,
+  dec10,
+  referenceTime = DEFAULT_REFERENCE_TIME,
+  evaluatedAt = DEFAULT_EVALUATED_AT,
+}) {
+  const evidenceMap = new Map();
+  const addEvidenceObj = obj => {
+    evidenceMap.set(`${obj.ref.type}:${obj.ref.id}`, { object: obj.ref, revision: obj.revision });
+  };
+  for (const item of setCases ?? []) {
+    for (const ev of item.evidence ?? []) {
+      evidenceMap.set(`${ev.object.type}:${ev.object.id}`, { object: ev.object, revision: ev.revision });
+    }
+  }
+  for (const obj of [
+    lucyOpp,
+    meisheOpp,
+    qunarOpp,
+    didiOpp,
+    eigosProj,
+    mdnOrg,
+    lucyOrg,
+    sonicPerson,
+    dec03,
+    dec07,
+    dec10,
+  ]) {
+    addEvidenceObj(obj);
+  }
+
+  const inputs = {
+    focalOpportunity: setCases?.[0]?.inputs?.focalOpportunity ?? lucyOpp.ref,
+    lucyOpp: lucyOpp.ref,
+    lucyOppRev: lucyOpp.revision,
+    meisheOpp: meisheOpp.ref,
+    meisheOppRev: meisheOpp.revision,
+    qunarOpp: qunarOpp.ref,
+    qunarOppRev: qunarOpp.revision,
+    didiOpp: didiOpp.ref,
+    didiOppRev: didiOpp.revision,
+    eigosProject: eigosProj.ref,
+    mdnOrg: mdnOrg.ref,
+    lucyOrg: lucyOrg.ref,
+    sonicPerson: sonicPerson.ref,
+    dec03: dec03.ref,
+    dec03Rev: dec03.revision,
+    dec07: dec07.ref,
+    dec07Rev: dec07.revision,
+    dec10: dec10.ref,
+    dec10Rev: dec10.revision,
+  };
+
+  const lucyNext = nextLegalOpportunityStep(lucyOpp, 'proposal');
+  const meisheNext = nextLegalOpportunityStep(meisheOpp, 'qualified');
+  const qunarNext = nextLegalOpportunityStep(qunarOpp, 'qualified');
+  const didiNext = nextLegalOpportunityStep(didiOpp, 'qualified');
+
+  const planASteps = [
+    lucyNext
+      ? {
+          kind: 'action',
+          name: 'AdvanceLucyPilotToProposal',
+          action: 'AdvanceOpportunityStage',
+          input: {
+            opportunity: { input: 'lucyOpp' },
+            expectedRevision: { input: 'lucyOppRev' },
+            stage: { value: lucyNext },
+            amount: { value: 850_000 },
+            currency: { value: 'USD' },
+            pricingStatus: { value: 'quoted' },
+            winRate: { value: 65 },
+            nextAction: { value: '提交南非车机 TPS 一期 SOW 与 T-BOX 协议联调里程碑报价' },
+            nextActionDue: { value: '2026-12-10' },
+          },
+        }
+      : {
+          kind: 'action',
+          name: 'UpdateLucyPilotQuote',
+          action: 'UpdateOpportunityDetails',
+          input: {
+            opportunity: { input: 'lucyOpp' },
+            expectedRevision: { input: 'lucyOppRev' },
+            amount: { value: 850_000 },
+            currency: { value: 'USD' },
+            pricingStatus: { value: 'quoted' },
+            winRate: { value: 65 },
+          },
+        },
+    meisheNext
+      ? {
+          kind: 'action',
+          name: 'QualifyMeisheFreightDemo',
+          action: 'AdvanceOpportunityStage',
+          input: {
+            opportunity: { input: 'meisheOpp' },
+            expectedRevision: { input: 'meisheOppRev' },
+            stage: { value: meisheNext },
+            amount: { value: 120_000 },
+            currency: { value: 'USD' },
+            pricingStatus: { value: 'indicative' },
+            winRate: { value: 35 },
+            nextAction: { value: '交付美设多航线运价自动比价 POC 实测样本' },
+            nextActionDue: { value: '2026-12-12' },
+          },
+        }
+      : {
+          kind: 'action',
+          name: 'UpdateMeisheFreightDemo',
+          action: 'UpdateOpportunityDetails',
+          input: {
+            opportunity: { input: 'meisheOpp' },
+            expectedRevision: { input: 'meisheOppRev' },
+            amount: { value: 120_000 },
+            currency: { value: 'USD' },
+            winRate: { value: 35 },
+          },
+        },
+    {
+      kind: 'action',
+      name: 'LaunchLucyPilotProject',
+      action: 'RegisterProject',
+      input: {
+        id: { value: 'proj-lucy-tps-pilot' },
+        name: { value: 'Lucy 南非车机 TPS 平台一期试点交付' },
+        kind: { value: 'client_delivery' },
+        objective: { value: '交付车辆监控后台、车主 APP 与 T-BOX 协议联调一期可验收基线' },
+        businessOwnerOrg: { input: 'mdnOrg' },
+        primaryOwnerPerson: { input: 'sonicPerson' },
+        clientOrganization: { input: 'lucyOrg' },
+        originOpportunity: { input: 'lucyOpp' },
+        dataScope: { value: 'company_internal' },
+        commercialStage: { value: 'scoping' },
+        deliveryStage: { value: 'in_progress' },
+        acceptanceStage: { value: 'not_started' },
+        billingStage: { value: 'unbilled' },
+        sourceSystem: { value: 'scenario_evaluation' },
+        sourceId: { value: 'plan-a:lucy-tps-pilot' },
+        confirmationState: { value: 'provisional' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'CommitLucyArchitecturePack',
+      action: 'RecordCommitment',
+      input: {
+        project: { result: 'LaunchLucyPilotProject' },
+        id: { value: 'comm-lucy-tps-arch-v1' },
+        name: { value: '交付 TPS 车机协议与监控架构确认包' },
+        ownerPerson: { input: 'sonicPerson' },
+        recipientOrg: { input: 'lucyOrg' },
+        dueCondition: { value: '2026-12-10 前完成 T-BOX 协议基线与客户联调确认' },
+        criterion: { value: '提供可复现 T-BOX 报文解析联调报告并经客户技术负责人确认' },
+        scopeEvidence: {
+          value: {
+            sourceRef: 'scenario://plan-a/lucy-tps-sow-draft-v1',
+            sourceVersion: 'draft-v1',
+            occurredAt: evaluatedAt,
+            notes: '企业大单交付方案（Plan A）范围基线',
+          },
+        },
+        dueAt: { value: '2026-12-10T00:00:00Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ScheduleLucyDepositMilestone',
+      action: 'RecordCommercialMilestone',
+      input: {
+        project: { result: 'LaunchLucyPilotProject' },
+        id: { value: 'ms-lucy-tps-deposit-01' },
+        name: { value: 'Lucy TPS 一期首付款与架构基线商业节点（30%）' },
+        contractRef: { value: 'SOW-LUCY-TPS-2026Q4-01' },
+        triggerCondition: { value: 'TPS 车机协议与监控架构确认包获正式验收通过' },
+        commitment: { result: 'CommitLucyArchitecturePack' },
+        amount: { value: 255_000 },
+        currency: { value: 'USD' },
+        dueAt: { value: '2026-12-15T00:00:00Z' },
+        requiresAcceptedCommitment: { value: true },
+      },
+    },
+  ];
+
+  const planBSteps = [
+    qunarNext
+      ? {
+          kind: 'action',
+          name: 'QualifyQunarSupplyChain',
+          action: 'AdvanceOpportunityStage',
+          input: {
+            opportunity: { input: 'qunarOpp' },
+            expectedRevision: { input: 'qunarOppRev' },
+            stage: { value: qunarNext },
+            amount: { value: 180_000 },
+            currency: { value: 'USD' },
+            pricingStatus: { value: 'indicative' },
+            winRate: { value: 45 },
+            nextAction: { value: '完成 EIGOS 酒店与机票供应链 API 实时询价沙箱联调' },
+            nextActionDue: { value: '2026-12-09' },
+          },
+        }
+      : {
+          kind: 'action',
+          name: 'UpdateQunarSupplyChain',
+          action: 'UpdateOpportunityDetails',
+          input: {
+            opportunity: { input: 'qunarOpp' },
+            expectedRevision: { input: 'qunarOppRev' },
+            amount: { value: 180_000 },
+            currency: { value: 'USD' },
+            winRate: { value: 45 },
+          },
+        },
+    didiNext
+      ? {
+          kind: 'action',
+          name: 'QualifyDidiDistribution',
+          action: 'AdvanceOpportunityStage',
+          input: {
+            opportunity: { input: 'didiOpp' },
+            expectedRevision: { input: 'didiOppRev' },
+            stage: { value: didiNext },
+            amount: { value: 150_000 },
+            currency: { value: 'USD' },
+            pricingStatus: { value: 'indicative' },
+            winRate: { value: 35 },
+            nextAction: { value: '对齐滴滴出行生态分销结算与履约状态回调契约' },
+            nextActionDue: { value: '2026-12-14' },
+          },
+        }
+      : {
+          kind: 'action',
+          name: 'UpdateDidiDistribution',
+          action: 'UpdateOpportunityDetails',
+          input: {
+            opportunity: { input: 'didiOpp' },
+            expectedRevision: { input: 'didiOppRev' },
+            amount: { value: 150_000 },
+            currency: { value: 'USD' },
+            winRate: { value: 35 },
+          },
+        },
+    ...(dec03.properties.status === 'pending'
+      ? [
+          {
+            kind: 'action',
+            name: 'ResolveFoundryIpGovernance',
+            action: 'ResolveDecision',
+            input: {
+              decision: { input: 'dec03' },
+              expectedRevision: { input: 'dec03Rev' },
+              status: { value: 'decided' },
+              decisionOutcome: {
+                value: '签署并归档 MDN Foundry 仓库所有者向 ManDoNothing 的商业使用与客户交付授权书',
+              },
+              rationale: { value: '彻底解除自有产品 EIGOS 与外部客户交付的 P0 知识产权合规前置约束' },
+            },
+          },
+        ]
+      : []),
+    ...(dec07.properties.status === 'pending'
+      ? [
+          {
+            kind: 'action',
+            name: 'ResolveEigosOperatingEntity',
+            action: 'ResolveDecision',
+            input: {
+              decision: { input: 'dec07' },
+              expectedRevision: { input: 'dec07Rev' },
+              status: { value: 'decided' },
+              decisionOutcome: {
+                value: '确认 ManDoNothing 作为 EIGOS 商业化签约运营主体并启用联邦摘要受控发布契约',
+              },
+              rationale: { value: '支撑去哪儿与滴滴生态接入在 Q4 进入正式结算与生产验收' },
+            },
+          },
+        ]
+      : []),
+    {
+      kind: 'action',
+      name: 'ScheduleEigosSupplyChainMilestone',
+      action: 'RecordCommercialMilestone',
+      input: {
+        project: { input: 'eigosProject' },
+        id: { value: 'ms-eigos-supplychain-01' },
+        name: { value: 'EIGOS 机酒与出行供应链首期分润结算节点' },
+        contractRef: { value: 'EIGOS-ECO-2026Q4-01' },
+        triggerCondition: { value: '去哪儿与滴滴供应链联调上线并完成首月交易对账' },
+        amount: { value: 60_000 },
+        currency: { value: 'USD' },
+        dueAt: { value: '2026-12-20T00:00:00Z' },
+        requiresAcceptedCommitment: { value: false },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'AssertZeroBlockedCommitments',
+      function: 'GetExecutiveOverview',
+      path: ['attentionCommitments', 'blockedCount'],
+      input: {
+        referenceTime: { value: referenceTime },
+        withinDays: { value: 14 },
+      },
+      equals: 0,
+    },
+  ];
+
+  const planCSteps = [
+    {
+      kind: 'action',
+      name: 'HoldLucyPendingLegalDueDiligence',
+      action: 'UpdateOpportunityDetails',
+      input: {
+        opportunity: { input: 'lucyOpp' },
+        expectedRevision: { input: 'lucyOppRev' },
+        winRate: { value: 30 },
+        nextAction: { value: '暂停对外正式报价，优先完成南非签约主体法定全称与收款合规核验（OQ-10）' },
+        nextActionDue: { value: '2026-12-08' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'RecordComplianceGateCommitment',
+      action: 'RecordCommitment',
+      input: {
+        project: { input: 'eigosProject' },
+        id: { value: 'comm-q4-compliance-gate' },
+        name: { value: '完成全部在途高优商机工商主体与授权链尽调归档' },
+        ownerPerson: { input: 'sonicPerson' },
+        recipientOrg: { input: 'mdnOrg' },
+        dueCondition: { value: '对外签署任何新 SOW 前完成主体核实与授权归档' },
+        criterion: { value: '目标客户 Organization.legalName 与 IP 授权文件全部达到 confirmed 状态' },
+        scopeEvidence: {
+          value: {
+            sourceRef: 'scenario://plan-c/risk-mitigation-gate-v1',
+            sourceVersion: 'policy-v1',
+            occurredAt: evaluatedAt,
+            notes: '保守风控方案（Plan C）合规冻结门禁',
+          },
+        },
+        dueAt: { value: '2026-12-08T00:00:00Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'BlockUnconfirmedCommitmentExecution',
+      action: 'RecordDependency',
+      input: {
+        id: { value: 'dep-hold-unconfirmed-legal' },
+        name: { value: '待确认客户工商主体与授权归档前置阻塞' },
+        kind: { value: 'blocks' },
+        blockedTarget: { result: 'RecordComplianceGateCommitment' },
+        project: { input: 'eigosProject' },
+        blockerOwnerPerson: { input: 'sonicPerson' },
+        reason: { value: '6 个活跃商机签约法定主体尚未核实（OQ-10），在核实前冻结新增外部承诺履约' },
+      },
+    },
+    ...(dec10.properties.status === 'pending'
+      ? [
+          {
+            kind: 'action',
+            name: 'EnforceProspectLegalEntityGate',
+            action: 'ResolveDecision',
+            input: {
+              decision: { input: 'dec10' },
+              expectedRevision: { input: 'dec10Rev' },
+              status: { value: 'decided' },
+              decisionOutcome: {
+                value: '执行强制合规门禁：未确认 Organization.legalName 前严禁推进至合同签署阶段',
+              },
+              rationale: { value: '在跨司法辖区大额合作中优先保障合同主体与收款合规安全' },
+            },
+          },
+        ]
+      : []),
+  ];
+
+  const metrics = [
+    {
+      name: 'activeUsdPipeline',
+      function: 'GetExecutiveOverview',
+      path: ['activeOpportunities', 'totalsByCurrency', 0, 'totalAmount'],
+      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+    },
+    {
+      name: 'qualifiedOpportunitiesCount',
+      function: 'ListActiveOpportunities',
+      path: ['count'],
+      input: { stage: { value: 'qualified' } },
+    },
+    {
+      name: 'proposalOpportunitiesCount',
+      function: 'ListActiveOpportunities',
+      path: ['count'],
+      input: { stage: { value: 'proposal' } },
+    },
+    {
+      name: 'pendingDecisionsCount',
+      function: 'GetExecutiveOverview',
+      path: ['pendingDecisions', 'count'],
+      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+    },
+    {
+      name: 'blockedCommitmentsCount',
+      function: 'GetExecutiveOverview',
+      path: ['attentionCommitments', 'blockedCount'],
+      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+    },
+    {
+      name: 'pendingMilestonesCount',
+      function: 'GetExecutiveOverview',
+      path: ['pendingCommercialMilestonesCount'],
+      input: { referenceTime: { value: referenceTime }, withinDays: { value: 14 } },
+    },
+  ];
+
+  return {
+    cases: [
+      {
+        name: CAPABILITY_RESOURCE_IDS.evaluationSuite.caseName,
+        inputs,
+        evaluatedAt,
+        evidence: [...evidenceMap.values()],
+      },
+    ],
+    variants: [
+      {
+        name: CAPABILITY_RESOURCE_IDS.evaluationSuite.variants.enterpriseDelivery,
+        steps: planASteps,
+      },
+      {
+        name: CAPABILITY_RESOURCE_IDS.evaluationSuite.variants.productEcosystem,
+        steps: planBSteps,
+      },
+      {
+        name: CAPABILITY_RESOURCE_IDS.evaluationSuite.variants.riskMitigation,
+        steps: planCSteps,
+      },
+    ],
+    metrics,
+  };
+}
+
+function normalizeSetExpression(expr) {
+  if (!expr || typeof expr !== 'object') return expr;
+  if (expr.op === 'query' && expr.query) {
+    return { ...expr, query: { where: {}, ...expr.query } };
+  }
+  return expr;
+}
+
+async function ensureSavedObjectSet(client, { name, requestId, mode, set }) {
+  const listed = await client.service('list_sets', { limit: 100 });
+  const existing = (listed.items ?? []).find(item => item.name === name);
+  if (!existing) {
+    const created = await client.service('save_set', { requestId, name, mode, set });
+    return { ...created, action: 'created' };
+  }
+  if (
+    existing.mode === mode &&
+    stableJson(normalizeSetExpression(existing.set)) === stableJson(normalizeSetExpression(set))
+  ) {
+    return { ...existing, action: 'unchanged' };
+  }
+  const updated = await client.service('save_set', {
+    id: existing.id,
+    revision: existing.revision,
+    requestId,
+    name,
+    mode,
+    set,
+  });
+  return { ...updated, action: 'updated' };
+}
+
+async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentRelease) {
+  const existing = existingWorkflows.find(w => w.name === spec.name);
+  let workflowId;
+  let revision;
+  let saveAction = 'unchanged';
+
+  if (!existing) {
+    const saved = await client.service('save_workflow', {
+      revision: 0,
+      name: spec.name,
+      description: spec.description,
+      steps: spec.steps,
+    });
+    workflowId = saved.id;
+    revision = saved.revision;
+    saveAction = 'created';
+  } else {
+    const sameDefinition =
+      (existing.description ?? '') === spec.description &&
+      stableJson(existing.steps) === stableJson(spec.steps);
+    if (sameDefinition) {
+      workflowId = existing.id;
+      revision = existing.revision;
+    } else {
+      const updated = await client.service('save_workflow', {
+        id: existing.id,
+        revision: existing.revision,
+        name: spec.name,
+        description: spec.description,
+        steps: spec.steps,
+      });
+      workflowId = updated.id;
+      revision = updated.revision;
+      saveAction = 'updated';
+    }
+  }
+
+  const alreadyPublishedAtCurrentRevision =
+    existing?.publication?.revision === revision &&
+    existing?.publication?.targetType === spec.targetType &&
+    saveAction === 'unchanged';
+
+  let publishAction = 'unchanged';
+  if (!alreadyPublishedAtCurrentRevision) {
+    await client.service('publish_workflow', {
+      id: workflowId,
+      revision,
+      targetType: spec.targetType,
+    });
+    publishAction = 'published';
+  } else {
+    // Confirm the published workflow is also visible & compatible on currentRelease
+    const publishedList = await client.service('published_workflows', {});
+    const visible = (publishedList.items ?? []).some(
+      item => item.id === workflowId && item.revision === revision && item.targetType === spec.targetType,
+    );
+    if (!visible) {
+      await client.service('publish_workflow', {
+        id: workflowId,
+        revision,
+        targetType: spec.targetType,
+      });
+      publishAction = 'republished';
+    }
+  }
+
+  return {
+    id: workflowId,
+    name: spec.name,
+    revision,
+    targetType: spec.targetType,
+    release: currentRelease,
+    saveAction,
+    publishAction,
+  };
+}
+
+function normalizeRuleQuery(query) {
+  if (!query || typeof query !== 'object') return null;
+  return { where: {}, ...query };
+}
+
+function ruleMatchesSpec(existing, spec) {
+  if (!existing || Boolean(existing.enabled) !== Boolean(spec.enabled) || existing.error) {
+    return false;
+  }
+  if ((existing.workflow ?? null) !== (spec.workflow ?? null)) return false;
+  if (stableJson(existing.process ?? null) !== stableJson(spec.process ?? null)) return false;
+  if (stableJson(normalizeRuleQuery(existing.query)) !== stableJson(normalizeRuleQuery(spec.query))) {
+    return false;
+  }
+  if (stableJson(existing.notify ?? null) !== stableJson(spec.notify ?? null)) return false;
+  if (stableJson(existing.effect ?? null) !== stableJson(spec.effect ?? null)) return false;
+  if (stableJson(existing.onModified ?? null) !== stableJson(spec.onModified ?? null)) return false;
+  if (Boolean(existing.onRemoved) !== Boolean(spec.onRemoved)) return false;
+  return true;
+}
+
+async function ensureMonitoringRule(client, spec, existingRules) {
+  const existing = existingRules.find(r => r.name === spec.name);
+  if (!existing) {
+    const created = await client.service('save_rule', {
+      revision: 0,
+      ...spec,
+    });
+    return { id: created.id, name: spec.name, revision: created.revision, enabled: created.enabled, action: 'created' };
+  }
+  if (ruleMatchesSpec(existing, spec)) {
+    return {
+      id: existing.id,
+      name: existing.name,
+      revision: existing.revision,
+      enabled: existing.enabled,
+      action: 'unchanged',
+    };
+  }
+  const updated = await client.service('save_rule', {
+    id: existing.id,
+    revision: existing.revision,
+    ...spec,
+  });
+  return { id: updated.id, name: spec.name, revision: updated.revision, enabled: updated.enabled, action: 'updated' };
+}
+
+export async function provisionAdvancedCapabilities(options = {}) {
+  const baseUrl = options.baseUrl ?? process.env.MDN_GATEWAY_URL ?? DEFAULT_BASE_URL;
+  const token = await resolveOperatorToken(options);
+  const referenceTime = options.referenceTime ?? DEFAULT_REFERENCE_TIME;
+  const evaluatedAt = options.evaluatedAt ?? DEFAULT_EVALUATED_AT;
+  const forceRun = Boolean(options.forceRun);
+  const promoteWinner = Boolean(options.promoteWinner);
+  const reviewer = options.reviewer ?? 'sonic-reviewer';
+
+  const client = createGatewayClient(baseUrl, token);
+  const health = await client.ok('/health', undefined, 'GET /health');
+  assert.equal(health.status ?? 'ok', 'ok');
+  const currentRelease = health.ontologyRelease;
+  assert(currentRelease, 'GET /health 未返回活动 ontologyRelease');
+
+  // -------------------------------------------------------------------------
+  // 1. Verify Scenario Trial Eligibility (Capability #3 prerequisite check)
+  // -------------------------------------------------------------------------
+  const trialOptions = await client.service('scenario_trial_options', {});
+  assert(
+    trialOptions.functions.includes('GetExecutiveOverview') &&
+      trialOptions.actions.includes('AdvanceOpportunityStage'),
+    `MDNCompany 函数/动作未启用 scenarioEvaluation 支持: ${JSON.stringify(trialOptions)}`,
+  );
+
+  // -------------------------------------------------------------------------
+  // 2. Provision Grounded Object Sets & Build Evaluation Cases from Set
+  // -------------------------------------------------------------------------
+  const activeOppsSet = await ensureSavedObjectSet(client, {
+    ...CAPABILITY_RESOURCE_IDS.objectSets.activePipelineOpportunities,
+    mode: 'dynamic',
+    set: {
+      op: 'query',
+      query: {
+        type: 'Opportunity',
+        filter: {
+          op: 'in',
+          property: 'stage',
+          values: ['research', 'lead', 'qualified', 'proposal', 'negotiation'],
+        },
+      },
+    },
+  });
+
+  const pendingDecisionsSet = await ensureSavedObjectSet(client, {
+    ...CAPABILITY_RESOURCE_IDS.objectSets.pendingGovernanceDecisions,
+    mode: 'dynamic',
+    set: {
+      op: 'query',
+      query: {
+        type: 'Decision',
+        where: { status: 'pending' },
+      },
+    },
+  });
+
+  const oppCasesFromSet = await client.service('evaluation_cases_from_set', {
+    set: activeOppsSet.id,
+    parameter: 'focalOpportunity',
+    limit: 4,
+  });
+  assert(oppCasesFromSet.cases.length >= 1, 'ActivePipelineOpportunities Object Set 应至少生成 1 个评估样本');
+
+  const decisionCasesFromSet = await client.service('evaluation_cases_from_set', {
+    set: pendingDecisionsSet.id,
+    parameter: 'focalDecision',
+    limit: 4,
+  });
+  assert(decisionCasesFromSet.cases.length >= 1, 'PendingGovernanceDecisions Object Set 应至少生成 1 个评估样本');
+
+  // -------------------------------------------------------------------------
+  // 3. Read Real MDNCompany Seed Objects & Save / Run Scenario Evaluation Suite
+  // -------------------------------------------------------------------------
+  const [
+    lucyOpp,
+    meisheOpp,
+    qunarOpp,
+    didiOpp,
+    eigosProj,
+    mdnOrg,
+    lucyOrg,
+    sonicPerson,
+    dec03,
+    dec07,
+    dec10,
+  ] = await Promise.all([
+    client.readOne('Opportunity', 'opp-opp_reczz28SPLyp1uT7'),
+    client.readOne('Opportunity', 'opp-opp_local-3acd9cc8b4166a490690'),
+    client.readOne('Opportunity', 'opp-opp_reczz28dLjdWGGJT'),
+    client.readOne('Opportunity', 'opp-opp_reczz28aaOj8cRDu'),
+    client.readOne('Project', 'proj-eigos'),
+    client.readOne('Organization', 'org-mandonothing'),
+    client.readOne('Organization', 'org-acc_reczz28SPLoX9vsF'),
+    client.readOne('Person', 'person-sonic'),
+    client.readOne('Decision', 'dec-oq-03'),
+    client.readOne('Decision', 'dec-oq-07'),
+    client.readOne('Decision', 'dec-oq-10'),
+  ]);
+
+  const trial = buildEvaluationTrialFromLiveObjects({
+    setCases: oppCasesFromSet.cases,
+    lucyOpp,
+    meisheOpp,
+    qunarOpp,
+    didiOpp,
+    eigosProj,
+    mdnOrg,
+    lucyOrg,
+    sonicPerson,
+    dec03,
+    dec07,
+    dec10,
+    referenceTime,
+    evaluatedAt,
+  });
+
+  const suitesBefore = await client.service('evaluation_suites', {});
+  const existingSuite = (suitesBefore.suites ?? []).find(
+    s => s.name === CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
+  );
+
+  let savedSuite;
+  let suiteAction;
+  if (!existingSuite) {
+    savedSuite = await client.service('save_evaluation_suite', {
+      requestId: CAPABILITY_RESOURCE_IDS.evaluationSuite.requestId,
+      name: CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
+      machinerySet: activeOppsSet.id,
+      trial,
+    });
+    suiteAction = 'created';
+  } else {
+    // Attempt idempotent save with same requestId first; if live revisions changed, update revision cleanly
+    const attempt = await client.serviceRaw('save_evaluation_suite', {
+      requestId: CAPABILITY_RESOURCE_IDS.evaluationSuite.requestId,
+      name: CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
+      machinerySet: activeOppsSet.id,
+      trial,
+    });
+    if (attempt.status === 200) {
+      savedSuite = attempt.data;
+      suiteAction = 'unchanged';
+    } else if (attempt.status === 409) {
+      savedSuite = await client.service('save_evaluation_suite', {
+        id: existingSuite.id,
+        revision: existingSuite.revision,
+        requestId: CAPABILITY_RESOURCE_IDS.evaluationSuite.requestId,
+        name: CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
+        machinerySet: activeOppsSet.id,
+        trial,
+      });
+      suiteAction = 'updated';
+    } else {
+      throw new Error(`save_evaluation_suite 失败 (${attempt.status}): ${JSON.stringify(attempt.data)}`);
+    }
+  }
+
+  const existingValidRun = (suitesBefore.runs ?? []).find(
+    r =>
+      r.suite === savedSuite.id &&
+      Number(r.revision) === Number(savedSuite.revision) &&
+      r.release === currentRelease,
+  );
+
+  let evaluationRun;
+  let runAction;
+  if (existingValidRun && suiteAction === 'unchanged' && !forceRun) {
+    const offlinePreview = await client.service('trial_scenarios', trial);
+    evaluationRun = {
+      ...offlinePreview,
+      run: existingValidRun.id,
+      suite: savedSuite.id,
+      suiteRevision: savedSuite.revision,
+    };
+    runAction = 'reused';
+  } else {
+    evaluationRun = await client.service('run_evaluation_suite', {
+      id: savedSuite.id,
+      revision: savedSuite.revision,
+    });
+    runAction = 'executed';
+  }
+
+  const variantScores = Object.fromEntries(
+    (evaluationRun.cases?.[0]?.variants ?? []).map(v => [
+      v.name,
+      {
+        status: v.status,
+        metrics: v.metrics ?? null,
+        changes: v.changes ?? null,
+      },
+    ]),
+  );
+
+  let promotedScenario = null;
+  if (promoteWinner) {
+    const winningVariant = CAPABILITY_RESOURCE_IDS.evaluationSuite.variants.productEcosystem;
+    promotedScenario = await client.service('promote_evaluation_candidate', {
+      run: evaluationRun.run,
+      case: CAPABILITY_RESOURCE_IDS.evaluationSuite.caseName,
+      variant: winningVariant,
+      requestId: `mdn-promote-${evaluationRun.run}-${winningVariant}`,
+      reviewers: [reviewer],
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Provision & Publish Domain Workflows + Active Automate Monitoring Rules
+  // -------------------------------------------------------------------------
+  const existingWorkflowsRes = await client.service('workflows', {});
+  const workflowSpecs = buildWorkflowSpecs();
+  const provisionedWorkflows = [];
+  const workflowsByName = new Map();
+
+  for (const spec of workflowSpecs) {
+    const wf = await ensurePublishedWorkflow(
+      client,
+      spec,
+      existingWorkflowsRes.items ?? [],
+      currentRelease,
+    );
+    provisionedWorkflows.push(wf);
+    workflowsByName.set(wf.name, wf);
+  }
+
+  const publishedWorkflowsRes = await client.service('published_workflows', {});
+  for (const wf of provisionedWorkflows) {
+    assert(
+      (publishedWorkflowsRes.items ?? []).some(
+        p => p.id === wf.id && p.revision === wf.revision && p.targetType === wf.targetType,
+      ),
+      `已发布工作流列表中未找到 ${wf.name}@r${wf.revision}`,
+    );
+  }
+
+  const existingRulesRes = await client.service('rules', {});
+  const ruleSpecs = buildRuleSpecs(workflowsByName);
+  const provisionedRules = [];
+  for (const spec of ruleSpecs) {
+    const rule = await ensureMonitoringRule(client, spec, existingRulesRes.items ?? []);
+    provisionedRules.push(rule);
+  }
+
+  const [commitmentBindings, opportunityBindings, suitesAfter] = await Promise.all([
+    client.service('machinery_rule_bindings', { type: 'CommitmentStateLog' }),
+    client.service('machinery_rule_bindings', { type: 'OpportunityStageLog' }),
+    client.service('evaluation_suites', {}),
+  ]);
+
+  return {
+    ontology: 'MDNCompany',
+    release: currentRelease,
+    definitionDigest: health.definitionDigest,
+    objectSets: {
+      activePipelineOpportunities: {
+        id: activeOppsSet.id,
+        revision: activeOppsSet.revision,
+        action: activeOppsSet.action,
+        casesGenerated: oppCasesFromSet.cases.length,
+        totalMembers: oppCasesFromSet.total,
+      },
+      pendingGovernanceDecisions: {
+        id: pendingDecisionsSet.id,
+        revision: pendingDecisionsSet.revision,
+        action: pendingDecisionsSet.action,
+        casesGenerated: decisionCasesFromSet.cases.length,
+        totalMembers: decisionCasesFromSet.total,
+      },
+    },
+    scenarioEvaluation: {
+      suiteId: savedSuite.id,
+      suiteName: CAPABILITY_RESOURCE_IDS.evaluationSuite.name,
+      suiteRevision: savedSuite.revision,
+      suiteAction,
+      runId: evaluationRun.run,
+      runAction,
+      experimentDigest: evaluationRun.experimentDigest,
+      summary: evaluationRun.summary,
+      variantScores,
+      totalPersistedSuites: (suitesAfter.suites ?? []).length,
+      totalPersistedRuns: (suitesAfter.runs ?? []).length,
+      ...(promotedScenario ? { promotedScenario } : {}),
+    },
+    automate: {
+      workflows: provisionedWorkflows,
+      publishedWorkflowCount: (publishedWorkflowsRes.items ?? []).length,
+      rules: provisionedRules,
+      machineryBindings: {
+        CommitmentStateLog: (commitmentBindings.items ?? []).map(b => ({
+          id: b.id,
+          name: b.name,
+          revision: b.revision,
+          enabled: b.enabled,
+          effect: b.effect,
+        })),
+        OpportunityStageLog: (opportunityBindings.items ?? []).map(b => ({
+          id: b.id,
+          name: b.name,
+          revision: b.revision,
+          enabled: b.enabled,
+          effect: b.effect,
+        })),
+      },
+    },
+  };
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    baseUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_BASE_URL,
+    token: undefined,
+    tokensFile: undefined,
+    referenceTime: DEFAULT_REFERENCE_TIME,
+    evaluatedAt: DEFAULT_EVALUATED_AT,
+    forceRun: false,
+    promoteWinner: false,
+    reviewer: 'sonic-reviewer',
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--url') opts.baseUrl = argv[++i];
+    else if (arg === '--token') opts.token = argv[++i];
+    else if (arg === '--tokens-file') opts.tokensFile = resolve(argv[++i] ?? '');
+    else if (arg === '--reference-time') opts.referenceTime = argv[++i];
+    else if (arg === '--evaluated-at') opts.evaluatedAt = argv[++i];
+    else if (arg === '--reviewer') opts.reviewer = argv[++i];
+    else if (arg === '--force-run') opts.forceRun = true;
+    else if (arg === '--promote-winner') opts.promoteWinner = true;
+    else if (arg === '--help' || arg === '-h') {
+      console.log(
+        [
+          '用法: node mdn-foundry/capabilities/provision-advanced-capabilities.mjs [选项]',
+          '  --url <http://127.0.0.1:4780>   Gateway 地址（默认 http://127.0.0.1:4780）',
+          '  --token <bearer-token>          Operator Bearer 令牌（或设置 MDN_OPERATOR_TOKEN）',
+          '  --tokens-file <path>            tokens.json 路径（默认只读读取 ~/.mdn-company/tokens.json）',
+          '  --force-run                     即使当前套件修订已有运行回执也强制重新运行评估',
+          '  --promote-winner                将胜出候选方案（Plan B）提升为持久化待审阅 OntologyScenario',
+          '  --reviewer <owner>              提升候选方案时邀请的审阅人 owner（默认 sonic-reviewer）',
+        ].join('\n'),
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`未知命令行参数: ${arg}`);
+    }
+  }
+  return opts;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const summary = await provisionAdvancedCapabilities(opts);
+  console.log(JSON.stringify(summary, null, 2));
+}
