@@ -347,13 +347,27 @@ export function sanitizeText(value, maxLength = 1900) {
   return text;
 }
 
+const SAFE_CRYPTO_TOKEN_RE = /^(?:[0-9a-f]{12}|[0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function isInsideSafeCryptoToken(text, matchStart, matchLength) {
+  let left = matchStart;
+  while (left > 0 && /[0-9A-Za-z_-]/.test(text[left - 1])) left -= 1;
+  let right = matchStart + matchLength;
+  while (right < text.length && /[0-9A-Za-z_-]/.test(text[right])) right += 1;
+  return SAFE_CRYPTO_TOKEN_RE.test(text.slice(left, right));
+}
+
 export function scanSensitiveLeakage(value, path = '$', findings = []) {
   if (typeof value === 'string') {
     for (const { name, regex } of SENSITIVE_PATTERNS) {
       regex.lastIndex = 0;
-      const match = regex.exec(value);
-      if (match) {
+      let match;
+      while ((match = regex.exec(value)) !== null) {
+        if (name === 'cn_mobile_phone' && isInsideSafeCryptoToken(value, match.index, match[0].length)) {
+          continue;
+        }
         findings.push({ path, pattern: name });
+        break;
       }
     }
     return findings;
