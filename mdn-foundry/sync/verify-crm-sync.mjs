@@ -166,7 +166,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.2.0');
+  assert.equal(model.document.version, '0.3.0');
 
   db = new Database(
     databaseUrl,
@@ -213,7 +213,18 @@ try {
   }
 
   const action = (name, requestId, input) => call('/ontology/actions', { action: name, requestId, input });
-  const query = type => call('/ontology/query', { query: { type } }).then(r => r.items);
+  const query = async type => {
+    const items = [];
+    let cursor;
+    for (let page = 0; page < 100; page += 1) {
+      const res = await call('/ontology/query', { query: cursor ? { type, cursor } : { type } });
+      if (Array.isArray(res.items)) items.push(...res.items);
+      const next = res.nextCursor ?? res.cursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return items;
+  };
   const follow = (object, link, type) => call('/ontology/query', { query: { type, from: { object, link } } }).then(r => r.items);
   const readOne = async (type, id) => {
     const items = await call('/ontology/query', { query: { type, where: { id } } }).then(r => r.items);
@@ -222,7 +233,7 @@ try {
   };
 
   // =========================================================================
-  // Step 1: Seed baseline ledger (initial-ledger-seed.json: Orgs, Opps, NOVA & EIGOS)
+  // Step 1: Seed baseline ledger (initial-ledger-seed.json 0.3.0: Orgs, Persons, Opps, NOVA & EIGOS)
   // =========================================================================
   const orgRefs = new Map();
   for (const org of seed.organizations ?? []) {
@@ -238,23 +249,47 @@ try {
       aliases: aliases?.length ? aliases : undefined,
       partnerType: org.partnerType,
       customerStatus: org.customerStatus,
+      partnerStatus: org.partnerStatus,
+      industry: org.industry,
+      sourceChannel: org.sourceChannel,
+      customerType: org.customerType,
+      cooperationMode: org.cooperationMode,
       notes: org.notes ?? mergedSources,
       ...extractProvenance(org.provenance),
     }));
     orgRefs.set(org.id, ref);
   }
 
+  const personRefs = new Map();
+  for (const person of seed.persons ?? []) {
+    const organizations = (person.organizationIds ?? [])
+      .filter(oid => orgRefs.has(oid))
+      .map(oid => orgRefs.get(oid));
+    const ref = await action('RegisterPerson', `seed:person:${person.id}`, compact({
+      id: person.id,
+      name: person.name,
+      organizations: organizations.length ? organizations : undefined,
+      roleTitle: person.roleTitle,
+      contactValidity: person.contactValidity,
+      channelRef: person.channelRef,
+      ...extractProvenance(person.provenance),
+    }));
+    personRefs.set(person.id, ref);
+  }
+
   const oppRefs = new Map();
   for (const opp of seed.opportunities ?? []) {
     const organization = opp.organizationId ? orgRefs.get(opp.organizationId) : undefined;
+    const ownerPerson = opp.ownerPersonId ? personRefs.get(opp.ownerPersonId) : undefined;
     const ref = await action('RecordOpportunity', `seed:opp:${opp.id}`, compact({
       id: opp.id,
       name: opp.name,
       stage: opp.stage,
       primaryOwner: opp.primaryOwner,
       organization,
+      ownerPerson,
       opportunityType: opp.opportunityType,
-      amountUsd: typeof opp.amountUsd === 'number' && opp.amountUsd >= 0 ? opp.amountUsd : undefined,
+      amount: typeof opp.amount === 'number' && opp.amount >= 0 ? opp.amount : undefined,
       currency: opp.currency,
       pricingStatus: opp.pricingStatus,
       winRate: typeof opp.winRate === 'number' && opp.winRate >= 0 && opp.winRate <= 100 ? opp.winRate : undefined,
@@ -269,6 +304,12 @@ try {
   for (const proj of seed.projects ?? []) {
     const clientOrgId = proj.commissionerOrgId ?? proj.clientOrganizationId;
     const clientOrganization = clientOrgId && orgRefs.has(clientOrgId) ? orgRefs.get(clientOrgId) : undefined;
+    const businessOwnerOrg = proj.businessOwnerOrgId && orgRefs.has(proj.businessOwnerOrgId)
+      ? orgRefs.get(proj.businessOwnerOrgId)
+      : undefined;
+    const primaryOwnerPerson = proj.primaryOwnerPersonId && personRefs.has(proj.primaryOwnerPersonId)
+      ? personRefs.get(proj.primaryOwnerPersonId)
+      : undefined;
     const rawOppId = proj.originOpportunityId ?? proj.provenance?.linkedOpportunityId;
     const originOpportunity = rawOppId
       ? (oppRefs.get(rawOppId) ?? oppRefs.get(`opp-${rawOppId}`))
@@ -291,6 +332,8 @@ try {
       billingStage: proj.billingStage,
       clientOrganization,
       originOpportunity,
+      businessOwnerOrg,
+      primaryOwnerPerson,
       ...extractProvenance(proj.provenance),
     }));
     projectRefs.set(proj.id, ref);
@@ -298,12 +341,14 @@ try {
 
   for (const c of seed.commitments ?? []) {
     const project = projectRefs.get(c.projectId);
+    const ownerPerson = c.ownerPersonId ? personRefs.get(c.ownerPersonId) : undefined;
     const commitmentRef = await action('RecordCommitment', `seed:commit:${c.id}`, compact({
       project,
       id: c.id,
       name: c.name,
       recipient: c.recipient,
       primaryOwner: c.primaryOwner,
+      ownerPerson,
       dueCondition: c.dueCondition,
       criterion: c.criterion,
       scopeEvidence: sanitizeEvidence(c.scopeEvidence),
@@ -324,28 +369,35 @@ try {
     }
     if (c.acceptanceReview && deliveryRef) {
       const cur = await readOne('Commitment', c.id);
+      const reviewerPerson = c.acceptanceReview.reviewerPersonId
+        ? personRefs.get(c.acceptanceReview.reviewerPersonId)
+        : undefined;
       await action('RecordAcceptance', `seed:accept:${c.id}:${c.deliverableVersion.version}`, compact({
         commitment: commitmentRef,
         expectedRevision: cur.revision,
         delivery: deliveryRef,
         result: c.acceptanceReview.result,
         reviewer: c.acceptanceReview.reviewer,
+        reviewerPerson,
         authorityBasis: c.acceptanceReview.authorityBasis,
         decisionEvidence: sanitizeEvidence(c.acceptanceReview.decisionEvidence),
       }));
     }
   }
 
-  // Snapshot NOVA & EIGOS before any CRM sync (for Single Writer integrity check)
+  // Snapshot NOVA & EIGOS & confirmed NOVA Organization before any CRM sync
   const novaBefore = await readOne('Project', 'proj-nova-phase1');
   const eigosBefore = await readOne('Project', 'proj-eigos');
+  const novaOrgBefore = await readOne('Organization', 'org-acc_recvk7RE13eb36');
+  const lucyOppBefore = await readOne('Opportunity', 'opp-opp_reczz28SPLyp1uT7');
   const commitmentsBefore = await query('Commitment');
   const reviewsBefore = await query('AcceptanceReview');
   const seedOrgCount = (await query('Organization')).length;
+  const seedPersonCount = (await query('Person')).length;
   const seedOppCount = (await query('Opportunity')).length;
   assert.equal(seedOrgCount, 47);
+  assert.equal(seedPersonCount, 1);
   assert.equal(seedOppCount, 35);
-  assert.equal((await query('Person')).length, 0);
 
   // =========================================================================
   // Step 2: Dry-run against real state.ttl + live seeded Gateway
@@ -371,9 +423,11 @@ try {
   assert.equal(dryRunReport.parsedCounts.opportunities, 34);
   assert.equal(dryRunReport.parsedCounts.deliveries, 4);
   assert.equal(dryRunReport.parsedCounts.activities, 95);
-  // All 45 CRM orgs & 34 CRM opps already exist in seed -> 0 org/opp creates!
+  // All 45 CRM orgs & 34 CRM opps already match seed 0.3.0 -> 0 org/opp creates & 0 spurious updates!
   assert.equal(dryRunReport.planSummary.createsByType.Organization, 0);
+  assert.equal(dryRunReport.planSummary.updatesByType.Organization, 0);
   assert.equal(dryRunReport.planSummary.createsByType.Opportunity, 0);
+  assert.equal(dryRunReport.planSummary.updatesByType.Opportunity, 0);
   assert.equal(dryRunReport.planSummary.stageAdvances, 0);
   assert.equal(dryRunReport.planSummary.createsByType.Person, dryRunReport.parsedCounts.personsMapped);
   assert.equal(dryRunReport.parsedCounts.personsMapped + dryRunReport.parsedCounts.contactsExcludedNonBusiness, 46);
@@ -387,10 +441,10 @@ try {
   assert.equal(novaDeliveryCandidate?.disposition, 'already_confirmed_in_foundry_readonly');
   assert.equal(novaDeliveryCandidate?.matchedProjectId, 'proj-nova-phase1');
   // Dry-run must NOT write to Gateway
-  assert.equal((await query('Person')).length, 0);
+  assert.equal((await query('Person')).length, seedPersonCount);
 
   // =========================================================================
-  // Step 3: First --apply (fills CRM Persons, 0 duplicate Orgs/Opps, writes checkpoint)
+  // Step 3: First --apply (fills CRM Persons via SyncPersonFromSource, 0 duplicate Orgs/Opps, writes checkpoint)
   // =========================================================================
   const firstApplyReport = await runSyncCli([
     '--state', statePath,
@@ -404,25 +458,60 @@ try {
   assert.equal(firstApplyReport.errors.length, 0);
   assert.equal(firstApplyReport.skippedByCheckpoint, false);
   assert.equal(firstApplyReport.executedWrites, dryRunReport.parsedCounts.personsMapped);
-  assert.equal(firstApplyReport.executedByAction.RegisterPerson, dryRunReport.parsedCounts.personsMapped);
-  assert.equal(firstApplyReport.executedByAction.RegisterOrganization ?? 0, 0);
-  assert.equal(firstApplyReport.executedByAction.RecordOpportunity ?? 0, 0);
+  assert.equal(firstApplyReport.executedByAction.SyncPersonFromSource, dryRunReport.parsedCounts.personsMapped);
+  assert.equal(firstApplyReport.executedByAction.SyncOrganizationFromSource ?? 0, 0);
+  assert.equal(firstApplyReport.executedByAction.SyncOpportunityFromSource ?? 0, 0);
 
   const orgsAfterFirst = await query('Organization');
   const personsAfterFirst = await query('Person');
   const oppsAfterFirst = await query('Opportunity');
   assert.equal(orgsAfterFirst.length, seedOrgCount, 'Organization count must not duplicate seed records');
   assert.equal(oppsAfterFirst.length, seedOppCount, 'Opportunity count must not duplicate seed records');
-  assert.equal(personsAfterFirst.length, dryRunReport.parsedCounts.personsMapped);
+  assert.equal(personsAfterFirst.length, seedPersonCount + dryRunReport.parsedCounts.personsMapped);
 
-  // Verify PersonOrganization links work (including merged dual-identity Didi contact!)
+  // Verify M:N PersonOrganization links work (nav name: organizations; including merged dual-identity Didi contact!)
   const novaContact = await readOne('Person', 'person-con_recvk7RKYTV5ix');
-  const novaContactOrg = await follow(novaContact.ref, 'organization', 'Organization');
-  assert.equal(novaContactOrg[0]?.ref.id, 'org-acc_recvk7RE13eb36');
+  const novaContactOrgs = await follow(novaContact.ref, 'organizations', 'Organization');
+  assert.equal(novaContactOrgs[0]?.ref.id, 'org-acc_recvk7RE13eb36');
 
   const didiContact = await readOne('Person', 'person-con_reczz28aaVQuW3aO');
-  const didiContactOrg = await follow(didiContact.ref, 'organization', 'Organization');
-  assert.equal(didiContactOrg[0]?.ref.id, 'org-acc_reczz28aaOaKk7pq');
+  const didiContactOrgs = await follow(didiContact.ref, 'organizations', 'Organization');
+  assert.equal(didiContactOrgs[0]?.ref.id, 'org-acc_reczz28aaOaKk7pq');
+
+  // Verify structured Organization fields & ZERO Kitchen Sink / Chinese customerStatus pollution
+  for (const orgObj of orgsAfterFirst) {
+    const p = orgObj.properties;
+    if (p.notes) {
+      assert(
+        !/(行业|来源渠道|客户类型|合作状态|合作模式):/.test(p.notes),
+        `Organization ${orgObj.ref.id} notes contains Kitchen Sink pollution: ${p.notes}`,
+      );
+    }
+    if (p.customerStatus) {
+      assert(
+        !/[\u4e00-\u9fa5]/.test(p.customerStatus),
+        `Organization ${orgObj.ref.id} customerStatus contains non-enum Chinese text: ${p.customerStatus}`,
+      );
+    }
+  }
+  const mcdonaldsOrg = await readOne('Organization', 'org-par_local-49552fa8092436b2c7e9');
+  assert.equal(mcdonaldsOrg.properties.partnerStatus, 'discussing');
+  assert.equal(mcdonaldsOrg.properties.customerStatus, undefined);
+  assert.equal(mcdonaldsOrg.properties.cooperationMode, '未定');
+  assert.equal(mcdonaldsOrg.properties.notes, undefined);
+
+  const didiOrg = await readOne('Organization', 'org-acc_reczz28aaOaKk7pq');
+  assert.equal(didiOrg.properties.orgRole, 'mixed');
+  assert.equal(didiOrg.properties.customerStatus, 'contacted');
+  assert.equal(didiOrg.properties.partnerStatus, 'onboarding');
+  assert.equal(didiOrg.properties.industry, '出行平台');
+  assert.equal(didiOrg.properties.sourceChannel, '朋友介绍');
+  assert.equal(didiOrg.properties.cooperationMode, '分销／生态接入');
+
+  // Verify structured Opportunity amount + ISO 4217 currency (no amountUsd)
+  assert.equal(lucyOppBefore.properties.amount, 800000);
+  assert.equal(lucyOppBefore.properties.currency, 'USD');
+  assert.equal(lucyOppBefore.properties.amountUsd, undefined);
 
   // Verify ZERO sensitive leakage in ALL stored Gateway objects (Person, Organization, Opportunity)
   assert.deepEqual(scanSensitiveLeakage(personsAfterFirst, 'stored_persons'), []);
@@ -466,29 +555,75 @@ try {
   assert.equal(forceApplyReport.executedWrites, 0);
   assert.equal(forceApplyReport.errors.length, 0);
   assert.equal((await query('Organization')).length, seedOrgCount);
-  assert.equal((await query('Person')).length, dryRunReport.parsedCounts.personsMapped);
+  assert.equal((await query('Person')).length, seedPersonCount + dryRunReport.parsedCounts.personsMapped);
   assert.equal((await query('Opportunity')).length, seedOppCount);
 
   // =========================================================================
-  // Step 6: Incremental delta test on temp copy of state.ttl
-  //   - Advances an active Opportunity stage (SS_Lead -> SS_Qualified)
-  //   - Adds a synthetic Account + Contact containing raw PII to verify desensitization
-  //   - Ensures AdvanceOpportunityStage + RegisterOrganization + RegisterPerson work cleanly
+  // Step 6: Comprehensive MDNCompany 0.3.0 Incremental Delta Test on temp copy of state.ttl
+  //   6a. Updates EXISTING confirmed Organization (NOVA: industry + alias) -> verifies confirmed legalName & confirmationState NEVER clobbered!
+  //   6b. Updates EXISTING Partner (McDonald's China: partnerStatus 洽谈中->合作中, cooperationMode) -> maps to structured partnerStatus='active', zero Kitchen Sink!
+  //   6c. Updates EXISTING Person (NOVA contact: jobTitle + email + 2nd M:N org link) -> verifies M:N PersonOrganization & PII sanitization!
+  //   6d. Updates EXISTING same-stage Opportunity (Lucy: amount 800000->850000, winRate 40->55, nextAction) -> verifies SyncOpportunityFromSource!
+  //   6e. Advances EXISTING Opportunity stage (Walter: SS_Lead->SS_Qualified) -> verifies AdvanceOpportunityStage + OpportunityStageLog Machinery!
+  //   6f. Attempts to mutate terminal Opportunity (NOVA Phase 1: SS_Won->SS_Negotiation) -> verifies terminal lock protects won!
+  //   6g. Creates NEW Account + Contact containing raw PII -> verifies structured fields & zero leaks!
   // =========================================================================
   const realTtl = await readFile(statePath, 'utf8');
-  assert(
-    realTtl.includes('of:opp_reczz28X6wdrpMSj a of:Opportunity ;'),
-    'Expected Walter opportunity block in state.ttl for delta test',
+  assert(realTtl.includes('of:acc_recvk7RE13eb36 a of:Account ;'), 'Expected NOVA Account block in state.ttl');
+  assert(realTtl.includes('of:par_local-49552fa8092436b2c7e9 a of:Partner ;'), 'Expected McDonalds Partner block in state.ttl');
+  assert(realTtl.includes('of:con_recvk7RKYTV5ix a of:Contact ;'), 'Expected NOVA Contact block in state.ttl');
+  assert(realTtl.includes('of:opp_reczz28SPLyp1uT7 a of:Opportunity ;'), 'Expected Lucy Opportunity block in state.ttl');
+  assert(realTtl.includes('of:opp_reczz28X6wdrpMSj a of:Opportunity ;'), 'Expected Walter Opportunity block in state.ttl');
+  assert(realTtl.includes('of:opp_recvk7RPbPi1R4 a of:Opportunity ;'), 'Expected NOVA Won Opportunity block in state.ttl');
+
+  let deltaTtl = realTtl;
+  // 6a: Update NOVA Account industry & add alias (must NOT clobber confirmed legalName or confirmationState!)
+  deltaTtl = deltaTtl.replace(
+    'of:acc_recvk7RE13eb36 a of:Account ;',
+    'of:acc_recvk7RE13eb36 a of:Account ;\n    of:industry "保险科技与企业AI" ;\n    of:alias "暖哇保险科技" ;',
   );
-  const deltaTtl = realTtl.replace(
+  // 6b: Update McDonald's China Partner partnerStatus (洽谈中 -> 合作中) & cooperationMode
+  deltaTtl = deltaTtl.replace(
+    /(of:par_local-49552fa8092436b2c7e9 a of:Partner ;[\s\S]*?of:cooperationMode )"未定"([\s\S]*?of:partnerStatus )"洽谈中"/,
+    '$1"API 直连试点"$2"合作中"',
+  );
+  // 6c: Update NOVA Contact jobTitle, add email (PII-sanitized into channelRef) & add 2nd M:N Partner org link
+  deltaTtl = deltaTtl.replace(
+    'of:con_recvk7RKYTV5ix a of:Contact ;',
+    'of:con_recvk7RKYTV5ix a of:Contact ;\n    of:jobTitle "VP Engineering" ;\n    of:email "vp.delta.secret@example.com" ;\n    of:contactOfPartner of:par_local-d6740ac3e6db2b4e650b ;',
+  );
+  // 6d: Update Lucy Opportunity same-stage details (amount, winRate, nextAction)
+  deltaTtl = deltaTtl.replace(
+    /(of:opp_reczz28SPLyp1uT7 a of:Opportunity ;[\s\S]*?of:amountUSD )800000\.0/,
+    '$1850000.0',
+  );
+  deltaTtl = deltaTtl.replace(
+    /(of:opp_reczz28SPLyp1uT7 a of:Opportunity ;[\s\S]*?of:nextAction )"[^"]*"/,
+    '$1"已确认 12 月上海访华试车清单与分包范围"',
+  );
+  deltaTtl = deltaTtl.replace(
+    /(of:opp_reczz28SPLyp1uT7 a of:Opportunity ;[\s\S]*?of:winRate )40\.0/,
+    '$155.0',
+  );
+  // 6e: Advance Walter Opportunity stage (SS_Lead -> SS_Qualified)
+  deltaTtl = deltaTtl.replace(
     /(of:opp_reczz28X6wdrpMSj a of:Opportunity ;[\s\S]*?of:hasStage )of:SS_Lead/,
     '$1of:SS_Qualified',
-  ) + `
+  );
+  // 6f: Attempt terminal stage tamper on NOVA Phase 1 (SS_Won -> SS_Negotiation) — syncer must protect terminal 'won'!
+  deltaTtl = deltaTtl.replace(
+    /(of:opp_recvk7RPbPi1R4 a of:Opportunity ;[\s\S]*?of:hasStage )of:SS_Won/,
+    '$1of:SS_Negotiation',
+  );
+  // 6g: Append synthetic Account + Contact with raw PII
+  deltaTtl += `
 
 of:acc_synth_delta_001 a of:Account ;
     of:feishuRecordId "synth_delta_001" ;
     of:hasCustomerStatus of:CS_TargetCustomer ;
     of:industry "AI/SaaS" ;
+    of:sourceChannel "朋友介绍" ;
+    of:customerType "软件企业" ;
     of:lastContactDate "2026-11-28"^^xsd:date ;
     of:name "合成增量测试公司" ;
     of:notes "私聊原话 手机 13800138000 wxid_secret_999 群 123456@chatroom" .
@@ -515,17 +650,96 @@ of:con_synth_delta_001 a of:Contact ;
   ]);
   assert.equal(deltaApplyReport.status, 'ok');
   assert.equal(deltaApplyReport.errors.length, 0);
-  assert.equal(deltaApplyReport.executedByAction.RegisterOrganization, 1);
-  assert.equal(deltaApplyReport.executedByAction.RegisterPerson, 1);
+  // Plan summary verification: 1 org create + 2 org updates; 1 person create + 1 person update; 1 same-stage opp update + 1 stage advance!
+  assert.equal(deltaApplyReport.planSummary.createsByType.Organization, 1);
+  assert.equal(deltaApplyReport.planSummary.updatesByType.Organization, 2);
+  assert.equal(deltaApplyReport.planSummary.createsByType.Person, 1);
+  assert.equal(deltaApplyReport.planSummary.updatesByType.Person, 1);
+  assert.equal(deltaApplyReport.planSummary.updatesByType.Opportunity, 1);
+  assert.equal(deltaApplyReport.planSummary.stageAdvances, 1);
+  assert.equal(deltaApplyReport.executedByAction.SyncOrganizationFromSource, 3);
+  assert.equal(deltaApplyReport.executedByAction.SyncPersonFromSource, 2);
+  assert.equal(deltaApplyReport.executedByAction.SyncOpportunityFromSource, 1);
   assert.equal(deltaApplyReport.executedByAction.AdvanceOpportunityStage, 1);
 
+  // Verify 6a: NOVA confirmed legalName, confirmationState & immutable recordedAt PROTECTED while sync fields updated!
+  const novaOrgAfter = await readOne('Organization', 'org-acc_recvk7RE13eb36');
+  assert.equal(novaOrgAfter.properties.industry, '保险科技与企业AI');
+  assert(novaOrgAfter.properties.aliases.includes('暖哇保险科技'));
+  assert(novaOrgAfter.properties.aliases.includes('NOVA'));
+  assert.equal(
+    novaOrgAfter.properties.legalName,
+    'Nova Technology International Limited / 暖哇科技國際有限公司',
+    'CRM 同步绝不得覆盖已确认的 legalName',
+  );
+  assert.equal(
+    novaOrgAfter.properties.confirmationState,
+    'confirmed',
+    'CRM 同步绝不得将 confirmationState=confirmed 降级',
+  );
+  assert.equal(novaOrgAfter.properties.recordedAt, novaOrgBefore.properties.recordedAt, 'recordedAt 必须保持不可变');
+
+  // Verify 6b: McDonald's China updated structured partnerStatus='active' & cooperationMode with zero Kitchen Sink
+  const mcdonaldsAfter = await readOne('Organization', 'org-par_local-49552fa8092436b2c7e9');
+  assert.equal(mcdonaldsAfter.properties.partnerStatus, 'active');
+  assert.equal(mcdonaldsAfter.properties.customerStatus, undefined);
+  assert.equal(mcdonaldsAfter.properties.cooperationMode, 'API 直连试点');
+  assert.equal(mcdonaldsAfter.properties.notes, undefined);
+
+  // Verify 6c: NOVA contact updated roleTitle, sanitized channelRef & M:N organizations now has 2 orgs!
+  const novaContactAfter = await readOne('Person', 'person-con_recvk7RKYTV5ix');
+  assert(novaContactAfter.properties.roleTitle?.includes('VP Engineering'));
+  assert(novaContactAfter.properties.channelRef?.includes('email'));
+  assert.deepEqual(scanSensitiveLeakage(novaContactAfter, 'nova_contact_after'), []);
+  const novaContactOrgsAfter = await follow(novaContactAfter.ref, 'organizations', 'Organization');
+  assert.deepEqual(
+    novaContactOrgsAfter.map(o => o.ref.id).sort(),
+    ['org-acc_recvk7RE13eb36', 'org-par_local-d6740ac3e6db2b4e650b'],
+  );
+
+  // Verify 6d: Lucy Opportunity same-stage update persisted cleanly with preserved recordedAt!
+  const lucyOppAfter = await readOne('Opportunity', 'opp-opp_reczz28SPLyp1uT7');
+  assert.equal(lucyOppAfter.properties.stage, 'qualified');
+  assert.equal(lucyOppAfter.properties.amount, 850000);
+  assert.equal(lucyOppAfter.properties.currency, 'USD');
+  assert.equal(lucyOppAfter.properties.winRate, 55);
+  assert.equal(lucyOppAfter.properties.nextAction, '已确认 12 月上海访华试车清单与分包范围');
+  assert.equal(lucyOppAfter.properties.recordedAt, lucyOppBefore.properties.recordedAt);
+
+  // Verify 6e: Walter stage advance + OpportunityStageLog Machinery lineage!
   const advancedOpp = await readOne('Opportunity', 'opp-opp_reczz28X6wdrpMSj');
   assert.equal(advancedOpp.properties.stage, 'qualified');
+  const walterStageLogs = await follow(advancedOpp.ref, 'stageLogs', 'OpportunityStageLog');
+  assert.deepEqual(walterStageLogs.map(row => row.properties.newState).sort(), ['lead', 'qualified']);
+
+  // Verify 6f: Terminal NOVA Phase 1 Opportunity stayed locked at 'won'!
+  const novaOppAfter = await readOne('Opportunity', 'opp-opp_recvk7RPbPi1R4');
+  assert.equal(novaOppAfter.properties.stage, 'won');
+  assert.equal(novaOppAfter.properties.confirmationState, 'confirmed');
+
+  // Verify 6g: Synthetic new Account + Contact have structured fields and ZERO PII leakage!
   const synthPerson = await readOne('Person', 'person-con_synth_delta_001');
   assert.equal(synthPerson.properties.channelRef, 'crm:con_synth_delta_001:channels=email,feishu,wechat');
   assert.deepEqual(scanSensitiveLeakage(synthPerson, 'synth_person'), []);
   const synthOrg = await readOne('Organization', 'org-acc_synth_delta_001');
+  assert.equal(synthOrg.properties.industry, 'AI/SaaS');
+  assert.equal(synthOrg.properties.sourceChannel, '朋友介绍');
+  assert.equal(synthOrg.properties.customerType, '软件企业');
+  assert.equal(synthOrg.properties.notes, undefined);
   assert.deepEqual(scanSensitiveLeakage(synthOrg, 'synth_org'), []);
+
+  // Re-running --force --apply on the same delta state.ttl must now be 100% idempotent with 0 writes!
+  const postDeltaForceReport = await runSyncCli([
+    '--state', deltaStatePath,
+    '--apply',
+    '--force',
+    '--gateway', gatewayUrl,
+    '--token', operatorToken,
+    '--checkpoint', checkpointPath,
+  ]);
+  assert.equal(postDeltaForceReport.status, 'ok');
+  assert.equal(postDeltaForceReport.executedWrites, 0);
+  assert.equal(postDeltaForceReport.errors.length, 0);
 
   // =========================================================================
   // Step 7: Single Writer Guard — NOVA closed Project/Commitments & EIGOS untouched!
@@ -558,8 +772,15 @@ of:con_synth_delta_001 a of:Contact ;
         persons: personsAfterFirst.length,
         excludedNonBusinessContacts: dryRunReport.excludedNonBusinessContacts.length,
         opportunities: oppsAfterFirst.length,
-        didiDualIdentityContactLinkedTo: didiContactOrg[0]?.ref.id,
-        novaContactLinkedTo: novaContactOrg[0]?.ref.id,
+        didiDualIdentityContactLinkedTo: didiContactOrgs[0]?.ref.id,
+        novaContactLinkedTo: novaContactOrgs[0]?.ref.id,
+      },
+      structuredFieldsZeroKitchenSinkVerified: {
+        mcdonaldsPartnerStatus: mcdonaldsOrg.properties.partnerStatus,
+        didiIndustry: didiOrg.properties.industry,
+        didiPartnerStatus: didiOrg.properties.partnerStatus,
+        lucyAmount: lucyOppBefore.properties.amount,
+        lucyCurrency: lucyOppBefore.properties.currency,
       },
       secondApplyCheckpointSkipped: {
         status: secondApplyReport.status,
@@ -571,10 +792,21 @@ of:con_synth_delta_001 a of:Contact ;
         executedWrites: forceApplyReport.executedWrites,
         errors: forceApplyReport.errors.length,
       },
-      incrementalDeltaAndStageAdvance: {
+      incrementalDeltaAndHumanFieldProtection: {
         executedByAction: deltaApplyReport.executedByAction,
+        novaIndustryUpdated: novaOrgAfter.properties.industry,
+        novaLegalNameProtected: novaOrgAfter.properties.legalName,
+        novaConfirmationStateProtected: novaOrgAfter.properties.confirmationState,
+        novaRecordedAtImmutable: novaOrgAfter.properties.recordedAt === novaOrgBefore.properties.recordedAt,
+        mcdonaldsPartnerStatusUpdated: mcdonaldsAfter.properties.partnerStatus,
+        novaContactOrganizationsCount: novaContactOrgsAfter.length,
+        lucySameStageAmountUpdated: lucyOppAfter.properties.amount,
+        lucySameStageWinRateUpdated: lucyOppAfter.properties.winRate,
         walterNewStage: advancedOpp.properties.stage,
+        walterStageLogs: walterStageLogs.map(r => r.properties.newState).sort(),
+        novaWonTerminalProtected: novaOppAfter.properties.stage === 'won',
         synthPersonChannelRef: synthPerson.properties.channelRef,
+        postDeltaForceWrites: postDeltaForceReport.executedWrites,
         desensitizationLeaks: 0,
       },
       singleWriterBoundaryPreserved: {

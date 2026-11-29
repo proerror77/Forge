@@ -171,7 +171,7 @@ async function ensurePostgres() {
 
 const seed = JSON.parse(await readFile(seedPath, 'utf8'));
 assert.equal(seed.targetOntology, 'MDNCompany', `seed targetOntology 必须为 MDNCompany，收到: ${seed.targetOntology}`);
-assert.equal(seed.targetOntologyVersion, '0.2.0', `seed targetOntologyVersion 必须为 0.2.0，收到: ${seed.targetOntologyVersion}`);
+assert.equal(seed.targetOntologyVersion, '0.3.0', `seed targetOntologyVersion 必须为 0.3.0，收到: ${seed.targetOntologyVersion}`);
 
 const referenceTime = cliReferenceTime ?? (isIsoDateTime(seed.generatedAt) ? seed.generatedAt : '2026-11-28T12:00:00Z');
 const fixture = await mkdtemp(join(tmpdir(), 'mdn-ledger-replay-'));
@@ -192,7 +192,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.2.0');
+  assert.equal(model.document.version, '0.3.0');
 
   db = new Database(
     databaseUrl,
@@ -244,8 +244,19 @@ try {
 
   const action = (name, requestId, input, token = 'operator') =>
     call('/ontology/actions', { action: name, requestId, input }, token);
-  const query = (input, token = 'reader') =>
-    ok(call('/ontology/query', { query: input }, token), `query ${input.type}`).then(res => res.items);
+  const query = async (input, token = 'reader') => {
+    const items = [];
+    let cursor = input.cursor;
+    for (let page = 0; page < 100; page += 1) {
+      const pageInput = cursor ? { ...input, cursor } : input;
+      const res = await ok(call('/ontology/query', { query: pageInput }, token), `query ${input.type}`);
+      if (Array.isArray(res.items)) items.push(...res.items);
+      const next = res.nextCursor ?? res.cursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return items;
+  };
   const fn = (name, input = {}, token = 'reader') =>
     ok(call('/ontology/functions', { function: name, input }, token), `fn ${name}`);
   const follow = (object, link, type, token = 'reader') =>
@@ -270,10 +281,13 @@ try {
   }
 
   // =========================================================================
-  // Step 1: RegisterOrganization (all organizations)
+  // Step 1: RegisterOrganization (all organizations — structured 0.3.0 fields, zero Kitchen Sink / placeholder legalName)
   // =========================================================================
   const orgRefs = new Map();
   for (const org of seed.organizations ?? []) {
+    if (org.legalName !== null && org.legalName !== undefined) {
+      assert(!/待确认/.test(org.legalName), `组织 ${org.id} legalName 不得包含占位说明文本: ${org.legalName}`);
+    }
     const aliases = Array.isArray(org.aliases)
       ? org.aliases.filter(a => typeof a === 'string' && a.trim().length > 0)
       : undefined;
@@ -290,12 +304,27 @@ try {
       aliases: aliases?.length ? aliases : undefined,
       partnerType: org.partnerType,
       customerStatus: org.customerStatus,
+      partnerStatus: org.partnerStatus,
+      industry: org.industry,
+      sourceChannel: org.sourceChannel,
+      customerType: org.customerType,
+      cooperationMode: org.cooperationMode,
       notes,
       ...extractProvenance(org.provenance),
     });
     const ref = await runAction('RegisterOrganization', `seed:org:${org.id}`, input);
     orgRefs.set(org.id, ref);
   }
+
+  // Verify seed legalName hygiene on stored organizations
+  const mdnOrgStored = await readOne('Organization', 'org-mandonothing');
+  assert.equal(mdnOrgStored.properties.legalName, undefined, 'org-mandonothing legalName 应为空而非占位说明文本');
+  const novaOrgStored = await readOne('Organization', 'org-acc_recvk7RE13eb36');
+  assert.equal(
+    novaOrgStored.properties.legalName,
+    'Nova Technology International Limited / 暖哇科技國際有限公司',
+    'NOVA 合同确认 legalName 必须保留',
+  );
 
   // Verify reader cannot write (403)
   if ((seed.organizations ?? []).length > 0) {
@@ -309,7 +338,38 @@ try {
   }
 
   // =========================================================================
-  // Step 2: RecordOpportunity (all opportunities, including TOC lead, active & historical)
+  // Step 1.5: RegisterPerson (canonical internal Person records, e.g. person-sonic)
+  // =========================================================================
+  const personRefs = new Map();
+  for (const person of seed.persons ?? []) {
+    const orgIds = Array.isArray(person.organizationIds)
+      ? person.organizationIds
+      : (person.organizationId ? [person.organizationId] : []);
+    const organizations = orgIds.map(oid => {
+      assert(orgRefs.has(oid), `联系人 ${person.id} 引用了不存在的组织 ${oid}`);
+      return orgRefs.get(oid);
+    });
+    const input = compact({
+      id: person.id,
+      name: person.name,
+      organizations: organizations.length ? organizations : undefined,
+      roleTitle: person.roleTitle,
+      contactValidity: person.contactValidity,
+      channelRef: person.channelRef,
+      ...extractProvenance(person.provenance),
+    });
+    const ref = await runAction('RegisterPerson', `seed:person:${person.id}`, input);
+    personRefs.set(person.id, ref);
+
+    if (organizations.length > 0) {
+      const linkedOrgs = await follow(ref, 'organizations', 'Organization');
+      assert.equal(linkedOrgs.length, organizations.length, `联系人 ${person.id} M:N 组织链接数不匹配`);
+    }
+  }
+  assert(personRefs.has('person-sonic'), '种子必须包含规范内部负责人 person-sonic');
+
+  // =========================================================================
+  // Step 2: RecordOpportunity (all opportunities — ISO 4217 amount/currency & ownerPerson link)
   // =========================================================================
   const oppRefs = new Map();
   for (const opp of seed.opportunities ?? []) {
@@ -318,6 +378,12 @@ try {
       assert(orgRefs.has(opp.organizationId), `商机 ${opp.id} 引用了不存在的组织 ${opp.organizationId}`);
       organization = orgRefs.get(opp.organizationId);
     }
+    const ownerPerson = opp.ownerPersonId && personRefs.has(opp.ownerPersonId)
+      ? personRefs.get(opp.ownerPersonId)
+      : undefined;
+    const primaryContact = opp.primaryContactId && personRefs.has(opp.primaryContactId)
+      ? personRefs.get(opp.primaryContactId)
+      : undefined;
     const nextAction = opp.nextAction ?? opp.nextActionSummary;
     const input = compact({
       id: opp.id,
@@ -325,8 +391,10 @@ try {
       stage: opp.stage,
       primaryOwner: opp.primaryOwner,
       organization,
+      primaryContact,
+      ownerPerson,
       opportunityType: opp.opportunityType,
-      amountUsd: typeof opp.amountUsd === 'number' && opp.amountUsd >= 0 ? opp.amountUsd : undefined,
+      amount: typeof opp.amount === 'number' && opp.amount >= 0 ? opp.amount : undefined,
       currency: opp.currency,
       pricingStatus: opp.pricingStatus,
       winRate: typeof opp.winRate === 'number' && opp.winRate >= 0 && opp.winRate <= 100 ? opp.winRate : undefined,
@@ -338,14 +406,28 @@ try {
     oppRefs.set(opp.id, ref);
   }
 
+  // Verify OpportunityStageLog Machinery recorded stage entry logs
+  const lucyOppRef = oppRefs.get('opp-opp_reczz28SPLyp1uT7');
+  assert(lucyOppRef, '缺少 Lucy 商机 opp-opp_reczz28SPLyp1uT7');
+  const lucyStageLogs = await follow(lucyOppRef, 'stageLogs', 'OpportunityStageLog');
+  assert.equal(lucyStageLogs.length, 1);
+  assert.equal(lucyStageLogs[0].properties.newState, 'qualified');
+  assert.equal(lucyStageLogs[0].properties.release, published.release);
+
   // =========================================================================
-  // Step 3: RegisterProject (real projects: e.g. NOVA Phase 1, EIGOS)
+  // Step 3: RegisterProject (real projects with canonical businessOwnerOrg & primaryOwnerPerson links)
   // =========================================================================
   const projectRefs = new Map();
   const projectNames = new Map();
   for (const proj of seed.projects ?? []) {
     const clientOrgId = proj.commissionerOrgId ?? proj.clientOrganizationId;
     const clientOrganization = clientOrgId && orgRefs.has(clientOrgId) ? orgRefs.get(clientOrgId) : undefined;
+    const businessOwnerOrg = proj.businessOwnerOrgId && orgRefs.has(proj.businessOwnerOrgId)
+      ? orgRefs.get(proj.businessOwnerOrgId)
+      : undefined;
+    const primaryOwnerPerson = proj.primaryOwnerPersonId && personRefs.has(proj.primaryOwnerPersonId)
+      ? personRefs.get(proj.primaryOwnerPersonId)
+      : undefined;
 
     const rawOppId = proj.originOpportunityId ?? proj.provenance?.linkedOpportunityId;
     let originOpportunity;
@@ -372,6 +454,8 @@ try {
       billingStage: proj.billingStage,
       clientOrganization,
       originOpportunity,
+      businessOwnerOrg,
+      primaryOwnerPerson,
       ...extractProvenance(proj.provenance),
     });
     const ref = await runAction('RegisterProject', `seed:proj:${proj.id}`, input);
@@ -390,6 +474,9 @@ try {
   for (const c of seed.commitments ?? []) {
     assert(projectRefs.has(c.projectId), `承诺 ${c.id} 引用了不存在的项目 ${c.projectId}`);
     const project = projectRefs.get(c.projectId);
+    const ownerPerson = c.ownerPersonId && personRefs.has(c.ownerPersonId)
+      ? personRefs.get(c.ownerPersonId)
+      : undefined;
 
     const recordInput = compact({
       project,
@@ -397,6 +484,7 @@ try {
       name: c.name,
       recipient: c.recipient,
       primaryOwner: c.primaryOwner,
+      ownerPerson,
       dueCondition: c.dueCondition,
       criterion: c.criterion,
       scopeEvidence: sanitizeEvidence(c.scopeEvidence),
@@ -434,6 +522,9 @@ try {
         decisionEvidence.sourceVersion !== verificationEvidence.sourceVersion,
         `承诺 ${c.id} 的验收决定来源必须独立于内部验证来源`,
       );
+      const reviewerPerson = ar.reviewerPersonId && personRefs.has(ar.reviewerPersonId)
+        ? personRefs.get(ar.reviewerPersonId)
+        : undefined;
 
       const acceptInput = compact({
         commitment: commitmentRef,
@@ -441,6 +532,7 @@ try {
         delivery: deliveryRef,
         result: ar.result,
         reviewer: ar.reviewer,
+        reviewerPerson,
         authorityBasis: ar.authorityBasis,
         decisionEvidence,
       });
@@ -448,7 +540,7 @@ try {
       reviewRefs.set(c.id, reviewRef);
     }
 
-    // Verify stored commitment state, evidence kinds, and state log lineage
+    // Verify stored commitment state, 0.3.0 Links (CommitmentCurrentDelivery, criteria, ownerPerson), evidence kinds & state logs
     const finalCommitment = await readOne('Commitment', c.id);
     assert.equal(
       finalCommitment.properties.state,
@@ -458,11 +550,16 @@ try {
     const scopeEvList = await follow(commitmentRef, 'scopeEvidence', 'Evidence');
     assert.equal(scopeEvList.length, 1);
     assert.equal(scopeEvList[0].properties.kind, 'confirmed_scope');
+    const criteriaList = await follow(commitmentRef, 'criteria', 'AcceptanceCriterion');
+    assert(criteriaList.length >= 1, `承诺 ${c.id} 缺少 AcceptanceCriterion 链接`);
 
     let verificationEv = null;
     let decisionEv = null;
     let storedReview = null;
     if (deliveryRef) {
+      const currentDeliveryList = await follow(commitmentRef, 'currentDelivery', 'DeliverableVersion');
+      assert.equal(currentDeliveryList.length, 1);
+      assert.equal(currentDeliveryList[0].ref.id, deliveryRef.id);
       const verList = await follow(deliveryRef, 'verification', 'Evidence');
       assert.equal(verList.length, 1);
       assert.equal(verList[0].properties.kind, 'internal_verification');
@@ -481,6 +578,10 @@ try {
         decisionEv.sourceRef !== verificationEv.sourceRef || decisionEv.sourceVersion !== verificationEv.sourceVersion,
         `承诺 ${c.id} 持久化后的内部验证与验收决定来源未严格区分`,
       );
+      if (c.acceptanceReview.reviewerPersonId) {
+        const revPersonList = await follow(reviewRef, 'reviewerPerson', 'Person');
+        assert.equal(revPersonList[0]?.ref.id, c.acceptanceReview.reviewerPersonId);
+      }
     } else if (deliveryRef) {
       assert.deepEqual(await follow(deliveryRef, 'review', 'AcceptanceReview'), []);
     }
@@ -505,19 +606,25 @@ try {
   }
 
   // =========================================================================
-  // Step 5: RegisterAsset (all company assets)
+  // Step 5: RegisterAsset (all company assets with ownerOrg & maintainerPerson links)
   // =========================================================================
   const assetRefs = new Map();
   for (const asset of seed.assets ?? []) {
     const linkedProjectId = asset.projectId ?? asset.linkedProjectId;
     const project = linkedProjectId && projectRefs.has(linkedProjectId) ? projectRefs.get(linkedProjectId) : undefined;
+    const ownerOrg = asset.ownerOrgId && orgRefs.has(asset.ownerOrgId) ? orgRefs.get(asset.ownerOrgId) : undefined;
+    const maintainerPerson = asset.maintainerPersonId && personRefs.has(asset.maintainerPersonId)
+      ? personRefs.get(asset.maintainerPersonId)
+      : undefined;
     const input = compact({
       id: asset.id,
       name: asset.name,
       assetKind: asset.assetKind,
       version: asset.version,
       owner: asset.owner ?? asset.businessOwner,
+      ownerOrg,
       maintainer: asset.maintainer ?? asset.primaryOwner,
+      maintainerPerson,
       reuseScope: asset.reuseScope,
       status: asset.status,
       project,
@@ -530,28 +637,15 @@ try {
   }
 
   // =========================================================================
-  // Step 6: PublishProjectSummary (all project summaries + dedupe verification)
+  // Step 6: PublishProjectSummary (0.3.0 required project, controlled summaryKind,
+  //         ProjectSummaryEvidence link, same-content idempotent 200 vs tampered 409)
   // =========================================================================
   const summaryRefs = new Map();
   let firstSummaryInput = null;
+  let firstSummaryRef = null;
   for (const summary of seed.projectSummaries ?? []) {
-    let project;
-    if (summary.projectId) {
-      assert(
-        projectRefs.has(summary.projectId),
-        `ProjectSummary ${summary.id} 存在悬空项目引用 projectId=${summary.projectId}`,
-      );
-      project = projectRefs.get(summary.projectId);
-    }
-    const expectedDedupeKey =
-      `${summary.sourceInstallation}::${summary.sourceOntology}::${summary.sourceObjectId}::${summary.summaryVersion}`;
-    if (summary.dedupeKey) {
-      assert.equal(
-        summary.dedupeKey,
-        expectedDedupeKey,
-        `ProjectSummary ${summary.id} dedupeKey 格式不一致: ${summary.dedupeKey} !== ${expectedDedupeKey}`,
-      );
-    }
+    assert(summary.projectId && projectRefs.has(summary.projectId), `ProjectSummary ${summary.id} 必须关联有效项目`);
+    const project = projectRefs.get(summary.projectId);
     const input = compact({
       id: summary.id,
       project,
@@ -559,34 +653,55 @@ try {
       sourceOntology: summary.sourceOntology,
       sourceObjectId: summary.sourceObjectId,
       summaryVersion: summary.summaryVersion,
-      name: summary.name ?? `${projectNames.get(summary.projectId) ?? summary.projectId ?? 'Company'} — ${summary.summaryKind ?? summary.summaryVersion}`,
+      name: summary.name ?? `${projectNames.get(summary.projectId) ?? summary.projectId} — ${summary.summaryKind ?? summary.summaryVersion}`,
       occurredAt: summary.occurredAt,
       disclosureLevel: summary.disclosureLevel,
       evidenceRef: summary.evidenceRef,
       summaryKind: summary.summaryKind,
       summaryText: summary.summaryText,
       expiresAt: isIsoDateTime(summary.expiresAt) ? summary.expiresAt : undefined,
-      supersedesId: summary.supersedesId,
+      supersedes: summary.supersedesId && summaryRefs.has(summary.supersedesId)
+        ? summaryRefs.get(summary.supersedesId)
+        : undefined,
     });
     const ref = await runAction('PublishProjectSummary', `seed:summary:${summary.id}`, input);
     summaryRefs.set(summary.id, ref);
-    if (!firstSummaryInput) firstSummaryInput = input;
+    if (!firstSummaryInput) {
+      firstSummaryInput = input;
+      firstSummaryRef = ref;
+    }
 
     const stored = await readOne('ProjectSummary', ref.id);
-    assert.equal(stored.properties.dedupeKey, expectedDedupeKey);
     assert.equal(stored.properties.status, 'active');
+    const summaryEvs = await follow(ref, 'evidence', 'Evidence');
+    assert.equal(summaryEvs.length, 1, `ProjectSummary ${ref.id} 必须自动建立 ProjectSummaryEvidence 链接`);
+    assert.equal(summaryEvs[0].properties.kind, 'project_summary_source');
   }
 
-  // Verify CanPublishProjectSummary guard rejects duplicate (new requestId, same dedupe tuple) with 409
-  let duplicateSummaryGuardStatus = null;
-  if (firstSummaryInput) {
-    const dupRes = await action('PublishProjectSummary', 'seed:summary-dedupe-check-different-request-id', firstSummaryInput);
-    duplicateSummaryGuardStatus = dupRes.status;
-    assert.equal(dupRes.status, 409, `重复发布同来源与版本摘要必须返回 409，收到: ${dupRes.status}`);
+  // Verify 0.3.0 CRM-MAPPING-SPEC §4.3 exact idempotency vs anti-tampering 409 semantics
+  let identicalContentReplayStatus = null;
+  let tamperedSummaryGuardStatus = null;
+  if (firstSummaryInput && firstSummaryRef) {
+    const sameContentRes = await action(
+      'PublishProjectSummary',
+      'seed:summary-idempotent-different-request-id',
+      firstSummaryInput,
+    );
+    identicalContentReplayStatus = sameContentRes.status;
+    assert.equal(sameContentRes.status, 200, `同四元组同内容不同 requestId 必须幂等返回 200，收到: ${sameContentRes.status}`);
+    assert.deepEqual(sameContentRes.data, firstSummaryRef);
+
+    const tamperRes = await action(
+      'PublishProjectSummary',
+      'seed:summary-tamper-different-request-id',
+      { ...firstSummaryInput, summaryText: '篡改后的项目摘要内容（应被 409 拒绝）' },
+    );
+    tamperedSummaryGuardStatus = tamperRes.status;
+    assert.equal(tamperRes.status, 409, `同四元组不同内容篡改必须返回 409，收到: ${tamperRes.status}`);
   }
 
   // =========================================================================
-  // Step 7: RecordDecision (pending openQuestions -> Decision with status=pending)
+  // Step 7: RecordDecision (pending openQuestions -> Decision with deciderPerson link)
   // =========================================================================
   const allOpenQuestions = seed.openQuestions ?? [];
   const pendingOpenQuestions = allOpenQuestions.filter(isOpenQuestionPending);
@@ -597,6 +712,9 @@ try {
     const decisionId = toDecisionId(oq.id);
     const matchedProjectId = (oq.relatedEntityIds ?? []).find(entityId => projectRefs.has(entityId));
     const project = matchedProjectId ? projectRefs.get(matchedProjectId) : undefined;
+    const deciderPerson = oq.deciderPersonId && personRefs.has(oq.deciderPersonId)
+      ? personRefs.get(oq.deciderPersonId)
+      : personRefs.get('person-sonic');
     const affectedScope = oq.affectedScope
       ?? (Array.isArray(oq.relatedEntityIds) && oq.relatedEntityIds.length > 0
         ? oq.relatedEntityIds.join(', ')
@@ -607,7 +725,8 @@ try {
       id: decisionId,
       name: `[${oq.id}/${oq.severity ?? 'P1'}] ${titleSuffix}`,
       question: oq.summary,
-      decider: oq.decider ?? 'Sonic (MDN Operator)',
+      decider: oq.decider ?? 'Sonic',
+      deciderPerson,
       affectedScope,
       project,
       optionsSummary: oq.recommendedResolution,
@@ -640,6 +759,7 @@ try {
   // Verify zero duplicate objects exist after full idempotent replay
   const [
     storedOrgs,
+    storedPersons,
     storedOpps,
     storedProjects,
     storedCommitments,
@@ -650,6 +770,7 @@ try {
     storedDecisions,
   ] = await Promise.all([
     query({ type: 'Organization' }),
+    query({ type: 'Person' }),
     query({ type: 'Opportunity' }),
     query({ type: 'Project' }),
     query({ type: 'Commitment' }),
@@ -661,6 +782,7 @@ try {
   ]);
 
   assert.equal(storedOrgs.length, (seed.organizations ?? []).length, 'Organization 数量不匹配');
+  assert.equal(storedPersons.length, (seed.persons ?? []).length, 'Person 数量不匹配');
   assert.equal(storedOpps.length, (seed.opportunities ?? []).length, 'Opportunity 数量不匹配');
   assert.equal(storedProjects.length, (seed.projects ?? []).length, 'Project 数量不匹配');
   assert.equal(storedCommitments.length, (seed.commitments ?? []).length, 'Commitment 数量不匹配');
@@ -678,6 +800,16 @@ try {
   assert.equal(storedSummaries.length, (seed.projectSummaries ?? []).length, 'ProjectSummary 数量不匹配');
   assert.equal(storedDecisions.length, pendingOpenQuestions.length, 'Decision 数量与未决 openQuestions 不一致');
 
+  // Verify polymorphic Interface queries over the replayed 0.3.0 ledger
+  const [provenanceItems, ownedItems, blockableItems] = await Promise.all([
+    query({ type: 'ProvenanceTracked' }),
+    query({ type: 'OwnedRecord' }),
+    query({ type: 'Blockable' }),
+  ]);
+  assert(provenanceItems.length >= storedOrgs.length + storedOpps.length + storedProjects.length);
+  assert(ownedItems.length >= storedOpps.length + storedProjects.length + storedCommitments.length + storedAssets.length);
+  assert(blockableItems.length >= storedProjects.length + storedCommitments.length);
+
   // =========================================================================
   // Step 9: Invoke ALL 6 Executive Read-Only Query Functions via Gateway HTTP
   // =========================================================================
@@ -688,6 +820,7 @@ try {
     pendingAcceptances,
     ownedProductsAndAssets,
     executiveOverview,
+    readerElevateAttempt,
   ] = await Promise.all([
     fn('ListPendingDecisions', {}, 'reader'),
     fn('ListAttentionCommitments', { referenceTime, withinDays }, 'reader'),
@@ -695,6 +828,7 @@ try {
     fn('ListPendingAcceptances', {}, 'reader'),
     fn('ListOwnedProductsAndAssets', {}, 'reader'),
     fn('GetExecutiveOverview', { referenceTime, withinDays }, 'reader'),
+    fn('GetExecutiveOverview', { referenceTime, withinDays, includeExecutiveOnly: true }, 'reader'),
   ]);
 
   // Also test filtered variants of the query functions
@@ -704,14 +838,20 @@ try {
   // =========================================================================
   // Step 10: Strict Business Fact & Overview Consistency Assertions
   // =========================================================================
-  // 10.1 GetExecutiveOverview matches all 5 individual queries
+  // 10.1 GetExecutiveOverview matches all 5 individual queries & enforces disclosureContext
+  assert.equal(executiveOverview.disclosureContext, 'standard');
+  assert.equal(
+    readerElevateAttempt.disclosureContext,
+    'standard',
+    '只读主体不得将 GetExecutiveOverview 提权至 executive_only_included',
+  );
   assert.deepEqual(executiveOverview.pendingDecisions, pendingDecisions);
   assert.deepEqual(executiveOverview.attentionCommitments, attentionCommitments);
   assert.deepEqual(executiveOverview.activeOpportunities, activeOpportunities);
   assert.deepEqual(executiveOverview.pendingAcceptances, pendingAcceptances);
   assert.deepEqual(executiveOverview.ownedProductsAndAssets, ownedProductsAndAssets);
 
-  // 10.2 Pending Decisions === unresolved openQuestions
+  // 10.2 Pending Decisions === unresolved openQuestions + canonical deciderPersonRef
   assert.equal(pendingDecisions.count, pendingOpenQuestions.length);
   const returnedDecisionIds = new Set(pendingDecisions.items.map(item => item.id));
   for (const oq of pendingOpenQuestions) {
@@ -720,6 +860,10 @@ try {
   for (const oq of closedOpenQuestions) {
     assert(!returnedDecisionIds.has(toDecisionId(oq.id)), `已闭环事项 ${oq.id} 不应出现在待决列表`);
   }
+  assert(
+    pendingDecisions.items.every(item => item.deciderPersonRef?.id === 'person-sonic' && item.ref?.type === 'Decision'),
+    '所有待决事项均必须携带规范 Decision ref 与 deciderPersonRef=person-sonic',
+  );
 
   // 10.3 NOVA Phase 1 & closeout commitment checks
   const novaProject = storedProjects.find(p => p.ref.id === 'proj-nova-phase1');
@@ -736,14 +880,24 @@ try {
     assert.equal(novaPendingAcceptances.count, 0, 'NOVA 已结案验收后不应有待验收交付物');
   }
 
-  // 10.4 Active Opportunities & TOC lead check
+  // 10.4 Active Opportunities, ISO 4217 totalsByCurrency & TOC lead check
   const expectedActiveOpps = (seed.opportunities ?? []).filter(o => !['won', 'lost'].includes(o.stage));
   assert.equal(activeOpportunities.count, expectedActiveOpps.length, '活跃商机数量不匹配');
-  const expectedTotalAmountUsd = expectedActiveOpps.reduce(
-    (sum, o) => sum + (typeof o.amountUsd === 'number' && o.amountUsd >= 0 ? o.amountUsd : 0),
-    0,
+  const expectedTotalsMap = new Map();
+  for (const o of expectedActiveOpps) {
+    if (typeof o.amount === 'number' && o.amount >= 0) {
+      const bucket = o.currency ?? 'UNSPECIFIED';
+      expectedTotalsMap.set(bucket, (expectedTotalsMap.get(bucket) ?? 0) + o.amount);
+    }
+  }
+  const expectedTotalsByCurrency = [...expectedTotalsMap.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
+  assert.deepEqual(activeOpportunities.totalsByCurrency, expectedTotalsByCurrency, '活跃商机按币种汇总金额不匹配');
+  assert(
+    activeOpportunities.items.every(item => item.ownerPersonRef?.id === 'person-sonic' && item.ref?.type === 'Opportunity'),
+    '所有活跃商机均必须携带规范 Opportunity ref 与 ownerPersonRef=person-sonic',
   );
-  assert.equal(activeOpportunities.totalAmountUsd, expectedTotalAmountUsd, '活跃商机预计金额汇总不匹配');
 
   const expectedLeadOpps = expectedActiveOpps.filter(o => o.stage === 'lead');
   assert.equal(leadOpportunities.count, expectedLeadOpps.length, 'lead 阶段商机数量不匹配');
@@ -769,14 +923,18 @@ try {
   const expectedInReviewCommitments = (seed.commitments ?? []).filter(c => c.state === 'in_review');
   assert.equal(pendingAcceptances.count, expectedInReviewCommitments.length);
 
-  // 10.6 Owned Products (EIGOS) & Company Assets
+  // 10.6 Owned Products (EIGOS) & Company Assets (including canonical org/person owner links)
   const expectedOwnedProducts = (seed.projects ?? []).filter(p => p.kind === 'owned_product');
   assert.equal(ownedProductsAndAssets.ownedProducts.length, expectedOwnedProducts.length);
-  assert(
-    ownedProductsAndAssets.ownedProducts.some(p => p.id === 'proj-eigos'),
-    '自有产品列表必须包含 EIGOS (proj-eigos)',
-  );
+  const eigosOwned = ownedProductsAndAssets.ownedProducts.find(p => p.id === 'proj-eigos');
+  assert(eigosOwned, '自有产品列表必须包含 EIGOS (proj-eigos)');
+  assert.equal(eigosOwned.businessOwnerOrgRef?.id, 'org-mandonothing');
+  assert.equal(eigosOwned.primaryOwnerPersonRef?.id, 'person-sonic');
   assert.equal(ownedProductsAndAssets.assets.length, (seed.assets ?? []).length);
+  assert(
+    ownedProductsAndAssets.assets.every(a => a.maintainerPersonRef?.id === 'person-sonic'),
+    '所有公司资产必须关联规范维护人 maintainerPersonRef=person-sonic',
+  );
 
   // 10.7 Active non-expired ProjectSummaries count
   const refMs = Date.parse(referenceTime);
@@ -805,6 +963,7 @@ try {
     withinDays,
     replayedCounts: {
       organizations: storedOrgs.length,
+      persons: storedPersons.length,
       opportunities: storedOpps.length,
       opportunityStages: oppStageCounts,
       projects: storedProjects.length,
@@ -816,10 +975,16 @@ try {
       decisionsPending: storedDecisions.length,
       openQuestionsClosedInSeed: closedOpenQuestions.map(q => q.id),
     },
+    interfaceQueryCounts: {
+      ProvenanceTracked: provenanceItems.length,
+      OwnedRecord: ownedItems.length,
+      Blockable: blockableItems.length,
+    },
     idempotencyCheck: {
       totalReplayedActions: executedActions.length,
       fullReplayMatched: true,
-      duplicateSummaryGuardStatus,
+      identicalSummaryReplayStatus: identicalContentReplayStatus,
+      tamperedSummaryGuardStatus,
       zeroDuplicatesVerified: true,
     },
     novaProjectSummary: {
@@ -840,15 +1005,17 @@ try {
     assertions: [
       'gateway-health-and-digest',
       'readonly-write-denied-403',
-      'all-organizations-replayed',
-      'all-opportunities-replayed',
-      'all-projects-replayed',
-      'commitments-deliverables-acceptances-and-evidence-separation',
-      'all-assets-replayed',
-      'project-summaries-and-dedupe-guard-409',
-      'pending-open-questions-to-decisions',
+      'all-organizations-replayed-and-legal-name-hygiene',
+      'canonical-internal-person-and-mn-org-link',
+      'all-opportunities-replayed-iso-currency-and-stage-log',
+      'all-projects-replayed-with-owner-links',
+      'commitments-deliverables-acceptances-links-and-evidence-separation',
+      'all-assets-replayed-with-owner-and-maintainer-links',
+      'project-summaries-evidence-link-idempotent-200-and-tamper-409',
+      'pending-open-questions-to-decisions-with-decider-link',
       'full-idempotent-replay-zero-duplicates',
-      'executive-overview-matches-5-query-functions',
+      'polymorphic-interface-queries-verified',
+      'executive-overview-matches-5-query-functions-and-disclosure-guard',
       'nova-closeout-state-verified',
       'toc-classification-verified',
       'eigos-owned-product-and-assets-verified',
