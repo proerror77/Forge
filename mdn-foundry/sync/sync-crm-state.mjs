@@ -459,7 +459,7 @@ function sha256Hex(text) {
 }
 
 function entityDigest(payload) {
-  const { sourceVersion: _sv, recordedAt: _ra, ...core } = payload;
+  const { sourceVersion: _sv, recordedAt: _ra, occurredAt: _oa, ...core } = payload;
   return sha256Hex(stableJson(core)).slice(0, 16);
 }
 
@@ -1000,7 +1000,10 @@ export function createGatewayClient(gatewayUrl, token) {
       const queryBody = cursor ? { type, cursor } : { type };
       const { status, data } = await requestJson('/ontology/query', { query: queryBody });
       if (status !== 200) {
-        throw new Error(`Gateway query ${type} failed with HTTP ${status}: ${JSON.stringify(data)}`);
+        const err = new Error(`Gateway query ${type} failed with HTTP ${status}: ${JSON.stringify(data)}`);
+        err.httpStatus = status;
+        err.responseData = data;
+        throw err;
       }
       if (Array.isArray(data?.items)) items.push(...data.items);
       const next = data?.nextCursor ?? data?.cursor;
@@ -1021,9 +1024,12 @@ export function createGatewayClient(gatewayUrl, token) {
       };
       const { status, data } = await requestJson('/ontology/query', { query: queryBody });
       if (status !== 200) {
-        throw new Error(
+        const err = new Error(
           `Gateway follow ${objectRef.type}:${objectRef.id}.${linkName} failed with HTTP ${status}: ${JSON.stringify(data)}`,
         );
+        err.httpStatus = status;
+        err.responseData = data;
+        throw err;
       }
       if (Array.isArray(data?.items)) items.push(...data.items);
       const next = data?.nextCursor ?? data?.cursor;
@@ -1158,13 +1164,14 @@ function mergeAliases(existingAliases, desiredAliases) {
   return sorted.length > 0 ? sorted : undefined;
 }
 
-export function computeSyncPlan(model, existing = null) {
+export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const existingOrgs = existing?.organizations ?? [];
   const existingPersons = existing?.persons ?? [];
   const existingOpps = existing?.opportunities ?? [];
   const existingProjects = existing?.projects ?? [];
   const existingPersonOrgIds = existing?.personOrgIds ?? null;
   const existingOppLinks = existing?.opportunityLinks ?? null;
+  const checkpointEntityDigests = checkpoint?.entityDigests ?? null;
 
   const orgById = new Map();
   const orgBySourceId = new Map();
@@ -1337,7 +1344,14 @@ export function computeSyncPlan(model, existing = null) {
       continue;
     }
 
-    const changedScalarFields = diffScalarFields(match.properties, person.payload, PERSON_SYNC_SCALAR_FIELDS);
+    const rawChangedScalarFields = diffScalarFields(match.properties, person.payload, PERSON_SYNC_SCALAR_FIELDS);
+    const checkpointDigestMatched =
+      Boolean(checkpointEntityDigests) &&
+      (checkpointEntityDigests[`Person:${existingId}`] === person.digest ||
+        checkpointEntityDigests[`Person:${person.id}`] === person.digest);
+    const changedScalarFields = rawChangedScalarFields.filter(
+      field => !(field === 'channelRef' && match.properties?.channelRef === null && checkpointDigestMatched),
+    );
     const linkedOrgSet = existingPersonOrgIds?.get(existingId) ?? new Set();
     const desiredOrgSet = new Set(resolvedOrgIds);
     const orgLinksChanged = existingPersonOrgIds !== null && !setsEqual(linkedOrgSet, desiredOrgSet);
@@ -1818,6 +1832,7 @@ export async function runSync(options) {
   let existing = null;
   let gatewayHealth = null;
   let client = null;
+  let projectCrossReferenceSkippedByPolicy = false;
   if (gatewayUrl && token) {
     client = createGatewayClient(gatewayUrl, token);
     gatewayHealth = await client.health();
@@ -1825,7 +1840,13 @@ export async function runSync(options) {
       client.queryAll('Organization'),
       client.queryAll('Person'),
       client.queryAll('Opportunity'),
-      client.queryAll('Project'),
+      client.queryAll('Project').catch(error => {
+        if (error?.httpStatus === 403) {
+          projectCrossReferenceSkippedByPolicy = true;
+          return [];
+        }
+        throw error;
+      }),
     ]);
 
     // Load M:N PersonOrganization links for existing CRM persons
@@ -1859,7 +1880,7 @@ export async function runSync(options) {
     existing = { organizations, persons, opportunities, projects, personOrgIds, opportunityLinks };
   }
 
-  const plan = computeSyncPlan(model, existing);
+  const plan = computeSyncPlan(model, existing, checkpoint);
 
   // Initialize stream offset state from checkpoint (same stream)
   const sameStreamCheckpoint = checkpoint && (checkpoint.streamName ?? DEFAULT_STREAM_NAME) === streamName;
@@ -2093,6 +2114,7 @@ export async function runSync(options) {
     streamOffsets,
     gatewayConnected: Boolean(client),
     gatewayRelease: gatewayHealth?.ontologyRelease ?? null,
+    projectCrossReferenceSkippedByPolicy,
     parsedCounts: model.parsedCounts,
     planSummary: plan.summary,
     executedWrites: executedIndexRows + executedActions.length,

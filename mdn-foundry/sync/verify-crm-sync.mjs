@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -19,6 +19,7 @@ import {
   computeSyncPlan,
   scanSensitiveLeakage,
 } from './sync-crm-state.mjs';
+import { createDbPolicyReader, createPolicyMiddleware } from '../deploy/resident-host.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -75,6 +76,7 @@ const [
   { Access, businessGrants, setGrants },
   { createHostApp },
   { readConfig },
+  expressModule,
   pgModule,
 ] = await Promise.all([
   fromEngine('packages/runtime/installation.js'),
@@ -84,9 +86,11 @@ const [
   fromEngine('packages/runtime/access.js'),
   fromEngine('apps/gateway/host.js'),
   fromEngine('packages/core/config.js'),
+  importEngineDep('express'),
   importEngineDep('pg'),
 ]);
 
+const express = expressModule.default;
 const pg = pgModule.default;
 
 function compact(fields) {
@@ -232,6 +236,7 @@ const installDir = join(workDir, 'installation');
 const checkpointPath = join(workDir, 'crm-sync-checkpoint.json');
 let db;
 let server;
+let policyServer;
 let containerId;
 let indexerAbort;
 let indexerTask;
@@ -612,6 +617,7 @@ try {
 
   assert.equal(dryRunReport.status, 'ok');
   assert.equal(dryRunReport.mode, 'dry-run');
+  assert.equal(dryRunReport.projectCrossReferenceSkippedByPolicy, false);
   assert.equal(dryRunReport.errors.length, 0);
   assert.equal(dryRunReport.desensitizationPassed, true);
   assert.equal(dryRunReport.executedWrites, 0);
@@ -1068,6 +1074,83 @@ of:opp_synth_delta_001 a of:Opportunity ;
   assert.equal(novaAfter.properties.acceptanceStage, 'accepted');
   assert(commitmentsAfter.every(c => c.properties.state === 'fulfilled'));
 
+  // =========================================================================
+  // Step 8: Least-Privilege `crm_sync` Behind Real `resident-host.mjs` `createPolicyMiddleware`
+  //         - Direct Project query remains 403 (`crm_sync` denied Project)
+  //         - `sync-crm-state.mjs --apply` succeeds with `projectCrossReferenceSkippedByPolicy === true`
+  //         - `sync-crm-state.mjs --apply --force` stays 0-write idempotent despite `Person.channelRef` redaction (`null`)
+  // =========================================================================
+  const matrix = JSON.parse(await readFile(join(foundryDir, 'pa', 'mcp-permissions-matrix.json'), 'utf8'));
+  const verifyPolicyToken = async token => {
+    const p = principals.get(token);
+    if (!p) throw new Error('Invalid access token');
+    return p;
+  };
+  const policyGatewayHost = createHostApp(config, db, capabilities, model.document.id, verifyPolicyToken);
+  const dbReader = createDbPolicyReader(db, policyGatewayHost.metadata, model.document.id);
+  const policyApp = express();
+  policyApp.use(express.json({ limit: '2mb' }));
+  policyApp.use(createPolicyMiddleware(verifyPolicyToken, matrix, model.document.id, model.document.version, { dbReader, model }));
+  policyApp.use(policyGatewayHost.app);
+  policyServer = policyApp.listen(0, '127.0.0.1');
+  await once(policyServer, 'listening');
+  const policyGatewayUrl = `http://127.0.0.1:${policyServer.address().port}`;
+
+  // Confirm direct `POST /ontology/query { type: 'Project' }` with `crm_sync` token STILL returns 403!
+  const directProjectDenyRes = await fetch(`${policyGatewayUrl}/ontology/query`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${crmSyncToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ query: { type: 'Project' } }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(directProjectDenyRes.status, 403, 'crm_sync must remain denied 403 on direct Project query');
+
+  // Confirm Person.channelRef is redacted to null through createPolicyMiddleware for crm_sync
+  const redactedPersonRes = await fetch(`${policyGatewayUrl}/ontology/query`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${crmSyncToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ query: { type: 'Person', where: { id: 'person-con_synth_delta_001' } } }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(redactedPersonRes.status, 200);
+  const redactedPersonJson = await redactedPersonRes.json();
+  assert.equal(redactedPersonJson.items?.[0]?.properties?.channelRef, null, 'crm_sync must see redacted channelRef=null');
+
+  // Copy converged checkpoint & apply a real delta through policyGatewayUrl using crm-sync-ingest token
+  const policyCheckpointPath = join(workDir, 'crm-sync-policy-checkpoint.json');
+  await copyFile(checkpointPath, policyCheckpointPath);
+  const policyDeltaTtl = deltaTtl.replace(
+    'of:customerType "软件企业" ;',
+    'of:customerType "AI原生软件企业" ;',
+  );
+  const policyStatePath = join(workDir, 'policy-delta-state.ttl');
+  await writeFile(policyStatePath, policyDeltaTtl, 'utf8');
+
+  const policyApplyReport = await runSyncCli([
+    '--state', policyStatePath,
+    '--apply',
+    '--gateway', policyGatewayUrl,
+    '--checkpoint', policyCheckpointPath,
+  ], { MDN_CRM_SYNC_TOKEN: crmSyncToken });
+  assert.equal(policyApplyReport.status, 'ok');
+  assert.equal(policyApplyReport.errors.length, 0);
+  assert.equal(policyApplyReport.projectCrossReferenceSkippedByPolicy, true);
+  assert.equal(policyApplyReport.executedWrites, 1);
+
+  // Second pass with --apply --force behind createPolicyMiddleware MUST be 0-write idempotent!
+  const policyForceReport = await runSyncCli([
+    '--state', policyStatePath,
+    '--apply',
+    '--force',
+    '--gateway', policyGatewayUrl,
+    '--checkpoint', policyCheckpointPath,
+  ], { MDN_CRM_SYNC_TOKEN: crmSyncToken });
+  assert.equal(policyForceReport.status, 'ok');
+  assert.equal(policyForceReport.errors.length, 0);
+  assert.equal(policyForceReport.projectCrossReferenceSkippedByPolicy, true);
+  assert.equal(policyForceReport.executedWrites, 0, `Expected 0 writes on crm_sync --force, got ${JSON.stringify(policyForceReport.planSummary)}`);
+  assert.equal(policyForceReport.planSummary.updatesByType.Person, 0, 'Redacted channelRef=null must not trigger spurious Person update');
+
   console.log(JSON.stringify({
     status: 'ok',
     ontology: model.document.id,
@@ -1136,6 +1219,13 @@ of:opp_synth_delta_001 a of:Opportunity ;
         commitmentsUntouched: commitmentsAfter.length,
         reviewsUntouched: reviewsAfter.length,
       },
+      policyMiddlewareLeastPrivilegeCrmSync: {
+        directProjectQueryStatus: directProjectDenyRes.status,
+        projectCrossReferenceSkippedByPolicy: policyApplyReport.projectCrossReferenceSkippedByPolicy,
+        applyExecutedWrites: policyApplyReport.executedWrites,
+        forceApplyExecutedWrites: policyForceReport.executedWrites,
+        forcePersonUpdates: policyForceReport.planSummary.updatesByType.Person,
+      },
       zeroSensitiveLeakage: true,
     },
   }, null, 2));
@@ -1144,6 +1234,7 @@ of:opp_synth_delta_001 a of:Opportunity ;
     indexerAbort.abort();
     await indexerTask?.catch(() => {});
   }
+  if (policyServer?.listening) await new Promise(resolve => policyServer.close(resolve));
   if (server?.listening) await new Promise(resolve => server.close(resolve));
   try {
     if (db) await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE');
