@@ -4,36 +4,46 @@
     "id": "MDNCompany",
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
-    "alignedOntologyCommit": "01f7d782d50c7814a85f4c9061099114c2ed8c4d",
-    "definitionDigest": "bc0b3bf832b54da1406fd63cb3a6f26045b874afa179118fdde5844ffd50922c",
+    "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
+    "definitionDigest": "16b3661a73f9d08a010ebf4e8b58b557be9d583010b340735ed702c5c637fda2",
     "foundryEngineVersion": "0.3.0",
     "foundrySourceCommit": "5b8a42c"
   },
   "enforcementModel": {
-    "principle": "Fail-closed, server-side defense-in-depth enforcement only. Unknown clientIds always receive 403 Forbidden. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
+    "principle": "Fail-closed, default-deny server-side enforcement only. Unknown clientIds always receive 403 Forbidden. Any HTTP endpoint, engine service, MCP tool, function, or action not explicitly listed in a non-operator profile's allowlists is denied with 403. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
     "failClosedUnregisteredClient": true,
-    "layers": [
+    "defaultDenyNonOperatorAllowlists": true,
+    "sharedOwnerProductionBoundary": "In single-owner shared-ledger deployments (all PAs and crm_sync sharing owner='sonic'), the production enforcement boundary is default-deny Gateway policy (resident-host.mjs + mcp-permissions-matrix.json) plus OAuth transport scope gates. Native Foundry PostgreSQL resource_grants, object_policies, property_security, and security_memberships are provisioned and verified for distinct owners (such as operator_reviewer with owner='sonic-reviewer'), and do NOT differentiate subjects sharing one owner.",
+    "knownLimitations": [
       {
-        "layer": 1,
+        "id": "FOUNDRY-OWNER-SUBJECT-COUPLING",
+        "summary": "Native Foundry PostgreSQL grants, object_policies, and property_security key on principal.owner (shared data partition) rather than principal.clientId.",
+        "impact": "When multiple PA roles share one company ledger owner ('sonic'), native PG policies cannot differentiate among PA roles; default-deny Gateway middleware + OAuth scopes carry production enforcement for shared-owner PAs.",
+        "engineFeatureRequest": "Decouple security subject (principal.subject / clientId) from data owner (objects.owner) in Foundry engine so native resource_grants, object_policies, and property_security enforce per-PA natively without Gateway middleware."
+      }
+    ],
+    "mechanisms": [
+      {
         "name": "oauth_transport_scopes",
+        "scope": "all_deployments",
         "sourceRef": "MDN-Man-Do-Nothing-Foundry/apps/gateway/host.js & packages/core/identity.js",
-        "mechanism": "Gateway validates Bearer token into Principal { owner, scopes, clientId } and calls requireScope() before route or MCP tool execution. Missing scope returns HTTP 403 / MCP isError=true with structuredContent.status=403."
+        "mechanism": "Gateway validates Bearer token into Principal { owner, scopes, clientId } and enforces requireScope() before route or MCP tool execution. Missing scope returns HTTP 403 / MCP isError=true with structuredContent.status=403."
       },
       {
-        "layer": 2,
-        "name": "native_foundry_grants_row_and_property_security",
-        "sourceRef": "MDN-Man-Do-Nothing-Foundry/packages/runtime/access.js, security.js & database.js",
-        "mechanism": "PostgreSQL resource_grants(subject, resource, permission), property_security(ontology, type, property), object_policies(ontology, type, policy), and security_memberships(subject, kind, name) enforce per-resource grants, row-level visibility predicates (ProjectSummary.disclosureLevel, Project.dataScope), and cell-level null redaction (CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}, Person.channelRef) natively in SQL across objects.query/read/follow, ObjectSets, and Functions."
-      },
-      {
-        "layer": 3,
-        "name": "gateway_fail_closed_subset_and_response_policy",
+        "name": "gateway_default_deny_allowlist_and_response_sanitizer",
+        "scope": "production_boundary_for_shared_owner_principals",
         "sourceRef": "mdn-foundry/deploy/resident-host.mjs & mdn-foundry/pa/mcp-permissions-matrix.json",
-        "mechanism": "In shared-owner multi-PA deployments where multiple PA roles share one company ledger owner, resident-host.mjs enforces a fail-closed Gateway policy gate before and after createHostApp(): unregistered clientIds receive 403; role-scoped minimal ObjectType/Interface/Link/Function/Action/MCP-tool allowlists are enforced on single & batch JSON-RPC and HTTP calls; redacted-property filter/sort/aggregate oracles are blocked (403); row-level policies filter ProjectSummary (hiding executive_only from all non-operator PAs) and Project (enforcing dataScope visibility); and sensitive properties are redacted to null across /ontology/query, /ontology/services/*, /ontology/functions, and /mcp."
+        "mechanism": "Unregistered clientIds receive 403 fail-closed. Every non-operator profile requires explicit allowlists (allowedHttpEndpoints, allowedServices, allowedMcpTools, allowedFunctions, allowedActions, allowedObjects, allowedInterfaces, allowedLinks); unknown or future services/tools are denied 403. Restricted profiles with rowPolicies or propertyRedactions are denied machinery_analysis, save_machinery_cases, process_status, and machinery_next_actions, denied text/event-stream or non-JSON 2xx responses (403), blocked on redacted-property filter/sort/aggregate oracles (including traverse/interface aggregate_set bypasses), and passed through one generic recursive response sanitizer covering HTTP JSON plus MCP structuredContent and content[].text."
       },
       {
-        "layer": 4,
+        "name": "native_foundry_distinct_owner_security",
+        "scope": "distinct_owner_identities_only",
+        "sourceRef": "MDN-Man-Do-Nothing-Foundry/packages/runtime/access.js, security.js & database.js",
+        "mechanism": "PostgreSQL resource_grants, property_security, object_policies, and security_memberships are provisioned and verified for distinct owners (e.g. operator_reviewer with owner='sonic-reviewer' and isolated test owners), enforcing per-resource grants, row predicates, and cell redaction natively in SQL for distinct owners."
+      },
+      {
         "name": "hitl_scenario_review_merge_gate",
+        "scope": "curator_to_reviewer_workflow",
         "sourceRef": "MDN-Man-Do-Nothing-Foundry/packages/runtime/scenarios.js, actions.js & packages/ontology/scenario-definition.js",
         "mechanism": "Controlled curator PAs stage proposed edits inside isolated persisted Scenarios and submit them via SubmitScenarioReviewForMerge inviting a separate human reviewer identity (owner='sonic-reviewer', clientId='sonic-operator-reviewer'). Foundry natively rejects self-review and self-approval, while Gateway blocks direct live MergeScenarioProposal and exclusive governance Actions for pa_curator."
       }
@@ -78,7 +88,11 @@
         "executive_only",
         "partner_shareable",
         "public"
-      ]
+      ],
+      "conflictPolicies": {
+        "Organization": "user_wins",
+        "Person": "user_wins"
+      }
     }
   },
   "externalSideEffectBoundary": {
@@ -91,7 +105,7 @@
   "profiles": {
     "pa_sales_readonly": {
       "displayName": "销售 / 商机最小子集只读 PA",
-      "description": "仅暴露 CRM 组织、联系人、商机、商机阶段日志、相关证据及公开/公司内部项目摘要；禁止访问 Commitment、WorkItem、Decision、CommercialMilestone 及 client_confidential / project_restricted 项目；自动脱敏 Person.channelRef，隐藏 executive_only 项目摘要。",
+      "description": "仅暴露 CRM 组织、联系人、商机、商机阶段日志、相关证据及公开/公司内部项目摘要；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止访问 Commitment、WorkItem、Decision、CommercialMilestone 及 client_confidential / project_restricted 项目；禁用 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；自动脱敏 Person.channelRef 并隐藏 executive_only 项目摘要。",
       "clients": [
         { "clientId": "pa-sales-readonly", "entrypoint": "Sales PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
       ],
@@ -109,7 +123,7 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked"]
+        "v0_3_0": ["ProvenanceTracked", "Accountable"]
       },
       "allowedLinks": {
         "v0_3_0": [
@@ -122,12 +136,15 @@
           "ProjectOrganization", "clientOrganization", "clientProjects",
           "ProjectOpportunity", "originOpportunity", "projects",
           "ProjectBusinessOwnerOrg", "businessOwnerOrg", "ownedProjects",
+          "ProjectCommissionerOrg", "commissionerOrg", "commissionedProjects",
+          "ProjectExecutorOrg", "executorOrg", "executedProjects",
           "ProjectPrimaryOwnerPerson", "primaryOwnerPerson",
           "ProjectSummaryProject", "project", "summaries",
           "SummarySupersedes", "supersedes", "supersededBy",
           "ProjectSummaryEvidence", "evidence", "projectSummaries",
           "EvidenceOrganization", "evidences",
-          "EvidenceOpportunity", "opportunity"
+          "EvidenceOpportunity", "opportunity",
+          "accountablePerson"
         ]
       },
       "allowedFunctions": {
@@ -137,6 +154,10 @@
           "CanUpdateOpportunityDetails"
         ]
       },
+      "deniedFunctions": [
+        "GetExecutiveOverview",
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
       "allowedActions": [],
       "deniedActions": ["*"],
       "rowPolicies": {
@@ -151,6 +172,21 @@
         "Person": ["channelRef"],
         "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
       },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "machinery_processes",
+        "explore_graph",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -161,10 +197,7 @@
         "POST /ontology/services/follow_links",
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/aggregate_set",
-        "POST /ontology/services/process_status",
         "POST /ontology/services/machinery_processes",
-        "POST /ontology/services/machinery_next_actions",
-        "POST /ontology/services/machinery_analysis",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
         "POST /mcp"
@@ -177,11 +210,10 @@
         "POST /ontology/scenarios/:id/discard",
         "POST /ontology/function-artifacts",
         "POST /ontology/media",
-        "POST /ontology/services/apply_action_batch",
-        "POST /ontology/services/undo_action",
-        "POST /ontology/services/edit_history",
-        "POST /ontology/services/execution_trace",
-        "POST /ontology/services/list_action_log",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
         "POST /tasks",
         "POST /a2a"
       ],
@@ -193,10 +225,7 @@
         "ontology_follow_links",
         "ontology_evaluate_set",
         "ontology_aggregate_set",
-        "ontology_process_status",
         "ontology_machinery_processes",
-        "ontology_machinery_next_actions",
-        "ontology_machinery_analysis",
         "ontology_explore_graph",
         "ontology_workbench_access"
       ],
@@ -206,34 +235,16 @@
         "stream_ontology_function",
         "apply_ontology_action",
         "complete_with_action",
-        "create_scenario",
-        "list_scenarios",
-        "inspect_scenario",
-        "discard_scenario",
-        "submit_task",
-        "respond_to_task",
-        "ontology_validate_action",
-        "ontology_apply_action_batch",
-        "ontology_undo_action",
-        "ontology_edit_history",
-        "ontology_execution_trace",
-        "ontology_list_action_log",
-        "ontology_save_set",
-        "ontology_delete_set",
-        "ontology_create_branch",
-        "ontology_update_branch",
-        "ontology_prepare_branch",
-        "ontology_review_branch",
-        "ontology_merge_branch",
-        "ontology_save_workflow",
-        "ontology_publish_workflow",
-        "ontology_save_rule"
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
       ],
       "expectedDenyStatus": 403
     },
     "pa_delivery_readonly": {
       "displayName": "交付执行最小子集只读 PA",
-      "description": "仅暴露项目交付、承诺、验收标准、交付版本、验收结论、证据、工作项、阻塞依赖、决定事项、资产及项目摘要；禁止访问 Opportunity 与 CommercialMilestone；隐藏 executive_only 项目摘要并脱敏 Person.channelRef。",
+      "description": "仅暴露项目交付、承诺、验收标准、交付版本、验收结论、证据、工作项、阻塞依赖、决定事项、资产及项目摘要；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止访问 Opportunity、CommercialMilestone 与 GetExecutiveOverviewIncludingRestricted；禁用 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；隐藏 executive_only 项目摘要并脱敏 Person.channelRef。",
       "clients": [
         { "clientId": "pa-delivery-readonly", "entrypoint": "Delivery PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
       ],
@@ -259,11 +270,12 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "OwnedRecord", "Blockable"]
+        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable"]
       },
       "allowedLinks": {
         "v0_3_0": [
           "CommitmentProject", "project", "commitments",
+          "CommitmentRecipientOrg", "recipientOrg", "receivedCommitments",
           "CriterionCommitment", "commitment", "criteria",
           "CommitmentScopeEvidence", "scopeEvidence", "confirmedCommitment",
           "CommitmentCurrentDelivery", "currentDelivery", "currentForCommitment",
@@ -274,6 +286,8 @@
           "ReviewEvidence", "decisionEvidence", "recordedReview",
           "PersonOrganization", "organizations", "people",
           "ProjectOrganization", "clientOrganization", "clientProjects",
+          "ProjectCommissionerOrg", "commissionerOrg", "commissionedProjects",
+          "ProjectExecutorOrg", "executorOrg", "executedProjects",
           "EvidenceOrganization", "organization", "evidences",
           "WorkItemProject", "workItems",
           "WorkItemCommitment",
@@ -298,7 +312,8 @@
           "AssetMaintainerPerson", "maintainerPerson", "maintainedAssets",
           "ReviewReviewerPerson", "reviewerPerson", "acceptanceReviews",
           "CommitmentStateLogProcess", "process", "stateLogs",
-          "DecisionStatusLogProcess", "statusLogs"
+          "DecisionStatusLogProcess", "statusLogs",
+          "accountablePerson"
         ]
       },
       "allowedFunctions": {
@@ -319,6 +334,10 @@
           "CanRevokeProjectSummary"
         ]
       },
+      "deniedFunctions": [
+        "GetExecutiveOverview",
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
       "allowedActions": [],
       "deniedActions": ["*"],
       "rowPolicies": {
@@ -333,6 +352,21 @@
         "Person": ["channelRef"],
         "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
       },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "machinery_processes",
+        "explore_graph",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -343,10 +377,7 @@
         "POST /ontology/services/follow_links",
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/aggregate_set",
-        "POST /ontology/services/process_status",
         "POST /ontology/services/machinery_processes",
-        "POST /ontology/services/machinery_next_actions",
-        "POST /ontology/services/machinery_analysis",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
         "POST /mcp"
@@ -359,11 +390,10 @@
         "POST /ontology/scenarios/:id/discard",
         "POST /ontology/function-artifacts",
         "POST /ontology/media",
-        "POST /ontology/services/apply_action_batch",
-        "POST /ontology/services/undo_action",
-        "POST /ontology/services/edit_history",
-        "POST /ontology/services/execution_trace",
-        "POST /ontology/services/list_action_log",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
         "POST /tasks",
         "POST /a2a"
       ],
@@ -375,10 +405,7 @@
         "ontology_follow_links",
         "ontology_evaluate_set",
         "ontology_aggregate_set",
-        "ontology_process_status",
         "ontology_machinery_processes",
-        "ontology_machinery_next_actions",
-        "ontology_machinery_analysis",
         "ontology_explore_graph",
         "ontology_workbench_access"
       ],
@@ -388,34 +415,16 @@
         "stream_ontology_function",
         "apply_ontology_action",
         "complete_with_action",
-        "create_scenario",
-        "list_scenarios",
-        "inspect_scenario",
-        "discard_scenario",
-        "submit_task",
-        "respond_to_task",
-        "ontology_validate_action",
-        "ontology_apply_action_batch",
-        "ontology_undo_action",
-        "ontology_edit_history",
-        "ontology_execution_trace",
-        "ontology_list_action_log",
-        "ontology_save_set",
-        "ontology_delete_set",
-        "ontology_create_branch",
-        "ontology_update_branch",
-        "ontology_prepare_branch",
-        "ontology_review_branch",
-        "ontology_merge_branch",
-        "ontology_save_workflow",
-        "ontology_publish_workflow",
-        "ontology_save_rule"
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
       ],
       "expectedDenyStatus": 403
     },
     "pa_executive_readonly": {
       "displayName": "经营概览只读 PA（脱敏跨线看板模式）",
-      "description": "可跨线读取经营看板五问与全部 15 类经营对象及 4 个流程日志，但仍严格遵循非操作者红线：隐藏 executive_only 项目摘要、拒绝 includeExecutiveOnly=true 提权、脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，所有写 Action 返回 403。",
+      "description": "可跨线读取标准经营看板（GetExecutiveOverview）与 15 类经营对象及 4 个流程日志，默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；严格禁止调用 GetExecutiveOverviewIncludingRestricted 及 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；隐藏 executive_only 项目摘要、脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，所有写 Action 返回 403。",
       "clients": [
         { "clientId": "pa-executive-readonly", "entrypoint": "Executive Dashboard PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
       ],
@@ -445,7 +454,7 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "OwnedRecord", "Blockable", "ProcessLog"]
+        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "ProcessLog"]
       },
       "allowedLinks": ["*"],
       "allowedFunctions": {
@@ -473,6 +482,9 @@
           "CanAdvanceCommercialMilestone"
         ]
       },
+      "deniedFunctions": [
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
       "allowedActions": [],
       "deniedActions": ["*"],
       "rowPolicies": {
@@ -487,6 +499,22 @@
         "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
         "Person": ["channelRef"]
       },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "list_action_log",
+        "machinery_processes",
+        "explore_graph",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -498,10 +526,7 @@
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/aggregate_set",
         "POST /ontology/services/list_action_log",
-        "POST /ontology/services/process_status",
         "POST /ontology/services/machinery_processes",
-        "POST /ontology/services/machinery_next_actions",
-        "POST /ontology/services/machinery_analysis",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
         "POST /mcp"
@@ -514,10 +539,10 @@
         "POST /ontology/scenarios/:id/discard",
         "POST /ontology/function-artifacts",
         "POST /ontology/media",
-        "POST /ontology/services/apply_action_batch",
-        "POST /ontology/services/undo_action",
-        "POST /ontology/services/edit_history",
-        "POST /ontology/services/execution_trace",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
         "POST /tasks",
         "POST /a2a"
       ],
@@ -530,10 +555,7 @@
         "ontology_evaluate_set",
         "ontology_aggregate_set",
         "ontology_list_action_log",
-        "ontology_process_status",
         "ontology_machinery_processes",
-        "ontology_machinery_next_actions",
-        "ontology_machinery_analysis",
         "ontology_explore_graph",
         "ontology_workbench_access"
       ],
@@ -543,33 +565,16 @@
         "stream_ontology_function",
         "apply_ontology_action",
         "complete_with_action",
-        "create_scenario",
-        "list_scenarios",
-        "inspect_scenario",
-        "discard_scenario",
-        "submit_task",
-        "respond_to_task",
-        "ontology_validate_action",
-        "ontology_apply_action_batch",
-        "ontology_undo_action",
-        "ontology_edit_history",
-        "ontology_execution_trace",
-        "ontology_save_set",
-        "ontology_delete_set",
-        "ontology_create_branch",
-        "ontology_update_branch",
-        "ontology_prepare_branch",
-        "ontology_review_branch",
-        "ontology_merge_branch",
-        "ontology_save_workflow",
-        "ontology_publish_workflow",
-        "ontology_save_rule"
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
       ],
       "expectedDenyStatus": 403
     },
     "pa_readonly": {
       "displayName": "通用只读 PA 兼容入口（Dots / Grok / Hermes 默认只读模式）",
-      "description": "向后兼容 Dots / Grok / Hermes 现有 clientId，同时强制开启最小权限行级与字段级脱敏：隐藏 executive_only 项目摘要与 client_confidential 项目，脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，并拒绝全部写 Action 与 Code Mode 旁路；新接入场景推荐选用更窄的 pa_sales_readonly / pa_delivery_readonly / pa_executive_readonly。",
+      "description": "向后兼容 Dots / Grok / Hermes 现有 clientId，严格执行默认拒绝白名单与行级/字段级脱敏：隐藏 executive_only 项目摘要与 client_confidential 项目，脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，禁止调用 GetExecutiveOverviewIncludingRestricted、machinery_analysis / save_machinery_cases / process_status / machinery_next_actions、写 Action 与 Code Mode 旁路。",
       "compatibilityAliasFor": ["pa_sales_readonly", "pa_delivery_readonly", "pa_executive_readonly"],
       "clients": [
         { "clientId": "pa-dots-readonly", "entrypoint": "Dots", "transport": "mcp+http", "ownerMode": "shared" },
@@ -630,7 +635,7 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "OwnedRecord", "Blockable", "ProcessLog"]
+        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "ProcessLog"]
       },
       "allowedLinks": ["*"],
       "allowedFunctions": {
@@ -679,6 +684,9 @@
           "CanAdvanceCommercialMilestone"
         ]
       },
+      "deniedFunctions": [
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
       "allowedActions": [],
       "deniedActions": ["*"],
       "rowPolicies": {
@@ -693,6 +701,22 @@
         "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
         "Person": ["channelRef"]
       },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "list_action_log",
+        "machinery_processes",
+        "explore_graph",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -704,10 +728,7 @@
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/aggregate_set",
         "POST /ontology/services/list_action_log",
-        "POST /ontology/services/process_status",
         "POST /ontology/services/machinery_processes",
-        "POST /ontology/services/machinery_next_actions",
-        "POST /ontology/services/machinery_analysis",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
         "POST /mcp"
@@ -720,10 +741,10 @@
         "POST /ontology/scenarios/:id/discard",
         "POST /ontology/function-artifacts",
         "POST /ontology/media",
-        "POST /ontology/services/apply_action_batch",
-        "POST /ontology/services/undo_action",
-        "POST /ontology/services/edit_history",
-        "POST /ontology/services/execution_trace",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
         "POST /tasks",
         "POST /a2a"
       ],
@@ -736,10 +757,7 @@
         "ontology_evaluate_set",
         "ontology_aggregate_set",
         "ontology_list_action_log",
-        "ontology_process_status",
         "ontology_machinery_processes",
-        "ontology_machinery_next_actions",
-        "ontology_machinery_analysis",
         "ontology_explore_graph",
         "ontology_workbench_access"
       ],
@@ -749,33 +767,16 @@
         "stream_ontology_function",
         "apply_ontology_action",
         "complete_with_action",
-        "create_scenario",
-        "list_scenarios",
-        "inspect_scenario",
-        "discard_scenario",
-        "submit_task",
-        "respond_to_task",
-        "ontology_validate_action",
-        "ontology_apply_action_batch",
-        "ontology_undo_action",
-        "ontology_edit_history",
-        "ontology_execution_trace",
-        "ontology_save_set",
-        "ontology_delete_set",
-        "ontology_create_branch",
-        "ontology_update_branch",
-        "ontology_prepare_branch",
-        "ontology_review_branch",
-        "ontology_merge_branch",
-        "ontology_save_workflow",
-        "ontology_publish_workflow",
-        "ontology_save_rule"
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
       ],
       "expectedDenyStatus": 403
     },
     "pa_curator": {
       "displayName": "受控整理 PA（内部整理 + HITL Scenario Review 提案人）",
-      "description": "可在实时账本执行白名单内部整理写入（WorkItem/Dependency/待决 Decision/ProjectSummary/SubmitDeliverable），并可通过 Foundry 原生 Scenario Review 流程在隔离 Scenario 内起草高影响更新（如商机/组织/项目维度/资产草案）并经 SubmitScenarioReviewForMerge 邀请独立人工审阅者批准合入；服务端硬性禁止直接调用 RecordAcceptance、ResolveDecision、CommercialMilestone 变更、MergeScenarioProposal、自审自批及分支合并。",
+      "description": "可在实时账本执行白名单内部整理写入（WorkItem/Dependency/待决 Decision/ProjectSummary/SubmitDeliverable），并可通过 Foundry 原生 Scenario Review 流程在隔离 Scenario 内起草高影响更新并经 SubmitScenarioReviewForMerge 邀请独立人工审阅者批准合入；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止调用 GetExecutiveOverviewIncludingRestricted、machinery_analysis / save_machinery_cases / process_status / machinery_next_actions、RecordAcceptance、ResolveDecision、CommercialMilestone 变更、MergeScenarioProposal、自审自批及分支合并。",
       "clients": [
         { "clientId": "pa-curator-internal", "entrypoint": "Internal Delivery Assistant", "transport": "mcp+http+osdk", "ownerMode": "shared" },
         { "clientId": "pa-dots-curator", "entrypoint": "Dots (Curator Mode)", "transport": "mcp+http", "ownerMode": "shared" },
@@ -809,7 +810,7 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "OwnedRecord", "Blockable", "Scenario", "ProcessLog"]
+        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "Scenario", "ProcessLog"]
       },
       "allowedLinks": ["*"],
       "allowedFunctions": {
@@ -832,27 +833,9 @@
         ]
       },
       "deniedFunctions": [
-        "RecordAcceptance",
-        "ResolveDecision",
-        "RegisterProject",
-        "RecordCommitment",
-        "RegisterOrganization",
-        "SyncOrganizationFromSource",
-        "MergeOrganizations",
-        "RegisterPerson",
-        "SyncPersonFromSource",
-        "RecordOpportunity",
-        "AdvanceOpportunityStage",
-        "SyncOpportunityFromSource",
-        "RegisterAsset",
-        "MarkProjectSummaryStale",
-        "RevokeProjectSummary",
-        "RecordCommercialMilestone",
-        "AdvanceCommercialMilestone",
+        "GetExecutiveOverviewIncludingRestricted",
         "ReadCrmOrganizationSnapshot",
-        "ReadCrmPersonSnapshot",
-        "ReadCrmOpportunitySnapshot",
-        "ReadCrmActivityEvidenceSnapshot"
+        "ReadCrmPersonSnapshot"
       ],
       "allowedActions": {
         "v0_1_0": ["SubmitDeliverable"],
@@ -902,13 +885,11 @@
         "RegisterProject",
         "RecordCommitment",
         "RegisterOrganization",
-        "SyncOrganizationFromSource",
         "MergeOrganizations",
         "RegisterPerson",
-        "SyncPersonFromSource",
         "RecordOpportunity",
         "AdvanceOpportunityStage",
-        "SyncOpportunityFromSource",
+        "LinkCrmRelationships",
         "RegisterAsset",
         "MarkProjectSummaryStale",
         "RevokeProjectSummary"
@@ -926,6 +907,32 @@
         "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
         "Person": ["channelRef"]
       },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "list_action_log",
+        "machinery_processes",
+        "validate_action",
+        "invite_scenario_reviewers",
+        "rebase_scenario",
+        "explore_graph",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions",
+        "submit_index",
+        "index_status",
+        "edit_policy",
+        "apply_action_batch",
+        "undo_action",
+        "approve_scenario_review",
+        "reject_scenario_review"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -942,9 +949,7 @@
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/aggregate_set",
         "POST /ontology/services/list_action_log",
-        "POST /ontology/services/process_status",
         "POST /ontology/services/machinery_processes",
-        "POST /ontology/services/machinery_next_actions",
         "POST /ontology/services/validate_action",
         "POST /ontology/services/invite_scenario_reviewers",
         "POST /ontology/services/rebase_scenario",
@@ -955,17 +960,14 @@
       "deniedHttpEndpoints": [
         "POST /ontology/function-artifacts",
         "POST /ontology/media",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
         "POST /ontology/services/apply_action_batch",
         "POST /ontology/services/undo_action",
         "POST /ontology/services/approve_scenario_review",
         "POST /ontology/services/reject_scenario_review",
-        "POST /ontology/services/edit_history",
-        "POST /ontology/services/execution_trace",
-        "POST /ontology/services/create_branch",
-        "POST /ontology/services/update_branch",
-        "POST /ontology/services/prepare_branch",
-        "POST /ontology/services/review_branch",
-        "POST /ontology/services/merge_branch",
         "POST /tasks",
         "POST /a2a"
       ],
@@ -983,9 +985,7 @@
         "ontology_evaluate_set",
         "ontology_aggregate_set",
         "ontology_list_action_log",
-        "ontology_process_status",
         "ontology_machinery_processes",
-        "ontology_machinery_next_actions",
         "ontology_validate_action",
         "ontology_invite_scenario_reviewers",
         "ontology_rebase_scenario",
@@ -997,32 +997,165 @@
         "execute_ontology_action",
         "complete_with_action",
         "stream_ontology_function",
-        "submit_task",
-        "respond_to_task",
-        "ontology_apply_action_batch",
-        "ontology_undo_action",
-        "ontology_approve_scenario_review",
-        "ontology_reject_scenario_review",
-        "ontology_edit_history",
-        "ontology_execution_trace",
-        "ontology_create_branch",
-        "ontology_update_branch",
-        "ontology_prepare_branch",
-        "ontology_review_branch",
-        "ontology_merge_branch",
-        "ontology_save_workflow",
-        "ontology_publish_workflow",
-        "ontology_withdraw_workflow",
-        "ontology_run_workflow",
-        "ontology_save_rule",
-        "ontology_edit_policy"
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
       ],
       "expectedDenyStatus": 403,
       "auditRequirement": "Every accepted write records executor_kind='client' and executor_id=principal.clientId in actions and edit_history."
     },
+    "crm_sync": {
+      "displayName": "CRM 最小权限摄入管道（crm-sync-ingest）",
+      "description": "专用于 operation-forge-ontology CRM 状态单向摄入与增量对账：允许读取 Organization/Person/Opportunity/OpportunityStageLog，通过 submit_index / index_status 向 CrmOrganizationSource 与 CrmPersonSource 提交数据源事务（配合 user_wins 策略保护人工确认字段），并通过 LinkCrmRelationships / RecordOpportunity / AdvanceOpportunityStage / UpdateOpportunityDetails 维护关系与商机推进；默认拒绝所有交付/验收/决定/商业里程碑/项目/组织资料覆写及 GetExecutiveOverviewIncludingRestricted。",
+      "clients": [
+        { "clientId": "crm-sync-ingest", "entrypoint": "CRM Sync Pipeline (sync-crm-state.mjs)", "transport": "http+mcp+osdk", "ownerMode": "shared" }
+      ],
+      "oauthScopes": ["ontology:read", "ontology:write"],
+      "forbiddenScopes": ["tasks:write"],
+      "allowedObjects": {
+        "v0_3_0": [
+          "Organization",
+          "Person",
+          "Opportunity",
+          "OpportunityStageLog"
+        ]
+      },
+      "allowedInterfaces": {
+        "v0_3_0": ["ProvenanceTracked", "Accountable"]
+      },
+      "allowedLinks": {
+        "v0_3_0": [
+          "PersonOrganization", "organizations", "people",
+          "OrganizationMergedInto", "mergedInto", "mergedAliases",
+          "OpportunityOrganization", "organization", "opportunities",
+          "OpportunityPrimaryContact", "primaryContact", "primaryOpportunities",
+          "OpportunityOwnerPerson", "ownerPerson", "ownedOpportunities",
+          "OpportunityStageLogProcess", "process", "stageLogs",
+          "accountablePerson"
+        ]
+      },
+      "allowedFunctions": {
+        "v0_3_0": [
+          "ListActiveOpportunities",
+          "CanAdvanceOpportunityStage",
+          "CanUpdateOpportunityDetails",
+          "CanLinkCrmRelationships"
+        ]
+      },
+      "deniedFunctions": [
+        "GetExecutiveOverview",
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
+      "allowedActions": {
+        "v0_3_0": [
+          "LinkCrmRelationships",
+          "RecordOpportunity",
+          "AdvanceOpportunityStage",
+          "UpdateOpportunityDetails"
+        ]
+      },
+      "deniedActions": [
+        "RecordAcceptance",
+        "ResolveDecision",
+        "RegisterProject",
+        "UpdateProjectDimensions",
+        "RecordCommitment",
+        "UpdateOrganizationProfile",
+        "MergeOrganizations",
+        "RegisterOrganization",
+        "RegisterPerson",
+        "UpdatePersonProfile",
+        "RecordCommercialMilestone",
+        "AdvanceCommercialMilestone",
+        "PublishProjectSummary",
+        "MarkProjectSummaryStale",
+        "RevokeProjectSummary",
+        "MergeScenarioProposal",
+        "ApproveScenarioReview",
+        "ApproveAndMergeScenarioReview",
+        "RejectScenarioReview"
+      ],
+      "actionPolicyMode": "default_deny_outside_allowlist",
+      "rowPolicies": {},
+      "propertyRedactions": {
+        "Person": ["channelRef"],
+        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
+      },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "submit_index",
+        "index_status"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions",
+        "edit_policy",
+        "undo_action",
+        "apply_action_batch"
+      ],
+      "allowedHttpEndpoints": [
+        "GET /health",
+        "GET /identity",
+        "GET /ontology",
+        "POST /ontology/query",
+        "POST /ontology/functions",
+        "POST /ontology/actions",
+        "POST /ontology/services/read_object",
+        "POST /ontology/services/follow_links",
+        "POST /ontology/services/evaluate_set",
+        "POST /ontology/services/submit_index",
+        "POST /ontology/services/index_status",
+        "POST /mcp"
+      ],
+      "deniedHttpEndpoints": [
+        "POST /ontology/scenarios",
+        "GET /ontology/scenarios",
+        "GET /ontology/scenarios/:id",
+        "POST /ontology/scenarios/:id/discard",
+        "POST /ontology/function-artifacts",
+        "POST /ontology/media",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
+        "POST /ontology/services/edit_policy",
+        "POST /tasks",
+        "POST /a2a"
+      ],
+      "allowedMcpTools": [
+        "describe_ontology",
+        "query_ontology",
+        "evaluate_ontology",
+        "apply_ontology_action",
+        "ontology_read_object",
+        "ontology_follow_links",
+        "ontology_evaluate_set",
+        "ontology_submit_index",
+        "ontology_index_status"
+      ],
+      "deniedMcpTools": [
+        "execute_ontology",
+        "execute_ontology_action",
+        "complete_with_action",
+        "stream_ontology_function",
+        "create_scenario",
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions",
+        "ontology_edit_policy"
+      ],
+      "expectedDenyStatus": 403,
+      "auditRequirement": "Datasource ingestion records executor_kind='indexer' while LinkCrmRelationships and Opportunity actions record executor_id='crm-sync-ingest'."
+    },
     "operator_reviewer": {
       "displayName": "HITL 提案审阅者（独立审阅主体 sonic-reviewer）",
-      "description": "满足 Foundry v0.3.0 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，最小权限隔离普通直接写入。",
+      "description": "满足 Foundry v0.3.0 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
       "clients": [
         { "clientId": "sonic-operator-reviewer", "entrypoint": "Operator Scenario Reviewer CLI / MCP", "transport": "mcp+http+osdk", "ownerMode": "distinct_reviewer" }
       ],
@@ -1038,7 +1171,8 @@
           "ListActiveOpportunities",
           "ListPendingAcceptances",
           "ListOwnedProductsAndAssets",
-          "GetExecutiveOverview"
+          "GetExecutiveOverview",
+          "GetExecutiveOverviewIncludingRestricted"
         ]
       },
       "allowedActions": [
@@ -1057,6 +1191,26 @@
       ],
       "rowPolicies": {},
       "propertyRedactions": {},
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "pending_scenario_reviews",
+        "inspect_scenario_review",
+        "approve_scenario_review",
+        "reject_scenario_review",
+        "list_action_log",
+        "workbench_access"
+      ],
+      "deniedServices": [
+        "apply_action_batch",
+        "undo_action",
+        "create_branch",
+        "merge_branch",
+        "edit_policy",
+        "submit_index"
+      ],
       "allowedHttpEndpoints": [
         "GET /health",
         "GET /identity",
@@ -1105,6 +1259,7 @@
         "execute_ontology",
         "execute_ontology_action",
         "complete_with_action",
+        "stream_ontology_function",
         "submit_task",
         "respond_to_task",
         "ontology_apply_action_batch",
@@ -1116,7 +1271,7 @@
     },
     "operator": {
       "displayName": "经营操作者（Sonic / Operator）",
-      "description": "公司经营台账主操作者，拥有完整的 MDNCompany 0.3.0 经营读写权限、executive_only 摘要与全部敏感字段明文读权、RecordAcceptance / ResolveDecision / CommercialMilestone 独占权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / 4 个 Machinery ProcessLog）。",
+      "description": "公司经营台账主操作者，拥有完整的 MDNCompany 0.3.0 经营读写权限、GetExecutiveOverviewIncludingRestricted 与全部敏感字段明文读权、RecordAcceptance / ResolveDecision / CommercialMilestone 独占权限、Datasource 摄入与 conflict policy 管理权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / 4 个 Machinery ProcessLog）。",
       "clients": [
         { "clientId": "sonic-operator", "entrypoint": "Operator CLI / Workbench", "transport": "mcp+http+osdk", "ownerMode": "shared" },
         { "clientId": "operator-workbench", "entrypoint": "Foundry Workbench", "transport": "http", "ownerMode": "shared" }
@@ -1127,16 +1282,20 @@
       "allowedLinks": ["*"],
       "allowedFunctions": ["*"],
       "allowedActions": ["*"],
+      "allowedServices": ["*"],
+      "allowedMcpTools": ["*"],
+      "allowedHttpEndpoints": ["* *"],
       "rowPolicies": {},
       "propertyRedactions": {},
       "resourceGrants": {
-        "preset": "businessGrants(model) + propertySecurityGrants(MDNCompany)",
+        "preset": "businessGrants(model) + propertySecurityGrants(MDNCompany) + datasourceIngestGrants(MDNCompany)",
         "includes": [
           "view_definition on MDNCompany",
-          "view_objects on all 20 MDNCompany 0.3.0 objectTypes (15 business + OntologyScenario + 4 Machinery ProcessLogs)",
+          "view_objects on all MDNCompany 0.3.0 objectTypes (15 business + OntologyScenario + 4 Machinery ProcessLogs)",
           "view_property on all 4 property_security-protected fields (CommercialMilestone.amount/invoiceRef/paymentEvidenceRef, Person.channelRef)",
-          "execute_function on all 61 MDNCompany 0.3.0 functionTypes",
-          "apply_action on all 38 MDNCompany 0.3.0 actionTypes"
+          "ingest_source on MDNCompany/datasource/CrmOrganizationSource & MDNCompany/datasource/CrmPersonSource",
+          "execute_function on all MDNCompany 0.3.0 functionTypes (including GetExecutiveOverviewIncludingRestricted)",
+          "apply_action on all MDNCompany 0.3.0 actionTypes"
         ],
         "securityMemberships": [
           "group:company_internal",
@@ -1158,12 +1317,7 @@
         "RegisterProject",
         "RecordCommitment",
         "RegisterOrganization",
-        "SyncOrganizationFromSource",
         "RegisterPerson",
-        "SyncPersonFromSource",
-        "RecordOpportunity",
-        "AdvanceOpportunityStage",
-        "SyncOpportunityFromSource",
         "RegisterAsset",
         "MarkProjectSummaryStale",
         "RevokeProjectSummary",

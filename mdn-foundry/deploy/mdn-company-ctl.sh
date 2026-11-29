@@ -26,7 +26,7 @@ usage() {
 命令:
   status                    查看 PG17 容器、launchd 常驻服务与 Gateway 健康状态
   health                    检查 /health 与 /workbench/ HTTP 200
-  overview [withinDays]     调用 GetExecutiveOverview 输出当前经营首页摘要 JSON
+  overview [withinDays]     以 operator 身份调用 GetExecutiveOverviewIncludingRestricted 输出经营首页摘要 JSON
   reviews [page]            以 operator-reviewer 身份列出待审阅的 HITL Scenario 提案
   logs [role] [lines]       查看日志（role: gateway|worker|indexer|crm-sync|all，默认 all；默认 40 行）
   start                     确保 PG17 启动并加载/启动 launchd 常驻服务
@@ -119,7 +119,7 @@ cmd_overview() {
     -X POST "$GATEWAY_URL/ontology/functions" \
     -H "Authorization: Bearer $token" \
     -H "Content-Type: application/json" \
-    -d "{\"function\":\"GetExecutiveOverview\",\"input\":{\"withinDays\":${within_days},\"includeExecutiveOnly\":true}}" \
+    -d "{\"function\":\"GetExecutiveOverviewIncludingRestricted\",\"input\":{\"withinDays\":${within_days}}}" \
     | "$node_bin" -e '
         const chunks = [];
         process.stdin.on("data", c => chunks.push(c));

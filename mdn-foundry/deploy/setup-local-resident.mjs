@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ALL_SECURITY_GROUPS,
   configureNativeFoundrySecurity,
+  datasourceIngestGrants,
   propertySecurityGrants,
 } from './resident-host.mjs';
 
@@ -324,19 +325,19 @@ async function waitForGatewayHealth(expectedDigest) {
   }
 }
 
-async function seedLedgerViaGateway(seedPath, operatorToken) {
+const CRM_ORG_PREFIX_RE = /^org-(?:acc_|par_)/;
+const CRM_PERSON_PREFIX_RE = /^person-con_/;
+
+async function seedLedgerViaGateway(seedPath, operatorToken, crmSyncToken = operatorToken) {
   const seed = JSON.parse(await readFile(seedPath, 'utf8'));
   assert.equal(seed.targetOntology, 'MDNCompany');
-  assert(
-    ['0.2.0', '0.3.0'].includes(seed.targetOntologyVersion),
-    `Unsupported seed targetOntologyVersion: ${seed.targetOntologyVersion}`,
-  );
+  assert.equal(seed.targetOntologyVersion, '0.3.0', `Unsupported seed targetOntologyVersion: ${seed.targetOntologyVersion}`);
 
-  async function call(path, body) {
+  async function call(path, body, token = operatorToken) {
     const res = await fetch(PUBLIC_URL + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
-        authorization: 'Bearer ' + operatorToken,
+        authorization: 'Bearer ' + token,
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -348,14 +349,14 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
     return { status: res.status, data };
   }
 
-  async function ok(path, body, label) {
-    const { status, data } = await call(path, body);
+  async function ok(path, body, label, token = operatorToken) {
+    const { status, data } = await call(path, body, token);
     assert.equal(status, 200, `${label} expected 200, got ${status}: ${JSON.stringify(data)}`);
     return data;
   }
 
-  const runAction = (action, requestId, input) =>
-    ok('/ontology/actions', { action, requestId, input }, `${action}(${requestId})`);
+  const runAction = (action, requestId, input, token = operatorToken) =>
+    ok('/ontology/actions', { action, requestId, input }, `${action}(${requestId})`, token);
   const query = q => ok('/ontology/query', { query: q }, `query(${q.type})`).then(r => r.items);
   const follow = (object, link, type) => query({ type, from: { object, link } });
   const readOne = async (type, id) => {
@@ -366,10 +367,42 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
   const evalFn = (name, input = {}) =>
     ok('/ontology/functions', { function: name, input }, `fn(${name})`);
 
-  let actionCalls = 0;
+  async function submitAndAwaitIndex(source, stream, offset, observedAt, rows) {
+    if (!rows.length) return null;
+    const submitted = await ok(
+      '/ontology/services/submit_index',
+      { source, stream, offset, mode: 'batch', observedAt, rows, deleted: [] },
+      `submit_index(${source}:${stream}#${offset})`,
+      crmSyncToken,
+    );
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      const status = await ok(
+        '/ontology/services/index_status',
+        { id: submitted.id },
+        `index_status(${submitted.id})`,
+        crmSyncToken,
+      );
+      if (status.state === 'applied') return status;
+      if (status.state === 'failed' || status.state === 'canceled') {
+        throw new Error(`Datasource index ${source}#${offset} ended in state='${status.state}': ${status.error ?? ''}`);
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for datasource index ${source}#${offset} (${submitted.id}) to apply`);
+      }
+      await delay(200);
+    }
+  }
 
-  // Step 1: Organizations
+  let actionCalls = 0;
+  let indexTransactions = 0;
+  const seedObservedAt = isIsoDateTime(seed.generatedAt) ? seed.generatedAt : '2026-11-29T00:00:00Z';
+
+  // Step 1: Organizations (CRM-origin via submit_index CrmOrganizationSource; manual via RegisterOrganization)
   const orgRefs = new Map();
+  const crmOrgRows = [];
+  const postIngestOrgConfirmations = [];
+
   for (const org of seed.organizations ?? []) {
     const aliases = Array.isArray(org.aliases)
       ? org.aliases.filter(a => typeof a === 'string' && a.trim().length > 0)
@@ -382,14 +415,13 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
       typeof org.legalName === 'string' && !/^待确认/.test(org.legalName.trim())
         ? org.legalName.trim()
         : undefined;
-    const ref = await runAction(
-      'RegisterOrganization',
-      `seed:org:${org.id}`,
-      compact({
+    const prov = extractProvenance(org.provenance);
+
+    if (CRM_ORG_PREFIX_RE.test(org.id)) {
+      crmOrgRows.push(compact({
         id: org.id,
         name: org.name,
         orgRole: org.orgRole,
-        legalName,
         aliases: aliases?.length ? aliases : undefined,
         partnerType: VALID_PARTNER_TYPES.has(org.partnerType) ? org.partnerType : undefined,
         customerStatus: VALID_CUSTOMER_STATUSES.has(org.customerStatus) ? org.customerStatus : undefined,
@@ -399,44 +431,139 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         customerType: org.customerType,
         cooperationMode: org.cooperationMode,
         notes,
-        ...extractProvenance(org.provenance),
-      }),
-    );
-    actionCalls += 1;
-    orgRefs.set(org.id, ref);
+        sourceSystem: prov.sourceSystem,
+        sourceId: prov.sourceId,
+        sourceVersion: prov.sourceVersion,
+        occurredAt: prov.occurredAt,
+      }));
+      orgRefs.set(org.id, { type: 'Organization', id: org.id });
+      if (legalName || prov.confirmationState === 'confirmed') {
+        postIngestOrgConfirmations.push({
+          id: org.id,
+          legalName,
+          confirmationState: prov.confirmationState,
+        });
+      }
+    } else {
+      const ref = await runAction(
+        'RegisterOrganization',
+        `seed:org:${org.id}`,
+        compact({
+          id: org.id,
+          name: org.name,
+          orgRole: org.orgRole,
+          legalName,
+          aliases: aliases?.length ? aliases : undefined,
+          partnerType: VALID_PARTNER_TYPES.has(org.partnerType) ? org.partnerType : undefined,
+          customerStatus: VALID_CUSTOMER_STATUSES.has(org.customerStatus) ? org.customerStatus : undefined,
+          partnerStatus: VALID_PARTNER_STATUSES.has(org.partnerStatus) ? org.partnerStatus : undefined,
+          industry: org.industry,
+          sourceChannel: org.sourceChannel,
+          customerType: org.customerType,
+          cooperationMode: org.cooperationMode,
+          notes,
+          ...prov,
+        }),
+      );
+      actionCalls += 1;
+      orgRefs.set(org.id, ref);
+    }
   }
 
-  // Step 1.5: Persons (seed uses top-level `persons` in 0.3.0; fallback to `people` if provided)
+  if (crmOrgRows.length > 0) {
+    await submitAndAwaitIndex('CrmOrganizationSource', 'seed-initial-ledger', 1, seedObservedAt, crmOrgRows);
+    indexTransactions += 1;
+  }
+
+  for (const confirmSpec of postIngestOrgConfirmations) {
+    const current = await readOne('Organization', confirmSpec.id);
+    const needsLegal = confirmSpec.legalName && current.properties.legalName !== confirmSpec.legalName;
+    const needsState = confirmSpec.confirmationState && current.properties.confirmationState !== confirmSpec.confirmationState;
+    if (needsLegal || needsState) {
+      await runAction(
+        'UpdateOrganizationProfile',
+        `seed:org-confirm:${confirmSpec.id}`,
+        compact({
+          organization: current.ref,
+          expectedRevision: current.revision,
+          legalName: confirmSpec.legalName,
+          confirmationState: confirmSpec.confirmationState,
+        }),
+      );
+      actionCalls += 1;
+    }
+  }
+
+  // Step 1.5: Persons (CRM-origin via submit_index CrmPersonSource; manual via RegisterPerson)
   const personRefs = new Map();
+  const crmPersonRows = [];
+  const crmPersonOrgLinks = [];
+
   for (const person of seed.persons ?? seed.people ?? []) {
-    const organizations = Array.isArray(person.organizationIds)
-      ? person.organizationIds.map(oid => orgRefs.get(oid)).filter(Boolean)
-      : undefined;
-    const organization = person.organizationId ? orgRefs.get(person.organizationId) : undefined;
-    const ref = await runAction(
-      'RegisterPerson',
-      `seed:person:${person.id}`,
-      compact({
+    const orgIds = Array.isArray(person.organizationIds)
+      ? person.organizationIds
+      : (person.organizationId ? [person.organizationId] : []);
+    const organizations = orgIds.map(oid => orgRefs.get(oid)).filter(Boolean);
+    const prov = extractProvenance(person.provenance);
+
+    if (CRM_PERSON_PREFIX_RE.test(person.id)) {
+      crmPersonRows.push(compact({
         id: person.id,
         name: person.name,
-        organization: !organizations?.length ? organization : undefined,
-        organizations: organizations?.length ? organizations : undefined,
         roleTitle: person.roleTitle,
         contactValidity: person.contactValidity,
-        channelRef: person.channelRef,
-        ...extractProvenance(person.provenance),
-      }),
+        sourceSystem: prov.sourceSystem,
+        sourceId: prov.sourceId,
+        sourceVersion: prov.sourceVersion,
+        occurredAt: prov.occurredAt,
+      }));
+      personRefs.set(person.id, { type: 'Person', id: person.id });
+      if (organizations.length > 0) {
+        crmPersonOrgLinks.push({ person: { type: 'Person', id: person.id }, organizations });
+      }
+    } else {
+      const ref = await runAction(
+        'RegisterPerson',
+        `seed:person:${person.id}`,
+        compact({
+          id: person.id,
+          name: person.name,
+          organizations: organizations.length > 0 ? organizations : undefined,
+          roleTitle: person.roleTitle,
+          contactValidity: person.contactValidity,
+          channelRef: person.channelRef,
+          ...prov,
+        }),
+      );
+      actionCalls += 1;
+      personRefs.set(person.id, ref);
+    }
+  }
+
+  if (crmPersonRows.length > 0) {
+    await submitAndAwaitIndex('CrmPersonSource', 'seed-initial-ledger', 1, seedObservedAt, crmPersonRows);
+    indexTransactions += 1;
+  }
+  for (const rel of crmPersonOrgLinks) {
+    await runAction(
+      'LinkCrmRelationships',
+      `seed:link-person-orgs:${rel.person.id}`,
+      { person: rel.person, organizations: rel.organizations },
+      crmSyncToken,
     );
     actionCalls += 1;
-    personRefs.set(person.id, ref);
   }
+
+  const defaultOwnerPersonRef = personRefs.get('person-sonic');
+  const defaultInternalOrgRef = orgRefs.get('org-mandonothing');
 
   // Step 2: Opportunities
   const oppRefs = new Map();
   for (const opp of seed.opportunities ?? []) {
     const organization = opp.organizationId ? orgRefs.get(opp.organizationId) : undefined;
     assert(!opp.organizationId || organization, `商机 ${opp.id} 引用了不存在的组织 ${opp.organizationId}`);
-    const ownerPerson = opp.ownerPersonId ? personRefs.get(opp.ownerPersonId) : undefined;
+    const ownerPerson = (opp.ownerPersonId ? personRefs.get(opp.ownerPersonId) : null) ?? defaultOwnerPersonRef;
+    assert(ownerPerson, `商机 ${opp.id} 缺少 canonical ownerPerson`);
     const primaryContact = opp.primaryContactId ? personRefs.get(opp.primaryContactId) : undefined;
     const rawAmount = typeof opp.amount === 'number' ? opp.amount : opp.amountUsd;
     const rawCurrency = typeof opp.currency === 'string' ? opp.currency.toUpperCase() : undefined;
@@ -447,7 +574,6 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         id: opp.id,
         name: opp.name,
         stage: opp.stage,
-        primaryOwner: opp.primaryOwner,
         organization,
         primaryContact,
         ownerPerson,
@@ -469,14 +595,18 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
   const projectRefs = new Map();
   const projectNames = new Map();
   for (const proj of seed.projects ?? []) {
-    const clientOrgId = proj.commissionerOrgId ?? proj.clientOrganizationId;
+    const clientOrgId = proj.clientOrganizationId ?? proj.commissionerOrgId;
     const clientOrganization = clientOrgId && orgRefs.has(clientOrgId) ? orgRefs.get(clientOrgId) : undefined;
-    const businessOwnerOrg = proj.businessOwnerOrgId && orgRefs.has(proj.businessOwnerOrgId)
-      ? orgRefs.get(proj.businessOwnerOrgId)
+    const businessOwnerOrg = (proj.businessOwnerOrgId && orgRefs.get(proj.businessOwnerOrgId)) ?? defaultInternalOrgRef;
+    const commissionerOrg = proj.commissionerOrgId && orgRefs.has(proj.commissionerOrgId)
+      ? orgRefs.get(proj.commissionerOrgId)
       : undefined;
-    const primaryOwnerPerson = proj.primaryOwnerPersonId && personRefs.has(proj.primaryOwnerPersonId)
-      ? personRefs.get(proj.primaryOwnerPersonId)
-      : undefined;
+    const executorOrg = proj.executorOrgId && orgRefs.has(proj.executorOrgId)
+      ? orgRefs.get(proj.executorOrgId)
+      : defaultInternalOrgRef;
+    const primaryOwnerPerson = (proj.primaryOwnerPersonId && personRefs.get(proj.primaryOwnerPersonId)) ?? defaultOwnerPersonRef;
+    assert(businessOwnerOrg, `项目 ${proj.id} 缺少 canonical businessOwnerOrg`);
+    assert(primaryOwnerPerson, `项目 ${proj.id} 缺少 canonical primaryOwnerPerson`);
     const rawOppId = proj.originOpportunityId ?? proj.provenance?.linkedOpportunityId;
     let originOpportunity;
     if (rawOppId) {
@@ -491,10 +621,6 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         name: proj.name,
         kind: proj.kind,
         objective: proj.objective,
-        businessOwner: proj.businessOwner,
-        primaryOwner: proj.primaryOwner,
-        commissioner: proj.commissioner,
-        executor: proj.executor,
         dataScope: proj.dataScope,
         ipReusePolicy: proj.ipReusePolicy,
         commercialStage: proj.commercialStage,
@@ -505,6 +631,8 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         clientOrganization,
         originOpportunity,
         businessOwnerOrg,
+        commissionerOrg,
+        executorOrg,
         primaryOwnerPerson,
         ...extractProvenance(proj.provenance),
       }),
@@ -518,7 +646,10 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
   for (const c of seed.commitments ?? []) {
     const project = projectRefs.get(c.projectId);
     assert(project, `承诺 ${c.id} 引用了不存在的项目 ${c.projectId}`);
-    const ownerPerson = c.ownerPersonId ? personRefs.get(c.ownerPersonId) : undefined;
+    const ownerPerson = (c.ownerPersonId ? personRefs.get(c.ownerPersonId) : null) ?? defaultOwnerPersonRef;
+    const recipientOrg = c.recipientOrgId ? orgRefs.get(c.recipientOrgId) : defaultInternalOrgRef;
+    assert(ownerPerson, `承诺 ${c.id} 缺少 canonical ownerPerson`);
+    assert(recipientOrg, `承诺 ${c.id} 缺少 canonical recipientOrg`);
     const commitmentRef = await runAction(
       'RecordCommitment',
       `seed:commit:${c.id}`,
@@ -526,9 +657,8 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         project,
         id: c.id,
         name: c.name,
-        recipient: c.recipient,
-        primaryOwner: c.primaryOwner,
         ownerPerson,
+        recipientOrg,
         dueCondition: c.dueCondition,
         criterion: c.criterion,
         scopeEvidence: sanitizeEvidence(c.scopeEvidence),
@@ -569,7 +699,8 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
       if (existingReviews.length === 0) {
         const ar = c.acceptanceReview;
         const current = await readOne('Commitment', c.id);
-        const reviewerPerson = ar.reviewerPersonId ? personRefs.get(ar.reviewerPersonId) : undefined;
+        const reviewerPerson = (ar.reviewerPersonId ? personRefs.get(ar.reviewerPersonId) : null) ?? defaultOwnerPersonRef;
+        assert(reviewerPerson, `验收记录 ${c.id} 缺少 canonical reviewerPerson`);
         await runAction(
           'RecordAcceptance',
           `seed:accept:${c.id}:${c.deliverableVersion.version}`,
@@ -578,7 +709,6 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
             expectedRevision: current.revision,
             delivery: deliveryRef,
             result: ar.result,
-            reviewer: ar.reviewer,
             reviewerPerson,
             authorityBasis: ar.authorityBasis,
             decisionEvidence: sanitizeEvidence(ar.decisionEvidence),
@@ -593,8 +723,10 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
   for (const asset of seed.assets ?? []) {
     const linkedProjectId = asset.projectId ?? asset.linkedProjectId;
     const project = linkedProjectId && projectRefs.has(linkedProjectId) ? projectRefs.get(linkedProjectId) : undefined;
-    const ownerOrg = asset.ownerOrgId ? orgRefs.get(asset.ownerOrgId) : undefined;
-    const maintainerPerson = asset.maintainerPersonId ? personRefs.get(asset.maintainerPersonId) : undefined;
+    const ownerOrg = (asset.ownerOrgId ? orgRefs.get(asset.ownerOrgId) : null) ?? defaultInternalOrgRef;
+    const maintainerPerson = (asset.maintainerPersonId ? personRefs.get(asset.maintainerPersonId) : null) ?? defaultOwnerPersonRef;
+    assert(ownerOrg, `资产 ${asset.id} 缺少 canonical ownerOrg`);
+    assert(maintainerPerson, `资产 ${asset.id} 缺少 canonical maintainerPerson`);
     await runAction(
       'RegisterAsset',
       `seed:asset:${asset.id}`,
@@ -603,9 +735,7 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         name: asset.name,
         assetKind: asset.assetKind,
         version: asset.version,
-        owner: asset.owner ?? asset.businessOwner,
         ownerOrg,
-        maintainer: asset.maintainer ?? asset.primaryOwner,
         maintainerPerson,
         reuseScope: asset.reuseScope,
         status: asset.status,
@@ -626,6 +756,7 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
     const supersedes = summary.supersedesId && summaryRefs.has(summary.supersedesId)
       ? summaryRefs.get(summary.supersedesId)
       : undefined;
+    assert(summary.evidence && typeof summary.evidence === 'object', `ProjectSummary ${summary.id} 缺少结构化 evidence`);
     const ref = await runAction(
       'PublishProjectSummary',
       `seed:summary:${summary.id}`,
@@ -639,7 +770,7 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         name: summary.name ?? `${projectNames.get(summary.projectId) ?? summary.projectId} — ${summary.summaryKind ?? summary.summaryVersion}`,
         occurredAt: summary.occurredAt,
         disclosureLevel: summary.disclosureLevel,
-        evidenceRef: summary.evidenceRef,
+        evidence: sanitizeEvidence(summary.evidence),
         summaryKind: VALID_SUMMARY_KINDS.has(summary.summaryKind) ? summary.summaryKind : 'status_snapshot',
         summaryText: summary.summaryText,
         expiresAt: isIsoDateTime(summary.expiresAt) ? summary.expiresAt : undefined,
@@ -657,7 +788,8 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
     const decisionId = toDecisionId(oq.id);
     const matchedProjectId = (oq.relatedEntityIds ?? []).find(entityId => projectRefs.has(entityId));
     const project = matchedProjectId ? projectRefs.get(matchedProjectId) : undefined;
-    const deciderPerson = oq.deciderPersonId ? personRefs.get(oq.deciderPersonId) : undefined;
+    const deciderPerson = (oq.deciderPersonId ? personRefs.get(oq.deciderPersonId) : null) ?? defaultOwnerPersonRef;
+    assert(deciderPerson, `待决事项 ${oq.id} 缺少 canonical deciderPerson`);
     const affectedScope = oq.affectedScope
       ?? (Array.isArray(oq.relatedEntityIds) && oq.relatedEntityIds.length > 0
         ? oq.relatedEntityIds.join(', ')
@@ -670,7 +802,6 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
         id: decisionId,
         name: `[${oq.id}/${oq.severity ?? 'P1'}] ${titleSuffix}`,
         question: oq.summary,
-        decider: oq.decider ?? 'Sonic',
         deciderPerson,
         affectedScope,
         project,
@@ -695,11 +826,12 @@ async function seedLedgerViaGateway(seedPath, operatorToken) {
     query({ type: 'Asset' }),
     query({ type: 'ProjectSummary' }),
     query({ type: 'Decision' }),
-    evalFn('GetExecutiveOverview', { referenceTime, withinDays: 14, includeExecutiveOnly: true }),
+    evalFn('GetExecutiveOverviewIncludingRestricted', { referenceTime, withinDays: 14 }),
   ]);
 
   return {
     actionCalls,
+    indexTransactions,
     counts: {
       Organization: orgs.length,
       Person: people.length,
@@ -819,6 +951,12 @@ async function main() {
       profile: 'pa_curator',
       scopes: ['ontology:read', 'ontology:write'],
     },
+    'crm-sync': {
+      owner: COMPANY_OWNER,
+      clientId: 'crm-sync-ingest',
+      profile: 'crm_sync',
+      scopes: ['ontology:read', 'ontology:write'],
+    },
   };
 
   const tokens = {};
@@ -869,6 +1007,7 @@ async function main() {
     `PUBLIC_URL=${PUBLIC_URL}`,
     'EIGOS_AUTH_MODE=development',
     `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
+    `MDN_CRM_SYNC_TOKEN=${tokens['crm-sync'].token}`,
     '',
   ].join('\n');
   assertNoTempWorktreeRef('~/.mdn-company/env', envContent);
@@ -927,11 +1066,13 @@ async function main() {
     { loadInstallation },
     { openInstallation },
     { Access, businessGrants, resource, setGrants },
+    { setConflictPolicy },
     pgModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
     fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/access.js'),
+    fromEngine('packages/runtime/edit-history.js'),
     importEngineDep('pg'),
   ]);
   const pg = pgModule.default;
@@ -980,13 +1121,20 @@ async function main() {
       activeRelease = published.release;
     }
 
-    // Grant full business + view_property + definition permissions to COMPANY_OWNER
+    // Grant full business + view_property + datasource ingest + definition permissions to COMPANY_OWNER
     await setGrants(db, COMPANY_OWNER, [
       ...businessGrants(model),
       ...propertySecurityGrants(ontologyId),
+      ...datasourceIngestGrants(ontologyId, model),
       { resource: ontologyId, permission: 'edit_definition' },
       { resource: ontologyId, permission: 'manage_definition' },
     ]);
+
+    // Configure user_wins conflict policy for CRM-ingested master entities (Organization & Person)
+    const activeModel = await metadata.active();
+    const publisherAccess = await Access.load(db, publisher);
+    await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
+    await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
 
     // Grant distinct HITL reviewer identity (REVIEWER_OWNER) read + view_property + scenario approval actions ONLY
     const reviewerGrants = [
@@ -1074,7 +1222,7 @@ async function main() {
   // 9. Idempotently import initial-ledger-seed.json via real Gateway HTTP
   let seedResult = null;
   if (!opts.skipSeed) {
-    seedResult = await seedLedgerViaGateway(opts.seedPath, tokens.operator.token);
+    seedResult = await seedLedgerViaGateway(opts.seedPath, tokens.operator.token, tokens['crm-sync'].token);
   }
 
   const receipt = {
@@ -1089,8 +1237,11 @@ async function main() {
     },
     security: {
       failClosedGatewayPolicy: true,
-      nativePropertySecurity: true,
-      nativeObjectPolicies: true,
+      defaultDenyNonOperatorAllowlists: true,
+      nativePropertySecurityForDistinctOwners: true,
+      nativeObjectPoliciesForDistinctOwners: true,
+      conflictPolicies: { Organization: 'user_wins', Person: 'user_wins' },
+      datasourceIngestGrants: ['CrmOrganizationSource', 'CrmPersonSource'],
       reviewerOwner: REVIEWER_OWNER,
       profilesProvisioned: Object.keys(tokens),
     },

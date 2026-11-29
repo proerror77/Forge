@@ -71,15 +71,19 @@ function resolveProfileSpec(matrix, profileName, ontologyVersion) {
     );
   }
 
-  const objectsList = resolveVersionedList(profile.allowedObjects ?? ['*'], ontologyVersion);
-  const interfacesList = resolveVersionedList(profile.allowedInterfaces ?? [], ontologyVersion);
-  const linksList = resolveVersionedList(profile.allowedLinks ?? ['*'], ontologyVersion);
-  const functionsList = resolveVersionedList(profile.allowedFunctions ?? ['*'], ontologyVersion);
-  const actionsList = resolveVersionedList(profile.allowedActions ?? [], ontologyVersion);
+  const isOperator = profileName === 'operator';
+  const objectsList = resolveVersionedList(profile.allowedObjects ?? (isOperator ? ['*'] : []), ontologyVersion);
+  const interfacesList = resolveVersionedList(profile.allowedInterfaces ?? (isOperator ? ['*'] : []), ontologyVersion);
+  const linksList = resolveVersionedList(profile.allowedLinks ?? (isOperator ? ['*'] : []), ontologyVersion);
+  const functionsList = resolveVersionedList(profile.allowedFunctions ?? (isOperator ? ['*'] : []), ontologyVersion);
+  const actionsList = resolveVersionedList(profile.allowedActions ?? (isOperator ? ['*'] : []), ontologyVersion);
   const scenarioActionsList = resolveVersionedList(profile.allowedScenarioActions ?? [], ontologyVersion);
+  const servicesList = resolveVersionedList(profile.allowedServices ?? (isOperator ? ['*'] : []), ontologyVersion);
   const deniedActions = normalizeSet(profile.deniedActions ?? []);
+  const deniedFunctions = normalizeSet(profile.deniedFunctions ?? []);
+  const deniedServices = normalizeSet(profile.deniedServices ?? []);
   const deniedTools = normalizeSet(profile.deniedMcpTools ?? []);
-  const allowedTools = normalizeSet(profile.allowedMcpTools ?? ['*']);
+  const allowedTools = normalizeSet(profile.allowedMcpTools ?? (isOperator ? ['*'] : []));
   const propertyRedactions = profile.propertyRedactions ?? {};
   const rowPolicies = profile.rowPolicies ?? {};
 
@@ -88,6 +92,7 @@ function resolveProfileSpec(matrix, profileName, ontologyVersion) {
   const allowAllLinks = linksList.includes('*');
   const allowAllFunctions = functionsList.includes('*');
   const allowAllActions = actionsList.includes('*') && !deniedActions.has('*');
+  const allowAllServices = servicesList.includes('*') && !deniedServices.has('*');
 
   const allowedObjects = normalizeSet(objectsList);
   const allowedInterfaces = normalizeSet(interfacesList);
@@ -95,18 +100,26 @@ function resolveProfileSpec(matrix, profileName, ontologyVersion) {
   const allowedFunctions = normalizeSet(functionsList);
   const allowedActions = normalizeSet(actionsList);
   const allowedScenarioActions = normalizeSet(scenarioActionsList);
+  const allowedServices = normalizeSet(servicesList);
 
   const canUseObject = type => allowAllObjects || allowedObjects.has(type) || allowAllInterfaces || allowedInterfaces.has(type);
   const canUseLink = linkName => allowAllLinks || allowedLinks.has(linkName);
-  const canUseFunction = fnName => allowAllFunctions || allowedFunctions.has(fnName);
+  const canUseFunction = fnName => {
+    if (!fnName || deniedFunctions.has('*') || deniedFunctions.has(fnName)) return false;
+    return allowAllFunctions || allowedFunctions.has(fnName);
+  };
   const canUseAction = (actionName, { scenarioId } = {}) => {
     if (!actionName || deniedActions.has('*') || deniedActions.has(actionName)) return false;
     if (allowAllActions || allowedActions.has(actionName)) return true;
     if (scenarioId && allowedScenarioActions.has(actionName)) return true;
     return false;
   };
+  const canUseService = serviceName => {
+    if (!serviceName || deniedServices.has('*') || deniedServices.has(serviceName)) return false;
+    return allowAllServices || allowedServices.has(serviceName);
+  };
   const canUseTool = toolName => {
-    if (deniedTools.has(toolName)) return false;
+    if (!toolName || deniedTools.has('*') || deniedTools.has(toolName)) return false;
     if (allowedTools.has('*')) return true;
     return allowedTools.has(toolName);
   };
@@ -119,19 +132,24 @@ function resolveProfileSpec(matrix, profileName, ontologyVersion) {
     allowAllLinks,
     allowAllFunctions,
     allowAllActions,
+    allowAllServices,
     allowedObjects,
     allowedInterfaces,
     allowedLinks,
     allowedFunctions,
     allowedActions,
     allowedScenarioActions,
+    allowedServices,
     deniedActions,
+    deniedFunctions,
+    deniedServices,
     propertyRedactions,
     rowPolicies,
     canUseObject,
     canUseLink,
     canUseFunction,
     canUseAction,
+    canUseService,
     canUseTool,
   };
 }
@@ -327,6 +345,7 @@ export async function createScopedOntologyClient(options) {
       functions: spec.allowAllFunctions ? ['*'] : [...spec.allowedFunctions].sort(),
       actions: spec.allowAllActions ? ['*'] : [...spec.allowedActions].sort(),
       scenarioActions: [...spec.allowedScenarioActions].sort(),
+      services: spec.allowAllServices ? ['*'] : [...spec.allowedServices].sort(),
       deniedActions: [...spec.deniedActions].sort(),
       rowPolicies: structuredClone(spec.rowPolicies),
       propertyRedactions: structuredClone(spec.propertyRedactions),
@@ -374,7 +393,7 @@ export async function createScopedOntologyClient(options) {
     },
 
     async _callService(operation, input) {
-      if (!spec.canUseTool(`ontology_${operation}`)) {
+      if (!spec.canUseService(operation) || !spec.canUseTool(`ontology_${operation}`)) {
         throw new ScopeBoundaryError(
           `Profile '${profileName}' is not permitted to invoke service '${operation}'`,
           { profile: profileName, resourceKind: 'service', resource: operation },
@@ -464,17 +483,6 @@ export async function createScopedOntologyClient(options) {
       if (!spec.canUseFunction(functionName)) {
         throw new ScopeBoundaryError(
           `Profile '${profileName}' is outside its Ontology subset for function '${functionName}'`,
-          { profile: profileName, resourceKind: 'function', resource: functionName },
-        );
-      }
-      if (
-        functionName === 'GetExecutiveOverview' &&
-        input?.includeExecutiveOnly === true &&
-        profileName !== 'operator' &&
-        profileName !== 'operator_reviewer'
-      ) {
-        throw new ScopeBoundaryError(
-          `Profile '${profileName}' cannot request includeExecutiveOnly=true on GetExecutiveOverview`,
           { profile: profileName, resourceKind: 'function', resource: functionName },
         );
       }
@@ -653,6 +661,12 @@ export async function createScopedOntologyClient(options) {
       }),
     rejectReview: async ({ id, revision, snapshot }) =>
       client._callService('reject_scenario_review', { id, revision, snapshot }),
+  });
+
+  // Backing datasource indexing helpers (available to crm_sync & operator)
+  client.indexing = Object.freeze({
+    submit: async input => client._callService('submit_index', input),
+    status: async id => client._callService('index_status', { id }),
   });
 
   return Object.freeze(client);

@@ -49,11 +49,46 @@ export const ALL_SECURITY_GROUPS = Object.freeze([
   'public',
 ]);
 
+export const MACHINERY_RESTRICTED_SERVICES = Object.freeze([
+  'machinery_analysis',
+  'save_machinery_cases',
+  'process_status',
+  'machinery_next_actions',
+]);
+const MACHINERY_RESTRICTED_SERVICES_SET = new Set(MACHINERY_RESTRICTED_SERVICES);
+
 export function propertySecurityGrants(ontologyId, sensitiveProperties = DEFAULT_SENSITIVE_PROPERTIES) {
   return sensitiveProperties.map(({ type, property }) => ({
     resource: `${ontologyId}/property/${type}/${property}`,
     permission: 'view_property',
   }));
+}
+
+export function datasourceIngestGrants(ontologyId, model = null) {
+  const grants = [];
+  const seen = new Set();
+  const push = (res, permission) => {
+    const key = `${permission}:${res}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    grants.push({ resource: res, permission });
+  };
+  const dataSources = model?.resolvedDocument?.dataSources ?? model?.document?.dataSources ?? [];
+  for (const ds of dataSources) {
+    if (!ds?.apiName) continue;
+    push(`${ontologyId}/datasource/${ds.apiName}`, 'ingest_source');
+    const readerFn = model?.functions?.get?.(ds.function);
+    if (readerFn?.source) {
+      push(`${ontologyId}/source/${readerFn.source}`, 'read_source');
+    }
+    if (ds.function) {
+      push(`${ontologyId}/function/${ds.function}`, 'execute_function');
+    }
+  }
+  for (const canonical of ['CrmOrganizationSource', 'CrmPersonSource']) {
+    push(`${ontologyId}/datasource/${canonical}`, 'ingest_source');
+  }
+  return grants;
 }
 
 /**
@@ -241,7 +276,7 @@ function allowedObjectsFor(profile, ontologyVersion) {
   if (profile.allowedObjects !== undefined) {
     return new Set(resolveVersionedList(profile.allowedObjects, ontologyVersion));
   }
-  return new Set(['*']);
+  return new Set();
 }
 
 function allowedInterfacesFor(profile, ontologyVersion) {
@@ -255,14 +290,28 @@ function allowedLinksFor(profile, ontologyVersion) {
   if (profile.allowedLinks !== undefined) {
     return new Set(resolveVersionedList(profile.allowedLinks, ontologyVersion));
   }
-  return new Set(['*']);
+  return new Set();
 }
 
 function allowedFunctionsFor(profile, ontologyVersion) {
   if (profile.allowedFunctions !== undefined) {
     return new Set(resolveVersionedList(profile.allowedFunctions, ontologyVersion));
   }
-  return new Set(['*']);
+  return new Set();
+}
+
+function allowedServicesFor(profile, ontologyVersion) {
+  if (profile.allowedServices !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedServices, ontologyVersion));
+  }
+  return new Set();
+}
+
+function allowedMcpToolsFor(profile, ontologyVersion) {
+  if (profile.allowedMcpTools !== undefined) {
+    return new Set(resolveVersionedList(profile.allowedMcpTools, ontologyVersion));
+  }
+  return new Set();
 }
 
 function excludedFunctionsFor(profile, ontologyId) {
@@ -416,7 +465,7 @@ export function createDbPolicyReader(db, metadata, ontologyId) {
   };
 }
 
-function wrapJsonResponse(res, transformFn) {
+function wrapPolicyResponse(res, { roleName, transformFn }) {
   const origWriteHead = res.writeHead.bind(res);
   const origWrite = res.write.bind(res);
   const origEnd = res.end.bind(res);
@@ -508,8 +557,33 @@ function wrapJsonResponse(res, transformFn) {
       origEnd(outBuf, cb);
     };
 
-    if (statusCode < 200 || statusCode >= 300 || !contentType.includes('application/json') || rawBuf.length === 0) {
+    const failClosed = message => {
+      const failBuf = Buffer.from(
+        JSON.stringify({
+          error: message,
+          policyRole: roleName,
+        }),
+        'utf8',
+      );
+      flush(403, failBuf, 'application/json; charset=utf-8');
+    };
+
+    if (statusCode < 200 || statusCode >= 300) {
       flush(statusCode, rawBuf);
+      return res;
+    }
+
+    // Allow empty 202/204 acks (e.g. MCP notifications/initialized)
+    if (rawBuf.length === 0 && (statusCode === 202 || statusCode === 204)) {
+      flush(statusCode, rawBuf);
+      return res;
+    }
+
+    // Fail-closed: non-JSON 2xx responses (including text/event-stream) cannot be sanitized and MUST be rejected with 403
+    if (!contentType.toLowerCase().includes('application/json')) {
+      failClosed(
+        `Policy role '${roleName}' rejected non-JSON response content-type '${contentType || '<missing>'}'`,
+      );
       return res;
     }
 
@@ -517,7 +591,7 @@ function wrapJsonResponse(res, transformFn) {
     try {
       parsed = JSON.parse(rawBuf.toString('utf8'));
     } catch {
-      flush(statusCode, rawBuf);
+      failClosed(`Policy role '${roleName}' rejected malformed JSON response`);
       return res;
     }
 
@@ -534,13 +608,9 @@ function wrapJsonResponse(res, transformFn) {
       })
       .catch(error => {
         // Fail-closed: never emit unfiltered body if policy transformation fails
-        const failBuf = Buffer.from(
-          JSON.stringify({
-            error: `Response policy filter failed: ${error instanceof Error ? error.message : String(error)}`,
-          }),
-          'utf8',
+        failClosed(
+          `Response policy filter failed: ${error instanceof Error ? error.message : String(error)}`,
         );
-        flush(403, failBuf, 'application/json; charset=utf-8');
       });
 
     return res;
@@ -608,11 +678,20 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     const allowedActions = allowedActionsFor(profile, ontologyVersion);
     const allowedScenarioActions = allowedScenarioActionsFor(profile, ontologyVersion);
     const deniedActions = new Set(profile.deniedActions ?? []);
-    const allowedTools = profile.allowedMcpTools ? new Set(profile.allowedMcpTools) : null;
+    const allowedServices = allowedServicesFor(profile, ontologyVersion);
+    const deniedServices = new Set(profile.deniedServices ?? []);
+    const allowedTools = allowedMcpToolsFor(profile, ontologyVersion);
     const deniedTools = new Set(profile.deniedMcpTools ?? []);
-    const allowedEndpoints = Array.isArray(profile.allowedHttpEndpoints) ? profile.allowedHttpEndpoints : null;
+    const allowedEndpoints = Array.isArray(profile.allowedHttpEndpoints) ? profile.allowedHttpEndpoints : [];
     const deniedEndpoints = Array.isArray(profile.deniedHttpEndpoints) ? profile.deniedHttpEndpoints : [];
     const propertyRedactions = profile.propertyRedactions ?? {};
+    const hasPropertyRedactions = Object.values(propertyRedactions).some(
+      fields => Array.isArray(fields) && fields.length > 0,
+    );
+    const hasRowPolicies =
+      Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
+      Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes);
+    const hasDataRestrictions = hasPropertyRedactions || hasRowPolicies;
     const allowsExecutiveOnly =
       !Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
       profile.rowPolicies.ProjectSummary.allowedDisclosureLevels.includes('executive_only');
@@ -631,20 +710,33 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     };
     const isFunctionAllowed = fnName => {
       if (!fnName || typeof fnName !== 'string') return false;
-      if (excludedFunctions.has(fnName)) return false;
-      if (allowedFunctions.has('*')) return true;
+      if (excludedFunctions.has('*') || excludedFunctions.has(fnName)) return false;
+      if (
+        fnName === 'GetExecutiveOverviewIncludingRestricted' &&
+        roleName !== 'operator' &&
+        roleName !== 'operator_reviewer'
+      ) {
+        return false;
+      }
       return allowedFunctions.has(fnName);
+    };
+    const isServiceAllowed = serviceName => {
+      if (!serviceName || typeof serviceName !== 'string') return false;
+      if (deniedServices.has('*') || deniedServices.has(serviceName)) return false;
+      if (hasDataRestrictions && MACHINERY_RESTRICTED_SERVICES_SET.has(serviceName)) return false;
+      return allowedServices.has(serviceName);
     };
     const isToolAllowed = toolName => {
       if (!toolName || typeof toolName !== 'string') return false;
       if (deniedTools.has('*') || deniedTools.has(toolName)) return false;
-      if (allowedTools && !allowedTools.has('*')) return allowedTools.has(toolName);
-      return true;
+      if (toolName.startsWith('ontology_') && !isServiceAllowed(toolName.slice('ontology_'.length))) {
+        return false;
+      }
+      return allowedTools.has(toolName);
     };
     const isActionDenied = (actionName, { scenarioId } = {}) => {
       if (!actionName || typeof actionName !== 'string') return true;
       if (deniedActions.has('*') || deniedActions.has(actionName)) return true;
-      if (allowedActions.has('*')) return false;
       if (allowedActions.has(actionName)) return false;
       if (scenarioId && allowedScenarioActions.has(actionName)) return false;
       return true;
@@ -740,7 +832,7 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       return null;
     };
 
-    const KNOWN_INTERFACES = new Set(['ProvenanceTracked', 'OwnedRecord', 'Blockable', 'Scenario', 'ProcessLog']);
+    const KNOWN_INTERFACES = new Set(['ProvenanceTracked', 'Accountable', 'Blockable', 'Scenario', 'ProcessLog']);
     const isInterfaceType = typeName => {
       if (!typeName || typeof typeName !== 'string') return false;
       if (model?.interfaces) return model.interfaces.has(typeName);
@@ -1011,17 +1103,210 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       return props;
     };
 
-    const filterObjectItems = async items => {
-      if (!Array.isArray(items)) return items;
-      const out = [];
-      for (const item of items) {
-        if (!item?.ref?.type) continue;
-        if (!isObjectAllowed(item.ref.type)) continue;
-        const policyProps = await ensurePolicyPropsForItem(item);
-        if (!rowAllowedForProfile(profile, item.ref.type, policyProps)) continue;
-        out.push(redactObjectForProfile(profile, item));
+    const redactPropertiesMap = (typeName, props) => {
+      if (!props || typeof props !== 'object' || Array.isArray(props)) return props;
+      const redactedFields = propertyRedactions[typeName];
+      if (!Array.isArray(redactedFields) || redactedFields.length === 0) return props;
+      const nextProps = { ...props };
+      let changed = false;
+      for (const field of redactedFields) {
+        if (Object.hasOwn(nextProps, field) && nextProps[field] !== null) {
+          nextProps[field] = null;
+          changed = true;
+        }
       }
-      return out;
+      return changed ? nextProps : props;
+    };
+
+    const extractObjectRecord = node => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return null;
+      if (
+        node.ref &&
+        typeof node.ref === 'object' &&
+        typeof node.ref.type === 'string' &&
+        typeof node.ref.id === 'string' &&
+        node.properties &&
+        typeof node.properties === 'object' &&
+        !Array.isArray(node.properties)
+      ) {
+        return { kind: 'ref', type: node.ref.type, id: node.ref.id, properties: node.properties };
+      }
+      if (
+        typeof node.type === 'string' &&
+        typeof node.id === 'string' &&
+        node.properties &&
+        typeof node.properties === 'object' &&
+        !Array.isArray(node.properties)
+      ) {
+        return { kind: 'flat', type: node.type, id: node.id, properties: node.properties };
+      }
+      return null;
+    };
+
+    const isRefVisibleByRowPolicy = async (refObj, inlineProps = {}) => {
+      if (!refObj?.type || !refObj?.id) return true;
+      if (!isObjectAllowed(refObj.type)) return false;
+      const policyProps = await ensurePolicyPropsForItem({ ref: refObj, properties: inlineProps });
+      return rowAllowedForProfile(profile, refObj.type, policyProps);
+    };
+
+    /**
+     * Generic recursive response sanitizer for all restricted profiles.
+     * - Drops object records (`{ ref: { type, id }, properties }` or `{ type, id, properties }`)
+     *   failing allowedObjects or rowPolicies (and returns `{ denied: true }` if root single object fails).
+     * - Nulls out any redacted properties per `propertyRedactions` recursively.
+     * - Filters explore_graph edges whose endpoints or link types were dropped.
+     * - Adjusts pagination `total` / `count` when items are dropped.
+     */
+    const sanitizeNode = async (node, isRoot) => {
+      if (node === null || node === undefined || typeof node !== 'object') {
+        return { denied: false, dropped: false, value: node };
+      }
+
+      if (Array.isArray(node)) {
+        const out = [];
+        let droppedCount = 0;
+        for (const el of node) {
+          const res = await sanitizeNode(el, false);
+          if (res.denied || res.dropped) {
+            droppedCount += 1;
+            continue;
+          }
+          out.push(res.value);
+        }
+        return { denied: false, dropped: false, value: out, droppedCount };
+      }
+
+      // 1. Object record (`{ ref: { type, id }, properties }` or `{ type, id, properties }`)
+      const rec = extractObjectRecord(node);
+      if (rec) {
+        if (!isObjectAllowed(rec.type)) {
+          if (isRoot) {
+            return {
+              denied: true,
+              dropped: true,
+              message: `Policy role '${roleName}' is denied object type '${rec.type}'`,
+            };
+          }
+          return { denied: false, dropped: true, value: undefined };
+        }
+        const policyProps = await ensurePolicyPropsForItem({
+          ref: { type: rec.type, id: rec.id },
+          properties: rec.properties,
+        });
+        if (!rowAllowedForProfile(profile, rec.type, policyProps)) {
+          if (isRoot) {
+            return { denied: true, dropped: true, message: 'Object policy denied access' };
+          }
+          return { denied: false, dropped: true, value: undefined };
+        }
+        const redactedProps = redactPropertiesMap(rec.type, rec.properties);
+        const sanitizedProps = (await sanitizeNode(redactedProps, false)).value;
+        const next = {};
+        for (const [k, v] of Object.entries(node)) {
+          if (k === 'properties') {
+            next.properties = sanitizedProps;
+          } else {
+            const child = await sanitizeNode(v, false);
+            next[k] = child.dropped || child.denied ? null : child.value;
+          }
+        }
+        return { denied: false, dropped: false, value: next };
+      }
+
+      // 2. Non-record flat projection / scenario-diff object checks
+      if (!isRoot) {
+        if (
+          node.ref &&
+          typeof node.ref === 'object' &&
+          typeof node.ref.type === 'string' &&
+          typeof node.ref.id === 'string'
+        ) {
+          if (
+            (node.ref.type === 'ProjectSummary' && profile.rowPolicies?.ProjectSummary) ||
+            (node.ref.type === 'Project' && profile.rowPolicies?.Project) ||
+            !isObjectAllowed(node.ref.type)
+          ) {
+            const visible = await isRefVisibleByRowPolicy(node.ref, node);
+            if (!visible) return { denied: false, dropped: true, value: undefined };
+          }
+        }
+        if (
+          node.projectRef &&
+          typeof node.projectRef === 'object' &&
+          node.projectRef.type === 'Project' &&
+          typeof node.projectRef.id === 'string' &&
+          profile.rowPolicies?.Project &&
+          dbReader
+        ) {
+          const visible = await isRefVisibleByRowPolicy(node.projectRef, {});
+          if (!visible) return { denied: false, dropped: true, value: undefined };
+        }
+      }
+
+      // 3. Graph response `{ nodes, edges }`
+      if (Array.isArray(node.nodes) && Array.isArray(node.edges)) {
+        const nodesRes = await sanitizeNode(node.nodes, false);
+        const nodes = nodesRes.value;
+        const allowedKeys = new Set(
+          nodes
+            .map(n => {
+              const r = extractObjectRecord(n);
+              return r ? `${r.type}:${r.id}` : null;
+            })
+            .filter(Boolean),
+        );
+        const edges = node.edges.filter(
+          e =>
+            allowedKeys.has(`${e.from?.type}:${e.from?.id}`) &&
+            allowedKeys.has(`${e.to?.type}:${e.to?.id}`) &&
+            (isLinkAllowed(e.type) || isLinkAllowed(e.name)),
+        );
+        const next = { ...node, nodes, edges };
+        return { denied: false, dropped: false, value: next };
+      }
+
+      // 4. Generic plain object recursion (including scenario diff `before`/`after` redaction)
+      const diffRefType =
+        node.ref && typeof node.ref === 'object' && typeof node.ref.type === 'string'
+          ? node.ref.type
+          : null;
+      const next = {};
+      let itemsDroppedCount = 0;
+      for (const [k, v] of Object.entries(node)) {
+        if (diffRefType && (k === 'before' || k === 'after') && v && typeof v === 'object' && !Array.isArray(v)) {
+          const redacted = redactPropertiesMap(diffRefType, v);
+          const child = await sanitizeNode(redacted, false);
+          next[k] = child.dropped || child.denied ? null : child.value;
+          continue;
+        }
+        const child = await sanitizeNode(v, false);
+        if (k === 'items' && typeof child.droppedCount === 'number') {
+          itemsDroppedCount = child.droppedCount;
+        }
+        next[k] = child.dropped || child.denied ? null : child.value;
+      }
+      if (itemsDroppedCount > 0 && Array.isArray(next.items)) {
+        if (typeof next.total === 'number') {
+          next.total = Math.max(0, next.total - itemsDroppedCount);
+        }
+        if (typeof next.count === 'number') {
+          next.count = next.items.length;
+        }
+      }
+      return { denied: false, dropped: false, value: next };
+    };
+
+    const sanitizePayload = async payload => sanitizeNode(payload, true);
+
+    const filterMachineryProcesses = data => {
+      if (!data || typeof data !== 'object' || !Array.isArray(data.items)) return data;
+      return {
+        ...data,
+        items: data.items.filter(
+          item => isObjectAllowed(item?.type) && isObjectAllowed(item?.objectType),
+        ),
+      };
     };
 
     const filterOntologyDocument = doc => {
@@ -1102,7 +1387,6 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
             next.activeProjectSummariesCount = next.activeProjectSummaries.length;
           }
         } else if (typeof next.activeProjectSummariesCount === 'number' && dbReader) {
-          // Recompute visible active ProjectSummary count directly from DB so executive_only never leaks in count
           const refMs = Date.parse(fnInput?.referenceTime ?? next.generatedAt ?? new Date().toISOString());
           const allSummaries = await dbReader.listRawObjectsByType(principal.owner, 'ProjectSummary');
           next.activeProjectSummariesCount = allSummaries.filter(row => {
@@ -1112,83 +1396,56 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
             return rowAllowedForProfile(profile, 'ProjectSummary', p);
           }).length;
         }
-        // Also filter ownedProducts if Project dataScope restricts them
-        if (Array.isArray(next.ownedProductsAndAssets?.ownedProducts) && profile.rowPolicies?.Project && dbReader) {
-          const visibleProducts = [];
-          for (const prod of next.ownedProductsAndAssets.ownedProducts) {
-            const raw = await dbReader.readRawObject(principal.owner, { type: 'Project', id: prod.id });
-            if (!raw || rowAllowedForProfile(profile, 'Project', raw)) {
-              visibleProducts.push(prod);
-            }
-          }
-          next.ownedProductsAndAssets.ownedProducts = visibleProducts;
-        }
       }
-      return next;
-    };
-
-    const filterServiceResponse = async (operation, data) => {
-      if (operation === 'read_object') {
-        if (!data?.ref?.type || !isObjectAllowed(data.ref.type)) {
-          return { denied: true, message: `Policy role '${roleName}' is denied object type '${data?.ref?.type ?? '<unknown>'}'` };
-        }
-        const policyProps = await ensurePolicyPropsForItem(data);
-        if (!rowAllowedForProfile(profile, data.ref.type, policyProps)) {
-          return { denied: true, message: 'Object policy denied access' };
-        }
-        return { denied: false, data: redactObjectForProfile(profile, data) };
-      }
-      if (operation === 'follow_links') {
-        return { denied: false, data: await filterObjectItems(data) };
-      }
-      if (operation === 'evaluate_set') {
-        const items = await filterObjectItems(data?.items ?? []);
-        const dropped = (data?.items?.length ?? 0) - items.length;
-        const total = typeof data?.total === 'number' ? Math.max(0, data.total - dropped) : items.length;
-        return { denied: false, data: { ...data, items, total } };
-      }
-      if (operation === 'explore_graph') {
-        const nodes = await filterObjectItems(data?.nodes ?? []);
-        const allowedKeys = new Set(nodes.map(n => `${n.ref.type}:${n.ref.id}`));
-        const edges = (data?.edges ?? []).filter(
-          e =>
-            allowedKeys.has(`${e.from?.type}:${e.from?.id}`) &&
-            allowedKeys.has(`${e.to?.type}:${e.to?.id}`) &&
-            (isLinkAllowed(e.type) || isLinkAllowed(e.name)),
-        );
-        return { denied: false, data: { ...data, nodes, edges } };
-      }
-      return { denied: false, data };
+      const outcome = await sanitizePayload(next);
+      return outcome.denied ? null : outcome.value;
     };
 
     const reqPath = normalizePath(req.path);
 
-    // 1. Enforce denied and allowlisted HTTP endpoints
+    // 0. Reject SSE / text/event-stream requests for restricted profiles
+    const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+    const wantsSse = acceptHeader.includes('text/event-stream');
+    const wantsJson = acceptHeader.includes('application/json');
+    if (wantsSse && (reqPath !== '/mcp' || !wantsJson)) {
+      return denyHttp(`Policy role '${roleName}' is denied streaming (text/event-stream) responses`);
+    }
+
+    // 1. Default-deny HTTP endpoint allowlist + explicit denylist
     if (matchesEndpointList(deniedEndpoints, req.method, reqPath)) {
       return denyHttp(`Policy role '${roleName}' is denied endpoint '${req.method} ${reqPath}'`);
     }
-    if (
-      allowedEndpoints &&
-      !allowedEndpoints.includes('*') &&
-      !matchesEndpointList(allowedEndpoints, req.method, reqPath)
-    ) {
+    if (allowedEndpoints.length === 0 || !matchesEndpointList(allowedEndpoints, req.method, reqPath)) {
       return denyHttp(`Policy role '${roleName}' is not allowlisted for endpoint '${req.method} ${reqPath}'`);
+    }
+
+    // Prevent switching ontology away from pinned ontologyId on restricted profiles
+    if (typeof req.query?.ontology === 'string' && req.query.ontology !== ontologyId) {
+      return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query.ontology}'`);
     }
 
     // 2. GET /ontology -> filter returned Ontology document to role's minimal subset
     if (req.method === 'GET' && reqPath === '/ontology') {
-      wrapJsonResponse(res, async (_status, body) => ({ body: filterOntologyDocument(body) }));
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => ({ body: filterOntologyDocument(body) }),
+      });
       return next();
     }
 
-    // 3. POST /ontology/query -> enforce Object/Interface/Link allowlist, oracle block, row & property filter
+    // 3. POST /ontology/query -> enforce Object/Interface/Link allowlist, oracle block, generic sanitizer
     if (req.method === 'POST' && reqPath === '/ontology/query') {
       const err = await validateAndHardenQuery(req.body?.query);
       if (err) return denyHttp(err);
-      wrapJsonResponse(res, async (_status, body) => {
-        if (!body || !Array.isArray(body.items)) return { body };
-        const items = await filterObjectItems(body.items);
-        return { body: { ...body, items } };
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const outcome = await sanitizePayload(body);
+          if (outcome.denied) {
+            return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+          }
+          return { body: outcome.value };
+        },
       });
       return next();
     }
@@ -1210,41 +1467,42 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       if (scenarioSubmitErr) {
         return denyHttp(scenarioSubmitErr, { deniedAction: actionName });
       }
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const outcome = await sanitizePayload(body);
+          if (outcome.denied) {
+            return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+          }
+          return { body: outcome.value };
+        },
+      });
       return next();
     }
 
-    // 5. POST /ontology/functions -> enforce Function allowlist/denylist, executive_only guard, response filter
+    // 5. POST /ontology/functions -> enforce default-deny Function allowlist + generic sanitizer
     if (req.method === 'POST' && reqPath === '/ontology/functions') {
       const fnName = req.body?.function;
       if (!isFunctionAllowed(fnName)) {
         return denyHttp(`Policy role '${roleName}' is denied function '${fnName ?? '<unspecified>'}'`);
       }
-      if (fnName === 'GetExecutiveOverview' && !allowsExecutiveOnly) {
-        if (req.body?.input?.includeExecutiveOnly === true) {
-          return denyHttp(`Policy role '${roleName}' is denied executive_only disclosure on GetExecutiveOverview`);
-        }
-        const acceptsFlag = Boolean(
-          model?.functions?.get('GetExecutiveOverview')?.parameters?.properties?.includeExecutiveOnly,
-        );
-        if (acceptsFlag && req.body?.input && typeof req.body.input === 'object') {
-          req.body.input.includeExecutiveOnly = false;
-        }
-      }
-      // Force JSON response (disable SSE bypass) so policy filter inspects full payload atomically
-      if (String(req.headers.accept ?? '').includes('text/event-stream')) {
-        req.headers.accept = 'application/json';
-      }
-      wrapJsonResponse(res, async (_status, body) => ({
-        body: await filterFunctionOutput(fnName, req.body?.input, body),
-      }));
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const filtered = await filterFunctionOutput(fnName, req.body?.input, body);
+          if (filtered === null) {
+            return { status: 403, body: { error: 'Object policy denied access', policyRole: roleName } };
+          }
+          return { body: filtered };
+        },
+      });
       return next();
     }
 
-    // 6. POST /ontology/services/:operation -> enforce tool allowlist/denylist + operation-specific checks + response filter
+    // 6. POST /ontology/services/:operation -> default-deny service allowlist + operation checks + generic sanitizer
     if (req.method === 'POST' && reqPath.startsWith('/ontology/services/')) {
       const operation = reqPath.slice('/ontology/services/'.length);
-      const serviceTool = `ontology_${operation}`;
-      if (!isToolAllowed(serviceTool)) {
+      if (!isServiceAllowed(operation)) {
         return denyHttp(`Policy role '${roleName}' is denied service '${operation}'`);
       }
       if (operation === 'validate_action') {
@@ -1292,33 +1550,26 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         if (Array.isArray(req.body?.reviewers) && req.body.reviewers.includes(principal.owner)) {
           return denyHttp(`Policy role '${roleName}' cannot invite itself as scenario reviewer`);
         }
-      } else if (
-        operation === 'process_status' ||
-        operation === 'machinery_next_actions' ||
-        operation === 'machinery_analysis'
-      ) {
-        const targetType = req.body?.object?.type ?? req.body?.type;
-        if (targetType && !isObjectAllowed(targetType)) {
-          return denyHttp(`Policy role '${roleName}' is denied machinery access to '${targetType}'`);
-        }
       }
 
-      if (['read_object', 'follow_links', 'evaluate_set', 'explore_graph'].includes(operation)) {
-        wrapJsonResponse(res, async (_status, body) => {
-          const outcome = await filterServiceResponse(operation, body);
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          const pre = operation === 'machinery_processes' ? filterMachineryProcesses(body) : body;
+          const outcome = await sanitizePayload(pre);
           if (outcome.denied) {
             return {
               status: 403,
               body: { error: outcome.message, policyRole: roleName },
             };
           }
-          return { body: outcome.data };
-        });
-      }
+          return { body: outcome.value };
+        },
+      });
       return next();
     }
 
-    // 7. POST /mcp -> harden single & batch JSON-RPC calls + filter MCP responses
+    // 7. POST /mcp -> default-deny MCP tool allowlist + batch hardening + generic sanitizer (structuredContent & content[].text)
     if (req.method === 'POST' && reqPath === '/mcp') {
       const evaluateRpc = async rpc => {
         if (!rpc || typeof rpc !== 'object' || rpc.method !== 'tools/call') return null;
@@ -1326,6 +1577,15 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         const toolArgs = rpc.params?.arguments ?? {};
         if (!isToolAllowed(toolName)) {
           return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied MCP tool '${toolName ?? '<unspecified>'}'`);
+        }
+        if (
+          (typeof toolArgs._ontology === 'string' && toolArgs._ontology !== ontologyId) ||
+          (typeof toolArgs.ontology === 'string' && toolArgs.ontology !== ontologyId)
+        ) {
+          return buildMcpDenyPayload(
+            rpc.id,
+            `Policy role '${roleName}' is denied ontology '${toolArgs._ontology ?? toolArgs.ontology}'`,
+          );
         }
         if (toolName === 'apply_ontology_action' || toolName === 'ontology_validate_action') {
           if (toolArgs.interface) {
@@ -1348,20 +1608,6 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
           const fnName = toolArgs.function;
           if (!isFunctionAllowed(fnName)) {
             return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied function '${fnName ?? '<unspecified>'}'`);
-          }
-          if (fnName === 'GetExecutiveOverview' && !allowsExecutiveOnly) {
-            if (toolArgs.input?.includeExecutiveOnly === true) {
-              return buildMcpDenyPayload(
-                rpc.id,
-                `Policy role '${roleName}' is denied executive_only disclosure on GetExecutiveOverview`,
-              );
-            }
-            const acceptsFlag = Boolean(
-              model?.functions?.get('GetExecutiveOverview')?.parameters?.properties?.includeExecutiveOnly,
-            );
-            if (acceptsFlag && toolArgs.input && typeof toolArgs.input === 'object') {
-              toolArgs.input.includeExecutiveOnly = false;
-            }
           }
         } else if (toolName === 'query_ontology') {
           const err = await validateAndHardenQuery(toolArgs.query);
@@ -1451,6 +1697,19 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         }
       }
 
+      const sanitizeMcpToolPayload = async (toolName, toolArgs, payload) => {
+        if (toolName === 'describe_ontology') {
+          return { denied: false, value: filterDescribeResult(payload) };
+        }
+        if (toolName === 'evaluate_ontology') {
+          const filtered = await filterFunctionOutput(toolArgs.function, toolArgs.input, payload);
+          if (filtered === null) return { denied: true, message: 'Object policy denied access' };
+          return { denied: false, value: filtered };
+        }
+        const pre = toolName === 'ontology_machinery_processes' ? filterMachineryProcesses(payload) : payload;
+        return sanitizePayload(pre);
+      };
+
       const transformSingleMcpResponse = async rpcRes => {
         if (!rpcRes || typeof rpcRes !== 'object' || !rpcRes.result) return rpcRes;
         const rpcReq = rpcById.get(rpcRes.id) ?? (rpcRequests.length === 1 ? rpcRequests[0] : null);
@@ -1467,65 +1726,77 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         }
 
         if (rpcReq.method !== 'tools/call' || rpcRes.result.isError) return rpcRes;
-        const first = rpcRes.result.content?.[0];
-        if (first?.type !== 'text' || typeof first.text !== 'string') return rpcRes;
 
         const toolName = rpcReq.params?.name;
         const toolArgs = rpcReq.params?.arguments ?? {};
-        let payload;
-        try {
-          payload = JSON.parse(first.text);
-        } catch {
-          return rpcRes;
+        const nextResult = { ...rpcRes.result };
+
+        // Sanitize structuredContent if present
+        if (nextResult.structuredContent !== undefined) {
+          const scOutcome = await sanitizeMcpToolPayload(toolName, toolArgs, nextResult.structuredContent);
+          if (scOutcome.denied) {
+            return buildMcpDenyPayload(rpcRes.id, scOutcome.message);
+          }
+          nextResult.structuredContent = scOutcome.value;
         }
 
-        let transformed = payload;
-        if (toolName === 'describe_ontology') {
-          transformed = filterDescribeResult(payload);
-        } else if (toolName === 'query_ontology') {
-          if (payload && Array.isArray(payload.items)) {
-            transformed = { ...payload, items: await filterObjectItems(payload.items) };
+        // Sanitize EVERY JSON payload inside content[].text
+        if (Array.isArray(nextResult.content)) {
+          const nextContent = [];
+          for (const item of nextResult.content) {
+            if (item?.type === 'text' && typeof item.text === 'string') {
+              let parsed;
+              try {
+                parsed = JSON.parse(item.text);
+              } catch {
+                if (hasDataRestrictions) {
+                  return buildMcpDenyPayload(
+                    rpcRes.id,
+                    `Policy role '${roleName}' rejected non-JSON MCP tool output from '${toolName}'`,
+                  );
+                }
+                nextContent.push(item);
+                continue;
+              }
+              const outcome = await sanitizeMcpToolPayload(toolName, toolArgs, parsed);
+              if (outcome.denied) {
+                return buildMcpDenyPayload(rpcRes.id, outcome.message);
+              }
+              nextContent.push({ ...item, text: JSON.stringify(outcome.value) });
+            } else {
+              nextContent.push(item);
+            }
           }
-        } else if (toolName === 'ontology_read_object') {
-          const outcome = await filterServiceResponse('read_object', payload);
-          if (outcome.denied) {
-            return buildMcpDenyPayload(rpcRes.id, outcome.message);
-          }
-          transformed = outcome.data;
-        } else if (toolName === 'ontology_follow_links') {
-          const outcome = await filterServiceResponse('follow_links', payload);
-          transformed = outcome.data;
-        } else if (toolName === 'ontology_evaluate_set') {
-          const outcome = await filterServiceResponse('evaluate_set', payload);
-          transformed = outcome.data;
-        } else if (toolName === 'ontology_explore_graph') {
-          const outcome = await filterServiceResponse('explore_graph', payload);
-          transformed = outcome.data;
-        } else if (toolName === 'evaluate_ontology') {
-          transformed = await filterFunctionOutput(toolArgs.function, toolArgs.input, payload);
-        } else {
-          return rpcRes;
+          nextResult.content = nextContent;
         }
 
-        return {
-          ...rpcRes,
-          result: {
-            ...rpcRes.result,
-            content: [{ type: 'text', text: JSON.stringify(transformed) }, ...rpcRes.result.content.slice(1)],
-          },
-        };
+        return { ...rpcRes, result: nextResult };
       };
 
-      wrapJsonResponse(res, async (_status, body) => {
-        if (Array.isArray(body)) {
-          const filtered = await Promise.all(body.map(item => transformSingleMcpResponse(item)));
-          return { body: filtered };
-        }
-        return { body: await transformSingleMcpResponse(body) };
+      wrapPolicyResponse(res, {
+        roleName,
+        transformFn: async (_status, body) => {
+          if (Array.isArray(body)) {
+            const filtered = await Promise.all(body.map(item => transformSingleMcpResponse(item)));
+            return { body: filtered };
+          }
+          return { body: await transformSingleMcpResponse(body) };
+        },
       });
       return next();
     }
 
+    // 8. Any other allowed HTTP endpoint (e.g. /health, /identity, /ontology/scenarios*) -> generic sanitizer + non-JSON rejection
+    wrapPolicyResponse(res, {
+      roleName,
+      transformFn: async (_status, body) => {
+        const outcome = await sanitizePayload(body);
+        if (outcome.denied) {
+          return { status: 403, body: { error: outcome.message, policyRole: roleName } };
+        }
+        return { body: outcome.value };
+      },
+    });
     return next();
   };
 }

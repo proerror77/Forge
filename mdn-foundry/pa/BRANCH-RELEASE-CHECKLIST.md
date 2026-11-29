@@ -1,38 +1,40 @@
 # MDNCompany 0.3.0 分支整合与发布门禁核查清单
 
-> 适用版本：`MDNCompany 0.3.0`（运行于 MDN Foundry `v0.3.0`，基准主干 `main @ f81808b`）  
-> 适用范围：将 `MDNCompany 0.3.0` Palantir 全面整改的三条并行工作线无冲突合入集成验证分支 `swarm/mdn-030-integration`，完成端到端门禁验收，并为后续人工批准合入 `main` 提供发布清单。  
-> **安全红线：本清单全部步骤严禁自动执行 `git push`，严禁修改主工作区 `/Users/proerror/Documents/Forge`、`/Users/proerror/.codex/worktrees/mdn-foundry-company/Forge`、`/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry` 或 `/Users/proerror/Documents/operation-forge-ontology`。**
+> 适用版本：`MDNCompany 0.3.0`（运行于 MDN Foundry `v0.3.0`，基准分支 `codex/mdn-foundry-company-ontology @ a14e6fd`）  
+> 适用范围：将 `MDNCompany 0.3.0` 深化整改的四条并行工作线无冲突合入集成验证分支 `swarm/v2-integration`，完成全部 6 项端到端门禁验收，并为后续人工批准合入及常驻迁移提供发布清单。  
+> **安全红线：本清单全部步骤严禁自动执行 `git push`，严禁修改主工作区 `/Users/proerror/Documents/Forge`、`/Users/proerror/.codex/worktrees/mdn-foundry-company/Forge`、`/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry`、`/Users/proerror/Documents/operation-forge-ontology`，严禁在未经人工批准前对现网 `~/.mdn-company` 执行 `--apply`。**
 
 ---
 
-## 1. `MDNCompany 0.3.0` 三条并行 Swarm 工作线与文件所有权
+## 1. `MDNCompany 0.3.0` 并行 Swarm 工作线与文件所有权
 
-所有作者分支均从 `main`（`f81808b`）分叉，文件所有权严格互不重叠：
+所有作者分支均从 `codex/mdn-foundry-company-ontology`（`a14e6fd`）分叉，文件所有权严格互不重叠：
 
 | Swarm 分支 | 负责人 | 专属文件所有权 | 关键整改范围 |
 | --- | --- | --- | --- |
-| `swarm/ontology-core` | `@ontology-core` | `mdn-foundry/ontology.mjs`、`implementation.mjs`、`package-installation.mjs`、`verify-installation.mjs`、`CONTEXT.md`、`README.md` | 5 个 Interface、11 个 SharedProperties、4 个 Backing `dataSources`、49 条 Links（消除 `Dependency` 字符串多态与伪外键）、4 个 Machinery ProcessLog、完整生命周期与同步安全 Action、HITL Scenario Review & `MergeScenarioProposal` 声明 |
-| `swarm/security-pa` | `@security-pa` | `mdn-foundry/pa/mcp-permissions-matrix.json`、`PA-ACCESS-GUIDE.md`、`verify-pa-mcp.mjs`、`BRANCH-RELEASE-CHECKLIST.md`、`scoped-osdk.mjs`、`mdn-foundry/deploy/resident-host.mjs`、`setup-local-resident.mjs`、`LOCAL-RESIDENT-GUIDE.md`、`mdn-company-ctl.sh` | P0 Fail-Closed 未知 `clientId` 403、原生 `object_policies` / `property_security` + 网关层双轨行/字段脱敏、最小权限角色子集、强类型 `scoped-osdk.mjs`、HITL Scenario Review 审批合入端到端闭环 |
-| `swarm/sync-ledger` | `@sync-ledger` | `mdn-foundry/docs/CRM-INTEGRATION-ADR.md`、`CRM-MAPPING-SPEC.md`、`INITIAL-LEDGER-AUDIT.md`、`EXECUTIVE-VIEW-READBACK.md`、`data/initial-ledger-seed.json`、`replay-initial-ledger.mjs`、`sync/sync-crm-state.mjs`、`sync/verify-crm-sync.mjs`、`sync/README.md` | 统一 Canonical ID 规范、增量更新现有 Org/Person/Opportunity 且保护已确认 `legalName`/`confirmationState='confirmed'`、消除 `notes` 杂糅与 `amountUsd` 误命名、种子脱敏清洗与 `0.3.0` 全量回放验收 |
+| `swarm/v2-ontology` | `@ontology-v2` | `mdn-foundry/ontology.mjs`、`implementation.mjs`、`package-installation.mjs`、`verify-installation.mjs`、`CONTEXT.md`、`README.md` | 真实 Datasource 摄入（仅保留 `CrmOrganizationSource`/`CrmPersonSource`，删除双写同步动作，新增 `LinkCrmRelationships` 与前缀守卫）、删除全部冗余文本所有权字段改为 canonical Links + 结构化 `Evidence`、`Accountable` 接口与单一目标 `Dependency`、共享 Machinery 跃迁表收紧、拆分 `GetExecutiveOverview` 与 `GetExecutiveOverviewIncludingRestricted` |
+| `swarm/v2-security` | `@security-v2` | `mdn-foundry/pa/mcp-permissions-matrix.json`、`PA-ACCESS-GUIDE.md`、`verify-pa-mcp.mjs`、`BRANCH-RELEASE-CHECKLIST.md`、`scoped-osdk.mjs`、`mdn-foundry/deploy/resident-host.mjs`、`setup-local-resident.mjs`、`LOCAL-RESIDENT-GUIDE.md`、`mdn-company-ctl.sh` | 非 operator 全维度默认拒绝白名单、单一通用递归响应脱敏器 + 非 JSON/SSE 403 拦截、封堵 `machinery_analysis` / `save_machinery_cases` / `process_status` / `machinery_next_actions`、`GetExecutiveOverviewIncludingRestricted` 角色门禁、新增 `crm_sync` 最小权限角色与 `ingest_source`/`user_wins` 初始化、动态全量 MCP/Service 覆盖率扫描 |
+| `swarm/v2-sync` | `@sync-v2` | `mdn-foundry/docs/CRM-INTEGRATION-ADR.md`、`CRM-MAPPING-SPEC.md`、`INITIAL-LEDGER-AUDIT.md`、`EXECUTIVE-VIEW-READBACK.md`、`data/initial-ledger-seed.json`、`replay-initial-ledger.mjs`、`sync/sync-crm-state.mjs`、`sync/verify-crm-sync.mjs`、`sync/README.md` | `submit_index` + `index_status` + `LinkCrmRelationships` 真实数据源同步、`user_wins` 重摄入保护验证、非法商机跃迁 `illegal_transition` 拦截、canonical Link 种子与全量回放 |
+| `swarm/v2-migration` | `@migration` | `mdn-foundry/deploy/migrate-resident-0.2-to-0.3.mjs`、`verify-migration.mjs`、`MIGRATION-0.2-TO-0.3.md` | `0.2.0 -> 0.3.0` 备份 + 新 Schema 回放 + 切换迁移工具（默认 `--dry-run`、严格可派生校验门禁、保留旧 schema 一键回滚） |
 
 ---
 
 ## 2. 集成合入步骤（在独立干净集成 Worktree 执行）
 
 ```sh
-# 1. 核查三条分支的文件边界（确保互不重叠且仅触及 mdn-foundry/）
-for b in swarm/ontology-core swarm/security-pa swarm/sync-ledger; do
+# 1. 核查四条分支的文件边界（确保互不重叠且仅触及 mdn-foundry/）
+for b in swarm/v2-ontology swarm/v2-security swarm/v2-sync swarm/v2-migration; do
   echo "=== $b ==="
-  git log --oneline main.."$b"
-  git diff --name-only main.."$b"
+  git log --oneline codex/mdn-foundry-company-ontology.."$b"
+  git diff --name-only codex/mdn-foundry-company-ontology.."$b"
 done
 
 # 2. 在独立集成 worktree 上依次合入
-git checkout -b swarm/mdn-030-integration main
-git merge --no-edit swarm/ontology-core
-git merge --no-edit swarm/security-pa
-git merge --no-edit swarm/sync-ledger
+git checkout -b swarm/v2-integration codex/mdn-foundry-company-ontology
+git merge --no-edit swarm/v2-ontology
+git merge --no-edit swarm/v2-security
+git merge --no-edit swarm/v2-sync
+git merge --no-edit swarm/v2-migration
 git status -sb
 ```
 
@@ -42,34 +44,53 @@ git status -sb
 
 所有门禁必须针对真实 `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine` + 临时回环 Docker PostgreSQL 17（`POSTGRES_PASSWORD=synthetic-only`，结束后销毁容器与临时目录）逐条实测通过并留存输出证据：
 
-- [ ] **Gate 1 — Git 卫生与主工作区保护**：
+- [ ] **Gate 1 — Git 卫生、静态审计与主工作区保护**：
   - `git -C /Users/proerror/Documents/Forge status --porcelain` 与开工前完全一致，主工作区未发生任何写入或切分支；
-  - `git diff --name-only main..swarm/mdn-030-integration` 仅包含 `mdn-foundry/**` 变更，零明文密钥、零真实手机/微信/飞书原始 ID 或 PII 泄露；
+  - `git diff --name-only codex/mdn-foundry-company-ontology..swarm/v2-integration` 仅包含 `mdn-foundry/**` 变更，零明文密钥、零真实 PII 泄露；
+  - 代码文件（`mdn-foundry/*.mjs`, `pa/*.mjs`, `pa/*.json`, `deploy/*.mjs`, `sync/*.mjs`）静态扫描确认零历史废弃符号残留；
   - 未执行任何未经授权的 `git push`。
 
 - [ ] **Gate 2 — Foundry `v0.3.0` 安装打包与静态定义校验**：
   - `MANIFEST="$(node mdn-foundry/package-installation.mjs "$FOUNDRY_ENGINE_DIR" "$TMP_PKG")"` 成功产出 `ontology.json`、`implementation.mjs`、`installation.json`；
-  - `EIGOS_SOLUTION_MANIFEST="$MANIFEST" node "$FOUNDRY_ENGINE_DIR/apps/engine.js" check` 退出码 `0`，报告 `MDNCompany 0.3.0`（20 objectTypes、5 interfaceTypes、49 linkTypes、38 actionTypes、61 functionTypes）与预期 `definitionDigest`。
+  - `EIGOS_SOLUTION_MANIFEST="$MANIFEST" node "$FOUNDRY_ENGINE_DIR/apps/engine.js" check` 退出码 `0`。
 
-- [ ] **Gate 3 — `MDNCompany 0.3.0` 核心本体与 4 个 Machinery 闭环验收**：
+- [ ] **Gate 3 — `MDNCompany 0.3.0` 核心本体、数据源摄入与 Machinery 闭环验收**：
   - `node mdn-foundry/verify-installation.mjs "$FOUNDRY_ENGINE_DIR"` 全部用例通过：
-    - 5 个 Interface + 11 个 SharedProperties + 4 个 Backing `dataSources`；
-    - 1:N `AcceptanceCriterion`、M:N `PersonOrganization`、`Blockable` 4 类型链接、`CommitmentCurrentDelivery` / `DecisionSupersedes` / `SummarySupersedes` / `ProjectSummaryEvidence`；
-    - `recordedAt` 不可变 + `updatedAt` 更新、`ResolveDecision` 保留原始结论、`AdvanceCommercialMilestone` Guard 校验合法跃迁与收款凭证、`PublishProjectSummary` 4 元组幂等与 409 冲突；
-    - 4 个 Machinery ProcessLogs（`CommitmentStateLog`、`DecisionStatusLog`、`OpportunityStageLog`、`CommercialMilestoneStatusLog`）与 Object Set `traverse`/`aggregate_set`。
+    - `submit_index` + 进程内 Indexer 消费 + `user_wins` 重摄入保留 `legalName`/`confirmationState='confirmed'`；
+    - `CanRegisterOrganization` / `CanRegisterPerson` 拒绝 CRM 保留前缀，`LinkCrmRelationships` 幂等对账；
+    - 单一目标 `Dependency`、严格 `Opportunity`（拒绝回退 ≥2 步与终态变更）与 `CommercialMilestone`（拒绝 `disputed -> paid`）跃迁校验；
+    - `Accountable` 接口查询覆盖 7 类责任对象，零已删除冗余文本字段；
+    - `GetExecutiveOverview`（标准视图）与 `GetExecutiveOverviewIncludingRestricted`（受限视图）拆分行为正确。
 
-- [ ] **Gate 4 — P0/P1/P2 动态安全、Scoped OSDK 与 HITL Scenario Review 验收**：
+- [ ] **Gate 4 — 默认拒绝安全门禁、覆盖率回归、Scoped OSDK 与 HITL Scenario Review 验收**：
   - `node mdn-foundry/pa/verify-pa-mcp.mjs "$FOUNDRY_ENGINE_DIR" "$PWD/mdn-foundry"` 全部用例通过：
-    - **P0 Fail-Closed**：未注册 `clientId` 在 HTTP `/ontology/*` 与 MCP `/mcp` 全部返回 `403`；批量 JSON-RPC 偷渡与受限角色 Code Mode 旁路均 `403`；
-    - **P0 行级与字段级安全（双轨验证）**：
-      - 原生 Foundry PostgreSQL `object_policies` / `property_security` / `security_memberships` / `resource_grants` 在无外层中间件时独立生效；
-      - 共享 Owner 网关策略层在 HTTP 与 MCP 全路径隐藏 `executive_only` `ProjectSummary`（含 `GetExecutiveOverview` 默认过滤与拒绝 `includeExecutiveOnly=true`）、按角色隔离 `client_confidential` `Project`、将 `CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}` 与 `Person.channelRef` 脱敏为 `null`，并阻断侧信道过滤/聚合枚举（`403`）；
-    - **P2 最小子集与 Scoped OSDK**：`pa_sales_readonly` / `pa_delivery_readonly` 越权查询与函数调用均 `403`；`scoped-osdk.mjs` 摘要锁定、客户端 `ScopeBoundaryError`、原生 Object Set `traverse` 及 `generateScopedTypeBindings` 全部通过；
-    - **P2 HITL Scenario Review 闭环**：`pa_curator` 无法直写现网受限字段或直调 `MergeScenarioProposal`/自批（`403`），在 Scenario 内起草变更并通过 `SubmitScenarioReviewForMerge` 提交给独立主体 `sonic-operator-reviewer` 审阅 Diff 后执行 `ApproveAndMergeScenarioReview` 原子合入，且 `edit_history` 准确归因 `executor.id = "sonic-operator-reviewer"`。
+    - **单 Owner 生产强制边界（默认拒绝 Gateway + OAuth Scopes）**：
+      - 未注册 `clientId` 在 HTTP `/ontology/*` 与 MCP `/mcp` 全部 Fail-Closed `403`；
+      - 对所有受限角色（`pa_sales_readonly`、`pa_delivery_readonly`、`pa_executive_readonly`、`pa_readonly`、`pa_curator`、`crm_sync`）执行全量 MCP 工具白名单外调用扫描（全部 `403`）及动态解析 `packages/runtime/services.js` 全量服务白名单外调用扫描（全部 `403`）；
+      - 显式回归：`pa_executive_readonly` 调用 `machinery_analysis`（HTTP & MCP，目标 `CommercialMilestoneStatusLog`）返回 `403`；受限角色携带 `Accept: text/event-stream` 返回 `403`；`GetExecutiveOverviewIncludingRestricted` 对所有 PA 与 `crm_sync` 返回 `403`、对 `operator` 与 `operator_reviewer` 返回 `200`；
+      - `crm_sync` 最小权限验证（允许 `submit_index` / `index_status` / `LinkCrmRelationships` / `RecordOpportunity`；拒绝 `RecordAcceptance` / `UpdateOrganizationProfile` / `MergeOrganizations` / `GetExecutiveOverviewIncludingRestricted`）；
+      - 通用递归响应脱敏器在 HTTP JSON 与 MCP `structuredContent`/`content[].text` 全路径过滤 `executive_only` 摘要、隔离 `client_confidential` 项目并脱敏 `CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef}` 与 `Person.channelRef`，阻断侧信道过滤与 `aggregate_set` 绕过；
+    - **独立 Owner 原生 PG 策略验证**：无外层中间件时，原生 Foundry PostgreSQL `object_policies` / `property_security` / `security_memberships` / `resource_grants` 对独立 `owner` 生效（且文档诚实声明该层无法区分共享同一 `owner` 的 PA）；
+    - **Scoped OSDK 与 HITL Scenario Review 闭环**：摘要锁定、Search Around、裁剪 TS Bindings 与 `pa_curator -> sonic-operator-reviewer` 审批合入全绿。
 
-- [ ] **Gate 5 — 台账全量回放与 CRM 增量同步回归**：
+- [ ] **Gate 5 — 台账全量回放与 CRM 数据源增量同步回归**：
   - `node mdn-foundry/replay-initial-ledger.mjs "$FOUNDRY_ENGINE_DIR"` 全绿并核对 `EXECUTIVE-VIEW-READBACK.md`；
-  - `node mdn-foundry/sync/verify-crm-sync.mjs` 全绿：增量更新既有 `Organization`/`Person`/同阶段 `Opportunity` 成功、已确认 `legalName` 与 `confirmationState='confirmed'` 永不被覆盖、`notes` 零结构化拼接、零 PII 泄露、Canonical ID 在文档/种子/同步器 100% 一致。
+  - `node mdn-foundry/sync/verify-crm-sync.mjs` 全绿（`submit_index` + `user_wins` 保留人工确认字段 + `LinkCrmRelationships` + `illegal_transition` 报告项 + 零 PII 泄露）。
 
-- [ ] **Gate 6 — 人工批准发布与本机常驻升级（非自动）**：
-  - 仅在操作者明确批准后执行本地合入主干、按需运行 `node mdn-foundry/deploy/setup-local-resident.mjs` 升级 `~/.mdn-company/` 并执行 `git push`。
+- [ ] **Gate 6 — `0.2.0 -> 0.3.0` 迁移验证与只读 Dry-Run**：
+  - `node mdn-foundry/deploy/verify-migration.mjs "$FOUNDRY_ENGINE_DIR"` 全绿；
+  - 对现网 `~/.mdn-company` 执行只读 `--dry-run` 核验报告（零写入）。
+
+---
+
+## 4. 已知限制（Known Limitations）
+
+- **Engine Feature Request（单 Owner 主体耦合）**：
+  > Decouple security subject (`principal.subject` / `clientId`) from data owner (`objects.owner`) in Foundry engine so native `resource_grants`, `object_policies`, and `property_security` enforce per-PA natively without Gateway middleware.
+- 在该引擎特性落地前，单 Owner 共享账本部署的生产强制边界明确为 **Default-Deny Gateway Policy + OAuth Scope Gates**；原生 PG `object_policies` / `property_security` 仅对独立 `owner`（如 `sonic-reviewer`）生效。
+
+---
+
+## 5. 人工批准发布与本机常驻升级（非自动）
+
+- 仅在操作者明确批准后执行本地合入主干、按 `MIGRATION-0.2-TO-0.3.md` 执行现网迁移或运行 `setup-local-resident.mjs`，以及执行 `git push`。
