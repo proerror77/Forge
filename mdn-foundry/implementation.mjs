@@ -73,8 +73,18 @@ const nowIso = context =>
     : new Date().toISOString();
 
 function withScenarioEvaluation(fn) {
-  const wrapped = (input, context) =>
-    scenarioEvalClock.run(Boolean(context?.scenarioEvaluation), () => fn(input, context));
+  const wrapped = (input, context) => {
+    const inEval = Boolean(context?.scenarioEvaluation);
+    const nextContext =
+      inEval && typeof context?.edit === 'function'
+        ? {
+            ...context,
+            edit: (result, write) =>
+              context.edit(result, graph => scenarioEvalClock.run(true, () => write(graph))),
+          }
+        : context;
+    return scenarioEvalClock.run(inEval, () => fn(input, nextContext));
+  };
   wrapped.scenarioEvaluation = true;
   return wrapped;
 }
