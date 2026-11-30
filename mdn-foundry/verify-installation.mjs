@@ -56,6 +56,7 @@ const ENGINE_BUILT_IN_TYPES = new Set([
   'CommercialMilestoneStatusLog',
   'CommunicationIntakeTriageStateLog',
   'ScheduleEventStatusLog',
+  'ExternalDispatchStatusLog',
 ]);
 const ENGINE_BUILT_IN_INTERFACES = new Set(['Scenario', 'ProcessLog']);
 
@@ -139,7 +140,7 @@ try {
   assert(model.interfaces.get('Blockable').actions.recordBlocker);
   assert.deepEqual(
     model.concreteTypes('Accountable').sort(),
-    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'Opportunity', 'Project', 'ScheduleEvent', 'WorkItem'],
+    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'ExternalDispatch', 'Opportunity', 'Project', 'ScheduleEvent', 'WorkItem'],
   );
   const depParams = Object.keys(model.actions.get('RecordDependency').parameters.properties);
   for (const forbidden of ['blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone', 'blockerOwner']) {
@@ -162,6 +163,8 @@ try {
   assert(model.objects.has('CommunicationIntakeTriageStateLog'));
   assert(model.objects.has('ScheduleEvent'));
   assert(model.objects.has('ScheduleEventStatusLog'));
+  assert(model.objects.has('ExternalDispatch'));
+  assert(model.objects.has('ExternalDispatchStatusLog'));
   assert(model.actions.has('IngestCommunicationIntake'));
   assert(model.actions.has('TriageCommunicationIntake'));
   assert(model.functions.has('ListPendingCommunicationIntakes'));
@@ -169,6 +172,13 @@ try {
   assert(model.actions.has('MarkScheduleEventSynced'));
   assert(model.actions.has('UpdateScheduleEventStatus'));
   assert(model.functions.has('ListUpcomingCompanySchedules'));
+  assert(model.actions.has('RequestSelfExternalAction'));
+  assert(model.actions.has('StageExternalDispatch'));
+  assert(model.actions.has('ApproveExternalDispatch'));
+  assert(model.actions.has('RejectExternalDispatch'));
+  assert(model.actions.has('ExecuteApprovedExternalDispatch'));
+  assert(model.actions.has('RecordExternalDispatchReceipt'));
+  assert(model.functions.has('ListExternalDispatches'));
   assert(model.actions.has('MergeScenarioProposal'));
   assert(model.actions.has('SubmitScenarioReviewForMerge'));
   assert(model.actions.has('ApproveAndMergeScenarioReview'));
@@ -191,7 +201,7 @@ try {
       .filter(o => o.machinery)
       .map(o => [o.apiName, o.machinery]),
   );
-  assert.equal(machByApi.size, 6);
+  assert.equal(machByApi.size, 7);
   for (const [procName, proc] of machByApi) {
     const nonTerminalWithDwell = proc.states.filter(s => !s.terminal && typeof s.dwellSeconds === 'number' && s.dwellSeconds > 0);
     assert(nonTerminalWithDwell.length > 0, `${procName} missing dwellSeconds on non-terminal states`);

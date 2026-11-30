@@ -5,7 +5,7 @@
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "2d366d3755ae67db0d95ec0b22ac85905149ef6a23e32d53beb8c6d2a8350322",
+    "definitionDigest": "c518f454a28bfb93aa57521f6361ccfd3201294773d19b6a07c8abcbae5048c2",
     "foundryEngineVersion": "0.10.0",
     "foundrySourceCommit": "0e6aca9"
   },
@@ -897,7 +897,13 @@
         "MarkProjectSummaryStale",
         "RevokeProjectSummary",
         "IngestCommunicationIntake",
-        "TriageCommunicationIntake"
+        "TriageCommunicationIntake",
+        "RequestSelfExternalAction",
+        "StageExternalDispatch",
+        "ApproveExternalDispatch",
+        "RejectExternalDispatch",
+        "ExecuteApprovedExternalDispatch",
+        "RecordExternalDispatchReceipt"
       ],
       "actionPolicyMode": "default_deny_outside_allowlist",
       "rowPolicies": {
@@ -1027,7 +1033,9 @@
           "CommunicationIntake",
           "CommunicationIntakeTriageStateLog",
           "ScheduleEvent",
-          "ScheduleEventStatusLog"
+          "ScheduleEventStatusLog",
+          "ExternalDispatch",
+          "ExternalDispatchStatusLog"
         ]
       },
       "allowedInterfaces": {
@@ -1050,6 +1058,9 @@
           "ScheduleEventOwner", "ScheduleEventOrganization", "ScheduleEventOpportunity",
           "ScheduleEventProject", "ScheduleEventCommitment", "ScheduleEventIntake",
           "ScheduleEventStatusLogProcess", "scheduleEvents", "statusLogs",
+          "ExternalDispatchOwner", "ExternalDispatchOrganization", "ExternalDispatchOpportunity",
+          "ExternalDispatchProject", "ExternalDispatchScheduleEvent",
+          "ExternalDispatchStatusLogProcess", "externalDispatches", "scheduleEvent",
           "accountablePerson"
         ]
       },
@@ -1057,6 +1068,7 @@
         "v0_3_0": [
           "ListActiveOpportunities",
           "ListUpcomingCompanySchedules",
+          "ListExternalDispatches",
           "CanAdvanceOpportunityStage",
           "CanUpdateOpportunityDetails",
           "CanLinkCrmRelationships"
@@ -1072,6 +1084,8 @@
           "IngestCommunicationIntake",
           "RecordCompanyScheduleEvent",
           "MarkScheduleEventSynced",
+          "RequestSelfExternalAction",
+          "StageExternalDispatch",
           "LinkCrmRelationships",
           "RecordOpportunity",
           "AdvanceOpportunityStage",
@@ -1081,6 +1095,10 @@
       "deniedActions": [
         "TriageCommunicationIntake",
         "UpdateScheduleEventStatus",
+        "ApproveExternalDispatch",
+        "RejectExternalDispatch",
+        "ExecuteApprovedExternalDispatch",
+        "RecordExternalDispatchReceipt",
         "RecordAcceptance",
         "ResolveDecision",
         "RegisterProject",
@@ -1199,6 +1217,7 @@
           "ListPendingCommunicationIntakes",
           "GetCommunicationIntakeContext",
           "ListUpcomingCompanySchedules",
+          "ListExternalDispatches",
           "GetExecutiveOverview",
           "GetExecutiveOverviewIncludingRestricted"
         ]
@@ -1206,7 +1225,9 @@
       "allowedActions": [
         "ApproveScenarioReview",
         "ApproveAndMergeScenarioReview",
-        "RejectScenarioReview"
+        "RejectScenarioReview",
+        "ApproveExternalDispatch",
+        "RejectExternalDispatch"
       ],
       "deniedActions": [
         "RecordAcceptance",
@@ -1219,6 +1240,10 @@
         "RecordCompanyScheduleEvent",
         "MarkScheduleEventSynced",
         "UpdateScheduleEventStatus",
+        "RequestSelfExternalAction",
+        "StageExternalDispatch",
+        "ExecuteApprovedExternalDispatch",
+        "RecordExternalDispatchReceipt",
         "SubmitScenarioReview",
         "SubmitScenarioReviewForMerge"
       ],
@@ -1381,13 +1406,17 @@
         "RevokeProjectSummary",
         "MergeScenarioProposal",
         "TriageCommunicationIntake",
-        "UpdateScheduleEventStatus"
+        "UpdateScheduleEventStatus",
+        "ApproveExternalDispatch",
+        "RejectExternalDispatch",
+        "ExecuteApprovedExternalDispatch",
+        "RecordExternalDispatchReceipt"
       ],
       "auditReadbackEndpoints": [
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/edit_history",
         "POST /ontology/services/execution_trace",
-        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog / CommunicationIntakeTriageStateLog / ScheduleEventStatusLog)"
+        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog / CommunicationIntakeTriageStateLog / ScheduleEventStatusLog / ExternalDispatchStatusLog)"
       ],
       "auditReadbackMcpTools": [
         "ontology_list_action_log",
