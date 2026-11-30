@@ -22,6 +22,7 @@ import {
   shortText,
   sourceRefInputSchema,
   sourceSystemSchema,
+  statusGuard,
   stringArray,
   text,
   timeWindowInputSchema,
@@ -182,6 +183,12 @@ export const mattersObjectTypes = [
         valueType: { name: 'IsoTimestamp', version: '1.0.0' },
       }),
       status: prop('证据有效性状态（active 有效 / retracted 已撤回 / superseded 已更新）', evidenceStatusSchema, true),
+      retractionReason: prop('证据撤回或失效原因（保留 excerpt 原文不可变）', text, false, {
+        classification: CLS_PERSONAL_PRIVATE,
+      }),
+      retractedAt: prop('证据撤回或失效时间', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       accessScope: sharedProp('accessScope', true),
       recordedAt: sharedProp('recordedAt', true),
       updatedAt: sharedProp('updatedAt', true),
@@ -207,6 +214,10 @@ export const mattersObjectTypes = [
       decidedAt: prop('拍板决定时间', timestamp, true, {
         valueType: { name: 'IsoTimestamp', version: '1.0.0' },
       }),
+      revokedAt: prop('决定撤销时间（status=revoked 时记录）', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
+      revocationReason: prop('撤销该决定的原因说明', text, false),
       accessScope: sharedProp('accessScope', true),
       recordedAt: sharedProp('recordedAt', true),
       updatedAt: sharedProp('updatedAt', true),
@@ -300,6 +311,24 @@ export const mattersLinkTypes = [
     from: { type: 'Decision', name: 'supersedes', cardinality: 'one' },
     to: { type: 'Decision', name: 'supersededBy', cardinality: 'many' },
   },
+  {
+    apiName: 'DecisionSpawnsCommitment',
+    description: '由某项已采纳决定直接催生的双向承诺',
+    from: { type: 'Decision', name: 'spawnedCommitments', cardinality: 'many' },
+    to: { type: 'Commitment', name: 'originDecision', cardinality: 'one' },
+  },
+  {
+    apiName: 'DecisionSpawnsTask',
+    description: '由某项已采纳决定直接催生的可执行任务',
+    from: { type: 'Decision', name: 'spawnedTasks', cardinality: 'many' },
+    to: { type: 'Task', name: 'originDecision', cardinality: 'one' },
+  },
+  {
+    apiName: 'DecisionSpawnsEvent',
+    description: '由某项已采纳决定直接催生的活动或时间安排',
+    from: { type: 'Decision', name: 'spawnedEvents', cardinality: 'many' },
+    to: { type: 'Event', name: 'originDecision', cardinality: 'one' },
+  },
 ];
 
 export const mattersDataSources = [
@@ -379,7 +408,7 @@ export const mattersFunctionTypes = [
   },
   {
     apiName: 'InspectEvidenceImpact',
-    description: '查询指定 Evidence 支撑了哪些关系、偏好、决定、承诺与活动安排（用于证据核查与撤回影响评估）',
+    description: '查询指定 Evidence 支撑了哪些关系、偏好、决定、承诺、活动安排与订阅记录（用于证据核查与撤回影响评估）',
     parameters: record({ evidenceId: id }),
     returns: record({
       evidence: { type: 'object' },
@@ -388,15 +417,17 @@ export const mattersFunctionTypes = [
       supportedDecisions: { type: 'array', items: { type: 'object' } },
       supportedCommitments: { type: 'array', items: { type: 'object' } },
       supportedEvents: { type: 'array', items: { type: 'object' } },
+      supportedSubscriptions: { type: 'array', items: { type: 'object' } },
     }),
     dependencies: {
-      objectTypes: ['Evidence', 'Relationship', 'Preference', 'Decision', 'Commitment', 'Event'],
+      objectTypes: ['Evidence', 'Relationship', 'Preference', 'Decision', 'Commitment', 'Event', 'Subscription'],
       linkTypes: [
         'RelationshipSupportedByEvidence',
         'PreferenceSupportedByEvidence',
         'DecisionSupportedByEvidence',
         'CommitmentSupportedByEvidence',
         'EventSupportedByEvidence',
+        'SubscriptionSupportedByEvidence',
       ],
     },
   },
@@ -502,8 +533,26 @@ export const mattersActionTypes = [
     function: 'RecordDecisionImpl',
   },
   {
+    apiName: 'RevokeDecision',
+    description: '撤销一项已采纳决定（adopted -> revoked），记录撤销原因与可选佐证 Evidence',
+    parameters: record(
+      {
+        decision: ref('Decision'),
+        expectedRevision: revision,
+        reason: text,
+        evidenceRefs: { type: 'array', items: ref('Evidence'), maxItems: 20 },
+      },
+      ['evidenceRefs'],
+    ),
+    objectParameters: { decision: 'Decision' },
+    submissionCriteria: [
+      statusGuard('decision', ['adopted'], '仅 adopted 状态的决定可被撤销'),
+    ],
+    function: 'RevokeDecisionImpl',
+  },
+  {
     apiName: 'RetractEvidence',
-    description: '撤回或标记某条 Evidence 已失效，保留审计轨迹以供下游依赖判断复核',
+    description: '撤回或标记某条 Evidence 已失效（保留 excerpt 原文与 excerptHash 不可变，写入 retractionReason 与 retractedAt，供 Automate 触发下游依赖告警）',
     parameters: record({
       evidence: ref('Evidence'),
       expectedRevision: revision,
@@ -511,7 +560,22 @@ export const mattersActionTypes = [
       reason: text,
     }),
     objectParameters: { evidence: 'Evidence' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('evidence', ['active'], '仅 active 状态的证据可被撤回或标为失效'),
+    ],
     function: 'RetractEvidenceImpl',
+  },
+  {
+    apiName: 'ReportRetractedEvidenceImpact',
+    description: '由 Automate 调用：扫描已撤回 Evidence 仍关联的活跃关系/偏好/决定/承诺/活动，并幂等派发本人自提醒告警',
+    renderHints: { visibility: 'hidden' },
+    parameters: record({
+      evidence: ref('Evidence'),
+    }),
+    objectParameters: { evidence: 'Evidence' },
+    submissionCriteria: [
+      statusGuard('evidence', ['retracted'], '仅 retracted 状态的证据可触发影响告警'),
+    ],
+    function: 'ReportRetractedEvidenceImpactImpl',
   },
 ];

@@ -116,7 +116,7 @@ async function main() {
   // 4. Palantir OMCP tool surface verification
   const listed = await rpc(codexToken, 'tools/list', {});
   const byName = new Map(listed.tools.map(t => [t.name, t]));
-  assert.equal(listed.tools.length, 60, `Expected 60 compiled OMCP tools, got ${listed.tools.length}`);
+  assert.equal(listed.tools.length, 77, `Expected 77 compiled OMCP tools, got ${listed.tools.length}`);
 
   // 4a. Negative check: NO generic RPC backdoors, NO arbitrary JS execution, NO PMCP/admin tools
   for (const forbidden of [
@@ -128,6 +128,8 @@ async function main() {
     'personal_execute_ontology',
     'personal_execute_action',
     'personal_apply_action',
+    'personal_ApproveExternalSync',
+    'personal_ExecuteApprovedExternalSync',
     'ontology_migrate_data',
   ]) {
     assert.equal(byName.has(forbidden), false, `Forbidden non-OMCP tool must NOT be exposed: ${forbidden}`);
@@ -141,6 +143,11 @@ async function main() {
   assert.ok(schedTool.inputSchema.properties.timeStatus, 'personal_ScheduleEvent must have top-level timeStatus schema');
   assert.equal(schedTool.annotations?.readOnlyHint, false);
 
+  assert.ok(byName.get('personal_ListSubscriptions'), 'personal_ListSubscriptions must exist');
+  assert.ok(byName.get('personal_ListMediaWatchItems'), 'personal_ListMediaWatchItems must exist');
+  assert.ok(byName.get('personal_StageExternalSync'), 'personal_StageExternalSync must exist');
+  assert.ok(byName.get('personal_MergePerson'), 'personal_MergePerson must exist');
+
   const oppTool = byName.get('company_AdvanceOpportunityStage');
   assert.ok(oppTool, 'company_AdvanceOpportunityStage must exist');
   assert.ok(oppTool.inputSchema.properties.opportunity, 'company_AdvanceOpportunityStage must have opportunity param');
@@ -148,6 +155,8 @@ async function main() {
 
   const persQuerySchema = byName.get('personal_query_objects');
   assert.ok(persQuerySchema.inputSchema.properties.objectType.enum.includes('Matter'));
+  assert.ok(persQuerySchema.inputSchema.properties.objectType.enum.includes('Subscription'));
+  assert.ok(persQuerySchema.inputSchema.properties.objectType.enum.includes('MediaWatchItem'));
   assert.equal(
     persQuerySchema.inputSchema.properties.objectType.enum.includes('ExternalSyncRecord'),
     false,
@@ -233,7 +242,7 @@ async function main() {
           'health_200_omcp_v2_both_upstreams',
           'security_unauth_401_bad_token_401_host_403',
           'handshake_and_202_notifications_hermes_and_codex',
-          'exact_60_compiled_domain_typed_tools',
+          'exact_77_compiled_domain_typed_tools',
           'negative_no_execute_ontology_no_176_backdoor_no_generic_rpc',
           'negative_hidden_ExternalSyncRecord_and_unscoped_ObjectTypes_rejected',
           'positive_compiled_schemas_personal_ScheduleEvent_and_company_AdvanceOpportunityStage',

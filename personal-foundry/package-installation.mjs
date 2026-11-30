@@ -8,6 +8,7 @@ import {
   externalSyncMachinery,
   ontology,
   scenarioMergeAction,
+  subscriptionMachinery,
   taskMachinery,
 } from './ontology.mjs';
 
@@ -40,12 +41,14 @@ addProcessLogs(definition, [
   { type: 'Task', property: 'status' },
   { type: 'Event', property: 'status' },
   { type: 'ExternalSyncRecord', property: 'status' },
+  { type: 'Subscription', property: 'status' },
 ]);
 
 definition.objectTypes.find(t => t.apiName === 'CommitmentStatusLog').machinery = commitmentMachinery;
 definition.objectTypes.find(t => t.apiName === 'TaskStatusLog').machinery = taskMachinery;
 definition.objectTypes.find(t => t.apiName === 'EventStatusLog').machinery = eventMachinery;
 definition.objectTypes.find(t => t.apiName === 'ExternalSyncRecordStatusLog').machinery = externalSyncMachinery;
+definition.objectTypes.find(t => t.apiName === 'SubscriptionStatusLog').machinery = subscriptionMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

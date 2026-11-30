@@ -256,6 +256,12 @@ export const typeGroups = [
     objectTypes: ['Commitment', 'Task', 'Event'],
   },
   {
+    apiName: 'LifeOperations',
+    displayName: 'Life Operations（个人订阅台账与追剧追踪）',
+    description: '具备真实数据源与运维动作的个人生活域：周期订阅账单与扣费监控、追剧媒体追踪',
+    objectTypes: ['Subscription', 'MediaWatchItem'],
+  },
+  {
     apiName: 'OperationalSupport',
     displayName: 'Operational Support（受控同步与外部执行支持）',
     description: '默认隐藏的外部日历/任务投影同步与对外动作审批记录',
@@ -288,14 +294,55 @@ export const interfaceTypes = [
     properties: {
       id: sharedProp('id', true),
       title: sharedProp('title', true),
-      basisKind: prop('成立依据类型（stated 用户明确陈述 / inferred 系统推断 / observed 客观观察）', basisKindSchema, true),
+      basisKind: prop('成立依据类型（stated 用户明确陈述 / inferred 系统推断 / observed 客观观察）', basisKindSchema, false),
       accessScope: sharedProp('accessScope', true),
       updatedAt: sharedProp('updatedAt', true),
     },
-    optionalProperties: [],
+    optionalProperties: ['basisKind'],
     links: {
       supportedBy: { target: 'Evidence', cardinality: 'many', required: false },
     },
     actions: {},
   },
 ];
+
+// 6. Reusable Read-Only Submission Criteria Functions (Declarative Action Guards)
+export const foundationGuardFunctionTypes = [
+  {
+    apiName: 'CheckObjectStatusIn',
+    description: '声明式前置校验：检查目标对象当前 status 是否处于允许状态集合内',
+    parameters: record({
+      target: ref(),
+      allowedStatuses: stringArray,
+    }),
+    returns: bool,
+  },
+  {
+    apiName: 'CheckPersonMergeAllowed',
+    description: '声明式前置校验：检查人物合并请求是否满足非本人源节点、非自合并且双方均未处于已合并态',
+    parameters: record({
+      sourcePerson: ref('Person'),
+      targetPerson: ref('Person'),
+    }),
+    returns: bool,
+    dependencies: { objectTypes: ['Person'] },
+  },
+  {
+    apiName: 'CheckExternalSyncApprover',
+    description: '声明式前置校验：检查外部动作单处于 pending_approval 且审批主体与发起主体职责分离',
+    parameters: record({
+      syncRecord: ref('ExternalSyncRecord'),
+    }),
+    returns: bool,
+    dependencies: { objectTypes: ['ExternalSyncRecord'] },
+  },
+];
+
+export const statusGuard = (paramName, allowedStatuses, message) => ({
+  function: 'CheckObjectStatusIn',
+  arguments: {
+    target: { parameter: paramName },
+    allowedStatuses: { literal: allowedStatuses },
+  },
+  message,
+});

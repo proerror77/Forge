@@ -17,6 +17,7 @@ const execFileAsync = promisify(execFile);
 
 const SELF_FEISHU_USER_ID = process.env.PERSONAL_SELF_FEISHU_USER_ID || 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
 const VALID_JOBS = new Set([
+  'sync-life-ops',
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
@@ -94,16 +95,146 @@ async function readSubscriptionsLedger(ledgerPath) {
   return out;
 }
 
-async function readQuarkTrackerStats(showsJsonPath) {
-  if (!showsJsonPath || !existsSync(showsJsonPath)) return { activeShows: 0, totalShows: 0 };
+async function readQuarkTrackerShows(showsJsonPath) {
+  if (!showsJsonPath || !existsSync(showsJsonPath)) return [];
   try {
     const doc = JSON.parse(await readFile(showsJsonPath, 'utf8'));
     const shows = Array.isArray(doc) ? doc : (doc.shows ?? []);
-    const activeShows = shows.filter(s => s && s.active !== false).length;
-    return { activeShows, totalShows: shows.length };
+    return shows
+      .filter(s => s && (s.id || s.name))
+      .map(s => {
+        const rawId = String(s.id || s.name).trim();
+        const isTracking = s.active !== false;
+        const note = cleanText(s.note, 6000) ?? undefined;
+        const lowerNote = String(s.note ?? '').toLowerCase();
+        const isVariety = /综艺|真人秀|第\d+期/.test(String(s.note ?? ''));
+        const isAnime = /动漫|动画|番剧/.test(String(s.note ?? ''));
+        const isDoc = /纪录片/.test(String(s.note ?? ''));
+        const mediaKind = isVariety ? 'variety' : isAnime ? 'anime' : isDoc ? 'documentary' : 'tv_series';
+        const watchStatus = isTracking
+          ? 'tracking'
+          : /删除|停追|停止追踪/.test(String(s.note ?? ''))
+            ? 'dropped'
+            : /完结|大结局|已齐|全集已入库/.test(lowerNote)
+              ? 'completed'
+              : 'paused';
+        const trackedSeasons = Array.isArray(s.track_seasons)
+          ? s.track_seasons.map(x => String(x)).filter(Boolean).slice(0, 20)
+          : undefined;
+        const progressMatch = String(s.note ?? '').match(/(?:S\d+[^；。，\n]{0,40}(?:已入库|完结|大结局)|E\d+-E\d+[^；。，\n]{0,20}|第\d+-?\d*期[^；。，\n]{0,20})/);
+        return {
+          id: rawId,
+          title: cleanText(s.name ?? rawId, 200),
+          originalTitle: cleanText(s.en_name, 200) ?? undefined,
+          mediaKind,
+          watchStatus,
+          isTracking,
+          driveBasePath: cleanText(s.drive_base, 400) ?? undefined,
+          trackedSeasons,
+          currentProgress: progressMatch ? cleanText(progressMatch[0], 120) : undefined,
+          notes: note,
+        };
+      });
   } catch {
-    return { activeShows: 0, totalShows: 0 };
+    return [];
   }
+}
+
+async function readQuarkTrackerStats(showsJsonPath) {
+  const shows = await readQuarkTrackerShows(showsJsonPath);
+  return { activeShows: shows.filter(s => s.isTracking).length, totalShows: shows.length };
+}
+
+function makeCleanKey(prefix, raw) {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (cleaned && /^[A-Za-z0-9][A-Za-z0-9._-]{0,100}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return `${prefix}-${sha256Hex(String(raw ?? '')).slice(0, 18)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Job 0: sync-life-ops (Backfill/Sync Subscriptions & MediaWatchItems -> PersonalLife Ontology)
+// ---------------------------------------------------------------------------
+
+async function runSyncLifeOps(opts, personalClient) {
+  const [subItems, mediaShows] = await Promise.all([
+    readSubscriptionsLedger(opts.subsLedgerPath),
+    readQuarkTrackerShows(opts.showsJsonPath),
+  ]);
+
+  if (opts.mode === 'dry-run') {
+    return {
+      status: 'ok',
+      job: 'sync-life-ops',
+      mode: 'dry-run',
+      subscriptionsCandidateCount: subItems.length,
+      mediaShowsCandidateCount: mediaShows.length,
+    };
+  }
+
+  let subscriptionsSynced = 0;
+  for (const it of subItems) {
+    const dk = makeCleanKey('sub', it.id);
+    const payload = {
+      dedupeKey: dk,
+      serviceName: it.name,
+      status: it.status,
+      priority: it.priority,
+      muted: Boolean(it.muted),
+      basisKind: 'observed',
+      accessScope: 'PRIVATE',
+    };
+    if (it.amountText) payload.amountText = it.amountText;
+    if (it.billingCycle) payload.billingCycle = it.billingCycle;
+    if (it.nextDueText) payload.nextDueText = it.nextDueText;
+    if (it.mutePattern) payload.mutePattern = it.mutePattern;
+    if (it.why) payload.why = it.why;
+    if (it.recommendedAction) payload.recommendedAction = it.recommendedAction;
+
+    await personalClient.action(
+      'UpsertSubscription',
+      `sync-sub-${dk}-${sha256Hex(JSON.stringify(payload)).slice(0, 12)}`,
+      payload,
+    );
+    subscriptionsSynced += 1;
+  }
+
+  let mediaSynced = 0;
+  for (const sh of mediaShows) {
+    const dk = makeCleanKey('media', sh.id);
+    const payload = {
+      dedupeKey: dk,
+      title: sh.title,
+      mediaKind: sh.mediaKind,
+      watchStatus: sh.watchStatus,
+      isTracking: sh.isTracking,
+      accessScope: 'PRIVATE',
+    };
+    if (sh.originalTitle) payload.originalTitle = sh.originalTitle;
+    if (sh.driveBasePath) payload.driveBasePath = sh.driveBasePath;
+    if (sh.trackedSeasons && sh.trackedSeasons.length > 0) payload.trackedSeasons = sh.trackedSeasons;
+    if (sh.currentProgress) payload.currentProgress = sh.currentProgress;
+    if (sh.notes) payload.notes = sh.notes;
+
+    await personalClient.action(
+      'UpsertMediaWatchItem',
+      `sync-media-${dk}-${sha256Hex(JSON.stringify(payload)).slice(0, 12)}`,
+      payload,
+    );
+    mediaSynced += 1;
+  }
+
+  return {
+    status: 'ok',
+    job: 'sync-life-ops',
+    mode: 'apply',
+    subscriptionsSynced,
+    mediaSynced,
+  };
 }
 
 function buildExecEnv() {
@@ -334,11 +465,36 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 2: subs-alert (Standalone Subscription Check Task -> self_notify)
+// Job 2: subs-alert (Ontology-Backed Subscription Alert Task -> self_notify)
 // ---------------------------------------------------------------------------
 
 async function runSubsAlert(opts, personalClient, nowDate) {
-  const items = await readSubscriptionsLedger(opts.subsLedgerPath);
+  let items = [];
+  let sourceMode = 'ontology';
+  try {
+    const subRes = await personalClient.fn('ListSubscriptions', { includeMuted: true });
+    if (Array.isArray(subRes?.items) && subRes.items.length > 0) {
+      items = subRes.items.map(s => ({
+        id: s.id,
+        name: s.serviceName ?? s.title,
+        status: s.status,
+        amountText: s.amountText,
+        billingCycle: s.billingCycle,
+        nextDueText: s.nextDueText,
+        priority: s.priority,
+        muted: Boolean(s.muted),
+        mutePattern: s.mutePattern,
+        why: s.why,
+        recommendedAction: s.recommendedAction,
+      }));
+    }
+  } catch {
+    // Fallback to legacy JSON ledger if ontology unavailable
+  }
+  if (items.length === 0) {
+    sourceMode = 'legacy_json_fallback';
+    items = await readSubscriptionsLedger(opts.subsLedgerPath);
+  }
   const statePath = join(opts.personalHomeDir, 'state', 'subs-alert-state.json');
   const state = await loadJsonState(statePath, {});
   const today = formatBeijingIso(nowDate).slice(0, 10);
@@ -350,7 +506,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   );
 
   if (pending.length > 0) {
-    lines.push('🔴 **订阅待处理（独立订阅巡检任务）**');
+    lines.push('🔴 **订阅待处理（PersonalLife Ontology 订阅台账）**');
     for (const it of pending) {
       const rec = state[it.id] ?? { first: today, n: 0 };
       if (rec.last !== today) {
@@ -430,7 +586,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
   if (lines.length === 0) {
-    return { status: 'ok', job: 'subs-alert', silent: true, subscriptionsChecked: items.length };
+    return { status: 'ok', job: 'subs-alert', sourceMode, silent: true, subscriptionsChecked: items.length };
   }
 
   const dk = `subs-${today}-${sha256Hex(lines.join('\n')).slice(0, 10)}`;
@@ -440,7 +596,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     markdown: lines.join('\n'),
     dryRun: opts.mode === 'dry-run',
   });
-  return { status: 'ok', job: 'subs-alert', silent: false, subscriptionsChecked: items.length, delivery };
+  return { status: 'ok', job: 'subs-alert', sourceMode, silent: false, subscriptionsChecked: items.length, delivery };
 }
 
 // ---------------------------------------------------------------------------
@@ -455,8 +611,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   const [
     personalBriefing,
     personalPendingSyncs,
-    subsItems,
-    quarkStats,
+    ontologySubs,
+    ontologyMedia,
     companyOverview,
     companyDecisions,
     companyPendingDispatches,
@@ -465,14 +621,28 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   ] = await Promise.all([
     personalClient.fn('GetPersonalDailyBriefing', { referenceTime: formatBeijingIso(nowDate) }),
     personalClient.fn('ListExternalSyncRecords', { status: 'pending_approval' }),
-    readSubscriptionsLedger(opts.subsLedgerPath),
-    readQuarkTrackerStats(opts.showsJsonPath),
+    personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => null),
+    personalClient.fn('ListMediaWatchItems', { trackingOnly: true }).catch(() => null),
     companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
     runCmd('lark-cli', ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'], 45_000),
     runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
   ]);
+
+  const subsItems =
+    ontologySubs && Array.isArray(ontologySubs.items) && ontologySubs.items.length > 0
+      ? ontologySubs.items.map(s => ({
+          name: s.serviceName ?? s.title,
+          status: s.status,
+          muted: Boolean(s.muted),
+          recommendedAction: s.recommendedAction,
+        }))
+      : await readSubscriptionsLedger(opts.subsLedgerPath);
+  const quarkStats =
+    ontologyMedia && typeof ontologyMedia.trackingCount === 'number' && ontologyMedia.trackingCount > 0
+      ? { activeShows: ontologyMedia.trackingCount, totalShows: ontologyMedia.count }
+      : await readQuarkTrackerStats(opts.showsJsonPath);
 
   const calEvents = calRes.ok ? (Array.isArray(parseJsonTail(calRes.stdout)?.data) ? parseJsonTail(calRes.stdout).data : []) : [];
   const openTasks = taskRes.ok ? (parseJsonTail(taskRes.stdout)?.data?.items ?? []) : [];
@@ -506,10 +676,19 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人本体（PersonalOntology v1.0.0：事项 · 承诺 · 活动）');
+  md.push('', '### 3. 个人本体（PersonalOntology v1.2.0：事项 · 承诺 · 活动 · 订阅 · 追剧）');
+  const candPrefs = personalBriefing.candidatePreferencesCount ?? 0;
+  const candRels = personalBriefing.candidateRelationshipsCount ?? 0;
+  const tbdEvents = personalBriefing.tbdLocationUpcomingEvents ?? [];
   md.push(
     `- 推进中事项：**${(personalBriefing.activeMatters ?? []).length}** 项｜我方待履约承诺：**${(personalBriefing.myDueCommitments ?? []).length}** 项｜等他人兑现：**${(personalBriefing.waitingOnOthersCommitments ?? []).length}** 项｜开放任务：**${(personalBriefing.openTasks ?? []).length}** 项｜待批外部动作：**${personalPendingSyncs.count ?? 0}**`,
   );
+  if (candPrefs > 0 || candRels > 0) {
+    md.push(`- 待人工核验候选：偏好 **${candPrefs}** 项｜关系 **${candRels}** 项`);
+  }
+  for (const ev of tbdEvents.slice(0, 4)) {
+    md.push(`  · [待定地点] ${ev.title}（${String(ev.startAt ?? '').slice(5, 16).replace('T', ' ')}｜locationStatus=tbd）`);
+  }
   for (const m of (personalBriefing.activeMatters ?? []).slice(0, 4)) {
     md.push(`  · [事项] ${m.title}（状态：${m.status}）`);
   }
@@ -521,8 +700,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   }
 
   const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
-  md.push('', '### 4. 独立个人运维任务（订阅巡检 / 夸克追剧）');
-  md.push(`- 订阅巡检待处理：**${subAlerts.length}** 项｜夸克追剧服务在追：**${quarkStats.activeShows}** 部`);
+  md.push('', '### 4. 生活运维域（PersonalLife LifeOperations：订阅台账 / 夸克追剧）');
+  md.push(`- 订阅台账待处理：**${subAlerts.length}** 项｜在追剧集：**${quarkStats.activeShows}** 部`);
   for (const s of subAlerts.slice(0, 4)) {
     md.push(`  · [订阅告警] ${s.name}（${s.status}）：${s.recommendedAction ?? ''}`);
   }
@@ -654,6 +833,7 @@ export async function runLifeAutomation(opts) {
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
   const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;
 
+  if (opts.job === 'sync-life-ops') return runSyncLifeOps(opts, personalClient);
   if (opts.job === 'meeting-reminder') return runMeetingReminder(opts, personalClient, nowDate);
   if (opts.job === 'subs-alert') return runSubsAlert(opts, personalClient, nowDate);
   if (opts.job === 'morning-brief') return runMorningBrief(opts, personalClient, companyClient, nowDate);

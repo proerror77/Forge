@@ -344,58 +344,188 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     return data;
   };
 
-  // Provision Workflow: ExecuteApprovedExternalSyncWorkflow
-  const wfName = 'ExecuteApprovedExternalSyncWorkflow';
-  const existingWfs = await call('/ontology/services/workflows', {});
-  let wf = (existingWfs.items ?? []).find(w => w.name === wfName);
-  if (!wf) {
-    wf = await call('/ontology/services/save_workflow', {
-      revision: 0,
-      name: wfName,
-      description: '当个人 Tier 2 外部动作单获批（approved）时自动调用 ExecuteApprovedExternalSync 入盒执行 Effect',
-      steps: [
-        {
-          name: 'ExecuteApprovedExternalSyncStep',
-          action: 'ExecuteApprovedExternalSync',
-          input: {
-            syncRecord: { object: true },
-            expectedRevision: { property: '$revision' },
-          },
-        },
-      ],
-    });
-  }
-  const pubList = await call('/ontology/services/published_workflows', {});
-  let published = (pubList.items ?? []).find(
-    w => w.id === wf.id && w.revision === wf.revision && w.targetType === 'ExternalSyncRecord',
-  );
-  if (!published) {
-    await call('/ontology/services/publish_workflow', {
-      id: wf.id,
-      revision: wf.revision,
-      targetType: 'ExternalSyncRecord',
-    });
-    published = { id: wf.id, revision: wf.revision, targetType: 'ExternalSyncRecord' };
-  }
+  const ensureWorkflow = async ({ name, description, targetType, steps }) => {
+    const existingWfs = await call('/ontology/services/workflows', {});
+    let wf = (existingWfs.items ?? []).find(w => w.name === name);
+    if (!wf) {
+      wf = await call('/ontology/services/save_workflow', {
+        revision: 0,
+        name,
+        description,
+        steps,
+      });
+    }
+    const pubList = await call('/ontology/services/published_workflows', {});
+    let published = (pubList.items ?? []).find(
+      w => w.id === wf.id && w.revision === wf.revision && w.targetType === targetType,
+    );
+    if (!published) {
+      await call('/ontology/services/publish_workflow', {
+        id: wf.id,
+        revision: wf.revision,
+        targetType,
+      });
+      published = { id: wf.id, revision: wf.revision, targetType };
+    }
+    return published;
+  };
 
-  // Provision Process Rule: ExternalSyncRecordStatusLog entering 'approved' -> ExecuteApprovedExternalSyncWorkflow
-  const ruleName = 'ApprovedExternalSyncRule';
-  const rulesRes = await call('/ontology/services/rules', {});
-  let rule = (rulesRes.items ?? []).find(r => r.name === ruleName);
-  if (!rule) {
-    rule = await call('/ontology/services/save_rule', {
-      revision: 0,
-      name: ruleName,
-      enabled: true,
+  const ensureRule = async ({ name, spec }) => {
+    const rulesRes = await call('/ontology/services/rules', {});
+    let rule = (rulesRes.items ?? []).find(r => r.name === name);
+    if (!rule) {
+      rule = await call('/ontology/services/save_rule', {
+        revision: 0,
+        name,
+        enabled: true,
+        ...spec,
+      });
+    }
+    return rule;
+  };
+
+  // Rule 1: ExternalSyncRecord entering 'approved' -> ExecuteApprovedExternalSyncWorkflow
+  const syncWf = await ensureWorkflow({
+    name: 'ExecuteApprovedExternalSyncWorkflow',
+    description: '当个人 Tier 2 外部动作单获批（approved）时自动调用 ExecuteApprovedExternalSync 入盒执行 Effect',
+    targetType: 'ExternalSyncRecord',
+    steps: [
+      {
+        name: 'ExecuteApprovedExternalSyncStep',
+        action: 'ExecuteApprovedExternalSync',
+        input: {
+          syncRecord: { object: true },
+          expectedRevision: { property: '$revision' },
+        },
+      },
+    ],
+  });
+  const approvedSyncRule = await ensureRule({
+    name: 'ApprovedExternalSyncRule',
+    spec: {
       process: {
         type: 'ExternalSyncRecordStatusLog',
         to: 'approved',
       },
-      workflow: published.id,
-    });
-  }
+      workflow: syncWf.id,
+    },
+  });
 
-  return { workflowId: published.id, ruleId: rule.id, ruleName };
+  // Rule 2: Retracted Evidence -> ReportRetractedEvidenceImpactWorkflow (alerts on active dependent records)
+  const retractWf = await ensureWorkflow({
+    name: 'ReportRetractedEvidenceImpactWorkflow',
+    description: '当 Evidence 被撤回（retracted）时自动检查并提醒受影响的活跃关系/偏好/决定/承诺/活动',
+    targetType: 'Evidence',
+    steps: [
+      {
+        name: 'ReportRetractedEvidenceImpactStep',
+        action: 'ReportRetractedEvidenceImpact',
+        input: {
+          evidence: { object: true },
+        },
+      },
+    ],
+  });
+  const retractedEvidenceRule = await ensureRule({
+    name: 'RetractedEvidenceImpactRule',
+    spec: {
+      query: {
+        type: 'Evidence',
+        where: { status: 'retracted' },
+      },
+      workflow: retractWf.id,
+    },
+  });
+
+  // Rule 3: Commitment active dwell (48h) -> native Machinery notification
+  const commitmentDwellRule = await ensureRule({
+    name: 'CommitmentActiveDwellNotifyRule',
+    spec: {
+      process: {
+        type: 'CommitmentStatusLog',
+        to: 'active',
+        dwellSeconds: 172800,
+      },
+      notify: {
+        message: '存在持续超过 48 小时仍处于 active 状态的双向承诺，请核查履约进度或跟进对方',
+      },
+    },
+  });
+
+  // Rule 4: Tier 2 ExternalSyncRecord pending_approval dwell (1h) -> native Machinery notification
+  const approvalDwellRule = await ensureRule({
+    name: 'PendingApprovalDwellNotifyRule',
+    spec: {
+      process: {
+        type: 'ExternalSyncRecordStatusLog',
+        to: 'pending_approval',
+        dwellSeconds: 3600,
+      },
+      notify: {
+        message: '有 Tier 2 涉他外部动作单待审批超过 1 小时，请前往审批或驳回',
+      },
+    },
+  });
+
+  // Rule 5: Proposed Event dwell (24h) -> native Machinery notification
+  const proposedEventDwellRule = await ensureRule({
+    name: 'ProposedEventDwellNotifyRule',
+    spec: {
+      process: {
+        type: 'EventStatusLog',
+        to: 'proposed',
+        dwellSeconds: 86400,
+      },
+      notify: {
+        message: '有待确认（proposed）的活动安排停留超过 24 小时，请确认时间与地点',
+      },
+    },
+  });
+
+  // Rule 6: Subscription payment_failed dwell (24h) -> native Machinery notification
+  const subPayFailDwellRule = await ensureRule({
+    name: 'SubscriptionPaymentFailedDwellRule',
+    spec: {
+      process: {
+        type: 'SubscriptionStatusLog',
+        to: 'payment_failed',
+        dwellSeconds: 86400,
+      },
+      notify: {
+        message: '存在扣费失败（payment_failed）超过 24 小时的个人订阅，请检查支付卡或手动续费',
+      },
+    },
+  });
+
+  // Rule 7: Subscription cancel_pending dwell (72h) -> native Machinery notification
+  const subCancelDwellRule = await ensureRule({
+    name: 'SubscriptionCancelPendingDwellRule',
+    spec: {
+      process: {
+        type: 'SubscriptionStatusLog',
+        to: 'cancel_pending',
+        dwellSeconds: 259200,
+      },
+      notify: {
+        message: '有待取消（cancel_pending）订阅停留超过 72 小时，请及时完成退订避免下期扣费',
+      },
+    },
+  });
+
+  return {
+    workflowId: syncWf.id,
+    ruleId: approvedSyncRule.id,
+    ruleName: approvedSyncRule.name,
+    rules: [
+      { name: approvedSyncRule.name, id: approvedSyncRule.id, workflowId: syncWf.id },
+      { name: retractedEvidenceRule.name, id: retractedEvidenceRule.id, workflowId: retractWf.id },
+      { name: commitmentDwellRule.name, id: commitmentDwellRule.id, mode: 'notify' },
+      { name: approvalDwellRule.name, id: approvalDwellRule.id, mode: 'notify' },
+      { name: proposedEventDwellRule.name, id: proposedEventDwellRule.id, mode: 'notify' },
+      { name: subPayFailDwellRule.name, id: subPayFailDwellRule.id, mode: 'notify' },
+      { name: subCancelDwellRule.name, id: subCancelDwellRule.id, mode: 'notify' },
+    ],
+  };
 }
 
 async function main() {

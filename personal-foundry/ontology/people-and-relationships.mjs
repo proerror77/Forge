@@ -20,10 +20,13 @@ import {
   revision,
   sharedProp,
   shortText,
+  statusGuard,
   stringArray,
   text,
   timestamp,
 } from './foundation.mjs';
+
+export const personRecordStatusSchema = choices('active', 'merged');
 
 export const identityPlatformSchema = choices(
   'wechat',
@@ -106,14 +109,19 @@ export const peopleObjectTypes = [
       summary: prop('人物简要背景摘要（不含虚构推断）', text, false, {
         classification: CLS_PERSONAL_PRIVATE,
       }),
+      recordStatus: prop('人物记录状态（active 活跃 / merged 已人工合并归档）', personRecordStatusSchema, false),
+      mergedIntoPersonId: prop('若已合并归档，指向合并后的权威 Person ID', id, false),
       accessScope: sharedProp('accessScope', true),
       recordedAt: sharedProp('recordedAt', true),
       updatedAt: sharedProp('updatedAt', true),
       identityCount: prop('关联平台身份数量', nonNegInt, false, {
         derived: { op: 'linked', path: [{ link: 'identities' }], aggregate: 'count' },
       }),
-      relationshipCount: prop('关联关系记录数量', nonNegInt, false, {
+      relationshipCount: prop('作为关系对方（inbound）关联的关系记录数量', nonNegInt, false, {
         derived: { op: 'linked', path: [{ link: 'inboundRelationships' }], aggregate: 'count' },
+      }),
+      outboundRelationshipCount: prop('作为关系主体（outbound）关联的关系记录数量（含本人 Self）', nonNegInt, false, {
+        derived: { op: 'linked', path: [{ link: 'outboundRelationships' }], aggregate: 'count' },
       }),
       matterCount: prop('共同参与个人事项数量', nonNegInt, false, {
         derived: { op: 'linked', path: [{ link: 'matters' }], aggregate: 'count' },
@@ -172,6 +180,9 @@ export const peopleObjectTypes = [
         valueType: { name: 'IsoTimestamp', version: '1.0.0' },
       }),
       notes: prop('相处背景与语境说明', longText, false, {
+        classification: CLS_PERSONAL_PRIVATE,
+      }),
+      reviewNotes: prop('候选关系审核意见或人工确认说明', text, false, {
         classification: CLS_PERSONAL_PRIVATE,
       }),
       accessScope: sharedProp('accessScope', true),
@@ -423,7 +434,7 @@ export const peopleActionTypes = [
   },
   {
     apiName: 'ReviewCandidatePreference',
-    description: '审核系统推断的候选偏好或关系：采纳为 active，或驳回为 rejected 以阻止重复推断',
+    description: '审核系统推断的候选偏好（Preference）：采纳为 active、替代为 superseded，或驳回为 rejected 以阻止重复推断',
     parameters: record(
       {
         preference: ref('Preference'),
@@ -434,7 +445,77 @@ export const peopleActionTypes = [
       ['updatedStatement'],
     ),
     objectParameters: { preference: 'Preference' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('preference', ['candidate'], '仅 candidate 状态的候选偏好可进行审核'),
+    ],
     function: 'ReviewCandidatePreferenceImpl',
+  },
+  {
+    apiName: 'ReviewCandidateRelationship',
+    description: '审核系统推断的候选人物关系（Relationship）：采纳为 active、归档为 historical，或驳回为 rejected 以阻止自动复活',
+    parameters: record(
+      {
+        relationship: ref('Relationship'),
+        expectedRevision: revision,
+        decision: choices('accept', 'reject', 'archive'),
+        updatedNotes: longText,
+        reviewNotes: text,
+      },
+      ['updatedNotes', 'reviewNotes'],
+    ),
+    objectParameters: { relationship: 'Relationship' },
+    submissionCriteria: [
+      statusGuard('relationship', ['candidate'], '仅 candidate 状态的候选关系可进行审核'),
+    ],
+    function: 'ReviewCandidateRelationshipImpl',
+  },
+  {
+    apiName: 'MergePerson',
+    description: '在人工核实确认两笔自然人记录指向同一人后，将 sourcePerson 的跨平台身份、关系、事项、互动、承诺、活动与偏好安全迁移至 targetPerson，并归档 sourcePerson 为 merged',
+    parameters: record(
+      {
+        sourcePerson: ref('Person'),
+        sourceExpectedRevision: revision,
+        targetPerson: ref('Person'),
+        targetExpectedRevision: revision,
+        reason: text,
+      },
+      [],
+    ),
+    objectParameters: {
+      sourcePerson: 'Person',
+      targetPerson: 'Person',
+    },
+    submissionCriteria: [
+      {
+        function: 'CheckPersonMergeAllowed',
+        arguments: {
+          sourcePerson: { parameter: 'sourcePerson' },
+          targetPerson: { parameter: 'targetPerson' },
+        },
+        message: '不允许合并本人（isSelf）作为源节点、自合并或合并已归档人物',
+      },
+    ],
+    function: 'MergePersonImpl',
+  },
+  {
+    apiName: 'UnlinkContactIdentity',
+    description: '解除误绑定的跨平台账号与自然人关联，并将该 ContactIdentity 恢复为 unresolved 或 ambiguous 状态',
+    parameters: record(
+      {
+        person: ref('Person'),
+        identity: ref('ContactIdentity'),
+        identityExpectedRevision: revision,
+        nextResolutionStatus: choices('unresolved', 'ambiguous'),
+        reason: text,
+      },
+      ['nextResolutionStatus'],
+    ),
+    objectParameters: {
+      person: 'Person',
+      identity: 'ContactIdentity',
+    },
+    submissionCriteria: [],
+    function: 'UnlinkContactIdentityImpl',
   },
 ];

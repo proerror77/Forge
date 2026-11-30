@@ -1,7 +1,7 @@
 {
   "schemaVersion": "2.0.0",
   "architecture": "palantir-omcp",
-  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.3.0 and PersonalLife 1.0.0. Separates business consumption (OMCP) from platform administration/building (PMCP).",
+  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.3.0 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP).",
   "ontologies": {
     "company": {
       "id": "MDNCompany",
@@ -72,27 +72,37 @@
         "Evidence",
         "Commitment",
         "Task",
-        "Event"
+        "Event",
+        "Subscription",
+        "MediaWatchItem"
       ],
       "exposedQueries": [
         "GetPersonalDailyBriefing",
         "GetActiveMattersPortfolio",
         "GetPersonContext",
         "ListPeopleAndRelationships",
+        "InspectEvidenceImpact",
         "CheckScheduleConflicts",
         "ListOpenCommitmentsLedger",
         "ListEvents",
         "ListTasks",
+        "ListSubscriptions",
+        "ListMediaWatchItems",
         "MatchActiveEventsAndCommitments",
         "AnalyzeEventContextAndImpact"
       ],
       "exposedActions": [
         "ResolvePersonIdentity",
         "EstablishRelationship",
+        "ReviewCandidateRelationship",
+        "MergePerson",
+        "UnlinkContactIdentity",
         "StatePreference",
         "ReviewCandidatePreference",
         "UpsertMatter",
         "RecordDecision",
+        "RevokeDecision",
+        "RetractEvidence",
         "MakeCommitment",
         "ActivateCommitment",
         "FulfillCommitment",
@@ -105,7 +115,16 @@
         "ConfirmEvent",
         "RescheduleEvent",
         "CancelEvent",
-        "CompleteEvent"
+        "CompleteEvent",
+        "UpsertSubscription",
+        "FlagSubscriptionPaymentFailure",
+        "RequestSubscriptionCancellation",
+        "MuteSubscriptionAlerts",
+        "ResolveSubscription",
+        "UpsertMediaWatchItem",
+        "UpdateMediaWatchStatus",
+        "RequestSelfSync",
+        "StageExternalSync"
       ]
     }
   }

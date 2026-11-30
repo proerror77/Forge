@@ -30,6 +30,7 @@ import {
 import {
   bool,
   choices,
+  foundationGuardFunctionTypes,
   id,
   interfaceTypes,
   key,
@@ -47,6 +48,14 @@ import {
   typeGroups,
   valueTypes,
 } from './ontology/foundation.mjs';
+import {
+  SUBSCRIPTION_TERMINAL_STATUSES,
+  lifeOperationsActionTypes,
+  lifeOperationsFunctionTypes,
+  lifeOperationsLinkTypes,
+  lifeOperationsObjectTypes,
+  subscriptionMachinery,
+} from './ontology/life-operations.mjs';
 import {
   mattersActionTypes,
   mattersDataSources,
@@ -66,10 +75,12 @@ export {
   COMMITMENT_TERMINAL_STATUSES,
   EVENT_TERMINAL_STATUSES,
   EXTERNAL_SYNC_TERMINAL_STATUSES,
+  SUBSCRIPTION_TERMINAL_STATUSES,
   TASK_TERMINAL_STATUSES,
   commitmentMachinery,
   eventMachinery,
   externalSyncMachinery,
+  subscriptionMachinery,
   taskMachinery,
 };
 
@@ -77,12 +88,14 @@ const objectTypes = [
   ...peopleObjectTypes,
   ...mattersObjectTypes,
   ...commitmentsObjectTypes,
+  ...lifeOperationsObjectTypes,
 ];
 
 const linkTypes = [
   ...peopleLinkTypes,
   ...mattersLinkTypes,
   ...commitmentsLinkTypes,
+  ...lifeOperationsLinkTypes,
 ];
 
 const dataSources = [
@@ -213,12 +226,14 @@ eventMachinery.transitions.push(
 );
 externalSyncMachinery.transitions.push(
   { from: null, to: 'queued', action: 'RequestPersonalSelfAction' },
+  { from: null, to: 'queued', action: 'ReportRetractedEvidenceImpact' },
 );
 
 const coreActionTypes = [
   ...peopleActionTypes,
   ...mattersActionTypes,
   ...commitmentsActionTypes,
+  ...lifeOperationsActionTypes,
 ];
 
 const actionTypes = [
@@ -239,15 +254,17 @@ const actionEditFunctionTypes = actionTypes
   }));
 
 const functionTypes = [
+  ...foundationGuardFunctionTypes,
   ...peopleFunctionTypes,
   ...mattersFunctionTypes,
   ...commitmentsFunctionTypes,
+  ...lifeOperationsFunctionTypes,
   ...hiddenBridgeFunctionTypes,
   ...actionEditFunctionTypes,
 ];
 
-// Agent Profiles expose ONLY clean semantic domain objects, interfaces, links, functions & actions
-// (ExternalSyncRecord and hidden compatibility bridges are omitted by design)
+// Agent Profiles expose clean semantic domain objects, interfaces, links, functions & safe governed actions
+// (ExternalSyncRecord, approval/execution actions, and hidden compatibility bridges are omitted by design)
 const semanticObjectNames = objectTypes
   .filter(o => o.apiName !== 'ExternalSyncRecord')
   .map(o => o.apiName);
@@ -256,19 +273,32 @@ const semanticLinkNames = linkTypes
   .filter(l => l.from.type !== 'ExternalSyncRecord' && l.to.type !== 'ExternalSyncRecord')
   .map(l => l.apiName);
 
+const AGENT_EXCLUDED_ACTIONS = new Set([
+  'ApproveExternalSync',
+  'RejectExternalSync',
+  'ExecuteApprovedExternalSync',
+  'RecordExternalSyncReceipt',
+  'ReportRetractedEvidenceImpact',
+]);
+
 export const agentProfiles = [
   {
     apiName: 'PersonalWorldAgent',
     terms: [
       '人物', '关系', '朋友', '合作方', '偏好', '事项', '推进', '项目',
-      '沟通', 'AI对话', '决定', '证据', '承诺', '待办', '任务', '活动', '行程', '改期', '取消',
+      '沟通', 'AI对话', '决定', '证据', '承诺', '待办', '任务', '活动', '行程', '改期', '取消', '同步', '审批',
+      '订阅', '账单', '扣费', '续费', '追剧', '剧集',
     ],
     objects: semanticObjectNames,
     interfaces: ['OpenWorkItem', 'EvidencedRecord'],
     links: semanticLinkNames,
-    actions: coreActionTypes
-      .filter(a => !a.apiName.endsWith('ExternalSync') && a.apiName !== 'RequestSelfSync' && a.apiName !== 'RecordExternalSyncReceipt')
-      .map(a => a.apiName),
+    actions: [
+      ...coreActionTypes
+        .filter(a => !AGENT_EXCLUDED_ACTIONS.has(a.apiName))
+        .map(a => a.apiName),
+      'SubmitScenarioReview',
+      'SubmitScenarioReviewForMerge',
+    ],
     functions: [
       'GetPersonContext',
       'ListPeopleAndRelationships',
@@ -280,6 +310,8 @@ export const agentProfiles = [
       'ListOpenCommitmentsLedger',
       'ListEvents',
       'ListTasks',
+      'ListSubscriptions',
+      'ListMediaWatchItems',
       'GetPersonalDailyBriefing',
     ],
     instructions: [
@@ -298,6 +330,14 @@ export const agentProfiles = [
       {
         action: 'FulfillCommitment',
         text: '承诺是否履行必须依据承诺自身的完成条件与履约证据判断，不能仅因关联 Task 完成就自动标记 fulfilled。',
+      },
+      {
+        action: 'StageExternalSync',
+        text: '任何涉他外部动作（发送消息、发送邮件、外部日历邀请、云盘共享）只能调用 StageExternalSync 提交待审批单，严禁尝试绕过审批直接外发。',
+      },
+      {
+        action: 'MergePerson',
+        text: '仅在具备明确跨平台身份依据或用户口头/书面确认时才可调用 MergePerson，禁止仅凭姓名相似自动合并。',
       },
     ],
   },
@@ -331,7 +371,7 @@ export const scenarioMergeAction = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.0.0',
+  version: '1.2.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,
