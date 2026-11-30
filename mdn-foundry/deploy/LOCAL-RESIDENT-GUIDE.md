@@ -1,6 +1,6 @@
 # MDNCompany 0.3.0 本机常驻运维、默认拒绝安全门禁与 PA 接入指南
 
-本文档说明 **`MDNCompany 0.3.0`**（运行于只读引用的 MDN Foundry `v0.8.1` 引擎，提交 `c84a150`）在本机的持久化常驻部署架构、默认拒绝 Gateway 策略门禁、CRM 数据源摄入权限与 `user_wins` 冲突策略初始化、日常运维命令、Workbench 访问方式，以及最小权限 PA / `crm_sync` / HITL Scenario Reviewer 的本地 MCP / OSDK 接入配置。
+本文档说明 **`MDNCompany 0.3.0`**（运行于只读引用的 MDN Foundry `v0.10.0` 引擎，提交 `0e6aca9`）在本机的持久化常驻部署架构、默认拒绝 Gateway 策略门禁、CRM 数据源摄入权限与 `user_wins` 冲突策略初始化、日常运维命令、Workbench 访问方式，以及最小权限 PA / `crm_sync` / HITL Scenario Reviewer 的本地 MCP / OSDK 接入配置。
 
 > **安全红线**：本文档与 Git 仓库**不含任何真实数据库密码或 Bearer Token**。所有运行时凭据与本地客户端配置均保存在 Git 之外的 `~/.mdn-company/`（目录权限 `700`，敏感文件权限 `600`）。
 
@@ -11,7 +11,7 @@
 | 组件 | 标识 / 地址 | 持久化与启动策略 | 说明 |
 | --- | --- | --- | --- |
 | **PostgreSQL 17** | 容器 `mdn-company-pg17`<br>回环 `127.0.0.1:5439 -> 5432` | Docker 命名卷 `mdn_company_pg17_data`<br>`--restart unless-stopped` | 避让 `of-pg`（`5433`）；仅绑定回环 `127.0.0.1`，持久化对象图、`edit_policies`（`Organization`/`Person` 为 `user_wins`）、`resource_grants` 及独立 owner 安全策略表 |
-| **Foundry 引擎** | `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine` | 只读引用 | `v0.8.1`（`c84a150`）编译产物，部署过程不修改引擎目录 |
+| **Foundry 引擎** | `/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine` | 只读引用 | `v0.10.0`（`0e6aca9`）编译产物，部署过程不修改引擎目录 |
 | **Gateway 常驻服务** | `http://127.0.0.1:4780`<br>`com.mandonothing.mdn-company.gateway` | macOS `launchd`<br>`RunAtLoad=true` + `KeepAlive=true` | 提供 `/health`、`/workbench/`、`/ontology/*`、`/mcp`、`/a2a` 与 **Default-Deny Gateway 策略门禁 + 通用递归响应脱敏器 + 非 JSON/SSE 403 拦截** |
 | **Worker 常驻服务** | `com.mandonothing.mdn-company.worker` | macOS `launchd`<br>`RunAtLoad=true` + `KeepAlive=true` | 消费异步与定时任务队列（监听 PG `eigos_tasks`） |
 | **Indexer 常驻服务** | `com.mandonothing.mdn-company.indexer` | macOS `launchd`<br>`RunAtLoad=true` + `KeepAlive=true` | 消费 `submit_index` 队列（`CrmOrganizationSource` / `CrmPersonSource`）、维护对象索引游标、自动化规则与 4 个 Machinery 流程检查 |
@@ -86,7 +86,7 @@ node mdn-foundry/deploy/setup-local-resident.mjs
 4. 初始台账种子 `mdn-foundry/data/initial-ledger-seed.json` 通过真实 Gateway HTTP 幂等导入（CRM 源组织经 `submit_index` 摄入，手工组织经 `RegisterOrganization` 注册，并应用已确认字段与 canonical Links）。
 
 > **从 `0.2.0` 常驻实例升级**：请勿直接覆盖旧 schema，改用 `mdn-foundry/deploy/migrate-resident-0.2-to-0.3.mjs` 执行备份 + 新 schema 回放 + 切换流程（详见 `MIGRATION-0.2-TO-0.3.md`）。  
-> **对已有 `0.3.0`（`eigos_v030`）常驻实例原地升级 Foundry 引擎运行时（如 `0.3.0 → 0.8.1`）**：执行 `node mdn-foundry/deploy/setup-local-resident.mjs --skip-seed` 即可安全保留 `EIGOS_PG_SCHEMA`、数据库口令与全部既有 Token，自动执行 `db.initialize()` 补齐新增引擎表、刷新 `installation/` 与 `runtime/` 并发布新 `runtimeId` 对应的 active release（零数据丢失、零 Token 轮换）。
+> **对已有 `0.3.0`（`eigos_v030`）常驻实例原地升级 Foundry 引擎运行时（如 `0.3.0 / 0.8.1 → 0.10.0`）**：执行 `node mdn-foundry/deploy/setup-local-resident.mjs --skip-seed` 即可安全保留 `EIGOS_PG_SCHEMA`、数据库口令与全部既有 Token，自动执行 `db.initialize()` 补齐新增引擎表、刷新 `installation/` 与 `runtime/` 并发布新 `runtimeId` 对应的 active release（零数据丢失、零 Token 轮换）。
 
 可选参数：
 - `--engine <path>`：指定 Foundry `dist/engine` 路径

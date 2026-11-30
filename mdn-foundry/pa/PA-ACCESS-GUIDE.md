@@ -1,6 +1,6 @@
 # MDNCompany 0.3.0 多入口 PA 受控接入、默认拒绝安全边界与 Scoped OSDK 指南
 
-本指南定义 Dots、Grok、Hermes、垂直角色 PA（销售 / 交付 / 高管看板 / 受控整理助手）以及 **`crm_sync`** 摄入管道接入 **`MDNCompany 0.3.0`**（运行于 **MDN Foundry `v0.8.1`**，源码提交 `c84a150`）的统一协议、默认拒绝（Default-Deny）最小权限白名单、通用响应脱敏器、Scoped OSDK 绑定与 HITL Scenario Review 闭环。
+本指南定义 Dots、Grok、Hermes、垂直角色 PA（销售 / 交付 / 高管看板 / 受控整理助手）以及 **`crm_sync`** 摄入管道接入 **`MDNCompany 0.3.0`**（运行于 **MDN Foundry `v0.10.0`**，源码提交 `0e6aca9`）的统一协议、默认拒绝（Default-Deny）最小权限白名单、通用响应脱敏器、Scoped OSDK 绑定与 HITL Scenario Review 闭环。
 
 配套文件：
 - 权限矩阵与默认拒绝白名单：[mcp-permissions-matrix.json](mcp-permissions-matrix.json)（`schemaVersion: 2.0.0`）
@@ -12,7 +12,7 @@
 
 ## 1. 架构总览与诚实的安全边界说明
 
-所有 PA 与 `crm_sync` 均不维护独立经营状态副本，也不直连 PostgreSQL 或客户目录，统一通过 Foundry `v0.8.1` Gateway 访问当前已激活（active）的 `MDNCompany 0.3.0` release 与 projection：
+所有 PA 与 `crm_sync` 均不维护独立经营状态副本，也不直连 PostgreSQL 或客户目录，统一通过 Foundry `v0.10.0` Gateway 访问当前已激活（active）的 `MDNCompany 0.3.0` release 与 projection：
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
     Reviewer["HITL Reviewer\nsonic-operator-reviewer\nowner: sonic-reviewer"] --> Gate
     Sonic["Operator\nsonic-operator\nowner: sonic"] --> Gate
     Unknown["Unregistered clientId"] -. "403 Fail-Closed" .-> Gate
-    Gate --> Host["Foundry v0.8.1 Gateway\nOAuth Scope Gates · /mcp · /ontology/*"]
+    Gate --> Host["Foundry v0.10.0 Gateway\nOAuth Scope Gates · /mcp · /ontology/*"]
     Host --> Access["Runtime Access\nDistinct-Owner resource_grants · object_policies · property_security"]
     Access --> PG[("PostgreSQL 17\nobjects · links · scenarios · edit_history")]
 ```
@@ -40,14 +40,14 @@ flowchart LR
      - **受限经营总览函数隔离**：`GetExecutiveOverview` 始终仅返回标准视图（排除 `executive_only` 摘要与 `client_confidential` 项目）；包含受限内容的 **`GetExecutiveOverviewIncludingRestricted`** 仅对 `operator` 与 `operator_reviewer` 放行，所有 PA 与 `crm_sync` 调用均返回 `403`。
      - **单一通用递归响应脱敏器 + 非 JSON 拒绝**：对受限角色的所有放行读响应（涵盖全部 HTTP JSON 端点以及 MCP `structuredContent` 与 `content[].text` 中的每一段 JSON）统一执行递归脱敏——自动丢弃违反 `rowPolicies` 或不在 `allowedObjects` 内的对象记录（若顶层单对象违规则返回 `403`；若从 `{ items, count, blockedCount, dueSoonCount }` 列表中丢弃受限项则同步重算 `count`、`blockedCount` 与 `dueSoonCount`，消除侧信道计数残留），并将 `propertyRedactions` 字段递归置为 `null`；同时拒绝受限角色请求 `Accept: text/event-stream`（`403`），且对任何非 JSON 2xx 响应 Fail-Closed 返回 `403`。
 2. **Foundry 原生 PostgreSQL 安全策略（仅区分不同 `owner`）**：
-   - `setup-local-resident.mjs` 会幂等配置 Foundry `v0.8.1` 原生 `eigos.resource_grants`、`eigos.object_policies`、`eigos.property_security` 与 `eigos.security_memberships`，并在测试套件中对**独立 `owner`**（例如 `operator_reviewer` 的 `owner: "sonic-reviewer"` 以及独立受限测试主体）完成无外层中间件的纯 SQL 验证。
+   - `setup-local-resident.mjs` 会幂等配置 Foundry `v0.10.0` 原生 `eigos.resource_grants`、`eigos.object_policies`、`eigos.property_security` 与 `eigos.security_memberships`，并在测试套件中对**独立 `owner`**（例如 `operator_reviewer` 的 `owner: "sonic-reviewer"` 以及独立受限测试主体）完成无外层中间件的纯 SQL 验证。
    - **必须明确**：Foundry 引擎当前将原生授权主体与数据归属分区 `owner` 耦合，因此原生 PG `object_policies` / `property_security` / `resource_grants` **无法区分共享同一个 `owner: "sonic"` 的不同 PA `clientId`**，在共享账本部署中不承担多 PA 之间的角色隔离职责。
 3. **HITL Scenario Review 审批合入闭环**：
    - `pa_curator` 无法直接修改现网高影响字段，也无法直接调用 `MergeScenarioProposal` 或自审自批；必须在持久化 Scenario 内起草变更，通过 `SubmitScenarioReviewForMerge` 邀请独立主体 `sonic-reviewer`（`clientId: sonic-operator-reviewer`）核对精确 diff 快照并调用 `ApproveAndMergeScenarioReview` 原子合入。
 
 ### 已知限制与引擎特性需求（Known Limitations）
 
-- **单 Owner 主体耦合限制（`FOUNDRY-OWNER-SUBJECT-COUPLING`）**：当前 Foundry `v0.8.1` 引擎的 `resource_grants`、`object_policies`、`property_security` 与 `security_memberships` 按 `principal.owner`（即 `objects.owner` 数据分区）求值，而未按 `principal.clientId` / 独立安全主体求值。因此在单公司共享账本模式下，各 PA 角色隔离由默认拒绝 Gateway 中间件 + OAuth Scopes 承担生产强制责任。
+- **单 Owner 主体耦合限制（`FOUNDRY-OWNER-SUBJECT-COUPLING`）**：当前 Foundry `v0.10.0` 引擎在单公司单分区模式下，`resource_grants`、`object_policies`、`property_security` 与 `security_memberships` 按 `principal.owner`（或共享组织分区）求值，而未按 `principal.clientId` / 独立安全主体求值。因此在单公司共享账本模式下，各 PA 角色隔离由默认拒绝 Gateway 中间件 + OAuth Scopes 承担生产强制责任。
 - **Engine Feature Request**：
   > Decouple security subject (`principal.subject` / `clientId`) from data owner (`objects.owner`) in Foundry engine so native `resource_grants`, `object_policies`, and `property_security` enforce per-PA natively without Gateway middleware.
 
@@ -75,7 +75,7 @@ flowchart LR
 
 ## 3. Role-Scoped Typed OSDK（`scoped-osdk.mjs`）使用指南
 
-`mdn-foundry/pa/scoped-osdk.mjs` 提供绑定到 **`MDNCompany 0.3.0` + 固定 `definitionDigest` + 角色默认拒绝白名单** 的轻量客户端封装（支持 `pa_*`、`crm_sync`、`operator_reviewer`、`operator`），并可直接联动 Foundry `v0.8.1` 原生 `packages/sdk/generate.js` 输出角色裁剪版 TypeScript `Bindings`：
+`mdn-foundry/pa/scoped-osdk.mjs` 提供绑定到 **`MDNCompany 0.3.0` + 固定 `definitionDigest` + 角色默认拒绝白名单** 的轻量客户端封装（支持 `pa_*`、`crm_sync`、`operator_reviewer`、`operator`），并可直接联动 Foundry `v0.10.0` 原生 `packages/sdk/generate.js` 输出角色裁剪版 TypeScript `Bindings`：
 
 ```js
 import { createScopedOntologyClient, generateScopedTypeBindings } from './scoped-osdk.mjs';
@@ -156,7 +156,7 @@ node mdn-foundry/pa/verify-pa-mcp.mjs \
   "$PWD/mdn-foundry"
 ```
 
-验证套件在临时回环 Docker PostgreSQL 17（口令 `synthetic-only`，结束后自动清理）与真实 Foundry `v0.8.1` Gateway 上完整验证：
+验证套件在临时回环 Docker PostgreSQL 17（口令 `synthetic-only`，结束后自动清理）与真实 Foundry `v0.10.0` Gateway 上完整验证：
 1. **未注册 `clientId` Fail-Closed `403`**（HTTP 与 MCP 全路径）；
 2. **全量默认拒绝覆盖率扫描**（覆盖 `pa_sales_readonly`、`pa_delivery_readonly`、`pa_executive_readonly`、`pa_readonly`、`pa_curator`、`crm_sync`）：
    - 逐一调用不在 `allowedMcpTools` 内的全部 MCP 工具（通过服务端全量工具清单核验），断言全部返回 `403`；

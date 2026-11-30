@@ -323,7 +323,7 @@ async function seedLedger(client, seed, drainIndexing) {
           notes: org.notes,
           sourceSystem: org.provenance?.sourceSystem ?? 'operation_forge_crm',
           sourceId: org.provenance?.sourceId ?? org.id.replace(/^org-/, ''),
-          sourceVersion: org.provenance?.sourceVersion ?? 'seed:v0.8.1',
+          sourceVersion: org.provenance?.sourceVersion ?? 'seed:v0.10.0',
           occurredAt: isIsoDateTime(org.provenance?.occurredAt)
             ? org.provenance.occurredAt
             : referenceTime,
@@ -1951,7 +1951,7 @@ try {
     nextAction: '提交正式商业方案与 SLA 附件',
   });
 
-  // Drive in-process Foundry 0.8.1 Automation + ProcessNotifications runner!
+  // Drive in-process Foundry 0.10.0 Automation + ProcessNotifications runner!
   await drainAutomation(companyOwner);
 
   // Assert 1: rules state healthy & scanned

@@ -2096,7 +2096,7 @@ export const scenarioMergeAction = {
 };
 
 // ---------------------------------------------------------------------------
-// Published MDNCompany 0.3.0 Ontology Document (Foundry 0.8.1 Enriched)
+// Published MDNCompany 0.3.0 Ontology Document (Foundry 0.10.0 Enriched)
 // ---------------------------------------------------------------------------
 
 export const ontology = {

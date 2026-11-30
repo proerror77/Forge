@@ -1,12 +1,12 @@
 # MDN Foundry 公司经营与项目交付（`MDNCompany 0.3.0`）
 
-以 MDN Foundry Engine（`v0.8.1`，提交 `c84a150`）、Indexing / Object Set / Machinery / Scenario Review / Scenario Evaluation / Automate 运行时与受限 OSDK 承载独立的 `MDNCompany` Ontology。操作者与经分级授权的 PA 用它统一查看待决定事项、临近或受阻承诺、推进中商机、待验收交付物以及自有产品目标与资产清单。Forge 私有仓库持有业务定义及安装验证，Foundry 引擎沿用独立发行和升级流程。[领域术语与规范](CONTEXT.md)
+以 MDN Foundry Engine（`v0.10.0`，提交 `0e6aca9`）、Indexing / Object Set / Machinery / Scenario Review / Scenario Evaluation / Automate 运行时与受限 OSDK 承载独立的 `MDNCompany` Ontology。操作者与经分级授权的 PA 用它统一查看待决定事项、临近或受阻承诺、推进中商机、待验收交付物以及自有产品目标与资产清单。Forge 私有仓库持有业务定义及安装验证，Foundry 引擎沿用独立发行和升级流程。[领域术语与规范](CONTEXT.md)
 
 ## 系统边界
 
 ```mermaid
 flowchart LR
-    Operator["经营操作者 / Foundry Workbench"] --> Gateway["MDN Foundry Gateway (v0.8.1)"]
+    Operator["经营操作者 / Foundry Workbench"] --> Gateway["MDN Foundry Gateway (v0.10.0)"]
     PA["Scoped PA Profiles (Sales / Delivery / Executive / Curator)"] -.->|"Default-Deny Allowlist + Sanitizer + Scenario Review HITL"| Gateway
     Gateway --> Company["MDNCompany 0.3.0 · 公司经营本体"]
     Company --> Store[("公司安装专属 PostgreSQL 17")]
@@ -74,14 +74,14 @@ flowchart LR
 | `GetExecutiveOverviewIncludingRestricted` | 全量经营首页聚合 | 与 `GetExecutiveOverview` 返回结构一致，包含 `executive_only` 摘要与 `client_confidential` 项目（`disclosureContext: 'restricted_included'`）；**严格通过 Foundry Grants 与 Gateway 白名单仅授予 `operator` / `operator_reviewer`** |
 
 > **原生 Object Set API 使用指南**：
-> 日常过滤、聚合与图谱遍历优先使用 Foundry `v0.8.1` 原生端点：
+> 日常过滤、聚合与图谱遍历优先使用 Foundry `v0.10.0` 原生端点：
 > - 多态接口查询：`POST /ontology/query`（支持 `type: 'ProvenanceTracked' | 'Accountable' | 'Blockable'`）；
 > - 多跳 Search Around：`POST /ontology/services/evaluate_set`（如 `{ op: 'traverse', set: { op: 'query', query: { type: 'Blockable' } }, path: [{ link: 'blockingDependencies', as: 'Blockable' }] }`）；
 > - 原生分组聚合：`POST /ontology/services/aggregate_set`（如按 `currency` 对 `Opportunity` 做 `sum(amount)`）。
 
-## 用 Foundry `v0.8.1` 验证
+## 用 Foundry `v0.10.0` 验证
 
-本版本核对的引擎为 **Foundry `v0.8.1`**（源码提交 `c84a150`），使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
+本版本核对的引擎为 **Foundry `v0.10.0`**（源码提交 `0e6aca9`），使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
 
 从 Forge 仓库根目录打包并运行 `engine.js check`（`MDN_PACKAGE_DIR` 需为绝对路径）：
 
@@ -99,7 +99,7 @@ MDN_TEST_DATABASE_URL="postgres://postgres:synthetic-only@127.0.0.1:<port>/postg
   node mdn-foundry/verify-installation.mjs "$FOUNDRY_ENGINE_DIR"
 ```
 
-验证脚本全部使用合成数据，启动真实 Foundry `v0.8.1` Gateway HTTP 入口并在退出时自动清理临时 schema 与打包目录，覆盖核心验收用例：
+验证脚本全部使用合成数据，启动真实 Foundry `v0.10.0` Gateway HTTP 入口并在退出时自动清理临时 schema 与打包目录，覆盖核心验收用例：
 - 数据源入库与边界：`crm-submit-index-and-user-wins`、`crm-prefix-guards`、`link-crm-relationships`；
 - 规范关系与接口：`canonical-links-zero-text-dups`、`dependency-single-target-and-blockable-action`、`accountable-7-types-and-object-sets`；
 - 强约束状态机与交付闭环：`opportunity-strict-machinery`、`commercial-milestone-strict-machinery`、`authorization`、`owner-isolation`、`acceptance-evidence`、`revision-conflict`、`concurrent-submit`、`idempotency`、`version-lineage`、`commitment-1n-criteria`、`immutable-recorded-at`、`evidence-links`、`org-merge-governance`、`decision-supersedes-preserves-outcome`、`owned-products-assets-update`、`project-summary-evidence-record-and-idempotency`；

@@ -199,7 +199,7 @@ try {
     ...propertySecurityGrants(ontologyId),
   ]);
 
-  // Provision REAL Foundry v0.8.1 native object_policies, property_security & security_memberships
+  // Provision REAL Foundry v0.10.0 native object_policies, property_security & security_memberships
   await configureNativeFoundrySecurity(db, ontologyId, {
     memberships: [
       { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS] },
@@ -253,7 +253,7 @@ try {
   await once(gatewayServer, 'listening');
   const baseUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
 
-  // Server B: Pure Foundry v0.8.1 Host WITHOUT Layer 3 middleware (proves native Layer 2 PG policies/grants)
+  // Server B: Pure Foundry v0.10.0 Host WITHOUT Layer 3 middleware (proves native Layer 2 PG policies/grants)
   const nativeHost = createHostApp(config, db, capabilities, ontologyId, verifyToken);
   nativeServer = nativeHost.app.listen(0, '127.0.0.1');
   await once(nativeServer, 'listening');
@@ -544,19 +544,67 @@ try {
   assert.equal(v1Res.status, 200, JSON.stringify(v1Res));
   const v1Ref = v1Res.data;
 
+  // Fulfilled prerequisite Commitment for CommercialMilestone (required by Foundry v0.10.0 strict Machinery post-commit gating)
+  const msCommitRes = await mcpOperator.call('apply_ontology_action', {
+    action: 'RecordCommitment',
+    requestId: 'op-record-ms-commitment',
+    input: {
+      project: projectRef,
+      id: 'comm-pa-ms-stage1',
+      name: '一期结算前置验收承诺',
+      recipientOrg: orgRef,
+      ownerPerson: sonicRef,
+      dueCondition: '完成一期合同启动并获客户书面确认',
+      criterion: '客户书面确认一期启动包',
+      scopeEvidence: source('scope', 'sow-stage1-v1'),
+    },
+  });
+  assert.equal(msCommitRes.status, 200, JSON.stringify(msCommitRes));
+  const msCommitmentRef = msCommitRes.data;
+  const msCommitInitial = (await mcpOperator.call('ontology_read_object', { object: msCommitmentRef })).data;
+  const msDeliveryRes = await mcpOperator.call('apply_ontology_action', {
+    action: 'SubmitDeliverable',
+    requestId: 'op-ms-submit-v1',
+    input: {
+      commitment: msCommitmentRef,
+      expectedRevision: msCommitInitial.revision,
+      version: 'v1',
+      name: '一期启动交付包 v1',
+      artifactRef: 'synthetic:artifact/ms-stage1-v1',
+      verification: source('internal-verification', 'ms-stage1-v1-check'),
+    },
+  });
+  assert.equal(msDeliveryRes.status, 200, JSON.stringify(msDeliveryRes));
+  const msCommitAfterSubmit = (await mcpOperator.call('ontology_read_object', { object: msCommitmentRef })).data;
+  const msAcceptRes = await mcpOperator.call('apply_ontology_action', {
+    action: 'RecordAcceptance',
+    requestId: 'op-ms-accept-v1',
+    input: {
+      commitment: msCommitmentRef,
+      delivery: msDeliveryRes.data,
+      expectedRevision: msCommitAfterSubmit.revision,
+      result: 'accepted',
+      reviewerPerson: contactRef,
+      authorityBasis: '示例 SOW 一期启动验收条款',
+      decisionEvidence: source('acceptance', 'ms-stage1-accepted-v1'),
+    },
+  });
+  assert.equal(msAcceptRes.status, 200, JSON.stringify(msAcceptRes));
+
   // CommercialMilestone with sensitive amount / invoiceRef / paymentEvidenceRef
   const msRes = await mcpOperator.call('apply_ontology_action', {
     action: 'RecordCommercialMilestone',
     requestId: 'op-rec-ms-1',
     input: {
       project: projectRef,
+      commitment: msCommitmentRef,
       id: 'ms-pa-stage1',
       name: '第一期商业结算节点',
       contractRef: 'synthetic:sow/stage-1',
-      triggerCondition: '签约后首付',
+      triggerCondition: '一期启动交付包验收通过后结算',
       amount: 50000,
       currency: 'USD',
-      requiresAcceptedCommitment: false,
+      requiresAcceptedCommitment: true,
     },
   });
   assert.equal(msRes.status, 200, JSON.stringify(msRes));
@@ -2140,7 +2188,7 @@ try {
       name: '现网旧格式接口阻塞登记',
       kind: 'requires_input',
       target: projectRef,
-      reason: '验证旧格式接口调用归一化至 0.8.1 结构化调用',
+      reason: '验证旧格式接口调用归一化至 0.10.0 结构化调用',
       project: projectRef,
     },
   }, 'token-curator');

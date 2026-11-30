@@ -13,7 +13,7 @@ ManDoNothing 用 `MDNCompany 0.3.0` 统一管理客户关系、商机推进、�
 | `ProvenanceTracked` | 统一来源系统、来源标识、来源版本、发生时间、不可变首次记录时间（`recordedAt`）、最后更新时间（`updatedAt`）与确认状态（`confirmationState`） | `Project`、`Commitment`、`Evidence`、`Organization`、`Person`、`Opportunity`、`WorkItem`、`Dependency`、`Decision`、`Asset`、`ProjectSummary`、`CommercialMilestone`（12 类） |
 | `Accountable` | 无冗余文本属性，声明规范责任人链接 `accountablePerson → Person`（`cardinality: 'one', required: false`） | `Project`、`Commitment`、`Opportunity`、`WorkItem`、`Decision`、`Dependency`、`Asset`（7 类） |
 | `Blockable` | 可被前置依赖或阻塞关系阻断的对象接口，声明 `blockingDependencies → Dependency` 反向链接与 `recordBlocker` 接口 Action（映射至 `RecordDependency.blockedTarget`） | `Commitment`、`WorkItem`、`Project`、`CommercialMilestone`（4 类） |
-| `Scenario` | Foundry `v0.8.1` 原生提案审阅接口，配合 `OntologyScenario` 支撑 HITL `Scenario Review` + `MergeScenarioProposal` 闭环 | `OntologyScenario` |
+| `Scenario` | Foundry `v0.10.0` 原生提案审阅接口，配合 `OntologyScenario` 支撑 HITL `Scenario Review` + `MergeScenarioProposal` 闭环 | `OntologyScenario` |
 | `ProcessLog` | Foundry Machinery 不可变流程日志接口 | `CommitmentStateLog`、`DecisionStatusLog`、`OpportunityStageLog`、`CommercialMilestoneStatusLog`（4 类） |
 
 ### Canonical ID 规范

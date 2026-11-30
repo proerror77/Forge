@@ -1144,7 +1144,7 @@ async function main() {
   const manifestPath = join(installDir, 'installation.json');
   const runtimePolicyPath = join(runtimeDir, 'mcp-permissions-matrix.json');
   const envContent = [
-    '# MDNCompany 0.3.0 (Foundry 0.8.1) local resident runtime environment (chmod 600, never commit to git)',
+    '# MDNCompany 0.3.0 (Foundry 0.10.0) local resident runtime environment (chmod 600, never commit to git)',
     `MDN_COMPANY_HOME=${opts.homeDir}`,
     `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
     `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,
@@ -1189,7 +1189,7 @@ async function main() {
     mcpClientFiles[alias] = clientFile;
   }
 
-  // 4. Package MDNCompany 0.3.0 (Foundry 0.8.1) into ~/.mdn-company/installation/ and copy runtime files into ~/.mdn-company/runtime/
+  // 4. Package MDNCompany 0.3.0 (Foundry 0.10.0) into ~/.mdn-company/installation/ and copy runtime files into ~/.mdn-company/runtime/
   const packagedManifest = execFileSync(
     process.execPath,
     [join(mdnFoundryDir, 'package-installation.mjs'), opts.engineDir, installDir],
@@ -1256,7 +1256,7 @@ async function main() {
   assertNoTempWorktreeRef('runtime/sync/sales-lookup.mjs', await readFile(runtimeSalesLookupDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/collect-comm-intake.mjs', await readFile(runtimeCommIntakeDst, 'utf8'));
 
-  // 5. Load Foundry 0.8.1 engine helpers and start/reuse persistent PostgreSQL 17 container
+  // 5. Load Foundry 0.10.0 engine helpers and start/reuse persistent PostgreSQL 17 container
   const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
   const engineRequire = createRequire(resolve(opts.engineDir, 'apps/gateway/host.js'));
   const importEngineDep = async name => import(pathToFileURL(engineRequire.resolve(name)).href);
@@ -1280,7 +1280,7 @@ async function main() {
 
   const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl, pgContainer, pgVolume);
 
-  // 6. Initialize/upgrade DB schema (0.3.0 -> 0.8.1 idempotent), publish MDNCompany 0.3.0, configure grants + native security
+  // 6. Initialize/upgrade DB schema (0.3.0/0.8.1 -> 0.10.0 idempotent), publish MDNCompany 0.3.0, configure grants + native security
   process.env.DATABASE_URL = databaseUrl;
   process.env.EIGOS_PG_SCHEMA = pgSchema;
   const installation = await loadInstallation(manifestPath);
@@ -1366,7 +1366,7 @@ async function main() {
     ];
     await setGrants(db, reviewerOwner, reviewerGrants);
 
-    // Provision native Foundry v0.8.1 row-level (`object_policies`), property-level (`property_security`),
+    // Provision native Foundry v0.10.0 row-level (`object_policies`), property-level (`property_security`),
     // and security group memberships (`security_memberships`)
     await configureNativeFoundrySecurity(db, ontologyId, {
       memberships: [
