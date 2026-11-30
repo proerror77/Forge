@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -19,8 +19,10 @@ import {
   buildIntakePlan,
   classifyConversationRules,
   collectAndIngest,
+  evaluateUnmatchedGroupPreFilter,
   extractGmailBody,
   matchFoundryEntity,
+  resolveJevClassification,
   validateIntakeInputInvariants,
 } from './collect-comm-intake.mjs';
 import {
@@ -165,6 +167,7 @@ function buildFourChannelFixture({ includeGmail = true, gmailError = null } = {}
           peerName: 'NOVA 线上交付支持群',
           partnerNames: ['NOVA 运维'],
           peerIds: ['oc_novafault002', 'ou_novafault002'],
+          isGroup: true,
           occurredAt: '2026-11-30T01:25:00Z',
           messages: [
             {
@@ -670,6 +673,125 @@ async function runLiveFoundryAutomateE2E(workDir, seed, fixture) {
     assert.equal(run2.executedWrites, 0);
     assert.equal(run2.skippedCheckpoint, 5);
 
+    // Live PG17 hardening check: unmatched community/lifestyle groups are pre-filtered (and archived cleanly under --include-noise),
+    // while matched client group passes through and NOVA delivery_issue stays escalated without false Decisions!
+    const polishFixturePath = join(workDir, 'live-polish-fixture.json');
+    const polishCheckpointPath = join(workDir, 'live-polish-checkpoint.json');
+    const pluginGroupOnlyPath = join(workDir, 'live-plugin-group-only.json');
+    const pluginGroupItem = {
+      id: 'fs-plugin-qa-01',
+      chatId: 'oc_pluginqa001',
+      peerName: '多维表格插件交流群',
+      partnerNames: ['群友小王'],
+      peerIds: ['oc_pluginqa001', 'ou_pluginuser01'],
+      isGroup: true,
+      occurredAt: '2026-11-30T02:10:00Z',
+      messages: [
+        {
+          id: 'fs-pq-1',
+          sender: '群友小王',
+          senderId: 'ou_pluginuser01',
+          text: '多维表格插件同步接口 503 不可用并且持续报错崩溃，大家遇到过这个线上异常吗？',
+          occurredAt: '2026-11-30T02:10:00Z',
+          direction: 'inbound',
+        },
+      ],
+    };
+    const polishFixture = {
+      channels: {
+        feishu_im: [pluginGroupItem],
+        wechat: [
+          {
+            id: 'wx-lifestyle-grp-01',
+            username: '88776655@chatroom',
+            peerName: '泰拳训练门店群',
+            isGroup: true,
+            occurredAt: '2026-11-30T02:12:00Z',
+            messages: [
+              {
+                id: 'wx-lg-1',
+                sender: '教练',
+                text: '今晚七点泰拳团课照常开课，门店群福利报名',
+                occurredAt: '2026-11-30T02:12:00Z',
+                direction: 'inbound',
+              },
+            ],
+          },
+          {
+            id: 'wx-meishe-grp-01',
+            username: '88776644@chatroom',
+            peerName: '美设国际物流项目推进群',
+            isGroup: true,
+            occurredAt: '2026-11-30T02:15:00Z',
+            messages: [
+              {
+                id: 'wx-mg-1',
+                sender: '美设项目经理',
+                text: '美设国际物流试点报价单和 SOW 确认一下明天拉会评审',
+                occurredAt: '2026-11-30T02:15:00Z',
+                direction: 'inbound',
+              },
+            ],
+          },
+        ],
+      },
+    };
+    await writeFile(polishFixturePath, JSON.stringify(polishFixture, null, 2), 'utf8');
+    await writeFile(pluginGroupOnlyPath, JSON.stringify({ channels: { feishu_im: [pluginGroupItem] } }, null, 2), 'utf8');
+
+    const polishDefaultRun = await runCollectorCli([
+      '--apply',
+      '--gateway', baseUrl,
+      '--token', 'token-crm',
+      '--fixture', polishFixturePath,
+      '--checkpoint', polishCheckpointPath,
+      '--overrides', emptyOverridesPath,
+      '--known-contacts', emptyKnownPath,
+      '--classifier', 'rules',
+    ]);
+    assert.equal(polishDefaultRun.status, 'ok');
+    assert.equal(polishDefaultRun.skippedPreFilter, 2, 'Expected both unmatched community/lifestyle groups pre-filtered');
+    assert(
+      polishDefaultRun.skippedPreFilterDetails.every(item => item.reason === 'unmatched_community_or_lifestyle_group'),
+      `Unexpected pre-filter reasons: ${JSON.stringify(polishDefaultRun.skippedPreFilterDetails)}`,
+    );
+    assert.equal(polishDefaultRun.executedWrites, 1, 'Matched client WeChat group must pass through');
+    assert.equal(polishDefaultRun.executedIngests[0].matchedOrganizationId, MEISHE_ORG_ID);
+    await drainAutomation();
+
+    // Even with --include-noise, 多维表格插件交流群 MUST archive as service (archived_noise) and create ZERO Decisions
+    const pluginNoiseRun = await runCollectorCli([
+      '--apply',
+      '--include-noise',
+      '--gateway', baseUrl,
+      '--token', 'token-crm',
+      '--fixture', pluginGroupOnlyPath,
+      '--overrides', emptyOverridesPath,
+      '--known-contacts', emptyKnownPath,
+      '--classifier', 'rules',
+    ]);
+    assert.equal(pluginNoiseRun.status, 'ok');
+    assert.equal(pluginNoiseRun.executedWrites, 1);
+    assert.equal(pluginNoiseRun.executedIngests[0].relationshipClass, 'service');
+    assert.equal(pluginNoiseRun.executedIngests[0].matchedOrganizationId, null);
+    await drainAutomation();
+
+    const pluginIntakeId = pluginNoiseRun.executedIngests[0].resultRef.id;
+    const [pluginIntakeObj] = (
+      await opCall('/ontology/query', { query: { type: 'CommunicationIntake', where: { id: pluginIntakeId } } })
+    ).items;
+    assert.equal(pluginIntakeObj?.properties?.relationshipClass, 'service');
+    assert.equal(pluginIntakeObj?.properties?.triageState, 'archived_noise');
+
+    const decisionsAfterPolish = (
+      await opCall('/ontology/query', { query: { type: 'Decision', where: { status: 'pending' } } })
+    ).items.filter(d => d.ref.id.startsWith('dec-intake-'));
+    assert.equal(
+      decisionsAfterPolish.length,
+      2,
+      `Unmatched community group must not create false Decision; got ${decisionsAfterPolish.length}`,
+    );
+
     return {
       mode: 'live_pg17_foundry_automate_executed',
       intakesCount: intakes.length,
@@ -678,6 +800,8 @@ async function runLiveFoundryAutomateE2E(workDir, seed, fixture) {
       novaNewOppId: autoCreatedNovaOpp.ref.id,
       escalatedDecisionsCount: intakeDecisions.length,
       secondRunIdempotentZeroWrites: true,
+      unmatchedCommunityGroupArchivedZeroDecision: true,
+      matchedClientGroupPassedThrough: true,
     };
   } finally {
     if (server) await new Promise(resolveClose => server.close(resolveClose));
@@ -1089,6 +1213,393 @@ try {
   mockGw = null;
 
   // =========================================================================
+  // Suite F: Production Hardening Refinements (delivery_issue org guard, group pre-filter, Gmail metadata-first/concurrency=4, wx history fallback)
+  // =========================================================================
+
+  // F1: delivery_issue strictly requires matchedOrganization (rules + Jev structured integration)
+  const pluginQaConv = {
+    channel: 'feishu_im',
+    rawKey: 'fs:oc_plugin_qa_unit',
+    rawSourceRef: 'oc_plugin_qa_unit',
+    occurredAt: '2026-11-30T03:00:00Z',
+    peerName: '多维表格插件交流群',
+    subject: '多维表格插件交流群',
+    peerIds: ['oc_plugin_qa_unit'],
+    peerDomains: [],
+    isGroup: true,
+    messages: [
+      {
+        id: 'pq-1',
+        sender: '路人甲',
+        text: '请问这个多维表格插件导入数据 503 不可用且持续报错崩溃怎么排查？',
+        occurredAt: '2026-11-30T03:00:00Z',
+        direction: 'inbound',
+      },
+    ],
+  };
+  const pluginQaMatch = matchFoundryEntity(pluginQaConv, seedGraph);
+  assert.equal(pluginQaMatch.matchedOrganization, null);
+  assert.equal(pluginQaMatch.matchedOpportunity, null);
+
+  const pluginQaRuleClass = classifyConversationRules(pluginQaConv, pluginQaMatch);
+  assert.notEqual(pluginQaRuleClass.relationshipClass, 'delivery_issue', 'Unmatched community group MUST NOT emit delivery_issue');
+  assert.equal(pluginQaRuleClass.relationshipClass, 'service');
+  assert.equal(pluginQaRuleClass.sellerSide, false);
+  assert.equal(pluginQaRuleClass.actionableSales, false);
+
+  const jevDowngradedExplicit = resolveJevClassification(
+    { conv: pluginQaConv, match: pluginQaMatch },
+    { relChoice: 'delivery_issue', relConf: 0.88, sellerVal: 0.12, oppVal: 0.05, deliveryVal: 0.91 },
+  );
+  assert.notEqual(jevDowngradedExplicit.relationshipClass, 'delivery_issue');
+  assert.equal(jevDowngradedExplicit.relationshipClass, 'service');
+  assert.equal(jevDowngradedExplicit.sellerSide, false);
+  assert.equal(jevDowngradedExplicit.actionableSales, false);
+
+  const jevUnmatchedHighDelivery = resolveJevClassification(
+    { conv: pluginQaConv, match: pluginQaMatch },
+    { relChoice: 'unknown', relConf: 0.72, sellerVal: 0.2, oppVal: 0.1, deliveryVal: 0.86 },
+  );
+  assert.notEqual(jevUnmatchedHighDelivery.relationshipClass, 'delivery_issue');
+  assert.equal(jevUnmatchedHighDelivery.relationshipClass, 'unknown');
+  assert.equal(jevUnmatchedHighDelivery.sellerSide, false);
+
+  const novaOrgObj = seedGraph.organizations.find(o => o.ref.id === NOVA_ORG_ID);
+  assert(novaOrgObj, 'Expected NOVA org in seed graph');
+  const novaDeliveryConv = {
+    channel: 'feishu_im',
+    rawKey: 'fs:oc_nova_delivery_unit',
+    rawSourceRef: 'oc_nova_delivery_unit',
+    occurredAt: '2026-11-30T03:05:00Z',
+    peerName: 'NOVA 线上交付支持群',
+    subject: 'NOVA 线上交付支持群',
+    peerIds: ['oc_nova_delivery_unit'],
+    peerDomains: [],
+    isGroup: true,
+    messages: [
+      {
+        id: 'nd-1',
+        sender: 'NOVA 运维',
+        text: '暖哇生产环境服务中断报错 503 不可用，请立刻排查！',
+        occurredAt: '2026-11-30T03:05:00Z',
+        direction: 'inbound',
+      },
+    ],
+  };
+  const novaDeliveryMatch = matchFoundryEntity(novaDeliveryConv, seedGraph);
+  assert.equal(novaDeliveryMatch.matchedOrganization?.ref?.id, NOVA_ORG_ID);
+  const novaDeliveryRuleClass = classifyConversationRules(novaDeliveryConv, novaDeliveryMatch);
+  assert.equal(novaDeliveryRuleClass.relationshipClass, 'delivery_issue');
+  assert.equal(novaDeliveryRuleClass.sellerSide, false);
+  const novaDeliveryJevClass = resolveJevClassification(
+    { conv: novaDeliveryConv, match: novaDeliveryMatch },
+    { relChoice: 'existing_client', relConf: 0.85, sellerVal: 0.6, oppVal: 0.15, deliveryVal: 0.8 },
+  );
+  assert.equal(novaDeliveryJevClass.relationshipClass, 'delivery_issue');
+  assert.equal(novaDeliveryJevClass.sellerSide, false);
+  assert.equal(novaDeliveryJevClass.actionableSales, false);
+
+  // F2: Layer 1 pre-filter for unmatched community/lifestyle/WeChat groups vs matched client groups & strong-sales WeChat groups
+  const fdeClientOrgId = 'org-acc_recvvnHKh3otnR';
+  const groupCases = [
+    pluginQaConv,
+    {
+      channel: 'wechat',
+      rawKey: 'wx:77112233@chatroom',
+      rawSourceRef: '77112233@chatroom',
+      occurredAt: '2026-11-30T03:06:00Z',
+      peerName: 'Muay Thai 泰拳门店群',
+      subject: 'Muay Thai 泰拳门店群',
+      peerIds: ['77112233@chatroom'],
+      peerDomains: [],
+      isGroup: true,
+      messages: [{ id: 'g1', text: '周六泰拳课报名接龙', occurredAt: '2026-11-30T03:06:00Z', direction: 'inbound' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:77112234@chatroom',
+      rawSourceRef: '77112234@chatroom',
+      occurredAt: '2026-11-30T03:07:00Z',
+      peerName: '周末老友闲聊群',
+      subject: '周末老友闲聊群',
+      peerIds: ['77112234@chatroom'],
+      peerDomains: [],
+      isGroup: true,
+      messages: [{ id: 'g2', text: '下周去哪聚会呀', occurredAt: '2026-11-30T03:07:00Z', direction: 'inbound' }],
+    },
+    {
+      channel: 'feishu_im',
+      rawKey: 'fs:oc_supplier_api_relay',
+      rawSourceRef: 'oc_supplier_api_relay',
+      occurredAt: '2026-11-30T03:08:00Z',
+      peerName: '直连｜API中转客服群',
+      subject: '直连｜API中转客服群',
+      peerIds: ['oc_supplier_api_relay'],
+      peerDomains: [],
+      isGroup: true,
+      messages: [{ id: 'g3', text: '线路已恢复正常', occurredAt: '2026-11-30T03:08:00Z', direction: 'inbound' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:77112235@chatroom',
+      rawSourceRef: '77112235@chatroom',
+      occurredAt: '2026-11-30T03:09:00Z',
+      peerName: '新制造AI试点对接群',
+      subject: '新制造AI试点对接群',
+      peerIds: ['77112235@chatroom'],
+      peerDomains: [],
+      isGroup: true,
+      messages: [
+        { id: 'g4', text: '请尽快发一下报价单和 SOW 合同，我们本周准备立项', occurredAt: '2026-11-30T03:09:00Z', direction: 'inbound' },
+      ],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:77112236@chatroom',
+      rawSourceRef: '77112236@chatroom',
+      occurredAt: '2026-11-30T03:10:00Z',
+      peerName: 'FDE✘project',
+      subject: 'FDE✘project',
+      peerIds: ['77112236@chatroom'],
+      peerDomains: [],
+      isGroup: true,
+      messages: [
+        { id: 'g5', text: '长沙烟火工厂这边想推进一下二期 AI 试点方案报价', occurredAt: '2026-11-30T03:10:00Z', direction: 'inbound' },
+      ],
+    },
+    novaDeliveryConv,
+  ];
+
+  const groupPreFilterDirect = evaluateUnmatchedGroupPreFilter(groupCases[1], {
+    matchedOrganization: null,
+    matchedOpportunity: null,
+    ambiguous: false,
+  });
+  assert.equal(groupPreFilterDirect.matched, true);
+  assert.equal(groupPreFilterDirect.reasonCode, 'unmatched_community_or_lifestyle_group');
+
+  const groupPlanDefault = await buildIntakePlan({
+    conversations: groupCases,
+    graph: seedGraph,
+    includeNoise: false,
+    classifier: 'rules',
+    allowRemoteJev: false,
+  });
+  assert.equal(groupPlanDefault.skippedPreFilter.length, 4, 'Expected 4 unmatched community/lifestyle/WeChat groups pre-filtered');
+  assert(
+    groupPlanDefault.skippedPreFilter.every(s => s.reason === 'unmatched_community_or_lifestyle_group'),
+    `Expected unmatched_community_or_lifestyle_group reason for all 4: ${JSON.stringify(groupPlanDefault.skippedPreFilter)}`,
+  );
+  assert.equal(groupPlanDefault.planned.length, 3, 'Expected 3 surviving groups (strong-sales WeChat + FDE client + NOVA delivery)');
+  assert(
+    groupPlanDefault.planned.some(p => p.input.matchedOrganization?.id === fdeClientOrgId),
+    'Matched client group FDE✘project must pass through',
+  );
+  assert(
+    groupPlanDefault.planned.some(
+      p => p.input.matchedOrganization?.id === NOVA_ORG_ID && p.input.relationshipClass === 'delivery_issue',
+    ),
+    'Matched NOVA group reporting delivery fault must remain delivery_issue',
+  );
+  assert(
+    groupPlanDefault.planned.some(
+      p => p.input.channel === 'wechat' && p.input.matchedOrganization === undefined && p.input.relationshipClass === 'lead',
+    ),
+    'Unmatched WeChat group with strong sales keywords (报价/SOW/合同/立项) must pass through as lead',
+  );
+
+  const groupPlanIncludeNoise = await buildIntakePlan({
+    conversations: groupCases,
+    graph: seedGraph,
+    includeNoise: true,
+    classifier: 'rules',
+    allowRemoteJev: false,
+  });
+  assert.equal(groupPlanIncludeNoise.skippedPreFilter.length, 0, '--include-noise must override group pre-filter');
+  assert.equal(groupPlanIncludeNoise.planned.length, 7);
+  const pluginPlannedUnderNoise = groupPlanIncludeNoise.planned.find(p => p.input.peerLabel.includes('多维表格插件交流群'));
+  assert(pluginPlannedUnderNoise, 'Expected 多维表格插件交流群 in --include-noise plan');
+  assert.equal(pluginPlannedUnderNoise.input.relationshipClass, 'service');
+  assert.equal(pluginPlannedUnderNoise.input.sellerSide, false);
+
+  // F3: Gmail metadata-first pre-filter + bounded concurrency (4)
+  const mockGmailLogPath = join(workDir, 'mock-gmail-calls.jsonl');
+  const mockGmailBridgePath = join(workDir, 'mock_gws_bridge.py');
+  await writeFile(
+    mockGmailBridgePath,
+    `#!/usr/bin/env python3
+import base64, json, os, sys, time
+
+log_path = os.environ["MOCK_GMAIL_LOG"]
+args = sys.argv[1:]
+params = json.loads(args[args.index("--params") + 1]) if "--params" in args else {}
+now_ms = int(time.time() * 1000)
+old_ms = now_ms - 72 * 3600 * 1000
+
+def b64u(s):
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+MESSAGES = {
+    "gm_draft": {"id": "gm_draft", "threadId": "th_draft", "labelIds": ["DRAFT"], "internalDate": str(now_ms - 1000), "headers": [{"name": "From", "value": "alice@client.example"}, {"name": "Subject", "value": "Draft proposal"}]},
+    "gm_spam": {"id": "gm_spam", "threadId": "th_spam", "labelIds": ["SPAM"], "internalDate": str(now_ms - 1000), "headers": [{"name": "From", "value": "promo@spam.example"}, {"name": "Subject", "value": "Spam"}]},
+    "gm_old": {"id": "gm_old", "threadId": "th_old", "labelIds": ["INBOX"], "internalDate": str(old_ms), "headers": [{"name": "From", "value": "old@client.example"}, {"name": "Subject", "value": "Old inquiry"}]},
+    "gm_bulk_sender": {"id": "gm_bulk_sender", "threadId": "th_bulk1", "labelIds": ["INBOX"], "internalDate": str(now_ms - 1000), "headers": [{"name": "From", "value": "no-reply@cursor.com"}, {"name": "Subject", "value": "Monthly invoice"}]},
+    "gm_bulk_list": {"id": "gm_bulk_list", "threadId": "th_bulk2", "labelIds": ["INBOX"], "internalDate": str(now_ms - 1000), "headers": [{"name": "From", "value": "news@vendor.example"}, {"name": "Subject", "value": "Product update"}, {"name": "List-Unsubscribe", "value": "<mailto:unsub@vendor.example>"}]},
+    "gm_real_1": {"id": "gm_real_1", "threadId": "th_real1", "labelIds": ["INBOX"], "internalDate": str(now_ms - 3000), "headers": [{"name": "From", "value": "Jane Doe <jane@acme-mfg.example>"}, {"name": "To", "value": "sonic@mandonothing.com"}, {"name": "Subject", "value": "Pilot Proposal Inquiry"}], "body": "Hi Sonic, please share a pilot proposal and quote."},
+    "gm_real_2": {"id": "gm_real_2", "threadId": "th_real2", "labelIds": ["INBOX"], "internalDate": str(now_ms - 2000), "headers": [{"name": "From", "value": "Bob Lin <bob@beta-tech.example>"}, {"name": "To", "value": "sonic@mandonothing.com"}, {"name": "Subject", "value": "Agent SOW Follow-up"}], "body": "Ready to review SOW next week."},
+    "gm_real_3": {"id": "gm_real_3", "threadId": "th_real3", "labelIds": ["INBOX"], "internalDate": str(now_ms - 1000), "headers": [{"name": "From", "value": "Carol Wu <carol@gamma-io.example>"}, {"name": "To", "value": "sonic@mandonothing.com"}, {"name": "Subject", "value": "Workshop Pricing"}], "body": "Can we schedule an AI workshop and pricing review?"},
+}
+
+t0 = time.time()
+if "getProfile" in args:
+    out = {"emailAddress": "sonic@mandonothing.com"}
+elif "list" in args:
+    out = {"messages": [{"id": k} for k in MESSAGES.keys()]}
+elif "get" in args:
+    time.sleep(0.12)
+    mid = params["id"]
+    fmt = params.get("format")
+    m = MESSAGES[mid]
+    if fmt == "metadata":
+        out = {"id": m["id"], "threadId": m["threadId"], "labelIds": m["labelIds"], "internalDate": m["internalDate"], "payload": {"headers": m["headers"]}}
+    else:
+        out = {"id": m["id"], "threadId": m["threadId"], "labelIds": m["labelIds"], "internalDate": m["internalDate"], "payload": {"mimeType": "text/plain", "headers": m["headers"], "body": {"data": b64u(m.get("body", ""))}}}
+else:
+    raise SystemExit(2)
+t1 = time.time()
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"args": args[:4], "params": params, "start": t0, "end": t1}) + "\\n")
+print(json.dumps(out))
+`,
+    'utf8',
+  );
+
+  const gmailHardeningReport = await runCollectorCli(
+    [
+      '--dry-run',
+      '--channels', 'gmail',
+      '--classifier', 'rules',
+      '--overrides', emptyOverridesPath,
+      '--known-contacts', emptyKnownPath,
+    ],
+    {
+      MDN_GWS_BRIDGE: mockGmailBridgePath,
+      MOCK_GMAIL_LOG: mockGmailLogPath,
+      MDN_COMPANY_HOME: workDir,
+      MDN_CRM_SYNC_TOKEN: '',
+    },
+  );
+  assert.equal(gmailHardeningReport.status, 'ok');
+  assert.equal(gmailHardeningReport.collectedCountsByChannel.gmail, 3, 'Only 3 surviving human in-window Gmail threads expected');
+
+  const gmailCallEntries = (await readFile(mockGmailLogPath, 'utf8'))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  const metadataCalls = gmailCallEntries.filter(e => e.params?.format === 'metadata');
+  const fullCalls = gmailCallEntries.filter(e => e.params?.format === 'full');
+  assert.equal(metadataCalls.length, 8, `Expected 8 metadata calls, got ${metadataCalls.length}`);
+  assert.deepEqual(
+    metadataCalls[0].params.metadataHeaders,
+    ['From', 'To', 'Cc', 'Subject', 'Auto-Submitted', 'List-Id', 'List-Unsubscribe', 'Precedence'],
+  );
+  assert.deepEqual(
+    fullCalls.map(c => c.params.id).sort(),
+    ['gm_real_1', 'gm_real_2', 'gm_real_3'],
+    'Bulk, draft, spam, and out-of-window Gmail items MUST NEVER trigger format=full fetch',
+  );
+  // Sweep-line peak concurrency over metadata/full fetch intervals: must be bounded <= 4 and parallel >= 2
+  const intervalEvents = [];
+  for (const call of [...metadataCalls, ...fullCalls]) {
+    intervalEvents.push([call.start, 1], [call.end, -1]);
+  }
+  intervalEvents.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let curConc = 0;
+  let peakConc = 0;
+  for (const [, delta] of intervalEvents) {
+    curConc += delta;
+    if (curConc > peakConc) peakConc = curConc;
+  }
+  assert(peakConc >= 2 && peakConc <= 4, `Expected Gmail fetch concurrency in [2..4], observed peak=${peakConc}`);
+
+  // F4: WeChat wx history fallback to chatName when wx history <user> fails
+  const mockWxLogPath = join(workDir, 'mock-wx-calls.jsonl');
+  const mockWxPath = join(workDir, 'mock-wx.mjs');
+  await writeFile(
+    mockWxPath,
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(process.env.MOCK_WX_LOG, JSON.stringify(args) + '\\n');
+const nowSec = Math.floor(Date.now() / 1000) - 300;
+if (args[0] === 'sessions') {
+  console.log(JSON.stringify({
+    sessions: [
+      { username: 'wxid_fallback_ok', chat: '王总商务对接', is_group: false, timestamp: nowSec },
+      { username: 'wxid_both_fail', chat: '离线客户', is_group: false, timestamp: nowSec, summary: '请发一下方案报价单' },
+      { username: 'same_id_only', chat: 'same_id_only', is_group: false, timestamp: nowSec, summary: '请发一下报价' },
+    ],
+  }));
+  process.exit(0);
+}
+if (args[0] === 'history') {
+  const target = args[1];
+  if (target === '王总商务对接') {
+    console.log(JSON.stringify({
+      messages: [
+        { id: 'wx-fb-1', sender: '王总商务对接', content: '你好，我们想确认 AI 试点方案和报价单', timestamp: nowSec, is_self: false },
+      ],
+    }));
+    process.exit(0);
+  }
+  console.error('history lookup failed for ' + target);
+  process.exit(1);
+}
+process.exit(1);
+`,
+    'utf8',
+  );
+  await chmod(mockWxPath, 0o755);
+
+  const wxFallbackReport = await runCollectorCli(
+    [
+      '--dry-run',
+      '--channels', 'wechat',
+      '--classifier', 'rules',
+      '--overrides', emptyOverridesPath,
+      '--known-contacts', emptyKnownPath,
+    ],
+    {
+      MDN_WX_BIN: mockWxPath,
+      MOCK_WX_LOG: mockWxLogPath,
+      MDN_COMPANY_HOME: workDir,
+      MDN_CRM_SYNC_TOKEN: '',
+    },
+  );
+  assert.equal(wxFallbackReport.status, 'ok');
+  assert.equal(wxFallbackReport.collectedCountsByChannel.wechat, 3);
+  const wxHistoryTargets = (await readFile(mockWxLogPath, 'utf8'))
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line))
+    .filter(argv => argv[0] === 'history')
+    .map(argv => argv[1]);
+  assert.deepEqual(
+    wxHistoryTargets,
+    ['wxid_fallback_ok', '王总商务对接', 'wxid_both_fail', '离线客户', 'same_id_only'],
+    `Unexpected wx history call sequence: ${JSON.stringify(wxHistoryTargets)}`,
+  );
+  const wxWarnings = wxFallbackReport.channelWarnings.wechat ?? [];
+  assert.equal(wxWarnings.length, 2, `Expected exactly 2 warnings (excluding recovered 王总商务对接), got ${JSON.stringify(wxWarnings)}`);
+  assert(!wxWarnings.some(w => w.includes('王总商务对接')), 'Recovered fallback session must NOT emit warning');
+  assert(
+    wxFallbackReport.plannedPayloads.some(p => p.input.topicSummary.includes('AI 试点方案和报价单')),
+    'Recovered wx history message must be collected',
+  );
+
+  // =========================================================================
   // Suite E: Live Loopback PG17 + Foundry Gateway + Automate Gate 8 (auto-enabled when ontology has IngestCommunicationIntake)
   // =========================================================================
   const ontologySource = await readFile(join(foundryDir, 'ontology.mjs'), 'utf8');
@@ -1121,6 +1632,7 @@ try {
       liveGraphEntityMatchingMeisheNovaAmbiguous: true,
       partialChannelFailureWatermarkIsolation: true,
       idempotentCheckpointAndThreadAppend: true,
+      hardeningDeliveryOrgGuardGroupPrefilterGmailMetadataWxFallback: true,
     },
     liveFoundryAutomate: liveAutomateSummary,
   };
