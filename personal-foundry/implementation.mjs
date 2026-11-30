@@ -1213,6 +1213,9 @@ function createTaskImpl(
 
   return context.edit(taskRef, async graph => {
     const [prior] = await graph.queryAll({ type: 'Task', where: { id: taskId } });
+    if (prior && TASK_TERMINAL.has(prior.properties.status)) {
+      return taskRef;
+    }
     if (!prior) {
       await graph.create(
         taskRef,
@@ -1359,6 +1362,9 @@ function scheduleEventImpl(
 
   return context.edit(evRef, async graph => {
     const [prior] = await graph.queryAll({ type: 'Event', where: { id: evId } });
+    if (prior && EVENT_TERMINAL.has(prior.properties.status)) {
+      return evRef;
+    }
     if (!prior) {
       await graph.create(
         evRef,
