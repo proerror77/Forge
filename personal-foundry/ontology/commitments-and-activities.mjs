@@ -22,6 +22,7 @@ import {
   sharedProp,
   shortText,
   sourceSystemSchema,
+  statusGuard,
   text,
   timeWindowInputSchema,
   timestamp,
@@ -225,9 +226,10 @@ export const commitmentsObjectTypes = [
   {
     apiName: 'Event',
     displayName: '活动安排（Event）',
-    description: '占用具体时间窗口（TimeWindow）的约会、聚餐、训练、出行或工作时段；分别追踪时间确认状态（timeStatus）与地点确认状态（locationStatus），改期原地保留同一对象身份',
+    description: '占用具体时间窗口（TimeWindow）的约会、聚餐、训练、出行或工作时段；分别追踪时间确认状态（timeStatus）与地点确认状态（locationStatus），启用双时态追踪改期历史，并实现 EvidencedRecord 证据溯源',
     primaryKey: 'id',
     titleProperty: 'title',
+    bitemporal: true,
     groups: ['CommitmentsAndActivities'],
     properties: {
       id: sharedProp('id', true),
@@ -242,11 +244,12 @@ export const commitmentsObjectTypes = [
       }),
       locationText: prop('地点简要文本描述', shortText, false),
       status: prop('活动语义状态（proposed 提议中 / confirmed 已确认 / completed 已结束 / cancelled 已取消）', eventStatusSchema, true),
+      basisKind: prop('活动成立依据类型（stated / inferred / observed）', basisKindSchema, false),
       timeStatus: prop('时间确认度（tentative 待定 / confirmed 已敲定）', eventTimeStatusSchema, true),
       locationStatus: prop('地点确认度（tbd 待定 / confirmed 已敲定 / online 线上）', eventLocationStatusSchema, true),
-      calendarSyncState: prop('外部日历投影同步状态', calendarSyncStateSchema, true),
-      calendarProvider: prop('同步目标日历', calendarProviderSchema, false),
-      externalCalendarEventId: prop('外部日历事件 ID', id, false, {
+      calendarSyncState: prop('外部主日历投影同步状态', calendarSyncStateSchema, true),
+      calendarProvider: prop('主同步目标日历（多端同步历史以 ExternalSyncRecord 为准）', calendarProviderSchema, false),
+      externalCalendarEventId: prop('主同步外部日历事件 ID（多端同步历史以 ExternalSyncRecord 为准）', id, false, {
         valueType: { name: 'ExternalResourceId', version: '1.0.0' },
       }),
       rescheduleCount: prop('累计改期次数', nonNegInt, true),
@@ -260,8 +263,23 @@ export const commitmentsObjectTypes = [
       participantCount: prop('参与人物数量', nonNegInt, false, {
         derived: { op: 'linked', path: [{ link: 'participants' }], aggregate: 'count' },
       }),
+      externalSyncCount: prop('关联外部日历同步记录数（支持多日历投影追踪）', nonNegInt, false, {
+        derived: { op: 'linked', path: [{ link: 'externalSyncRecords' }], aggregate: 'count' },
+      }),
     },
-    interfaces: {},
+    interfaces: {
+      EvidencedRecord: {
+        properties: {
+          id: 'id',
+          title: 'title',
+          basisKind: 'basisKind',
+          accessScope: 'accessScope',
+          updatedAt: 'updatedAt',
+        },
+        links: { supportedBy: 'evidence' },
+        actions: {},
+      },
+    },
   },
   {
     apiName: 'ExternalSyncRecord',
@@ -568,9 +586,13 @@ export const commitmentsFunctionTypes = [
       openTasks: { type: 'array', items: { type: 'object' } },
       activeMatters: { type: 'array', items: { type: 'object' } },
       candidatePreferencesCount: nonNegInt,
+      candidateRelationshipsCount: nonNegInt,
+      tbdLocationUpcomingEvents: { type: 'array', items: { type: 'object' } },
+      attentionSubscriptionsCount: nonNegInt,
+      activeMediaTrackingCount: nonNegInt,
     }),
     dependencies: {
-      objectTypes: ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Person'],
+      objectTypes: ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Relationship', 'Person', 'Subscription', 'MediaWatchItem'],
     },
   },
 ];
@@ -592,9 +614,10 @@ export const commitmentsActionTypes = [
         dueAt: timestamp,
         accessScope: accessScopeSchema,
         matter: ref('Matter'),
+        originDecision: ref('Decision'),
         evidenceRefs: { type: 'array', items: ref('Evidence'), minItems: 1, maxItems: 20 },
       },
-      ['status', 'basisKind', 'dueAt', 'accessScope', 'matter'],
+      ['status', 'basisKind', 'dueAt', 'accessScope', 'matter', 'originDecision'],
     ),
     objectParameters: {
       promisedBy: 'Person',
@@ -616,7 +639,9 @@ export const commitmentsActionTypes = [
       ['dueAt', 'evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('commitment', ['proposed'], '仅 proposed 状态的承诺可激活为 active'),
+    ],
     function: 'ActivateCommitmentImpl',
   },
   {
@@ -633,7 +658,9 @@ export const commitmentsActionTypes = [
       ['fulfilledAt'],
     ),
     objectParameters: { commitment: 'Commitment' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('commitment', ['proposed', 'active'], '仅未终结的承诺可标记为已履行'),
+    ],
     function: 'FulfillCommitmentImpl',
   },
   {
@@ -650,12 +677,14 @@ export const commitmentsActionTypes = [
       ['evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('commitment', ['proposed', 'active'], '仅未终结的承诺可取消或豁免'),
+    ],
     function: 'CancelCommitmentImpl',
   },
   {
     apiName: 'CreateTask',
-    description: '创建可执行任务（可关联所属 Matter、支撑的 Commitment、或专门筹备的 Event）',
+    description: '创建可执行任务（可关联所属 Matter、支撑的 Commitment、来源 Decision 或专门筹备的 Event）',
     parameters: record(
       {
         dedupeKey: key,
@@ -667,6 +696,7 @@ export const commitmentsActionTypes = [
         sourceChannel: sourceSystemSchema,
         accessScope: accessScopeSchema,
         matter: ref('Matter'),
+        originDecision: ref('Decision'),
         preparedEvent: ref('Event'),
         supportedCommitments: {
           type: 'array',
@@ -688,6 +718,7 @@ export const commitmentsActionTypes = [
         'sourceChannel',
         'accessScope',
         'matter',
+        'originDecision',
         'preparedEvent',
         'supportedCommitments',
       ],
@@ -704,7 +735,9 @@ export const commitmentsActionTypes = [
       expectedRevision: revision,
     }),
     objectParameters: { task: 'Task' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('task', ['todo'], '仅 todo 状态的任务可开始执行'),
+    ],
     function: 'StartTaskImpl',
   },
   {
@@ -719,7 +752,9 @@ export const commitmentsActionTypes = [
       ['completionNotes'],
     ),
     objectParameters: { task: 'Task' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('task', ['todo', 'in_progress'], '已完结或已放弃的任务不可重复完成'),
+    ],
     function: 'CompleteTaskImpl',
   },
   {
@@ -734,12 +769,14 @@ export const commitmentsActionTypes = [
       ['reason'],
     ),
     objectParameters: { task: 'Task' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('task', ['todo', 'in_progress'], '已完结或已放弃的任务不可重复放弃'),
+    ],
     function: 'DropTaskImpl',
   },
   {
     apiName: 'ScheduleEvent',
-    description: '安排或幂等更新活动/工作时段（Event），分别记录时间与地点确认状态，关联参与人、事项或分配的 Task 工作时段',
+    description: '安排或幂等更新活动/工作时段（Event），分别记录时间与地点确认状态，关联参与人、事项、来源决定或分配的 Task 工作时段',
     parameters: record(
       {
         dedupeKey: key,
@@ -749,6 +786,7 @@ export const commitmentsActionTypes = [
         venue: eventVenueInputSchema,
         locationText: shortText,
         status: choices('proposed', 'confirmed', 'cancelled'),
+        basisKind: basisKindSchema,
         timeStatus: eventTimeStatusSchema,
         locationStatus: eventLocationStatusSchema,
         calendarSyncState: calendarSyncStateSchema,
@@ -758,6 +796,7 @@ export const commitmentsActionTypes = [
         notes: longText,
         accessScope: accessScopeSchema,
         matter: ref('Matter'),
+        originDecision: ref('Decision'),
         allocatedTask: ref('Task'),
         participants: {
           type: 'array',
@@ -777,6 +816,7 @@ export const commitmentsActionTypes = [
         'venue',
         'locationText',
         'status',
+        'basisKind',
         'timeStatus',
         'locationStatus',
         'calendarSyncState',
@@ -786,6 +826,7 @@ export const commitmentsActionTypes = [
         'notes',
         'accessScope',
         'matter',
+        'originDecision',
         'allocatedTask',
         'participants',
         'evidenceRefs',
@@ -811,7 +852,9 @@ export const commitmentsActionTypes = [
       ['venue', 'locationText', 'locationStatus', 'notes', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可确认'),
+    ],
     function: 'ConfirmEventImpl',
   },
   {
@@ -832,7 +875,9 @@ export const commitmentsActionTypes = [
       ['timeStatus', 'venue', 'locationText', 'locationStatus', 'reason', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可改期'),
+    ],
     function: 'RescheduleEventImpl',
   },
   {
@@ -849,7 +894,9 @@ export const commitmentsActionTypes = [
       ['dropPreparationTasks', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可重复取消'),
+    ],
     function: 'CancelEventImpl',
   },
   {
@@ -864,7 +911,9 @@ export const commitmentsActionTypes = [
       ['notes'],
     ),
     objectParameters: { event: 'Event' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可重复完成'),
+    ],
     function: 'CompleteEventImpl',
   },
   {
@@ -931,7 +980,7 @@ export const commitmentsActionTypes = [
   },
   {
     apiName: 'ApproveExternalSync',
-    description: '审批通过待决的 Tier 2 外部动作单（流转至 approved 以触发 Automate 执行）',
+    description: '审批通过待决的 Tier 2 外部动作单（流转至 approved 以触发 Automate 执行；强制审批人与发起人职责分离）',
     parameters: record(
       {
         syncRecord: ref('ExternalSyncRecord'),
@@ -941,7 +990,14 @@ export const commitmentsActionTypes = [
       ['reviewNotes'],
     ),
     objectParameters: { syncRecord: 'ExternalSyncRecord' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('syncRecord', ['pending_approval'], '仅 pending_approval 状态的外部动作单可审批通过'),
+      {
+        function: 'CheckExternalSyncApprover',
+        arguments: { syncRecord: { parameter: 'syncRecord' } },
+        message: 'Tier 2 外部动作单审批需满足职责分离（审批主体不得与发起主体相同）',
+      },
+    ],
     function: 'ApproveExternalSyncImpl',
   },
   {
@@ -956,7 +1012,9 @@ export const commitmentsActionTypes = [
       ['reviewNotes'],
     ),
     objectParameters: { syncRecord: 'ExternalSyncRecord' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('syncRecord', ['pending_approval', 'draft'], '仅 pending_approval 或 draft 状态的外部动作单可驳回'),
+    ],
     function: 'RejectExternalSyncImpl',
   },
   {
@@ -967,7 +1025,9 @@ export const commitmentsActionTypes = [
       expectedRevision: revision,
     }),
     objectParameters: { syncRecord: 'ExternalSyncRecord' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard('syncRecord', ['approved'], '外部动作单尚未获批准（须为 approved 状态）'),
+    ],
     function: 'ExecuteApprovedExternalSyncImpl',
   },
   {

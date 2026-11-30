@@ -79,7 +79,9 @@ async function main() {
   const { model } = installation;
   const ontologyId = model.document.id;
   const owner = 'sonic-g12-owner';
+  const reviewerOwner = 'sonic-g12-reviewer';
   const token = `pers_g12_${randomBytes(20).toString('hex')}`;
+  const reviewerToken = `pers_g12_rev_${randomBytes(20).toString('hex')}`;
 
   const { db, metadata } = openInstallation(installation);
   let server = null;
@@ -100,6 +102,9 @@ async function main() {
       { resource: ontologyId, permission: 'edit_definition' },
       { resource: ontologyId, permission: 'manage_definition' },
     ]);
+    await setGrants(db, reviewerOwner, [
+      ...businessGrants(model),
+    ]);
 
     const verifyToken = async rawTok => {
       if (rawTok === token) {
@@ -107,6 +112,13 @@ async function main() {
           owner,
           scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
           clientId: 'g12-operator',
+        };
+      }
+      if (rawTok === reviewerToken) {
+        return {
+          owner,
+          scopes: ['ontology:read', 'ontology:write'],
+          clientId: 'g12-reviewer',
         };
       }
       throw new Error('Invalid token');
@@ -142,6 +154,7 @@ async function main() {
     };
 
     const client = createPersonalOntologyClient(baseUrl, token, ontologyId);
+    const reviewerClient = createPersonalOntologyClient(baseUrl, reviewerToken, ontologyId);
 
     // =======================================================================
     // 12.1 Schema Structure, Supporting Object Visibility & Non-Nested Structs
@@ -164,8 +177,10 @@ async function main() {
         'Task',
         'Event',
         'ExternalSyncRecord',
+        'Subscription',
+        'MediaWatchItem',
       ],
-      '首期对象必须精确为 11 个核心语义类 + 1 个隐藏支持类 ExternalSyncRecord',
+      'PersonalLife v1.2.0 必须包含 13 个核心/生活运维语义类 + 1 个隐藏支持类 ExternalSyncRecord',
     );
     const extSyncDef = model.resolvedDocument.objectTypes.find(o => o.apiName === 'ExternalSyncRecord');
     assert.equal(extSyncDef?.renderHints?.visibility, 'hidden', 'ExternalSyncRecord 必须标记为默认隐藏');
@@ -790,11 +805,343 @@ async function main() {
     assert.equal(await drainIndexing(), 3, 'Personal Gmail Pipeline 批次必须免改本体直接入库');
     verifiedCases.push('12.6-preference-governance-interfaces-gmail-pipeline-and-evidence-lineage');
 
+    // =======================================================================
+    // 12.7 v1.1.0 Upgrades: Event EvidencedRecord+Bitemporal, ReviewCandidateRelationship,
+    //      MergePerson/UnlinkContactIdentity, Decision Causal Links + RevokeDecision,
+    //      Immutable RetractEvidence + Impact Alert, Declarative SubmissionCriteria & SoD
+    // =======================================================================
+    assert.equal(model.document.version, '1.2.0');
+    const eventDef = model.resolvedDocument.objectTypes.find(o => o.apiName === 'Event');
+    assert.equal(eventDef?.bitemporal, true, 'Event 必须启用 bitemporal 双时态追踪改期历史');
+    assert(Object.hasOwn(eventDef?.interfaces ?? {}, 'EvidencedRecord'), 'Event 必须实现 EvidencedRecord 接口');
+    assert(agentProf.actions.includes('StageExternalSync'), 'AgentProfile 应暴露受控的 StageExternalSync');
+    assert(agentProf.actions.includes('RequestSelfSync'), 'AgentProfile 应暴露 Tier 1 RequestSelfSync');
+    assert(agentProf.actions.includes('SubmitScenarioReview'), 'AgentProfile 应暴露 Scenario 提案提交动作');
+    assert(!agentProf.actions.includes('ApproveExternalSync'), 'AgentProfile 严禁暴露 ApproveExternalSync');
+    assert(!agentProf.actions.includes('ExecuteApprovedExternalSync'), 'AgentProfile 严禁暴露 ExecuteApprovedExternalSync');
+
+    // Event appears in polymorphic EvidencedRecord query & self outboundRelationshipCount >= 2
+    assert(evidencedRecords.some(r => r.ref.type === 'Event'), 'EvidencedRecord 多态查询应包含 Event');
+    const selfObj = (await client.queryAll('Person', { id: selfRef.id }))[0];
+    assert(selfObj.properties.outboundRelationshipCount >= 2, '本人 Self 的 outboundRelationshipCount 应准确统计出向关系');
+
+    // Candidate Relationship review + anti-resurrection
+    const candRelRef = await client.applyAction('EstablishRelationship', 'g12-rel-cand', {
+      subject: selfRef,
+      counterparty: zhangCoachRef,
+      relationshipType: 'coach',
+      contextScope: 'muay_thai',
+      status: 'candidate',
+      basisKind: 'inferred',
+      notes: '系统推断为泰拳教练',
+      accessScope: 'PRIVATE',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+    const candRelSnap = (await client.queryAll('Relationship', { id: candRelRef.id }))[0];
+    await client.applyAction('ReviewCandidateRelationship', 'g12-review-rel-reject', {
+      relationship: candRelRef,
+      expectedRevision: candRelSnap.revision,
+      decision: 'reject',
+      reviewNotes: '不是固定教练',
+    });
+    // Re-running inferred EstablishRelationship must NOT resurrect rejected relationship!
+    await client.applyAction('EstablishRelationship', 'g12-rel-cand-retry', {
+      subject: selfRef,
+      counterparty: zhangCoachRef,
+      relationshipType: 'coach',
+      contextScope: 'muay_thai',
+      status: 'candidate',
+      basisKind: 'inferred',
+      notes: '再次推断',
+      accessScope: 'PRIVATE',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+    const relAfterRetry = (await client.queryAll('Relationship', { id: candRelRef.id }))[0];
+    assert.equal(relAfterRetry.properties.status, 'rejected', '已驳回的候选关系不得被自动推断复活');
+    // Declarative submissionCriteria rejects reviewing an already-rejected relationship!
+    const badRelReview = await client.call('/ontology/actions', {
+      action: 'ReviewCandidateRelationship',
+      requestId: 'g12-review-rel-again',
+      input: {
+        relationship: candRelRef,
+        expectedRevision: relAfterRetry.revision,
+        decision: 'accept',
+      },
+    });
+    assert(badRelReview.status >= 400, '声明式 submissionCriteria 必须拦截对非 candidate 关系的重复审核');
+
+    // Decision -> spawned Commitment/Task/Event causal links + RevokeDecision
+    const decRows = await client.queryAll('Decision');
+    const eigosDec = decRows[0];
+    await client.applyAction('CreateTask', 'g12-task-from-dec', {
+      dedupeKey: 'bench-eigos-30s',
+      title: '执行 EIGOS 30s 压测基线',
+      matter: eigosMatterRef,
+      originDecision: eigosDec.ref,
+      accessScope: 'WORK',
+    });
+    const portfolioWithCausal = await client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false });
+    assert.equal(portfolioWithCausal.matters[0].adoptedDecisions[0].spawnedTaskIds.length, 1, 'Decision 应追踪由其催生的 Task');
+    await client.applyAction('RevokeDecision', 'g12-revoke-dec', {
+      decision: eigosDec.ref,
+      expectedRevision: eigosDec.revision,
+      reason: '改为 20 秒目标，撤销旧决定',
+    });
+    const decAfterRevoke = (await client.queryAll('Decision', { id: eigosDec.ref.id }))[0];
+    assert.equal(decAfterRevoke.properties.status, 'revoked');
+    assert(decAfterRevoke.properties.revokedAt && decAfterRevoke.properties.revocationReason);
+    const badSecondRevoke = await client.call('/ontology/actions', {
+      action: 'RevokeDecision',
+      requestId: 'g12-revoke-dec-again',
+      input: {
+        decision: eigosDec.ref,
+        expectedRevision: decAfterRevoke.revision,
+        reason: '重复撤销',
+      },
+    });
+    assert(badSecondRevoke.status >= 400, '已撤销决定不得再次被 RevokeDecision');
+
+    // MergePerson & UnlinkContactIdentity
+    const dupPersonRef = await client.applyAction('ResolvePersonIdentity', 'g12-dup-person', {
+      dedupeKey: 'zhang-coach-dup',
+      name: '张教练',
+      summary: '微信重复档案',
+      accessScope: 'PRIVATE',
+      identityRefs: [{ type: 'ContactIdentity', id: 'cid-wx-bystander' }],
+      matchBasis: 'interaction_context',
+    });
+    // Self merge guard via submissionCriteria
+    const badSelfMerge = await client.call('/ontology/actions', {
+      action: 'MergePerson',
+      requestId: 'g12-bad-self-merge',
+      input: {
+        sourcePerson: selfRef,
+        sourceExpectedRevision: selfObj.revision,
+        targetPerson: zhangCoachRef,
+        targetExpectedRevision: 1,
+        reason: '非法合并本人',
+      },
+    });
+    assert(badSelfMerge.status >= 400, 'submissionCriteria 必须禁止将 isSelf 作为源人物合并');
+
+    const dupSnap = (await client.queryAll('Person', { id: dupPersonRef.id }))[0];
+    const coachSnap = (await client.queryAll('Person', { id: zhangCoachRef.id }))[0];
+    await client.applyAction('MergePerson', 'g12-merge-coach', {
+      sourcePerson: dupPersonRef,
+      sourceExpectedRevision: dupSnap.revision,
+      targetPerson: zhangCoachRef,
+      targetExpectedRevision: coachSnap.revision,
+      reason: '人工确认同为拳馆张教练',
+    });
+    const dupAfterMerge = (await client.queryAll('Person', { id: dupPersonRef.id }))[0];
+    const coachAfterMerge = (await client.queryAll('Person', { id: zhangCoachRef.id }))[0];
+    assert.equal(dupAfterMerge.properties.recordStatus, 'merged');
+    assert.equal(dupAfterMerge.properties.mergedIntoPersonId, zhangCoachRef.id);
+    assert((coachAfterMerge.properties.aliases ?? []).includes('张教练'));
+    const coachCtxAfterMerge = await client.evaluateFunction('GetPersonContext', { personId: zhangCoachRef.id });
+    assert.equal(coachCtxAfterMerge.identities.length, 2, '合并后跨平台账号应迁移至目标 Person');
+
+    const bystanderSnap = (await client.queryAll('ContactIdentity', { id: 'cid-wx-bystander' }))[0];
+    await client.applyAction('UnlinkContactIdentity', 'g12-unlink-bystander', {
+      person: zhangCoachRef,
+      identity: { type: 'ContactIdentity', id: 'cid-wx-bystander' },
+      identityExpectedRevision: bystanderSnap.revision,
+      nextResolutionStatus: 'unresolved',
+      reason: '误绑路人账号，拆回 unresolved',
+    });
+    const bystanderAfterUnlink = (await client.queryAll('ContactIdentity', { id: 'cid-wx-bystander' }))[0];
+    assert.equal(bystanderAfterUnlink.properties.resolutionStatus, 'unresolved');
+
+    // Immutable RetractEvidence + ReportRetractedEvidenceImpact
+    const evBeforeRetract = (await client.queryAll('Evidence', { id: 'ev-dinner-quote' }))[0];
+    const origExcerpt = evBeforeRetract.properties.excerpt;
+    const origHash = evBeforeRetract.properties.excerptHash;
+    await client.applyAction('RetractEvidence', 'g12-retract-ev', {
+      evidence: { type: 'Evidence', id: 'ev-dinner-quote' },
+      expectedRevision: evBeforeRetract.revision,
+      status: 'retracted',
+      reason: '截图核实存在上下文截断',
+    });
+    const evAfterRetract = (await client.queryAll('Evidence', { id: 'ev-dinner-quote' }))[0];
+    assert.equal(evAfterRetract.properties.status, 'retracted');
+    assert.equal(evAfterRetract.properties.excerpt, origExcerpt, 'RetractEvidence 严禁篡改原始 excerpt');
+    assert.equal(evAfterRetract.properties.excerptHash, origHash, 'RetractEvidence 必须保持 excerptHash 一致');
+    assert.equal(evAfterRetract.properties.retractionReason, '截图核实存在上下文截断');
+    assert(evAfterRetract.properties.retractedAt);
+
+    await client.applyAction('ReportRetractedEvidenceImpact', 'g12-report-retract-impact', {
+      evidence: { type: 'Evidence', id: 'ev-dinner-quote' },
+    });
+    const syncRecsAfterRetract = await client.evaluateFunction('ListExternalSyncRecords', {});
+    assert(
+      syncRecsAfterRetract.items.some(s => s.dedupeKey.includes('retract-impact-ev-dinner-quote')),
+      '已撤回证据若仍有活跃下游依赖，ReportRetractedEvidenceImpact 应幂等写入本人告警单',
+    );
+
+    // Tier 2 HITL: PRIVATE requires rationale + Separation of Duties on ApproveExternalSync
+    const badPrivateStage = await client.call('/ontology/actions', {
+      action: 'StageExternalSync',
+      requestId: 'g12-stage-priv-no-rationale',
+      input: {
+        syncRecordId: 'tier2-priv-bad',
+        title: '私聊转发测试',
+        connector: 'feishu_im',
+        operation: 'im_send',
+        targetSummary: '发给老张',
+        payloadJson: JSON.stringify({ text: 'hi' }),
+        accessScope: 'PRIVATE',
+      },
+    });
+    assert(badPrivateStage.status >= 400, 'PRIVATE 域发起 Tier 2 外发必须提供 rationale');
+
+    const stagedSyncRef = await client.applyAction('StageExternalSync', 'g12-stage-t2', {
+      syncRecordId: 'tier2-im-demo',
+      title: '给老张发跟进消息',
+      connector: 'feishu_im',
+      operation: 'im_send',
+      targetSummary: '飞书发送给老张',
+      payloadJson: JSON.stringify({ text: '二期报价已发出，请查收' }),
+      rationale: '本人要求发送报价确认消息',
+      accessScope: 'WORK',
+    });
+    const stagedSnap = (await client.queryAll('ExternalSyncRecord', { id: stagedSyncRef.id }))[0];
+    // Same principal (g12-operator) trying to self-approve MUST be rejected by submissionCriteria!
+    const selfApproveRes = await client.call('/ontology/actions', {
+      action: 'ApproveExternalSync',
+      requestId: 'g12-self-approve-blocked',
+      input: {
+        syncRecord: stagedSyncRef,
+        expectedRevision: stagedSnap.revision,
+        reviewNotes: '尝试自审',
+      },
+    });
+    assert(selfApproveRes.status >= 400, '职责分离守卫必须阻止发起人自审 Tier 2 外部动作单');
+    // Distinct reviewer principal (g12-reviewer) succeeds!
+    await reviewerClient.applyAction('ApproveExternalSync', 'g12-reviewer-approve-ok', {
+      syncRecord: stagedSyncRef,
+      expectedRevision: stagedSnap.revision,
+      reviewNotes: '独立复核通过',
+    });
+    const approvedSnap = (await client.queryAll('ExternalSyncRecord', { id: stagedSyncRef.id }))[0];
+    assert.equal(approvedSnap.properties.status, 'approved');
+    assert.equal(approvedSnap.properties.reviewedBy, 'g12-reviewer');
+
+    // Briefing exposes candidateRelationshipsCount & tbdLocationUpcomingEvents
+    const briefing = await client.evaluateFunction('GetPersonalDailyBriefing', { referenceTime: nowIso });
+    assert(typeof briefing.candidateRelationshipsCount === 'number');
+    assert(Array.isArray(briefing.tbdLocationUpcomingEvents));
+
+    verifiedCases.push('12.7-v110-evidenced-bitemporal-event-review-merge-decision-lineage-immutable-retract-and-sod');
+
+    // =======================================================================
+    // 12.8 P2 LifeOperations Module: Subscription + MediaWatchItem + Machinery + Guards
+    // =======================================================================
+    const dmitSubRef = await client.applyAction('UpsertSubscription', 'g12-sub-dmit', {
+      dedupeKey: 'dmit-lax-vps',
+      serviceName: 'DMIT VPS — LAX.AN4.Pro.Pocket',
+      status: 'active',
+      priority: 'normal',
+      amountText: '14.90 USD',
+      billingCycle: '月付',
+      nextDueText: '每月 9 日',
+      paymentMethod: 'Alipay',
+      muted: false,
+      why: '基础跳板机续费',
+      basisKind: 'observed',
+      accessScope: 'PRIVATE',
+      matter: eigosMatterRef,
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-quote-sent' }],
+    });
+
+    const dmitSnap1 = (await client.queryAll('Subscription', { id: dmitSubRef.id }))[0];
+    await client.applyAction('FlagSubscriptionPaymentFailure', 'g12-sub-fail', {
+      subscription: dmitSubRef,
+      expectedRevision: dmitSnap1.revision,
+      failureDetail: '信用卡扣款被 Stripe 风控拒绝',
+      recommendedAction: '改用支付宝手动付款',
+      priority: 'P0',
+    });
+
+    const subsAttention = await client.evaluateFunction('ListSubscriptions', { attentionOnly: true });
+    assert.equal(subsAttention.attentionCount, 1, '扣费失败且未静音的订阅必须进入待处理队列');
+
+    const dmitSnap2 = (await client.queryAll('Subscription', { id: dmitSubRef.id }))[0];
+    await client.applyAction('MuteSubscriptionAlerts', 'g12-sub-mute', {
+      subscription: dmitSubRef,
+      expectedRevision: dmitSnap2.revision,
+      muted: true,
+      mutePattern: 'Bybit Card declined',
+      reason: '用户指示静音该卡拒付通知',
+    });
+    const subsAfterMute = await client.evaluateFunction('ListSubscriptions', { includeMuted: true });
+    assert.equal(subsAfterMute.attentionCount, 0, '静音后不再计入待处理告警数');
+    assert(subsAfterMute.mutedPatterns.includes('Bybit Card declined'), '静音匹配规则应暴露给邮件巡检过滤器');
+
+    const dmitSnap3 = (await client.queryAll('Subscription', { id: dmitSubRef.id }))[0];
+    await client.applyAction('ResolveSubscription', 'g12-sub-resolve', {
+      subscription: dmitSubRef,
+      expectedRevision: dmitSnap3.revision,
+      nextStatus: 'resolved',
+      resolutionNote: '用户已手动付款结清账单',
+      lastPaidText: '2026-11-30 手动付款',
+    });
+    const dmitResolved = (await client.queryAll('Subscription', { id: dmitSubRef.id }))[0];
+    assert.equal(dmitResolved.properties.status, 'resolved');
+    // Declarative submissionCriteria must block flagging payment failure on a resolved subscription!
+    const badFlagResolved = await client.call('/ontology/actions', {
+      action: 'FlagSubscriptionPaymentFailure',
+      requestId: 'g12-sub-fail-after-resolved',
+      input: {
+        subscription: dmitSubRef,
+        expectedRevision: dmitResolved.revision,
+        failureDetail: '误触发',
+      },
+    });
+    assert(badFlagResolved.status >= 400, '声明式 submissionCriteria 必须阻止对已了结订阅标记扣费失败');
+
+    // Subscription implements EvidencedRecord & appears in InspectEvidenceImpact
+    const subImpact = await client.evaluateFunction('InspectEvidenceImpact', { evidenceId: 'ev-quote-sent' });
+    assert.equal(subImpact.supportedSubscriptions.length, 1, 'InspectEvidenceImpact 应包含关联的 Subscription');
+
+    // MediaWatchItem upsert & status transition
+    const showRef = await client.applyAction('UpsertMediaWatchItem', 'g12-media-lioness', {
+      dedupeKey: 'lioness',
+      title: '特别行动：母狮',
+      originalTitle: 'Special Ops: Lioness',
+      mediaKind: 'tv_series',
+      watchStatus: 'tracking',
+      isTracking: true,
+      driveBasePath: '/来自：ClaudeCode/特别行动母狮剧集',
+      trackedSeasons: ['3'],
+      currentProgress: 'S03 E1-E8 完结',
+      relatedPreferenceRefs: [statedPref],
+    });
+    const mediaTracking = await client.evaluateFunction('ListMediaWatchItems', { trackingOnly: true });
+    assert.equal(mediaTracking.trackingCount, 1);
+
+    const showSnap = (await client.queryAll('MediaWatchItem', { id: showRef.id }))[0];
+    await client.applyAction('UpdateMediaWatchStatus', 'g12-media-complete', {
+      mediaItem: showRef,
+      expectedRevision: showSnap.revision,
+      watchStatus: 'completed',
+      currentProgress: 'S03 全季完结归档',
+    });
+    const showAfter = (await client.queryAll('MediaWatchItem', { id: showRef.id }))[0];
+    assert.equal(showAfter.properties.watchStatus, 'completed');
+    assert.equal(showAfter.properties.isTracking, false);
+
+    // Daily briefing reflects P2 LifeOperations counts
+    const briefingV120 = await client.evaluateFunction('GetPersonalDailyBriefing', { referenceTime: nowIso });
+    assert.equal(briefingV120.attentionSubscriptionsCount, 0);
+    assert.equal(briefingV120.activeMediaTrackingCount, 0);
+
+    verifiedCases.push('12.8-p2-life-operations-subscriptions-and-media-watch');
+
     console.log(
       JSON.stringify(
         {
           status: 'PASS',
-          gate: 'Gate 12: Palantir-Standard PersonalOntology v1.0.0 Full Contract & Acceptance Suite',
+          gate: 'Gate 12: Palantir-Standard PersonalOntology v1.2.0 Full Contract & Acceptance Suite',
           definitionDigest: model.digest,
           verifiedCases,
         },

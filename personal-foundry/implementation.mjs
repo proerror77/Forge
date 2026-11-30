@@ -153,7 +153,25 @@ async function ensureSingleTargetLink(graph, linkType, navName, fromRef, toRef, 
   await graph.link(compact({ type: linkType, from: fromRef, to: toRef, properties: linkProps ? compact(linkProps) : undefined }));
 }
 
-function parseAndValidateExternalPayload(connector, operation, payloadJson, expectedTier, accessScope = 'PRIVATE') {
+async function ensureSingleSourceLink(graph, linkType, navOnTo, toRef, fromRef) {
+  if (!fromRef) return;
+  await graph.read(fromRef);
+  const existing = await graph.follow(toRef, navOnTo);
+  if (existing.length === 1 && existing[0].ref.id === fromRef.id) return;
+  for (const old of existing) {
+    await graph.unlink({ type: linkType, from: old.ref, to: toRef });
+  }
+  await graph.link({ type: linkType, from: fromRef, to: toRef });
+}
+
+function parseAndValidateExternalPayload(
+  connector,
+  operation,
+  payloadJson,
+  expectedTier,
+  accessScope = 'PRIVATE',
+  rationale = undefined,
+) {
   const allowed = CONNECTOR_ALLOWED_OPS.get(connector);
   if (!allowed || !allowed.has(operation)) {
     throw new Error(`连接器 ${connector} 不支持操作 ${operation}`);
@@ -192,13 +210,16 @@ function parseAndValidateExternalPayload(connector, operation, payloadJson, expe
     if (hasExternalAttendees) {
       throw new Error('Tier 1 本人自同步禁止携带外部参会人邀请，涉他邀请必须走 StageExternalSync(operation="calendar_invite")');
     }
-    // Privacy policy check: PRIVATE scope must never send raw chat transcripts to shared/enterprise docs
+    // Privacy policy check: PRIVATE scope must never auto-export to enterprise/shared docs or shared drive
     if (accessScope === 'PRIVATE' && connector === 'feishu_docs') {
       throw new Error('访问策略拦截：PRIVATE 私人记录禁止自动导出为企业飞书文档');
     }
   } else if (expectedTier === 'tier2_hitl') {
     if (!TIER2_HITL_OPERATIONS.has(operation)) {
       throw new Error(`操作 ${operation} 属于 Tier 1 本人自同步，请直接调用 RequestSelfSync`);
+    }
+    if (accessScope === 'PRIVATE' && !String(rationale ?? '').trim()) {
+      throw new Error('访问策略拦截：PRIVATE 私人记录发起 Tier 2 涉他外发/共享时必须填写明确 rationale 审批理由');
     }
   }
   return parsed;
@@ -215,6 +236,29 @@ function buildPersonalCallbackMeta(syncRecordId) {
     process.env.PUBLIC_URL ||
     'http://127.0.0.1:4781';
   return { syncRecordId, homeDir, gatewayUrl };
+}
+
+// ===========================================================================
+// 0A. Declarative Action Submission Criteria Guards (Read-Only Predicates)
+// ===========================================================================
+
+async function checkObjectStatusIn({ target, allowedStatuses }, { objects }) {
+  const row = await objects.read(target);
+  return Array.isArray(allowedStatuses) && allowedStatuses.includes(String(row.properties.status ?? ''));
+}
+
+async function checkPersonMergeAllowed({ sourcePerson, targetPerson }, { objects }) {
+  if (!sourcePerson || !targetPerson || sourcePerson.id === targetPerson.id) return false;
+  const [src, tgt] = await Promise.all([objects.read(sourcePerson), objects.read(targetPerson)]);
+  if (src.properties.isSelf) return false;
+  if (src.properties.recordStatus === 'merged' || tgt.properties.recordStatus === 'merged') return false;
+  return true;
+}
+
+async function checkExternalSyncApprover({ syncRecord }, context) {
+  const row = await context.objects.read(syncRecord);
+  if (row.properties.status !== 'pending_approval') return false;
+  return row.properties.requestedBy !== actorId(context);
 }
 
 // ===========================================================================
@@ -294,6 +338,7 @@ function resolvePersonIdentityImpl(
             isSelf: Boolean(isSelf),
             aliases: mergedAliases,
             summary,
+            recordStatus: 'active',
             accessScope,
           },
           context,
@@ -384,6 +429,15 @@ function establishRelationshipImpl(
         ),
       );
     } else {
+      // Respect user's prior explicit rejection when an automated inferred pass retries!
+      if (prior.properties.status === 'rejected' && basisKind === 'inferred') {
+        for (const evRef of evidenceRefs) {
+          await ensureLink(graph, 'RelationshipSupportedByEvidence', 'evidence', relRef, evRef, {
+            supportRole: 'additional_observation',
+          });
+        }
+        return relRef;
+      }
       await graph.edit(
         relRef,
         prior.revision,
@@ -600,6 +654,177 @@ function reviewCandidatePreferenceImpl(
   });
 }
 
+function reviewCandidateRelationshipImpl(
+  { relationship, expectedRevision, decision, updatedNotes, reviewNotes },
+  context,
+) {
+  return context.edit(relationship, async graph => {
+    const row = await graph.read(relationship);
+    const nextStatus =
+      decision === 'accept'
+        ? 'active'
+        : decision === 'reject'
+          ? 'rejected'
+          : 'historical';
+    await graph.edit(
+      relationship,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: nextStatus,
+          notes: updatedNotes ?? row.properties.notes,
+          reviewNotes: reviewNotes ?? row.properties.reviewNotes ?? `Reviewed (${decision}) by ${actorId(context)}`,
+        },
+        context,
+      ),
+    );
+    return relationship;
+  });
+}
+
+function mergePersonImpl(
+  { sourcePerson, sourceExpectedRevision, targetPerson, targetExpectedRevision, reason },
+  context,
+) {
+  if (sourcePerson.id === targetPerson.id) {
+    throw new Error('不能将同一自然人与自身合并');
+  }
+  return context.edit(targetPerson, async graph => {
+    const [src, tgt] = await Promise.all([graph.read(sourcePerson), graph.read(targetPerson)]);
+    if (src.properties.isSelf) {
+      throw new Error('禁止将本人（isSelf）作为源节点合并归档');
+    }
+    if (src.properties.recordStatus === 'merged' || tgt.properties.recordStatus === 'merged') {
+      throw new Error('源人物或目标人物已处于 merged 归档状态');
+    }
+
+    const mergedAliases = [
+      ...new Set(
+        [
+          ...(tgt.properties.aliases ?? []),
+          ...(src.properties.aliases ?? []),
+          src.properties.name,
+        ].filter(a => a && a !== tgt.properties.name),
+      ),
+    ];
+    const mergedSummary = tgt.properties.summary
+      ? src.properties.summary && !tgt.properties.summary.includes(src.properties.summary)
+        ? `${tgt.properties.summary}；${src.properties.summary}`.slice(0, 2000)
+        : tgt.properties.summary
+      : src.properties.summary;
+
+    // 1. Rebind ContactIdentities
+    const srcIdentLinks = await graph.readLinks(sourcePerson, 'identities');
+    for (const il of srcIdentLinks) {
+      await graph.unlink({ type: 'PersonHasIdentity', from: sourcePerson, to: il.target.ref });
+      await ensureLink(graph, 'PersonHasIdentity', 'identities', targetPerson, il.target.ref, {
+        ...(il.properties ?? {}),
+        matchBasis: 'manual_merge',
+      });
+    }
+
+    // 2. Rebind Preferences
+    const srcPrefs = await graph.follow(sourcePerson, 'preferences');
+    for (const pr of srcPrefs) {
+      await graph.unlink({ type: 'PersonHoldsPreference', from: sourcePerson, to: pr.ref });
+      await ensureLink(graph, 'PersonHoldsPreference', 'preferences', targetPerson, pr.ref);
+    }
+
+    // 3. Rebind Relationships (inbound & outbound, avoiding self-loops)
+    const srcInRels = await graph.follow(sourcePerson, 'inboundRelationships');
+    for (const r of srcInRels) {
+      const [subj] = await graph.follow(r.ref, 'subject');
+      if (subj?.ref.id === targetPerson.id) continue;
+      await ensureSingleTargetLink(graph, 'RelationshipCounterparty', 'counterparty', r.ref, targetPerson);
+    }
+    const srcOutRels = await graph.follow(sourcePerson, 'outboundRelationships');
+    for (const r of srcOutRels) {
+      const [cp] = await graph.follow(r.ref, 'counterparty');
+      if (cp?.ref.id === targetPerson.id) continue;
+      await ensureSingleTargetLink(graph, 'RelationshipSubject', 'subject', r.ref, targetPerson);
+    }
+
+    // 4. Rebind Matters, Interactions, Commitments, Events
+    const srcMatters = await graph.readLinks(sourcePerson, 'matters');
+    for (const ml of srcMatters) {
+      await graph.unlink({ type: 'PersonParticipatesInMatter', from: sourcePerson, to: ml.target.ref });
+      await ensureLink(graph, 'PersonParticipatesInMatter', 'matters', targetPerson, ml.target.ref, ml.properties);
+    }
+    const srcInters = await graph.readLinks(sourcePerson, 'interactions');
+    for (const il of srcInters) {
+      await graph.unlink({ type: 'InteractionInvolvesPerson', from: il.target.ref, to: sourcePerson });
+      await ensureLink(graph, 'InteractionInvolvesPerson', 'participants', il.target.ref, targetPerson, il.properties);
+    }
+    const srcByComms = await graph.follow(sourcePerson, 'commitmentsPromisedBy');
+    for (const c of srcByComms) {
+      await ensureSingleTargetLink(graph, 'CommitmentPromisedBy', 'promisedBy', c.ref, targetPerson);
+    }
+    const srcToComms = await graph.follow(sourcePerson, 'commitmentsPromisedTo');
+    for (const c of srcToComms) {
+      await ensureSingleTargetLink(graph, 'CommitmentPromisedTo', 'promisedTo', c.ref, targetPerson);
+    }
+    const srcEvents = await graph.readLinks(sourcePerson, 'events');
+    for (const el of srcEvents) {
+      await graph.unlink({ type: 'EventInvolvesPerson', from: el.target.ref, to: sourcePerson });
+      await ensureLink(graph, 'EventInvolvesPerson', 'participants', el.target.ref, targetPerson, el.properties);
+    }
+
+    // 5. Update target & archive source (preserving full bitemporal audit history)
+    await graph.edit(
+      targetPerson,
+      targetExpectedRevision,
+      withUpdatedAt(
+        {
+          aliases: mergedAliases.length > 0 ? mergedAliases : undefined,
+          summary: mergedSummary,
+          recordStatus: 'active',
+        },
+        context,
+      ),
+    );
+    await graph.edit(
+      sourcePerson,
+      sourceExpectedRevision,
+      withUpdatedAt(
+        {
+          recordStatus: 'merged',
+          mergedIntoPersonId: targetPerson.id,
+          summary: `${src.properties.summary ? src.properties.summary + ' | ' : ''}[已合并至 ${targetPerson.id}: ${reason}]`.slice(0, 2000),
+        },
+        context,
+      ),
+    );
+    return targetPerson;
+  });
+}
+
+function unlinkContactIdentityImpl(
+  { person, identity, identityExpectedRevision, nextResolutionStatus = 'unresolved', reason },
+  context,
+) {
+  return context.edit(identity, async graph => {
+    await graph.read(person);
+    const identObj = await graph.read(identity);
+    const existing = await graph.readLinks(person, 'identities');
+    if (existing.some(e => (e.target.ref?.id ?? e.target.id) === identity.id)) {
+      await graph.unlink({ type: 'PersonHasIdentity', from: person, to: identity });
+    }
+    await graph.edit(
+      identity,
+      identityExpectedRevision,
+      withUpdatedAt(
+        {
+          resolutionStatus: nextResolutionStatus,
+          displayName: identObj.properties.displayName,
+        },
+        context,
+      ),
+    );
+    void reason;
+    return identity;
+  });
+}
+
 async function getPersonContext({ personId }, { objects }) {
   const person = await objects.read(ref('Person', personId));
   const [identities, inboundRels, outboundRels, matterLinks, fromThem, toThem, eventLinks] = await Promise.all([
@@ -641,6 +866,7 @@ async function listPeopleAndRelationships({ includeCandidates = true } = {}, { o
     objects.queryAll({ type: 'Preference' }),
   ]);
 
+  const activePeople = people.filter(p => p.properties.recordStatus !== 'merged');
   const filteredRels = includeCandidates
     ? relationships
     : relationships.filter(r => r.properties.status === 'active');
@@ -649,8 +875,8 @@ async function listPeopleAndRelationships({ includeCandidates = true } = {}, { o
     : preferences.filter(p => p.properties.status === 'active');
 
   return {
-    peopleCount: people.length,
-    people: people.map(p => ({ ...p.properties, revision: p.revision })),
+    peopleCount: activePeople.length,
+    people: activePeople.map(p => ({ ...p.properties, revision: p.revision })),
     relationships: filteredRels.map(r => ({ ...r.properties, revision: r.revision })),
     preferences: filteredPrefs.map(p => ({ ...p.properties, revision: p.revision })),
   };
@@ -916,20 +1142,143 @@ function recordDecisionImpl(
   });
 }
 
+function revokeDecisionImpl({ decision, expectedRevision, reason, evidenceRefs = [] }, context) {
+  return context.edit(decision, async graph => {
+    const row = await graph.read(decision);
+    if (row.properties.status !== 'adopted') {
+      throw new Error('仅 adopted 状态的决定可被撤销');
+    }
+    const ts = nowIso(context);
+    await graph.edit(
+      decision,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'revoked',
+          revokedAt: ts,
+          revocationReason: reason,
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'DecisionSupportedByEvidence', 'evidence', decision, evRef, {
+        supportRole: 'revocation',
+      });
+    }
+    return decision;
+  });
+}
+
 function retractEvidenceImpl({ evidence, expectedRevision, status, reason }, context) {
   return context.edit(evidence, async graph => {
-    const row = await graph.read(evidence);
+    await graph.read(evidence);
+    const ts = nowIso(context);
+    // Preserve excerpt & excerptHash immutably; record retraction metadata in dedicated fields
     await graph.edit(
       evidence,
       expectedRevision,
       withUpdatedAt(
         {
           status,
-          excerpt: `${row.properties.excerpt} [${status}: ${reason}]`.slice(0, 8000),
+          retractionReason: reason,
+          retractedAt: ts,
         },
         context,
       ),
     );
+    return evidence;
+  });
+}
+
+function reportRetractedEvidenceImpactImpl({ evidence }, context) {
+  return context.edit(evidence, async graph => {
+    const ev = await graph.read(evidence);
+    if (ev.properties.status !== 'retracted') return evidence;
+
+    const [rels, prefs, decs, comms, events, subs] = await Promise.all([
+      graph.follow(evidence, 'supportedRelationships'),
+      graph.follow(evidence, 'supportedPreferences'),
+      graph.follow(evidence, 'supportedDecisions'),
+      graph.follow(evidence, 'supportedCommitments'),
+      graph.follow(evidence, 'supportedEvents'),
+      graph.follow(evidence, 'supportedSubscriptions'),
+    ]);
+
+    const affectedLines = [];
+    for (const r of rels.filter(x => x.properties.status === 'active' || x.properties.status === 'candidate')) {
+      affectedLines.push(`- [关系] ${r.properties.title} (${r.properties.status})`);
+    }
+    for (const p of prefs.filter(x => x.properties.status === 'active' || x.properties.status === 'candidate')) {
+      affectedLines.push(`- [偏好] ${p.properties.title} (${p.properties.status})`);
+    }
+    for (const d of decs.filter(x => x.properties.status === 'adopted')) {
+      affectedLines.push(`- [决定] ${d.properties.title}`);
+    }
+    for (const c of comms.filter(x => Boolean(x.properties.isOpen))) {
+      affectedLines.push(`- [承诺] ${c.properties.title} (${c.properties.status})`);
+    }
+    for (const e of events.filter(x => !EVENT_TERMINAL.has(x.properties.status))) {
+      affectedLines.push(`- [活动] ${e.properties.title} (${e.properties.status})`);
+    }
+    for (const s of subs.filter(x => !['cancelled', 'resolved'].includes(x.properties.status))) {
+      affectedLines.push(`- [订阅] ${s.properties.serviceName} (${s.properties.status})`);
+    }
+
+    if (affectedLines.length === 0) return evidence;
+
+    const syncKey = slugKey(`retract-impact-${ev.ref.id}`, 'retract');
+    const recId = makeId('psync-', syncKey);
+    const recRef = ref('ExternalSyncRecord', recId);
+    const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
+    if (prior) return evidence;
+
+    const allowedUser = process.env.PERSONAL_SELF_FEISHU_USER_ID || SELF_FEISHU_USER_ID;
+    const markdown = [
+      `⚠️ **证据已撤回，以下活跃记录需复核**`,
+      `- 证据：${ev.properties.title}（${ev.ref.id}）`,
+      `- 撤回原因：${ev.properties.retractionReason ?? '未注明'}`,
+      ``,
+      `**受影响的活跃记录（${affectedLines.length} 项）**：`,
+      ...affectedLines.slice(0, 15),
+    ].join('\n');
+    const payloadObj = { userId: allowedUser, markdown };
+
+    await graph.create(
+      recRef,
+      withCreateTimestamps(
+        {
+          id: recId,
+          title: `证据撤回复核提醒：${ev.properties.title}`.slice(0, 200),
+          dedupeKey: syncKey,
+          connector: 'feishu_im',
+          operation: 'self_notify',
+          governanceTier: 'tier1_auto',
+          status: 'queued',
+          targetSummary: `本人飞书自提醒：证据 ${ev.ref.id} 撤回影响 ${affectedLines.length} 项活跃记录`.slice(0, 240),
+          payloadJson: JSON.stringify(payloadObj),
+          rationale: ev.properties.retractionReason ?? 'Evidence retracted impact alert',
+          requestedBy: actorId(context),
+          accessScope: 'PRIVATE',
+        },
+        context,
+      ),
+    );
+
+    if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
+      context.deferEffect({
+        name: `psync_${recId}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
+        handler: 'FeishuConnectorEffect',
+        payload: {
+          syncRecordId: recId,
+          connector: 'feishu_im',
+          operation: 'self_notify',
+          governanceTier: 'tier1_auto',
+          args: payloadObj,
+          callback: buildPersonalCallbackMeta(recId),
+        },
+      });
+    }
     return evidence;
   });
 }
@@ -973,13 +1322,29 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
         .filter(c => c.properties.isOpen && c.properties.direction === 'by_self')
         .map(c => c.properties);
 
+      const adoptedDecisions = await Promise.all(
+        decisions
+          .filter(d => d.properties.status === 'adopted')
+          .map(async d => {
+            const [sComms, sTasks, sEvents] = await Promise.all([
+              objects.follow(d.ref, 'spawnedCommitments'),
+              objects.follow(d.ref, 'spawnedTasks'),
+              objects.follow(d.ref, 'spawnedEvents'),
+            ]);
+            return {
+              ...d.properties,
+              spawnedCommitmentIds: sComms.map(x => x.ref.id),
+              spawnedTaskIds: sTasks.map(x => x.ref.id),
+              spawnedEventIds: sEvents.map(x => x.ref.id),
+            };
+          }),
+      );
+
       return {
         ...m.properties,
         revision: m.revision,
         participants,
-        adoptedDecisions: decisions
-          .filter(d => d.properties.status === 'adopted')
-          .map(d => d.properties),
+        adoptedDecisions,
         openTasks: tasks.filter(t => t.properties.isOpen).map(t => t.properties),
         waitingOnOthers,
         myOpenCommitments,
@@ -998,12 +1363,13 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
 
 async function inspectEvidenceImpact({ evidenceId }, { objects }) {
   const ev = await objects.read(ref('Evidence', evidenceId));
-  const [rels, prefs, decs, comms, events] = await Promise.all([
+  const [rels, prefs, decs, comms, events, subs] = await Promise.all([
     objects.follow(ev.ref, 'supportedRelationships'),
     objects.follow(ev.ref, 'supportedPreferences'),
     objects.follow(ev.ref, 'supportedDecisions'),
     objects.follow(ev.ref, 'supportedCommitments'),
     objects.follow(ev.ref, 'supportedEvents'),
+    objects.follow(ev.ref, 'supportedSubscriptions'),
   ]);
   return {
     evidence: { ...ev.properties, revision: ev.revision },
@@ -1012,6 +1378,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     supportedDecisions: decs.map(d => d.properties),
     supportedCommitments: comms.map(c => c.properties),
     supportedEvents: events.map(e => e.properties),
+    supportedSubscriptions: subs.map(s => s.properties),
   };
 }
 
@@ -1032,6 +1399,7 @@ function makeCommitmentImpl(
     dueAt,
     accessScope = 'PRIVATE',
     matter,
+    originDecision,
     evidenceRefs = [],
   },
   context,
@@ -1096,6 +1464,9 @@ function makeCommitmentImpl(
     await ensureSingleTargetLink(graph, 'CommitmentPromisedTo', 'promisedTo', commRef, promisedTo);
     if (matter) {
       await ensureSingleTargetLink(graph, 'CommitmentConcernsMatter', 'matter', commRef, matter);
+    }
+    if (originDecision) {
+      await ensureSingleSourceLink(graph, 'DecisionSpawnsCommitment', 'originDecision', commRef, originDecision);
     }
     for (const evRef of evidenceRefs) {
       await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commRef, evRef, {
@@ -1202,6 +1573,7 @@ function createTaskImpl(
     sourceChannel = 'manual',
     accessScope = 'PRIVATE',
     matter,
+    originDecision,
     preparedEvent,
     supportedCommitments = [],
   },
@@ -1254,6 +1626,9 @@ function createTaskImpl(
 
     if (matter) {
       await ensureSingleTargetLink(graph, 'TaskForMatter', 'matter', taskRef, matter);
+    }
+    if (originDecision) {
+      await ensureSingleSourceLink(graph, 'DecisionSpawnsTask', 'originDecision', taskRef, originDecision);
     }
     if (preparedEvent) {
       await ensureSingleTargetLink(graph, 'TaskPreparesEvent', 'preparedEvent', taskRef, preparedEvent);
@@ -1335,6 +1710,7 @@ function scheduleEventImpl(
     venue,
     locationText,
     status = 'confirmed',
+    basisKind = 'observed',
     timeStatus,
     locationStatus,
     calendarSyncState = 'pending',
@@ -1344,6 +1720,7 @@ function scheduleEventImpl(
     notes,
     accessScope = 'PRIVATE',
     matter,
+    originDecision,
     allocatedTask,
     participants = [],
     evidenceRefs = [],
@@ -1383,6 +1760,7 @@ function scheduleEventImpl(
             venue,
             locationText: locationText ?? venue?.placeName,
             status,
+            basisKind,
             timeStatus: resolvedTimeStatus,
             locationStatus: resolvedLocStatus,
             calendarSyncState,
@@ -1419,6 +1797,7 @@ function scheduleEventImpl(
             },
             venue: venue ?? prior.properties.venue,
             locationText: locationText ?? venue?.placeName ?? prior.properties.locationText,
+            basisKind: basisKind ?? prior.properties.basisKind ?? 'observed',
             timeStatus: timeStatus ?? prior.properties.timeStatus,
             locationStatus: locationStatus ?? prior.properties.locationStatus,
             calendarSyncState: nextSyncState,
@@ -1436,6 +1815,9 @@ function scheduleEventImpl(
 
     if (matter) {
       await ensureSingleTargetLink(graph, 'EventConcernsMatter', 'matter', evRef, matter);
+    }
+    if (originDecision) {
+      await ensureSingleSourceLink(graph, 'DecisionSpawnsEvent', 'originDecision', evRef, originDecision);
     }
     if (allocatedTask) {
       await ensureSingleTargetLink(graph, 'EventAllocatesTaskTime', 'allocatedTask', evRef, allocatedTask);
@@ -1745,6 +2127,7 @@ function stageExternalSyncImpl(
     payloadJson,
     'tier2_hitl',
     accessScope,
+    rationale,
   );
   const recId = makeId('psync-', syncRecordId);
   const recRef = ref('ExternalSyncRecord', recId);
@@ -1792,6 +2175,10 @@ function approveExternalSyncImpl({ syncRecord, expectedRevision, reviewNotes }, 
     if (row.properties.status !== 'pending_approval') {
       throw new Error('仅 pending_approval 状态的外部动作单可审批通过');
     }
+    const reviewer = actorId(context);
+    if (row.properties.requestedBy === reviewer) {
+      throw new Error('职责分离拦截：Tier 2 外部动作单审批人不得与发起人相同（请使用 reviewer 身份审批）');
+    }
     const ts = nowIso(context);
     await graph.edit(
       syncRecord,
@@ -1799,9 +2186,9 @@ function approveExternalSyncImpl({ syncRecord, expectedRevision, reviewNotes }, 
       withUpdatedAt(
         {
           status: 'approved',
-          reviewedBy: actorId(context),
+          reviewedBy: reviewer,
           reviewedAt: ts,
-          reviewNotes: reviewNotes ?? `Approved by ${actorId(context)}`,
+          reviewNotes: reviewNotes ?? `Approved by ${reviewer}`,
         },
         context,
       ),
@@ -2137,9 +2524,10 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
 
   const items = await Promise.all(
     filtered.map(async r => {
-      const [participants, matters] = await Promise.all([
+      const [participants, matters, syncRecs] = await Promise.all([
         objects.follow(r.ref, 'participants'),
         objects.follow(r.ref, 'matter'),
+        objects.follow(r.ref, 'externalSyncRecords'),
       ]);
       return {
         ...r.properties,
@@ -2149,6 +2537,13 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
         ref: r.ref,
         participantNames: participants.map(p => p.properties.name),
         matterTitle: matters[0]?.properties.title ?? null,
+        externalSyncs: syncRecs.map(s => ({
+          id: s.ref.id,
+          connector: s.properties.connector,
+          operation: s.properties.operation,
+          status: s.properties.status,
+          externalResourceId: s.properties.externalResourceId ?? null,
+        })),
       };
     }),
   );
@@ -2197,12 +2592,15 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
   const refMs = Date.parse(refIso);
   const shanghaiDatePrefix = new Date(refMs + 8 * 3600_000).toISOString().slice(0, 10);
 
-  const [eventsRes, commsRes, tasksRes, mattersRes, prefs] = await Promise.all([
+  const [eventsRes, commsRes, tasksRes, mattersRes, prefs, rels, subsRes, mediaRes] = await Promise.all([
     listEvents({ includeCancelled: false }, { objects }),
     listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }),
     listTasks({ includeClosed: false }, { objects }),
     getActiveMattersPortfolio({ includeClosed: false }, { objects }),
     objects.queryAll({ type: 'Preference' }),
+    objects.queryAll({ type: 'Relationship' }),
+    listSubscriptions({ includeMuted: true }, { objects }),
+    listMediaWatchItems({ trackingOnly: true }, { objects }),
   ]);
 
   const todayEvents = eventsRes.items.filter(ev => {
@@ -2217,6 +2615,17 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     return Number.isFinite(startMs) && startMs >= refMs - 3600_000 && startMs <= refMs + 7 * 86400_000;
   });
 
+  const tbdLocationUpcomingEvents = upcomingEvents.filter(ev => {
+    const startMs = Date.parse(ev.startAt ?? '');
+    return (
+      ev.locationStatus === 'tbd' &&
+      ev.eventKind !== 'work_block' &&
+      Number.isFinite(startMs) &&
+      startMs >= refMs &&
+      startMs <= refMs + 48 * 3600_000
+    );
+  });
+
   return {
     referenceTime: refIso,
     todayEvents,
@@ -2226,6 +2635,389 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     openTasks: tasksRes.items,
     activeMatters: mattersRes.matters,
     candidatePreferencesCount: prefs.filter(p => p.properties.status === 'candidate').length,
+    candidateRelationshipsCount: rels.filter(r => r.properties.status === 'candidate').length,
+    tbdLocationUpcomingEvents,
+    attentionSubscriptionsCount: subsRes.attentionCount,
+    activeMediaTrackingCount: mediaRes.trackingCount,
+  };
+}
+
+// ===========================================================================
+// 5B. Module 4 Actions & Queries: Life Operations (Subscriptions & MediaWatchItem)
+// ===========================================================================
+
+function upsertSubscriptionImpl(
+  {
+    dedupeKey,
+    serviceName,
+    status = 'active',
+    priority = 'normal',
+    amountText,
+    billingCycle,
+    nextDueText,
+    lastPaidText,
+    paymentMethod,
+    muted = false,
+    mutePattern,
+    muteReason,
+    why,
+    recommendedAction,
+    basisKind = 'observed',
+    accessScope = 'PRIVATE',
+    matter,
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const cleanName = assertNotCompanyPrefixed(serviceName);
+  const subId = makeId('sub-', dedupeKey);
+  const subRef = ref('Subscription', subId);
+
+  return context.edit(subRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Subscription', where: { id: subId } });
+    if (!prior) {
+      await graph.create(
+        subRef,
+        withCreateTimestamps(
+          {
+            id: subId,
+            title: cleanName,
+            dedupeKey,
+            serviceName: cleanName,
+            status,
+            priority,
+            amountText,
+            billingCycle,
+            nextDueText,
+            lastPaidText,
+            paymentMethod,
+            muted: Boolean(muted),
+            mutePattern,
+            muteReason,
+            why,
+            recommendedAction,
+            basisKind,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        subRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanName,
+            serviceName: cleanName,
+            status,
+            priority,
+            amountText: amountText ?? prior.properties.amountText,
+            billingCycle: billingCycle ?? prior.properties.billingCycle,
+            nextDueText: nextDueText ?? prior.properties.nextDueText,
+            lastPaidText: lastPaidText ?? prior.properties.lastPaidText,
+            paymentMethod: paymentMethod ?? prior.properties.paymentMethod,
+            muted: muted !== undefined ? Boolean(muted) : Boolean(prior.properties.muted),
+            mutePattern: mutePattern ?? prior.properties.mutePattern,
+            muteReason: muteReason ?? prior.properties.muteReason,
+            why: why ?? prior.properties.why,
+            recommendedAction: recommendedAction ?? prior.properties.recommendedAction,
+            basisKind: basisKind ?? prior.properties.basisKind ?? 'observed',
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+    if (matter) {
+      await ensureSingleTargetLink(graph, 'SubscriptionConcernsMatter', 'matter', subRef, matter);
+    }
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'SubscriptionSupportedByEvidence', 'evidence', subRef, evRef, {
+        supportRole: 'billing_notice',
+      });
+    }
+    return subRef;
+  });
+}
+
+function flagSubscriptionPaymentFailureImpl(
+  { subscription, expectedRevision, failureDetail, recommendedAction, priority = 'P0', evidenceRefs = [] },
+  context,
+) {
+  return context.edit(subscription, async graph => {
+    const row = await graph.read(subscription);
+    const nextWhy = row.properties.why
+      ? `${row.properties.why} | [扣费失败] ${failureDetail}`.slice(0, 8000)
+      : `[扣费失败] ${failureDetail}`.slice(0, 8000);
+    await graph.edit(
+      subscription,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'payment_failed',
+          priority,
+          why: nextWhy,
+          recommendedAction: recommendedAction ?? row.properties.recommendedAction ?? '核查扣款卡片或手动续费',
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'SubscriptionSupportedByEvidence', 'evidence', subscription, evRef, {
+        supportRole: 'payment_failed',
+      });
+    }
+    return subscription;
+  });
+}
+
+function requestSubscriptionCancellationImpl(
+  { subscription, expectedRevision, reason, recommendedAction, priority = 'P1' },
+  context,
+) {
+  return context.edit(subscription, async graph => {
+    const row = await graph.read(subscription);
+    const nextWhy = row.properties.why
+      ? `${row.properties.why} | [待取消] ${reason}`.slice(0, 8000)
+      : `[待取消] ${reason}`.slice(0, 8000);
+    await graph.edit(
+      subscription,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'cancel_pending',
+          priority,
+          why: nextWhy,
+          recommendedAction: recommendedAction ?? '前往服务商后台取消自动续费',
+        },
+        context,
+      ),
+    );
+    return subscription;
+  });
+}
+
+function muteSubscriptionAlertsImpl(
+  { subscription, expectedRevision, muted, mutePattern, reason },
+  context,
+) {
+  return context.edit(subscription, async graph => {
+    const row = await graph.read(subscription);
+    await graph.edit(
+      subscription,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          muted: Boolean(muted),
+          mutePattern: mutePattern ?? row.properties.mutePattern,
+          muteReason: reason ?? row.properties.muteReason,
+        },
+        context,
+      ),
+    );
+    return subscription;
+  });
+}
+
+function resolveSubscriptionImpl(
+  { subscription, expectedRevision, nextStatus, resolutionNote, lastPaidText, muted, evidenceRefs = [] },
+  context,
+) {
+  return context.edit(subscription, async graph => {
+    const row = await graph.read(subscription);
+    const nextWhy = row.properties.why
+      ? `${row.properties.why} | [${nextStatus}] ${resolutionNote}`.slice(0, 8000)
+      : `[${nextStatus}] ${resolutionNote}`.slice(0, 8000);
+    await graph.edit(
+      subscription,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: nextStatus,
+          priority: nextStatus === 'resolved' || nextStatus === 'cancelled' ? 'normal' : row.properties.priority,
+          lastPaidText: lastPaidText ?? row.properties.lastPaidText,
+          muted: muted !== undefined ? Boolean(muted) : row.properties.muted,
+          why: nextWhy,
+          recommendedAction: nextStatus === 'resolved' || nextStatus === 'cancelled' ? '无' : row.properties.recommendedAction,
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'SubscriptionSupportedByEvidence', 'evidence', subscription, evRef, {
+        supportRole: 'payment_confirmed',
+      });
+    }
+    return subscription;
+  });
+}
+
+async function listSubscriptions(
+  { status, includeMuted = true, attentionOnly = false } = {},
+  { objects },
+) {
+  const rows = await objects.queryAll({ type: 'Subscription' });
+  const mutedPatterns = [
+    ...new Set(
+      rows
+        .filter(r => r.properties.muted && r.properties.mutePattern)
+        .map(r => String(r.properties.mutePattern)),
+    ),
+  ];
+  const attentionRows = rows.filter(
+    r =>
+      !r.properties.muted &&
+      (r.properties.status === 'cancel_pending' || r.properties.status === 'payment_failed'),
+  );
+  const filtered = rows.filter(r => {
+    if (!includeMuted && r.properties.muted) return false;
+    if (status && r.properties.status !== status) return false;
+    if (attentionOnly) {
+      if (r.properties.muted) return false;
+      if (r.properties.status !== 'cancel_pending' && r.properties.status !== 'payment_failed') {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const items = await Promise.all(
+    filtered.map(async r => {
+      const matters = await objects.follow(r.ref, 'matter');
+      return {
+        ...r.properties,
+        revision: r.revision,
+        ref: r.ref,
+        matterTitle: matters[0]?.properties.title ?? null,
+      };
+    }),
+  );
+
+  const prioRank = p => (p === 'P0' ? 0 : p === 'P1' ? 1 : p === 'P2' ? 2 : 3);
+  items.sort((a, b) => prioRank(a.priority) - prioRank(b.priority) || a.serviceName.localeCompare(b.serviceName));
+
+  return {
+    count: items.length,
+    attentionCount: attentionRows.length,
+    mutedPatterns,
+    items,
+  };
+}
+
+function upsertMediaWatchItemImpl(
+  {
+    dedupeKey,
+    title,
+    originalTitle,
+    mediaKind = 'tv_series',
+    watchStatus,
+    isTracking,
+    driveBasePath,
+    trackedSeasons,
+    currentProgress,
+    notes,
+    accessScope = 'PRIVATE',
+    relatedPreferenceRefs = [],
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const mediaId = makeId('media-', dedupeKey);
+  const mediaRef = ref('MediaWatchItem', mediaId);
+  const resolvedTracking =
+    isTracking !== undefined ? Boolean(isTracking) : watchStatus ? watchStatus === 'tracking' : true;
+  const resolvedStatus = watchStatus ?? (resolvedTracking ? 'tracking' : 'paused');
+
+  return context.edit(mediaRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'MediaWatchItem', where: { id: mediaId } });
+    if (!prior) {
+      await graph.create(
+        mediaRef,
+        withCreateTimestamps(
+          {
+            id: mediaId,
+            title: cleanTitle,
+            dedupeKey,
+            originalTitle,
+            mediaKind,
+            watchStatus: resolvedStatus,
+            isTracking: resolvedTracking,
+            driveBasePath,
+            trackedSeasons,
+            currentProgress,
+            notes,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        mediaRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanTitle,
+            originalTitle: originalTitle ?? prior.properties.originalTitle,
+            mediaKind: mediaKind ?? prior.properties.mediaKind,
+            watchStatus: resolvedStatus,
+            isTracking: resolvedTracking,
+            driveBasePath: driveBasePath ?? prior.properties.driveBasePath,
+            trackedSeasons: trackedSeasons ?? prior.properties.trackedSeasons,
+            currentProgress: currentProgress ?? prior.properties.currentProgress,
+            notes: notes ?? prior.properties.notes,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+    for (const prefRef of relatedPreferenceRefs) {
+      await ensureLink(graph, 'MediaWatchItemLinkedPreference', 'relatedPreferences', mediaRef, prefRef);
+    }
+    return mediaRef;
+  });
+}
+
+function updateMediaWatchStatusImpl(
+  { mediaItem, expectedRevision, watchStatus, currentProgress, notes },
+  context,
+) {
+  return context.edit(mediaItem, async graph => {
+    const row = await graph.read(mediaItem);
+    await graph.edit(
+      mediaItem,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          watchStatus,
+          isTracking: watchStatus === 'tracking',
+          currentProgress: currentProgress ?? row.properties.currentProgress,
+          notes: notes ?? row.properties.notes,
+        },
+        context,
+      ),
+    );
+    return mediaItem;
+  });
+}
+
+async function listMediaWatchItems({ trackingOnly = false, watchStatus } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'MediaWatchItem' });
+  const trackingCount = rows.filter(r => Boolean(r.properties.isTracking)).length;
+  const filtered = rows.filter(r => {
+    if (trackingOnly && !r.properties.isTracking) return false;
+    if (watchStatus && r.properties.watchStatus !== watchStatus) return false;
+    return true;
+  });
+  const items = filtered
+    .map(r => ({ ...r.properties, revision: r.revision, ref: r.ref }))
+    .sort((a, b) => Number(b.isTracking) - Number(a.isTracking) || a.title.localeCompare(b.title));
+  return {
+    count: items.length,
+    trackingCount,
+    items,
   };
 }
 
@@ -2868,6 +3660,11 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
 
 export function register() {
   const evalEntries = [
+    // Declarative Submission Criteria Guards
+    ['CheckObjectStatusIn', checkObjectStatusIn],
+    ['CheckPersonMergeAllowed', checkPersonMergeAllowed],
+    ['CheckExternalSyncApprover', checkExternalSyncApprover],
+
     // DataSource Normalizers
     ['NormalizeContactIdentitySource', normalizeContactIdentitySource],
     ['NormalizeInteractionSource', normalizeInteractionSource],
@@ -2881,6 +3678,9 @@ export function register() {
     ['StatePreferenceImpl', statePreferenceImpl],
     ['ProposeInferredPreferenceImpl', proposeInferredPreferenceImpl],
     ['ReviewCandidatePreferenceImpl', reviewCandidatePreferenceImpl],
+    ['ReviewCandidateRelationshipImpl', reviewCandidateRelationshipImpl],
+    ['MergePersonImpl', mergePersonImpl],
+    ['UnlinkContactIdentityImpl', unlinkContactIdentityImpl],
 
     // Module 2: Matters & Decisions
     ['GetActiveMattersPortfolio', getActiveMattersPortfolio],
@@ -2889,7 +3689,9 @@ export function register() {
     ['RecordInteractionImpl', recordInteractionImpl],
     ['BindInteractionContextImpl', bindInteractionContextImpl],
     ['RecordDecisionImpl', recordDecisionImpl],
+    ['RevokeDecisionImpl', revokeDecisionImpl],
     ['RetractEvidenceImpl', retractEvidenceImpl],
+    ['ReportRetractedEvidenceImpactImpl', reportRetractedEvidenceImpactImpl],
 
     // Module 3: Commitments & Activities
     ['CheckScheduleConflicts', checkScheduleConflicts],
@@ -2914,6 +3716,17 @@ export function register() {
     ['CancelEventImpl', cancelEventImpl],
     ['CompleteEventImpl', completeEventImpl],
     ['MarkEventExternalSyncedImpl', markEventExternalSyncedImpl],
+
+    // Module 4: Life Operations (Subscriptions & MediaWatchItem)
+    ['ListSubscriptions', listSubscriptions],
+    ['ListMediaWatchItems', listMediaWatchItems],
+    ['UpsertSubscriptionImpl', upsertSubscriptionImpl],
+    ['FlagSubscriptionPaymentFailureImpl', flagSubscriptionPaymentFailureImpl],
+    ['RequestSubscriptionCancellationImpl', requestSubscriptionCancellationImpl],
+    ['MuteSubscriptionAlertsImpl', muteSubscriptionAlertsImpl],
+    ['ResolveSubscriptionImpl', resolveSubscriptionImpl],
+    ['UpsertMediaWatchItemImpl', upsertMediaWatchItemImpl],
+    ['UpdateMediaWatchStatusImpl', updateMediaWatchStatusImpl],
 
     // Supporting Sync & Governance
     ['RequestSelfSyncImpl', requestSelfSyncImpl],
