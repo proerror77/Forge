@@ -1,5 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 // ---------------------------------------------------------------------------
 // Shared State Machine Transition Tables (Single Source of Truth for Machinery & Guards)
@@ -960,6 +963,209 @@ function triageCommunicationIntake({ intake }, context) {
     await graph.edit(intake, row.revision, withUpdatedAt({
       triageState: 'decision_escalated',
       triageOutcome: '需人工会诊确认，已自动升级为待决事项（Decision）',
+      aipConsultationStatus: 'pending',
+    }));
+  });
+}
+
+const AIP_DISPOSITIONS = new Set([
+  'archive_noise',
+  'submit_sales_signal',
+  'keep_decision_pending',
+  'escalate_delivery_issue',
+]);
+
+function hasSensitivePiiLeak(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return (
+    /(?:^|[^\d])1[3-9]\d{9}(?:[^\d]|$)/.test(text) ||
+    /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(text) ||
+    /\b(?:sk-[A-Za-z0-9_-]{16,}|mdn_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,})\b/.test(text) ||
+    /(?:^|[^\d])\d{17}[\dXx](?:[^\d]|$)/.test(text)
+  );
+}
+
+function readKeyFromEnvFile(filePath, keys) {
+  try {
+    if (!existsSync(filePath)) return null;
+    const content = readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      if (!keys.includes(key)) continue;
+      let val = line.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (val) return val;
+    }
+  } catch {
+    // Ignore unreadable fallback env file
+  }
+  return null;
+}
+
+function resolveAipDriverConfig() {
+  const provider = (process.env.MDN_AIP_PROVIDER || 'deepseek').trim() || 'deepseek';
+  const model =
+    (process.env.MDN_AIP_MODEL || process.env.MDN_DEEPSEEK_MODEL || 'deepseek-flash').trim() ||
+    'deepseek-flash';
+  const baseUrl = (
+    process.env.MDN_AIP_BASE_URL ||
+    process.env.MDN_DEEPSEEK_BASE_URL ||
+    'https://api.deepseek.com/v1'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const apiKey =
+    (
+      process.env.MDN_AIP_API_KEY ||
+      process.env.MDN_DEEPSEEK_API_KEY ||
+      process.env.DEEPSEEK_API_KEY ||
+      ''
+    ).trim() ||
+    readKeyFromEnvFile(join(homedir(), '.mdn-company', 'env'), [
+      'MDN_AIP_API_KEY',
+      'MDN_DEEPSEEK_API_KEY',
+      'DEEPSEEK_API_KEY',
+    ]) ||
+    readKeyFromEnvFile(join(homedir(), '.hermes', '.env'), ['DEEPSEEK_API_KEY']) ||
+    '';
+  return { provider, model, baseUrl, apiKey };
+}
+
+function proposeCommunicationIntakeConsultation({
+  intake,
+  recommendedDisposition,
+  consultationSummary,
+  aipConfidence,
+  matchedOrganization,
+  matchedOpportunity,
+  proposedNextAction,
+}, context) {
+  return context.edit(intake, async graph => {
+    const row = await graph.read(intake);
+    const p = row.properties;
+    if (p.triageState !== 'decision_escalated') {
+      throw new Error('仅处于 decision_escalated 状态的沟通线索单可执行 AIP 会诊提案');
+    }
+    if (!AIP_DISPOSITIONS.has(recommendedDisposition)) {
+      throw new Error(`不支持的 AIP 会诊处置建议: ${recommendedDisposition}`);
+    }
+    const cleanSummary = String(consultationSummary ?? '').trim();
+    if (cleanSummary.length < 12) {
+      throw new Error('AIP 会诊结论摘要过短（至少 12 个字符）');
+    }
+    if (hasSensitivePiiLeak(cleanSummary) || hasSensitivePiiLeak(proposedNextAction ?? '')) {
+      throw new Error('AIP 会诊内容包含未脱敏敏感信息（手机号/邮箱/证件号/密钥），已拒绝写入');
+    }
+    if (typeof aipConfidence !== 'number' || !Number.isFinite(aipConfidence) || aipConfidence < 0 || aipConfidence > 100) {
+      throw new Error('AIP 会诊置信度必须在 0-100 范围内');
+    }
+
+    let effectiveOrg = null;
+    if (matchedOrganization) {
+      effectiveOrg = await graph.read(matchedOrganization);
+      await replaceSingleLink(graph, 'CommunicationIntakeOrganization', 'matchedOrganization', intake, effectiveOrg.ref);
+    } else {
+      const [existingOrg] = await graph.follow(intake, 'matchedOrganization');
+      effectiveOrg = existingOrg ?? null;
+    }
+
+    let effectiveOpp = null;
+    if (matchedOpportunity) {
+      effectiveOpp = await graph.read(matchedOpportunity);
+      await replaceSingleLink(graph, 'CommunicationIntakeOpportunity', 'matchedOpportunity', intake, effectiveOpp.ref);
+    } else {
+      const [existingOpp] = await graph.follow(intake, 'matchedOpportunity');
+      effectiveOpp = existingOpp ?? null;
+    }
+
+    const [ownerPerson] = await graph.follow(intake, 'ownerPerson');
+    const aipConfig = resolveAipDriverConfig();
+    const effectiveNextAction = proposedNextAction?.trim() || p.proposedNextAction;
+
+    if (recommendedDisposition === 'submit_sales_signal') {
+      if (!effectiveOrg) {
+        throw new Error('submit_sales_signal 建议必须关联有效的客户/潜在客户 Organization');
+      }
+      if (!['client', 'prospect', 'mixed'].includes(effectiveOrg.properties.orgRole)) {
+        throw new Error(`submit_sales_signal 关联组织角色不可为 ${effectiveOrg.properties.orgRole}`);
+      }
+      if (effectiveOpp && OPPORTUNITY_TERMINAL_STAGES.has(effectiveOpp.properties.stage)) {
+        throw new Error(`submit_sales_signal 关联商机已处于终态 ${effectiveOpp.properties.stage}`);
+      }
+      if (!ownerPerson) {
+        throw new Error('沟通摄入单缺少责任人 ownerPerson');
+      }
+
+      const evId = 'ev-sales-' + salesKey([p.channel, p.sourceId, effectiveOrg.ref.id, p.projectKey]);
+      const evidence = ref('Evidence', evId);
+      const effectiveTargetRev =
+        effectiveOpp && effectiveNextAction ? effectiveOpp.revision : p.targetOpportunityRevision;
+      const [existingEv] = await graph.queryAll({ type: 'Evidence', where: { id: evId } });
+      if (!existingEv) {
+        const evVersion = salesKey([
+          p.name,
+          p.occurredAt,
+          ownerPerson.ref.id,
+          effectiveOpp?.ref.id,
+          effectiveNextAction,
+          effectiveTargetRev,
+          'aip',
+        ]);
+        await graph.create(evidence, withCreateTimestamps({
+          id: evId,
+          name: p.name,
+          kind: 'outreach_activity',
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          sourceVersion: evVersion,
+          sourceRef: p.channel + ':' + p.sourceId,
+          salesProjectKey: p.projectKey,
+          leadProcessing: 'pending',
+          salesFollowUp: effectiveNextAction,
+          salesTargetRevision: effectiveTargetRev,
+          confirmationState: p.confirmationState ?? 'provisional',
+          notes: ('[AIP 会诊核准] ' + cleanSummary).slice(0, 2000),
+        }));
+        await linkBatch(graph, [
+          { type: 'EvidenceOrganization', from: evidence, to: effectiveOrg.ref },
+          { type: 'EvidenceSalesOwner', from: evidence, to: ownerPerson.ref },
+          effectiveOpp && { type: 'EvidenceOpportunity', from: evidence, to: effectiveOpp.ref },
+        ]);
+      }
+      const existingLinkedEv = await graph.follow(intake, 'emittedEvidence');
+      if (!existingLinkedEv.some(item => item.ref.id === evId)) {
+        await link(graph, 'CommunicationIntakeEvidence', intake, evidence);
+      }
+    }
+
+    // Annotate linked pending Decision with the structured AIP consultation brief (keeping DecisionStatusLog intact)
+    const [escalatedDec] = await graph.follow(intake, 'escalatedDecision');
+    if (escalatedDec && escalatedDec.properties.status === 'pending') {
+      const aipNote = `[AIP ${aipConfig.model} 会诊=${recommendedDisposition}, 置信度=${Math.round(aipConfidence)}%] ${cleanSummary}`;
+      const existingOpts = escalatedDec.properties.optionsSummary ?? '';
+      const mergedOpts = existingOpts.includes('[AIP ')
+        ? existingOpts.replace(/\[AIP [^\n]+$/, aipNote)
+        : (existingOpts ? existingOpts + '\n' + aipNote : aipNote);
+      await graph.edit(escalatedDec.ref, escalatedDec.revision, withUpdatedAt({
+        optionsSummary: mergedOpts.slice(0, 2000),
+      }));
+    }
+
+    await graph.edit(intake, row.revision, withUpdatedAt({
+      aipConsultationStatus: 'approved',
+      aipRecommendedDisposition: recommendedDisposition,
+      aipConsultationSummary: cleanSummary.slice(0, 4000),
+      aipConfidence: Math.round(aipConfidence * 10) / 10,
+      aipModel: aipConfig.model,
+      proposedNextAction: effectiveNextAction,
+      triageOutcome: ('[AIP 会诊提案] ' + recommendedDisposition + '：' + cleanSummary).slice(0, 2000),
     }));
   });
 }
@@ -1859,6 +2065,11 @@ async function listPendingCommunicationIntakes({ triageState, channel } = {}, { 
       proposedNextAction: p.proposedNextAction ?? null,
       triageReason: p.triageReason ?? null,
       triageOutcome: p.triageOutcome ?? null,
+      aipConsultationStatus: p.aipConsultationStatus ?? null,
+      aipRecommendedDisposition: p.aipRecommendedDisposition ?? null,
+      aipConsultationSummary: p.aipConsultationSummary ?? null,
+      aipConfidence: p.aipConfidence ?? null,
+      aipModel: p.aipModel ?? null,
       matchedOrganizationId: org?.ref.id ?? null,
       matchedOrganizationRef: org?.ref ?? null,
       matchedOrganizationName: org?.properties.name ?? null,
@@ -1884,6 +2095,298 @@ async function listPendingCommunicationIntakes({ triageState, channel } = {}, { 
     decisionEscalatedCount,
     archivedNoiseCount,
     items,
+  };
+}
+
+async function getCommunicationIntakeContext({ intake }, { objects }) {
+  const row = await objects.read(intake);
+  const p = row.properties;
+  const [[org], [opp], [ev], [dec], allOrgs, allOpps] = await allOrSerial([
+    () => objects.follow(intake, 'matchedOrganization'),
+    () => objects.follow(intake, 'matchedOpportunity'),
+    () => objects.follow(intake, 'emittedEvidence'),
+    () => objects.follow(intake, 'escalatedDecision'),
+    () => objects.queryAll({ type: 'Organization' }),
+    () => objects.queryAll({ type: 'Opportunity' }),
+  ]);
+
+  const activeOpps = allOpps.filter(item => !OPPORTUNITY_TERMINAL_STAGES.has(item.properties.stage));
+  const orgsByOpp = await batchFollow(objects, activeOpps, 'organization');
+
+  const organizations = allOrgs
+    .filter(item => item.properties.orgRole !== 'internal')
+    .map(item => ({
+      id: item.ref.id,
+      ref: item.ref,
+      name: item.properties.name,
+      orgRole: item.properties.orgRole,
+      customerStatus: item.properties.customerStatus ?? null,
+      aliases: Array.isArray(item.properties.aliases) ? item.properties.aliases.slice(0, 8) : [],
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+  const activeOpportunities = activeOpps
+    .map(item => {
+      const oppOrg = orgsByOpp.get(item.ref.id)?.[0] ?? null;
+      return {
+        id: item.ref.id,
+        ref: item.ref,
+        name: item.properties.name,
+        stage: item.properties.stage,
+        organizationId: oppOrg?.ref.id ?? null,
+        organizationName: oppOrg?.properties.name ?? null,
+        nextAction: item.properties.nextAction ?? null,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+  return {
+    intake: {
+      id: row.ref.id,
+      ref: row.ref,
+      name: p.name,
+      channel: p.channel,
+      triageState: p.triageState,
+      relationshipClass: p.relationshipClass,
+      sellerSide: p.sellerSide,
+      actionableSales: p.actionableSales,
+      confidence: p.confidence,
+      projectKey: p.projectKey,
+      peerLabel: p.peerLabel,
+      peerFingerprint: p.peerFingerprint,
+      topicSummary: p.topicSummary,
+      classifierMode: p.classifierMode,
+      occurredAt: p.occurredAt ?? null,
+      proposedNextAction: p.proposedNextAction ?? null,
+      triageReason: p.triageReason ?? null,
+      triageOutcome: p.triageOutcome ?? null,
+      aipConsultationStatus: p.aipConsultationStatus ?? null,
+      aipRecommendedDisposition: p.aipRecommendedDisposition ?? null,
+      aipConsultationSummary: p.aipConsultationSummary ?? null,
+      aipConfidence: p.aipConfidence ?? null,
+      aipModel: p.aipModel ?? null,
+      matchedOrganizationId: org?.ref.id ?? null,
+      matchedOrganizationRef: org?.ref ?? null,
+      matchedOrganizationName: org?.properties.name ?? null,
+      matchedOpportunityId: opp?.ref.id ?? null,
+      matchedOpportunityRef: opp?.ref ?? null,
+      matchedOpportunityName: opp?.properties.name ?? null,
+      emittedEvidenceId: ev?.ref.id ?? null,
+      emittedEvidenceRef: ev?.ref ?? null,
+      escalatedDecisionId: dec?.ref.id ?? null,
+      escalatedDecisionRef: dec?.ref ?? null,
+      revision: row.revision,
+    },
+    escalatedDecision: dec
+      ? {
+          id: dec.ref.id,
+          ref: dec.ref,
+          name: dec.properties.name,
+          status: dec.properties.status,
+          question: dec.properties.question,
+          optionsSummary: dec.properties.optionsSummary ?? null,
+        }
+      : null,
+    organizations,
+    activeOpportunities,
+  };
+}
+
+async function validateCommunicationIntakeConsultation({ intake }, { objects }) {
+  const row = await objects.read(intake);
+  const p = row.properties;
+  const [[org], [ev]] = await allOrSerial([
+    () => objects.follow(intake, 'matchedOrganization'),
+    () => objects.follow(intake, 'emittedEvidence'),
+  ]);
+
+  const base = {
+    intakeId: row.ref.id,
+    recommendedDisposition: p.aipRecommendedDisposition ?? null,
+    aipConfidence: p.aipConfidence ?? null,
+    hasMatchedOrganization: Boolean(org),
+    hasEmittedEvidence: Boolean(ev && ev.ref.id.startsWith('ev-sales-')),
+  };
+
+  if (p.aipConsultationStatus !== 'approved') {
+    return { ...base, valid: false, reason: '未在 Scenario 中提交有效的 AIP 会诊状态（aipConsultationStatus 须为 approved）' };
+  }
+  if (!AIP_DISPOSITIONS.has(p.aipRecommendedDisposition)) {
+    return { ...base, valid: false, reason: '缺少合法的 aipRecommendedDisposition 处置建议' };
+  }
+  if (typeof p.aipConsultationSummary !== 'string' || p.aipConsultationSummary.trim().length < 12) {
+    return { ...base, valid: false, reason: 'aipConsultationSummary 摘要为空或过短（至少 12 字）' };
+  }
+  if (hasSensitivePiiLeak(p.aipConsultationSummary) || hasSensitivePiiLeak(p.proposedNextAction ?? '')) {
+    return { ...base, valid: false, reason: 'AIP 会诊摘要或下一步动作包含未脱敏敏感信息' };
+  }
+  if (typeof p.aipConfidence !== 'number' || !Number.isFinite(p.aipConfidence) || p.aipConfidence < 0 || p.aipConfidence > 100) {
+    return { ...base, valid: false, reason: 'aipConfidence 必须为 0-100 数值' };
+  }
+  if (p.aipRecommendedDisposition === 'submit_sales_signal') {
+    if (!org || !['client', 'prospect', 'mixed'].includes(org.properties.orgRole)) {
+      return { ...base, valid: false, reason: 'submit_sales_signal 建议必须关联有效的 client/prospect/mixed 组织' };
+    }
+    if (!ev || !ev.ref.id.startsWith('ev-sales-')) {
+      return { ...base, valid: false, reason: 'submit_sales_signal 建议必须已生成 ev-sales-* 待处理商务信号证据' };
+    }
+  }
+  return { ...base, valid: true, reason: null };
+}
+
+// ---------------------------------------------------------------------------
+// Foundry 0.10.0 Native AIP AgentDriver (OpenAI-Compatible / DeepSeek 4.1 Flash)
+// ---------------------------------------------------------------------------
+
+const COGNITIVE_TOOL_JSON_SCHEMAS = Object.freeze({
+  evaluate_function: {
+    type: 'object',
+    properties: {
+      function: { type: 'string', description: 'Published read-only Ontology Function apiName' },
+      scenarioId: { type: 'string', description: 'Assigned Scenario UUID' },
+      input: { type: 'object', description: 'Function input parameters object', additionalProperties: true },
+    },
+    required: ['function', 'input'],
+    additionalProperties: false,
+  },
+  apply_action: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', description: 'Published Ontology Action apiName' },
+      scenarioId: { type: 'string', description: 'Assigned Scenario UUID' },
+      input: { type: 'object', description: 'Action input parameters object', additionalProperties: true },
+    },
+    required: ['action', 'input'],
+    additionalProperties: false,
+  },
+  submit_workflow_proposal: {
+    type: 'object',
+    properties: {},
+    additionalProperties: false,
+  },
+});
+
+const AIP_CONSULTATION_SYSTEM_PROMPT = [
+  '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控 AIP 认知会诊助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+  '你的职责是对已通过前置滤网、但存在歧义或需结合企业上下文判断的跨渠道沟通线索单（CommunicationIntake）完成严谨的中文商业会诊，并将提案提交独立审阅人把关。',
+  '严格遵守以下执行顺序与约束：',
+  '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+  '2. 第一步：先调用 evaluate_function，function="GetCommunicationIntakeContext"，input={"intake": <用户载荷中的 object>}，读取该沟通线索单及其关联对象、当前所有 CRM 客户组织与活跃商机。',
+  '3. 第二步：结合 ManDoNothing 的真实客户与活跃商机列表做审慎判断：',
+  '   - archive_noise：确认是公开技术/开发者交流群、社区互助、闲聊、广告推销、非我方卖方商务互动，建议归档噪音；',
+  '   - submit_sales_signal：仅当能明确匹配 organizations 中的真实 client/prospect/mixed 客户组织，且有可推进的真实商务进展（报价/方案/试点/SOW/签约/明确下一步）时选用，此时必须传入正确的 matchedOrganization（必要时含 matchedOpportunity 和 proposedNextAction）；',
+  '   - escalate_delivery_issue：仅当已建档客户明确报告我方交付系统的故障/报错/验收阻塞时选用；',
+  '   - keep_decision_pending：虽与已知客户或重要联系人有关，但当前消息尚不足以推进商机阶段、需负责人人工进一步确认时选用。',
+  '4. 第三步：调用一次 apply_action，action="ProposeCommunicationIntakeConsultation"，在 input 中传入 intake、recommendedDisposition、consultationSummary（中文简洁结论与依据，至少 20 字，严禁包含手机号/邮箱/身份证/密钥）、aipConfidence（0-100 整数）以及可选的 matchedOrganization / matchedOpportunity / proposedNextAction。',
+  '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。不要在提交后继续额外调用工具。',
+].join('\n');
+
+function createDeepSeekAgentDriver() {
+  const cfg = resolveAipDriverConfig();
+  return {
+    provider: cfg.provider,
+    model: cfg.model,
+    async run(prompt, tools, signal) {
+      const liveCfg = resolveAipDriverConfig();
+      if (!liveCfg.apiKey) {
+        throw new Error(
+          'Missing DeepSeek API key for MDNCompany AIP AgentDriver (set MDN_AIP_API_KEY / DEEPSEEK_API_KEY in ~/.mdn-company/env or ~/.hermes/.env)',
+        );
+      }
+
+      const openAiTools = [...tools.entries()].map(([toolName, toolDef]) => ({
+        type: 'function',
+        function: {
+          name: toolName,
+          description: toolDef.description,
+          parameters: COGNITIVE_TOOL_JSON_SCHEMAS[toolName] ?? {
+            type: 'object',
+            additionalProperties: true,
+          },
+        },
+      }));
+
+      const messages = [
+        { role: 'system', content: AIP_CONSULTATION_SYSTEM_PROMPT },
+        { role: 'user', content: prompt },
+      ];
+
+      const maxTurns = Math.max(4, Math.min(20, Number(process.env.MDN_AIP_MAX_TURNS ?? 10) || 10));
+      for (let turn = 0; turn < maxTurns; turn += 1) {
+        signal.throwIfAborted();
+        const res = await fetch(`${liveCfg.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${liveCfg.apiKey}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: liveCfg.model,
+            messages,
+            tools: openAiTools,
+            tool_choice: 'auto',
+            temperature: 0.1,
+          }),
+          signal,
+        });
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          throw new Error(`DeepSeek AIP API HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+        }
+        const payload = await res.json();
+        const message = payload?.choices?.[0]?.message;
+        if (!message) {
+          throw new Error('DeepSeek AIP API returned empty completion message');
+        }
+
+        const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+        messages.push({
+          role: 'assistant',
+          content: message.content ?? null,
+          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+        });
+
+        if (toolCalls.length === 0) {
+          if (turn < maxTurns - 1) {
+            messages.push({
+              role: 'user',
+              content:
+                '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+            });
+            continue;
+          }
+          return;
+        }
+
+        // Cognitive tools MUST execute sequentially (Foundry rejects concurrent cognitive tool calls)
+        for (const call of toolCalls) {
+          signal.throwIfAborted();
+          const toolName = call?.function?.name;
+          const tool = tools.get(toolName);
+          let parsedArgs = {};
+          let toolResult;
+          if (!tool) {
+            toolResult = { error: `Unknown tool: ${toolName}` };
+          } else {
+            try {
+              const rawArgs = call?.function?.arguments;
+              parsedArgs = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : {};
+              toolResult = await tool.invoke(parsedArgs);
+            } catch (err) {
+              toolResult = { error: err instanceof Error ? err.message : String(err) };
+            }
+          }
+          if (toolResult && typeof toolResult === 'object' && toolResult.completed === true) {
+            return;
+          }
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify(toolResult ?? null),
+          });
+        }
+      }
+    },
   };
 }
 
@@ -1929,6 +2432,7 @@ export function register() {
     ['ApplyCrmSalesSignal', applyCrmSalesSignal],
     ['IngestCommunicationIntake', ingestCommunicationIntake],
     ['TriageCommunicationIntake', triageCommunicationIntake],
+    ['ProposeCommunicationIntakeConsultation', proposeCommunicationIntakeConsultation],
 
     // Execution, Blockable Dependency & Decision
     ['RecordWorkItem', recordWorkItem],
@@ -1963,9 +2467,12 @@ export function register() {
     ['GetExecutiveOverview', getExecutiveOverview],
     ['GetExecutiveOverviewIncludingRestricted', getExecutiveOverviewIncludingRestricted],
     ['ListPendingCommunicationIntakes', listPendingCommunicationIntakes],
+    ['GetCommunicationIntakeContext', getCommunicationIntakeContext],
+    ['ValidateCommunicationIntakeConsultation', validateCommunicationIntakeConsultation],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   return {
+    driver: () => createDeepSeekAgentDriver(),
     handlers: new Map([
       ...evalEntries,
       // Backing Data Source readers (CRM Organization & Person only — NOT marked scenarioEvaluation)
