@@ -2318,11 +2318,13 @@ function recordCompanyScheduleEvent({
 
     const [prior] = await graph.queryAll({ type: 'ScheduleEvent', where: { id: eventId } });
     if (prior) {
-      // Idempotent enrichment: attach newly discovered business links or fill missing location/agenda without violating Machinery
+      // Idempotent enrichment & non-terminal reschedule: update schedule time/location/agenda & missing links without violating Machinery
       const patch = {};
-      if (location && !prior.properties.location) patch.location = location;
-      if (agendaSummary && (!prior.properties.agendaSummary || agendaSummary.length > prior.properties.agendaSummary.length)) {
-        patch.agendaSummary = agendaSummary;
+      if (!SCHEDULE_EVENT_TERMINAL_STATUSES.has(prior.properties.status)) {
+        if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
+        if (endAt && Date.parse(endAt) !== Date.parse(prior.properties.endAt)) patch.endAt = endAt;
+        if (location && location !== prior.properties.location) patch.location = location;
+        if (agendaSummary && agendaSummary !== prior.properties.agendaSummary) patch.agendaSummary = agendaSummary;
       }
       if (Object.keys(patch).length > 0) {
         await graph.edit(scheduleEvent, prior.revision, withUpdatedAt(patch));

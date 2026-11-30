@@ -109,13 +109,49 @@ async function startDeepSeekScheduleStub() {
         const parsed = JSON.parse(body || '{}');
         const userMsg = parsed?.messages?.find(m => m.role === 'user')?.content ?? '{}';
         const payload = JSON.parse(userMsg);
-        const snippets = payload.channelSnippets ?? [];
+        const snippets = payload.channelConversations ?? payload.channelSnippets ?? [];
+        const baseline = payload.existingFeishuCalendarBaseline ?? [];
         const events = [];
 
         for (const s of snippets) {
           const text = String(s.text ?? '');
-          if (text.includes('美设') && text.includes('15:00')) {
+          if (text.includes('美设') && text.includes('改到 12月3日 16:00')) {
+            const target = baseline.find(e => e.summary.includes('美设国际物流'));
+            if (target) {
+              events.push({
+                operation: 'reschedule',
+                targetCalendarEventId: target.eventId,
+                scope: 'company',
+                title: '美设国际物流货代方案评审',
+                startAt: '2026-12-03T16:00:00+08:00',
+                endAt: '2026-12-03T17:00:00+08:00',
+                location: '飞书线上会议',
+                notes: '客户改期至周四下午 16:00 评审货代方案',
+                sourceChannel: s.channel,
+                confidence: 95,
+                reason: '客户确认改期至 12月3日 16:00',
+              });
+            }
+          } else if (text.includes('不在上海打了') && text.includes('取消了')) {
+            const target = baseline.find(e => e.summary.includes('ONE 174'));
+            if (target) {
+              events.push({
+                operation: 'cancel',
+                targetCalendarEventId: target.eventId,
+                scope: 'personal',
+                title: 'ONE 174 上海（ONE 冠军赛）',
+                startAt: null,
+                endAt: null,
+                location: null,
+                notes: '微信对话确认上海站赛事已取消',
+                sourceChannel: s.channel,
+                confidence: 96,
+                reason: '微信与 MZ 对话明确确认上海比赛取消，匹配既有私人日历事件 ONE 174',
+              });
+            }
+          } else if (text.includes('美设') && text.includes('15:00')) {
             events.push({
+              operation: 'create',
               scope: 'company',
               title: '美设国际物流货代方案评审',
               eventKind: 'sales_demo',
@@ -133,6 +169,7 @@ async function startDeepSeekScheduleStub() {
             });
           } else if (text.includes('兰心餐厅') && text.includes('19:00')) {
             events.push({
+              operation: 'create',
               scope: 'personal',
               title: '兰心餐厅晚宴订座',
               eventKind: 'personal_booking',
@@ -150,6 +187,7 @@ async function startDeepSeekScheduleStub() {
             });
           } else {
             events.push({
+              operation: 'create',
               scope: 'ignore',
               title: '闲聊或验证码',
               startAt: null,
@@ -196,7 +234,28 @@ async function startDeepSeekScheduleStub() {
 
 async function installStubLarkCli(binDir, calendarDbPath) {
   await mkdir(binDir, { recursive: true });
-  await writeFile(calendarDbPath, JSON.stringify({ events: [], createCalls: [] }, null, 2));
+  await writeFile(
+    calendarDbPath,
+    JSON.stringify(
+      {
+        events: [
+          {
+            event_id: 'feishu_evt_one174',
+            calendar_id: 'primary',
+            summary: 'ONE 174 上海（ONE 冠军赛）',
+            description: 'ONE Championship 编号赛 ONE 174 上海站',
+            start_time: { date: '2026-12-12', timezone: 'UTC' },
+            end_time: { date: '2026-12-12', timezone: 'UTC' },
+          },
+        ],
+        createCalls: [],
+        deleteCalls: [],
+        updateCalls: [],
+      },
+      null,
+      2,
+    ),
+  );
   const larkPath = join(binDir, 'lark-cli');
   const script = `#!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -233,6 +292,41 @@ if (args[0] === 'calendar' && args[1] === '+create') {
   db.createCalls.push({ eventId, calendarId, summary, start, end, description });
   writeFileSync(dbPath, JSON.stringify(db, null, 2));
   console.log(JSON.stringify({ ok: true, identity: 'user', data: { event: record } }));
+  process.exit(0);
+}
+
+if (args[0] === 'calendar' && args[1] === '+delete') {
+  const eventId = getFlag('--event-id');
+  const calendarId = getFlag('--calendar-id') || 'primary';
+  const hasYes = args.includes('--yes');
+  if (!hasYes) {
+    console.error('+delete requires --yes');
+    process.exit(1);
+  }
+  db.events = db.events.filter(e => e.event_id !== eventId);
+  db.deleteCalls.push({ eventId, calendarId, hasYes });
+  writeFileSync(dbPath, JSON.stringify(db, null, 2));
+  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event_id: eventId, deleted: true } }));
+  process.exit(0);
+}
+
+if (args[0] === 'calendar' && args[1] === '+update') {
+  const eventId = getFlag('--event-id');
+  const calendarId = getFlag('--calendar-id') || 'primary';
+  const summary = getFlag('--summary');
+  const start = getFlag('--start');
+  const end = getFlag('--end');
+  const description = getFlag('--description');
+  const ev = db.events.find(e => e.event_id === eventId);
+  if (ev) {
+    if (summary) ev.summary = summary;
+    if (start) ev.start_time = { datetime: start, timezone: 'Asia/Shanghai' };
+    if (end) ev.end_time = { datetime: end, timezone: 'Asia/Shanghai' };
+    if (description) ev.description = description;
+  }
+  db.updateCalls.push({ eventId, calendarId, summary, start, end, description });
+  writeFileSync(dbPath, JSON.stringify(db, null, 2));
+  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event: ev ?? { event_id: eventId } } }));
   process.exit(0);
 }
 
@@ -745,14 +839,94 @@ try {
   }
   verifiedCases.push('10.5-backlog-sync-lifecycle-and-pa-403-isolation');
 
+  // =========================================================================
+  // 10.6 FULL LIFECYCLE: LLM-NATIVE PERSONAL CANCEL (ONE 174) & COMPANY RESCHEDULE
+  // =========================================================================
+  const mutationCandidatesPath = join(fixture, 'mutation-candidates.json');
+  await writeFile(
+    mutationCandidatesPath,
+    JSON.stringify(
+      [
+        {
+          channel: 'wechat',
+          chatTitle: 'MZ',
+          sender: '我',
+          chatKind: '单聊',
+          occurredAt: '2026-11-30T10:09:00+08:00',
+          text: '[11-30 10:08] 对方: 还是不在上海比了\n[11-30 10:09] 我: 不在上海打了 好像内部的问题。反正这场比赛取消了 估计是没人来',
+        },
+        {
+          channel: 'wechat',
+          chatTitle: 'Franziska（美设国际物流）',
+          sender: 'Franziska',
+          chatKind: '单聊',
+          occurredAt: '2026-11-30T14:20:00+08:00',
+          text: '美设货代方案评审改到 12月3日 16:00 飞书线上开会，谢谢！',
+        },
+      ],
+      null,
+      2,
+    ),
+  );
+
+  const mutRun = await runScheduleSync({
+    mode: 'apply',
+    hours: 8,
+    channels: ['wechat'],
+    homeDir,
+    gatewayUrl,
+    token: 'tok-operator',
+    privateStorePath,
+    checkpointPath,
+    calendarId: 'primary',
+    skipCalendarWrite: false,
+    classifier: 'deepseek',
+    nowIso: '2026-11-30T14:30:00+08:00',
+    candidatesFile: mutationCandidatesPath,
+  });
+
+  assert.equal(mutRun.personal.mutationsCount, 1, '应识别并执行 1 条私人行程取消（ONE 174）');
+  assert.equal(mutRun.personal.mutations[0].operation, 'cancel');
+  assert.equal(mutRun.personal.mutations[0].calendarAction, 'deleted_feishu_event');
+  assert.equal(mutRun.company.mutationsCount, 1, '应识别并执行 1 条公司行程改期（美设国际物流）');
+  assert.equal(mutRun.company.mutations[0].operation, 'reschedule');
+  assert.equal(mutRun.company.mutations[0].calendarAction, 'updated_feishu_event');
+  assert.equal(mutRun.company.mutations[0].ontologyAction, 'updated_ontology_schedule');
+
+  const calAfterMut = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  assert.equal(calAfterMut.deleteCalls.length, 1);
+  assert.equal(calAfterMut.deleteCalls[0].eventId, 'feishu_evt_one174');
+  assert(!calAfterMut.events.some(e => e.event_id === 'feishu_evt_one174'), 'ONE 174 必须已从飞书日历删除');
+  assert.equal(calAfterMut.updateCalls.length, 1);
+  assert.equal(calAfterMut.updateCalls[0].start, '2026-12-03T16:00:00+08:00');
+
+  // Hard privacy check: ONE 174 cancellation MUST stay strictly in 0600 private store, NEVER in MDNCompany PG!
+  const pgAfterMut = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
+  const pgAfterMutJson = JSON.stringify(pgAfterMut.data.items);
+  assert(!pgAfterMutJson.includes('ONE 174'), 'ONE 174 私人取消记录严禁进入 MDNCompany PostgreSQL');
+  const rescheduledMeishe = pgAfterMut.data.items.find(i => i.properties.name === '美设国际物流货代方案评审');
+  assert(rescheduledMeishe, '美设国际物流公司行程应存在');
+  assert.equal(
+    Date.parse(rescheduledMeishe.properties.startAt),
+    Date.parse('2026-12-03T16:00:00+08:00'),
+    '美设国际物流公司行程在本体中的开始时间必须已同步更新',
+  );
+
+  const privAfterMut = JSON.parse(await readFile(privateStorePath, 'utf8'));
+  const cancelledOne = privAfterMut.events.find(e => e.externalCalendarEventId === 'feishu_evt_one174');
+  assert(cancelledOne && cancelledOne.status === 'cancelled', '私人隔离档案中应记录 ONE 174 已取消状态');
+  verifiedCases.push('10.6-llm-native-cancel-private-and-reschedule-company-lifecycle');
+
   console.log(
     JSON.stringify(
       {
         status: 'PASS',
-        gate: 'Gate 10: Company + Private Schedule Sync & Hard Privacy Isolation',
+        gate: 'Gate 10: Company + Private Schedule Sync & Full Lifecycle Isolation',
         definitionDigest: model.digest,
         deepSeekStubRequests: deepSeekStub.getRequestCount(),
-        feishuCalendarCreateCalls: calAfterBacklog.createCalls.length,
+        feishuCalendarCreateCalls: calAfterMut.createCalls.length,
+        feishuCalendarDeleteCalls: calAfterMut.deleteCalls.length,
+        feishuCalendarUpdateCalls: calAfterMut.updateCalls.length,
         verifiedCases,
       },
       null,

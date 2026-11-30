@@ -39,15 +39,12 @@ export const COMPANY_EVENT_KINDS = new Set([
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
 export const DEFAULT_WINDOW_HOURS = 8;
 export const DEFAULT_CALENDAR_ID = 'primary';
+export const DEFAULT_AGENDA_LOOKAHEAD_DAYS = 30;
 
 const FEISHU_HERMES_DM_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
 
-export const SCHEDULE_SIGNAL_RE =
-  /(明天|后天|今晚|今天|周[一二三四五六日天]|星期[一二三四五六日天]|下周|下个?月|\d{1,2}\s*[月/]\s*\d{1,2}|\d{1,2}\s*[点时:]|上午|下午|中午|傍晚|晚上|见面|会议|通话|电话|面试|出差|高铁|航班|机场|酒店|出发|地点|安排|行程|截止|报名|活动|聚会|训练|体检|签约|交付|拜访|预约|订位|定位|餐厅|桌位|取件|送到|上课|开课|评审|演示|demo|workshop|kickoff|sync|meeting|flight|hotel|train)/i;
-
-export const BOOKING_SIGNAL_RE =
-  /(点评|美团|饿了么|预订|预约|到店|订单|取餐|票务|餐厅|咖啡|航旅纵横|携程|去哪儿|12306|高铁|航班|登机|酒店入住|门诊|挂号|体检|预约成功|订座成功|出票成功)/i;
-
+// Pure structural/spam noise exclusion ONLY — NO positive keyword allowlist on real human chats/emails/SMS!
+// All semantic judgment (create / cancel / reschedule / ignore & company vs personal) is delegated directly to the LLM.
 export const HARD_NOISE_RE =
   /(验证码|拒收请回复|退订|促销|优惠券|双十一|会员日|广告|支付成功|Cursor.*扣款|扣款失败|登录提醒|安全提醒|账单通知|消费提醒|续费提醒|营销|抽奖|红包|助力|砍一刀|unsubscribe|verification\s*code|one-time\s*password|\bOTP\b)/i;
 
@@ -56,8 +53,26 @@ const XML_SNIPPET_RE = /<\?xml|<msg>|local_id=\d+\)/i;
 const PUBLIC_COMMUNITY_GROUP_RE =
   /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|API\s*[|｜]|直连\s*[|｜]\s*API|中转/i;
 
+const WECHAT_SYSTEM_CHATS = new Set([
+  'brandservicesessionholder',
+  'notifymessage',
+  '服务通知',
+  '订阅号',
+  '服务号',
+  '微信团队',
+  '文件传输助手',
+  '微信支付',
+  '腾讯新闻',
+  '折叠',
+  '微信运动',
+]);
+
+const OFFICIAL_ACCOUNT_SERVICE_RE =
+  /(点评|美团|饿了么|航旅|航空|铁路|12306|携程|去哪儿|酒店|医院|挂号|体检|票务|大麦|猫眼|演出|餐厅|咖啡|快递|顺丰|预约|预订)/i;
+
+// Used ONLY by the emergency offline deterministic fallback (`--classifier rules`)
 const PERSONAL_BOOKING_HINT_RE =
-  /大众点评|美团|饿了么|餐厅|订座|桌位|火锅|日料|咖啡|医院|门诊|挂号|体检|牙科|健身|泰拳|Muay\s*Thai|理发|剪头发|电影|演唱会|演出|球赛|ONE\s*\d+|家人|聚餐|同学聚会|私人|取件|顺丰|快递/i;
+  /大众点评|美团|饿了么|餐厅|订座|桌位|火锅|日料|咖啡|医院|门诊|挂号|体检|牙科|健身|泰拳|Muay\s*Thai|理发|剪头发|电影|演唱会|演出|球赛|ONE\s*\d+|冠军赛|家人|聚餐|同学聚会|私人|取件|顺丰|快递/i;
 
 const COMPANY_BUSINESS_HINT_RE =
   /客户|商机|报价|SOW|试点|方案|演示|demo|交付|验收|评审|立项|合同|签约|合作|渠道|伙伴|投资|融资|工作坊|workshop|ManDoNothing|Operation\s*Front|Foundry|Ontology|项目|对账|复盘|周会|例会|面试|出差/i;
@@ -96,24 +111,21 @@ export function formatBeijingWallClock(dateInput) {
   return iso ? iso.slice(0, 16).replace('T', ' ') : '';
 }
 
-export function normalizeBeijingIso(raw, fallbackDurationMin = 60) {
+export function normalizeBeijingIso(raw) {
   if (!raw) return null;
   const str = String(raw).trim();
   if (!str) return null;
-  // Already ISO with timezone offset
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(str)) {
     const parsed = Date.parse(str);
     if (!Number.isFinite(parsed)) return null;
     return formatBeijingIso(parsed);
   }
-  // ISO without seconds or offset -> assume Asia/Shanghai (+08:00)
   const localMatch = str.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?$/);
   if (localMatch) {
     const iso = `${localMatch[1]}T${localMatch[2]}:${localMatch[3] ?? '00'}+08:00`;
     const parsed = Date.parse(iso);
     return Number.isFinite(parsed) ? formatBeijingIso(parsed) : null;
   }
-  // Date-only -> 09:00+08:00
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
     const iso = `${str}T09:00:00+08:00`;
     const parsed = Date.parse(iso);
@@ -123,7 +135,6 @@ export function normalizeBeijingIso(raw, fallbackDurationMin = 60) {
   if (Number.isFinite(parsed)) {
     return formatBeijingIso(parsed);
   }
-  void fallbackDurationMin;
   return null;
 }
 
@@ -138,7 +149,7 @@ export function normalizeTitleForDedupe(rawTitle) {
 export function makeScheduleDedupeKey(scope, title, startAt) {
   const scopeTag = scope === 'personal' ? 'priv' : 'comp';
   const startIso = normalizeBeijingIso(startAt) ?? String(startAt ?? '');
-  const bucket = startIso.slice(0, 16); // YYYY-MM-DDTHH:MM
+  const bucket = startIso.slice(0, 16);
   const normTitle = normalizeTitleForDedupe(title);
   let salt = 0;
   for (;;) {
@@ -211,7 +222,6 @@ async function resolveGatewayToken(homeDir, explicitToken) {
   const tokensPath = join(homeDir, 'tokens.json');
   if (existsSync(tokensPath)) {
     const doc = JSON.parse(await readFile(tokensPath, 'utf8'));
-    // Prefer operator for full Project/Commitment/Organization/Opportunity grounding; fallback to crm-sync
     const tok = doc?.tokens?.operator?.token ?? doc?.tokens?.['crm-sync']?.token ?? null;
     if (typeof tok === 'string' && tok.length >= 16) return tok;
   }
@@ -259,7 +269,6 @@ function parseJsonSafe(raw) {
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Try extracting outermost JSON object or array
     const firstBrace = trimmed.indexOf('{');
     const lastBrace = trimmed.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -274,7 +283,8 @@ function parseJsonSafe(raw) {
 }
 
 // ---------------------------------------------------------------------------
-// 6-Channel Read-Only Collectors (WeChat, Feishu IM, Feishu Mail, Gmail, SMS, Phone Notifs)
+// 6-Channel Thread-Aware Collectors (Zero Positive Keyword Filtering!)
+// All clean human threads, emails & non-OTP SMS go directly to the LLM for semantic judgment.
 // ---------------------------------------------------------------------------
 
 async function collectFeishuIm(startDate, endDate) {
@@ -299,27 +309,57 @@ async function collectFeishuIm(startDate, endDate) {
   }
   const parsed = parseJsonSafe(res.stdout);
   const messages = parsed?.data?.messages ?? [];
-  const items = [];
+
+  // Group clean user messages chronologically by chat_id (NO positive keyword filter!)
+  const threads = new Map();
+  let keptMsgCount = 0;
   for (const m of messages) {
     if (m?.sender?.sender_type !== 'user') continue;
     if (m?.chat_id === FEISHU_HERMES_DM_CHAT_ID) continue;
     const chatName = String(m?.chat_name ?? '').trim();
     if (chatName && PUBLIC_COMMUNITY_GROUP_RE.test(chatName)) continue;
     const txt = String(m?.content ?? '').trim();
-    if (!txt || XML_SNIPPET_RE.test(txt) || HARD_NOISE_RE.test(txt)) continue;
-    if (!SCHEDULE_SIGNAL_RE.test(txt) && !BOOKING_SIGNAL_RE.test(txt)) continue;
+    if (!txt || XML_SNIPPET_RE.test(txt)) continue;
     const senderName = String(m?.sender?.name ?? '未知').trim();
     const kind = m?.chat_type === 'group' || m?.chat_type === 'topic' ? '群聊' : '单聊';
+    const chatKey = String(m?.chat_id || chatName || senderName);
+    const tsIso = normalizeBeijingIso(m?.create_time) ?? formatBeijingIso(endDate);
+    if (!threads.has(chatKey)) {
+      threads.set(chatKey, {
+        chatTitle: chatName || senderName,
+        chatKind: kind,
+        latestAt: tsIso,
+        lines: [],
+      });
+    }
+    const bucket = threads.get(chatKey);
+    if (tsIso > bucket.latestAt) bucket.latestAt = tsIso;
+    bucket.lines.push({
+      ts: tsIso,
+      sender: senderName,
+      text: txt.slice(0, 260),
+    });
+    keptMsgCount += 1;
+  }
+
+  const items = [];
+  for (const bucket of threads.values()) {
+    bucket.lines.sort((a, b) => a.ts.localeCompare(b.ts));
+    const recent = bucket.lines.slice(-25);
+    const formatted = recent
+      .map(l => `[${l.ts.slice(5, 16).replace('T', ' ')}] ${l.sender}: ${l.text}`)
+      .join('\n');
     items.push({
       channel: 'feishu_im',
-      chatTitle: chatName || senderName,
-      sender: senderName,
-      chatKind: kind,
-      occurredAt: normalizeBeijingIso(m?.create_time) ?? formatBeijingIso(endDate),
-      text: txt.slice(0, 300),
+      chatTitle: bucket.chatTitle.slice(0, 80),
+      sender: recent[recent.length - 1]?.sender ?? bucket.chatTitle,
+      chatKind: bucket.chatKind,
+      occurredAt: bucket.latestAt,
+      messageCount: recent.length,
+      text: formatted.slice(0, 2200),
     });
   }
-  return { status: 'ok', total: messages.length, items: items.slice(0, 40) };
+  return { status: 'ok', total: messages.length, keptMessages: keptMsgCount, items: items.slice(0, 25) };
 }
 
 async function collectFeishuMail() {
@@ -337,9 +377,8 @@ async function collectFeishuMail() {
   for (const m of messages.slice(0, 20)) {
     const subj = String(m?.subject ?? m?.title ?? '').trim();
     const snippet = String(m?.snippet ?? m?.summary ?? '').trim();
-    const combined = `${subj} ${snippet}`.trim();
+    const combined = `${subj}${snippet ? ' — ' + snippet : ''}`.trim();
     if (!combined || HARD_NOISE_RE.test(combined)) continue;
-    if (!SCHEDULE_SIGNAL_RE.test(combined) && !BOOKING_SIGNAL_RE.test(combined)) continue;
     const frmObj = m?.from ?? m?.sender ?? '';
     const frm = typeof frmObj === 'object' && frmObj !== null
       ? (frmObj.name || frmObj.address || '发件人')
@@ -350,7 +389,7 @@ async function collectFeishuMail() {
       sender: String(frm).slice(0, 60),
       chatKind: '邮件',
       occurredAt: normalizeBeijingIso(m?.internal_date ?? m?.date) ?? formatBeijingIso(new Date()),
-      text: combined.slice(0, 300),
+      text: combined.slice(0, 400),
     });
   }
   return { status: 'ok', total: messages.length, items: items.slice(0, 20) };
@@ -371,7 +410,7 @@ async function collectGmail(hours) {
       'messages',
       'list',
       '--params',
-      JSON.stringify({ userId: 'me', q: query, maxResults: 10 }),
+      JSON.stringify({ userId: 'me', q: query, maxResults: 12 }),
     ],
     { timeoutMs: 90_000 },
   );
@@ -381,7 +420,7 @@ async function collectGmail(hours) {
   const listParsed = parseJsonSafe(listRes.stdout);
   const msgRefs = listParsed?.messages ?? [];
   const items = [];
-  for (const refItem of msgRefs.slice(0, 8)) {
+  for (const refItem of msgRefs.slice(0, 10)) {
     const detailRes = await runCmd(
       'python3',
       [
@@ -408,19 +447,46 @@ async function collectGmail(hours) {
     }
     const subj = String(headers.Subject ?? '').trim();
     const snippet = String(detail?.snippet ?? '').trim();
-    const combined = `${subj} ${snippet}`.trim();
+    const combined = `${subj}${snippet ? ' — ' + snippet : ''}`.trim();
     if (!combined || HARD_NOISE_RE.test(combined)) continue;
-    if (!SCHEDULE_SIGNAL_RE.test(combined) && !BOOKING_SIGNAL_RE.test(combined)) continue;
     items.push({
       channel: 'gmail',
       chatTitle: subj.slice(0, 100) || 'Gmail',
       sender: String(headers.From ?? '发件人').slice(0, 80),
       chatKind: '邮件',
       occurredAt: normalizeBeijingIso(headers.Date) ?? formatBeijingIso(new Date()),
-      text: combined.slice(0, 300),
+      text: combined.slice(0, 400),
     });
   }
   return { status: 'ok', total: msgRefs.length, items };
+}
+
+function parseWxHistoryMessages(stdout) {
+  const blocks = stdout.split(/\n(?=- content:)/);
+  const out = [];
+  for (const block of blocks) {
+    const cm = block.match(/^- content:\s*(.*)/);
+    if (!cm) continue;
+    let content = cm[1].trim();
+    if (content === '|-' || content === '|') {
+      // Multi-line YAML block content
+      const lines = block.split('\n').slice(1);
+      const bodyLines = [];
+      for (const l of lines) {
+        if (/^\s{2}[a-z_]+:/.test(l)) break;
+        bodyLines.push(l.trim());
+      }
+      content = bodyLines.join(' ').trim();
+    } else {
+      content = content.replace(/^'+|'+$/g, '').trim();
+    }
+    if (!content || content === '-') continue;
+    const sender = block.match(/\n\s+sender:\s*(.*)/)?.[1]?.trim()?.replace(/^'+|'+$/g, '') ?? '';
+    const time = block.match(/\n\s+time:\s*(.*)/)?.[1]?.trim()?.replace(/^'+|'+$/g, '') ?? '';
+    const type = block.match(/\n\s+type:\s*(.*)/)?.[1]?.trim() ?? '';
+    out.push({ content, sender, time, type });
+  }
+  return out;
 }
 
 async function collectWeChat(startDate, endDate) {
@@ -439,7 +505,7 @@ async function collectWeChat(startDate, endDate) {
     if (!userMatch || !tsMatch) continue;
     const ts = Number(tsMatch[1]);
     if (ts >= startSec && ts <= endSec) {
-      active.push({ name, username: userMatch[1].trim() });
+      active.push({ name, username: userMatch[1].trim(), ts });
     }
   }
 
@@ -447,42 +513,51 @@ async function collectWeChat(startDate, endDate) {
   const untilStr = formatBeijingWallClock(endDate);
   const items = [];
   let total = 0;
+  let keptMessages = 0;
 
   for (const chat of active) {
-    if (chat.username.startsWith('gh_') && !BOOKING_SIGNAL_RE.test(chat.name)) continue;
+    if (WECHAT_SYSTEM_CHATS.has(chat.name) || WECHAT_SYSTEM_CHATS.has(chat.username)) continue;
+    if (chat.username.startsWith('gh_') && !OFFICIAL_ACCOUNT_SERVICE_RE.test(chat.name)) continue;
     if (PUBLIC_COMMUNITY_GROUP_RE.test(chat.name)) continue;
+
     const histRes = await runCmd(
       'wx',
       ['history', chat.username, '--since', sinceStr, '--until', untilStr],
       { timeoutMs: 60_000 },
     );
     if (!histRes.ok) continue;
-    let sender = '';
-    for (const line of histRes.stdout.split('\n')) {
-      const sv = line.match(/^\s+sender:\s*(.+)/);
-      if (sv) {
-        sender = sv[1].trim();
-        continue;
-      }
-      const cm = line.match(/^- content:\s*(.+)/);
-      if (!cm) continue;
-      const content = cm[1].trim().replace(/^'+|'+$/g, '');
-      if (!content || content === '|-' || content === '-') continue;
+
+    const parsedMsgs = parseWxHistoryMessages(histRes.stdout);
+    const cleanLines = [];
+    for (const m of parsedMsgs) {
       total += 1;
-      if (XML_SNIPPET_RE.test(content) || HARD_NOISE_RE.test(content)) continue;
-      if (!SCHEDULE_SIGNAL_RE.test(content) && !BOOKING_SIGNAL_RE.test(content)) continue;
-      const who = ['sonic shih', 'Sonic', 'sonic'].includes(sender) ? '我' : (sender || '对方');
-      items.push({
-        channel: 'wechat',
-        chatTitle: chat.name.slice(0, 60),
-        sender: who.slice(0, 40),
-        chatKind: chat.username.endsWith('@chatroom') ? '群聊' : '单聊',
-        occurredAt: formatBeijingIso(endDate),
-        text: content.slice(0, 300),
+      if (XML_SNIPPET_RE.test(m.content)) continue;
+      if (m.type && ['图片', '表情', '视频', '语音'].includes(m.type) && m.content.startsWith('[')) continue;
+      const who = ['sonic shih', 'Sonic', 'sonic'].includes(m.sender) ? '我' : (m.sender || '对方');
+      const timeLabel = m.time ? m.time.slice(5, 16) : '';
+      cleanLines.push({
+        time: m.time,
+        who,
+        line: `${timeLabel ? `[${timeLabel}] ` : ''}${who}: ${m.content.slice(0, 260)}`,
       });
     }
+    if (!cleanLines.length) continue;
+
+    // Keep complete conversation context (latest 30 messages per chat, NO positive keyword allowlist!)
+    const recent = cleanLines.slice(-30);
+    keptMessages += recent.length;
+    const latestTime = recent[recent.length - 1]?.time;
+    items.push({
+      channel: 'wechat',
+      chatTitle: chat.name.slice(0, 60),
+      sender: recent[recent.length - 1]?.who ?? '对方',
+      chatKind: chat.username.endsWith('@chatroom') ? '群聊' : '单聊',
+      occurredAt: normalizeBeijingIso(latestTime) ?? formatBeijingIso(chat.ts * 1000),
+      messageCount: recent.length,
+      text: recent.map(r => r.line).join('\n').slice(0, 2400),
+    });
   }
-  return { status: 'ok', total, items: items.slice(0, 40) };
+  return { status: 'ok', total, keptMessages, items: items.slice(0, 30) };
 }
 
 async function detectAdbDevice() {
@@ -517,14 +592,14 @@ async function collectAndroidSms(startDate, adbDevice) {
     const dateMs = Number(line.match(/date=(\d+)/)?.[1] ?? 0);
     const body = line.match(/body=(.*)$/)?.[1]?.trim() ?? '';
     if (!body || HARD_NOISE_RE.test(body)) continue;
-    if (!SCHEDULE_SIGNAL_RE.test(body) && !BOOKING_SIGNAL_RE.test(body)) continue;
+    // Send ALL non-OTP/non-spam SMS directly to LLM (no positive keyword allowlist!)
     items.push({
       channel: 'sms',
       chatTitle: `短信 ${addr.slice(0, 24)}`,
       sender: addr.slice(0, 24),
       chatKind: '短信',
       occurredAt: dateMs > 0 ? formatBeijingIso(dateMs) : formatBeijingIso(new Date()),
-      text: body.slice(0, 300),
+      text: body.slice(0, 360),
     });
   }
   return { status: 'ok', total, items: items.slice(0, 30) };
@@ -540,34 +615,42 @@ async function collectAndroidNotifications(adbDevice) {
   if (!res.ok) {
     return { status: 'error', error: res.stderr.slice(0, 200), total: 0, items: [] };
   }
+  // Extract clean human-readable android.title / android.text / android.bigText from active notifications
+  const records = res.stdout.split(/NotificationRecord\(/).slice(1);
   const seen = new Set();
   const items = [];
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    if (!BOOKING_SIGNAL_RE.test(rawLine) && !/(?:预约成功|出票成功|登机提醒|检票|酒店入住|到店提醒|会议即将开始)/i.test(rawLine)) {
-      continue;
-    }
-    if (HARD_NOISE_RE.test(rawLine)) continue;
-    const cleaned = rawLine.replace(/\s+/g, ' ').trim().slice(0, 220);
-    if (cleaned.length < 12 || seen.has(cleaned)) continue;
-    seen.add(cleaned);
+  const SKIP_PKGS = /^(?:android|com\.android\.systemui|com\.miui\.securitycenter|com\.google\.android\.gms|com\.xiaomi\.xmsf)$/;
+  for (const rec of records) {
+    const pkg = rec.match(/pkg=([^\s]+)/)?.[1] ?? '';
+    if (!pkg || SKIP_PKGS.test(pkg)) continue;
+    const title = rec.match(/android\.title=String \(([^)]*)\)/)?.[1]?.trim() ?? '';
+    const text =
+      rec.match(/android\.bigText=String \(([^)]*)\)/)?.[1]?.trim() ??
+      rec.match(/android\.text=String \(([^)]*)\)/)?.[1]?.trim() ??
+      '';
+    const combined = `${title}${text ? ': ' + text : ''}`.replace(/\s+/g, ' ').trim();
+    if (combined.length < 4 || HARD_NOISE_RE.test(combined)) continue;
+    const dedupe = `${pkg}|${combined}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
     items.push({
       channel: 'phone_notif',
-      chatTitle: '手机通知',
-      sender: 'App通知',
+      chatTitle: `手机通知 (${pkg.split('.').slice(-1)[0]})`,
+      sender: pkg,
       chatKind: '通知',
       occurredAt: formatBeijingIso(new Date()),
-      text: cleaned,
+      text: combined.slice(0, 260),
     });
-    if (items.length >= 15) break;
+    if (items.length >= 20) break;
   }
-  return { status: 'ok', total: items.length, items };
+  return { status: 'ok', total: records.length, items };
 }
 
 // ---------------------------------------------------------------------------
-// Feishu Primary Calendar Adapter (Agenda Read + Event Create)
+// Feishu Primary Calendar Adapter (Agenda Read + Create + Update + Delete)
 // ---------------------------------------------------------------------------
 
-export async function fetchFeishuAgenda(nowDate, daysAhead = 14) {
+export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOKAHEAD_DAYS) {
   const startOfToday = new Date(nowDate.getTime());
   const todayIsoDate = formatBeijingIso(startOfToday).slice(0, 10);
   const startIso = `${todayIsoDate}T00:00:00+08:00`;
@@ -599,10 +682,12 @@ export async function fetchFeishuAgenda(nowDate, daysAhead = 14) {
     : (parsed?.data?.items ?? parsed?.data?.events ?? []);
   const events = rawEvents.map(ev => ({
     eventId: String(ev?.event_id ?? ev?.id ?? ''),
+    calendarId: String(ev?.organizer_calendar_id ?? DEFAULT_CALENDAR_ID),
     summary: String(ev?.summary ?? ''),
     description: String(ev?.description ?? ''),
     startAt: normalizeBeijingIso(ev?.start_time?.datetime ?? ev?.start_time?.date ?? ev?.start_time),
     endAt: normalizeBeijingIso(ev?.end_time?.datetime ?? ev?.end_time?.date ?? ev?.end_time),
+    isAllDay: Boolean(ev?.start_time?.date && !ev?.start_time?.datetime),
   }));
   return { status: 'ok', events };
 }
@@ -647,6 +732,60 @@ export async function createFeishuCalendarEvent({
     throw new Error(`lark-cli calendar +create 返回缺少 event_id: ${res.stdout.slice(0, 300)}`);
   }
   return { eventId: String(eventId), raw: parsed };
+}
+
+export async function deleteFeishuCalendarEvent({
+  calendarId = DEFAULT_CALENDAR_ID,
+  eventId,
+}) {
+  const args = [
+    'calendar',
+    '+delete',
+    '--as',
+    'user',
+    '--calendar-id',
+    calendarId,
+    '--event-id',
+    eventId,
+    '--yes',
+    '--format',
+    'json',
+  ];
+  const res = await runCmd('lark-cli', args, { timeoutMs: 60_000 });
+  if (!res.ok) {
+    throw new Error(`lark-cli calendar +delete 失败: ${res.stderr.slice(0, 300)}`);
+  }
+  return { eventId, deleted: true, raw: parseJsonSafe(res.stdout) };
+}
+
+export async function updateFeishuCalendarEvent({
+  calendarId = DEFAULT_CALENDAR_ID,
+  eventId,
+  summary,
+  startAt,
+  endAt,
+  description,
+}) {
+  const args = [
+    'calendar',
+    '+update',
+    '--as',
+    'user',
+    '--calendar-id',
+    calendarId,
+    '--event-id',
+    eventId,
+  ];
+  if (summary) args.push('--summary', summary);
+  if (startAt && endAt) args.push('--start', startAt, '--end', endAt);
+  if (description) args.push('--description', description);
+  args.push('--format', 'json');
+
+  const res = await runCmd('lark-cli', args, { timeoutMs: 60_000 });
+  if (!res.ok) {
+    throw new Error(`lark-cli calendar +update 失败: ${res.stderr.slice(0, 300)}`);
+  }
+  return { eventId, updated: true, raw: parseJsonSafe(res.stdout) };
 }
 
 export function findMatchingFeishuEvent(candidate, agendaEvents, dedupeKey) {
@@ -808,28 +947,39 @@ async function loadPrivateScheduleStore(storePath) {
 }
 
 // ---------------------------------------------------------------------------
-// Schedule Extraction: DeepSeek 4.1 Flash + Deterministic Fallback
+// LLM-Native Full-Lifecycle Schedule Intelligence (Create / Cancel / Reschedule)
 // ---------------------------------------------------------------------------
 
 const SCHEDULE_EXTRACTOR_SYSTEM_PROMPT = [
-  '你是 Sonic（ManDoNothing / Operation Front 创始人）的跨渠道行程分诊与提取引擎。',
-  '你的任务是从 6 个渠道（微信、飞书消息、飞书邮件、Gmail、手机短信、手机预约通知）筛选后的高信号片段中，精准识别**已经成立或具备明确日期时间的真实行程**，并严格执行**公私分流**与**宁缺毋滥**原则。',
+  '你是 Sonic（ManDoNothing / Operation Front 创始人）的跨渠道全生命周期行程决策引擎。',
+  '你会收到：',
+  '  A) 未来 30 天已存在的飞书日历基线（existingFeishuCalendarBaseline，含精确 eventId、summary、startAt、description）；',
+  '  B) 公司本体上下文（organizations / opportunities / projects / commitments）；',
+  '  C) 来自 6 个渠道（微信、飞书消息、飞书邮件、Gmail、手机短信、手机通知）的完整对话与消息记录（未经关键词截断，由你直接做语义判断）。',
   '',
-  '【核心铁律】',
-  '1. 宁缺毋滥（绝不制造日历噪音）：',
-  '   - 好友/家人泛泛闲聊（如“哪天去见谁”“有个客户要聊聊”“改天约饭”“有空聊聊”）但未约定明确时间或未确认预约 -> 必须忽略（不输出或 scope="ignore"）。',
-  '   - 验证码、营销广告、促销券、支付成功提醒、账单扣款（如 Cursor 扣款失败）、公开社区/开发者交流群公告 -> 必须忽略。',
-  '   - 已经在飞书日历基线中存在的同一行程 -> 不必重复新建（或保持标题一致让系统自动去重）。',
-  '2. 严格公私物理分流（scope 字段）：',
-  '   - "company"：ManDoNothing 公司业务行程（客户会议、产品 Demo、售前沟通、交付评审、合作伙伴同步、公司内部会议、商务出差航班/高铁、合同/里程碑截止）。仅可从上下文提供的 organizations / opportunities / projects / commitments ID 列表中绑定真实存在的 ID，绝不可臆造 ID！',
-  '   - "personal"：纯私人生活行程（私人餐厅订座、医院挂号/体检、私人航班高铁酒店、健身/泰拳/运动、演出/赛事、家庭/朋友已敲定明确时间的聚会或个人事务）。私人行程绝对禁止绑定任何公司 organizationId/opportunityId/projectId/commitmentId。',
-  '3. 时间与标题规范：',
-  '   - 所有 startAt / endAt 必须是带 +08:00 时区的标准 ISO-8601 字符串（如 "2026-12-01T15:00:00+08:00"），结合提供的「当前北京时间」准确换算“明天/后天/周四/下周二”等相对时间。',
-  '   - 结束时间未明说时，默认会议/活动时长 60 分钟；全天重要节点默认 09:00-10:00+08:00。',
-  '   - title 保持简洁纯净，**不要**自带 `[公司]` 或 `[私人]` 前缀（系统会自动添加），不要把日期时间塞进 title。',
-  '   - notes 必须脱敏（严禁出现手机号、邮箱、身份证号、密钥或原始聊天大段照搬）。',
-  '4. 仅输出严格合法 JSON，不要 Markdown 代码块外的多余文字：',
-  '   {"events":[{"scope":"company"|"personal"|"ignore","title":"...","eventKind":"client_meeting"|"sales_demo"|"delivery_review"|"partner_sync"|"internal_meeting"|"travel_business"|"milestone_deadline"|"personal_booking"|"personal_appointment"|"personal_travel"|"personal_activity","startAt":"YYYY-MM-DDTHH:MM:SS+08:00","endAt":"YYYY-MM-DDTHH:MM:SS+08:00","location":null,"notes":"...","sourceChannel":"wechat"|"feishu_im"|"feishu_mail"|"gmail"|"sms"|"phone_notif","organizationId":null,"opportunityId":null,"projectId":null,"commitmentId":null,"confidence":85,"reason":"..."}]}',
+  '你需要同时完成三类行程操作判断（operation 字段）：',
+  '1. "create"（新建行程）：',
+  '   - 仅当对话/邮件/短信明确敲定了真实行程（明确日期时间或明确预订确认：客户会议、演示、交付评审、签约、出差航班高铁、餐厅订座、医院挂号/体检、训练、赛事演出等）才输出。',
+  '   - 宁缺毋滥：泛泛闲聊（“改天约饭”“哪天去见谁”“有空聊聊”）、验证码、广告促销、公开交流群闲聊、无日期承诺 -> 绝不新建！',
+  '   - 已存在于 existingFeishuCalendarBaseline 中的同一行程 -> 不要重复 create。',
+  '2. "cancel"（取消既有日历行程）：',
+  '   - 仔细交叉比对每一段对话/邮件/短信与 existingFeishuCalendarBaseline 中的每一条既有行程！',
+  '   - 只要对话或通知明确表示某条既定日历行程已经取消、停办、不打了、不去了、退票、撤回（哪怕聊天里没有重复完整英文标题或具体日期，但结合地点、赛事/活动性质与上下文能唯一对应到 existingFeishuCalendarBaseline 中的某条 eventId——例如日历中有「ONE 174 上海（ONE 冠军赛）」且聊天提到“不在上海打了……反正这场比赛取消了”），必须果断输出 operation="cancel" 与精确的 targetCalendarEventId！',
+  '   - targetCalendarEventId 必须严格复制自 existingFeishuCalendarBaseline，绝不可编造。',
+  '3. "reschedule"（改期/变更既有日历行程）：',
+  '   - 当对话或通知明确把 existingFeishuCalendarBaseline 中某条既有行程改到了新的明确日期/时间/地点时，输出 operation="reschedule"、精确 targetCalendarEventId 以及新的 startAt / endAt（均带 +08:00）。',
+  '',
+  '【公私严格物理分流（scope 字段）】',
+  '- "company"：ManDoNothing 公司业务行程（客户会议、产品 Demo、售前沟通、交付评审、伙伴同步、内部会议、商务出差、里程碑截止）。仅可从给定的 companyOntologyContext 中绑定真实存在的 organizationId / opportunityId / projectId / commitmentId。',
+  '- "personal"：纯私人生活行程（私人聚餐订座、演出/搏击赛事、医院体检、个人航班高铁酒店、健身/泰拳、家庭/朋友约定）。私人行程严禁绑定任何公司 ID，且将被系统物理隔离在本地，绝不进入公司本体。',
+  '',
+  '【格式约束】',
+  '- 所有 startAt / endAt 必须是带 +08:00 时区的 ISO-8601 字符串（如 "2026-12-01T15:00:00+08:00"）；operation="cancel" 时 startAt/endAt 可留 null。',
+  '- title 不要自带 `[公司]` 或 `[私人]` 前缀，也不要塞入日期时间。',
+  '- notes 与 reason 必须脱敏（严禁出现手机号、邮箱、身份证号、密钥）。',
+  '- 若当前消息中无任何需要新建、取消或改期的真实行程，直接输出 {"events":[]}。',
+  '- 仅输出严格合法 JSON：',
+  '  {"events":[{"operation":"create"|"cancel"|"reschedule","targetCalendarEventId":null,"scope":"company"|"personal"|"ignore","title":"...","eventKind":"client_meeting"|"sales_demo"|"delivery_review"|"partner_sync"|"internal_meeting"|"travel_business"|"milestone_deadline"|"personal_booking"|"personal_appointment"|"personal_travel"|"personal_activity","startAt":"YYYY-MM-DDTHH:MM:SS+08:00"|null,"endAt":"YYYY-MM-DDTHH:MM:SS+08:00"|null,"location":null,"notes":"...","sourceChannel":"wechat"|"feishu_im"|"feishu_mail"|"gmail"|"sms"|"phone_notif","organizationId":null,"opportunityId":null,"projectId":null,"commitmentId":null,"confidence":90,"reason":"..."}]}',
 ].join('\n');
 
 export async function classifyCandidatesWithDeepSeek({
@@ -848,9 +998,12 @@ export async function classifyCandidatesWithDeepSeek({
 
   const userPayload = {
     currentTimeBeijing: `${bjNow} (${bjWeekday})`,
-    existingFeishuCalendarBaseline: feishuAgenda.slice(0, 30).map(e => ({
+    existingFeishuCalendarBaseline: feishuAgenda.slice(0, 50).map(e => ({
+      eventId: e.eventId,
       startAt: e.startAt,
+      endAt: e.endAt,
       summary: e.summary,
+      description: e.description ? e.description.slice(0, 260) : '',
     })),
     companyOntologyContext: {
       organizations: companyContext.organizations.slice(0, 60),
@@ -858,7 +1011,7 @@ export async function classifyCandidatesWithDeepSeek({
       projects: companyContext.projects.slice(0, 30),
       commitments: companyContext.commitments.slice(0, 30),
     },
-    channelSnippets: candidates.slice(0, 60).map((c, idx) => ({
+    channelConversations: candidates.slice(0, 60).map((c, idx) => ({
       idx,
       channel: c.channel,
       chatTitle: c.chatTitle,
@@ -904,12 +1057,10 @@ function parseExplicitDateTimeFromText(text, nowDate) {
   const year = bjNow.getUTCFullYear();
   const pad = n => String(n).padStart(2, '0');
 
-  // 1. YYYY-MM-DD HH:MM
   let m = text.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s*(?:T|\s+)?(\d{1,2}):(\d{2})/);
   if (m) {
     return `${m[1]}-${pad(m[2])}-${pad(m[3])}T${pad(m[4])}:${m[5]}:00+08:00`;
   }
-  // 2. MM月DD日 (上午|下午|晚上)? HH点/时(MM分)?
   m = text.match(/(\d{1,2})\s*[月/]\s*(\d{1,2})\s*[日号]?\s*(上午|下午|中午|晚上|傍晚)?\s*(\d{1,2})\s*(?:[:点时]\s*(\d{1,2})?)/);
   if (m) {
     let hour = Number(m[4]);
@@ -917,7 +1068,6 @@ function parseExplicitDateTimeFromText(text, nowDate) {
     if ((m[3] === '下午' || m[3] === '晚上' || m[3] === '傍晚') && hour < 12) hour += 12;
     return `${year}-${pad(m[1])}-${pad(m[2])}T${pad(hour)}:${pad(minute)}:00+08:00`;
   }
-  // 3. 今天/明天/后天 + (上午|下午|晚上)? HH点/时(:MM)?
   m = text.match(/(今天|今晚|明天|后天)\s*(上午|下午|中午|晚上|傍晚)?\s*(\d{1,2})\s*(?:[:点时]\s*(\d{1,2})?)/);
   if (m) {
     const dayOffset = m[1] === '明天' ? 1 : m[1] === '后天' ? 2 : 0;
@@ -941,7 +1091,6 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
     if (!startAt) continue;
     const endAt = formatBeijingIso(Date.parse(startAt) + 3600_000);
 
-    // Try matching known company organizations/opportunities/projects
     let matchedOrg = null;
     for (const org of companyContext.organizations) {
       if (org.orgRole === 'internal') continue;
@@ -981,6 +1130,8 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
         ? `${matchedOrg.name} 业务沟通`
         : desensitizeIntakeText(c.chatTitle || c.text, 40, '公司业务日程');
       events.push({
+        operation: 'create',
+        targetCalendarEventId: null,
         scope: 'company',
         title,
         eventKind,
@@ -1003,6 +1154,8 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
         '私人预约行程',
       );
       events.push({
+        operation: 'create',
+        targetCalendarEventId: null,
         scope: 'personal',
         title,
         eventKind: /航班|高铁|酒店/.test(combined) ? 'personal_travel' : 'personal_booking',
@@ -1024,27 +1177,97 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
 }
 
 // ---------------------------------------------------------------------------
-// Sanitization & Validation of Extracted Events
+// Sanitization & Partitioning (Create / Cancel / Reschedule × Company / Personal)
 // ---------------------------------------------------------------------------
 
-export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
+export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agendaEvents = []) {
   const companyEvents = [];
   const personalEvents = [];
+  const companyMutations = [];
+  const personalMutations = [];
   const ignoredEvents = [];
   const seenDedupeKeys = new Set();
+  const seenMutationTargets = new Set();
+  const agendaById = new Map((agendaEvents ?? []).map(e => [e.eventId, e]));
 
   for (const item of rawEvents ?? []) {
     if (!item || typeof item !== 'object') continue;
+    const operation = String(item.operation ?? 'create').trim().toLowerCase();
     const scope = String(item.scope ?? 'ignore').trim().toLowerCase();
     if (scope !== 'company' && scope !== 'personal') {
       ignoredEvents.push({ reason: item.reason ?? 'scope=ignore', title: item.title ?? '' });
       continue;
     }
     const confidence = Number(item.confidence ?? 0);
-    if (!Number.isFinite(confidence) || confidence < 65) {
+    const minConfidence = operation === 'cancel' || operation === 'reschedule' ? 75 : 65;
+    if (!Number.isFinite(confidence) || confidence < minConfidence) {
       ignoredEvents.push({ reason: `low_confidence(${confidence})`, title: item.title ?? '' });
       continue;
     }
+
+    const sourceChannel = VALID_SCHEDULE_CHANNELS.includes(item.sourceChannel) ? item.sourceChannel : 'wechat';
+    const reason = desensitizeIntakeText(item.reason ?? '', 240) ?? '';
+    const notes = item.notes ? desensitizeIntakeText(String(item.notes), 500) : null;
+    const location = item.location ? desensitizeIntakeText(String(item.location), 160) : null;
+
+    // Handle CANCEL or RESCHEDULE mutations against an exact existing Feishu Calendar eventId
+    if (operation === 'cancel' || operation === 'reschedule') {
+      const targetId = String(item.targetCalendarEventId ?? '').trim();
+      const targetEvent = agendaById.get(targetId);
+      if (!targetEvent) {
+        ignoredEvents.push({ reason: `unknown_targetCalendarEventId(${targetId})`, title: item.title ?? '' });
+        continue;
+      }
+      const mutKey = `${operation}:${targetId}`;
+      if (seenMutationTargets.has(mutKey)) continue;
+      seenMutationTargets.add(mutKey);
+
+      const rawTitle = String(item.title || targetEvent.summary || '')
+        .replace(/^\[(?:公司|私人|个人|company|private)\]\s*/i, '')
+        .trim();
+      const title = desensitizeIntakeText(rawTitle, 120) || desensitizeIntakeText(targetEvent.summary, 120) || '既有行程';
+
+      let startAt = null;
+      let endAt = null;
+      if (operation === 'reschedule') {
+        startAt = normalizeBeijingIso(item.startAt);
+        if (!startAt) {
+          ignoredEvents.push({ reason: 'reschedule_invalid_startAt', title });
+          continue;
+        }
+        endAt = normalizeBeijingIso(item.endAt);
+        if (!endAt || Date.parse(endAt) <= Date.parse(startAt)) {
+          endAt = formatBeijingIso(Date.parse(startAt) + 3600_000);
+        }
+      }
+
+      const mutation = {
+        operation,
+        scope,
+        targetCalendarEventId: targetId,
+        targetCalendarId: targetEvent.calendarId || DEFAULT_CALENDAR_ID,
+        targetSummary: targetEvent.summary,
+        targetStartAt: targetEvent.startAt,
+        title,
+        calendarSummary: scope === 'company' ? `[公司] ${title}` : `[私人] ${title}`,
+        startAt,
+        endAt,
+        location,
+        notes,
+        sourceChannel,
+        confidence,
+        reason,
+      };
+      if (scope === 'company') companyMutations.push(mutation);
+      else personalMutations.push(mutation);
+      continue;
+    }
+
+    if (operation !== 'create') {
+      ignoredEvents.push({ reason: `unknown_operation(${operation})`, title: item.title ?? '' });
+      continue;
+    }
+
     const startAt = normalizeBeijingIso(item.startAt);
     if (!startAt) {
       ignoredEvents.push({ reason: 'invalid_startAt', title: item.title ?? '' });
@@ -1064,11 +1287,7 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
       continue;
     }
 
-    const location = item.location ? desensitizeIntakeText(String(item.location), 160) : null;
-    const notes = item.notes ? desensitizeIntakeText(String(item.notes), 500) : null;
-    const sourceChannel = VALID_SCHEDULE_CHANNELS.includes(item.sourceChannel) ? item.sourceChannel : 'wechat';
     const dedupeKey = makeScheduleDedupeKey(scope, title, startAt);
-
     if (seenDedupeKeys.has(dedupeKey)) continue;
     seenDedupeKeys.add(dedupeKey);
 
@@ -1088,6 +1307,7 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
         : null;
 
       companyEvents.push({
+        operation: 'create',
         scope: 'company',
         dedupeKey,
         title,
@@ -1103,11 +1323,12 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
         projectId,
         commitmentId,
         confidence,
-        reason: desensitizeIntakeText(item.reason ?? '', 200) ?? '',
+        reason,
       });
     } else {
-      // HARD PRIVACY ISOLATION: strip any company IDs completely for personal events!
+      // HARD PRIVACY ISOLATION: strip all company IDs for personal events
       personalEvents.push({
+        operation: 'create',
         scope: 'personal',
         dedupeKey,
         title,
@@ -1119,12 +1340,12 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
         notes,
         sourceChannel,
         confidence,
-        reason: desensitizeIntakeText(item.reason ?? '', 200) ?? '',
+        reason,
       });
     }
   }
 
-  return { companyEvents, personalEvents, ignoredEvents };
+  return { companyEvents, personalEvents, companyMutations, personalMutations, ignoredEvents };
 }
 
 function buildCompanyCalendarDescription(ev, scheduleEventId, companyContext) {
@@ -1180,6 +1401,7 @@ function parseArgs(argv) {
     privateStorePath: null,
     checkpointPath: null,
     calendarId: DEFAULT_CALENDAR_ID,
+    lookaheadDays: DEFAULT_AGENDA_LOOKAHEAD_DAYS,
     skipCalendarWrite: false,
     classifier: 'auto',
     nowIso: null,
@@ -1190,7 +1412,9 @@ function parseArgs(argv) {
     if (arg === '--dry-run') opts.mode = 'dry-run';
     else if (arg === '--apply') opts.mode = 'apply';
     else if (arg === '--hours') opts.hours = Math.max(1, Math.min(168, Number(argv[++i] ?? DEFAULT_WINDOW_HOURS)));
-    else if (arg === '--channels') {
+    else if (arg === '--lookahead-days') {
+      opts.lookaheadDays = Math.max(1, Math.min(90, Number(argv[++i] ?? DEFAULT_AGENDA_LOOKAHEAD_DAYS)));
+    } else if (arg === '--channels') {
       const list = String(argv[++i] ?? '')
         .split(',')
         .map(s => s.trim())
@@ -1216,25 +1440,26 @@ function parseArgs(argv) {
 export async function runScheduleSync(opts) {
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const startDate = new Date(nowDate.getTime() - opts.hours * 3600_000);
+  const lookaheadDays = opts.lookaheadDays ?? DEFAULT_AGENDA_LOOKAHEAD_DAYS;
   const token = await resolveGatewayToken(opts.homeDir, opts.token);
   const ontologyClient = createOntologyClient(opts.gatewayUrl, token);
 
-  // 1. Load live company Ontology context + Feishu Primary Calendar baseline + local Private Store
+  // 1. Load live company Ontology context + 30-day Feishu Primary Calendar baseline + local Private Store
   const [companyContext, feishuAgendaRes, privateStore] = await Promise.all([
     loadCompanyContext(ontologyClient),
-    fetchFeishuAgenda(nowDate, 14),
+    fetchFeishuAgenda(nowDate, lookaheadDays),
     loadPrivateScheduleStore(opts.privateStorePath),
   ]);
   const agendaEvents = [...(feishuAgendaRes.events ?? [])];
 
-  // 2. Collect high-signal schedule snippets from all 6 channels (or injected --candidates-file)
+  // 2. Collect ALL clean threads from 6 channels (zero positive keyword allowlist — LLM decides!)
   const channelStats = {};
   let rawCandidates = [];
 
   if (opts.candidatesFile) {
     const loaded = JSON.parse(await readFile(opts.candidatesFile, 'utf8'));
     rawCandidates = Array.isArray(loaded) ? loaded : (loaded.candidates ?? []);
-    channelStats.injected = { status: 'ok', total: rawCandidates.length, hits: rawCandidates.length };
+    channelStats.injected = { status: 'ok', total: rawCandidates.length, threads: rawCandidates.length };
   } else {
     const wantsAndroid = opts.channels.includes('sms') || opts.channels.includes('phone_notif');
     const adbDevice = wantsAndroid ? await detectAdbDevice() : null;
@@ -1255,14 +1480,15 @@ export async function runScheduleSync(opts) {
       channelStats[ch] = {
         status: result.status,
         total: result.total ?? 0,
-        hits: (result.items ?? []).length,
+        threads: (result.items ?? []).length,
+        ...(result.keptMessages !== undefined ? { keptMessages: result.keptMessages } : {}),
         ...(result.error ? { error: result.error } : {}),
       };
       rawCandidates.push(...(result.items ?? []));
     }
   }
 
-  // 3. Extract & classify company vs personal schedules (DeepSeek 4.1 Flash -> deterministic fallback)
+  // 3. Semantic judgment directly by DeepSeek 4.1 Flash (create / cancel / reschedule × company / personal)
   const llmConfig = resolveLlmConfig(opts.homeDir);
   let classification = { mode: 'none', model: null, events: [], fallbackReason: null };
   if (rawCandidates.length > 0) {
@@ -1290,16 +1516,24 @@ export async function runScheduleSync(opts) {
     }
   }
 
-  // 4. Sanitize & strictly partition company vs personal schedules
-  const { companyEvents, personalEvents, ignoredEvents } = sanitizeAndSplitExtractedEvents(
-    classification.events,
-    companyContext,
-  );
+  // 4. Sanitize & strictly partition create vs cancel/reschedule × company vs personal
+  const {
+    companyEvents,
+    personalEvents,
+    companyMutations,
+    personalMutations,
+    ignoredEvents,
+  } = sanitizeAndSplitExtractedEvents(classification.events, companyContext, agendaEvents);
 
-  // 5A. Process COMPANY Schedules -> MDNCompany Ontology + Feishu Primary Calendar ([公司] prefix)
+  // 5A. Process COMPANY Creates -> MDNCompany Ontology + Feishu Primary Calendar ([公司] prefix)
   const companyResults = [];
   const existingScheduleByDedupe = new Map(
     companyContext.existingSchedules.map(s => [s.dedupeKey, s]),
+  );
+  const existingScheduleByCalId = new Map(
+    companyContext.existingSchedules
+      .filter(s => s.externalCalendarEventId)
+      .map(s => [s.externalCalendarEventId, s]),
   );
 
   for (const ev of companyEvents) {
@@ -1309,6 +1543,7 @@ export async function runScheduleSync(opts) {
 
     if (opts.mode === 'dry-run') {
       companyResults.push({
+        operation: 'create',
         action: existingObj ? 'already_in_ontology' : 'would_record_company_schedule',
         calendarAction: matchedCal ? 'already_on_feishu_calendar' : 'would_create_feishu_event',
         scheduleEventId,
@@ -1325,7 +1560,6 @@ export async function runScheduleSync(opts) {
       continue;
     }
 
-    // Apply: Step 1 -> RecordCompanyScheduleEvent (idempotent in MDNCompany)
     const recordedRef = await ontologyClient.applyAction(
       'RecordCompanyScheduleEvent',
       `sched-rec-${ev.dedupeKey}`,
@@ -1352,7 +1586,6 @@ export async function runScheduleSync(opts) {
       }),
     );
 
-    // Re-read current revision & sync state
     const latestList = await ontologyClient.evaluateFunction('ListUpcomingCompanySchedules', {
       includeCancelled: true,
     });
@@ -1373,6 +1606,7 @@ export async function runScheduleSync(opts) {
         calendarAction = 'created_feishu_event';
         agendaEvents.push({
           eventId: calendarEventId,
+          calendarId: opts.calendarId,
           summary: ev.calendarSummary,
           description: ev.dedupeKey,
           startAt: ev.startAt,
@@ -1400,6 +1634,7 @@ export async function runScheduleSync(opts) {
     }
 
     companyResults.push({
+      operation: 'create',
       action: existingObj ? 'enriched_existing_company_schedule' : 'recorded_company_schedule',
       calendarAction,
       scheduleEventId: recordedRef.id,
@@ -1415,7 +1650,97 @@ export async function runScheduleSync(opts) {
     });
   }
 
-  // 5B. Also sync any pre-existing Ontology ScheduleEvent with calendarSyncState === 'pending'
+  // 5B. Process COMPANY Mutations (Cancel / Reschedule)
+  const companyMutationResults = [];
+  for (const mut of companyMutations) {
+    const linkedRow = existingScheduleByCalId.get(mut.targetCalendarEventId) ?? null;
+    if (opts.mode === 'dry-run') {
+      companyMutationResults.push({
+        operation: mut.operation,
+        targetCalendarEventId: mut.targetCalendarEventId,
+        targetSummary: mut.targetSummary,
+        linkedScheduleEventId: linkedRow?.id ?? null,
+        newStartAt: mut.startAt,
+        newEndAt: mut.endAt,
+        reason: mut.reason,
+        calendarAction: mut.operation === 'cancel' ? 'would_delete_feishu_event' : 'would_update_feishu_event',
+      });
+      continue;
+    }
+
+    let calendarAction = 'skipped_calendar_write';
+    if (!opts.skipCalendarWrite) {
+      if (mut.operation === 'cancel') {
+        await deleteFeishuCalendarEvent({
+          calendarId: opts.calendarId,
+          eventId: mut.targetCalendarEventId,
+        });
+        calendarAction = 'deleted_feishu_event';
+      } else {
+        await updateFeishuCalendarEvent({
+          calendarId: opts.calendarId,
+          eventId: mut.targetCalendarEventId,
+          summary: mut.calendarSummary,
+          startAt: mut.startAt,
+          endAt: mut.endAt,
+          description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
+        });
+        calendarAction = 'updated_feishu_event';
+      }
+    }
+
+    let ontologyAction = 'no_linked_ontology_record';
+    if (linkedRow && !['completed', 'cancelled'].includes(linkedRow.status)) {
+      if (mut.operation === 'cancel') {
+        await ontologyClient.applyAction(
+          'UpdateScheduleEventStatus',
+          `sched-cancel-${linkedRow.id}-${linkedRow.revision}`,
+          {
+            scheduleEvent: linkedRow.ref,
+            expectedRevision: linkedRow.revision,
+            status: 'cancelled',
+            agendaSummary: desensitizeIntakeText(
+              `${linkedRow.agendaSummary ? linkedRow.agendaSummary + ' | ' : ''}已取消：${mut.reason}`,
+              800,
+            ),
+          },
+        );
+        ontologyAction = 'marked_ontology_cancelled';
+      } else {
+        await ontologyClient.applyAction(
+          'RecordCompanyScheduleEvent',
+          `sched-resched-${linkedRow.id}-${linkedRow.revision}-${mut.startAt}`,
+          compact({
+            dedupeKey: linkedRow.dedupeKey,
+            name: linkedRow.name,
+            eventKind: linkedRow.eventKind,
+            startAt: mut.startAt,
+            endAt: mut.endAt,
+            sourceChannel: linkedRow.sourceChannel,
+            ownerPerson: linkedRow.ownerPersonRef ?? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
+            location: mut.location ?? linkedRow.location ?? undefined,
+            agendaSummary: mut.notes ?? linkedRow.agendaSummary ?? undefined,
+            dataScope: linkedRow.dataScope,
+          }),
+        );
+        ontologyAction = 'updated_ontology_schedule';
+      }
+    }
+
+    companyMutationResults.push({
+      operation: mut.operation,
+      targetCalendarEventId: mut.targetCalendarEventId,
+      targetSummary: mut.targetSummary,
+      linkedScheduleEventId: linkedRow?.id ?? null,
+      calendarAction,
+      ontologyAction,
+      newStartAt: mut.startAt,
+      newEndAt: mut.endAt,
+      reason: mut.reason,
+    });
+  }
+
+  // 5C. Sync any pre-existing Ontology ScheduleEvent with calendarSyncState === 'pending'
   const processedCompanyDedupeKeys = new Set(companyEvents.map(e => e.dedupeKey));
   const backlogSynced = [];
   for (const row of companyContext.existingSchedules) {
@@ -1461,6 +1786,7 @@ export async function runScheduleSync(opts) {
       calendarAction = 'created_feishu_event';
       agendaEvents.push({
         eventId: calendarEventId,
+        calendarId: opts.calendarId,
         summary: syntheticEv.calendarSummary,
         description: row.dedupeKey,
         startAt: syntheticEv.startAt,
@@ -1487,10 +1813,13 @@ export async function runScheduleSync(opts) {
     }
   }
 
-  // 6. Process PERSONAL Schedules -> Strictly Local 0600 JSON + Feishu Primary Calendar ([私人] prefix)
-  //    HARD PRIVACY INVARIANT: ZERO calls to ontologyClient / MDNCompany PostgreSQL!
+  // 6A. Process PERSONAL Creates -> Strictly Local 0600 JSON + Feishu Primary Calendar ([私人] prefix)
+  //     HARD PRIVACY INVARIANT: ZERO calls to ontologyClient / MDNCompany PostgreSQL!
   const personalResults = [];
   const privateByDedupe = new Map(privateStore.events.map(e => [e.dedupeKey, e]));
+  const privateByCalId = new Map(
+    privateStore.events.filter(e => e.externalCalendarEventId).map(e => [e.externalCalendarEventId, e]),
+  );
   let privateStoreDirty = false;
 
   for (const ev of personalEvents) {
@@ -1499,6 +1828,7 @@ export async function runScheduleSync(opts) {
 
     if (opts.mode === 'dry-run') {
       personalResults.push({
+        operation: 'create',
         action: existingPrivate ? 'already_in_private_store' : 'would_save_private_store',
         calendarAction: matchedCal ? 'already_on_feishu_calendar' : 'would_create_feishu_event',
         calendarSummary: ev.calendarSummary,
@@ -1525,6 +1855,7 @@ export async function runScheduleSync(opts) {
       calendarAction = 'created_feishu_event';
       agendaEvents.push({
         eventId: calendarEventId,
+        calendarId: opts.calendarId,
         summary: ev.calendarSummary,
         description: ev.dedupeKey,
         startAt: ev.startAt,
@@ -1551,6 +1882,7 @@ export async function runScheduleSync(opts) {
         title: ev.title,
         calendarSummary: ev.calendarSummary,
         eventKind: ev.eventKind,
+        status: 'synced',
         startAt: ev.startAt,
         endAt: ev.endAt,
         location: ev.location,
@@ -1564,10 +1896,12 @@ export async function runScheduleSync(opts) {
       };
       privateStore.events.push(newRecord);
       privateByDedupe.set(ev.dedupeKey, newRecord);
+      if (calendarEventId) privateByCalId.set(calendarEventId, newRecord);
       privateStoreDirty = true;
     }
 
     personalResults.push({
+      operation: 'create',
       action: existingPrivate ? 'reused_private_record' : 'saved_private_record',
       calendarAction,
       calendarSummary: ev.calendarSummary,
@@ -1575,6 +1909,99 @@ export async function runScheduleSync(opts) {
       startAt: ev.startAt,
       endAt: ev.endAt,
       dedupeKey: ev.dedupeKey,
+      isolatedFromOntology: true,
+    });
+  }
+
+  // 6B. Process PERSONAL Mutations (Cancel / Reschedule) — ZERO calls to MDNCompany PostgreSQL!
+  const personalMutationResults = [];
+  for (const mut of personalMutations) {
+    if (opts.mode === 'dry-run') {
+      personalMutationResults.push({
+        operation: mut.operation,
+        targetCalendarEventId: mut.targetCalendarEventId,
+        targetSummary: mut.targetSummary,
+        targetStartAt: mut.targetStartAt,
+        newStartAt: mut.startAt,
+        newEndAt: mut.endAt,
+        reason: mut.reason,
+        calendarAction: mut.operation === 'cancel' ? 'would_delete_feishu_event' : 'would_update_feishu_event',
+        isolatedFromOntology: true,
+      });
+      continue;
+    }
+
+    let calendarAction = 'skipped_calendar_write';
+    if (!opts.skipCalendarWrite) {
+      if (mut.operation === 'cancel') {
+        await deleteFeishuCalendarEvent({
+          calendarId: opts.calendarId,
+          eventId: mut.targetCalendarEventId,
+        });
+        calendarAction = 'deleted_feishu_event';
+      } else {
+        await updateFeishuCalendarEvent({
+          calendarId: opts.calendarId,
+          eventId: mut.targetCalendarEventId,
+          summary: mut.calendarSummary,
+          startAt: mut.startAt,
+          endAt: mut.endAt,
+          description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
+        });
+        calendarAction = 'updated_feishu_event';
+      }
+    }
+
+    const nowIso = formatBeijingIso(nowDate);
+    let existingPriv = privateByCalId.get(mut.targetCalendarEventId) ?? null;
+    if (existingPriv) {
+      if (mut.operation === 'cancel') {
+        existingPriv.status = 'cancelled';
+        existingPriv.calendarSyncState = 'cancelled';
+        existingPriv.cancelledAt = nowIso;
+        existingPriv.cancelReason = mut.reason;
+      } else {
+        existingPriv.startAt = mut.startAt;
+        existingPriv.endAt = mut.endAt;
+        if (mut.location) existingPriv.location = mut.location;
+        if (mut.notes) existingPriv.notes = mut.notes;
+      }
+      existingPriv.updatedAt = nowIso;
+      privateStoreDirty = true;
+    } else {
+      const dedupeKey = makeScheduleDedupeKey('personal', mut.targetSummary, mut.targetStartAt || nowIso);
+      const record = {
+        id: `priv-${dedupeKey}`,
+        dedupeKey,
+        title: mut.title,
+        calendarSummary: mut.targetSummary,
+        eventKind: 'personal_activity',
+        status: mut.operation === 'cancel' ? 'cancelled' : 'synced',
+        startAt: mut.operation === 'reschedule' ? mut.startAt : mut.targetStartAt,
+        endAt: mut.operation === 'reschedule' ? mut.endAt : null,
+        location: mut.location,
+        notes: mut.notes,
+        sourceChannel: mut.sourceChannel,
+        externalCalendarProvider: 'feishu_primary',
+        externalCalendarEventId: mut.targetCalendarEventId,
+        calendarSyncState: mut.operation === 'cancel' ? 'cancelled' : 'synced',
+        ...(mut.operation === 'cancel' ? { cancelledAt: nowIso, cancelReason: mut.reason } : {}),
+        recordedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      privateStore.events.push(record);
+      privateByCalId.set(mut.targetCalendarEventId, record);
+      privateStoreDirty = true;
+    }
+
+    personalMutationResults.push({
+      operation: mut.operation,
+      targetCalendarEventId: mut.targetCalendarEventId,
+      targetSummary: mut.targetSummary,
+      calendarAction,
+      newStartAt: mut.startAt,
+      newEndAt: mut.endAt,
+      reason: mut.reason,
       isolatedFromOntology: true,
     });
   }
@@ -1591,10 +2018,11 @@ export async function runScheduleSync(opts) {
       startAt: formatBeijingIso(startDate),
       endAt: formatBeijingIso(nowDate),
       hours: opts.hours,
+      agendaLookaheadDays: lookaheadDays,
     },
     channels: channelStats,
     feishuAgendaBaselineCount: feishuAgendaRes.events?.length ?? 0,
-    candidatesCollected: rawCandidates.length,
+    conversationsCollected: rawCandidates.length,
     classifier: {
       mode: classification.mode,
       model: classification.model,
@@ -1602,15 +2030,19 @@ export async function runScheduleSync(opts) {
     },
     company: {
       count: companyResults.length,
+      mutationsCount: companyMutationResults.length,
       backlogSyncedCount: backlogSynced.length,
       items: companyResults,
+      mutations: companyMutationResults,
       backlogSynced,
     },
     personal: {
       count: personalResults.length,
+      mutationsCount: personalMutationResults.length,
       isolatedStorePath: opts.privateStorePath,
       neverEnteredMdnCompanyOntology: true,
       items: personalResults,
+      mutations: personalMutationResults,
     },
     ignoredCount: ignoredEvents.length,
   };
@@ -1620,7 +2052,9 @@ export async function runScheduleSync(opts) {
       lastRunAt: formatBeijingIso(nowDate),
       channels: channelStats,
       companyCount: companyResults.length,
+      companyMutationsCount: companyMutationResults.length,
       personalCount: personalResults.length,
+      personalMutationsCount: personalMutationResults.length,
       ignoredCount: ignoredEvents.length,
       classifierMode: classification.mode,
     });
