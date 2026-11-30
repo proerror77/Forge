@@ -5,9 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   ontology,
   personalDispatchMachinery,
-  personalMediaMachinery,
   personalScheduleMachinery,
-  personalSubscriptionMachinery,
   personalTaskMachinery,
   scenarioMergeAction,
 } from './ontology.mjs';
@@ -40,15 +38,11 @@ addProcessLogs(definition, [
   { type: 'PersonalScheduleEvent', property: 'status' },
   { type: 'PersonalTask', property: 'status' },
   { type: 'PersonalExternalDispatch', property: 'status' },
-  { type: 'PersonalSubscription', property: 'status' },
-  { type: 'PersonalMediaItem', property: 'watchStatus' },
 ]);
 
 definition.objectTypes.find(t => t.apiName === 'PersonalScheduleEventStatusLog').machinery = personalScheduleMachinery;
 definition.objectTypes.find(t => t.apiName === 'PersonalTaskStatusLog').machinery = personalTaskMachinery;
 definition.objectTypes.find(t => t.apiName === 'PersonalExternalDispatchStatusLog').machinery = personalDispatchMachinery;
-definition.objectTypes.find(t => t.apiName === 'PersonalSubscriptionStatusLog').machinery = personalSubscriptionMachinery;
-definition.objectTypes.find(t => t.apiName === 'PersonalMediaItemWatchStatusLog').machinery = personalMediaMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

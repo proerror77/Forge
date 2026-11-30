@@ -15,7 +15,7 @@ const DEFAULT_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry
 const DEFAULT_HOME_DIR = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
 const COMPANY_HOME_DIR = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
 
-const PERSONAL_PG_SCHEMA = 'eigos_personal_v010';
+const PERSONAL_PG_SCHEMA = 'eigos_personal_v030';
 const GATEWAY_HOST = '127.0.0.1';
 const GATEWAY_PORT = 4781;
 const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;

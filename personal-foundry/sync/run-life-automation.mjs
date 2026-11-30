@@ -12,6 +12,7 @@ import {
   DEFAULT_PERSONAL_GATEWAY_URL,
   formatBeijingIso,
   parseQuarkMediaSources,
+  parseSubscriptionsLedger,
 } from './sync-personal-life.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -213,12 +214,12 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 2: subs-alert (PersonalLife PersonalSubscription + 24h Gmail fail scan)
+// Job 2: subs-alert (Reads subs-ledger.json directly -> PersonalLife self_notify)
+//        Subscriptions stay an operational ledger task, NOT CRM ontology bloat!
 // ---------------------------------------------------------------------------
 
 async function runSubsAlert(opts, personalClient, nowDate) {
-  const subsRes = await personalClient.fn('ListPersonalSubscriptions', { includeMuted: true });
-  const items = subsRes.items ?? [];
+  const items = await parseSubscriptionsLedger(opts.subsLedgerPath);
   const statePath = join(opts.personalHomeDir, 'state', 'subs-alert-state.json');
   const state = await loadJsonState(statePath, {});
   const today = formatBeijingIso(nowDate).slice(0, 10);
@@ -230,7 +231,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   );
 
   if (pending.length > 0) {
-    lines.push('🔴 **订阅待处理（PersonalLife 订阅台账）**');
+    lines.push('🔴 **订阅待处理（个人订阅巡检）**');
     for (const it of pending) {
       const rec = state[it.id] ?? { first: today, n: 0 };
       if (rec.last !== today) {
@@ -265,7 +266,6 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     lines.push('\n🟡 **顺带核对**', ...watchLines);
   }
 
-  // Scan last 24h Gmail for billing/payment failure emails, honoring mutePattern on PersonalSubscription!
   const muteRegexes = [/(aliyun|阿里云|阿里雲|google\s*ai|g1ai|google\s*one)/i];
   for (const it of items) {
     if (it.muted && it.mutePattern) {
@@ -325,7 +325,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 3: morning-brief (Dual-Ontology Daily 08:00 Executive + Personal Brief)
+// Job 3: morning-brief (Dual-Ontology Daily 08:00 Executive + Personal CRM Brief)
 // ---------------------------------------------------------------------------
 
 async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
@@ -335,9 +335,9 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
 
   const [
     personalOverview,
-    personalSubs,
-    personalMedia,
     personalPendingDispatches,
+    subsItems,
+    mediaItems,
     companyOverview,
     companyDecisions,
     companyPendingDispatches,
@@ -345,9 +345,9 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     taskRes,
   ] = await Promise.all([
     personalClient.fn('GetPersonalLifeOverview', {}),
-    personalClient.fn('ListPersonalSubscriptions', { includeMuted: false }),
-    personalClient.fn('ListPersonalMediaItems', { activeTrackingOnly: true }),
     personalClient.fn('ListPersonalExternalDispatches', { status: 'pending_approval' }),
+    parseSubscriptionsLedger(opts.subsLedgerPath),
+    parseQuarkMediaSources(opts.showsJsonPath, opts.watchlistMdPath),
     companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
@@ -387,12 +387,16 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人生活态势（PersonalLife Ontology）');
+  md.push('', '### 3. 个人 CRM、行程与日常巡检（PersonalLife 0.3.0）');
   const c = personalOverview.counts ?? {};
+  const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
+  const activeShows = mediaItems.filter(m => m.activeTracking).length;
   md.push(
-    `- 亲友 **${c.contacts ?? 0}**｜圈子 **${c.circles ?? 0}**｜收藏地 **${c.places ?? 0}**｜待处理订阅 **${personalOverview.activeSubscriptionsNeedingAttention ?? 0}**｜居家维保 **${personalOverview.openHomeMaintenanceCount ?? 0}**｜在追剧集 **${personalMedia.activeTrackingCount ?? 0}**｜待批外部动作 **${personalPendingDispatches.count ?? 0}**`,
+    `- 个人 CRM：**${c.contacts ?? 0}** 人 / **${c.contactConnections ?? 0}** 条关系 / **${c.circles ?? 0}** 个圈子｜私人行程：**${c.activeSchedules ?? 0}** 场活跃｜个人待办：**${c.openTasks ?? 0}** 项｜待批外部动作：**${personalPendingDispatches.count ?? 0}**`,
   );
-  const subAlerts = (personalSubs.items ?? []).filter(s => ['cancel_pending', 'payment_failed'].includes(s.status));
+  md.push(
+    `- 个人巡检业务：订阅待处理 **${subAlerts.length}** 项｜夸克追剧任务在追 **${activeShows}** 部`,
+  );
   for (const s of subAlerts.slice(0, 4)) {
     md.push(`  · [订阅告警] ${s.name}（${s.status}）：${s.recommendedAction ?? ''}`);
   }
@@ -418,7 +422,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Jobs 4-7: Media & Quark Tracker Workflows -> Sync PersonalMediaItem + self_notify
+// Jobs 4-7: Personal Media / Quark Tracker Tasks -> Run script & self_notify
+//           Operates on ~/tools/quark-tracker directly without bloating CRM!
 // ---------------------------------------------------------------------------
 
 async function runMediaScriptJob(job, opts, personalClient, nowDate) {
@@ -459,26 +464,9 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
     }
   }
 
-  // Sync updated media catalog into PersonalLife when fullrun/hunt completes in apply mode
-  let mediaSynced = 0;
-  if (opts.mode === 'apply' && (job === 'media-fullrun' || job === 'media-hunt') && !opts.skipMediaSync) {
-    const mediaList = await parseQuarkMediaSources(
-      join(home, 'tools', 'quark-tracker', 'shows.json'),
-      join(home, 'tools', 'quark-tracker', 'watchlist.md'),
-    );
-    for (const item of mediaList) {
-      try {
-        await personalClient.action('UpsertPersonalMediaItem', `media-sync-${today}-${item.dedupeKey}`, item);
-        mediaSynced += 1;
-      } catch {
-        // non-fatal per item
-      }
-    }
-  }
-
   const trimmed = output.trim();
   if (!trimmed || trimmed === '[SILENT]') {
-    return { status: 'ok', job, exitCode, silent: true, mediaSynced };
+    return { status: 'ok', job, exitCode, silent: true };
   }
 
   const dk = `${job.slice(0, 12)}-${today}-${sha256Hex(trimmed).slice(0, 12)}`;
@@ -488,7 +476,7 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
     markdown: `🎬 **${title}**\n\n${trimmed.slice(0, 6500)}`,
     dryRun: opts.mode === 'dry-run',
   });
-  return { status: 'ok', job, exitCode, silent: false, mediaSynced, delivery };
+  return { status: 'ok', job, exitCode, silent: false, delivery };
 }
 
 function parseArgs(argv) {
@@ -502,8 +490,10 @@ function parseArgs(argv) {
     companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(home, '.mdn-company')),
     companyGatewayUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_COMPANY_GATEWAY_URL,
     companyToken: null,
+    subsLedgerPath: join(home, '.hermes', 'state', 'subs-ledger.json'),
+    showsJsonPath: join(home, 'tools', 'quark-tracker', 'shows.json'),
+    watchlistMdPath: join(home, 'tools', 'quark-tracker', 'watchlist.md'),
     skipGmail: false,
-    skipMediaSync: false,
     nowIso: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -517,8 +507,10 @@ function parseArgs(argv) {
     else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
     else if (a === '--company-gateway-url') opts.companyGatewayUrl = String(argv[++i] ?? DEFAULT_COMPANY_GATEWAY_URL).trim();
     else if (a === '--company-token') opts.companyToken = String(argv[++i] ?? '').trim();
+    else if (a === '--subs-ledger') opts.subsLedgerPath = resolve(argv[++i] ?? '');
+    else if (a === '--shows-json') opts.showsJsonPath = resolve(argv[++i] ?? '');
+    else if (a === '--watchlist-md') opts.watchlistMdPath = resolve(argv[++i] ?? '');
     else if (a === '--skip-gmail') opts.skipGmail = true;
-    else if (a === '--skip-media-sync') opts.skipMediaSync = true;
     else if (a === '--now') opts.nowIso = String(argv[++i] ?? '').trim();
     else if (!a.startsWith('--') && !opts.job) opts.job = a;
     else throw new Error(`未知参数: ${a}`);
