@@ -1,0 +1,555 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  DEFAULT_COMPANY_GATEWAY_URL,
+  DEFAULT_PERSONAL_GATEWAY_URL,
+  formatBeijingIso,
+  parseQuarkMediaSources,
+} from './sync-personal-life.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const SELF_FEISHU_USER_ID = process.env.PERSONAL_SELF_FEISHU_USER_ID || 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
+const VALID_JOBS = new Set([
+  'meeting-reminder',
+  'subs-alert',
+  'morning-brief',
+  'media-fullrun',
+  'media-hunt',
+  'media-nightly',
+  'pansou-audit',
+]);
+
+function sha256Hex(val) {
+  return createHash('sha256').update(String(val)).digest('hex');
+}
+
+function buildExecEnv() {
+  const home = homedir();
+  const extraPaths = [
+    join(home, '.local', 'bin'),
+    join(home, '.nvm', 'versions', 'node', 'v24.11.1', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+  ];
+  const merged = [...new Set([...(process.env.PATH ?? '').split(':').filter(Boolean), ...extraPaths])].join(':');
+  return {
+    ...process.env,
+    HOME: process.env.HOME || home,
+    PATH: merged,
+    GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND: 'file',
+    LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+    LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+  };
+}
+
+async function runCmd(cmd, args, timeoutMs = 120_000) {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      env: buildExecEnv(),
+    });
+    return { ok: true, code: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
+  } catch (err) {
+    return {
+      ok: false,
+      code: typeof err?.code === 'number' ? err.code : 1,
+      stdout: err?.stdout ?? '',
+      stderr: err?.stderr ?? (err instanceof Error ? err.message : String(err)),
+    };
+  }
+}
+
+function parseJsonTail(raw) {
+  if (!raw) return {};
+  const s = String(raw).trim();
+  const a = s.indexOf('{');
+  const b = s.lastIndexOf('}');
+  if (a < 0 || b <= a) return {};
+  try { return JSON.parse(s.slice(a, b + 1)); } catch { return {}; }
+}
+
+function resolveToken(homeDir, explicit, envKey) {
+  if (explicit?.trim()) return explicit.trim();
+  if (process.env[envKey]?.trim()) return process.env[envKey].trim();
+  const p = join(homeDir, 'tokens.json');
+  if (existsSync(p)) {
+    const doc = JSON.parse(readFileSync(p, 'utf8'));
+    const tok = doc?.tokens?.operator?.token ?? doc?.tokens?.['schedule-sync']?.token ?? null;
+    if (typeof tok === 'string' && tok.length >= 16) return tok;
+  }
+  return null;
+}
+
+function createClient(url, token) {
+  const base = url.replace(/\/+$/, '');
+  async function call(path, body) {
+    const res = await fetch(base + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    return { status: res.status, data };
+  }
+  return {
+    call,
+    async fn(name, input = {}) {
+      const res = await call('/ontology/functions', { function: name, input });
+      if (res.status !== 200) throw new Error(`fn(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      return res.data;
+    },
+    async action(name, requestId, input) {
+      const res = await call('/ontology/actions', { action: name, requestId, input });
+      if (res.status !== 200) throw new Error(`action(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      return res.data;
+    },
+  };
+}
+
+async function dispatchSelfNotification(personalClient, { dedupeKey, title, markdown, dryRun }) {
+  if (dryRun) {
+    return { mode: 'dry-run', dispatched: false, dedupeKey, title, preview: markdown.slice(0, 600) };
+  }
+  const refObj = await personalClient.action(
+    'RequestPersonalSelfAction',
+    `self-notify-${dedupeKey}`,
+    {
+      dedupeKey,
+      name: title.slice(0, 140),
+      connector: 'feishu_im',
+      operation: 'self_notify',
+      targetSummary: `本人飞书自提醒：${title}`.slice(0, 200),
+      payloadJson: JSON.stringify({
+        userId: SELF_FEISHU_USER_ID,
+        markdown: markdown.slice(0, 7200),
+      }),
+    },
+  );
+  return { mode: 'apply', dispatched: true, dispatchId: refObj.id, dedupeKey, title };
+}
+
+async function loadJsonState(path, fallback) {
+  if (!existsSync(path)) return fallback;
+  try { return JSON.parse(await readFile(path, 'utf8')); } catch { return fallback; }
+}
+
+async function saveJsonState(path, data) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.tmp.${process.pid}`;
+  await writeFile(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  await chmod(tmp, 0o600);
+  await rename(tmp, path);
+}
+
+// ---------------------------------------------------------------------------
+// Job 1: meeting-reminder (15-min pre-meeting alert -> PersonalLife self_notify)
+// ---------------------------------------------------------------------------
+
+async function runMeetingReminder(opts, personalClient, nowDate) {
+  const startIso = formatBeijingIso(nowDate.getTime());
+  const horizonIso = formatBeijingIso(nowDate.getTime() + 25 * 60_000);
+  const res = await runCmd('lark-cli', [
+    'calendar', '+agenda', '--start', startIso, '--end', horizonIso, '--as', 'user', '--format', 'json',
+  ], 45_000);
+  if (!res.ok) {
+    return { status: 'error', job: 'meeting-reminder', error: res.stderr.slice(0, 240) };
+  }
+  const parsed = parseJsonTail(res.stdout);
+  const events = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? []);
+  const nowMs = nowDate.getTime();
+  const minMs = nowMs + 5 * 60_000;
+  const maxMs = nowMs + 20 * 60_000;
+
+  const upcoming = [];
+  for (const ev of events) {
+    if (ev?.status === 'cancelled' || ev?.status === 'declined') continue;
+    const rawStart = ev?.start_time?.datetime ?? (ev?.start_time?.timestamp ? Number(ev.start_time.timestamp) * 1000 : null);
+    if (!rawStart) continue;
+    const sMs = typeof rawStart === 'number' ? rawStart : Date.parse(rawStart);
+    if (!Number.isFinite(sMs) || sMs < minMs || sMs > maxMs) continue;
+    const mins = Math.max(1, Math.floor((sMs - nowMs) / 60_000));
+    const when = formatBeijingIso(sMs).slice(11, 16);
+    const loc = ev?.location?.name ? `｜${ev.location.name}` : '';
+    const firstDesc = String(ev?.description ?? '').split(/\r?\n/).find(l => l.trim())?.trim()?.slice(0, 90) ?? '';
+    upcoming.push({
+      eventId: String(ev?.event_id ?? ''),
+      startMs: sMs,
+      summary: String(ev?.summary ?? '日程'),
+      line: `⏰ **${mins} 分钟后（${when}）**｜${ev?.summary ?? '日程'}${loc}${firstDesc ? `\n  · ${firstDesc}` : ''}`,
+    });
+  }
+
+  if (upcoming.length === 0) {
+    return { status: 'ok', job: 'meeting-reminder', silent: true, upcomingCount: 0 };
+  }
+
+  const deliveries = [];
+  for (const item of upcoming) {
+    const dk = `mrem-${sha256Hex(`${item.eventId}@${item.startMs}`).slice(0, 16)}`;
+    deliveries.push(await dispatchSelfNotification(personalClient, {
+      dedupeKey: dk,
+      title: `会前提醒：${item.summary}`,
+      markdown: item.line,
+      dryRun: opts.mode === 'dry-run',
+    }));
+  }
+  return { status: 'ok', job: 'meeting-reminder', silent: false, upcomingCount: upcoming.length, deliveries };
+}
+
+// ---------------------------------------------------------------------------
+// Job 2: subs-alert (PersonalLife PersonalSubscription + 24h Gmail fail scan)
+// ---------------------------------------------------------------------------
+
+async function runSubsAlert(opts, personalClient, nowDate) {
+  const subsRes = await personalClient.fn('ListPersonalSubscriptions', { includeMuted: true });
+  const items = subsRes.items ?? [];
+  const statePath = join(opts.personalHomeDir, 'state', 'subs-alert-state.json');
+  const state = await loadJsonState(statePath, {});
+  const today = formatBeijingIso(nowDate).slice(0, 10);
+
+  const lines = [];
+  const pending = items.filter(i => !i.muted && (i.status === 'cancel_pending' || i.status === 'payment_failed'));
+  const watching = items.filter(
+    i => !i.muted && i.status === 'watch' && i.recommendedAction && !/^无(?:$|（|\()/.test(i.recommendedAction.trim()),
+  );
+
+  if (pending.length > 0) {
+    lines.push('🔴 **订阅待处理（PersonalLife 订阅台账）**');
+    for (const it of pending) {
+      const rec = state[it.id] ?? { first: today, n: 0 };
+      if (rec.last !== today) {
+        rec.n += 1;
+        rec.last = today;
+      }
+      state[it.id] = rec;
+      lines.push(
+        `- **${it.name}** — ${it.amountText ?? ''}／${it.billingCycle ?? ''}（${it.priority}）` +
+        `${it.nextDueText ? `｜到期：${it.nextDueText}` : ''}\n` +
+        `  · 原因：${it.why ?? '—'}\n` +
+        `  · 动作：${it.recommendedAction ?? '请核查处理'}\n` +
+        `  · 已提醒第 ${rec.n} 天`,
+      );
+    }
+  }
+
+  const watchLines = [];
+  for (const it of watching) {
+    const key = `watch:${it.id}`;
+    const rec = state[key] ?? { first: today, n: 0 };
+    if (rec.last !== today) {
+      rec.n += 1;
+      rec.last = today;
+    }
+    state[key] = rec;
+    if (rec.n % 3 === 1) {
+      watchLines.push(`- ${it.name}：${it.recommendedAction}`);
+    }
+  }
+  if (watchLines.length > 0) {
+    lines.push('\n🟡 **顺带核对**', ...watchLines);
+  }
+
+  // Scan last 24h Gmail for billing/payment failure emails, honoring mutePattern on PersonalSubscription!
+  const muteRegexes = [/(aliyun|阿里云|阿里雲|google\s*ai|g1ai|google\s*one)/i];
+  for (const it of items) {
+    if (it.muted && it.mutePattern) {
+      try { muteRegexes.push(new RegExp(it.mutePattern, 'i')); } catch { /* ignore */ }
+    }
+  }
+
+  const bridgePath = process.env.MDN_GWS_BRIDGE_PATH ||
+    join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
+  const failHits = [];
+  if (!opts.skipGmail && existsSync(bridgePath)) {
+    const q = 'newer_than:1d (subject:(Payment Failed OR declined OR 扣款失败 OR 欠费 OR 账单 OR 賬單) OR "payment failed" OR "unsuccessful")';
+    const listRes = await runCmd('python3', [
+      bridgePath, 'gmail', 'users', 'messages', 'list',
+      '--params', JSON.stringify({ userId: 'me', q, maxResults: 8 }),
+    ], 45_000);
+    if (listRes.ok) {
+      const msgs = parseJsonTail(listRes.stdout)?.messages ?? [];
+      for (const m of msgs.slice(0, 8)) {
+        if (!m?.id) continue;
+        const metaRes = await runCmd('python3', [
+          bridgePath, 'gmail', 'users', 'messages', 'get',
+          '--params', JSON.stringify({ userId: 'me', id: m.id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'Date'] }),
+        ], 30_000);
+        if (!metaRes.ok) continue;
+        const headers = parseJsonTail(metaRes.stdout)?.payload?.headers ?? [];
+        const getH = name => headers.find(h => h.name === name)?.value ?? '';
+        const subj = getH('Subject');
+        const frm = getH('From');
+        const combined = `${frm} ${subj}`;
+        if (muteRegexes.some(re => re.test(combined))) continue;
+        if (/(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subj) &&
+            /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai)/i.test(combined)) {
+          failHits.push(`- [${getH('Date').slice(0, 16)}] ${frm.slice(0, 40)}｜${subj}`);
+        }
+      }
+    }
+  }
+  if (failHits.length > 0) {
+    lines.push('\n🚨 **近 24h 新扣费失败/欠费邮件**', ...failHits);
+  }
+
+  if (opts.mode === 'apply') await saveJsonState(statePath, state);
+
+  if (lines.length === 0) {
+    return { status: 'ok', job: 'subs-alert', silent: true, subscriptionsChecked: items.length };
+  }
+
+  const dk = `subs-${today}-${sha256Hex(lines.join('\n')).slice(0, 10)}`;
+  const delivery = await dispatchSelfNotification(personalClient, {
+    dedupeKey: dk,
+    title: `订阅台账提醒（${today}）`,
+    markdown: lines.join('\n'),
+    dryRun: opts.mode === 'dry-run',
+  });
+  return { status: 'ok', job: 'subs-alert', silent: false, subscriptionsChecked: items.length, delivery };
+}
+
+// ---------------------------------------------------------------------------
+// Job 3: morning-brief (Dual-Ontology Daily 08:00 Executive + Personal Brief)
+// ---------------------------------------------------------------------------
+
+async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
+  const today = formatBeijingIso(nowDate).slice(0, 10);
+  const startIso = `${today}T00:00:00+08:00`;
+  const endIso = formatBeijingIso(Date.parse(startIso) + 48 * 3600_000);
+
+  const [
+    personalOverview,
+    personalSubs,
+    personalMedia,
+    personalPendingDispatches,
+    companyOverview,
+    companyDecisions,
+    companyPendingDispatches,
+    calRes,
+    taskRes,
+  ] = await Promise.all([
+    personalClient.fn('GetPersonalLifeOverview', {}),
+    personalClient.fn('ListPersonalSubscriptions', { includeMuted: false }),
+    personalClient.fn('ListPersonalMediaItems', { activeTrackingOnly: true }),
+    personalClient.fn('ListPersonalExternalDispatches', { status: 'pending_approval' }),
+    companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
+    runCmd('lark-cli', ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'], 45_000),
+    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
+  ]);
+
+  const calEvents = calRes.ok ? (Array.isArray(parseJsonTail(calRes.stdout)?.data) ? parseJsonTail(calRes.stdout).data : []) : [];
+  const openTasks = taskRes.ok ? (parseJsonTail(taskRes.stdout)?.data?.items ?? []) : [];
+
+  const md = [`☀️ **每日晨间计划摘要｜${today}（双本体驱动）**`, ''];
+
+  md.push('### 1. 今日与明日日程（飞书主日历）');
+  if (calEvents.length === 0) {
+    md.push('- 今明两天暂无排期日程');
+  } else {
+    for (const ev of calEvents.slice(0, 12)) {
+      const t = ev?.start_time?.datetime ? ev.start_time.datetime.slice(5, 16).replace('T', ' ') : (ev?.start_time?.date ?? '');
+      md.push(`- **${t}**｜${ev?.summary ?? '未命名日程'}`);
+    }
+  }
+
+  md.push('', '### 2. 公司经营动态（MDNCompany Ontology）');
+  if (companyOverview) {
+    const oppCount =
+      companyOverview.activeOpportunities?.count ??
+      companyOverview.summary?.activeOpportunities ??
+      companyOverview.counts?.activeOpportunities ??
+      0;
+    const decCount = companyDecisions?.count ?? companyOverview.pendingDecisions?.count ?? 0;
+    const pendDisp = companyPendingDispatches?.count ?? 0;
+    md.push(`- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审批对外动作：**${pendDisp}**`);
+    for (const d of (companyDecisions?.items ?? []).slice(0, 5)) {
+      md.push(`  · [Decision] ${d.name}`);
+    }
+  } else {
+    md.push('- （MDNCompany 暂未读取到摘要）');
+  }
+
+  md.push('', '### 3. 个人生活态势（PersonalLife Ontology）');
+  const c = personalOverview.counts ?? {};
+  md.push(
+    `- 亲友 **${c.contacts ?? 0}**｜圈子 **${c.circles ?? 0}**｜收藏地 **${c.places ?? 0}**｜待处理订阅 **${personalOverview.activeSubscriptionsNeedingAttention ?? 0}**｜居家维保 **${personalOverview.openHomeMaintenanceCount ?? 0}**｜在追剧集 **${personalMedia.activeTrackingCount ?? 0}**｜待批外部动作 **${personalPendingDispatches.count ?? 0}**`,
+  );
+  const subAlerts = (personalSubs.items ?? []).filter(s => ['cancel_pending', 'payment_failed'].includes(s.status));
+  for (const s of subAlerts.slice(0, 4)) {
+    md.push(`  · [订阅告警] ${s.name}（${s.status}）：${s.recommendedAction ?? ''}`);
+  }
+
+  md.push('', '### 4. 未完成飞书待办（前 8 项）');
+  if (openTasks.length === 0) {
+    md.push('- 暂无未完成飞书待办');
+  } else {
+    for (const t of openTasks.slice(0, 8)) {
+      const due = t.due_at ? `（截止 ${String(t.due_at).slice(5, 10)}）` : '';
+      md.push(`- ${t.summary}${due}`);
+    }
+  }
+
+  const dk = `brief-${today}`;
+  const delivery = await dispatchSelfNotification(personalClient, {
+    dedupeKey: dk,
+    title: `每日晨间计划摘要（${today}）`,
+    markdown: md.join('\n'),
+    dryRun: opts.mode === 'dry-run',
+  });
+  return { status: 'ok', job: 'morning-brief', silent: false, delivery };
+}
+
+// ---------------------------------------------------------------------------
+// Jobs 4-7: Media & Quark Tracker Workflows -> Sync PersonalMediaItem + self_notify
+// ---------------------------------------------------------------------------
+
+async function runMediaScriptJob(job, opts, personalClient, nowDate) {
+  const home = homedir();
+  const today = formatBeijingIso(nowDate).slice(0, 10);
+  let cmd;
+  let args;
+  let title;
+
+  if (job === 'media-fullrun') {
+    cmd = 'bash';
+    args = [join(home, '.hermes', 'scripts', 'tracker-full-run.sh')];
+    title = `夸克追剧全量巡检（${today}）`;
+  } else if (job === 'media-hunt') {
+    cmd = 'python3';
+    args = [join(home, '.hermes', 'scripts', 'quark-tracker-watch.py')];
+    title = `夸克追剧缺集监测（${today}）`;
+  } else if (job === 'media-nightly') {
+    cmd = 'bash';
+    args = [join(home, '.hermes', 'scripts', 'nightly-maintenance.sh')];
+    title = `夜间影音维护汇总（${today}）`;
+  } else {
+    cmd = 'python3';
+    args = [join(home, '.hermes', 'scripts', 'pansou-plugin-audit.py')];
+    title = `PanSou 插件周审计（${today}）`;
+  }
+
+  let output = '';
+  let exitCode = 0;
+  if (opts.injectedScriptOutput !== undefined) {
+    output = String(opts.injectedScriptOutput);
+  } else {
+    const res = await runCmd(cmd, args, 300_000);
+    exitCode = res.code;
+    output = String(res.stdout ?? '').trim();
+    if (!res.ok && !output) {
+      output = `❌ ${job} 执行失败（exit=${res.code}）：${String(res.stderr ?? '').slice(0, 400)}`;
+    }
+  }
+
+  // Sync updated media catalog into PersonalLife when fullrun/hunt completes in apply mode
+  let mediaSynced = 0;
+  if (opts.mode === 'apply' && (job === 'media-fullrun' || job === 'media-hunt') && !opts.skipMediaSync) {
+    const mediaList = await parseQuarkMediaSources(
+      join(home, 'tools', 'quark-tracker', 'shows.json'),
+      join(home, 'tools', 'quark-tracker', 'watchlist.md'),
+    );
+    for (const item of mediaList) {
+      try {
+        await personalClient.action('UpsertPersonalMediaItem', `media-sync-${today}-${item.dedupeKey}`, item);
+        mediaSynced += 1;
+      } catch {
+        // non-fatal per item
+      }
+    }
+  }
+
+  const trimmed = output.trim();
+  if (!trimmed || trimmed === '[SILENT]') {
+    return { status: 'ok', job, exitCode, silent: true, mediaSynced };
+  }
+
+  const dk = `${job.slice(0, 12)}-${today}-${sha256Hex(trimmed).slice(0, 12)}`;
+  const delivery = await dispatchSelfNotification(personalClient, {
+    dedupeKey: dk,
+    title,
+    markdown: `🎬 **${title}**\n\n${trimmed.slice(0, 6500)}`,
+    dryRun: opts.mode === 'dry-run',
+  });
+  return { status: 'ok', job, exitCode, silent: false, mediaSynced, delivery };
+}
+
+function parseArgs(argv) {
+  const home = homedir();
+  const opts = {
+    job: null,
+    mode: 'dry-run',
+    personalHomeDir: resolve(process.env.MDN_PERSONAL_HOME ?? join(home, '.mdn-personal')),
+    personalGatewayUrl: process.env.PERSONAL_GATEWAY_URL ?? DEFAULT_PERSONAL_GATEWAY_URL,
+    personalToken: null,
+    companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(home, '.mdn-company')),
+    companyGatewayUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_COMPANY_GATEWAY_URL,
+    companyToken: null,
+    skipGmail: false,
+    skipMediaSync: false,
+    nowIso: null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--job') opts.job = String(argv[++i] ?? '').trim();
+    else if (a === '--dry-run') opts.mode = 'dry-run';
+    else if (a === '--apply') opts.mode = 'apply';
+    else if (a === '--personal-home') opts.personalHomeDir = resolve(argv[++i] ?? '');
+    else if (a === '--personal-gateway-url') opts.personalGatewayUrl = String(argv[++i] ?? DEFAULT_PERSONAL_GATEWAY_URL).trim();
+    else if (a === '--personal-token') opts.personalToken = String(argv[++i] ?? '').trim();
+    else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
+    else if (a === '--company-gateway-url') opts.companyGatewayUrl = String(argv[++i] ?? DEFAULT_COMPANY_GATEWAY_URL).trim();
+    else if (a === '--company-token') opts.companyToken = String(argv[++i] ?? '').trim();
+    else if (a === '--skip-gmail') opts.skipGmail = true;
+    else if (a === '--skip-media-sync') opts.skipMediaSync = true;
+    else if (a === '--now') opts.nowIso = String(argv[++i] ?? '').trim();
+    else if (!a.startsWith('--') && !opts.job) opts.job = a;
+    else throw new Error(`未知参数: ${a}`);
+  }
+  if (!opts.job || !VALID_JOBS.has(opts.job)) {
+    throw new Error(`必须指定合法 job（${[...VALID_JOBS].join(' | ')}），收到: ${opts.job}`);
+  }
+  return opts;
+}
+
+export async function runLifeAutomation(opts) {
+  const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
+  const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
+  if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
+  const personalClient = createClient(opts.personalGatewayUrl, personalToken);
+
+  const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
+  const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;
+
+  if (opts.job === 'meeting-reminder') return runMeetingReminder(opts, personalClient, nowDate);
+  if (opts.job === 'subs-alert') return runSubsAlert(opts, personalClient, nowDate);
+  if (opts.job === 'morning-brief') return runMorningBrief(opts, personalClient, companyClient, nowDate);
+  return runMediaScriptJob(opts.job, opts, personalClient, nowDate);
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  runLifeAutomation(parseArgs(process.argv.slice(2)))
+    .then(r => console.log(JSON.stringify(r, null, 2)))
+    .catch(err => {
+      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+      process.exit(1);
+    });
+}
