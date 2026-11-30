@@ -31,7 +31,6 @@ const record = (properties, optional = []) => ({
 });
 const ref = type => record({ type: type ? choices(type) : id, id });
 const nullableText = { type: ['string', 'null'] };
-const nullableBool = { type: ['boolean', 'null'] };
 const nullableRef = type => ({ anyOf: [ref(type), { type: 'null' }] });
 
 // Controlled vocabularies
@@ -54,7 +53,6 @@ const sourceChannel = choices(
   'phone_notif',
   'feishu_calendar',
   'hermes_migration',
-  'quark_tracker',
   'manual',
 );
 
@@ -140,7 +138,7 @@ const dispatchStatus = choices(
   'cancelled',
 );
 
-// Privacy Classification Labels (Field-Level & Link-Property-Level Security!)
+// Privacy Classification Labels (Field-Level & Link-Property-Level Security)
 const CLS_PERSONAL_PII = { sensitivity: 'CONFIDENTIAL', compartments: ['PERSONAL_PII'] };
 const CLS_PERSONAL_PRIVATE = { sensitivity: 'CONFIDENTIAL', compartments: ['PERSONAL_PRIVATE'] };
 
@@ -159,7 +157,7 @@ export const valueTypes = [
   {
     apiName: 'TagLabel',
     version: '1.0.0',
-    description: '个人 CRM 兴趣、身份或场景标签',
+    description: '个人社交 CRM 兴趣、圈层或身份标签',
     schema: { type: 'string', minLength: 1, maxLength: 60 },
     typeClasses: [{ kind: 'taxonomy', name: 'tag' }],
   },
@@ -180,34 +178,32 @@ export const valueTypes = [
 ];
 
 // ===========================================================================
-// 2. StructTypes (Structured Composite Attributes — NO Class Explosion!)
-//    Foundry requires scalar fields inside structTypes.
+// 2. StructTypes — 100% Centered on Real Social Relationships & Plans!
+//    Zero overfitted domain clutter (no petCare / mediaTaste / dogFriendly).
 // ===========================================================================
 export const structTypes = [
   {
-    apiName: 'LifestyleProfile',
-    description: '挂在人物（PersonalContact）上的结构化生活方式属性包：习惯底线、宠物照护、追剧口味、场所偏好与运动爱好',
+    apiName: 'ContactProfile',
+    description: '围绕真实交友状况的结构化人物社交画像：怎么认识、共同话题、近期近况、相处备忘与下次联系切入点',
     fields: {
-      personalRules: { type: 'string', minLength: 1, maxLength: 1200 },
-      petCare: { type: 'string', minLength: 1, maxLength: 1200 },
-      mediaTaste: { type: 'string', minLength: 1, maxLength: 1200 },
-      spotPrefs: { type: 'string', minLength: 1, maxLength: 1200 },
-      hobbies: { type: 'string', minLength: 1, maxLength: 1200 },
+      howWeMet: { type: 'string', minLength: 1, maxLength: 600 },
+      sharedTopics: { type: 'string', minLength: 1, maxLength: 800 },
+      currentLifeContext: { type: 'string', minLength: 1, maxLength: 1200 },
+      communicationNotes: { type: 'string', minLength: 1, maxLength: 800 },
+      nextCatchupCue: { type: 'string', minLength: 1, maxLength: 800 },
     },
     required: [],
-    mainField: 'hobbies',
-    typeClasses: [{ kind: 'domain', name: 'personal-lifestyle-struct' }],
+    mainField: 'sharedTopics',
+    typeClasses: [{ kind: 'domain', name: 'personal-social-profile' }],
     classification: CLS_PERSONAL_PRIVATE,
   },
   {
     apiName: 'EventVenue',
-    description: '挂在私人行程（PersonalScheduleEvent）上的结构化场馆/地点属性包',
+    description: '私人行程的通用结构化地点属性（场馆名、区域、具体地址与交通/集合备注）',
     fields: {
       placeName: { type: 'string', minLength: 1, maxLength: 200 },
       area: { type: 'string', minLength: 1, maxLength: 120 },
       address: { type: 'string', minLength: 1, maxLength: 400 },
-      dogFriendly: { type: 'boolean' },
-      smokingAllowed: { type: 'boolean' },
       venueNotes: { type: 'string', minLength: 1, maxLength: 600 },
     },
     required: ['placeName'],
@@ -216,23 +212,20 @@ export const structTypes = [
   },
 ];
 
-// Reusable JSON schemas for action inputs / function returns matching the StructTypes
-const lifestyleStructInput = record({
-  personalRules: { type: 'string', minLength: 1, maxLength: 1200 },
-  petCare: { type: 'string', minLength: 1, maxLength: 1200 },
-  mediaTaste: { type: 'string', minLength: 1, maxLength: 1200 },
-  spotPrefs: { type: 'string', minLength: 1, maxLength: 1200 },
-  hobbies: { type: 'string', minLength: 1, maxLength: 1200 },
-}, ['personalRules', 'petCare', 'mediaTaste', 'spotPrefs', 'hobbies']);
+const contactProfileStructInput = record({
+  howWeMet: { type: 'string', minLength: 1, maxLength: 600 },
+  sharedTopics: { type: 'string', minLength: 1, maxLength: 800 },
+  currentLifeContext: { type: 'string', minLength: 1, maxLength: 1200 },
+  communicationNotes: { type: 'string', minLength: 1, maxLength: 800 },
+  nextCatchupCue: { type: 'string', minLength: 1, maxLength: 800 },
+}, ['howWeMet', 'sharedTopics', 'currentLifeContext', 'communicationNotes', 'nextCatchupCue']);
 
 const eventVenueStructInput = record({
   placeName: { type: 'string', minLength: 1, maxLength: 200 },
   area: { type: 'string', minLength: 1, maxLength: 120 },
   address: { type: 'string', minLength: 1, maxLength: 400 },
-  dogFriendly: bool,
-  smokingAllowed: bool,
   venueNotes: { type: 'string', minLength: 1, maxLength: 600 },
-}, ['area', 'address', 'dogFriendly', 'smokingAllowed', 'venueNotes']);
+}, ['area', 'address', 'venueNotes']);
 
 // ===========================================================================
 // 3. SharedProperties
@@ -322,7 +315,7 @@ const provenanceProps = {
 };
 
 // ===========================================================================
-// 4. Polymorphic InterfaceTypes (with extends inheritance, links & actions!)
+// 4. Polymorphic InterfaceTypes (with extends inheritance, links & actions)
 // ===========================================================================
 export const interfaceTypes = [
   {
@@ -340,7 +333,7 @@ export const interfaceTypes = [
   },
   {
     apiName: 'PersonalNode',
-    description: '所有个人核心实体继承的统一抽象节点（含主键、显示名、幂等键与时间戳）',
+    description: '所有个人核心实体继承的统一抽象节点（主键、显示名、幂等键与时间戳）',
     extends: ['ProvenanceTracked'],
     typeClasses: [{ kind: 'domain', name: 'personal' }, { kind: 'abstraction', name: 'entity-root' }],
     renderHints: { prominent: true, category: 'core' },
@@ -424,14 +417,14 @@ const personalNodeMapping = (includeNotes = true) => ({
 
 // ===========================================================================
 // 5. Lean 4 Core Business Classes + 1 Governance Class
-//    With: Interfaces, StructTypes, ValueTypes, Derived Metrics, Classification, Bi-Temporal!
+//    Purely centered on Real Social CRM, Relationships & Personal Schedule!
 // ===========================================================================
 const objects = [
-  // 1. PersonalContact — Bi-Temporal + SocialEntity + LifestyleProfile Struct + Derived Graph Degrees + Field Classification!
+  // 1. PersonalContact — Bi-Temporal + SocialEntity + ContactProfile Struct + Derived Graph Degrees + Classification
   {
     apiName: 'PersonalContact',
-    displayName: '人物档案（个人CRM）',
-    description: '个人 CRM 核心实体（本人、伴侣、家人、好友、搭子、服务对接人）；开启双时态追踪关系演变，生活偏好/习惯/宠物照护/追剧口味以结构化 LifestyleProfile 属性承载而非拆碎类',
+    displayName: '人物档案（个人社交CRM）',
+    description: '围绕真实交友状况的个人 CRM 核心实体（本人、伴侣、家人、好友、活动搭子、生活服务对接人）；双时态记录关系与近况演变，结构化 ContactProfile 承载认识来源、共同话题、近况与下次联系切入点',
     primaryKey: 'id',
     titleProperty: 'name',
     bitemporal: true,
@@ -440,7 +433,7 @@ const objects = [
       name: sharedProp('name', true),
       isSelf: prop('是否为本人主档案', bool, true, { renderHints: { group: 'social' } }),
       relationship: prop('与本人的关系定位', contactRelationship, true, statusMeta('social', true)),
-      tags: prop('兴趣与身份标签', { type: 'array', items: { valueType: { name: 'TagLabel', version: '1.0.0' } }, maxItems: 30 }, false, {
+      tags: prop('社交圈层与共同兴趣标签', { type: 'array', items: { valueType: { name: 'TagLabel', version: '1.0.0' } }, maxItems: 30 }, false, {
         renderHints: { prominent: true, group: 'social' },
       }),
       aliases: prop('昵称或别名', stringArray, false, { renderHints: { group: 'social' } }),
@@ -452,20 +445,19 @@ const objects = [
       interactionSummary: prop('近期互动摘要', longText, false, {
         renderHints: { prominent: true, group: 'social' },
       }),
-      preferences: prop('个人偏好摘要（兼容检索与展示）', longText, false, {
+      preferences: prop('相处偏好或关键备忘', longText, false, {
         classification: CLS_PERSONAL_PRIVATE,
         renderHints: { group: 'social' },
       }),
-      lifestyle: prop('结构化生活方式属性包（习惯底线、宠物照护、追剧品味、场所与运动偏好）', {}, false, {
-        struct: { type: 'LifestyleProfile', mainField: 'hobbies' },
+      profile: prop('结构化交友画像（认识来源、共同话题、对方近况、相处备忘、下次联系切入点）', {}, false, {
+        struct: { type: 'ContactProfile', mainField: 'sharedTopics' },
         classification: CLS_PERSONAL_PRIVATE,
-        renderHints: { prominent: true, group: 'lifestyle' },
+        renderHints: { prominent: true, group: 'social' },
       }),
       lastContactedAt: prop('最近联系时间', timestamp, false, dateMeta('social', false)),
       notes: sharedProp('notes', false, { classification: CLS_PERSONAL_PRIVATE }),
       sourceChannel: prop('来源渠道', sourceChannel, true, statusMeta('provenance', false)),
       dedupeKey: sharedProp('dedupeKey', true),
-      // Declarative Engine-Computed Derived Graph Metrics!
       outgoingConnectionCount: derivedCountProp('对外记录的关系边数', 'connections', 'metrics'),
       incomingConnectionCount: derivedCountProp('反向指向该人的关系边数', 'connectedBy', 'metrics'),
       totalConnectionCount: {
@@ -502,7 +494,7 @@ const objects = [
     renderHints: { prominent: true, group: 'crm', icon: 'user' },
   },
 
-  // 2. PersonalCircle — SocialEntity + Derived Member/Event Counts!
+  // 2. PersonalCircle — SocialEntity + Derived Member/Event Counts
   {
     apiName: 'PersonalCircle',
     displayName: '生活圈子',
@@ -539,11 +531,11 @@ const objects = [
     renderHints: { prominent: true, group: 'crm', icon: 'users' },
   },
 
-  // 3. PersonalScheduleEvent — Bi-Temporal + ActionableCommitment + EventVenue Struct + Derived Counts!
+  // 3. PersonalScheduleEvent — Bi-Temporal + ActionableCommitment + Clean EventVenue Struct
   {
     apiName: 'PersonalScheduleEvent',
     displayName: '私人行程',
-    description: '统一私人行程与生活活动时间轴（聚会、赛事、演唱会、约练、理疗、露营旅行、师傅上门服务等）；开启双时态与跨子流程协同，场馆信息以结构化 EventVenue 属性承载',
+    description: '统一私人行程与社交活动时间轴（聚会、赛事、演唱会、约练、理疗、露营旅行、家务预约等）；双时态追踪改期与取消，通过多对多关系关联全部同行人',
     primaryKey: 'id',
     titleProperty: 'name',
     bitemporal: true,
@@ -555,7 +547,7 @@ const objects = [
       startAt: prop('开始时间（ISO-8601）', timestamp, true, dateMeta('schedule', true)),
       endAt: prop('结束时间（ISO-8601）', timestamp, false, dateMeta('schedule', true)),
       location: prop('地点简要文本（兼容日历展示）', text, false, { renderHints: { prominent: true, group: 'schedule' } }),
-      venue: prop('结构化场馆属性包（场馆名、商圈、地址、是否可带狗/可抽烟）', {}, false, {
+      venue: prop('通用结构化地点属性（场馆名、区域、具体地址与集合备注）', {}, false, {
         struct: { type: 'EventVenue', mainField: 'placeName' },
         renderHints: { prominent: true, group: 'schedule' },
       }),
@@ -600,7 +592,7 @@ const objects = [
     renderHints: { prominent: true, group: 'schedule', icon: 'calendar' },
   },
 
-  // 4. PersonalTask — ActionableCommitment + Derived Contact/Dispatch Counts!
+  // 4. PersonalTask — ActionableCommitment + Derived Contact/Dispatch Counts
   {
     apiName: 'PersonalTask',
     displayName: '个人待办',
@@ -687,14 +679,14 @@ export const businessObjectTypeNames = objects.map(o => o.apiName);
 export const typeGroups = [
   {
     apiName: 'PersonalCRM',
-    displayName: '个人 CRM 与人际圈子',
-    description: '双时态人物档案（含 LifestyleProfile 结构化属性）、真实生活圈子及带密级与语义属性的人际关系图谱',
+    displayName: '个人社交 CRM 与人际圈子',
+    description: '双时态人物档案（含 ContactProfile 交友画像）、真实生活圈子及带密级与语义属性的人际关系图谱',
     objectTypes: ['PersonalContact', 'PersonalCircle'],
   },
   {
     apiName: 'PersonalScheduleAndTasks',
     displayName: '私人行程与待办',
-    description: '实现 ActionableCommitment 多态接口的统一私人行程（含 EventVenue 结构化地点）与一次性待办',
+    description: '实现 ActionableCommitment 多态接口的统一私人行程（含通用 EventVenue 地点）与一次性待办',
     objectTypes: ['PersonalScheduleEvent', 'PersonalTask'],
   },
   {
@@ -715,11 +707,10 @@ const link = (apiName, description, fromType, fromName, fromCard, toType, toName
   renderHints: { prominent: true, category: 'personal' },
 });
 
-// 8 Business Property-Graph Links (with Link Properties + Property-Level Classification!)
 const links = [
   link(
     'PersonalContactConnection',
-    '人与人之间的个人关系网（记住谁和谁认识、谁引荐的谁、家人/搭子/服务关系）',
+    '人与人之间的个人关系网（记住谁和谁认识、谁引荐的谁、家人/伴侣/搭子/服务关系）',
     'PersonalContact', 'connections', 'many',
     'PersonalContact', 'connectedBy', 'many',
     {
@@ -795,7 +786,7 @@ const circleMembershipInputSchema = record({
 // 6. Actions (Function-Backed + Declarative Foundry Native editStruct Rule!)
 // ===========================================================================
 const operations = [
-  ['UpsertPersonalContact', '建档或更新个人 CRM 人物档案（支持本人 isSelf、结构化 LifestyleProfile 属性包、标签与圈子归属）', {
+  ['UpsertPersonalContact', '建档或更新个人社交 CRM 人物档案（支持结构化 ContactProfile 交友画像、标签与圈子归属）', {
     dedupeKey: key,
     name: text,
     isSelf: bool,
@@ -805,13 +796,13 @@ const operations = [
     wechatHandle: { type: 'string', minLength: 1, maxLength: 120 },
     interactionSummary: longText,
     preferences: longText,
-    lifestyle: lifestyleStructInput,
+    profile: contactProfileStructInput,
     lastContactedAt: timestamp,
     notes: longText,
     sourceChannel,
     circles: { type: 'array', items: ref('PersonalCircle'), maxItems: 20 },
     circleMemberships: { type: 'array', items: circleMembershipInputSchema, maxItems: 20 },
-  }, ['isSelf', 'tags', 'aliases', 'wechatHandle', 'interactionSummary', 'preferences', 'lifestyle', 'lastContactedAt', 'notes', 'circles', 'circleMemberships'], {}],
+  }, ['isSelf', 'tags', 'aliases', 'wechatHandle', 'interactionSummary', 'preferences', 'profile', 'lastContactedAt', 'notes', 'circles', 'circleMemberships'], {}],
 
   ['UpsertPersonalCircle', '建档或更新真实生活社群与微信群圈子', {
     dedupeKey: key,
@@ -824,7 +815,7 @@ const operations = [
     notes: longText,
   }, ['chatRef', 'description', 'activeStatus', 'notes'], {}],
 
-  ['LinkPersonalContacts', '建立或更新人与人之间的带属性关系边（记住谁介绍谁、家人、搭子、服务关系）', {
+  ['LinkPersonalContacts', '建立或更新人与人之间的带属性关系边（记住谁介绍谁、家人、伴侣、搭子、服务关系）', {
     fromContact: ref('PersonalContact'),
     toContact: ref('PersonalContact'),
     relationType: contactConnectionType,
@@ -838,7 +829,7 @@ const operations = [
     note: text,
   }, ['role', 'note'], { contact: 'PersonalContact', circle: 'PersonalCircle' }],
 
-  ['RecordPersonalSchedule', '幂等登记或改期私人行程（支持结构化 EventVenue 地点包、多同行人与圈子关联，严格拒绝 [公司] 行程）', {
+  ['RecordPersonalSchedule', '幂等登记或改期私人行程（支持通用 EventVenue 地点包、多同行人与圈子关联，严格拒绝 [公司] 行程）', {
     dedupeKey: key,
     name: text,
     eventKind: personalScheduleKind,
@@ -871,7 +862,6 @@ const operations = [
     calendarSyncState: choices('synced', 'skipped', 'failed', 'cancelled'),
   }, ['externalCalendarEventId', 'calendarSyncState'], { scheduleEvent: 'PersonalScheduleEvent' }],
 
-  // Note: uses generic ref() with objectParameters narrowing so ActionableCommitment.resolveCommitment interface contract binds cleanly!
   ['UpdatePersonalScheduleStatus', '按合法状态机更新私人行程状态（实现 ActionableCommitment.resolveCommitment，支持取消时级联关闭关联待办）', {
     scheduleEvent: ref(),
     expectedRevision: revision,
@@ -947,17 +937,17 @@ const operations = [
   }, ['externalResourceId', 'dispatchReceipt'], { dispatch: 'PersonalExternalDispatch' }],
 ];
 
-// Declarative Foundry-native editStruct Action (atomic single-field rule — preserves all peer struct fields!)
+// Declarative Foundry-native editStruct Action: atomically update a friend's nextCatchupCue!
 const declarativeActions = [
   {
-    apiName: 'UpdateContactPersonalRules',
-    description: '使用 Foundry 原生 editStruct 规则原子更新人物 LifestyleProfile.personalRules（自动保留 petCare/mediaTaste/spotPrefs/hobbies）',
+    apiName: 'UpdateContactCatchupCue',
+    description: '使用 Foundry 原生 editStruct 规则原子更新人物的下次见面/联系切入话题（ContactProfile.nextCatchupCue，保留其余画像字段）',
     typeClasses: [{ kind: 'domain', name: 'personal' }, { kind: 'action-kind', name: 'struct-edit' }],
     renderHints: { prominent: true, category: 'crm' },
     parameters: record({
       contact: ref('PersonalContact'),
       expectedRevision: revision,
-      personalRules: { type: 'string', minLength: 1, maxLength: 1200 },
+      nextCatchupCue: { type: 'string', minLength: 1, maxLength: 800 },
     }),
     objectParameters: { contact: 'PersonalContact' },
     submissionCriteria: [],
@@ -965,9 +955,9 @@ const declarativeActions = [
       op: 'editStruct',
       object: { parameter: 'contact' },
       expectedRevision: { parameter: 'expectedRevision' },
-      property: 'lifestyle',
+      property: 'profile',
       fields: {
-        personalRules: { parameter: 'personalRules' },
+        nextCatchupCue: { parameter: 'nextCatchupCue' },
       },
     }],
     result: { type: 'PersonalContact', id: { parameter: 'contact', path: ['id'] } },
@@ -1023,9 +1013,9 @@ const actionTypes = [
 export const businessActionTypeNames = actionTypes.map(a => a.apiName);
 
 // ===========================================================================
-// 7. Read Functions (Polymorphic Interface Queries + Derived Metrics + Pre-Meeting Briefing!)
+// 7. Read Functions (Polymorphic Interface Queries + Derived Metrics + Pre-Meeting Briefing)
 // ===========================================================================
-const lifestyleNullable = { anyOf: [lifestyleStructInput, { type: 'null' }] };
+const profileNullable = { anyOf: [contactProfileStructInput, { type: 'null' }] };
 const venueNullable = { anyOf: [eventVenueStructInput, { type: 'null' }] };
 
 const participantSummary = record({
@@ -1090,7 +1080,7 @@ const contactSummary = record({
   wechatHandle: nullableText,
   interactionSummary: nullableText,
   preferences: nullableText,
-  lifestyle: lifestyleNullable,
+  profile: profileNullable,
   lastContactedAt: nullableText,
   notes: nullableText,
   sourceChannel,
@@ -1146,7 +1136,7 @@ const dispatchSummary = record({
 const readFunctions = [
   {
     apiName: 'ListPersonalContacts',
-    description: '查询个人 CRM 人物档案（含引擎派生关系度/行程数指标，支持按关系、标签、关键词及最密关系排序）',
+    description: '查询个人社交 CRM 人物档案（含结构化 ContactProfile 与引擎派生关系度/行程数，支持按关系/标签/最密交集排序）',
     parameters: record({
       relationship: contactRelationship,
       tag: text,
@@ -1235,7 +1225,7 @@ const readFunctions = [
   },
   {
     apiName: 'GetPersonalContactGraph',
-    description: '查询某位人物的完整个人关系图谱（结构化 LifestyleProfile、派生度数、人与人关系边、圈子、共同行程与待办）',
+    description: '查询某位人物的完整个人关系图谱（结构化 ContactProfile、派生度数、人与人关系边、圈子、共同行程与待办）',
     parameters: record({
       contact: ref('PersonalContact'),
       nameQuery: text,
@@ -1292,7 +1282,7 @@ const readFunctions = [
   },
   {
     apiName: 'GetScheduleBriefing',
-    description: '【赴约前见面小抄】根据行程引用、外部日历事件 ID 或标题，返回该行程的场馆结构化属性 + 所有同行人的关系背景、引荐链路、近期互动与偏好',
+    description: '【赴约前见面小抄】返回行程地点信息 + 所有同行人的关系链路、共同话题、近期近况与下次联系切入点',
     parameters: record({
       scheduleEvent: ref('PersonalScheduleEvent'),
       externalCalendarEventId: id,
@@ -1311,7 +1301,7 @@ const readFunctions = [
           tags: { type: 'array', items: text },
           interactionSummary: nullableText,
           preferences: nullableText,
-          lifestyle: lifestyleNullable,
+          profile: profileNullable,
           relationHighlights: { type: 'array', items: text },
         }),
       },
@@ -1323,7 +1313,7 @@ const readFunctions = [
   },
   {
     apiName: 'ListPersonalSchedules',
-    description: '查询个人本体中的私人行程（含结构化 EventVenue、派生人数/待办数、同行人与所属圈子）',
+    description: '查询个人本体中的私人行程（含通用 EventVenue、派生人数/待办数、同行人与所属圈子）',
     parameters: record({
       status: personalScheduleStatus,
       includeCancelled: bool,
@@ -1372,7 +1362,7 @@ const readFunctions = [
   },
   {
     apiName: 'GetPersonalLifeOverview',
-    description: '获取 PersonalLife 0.4.0 个人 CRM、关系图谱、结构化偏好与行程待办全景摘要',
+    description: '获取 PersonalLife 0.5.0 个人社交 CRM、人际关系图谱与行程待办全景摘要',
     parameters: record({}),
     returns: record({
       counts: record({
@@ -1387,8 +1377,7 @@ const readFunctions = [
       }),
       pendingApprovalDispatches: nonNegInt,
       selfProfileName: nullableText,
-      selfPreferences: nullableText,
-      selfLifestyle: lifestyleNullable,
+      selfProfile: profileNullable,
     }),
     dependencies: {
       objectTypes: ['PersonalContact', 'PersonalCircle', 'PersonalScheduleEvent', 'PersonalTask', 'PersonalExternalDispatch'],
@@ -1425,15 +1414,15 @@ const functionTypes = [
 ];
 
 // ===========================================================================
-// 8. AgentProfiles (AI-Native Semantic Navigation Profiles for MCP/Agents!)
+// 8. AgentProfiles (Pure Social CRM, Schedule & Governance Profiles)
 // ===========================================================================
 export const agentProfiles = [
   {
     apiName: 'PersonalCrmAgent',
-    terms: ['亲友', '朋友', '人脉', '关系', '引荐', '圈子', '微信群', '偏好', '习惯', '宠物', '追剧', 'CRM'],
+    terms: ['亲友', '朋友', '人脉', '关系', '引荐', '圈子', '微信群', '近况', '见面', '话题', '社交', 'CRM'],
     objects: ['PersonalContact', 'PersonalCircle'],
     interfaces: ['PersonalNode', 'SocialEntity'],
-    actions: ['UpsertPersonalContact', 'UpdateContactPersonalRules', 'UpsertPersonalCircle', 'LinkPersonalContacts', 'LinkContactToCircle'],
+    actions: ['UpsertPersonalContact', 'UpdateContactCatchupCue', 'UpsertPersonalCircle', 'LinkPersonalContacts', 'LinkContactToCircle'],
     functions: ['ListPersonalContacts', 'ListPersonalCircles', 'ListSocialEntities', 'GetPersonalContactGraph', 'GetPersonalLifeOverview'],
   },
   {
@@ -1455,7 +1444,7 @@ export const agentProfiles = [
 ];
 
 // ===========================================================================
-// 9. Machinery Process Specifications (with Cross-Object Subprocesses!)
+// 9. Machinery Process Specifications (with Cross-Object Subprocesses)
 // ===========================================================================
 const simpleMetrics = (nodeLabel, edgeLabel, unit = '项') => ({
   node: {
@@ -1493,7 +1482,6 @@ export const personalScheduleMachinery = {
     { from: 'synced', to: 'completed', action: 'UpdatePersonalScheduleStatus', execution: { subject: 'scheduleEvent' } },
     { from: 'synced', to: 'cancelled', action: 'UpdatePersonalScheduleStatus', execution: { subject: 'scheduleEvent' } },
   ],
-  // Cross-Process Container Topology: Schedule owns linked Task & ExternalDispatch subprocesses!
   subprocesses: [
     { link: 'tasks', process: 'PersonalTaskStatusLog' },
     { link: 'externalDispatches', process: 'PersonalExternalDispatchStatusLog' },
@@ -1566,7 +1554,7 @@ export const scenarioMergeAction = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '0.4.0',
+  version: '0.5.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,

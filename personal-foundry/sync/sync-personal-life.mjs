@@ -217,137 +217,8 @@ function parseJsonBestEffort(raw) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Lightweight Source Readers (kept outside Personal CRM Ontology!)
-//    Subscriptions & Quark Tracker remain dedicated operational tasks/ledgers,
-//    NOT bloated CRM classes; only high-level preferences feed Sonic's profile.
-// ---------------------------------------------------------------------------
-
-function mapLegacySubStatus(raw) {
-  const map = {
-    keep: 'active',
-    active: 'active',
-    watch: 'watch',
-    cancel_pending: 'cancel_pending',
-    payment_failed: 'payment_failed',
-    paused: 'paused',
-    cancelled: 'cancelled',
-    resolved: 'resolved',
-    done: 'resolved',
-  };
-  return map[String(raw ?? 'active').toLowerCase()] ?? 'watch';
-}
-
-export async function parseSubscriptionsLedger(ledgerPath) {
-  if (!ledgerPath || !existsSync(ledgerPath)) return [];
-  const doc = JSON.parse(await readFile(ledgerPath, 'utf8'));
-  const mutePatterns = Array.isArray(doc.mail_mute_patterns) ? doc.mail_mute_patterns : [];
-  const out = [];
-  for (const it of doc.items ?? []) {
-    const rawId = String(it.id || it.service || '').trim();
-    if (!rawId) continue;
-    const service = String(it.service ?? rawId).trim();
-    const matchedMute = mutePatterns.find(mp => {
-      const p = String(mp.pattern ?? '').toLowerCase();
-      return (p.includes('bybit') && service.toLowerCase().includes('bybit')) ||
-        (p.includes('cursor') && service.toLowerCase().includes('cursor'));
-    });
-    const priority = ['P0', 'P1', 'P2'].includes(it.priority) ? it.priority : 'normal';
-    out.push({
-      id: rawId,
-      name: service.slice(0, 180),
-      status: mapLegacySubStatus(it.status),
-      amountText: it.amount ? String(it.amount).slice(0, 200) : undefined,
-      billingCycle: it.cycle ? String(it.cycle).slice(0, 120) : undefined,
-      nextDueText: (it.due_date || it.next_due) ? String(it.due_date || it.next_due).slice(0, 200) : undefined,
-      priority,
-      muted: Boolean(it.muted),
-      mutePattern: matchedMute?.pattern ? String(matchedMute.pattern).slice(0, 200) : undefined,
-      why: it.why ? desensitize(it.why, 800) : undefined,
-      recommendedAction: it.action ? desensitize(it.action, 500) : undefined,
-    });
-  }
-  for (const mp of mutePatterns) {
-    const pat = String(mp.pattern ?? '').trim();
-    if (!pat) continue;
-    if (pat.toLowerCase().includes('cursor') && !out.some(x => x.id === 'cursor-muted')) {
-      out.push({
-        id: 'cursor-muted',
-        name: 'Cursor 订阅（已静音扣款提醒）',
-        status: 'resolved',
-        priority: 'normal',
-        muted: true,
-        mutePattern: pat,
-        why: desensitize(mp.reason ?? '用户确认 Cursor 扣款不再提醒', 400),
-      });
-    }
-  }
-  return out;
-}
-
-export async function parseQuarkMediaSources(showsJsonPath, watchlistMdPath) {
-  const items = [];
-  const seen = new Set();
-
-  if (showsJsonPath && existsSync(showsJsonPath)) {
-    const doc = JSON.parse(await readFile(showsJsonPath, 'utf8'));
-    const shows = Array.isArray(doc) ? doc : (doc.shows ?? []);
-    for (const s of shows) {
-      const name = String(s?.name ?? s?.title ?? '').trim();
-      if (!name) continue;
-      const key = name.toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const isActive = s.active !== false;
-      const noteText = String(s.note ?? '');
-      const isVariety = /综艺|真人秀|单口季|一饭封神/.test(noteText + ' ' + name);
-      const isKorean = /韩剧|韩国/.test(noteText);
-      items.push({
-        name,
-        mediaKind: isVariety ? 'variety' : (isKorean ? 'korean_drama' : 'tv_series'),
-        activeTracking: isActive,
-        watchStatus: isActive ? 'tracking' : (/删|弃/.test(noteText) ? 'dropped' : 'completed'),
-      });
-    }
-  }
-
-  if (watchlistMdPath && existsSync(watchlistMdPath)) {
-    const md = await readFile(watchlistMdPath, 'utf8');
-    let curKind = 'movie';
-    let curStatus = 'candidate_wanted';
-    for (const rawLine of md.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (line.startsWith('## ')) {
-        if (line.includes('电影')) curKind = 'movie';
-        else if (line.includes('综艺')) curKind = 'variety';
-        else if (line.includes('韩剧')) curKind = 'korean_drama';
-        else if (line.includes('动漫') || line.includes('动画')) curKind = 'anime';
-        else if (line.includes('纪录')) curKind = 'documentary';
-        else curKind = 'tv_series';
-        curStatus = 'candidate_wanted';
-        continue;
-      }
-      if (line.startsWith('### ')) {
-        curStatus = line.includes('已入库') ? 'available_in_quark' : 'candidate_wanted';
-        continue;
-      }
-      if (!line.startsWith('|') || line.startsWith('|---') || line.startsWith('| 电影') || line.startsWith('| 节目') || line.startsWith('| 剧名')) {
-        continue;
-      }
-      const cols = line.split('|').map(c => c.trim()).filter(Boolean);
-      if (cols.length < 2) continue;
-      const title = cols[0].replace(/\*\*/g, '').trim();
-      if (!title || title.length < 2) continue;
-      const key = `${curKind}:${title.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      items.push({ name: title, mediaKind: curKind, activeTracking: false, watchStatus: curStatus });
-    }
-  }
-  return items;
-}
-
-// ---------------------------------------------------------------------------
-// 2. Read-Only Collectors: WeChat Personal Conversations + Feishu Calendar/Tasks
+// 1. Read-Only Collectors: WeChat Personal Conversations + Feishu Calendar/Tasks
+//    (Zero coupling to Quark Tracker or Subscriptions — those are separate domains!)
 // ---------------------------------------------------------------------------
 
 async function loadCompanyExclusionNames(companyGatewayUrl, companyToken) {
@@ -456,41 +327,40 @@ async function collectFeishuCalendarAndTasks(nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. LLM-Native Personal CRM & Relationship Graph Extractor (PersonalLife 0.3.0)
+// 2. LLM-Native Personal Social CRM & Relationship Graph Extractor (v0.5.0)
 // ---------------------------------------------------------------------------
 
 const PERSONAL_CRM_SYSTEM_PROMPT = [
-  '你是 Sonic 的个人 CRM 与私人行程本体（PersonalLife 0.4.0）知识图谱构建引擎。',
-  '核心职责只有三件事：',
-  '1) 维护个人 CRM（人物档案 PersonalContact + 真实微信群/俱乐部圈子 PersonalCircle）',
-  '2) 记住人与人之间、人与圈子之间、人与行程之间的【带属性关系图谱】（PersonalContactConnection / PersonalContactCircle / PersonalScheduleParticipant）',
-  '3) 维护统一私人行程（PersonalScheduleEvent，含结构化 EventVenue 场馆属性）与真正一次性的个人待办（PersonalTask）',
+  '你是 Sonic 的个人社交 CRM 与私人行程本体（PersonalLife 0.5.0）知识图谱构建引擎。',
+  '核心职责完全围绕 Sonic 的【真实交友状况、人际关系网与私人行程】：',
+  '1) 维护真实亲友、好友、圈友与生活服务对接人的个人档案（PersonalContact），并为每位真实联系人填写结构化的交友画像（ContactProfile）',
+  '2) 维护真实存在的社交圈/微信群（PersonalCircle）与带背景说明的人际关系图谱（PersonalContactConnection / PersonalContactCircle）',
+  '3) 维护统一私人行程（PersonalScheduleEvent，关联同行人与通用地点 EventVenue）与真正一次性的个人待办（PersonalTask）',
   '',
-  '【建模纪律：严分 Class 与 StructType Attribute】',
-  '- 严禁把公司商务/客户/售前/货代/交付/招聘（见 companyExclusionNames，以及明显因商业项目/货代合作被朋友引荐的商业客户）混入个人本体！朋友引荐客户时，只保留朋友本人，不把商业客户建进个人 CRM！',
-  '- 【selfProfile.lifestyle（LifestyleProfile 结构化属性包）】：把 Sonic 自己的个人规则、宠物日常照护、场所偏好、运动爱好按字段结构化写入：',
-  '  * personalRules：个人底线与习惯（如饮酒上限不超3杯等）',
-  '  * petCare：宠物日常照护规则、保健品、遛狗路线',
-  '  * spotPrefs：偏好的餐厅/露台/酒吧/营地特征（如可带狗、可抽烟露台、泰国菜等）',
-  '  * hobbies：泰拳/MMA、滑雪、露营、潜水等运动爱好',
-  '- 【circles】：只抽取真实存在的微信群聊（isGroup=true 且非噪音）或真实实体俱乐部/拳馆/营地社群！绝不把“泰拳搭子”“狗友”“好友引荐”等抽象标签当成 Circle（这些放进联系人的 tags）！',
-  '- 【contacts】：只抽取真实互动过的个人联系人（家人、伴侣、好友、狗友、泰拳/露营/滑雪友、阿姨/维修师傅/教练等服务对接人），不要抽取无意义的纯表情路人。若对方有明显偏好/习惯，也可填可选 lifestyle 结构化字段。',
-  '- 【connections（重中之重！）】：务必从对话和群聊中抽取人与人之间的关系（Sonic 与联系人、联系人与联系人之间谁引荐谁/家人/伴侣/同圈拳友/狗友/教练/服务关系），context 写明背景（≤80字）。',
-  '- 【schedules】：统一收纳所有带具体时间点的私人活动（聚会、赛事、演唱会、约练泰拳/MMA、正骨理疗、露营旅行、师傅上门修地暖、体检）。地点同时提供 location 简要文本与结构化 venue（placeName / area / address / dogFriendly / smokingAllowed / venueNotes）；所有同行人/教练/师傅放 participants 数组（支持多人！）。',
+  '【核心建模原则】',
+  '- 严禁把公司商务/客户/售前/货代/交付/招聘（见 companyExclusionNames，以及仅因商务项目被朋友引荐的商业客户）混入个人本体！朋友引荐客户时，只保留朋友本人。',
+  '- 【联系人交友画像 profile（ContactProfile）】—— 这是个人 CRM 最有价值的部分！请为每位有实质互动的联系人认真填写：',
+  '  * howWeMet：你们怎么认识的 / 谁引荐的 / 哪个圈子结识（若对话可判断）',
+  '  * sharedTopics：你们平时聊什么、一起做什么（如泰拳、露营、AI工具、投资、滑雪、咖啡、聚餐等）',
+  '  * currentLifeContext：对方近期生活近况、在忙什么或在意什么（如工作变化、家里照护压力、新计划、出行等）',
+  '  * communicationNotes：相处风格、对方性格特点、忌口或个人重要备忘',
+  '  * nextCatchupCue：下次见面或聊天可以自然接上的话题、问候点或顺手可帮的忙',
+  '- 【selfProfile】：记录 Sonic 本人的社交风格与重要个人底线（例如饮酒上限、常参与的社交圈），不要塞追剧片单或琐碎杂项。',
+  '- 【circles】：只抽取真实存在的微信群聊（isGroup=true 且非噪音）或真实实体俱乐部/社群！绝不把抽象标签（如“泰拳搭子”“狗友”）当成 Circle。',
+  '- 【connections（重中之重！）】：务必抽取人与人之间的关系（Sonic 与联系人、以及联系人与联系人之间谁引荐谁、伴侣/家人、挚友、同圈伙伴、教练/服务关系），context 写明具体背景（≤80字）。',
+  '- 【schedules】：统一收纳所有带具体时间点的私人活动（聚会、赛事、演唱会、约练、正骨、露营、家务/维修预约）。地点用通用 venue（placeName / area / address / venueNotes）；所有同行人放 participants 数组（支持多人！）。',
   '  * 同一个事件若在飞书日历和微信中同时出现（例如 ONE 174 冠军赛），合并成【1条】，若最新对话显示已取消，status 必须为 "cancelled"！',
-  '- 【tasks】：只抽取真正具备“完成/取消”终点的一次性个人待办（如续办狗证、买狗保险、预约体检、办卡等）。不要把每日习惯（如每天喂保健品）当成 Task；若关联行程已取消则不要抽取。',
+  '- 【tasks】：只抽取真正具备“完成/取消”终点的一次性个人待办（如续办狗证、买保险、预约体检、办卡等）。不要把每日习惯当成 Task；关联行程已取消的待办不抽取。',
   '- 严禁编造对话中未出现的事实；严禁输出手机号、身份证号、银行卡号或密钥。',
   '',
   '【输出严格 JSON Schema】',
   '{',
   '  "selfProfile": {',
-  '    "tags": ["泰拳", "养狗", "露营", "滑雪", "追剧"],',
-  '    "preferences": "汇总摘要（中文≤300字或null）",',
-  '    "lifestyle": {',
-  '      "personalRules": "个人底线与习惯规则或null",',
-  '      "petCare": "宠物照护/保健品/遛狗路线或null",',
-  '      "spotPrefs": "场所与餐饮偏好或null",',
-  '      "hobbies": "运动与兴趣爱好或null"',
+  '    "tags": ["泰拳", "露营", "滑雪", "养狗"],',
+  '    "profile": {',
+  '      "sharedTopics": "Sonic 平时常和朋友聊/约的核心社交主题或null",',
+  '      "currentLifeContext": "Sonic 近期生活重心与状态或null",',
+  '      "communicationNotes": "个人社交底线与习惯（如饮酒上限等）或null"',
   '    }',
   '  },',
   '  "circles": [{',
@@ -505,12 +375,17 @@ const PERSONAL_CRM_SYSTEM_PROMPT = [
   '    "key": "简短英文slug",',
   '    "name": "称呼或备注名",',
   '    "relationship": "partner|family|close_friend|friend|pet_buddy|hobby_buddy|service_provider|acquaintance",',
-  '    "tags": ["泰拳", "狗友"],',
+  '    "tags": ["泰拳", "好友"],',
   '    "aliases": ["别名或群内昵称"],',
   '    "wechatHandle": "原私聊名或chatId或null",',
   '    "interactionSummary": "近期互动摘要（中文≤120字）",',
-  '    "preferences": "对方偏好/特点/关键备忘或null",',
-  '    "lifestyle": { "personalRules": null, "petCare": null, "spotPrefs": null, "hobbies": null },',
+  '    "profile": {',
+  '      "howWeMet": "认识来源或引荐背景或null",',
+  '      "sharedTopics": "共同话题与常一起做的事或null",',
+  '      "currentLifeContext": "对方近期近况与在意的事或null",',
+  '      "communicationNotes": "相处风格或备忘或null",',
+  '      "nextCatchupCue": "下次聊天或见面可自然切入的话题或null"',
+  '    },',
   '    "lastContactedAt": "ISO+08:00或null",',
   '    "circleMemberships": [{ "circleKey": "circle的key", "role": "owner|organizer|coach|member", "note": "可选简短说明或null" }]',
   '  }],',
@@ -527,8 +402,8 @@ const PERSONAL_CRM_SYSTEM_PROMPT = [
   '    "startAt": "ISO+08:00",',
   '    "endAt": "ISO+08:00或null",',
   '    "location": "地点简要文本或null",',
-  '    "venue": { "placeName": "场馆/地点名", "area": "商圈或区域或null", "address": "详细地址或入口或null", "dogFriendly": false, "smokingAllowed": false, "venueNotes": "可选说明或null" },',
-  '    "notes": "备注/预算/取消原因或null",',
+  '    "venue": { "placeName": "场馆或地点名", "area": "区域或商圈或null", "address": "具体地址或入口或null", "venueNotes": "集合/注意事项或null" },',
+  '    "notes": "备注/取消原因或null",',
   '    "externalCalendarEventId": "若来自飞书日历填原eventId否则null",',
   '    "status": "tentative|confirmed|synced|cancelled",',
   '    "participants": [{ "contactKey": "contact的key", "role": "host|companion|coach|vendor|invited" }],',
@@ -595,26 +470,32 @@ function canonicalEventFingerprint(name, startAtIso) {
 function isAnonymousEmojiOnlyName(name) {
   const s = String(name ?? '').trim();
   if (!s) return true;
-  // Strip emojis, whitespace, punctuation; if nothing alphanumeric or CJK remains, skip noise!
   const core = s.replace(/[^\p{L}\p{N}]/gu, '');
   return core.length === 0;
 }
 
-function sanitizeLifestyle(raw) {
+const PROFILE_FIELDS = ['howWeMet', 'sharedTopics', 'currentLifeContext', 'communicationNotes', 'nextCatchupCue'];
+const PROFILE_LIMITS = {
+  howWeMet: 580,
+  sharedTopics: 780,
+  currentLifeContext: 1150,
+  communicationNotes: 780,
+  nextCatchupCue: 780,
+};
+
+function sanitizeContactProfile(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const out = compact({
-    personalRules: desensitize(raw.personalRules, 1100),
-    petCare: desensitize(raw.petCare, 1100),
-    mediaTaste: desensitize(raw.mediaTaste, 1100),
-    spotPrefs: desensitize(raw.spotPrefs, 1100),
-    hobbies: desensitize(raw.hobbies, 1100),
-  });
+  const out = {};
+  for (const field of PROFILE_FIELDS) {
+    const val = desensitize(raw[field], PROFILE_LIMITS[field]);
+    if (val) out[field] = val;
+  }
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function mergeLifestyleBuffers(target, src) {
+function mergeProfileBuffers(target, src) {
   if (!src) return;
-  for (const field of ['personalRules', 'petCare', 'mediaTaste', 'spotPrefs', 'hobbies']) {
+  for (const field of PROFILE_FIELDS) {
     const val = src[field];
     if (!val) continue;
     if (!target[field]) target[field] = [val];
@@ -622,11 +503,11 @@ function mergeLifestyleBuffers(target, src) {
   }
 }
 
-function finalizeLifestyleBuffer(buf) {
+function finalizeProfileBuffer(buf) {
   const out = {};
-  for (const field of ['personalRules', 'petCare', 'mediaTaste', 'spotPrefs', 'hobbies']) {
+  for (const field of PROFILE_FIELDS) {
     if (buf[field]?.length) {
-      out[field] = buf[field].join('；').slice(0, 1180);
+      out[field] = buf[field].join('；').slice(0, PROFILE_LIMITS[field]);
     }
   }
   return Object.keys(out).length > 0 ? out : null;
@@ -636,27 +517,23 @@ function sanitizeVenue(raw, fallbackLocation) {
   const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const placeName = desensitize(r.placeName || fallbackLocation, 190);
   if (!placeName) return null;
-  const out = compact({
+  return compact({
     placeName,
     area: desensitize(r.area, 110),
     address: desensitize(r.address, 380),
     venueNotes: desensitize(r.venueNotes, 580),
   });
-  if (typeof r.dogFriendly === 'boolean') out.dogFriendly = r.dogFriendly;
-  if (typeof r.smokingAllowed === 'boolean') out.smokingAllowed = r.smokingAllowed;
-  return out;
 }
 
 function mergeExtractions(batches) {
   const selfTags = new Set();
-  const selfPrefChunks = [];
-  const selfLifestyleBuf = {};
+  const selfProfileBuf = {};
 
   const circles = [];
-  const circleKeyMap = new Map(); // raw key / norm name -> canonical circle item
+  const circleKeyMap = new Map();
 
   const contacts = [];
-  const contactKeyMap = new Map(); // raw key / norm name -> canonical contact item
+  const contactKeyMap = new Map();
 
   const connections = [];
   const seenConns = new Set();
@@ -671,18 +548,16 @@ function mergeExtractions(batches) {
   for (const b of batches) {
     if (!b || typeof b !== 'object') continue;
 
-    // 1. Self profile attributes (structured LifestyleProfile + summary)
+    // 1. Self social profile
     if (b.selfProfile && typeof b.selfProfile === 'object') {
       for (const t of Array.isArray(b.selfProfile.tags) ? b.selfProfile.tags : []) {
         const clean = desensitize(t, 40);
         if (clean) selfTags.add(clean);
       }
-      const pref = desensitize(b.selfProfile.preferences, 600);
-      if (pref && !selfPrefChunks.includes(pref)) selfPrefChunks.push(pref);
-      mergeLifestyleBuffers(selfLifestyleBuf, sanitizeLifestyle(b.selfProfile.lifestyle));
+      mergeProfileBuffers(selfProfileBuf, sanitizeContactProfile(b.selfProfile.profile));
     }
 
-    // 2. Real Circles ONLY (reject abstract tags!)
+    // 2. Real Circles ONLY
     for (const c of Array.isArray(b.circles) ? b.circles : []) {
       if (!c?.name || /^\[(?:公司|company)\]/i.test(String(c.name))) continue;
       const cleanName = desensitize(c.name, 140);
@@ -709,16 +584,13 @@ function mergeExtractions(batches) {
       circleKeyMap.set(cleanName.toLowerCase(), canonical);
     }
 
-    // 3. Contacts (Personal CRM)
+    // 3. Contacts (Personal Social CRM with ContactProfile!)
     for (const c of Array.isArray(b.contacts) ? b.contacts : []) {
       if (!c?.name || /^\[(?:公司|company)\]/i.test(String(c.name))) continue;
       const cleanName = desensitize(c.name, 120);
       if (!cleanName || isAnonymousEmojiOnlyName(cleanName)) continue;
       if (c.relationship === 'self' || /^sonic$/i.test(cleanName)) {
-        if (c.preferences) {
-          const p = desensitize(c.preferences, 400);
-          if (p && !selfPrefChunks.includes(p)) selfPrefChunks.push(p);
-        }
+        mergeProfileBuffers(selfProfileBuf, sanitizeContactProfile(c.profile));
         continue;
       }
       const norm = cleanName.toLowerCase();
@@ -733,11 +605,11 @@ function mergeExtractions(batches) {
           wechatHandle: c.wechatHandle ? desensitize(c.wechatHandle, 120) : undefined,
           interactionSummary: desensitize(c.interactionSummary, 600) ?? undefined,
           preferences: desensitize(c.preferences, 400) ?? undefined,
-          lifestyleBuf: {},
+          profileBuf: {},
           lastContactedAt: normalizeIso(c.lastContactedAt) ?? undefined,
           circleMemberships: [],
         };
-        mergeLifestyleBuffers(canonical.lifestyleBuf, sanitizeLifestyle(c.lifestyle));
+        mergeProfileBuffers(canonical.profileBuf, sanitizeContactProfile(c.profile));
         contacts.push(canonical);
         contactKeyMap.set(norm, canonical);
       } else {
@@ -751,12 +623,11 @@ function mergeExtractions(batches) {
         }
         if (!canonical.wechatHandle && c.wechatHandle) canonical.wechatHandle = desensitize(c.wechatHandle, 120);
         if (!canonical.preferences && c.preferences) canonical.preferences = desensitize(c.preferences, 400);
-        mergeLifestyleBuffers(canonical.lifestyleBuf, sanitizeLifestyle(c.lifestyle));
+        mergeProfileBuffers(canonical.profileBuf, sanitizeContactProfile(c.profile));
         if (c.lastContactedAt && (!canonical.lastContactedAt || normalizeIso(c.lastContactedAt) > canonical.lastContactedAt)) {
           canonical.lastContactedAt = normalizeIso(c.lastContactedAt);
         }
       }
-      // Attach circle memberships resolved in this batch
       for (const cm of Array.isArray(c.circleMemberships) ? c.circleMemberships : []) {
         const cir = circleKeyMap.get(String(cm?.circleKey ?? '')) ?? circleKeyMap.get(String(cm?.circleKey ?? '').toLowerCase());
         if (cir && !canonical.circleMemberships.some(x => x.circleKey === cir.key)) {
@@ -794,7 +665,7 @@ function mergeExtractions(batches) {
       });
     }
 
-    // 5. Unified Deduplicated Schedules (with Many-to-Many Participants!)
+    // 5. Unified Deduplicated Schedules (with clean EventVenue + Many-to-Many Participants!)
     for (const sc of Array.isArray(b.schedules) ? b.schedules : []) {
       if (!sc?.name || /^\[(?:公司|company)\]/i.test(String(sc.name))) continue;
       const startAt = normalizeIso(sc.startAt);
@@ -813,8 +684,8 @@ function mergeExtractions(batches) {
       const resolvedCircle = sc.circleKey
         ? (circleKeyMap.get(String(sc.circleKey)) ?? circleKeyMap.get(String(sc.circleKey).toLowerCase()))
         : null;
-
       const resolvedVenue = sanitizeVenue(sc.venue, sc.location);
+
       let canonical = scheduleByFp.get(fp);
       if (!canonical) {
         canonical = {
@@ -835,7 +706,6 @@ function mergeExtractions(batches) {
         schedules.push(canonical);
         scheduleByFp.set(fp, canonical);
       } else {
-        // Cancelled always wins over tentative/confirmed/synced!
         if (sc.status === 'cancelled') {
           canonical.status = 'cancelled';
           if (sc.notes && (!canonical.notes || !canonical.notes.includes(sc.notes))) {
@@ -866,7 +736,6 @@ function mergeExtractions(batches) {
       if (!tk?.name || /^\[(?:公司|company)\]/i.test(String(tk.name))) continue;
       const cleanName = desensitize(tk.name, 180);
       if (!cleanName || DAILY_HABIT_TASK_RE.test(cleanName)) continue;
-      // Skip stale ticket tasks for already-cancelled ONE 174!
       const linkedSched = tk.scheduleKey ? scheduleKeyMap.get(String(tk.scheduleKey)) : null;
       if (linkedSched?.status === 'cancelled') continue;
       if (/one\s*174.*票|买.*one\s*174/i.test(cleanName) && scheduleByFp.get('event:one174')?.status === 'cancelled') {
@@ -890,19 +759,17 @@ function mergeExtractions(batches) {
     }
   }
 
-  // Finalize Set -> Array & Struct buffers on contacts
-  const finalizedContacts = contacts.map(({ lifestyleBuf, ...c }) => ({
+  const finalizedContacts = contacts.map(({ profileBuf, ...c }) => ({
     ...c,
     tags: [...c.tags].slice(0, 15),
     aliases: [...c.aliases].slice(0, 10),
-    lifestyle: finalizeLifestyleBuffer(lifestyleBuf) ?? undefined,
+    profile: finalizeProfileBuffer(profileBuf) ?? undefined,
   }));
 
   return {
     selfProfile: {
       tags: [...selfTags].slice(0, 20),
-      preferences: selfPrefChunks.join('；').slice(0, 2000) || null,
-      lifestyle: finalizeLifestyleBuffer(selfLifestyleBuf) ?? {},
+      profile: finalizeProfileBuffer(selfProfileBuf) ?? undefined,
     },
     circles,
     contacts: finalizedContacts,
@@ -913,7 +780,7 @@ function mergeExtractions(batches) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Main Sync Pipeline -> PersonalLife 0.3.0 (Lean 4-Class Personal CRM!)
+// 3. Main Sync Pipeline -> PersonalLife 0.5.0 (Pure Personal Social CRM!)
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
@@ -929,8 +796,6 @@ function parseArgs(argv) {
     companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(home, '.mdn-company')),
     companyGatewayUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_COMPANY_GATEWAY_URL,
     companyToken: null,
-    showsJsonPath: join(home, 'tools', 'quark-tracker', 'shows.json'),
-    watchlistMdPath: join(home, 'tools', 'quark-tracker', 'watchlist.md'),
     skipWechat: false,
     skipFeishu: false,
     injectedFile: null,
@@ -948,8 +813,6 @@ function parseArgs(argv) {
     else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
     else if (a === '--company-gateway-url') opts.companyGatewayUrl = String(argv[++i] ?? DEFAULT_COMPANY_GATEWAY_URL).trim();
     else if (a === '--company-token') opts.companyToken = String(argv[++i] ?? '').trim();
-    else if (a === '--shows-json') opts.showsJsonPath = resolve(argv[++i] ?? '');
-    else if (a === '--watchlist-md') opts.watchlistMdPath = resolve(argv[++i] ?? '');
     else if (a === '--skip-wechat') opts.skipWechat = true;
     else if (a === '--skip-feishu') opts.skipFeishu = true;
     else if (a === '--injected-file') opts.injectedFile = resolve(argv[++i] ?? '');
@@ -969,14 +832,6 @@ export async function runPersonalLifeSync(opts) {
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
   const companyExclusion = await loadCompanyExclusionNames(opts.companyGatewayUrl, companyToken);
 
-  // Read lightweight Quark tracker summary ONLY as Sonic's personal media preference attribute (NOT 84 objects!)
-  const mediaList = await parseQuarkMediaSources(opts.showsJsonPath, opts.watchlistMdPath);
-  const activeShowCount = mediaList.filter(m => m.activeTracking).length;
-  const mediaPrefLine = mediaList.length > 0
-    ? `夸克追剧偏好（自动化运维任务）：在追 ${activeShowCount} 部、总片单 ${mediaList.length} 部，偏好 4K 剧集/韩剧/电影/综艺`
-    : null;
-
-  // Collect personal WeChat + Feishu Calendar/Tasks (or injected fixture for Gate 12)
   let wechatThreads = [];
   let feishuData = { calendarEvents: [], openTasks: [] };
   if (opts.injectedFile) {
@@ -992,7 +847,7 @@ export async function runPersonalLifeSync(opts) {
     feishuData = fsRes;
   }
 
-  // LLM Extraction in chunks of 6 threads (2x concurrency for faster & timeout-safe extraction)
+  // LLM Extraction in chunks of 6 threads (2x concurrency + 120s timeout & auto-retry)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const batchOutputs = [];
   if (llmConfig.apiKey && (wechatThreads.length > 0 || feishuData.calendarEvents.length > 0 || feishuData.openTasks.length > 0)) {
@@ -1027,7 +882,7 @@ export async function runPersonalLifeSync(opts) {
     status: 'ok',
     mode: opts.mode,
     ontology: 'PersonalLife',
-    version: '0.4.0',
+    version: '0.5.0',
     gatewayUrl: opts.personalGatewayUrl,
     collected: {
       wechatThreads: wechatThreads.length,
@@ -1055,12 +910,9 @@ export async function runPersonalLifeSync(opts) {
 
   if (opts.mode === 'dry-run') {
     summary.preview = {
-      selfProfile: {
-        tags: graph.selfProfile.tags,
-        preferences: [graph.selfProfile.preferences, mediaPrefLine].filter(Boolean).join('；'),
-      },
+      selfProfile: graph.selfProfile,
       circles: graph.circles.map(x => `${x.name} (${x.category})`),
-      contacts: graph.contacts.map(x => `${x.name} [${x.relationship}] tags=${JSON.stringify(x.tags)}`),
+      contacts: graph.contacts.map(x => `${x.name} [${x.relationship}] profile=${Boolean(x.profile)}`),
       connections: graph.connections.map(x => `${x.fromKey} --(${x.relationType}: ${x.context ?? ''})--> ${x.toKey}`),
       schedules: graph.schedules.map(x => `${x.name} [${x.status}] (${x.startAt}) participants=${x.participants.length}`),
       tasks: graph.tasks.map(x => x.name),
@@ -1068,7 +920,6 @@ export async function runPersonalLifeSync(opts) {
     return summary;
   }
 
-  // Commit in dependency order: Self -> Circles -> Contacts (with circle memberships) -> Connections -> Schedules (with participants) -> Tasks
   const circleRefByKey = new Map();
   const contactRefByKey = new Map();
   const scheduleRefByKey = new Map();
@@ -1077,7 +928,7 @@ export async function runPersonalLifeSync(opts) {
     try {
       const cleaned = compact(input);
       const payloadHash = sha256Hex(JSON.stringify(cleaned)).slice(0, 10);
-      const refObj = await personalClient.applyAction(action, `plife3-${reqKey}-${payloadHash}`.slice(0, 120), cleaned);
+      const refObj = await personalClient.applyAction(action, `plife5-${reqKey}-${payloadHash}`.slice(0, 120), cleaned);
       summary.written[bucket] += 1;
       if (mapTarget && logicalKey) mapTarget.set(String(logicalKey), refObj);
       return refObj;
@@ -1087,26 +938,19 @@ export async function runPersonalLifeSync(opts) {
     }
   }
 
-  // 4.0 Sonic's Self Profile (isSelf = true) — structured LifestyleProfile StructType holds habits, pet care & media taste!
-  const selfTagsMerged = [...new Set([...graph.selfProfile.tags, ...(mediaList.length > 0 ? ['追剧'] : [])])].slice(0, 20);
-  const selfLifestyle = compact({
-    ...(graph.selfProfile.lifestyle ?? {}),
-    ...(mediaPrefLine ? { mediaTaste: mediaPrefLine } : {}),
-  });
-  const selfPrefsMerged = [graph.selfProfile.preferences, mediaPrefLine].filter(Boolean).join('；').slice(0, 2400);
+  // 3.0 Sonic's Self Profile (isSelf = true) — pure social self node (zero Quark/media leakage!)
   const selfRef = await safeApply('selfProfile', 'UpsertPersonalContact', 'self-sonic', {
     dedupeKey: 'self-sonic',
     name: 'Sonic（本人）',
     isSelf: true,
     relationship: 'self',
-    tags: selfTagsMerged,
-    preferences: selfPrefsMerged || undefined,
-    lifestyle: Object.keys(selfLifestyle).length > 0 ? selfLifestyle : undefined,
-    notes: '个人 CRM 核心主档案（本人）；生活习惯、宠物照护、场所与夸克追剧偏好全部结构化收纳于 LifestyleProfile 属性包',
+    tags: graph.selfProfile.tags,
+    profile: graph.selfProfile.profile,
+    notes: '个人社交 CRM 主节点（本人）；独立于夸克追剧/订阅等其他业务域',
     sourceChannel: 'manual',
   }, contactRefByKey, 'self-sonic');
 
-  // 4.1 Real Circles ONLY
+  // 3.1 Real Circles ONLY
   for (const c of graph.circles) {
     const dk = makeSlugKey('cir', c.chatRef || c.name);
     await safeApply('circles', 'UpsertPersonalCircle', dk, {
@@ -1120,7 +964,7 @@ export async function runPersonalLifeSync(opts) {
     }, circleRefByKey, c.key);
   }
 
-  // 4.2 Personal CRM Contacts + Circle Memberships (with edge properties!)
+  // 3.2 Personal Social CRM Contacts + Structured ContactProfile + Circle Memberships
   for (const c of graph.contacts) {
     const dk = makeSlugKey('con', c.wechatHandle || c.name);
     const circleMemberships = c.circleMemberships
@@ -1139,14 +983,14 @@ export async function runPersonalLifeSync(opts) {
       wechatHandle: c.wechatHandle,
       interactionSummary: c.interactionSummary,
       preferences: c.preferences,
-      lifestyle: c.lifestyle,
+      profile: c.profile,
       lastContactedAt: c.lastContactedAt,
       sourceChannel: 'wechat',
       circleMemberships: circleMemberships.length > 0 ? circleMemberships : undefined,
     }, contactRefByKey, c.key);
   }
 
-  // 4.3 Person <-> Person Connections (Link Properties!)
+  // 3.3 Person <-> Person Connections (Link Properties!)
   const writtenConnPairs = new Set();
   for (const cn of graph.connections) {
     const fromRef = contactRefByKey.get(cn.fromKey);
@@ -1163,7 +1007,6 @@ export async function runPersonalLifeSync(opts) {
     });
   }
 
-  // Also ensure every core close contact without an explicit self-edge has a baseline edge from Sonic's Self Profile!
   if (selfRef) {
     const relToConnType = {
       partner: 'partner',
@@ -1191,7 +1034,7 @@ export async function runPersonalLifeSync(opts) {
     }
   }
 
-  // 4.4 Unified Deduplicated Schedules (with Many-to-Many Participants + Circle!)
+  // 3.4 Unified Deduplicated Schedules (with clean EventVenue + Many-to-Many Participants!)
   for (const sc of graph.schedules) {
     const endAt = sc.endAt && Date.parse(sc.endAt) > Date.parse(sc.startAt) ? sc.endAt : undefined;
     const dk = makeSlugKey('priv', sc.fp);
@@ -1222,7 +1065,7 @@ export async function runPersonalLifeSync(opts) {
     }, scheduleRefByKey, sc.key);
   }
 
-  // 4.5 Actionable One-Off Personal Tasks ONLY (linked to Contacts + ScheduleEvent)
+  // 3.5 Actionable One-Off Personal Tasks ONLY
   for (const tk of graph.tasks) {
     const dk = makeSlugKey('ptk', tk.externalTaskId || tk.name);
     const contacts = tk.contactKeys.map(k => contactRefByKey.get(k)).filter(Boolean);
