@@ -868,12 +868,18 @@ async function loadPersonalContext(personalClient) {
     return { available: false, existingSchedules: [] };
   }
   try {
-    const res = await personalClient.evaluateFunction('ListPersonalSchedules', {
+    const res = await personalClient.evaluateFunction('ListEvents', {
       includeCancelled: true,
     });
     return {
       available: true,
-      existingSchedules: res?.items ?? [],
+      existingSchedules: (res?.items ?? []).map(ev => ({
+        ...ev,
+        name: ev.title,
+        startAt: ev.window?.startAt ?? ev.startAt ?? null,
+        endAt: ev.window?.endAt ?? ev.endAt ?? null,
+        location: ev.locationText ?? ev.venue?.placeName ?? null,
+      })),
     };
   } catch (err) {
     return {
@@ -1855,22 +1861,26 @@ export async function runScheduleSync(opts) {
     }
 
     const pschedRef = await personalClient.applyAction(
-      'RecordPersonalSchedule',
+      'ScheduleEvent',
       `psched-rec-${ev.dedupeKey}`,
       compact({
         dedupeKey: ev.dedupeKey,
-        name: ev.title,
+        title: ev.title,
         eventKind: ev.eventKind,
-        startAt: ev.startAt,
-        endAt: ev.endAt,
-        location: ev.location,
+        window: {
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+          timezone: 'Asia/Shanghai',
+        },
+        locationText: ev.location,
         notes: ev.notes,
         sourceChannel: ev.sourceChannel,
         status: 'confirmed',
+        accessScope: 'PRIVATE',
       }),
     );
 
-    const latestPersonal = await personalClient.evaluateFunction('ListPersonalSchedules', {
+    const latestPersonal = await personalClient.evaluateFunction('ListEvents', {
       includeCancelled: true,
     });
     const currentPersonal = (latestPersonal.items ?? []).find(x => x.id === pschedRef.id);
@@ -1882,12 +1892,12 @@ export async function runScheduleSync(opts) {
       if (calendarEventId) {
         calendarAction = 'linked_existing_feishu_event';
         await personalClient.applyAction(
-          'MarkPersonalScheduleSynced',
+          'MarkEventExternalSynced',
           `psched-sync-${ev.dedupeKey}-${currentPersonal.revision}`,
           {
-            scheduleEvent: pschedRef,
+            event: pschedRef,
             expectedRevision: currentPersonal.revision,
-            externalCalendarProvider: 'feishu_primary',
+            calendarProvider: 'feishu_primary',
             externalCalendarEventId: calendarEventId,
             calendarSyncState: 'synced',
           },
@@ -1895,11 +1905,11 @@ export async function runScheduleSync(opts) {
       } else if (!opts.skipCalendarWrite) {
         const dispatchDedupe = `pcal-create-${ev.dedupeKey}`;
         const dispatchRef = await personalClient.applyAction(
-          'RequestPersonalSelfAction',
+          'RequestSelfSync',
           `psched-act-${dispatchDedupe}`,
           compact({
-            dedupeKey: dispatchDedupe,
-            name: `创建飞书私人日程：${ev.title}`.slice(0, 120),
+            syncRecordId: dispatchDedupe,
+            title: `创建飞书私人日程：${ev.title}`.slice(0, 120),
             connector: 'feishu_calendar',
             operation: 'calendar_create',
             targetSummary: `${ev.calendarSummary} (${ev.startAt} ~ ${ev.endAt})`.slice(0, 200),
@@ -1910,7 +1920,8 @@ export async function runScheduleSync(opts) {
               endAt: ev.endAt,
               description: buildPersonalCalendarDescription(ev, pschedRef.id),
             }),
-            scheduleEvent: pschedRef,
+            accessScope: 'PRIVATE',
+            event: pschedRef,
           }),
         );
         dispatchId = dispatchRef.id;
@@ -1965,54 +1976,60 @@ export async function runScheduleSync(opts) {
     if (linkedPersonal && !['completed', 'cancelled'].includes(linkedPersonal.status)) {
       if (mut.operation === 'cancel') {
         await personalClient.applyAction(
-          'UpdatePersonalScheduleStatus',
+          'CancelEvent',
           `psched-cancel-${linkedPersonal.id}-${linkedPersonal.revision}`,
           {
-            scheduleEvent: linkedPersonal.ref,
+            event: linkedPersonal.ref,
             expectedRevision: linkedPersonal.revision,
-            status: 'cancelled',
-            notes: desensitizeIntakeText(
-              `${linkedPersonal.notes ? linkedPersonal.notes + ' | ' : ''}已取消：${mut.reason}`,
-              800,
-            ),
+            reason: desensitizeIntakeText(mut.reason ?? '外部对话确认取消', 600),
           },
         );
         personalOntologyAction = 'marked_personal_ontology_cancelled';
       } else {
         await personalClient.applyAction(
-          'RecordPersonalSchedule',
+          'RescheduleEvent',
           `psched-resched-${linkedPersonal.id}-${linkedPersonal.revision}-${mut.startAt}`,
           compact({
-            dedupeKey: linkedPersonal.dedupeKey,
-            name: linkedPersonal.name,
-            eventKind: linkedPersonal.eventKind,
-            startAt: mut.startAt,
-            endAt: mut.endAt,
-            location: mut.location ?? linkedPersonal.location ?? undefined,
-            notes: mut.notes ?? linkedPersonal.notes ?? undefined,
-            sourceChannel: linkedPersonal.sourceChannel,
+            event: linkedPersonal.ref,
+            expectedRevision: linkedPersonal.revision,
+            window: {
+              startAt: mut.startAt,
+              endAt: mut.endAt,
+              timezone: 'Asia/Shanghai',
+            },
+            locationText: mut.location ?? linkedPersonal.location ?? undefined,
+            reason: desensitizeIntakeText(mut.reason ?? '外部对话确认改期', 600),
           }),
         );
         personalOntologyAction = 'updated_personal_ontology_schedule';
       }
     } else if (!linkedPersonal) {
       const dedupeKey = makeScheduleDedupeKey('personal', mut.targetSummary, mut.targetStartAt || nowIso);
+      const fallbackStart = mut.operation === 'reschedule' ? mut.startAt : (mut.targetStartAt || nowIso);
+      const fallbackEnd =
+        mut.operation === 'reschedule' && mut.endAt
+          ? mut.endAt
+          : formatBeijingIso(Date.parse(fallbackStart) + 3600_000);
       pschedRef = await personalClient.applyAction(
-        'RecordPersonalSchedule',
+        'ScheduleEvent',
         `psched-mut-rec-${dedupeKey}`,
         compact({
           dedupeKey,
-          name: mut.title,
+          title: mut.title,
           eventKind: 'personal_activity',
-          startAt: mut.operation === 'reschedule' ? mut.startAt : (mut.targetStartAt || nowIso),
-          endAt: mut.operation === 'reschedule' ? mut.endAt : undefined,
-          location: mut.location,
+          window: {
+            startAt: fallbackStart,
+            endAt: fallbackEnd,
+            timezone: 'Asia/Shanghai',
+          },
+          locationText: mut.location,
           notes: mut.operation === 'cancel' ? `已取消：${mut.reason}` : mut.notes,
           sourceChannel: mut.sourceChannel,
-          status: mut.operation === 'cancel' ? 'cancelled' : 'synced',
-          externalCalendarProvider: 'feishu_primary',
+          status: mut.operation === 'cancel' ? 'cancelled' : 'confirmed',
+          calendarProvider: 'feishu_primary',
           externalCalendarEventId: mut.targetCalendarEventId,
           calendarSyncState: mut.operation === 'cancel' ? 'cancelled' : 'synced',
+          accessScope: 'PRIVATE',
         }),
       );
       personalOntologyAction = mut.operation === 'cancel'
@@ -2037,16 +2054,17 @@ export async function runScheduleSync(opts) {
             description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
           });
       const dispatchRef = await personalClient.applyAction(
-        'RequestPersonalSelfAction',
+        'RequestSelfSync',
         `psched-mut-${dispatchDedupe}`,
         compact({
-          dedupeKey: dispatchDedupe,
-          name: `${isCancel ? '取消' : '改期'}飞书私人日程：${mut.title}`.slice(0, 120),
+          syncRecordId: dispatchDedupe,
+          title: `${isCancel ? '取消' : '改期'}飞书私人日程：${mut.title}`.slice(0, 120),
           connector: 'feishu_calendar',
           operation: isCancel ? 'calendar_delete' : 'calendar_update',
           targetSummary: `${mut.targetSummary} (${mut.targetCalendarEventId})`.slice(0, 200),
           payloadJson: JSON.stringify(payload),
-          scheduleEvent: pschedRef ?? undefined,
+          accessScope: 'PRIVATE',
+          event: pschedRef ?? undefined,
         }),
       );
       dispatchId = dispatchRef.id;

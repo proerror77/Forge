@@ -3,11 +3,12 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  commitmentMachinery,
+  eventMachinery,
+  externalSyncMachinery,
   ontology,
-  personalDispatchMachinery,
-  personalScheduleMachinery,
-  personalTaskMachinery,
   scenarioMergeAction,
+  taskMachinery,
 } from './ontology.mjs';
 
 const [engineDirectory, outputDirectory] = process.argv.slice(2);
@@ -35,14 +36,16 @@ definition.actionTypes.push(
 );
 
 addProcessLogs(definition, [
-  { type: 'PersonalScheduleEvent', property: 'status' },
-  { type: 'PersonalTask', property: 'status' },
-  { type: 'PersonalExternalDispatch', property: 'status' },
+  { type: 'Commitment', property: 'status' },
+  { type: 'Task', property: 'status' },
+  { type: 'Event', property: 'status' },
+  { type: 'ExternalSyncRecord', property: 'status' },
 ]);
 
-definition.objectTypes.find(t => t.apiName === 'PersonalScheduleEventStatusLog').machinery = personalScheduleMachinery;
-definition.objectTypes.find(t => t.apiName === 'PersonalTaskStatusLog').machinery = personalTaskMachinery;
-definition.objectTypes.find(t => t.apiName === 'PersonalExternalDispatchStatusLog').machinery = personalDispatchMachinery;
+definition.objectTypes.find(t => t.apiName === 'CommitmentStatusLog').machinery = commitmentMachinery;
+definition.objectTypes.find(t => t.apiName === 'TaskStatusLog').machinery = taskMachinery;
+definition.objectTypes.find(t => t.apiName === 'EventStatusLog').machinery = eventMachinery;
+definition.objectTypes.find(t => t.apiName === 'ExternalSyncRecordStatusLog').machinery = externalSyncMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

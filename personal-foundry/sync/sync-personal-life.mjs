@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -16,35 +17,64 @@ export const DEFAULT_COMPANY_GATEWAY_URL = 'http://127.0.0.1:4780';
 const NOISE_CHAT_RE =
   /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|API\s*[|｜]|直连\s*[|｜]\s*API|中转|专享券|福利群|外卖|茉友社|前滩店群|领券|折扣群|促销|招聘|孵化器/i;
 
-const FAKE_CIRCLE_NAME_RE =
-  /^(?:泰拳搭子|狗友|好友|朋友|微信好友引荐群|引荐群|MMA\s*训练与格斗观赛|格斗观赛|个人爱好|兴趣圈)$/i;
-
-const DAILY_HABIT_TASK_RE =
-  /每天|每日|上限|不超\d+杯|养成习惯/;
-
 const XML_SNIPPET_RE = /<\?xml|<msg>|local_id=\d+\)/i;
 
-const VALID_RELATIONSHIPS = new Set([
-  'self', 'partner', 'family', 'close_friend', 'friend', 'pet_buddy', 'hobby_buddy', 'service_provider', 'acquaintance',
+const SUBAGENT_OR_NOISE_AI_PROMPT_RE =
+  /^\s*(?:\[Task Monitor\]|You are the swarm monitor|Verify Gate|Run unit tests only)/i;
+
+const VALID_RELATIONSHIP_TYPES = new Set([
+  'partner',
+  'family',
+  'close_friend',
+  'friend',
+  'business_partner',
+  'client_contact',
+  'collaborator',
+  'hobby_partner',
+  'coach',
+  'service_provider',
+  'acquaintance',
 ]);
-const VALID_CONNECTION_TYPES = new Set([
-  'partner', 'family', 'introduced_by', 'close_friend', 'friend', 'hobby_buddy', 'pet_buddy', 'coach_student', 'service_for', 'same_circle', 'colleague_past',
+
+const VALID_MATTER_KINDS = new Set([
+  'product_initiative',
+  'engineering_workstream',
+  'research_exploration',
+  'client_engagement',
+  'personal_practice',
+  'social_arrangement',
+  'life_admin',
 ]);
-const VALID_CIRCLE_CATS = new Set([
-  'muay_thai_fitness', 'dog_walking', 'camping_outdoor', 'skiing_surf_dive', 'social_dining', 'investing_hobby', 'home_community', 'other',
+
+const VALID_EVENT_KINDS = new Set([
+  'personal_appointment',
+  'personal_booking',
+  'personal_activity',
+  'personal_travel',
+  'family_event',
+  'work_block',
+  'external_meeting',
 ]);
-const VALID_CIRCLE_ROLES = new Set(['owner', 'organizer', 'coach', 'member']);
-const VALID_PARTICIPANT_ROLES = new Set(['host', 'companion', 'coach', 'vendor', 'invited']);
-const VALID_SCHED_KINDS = new Set([
-  'personal_booking', 'personal_appointment', 'personal_travel', 'personal_activity', 'family_event',
+
+const VALID_PREF_KINDS = new Set([
+  'brand_or_place',
+  'food_and_drink',
+  'activity_or_sport',
+  'media_genre',
+  'communication_style',
+  'schedule_rhythm',
+  'workflow_tool',
+  'topic',
 ]);
+
+const VALID_PREF_POLARITIES = new Set(['like', 'prefer', 'dislike', 'avoid']);
 
 function sha256Hex(val) {
   return createHash('sha256').update(String(val)).digest('hex');
 }
 
 function makeSlugKey(prefix, raw) {
-  const hash = sha256Hex(String(raw ?? '').trim().toLowerCase()).slice(0, 16);
+  const hash = sha256Hex(String(raw ?? '').trim().toLowerCase()).slice(0, 18);
   return `${prefix}-${hash}`;
 }
 
@@ -59,12 +89,15 @@ function compact(obj) {
   );
 }
 
-function desensitize(raw, maxLen = 800) {
+export function desensitize(raw, maxLen = 900) {
   if (!raw) return null;
   let s = String(raw)
     .replace(/\b1[3-9]\d{9}\b/g, '[手机已脱敏]')
     .replace(/\b\d{17}[\dXx]\b/g, '[证件号已脱敏]')
-    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b/g, '[密钥已脱敏]')
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{12,}|pers_[A-Za-z0-9_]{20,}|mdn_[A-Za-z0-9_]{20,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{16,})\b/g,
+      '[凭证已脱敏]',
+    )
     .replace(/\s+/g, ' ')
     .trim();
   if (!s) return null;
@@ -82,7 +115,14 @@ export function formatBeijingIso(dateInput) {
 
 export function normalizeIso(raw, fallbackIso = null) {
   if (!raw) return fallbackIso;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e12 ? raw : raw * 1000;
+    return formatBeijingIso(ms) ?? fallbackIso;
+  }
   const str = String(raw).trim();
+  if (!str) return fallbackIso;
+  if (/^\d{10}$/.test(str)) return formatBeijingIso(Number(str) * 1000) ?? fallbackIso;
+  if (/^\d{13}$/.test(str)) return formatBeijingIso(Number(str)) ?? fallbackIso;
   if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return `${str}T09:00:00+08:00`;
   if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(str)) {
     const t = str.replace(' ', 'T');
@@ -91,6 +131,12 @@ export function normalizeIso(raw, fallbackIso = null) {
   const ms = Date.parse(str);
   if (Number.isFinite(ms)) return formatBeijingIso(ms);
   return fallbackIso;
+}
+
+function addMinutesIso(isoStr, minutes = 60) {
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return isoStr;
+  return formatBeijingIso(ms + minutes * 60_000);
 }
 
 function parseEnvFile(path) {
@@ -103,7 +149,9 @@ function parseEnvFile(path) {
     if (eq <= 0) continue;
     const k = line.slice(0, eq).trim();
     let v = line.slice(eq + 1).trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
     out[k] = v;
   }
   return out;
@@ -112,9 +160,21 @@ function parseEnvFile(path) {
 function resolveLlmConfig(companyHomeDir) {
   const compEnv = parseEnvFile(join(companyHomeDir, 'env'));
   const hermesEnv = parseEnvFile(join(homedir(), '.hermes', '.env'));
-  const model = (process.env.MDN_AIP_MODEL || compEnv.MDN_AIP_MODEL || 'deepseek-flash').trim();
-  const baseUrl = (process.env.MDN_AIP_BASE_URL || compEnv.MDN_AIP_BASE_URL || 'https://api.deepseek.com/v1').trim().replace(/\/+$/, '');
-  const apiKey = (process.env.MDN_AIP_API_KEY || compEnv.MDN_AIP_API_KEY || process.env.DEEPSEEK_API_KEY || hermesEnv.DEEPSEEK_API_KEY || '').trim();
+  const model = (process.env.MDN_AIP_MODEL || compEnv.MDN_AIP_MODEL || 'deepseek-chat').trim();
+  const baseUrl = (
+    process.env.MDN_AIP_BASE_URL ||
+    compEnv.MDN_AIP_BASE_URL ||
+    'https://api.deepseek.com/v1'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const apiKey = (
+    process.env.MDN_AIP_API_KEY ||
+    compEnv.MDN_AIP_API_KEY ||
+    process.env.DEEPSEEK_API_KEY ||
+    hermesEnv.DEEPSEEK_API_KEY ||
+    ''
+  ).trim();
   return { model, baseUrl, apiKey };
 }
 
@@ -130,7 +190,7 @@ function resolveToken(homeDir, explicit, envKey) {
   return null;
 }
 
-function createGatewayClient(gatewayUrl, token) {
+export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'PersonalLife') {
   const base = gatewayUrl.replace(/\/+$/, '');
   async function call(path, body) {
     const res = await fetch(base + path, {
@@ -140,21 +200,30 @@ function createGatewayClient(gatewayUrl, token) {
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(25_000),
+      signal: AbortSignal.timeout(30_000),
     });
     const text = await res.text();
     let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
     return { status: res.status, data };
   }
+
   return {
     call,
     async queryAll(type, where) {
       const items = [];
       let cursor;
-      for (let i = 0; i < 20; i += 1) {
-        const res = await call('/ontology/query', { query: { type, ...(where ? { where } : {}), limit: 100, ...(cursor ? { cursor } : {}) } });
-        if (res.status !== 200) throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      for (let i = 0; i < 25; i += 1) {
+        const res = await call('/ontology/query', {
+          query: { type, ...(where ? { where } : {}), limit: 100, ...(cursor ? { cursor } : {}) },
+        });
+        if (res.status !== 200) {
+          throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+        }
         const batch = res.data?.items ?? [];
         items.push(...batch);
         cursor = res.data?.nextCursor ?? null;
@@ -171,8 +240,55 @@ function createGatewayClient(gatewayUrl, token) {
     },
     async evaluateFunction(fn, input = {}) {
       const res = await call('/ontology/functions', { function: fn, input });
-      if (res.status !== 200) throw new Error(`function(${fn}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      if (res.status !== 200) {
+        throw new Error(`function(${fn}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      }
       return res.data;
+    },
+    async ingestStreamBatch(datasource, stream, rows, observedAt, waitAppliedMs = 15_000) {
+      if (!Array.isArray(rows) || rows.length === 0) {
+        return { submitted: 0, state: 'skipped_empty' };
+      }
+      // Deduplicate rows by primary key `id` within one transaction (Foundry Indexing contract)
+      const byId = new Map();
+      for (const r of rows) {
+        if (r && r.id) byId.set(r.id, r);
+      }
+      const dedupedRows = [...byId.values()];
+      const batchId = `batch-${sha256Hex(JSON.stringify(dedupedRows)).slice(0, 24)}`;
+      const res = await call(`/ingest/streams/${ontologyId}/${datasource}/${stream}`, {
+        batchId,
+        mode: 'stream',
+        observedAt,
+        rows: dedupedRows,
+        deleted: [],
+      });
+      if (res.status !== 202 && res.status !== 200) {
+        throw new Error(
+          `ingestStream(${datasource}/${stream}) HTTP ${res.status}: ${JSON.stringify(res.data)}`,
+        );
+      }
+      const txId = res.data?.id;
+      if (!txId || waitAppliedMs <= 0) {
+        return { submitted: dedupedRows.length, txId, state: 'enqueued' };
+      }
+      const deadline = Date.now() + waitAppliedMs;
+      while (Date.now() < deadline) {
+        const st = await call('/ontology/services/index_status', { id: txId });
+        if (st.status === 200 && st.data?.state === 'applied') {
+          return {
+            submitted: dedupedRows.length,
+            txId,
+            offset: st.data.offset,
+            state: 'applied',
+          };
+        }
+        if (st.status === 200 && st.data?.state === 'failed') {
+          throw new Error(`Indexing transaction ${txId} failed: ${st.data?.error}`);
+        }
+        await delay(150);
+      }
+      return { submitted: dedupedRows.length, txId, state: 'pending_indexer' };
     },
   };
 }
@@ -190,7 +306,12 @@ async function runCmd(cmd, args, timeoutMs = 45_000) {
     const { stdout, stderr } = await execFileAsync(cmd, args, {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, PATH: merged, LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' },
+      env: {
+        ...process.env,
+        PATH: merged,
+        LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+        LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+      },
     });
     return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
   } catch (err) {
@@ -201,52 +322,66 @@ async function runCmd(cmd, args, timeoutMs = 45_000) {
 function parseJsonBestEffort(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const s = raw.trim();
-  try { return JSON.parse(s); } catch {
+  try {
+    return JSON.parse(s);
+  } catch {
     const a = s.indexOf('{');
     const b = s.lastIndexOf('}');
     if (a >= 0 && b > a) {
-      try { return JSON.parse(s.slice(a, b + 1)); } catch { return null; }
+      try {
+        return JSON.parse(s.slice(a, b + 1));
+      } catch {
+        // continue
+      }
     }
     const c = s.indexOf('[');
     const d = s.lastIndexOf(']');
     if (c >= 0 && d > c) {
-      try { return JSON.parse(s.slice(c, d + 1)); } catch { return null; }
+      try {
+        return JSON.parse(s.slice(c, d + 1));
+      } catch {
+        return null;
+      }
     }
     return null;
   }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Read-Only Collectors: WeChat Personal Conversations + Feishu Calendar/Tasks
-//    (Zero coupling to Quark Tracker or Subscriptions — those are separate domains!)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// 1. Three Read-Only Source Connectors (WeChat + Feishu Calendar/Task + AI Sessions)
+// ===========================================================================
 
-async function loadCompanyExclusionNames(companyGatewayUrl, companyToken) {
-  if (!companyToken) return { orgNames: [], personNames: [] };
+async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
+  if (!companyToken) return { orgNames: [], projects: [] };
   try {
-    const client = createGatewayClient(companyGatewayUrl, companyToken);
-    const [orgs, people] = await Promise.all([
+    const client = createPersonalOntologyClient(companyGatewayUrl, companyToken, 'MDNCompany');
+    const [orgs, projects] = await Promise.all([
       client.queryAll('Organization'),
-      client.queryAll('Person'),
+      client.queryAll('Project').catch(() => []),
     ]);
     const orgNames = [];
     for (const o of orgs) {
       if (o.properties?.name) orgNames.push(o.properties.name);
       for (const a of o.properties?.aliases ?? []) orgNames.push(a);
     }
-    const personNames = people.map(p => p.properties?.name).filter(Boolean);
-    return { orgNames: [...new Set(orgNames)], personNames: [...new Set(personNames)] };
+    const projectSummaries = projects.map(p => ({
+      id: p.ref.id,
+      name: p.properties?.name ?? p.ref.id,
+      status: p.properties?.status ?? 'active',
+    }));
+    return { orgNames: [...new Set(orgNames)], projects: projectSummaries };
   } catch {
-    return { orgNames: [], personNames: [] };
+    return { orgNames: [], projects: [] };
   }
 }
 
-async function collectPersonalWeChatThreads(days, maxChats = 45, msgsPerChat = 20) {
-  const sessionsRes = await runCmd('wx', ['sessions', '--limit', '150', '--json'], 30_000);
-  if (!sessionsRes.ok) return { status: 'error', error: sessionsRes.stderr.slice(0, 200), threads: [] };
+async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
+  const sessionsRes = await runCmd('wx', ['sessions', '--limit', '120', '--json'], 30_000);
+  if (!sessionsRes.ok) {
+    return { status: 'unavailable', error: sessionsRes.stderr.slice(0, 200), threads: [] };
+  }
   const parsed = parseJsonBestEffort(sessionsRes.stdout);
-  const rawSessions = Array.isArray(parsed) ? parsed : (parsed?.sessions ?? parsed?.data ?? []);
-
+  const rawSessions = Array.isArray(parsed) ? parsed : parsed?.sessions ?? parsed?.data ?? [];
   const cutoffMs = Date.now() - days * 86_400_000;
   const threads = [];
 
@@ -256,8 +391,15 @@ async function collectPersonalWeChatThreads(days, maxChats = 45, msgsPerChat = 2
     const chatType = String(s?.chat_type ?? '');
     const chatTitle = String(s?.chat ?? username).trim();
     if (!username || !chatTitle) continue;
-    if (username.startsWith('gh_') || username.startsWith('brand') || username.startsWith('@placeholder') ||
-        username === 'notifymessage' || username === 'weixin' || username === 'filehelper' || username.endsWith('@openim')) {
+    if (
+      username.startsWith('gh_') ||
+      username.startsWith('brand') ||
+      username.startsWith('@placeholder') ||
+      username === 'notifymessage' ||
+      username === 'weixin' ||
+      username === 'filehelper' ||
+      username.endsWith('@openim')
+    ) {
       continue;
     }
     if (chatType === 'official_account' || chatType === 'system') continue;
@@ -269,161 +411,701 @@ async function collectPersonalWeChatThreads(days, maxChats = 45, msgsPerChat = 2
     const histRes = await runCmd('wx', ['history', username, '--limit', String(msgsPerChat), '--json'], 20_000);
     if (!histRes.ok) continue;
     const hParsed = parseJsonBestEffort(histRes.stdout);
-    const msgs = Array.isArray(hParsed) ? hParsed : (hParsed?.messages ?? hParsed?.data ?? []);
+    const msgs = Array.isArray(hParsed) ? hParsed : hParsed?.messages ?? hParsed?.data ?? [];
     const cleanLines = [];
+    let earliestIso = null;
     let latestIso = null;
     for (const m of msgs) {
       const tStr = String(m?.time ?? m?.create_time ?? '');
       const tIso = normalizeIso(tStr);
       if (tIso && Date.parse(tIso) < cutoffMs) continue;
+      if (tIso && (!earliestIso || tIso < earliestIso)) earliestIso = tIso;
       if (tIso && (!latestIso || tIso > latestIso)) latestIso = tIso;
       const txt = String(m?.content ?? m?.text ?? '').replace(/\s+/g, ' ').trim();
-      if (!txt || XML_SNIPPET_RE.test(txt) || txt.startsWith('[图片]') || txt.startsWith('[表情]') || txt.startsWith('[视频]')) {
+      if (
+        !txt ||
+        XML_SNIPPET_RE.test(txt) ||
+        txt.startsWith('[图片]') ||
+        txt.startsWith('[表情]') ||
+        txt.startsWith('[视频]')
+      ) {
         continue;
       }
-      const sender = String(m?.sender_name ?? m?.sender ?? (m?.is_self ? '我' : '对方')).trim();
+      const sender = String(m?.sender_name ?? m?.sender ?? (m?.is_self ? '我' : chatTitle)).trim();
       cleanLines.push(`[${tStr || ''}] ${sender}: ${desensitize(txt, 220)}`);
     }
     if (cleanLines.length === 0) continue;
 
+    const nowFallback = formatBeijingIso(new Date());
+    const startAt = earliestIso ?? latestIso ?? nowFallback;
+    const endAt =
+      latestIso && Date.parse(latestIso) > Date.parse(startAt)
+        ? latestIso
+        : addMinutesIso(startAt, 15);
+
     threads.push({
-      sourceChannel: 'wechat',
-      chatId: username,
-      chatTitle,
+      sourceSystem: 'wechat',
+      channel: 'wechat',
+      sessionKey: username,
+      title: chatTitle,
       isGroup: Boolean(s?.is_group || chatType === 'group' || username.endsWith('@chatroom')),
-      latestAt: latestIso ?? formatBeijingIso(new Date()),
+      startAt,
+      endAt,
       transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
     });
   }
   return { status: 'ok', threads };
 }
 
-async function collectFeishuCalendarAndTasks(nowDate) {
-  const startIso = formatBeijingIso(nowDate.getTime() - 14 * 86_400_000);
-  const endIso = formatBeijingIso(nowDate.getTime() + 60 * 86_400_000);
+async function collectFeishuCalendarAndTasksChannel(nowDate) {
+  const startIso = formatBeijingIso(nowDate.getTime() - 7 * 86_400_000);
+  const endIso = formatBeijingIso(nowDate.getTime() + 45 * 86_400_000);
   const [calRes, taskRes] = await Promise.all([
-    runCmd('lark-cli', ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'], 45_000),
+    runCmd(
+      'lark-cli',
+      ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'],
+      45_000,
+    ),
     runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
   ]);
   const calData = calRes.ok ? parseJsonBestEffort(calRes.stdout) : null;
-  const rawCal = Array.isArray(calData?.data) ? calData.data : (calData?.data?.items ?? []);
-  const calendarEvents = rawCal.map(e => ({
-    eventId: String(e?.event_id ?? ''),
-    summary: String(e?.summary ?? ''),
-    startAt: normalizeIso(e?.start_time?.datetime ?? e?.start_time?.date),
-    endAt: normalizeIso(e?.end_time?.datetime ?? e?.end_time?.date),
-    description: desensitize(e?.description ?? '', 360) ?? '',
-  }));
+  const rawCal = Array.isArray(calData?.data) ? calData.data : calData?.data?.items ?? [];
+  const calendarEvents = rawCal
+    .map(e => {
+      const s = normalizeIso(e?.start_time?.datetime ?? e?.start_time?.date ?? e?.start_time?.timestamp);
+      const rawEnd = normalizeIso(e?.end_time?.datetime ?? e?.end_time?.date ?? e?.end_time?.timestamp);
+      const end = rawEnd && s && Date.parse(rawEnd) > Date.parse(s) ? rawEnd : s ? addMinutesIso(s, 60) : null;
+      return {
+        eventId: String(e?.event_id ?? ''),
+        summary: String(e?.summary ?? '').trim(),
+        startAt: s,
+        endAt: end,
+        location: desensitize(e?.location?.name ?? e?.location ?? '', 180),
+        description: desensitize(e?.description ?? '', 400) ?? '',
+        status: String(e?.status ?? 'confirmed'),
+      };
+    })
+    .filter(e => e.eventId && e.summary && e.startAt && !/^\[(?:公司|company)\]/i.test(e.summary));
 
   const taskData = taskRes.ok ? parseJsonBestEffort(taskRes.stdout) : null;
   const rawTasks = taskData?.data?.items ?? [];
-  const openTasks = rawTasks.map(t => ({
-    taskId: String(t?.guid ?? ''),
-    summary: String(t?.summary ?? ''),
-    dueAt: normalizeIso(t?.due_at),
-  }));
+  const openTasks = rawTasks
+    .map(t => ({
+      taskId: String(t?.guid ?? t?.id ?? ''),
+      summary: String(t?.summary ?? '').trim(),
+      description: desensitize(t?.description ?? '', 400),
+      dueAt: normalizeIso(t?.due?.timestamp ?? t?.due_at),
+    }))
+    .filter(t => t.taskId && t.summary && !/^\[(?:公司|company)\]/i.test(t.summary));
 
-  return { calendarEvents, openTasks };
+  return {
+    status: calRes.ok || taskRes.ok ? 'ok' : 'unavailable',
+    calendarEvents,
+    openTasks,
+  };
 }
 
-// ---------------------------------------------------------------------------
-// 2. LLM-Native Personal Social CRM & Relationship Graph Extractor (v0.5.0)
-// ---------------------------------------------------------------------------
+function readBoundedFileHeadAndTail(filePath, maxBytes = 196_608) {
+  const st = statSync(filePath);
+  if (st.size <= maxBytes * 2) {
+    return readFileSync(filePath, 'utf8');
+  }
+  const fd = openSync(filePath, 'r');
+  try {
+    const headBuf = Buffer.alloc(Math.min(65_536, st.size));
+    readSync(fd, headBuf, 0, headBuf.length, 0);
+    const tailLen = Math.min(maxBytes, st.size);
+    const tailBuf = Buffer.alloc(tailLen);
+    readSync(fd, tailBuf, 0, tailLen, st.size - tailLen);
+    return `${headBuf.toString('utf8')}\n${tailBuf.toString('utf8')}`;
+  } finally {
+    closeSync(fd);
+  }
+}
 
-const PERSONAL_CRM_SYSTEM_PROMPT = [
-  '你是 Sonic 的个人社交 CRM 与私人行程本体（PersonalLife 0.5.0）知识图谱构建引擎。',
-  '核心职责完全围绕 Sonic 的【真实交友状况、人际关系网与私人行程】：',
-  '1) 维护真实亲友、好友、圈友与生活服务对接人的个人档案（PersonalContact），并为每位真实联系人填写结构化的交友画像（ContactProfile）',
-  '2) 维护真实存在的社交圈/微信群（PersonalCircle）与带背景说明的人际关系图谱（PersonalContactConnection / PersonalContactCircle）',
-  '3) 维护统一私人行程（PersonalScheduleEvent，关联同行人与通用地点 EventVenue）与真正一次性的个人待办（PersonalTask）',
-  '',
-  '【核心建模原则】',
-  '- 严禁把公司商务/客户/售前/货代/交付/招聘（见 companyExclusionNames，以及仅因商务项目被朋友引荐的商业客户）混入个人本体！朋友引荐客户时，只保留朋友本人。',
-  '- 【联系人交友画像 profile（ContactProfile）】—— 这是个人 CRM 最有价值的部分！请为每位有实质互动的联系人认真填写：',
-  '  * howWeMet：你们怎么认识的 / 谁引荐的 / 哪个圈子结识（若对话可判断）',
-  '  * sharedTopics：你们平时聊什么、一起做什么（如泰拳、露营、AI工具、投资、滑雪、咖啡、聚餐等）',
-  '  * currentLifeContext：对方近期生活近况、在忙什么或在意什么（如工作变化、家里照护压力、新计划、出行等）',
-  '  * communicationNotes：相处风格、对方性格特点、忌口或个人重要备忘',
-  '  * nextCatchupCue：下次见面或聊天可以自然接上的话题、问候点或顺手可帮的忙',
-  '- 【selfProfile】：记录 Sonic 本人的社交风格与重要个人底线（例如饮酒上限、常参与的社交圈），不要塞追剧片单或琐碎杂项。',
-  '- 【circles】：只抽取真实存在的微信群聊（isGroup=true 且非噪音）或真实实体俱乐部/社群！绝不把抽象标签（如“泰拳搭子”“狗友”）当成 Circle。',
-  '- 【connections（重中之重！）】：务必抽取人与人之间的关系（Sonic 与联系人、以及联系人与联系人之间谁引荐谁、伴侣/家人、挚友、同圈伙伴、教练/服务关系），context 写明具体背景（≤80字）。',
-  '- 【schedules】：统一收纳所有带具体时间点的私人活动（聚会、赛事、演唱会、约练、正骨、露营、家务/维修预约）。地点用通用 venue（placeName / area / address / venueNotes）；所有同行人放 participants 数组（支持多人！）。',
-  '  * 同一个事件若在飞书日历和微信中同时出现（例如 ONE 174 冠军赛），合并成【1条】，若最新对话显示已取消，status 必须为 "cancelled"！',
-  '- 【tasks】：只抽取真正具备“完成/取消”终点的一次性个人待办（如续办狗证、买保险、预约体检、办卡等）。不要把每日习惯当成 Task；关联行程已取消的待办不抽取。',
-  '- 严禁编造对话中未出现的事实；严禁输出手机号、身份证号、银行卡号或密钥。',
+function walkJsonlFiles(rootDir, maxDepth = 4, out = []) {
+  if (!existsSync(rootDir) || maxDepth < 0) return out;
+  let entries = [];
+  try {
+    entries = readdirSync(rootDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const ent of entries) {
+    const full = join(rootDir, ent.name);
+    if (ent.isDirectory()) {
+      walkJsonlFiles(full, maxDepth - 1, out);
+    } else if (ent.isFile() && ent.name.endsWith('.jsonl')) {
+      try {
+        const st = statSync(full);
+        out.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
+}
+
+function inferProjectFromWorkspace(workspacePath) {
+  const p = String(workspacePath ?? '');
+  if (!p) return null;
+  if (/MDN-Man-Do-Nothing-Foundry/i.test(p)) {
+    return {
+      ontologyOrSystem: 'MDNFoundryRepo',
+      entityType: 'ProductRepository',
+      externalId: 'mdn-foundry-engine',
+      displayName: 'MDN Foundry 核心引擎',
+      workspacePath: p,
+    };
+  }
+  if (/eigo/i.test(p)) {
+    return {
+      ontologyOrSystem: 'EIGOS',
+      entityType: 'ProductOntology',
+      externalId: 'eigos-core',
+      displayName: 'EIGOS 智能执行系统',
+      workspacePath: p,
+    };
+  }
+  if (/Forge/i.test(p)) {
+    return {
+      ontologyOrSystem: 'ForgeWorkspace',
+      entityType: 'AdvisoryAndOntologyWorkspace',
+      externalId: 'forge-main',
+      displayName: 'Forge 企业与个人本体工作区',
+      workspacePath: p,
+    };
+  }
+  if (/monday/i.test(p)) {
+    return {
+      ontologyOrSystem: 'MondayResearch',
+      entityType: 'ResearchProject',
+      externalId: 'monday-quant',
+      displayName: 'Monday 量化与策略研究',
+      workspacePath: p,
+    };
+  }
+  const dirName = basename(p);
+  if (dirName && dirName !== 'proerror') {
+    return {
+      ontologyOrSystem: 'LocalWorkspace',
+      entityType: 'Workspace',
+      externalId: `ws-${dirName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}`,
+      displayName: dirName,
+      workspacePath: p,
+    };
+  }
+  return null;
+}
+
+export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
+  const home = homedir();
+  const cutoffMs = Date.now() - days * 86_400_000;
+  const candidates = [];
+
+  // 1. Antigravity conversations
+  const agyBrainRoot = join(home, '.gemini', 'antigravity-cli', 'brain');
+  if (existsSync(agyBrainRoot)) {
+    for (const convId of readdirSync(agyBrainRoot)) {
+      const tPath = join(agyBrainRoot, convId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (existsSync(tPath)) {
+        try {
+          const st = statSync(tPath);
+          if (st.mtimeMs >= cutoffMs) {
+            candidates.push({ harness: 'antigravity', sessionId: convId, path: tPath, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  // 2. Codex rollout sessions
+  for (const f of walkJsonlFiles(join(home, '.codex', 'sessions'), 4)) {
+    if (f.mtimeMs >= cutoffMs) {
+      candidates.push({
+        harness: 'codex',
+        sessionId: basename(f.path, '.jsonl'),
+        path: f.path,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+  }
+
+  // 3. Claude Code sessions
+  for (const f of walkJsonlFiles(join(home, '.claude', 'projects'), 3)) {
+    if (f.mtimeMs >= cutoffMs) {
+      candidates.push({
+        harness: 'claude_code',
+        sessionId: basename(f.path, '.jsonl'),
+        path: f.path,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+  }
+
+  // 4. Hermes sessions
+  for (const f of walkJsonlFiles(join(home, '.hermes', 'sessions'), 2)) {
+    if (f.mtimeMs >= cutoffMs) {
+      candidates.push({
+        harness: 'hermes',
+        sessionId: basename(f.path, '.jsonl'),
+        path: f.path,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  // Balance across AI harnesses so subagent bursts in one tool don't crowd out Codex / Claude / Hermes
+  const perHarnessCounts = new Map();
+  const maxPerHarness = Math.max(3, Math.ceil(maxSessions / 2));
+  const balancedCandidates = [];
+  for (const c of candidates) {
+    const cur = perHarnessCounts.get(c.harness) ?? 0;
+    if (cur >= maxPerHarness) continue;
+    perHarnessCounts.set(c.harness, cur + 1);
+    balancedCandidates.push(c);
+  }
+  const sessions = [];
+
+  for (const cand of balancedCandidates) {
+    if (sessions.length >= maxSessions) break;
+    let rawChunk = '';
+    try {
+      rawChunk = readBoundedFileHeadAndTail(cand.path);
+    } catch {
+      continue;
+    }
+
+    const userTurns = [];
+    let workspacePath = null;
+    let earliestIso = null;
+    let latestIso = null;
+    let isSubagent = false;
+
+    const agyWsMatch = rawChunk.match(/Active Workspaces:\\n-\s*(\/Users\/[^\s"\\]+)/);
+    if (agyWsMatch) {
+      workspacePath = agyWsMatch[1];
+    } else {
+      const docPathMatch = rawChunk.match(/\/Users\/proerror\/Documents\/[A-Za-z0-9._-]+/);
+      if (docPathMatch) workspacePath = docPathMatch[0];
+    }
+
+    for (const line of rawChunk.split(/\r?\n/)) {
+      if (!line || line[0] !== '{') continue;
+      let obj;
+      try {
+        obj = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (obj.isSidechain === true) {
+        isSubagent = true;
+        break;
+      }
+
+      const tsCandidate = normalizeIso(
+        obj.created_at ?? obj.timestamp ?? obj.payload?.timestamp,
+      );
+      if (tsCandidate) {
+        if (!earliestIso || tsCandidate < earliestIso) earliestIso = tsCandidate;
+        if (!latestIso || tsCandidate > latestIso) latestIso = tsCandidate;
+      }
+
+      if (!workspacePath) {
+        workspacePath =
+          obj.cwd ??
+          obj.payload?.cwd ??
+          (Array.isArray(obj.payload?.runtime_workspace_roots)
+            ? obj.payload.runtime_workspace_roots[0]
+            : null) ??
+          null;
+      }
+
+      let promptText = null;
+      if (cand.harness === 'antigravity' && obj.type === 'USER_INPUT' && obj.source === 'USER_EXPLICIT') {
+        promptText = String(obj.content ?? '');
+      } else if (cand.harness === 'claude_code' && obj.type === 'user') {
+        const mc = obj.message?.content;
+        if (typeof mc === 'string') promptText = mc;
+        else if (Array.isArray(mc)) {
+          promptText = mc
+            .filter(x => x?.type === 'text')
+            .map(x => x.text)
+            .join(' ');
+        }
+      } else if (cand.harness === 'codex' && obj.type === 'response_item' && obj.payload?.role === 'user') {
+        const pc = obj.payload?.content;
+        if (Array.isArray(pc)) {
+          promptText = pc
+            .filter(x => x?.type === 'input_text' || x?.type === 'text')
+            .map(x => x.text ?? '')
+            .join(' ');
+        } else if (typeof pc === 'string') {
+          promptText = pc;
+        }
+      } else if (cand.harness === 'hermes' && obj.role === 'user' && typeof obj.content === 'string') {
+        promptText = obj.content;
+      }
+
+      if (promptText) {
+        const stripped = promptText
+          .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
+          .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
+          .replace(/<\/?USER_REQUEST>/g, '')
+          .trim();
+        if (!stripped) continue;
+        if (SUBAGENT_OR_NOISE_AI_PROMPT_RE.test(stripped)) {
+          isSubagent = true;
+          break;
+        }
+        const cleanTurn = desensitize(stripped, 380);
+        if (cleanTurn && !userTurns.includes(cleanTurn)) {
+          userTurns.push(cleanTurn);
+        }
+      }
+    }
+
+    if (isSubagent || userTurns.length === 0) continue;
+
+    if (!workspacePath && cand.harness === 'claude_code') {
+      const parentFolder = basename(dirname(cand.path));
+      if (parentFolder.startsWith('-Users-')) {
+        workspacePath = parentFolder.replace(/^-/, '/').replace(/-/g, '/');
+      }
+    }
+
+    const fallbackIso = formatBeijingIso(cand.mtimeMs);
+    const startAt = earliestIso ?? fallbackIso;
+    const endAt =
+      latestIso && Date.parse(latestIso) > Date.parse(startAt)
+        ? latestIso
+        : addMinutesIso(startAt, 20);
+    const projectRef = inferProjectFromWorkspace(workspacePath);
+
+    sessions.push({
+      sourceSystem: 'ai_session',
+      channel: 'ai_session',
+      harness: cand.harness,
+      sessionKey: `${cand.harness}:${cand.sessionId.slice(0, 48)}`,
+      locator: cand.path,
+      workspacePath,
+      projectRef,
+      startAt,
+      endAt,
+      userTurnCount: userTurns.length,
+      userPromptsDigest: userTurns.slice(-8).join('\n---\n').slice(0, 2600),
+    });
+  }
+
+  return { status: 'ok', sessions };
+}
+
+// ===========================================================================
+// 2. Pipeline Normalization (Produces ContactIdentity, Interaction, Evidence Rows)
+// ===========================================================================
+
+export function buildPipelineIngestionRows({ wechat, feishu, aiSessions, observedAt }) {
+  const contactIdentities = [
+    {
+      id: 'cid-feishu-self',
+      title: 'feishu:Sonic (本人)',
+      dedupeKey: 'feishu-mdn-self',
+      platform: 'feishu',
+      accountScope: 'mdn_feishu',
+      externalId: 'ou_4b8ba6507b5ea5139fd994fe470d47e0',
+      displayName: 'Sonic',
+      resolutionStatus: 'verified',
+      accessScope: 'SHARED',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    },
+  ];
+  const interactions = [];
+  const evidences = [];
+
+  // 1) WeChat Threads -> ContactIdentity + Interaction + Evidence
+  for (const th of wechat.threads ?? []) {
+    if (!th.isGroup) {
+      const cidDedupe = makeSlugKey('cid-wx', th.sessionKey);
+      contactIdentities.push({
+        id: cidDedupe,
+        title: `wechat:${th.title}`.slice(0, 200),
+        dedupeKey: cidDedupe,
+        platform: 'wechat',
+        accountScope: 'personal_wechat',
+        externalId: th.sessionKey.slice(0, 180),
+        displayName: th.title.slice(0, 180),
+        // Stays unresolved until confirmed/linked to a real Person!
+        resolutionStatus: 'unresolved',
+        accessScope: 'PRIVATE',
+        recordedAt: observedAt,
+        updatedAt: observedAt,
+      });
+    }
+
+    const dayBucket = th.endAt.slice(0, 10);
+    const interId = makeSlugKey('inter-wx', `${th.sessionKey}|${dayBucket}`);
+    const evHash = sha256Hex(th.transcript).slice(0, 24);
+    const evId = makeSlugKey('ev-wx', `${th.sessionKey}|${evHash}`);
+    const srcRef = {
+      sourceSystem: 'wechat',
+      externalId: th.sessionKey.slice(0, 180),
+      locator: `wechat://${th.sessionKey}`,
+      capturedAt: observedAt,
+    };
+
+    interactions.push({
+      id: interId,
+      title: `微信对话：${th.title}`.slice(0, 200),
+      dedupeKey: interId,
+      channel: 'wechat',
+      sessionKey: th.sessionKey.slice(0, 180),
+      occurredWindow: {
+        startAt: th.startAt,
+        endAt: th.endAt,
+        timezone: 'Asia/Shanghai',
+      },
+      sourceRef: srcRef,
+      participantSummary: th.isGroup ? `微信群：${th.title}` : `本人 ↔ ${th.title}`,
+      summary: desensitize(th.transcript, 1800) ?? th.title,
+      topicTags: [th.isGroup ? 'wechat_group' : 'wechat_dm'],
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    evidences.push({
+      id: evId,
+      title: `微信证据：${th.title} (${dayBucket})`.slice(0, 200),
+      dedupeKey: evId,
+      sourceRef: srcRef,
+      excerpt: desensitize(th.transcript, 1800) ?? th.title,
+      excerptHash: evHash,
+      observedAt: th.endAt,
+      status: 'active',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    th._interactionId = interId;
+    th._evidenceId = evId;
+    th._contactIdentityId = !th.isGroup ? makeSlugKey('cid-wx', th.sessionKey) : null;
+  }
+
+  // 2) Local AI Sessions -> Interaction + Evidence
+  for (const s of aiSessions.sessions ?? []) {
+    const interId = makeSlugKey('inter-ai', s.sessionKey);
+    const evHash = sha256Hex(s.userPromptsDigest).slice(0, 24);
+    const evId = makeSlugKey('ev-ai', `${s.sessionKey}|${evHash}`);
+    const srcRef = {
+      sourceSystem: 'ai_session',
+      externalId: s.sessionKey.slice(0, 180),
+      locator: String(s.locator ?? s.sessionKey).slice(0, 480),
+      capturedAt: observedAt,
+    };
+    const wsLabel = s.projectRef?.displayName ?? s.harness;
+
+    interactions.push({
+      id: interId,
+      title: `AI 协作 (${s.harness})：${wsLabel}`.slice(0, 200),
+      dedupeKey: interId,
+      channel: 'ai_session',
+      sessionKey: s.sessionKey.slice(0, 180),
+      occurredWindow: {
+        startAt: s.startAt,
+        endAt: s.endAt,
+        timezone: 'Asia/Shanghai',
+      },
+      sourceRef: srcRef,
+      participantSummary: `Sonic ↔ ${s.harness}`,
+      summary: desensitize(s.userPromptsDigest, 2000) ?? wsLabel,
+      topicTags: ['ai_collaboration', s.harness],
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    evidences.push({
+      id: evId,
+      title: `AI 会话依据：${wsLabel}`.slice(0, 200),
+      dedupeKey: evId,
+      sourceRef: srcRef,
+      excerpt: desensitize(s.userPromptsDigest, 2000) ?? wsLabel,
+      excerptHash: evHash,
+      observedAt: s.endAt,
+      status: 'active',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    s._interactionId = interId;
+    s._evidenceId = evId;
+  }
+
+  // 3) Feishu Calendar & Tasks -> Evidence anchors for provenance
+  for (const cal of feishu.calendarEvents ?? []) {
+    const evHash = sha256Hex(`${cal.eventId}|${cal.summary}|${cal.startAt}`).slice(0, 24);
+    const evId = makeSlugKey('ev-fcal', cal.eventId);
+    evidences.push({
+      id: evId,
+      title: `飞书日历记录：${cal.summary}`.slice(0, 200),
+      dedupeKey: evId,
+      sourceRef: {
+        sourceSystem: 'feishu_calendar',
+        externalId: cal.eventId.slice(0, 180),
+        locator: `feishu://calendar/primary/${cal.eventId}`,
+        capturedAt: observedAt,
+      },
+      excerpt: desensitize(`${cal.summary} (${cal.startAt} ~ ${cal.endAt}) ${cal.description}`, 1200) ?? cal.summary,
+      excerptHash: evHash,
+      observedAt,
+      status: 'active',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+    cal._evidenceId = evId;
+  }
+
+  for (const t of feishu.openTasks ?? []) {
+    const evHash = sha256Hex(`${t.taskId}|${t.summary}|${t.dueAt ?? ''}`).slice(0, 24);
+    const evId = makeSlugKey('ev-ftask', t.taskId);
+    evidences.push({
+      id: evId,
+      title: `飞书任务记录：${t.summary}`.slice(0, 200),
+      dedupeKey: evId,
+      sourceRef: {
+        sourceSystem: 'feishu_task',
+        externalId: t.taskId.slice(0, 180),
+        locator: `feishu://task/${t.taskId}`,
+        capturedAt: observedAt,
+      },
+      excerpt: desensitize(`${t.summary}${t.dueAt ? ' 截止:' + t.dueAt : ''}`, 800) ?? t.summary,
+      excerptHash: evHash,
+      observedAt,
+      status: 'active',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+    t._evidenceId = evId;
+  }
+
+  return { contactIdentities, interactions, evidences };
+}
+
+// ===========================================================================
+// 3. Semantic Extraction (Active Context Recall + Palantir Guardrails)
+// ===========================================================================
+
+const PALANTIR_EXTRACTION_PROMPT = [
+  '你是 Sonic 的个人本体（PersonalOntology v1.0.0）语义提取引擎，严格遵循 Palantir 官方建模原则：',
+  '1. 【People & Relationships】：',
+  '   - 只为与 Sonic 有实质互动或明确关系证据的真实自然人提取 Person，关联其 _contactIdentityId 和 _evidenceId；禁止抓取群聊路人，禁止仅凭同名合并不同人物。',
+  '   - 同一人物若有多种关系（如既是朋友又是合作方/拳友），输出多条不同 contextScope 的 relationships。',
+  '   - Preferences 只记录对具体对象/类别/体验的喜好或反感；区分 basisKind="stated"（Sonic 亲口明确表达）与 "inferred"（行为推断）；绝不把隐私权限政策塞进 Preference。',
+  '2. 【Matters & Decisions】：',
+  '   - Matter 是 Sonic 持续推进或关注的一项具体个人事务（有明确 purpose 和 personalRole），绝不是笼统复制项目名或剧名清单；若对应本地工程/外部项目，保留 projectRef。',
+  '   - Decision 仅提取 Sonic 本人已明确拍板采纳的决定（必须附上对应的 _evidenceId）；AI 的单方建议或未定论探讨严禁记为 Decision！',
+  '3. 【Commitments & Activities】：',
+  '   - Commitment 仅提取成立的明确承诺（区分 direction="by_self" 我答应对方 与 "to_self" 对方答应我），写明 deliverable 与 fulfillmentCriteria；单方期望不算承诺。',
+  '   - Event 是占用具体时间窗口的活动安排；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
+  '   - Task 是具体可执行行动项；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
   '',
   '【输出严格 JSON Schema】',
   '{',
-  '  "selfProfile": {',
-  '    "tags": ["泰拳", "露营", "滑雪", "养狗"],',
-  '    "profile": {',
-  '      "sharedTopics": "Sonic 平时常和朋友聊/约的核心社交主题或null",',
-  '      "currentLifeContext": "Sonic 近期生活重心与状态或null",',
-  '      "communicationNotes": "个人社交底线与习惯（如饮酒上限等）或null"',
-  '    }',
-  '  },',
-  '  "circles": [{',
-  '    "key": "简短英文slug",',
-  '    "name": "真实群聊或俱乐部名",',
-  '    "category": "muay_thai_fitness|dog_walking|camping_outdoor|skiing_surf_dive|social_dining|investing_hobby|home_community|other",',
-  '    "chatRef": "原微信群chatId或null",',
-  '    "description": "群聊定位与常组织活动摘要",',
-  '    "activeStatus": "active|occasional|archived"',
+  '  "people": [{',
+  '    "key": "英文slug",',
+  '    "name": "人物称呼",',
+  '    "summary": "简要客观背景≤100字",',
+  '    "contactIdentityId": "输入中的_contactIdentityId或null",',
+  '    "relationships": [{',
+  '      "relationshipType": "partner|family|close_friend|friend|business_partner|client_contact|collaborator|hobby_partner|coach|service_provider|acquaintance",',
+  '      "contextScope": "personal_friendship|mdn_partnership|muay_thai|family|life_service等英文语境",',
+  '      "basisKind": "stated|observed|inferred",',
+  '      "notes": "关系背景≤80字",',
+  '      "evidenceId": "输入中的_evidenceId"',
+  '    }]',
   '  }],',
-  '  "contacts": [{',
-  '    "key": "简短英文slug",',
-  '    "name": "称呼或备注名",',
-  '    "relationship": "partner|family|close_friend|friend|pet_buddy|hobby_buddy|service_provider|acquaintance",',
-  '    "tags": ["泰拳", "好友"],',
-  '    "aliases": ["别名或群内昵称"],',
-  '    "wechatHandle": "原私聊名或chatId或null",',
-  '    "interactionSummary": "近期互动摘要（中文≤120字）",',
-  '    "profile": {',
-  '      "howWeMet": "认识来源或引荐背景或null",',
-  '      "sharedTopics": "共同话题与常一起做的事或null",',
-  '      "currentLifeContext": "对方近期近况与在意的事或null",',
-  '      "communicationNotes": "相处风格或备忘或null",',
-  '      "nextCatchupCue": "下次聊天或见面可自然切入的话题或null"',
-  '    },',
-  '    "lastContactedAt": "ISO+08:00或null",',
-  '    "circleMemberships": [{ "circleKey": "circle的key", "role": "owner|organizer|coach|member", "note": "可选简短说明或null" }]',
+  '  "preferences": [{',
+  '    "polarity": "like|prefer|dislike|avoid",',
+  '    "subjectKind": "brand_or_place|food_and_drink|activity_or_sport|media_genre|communication_style|schedule_rhythm|workflow_tool|topic",',
+  '    "subjectKey": "简短标识如M_Stand或muay_thai",',
+  '    "applicableContext": "适用语境说明",',
+  '    "statement": "偏好表述",',
+  '    "basisKind": "stated|inferred",',
+  '    "evidenceId": "输入中的_evidenceId"',
   '  }],',
-  '  "connections": [{',
-  '    "fromKey": "self-sonic或某contact的key",',
-  '    "toKey": "另一contact的key",',
-  '    "relationType": "partner|family|introduced_by|close_friend|friend|hobby_buddy|pet_buddy|coach_student|service_for|same_circle|colleague_past",',
-  '    "context": "关系背景或认识来源（中文≤80字）"',
+  '  "matters": [{',
+  '    "key": "英文slug",',
+  '    "title": "个人事项标题（不含[公司]前缀）",',
+  '    "matterKind": "product_initiative|engineering_workstream|research_exploration|client_engagement|personal_practice|social_arrangement|life_admin",',
+  '    "purpose": "具体目标",',
+  '    "personalRole": "Sonic的职责角色",',
+  '    "status": "active|waiting|paused|completed",',
+  '    "currentSummary": "当前进展摘要",',
+  '    "blockingSummary": "当前等待或阻塞点或null",',
+  '    "projectRef": { "ontologyOrSystem": "系统名", "entityType": "类型", "externalId": "ID", "displayName": "名称", "workspacePath": "路径或null" },',
+  '    "interactionIds": ["关联的_interactionId"]',
   '  }],',
-  '  "schedules": [{',
-  '    "key": "简短英文slug",',
-  '    "name": "纯私人行程标题（严禁带[公司]前缀）",',
-  '    "eventKind": "personal_booking|personal_appointment|personal_travel|personal_activity|family_event",',
+  '  "decisions": [{',
+  '    "key": "英文slug",',
+  '    "matterKey": "关联matter的key",',
+  '    "title": "决定标题",',
+  '    "decisionStatement": "已拍板决定的明确内容",',
+  '    "rationale": "拍板理由",',
+  '    "decidedAt": "ISO+08:00",',
+  '    "evidenceId": "输入中的_evidenceId"',
+  '  }],',
+  '  "commitments": [{',
+  '    "key": "英文slug",',
+  '    "direction": "by_self|to_self",',
+  '    "counterpartyPersonKey": "关联people的key",',
+  '    "matterKey": "关联matter的key或null",',
+  '    "title": "承诺标题",',
+  '    "deliverable": "交付内容",',
+  '    "fulfillmentCriteria": "完成判定条件",',
+  '    "dueAt": "ISO+08:00或null",',
+  '    "evidenceId": "输入中的_evidenceId"',
+  '  }],',
+  '  "events": [{',
+  '    "key": "英文slug",',
+  '    "operation": "schedule|reschedule|cancel",',
+  '    "matchedExistingEventId": "若命中existingActiveEvents填原id否则null",',
+  '    "title": "活动标题（不含[公司]前缀）",',
+  '    "eventKind": "personal_appointment|personal_booking|personal_activity|personal_travel|family_event|work_block",',
   '    "startAt": "ISO+08:00",',
-  '    "endAt": "ISO+08:00或null",',
-  '    "location": "地点简要文本或null",',
-  '    "venue": { "placeName": "场馆或地点名", "area": "区域或商圈或null", "address": "具体地址或入口或null", "venueNotes": "集合/注意事项或null" },',
-  '    "notes": "备注/取消原因或null",',
-  '    "externalCalendarEventId": "若来自飞书日历填原eventId否则null",',
-  '    "status": "tentative|confirmed|synced|cancelled",',
-  '    "participants": [{ "contactKey": "contact的key", "role": "host|companion|coach|vendor|invited" }],',
-  '    "circleKey": "关联circle的key或null"',
+  '    "endAt": "ISO+08:00",',
+  '    "timeStatus": "tentative|confirmed",',
+  '    "locationText": "地点或null",',
+  '    "locationStatus": "tbd|confirmed|online",',
+  '    "notes": "背景或取消/改期原因或null",',
+  '    "participantPersonKeys": ["people的key"],',
+  '    "matterKey": "matter的key或null",',
+  '    "evidenceId": "输入中的_evidenceId"',
   '  }],',
   '  "tasks": [{',
-  '    "key": "简短英文slug",',
-  '    "name": "纯一次性个人待办标题",',
+  '    "key": "英文slug",',
+  '    "title": "可执行任务标题",',
+  '    "description": "说明或null",',
+  '    "priority": "high|normal|low",',
   '    "dueAt": "ISO+08:00或null",',
-  '    "notes": "备注或null",',
-  '    "externalTaskId": "若来自飞书待办填原taskId否则null",',
-  '    "contactKeys": ["关联contact的key"],',
-  '    "scheduleKey": "若绑定某私人行程填schedule的key否则null"',
+  '    "matterKey": "matter的key或null",',
+  '    "preparedEventKey": "若专门筹备某event填event的key否则null",',
+  '    "supportedCommitmentKey": "若支撑某commitment填commitment的key否则null"',
   '  }]',
   '}',
-  '只返回合法 JSON 对象，不含 Markdown 代码块。无内容的数组返回 []。',
+  '只输出合法 JSON 对象，不含 Markdown 代码块。',
 ].join('\n');
 
-async function extractBatchWithDeepSeek(payload, llmConfig) {
-  let lastErr;
+async function callLlmExtractor(payload, llmConfig) {
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const res = await fetch(`${llmConfig.baseUrl}/chat/completions`, {
@@ -437,668 +1119,755 @@ async function extractBatchWithDeepSeek(payload, llmConfig) {
           temperature: 0.1,
           response_format: { type: 'json_object' },
           messages: [
-            { role: 'system', content: PERSONAL_CRM_SYSTEM_PROMPT },
+            { role: 'system', content: PALANTIR_EXTRACTION_PROMPT },
             { role: 'user', content: JSON.stringify(payload) },
           ],
         }),
         signal: AbortSignal.timeout(120_000),
       });
       if (!res.ok) {
-        throw new Error(`DeepSeek HTTP ${res.status}: ${(await res.text()).slice(0, 240)}`);
+        throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
       }
       const data = await res.json();
-      const content = data?.choices?.[0]?.message?.content ?? '{}';
-      return parseJsonBestEffort(content) ?? {};
+      return parseJsonBestEffort(data?.choices?.[0]?.message?.content ?? '{}') ?? {};
     } catch (err) {
-      lastErr = err;
-      if (attempt === 2) throw lastErr;
+      if (attempt === 2) throw err;
     }
   }
   return {};
 }
 
-function canonicalEventFingerprint(name, startAtIso) {
-  const raw = String(name ?? '').trim().toLowerCase();
-  if (/one\s*174/i.test(raw)) return 'event:one174';
-  if (/任贤齐/.test(raw)) return 'event:renxianqi-concert';
-  if (/一月一露.*元旦|元旦.*一月一露|烧竹塔/.test(raw)) return 'event:yiyueyilu-newyear';
-  const cleaned = raw.replace(/[（(][^）)]*[）)]/g, '').replace(/[\s·\-—_，,。.!！?？]/g, '');
-  const day = startAtIso ? startAtIso.slice(0, 10) : 'nodate';
-  return `${cleaned}|${day}`;
-}
-
-function isAnonymousEmojiOnlyName(name) {
-  const s = String(name ?? '').trim();
-  if (!s) return true;
-  const core = s.replace(/[^\p{L}\p{N}]/gu, '');
-  return core.length === 0;
-}
-
-const PROFILE_FIELDS = ['howWeMet', 'sharedTopics', 'currentLifeContext', 'communicationNotes', 'nextCatchupCue'];
-const PROFILE_LIMITS = {
-  howWeMet: 580,
-  sharedTopics: 780,
-  currentLifeContext: 1150,
-  communicationNotes: 780,
-  nextCatchupCue: 780,
-};
-
-function sanitizeContactProfile(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const out = {};
-  for (const field of PROFILE_FIELDS) {
-    const val = desensitize(raw[field], PROFILE_LIMITS[field]);
-    if (val) out[field] = val;
-  }
-  return Object.keys(out).length > 0 ? out : null;
-}
-
-function mergeProfileBuffers(target, src) {
-  if (!src) return;
-  for (const field of PROFILE_FIELDS) {
-    const val = src[field];
-    if (!val) continue;
-    if (!target[field]) target[field] = [val];
-    else if (!target[field].includes(val)) target[field].push(val);
-  }
-}
-
-function finalizeProfileBuffer(buf) {
-  const out = {};
-  for (const field of PROFILE_FIELDS) {
-    if (buf[field]?.length) {
-      out[field] = buf[field].join('；').slice(0, PROFILE_LIMITS[field]);
-    }
-  }
-  return Object.keys(out).length > 0 ? out : null;
-}
-
-function sanitizeVenue(raw, fallbackLocation) {
-  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-  const placeName = desensitize(r.placeName || fallbackLocation, 190);
-  if (!placeName) return null;
-  return compact({
-    placeName,
-    area: desensitize(r.area, 110),
-    address: desensitize(r.address, 380),
-    venueNotes: desensitize(r.venueNotes, 580),
-  });
-}
-
-function mergeExtractions(batches) {
-  const selfTags = new Set();
-  const selfProfileBuf = {};
-
-  const circles = [];
-  const circleKeyMap = new Map();
-
-  const contacts = [];
-  const contactKeyMap = new Map();
-
-  const connections = [];
-  const seenConns = new Set();
-
-  const schedules = [];
-  const scheduleByFp = new Map();
-  const scheduleKeyMap = new Map();
-
-  const tasks = [];
-  const seenTasks = new Set();
-
-  for (const b of batches) {
-    if (!b || typeof b !== 'object') continue;
-
-    // 1. Self social profile
-    if (b.selfProfile && typeof b.selfProfile === 'object') {
-      for (const t of Array.isArray(b.selfProfile.tags) ? b.selfProfile.tags : []) {
-        const clean = desensitize(t, 40);
-        if (clean) selfTags.add(clean);
-      }
-      mergeProfileBuffers(selfProfileBuf, sanitizeContactProfile(b.selfProfile.profile));
-    }
-
-    // 2. Real Circles ONLY
-    for (const c of Array.isArray(b.circles) ? b.circles : []) {
-      if (!c?.name || /^\[(?:公司|company)\]/i.test(String(c.name))) continue;
-      const cleanName = desensitize(c.name, 140);
-      if (!cleanName || FAKE_CIRCLE_NAME_RE.test(cleanName)) continue;
-      const norm = (c.chatRef && String(c.chatRef).includes('@chatroom'))
-        ? String(c.chatRef).trim().toLowerCase()
-        : cleanName.toLowerCase();
-      let canonical = circleKeyMap.get(norm);
-      if (!canonical) {
-        canonical = {
-          key: c.key || makeSlugKey('cir', norm),
-          name: cleanName,
-          category: VALID_CIRCLE_CATS.has(c.category) ? c.category : 'other',
-          chatRef: c.chatRef ? String(c.chatRef).slice(0, 120) : undefined,
-          description: desensitize(c.description, 600) ?? undefined,
-          activeStatus: ['active', 'occasional', 'archived'].includes(c.activeStatus) ? c.activeStatus : 'active',
-        };
-        circles.push(canonical);
-        circleKeyMap.set(norm, canonical);
-      } else if (!canonical.chatRef && c.chatRef) {
-        canonical.chatRef = String(c.chatRef).slice(0, 120);
-      }
-      if (c.key) circleKeyMap.set(String(c.key), canonical);
-      circleKeyMap.set(cleanName.toLowerCase(), canonical);
-    }
-
-    // 3. Contacts (Personal Social CRM with ContactProfile!)
-    for (const c of Array.isArray(b.contacts) ? b.contacts : []) {
-      if (!c?.name || /^\[(?:公司|company)\]/i.test(String(c.name))) continue;
-      const cleanName = desensitize(c.name, 120);
-      if (!cleanName || isAnonymousEmojiOnlyName(cleanName)) continue;
-      if (c.relationship === 'self' || /^sonic$/i.test(cleanName)) {
-        mergeProfileBuffers(selfProfileBuf, sanitizeContactProfile(c.profile));
-        continue;
-      }
-      const norm = cleanName.toLowerCase();
-      let canonical = contactKeyMap.get(norm) ?? (c.wechatHandle ? contactKeyMap.get(`wx:${String(c.wechatHandle).toLowerCase()}`) : null);
-      if (!canonical) {
-        canonical = {
-          key: c.key || makeSlugKey('con', norm),
-          name: cleanName,
-          relationship: VALID_RELATIONSHIPS.has(c.relationship) ? c.relationship : 'friend',
-          tags: new Set((Array.isArray(c.tags) ? c.tags : []).map(t => desensitize(t, 40)).filter(Boolean)),
-          aliases: new Set((Array.isArray(c.aliases) ? c.aliases : []).map(a => desensitize(a, 60)).filter(Boolean)),
-          wechatHandle: c.wechatHandle ? desensitize(c.wechatHandle, 120) : undefined,
-          interactionSummary: desensitize(c.interactionSummary, 600) ?? undefined,
-          preferences: desensitize(c.preferences, 400) ?? undefined,
-          profileBuf: {},
-          lastContactedAt: normalizeIso(c.lastContactedAt) ?? undefined,
-          circleMemberships: [],
-        };
-        mergeProfileBuffers(canonical.profileBuf, sanitizeContactProfile(c.profile));
-        contacts.push(canonical);
-        contactKeyMap.set(norm, canonical);
-      } else {
-        for (const t of Array.isArray(c.tags) ? c.tags : []) {
-          const ct = desensitize(t, 40);
-          if (ct) canonical.tags.add(ct);
-        }
-        for (const a of Array.isArray(c.aliases) ? c.aliases : []) {
-          const ca = desensitize(a, 60);
-          if (ca) canonical.aliases.add(ca);
-        }
-        if (!canonical.wechatHandle && c.wechatHandle) canonical.wechatHandle = desensitize(c.wechatHandle, 120);
-        if (!canonical.preferences && c.preferences) canonical.preferences = desensitize(c.preferences, 400);
-        mergeProfileBuffers(canonical.profileBuf, sanitizeContactProfile(c.profile));
-        if (c.lastContactedAt && (!canonical.lastContactedAt || normalizeIso(c.lastContactedAt) > canonical.lastContactedAt)) {
-          canonical.lastContactedAt = normalizeIso(c.lastContactedAt);
-        }
-      }
-      for (const cm of Array.isArray(c.circleMemberships) ? c.circleMemberships : []) {
-        const cir = circleKeyMap.get(String(cm?.circleKey ?? '')) ?? circleKeyMap.get(String(cm?.circleKey ?? '').toLowerCase());
-        if (cir && !canonical.circleMemberships.some(x => x.circleKey === cir.key)) {
-          canonical.circleMemberships.push({
-            circleKey: cir.key,
-            role: VALID_CIRCLE_ROLES.has(cm?.role) ? cm.role : 'member',
-            note: desensitize(cm?.note, 160) ?? undefined,
-          });
-        }
-      }
-      if (c.key) contactKeyMap.set(String(c.key), canonical);
-      contactKeyMap.set(norm, canonical);
-      if (canonical.wechatHandle) contactKeyMap.set(`wx:${canonical.wechatHandle.toLowerCase()}`, canonical);
-    }
-
-    // 4. Connections (Person <-> Person)
-    for (const cn of Array.isArray(b.connections) ? b.connections : []) {
-      if (!cn?.fromKey || !cn?.toKey) continue;
-      const fromKey = String(cn.fromKey).trim() === 'self-sonic'
-        ? 'self-sonic'
-        : (contactKeyMap.get(String(cn.fromKey))?.key ?? contactKeyMap.get(String(cn.fromKey).toLowerCase())?.key);
-      const toKey = String(cn.toKey).trim() === 'self-sonic'
-        ? 'self-sonic'
-        : (contactKeyMap.get(String(cn.toKey))?.key ?? contactKeyMap.get(String(cn.toKey).toLowerCase())?.key);
-      if (!fromKey || !toKey || fromKey === toKey) continue;
-      const relType = VALID_CONNECTION_TYPES.has(cn.relationType) ? cn.relationType : 'friend';
-      const dedup = `${fromKey}|${toKey}`;
-      if (seenConns.has(dedup)) continue;
-      seenConns.add(dedup);
-      connections.push({
-        fromKey,
-        toKey,
-        relationType: relType,
-        context: desensitize(cn.context, 240) ?? undefined,
+function buildDeterministicFallbackExtraction({ aiSessions }) {
+  const mattersByKey = new Map();
+  for (const s of aiSessions.sessions ?? []) {
+    if (!s.projectRef) continue;
+    const key = `ai-ws-${s.projectRef.externalId}`;
+    const existing = mattersByKey.get(key);
+    if (!existing) {
+      mattersByKey.set(key, {
+        key,
+        title: `推进 ${s.projectRef.displayName}`,
+        matterKind:
+          s.projectRef.entityType === 'ResearchProject'
+            ? 'research_exploration'
+            : 'engineering_workstream',
+        purpose: `围绕 ${s.projectRef.displayName} 持续开展架构设计与工程验证`,
+        personalRole: '主责架构与决策人',
+        status: 'active',
+        currentSummary: desensitize(s.userPromptsDigest, 360),
+        projectRef: s.projectRef,
+        interactionIds: [s._interactionId],
       });
-    }
-
-    // 5. Unified Deduplicated Schedules (with clean EventVenue + Many-to-Many Participants!)
-    for (const sc of Array.isArray(b.schedules) ? b.schedules : []) {
-      if (!sc?.name || /^\[(?:公司|company)\]/i.test(String(sc.name))) continue;
-      const startAt = normalizeIso(sc.startAt);
-      if (!startAt) continue;
-      const fp = canonicalEventFingerprint(sc.name, startAt);
-      const resolvedParts = [];
-      for (const p of Array.isArray(sc.participants) ? sc.participants : []) {
-        const c = contactKeyMap.get(String(p?.contactKey ?? '')) ?? contactKeyMap.get(String(p?.contactKey ?? '').toLowerCase());
-        if (c) {
-          resolvedParts.push({
-            contactKey: c.key,
-            role: VALID_PARTICIPANT_ROLES.has(p?.role) ? p.role : 'companion',
-          });
-        }
-      }
-      const resolvedCircle = sc.circleKey
-        ? (circleKeyMap.get(String(sc.circleKey)) ?? circleKeyMap.get(String(sc.circleKey).toLowerCase()))
-        : null;
-      const resolvedVenue = sanitizeVenue(sc.venue, sc.location);
-
-      let canonical = scheduleByFp.get(fp);
-      if (!canonical) {
-        canonical = {
-          key: sc.key || makeSlugKey('ev', fp),
-          fp,
-          name: desensitize(sc.name, 140),
-          eventKind: VALID_SCHED_KINDS.has(sc.eventKind) ? sc.eventKind : 'personal_activity',
-          startAt,
-          endAt: normalizeIso(sc.endAt) ?? undefined,
-          location: desensitize(sc.location || resolvedVenue?.placeName, 160) ?? undefined,
-          venue: resolvedVenue ?? undefined,
-          notes: desensitize(sc.notes, 600) ?? undefined,
-          externalCalendarEventId: sc.externalCalendarEventId ? String(sc.externalCalendarEventId).slice(0, 180) : undefined,
-          status: ['tentative', 'confirmed', 'synced', 'cancelled'].includes(sc.status) ? sc.status : 'confirmed',
-          participants: resolvedParts,
-          circleKey: resolvedCircle?.key ?? undefined,
-        };
-        schedules.push(canonical);
-        scheduleByFp.set(fp, canonical);
-      } else {
-        if (sc.status === 'cancelled') {
-          canonical.status = 'cancelled';
-          if (sc.notes && (!canonical.notes || !canonical.notes.includes(sc.notes))) {
-            canonical.notes = desensitize(`${canonical.notes ? canonical.notes + ' | ' : ''}${sc.notes}`, 600);
-          }
-        }
-        if (!canonical.externalCalendarEventId && sc.externalCalendarEventId) {
-          canonical.externalCalendarEventId = String(sc.externalCalendarEventId).slice(0, 180);
-        }
-        if (!canonical.location && (sc.location || resolvedVenue?.placeName)) {
-          canonical.location = desensitize(sc.location || resolvedVenue?.placeName, 160);
-        }
-        if (resolvedVenue) {
-          canonical.venue = compact({ ...(canonical.venue ?? {}), ...resolvedVenue });
-        }
-        if (!canonical.circleKey && resolvedCircle) canonical.circleKey = resolvedCircle.key;
-        for (const rp of resolvedParts) {
-          if (!canonical.participants.some(x => x.contactKey === rp.contactKey)) {
-            canonical.participants.push(rp);
-          }
-        }
-      }
-      if (sc.key) scheduleKeyMap.set(String(sc.key), canonical);
-    }
-
-    // 6. Actionable One-Off Tasks ONLY
-    for (const tk of Array.isArray(b.tasks) ? b.tasks : []) {
-      if (!tk?.name || /^\[(?:公司|company)\]/i.test(String(tk.name))) continue;
-      const cleanName = desensitize(tk.name, 180);
-      if (!cleanName || DAILY_HABIT_TASK_RE.test(cleanName)) continue;
-      const linkedSched = tk.scheduleKey ? scheduleKeyMap.get(String(tk.scheduleKey)) : null;
-      if (linkedSched?.status === 'cancelled') continue;
-      if (/one\s*174.*票|买.*one\s*174/i.test(cleanName) && scheduleByFp.get('event:one174')?.status === 'cancelled') {
-        continue;
-      }
-      const norm = cleanName.toLowerCase();
-      if (seenTasks.has(norm)) continue;
-      seenTasks.add(norm);
-      const contactKeys = (Array.isArray(tk.contactKeys) ? tk.contactKeys : [])
-        .map(k => (contactKeyMap.get(String(k)) ?? contactKeyMap.get(String(k).toLowerCase()))?.key)
-        .filter(Boolean);
-      tasks.push({
-        key: tk.key || makeSlugKey('tk', norm),
-        name: cleanName,
-        dueAt: normalizeIso(tk.dueAt) ?? undefined,
-        notes: desensitize(tk.notes, 500) ?? undefined,
-        externalTaskId: tk.externalTaskId ? String(tk.externalTaskId).slice(0, 180) : undefined,
-        contactKeys: [...new Set(contactKeys)],
-        scheduleKey: linkedSched?.key ?? undefined,
-      });
+    } else {
+      existing.interactionIds.push(s._interactionId);
     }
   }
-
-  const finalizedContacts = contacts.map(({ profileBuf, ...c }) => ({
-    ...c,
-    tags: [...c.tags].slice(0, 15),
-    aliases: [...c.aliases].slice(0, 10),
-    profile: finalizeProfileBuffer(profileBuf) ?? undefined,
-  }));
-
   return {
-    selfProfile: {
-      tags: [...selfTags].slice(0, 20),
-      profile: finalizeProfileBuffer(selfProfileBuf) ?? undefined,
-    },
-    circles,
-    contacts: finalizedContacts,
-    connections,
-    schedules,
-    tasks,
+    people: [],
+    preferences: [],
+    matters: [...mattersByKey.values()],
+    decisions: [],
+    commitments: [],
+    events: [],
+    tasks: [],
   };
 }
 
-// ---------------------------------------------------------------------------
-// 3. Main Sync Pipeline -> PersonalLife 0.5.0 (Pure Personal Social CRM!)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// 4. Main Orchestrator: Pipeline Ingestion + Controlled Action State Updates
+// ===========================================================================
 
-function parseArgs(argv) {
-  const home = homedir();
+function parseCliArgs(argv) {
   const opts = {
-    mode: 'dry-run',
-    days: 30,
-    maxChats: 45,
-    msgsPerChat: 20,
-    personalHomeDir: resolve(process.env.MDN_PERSONAL_HOME ?? join(home, '.mdn-personal')),
+    apply: false,
+    days: 7,
+    aiLimit: 8,
+    wechatLimit: 24,
+    classifier: 'llm',
+    personalHomeDir: resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal')),
+    companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company')),
     personalGatewayUrl: process.env.PERSONAL_GATEWAY_URL ?? DEFAULT_PERSONAL_GATEWAY_URL,
-    personalToken: null,
-    companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(home, '.mdn-company')),
     companyGatewayUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_COMPANY_GATEWAY_URL,
-    companyToken: null,
-    skipWechat: false,
-    skipFeishu: false,
-    injectedFile: null,
-    nowIso: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--dry-run') opts.mode = 'dry-run';
-    else if (a === '--apply') opts.mode = 'apply';
-    else if (a === '--days') opts.days = Math.max(1, Math.min(90, Number(argv[++i] ?? 30)));
-    else if (a === '--max-chats') opts.maxChats = Math.max(1, Math.min(100, Number(argv[++i] ?? 45)));
-    else if (a === '--personal-home') opts.personalHomeDir = resolve(argv[++i] ?? '');
-    else if (a === '--personal-gateway-url') opts.personalGatewayUrl = String(argv[++i] ?? DEFAULT_PERSONAL_GATEWAY_URL).trim();
-    else if (a === '--personal-token') opts.personalToken = String(argv[++i] ?? '').trim();
-    else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
-    else if (a === '--company-gateway-url') opts.companyGatewayUrl = String(argv[++i] ?? DEFAULT_COMPANY_GATEWAY_URL).trim();
-    else if (a === '--company-token') opts.companyToken = String(argv[++i] ?? '').trim();
-    else if (a === '--skip-wechat') opts.skipWechat = true;
-    else if (a === '--skip-feishu') opts.skipFeishu = true;
-    else if (a === '--injected-file') opts.injectedFile = resolve(argv[++i] ?? '');
-    else if (a === '--now') opts.nowIso = String(argv[++i] ?? '').trim();
-    else throw new Error(`未知参数: ${a}`);
+    if (a === '--apply') opts.apply = true;
+    else if (a === '--dry-run') opts.apply = false;
+    else if (a === '--days') opts.days = Math.max(1, Number(argv[++i] ?? 7));
+    else if (a === '--ai-limit') opts.aiLimit = Math.max(1, Number(argv[++i] ?? 8));
+    else if (a === '--wechat-limit') opts.wechatLimit = Math.max(1, Number(argv[++i] ?? 24));
+    else if (a === '--classifier') opts.classifier = String(argv[++i] ?? 'llm');
   }
   return opts;
 }
 
-export async function runPersonalLifeSync(opts) {
-  const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
-  const nowIso = formatBeijingIso(nowDate);
-  const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
-  if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
-  const personalClient = createGatewayClient(opts.personalGatewayUrl, personalToken);
+async function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const nowDate = new Date();
+  const observedAt = formatBeijingIso(nowDate);
 
-  const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
-  const companyExclusion = await loadCompanyExclusionNames(opts.companyGatewayUrl, companyToken);
-
-  let wechatThreads = [];
-  let feishuData = { calendarEvents: [], openTasks: [] };
-  if (opts.injectedFile) {
-    const inj = JSON.parse(await readFile(opts.injectedFile, 'utf8'));
-    wechatThreads = inj.wechatThreads ?? [];
-    feishuData = { calendarEvents: inj.calendarEvents ?? [], openTasks: inj.openTasks ?? [] };
-  } else {
-    const [wxRes, fsRes] = await Promise.all([
-      opts.skipWechat ? Promise.resolve({ status: 'skipped', threads: [] }) : collectPersonalWeChatThreads(opts.days, opts.maxChats, opts.msgsPerChat),
-      opts.skipFeishu ? Promise.resolve({ calendarEvents: [], openTasks: [] }) : collectFeishuCalendarAndTasks(nowDate),
-    ]);
-    wechatThreads = wxRes.threads ?? [];
-    feishuData = fsRes;
+  const personalToken = resolveToken(opts.personalHomeDir, null, 'PERSONAL_OPERATOR_TOKEN');
+  const companyToken = resolveToken(opts.companyHomeDir, null, 'MDN_OPERATOR_TOKEN');
+  if (!personalToken) {
+    throw new Error(`缺少个人本体访问令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
   }
 
-  // LLM Extraction in chunks of 6 threads (2x concurrency + 120s timeout & auto-retry)
+  const client = createPersonalOntologyClient(opts.personalGatewayUrl, personalToken, 'PersonalLife');
+
+  // 1. Collect from all 3 channels + read-only company boundary context
+  const [companyCtx, wechat, feishu, aiSessions] = await Promise.all([
+    loadCompanyContextSummary(opts.companyGatewayUrl, companyToken),
+    collectWeChatChannel(opts.days, opts.wechatLimit, 18),
+    collectFeishuCalendarAndTasksChannel(nowDate),
+    Promise.resolve(collectLocalAiSessionsChannel(opts.days, opts.aiLimit)),
+  ]);
+
+  const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, aiSessions, observedAt });
+
+  // 2. Recall active ontology context BEFORE semantic extraction (prevents duplicate Events/Matters!)
+  const [activeRecall, existingMattersRes, existingPeopleRes] = await Promise.all([
+    client.evaluateFunction('MatchActiveEventsAndCommitments', {}),
+    client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false }),
+    client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: true }),
+  ]);
+
+  // 3. Semantic extraction (chunked LLM with deterministic fallback)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
-  const batchOutputs = [];
-  if (llmConfig.apiKey && (wechatThreads.length > 0 || feishuData.calendarEvents.length > 0 || feishuData.openTasks.length > 0)) {
-    const chunkSize = 6;
-    const threadChunks = [];
-    for (let i = 0; i < wechatThreads.length; i += chunkSize) {
-      threadChunks.push(wechatThreads.slice(i, i + chunkSize));
-    }
-    if (threadChunks.length === 0) threadChunks.push([]);
+  const extractedBatches = [];
+  if (opts.classifier === 'llm' && llmConfig.apiKey) {
+    const sourceUnits = [
+      ...(wechat.threads ?? []).map(t => ({
+        kind: 'wechat_thread',
+        title: t.title,
+        isGroup: t.isGroup,
+        startAt: t.startAt,
+        endAt: t.endAt,
+        _interactionId: t._interactionId,
+        _evidenceId: t._evidenceId,
+        _contactIdentityId: t._contactIdentityId,
+        transcript: t.transcript,
+      })),
+      ...(aiSessions.sessions ?? []).map(s => ({
+        kind: 'ai_session',
+        harness: s.harness,
+        workspacePath: s.workspacePath,
+        projectRef: s.projectRef,
+        startAt: s.startAt,
+        endAt: s.endAt,
+        _interactionId: s._interactionId,
+        _evidenceId: s._evidenceId,
+        userPromptsDigest: s.userPromptsDigest,
+      })),
+    ];
 
-    const concurrency = 2;
-    for (let i = 0; i < threadChunks.length; i += concurrency) {
-      const slice = threadChunks.slice(i, i + concurrency);
+    const chunks = [];
+    for (let i = 0; i < sourceUnits.length; i += 6) {
+      chunks.push(sourceUnits.slice(i, i + 6));
+    }
+
+    const recallContext = {
+      nowBeijingIso: observedAt,
+      companyExclusionOrgNames: companyCtx.orgNames.slice(0, 40),
+      existingPeople: (existingPeopleRes.people ?? []).map(p => ({ id: p.id, name: p.name })),
+      existingMatters: (existingMattersRes.matters ?? []).map(m => ({
+        id: m.id,
+        dedupeKey: m.dedupeKey,
+        title: m.title,
+        externalProjectRef: m.externalProjectRef ?? null,
+      })),
+      existingActiveEvents: (activeRecall.activeEvents ?? []).map(e => ({
+        id: e.id,
+        title: e.title,
+        window: e.window,
+        status: e.status,
+      })),
+    };
+
+    for (let i = 0; i < chunks.length; i += 2) {
+      const pair = chunks.slice(i, i + 2);
       const results = await Promise.all(
-        slice.map((threads, offset) => {
-          const idx = i + offset;
-          const batchPayload = {
-            currentTimeBeijing: nowIso,
-            companyExclusionNames: companyExclusion,
-            wechatThreads: threads,
-            ...(idx === 0 ? { feishuCalendarEvents: feishuData.calendarEvents, feishuOpenTasks: feishuData.openTasks } : {}),
-          };
-          return extractBatchWithDeepSeek(batchPayload, llmConfig);
-        }),
+        pair.map(chunk =>
+          callLlmExtractor({ context: recallContext, observations: chunk }, llmConfig).catch(() => null),
+        ),
       );
-      batchOutputs.push(...results);
+      for (const r of results) {
+        if (r) extractedBatches.push(r);
+      }
     }
   }
-  const graph = mergeExtractions(batchOutputs);
+  if (extractedBatches.length === 0) {
+    extractedBatches.push(buildDeterministicFallbackExtraction({ aiSessions }));
+  }
 
-  const summary = {
-    status: 'ok',
-    mode: opts.mode,
-    ontology: 'PersonalLife',
-    version: '0.5.0',
-    gatewayUrl: opts.personalGatewayUrl,
-    collected: {
-      wechatThreads: wechatThreads.length,
-      feishuCalendarEvents: feishuData.calendarEvents.length,
-      feishuOpenTasks: feishuData.openTasks.length,
-      llmBatches: batchOutputs.length,
-    },
-    extractedCounts: {
-      circles: graph.circles.length,
-      contacts: graph.contacts.length,
-      connections: graph.connections.length,
-      schedules: graph.schedules.length,
-      tasks: graph.tasks.length,
-    },
-    written: {
-      selfProfile: 0,
-      circles: 0,
-      contacts: 0,
-      connections: 0,
-      schedules: 0,
-      tasks: 0,
-    },
-    errors: [],
+  if (!opts.apply) {
+    console.log(
+      JSON.stringify(
+        {
+          mode: 'dry-run',
+          observedAt,
+          channels: {
+            wechatThreads: wechat.threads.length,
+            feishuCalendarEvents: feishu.calendarEvents.length,
+            feishuOpenTasks: feishu.openTasks.length,
+            localAiSessions: aiSessions.sessions.length,
+          },
+          pipelineCandidateCounts: {
+            contactIdentities: pipelineRows.contactIdentities.length,
+            interactions: pipelineRows.interactions.length,
+            evidences: pipelineRows.evidences.length,
+          },
+          extractedBatches: extractedBatches.length,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  // =========================================================================
+  // Phase A: Foundry Native Pipeline Ingestion (Indexing -> Objects.ingestBatch)
+  // =========================================================================
+  const [cidIngest, interIngest, evIngest] = await Promise.all([
+    client.ingestStreamBatch(
+      'ContactIdentityStreamSource',
+      'personal-identities',
+      pipelineRows.contactIdentities,
+      observedAt,
+    ),
+    client.ingestStreamBatch(
+      'InteractionStreamSource',
+      'personal-interactions',
+      pipelineRows.interactions,
+      observedAt,
+    ),
+    client.ingestStreamBatch(
+      'EvidenceStreamSource',
+      'personal-evidence',
+      pipelineRows.evidences,
+      observedAt,
+    ),
+  ]);
+
+  const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
+  const validInteractionIds = new Set(pipelineRows.interactions.map(x => x.id));
+  const validCidIds = new Set(pipelineRows.contactIdentities.map(c => c.id));
+
+  // =========================================================================
+  // Phase B: Controlled Operational Actions (Self, People, Matters, Decisions, Commitments, Events, Tasks)
+  // =========================================================================
+  const stats = {
+    peopleResolved: 0,
+    relationshipsEstablished: 0,
+    preferencesRecorded: 0,
+    mattersUpserted: 0,
+    decisionsRecorded: 0,
+    commitmentsMade: 0,
+    eventsScheduledOrUpdated: 0,
+    tasksCreatedOrSynced: 0,
   };
 
-  if (opts.mode === 'dry-run') {
-    summary.preview = {
-      selfProfile: graph.selfProfile,
-      circles: graph.circles.map(x => `${x.name} (${x.category})`),
-      contacts: graph.contacts.map(x => `${x.name} [${x.relationship}] profile=${Boolean(x.profile)}`),
-      connections: graph.connections.map(x => `${x.fromKey} --(${x.relationType}: ${x.context ?? ''})--> ${x.toKey}`),
-      schedules: graph.schedules.map(x => `${x.name} [${x.status}] (${x.startAt}) participants=${x.participants.length}`),
-      tasks: graph.tasks.map(x => x.name),
-    };
-    return summary;
-  }
-
-  const circleRefByKey = new Map();
-  const contactRefByKey = new Map();
-  const scheduleRefByKey = new Map();
-
-  async function safeApply(bucket, action, reqKey, input, mapTarget, logicalKey) {
-    try {
-      const cleaned = compact(input);
-      const payloadHash = sha256Hex(JSON.stringify(cleaned)).slice(0, 10);
-      const refObj = await personalClient.applyAction(action, `plife5-${reqKey}-${payloadHash}`.slice(0, 120), cleaned);
-      summary.written[bucket] += 1;
-      if (mapTarget && logicalKey) mapTarget.set(String(logicalKey), refObj);
-      return refObj;
-    } catch (err) {
-      summary.errors.push({ bucket, action, name: input.name ?? reqKey, error: err instanceof Error ? err.message : String(err) });
-      return null;
-    }
-  }
-
-  // 3.0 Sonic's Self Profile (isSelf = true) — pure social self node (zero Quark/media leakage!)
-  const selfRef = await safeApply('selfProfile', 'UpsertPersonalContact', 'self-sonic', {
-    dedupeKey: 'self-sonic',
-    name: 'Sonic（本人）',
+  // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
+  const selfRef = await client.applyAction('ResolvePersonIdentity', `self-${observedAt.slice(0, 13)}`, {
+    dedupeKey: 'self-owner',
+    name: 'Sonic',
     isSelf: true,
-    relationship: 'self',
-    tags: graph.selfProfile.tags,
-    profile: graph.selfProfile.profile,
-    notes: '个人社交 CRM 主节点（本人）；独立于夸克追剧/订阅等其他业务域',
-    sourceChannel: 'manual',
-  }, contactRefByKey, 'self-sonic');
+    summary: 'PersonalOntology 所有者本人',
+    accessScope: 'PRIVATE',
+    identityRefs: [{ type: 'ContactIdentity', id: 'cid-feishu-self' }],
+    matchBasis: 'self_declared',
+  });
+  stats.peopleResolved += 1;
 
-  // 3.1 Real Circles ONLY
-  for (const c of graph.circles) {
-    const dk = makeSlugKey('cir', c.chatRef || c.name);
-    await safeApply('circles', 'UpsertPersonalCircle', dk, {
-      dedupeKey: dk,
-      name: c.name,
-      category: c.category,
-      channel: 'wechat',
-      chatRef: c.chatRef,
-      description: c.description,
-      activeStatus: c.activeStatus,
-    }, circleRefByKey, c.key);
+  // Bind AI Session Interactions to Self & workspace Matters
+  const personKeyToRef = new Map([['self', selfRef]]);
+  const matterKeyToRef = new Map();
+  const commitmentKeyToRef = new Map();
+  const eventKeyToRef = new Map();
+
+  // Ensure workspace-derived Matters from real AI Sessions always exist cleanly
+  for (const s of aiSessions.sessions ?? []) {
+    if (!s.projectRef) continue;
+    const mKey = `ws-${s.projectRef.externalId}`;
+    if (!matterKeyToRef.has(mKey)) {
+      const mRef = await client.applyAction(
+        'UpsertMatter',
+        `ws-matter-${mKey}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: mKey,
+          title: `推进 ${s.projectRef.displayName}`,
+          matterKind:
+            s.projectRef.entityType === 'ResearchProject'
+              ? 'research_exploration'
+              : 'engineering_workstream',
+          purpose: `在本地工作区 (${s.projectRef.displayName}) 持续推进架构设计、研发与验证`,
+          personalRole: '主责架构与决策人',
+          status: 'active',
+          externalProjectRef: compact(s.projectRef),
+          currentSummary: desensitize(s.userPromptsDigest, 420),
+          accessScope: 'WORK',
+          participants: [{ person: selfRef, role: 'owner', active: true }],
+        }),
+      );
+      matterKeyToRef.set(mKey, mRef);
+      stats.mattersUpserted += 1;
+    }
+    await client.applyAction(
+      'BindInteractionContext',
+      `bind-ai-${s._interactionId}-${observedAt.slice(0, 13)}`,
+      {
+        interaction: { type: 'Interaction', id: s._interactionId },
+        participantRefs: [selfRef],
+        matterRefs: [matterKeyToRef.get(mKey)],
+        evidenceRefs: [{ type: 'Evidence', id: s._evidenceId }],
+      },
+    );
   }
 
-  // 3.2 Personal Social CRM Contacts + Structured ContactProfile + Circle Memberships
-  for (const c of graph.contacts) {
-    const dk = makeSlugKey('con', c.wechatHandle || c.name);
-    const circleMemberships = c.circleMemberships
-      .map(m => {
-        const cirRef = circleRefByKey.get(m.circleKey);
-        return cirRef ? compact({ circle: cirRef, role: m.role, note: m.note }) : null;
-      })
-      .filter(Boolean);
-    await safeApply('contacts', 'UpsertPersonalContact', dk, {
-      dedupeKey: dk,
-      name: c.name,
-      isSelf: false,
-      relationship: c.relationship,
-      tags: c.tags,
-      aliases: c.aliases,
-      wechatHandle: c.wechatHandle,
-      interactionSummary: c.interactionSummary,
-      preferences: c.preferences,
-      profile: c.profile,
-      lastContactedAt: c.lastContactedAt,
-      sourceChannel: 'wechat',
-      circleMemberships: circleMemberships.length > 0 ? circleMemberships : undefined,
-    }, contactRefByKey, c.key);
+  // Bind WeChat Interactions to their Evidence & apply LLM semantic extractions
+  for (const th of wechat.threads ?? []) {
+    await client.applyAction(
+      'BindInteractionContext',
+      `bind-wx-${th._interactionId}-${observedAt.slice(0, 13)}`,
+      {
+        interaction: { type: 'Interaction', id: th._interactionId },
+        participantRefs: [selfRef],
+        evidenceRefs: [{ type: 'Evidence', id: th._evidenceId }],
+      },
+    );
   }
 
-  // 3.3 Person <-> Person Connections (Link Properties!)
-  const writtenConnPairs = new Set();
-  for (const cn of graph.connections) {
-    const fromRef = contactRefByKey.get(cn.fromKey);
-    const toRef = contactRefByKey.get(cn.toKey);
-    if (!fromRef || !toRef || fromRef.id === toRef.id) continue;
-    const pairKey = `${fromRef.id}->${toRef.id}`;
-    if (writtenConnPairs.has(pairKey)) continue;
-    writtenConnPairs.add(pairKey);
-    await safeApply('connections', 'LinkPersonalContacts', makeSlugKey('rel', pairKey), {
-      fromContact: fromRef,
-      toContact: toRef,
-      relationType: cn.relationType,
-      context: cn.context,
-    });
-  }
+  // Apply extracted domain entities across batches
+  for (const batch of extractedBatches) {
+    // 1. People & Multi-context Relationships
+    for (const p of batch.people ?? []) {
+      const cleanName = desensitize(p.name, 80);
+      if (!cleanName || cleanName === 'Sonic' || cleanName === '我') continue;
+      if (companyCtx.orgNames.some(org => org && cleanName.includes(org))) continue;
+      const pKey = makeSlugKey('p', p.contactIdentityId || `${p.key}-${cleanName}`);
+      const idRefs =
+        p.contactIdentityId && validCidIds.has(p.contactIdentityId)
+          ? [{ type: 'ContactIdentity', id: p.contactIdentityId }]
+          : [];
+      const pRef = await client.applyAction(
+        'ResolvePersonIdentity',
+        `res-p-${pKey}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: pKey,
+          name: cleanName,
+          isSelf: false,
+          summary: desensitize(p.summary, 240),
+          accessScope: 'PRIVATE',
+          identityRefs: idRefs,
+          matchBasis: idRefs.length > 0 ? 'exact_handle' : 'interaction_context',
+        }),
+      );
+      if (p.key) personKeyToRef.set(String(p.key), pRef);
+      personKeyToRef.set(cleanName, pRef);
+      stats.peopleResolved += 1;
 
-  if (selfRef) {
-    const relToConnType = {
-      partner: 'partner',
-      family: 'family',
-      close_friend: 'close_friend',
-      friend: 'friend',
-      pet_buddy: 'pet_buddy',
-      hobby_buddy: 'hobby_buddy',
-      service_provider: 'service_for',
-    };
-    for (const c of graph.contacts) {
-      const targetRef = contactRefByKey.get(c.key);
-      const mappedType = relToConnType[c.relationship];
-      if (!targetRef || !mappedType) continue;
-      const fwd = `${selfRef.id}->${targetRef.id}`;
-      const rev = `${targetRef.id}->${selfRef.id}`;
-      if (writtenConnPairs.has(fwd) || writtenConnPairs.has(rev)) continue;
-      writtenConnPairs.add(fwd);
-      await safeApply('connections', 'LinkPersonalContacts', makeSlugKey('rel', fwd), {
-        fromContact: selfRef,
-        toContact: targetRef,
-        relationType: mappedType,
-        context: desensitize(c.interactionSummary || `个人联系人（${c.relationship}）`, 140),
-      });
+      for (const rel of p.relationships ?? []) {
+        if (!VALID_RELATIONSHIP_TYPES.has(rel.relationshipType)) continue;
+        const evRefs =
+          rel.evidenceId && validEvidenceIds.has(rel.evidenceId)
+            ? [{ type: 'Evidence', id: rel.evidenceId }]
+            : [];
+        const ctxScope = String(rel.contextScope || 'personal_social')
+          .replace(/[^A-Za-z0-9._-]+/g, '_')
+          .slice(0, 60);
+        await client.applyAction(
+          'EstablishRelationship',
+          `rel-${pRef.id}-${rel.relationshipType}-${ctxScope}-${observedAt.slice(0, 13)}`,
+          compact({
+            subject: selfRef,
+            counterparty: pRef,
+            relationshipType: rel.relationshipType,
+            contextScope: ctxScope,
+            status: rel.basisKind === 'inferred' ? 'candidate' : 'active',
+            basisKind: ['stated', 'inferred', 'observed'].includes(rel.basisKind)
+              ? rel.basisKind
+              : 'observed',
+            notes: desensitize(rel.notes, 300),
+            accessScope: 'PRIVATE',
+            evidenceRefs: evRefs,
+          }),
+        );
+        stats.relationshipsEstablished += 1;
+      }
+    }
+
+    // 2. Preferences (stated -> active, inferred -> candidate)
+    for (const pref of batch.preferences ?? []) {
+      if (!VALID_PREF_POLARITIES.has(pref.polarity) || !VALID_PREF_KINDS.has(pref.subjectKind)) {
+        continue;
+      }
+      const evRefs =
+        pref.evidenceId && validEvidenceIds.has(pref.evidenceId)
+          ? [{ type: 'Evidence', id: pref.evidenceId }]
+          : [];
+      const reqKey = makeSlugKey('pref', `${pref.subjectKind}|${pref.subjectKey}|${pref.polarity}`);
+      if (pref.basisKind === 'stated') {
+        await client.applyAction(
+          'StatePreference',
+          `st-${reqKey}-${observedAt.slice(0, 13)}`,
+          compact({
+            holder: selfRef,
+            polarity: pref.polarity,
+            subjectKind: pref.subjectKind,
+            subjectKey: String(pref.subjectKey).slice(0, 100),
+            applicableContext: desensitize(pref.applicableContext, 200) ?? '日常通用',
+            statement: desensitize(pref.statement, 400) ?? String(pref.subjectKey),
+            accessScope: 'PRIVATE',
+            evidenceRefs: evRefs,
+          }),
+        );
+        stats.preferencesRecorded += 1;
+      } else if (evRefs.length > 0) {
+        await client.applyAction(
+          'ProposeInferredPreference',
+          `inf-${reqKey}-${observedAt.slice(0, 13)}`,
+          {
+            holder: selfRef,
+            polarity: pref.polarity,
+            subjectKind: pref.subjectKind,
+            subjectKey: String(pref.subjectKey).slice(0, 100),
+            applicableContext: desensitize(pref.applicableContext, 200) ?? '观察上下文',
+            statement: desensitize(pref.statement, 400) ?? String(pref.subjectKey),
+            accessScope: 'PRIVATE',
+            evidenceRefs: evRefs,
+          },
+        );
+        stats.preferencesRecorded += 1;
+      }
+    }
+
+    // 3. Matters
+    for (const m of batch.matters ?? []) {
+      const mTitle = desensitize(m.title, 160);
+      if (!mTitle || /^\[(?:公司|company)\]/i.test(mTitle)) continue;
+      const mKind = VALID_MATTER_KINDS.has(m.matterKind) ? m.matterKind : 'personal_practice';
+      const mDedupe = makeSlugKey('mat', m.key || mTitle);
+      const extProj =
+        m.projectRef &&
+        m.projectRef.ontologyOrSystem &&
+        m.projectRef.entityType &&
+        m.projectRef.externalId &&
+        m.projectRef.displayName
+          ? compact({
+              ontologyOrSystem: String(m.projectRef.ontologyOrSystem).slice(0, 75),
+              entityType: String(m.projectRef.entityType).slice(0, 75),
+              externalId: String(m.projectRef.externalId).slice(0, 180),
+              displayName: String(m.projectRef.displayName).slice(0, 200),
+              workspacePath: m.projectRef.workspacePath
+                ? String(m.projectRef.workspacePath).slice(0, 450)
+                : undefined,
+            })
+          : undefined;
+
+      const mRef = await client.applyAction(
+        'UpsertMatter',
+        `mat-${mDedupe}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: mDedupe,
+          title: mTitle,
+          matterKind: mKind,
+          purpose: desensitize(m.purpose, 400) ?? mTitle,
+          personalRole: desensitize(m.personalRole, 120) ?? '本人推进',
+          status: ['active', 'waiting', 'paused', 'completed'].includes(m.status) ? m.status : 'active',
+          externalProjectRef: extProj,
+          currentSummary: desensitize(m.currentSummary, 800),
+          blockingSummary: desensitize(m.blockingSummary, 400),
+          accessScope: extProj ? 'WORK' : 'PRIVATE',
+          participants: [{ person: selfRef, role: 'owner', active: true }],
+        }),
+      );
+      if (m.key) matterKeyToRef.set(String(m.key), mRef);
+      stats.mattersUpserted += 1;
+
+      for (const interId of m.interactionIds ?? []) {
+        if (validInteractionIds.has(interId)) {
+          await client.applyAction(
+            'BindInteractionContext',
+            `bind-m-${interId}-${mRef.id}`,
+            {
+              interaction: { type: 'Interaction', id: interId },
+              matterRefs: [mRef],
+            },
+          );
+        }
+      }
+    }
+
+    // 4. Adopted Decisions
+    for (const dec of batch.decisions ?? []) {
+      const mRef = dec.matterKey ? matterKeyToRef.get(String(dec.matterKey)) : null;
+      if (!mRef || !dec.evidenceId || !validEvidenceIds.has(dec.evidenceId)) continue;
+      const dTitle = desensitize(dec.title, 160);
+      const dStmt = desensitize(dec.decisionStatement, 800);
+      if (!dTitle || !dStmt) continue;
+      const dDedupe = makeSlugKey('dec', `${mRef.id}|${dec.key || dTitle}`);
+      await client.applyAction(
+        'RecordDecision',
+        `dec-${dDedupe}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: dDedupe,
+          matter: mRef,
+          title: dTitle,
+          decisionStatement: dStmt,
+          rationale: desensitize(dec.rationale, 800) ?? '经本人确认采纳',
+          basisKind: 'stated',
+          decidedAt: normalizeIso(dec.decidedAt, observedAt),
+          accessScope: 'PRIVATE',
+          evidenceRefs: [{ type: 'Evidence', id: dec.evidenceId }],
+        }),
+      );
+      stats.decisionsRecorded += 1;
+    }
+
+    // 5. Bidirectional Commitments
+    for (const c of batch.commitments ?? []) {
+      if (!c.evidenceId || !validEvidenceIds.has(c.evidenceId)) continue;
+      const counterRef = c.counterpartyPersonKey
+        ? personKeyToRef.get(String(c.counterpartyPersonKey))
+        : null;
+      if (!counterRef) continue;
+      const cTitle = desensitize(c.title, 160);
+      const deliverable = desensitize(c.deliverable, 600);
+      if (!cTitle || !deliverable || /^\[(?:公司|company)\]/i.test(cTitle)) continue;
+      const cDedupe = makeSlugKey('comm', `${c.direction}|${counterRef.id}|${c.key || cTitle}`);
+      const promisedBy = c.direction === 'to_self' ? counterRef : selfRef;
+      const promisedTo = c.direction === 'to_self' ? selfRef : counterRef;
+      const mRef = c.matterKey ? matterKeyToRef.get(String(c.matterKey)) : undefined;
+
+      const cRef = await client.applyAction(
+        'MakeCommitment',
+        `comm-${cDedupe}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: cDedupe,
+          promisedBy,
+          promisedTo,
+          title: cTitle,
+          deliverable,
+          fulfillmentCriteria: desensitize(c.fulfillmentCriteria, 300) ?? deliverable,
+          status: 'active',
+          basisKind: 'observed',
+          dueAt: normalizeIso(c.dueAt),
+          accessScope: 'PRIVATE',
+          matter: mRef,
+          evidenceRefs: [{ type: 'Evidence', id: c.evidenceId }],
+        }),
+      );
+      if (c.key) commitmentKeyToRef.set(String(c.key), cRef);
+      stats.commitmentsMade += 1;
+    }
+
+    // 6. Events (Schedule / Reschedule / Cancel on unified identity!)
+    for (const ev of batch.events ?? []) {
+      const evTitle = desensitize(ev.title, 160);
+      if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
+      const startIso = normalizeIso(ev.startAt);
+      const endIso = normalizeIso(ev.endAt, startIso ? addMinutesIso(startIso, 90) : null);
+      const evRefs =
+        ev.evidenceId && validEvidenceIds.has(ev.evidenceId)
+          ? [{ type: 'Evidence', id: ev.evidenceId }]
+          : [];
+
+      const existingHit = ev.matchedExistingEventId
+        ? (activeRecall.activeEvents ?? []).find(x => x.id === ev.matchedExistingEventId)
+        : null;
+
+      if (ev.operation === 'cancel' && existingHit) {
+        await client.applyAction(
+          'CancelEvent',
+          `cancel-ev-${existingHit.id}-${existingHit.revision}`,
+          compact({
+            event: { type: 'Event', id: existingHit.id },
+            expectedRevision: existingHit.revision,
+            reason: desensitize(ev.notes, 300) ?? '对话确认取消',
+            dropPreparationTasks: true,
+            evidenceRefs: evRefs,
+          }),
+        );
+        stats.eventsScheduledOrUpdated += 1;
+        continue;
+      }
+
+      if (ev.operation === 'reschedule' && existingHit && startIso && endIso && Date.parse(endIso) > Date.parse(startIso)) {
+        await client.applyAction(
+          'RescheduleEvent',
+          `resched-ev-${existingHit.id}-${existingHit.revision}`,
+          compact({
+            event: { type: 'Event', id: existingHit.id },
+            expectedRevision: existingHit.revision,
+            window: { startAt: startIso, endAt: endIso, timezone: 'Asia/Shanghai' },
+            timeStatus: ev.timeStatus === 'tentative' ? 'tentative' : 'confirmed',
+            locationText: desensitize(ev.locationText, 160),
+            locationStatus: ['tbd', 'confirmed', 'online'].includes(ev.locationStatus)
+              ? ev.locationStatus
+              : undefined,
+            reason: desensitize(ev.notes, 300) ?? '对话确认改期',
+            evidenceRefs: evRefs,
+          }),
+        );
+        if (ev.key) eventKeyToRef.set(String(ev.key), { type: 'Event', id: existingHit.id });
+        stats.eventsScheduledOrUpdated += 1;
+        continue;
+      }
+
+      if (!startIso || !endIso || Date.parse(endIso) <= Date.parse(startIso)) continue;
+      const eKind = VALID_EVENT_KINDS.has(ev.eventKind) ? ev.eventKind : 'personal_appointment';
+      const eDedupe = makeSlugKey('evt', `${evTitle}|${startIso.slice(0, 10)}`);
+      const partList = [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }];
+      for (const pk of ev.participantPersonKeys ?? []) {
+        const pr = personKeyToRef.get(String(pk));
+        if (pr && pr.id !== selfRef.id) {
+          partList.push({ person: pr, attendanceStatus: 'confirmed', role: 'companion' });
+        }
+      }
+      const mRef = ev.matterKey ? matterKeyToRef.get(String(ev.matterKey)) : undefined;
+
+      const eRef = await client.applyAction(
+        'ScheduleEvent',
+        `sched-${eDedupe}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: eDedupe,
+          title: evTitle,
+          eventKind: eKind,
+          window: { startAt: startIso, endAt: endIso, timezone: 'Asia/Shanghai' },
+          locationText: desensitize(ev.locationText, 160),
+          status: ev.operation === 'cancel' ? 'cancelled' : ev.timeStatus === 'tentative' ? 'proposed' : 'confirmed',
+          timeStatus: ev.timeStatus === 'tentative' ? 'tentative' : 'confirmed',
+          locationStatus: ['tbd', 'confirmed', 'online'].includes(ev.locationStatus)
+            ? ev.locationStatus
+            : ev.locationText
+              ? 'confirmed'
+              : 'tbd',
+          sourceChannel: 'wechat',
+          notes: desensitize(ev.notes, 400),
+          accessScope: 'PRIVATE',
+          matter: mRef,
+          participants: partList,
+          evidenceRefs: evRefs,
+        }),
+      );
+      if (ev.key) eventKeyToRef.set(String(ev.key), eRef);
+      stats.eventsScheduledOrUpdated += 1;
+    }
+
+    // 7. Tasks
+    for (const t of batch.tasks ?? []) {
+      const tTitle = desensitize(t.title, 160);
+      if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
+      const tDedupe = makeSlugKey('tsk', t.key || tTitle);
+      const mRef = t.matterKey ? matterKeyToRef.get(String(t.matterKey)) : undefined;
+      const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
+      const commRef = t.supportedCommitmentKey
+        ? commitmentKeyToRef.get(String(t.supportedCommitmentKey))
+        : undefined;
+
+      await client.applyAction(
+        'CreateTask',
+        `tsk-${tDedupe}-${observedAt.slice(0, 13)}`,
+        compact({
+          dedupeKey: tDedupe,
+          title: tTitle,
+          description: desensitize(t.description, 500),
+          status: 'todo',
+          priority: ['high', 'normal', 'low'].includes(t.priority) ? t.priority : 'normal',
+          dueAt: normalizeIso(t.dueAt),
+          sourceChannel: 'wechat',
+          accessScope: 'PRIVATE',
+          matter: mRef,
+          preparedEvent: prepRef,
+          supportedCommitments: commRef ? [{ commitment: commRef }] : undefined,
+        }),
+      );
+      stats.tasksCreatedOrSynced += 1;
     }
   }
 
-  // 3.4 Unified Deduplicated Schedules (with clean EventVenue + Many-to-Many Participants!)
-  for (const sc of graph.schedules) {
-    const endAt = sc.endAt && Date.parse(sc.endAt) > Date.parse(sc.startAt) ? sc.endAt : undefined;
-    const dk = makeSlugKey('priv', sc.fp);
-    const hasCalId = Boolean(sc.externalCalendarEventId);
-    const participants = sc.participants
-      .map(p => {
-        const cRef = contactRefByKey.get(p.contactKey);
-        return cRef ? { contact: cRef, role: p.role } : null;
-      })
-      .filter(Boolean);
-    const circleRef = sc.circleKey ? circleRefByKey.get(sc.circleKey) : undefined;
-    await safeApply('schedules', 'RecordPersonalSchedule', dk, {
-      dedupeKey: dk,
-      name: sc.name,
-      eventKind: sc.eventKind,
-      startAt: sc.startAt,
-      endAt,
-      location: sc.location,
-      venue: sc.venue,
-      notes: sc.notes,
-      sourceChannel: hasCalId ? 'feishu_calendar' : 'wechat',
-      status: sc.status,
-      externalCalendarProvider: hasCalId ? 'feishu_primary' : undefined,
-      externalCalendarEventId: sc.externalCalendarEventId,
-      calendarSyncState: sc.status === 'cancelled' ? 'cancelled' : (hasCalId ? 'synced' : 'skipped'),
-      participants: participants.length > 0 ? participants : undefined,
-      circle: circleRef,
-    }, scheduleRefByKey, sc.key);
+  // B2. Reconcile Feishu Primary Calendar personal events & Feishu open personal tasks
+  for (const cal of feishu.calendarEvents ?? []) {
+    if (!cal.startAt || !cal.endAt) continue;
+    const calDedupe = makeSlugKey('fcal', cal.eventId);
+    await client.applyAction(
+      'ScheduleEvent',
+      `fcal-${calDedupe}-${observedAt.slice(0, 13)}`,
+      compact({
+        dedupeKey: calDedupe,
+        title: cal.summary.slice(0, 200),
+        eventKind: 'personal_appointment',
+        window: { startAt: cal.startAt, endAt: cal.endAt, timezone: 'Asia/Shanghai' },
+        locationText: cal.location,
+        status: cal.status === 'cancelled' ? 'cancelled' : 'confirmed',
+        timeStatus: 'confirmed',
+        locationStatus: cal.location ? 'confirmed' : 'tbd',
+        calendarSyncState: 'synced',
+        calendarProvider: 'feishu_primary',
+        externalCalendarEventId: cal.eventId,
+        sourceChannel: 'feishu_calendar',
+        notes: cal.description || undefined,
+        accessScope: 'PRIVATE',
+        participants: [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }],
+        evidenceRefs: cal._evidenceId ? [{ type: 'Evidence', id: cal._evidenceId }] : undefined,
+      }),
+    );
+    stats.eventsScheduledOrUpdated += 1;
   }
 
-  // 3.5 Actionable One-Off Personal Tasks ONLY
-  for (const tk of graph.tasks) {
-    const dk = makeSlugKey('ptk', tk.externalTaskId || tk.name);
-    const contacts = tk.contactKeys.map(k => contactRefByKey.get(k)).filter(Boolean);
-    const scheduleEvent = tk.scheduleKey ? scheduleRefByKey.get(tk.scheduleKey) : undefined;
-    await safeApply('tasks', 'RecordPersonalTask', dk, {
-      dedupeKey: dk,
-      name: tk.name,
-      dueAt: tk.dueAt,
-      notes: tk.notes,
-      externalTaskId: tk.externalTaskId,
-      contacts: contacts.length > 0 ? contacts : undefined,
-      scheduleEvent,
-    });
+  for (const ft of feishu.openTasks ?? []) {
+    const fDedupe = makeSlugKey('ftask', ft.taskId);
+    await client.applyAction(
+      'CreateTask',
+      `ftask-${fDedupe}-${observedAt.slice(0, 13)}`,
+      compact({
+        dedupeKey: fDedupe,
+        title: ft.summary.slice(0, 200),
+        description: ft.description,
+        status: 'todo',
+        priority: 'normal',
+        dueAt: ft.dueAt,
+        sourceChannel: 'feishu_task',
+        accessScope: 'PRIVATE',
+      }),
+    );
+    stats.tasksCreatedOrSynced += 1;
   }
 
-  summary.overview = await personalClient.evaluateFunction('GetPersonalLifeOverview', {});
+  const syncReceipt = {
+    status: 'ok',
+    syncedAt: observedAt,
+    channels: {
+      wechat: { status: wechat.status, threads: wechat.threads.length },
+      feishu: {
+        status: feishu.status,
+        calendarEvents: feishu.calendarEvents.length,
+        openTasks: feishu.openTasks.length,
+      },
+      aiSessions: { status: aiSessions.status, sessions: aiSessions.sessions.length },
+    },
+    pipelineIngestion: {
+      contactIdentities: cidIngest,
+      interactions: interIngest,
+      evidences: evIngest,
+    },
+    actionUpdates: stats,
+  };
 
-  const statePath = join(opts.personalHomeDir, 'state', 'personal-life-sync-checkpoint.json');
-  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
-  const tmp = `${statePath}.tmp.${process.pid}`;
-  await writeFile(tmp, JSON.stringify({ lastRunAt: nowIso, written: summary.written, overview: summary.overview }, null, 2) + '\n', { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, statePath);
+  const receiptDir = join(opts.personalHomeDir, 'state');
+  await mkdir(receiptDir, { recursive: true, mode: 0o700 });
+  const tmpFile = join(receiptDir, `last-sync.json.tmp.${process.pid}`);
+  const finalFile = join(receiptDir, 'last-sync.json');
+  await writeFile(tmpFile, JSON.stringify(syncReceipt, null, 2) + '\n', { mode: 0o600 });
+  await chmod(tmpFile, 0o600);
+  await rename(tmpFile, finalFile);
 
-  return summary;
+  console.log(JSON.stringify(syncReceipt, null, 2));
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
-  runPersonalLifeSync(parseArgs(process.argv.slice(2)))
-    .then(r => console.log(JSON.stringify(r, null, 2)))
-    .catch(err => {
-      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-      process.exit(1);
-    });
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
 }

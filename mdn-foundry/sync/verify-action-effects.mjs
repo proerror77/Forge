@@ -424,13 +424,13 @@ try {
 
   const personalWf = await personalApi('/ontology/services/save_workflow', {
     revision: 0,
-    name: 'ExecuteApprovedPersonalDispatchWorkflow',
+    name: 'ExecuteApprovedExternalSyncWorkflow',
     description: '个人 Tier 2 外部动作单获批后自动入盒执行',
     steps: [
       {
-        name: 'ExecuteApprovedPersonalDispatchStep',
-        action: 'ExecuteApprovedPersonalDispatch',
-        input: { dispatch: { object: true }, expectedRevision: { property: '$revision' } },
+        name: 'ExecuteApprovedExternalSyncStep',
+        action: 'ExecuteApprovedExternalSync',
+        input: { syncRecord: { object: true }, expectedRevision: { property: '$revision' } },
       },
     ],
   });
@@ -438,13 +438,13 @@ try {
   assert.equal((await personalApi('/ontology/services/publish_workflow', {
     id: personalWf.data.id,
     revision: personalWf.data.revision,
-    targetType: 'PersonalExternalDispatch',
+    targetType: 'ExternalSyncRecord',
   })).status, 200);
   assert.equal((await personalApi('/ontology/services/save_rule', {
     revision: 0,
-    name: 'ApprovedPersonalExternalDispatchRule',
+    name: 'ApprovedExternalSyncRule',
     enabled: true,
-    process: { type: 'PersonalExternalDispatchStatusLog', to: 'approved' },
+    process: { type: 'ExternalSyncRecordStatusLog', to: 'approved' },
     workflow: personalWf.data.id,
   })).status, 200);
 
@@ -635,64 +635,67 @@ try {
   verifiedCases.push('11.3-tier2-hitl-reject-and-automate-approved-effect-execution');
 
   // =========================================================================
-  // 11.4 Independent PersonalLife 0.1.0 Tier 1 + Tier 2 Automate + Physical Isolation
+  // 11.4 Independent PersonalLife 1.0.0 Tier 1 + Tier 2 Automate + Physical Isolation
   // =========================================================================
   const pSched = await personalApi('/ontology/actions', {
-    action: 'RecordPersonalSchedule',
+    action: 'ScheduleEvent',
     requestId: 'g11-p-sched',
     input: {
       dedupeKey: 'priv-muay-thai-1',
-      name: '泰拳私教课',
+      title: '泰拳私教课',
       eventKind: 'personal_activity',
-      startAt: '2026-12-06T18:00:00+08:00',
-      endAt: '2026-12-06T19:30:00+08:00',
+      window: {
+        startAt: '2026-12-06T18:00:00+08:00',
+        endAt: '2026-12-06T19:30:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
       sourceChannel: 'wechat',
     },
   });
   assert.equal(pSched.status, 200);
 
   const pTask = await personalApi('/ontology/actions', {
-    action: 'RecordPersonalTask',
+    action: 'CreateTask',
     requestId: 'g11-p-task',
-    input: { dedupeKey: 'priv-passport-renew', name: '预约护照换发', dueAt: '2026-12-10T10:00:00+08:00' },
+    input: { dedupeKey: 'priv-passport-renew', title: '预约护照换发', dueAt: '2026-12-10T10:00:00+08:00' },
   });
   assert.equal(pTask.status, 200);
 
   // Personal Tier 1 auto dispatches (Feishu Calendar + Feishu Task + Gmail Draft)
   assert.equal((await personalApi('/ontology/actions', {
-    action: 'RequestPersonalSelfAction',
+    action: 'RequestSelfSync',
     requestId: 'g11-p-t1-cal',
     input: {
-      dedupeKey: 'pt1-cal-1',
-      name: '创建私人飞书日程：泰拳私教课',
+      syncRecordId: 'pt1-cal-1',
+      title: '创建私人飞书日程：泰拳私教课',
       connector: 'feishu_calendar',
       operation: 'calendar_create',
       targetSummary: '[私人] 泰拳私教课',
       payloadJson: JSON.stringify({ calendarId: 'primary', summary: '[私人] 泰拳私教课', startAt: '2026-12-06T18:00:00+08:00', endAt: '2026-12-06T19:30:00+08:00' }),
-      scheduleEvent: pSched.data,
+      event: pSched.data,
     },
   })).status, 200);
 
   assert.equal((await personalApi('/ontology/actions', {
-    action: 'RequestPersonalSelfAction',
+    action: 'RequestSelfSync',
     requestId: 'g11-p-t1-task',
     input: {
-      dedupeKey: 'pt1-task-1',
-      name: '创建私人飞书任务：预约护照换发',
+      syncRecordId: 'pt1-task-1',
+      title: '创建私人飞书任务：预约护照换发',
       connector: 'feishu_task',
       operation: 'task_create',
       targetSummary: '预约护照换发',
       payloadJson: JSON.stringify({ summary: '预约护照换发', dueAt: '2026-12-10T10:00:00+08:00' }),
-      personalTask: pTask.data,
+      task: pTask.data,
     },
   })).status, 200);
 
   assert.equal((await personalApi('/ontology/actions', {
-    action: 'RequestPersonalSelfAction',
+    action: 'RequestSelfSync',
     requestId: 'g11-p-t1-gmail',
     input: {
-      dedupeKey: 'pt1-gmail-1',
-      name: '创建私人 Gmail 草稿',
+      syncRecordId: 'pt1-gmail-1',
+      title: '创建私人 Gmail 草稿',
       connector: 'gws_gmail',
       operation: 'mail_draft',
       targetSummary: '私人旅行酒店确认草稿',
@@ -702,11 +705,11 @@ try {
 
   // Personal Tier 1 must block Tier 2 (mail_send)
   const badPersonalT1 = await personalApi('/ontology/actions', {
-    action: 'RequestPersonalSelfAction',
+    action: 'RequestSelfSync',
     requestId: 'g11-p-bad-t1',
     input: {
-      dedupeKey: 'pt1-bad-send',
-      name: '非法直接发邮件',
+      syncRecordId: 'pt1-bad-send',
+      title: '非法直接发邮件',
       connector: 'gws_gmail',
       operation: 'mail_send',
       targetSummary: '直接发信',
@@ -717,20 +720,20 @@ try {
 
   assert.equal(await drainEffects(personalCapabilities.effects), 3);
 
-  // Verify PersonalScheduleEvent & PersonalTask auto-reconciled by PersonalLife receipt callback!
-  const pSchedList = await personalApi('/ontology/functions', { function: 'ListPersonalSchedules', input: {} });
-  assert.equal(pSchedList.data.items[0].status, 'synced', 'PersonalScheduleEvent 必须经回调自动变为 synced');
+  // Verify Event & Task auto-reconciled by PersonalLife receipt callback!
+  const pSchedList = await personalApi('/ontology/functions', { function: 'ListEvents', input: {} });
+  assert.equal(pSchedList.data.items[0].calendarSyncState, 'synced', 'Event 必须经回调自动变为 calendarSyncState=synced');
   assert(pSchedList.data.items[0].externalCalendarEventId.startsWith('fcal_evt_'));
-  const pTaskList = await personalApi('/ontology/functions', { function: 'ListPersonalTasks', input: {} });
-  assert(pTaskList.data.items[0].externalTaskId.startsWith('ftask_'), 'PersonalTask 必须经回调自动写入 externalTaskId');
+  const pTaskList = await personalApi('/ontology/functions', { function: 'ListTasks', input: {} });
+  assert(pTaskList.data.items[0].externalTaskId.startsWith('ftask_'), 'Task 必须经回调自动写入 externalTaskId');
 
-  // Personal Tier 2: Stage -> Approve -> Automate Rule -> ExecuteApprovedPersonalDispatch -> Effect!
+  // Personal Tier 2: Stage -> Approve -> Automate Rule -> ExecuteApprovedExternalSync -> Effect!
   const pStage = await personalApi('/ontology/actions', {
-    action: 'StagePersonalExternalDispatch',
+    action: 'StageExternalSync',
     requestId: 'g11-p-t2-stage',
     input: {
-      dedupeKey: 'pt2-gdrive-share',
-      name: '共享私人旅行相册给家人',
+      syncRecordId: 'pt2-gdrive-share',
+      title: '共享私人旅行相册给家人',
       connector: 'gws_drive',
       operation: 'drive_share',
       targetSummary: 'Google Drive 共享旅行相册',
@@ -741,21 +744,21 @@ try {
   assert.equal(await drainEffects(personalCapabilities.effects), 0, 'PersonalLife 未审批前严禁执行 Effect');
 
   const pPending = await personalApi('/ontology/functions', {
-    function: 'ListPersonalExternalDispatches',
+    function: 'ListExternalSyncRecords',
     input: { status: 'pending_approval' },
   });
   assert.equal(pPending.data.count, 1);
   assert.equal((await personalApi('/ontology/actions', {
-    action: 'ApprovePersonalExternalDispatch',
+    action: 'ApproveExternalSync',
     requestId: 'g11-p-t2-approve',
-    input: { dispatch: pPending.data.items[0].ref, expectedRevision: pPending.data.items[0].revision },
+    input: { syncRecord: pPending.data.items[0].ref, expectedRevision: pPending.data.items[0].revision },
   })).status, 200);
 
-  assert.equal(await drainAutomation(personalAutomation), 1, 'PersonalLife Automate 必须自动触发 ApprovedPersonalExternalDispatchRule');
+  assert.equal(await drainAutomation(personalAutomation), 1, 'PersonalLife Automate 必须自动触发 ApprovedExternalSyncRule');
   assert.equal(await drainEffects(personalCapabilities.effects), 1, 'PersonalLife 必须执行已批 Google Drive 共享 Effect');
 
   const pAllDispatches = await personalApi('/ontology/functions', {
-    function: 'ListPersonalExternalDispatches',
+    function: 'ListExternalSyncRecords',
     input: {},
   });
   assert.equal(pAllDispatches.data.dispatchedCount, 4);
@@ -763,7 +766,7 @@ try {
   // Physical isolation check across BOTH PG schemas
   const mdnDump = JSON.stringify((await mdnApi('/ontology/query', { query: { type: 'ExternalDispatch' } })).data.items);
   assert(!mdnDump.includes('泰拳') && !mdnDump.includes('护照'), 'PersonalLife 私人事务严禁出现在 MDNCompany PG 中');
-  const personalDump = JSON.stringify((await personalApi('/ontology/query', { query: { type: 'PersonalExternalDispatch' } })).data.items);
+  const personalDump = JSON.stringify((await personalApi('/ontology/query', { query: { type: 'ExternalSyncRecord' } })).data.items);
   assert(!personalDump.includes('美设') && !personalDump.includes('货代'), 'MDNCompany 公司事务严禁出现在 PersonalLife PG 中');
   verifiedCases.push('11.4-personal-life-tier1-tier2-automate-and-physical-isolation');
 

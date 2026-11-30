@@ -1,0 +1,781 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createPersonalOntologyClient } from './sync-personal-life.mjs';
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const personalDir = resolve(scriptDir, '..');
+const DEFAULT_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine';
+
+function parseEnvFile(path) {
+  const out = {};
+  for (const rawLine of readFileSync(path, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+async function main() {
+  const engineDir = resolve(process.argv[2] ?? DEFAULT_ENGINE_DIR);
+  const compEnv = parseEnvFile(join(homedir(), '.mdn-company', 'env'));
+  const databaseUrl = process.env.DATABASE_URL || compEnv.DATABASE_URL;
+  assert(databaseUrl, '缺少 DATABASE_URL');
+
+  const testSchema = `eigos_personal_g12_${randomBytes(4).toString('hex')}`;
+  const tmpBuildDir = await mkdtemp(join(tmpdir(), 'personal-v100-g12-'));
+
+  execFileSync(process.execPath, [join(personalDir, 'package-installation.mjs'), engineDir, tmpBuildDir], {
+    stdio: 'pipe',
+  });
+  const manifestPath = join(tmpBuildDir, 'installation.json');
+
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.EIGOS_PG_SCHEMA = testSchema;
+  process.env.NODE_ENV = 'development';
+
+  const fromEngine = rel => import(pathToFileURL(resolve(engineDir, rel)).href);
+  const engineRequire = createRequire(resolve(engineDir, 'apps/gateway/host.js'));
+  const expressMod = await import(pathToFileURL(engineRequire.resolve('express')).href);
+  const express = expressMod.default;
+
+  const [
+    { loadInstallation },
+    { openInstallation },
+    { Access, businessGrants, resource, setGrants },
+    { Indexing },
+    { createHostApp },
+    { readConfig },
+  ] = await Promise.all([
+    fromEngine('packages/runtime/installation.js'),
+    fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/access.js'),
+    fromEngine('packages/runtime/indexing.js'),
+    fromEngine('apps/gateway/host.js'),
+    fromEngine('packages/core/config.js'),
+  ]);
+
+  const installation = await loadInstallation(manifestPath);
+  const { model } = installation;
+  const ontologyId = model.document.id;
+  const owner = 'sonic-g12-owner';
+  const token = `pers_g12_${randomBytes(20).toString('hex')}`;
+
+  const { db, metadata } = openInstallation(installation);
+  let server = null;
+  const verifiedCases = [];
+
+  try {
+    await db.initialize();
+    const publisher = { owner: 'g12-deployer', scopes: [] };
+    await setGrants(db, publisher.owner, [{ resource: ontologyId, permission: 'manage_definition' }]);
+    const capabilities = installation.assemble(db);
+    await metadata.publish(model.document, capabilities, await Access.load(db, publisher));
+    await setGrants(db, owner, [
+      ...businessGrants(model),
+      ...model.resolvedDocument.dataSources.map(ds => ({
+        resource: resource(ontologyId, 'datasource', ds.apiName),
+        permission: 'ingest_source',
+      })),
+      { resource: ontologyId, permission: 'edit_definition' },
+      { resource: ontologyId, permission: 'manage_definition' },
+    ]);
+
+    const verifyToken = async rawTok => {
+      if (rawTok === token) {
+        return {
+          owner,
+          scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+          clientId: 'g12-operator',
+        };
+      }
+      throw new Error('Invalid token');
+    };
+
+    const probe = createServer();
+    await new Promise(r => probe.listen(0, '127.0.0.1', r));
+    const port = probe.address().port;
+    await new Promise(r => probe.close(r));
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const config = readConfig({
+      DATABASE_URL: databaseUrl,
+      HOST: '127.0.0.1',
+      PORT: String(port),
+      PUBLIC_URL: baseUrl,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: token,
+    });
+    const host = createHostApp(config, db, capabilities, ontologyId, verifyToken);
+    const app = express();
+    app.use(express.json({ limit: '4mb' }));
+    app.use(host.app);
+    server = await new Promise(resolveSrv => {
+      const s = app.listen(port, '127.0.0.1', () => resolveSrv(s));
+    });
+
+    const indexing = new Indexing(db, metadata);
+    const drainIndexing = async () => {
+      let count = 0;
+      while (await indexing.runOne()) count += 1;
+      return count;
+    };
+
+    const client = createPersonalOntologyClient(baseUrl, token, ontologyId);
+
+    // =======================================================================
+    // 12.1 Schema Structure, Supporting Object Visibility & Non-Nested Structs
+    // =======================================================================
+    const businessTypes = model.resolvedDocument.objectTypes
+      .map(o => o.apiName)
+      .filter(n => n !== 'OntologyScenario' && !n.endsWith('StatusLog'));
+    assert.deepEqual(
+      businessTypes,
+      [
+        'Person',
+        'ContactIdentity',
+        'Relationship',
+        'Preference',
+        'Matter',
+        'Interaction',
+        'Evidence',
+        'Decision',
+        'Commitment',
+        'Task',
+        'Event',
+        'ExternalSyncRecord',
+      ],
+      '首期对象必须精确为 11 个核心语义类 + 1 个隐藏支持类 ExternalSyncRecord',
+    );
+    const extSyncDef = model.resolvedDocument.objectTypes.find(o => o.apiName === 'ExternalSyncRecord');
+    assert.equal(extSyncDef?.renderHints?.visibility, 'hidden', 'ExternalSyncRecord 必须标记为默认隐藏');
+    const agentProf = model.resolvedDocument.agentProfiles[0];
+    assert(!agentProf.objects.includes('ExternalSyncRecord'), '默认 AgentProfile 不得暴露内部同步支持类');
+    verifiedCases.push('12.1-palantir-3-module-schema-and-hidden-support-type');
+
+    // =======================================================================
+    // 12.2 Pipeline Stream Ingestion (Indexing.ingestBatch) + Identity Guard
+    // =======================================================================
+    const nowIso = '2026-11-30T20:00:00+08:00';
+    const cidBatchRes = await client.ingestStreamBatch(
+      'ContactIdentityStreamSource',
+      'g12-identities',
+      [
+        {
+          id: 'cid-self',
+          title: 'feishu:Sonic',
+          dedupeKey: 'cid-self',
+          platform: 'feishu',
+          accountScope: 'mdn_feishu',
+          externalId: 'ou_self_sonic',
+          displayName: 'Sonic',
+          resolutionStatus: 'verified',
+          accessScope: 'SHARED',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'cid-wx-zhang-1',
+          title: 'wechat:老张',
+          dedupeKey: 'cid-wx-zhang-1',
+          platform: 'wechat',
+          accountScope: 'personal_wechat',
+          externalId: 'wxid_zhang_partner',
+          displayName: '老张',
+          resolutionStatus: 'unresolved',
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'cid-fs-zhang-1',
+          title: 'feishu:老张',
+          dedupeKey: 'cid-fs-zhang-1',
+          platform: 'feishu',
+          accountScope: 'partner_feishu',
+          externalId: 'ou_zhang_partner',
+          displayName: '老张',
+          resolutionStatus: 'unresolved',
+          accessScope: 'WORK',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'cid-wx-zhang-other',
+          title: 'wechat:老张(拳馆教练)',
+          dedupeKey: 'cid-wx-zhang-other',
+          platform: 'wechat',
+          accountScope: 'personal_wechat',
+          externalId: 'wxid_zhang_coach_99',
+          displayName: '老张',
+          resolutionStatus: 'unresolved',
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'cid-wx-bystander',
+          title: 'wechat:群路人甲',
+          dedupeKey: 'cid-wx-bystander',
+          platform: 'wechat',
+          accountScope: 'personal_wechat',
+          externalId: 'wxid_bystander_01',
+          displayName: '群路人甲',
+          resolutionStatus: 'unresolved',
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      nowIso,
+      0,
+    );
+    assert.equal(cidBatchRes.submitted, 5);
+
+    await client.ingestStreamBatch(
+      'InteractionStreamSource',
+      'g12-interactions',
+      [
+        {
+          id: 'inter-wx-dinner-quote',
+          title: '微信对话：老张（周五约饭与明日报价）',
+          dedupeKey: 'inter-wx-dinner-quote',
+          channel: 'wechat',
+          sessionKey: 'wxid_zhang_partner',
+          occurredWindow: {
+            startAt: '2026-11-30T19:00:00+08:00',
+            endAt: '2026-11-30T19:12:00+08:00',
+            timezone: 'Asia/Shanghai',
+          },
+          sourceRef: {
+            sourceSystem: 'wechat',
+            externalId: 'wxid_zhang_partner',
+            locator: 'wechat://wxid_zhang_partner/2026-11-30',
+            capturedAt: nowIso,
+          },
+          participantSummary: 'Sonic ↔ 老张',
+          summary: '老张约周五晚七点吃饭叙旧，Sonic 答应找餐厅；同时 Sonic 承诺明天下午六点前把二期方案报价发给老张。',
+          topicTags: ['dinner', 'quote'],
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'inter-ai-eigos',
+          title: 'AI 协作 (antigravity)：EIGOS 叫车链路压测',
+          dedupeKey: 'inter-ai-eigos',
+          channel: 'ai_session',
+          sessionKey: 'antigravity:eigos-latency-30s',
+          occurredWindow: {
+            startAt: '2026-11-30T15:00:00+08:00',
+            endAt: '2026-11-30T16:10:00+08:00',
+            timezone: 'Asia/Shanghai',
+          },
+          sourceRef: {
+            sourceSystem: 'ai_session',
+            externalId: 'antigravity:eigos-latency-30s',
+            locator: '/Users/proerror/Documents/eigo8',
+            capturedAt: nowIso,
+          },
+          participantSummary: 'Sonic ↔ antigravity',
+          summary: '确定将 EIGOS 叫车端到端执行耗时硬指标收紧至 30 秒内，采用预热连接池与并行派单策略。',
+          topicTags: ['eigos', 'architecture'],
+          accessScope: 'WORK',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      nowIso,
+      0,
+    );
+
+    await client.ingestStreamBatch(
+      'EvidenceStreamSource',
+      'g12-evidence',
+      [
+        {
+          id: 'ev-dinner-quote',
+          title: '微信证据：周五吃饭 + 明天发报价',
+          dedupeKey: 'ev-dinner-quote',
+          sourceRef: {
+            sourceSystem: 'wechat',
+            externalId: 'msg_001',
+            locator: 'wechat://wxid_zhang_partner/msg_001',
+            capturedAt: nowIso,
+          },
+          excerpt: '周五晚七点一起吃饭叙旧，我来订餐厅；另外明天 18:00 前我把二期报价发你。',
+          excerptHash: 'hash_dinner_quote_001',
+          observedAt: nowIso,
+          status: 'active',
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'ev-dinner-cancel',
+          title: '微信证据：周五饭局临时取消',
+          dedupeKey: 'ev-dinner-cancel',
+          sourceRef: {
+            sourceSystem: 'wechat',
+            externalId: 'msg_002',
+            locator: 'wechat://wxid_zhang_partner/msg_002',
+            capturedAt: nowIso,
+          },
+          excerpt: '周五晚上家里临时有事，这顿饭先取消，报价按原计划明天发我就行。',
+          excerptHash: 'hash_dinner_cancel_002',
+          observedAt: nowIso,
+          status: 'active',
+          accessScope: 'PRIVATE',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'ev-quote-sent',
+          title: '飞书邮件证据：已发出二期报价单',
+          dedupeKey: 'ev-quote-sent',
+          sourceRef: {
+            sourceSystem: 'feishu_mail',
+            externalId: 'mail_sent_889',
+            locator: 'feishu://mail/mail_sent_889',
+            capturedAt: nowIso,
+          },
+          excerpt: '已向老张发送二期方案正式报价单 PDF。',
+          excerptHash: 'hash_quote_sent_889',
+          observedAt: nowIso,
+          status: 'active',
+          accessScope: 'WORK',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          id: 'ev-ai-eigos-30s',
+          title: 'AI 会话证据：拍板 30 秒性能目标',
+          dedupeKey: 'ev-ai-eigos-30s',
+          sourceRef: {
+            sourceSystem: 'ai_session',
+            externalId: 'agy_step_42',
+            locator: '/Users/proerror/Documents/eigo8',
+            capturedAt: nowIso,
+          },
+          excerpt: 'Sonic 拍板：叫车执行必须压到 30 秒以内，放弃串行轮询方案。',
+          excerptHash: 'hash_ai_eigos_30s',
+          observedAt: nowIso,
+          status: 'active',
+          accessScope: 'WORK',
+          recordedAt: nowIso,
+          updatedAt: nowIso,
+        },
+      ],
+      nowIso,
+      0,
+    );
+
+    const indexedTxCount = await drainIndexing();
+    assert.equal(indexedTxCount, 3, '3 个 DataSource 流式批次必须经 Foundry Indexing.ingestBatch 成功入库');
+
+    // Bystander ContactIdentity exists, but NO empty Person was created for bystander!
+    const peopleBeforeResolve = await client.queryAll('Person');
+    assert.equal(peopleBeforeResolve.length, 0, 'Pipeline 仅写入 ContactIdentity，不得盲目创建空壳 Person');
+
+    // Resolve Self + Two distinct people who happen to share displayName "老张" (no blind same-name merge!)
+    const selfRef = await client.applyAction('ResolvePersonIdentity', 'g12-self', {
+      dedupeKey: 'self-owner',
+      name: 'Sonic',
+      isSelf: true,
+      accessScope: 'PRIVATE',
+      identityRefs: [{ type: 'ContactIdentity', id: 'cid-self' }],
+      matchBasis: 'self_declared',
+    });
+
+    const zhangPartnerRef = await client.applyAction('ResolvePersonIdentity', 'g12-zhang-partner', {
+      dedupeKey: 'zhang-partner',
+      name: '老张',
+      summary: '相识多年好友，同时也是二期项目合作方负责人',
+      accessScope: 'PRIVATE',
+      identityRefs: [
+        { type: 'ContactIdentity', id: 'cid-wx-zhang-1' },
+        { type: 'ContactIdentity', id: 'cid-fs-zhang-1' },
+      ],
+      matchBasis: 'exact_handle',
+    });
+
+    const zhangCoachRef = await client.applyAction('ResolvePersonIdentity', 'g12-zhang-coach', {
+      dedupeKey: 'zhang-muay-coach',
+      name: '老张',
+      summary: '拳馆泰拳教练（同名不同人）',
+      accessScope: 'PRIVATE',
+      identityRefs: [{ type: 'ContactIdentity', id: 'cid-wx-zhang-other' }],
+      matchBasis: 'exact_handle',
+    });
+    assert.notEqual(zhangPartnerRef.id, zhangCoachRef.id, '同名但账号不同的两人严禁误合并');
+
+    // Attempting to merge two identities already bound to different People MUST fail!
+    const badMerge = await client.call('/ontology/actions', {
+      action: 'ResolvePersonIdentity',
+      requestId: 'g12-bad-merge',
+      input: {
+        dedupeKey: 'accidental-merge',
+        name: '老张',
+        identityRefs: [
+          { type: 'ContactIdentity', id: 'cid-wx-zhang-1' },
+          { type: 'ContactIdentity', id: 'cid-wx-zhang-other' },
+        ],
+      },
+    });
+    assert(badMerge.status >= 400, '跨不同已验证自然人的身份合并必须被拒绝');
+    verifiedCases.push('12.2-pipeline-ingest-and-collision-safe-identity-resolution');
+
+    // =======================================================================
+    // 12.3 Validation Q1: Same Person with Multiple Relationships & Event Context
+    // =======================================================================
+    await client.applyAction('EstablishRelationship', 'g12-rel-friend', {
+      subject: selfRef,
+      counterparty: zhangPartnerRef,
+      relationshipType: 'close_friend',
+      contextScope: 'personal_friendship',
+      basisKind: 'stated',
+      notes: '多年私交好友，常私下约饭',
+      accessScope: 'PRIVATE',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+    await client.applyAction('EstablishRelationship', 'g12-rel-partner', {
+      subject: selfRef,
+      counterparty: zhangPartnerRef,
+      relationshipType: 'business_partner',
+      contextScope: 'mdn_partnership',
+      basisKind: 'observed',
+      notes: '二期数字化方案合作对接方',
+      accessScope: 'WORK',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+
+    const zhangCtx = await client.evaluateFunction('GetPersonContext', { personId: zhangPartnerRef.id });
+    assert.equal(zhangCtx.identities.length, 2, '老张应归并微信与飞书两个平台账号');
+    assert.equal(zhangCtx.relationships.length, 2, '同一自然人必须支持并存朋友与商业合作两条独立语境关系');
+
+    await client.applyAction('BindInteractionContext', 'g12-bind-wx', {
+      interaction: { type: 'Interaction', id: 'inter-wx-dinner-quote' },
+      participantRefs: [selfRef, zhangPartnerRef],
+      evidenceRefs: [
+        { type: 'Evidence', id: 'ev-dinner-quote' },
+        { type: 'Evidence', id: 'ev-dinner-cancel' },
+      ],
+    });
+    verifiedCases.push('12.3-q1-multi-context-relationships-on-unified-person');
+
+    // =======================================================================
+    // 12.4 Validation Q2 & Q3: Friday Dinner + Tomorrow Quote Isolation,
+    //      Reschedule Identity Preservation, Deadline != Conflict, & Fulfillment
+    // =======================================================================
+    const dinnerRef = await client.applyAction('ScheduleEvent', 'g12-sched-dinner', {
+      dedupeKey: 'fri-dinner-zhang',
+      title: '与老张周五晚聚餐叙旧',
+      eventKind: 'personal_appointment',
+      window: {
+        startAt: '2026-12-04T19:00:00+08:00',
+        endAt: '2026-12-04T21:00:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
+      status: 'confirmed',
+      timeStatus: 'confirmed',
+      locationStatus: 'tbd',
+      sourceChannel: 'wechat',
+      accessScope: 'PRIVATE',
+      participants: [
+        { person: selfRef, role: 'host', attendanceStatus: 'confirmed' },
+        { person: zhangPartnerRef, role: 'companion', attendanceStatus: 'confirmed' },
+      ],
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+
+    const findRestTaskRef = await client.applyAction('CreateTask', 'g12-task-rest', {
+      dedupeKey: 'find-restaurant-fri',
+      title: '为老张聚餐预订餐厅',
+      priority: 'normal',
+      dueAt: '2026-12-03T20:00:00+08:00',
+      preparedEvent: dinnerRef,
+      accessScope: 'PRIVATE',
+    });
+
+    const quoteCommRef = await client.applyAction('MakeCommitment', 'g12-comm-quote', {
+      dedupeKey: 'send-quote-zhang',
+      promisedBy: selfRef,
+      promisedTo: zhangPartnerRef,
+      title: '明天 18:00 前向老张发送二期报价单',
+      deliverable: '二期方案正式报价单 PDF',
+      fulfillmentCriteria: '报价单实际发出并留有发送凭证',
+      status: 'active',
+      basisKind: 'stated',
+      dueAt: '2026-12-01T18:00:00+08:00',
+      accessScope: 'WORK',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+
+    const draftQuoteTaskRef = await client.applyAction('CreateTask', 'g12-task-quote', {
+      dedupeKey: 'draft-quote-doc',
+      title: '核算并起草二期报价单',
+      priority: 'high',
+      dueAt: '2026-12-01T18:00:00+08:00',
+      accessScope: 'WORK',
+      supportedCommitments: [
+        { commitment: quoteCommRef, contributionNote: '完成报价文档起草（尚未发送）' },
+      ],
+    });
+
+    // Deadline (18:00) MUST NOT trigger schedule conflict at 17:30-18:30!
+    const noConflictOnDeadline = await client.evaluateFunction('CheckScheduleConflicts', {
+      startAt: '2026-12-01T17:30:00+08:00',
+      endAt: '2026-12-01T18:30:00+08:00',
+    });
+    assert.equal(noConflictOnDeadline.hasConflict, false, 'Task.dueAt 期限绝不能误判为日程占用冲突');
+
+    // Allocating an actual work block 14:00-16:00 for the task DOES occupy the calendar!
+    await client.applyAction('ScheduleEvent', 'g12-work-block-quote', {
+      dedupeKey: 'workblock-draft-quote',
+      title: '专注时段：撰写二期报价',
+      eventKind: 'work_block',
+      window: {
+        startAt: '2026-12-01T14:00:00+08:00',
+        endAt: '2026-12-01T16:00:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
+      status: 'confirmed',
+      allocatedTask: draftQuoteTaskRef,
+      accessScope: 'WORK',
+    });
+    const realConflict = await client.evaluateFunction('CheckScheduleConflicts', {
+      startAt: '2026-12-01T15:00:00+08:00',
+      endAt: '2026-12-01T16:30:00+08:00',
+    });
+    assert.equal(realConflict.hasConflict, true, '真实工作时段 Event 必须准确检出冲突');
+
+    // Q1 + Impact preview BEFORE reschedule/cancel
+    const impactBefore = await client.evaluateFunction('AnalyzeEventContextAndImpact', {
+      eventId: dinnerRef.id,
+    });
+    assert.equal(impactBefore.inferredNature, 'private_personal', '未挂商务 Matter 的 PRIVATE 聚餐应判定为私人社交');
+    assert.equal(impactBefore.preparationTasksAffected.length, 1);
+    assert.equal(impactBefore.independentCommitmentsPreserved.length, 1, '应识别出同次对话中独立的发报价承诺');
+
+    // Reschedule dinner to Saturday -> MUST keep exact same Event ID!
+    const dinnerSnap1 = (await client.queryAll('Event', { id: dinnerRef.id }))[0];
+    const reschedRef = await client.applyAction('RescheduleEvent', 'g12-resched-dinner', {
+      event: dinnerRef,
+      expectedRevision: dinnerSnap1.revision,
+      window: {
+        startAt: '2026-12-05T19:00:00+08:00',
+        endAt: '2026-12-05T21:00:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
+      reason: '周五加班，先改到周六晚',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+    assert.equal(reschedRef.id, dinnerRef.id, 'RescheduleEvent 必须保持原活动唯一身份');
+    const dinnerSnap2 = (await client.queryAll('Event', { id: dinnerRef.id }))[0];
+    assert.equal(dinnerSnap2.properties.rescheduleCount, 1);
+
+    // Cancel dinner -> drops restaurant task, preserves tomorrow's quote Commitment & quote Task!
+    await client.applyAction('CancelEvent', 'g12-cancel-dinner', {
+      event: dinnerRef,
+      expectedRevision: dinnerSnap2.revision,
+      reason: '老张家里临时有事取消聚餐',
+      dropPreparationTasks: true,
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-cancel' }],
+    });
+
+    const restTaskAfter = (await client.queryAll('Task', { id: findRestTaskRef.id }))[0];
+    const quoteTaskAfterCancel = (await client.queryAll('Task', { id: draftQuoteTaskRef.id }))[0];
+    const quoteCommAfterCancel = (await client.queryAll('Commitment', { id: quoteCommRef.id }))[0];
+    assert.equal(restTaskAfter.properties.status, 'dropped', '专门为该饭局找餐厅的任务应随饭局取消而终止');
+    assert.equal(quoteTaskAfterCancel.properties.status, 'todo', '同次聊天的起草报价任务必须不受影响');
+    assert.equal(quoteCommAfterCancel.properties.status, 'active', '同次聊天的明天发报价承诺必须保持 active');
+
+    // Complete quote Task -> Commitment MUST still remain active until actual fulfillment evidence!
+    await client.applyAction('CompleteTask', 'g12-complete-quote-task', {
+      task: draftQuoteTaskRef,
+      expectedRevision: quoteTaskAfterCancel.revision,
+      completionNotes: '本地已完成报价单核算',
+    });
+    const quoteCommAfterTaskDone = (await client.queryAll('Commitment', { id: quoteCommRef.id }))[0];
+    assert.equal(
+      quoteCommAfterTaskDone.properties.status,
+      'active',
+      '勾选完成支撑任务绝不能自动认定承诺已履约（写完不等于已发给对方）',
+    );
+
+    // Fulfill Commitment with actual send Evidence
+    await client.applyAction('FulfillCommitment', 'g12-fulfill-quote', {
+      commitment: quoteCommRef,
+      expectedRevision: quoteCommAfterTaskDone.revision,
+      fulfillmentSummary: '已通过邮件正式发出二期报价单',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-quote-sent' }],
+    });
+    const quoteCommFulfilled = (await client.queryAll('Commitment', { id: quoteCommRef.id }))[0];
+    assert.equal(quoteCommFulfilled.properties.status, 'fulfilled');
+    assert.equal(quoteCommFulfilled.properties.isOpen, false);
+    verifiedCases.push('12.4-q2-q3-reschedule-cancel-isolation-and-commitment-fulfillment');
+
+    // =======================================================================
+    // 12.5 Validation Q4: Matters Portfolio, AI Session Adopted Decision & Waiting-On
+    // =======================================================================
+    const eigosMatterRef = await client.applyAction('UpsertMatter', 'g12-matter-eigos', {
+      dedupeKey: 'eigos-ride-30s',
+      title: '完成 EIGOS 叫车链路 30s 性能验证',
+      matterKind: 'product_initiative',
+      purpose: '将叫车端到端执行延迟稳定压制在 30 秒内',
+      personalRole: '架构决策与验收负责人',
+      status: 'waiting',
+      externalProjectRef: {
+        ontologyOrSystem: 'EIGOS',
+        entityType: 'ProductOntology',
+        externalId: 'eigos-core',
+        displayName: 'EIGOS 智能执行系统',
+        workspacePath: '/Users/proerror/Documents/eigo8',
+      },
+      currentSummary: '已完成并行派单改造，等待沙箱压测凭证',
+      blockingSummary: '等待合作方提供沙箱压测网关凭证',
+      accessScope: 'WORK',
+      participants: [
+        { person: selfRef, role: 'owner', responsibility: '架构拍板', active: true },
+        { person: zhangPartnerRef, role: 'collaborator', responsibility: '提供沙箱环境', active: true },
+      ],
+    });
+
+    await client.applyAction('RecordDecision', 'g12-dec-eigos-30s', {
+      dedupeKey: 'eigos-30s-sla',
+      matter: eigosMatterRef,
+      title: '叫车端到端执行耗时上限锁定为 30 秒',
+      decisionStatement: '采用连接池预热与并行派单，端到端时延硬门槛定为 ≤30s',
+      rationale: '超出 30 秒会显著损伤真实出行体验',
+      basisKind: 'stated',
+      decidedAt: '2026-11-30T16:00:00+08:00',
+      accessScope: 'WORK',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-ai-eigos-30s' }],
+    });
+
+    await client.applyAction('MakeCommitment', 'g12-comm-waiting-sandbox', {
+      dedupeKey: 'zhang-provide-sandbox',
+      promisedBy: zhangPartnerRef,
+      promisedTo: selfRef,
+      matter: eigosMatterRef,
+      title: '老张提供沙箱压测网关凭证',
+      deliverable: '沙箱网关 API Key 与压测白名单',
+      fulfillmentCriteria: '凭证可正常连通沙箱网关',
+      status: 'active',
+      basisKind: 'observed',
+      dueAt: '2026-12-02T12:00:00+08:00',
+      accessScope: 'WORK',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-ai-eigos-30s' }],
+    });
+
+    const portfolio = await client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false });
+    assert.equal(portfolio.count, 1);
+    assert.equal(portfolio.matters[0].adoptedDecisions.length, 1);
+    assert.equal(portfolio.matters[0].waitingOnOthers.length, 1);
+    assert.equal(portfolio.matters[0].waitingOnOthers[0].waitingOnPerson, '老张');
+    verifiedCases.push('12.5-q4-active-matters-adopted-decisions-and-waiting-on-commitments');
+
+    // =======================================================================
+    // 12.6 Preference Governance (Stated vs Inferred) + Polymorphic Interfaces + Evidence Lineage
+    // =======================================================================
+    const statedPref = await client.applyAction('StatePreference', 'g12-pref-mstand', {
+      holder: selfRef,
+      polarity: 'like',
+      subjectKind: 'brand_or_place',
+      subjectKey: 'M_Stand',
+      applicableContext: '日常工作日咖啡选择',
+      statement: '喜欢喝 M Stand',
+      accessScope: 'PRIVATE',
+    });
+    const inferredPref = await client.applyAction('ProposeInferredPreference', 'g12-pref-inferred', {
+      holder: selfRef,
+      polarity: 'prefer',
+      subjectKind: 'food_and_drink',
+      subjectKey: 'late_night_bbq',
+      applicableContext: '周五晚聚餐',
+      statement: '系统根据一次聊天猜测偏好夜宵烧烤',
+      accessScope: 'PRIVATE',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+
+    const statedObj = (await client.queryAll('Preference', { id: statedPref.id }))[0];
+    const inferredObj = (await client.queryAll('Preference', { id: inferredPref.id }))[0];
+    assert.equal(statedObj.properties.status, 'active', '用户直述偏好直接记录为 active');
+    assert.equal(inferredObj.properties.status, 'candidate', '行为推断偏好必须保留 candidate 待核实状态');
+
+    // Reject candidate preference -> subsequent re-inference must NOT resurrect it!
+    await client.applyAction('ReviewCandidatePreference', 'g12-reject-pref', {
+      preference: inferredPref,
+      expectedRevision: inferredObj.revision,
+      decision: 'reject',
+    });
+    await client.applyAction('ProposeInferredPreference', 'g12-pref-inferred-again', {
+      holder: selfRef,
+      polarity: 'prefer',
+      subjectKind: 'food_and_drink',
+      subjectKey: 'late_night_bbq',
+      applicableContext: '周五晚聚餐',
+      statement: '再次推断夜宵烧烤',
+      accessScope: 'PRIVATE',
+      evidenceRefs: [{ type: 'Evidence', id: 'ev-dinner-quote' }],
+    });
+    const afterReinfer = (await client.queryAll('Preference', { id: inferredPref.id }))[0];
+    assert.equal(afterReinfer.properties.status, 'rejected', '已被用户否定的推断偏好不得被自动重新激活');
+
+    // Polymorphic Interface queries (OpenWorkItem & EvidencedRecord)
+    const openWorkItems = await client.queryAll('OpenWorkItem');
+    assert(openWorkItems.length >= 2, 'OpenWorkItem 接口应多态返回开放的 Matter / Commitment / Task');
+    const evidencedRecords = await client.queryAll('EvidencedRecord');
+    assert(evidencedRecords.length >= 5, 'EvidencedRecord 接口应多态返回带依据的 Relationship / Preference / Decision / Commitment');
+
+    // Evidence reverse lineage inspection ("哪些判断依赖这条消息？")
+    const evImpact = await client.evaluateFunction('InspectEvidenceImpact', {
+      evidenceId: 'ev-dinner-quote',
+    });
+    assert.equal(evImpact.supportedRelationships.length, 2);
+    assert.equal(evImpact.supportedPreferences.length, 1);
+    assert.equal(evImpact.supportedCommitments.length, 1);
+    assert.equal(evImpact.supportedEvents.length, 1);
+    verifiedCases.push('12.6-preference-governance-interfaces-and-evidence-reverse-lineage');
+
+    console.log(
+      JSON.stringify(
+        {
+          status: 'PASS',
+          gate: 'Gate 12: Palantir-Standard PersonalOntology v1.0.0 Full Contract & Acceptance Suite',
+          definitionDigest: model.digest,
+          verifiedCases,
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    if (server) await new Promise(r => server.close(r));
+    await db.query(`DROP SCHEMA IF EXISTS ${testSchema} CASCADE`).catch(() => {});
+    await db.close();
+    await rm(tmpBuildDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+main().catch(err => {
+  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+  process.exit(1);
+});

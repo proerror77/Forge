@@ -202,11 +202,11 @@ async function dispatchSelfNotification(personalClient, { dedupeKey, title, mark
     return { mode: 'dry-run', dispatched: false, dedupeKey, title, preview: markdown.slice(0, 600) };
   }
   const refObj = await personalClient.action(
-    'RequestPersonalSelfAction',
+    'RequestSelfSync',
     `self-notify-${dedupeKey}`,
     {
-      dedupeKey,
-      name: title.slice(0, 140),
+      syncRecordId: dedupeKey,
+      title: title.slice(0, 140),
       connector: 'feishu_im',
       operation: 'self_notify',
       targetSummary: `本人飞书自提醒：${title}`.slice(0, 200),
@@ -214,6 +214,7 @@ async function dispatchSelfNotification(personalClient, { dedupeKey, title, mark
         userId: SELF_FEISHU_USER_ID,
         markdown: markdown.slice(0, 7200),
       }),
+      accessScope: 'PRIVATE',
     },
   );
   return { mode: 'apply', dispatched: true, dispatchId: refObj.id, dedupeKey, title };
@@ -275,34 +276,42 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
   }
 
   const deliveries = [];
+  let cachedEvents = null;
   for (const item of upcoming) {
     let enrichedMd = item.line;
     try {
-      const brief = await personalClient.fn('GetScheduleBriefing', {
-        ...(item.eventId ? { externalCalendarEventId: item.eventId } : {}),
-        titleQuery: item.summary,
-      });
-      if (brief?.found) {
+      if (!cachedEvents) {
+        const listed = await personalClient.fn('ListEvents', { includeCancelled: false });
+        cachedEvents = listed?.items ?? [];
+      }
+      const matchedEvent = cachedEvents.find(
+        ev =>
+          (item.eventId && ev.externalCalendarEventId === item.eventId) ||
+          (item.summary && ev.title && (ev.title.includes(item.summary) || item.summary.includes(ev.title))),
+      );
+      if (matchedEvent) {
+        const impact = await personalClient.fn('AnalyzeEventContextAndImpact', {
+          eventId: matchedEvent.id,
+        });
         const extra = [];
-        const v = brief.schedule?.venue;
-        if (v) {
+        const v = impact.event?.venue;
+        if (v?.placeName) {
           const addr = [v.area, v.address].filter(Boolean).join(' · ');
-          const note = v.venueNotes ? `｜${v.venueNotes}` : '';
-          if (addr || note) extra.push(`📍 **地点**：${v.placeName}${addr ? `（${addr}）` : ''}${note}`);
+          const note = v.notes ? `｜${v.notes}` : '';
+          extra.push(`📍 **地点**：${v.placeName}${addr ? `（${addr}）` : ''}${note}`);
+        } else if (impact.event?.locationText) {
+          extra.push(`📍 **地点**：${impact.event.locationText}（状态：${impact.event.locationStatus}）`);
         }
-        if (Array.isArray(brief.participantBriefs) && brief.participantBriefs.length > 0) {
-          extra.push('🤝 **见面小抄（同行人关系、近况与切入话题）**');
-          for (const p of brief.participantBriefs.slice(0, 5)) {
-            const roleTag = p.role ? `/${p.role}` : '';
-            const relNote = p.relationHighlights?.[0] ? `｜关系：${p.relationHighlights[0]}` : '';
-            const topics = p.profile?.sharedTopics ? `｜共同话题：${p.profile.sharedTopics.slice(0, 60)}` : '';
-            const lifeCtx = p.profile?.currentLifeContext || p.interactionSummary;
-            const cue = p.profile?.nextCatchupCue;
-            extra.push(
-              `- **${p.name}**（${p.relationship}${roleTag}）${relNote}${topics}` +
-              `${lifeCtx ? `\n  · 近况：${String(lifeCtx).slice(0, 90)}` : ''}` +
-              `${cue ? `\n  · 可聊切入点：${String(cue).slice(0, 90)}` : ''}`,
-            );
+        extra.push(`🧭 **活动性质**：${impact.inferredNature}${impact.matter ? `｜关联事项：${impact.matter.title}` : ''}`);
+        const nonSelf = (impact.participantsWithRelationships ?? []).filter(p => !p.isSelf);
+        if (nonSelf.length > 0) {
+          extra.push('🤝 **参与人多语境关系**');
+          for (const p of nonSelf.slice(0, 5)) {
+            const relSummary =
+              (p.relationships ?? [])
+                .map(r => `${r.relationshipType}@${r.contextScope}`)
+                .join('、') || '已关联参与人';
+            extra.push(`- **${p.name}**（${relSummary}）`);
           }
         }
         if (extra.length > 0) {
@@ -444,8 +453,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   const endIso = formatBeijingIso(Date.parse(startIso) + 48 * 3600_000);
 
   const [
-    personalOverview,
-    personalPendingDispatches,
+    personalBriefing,
+    personalPendingSyncs,
     subsItems,
     quarkStats,
     companyOverview,
@@ -454,8 +463,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     calRes,
     taskRes,
   ] = await Promise.all([
-    personalClient.fn('GetPersonalLifeOverview', {}),
-    personalClient.fn('ListPersonalExternalDispatches', { status: 'pending_approval' }),
+    personalClient.fn('GetPersonalDailyBriefing', { referenceTime: formatBeijingIso(nowDate) }),
+    personalClient.fn('ListExternalSyncRecords', { status: 'pending_approval' }),
     readSubscriptionsLedger(opts.subsLedgerPath),
     readQuarkTrackerStats(opts.showsJsonPath),
     companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
@@ -497,11 +506,19 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人社交 CRM 与行程（PersonalLife 0.5.0）');
-  const c = personalOverview.counts ?? {};
+  md.push('', '### 3. 个人本体（PersonalOntology v1.0.0：事项 · 承诺 · 活动）');
   md.push(
-    `- 社交图谱：**${c.contacts ?? 0}** 人 / **${c.contactConnections ?? 0}** 条关系 / **${c.circles ?? 0}** 个圈子｜私人行程：**${c.activeSchedules ?? 0}** 场活跃｜个人待办：**${c.openTasks ?? 0}** 项｜待批外部动作：**${personalPendingDispatches.count ?? 0}**`,
+    `- 推进中事项：**${(personalBriefing.activeMatters ?? []).length}** 项｜我方待履约承诺：**${(personalBriefing.myDueCommitments ?? []).length}** 项｜等他人兑现：**${(personalBriefing.waitingOnOthersCommitments ?? []).length}** 项｜开放任务：**${(personalBriefing.openTasks ?? []).length}** 项｜待批外部动作：**${personalPendingSyncs.count ?? 0}**`,
   );
+  for (const m of (personalBriefing.activeMatters ?? []).slice(0, 4)) {
+    md.push(`  · [事项] ${m.title}（状态：${m.status}）`);
+  }
+  for (const c of (personalBriefing.myDueCommitments ?? []).slice(0, 4)) {
+    md.push(`  · [承诺->${c.promisedToName ?? '对方'}] ${c.title}${c.dueAt ? `（期限 ${String(c.dueAt).slice(5, 16).replace('T', ' ')}）` : ''}`);
+  }
+  for (const w of (personalBriefing.waitingOnOthersCommitments ?? []).slice(0, 4)) {
+    md.push(`  · [等待<-${w.promisedByName ?? '对方'}] ${w.title}`);
+  }
 
   const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
   md.push('', '### 4. 独立个人运维任务（订阅巡检 / 夸克追剧）');

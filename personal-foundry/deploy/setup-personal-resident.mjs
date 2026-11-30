@@ -15,7 +15,7 @@ const DEFAULT_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry
 const DEFAULT_HOME_DIR = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
 const COMPANY_HOME_DIR = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
 
-const PERSONAL_PG_SCHEMA = 'eigos_personal_v050';
+const PERSONAL_PG_SCHEMA = 'eigos_personal_v100';
 const GATEWAY_HOST = '127.0.0.1';
 const GATEWAY_PORT = 4781;
 const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
@@ -344,21 +344,21 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     return data;
   };
 
-  // Provision Workflow: ExecuteApprovedPersonalDispatchWorkflow
-  const wfName = 'ExecuteApprovedPersonalDispatchWorkflow';
+  // Provision Workflow: ExecuteApprovedExternalSyncWorkflow
+  const wfName = 'ExecuteApprovedExternalSyncWorkflow';
   const existingWfs = await call('/ontology/services/workflows', {});
   let wf = (existingWfs.items ?? []).find(w => w.name === wfName);
   if (!wf) {
     wf = await call('/ontology/services/save_workflow', {
       revision: 0,
       name: wfName,
-      description: '当个人 Tier 2 外部动作单获批（approved）时自动调用 ExecuteApprovedPersonalDispatch 入盒执行 Effect',
+      description: '当个人 Tier 2 外部动作单获批（approved）时自动调用 ExecuteApprovedExternalSync 入盒执行 Effect',
       steps: [
         {
-          name: 'ExecuteApprovedPersonalDispatchStep',
-          action: 'ExecuteApprovedPersonalDispatch',
+          name: 'ExecuteApprovedExternalSyncStep',
+          action: 'ExecuteApprovedExternalSync',
           input: {
-            dispatch: { object: true },
+            syncRecord: { object: true },
             expectedRevision: { property: '$revision' },
           },
         },
@@ -367,19 +367,19 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
   }
   const pubList = await call('/ontology/services/published_workflows', {});
   let published = (pubList.items ?? []).find(
-    w => w.id === wf.id && w.revision === wf.revision && w.targetType === 'PersonalExternalDispatch',
+    w => w.id === wf.id && w.revision === wf.revision && w.targetType === 'ExternalSyncRecord',
   );
   if (!published) {
     await call('/ontology/services/publish_workflow', {
       id: wf.id,
       revision: wf.revision,
-      targetType: 'PersonalExternalDispatch',
+      targetType: 'ExternalSyncRecord',
     });
-    published = { id: wf.id, revision: wf.revision, targetType: 'PersonalExternalDispatch' };
+    published = { id: wf.id, revision: wf.revision, targetType: 'ExternalSyncRecord' };
   }
 
-  // Provision Process Rule: PersonalExternalDispatchStatusLog entering 'approved' -> ExecuteApprovedPersonalDispatchWorkflow
-  const ruleName = 'ApprovedPersonalExternalDispatchRule';
+  // Provision Process Rule: ExternalSyncRecordStatusLog entering 'approved' -> ExecuteApprovedExternalSyncWorkflow
+  const ruleName = 'ApprovedExternalSyncRule';
   const rulesRes = await call('/ontology/services/rules', {});
   let rule = (rulesRes.items ?? []).find(r => r.name === ruleName);
   if (!rule) {
@@ -388,7 +388,7 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
       name: ruleName,
       enabled: true,
       process: {
-        type: 'PersonalExternalDispatchStatusLog',
+        type: 'ExternalSyncRecordStatusLog',
         to: 'approved',
       },
       workflow: published.id,
@@ -544,7 +544,7 @@ async function main() {
       homeDir: opts.homeDir,
       publicUrl: PUBLIC_URL,
       scriptRelPath: 'sync/sync-personal-life.mjs',
-      defaultArgs: ['--apply', '--days', '3'],
+      defaultArgs: ['--apply', '--days', '7'],
     }),
     0o700,
   );
@@ -602,6 +602,10 @@ async function main() {
 
     await setGrants(db, PERSONAL_OWNER, [
       ...businessGrants(model),
+      ...model.resolvedDocument.dataSources.map(ds => ({
+        resource: resource(ontologyId, 'datasource', ds.apiName),
+        permission: 'ingest_source',
+      })),
       { resource: ontologyId, permission: 'edit_definition' },
       { resource: ontologyId, permission: 'manage_definition' },
     ]);
@@ -622,8 +626,8 @@ async function main() {
         'ApproveScenarioReview',
         'ApproveAndMergeScenarioReview',
         'RejectScenarioReview',
-        'ApprovePersonalExternalDispatch',
-        'RejectPersonalExternalDispatch',
+        'ApproveExternalSync',
+        'RejectExternalSync',
       ]
         .filter(name => model.actions.has(name))
         .map(name => ({
