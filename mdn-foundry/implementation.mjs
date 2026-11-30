@@ -1,8 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // Shared State Machine Transition Tables (Single Source of Truth for Machinery & Guards)
@@ -51,6 +55,13 @@ export const SCHEDULE_EVENT_LEGAL_TRANSITIONS = new Map([
   ['synced', new Set(['completed', 'cancelled'])],
   ['completed', new Set()],
   ['cancelled', new Set()],
+]);
+
+export const EXTERNAL_DISPATCH_TERMINAL_STATUSES = new Set([
+  'dispatched',
+  'failed',
+  'rejected',
+  'cancelled',
 ]);
 
 const CRM_RESERVED_ID_PREFIXES = Object.freeze(['org-acc_', 'org-par_', 'person-con_']);
@@ -2551,6 +2562,779 @@ async function listUpcomingCompanySchedules({
 }
 
 // ---------------------------------------------------------------------------
+// Governed External Actions (Feishu + Google Workspace) & Native Foundry Effects
+// ---------------------------------------------------------------------------
+
+const TIER1_SELF_OPERATIONS = new Set([
+  'calendar_create',
+  'calendar_update',
+  'calendar_delete',
+  'task_create',
+  'task_complete',
+  'task_reopen',
+  'mail_draft',
+  'doc_create',
+  'drive_create_folder',
+]);
+
+const TIER2_HITL_OPERATIONS = new Set([
+  'calendar_invite',
+  'mail_send',
+  'im_send',
+  'drive_share',
+]);
+
+const CONNECTOR_ALLOWED_OPS = new Map([
+  ['feishu_calendar', new Set(['calendar_create', 'calendar_update', 'calendar_delete', 'calendar_invite'])],
+  ['feishu_task', new Set(['task_create', 'task_complete', 'task_reopen'])],
+  ['feishu_mail', new Set(['mail_draft', 'mail_send'])],
+  ['feishu_im', new Set(['im_send'])],
+  ['feishu_docs', new Set(['doc_create'])],
+  ['feishu_drive', new Set(['drive_create_folder', 'drive_share'])],
+  ['gws_calendar', new Set(['calendar_create', 'calendar_update', 'calendar_delete', 'calendar_invite'])],
+  ['gws_gmail', new Set(['mail_draft', 'mail_send'])],
+  ['gws_drive', new Set(['drive_create_folder', 'drive_share'])],
+]);
+
+function makeExternalDispatchId(dedupeKey) {
+  const cleaned = String(dedupeKey ?? '').trim();
+  if (!cleaned || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(cleaned)) {
+    throw new Error('外部动作 dedupeKey 格式不合法');
+  }
+  const candidate = cleaned.startsWith('ext-') ? cleaned : `ext-${cleaned}`;
+  return candidate.slice(0, 80);
+}
+
+function resolveEffectHandlerName(connector) {
+  return String(connector).startsWith('gws_') ? 'GwsConnectorEffect' : 'FeishuConnectorEffect';
+}
+
+function parseAndValidateExternalPayload(connector, operation, payloadJson, expectedTier) {
+  const allowedOps = CONNECTOR_ALLOWED_OPS.get(connector);
+  if (!allowedOps || !allowedOps.has(operation)) {
+    throw new Error(`连接器 ${connector} 不支持操作 ${operation}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(String(payloadJson ?? ''));
+  } catch {
+    throw new Error('payloadJson 必须是合法的 JSON 对象字符串');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('payloadJson 必须解析为 JSON 对象');
+  }
+  const hasExternalAttendees =
+    (Array.isArray(parsed.attendeeIds) && parsed.attendeeIds.length > 0) ||
+    (Array.isArray(parsed.attendees) && parsed.attendees.length > 0);
+  if (expectedTier === 'tier1_auto') {
+    if (!TIER1_SELF_OPERATIONS.has(operation)) {
+      throw new Error(`操作 ${operation} 属于 Tier 2 高风险对外动作，禁止通过 RequestSelfExternalAction 直接执行，必须先走 StageExternalDispatch 审批`);
+    }
+    if ((operation === 'calendar_create' || operation === 'calendar_update') && hasExternalAttendees) {
+      throw new Error('包含外部参会人的日历邀请属于 Tier 2 高风险动作，请改用 StageExternalDispatch(operation="calendar_invite")');
+    }
+  } else if (expectedTier === 'tier2_hitl') {
+    if (!TIER2_HITL_OPERATIONS.has(operation) && !TIER1_SELF_OPERATIONS.has(operation)) {
+      throw new Error(`未知外部操作 ${operation}`);
+    }
+  }
+  return parsed;
+}
+
+function buildEffectCallbackMeta(dispatchId, scheduleEventId = null, connector = '') {
+  const homeDir = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+  const gatewayUrl = (process.env.PUBLIC_URL || process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+  return {
+    homeDir,
+    gatewayUrl,
+    dispatchId,
+    scheduleEventId,
+    connector,
+    receiptAction: 'RecordExternalDispatchReceipt',
+  };
+}
+
+function requestSelfExternalAction({
+  dedupeKey,
+  name,
+  connector,
+  operation,
+  targetSummary,
+  payloadJson,
+  ownerPerson,
+  dataScope,
+  organization,
+  opportunity,
+  project,
+  scheduleEvent,
+  ...provenance
+}, context) {
+  const parsedPayload = parseAndValidateExternalPayload(connector, operation, payloadJson, 'tier1_auto');
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName || /^\[(?:私人|个人|private)\]/i.test(cleanName)) {
+    throw new Error('MDNCompany 外部动作单仅允许公司业务动作，私人事务须走独立个人本体 PersonalLife');
+  }
+  const dispatchId = makeExternalDispatchId(dedupeKey);
+  const dispatchRef = ref('ExternalDispatch', dispatchId);
+  const effectHandler = resolveEffectHandlerName(connector);
+
+  return context.edit(dispatchRef, async graph => {
+    await graph.read(ownerPerson);
+    if (organization) await graph.read(organization);
+    if (opportunity) await graph.read(opportunity);
+    if (project) await graph.read(project);
+    if (scheduleEvent) await graph.read(scheduleEvent);
+
+    const [prior] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    if (prior) {
+      return;
+    }
+
+    await graph.create(dispatchRef, withCreateTimestamps({
+      id: dispatchId,
+      name: cleanName,
+      connector,
+      operation,
+      governanceTier: 'tier1_auto',
+      status: 'queued',
+      targetSummary: String(targetSummary).trim(),
+      payloadJson: JSON.stringify(parsedPayload),
+      dataScope: dataScope ?? 'company_internal',
+      dedupeKey,
+      sourceSystem: provenance.sourceSystem ?? connector,
+      sourceId: provenance.sourceId ?? dedupeKey,
+      sourceVersion: provenance.sourceVersion,
+      occurredAt: provenance.occurredAt,
+      confirmationState: provenance.confirmationState ?? 'confirmed',
+    }));
+
+    await linkBatch(graph, [
+      { type: 'ExternalDispatchOwner', from: dispatchRef, to: ownerPerson },
+      organization && { type: 'ExternalDispatchOrganization', from: dispatchRef, to: organization },
+      opportunity && { type: 'ExternalDispatchOpportunity', from: dispatchRef, to: opportunity },
+      project && { type: 'ExternalDispatchProject', from: dispatchRef, to: project },
+      scheduleEvent && { type: 'ExternalDispatchScheduleEvent', from: dispatchRef, to: scheduleEvent },
+    ]);
+
+    if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
+      context.deferEffect({
+        name: `dispatch_${dispatchId}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
+        handler: effectHandler,
+        payload: {
+          dispatchId,
+          connector,
+          operation,
+          governanceTier: 'tier1_auto',
+          args: parsedPayload,
+          callback: buildEffectCallbackMeta(dispatchId, scheduleEvent?.id ?? null, connector),
+        },
+      });
+    }
+  });
+}
+
+function stageExternalDispatch({
+  dedupeKey,
+  name,
+  connector,
+  operation,
+  targetSummary,
+  payloadJson,
+  ownerPerson,
+  dataScope,
+  organization,
+  opportunity,
+  project,
+  scheduleEvent,
+  ...provenance
+}, context) {
+  const parsedPayload = parseAndValidateExternalPayload(connector, operation, payloadJson, 'tier2_hitl');
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName || /^\[(?:私人|个人|private)\]/i.test(cleanName)) {
+    throw new Error('MDNCompany 外部动作单仅允许公司业务动作，私人事务须走独立个人本体 PersonalLife');
+  }
+  const dispatchId = makeExternalDispatchId(dedupeKey);
+  const dispatchRef = ref('ExternalDispatch', dispatchId);
+
+  return context.edit(dispatchRef, async graph => {
+    await graph.read(ownerPerson);
+    if (organization) await graph.read(organization);
+    if (opportunity) await graph.read(opportunity);
+    if (project) await graph.read(project);
+    if (scheduleEvent) await graph.read(scheduleEvent);
+
+    const [prior] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    if (prior) return;
+
+    // ZERO deferEffect here — Tier 2 MUST be explicitly approved before any external side effect is enqueued!
+    await graph.create(dispatchRef, withCreateTimestamps({
+      id: dispatchId,
+      name: cleanName,
+      connector,
+      operation,
+      governanceTier: 'tier2_hitl',
+      status: 'pending_approval',
+      targetSummary: String(targetSummary).trim(),
+      payloadJson: JSON.stringify(parsedPayload),
+      dataScope: dataScope ?? 'company_internal',
+      dedupeKey,
+      sourceSystem: provenance.sourceSystem ?? connector,
+      sourceId: provenance.sourceId ?? dedupeKey,
+      sourceVersion: provenance.sourceVersion,
+      occurredAt: provenance.occurredAt,
+      confirmationState: provenance.confirmationState ?? 'provisional',
+    }));
+
+    await linkBatch(graph, [
+      { type: 'ExternalDispatchOwner', from: dispatchRef, to: ownerPerson },
+      organization && { type: 'ExternalDispatchOrganization', from: dispatchRef, to: organization },
+      opportunity && { type: 'ExternalDispatchOpportunity', from: dispatchRef, to: opportunity },
+      project && { type: 'ExternalDispatchProject', from: dispatchRef, to: project },
+      scheduleEvent && { type: 'ExternalDispatchScheduleEvent', from: dispatchRef, to: scheduleEvent },
+    ]);
+  });
+}
+
+async function canApproveExternalDispatch({ dispatch }, { objects }) {
+  const row = await objects.read(dispatch);
+  return row.properties.status === 'pending_approval';
+}
+
+function approveExternalDispatch({ dispatch, expectedRevision, approvalNote }, context) {
+  return context.edit(dispatch, async graph => {
+    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
+      status: 'approved',
+      approvalNote: approvalNote ?? `Approved by ${actorId(context)}`,
+      confirmationState: 'confirmed',
+    }));
+  });
+}
+
+async function canRejectExternalDispatch({ dispatch }, { objects }) {
+  const row = await objects.read(dispatch);
+  return row.properties.status === 'pending_approval' || row.properties.status === 'draft';
+}
+
+function rejectExternalDispatch({ dispatch, expectedRevision, approvalNote }, context) {
+  return context.edit(dispatch, async graph => {
+    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
+      status: 'rejected',
+      approvalNote,
+      confirmationState: 'revoked',
+    }));
+  });
+}
+
+async function canExecuteApprovedExternalDispatch({ dispatch }, { objects }) {
+  const row = await objects.read(dispatch);
+  return row.properties.status === 'approved';
+}
+
+function executeApprovedExternalDispatch({ dispatch, expectedRevision }, context) {
+  return context.edit(dispatch, async graph => {
+    const row = await graph.read(dispatch);
+    if (row.properties.status !== 'approved') {
+      throw new Error('外部动作单尚未处于 approved 状态，拒绝执行');
+    }
+    const [linkedSchedule] = await graph.follow(dispatch, 'scheduleEvent');
+    const parsedPayload = JSON.parse(row.properties.payloadJson);
+    const effectHandler = resolveEffectHandlerName(row.properties.connector);
+
+    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
+      status: 'queued',
+    }));
+
+    if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
+      context.deferEffect({
+        name: `dispatch_${row.ref.id}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
+        handler: effectHandler,
+        payload: {
+          dispatchId: row.ref.id,
+          connector: row.properties.connector,
+          operation: row.properties.operation,
+          governanceTier: row.properties.governanceTier,
+          args: parsedPayload,
+          callback: buildEffectCallbackMeta(row.ref.id, linkedSchedule?.ref.id ?? null, row.properties.connector),
+        },
+      });
+    }
+  });
+}
+
+function recordExternalDispatchReceipt({
+  dispatch,
+  expectedRevision,
+  status,
+  externalResourceId,
+  dispatchReceipt,
+}, context) {
+  return context.edit(dispatch, async graph => {
+    const row = await graph.read(dispatch);
+    if (row.properties.status !== 'queued') {
+      return;
+    }
+    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
+      status,
+      externalResourceId,
+      dispatchReceipt,
+    }));
+
+    // Auto-reconcile linked ScheduleEvent when a calendar create/delete effect completes!
+    const [linkedSchedule] = await graph.follow(dispatch, 'scheduleEvent');
+    if (linkedSchedule && status === 'dispatched') {
+      const op = row.properties.operation;
+      const provider = row.properties.connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
+      if ((op === 'calendar_create' || op === 'calendar_invite') && externalResourceId) {
+        const curStatus = linkedSchedule.properties.status;
+        const nextStatus = curStatus === 'tentative' || curStatus === 'confirmed' ? 'synced' : undefined;
+        await graph.edit(linkedSchedule.ref, linkedSchedule.revision, withUpdatedAt({
+          externalCalendarProvider: provider,
+          externalCalendarEventId: externalResourceId,
+          calendarSyncState: 'synced',
+          ...(nextStatus ? { status: nextStatus } : {}),
+        }));
+      } else if (op === 'calendar_delete' && linkedSchedule.properties.status !== 'cancelled' && linkedSchedule.properties.status !== 'completed') {
+        await graph.edit(linkedSchedule.ref, linkedSchedule.revision, withUpdatedAt({
+          status: 'cancelled',
+          calendarSyncState: 'skipped',
+        }));
+      }
+    }
+  });
+}
+
+async function listExternalDispatches({ connector, governanceTier, status } = {}, { objects }) {
+  const where = compact({ connector, governanceTier, status });
+  const rows = await objects.queryAll({
+    type: 'ExternalDispatch',
+    ...(Object.keys(where).length > 0 ? { where } : {}),
+  });
+  const [ownersByRow, orgsByRow, oppsByRow, projsByRow, schedsByRow] = await allOrSerial([
+    () => batchFollow(objects, rows, 'ownerPerson'),
+    () => batchFollow(objects, rows, 'organization'),
+    () => batchFollow(objects, rows, 'opportunity'),
+    () => batchFollow(objects, rows, 'project'),
+    () => batchFollow(objects, rows, 'scheduleEvent'),
+  ]);
+
+  let pendingApprovalCount = 0;
+  let queuedCount = 0;
+  let dispatchedCount = 0;
+  const items = rows.map(row => {
+    const p = row.properties;
+    if (p.status === 'pending_approval') pendingApprovalCount += 1;
+    else if (p.status === 'queued') queuedCount += 1;
+    else if (p.status === 'dispatched') dispatchedCount += 1;
+    const owner = ownersByRow.get(row.ref.id)?.[0] ?? null;
+    const org = orgsByRow.get(row.ref.id)?.[0] ?? null;
+    const opp = oppsByRow.get(row.ref.id)?.[0] ?? null;
+    const proj = projsByRow.get(row.ref.id)?.[0] ?? null;
+    const sched = schedsByRow.get(row.ref.id)?.[0] ?? null;
+    return {
+      id: row.ref.id,
+      ref: row.ref,
+      name: p.name,
+      connector: p.connector,
+      operation: p.operation,
+      governanceTier: p.governanceTier,
+      status: p.status,
+      targetSummary: p.targetSummary,
+      payloadJson: p.payloadJson,
+      externalResourceId: p.externalResourceId ?? null,
+      approvalNote: p.approvalNote ?? null,
+      dispatchReceipt: p.dispatchReceipt ?? null,
+      dataScope: p.dataScope,
+      dedupeKey: p.dedupeKey,
+      ownerPersonId: owner?.ref.id ?? null,
+      ownerPersonRef: owner?.ref ?? null,
+      organizationId: org?.ref.id ?? null,
+      organizationRef: org?.ref ?? null,
+      opportunityId: opp?.ref.id ?? null,
+      opportunityRef: opp?.ref ?? null,
+      projectId: proj?.ref.id ?? null,
+      projectRef: proj?.ref ?? null,
+      scheduleEventId: sched?.ref.id ?? null,
+      scheduleEventRef: sched?.ref ?? null,
+      recordedAt: p.recordedAt ?? null,
+      updatedAt: p.updatedAt ?? null,
+      revision: row.revision,
+    };
+  });
+  items.sort((a, b) => (b.recordedAt ?? '').localeCompare(a.recordedAt ?? '') || a.id.localeCompare(b.id));
+  return { count: items.length, pendingApprovalCount, queuedCount, dispatchedCount, items };
+}
+
+// ---------------------------------------------------------------------------
+// Native Transactional Effect Dispatchers (Executed by Foundry indexer ONLY!)
+// ---------------------------------------------------------------------------
+
+function buildConnectorExecEnv() {
+  const home = homedir();
+  const extraPaths = [
+    join(home, '.local', 'bin'),
+    join(home, '.nvm', 'versions', 'node', 'v24.11.1', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+  ];
+  const current = process.env.PATH ?? '';
+  const merged = [...new Set([...current.split(':').filter(Boolean), ...extraPaths])].join(':');
+  return {
+    ...process.env,
+    HOME: process.env.HOME || home,
+    PATH: merged,
+    LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+    LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+  };
+}
+
+function parseJsonBestEffort(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return {};
+  try {
+    return JSON.parse(s);
+  } catch {
+    const a = s.indexOf('{');
+    const b = s.lastIndexOf('}');
+    if (a >= 0 && b > a) {
+      try { return JSON.parse(s.slice(a, b + 1)); } catch { return {}; }
+    }
+    return {};
+  }
+}
+
+function resolveCallbackOperatorToken(homeDir) {
+  if (process.env.MDN_EFFECT_CALLBACK_TOKEN?.trim()) return process.env.MDN_EFFECT_CALLBACK_TOKEN.trim();
+  try {
+    const tokensPath = join(homeDir, 'tokens.json');
+    if (existsSync(tokensPath)) {
+      const doc = JSON.parse(readFileSync(tokensPath, 'utf8'));
+      const tok = doc?.tokens?.operator?.token ?? null;
+      if (typeof tok === 'string' && tok.length >= 16) return tok;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function reportDispatchReceipt(callbackMeta, { status, externalResourceId, dispatchReceipt }, signal) {
+  if (!callbackMeta || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') return;
+  const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || callbackMeta.gatewayUrl || '').replace(/\/+$/, '');
+  const token = resolveCallbackOperatorToken(callbackMeta.homeDir);
+  if (!gatewayUrl || !token) return;
+  try {
+    const queryRes = await fetch(`${gatewayUrl}/ontology/query`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: { type: 'ExternalDispatch', where: { id: callbackMeta.dispatchId } },
+      }),
+      signal,
+    });
+    if (!queryRes.ok) return;
+    const queryBody = await queryRes.json();
+    const row = queryBody?.items?.[0];
+    if (!row?.revision) return;
+    await fetch(`${gatewayUrl}/ontology/actions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action: callbackMeta.receiptAction || 'RecordExternalDispatchReceipt',
+        requestId: `eff-rcpt-${callbackMeta.dispatchId}-${row.revision}`,
+        input: compact({
+          dispatch: { type: 'ExternalDispatch', id: callbackMeta.dispatchId },
+          expectedRevision: row.revision,
+          status,
+          externalResourceId: externalResourceId ? String(externalResourceId).slice(0, 180) : undefined,
+          dispatchReceipt: dispatchReceipt ? String(dispatchReceipt).slice(0, 1800) : undefined,
+        }),
+      }),
+      signal,
+    });
+  } catch {
+    // Non-fatal callback error; action_effects table still holds authoritative completion state
+  }
+}
+
+async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
+  const { operation, args = {}, callback } = payload ?? {};
+  const env = buildConnectorExecEnv();
+  const calId = args.calendarId || 'primary';
+  let cliArgs;
+
+  switch (operation) {
+    case 'calendar_create':
+    case 'calendar_invite': {
+      cliArgs = [
+        'calendar', '+create', '--as', 'user', '--calendar-id', calId,
+        '--summary', String(args.summary ?? ''),
+        '--start', String(args.startAt ?? args.start ?? ''),
+        '--end', String(args.endAt ?? args.end ?? ''),
+      ];
+      if (args.description) cliArgs.push('--description', String(args.description));
+      if (operation === 'calendar_invite' && Array.isArray(args.attendeeIds) && args.attendeeIds.length > 0) {
+        cliArgs.push('--attendee-ids', args.attendeeIds.join(','));
+      }
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'calendar_update': {
+      cliArgs = ['calendar', '+update', '--as', 'user', '--calendar-id', calId, '--event-id', String(args.eventId ?? '')];
+      if (args.summary) cliArgs.push('--summary', String(args.summary));
+      if (args.startAt && args.endAt) cliArgs.push('--start', String(args.startAt), '--end', String(args.endAt));
+      if (args.description) cliArgs.push('--description', String(args.description));
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'calendar_delete': {
+      cliArgs = [
+        'calendar', '+delete', '--as', 'user', '--calendar-id', calId,
+        '--event-id', String(args.eventId ?? ''), '--yes', '--format', 'json',
+      ];
+      break;
+    }
+    case 'task_create': {
+      cliArgs = [
+        'task', '+create', '--as', 'user',
+        '--summary', String(args.summary ?? ''),
+        '--idempotency-key', String(idempotencyKey ?? '').slice(0, 48),
+      ];
+      if (args.description) cliArgs.push('--description', String(args.description));
+      if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
+      if (args.tasklistId) cliArgs.push('--tasklist-id', String(args.tasklistId));
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'task_complete': {
+      cliArgs = ['task', '+complete', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+      break;
+    }
+    case 'task_reopen': {
+      cliArgs = ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+      break;
+    }
+    case 'mail_draft':
+    case 'mail_send': {
+      cliArgs = [
+        'mail', operation === 'mail_send' ? '+send' : '+draft-create', '--as', 'user',
+        '--subject', String(args.subject ?? ''),
+        '--body', String(args.body ?? ''),
+      ];
+      const toList = Array.isArray(args.to) ? args.to : (args.to ? [args.to] : []);
+      for (const addr of toList) cliArgs.push('--to', String(addr));
+      const ccList = Array.isArray(args.cc) ? args.cc : (args.cc ? [args.cc] : []);
+      for (const addr of ccList) cliArgs.push('--cc', String(addr));
+      if (operation === 'mail_send') cliArgs.push('--confirm-send');
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'im_send': {
+      cliArgs = ['im', '+messages-send', '--as', 'user'];
+      if (args.chatId) cliArgs.push('--chat-id', String(args.chatId));
+      else if (args.userId) cliArgs.push('--user-id', String(args.userId));
+      else throw new Error('im_send 缺少 chatId 或 userId');
+      if (args.markdown) cliArgs.push('--markdown', String(args.markdown));
+      else cliArgs.push('--text', String(args.text ?? ''));
+      cliArgs.push('--idempotency-key', String(idempotencyKey ?? '').slice(0, 48), '--format', 'json');
+      break;
+    }
+    case 'doc_create': {
+      cliArgs = ['docs', '+create', '--as', 'user', '--title', String(args.title ?? '')];
+      if (args.content) cliArgs.push('--content', String(args.content));
+      if (args.parentToken) cliArgs.push('--parent-token', String(args.parentToken));
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'drive_create_folder': {
+      cliArgs = ['drive', '+create-folder', '--as', 'user', '--name', String(args.name ?? '')];
+      if (args.parentToken) cliArgs.push('--parent-token', String(args.parentToken));
+      cliArgs.push('--format', 'json');
+      break;
+    }
+    case 'drive_share': {
+      cliArgs = [
+        'drive', '+member-add', '--as', 'user',
+        '--token', String(args.token ?? ''),
+        '--member-id', String(args.memberId ?? ''),
+        '--perm', String(args.perm ?? 'view'),
+        '--format', 'json',
+      ];
+      break;
+    }
+    default:
+      throw new Error(`FeishuConnectorEffect 不支持的操作: ${operation}`);
+  }
+
+  try {
+    const { stdout } = await execFileAsync('lark-cli', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
+    const parsed = parseJsonBestEffort(stdout);
+    const resourceId =
+      parsed?.data?.event?.event_id ??
+      parsed?.data?.event_id ??
+      parsed?.data?.task?.guid ??
+      parsed?.data?.guid ??
+      parsed?.data?.draft_id ??
+      parsed?.data?.message_id ??
+      parsed?.data?.document?.document_id ??
+      parsed?.data?.document_id ??
+      parsed?.data?.token ??
+      parsed?.data?.file_token ??
+      args.eventId ??
+      args.taskId ??
+      args.token ??
+      `feishu:${operation}:${String(idempotencyKey ?? '').slice(0, 16)}`;
+    await reportDispatchReceipt(callback, {
+      status: 'dispatched',
+      externalResourceId: String(resourceId),
+      dispatchReceipt: `Feishu ${operation} succeeded (${String(resourceId)})`,
+    }, signal);
+    return 'completed';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await reportDispatchReceipt(callback, {
+      status: 'failed',
+      dispatchReceipt: `Feishu ${operation} failed: ${msg.slice(0, 300)}`,
+    }, signal);
+    throw err;
+  }
+}
+
+function buildRawRfc2822Email({ to, cc, subject, body }) {
+  const toLine = Array.isArray(to) ? to.join(', ') : String(to ?? '');
+  const ccLine = Array.isArray(cc) && cc.length > 0 ? cc.join(', ') : (typeof cc === 'string' && cc ? cc : '');
+  const encodedSubj = `=?UTF-8?B?${Buffer.from(String(subject ?? ''), 'utf8').toString('base64')}?=`;
+  const headers = [
+    `To: ${toLine}`,
+    ...(ccLine ? [`Cc: ${ccLine}`] : []),
+    `Subject: ${encodedSubj}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+  ];
+  const raw = `${headers.join('\r\n')}\r\n\r\n${String(body ?? '')}`;
+  return Buffer.from(raw, 'utf8').toString('base64url');
+}
+
+async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
+  const { operation, args = {}, callback } = payload ?? {};
+  const env = buildConnectorExecEnv();
+  const bridgePath =
+    process.env.MDN_GWS_BRIDGE_PATH ||
+    join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
+  let cliArgs;
+
+  switch (operation) {
+    case 'calendar_create':
+    case 'calendar_invite': {
+      const eventBody = {
+        summary: String(args.summary ?? ''),
+        description: String(args.description ?? ''),
+        start: { dateTime: String(args.startAt ?? args.start ?? ''), timeZone: 'Asia/Shanghai' },
+        end: { dateTime: String(args.endAt ?? args.end ?? ''), timeZone: 'Asia/Shanghai' },
+        ...(args.location ? { location: String(args.location) } : {}),
+        ...(operation === 'calendar_invite' && Array.isArray(args.attendees) && args.attendees.length > 0
+          ? { attendees: args.attendees.map(email => (typeof email === 'string' ? { email } : email)) }
+          : {}),
+      };
+      cliArgs = [
+        bridgePath, 'calendar', 'events', 'insert',
+        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary' }),
+        '--json', JSON.stringify(eventBody),
+      ];
+      break;
+    }
+    case 'calendar_update': {
+      const patchBody = compact({
+        summary: args.summary,
+        description: args.description,
+        location: args.location,
+        ...(args.startAt ? { start: { dateTime: String(args.startAt), timeZone: 'Asia/Shanghai' } } : {}),
+        ...(args.endAt ? { end: { dateTime: String(args.endAt), timeZone: 'Asia/Shanghai' } } : {}),
+      });
+      cliArgs = [
+        bridgePath, 'calendar', 'events', 'patch',
+        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary', eventId: String(args.eventId ?? '') }),
+        '--json', JSON.stringify(patchBody),
+      ];
+      break;
+    }
+    case 'calendar_delete': {
+      cliArgs = [
+        bridgePath, 'calendar', 'events', 'delete',
+        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary', eventId: String(args.eventId ?? '') }),
+      ];
+      break;
+    }
+    case 'mail_draft': {
+      const raw = buildRawRfc2822Email(args);
+      cliArgs = [
+        bridgePath, 'gmail', 'users', 'drafts', 'create',
+        '--params', JSON.stringify({ userId: 'me' }),
+        '--json', JSON.stringify({ message: { raw } }),
+      ];
+      break;
+    }
+    case 'mail_send': {
+      const raw = buildRawRfc2822Email(args);
+      cliArgs = [
+        bridgePath, 'gmail', 'users', 'messages', 'send',
+        '--params', JSON.stringify({ userId: 'me' }),
+        '--json', JSON.stringify({ raw }),
+      ];
+      break;
+    }
+    case 'drive_create_folder': {
+      const meta = {
+        name: String(args.name ?? ''),
+        mimeType: 'application/vnd.google-apps.folder',
+        ...(args.parentId ? { parents: [String(args.parentId)] } : {}),
+      };
+      cliArgs = [bridgePath, 'drive', 'files', 'create', '--json', JSON.stringify(meta)];
+      break;
+    }
+    case 'drive_share': {
+      cliArgs = [
+        bridgePath, 'drive', 'permissions', 'create',
+        '--params', JSON.stringify({ fileId: String(args.fileId ?? '') }),
+        '--json', JSON.stringify({
+          type: String(args.type ?? 'user'),
+          role: String(args.role ?? 'reader'),
+          ...(args.emailAddress ? { emailAddress: String(args.emailAddress) } : {}),
+        }),
+      ];
+      break;
+    }
+    default:
+      throw new Error(`GwsConnectorEffect 不支持的操作: ${operation}`);
+  }
+
+  try {
+    const { stdout } = await execFileAsync('python3', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
+    const parsed = parseJsonBestEffort(stdout);
+    const resourceId =
+      parsed?.id ??
+      parsed?.message?.id ??
+      parsed?.eventId ??
+      args.eventId ??
+      args.fileId ??
+      `gws:${operation}:${String(idempotencyKey ?? '').slice(0, 16)}`;
+    await reportDispatchReceipt(callback, {
+      status: 'dispatched',
+      externalResourceId: String(resourceId),
+      dispatchReceipt: `GWS ${operation} succeeded (${String(resourceId)})`,
+    }, signal);
+    return 'completed';
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await reportDispatchReceipt(callback, {
+      status: 'failed',
+      dispatchReceipt: `GWS ${operation} failed: ${msg.slice(0, 300)}`,
+    }, signal);
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Foundry 0.10.0 Native AIP AgentDriver (OpenAI-Compatible / DeepSeek 4.1 Flash)
 // ---------------------------------------------------------------------------
 
@@ -2792,10 +3576,26 @@ export function register() {
     ['UpdateScheduleEventStatus', updateScheduleEventStatus],
     ['CanUpdateScheduleEventStatus', canUpdateScheduleEventStatus],
     ['ListUpcomingCompanySchedules', listUpcomingCompanySchedules],
+
+    // Governed External Actions (Feishu + Google Workspace via Foundry action_effects)
+    ['RequestSelfExternalAction', requestSelfExternalAction],
+    ['StageExternalDispatch', stageExternalDispatch],
+    ['ApproveExternalDispatch', approveExternalDispatch],
+    ['CanApproveExternalDispatch', canApproveExternalDispatch],
+    ['RejectExternalDispatch', rejectExternalDispatch],
+    ['CanRejectExternalDispatch', canRejectExternalDispatch],
+    ['ExecuteApprovedExternalDispatch', executeApprovedExternalDispatch],
+    ['CanExecuteApprovedExternalDispatch', canExecuteApprovedExternalDispatch],
+    ['RecordExternalDispatchReceipt', recordExternalDispatchReceipt],
+    ['ListExternalDispatches', listExternalDispatches],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   return {
     driver: () => createDeepSeekAgentDriver(),
+    effects: new Map([
+      ['FeishuConnectorEffect', executeFeishuConnectorEffect],
+      ['GwsConnectorEffect', executeGwsConnectorEffect],
+    ]),
     handlers: new Map([
       ...evalEntries,
       // Backing Data Source readers (CRM Organization & Person only — NOT marked scenarioEvaluation)

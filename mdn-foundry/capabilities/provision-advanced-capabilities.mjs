@@ -43,6 +43,10 @@ export const CAPABILITY_RESOURCE_IDS = Object.freeze({
       name: 'AipCommunicationIntakeConsultationWorkflow',
       targetType: 'CommunicationIntake',
     },
+    executeApprovedExternalDispatch: {
+      name: 'ExecuteApprovedExternalDispatchWorkflow',
+      targetType: 'ExternalDispatch',
+    },
   }),
   rules: Object.freeze({
     commitmentNeedsChangesTriage: 'CommitmentNeedsChangesTriageRule',
@@ -52,6 +56,7 @@ export const CAPABILITY_RESOURCE_IDS = Object.freeze({
     pendingCommunicationIntakeTriage: 'PendingCommunicationIntakeTriageRule',
     communicationIntakeEscalatedNotification: 'CommunicationIntakeEscalatedNotificationRule',
     escalatedCommunicationIntakeAip: 'EscalatedCommunicationIntakeAipRule',
+    approvedExternalDispatch: 'ApprovedExternalDispatchRule',
   }),
 });
 
@@ -240,11 +245,39 @@ const escalatedCommunicationIntakeAipRule = workflow => ({
   },
 });
 
+const executeApprovedExternalDispatchWorkflow = {
+  name: CAPABILITY_RESOURCE_IDS.workflows.executeApprovedExternalDispatch.name,
+  targetType: CAPABILITY_RESOURCE_IDS.workflows.executeApprovedExternalDispatch.targetType,
+  description:
+    '当 Tier 2 外部动作单（ExternalDispatch）经人工审批进入 approved 状态时，自动调用 ExecuteApprovedExternalDispatch 将真实飞书/GWS 写操作写入事务性 action_effects Outbox，交由 indexer 执行并回写凭据。',
+  steps: [
+    {
+      name: 'EnqueueApprovedExternalEffect',
+      action: 'ExecuteApprovedExternalDispatch',
+      input: {
+        dispatch: { object: true },
+        expectedRevision: { property: '$revision' },
+      },
+    },
+  ],
+};
+
+const approvedExternalDispatchRule = workflow => ({
+  name: CAPABILITY_RESOURCE_IDS.rules.approvedExternalDispatch,
+  enabled: true,
+  process: {
+    type: 'ExternalDispatchStatusLog',
+    to: 'approved',
+  },
+  workflow,
+});
+
 function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
   return [
     salesWorkflow,
     commIntakeTriageWorkflow,
     aipCommunicationIntakeConsultationWorkflow(reviewer),
+    executeApprovedExternalDispatchWorkflow,
     {
       name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
@@ -355,16 +388,21 @@ function buildRuleSpecs(workflowsByName) {
   const aipConsultationWf = workflowsByName.get(
     CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.name,
   );
+  const execExternalDispatchWf = workflowsByName.get(
+    CAPABILITY_RESOURCE_IDS.workflows.executeApprovedExternalDispatch.name,
+  );
   assert(blockedTriageWf?.id, '缺少已保存的 BlockedCommitmentTriageWorkflow');
   assert(oppPlaybookWf?.id, '缺少已保存的 OpportunityQualificationPlaybookWorkflow');
   assert(commIntakeTriageWf?.id, '缺少已保存的 TriageCommunicationIntakeWorkflow');
   assert(aipConsultationWf?.id, '缺少已保存的 AipCommunicationIntakeConsultationWorkflow');
+  assert(execExternalDispatchWf?.id, '缺少已保存的 ExecuteApprovedExternalDispatchWorkflow');
 
   return [
     salesRule(workflowsByName.get(salesWorkflow.name).id),
     commIntakeTriageRule(commIntakeTriageWf.id),
     commIntakeEscalatedNotificationRule,
     escalatedCommunicationIntakeAipRule(aipConsultationWf.id),
+    approvedExternalDispatchRule(execExternalDispatchWf.id),
     {
       name: CAPABILITY_RESOURCE_IDS.rules.commitmentNeedsChangesTriage,
       enabled: true,

@@ -144,10 +144,14 @@ function xmlEscape(value) {
 }
 
 function buildLaunchdPlist({ label, nodeBin, hostScript, role, homeDir, logsDir }) {
+  const home = homedir();
   const pathEnv = [
     dirname(nodeBin),
-    '/usr/local/bin',
+    join(home, '.local', 'bin'),
+    join(home, '.nvm', 'versions', 'node', 'v24.11.1', 'bin'),
     '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
     '/usr/bin',
     '/bin',
   ].join(':');
@@ -321,6 +325,8 @@ set -euo pipefail
 export HOME="\${HOME:-${home}}"
 export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-${homeDir}}"
 export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-${publicUrl}}"
+export MDN_PERSONAL_HOME="\${MDN_PERSONAL_HOME:-$HOME/.mdn-personal}"
+export PERSONAL_GATEWAY_URL="\${PERSONAL_GATEWAY_URL:-http://127.0.0.1:4781}"
 export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
 export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
 
@@ -357,11 +363,15 @@ if [[ $# -eq 0 ]]; then
   exec "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-schedules.mjs" \\
     --apply \\
     --home "$MDN_COMPANY_HOME" \\
-    --gateway-url "$MDN_GATEWAY_URL"
+    --gateway-url "$MDN_GATEWAY_URL" \\
+    --personal-home "$MDN_PERSONAL_HOME" \\
+    --personal-gateway-url "$PERSONAL_GATEWAY_URL"
 else
   exec "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-schedules.mjs" \\
     --home "$MDN_COMPANY_HOME" \\
     --gateway-url "$MDN_GATEWAY_URL" \\
+    --personal-home "$MDN_PERSONAL_HOME" \\
+    --personal-gateway-url "$PERSONAL_GATEWAY_URL" \\
     "$@"
 fi
 `;
@@ -1525,7 +1535,13 @@ async function main() {
           resource: resource(ontologyId, 'function', fn.apiName),
           permission: 'execute_function',
         })),
-      ...['ApproveScenarioReview', 'ApproveAndMergeScenarioReview', 'RejectScenarioReview']
+      ...[
+        'ApproveScenarioReview',
+        'ApproveAndMergeScenarioReview',
+        'RejectScenarioReview',
+        'ApproveExternalDispatch',
+        'RejectExternalDispatch',
+      ]
         .filter(name => model.actions.has(name))
         .map(name => ({
           resource: resource(ontologyId, 'action', name),

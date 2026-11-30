@@ -1,4 +1,5 @@
 import {
+  EXTERNAL_DISPATCH_TERMINAL_STATUSES,
   MILESTONE_LEGAL_TRANSITIONS,
   MILESTONE_TERMINAL_STATUSES,
   OPPORTUNITY_ACTIVE_STAGES,
@@ -9,6 +10,7 @@ import {
 } from './implementation.mjs';
 
 export {
+  EXTERNAL_DISPATCH_TERMINAL_STATUSES,
   MILESTONE_LEGAL_TRANSITIONS,
   MILESTONE_TERMINAL_STATUSES,
   OPPORTUNITY_ACTIVE_STAGES,
@@ -114,7 +116,7 @@ const scheduleEventKind = choices(
 );
 const scheduleEventStatus = choices('tentative', 'confirmed', 'synced', 'completed', 'cancelled');
 const calendarSyncState = choices('pending', 'synced', 'skipped', 'failed');
-const calendarProvider = choices('feishu_primary');
+const calendarProvider = choices('feishu_primary', 'google_primary');
 const scheduleSourceChannel = choices(
   'wechat',
   'feishu_im',
@@ -123,6 +125,43 @@ const scheduleSourceChannel = choices(
   'sms',
   'phone_notif',
   'manual',
+);
+const externalConnector = choices(
+  'feishu_calendar',
+  'feishu_im',
+  'feishu_mail',
+  'feishu_task',
+  'feishu_docs',
+  'feishu_drive',
+  'gws_calendar',
+  'gws_gmail',
+  'gws_drive',
+);
+const externalOperation = choices(
+  'calendar_create',
+  'calendar_update',
+  'calendar_delete',
+  'calendar_invite',
+  'task_create',
+  'task_complete',
+  'task_reopen',
+  'mail_draft',
+  'mail_send',
+  'im_send',
+  'doc_create',
+  'drive_create_folder',
+  'drive_share',
+);
+const externalGovernanceTier = choices('tier1_auto', 'tier2_hitl');
+const externalDispatchStatus = choices(
+  'draft',
+  'pending_approval',
+  'approved',
+  'queued',
+  'dispatched',
+  'failed',
+  'rejected',
+  'cancelled',
 );
 
 const record = (properties, optional = []) => ({
@@ -895,6 +934,31 @@ const objects = [
     ],
     renderHints: { prominent: true, group: 'execution', icon: 'calendar' },
   }),
+
+  object('ExternalDispatch', '外部系统受控动作单', '飞书（日历/消息/邮件/任务/云文档/云盘）与 Google Workspace（Gmail/Calendar/Drive）的分级治理外部执行载体（Tier 1 本人自控动作经 action_effects 自动执行；Tier 2 对外发信/外邀/共享须人工批准后执行）', {
+    connector: prop('外部连接器类型', externalConnector, true, statusMeta('external', true)),
+    operation: prop('外部动作操作类型', externalOperation, true, statusMeta('external', true)),
+    governanceTier: prop('治理分级（tier1_auto / tier2_hitl）', externalGovernanceTier, true, statusMeta('governance', true)),
+    status: prop('外部执行生命周期状态', externalDispatchStatus, true, statusMeta('external', true)),
+    targetSummary: prop('脱敏目标摘要（收件人/日历/文档标识）', text, true, { renderHints: { prominent: true, group: 'external' } }),
+    payloadJson: prop('结构化外部动作载荷 JSON', longText, true, { renderHints: { group: 'external' } }),
+    externalResourceId: prop('外部系统返回的资源或消息 ID', id, false, { renderHints: { prominent: true, group: 'external' } }),
+    approvalNote: prop('人工审批/驳回说明', text, false, { renderHints: { group: 'governance' } }),
+    dispatchReceipt: prop('外部执行回执摘要或失败诊断', text, false, { renderHints: { group: 'external' } }),
+    dataScope: prop('数据披露范围', dataScope, true, statusMeta('security', false)),
+    dedupeKey: prop('外部动作幂等去重稳定键', key, true, { renderHints: { group: 'provenance' } }),
+    ...provenanceProperties,
+  }, {
+    ProvenanceTracked: provenanceInterfaceMapping(),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'governance' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'role', name: 'external-dispatch' },
+    ],
+    renderHints: { prominent: true, group: 'execution', icon: 'send' },
+  }),
 ];
 
 export const businessObjectTypeNames = objects.map(item => item.apiName);
@@ -918,9 +982,9 @@ export const typeGroups = [
   },
   {
     apiName: 'ExecutionAndDecisions',
-    displayName: '执行阻塞、经营决策与公司行程',
-    description: '执行工作项、Blockable 依赖阻塞、经营决定事项与公司业务排期行程',
-    objectTypes: ['WorkItem', 'Dependency', 'Decision', 'ScheduleEvent'],
+    displayName: '执行阻塞、经营决策、公司行程与外部受控动作',
+    description: '执行工作项、Blockable 依赖阻塞、经营决定事项、公司业务排期行程与飞书/GWS 外部动作审计单',
+    objectTypes: ['WorkItem', 'Dependency', 'Decision', 'ScheduleEvent', 'ExternalDispatch'],
   },
   {
     apiName: 'CommercialAndAssets',
@@ -942,13 +1006,22 @@ export const typeGroups = [
 
 function classifyLink(apiName, fromType, toType) {
   if (toType === 'Person' || fromType === 'Person') {
-    const isAccountable = /(?:(?:Owner|Decider|Maintainer|Reviewer)Person|IntakeOwner|ScheduleEventOwner)$/.test(apiName);
+    const isAccountable = /(?:(?:Owner|Decider|Maintainer|Reviewer)Person|IntakeOwner|ScheduleEventOwner|ExternalDispatchOwner)$/.test(apiName);
     return {
       typeClasses: [
         { kind: 'domain', name: isAccountable ? 'governance' : 'crm' },
         { kind: 'role', name: isAccountable ? 'accountability' : 'crm-relationship' },
       ],
       renderHints: { prominent: true, category: isAccountable ? 'accountability' : 'crm' },
+    };
+  }
+  if (fromType === 'ExternalDispatch' || toType === 'ExternalDispatch') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'governance' },
+        { kind: 'role', name: 'external-dispatch-context' },
+      ],
+      renderHints: { prominent: true, category: 'governance' },
     };
   }
   if (fromType === 'ScheduleEvent' || toType === 'ScheduleEvent') {
@@ -1106,6 +1179,13 @@ const links = [
   link('ScheduleEventProject', '公司行程关联项目', 'ScheduleEvent', 'project', 'Project', 'scheduleEvents'),
   link('ScheduleEventCommitment', '公司行程关联承诺', 'ScheduleEvent', 'commitment', 'Commitment', 'scheduleEvents'),
   link('ScheduleEventIntake', '公司行程来源沟通线索单', 'ScheduleEvent', 'sourceIntake', 'CommunicationIntake', 'scheduleEvents'),
+
+  // Governed External Dispatch links (5 links — Feishu & GWS transactional action_effects audit)
+  link('ExternalDispatchOwner', '外部动作单主责任人', 'ExternalDispatch', 'ownerPerson', 'Person', 'externalDispatches'),
+  link('ExternalDispatchOrganization', '外部动作单关联客户/合作组织', 'ExternalDispatch', 'organization', 'Organization', 'externalDispatches'),
+  link('ExternalDispatchOpportunity', '外部动作单关联商机', 'ExternalDispatch', 'opportunity', 'Opportunity', 'externalDispatches'),
+  link('ExternalDispatchProject', '外部动作单关联项目', 'ExternalDispatch', 'project', 'Project', 'externalDispatches'),
+  link('ExternalDispatchScheduleEvent', '外部动作单关联公司行程', 'ExternalDispatch', 'scheduleEvent', 'ScheduleEvent', 'externalDispatches'),
 ];
 
 export const businessLinkTypeNames = links.map(item => item.apiName);
@@ -1534,6 +1614,70 @@ const operations = [
     location: text,
     agendaSummary: longText,
   }, ['startAt', 'endAt', 'location', 'agendaSummary'], { scheduleEvent: 'ScheduleEvent' }],
+
+  // Governed External Actions (Feishu + Google Workspace via Foundry Native Transactional action_effects)
+  ['RequestSelfExternalAction', 'Tier 1 自控外部动作（仅限本人无外邀日历增改删、任务、邮件草稿、新建文档/目录），提交即进入 Foundry action_effects 事务出盒由 indexer 自动执行', {
+    dedupeKey: key,
+    name: text,
+    connector: externalConnector,
+    operation: externalOperation,
+    targetSummary: text,
+    payloadJson: longText,
+    ownerPerson: ref('Person'),
+    dataScope,
+    organization: ref('Organization'),
+    opportunity: ref('Opportunity'),
+    project: ref('Project'),
+    scheduleEvent: ref('ScheduleEvent'),
+    ...provenanceInput,
+  }, [
+    'dataScope', 'organization', 'opportunity', 'project', 'scheduleEvent',
+    ...provenanceInputKeys,
+  ], { ownerPerson: 'Person' }],
+
+  ['StageExternalDispatch', 'Tier 2 高风险对外动作起草（发飞书消息、发飞书邮件、发 Gmail、外邀日历参会人、对外共享文档/Drive），严禁直接触发外部副作用，须经人工审阅批准后才可放行', {
+    dedupeKey: key,
+    name: text,
+    connector: externalConnector,
+    operation: externalOperation,
+    targetSummary: text,
+    payloadJson: longText,
+    ownerPerson: ref('Person'),
+    dataScope,
+    organization: ref('Organization'),
+    opportunity: ref('Opportunity'),
+    project: ref('Project'),
+    scheduleEvent: ref('ScheduleEvent'),
+    ...provenanceInput,
+  }, [
+    'dataScope', 'organization', 'opportunity', 'project', 'scheduleEvent',
+    ...provenanceInputKeys,
+  ], { ownerPerson: 'Person' }],
+
+  ['ApproveExternalDispatch', '人工批准待审阅的 Tier 2 外部动作单（pending_approval -> approved，触发 Automate 自动入盒执行）', {
+    dispatch: ref('ExternalDispatch'),
+    expectedRevision: revision,
+    approvalNote: text,
+  }, ['approvalNote'], { dispatch: 'ExternalDispatch' }],
+
+  ['RejectExternalDispatch', '人工驳回待审阅的 Tier 2 外部动作单（pending_approval/draft -> rejected，永不触发外部副作用）', {
+    dispatch: ref('ExternalDispatch'),
+    expectedRevision: revision,
+    approvalNote: text,
+  }, [], { dispatch: 'ExternalDispatch' }],
+
+  ['ExecuteApprovedExternalDispatch', '将已获人工批准（approved）的 Tier 2 外部动作单原子写入 Foundry action_effects 事务出盒交由 indexer 执行', {
+    dispatch: ref('ExternalDispatch'),
+    expectedRevision: revision,
+  }, [], { dispatch: 'ExternalDispatch' }],
+
+  ['RecordExternalDispatchReceipt', '回写 Foundry indexer 执行飞书/GWS Effect 后的真实外部回执 ID 与状态（dispatched / failed）', {
+    dispatch: ref('ExternalDispatch'),
+    expectedRevision: revision,
+    status: choices('dispatched', 'failed'),
+    externalResourceId: id,
+    dispatchReceipt: text,
+  }, ['externalResourceId', 'dispatchReceipt'], { dispatch: 'ExternalDispatch' }],
 ];
 
 const guards = {
@@ -1707,6 +1851,24 @@ const guards = {
       endAt: timestamp,
     }, ['startAt', 'endAt']),
     message: '公司行程状态跃迁不合法（终态 completed/cancelled 不可再变更，或结束时间须晚于开始时间）',
+  },
+  ApproveExternalDispatch: {
+    apiName: 'CanApproveExternalDispatch',
+    description: '仅处于 pending_approval 状态的外部动作单可批准放行',
+    parameters: record({ dispatch: ref('ExternalDispatch') }),
+    message: '仅 pending_approval 状态的外部动作单可批准放行',
+  },
+  RejectExternalDispatch: {
+    apiName: 'CanRejectExternalDispatch',
+    description: '仅处于 draft 或 pending_approval 状态的外部动作单可驳回',
+    parameters: record({ dispatch: ref('ExternalDispatch') }),
+    message: '仅 draft 或 pending_approval 状态的外部动作单可驳回',
+  },
+  ExecuteApprovedExternalDispatch: {
+    apiName: 'CanExecuteApprovedExternalDispatch',
+    description: '仅已获人工批准（approved）的外部动作单可进入 action_effects 事务出盒执行',
+    parameters: record({ dispatch: ref('ExternalDispatch') }),
+    message: '外部动作单尚未获人工批准（须为 approved 状态），禁止触发外部副作用',
   },
 };
 
@@ -1953,6 +2115,43 @@ const upcomingCompanySchedulesResult = record({
   items: { type: 'array', items: companyScheduleItem },
 });
 
+const externalDispatchItem = record({
+  id,
+  ref: ref('ExternalDispatch'),
+  name: text,
+  connector: externalConnector,
+  operation: externalOperation,
+  governanceTier: externalGovernanceTier,
+  status: externalDispatchStatus,
+  targetSummary: text,
+  payloadJson: longText,
+  externalResourceId: nullableText,
+  approvalNote: nullableText,
+  dispatchReceipt: nullableText,
+  dataScope,
+  dedupeKey: key,
+  ownerPersonId: nullableText,
+  ownerPersonRef: nullableRef('Person'),
+  organizationId: nullableText,
+  organizationRef: nullableRef('Organization'),
+  opportunityId: nullableText,
+  opportunityRef: nullableRef('Opportunity'),
+  projectId: nullableText,
+  projectRef: nullableRef('Project'),
+  scheduleEventId: nullableText,
+  scheduleEventRef: nullableRef('ScheduleEvent'),
+  recordedAt: nullableText,
+  updatedAt: nullableText,
+  revision,
+});
+const externalDispatchesResult = record({
+  count: { type: 'integer', minimum: 0 },
+  pendingApprovalCount: { type: 'integer', minimum: 0 },
+  queuedCount: { type: 'integer', minimum: 0 },
+  dispatchedCount: { type: 'integer', minimum: 0 },
+  items: { type: 'array', items: externalDispatchItem },
+});
+
 const readQueries = [
   {
     apiName: 'ListPendingDecisions',
@@ -2038,6 +2237,17 @@ const readQueries = [
       includeCancelled: bool,
     }, ['status', 'calendarSyncState', 'fromTime', 'toTime', 'organizationId', 'projectId', 'includeCancelled']),
     returns: upcomingCompanySchedulesResult,
+    edits: false,
+  },
+  {
+    apiName: 'ListExternalDispatches',
+    description: '批量查询公司侧飞书/GWS 外部动作审计单（含分级治理状态、外部回执 ID 及关联对象）',
+    parameters: record({
+      connector: externalConnector,
+      governanceTier: externalGovernanceTier,
+      status: externalDispatchStatus,
+    }, ['connector', 'governanceTier', 'status']),
+    returns: externalDispatchesResult,
     edits: false,
   },
 ];
@@ -2353,6 +2563,56 @@ export const scheduleEventMachinery = {
   },
 };
 
+const EXTERNAL_DISPATCH_DWELL_SECONDS = {
+  draft: 43200,            // 12h
+  pending_approval: 86400, // 24h HITL approval SLA
+  approved: 3600,          // 1h dispatch SLA
+  queued: 1800,            // 30m indexer effect SLA
+};
+
+export const externalDispatchMachinery = {
+  states: externalDispatchStatus.enum.map(name => ({
+    name,
+    ...(EXTERNAL_DISPATCH_TERMINAL_STATUSES.has(name)
+      ? { terminal: true }
+      : { dwellSeconds: EXTERNAL_DISPATCH_DWELL_SECONDS[name] ?? 3600 }),
+  })),
+  transitions: [
+    { from: null, to: 'queued', action: 'RequestSelfExternalAction' },
+    { from: null, to: 'pending_approval', action: 'StageExternalDispatch' },
+    { from: 'pending_approval', to: 'approved', action: 'ApproveExternalDispatch', execution: { subject: 'dispatch' } },
+    { from: 'pending_approval', to: 'rejected', action: 'RejectExternalDispatch', execution: { subject: 'dispatch' } },
+    { from: 'draft', to: 'rejected', action: 'RejectExternalDispatch', execution: { subject: 'dispatch' } },
+    { from: 'approved', to: 'queued', action: 'ExecuteApprovedExternalDispatch', execution: { subject: 'dispatch' } },
+    { from: 'queued', to: 'dispatched', action: 'RecordExternalDispatchReceipt', execution: { subject: 'dispatch' } },
+    { from: 'queued', to: 'failed', action: 'RecordExternalDispatchReceipt', execution: { subject: 'dispatch' } },
+  ],
+  metrics: {
+    node: {
+      label: '外部受控动作数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '外部动作流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
+  },
+};
+
 const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'RecordAcceptance',
   'ResolveDecision',
@@ -2369,6 +2629,10 @@ const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'TriageCommunicationIntake',
   'ProposeCommunicationIntakeConsultation',
   'UpdateScheduleEventStatus',
+  'ApproveExternalDispatch',
+  'RejectExternalDispatch',
+  'ExecuteApprovedExternalDispatch',
+  'RecordExternalDispatchReceipt',
 ]);
 
 function classifyAction(apiName) {

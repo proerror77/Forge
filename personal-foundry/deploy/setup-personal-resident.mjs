@@ -1,0 +1,503 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const personalFoundryDir = resolve(scriptDir, '..');
+
+const DEFAULT_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine';
+const DEFAULT_HOME_DIR = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
+const COMPANY_HOME_DIR = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+
+const PERSONAL_PG_SCHEMA = 'eigos_personal_v010';
+const GATEWAY_HOST = '127.0.0.1';
+const GATEWAY_PORT = 4781;
+const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
+const PERSONAL_OWNER = 'sonic-personal';
+const PERSONAL_REVIEWER_OWNER = 'sonic-personal-reviewer';
+
+const LAUNCHD_LABELS = {
+  gateway: 'com.mandonothing.personal-life.gateway',
+  worker: 'com.mandonothing.personal-life.worker',
+  indexer: 'com.mandonothing.personal-life.indexer',
+};
+
+function parseArgs(argv) {
+  const opts = {
+    engineDir: DEFAULT_ENGINE_DIR,
+    homeDir: DEFAULT_HOME_DIR,
+    schema: PERSONAL_PG_SCHEMA,
+    databaseUrl: process.env.PERSONAL_DATABASE_URL || null,
+    skipLaunchd: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--engine') opts.engineDir = resolve(argv[++i] ?? '');
+    else if (a === '--home') opts.homeDir = resolve(argv[++i] ?? '');
+    else if (a === '--schema') opts.schema = String(argv[++i] ?? PERSONAL_PG_SCHEMA).trim();
+    else if (a === '--database-url') opts.databaseUrl = String(argv[++i] ?? '').trim();
+    else if (a === '--skip-launchd' || a === '--no-launchd') opts.skipLaunchd = true;
+    else throw new Error(`未知参数: ${a}`);
+  }
+  return opts;
+}
+
+function parseEnvFile(content) {
+  const parsed = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    parsed[k] = v;
+  }
+  return parsed;
+}
+
+function xmlEscape(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+async function writePrivateFile(filePath, content, mode = 0o600) {
+  await writeFile(filePath, content, { encoding: 'utf8', mode });
+  await chmod(filePath, mode);
+}
+
+function buildLaunchdPlist({ label, nodeBin, hostScript, role, homeDir, logsDir }) {
+  const home = homedir();
+  const pathEnv = [
+    dirname(nodeBin),
+    join(home, '.local', 'bin'),
+    join(home, '.nvm', 'versions', 'node', 'v24.11.1', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+    '/usr/bin',
+    '/bin',
+  ].join(':');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(nodeBin)}</string>
+    <string>${xmlEscape(hostScript)}</string>
+    <string>${xmlEscape(role)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(homeDir)}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(join(logsDir, `${role}.out.log`))}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(join(logsDir, `${role}.err.log`))}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${xmlEscape(home)}</string>
+    <key>MDN_PERSONAL_HOME</key>
+    <string>${xmlEscape(homeDir)}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(pathEnv)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+async function waitForHealth(url, expectedDigest) {
+  const deadline = Date.now() + 60_000;
+  let lastErr = 'not reachable';
+  for (;;) {
+    try {
+      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) });
+      if (res.status === 200) {
+        const data = await res.json();
+        if (data.status === 'ok' && data.definitionDigest === expectedDigest) return data;
+        lastErr = JSON.stringify(data);
+      } else {
+        lastErr = `HTTP ${res.status}`;
+      }
+    } catch (e) {
+      lastErr = e.message;
+    }
+    if (Date.now() >= deadline) throw new Error(`等待 PersonalLife Gateway (${url}/health) 就绪超时: ${lastErr}`);
+    await delay(300);
+  }
+}
+
+async function provisionPersonalAutomate(publicUrl, operatorToken) {
+  const call = async (path, body) => {
+    const res = await fetch(publicUrl + path, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${operatorToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : null;
+    assert.equal(res.status, 200, `${path} failed (${res.status}): ${text}`);
+    return data;
+  };
+
+  // Provision Workflow: ExecuteApprovedPersonalDispatchWorkflow
+  const wfName = 'ExecuteApprovedPersonalDispatchWorkflow';
+  const existingWfs = await call('/ontology/services/workflows', {});
+  let wf = (existingWfs.items ?? []).find(w => w.name === wfName);
+  if (!wf) {
+    wf = await call('/ontology/services/save_workflow', {
+      revision: 0,
+      name: wfName,
+      description: '当个人 Tier 2 外部动作单获批（approved）时自动调用 ExecuteApprovedPersonalDispatch 入盒执行 Effect',
+      steps: [
+        {
+          name: 'ExecuteApprovedPersonalDispatchStep',
+          action: 'ExecuteApprovedPersonalDispatch',
+          input: {
+            dispatch: { object: true },
+            expectedRevision: { property: '$revision' },
+          },
+        },
+      ],
+    });
+  }
+  const pubList = await call('/ontology/services/published_workflows', {});
+  let published = (pubList.items ?? []).find(
+    w => w.id === wf.id && w.revision === wf.revision && w.targetType === 'PersonalExternalDispatch',
+  );
+  if (!published) {
+    await call('/ontology/services/publish_workflow', {
+      id: wf.id,
+      revision: wf.revision,
+      targetType: 'PersonalExternalDispatch',
+    });
+    published = { id: wf.id, revision: wf.revision, targetType: 'PersonalExternalDispatch' };
+  }
+
+  // Provision Process Rule: PersonalExternalDispatchStatusLog entering 'approved' -> ExecuteApprovedPersonalDispatchWorkflow
+  const ruleName = 'ApprovedPersonalExternalDispatchRule';
+  const rulesRes = await call('/ontology/services/rules', {});
+  let rule = (rulesRes.items ?? []).find(r => r.name === ruleName);
+  if (!rule) {
+    rule = await call('/ontology/services/save_rule', {
+      revision: 0,
+      name: ruleName,
+      enabled: true,
+      process: {
+        type: 'PersonalExternalDispatchStatusLog',
+        to: 'approved',
+      },
+      workflow: published.id,
+    });
+  }
+
+  return { workflowId: published.id, ruleId: rule.id, ruleName };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const installDir = join(opts.homeDir, 'installation');
+  const runtimeDir = join(opts.homeDir, 'runtime');
+  const logsDir = join(opts.homeDir, 'logs');
+  const stateDir = join(opts.homeDir, 'state');
+  const mcpClientsDir = join(opts.homeDir, 'mcp-clients');
+
+  for (const dir of [opts.homeDir, installDir, runtimeDir, logsDir, stateDir, mcpClientsDir]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await chmod(dir, 0o700);
+  }
+
+  const envFile = join(opts.homeDir, 'env');
+  const tokensFile = join(opts.homeDir, 'tokens.json');
+  const existingEnv = existsSync(envFile) ? parseEnvFile(readFileSync(envFile, 'utf8')) : {};
+  const companyEnv = existsSync(join(COMPANY_HOME_DIR, 'env'))
+    ? parseEnvFile(readFileSync(join(COMPANY_HOME_DIR, 'env'), 'utf8'))
+    : {};
+
+  const databaseUrl = opts.databaseUrl || existingEnv.DATABASE_URL || companyEnv.DATABASE_URL;
+  assert(databaseUrl, '缺少 DATABASE_URL（请先部署 ~/.mdn-company 或通过 --database-url 指定 PostgreSQL 17 连接串）');
+
+  const existingTokensDoc = existsSync(tokensFile)
+    ? JSON.parse(readFileSync(tokensFile, 'utf8'))
+    : { tokens: {} };
+  const prevTokens = existingTokensDoc.tokens ?? {};
+
+  const roleSpecs = {
+    operator: {
+      owner: PERSONAL_OWNER,
+      clientId: 'personal-operator',
+      scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+    },
+    'operator-reviewer': {
+      owner: PERSONAL_REVIEWER_OWNER,
+      clientId: 'personal-reviewer',
+      scopes: ['ontology:read', 'ontology:write'],
+    },
+    'schedule-sync': {
+      owner: PERSONAL_OWNER,
+      clientId: 'personal-schedule-sync',
+      scopes: ['ontology:read', 'ontology:write'],
+    },
+  };
+
+  const tokens = {};
+  for (const [alias, spec] of Object.entries(roleSpecs)) {
+    const prev = prevTokens[alias];
+    const tokenValue =
+      typeof prev?.token === 'string' && prev.token.length >= 32
+        ? prev.token
+        : `pers_${alias.replaceAll('-', '_')}_${randomBytes(32).toString('hex')}`;
+    tokens[alias] = {
+      token: tokenValue,
+      owner: spec.owner,
+      clientId: spec.clientId,
+      scopes: spec.scopes,
+    };
+  }
+
+  await writePrivateFile(
+    tokensFile,
+    JSON.stringify(
+      {
+        schemaVersion: '1.0.0',
+        ontology: 'PersonalLife',
+        gatewayUrl: PUBLIC_URL,
+        mcpUrl: `${PUBLIC_URL}/mcp`,
+        owner: PERSONAL_OWNER,
+        reviewerOwner: PERSONAL_REVIEWER_OWNER,
+        tokens,
+      },
+      null,
+      2,
+    ) + '\n',
+    0o600,
+  );
+
+  for (const [alias, rec] of Object.entries(tokens)) {
+    await writePrivateFile(
+      join(mcpClientsDir, `${alias}.json`),
+      JSON.stringify(
+        {
+          mcpServers: {
+            'personal-life': {
+              transport: 'streamable-http',
+              url: `${PUBLIC_URL}/mcp`,
+              headers: { Authorization: `Bearer ${rec.token}` },
+            },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+      0o600,
+    );
+  }
+
+  const manifestPath = join(installDir, 'installation.json');
+  const envContent = [
+    '# PersonalLife 0.1.0 physically isolated personal Foundry runtime (chmod 600)',
+    `MDN_PERSONAL_HOME=${opts.homeDir}`,
+    `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
+    `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,
+    `MDN_PERSONAL_TOKENS_FILE=${tokensFile}`,
+    `DATABASE_URL=${databaseUrl}`,
+    `EIGOS_PG_SCHEMA=${opts.schema}`,
+    `HOST=${GATEWAY_HOST}`,
+    `PORT=${GATEWAY_PORT}`,
+    `PUBLIC_URL=${PUBLIC_URL}`,
+    `PERSONAL_PUBLIC_URL=${PUBLIC_URL}`,
+    `EIGOS_AUTH_MODE=development`,
+    `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
+    '',
+  ].join('\n');
+  await writePrivateFile(envFile, envContent, 0o600);
+
+  // Package PersonalLife 0.1.0
+  const packaged = execFileSync(
+    process.execPath,
+    [join(personalFoundryDir, 'package-installation.mjs'), opts.engineDir, installDir],
+    { encoding: 'utf8' },
+  ).trim();
+  assert.equal(resolve(packaged), resolve(manifestPath));
+
+  const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
+  await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
+  await chmod(runtimeHostDst, 0o644);
+
+  // Initialize isolated PG schema personal_v010 & publish PersonalLife 0.1.0
+  process.env.DATABASE_URL = databaseUrl;
+  process.env.EIGOS_PG_SCHEMA = opts.schema;
+  const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
+  const [
+    { loadInstallation },
+    { openInstallation },
+    { Access, businessGrants, resource, setGrants },
+  ] = await Promise.all([
+    fromEngine('packages/runtime/installation.js'),
+    fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/access.js'),
+  ]);
+
+  const installation = await loadInstallation(manifestPath);
+  const { model } = installation;
+  const ontologyId = model.document.id;
+  assert.equal(ontologyId, 'PersonalLife');
+
+  const { db, metadata } = openInstallation(installation);
+  let activeRelease;
+  let publishStatus = 'published_new';
+  try {
+    await db.initialize();
+    const publisher = { owner: 'personal-deployment', scopes: [] };
+    await setGrants(db, publisher.owner, [{ resource: ontologyId, permission: 'manage_definition' }]);
+    const capabilities = installation.assemble(db);
+
+    let existingActive = null;
+    try { existingActive = await metadata.active(); } catch { existingActive = null; }
+    if (existingActive && existingActive.digest === model.digest && existingActive.runtimeId === db.runtimeId) {
+      metadata.checkBindings(existingActive, capabilities);
+      activeRelease = existingActive.release;
+      publishStatus = 'reused_active';
+    } else {
+      const published = await metadata.publish(model.document, capabilities, await Access.load(db, publisher));
+      activeRelease = published.release;
+      if (existingActive) publishStatus = 'upgraded_release';
+    }
+
+    await setGrants(db, PERSONAL_OWNER, [
+      ...businessGrants(model),
+      { resource: ontologyId, permission: 'edit_definition' },
+      { resource: ontologyId, permission: 'manage_definition' },
+    ]);
+
+    await setGrants(db, PERSONAL_REVIEWER_OWNER, [
+      { resource: ontologyId, permission: 'view_definition' },
+      ...model.resolvedDocument.objectTypes.map(t => ({
+        resource: resource(ontologyId, 'object', t.apiName),
+        permission: 'view_objects',
+      })),
+      ...model.resolvedDocument.functionTypes
+        .filter(fn => !fn.edits)
+        .map(fn => ({
+          resource: resource(ontologyId, 'function', fn.apiName),
+          permission: 'execute_function',
+        })),
+      ...[
+        'ApproveScenarioReview',
+        'ApproveAndMergeScenarioReview',
+        'RejectScenarioReview',
+        'ApprovePersonalExternalDispatch',
+        'RejectPersonalExternalDispatch',
+      ]
+        .filter(name => model.actions.has(name))
+        .map(name => ({
+          resource: resource(ontologyId, 'action', name),
+          permission: 'apply_action',
+        })),
+    ]);
+  } finally {
+    await db.close();
+  }
+
+  // Install & load 3 PersonalLife LaunchAgents (gateway, worker, indexer)
+  const plistPaths = {};
+  let health = null;
+  let automate = null;
+  if (!opts.skipLaunchd) {
+    const launchAgentsDir = join(homedir(), 'Library', 'LaunchAgents');
+    await mkdir(launchAgentsDir, { recursive: true });
+    const uid = process.getuid();
+
+    for (const [role, label] of Object.entries(LAUNCHD_LABELS)) {
+      const plistPath = join(launchAgentsDir, `${label}.plist`);
+      const xml = buildLaunchdPlist({
+        label,
+        nodeBin: process.execPath,
+        hostScript: runtimeHostDst,
+        role,
+        homeDir: opts.homeDir,
+        logsDir,
+      });
+      await writePrivateFile(plistPath, xml, 0o600);
+      plistPaths[role] = plistPath;
+      try {
+        execFileSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' });
+      } catch {
+        // ignore
+      }
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        try {
+          execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'inherit' });
+          break;
+        } catch (err) {
+          if (attempt === 5) throw err;
+          await delay(400 * attempt);
+        }
+      }
+    }
+
+    health = await waitForHealth(PUBLIC_URL, model.digest);
+    try {
+      automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
+    } catch (e) {
+      automate = { warning: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  const receipt = {
+    status: 'ok',
+    installedAt: new Date().toISOString(),
+    ontology: {
+      id: ontologyId,
+      version: model.document.version,
+      definitionDigest: model.digest,
+      activeRelease,
+      publishStatus,
+    },
+    isolation: {
+      pgSchema: opts.schema,
+      port: GATEWAY_PORT,
+      homeDir: opts.homeDir,
+      owner: PERSONAL_OWNER,
+      reviewerOwner: PERSONAL_REVIEWER_OWNER,
+      physicallyIsolatedFromMdnCompany: true,
+    },
+    gateway: { url: PUBLIC_URL, health },
+    automate,
+    plists: plistPaths,
+  };
+  await writePrivateFile(join(stateDir, 'setup-receipt.json'), JSON.stringify(receipt, null, 2) + '\n', 0o600);
+  console.log(JSON.stringify(receipt, null, 2));
+}
+
+main().catch(err => {
+  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+  process.exit(1);
+});

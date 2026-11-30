@@ -21,6 +21,7 @@ import { runScheduleSync } from './sync-schedules.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const mdnFoundryDir = resolve(scriptDir, '..');
+const personalFoundryDir = resolve(mdnFoundryDir, '..', 'personal-foundry');
 const engineDirectory = process.argv[2] ? resolve(process.argv[2]) : null;
 if (!engineDirectory) {
   throw new Error('用法: node mdn-foundry/sync/verify-schedule-sync.mjs <FOUNDRY_DIST_ENGINE_DIR>');
@@ -345,10 +346,16 @@ const savedEnv = {
   MDN_AIP_MODEL: process.env.MDN_AIP_MODEL,
   MDN_AIP_BASE_URL: process.env.MDN_AIP_BASE_URL,
   MDN_AIP_API_KEY: process.env.MDN_AIP_API_KEY,
+  MDN_EFFECT_CALLBACK_URL: process.env.MDN_EFFECT_CALLBACK_URL,
+  MDN_EFFECT_CALLBACK_TOKEN: process.env.MDN_EFFECT_CALLBACK_TOKEN,
+  PERSONAL_EFFECT_CALLBACK_URL: process.env.PERSONAL_EFFECT_CALLBACK_URL,
+  PERSONAL_EFFECT_CALLBACK_TOKEN: process.env.PERSONAL_EFFECT_CALLBACK_TOKEN,
 };
 
 let db;
+let personalDb;
 let gatewayServer;
+let personalGatewayServer;
 let deepSeekStub;
 let containerId;
 
@@ -358,13 +365,16 @@ try {
   const databaseUrl = pgInfo.url;
 
   const pkgDir = join(fixture, 'pkg');
+  const personalPkgDir = join(fixture, 'personal-pkg');
   const homeDir = join(fixture, 'mdn-home');
+  const personalHomeDir = join(fixture, 'personal-home');
   const binDir = join(fixture, 'bin');
   const calendarDbPath = join(fixture, 'stub-feishu-calendar.json');
   const candidatesPath = join(fixture, 'candidates.json');
   const emptyCandidatesPath = join(fixture, 'empty-candidates.json');
 
   await mkdir(homeDir, { recursive: true, mode: 0o700 });
+  await mkdir(personalHomeDir, { recursive: true, mode: 0o700 });
   await installStubLarkCli(binDir, calendarDbPath);
   process.env.PATH = `${binDir}:${originalPath}`;
 
@@ -374,7 +384,7 @@ try {
   process.env.MDN_AIP_BASE_URL = deepSeekStub.baseUrl;
   process.env.MDN_AIP_API_KEY = 'sk-gate10-synthetic-test-key';
 
-  // 1. Package & boot real MDNCompany Gateway with Fail-Closed Policy Middleware
+  // 1A. Package & boot real MDNCompany Gateway with Fail-Closed Policy Middleware
   const manifestPath = execFileSync(
     process.execPath,
     [join(mdnFoundryDir, 'package-installation.mjs'), engineDirectory, pkgDir],
@@ -441,9 +451,87 @@ try {
   gatewayServer = app.listen(0, '127.0.0.1');
   await once(gatewayServer, 'listening');
   const gatewayUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
+  process.env.MDN_EFFECT_CALLBACK_URL = gatewayUrl;
+  process.env.MDN_EFFECT_CALLBACK_TOKEN = 'tok-operator';
+
+  // 1B. Package & boot physically isolated PersonalLife Gateway (separate PG schema + separate owner!)
+  const personalManifestPath = execFileSync(
+    process.execPath,
+    [join(personalFoundryDir, 'package-installation.mjs'), engineDirectory, personalPkgDir],
+    { encoding: 'utf8' },
+  ).trim();
+  const personalInstallation = await loadInstallation(personalManifestPath);
+  const personalModel = personalInstallation.model;
+  const personalOntologyId = personalModel.document.id;
+
+  personalDb = new Database(
+    databaseUrl,
+    'eigos_personal_sched_' + randomUUID().replaceAll('-', ''),
+    personalInstallation.runtimeId('personal-gate10-schedule-sync'),
+  );
+  await personalDb.initialize();
+  const personalPub = { owner: 'personal-fixture-publisher', scopes: [] };
+  await setGrants(personalDb, personalPub.owner, [{ resource: personalOntologyId, permission: 'manage_definition' }]);
+  const personalCapabilities = personalInstallation.assemble(personalDb);
+  const personalMetadata = new Metadata(personalDb, personalOntologyId);
+  await personalMetadata.publish(personalModel.document, personalCapabilities, await Access.load(personalDb, personalPub));
+
+  const personalOwner = 'sonic-personal';
+  await setGrants(personalDb, personalOwner, [...businessGrants(personalModel)]);
+  const personalPrincipals = new Map([
+    ['tok-personal-operator', { owner: personalOwner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'], clientId: 'personal-operator' }],
+  ]);
+  const personalGatewayHost = createHostApp(
+    readConfig({
+      DATABASE_URL: databaseUrl,
+      EIGOS_AUTH_MODE: 'development',
+      EIGOS_DEV_TOKEN: 'unused-gate10-personal-dev-'.repeat(2),
+      PUBLIC_URL: 'http://127.0.0.1',
+    }),
+    personalDb,
+    personalCapabilities,
+    personalOntologyId,
+    async tok => {
+      const p = personalPrincipals.get(tok);
+      if (!p) throw new Error('Invalid personal token');
+      return p;
+    },
+  );
+  personalGatewayServer = personalGatewayHost.app.listen(0, '127.0.0.1');
+  await once(personalGatewayServer, 'listening');
+  const personalGatewayUrl = `http://127.0.0.1:${personalGatewayServer.address().port}`;
+  process.env.PERSONAL_EFFECT_CALLBACK_URL = personalGatewayUrl;
+  process.env.PERSONAL_EFFECT_CALLBACK_TOKEN = 'tok-personal-operator';
+
+  async function drainAllEffects() {
+    let executed = 0;
+    for (let i = 0; i < 40; i += 1) {
+      const a = await capabilities.effects.runOne();
+      const b = await personalCapabilities.effects.runOne();
+      if (a) executed += 1;
+      if (b) executed += 1;
+      if (!a && !b) break;
+    }
+    return executed;
+  }
 
   async function apiCall(path, body, token = 'tok-operator') {
     const res = await fetch(gatewayUrl + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    return { status: res.status, data };
+  }
+
+  async function personalApiCall(path, body, token = 'tok-personal-operator') {
+    const res = await fetch(personalGatewayUrl + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -552,30 +640,35 @@ try {
   await writeFile(candidatesPath, JSON.stringify(syntheticCandidates, null, 2));
   await writeFile(emptyCandidatesPath, JSON.stringify([], null, 2));
 
-  const privateStorePath = join(homeDir, 'private-schedule', 'events.json');
   const checkpointPath = join(homeDir, 'state', 'schedule-sync-checkpoint.json');
+  const baseSyncOpts = {
+    homeDir,
+    gatewayUrl,
+    token: 'tok-operator',
+    personalHomeDir,
+    personalGatewayUrl,
+    personalToken: 'tok-personal-operator',
+    checkpointPath,
+    calendarId: 'primary',
+    skipCalendarWrite: false,
+  };
 
   const verifiedCases = [];
 
   // =========================================================================
-  // 10.1 DRY-RUN: zero Ontology writes, zero Private Store writes, zero Calendar writes
+  // 10.1 DRY-RUN: zero Ontology writes, zero PersonalLife writes, zero Calendar writes
   // =========================================================================
   const dryRun = await runScheduleSync({
+    ...baseSyncOpts,
     mode: 'dry-run',
     hours: 8,
     channels: ['wechat', 'sms'],
-    homeDir,
-    gatewayUrl,
-    token: 'tok-operator',
-    privateStorePath,
-    checkpointPath,
-    calendarId: 'primary',
-    skipCalendarWrite: false,
     classifier: 'deepseek',
     nowIso: '2026-11-30T14:00:00+08:00',
     candidatesFile: candidatesPath,
   });
   assert.equal(dryRun.status, 'ok');
+  assert.equal(dryRun.executionArchitecture, 'dual_ontology_action_and_transactional_effects');
   assert.equal(dryRun.classifier.mode, 'deepseek');
   assert.equal(dryRun.company.count, 1);
   assert.equal(dryRun.personal.count, 1);
@@ -583,42 +676,49 @@ try {
   assert.equal(dryRun.company.items[0].calendarSummary, '[公司] 美设国际物流货代方案评审');
   assert.equal(dryRun.personal.items[0].calendarSummary, '[私人] 兰心餐厅晚宴订座');
 
+  assert.equal(await drainAllEffects(), 0, 'dry-run 不得产生任何 action_effects');
   const calAfterDry = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterDry.createCalls.length, 0, 'dry-run 不得写入飞书日历');
   const schedAfterDry = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   assert.equal(schedAfterDry.data.items.length, 0, 'dry-run 不得写入 MDNCompany ScheduleEvent');
+  const pSchedAfterDry = await personalApiCall('/ontology/query', { query: { type: 'PersonalScheduleEvent' } });
+  assert.equal(pSchedAfterDry.data.items.length, 0, 'dry-run 不得写入 PersonalLife PersonalScheduleEvent');
   verifiedCases.push('10.1-dry-run-zero-side-effects');
 
   // =========================================================================
-  // 10.2 APPLY + HARD PRIVACY ISOLATION + FULL LINKAGE + MACHINERY LOG
+  // 10.2 APPLY + ACTION->EFFECT->INDEXER + HARD DUAL-ONTOLOGY ISOLATION
   // =========================================================================
   const applyRun1 = await runScheduleSync({
+    ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
     channels: ['wechat', 'sms'],
-    homeDir,
-    gatewayUrl,
-    token: 'tok-operator',
-    privateStorePath,
-    checkpointPath,
-    calendarId: 'primary',
-    skipCalendarWrite: false,
     classifier: 'deepseek',
     nowIso: '2026-11-30T14:00:00+08:00',
     candidatesFile: candidatesPath,
   });
   assert.equal(applyRun1.company.count, 1);
   assert.equal(applyRun1.company.items[0].action, 'recorded_company_schedule');
-  assert.equal(applyRun1.company.items[0].calendarAction, 'created_feishu_event');
+  assert.equal(applyRun1.company.items[0].calendarAction, 'dispatched_feishu_create_action');
+  assert(applyRun1.company.items[0].dispatchId, '公司新建行程必须生成 ExternalDispatch 单据');
   assert.equal(applyRun1.company.items[0].organizationId, 'org-meishe-test');
   assert.equal(applyRun1.company.items[0].opportunityId, 'opp-meishe-freight');
   assert.equal(applyRun1.company.items[0].projectId, 'proj-meishe-pilot');
   assert.equal(applyRun1.company.items[0].commitmentId, 'comm-meishe-sow');
   assert.equal(applyRun1.personal.count, 1);
-  assert.equal(applyRun1.personal.items[0].calendarAction, 'created_feishu_event');
+  assert.equal(applyRun1.personal.items[0].calendarAction, 'dispatched_personal_feishu_create_action');
+  assert(applyRun1.personal.items[0].dispatchId, '私人新建行程必须生成 PersonalExternalDispatch 单据');
   assert.equal(applyRun1.personal.neverEnteredMdnCompanyOntology, true);
 
-  // Verify MDNCompany Ontology ScheduleEvent & links
+  // CRITICAL PROOF: Before Foundry indexer runs Effects, ZERO direct CLI calendar writes happened!
+  const calBeforeEffects = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  assert.equal(calBeforeEffects.createCalls.length, 0, 'sync-schedules 严禁直调 lark-cli 写入，必须经 Foundry action_effects 投递');
+
+  // Now drain BOTH MDNCompany & PersonalLife Foundry Effects queues (exact same as resident indexers)!
+  const drained1 = await drainAllEffects();
+  assert.equal(drained1, 2, 'MDNCompany 与 PersonalLife 应各执行 1 条 FeishuConnectorEffect');
+
+  // Verify MDNCompany Ontology ScheduleEvent & ExternalDispatch auto-reconciled via callback!
   const listed = await apiCall('/ontology/functions', {
     function: 'ListUpcomingCompanySchedules',
     input: {},
@@ -638,19 +738,37 @@ try {
   assert.equal(compEvt.projectId, 'proj-meishe-pilot');
   assert.equal(compEvt.commitmentId, 'comm-meishe-sow');
 
+  const compDispatches = await apiCall('/ontology/functions', {
+    function: 'ListExternalDispatches',
+    input: {},
+  });
+  assert.equal(compDispatches.status, 200);
+  assert.equal(compDispatches.data.dispatchedCount, 1, 'ExternalDispatch 必须经 indexer 回调进入 dispatched');
+
   // Verify ScheduleEventStatusLog Machinery transitions
   const statusLogs = await apiCall('/ontology/query', { query: { type: 'ScheduleEventStatusLog' } });
   assert.equal(statusLogs.status, 200);
   assert(statusLogs.data.items.length >= 2, 'ScheduleEventStatusLog 应记录 confirmed -> synced 跃迁');
-  verifiedCases.push('10.2-company-schedule-ontology-linkage-and-machinery');
+  verifiedCases.push('10.2-company-schedule-action-effect-linkage-and-machinery');
 
-  // Verify HARD PRIVACY ISOLATION in PG + 0600 Local Private Store + Unified Feishu Calendar
+  // Verify HARD PRIVACY ISOLATION across BOTH PG schemas + Unified Feishu Calendar
   const allPgScheduleEvents = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   const pgJson = JSON.stringify(allPgScheduleEvents.data.items);
   assert(!pgJson.includes('兰心餐厅'), '私人行程严禁出现在 MDNCompany PostgreSQL 中');
   assert(!pgJson.includes('[私人]'), '私人前缀严禁出现在 MDNCompany PostgreSQL 中');
 
-  // Engine defense-in-depth: direct attempt to write [私人] or PII into RecordCompanyScheduleEvent MUST fail
+  const personalListed = await personalApiCall('/ontology/functions', {
+    function: 'ListPersonalSchedules',
+    input: { includeCancelled: true },
+  });
+  assert.equal(personalListed.status, 200);
+  assert.equal(personalListed.data.count, 1, 'PersonalLife 中必须且仅包含 1 条私人行程');
+  assert.equal(personalListed.data.items[0].name, '兰心餐厅晚宴订座');
+  assert.equal(personalListed.data.items[0].status, 'synced');
+  assert.equal(personalListed.data.items[0].calendarSyncState, 'synced');
+  assert(!JSON.stringify(personalListed.data.items).includes('美设'), '公司行程严禁出现在 PersonalLife PostgreSQL 中');
+
+  // Engine defense-in-depth: direct attempt to write [私人] or PII into MDNCompany OR [公司] into PersonalLife MUST fail
   const rejectPrivate = await apiCall('/ontology/actions', {
     action: 'RecordCompanyScheduleEvent',
     requestId: 'g10-reject-private',
@@ -664,7 +782,21 @@ try {
       ownerPerson: { type: 'Person', id: 'person-sonic' },
     },
   });
-  assert(rejectPrivate.status >= 400, `本体引擎必须拒绝 [私人] 行程入账，实际 ${rejectPrivate.status}`);
+  assert(rejectPrivate.status >= 400, `MDNCompany 引擎必须拒绝 [私人] 行程入账，实际 ${rejectPrivate.status}`);
+
+  const rejectCompanyInPersonal = await personalApiCall('/ontology/actions', {
+    action: 'RecordPersonalSchedule',
+    requestId: 'g10-reject-company-in-personal',
+    input: {
+      dedupeKey: 'bad-company-1',
+      name: '[公司] 客户商务评审',
+      eventKind: 'personal_activity',
+      startAt: '2026-12-04T09:00:00+08:00',
+      endAt: '2026-12-04T10:00:00+08:00',
+      sourceChannel: 'wechat',
+    },
+  });
+  assert(rejectCompanyInPersonal.status >= 400, `PersonalLife 引擎必须拒绝 [公司] 行程入账，实际 ${rejectCompanyInPersonal.status}`);
 
   const rejectPii = await apiCall('/ontology/actions', {
     action: 'RecordCompanyScheduleEvent',
@@ -681,44 +813,30 @@ try {
   });
   assert(rejectPii.status >= 400, `本体引擎必须拒绝含手机号的行程入账，实际 ${rejectPii.status}`);
 
-  // Local Private Store permissions & content
-  const privStat = await stat(privateStorePath);
-  assert.equal(privStat.mode & 0o777, 0o600, '私人行程本地文件必须严格为 0600 权限');
-  const privStore = JSON.parse(await readFile(privateStorePath, 'utf8'));
-  assert.equal(privStore.events.length, 1);
-  assert.equal(privStore.events[0].calendarSummary, '[私人] 兰心餐厅晚宴订座');
-  assert.equal(privStore.events[0].calendarSyncState, 'synced');
-  assert(!Object.hasOwn(privStore.events[0], 'organizationId'), '私人行程必须剥离所有公司关联 ID');
-
-  // Feishu Primary Calendar received BOTH [公司] and [私人] with +08:00 timezone!
+  // Feishu Primary Calendar received BOTH [公司] and [私人] with +08:00 timezone via Effects!
   const calAfterApply1 = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterApply1.createCalls.length, 2, '飞书主日历应恰好收到 2 条新建（1 公司 + 1 私人）');
   const compCalCall = calAfterApply1.createCalls.find(c => c.summary.startsWith('[公司]'));
   const privCalCall = calAfterApply1.createCalls.find(c => c.summary.startsWith('[私人]'));
   assert(compCalCall && compCalCall.start.endsWith('+08:00') && compCalCall.description.includes('美设国际物流'));
-  assert(privCalCall && privCalCall.start.endsWith('+08:00') && privCalCall.description.includes('物理隔离'));
-  verifiedCases.push('10.3-hard-privacy-isolation-0600-store-and-unified-feishu-calendar');
+  assert(privCalCall && privCalCall.start.endsWith('+08:00') && privCalCall.description.includes('PersonalLife'));
+  verifiedCases.push('10.3-dual-ontology-physical-isolation-and-unified-feishu-calendar');
 
   // =========================================================================
-  // 10.4 IDEMPOTENT RE-RUN: zero duplicate Feishu events & zero duplicate Ontology rows
+  // 10.4 IDEMPOTENT RE-RUN: zero duplicate Feishu events & zero duplicate Effects
   // =========================================================================
   const applyRun2 = await runScheduleSync({
+    ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
     channels: ['wechat', 'sms'],
-    homeDir,
-    gatewayUrl,
-    token: 'tok-operator',
-    privateStorePath,
-    checkpointPath,
-    calendarId: 'primary',
-    skipCalendarWrite: false,
     classifier: 'deepseek',
     nowIso: '2026-11-30T14:05:00+08:00',
     candidatesFile: candidatesPath,
   });
   assert.equal(applyRun2.company.items[0].calendarAction, 'already_synced');
   assert.equal(applyRun2.personal.items[0].calendarAction, 'already_synced');
+  assert.equal(await drainAllEffects(), 0, '二次幂等运行不得产生新 Effect');
   const calAfterApply2 = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterApply2.createCalls.length, 2, '二次运行严禁重复写入飞书日历');
   const listedAfterRun2 = await apiCall('/ontology/functions', {
@@ -731,7 +849,6 @@ try {
   // =========================================================================
   // 10.5 BACKLOG SYNC + OPERATOR LIFECYCLE + PA LEAST-PRIVILEGE 403 ENFORCEMENT
   // =========================================================================
-  // Manually record a pending company schedule via crm-sync token -> verify backlog auto-syncs to Feishu!
   const manualPending = await apiCall(
     '/ontology/actions',
     {
@@ -752,21 +869,16 @@ try {
   assert.equal(manualPending.status, 200, `crm_sync RecordCompanyScheduleEvent 应返回 200: ${JSON.stringify(manualPending)}`);
 
   const backlogRun = await runScheduleSync({
+    ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
     channels: ['wechat'],
-    homeDir,
-    gatewayUrl,
-    token: 'tok-operator',
-    privateStorePath,
-    checkpointPath,
-    calendarId: 'primary',
-    skipCalendarWrite: false,
     classifier: 'rules',
     nowIso: '2026-11-30T14:10:00+08:00',
     candidatesFile: emptyCandidatesPath,
   });
-  assert.equal(backlogRun.company.backlogSyncedCount, 1, '应自动同步本体中待同步的公司行程到飞书日历');
+  assert.equal(backlogRun.company.backlogSyncedCount, 1, '应自动派发本体中待同步公司行程的 Action Effect');
+  assert.equal(await drainAllEffects(), 1, '应通过 Effect 执行 1 条 backlog 日历创建');
   const calAfterBacklog = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterBacklog.createCalls.length, 3);
   assert(calAfterBacklog.createCalls[2].summary === '[公司] Operation Front 周度经营例会');
@@ -800,8 +912,6 @@ try {
   });
   assert(rejectTerminal.status >= 400, '终态 completed 不可再变更为 cancelled');
 
-  // Security isolation: crm_sync cannot call operator-exclusive UpdateScheduleEventStatus (403);
-  // pa_sales_readonly and pa_curator cannot call ANY ScheduleEvent write action (403)!
   const crmDenyUpdate = await apiCall(
     '/ontology/actions',
     {
@@ -840,7 +950,7 @@ try {
   verifiedCases.push('10.5-backlog-sync-lifecycle-and-pa-403-isolation');
 
   // =========================================================================
-  // 10.6 FULL LIFECYCLE: LLM-NATIVE PERSONAL CANCEL (ONE 174) & COMPANY RESCHEDULE
+  // 10.6 FULL LIFECYCLE: LLM-NATIVE PERSONAL CANCEL (ONE 174 via PersonalLife Action) & COMPANY RESCHEDULE (via MDNCompany Action)
   // =========================================================================
   const mutationCandidatesPath = join(fixture, 'mutation-candidates.json');
   await writeFile(
@@ -870,37 +980,35 @@ try {
   );
 
   const mutRun = await runScheduleSync({
+    ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
     channels: ['wechat'],
-    homeDir,
-    gatewayUrl,
-    token: 'tok-operator',
-    privateStorePath,
-    checkpointPath,
-    calendarId: 'primary',
-    skipCalendarWrite: false,
     classifier: 'deepseek',
     nowIso: '2026-11-30T14:30:00+08:00',
     candidatesFile: mutationCandidatesPath,
   });
 
-  assert.equal(mutRun.personal.mutationsCount, 1, '应识别并执行 1 条私人行程取消（ONE 174）');
+  assert.equal(mutRun.personal.mutationsCount, 1, '应识别并派发 1 条私人行程取消 Action（ONE 174）');
   assert.equal(mutRun.personal.mutations[0].operation, 'cancel');
-  assert.equal(mutRun.personal.mutations[0].calendarAction, 'deleted_feishu_event');
-  assert.equal(mutRun.company.mutationsCount, 1, '应识别并执行 1 条公司行程改期（美设国际物流）');
+  assert.equal(mutRun.personal.mutations[0].calendarAction, 'dispatched_personal_feishu_delete_action');
+  assert.equal(mutRun.company.mutationsCount, 1, '应识别并派发 1 条公司行程改期 Action（美设国际物流）');
   assert.equal(mutRun.company.mutations[0].operation, 'reschedule');
-  assert.equal(mutRun.company.mutations[0].calendarAction, 'updated_feishu_event');
+  assert.equal(mutRun.company.mutations[0].calendarAction, 'dispatched_feishu_update_action');
   assert.equal(mutRun.company.mutations[0].ontologyAction, 'updated_ontology_schedule');
+
+  // Drain BOTH Effects queues -> executes ONE 174 delete via PersonalLife + Meishe update via MDNCompany!
+  const drainedMut = await drainAllEffects();
+  assert.equal(drainedMut, 2, '变更阶段应执行 1 条公司改期 Effect + 1 条私人取消 Effect');
 
   const calAfterMut = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterMut.deleteCalls.length, 1);
   assert.equal(calAfterMut.deleteCalls[0].eventId, 'feishu_evt_one174');
-  assert(!calAfterMut.events.some(e => e.event_id === 'feishu_evt_one174'), 'ONE 174 必须已从飞书日历删除');
+  assert(!calAfterMut.events.some(e => e.event_id === 'feishu_evt_one174'), 'ONE 174 必须已通过 PersonalLife Effect 从飞书日历删除');
   assert.equal(calAfterMut.updateCalls.length, 1);
   assert.equal(calAfterMut.updateCalls[0].start, '2026-12-03T16:00:00+08:00');
 
-  // Hard privacy check: ONE 174 cancellation MUST stay strictly in 0600 private store, NEVER in MDNCompany PG!
+  // Hard privacy check: ONE 174 cancellation MUST stay strictly in PersonalLife, NEVER in MDNCompany PG!
   const pgAfterMut = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   const pgAfterMutJson = JSON.stringify(pgAfterMut.data.items);
   assert(!pgAfterMutJson.includes('ONE 174'), 'ONE 174 私人取消记录严禁进入 MDNCompany PostgreSQL');
@@ -912,17 +1020,21 @@ try {
     '美设国际物流公司行程在本体中的开始时间必须已同步更新',
   );
 
-  const privAfterMut = JSON.parse(await readFile(privateStorePath, 'utf8'));
-  const cancelledOne = privAfterMut.events.find(e => e.externalCalendarEventId === 'feishu_evt_one174');
-  assert(cancelledOne && cancelledOne.status === 'cancelled', '私人隔离档案中应记录 ONE 174 已取消状态');
-  verifiedCases.push('10.6-llm-native-cancel-private-and-reschedule-company-lifecycle');
+  const personalAfterMut = await personalApiCall('/ontology/functions', {
+    function: 'ListPersonalSchedules',
+    input: { includeCancelled: true },
+  });
+  const cancelledOne = personalAfterMut.data.items.find(e => e.externalCalendarEventId === 'feishu_evt_one174');
+  assert(cancelledOne && cancelledOne.status === 'cancelled', 'PersonalLife 中应记录 ONE 174 已取消状态');
+  verifiedCases.push('10.6-llm-native-action-effect-cancel-private-and-reschedule-company');
 
   console.log(
     JSON.stringify(
       {
         status: 'PASS',
-        gate: 'Gate 10: Company + Private Schedule Sync & Full Lifecycle Isolation',
-        definitionDigest: model.digest,
+        gate: 'Gate 10: Dual-Ontology Action+Effect Schedule Sync & Full Lifecycle Isolation',
+        mdnDefinitionDigest: model.digest,
+        personalDefinitionDigest: personalModel.digest,
         deepSeekStubRequests: deepSeekStub.getRequestCount(),
         feishuCalendarCreateCalls: calAfterMut.createCalls.length,
         feishuCalendarDeleteCalls: calAfterMut.deleteCalls.length,
@@ -942,10 +1054,14 @@ try {
   if (gatewayServer) {
     await new Promise(resolveClose => gatewayServer.close(() => resolveClose()));
   }
+  if (personalGatewayServer) {
+    await new Promise(resolveClose => personalGatewayServer.close(() => resolveClose()));
+  }
   if (deepSeekStub?.server) {
     await new Promise(resolveClose => deepSeekStub.server.close(() => resolveClose()));
   }
   if (db) await db.close().catch(() => {});
+  if (personalDb) await personalDb.close().catch(() => {});
   if (containerId) {
     try {
       execFileSync('docker', ['rm', '-f', containerId], { stdio: 'ignore' });
