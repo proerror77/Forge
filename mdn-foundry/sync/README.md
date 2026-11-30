@@ -128,3 +128,35 @@ mkdir -p ~/.local/state/mdn-foundry
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.mandonothing.mdn-crm-sync.plist
 launchctl kickstart -k gui/$(id -u)/com.mandonothing.mdn-crm-sync
 ```
+
+## 将 Routine 的商机处理交给 Automate
+
+安装包含 `SubmitCrmSalesSignal` 的公司定义、实现和 PA 权限矩阵后，运行 `node mdn-foundry/capabilities/provision-advanced-capabilities.mjs --sales-signals-only` 发布 `ProcessCrmSalesSignal` 和 `PendingCrmSalesSignal`。已运行的 Indexer 负责评估规则与执行工作流。采集仍使用原有本地定时任务、账户和各渠道增量游标。
+
+在 CRM Routine 的归户和商务判定步骤之后调用：
+
+```sh
+node mdn-foundry/sync/submit-sales-signal.mjs < qualified-signal.json
+```
+
+一次提交对应一个来源消息和一个项目。Routine 使用如下输入契约：
+
+- `sourceSystem` 使用 `wechat`、`feishu_im`、`feishu_mail` 或 `gmail`。`sourceId` 为账号范围内可回查的稳定消息引用，多账号场景加入账号标识。
+- `organization` 与 `ownerPerson` 使用已核实的 Foundry 对象引用。`name` 填脱敏项目标题，`projectKey` 在同一公司、同一项目跨渠道复用。`occurredAt` 使用消息的原始时间。
+- 既有商机回复必须传已匹配的 `opportunity` 引用。需要更新下一步时传 `nextAction` 与查询时的 `expectedRevision`。若人工已修订或商机已关闭，保留沟通证据，`salesFollowUpApplied=false`。
+- 新销售机会由原 Routine 确认我方是卖方且客户提出明确需求后提交。先核对同一客户和项目的已有商机；候选归属有歧义或公司尚未建档时走现有待确认流程。供应商公告、私人消息、普通群聊和交付故障继续走各自原有路径。
+- 切换时，在原 Routine 的商机写入分支用此调用代替原商机写入。原有采集及无关任务按原频率运行。收到 `submitted` 后，用返回的 `evidenceId` 回读 Evidence 的 `leadProcessing=applied` 及 `opportunity` 链接确认业务效果。超时使用原消息、项目键和相同输入核对/重试。
+
+合成输入示例：
+
+```json
+{
+  "sourceSystem": "gmail",
+  "sourceId": "sales-account:example-message",
+  "occurredAt": "2026-11-29T08:00:00Z",
+  "name": "试点项目询价",
+  "projectKey": "pilot-Q4",
+  "organization": {"type": "Organization", "id": "org-example"},
+  "ownerPerson": {"type": "Person", "id": "person-example"}
+}
+```

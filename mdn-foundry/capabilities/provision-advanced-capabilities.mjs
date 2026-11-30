@@ -148,8 +148,19 @@ export function createGatewayClient(baseUrl, token) {
   };
 }
 
+const salesWorkflow = {
+  name: 'ProcessCrmSalesSignal', targetType: 'Evidence',
+  description: '根据已归户的客户沟通证据登记或关联商机。',
+  steps: [{ name: 'AssociateOpportunity', action: 'ApplyCrmSalesSignal', input: { evidence: { object: true } } }],
+};
+const salesRule = workflow => ({
+  name: 'PendingCrmSalesSignal', enabled: true, workflow,
+  query: { type: 'Evidence', where: { leadProcessing: 'pending' } },
+});
+
 function buildWorkflowSpecs() {
   return [
+    salesWorkflow,
     {
       name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
@@ -260,6 +271,7 @@ function buildRuleSpecs(workflowsByName) {
   assert(oppPlaybookWf?.id, '缺少已保存的 OpportunityQualificationPlaybookWorkflow');
 
   return [
+    salesRule(workflowsByName.get(salesWorkflow.name).id),
     {
       name: CAPABILITY_RESOURCE_IDS.rules.commitmentNeedsChangesTriage,
       enabled: true,
@@ -946,6 +958,14 @@ export async function provisionAdvancedCapabilities(options = {}) {
   const currentRelease = health.ontologyRelease;
   assert(currentRelease, 'GET /health 未返回活动 ontologyRelease');
 
+  if (options.salesSignalsOnly) {
+    const workflows = await client.service('workflows', {});
+    const workflow = await ensurePublishedWorkflow(client, salesWorkflow, workflows.items, currentRelease);
+    const rules = await client.service('rules', {});
+    const rule = await ensureMonitoringRule(client, salesRule(workflow.id), rules.items);
+    return { workflow, rule };
+  }
+
   // -------------------------------------------------------------------------
   // 1. Verify Scenario Trial Eligibility (Capability #3 prerequisite check)
   // -------------------------------------------------------------------------
@@ -1258,6 +1278,7 @@ function parseCliArgs(argv) {
     else if (arg === '--reference-time') opts.referenceTime = argv[++i];
     else if (arg === '--evaluated-at') opts.evaluatedAt = argv[++i];
     else if (arg === '--reviewer') opts.reviewer = argv[++i];
+    else if (arg === '--sales-signals-only') opts.salesSignalsOnly = true;
     else if (arg === '--force-run') opts.forceRun = true;
     else if (arg === '--promote-winner') opts.promoteWinner = true;
     else if (arg === '--help' || arg === '-h') {
@@ -1267,6 +1288,7 @@ function parseCliArgs(argv) {
           '  --url <http://127.0.0.1:4780>   Gateway 地址（默认 http://127.0.0.1:4780）',
           '  --token <bearer-token>          Operator Bearer 令牌（或设置 MDN_OPERATOR_TOKEN）',
           '  --tokens-file <path>            tokens.json 路径（默认只读读取 ~/.mdn-company/tokens.json）',
+          '  --sales-signals-only             仅发布客户沟通工作流和监测规则',
           '  --force-run                     即使当前套件修订已有运行回执也强制重新运行评估',
           '  --promote-winner                将胜出候选方案（Plan B）提升为持久化待审阅 OntologyScenario',
           '  --reviewer <owner>              提升候选方案时邀请的审阅人 owner（默认 sonic-reviewer）',

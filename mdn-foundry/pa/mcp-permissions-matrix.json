@@ -1049,6 +1049,7 @@
       ],
       "allowedActions": {
         "v0_3_0": [
+          "SubmitCrmSalesSignal",
           "LinkCrmRelationships",
           "RecordOpportunity",
           "AdvanceOpportunityStage",
