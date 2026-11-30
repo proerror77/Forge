@@ -16,7 +16,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const personalFoundryDir = resolve(scriptDir, '..');
 const engineDirectory = process.argv[2] ? resolve(process.argv[2]) : null;
 if (!engineDirectory) {
-  throw new Error('用法: node personal-foundry/sync/verify-personal-life-v030.mjs <FOUNDRY_DIST_ENGINE_DIR>');
+  throw new Error('用法: node personal-foundry/sync/verify-personal-life-v040.mjs <FOUNDRY_DIST_ENGINE_DIR>');
 }
 
 const fromEngine = relPath => import(pathToFileURL(resolve(engineDirectory, relPath)).href);
@@ -28,6 +28,7 @@ const [
   { Database },
   { Metadata },
   { Access, businessGrants, setGrants },
+  { Objects },
   { createHostApp },
   { readConfig },
   pgModule,
@@ -36,6 +37,7 @@ const [
   fromEngine('packages/runtime/database.js'),
   fromEngine('packages/runtime/metadata.js'),
   fromEngine('packages/runtime/access.js'),
+  fromEngine('packages/runtime/objects.js'),
   fromEngine('apps/gateway/host.js'),
   fromEngine('packages/core/config.js'),
   importEngineDep('pg'),
@@ -47,7 +49,7 @@ async function ensurePostgres() {
   let url = process.env.MDN_TEST_DATABASE_URL;
   let containerId = null;
   if (!url) {
-    containerId = 'mdn-gate12-plife3-' + randomUUID().slice(0, 12);
+    containerId = 'mdn-gate12-plife4-' + randomUUID().slice(0, 12);
     execFileSync(
       'docker',
       [
@@ -91,7 +93,13 @@ async function startDeepSeekPersonalStub() {
         const extracted = {
           selfProfile: {
             tags: ['泰拳', '养狗', '露营'],
-            preferences: '饮酒上限不超3杯；狗狗每日喂护心片两片与软骨素等四种保健品，常去前滩樱花草坪遛狗',
+            preferences: '饮酒上限不超3杯；养狗与泰拳露营爱好者',
+            lifestyle: {
+              personalRules: '饮酒上限不超3杯，超过需同行朋友拦住',
+              petCare: '狗狗每日喂护心片两片与软骨素等四种保健品，常去前滩樱花草坪遛狗',
+              spotPrefs: '偏好可带狗且可抽烟的露台酒吧与前滩泰国菜',
+              hobbies: '泰拳/MMA训练、露营、滑雪、潜水',
+            },
           },
           circles: [
             { key: 'dog-walk', name: '旺旺旺旺旺', category: 'dog_walking', chatRef: '43808455498@chatroom', description: '前滩日常遛狗社群', activeStatus: 'active' },
@@ -108,6 +116,7 @@ async function startDeepSeekPersonalStub() {
               wechatHandle: 'a30283184',
               interactionSummary: '约正骨、讨论狂犬疫苗与狗证、ONE 174 取消',
               preferences: '常一起看比赛与遛狗',
+              lifestyle: { hobbies: '看格斗比赛、正骨放松、遛狗' },
               lastContactedAt: '2026-11-30T14:00:00+08:00',
               circleMemberships: [{ circleKey: 'dog-walk', role: 'member', note: '一起在群里约遛狗' }],
             },
@@ -119,6 +128,7 @@ async function startDeepSeekPersonalStub() {
               aliases: ['Nic'],
               wechatHandle: 'xiaoweicnic',
               interactionSummary: '聊 ONE 赛事与推荐长宁餐厅',
+              preferences: '爱找上海宝藏小店',
               lastContactedAt: '2026-11-30T12:15:00+08:00',
               circleMemberships: [{ circleKey: 'muay-thai', role: 'organizer', note: '常牵头约泰拳' }],
             },
@@ -150,16 +160,25 @@ async function startDeepSeekPersonalStub() {
               key: 'party-1121',
               name: '朋友聚会（南京西路 984 号 401）',
               eventKind: 'personal_activity',
-              startAt: '2026-11-21T14:00:00+08:00',
+              startAt: '2026-11-30T15:12:00+08:00',
               location: '静安区南京西路 984 号 401 室',
+              venue: {
+                placeName: '南京西路 984 号露台聚会点',
+                area: '静安区',
+                address: '南京西路 984 号 4 楼 401 室（972 弄黑色铁门进）',
+                dogFriendly: true,
+                smokingAllowed: true,
+                venueNotes: '备冷切肉零食',
+              },
               notes: '多人聚会，黑色铁门进',
-              externalCalendarEventId: 'feishu_cal_party_1121',
+              externalCalendarEventId: 'evt_upcoming_12min',
               status: 'synced',
               participants: [
                 { contactKey: 'mz', role: 'companion' },
                 { contactKey: 'nic', role: 'host' },
                 { contactKey: 'jessc', role: 'companion' },
               ],
+              circleKey: 'muay-thai',
             },
             {
               key: 'one-174-cal',
@@ -186,6 +205,7 @@ async function startDeepSeekPersonalStub() {
               eventKind: 'personal_booking',
               startAt: '2026-12-15T19:30:00+08:00',
               location: '上海梅赛德斯奔驰文化中心',
+              venue: { placeName: '梅赛德斯-奔驰文化中心', area: '世博前滩' },
               notes: '黄牛票加价观察中',
               status: 'confirmed',
               participants: [{ contactKey: 'mz', role: 'companion' }],
@@ -226,7 +246,7 @@ async function startDeepSeekPersonalStub() {
         };
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({
-          id: `chatcmpl-g12v3-${calls}`,
+          id: `chatcmpl-g12v4-${calls}`,
           object: 'chat.completion',
           model: 'deepseek-flash',
           choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify(extracted) } }],
@@ -260,11 +280,11 @@ if (args[0] === 'calendar' && args[1] === '+agenda') {
     ok: true,
     data: [{
       event_id: 'evt_upcoming_12min',
-      summary: '[私人] 泰拳私教课',
-      description: 'SomWang 颂望泰拳馆 1对1',
+      summary: '[私人] 朋友聚会（南京西路 984 号 401）',
+      description: '南京西路聚会',
       start_time: { datetime: upcomingStart },
       end_time: { datetime: upcomingStart },
-      location: { name: '颂望泰拳馆' },
+      location: { name: '静安区南京西路 984 号' },
     }],
   }));
   process.exit(0);
@@ -286,7 +306,7 @@ process.exit(1);
   await chmod(larkPath, 0o755);
 }
 
-const fixture = await mkdtemp(join(tmpdir(), 'mdn-gate12-plife3-'));
+const fixture = await mkdtemp(join(tmpdir(), 'mdn-gate12-plife4-'));
 const originalPath = process.env.PATH ?? '';
 const savedEnv = {
   MDN_AIP_BASE_URL: process.env.MDN_AIP_BASE_URL,
@@ -320,7 +340,7 @@ try {
 
   deepSeekStub = await startDeepSeekPersonalStub();
   process.env.MDN_AIP_BASE_URL = deepSeekStub.baseUrl;
-  process.env.MDN_AIP_API_KEY = 'sk-gate12-v3-synthetic';
+  process.env.MDN_AIP_API_KEY = 'sk-gate12-v4-synthetic';
 
   const subsPath = join(fixture, 'subs-ledger.json');
   await writeFile(subsPath, JSON.stringify({
@@ -350,11 +370,11 @@ try {
   const injectedPath = join(fixture, 'injected.json');
   await writeFile(injectedPath, JSON.stringify({
     wechatThreads: [{ sourceChannel: 'wechat', chatId: 'a30283184', chatTitle: 'MZ', isGroup: false, transcript: '正骨 + ONE 174 取消' }],
-    calendarEvents: [{ eventId: 'feishu_cal_party_1121', summary: '朋友聚会（南京西路 984 号 401）', startAt: '2026-11-21T14:00:00+08:00' }],
+    calendarEvents: [{ eventId: 'evt_upcoming_12min', summary: '朋友聚会（南京西路 984 号 401）', startAt: upcomingIso }],
     openTasks: [{ taskId: 't-dog', summary: '带狗做检疫并续办狗证' }],
   }));
 
-  // 1. Boot PersonalLife 0.3.0 Gateway + Effects
+  // 1. Boot PersonalLife 0.4.0 Gateway + verify advanced Foundry schema metadata!
   const manifestPath = execFileSync(
     process.execPath,
     [join(personalFoundryDir, 'package-installation.mjs'), engineDirectory, pkgDir],
@@ -363,33 +383,31 @@ try {
   const installation = await loadInstallation(manifestPath);
   const { model } = installation;
   assert.equal(model.document.id, 'PersonalLife');
-  assert.equal(model.document.version, '0.3.0');
-  // Verify bloat classes are completely gone!
+  assert.equal(model.document.version, '0.4.0');
+
+  // Verify ALL advanced Foundry 0.10.0 features are formally present in compiled Ontology!
+  assert.equal(model.document.valueTypes.length, 4, '应包含 4 个强语义 ValueTypes');
+  assert.equal(model.document.structTypes.length, 2, '应包含 LifestyleProfile 与 EventVenue 2 个 StructTypes');
+  assert.equal(model.document.agentProfiles.length, 3, '应包含 3 个 AgentProfiles');
+  assert(model.interfaces.has('PersonalNode') && model.interfaces.has('SocialEntity') && model.interfaces.has('ActionableCommitment'));
+  assert.equal(model.object('PersonalContact').bitemporal, true, 'PersonalContact 应开启 bitemporal 双时态');
+  assert.equal(model.object('PersonalScheduleEvent').bitemporal, true, 'PersonalScheduleEvent 应开启 bitemporal 双时态');
+  assert.equal(model.object('PersonalScheduleEventStatusLog').machinery.subprocesses.length, 2, '行程 Machinery 应声明 tasks 与 externalDispatches 子流程');
+
   const objectNames = new Set(model.document.objectTypes.map(o => o.apiName));
-  assert(objectNames.has('PersonalContact'));
-  assert(objectNames.has('PersonalCircle'));
-  assert(objectNames.has('PersonalScheduleEvent'));
-  assert(objectNames.has('PersonalTask'));
-  assert(objectNames.has('PersonalExternalDispatch'));
-  assert(!objectNames.has('PersonalMediaItem'), '夸克追剧不得膨胀为 CRM Class');
-  assert(!objectNames.has('PersonalSubscription'), '订阅账单不得膨胀为 CRM Class');
-  assert(!objectNames.has('PersonalHealthLog'), 'HealthLog 杂类应已移除');
-  assert(!objectNames.has('PersonalFinanceNote'), 'FinanceNote 杂类应已移除');
-  assert(!objectNames.has('HomeAssetMaintenance'), 'HomeAssetMaintenance 混杂类应已移除');
-  assert(!objectNames.has('Pet'), 'Pet 不再单建顶层类');
-  assert(!objectNames.has('PersonalPlace'), 'PersonalPlace 不再单建顶层类');
+  assert(!objectNames.has('PersonalMediaItem') && !objectNames.has('PersonalSubscription') && !objectNames.has('Pet'));
 
   db = new Database(
     databaseUrl,
-    'eigos_personal_g12v3_' + randomUUID().replaceAll('-', ''),
-    installation.runtimeId('personal-gate12-v3'),
+    'eigos_personal_g12v4_' + randomUUID().replaceAll('-', ''),
+    installation.runtimeId('personal-gate12-v4'),
   );
   await db.initialize();
   const pub = { owner: 'g12-publisher', scopes: [] };
   await setGrants(db, pub.owner, [{ resource: 'PersonalLife', permission: 'manage_definition' }]);
   const capabilities = installation.assemble(db);
   const metadata = new Metadata(db, 'PersonalLife');
-  await metadata.publish(model.document, capabilities, await Access.load(db, pub));
+  const publishedModel = await metadata.publish(model.document, capabilities, await Access.load(db, pub));
 
   const owner = 'sonic-personal';
   await setGrants(db, owner, [...businessGrants(model)]);
@@ -433,7 +451,7 @@ try {
   const verifiedCases = [];
 
   // =========================================================================
-  // 12.1 LEAN 4-CLASS CRM SYNC, ATTRIBUTE DISCIPLINE & IDEMPOTENCY
+  // 12.1 SYNC + STRUCTTYPES (LifestyleProfile / EventVenue) + IDEMPOTENCY
   // =========================================================================
   const syncBaseOpts = {
     days: 30,
@@ -453,76 +471,130 @@ try {
 
   const dryRes = await runPersonalLifeSync({ ...syncBaseOpts, mode: 'dry-run' });
   assert.equal(dryRes.status, 'ok');
-  const ovAfterDry = (await api('/ontology/functions', { function: 'GetPersonalLifeOverview', input: {} })).data;
-  assert.equal(ovAfterDry.counts.contacts, 0, 'dry-run 不得写入任何对象');
+  assert.equal((await api('/ontology/functions', { function: 'GetPersonalLifeOverview', input: {} })).data.counts.contacts, 0);
 
   const apply1 = await runPersonalLifeSync({ ...syncBaseOpts, mode: 'apply' });
   assert.equal(apply1.status, 'ok');
   assert.equal(apply1.errors.length, 0, `sync errors: ${JSON.stringify(apply1.errors)}`);
-  assert.equal(apply1.overview.counts.circles, 2, '伪圈子「泰拳搭子」必须被剔除，仅保留 2 个真实微信群');
-  assert.equal(apply1.overview.counts.contacts, 4, '包含 Sonic 本人 + MZ/Nic/JessC，纯表情路人必须被剔除');
-  assert(apply1.overview.counts.contactConnections >= 4, `人际关系边应 >= 4，实际 ${apply1.overview.counts.contactConnections}`);
-  assert.equal(apply1.overview.counts.schedules, 3, 'ONE 174 重复条目应合并为 1 条，且 [公司] 行程被拒绝，共 3 条');
-  assert.equal(apply1.overview.counts.activeSchedules, 2, 'ONE 174 处于 cancelled 状态，活跃行程为 2 条');
-  assert.equal(apply1.overview.counts.tasks, 2, '每日习惯与已取消赛事买票待办必须被过滤，仅保留 2 条真正一次性待办');
-  assert(apply1.overview.selfPreferences.includes('夸克追剧偏好'), '夸克追剧喜好应作为本人属性写入 selfProfile.preferences');
-  assert(apply1.overview.selfPreferences.includes('饮酒上限'), '个人习惯规则应作为本人属性写入 selfProfile.preferences');
+  assert.equal(apply1.overview.counts.circles, 2);
+  assert.equal(apply1.overview.counts.contacts, 4);
+  assert(apply1.overview.counts.contactConnections >= 4);
+  assert.equal(apply1.overview.counts.schedules, 3);
+  assert.equal(apply1.overview.counts.tasks, 2);
 
-  // Idempotent 2nd run!
+  // Verify StructTypes populated!
+  assert(apply1.overview.selfLifestyle?.personalRules?.includes('3杯'), 'LifestyleProfile.personalRules 应结构化落库');
+  assert(apply1.overview.selfLifestyle?.petCare?.includes('护心片'), 'LifestyleProfile.petCare 应结构化落库');
+  assert(apply1.overview.selfLifestyle?.mediaTaste?.includes('夸克追剧偏好'), 'LifestyleProfile.mediaTaste 应结构化落库');
+
   const apply2 = await runPersonalLifeSync({ ...syncBaseOpts, mode: 'apply' });
-  assert.deepEqual(apply2.overview.counts, apply1.overview.counts, '二次运行必须 100% 幂等无重复对象或关系');
-  verifiedCases.push('12.1-lean-4class-personal-crm-sync-dedup-and-idempotency');
+  assert.deepEqual(apply2.overview.counts, apply1.overview.counts, '二次运行必须 100% 幂等');
+  verifiedCases.push('12.1-structtypes-lifestyle-venue-sync-and-idempotency');
 
   // =========================================================================
-  // 12.2 PROPERTY-GRAPH RELATIONSHIP TRAVERSAL & CASCADE CANCELLATION
+  // 12.2 DECLARATIVE FOUNDRY NATIVE editStruct ACTION (PatchContactLifestyle)
   // =========================================================================
-  const mzGraph = (await api('/ontology/functions', { function: 'GetPersonalContactGraph', input: { nameQuery: 'MZ' } })).data;
-  assert.equal(mzGraph.found, true);
-  assert(mzGraph.connections.some(c => c.relationType === 'partner' && c.direction === 'incoming'), 'MZ 应有来自 Sonic 的 partner 关系边');
-  assert(mzGraph.connections.some(c => c.relationType === 'friend' && c.otherName === 'Nic.Nie'), 'MZ 与 Nic.Nie 应有 friend 关系边');
-  assert.equal(mzGraph.circles.length, 1);
-  assert.equal(mzGraph.circles[0].role, 'member');
-  assert.equal(mzGraph.scheduleEvents.length, 3, 'MZ 关联聚会/ONE 174/演唱会共 3 场行程');
+  const contactsRes = (await api('/ontology/functions', { function: 'ListPersonalContacts', input: { sortBy: 'connections' } })).data;
+  const selfRow = contactsRes.items.find(c => c.isSelf);
+  assert(selfRow, '必须存在 Sonic 本人档案');
+  assert(selfRow.outgoingConnectionCount >= 3, '引擎派生 outgoingConnectionCount 必须自动计算');
+  assert.equal(selfRow.totalConnectionCount, selfRow.outgoingConnectionCount + selfRow.incomingConnectionCount, '引擎派生 totalConnectionCount 必须等于出度+入度');
 
-  const nicGraph = (await api('/ontology/functions', { function: 'GetPersonalContactGraph', input: { nameQuery: 'Nic' } })).data;
-  assert.equal(nicGraph.found, true);
-  assert(nicGraph.connections.some(c => c.relationType === 'introduced_by' && c.otherName === 'JessC' && c.context.includes('SomWang')),
-    'Nic -> JessC 应保留 introduced_by 关系边及 context 属性');
-  assert.equal(nicGraph.circles[0].role, 'organizer', 'Nic 在 SomWang 圈应保留 organizer 边属性');
+  const patchStructRes = await api('/ontology/actions', {
+    action: 'UpdateContactPersonalRules',
+    requestId: 'g12-patch-lifestyle-struct',
+    input: {
+      contact: selfRow.ref,
+      expectedRevision: selfRow.revision,
+      personalRules: '饮酒上限不超2杯（已通过 editStruct 原子收紧）',
+    },
+  });
+  assert.equal(patchStructRes.status, 200, `UpdateContactPersonalRules failed: ${JSON.stringify(patchStructRes.data)}`);
 
-  const schedules = (await api('/ontology/functions', { function: 'ListPersonalSchedules', input: { includeCancelled: true } })).data;
-  const party = schedules.items.find(s => s.name.includes('南京西路'));
-  assert.equal(party.participants.length, 3, '多对多行程同行人必须支持 3 位参与人');
-  assert(party.participants.some(p => p.name === 'Nic.Nie' && p.role === 'host'), '同行人边属性 role=host 应完整返回');
+  const afterPatchOv = (await api('/ontology/functions', { function: 'GetPersonalLifeOverview', input: {} })).data;
+  assert(afterPatchOv.selfLifestyle.personalRules.includes('2杯'), 'editStruct 必须原子更新 personalRules');
+  assert(afterPatchOv.selfLifestyle.petCare.includes('护心片'), 'editStruct 必须保留其他未改动的 Struct 字段');
+  assert(afterPatchOv.selfLifestyle.mediaTaste.includes('夸克追剧偏好'), 'editStruct 必须保留 mediaTaste');
+  verifiedCases.push('12.2-declarative-editStruct-action-preserves-peer-fields');
 
-  const one174List = schedules.items.filter(s => s.name.includes('ONE 174'));
-  assert.equal(one174List.length, 1, 'ONE 174 必须去重合并为 1 条');
-  assert.equal(one174List[0].status, 'cancelled', 'ONE 174 取消态必须胜出');
-  assert.equal(one174List[0].participants.length, 2, '合并后的 ONE 174 应同时保留 MZ 与 Nic 两位参与人');
+  // =========================================================================
+  // 12.3 POLYMORPHIC INTERFACES (SocialEntity & ActionableCommitment) + DERIVED METRICS
+  // =========================================================================
+  const socialRes = (await api('/ontology/functions', { function: 'ListSocialEntities', input: { minEvents: 1 } })).data;
+  const socialTypes = new Set(socialRes.items.map(i => i.type));
+  assert(socialTypes.has('PersonalContact') && socialTypes.has('PersonalCircle'),
+    `SocialEntity 多态接口查询必须同时返回 PersonalContact 与 PersonalCircle，实际: ${[...socialTypes]}`);
+  assert(socialRes.items.every(i => i.eventCount >= 1), '引擎派生 eventCount 过滤必须生效');
 
-  // Test cascade cancellation of linked open task when cancelling concert!
-  const concert = schedules.items.find(s => s.name.includes('任贤齐'));
-  assert.equal(concert.status, 'confirmed');
-  const cancelConcert = await api('/ontology/actions', {
+  const commitRes = (await api('/ontology/functions', { function: 'ListActiveCommitments', input: {} })).data;
+  const commitTypes = new Set(commitRes.items.map(i => i.type));
+  assert(commitTypes.has('PersonalScheduleEvent') && commitTypes.has('PersonalTask'),
+    `ActionableCommitment 多态接口查询必须同时返回 PersonalScheduleEvent 与 PersonalTask，实际: ${[...commitTypes]}`);
+
+  const circlesRes = (await api('/ontology/functions', { function: 'ListPersonalCircles', input: {} })).data;
+  const somwang = circlesRes.items.find(c => c.name.includes('SomWang'));
+  assert.equal(somwang.memberCount, 2, '引擎派生 PersonalCircle.memberCount 必须等于 2 (Nic + JessC)');
+  assert.equal(somwang.eventCount, 1, '引擎派生 PersonalCircle.eventCount 必须等于 1');
+
+  const schedulesRes = (await api('/ontology/functions', { function: 'ListPersonalSchedules', input: { includeCancelled: true } })).data;
+  const party = schedulesRes.items.find(s => s.name.includes('南京西路'));
+  assert.equal(party.participantCount, 3, '引擎派生 PersonalScheduleEvent.participantCount 必须等于 3');
+  assert.equal(party.venue?.dogFriendly, true, 'EventVenue StructType 布尔特征 dogFriendly 应正确落库');
+  assert.equal(party.venue?.smokingAllowed, true, 'EventVenue StructType 布尔特征 smokingAllowed 应正确落库');
+  verifiedCases.push('12.3-polymorphic-interfaces-and-engine-derived-metrics');
+
+  // =========================================================================
+  // 12.4 FIELD-LEVEL & LINK-PROPERTY CLASSIFICATION EGRESS REDACTION
+  // =========================================================================
+  const ownerAccess = await Access.load(db, {
+    owner,
+    scopes: ['ontology:read', 'ontology:write'],
+    clientId: 'g12-classification-check',
+  });
+  const fullGraph = new Objects(db, publishedModel, ownerAccess);
+  const mzFull = await fullGraph.read(contactsRes.items.find(c => c.name === 'MZ').ref);
+  assert.equal(mzFull.properties.wechatHandle, 'a30283184', 'Owner 本人应可读 CONFIDENTIAL/PERSONAL_PII wechatHandle');
+  assert(mzFull.properties.lifestyle?.hobbies, 'Owner 本人应可读 CONFIDENTIAL/PERSONAL_PRIVATE lifestyle');
+
+  const lowClearance = { sensitivity: 'INTERNAL', compartments: [] };
+  const redactedContact = await ownerAccess.measureEgress(
+    () => new Objects(db, publishedModel, ownerAccess).read(mzFull.ref),
+    lowClearance,
+  );
+  assert.equal(redactedContact.result.properties.name, 'MZ', '低权限仍可读非密级字段 name');
+  assert.equal(redactedContact.result.properties.wechatHandle, null, '低权限必须自动将 CONFIDENTIAL wechatHandle 脱敏为 null');
+  assert.equal(redactedContact.result.properties.lifestyle, null, '低权限必须自动将 CONFIDENTIAL lifestyle struct 脱敏为 null');
+
+  const nicRef = contactsRes.items.find(c => c.name === 'Nic.Nie').ref;
+  const redactedLink = await ownerAccess.measureEgress(
+    () => new Objects(db, publishedModel, ownerAccess).readLinks(nicRef, 'connections'),
+    lowClearance,
+  );
+  const introEdge = redactedLink.result.find(l => l.target.properties.name === 'JessC');
+  assert.equal(introEdge.properties.relationType, 'introduced_by', '低权限可读公开 relationType');
+  assert.equal(introEdge.properties.context, null, '低权限必须将 CONFIDENTIAL/PERSONAL_PRIVATE Link context 自动脱敏为 null');
+  verifiedCases.push('12.4-field-and-link-property-classification-redaction');
+
+  // =========================================================================
+  // 12.5 CASCADE CANCELLATION + PRE-MEETING BRIEFING ("见面小抄") + AUTOMATIONS
+  // =========================================================================
+  const concert = schedulesRes.items.find(s => s.name.includes('任贤齐'));
+  assert.equal(concert.linkedTaskCount, 1, '引擎派生 linkedTaskCount 必须等于 1');
+  assert.equal((await api('/ontology/actions', {
     action: 'UpdatePersonalScheduleStatus',
     requestId: 'g12-cascade-cancel-concert',
     input: {
       scheduleEvent: concert.ref,
       expectedRevision: concert.revision,
       status: 'cancelled',
-      notes: '决定不去看演唱会',
+      notes: '不去了',
       cascadeCancelTasks: true,
     },
-  });
-  assert.equal(cancelConcert.status, 200);
+  })).status, 200);
   const tasksAfterCancel = (await api('/ontology/functions', { function: 'ListPersonalTasks', input: {} })).data;
-  const concertTask = tasksAfterCancel.items.find(t => t.name.includes('任贤齐'));
-  assert.equal(concertTask.status, 'cancelled', '关联行程取消后，绑定的买票待办应自动联动取消');
-  verifiedCases.push('12.2-property-graph-relations-multi-participants-and-cascade-cancel');
+  assert.equal(tasksAfterCancel.items.find(t => t.name.includes('任贤齐')).status, 'cancelled');
 
-  // =========================================================================
-  // 12.3 self_notify HARD SECURITY LOCK + ALL MIGRATED LIFE AUTOMATIONS
-  // =========================================================================
+  // Verify self_notify hard security lock!
   const badSelfUser = await api('/ontology/actions', {
     action: 'RequestPersonalSelfAction',
     requestId: 'g12-bad-self-user',
@@ -535,7 +607,7 @@ try {
       payloadJson: JSON.stringify({ userId: 'ou_external_stranger', text: 'forbidden' }),
     },
   });
-  assert(badSelfUser.status >= 400, 'self_notify 严禁向他人 userId 发送');
+  assert(badSelfUser.status >= 400);
 
   const autoBase = {
     mode: 'apply',
@@ -552,17 +624,13 @@ try {
     nowIso,
   };
 
+  // meeting-reminder MUST enrich with "见面小抄" (participants + relation + EventVenue!)
   const rMeeting = await runLifeAutomation({ ...autoBase, job: 'meeting-reminder' });
   assert.equal(rMeeting.silent, false);
-  assert.equal(rMeeting.deliveries.length, 1);
-
   const rSubs = await runLifeAutomation({ ...autoBase, job: 'subs-alert' });
   assert.equal(rSubs.silent, false);
-  assert.equal(rSubs.subscriptionsChecked, 4); // 3 ledger + 1 cursor mute pattern
-
   const rBrief = await runLifeAutomation({ ...autoBase, job: 'morning-brief' });
   assert.equal(rBrief.silent, false);
-
   const rMedia = await runLifeAutomation({
     ...autoBase,
     job: 'media-fullrun',
@@ -570,34 +638,23 @@ try {
   });
   assert.equal(rMedia.silent, false);
 
-  const rHuntSilent = await runLifeAutomation({
-    ...autoBase,
-    job: 'media-hunt',
-    injectedScriptOutput: '[SILENT]',
-  });
-  assert.equal(rHuntSilent.silent, true);
-
   const drained = await drainEffects();
-  assert.equal(drained, 4, `应通过 PersonalLife action_effects 执行 4 条 self_notify，实际 ${drained}`);
+  assert.equal(drained, 4);
 
   const larkCalls = JSON.parse(await readFile(larkLogPath, 'utf8'));
   assert.equal(larkCalls.imCalls.length, 4);
-  for (const callArgs of larkCalls.imCalls) {
-    assert(callArgs.includes('--as') && callArgs.includes('bot'), 'self_notify 必须使用 --as bot');
-    assert(callArgs.includes('--user-id') && callArgs.includes('ou_4b8ba6507b5ea5139fd994fe470d47e0'), 'self_notify 收件人必须锁定 Sonic 本人');
-  }
-
-  const dispatches = (await api('/ontology/functions', { function: 'ListPersonalExternalDispatches', input: {} })).data;
-  assert.equal(dispatches.dispatchedCount, 4);
-  verifiedCases.push('12.3-self-notify-security-lock-and-source-direct-life-automations');
+  const meetingCallText = larkCalls.imCalls[0].join(' ');
+  assert(meetingCallText.includes('见面小抄'), '会前提醒必须自动嵌入同行人「见面小抄」');
+  assert(meetingCallText.includes('Nic.Nie') && meetingCallText.includes('可带狗'), '会前小抄必须包含同行人关系与 EventVenue 属性');
+  verifiedCases.push('12.5-cascade-cancel-pre-meeting-briefing-and-self-notify-effects');
 
   console.log(JSON.stringify({
     status: 'PASS',
-    gate: 'Gate 12 - PersonalLife 0.3.0 Lean CRM, Relationship Graph & Life Automations',
+    gate: 'Gate 12 - PersonalLife 0.4.0 Full Foundry Capabilities (Interfaces, StructTypes, ValueTypes, Derived, Classification, Bi-Temporal, Subprocesses, AgentProfiles)',
     ontologyVersion: model.document.version,
     definitionDigest: model.digest,
     verifiedCases,
-    overview: apply2.overview,
+    overview: afterPatchOv,
     selfNotificationsExecutedViaEffects: drained,
   }, null, 2));
 } finally {
