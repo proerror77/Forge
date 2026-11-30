@@ -4,6 +4,8 @@ import {
   OPPORTUNITY_ACTIVE_STAGES,
   OPPORTUNITY_LEGAL_TRANSITIONS,
   OPPORTUNITY_TERMINAL_STAGES,
+  SCHEDULE_EVENT_LEGAL_TRANSITIONS,
+  SCHEDULE_EVENT_TERMINAL_STATUSES,
 } from './implementation.mjs';
 
 export {
@@ -12,6 +14,8 @@ export {
   OPPORTUNITY_ACTIVE_STAGES,
   OPPORTUNITY_LEGAL_TRANSITIONS,
   OPPORTUNITY_TERMINAL_STAGES,
+  SCHEDULE_EVENT_LEGAL_TRANSITIONS,
+  SCHEDULE_EVENT_TERMINAL_STATUSES,
 };
 
 const text = { type: 'string', minLength: 1, maxLength: 2000 };
@@ -98,6 +102,27 @@ const aipRecommendedDisposition = choices(
   'submit_sales_signal',
   'keep_decision_pending',
   'escalate_delivery_issue',
+);
+const scheduleEventKind = choices(
+  'client_meeting',
+  'sales_demo',
+  'delivery_review',
+  'partner_sync',
+  'internal_meeting',
+  'travel_business',
+  'milestone_deadline',
+);
+const scheduleEventStatus = choices('tentative', 'confirmed', 'synced', 'completed', 'cancelled');
+const calendarSyncState = choices('pending', 'synced', 'skipped', 'failed');
+const calendarProvider = choices('feishu_primary');
+const scheduleSourceChannel = choices(
+  'wechat',
+  'feishu_im',
+  'feishu_mail',
+  'gmail',
+  'sms',
+  'phone_notif',
+  'manual',
 );
 
 const record = (properties, optional = []) => ({
@@ -832,6 +857,44 @@ const objects = [
     ],
     renderHints: { prominent: true, group: 'commercial', icon: 'inbox' },
   }),
+
+  object('ScheduleEvent', '公司行程', '公司业务排期与对外/内部行程（严格仅限公司业务行程，私人行程物理隔离不得入账）', {
+    eventKind: prop('公司行程类型', scheduleEventKind, true, statusMeta('schedule', true)),
+    status: prop('行程生命周期状态', scheduleEventStatus, true, statusMeta('schedule', true)),
+    startAt: prop('行程开始时间（ISO-8601）', timestamp, true, {
+      typeClasses: [
+        { kind: 'temporal', name: 'timestamp' },
+      ],
+      format: { kind: 'date', locale: 'zh-CN' },
+      renderHints: { prominent: true, group: 'schedule' },
+    }),
+    endAt: prop('行程结束时间（ISO-8601）', timestamp, true, {
+      typeClasses: [
+        { kind: 'temporal', name: 'timestamp' },
+      ],
+      format: { kind: 'date', locale: 'zh-CN' },
+      renderHints: { prominent: true, group: 'schedule' },
+    }),
+    location: prop('地点或会议室/线上会议说明（已脱敏）', text, false, { renderHints: { group: 'schedule' } }),
+    agendaSummary: prop('脱敏议程摘要与关联业务说明', longText, false, { renderHints: { prominent: true, group: 'schedule' } }),
+    sourceChannel: prop('行程来源渠道', scheduleSourceChannel, true, statusMeta('provenance', false)),
+    externalCalendarProvider: prop('同步目标外部日历提供方', calendarProvider, false, statusMeta('calendar', false)),
+    externalCalendarEventId: prop('外部日历事件 ID（飞书 event_id）', id, false, { renderHints: { group: 'calendar' } }),
+    calendarSyncState: prop('外部日历同步状态', calendarSyncState, true, statusMeta('calendar', true)),
+    dataScope: prop('数据披露范围', dataScope, true, statusMeta('security', false)),
+    dedupeKey: prop('公司行程幂等去重稳定键', key, true, { renderHints: { group: 'provenance' } }),
+    ...provenanceProperties,
+  }, {
+    ProvenanceTracked: provenanceInterfaceMapping(),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'delivery' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'role', name: 'schedule' },
+    ],
+    renderHints: { prominent: true, group: 'execution', icon: 'calendar' },
+  }),
 ];
 
 export const businessObjectTypeNames = objects.map(item => item.apiName);
@@ -855,9 +918,9 @@ export const typeGroups = [
   },
   {
     apiName: 'ExecutionAndDecisions',
-    displayName: '执行阻塞与经营决策',
-    description: '执行工作项、Blockable 依赖阻塞与经营决定事项',
-    objectTypes: ['WorkItem', 'Dependency', 'Decision'],
+    displayName: '执行阻塞、经营决策与公司行程',
+    description: '执行工作项、Blockable 依赖阻塞、经营决定事项与公司业务排期行程',
+    objectTypes: ['WorkItem', 'Dependency', 'Decision', 'ScheduleEvent'],
   },
   {
     apiName: 'CommercialAndAssets',
@@ -879,13 +942,22 @@ export const typeGroups = [
 
 function classifyLink(apiName, fromType, toType) {
   if (toType === 'Person' || fromType === 'Person') {
-    const isAccountable = /(?:(?:Owner|Decider|Maintainer|Reviewer)Person|IntakeOwner)$/.test(apiName);
+    const isAccountable = /(?:(?:Owner|Decider|Maintainer|Reviewer)Person|IntakeOwner|ScheduleEventOwner)$/.test(apiName);
     return {
       typeClasses: [
         { kind: 'domain', name: isAccountable ? 'governance' : 'crm' },
         { kind: 'role', name: isAccountable ? 'accountability' : 'crm-relationship' },
       ],
       renderHints: { prominent: true, category: isAccountable ? 'accountability' : 'crm' },
+    };
+  }
+  if (fromType === 'ScheduleEvent' || toType === 'ScheduleEvent') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'delivery' },
+        { kind: 'role', name: 'schedule-context' },
+      ],
+      renderHints: { prominent: true, category: 'schedule' },
     };
   }
   if (toType === 'Evidence' || fromType === 'Evidence') {
@@ -1026,6 +1098,14 @@ const links = [
   link('CommunicationIntakeOwner', '沟通线索摄入单责任人', 'CommunicationIntake', 'ownerPerson', 'Person', 'communicationIntakes'),
   link('CommunicationIntakeEvidence', '沟通线索摄入单派生的商务信号证据', 'CommunicationIntake', 'emittedEvidence', 'Evidence', 'sourceIntake'),
   link('CommunicationIntakeDecision', '沟通线索摄入单升级的待决事项', 'CommunicationIntake', 'escalatedDecision', 'Decision', 'sourceIntakes'),
+
+  // Company ScheduleEvent links (6 links — strictly company schedules only, personal schedules never enter MDNCompany)
+  link('ScheduleEventOwner', '公司行程主责任人', 'ScheduleEvent', 'ownerPerson', 'Person', 'scheduleEvents'),
+  link('ScheduleEventOrganization', '公司行程关联客户/合作组织', 'ScheduleEvent', 'organization', 'Organization', 'scheduleEvents'),
+  link('ScheduleEventOpportunity', '公司行程关联商机', 'ScheduleEvent', 'opportunity', 'Opportunity', 'scheduleEvents'),
+  link('ScheduleEventProject', '公司行程关联项目', 'ScheduleEvent', 'project', 'Project', 'scheduleEvents'),
+  link('ScheduleEventCommitment', '公司行程关联承诺', 'ScheduleEvent', 'commitment', 'Commitment', 'scheduleEvents'),
+  link('ScheduleEventIntake', '公司行程来源沟通线索单', 'ScheduleEvent', 'sourceIntake', 'CommunicationIntake', 'scheduleEvents'),
 ];
 
 export const businessLinkTypeNames = links.map(item => item.apiName);
@@ -1411,6 +1491,49 @@ const operations = [
     status: choices('trigger_met', 'invoiced', 'paid', 'disputed', 'waived'),
     invoiceRef: text, paymentEvidenceRef: text, paymentReceipt: evidence,
   }, ['invoiceRef', 'paymentEvidenceRef', 'paymentReceipt'], { milestone: 'CommercialMilestone' }],
+
+  // Company ScheduleEvent Actions (Strictly company schedules only — personal schedules are physically isolated outside MDNCompany)
+  ['RecordCompanyScheduleEvent', '幂等登记公司业务行程并关联客户组织、商机、项目、承诺或沟通线索单（严格拒绝私人行程与敏感 PII）', {
+    dedupeKey: key,
+    name: text,
+    eventKind: scheduleEventKind,
+    startAt: timestamp,
+    endAt: timestamp,
+    sourceChannel: scheduleSourceChannel,
+    ownerPerson: ref('Person'),
+    status: choices('tentative', 'confirmed'),
+    location: text,
+    agendaSummary: longText,
+    dataScope,
+    organization: ref('Organization'),
+    opportunity: ref('Opportunity'),
+    project: ref('Project'),
+    commitment: ref('Commitment'),
+    sourceIntake: ref('CommunicationIntake'),
+    ...provenanceInput,
+  }, [
+    'status', 'location', 'agendaSummary', 'dataScope',
+    'organization', 'opportunity', 'project', 'commitment', 'sourceIntake',
+    ...provenanceInputKeys,
+  ], { ownerPerson: 'Person' }],
+
+  ['MarkScheduleEventSynced', '回写公司行程已同步至外部飞书主日历的 event_id 与同步状态', {
+    scheduleEvent: ref('ScheduleEvent'),
+    expectedRevision: revision,
+    externalCalendarProvider: calendarProvider,
+    externalCalendarEventId: id,
+    calendarSyncState: choices('synced', 'skipped', 'failed'),
+  }, ['externalCalendarEventId', 'calendarSyncState'], { scheduleEvent: 'ScheduleEvent' }],
+
+  ['UpdateScheduleEventStatus', '按合法状态机更新公司行程状态或改期时间/地点（仅限操作者独占）', {
+    scheduleEvent: ref('ScheduleEvent'),
+    expectedRevision: revision,
+    status: scheduleEventStatus,
+    startAt: timestamp,
+    endAt: timestamp,
+    location: text,
+    agendaSummary: longText,
+  }, ['startAt', 'endAt', 'location', 'agendaSummary'], { scheduleEvent: 'ScheduleEvent' }],
 ];
 
 const guards = {
@@ -1573,6 +1696,17 @@ const guards = {
       paymentReceipt: evidence,
     }, ['invoiceRef', 'paymentEvidenceRef', 'paymentReceipt']),
     message: '商业节点不可推进：不合法的状态跃迁、关联承诺未获正式验收，或缺少必需的发票/收款凭证',
+  },
+  UpdateScheduleEventStatus: {
+    apiName: 'CanUpdateScheduleEventStatus',
+    description: '按共享状态机表校验公司行程状态跃迁及起止时间合法性',
+    parameters: record({
+      scheduleEvent: ref('ScheduleEvent'),
+      status: scheduleEventStatus,
+      startAt: timestamp,
+      endAt: timestamp,
+    }, ['startAt', 'endAt']),
+    message: '公司行程状态跃迁不合法（终态 completed/cancelled 不可再变更，或结束时间须晚于开始时间）',
   },
 };
 
@@ -1777,6 +1911,48 @@ const consultationValidationResult = record({
   hasEmittedEvidence: bool,
 });
 
+const companyScheduleItem = record({
+  id,
+  ref: ref('ScheduleEvent'),
+  name: text,
+  eventKind: scheduleEventKind,
+  status: scheduleEventStatus,
+  startAt: timestamp,
+  endAt: timestamp,
+  location: nullableText,
+  agendaSummary: nullableText,
+  sourceChannel: scheduleSourceChannel,
+  externalCalendarProvider: nullableText,
+  externalCalendarEventId: nullableText,
+  calendarSyncState,
+  dataScope,
+  dedupeKey: key,
+  ownerPersonId: nullableText,
+  ownerPersonRef: nullableRef('Person'),
+  ownerPersonName: nullableText,
+  organizationId: nullableText,
+  organizationRef: nullableRef('Organization'),
+  organizationName: nullableText,
+  opportunityId: nullableText,
+  opportunityRef: nullableRef('Opportunity'),
+  opportunityName: nullableText,
+  projectId: nullableText,
+  projectRef: nullableRef('Project'),
+  projectName: nullableText,
+  commitmentId: nullableText,
+  commitmentRef: nullableRef('Commitment'),
+  commitmentName: nullableText,
+  sourceIntakeId: nullableText,
+  sourceIntakeRef: nullableRef('CommunicationIntake'),
+  revision,
+});
+const upcomingCompanySchedulesResult = record({
+  count: { type: 'integer', minimum: 0 },
+  pendingSyncCount: { type: 'integer', minimum: 0 },
+  syncedCount: { type: 'integer', minimum: 0 },
+  items: { type: 'array', items: companyScheduleItem },
+});
+
 const readQueries = [
   {
     apiName: 'ListPendingDecisions',
@@ -1847,6 +2023,21 @@ const readQueries = [
     description: '对 Scenario 中暂存的沟通线索 AIP 会诊提案执行确定性业务与脱敏硬校验（作为 Cognitive Workflow validation 门禁）',
     parameters: record({ intake: ref('CommunicationIntake') }),
     returns: consultationValidationResult,
+    edits: false,
+  },
+  {
+    apiName: 'ListUpcomingCompanySchedules',
+    description: '批量查询公司业务行程（仅含 MDNCompany 业务行程）及其关联组织、商机、项目、承诺与飞书日历同步状态',
+    parameters: record({
+      status: scheduleEventStatus,
+      calendarSyncState,
+      fromTime: timestamp,
+      toTime: timestamp,
+      organizationId: id,
+      projectId: id,
+      includeCancelled: bool,
+    }, ['status', 'calendarSyncState', 'fromTime', 'toTime', 'organizationId', 'projectId', 'includeCancelled']),
+    returns: upcomingCompanySchedulesResult,
     edits: false,
   },
 ];
@@ -2109,6 +2300,59 @@ export const communicationIntakeMachinery = {
   },
 };
 
+const SCHEDULE_EVENT_DWELL_SECONDS = {
+  tentative: 43200,  // 12h confirmation SLA
+  confirmed: 86400,  // 24h calendar sync SLA
+  synced: 604800,    // 7d execution window
+};
+
+export const scheduleEventMachinery = {
+  states: scheduleEventStatus.enum.map(name => ({
+    name,
+    ...(SCHEDULE_EVENT_TERMINAL_STATUSES.has(name)
+      ? { terminal: true }
+      : { dwellSeconds: SCHEDULE_EVENT_DWELL_SECONDS[name] ?? 86400 }),
+  })),
+  transitions: [
+    { from: null, to: 'tentative', action: 'RecordCompanyScheduleEvent' },
+    { from: null, to: 'confirmed', action: 'RecordCompanyScheduleEvent' },
+    { from: 'tentative', to: 'synced', action: 'MarkScheduleEventSynced', execution: { subject: 'scheduleEvent' } },
+    { from: 'confirmed', to: 'synced', action: 'MarkScheduleEventSynced', execution: { subject: 'scheduleEvent' } },
+    ...[...SCHEDULE_EVENT_LEGAL_TRANSITIONS.entries()].flatMap(([from, targets]) =>
+      [...targets].map(to => ({
+        from,
+        to,
+        action: 'UpdateScheduleEventStatus',
+        execution: { subject: 'scheduleEvent' },
+      })),
+    ),
+  ],
+  metrics: {
+    node: {
+      label: '公司行程数量',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '项',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '行程状态流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
+  },
+};
+
 const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'RecordAcceptance',
   'ResolveDecision',
@@ -2124,6 +2368,7 @@ const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'RevokeProjectSummary',
   'TriageCommunicationIntake',
   'ProposeCommunicationIntakeConsultation',
+  'UpdateScheduleEventStatus',
 ]);
 
 function classifyAction(apiName) {

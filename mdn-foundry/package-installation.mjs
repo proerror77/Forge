@@ -11,6 +11,7 @@ import {
   ontology,
   opportunityMachinery,
   scenarioMergeAction,
+  scheduleEventMachinery,
 } from './ontology.mjs';
 
 const [engineDirectory, outputDirectory] = process.argv.slice(2);
@@ -40,19 +41,21 @@ definition.actionTypes.push(
   structuredClone(communicationIntakeMergeAction),
 );
 
-// Attach all 5 Machinery ProcessLogs & state machines
+// Attach all 6 Machinery ProcessLogs & state machines
 addProcessLogs(definition, [
   { type: 'Commitment', property: 'state' },
   { type: 'Decision', property: 'status' },
   { type: 'Opportunity', property: 'stage' },
   { type: 'CommercialMilestone', property: 'status' },
   { type: 'CommunicationIntake', property: 'triageState' },
+  { type: 'ScheduleEvent', property: 'status' },
 ]);
 definition.objectTypes.find(type => type.apiName === 'CommitmentStateLog').machinery = commitmentMachinery;
 definition.objectTypes.find(type => type.apiName === 'DecisionStatusLog').machinery = decisionMachinery;
 definition.objectTypes.find(type => type.apiName === 'OpportunityStageLog').machinery = opportunityMachinery;
 definition.objectTypes.find(type => type.apiName === 'CommercialMilestoneStatusLog').machinery = commercialMilestoneMachinery;
 definition.objectTypes.find(type => type.apiName === 'CommunicationIntakeTriageStateLog').machinery = communicationIntakeMachinery;
+definition.objectTypes.find(type => type.apiName === 'ScheduleEventStatusLog').machinery = scheduleEventMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

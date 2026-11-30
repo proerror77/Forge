@@ -55,6 +55,7 @@ const ENGINE_BUILT_IN_TYPES = new Set([
   'OpportunityStageLog',
   'CommercialMilestoneStatusLog',
   'CommunicationIntakeTriageStateLog',
+  'ScheduleEventStatusLog',
 ]);
 const ENGINE_BUILT_IN_INTERFACES = new Set(['Scenario', 'ProcessLog']);
 
@@ -138,7 +139,7 @@ try {
   assert(model.interfaces.get('Blockable').actions.recordBlocker);
   assert.deepEqual(
     model.concreteTypes('Accountable').sort(),
-    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'Opportunity', 'Project', 'WorkItem'],
+    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'Opportunity', 'Project', 'ScheduleEvent', 'WorkItem'],
   );
   const depParams = Object.keys(model.actions.get('RecordDependency').parameters.properties);
   for (const forbidden of ['blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone', 'blockerOwner']) {
@@ -159,9 +160,15 @@ try {
   assert(model.objects.has('CommercialMilestoneStatusLog'));
   assert(model.objects.has('CommunicationIntake'));
   assert(model.objects.has('CommunicationIntakeTriageStateLog'));
+  assert(model.objects.has('ScheduleEvent'));
+  assert(model.objects.has('ScheduleEventStatusLog'));
   assert(model.actions.has('IngestCommunicationIntake'));
   assert(model.actions.has('TriageCommunicationIntake'));
   assert(model.functions.has('ListPendingCommunicationIntakes'));
+  assert(model.actions.has('RecordCompanyScheduleEvent'));
+  assert(model.actions.has('MarkScheduleEventSynced'));
+  assert(model.actions.has('UpdateScheduleEventStatus'));
+  assert(model.functions.has('ListUpcomingCompanySchedules'));
   assert(model.actions.has('MergeScenarioProposal'));
   assert(model.actions.has('SubmitScenarioReviewForMerge'));
   assert(model.actions.has('ApproveAndMergeScenarioReview'));
@@ -184,7 +191,7 @@ try {
       .filter(o => o.machinery)
       .map(o => [o.apiName, o.machinery]),
   );
-  assert.equal(machByApi.size, 5);
+  assert.equal(machByApi.size, 6);
   for (const [procName, proc] of machByApi) {
     const nonTerminalWithDwell = proc.states.filter(s => !s.terminal && typeof s.dwellSeconds === 'number' && s.dwellSeconds > 0);
     assert(nonTerminalWithDwell.length > 0, `${procName} missing dwellSeconds on non-terminal states`);

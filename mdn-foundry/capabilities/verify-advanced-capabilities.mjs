@@ -76,6 +76,7 @@ const SYSTEM_OBJECT_TYPES = new Set([
   'OpportunityStageLog',
   'CommercialMilestoneStatusLog',
   'CommunicationIntakeTriageStateLog',
+  'ScheduleEventStatusLog',
 ]);
 const SYSTEM_INTERFACE_TYPES = new Set(['Scenario', 'ProcessLog']);
 const SEEDED_PROCESS_LOG_TYPES = [
@@ -87,6 +88,7 @@ const SEEDED_PROCESS_LOG_TYPES = [
 const PROCESS_LOG_TYPES = [
   ...SEEDED_PROCESS_LOG_TYPES,
   'CommunicationIntakeTriageStateLog',
+  'ScheduleEventStatusLog',
 ];
 
 const CRM_ORG_SOURCE_FIELDS = [
@@ -817,9 +819,9 @@ try {
     if (sp.renderHints) assertValidRenderHints(sp.renderHints, `sharedProperty:${sp.apiName}`);
   }
 
-  // 1b. All 16 Business ObjectTypes have valid typeClasses + key property format & renderHints
+  // 1b. All 17 Business ObjectTypes have valid typeClasses + key property format & renderHints
   const businessObjects = compiledOntology.objectTypes.filter(o => !SYSTEM_OBJECT_TYPES.has(o.apiName));
-  assert.equal(businessObjects.length, 16, 'MDNCompany 必须包含全部 16 个业务 ObjectType');
+  assert.equal(businessObjects.length, 17, 'MDNCompany 必须包含全部 17 个业务 ObjectType');
   let formattedPropertyCount = 0;
   let hintedPropertyCount = 0;
   let prominentPropertyCount = 0;
