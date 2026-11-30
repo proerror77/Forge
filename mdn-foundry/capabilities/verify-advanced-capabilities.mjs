@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { computeSyncPlan } from '../sync/sync-crm-state.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -1323,6 +1324,15 @@ try {
   const updatedLeads = await readSalesLeads();
   assert.equal(updatedLeads.length, 1);
   assert.equal(updatedLeads[0].properties.nextAction, 'Prepare revised estimate');
+  assert.equal(updatedLeads[0].properties.salesFollowUpOwned, true);
+  for (const stage of ['lead', 'qualified']) {
+    const incoming = { id: lead.ref.id, stage, sourceId: 'synthetic', payload: { name: 'Updated title', nextAction: 'Old CRM text' } };
+    const plan = computeSyncPlan({
+      organizations: [], persons: [], opportunities: [incoming], deliveryCandidates: [],
+    }, { opportunities: updatedLeads });
+    assert.equal(plan.opportunityOperations.length, 1);
+    assert(!Object.hasOwn(plan.opportunityOperations[0].input, 'nextAction'));
+  }
   const receipts = await operatorClient.queryAll({ type: 'Evidence', where: { name: salesSignal.name } });
   assert.equal(receipts.length, 2);
   assert(receipts.every(item => item.properties.leadProcessing === 'applied'));

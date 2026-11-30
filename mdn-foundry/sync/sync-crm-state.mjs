@@ -1441,6 +1441,10 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
+    const syncFields = match.properties?.salesFollowUpOwned
+      ? OPP_SYNC_SCALAR_FIELDS.filter(field => field !== 'nextAction')
+      : OPP_SYNC_SCALAR_FIELDS;
+    const nextAction = match.properties?.salesFollowUpOwned ? undefined : opp.payload.nextAction;
     const currentStage = match.properties?.stage;
     const isTerminal = OPPORTUNITY_TERMINAL_STAGES.has(currentStage);
 
@@ -1469,7 +1473,7 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
         opportunity: { type: 'Opportunity', id: existingId },
         expectedRevision: match.revision,
         stage: opp.stage,
-        nextAction: opp.payload.nextAction,
+        nextAction,
         nextActionDue: opp.payload.nextActionDue,
         pricingStatus: opp.payload.pricingStatus,
         winRate: opp.payload.winRate,
@@ -1528,7 +1532,7 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    const changedScalarFields = diffScalarFields(match.properties, opp.payload, OPP_SYNC_SCALAR_FIELDS);
+    const changedScalarFields = diffScalarFields(match.properties, opp.payload, syncFields);
     const existingLinks = existingOppLinks?.get(existingId);
     const oppLinkPatch = {};
     if (existingLinks) {
@@ -1561,7 +1565,7 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
         currency: opp.payload.currency,
         pricingStatus: opp.payload.pricingStatus,
         winRate: opp.payload.winRate,
-        nextAction: opp.payload.nextAction,
+        nextAction,
         nextActionDue: opp.payload.nextActionDue,
         ownerPerson: needsOwnerLink ? defaultOwnerPersonRef : undefined,
         sourceVersion: opp.payload.sourceVersion,
