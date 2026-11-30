@@ -76,7 +76,7 @@ function usageText() {
     '  --dry-run                    Read-only export + derivability diff report (default; zero writes)',
     '  --apply                      Execute backup, fresh-schema 0.3.0 replay, verification, and switch',
     `  --home <dir>                 Resident home directory (default: ${DEFAULT_HOME_DIR})`,
-    `  --engine <dir>               Foundry v0.8.1 dist/engine directory (default: ${DEFAULT_ENGINE_DIR})`,
+    `  --engine <dir>               Foundry v0.10.0 dist/engine directory (default: ${DEFAULT_ENGINE_DIR})`,
     `  --seed <path>                0.3.0 initial-ledger-seed.json path (default: ${DEFAULT_SEED_PATH})`,
     `  --crm-state <path>           CRM state.ttl path (default: ${DEFAULT_STATE_PATH})`,
     `  --target-schema <name>       New PostgreSQL schema name matching /^eigos(?:_[a-z0-9]+)*$/ (default: ${DEFAULT_TARGET_SCHEMA})`,
@@ -1806,7 +1806,7 @@ export async function runMigration(opts) {
     const manifestPath = join(installDir, 'installation.json');
     const pgUrlParsed = new URL(databaseUrl);
     const nextEnvLines = [
-      '# MDNCompany 0.3.0 (Foundry 0.8.1) local resident runtime environment (chmod 600, never commit to git)',
+      '# MDNCompany 0.3.0 (Foundry 0.10.0) local resident runtime environment (chmod 600, never commit to git)',
       `MDN_COMPANY_HOME=${opts.homeDir}`,
       `MDN_FOUNDRY_ENGINE_DIR=${opts.engineDir}`,
       `EIGOS_SOLUTION_MANIFEST=${manifestPath}`,

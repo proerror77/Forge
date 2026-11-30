@@ -1,6 +1,6 @@
-# MDNCompany 高阶 Palantir 能力运行与核验指南（Foundry `0.8.1`）
+# MDNCompany 高阶 Palantir 能力运行与核验指南（Foundry `0.10.0`）
 
-本文档说明 `MDNCompany` 本体在 **MDN Foundry `0.8.1`（`c84a150`）** 上装备并实证生效的四项 Palantir 高阶能力、资源清单、幂等装配命令、端到端验证命令以及在 Foundry Workbench 中的巡检路径。
+本文档说明 `MDNCompany` 本体在 **MDN Foundry `0.10.0`（`0e6aca9`）** 上装备并实证生效的四项 Palantir 高阶能力、资源清单、幂等装配命令、端到端验证命令以及在 Foundry Workbench 中的巡检路径。
 
 ---
 
@@ -103,7 +103,7 @@ node mdn-foundry/capabilities/verify-advanced-capabilities.mjs \
 
 ### 3.2 对接本地常驻 Gateway（`http://127.0.0.1:4780`）幂等装配
 
-当本地常驻服务已升级至 Foundry `0.8.1` 并处于运行态时，执行以下命令即可幂等装配全部 Scenario 评估套件、已发布工作流与 Automate 监测规则：
+当本地常驻服务已升级至 Foundry `0.10.0` 并处于运行态时，执行以下命令即可幂等装配全部 Scenario 评估套件、已发布工作流与 Automate 监测规则：
 
 ```bash
 # 自动只读读取 ~/.mdn-company/tokens.json 中的 operator 令牌（或通过 MDN_OPERATOR_TOKEN 传入）

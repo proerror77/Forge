@@ -706,7 +706,7 @@ export async function createScopedOntologyClient(options) {
 }
 
 /**
- * Emit a profile-scoped TypeScript Bindings module using Foundry v0.8.1's native
+ * Emit a profile-scoped TypeScript Bindings module using Foundry v0.10.0's native
  * `packages/sdk/generate.js` (`generateOntologyTypes(document, selection)`).
  */
 export async function generateScopedTypeBindings({

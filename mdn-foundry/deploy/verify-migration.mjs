@@ -835,15 +835,15 @@ try {
   assert.equal(overviewRestr.ownedProductsAndAssets.ownedProducts.length, 1);
 
   // =========================================================================
-  // Case 7: Idempotent In-Place Engine Upgrade (Foundry 0.3.0 -> 0.8.1) on Existing eigos_v030
+  // Case 7: Idempotent In-Place Engine Upgrade (Foundry 0.3.0/0.8.1 -> 0.10.0) on Existing eigos_v030
   //         via `setup-local-resident.mjs --skip-seed --skip-launchd` (Zero Data Loss & Zero Token Rotation)
   // =========================================================================
   await new Promise(resolveClose => server030.close(resolveClose));
   server030 = null;
 
-  // Simulate genuine pre-0.8.1 (Foundry 0.3.0) schema state on eigos_v030:
-  // 1) Drop the 6 tables introduced between Foundry 0.3.0 and 0.8.1 (including semantic_index_cursors)
-  // 2) Set active release's runtime_id to a legacy 0.3.0 engine runtimeId
+  // Simulate genuine pre-0.10.0 (Foundry 0.3.0/0.8.1) schema state on eigos_v030:
+  // 1) Drop tables introduced between Foundry 0.3.0 and 0.10.0 (including 0.8.1 cursors/listeners & 0.9.0/0.10.0 orgs/D1/D2/D4a/materializations)
+  // 2) Set active release's runtime_id to a legacy pre-0.10.0 engine runtimeId
   // 3) Add a custom extra alias in tokens.json to prove custom aliases + all role tokens survive unrotated
   await db030.query(`
     DROP TABLE IF EXISTS
@@ -852,12 +852,29 @@ try {
       eigos_v030.inbound_listener_buckets,
       eigos_v030.inbound_deliveries,
       eigos_v030.inbound_stream_batches,
-      eigos_v030.time_series_points
+      eigos_v030.time_series_points,
+      eigos_v030.organization_members,
+      eigos_v030.organizations,
+      eigos_v030.input_snapshots,
+      eigos_v030.data_connections,
+      eigos_v030.lineage_edges,
+      eigos_v030.pipeline_row_outcomes,
+      eigos_v030.quarantined_rows,
+      eigos_v030.pipeline_builds,
+      eigos_v030.pipeline_definitions,
+      eigos_v030.bundle_activation_receipts,
+      eigos_v030.bundle_evaluation_policy,
+      eigos_v030.candidate_bundle_evaluations,
+      eigos_v030.candidate_bundles,
+      eigos_v030.solution_installations,
+      eigos_v030.materialized_links,
+      eigos_v030.materialized_objects,
+      eigos_v030.materializations
     CASCADE
   `);
   await db030.query(
     `UPDATE eigos_v030.releases SET runtime_id = $1`,
-    ['legacy-foundry-030-runtime-id'],
+    ['legacy-foundry-081-runtime-id'],
   );
   await db030.close();
   db030 = null;
@@ -882,7 +899,7 @@ try {
     return { stdout, stderr, json: JSON.parse(stdout) };
   };
 
-  // First run upgrades release from 0.3.0 runtimeId -> 0.8.1 runtimeId and initializes new 0.8.1 tables
+  // First run upgrades release from pre-0.10.0 runtimeId -> 0.10.0 runtimeId and initializes new 0.10.0 tables
   const setupUpgrade1 = await runSetupCli([]);
   assert.equal(setupUpgrade1.json.status, 'ok');
   assert.equal(setupUpgrade1.json.ontology.publishStatus, 'upgraded_release');
@@ -915,19 +932,30 @@ try {
     'runtime/implementation.mjs symlink must resolve to installation/implementation.mjs',
   );
 
-  // Boot 0.8.1 Gateway against upgraded eigos_v030 and verify zero data loss + live write action works!
-  const installation081 = await loadInstallation(join(tmpHome, 'installation', 'installation.json'));
-  db030 = new Database(databaseUrl, 'eigos_v030', installation081.runtimeId(implementationDigest()));
-  const cursorTableCheck = await db030.query(
-    `SELECT to_regclass('eigos_v030.semantic_index_cursors') AS tbl`,
-  );
-  assert(cursorTableCheck.rows[0]?.tbl, 'db.initialize() must create eigos_v030.semantic_index_cursors');
+  // Boot 0.10.0 Gateway against upgraded eigos_v030 and verify zero data loss + live write action works!
+  const installation010 = await loadInstallation(join(tmpHome, 'installation', 'installation.json'));
+  db030 = new Database(databaseUrl, 'eigos_v030', installation010.runtimeId(implementationDigest()));
+  for (const tblName of [
+    'semantic_index_cursors',
+    'organizations',
+    'data_connections',
+    'pipeline_definitions',
+    'candidate_bundles',
+    'solution_installations',
+    'materializations',
+  ]) {
+    const tblCheck = await db030.query(
+      `SELECT to_regclass($1) AS tbl`,
+      [`eigos_v030.${tblName}`],
+    );
+    assert(tblCheck.rows[0]?.tbl, `db.initialize() must create eigos_v030.${tblName}`);
+  }
 
-  const capabilities081 = installation081.assemble(db030);
-  const { app: app081 } = createHostApp(
+  const capabilities010 = installation010.assemble(db030);
+  const { app: app010 } = createHostApp(
     config030,
     db030,
-    capabilities081,
+    capabilities010,
     'MDNCompany',
     async token => {
       if (token === operatorToken020) {
@@ -936,51 +964,51 @@ try {
       throw new Error('Invalid token');
     },
   );
-  server030 = app081.listen(0, '127.0.0.1');
+  server030 = app010.listen(0, '127.0.0.1');
   await once(server030, 'listening');
-  const base081 = `http://127.0.0.1:${server030.address().port}`;
+  const base010 = `http://127.0.0.1:${server030.address().port}`;
 
-  const [orgs081, opps081, projects081, commitments081, assets081, summaries081, decisions081] = await Promise.all([
-    queryAllGw(base081, operatorToken020, { type: 'Organization' }),
-    queryAllGw(base081, operatorToken020, { type: 'Opportunity' }),
-    queryAllGw(base081, operatorToken020, { type: 'Project' }),
-    queryAllGw(base081, operatorToken020, { type: 'Commitment' }),
-    queryAllGw(base081, operatorToken020, { type: 'Asset' }),
-    queryAllGw(base081, operatorToken020, { type: 'ProjectSummary' }),
-    queryAllGw(base081, operatorToken020, { type: 'Decision' }),
+  const [orgs010, opps010, projects010, commitments010, assets010, summaries010, decisions010] = await Promise.all([
+    queryAllGw(base010, operatorToken020, { type: 'Organization' }),
+    queryAllGw(base010, operatorToken020, { type: 'Opportunity' }),
+    queryAllGw(base010, operatorToken020, { type: 'Project' }),
+    queryAllGw(base010, operatorToken020, { type: 'Commitment' }),
+    queryAllGw(base010, operatorToken020, { type: 'Asset' }),
+    queryAllGw(base010, operatorToken020, { type: 'ProjectSummary' }),
+    queryAllGw(base010, operatorToken020, { type: 'Decision' }),
   ]);
-  assert.equal(orgs081.length, 47);
-  assert.equal(opps081.length, 35);
-  assert.equal(projects081.length, 2);
-  assert.equal(commitments081.length, 2);
-  assert.equal(assets081.length, 5);
-  assert.equal(summaries081.length, 2);
-  assert.equal(decisions081.length, 8);
+  assert.equal(orgs010.length, 47);
+  assert.equal(opps010.length, 35);
+  assert.equal(projects010.length, 2);
+  assert.equal(commitments010.length, 2);
+  assert.equal(assets010.length, 5);
+  assert.equal(summaries010.length, 2);
+  assert.equal(decisions010.length, 8);
   assert.equal(
-    orgs081.find(o => o.ref.id === 'org-acc_recvk7RE13eb36')?.properties?.legalName,
+    orgs010.find(o => o.ref.id === 'org-acc_recvk7RE13eb36')?.properties?.legalName,
     'Nova Technology International Limited / 暖哇科技國際有限公司',
   );
 
-  // Verify write Action succeeds under upgraded 0.8.1 runtimeId!
+  // Verify write Action succeeds under upgraded 0.10.0 runtimeId!
   const postUpgradeWrite = await okGw(
-    base081,
+    base010,
     operatorToken020,
     '/ontology/actions',
     {
       action: 'RecordWorkItem',
-      requestId: 'verify-081-upgrade-write-1',
+      requestId: 'verify-010-upgrade-write-1',
       input: {
         project: { type: 'Project', id: 'proj-eigos' },
         ownerPerson: { type: 'Person', id: 'person-sonic' },
-        id: 'wi-post-081-upgrade-check',
-        name: 'Foundry 0.8.1 原地升级后写入可用性验证',
+        id: 'wi-post-010-upgrade-check',
+        name: 'Foundry 0.10.0 原地升级后写入可用性验证',
         status: 'done',
         progressRatio: 1,
       },
     },
-    'post-0.8.1 upgrade RecordWorkItem',
+    'post-0.10.0 upgrade RecordWorkItem',
   );
-  assert.equal(postUpgradeWrite.id, 'wi-post-081-upgrade-check');
+  assert.equal(postUpgradeWrite.id, 'wi-post-010-upgrade-check');
 
   console.log(
     JSON.stringify(
@@ -988,7 +1016,7 @@ try {
         status: 'ok',
         verifiedCommit020: GENUINE_020_COMMIT,
         targetVersion: '0.3.0',
-        foundryEngineVersion: '0.8.1',
+        foundryEngineVersion: '0.10.0',
         cases: {
           cleanDryRunPass: true,
           wildcardAllowDropRejected: true,
@@ -1000,7 +1028,7 @@ try {
           oldSchemaEigosPreservedIntact: true,
           newSchemaEigosV030Verified: true,
           novaUserWinsPreserved: true,
-          inPlaceResident030To081UpgradeZeroDataLoss: true,
+          inPlaceResidentTo010UpgradeZeroDataLoss: true,
         },
         oldSchema020OrgCount: oldOrgs.length,
         newSchema030Counts: {

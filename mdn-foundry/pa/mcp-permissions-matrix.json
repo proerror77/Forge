@@ -6,8 +6,8 @@
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
     "definitionDigest": "9d886b067ca30f934f54b2231af42025f233aa9d0c7ca13ff1bf114130b9c930",
-    "foundryEngineVersion": "0.8.1",
-    "foundrySourceCommit": "c84a150"
+    "foundryEngineVersion": "0.10.0",
+    "foundrySourceCommit": "0e6aca9"
   },
   "enforcementModel": {
     "principle": "Fail-closed, default-deny server-side enforcement only. Unknown clientIds always receive 403 Forbidden. Any HTTP endpoint, engine service, MCP tool, function, or action not explicitly listed in a non-operator profile's allowlists is denied with 403. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
@@ -1171,7 +1171,7 @@
     },
     "operator_reviewer": {
       "displayName": "HITL 提案审阅者（独立审阅主体 sonic-reviewer）",
-      "description": "满足 Foundry v0.8.1 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照、只读审阅 Scenario Evaluation / Automate 状态并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
+      "description": "满足 Foundry v0.10.0 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照、只读审阅 Scenario Evaluation / Automate 状态并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
       "clients": [
         { "clientId": "sonic-operator-reviewer", "entrypoint": "Operator Scenario Reviewer CLI / MCP", "transport": "mcp+http+osdk", "ownerMode": "distinct_reviewer" }
       ],

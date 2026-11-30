@@ -552,7 +552,7 @@ try {
     }
   }
 
-  // Start real Foundry v0.8.1 in-process Indexing worker loop to process CLI submit_index transactions!
+  // Start real Foundry v0.10.0 in-process Indexing worker loop to process CLI submit_index transactions!
   indexerAbort = new AbortController();
   indexerTask = indexing.run(indexerAbort.signal);
 
