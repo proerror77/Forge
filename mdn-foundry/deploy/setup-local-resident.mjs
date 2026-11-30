@@ -1080,6 +1080,8 @@ async function main() {
   const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
   const runtimeOsdkDst = join(runtimeDir, 'scoped-osdk.mjs');
   const runtimeSyncDst = join(runtimeSyncDir, 'sync-crm-state.mjs');
+  const runtimeSubmitSalesSignalDst = join(runtimeSyncDir, 'submit-sales-signal.mjs');
+  const runtimeSalesLookupDst = join(runtimeSyncDir, 'sales-lookup.mjs');
   const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
 
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
@@ -1087,11 +1089,15 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'pa', 'scoped-osdk.mjs'), runtimeOsdkDst);
   await copyFile(join(scriptDir, 'mdn-company-ctl.sh'), runtimeCtlDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-crm-state.mjs'), runtimeSyncDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'submit-sales-signal.mjs'), runtimeSubmitSalesSignalDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), runtimeSalesLookupDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimePolicyPath, 0o644);
   await chmod(runtimeOsdkDst, 0o644);
   await chmod(runtimeCtlDst, 0o755);
   await chmod(runtimeSyncDst, 0o755);
+  await chmod(runtimeSubmitSalesSignalDst, 0o700);
+  await chmod(runtimeSalesLookupDst, 0o700);
 
   try {
     await lstat(runtimeImplLink);
@@ -1106,6 +1112,8 @@ async function main() {
   assertNoTempWorktreeRef('runtime/mcp-permissions-matrix.json', await readFile(runtimePolicyPath, 'utf8'));
   assertNoTempWorktreeRef('runtime/scoped-osdk.mjs', await readFile(runtimeOsdkDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/sync-crm-state.mjs', await readFile(runtimeSyncDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/submit-sales-signal.mjs', await readFile(runtimeSubmitSalesSignalDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/sales-lookup.mjs', await readFile(runtimeSalesLookupDst, 'utf8'));
 
   // 5. Load Foundry 0.8.1 engine helpers and start/reuse persistent PostgreSQL 17 container
   const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
@@ -1329,6 +1337,8 @@ async function main() {
       manifestPath,
       runtimeDir,
       runtimeSyncPath: runtimeSyncDst,
+      runtimeSubmitSalesSignalPath: runtimeSubmitSalesSignalDst,
+      runtimeSalesLookupPath: runtimeSalesLookupDst,
       runtimeImplementationLink: runtimeImplLink,
       logsDir,
       stateDir,
