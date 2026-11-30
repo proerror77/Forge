@@ -27,27 +27,6 @@ export const PERSONAL_DISPATCH_TERMINAL_STATUSES = new Set([
   'cancelled',
 ]);
 
-export const PERSONAL_SUBSCRIPTION_TERMINAL_STATUSES = new Set(['cancelled', 'resolved']);
-export const PERSONAL_SUBSCRIPTION_LEGAL_TRANSITIONS = new Map([
-  ['active', new Set(['watch', 'cancel_pending', 'payment_failed', 'paused', 'cancelled'])],
-  ['watch', new Set(['active', 'cancel_pending', 'cancelled', 'resolved'])],
-  ['cancel_pending', new Set(['cancelled', 'active', 'resolved'])],
-  ['payment_failed', new Set(['active', 'cancel_pending', 'resolved'])],
-  ['paused', new Set(['active', 'cancelled', 'resolved'])],
-  ['cancelled', new Set()],
-  ['resolved', new Set()],
-]);
-
-export const PERSONAL_MEDIA_TERMINAL_STATUSES = new Set(['completed', 'dropped']);
-export const PERSONAL_MEDIA_LEGAL_TRANSITIONS = new Map([
-  ['candidate_wanted', new Set(['tracking', 'available_in_quark', 'dropped'])],
-  ['tracking', new Set(['available_in_quark', 'completed', 'paused', 'dropped'])],
-  ['available_in_quark', new Set(['tracking', 'completed', 'dropped'])],
-  ['paused', new Set(['tracking', 'completed', 'dropped'])],
-  ['completed', new Set()],
-  ['dropped', new Set()],
-]);
-
 const TIER1_SELF_OPERATIONS = new Set([
   'calendar_create',
   'calendar_update',
@@ -217,166 +196,15 @@ function buildPersonalCallbackMeta(dispatchId) {
 }
 
 // ---------------------------------------------------------------------------
-// Personal Schedule & Task Actions
-// ---------------------------------------------------------------------------
-
-function recordPersonalSchedule({
-  dedupeKey,
-  name,
-  eventKind,
-  startAt,
-  endAt,
-  location,
-  notes,
-  sourceChannel,
-  status,
-  externalCalendarProvider,
-  externalCalendarEventId,
-  calendarSyncState,
-  companion,
-  place,
-  pet,
-  circle,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  if (endAt && !(Date.parse(endAt) > Date.parse(startAt))) {
-    throw new Error('结束时间必须晚于开始时间');
-  }
-  const eventId = makeId('psched-', dedupeKey);
-  const target = ref('PersonalScheduleEvent', eventId);
-
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalScheduleEvent', where: { id: eventId } });
-    if (prior) {
-      const patch = {};
-      if (!PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(prior.properties.status)) {
-        if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
-        if (endAt && (!prior.properties.endAt || Date.parse(endAt) !== Date.parse(prior.properties.endAt))) patch.endAt = endAt;
-        if (location && location !== prior.properties.location) patch.location = location;
-        if (notes && notes !== prior.properties.notes) patch.notes = notes;
-        if (externalCalendarEventId && !prior.properties.externalCalendarEventId) {
-          patch.externalCalendarEventId = externalCalendarEventId;
-          patch.externalCalendarProvider = externalCalendarProvider ?? 'feishu_primary';
-        }
-      }
-      if (Object.keys(patch).length > 0) {
-        await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      }
-      await ensureSingleLink(graph, 'PersonalScheduleContact', 'companion', target, companion);
-      await ensureSingleLink(graph, 'PersonalSchedulePlace', 'place', target, place);
-      await ensureSingleLink(graph, 'PersonalSchedulePet', 'pet', target, pet);
-      await ensureSingleLink(graph, 'PersonalScheduleCircle', 'circle', target, circle);
-      return;
-    }
-
-    await graph.create(target, withCreateTimestamps({
-      id: eventId,
-      name: cleanName,
-      eventKind,
-      status: status ?? 'confirmed',
-      startAt,
-      endAt,
-      location,
-      notes,
-      sourceChannel,
-      externalCalendarProvider,
-      externalCalendarEventId,
-      calendarSyncState: calendarSyncState ?? (externalCalendarEventId ? 'synced' : 'pending'),
-      dedupeKey,
-    }));
-    await ensureSingleLink(graph, 'PersonalScheduleContact', 'companion', target, companion);
-    await ensureSingleLink(graph, 'PersonalSchedulePlace', 'place', target, place);
-    await ensureSingleLink(graph, 'PersonalSchedulePet', 'pet', target, pet);
-    await ensureSingleLink(graph, 'PersonalScheduleCircle', 'circle', target, circle);
-  });
-}
-
-function markPersonalScheduleSynced({
-  scheduleEvent,
-  expectedRevision,
-  externalCalendarProvider,
-  externalCalendarEventId,
-  calendarSyncState = 'synced',
-}, context) {
-  return context.edit(scheduleEvent, async graph => {
-    const row = await graph.read(scheduleEvent);
-    const cur = row.properties.status;
-    const nextStatus = calendarSyncState === 'synced' && (cur === 'tentative' || cur === 'confirmed') ? 'synced' : undefined;
-    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
-      externalCalendarProvider,
-      externalCalendarEventId: externalCalendarEventId?.trim() || undefined,
-      calendarSyncState,
-      ...(nextStatus ? { status: nextStatus } : {}),
-    }));
-  });
-}
-
-async function canUpdatePersonalScheduleStatus({ scheduleEvent, status }, { objects }) {
-  const row = await objects.read(scheduleEvent);
-  const cur = row.properties.status;
-  return Boolean(PERSONAL_SCHEDULE_LEGAL_TRANSITIONS.get(cur)?.has(status));
-}
-
-function updatePersonalScheduleStatus({ scheduleEvent, expectedRevision, status, notes }, context) {
-  return context.edit(scheduleEvent, async graph => {
-    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
-      status,
-      ...(status === 'cancelled' ? { calendarSyncState: 'cancelled' } : {}),
-      notes,
-    }));
-  });
-}
-
-function recordPersonalTask({ dedupeKey, name, dueAt, notes, externalTaskId, contact, pet, subscription }, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const taskId = makeId('ptask-', dedupeKey);
-  const target = ref('PersonalTask', taskId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalTask', where: { id: taskId } });
-    if (prior) {
-      const patch = {};
-      if (dueAt && dueAt !== prior.properties.dueAt) patch.dueAt = dueAt;
-      if (notes && notes !== prior.properties.notes) patch.notes = notes;
-      if (externalTaskId && !prior.properties.externalTaskId) patch.externalTaskId = externalTaskId;
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      await ensureSingleLink(graph, 'PersonalTaskContact', 'contact', target, contact);
-      await ensureSingleLink(graph, 'PersonalTaskPet', 'pet', target, pet);
-      await ensureSingleLink(graph, 'PersonalTaskSubscription', 'subscription', target, subscription);
-      return;
-    }
-    await graph.create(target, withCreateTimestamps({
-      id: taskId,
-      name: cleanName,
-      status: 'open',
-      dueAt,
-      notes,
-      externalTaskId,
-      dedupeKey,
-    }));
-    await ensureSingleLink(graph, 'PersonalTaskContact', 'contact', target, contact);
-    await ensureSingleLink(graph, 'PersonalTaskPet', 'pet', target, pet);
-    await ensureSingleLink(graph, 'PersonalTaskSubscription', 'subscription', target, subscription);
-  });
-}
-
-function updatePersonalTaskStatus({ personalTask, expectedRevision, status, externalTaskId, notes }, context) {
-  return context.edit(personalTask, async graph => {
-    await graph.edit(personalTask, expectedRevision, withUpdatedAt({
-      status,
-      externalTaskId,
-      notes,
-    }));
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Personal Life 0.2.0 Rich Domain Object Actions
+// 1. Personal CRM & Relationship Graph Actions
 // ---------------------------------------------------------------------------
 
 function upsertPersonalContact({
   dedupeKey,
   name,
+  isSelf,
   relationship,
+  tags,
   aliases,
   wechatHandle,
   interactionSummary,
@@ -385,17 +213,23 @@ function upsertPersonalContact({
   notes,
   sourceChannel,
   circles,
+  circleMemberships,
 }, context) {
   const cleanName = assertNotCompanyPrefixed(name);
+  const resolvedIsSelf = Boolean(isSelf || relationship === 'self');
+  const resolvedRelationship = resolvedIsSelf ? 'self' : relationship;
   const contactId = makeId('pcon-', dedupeKey);
   const target = ref('PersonalContact', contactId);
+
   return context.edit(target, async graph => {
     const [prior] = await graph.queryAll({ type: 'PersonalContact', where: { id: contactId } });
     if (prior) {
+      const mergedTags = [...new Set([...(prior.properties.tags ?? []), ...(tags ?? [])])];
       const mergedAliases = [...new Set([...(prior.properties.aliases ?? []), ...(aliases ?? [])])];
       const patch = compact({
         name: cleanName !== prior.properties.name ? cleanName : undefined,
-        relationship: relationship !== prior.properties.relationship ? relationship : undefined,
+        relationship: resolvedRelationship !== prior.properties.relationship ? resolvedRelationship : undefined,
+        tags: mergedTags.length > (prior.properties.tags ?? []).length ? mergedTags : undefined,
         aliases: mergedAliases.length > (prior.properties.aliases ?? []).length ? mergedAliases : undefined,
         wechatHandle: wechatHandle && wechatHandle !== prior.properties.wechatHandle ? wechatHandle : undefined,
         interactionSummary: interactionSummary && interactionSummary !== prior.properties.interactionSummary ? interactionSummary : undefined,
@@ -403,12 +237,15 @@ function upsertPersonalContact({
         lastContactedAt: lastContactedAt && lastContactedAt !== prior.properties.lastContactedAt ? lastContactedAt : undefined,
         notes: notes && notes !== prior.properties.notes ? notes : undefined,
       });
+      if (resolvedIsSelf !== Boolean(prior.properties.isSelf)) patch.isSelf = resolvedIsSelf;
       if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
     } else {
       await graph.create(target, withCreateTimestamps({
         id: contactId,
         name: cleanName,
-        relationship,
+        isSelf: resolvedIsSelf,
+        relationship: resolvedRelationship,
+        tags,
         aliases,
         wechatHandle,
         interactionSummary,
@@ -419,15 +256,24 @@ function upsertPersonalContact({
         dedupeKey,
       }));
     }
-    if (Array.isArray(circles) && circles.length > 0) {
-      const existing = await graph.follow(target, 'circles');
-      const existingIds = new Set(existing.map(c => c.ref.id));
-      for (const c of circles) {
-        await graph.read(c);
-        if (!existingIds.has(c.id)) {
-          await graph.link({ type: 'PersonalContactCircle', from: target, to: c });
-        }
-      }
+
+    const memberships = [];
+    if (Array.isArray(circles)) {
+      for (const c of circles) memberships.push({ circle: c });
+    }
+    if (Array.isArray(circleMemberships)) {
+      for (const m of circleMemberships) memberships.push(m);
+    }
+    for (const m of memberships) {
+      if (!m?.circle) continue;
+      await graph.read(m.circle);
+      const props = compact({ role: m.role, note: m.note });
+      await graph.link({
+        type: 'PersonalContactCircle',
+        from: target,
+        to: m.circle,
+        ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+      });
     }
   });
 }
@@ -473,394 +319,231 @@ function upsertPersonalCircle({
   });
 }
 
-function upsertPet({
-  dedupeKey,
-  name,
-  species,
-  breed,
-  careStatus = 'healthy',
-  lastVaccineAt,
-  nextVaccineDueAt,
-  licenseNote,
-  routineNote,
-  notes,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const petId = makeId('ppet-', dedupeKey);
-  const target = ref('Pet', petId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'Pet', where: { id: petId } });
-    if (prior) {
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        breed: breed && breed !== prior.properties.breed ? breed : undefined,
-        careStatus: careStatus !== prior.properties.careStatus ? careStatus : undefined,
-        lastVaccineAt: lastVaccineAt && lastVaccineAt !== prior.properties.lastVaccineAt ? lastVaccineAt : undefined,
-        nextVaccineDueAt: nextVaccineDueAt && nextVaccineDueAt !== prior.properties.nextVaccineDueAt ? nextVaccineDueAt : undefined,
-        licenseNote: licenseNote && licenseNote !== prior.properties.licenseNote ? licenseNote : undefined,
-        routineNote: routineNote && routineNote !== prior.properties.routineNote ? routineNote : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      return;
-    }
-    await graph.create(target, withCreateTimestamps({
-      id: petId,
-      name: cleanName,
-      species,
-      breed,
-      careStatus,
-      lastVaccineAt,
-      nextVaccineDueAt,
-      licenseNote,
-      routineNote,
-      notes,
-      dedupeKey,
-    }));
+function linkPersonalContacts({ fromContact, toContact, relationType, context: relContext }, context) {
+  if (fromContact.id === toContact.id) {
+    throw new Error('不能把人物与自身建立人际关系边');
+  }
+  return context.edit(fromContact, async graph => {
+    await graph.read(fromContact);
+    await graph.read(toContact);
+    const props = compact({ relationType, context: relContext });
+    await graph.link({
+      type: 'PersonalContactConnection',
+      from: fromContact,
+      to: toContact,
+      properties: props,
+    });
   });
 }
 
-function upsertPersonalSubscription({
-  dedupeKey,
-  name,
-  serviceCategory,
-  status,
-  amountText,
-  billingCycle,
-  nextDueText,
-  lastPaidNote,
-  paymentMethod,
-  priority = 'normal',
-  muted = false,
-  mutePattern,
-  why,
-  recommendedAction,
-  evidenceNote,
-  notes,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const subId = makeId('psub-', dedupeKey);
-  const target = ref('PersonalSubscription', subId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalSubscription', where: { id: subId } });
-    if (prior) {
-      // Do not mutate Machinery status directly in upsert; update metadata fields only!
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        amountText: amountText && amountText !== prior.properties.amountText ? amountText : undefined,
-        billingCycle: billingCycle && billingCycle !== prior.properties.billingCycle ? billingCycle : undefined,
-        nextDueText: nextDueText && nextDueText !== prior.properties.nextDueText ? nextDueText : undefined,
-        lastPaidNote: lastPaidNote && lastPaidNote !== prior.properties.lastPaidNote ? lastPaidNote : undefined,
-        paymentMethod: paymentMethod && paymentMethod !== prior.properties.paymentMethod ? paymentMethod : undefined,
-        priority: priority !== prior.properties.priority ? priority : undefined,
-        mutePattern: mutePattern && mutePattern !== prior.properties.mutePattern ? mutePattern : undefined,
-        why: why && why !== prior.properties.why ? why : undefined,
-        recommendedAction: recommendedAction && recommendedAction !== prior.properties.recommendedAction ? recommendedAction : undefined,
-        evidenceNote: evidenceNote && evidenceNote !== prior.properties.evidenceNote ? evidenceNote : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (muted !== prior.properties.muted) patch.muted = muted;
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      return;
-    }
-    await graph.create(target, withCreateTimestamps({
-      id: subId,
-      name: cleanName,
-      serviceCategory,
-      status,
-      amountText,
-      billingCycle,
-      nextDueText,
-      lastPaidNote,
-      paymentMethod,
-      priority,
-      muted,
-      mutePattern,
-      why,
-      recommendedAction,
-      evidenceNote,
-      notes,
-      dedupeKey,
-    }));
-  });
-}
-
-async function canUpdatePersonalSubscriptionStatus({ subscription, status }, { objects }) {
-  const row = await objects.read(subscription);
-  return Boolean(PERSONAL_SUBSCRIPTION_LEGAL_TRANSITIONS.get(row.properties.status)?.has(status));
-}
-
-function updatePersonalSubscriptionStatus({
-  subscription,
-  expectedRevision,
-  status,
-  muted,
-  recommendedAction,
-  notes,
-}, context) {
-  return context.edit(subscription, async graph => {
-    const patch = {
-      status,
-      ...(muted !== undefined ? { muted } : {}),
-      recommendedAction,
-      notes,
-    };
-    await graph.edit(subscription, expectedRevision, withUpdatedAt(patch));
-  });
-}
-
-function upsertPersonalPlace({
-  dedupeKey,
-  name,
-  placeKind,
-  area,
-  address,
-  visitStatus = 'wishlist',
-  notes,
-  sourceChannel,
-  recommendedBy,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const placeId = makeId('pplc-', dedupeKey);
-  const target = ref('PersonalPlace', placeId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalPlace', where: { id: placeId } });
-    if (prior) {
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        area: area && area !== prior.properties.area ? area : undefined,
-        address: address && address !== prior.properties.address ? address : undefined,
-        visitStatus: visitStatus !== prior.properties.visitStatus ? visitStatus : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-    } else {
-      await graph.create(target, withCreateTimestamps({
-        id: placeId,
-        name: cleanName,
-        placeKind,
-        area,
-        address,
-        visitStatus,
-        notes,
-        sourceChannel,
-        dedupeKey,
-      }));
-    }
-    await ensureSingleLink(graph, 'PersonalPlaceRecommender', 'recommendedBy', target, recommendedBy);
-  });
-}
-
-function upsertHomeAssetMaintenance({
-  dedupeKey,
-  name,
-  assetKind,
-  status,
-  vendorName,
-  scheduledAt,
-  locationArea,
-  notes,
-  sourceChannel,
-  contact,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const homeId = makeId('phome-', dedupeKey);
-  const target = ref('HomeAssetMaintenance', homeId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'HomeAssetMaintenance', where: { id: homeId } });
-    if (prior) {
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        status: status !== prior.properties.status ? status : undefined,
-        vendorName: vendorName && vendorName !== prior.properties.vendorName ? vendorName : undefined,
-        scheduledAt: scheduledAt && scheduledAt !== prior.properties.scheduledAt ? scheduledAt : undefined,
-        locationArea: locationArea && locationArea !== prior.properties.locationArea ? locationArea : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-    } else {
-      await graph.create(target, withCreateTimestamps({
-        id: homeId,
-        name: cleanName,
-        assetKind,
-        status,
-        vendorName,
-        scheduledAt,
-        locationArea,
-        notes,
-        sourceChannel,
-        dedupeKey,
-      }));
-    }
-    await ensureSingleLink(graph, 'HomeMaintenanceContact', 'contact', target, contact);
-  });
-}
-
-function recordPersonalHealthLog({
-  dedupeKey,
-  name,
-  healthKind,
-  occurredAt,
-  status = 'completed',
-  bodyFocus,
-  notes,
-  sourceChannel,
-  companion,
-  place,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const logId = makeId('phlt-', dedupeKey);
-  const target = ref('PersonalHealthLog', logId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalHealthLog', where: { id: logId } });
-    if (prior) {
-      const patch = compact({
-        status: status !== prior.properties.status ? status : undefined,
-        bodyFocus: bodyFocus && bodyFocus !== prior.properties.bodyFocus ? bodyFocus : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-    } else {
-      await graph.create(target, withCreateTimestamps({
-        id: logId,
-        name: cleanName,
-        healthKind,
-        occurredAt,
-        status,
-        bodyFocus,
-        notes,
-        sourceChannel,
-        dedupeKey,
-      }));
-    }
-    await ensureSingleLink(graph, 'PersonalHealthContact', 'companion', target, companion);
-    await ensureSingleLink(graph, 'PersonalHealthPlace', 'place', target, place);
-  });
-}
-
-function upsertPersonalMediaItem({
-  dedupeKey,
-  name,
-  mediaKind,
-  watchStatus,
-  qualitySpec,
-  quarkPath,
-  candidateLink,
-  missingEpisodesSummary,
-  activeTracking = false,
-  notes,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const mediaId = makeId('pmed-', dedupeKey);
-  const target = ref('PersonalMediaItem', mediaId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalMediaItem', where: { id: mediaId } });
-    if (prior) {
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        qualitySpec: qualitySpec && qualitySpec !== prior.properties.qualitySpec ? qualitySpec : undefined,
-        quarkPath: quarkPath && quarkPath !== prior.properties.quarkPath ? quarkPath : undefined,
-        candidateLink: candidateLink && candidateLink !== prior.properties.candidateLink ? candidateLink : undefined,
-        missingEpisodesSummary:
-          missingEpisodesSummary !== undefined && missingEpisodesSummary !== prior.properties.missingEpisodesSummary
-            ? missingEpisodesSummary
-            : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (activeTracking !== prior.properties.activeTracking) patch.activeTracking = activeTracking;
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      return;
-    }
-    await graph.create(target, withCreateTimestamps({
-      id: mediaId,
-      name: cleanName,
-      mediaKind,
-      watchStatus,
-      qualitySpec,
-      quarkPath,
-      candidateLink,
-      missingEpisodesSummary,
-      activeTracking,
-      notes,
-      dedupeKey,
-    }));
-  });
-}
-
-async function canUpdatePersonalMediaStatus({ mediaItem, watchStatus }, { objects }) {
-  const row = await objects.read(mediaItem);
-  return Boolean(PERSONAL_MEDIA_LEGAL_TRANSITIONS.get(row.properties.watchStatus)?.has(watchStatus));
-}
-
-function updatePersonalMediaStatus({
-  mediaItem,
-  expectedRevision,
-  watchStatus,
-  qualitySpec,
-  quarkPath,
-  missingEpisodesSummary,
-  activeTracking,
-  notes,
-}, context) {
-  return context.edit(mediaItem, async graph => {
-    const patch = {
-      watchStatus,
-      qualitySpec,
-      quarkPath,
-      missingEpisodesSummary,
-      ...(activeTracking !== undefined ? { activeTracking } : {}),
-      notes,
-    };
-    await graph.edit(mediaItem, expectedRevision, withUpdatedAt(patch));
-  });
-}
-
-function recordPersonalFinanceNote({
-  dedupeKey,
-  name,
-  financeKind,
-  occurredAt,
-  amountText,
-  currency,
-  sentimentOrAction,
-  notes,
-  sourceChannel,
-  contact,
-  subscription,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const finId = makeId('pfin-', dedupeKey);
-  const target = ref('PersonalFinanceNote', finId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalFinanceNote', where: { id: finId } });
-    if (prior) {
-      const patch = compact({
-        amountText: amountText && amountText !== prior.properties.amountText ? amountText : undefined,
-        sentimentOrAction: sentimentOrAction && sentimentOrAction !== prior.properties.sentimentOrAction ? sentimentOrAction : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-    } else {
-      await graph.create(target, withCreateTimestamps({
-        id: finId,
-        name: cleanName,
-        financeKind,
-        occurredAt,
-        amountText,
-        currency,
-        sentimentOrAction,
-        notes,
-        sourceChannel,
-        dedupeKey,
-      }));
-    }
-    await ensureSingleLink(graph, 'PersonalFinanceContact', 'contact', target, contact);
-    await ensureSingleLink(graph, 'PersonalFinanceSubscription', 'subscription', target, subscription);
+function linkContactToCircle({ contact, circle, role, note }, context) {
+  return context.edit(contact, async graph => {
+    await graph.read(contact);
+    await graph.read(circle);
+    const props = compact({ role, note });
+    await graph.link({
+      type: 'PersonalContactCircle',
+      from: contact,
+      to: circle,
+      ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+    });
   });
 }
 
 // ---------------------------------------------------------------------------
-// Personal Tier 1 / Tier 2 Governed External Actions (Foundry action_effects)
+// 2. Personal Schedule & Task Actions
+// ---------------------------------------------------------------------------
+
+function recordPersonalSchedule({
+  dedupeKey,
+  name,
+  eventKind,
+  startAt,
+  endAt,
+  location,
+  notes,
+  sourceChannel,
+  status,
+  externalCalendarProvider,
+  externalCalendarEventId,
+  calendarSyncState,
+  companion,
+  participants,
+  circle,
+}, context) {
+  const cleanName = assertNotCompanyPrefixed(name);
+  if (endAt && !(Date.parse(endAt) > Date.parse(startAt))) {
+    throw new Error('结束时间必须晚于开始时间');
+  }
+  const eventId = makeId('psched-', dedupeKey);
+  const target = ref('PersonalScheduleEvent', eventId);
+
+  return context.edit(target, async graph => {
+    const [prior] = await graph.queryAll({ type: 'PersonalScheduleEvent', where: { id: eventId } });
+    if (prior) {
+      const patch = {};
+      if (!PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(prior.properties.status)) {
+        if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
+        if (endAt && (!prior.properties.endAt || Date.parse(endAt) !== Date.parse(prior.properties.endAt))) patch.endAt = endAt;
+        if (location && location !== prior.properties.location) patch.location = location;
+        if (notes && notes !== prior.properties.notes) patch.notes = notes;
+        if (externalCalendarEventId && !prior.properties.externalCalendarEventId) {
+          patch.externalCalendarEventId = externalCalendarEventId;
+          patch.externalCalendarProvider = externalCalendarProvider ?? 'feishu_primary';
+        }
+      }
+      if (Object.keys(patch).length > 0) {
+        await graph.edit(target, prior.revision, withUpdatedAt(patch));
+      }
+    } else {
+      await graph.create(target, withCreateTimestamps({
+        id: eventId,
+        name: cleanName,
+        eventKind,
+        status: status ?? 'confirmed',
+        startAt,
+        endAt,
+        location,
+        notes,
+        sourceChannel,
+        externalCalendarProvider,
+        externalCalendarEventId,
+        calendarSyncState: calendarSyncState ?? (externalCalendarEventId ? 'synced' : 'pending'),
+        dedupeKey,
+      }));
+    }
+
+    const allParticipants = [];
+    if (companion) allParticipants.push({ contact: companion, role: 'companion' });
+    if (Array.isArray(participants)) {
+      for (const p of participants) {
+        if (p?.contact) allParticipants.push(p);
+      }
+    }
+    for (const p of allParticipants) {
+      await graph.read(p.contact);
+      const props = compact({ role: p.role });
+      await graph.link({
+        type: 'PersonalScheduleParticipant',
+        from: target,
+        to: p.contact,
+        ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+      });
+    }
+    await ensureSingleLink(graph, 'PersonalScheduleCircle', 'circle', target, circle);
+  });
+}
+
+function linkScheduleParticipant({ scheduleEvent, contact, role }, context) {
+  return context.edit(scheduleEvent, async graph => {
+    await graph.read(scheduleEvent);
+    await graph.read(contact);
+    const props = compact({ role });
+    await graph.link({
+      type: 'PersonalScheduleParticipant',
+      from: scheduleEvent,
+      to: contact,
+      ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+    });
+  });
+}
+
+function markPersonalScheduleSynced({
+  scheduleEvent,
+  expectedRevision,
+  externalCalendarProvider,
+  externalCalendarEventId,
+  calendarSyncState = 'synced',
+}, context) {
+  return context.edit(scheduleEvent, async graph => {
+    const row = await graph.read(scheduleEvent);
+    const cur = row.properties.status;
+    const nextStatus = calendarSyncState === 'synced' && (cur === 'tentative' || cur === 'confirmed') ? 'synced' : undefined;
+    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
+      externalCalendarProvider,
+      externalCalendarEventId: externalCalendarEventId?.trim() || undefined,
+      calendarSyncState,
+      ...(nextStatus ? { status: nextStatus } : {}),
+    }));
+  });
+}
+
+async function canUpdatePersonalScheduleStatus({ scheduleEvent, status }, { objects }) {
+  const row = await objects.read(scheduleEvent);
+  const cur = row.properties.status;
+  return Boolean(PERSONAL_SCHEDULE_LEGAL_TRANSITIONS.get(cur)?.has(status));
+}
+
+function updatePersonalScheduleStatus({ scheduleEvent, expectedRevision, status, notes, cascadeCancelTasks = false }, context) {
+  return context.edit(scheduleEvent, async graph => {
+    const row = await graph.read(scheduleEvent);
+    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
+      status,
+      ...(status === 'cancelled' ? { calendarSyncState: 'cancelled' } : {}),
+      notes,
+    }));
+    if (status === 'cancelled' && cascadeCancelTasks) {
+      const linkedTasks = await graph.follow(scheduleEvent, 'tasks');
+      for (const t of linkedTasks) {
+        if (!PERSONAL_TASK_TERMINAL_STATUSES.has(t.properties.status)) {
+          const prevNote = t.properties.notes ? `${t.properties.notes} | ` : '';
+          await graph.edit(t.ref, t.revision, withUpdatedAt({
+            status: 'cancelled',
+            notes: `${prevNote}关联行程「${row.properties.name}」已取消，联动关闭`,
+          }));
+        }
+      }
+    }
+  });
+}
+
+function recordPersonalTask({ dedupeKey, name, dueAt, notes, externalTaskId, contact, contacts, scheduleEvent }, context) {
+  const cleanName = assertNotCompanyPrefixed(name);
+  const taskId = makeId('ptask-', dedupeKey);
+  const target = ref('PersonalTask', taskId);
+  return context.edit(target, async graph => {
+    const [prior] = await graph.queryAll({ type: 'PersonalTask', where: { id: taskId } });
+    if (prior) {
+      const patch = {};
+      if (dueAt && dueAt !== prior.properties.dueAt) patch.dueAt = dueAt;
+      if (notes && notes !== prior.properties.notes) patch.notes = notes;
+      if (externalTaskId && !prior.properties.externalTaskId) patch.externalTaskId = externalTaskId;
+      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
+    } else {
+      await graph.create(target, withCreateTimestamps({
+        id: taskId,
+        name: cleanName,
+        status: 'open',
+        dueAt,
+        notes,
+        externalTaskId,
+        dedupeKey,
+      }));
+    }
+
+    const contactRefs = [];
+    if (contact) contactRefs.push(contact);
+    if (Array.isArray(contacts)) contactRefs.push(...contacts);
+    for (const c of contactRefs) {
+      await graph.read(c);
+      await graph.link({ type: 'PersonalTaskContact', from: target, to: c });
+    }
+    await ensureSingleLink(graph, 'PersonalTaskSchedule', 'scheduleEvent', target, scheduleEvent);
+  });
+}
+
+function updatePersonalTaskStatus({ personalTask, expectedRevision, status, externalTaskId, notes }, context) {
+  return context.edit(personalTask, async graph => {
+    await graph.edit(personalTask, expectedRevision, withUpdatedAt({
+      status,
+      externalTaskId,
+      notes,
+    }));
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 3. Personal Tier 1 / Tier 2 Governed External Actions (Foundry action_effects)
 // ---------------------------------------------------------------------------
 
 function requestPersonalSelfAction({
@@ -938,7 +621,6 @@ function stagePersonalExternalDispatch({
     const [prior] = await graph.queryAll({ type: 'PersonalExternalDispatch', where: { id: dispatchId } });
     if (prior) return;
 
-    // ZERO deferEffect — Tier 2 MUST be explicitly approved before executing!
     await graph.create(dispatchRef, withCreateTimestamps({
       id: dispatchId,
       name: cleanName,
@@ -1064,8 +746,172 @@ function recordPersonalDispatchReceipt({
 }
 
 // ---------------------------------------------------------------------------
-// Read-Only Queries
+// 4. Read-Only Queries & Relationship Graph Traversal
 // ---------------------------------------------------------------------------
+
+function mapContactSummary(row) {
+  const p = row.properties;
+  return {
+    id: row.ref.id,
+    ref: row.ref,
+    name: p.name,
+    isSelf: Boolean(p.isSelf),
+    relationship: p.relationship,
+    tags: p.tags ?? [],
+    aliases: p.aliases ?? [],
+    wechatHandle: p.wechatHandle ?? null,
+    interactionSummary: p.interactionSummary ?? null,
+    preferences: p.preferences ?? null,
+    lastContactedAt: p.lastContactedAt ?? null,
+    notes: p.notes ?? null,
+    sourceChannel: p.sourceChannel,
+    dedupeKey: p.dedupeKey,
+    revision: row.revision,
+  };
+}
+
+async function listPersonalContacts({ relationship, tag, search, includeSelf = true } = {}, { objects }) {
+  const where = compact({ relationship });
+  const rows = await objects.queryAll({
+    type: 'PersonalContact',
+    ...(Object.keys(where).length > 0 ? { where } : {}),
+  });
+  const q = search ? String(search).trim().toLowerCase() : null;
+  const tagLower = tag ? String(tag).trim().toLowerCase() : null;
+  const items = rows
+    .filter(r => {
+      if (!includeSelf && r.properties.isSelf) return false;
+      if (tagLower) {
+        const tags = (r.properties.tags ?? []).map(t => String(t).toLowerCase());
+        if (!tags.some(t => t.includes(tagLower))) return false;
+      }
+      if (q) {
+        const hay = [
+          r.properties.name,
+          r.properties.wechatHandle ?? '',
+          ...(r.properties.aliases ?? []),
+          ...(r.properties.tags ?? []),
+          r.properties.interactionSummary ?? '',
+        ].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
+    .map(mapContactSummary)
+    .sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.lastContactedAt ?? '').localeCompare(a.lastContactedAt ?? '') || a.name.localeCompare(b.name));
+  return { count: items.length, items };
+}
+
+async function listPersonalCircles({ category, activeStatus } = {}, { objects }) {
+  const where = compact({ category, activeStatus });
+  const rows = await objects.queryAll({
+    type: 'PersonalCircle',
+    ...(Object.keys(where).length > 0 ? { where } : {}),
+  });
+  const items = await Promise.all(rows.map(async r => {
+    const members = await objects.follow(r.ref, 'members');
+    const p = r.properties;
+    return {
+      id: r.ref.id,
+      ref: r.ref,
+      name: p.name,
+      category: p.category,
+      channel: p.channel,
+      chatRef: p.chatRef ?? null,
+      description: p.description ?? null,
+      activeStatus: p.activeStatus,
+      notes: p.notes ?? null,
+      memberCount: members.length,
+      dedupeKey: p.dedupeKey,
+      revision: r.revision,
+    };
+  }));
+  items.sort((a, b) => b.memberCount - a.memberCount || a.name.localeCompare(b.name));
+  return { count: items.length, items };
+}
+
+async function getPersonalContactGraph({ contact, nameQuery } = {}, { objects }) {
+  let row = null;
+  if (contact) {
+    try {
+      row = await objects.read(contact);
+    } catch {
+      row = null;
+    }
+  } else if (nameQuery) {
+    const q = String(nameQuery).trim().toLowerCase();
+    const all = await objects.queryAll({ type: 'PersonalContact' });
+    row = all.find(r => r.properties.name.toLowerCase() === q) ??
+      all.find(r => (r.properties.wechatHandle ?? '').toLowerCase() === q) ??
+      all.find(r => (r.properties.aliases ?? []).some(a => a.toLowerCase() === q)) ??
+      all.find(r => r.properties.name.toLowerCase().includes(q) || (r.properties.wechatHandle ?? '').toLowerCase().includes(q)) ??
+      null;
+  }
+
+  if (!row) {
+    return { found: false, contact: null, connections: [], circles: [], scheduleEvents: [], tasks: [] };
+  }
+
+  const [outgoing, incoming, circleLinks, eventLinks, tasks] = await Promise.all([
+    objects.readLinks(row.ref, 'connections'),
+    objects.readLinks(row.ref, 'connectedBy'),
+    objects.readLinks(row.ref, 'circles'),
+    objects.readLinks(row.ref, 'scheduleEvents'),
+    objects.follow(row.ref, 'tasks'),
+  ]);
+
+  const connections = [
+    ...outgoing.map(({ target, properties }) => ({
+      direction: 'outgoing',
+      otherId: target.ref.id,
+      otherName: target.properties.name,
+      otherRelationship: target.properties.relationship,
+      relationType: properties?.relationType ?? 'friend',
+      context: properties?.context ?? null,
+    })),
+    ...incoming.map(({ target, properties }) => ({
+      direction: 'incoming',
+      otherId: target.ref.id,
+      otherName: target.properties.name,
+      otherRelationship: target.properties.relationship,
+      relationType: properties?.relationType ?? 'friend',
+      context: properties?.context ?? null,
+    })),
+  ];
+
+  const circles = circleLinks.map(({ target, properties }) => ({
+    id: target.ref.id,
+    name: target.properties.name,
+    category: target.properties.category,
+    role: properties?.role ?? null,
+    note: properties?.note ?? null,
+  }));
+
+  const scheduleEvents = eventLinks
+    .map(({ target, properties }) => ({
+      id: target.ref.id,
+      name: target.properties.name,
+      status: target.properties.status,
+      startAt: target.properties.startAt,
+      location: target.properties.location ?? null,
+      role: properties?.role ?? null,
+    }))
+    .sort((a, b) => b.startAt.localeCompare(a.startAt));
+
+  return {
+    found: true,
+    contact: mapContactSummary(row),
+    connections,
+    circles,
+    scheduleEvents,
+    tasks: tasks.map(t => ({
+      id: t.ref.id,
+      name: t.properties.name,
+      status: t.properties.status,
+      dueAt: t.properties.dueAt ?? null,
+    })),
+  };
+}
 
 async function listPersonalSchedules({ status, includeCancelled = false } = {}, { objects }) {
   const where = compact({ status });
@@ -1073,9 +919,14 @@ async function listPersonalSchedules({ status, includeCancelled = false } = {}, 
     type: 'PersonalScheduleEvent',
     ...(Object.keys(where).length > 0 ? { where } : {}),
   });
-  const items = rows
-    .filter(r => includeCancelled || status || r.properties.status !== 'cancelled')
-    .map(r => ({
+  const filtered = rows.filter(r => includeCancelled || status || r.properties.status !== 'cancelled');
+  const items = await Promise.all(filtered.map(async r => {
+    const [participantLinks, circles] = await Promise.all([
+      objects.readLinks(r.ref, 'participants'),
+      objects.follow(r.ref, 'circle'),
+    ]);
+    const circle = circles[0] ?? null;
+    return {
       id: r.ref.id,
       ref: r.ref,
       name: r.properties.name,
@@ -1090,9 +941,18 @@ async function listPersonalSchedules({ status, includeCancelled = false } = {}, 
       externalCalendarEventId: r.properties.externalCalendarEventId ?? null,
       calendarSyncState: r.properties.calendarSyncState,
       dedupeKey: r.properties.dedupeKey,
+      circleId: circle?.ref.id ?? null,
+      circleName: circle?.properties.name ?? null,
+      participants: participantLinks.map(({ target, properties }) => ({
+        id: target.ref.id,
+        name: target.properties.name,
+        relationship: target.properties.relationship,
+        role: properties?.role ?? null,
+      })),
       revision: r.revision,
-    }))
-    .sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id));
+    };
+  }));
+  items.sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id));
   return { count: items.length, items };
 }
 
@@ -1102,16 +962,28 @@ async function listPersonalTasks({ status } = {}, { objects }) {
     type: 'PersonalTask',
     ...(Object.keys(where).length > 0 ? { where } : {}),
   });
-  const items = rows.map(r => ({
-    id: r.ref.id,
-    ref: r.ref,
-    name: r.properties.name,
-    status: r.properties.status,
-    dueAt: r.properties.dueAt ?? null,
-    notes: r.properties.notes ?? null,
-    externalTaskId: r.properties.externalTaskId ?? null,
-    dedupeKey: r.properties.dedupeKey,
-    revision: r.revision,
+  const items = await Promise.all(rows.map(async r => {
+    const [contacts, schedules] = await Promise.all([
+      objects.follow(r.ref, 'contacts'),
+      objects.follow(r.ref, 'scheduleEvent'),
+    ]);
+    const sched = schedules[0] ?? null;
+    return {
+      id: r.ref.id,
+      ref: r.ref,
+      name: r.properties.name,
+      status: r.properties.status,
+      dueAt: r.properties.dueAt ?? null,
+      notes: r.properties.notes ?? null,
+      externalTaskId: r.properties.externalTaskId ?? null,
+      dedupeKey: r.properties.dedupeKey,
+      scheduleEventId: sched?.ref.id ?? null,
+      scheduleEventName: sched?.properties.name ?? null,
+      scheduleEventStatus: sched?.properties.status ?? null,
+      contactIds: contacts.map(c => c.ref.id),
+      contactNames: contacts.map(c => c.properties.name),
+      revision: r.revision,
+    };
   }));
   return { count: items.length, items };
 }
@@ -1160,138 +1032,40 @@ async function listPersonalExternalDispatches({ connector, governanceTier, statu
   return { count: items.length, pendingApprovalCount, queuedCount, dispatchedCount, items };
 }
 
-async function listPersonalSubscriptions({ status, includeMuted = true } = {}, { objects }) {
-  const where = compact({ status });
-  const rows = await objects.queryAll({
-    type: 'PersonalSubscription',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  const filtered = rows.filter(r => includeMuted || !r.properties.muted);
-  let cancelPendingCount = 0;
-  let paymentFailedCount = 0;
-  let watchCount = 0;
-  const items = filtered.map(r => {
-    const p = r.properties;
-    if (p.status === 'cancel_pending') cancelPendingCount += 1;
-    else if (p.status === 'payment_failed') paymentFailedCount += 1;
-    else if (p.status === 'watch') watchCount += 1;
-    return {
-      id: r.ref.id,
-      ref: r.ref,
-      name: p.name,
-      serviceCategory: p.serviceCategory,
-      status: p.status,
-      amountText: p.amountText ?? null,
-      billingCycle: p.billingCycle ?? null,
-      nextDueText: p.nextDueText ?? null,
-      lastPaidNote: p.lastPaidNote ?? null,
-      paymentMethod: p.paymentMethod ?? null,
-      priority: p.priority,
-      muted: Boolean(p.muted),
-      mutePattern: p.mutePattern ?? null,
-      why: p.why ?? null,
-      recommendedAction: p.recommendedAction ?? null,
-      evidenceNote: p.evidenceNote ?? null,
-      dedupeKey: p.dedupeKey,
-      revision: r.revision,
-    };
-  });
-  items.sort((a, b) => a.priority.localeCompare(b.priority) || a.id.localeCompare(b.id));
-  return { count: items.length, cancelPendingCount, paymentFailedCount, watchCount, items };
-}
-
-async function listPersonalMediaItems({ mediaKind, watchStatus, activeTrackingOnly = false } = {}, { objects }) {
-  const where = compact({ mediaKind, watchStatus });
-  const rows = await objects.queryAll({
-    type: 'PersonalMediaItem',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  const filtered = rows.filter(r => !activeTrackingOnly || r.properties.activeTracking === true);
-  let activeTrackingCount = 0;
-  let inQuarkCount = 0;
-  let wantedCount = 0;
-  const items = filtered.map(r => {
-    const p = r.properties;
-    if (p.activeTracking) activeTrackingCount += 1;
-    if (p.watchStatus === 'available_in_quark') inQuarkCount += 1;
-    if (p.watchStatus === 'candidate_wanted') wantedCount += 1;
-    return {
-      id: r.ref.id,
-      ref: r.ref,
-      name: p.name,
-      mediaKind: p.mediaKind,
-      watchStatus: p.watchStatus,
-      qualitySpec: p.qualitySpec ?? null,
-      quarkPath: p.quarkPath ?? null,
-      candidateLink: p.candidateLink ?? null,
-      missingEpisodesSummary: p.missingEpisodesSummary ?? null,
-      activeTracking: Boolean(p.activeTracking),
-      notes: p.notes ?? null,
-      dedupeKey: p.dedupeKey,
-      revision: r.revision,
-    };
-  });
-  items.sort((a, b) => Number(b.activeTracking) - Number(a.activeTracking) || a.name.localeCompare(b.name));
-  return { count: items.length, activeTrackingCount, inQuarkCount, wantedCount, items };
-}
-
 async function getPersonalLifeOverview(_input, { objects }) {
-  const [
-    schedules,
-    tasks,
-    dispatches,
-    contacts,
-    circles,
-    pets,
-    subscriptions,
-    places,
-    homeMaintenance,
-    healthLogs,
-    mediaItems,
-    financeNotes,
-  ] = await Promise.all([
+  const [contacts, circles, schedules, tasks, dispatches] = await Promise.all([
+    objects.queryAll({ type: 'PersonalContact' }),
+    objects.queryAll({ type: 'PersonalCircle' }),
     objects.queryAll({ type: 'PersonalScheduleEvent' }),
     objects.queryAll({ type: 'PersonalTask' }),
     objects.queryAll({ type: 'PersonalExternalDispatch' }),
-    objects.queryAll({ type: 'PersonalContact' }),
-    objects.queryAll({ type: 'PersonalCircle' }),
-    objects.queryAll({ type: 'Pet' }),
-    objects.queryAll({ type: 'PersonalSubscription' }),
-    objects.queryAll({ type: 'PersonalPlace' }),
-    objects.queryAll({ type: 'HomeAssetMaintenance' }),
-    objects.queryAll({ type: 'PersonalHealthLog' }),
-    objects.queryAll({ type: 'PersonalMediaItem' }),
-    objects.queryAll({ type: 'PersonalFinanceNote' }),
   ]);
+
+  const connectionCounts = await Promise.all(
+    contacts.map(async c => (await objects.follow(c.ref, 'connections')).length),
+  );
+  const contactConnections = connectionCounts.reduce((acc, n) => acc + n, 0);
+  const selfRow = contacts.find(c => c.properties.isSelf) ?? null;
 
   return {
     counts: {
-      schedules: schedules.length,
-      tasks: tasks.length,
-      dispatches: dispatches.length,
       contacts: contacts.length,
       circles: circles.length,
-      pets: pets.length,
-      subscriptions: subscriptions.length,
-      places: places.length,
-      homeMaintenance: homeMaintenance.length,
-      healthLogs: healthLogs.length,
-      mediaItems: mediaItems.length,
-      financeNotes: financeNotes.length,
+      contactConnections,
+      schedules: schedules.length,
+      activeSchedules: schedules.filter(s => !PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(s.properties.status)).length,
+      tasks: tasks.length,
+      openTasks: tasks.filter(t => !PERSONAL_TASK_TERMINAL_STATUSES.has(t.properties.status)).length,
+      dispatches: dispatches.length,
     },
-    activeSubscriptionsNeedingAttention: subscriptions.filter(
-      s => !s.properties.muted && ['cancel_pending', 'payment_failed'].includes(s.properties.status),
-    ).length,
-    openHomeMaintenanceCount: homeMaintenance.filter(
-      h => !['completed'].includes(h.properties.status),
-    ).length,
-    activeMediaTrackingCount: mediaItems.filter(m => m.properties.activeTracking === true).length,
     pendingApprovalDispatches: dispatches.filter(d => d.properties.status === 'pending_approval').length,
+    selfProfileName: selfRow?.properties.name ?? null,
+    selfPreferences: selfRow?.properties.preferences ?? null,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Native Transactional Effect Dispatchers (Feishu + GWS, PersonalLife Indexer)
+// 5. Native Transactional Effect Dispatchers (Feishu + GWS, PersonalLife Indexer)
 // ---------------------------------------------------------------------------
 
 function buildConnectorExecEnv() {
@@ -1454,7 +1228,6 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       break;
     }
     case 'self_notify': {
-      // Strictly locked to Sonic's own Feishu DM via bot identity so phone/desktop receives native push!
       const selfUserId = process.env.PERSONAL_SELF_FEISHU_USER_ID || SELF_FEISHU_USER_ID;
       cliArgs = ['im', '+messages-send', '--as', 'bot', '--user-id', selfUserId];
       if (args.markdown) cliArgs.push('--markdown', String(args.markdown));
@@ -1667,7 +1440,12 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
 
 export function register() {
   const evalEntries = [
+    ['UpsertPersonalContact', upsertPersonalContact],
+    ['UpsertPersonalCircle', upsertPersonalCircle],
+    ['LinkPersonalContacts', linkPersonalContacts],
+    ['LinkContactToCircle', linkContactToCircle],
     ['RecordPersonalSchedule', recordPersonalSchedule],
+    ['LinkScheduleParticipant', linkScheduleParticipant],
     ['MarkPersonalScheduleSynced', markPersonalScheduleSynced],
     ['UpdatePersonalScheduleStatus', updatePersonalScheduleStatus],
     ['CanUpdatePersonalScheduleStatus', canUpdatePersonalScheduleStatus],
@@ -1682,24 +1460,12 @@ export function register() {
     ['ExecuteApprovedPersonalDispatch', executeApprovedPersonalDispatch],
     ['CanExecuteApprovedPersonalDispatch', canExecuteApprovedPersonalDispatch],
     ['RecordPersonalDispatchReceipt', recordPersonalDispatchReceipt],
-    ['UpsertPersonalContact', upsertPersonalContact],
-    ['UpsertPersonalCircle', upsertPersonalCircle],
-    ['UpsertPet', upsertPet],
-    ['UpsertPersonalSubscription', upsertPersonalSubscription],
-    ['UpdatePersonalSubscriptionStatus', updatePersonalSubscriptionStatus],
-    ['CanUpdatePersonalSubscriptionStatus', canUpdatePersonalSubscriptionStatus],
-    ['UpsertPersonalPlace', upsertPersonalPlace],
-    ['UpsertHomeAssetMaintenance', upsertHomeAssetMaintenance],
-    ['RecordPersonalHealthLog', recordPersonalHealthLog],
-    ['UpsertPersonalMediaItem', upsertPersonalMediaItem],
-    ['UpdatePersonalMediaStatus', updatePersonalMediaStatus],
-    ['CanUpdatePersonalMediaStatus', canUpdatePersonalMediaStatus],
-    ['RecordPersonalFinanceNote', recordPersonalFinanceNote],
+    ['ListPersonalContacts', listPersonalContacts],
+    ['ListPersonalCircles', listPersonalCircles],
+    ['GetPersonalContactGraph', getPersonalContactGraph],
     ['ListPersonalSchedules', listPersonalSchedules],
     ['ListPersonalTasks', listPersonalTasks],
     ['ListPersonalExternalDispatches', listPersonalExternalDispatches],
-    ['ListPersonalSubscriptions', listPersonalSubscriptions],
-    ['ListPersonalMediaItems', listPersonalMediaItems],
     ['GetPersonalLifeOverview', getPersonalLifeOverview],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
