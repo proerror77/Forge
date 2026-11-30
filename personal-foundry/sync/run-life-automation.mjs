@@ -11,8 +11,6 @@ import {
   DEFAULT_COMPANY_GATEWAY_URL,
   DEFAULT_PERSONAL_GATEWAY_URL,
   formatBeijingIso,
-  parseQuarkMediaSources,
-  parseSubscriptionsLedger,
 } from './sync-personal-life.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -30,6 +28,82 @@ const VALID_JOBS = new Set([
 
 function sha256Hex(val) {
   return createHash('sha256').update(String(val)).digest('hex');
+}
+
+function cleanText(raw, maxLen = 600) {
+  if (!raw) return null;
+  const s = String(raw).replace(/\s+/g, ' ').trim();
+  if (!s) return null;
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+// Standalone operational source readers (decoupled from PersonalLife Social CRM ontology!)
+function mapLegacySubStatus(raw) {
+  const map = {
+    keep: 'active', active: 'active', watch: 'watch',
+    cancel_pending: 'cancel_pending', payment_failed: 'payment_failed',
+    paused: 'paused', cancelled: 'cancelled', resolved: 'resolved', done: 'resolved',
+  };
+  return map[String(raw ?? 'active').toLowerCase()] ?? 'watch';
+}
+
+async function readSubscriptionsLedger(ledgerPath) {
+  if (!ledgerPath || !existsSync(ledgerPath)) return [];
+  const doc = JSON.parse(await readFile(ledgerPath, 'utf8'));
+  const mutePatterns = Array.isArray(doc.mail_mute_patterns) ? doc.mail_mute_patterns : [];
+  const out = [];
+  for (const it of doc.items ?? []) {
+    const rawId = String(it.id || it.service || '').trim();
+    if (!rawId) continue;
+    const service = String(it.service ?? rawId).trim();
+    const matchedMute = mutePatterns.find(mp => {
+      const p = String(mp.pattern ?? '').toLowerCase();
+      return (p.includes('bybit') && service.toLowerCase().includes('bybit')) ||
+        (p.includes('cursor') && service.toLowerCase().includes('cursor'));
+    });
+    const priority = ['P0', 'P1', 'P2'].includes(it.priority) ? it.priority : 'normal';
+    out.push({
+      id: rawId,
+      name: service.slice(0, 180),
+      status: mapLegacySubStatus(it.status),
+      amountText: it.amount ? String(it.amount).slice(0, 200) : undefined,
+      billingCycle: it.cycle ? String(it.cycle).slice(0, 120) : undefined,
+      nextDueText: (it.due_date || it.next_due) ? String(it.due_date || it.next_due).slice(0, 200) : undefined,
+      priority,
+      muted: Boolean(it.muted),
+      mutePattern: matchedMute?.pattern ? String(matchedMute.pattern).slice(0, 200) : undefined,
+      why: cleanText(it.why, 600),
+      recommendedAction: cleanText(it.action, 400),
+    });
+  }
+  for (const mp of mutePatterns) {
+    const pat = String(mp.pattern ?? '').trim();
+    if (!pat) continue;
+    if (pat.toLowerCase().includes('cursor') && !out.some(x => x.id === 'cursor-muted')) {
+      out.push({
+        id: 'cursor-muted',
+        name: 'Cursor 订阅（已静音扣款提醒）',
+        status: 'resolved',
+        priority: 'normal',
+        muted: true,
+        mutePattern: pat,
+        why: cleanText(mp.reason ?? '用户确认 Cursor 扣款不再提醒', 400),
+      });
+    }
+  }
+  return out;
+}
+
+async function readQuarkTrackerStats(showsJsonPath) {
+  if (!showsJsonPath || !existsSync(showsJsonPath)) return { activeShows: 0, totalShows: 0 };
+  try {
+    const doc = JSON.parse(await readFile(showsJsonPath, 'utf8'));
+    const shows = Array.isArray(doc) ? doc : (doc.shows ?? []);
+    const activeShows = shows.filter(s => s && s.active !== false).length;
+    return { activeShows, totalShows: shows.length };
+  } catch {
+    return { activeShows: 0, totalShows: 0 };
+  }
 }
 
 function buildExecEnv() {
@@ -159,7 +233,7 @@ async function saveJsonState(path, data) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 1: meeting-reminder (15-min pre-meeting alert -> PersonalLife self_notify)
+// Job 1: meeting-reminder (15-min pre-meeting alert + Social CRM "见面小抄")
 // ---------------------------------------------------------------------------
 
 async function runMeetingReminder(opts, personalClient, nowDate) {
@@ -212,18 +286,23 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
         const extra = [];
         const v = brief.schedule?.venue;
         if (v) {
-          const flags = [v.dogFriendly ? '可带狗' : null, v.smokingAllowed ? '可抽烟' : null].filter(Boolean).join(' / ');
           const addr = [v.area, v.address].filter(Boolean).join(' · ');
-          if (addr || flags) extra.push(`📍 **场馆属性**：${v.placeName}${addr ? `（${addr}）` : ''}${flags ? `｜${flags}` : ''}`);
+          const note = v.venueNotes ? `｜${v.venueNotes}` : '';
+          if (addr || note) extra.push(`📍 **地点**：${v.placeName}${addr ? `（${addr}）` : ''}${note}`);
         }
         if (Array.isArray(brief.participantBriefs) && brief.participantBriefs.length > 0) {
-          extra.push('🤝 **见面小抄（同行人关系与偏好）**');
+          extra.push('🤝 **见面小抄（同行人关系、近况与切入话题）**');
           for (const p of brief.participantBriefs.slice(0, 5)) {
             const roleTag = p.role ? `/${p.role}` : '';
             const relNote = p.relationHighlights?.[0] ? `｜关系：${p.relationHighlights[0]}` : '';
-            const prefNote = p.preferences || p.lifestyle?.spotPrefs || p.lifestyle?.personalRules;
-            const summaryNote = p.interactionSummary ? `｜近况：${p.interactionSummary.slice(0, 70)}` : '';
-            extra.push(`- **${p.name}**（${p.relationship}${roleTag}）${relNote}${summaryNote}${prefNote ? `\n  · 备忘：${String(prefNote).slice(0, 90)}` : ''}`);
+            const topics = p.profile?.sharedTopics ? `｜共同话题：${p.profile.sharedTopics.slice(0, 60)}` : '';
+            const lifeCtx = p.profile?.currentLifeContext || p.interactionSummary;
+            const cue = p.profile?.nextCatchupCue;
+            extra.push(
+              `- **${p.name}**（${p.relationship}${roleTag}）${relNote}${topics}` +
+              `${lifeCtx ? `\n  · 近况：${String(lifeCtx).slice(0, 90)}` : ''}` +
+              `${cue ? `\n  · 可聊切入点：${String(cue).slice(0, 90)}` : ''}`,
+            );
           }
         }
         if (extra.length > 0) {
@@ -231,7 +310,7 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
         }
       }
     } catch {
-      // Non-fatal: still deliver core meeting reminder even if briefing lookup fails
+      // Non-fatal
     }
 
     const dk = `mrem-${sha256Hex(`${item.eventId}@${item.startMs}`).slice(0, 16)}`;
@@ -246,12 +325,11 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 2: subs-alert (Reads subs-ledger.json directly -> PersonalLife self_notify)
-//        Subscriptions stay an operational ledger task, NOT CRM ontology bloat!
+// Job 2: subs-alert (Standalone Subscription Check Task -> self_notify)
 // ---------------------------------------------------------------------------
 
 async function runSubsAlert(opts, personalClient, nowDate) {
-  const items = await parseSubscriptionsLedger(opts.subsLedgerPath);
+  const items = await readSubscriptionsLedger(opts.subsLedgerPath);
   const statePath = join(opts.personalHomeDir, 'state', 'subs-alert-state.json');
   const state = await loadJsonState(statePath, {});
   const today = formatBeijingIso(nowDate).slice(0, 10);
@@ -263,7 +341,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   );
 
   if (pending.length > 0) {
-    lines.push('🔴 **订阅待处理（个人订阅巡检）**');
+    lines.push('🔴 **订阅待处理（独立订阅巡检任务）**');
     for (const it of pending) {
       const rec = state[it.id] ?? { first: today, n: 0 };
       if (rec.last !== today) {
@@ -357,7 +435,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 3: morning-brief (Dual-Ontology Daily 08:00 Executive + Personal CRM Brief)
+// Job 3: morning-brief (Dual-Ontology Daily 08:00 Brief)
 // ---------------------------------------------------------------------------
 
 async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
@@ -369,7 +447,7 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     personalOverview,
     personalPendingDispatches,
     subsItems,
-    mediaItems,
+    quarkStats,
     companyOverview,
     companyDecisions,
     companyPendingDispatches,
@@ -378,8 +456,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   ] = await Promise.all([
     personalClient.fn('GetPersonalLifeOverview', {}),
     personalClient.fn('ListPersonalExternalDispatches', { status: 'pending_approval' }),
-    parseSubscriptionsLedger(opts.subsLedgerPath),
-    parseQuarkMediaSources(opts.showsJsonPath, opts.watchlistMdPath),
+    readSubscriptionsLedger(opts.subsLedgerPath),
+    readQuarkTrackerStats(opts.showsJsonPath),
     companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
@@ -419,21 +497,20 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人 CRM、行程与日常巡检（PersonalLife 0.4.0）');
+  md.push('', '### 3. 个人社交 CRM 与行程（PersonalLife 0.5.0）');
   const c = personalOverview.counts ?? {};
+  md.push(
+    `- 社交图谱：**${c.contacts ?? 0}** 人 / **${c.contactConnections ?? 0}** 条关系 / **${c.circles ?? 0}** 个圈子｜私人行程：**${c.activeSchedules ?? 0}** 场活跃｜个人待办：**${c.openTasks ?? 0}** 项｜待批外部动作：**${personalPendingDispatches.count ?? 0}**`,
+  );
+
   const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
-  const activeShows = mediaItems.filter(m => m.activeTracking).length;
-  md.push(
-    `- 个人 CRM：**${c.contacts ?? 0}** 人 / **${c.contactConnections ?? 0}** 条关系 / **${c.circles ?? 0}** 个圈子｜私人行程：**${c.activeSchedules ?? 0}** 场活跃｜个人待办：**${c.openTasks ?? 0}** 项｜待批外部动作：**${personalPendingDispatches.count ?? 0}**`,
-  );
-  md.push(
-    `- 个人巡检业务：订阅待处理 **${subAlerts.length}** 项｜夸克追剧任务在追 **${activeShows}** 部`,
-  );
+  md.push('', '### 4. 独立个人运维任务（订阅巡检 / 夸克追剧）');
+  md.push(`- 订阅巡检待处理：**${subAlerts.length}** 项｜夸克追剧服务在追：**${quarkStats.activeShows}** 部`);
   for (const s of subAlerts.slice(0, 4)) {
     md.push(`  · [订阅告警] ${s.name}（${s.status}）：${s.recommendedAction ?? ''}`);
   }
 
-  md.push('', '### 4. 未完成飞书待办（前 8 项）');
+  md.push('', '### 5. 未完成飞书待办（前 8 项）');
   if (openTasks.length === 0) {
     md.push('- 暂无未完成飞书待办');
   } else {
@@ -454,8 +531,8 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
 }
 
 // ---------------------------------------------------------------------------
-// Jobs 4-7: Personal Media / Quark Tracker Tasks -> Run script & self_notify
-//           Operates on ~/tools/quark-tracker directly without bloating CRM!
+// Jobs 4-7: Standalone Quark Tracker & Media Maintenance Tasks
+//           (Completely decoupled from PersonalLife Social CRM!)
 // ---------------------------------------------------------------------------
 
 async function runMediaScriptJob(job, opts, personalClient, nowDate) {
@@ -524,7 +601,6 @@ function parseArgs(argv) {
     companyToken: null,
     subsLedgerPath: join(home, '.hermes', 'state', 'subs-ledger.json'),
     showsJsonPath: join(home, 'tools', 'quark-tracker', 'shows.json'),
-    watchlistMdPath: join(home, 'tools', 'quark-tracker', 'watchlist.md'),
     skipGmail: false,
     nowIso: null,
   };
@@ -541,7 +617,6 @@ function parseArgs(argv) {
     else if (a === '--company-token') opts.companyToken = String(argv[++i] ?? '').trim();
     else if (a === '--subs-ledger') opts.subsLedgerPath = resolve(argv[++i] ?? '');
     else if (a === '--shows-json') opts.showsJsonPath = resolve(argv[++i] ?? '');
-    else if (a === '--watchlist-md') opts.watchlistMdPath = resolve(argv[++i] ?? '');
     else if (a === '--skip-gmail') opts.skipGmail = true;
     else if (a === '--now') opts.nowIso = String(argv[++i] ?? '').trim();
     else if (!a.startsWith('--') && !opts.job) opts.job = a;

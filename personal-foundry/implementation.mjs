@@ -218,7 +218,7 @@ function upsertPersonalContact({
   wechatHandle,
   interactionSummary,
   preferences,
-  lifestyle,
+  profile,
   lastContactedAt,
   notes,
   sourceChannel,
@@ -236,7 +236,7 @@ function upsertPersonalContact({
     if (prior) {
       const mergedTags = [...new Set([...(prior.properties.tags ?? []), ...(tags ?? [])])];
       const mergedAliases = [...new Set([...(prior.properties.aliases ?? []), ...(aliases ?? [])])];
-      const mergedLifestyle = mergeStruct(prior.properties.lifestyle, lifestyle);
+      const mergedProfile = mergeStruct(prior.properties.profile, profile);
       const patch = compact({
         name: cleanName !== prior.properties.name ? cleanName : undefined,
         relationship: resolvedRelationship !== prior.properties.relationship ? resolvedRelationship : undefined,
@@ -245,14 +245,14 @@ function upsertPersonalContact({
         wechatHandle: wechatHandle && wechatHandle !== prior.properties.wechatHandle ? wechatHandle : undefined,
         interactionSummary: interactionSummary && interactionSummary !== prior.properties.interactionSummary ? interactionSummary : undefined,
         preferences: preferences && preferences !== prior.properties.preferences ? preferences : undefined,
-        lifestyle: mergedLifestyle,
+        profile: mergedProfile,
         lastContactedAt: lastContactedAt && lastContactedAt !== prior.properties.lastContactedAt ? lastContactedAt : undefined,
         notes: notes && notes !== prior.properties.notes ? notes : undefined,
       });
       if (resolvedIsSelf !== Boolean(prior.properties.isSelf)) patch.isSelf = resolvedIsSelf;
       if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
     } else {
-      const cleanedLifestyle = lifestyle ? compact(lifestyle) : undefined;
+      const cleanedProfile = profile ? compact(profile) : undefined;
       await graph.create(target, withCreateTimestamps({
         id: contactId,
         name: cleanName,
@@ -263,7 +263,7 @@ function upsertPersonalContact({
         wechatHandle,
         interactionSummary,
         preferences,
-        lifestyle: cleanedLifestyle && Object.keys(cleanedLifestyle).length > 0 ? cleanedLifestyle : undefined,
+        profile: cleanedProfile && Object.keys(cleanedProfile).length > 0 ? cleanedProfile : undefined,
         lastContactedAt,
         notes,
         sourceChannel,
@@ -782,7 +782,7 @@ function mapContactSummary(row) {
     wechatHandle: p.wechatHandle ?? null,
     interactionSummary: p.interactionSummary ?? null,
     preferences: p.preferences ?? null,
-    lifestyle: p.lifestyle ?? null,
+    profile: p.profile ?? null,
     lastContactedAt: p.lastContactedAt ?? null,
     notes: p.notes ?? null,
     sourceChannel: p.sourceChannel,
@@ -1061,7 +1061,7 @@ async function getScheduleBriefing({ scheduleEvent, externalCalendarEventId, tit
         tags: target.properties.tags ?? [],
         interactionSummary: target.properties.interactionSummary ?? null,
         preferences: target.properties.preferences ?? null,
-        lifestyle: target.properties.lifestyle ?? null,
+        profile: target.properties.profile ?? null,
         relationHighlights: highlights,
       };
     }),
@@ -1186,8 +1186,7 @@ async function getPersonalLifeOverview(_input, { objects }) {
     },
     pendingApprovalDispatches: dispatches.filter(d => d.properties.status === 'pending_approval').length,
     selfProfileName: selfRow?.properties.name ?? null,
-    selfPreferences: selfRow?.properties.preferences ?? null,
-    selfLifestyle: selfRow?.properties.lifestyle ?? null,
+    selfProfile: selfRow?.properties.profile ?? null,
   };
 }
 
