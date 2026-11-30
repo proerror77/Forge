@@ -2274,7 +2274,7 @@ const AIP_CONSULTATION_SYSTEM_PROMPT = [
   '2. 第一步：先调用 evaluate_function，function="GetCommunicationIntakeContext"，input={"intake": <用户载荷中的 object>}，读取该沟通线索单及其关联对象、当前所有 CRM 客户组织与活跃商机。',
   '3. 第二步：结合 ManDoNothing 的真实客户与活跃商机列表做审慎判断：',
   '   - archive_noise：确认是公开技术/开发者交流群、社区互助、闲聊、广告推销、非我方卖方商务互动，建议归档噪音；',
-  '   - submit_sales_signal：仅当能明确匹配 organizations 中的真实 client/prospect/mixed 客户组织，且有可推进的真实商务进展（报价/方案/试点/SOW/签约/明确下一步）时选用，此时必须传入正确的 matchedOrganization（必要时含 matchedOpportunity 和 proposedNextAction）；',
+  '   - submit_sales_signal：当能明确匹配 organizations 中的真实 client/prospect/mixed 客户组织，且存在可推进的真实商务或售前动作时选用——不仅包括报价、方案、试点、SOW、签约，也包括客户要求在公司简介/官网（ManDoNothing Page）补充行业定制化介绍、专项方案材料（PDF / HTML）、行业案例或实施方法论说明等明确售前物料跟进诉求；选用时必须传入正确的 matchedOrganization（以及对应的 matchedOpportunity 和具体可执行的 proposedNextAction，例如产出某行业专项 PDF/HTML 介绍并同步更新 ManDoNothing 官网内容）；',
   '   - escalate_delivery_issue：仅当已建档客户明确报告我方交付系统的故障/报错/验收阻塞时选用；',
   '   - keep_decision_pending：虽与已知客户或重要联系人有关，但当前消息尚不足以推进商机阶段、需负责人人工进一步确认时选用。',
   '4. 第三步：调用一次 apply_action，action="ProposeCommunicationIntakeConsultation"，在 input 中传入 intake、recommendedDisposition、consultationSummary（中文简洁结论与依据，至少 20 字，严禁包含手机号/邮箱/身份证/密钥）、aipConfidence（0-100 整数）以及可选的 matchedOrganization / matchedOpportunity / proposedNextAction。',
