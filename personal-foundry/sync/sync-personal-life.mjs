@@ -28,6 +28,25 @@ const GMAIL_BOOKING_KEEP_RE =
 const GMAIL_NOREPLY_RE =
   /(?:no-?reply|donotreply|mailer-daemon|notifications?|alerts?|billing|newsletter|marketing|digest|bounce|support@.*(?:google|apple|github|stripe|openai|aliyun|cursor))/i;
 
+const DAILY_HABIT_RE = /(?:每天|每日|天天|每周定期|养成习惯|上限\d|不超\d)/;
+
+const WORK_SCOPE_HINT_RE =
+  /(?:^【|客户|商机|报价|方案|演示|demo|交付|验收|评审|立项|合同|签约|合作|渠道|伙伴|融资|创投|VC|ManDoNothing|Foundry|Ontology|EIGOS|Monorepo|CI\b|PR\s*#|火山引擎|FORCE|Claude\s*Startups|港理工|美设|滴滴|Manner|南非车机|TPS|Kevin|Walter|Franziska|Sheng)/i;
+
+function normalizeTitleFingerprint(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[\s\-_—–:：,，.。()（）【】[\]「」『』/|｜]+/g, '')
+    .trim();
+}
+
+function classifyAccessScope(title, description, companyOrgNames = []) {
+  const combined = `${title ?? ''} ${description ?? ''}`;
+  if (WORK_SCOPE_HINT_RE.test(combined)) return 'WORK';
+  if (companyOrgNames.some(org => org && combined.includes(org))) return 'WORK';
+  return 'PRIVATE';
+}
+
 const DEFAULT_GWS_BRIDGE_PATH =
   process.env.MDN_GWS_BRIDGE_PATH ||
   join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
@@ -225,6 +244,16 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
     return { status: res.status, data };
   }
 
+  let releaseTagPromise = null;
+  async function getReleaseTag() {
+    if (!releaseTagPromise) {
+      releaseTagPromise = call('/health')
+        .then(r => String(r.data?.ontologyRelease ?? 'r0').slice(0, 8))
+        .catch(() => 'r0');
+    }
+    return releaseTagPromise;
+  }
+
   return {
     call,
     async queryAll(type, where) {
@@ -245,8 +274,9 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       return items;
     },
     async applyAction(action, requestId, input) {
+      const relTag = await getReleaseTag();
       const contentHash = sha256Hex(JSON.stringify(input ?? {})).slice(0, 14);
-      const safeReqId = `${String(requestId).slice(0, 100)}-${contentHash}`;
+      const safeReqId = `${String(requestId).slice(0, 88)}-${relTag}-${contentHash}`;
       const res = await call('/ontology/actions', { action, requestId: safeReqId, input });
       if (res.status !== 200) {
         throw new Error(`action(${action}, ${safeReqId}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
@@ -1716,6 +1746,20 @@ async function main() {
     );
   }
 
+  // Pre-index existing authoritative Persons & Matters so LLM random keys NEVER create duplicates!
+  const existingPersonByNormName = new Map();
+  for (const ep of existingPeopleRes.people ?? []) {
+    if (ep?.name && !ep.isSelf) {
+      existingPersonByNormName.set(normalizeTitleFingerprint(ep.name), ep);
+    }
+  }
+  const existingMatterByNormTitle = new Map();
+  for (const em of existingMattersRes.matters ?? []) {
+    if (em?.title) {
+      existingMatterByNormTitle.set(normalizeTitleFingerprint(em.title), em);
+    }
+  }
+
   // Apply extracted domain entities across batches
   for (const batch of extractedBatches) {
     // 1. People & Multi-context Relationships
@@ -1723,14 +1767,18 @@ async function main() {
       const cleanName = desensitize(p.name, 80);
       if (!cleanName || cleanName === 'Sonic' || cleanName === '我') continue;
       if (companyCtx.orgNames.some(org => org && cleanName.includes(org))) continue;
-      const pKey = makeSlugKey('p', p.contactIdentityId || `${p.key}-${cleanName}`);
+      const normName = normalizeTitleFingerprint(cleanName);
       const idRefs =
         p.contactIdentityId && validCidIds.has(p.contactIdentityId)
           ? [{ type: 'ContactIdentity', id: p.contactIdentityId }]
           : [];
+      const matchedExisting = existingPersonByNormName.get(normName) ?? null;
+      const pKey =
+        matchedExisting?.dedupeKey ??
+        makeSlugKey('p', p.contactIdentityId || `name-${normName}`);
       const pRef = await client.applyAction(
         'ResolvePersonIdentity',
-        `res-p-${pKey}-${observedAt.slice(0, 13)}`,
+        `res-p-${pKey}`,
         compact({
           dedupeKey: pKey,
           name: cleanName,
@@ -1741,6 +1789,9 @@ async function main() {
           matchBasis: idRefs.length > 0 ? 'exact_handle' : 'interaction_context',
         }),
       );
+      if (!matchedExisting) {
+        existingPersonByNormName.set(normName, { id: pRef.id, dedupeKey: pKey, name: cleanName });
+      }
       if (p.key) personKeyToRef.set(String(p.key), pRef);
       personKeyToRef.set(cleanName, pRef);
       stats.peopleResolved += 1;
@@ -1820,12 +1871,14 @@ async function main() {
       }
     }
 
-    // 3. Matters
+    // 3. Matters (deterministic dedupe by normalized title, reusing existing Matter dedupeKey!)
     for (const m of batch.matters ?? []) {
       const mTitle = desensitize(m.title, 160);
       if (!mTitle || /^\[(?:公司|company)\]/i.test(mTitle)) continue;
       const mKind = VALID_MATTER_KINDS.has(m.matterKind) ? m.matterKind : 'personal_practice';
-      const mDedupe = makeSlugKey('mat', m.key || mTitle);
+      const normMatterTitle = normalizeTitleFingerprint(mTitle);
+      const matchedMatter = existingMatterByNormTitle.get(normMatterTitle) ?? null;
+      const mDedupe = matchedMatter?.dedupeKey ?? makeSlugKey('mat', normMatterTitle);
       const extProj =
         m.projectRef &&
         m.projectRef.ontologyOrSystem &&
@@ -1843,9 +1896,10 @@ async function main() {
             })
           : undefined;
 
+      const mScope = extProj ? 'WORK' : classifyAccessScope(mTitle, m.purpose, companyCtx.orgNames);
       const mRef = await client.applyAction(
         'UpsertMatter',
-        `mat-${mDedupe}-${observedAt.slice(0, 13)}`,
+        `mat-${mDedupe}`,
         compact({
           dedupeKey: mDedupe,
           title: mTitle,
@@ -1856,10 +1910,13 @@ async function main() {
           externalProjectRef: extProj,
           currentSummary: desensitize(m.currentSummary, 800),
           blockingSummary: desensitize(m.blockingSummary, 400),
-          accessScope: extProj ? 'WORK' : 'PRIVATE',
+          accessScope: mScope,
           participants: [{ person: selfRef, role: 'owner', active: true }],
         }),
       );
+      if (!matchedMatter) {
+        existingMatterByNormTitle.set(normMatterTitle, { id: mRef.id, dedupeKey: mDedupe, title: mTitle });
+      }
       if (m.key) matterKeyToRef.set(String(m.key), mRef);
       stats.mattersUpserted += 1;
 
@@ -1877,17 +1934,17 @@ async function main() {
       }
     }
 
-    // 4. Adopted Decisions
+    // 4. Adopted Decisions (deterministic dedupe by matter + normalized title)
     for (const dec of batch.decisions ?? []) {
       const mRef = dec.matterKey ? matterKeyToRef.get(String(dec.matterKey)) : null;
       if (!mRef || !dec.evidenceId || !validEvidenceIds.has(dec.evidenceId)) continue;
       const dTitle = desensitize(dec.title, 160);
       const dStmt = desensitize(dec.decisionStatement, 800);
       if (!dTitle || !dStmt) continue;
-      const dDedupe = makeSlugKey('dec', `${mRef.id}|${dec.key || dTitle}`);
+      const dDedupe = makeSlugKey('dec', `${mRef.id}|${normalizeTitleFingerprint(dTitle)}`);
       await client.applyAction(
         'RecordDecision',
-        `dec-${dDedupe}-${observedAt.slice(0, 13)}`,
+        `dec-${dDedupe}`,
         compact({
           dedupeKey: dDedupe,
           matter: mRef,
@@ -1896,31 +1953,35 @@ async function main() {
           rationale: desensitize(dec.rationale, 800) ?? '经本人确认采纳',
           basisKind: 'stated',
           decidedAt: normalizeIso(dec.decidedAt, observedAt),
-          accessScope: 'PRIVATE',
+          accessScope: classifyAccessScope(dTitle, dStmt, companyCtx.orgNames),
           evidenceRefs: [{ type: 'Evidence', id: dec.evidenceId }],
         }),
       );
       stats.decisionsRecorded += 1;
     }
 
-    // 5. Bidirectional Commitments
+    // 5. Bidirectional Commitments (exclude daily habits & deterministic dedupe by counterparty + normalized title)
     for (const c of batch.commitments ?? []) {
       if (!c.evidenceId || !validEvidenceIds.has(c.evidenceId)) continue;
       const counterRef = c.counterpartyPersonKey
         ? personKeyToRef.get(String(c.counterpartyPersonKey))
         : null;
-      if (!counterRef) continue;
+      if (!counterRef || counterRef.id === selfRef.id) continue;
       const cTitle = desensitize(c.title, 160);
       const deliverable = desensitize(c.deliverable, 600);
       if (!cTitle || !deliverable || /^\[(?:公司|company)\]/i.test(cTitle)) continue;
-      const cDedupe = makeSlugKey('comm', `${c.direction}|${counterRef.id}|${c.key || cTitle}`);
+      if (DAILY_HABIT_RE.test(cTitle) || DAILY_HABIT_RE.test(deliverable)) continue;
+      const cDedupe = makeSlugKey(
+        'comm',
+        `${c.direction}|${counterRef.id}|${normalizeTitleFingerprint(cTitle)}`,
+      );
       const promisedBy = c.direction === 'to_self' ? counterRef : selfRef;
       const promisedTo = c.direction === 'to_self' ? selfRef : counterRef;
       const mRef = c.matterKey ? matterKeyToRef.get(String(c.matterKey)) : undefined;
 
       const cRef = await client.applyAction(
         'MakeCommitment',
-        `comm-${cDedupe}-${observedAt.slice(0, 13)}`,
+        `comm-${cDedupe}`,
         compact({
           dedupeKey: cDedupe,
           promisedBy,
@@ -1931,7 +1992,7 @@ async function main() {
           status: 'active',
           basisKind: 'observed',
           dueAt: normalizeIso(c.dueAt),
-          accessScope: 'PRIVATE',
+          accessScope: classifyAccessScope(cTitle, deliverable, companyCtx.orgNames),
           matter: mRef,
           evidenceRefs: [{ type: 'Evidence', id: c.evidenceId }],
         }),
@@ -2033,11 +2094,12 @@ async function main() {
       stats.eventsScheduledOrUpdated += 1;
     }
 
-    // 7. Tasks
+    // 7. Tasks (deterministic dedupe by normalized title + scope classification)
     for (const t of batch.tasks ?? []) {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
-      const tDedupe = makeSlugKey('tsk', t.key || tTitle);
+      if (DAILY_HABIT_RE.test(tTitle)) continue;
+      const tDedupe = makeSlugKey('tsk', normalizeTitleFingerprint(tTitle));
       const mRef = t.matterKey ? matterKeyToRef.get(String(t.matterKey)) : undefined;
       const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
       const commRef = t.supportedCommitmentKey
@@ -2046,7 +2108,7 @@ async function main() {
 
       await client.applyAction(
         'CreateTask',
-        `tsk-${tDedupe}-${observedAt.slice(0, 13)}`,
+        `tsk-${tDedupe}`,
         compact({
           dedupeKey: tDedupe,
           title: tTitle,
@@ -2055,7 +2117,7 @@ async function main() {
           priority: ['high', 'normal', 'low'].includes(t.priority) ? t.priority : 'normal',
           dueAt: normalizeIso(t.dueAt),
           sourceChannel: 'wechat',
-          accessScope: 'PRIVATE',
+          accessScope: classifyAccessScope(tTitle, t.description, companyCtx.orgNames),
           matter: mRef,
           preparedEvent: prepRef,
           supportedCommitments: commRef ? [{ commitment: commRef }] : undefined,
@@ -2065,17 +2127,18 @@ async function main() {
     }
   }
 
-  // B2. Reconcile Feishu Primary Calendar personal events & Feishu open personal tasks
+  // B2. Reconcile Feishu Primary Calendar (Scope A: global time view with accurate WORK vs PRIVATE tagging!)
   for (const cal of feishu.calendarEvents ?? []) {
     if (!cal.startAt || !cal.endAt) continue;
     const calDedupe = makeSlugKey('fcal', cal.eventId);
+    const scope = classifyAccessScope(cal.summary, cal.description, companyCtx.orgNames);
     await client.applyAction(
       'ScheduleEvent',
-      `fcal-${calDedupe}-${observedAt.slice(0, 13)}`,
+      `fcal-${calDedupe}`,
       compact({
         dedupeKey: calDedupe,
         title: cal.summary.slice(0, 200),
-        eventKind: 'personal_appointment',
+        eventKind: scope === 'WORK' ? 'external_meeting' : 'personal_appointment',
         window: { startAt: cal.startAt, endAt: cal.endAt, timezone: 'Asia/Shanghai' },
         locationText: cal.location,
         status: cal.status === 'cancelled' ? 'cancelled' : 'confirmed',
@@ -2086,7 +2149,7 @@ async function main() {
         externalCalendarEventId: cal.eventId,
         sourceChannel: 'feishu_calendar',
         notes: cal.description || undefined,
-        accessScope: 'PRIVATE',
+        accessScope: scope,
         participants: [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }],
         evidenceRefs: cal._evidenceId ? [{ type: 'Evidence', id: cal._evidenceId }] : undefined,
       }),
@@ -2096,9 +2159,10 @@ async function main() {
 
   for (const ft of feishu.openTasks ?? []) {
     const fDedupe = makeSlugKey('ftask', ft.taskId);
+    const scope = classifyAccessScope(ft.summary, ft.description, companyCtx.orgNames);
     await client.applyAction(
       'CreateTask',
-      `ftask-${fDedupe}-${observedAt.slice(0, 13)}`,
+      `ftask-${fDedupe}`,
       compact({
         dedupeKey: fDedupe,
         title: ft.summary.slice(0, 200),
@@ -2107,7 +2171,7 @@ async function main() {
         priority: 'normal',
         dueAt: ft.dueAt,
         sourceChannel: 'feishu_task',
-        accessScope: 'PRIVATE',
+        accessScope: scope,
       }),
     );
     stats.tasksCreatedOrSynced += 1;
