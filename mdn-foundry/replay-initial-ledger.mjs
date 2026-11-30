@@ -253,6 +253,7 @@ try {
     'DecisionStatusLog',
     'OpportunityStageLog',
     'CommercialMilestoneStatusLog',
+    'CommunicationIntakeTriageStateLog',
   ]);
   for (const [typeName, objDef] of model.objects.entries()) {
     if (SYSTEM_OBJECT_TYPES.has(typeName)) continue;
@@ -263,8 +264,8 @@ try {
   const accountableImplementers = model.concreteTypes('Accountable').sort();
   assert.deepEqual(
     accountableImplementers,
-    ['Asset', 'Commitment', 'Decision', 'Dependency', 'Opportunity', 'Project', 'WorkItem'],
-    'Accountable 接口必须由全部 7 个业务类型实现',
+    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'Opportunity', 'Project', 'WorkItem'],
+    'Accountable 接口必须由全部 8 个业务类型实现',
   );
 
   db = new Database(

@@ -17,6 +17,7 @@ SERVICES=(
 
 OPTIONAL_SERVICES=(
   "com.mandonothing.mdn-company.crm-sync"
+  "com.mandonothing.mdn-company.comm-intake"
 )
 
 usage() {
@@ -28,7 +29,8 @@ usage() {
   health                    检查 /health 与 /workbench/ HTTP 200
   overview [withinDays]     以 operator 身份调用 GetExecutiveOverviewIncludingRestricted 输出经营首页摘要 JSON
   reviews [page]            以 operator-reviewer 身份列出待审阅的 HITL Scenario 提案
-  logs [role] [lines]       查看日志（role: gateway|worker|indexer|crm-sync|all，默认 all；默认 40 行）
+  comm-intake [subcmd]      检查或运行 4 渠道沟通线索采集（subcmd: status|dry-run|run|apply，默认 status）
+  logs [role] [lines]       查看日志（role: gateway|worker|indexer|crm-sync|comm-intake|all，默认 all；默认 40 行）
   start                     确保 PG17 启动并加载/启动 launchd 常驻服务
   stop [--with-pg]          卸载停止 launchd 常驻服务（默认保留 PG17；加 --with-pg 同时停止容器）
   restart                   重启 gateway / worker / indexer 并等待 /health 就绪
@@ -243,6 +245,70 @@ cmd_restart() {
   check_health
 }
 
+cmd_comm_intake() {
+  local subcmd="${1:-status}"
+  if (( $# > 0 )); then
+    shift
+  fi
+  local label="com.mandonothing.mdn-company.comm-intake"
+  local runner="$MDN_COMPANY_HOME/runtime/run-comm-intake.sh"
+  local collector="$MDN_COMPANY_HOME/runtime/sync/collect-comm-intake.mjs"
+  local checkpoint="$MDN_COMPANY_HOME/state/comm-intake-checkpoint.json"
+  case "$subcmd" in
+    status|check)
+      echo "=== Communication Intake LaunchAgent ==="
+      print_launchd_state "$label"
+      if [[ -f "$checkpoint" ]]; then
+        echo "=== Checkpoint ($checkpoint) ==="
+        local node_bin
+        node_bin="$(find_node)"
+        "$node_bin" -e '
+          const fs = require("node:fs");
+          const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const summary = {
+            schemaVersion: d.schemaVersion ?? null,
+            updatedAt: d.updatedAt ?? null,
+            channels: Object.fromEntries(
+              Object.entries(d.channels ?? {}).map(([ch, st]) => [
+                ch,
+                { lastCollectedAt: st?.lastCollectedAt ?? null, trackedThreads: Object.keys(st?.fingerprints ?? {}).length },
+              ]),
+            ),
+          };
+          console.log(JSON.stringify(summary, null, 2));
+        ' "$checkpoint"
+      else
+        echo "Checkpoint 尚未创建: $checkpoint"
+      fi
+      if [[ -f "$LOGS_DIR/comm-intake.log" ]]; then
+        echo "=== Recent comm-intake.log (last 20 lines) ==="
+        tail -n 20 "$LOGS_DIR/comm-intake.log"
+      fi
+      ;;
+    dry-run)
+      if [[ ! -f "$collector" ]]; then
+        echo "错误: 未找到采集脚本 $collector，请先运行 setup-local-resident.mjs" >&2
+        exit 1
+      fi
+      local node_bin
+      node_bin="$(find_node)"
+      MDN_COMPANY_HOME="$MDN_COMPANY_HOME" MDN_GATEWAY_URL="$GATEWAY_URL" \
+        "$node_bin" "$collector" --dry-run --checkpoint "$checkpoint" "$@"
+      ;;
+    run|apply)
+      if [[ ! -x "$runner" ]]; then
+        echo "错误: 未找到可执行入口 $runner，请先运行 setup-local-resident.mjs" >&2
+        exit 1
+      fi
+      MDN_COMPANY_HOME="$MDN_COMPANY_HOME" MDN_GATEWAY_URL="$GATEWAY_URL" "$runner" "$@"
+      ;;
+    *)
+      echo "错误: 未知 comm-intake 子命令 '$subcmd'（支持: status|dry-run|run|apply）" >&2
+      exit 1
+      ;;
+  esac
+}
+
 case "${1:-}" in
   status)
     cmd_status
@@ -257,6 +323,10 @@ case "${1:-}" in
   reviews)
     shift
     cmd_reviews "$@"
+    ;;
+  comm-intake)
+    shift
+    cmd_comm_intake "$@"
     ;;
   logs)
     shift

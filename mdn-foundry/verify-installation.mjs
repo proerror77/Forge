@@ -54,6 +54,7 @@ const ENGINE_BUILT_IN_TYPES = new Set([
   'DecisionStatusLog',
   'OpportunityStageLog',
   'CommercialMilestoneStatusLog',
+  'CommunicationIntakeTriageStateLog',
 ]);
 const ENGINE_BUILT_IN_INTERFACES = new Set(['Scenario', 'ProcessLog']);
 
@@ -137,7 +138,7 @@ try {
   assert(model.interfaces.get('Blockable').actions.recordBlocker);
   assert.deepEqual(
     model.concreteTypes('Accountable').sort(),
-    ['Asset', 'Commitment', 'Decision', 'Dependency', 'Opportunity', 'Project', 'WorkItem'],
+    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'Opportunity', 'Project', 'WorkItem'],
   );
   const depParams = Object.keys(model.actions.get('RecordDependency').parameters.properties);
   for (const forbidden of ['blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone', 'blockerOwner']) {
@@ -156,6 +157,11 @@ try {
   assert(model.objects.has('DecisionStatusLog'));
   assert(model.objects.has('OpportunityStageLog'));
   assert(model.objects.has('CommercialMilestoneStatusLog'));
+  assert(model.objects.has('CommunicationIntake'));
+  assert(model.objects.has('CommunicationIntakeTriageStateLog'));
+  assert(model.actions.has('IngestCommunicationIntake'));
+  assert(model.actions.has('TriageCommunicationIntake'));
+  assert(model.functions.has('ListPendingCommunicationIntakes'));
   assert(model.actions.has('MergeScenarioProposal'));
   assert(model.actions.has('SubmitScenarioReviewForMerge'));
   assert(model.actions.has('ApproveAndMergeScenarioReview'));
@@ -178,13 +184,14 @@ try {
       .filter(o => o.machinery)
       .map(o => [o.apiName, o.machinery]),
   );
-  assert.equal(machByApi.size, 4);
+  assert.equal(machByApi.size, 5);
   for (const [procName, proc] of machByApi) {
     const nonTerminalWithDwell = proc.states.filter(s => !s.terminal && typeof s.dwellSeconds === 'number' && s.dwellSeconds > 0);
     assert(nonTerminalWithDwell.length > 0, `${procName} missing dwellSeconds on non-terminal states`);
     assert(proc.metrics?.node?.colors?.some(c => c.color === 'green'), `${procName} missing node metric colors`);
   }
   assert.equal(machByApi.get('CommitmentStateLog').subprocesses?.[0]?.process, 'CommercialMilestoneStatusLog');
+  assert.equal(machByApi.get('CommunicationIntakeTriageStateLog').subprocesses?.[0]?.process, 'DecisionStatusLog');
   assert(
     machByApi.get('CommercialMilestoneStatusLog').transitions.some(
       t => t.to === 'trigger_met' && t.execution?.requires?.[0]?.process === 'CommitmentStateLog',

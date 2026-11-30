@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import {
   commercialMilestoneMachinery,
   commitmentMachinery,
+  communicationIntakeMachinery,
   decisionMachinery,
   ontology,
   opportunityMachinery,
@@ -34,17 +35,19 @@ definition.interfaceTypes.push(structuredClone(scenarioInterface));
 definition.objectTypes.push(structuredClone(scenarioObjectType));
 definition.actionTypes.push(...structuredClone(scenarioReviewDefinitions), structuredClone(scenarioMergeAction));
 
-// Attach all 4 Machinery ProcessLogs & state machines
+// Attach all 5 Machinery ProcessLogs & state machines
 addProcessLogs(definition, [
   { type: 'Commitment', property: 'state' },
   { type: 'Decision', property: 'status' },
   { type: 'Opportunity', property: 'stage' },
   { type: 'CommercialMilestone', property: 'status' },
+  { type: 'CommunicationIntake', property: 'triageState' },
 ]);
 definition.objectTypes.find(type => type.apiName === 'CommitmentStateLog').machinery = commitmentMachinery;
 definition.objectTypes.find(type => type.apiName === 'DecisionStatusLog').machinery = decisionMachinery;
 definition.objectTypes.find(type => type.apiName === 'OpportunityStageLog').machinery = opportunityMachinery;
 definition.objectTypes.find(type => type.apiName === 'CommercialMilestoneStatusLog').machinery = commercialMilestoneMachinery;
+definition.objectTypes.find(type => type.apiName === 'CommunicationIntakeTriageStateLog').machinery = communicationIntakeMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

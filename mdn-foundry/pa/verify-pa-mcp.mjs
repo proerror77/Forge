@@ -1928,6 +1928,87 @@ try {
   }, 'token-crm-sync');
   assert.equal(crmOppAdv.status, 200, `crm_sync AdvanceOpportunityStage must be 200: ${JSON.stringify(crmOppAdv)}`);
 
+  // Phase 2 CommunicationIntake permissions:
+  // crm_sync can call IngestCommunicationIntake (200) and CANNOT call TriageCommunicationIntake (403);
+  // pa_readonly / pa_sales_readonly / pa_delivery_readonly / pa_curator CANNOT query CommunicationIntake (403);
+  // pa_executive_readonly & operator_reviewer CAN call ListPendingCommunicationIntakes (200).
+  const crmIntakeRes = await httpCall('/ontology/actions', {
+    action: 'IngestCommunicationIntake',
+    requestId: 'crm-sync-comm-intake-1',
+    input: {
+      channel: 'wechat',
+      sourceId: 'wx-pa-verify-msg-001',
+      occurredAt: '2026-11-29T09:00:00Z',
+      name: 'CRM 验证客户二期需求沟通线索',
+      projectKey: 'crm-verify-phase2',
+      peerLabel: 'CRM 验证客户负责人',
+      peerFingerprint: 'peer-0123456789abcdef',
+      topicSummary: '客户咨询二期 Agent 平台试点范围与交付报价排期',
+      relationshipClass: 'existing_client',
+      sellerSide: true,
+      actionableSales: true,
+      confidence: 88,
+      classifierMode: 'deterministic_rule',
+      ownerPerson: sonicRef,
+      matchedOrganization: crmOrgRef,
+      triageReason: '已匹配现有客户组织且包含明确试点与报价意图',
+    },
+  }, 'token-crm-sync');
+  assert.equal(crmIntakeRes.status, 200, `crm_sync IngestCommunicationIntake must be 200: ${JSON.stringify(crmIntakeRes)}`);
+  const crmIntakeRef = crmIntakeRes.data;
+  assert.equal(crmIntakeRef.type, 'CommunicationIntake');
+
+  // crm_sync CANNOT call TriageCommunicationIntake directly (HTTP & MCP -> 403)
+  const crmDenyTriageHttp = await httpCall('/ontology/actions', {
+    action: 'TriageCommunicationIntake',
+    requestId: 'crm-deny-triage-http',
+    input: { intake: crmIntakeRef },
+  }, 'token-crm-sync');
+  assert.equal(crmDenyTriageHttp.status, 403, `crm_sync HTTP TriageCommunicationIntake must be 403: ${JSON.stringify(crmDenyTriageHttp)}`);
+  const crmDenyTriageMcp = await mcpCrmSync.call('apply_ontology_action', {
+    action: 'TriageCommunicationIntake',
+    requestId: 'crm-deny-triage-mcp',
+    input: { intake: crmIntakeRef },
+  });
+  assert.equal(crmDenyTriageMcp.isError, true);
+  assert.equal(crmDenyTriageMcp.status, 403, `crm_sync MCP TriageCommunicationIntake must be 403: ${JSON.stringify(crmDenyTriageMcp)}`);
+
+  // pa_readonly / pa_sales_readonly / pa_delivery_readonly / pa_curator CANNOT query CommunicationIntake or TriageStateLog (403)
+  for (const [label, tok, mcpCli] of [
+    ['pa_readonly(dots)', 'token-dots', mcpDots],
+    ['pa_sales_readonly', 'token-sales', mcpSales],
+    ['pa_delivery_readonly', 'token-delivery', mcpDelivery],
+    ['pa_curator', 'token-curator', mcpCurator],
+  ]) {
+    const denyIntakeHttp = await httpCall('/ontology/query', { query: { type: 'CommunicationIntake' } }, tok);
+    assert.equal(denyIntakeHttp.status, 403, `${label} HTTP query CommunicationIntake must be 403: ${JSON.stringify(denyIntakeHttp)}`);
+    const denyIntakeLogHttp = await httpCall('/ontology/query', { query: { type: 'CommunicationIntakeTriageStateLog' } }, tok);
+    assert.equal(denyIntakeLogHttp.status, 403, `${label} HTTP query CommunicationIntakeTriageStateLog must be 403: ${JSON.stringify(denyIntakeLogHttp)}`);
+    const denyIntakeMcp = await mcpCli.call('query_ontology', { query: { type: 'CommunicationIntake' } });
+    assert.equal(denyIntakeMcp.isError, true);
+    assert.equal(denyIntakeMcp.status, 403, `${label} MCP query CommunicationIntake must be 403: ${JSON.stringify(denyIntakeMcp)}`);
+    const denyListFnHttp = await httpCall('/ontology/functions', { function: 'ListPendingCommunicationIntakes', input: {} }, tok);
+    assert.equal(denyListFnHttp.status, 403, `${label} HTTP ListPendingCommunicationIntakes must be 403: ${JSON.stringify(denyListFnHttp)}`);
+  }
+
+  // pa_executive_readonly & operator_reviewer CAN call ListPendingCommunicationIntakes (200)
+  for (const [label, tok] of [
+    ['pa_executive_readonly', 'token-executive'],
+    ['operator_reviewer', 'token-reviewer'],
+  ]) {
+    const listIntakesRes = await httpCall('/ontology/functions', {
+      function: 'ListPendingCommunicationIntakes',
+      input: { triageState: 'ingested' },
+    }, tok);
+    assert.equal(listIntakesRes.status, 200, `${label} ListPendingCommunicationIntakes must be 200: ${JSON.stringify(listIntakesRes)}`);
+    if (label === 'pa_executive_readonly') {
+      assert.equal(listIntakesRes.data.totalCount, 1);
+      assert.equal(listIntakesRes.data.ingestedCount, 1);
+      assert.equal(listIntakesRes.data.items[0].id, crmIntakeRef.id);
+    }
+  }
+  verifiedCases.push('phase2-communication-intake-crm-ingest-200-triage-403-and-pa-isolation-403');
+
   // Verify crm_sync DENIED actions & objects -> 403
   for (const [action, input] of [
     ['RecordAcceptance', acceptanceAttemptInput],
@@ -1962,6 +2043,7 @@ try {
   assert.equal(sdkStatus.state, 'applied');
   assert.throws(() => crmSdk.actions.RecordAcceptance, ScopeBoundaryError);
   assert.throws(() => crmSdk.actions.UpdateOrganizationProfile, ScopeBoundaryError);
+  assert.throws(() => crmSdk.actions.TriageCommunicationIntake, ScopeBoundaryError);
   assert.throws(() => crmSdk.functions.GetExecutiveOverviewIncludingRestricted, ScopeBoundaryError);
 
   // Verify Accountable interface query returns authorized objects cleanly

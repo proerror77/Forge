@@ -75,13 +75,18 @@ const SYSTEM_OBJECT_TYPES = new Set([
   'DecisionStatusLog',
   'OpportunityStageLog',
   'CommercialMilestoneStatusLog',
+  'CommunicationIntakeTriageStateLog',
 ]);
 const SYSTEM_INTERFACE_TYPES = new Set(['Scenario', 'ProcessLog']);
-const PROCESS_LOG_TYPES = [
+const SEEDED_PROCESS_LOG_TYPES = [
   'CommitmentStateLog',
   'DecisionStatusLog',
   'OpportunityStageLog',
   'CommercialMilestoneStatusLog',
+];
+const PROCESS_LOG_TYPES = [
+  ...SEEDED_PROCESS_LOG_TYPES,
+  'CommunicationIntakeTriageStateLog',
 ];
 
 const CRM_ORG_SOURCE_FIELDS = [
@@ -662,15 +667,22 @@ try {
   }
 
   async function drainAutomation(owner = companyOwner) {
-    await db.query(`UPDATE ${db.schema}.object_rules SET last_scan = NULL WHERE owner = $1`, [owner]);
     let processScans = 0;
     let objectScans = 0;
     let workflowSteps = 0;
     let deliveredNotifications = 0;
-    while (await automation.scanProcessRules()) processScans += 1;
-    while (await automation.scanObjectRules()) objectScans += 1;
-    while (await automation.runOne()) workflowSteps += 1;
-    while (await notifications.deliverOne()) deliveredNotifications += 1;
+    for (let pass = 0; pass < 5; pass += 1) {
+      await db.query(`UPDATE ${db.schema}.object_rules SET last_scan = NULL WHERE owner = $1`, [owner]);
+      let passWorkflowSteps = 0;
+      let passNotifications = 0;
+      while (await automation.scanProcessRules()) processScans += 1;
+      while (await automation.scanObjectRules()) objectScans += 1;
+      while (await automation.runOne()) passWorkflowSteps += 1;
+      while (await notifications.deliverOne()) passNotifications += 1;
+      workflowSteps += passWorkflowSteps;
+      deliveredNotifications += passNotifications;
+      if (passWorkflowSteps === 0 && passNotifications === 0) break;
+    }
     return { processScans, objectScans, workflowSteps, deliveredNotifications };
   }
 
@@ -805,9 +817,9 @@ try {
     if (sp.renderHints) assertValidRenderHints(sp.renderHints, `sharedProperty:${sp.apiName}`);
   }
 
-  // 1b. All 15 Business ObjectTypes have valid typeClasses + key property format & renderHints
+  // 1b. All 16 Business ObjectTypes have valid typeClasses + key property format & renderHints
   const businessObjects = compiledOntology.objectTypes.filter(o => !SYSTEM_OBJECT_TYPES.has(o.apiName));
-  assert.equal(businessObjects.length, 15, 'MDNCompany 必须包含全部 15 个业务 ObjectType');
+  assert.equal(businessObjects.length, 16, 'MDNCompany 必须包含全部 16 个业务 ObjectType');
   let formattedPropertyCount = 0;
   let hintedPropertyCount = 0;
   let prominentPropertyCount = 0;
@@ -961,6 +973,15 @@ try {
     `CommitmentStateLog 必须声明指向 CommercialMilestoneStatusLog 的 subprocesses`,
   );
 
+  // Assert subprocesses on CommunicationIntakeTriageStateLog -> DecisionStatusLog
+  const commIntakeProcRef = processItemsByType.get('CommunicationIntakeTriageStateLog').reference;
+  assert(
+    (commIntakeProcRef.subprocesses ?? []).some(
+      sp => sp.process === 'DecisionStatusLog' && sp.link === 'escalatedDecision',
+    ),
+    `CommunicationIntakeTriageStateLog 必须声明指向 DecisionStatusLog 的 subprocesses`,
+  );
+
   const milestoneProcRef = processItemsByType.get('CommercialMilestoneStatusLog').reference;
   const gatedTriggerMetEdge = (milestoneProcRef.transitions ?? []).find(
     t => t.from === 'scheduled' && t.to === 'trigger_met',
@@ -1106,12 +1127,13 @@ try {
   assert.equal(gateMsAfter.properties.status, 'trigger_met');
   verifiedCases.push('cap2-machinery-cross-process-gating-live-proof');
 
-  // 2b. LIVE COLOR-BAND METRICS & SUBPROCESS ALIGNMENT PROOF across all 4 Machinery processes
+  // 2b. LIVE COLOR-BAND METRICS & SUBPROCESS ALIGNMENT PROOF across the 4 seeded Machinery processes
+  //     (CommunicationIntakeTriageStateLog live analysis & DecisionStatusLog alignment are proven in Phase 2 Intake E2E below)
   const windowFrom = new Date(Date.now() - 30 * 86_400_000).toISOString();
   const windowTo = new Date(Date.now() + 60_000).toISOString();
   const analysisByProcess = {};
 
-  for (const logType of PROCESS_LOG_TYPES) {
+  for (const logType of SEEDED_PROCESS_LOG_TYPES) {
     const analysis = await operatorClient.service('machinery_analysis', {
       type: logType,
       from: windowFrom,
@@ -1450,6 +1472,248 @@ try {
   assert.equal(stale.properties.salesFollowUpApplied, false);
   assert.equal(stale.properties.leadProcessing, 'applied');
   verifiedCases.push('crm-sales-signal-auto-lead-reply-and-replay');
+
+  // =========================================================================
+  // PHASE 2: Promptless Communication Intake & Ontology-Native Automate Triage
+  //          (Noise Archive, TWO-HOP Signal->Opportunity Chain, Decision Escalation + Notification + Alignment, 403 Guard)
+  // =========================================================================
+  const commIntakeScopedProvision = await provisionAdvancedCapabilities({
+    baseUrl,
+    token: 'token-operator',
+    commIntakeOnly: true,
+  });
+  assert.deepEqual(
+    commIntakeScopedProvision.workflows.map(w => w.name),
+    ['ProcessCrmSalesSignal', 'TriageCommunicationIntakeWorkflow'],
+  );
+  assert(commIntakeScopedProvision.workflows.every(w => w.saveAction === 'unchanged'));
+  assert(commIntakeScopedProvision.rules.every(r => r.action === 'unchanged'));
+  assert(
+    (provisionRun1.automate.machineryBindings.CommunicationIntakeTriageStateLog ?? []).some(
+      b => b.name === CAPABILITY_RESOURCE_IDS.rules.communicationIntakeEscalatedNotification,
+    ),
+    'machineryBindings 应包含 CommunicationIntakeTriageStateLog 通知规则绑定',
+  );
+
+  // Branch 1: Noise (ads) -> Automate archives without emitting Evidence or Decision
+  const noiseIntakeRef = await crmSignalClient.action('IngestCommunicationIntake', 'p2-intake-noise-1', {
+    channel: 'feishu_mail',
+    sourceId: 'mail-ads-promo-001',
+    occurredAt: '2026-11-30T01:00:00Z',
+    name: '季度云资源促销广告通知',
+    projectKey: 'ads-promo-q4',
+    peerLabel: '某营销推广通道',
+    peerFingerprint: 'peer-aaaa1111bbbb2222',
+    topicSummary: '营销推广活动与折扣广告，无真实商务合作需求',
+    relationshipClass: 'ads',
+    sellerSide: false,
+    actionableSales: false,
+    confidence: 95,
+    classifierMode: 'deterministic_rule',
+    ownerPerson: { type: 'Person', id: 'person-sonic' },
+    triageReason: '命中营销推广广告规则',
+  });
+  await drainAutomation(companyOwner);
+  const noiseIntakeAfter = await operatorClient.readOne('CommunicationIntake', noiseIntakeRef.id);
+  assert.equal(noiseIntakeAfter.properties.triageState, 'archived_noise');
+  assert.equal(
+    (await operatorClient.queryAll({ type: 'Evidence', from: { object: noiseIntakeRef, link: 'emittedEvidence' } })).length,
+    0,
+    '噪音摄入单不得派生 Evidence',
+  );
+  assert.equal(
+    (await operatorClient.queryAll({ type: 'Decision', from: { object: noiseIntakeRef, link: 'escalatedDecision' } })).length,
+    0,
+    '噪音摄入单不得升级 Decision',
+  );
+
+  // Branch 2: Qualified seller-side client inquiry -> TWO-HOP Automate:
+  //   PendingCommunicationIntakeTriageRule -> TriageCommunicationIntakeWorkflow
+  //   -> PendingCrmSalesSignal -> ProcessCrmSalesSignal -> Opportunity(salesFollowUpOwned: true)
+  const qualifiedIntakeInput = {
+    channel: 'wechat',
+    sourceId: 'wx-nova-phase2-001',
+    occurredAt: '2026-11-30T02:00:00Z',
+    name: 'NOVA 二期企业级智能体工作流试点商务推进',
+    projectKey: 'nova-phase2-promptless-intake',
+    peerLabel: 'NOVA 技术负责人',
+    peerFingerprint: 'peer-1111222233334444',
+    topicSummary: '客户确认二期智能体工作流范围并约本周评审报价与交付排期',
+    relationshipClass: 'existing_client',
+    sellerSide: true,
+    actionableSales: true,
+    confidence: 92,
+    classifierMode: 'deterministic_rule',
+    ownerPerson: { type: 'Person', id: 'person-sonic' },
+    matchedOrganization: { type: 'Organization', id: 'org-acc_recvk7RE13eb36' },
+    proposedNextAction: '提交 NOVA 二期智能体工作流 SOW 报价单并安排周四联调评审',
+    triageReason: '已匹配现网客户组织 NOVA，置信度 92%，存在明确报价推进动作',
+  };
+  const qualifiedIntakeRef = await crmSignalClient.action(
+    'IngestCommunicationIntake',
+    'p2-intake-qualified-1',
+    qualifiedIntakeInput,
+  );
+  // Idempotent replay with identical payload succeeds (200); mismatched replay fails
+  await crmSignalClient.action(
+    'IngestCommunicationIntake',
+    'p2-intake-qualified-1-replay',
+    qualifiedIntakeInput,
+  );
+  const tamperedIntakeReplay = await crmSignalClient.actionRaw(
+    'IngestCommunicationIntake',
+    'p2-intake-qualified-1-tamper',
+    { ...qualifiedIntakeInput, topicSummary: '篡改后的摘要内容' },
+  );
+  assert(
+    tamperedIntakeReplay.status >= 400,
+    `重放不一致内容必须被拒绝，收到 ${tamperedIntakeReplay.status}`,
+  );
+
+  await drainAutomation(companyOwner);
+  const qualifiedIntakeAfter = await operatorClient.readOne('CommunicationIntake', qualifiedIntakeRef.id);
+  assert.equal(qualifiedIntakeAfter.properties.triageState, 'signal_submitted');
+  const emittedEvidences = await operatorClient.queryAll({
+    type: 'Evidence',
+    from: { object: qualifiedIntakeRef, link: 'emittedEvidence' },
+  });
+  assert.equal(emittedEvidences.length, 1, '合格商务线索必须派生唯一 Evidence');
+  assert.equal(emittedEvidences[0].properties.leadProcessing, 'applied');
+  assert.equal(emittedEvidences[0].properties.salesFollowUpApplied, true);
+
+  const autoChainedOpps = await operatorClient.queryAll({
+    type: 'Opportunity',
+    from: { object: emittedEvidences[0].ref, link: 'opportunity' },
+  });
+  assert.equal(autoChainedOpps.length, 1, '两跳 Automate 必须自动创建并关联商机 Opportunity');
+  assert.equal(autoChainedOpps[0].properties.stage, 'lead');
+  assert.equal(
+    autoChainedOpps[0].properties.nextAction,
+    '提交 NOVA 二期智能体工作流 SOW 报价单并安排周四联调评审',
+  );
+  assert.equal(autoChainedOpps[0].properties.salesFollowUpOwned, true);
+
+  // Follow-up reply targeting existing Opportunity with targetOpportunityRevision updates it via TWO-HOP Automate
+  const replyIntakeRef = await crmSignalClient.action('IngestCommunicationIntake', 'p2-intake-qualified-reply-2', {
+    ...qualifiedIntakeInput,
+    channel: 'gmail',
+    sourceId: 'gmail-nova-phase2-reply-002',
+    occurredAt: '2026-11-30T02:30:00Z',
+    topicSummary: '客户邮件回复确认周四下午评审并请附带一期验收里程碑映射',
+    matchedOpportunity: autoChainedOpps[0].ref,
+    proposedNextAction: '发送含里程碑映射的 NOVA 二期终版报价包并锁定周四评审',
+    targetOpportunityRevision: autoChainedOpps[0].revision,
+  });
+  await drainAutomation(companyOwner);
+  const replyIntakeAfter = await operatorClient.readOne('CommunicationIntake', replyIntakeRef.id);
+  assert.equal(replyIntakeAfter.properties.triageState, 'signal_submitted');
+  const updatedChainedOpp = await operatorClient.readOne('Opportunity', autoChainedOpps[0].ref.id);
+  assert.equal(
+    updatedChainedOpp.properties.nextAction,
+    '发送含里程碑映射的 NOVA 二期终版报价包并锁定周四评审',
+  );
+  assert.equal(updatedChainedOpp.properties.salesFollowUpOwned, true);
+
+  // Branch 3: Ambiguous / unmatched business signal -> decision_escalated + Decision + Machinery Alignment + Notification
+  const ambiguousIntakeRef = await crmSignalClient.action('IngestCommunicationIntake', 'p2-intake-ambiguous-1', {
+    channel: 'feishu_im',
+    sourceId: 'feishu-im-ambiguous-001',
+    occurredAt: '2026-11-30T03:00:00Z',
+    name: '未归户跨渠道潜在企业 AI 转型咨询',
+    projectKey: 'ambiguous-ai-advisory',
+    peerLabel: '某物流科技对接群',
+    peerFingerprint: 'peer-5555666677778888',
+    topicSummary: '对方询问企业 Agent 治理顾问服务但主体与已有客户简称存在歧义',
+    relationshipClass: 'ambiguous',
+    sellerSide: true,
+    actionableSales: true,
+    confidence: 55,
+    classifierMode: 'deterministic_rule',
+    ownerPerson: { type: 'Person', id: 'person-sonic' },
+    triageReason: '置信度低于 70 且未匹配唯一组织，需人工会诊归户',
+  });
+  await drainAutomation(companyOwner);
+  const ambiguousIntakeAfter = await operatorClient.readOne('CommunicationIntake', ambiguousIntakeRef.id);
+  assert.equal(ambiguousIntakeAfter.properties.triageState, 'decision_escalated');
+
+  const escalatedDecisions = await operatorClient.queryAll({
+    type: 'Decision',
+    from: { object: ambiguousIntakeRef, link: 'escalatedDecision' },
+  });
+  assert.equal(escalatedDecisions.length, 1, '歧义线索必须升级生成唯一待决 Decision');
+  assert(escalatedDecisions[0].ref.id.startsWith('dec-intake-'));
+  assert.equal(escalatedDecisions[0].properties.status, 'pending');
+  assert(escalatedDecisions[0].properties.name.startsWith('[沟通会诊] '));
+  const deciders = await operatorClient.queryAll({
+    type: 'Person',
+    from: { object: escalatedDecisions[0].ref, link: 'deciderPerson' },
+  });
+  assert.deepEqual(deciders.map(d => d.ref.id), ['person-sonic']);
+
+  // Verify CommunicationIntakeTriageStateLog machinery_analysis (cases, color bands, dwellSeconds, DecisionStatusLog alignment!)
+  const commIntakeAnalysis = await operatorClient.service('machinery_analysis', {
+    type: 'CommunicationIntakeTriageStateLog',
+    from: windowFrom,
+    to: new Date(Date.now() + 60_000).toISOString(),
+    view: { kind: 'duration', scope: 'current' },
+  });
+  assert(commIntakeAnalysis.casesTotal >= 3, `CommunicationIntakeTriageStateLog 至少应包含 3 个分诊案例，实际 ${commIntakeAnalysis.casesTotal}`);
+  assert(
+    (commIntakeAnalysis.states ?? []).some(s => typeof s.dwellSeconds === 'number' && s.dwellSeconds > 0),
+    'CommunicationIntakeTriageStateLog machinery_analysis.states 必须携带 dwellSeconds',
+  );
+  const intakeNodeValues = (commIntakeAnalysis.metrics?.node?.values ?? []).filter(v => v.cases > 0);
+  assert(intakeNodeValues.length >= 3, '应覆盖 archived_noise / signal_submitted / decision_escalated 三个分诊状态指标');
+  for (const entry of intakeNodeValues) {
+    assert(['green', 'amber', 'red'].includes(entry.color));
+  }
+  const intakeAlignment = commIntakeAnalysis.alignment ?? [];
+  assert(
+    intakeAlignment.some(
+      a =>
+        a.process === 'DecisionStatusLog' &&
+        a.link === 'escalatedDecision' &&
+        a.states.some(s => s.state === 'decision_escalated' && s.with.some(w => w.state === 'pending')),
+    ),
+    `CommunicationIntakeTriageStateLog machinery_analysis 必须返回与 DecisionStatusLog 的父子对齐矩阵: ${JSON.stringify(intakeAlignment)}`,
+  );
+
+  // Verify CommunicationIntakeEscalatedNotificationRule delivered a Process Notification!
+  const intakeNotifs = await operatorClient.service('process_notifications', {
+    unread: true,
+    limit: 50,
+  });
+  const escalatedNotif = (intakeNotifs.items ?? []).find(
+    n =>
+      n.object?.id === ambiguousIntakeRef.id &&
+      n.process?.type === 'CommunicationIntakeTriageStateLog' &&
+      n.process?.to === 'decision_escalated',
+  );
+  assert(
+    escalatedNotif,
+    `CommunicationIntakeEscalatedNotificationRule 必须送达 decision_escalated 流程通知: ${JSON.stringify(intakeNotifs.items)}`,
+  );
+
+  // Verify ListPendingCommunicationIntakes read-only function counts & items
+  const listedIntakes = await operatorClient.fn('ListPendingCommunicationIntakes', {});
+  assert.equal(listedIntakes.totalCount, 4);
+  assert.equal(listedIntakes.ingestedCount, 0);
+  assert.equal(listedIntakes.signalSubmittedCount, 2);
+  assert.equal(listedIntakes.decisionEscalatedCount, 1);
+  assert.equal(listedIntakes.archivedNoiseCount, 1);
+
+  // Branch 4: Security gate — token-crm calling TriageCommunicationIntake directly MUST return 403!
+  const crmDirectTriageDeny = await crmSignalClient.actionRaw(
+    'TriageCommunicationIntake',
+    'p2-deny-crm-direct-triage',
+    { intake: ambiguousIntakeRef },
+  );
+  assert.equal(
+    crmDirectTriageDeny.status,
+    403,
+    `crm_sync 直接调用 TriageCommunicationIntake 必须返回 403，实际 ${crmDirectTriageDeny.status}`,
+  );
+  verifiedCases.push('comm-intake-promptless-automate-triage-3-branches');
 
   const publishedWfs = await operatorClient.service('published_workflows', {});
   const blockedTriagePub = (publishedWfs.items ?? []).find(

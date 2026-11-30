@@ -77,6 +77,21 @@ const disclosureLevel = choices('company_internal', 'executive_only', 'partner_s
 const summaryKind = choices('milestone', 'blocker', 'risk', 'release', 'status_snapshot');
 const summaryStatus = choices('active', 'stale', 'revoked');
 const milestoneStatus = choices('scheduled', 'trigger_met', 'invoiced', 'paid', 'disputed', 'waived');
+const commChannel = choices('wechat', 'feishu_im', 'feishu_mail', 'gmail');
+const commTriageState = choices('ingested', 'signal_submitted', 'decision_escalated', 'archived_noise');
+const commRelationshipClass = choices(
+  'existing_client',
+  'lead',
+  'vendor_partner',
+  'delivery_issue',
+  'ads',
+  'personal',
+  'service',
+  'internal',
+  'ambiguous',
+  'unknown',
+);
+const commClassifierMode = choices('deterministic_rule', 'override_rule', 'jev_structured', 'manual');
 
 const record = (properties, optional = []) => ({
   type: 'object',
@@ -411,7 +426,7 @@ const object = (apiName, displayName, description, properties, interfaces = {}, 
 });
 
 // ---------------------------------------------------------------------------
-// Business Object Types (15)
+// Business Object Types (16)
 // ---------------------------------------------------------------------------
 
 const objects = [
@@ -760,6 +775,44 @@ const objects = [
     ],
     renderHints: { prominent: true, group: 'commercial', icon: 'dollar-sign' },
   }),
+
+  object('CommunicationIntake', '沟通线索摄入单', '跨渠道脱敏沟通线索摄入与本体自动分诊载体（归档噪音 / 派发商务信号 / 升级待决事项）', {
+    channel: prop('来源沟通渠道', commChannel, true, statusMeta('intake', true)),
+    triageState: prop('本体自动分诊状态', commTriageState, true, statusMeta('intake', true)),
+    relationshipClass: prop('沟通对象关系类别', commRelationshipClass, true, statusMeta('intake', true)),
+    sellerSide: prop('是否为卖方商务角色', bool, true, { renderHints: { prominent: true, group: 'intake' } }),
+    actionableSales: prop('是否包含可推进商机信号', bool, true, { renderHints: { prominent: true, group: 'intake' } }),
+    confidence: prop('分类置信度（0-100）', percentage, true, {
+      typeClasses: [
+        { kind: 'hubble', name: 'percentage' },
+        { kind: 'metric', name: 'confidence' },
+      ],
+      format: { kind: 'number', locale: 'zh-CN', minimumFractionDigits: 0, maximumFractionDigits: 1 },
+      renderHints: { prominent: true, unit: '%', group: 'intake' },
+    }),
+    projectKey: prop('项目归户稳定键', key, true, { renderHints: { group: 'intake' } }),
+    peerLabel: prop('脱敏对方或群组显示标签', text, true, { renderHints: { prominent: true, group: 'intake' } }),
+    peerFingerprint: prop('对方身份脱敏指纹', key, true, { renderHints: { group: 'provenance' } }),
+    topicSummary: prop('脱敏一句话业务摘要', text, true, { renderHints: { prominent: true, group: 'intake' } }),
+    classifierMode: prop('分类器判定模式', commClassifierMode, true, statusMeta('intake', false)),
+    dataScope: prop('数据披露范围', dataScope, true, statusMeta('security', false)),
+    proposedNextAction: prop('建议商机下一步动作（脱敏）', text, false, { renderHints: { group: 'execution' } }),
+    targetOpportunityRevision: prop('匹配时的目标商机修订号', revision, false, { renderHints: { group: 'provenance' } }),
+    triageReason: prop('采集侧分类依据说明', text, false, { renderHints: { group: 'intake' } }),
+    triageOutcome: prop('本体分诊结果摘要', text, false, { renderHints: { prominent: true, group: 'intake' } }),
+    ...provenanceProperties,
+  }, {
+    ProvenanceTracked: provenanceInterfaceMapping(),
+    Accountable: accountableInterfaceMapping('ownerPerson'),
+  }, {
+    typeClasses: [
+      { kind: 'domain', name: 'commercial' },
+      { kind: 'lifecycle', name: 'machinery-managed' },
+      { kind: 'role', name: 'intake' },
+      { kind: 'security', name: 'restricted-intake' },
+    ],
+    renderHints: { prominent: true, group: 'commercial', icon: 'inbox' },
+  }),
 ];
 
 export const businessObjectTypeNames = objects.map(item => item.apiName);
@@ -772,8 +825,8 @@ export const typeGroups = [
   {
     apiName: 'CrmMasterData',
     displayName: 'CRM 关系与商机主数据',
-    description: '外部 CRM 同步与人工核实的组织、联系人、商机与接触证据',
-    objectTypes: ['Organization', 'Person', 'Opportunity', 'Evidence'],
+    description: '外部 CRM 同步与人工核实的组织、联系人、商机、接触证据与跨渠道沟通线索摄入单',
+    objectTypes: ['Organization', 'Person', 'Opportunity', 'Evidence', 'CommunicationIntake'],
   },
   {
     apiName: 'DeliveryGovernance',
@@ -802,12 +855,12 @@ export const typeGroups = [
 ];
 
 // ---------------------------------------------------------------------------
-// Link Types (48 explicit typed graph relationships — zero string pseudo-FKs)
+// Link Types (53 explicit typed graph relationships — zero string pseudo-FKs)
 // ---------------------------------------------------------------------------
 
 function classifyLink(apiName, fromType, toType) {
   if (toType === 'Person' || fromType === 'Person') {
-    const isAccountable = /(?:Owner|Decider|Maintainer|Reviewer)Person$/.test(apiName);
+    const isAccountable = /(?:(?:Owner|Decider|Maintainer|Reviewer)Person|IntakeOwner)$/.test(apiName);
     return {
       typeClasses: [
         { kind: 'domain', name: isAccountable ? 'governance' : 'crm' },
@@ -823,6 +876,15 @@ function classifyLink(apiName, fromType, toType) {
         { kind: 'role', name: 'lineage' },
       ],
       renderHints: { prominent: true, category: 'evidence' },
+    };
+  }
+  if (fromType === 'CommunicationIntake' || toType === 'CommunicationIntake') {
+    return {
+      typeClasses: [
+        { kind: 'domain', name: 'commercial' },
+        { kind: 'role', name: toType === 'Decision' ? 'intake-escalation' : 'intake-routing' },
+      ],
+      renderHints: { prominent: true, category: 'intake' },
     };
   }
   if (apiName.startsWith('DependencyBlocked')) {
@@ -938,6 +1000,13 @@ const links = [
   link('AssetOwnerOrg', '公司资产所有者规范组织', 'Asset', 'ownerOrg', 'Organization', 'ownedAssets'),
   link('AssetMaintainerPerson', '公司资产维护责任人规范联系人', 'Asset', 'maintainerPerson', 'Person', 'maintainedAssets'),
   link('ReviewReviewerPerson', '验收结论作出人规范联系人', 'AcceptanceReview', 'reviewerPerson', 'Person', 'acceptanceReviews'),
+
+  // Promptless Communication Intake & Ontology-Native Triage links (5 links)
+  link('CommunicationIntakeOrganization', '沟通线索摄入单匹配的组织', 'CommunicationIntake', 'matchedOrganization', 'Organization', 'communicationIntakes'),
+  link('CommunicationIntakeOpportunity', '沟通线索摄入单匹配的商机', 'CommunicationIntake', 'matchedOpportunity', 'Opportunity', 'communicationIntakes'),
+  link('CommunicationIntakeOwner', '沟通线索摄入单责任人', 'CommunicationIntake', 'ownerPerson', 'Person', 'communicationIntakes'),
+  link('CommunicationIntakeEvidence', '沟通线索摄入单派生的商务信号证据', 'CommunicationIntake', 'emittedEvidence', 'Evidence', 'sourceIntake'),
+  link('CommunicationIntakeDecision', '沟通线索摄入单升级的待决事项', 'CommunicationIntake', 'escalatedDecision', 'Decision', 'sourceIntakes'),
 ];
 
 export const businessLinkTypeNames = links.map(item => item.apiName);
@@ -1190,6 +1259,33 @@ const operations = [
   ['ApplyCrmSalesSignal', '将已归户的商务信号关联到已有商机或登记为线索', {
     evidence: ref('Evidence'),
   }, [], { evidence: 'Evidence' }],
+
+  ['IngestCommunicationIntake', '摄入跨渠道脱敏沟通线索单（幂等重放保护，交由本体 Automate 自动分诊）', {
+    channel: commChannel,
+    sourceId: id,
+    occurredAt: timestamp,
+    name: text,
+    projectKey: key,
+    peerLabel: text,
+    peerFingerprint: key,
+    topicSummary: text,
+    relationshipClass: commRelationshipClass,
+    sellerSide: bool,
+    actionableSales: bool,
+    confidence: percentage,
+    classifierMode: commClassifierMode,
+    ownerPerson: ref('Person'),
+    matchedOrganization: ref('Organization'),
+    matchedOpportunity: ref('Opportunity'),
+    proposedNextAction: text,
+    targetOpportunityRevision: revision,
+    triageReason: text,
+  }, ['matchedOrganization', 'matchedOpportunity', 'proposedNextAction', 'targetOpportunityRevision', 'triageReason'], {
+    ownerPerson: 'Person',
+  }],
+  ['TriageCommunicationIntake', '按本体确定性规则自动分诊已摄入的沟通线索单（归档噪音 / 派发商务信号 / 升级待决事项）', {
+    intake: ref('CommunicationIntake'),
+  }, [], { intake: 'CommunicationIntake' }],
 
   ['RecordEvidence', '独立登记可追溯证据（如 CRM 接触活动、发件记录、POC 学习或交接演练）并关联组织/商机', {
     id: key, name: text, kind: evidenceKind, sourceRef: text, sourceVersion: text, occurredAt: timestamp,
@@ -1561,6 +1657,46 @@ const executiveOverviewResult = record({
   pendingCommercialMilestonesCount: { type: 'integer', minimum: 0 },
 });
 
+const communicationIntakeItem = record({
+  id,
+  ref: ref('CommunicationIntake'),
+  name: text,
+  channel: commChannel,
+  triageState: commTriageState,
+  relationshipClass: commRelationshipClass,
+  sellerSide: bool,
+  actionableSales: bool,
+  confidence: percentage,
+  projectKey: key,
+  peerLabel: text,
+  peerFingerprint: key,
+  topicSummary: text,
+  classifierMode: commClassifierMode,
+  occurredAt: nullableText,
+  proposedNextAction: nullableText,
+  triageReason: nullableText,
+  triageOutcome: nullableText,
+  matchedOrganizationId: nullableText,
+  matchedOrganizationRef: nullableRef('Organization'),
+  matchedOrganizationName: nullableText,
+  matchedOpportunityId: nullableText,
+  matchedOpportunityRef: nullableRef('Opportunity'),
+  matchedOpportunityName: nullableText,
+  emittedEvidenceId: nullableText,
+  emittedEvidenceRef: nullableRef('Evidence'),
+  escalatedDecisionId: nullableText,
+  escalatedDecisionRef: nullableRef('Decision'),
+  revision,
+});
+const pendingCommunicationIntakesResult = record({
+  totalCount: { type: 'integer', minimum: 0 },
+  ingestedCount: { type: 'integer', minimum: 0 },
+  signalSubmittedCount: { type: 'integer', minimum: 0 },
+  decisionEscalatedCount: { type: 'integer', minimum: 0 },
+  archivedNoiseCount: { type: 'integer', minimum: 0 },
+  items: { type: 'array', items: communicationIntakeItem },
+});
+
 const readQueries = [
   {
     apiName: 'ListPendingDecisions',
@@ -1612,10 +1748,17 @@ const readQueries = [
     parameters: executiveOverviewParams,
     returns: executiveOverviewResult,
   },
+  {
+    apiName: 'ListPendingCommunicationIntakes',
+    description: '按分诊状态与渠道批量查询跨渠道沟通线索摄入单及关联组织/商机/派生证据/升级待决事项',
+    parameters: record({ triageState: commTriageState, channel: commChannel }, ['triageState', 'channel']),
+    returns: pendingCommunicationIntakesResult,
+    edits: false,
+  },
 ];
 
 // ---------------------------------------------------------------------------
-// Machinery State Machines (4 ProcessLogs; SLA dwellSeconds, subprocesses, cross-process requires & color-band metrics)
+// Machinery State Machines (5 ProcessLogs; SLA dwellSeconds, subprocesses, cross-process requires & color-band metrics)
 // ---------------------------------------------------------------------------
 
 const COMMITMENT_DWELL_SECONDS = {
@@ -1823,6 +1966,55 @@ export const commercialMilestoneMachinery = {
   },
 };
 
+const COMMUNICATION_INTAKE_DWELL_SECONDS = {
+  ingested: 1800,             // 30m triage SLA
+  decision_escalated: 172800, // 48h consultation SLA
+};
+
+const COMMUNICATION_INTAKE_TERMINAL_STATES = new Set(['signal_submitted', 'archived_noise']);
+
+export const communicationIntakeMachinery = {
+  states: commTriageState.enum.map(name => ({
+    name,
+    ...(COMMUNICATION_INTAKE_TERMINAL_STATES.has(name)
+      ? { terminal: true }
+      : { dwellSeconds: COMMUNICATION_INTAKE_DWELL_SECONDS[name] ?? 1800 }),
+  })),
+  transitions: [
+    { from: null, to: 'ingested', action: 'IngestCommunicationIntake' },
+    { from: 'ingested', to: 'signal_submitted', action: 'TriageCommunicationIntake', execution: { subject: 'intake' } },
+    { from: 'ingested', to: 'decision_escalated', action: 'TriageCommunicationIntake', execution: { subject: 'intake' } },
+    { from: 'ingested', to: 'archived_noise', action: 'TriageCommunicationIntake', execution: { subject: 'intake' } },
+  ],
+  subprocesses: [
+    { link: 'escalatedDecision', process: 'DecisionStatusLog' },
+  ],
+  metrics: {
+    node: {
+      label: '分诊阶段线索数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '条',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 3, color: 'amber' },
+        { min: 8, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '线索分诊流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 5, color: 'amber' },
+        { min: 15, color: 'red' },
+      ],
+    },
+  },
+};
+
 const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'RecordAcceptance',
   'ResolveDecision',
@@ -1836,26 +2028,31 @@ const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'RegisterAsset',
   'MarkProjectSummaryStale',
   'RevokeProjectSummary',
+  'TriageCommunicationIntake',
 ]);
 
 function classifyAction(apiName) {
-  const domain = /(?:Organization|Person|Opportunity|Crm)/.test(apiName)
-    ? 'crm'
-    : /(?:CommercialMilestone|Asset)/.test(apiName)
-      ? 'commercial'
-      : /(?:ProjectSummary)/.test(apiName)
-        ? 'federation'
-        : /(?:Decision)/.test(apiName)
-          ? 'governance'
-          : 'delivery';
+  const domain = /(?:CommunicationIntake)/.test(apiName)
+    ? 'commercial'
+    : /(?:Organization|Person|Opportunity|Crm)/.test(apiName)
+      ? 'crm'
+      : /(?:CommercialMilestone|Asset)/.test(apiName)
+        ? 'commercial'
+        : /(?:ProjectSummary)/.test(apiName)
+          ? 'federation'
+          : /(?:Decision)/.test(apiName)
+            ? 'governance'
+            : 'delivery';
 
   const actionKind = apiName === 'LinkCrmRelationships'
     ? 'relationship-sync'
-    : /^(?:Advance|Submit|Resolve|RecordAcceptance|Mark|Revoke|Merge)/.test(apiName)
-      ? 'state-transition'
-      : /^Update/.test(apiName)
-        ? 'profile-update'
-        : 'registration';
+    : /^Ingest/.test(apiName)
+      ? 'intake-ingestion'
+      : /^(?:Advance|Submit|Resolve|RecordAcceptance|Mark|Revoke|Merge|Triage)/.test(apiName)
+        ? 'state-transition'
+        : /^Update/.test(apiName)
+          ? 'profile-update'
+          : 'registration';
 
   const exclusive = OPERATOR_EXCLUSIVE_ACTIONS.has(apiName);
   return {
