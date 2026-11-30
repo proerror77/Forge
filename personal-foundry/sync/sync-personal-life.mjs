@@ -19,6 +19,19 @@ const NOISE_CHAT_RE =
 
 const XML_SNIPPET_RE = /<\?xml|<msg>|local_id=\d+\)/i;
 
+const GMAIL_NOISE_RE =
+  /(验证码|verification\s*code|one-time\s*password|\bOTP\b|security\s*alert|new\s*sign-?in|登录提醒|安全提醒|密码重置|reset\s*your\s*password|newsletter|digest|unsubscribe|退订|促销|优惠券|账单通知|payment\s*failed|invoice\s*ready|receipt\s*from\s*(?:cursor|stripe|apple|openai)|github\s*actions|workflow\s*run|dependabot)/i;
+
+const GMAIL_BOOKING_KEEP_RE =
+  /(flight|itinerary|boarding|hotel|reservation|booking|check-?in|ticket|concert|appointment|机票|航班|酒店|预订|预约|订座|门票|行程单|出票)/i;
+
+const GMAIL_NOREPLY_RE =
+  /(?:no-?reply|donotreply|mailer-daemon|notifications?|alerts?|billing|newsletter|marketing|digest|bounce|support@.*(?:google|apple|github|stripe|openai|aliyun|cursor))/i;
+
+const DEFAULT_GWS_BRIDGE_PATH =
+  process.env.MDN_GWS_BRIDGE_PATH ||
+  join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
+
 const SUBAGENT_OR_NOISE_AI_PROMPT_RE =
   /^\s*(?:\[Task Monitor\]|You are the swarm monitor|Verify Gate|Run unit tests only)/i;
 
@@ -232,9 +245,11 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       return items;
     },
     async applyAction(action, requestId, input) {
-      const res = await call('/ontology/actions', { action, requestId, input });
+      const contentHash = sha256Hex(JSON.stringify(input ?? {})).slice(0, 14);
+      const safeReqId = `${String(requestId).slice(0, 100)}-${contentHash}`;
+      const res = await call('/ontology/actions', { action, requestId: safeReqId, input });
       if (res.status !== 200) {
-        throw new Error(`action(${action}, ${requestId}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+        throw new Error(`action(${action}, ${safeReqId}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       }
       return res.data;
     },
@@ -309,6 +324,7 @@ async function runCmd(cmd, args, timeoutMs = 45_000) {
       env: {
         ...process.env,
         PATH: merged,
+        GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND: 'file',
         LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
         LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
       },
@@ -503,6 +519,173 @@ async function collectFeishuCalendarAndTasksChannel(nowDate) {
     calendarEvents,
     openTasks,
   };
+}
+
+function parseEmailAddressHeader(rawHeader) {
+  const raw = String(rawHeader ?? '').trim();
+  const angle = raw.match(/^(.*?)<([^<>\s]+@[^<>\s]+)>/);
+  if (angle) {
+    const email = angle[2].trim().toLowerCase();
+    const displayName = angle[1].replace(/^["'\s]+|["'\s]+$/g, '').trim() || email.split('@')[0];
+    return { email, displayName };
+  }
+  const plain = raw.match(/([^\s<>]+@[^\s<>]+)/);
+  if (plain) {
+    const email = plain[1].trim().toLowerCase();
+    return { email, displayName: email.split('@')[0] };
+  }
+  return { email: null, displayName: raw.slice(0, 80) || '发件人' };
+}
+
+export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
+  if (!existsSync(DEFAULT_GWS_BRIDGE_PATH)) {
+    return { status: 'unavailable', error: 'gws_bridge.py not found', threads: [] };
+  }
+  const primaryQuery = `newer_than:${days}d -category:promotions -category:social -category:forums -category:updates`;
+  const bookingQuery = `newer_than:${days}d (reservation OR booking OR itinerary OR flight OR hotel OR ticket OR 机票 OR 酒店 OR 预约 OR 订座)`;
+
+  const [primaryRes, bookingRes] = await Promise.all([
+    runCmd(
+      'python3',
+      [
+        DEFAULT_GWS_BRIDGE_PATH,
+        'gmail',
+        'users',
+        'messages',
+        'list',
+        '--params',
+        JSON.stringify({ userId: 'me', q: primaryQuery, maxResults: 20 }),
+      ],
+      60_000,
+    ),
+    runCmd(
+      'python3',
+      [
+        DEFAULT_GWS_BRIDGE_PATH,
+        'gmail',
+        'users',
+        'messages',
+        'list',
+        '--params',
+        JSON.stringify({ userId: 'me', q: bookingQuery, maxResults: 12 }),
+      ],
+      60_000,
+    ),
+  ]);
+
+  if (!primaryRes.ok && !bookingRes.ok) {
+    return {
+      status: 'error',
+      error: (primaryRes.stderr || bookingRes.stderr).slice(0, 200),
+      threads: [],
+    };
+  }
+
+  const primaryMsgs = primaryRes.ok ? parseJsonBestEffort(primaryRes.stdout)?.messages ?? [] : [];
+  const bookingMsgs = bookingRes.ok ? parseJsonBestEffort(bookingRes.stdout)?.messages ?? [] : [];
+
+  // Deduplicate by message id, then inspect bounded subset and group by threadId
+  const seenMsgIds = new Set();
+  const orderedMsgs = [];
+  for (const m of [...primaryMsgs, ...bookingMsgs]) {
+    if (!m?.id || seenMsgIds.has(m.id)) continue;
+    seenMsgIds.add(m.id);
+    orderedMsgs.push(m);
+  }
+
+  const fetchedDetails = [];
+  const sampleMsgs = orderedMsgs.slice(0, Math.min(30, maxThreads * 2));
+  for (let i = 0; i < sampleMsgs.length; i += 4) {
+    const batch = sampleMsgs.slice(i, i + 4);
+    const results = await Promise.all(
+      batch.map(async m => {
+        const res = await runCmd(
+          'python3',
+          [
+            DEFAULT_GWS_BRIDGE_PATH,
+            'gmail',
+            'users',
+            'messages',
+            'get',
+            '--params',
+            JSON.stringify({
+              userId: 'me',
+              id: m.id,
+              format: 'metadata',
+              metadataHeaders: ['From', 'To', 'Subject', 'Date', 'List-Unsubscribe'],
+            }),
+          ],
+          35_000,
+        );
+        if (!res.ok) return null;
+        return parseJsonBestEffort(res.stdout);
+      }),
+    );
+    for (const d of results) {
+      if (d?.id) fetchedDetails.push(d);
+    }
+  }
+
+  const byThread = new Map();
+  for (const detail of fetchedDetails) {
+    const headers = {};
+    for (const h of detail?.payload?.headers ?? []) {
+      headers[String(h.name).toLowerCase()] = String(h.value ?? '').trim();
+    }
+    const subject = headers.subject || '(无主题)';
+    const snippet = String(detail?.snippet ?? '').replace(/\s+/g, ' ').trim();
+    const fromRaw = headers.from || '';
+    const hasUnsubscribe = Boolean(headers['list-unsubscribe']);
+    const combined = `${subject} ${snippet} ${fromRaw}`;
+    const isBooking = GMAIL_BOOKING_KEEP_RE.test(combined);
+
+    if (GMAIL_NOISE_RE.test(combined) && !isBooking) continue;
+    if (hasUnsubscribe && !isBooking) continue;
+
+    const sender = parseEmailAddressHeader(fromRaw);
+    const isAutomatedSender = Boolean(sender.email && GMAIL_NOREPLY_RE.test(sender.email));
+    if (isAutomatedSender && !isBooking) continue;
+
+    const occurredIso =
+      normalizeIso(headers.date) ??
+      normalizeIso(detail?.internalDate ? Number(detail.internalDate) : null) ??
+      formatBeijingIso(new Date());
+    const threadId = String(detail.threadId || detail.id);
+    const entry = byThread.get(threadId) ?? {
+      sourceSystem: 'gmail',
+      channel: 'gmail',
+      sessionKey: `gmail-thread-${threadId}`,
+      threadId,
+      subject: desensitize(subject, 160) ?? 'Gmail 邮件',
+      senderEmail: !isAutomatedSender ? sender.email : null,
+      senderName: desensitize(sender.displayName, 80) ?? '发件人',
+      isBooking,
+      startAt: occurredIso,
+      endAt: occurredIso,
+      lines: [],
+    };
+    if (occurredIso < entry.startAt) entry.startAt = occurredIso;
+    if (occurredIso > entry.endAt) entry.endAt = occurredIso;
+    if (!entry.senderEmail && !isAutomatedSender && sender.email) {
+      entry.senderEmail = sender.email;
+      entry.senderName = desensitize(sender.displayName, 80) ?? entry.senderName;
+    }
+    entry.lines.push(
+      `[${occurredIso.slice(0, 16)}] ${desensitize(sender.displayName, 60)}: ${desensitize(subject, 120)} — ${desensitize(snippet, 260) ?? ''}`,
+    );
+    byThread.set(threadId, entry);
+  }
+
+  const threads = [...byThread.values()]
+    .sort((a, b) => b.endAt.localeCompare(a.endAt))
+    .slice(0, maxThreads)
+    .map(t => ({
+      ...t,
+      endAt: Date.parse(t.endAt) > Date.parse(t.startAt) ? t.endAt : addMinutesIso(t.startAt, 10),
+      transcript: t.lines.slice(0, 6).join('\n').slice(0, 2200),
+    }));
+
+  return { status: 'ok', totalMatched: orderedMsgs.length, threads };
 }
 
 function readBoundedFileHeadAndTail(filePath, maxBytes = 196_608) {
@@ -809,7 +992,7 @@ export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
 // 2. Pipeline Normalization (Produces ContactIdentity, Interaction, Evidence Rows)
 // ===========================================================================
 
-export function buildPipelineIngestionRows({ wechat, feishu, aiSessions, observedAt }) {
+export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt }) {
   const contactIdentities = [
     {
       id: 'cid-feishu-self',
@@ -947,6 +1130,75 @@ export function buildPipelineIngestionRows({ wechat, feishu, aiSessions, observe
 
     s._interactionId = interId;
     s._evidenceId = evId;
+  }
+
+  // 2B) Personal Gmail Threads -> ContactIdentity (email) + Interaction (gmail) + Evidence (gmail)
+  for (const gm of gmail?.threads ?? []) {
+    let cidId = null;
+    if (gm.senderEmail) {
+      cidId = makeSlugKey('cid-em', gm.senderEmail);
+      contactIdentities.push({
+        id: cidId,
+        title: `email:${gm.senderName}`.slice(0, 200),
+        dedupeKey: cidId,
+        platform: 'email',
+        accountScope: 'personal_gmail',
+        externalId: gm.senderEmail.slice(0, 180),
+        displayName: gm.senderName.slice(0, 180),
+        resolutionStatus: 'unresolved',
+        accessScope: 'PRIVATE',
+        recordedAt: observedAt,
+        updatedAt: observedAt,
+      });
+    }
+
+    const interId = makeSlugKey('inter-gm', gm.threadId);
+    const evHash = sha256Hex(gm.transcript).slice(0, 24);
+    const evId = makeSlugKey('ev-gm', `${gm.threadId}|${evHash}`);
+    const srcRef = {
+      sourceSystem: 'gmail',
+      externalId: gm.threadId.slice(0, 180),
+      locator: `gmail://thread/${gm.threadId}`,
+      capturedAt: observedAt,
+    };
+
+    interactions.push({
+      id: interId,
+      title: `Gmail：${gm.subject}`.slice(0, 200),
+      dedupeKey: interId,
+      channel: 'gmail',
+      sessionKey: gm.sessionKey.slice(0, 180),
+      occurredWindow: {
+        startAt: gm.startAt,
+        endAt: gm.endAt,
+        timezone: 'Asia/Shanghai',
+      },
+      sourceRef: srcRef,
+      participantSummary: `Sonic ↔ ${gm.senderName}`,
+      summary: desensitize(gm.transcript, 1800) ?? gm.subject,
+      topicTags: gm.isBooking ? ['gmail', 'personal_booking'] : ['gmail', 'personal_email'],
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    evidences.push({
+      id: evId,
+      title: `Gmail 邮件证据：${gm.subject}`.slice(0, 200),
+      dedupeKey: evId,
+      sourceRef: srcRef,
+      excerpt: desensitize(gm.transcript, 1800) ?? gm.subject,
+      excerptHash: evHash,
+      observedAt: gm.endAt,
+      status: 'active',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
+
+    gm._interactionId = interId;
+    gm._evidenceId = evId;
+    gm._contactIdentityId = cidId;
   }
 
   // 3) Feishu Calendar & Tasks -> Evidence anchors for provenance
@@ -1183,6 +1435,7 @@ function parseCliArgs(argv) {
     days: 7,
     aiLimit: 8,
     wechatLimit: 24,
+    gmailLimit: 15,
     classifier: 'llm',
     personalHomeDir: resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal')),
     companyHomeDir: resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company')),
@@ -1196,6 +1449,7 @@ function parseCliArgs(argv) {
     else if (a === '--days') opts.days = Math.max(1, Number(argv[++i] ?? 7));
     else if (a === '--ai-limit') opts.aiLimit = Math.max(1, Number(argv[++i] ?? 8));
     else if (a === '--wechat-limit') opts.wechatLimit = Math.max(1, Number(argv[++i] ?? 24));
+    else if (a === '--gmail-limit') opts.gmailLimit = Math.max(1, Number(argv[++i] ?? 15));
     else if (a === '--classifier') opts.classifier = String(argv[++i] ?? 'llm');
   }
   return opts;
@@ -1214,15 +1468,16 @@ async function main() {
 
   const client = createPersonalOntologyClient(opts.personalGatewayUrl, personalToken, 'PersonalLife');
 
-  // 1. Collect from all 3 channels + read-only company boundary context
-  const [companyCtx, wechat, feishu, aiSessions] = await Promise.all([
+  // 1. Collect from all 4 channels (WeChat + Feishu Calendar/Task + Personal Gmail + Local AI Sessions)
+  const [companyCtx, wechat, feishu, gmail, aiSessions] = await Promise.all([
     loadCompanyContextSummary(opts.companyGatewayUrl, companyToken),
     collectWeChatChannel(opts.days, opts.wechatLimit, 18),
     collectFeishuCalendarAndTasksChannel(nowDate),
+    collectPersonalGmailChannel(opts.days, opts.gmailLimit),
     Promise.resolve(collectLocalAiSessionsChannel(opts.days, opts.aiLimit)),
   ]);
 
-  const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, aiSessions, observedAt });
+  const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt });
 
   // 2. Recall active ontology context BEFORE semantic extraction (prevents duplicate Events/Matters!)
   const [activeRecall, existingMattersRes, existingPeopleRes] = await Promise.all([
@@ -1246,6 +1501,18 @@ async function main() {
         _evidenceId: t._evidenceId,
         _contactIdentityId: t._contactIdentityId,
         transcript: t.transcript,
+      })),
+      ...(gmail.threads ?? []).map(g => ({
+        kind: 'gmail_thread',
+        subject: g.subject,
+        senderName: g.senderName,
+        isBooking: g.isBooking,
+        startAt: g.startAt,
+        endAt: g.endAt,
+        _interactionId: g._interactionId,
+        _evidenceId: g._evidenceId,
+        _contactIdentityId: g._contactIdentityId,
+        transcript: g.transcript,
       })),
       ...(aiSessions.sessions ?? []).map(s => ({
         kind: 'ai_session',
@@ -1309,6 +1576,7 @@ async function main() {
             wechatThreads: wechat.threads.length,
             feishuCalendarEvents: feishu.calendarEvents.length,
             feishuOpenTasks: feishu.openTasks.length,
+            gmailThreads: gmail.threads.length,
             localAiSessions: aiSessions.sessions.length,
           },
           pipelineCandidateCounts: {
@@ -1424,7 +1692,7 @@ async function main() {
     );
   }
 
-  // Bind WeChat Interactions to their Evidence & apply LLM semantic extractions
+  // Bind WeChat & Personal Gmail Interactions to their Evidence
   for (const th of wechat.threads ?? []) {
     await client.applyAction(
       'BindInteractionContext',
@@ -1433,6 +1701,17 @@ async function main() {
         interaction: { type: 'Interaction', id: th._interactionId },
         participantRefs: [selfRef],
         evidenceRefs: [{ type: 'Evidence', id: th._evidenceId }],
+      },
+    );
+  }
+  for (const gm of gmail.threads ?? []) {
+    await client.applyAction(
+      'BindInteractionContext',
+      `bind-gm-${gm._interactionId}-${observedAt.slice(0, 13)}`,
+      {
+        interaction: { type: 'Interaction', id: gm._interactionId },
+        participantRefs: [selfRef],
+        evidenceRefs: [{ type: 'Evidence', id: gm._evidenceId }],
       },
     );
   }
@@ -1844,6 +2123,7 @@ async function main() {
         calendarEvents: feishu.calendarEvents.length,
         openTasks: feishu.openTasks.length,
       },
+      gmail: { status: gmail.status, threads: gmail.threads.length },
       aiSessions: { status: aiSessions.status, sessions: aiSessions.sessions.length },
     },
     pipelineIngestion: {

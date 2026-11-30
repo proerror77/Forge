@@ -10,7 +10,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { createPersonalOntologyClient } from './sync-personal-life.mjs';
+import {
+  buildPipelineIngestionRows,
+  createPersonalOntologyClient,
+} from './sync-personal-life.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const personalDir = resolve(scriptDir, '..');
@@ -753,7 +756,39 @@ async function main() {
     assert.equal(evImpact.supportedPreferences.length, 1);
     assert.equal(evImpact.supportedCommitments.length, 1);
     assert.equal(evImpact.supportedEvents.length, 1);
-    verifiedCases.push('12.6-preference-governance-interfaces-and-evidence-reverse-lineage');
+
+    // 12.6B Verify Personal Gmail Pipeline Normalization & Stream Ingestion (Zero Schema Change!)
+    const gmailRows = buildPipelineIngestionRows({
+      wechat: { threads: [] },
+      feishu: { calendarEvents: [], openTasks: [] },
+      aiSessions: { sessions: [] },
+      gmail: {
+        threads: [
+          {
+            sourceSystem: 'gmail',
+            channel: 'gmail',
+            sessionKey: 'gmail-thread-demo-trip',
+            threadId: 'demo-trip-001',
+            subject: '曼谷往返机票与酒店确认单',
+            senderEmail: 'friend.alex@example.com',
+            senderName: 'Alex',
+            isBooking: true,
+            startAt: '2026-11-30T18:00:00+08:00',
+            endAt: '2026-11-30T18:10:00+08:00',
+            transcript: '[2026-11-30 18:00] Alex: 曼谷往返机票与酒店确认单 — 周六下午航班已出票',
+          },
+        ],
+      },
+      observedAt: nowIso,
+    });
+    assert(gmailRows.contactIdentities.some(c => c.platform === 'email' && c.externalId === 'friend.alex@example.com'));
+    assert(gmailRows.interactions.some(x => x.channel === 'gmail'));
+    assert(gmailRows.evidences.some(e => e.sourceRef.sourceSystem === 'gmail'));
+    await client.ingestStreamBatch('ContactIdentityStreamSource', 'g12-gmail-cid', gmailRows.contactIdentities.filter(c => c.platform === 'email'), nowIso, 0);
+    await client.ingestStreamBatch('InteractionStreamSource', 'g12-gmail-inter', gmailRows.interactions, nowIso, 0);
+    await client.ingestStreamBatch('EvidenceStreamSource', 'g12-gmail-ev', gmailRows.evidences, nowIso, 0);
+    assert.equal(await drainIndexing(), 3, 'Personal Gmail Pipeline 批次必须免改本体直接入库');
+    verifiedCases.push('12.6-preference-governance-interfaces-gmail-pipeline-and-evidence-lineage');
 
     console.log(
       JSON.stringify(
