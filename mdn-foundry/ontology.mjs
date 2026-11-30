@@ -494,6 +494,11 @@ const objects = [
   }),
 
   object('Evidence', '证据', '与已知业务事实关联的可追溯来源引用', {
+    leadProcessing: prop('商务信号处理状态', choices('pending', 'applied'), false),
+    salesFollowUp: prop('沟通中已确定的下一步', text, false),
+    salesTargetRevision: prop('匹配时的商机修订号', revision, false),
+    salesFollowUpApplied: prop('已更新商机下一步', bool, false),
+    salesProjectKey: prop('已归户的项目键', key, false),
     kind: prop('证据类别', evidenceKind, true, statusMeta('provenance', true)),
     sourceRef: prop('来源定位', text, true, {
       typeClasses: [{ kind: 'provenance', name: 'source-locator' }],
@@ -894,6 +899,7 @@ const links = [
   link('ProjectOrganization', '项目关联委托组织', 'Project', 'clientOrganization', 'Organization', 'clientProjects'),
   link('ProjectOpportunity', '项目来源商机', 'Project', 'originOpportunity', 'Opportunity', 'projects'),
   link('EvidenceOrganization', '证据关联组织（如 CRM 接触活动）', 'Evidence', 'organization', 'Organization', 'evidences'),
+  link('EvidenceSalesOwner', '已确认商务信号的商机负责人', 'Evidence', 'salesOwner', 'Person', 'assignedSalesEvidence'),
   link('EvidenceOpportunity', '证据关联商机（如 CRM 接触活动）', 'Evidence', 'opportunity', 'Opportunity', 'evidences'),
 
   // Execution & Blockable Dependency links (all 4 Blockable types)
@@ -1174,6 +1180,15 @@ const operations = [
     'pricingStatus', 'winRate', 'nextAction', 'nextActionDue',
     'organization', 'primaryContact', 'ownerPerson', 'confirmationState', 'sourceVersion',
   ], { opportunity: 'Opportunity' }],
+
+  ['SubmitCrmSalesSignal', '提交已经识别、归户的脱敏商务信号', {
+    sourceSystem: choices('wechat', 'feishu_im', 'gmail', 'feishu_mail'),
+    sourceId: id, occurredAt: timestamp, name: text, projectKey: key, nextAction: text, expectedRevision: revision,
+    organization: ref('Organization'), ownerPerson: ref('Person'), opportunity: ref('Opportunity'),
+  }, ['opportunity', 'nextAction', 'expectedRevision'], { organization: 'Organization', ownerPerson: 'Person' }],
+  ['ApplyCrmSalesSignal', '将已归户的商务信号关联到已有商机或登记为线索', {
+    evidence: ref('Evidence'),
+  }, [], { evidence: 'Evidence' }],
 
   ['RecordEvidence', '独立登记可追溯证据（如 CRM 接触活动、发件记录、POC 学习或交接演练）并关联组织/商机', {
     id: key, name: text, kind: evidenceKind, sourceRef: text, sourceVersion: text, occurredAt: timestamp,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -681,6 +681,7 @@ try {
       'token-operator',
       { owner: companyOwner, scopes: matrix.profiles.operator.oauthScopes, clientId: 'sonic-operator' },
     ],
+    ['token-crm', { owner: companyOwner, scopes: matrix.profiles.crm_sync.oauthScopes, clientId: 'crm-sync-ingest' }],
     [
       'token-reviewer',
       {
@@ -1289,6 +1290,58 @@ try {
   // Prime initial object-set baseline before live triggering commits
   await drainAutomation(companyOwner);
 
+  const scopedProvision = await provisionAdvancedCapabilities({ baseUrl, token: 'token-operator', salesSignalsOnly: true });
+  assert.equal(scopedProvision.rule.action, 'unchanged');
+  assert.equal(scopedProvision.workflow.saveAction, 'unchanged');
+  const crmSignalClient = createGatewayClient(baseUrl, 'token-crm');
+  const salesSignal = {
+    sourceSystem: 'gmail', sourceId: 'synthetic-message-1', occurredAt: '2026-11-29T08:00:00Z',
+    name: 'Synthetic CRM inquiry', projectKey: 'sample-delivery',
+    ownerPerson: { type: 'Person', id: 'person-sonic' },
+    organization: { type: 'Organization', id: 'org-acc_recvk7RE13eb36' },
+  };
+  const submit = spawn(process.execPath, [join(mdnFoundryDir, 'sync', 'submit-sales-signal.mjs')], {
+    env: { ...process.env, MDN_GATEWAY_URL: baseUrl, MDN_CRM_SYNC_TOKEN: 'token-crm' },
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const closed = once(submit, 'close');
+  submit.stdin.end(JSON.stringify(salesSignal));
+  let submission = '';
+  for await (const chunk of submit.stdout) submission += chunk;
+  assert.equal((await closed)[0], 0);
+  assert.equal(JSON.parse(submission).status, 'submitted');
+  await drainAutomation();
+  const readSalesLeads = () => operatorClient.queryAll({ type: 'Opportunity', where: { name: salesSignal.name } });
+  const [lead] = await readSalesLeads();
+  assert.equal(lead?.properties.stage, 'lead');
+  await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-sales-replay', salesSignal);
+  await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-sales-reply', {
+    ...salesSignal, sourceSystem: 'wechat', sourceId: 'synthetic-message-2', opportunity: lead.ref,
+    nextAction: 'Prepare revised estimate', expectedRevision: lead.revision,
+  });
+  await drainAutomation();
+  const updatedLeads = await readSalesLeads();
+  assert.equal(updatedLeads.length, 1);
+  assert.equal(updatedLeads[0].properties.nextAction, 'Prepare revised estimate');
+  const receipts = await operatorClient.queryAll({ type: 'Evidence', where: { name: salesSignal.name } });
+  assert.equal(receipts.length, 2);
+  assert(receipts.every(item => item.properties.leadProcessing === 'applied'));
+  for (const item of receipts) {
+    const associated = await operatorClient.queryAll({ type: 'Opportunity', from: { object: item.ref, link: 'opportunity' } });
+    assert.deepEqual(associated.map(row => row.ref), [lead.ref]);
+  }
+  assert.equal((await crmSignalClient.actionRaw('ApplyCrmSalesSignal', 'deny-direct-process', { evidence: receipts[0].ref })).status, 403);
+  await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-stale-reply', {
+    ...salesSignal, sourceSystem: 'feishu_im', sourceId: 'synthetic-stale', opportunity: lead.ref,
+    nextAction: 'Obsolete next step', expectedRevision: lead.revision,
+  });
+  await drainAutomation();
+  assert.equal((await readSalesLeads())[0].properties.nextAction, 'Prepare revised estimate');
+  const [stale] = await operatorClient.queryAll({ type: 'Evidence', where: { sourceId: 'synthetic-stale' } });
+  assert.equal(stale.properties.salesFollowUpApplied, false);
+  assert.equal(stale.properties.leadProcessing, 'applied');
+  verifiedCases.push('crm-sales-signal-auto-lead-reply-and-replay');
+
   const publishedWfs = await operatorClient.service('published_workflows', {});
   const blockedTriagePub = (publishedWfs.items ?? []).find(
     w => w.name === CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
@@ -1674,7 +1727,7 @@ try {
             promotedScenarios: [promotedPlanB.id, promotedPlanA.id],
           },
           capability4_automateWorkflowsAndRules: {
-            publishedWorkflows: [blockedTriagePub.name, oppPlaybookPub.name],
+            publishedWorkflows: publishedWfs.items.map(workflow => workflow.name),
             activeRules: (rulesAfterFire.items ?? []).map(r => r.name),
             machineryRuleBindingLatestRun: triageBinding.latestRun.state,
             notificationsDeliveredAndRead: true,

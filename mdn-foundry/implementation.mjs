@@ -626,19 +626,22 @@ function linkCrmRelationships({
   });
 }
 
+async function createOpportunity(graph, opportunity, fields, { organization, primaryContact, ownerPerson }) {
+  await graph.read(ownerPerson);
+  if (organization) await graph.read(organization);
+  if (primaryContact) await graph.read(primaryContact);
+  await graph.create(opportunity, withCreateTimestamps(fields));
+  await linkBatch(graph, [
+    { type: 'OpportunityOwnerPerson', from: opportunity, to: ownerPerson },
+    organization && { type: 'OpportunityOrganization', from: opportunity, to: organization },
+    primaryContact && { type: 'OpportunityPrimaryContact', from: opportunity, to: primaryContact },
+  ]);
+}
+
 function recordOpportunity({ organization, primaryContact, ownerPerson, ...fields }, context) {
   const opportunity = ref('Opportunity', fields.id);
-  return context.edit(opportunity, async graph => {
-    await graph.read(ownerPerson);
-    if (organization) await graph.read(organization);
-    if (primaryContact) await graph.read(primaryContact);
-    await graph.create(opportunity, withCreateTimestamps(fields));
-    await linkBatch(graph, [
-      { type: 'OpportunityOwnerPerson', from: opportunity, to: ownerPerson },
-      organization && { type: 'OpportunityOrganization', from: opportunity, to: organization },
-      primaryContact && { type: 'OpportunityPrimaryContact', from: opportunity, to: primaryContact },
-    ]);
-  });
+  return context.edit(opportunity, graph =>
+    createOpportunity(graph, opportunity, fields, { organization, primaryContact, ownerPerson }));
 }
 
 async function canAdvanceOpportunityStage({ opportunity, stage }, { objects }) {
@@ -670,6 +673,78 @@ function updateOpportunityDetails({
     await replaceSingleLink(graph, 'OpportunityOrganization', 'organization', opportunity, organization);
     await replaceSingleLink(graph, 'OpportunityPrimaryContact', 'primaryContact', opportunity, primaryContact);
     await replaceSingleLink(graph, 'OpportunityOwnerPerson', 'ownerPerson', opportunity, ownerPerson);
+  });
+}
+
+// Identity is stable across retries and across channels for the same qualified project.
+function salesKey(parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
+
+async function submitCrmSalesSignal(input, context) {
+  const { sourceSystem, sourceId, occurredAt, name, projectKey, organization, ownerPerson, opportunity } = input;
+  const digest = salesKey([sourceSystem, sourceId, organization.id, projectKey]);
+  const evidence = ref('Evidence', 'ev-sales-' + digest);
+  const { nextAction, expectedRevision } = input;
+  if (Boolean(expectedRevision) !== Boolean(opportunity && nextAction)) {
+    throw new Error('更新已有商机下一步需要匹配时的修订号');
+  }
+  const version = salesKey([name, occurredAt, ownerPerson.id, opportunity?.id, nextAction, expectedRevision]);
+  return context.edit(evidence, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Evidence', where: { id: evidence.id } });
+    if (prior) {
+      if (prior.properties.sourceVersion !== version) throw new Error('商务信号重放内容不一致');
+      return;
+    }
+    const company = await graph.read(organization);
+    if (!['client', 'prospect', 'mixed'].includes(company.properties.orgRole)) throw new Error('该组织没有客户或潜客身份');
+    if (opportunity) {
+      const companies = await graph.follow(opportunity, 'organization');
+      if (!companies.some(item => item.ref.id === organization.id)) throw new Error('商机与信号归户不一致');
+    }
+    await graph.create(evidence, withCreateTimestamps({
+      id: evidence.id, name, kind: 'outreach_activity', sourceSystem, sourceId,
+      occurredAt, sourceVersion: version, sourceRef: sourceSystem + ':' + sourceId,
+      salesProjectKey: projectKey, leadProcessing: 'pending', salesFollowUp: nextAction, salesTargetRevision: expectedRevision,
+    }));
+    await linkBatch(graph, [
+      { type: 'EvidenceOrganization', from: evidence, to: organization },
+      { type: 'EvidenceSalesOwner', from: evidence, to: ownerPerson },
+      opportunity && { type: 'EvidenceOpportunity', from: evidence, to: opportunity },
+    ]);
+  });
+}
+
+function applyCrmSalesSignal({ evidence }, context) {
+  return context.edit(evidence, async graph => {
+    const row = await graph.read(evidence);
+    const signal = row.properties;
+    if (signal.leadProcessing === 'applied') return;
+    if (signal.leadProcessing !== 'pending') throw new Error('此证据不是待处理商务信号');
+    const [organization] = await graph.follow(evidence, 'organization');
+    const [owner] = await graph.follow(evidence, 'salesOwner');
+    const [matched] = await graph.follow(evidence, 'opportunity');
+    let followUpApplied = false;
+    if (!matched) {
+      const id = 'opp-sales-' + salesKey([organization.ref.id, signal.salesProjectKey]);
+      const opportunity = ref('Opportunity', id);
+      const [existing] = await graph.queryAll({ type: 'Opportunity', where: { id } });
+      if (!existing) {
+        await createOpportunity(graph, opportunity, {
+          id, name: signal.name, stage: 'lead', opportunityType: 'sales',
+          sourceSystem: 'crm_sales_signal', sourceId: evidence.id, occurredAt: signal.occurredAt, nextAction: signal.salesFollowUp,
+        }, { organization: organization.ref, ownerPerson: owner.ref });
+        followUpApplied = Boolean(signal.salesFollowUp);
+      }
+      await link(graph, 'EvidenceOpportunity', evidence, opportunity);
+    } else if (signal.salesFollowUp && matched.revision === signal.salesTargetRevision &&
+               !OPPORTUNITY_TERMINAL_STAGES.has(matched.properties.stage)) {
+      await graph.edit(matched.ref, matched.revision, withUpdatedAt({ nextAction: signal.salesFollowUp }));
+      followUpApplied = true;
+    }
+    await graph.edit(evidence, row.revision, withUpdatedAt({
+      leadProcessing: 'applied', salesFollowUpApplied: followUpApplied,
+    }));
   });
 }
 
@@ -1556,6 +1631,8 @@ export function register() {
     ['UpdateOpportunityDetails', updateOpportunityDetails],
     ['CanUpdateOpportunityDetails', canUpdateOpportunityDetails],
     ['RecordEvidence', recordEvidence],
+    ['SubmitCrmSalesSignal', submitCrmSalesSignal],
+    ['ApplyCrmSalesSignal', applyCrmSalesSignal],
 
     // Execution, Blockable Dependency & Decision
     ['RecordWorkItem', recordWorkItem],
