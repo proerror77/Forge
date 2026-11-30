@@ -806,7 +806,9 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
       subject: chatName || partners[0] || '飞书会话',
       messages: msgs,
       automated: false,
-      isGroup: arr.some(m => m?.chat_type === 'group'),
+      isGroup:
+        arr.some(m => m?.chat_type === 'group' || m?.chat_type === 'topic') ||
+        (Boolean(chatName) && !arr.every(m => m?.chat_type === 'p2p')),
     });
   }
 
@@ -1379,7 +1381,6 @@ function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = 
 }
 
 export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
-  if (!conv?.isGroup) return { matched: false, skipByDefault: false };
   if (match?.matchedOrganization || match?.matchedOpportunity || match?.ambiguous) {
     return { matched: false, skipByDefault: false };
   }
@@ -1395,8 +1396,11 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
   const combinedText = `${titleText} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
 
   const matchesCommunityOrLifestyleTitle = COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  if (!conv?.isGroup && !matchesCommunityOrLifestyleTitle) {
+    return { matched: false, skipByDefault: false };
+  }
   const isUnmatchedWechatNonSalesGroup =
-    conv.channel === 'wechat' && !STRONG_WECHAT_GROUP_SALES_RE.test(combinedText);
+    Boolean(conv?.isGroup) && conv.channel === 'wechat' && !STRONG_WECHAT_GROUP_SALES_RE.test(combinedText);
 
   if (!matchesCommunityOrLifestyleTitle && !isUnmatchedWechatNonSalesGroup) {
     return { matched: false, skipByDefault: false };
