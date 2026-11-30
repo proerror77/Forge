@@ -43,6 +43,16 @@ export const MILESTONE_LEGAL_TRANSITIONS = new Map([
   ['waived', new Set()],
 ]);
 
+export const SCHEDULE_EVENT_TERMINAL_STATUSES = new Set(['completed', 'cancelled']);
+
+export const SCHEDULE_EVENT_LEGAL_TRANSITIONS = new Map([
+  ['tentative', new Set(['confirmed', 'synced', 'completed', 'cancelled'])],
+  ['confirmed', new Set(['synced', 'completed', 'cancelled'])],
+  ['synced', new Set(['completed', 'cancelled'])],
+  ['completed', new Set()],
+  ['cancelled', new Set()],
+]);
+
 const CRM_RESERVED_ID_PREFIXES = Object.freeze(['org-acc_', 'org-par_', 'person-con_']);
 
 function hasReservedCrmPrefix(id) {
@@ -2235,6 +2245,310 @@ async function validateCommunicationIntakeConsultation({ intake }, { objects }) 
 }
 
 // ---------------------------------------------------------------------------
+// Company ScheduleEvent Actions & Read-Only Query (Company Schedules Only)
+// ---------------------------------------------------------------------------
+
+const PERSONAL_SCHEDULE_FORBIDDEN_RE = /^\[(?:私人|个人|private)\]/i;
+
+function makeScheduleEventId(dedupeKey) {
+  const cleaned = String(dedupeKey ?? '').trim();
+  if (!cleaned || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(cleaned)) {
+    throw new Error('dedupeKey 格式不合法');
+  }
+  const candidate = cleaned.startsWith('evt-') ? cleaned : `evt-${cleaned}`;
+  return candidate.slice(0, 80);
+}
+
+function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agendaSummary }) {
+  const cleanName = String(name ?? '').trim();
+  if (!cleanName) throw new Error('公司行程名称不能为空');
+  if (PERSONAL_SCHEDULE_FORBIDDEN_RE.test(cleanName)) {
+    throw new Error('MDNCompany 仅允许登记公司业务行程，私人行程必须物理隔离在本体之外');
+  }
+  const startMs = Date.parse(startAt);
+  const endMs = Date.parse(endAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    throw new Error('公司行程结束时间必须晚于开始时间');
+  }
+  for (const fieldValue of [cleanName, location, agendaSummary]) {
+    if (fieldValue && hasSensitivePiiLeak(String(fieldValue))) {
+      throw new Error('公司行程字段包含未脱敏敏感信息（手机号/邮箱/证件号/密钥），已拒绝入账');
+    }
+  }
+}
+
+function recordCompanyScheduleEvent({
+  dedupeKey,
+  name,
+  eventKind,
+  startAt,
+  endAt,
+  sourceChannel,
+  ownerPerson,
+  status,
+  location,
+  agendaSummary,
+  dataScope,
+  organization,
+  opportunity,
+  project,
+  commitment,
+  sourceIntake,
+  ...provenance
+}, context) {
+  assertValidCompanyScheduleFields({ name, startAt, endAt, location, agendaSummary });
+  const eventId = makeScheduleEventId(dedupeKey);
+  const scheduleEvent = ref('ScheduleEvent', eventId);
+
+  return context.edit(scheduleEvent, async graph => {
+    await graph.read(ownerPerson);
+    if (organization) await graph.read(organization);
+    if (opportunity) {
+      await graph.read(opportunity);
+      if (organization) {
+        const oppOrgs = await graph.follow(opportunity, 'organization');
+        if (oppOrgs.length > 0 && !oppOrgs.some(item => item.ref.id === organization.id)) {
+          throw new Error('公司行程关联的商机与组织归属不一致');
+        }
+      }
+    }
+    if (project) await graph.read(project);
+    if (commitment) await graph.read(commitment);
+    if (sourceIntake) await graph.read(sourceIntake);
+
+    const [prior] = await graph.queryAll({ type: 'ScheduleEvent', where: { id: eventId } });
+    if (prior) {
+      // Idempotent enrichment: attach newly discovered business links or fill missing location/agenda without violating Machinery
+      const patch = {};
+      if (location && !prior.properties.location) patch.location = location;
+      if (agendaSummary && (!prior.properties.agendaSummary || agendaSummary.length > prior.properties.agendaSummary.length)) {
+        patch.agendaSummary = agendaSummary;
+      }
+      if (Object.keys(patch).length > 0) {
+        await graph.edit(scheduleEvent, prior.revision, withUpdatedAt(patch));
+      }
+      const ensureLink = async (linkType, linkName, targetRef) => {
+        if (!targetRef) return;
+        const existing = await graph.follow(scheduleEvent, linkName);
+        if (!existing.some(item => item.ref.id === targetRef.id)) {
+          await replaceSingleLink(graph, linkType, linkName, scheduleEvent, targetRef);
+        }
+      };
+      await ensureLink('ScheduleEventOrganization', 'organization', organization);
+      await ensureLink('ScheduleEventOpportunity', 'opportunity', opportunity);
+      await ensureLink('ScheduleEventProject', 'project', project);
+      await ensureLink('ScheduleEventCommitment', 'commitment', commitment);
+      await ensureLink('ScheduleEventIntake', 'sourceIntake', sourceIntake);
+      return;
+    }
+
+    const effectiveStatus = status ?? 'confirmed';
+    await graph.create(scheduleEvent, withCreateTimestamps({
+      id: eventId,
+      name: name.trim(),
+      eventKind,
+      status: effectiveStatus,
+      startAt,
+      endAt,
+      location,
+      agendaSummary,
+      sourceChannel,
+      calendarSyncState: 'pending',
+      dataScope: dataScope ?? 'company_internal',
+      dedupeKey,
+      sourceSystem: provenance.sourceSystem ?? sourceChannel,
+      sourceId: provenance.sourceId ?? dedupeKey,
+      sourceVersion: provenance.sourceVersion,
+      occurredAt: provenance.occurredAt ?? startAt,
+      confirmationState: provenance.confirmationState ?? 'provisional',
+    }));
+
+    await linkBatch(graph, [
+      { type: 'ScheduleEventOwner', from: scheduleEvent, to: ownerPerson },
+      organization && { type: 'ScheduleEventOrganization', from: scheduleEvent, to: organization },
+      opportunity && { type: 'ScheduleEventOpportunity', from: scheduleEvent, to: opportunity },
+      project && { type: 'ScheduleEventProject', from: scheduleEvent, to: project },
+      commitment && { type: 'ScheduleEventCommitment', from: scheduleEvent, to: commitment },
+      sourceIntake && { type: 'ScheduleEventIntake', from: scheduleEvent, to: sourceIntake },
+    ]);
+  });
+}
+
+function markScheduleEventSynced({
+  scheduleEvent,
+  expectedRevision,
+  externalCalendarProvider,
+  externalCalendarEventId,
+  calendarSyncState = 'synced',
+}, context) {
+  return context.edit(scheduleEvent, async graph => {
+    const row = await graph.read(scheduleEvent);
+    if (calendarSyncState === 'synced' && !String(externalCalendarEventId ?? '').trim()) {
+      throw new Error('标记为 synced 时必须提供外部日历事件 ID（externalCalendarEventId）');
+    }
+    const currentStatus = row.properties.status;
+    const nextStatus =
+      calendarSyncState === 'synced' && (currentStatus === 'tentative' || currentStatus === 'confirmed')
+        ? 'synced'
+        : undefined;
+    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
+      externalCalendarProvider,
+      externalCalendarEventId: externalCalendarEventId?.trim() || undefined,
+      calendarSyncState,
+      ...(nextStatus ? { status: nextStatus } : {}),
+    }));
+  });
+}
+
+async function canUpdateScheduleEventStatus({ scheduleEvent, status, startAt, endAt }, { objects }) {
+  const row = await objects.read(scheduleEvent);
+  const current = row.properties.status;
+  if (SCHEDULE_EVENT_TERMINAL_STATUSES.has(current)) return false;
+  const effectiveStart = startAt ?? row.properties.startAt;
+  const effectiveEnd = endAt ?? row.properties.endAt;
+  if (!(Date.parse(effectiveEnd) > Date.parse(effectiveStart))) return false;
+  if (status === current) {
+    return Boolean(startAt || endAt);
+  }
+  return Boolean(SCHEDULE_EVENT_LEGAL_TRANSITIONS.get(current)?.has(status));
+}
+
+function updateScheduleEventStatus({
+  scheduleEvent,
+  expectedRevision,
+  status,
+  startAt,
+  endAt,
+  location,
+  agendaSummary,
+}, context) {
+  return context.edit(scheduleEvent, async graph => {
+    const row = await graph.read(scheduleEvent);
+    const effectiveStart = startAt ?? row.properties.startAt;
+    const effectiveEnd = endAt ?? row.properties.endAt;
+    assertValidCompanyScheduleFields({
+      name: row.properties.name,
+      startAt: effectiveStart,
+      endAt: effectiveEnd,
+      location: location ?? row.properties.location,
+      agendaSummary: agendaSummary ?? row.properties.agendaSummary,
+    });
+    const statusChanged = status !== row.properties.status;
+    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
+      ...(statusChanged ? { status } : {}),
+      startAt,
+      endAt,
+      location,
+      agendaSummary,
+    }));
+  });
+}
+
+async function listUpcomingCompanySchedules({
+  status,
+  calendarSyncState,
+  fromTime,
+  toTime,
+  organizationId,
+  projectId,
+  includeCancelled = false,
+} = {}, { objects }) {
+  const where = compact({ status, calendarSyncState });
+  const events = await objects.queryAll({
+    type: 'ScheduleEvent',
+    ...(Object.keys(where).length > 0 ? { where } : {}),
+  });
+
+  const [
+    ownersByEvent,
+    orgsByEvent,
+    oppsByEvent,
+    projectsByEvent,
+    commitmentsByEvent,
+    intakesByEvent,
+  ] = await allOrSerial([
+    () => batchFollow(objects, events, 'ownerPerson'),
+    () => batchFollow(objects, events, 'organization'),
+    () => batchFollow(objects, events, 'opportunity'),
+    () => batchFollow(objects, events, 'project'),
+    () => batchFollow(objects, events, 'commitment'),
+    () => batchFollow(objects, events, 'sourceIntake'),
+  ]);
+
+  const fromMs = fromTime ? Date.parse(fromTime) : null;
+  const toMs = toTime ? Date.parse(toTime) : null;
+
+  let pendingSyncCount = 0;
+  let syncedCount = 0;
+  const items = [];
+
+  for (const ev of events) {
+    const p = ev.properties;
+    if (!includeCancelled && !status && p.status === 'cancelled') continue;
+    const startMs = Date.parse(p.startAt);
+    if (fromMs !== null && Number.isFinite(fromMs) && startMs < fromMs) continue;
+    if (toMs !== null && Number.isFinite(toMs) && startMs > toMs) continue;
+
+    const owner = ownersByEvent.get(ev.ref.id)?.[0] ?? null;
+    const org = orgsByEvent.get(ev.ref.id)?.[0] ?? null;
+    const opp = oppsByEvent.get(ev.ref.id)?.[0] ?? null;
+    const proj = projectsByEvent.get(ev.ref.id)?.[0] ?? null;
+    const comm = commitmentsByEvent.get(ev.ref.id)?.[0] ?? null;
+    const intake = intakesByEvent.get(ev.ref.id)?.[0] ?? null;
+
+    if (organizationId && org?.ref.id !== organizationId) continue;
+    if (projectId && proj?.ref.id !== projectId) continue;
+
+    if (p.calendarSyncState === 'pending') pendingSyncCount += 1;
+    else if (p.calendarSyncState === 'synced') syncedCount += 1;
+
+    items.push({
+      id: ev.ref.id,
+      ref: ev.ref,
+      name: p.name,
+      eventKind: p.eventKind,
+      status: p.status,
+      startAt: p.startAt,
+      endAt: p.endAt,
+      location: p.location ?? null,
+      agendaSummary: p.agendaSummary ?? null,
+      sourceChannel: p.sourceChannel,
+      externalCalendarProvider: p.externalCalendarProvider ?? null,
+      externalCalendarEventId: p.externalCalendarEventId ?? null,
+      calendarSyncState: p.calendarSyncState,
+      dataScope: p.dataScope,
+      dedupeKey: p.dedupeKey,
+      ownerPersonId: owner?.ref.id ?? null,
+      ownerPersonRef: owner?.ref ?? null,
+      ownerPersonName: owner?.properties.name ?? null,
+      organizationId: org?.ref.id ?? null,
+      organizationRef: org?.ref ?? null,
+      organizationName: org?.properties.name ?? null,
+      opportunityId: opp?.ref.id ?? null,
+      opportunityRef: opp?.ref ?? null,
+      opportunityName: opp?.properties.name ?? null,
+      projectId: proj?.ref.id ?? null,
+      projectRef: proj?.ref ?? null,
+      projectName: proj?.properties.name ?? null,
+      commitmentId: comm?.ref.id ?? null,
+      commitmentRef: comm?.ref ?? null,
+      commitmentName: comm?.properties.name ?? null,
+      sourceIntakeId: intake?.ref.id ?? null,
+      sourceIntakeRef: intake?.ref ?? null,
+      revision: ev.revision,
+    });
+  }
+
+  items.sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id));
+  return {
+    count: items.length,
+    pendingSyncCount,
+    syncedCount,
+    items,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Foundry 0.10.0 Native AIP AgentDriver (OpenAI-Compatible / DeepSeek 4.1 Flash)
 // ---------------------------------------------------------------------------
 
@@ -2469,6 +2783,13 @@ export function register() {
     ['ListPendingCommunicationIntakes', listPendingCommunicationIntakes],
     ['GetCommunicationIntakeContext', getCommunicationIntakeContext],
     ['ValidateCommunicationIntakeConsultation', validateCommunicationIntakeConsultation],
+
+    // Company ScheduleEvent actions, guard & read-only query
+    ['RecordCompanyScheduleEvent', recordCompanyScheduleEvent],
+    ['MarkScheduleEventSynced', markScheduleEventSynced],
+    ['UpdateScheduleEventStatus', updateScheduleEventStatus],
+    ['CanUpdateScheduleEventStatus', canUpdateScheduleEventStatus],
+    ['ListUpcomingCompanySchedules', listUpcomingCompanySchedules],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   return {

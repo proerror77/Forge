@@ -1,0 +1,1643 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { DEFAULT_OWNER_PERSON_ID, scanSensitiveLeakage } from './sync-crm-state.mjs';
+import {
+  DEFAULT_GWS_BRIDGE_PATH,
+  DEFAULT_HERMES_ENV_PATH,
+  ONTOLOGY_KEY_RE,
+  desensitizeIntakeText,
+} from './collect-comm-intake.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export const VALID_SCHEDULE_CHANNELS = Object.freeze([
+  'wechat',
+  'feishu_im',
+  'feishu_mail',
+  'gmail',
+  'sms',
+  'phone_notif',
+]);
+
+export const COMPANY_EVENT_KINDS = new Set([
+  'client_meeting',
+  'sales_demo',
+  'delivery_review',
+  'partner_sync',
+  'internal_meeting',
+  'travel_business',
+  'milestone_deadline',
+]);
+
+export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
+export const DEFAULT_WINDOW_HOURS = 8;
+export const DEFAULT_CALENDAR_ID = 'primary';
+
+const FEISHU_HERMES_DM_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
+
+export const SCHEDULE_SIGNAL_RE =
+  /(明天|后天|今晚|今天|周[一二三四五六日天]|星期[一二三四五六日天]|下周|下个?月|\d{1,2}\s*[月/]\s*\d{1,2}|\d{1,2}\s*[点时:]|上午|下午|中午|傍晚|晚上|见面|会议|通话|电话|面试|出差|高铁|航班|机场|酒店|出发|地点|安排|行程|截止|报名|活动|聚会|训练|体检|签约|交付|拜访|预约|订位|定位|餐厅|桌位|取件|送到|上课|开课|评审|演示|demo|workshop|kickoff|sync|meeting|flight|hotel|train)/i;
+
+export const BOOKING_SIGNAL_RE =
+  /(点评|美团|饿了么|预订|预约|到店|订单|取餐|票务|餐厅|咖啡|航旅纵横|携程|去哪儿|12306|高铁|航班|登机|酒店入住|门诊|挂号|体检|预约成功|订座成功|出票成功)/i;
+
+export const HARD_NOISE_RE =
+  /(验证码|拒收请回复|退订|促销|优惠券|双十一|会员日|广告|支付成功|Cursor.*扣款|扣款失败|登录提醒|安全提醒|账单通知|消费提醒|续费提醒|营销|抽奖|红包|助力|砍一刀|unsubscribe|verification\s*code|one-time\s*password|\bOTP\b)/i;
+
+const XML_SNIPPET_RE = /<\?xml|<msg>|local_id=\d+\)/i;
+
+const PUBLIC_COMMUNITY_GROUP_RE =
+  /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|API\s*[|｜]|直连\s*[|｜]\s*API|中转/i;
+
+const PERSONAL_BOOKING_HINT_RE =
+  /大众点评|美团|饿了么|餐厅|订座|桌位|火锅|日料|咖啡|医院|门诊|挂号|体检|牙科|健身|泰拳|Muay\s*Thai|理发|剪头发|电影|演唱会|演出|球赛|ONE\s*\d+|家人|聚餐|同学聚会|私人|取件|顺丰|快递/i;
+
+const COMPANY_BUSINESS_HINT_RE =
+  /客户|商机|报价|SOW|试点|方案|演示|demo|交付|验收|评审|立项|合同|签约|合作|渠道|伙伴|投资|融资|工作坊|workshop|ManDoNothing|Operation\s*Front|Foundry|Ontology|项目|对账|复盘|周会|例会|面试|出差/i;
+
+const CASUAL_UNCONFIRMED_RE =
+  /哪天(?:有空|去见|约一下|聊聊)|改天(?:再聊|约|吃)|有空(?:再说|聊聊|约)|回头再定|先看看再说|有个客户要聊聊/i;
+
+// ---------------------------------------------------------------------------
+// Formatting, Hashing & Config Helpers
+// ---------------------------------------------------------------------------
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function compact(obj) {
+  return Object.fromEntries(
+    Object.entries(obj).filter(([, value]) => {
+      if (value === undefined || value === null) return false;
+      if (typeof value === 'string' && value.trim().length === 0) return false;
+      return true;
+    }),
+  );
+}
+
+export function formatBeijingIso(dateInput) {
+  const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
+  if (Number.isNaN(date.getTime())) return null;
+  const shifted = new Date(date.getTime() + 480 * 60_000);
+  const pad = n => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}+08:00`;
+}
+
+export function formatBeijingWallClock(dateInput) {
+  const iso = formatBeijingIso(dateInput);
+  return iso ? iso.slice(0, 16).replace('T', ' ') : '';
+}
+
+export function normalizeBeijingIso(raw, fallbackDurationMin = 60) {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  // Already ISO with timezone offset
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(str)) {
+    const parsed = Date.parse(str);
+    if (!Number.isFinite(parsed)) return null;
+    return formatBeijingIso(parsed);
+  }
+  // ISO without seconds or offset -> assume Asia/Shanghai (+08:00)
+  const localMatch = str.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::(\d{2}))?$/);
+  if (localMatch) {
+    const iso = `${localMatch[1]}T${localMatch[2]}:${localMatch[3] ?? '00'}+08:00`;
+    const parsed = Date.parse(iso);
+    return Number.isFinite(parsed) ? formatBeijingIso(parsed) : null;
+  }
+  // Date-only -> 09:00+08:00
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+    const iso = `${str}T09:00:00+08:00`;
+    const parsed = Date.parse(iso);
+    return Number.isFinite(parsed) ? formatBeijingIso(parsed) : null;
+  }
+  const parsed = Date.parse(str);
+  if (Number.isFinite(parsed)) {
+    return formatBeijingIso(parsed);
+  }
+  void fallbackDurationMin;
+  return null;
+}
+
+export function normalizeTitleForDedupe(rawTitle) {
+  return String(rawTitle ?? '')
+    .replace(/^\[(?:公司|私人|个人|company|private)\]\s*/i, '')
+    .toLowerCase()
+    .replace(/[\s\-_—–:：,，.。()（）【】[\]「」『』/|｜]+/g, '')
+    .trim();
+}
+
+export function makeScheduleDedupeKey(scope, title, startAt) {
+  const scopeTag = scope === 'personal' ? 'priv' : 'comp';
+  const startIso = normalizeBeijingIso(startAt) ?? String(startAt ?? '');
+  const bucket = startIso.slice(0, 16); // YYYY-MM-DDTHH:MM
+  const normTitle = normalizeTitleForDedupe(title);
+  let salt = 0;
+  for (;;) {
+    const seed = salt === 0
+      ? `${scopeTag}|${bucket}|${normTitle}`
+      : `${scopeTag}|${bucket}|${normTitle}#${salt}`;
+    const digest = sha256Hex(seed).slice(0, 20);
+    const key = `${scopeTag}-${digest}`;
+    if (ONTOLOGY_KEY_RE.test(key) && scanSensitiveLeakage(key).length === 0) {
+      return key;
+    }
+    salt += 1;
+  }
+}
+
+function readEnvMap(filePath) {
+  const out = {};
+  try {
+    if (!existsSync(filePath)) return out;
+    const raw = readFileSync(filePath, 'utf8');
+    for (const lineRaw of raw.split(/\r?\n/)) {
+      const line = lineRaw.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq).trim();
+      let v = line.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      out[k] = v;
+    }
+  } catch {
+    // Ignore unreadable env file
+  }
+  return out;
+}
+
+export function resolveLlmConfig(homeDir) {
+  const homeEnv = readEnvMap(join(homeDir, 'env'));
+  const hermesEnv = readEnvMap(DEFAULT_HERMES_ENV_PATH);
+  const provider = (process.env.MDN_AIP_PROVIDER || homeEnv.MDN_AIP_PROVIDER || 'deepseek').trim() || 'deepseek';
+  const model = (
+    process.env.MDN_AIP_MODEL ||
+    homeEnv.MDN_AIP_MODEL ||
+    process.env.MDN_DEEPSEEK_MODEL ||
+    'deepseek-flash'
+  ).trim() || 'deepseek-flash';
+  const baseUrl = (
+    process.env.MDN_AIP_BASE_URL ||
+    homeEnv.MDN_AIP_BASE_URL ||
+    process.env.MDN_DEEPSEEK_BASE_URL ||
+    'https://api.deepseek.com/v1'
+  ).trim().replace(/\/+$/, '');
+  const apiKey = (
+    process.env.MDN_AIP_API_KEY ||
+    homeEnv.MDN_AIP_API_KEY ||
+    process.env.DEEPSEEK_API_KEY ||
+    homeEnv.DEEPSEEK_API_KEY ||
+    hermesEnv.DEEPSEEK_API_KEY ||
+    ''
+  ).trim();
+  return { provider, model, baseUrl, apiKey };
+}
+
+async function resolveGatewayToken(homeDir, explicitToken) {
+  if (explicitToken && explicitToken.trim()) return explicitToken.trim();
+  if (process.env.MDN_SCHEDULE_SYNC_TOKEN?.trim()) return process.env.MDN_SCHEDULE_SYNC_TOKEN.trim();
+  if (process.env.MDN_OPERATOR_TOKEN?.trim()) return process.env.MDN_OPERATOR_TOKEN.trim();
+  const tokensPath = join(homeDir, 'tokens.json');
+  if (existsSync(tokensPath)) {
+    const doc = JSON.parse(await readFile(tokensPath, 'utf8'));
+    // Prefer operator for full Project/Commitment/Organization/Opportunity grounding; fallback to crm-sync
+    const tok = doc?.tokens?.operator?.token ?? doc?.tokens?.['crm-sync']?.token ?? null;
+    if (typeof tok === 'string' && tok.length >= 16) return tok;
+  }
+  if (process.env.MDN_CRM_SYNC_TOKEN?.trim()) return process.env.MDN_CRM_SYNC_TOKEN.trim();
+  throw new Error(`无法解析 MDNCompany Gateway 令牌（检查 ${tokensPath} 或通过 --token 指定）`);
+}
+
+async function atomicWritePrivateJson(filePath, data) {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700).catch(() => {});
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  await writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  await chmod(tmpPath, 0o600);
+  await rename(tmpPath, filePath);
+  await chmod(filePath, 0o600);
+}
+
+async function runCmd(cmd, args, { timeoutMs = 90_000, env = process.env } = {}) {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+      env: {
+        ...env,
+        LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+        LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+      },
+    });
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+  } catch (err) {
+    return {
+      ok: false,
+      stdout: err?.stdout ?? '',
+      stderr: err?.stderr ?? (err instanceof Error ? err.message : String(err)),
+      code: err?.code ?? 1,
+    };
+  }
+}
+
+function parseJsonSafe(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Try extracting outermost JSON object or array
+    const firstBrace = trimmed.indexOf('{');
+    const lastBrace = trimmed.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6-Channel Read-Only Collectors (WeChat, Feishu IM, Feishu Mail, Gmail, SMS, Phone Notifs)
+// ---------------------------------------------------------------------------
+
+async function collectFeishuIm(startDate, endDate) {
+  const res = await runCmd(
+    'lark-cli',
+    [
+      'im',
+      '+messages-search',
+      '--start',
+      formatBeijingIso(startDate),
+      '--end',
+      formatBeijingIso(endDate),
+      '--as',
+      'user',
+      '--format',
+      'json',
+    ],
+    { timeoutMs: 120_000 },
+  );
+  if (!res.ok) {
+    return { status: 'error', error: res.stderr.slice(0, 200), total: 0, items: [] };
+  }
+  const parsed = parseJsonSafe(res.stdout);
+  const messages = parsed?.data?.messages ?? [];
+  const items = [];
+  for (const m of messages) {
+    if (m?.sender?.sender_type !== 'user') continue;
+    if (m?.chat_id === FEISHU_HERMES_DM_CHAT_ID) continue;
+    const chatName = String(m?.chat_name ?? '').trim();
+    if (chatName && PUBLIC_COMMUNITY_GROUP_RE.test(chatName)) continue;
+    const txt = String(m?.content ?? '').trim();
+    if (!txt || XML_SNIPPET_RE.test(txt) || HARD_NOISE_RE.test(txt)) continue;
+    if (!SCHEDULE_SIGNAL_RE.test(txt) && !BOOKING_SIGNAL_RE.test(txt)) continue;
+    const senderName = String(m?.sender?.name ?? '未知').trim();
+    const kind = m?.chat_type === 'group' || m?.chat_type === 'topic' ? '群聊' : '单聊';
+    items.push({
+      channel: 'feishu_im',
+      chatTitle: chatName || senderName,
+      sender: senderName,
+      chatKind: kind,
+      occurredAt: normalizeBeijingIso(m?.create_time) ?? formatBeijingIso(endDate),
+      text: txt.slice(0, 300),
+    });
+  }
+  return { status: 'ok', total: messages.length, items: items.slice(0, 40) };
+}
+
+async function collectFeishuMail() {
+  const res = await runCmd(
+    'lark-cli',
+    ['mail', '+triage', '--is-unread', '--max', '20', '--as', 'user', '--format', 'json'],
+    { timeoutMs: 90_000 },
+  );
+  if (!res.ok) {
+    return { status: 'error', error: res.stderr.slice(0, 200), total: 0, items: [] };
+  }
+  const parsed = parseJsonSafe(res.stdout);
+  const messages = parsed?.messages ?? parsed?.data?.messages ?? [];
+  const items = [];
+  for (const m of messages.slice(0, 20)) {
+    const subj = String(m?.subject ?? m?.title ?? '').trim();
+    const snippet = String(m?.snippet ?? m?.summary ?? '').trim();
+    const combined = `${subj} ${snippet}`.trim();
+    if (!combined || HARD_NOISE_RE.test(combined)) continue;
+    if (!SCHEDULE_SIGNAL_RE.test(combined) && !BOOKING_SIGNAL_RE.test(combined)) continue;
+    const frmObj = m?.from ?? m?.sender ?? '';
+    const frm = typeof frmObj === 'object' && frmObj !== null
+      ? (frmObj.name || frmObj.address || '发件人')
+      : String(frmObj || '发件人');
+    items.push({
+      channel: 'feishu_mail',
+      chatTitle: subj.slice(0, 100) || '飞书邮件',
+      sender: String(frm).slice(0, 60),
+      chatKind: '邮件',
+      occurredAt: normalizeBeijingIso(m?.internal_date ?? m?.date) ?? formatBeijingIso(new Date()),
+      text: combined.slice(0, 300),
+    });
+  }
+  return { status: 'ok', total: messages.length, items: items.slice(0, 20) };
+}
+
+async function collectGmail(hours) {
+  if (!existsSync(DEFAULT_GWS_BRIDGE_PATH)) {
+    return { status: 'skipped_unavailable', total: 0, items: [] };
+  }
+  const days = Math.max(1, Math.ceil(hours / 24));
+  const query = `is:unread newer_than:${days}d -category:promotions`;
+  const listRes = await runCmd(
+    'python3',
+    [
+      DEFAULT_GWS_BRIDGE_PATH,
+      'gmail',
+      'users',
+      'messages',
+      'list',
+      '--params',
+      JSON.stringify({ userId: 'me', q: query, maxResults: 10 }),
+    ],
+    { timeoutMs: 90_000 },
+  );
+  if (!listRes.ok) {
+    return { status: 'error', error: listRes.stderr.slice(0, 200), total: 0, items: [] };
+  }
+  const listParsed = parseJsonSafe(listRes.stdout);
+  const msgRefs = listParsed?.messages ?? [];
+  const items = [];
+  for (const refItem of msgRefs.slice(0, 8)) {
+    const detailRes = await runCmd(
+      'python3',
+      [
+        DEFAULT_GWS_BRIDGE_PATH,
+        'gmail',
+        'users',
+        'messages',
+        'get',
+        '--params',
+        JSON.stringify({
+          userId: 'me',
+          id: refItem.id,
+          format: 'metadata',
+          metadataHeaders: ['From', 'Subject', 'Date'],
+        }),
+      ],
+      { timeoutMs: 45_000 },
+    );
+    if (!detailRes.ok) continue;
+    const detail = parseJsonSafe(detailRes.stdout);
+    const headers = {};
+    for (const h of detail?.payload?.headers ?? []) {
+      headers[h.name] = h.value;
+    }
+    const subj = String(headers.Subject ?? '').trim();
+    const snippet = String(detail?.snippet ?? '').trim();
+    const combined = `${subj} ${snippet}`.trim();
+    if (!combined || HARD_NOISE_RE.test(combined)) continue;
+    if (!SCHEDULE_SIGNAL_RE.test(combined) && !BOOKING_SIGNAL_RE.test(combined)) continue;
+    items.push({
+      channel: 'gmail',
+      chatTitle: subj.slice(0, 100) || 'Gmail',
+      sender: String(headers.From ?? '发件人').slice(0, 80),
+      chatKind: '邮件',
+      occurredAt: normalizeBeijingIso(headers.Date) ?? formatBeijingIso(new Date()),
+      text: combined.slice(0, 300),
+    });
+  }
+  return { status: 'ok', total: msgRefs.length, items };
+}
+
+async function collectWeChat(startDate, endDate) {
+  const sessRes = await runCmd('wx', ['sessions'], { timeoutMs: 60_000 });
+  if (!sessRes.ok || !sessRes.stdout.includes('status: ok')) {
+    return { status: 'skipped_unavailable', total: 0, items: [] };
+  }
+  const startSec = Math.floor(startDate.getTime() / 1000);
+  const endSec = Math.ceil(endDate.getTime() / 1000);
+  const blocks = sessRes.stdout.split('\n- chat:').slice(1);
+  const active = [];
+  for (const block of blocks) {
+    const name = block.split('\n')[0].trim();
+    const userMatch = block.match(/\n\s+username:\s*(.+)/);
+    const tsMatch = block.match(/\n\s+timestamp:\s*(\d+)/);
+    if (!userMatch || !tsMatch) continue;
+    const ts = Number(tsMatch[1]);
+    if (ts >= startSec && ts <= endSec) {
+      active.push({ name, username: userMatch[1].trim() });
+    }
+  }
+
+  const sinceStr = formatBeijingWallClock(startDate);
+  const untilStr = formatBeijingWallClock(endDate);
+  const items = [];
+  let total = 0;
+
+  for (const chat of active) {
+    if (chat.username.startsWith('gh_') && !BOOKING_SIGNAL_RE.test(chat.name)) continue;
+    if (PUBLIC_COMMUNITY_GROUP_RE.test(chat.name)) continue;
+    const histRes = await runCmd(
+      'wx',
+      ['history', chat.username, '--since', sinceStr, '--until', untilStr],
+      { timeoutMs: 60_000 },
+    );
+    if (!histRes.ok) continue;
+    let sender = '';
+    for (const line of histRes.stdout.split('\n')) {
+      const sv = line.match(/^\s+sender:\s*(.+)/);
+      if (sv) {
+        sender = sv[1].trim();
+        continue;
+      }
+      const cm = line.match(/^- content:\s*(.+)/);
+      if (!cm) continue;
+      const content = cm[1].trim().replace(/^'+|'+$/g, '');
+      if (!content || content === '|-' || content === '-') continue;
+      total += 1;
+      if (XML_SNIPPET_RE.test(content) || HARD_NOISE_RE.test(content)) continue;
+      if (!SCHEDULE_SIGNAL_RE.test(content) && !BOOKING_SIGNAL_RE.test(content)) continue;
+      const who = ['sonic shih', 'Sonic', 'sonic'].includes(sender) ? '我' : (sender || '对方');
+      items.push({
+        channel: 'wechat',
+        chatTitle: chat.name.slice(0, 60),
+        sender: who.slice(0, 40),
+        chatKind: chat.username.endsWith('@chatroom') ? '群聊' : '单聊',
+        occurredAt: formatBeijingIso(endDate),
+        text: content.slice(0, 300),
+      });
+    }
+  }
+  return { status: 'ok', total, items: items.slice(0, 40) };
+}
+
+async function detectAdbDevice() {
+  const res = await runCmd('adb', ['devices'], { timeoutMs: 20_000 });
+  if (!res.ok) return null;
+  const devices = res.stdout
+    .split(/\r?\n/)
+    .filter(line => line.includes('\tdevice'))
+    .map(line => line.split('\t')[0].trim())
+    .filter(Boolean);
+  const tailscale = devices.find(d => d.startsWith('100.'));
+  return tailscale ?? devices[0] ?? null;
+}
+
+async function collectAndroidSms(startDate, adbDevice) {
+  if (!adbDevice) {
+    return { status: 'skipped_offline', total: 0, items: [] };
+  }
+  const sinceMs = Math.floor(startDate.getTime());
+  const queryCmd =
+    `content query --uri content://sms/inbox --projection address:date:body --where "date > ${sinceMs}" --sort 'date DESC'`;
+  const res = await runCmd('adb', ['-s', adbDevice, 'shell', queryCmd], { timeoutMs: 60_000 });
+  if (!res.ok) {
+    return { status: 'error', error: res.stderr.slice(0, 200), total: 0, items: [] };
+  }
+  const items = [];
+  let total = 0;
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (!line.startsWith('Row:')) continue;
+    total += 1;
+    const addr = line.match(/address=([^,]+)/)?.[1]?.trim() ?? '短信';
+    const dateMs = Number(line.match(/date=(\d+)/)?.[1] ?? 0);
+    const body = line.match(/body=(.*)$/)?.[1]?.trim() ?? '';
+    if (!body || HARD_NOISE_RE.test(body)) continue;
+    if (!SCHEDULE_SIGNAL_RE.test(body) && !BOOKING_SIGNAL_RE.test(body)) continue;
+    items.push({
+      channel: 'sms',
+      chatTitle: `短信 ${addr.slice(0, 24)}`,
+      sender: addr.slice(0, 24),
+      chatKind: '短信',
+      occurredAt: dateMs > 0 ? formatBeijingIso(dateMs) : formatBeijingIso(new Date()),
+      text: body.slice(0, 300),
+    });
+  }
+  return { status: 'ok', total, items: items.slice(0, 30) };
+}
+
+async function collectAndroidNotifications(adbDevice) {
+  if (!adbDevice) {
+    return { status: 'skipped_offline', total: 0, items: [] };
+  }
+  const res = await runCmd('adb', ['-s', adbDevice, 'shell', 'dumpsys notification --noredact'], {
+    timeoutMs: 60_000,
+  });
+  if (!res.ok) {
+    return { status: 'error', error: res.stderr.slice(0, 200), total: 0, items: [] };
+  }
+  const seen = new Set();
+  const items = [];
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    if (!BOOKING_SIGNAL_RE.test(rawLine) && !/(?:预约成功|出票成功|登机提醒|检票|酒店入住|到店提醒|会议即将开始)/i.test(rawLine)) {
+      continue;
+    }
+    if (HARD_NOISE_RE.test(rawLine)) continue;
+    const cleaned = rawLine.replace(/\s+/g, ' ').trim().slice(0, 220);
+    if (cleaned.length < 12 || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    items.push({
+      channel: 'phone_notif',
+      chatTitle: '手机通知',
+      sender: 'App通知',
+      chatKind: '通知',
+      occurredAt: formatBeijingIso(new Date()),
+      text: cleaned,
+    });
+    if (items.length >= 15) break;
+  }
+  return { status: 'ok', total: items.length, items };
+}
+
+// ---------------------------------------------------------------------------
+// Feishu Primary Calendar Adapter (Agenda Read + Event Create)
+// ---------------------------------------------------------------------------
+
+export async function fetchFeishuAgenda(nowDate, daysAhead = 14) {
+  const startOfToday = new Date(nowDate.getTime());
+  const todayIsoDate = formatBeijingIso(startOfToday).slice(0, 10);
+  const startIso = `${todayIsoDate}T00:00:00+08:00`;
+  const endDate = new Date(Date.parse(startIso) + daysAhead * 86_400_000);
+  const endIso = formatBeijingIso(endDate);
+
+  const res = await runCmd(
+    'lark-cli',
+    [
+      'calendar',
+      '+agenda',
+      '--start',
+      startIso,
+      '--end',
+      endIso,
+      '--as',
+      'user',
+      '--format',
+      'json',
+    ],
+    { timeoutMs: 60_000 },
+  );
+  if (!res.ok) {
+    return { status: 'error', error: res.stderr.slice(0, 200), events: [] };
+  }
+  const parsed = parseJsonSafe(res.stdout);
+  const rawEvents = Array.isArray(parsed?.data)
+    ? parsed.data
+    : (parsed?.data?.items ?? parsed?.data?.events ?? []);
+  const events = rawEvents.map(ev => ({
+    eventId: String(ev?.event_id ?? ev?.id ?? ''),
+    summary: String(ev?.summary ?? ''),
+    description: String(ev?.description ?? ''),
+    startAt: normalizeBeijingIso(ev?.start_time?.datetime ?? ev?.start_time?.date ?? ev?.start_time),
+    endAt: normalizeBeijingIso(ev?.end_time?.datetime ?? ev?.end_time?.date ?? ev?.end_time),
+  }));
+  return { status: 'ok', events };
+}
+
+export async function createFeishuCalendarEvent({
+  calendarId = DEFAULT_CALENDAR_ID,
+  summary,
+  startAt,
+  endAt,
+  description,
+}) {
+  const args = [
+    'calendar',
+    '+create',
+    '--as',
+    'user',
+    '--calendar-id',
+    calendarId,
+    '--summary',
+    summary,
+    '--start',
+    startAt,
+    '--end',
+    endAt,
+    '--description',
+    description,
+    '--format',
+    'json',
+  ];
+  const res = await runCmd('lark-cli', args, { timeoutMs: 60_000 });
+  if (!res.ok) {
+    throw new Error(`lark-cli calendar +create 失败: ${res.stderr.slice(0, 300)}`);
+  }
+  const parsed = parseJsonSafe(res.stdout);
+  const eventId =
+    parsed?.data?.event?.event_id ??
+    parsed?.data?.event_id ??
+    parsed?.event?.event_id ??
+    parsed?.event_id ??
+    null;
+  if (!eventId) {
+    throw new Error(`lark-cli calendar +create 返回缺少 event_id: ${res.stdout.slice(0, 300)}`);
+  }
+  return { eventId: String(eventId), raw: parsed };
+}
+
+export function findMatchingFeishuEvent(candidate, agendaEvents, dedupeKey) {
+  const candStartMs = Date.parse(candidate.startAt);
+  const candNorm = normalizeTitleForDedupe(candidate.title);
+  for (const ev of agendaEvents) {
+    if (dedupeKey && ev.description && ev.description.includes(dedupeKey)) {
+      return ev;
+    }
+    const evStartMs = ev.startAt ? Date.parse(ev.startAt) : NaN;
+    if (!Number.isFinite(candStartMs) || !Number.isFinite(evStartMs)) continue;
+    const diffMin = Math.abs(candStartMs - evStartMs) / 60_000;
+    if (diffMin > 90) continue;
+    const evNorm = normalizeTitleForDedupe(ev.summary);
+    if (!candNorm || !evNorm) continue;
+    if (candNorm === evNorm || candNorm.includes(evNorm) || evNorm.includes(candNorm)) {
+      return ev;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// MDNCompany Ontology Gateway Client (Company Schedules ONLY!)
+// ---------------------------------------------------------------------------
+
+function createOntologyClient(gatewayUrl, token) {
+  const base = gatewayUrl.replace(/\/+$/, '');
+  async function call(path, body) {
+    const res = await fetch(base + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+    return { status: res.status, data };
+  }
+
+  async function queryAll(type, where) {
+    const items = [];
+    let cursor = undefined;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await call('/ontology/query', {
+        query: {
+          type,
+          ...(where ? { where } : {}),
+          limit: 100,
+          ...(cursor ? { cursor } : {}),
+        },
+      });
+      if (res.status === 403) return { forbidden: true, items: [] };
+      if (res.status !== 200) {
+        throw new Error(`Ontology query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      }
+      const batch = res.data?.items ?? [];
+      items.push(...batch);
+      cursor = res.data?.nextCursor ?? null;
+      if (!cursor || batch.length < 100) break;
+    }
+    return { forbidden: false, items };
+  }
+
+  async function evaluateFunction(fnName, input = {}) {
+    const res = await call('/ontology/functions', { function: fnName, input });
+    if (res.status !== 200) {
+      throw new Error(`Ontology function(${fnName}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+    }
+    return res.data;
+  }
+
+  async function applyAction(action, requestId, input) {
+    const res = await call('/ontology/actions', { action, requestId, input });
+    if (res.status !== 200) {
+      throw new Error(`Ontology action(${action}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+    }
+    return res.data;
+  }
+
+  return { call, queryAll, evaluateFunction, applyAction };
+}
+
+async function loadCompanyContext(client) {
+  const [orgsRes, oppsRes, projsRes, commsRes] = await Promise.all([
+    client.queryAll('Organization'),
+    client.queryAll('Opportunity'),
+    client.queryAll('Project'),
+    client.queryAll('Commitment'),
+  ]);
+  const existingSchedulesRes = await client.evaluateFunction('ListUpcomingCompanySchedules', {
+    includeCancelled: true,
+  });
+
+  const organizations = (orgsRes.items ?? []).map(o => ({
+    id: o.ref.id,
+    name: o.properties.name,
+    orgRole: o.properties.orgRole,
+    aliases: Array.isArray(o.properties.aliases) ? o.properties.aliases : [],
+  }));
+  const opportunities = (oppsRes.items ?? [])
+    .filter(o => !['won', 'lost'].includes(o.properties.stage))
+    .map(o => ({
+      id: o.ref.id,
+      name: o.properties.name,
+      stage: o.properties.stage,
+      nextAction: o.properties.nextAction ?? null,
+    }));
+  const projects = (projsRes.items ?? []).map(p => ({
+    id: p.ref.id,
+    name: p.properties.name,
+    kind: p.properties.kind,
+    deliveryStage: p.properties.deliveryStage ?? null,
+  }));
+  const commitments = (commsRes.items ?? [])
+    .filter(c => c.properties.state !== 'fulfilled')
+    .map(c => ({
+      id: c.ref.id,
+      name: c.properties.name,
+      state: c.properties.state,
+      dueAt: c.properties.dueAt ?? null,
+    }));
+
+  return {
+    organizations,
+    opportunities,
+    projects,
+    commitments,
+    existingSchedules: existingSchedulesRes?.items ?? [],
+    orgById: new Map(organizations.map(o => [o.id, o])),
+    oppById: new Map(opportunities.map(o => [o.id, o])),
+    projById: new Map(projects.map(p => [p.id, p])),
+    commById: new Map(commitments.map(c => [c.id, c])),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Local Private Schedule Store (0600, Strictly Outside MDNCompany PostgreSQL!)
+// ---------------------------------------------------------------------------
+
+async function loadPrivateScheduleStore(storePath) {
+  if (!existsSync(storePath)) {
+    return { schemaVersion: '1.0.0', privacyBoundary: 'local_private_only_never_enters_mdn_company', events: [] };
+  }
+  const raw = JSON.parse(await readFile(storePath, 'utf8'));
+  return {
+    schemaVersion: raw?.schemaVersion ?? '1.0.0',
+    privacyBoundary: 'local_private_only_never_enters_mdn_company',
+    events: Array.isArray(raw?.events) ? raw.events : [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Schedule Extraction: DeepSeek 4.1 Flash + Deterministic Fallback
+// ---------------------------------------------------------------------------
+
+const SCHEDULE_EXTRACTOR_SYSTEM_PROMPT = [
+  '你是 Sonic（ManDoNothing / Operation Front 创始人）的跨渠道行程分诊与提取引擎。',
+  '你的任务是从 6 个渠道（微信、飞书消息、飞书邮件、Gmail、手机短信、手机预约通知）筛选后的高信号片段中，精准识别**已经成立或具备明确日期时间的真实行程**，并严格执行**公私分流**与**宁缺毋滥**原则。',
+  '',
+  '【核心铁律】',
+  '1. 宁缺毋滥（绝不制造日历噪音）：',
+  '   - 好友/家人泛泛闲聊（如“哪天去见谁”“有个客户要聊聊”“改天约饭”“有空聊聊”）但未约定明确时间或未确认预约 -> 必须忽略（不输出或 scope="ignore"）。',
+  '   - 验证码、营销广告、促销券、支付成功提醒、账单扣款（如 Cursor 扣款失败）、公开社区/开发者交流群公告 -> 必须忽略。',
+  '   - 已经在飞书日历基线中存在的同一行程 -> 不必重复新建（或保持标题一致让系统自动去重）。',
+  '2. 严格公私物理分流（scope 字段）：',
+  '   - "company"：ManDoNothing 公司业务行程（客户会议、产品 Demo、售前沟通、交付评审、合作伙伴同步、公司内部会议、商务出差航班/高铁、合同/里程碑截止）。仅可从上下文提供的 organizations / opportunities / projects / commitments ID 列表中绑定真实存在的 ID，绝不可臆造 ID！',
+  '   - "personal"：纯私人生活行程（私人餐厅订座、医院挂号/体检、私人航班高铁酒店、健身/泰拳/运动、演出/赛事、家庭/朋友已敲定明确时间的聚会或个人事务）。私人行程绝对禁止绑定任何公司 organizationId/opportunityId/projectId/commitmentId。',
+  '3. 时间与标题规范：',
+  '   - 所有 startAt / endAt 必须是带 +08:00 时区的标准 ISO-8601 字符串（如 "2026-12-01T15:00:00+08:00"），结合提供的「当前北京时间」准确换算“明天/后天/周四/下周二”等相对时间。',
+  '   - 结束时间未明说时，默认会议/活动时长 60 分钟；全天重要节点默认 09:00-10:00+08:00。',
+  '   - title 保持简洁纯净，**不要**自带 `[公司]` 或 `[私人]` 前缀（系统会自动添加），不要把日期时间塞进 title。',
+  '   - notes 必须脱敏（严禁出现手机号、邮箱、身份证号、密钥或原始聊天大段照搬）。',
+  '4. 仅输出严格合法 JSON，不要 Markdown 代码块外的多余文字：',
+  '   {"events":[{"scope":"company"|"personal"|"ignore","title":"...","eventKind":"client_meeting"|"sales_demo"|"delivery_review"|"partner_sync"|"internal_meeting"|"travel_business"|"milestone_deadline"|"personal_booking"|"personal_appointment"|"personal_travel"|"personal_activity","startAt":"YYYY-MM-DDTHH:MM:SS+08:00","endAt":"YYYY-MM-DDTHH:MM:SS+08:00","location":null,"notes":"...","sourceChannel":"wechat"|"feishu_im"|"feishu_mail"|"gmail"|"sms"|"phone_notif","organizationId":null,"opportunityId":null,"projectId":null,"commitmentId":null,"confidence":85,"reason":"..."}]}',
+].join('\n');
+
+export async function classifyCandidatesWithDeepSeek({
+  candidates,
+  companyContext,
+  feishuAgenda,
+  nowDate,
+  llmConfig,
+}) {
+  if (!candidates.length) {
+    return { mode: 'deepseek', model: llmConfig.model, events: [] };
+  }
+  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const bjNow = formatBeijingIso(nowDate);
+  const bjWeekday = weekdays[new Date(nowDate.getTime() + 480 * 60_000).getUTCDay()];
+
+  const userPayload = {
+    currentTimeBeijing: `${bjNow} (${bjWeekday})`,
+    existingFeishuCalendarBaseline: feishuAgenda.slice(0, 30).map(e => ({
+      startAt: e.startAt,
+      summary: e.summary,
+    })),
+    companyOntologyContext: {
+      organizations: companyContext.organizations.slice(0, 60),
+      opportunities: companyContext.opportunities.slice(0, 40),
+      projects: companyContext.projects.slice(0, 30),
+      commitments: companyContext.commitments.slice(0, 30),
+    },
+    channelSnippets: candidates.slice(0, 60).map((c, idx) => ({
+      idx,
+      channel: c.channel,
+      chatTitle: c.chatTitle,
+      sender: c.sender,
+      chatKind: c.chatKind,
+      occurredAt: c.occurredAt,
+      text: c.text,
+    })),
+  };
+
+  const res = await fetch(`${llmConfig.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${llmConfig.apiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: llmConfig.model,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SCHEDULE_EXTRACTOR_SYSTEM_PROMPT },
+        { role: 'user', content: JSON.stringify(userPayload) },
+      ],
+    }),
+    signal: AbortSignal.timeout(90_000),
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`DeepSeek schedule extractor HTTP ${res.status}: ${errText.slice(0, 300)}`);
+  }
+  const payload = await res.json();
+  const content = payload?.choices?.[0]?.message?.content ?? '';
+  const parsed = parseJsonSafe(content);
+  if (!parsed || !Array.isArray(parsed.events)) {
+    throw new Error(`DeepSeek schedule extractor returned invalid JSON: ${content.slice(0, 300)}`);
+  }
+  return { mode: 'deepseek', model: llmConfig.model, events: parsed.events };
+}
+
+function parseExplicitDateTimeFromText(text, nowDate) {
+  const bjNow = new Date(nowDate.getTime() + 480 * 60_000);
+  const year = bjNow.getUTCFullYear();
+  const pad = n => String(n).padStart(2, '0');
+
+  // 1. YYYY-MM-DD HH:MM
+  let m = text.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s*(?:T|\s+)?(\d{1,2}):(\d{2})/);
+  if (m) {
+    return `${m[1]}-${pad(m[2])}-${pad(m[3])}T${pad(m[4])}:${m[5]}:00+08:00`;
+  }
+  // 2. MM月DD日 (上午|下午|晚上)? HH点/时(MM分)?
+  m = text.match(/(\d{1,2})\s*[月/]\s*(\d{1,2})\s*[日号]?\s*(上午|下午|中午|晚上|傍晚)?\s*(\d{1,2})\s*(?:[:点时]\s*(\d{1,2})?)/);
+  if (m) {
+    let hour = Number(m[4]);
+    const minute = Number(m[5] ?? 0);
+    if ((m[3] === '下午' || m[3] === '晚上' || m[3] === '傍晚') && hour < 12) hour += 12;
+    return `${year}-${pad(m[1])}-${pad(m[2])}T${pad(hour)}:${pad(minute)}:00+08:00`;
+  }
+  // 3. 今天/明天/后天 + (上午|下午|晚上)? HH点/时(:MM)?
+  m = text.match(/(今天|今晚|明天|后天)\s*(上午|下午|中午|晚上|傍晚)?\s*(\d{1,2})\s*(?:[:点时]\s*(\d{1,2})?)/);
+  if (m) {
+    const dayOffset = m[1] === '明天' ? 1 : m[1] === '后天' ? 2 : 0;
+    const base = new Date(bjNow.getTime() + dayOffset * 86_400_000);
+    let hour = Number(m[3]);
+    const minute = Number(m[4] ?? 0);
+    if ((m[1] === '今晚' || m[2] === '下午' || m[2] === '晚上' || m[2] === '傍晚') && hour < 12) {
+      hour += 12;
+    }
+    return `${base.getUTCFullYear()}-${pad(base.getUTCMonth() + 1)}-${pad(base.getUTCDate())}T${pad(hour)}:${pad(minute)}:00+08:00`;
+  }
+  return null;
+}
+
+export function classifyCandidatesWithRules({ candidates, companyContext, nowDate }) {
+  const events = [];
+  for (const c of candidates) {
+    const combined = `${c.chatTitle ?? ''} ${c.text ?? ''}`;
+    if (HARD_NOISE_RE.test(combined) || CASUAL_UNCONFIRMED_RE.test(combined)) continue;
+    const startAt = parseExplicitDateTimeFromText(combined, nowDate);
+    if (!startAt) continue;
+    const endAt = formatBeijingIso(Date.parse(startAt) + 3600_000);
+
+    // Try matching known company organizations/opportunities/projects
+    let matchedOrg = null;
+    for (const org of companyContext.organizations) {
+      if (org.orgRole === 'internal') continue;
+      const names = [org.name, ...(org.aliases ?? [])].filter(n => typeof n === 'string' && n.length >= 2);
+      if (names.some(n => combined.includes(n))) {
+        matchedOrg = org;
+        break;
+      }
+    }
+    let matchedOpp = null;
+    if (matchedOrg) {
+      matchedOpp = companyContext.opportunities.find(o => o.name.includes(matchedOrg.name)) ?? null;
+    }
+    let matchedProj = null;
+    for (const proj of companyContext.projects) {
+      if (proj.name.length >= 2 && combined.includes(proj.name)) {
+        matchedProj = proj;
+        break;
+      }
+    }
+
+    const isPersonal = !matchedOrg && !matchedProj && PERSONAL_BOOKING_HINT_RE.test(combined);
+    const isCompany = Boolean(matchedOrg || matchedProj || (!isPersonal && COMPANY_BUSINESS_HINT_RE.test(combined)));
+    if (!isPersonal && !isCompany) continue;
+
+    if (isCompany) {
+      const eventKind = /demo|演示|方案/i.test(combined)
+        ? 'sales_demo'
+        : /交付|验收|评审/i.test(combined)
+          ? 'delivery_review'
+          : /航班|高铁|出差|酒店/i.test(combined)
+            ? 'travel_business'
+            : /周会|内部|例会/i.test(combined)
+              ? 'internal_meeting'
+              : 'client_meeting';
+      const title = matchedOrg
+        ? `${matchedOrg.name} 业务沟通`
+        : desensitizeIntakeText(c.chatTitle || c.text, 40, '公司业务日程');
+      events.push({
+        scope: 'company',
+        title,
+        eventKind,
+        startAt,
+        endAt,
+        location: null,
+        notes: desensitizeIntakeText(c.text, 180, '来自跨渠道沟通的已确认公司日程'),
+        sourceChannel: c.channel,
+        organizationId: matchedOrg?.id ?? null,
+        opportunityId: matchedOpp?.id ?? null,
+        projectId: matchedProj?.id ?? null,
+        commitmentId: null,
+        confidence: matchedOrg ? 88 : 76,
+        reason: matchedOrg ? `规则匹配已建档组织 ${matchedOrg.name} 及明确时间` : '规则匹配公司业务关键词及明确时间',
+      });
+    } else {
+      const title = desensitizeIntakeText(
+        c.chatTitle && !/^短信|^手机通知/.test(c.chatTitle) ? c.chatTitle : c.text.slice(0, 32),
+        40,
+        '私人预约行程',
+      );
+      events.push({
+        scope: 'personal',
+        title,
+        eventKind: /航班|高铁|酒店/.test(combined) ? 'personal_travel' : 'personal_booking',
+        startAt,
+        endAt,
+        location: null,
+        notes: desensitizeIntakeText(c.text, 180, '私人预订或生活行程'),
+        sourceChannel: c.channel,
+        organizationId: null,
+        opportunityId: null,
+        projectId: null,
+        commitmentId: null,
+        confidence: 82,
+        reason: '规则匹配私人预订/生活场景及明确时间',
+      });
+    }
+  }
+  return { mode: 'rules', model: 'deterministic-rules', events };
+}
+
+// ---------------------------------------------------------------------------
+// Sanitization & Validation of Extracted Events
+// ---------------------------------------------------------------------------
+
+export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext) {
+  const companyEvents = [];
+  const personalEvents = [];
+  const ignoredEvents = [];
+  const seenDedupeKeys = new Set();
+
+  for (const item of rawEvents ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const scope = String(item.scope ?? 'ignore').trim().toLowerCase();
+    if (scope !== 'company' && scope !== 'personal') {
+      ignoredEvents.push({ reason: item.reason ?? 'scope=ignore', title: item.title ?? '' });
+      continue;
+    }
+    const confidence = Number(item.confidence ?? 0);
+    if (!Number.isFinite(confidence) || confidence < 65) {
+      ignoredEvents.push({ reason: `low_confidence(${confidence})`, title: item.title ?? '' });
+      continue;
+    }
+    const startAt = normalizeBeijingIso(item.startAt);
+    if (!startAt) {
+      ignoredEvents.push({ reason: 'invalid_startAt', title: item.title ?? '' });
+      continue;
+    }
+    let endAt = normalizeBeijingIso(item.endAt);
+    if (!endAt || Date.parse(endAt) <= Date.parse(startAt)) {
+      endAt = formatBeijingIso(Date.parse(startAt) + 3600_000);
+    }
+
+    const rawTitle = String(item.title ?? '')
+      .replace(/^\[(?:公司|私人|个人|company|private)\]\s*/i, '')
+      .trim();
+    const title = desensitizeIntakeText(rawTitle, 120);
+    if (!title || title.length < 2) {
+      ignoredEvents.push({ reason: 'empty_title', title: rawTitle });
+      continue;
+    }
+
+    const location = item.location ? desensitizeIntakeText(String(item.location), 160) : null;
+    const notes = item.notes ? desensitizeIntakeText(String(item.notes), 500) : null;
+    const sourceChannel = VALID_SCHEDULE_CHANNELS.includes(item.sourceChannel) ? item.sourceChannel : 'wechat';
+    const dedupeKey = makeScheduleDedupeKey(scope, title, startAt);
+
+    if (seenDedupeKeys.has(dedupeKey)) continue;
+    seenDedupeKeys.add(dedupeKey);
+
+    if (scope === 'company') {
+      const eventKind = COMPANY_EVENT_KINDS.has(item.eventKind) ? item.eventKind : 'client_meeting';
+      const organizationId = item.organizationId && companyContext.orgById.has(item.organizationId)
+        ? item.organizationId
+        : null;
+      const opportunityId = item.opportunityId && companyContext.oppById.has(item.opportunityId)
+        ? item.opportunityId
+        : null;
+      const projectId = item.projectId && companyContext.projById.has(item.projectId)
+        ? item.projectId
+        : null;
+      const commitmentId = item.commitmentId && companyContext.commById.has(item.commitmentId)
+        ? item.commitmentId
+        : null;
+
+      companyEvents.push({
+        scope: 'company',
+        dedupeKey,
+        title,
+        calendarSummary: `[公司] ${title}`,
+        eventKind,
+        startAt,
+        endAt,
+        location,
+        notes,
+        sourceChannel,
+        organizationId,
+        opportunityId,
+        projectId,
+        commitmentId,
+        confidence,
+        reason: desensitizeIntakeText(item.reason ?? '', 200) ?? '',
+      });
+    } else {
+      // HARD PRIVACY ISOLATION: strip any company IDs completely for personal events!
+      personalEvents.push({
+        scope: 'personal',
+        dedupeKey,
+        title,
+        calendarSummary: `[私人] ${title}`,
+        eventKind: String(item.eventKind ?? 'personal_booking'),
+        startAt,
+        endAt,
+        location,
+        notes,
+        sourceChannel,
+        confidence,
+        reason: desensitizeIntakeText(item.reason ?? '', 200) ?? '',
+      });
+    }
+  }
+
+  return { companyEvents, personalEvents, ignoredEvents };
+}
+
+function buildCompanyCalendarDescription(ev, scheduleEventId, companyContext) {
+  const lines = [
+    `**类型**：公司业务行程（${ev.eventKind}）`,
+    `**MDNCompany ID**：\`${scheduleEventId}\``,
+  ];
+  if (ev.organizationId) {
+    const org = companyContext.orgById.get(ev.organizationId);
+    lines.push(`**关联组织**：${org ? org.name : ev.organizationId}（\`${ev.organizationId}\`）`);
+  }
+  if (ev.opportunityId) {
+    const opp = companyContext.oppById.get(ev.opportunityId);
+    lines.push(`**关联商机**：${opp ? opp.name : ev.opportunityId}（\`${ev.opportunityId}\`）`);
+  }
+  if (ev.projectId) {
+    const proj = companyContext.projById.get(ev.projectId);
+    lines.push(`**关联项目**：${proj ? proj.name : ev.projectId}（\`${ev.projectId}\`）`);
+  }
+  if (ev.commitmentId) {
+    const comm = companyContext.commById.get(ev.commitmentId);
+    lines.push(`**关联承诺**：${comm ? comm.name : ev.commitmentId}（\`${ev.commitmentId}\`）`);
+  }
+  if (ev.location) lines.push(`**地点**：${ev.location}`);
+  if (ev.notes) lines.push(`\n**摘要**：${ev.notes}`);
+  lines.push(`\n---\n*来源渠道：${ev.sourceChannel}｜去重键：\`${ev.dedupeKey}\`*`);
+  return lines.join('\n');
+}
+
+function buildPersonalCalendarDescription(ev) {
+  const lines = [
+    `**类型**：私人行程（物理隔离于公司本体之外）`,
+  ];
+  if (ev.location) lines.push(`**地点**：${ev.location}`);
+  if (ev.notes) lines.push(`\n**说明**：${ev.notes}`);
+  lines.push(`\n---\n*来源渠道：${ev.sourceChannel}｜本地隔离键：\`${ev.dedupeKey}\`*`);
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Main Orchestration Pipeline
+// ---------------------------------------------------------------------------
+
+function parseArgs(argv) {
+  const homeDir = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+  const opts = {
+    mode: 'dry-run',
+    hours: DEFAULT_WINDOW_HOURS,
+    channels: [...VALID_SCHEDULE_CHANNELS],
+    homeDir,
+    gatewayUrl: process.env.MDN_GATEWAY_URL ?? DEFAULT_GATEWAY_URL,
+    token: null,
+    privateStorePath: null,
+    checkpointPath: null,
+    calendarId: DEFAULT_CALENDAR_ID,
+    skipCalendarWrite: false,
+    classifier: 'auto',
+    nowIso: null,
+    candidatesFile: null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--dry-run') opts.mode = 'dry-run';
+    else if (arg === '--apply') opts.mode = 'apply';
+    else if (arg === '--hours') opts.hours = Math.max(1, Math.min(168, Number(argv[++i] ?? DEFAULT_WINDOW_HOURS)));
+    else if (arg === '--channels') {
+      const list = String(argv[++i] ?? '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      opts.channels = list.filter(ch => VALID_SCHEDULE_CHANNELS.includes(ch));
+    } else if (arg === '--home') opts.homeDir = resolve(argv[++i] ?? '');
+    else if (arg === '--gateway-url') opts.gatewayUrl = String(argv[++i] ?? DEFAULT_GATEWAY_URL).trim();
+    else if (arg === '--token') opts.token = String(argv[++i] ?? '').trim();
+    else if (arg === '--private-store') opts.privateStorePath = resolve(argv[++i] ?? '');
+    else if (arg === '--checkpoint') opts.checkpointPath = resolve(argv[++i] ?? '');
+    else if (arg === '--calendar-id') opts.calendarId = String(argv[++i] ?? DEFAULT_CALENDAR_ID).trim();
+    else if (arg === '--skip-calendar-write') opts.skipCalendarWrite = true;
+    else if (arg === '--classifier') opts.classifier = String(argv[++i] ?? 'auto').trim();
+    else if (arg === '--now') opts.nowIso = String(argv[++i] ?? '').trim();
+    else if (arg === '--candidates-file') opts.candidatesFile = resolve(argv[++i] ?? '');
+    else throw new Error(`未知参数: ${arg}`);
+  }
+  opts.privateStorePath = opts.privateStorePath ?? join(opts.homeDir, 'private-schedule', 'events.json');
+  opts.checkpointPath = opts.checkpointPath ?? join(opts.homeDir, 'state', 'schedule-sync-checkpoint.json');
+  return opts;
+}
+
+export async function runScheduleSync(opts) {
+  const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
+  const startDate = new Date(nowDate.getTime() - opts.hours * 3600_000);
+  const token = await resolveGatewayToken(opts.homeDir, opts.token);
+  const ontologyClient = createOntologyClient(opts.gatewayUrl, token);
+
+  // 1. Load live company Ontology context + Feishu Primary Calendar baseline + local Private Store
+  const [companyContext, feishuAgendaRes, privateStore] = await Promise.all([
+    loadCompanyContext(ontologyClient),
+    fetchFeishuAgenda(nowDate, 14),
+    loadPrivateScheduleStore(opts.privateStorePath),
+  ]);
+  const agendaEvents = [...(feishuAgendaRes.events ?? [])];
+
+  // 2. Collect high-signal schedule snippets from all 6 channels (or injected --candidates-file)
+  const channelStats = {};
+  let rawCandidates = [];
+
+  if (opts.candidatesFile) {
+    const loaded = JSON.parse(await readFile(opts.candidatesFile, 'utf8'));
+    rawCandidates = Array.isArray(loaded) ? loaded : (loaded.candidates ?? []);
+    channelStats.injected = { status: 'ok', total: rawCandidates.length, hits: rawCandidates.length };
+  } else {
+    const wantsAndroid = opts.channels.includes('sms') || opts.channels.includes('phone_notif');
+    const adbDevice = wantsAndroid ? await detectAdbDevice() : null;
+
+    const collectors = {
+      wechat: () => collectWeChat(startDate, nowDate),
+      feishu_im: () => collectFeishuIm(startDate, nowDate),
+      feishu_mail: () => collectFeishuMail(),
+      gmail: () => collectGmail(opts.hours),
+      sms: () => collectAndroidSms(startDate, adbDevice),
+      phone_notif: () => collectAndroidNotifications(adbDevice),
+    };
+
+    const settled = await Promise.all(
+      opts.channels.map(async ch => [ch, await collectors[ch]()]),
+    );
+    for (const [ch, result] of settled) {
+      channelStats[ch] = {
+        status: result.status,
+        total: result.total ?? 0,
+        hits: (result.items ?? []).length,
+        ...(result.error ? { error: result.error } : {}),
+      };
+      rawCandidates.push(...(result.items ?? []));
+    }
+  }
+
+  // 3. Extract & classify company vs personal schedules (DeepSeek 4.1 Flash -> deterministic fallback)
+  const llmConfig = resolveLlmConfig(opts.homeDir);
+  let classification = { mode: 'none', model: null, events: [], fallbackReason: null };
+  if (rawCandidates.length > 0) {
+    const useDeepSeek =
+      opts.classifier === 'deepseek' ||
+      (opts.classifier === 'auto' && Boolean(llmConfig.apiKey));
+    if (useDeepSeek) {
+      try {
+        classification = await classifyCandidatesWithDeepSeek({
+          candidates: rawCandidates,
+          companyContext,
+          feishuAgenda: agendaEvents,
+          nowDate,
+          llmConfig,
+        });
+      } catch (err) {
+        if (opts.classifier === 'deepseek') throw err;
+        classification = {
+          ...classifyCandidatesWithRules({ candidates: rawCandidates, companyContext, nowDate }),
+          fallbackReason: err instanceof Error ? err.message : String(err),
+        };
+      }
+    } else {
+      classification = classifyCandidatesWithRules({ candidates: rawCandidates, companyContext, nowDate });
+    }
+  }
+
+  // 4. Sanitize & strictly partition company vs personal schedules
+  const { companyEvents, personalEvents, ignoredEvents } = sanitizeAndSplitExtractedEvents(
+    classification.events,
+    companyContext,
+  );
+
+  // 5A. Process COMPANY Schedules -> MDNCompany Ontology + Feishu Primary Calendar ([公司] prefix)
+  const companyResults = [];
+  const existingScheduleByDedupe = new Map(
+    companyContext.existingSchedules.map(s => [s.dedupeKey, s]),
+  );
+
+  for (const ev of companyEvents) {
+    const existingObj = existingScheduleByDedupe.get(ev.dedupeKey) ?? null;
+    const matchedCal = findMatchingFeishuEvent(ev, agendaEvents, ev.dedupeKey);
+    const scheduleEventId = `evt-${ev.dedupeKey}`.slice(0, 80);
+
+    if (opts.mode === 'dry-run') {
+      companyResults.push({
+        action: existingObj ? 'already_in_ontology' : 'would_record_company_schedule',
+        calendarAction: matchedCal ? 'already_on_feishu_calendar' : 'would_create_feishu_event',
+        scheduleEventId,
+        calendarSummary: ev.calendarSummary,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        organizationId: ev.organizationId,
+        opportunityId: ev.opportunityId,
+        projectId: ev.projectId,
+        commitmentId: ev.commitmentId,
+        existingCalendarEventId: matchedCal?.eventId ?? existingObj?.externalCalendarEventId ?? null,
+        dedupeKey: ev.dedupeKey,
+      });
+      continue;
+    }
+
+    // Apply: Step 1 -> RecordCompanyScheduleEvent (idempotent in MDNCompany)
+    const recordedRef = await ontologyClient.applyAction(
+      'RecordCompanyScheduleEvent',
+      `sched-rec-${ev.dedupeKey}`,
+      compact({
+        dedupeKey: ev.dedupeKey,
+        name: ev.title,
+        eventKind: ev.eventKind,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        sourceChannel: ev.sourceChannel,
+        ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
+        status: 'confirmed',
+        location: ev.location,
+        agendaSummary: ev.notes,
+        dataScope: 'company_internal',
+        organization: ev.organizationId ? { type: 'Organization', id: ev.organizationId } : undefined,
+        opportunity: ev.opportunityId ? { type: 'Opportunity', id: ev.opportunityId } : undefined,
+        project: ev.projectId ? { type: 'Project', id: ev.projectId } : undefined,
+        commitment: ev.commitmentId ? { type: 'Commitment', id: ev.commitmentId } : undefined,
+        sourceSystem: ev.sourceChannel,
+        sourceId: ev.dedupeKey,
+        occurredAt: ev.startAt,
+        confirmationState: 'provisional',
+      }),
+    );
+
+    // Re-read current revision & sync state
+    const latestList = await ontologyClient.evaluateFunction('ListUpcomingCompanySchedules', {
+      includeCancelled: true,
+    });
+    const currentRow = (latestList.items ?? []).find(x => x.id === recordedRef.id);
+    let calendarEventId = currentRow?.externalCalendarEventId ?? matchedCal?.eventId ?? null;
+    let calendarAction = 'already_synced';
+
+    if (currentRow && currentRow.calendarSyncState !== 'synced') {
+      if (!calendarEventId && !opts.skipCalendarWrite) {
+        const created = await createFeishuCalendarEvent({
+          calendarId: opts.calendarId,
+          summary: ev.calendarSummary,
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+          description: buildCompanyCalendarDescription(ev, recordedRef.id, companyContext),
+        });
+        calendarEventId = created.eventId;
+        calendarAction = 'created_feishu_event';
+        agendaEvents.push({
+          eventId: calendarEventId,
+          summary: ev.calendarSummary,
+          description: ev.dedupeKey,
+          startAt: ev.startAt,
+          endAt: ev.endAt,
+        });
+      } else if (calendarEventId) {
+        calendarAction = 'linked_existing_feishu_event';
+      } else {
+        calendarAction = 'skipped_calendar_write';
+      }
+
+      if (calendarEventId) {
+        await ontologyClient.applyAction(
+          'MarkScheduleEventSynced',
+          `sched-sync-${ev.dedupeKey}-${currentRow.revision}`,
+          {
+            scheduleEvent: recordedRef,
+            expectedRevision: currentRow.revision,
+            externalCalendarProvider: 'feishu_primary',
+            externalCalendarEventId: calendarEventId,
+            calendarSyncState: 'synced',
+          },
+        );
+      }
+    }
+
+    companyResults.push({
+      action: existingObj ? 'enriched_existing_company_schedule' : 'recorded_company_schedule',
+      calendarAction,
+      scheduleEventId: recordedRef.id,
+      calendarSummary: ev.calendarSummary,
+      externalCalendarEventId: calendarEventId,
+      startAt: ev.startAt,
+      endAt: ev.endAt,
+      organizationId: ev.organizationId,
+      opportunityId: ev.opportunityId,
+      projectId: ev.projectId,
+      commitmentId: ev.commitmentId,
+      dedupeKey: ev.dedupeKey,
+    });
+  }
+
+  // 5B. Also sync any pre-existing Ontology ScheduleEvent with calendarSyncState === 'pending'
+  const processedCompanyDedupeKeys = new Set(companyEvents.map(e => e.dedupeKey));
+  const backlogSynced = [];
+  for (const row of companyContext.existingSchedules) {
+    if (row.calendarSyncState !== 'pending' || row.status === 'cancelled') continue;
+    if (processedCompanyDedupeKeys.has(row.dedupeKey)) continue;
+
+    const syntheticEv = {
+      scope: 'company',
+      dedupeKey: row.dedupeKey,
+      title: row.name,
+      calendarSummary: `[公司] ${row.name}`,
+      eventKind: row.eventKind,
+      startAt: normalizeBeijingIso(row.startAt) ?? row.startAt,
+      endAt: normalizeBeijingIso(row.endAt) ?? row.endAt,
+      location: row.location,
+      notes: row.agendaSummary,
+      sourceChannel: row.sourceChannel,
+      organizationId: row.organizationId,
+      opportunityId: row.opportunityId,
+      projectId: row.projectId,
+      commitmentId: row.commitmentId,
+    };
+    const matchedCal = findMatchingFeishuEvent(syntheticEv, agendaEvents, row.dedupeKey);
+    if (opts.mode === 'dry-run') {
+      backlogSynced.push({
+        scheduleEventId: row.id,
+        calendarAction: matchedCal ? 'would_link_existing' : 'would_create_feishu_event',
+        calendarSummary: syntheticEv.calendarSummary,
+      });
+      continue;
+    }
+    let calendarEventId = matchedCal?.eventId ?? null;
+    let calendarAction = 'linked_existing_feishu_event';
+    if (!calendarEventId && !opts.skipCalendarWrite) {
+      const created = await createFeishuCalendarEvent({
+        calendarId: opts.calendarId,
+        summary: syntheticEv.calendarSummary,
+        startAt: syntheticEv.startAt,
+        endAt: syntheticEv.endAt,
+        description: buildCompanyCalendarDescription(syntheticEv, row.id, companyContext),
+      });
+      calendarEventId = created.eventId;
+      calendarAction = 'created_feishu_event';
+      agendaEvents.push({
+        eventId: calendarEventId,
+        summary: syntheticEv.calendarSummary,
+        description: row.dedupeKey,
+        startAt: syntheticEv.startAt,
+        endAt: syntheticEv.endAt,
+      });
+    }
+    if (calendarEventId) {
+      await ontologyClient.applyAction(
+        'MarkScheduleEventSynced',
+        `sched-backlog-sync-${row.id}-${row.revision}`,
+        {
+          scheduleEvent: row.ref,
+          expectedRevision: row.revision,
+          externalCalendarProvider: 'feishu_primary',
+          externalCalendarEventId: calendarEventId,
+          calendarSyncState: 'synced',
+        },
+      );
+      backlogSynced.push({
+        scheduleEventId: row.id,
+        calendarAction,
+        externalCalendarEventId: calendarEventId,
+      });
+    }
+  }
+
+  // 6. Process PERSONAL Schedules -> Strictly Local 0600 JSON + Feishu Primary Calendar ([私人] prefix)
+  //    HARD PRIVACY INVARIANT: ZERO calls to ontologyClient / MDNCompany PostgreSQL!
+  const personalResults = [];
+  const privateByDedupe = new Map(privateStore.events.map(e => [e.dedupeKey, e]));
+  let privateStoreDirty = false;
+
+  for (const ev of personalEvents) {
+    const existingPrivate = privateByDedupe.get(ev.dedupeKey) ?? null;
+    const matchedCal = findMatchingFeishuEvent(ev, agendaEvents, ev.dedupeKey);
+
+    if (opts.mode === 'dry-run') {
+      personalResults.push({
+        action: existingPrivate ? 'already_in_private_store' : 'would_save_private_store',
+        calendarAction: matchedCal ? 'already_on_feishu_calendar' : 'would_create_feishu_event',
+        calendarSummary: ev.calendarSummary,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        dedupeKey: ev.dedupeKey,
+        isolatedFromOntology: true,
+      });
+      continue;
+    }
+
+    let calendarEventId = existingPrivate?.externalCalendarEventId ?? matchedCal?.eventId ?? null;
+    let calendarAction = 'already_synced';
+
+    if (!calendarEventId && !opts.skipCalendarWrite) {
+      const created = await createFeishuCalendarEvent({
+        calendarId: opts.calendarId,
+        summary: ev.calendarSummary,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        description: buildPersonalCalendarDescription(ev),
+      });
+      calendarEventId = created.eventId;
+      calendarAction = 'created_feishu_event';
+      agendaEvents.push({
+        eventId: calendarEventId,
+        summary: ev.calendarSummary,
+        description: ev.dedupeKey,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+      });
+    } else if (calendarEventId && !existingPrivate?.externalCalendarEventId) {
+      calendarAction = 'linked_existing_feishu_event';
+    } else if (!calendarEventId) {
+      calendarAction = 'skipped_calendar_write';
+    }
+
+    const nowIso = formatBeijingIso(nowDate);
+    if (existingPrivate) {
+      if (calendarEventId && !existingPrivate.externalCalendarEventId) {
+        existingPrivate.externalCalendarEventId = calendarEventId;
+        existingPrivate.calendarSyncState = 'synced';
+        existingPrivate.updatedAt = nowIso;
+        privateStoreDirty = true;
+      }
+    } else {
+      const newRecord = {
+        id: `priv-${ev.dedupeKey}`,
+        dedupeKey: ev.dedupeKey,
+        title: ev.title,
+        calendarSummary: ev.calendarSummary,
+        eventKind: ev.eventKind,
+        startAt: ev.startAt,
+        endAt: ev.endAt,
+        location: ev.location,
+        notes: ev.notes,
+        sourceChannel: ev.sourceChannel,
+        externalCalendarProvider: calendarEventId ? 'feishu_primary' : null,
+        externalCalendarEventId: calendarEventId,
+        calendarSyncState: calendarEventId ? 'synced' : 'pending',
+        recordedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      privateStore.events.push(newRecord);
+      privateByDedupe.set(ev.dedupeKey, newRecord);
+      privateStoreDirty = true;
+    }
+
+    personalResults.push({
+      action: existingPrivate ? 'reused_private_record' : 'saved_private_record',
+      calendarAction,
+      calendarSummary: ev.calendarSummary,
+      externalCalendarEventId: calendarEventId,
+      startAt: ev.startAt,
+      endAt: ev.endAt,
+      dedupeKey: ev.dedupeKey,
+      isolatedFromOntology: true,
+    });
+  }
+
+  if (opts.mode === 'apply' && (privateStoreDirty || !existsSync(opts.privateStorePath))) {
+    privateStore.updatedAt = formatBeijingIso(nowDate);
+    await atomicWritePrivateJson(opts.privateStorePath, privateStore);
+  }
+
+  const summary = {
+    status: 'ok',
+    mode: opts.mode,
+    window: {
+      startAt: formatBeijingIso(startDate),
+      endAt: formatBeijingIso(nowDate),
+      hours: opts.hours,
+    },
+    channels: channelStats,
+    feishuAgendaBaselineCount: feishuAgendaRes.events?.length ?? 0,
+    candidatesCollected: rawCandidates.length,
+    classifier: {
+      mode: classification.mode,
+      model: classification.model,
+      ...(classification.fallbackReason ? { fallbackReason: classification.fallbackReason } : {}),
+    },
+    company: {
+      count: companyResults.length,
+      backlogSyncedCount: backlogSynced.length,
+      items: companyResults,
+      backlogSynced,
+    },
+    personal: {
+      count: personalResults.length,
+      isolatedStorePath: opts.privateStorePath,
+      neverEnteredMdnCompanyOntology: true,
+      items: personalResults,
+    },
+    ignoredCount: ignoredEvents.length,
+  };
+
+  if (opts.mode === 'apply') {
+    await atomicWritePrivateJson(opts.checkpointPath, {
+      lastRunAt: formatBeijingIso(nowDate),
+      channels: channelStats,
+      companyCount: companyResults.length,
+      personalCount: personalResults.length,
+      ignoredCount: ignoredEvents.length,
+      classifierMode: classification.mode,
+    });
+  }
+
+  return summary;
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const opts = parseArgs(process.argv.slice(2));
+  runScheduleSync(opts)
+    .then(result => {
+      console.log(JSON.stringify(result, null, 2));
+    })
+    .catch(err => {
+      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+      process.exit(1);
+    });
+}

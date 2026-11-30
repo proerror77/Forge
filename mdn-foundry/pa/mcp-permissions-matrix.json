@@ -5,7 +5,7 @@
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "a21d07aa7a340bb12aedba49611abd1fda54c24fefb8d5d31850fd00f4ffd316",
+    "definitionDigest": "2d366d3755ae67db0d95ec0b22ac85905149ef6a23e32d53beb8c6d2a8350322",
     "foundryEngineVersion": "0.10.0",
     "foundrySourceCommit": "0e6aca9"
   },
@@ -1025,7 +1025,9 @@
           "Opportunity",
           "OpportunityStageLog",
           "CommunicationIntake",
-          "CommunicationIntakeTriageStateLog"
+          "CommunicationIntakeTriageStateLog",
+          "ScheduleEvent",
+          "ScheduleEventStatusLog"
         ]
       },
       "allowedInterfaces": {
@@ -1045,12 +1047,16 @@
           "CommunicationIntakeEvidence", "emittedEvidence", "sourceIntake",
           "CommunicationIntakeDecision", "escalatedDecision", "sourceIntakes",
           "CommunicationIntakeTriageStateLogProcess", "triageStateLogs",
+          "ScheduleEventOwner", "ScheduleEventOrganization", "ScheduleEventOpportunity",
+          "ScheduleEventProject", "ScheduleEventCommitment", "ScheduleEventIntake",
+          "ScheduleEventStatusLogProcess", "scheduleEvents", "statusLogs",
           "accountablePerson"
         ]
       },
       "allowedFunctions": {
         "v0_3_0": [
           "ListActiveOpportunities",
+          "ListUpcomingCompanySchedules",
           "CanAdvanceOpportunityStage",
           "CanUpdateOpportunityDetails",
           "CanLinkCrmRelationships"
@@ -1064,6 +1070,8 @@
         "v0_3_0": [
           "SubmitCrmSalesSignal",
           "IngestCommunicationIntake",
+          "RecordCompanyScheduleEvent",
+          "MarkScheduleEventSynced",
           "LinkCrmRelationships",
           "RecordOpportunity",
           "AdvanceOpportunityStage",
@@ -1072,6 +1080,7 @@
       },
       "deniedActions": [
         "TriageCommunicationIntake",
+        "UpdateScheduleEventStatus",
         "RecordAcceptance",
         "ResolveDecision",
         "RegisterProject",
@@ -1189,6 +1198,7 @@
           "ListOwnedProductsAndAssets",
           "ListPendingCommunicationIntakes",
           "GetCommunicationIntakeContext",
+          "ListUpcomingCompanySchedules",
           "GetExecutiveOverview",
           "GetExecutiveOverviewIncludingRestricted"
         ]
@@ -1206,6 +1216,9 @@
         "MergeScenarioProposal",
         "MergeCommunicationIntakeConsultation",
         "ProposeCommunicationIntakeConsultation",
+        "RecordCompanyScheduleEvent",
+        "MarkScheduleEventSynced",
+        "UpdateScheduleEventStatus",
         "SubmitScenarioReview",
         "SubmitScenarioReviewForMerge"
       ],
@@ -1367,13 +1380,14 @@
         "MarkProjectSummaryStale",
         "RevokeProjectSummary",
         "MergeScenarioProposal",
-        "TriageCommunicationIntake"
+        "TriageCommunicationIntake",
+        "UpdateScheduleEventStatus"
       ],
       "auditReadbackEndpoints": [
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/edit_history",
         "POST /ontology/services/execution_trace",
-        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog / CommunicationIntakeTriageStateLog)"
+        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog / CommunicationIntakeTriageStateLog / ScheduleEventStatusLog)"
       ],
       "auditReadbackMcpTools": [
         "ontology_list_action_log",

@@ -43,6 +43,7 @@ const LAUNCHD_LABELS = {
 };
 
 const COMM_INTAKE_LAUNCHD_LABEL = 'com.mandonothing.mdn-company.comm-intake';
+const SCHEDULE_SYNC_LAUNCHD_LABEL = 'com.mandonothing.mdn-company.schedule-sync';
 
 const FORBIDDEN_PATH_FRAGMENTS = [
   '.gemini/antigravity-cli/worktrees',
@@ -271,6 +272,126 @@ function buildCommIntakeLaunchdPlist({ label, runnerPath, homeDir, logsDir, publ
     .join('\n');
 
   const logPath = join(logsDir, 'comm-intake.log');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(runnerPath)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(homeDir)}</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StartCalendarInterval</key>
+  <array>
+${intervalsXml}
+  </array>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${xmlEscape(home)}</string>
+    <key>MDN_COMPANY_HOME</key>
+    <string>${xmlEscape(homeDir)}</string>
+    <key>MDN_GATEWAY_URL</key>
+    <string>${xmlEscape(publicUrl)}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(pathEnv)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function buildScheduleSyncRunnerScript({ nodeBin, homeDir, publicUrl }) {
+  const nodeDir = dirname(nodeBin);
+  const home = homedir();
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME="\${HOME:-${home}}"
+export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-${homeDir}}"
+export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-${publicUrl}}"
+export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
+export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+
+EXTRA_PATHS=(
+  "${nodeDir}"
+  "$HOME/Library/Android/sdk/platform-tools"
+  "$HOME/.local/bin"
+  "/opt/homebrew/bin"
+  "/usr/local/bin"
+  "$HOME/.hermes/node/bin"
+  "$HOME/.bun/bin"
+  "$HOME/.volta/bin"
+)
+if [[ -d "$HOME/.nvm/versions/node" ]]; then
+  for d in "$HOME"/.nvm/versions/node/*/bin; do
+    if [[ -d "$d" ]]; then
+      EXTRA_PATHS+=("$d")
+    fi
+  done
+fi
+for p in "\${EXTRA_PATHS[@]}"; do
+  if [[ -d "$p" && ":\${PATH:-}:" != *":$p:"* ]]; then
+    PATH="$p:\${PATH:-}"
+  fi
+done
+export PATH
+
+NODE_BIN="${nodeBin}"
+if [[ ! -x "$NODE_BIN" ]]; then
+  NODE_BIN="$(command -v node)"
+fi
+
+if [[ $# -eq 0 ]]; then
+  exec "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-schedules.mjs" \\
+    --apply \\
+    --home "$MDN_COMPANY_HOME" \\
+    --gateway-url "$MDN_GATEWAY_URL"
+else
+  exec "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-schedules.mjs" \\
+    --home "$MDN_COMPANY_HOME" \\
+    --gateway-url "$MDN_GATEWAY_URL" \\
+    "$@"
+fi
+`;
+}
+
+function buildScheduleSyncLaunchdPlist({ label, runnerPath, homeDir, logsDir, publicUrl, nodeBin }) {
+  const home = homedir();
+  const pathEnv = [
+    dirname(nodeBin),
+    join(home, 'Library', 'Android', 'sdk', 'platform-tools'),
+    join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+    '/usr/bin',
+    '/bin',
+  ].join(':');
+  // Daily at 09:00, 14:00, 20:00 (exact replacement for Hermes 行程三巡 0 9,14,20 * * *)
+  const intervalsXml = [9, 14, 20]
+    .map(
+      hour => `    <dict>
+      <key>Hour</key>
+      <integer>${hour}</integer>
+      <key>Minute</key>
+      <integer>0</integer>
+    </dict>`,
+    )
+    .join('\n');
+
+  const logPath = join(logsDir, 'schedule-sync.log');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1227,8 +1348,11 @@ async function main() {
   assert.equal(resolve(packagedManifest), resolve(manifestPath));
 
   const runtimeSyncDir = join(runtimeDir, 'sync');
+  const privateScheduleDir = join(opts.homeDir, 'private-schedule');
   await mkdir(runtimeSyncDir, { recursive: true, mode: 0o700 });
   await chmod(runtimeSyncDir, 0o700);
+  await mkdir(privateScheduleDir, { recursive: true, mode: 0o700 });
+  await chmod(privateScheduleDir, 0o700);
 
   const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
   const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
@@ -1237,7 +1361,9 @@ async function main() {
   const runtimeSubmitSalesSignalDst = join(runtimeSyncDir, 'submit-sales-signal.mjs');
   const runtimeSalesLookupDst = join(runtimeSyncDir, 'sales-lookup.mjs');
   const runtimeCommIntakeDst = join(runtimeSyncDir, 'collect-comm-intake.mjs');
+  const runtimeScheduleSyncDst = join(runtimeSyncDir, 'sync-schedules.mjs');
   const runtimeCommIntakeRunnerDst = join(runtimeDir, 'run-comm-intake.sh');
+  const runtimeScheduleSyncRunnerDst = join(runtimeDir, 'run-schedule-sync.sh');
   const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
 
   const nodeBin = process.execPath;
@@ -1251,6 +1377,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'submit-sales-signal.mjs'), runtimeSubmitSalesSignalDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), runtimeSalesLookupDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimePolicyPath, 0o644);
   await chmod(runtimeOsdkDst, 0o644);
@@ -1259,6 +1386,7 @@ async function main() {
   await chmod(runtimeSubmitSalesSignalDst, 0o700);
   await chmod(runtimeSalesLookupDst, 0o700);
   await chmod(runtimeCommIntakeDst, 0o700);
+  await chmod(runtimeScheduleSyncDst, 0o700);
 
   const commIntakeRunnerContent = buildCommIntakeRunnerScript({
     nodeBin,
@@ -1267,6 +1395,14 @@ async function main() {
   });
   assertNoTempWorktreeRef('runtime/run-comm-intake.sh', commIntakeRunnerContent);
   await writePrivateFile(runtimeCommIntakeRunnerDst, commIntakeRunnerContent, 0o700);
+
+  const scheduleSyncRunnerContent = buildScheduleSyncRunnerScript({
+    nodeBin,
+    homeDir: opts.homeDir,
+    publicUrl,
+  });
+  assertNoTempWorktreeRef('runtime/run-schedule-sync.sh', scheduleSyncRunnerContent);
+  await writePrivateFile(runtimeScheduleSyncRunnerDst, scheduleSyncRunnerContent, 0o700);
 
   try {
     await lstat(runtimeImplLink);
@@ -1284,6 +1420,7 @@ async function main() {
   assertNoTempWorktreeRef('runtime/sync/submit-sales-signal.mjs', await readFile(runtimeSubmitSalesSignalDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/sales-lookup.mjs', await readFile(runtimeSalesLookupDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/collect-comm-intake.mjs', await readFile(runtimeCommIntakeDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/sync-schedules.mjs', await readFile(runtimeScheduleSyncDst, 'utf8'));
 
   // 5. Load Foundry 0.10.0 engine helpers and start/reuse persistent PostgreSQL 17 container
   const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
@@ -1474,6 +1611,20 @@ async function main() {
     await writePrivateFile(commIntakePlistPath, commIntakePlistXml, 0o600);
     plistPaths.commIntake = commIntakePlistPath;
     await loadLaunchdPlist(COMM_INTAKE_LAUNCHD_LABEL, commIntakePlistPath);
+
+    const scheduleSyncPlistPath = join(launchAgentsDir, `${SCHEDULE_SYNC_LAUNCHD_LABEL}.plist`);
+    const scheduleSyncPlistXml = buildScheduleSyncLaunchdPlist({
+      label: SCHEDULE_SYNC_LAUNCHD_LABEL,
+      runnerPath: runtimeScheduleSyncRunnerDst,
+      homeDir: opts.homeDir,
+      logsDir,
+      publicUrl,
+      nodeBin,
+    });
+    assertNoTempWorktreeRef(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistXml);
+    await writePrivateFile(scheduleSyncPlistPath, scheduleSyncPlistXml, 0o600);
+    plistPaths.scheduleSync = scheduleSyncPlistPath;
+    await loadLaunchdPlist(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistPath);
   }
 
   // 8. Wait for Gateway /health and verify /workbench/ returns 200 when launchd or seeding is active
@@ -1544,6 +1695,9 @@ async function main() {
       runtimeSalesLookupPath: runtimeSalesLookupDst,
       runtimeCommIntakePath: runtimeCommIntakeDst,
       runtimeCommIntakeRunnerPath: runtimeCommIntakeRunnerDst,
+      runtimeScheduleSyncPath: runtimeScheduleSyncDst,
+      runtimeScheduleSyncRunnerPath: runtimeScheduleSyncRunnerDst,
+      privateScheduleDir,
       runtimeImplementationLink: runtimeImplLink,
       logsDir,
       stateDir,
