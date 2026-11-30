@@ -699,6 +699,14 @@ try {
         clientId: 'pa-dots-readonly',
       },
     ],
+    [
+      'token-sales',
+      {
+        owner: companyOwner,
+        scopes: matrix.profiles.pa_sales_readonly.oauthScopes,
+        clientId: 'pa-sales-readonly',
+      },
+    ],
   ]);
   const verifyToken = async token => {
     const p = principals.get(token);
@@ -1310,13 +1318,46 @@ try {
   let submission = '';
   for await (const chunk of submit.stdout) submission += chunk;
   assert.equal((await closed)[0], 0);
-  assert.equal(JSON.parse(submission).status, 'submitted');
+  const submitted = JSON.parse(submission);
+  assert.equal(submitted.status, 'submitted');
+
+  async function collectText(stream) {
+    let out = '';
+    for await (const chunk of stream) out += chunk;
+    return out;
+  }
+
+  async function runSalesLookup(args, extraEnv = {}) {
+    const child = spawn(process.execPath, [join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), ...args], {
+      env: {
+        ...process.env,
+        MDN_GATEWAY_URL: baseUrl,
+        MDN_SALES_READONLY_TOKEN: 'token-sales',
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const [stdout, stderr, [code]] = await Promise.all([
+      collectText(child.stdout),
+      collectText(child.stderr),
+      once(child, 'close'),
+    ]);
+    return { code, stdout, stderr, json: stdout.trim() ? JSON.parse(stdout) : null };
+  }
+
+  const pendingReceipt = await runSalesLookup(['receipt', submitted.evidenceId], {
+    MDN_RECEIPT_ATTEMPTS: '1',
+    MDN_RECEIPT_POLL_MS: '0',
+  });
+  assert.equal(pendingReceipt.code, 2, `pending receipt 应退出码 2，stderr=${pendingReceipt.stderr}`);
+  assert.deepEqual(pendingReceipt.json, { state: 'pending', evidenceId: submitted.evidenceId });
+
   await drainAutomation();
   const readSalesLeads = () => operatorClient.queryAll({ type: 'Opportunity', where: { name: salesSignal.name } });
   const [lead] = await readSalesLeads();
   assert.equal(lead?.properties.stage, 'lead');
   await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-sales-replay', salesSignal);
-  await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-sales-reply', {
+  const replyEvidenceRef = await crmSignalClient.action('SubmitCrmSalesSignal', 'synthetic-sales-reply', {
     ...salesSignal, sourceSystem: 'wechat', sourceId: 'synthetic-message-2', opportunity: lead.ref,
     nextAction: 'Prepare revised estimate', expectedRevision: lead.revision,
   });
@@ -1325,6 +1366,64 @@ try {
   assert.equal(updatedLeads.length, 1);
   assert.equal(updatedLeads[0].properties.nextAction, 'Prepare revised estimate');
   assert.equal(updatedLeads[0].properties.salesFollowUpOwned, true);
+
+  // Verify sales-lookup.mjs CLI (organization exact + name/alias fallback, find, opportunities, receipt)
+  const novaOrgLookup = await runSalesLookup(['organization', 'org-acc_recvk7RE13eb36']);
+  assert.equal(novaOrgLookup.code, 0, novaOrgLookup.stderr);
+  assert.equal(novaOrgLookup.json.length, 1);
+  assert.equal(novaOrgLookup.json[0].ref.id, 'org-acc_recvk7RE13eb36');
+  assert(novaOrgLookup.json[0].name.includes('NOVA'));
+  assert(Array.isArray(novaOrgLookup.json[0].aliases) && novaOrgLookup.json[0].aliases.includes('NOVA'));
+  assert.equal(novaOrgLookup.json[0].role, 'client');
+  assert.equal(novaOrgLookup.json[0].sourceId, 'acc_recvk7RE13eb36');
+
+  const missingMeisheByRecId = await runSalesLookup(['organization', 'org-acc_reczz28ccC1SehKg']);
+  assert.equal(missingMeisheByRecId.code, 0, missingMeisheByRecId.stderr);
+  assert.deepEqual(missingMeisheByRecId.json, []);
+
+  const meisheOrgLookup = await runSalesLookup(['organization', '美设国际物流']);
+  assert.equal(meisheOrgLookup.code, 0, meisheOrgLookup.stderr);
+  assert.equal(meisheOrgLookup.json.length, 1);
+  assert.equal(meisheOrgLookup.json[0].ref.id, 'org-acc_local-310847655db74e5526c8');
+  assert.equal(meisheOrgLookup.json[0].name, '美设国际物流');
+  assert.equal(meisheOrgLookup.json[0].sourceId, 'acc_local-310847655db74e5526c8');
+
+  const meisheFindLookup = await runSalesLookup(['find', '美设']);
+  assert.equal(meisheFindLookup.code, 0, meisheFindLookup.stderr);
+  assert.equal(meisheFindLookup.json.length, 1);
+  assert.equal(meisheFindLookup.json[0].organization.ref.id, 'org-acc_local-310847655db74e5526c8');
+  assert.equal(meisheFindLookup.json[0].organization.name, '美设国际物流');
+  const meisheOpp = meisheFindLookup.json[0].opportunities.find(
+    opp => opp.ref.id === 'opp-opp_local-3acd9cc8b4166a490690',
+  );
+  assert(meisheOpp, 'find 美设 应返回 opp-opp_local-3acd9cc8b4166a490690');
+  assert.equal(meisheOpp.salesFollowUpOwned, false);
+
+  const novaAliasFind = await runSalesLookup(['find', 'nova']);
+  assert.equal(novaAliasFind.code, 0, novaAliasFind.stderr);
+  assert(novaAliasFind.json.some(entry => entry.organization.ref.id === 'org-acc_recvk7RE13eb36'));
+
+  const novaOppsLookup = await runSalesLookup(['opportunities', 'org-acc_recvk7RE13eb36']);
+  assert.equal(novaOppsLookup.code, 0, novaOppsLookup.stderr);
+  const lookedUpSalesOpp = novaOppsLookup.json.find(opp => opp.ref.id === lead.ref.id);
+  assert(lookedUpSalesOpp, 'opportunities org-acc_recvk7RE13eb36 应包含新建/更新的商务商机');
+  assert.equal(lookedUpSalesOpp.stage, 'lead');
+  assert.equal(lookedUpSalesOpp.nextAction, 'Prepare revised estimate');
+  assert.equal(lookedUpSalesOpp.salesFollowUpOwned, true);
+
+  const appliedReceipt = await runSalesLookup(['receipt', replyEvidenceRef.id], {
+    MDN_RECEIPT_ATTEMPTS: '3',
+    MDN_RECEIPT_POLL_MS: '100',
+  });
+  assert.equal(appliedReceipt.code, 0, appliedReceipt.stderr);
+  assert.deepEqual(appliedReceipt.json, {
+    state: 'applied',
+    evidenceId: replyEvidenceRef.id,
+    opportunityId: lead.ref.id,
+    stage: 'lead',
+    nextActionUpdated: true,
+  });
+  verifiedCases.push('crm-sales-lookup-and-receipt');
   for (const stage of ['lead', 'qualified']) {
     const incoming = { id: lead.ref.id, stage, sourceId: 'synthetic', payload: { name: 'Updated title', nextAction: 'Old CRM text' } };
     const plan = computeSyncPlan({

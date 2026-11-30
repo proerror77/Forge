@@ -160,3 +160,40 @@ node mdn-foundry/sync/submit-sales-signal.mjs < qualified-signal.json
   "ownerPerson": {"type": "Person", "id": "person-example"}
 }
 ```
+
+### 商机归户查询与回执核验（`sales-lookup.mjs`）
+
+`mdn-foundry/sync/sales-lookup.mjs` 使用最小权限只读角色 `pa_sales_readonly` 辅助 Routine 完成归户定位、已有商机核对与 Automate 回执轮询。支持环境变量覆盖：
+
+- `MDN_GATEWAY_URL`（默认 `http://127.0.0.1:4780`，强制校验本机 `http://127.0.0.1` 回环地址）；
+- `MDN_SALES_READONLY_TOKEN`（未设置时优先从 `${MDN_COMPANY_HOME:-~/.mdn-company}/tokens.json` 读取 `tokens['sales-readonly'].token`，并支持从 `~/.mdn-company/runtime/sync/` 运行时回退读取相对路径 `../../tokens.json`）；
+- `MDN_RECEIPT_ATTEMPTS`（默认 `15`）与 `MDN_RECEIPT_POLL_MS`（默认 `4000`）控制回执轮询次数与间隔。
+
+支持四种查询模式：
+
+```sh
+# 1. 按名称/别名/来源标识/备注不区分大小写检索组织，并一并拉取关联商机（含 salesFollowUpOwned）
+#    当外部飞书记录 ID 与账本本地 Canonical ID（org-acc_local-*）不一致时，优先使用此命令或名称回退定位
+node mdn-foundry/sync/sales-lookup.mjs find 美设
+
+# 2. 按组织 ID 精确查询；若精确 ID 未命中（如 org-acc_rec... 对应本地 org-acc_local-*），
+#    自动扫描全部 Organization 并按 id / sourceId / name / legalName / aliases[] / notes 不区分大小写回退匹配
+node mdn-foundry/sync/sales-lookup.mjs organization org-acc_recvk7RE13eb36
+node mdn-foundry/sync/sales-lookup.mjs organization 美设国际物流
+
+# 3. 按规范 Organization.id 查询该组织关联商机（返回含 salesFollowUpOwned 标记）
+node mdn-foundry/sync/sales-lookup.mjs opportunities org-acc_local-310847655db74e5526c8
+
+# 4. 轮询商务信号 Evidence 回执（仅接受 ev-sales-<64位hex>）
+#    已应用退出码 0：{ state: "applied", evidenceId, opportunityId, stage, nextActionUpdated }
+#    超时未应用退出码 2：{ state: "pending", evidenceId }
+node mdn-foundry/sync/sales-lookup.mjs receipt ev-sales-<64-hex>
+```
+
+### 常驻运行时自动安装
+
+执行 `node mdn-foundry/deploy/setup-local-resident.mjs`（或 `--skip-seed` 刷新运行时）时，会自动将以下三个同步脚本安装到 `~/.mdn-company/runtime/sync/` 并通过临时 worktree 路径校验（回执 `paths` 返回 `runtimeSyncPath`、`runtimeSubmitSalesSignalPath`、`runtimeSalesLookupPath`）：
+
+- `~/.mdn-company/runtime/sync/sync-crm-state.mjs`
+- `~/.mdn-company/runtime/sync/submit-sales-signal.mjs`（`0700`）
+- `~/.mdn-company/runtime/sync/sales-lookup.mjs`（`0700`）
