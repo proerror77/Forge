@@ -28,6 +28,73 @@ const LAUNCHD_LABELS = {
   indexer: 'com.mandonothing.personal-life.indexer',
 };
 
+const PERSONAL_SCHEDULED_JOBS = [
+  {
+    key: 'lifeSync',
+    label: 'com.mandonothing.personal-life.life-sync',
+    runner: 'life-sync',
+    args: ['--apply', '--days', '3'],
+    intervals: [{ hour: 13, minute: 30 }, { hour: 21, minute: 30 }],
+    logFile: 'life-sync.log',
+  },
+  {
+    key: 'morningBrief',
+    label: 'com.mandonothing.personal-life.morning-brief',
+    runner: 'life-automation',
+    args: ['--job', 'morning-brief', '--apply'],
+    intervals: [{ hour: 8, minute: 0 }],
+    logFile: 'morning-brief.log',
+  },
+  {
+    key: 'meetingReminder',
+    label: 'com.mandonothing.personal-life.meeting-reminder',
+    runner: 'life-automation',
+    args: ['--job', 'meeting-reminder', '--apply'],
+    startIntervalSeconds: 900,
+    logFile: 'meeting-reminder.log',
+  },
+  {
+    key: 'subsAlert',
+    label: 'com.mandonothing.personal-life.subs-alert',
+    runner: 'life-automation',
+    args: ['--job', 'subs-alert', '--apply'],
+    intervals: [{ hour: 9, minute: 30 }],
+    logFile: 'subs-alert.log',
+  },
+  {
+    key: 'mediaFullrun',
+    label: 'com.mandonothing.personal-life.media-fullrun',
+    runner: 'life-automation',
+    args: ['--job', 'media-fullrun', '--apply'],
+    intervals: [{ hour: 9, minute: 5 }],
+    logFile: 'media-fullrun.log',
+  },
+  {
+    key: 'mediaHunt',
+    label: 'com.mandonothing.personal-life.media-hunt',
+    runner: 'life-automation',
+    args: ['--job', 'media-hunt', '--apply'],
+    intervals: [{ hour: 21, minute: 20 }],
+    logFile: 'media-hunt.log',
+  },
+  {
+    key: 'mediaNightly',
+    label: 'com.mandonothing.personal-life.media-nightly',
+    runner: 'life-automation',
+    args: ['--job', 'media-nightly', '--apply'],
+    intervals: [{ hour: 22, minute: 40 }],
+    logFile: 'media-nightly.log',
+  },
+  {
+    key: 'pansouAudit',
+    label: 'com.mandonothing.personal-life.pansou-audit',
+    runner: 'life-automation',
+    args: ['--job', 'pansou-audit', '--apply'],
+    intervals: [{ weekday: 1, hour: 9, minute: 23 }],
+    logFile: 'pansou-audit.log',
+  },
+];
+
 function parseArgs(argv) {
   const opts = {
     engineDir: DEFAULT_ENGINE_DIR,
@@ -121,6 +188,116 @@ function buildLaunchdPlist({ label, nodeBin, hostScript, role, homeDir, logsDir 
     <string>${xmlEscape(home)}</string>
     <key>MDN_PERSONAL_HOME</key>
     <string>${xmlEscape(homeDir)}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(pathEnv)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function buildPersonalRunnerScript({ nodeBin, homeDir, publicUrl, scriptRelPath, defaultArgs = [] }) {
+  const nodeDir = dirname(nodeBin);
+  const home = homedir();
+  const defLine = defaultArgs.map(a => JSON.stringify(a)).join(' ');
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME="\${HOME:-${home}}"
+export MDN_PERSONAL_HOME="\${MDN_PERSONAL_HOME:-${homeDir}}"
+export PERSONAL_GATEWAY_URL="\${PERSONAL_GATEWAY_URL:-${publicUrl}}"
+export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-$HOME/.mdn-company}"
+export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-http://127.0.0.1:4780}"
+export GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file
+export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
+export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+
+EXTRA_PATHS=(
+  "${nodeDir}"
+  "$HOME/.local/bin"
+  "$HOME/.nvm/versions/node/v24.11.1/bin"
+  "/opt/homebrew/bin"
+  "/usr/local/bin"
+  "$HOME/.hermes/node/bin"
+)
+for p in "\${EXTRA_PATHS[@]}"; do
+  if [[ -d "$p" && ":\${PATH:-}:" != *":$p:"* ]]; then
+    PATH="$p:\${PATH:-}"
+  fi
+done
+export PATH
+
+NODE_BIN="${nodeBin}"
+if [[ ! -x "$NODE_BIN" ]]; then
+  NODE_BIN="$(command -v node)"
+fi
+
+if [[ $# -eq 0 ]]; then
+  exec "$NODE_BIN" "$MDN_PERSONAL_HOME/runtime/${scriptRelPath}" ${defLine}
+else
+  exec "$NODE_BIN" "$MDN_PERSONAL_HOME/runtime/${scriptRelPath}" "$@"
+fi
+`;
+}
+
+function buildScheduledLaunchdPlist({ label, runnerPath, args, intervals, startIntervalSeconds, homeDir, logsDir, logFile, nodeBin }) {
+  const home = homedir();
+  const pathEnv = [
+    dirname(nodeBin),
+    join(home, '.local', 'bin'),
+    join(home, '.nvm', 'versions', 'node', 'v24.11.1', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+    '/usr/bin',
+    '/bin',
+  ].join(':');
+  const progArgsXml = [runnerPath, ...args]
+    .map(a => `    <string>${xmlEscape(a)}</string>`)
+    .join('\n');
+  let scheduleXml = '';
+  if (typeof startIntervalSeconds === 'number') {
+    scheduleXml = `  <key>StartInterval</key>\n  <integer>${startIntervalSeconds}</integer>`;
+  } else if (Array.isArray(intervals) && intervals.length > 0) {
+    const dicts = intervals.map(slot => {
+      const parts = [];
+      if (slot.weekday !== undefined) parts.push(`      <key>Weekday</key>\n      <integer>${slot.weekday}</integer>`);
+      parts.push(`      <key>Hour</key>\n      <integer>${slot.hour}</integer>`);
+      parts.push(`      <key>Minute</key>\n      <integer>${slot.minute}</integer>`);
+      return `    <dict>\n${parts.join('\n')}\n    </dict>`;
+    }).join('\n');
+    scheduleXml = `  <key>StartCalendarInterval</key>\n  <array>\n${dicts}\n  </array>`;
+  }
+  const logPath = join(logsDir, logFile);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+${progArgsXml}
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(homeDir)}</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+${scheduleXml}
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${xmlEscape(home)}</string>
+    <key>MDN_PERSONAL_HOME</key>
+    <string>${xmlEscape(homeDir)}</string>
+    <key>PERSONAL_GATEWAY_URL</key>
+    <string>${xmlEscape(PUBLIC_URL)}</string>
     <key>PATH</key>
     <string>${xmlEscape(pathEnv)}</string>
   </dict>
@@ -351,6 +528,38 @@ async function main() {
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
   await chmod(runtimeHostDst, 0o644);
 
+  const runtimeSyncDir = join(runtimeDir, 'sync');
+  await mkdir(runtimeSyncDir, { recursive: true, mode: 0o700 });
+  await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
+  await chmod(join(runtimeSyncDir, 'sync-personal-life.mjs'), 0o755);
+  await chmod(join(runtimeSyncDir, 'run-life-automation.mjs'), 0o755);
+
+  const lifeSyncRunnerPath = join(runtimeDir, 'run-personal-life-sync.sh');
+  const lifeAutoRunnerPath = join(runtimeDir, 'run-life-automation.sh');
+  await writePrivateFile(
+    lifeSyncRunnerPath,
+    buildPersonalRunnerScript({
+      nodeBin: process.execPath,
+      homeDir: opts.homeDir,
+      publicUrl: PUBLIC_URL,
+      scriptRelPath: 'sync/sync-personal-life.mjs',
+      defaultArgs: ['--apply', '--days', '3'],
+    }),
+    0o700,
+  );
+  await writePrivateFile(
+    lifeAutoRunnerPath,
+    buildPersonalRunnerScript({
+      nodeBin: process.execPath,
+      homeDir: opts.homeDir,
+      publicUrl: PUBLIC_URL,
+      scriptRelPath: 'sync/run-life-automation.mjs',
+      defaultArgs: [],
+    }),
+    0o700,
+  );
+
   // Initialize isolated PG schema personal_v010 & publish PersonalLife 0.1.0
   process.env.DATABASE_URL = databaseUrl;
   process.env.EIGOS_PG_SCHEMA = opts.schema;
@@ -468,6 +677,39 @@ async function main() {
       automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
     } catch (e) {
       automate = { warning: e instanceof Error ? e.message : String(e) };
+    }
+
+    // Install & load all 8 PersonalLife scheduled LaunchAgents (replaces all remaining Hermes life crons!)
+    for (const job of PERSONAL_SCHEDULED_JOBS) {
+      const plistPath = join(launchAgentsDir, `${job.label}.plist`);
+      const runnerPath = job.runner === 'life-sync' ? lifeSyncRunnerPath : lifeAutoRunnerPath;
+      const xml = buildScheduledLaunchdPlist({
+        label: job.label,
+        runnerPath,
+        args: job.args,
+        intervals: job.intervals,
+        startIntervalSeconds: job.startIntervalSeconds,
+        homeDir: opts.homeDir,
+        logsDir,
+        logFile: job.logFile,
+        nodeBin: process.execPath,
+      });
+      await writePrivateFile(plistPath, xml, 0o600);
+      plistPaths[job.key] = plistPath;
+      try {
+        execFileSync('launchctl', ['bootout', `gui/${uid}/${job.label}`], { stdio: 'ignore' });
+      } catch {
+        // ignore
+      }
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        try {
+          execFileSync('launchctl', ['bootstrap', `gui/${uid}`, plistPath], { stdio: 'inherit' });
+          break;
+        } catch (err) {
+          if (attempt === 5) throw err;
+          await delay(400 * attempt);
+        }
+      }
     }
   }
 
