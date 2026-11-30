@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -10,22 +11,10 @@ const execFileAsync = promisify(execFile);
 export const SELF_FEISHU_USER_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
 export const SELF_FEISHU_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
 
-export const PERSONAL_SCHEDULE_TERMINAL_STATUSES = new Set(['completed', 'cancelled']);
-export const PERSONAL_SCHEDULE_LEGAL_TRANSITIONS = new Map([
-  ['tentative', new Set(['confirmed', 'synced', 'completed', 'cancelled'])],
-  ['confirmed', new Set(['synced', 'completed', 'cancelled'])],
-  ['synced', new Set(['completed', 'cancelled'])],
-  ['completed', new Set()],
-  ['cancelled', new Set()],
-]);
-
-export const PERSONAL_TASK_TERMINAL_STATUSES = new Set(['completed', 'cancelled']);
-export const PERSONAL_DISPATCH_TERMINAL_STATUSES = new Set([
-  'dispatched',
-  'failed',
-  'rejected',
-  'cancelled',
-]);
+export const COMMITMENT_TERMINAL = new Set(['fulfilled', 'waived', 'cancelled']);
+export const TASK_TERMINAL = new Set(['done', 'dropped']);
+export const EVENT_TERMINAL = new Set(['completed', 'cancelled']);
+export const EXTERNAL_SYNC_TERMINAL = new Set(['dispatched', 'failed', 'rejected', 'cancelled']);
 
 const TIER1_SELF_OPERATIONS = new Set([
   'calendar_create',
@@ -60,13 +49,17 @@ const CONNECTOR_ALLOWED_OPS = new Map([
 ]);
 
 const ref = (type, id) => ({ type, id });
-const actorId = context => context.principal.clientId ?? context.principal.owner;
+const actorId = context => context?.principal?.clientId ?? context?.principal?.owner ?? 'personal-operator';
 const SCENARIO_EVAL_TIMESTAMP = '2026-01-01T00:00:00.000Z';
 const scenarioEvalClock = new AsyncLocalStorage();
 const nowIso = context =>
   context?.scenarioEvaluation || scenarioEvalClock.getStore()
     ? SCENARIO_EVAL_TIMESTAMP
     : new Date().toISOString();
+
+function sha256Short(val, len = 20) {
+  return createHash('sha256').update(String(val)).digest('hex').slice(0, len);
+}
 
 function compact(fields) {
   return Object.fromEntries(
@@ -79,22 +72,13 @@ function compact(fields) {
   );
 }
 
-function mergeStruct(priorStruct, nextStruct) {
-  if (!nextStruct || typeof nextStruct !== 'object') return undefined;
-  const cleanedNext = compact(nextStruct);
-  if (Object.keys(cleanedNext).length === 0) return undefined;
-  const merged = compact({ ...(priorStruct ?? {}), ...cleanedNext });
-  if (priorStruct && JSON.stringify(priorStruct) === JSON.stringify(merged)) return undefined;
-  return merged;
+function withCreateTimestamps(fields, context) {
+  const ts = nowIso(context);
+  return compact({ ...fields, recordedAt: fields.recordedAt ?? ts, updatedAt: fields.updatedAt ?? ts });
 }
 
-function withCreateTimestamps(fields) {
-  const ts = nowIso();
-  return compact({ ...fields, recordedAt: ts, updatedAt: ts });
-}
-
-function withUpdatedAt(fields) {
-  return compact({ ...fields, updatedAt: nowIso() });
+function withUpdatedAt(fields, context) {
+  return compact({ ...fields, updatedAt: nowIso(context) });
 }
 
 function withScenarioEvaluation(fn) {
@@ -114,36 +98,62 @@ function withScenarioEvaluation(fn) {
   return wrapped;
 }
 
-function makeId(prefix, dedupeKey) {
-  const cleaned = String(dedupeKey ?? '').trim();
-  if (!cleaned || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(cleaned)) {
-    throw new Error('dedupeKey 格式不合法');
+function slugKey(raw, fallbackPrefix = 'item') {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (cleaned && /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(cleaned)) {
+    return cleaned;
   }
-  const candidate = cleaned.startsWith(prefix) ? cleaned : `${prefix}${cleaned}`;
-  return candidate.slice(0, 80);
+  return `${fallbackPrefix}-${sha256Short(raw, 20)}`;
 }
 
-function assertNotCompanyPrefixed(name) {
-  const clean = String(name ?? '').trim();
-  if (!clean) throw new Error('名称不能为空');
+function makeId(prefix, dedupeKey) {
+  const cleaned = slugKey(dedupeKey, prefix.replace(/-$/, ''));
+  const candidate = cleaned.startsWith(prefix) ? cleaned : `${prefix}${cleaned}`;
+  return candidate.slice(0, 120);
+}
+
+function assertNotCompanyPrefixed(label) {
+  const clean = String(label ?? '').trim();
+  if (!clean) throw new Error('标题或名称不能为空');
   if (/^\[(?:公司|company)\]/i.test(clean)) {
-    throw new Error('PersonalLife 仅允许私人事务，公司事务必须归档至独立公司本体 MDNCompany');
+    throw new Error('个人本体严禁直接写入 [公司] 前缀的商业日程或工单，公司权威业务须归档至 MDNCompany');
   }
   return clean;
 }
 
-async function ensureSingleLink(graph, linkType, navName, fromRef, toRef) {
+async function ensureLink(graph, linkType, navName, fromRef, toRef, linkProps = undefined) {
+  if (!toRef) return;
+  await graph.read(toRef);
+  const existing = await graph.readLinks(fromRef, navName);
+  const hit = existing.find(e => (e.target.ref?.id ?? e.target.id) === toRef.id);
+  if (hit) {
+    if (linkProps) {
+      const nextProps = compact({ ...(hit.properties ?? {}), ...linkProps });
+      if (JSON.stringify(hit.properties ?? {}) !== JSON.stringify(nextProps)) {
+        await graph.unlink({ type: linkType, from: fromRef, to: toRef });
+        await graph.link({ type: linkType, from: fromRef, to: toRef, properties: nextProps });
+      }
+    }
+    return;
+  }
+  await graph.link(compact({ type: linkType, from: fromRef, to: toRef, properties: linkProps ? compact(linkProps) : undefined }));
+}
+
+async function ensureSingleTargetLink(graph, linkType, navName, fromRef, toRef, linkProps = undefined) {
   if (!toRef) return;
   await graph.read(toRef);
   const existing = await graph.follow(fromRef, navName);
-  if (existing.some(e => e.ref.id === toRef.id)) return;
+  if (existing.length === 1 && existing[0].ref.id === toRef.id && !linkProps) return;
   for (const old of existing) {
     await graph.unlink({ type: linkType, from: fromRef, to: old.ref });
   }
-  await graph.link({ type: linkType, from: fromRef, to: toRef });
+  await graph.link(compact({ type: linkType, from: fromRef, to: toRef, properties: linkProps ? compact(linkProps) : undefined }));
 }
 
-function parseAndValidateExternalPayload(connector, operation, payloadJson, expectedTier) {
+function parseAndValidateExternalPayload(connector, operation, payloadJson, expectedTier, accessScope = 'PRIVATE') {
   const allowed = CONNECTOR_ALLOWED_OPS.get(connector);
   if (!allowed || !allowed.has(operation)) {
     throw new Error(`连接器 ${connector} 不支持操作 ${operation}`);
@@ -166,10 +176,10 @@ function parseAndValidateExternalPayload(connector, operation, payloadJson, expe
     const targetUser = parsed.userId ? String(parsed.userId).trim() : '';
     const targetChat = parsed.chatId ? String(parsed.chatId).trim() : '';
     if (targetUser && targetUser !== allowedUser) {
-      throw new Error('self_notify 仅允许向本人飞书账号推送提醒，对外发送消息必须走 StagePersonalExternalDispatch(operation="im_send") 审批');
+      throw new Error('self_notify 仅允许向本人账号发送提醒，涉他发送须走 StageExternalSync(operation="im_send") 审批');
     }
     if (targetChat && targetChat !== allowedChat) {
-      throw new Error('self_notify 仅允许向本人私聊窗口推送提醒，对外发送群/他人消息必须走 StagePersonalExternalDispatch(operation="im_send") 审批');
+      throw new Error('self_notify 仅允许向本人私聊窗口发送提醒，涉他发送须走 StageExternalSync(operation="im_send") 审批');
     }
     if (!parsed.text && !parsed.markdown) {
       throw new Error('self_notify 必须提供 text 或 markdown 内容');
@@ -177,13 +187,19 @@ function parseAndValidateExternalPayload(connector, operation, payloadJson, expe
   }
   if (expectedTier === 'tier1_auto') {
     if (!TIER1_SELF_OPERATIONS.has(operation)) {
-      throw new Error(`操作 ${operation} 属于 Tier 2 高风险对外动作，必须走 StagePersonalExternalDispatch 审批`);
+      throw new Error(`操作 ${operation} 属于 Tier 2 涉他动作，必须走 StageExternalSync 人工审批`);
     }
-    if ((operation === 'calendar_create' || operation === 'calendar_update') && hasExternalAttendees) {
-      throw new Error('包含外部参会人的日历邀请属于 Tier 2 高风险动作，请改用 StagePersonalExternalDispatch(operation="calendar_invite")');
+    if (hasExternalAttendees) {
+      throw new Error('Tier 1 本人自同步禁止携带外部参会人邀请，涉他邀请必须走 StageExternalSync(operation="calendar_invite")');
     }
-  } else if (!TIER2_HITL_OPERATIONS.has(operation) && !TIER1_SELF_OPERATIONS.has(operation)) {
-    throw new Error(`未知操作: ${operation}`);
+    // Privacy policy check: PRIVATE scope must never send raw chat transcripts to shared/enterprise docs
+    if (accessScope === 'PRIVATE' && connector === 'feishu_docs') {
+      throw new Error('访问策略拦截：PRIVATE 私人记录禁止自动导出为企业飞书文档');
+    }
+  } else if (expectedTier === 'tier2_hitl') {
+    if (!TIER2_HITL_OPERATIONS.has(operation)) {
+      throw new Error(`操作 ${operation} 属于 Tier 1 本人自同步，请直接调用 RequestSelfSync`);
+    }
   }
   return parsed;
 }
@@ -192,519 +208,1643 @@ function resolveEffectHandlerName(connector) {
   return String(connector).startsWith('gws_') ? 'GwsConnectorEffect' : 'FeishuConnectorEffect';
 }
 
-function buildPersonalCallbackMeta(dispatchId) {
+function buildPersonalCallbackMeta(syncRecordId) {
   const homeDir = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
-  const gatewayUrl = (process.env.PERSONAL_PUBLIC_URL || process.env.PUBLIC_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
+  const gatewayUrl =
+    process.env.PERSONAL_PUBLIC_URL ||
+    process.env.PUBLIC_URL ||
+    'http://127.0.0.1:4781';
+  return { syncRecordId, homeDir, gatewayUrl };
+}
+
+// ===========================================================================
+// 0. DataSource Normalizers (for Foundry Indexing / Stream Ingestion)
+// ===========================================================================
+
+async function normalizeContactIdentitySource({ rows = [] }) {
+  return { normalizedCount: Array.isArray(rows) ? rows.length : 0 };
+}
+
+async function normalizeInteractionSource({ rows = [] }) {
+  return { normalizedCount: Array.isArray(rows) ? rows.length : 0 };
+}
+
+async function normalizeEvidenceSource({ rows = [] }) {
+  return { normalizedCount: Array.isArray(rows) ? rows.length : 0 };
+}
+
+// ===========================================================================
+// 1. Module 1 Actions & Queries: People & Relationships
+// ===========================================================================
+
+function resolvePersonIdentityImpl(
+  {
+    dedupeKey,
+    name,
+    isSelf = false,
+    aliases,
+    summary,
+    accessScope = 'PRIVATE',
+    identityRefs = [],
+    matchBasis = 'exact_handle',
+  },
+  context,
+) {
+  const cleanName = assertNotCompanyPrefixed(name);
+  const fallbackId = isSelf ? 'person-self' : makeId('person-', dedupeKey);
+
+  return context.edit(ref('Person', fallbackId), async graph => {
+    // Check if any supplied ContactIdentity is already verified against an existing Person
+    let targetPerson = null;
+    for (const identRef of identityRefs) {
+      await graph.read(identRef);
+      const linkedPeople = await graph.follow(identRef, 'person');
+      if (linkedPeople.length > 0) {
+        if (targetPerson && targetPerson.ref.id !== linkedPeople[0].ref.id) {
+          throw new Error(
+            `跨平台身份冲突：提供的账号分别指向不同自然人 (${targetPerson.ref.id} vs ${linkedPeople[0].ref.id})，拒绝自动合并`,
+          );
+        }
+        targetPerson = linkedPeople[0];
+      }
+    }
+
+    if (!targetPerson) {
+      const [byId] = await graph.queryAll({ type: 'Person', where: { id: fallbackId } });
+      if (byId) targetPerson = byId;
+      else {
+        const [byDedupe] = await graph.queryAll({ type: 'Person', where: { dedupeKey } });
+        if (byDedupe) targetPerson = byDedupe;
+      }
+    }
+
+    const personRef = targetPerson ? targetPerson.ref : ref('Person', fallbackId);
+    const mergedAliases = targetPerson
+      ? [...new Set([...(targetPerson.properties.aliases ?? []), ...(aliases ?? [])])]
+      : aliases;
+
+    if (!targetPerson) {
+      await graph.create(
+        personRef,
+        withCreateTimestamps(
+          {
+            id: personRef.id,
+            name: cleanName,
+            dedupeKey: isSelf ? 'self-owner' : dedupeKey,
+            isSelf: Boolean(isSelf),
+            aliases: mergedAliases,
+            summary,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        personRef,
+        targetPerson.revision,
+        withUpdatedAt(
+          {
+            name: cleanName,
+            aliases: mergedAliases,
+            summary: summary ?? targetPerson.properties.summary,
+            accessScope: accessScope ?? targetPerson.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    const ts = nowIso(context);
+    for (const identRef of identityRefs) {
+      const identObj = await graph.read(identRef);
+      if (identObj.properties.resolutionStatus !== 'verified') {
+        await graph.edit(
+          identRef,
+          identObj.revision,
+          withUpdatedAt({ resolutionStatus: 'verified' }, context),
+        );
+      }
+      await ensureLink(graph, 'PersonHasIdentity', 'identities', personRef, identRef, {
+        verifiedAt: ts,
+        matchBasis,
+      });
+    }
+
+    return personRef;
+  });
+}
+
+function establishRelationshipImpl(
+  {
+    subject,
+    counterparty,
+    relationshipType,
+    contextScope,
+    status = 'active',
+    basisKind,
+    effectiveFrom,
+    effectiveTo,
+    notes,
+    accessScope = 'PRIVATE',
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const cleanContext = String(contextScope ?? '').trim();
+  if (!cleanContext) throw new Error('Relationship 必须指定明确的 contextScope 语境');
+  const dedupeKey = slugKey(`${subject.id}-${counterparty.id}-${relationshipType}-${cleanContext}`, 'rel');
+  const relId = makeId('rel-', dedupeKey);
+  const relRef = ref('Relationship', relId);
+
+  return context.edit(relRef, async graph => {
+    const subjObj = await graph.read(subject);
+    const counterObj = await graph.read(counterparty);
+    const title = `${subjObj.properties.name} ↔ ${counterObj.properties.name} [${relationshipType}@${cleanContext}]`.slice(0, 240);
+
+    const [prior] = await graph.queryAll({ type: 'Relationship', where: { id: relId } });
+    if (!prior) {
+      await graph.create(
+        relRef,
+        withCreateTimestamps(
+          {
+            id: relId,
+            title,
+            dedupeKey,
+            relationshipType,
+            contextScope: cleanContext,
+            status,
+            basisKind,
+            effectiveFrom,
+            effectiveTo,
+            notes,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        relRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title,
+            status,
+            basisKind,
+            effectiveFrom: effectiveFrom ?? prior.properties.effectiveFrom,
+            effectiveTo: effectiveTo ?? prior.properties.effectiveTo,
+            notes: notes ?? prior.properties.notes,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    await ensureSingleTargetLink(graph, 'RelationshipSubject', 'subject', relRef, subject);
+    await ensureSingleTargetLink(graph, 'RelationshipCounterparty', 'counterparty', relRef, counterparty);
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'RelationshipSupportedByEvidence', 'evidence', relRef, evRef, {
+        supportRole: 'relationship_basis',
+      });
+    }
+    return relRef;
+  });
+}
+
+function statePreferenceImpl(
+  {
+    holder,
+    polarity,
+    subjectKind,
+    subjectKey,
+    applicableContext,
+    statement,
+    accessScope = 'PRIVATE',
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const normKey = slugKey(subjectKey, 'prefkey');
+  const normCtx = slugKey(applicableContext, 'ctx');
+  const dedupeKey = slugKey(`${holder.id}-${subjectKind}-${normKey}-${polarity}-${normCtx}`, 'pref');
+  const prefId = makeId('pref-', dedupeKey);
+  const prefRef = ref('Preference', prefId);
+
+  return context.edit(prefRef, async graph => {
+    await graph.read(holder);
+    // Supersede conflicting active preferences on same (holder, subjectKind, subjectKey)
+    const existingPrefs = await graph.follow(holder, 'preferences');
+    for (const old of existingPrefs) {
+      if (
+        old.ref.id !== prefId &&
+        old.properties.subjectKind === subjectKind &&
+        slugKey(old.properties.subjectKey, 'prefkey') === normKey &&
+        old.properties.status === 'active' &&
+        old.properties.polarity !== polarity
+      ) {
+        await graph.edit(old.ref, old.revision, withUpdatedAt({ status: 'superseded' }, context));
+      }
+    }
+
+    const title = `[${polarity}] ${subjectKind}:${subjectKey}`.slice(0, 240);
+    const [prior] = await graph.queryAll({ type: 'Preference', where: { id: prefId } });
+    if (!prior) {
+      await graph.create(
+        prefRef,
+        withCreateTimestamps(
+          {
+            id: prefId,
+            title,
+            dedupeKey,
+            polarity,
+            subjectKind,
+            subjectKey,
+            applicableContext,
+            statement,
+            basisKind: 'stated',
+            status: 'active',
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        prefRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title,
+            applicableContext,
+            statement,
+            basisKind: 'stated',
+            status: 'active',
+            accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    await ensureLink(graph, 'PersonHoldsPreference', 'preferences', holder, prefRef);
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'PreferenceSupportedByEvidence', 'evidence', prefRef, evRef, {
+        supportRole: 'user_statement',
+      });
+    }
+    return prefRef;
+  });
+}
+
+function proposeInferredPreferenceImpl(
+  {
+    holder,
+    polarity,
+    subjectKind,
+    subjectKey,
+    applicableContext,
+    statement,
+    accessScope = 'PRIVATE',
+    evidenceRefs = [],
+  },
+  context,
+) {
+  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
+    throw new Error('系统推断偏好必须至少关联一条可追溯 Evidence');
+  }
+  const normKey = slugKey(subjectKey, 'prefkey');
+  const normCtx = slugKey(applicableContext, 'ctx');
+  const dedupeKey = slugKey(`${holder.id}-${subjectKind}-${normKey}-${polarity}-${normCtx}`, 'pref');
+  const prefId = makeId('pref-', dedupeKey);
+  const prefRef = ref('Preference', prefId);
+
+  return context.edit(prefRef, async graph => {
+    await graph.read(holder);
+    const [prior] = await graph.queryAll({ type: 'Preference', where: { id: prefId } });
+    if (prior) {
+      // Respect user's prior explicit rejection or active statement!
+      if (prior.properties.status === 'rejected' || prior.properties.basisKind === 'stated') {
+        for (const evRef of evidenceRefs) {
+          await ensureLink(graph, 'PreferenceSupportedByEvidence', 'evidence', prefRef, evRef, {
+            supportRole: 'additional_observation',
+          });
+        }
+        return prefRef;
+      }
+      await graph.edit(
+        prefRef,
+        prior.revision,
+        withUpdatedAt({ applicableContext, statement }, context),
+      );
+    } else {
+      const title = `[candidate:${polarity}] ${subjectKind}:${subjectKey}`.slice(0, 240);
+      await graph.create(
+        prefRef,
+        withCreateTimestamps(
+          {
+            id: prefId,
+            title,
+            dedupeKey,
+            polarity,
+            subjectKind,
+            subjectKey,
+            applicableContext,
+            statement,
+            basisKind: 'inferred',
+            status: 'candidate',
+            accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    await ensureLink(graph, 'PersonHoldsPreference', 'preferences', holder, prefRef);
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'PreferenceSupportedByEvidence', 'evidence', prefRef, evRef, {
+        supportRole: 'behavioral_inference',
+      });
+    }
+    return prefRef;
+  });
+}
+
+function reviewCandidatePreferenceImpl(
+  { preference, expectedRevision, decision, updatedStatement },
+  context,
+) {
+  return context.edit(preference, async graph => {
+    const row = await graph.read(preference);
+    const nextStatus =
+      decision === 'accept'
+        ? 'active'
+        : decision === 'reject'
+          ? 'rejected'
+          : 'superseded';
+    const cleanTitle = row.properties.title.replace(/^\[candidate:/, '[');
+    await graph.edit(
+      preference,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          title: nextStatus === 'active' ? cleanTitle : row.properties.title,
+          status: nextStatus,
+          statement: updatedStatement ?? row.properties.statement,
+        },
+        context,
+      ),
+    );
+    return preference;
+  });
+}
+
+async function getPersonContext({ personId }, { objects }) {
+  const person = await objects.read(ref('Person', personId));
+  const [identities, inboundRels, outboundRels, matterLinks, fromThem, toThem, eventLinks] = await Promise.all([
+    objects.follow(person.ref, 'identities'),
+    objects.follow(person.ref, 'inboundRelationships'),
+    objects.follow(person.ref, 'outboundRelationships'),
+    objects.readLinks(person.ref, 'matters'),
+    objects.follow(person.ref, 'commitmentsPromisedBy'),
+    objects.follow(person.ref, 'commitmentsPromisedTo'),
+    objects.readLinks(person.ref, 'events'),
+  ]);
+
+  const allRels = [...inboundRels, ...outboundRels];
+  const uniqueRels = [...new Map(allRels.map(r => [r.ref.id, r])).values()];
+  const matters = matterLinks.map(ml => ({
+    ...ml.target.properties,
+    linkRole: ml.properties ?? {},
+  }));
+  const events = eventLinks.map(el => ({
+    ...el.target.properties,
+    participation: el.properties ?? {},
+  }));
+
   return {
-    homeDir,
-    gatewayUrl,
-    dispatchId,
-    objectType: 'PersonalExternalDispatch',
-    receiptAction: 'RecordPersonalDispatchReceipt',
+    person: { ...person.properties, revision: person.revision },
+    identities: identities.map(i => i.properties),
+    relationships: uniqueRels.map(r => r.properties),
+    matters,
+    commitmentsFromThem: fromThem.map(c => c.properties),
+    commitmentsToThem: toThem.map(c => c.properties),
+    events,
   };
 }
 
-// ---------------------------------------------------------------------------
-// 1. Personal CRM & Relationship Graph Actions
-// ---------------------------------------------------------------------------
+async function listPeopleAndRelationships({ includeCandidates = true } = {}, { objects }) {
+  const [people, relationships, preferences] = await Promise.all([
+    objects.queryAll({ type: 'Person' }),
+    objects.queryAll({ type: 'Relationship' }),
+    objects.queryAll({ type: 'Preference' }),
+  ]);
 
-function upsertPersonalContact({
-  dedupeKey,
-  name,
-  isSelf,
-  relationship,
-  tags,
-  aliases,
-  wechatHandle,
-  interactionSummary,
-  preferences,
-  profile,
-  lastContactedAt,
-  notes,
-  sourceChannel,
-  circles,
-  circleMemberships,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const resolvedIsSelf = Boolean(isSelf || relationship === 'self');
-  const resolvedRelationship = resolvedIsSelf ? 'self' : relationship;
-  const contactId = makeId('pcon-', dedupeKey);
-  const target = ref('PersonalContact', contactId);
+  const filteredRels = includeCandidates
+    ? relationships
+    : relationships.filter(r => r.properties.status === 'active');
+  const filteredPrefs = includeCandidates
+    ? preferences
+    : preferences.filter(p => p.properties.status === 'active');
 
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalContact', where: { id: contactId } });
-    if (prior) {
-      const mergedTags = [...new Set([...(prior.properties.tags ?? []), ...(tags ?? [])])];
-      const mergedAliases = [...new Set([...(prior.properties.aliases ?? []), ...(aliases ?? [])])];
-      const mergedProfile = mergeStruct(prior.properties.profile, profile);
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        relationship: resolvedRelationship !== prior.properties.relationship ? resolvedRelationship : undefined,
-        tags: mergedTags.length > (prior.properties.tags ?? []).length ? mergedTags : undefined,
-        aliases: mergedAliases.length > (prior.properties.aliases ?? []).length ? mergedAliases : undefined,
-        wechatHandle: wechatHandle && wechatHandle !== prior.properties.wechatHandle ? wechatHandle : undefined,
-        interactionSummary: interactionSummary && interactionSummary !== prior.properties.interactionSummary ? interactionSummary : undefined,
-        preferences: preferences && preferences !== prior.properties.preferences ? preferences : undefined,
-        profile: mergedProfile,
-        lastContactedAt: lastContactedAt && lastContactedAt !== prior.properties.lastContactedAt ? lastContactedAt : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
-      });
-      if (resolvedIsSelf !== Boolean(prior.properties.isSelf)) patch.isSelf = resolvedIsSelf;
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
+  return {
+    peopleCount: people.length,
+    people: people.map(p => ({ ...p.properties, revision: p.revision })),
+    relationships: filteredRels.map(r => ({ ...r.properties, revision: r.revision })),
+    preferences: filteredPrefs.map(p => ({ ...p.properties, revision: p.revision })),
+  };
+}
+
+// ===========================================================================
+// 2. Module 2 Actions & Queries: Matters & Decisions
+// ===========================================================================
+
+function upsertMatterImpl(
+  {
+    dedupeKey,
+    title,
+    matterKind,
+    purpose,
+    personalRole,
+    status = 'active',
+    externalProjectRef,
+    currentSummary,
+    blockingSummary,
+    dueAt,
+    accessScope = 'PRIVATE',
+    participants = [],
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const matterId = makeId('matter-', dedupeKey);
+  const matterRef = ref('Matter', matterId);
+  const isOpen = !['completed', 'archived'].includes(status);
+
+  return context.edit(matterRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Matter', where: { id: matterId } });
+    if (!prior) {
+      await graph.create(
+        matterRef,
+        withCreateTimestamps(
+          {
+            id: matterId,
+            title: cleanTitle,
+            dedupeKey,
+            matterKind,
+            purpose,
+            personalRole,
+            status,
+            isOpen,
+            externalProjectRef,
+            currentSummary,
+            blockingSummary,
+            dueAt,
+            accessScope,
+          },
+          context,
+        ),
+      );
     } else {
-      const cleanedProfile = profile ? compact(profile) : undefined;
-      await graph.create(target, withCreateTimestamps({
-        id: contactId,
-        name: cleanName,
-        isSelf: resolvedIsSelf,
-        relationship: resolvedRelationship,
-        tags,
-        aliases,
-        wechatHandle,
-        interactionSummary,
-        preferences,
-        profile: cleanedProfile && Object.keys(cleanedProfile).length > 0 ? cleanedProfile : undefined,
-        lastContactedAt,
-        notes,
-        sourceChannel,
-        dedupeKey,
+      await graph.edit(
+        matterRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanTitle,
+            matterKind,
+            purpose,
+            personalRole,
+            status,
+            isOpen,
+            externalProjectRef: externalProjectRef ?? prior.properties.externalProjectRef,
+            currentSummary: currentSummary ?? prior.properties.currentSummary,
+            blockingSummary: blockingSummary ?? prior.properties.blockingSummary,
+            dueAt: dueAt ?? prior.properties.dueAt,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    const ts = nowIso(context);
+    for (const part of participants) {
+      await ensureLink(graph, 'PersonParticipatesInMatter', 'matters', part.person, matterRef, {
+        role: part.role,
+        responsibility: part.responsibility,
+        active: part.active ?? true,
+        joinedAt: ts,
+      });
+    }
+    return matterRef;
+  });
+}
+
+function recordInteractionImpl(
+  {
+    dedupeKey,
+    title,
+    channel,
+    sessionKey,
+    occurredWindow,
+    sourceRef,
+    participantSummary,
+    summary,
+    topicTags,
+    accessScope = 'PRIVATE',
+    participantRefs = [],
+    matterRefs = [],
+  },
+  context,
+) {
+  const interId = makeId('inter-', dedupeKey);
+  const interRef = ref('Interaction', interId);
+
+  return context.edit(interRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Interaction', where: { id: interId } });
+    if (!prior) {
+      await graph.create(
+        interRef,
+        withCreateTimestamps(
+          {
+            id: interId,
+            title,
+            dedupeKey,
+            channel,
+            sessionKey,
+            occurredWindow,
+            sourceRef,
+            participantSummary,
+            summary,
+            topicTags,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        interRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title,
+            occurredWindow,
+            sourceRef,
+            participantSummary: participantSummary ?? prior.properties.participantSummary,
+            summary,
+            topicTags: topicTags ?? prior.properties.topicTags,
+          },
+          context,
+        ),
+      );
+    }
+
+    for (const pRef of participantRefs) {
+      await ensureLink(graph, 'InteractionInvolvesPerson', 'participants', interRef, pRef, {
+        participationRole: pRef.id === 'person-self' ? 'self' : 'interlocutor',
+      });
+    }
+    for (const mRef of matterRefs) {
+      await ensureLink(graph, 'InteractionConcernsMatter', 'matters', interRef, mRef);
+    }
+    return interRef;
+  });
+}
+
+function bindInteractionContextImpl(
+  { interaction, participantRefs = [], matterRefs = [], evidenceRefs = [] },
+  context,
+) {
+  return context.edit(interaction, async graph => {
+    await graph.read(interaction);
+    for (const pRef of participantRefs) {
+      await ensureLink(graph, 'InteractionInvolvesPerson', 'participants', interaction, pRef, {
+        participationRole: pRef.id === 'person-self' ? 'self' : 'interlocutor',
+      });
+    }
+    for (const mRef of matterRefs) {
+      await ensureLink(graph, 'InteractionConcernsMatter', 'matters', interaction, mRef);
+    }
+    for (const evRef of evidenceRefs) {
+      await ensureSingleTargetLink(graph, 'EvidenceFromInteraction', 'interaction', evRef, interaction);
+    }
+    return interaction;
+  });
+}
+
+function recordDecisionImpl(
+  {
+    dedupeKey,
+    matter,
+    title,
+    decisionStatement,
+    rationale,
+    basisKind = 'stated',
+    decidedAt,
+    accessScope = 'PRIVATE',
+    evidenceRefs = [],
+    supersedesDecision,
+  },
+  context,
+) {
+  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
+    throw new Error('记录已采纳决定（Decision）必须关联至少一条拍板依据 Evidence');
+  }
+  const decId = makeId('dec-', dedupeKey);
+  const decRef = ref('Decision', decId);
+
+  return context.edit(decRef, async graph => {
+    await graph.read(matter);
+    const ts = decidedAt ?? nowIso(context);
+    const [prior] = await graph.queryAll({ type: 'Decision', where: { id: decId } });
+    if (!prior) {
+      await graph.create(
+        decRef,
+        withCreateTimestamps(
+          {
+            id: decId,
+            title,
+            dedupeKey,
+            decisionStatement,
+            rationale,
+            status: 'adopted',
+            basisKind,
+            decidedAt: ts,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        decRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title,
+            decisionStatement,
+            rationale,
+            basisKind,
+            decidedAt: ts,
+          },
+          context,
+        ),
+      );
+    }
+
+    await ensureSingleTargetLink(graph, 'DecisionConcernsMatter', 'matter', decRef, matter);
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'DecisionSupportedByEvidence', 'evidence', decRef, evRef, {
+        supportRole: 'adoption_basis',
+      });
+    }
+    if (supersedesDecision && supersedesDecision.id !== decId) {
+      const oldDec = await graph.read(supersedesDecision);
+      if (oldDec.properties.status === 'adopted') {
+        await graph.edit(
+          supersedesDecision,
+          oldDec.revision,
+          withUpdatedAt({ status: 'superseded' }, context),
+        );
+      }
+      await ensureSingleTargetLink(graph, 'DecisionSupersedesDecision', 'supersedes', decRef, supersedesDecision);
+    }
+    return decRef;
+  });
+}
+
+function retractEvidenceImpl({ evidence, expectedRevision, status, reason }, context) {
+  return context.edit(evidence, async graph => {
+    const row = await graph.read(evidence);
+    await graph.edit(
+      evidence,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status,
+          excerpt: `${row.properties.excerpt} [${status}: ${reason}]`.slice(0, 8000),
+        },
+        context,
+      ),
+    );
+    return evidence;
+  });
+}
+
+async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }) {
+  const allMatters = await objects.queryAll({ type: 'Matter' });
+  const selected = includeClosed ? allMatters : allMatters.filter(m => Boolean(m.properties.isOpen));
+
+  const enriched = await Promise.all(
+    selected.map(async m => {
+      const [partLinks, decisions, commitments, tasks, events] = await Promise.all([
+        objects.readLinks(m.ref, 'participants'),
+        objects.follow(m.ref, 'decisions'),
+        objects.follow(m.ref, 'commitments'),
+        objects.follow(m.ref, 'tasks'),
+        objects.follow(m.ref, 'events'),
+      ]);
+
+      const participants = partLinks.map(pl => ({
+        id: pl.target.ref.id,
+        name: pl.target.properties.name,
+        ...(pl.properties ?? {}),
       }));
+
+      const waitingOnOthers = await Promise.all(
+        commitments
+          .filter(c => c.properties.isOpen && c.properties.direction === 'to_self')
+          .map(async c => {
+            const [promisor] = await objects.follow(c.ref, 'promisedBy');
+            return {
+              commitmentId: c.ref.id,
+              title: c.properties.title,
+              deliverable: c.properties.deliverable,
+              dueAt: c.properties.dueAt ?? null,
+              waitingOnPerson: promisor ? promisor.properties.name : 'unknown',
+            };
+          }),
+      );
+
+      const myOpenCommitments = commitments
+        .filter(c => c.properties.isOpen && c.properties.direction === 'by_self')
+        .map(c => c.properties);
+
+      return {
+        ...m.properties,
+        revision: m.revision,
+        participants,
+        adoptedDecisions: decisions
+          .filter(d => d.properties.status === 'adopted')
+          .map(d => d.properties),
+        openTasks: tasks.filter(t => t.properties.isOpen).map(t => t.properties),
+        waitingOnOthers,
+        myOpenCommitments,
+        upcomingEvents: events
+          .filter(ev => !EVENT_TERMINAL.has(ev.properties.status))
+          .map(ev => ev.properties),
+      };
+    }),
+  );
+
+  return {
+    count: enriched.length,
+    matters: enriched,
+  };
+}
+
+async function inspectEvidenceImpact({ evidenceId }, { objects }) {
+  const ev = await objects.read(ref('Evidence', evidenceId));
+  const [rels, prefs, decs, comms, events] = await Promise.all([
+    objects.follow(ev.ref, 'supportedRelationships'),
+    objects.follow(ev.ref, 'supportedPreferences'),
+    objects.follow(ev.ref, 'supportedDecisions'),
+    objects.follow(ev.ref, 'supportedCommitments'),
+    objects.follow(ev.ref, 'supportedEvents'),
+  ]);
+  return {
+    evidence: { ...ev.properties, revision: ev.revision },
+    supportedRelationships: rels.map(r => r.properties),
+    supportedPreferences: prefs.map(p => p.properties),
+    supportedDecisions: decs.map(d => d.properties),
+    supportedCommitments: comms.map(c => c.properties),
+    supportedEvents: events.map(e => e.properties),
+  };
+}
+
+// ===========================================================================
+// 3. Module 3 Actions & Queries: Commitments & Activities
+// ===========================================================================
+
+function makeCommitmentImpl(
+  {
+    dedupeKey,
+    promisedBy,
+    promisedTo,
+    title,
+    deliverable,
+    fulfillmentCriteria,
+    status = 'active',
+    basisKind = 'observed',
+    dueAt,
+    accessScope = 'PRIVATE',
+    matter,
+    evidenceRefs = [],
+  },
+  context,
+) {
+  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
+    throw new Error('建立承诺（MakeCommitment）必须关联至少一条成立依据 Evidence');
+  }
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const commId = makeId('comm-', dedupeKey);
+  const commRef = ref('Commitment', commId);
+
+  return context.edit(commRef, async graph => {
+    const promisor = await graph.read(promisedBy);
+    const promisee = await graph.read(promisedTo);
+    const direction = promisor.properties.isSelf
+      ? 'by_self'
+      : promisee.properties.isSelf
+        ? 'to_self'
+        : 'third_party';
+    const ts = nowIso(context);
+
+    const [prior] = await graph.queryAll({ type: 'Commitment', where: { id: commId } });
+    if (!prior) {
+      await graph.create(
+        commRef,
+        withCreateTimestamps(
+          {
+            id: commId,
+            title: cleanTitle,
+            dedupeKey,
+            direction,
+            deliverable,
+            fulfillmentCriteria,
+            status,
+            isOpen: !COMMITMENT_TERMINAL.has(status),
+            basisKind,
+            dueAt,
+            confirmedAt: status === 'active' ? ts : undefined,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        commRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanTitle,
+            deliverable,
+            fulfillmentCriteria,
+            dueAt: dueAt ?? prior.properties.dueAt,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
     }
 
-    const memberships = [];
-    if (Array.isArray(circles)) {
-      for (const c of circles) memberships.push({ circle: c });
+    await ensureSingleTargetLink(graph, 'CommitmentPromisedBy', 'promisedBy', commRef, promisedBy);
+    await ensureSingleTargetLink(graph, 'CommitmentPromisedTo', 'promisedTo', commRef, promisedTo);
+    if (matter) {
+      await ensureSingleTargetLink(graph, 'CommitmentConcernsMatter', 'matter', commRef, matter);
     }
-    if (Array.isArray(circleMemberships)) {
-      for (const m of circleMemberships) memberships.push(m);
-    }
-    for (const m of memberships) {
-      if (!m?.circle) continue;
-      await graph.read(m.circle);
-      const props = compact({ role: m.role, note: m.note });
-      await graph.link({
-        type: 'PersonalContactCircle',
-        from: target,
-        to: m.circle,
-        ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commRef, evRef, {
+        supportRole: 'establishment',
       });
     }
+    return commRef;
   });
 }
 
-function upsertPersonalCircle({
-  dedupeKey,
-  name,
-  category,
-  channel,
-  chatRef,
-  description,
-  activeStatus = 'active',
-  notes,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const circleId = makeId('pcir-', dedupeKey);
-  const target = ref('PersonalCircle', circleId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalCircle', where: { id: circleId } });
-    if (prior) {
-      const patch = compact({
-        name: cleanName !== prior.properties.name ? cleanName : undefined,
-        category: category !== prior.properties.category ? category : undefined,
-        chatRef: chatRef && chatRef !== prior.properties.chatRef ? chatRef : undefined,
-        description: description && description !== prior.properties.description ? description : undefined,
-        activeStatus: activeStatus !== prior.properties.activeStatus ? activeStatus : undefined,
-        notes: notes && notes !== prior.properties.notes ? notes : undefined,
+function activateCommitmentImpl({ commitment, expectedRevision, dueAt, evidenceRefs = [] }, context) {
+  return context.edit(commitment, async graph => {
+    const row = await graph.read(commitment);
+    const ts = nowIso(context);
+    await graph.edit(
+      commitment,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'active',
+          isOpen: true,
+          confirmedAt: ts,
+          dueAt: dueAt ?? row.properties.dueAt,
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commitment, evRef, {
+        supportRole: 'confirmation',
       });
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      return;
     }
-    await graph.create(target, withCreateTimestamps({
-      id: circleId,
-      name: cleanName,
-      category,
-      channel,
-      chatRef,
-      description,
-      activeStatus,
-      notes,
-      dedupeKey,
-    }));
+    return commitment;
   });
 }
 
-function linkPersonalContacts({ fromContact, toContact, relationType, context: relContext }, context) {
-  if (fromContact.id === toContact.id) {
-    throw new Error('不能把人物与自身建立人际关系边');
+function fulfillCommitmentImpl(
+  { commitment, expectedRevision, fulfillmentSummary, fulfilledAt, evidenceRefs = [] },
+  context,
+) {
+  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
+    throw new Error('履行承诺（FulfillCommitment）必须提供实际履约证据 Evidence，不能仅凭任务完成口头结案');
   }
-  return context.edit(fromContact, async graph => {
-    await graph.read(fromContact);
-    await graph.read(toContact);
-    const props = compact({ relationType, context: relContext });
-    await graph.link({
-      type: 'PersonalContactConnection',
-      from: fromContact,
-      to: toContact,
-      properties: props,
-    });
+  return context.edit(commitment, async graph => {
+    await graph.read(commitment);
+    const ts = fulfilledAt ?? nowIso(context);
+    await graph.edit(
+      commitment,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'fulfilled',
+          isOpen: false,
+          fulfilledAt: ts,
+          fulfillmentSummary,
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commitment, evRef, {
+        supportRole: 'fulfillment',
+      });
+    }
+    return commitment;
   });
 }
 
-function linkContactToCircle({ contact, circle, role, note }, context) {
-  return context.edit(contact, async graph => {
-    await graph.read(contact);
-    await graph.read(circle);
-    const props = compact({ role, note });
-    await graph.link({
-      type: 'PersonalContactCircle',
-      from: contact,
-      to: circle,
-      ...(Object.keys(props).length > 0 ? { properties: props } : {}),
-    });
+function cancelCommitmentImpl(
+  { commitment, expectedRevision, terminalStatus, reason, evidenceRefs = [] },
+  context,
+) {
+  return context.edit(commitment, async graph => {
+    await graph.read(commitment);
+    await graph.edit(
+      commitment,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: terminalStatus,
+          isOpen: false,
+          fulfillmentSummary: reason,
+        },
+        context,
+      ),
+    );
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commitment, evRef, {
+        supportRole: terminalStatus,
+      });
+    }
+    return commitment;
   });
 }
 
-// ---------------------------------------------------------------------------
-// 2. Personal Schedule & Task Actions
-// ---------------------------------------------------------------------------
+function createTaskImpl(
+  {
+    dedupeKey,
+    title,
+    description,
+    status = 'todo',
+    priority = 'normal',
+    dueAt,
+    sourceChannel = 'manual',
+    accessScope = 'PRIVATE',
+    matter,
+    preparedEvent,
+    supportedCommitments = [],
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const taskId = makeId('task-', dedupeKey);
+  const taskRef = ref('Task', taskId);
 
-function recordPersonalSchedule({
-  dedupeKey,
-  name,
-  eventKind,
-  startAt,
-  endAt,
-  location,
-  venue,
-  notes,
-  sourceChannel,
-  status,
-  externalCalendarProvider,
-  externalCalendarEventId,
-  calendarSyncState,
-  companion,
-  participants,
-  circle,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  if (endAt && !(Date.parse(endAt) > Date.parse(startAt))) {
-    throw new Error('结束时间必须晚于开始时间');
+  return context.edit(taskRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Task', where: { id: taskId } });
+    if (!prior) {
+      await graph.create(
+        taskRef,
+        withCreateTimestamps(
+          {
+            id: taskId,
+            title: cleanTitle,
+            dedupeKey,
+            description,
+            status,
+            isOpen: !TASK_TERMINAL.has(status),
+            priority,
+            dueAt,
+            sourceChannel,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      await graph.edit(
+        taskRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanTitle,
+            description: description ?? prior.properties.description,
+            priority: priority ?? prior.properties.priority,
+            dueAt: dueAt ?? prior.properties.dueAt,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    if (matter) {
+      await ensureSingleTargetLink(graph, 'TaskForMatter', 'matter', taskRef, matter);
+    }
+    if (preparedEvent) {
+      await ensureSingleTargetLink(graph, 'TaskPreparesEvent', 'preparedEvent', taskRef, preparedEvent);
+    }
+    for (const item of supportedCommitments) {
+      await ensureLink(graph, 'TaskSupportsCommitment', 'supportedCommitments', taskRef, item.commitment, {
+        contributionNote: item.contributionNote,
+      });
+    }
+    return taskRef;
+  });
+}
+
+function startTaskImpl({ task, expectedRevision }, context) {
+  return context.edit(task, async graph => {
+    await graph.read(task);
+    await graph.edit(
+      task,
+      expectedRevision,
+      withUpdatedAt({ status: 'in_progress', isOpen: true }, context),
+    );
+    return task;
+  });
+}
+
+function completeTaskImpl({ task, expectedRevision, completionNotes }, context) {
+  return context.edit(task, async graph => {
+    const row = await graph.read(task);
+    const ts = nowIso(context);
+    const nextDesc = completionNotes
+      ? `${row.properties.description ? row.properties.description + '\n' : ''}[完成备注] ${completionNotes}`
+      : row.properties.description;
+    // Deliberately does NOT auto-fulfill any linked Commitment!
+    await graph.edit(
+      task,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'done',
+          isOpen: false,
+          completedAt: ts,
+          description: nextDesc,
+        },
+        context,
+      ),
+    );
+    return task;
+  });
+}
+
+function dropTaskImpl({ task, expectedRevision, reason }, context) {
+  return context.edit(task, async graph => {
+    const row = await graph.read(task);
+    const nextDesc = reason
+      ? `${row.properties.description ? row.properties.description + '\n' : ''}[已放弃] ${reason}`
+      : row.properties.description;
+    await graph.edit(
+      task,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'dropped',
+          isOpen: false,
+          description: nextDesc,
+        },
+        context,
+      ),
+    );
+    return task;
+  });
+}
+
+function scheduleEventImpl(
+  {
+    dedupeKey,
+    title,
+    eventKind,
+    window,
+    venue,
+    locationText,
+    status = 'confirmed',
+    timeStatus,
+    locationStatus,
+    calendarSyncState = 'pending',
+    calendarProvider,
+    externalCalendarEventId,
+    sourceChannel = 'manual',
+    notes,
+    accessScope = 'PRIVATE',
+    matter,
+    allocatedTask,
+    participants = [],
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  if (Date.parse(window.endAt) <= Date.parse(window.startAt)) {
+    throw new Error('Event.window 结束时间必须晚于开始时间');
   }
-  const eventId = makeId('psched-', dedupeKey);
-  const target = ref('PersonalScheduleEvent', eventId);
-  const resolvedLocation = location ?? venue?.placeName;
+  const evId = makeId('evt-', dedupeKey);
+  const evRef = ref('Event', evId);
+  const resolvedTimeStatus = timeStatus ?? (status === 'confirmed' ? 'confirmed' : 'tentative');
+  const resolvedLocStatus =
+    locationStatus ?? (venue?.placeName || locationText ? 'confirmed' : 'tbd');
 
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalScheduleEvent', where: { id: eventId } });
-    if (prior) {
-      const patch = {};
-      if (!PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(prior.properties.status)) {
-        if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
-        if (endAt && (!prior.properties.endAt || Date.parse(endAt) !== Date.parse(prior.properties.endAt))) patch.endAt = endAt;
-        if (resolvedLocation && resolvedLocation !== prior.properties.location) patch.location = resolvedLocation;
-        const mergedVenue = mergeStruct(prior.properties.venue, venue);
-        if (mergedVenue) patch.venue = mergedVenue;
-        if (notes && notes !== prior.properties.notes) patch.notes = notes;
-        if (externalCalendarEventId && !prior.properties.externalCalendarEventId) {
-          patch.externalCalendarEventId = externalCalendarEventId;
-          patch.externalCalendarProvider = externalCalendarProvider ?? 'feishu_primary';
+  return context.edit(evRef, async graph => {
+    const [prior] = await graph.queryAll({ type: 'Event', where: { id: evId } });
+    if (!prior) {
+      await graph.create(
+        evRef,
+        withCreateTimestamps(
+          {
+            id: evId,
+            title: cleanTitle,
+            dedupeKey,
+            eventKind,
+            window: {
+              startAt: window.startAt,
+              endAt: window.endAt,
+              timezone: window.timezone || 'Asia/Shanghai',
+              ...(window.allDay !== undefined ? { allDay: Boolean(window.allDay) } : {}),
+            },
+            venue,
+            locationText: locationText ?? venue?.placeName,
+            status,
+            timeStatus: resolvedTimeStatus,
+            locationStatus: resolvedLocStatus,
+            calendarSyncState,
+            calendarProvider,
+            externalCalendarEventId,
+            rescheduleCount: 0,
+            sourceChannel,
+            notes,
+            accessScope,
+          },
+          context,
+        ),
+      );
+    } else {
+      const windowChanged =
+        prior.properties.window?.startAt !== window.startAt ||
+        prior.properties.window?.endAt !== window.endAt;
+      const nextSyncState =
+        windowChanged && prior.properties.calendarSyncState === 'synced'
+          ? 'pending'
+          : (calendarSyncState ?? prior.properties.calendarSyncState);
+      await graph.edit(
+        evRef,
+        prior.revision,
+        withUpdatedAt(
+          {
+            title: cleanTitle,
+            eventKind,
+            window: {
+              startAt: window.startAt,
+              endAt: window.endAt,
+              timezone: window.timezone || prior.properties.window?.timezone || 'Asia/Shanghai',
+              ...(window.allDay !== undefined ? { allDay: Boolean(window.allDay) } : {}),
+            },
+            venue: venue ?? prior.properties.venue,
+            locationText: locationText ?? venue?.placeName ?? prior.properties.locationText,
+            timeStatus: timeStatus ?? prior.properties.timeStatus,
+            locationStatus: locationStatus ?? prior.properties.locationStatus,
+            calendarSyncState: nextSyncState,
+            calendarProvider: calendarProvider ?? prior.properties.calendarProvider,
+            externalCalendarEventId: externalCalendarEventId ?? prior.properties.externalCalendarEventId,
+            rescheduleCount:
+              (prior.properties.rescheduleCount ?? 0) + (windowChanged ? 1 : 0),
+            notes: notes ?? prior.properties.notes,
+            accessScope: accessScope ?? prior.properties.accessScope,
+          },
+          context,
+        ),
+      );
+    }
+
+    if (matter) {
+      await ensureSingleTargetLink(graph, 'EventConcernsMatter', 'matter', evRef, matter);
+    }
+    if (allocatedTask) {
+      await ensureSingleTargetLink(graph, 'EventAllocatesTaskTime', 'allocatedTask', evRef, allocatedTask);
+    }
+    for (const part of participants) {
+      await ensureLink(graph, 'EventInvolvesPerson', 'participants', evRef, part.person, {
+        attendanceStatus: part.attendanceStatus ?? 'confirmed',
+        role: part.role ?? 'participant',
+      });
+    }
+    for (const eRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', evRef, eRef, {
+        supportRole: status === 'confirmed' ? 'confirmation' : 'proposal',
+      });
+    }
+    return evRef;
+  });
+}
+
+function confirmEventImpl(
+  { event, expectedRevision, venue, locationText, locationStatus, notes, evidenceRefs = [] },
+  context,
+) {
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    const nextVenue = venue ?? row.properties.venue;
+    const nextLocText = locationText ?? venue?.placeName ?? row.properties.locationText;
+    const nextLocStatus =
+      locationStatus ?? (nextVenue?.placeName || nextLocText ? 'confirmed' : row.properties.locationStatus);
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'confirmed',
+          timeStatus: 'confirmed',
+          venue: nextVenue,
+          locationText: nextLocText,
+          locationStatus: nextLocStatus,
+          notes: notes ?? row.properties.notes,
+        },
+        context,
+      ),
+    );
+    for (const eRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, eRef, {
+        supportRole: 'confirmation',
+      });
+    }
+    return event;
+  });
+}
+
+function rescheduleEventImpl(
+  {
+    event,
+    expectedRevision,
+    window,
+    timeStatus = 'confirmed',
+    venue,
+    locationText,
+    locationStatus,
+    reason,
+    evidenceRefs = [],
+  },
+  context,
+) {
+  if (Date.parse(window.endAt) <= Date.parse(window.startAt)) {
+    throw new Error('RescheduleEvent 新时间窗口结束时间必须晚于开始时间');
+  }
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    if (EVENT_TERMINAL.has(row.properties.status)) {
+      throw new Error(`活动 ${event.id} 已处于终态 (${row.properties.status})，不可改期`);
+    }
+    const nextNotes = reason
+      ? `${row.properties.notes ? row.properties.notes + ' | ' : ''}改期原因：${reason}`
+      : row.properties.notes;
+    const nextSyncState =
+      row.properties.calendarSyncState === 'synced' ? 'pending' : row.properties.calendarSyncState;
+
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          window: {
+            startAt: window.startAt,
+            endAt: window.endAt,
+            timezone: window.timezone || row.properties.window?.timezone || 'Asia/Shanghai',
+            ...(window.allDay !== undefined ? { allDay: Boolean(window.allDay) } : {}),
+          },
+          timeStatus,
+          venue: venue ?? row.properties.venue,
+          locationText: locationText ?? venue?.placeName ?? row.properties.locationText,
+          locationStatus: locationStatus ?? row.properties.locationStatus,
+          calendarSyncState: nextSyncState,
+          rescheduleCount: (row.properties.rescheduleCount ?? 0) + 1,
+          notes: nextNotes,
+        },
+        context,
+      ),
+    );
+    for (const eRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, eRef, {
+        supportRole: 'reschedule',
+      });
+    }
+    return event;
+  });
+}
+
+function cancelEventImpl(
+  { event, expectedRevision, reason, dropPreparationTasks = true, evidenceRefs = [] },
+  context,
+) {
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    const nextNotes = `${row.properties.notes ? row.properties.notes + ' | ' : ''}已取消：${reason}`;
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'cancelled',
+          calendarSyncState: row.properties.externalCalendarEventId ? 'pending' : 'cancelled',
+          notes: nextNotes,
+        },
+        context,
+      ),
+    );
+
+    // STRICT BLAST-RADIUS ISOLATION:
+    // Only drop open preparation tasks explicitly attached via TaskPreparesEvent!
+    // Never touch unrelated Tasks or Commitments from the same conversation/Interaction!
+    if (dropPreparationTasks) {
+      const prepTasks = await graph.follow(event, 'preparationTasks');
+      for (const prep of prepTasks) {
+        if (!TASK_TERMINAL.has(prep.properties.status)) {
+          await graph.edit(
+            prep.ref,
+            prep.revision,
+            withUpdatedAt(
+              {
+                status: 'dropped',
+                isOpen: false,
+                description: `${prep.properties.description ? prep.properties.description + '\n' : ''}[因关联活动 ${row.properties.title} 取消而自动终止] ${reason}`,
+              },
+              context,
+            ),
+          );
         }
       }
-      if (Object.keys(patch).length > 0) {
-        await graph.edit(target, prior.revision, withUpdatedAt(patch));
-      }
-    } else {
-      const cleanedVenue = venue ? compact(venue) : undefined;
-      await graph.create(target, withCreateTimestamps({
-        id: eventId,
-        name: cleanName,
-        eventKind,
-        status: status ?? 'confirmed',
-        startAt,
-        endAt,
-        location: resolvedLocation,
-        venue: cleanedVenue && cleanedVenue.placeName ? cleanedVenue : undefined,
-        notes,
-        sourceChannel,
-        externalCalendarProvider,
-        externalCalendarEventId,
-        calendarSyncState: calendarSyncState ?? (externalCalendarEventId ? 'synced' : 'pending'),
-        dedupeKey,
-      }));
     }
 
-    const allParticipants = [];
-    if (companion) allParticipants.push({ contact: companion, role: 'companion' });
-    if (Array.isArray(participants)) {
-      for (const p of participants) {
-        if (p?.contact) allParticipants.push(p);
-      }
-    }
-    for (const p of allParticipants) {
-      await graph.read(p.contact);
-      const props = compact({ role: p.role });
-      await graph.link({
-        type: 'PersonalScheduleParticipant',
-        from: target,
-        to: p.contact,
-        ...(Object.keys(props).length > 0 ? { properties: props } : {}),
+    for (const eRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, eRef, {
+        supportRole: 'cancellation',
       });
     }
-    await ensureSingleLink(graph, 'PersonalScheduleCircle', 'circle', target, circle);
+    return event;
   });
 }
 
-function linkScheduleParticipant({ scheduleEvent, contact, role }, context) {
-  return context.edit(scheduleEvent, async graph => {
-    await graph.read(scheduleEvent);
-    await graph.read(contact);
-    const props = compact({ role });
-    await graph.link({
-      type: 'PersonalScheduleParticipant',
-      from: scheduleEvent,
-      to: contact,
-      ...(Object.keys(props).length > 0 ? { properties: props } : {}),
-    });
+function completeEventImpl({ event, expectedRevision, notes }, context) {
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'completed',
+          notes: notes ?? row.properties.notes,
+        },
+        context,
+      ),
+    );
+    return event;
   });
 }
 
-function markPersonalScheduleSynced({
-  scheduleEvent,
-  expectedRevision,
-  externalCalendarProvider,
-  externalCalendarEventId,
-  calendarSyncState = 'synced',
-}, context) {
-  return context.edit(scheduleEvent, async graph => {
-    const row = await graph.read(scheduleEvent);
-    const cur = row.properties.status;
-    const nextStatus = calendarSyncState === 'synced' && (cur === 'tentative' || cur === 'confirmed') ? 'synced' : undefined;
-    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
-      externalCalendarProvider,
-      externalCalendarEventId: externalCalendarEventId?.trim() || undefined,
-      calendarSyncState,
-      ...(nextStatus ? { status: nextStatus } : {}),
-    }));
+function markEventExternalSyncedImpl(
+  { event, expectedRevision, calendarProvider, externalCalendarEventId, calendarSyncState },
+  context,
+) {
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          calendarProvider: calendarProvider ?? row.properties.calendarProvider,
+          externalCalendarEventId: externalCalendarEventId ?? row.properties.externalCalendarEventId,
+          calendarSyncState,
+        },
+        context,
+      ),
+    );
+    return event;
   });
 }
 
-async function canUpdatePersonalScheduleStatus({ scheduleEvent, status }, { objects }) {
-  const row = await objects.read(scheduleEvent);
-  const cur = row.properties.status;
-  return Boolean(PERSONAL_SCHEDULE_LEGAL_TRANSITIONS.get(cur)?.has(status));
-}
+// ===========================================================================
+// 4. Supporting External Sync & Governance Actions (Foundry Outbox Effects)
+// ===========================================================================
 
-function updatePersonalScheduleStatus({ scheduleEvent, expectedRevision, status, notes, cascadeCancelTasks = false }, context) {
-  return context.edit(scheduleEvent, async graph => {
-    const row = await graph.read(scheduleEvent);
-    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
-      status,
-      ...(status === 'cancelled' ? { calendarSyncState: 'cancelled' } : {}),
-      notes,
-    }));
-    if (status === 'cancelled' && cascadeCancelTasks) {
-      const linkedTasks = await graph.follow(scheduleEvent, 'tasks');
-      for (const t of linkedTasks) {
-        if (!PERSONAL_TASK_TERMINAL_STATUSES.has(t.properties.status)) {
-          const prevNote = t.properties.notes ? `${t.properties.notes} | ` : '';
-          await graph.edit(t.ref, t.revision, withUpdatedAt({
-            status: 'cancelled',
-            notes: `${prevNote}关联行程「${row.properties.name}」已取消，联动关闭`,
-          }));
-        }
-      }
-    }
-  });
-}
-
-function recordPersonalTask({ dedupeKey, name, dueAt, notes, externalTaskId, contact, contacts, scheduleEvent }, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const taskId = makeId('ptask-', dedupeKey);
-  const target = ref('PersonalTask', taskId);
-  return context.edit(target, async graph => {
-    const [prior] = await graph.queryAll({ type: 'PersonalTask', where: { id: taskId } });
-    if (prior) {
-      const patch = {};
-      if (dueAt && dueAt !== prior.properties.dueAt) patch.dueAt = dueAt;
-      if (notes && notes !== prior.properties.notes) patch.notes = notes;
-      if (externalTaskId && !prior.properties.externalTaskId) patch.externalTaskId = externalTaskId;
-      if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
-    } else {
-      await graph.create(target, withCreateTimestamps({
-        id: taskId,
-        name: cleanName,
-        status: 'open',
-        dueAt,
-        notes,
-        externalTaskId,
-        dedupeKey,
-      }));
-    }
-
-    const contactRefs = [];
-    if (contact) contactRefs.push(contact);
-    if (Array.isArray(contacts)) contactRefs.push(...contacts);
-    for (const c of contactRefs) {
-      await graph.read(c);
-      await graph.link({ type: 'PersonalTaskContact', from: target, to: c });
-    }
-    await ensureSingleLink(graph, 'PersonalTaskSchedule', 'scheduleEvent', target, scheduleEvent);
-  });
-}
-
-function updatePersonalTaskStatus({ personalTask, expectedRevision, status, externalTaskId, notes }, context) {
-  return context.edit(personalTask, async graph => {
-    await graph.edit(personalTask, expectedRevision, withUpdatedAt({
-      status,
-      externalTaskId,
-      notes,
-    }));
-  });
-}
-
-// ---------------------------------------------------------------------------
-// 3. Personal Tier 1 / Tier 2 Governed External Actions (Foundry action_effects)
-// ---------------------------------------------------------------------------
-
-function requestPersonalSelfAction({
-  dedupeKey,
-  name,
-  connector,
-  operation,
-  targetSummary,
-  payloadJson,
-  scheduleEvent,
-  personalTask,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const parsedPayload = parseAndValidateExternalPayload(connector, operation, payloadJson, 'tier1_auto');
-  const dispatchId = makeId('pext-', dedupeKey);
-  const dispatchRef = ref('PersonalExternalDispatch', dispatchId);
+function requestSelfSyncImpl(
+  {
+    syncRecordId,
+    title,
+    connector,
+    operation,
+    targetSummary,
+    payloadJson,
+    rationale,
+    accessScope = 'PRIVATE',
+    event,
+    task,
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const parsedPayload = parseAndValidateExternalPayload(
+    connector,
+    operation,
+    payloadJson,
+    'tier1_auto',
+    accessScope,
+  );
+  const recId = makeId('psync-', syncRecordId);
+  const recRef = ref('ExternalSyncRecord', recId);
   const effectHandler = resolveEffectHandlerName(connector);
 
-  return context.edit(dispatchRef, async graph => {
-    if (scheduleEvent) await graph.read(scheduleEvent);
-    if (personalTask) await graph.read(personalTask);
-    const [prior] = await graph.queryAll({ type: 'PersonalExternalDispatch', where: { id: dispatchId } });
-    if (prior) return;
+  return context.edit(recRef, async graph => {
+    if (event) await graph.read(event);
+    if (task) await graph.read(task);
+    const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
+    if (prior) return recRef;
 
-    await graph.create(dispatchRef, withCreateTimestamps({
-      id: dispatchId,
-      name: cleanName,
-      connector,
-      operation,
-      governanceTier: 'tier1_auto',
-      status: 'queued',
-      targetSummary: String(targetSummary).trim(),
-      payloadJson: JSON.stringify(parsedPayload),
-      dedupeKey,
-    }));
+    await graph.create(
+      recRef,
+      withCreateTimestamps(
+        {
+          id: recId,
+          title: cleanTitle,
+          dedupeKey: syncRecordId,
+          connector,
+          operation,
+          governanceTier: 'tier1_auto',
+          status: 'queued',
+          targetSummary: String(targetSummary).trim(),
+          payloadJson: JSON.stringify(parsedPayload),
+          rationale,
+          requestedBy: actorId(context),
+          accessScope,
+        },
+        context,
+      ),
+    );
 
-    if (scheduleEvent) await graph.link({ type: 'PersonalDispatchSchedule', from: dispatchRef, to: scheduleEvent });
-    if (personalTask) await graph.link({ type: 'PersonalDispatchTask', from: dispatchRef, to: personalTask });
+    if (event) {
+      await ensureLink(graph, 'EventHasExternalSync', 'externalSyncRecords', event, recRef);
+    }
+    if (task) {
+      await ensureLink(graph, 'TaskHasExternalSync', 'externalSyncRecords', task, recRef);
+    }
 
     if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
       context.deferEffect({
-        name: `pdispatch_${dispatchId}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
+        name: `psync_${recId}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
         handler: effectHandler,
         payload: {
-          dispatchId,
+          syncRecordId: recId,
           connector,
           operation,
           governanceTier: 'tier1_auto',
           args: parsedPayload,
-          callback: buildPersonalCallbackMeta(dispatchId),
+          callback: buildPersonalCallbackMeta(recId),
         },
       });
     }
+    return recRef;
   });
 }
 
-function stagePersonalExternalDispatch({
-  dedupeKey,
-  name,
-  connector,
-  operation,
-  targetSummary,
-  payloadJson,
-  scheduleEvent,
-  personalTask,
-}, context) {
-  const cleanName = assertNotCompanyPrefixed(name);
-  const parsedPayload = parseAndValidateExternalPayload(connector, operation, payloadJson, 'tier2_hitl');
-  const dispatchId = makeId('pext-', dedupeKey);
-  const dispatchRef = ref('PersonalExternalDispatch', dispatchId);
+function stageExternalSyncImpl(
+  {
+    syncRecordId,
+    title,
+    connector,
+    operation,
+    targetSummary,
+    payloadJson,
+    rationale,
+    accessScope = 'PRIVATE',
+    event,
+    task,
+  },
+  context,
+) {
+  const cleanTitle = assertNotCompanyPrefixed(title);
+  const parsedPayload = parseAndValidateExternalPayload(
+    connector,
+    operation,
+    payloadJson,
+    'tier2_hitl',
+    accessScope,
+  );
+  const recId = makeId('psync-', syncRecordId);
+  const recRef = ref('ExternalSyncRecord', recId);
 
-  return context.edit(dispatchRef, async graph => {
-    if (scheduleEvent) await graph.read(scheduleEvent);
-    if (personalTask) await graph.read(personalTask);
-    const [prior] = await graph.queryAll({ type: 'PersonalExternalDispatch', where: { id: dispatchId } });
-    if (prior) return;
+  return context.edit(recRef, async graph => {
+    if (event) await graph.read(event);
+    if (task) await graph.read(task);
+    const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
+    if (prior) return recRef;
 
-    await graph.create(dispatchRef, withCreateTimestamps({
-      id: dispatchId,
-      name: cleanName,
-      connector,
-      operation,
-      governanceTier: 'tier2_hitl',
-      status: 'pending_approval',
-      targetSummary: String(targetSummary).trim(),
-      payloadJson: JSON.stringify(parsedPayload),
-      dedupeKey,
-    }));
-    if (scheduleEvent) await graph.link({ type: 'PersonalDispatchSchedule', from: dispatchRef, to: scheduleEvent });
-    if (personalTask) await graph.link({ type: 'PersonalDispatchTask', from: dispatchRef, to: personalTask });
+    await graph.create(
+      recRef,
+      withCreateTimestamps(
+        {
+          id: recId,
+          title: cleanTitle,
+          dedupeKey: syncRecordId,
+          connector,
+          operation,
+          governanceTier: 'tier2_hitl',
+          status: 'pending_approval',
+          targetSummary: String(targetSummary).trim(),
+          payloadJson: JSON.stringify(parsedPayload),
+          rationale,
+          requestedBy: actorId(context),
+          accessScope,
+        },
+        context,
+      ),
+    );
+
+    if (event) {
+      await ensureLink(graph, 'EventHasExternalSync', 'externalSyncRecords', event, recRef);
+    }
+    if (task) {
+      await ensureLink(graph, 'TaskHasExternalSync', 'externalSyncRecords', task, recRef);
+    }
+    return recRef;
   });
 }
 
-async function canApprovePersonalExternalDispatch({ dispatch }, { objects }) {
-  return (await objects.read(dispatch)).properties.status === 'pending_approval';
-}
-
-function approvePersonalExternalDispatch({ dispatch, expectedRevision, approvalNote }, context) {
-  return context.edit(dispatch, async graph => {
-    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
-      status: 'approved',
-      approvalNote: approvalNote ?? `Approved by ${actorId(context)}`,
-    }));
+function approveExternalSyncImpl({ syncRecord, expectedRevision, reviewNotes }, context) {
+  return context.edit(syncRecord, async graph => {
+    const row = await graph.read(syncRecord);
+    if (row.properties.status !== 'pending_approval') {
+      throw new Error('仅 pending_approval 状态的外部动作单可审批通过');
+    }
+    const ts = nowIso(context);
+    await graph.edit(
+      syncRecord,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'approved',
+          reviewedBy: actorId(context),
+          reviewedAt: ts,
+          reviewNotes: reviewNotes ?? `Approved by ${actorId(context)}`,
+        },
+        context,
+      ),
+    );
+    return syncRecord;
   });
 }
 
-async function canRejectPersonalExternalDispatch({ dispatch }, { objects }) {
-  const st = (await objects.read(dispatch)).properties.status;
-  return st === 'pending_approval' || st === 'draft';
-}
-
-function rejectPersonalExternalDispatch({ dispatch, expectedRevision, approvalNote }, context) {
-  return context.edit(dispatch, async graph => {
-    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
-      status: 'rejected',
-      approvalNote,
-    }));
+function rejectExternalSyncImpl({ syncRecord, expectedRevision, reviewNotes }, context) {
+  return context.edit(syncRecord, async graph => {
+    const row = await graph.read(syncRecord);
+    if (row.properties.status !== 'pending_approval' && row.properties.status !== 'draft') {
+      throw new Error('仅 pending_approval 或 draft 状态的外部动作单可驳回');
+    }
+    const ts = nowIso(context);
+    await graph.edit(
+      syncRecord,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'rejected',
+          reviewedBy: actorId(context),
+          reviewedAt: ts,
+          reviewNotes: reviewNotes ?? `Rejected by ${actorId(context)}`,
+        },
+        context,
+      ),
+    );
+    return syncRecord;
   });
 }
 
-async function canExecuteApprovedPersonalDispatch({ dispatch }, { objects }) {
-  return (await objects.read(dispatch)).properties.status === 'approved';
-}
-
-function executeApprovedPersonalDispatch({ dispatch, expectedRevision }, context) {
-  return context.edit(dispatch, async graph => {
-    const row = await graph.read(dispatch);
+function executeApprovedExternalSyncImpl({ syncRecord, expectedRevision }, context) {
+  return context.edit(syncRecord, async graph => {
+    const row = await graph.read(syncRecord);
     if (row.properties.status !== 'approved') {
-      throw new Error('个人外部动作单尚未获批准');
+      throw new Error('外部动作单尚未获批准（须为 approved 状态）');
     }
     const parsedPayload = JSON.parse(row.properties.payloadJson);
     const effectHandler = resolveEffectHandlerName(row.properties.connector);
 
-    await graph.edit(dispatch, expectedRevision, withUpdatedAt({ status: 'queued' }));
+    await graph.edit(syncRecord, expectedRevision, withUpdatedAt({ status: 'queued' }, context));
 
     if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
       context.deferEffect({
-        name: `pdispatch_${row.ref.id}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
+        name: `psync_${row.ref.id}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
         handler: effectHandler,
         payload: {
-          dispatchId: row.ref.id,
+          syncRecordId: row.ref.id,
           connector: row.properties.connector,
           operation: row.properties.operation,
           governanceTier: row.properties.governanceTier,
@@ -713,486 +1853,514 @@ function executeApprovedPersonalDispatch({ dispatch, expectedRevision }, context
         },
       });
     }
+    return syncRecord;
   });
 }
 
-function recordPersonalDispatchReceipt({
-  dispatch,
-  expectedRevision,
-  status,
-  externalResourceId,
-  dispatchReceipt,
-}, context) {
-  return context.edit(dispatch, async graph => {
-    const row = await graph.read(dispatch);
-    if (row.properties.status !== 'queued') return;
-    await graph.edit(dispatch, expectedRevision, withUpdatedAt({
-      status,
-      externalResourceId,
-      dispatchReceipt,
-    }));
+function recordExternalSyncReceiptImpl(
+  { syncRecord, expectedRevision, outcome, externalResourceId, externalUrl, errorMessage },
+  context,
+) {
+  return context.edit(syncRecord, async graph => {
+    const row = await graph.read(syncRecord);
+    if (row.properties.status !== 'queued') return syncRecord;
+    const ts = nowIso(context);
+    await graph.edit(
+      syncRecord,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: outcome,
+          dispatchedAt: ts,
+          externalResourceId,
+          externalUrl,
+          errorMessage,
+        },
+        context,
+      ),
+    );
 
-    const [linkedSchedule] = await graph.follow(dispatch, 'scheduleEvent');
-    if (linkedSchedule && status === 'dispatched') {
+    const [linkedEvent] = await graph.follow(syncRecord, 'event');
+    if (linkedEvent && outcome === 'dispatched') {
       const op = row.properties.operation;
       const provider = row.properties.connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
-      if ((op === 'calendar_create' || op === 'calendar_invite') && externalResourceId) {
-        const cur = linkedSchedule.properties.status;
-        const nextStatus = cur === 'tentative' || cur === 'confirmed' ? 'synced' : undefined;
-        await graph.edit(linkedSchedule.ref, linkedSchedule.revision, withUpdatedAt({
-          externalCalendarProvider: provider,
-          externalCalendarEventId: externalResourceId,
-          calendarSyncState: 'synced',
-          ...(nextStatus ? { status: nextStatus } : {}),
-        }));
-      } else if (op === 'calendar_delete' && !PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(linkedSchedule.properties.status)) {
-        await graph.edit(linkedSchedule.ref, linkedSchedule.revision, withUpdatedAt({
-          status: 'cancelled',
-          calendarSyncState: 'cancelled',
-        }));
+      if ((op === 'calendar_create' || op === 'calendar_invite' || op === 'calendar_update') && externalResourceId) {
+        await graph.edit(
+          linkedEvent.ref,
+          linkedEvent.revision,
+          withUpdatedAt(
+            {
+              calendarProvider: provider,
+              externalCalendarEventId: externalResourceId,
+              calendarSyncState: 'synced',
+            },
+            context,
+          ),
+        );
+      } else if (op === 'calendar_delete') {
+        await graph.edit(
+          linkedEvent.ref,
+          linkedEvent.revision,
+          withUpdatedAt(
+            {
+              calendarSyncState: 'cancelled',
+              ...(EVENT_TERMINAL.has(linkedEvent.properties.status) ? {} : { status: 'cancelled' }),
+            },
+            context,
+          ),
+        );
       }
     }
 
-    const [linkedTask] = await graph.follow(dispatch, 'personalTask');
-    if (linkedTask && status === 'dispatched') {
+    const [linkedTask] = await graph.follow(syncRecord, 'task');
+    if (linkedTask && outcome === 'dispatched') {
       const op = row.properties.operation;
       if (op === 'task_create' && externalResourceId) {
-        await graph.edit(linkedTask.ref, linkedTask.revision, withUpdatedAt({ externalTaskId: externalResourceId }));
-      } else if (op === 'task_complete' && !PERSONAL_TASK_TERMINAL_STATUSES.has(linkedTask.properties.status)) {
-        await graph.edit(linkedTask.ref, linkedTask.revision, withUpdatedAt({ status: 'completed' }));
+        await graph.edit(
+          linkedTask.ref,
+          linkedTask.revision,
+          withUpdatedAt({ externalTaskId: externalResourceId }, context),
+        );
+      } else if (op === 'task_complete' && !TASK_TERMINAL.has(linkedTask.properties.status)) {
+        await graph.edit(
+          linkedTask.ref,
+          linkedTask.revision,
+          withUpdatedAt({ status: 'done', isOpen: false, completedAt: ts }, context),
+        );
       }
     }
+    return syncRecord;
   });
 }
 
-// ---------------------------------------------------------------------------
-// 4. Read-Only Queries (Using Foundry Native Derived Properties & Polymorphic Interfaces!)
-// ---------------------------------------------------------------------------
+// ===========================================================================
+// 5. Module 3 Domain Queries (Conflict Check, Active Recall, Impact & Briefing)
+// ===========================================================================
 
-function mapContactSummary(row) {
-  const p = row.properties;
-  return {
-    id: row.ref.id,
-    ref: row.ref,
-    name: p.name,
-    isSelf: Boolean(p.isSelf),
-    relationship: p.relationship,
-    tags: p.tags ?? [],
-    aliases: p.aliases ?? [],
-    wechatHandle: p.wechatHandle ?? null,
-    interactionSummary: p.interactionSummary ?? null,
-    preferences: p.preferences ?? null,
-    profile: p.profile ?? null,
-    lastContactedAt: p.lastContactedAt ?? null,
-    notes: p.notes ?? null,
-    sourceChannel: p.sourceChannel,
-    dedupeKey: p.dedupeKey,
-    outgoingConnectionCount: Number(p.outgoingConnectionCount ?? 0),
-    incomingConnectionCount: Number(p.incomingConnectionCount ?? 0),
-    totalConnectionCount: Number(p.totalConnectionCount ?? 0),
-    circleCount: Number(p.circleCount ?? 0),
-    eventCount: Number(p.eventCount ?? 0),
-    taskCount: Number(p.taskCount ?? 0),
-    revision: row.revision,
-  };
-}
-
-async function listPersonalContacts({ relationship, tag, search, includeSelf = true, sortBy = 'recent' } = {}, { objects }) {
-  const where = compact({ relationship });
-  const rows = await objects.queryAll({
-    type: 'PersonalContact',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  const q = search ? String(search).trim().toLowerCase() : null;
-  const tagLower = tag ? String(tag).trim().toLowerCase() : null;
-  const items = rows
-    .filter(r => {
-      if (!includeSelf && r.properties.isSelf) return false;
-      if (tagLower) {
-        const tags = (r.properties.tags ?? []).map(t => String(t).toLowerCase());
-        if (!tags.some(t => t.includes(tagLower))) return false;
-      }
-      if (q) {
-        const hay = [
-          r.properties.name,
-          r.properties.wechatHandle ?? '',
-          ...(r.properties.aliases ?? []),
-          ...(r.properties.tags ?? []),
-          r.properties.interactionSummary ?? '',
-        ].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+async function checkScheduleConflicts({ startAt, endAt, excludeEventId }, { objects }) {
+  const startMs = Date.parse(startAt);
+  const endMs = Date.parse(endAt);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+    throw new Error('无效的时间窗口');
+  }
+  const allEvents = await objects.queryAll({ type: 'Event' });
+  const conflicts = allEvents
+    .filter(ev => {
+      if (excludeEventId && ev.ref.id === excludeEventId) return false;
+      if (ev.properties.status === 'cancelled') return false;
+      const w = ev.properties.window;
+      if (!w?.startAt || !w?.endAt) return false;
+      const evStart = Date.parse(w.startAt);
+      const evEnd = Date.parse(w.endAt);
+      return evStart < endMs && evEnd > startMs;
     })
-    .map(mapContactSummary);
-
-  if (sortBy === 'connections') {
-    items.sort((a, b) => b.totalConnectionCount - a.totalConnectionCount || b.eventCount - a.eventCount || a.name.localeCompare(b.name));
-  } else if (sortBy === 'events') {
-    items.sort((a, b) => b.eventCount - a.eventCount || b.totalConnectionCount - a.totalConnectionCount || a.name.localeCompare(b.name));
-  } else {
-    items.sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.lastContactedAt ?? '').localeCompare(a.lastContactedAt ?? '') || a.name.localeCompare(b.name));
-  }
-  return { count: items.length, items };
-}
-
-async function listPersonalCircles({ category, activeStatus } = {}, { objects }) {
-  const where = compact({ category, activeStatus });
-  const rows = await objects.queryAll({
-    type: 'PersonalCircle',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  // Uses Foundry native engine-computed derived memberCount & eventCount directly!
-  const items = rows.map(r => {
-    const p = r.properties;
-    return {
-      id: r.ref.id,
-      ref: r.ref,
-      name: p.name,
-      category: p.category,
-      channel: p.channel,
-      chatRef: p.chatRef ?? null,
-      description: p.description ?? null,
-      activeStatus: p.activeStatus,
-      notes: p.notes ?? null,
-      memberCount: Number(p.memberCount ?? 0),
-      eventCount: Number(p.eventCount ?? 0),
-      dedupeKey: p.dedupeKey,
-      revision: r.revision,
-    };
-  });
-  items.sort((a, b) => b.memberCount - a.memberCount || a.name.localeCompare(b.name));
-  return { count: items.length, items };
-}
-
-// Polymorphic Interface Query #1: SocialEntity (PersonalContact + PersonalCircle)
-async function listSocialEntities({ minEvents = 0, search } = {}, { objects }) {
-  const rows = await objects.queryAll({ type: 'SocialEntity' });
-  const q = search ? String(search).trim().toLowerCase() : null;
-  const items = rows
-    .map(r => ({
-      type: r.ref.type,
-      id: r.ref.id,
-      name: r.properties.name,
-      channel: r.properties.channel,
-      eventCount: Number(r.properties.eventCount ?? 0),
-      dedupeKey: r.properties.dedupeKey,
-    }))
-    .filter(it => it.eventCount >= minEvents && (!q || it.name.toLowerCase().includes(q)))
-    .sort((a, b) => b.eventCount - a.eventCount || a.name.localeCompare(b.name));
-  return { count: items.length, items };
-}
-
-// Polymorphic Interface Query #2: ActionableCommitment (PersonalScheduleEvent + PersonalTask)
-async function listActiveCommitments({ includeTerminal = false } = {}, { objects }) {
-  const rows = await objects.queryAll({ type: 'ActionableCommitment' });
-  const items = rows
-    .filter(r => includeTerminal || !['completed', 'cancelled'].includes(r.properties.status))
-    .map(r => ({
-      type: r.ref.type,
-      id: r.ref.id,
-      ref: r.ref,
-      name: r.properties.name,
-      status: r.properties.status,
-      dispatchCount: Number(r.properties.dispatchCount ?? 0),
-      revision: r.revision,
-    }))
-    .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
-  return { count: items.length, items };
-}
-
-async function getPersonalContactGraph({ contact, nameQuery } = {}, { objects }) {
-  let row = null;
-  if (contact) {
-    try {
-      row = await objects.read(contact);
-    } catch {
-      row = null;
-    }
-  } else if (nameQuery) {
-    const q = String(nameQuery).trim().toLowerCase();
-    const all = await objects.queryAll({ type: 'PersonalContact' });
-    row = all.find(r => r.properties.name.toLowerCase() === q) ??
-      all.find(r => (r.properties.wechatHandle ?? '').toLowerCase() === q) ??
-      all.find(r => (r.properties.aliases ?? []).some(a => a.toLowerCase() === q)) ??
-      all.find(r => r.properties.name.toLowerCase().includes(q) || (r.properties.wechatHandle ?? '').toLowerCase().includes(q)) ??
-      null;
-  }
-
-  if (!row) {
-    return { found: false, contact: null, connections: [], circles: [], scheduleEvents: [], tasks: [] };
-  }
-
-  const [outgoing, incoming, circleLinks, eventLinks, tasks] = await Promise.all([
-    objects.readLinks(row.ref, 'connections'),
-    objects.readLinks(row.ref, 'connectedBy'),
-    objects.readLinks(row.ref, 'circles'),
-    objects.readLinks(row.ref, 'scheduleEvents'),
-    objects.follow(row.ref, 'tasks'),
-  ]);
-
-  const connections = [
-    ...outgoing.map(({ target, properties }) => ({
-      direction: 'outgoing',
-      otherId: target.ref.id,
-      otherName: target.properties.name,
-      otherRelationship: target.properties.relationship,
-      relationType: properties?.relationType ?? 'friend',
-      context: properties?.context ?? null,
-    })),
-    ...incoming.map(({ target, properties }) => ({
-      direction: 'incoming',
-      otherId: target.ref.id,
-      otherName: target.properties.name,
-      otherRelationship: target.properties.relationship,
-      relationType: properties?.relationType ?? 'friend',
-      context: properties?.context ?? null,
-    })),
-  ];
-
-  const circles = circleLinks.map(({ target, properties }) => ({
-    id: target.ref.id,
-    name: target.properties.name,
-    category: target.properties.category,
-    role: properties?.role ?? null,
-    note: properties?.note ?? null,
-  }));
-
-  const scheduleEvents = eventLinks
-    .map(({ target, properties }) => ({
-      id: target.ref.id,
-      name: target.properties.name,
-      status: target.properties.status,
-      startAt: target.properties.startAt,
-      location: target.properties.location ?? null,
-      role: properties?.role ?? null,
-    }))
-    .sort((a, b) => b.startAt.localeCompare(a.startAt));
+    .map(ev => ({
+      id: ev.ref.id,
+      title: ev.properties.title,
+      status: ev.properties.status,
+      timeStatus: ev.properties.timeStatus,
+      window: ev.properties.window,
+      accessScope: ev.properties.accessScope,
+    }));
 
   return {
-    found: true,
-    contact: mapContactSummary(row),
-    connections,
-    circles,
-    scheduleEvents,
-    tasks: tasks.map(t => ({
-      id: t.ref.id,
-      name: t.properties.name,
-      status: t.properties.status,
-      dueAt: t.properties.dueAt ?? null,
-    })),
+    hasConflict: conflicts.length > 0,
+    conflicts,
   };
 }
 
-async function buildScheduleSummary(r, objects) {
-  const [participantLinks, circles] = await Promise.all([
-    objects.readLinks(r.ref, 'participants'),
-    objects.follow(r.ref, 'circle'),
-  ]);
-  const circle = circles[0] ?? null;
+async function matchActiveEventsAndCommitments({ personId, matterId } = {}, { objects }) {
+  let events = (await objects.queryAll({ type: 'Event' })).filter(
+    ev => !EVENT_TERMINAL.has(ev.properties.status),
+  );
+  let commitments = (await objects.queryAll({ type: 'Commitment' })).filter(c =>
+    Boolean(c.properties.isOpen),
+  );
+
+  if (personId) {
+    const personRef = ref('Person', personId);
+    const [personEvents, promisedByThem, promisedToThem] = await Promise.all([
+      objects.follow(personRef, 'events'),
+      objects.follow(personRef, 'commitmentsPromisedBy'),
+      objects.follow(personRef, 'commitmentsPromisedTo'),
+    ]);
+    const evIds = new Set(personEvents.map(e => e.ref.id));
+    const commIds = new Set([...promisedByThem, ...promisedToThem].map(c => c.ref.id));
+    events = events.filter(e => evIds.has(e.ref.id));
+    commitments = commitments.filter(c => commIds.has(c.ref.id));
+  }
+
+  if (matterId) {
+    const matterRef = ref('Matter', matterId);
+    const [matterEvents, matterComms] = await Promise.all([
+      objects.follow(matterRef, 'events'),
+      objects.follow(matterRef, 'commitments'),
+    ]);
+    const evIds = new Set(matterEvents.map(e => e.ref.id));
+    const commIds = new Set(matterComms.map(c => c.ref.id));
+    events = events.filter(e => evIds.has(e.ref.id));
+    commitments = commitments.filter(c => commIds.has(c.ref.id));
+  }
+
   return {
-    id: r.ref.id,
-    ref: r.ref,
-    name: r.properties.name,
-    eventKind: r.properties.eventKind,
-    status: r.properties.status,
-    startAt: r.properties.startAt,
-    endAt: r.properties.endAt ?? null,
-    location: r.properties.location ?? null,
-    venue: r.properties.venue ?? null,
-    notes: r.properties.notes ?? null,
-    sourceChannel: r.properties.sourceChannel,
-    externalCalendarProvider: r.properties.externalCalendarProvider ?? null,
-    externalCalendarEventId: r.properties.externalCalendarEventId ?? null,
-    calendarSyncState: r.properties.calendarSyncState,
-    dedupeKey: r.properties.dedupeKey,
-    circleId: circle?.ref.id ?? null,
-    circleName: circle?.properties.name ?? null,
-    participantCount: Number(r.properties.participantCount ?? participantLinks.length),
-    linkedTaskCount: Number(r.properties.linkedTaskCount ?? 0),
-    dispatchCount: Number(r.properties.dispatchCount ?? 0),
-    participants: participantLinks.map(({ target, properties }) => ({
-      id: target.ref.id,
-      name: target.properties.name,
-      relationship: target.properties.relationship,
-      role: properties?.role ?? null,
-    })),
-    revision: r.revision,
+    activeEvents: events.map(e => ({ ...e.properties, revision: e.revision, ref: e.ref })),
+    activeCommitments: commitments.map(c => ({ ...c.properties, revision: c.revision, ref: c.ref })),
   };
 }
 
-// Pre-Meeting Briefing ("见面小抄"): enriches any upcoming personal event with participants' CRM graph!
-async function getScheduleBriefing({ scheduleEvent, externalCalendarEventId, titleQuery } = {}, { objects }) {
-  let row = null;
-  if (scheduleEvent) {
-    try { row = await objects.read(scheduleEvent); } catch { row = null; }
-  } else if (externalCalendarEventId) {
-    const matches = await objects.queryAll({ type: 'PersonalScheduleEvent', where: { externalCalendarEventId } });
-    row = matches[0] ?? null;
-  }
-  if (!row && titleQuery) {
-    const q = String(titleQuery).replace(/^\[私人\]\s*/i, '').trim().toLowerCase();
-    const all = await objects.queryAll({ type: 'PersonalScheduleEvent' });
-    row = all.find(r => r.properties.name.toLowerCase() === q) ??
-      all.find(r => r.properties.name.toLowerCase().includes(q) || q.includes(r.properties.name.toLowerCase())) ??
-      null;
-  }
-  if (!row) {
-    return { found: false, schedule: null, participantBriefs: [] };
-  }
+async function analyzeEventContextAndImpact({ eventId }, { objects }) {
+  const ev = await objects.read(ref('Event', eventId));
+  const [participants, matters, prepTasks, evEvidence] = await Promise.all([
+    objects.follow(ev.ref, 'participants'),
+    objects.follow(ev.ref, 'matter'),
+    objects.follow(ev.ref, 'preparationTasks'),
+    objects.follow(ev.ref, 'evidence'),
+  ]);
 
-  const schedule = await buildScheduleSummary(row, objects);
-  const participantLinks = await objects.readLinks(row.ref, 'participants');
-  const participantBriefs = await Promise.all(
-    participantLinks.map(async ({ target, properties }) => {
-      const [outLinks, inLinks] = await Promise.all([
-        objects.readLinks(target.ref, 'connections'),
-        objects.readLinks(target.ref, 'connectedBy'),
-      ]);
-      const highlights = [
-        ...outLinks.map(l => `${l.properties?.relationType ?? 'friend'} → ${l.target.properties.name}${l.properties?.context ? `（${l.properties.context}）` : ''}`),
-        ...inLinks.map(l => `${l.target.properties.name} → ${l.properties?.relationType ?? 'friend'}${l.properties?.context ? `（${l.properties.context}）` : ''}`),
-      ].slice(0, 5);
+  const participantsWithRelationships = await Promise.all(
+    participants.map(async p => {
+      const rels = await objects.follow(p.ref, 'inboundRelationships');
       return {
-        id: target.ref.id,
-        name: target.properties.name,
-        relationship: target.properties.relationship,
-        role: properties?.role ?? null,
-        tags: target.properties.tags ?? [],
-        interactionSummary: target.properties.interactionSummary ?? null,
-        preferences: target.properties.preferences ?? null,
-        profile: target.properties.profile ?? null,
-        relationHighlights: highlights,
+        personId: p.ref.id,
+        name: p.properties.name,
+        isSelf: p.properties.isSelf,
+        relationships: rels.map(r => ({
+          relationshipType: r.properties.relationshipType,
+          contextScope: r.properties.contextScope,
+          status: r.properties.status,
+        })),
       };
     }),
   );
 
-  return { found: true, schedule, participantBriefs };
-}
-
-async function listPersonalSchedules({ status, includeCancelled = false } = {}, { objects }) {
-  const where = compact({ status });
-  const rows = await objects.queryAll({
-    type: 'PersonalScheduleEvent',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  const filtered = rows.filter(r => includeCancelled || status || r.properties.status !== 'cancelled');
-  const items = await Promise.all(filtered.map(r => buildScheduleSummary(r, objects)));
-  items.sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id));
-  return { count: items.length, items };
-}
-
-async function listPersonalTasks({ status } = {}, { objects }) {
-  const where = compact({ status });
-  const rows = await objects.queryAll({
-    type: 'PersonalTask',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  const items = await Promise.all(rows.map(async r => {
-    const [contacts, schedules] = await Promise.all([
-      objects.follow(r.ref, 'contacts'),
-      objects.follow(r.ref, 'scheduleEvent'),
-    ]);
-    const sched = schedules[0] ?? null;
-    return {
-      id: r.ref.id,
-      ref: r.ref,
-      name: r.properties.name,
-      status: r.properties.status,
-      dueAt: r.properties.dueAt ?? null,
-      notes: r.properties.notes ?? null,
-      externalTaskId: r.properties.externalTaskId ?? null,
-      dedupeKey: r.properties.dedupeKey,
-      scheduleEventId: sched?.ref.id ?? null,
-      scheduleEventName: sched?.properties.name ?? null,
-      scheduleEventStatus: sched?.properties.status ?? null,
-      contactCount: Number(r.properties.contactCount ?? contacts.length),
-      dispatchCount: Number(r.properties.dispatchCount ?? 0),
-      contactIds: contacts.map(c => c.ref.id),
-      contactNames: contacts.map(c => c.properties.name),
-      revision: r.revision,
-    };
-  }));
-  return { count: items.length, items };
-}
-
-async function listPersonalExternalDispatches({ connector, governanceTier, status } = {}, { objects }) {
-  const where = compact({ connector, governanceTier, status });
-  const rows = await objects.queryAll({
-    type: 'PersonalExternalDispatch',
-    ...(Object.keys(where).length > 0 ? { where } : {}),
-  });
-  let pendingApprovalCount = 0;
-  let queuedCount = 0;
-  let dispatchedCount = 0;
-  const items = [];
-  for (const r of rows) {
-    const p = r.properties;
-    if (p.status === 'pending_approval') pendingApprovalCount += 1;
-    else if (p.status === 'queued') queuedCount += 1;
-    else if (p.status === 'dispatched') dispatchedCount += 1;
-    const [sched] = await objects.follow(r.ref, 'scheduleEvent');
-    const [task] = await objects.follow(r.ref, 'personalTask');
-    items.push({
-      id: r.ref.id,
-      ref: r.ref,
-      name: p.name,
-      connector: p.connector,
-      operation: p.operation,
-      governanceTier: p.governanceTier,
-      status: p.status,
-      targetSummary: p.targetSummary,
-      payloadJson: p.payloadJson,
-      externalResourceId: p.externalResourceId ?? null,
-      approvalNote: p.approvalNote ?? null,
-      dispatchReceipt: p.dispatchReceipt ?? null,
-      dedupeKey: p.dedupeKey,
-      scheduleEventId: sched?.ref.id ?? null,
-      scheduleEventRef: sched?.ref ?? null,
-      personalTaskId: task?.ref.id ?? null,
-      personalTaskRef: task?.ref ?? null,
-      recordedAt: p.recordedAt ?? null,
-      updatedAt: p.updatedAt ?? null,
-      revision: r.revision,
-    });
+  const matter = matters[0] ? matters[0].properties : null;
+  // Find independent commitments originating from the same Interaction(s) that are NOT tied to this Event
+  const interactionIds = new Set();
+  for (const eRow of evEvidence) {
+    const inters = await objects.follow(eRow.ref, 'interaction');
+    for (const it of inters) interactionIds.add(it.ref.id);
   }
-  items.sort((a, b) => (b.recordedAt ?? '').localeCompare(a.recordedAt ?? '') || a.id.localeCompare(b.id));
-  return { count: items.length, pendingApprovalCount, queuedCount, dispatchedCount, items };
-}
+  const independentCommitmentsPreserved = [];
+  for (const interId of interactionIds) {
+    const interEvidences = await objects.follow(ref('Interaction', interId), 'extractedEvidence');
+    for (const ie of interEvidences) {
+      const comms = await objects.follow(ie.ref, 'supportedCommitments');
+      for (const c of comms) {
+        if (!independentCommitmentsPreserved.some(x => x.id === c.ref.id)) {
+          independentCommitmentsPreserved.push(c.properties);
+        }
+      }
+    }
+  }
 
-async function getPersonalLifeOverview(_input, { objects }) {
-  const [contacts, circles, schedules, tasks, dispatches] = await Promise.all([
-    objects.queryAll({ type: 'PersonalContact' }),
-    objects.queryAll({ type: 'PersonalCircle' }),
-    objects.queryAll({ type: 'PersonalScheduleEvent' }),
-    objects.queryAll({ type: 'PersonalTask' }),
-    objects.queryAll({ type: 'PersonalExternalDispatch' }),
-  ]);
-
-  // Uses Foundry native engine-computed derived outgoingConnectionCount directly (zero N+1 follow loop)!
-  const contactConnections = contacts.reduce((acc, c) => acc + Number(c.properties.outgoingConnectionCount ?? 0), 0);
-  const selfRow = contacts.find(c => c.properties.isSelf) ?? null;
+  let inferredNature = ev.properties.accessScope === 'WORK' ? 'work_business' : 'personal_social';
+  if (matter && ['client_engagement', 'product_initiative', 'engineering_workstream'].includes(matter.matterKind)) {
+    inferredNature = `business_matter:${matter.matterKind}`;
+  } else if (ev.properties.accessScope === 'PRIVATE') {
+    inferredNature = 'private_personal';
+  }
 
   return {
-    counts: {
-      contacts: contacts.length,
-      circles: circles.length,
-      contactConnections,
-      schedules: schedules.length,
-      activeSchedules: schedules.filter(s => !PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(s.properties.status)).length,
-      tasks: tasks.length,
-      openTasks: tasks.filter(t => !PERSONAL_TASK_TERMINAL_STATUSES.has(t.properties.status)).length,
-      dispatches: dispatches.length,
-    },
-    pendingApprovalDispatches: dispatches.filter(d => d.properties.status === 'pending_approval').length,
-    selfProfileName: selfRow?.properties.name ?? null,
-    selfProfile: selfRow?.properties.profile ?? null,
+    event: { ...ev.properties, revision: ev.revision },
+    participantsWithRelationships,
+    inferredNature,
+    matter,
+    preparationTasksAffected: prepTasks.map(t => ({ ...t.properties, revision: t.revision })),
+    independentCommitmentsPreserved,
   };
 }
 
-// ---------------------------------------------------------------------------
-// 5. Native Transactional Effect Dispatchers (Feishu + GWS, PersonalLife Indexer)
-// ---------------------------------------------------------------------------
+async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = false } = {}, { objects }) {
+  const refMs = Date.parse(asOfTime ?? new Date().toISOString());
+  const all = await objects.queryAll({ type: 'Commitment' });
+  const filtered = all.filter(c => {
+    if (!includeClosed && !c.properties.isOpen) return false;
+    if (direction && c.properties.direction !== direction) return false;
+    return true;
+  });
+
+  const items = await Promise.all(
+    filtered.map(async c => {
+      const [promisedBy, promisedTo, matters, tasks, evidence] = await Promise.all([
+        objects.follow(c.ref, 'promisedBy'),
+        objects.follow(c.ref, 'promisedTo'),
+        objects.follow(c.ref, 'matter'),
+        objects.follow(c.ref, 'supportingTasks'),
+        objects.follow(c.ref, 'evidence'),
+      ]);
+      const dueMs = c.properties.dueAt ? Date.parse(c.properties.dueAt) : null;
+      const isOverdue = Boolean(c.properties.isOpen && dueMs && Number.isFinite(dueMs) && dueMs < refMs);
+      return {
+        ...c.properties,
+        revision: c.revision,
+        ref: c.ref,
+        isOverdue,
+        promisedByName: promisedBy[0]?.properties.name ?? null,
+        promisedToName: promisedTo[0]?.properties.name ?? null,
+        matterTitle: matters[0]?.properties.title ?? null,
+        supportingTasks: tasks.map(t => ({
+          id: t.ref.id,
+          title: t.properties.title,
+          status: t.properties.status,
+        })),
+        evidenceExcerpts: evidence.map(e => ({
+          id: e.ref.id,
+          excerpt: e.properties.excerpt,
+          sourceRef: e.properties.sourceRef,
+        })),
+      };
+    }),
+  );
+
+  items.sort((a, b) => String(a.dueAt ?? '9999').localeCompare(String(b.dueAt ?? '9999')));
+  return { count: items.length, items };
+}
+
+async function listEvents({ includeCancelled = false, startAfter, startBefore } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'Event' });
+  const afterMs = startAfter ? Date.parse(startAfter) : null;
+  const beforeMs = startBefore ? Date.parse(startBefore) : null;
+
+  const filtered = rows.filter(r => {
+    if (!includeCancelled && r.properties.status === 'cancelled') return false;
+    const startMs = Date.parse(r.properties.window?.startAt ?? '');
+    if (afterMs && Number.isFinite(startMs) && startMs < afterMs) return false;
+    if (beforeMs && Number.isFinite(startMs) && startMs > beforeMs) return false;
+    return true;
+  });
+
+  const items = await Promise.all(
+    filtered.map(async r => {
+      const [participants, matters] = await Promise.all([
+        objects.follow(r.ref, 'participants'),
+        objects.follow(r.ref, 'matter'),
+      ]);
+      return {
+        ...r.properties,
+        startAt: r.properties.window?.startAt ?? null,
+        endAt: r.properties.window?.endAt ?? null,
+        revision: r.revision,
+        ref: r.ref,
+        participantNames: participants.map(p => p.properties.name),
+        matterTitle: matters[0]?.properties.title ?? null,
+      };
+    }),
+  );
+
+  items.sort((a, b) => String(a.startAt ?? '').localeCompare(String(b.startAt ?? '')));
+  return { count: items.length, items };
+}
+
+async function listTasks({ includeClosed = false } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'Task' });
+  const filtered = includeClosed ? rows : rows.filter(r => Boolean(r.properties.isOpen));
+  const items = await Promise.all(
+    filtered.map(async r => {
+      const [comms, prepEvent, blocks, matter] = await Promise.all([
+        objects.follow(r.ref, 'supportedCommitments'),
+        objects.follow(r.ref, 'preparedEvent'),
+        objects.follow(r.ref, 'scheduledBlocks'),
+        objects.follow(r.ref, 'matter'),
+      ]);
+      return {
+        ...r.properties,
+        revision: r.revision,
+        ref: r.ref,
+        matterTitle: matter[0]?.properties.title ?? null,
+        preparedEventId: prepEvent[0]?.ref.id ?? null,
+        supportedCommitmentIds: comms.map(c => c.ref.id),
+        scheduledWindows: blocks.map(b => b.properties.window),
+      };
+    }),
+  );
+  return { count: items.length, items };
+}
+
+async function listExternalSyncRecords({ status } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'ExternalSyncRecord' });
+  const filtered = status ? rows.filter(r => r.properties.status === status) : rows;
+  return {
+    count: filtered.length,
+    dispatchedCount: filtered.filter(r => r.properties.status === 'dispatched').length,
+    items: filtered.map(r => ({ ...r.properties, revision: r.revision, ref: r.ref })),
+  };
+}
+
+async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
+  const refIso = referenceTime ?? new Date().toISOString();
+  const refMs = Date.parse(refIso);
+  const shanghaiDatePrefix = new Date(refMs + 8 * 3600_000).toISOString().slice(0, 10);
+
+  const [eventsRes, commsRes, tasksRes, mattersRes, prefs] = await Promise.all([
+    listEvents({ includeCancelled: false }, { objects }),
+    listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }),
+    listTasks({ includeClosed: false }, { objects }),
+    getActiveMattersPortfolio({ includeClosed: false }, { objects }),
+    objects.queryAll({ type: 'Preference' }),
+  ]);
+
+  const todayEvents = eventsRes.items.filter(ev => {
+    const startSh = ev.startAt
+      ? new Date(Date.parse(ev.startAt) + 8 * 3600_000).toISOString().slice(0, 10)
+      : '';
+    return startSh === shanghaiDatePrefix;
+  });
+
+  const upcomingEvents = eventsRes.items.filter(ev => {
+    const startMs = Date.parse(ev.startAt ?? '');
+    return Number.isFinite(startMs) && startMs >= refMs - 3600_000 && startMs <= refMs + 7 * 86400_000;
+  });
+
+  return {
+    referenceTime: refIso,
+    todayEvents,
+    upcomingEvents,
+    myDueCommitments: commsRes.items.filter(c => c.direction === 'by_self'),
+    waitingOnOthersCommitments: commsRes.items.filter(c => c.direction === 'to_self'),
+    openTasks: tasksRes.items,
+    activeMatters: mattersRes.matters,
+    candidatePreferencesCount: prefs.filter(p => p.properties.status === 'candidate').length,
+  };
+}
+
+// ===========================================================================
+// 6. Hidden Schedule-Sync Compatibility Bridges (maps onto Event & ExternalSyncRecord)
+// ===========================================================================
+
+async function listPersonalSchedulesBridge({ includeCancelled = false } = {}, ctx) {
+  const res = await listEvents({ includeCancelled }, ctx);
+  return {
+    count: res.count,
+    items: res.items.map(ev => ({
+      id: ev.id,
+      ref: ev.ref,
+      revision: ev.revision,
+      dedupeKey: ev.dedupeKey,
+      name: ev.title,
+      title: ev.title,
+      eventKind: ev.eventKind,
+      startAt: ev.window?.startAt ?? null,
+      endAt: ev.window?.endAt ?? null,
+      location: ev.locationText ?? ev.venue?.placeName ?? null,
+      notes: ev.notes ?? null,
+      status: ev.status,
+      calendarSyncState: ev.calendarSyncState,
+      externalCalendarEventId: ev.externalCalendarEventId ?? null,
+      sourceChannel: ev.sourceChannel ?? 'wechat',
+    })),
+  };
+}
+
+function recordPersonalScheduleBridgeImpl(
+  {
+    dedupeKey,
+    name,
+    eventKind,
+    startAt,
+    endAt,
+    location,
+    notes,
+    sourceChannel = 'wechat',
+    status = 'confirmed',
+    externalCalendarProvider,
+    externalCalendarEventId,
+    calendarSyncState,
+  },
+  context,
+) {
+  const mappedStatus =
+    status === 'tentative' ? 'proposed' : status === 'synced' ? 'confirmed' : status;
+  const resolvedEndAt =
+    endAt && Date.parse(endAt) > Date.parse(startAt)
+      ? endAt
+      : new Date(Date.parse(startAt) + 3600_000).toISOString();
+  return scheduleEventImpl(
+    {
+      dedupeKey,
+      title: name,
+      eventKind,
+      window: { startAt, endAt: resolvedEndAt, timezone: 'Asia/Shanghai' },
+      locationText: location,
+      status: mappedStatus,
+      timeStatus: mappedStatus === 'confirmed' ? 'confirmed' : 'tentative',
+      locationStatus: location ? 'confirmed' : 'tbd',
+      calendarSyncState:
+        calendarSyncState ?? (status === 'synced' ? 'synced' : mappedStatus === 'cancelled' ? 'cancelled' : 'pending'),
+      calendarProvider: externalCalendarProvider,
+      externalCalendarEventId,
+      sourceChannel,
+      notes,
+      accessScope: 'PRIVATE',
+    },
+    context,
+  );
+}
+
+function markPersonalScheduleSyncedBridgeImpl(
+  {
+    scheduleEvent,
+    expectedRevision,
+    externalCalendarProvider,
+    externalCalendarEventId,
+    calendarSyncState,
+  },
+  context,
+) {
+  return markEventExternalSyncedImpl(
+    {
+      event: scheduleEvent,
+      expectedRevision,
+      calendarProvider: externalCalendarProvider,
+      externalCalendarEventId,
+      calendarSyncState,
+    },
+    context,
+  );
+}
+
+function updatePersonalScheduleStatusBridgeImpl(
+  { scheduleEvent, expectedRevision, status, notes },
+  context,
+) {
+  if (status === 'cancelled') {
+    return cancelEventImpl(
+      {
+        event: scheduleEvent,
+        expectedRevision,
+        reason: notes ?? '外部取消同步',
+      },
+      context,
+    );
+  }
+  if (status === 'completed') {
+    return completeEventImpl({ event: scheduleEvent, expectedRevision, notes }, context);
+  }
+  return confirmEventImpl({ event: scheduleEvent, expectedRevision, notes }, context);
+}
+
+function requestPersonalSelfActionBridgeImpl(
+  { dedupeKey, name, connector, operation, targetSummary, payloadJson, scheduleEvent, personalTask },
+  context,
+) {
+  return requestSelfSyncImpl(
+    {
+      syncRecordId: dedupeKey,
+      title: name,
+      connector,
+      operation,
+      targetSummary,
+      payloadJson,
+      accessScope: 'PRIVATE',
+      event: scheduleEvent,
+      task: personalTask,
+    },
+    context,
+  );
+}
+
+// ===========================================================================
+// 7. Native Transactional Outbox Effect Handlers (Feishu + Google Workspace)
+// ===========================================================================
 
 function buildConnectorExecEnv() {
   const home = homedir();
@@ -1223,14 +2391,20 @@ function parseJsonBestEffort(raw) {
     const a = s.indexOf('{');
     const b = s.lastIndexOf('}');
     if (a >= 0 && b > a) {
-      try { return JSON.parse(s.slice(a, b + 1)); } catch { return {}; }
+      try {
+        return JSON.parse(s.slice(a, b + 1));
+      } catch {
+        return {};
+      }
     }
     return {};
   }
 }
 
 function resolvePersonalCallbackToken(homeDir) {
-  if (process.env.PERSONAL_EFFECT_CALLBACK_TOKEN?.trim()) return process.env.PERSONAL_EFFECT_CALLBACK_TOKEN.trim();
+  if (process.env.PERSONAL_EFFECT_CALLBACK_TOKEN?.trim()) {
+    return process.env.PERSONAL_EFFECT_CALLBACK_TOKEN.trim();
+  }
   try {
     const tokensPath = join(homeDir, 'tokens.json');
     if (existsSync(tokensPath)) {
@@ -1244,9 +2418,16 @@ function resolvePersonalCallbackToken(homeDir) {
   return null;
 }
 
-async function reportPersonalDispatchReceipt(callbackMeta, { status, externalResourceId, dispatchReceipt }, signal) {
+async function reportSyncReceipt(
+  callbackMeta,
+  { outcome, externalResourceId, externalUrl, errorMessage },
+  signal,
+) {
   if (!callbackMeta || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') return;
-  const gatewayUrl = (process.env.PERSONAL_EFFECT_CALLBACK_URL || callbackMeta.gatewayUrl || '').replace(/\/+$/, '');
+  const gatewayUrl = (process.env.PERSONAL_EFFECT_CALLBACK_URL || callbackMeta.gatewayUrl || '').replace(
+    /\/+$/,
+    '',
+  );
   const token = resolvePersonalCallbackToken(callbackMeta.homeDir);
   if (!gatewayUrl || !token) return;
   try {
@@ -1254,7 +2435,7 @@ async function reportPersonalDispatchReceipt(callbackMeta, { status, externalRes
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({
-        query: { type: 'PersonalExternalDispatch', where: { id: callbackMeta.dispatchId } },
+        query: { type: 'ExternalSyncRecord', where: { id: callbackMeta.syncRecordId } },
       }),
       signal,
     });
@@ -1266,14 +2447,15 @@ async function reportPersonalDispatchReceipt(callbackMeta, { status, externalRes
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({
-        action: 'RecordPersonalDispatchReceipt',
-        requestId: `peff-rcpt-${callbackMeta.dispatchId}-${row.revision}`,
+        action: 'RecordExternalSyncReceipt',
+        requestId: `peff-rcpt-${callbackMeta.syncRecordId}-${row.revision}`,
         input: compact({
-          dispatch: { type: 'PersonalExternalDispatch', id: callbackMeta.dispatchId },
+          syncRecord: { type: 'ExternalSyncRecord', id: callbackMeta.syncRecordId },
           expectedRevision: row.revision,
-          status,
+          outcome,
           externalResourceId: externalResourceId ? String(externalResourceId).slice(0, 180) : undefined,
-          dispatchReceipt: dispatchReceipt ? String(dispatchReceipt).slice(0, 1800) : undefined,
+          externalUrl: externalUrl ? String(externalUrl).slice(0, 500) : undefined,
+          errorMessage: errorMessage ? String(errorMessage).slice(0, 1800) : undefined,
         }),
       }),
       signal,
@@ -1293,10 +2475,18 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     case 'calendar_create':
     case 'calendar_invite': {
       cliArgs = [
-        'calendar', '+create', '--as', 'user', '--calendar-id', calId,
-        '--summary', String(args.summary ?? ''),
-        '--start', String(args.startAt ?? args.start ?? ''),
-        '--end', String(args.endAt ?? args.end ?? ''),
+        'calendar',
+        '+create',
+        '--as',
+        'user',
+        '--calendar-id',
+        calId,
+        '--summary',
+        String(args.summary ?? ''),
+        '--start',
+        String(args.startAt ?? args.start ?? ''),
+        '--end',
+        String(args.endAt ?? args.end ?? ''),
       ];
       if (args.description) cliArgs.push('--description', String(args.description));
       if (operation === 'calendar_invite' && Array.isArray(args.attendeeIds) && args.attendeeIds.length > 0) {
@@ -1306,25 +2496,50 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       break;
     }
     case 'calendar_update': {
-      cliArgs = ['calendar', '+update', '--as', 'user', '--calendar-id', calId, '--event-id', String(args.eventId ?? '')];
+      cliArgs = [
+        'calendar',
+        '+update',
+        '--as',
+        'user',
+        '--calendar-id',
+        calId,
+        '--event-id',
+        String(args.eventId ?? ''),
+      ];
       if (args.summary) cliArgs.push('--summary', String(args.summary));
-      if (args.startAt && args.endAt) cliArgs.push('--start', String(args.startAt), '--end', String(args.endAt));
+      if (args.startAt && args.endAt) {
+        cliArgs.push('--start', String(args.startAt), '--end', String(args.endAt));
+      }
       if (args.description) cliArgs.push('--description', String(args.description));
       cliArgs.push('--format', 'json');
       break;
     }
     case 'calendar_delete': {
       cliArgs = [
-        'calendar', '+delete', '--as', 'user', '--calendar-id', calId,
-        '--event-id', String(args.eventId ?? ''), '--yes', '--format', 'json',
+        'calendar',
+        '+delete',
+        '--as',
+        'user',
+        '--calendar-id',
+        calId,
+        '--event-id',
+        String(args.eventId ?? ''),
+        '--yes',
+        '--format',
+        'json',
       ];
       break;
     }
     case 'task_create': {
       cliArgs = [
-        'task', '+create', '--as', 'user',
-        '--summary', String(args.summary ?? ''),
-        '--idempotency-key', String(idempotencyKey ?? '').slice(0, 48),
+        'task',
+        '+create',
+        '--as',
+        'user',
+        '--summary',
+        String(args.summary ?? ''),
+        '--idempotency-key',
+        String(idempotencyKey ?? '').slice(0, 48),
       ];
       if (args.description) cliArgs.push('--description', String(args.description));
       if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
@@ -1341,13 +2556,18 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     case 'mail_draft':
     case 'mail_send': {
       cliArgs = [
-        'mail', operation === 'mail_send' ? '+send' : '+draft-create', '--as', 'user',
-        '--subject', String(args.subject ?? ''),
-        '--body', String(args.body ?? ''),
+        'mail',
+        operation === 'mail_send' ? '+send' : '+draft-create',
+        '--as',
+        'user',
+        '--subject',
+        String(args.subject ?? ''),
+        '--body',
+        String(args.body ?? ''),
       ];
-      const toList = Array.isArray(args.to) ? args.to : (args.to ? [args.to] : []);
+      const toList = Array.isArray(args.to) ? args.to : args.to ? [args.to] : [];
       for (const addr of toList) cliArgs.push('--to', String(addr));
-      const ccList = Array.isArray(args.cc) ? args.cc : (args.cc ? [args.cc] : []);
+      const ccList = Array.isArray(args.cc) ? args.cc : args.cc ? [args.cc] : [];
       for (const addr of ccList) cliArgs.push('--cc', String(addr));
       if (operation === 'mail_send') cliArgs.push('--confirm-send');
       cliArgs.push('--format', 'json');
@@ -1386,11 +2606,18 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     }
     case 'drive_share': {
       cliArgs = [
-        'drive', '+member-add', '--as', 'user',
-        '--token', String(args.token ?? ''),
-        '--member-id', String(args.memberId ?? ''),
-        '--perm', String(args.perm ?? 'view'),
-        '--format', 'json',
+        'drive',
+        '+member-add',
+        '--as',
+        'user',
+        '--token',
+        String(args.token ?? ''),
+        '--member-id',
+        String(args.memberId ?? ''),
+        '--perm',
+        String(args.perm ?? 'view'),
+        '--format',
+        'json',
       ];
       break;
     }
@@ -1399,7 +2626,12 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
   }
 
   try {
-    const { stdout } = await execFileAsync('lark-cli', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await execFileAsync('lark-cli', cliArgs, {
+      env,
+      timeout: 40_000,
+      signal,
+      maxBuffer: 8 * 1024 * 1024,
+    });
     const parsed = parseJsonBestEffort(stdout);
     const resourceId =
       parsed?.data?.event?.event_id ??
@@ -1416,25 +2648,34 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       args.taskId ??
       args.token ??
       `p-feishu:${operation}:${String(idempotencyKey ?? '').slice(0, 16)}`;
-    await reportPersonalDispatchReceipt(callback, {
-      status: 'dispatched',
-      externalResourceId: String(resourceId),
-      dispatchReceipt: `Personal Feishu ${operation} succeeded (${String(resourceId)})`,
-    }, signal);
+    await reportSyncReceipt(
+      callback,
+      {
+        outcome: 'dispatched',
+        externalResourceId: String(resourceId),
+        externalUrl: parsed?.data?.url ?? parsed?.data?.document?.url,
+      },
+      signal,
+    );
     return 'completed';
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await reportPersonalDispatchReceipt(callback, {
-      status: 'failed',
-      dispatchReceipt: `Personal Feishu ${operation} failed: ${msg.slice(0, 300)}`,
-    }, signal);
+    await reportSyncReceipt(
+      callback,
+      {
+        outcome: 'failed',
+        errorMessage: `Personal Feishu ${operation} failed: ${msg.slice(0, 300)}`,
+      },
+      signal,
+    );
     throw err;
   }
 }
 
 function buildRawRfc2822Email({ to, cc, subject, body }) {
   const toLine = Array.isArray(to) ? to.join(', ') : String(to ?? '');
-  const ccLine = Array.isArray(cc) && cc.length > 0 ? cc.join(', ') : (typeof cc === 'string' && cc ? cc : '');
+  const ccLine =
+    Array.isArray(cc) && cc.length > 0 ? cc.join(', ') : typeof cc === 'string' && cc ? cc : '';
   const encodedSubj = `=?UTF-8?B?${Buffer.from(String(subject ?? ''), 'utf8').toString('base64')}?=`;
   const headers = [
     `To: ${toLine}`,
@@ -1464,14 +2705,21 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
         start: { dateTime: String(args.startAt ?? args.start ?? ''), timeZone: 'Asia/Shanghai' },
         end: { dateTime: String(args.endAt ?? args.end ?? ''), timeZone: 'Asia/Shanghai' },
         ...(args.location ? { location: String(args.location) } : {}),
-        ...(operation === 'calendar_invite' && Array.isArray(args.attendees) && args.attendees.length > 0
+        ...(operation === 'calendar_invite' &&
+        Array.isArray(args.attendees) &&
+        args.attendees.length > 0
           ? { attendees: args.attendees.map(email => (typeof email === 'string' ? { email } : email)) }
           : {}),
       };
       cliArgs = [
-        bridgePath, 'calendar', 'events', 'insert',
-        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary' }),
-        '--json', JSON.stringify(eventBody),
+        bridgePath,
+        'calendar',
+        'events',
+        'insert',
+        '--params',
+        JSON.stringify({ calendarId: args.calendarId || 'primary' }),
+        '--json',
+        JSON.stringify(eventBody),
       ];
       break;
     }
@@ -1480,37 +2728,68 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
         summary: args.summary,
         description: args.description,
         location: args.location,
-        ...(args.startAt ? { start: { dateTime: String(args.startAt), timeZone: 'Asia/Shanghai' } } : {}),
-        ...(args.endAt ? { end: { dateTime: String(args.endAt), timeZone: 'Asia/Shanghai' } } : {}),
+        ...(args.startAt
+          ? { start: { dateTime: String(args.startAt), timeZone: 'Asia/Shanghai' } }
+          : {}),
+        ...(args.endAt
+          ? { end: { dateTime: String(args.endAt), timeZone: 'Asia/Shanghai' } }
+          : {}),
       });
       cliArgs = [
-        bridgePath, 'calendar', 'events', 'patch',
-        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary', eventId: String(args.eventId ?? '') }),
-        '--json', JSON.stringify(patchBody),
+        bridgePath,
+        'calendar',
+        'events',
+        'patch',
+        '--params',
+        JSON.stringify({
+          calendarId: args.calendarId || 'primary',
+          eventId: String(args.eventId ?? ''),
+        }),
+        '--json',
+        JSON.stringify(patchBody),
       ];
       break;
     }
     case 'calendar_delete':
       cliArgs = [
-        bridgePath, 'calendar', 'events', 'delete',
-        '--params', JSON.stringify({ calendarId: args.calendarId || 'primary', eventId: String(args.eventId ?? '') }),
+        bridgePath,
+        'calendar',
+        'events',
+        'delete',
+        '--params',
+        JSON.stringify({
+          calendarId: args.calendarId || 'primary',
+          eventId: String(args.eventId ?? ''),
+        }),
       ];
       break;
     case 'mail_draft': {
       const raw = buildRawRfc2822Email(args);
       cliArgs = [
-        bridgePath, 'gmail', 'users', 'drafts', 'create',
-        '--params', JSON.stringify({ userId: 'me' }),
-        '--json', JSON.stringify({ message: { raw } }),
+        bridgePath,
+        'gmail',
+        'users',
+        'drafts',
+        'create',
+        '--params',
+        JSON.stringify({ userId: 'me' }),
+        '--json',
+        JSON.stringify({ message: { raw } }),
       ];
       break;
     }
     case 'mail_send': {
       const raw = buildRawRfc2822Email(args);
       cliArgs = [
-        bridgePath, 'gmail', 'users', 'messages', 'send',
-        '--params', JSON.stringify({ userId: 'me' }),
-        '--json', JSON.stringify({ raw }),
+        bridgePath,
+        'gmail',
+        'users',
+        'messages',
+        'send',
+        '--params',
+        JSON.stringify({ userId: 'me' }),
+        '--json',
+        JSON.stringify({ raw }),
       ];
       break;
     }
@@ -1525,9 +2804,14 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
     }
     case 'drive_share':
       cliArgs = [
-        bridgePath, 'drive', 'permissions', 'create',
-        '--params', JSON.stringify({ fileId: String(args.fileId ?? '') }),
-        '--json', JSON.stringify({
+        bridgePath,
+        'drive',
+        'permissions',
+        'create',
+        '--params',
+        JSON.stringify({ fileId: String(args.fileId ?? '') }),
+        '--json',
+        JSON.stringify({
           type: String(args.type ?? 'user'),
           role: String(args.role ?? 'reader'),
           ...(args.emailAddress ? { emailAddress: String(args.emailAddress) } : {}),
@@ -1539,7 +2823,12 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
   }
 
   try {
-    const { stdout } = await execFileAsync('python3', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await execFileAsync('python3', cliArgs, {
+      env,
+      timeout: 40_000,
+      signal,
+      maxBuffer: 8 * 1024 * 1024,
+    });
     const parsed = parseJsonBestEffort(stdout);
     const resourceId =
       parsed?.id ??
@@ -1548,57 +2837,120 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
       args.eventId ??
       args.fileId ??
       `p-gws:${operation}:${String(idempotencyKey ?? '').slice(0, 16)}`;
-    await reportPersonalDispatchReceipt(callback, {
-      status: 'dispatched',
-      externalResourceId: String(resourceId),
-      dispatchReceipt: `Personal GWS ${operation} succeeded (${String(resourceId)})`,
-    }, signal);
+    await reportSyncReceipt(
+      callback,
+      {
+        outcome: 'dispatched',
+        externalResourceId: String(resourceId),
+      },
+      signal,
+    );
     return 'completed';
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await reportPersonalDispatchReceipt(callback, {
-      status: 'failed',
-      dispatchReceipt: `Personal GWS ${operation} failed: ${msg.slice(0, 300)}`,
-    }, signal);
+    await reportSyncReceipt(
+      callback,
+      {
+        outcome: 'failed',
+        errorMessage: `Personal GWS ${operation} failed: ${msg.slice(0, 300)}`,
+      },
+      signal,
+    );
     throw err;
   }
 }
 
 export function register() {
   const evalEntries = [
-    ['UpsertPersonalContact', upsertPersonalContact],
-    ['UpsertPersonalCircle', upsertPersonalCircle],
-    ['LinkPersonalContacts', linkPersonalContacts],
-    ['LinkContactToCircle', linkContactToCircle],
-    ['RecordPersonalSchedule', recordPersonalSchedule],
-    ['LinkScheduleParticipant', linkScheduleParticipant],
-    ['MarkPersonalScheduleSynced', markPersonalScheduleSynced],
-    ['UpdatePersonalScheduleStatus', updatePersonalScheduleStatus],
-    ['CanUpdatePersonalScheduleStatus', canUpdatePersonalScheduleStatus],
-    ['RecordPersonalTask', recordPersonalTask],
-    ['UpdatePersonalTaskStatus', updatePersonalTaskStatus],
-    ['RequestPersonalSelfAction', requestPersonalSelfAction],
-    ['StagePersonalExternalDispatch', stagePersonalExternalDispatch],
-    ['ApprovePersonalExternalDispatch', approvePersonalExternalDispatch],
-    ['CanApprovePersonalExternalDispatch', canApprovePersonalExternalDispatch],
-    ['RejectPersonalExternalDispatch', rejectPersonalExternalDispatch],
-    ['CanRejectPersonalExternalDispatch', canRejectPersonalExternalDispatch],
-    ['ExecuteApprovedPersonalDispatch', executeApprovedPersonalDispatch],
-    ['CanExecuteApprovedPersonalDispatch', canExecuteApprovedPersonalDispatch],
-    ['RecordPersonalDispatchReceipt', recordPersonalDispatchReceipt],
-    ['ListPersonalContacts', listPersonalContacts],
-    ['ListPersonalCircles', listPersonalCircles],
-    ['ListSocialEntities', listSocialEntities],
-    ['ListActiveCommitments', listActiveCommitments],
-    ['GetPersonalContactGraph', getPersonalContactGraph],
-    ['GetScheduleBriefing', getScheduleBriefing],
-    ['ListPersonalSchedules', listPersonalSchedules],
-    ['ListPersonalTasks', listPersonalTasks],
-    ['ListPersonalExternalDispatches', listPersonalExternalDispatches],
-    ['GetPersonalLifeOverview', getPersonalLifeOverview],
+    // DataSource Normalizers
+    ['NormalizeContactIdentitySource', normalizeContactIdentitySource],
+    ['NormalizeInteractionSource', normalizeInteractionSource],
+    ['NormalizeEvidenceSource', normalizeEvidenceSource],
+
+    // Module 1: People & Relationships
+    ['GetPersonContext', getPersonContext],
+    ['ListPeopleAndRelationships', listPeopleAndRelationships],
+    ['ResolvePersonIdentityImpl', resolvePersonIdentityImpl],
+    ['EstablishRelationshipImpl', establishRelationshipImpl],
+    ['StatePreferenceImpl', statePreferenceImpl],
+    ['ProposeInferredPreferenceImpl', proposeInferredPreferenceImpl],
+    ['ReviewCandidatePreferenceImpl', reviewCandidatePreferenceImpl],
+
+    // Module 2: Matters & Decisions
+    ['GetActiveMattersPortfolio', getActiveMattersPortfolio],
+    ['InspectEvidenceImpact', inspectEvidenceImpact],
+    ['UpsertMatterImpl', upsertMatterImpl],
+    ['RecordInteractionImpl', recordInteractionImpl],
+    ['BindInteractionContextImpl', bindInteractionContextImpl],
+    ['RecordDecisionImpl', recordDecisionImpl],
+    ['RetractEvidenceImpl', retractEvidenceImpl],
+
+    // Module 3: Commitments & Activities
+    ['CheckScheduleConflicts', checkScheduleConflicts],
+    ['MatchActiveEventsAndCommitments', matchActiveEventsAndCommitments],
+    ['AnalyzeEventContextAndImpact', analyzeEventContextAndImpact],
+    ['ListOpenCommitmentsLedger', listOpenCommitmentsLedger],
+    ['ListEvents', listEvents],
+    ['ListTasks', listTasks],
+    ['ListExternalSyncRecords', listExternalSyncRecords],
+    ['GetPersonalDailyBriefing', getPersonalDailyBriefing],
+    ['MakeCommitmentImpl', makeCommitmentImpl],
+    ['ActivateCommitmentImpl', activateCommitmentImpl],
+    ['FulfillCommitmentImpl', fulfillCommitmentImpl],
+    ['CancelCommitmentImpl', cancelCommitmentImpl],
+    ['CreateTaskImpl', createTaskImpl],
+    ['StartTaskImpl', startTaskImpl],
+    ['CompleteTaskImpl', completeTaskImpl],
+    ['DropTaskImpl', dropTaskImpl],
+    ['ScheduleEventImpl', scheduleEventImpl],
+    ['ConfirmEventImpl', confirmEventImpl],
+    ['RescheduleEventImpl', rescheduleEventImpl],
+    ['CancelEventImpl', cancelEventImpl],
+    ['CompleteEventImpl', completeEventImpl],
+    ['MarkEventExternalSyncedImpl', markEventExternalSyncedImpl],
+
+    // Supporting Sync & Governance
+    ['RequestSelfSyncImpl', requestSelfSyncImpl],
+    ['StageExternalSyncImpl', stageExternalSyncImpl],
+    ['ApproveExternalSyncImpl', approveExternalSyncImpl],
+    ['RejectExternalSyncImpl', rejectExternalSyncImpl],
+    ['ExecuteApprovedExternalSyncImpl', executeApprovedExternalSyncImpl],
+    ['RecordExternalSyncReceiptImpl', recordExternalSyncReceiptImpl],
+
+    // Hidden Compatibility Bridges
+    ['ListPersonalSchedules', listPersonalSchedulesBridge],
+    ['RecordPersonalScheduleBridgeImpl', recordPersonalScheduleBridgeImpl],
+    ['MarkPersonalScheduleSyncedBridgeImpl', markPersonalScheduleSyncedBridgeImpl],
+    ['UpdatePersonalScheduleStatusBridgeImpl', updatePersonalScheduleStatusBridgeImpl],
+    ['RequestPersonalSelfActionBridgeImpl', requestPersonalSelfActionBridgeImpl],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
+  const makeStreamSourceProjection = objectType => ({
+    async assertCurrent() {},
+    async apply(objects, source, input, result) {
+      const rows = Array.isArray(result?.rows)
+        ? result.rows
+        : Array.isArray(input?.rows)
+          ? input.rows
+          : [];
+      const observedAt = new Date().toISOString();
+      const batch = rows
+        .filter(r => r && typeof r.id === 'string')
+        .map(r => ({ ref: { type: objectType, id: r.id }, properties: r }));
+      if (batch.length > 0) {
+        await objects.ingestBatch(batch, source, observedAt);
+      }
+      const firstRef = batch[0]?.ref ?? { type: objectType, id: `${source}-empty` };
+      return { receipt: firstRef, objects: batch.map(b => b.ref) };
+    },
+  });
+
   return {
+    sources: new Map([
+      ['ContactIdentityStreamSource', makeStreamSourceProjection('ContactIdentity')],
+      ['InteractionStreamSource', makeStreamSourceProjection('Interaction')],
+      ['EvidenceStreamSource', makeStreamSourceProjection('Evidence')],
+    ]),
     effects: new Map([
       ['FeishuConnectorEffect', executeFeishuConnectorEffect],
       ['GwsConnectorEffect', executeGwsConnectorEffect],

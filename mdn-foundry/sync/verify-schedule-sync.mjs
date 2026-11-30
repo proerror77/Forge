@@ -681,8 +681,8 @@ try {
   assert.equal(calAfterDry.createCalls.length, 0, 'dry-run 不得写入飞书日历');
   const schedAfterDry = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   assert.equal(schedAfterDry.data.items.length, 0, 'dry-run 不得写入 MDNCompany ScheduleEvent');
-  const pSchedAfterDry = await personalApiCall('/ontology/query', { query: { type: 'PersonalScheduleEvent' } });
-  assert.equal(pSchedAfterDry.data.items.length, 0, 'dry-run 不得写入 PersonalLife PersonalScheduleEvent');
+  const pSchedAfterDry = await personalApiCall('/ontology/query', { query: { type: 'Event' } });
+  assert.equal(pSchedAfterDry.data.items.length, 0, 'dry-run 不得写入 PersonalLife Event');
   verifiedCases.push('10.1-dry-run-zero-side-effects');
 
   // =========================================================================
@@ -758,13 +758,13 @@ try {
   assert(!pgJson.includes('[私人]'), '私人前缀严禁出现在 MDNCompany PostgreSQL 中');
 
   const personalListed = await personalApiCall('/ontology/functions', {
-    function: 'ListPersonalSchedules',
+    function: 'ListEvents',
     input: { includeCancelled: true },
   });
   assert.equal(personalListed.status, 200);
   assert.equal(personalListed.data.count, 1, 'PersonalLife 中必须且仅包含 1 条私人行程');
-  assert.equal(personalListed.data.items[0].name, '兰心餐厅晚宴订座');
-  assert.equal(personalListed.data.items[0].status, 'synced');
+  assert.equal(personalListed.data.items[0].title, '兰心餐厅晚宴订座');
+  assert.equal(personalListed.data.items[0].status, 'confirmed');
   assert.equal(personalListed.data.items[0].calendarSyncState, 'synced');
   assert(!JSON.stringify(personalListed.data.items).includes('美设'), '公司行程严禁出现在 PersonalLife PostgreSQL 中');
 
@@ -785,14 +785,17 @@ try {
   assert(rejectPrivate.status >= 400, `MDNCompany 引擎必须拒绝 [私人] 行程入账，实际 ${rejectPrivate.status}`);
 
   const rejectCompanyInPersonal = await personalApiCall('/ontology/actions', {
-    action: 'RecordPersonalSchedule',
+    action: 'ScheduleEvent',
     requestId: 'g10-reject-company-in-personal',
     input: {
       dedupeKey: 'bad-company-1',
-      name: '[公司] 客户商务评审',
+      title: '[公司] 客户商务评审',
       eventKind: 'personal_activity',
-      startAt: '2026-12-04T09:00:00+08:00',
-      endAt: '2026-12-04T10:00:00+08:00',
+      window: {
+        startAt: '2026-12-04T09:00:00+08:00',
+        endAt: '2026-12-04T10:00:00+08:00',
+        timezone: 'Asia/Shanghai',
+      },
       sourceChannel: 'wechat',
     },
   });
@@ -1021,7 +1024,7 @@ try {
   );
 
   const personalAfterMut = await personalApiCall('/ontology/functions', {
-    function: 'ListPersonalSchedules',
+    function: 'ListEvents',
     input: { includeCancelled: true },
   });
   const cancelledOne = personalAfterMut.data.items.find(e => e.externalCalendarEventId === 'feishu_evt_one174');
