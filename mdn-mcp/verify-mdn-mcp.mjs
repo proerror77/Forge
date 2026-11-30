@@ -10,20 +10,17 @@ const TOKENS_FILE = resolve(process.env.MDN_MCP_TOKENS_FILE ?? join(homedir(), '
 
 function rawHttp({ path, method = 'GET', headers = {}, body = null }) {
   return new Promise((resolveReq, rejectReq) => {
-    const req = httpRequest(
-      { host: '127.0.0.1', port: PORT, path, method, headers },
-      res => {
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () =>
-          resolveReq({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf8'),
-          }),
-        );
-      },
-    );
+    const req = httpRequest({ host: '127.0.0.1', port: PORT, path, method, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () =>
+        resolveReq({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }),
+      );
+    });
     req.on('error', rejectReq);
     if (body) req.write(body);
     req.end();
@@ -57,39 +54,46 @@ async function main() {
   const tokensDoc = JSON.parse(readFileSync(TOKENS_FILE, 'utf8'));
   const hermesToken = tokensDoc.tokens?.hermes?.token;
   const codexToken = tokensDoc.tokens?.codex?.token;
-  assert.ok(hermesToken && codexToken, 'Expected hermes and codex tokens in ~/.mdn-mcp/tokens.json');
+  assert.ok(hermesToken && codexToken, 'Expected hermes and codex tokens');
 
-  // 1. Health check
+  // 1. Health check (OMCP v2.0.0)
   const healthRes = await fetch(`${BASE_URL}/health`);
-  assert.equal(healthRes.status, 200, 'Expected /health 200');
+  assert.equal(healthRes.status, 200);
   const health = await healthRes.json();
   assert.equal(health.ok, true);
+  assert.equal(health.architecture, 'palantir-omcp');
   assert.equal(health.ontologies.company.ok, true);
   assert.equal(health.ontologies.personal.ok, true);
+  assert.ok(health.ontologies.company.releaseId);
+  assert.ok(health.ontologies.personal.releaseId);
 
-  // 2. Security checks: unauth 401, bad token 401, DNS-rebinding Host 403
-  const unauth = await fetch(`${BASE_URL}/mcp`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
-  });
-  assert.equal(unauth.status, 401, 'Unauthenticated /mcp must return 401');
+  // 2. Security guardrails: unauth 401, bad token 401, DNS-rebinding Host 403
+  assert.equal(
+    (
+      await fetch(`${BASE_URL}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (
+      await fetch(`${BASE_URL}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer invalid-token' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      })
+    ).status,
+    401,
+  );
+  assert.equal(
+    (await rawHttp({ path: '/health', method: 'GET', headers: { Host: `evil.example:${PORT}` } })).status,
+    403,
+  );
 
-  const badAuth = await fetch(`${BASE_URL}/mcp`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer wrong-token' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
-  });
-  assert.equal(badAuth.status, 401, 'Invalid token must return 401');
-
-  const evilHost = await rawHttp({
-    path: '/health',
-    method: 'GET',
-    headers: { Host: `evil.example:${PORT}` },
-  });
-  assert.equal(evilHost.status, 403, 'Disallowed Host header must return 403');
-
-  // 3. Handshake & notification check (with both hermes & codex tokens)
+  // 3. Handshake & notification 202 for both Hermes & Codex
   for (const [label, tok] of [
     ['hermes', hermesToken],
     ['codex', codexToken],
@@ -97,119 +101,145 @@ async function main() {
     const init = await rpc(tok, 'initialize', {
       protocolVersion: '2025-03-26',
       capabilities: {},
-      clientInfo: { name: `verify-${label}`, version: '1.0.0' },
+      clientInfo: { name: `verify-${label}`, version: '2.0.0' },
     });
     assert.equal(init.serverInfo.name, 'mdn');
-    assert.equal(init.protocolVersion, '2025-03-26');
-
+    assert.equal(init.serverInfo.version, '2.0.0');
     const notif = await fetch(`${BASE_URL}/mcp`, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${tok}`,
-      },
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` },
       body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
     });
-    assert.equal(notif.status, 202, 'Notification must return 202');
+    assert.equal(notif.status, 202);
   }
 
-  // 4. Tool discovery (27 tools)
+  // 4. Palantir OMCP tool surface verification
   const listed = await rpc(codexToken, 'tools/list', {});
-  assert.equal(listed.tools.length, 27, `Expected 27 tools, got ${listed.tools.length}`);
-  const names = new Set(listed.tools.map(t => t.name));
-  for (const reqTool of [
-    'mdn_list_ontologies',
-    'mdn_list_upstream_tools',
+  const byName = new Map(listed.tools.map(t => [t.name, t]));
+  assert.equal(listed.tools.length, 60, `Expected 60 compiled OMCP tools, got ${listed.tools.length}`);
+
+  // 4a. Negative check: NO generic RPC backdoors, NO arbitrary JS execution, NO PMCP/admin tools
+  for (const forbidden of [
     'mdn_call_upstream_tool',
-    'company_describe_ontology',
+    'mdn_list_upstream_tools',
+    'company_execute_ontology',
+    'company_execute_action',
     'company_apply_action',
-    'personal_describe_ontology',
+    'personal_execute_ontology',
+    'personal_execute_action',
     'personal_apply_action',
+    'ontology_migrate_data',
   ]) {
-    assert.ok(names.has(reqTool), `Missing expected tool ${reqTool}`);
+    assert.equal(byName.has(forbidden), false, `Forbidden non-OMCP tool must NOT be exposed: ${forbidden}`);
   }
 
-  // 5. Ontology discovery + strict namespace isolation
-  const ontList = await rpc(hermesToken, 'tools/call', {
-    name: 'mdn_list_ontologies',
+  // 4b. Positive check: strongly-typed domain schemas compiled directly from ontology.json
+  const schedTool = byName.get('personal_ScheduleEvent');
+  assert.ok(schedTool, 'personal_ScheduleEvent must exist');
+  assert.ok(schedTool.inputSchema.properties.title, 'personal_ScheduleEvent must have top-level title schema');
+  assert.ok(schedTool.inputSchema.properties.window, 'personal_ScheduleEvent must have top-level window schema');
+  assert.ok(schedTool.inputSchema.properties.timeStatus, 'personal_ScheduleEvent must have top-level timeStatus schema');
+  assert.equal(schedTool.annotations?.readOnlyHint, false);
+
+  const oppTool = byName.get('company_AdvanceOpportunityStage');
+  assert.ok(oppTool, 'company_AdvanceOpportunityStage must exist');
+  assert.ok(oppTool.inputSchema.properties.opportunity, 'company_AdvanceOpportunityStage must have opportunity param');
+  assert.ok(oppTool.inputSchema.properties.stage, 'company_AdvanceOpportunityStage must have stage param');
+
+  const persQuerySchema = byName.get('personal_query_objects');
+  assert.ok(persQuerySchema.inputSchema.properties.objectType.enum.includes('Matter'));
+  assert.equal(
+    persQuerySchema.inputSchema.properties.objectType.enum.includes('ExternalSyncRecord'),
+    false,
+    'Hidden ExternalSyncRecord must NOT be in personal_query_objects enum',
+  );
+
+  // 5. Runtime App-Scope enforcement (fail-closed on hidden/unscoped object types & unexposed tools)
+  const hiddenAttempt = await rpc(hermesToken, 'tools/call', {
+    name: 'personal_query_objects',
+    arguments: { objectType: 'ExternalSyncRecord', limit: 1 },
+  });
+  assert.equal(hiddenAttempt.isError, true, 'Querying hidden ExternalSyncRecord must fail closed');
+
+  const unscopedAttempt = await rpc(codexToken, 'tools/call', {
+    name: 'company_query_objects',
+    arguments: { objectType: 'CommitmentStateLog', limit: 1 },
+  });
+  assert.equal(unscopedAttempt.isError, true, 'Querying unscoped CommitmentStateLog must fail closed');
+
+  const unexposedTool = await rpc(codexToken, 'tools/call', {
+    name: 'ontology_migrate_data',
     arguments: {},
   });
-  assert.equal(ontList.isError, undefined);
-  assert.ok(extractText(ontList).includes('MDNCompany'));
-  assert.ok(extractText(ontList).includes('PersonalLife'));
+  assert.equal(unexposedTool.isError, true, 'Unexposed admin tool must fail closed');
 
-  const compDesc = await rpc(codexToken, 'tools/call', {
-    name: 'company_describe_ontology',
-    arguments: {},
+  // 6. Live OMCP execution checks (read-only) across BOTH ontologies
+  const overview = await rpc(hermesToken, 'tools/call', {
+    name: 'mdn_ontology_overview',
+    arguments: { ontology: 'all', includePropertyDetails: true },
   });
-  const compText = extractText(compDesc);
-  assert.ok(compText.includes('MDNCompany'), 'company_describe_ontology must describe MDNCompany');
-  assert.ok(compText.includes('Opportunity'), 'MDNCompany must contain Opportunity');
-  assert.ok(!compText.includes('ContactIdentity'), 'MDNCompany must not leak PersonalLife ContactIdentity');
+  assert.notEqual(overview.isError, true);
+  const ovText = extractText(overview);
+  assert.ok(ovText.includes('MDNCompany') && ovText.includes('PersonalLife'));
 
-  const persDesc = await rpc(hermesToken, 'tools/call', {
-    name: 'personal_describe_ontology',
-    arguments: {},
-  });
-  const persText = extractText(persDesc);
-  assert.ok(persText.includes('PersonalLife'), 'personal_describe_ontology must describe PersonalLife');
-  assert.ok(persText.includes('ContactIdentity'), 'PersonalLife must contain ContactIdentity');
-  assert.ok(!persText.includes('CommercialMilestone'), 'PersonalLife must not leak MDNCompany CommercialMilestone');
-
-  // 6. Operator-level live read checks on BOTH ontologies (zero writes)
   const compExec = await rpc(codexToken, 'tools/call', {
-    name: 'company_evaluate_ontology',
-    arguments: { function: 'GetExecutiveOverviewIncludingRestricted', input: {} },
+    name: 'company_GetExecutiveOverviewIncludingRestricted',
+    arguments: {},
   });
-  assert.notEqual(compExec.isError, true, `Operator company function failed: ${extractText(compExec).slice(0, 200)}`);
+  assert.notEqual(compExec.isError, true, `company_GetExecutiveOverviewIncludingRestricted failed: ${extractText(compExec).slice(0, 200)}`);
 
-  const persPortfolio = await rpc(hermesToken, 'tools/call', {
-    name: 'personal_evaluate_ontology',
-    arguments: { function: 'GetActiveMattersPortfolio', input: {} },
+  const persBrief = await rpc(hermesToken, 'tools/call', {
+    name: 'personal_GetPersonalDailyBriefing',
+    arguments: {},
   });
-  assert.notEqual(persPortfolio.isError, true, `Operator personal function failed: ${extractText(persPortfolio).slice(0, 200)}`);
-  assert.ok(health.ontologies.company.releaseId, 'Expected non-null company releaseId');
-  assert.ok(health.ontologies.personal.releaseId, 'Expected non-null personal releaseId');
+  assert.notEqual(persBrief.isError, true, `personal_GetPersonalDailyBriefing failed: ${extractText(persBrief).slice(0, 200)}`);
 
-  // 7. Full 176-tool escape hatch verification on BOTH ontologies
-  for (const ontKey of ['company', 'personal']) {
-    const upList = await rpc(codexToken, 'tools/call', {
-      name: 'mdn_list_upstream_tools',
-      arguments: { ontology: ontKey, filter: 'action_log' },
-    });
-    const upParsed = JSON.parse(extractText(upList));
-    assert.ok(upParsed.totalUpstreamTools >= 170, `${ontKey} should expose >=170 upstream tools`);
-    assert.ok(
-      upParsed.tools.some(t => t.name === 'ontology_list_action_log'),
-      `${ontKey} should include ontology_list_action_log`,
-    );
+  const persPortfolio = await rpc(codexToken, 'tools/call', {
+    name: 'personal_GetActiveMattersPortfolio',
+    arguments: {},
+  });
+  assert.notEqual(persPortfolio.isError, true);
 
-    const logCall = await rpc(hermesToken, 'tools/call', {
-      name: 'mdn_call_upstream_tool',
-      arguments: {
-        ontology: ontKey,
-        tool: 'ontology_list_action_log',
-        arguments: { limit: 1 },
-      },
+  const compObjs = await rpc(codexToken, 'tools/call', {
+    name: 'company_query_objects',
+    arguments: { objectType: 'Project', limit: 2 },
+  });
+  assert.notEqual(compObjs.isError, true, `company_query_objects failed: ${extractText(compObjs).slice(0, 200)}`);
+
+  const persObjs = await rpc(hermesToken, 'tools/call', {
+    name: 'personal_query_objects',
+    arguments: { objectType: 'Matter', limit: 2 },
+  });
+  assert.notEqual(persObjs.isError, true, `personal_query_objects failed: ${extractText(persObjs).slice(0, 200)}`);
+
+  // Test personal_get_object + followLinks on a real Matter ID
+  const persParsed = JSON.parse(extractText(persObjs));
+  const firstMatterId = persParsed?.items?.[0]?.id ?? persParsed?.objects?.[0]?.id;
+  if (firstMatterId) {
+    const got = await rpc(hermesToken, 'tools/call', {
+      name: 'personal_get_object',
+      arguments: { objectType: 'Matter', id: firstMatterId, followLinks: ['MatterHasTask'] },
     });
-    assert.notEqual(logCall.isError, true, `${ontKey} ontology_list_action_log failed`);
+    assert.notEqual(got.isError, true, `personal_get_object failed: ${extractText(got).slice(0, 200)}`);
   }
 
   console.log(
     JSON.stringify(
       {
         ok: true,
-        checks: [
-          'health_200_both_upstreams',
-          'security_unauth_401_bad_token_401_host_403',
-          'mcp_initialize_and_notification_202_hermes_and_codex',
-          'tools_list_27_namespaced_tools',
-          'isolation_MDNCompany_vs_PersonalLife',
-          'operator_live_function_MDNCompany_GetExecutiveOverviewIncludingRestricted',
-          'operator_live_function_PersonalLife_GetActiveMattersPortfolio',
-          'escape_hatch_176_tools_and_action_log_both_ontologies',
-        ],
+        architecture: 'palantir-omcp',
         toolCount: listed.tools.length,
+        checks: [
+          'health_200_omcp_v2_both_upstreams',
+          'security_unauth_401_bad_token_401_host_403',
+          'handshake_and_202_notifications_hermes_and_codex',
+          'exact_60_compiled_domain_typed_tools',
+          'negative_no_execute_ontology_no_176_backdoor_no_generic_rpc',
+          'negative_hidden_ExternalSyncRecord_and_unscoped_ObjectTypes_rejected',
+          'positive_compiled_schemas_personal_ScheduleEvent_and_company_AdvanceOpportunityStage',
+          'live_typed_queries_GetExecutiveOverviewIncludingRestricted_GetPersonalDailyBriefing_GetActiveMattersPortfolio',
+          'live_scoped_object_readers_company_and_personal_with_followLinks',
+        ],
         companyRelease: health.ontologies.company.releaseId,
         personalRelease: health.ontologies.personal.releaseId,
       },

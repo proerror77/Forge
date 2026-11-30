@@ -61,11 +61,16 @@ async function main() {
   ensureDir(LOGS_DIR, 0o700);
   ensureDir(CLIENTS_DIR, 0o700);
 
-  // Copy self-contained gateway runtime (zero worktree dependency)
+  // Copy self-contained gateway runtime & OMCP App Scope manifest (zero worktree dependency)
   const srcGateway = join(__dirname, 'gateway.mjs');
   const dstGateway = join(RUNTIME_DIR, 'gateway.mjs');
   copyFileSync(srcGateway, dstGateway);
   chmodSync(dstGateway, 0o600);
+
+  const srcScopes = join(__dirname, 'app-scopes.json');
+  const dstScopes = join(RUNTIME_DIR, 'app-scopes.json');
+  copyFileSync(srcScopes, dstScopes);
+  chmodSync(dstScopes, 0o600);
 
   // Idempotent token provisioning (preserve existing tokens across upgrades)
   const existing = existsSync(TOKENS_FILE)
