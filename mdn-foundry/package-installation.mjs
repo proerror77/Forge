@@ -6,6 +6,7 @@ import {
   commercialMilestoneMachinery,
   commitmentMachinery,
   communicationIntakeMachinery,
+  communicationIntakeMergeAction,
   decisionMachinery,
   ontology,
   opportunityMachinery,
@@ -33,7 +34,11 @@ const definition = structuredClone(ontology);
 // Attach Foundry v0.10.0 native Scenario & HITL Scenario Review + Merge contract
 definition.interfaceTypes.push(structuredClone(scenarioInterface));
 definition.objectTypes.push(structuredClone(scenarioObjectType));
-definition.actionTypes.push(...structuredClone(scenarioReviewDefinitions), structuredClone(scenarioMergeAction));
+definition.actionTypes.push(
+  ...structuredClone(scenarioReviewDefinitions),
+  structuredClone(scenarioMergeAction),
+  structuredClone(communicationIntakeMergeAction),
+);
 
 // Attach all 5 Machinery ProcessLogs & state machines
 addProcessLogs(definition, [

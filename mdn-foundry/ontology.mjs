@@ -92,6 +92,13 @@ const commRelationshipClass = choices(
   'unknown',
 );
 const commClassifierMode = choices('deterministic_rule', 'override_rule', 'jev_structured', 'manual');
+const aipConsultationStatus = choices('pending', 'proposed', 'approved', 'dismissed');
+const aipRecommendedDisposition = choices(
+  'archive_noise',
+  'submit_sales_signal',
+  'keep_decision_pending',
+  'escalate_delivery_issue',
+);
 
 const record = (properties, optional = []) => ({
   type: 'object',
@@ -800,6 +807,18 @@ const objects = [
     targetOpportunityRevision: prop('匹配时的目标商机修订号', revision, false, { renderHints: { group: 'provenance' } }),
     triageReason: prop('采集侧分类依据说明', text, false, { renderHints: { group: 'intake' } }),
     triageOutcome: prop('本体分诊结果摘要', text, false, { renderHints: { prominent: true, group: 'intake' } }),
+    aipConsultationStatus: prop('AIP 认知会诊状态', aipConsultationStatus, false, statusMeta('aip', true)),
+    aipRecommendedDisposition: prop('AIP 会诊建议处置方向', aipRecommendedDisposition, false, statusMeta('aip', true)),
+    aipConsultationSummary: prop('AIP 会诊结论与依据（已脱敏）', longText, false, { renderHints: { prominent: true, group: 'aip' } }),
+    aipConfidence: prop('AIP 会诊置信度（0-100）', percentage, false, {
+      typeClasses: [
+        { kind: 'hubble', name: 'percentage' },
+        { kind: 'metric', name: 'confidence' },
+      ],
+      format: { kind: 'number', locale: 'zh-CN', minimumFractionDigits: 0, maximumFractionDigits: 1 },
+      renderHints: { prominent: false, unit: '%', group: 'aip' },
+    }),
+    aipModel: prop('执行 AIP 会诊的模型标识', text, false, { renderHints: { group: 'aip' } }),
     ...provenanceProperties,
   }, {
     ProvenanceTracked: provenanceInterfaceMapping(),
@@ -1286,6 +1305,17 @@ const operations = [
   ['TriageCommunicationIntake', '按本体确定性规则自动分诊已摄入的沟通线索单（归档噪音 / 派发商务信号 / 升级待决事项）', {
     intake: ref('CommunicationIntake'),
   }, [], { intake: 'CommunicationIntake' }],
+  ['ProposeCommunicationIntakeConsultation', '在隔离 Scenario 中暂存沟通线索 AIP 认知会诊提案（写入会诊建议、可选匹配组织/商机及待核准商务信号，须经确定性校验与独立审阅人批准后合入实盘）', {
+    intake: ref('CommunicationIntake'),
+    recommendedDisposition: aipRecommendedDisposition,
+    consultationSummary: longText,
+    aipConfidence: percentage,
+    matchedOrganization: ref('Organization'),
+    matchedOpportunity: ref('Opportunity'),
+    proposedNextAction: text,
+  }, ['matchedOrganization', 'matchedOpportunity', 'proposedNextAction'], {
+    intake: 'CommunicationIntake',
+  }],
 
   ['RecordEvidence', '独立登记可追溯证据（如 CRM 接触活动、发件记录、POC 学习或交接演练）并关联组织/商机', {
     id: key, name: text, kind: evidenceKind, sourceRef: text, sourceVersion: text, occurredAt: timestamp,
@@ -1676,6 +1706,11 @@ const communicationIntakeItem = record({
   proposedNextAction: nullableText,
   triageReason: nullableText,
   triageOutcome: nullableText,
+  aipConsultationStatus: nullableText,
+  aipRecommendedDisposition: nullableText,
+  aipConsultationSummary: nullableText,
+  aipConfidence: nullableNumber,
+  aipModel: nullableText,
   matchedOrganizationId: nullableText,
   matchedOrganizationRef: nullableRef('Organization'),
   matchedOrganizationName: nullableText,
@@ -1695,6 +1730,51 @@ const pendingCommunicationIntakesResult = record({
   decisionEscalatedCount: { type: 'integer', minimum: 0 },
   archivedNoiseCount: { type: 'integer', minimum: 0 },
   items: { type: 'array', items: communicationIntakeItem },
+});
+
+const aipOrgContextItem = record({
+  id,
+  ref: ref('Organization'),
+  name: text,
+  orgRole: orgRole,
+  customerStatus: nullableText,
+  aliases: { type: 'array', items: text },
+});
+const aipOppContextItem = record({
+  id,
+  ref: ref('Opportunity'),
+  name: text,
+  stage: opportunityStage,
+  organizationId: nullableText,
+  organizationName: nullableText,
+  nextAction: nullableText,
+});
+const communicationIntakeContextResult = record({
+  intake: communicationIntakeItem,
+  escalatedDecision: {
+    anyOf: [
+      record({
+        id,
+        ref: ref('Decision'),
+        name: text,
+        status: decisionStatus,
+        question: text,
+        optionsSummary: nullableText,
+      }),
+      { type: 'null' },
+    ],
+  },
+  organizations: { type: 'array', items: aipOrgContextItem },
+  activeOpportunities: { type: 'array', items: aipOppContextItem },
+});
+const consultationValidationResult = record({
+  valid: bool,
+  reason: nullableText,
+  intakeId: id,
+  recommendedDisposition: nullableText,
+  aipConfidence: nullableNumber,
+  hasMatchedOrganization: bool,
+  hasEmittedEvidence: bool,
 });
 
 const readQueries = [
@@ -1753,6 +1833,20 @@ const readQueries = [
     description: '按分诊状态与渠道批量查询跨渠道沟通线索摄入单及关联组织/商机/派生证据/升级待决事项',
     parameters: record({ triageState: commTriageState, channel: commChannel }, ['triageState', 'channel']),
     returns: pendingCommunicationIntakesResult,
+    edits: false,
+  },
+  {
+    apiName: 'GetCommunicationIntakeContext',
+    description: '读取单条沟通线索摄入单及其关联组织/商机/待决事项，以及当前活跃 CRM 组织与商机精简上下文（专供 AIP 认知会诊只读查询）',
+    parameters: record({ intake: ref('CommunicationIntake') }),
+    returns: communicationIntakeContextResult,
+    edits: false,
+  },
+  {
+    apiName: 'ValidateCommunicationIntakeConsultation',
+    description: '对 Scenario 中暂存的沟通线索 AIP 会诊提案执行确定性业务与脱敏硬校验（作为 Cognitive Workflow validation 门禁）',
+    parameters: record({ intake: ref('CommunicationIntake') }),
+    returns: consultationValidationResult,
     edits: false,
   },
 ];
@@ -2029,6 +2123,7 @@ const OPERATOR_EXCLUSIVE_ACTIONS = new Set([
   'MarkProjectSummaryStale',
   'RevokeProjectSummary',
   'TriageCommunicationIntake',
+  'ProposeCommunicationIntakeConsultation',
 ]);
 
 function classifyAction(apiName) {
@@ -2091,6 +2186,40 @@ export const scenarioMergeAction = {
     expectedRevision: { parameter: 'expectedRevision' },
     objectTypes: businessObjectTypeNames,
     linkTypes: businessLinkTypeNames,
+  }],
+  result: { type: 'OntologyScenario', id: { parameter: 'scenarioId' } },
+};
+
+export const communicationIntakeMergeAction = {
+  apiName: 'MergeCommunicationIntakeConsultation',
+  description: '将经独立审阅人批准的沟通线索 AIP 会诊 Scenario 提案原子合并至 MDNCompany 实时账本',
+  typeClasses: [
+    { kind: 'domain', name: 'commercial' },
+    { kind: 'action-kind', name: 'scenario-merge' },
+    { kind: 'governance', name: 'hitl-gated' },
+    { kind: 'governance', name: 'operator-exclusive' },
+  ],
+  renderHints: { prominent: true, category: 'commercial', confirmRequired: true },
+  parameters: record({
+    intake: ref('CommunicationIntake'),
+    scenarioId: { type: 'string', format: 'uuid' },
+    revision,
+  }),
+  objectParameters: { intake: 'CommunicationIntake' },
+  submissionCriteria: [],
+  rules: [{
+    op: 'applyScenario',
+    scenario: { parameter: 'scenarioId' },
+    expectedRevision: { parameter: 'revision' },
+    objectTypes: ['CommunicationIntake', 'Evidence', 'Decision', 'Organization', 'Opportunity'],
+    linkTypes: [
+      'CommunicationIntakeOrganization',
+      'CommunicationIntakeOpportunity',
+      'CommunicationIntakeEvidence',
+      'EvidenceOrganization',
+      'EvidenceOpportunity',
+      'EvidenceSalesOwner',
+    ],
   }],
   result: { type: 'OntologyScenario', id: { parameter: 'scenarioId' } },
 };

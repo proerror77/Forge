@@ -1042,6 +1042,31 @@ async function main() {
   const ownerIsolationEnabled =
     existingEnv.EIGOS_OWNER_ISOLATION === 'true' || process.env.EIGOS_OWNER_ISOLATION === 'true';
 
+  const aipProvider = (existingEnv.MDN_AIP_PROVIDER || process.env.MDN_AIP_PROVIDER || 'deepseek').trim() || 'deepseek';
+  const aipModel =
+    (existingEnv.MDN_AIP_MODEL || process.env.MDN_AIP_MODEL || 'deepseek-flash').trim() || 'deepseek-flash';
+  const aipBaseUrl = (
+    existingEnv.MDN_AIP_BASE_URL ||
+    process.env.MDN_AIP_BASE_URL ||
+    'https://api.deepseek.com/v1'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  let aipApiKey = (
+    existingEnv.MDN_AIP_API_KEY ||
+    existingEnv.DEEPSEEK_API_KEY ||
+    process.env.MDN_AIP_API_KEY ||
+    process.env.DEEPSEEK_API_KEY ||
+    ''
+  ).trim();
+  if (!aipApiKey && !opts.skipLaunchd) {
+    const hermesEnvPath = join(homedir(), '.hermes', '.env');
+    if (existsSync(hermesEnvPath)) {
+      const hermesVars = parseEnvFile(readFileSync(hermesEnvPath, 'utf8'));
+      aipApiKey = (hermesVars.DEEPSEEK_API_KEY || '').trim();
+    }
+  }
+
   const existingTokensDoc = existsSync(tokensFile)
     ? JSON.parse(readFileSync(tokensFile, 'utf8'))
     : { tokens: {} };
@@ -1165,6 +1190,10 @@ async function main() {
     `EIGOS_AUTH_MODE=${authMode}`,
     `EIGOS_DEV_TOKEN=${tokens.operator.token}`,
     `MDN_CRM_SYNC_TOKEN=${tokens['crm-sync'].token}`,
+    `MDN_AIP_PROVIDER=${aipProvider}`,
+    `MDN_AIP_MODEL=${aipModel}`,
+    `MDN_AIP_BASE_URL=${aipBaseUrl}`,
+    ...(aipApiKey ? [`MDN_AIP_API_KEY=${aipApiKey}`] : []),
     '',
   ].join('\n');
   assertNoTempWorktreeRef('~/.mdn-company/env', envContent);
@@ -1267,6 +1296,7 @@ async function main() {
     { installOwnerIsolation },
     { Access, businessGrants, resource, setGrants },
     { setConflictPolicy },
+    { setModelClearance },
     pgModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
@@ -1274,6 +1304,7 @@ async function main() {
     fromEngine('packages/runtime/owner-isolation.js'),
     fromEngine('packages/runtime/access.js'),
     fromEngine('packages/runtime/edit-history.js'),
+    fromEngine('packages/runtime/model-egress.js'),
     importEngineDep('pg'),
   ]);
   const pg = pgModule.default;
@@ -1374,6 +1405,15 @@ async function main() {
         { subject: reviewerOwner, groups: [...ALL_SECURITY_GROUPS] },
       ],
     });
+
+    // Provision native Foundry v0.10.0 ModelEgress clearance for the configured AIP provider/model (INTERNAL only)
+    await setModelClearance(db, {
+      owner: companyOwner,
+      provider: aipProvider,
+      model: aipModel,
+      clearance: { sensitivity: 'INTERNAL', compartments: [] },
+      active: true,
+    });
   } finally {
     await db.close();
   }
@@ -1472,6 +1512,13 @@ async function main() {
       datasourceIngestGrants: ['CrmOrganizationSource', 'CrmPersonSource'],
       reviewerOwner,
       profilesProvisioned: Object.keys(tokens),
+    },
+    aip: {
+      provider: aipProvider,
+      model: aipModel,
+      baseUrl: aipBaseUrl,
+      apiKeyConfigured: Boolean(aipApiKey),
+      modelClearanceSensitivity: 'INTERNAL',
     },
     postgres: {
       container: pgContainer,

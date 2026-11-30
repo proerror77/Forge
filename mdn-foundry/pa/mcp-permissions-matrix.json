@@ -5,7 +5,7 @@
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "9d886b067ca30f934f54b2231af42025f233aa9d0c7ca13ff1bf114130b9c930",
+    "definitionDigest": "a21d07aa7a340bb12aedba49611abd1fda54c24fefb8d5d31850fd00f4ffd316",
     "foundryEngineVersion": "0.10.0",
     "foundrySourceCommit": "0e6aca9"
   },
@@ -1188,6 +1188,7 @@
           "ListPendingAcceptances",
           "ListOwnedProductsAndAssets",
           "ListPendingCommunicationIntakes",
+          "GetCommunicationIntakeContext",
           "GetExecutiveOverview",
           "GetExecutiveOverviewIncludingRestricted"
         ]
@@ -1203,6 +1204,8 @@
         "RecordCommercialMilestone",
         "AdvanceCommercialMilestone",
         "MergeScenarioProposal",
+        "MergeCommunicationIntakeConsultation",
+        "ProposeCommunicationIntakeConsultation",
         "SubmitScenarioReview",
         "SubmitScenarioReviewForMerge"
       ],

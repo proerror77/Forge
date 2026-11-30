@@ -39,6 +39,10 @@ export const CAPABILITY_RESOURCE_IDS = Object.freeze({
       name: 'TriageCommunicationIntakeWorkflow',
       targetType: 'CommunicationIntake',
     },
+    aipCommunicationIntakeConsultation: {
+      name: 'AipCommunicationIntakeConsultationWorkflow',
+      targetType: 'CommunicationIntake',
+    },
   }),
   rules: Object.freeze({
     commitmentNeedsChangesTriage: 'CommitmentNeedsChangesTriageRule',
@@ -47,6 +51,7 @@ export const CAPABILITY_RESOURCE_IDS = Object.freeze({
     highValueProposalOpportunity: 'HighValueProposalOpportunityRule',
     pendingCommunicationIntakeTriage: 'PendingCommunicationIntakeTriageRule',
     communicationIntakeEscalatedNotification: 'CommunicationIntakeEscalatedNotificationRule',
+    escalatedCommunicationIntakeAip: 'EscalatedCommunicationIntakeAipRule',
   }),
 });
 
@@ -194,10 +199,52 @@ const commIntakeEscalatedNotificationRule = {
   },
 };
 
-function buildWorkflowSpecs() {
+const aipCommunicationIntakeConsultationWorkflow = reviewer => ({
+  name: CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.name,
+  targetType: CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.targetType,
+  description:
+    '对经确定性初筛升级为 decision_escalated 的跨渠道沟通线索单自动唤起受控 AIP 认知会诊（DeepSeek 4.1 Flash），在隔离 Scenario 中结合企业 CRM 与商机图谱起草处置提案，经确定性校验后提交独立审阅人把关合入。',
+  steps: [],
+  proposal: {
+    name: 'AipCommunicationIntakeConsultation',
+    mergeAction: 'MergeCommunicationIntakeConsultation',
+    mergeObjectParameter: 'intake',
+    goal: '请先调用 GetCommunicationIntakeContext 读取该 CommunicationIntake 与当前企业 CRM 客户组织/活跃商机上下文，完成审慎的商业/噪音/交付会诊判断，调用 ProposeCommunicationIntakeConsultation 在 Scenario 中暂存中文会诊提案，最后调用 submit_workflow_proposal 提交独立审阅人把关。',
+    actions: ['ProposeCommunicationIntakeConsultation'],
+    functions: ['GetCommunicationIntakeContext', 'ListActiveOpportunities', 'ListPendingDecisions'],
+    validation: {
+      function: 'ValidateCommunicationIntakeConsultation',
+      objectParameter: 'intake',
+    },
+    reviewers: [reviewer],
+    timeoutSeconds: 86400,
+    maxToolCalls: 12,
+  },
+});
+
+const escalatedCommunicationIntakeAipRule = workflow => ({
+  name: CAPABILITY_RESOURCE_IDS.rules.escalatedCommunicationIntakeAip,
+  enabled: true,
+  workflow,
+  query: {
+    type: 'CommunicationIntake',
+    where: { triageState: 'decision_escalated' },
+    filter: {
+      op: 'not',
+      predicate: {
+        op: 'in',
+        property: 'aipConsultationStatus',
+        values: ['approved', 'dismissed'],
+      },
+    },
+  },
+});
+
+function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
   return [
     salesWorkflow,
     commIntakeTriageWorkflow,
+    aipCommunicationIntakeConsultationWorkflow(reviewer),
     {
       name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
@@ -305,14 +352,19 @@ function buildRuleSpecs(workflowsByName) {
   const blockedTriageWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name);
   const oppPlaybookWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name);
   const commIntakeTriageWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.triageCommunicationIntake.name);
+  const aipConsultationWf = workflowsByName.get(
+    CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.name,
+  );
   assert(blockedTriageWf?.id, '缺少已保存的 BlockedCommitmentTriageWorkflow');
   assert(oppPlaybookWf?.id, '缺少已保存的 OpportunityQualificationPlaybookWorkflow');
   assert(commIntakeTriageWf?.id, '缺少已保存的 TriageCommunicationIntakeWorkflow');
+  assert(aipConsultationWf?.id, '缺少已保存的 AipCommunicationIntakeConsultationWorkflow');
 
   return [
     salesRule(workflowsByName.get(salesWorkflow.name).id),
     commIntakeTriageRule(commIntakeTriageWf.id),
     commIntakeEscalatedNotificationRule,
+    escalatedCommunicationIntakeAipRule(aipConsultationWf.id),
     {
       name: CAPABILITY_RESOURCE_IDS.rules.commitmentNeedsChangesTriage,
       enabled: true,
@@ -872,6 +924,7 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
       name: spec.name,
       description: spec.description,
       steps: spec.steps,
+      ...(spec.proposal ? { proposal: spec.proposal } : {}),
     });
     workflowId = saved.id;
     revision = saved.revision;
@@ -879,7 +932,8 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
   } else {
     const sameDefinition =
       (existing.description ?? '') === spec.description &&
-      stableJson(existing.steps) === stableJson(spec.steps);
+      stableJson(existing.steps) === stableJson(spec.steps) &&
+      stableJson(existing.proposal ?? null) === stableJson(spec.proposal ?? null);
     if (sameDefinition) {
       workflowId = existing.id;
       revision = existing.revision;
@@ -890,6 +944,7 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
         name: spec.name,
         description: spec.description,
         steps: spec.steps,
+        ...(spec.proposal ? { proposal: spec.proposal } : {}),
       });
       workflowId = updated.id;
       revision = updated.revision;
@@ -1234,7 +1289,7 @@ export async function provisionAdvancedCapabilities(options = {}) {
   // 4. Provision & Publish Domain Workflows + Active Automate Monitoring Rules
   // -------------------------------------------------------------------------
   const existingWorkflowsRes = await client.service('workflows', {});
-  const workflowSpecs = buildWorkflowSpecs();
+  const workflowSpecs = buildWorkflowSpecs(reviewer);
   const provisionedWorkflows = [];
   const workflowsByName = new Map();
 
