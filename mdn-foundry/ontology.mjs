@@ -590,6 +590,7 @@ const objects = [
       format: { kind: 'number', locale: 'zh-CN', minimumFractionDigits: 0, maximumFractionDigits: 1 },
       renderHints: { prominent: true, unit: '%', group: 'commercial' },
     }),
+    salesFollowUpOwned: prop('由商务信号自动化维护下一步', bool, false),
     nextAction: prop('下一步动作', text, false, { renderHints: { prominent: true, group: 'execution' } }),
     nextActionDue: prop('下一步目标日期或条件', text, false, { renderHints: { group: 'schedule' } }),
     ...provenanceProperties,

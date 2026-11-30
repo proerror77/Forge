@@ -733,13 +733,14 @@ function applyCrmSalesSignal({ evidence }, context) {
         await createOpportunity(graph, opportunity, {
           id, name: signal.name, stage: 'lead', opportunityType: 'sales',
           sourceSystem: 'crm_sales_signal', sourceId: evidence.id, occurredAt: signal.occurredAt, nextAction: signal.salesFollowUp,
+          salesFollowUpOwned: signal.salesFollowUp ? true : undefined,
         }, { organization: organization.ref, ownerPerson: owner.ref });
         followUpApplied = Boolean(signal.salesFollowUp);
       }
       await link(graph, 'EvidenceOpportunity', evidence, opportunity);
     } else if (signal.salesFollowUp && matched.revision === signal.salesTargetRevision &&
                !OPPORTUNITY_TERMINAL_STAGES.has(matched.properties.stage)) {
-      await graph.edit(matched.ref, matched.revision, withUpdatedAt({ nextAction: signal.salesFollowUp }));
+      await graph.edit(matched.ref, matched.revision, withUpdatedAt({ nextAction: signal.salesFollowUp, salesFollowUpOwned: true }));
       followUpApplied = true;
     }
     await graph.edit(evidence, row.revision, withUpdatedAt({
