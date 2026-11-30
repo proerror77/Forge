@@ -202,11 +202,43 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 
   const deliveries = [];
   for (const item of upcoming) {
+    let enrichedMd = item.line;
+    try {
+      const brief = await personalClient.fn('GetScheduleBriefing', {
+        ...(item.eventId ? { externalCalendarEventId: item.eventId } : {}),
+        titleQuery: item.summary,
+      });
+      if (brief?.found) {
+        const extra = [];
+        const v = brief.schedule?.venue;
+        if (v) {
+          const flags = [v.dogFriendly ? '可带狗' : null, v.smokingAllowed ? '可抽烟' : null].filter(Boolean).join(' / ');
+          const addr = [v.area, v.address].filter(Boolean).join(' · ');
+          if (addr || flags) extra.push(`📍 **场馆属性**：${v.placeName}${addr ? `（${addr}）` : ''}${flags ? `｜${flags}` : ''}`);
+        }
+        if (Array.isArray(brief.participantBriefs) && brief.participantBriefs.length > 0) {
+          extra.push('🤝 **见面小抄（同行人关系与偏好）**');
+          for (const p of brief.participantBriefs.slice(0, 5)) {
+            const roleTag = p.role ? `/${p.role}` : '';
+            const relNote = p.relationHighlights?.[0] ? `｜关系：${p.relationHighlights[0]}` : '';
+            const prefNote = p.preferences || p.lifestyle?.spotPrefs || p.lifestyle?.personalRules;
+            const summaryNote = p.interactionSummary ? `｜近况：${p.interactionSummary.slice(0, 70)}` : '';
+            extra.push(`- **${p.name}**（${p.relationship}${roleTag}）${relNote}${summaryNote}${prefNote ? `\n  · 备忘：${String(prefNote).slice(0, 90)}` : ''}`);
+          }
+        }
+        if (extra.length > 0) {
+          enrichedMd = `${item.line}\n\n${extra.join('\n')}`;
+        }
+      }
+    } catch {
+      // Non-fatal: still deliver core meeting reminder even if briefing lookup fails
+    }
+
     const dk = `mrem-${sha256Hex(`${item.eventId}@${item.startMs}`).slice(0, 16)}`;
     deliveries.push(await dispatchSelfNotification(personalClient, {
       dedupeKey: dk,
       title: `会前提醒：${item.summary}`,
-      markdown: item.line,
+      markdown: enrichedMd,
       dryRun: opts.mode === 'dry-run',
     }));
   }
@@ -387,7 +419,7 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人 CRM、行程与日常巡检（PersonalLife 0.3.0）');
+  md.push('', '### 3. 个人 CRM、行程与日常巡检（PersonalLife 0.4.0）');
   const c = personalOverview.counts ?? {};
   const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
   const activeShows = mediaItems.filter(m => m.activeTracking).length;

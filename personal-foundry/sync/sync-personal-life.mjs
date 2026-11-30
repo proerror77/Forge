@@ -460,31 +460,38 @@ async function collectFeishuCalendarAndTasks(nowDate) {
 // ---------------------------------------------------------------------------
 
 const PERSONAL_CRM_SYSTEM_PROMPT = [
-  '你是 Sonic 的精简个人 CRM 与私人行程本体（PersonalLife 0.3.0）构建引擎。',
+  '你是 Sonic 的个人 CRM 与私人行程本体（PersonalLife 0.4.0）知识图谱构建引擎。',
   '核心职责只有三件事：',
   '1) 维护个人 CRM（人物档案 PersonalContact + 真实微信群/俱乐部圈子 PersonalCircle）',
-  '2) 记住人与人之间、人与圈子之间、人与行程之间的【关系图谱】（PersonalContactConnection / PersonalContactCircle / PersonalScheduleParticipant）',
-  '3) 维护统一私人行程（PersonalScheduleEvent）与真正一次性的个人待办（PersonalTask）',
+  '2) 记住人与人之间、人与圈子之间、人与行程之间的【带属性关系图谱】（PersonalContactConnection / PersonalContactCircle / PersonalScheduleParticipant）',
+  '3) 维护统一私人行程（PersonalScheduleEvent，含结构化 EventVenue 场馆属性）与真正一次性的个人待办（PersonalTask）',
   '',
-  '【建模纪律：严分 Class 与 Attribute】',
-  '- 严禁把公司商务/客户/售前/交付/招聘（见 companyExclusionNames）混入个人本体！',
-  '- 【selfProfile】：Sonic 自己的个人原则/习惯（如饮酒上限）、宠物日常照护规则（如每天喂四种保健品）、常去/偏好场所特征、追剧喜好等，全部归入 selfProfile.preferences 与 selfProfile.tags，绝不拆成碎待办或独立类！',
+  '【建模纪律：严分 Class 与 StructType Attribute】',
+  '- 严禁把公司商务/客户/售前/货代/交付/招聘（见 companyExclusionNames，以及明显因商业项目/货代合作被朋友引荐的商业客户）混入个人本体！朋友引荐客户时，只保留朋友本人，不把商业客户建进个人 CRM！',
+  '- 【selfProfile.lifestyle（LifestyleProfile 结构化属性包）】：把 Sonic 自己的个人规则、宠物日常照护、场所偏好、运动爱好按字段结构化写入：',
+  '  * personalRules：个人底线与习惯（如饮酒上限不超3杯等）',
+  '  * petCare：宠物日常照护规则、保健品、遛狗路线',
+  '  * spotPrefs：偏好的餐厅/露台/酒吧/营地特征（如可带狗、可抽烟露台、泰国菜等）',
+  '  * hobbies：泰拳/MMA、滑雪、露营、潜水等运动爱好',
   '- 【circles】：只抽取真实存在的微信群聊（isGroup=true 且非噪音）或真实实体俱乐部/拳馆/营地社群！绝不把“泰拳搭子”“狗友”“好友引荐”等抽象标签当成 Circle（这些放进联系人的 tags）！',
-  '- 【contacts】：只抽取真实互动过的个人联系人（家人、伴侣、好友、狗友、泰拳/露营/滑雪友、阿姨/维修师傅/教练等服务对接人）。尽量识别其真实称呼或微信备注名，不要抽取无意义的纯表情路人。',
-  '- 【connections（重中之重！）】：务必尽可能从对话和群聊中抽取人与人之间的关系！包括：',
-  '  * Sonic（fromKey="self-sonic"）与核心联系人之间的具体关系背景（如 partner/family/close_friend/hobby_buddy/pet_buddy/coach_student/service_for）',
-  '  * 联系人与联系人之间的关系（如谁引荐了谁 introduced_by、谁和谁是伴侣/家人/好友/同圈拳友/同圈狗友 same_circle）',
-  '  * context 用简洁中文写明怎么认识、一起干什么（≤80字）。',
-  '- 【schedules】：统一收纳所有带具体时间点的私人活动（聚会、赛事、演唱会、约练泰拳/MMA、正骨理疗、露营旅行、师傅上门修地暖、体检）。地点放 location 属性；所有同行人/教练/师傅放 participants 数组（支持多人！）。',
-  '  * 同一个事件若在飞书日历和微信中同时出现（例如 ONE 174 冠军赛），合并成【1条】，若最新对话显示赛事/活动已取消，status 必须为 "cancelled" 并在 notes 注明取消原因！',
-  '- 【tasks】：只抽取真正具备“完成/取消”终点的一次性个人待办（如续办狗证、买狗保险、预约体检、办卡等）。不要把每日习惯（如每天喂保健品）当成 Task；若某待办（如买 ONE 174 门票）对应的行程已取消，则不要再抽取为 open 待办（或关联 scheduleKey 以便关闭）。',
+  '- 【contacts】：只抽取真实互动过的个人联系人（家人、伴侣、好友、狗友、泰拳/露营/滑雪友、阿姨/维修师傅/教练等服务对接人），不要抽取无意义的纯表情路人。若对方有明显偏好/习惯，也可填可选 lifestyle 结构化字段。',
+  '- 【connections（重中之重！）】：务必从对话和群聊中抽取人与人之间的关系（Sonic 与联系人、联系人与联系人之间谁引荐谁/家人/伴侣/同圈拳友/狗友/教练/服务关系），context 写明背景（≤80字）。',
+  '- 【schedules】：统一收纳所有带具体时间点的私人活动（聚会、赛事、演唱会、约练泰拳/MMA、正骨理疗、露营旅行、师傅上门修地暖、体检）。地点同时提供 location 简要文本与结构化 venue（placeName / area / address / dogFriendly / smokingAllowed / venueNotes）；所有同行人/教练/师傅放 participants 数组（支持多人！）。',
+  '  * 同一个事件若在飞书日历和微信中同时出现（例如 ONE 174 冠军赛），合并成【1条】，若最新对话显示已取消，status 必须为 "cancelled"！',
+  '- 【tasks】：只抽取真正具备“完成/取消”终点的一次性个人待办（如续办狗证、买狗保险、预约体检、办卡等）。不要把每日习惯（如每天喂保健品）当成 Task；若关联行程已取消则不要抽取。',
   '- 严禁编造对话中未出现的事实；严禁输出手机号、身份证号、银行卡号或密钥。',
   '',
   '【输出严格 JSON Schema】',
   '{',
   '  "selfProfile": {',
   '    "tags": ["泰拳", "养狗", "露营", "滑雪", "追剧"],',
-  '    "preferences": "汇总 Sonic 的个人习惯、宠物日常照护、场所/饮食偏好等（中文≤500字，无新信息可为null）"',
+  '    "preferences": "汇总摘要（中文≤300字或null）",',
+  '    "lifestyle": {',
+  '      "personalRules": "个人底线与习惯规则或null",',
+  '      "petCare": "宠物照护/保健品/遛狗路线或null",',
+  '      "spotPrefs": "场所与餐饮偏好或null",',
+  '      "hobbies": "运动与兴趣爱好或null"',
+  '    }',
   '  },',
   '  "circles": [{',
   '    "key": "简短英文slug",',
@@ -503,6 +510,7 @@ const PERSONAL_CRM_SYSTEM_PROMPT = [
   '    "wechatHandle": "原私聊名或chatId或null",',
   '    "interactionSummary": "近期互动摘要（中文≤120字）",',
   '    "preferences": "对方偏好/特点/关键备忘或null",',
+  '    "lifestyle": { "personalRules": null, "petCare": null, "spotPrefs": null, "hobbies": null },',
   '    "lastContactedAt": "ISO+08:00或null",',
   '    "circleMemberships": [{ "circleKey": "circle的key", "role": "owner|organizer|coach|member", "note": "可选简短说明或null" }]',
   '  }],',
@@ -518,7 +526,8 @@ const PERSONAL_CRM_SYSTEM_PROMPT = [
   '    "eventKind": "personal_booking|personal_appointment|personal_travel|personal_activity|family_event",',
   '    "startAt": "ISO+08:00",',
   '    "endAt": "ISO+08:00或null",',
-  '    "location": "地点或场馆或null",',
+  '    "location": "地点简要文本或null",',
+  '    "venue": { "placeName": "场馆/地点名", "area": "商圈或区域或null", "address": "详细地址或入口或null", "dogFriendly": false, "smokingAllowed": false, "venueNotes": "可选说明或null" },',
   '    "notes": "备注/预算/取消原因或null",',
   '    "externalCalendarEventId": "若来自飞书日历填原eventId否则null",',
   '    "status": "tentative|confirmed|synced|cancelled",',
@@ -539,29 +548,38 @@ const PERSONAL_CRM_SYSTEM_PROMPT = [
 ].join('\n');
 
 async function extractBatchWithDeepSeek(payload, llmConfig) {
-  const res = await fetch(`${llmConfig.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${llmConfig.apiKey}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: llmConfig.model,
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: PERSONAL_CRM_SYSTEM_PROMPT },
-        { role: 'user', content: JSON.stringify(payload) },
-      ],
-    }),
-    signal: AbortSignal.timeout(90_000),
-  });
-  if (!res.ok) {
-    throw new Error(`DeepSeek HTTP ${res.status}: ${(await res.text()).slice(0, 240)}`);
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const res = await fetch(`${llmConfig.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${llmConfig.apiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: llmConfig.model,
+          temperature: 0.1,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: PERSONAL_CRM_SYSTEM_PROMPT },
+            { role: 'user', content: JSON.stringify(payload) },
+          ],
+        }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (!res.ok) {
+        throw new Error(`DeepSeek HTTP ${res.status}: ${(await res.text()).slice(0, 240)}`);
+      }
+      const data = await res.json();
+      const content = data?.choices?.[0]?.message?.content ?? '{}';
+      return parseJsonBestEffort(content) ?? {};
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 2) throw lastErr;
+    }
   }
-  const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content ?? '{}';
-  return parseJsonBestEffort(content) ?? {};
+  return {};
 }
 
 function canonicalEventFingerprint(name, startAtIso) {
@@ -582,9 +600,57 @@ function isAnonymousEmojiOnlyName(name) {
   return core.length === 0;
 }
 
+function sanitizeLifestyle(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = compact({
+    personalRules: desensitize(raw.personalRules, 1100),
+    petCare: desensitize(raw.petCare, 1100),
+    mediaTaste: desensitize(raw.mediaTaste, 1100),
+    spotPrefs: desensitize(raw.spotPrefs, 1100),
+    hobbies: desensitize(raw.hobbies, 1100),
+  });
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function mergeLifestyleBuffers(target, src) {
+  if (!src) return;
+  for (const field of ['personalRules', 'petCare', 'mediaTaste', 'spotPrefs', 'hobbies']) {
+    const val = src[field];
+    if (!val) continue;
+    if (!target[field]) target[field] = [val];
+    else if (!target[field].includes(val)) target[field].push(val);
+  }
+}
+
+function finalizeLifestyleBuffer(buf) {
+  const out = {};
+  for (const field of ['personalRules', 'petCare', 'mediaTaste', 'spotPrefs', 'hobbies']) {
+    if (buf[field]?.length) {
+      out[field] = buf[field].join('；').slice(0, 1180);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function sanitizeVenue(raw, fallbackLocation) {
+  const r = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const placeName = desensitize(r.placeName || fallbackLocation, 190);
+  if (!placeName) return null;
+  const out = compact({
+    placeName,
+    area: desensitize(r.area, 110),
+    address: desensitize(r.address, 380),
+    venueNotes: desensitize(r.venueNotes, 580),
+  });
+  if (typeof r.dogFriendly === 'boolean') out.dogFriendly = r.dogFriendly;
+  if (typeof r.smokingAllowed === 'boolean') out.smokingAllowed = r.smokingAllowed;
+  return out;
+}
+
 function mergeExtractions(batches) {
   const selfTags = new Set();
   const selfPrefChunks = [];
+  const selfLifestyleBuf = {};
 
   const circles = [];
   const circleKeyMap = new Map(); // raw key / norm name -> canonical circle item
@@ -605,7 +671,7 @@ function mergeExtractions(batches) {
   for (const b of batches) {
     if (!b || typeof b !== 'object') continue;
 
-    // 1. Self profile attributes
+    // 1. Self profile attributes (structured LifestyleProfile + summary)
     if (b.selfProfile && typeof b.selfProfile === 'object') {
       for (const t of Array.isArray(b.selfProfile.tags) ? b.selfProfile.tags : []) {
         const clean = desensitize(t, 40);
@@ -613,6 +679,7 @@ function mergeExtractions(batches) {
       }
       const pref = desensitize(b.selfProfile.preferences, 600);
       if (pref && !selfPrefChunks.includes(pref)) selfPrefChunks.push(pref);
+      mergeLifestyleBuffers(selfLifestyleBuf, sanitizeLifestyle(b.selfProfile.lifestyle));
     }
 
     // 2. Real Circles ONLY (reject abstract tags!)
@@ -666,9 +733,11 @@ function mergeExtractions(batches) {
           wechatHandle: c.wechatHandle ? desensitize(c.wechatHandle, 120) : undefined,
           interactionSummary: desensitize(c.interactionSummary, 600) ?? undefined,
           preferences: desensitize(c.preferences, 400) ?? undefined,
+          lifestyleBuf: {},
           lastContactedAt: normalizeIso(c.lastContactedAt) ?? undefined,
           circleMemberships: [],
         };
+        mergeLifestyleBuffers(canonical.lifestyleBuf, sanitizeLifestyle(c.lifestyle));
         contacts.push(canonical);
         contactKeyMap.set(norm, canonical);
       } else {
@@ -682,6 +751,7 @@ function mergeExtractions(batches) {
         }
         if (!canonical.wechatHandle && c.wechatHandle) canonical.wechatHandle = desensitize(c.wechatHandle, 120);
         if (!canonical.preferences && c.preferences) canonical.preferences = desensitize(c.preferences, 400);
+        mergeLifestyleBuffers(canonical.lifestyleBuf, sanitizeLifestyle(c.lifestyle));
         if (c.lastContactedAt && (!canonical.lastContactedAt || normalizeIso(c.lastContactedAt) > canonical.lastContactedAt)) {
           canonical.lastContactedAt = normalizeIso(c.lastContactedAt);
         }
@@ -744,6 +814,7 @@ function mergeExtractions(batches) {
         ? (circleKeyMap.get(String(sc.circleKey)) ?? circleKeyMap.get(String(sc.circleKey).toLowerCase()))
         : null;
 
+      const resolvedVenue = sanitizeVenue(sc.venue, sc.location);
       let canonical = scheduleByFp.get(fp);
       if (!canonical) {
         canonical = {
@@ -753,7 +824,8 @@ function mergeExtractions(batches) {
           eventKind: VALID_SCHED_KINDS.has(sc.eventKind) ? sc.eventKind : 'personal_activity',
           startAt,
           endAt: normalizeIso(sc.endAt) ?? undefined,
-          location: desensitize(sc.location, 160) ?? undefined,
+          location: desensitize(sc.location || resolvedVenue?.placeName, 160) ?? undefined,
+          venue: resolvedVenue ?? undefined,
           notes: desensitize(sc.notes, 600) ?? undefined,
           externalCalendarEventId: sc.externalCalendarEventId ? String(sc.externalCalendarEventId).slice(0, 180) : undefined,
           status: ['tentative', 'confirmed', 'synced', 'cancelled'].includes(sc.status) ? sc.status : 'confirmed',
@@ -773,7 +845,12 @@ function mergeExtractions(batches) {
         if (!canonical.externalCalendarEventId && sc.externalCalendarEventId) {
           canonical.externalCalendarEventId = String(sc.externalCalendarEventId).slice(0, 180);
         }
-        if (!canonical.location && sc.location) canonical.location = desensitize(sc.location, 160);
+        if (!canonical.location && (sc.location || resolvedVenue?.placeName)) {
+          canonical.location = desensitize(sc.location || resolvedVenue?.placeName, 160);
+        }
+        if (resolvedVenue) {
+          canonical.venue = compact({ ...(canonical.venue ?? {}), ...resolvedVenue });
+        }
         if (!canonical.circleKey && resolvedCircle) canonical.circleKey = resolvedCircle.key;
         for (const rp of resolvedParts) {
           if (!canonical.participants.some(x => x.contactKey === rp.contactKey)) {
@@ -813,17 +890,19 @@ function mergeExtractions(batches) {
     }
   }
 
-  // Finalize Set -> Array on contacts
-  const finalizedContacts = contacts.map(c => ({
+  // Finalize Set -> Array & Struct buffers on contacts
+  const finalizedContacts = contacts.map(({ lifestyleBuf, ...c }) => ({
     ...c,
     tags: [...c.tags].slice(0, 15),
     aliases: [...c.aliases].slice(0, 10),
+    lifestyle: finalizeLifestyleBuffer(lifestyleBuf) ?? undefined,
   }));
 
   return {
     selfProfile: {
       tags: [...selfTags].slice(0, 20),
       preferences: selfPrefChunks.join('；').slice(0, 2000) || null,
+      lifestyle: finalizeLifestyleBuffer(selfLifestyleBuf) ?? {},
     },
     circles,
     contacts: finalizedContacts,
@@ -913,26 +992,33 @@ export async function runPersonalLifeSync(opts) {
     feishuData = fsRes;
   }
 
-  // LLM Extraction in chunks of 10 threads
+  // LLM Extraction in chunks of 6 threads (2x concurrency for faster & timeout-safe extraction)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const batchOutputs = [];
   if (llmConfig.apiKey && (wechatThreads.length > 0 || feishuData.calendarEvents.length > 0 || feishuData.openTasks.length > 0)) {
-    const chunkSize = 10;
+    const chunkSize = 6;
     const threadChunks = [];
     for (let i = 0; i < wechatThreads.length; i += chunkSize) {
       threadChunks.push(wechatThreads.slice(i, i + chunkSize));
     }
     if (threadChunks.length === 0) threadChunks.push([]);
 
-    for (let idx = 0; idx < threadChunks.length; idx += 1) {
-      const batchPayload = {
-        currentTimeBeijing: nowIso,
-        companyExclusionNames: companyExclusion,
-        wechatThreads: threadChunks[idx],
-        ...(idx === 0 ? { feishuCalendarEvents: feishuData.calendarEvents, feishuOpenTasks: feishuData.openTasks } : {}),
-      };
-      const extracted = await extractBatchWithDeepSeek(batchPayload, llmConfig);
-      batchOutputs.push(extracted);
+    const concurrency = 2;
+    for (let i = 0; i < threadChunks.length; i += concurrency) {
+      const slice = threadChunks.slice(i, i + concurrency);
+      const results = await Promise.all(
+        slice.map((threads, offset) => {
+          const idx = i + offset;
+          const batchPayload = {
+            currentTimeBeijing: nowIso,
+            companyExclusionNames: companyExclusion,
+            wechatThreads: threads,
+            ...(idx === 0 ? { feishuCalendarEvents: feishuData.calendarEvents, feishuOpenTasks: feishuData.openTasks } : {}),
+          };
+          return extractBatchWithDeepSeek(batchPayload, llmConfig);
+        }),
+      );
+      batchOutputs.push(...results);
     }
   }
   const graph = mergeExtractions(batchOutputs);
@@ -941,7 +1027,7 @@ export async function runPersonalLifeSync(opts) {
     status: 'ok',
     mode: opts.mode,
     ontology: 'PersonalLife',
-    version: '0.3.0',
+    version: '0.4.0',
     gatewayUrl: opts.personalGatewayUrl,
     collected: {
       wechatThreads: wechatThreads.length,
@@ -1001,8 +1087,12 @@ export async function runPersonalLifeSync(opts) {
     }
   }
 
-  // 4.0 Sonic's Self Profile (isSelf = true) — holds personal preferences, habits, pet care & media tastes as Attributes!
+  // 4.0 Sonic's Self Profile (isSelf = true) — structured LifestyleProfile StructType holds habits, pet care & media taste!
   const selfTagsMerged = [...new Set([...graph.selfProfile.tags, ...(mediaList.length > 0 ? ['追剧'] : [])])].slice(0, 20);
+  const selfLifestyle = compact({
+    ...(graph.selfProfile.lifestyle ?? {}),
+    ...(mediaPrefLine ? { mediaTaste: mediaPrefLine } : {}),
+  });
   const selfPrefsMerged = [graph.selfProfile.preferences, mediaPrefLine].filter(Boolean).join('；').slice(0, 2400);
   const selfRef = await safeApply('selfProfile', 'UpsertPersonalContact', 'self-sonic', {
     dedupeKey: 'self-sonic',
@@ -1011,7 +1101,8 @@ export async function runPersonalLifeSync(opts) {
     relationship: 'self',
     tags: selfTagsMerged,
     preferences: selfPrefsMerged || undefined,
-    notes: '个人 CRM 核心主档案（本人）；宠物日常照护、个人习惯与夸克追剧偏好统一收纳为主体属性',
+    lifestyle: Object.keys(selfLifestyle).length > 0 ? selfLifestyle : undefined,
+    notes: '个人 CRM 核心主档案（本人）；生活习惯、宠物照护、场所与夸克追剧偏好全部结构化收纳于 LifestyleProfile 属性包',
     sourceChannel: 'manual',
   }, contactRefByKey, 'self-sonic');
 
@@ -1048,6 +1139,7 @@ export async function runPersonalLifeSync(opts) {
       wechatHandle: c.wechatHandle,
       interactionSummary: c.interactionSummary,
       preferences: c.preferences,
+      lifestyle: c.lifestyle,
       lastContactedAt: c.lastContactedAt,
       sourceChannel: 'wechat',
       circleMemberships: circleMemberships.length > 0 ? circleMemberships : undefined,
@@ -1118,6 +1210,7 @@ export async function runPersonalLifeSync(opts) {
       startAt: sc.startAt,
       endAt,
       location: sc.location,
+      venue: sc.venue,
       notes: sc.notes,
       sourceChannel: hasCalId ? 'feishu_calendar' : 'wechat',
       status: sc.status,

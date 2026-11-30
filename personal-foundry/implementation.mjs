@@ -79,6 +79,15 @@ function compact(fields) {
   );
 }
 
+function mergeStruct(priorStruct, nextStruct) {
+  if (!nextStruct || typeof nextStruct !== 'object') return undefined;
+  const cleanedNext = compact(nextStruct);
+  if (Object.keys(cleanedNext).length === 0) return undefined;
+  const merged = compact({ ...(priorStruct ?? {}), ...cleanedNext });
+  if (priorStruct && JSON.stringify(priorStruct) === JSON.stringify(merged)) return undefined;
+  return merged;
+}
+
 function withCreateTimestamps(fields) {
   const ts = nowIso();
   return compact({ ...fields, recordedAt: ts, updatedAt: ts });
@@ -209,6 +218,7 @@ function upsertPersonalContact({
   wechatHandle,
   interactionSummary,
   preferences,
+  lifestyle,
   lastContactedAt,
   notes,
   sourceChannel,
@@ -226,6 +236,7 @@ function upsertPersonalContact({
     if (prior) {
       const mergedTags = [...new Set([...(prior.properties.tags ?? []), ...(tags ?? [])])];
       const mergedAliases = [...new Set([...(prior.properties.aliases ?? []), ...(aliases ?? [])])];
+      const mergedLifestyle = mergeStruct(prior.properties.lifestyle, lifestyle);
       const patch = compact({
         name: cleanName !== prior.properties.name ? cleanName : undefined,
         relationship: resolvedRelationship !== prior.properties.relationship ? resolvedRelationship : undefined,
@@ -234,12 +245,14 @@ function upsertPersonalContact({
         wechatHandle: wechatHandle && wechatHandle !== prior.properties.wechatHandle ? wechatHandle : undefined,
         interactionSummary: interactionSummary && interactionSummary !== prior.properties.interactionSummary ? interactionSummary : undefined,
         preferences: preferences && preferences !== prior.properties.preferences ? preferences : undefined,
+        lifestyle: mergedLifestyle,
         lastContactedAt: lastContactedAt && lastContactedAt !== prior.properties.lastContactedAt ? lastContactedAt : undefined,
         notes: notes && notes !== prior.properties.notes ? notes : undefined,
       });
       if (resolvedIsSelf !== Boolean(prior.properties.isSelf)) patch.isSelf = resolvedIsSelf;
       if (Object.keys(patch).length > 0) await graph.edit(target, prior.revision, withUpdatedAt(patch));
     } else {
+      const cleanedLifestyle = lifestyle ? compact(lifestyle) : undefined;
       await graph.create(target, withCreateTimestamps({
         id: contactId,
         name: cleanName,
@@ -250,6 +263,7 @@ function upsertPersonalContact({
         wechatHandle,
         interactionSummary,
         preferences,
+        lifestyle: cleanedLifestyle && Object.keys(cleanedLifestyle).length > 0 ? cleanedLifestyle : undefined,
         lastContactedAt,
         notes,
         sourceChannel,
@@ -361,6 +375,7 @@ function recordPersonalSchedule({
   startAt,
   endAt,
   location,
+  venue,
   notes,
   sourceChannel,
   status,
@@ -377,6 +392,7 @@ function recordPersonalSchedule({
   }
   const eventId = makeId('psched-', dedupeKey);
   const target = ref('PersonalScheduleEvent', eventId);
+  const resolvedLocation = location ?? venue?.placeName;
 
   return context.edit(target, async graph => {
     const [prior] = await graph.queryAll({ type: 'PersonalScheduleEvent', where: { id: eventId } });
@@ -385,7 +401,9 @@ function recordPersonalSchedule({
       if (!PERSONAL_SCHEDULE_TERMINAL_STATUSES.has(prior.properties.status)) {
         if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
         if (endAt && (!prior.properties.endAt || Date.parse(endAt) !== Date.parse(prior.properties.endAt))) patch.endAt = endAt;
-        if (location && location !== prior.properties.location) patch.location = location;
+        if (resolvedLocation && resolvedLocation !== prior.properties.location) patch.location = resolvedLocation;
+        const mergedVenue = mergeStruct(prior.properties.venue, venue);
+        if (mergedVenue) patch.venue = mergedVenue;
         if (notes && notes !== prior.properties.notes) patch.notes = notes;
         if (externalCalendarEventId && !prior.properties.externalCalendarEventId) {
           patch.externalCalendarEventId = externalCalendarEventId;
@@ -396,6 +414,7 @@ function recordPersonalSchedule({
         await graph.edit(target, prior.revision, withUpdatedAt(patch));
       }
     } else {
+      const cleanedVenue = venue ? compact(venue) : undefined;
       await graph.create(target, withCreateTimestamps({
         id: eventId,
         name: cleanName,
@@ -403,7 +422,8 @@ function recordPersonalSchedule({
         status: status ?? 'confirmed',
         startAt,
         endAt,
-        location,
+        location: resolvedLocation,
+        venue: cleanedVenue && cleanedVenue.placeName ? cleanedVenue : undefined,
         notes,
         sourceChannel,
         externalCalendarProvider,
@@ -746,7 +766,7 @@ function recordPersonalDispatchReceipt({
 }
 
 // ---------------------------------------------------------------------------
-// 4. Read-Only Queries & Relationship Graph Traversal
+// 4. Read-Only Queries (Using Foundry Native Derived Properties & Polymorphic Interfaces!)
 // ---------------------------------------------------------------------------
 
 function mapContactSummary(row) {
@@ -762,15 +782,22 @@ function mapContactSummary(row) {
     wechatHandle: p.wechatHandle ?? null,
     interactionSummary: p.interactionSummary ?? null,
     preferences: p.preferences ?? null,
+    lifestyle: p.lifestyle ?? null,
     lastContactedAt: p.lastContactedAt ?? null,
     notes: p.notes ?? null,
     sourceChannel: p.sourceChannel,
     dedupeKey: p.dedupeKey,
+    outgoingConnectionCount: Number(p.outgoingConnectionCount ?? 0),
+    incomingConnectionCount: Number(p.incomingConnectionCount ?? 0),
+    totalConnectionCount: Number(p.totalConnectionCount ?? 0),
+    circleCount: Number(p.circleCount ?? 0),
+    eventCount: Number(p.eventCount ?? 0),
+    taskCount: Number(p.taskCount ?? 0),
     revision: row.revision,
   };
 }
 
-async function listPersonalContacts({ relationship, tag, search, includeSelf = true } = {}, { objects }) {
+async function listPersonalContacts({ relationship, tag, search, includeSelf = true, sortBy = 'recent' } = {}, { objects }) {
   const where = compact({ relationship });
   const rows = await objects.queryAll({
     type: 'PersonalContact',
@@ -797,8 +824,15 @@ async function listPersonalContacts({ relationship, tag, search, includeSelf = t
       }
       return true;
     })
-    .map(mapContactSummary)
-    .sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.lastContactedAt ?? '').localeCompare(a.lastContactedAt ?? '') || a.name.localeCompare(b.name));
+    .map(mapContactSummary);
+
+  if (sortBy === 'connections') {
+    items.sort((a, b) => b.totalConnectionCount - a.totalConnectionCount || b.eventCount - a.eventCount || a.name.localeCompare(b.name));
+  } else if (sortBy === 'events') {
+    items.sort((a, b) => b.eventCount - a.eventCount || b.totalConnectionCount - a.totalConnectionCount || a.name.localeCompare(b.name));
+  } else {
+    items.sort((a, b) => Number(b.isSelf) - Number(a.isSelf) || (b.lastContactedAt ?? '').localeCompare(a.lastContactedAt ?? '') || a.name.localeCompare(b.name));
+  }
   return { count: items.length, items };
 }
 
@@ -808,8 +842,8 @@ async function listPersonalCircles({ category, activeStatus } = {}, { objects })
     type: 'PersonalCircle',
     ...(Object.keys(where).length > 0 ? { where } : {}),
   });
-  const items = await Promise.all(rows.map(async r => {
-    const members = await objects.follow(r.ref, 'members');
+  // Uses Foundry native engine-computed derived memberCount & eventCount directly!
+  const items = rows.map(r => {
     const p = r.properties;
     return {
       id: r.ref.id,
@@ -821,12 +855,49 @@ async function listPersonalCircles({ category, activeStatus } = {}, { objects })
       description: p.description ?? null,
       activeStatus: p.activeStatus,
       notes: p.notes ?? null,
-      memberCount: members.length,
+      memberCount: Number(p.memberCount ?? 0),
+      eventCount: Number(p.eventCount ?? 0),
       dedupeKey: p.dedupeKey,
       revision: r.revision,
     };
-  }));
+  });
   items.sort((a, b) => b.memberCount - a.memberCount || a.name.localeCompare(b.name));
+  return { count: items.length, items };
+}
+
+// Polymorphic Interface Query #1: SocialEntity (PersonalContact + PersonalCircle)
+async function listSocialEntities({ minEvents = 0, search } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'SocialEntity' });
+  const q = search ? String(search).trim().toLowerCase() : null;
+  const items = rows
+    .map(r => ({
+      type: r.ref.type,
+      id: r.ref.id,
+      name: r.properties.name,
+      channel: r.properties.channel,
+      eventCount: Number(r.properties.eventCount ?? 0),
+      dedupeKey: r.properties.dedupeKey,
+    }))
+    .filter(it => it.eventCount >= minEvents && (!q || it.name.toLowerCase().includes(q)))
+    .sort((a, b) => b.eventCount - a.eventCount || a.name.localeCompare(b.name));
+  return { count: items.length, items };
+}
+
+// Polymorphic Interface Query #2: ActionableCommitment (PersonalScheduleEvent + PersonalTask)
+async function listActiveCommitments({ includeTerminal = false } = {}, { objects }) {
+  const rows = await objects.queryAll({ type: 'ActionableCommitment' });
+  const items = rows
+    .filter(r => includeTerminal || !['completed', 'cancelled'].includes(r.properties.status))
+    .map(r => ({
+      type: r.ref.type,
+      id: r.ref.id,
+      ref: r.ref,
+      name: r.properties.name,
+      status: r.properties.status,
+      dispatchCount: Number(r.properties.dispatchCount ?? 0),
+      revision: r.revision,
+    }))
+    .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
   return { count: items.length, items };
 }
 
@@ -913,6 +984,92 @@ async function getPersonalContactGraph({ contact, nameQuery } = {}, { objects })
   };
 }
 
+async function buildScheduleSummary(r, objects) {
+  const [participantLinks, circles] = await Promise.all([
+    objects.readLinks(r.ref, 'participants'),
+    objects.follow(r.ref, 'circle'),
+  ]);
+  const circle = circles[0] ?? null;
+  return {
+    id: r.ref.id,
+    ref: r.ref,
+    name: r.properties.name,
+    eventKind: r.properties.eventKind,
+    status: r.properties.status,
+    startAt: r.properties.startAt,
+    endAt: r.properties.endAt ?? null,
+    location: r.properties.location ?? null,
+    venue: r.properties.venue ?? null,
+    notes: r.properties.notes ?? null,
+    sourceChannel: r.properties.sourceChannel,
+    externalCalendarProvider: r.properties.externalCalendarProvider ?? null,
+    externalCalendarEventId: r.properties.externalCalendarEventId ?? null,
+    calendarSyncState: r.properties.calendarSyncState,
+    dedupeKey: r.properties.dedupeKey,
+    circleId: circle?.ref.id ?? null,
+    circleName: circle?.properties.name ?? null,
+    participantCount: Number(r.properties.participantCount ?? participantLinks.length),
+    linkedTaskCount: Number(r.properties.linkedTaskCount ?? 0),
+    dispatchCount: Number(r.properties.dispatchCount ?? 0),
+    participants: participantLinks.map(({ target, properties }) => ({
+      id: target.ref.id,
+      name: target.properties.name,
+      relationship: target.properties.relationship,
+      role: properties?.role ?? null,
+    })),
+    revision: r.revision,
+  };
+}
+
+// Pre-Meeting Briefing ("见面小抄"): enriches any upcoming personal event with participants' CRM graph!
+async function getScheduleBriefing({ scheduleEvent, externalCalendarEventId, titleQuery } = {}, { objects }) {
+  let row = null;
+  if (scheduleEvent) {
+    try { row = await objects.read(scheduleEvent); } catch { row = null; }
+  } else if (externalCalendarEventId) {
+    const matches = await objects.queryAll({ type: 'PersonalScheduleEvent', where: { externalCalendarEventId } });
+    row = matches[0] ?? null;
+  }
+  if (!row && titleQuery) {
+    const q = String(titleQuery).replace(/^\[私人\]\s*/i, '').trim().toLowerCase();
+    const all = await objects.queryAll({ type: 'PersonalScheduleEvent' });
+    row = all.find(r => r.properties.name.toLowerCase() === q) ??
+      all.find(r => r.properties.name.toLowerCase().includes(q) || q.includes(r.properties.name.toLowerCase())) ??
+      null;
+  }
+  if (!row) {
+    return { found: false, schedule: null, participantBriefs: [] };
+  }
+
+  const schedule = await buildScheduleSummary(row, objects);
+  const participantLinks = await objects.readLinks(row.ref, 'participants');
+  const participantBriefs = await Promise.all(
+    participantLinks.map(async ({ target, properties }) => {
+      const [outLinks, inLinks] = await Promise.all([
+        objects.readLinks(target.ref, 'connections'),
+        objects.readLinks(target.ref, 'connectedBy'),
+      ]);
+      const highlights = [
+        ...outLinks.map(l => `${l.properties?.relationType ?? 'friend'} → ${l.target.properties.name}${l.properties?.context ? `（${l.properties.context}）` : ''}`),
+        ...inLinks.map(l => `${l.target.properties.name} → ${l.properties?.relationType ?? 'friend'}${l.properties?.context ? `（${l.properties.context}）` : ''}`),
+      ].slice(0, 5);
+      return {
+        id: target.ref.id,
+        name: target.properties.name,
+        relationship: target.properties.relationship,
+        role: properties?.role ?? null,
+        tags: target.properties.tags ?? [],
+        interactionSummary: target.properties.interactionSummary ?? null,
+        preferences: target.properties.preferences ?? null,
+        lifestyle: target.properties.lifestyle ?? null,
+        relationHighlights: highlights,
+      };
+    }),
+  );
+
+  return { found: true, schedule, participantBriefs };
+}
+
 async function listPersonalSchedules({ status, includeCancelled = false } = {}, { objects }) {
   const where = compact({ status });
   const rows = await objects.queryAll({
@@ -920,38 +1077,7 @@ async function listPersonalSchedules({ status, includeCancelled = false } = {}, 
     ...(Object.keys(where).length > 0 ? { where } : {}),
   });
   const filtered = rows.filter(r => includeCancelled || status || r.properties.status !== 'cancelled');
-  const items = await Promise.all(filtered.map(async r => {
-    const [participantLinks, circles] = await Promise.all([
-      objects.readLinks(r.ref, 'participants'),
-      objects.follow(r.ref, 'circle'),
-    ]);
-    const circle = circles[0] ?? null;
-    return {
-      id: r.ref.id,
-      ref: r.ref,
-      name: r.properties.name,
-      eventKind: r.properties.eventKind,
-      status: r.properties.status,
-      startAt: r.properties.startAt,
-      endAt: r.properties.endAt ?? null,
-      location: r.properties.location ?? null,
-      notes: r.properties.notes ?? null,
-      sourceChannel: r.properties.sourceChannel,
-      externalCalendarProvider: r.properties.externalCalendarProvider ?? null,
-      externalCalendarEventId: r.properties.externalCalendarEventId ?? null,
-      calendarSyncState: r.properties.calendarSyncState,
-      dedupeKey: r.properties.dedupeKey,
-      circleId: circle?.ref.id ?? null,
-      circleName: circle?.properties.name ?? null,
-      participants: participantLinks.map(({ target, properties }) => ({
-        id: target.ref.id,
-        name: target.properties.name,
-        relationship: target.properties.relationship,
-        role: properties?.role ?? null,
-      })),
-      revision: r.revision,
-    };
-  }));
+  const items = await Promise.all(filtered.map(r => buildScheduleSummary(r, objects)));
   items.sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id));
   return { count: items.length, items };
 }
@@ -980,6 +1106,8 @@ async function listPersonalTasks({ status } = {}, { objects }) {
       scheduleEventId: sched?.ref.id ?? null,
       scheduleEventName: sched?.properties.name ?? null,
       scheduleEventStatus: sched?.properties.status ?? null,
+      contactCount: Number(r.properties.contactCount ?? contacts.length),
+      dispatchCount: Number(r.properties.dispatchCount ?? 0),
       contactIds: contacts.map(c => c.ref.id),
       contactNames: contacts.map(c => c.properties.name),
       revision: r.revision,
@@ -1041,10 +1169,8 @@ async function getPersonalLifeOverview(_input, { objects }) {
     objects.queryAll({ type: 'PersonalExternalDispatch' }),
   ]);
 
-  const connectionCounts = await Promise.all(
-    contacts.map(async c => (await objects.follow(c.ref, 'connections')).length),
-  );
-  const contactConnections = connectionCounts.reduce((acc, n) => acc + n, 0);
+  // Uses Foundry native engine-computed derived outgoingConnectionCount directly (zero N+1 follow loop)!
+  const contactConnections = contacts.reduce((acc, c) => acc + Number(c.properties.outgoingConnectionCount ?? 0), 0);
   const selfRow = contacts.find(c => c.properties.isSelf) ?? null;
 
   return {
@@ -1061,6 +1187,7 @@ async function getPersonalLifeOverview(_input, { objects }) {
     pendingApprovalDispatches: dispatches.filter(d => d.properties.status === 'pending_approval').length,
     selfProfileName: selfRow?.properties.name ?? null,
     selfPreferences: selfRow?.properties.preferences ?? null,
+    selfLifestyle: selfRow?.properties.lifestyle ?? null,
   };
 }
 
@@ -1462,7 +1589,10 @@ export function register() {
     ['RecordPersonalDispatchReceipt', recordPersonalDispatchReceipt],
     ['ListPersonalContacts', listPersonalContacts],
     ['ListPersonalCircles', listPersonalCircles],
+    ['ListSocialEntities', listSocialEntities],
+    ['ListActiveCommitments', listActiveCommitments],
     ['GetPersonalContactGraph', getPersonalContactGraph],
+    ['GetScheduleBriefing', getScheduleBriefing],
     ['ListPersonalSchedules', listPersonalSchedules],
     ['ListPersonalTasks', listPersonalTasks],
     ['ListPersonalExternalDispatches', listPersonalExternalDispatches],
