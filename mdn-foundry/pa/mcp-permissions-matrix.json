@@ -5,7 +5,7 @@
     "version": "0.3.0",
     "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "7010d9d81d1d5a43294ed8ac6963646b72c129b0b6153b3f95b622f9674dfb4c",
+    "definitionDigest": "9d886b067ca30f934f54b2231af42025f233aa9d0c7ca13ff1bf114130b9c930",
     "foundryEngineVersion": "0.8.1",
     "foundrySourceCommit": "c84a150"
   },
@@ -447,10 +447,12 @@
           "Asset",
           "ProjectSummary",
           "CommercialMilestone",
+          "CommunicationIntake",
           "CommitmentStateLog",
           "DecisionStatusLog",
           "OpportunityStageLog",
-          "CommercialMilestoneStatusLog"
+          "CommercialMilestoneStatusLog",
+          "CommunicationIntakeTriageStateLog"
         ]
       },
       "allowedInterfaces": {
@@ -464,6 +466,7 @@
           "ListActiveOpportunities",
           "ListPendingAcceptances",
           "ListOwnedProductsAndAssets",
+          "ListPendingCommunicationIntakes",
           "GetExecutiveOverview",
           "CanSubmitDeliverable",
           "CanRecordAcceptance",
@@ -892,7 +895,9 @@
         "LinkCrmRelationships",
         "RegisterAsset",
         "MarkProjectSummaryStale",
-        "RevokeProjectSummary"
+        "RevokeProjectSummary",
+        "IngestCommunicationIntake",
+        "TriageCommunicationIntake"
       ],
       "actionPolicyMode": "default_deny_outside_allowlist",
       "rowPolicies": {
@@ -1018,7 +1023,9 @@
           "Organization",
           "Person",
           "Opportunity",
-          "OpportunityStageLog"
+          "OpportunityStageLog",
+          "CommunicationIntake",
+          "CommunicationIntakeTriageStateLog"
         ]
       },
       "allowedInterfaces": {
@@ -1032,6 +1039,12 @@
           "OpportunityPrimaryContact", "primaryContact", "primaryOpportunities",
           "OpportunityOwnerPerson", "ownerPerson", "ownedOpportunities",
           "OpportunityStageLogProcess", "process", "stageLogs",
+          "CommunicationIntakeOrganization", "matchedOrganization", "communicationIntakes",
+          "CommunicationIntakeOpportunity", "matchedOpportunity",
+          "CommunicationIntakeOwner",
+          "CommunicationIntakeEvidence", "emittedEvidence", "sourceIntake",
+          "CommunicationIntakeDecision", "escalatedDecision", "sourceIntakes",
+          "CommunicationIntakeTriageStateLogProcess", "triageStateLogs",
           "accountablePerson"
         ]
       },
@@ -1050,6 +1063,7 @@
       "allowedActions": {
         "v0_3_0": [
           "SubmitCrmSalesSignal",
+          "IngestCommunicationIntake",
           "LinkCrmRelationships",
           "RecordOpportunity",
           "AdvanceOpportunityStage",
@@ -1057,6 +1071,7 @@
         ]
       },
       "deniedActions": [
+        "TriageCommunicationIntake",
         "RecordAcceptance",
         "ResolveDecision",
         "RegisterProject",
@@ -1172,6 +1187,7 @@
           "ListActiveOpportunities",
           "ListPendingAcceptances",
           "ListOwnedProductsAndAssets",
+          "ListPendingCommunicationIntakes",
           "GetExecutiveOverview",
           "GetExecutiveOverviewIncludingRestricted"
         ]
@@ -1347,13 +1363,14 @@
         "RegisterAsset",
         "MarkProjectSummaryStale",
         "RevokeProjectSummary",
-        "MergeScenarioProposal"
+        "MergeScenarioProposal",
+        "TriageCommunicationIntake"
       ],
       "auditReadbackEndpoints": [
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/edit_history",
         "POST /ontology/services/execution_trace",
-        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog)"
+        "POST /ontology/query (type: CommitmentStateLog / DecisionStatusLog / OpportunityStageLog / CommercialMilestoneStatusLog / CommunicationIntakeTriageStateLog)"
       ],
       "auditReadbackMcpTools": [
         "ontology_list_action_log",

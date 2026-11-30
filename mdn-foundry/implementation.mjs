@@ -749,6 +749,221 @@ function applyCrmSalesSignal({ evidence }, context) {
   });
 }
 
+async function ingestCommunicationIntake(input, context) {
+  const {
+    channel,
+    sourceId,
+    occurredAt,
+    name,
+    projectKey,
+    peerLabel,
+    peerFingerprint,
+    topicSummary,
+    relationshipClass,
+    sellerSide,
+    actionableSales,
+    confidence,
+    classifierMode,
+    ownerPerson,
+    matchedOrganization,
+    matchedOpportunity,
+    proposedNextAction,
+    targetOpportunityRevision,
+    triageReason,
+  } = input;
+
+  if (Boolean(targetOpportunityRevision) !== Boolean(matchedOpportunity && proposedNextAction)) {
+    throw new Error('更新已有商机下一步需要同时提供 matchedOpportunity、proposedNextAction 与 targetOpportunityRevision');
+  }
+
+  const id = 'comm-in-' + salesKey([channel, sourceId, projectKey]);
+  const intake = ref('CommunicationIntake', id);
+  const version = salesKey([
+    name,
+    occurredAt,
+    peerLabel,
+    peerFingerprint,
+    topicSummary,
+    relationshipClass,
+    sellerSide,
+    actionableSales,
+    confidence,
+    classifierMode,
+    ownerPerson.id,
+    matchedOrganization?.id,
+    matchedOpportunity?.id,
+    proposedNextAction,
+    targetOpportunityRevision,
+    triageReason,
+  ]);
+
+  return context.edit(intake, async graph => {
+    const [prior] = await graph.queryAll({ type: 'CommunicationIntake', where: { id: intake.id } });
+    if (prior) {
+      if (prior.properties.sourceVersion !== version) throw new Error('沟通摄入单重放内容不一致');
+      return;
+    }
+
+    await graph.read(ownerPerson);
+    if (matchedOrganization) await graph.read(matchedOrganization);
+    if (matchedOpportunity) {
+      if (!matchedOrganization) {
+        throw new Error('指定 matchedOpportunity 时必须同时提供所属 matchedOrganization');
+      }
+      await graph.read(matchedOpportunity);
+      const companies = await graph.follow(matchedOpportunity, 'organization');
+      if (!companies.some(item => item.ref.id === matchedOrganization.id)) {
+        throw new Error('沟通摄入单匹配的商机与组织归属不一致');
+      }
+    }
+
+    await graph.create(intake, withCreateTimestamps({
+      id: intake.id,
+      name,
+      channel,
+      triageState: 'ingested',
+      relationshipClass,
+      sellerSide,
+      actionableSales,
+      confidence,
+      projectKey,
+      peerLabel,
+      peerFingerprint,
+      topicSummary,
+      classifierMode,
+      dataScope: 'company_internal',
+      proposedNextAction,
+      targetOpportunityRevision,
+      triageReason,
+      sourceSystem: channel,
+      sourceId,
+      sourceVersion: version,
+      occurredAt,
+      confirmationState: 'provisional',
+    }));
+    await linkBatch(graph, [
+      { type: 'CommunicationIntakeOwner', from: intake, to: ownerPerson },
+      matchedOrganization && { type: 'CommunicationIntakeOrganization', from: intake, to: matchedOrganization },
+      matchedOpportunity && { type: 'CommunicationIntakeOpportunity', from: intake, to: matchedOpportunity },
+    ]);
+  });
+}
+
+function triageCommunicationIntake({ intake }, context) {
+  return context.edit(intake, async graph => {
+    const row = await graph.read(intake);
+    const p = row.properties;
+    if (p.triageState !== 'ingested') return;
+
+    const [matchedOrg] = await graph.follow(intake, 'matchedOrganization');
+    const [matchedOpp] = await graph.follow(intake, 'matchedOpportunity');
+    const [ownerPerson] = await graph.follow(intake, 'ownerPerson');
+
+    // Case A: archived_noise
+    const isNoise =
+      ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass) ||
+      (!p.sellerSide && p.relationshipClass !== 'delivery_issue') ||
+      (matchedOrg?.properties.customerStatus === 'churned' && !p.actionableSales);
+    if (isNoise) {
+      await graph.edit(intake, row.revision, withUpdatedAt({
+        triageState: 'archived_noise',
+        triageOutcome: '自动归档非商务/非卖方/已流失噪音信号',
+      }));
+      return;
+    }
+
+    if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
+
+    // Case B: signal_submitted
+    const isQualifiedSalesSignal =
+      p.sellerSide === true &&
+      p.actionableSales === true &&
+      Number(p.confidence) >= 70 &&
+      ['existing_client', 'lead'].includes(p.relationshipClass) &&
+      Boolean(matchedOrg) &&
+      ['client', 'prospect', 'mixed'].includes(matchedOrg.properties.orgRole) &&
+      (!matchedOpp || !OPPORTUNITY_TERMINAL_STAGES.has(matchedOpp.properties.stage));
+
+    if (isQualifiedSalesSignal) {
+      const evId = 'ev-sales-' + salesKey([p.channel, p.sourceId, matchedOrg.ref.id, p.projectKey]);
+      const evidence = ref('Evidence', evId);
+      const [existingEv] = await graph.queryAll({ type: 'Evidence', where: { id: evId } });
+      if (!existingEv) {
+        const evVersion = salesKey([
+          p.name,
+          p.occurredAt,
+          ownerPerson.ref.id,
+          matchedOpp?.ref.id,
+          p.proposedNextAction,
+          p.targetOpportunityRevision,
+        ]);
+        await graph.create(evidence, withCreateTimestamps({
+          id: evId,
+          name: p.name,
+          kind: 'outreach_activity',
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          sourceVersion: evVersion,
+          sourceRef: p.channel + ':' + p.sourceId,
+          salesProjectKey: p.projectKey,
+          leadProcessing: 'pending',
+          salesFollowUp: p.proposedNextAction,
+          salesTargetRevision: p.targetOpportunityRevision,
+          confirmationState: p.confirmationState ?? 'provisional',
+          notes: p.topicSummary,
+        }));
+        await linkBatch(graph, [
+          { type: 'EvidenceOrganization', from: evidence, to: matchedOrg.ref },
+          { type: 'EvidenceSalesOwner', from: evidence, to: ownerPerson.ref },
+          matchedOpp && { type: 'EvidenceOpportunity', from: evidence, to: matchedOpp.ref },
+        ]);
+      }
+      const existingLinkedEv = await graph.follow(intake, 'emittedEvidence');
+      if (!existingLinkedEv.some(item => item.ref.id === evId)) {
+        await link(graph, 'CommunicationIntakeEvidence', intake, evidence);
+      }
+      await graph.edit(intake, row.revision, withUpdatedAt({
+        triageState: 'signal_submitted',
+        triageOutcome: '已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机',
+      }));
+      return;
+    }
+
+    // Case C: decision_escalated
+    const decId = 'dec-intake-' + salesKey([intake.id]).slice(0, 20);
+    const decision = ref('Decision', decId);
+    const [existingDec] = await graph.queryAll({ type: 'Decision', where: { id: decId } });
+    if (!existingDec) {
+      const decName = ('[沟通会诊] ' + p.name).slice(0, 2000);
+      const decQuestion = (p.topicSummary + (p.triageReason ? '（' + p.triageReason + '）' : '')).slice(0, 2000);
+      const decScope = ('跨渠道沟通线索归户与商务会诊（' + p.channel + ' / ' + p.peerLabel + '）').slice(0, 2000);
+      await graph.create(decision, withCreateTimestamps({
+        id: decId,
+        name: decName,
+        question: decQuestion,
+        status: 'pending',
+        affectedScope: decScope,
+        optionsSummary: '方案1：确认客户归属后提交 SubmitCrmSalesSignal 建/推商机；方案2：标记为非商务/供应商/闭环并归档',
+        sourceSystem: p.channel,
+        sourceId: p.sourceId,
+        sourceVersion: p.sourceVersion,
+        occurredAt: p.occurredAt,
+        confirmationState: 'provisional',
+      }));
+      await link(graph, 'DecisionDeciderPerson', decision, ownerPerson.ref);
+    }
+    const existingLinkedDec = await graph.follow(intake, 'escalatedDecision');
+    if (!existingLinkedDec.some(item => item.ref.id === decId)) {
+      await link(graph, 'CommunicationIntakeDecision', intake, decision);
+    }
+    await graph.edit(intake, row.revision, withUpdatedAt({
+      triageState: 'decision_escalated',
+      triageOutcome: '需人工会诊确认，已自动升级为待决事项（Decision）',
+    }));
+  });
+}
+
 function recordEvidence({ organization, opportunity, ...fields }, context) {
   const ev = ref('Evidence', fields.id);
   return context.edit(ev, async graph => {
@@ -1594,6 +1809,84 @@ async function getExecutiveOverviewIncludingRestricted(input = {}, context) {
   return buildExecutiveOverview(input, context, true);
 }
 
+async function listPendingCommunicationIntakes({ triageState, channel } = {}, { objects }) {
+  const where = compact({ triageState, channel });
+  const intakes = await objects.queryAll({
+    type: 'CommunicationIntake',
+    ...(Object.keys(where).length > 0 ? { where } : {}),
+  });
+
+  const [orgsByIntake, oppsByIntake, evidenceByIntake, decisionsByIntake] = await allOrSerial([
+    () => batchFollow(objects, intakes, 'matchedOrganization'),
+    () => batchFollow(objects, intakes, 'matchedOpportunity'),
+    () => batchFollow(objects, intakes, 'emittedEvidence'),
+    () => batchFollow(objects, intakes, 'escalatedDecision'),
+  ]);
+
+  let ingestedCount = 0;
+  let signalSubmittedCount = 0;
+  let decisionEscalatedCount = 0;
+  let archivedNoiseCount = 0;
+
+  const items = intakes.map(intake => {
+    const p = intake.properties;
+    if (p.triageState === 'ingested') ingestedCount += 1;
+    else if (p.triageState === 'signal_submitted') signalSubmittedCount += 1;
+    else if (p.triageState === 'decision_escalated') decisionEscalatedCount += 1;
+    else if (p.triageState === 'archived_noise') archivedNoiseCount += 1;
+
+    const org = orgsByIntake.get(intake.ref.id)?.[0] ?? null;
+    const opp = oppsByIntake.get(intake.ref.id)?.[0] ?? null;
+    const ev = evidenceByIntake.get(intake.ref.id)?.[0] ?? null;
+    const dec = decisionsByIntake.get(intake.ref.id)?.[0] ?? null;
+
+    return {
+      id: intake.ref.id,
+      ref: intake.ref,
+      name: p.name,
+      channel: p.channel,
+      triageState: p.triageState,
+      relationshipClass: p.relationshipClass,
+      sellerSide: p.sellerSide,
+      actionableSales: p.actionableSales,
+      confidence: p.confidence,
+      projectKey: p.projectKey,
+      peerLabel: p.peerLabel,
+      peerFingerprint: p.peerFingerprint,
+      topicSummary: p.topicSummary,
+      classifierMode: p.classifierMode,
+      occurredAt: p.occurredAt ?? null,
+      proposedNextAction: p.proposedNextAction ?? null,
+      triageReason: p.triageReason ?? null,
+      triageOutcome: p.triageOutcome ?? null,
+      matchedOrganizationId: org?.ref.id ?? null,
+      matchedOrganizationRef: org?.ref ?? null,
+      matchedOrganizationName: org?.properties.name ?? null,
+      matchedOpportunityId: opp?.ref.id ?? null,
+      matchedOpportunityRef: opp?.ref ?? null,
+      matchedOpportunityName: opp?.properties.name ?? null,
+      emittedEvidenceId: ev?.ref.id ?? null,
+      emittedEvidenceRef: ev?.ref ?? null,
+      escalatedDecisionId: dec?.ref.id ?? null,
+      escalatedDecisionRef: dec?.ref ?? null,
+      revision: intake.revision,
+    };
+  });
+
+  items.sort((a, b) =>
+    (b.occurredAt ?? '').localeCompare(a.occurredAt ?? '') || a.id.localeCompare(b.id),
+  );
+
+  return {
+    totalCount: items.length,
+    ingestedCount,
+    signalSubmittedCount,
+    decisionEscalatedCount,
+    archivedNoiseCount,
+    items,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Module Registration
 // ---------------------------------------------------------------------------
@@ -1634,6 +1927,8 @@ export function register() {
     ['RecordEvidence', recordEvidence],
     ['SubmitCrmSalesSignal', submitCrmSalesSignal],
     ['ApplyCrmSalesSignal', applyCrmSalesSignal],
+    ['IngestCommunicationIntake', ingestCommunicationIntake],
+    ['TriageCommunicationIntake', triageCommunicationIntake],
 
     // Execution, Blockable Dependency & Decision
     ['RecordWorkItem', recordWorkItem],
@@ -1667,6 +1962,7 @@ export function register() {
     ['ListOwnedProductsAndAssets', listOwnedProductsAndAssets],
     ['GetExecutiveOverview', getExecutiveOverview],
     ['GetExecutiveOverviewIncludingRestricted', getExecutiveOverviewIncludingRestricted],
+    ['ListPendingCommunicationIntakes', listPendingCommunicationIntakes],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   return {

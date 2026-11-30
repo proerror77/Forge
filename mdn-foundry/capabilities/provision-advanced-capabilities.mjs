@@ -35,12 +35,18 @@ export const CAPABILITY_RESOURCE_IDS = Object.freeze({
       name: 'OpportunityQualificationPlaybookWorkflow',
       targetType: 'Opportunity',
     },
+    triageCommunicationIntake: {
+      name: 'TriageCommunicationIntakeWorkflow',
+      targetType: 'CommunicationIntake',
+    },
   }),
   rules: Object.freeze({
     commitmentNeedsChangesTriage: 'CommitmentNeedsChangesTriageRule',
     commitmentInReviewNotification: 'CommitmentInReviewNotificationRule',
     opportunityProposalNotification: 'OpportunityProposalNotificationRule',
     highValueProposalOpportunity: 'HighValueProposalOpportunityRule',
+    pendingCommunicationIntakeTriage: 'PendingCommunicationIntakeTriageRule',
+    communicationIntakeEscalatedNotification: 'CommunicationIntakeEscalatedNotificationRule',
   }),
 });
 
@@ -158,9 +164,40 @@ const salesRule = workflow => ({
   query: { type: 'Evidence', where: { leadProcessing: 'pending' } },
 });
 
+const commIntakeTriageWorkflow = {
+  name: CAPABILITY_RESOURCE_IDS.workflows.triageCommunicationIntake.name,
+  targetType: CAPABILITY_RESOURCE_IDS.workflows.triageCommunicationIntake.targetType,
+  description: '对已摄入的跨渠道脱敏沟通线索单（CommunicationIntake）执行本体确定性自动分诊（归档噪音 / 派发商务信号 / 升级待决事项）。',
+  steps: [
+    {
+      name: 'RunOntologyTriage',
+      action: 'TriageCommunicationIntake',
+      input: { intake: { object: true } },
+    },
+  ],
+};
+const commIntakeTriageRule = workflow => ({
+  name: CAPABILITY_RESOURCE_IDS.rules.pendingCommunicationIntakeTriage,
+  enabled: true,
+  workflow,
+  query: { type: 'CommunicationIntake', where: { triageState: 'ingested' } },
+});
+const commIntakeEscalatedNotificationRule = {
+  name: CAPABILITY_RESOURCE_IDS.rules.communicationIntakeEscalatedNotification,
+  enabled: true,
+  process: {
+    type: 'CommunicationIntakeTriageStateLog',
+    to: 'decision_escalated',
+  },
+  notify: {
+    message: '跨渠道沟通线索存在归属歧义、低置信度或交付异常，已自动升级为待决事项（Decision），请在 MDNCompany Ontology 审阅定案。',
+  },
+};
+
 function buildWorkflowSpecs() {
   return [
     salesWorkflow,
+    commIntakeTriageWorkflow,
     {
       name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
@@ -267,11 +304,15 @@ function buildWorkflowSpecs() {
 function buildRuleSpecs(workflowsByName) {
   const blockedTriageWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name);
   const oppPlaybookWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name);
+  const commIntakeTriageWf = workflowsByName.get(CAPABILITY_RESOURCE_IDS.workflows.triageCommunicationIntake.name);
   assert(blockedTriageWf?.id, '缺少已保存的 BlockedCommitmentTriageWorkflow');
   assert(oppPlaybookWf?.id, '缺少已保存的 OpportunityQualificationPlaybookWorkflow');
+  assert(commIntakeTriageWf?.id, '缺少已保存的 TriageCommunicationIntakeWorkflow');
 
   return [
     salesRule(workflowsByName.get(salesWorkflow.name).id),
+    commIntakeTriageRule(commIntakeTriageWf.id),
+    commIntakeEscalatedNotificationRule,
     {
       name: CAPABILITY_RESOURCE_IDS.rules.commitmentNeedsChangesTriage,
       enabled: true,
@@ -966,6 +1007,38 @@ export async function provisionAdvancedCapabilities(options = {}) {
     return { workflow, rule };
   }
 
+  if (options.commIntakeOnly) {
+    const existingWorkflows = await client.service('workflows', {});
+    const salesWf = await ensurePublishedWorkflow(
+      client,
+      salesWorkflow,
+      existingWorkflows.items ?? [],
+      currentRelease,
+    );
+    const triageWf = await ensurePublishedWorkflow(
+      client,
+      commIntakeTriageWorkflow,
+      existingWorkflows.items ?? [],
+      currentRelease,
+    );
+    const existingRules = await client.service('rules', {});
+    const salesR = await ensureMonitoringRule(client, salesRule(salesWf.id), existingRules.items ?? []);
+    const triageR = await ensureMonitoringRule(
+      client,
+      commIntakeTriageRule(triageWf.id),
+      existingRules.items ?? [],
+    );
+    const escalatedNotifR = await ensureMonitoringRule(
+      client,
+      commIntakeEscalatedNotificationRule,
+      existingRules.items ?? [],
+    );
+    return {
+      workflows: [salesWf, triageWf],
+      rules: [salesR, triageR, escalatedNotifR],
+    };
+  }
+
   // -------------------------------------------------------------------------
   // 1. Verify Scenario Trial Eligibility (Capability #3 prerequisite check)
   // -------------------------------------------------------------------------
@@ -1194,9 +1267,10 @@ export async function provisionAdvancedCapabilities(options = {}) {
     provisionedRules.push(rule);
   }
 
-  const [commitmentBindings, opportunityBindings, suitesAfter] = await Promise.all([
+  const [commitmentBindings, opportunityBindings, commIntakeBindings, suitesAfter] = await Promise.all([
     client.service('machinery_rule_bindings', { type: 'CommitmentStateLog' }),
     client.service('machinery_rule_bindings', { type: 'OpportunityStageLog' }),
+    client.service('machinery_rule_bindings', { type: 'CommunicationIntakeTriageStateLog' }),
     client.service('evaluation_suites', {}),
   ]);
 
@@ -1253,6 +1327,13 @@ export async function provisionAdvancedCapabilities(options = {}) {
           enabled: b.enabled,
           effect: b.effect,
         })),
+        CommunicationIntakeTriageStateLog: (commIntakeBindings.items ?? []).map(b => ({
+          id: b.id,
+          name: b.name,
+          revision: b.revision,
+          enabled: b.enabled,
+          effect: b.effect,
+        })),
       },
     },
   };
@@ -1279,6 +1360,7 @@ function parseCliArgs(argv) {
     else if (arg === '--evaluated-at') opts.evaluatedAt = argv[++i];
     else if (arg === '--reviewer') opts.reviewer = argv[++i];
     else if (arg === '--sales-signals-only') opts.salesSignalsOnly = true;
+    else if (arg === '--comm-intake-only') opts.commIntakeOnly = true;
     else if (arg === '--force-run') opts.forceRun = true;
     else if (arg === '--promote-winner') opts.promoteWinner = true;
     else if (arg === '--help' || arg === '-h') {
@@ -1289,6 +1371,7 @@ function parseCliArgs(argv) {
           '  --token <bearer-token>          Operator Bearer 令牌（或设置 MDN_OPERATOR_TOKEN）',
           '  --tokens-file <path>            tokens.json 路径（默认只读读取 ~/.mdn-company/tokens.json）',
           '  --sales-signals-only             仅发布客户沟通工作流和监测规则',
+          '  --comm-intake-only               仅发布跨渠道沟通摄入自动分诊与商务信号联动工作流及规则',
           '  --force-run                     即使当前套件修订已有运行回执也强制重新运行评估',
           '  --promote-winner                将胜出候选方案（Plan B）提升为持久化待审阅 OntologyScenario',
           '  --reviewer <owner>              提升候选方案时邀请的审阅人 owner（默认 sonic-reviewer）',
