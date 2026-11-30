@@ -58,6 +58,17 @@ export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 const FEISHU_SELF_OPEN_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
 const FEISHU_HERMES_DM_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
 const WECHAT_TOP_N_MSG = 8;
+const GMAIL_FETCH_CONCURRENCY = 4;
+const GMAIL_METADATA_HEADERS = [
+  'From',
+  'To',
+  'Cc',
+  'Subject',
+  'Auto-Submitted',
+  'List-Id',
+  'List-Unsubscribe',
+  'Precedence',
+];
 const MAX_FEISHU_PAGES = 100;
 const MAX_MAIL_PAGES = 50;
 const MAX_QUERY_PAGES = 100;
@@ -134,6 +145,15 @@ const PERSONAL_CASUAL_RE =
 
 const VENDOR_PURCHASE_RE =
   /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
+
+const COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE =
+  /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+
+const LIFESTYLE_GROUP_TITLE_RE =
+  /泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+
+const STRONG_WECHAT_GROUP_SALES_RE =
+  /报价单?|(?<![A-Za-z])SOW(?![A-Za-z])|合同|立项|采购|签约|商务合作|试点方案|statement\s*of\s*work/i;
 
 const CORP_SUFFIX_RE =
   /(?:信息技术|科技发展|网络科技|智能科技|国际物流|物流|科技|信息|集团|股份|控股)?有限公司$|\b(?:international|technology|technologies|holdings?|group|limited|ltd|inc|corp|corporation|llc|co)\b\.?/gi;
@@ -563,7 +583,8 @@ function isBulkEmail({ senders = [], subject = '', headers = {}, body = '' }) {
 
 async function collectWechatChannel({ startMs, nowIso, env }) {
   const warnings = [];
-  const parsed = await execCommandJson('wx', ['sessions', '--json', '-n', '200'], {
+  const wxBin = process.env.MDN_WX_BIN || 'wx';
+  const parsed = await execCommandJson(wxBin, ['sessions', '--json', '-n', '200'], {
     env,
     timeoutMs: 90_000,
     retries: 1,
@@ -589,11 +610,24 @@ async function collectWechatChannel({ startMs, nowIso, env }) {
 
     const msgs = [];
     try {
-      const historyJson = await execCommandJson('wx', ['history', user, '--json', '-n', String(WECHAT_TOP_N_MSG)], {
-        env,
-        timeoutMs: 45_000,
-        retries: 0,
-      });
+      let historyJson;
+      try {
+        historyJson = await execCommandJson(wxBin, ['history', user, '--json', '-n', String(WECHAT_TOP_N_MSG)], {
+          env,
+          timeoutMs: 45_000,
+          retries: 0,
+        });
+      } catch (primaryErr) {
+        if (chatName.trim() && chatName !== user) {
+          historyJson = await execCommandJson(wxBin, ['history', chatName, '--json', '-n', String(WECHAT_TOP_N_MSG)], {
+            env,
+            timeoutMs: 45_000,
+            retries: 0,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
       let arr = historyJson?.messages ?? historyJson?.history ?? [];
       if ((!Array.isArray(arr) || arr.length === 0) && historyJson && typeof historyJson === 'object') {
         for (const val of Object.values(historyJson)) {
@@ -772,7 +806,7 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
       subject: chatName || partners[0] || '飞书会话',
       messages: msgs,
       automated: false,
-      isGroup: arr[0]?.chat_type === 'group',
+      isGroup: arr.some(m => m?.chat_type === 'group'),
     });
   }
 
@@ -931,7 +965,7 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
 
   const query = `after:${Math.floor(startDate.getTime() / 1000) - 1} before:${Math.floor(endDate.getTime() / 1000) + 1} -in:spam -in:trash -in:drafts`;
   const fetchedIds = new Set();
-  const byThread = new Map();
+  const messageIds = [];
   let pageToken = null;
   const seenTokens = new Set();
 
@@ -954,66 +988,7 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
       const mid = String(item?.id ?? '');
       if (!mid || fetchedIds.has(mid)) continue;
       fetchedIds.add(mid);
-      const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
-      if (msg?.id !== mid || !msg?.payload) {
-        throw new Error(`Gmail messages get failed for ${mid}`);
-      }
-      const labels = new Set(msg.labelIds ?? []);
-      if (labels.has('DRAFT') || labels.has('SPAM') || labels.has('TRASH') || labels.has('CHAT')) {
-        continue;
-      }
-      const occurredAt = normalizeIsoTimestamp(msg.internalDate, nowIso);
-      const occurredMs = Date.parse(occurredAt);
-      if (Number.isFinite(occurredMs) && (occurredMs < startMs || occurredMs > endMs + 1000)) {
-        continue;
-      }
-
-      const headers = {};
-      for (const h of msg.payload.headers ?? []) {
-        if (h?.name) headers[String(h.name).toLowerCase()] = String(h.value ?? '');
-      }
-      const subject = String(headers.subject ?? '').trim();
-      const body = extractGmailBody(msg.payload);
-      const fromInfo = extractEmailsAndNames([headers.from ?? '']);
-      const toInfo = extractEmailsAndNames([headers.to ?? '', headers.cc ?? '']);
-      const direction = labels.has('SENT') ? 'outbound' : 'inbound';
-      const externalEmails = direction === 'outbound'
-        ? toInfo.emails.filter(e => e !== mailbox)
-        : fromInfo.emails.filter(e => e !== mailbox);
-      const automated = isBulkEmail({ senders: fromInfo.emails, subject, headers, body });
-      const threadKey = String(msg.threadId || mid);
-      const peerLabelRaw =
-        (direction === 'inbound' ? fromInfo.names[0] : toInfo.names[0]) ||
-        (externalEmails[0] ? externalEmails[0].split('@')[0] : '') ||
-        subject ||
-        'Gmail联系人';
-
-      if (!byThread.has(threadKey)) {
-        byThread.set(threadKey, {
-          channel: 'gmail',
-          rawKey: `gmail:${threadKey}`,
-          rawSourceRef: threadKey,
-          occurredAt,
-          direction,
-          peerName: peerLabelRaw,
-          peerIds: [...new Set([...fromInfo.emails, ...externalEmails])],
-          peerDomains: extractDomainsFromEmails([...fromInfo.emails, ...externalEmails]),
-          subject: subject || 'Gmail邮件主题',
-          messages: [],
-          automated,
-        });
-      }
-      const entry = byThread.get(threadKey);
-      entry.messages.push({
-        id: mid,
-        sender: fromInfo.names[0] || fromInfo.emails[0] || '发件人',
-        senderId: fromInfo.emails[0] || '',
-        text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
-        occurredAt,
-        direction,
-      });
-      if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
-      if (!automated) entry.automated = false;
+      messageIds.push(mid);
     }
 
     pageToken = resp.nextPageToken;
@@ -1022,6 +997,112 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
       throw new Error('Gmail messages list returned invalid pagination cursor');
     }
     seenTokens.add(pageToken);
+  }
+
+  // Phase 1: Metadata-first fetch in bounded batches of 4 to drop excluded labels, out-of-window, and bulk mail
+  const metadataMsgs = await mapInBatches(messageIds, GMAIL_FETCH_CONCURRENCY, async mid => {
+    const msg = await gmailCall(['messages', 'get'], {
+      id: mid,
+      format: 'metadata',
+      metadataHeaders: GMAIL_METADATA_HEADERS,
+    });
+    if (msg?.id !== mid || !msg?.payload) {
+      throw new Error(`Gmail messages get (metadata) failed for ${mid}`);
+    }
+    return msg;
+  });
+
+  const survivingIds = [];
+  for (const msg of metadataMsgs) {
+    const labels = new Set(msg.labelIds ?? []);
+    if (labels.has('DRAFT') || labels.has('SPAM') || labels.has('TRASH') || labels.has('CHAT')) {
+      continue;
+    }
+    const occurredAt = normalizeIsoTimestamp(msg.internalDate, nowIso);
+    const occurredMs = Date.parse(occurredAt);
+    if (Number.isFinite(occurredMs) && (occurredMs < startMs || occurredMs > endMs + 1000)) {
+      continue;
+    }
+    const headers = {};
+    for (const h of msg.payload.headers ?? []) {
+      if (h?.name) headers[String(h.name).toLowerCase()] = String(h.value ?? '');
+    }
+    const subject = String(headers.subject ?? '').trim();
+    const fromInfo = extractEmailsAndNames([headers.from ?? '']);
+    if (isBulkEmail({ senders: fromInfo.emails, subject, headers, body: '' })) {
+      continue;
+    }
+    survivingIds.push(msg.id);
+  }
+
+  // Phase 2: Fetch full bodies ONLY for surviving non-bulk in-window emails (bounded concurrency 4)
+  const fullMsgs = await mapInBatches(survivingIds, GMAIL_FETCH_CONCURRENCY, async mid => {
+    const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
+    if (msg?.id !== mid || !msg?.payload) {
+      throw new Error(`Gmail messages get (full) failed for ${mid}`);
+    }
+    return msg;
+  });
+
+  const byThread = new Map();
+  for (const msg of fullMsgs) {
+    const mid = String(msg.id);
+    const labels = new Set(msg.labelIds ?? []);
+    if (labels.has('DRAFT') || labels.has('SPAM') || labels.has('TRASH') || labels.has('CHAT')) {
+      continue;
+    }
+    const occurredAt = normalizeIsoTimestamp(msg.internalDate, nowIso);
+    const occurredMs = Date.parse(occurredAt);
+    if (Number.isFinite(occurredMs) && (occurredMs < startMs || occurredMs > endMs + 1000)) {
+      continue;
+    }
+
+    const headers = {};
+    for (const h of msg.payload.headers ?? []) {
+      if (h?.name) headers[String(h.name).toLowerCase()] = String(h.value ?? '');
+    }
+    const subject = String(headers.subject ?? '').trim();
+    const body = extractGmailBody(msg.payload);
+    const fromInfo = extractEmailsAndNames([headers.from ?? '']);
+    const toInfo = extractEmailsAndNames([headers.to ?? '', headers.cc ?? '']);
+    const direction = labels.has('SENT') ? 'outbound' : 'inbound';
+    const externalEmails = direction === 'outbound'
+      ? toInfo.emails.filter(e => e !== mailbox)
+      : fromInfo.emails.filter(e => e !== mailbox);
+    const automated = isBulkEmail({ senders: fromInfo.emails, subject, headers, body });
+    const threadKey = String(msg.threadId || mid);
+    const peerLabelRaw =
+      (direction === 'inbound' ? fromInfo.names[0] : toInfo.names[0]) ||
+      (externalEmails[0] ? externalEmails[0].split('@')[0] : '') ||
+      subject ||
+      'Gmail联系人';
+
+    if (!byThread.has(threadKey)) {
+      byThread.set(threadKey, {
+        channel: 'gmail',
+        rawKey: `gmail:${threadKey}`,
+        rawSourceRef: threadKey,
+        occurredAt,
+        direction,
+        peerName: peerLabelRaw,
+        peerIds: [...new Set([...fromInfo.emails, ...externalEmails])],
+        peerDomains: extractDomainsFromEmails([...fromInfo.emails, ...externalEmails]),
+        subject: subject || 'Gmail邮件主题',
+        messages: [],
+        automated,
+      });
+    }
+    const entry = byThread.get(threadKey);
+    entry.messages.push({
+      id: mid,
+      sender: fromInfo.names[0] || fromInfo.emails[0] || '发件人',
+      senderId: fromInfo.emails[0] || '',
+      text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
+      occurredAt,
+      direction,
+    });
+    if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
+    if (!automated) entry.automated = false;
   }
 
   return { items: [...byThread.values()], warnings };
@@ -1124,7 +1205,12 @@ function normalizeFixtureConversation(raw, fallbackChannel, nowIso) {
     subject: subject || String(raw.peerName ?? '沟通记录'),
     messages,
     automated,
-    isGroup: Boolean(raw.isGroup),
+    isGroup: Boolean(
+      raw.isGroup ||
+        raw.is_group ||
+        raw.chat_type === 'group' ||
+        (channel === 'wechat' && String(raw.username ?? raw.peerId ?? '').endsWith('@chatroom')),
+    ),
   };
 }
 
@@ -1290,6 +1376,49 @@ function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = 
   }
 
   return { matched: false, skipByDefault: false };
+}
+
+export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
+  if (!conv?.isGroup) return { matched: false, skipByDefault: false };
+  if (match?.matchedOrganization || match?.matchedOpportunity || match?.ambiguous) {
+    return { matched: false, skipByDefault: false };
+  }
+
+  const rawPeerTitle =
+    conv.channel === 'feishu_im' &&
+    conv.subject &&
+    typeof conv.peerName === 'string' &&
+    conv.peerName.startsWith(`${conv.subject}（`)
+      ? conv.subject
+      : conv.peerName;
+  const titleText = [conv.subject, rawPeerTitle].filter(Boolean).join(' ');
+  const combinedText = `${titleText} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
+
+  const matchesCommunityOrLifestyleTitle = COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const isUnmatchedWechatNonSalesGroup =
+    conv.channel === 'wechat' && !STRONG_WECHAT_GROUP_SALES_RE.test(combinedText);
+
+  if (!matchesCommunityOrLifestyleTitle && !isUnmatchedWechatNonSalesGroup) {
+    return { matched: false, skipByDefault: false };
+  }
+
+  const isLifestyle = LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  return {
+    matched: true,
+    skipByDefault: true,
+    reasonCode: 'unmatched_community_or_lifestyle_group',
+    classification: {
+      relationshipClass: isLifestyle ? 'personal' : 'service',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 90,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: matchesCommunityOrLifestyleTitle
+        ? '硬规则过滤：未匹配建档组织的公开交流/生活/供应商群，非卖方商务线索'
+        : '硬规则过滤：未匹配建档组织且无明确商务推进词的微信群聊，非卖方商务线索',
+    },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,8 +1703,12 @@ export function classifyConversationRules(conversation, matchResult = {}) {
   }
 
   // 2) Active-client delivery / production fault -> delivery_issue (escalated, NOT a sales lead)
-  const isClientOrg =
-    orgProps && (orgProps.orgRole === 'client' || orgProps.orgRole === 'mixed' || orgProps.customerStatus === 'signed');
+  // Requires a matched organization in Foundry; NEVER emit delivery_issue when matchedOrganization is null.
+  const isClientOrg = Boolean(
+    matchedOrg &&
+      orgProps &&
+      (orgProps.orgRole === 'client' || orgProps.orgRole === 'mixed' || orgProps.customerStatus === 'signed'),
+  );
   if (isClientOrg && DELIVERY_FAULT_RE.test(combinedText)) {
     return {
       relationshipClass: 'delivery_issue',
@@ -1724,7 +1857,20 @@ export function classifyConversationRules(conversation, matchResult = {}) {
     };
   }
 
-  // 9) Personal / casual chat
+  // 9) Unmatched technical / fault chatter without sales intent -> service (NEVER delivery_issue without matchedOrganization)
+  if (!matchedOrg && DELIVERY_FAULT_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'service',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 82,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '未匹配建档客户组织的技术报错或异常讨论，降级为非卖方服务噪音而非客户交付故障',
+    };
+  }
+
+  // 10) Personal / casual chat
   if (!matchedOrg && PERSONAL_CASUAL_RE.test(combinedText)) {
     return {
       relationshipClass: 'personal',
@@ -1737,7 +1883,7 @@ export function classifyConversationRules(conversation, matchResult = {}) {
     };
   }
 
-  // 10) Unmatched unknown / ambiguous
+  // 11) Unmatched unknown / ambiguous
   return {
     relationshipClass: 'unknown',
     sellerSide: false,
@@ -1816,7 +1962,7 @@ async function classifyBatchWithJev(entries, apiKey) {
     };
     questions[`delivery_${qk}`] = {
       type: 'noul',
-      instructions: `会话「${safeLabel}」是否在报告已交付系统的故障、报错或生产事故？`,
+      instructions: `会话「${safeLabel}」是否为已建档/已签约客户在报告我方交付系统的故障、报错或生产事故？（公开交流群或第三方工具问答不属于我方交付故障）`,
     };
   }
 
@@ -1865,41 +2011,65 @@ async function classifyBatchWithJev(entries, apiKey) {
       continue; // Invalid entry falls back to deterministic rule classifier
     }
 
-    const matchedOrg = entry.match.matchedOrganization;
-    const orgProps = matchedOrg ? (matchedOrg.properties ?? matchedOrg) : null;
-    const isClientOrg = orgProps && (orgProps.orgRole === 'client' || orgProps.customerStatus === 'signed');
+    results.set(
+      entry.conv.rawKey,
+      resolveJevClassification(entry, { relChoice, relConf, sellerVal, oppVal, deliveryVal }),
+    );
+  }
+  return results;
+}
 
-    let relationshipClass = relChoice;
-    let sellerSide = sellerVal >= 0.5;
-    let actionableSales = sellerSide && oppVal >= 0.55;
-    if (deliveryVal >= 0.65 && isClientOrg) {
+export function resolveJevClassification(entry, { relChoice, relConf, sellerVal, oppVal, deliveryVal }) {
+  const matchedOrg = entry.match?.matchedOrganization ?? null;
+  const orgProps = matchedOrg ? (matchedOrg.properties ?? matchedOrg) : null;
+  const isKnownClientOrProspectOrg = Boolean(
+    matchedOrg && !['internal', 'vendor', 'partner'].includes(orgProps?.orgRole),
+  );
+
+  let relationshipClass = relChoice;
+  let sellerSide = sellerVal >= 0.5;
+  let actionableSales = sellerSide && oppVal >= 0.55;
+  let downgradedUnmatchedDelivery = false;
+
+  if (deliveryVal >= 0.7 || relationshipClass === 'delivery_issue') {
+    if (isKnownClientOrProspectOrg) {
       relationshipClass = 'delivery_issue';
       sellerSide = false;
       actionableSales = false;
+    } else if (relationshipClass === 'delivery_issue') {
+      // NEVER emit delivery_issue when matchedOrganization is null (or internal/vendor/partner)
+      downgradedUnmatchedDelivery = true;
+      if (sellerSide && actionableSales) {
+        relationshipClass = 'ambiguous';
+      } else {
+        relationshipClass = 'service';
+        sellerSide = false;
+        actionableSales = false;
+      }
     }
-
-    const confidence = Math.round(relConf * 1000) / 10;
-    const combinedText = `${entry.conv.subject ?? ''} ${(entry.conv.messages ?? []).map(m => m.text).join(' ')}`;
-    const bucket = detectTopicBucket(combinedText);
-    const proposedNextAction =
-      sellerSide && actionableSales && matchedOrg && ['client', 'prospect', 'mixed'].includes(orgProps?.orgRole)
-        ? desensitizeIntakeText(
-            `${bucket.nextAction ?? '跟进客户商务诉求并推进下一步方案确认'}（${desensitizeIntakeText(orgProps.name, 40) ?? '客户'}）`,
-            200,
-          )
-        : undefined;
-
-    results.set(entry.conv.rawKey, {
-      relationshipClass,
-      sellerSide,
-      actionableSales,
-      confidence,
-      classifierMode: 'jev_structured',
-      proposedNextAction,
-      triageReason: `Jev结构化判定 rel=${relationshipClass}, seller=${sellerVal.toFixed(2)}, opp=${oppVal.toFixed(2)}, delivery=${deliveryVal.toFixed(2)}`,
-    });
   }
-  return results;
+
+  const confidence = Math.round(relConf * 1000) / 10;
+  const combinedText = `${entry.conv?.subject ?? ''} ${(entry.conv?.messages ?? []).map(m => m.text).join(' ')}`;
+  const bucket = detectTopicBucket(combinedText);
+  const proposedNextAction =
+    sellerSide && actionableSales && matchedOrg && ['client', 'prospect', 'mixed'].includes(orgProps?.orgRole)
+      ? desensitizeIntakeText(
+          `${bucket.nextAction ?? '跟进客户商务诉求并推进下一步方案确认'}（${desensitizeIntakeText(orgProps.name, 40) ?? '客户'}）`,
+          200,
+        )
+      : undefined;
+
+  const downgradeNote = downgradedUnmatchedDelivery ? '（未匹配建档组织，已将delivery_issue降级）' : '';
+  return {
+    relationshipClass,
+    sellerSide,
+    actionableSales,
+    confidence,
+    classifierMode: 'jev_structured',
+    proposedNextAction,
+    triageReason: `Jev结构化判定 rel=${relationshipClass}, seller=${sellerVal.toFixed(2)}, opp=${oppVal.toFixed(2)}, delivery=${deliveryVal.toFixed(2)}${downgradeNote}`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2108,9 +2278,33 @@ export async function buildIntakePlan({
     const match = matchFoundryEntity(conv, graph);
     if (layer1.matched) {
       preEvaluated.push({ conv, match, classification: layer1.classification });
-    } else {
-      needsClassifier.push({ conv, match });
+      continue;
     }
+
+    const groupPreFilter = evaluateUnmatchedGroupPreFilter(conv, match);
+    if (groupPreFilter.matched) {
+      if (groupPreFilter.skipByDefault && !includeNoise) {
+        skippedPreFilter.push({
+          channel: conv.channel,
+          peerFingerprint,
+          peerLabel: desensitizeIntakeText(conv.peerName, 80) ?? '已过滤来源',
+          relationshipClass: groupPreFilter.classification.relationshipClass,
+          reason: groupPreFilter.reasonCode,
+        });
+        recordWatermark(
+          conv.channel,
+          peerFingerprint,
+          digest,
+          makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16)),
+          normalizeIsoTimestamp(conv.occurredAt),
+        );
+        continue;
+      }
+      preEvaluated.push({ conv, match, classification: groupPreFilter.classification });
+      continue;
+    }
+
+    needsClassifier.push({ conv, match });
   }
 
   let jevResults = new Map();
