@@ -42,6 +42,8 @@ const LAUNCHD_LABELS = {
   indexer: 'com.mandonothing.mdn-company.indexer',
 };
 
+const COMM_INTAKE_LAUNCHD_LABEL = 'com.mandonothing.mdn-company.comm-intake';
+
 const FORBIDDEN_PATH_FRAGMENTS = [
   '.gemini/antigravity-cli/worktrees',
   'swarm-local-resident',
@@ -85,7 +87,7 @@ function parseArgs(argv) {
     else if (arg === '--seed') opts.seedPath = resolve(argv[++i] ?? '');
     else if (arg === '--schema') opts.schema = String(argv[++i] ?? '').trim();
     else if (arg === '--skip-seed') opts.skipSeed = true;
-    else if (arg === '--skip-launchd') opts.skipLaunchd = true;
+    else if (arg === '--skip-launchd' || arg === '--no-launchd') opts.skipLaunchd = true;
     else throw new Error(`未知参数: ${arg}`);
   }
   if (opts.schema !== null && !PG_SCHEMA_RE.test(opts.schema)) {
@@ -178,6 +180,129 @@ function buildLaunchdPlist({ label, nodeBin, hostScript, role, homeDir, logsDir 
     <string>${xmlEscape(homedir())}</string>
     <key>MDN_COMPANY_HOME</key>
     <string>${xmlEscape(homeDir)}</string>
+    <key>PATH</key>
+    <string>${xmlEscape(pathEnv)}</string>
+  </dict>
+</dict>
+</plist>
+`;
+}
+
+function buildCommIntakeRunnerScript({ nodeBin, homeDir, publicUrl }) {
+  const nodeDir = dirname(nodeBin);
+  const home = homedir();
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export HOME="\${HOME:-${home}}"
+export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-${homeDir}}"
+export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-${publicUrl}}"
+export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
+export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+
+EXTRA_PATHS=(
+  "${nodeDir}"
+  "$HOME/.local/bin"
+  "/opt/homebrew/bin"
+  "/usr/local/bin"
+  "$HOME/.hermes/node/bin"
+  "$HOME/.bun/bin"
+  "$HOME/.volta/bin"
+)
+if [[ -d "$HOME/.nvm/versions/node" ]]; then
+  for d in "$HOME"/.nvm/versions/node/*/bin; do
+    if [[ -d "$d" ]]; then
+      EXTRA_PATHS+=("$d")
+    fi
+  done
+fi
+for p in "\${EXTRA_PATHS[@]}"; do
+  if [[ -d "$p" && ":\${PATH:-}:" != *":$p:"* ]]; then
+    PATH="$p:\${PATH:-}"
+  fi
+done
+export PATH
+
+NODE_BIN="${nodeBin}"
+if [[ ! -x "$NODE_BIN" ]]; then
+  NODE_BIN="$(command -v node)"
+fi
+
+exec "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/collect-comm-intake.mjs" \\
+  --apply \\
+  --checkpoint "$MDN_COMPANY_HOME/state/comm-intake-checkpoint.json" \\
+  "$@"
+`;
+}
+
+function buildCommIntakeLaunchdPlist({ label, runnerPath, homeDir, logsDir, publicUrl, nodeBin }) {
+  const home = homedir();
+  const pathEnv = [
+    dirname(nodeBin),
+    join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+    '/usr/bin',
+    '/bin',
+  ].join(':');
+  const calendarIntervals = [];
+  for (const weekday of [1, 2, 3, 4, 5]) {
+    for (const hour of [9, 12, 15, 18]) {
+      calendarIntervals.push({ weekday, hour, minute: 0 });
+    }
+  }
+  for (const weekday of [0, 6]) {
+    for (const hour of [0, 8, 16]) {
+      calendarIntervals.push({ weekday, hour, minute: 0 });
+    }
+  }
+  const intervalsXml = calendarIntervals
+    .map(
+      slot => `    <dict>
+      <key>Weekday</key>
+      <integer>${slot.weekday}</integer>
+      <key>Hour</key>
+      <integer>${slot.hour}</integer>
+      <key>Minute</key>
+      <integer>${slot.minute}</integer>
+    </dict>`,
+    )
+    .join('\n');
+
+  const logPath = join(logsDir, 'comm-intake.log');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${xmlEscape(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${xmlEscape(runnerPath)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${xmlEscape(homeDir)}</string>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StartCalendarInterval</key>
+  <array>
+${intervalsXml}
+  </array>
+  <key>StandardOutPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEscape(logPath)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${xmlEscape(home)}</string>
+    <key>MDN_COMPANY_HOME</key>
+    <string>${xmlEscape(homeDir)}</string>
+    <key>MDN_GATEWAY_URL</key>
+    <string>${xmlEscape(publicUrl)}</string>
     <key>PATH</key>
     <string>${xmlEscape(pathEnv)}</string>
   </dict>
@@ -1082,7 +1207,12 @@ async function main() {
   const runtimeSyncDst = join(runtimeSyncDir, 'sync-crm-state.mjs');
   const runtimeSubmitSalesSignalDst = join(runtimeSyncDir, 'submit-sales-signal.mjs');
   const runtimeSalesLookupDst = join(runtimeSyncDir, 'sales-lookup.mjs');
+  const runtimeCommIntakeDst = join(runtimeSyncDir, 'collect-comm-intake.mjs');
+  const runtimeCommIntakeRunnerDst = join(runtimeDir, 'run-comm-intake.sh');
   const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
+
+  const nodeBin = process.execPath;
+  assertNoTempWorktreeRef('nodeBin', nodeBin);
 
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
   await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyPath);
@@ -1091,6 +1221,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-crm-state.mjs'), runtimeSyncDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'submit-sales-signal.mjs'), runtimeSubmitSalesSignalDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), runtimeSalesLookupDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimePolicyPath, 0o644);
   await chmod(runtimeOsdkDst, 0o644);
@@ -1098,6 +1229,15 @@ async function main() {
   await chmod(runtimeSyncDst, 0o755);
   await chmod(runtimeSubmitSalesSignalDst, 0o700);
   await chmod(runtimeSalesLookupDst, 0o700);
+  await chmod(runtimeCommIntakeDst, 0o700);
+
+  const commIntakeRunnerContent = buildCommIntakeRunnerScript({
+    nodeBin,
+    homeDir: opts.homeDir,
+    publicUrl,
+  });
+  assertNoTempWorktreeRef('runtime/run-comm-intake.sh', commIntakeRunnerContent);
+  await writePrivateFile(runtimeCommIntakeRunnerDst, commIntakeRunnerContent, 0o700);
 
   try {
     await lstat(runtimeImplLink);
@@ -1114,6 +1254,7 @@ async function main() {
   assertNoTempWorktreeRef('runtime/sync/sync-crm-state.mjs', await readFile(runtimeSyncDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/submit-sales-signal.mjs', await readFile(runtimeSubmitSalesSignalDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/sales-lookup.mjs', await readFile(runtimeSalesLookupDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/collect-comm-intake.mjs', await readFile(runtimeCommIntakeDst, 'utf8'));
 
   // 5. Load Foundry 0.8.1 engine helpers and start/reuse persistent PostgreSQL 17 container
   const fromEngine = rel => import(pathToFileURL(resolve(opts.engineDir, rel)).href);
@@ -1237,29 +1378,14 @@ async function main() {
     await db.close();
   }
 
-  // 7. Generate and load macOS launchd plists (gateway, worker, indexer)
+  // 7. Generate and load macOS launchd plists (gateway, worker, indexer + scheduled comm-intake)
   const launchAgentsDir = join(homedir(), 'Library', 'LaunchAgents');
   const plistPaths = {};
   if (!opts.skipLaunchd) {
     await mkdir(launchAgentsDir, { recursive: true });
     const uid = process.getuid();
-    const nodeBin = process.execPath;
-    assertNoTempWorktreeRef('nodeBin', nodeBin);
 
-    for (const [role, label] of Object.entries(LAUNCHD_LABELS)) {
-      const plistPath = join(launchAgentsDir, `${label}.plist`);
-      const plistXml = buildLaunchdPlist({
-        label,
-        nodeBin,
-        hostScript: runtimeHostDst,
-        role,
-        homeDir: opts.homeDir,
-        logsDir,
-      });
-      assertNoTempWorktreeRef(label, plistXml);
-      await writePrivateFile(plistPath, plistXml, 0o600);
-      plistPaths[role] = plistPath;
-
+    const loadLaunchdPlist = async (label, plistPath) => {
       try {
         execFileSync('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' });
       } catch {
@@ -1277,7 +1403,37 @@ async function main() {
         }
       }
       assert(bootstrapped, `无法加载 launchd 服务 ${label}`);
+    };
+
+    for (const [role, label] of Object.entries(LAUNCHD_LABELS)) {
+      const plistPath = join(launchAgentsDir, `${label}.plist`);
+      const plistXml = buildLaunchdPlist({
+        label,
+        nodeBin,
+        hostScript: runtimeHostDst,
+        role,
+        homeDir: opts.homeDir,
+        logsDir,
+      });
+      assertNoTempWorktreeRef(label, plistXml);
+      await writePrivateFile(plistPath, plistXml, 0o600);
+      plistPaths[role] = plistPath;
+      await loadLaunchdPlist(label, plistPath);
     }
+
+    const commIntakePlistPath = join(launchAgentsDir, `${COMM_INTAKE_LAUNCHD_LABEL}.plist`);
+    const commIntakePlistXml = buildCommIntakeLaunchdPlist({
+      label: COMM_INTAKE_LAUNCHD_LABEL,
+      runnerPath: runtimeCommIntakeRunnerDst,
+      homeDir: opts.homeDir,
+      logsDir,
+      publicUrl,
+      nodeBin,
+    });
+    assertNoTempWorktreeRef(COMM_INTAKE_LAUNCHD_LABEL, commIntakePlistXml);
+    await writePrivateFile(commIntakePlistPath, commIntakePlistXml, 0o600);
+    plistPaths.commIntake = commIntakePlistPath;
+    await loadLaunchdPlist(COMM_INTAKE_LAUNCHD_LABEL, commIntakePlistPath);
   }
 
   // 8. Wait for Gateway /health and verify /workbench/ returns 200 when launchd or seeding is active
@@ -1339,6 +1495,8 @@ async function main() {
       runtimeSyncPath: runtimeSyncDst,
       runtimeSubmitSalesSignalPath: runtimeSubmitSalesSignalDst,
       runtimeSalesLookupPath: runtimeSalesLookupDst,
+      runtimeCommIntakePath: runtimeCommIntakeDst,
+      runtimeCommIntakeRunnerPath: runtimeCommIntakeRunnerDst,
       runtimeImplementationLink: runtimeImplLink,
       logsDir,
       stateDir,

@@ -1,0 +1,2733 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  DEFAULT_OWNER_PERSON_ID,
+  assertNoSensitiveLeakage,
+  sanitizeText,
+  scanSensitiveLeakage,
+} from './sync-crm-state.mjs';
+
+const execFileAsync = promisify(execFile);
+
+export const VALID_CHANNELS = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'];
+export const VALID_RELATIONSHIP_CLASSES = new Set([
+  'existing_client',
+  'lead',
+  'vendor_partner',
+  'delivery_issue',
+  'ads',
+  'personal',
+  'service',
+  'internal',
+  'ambiguous',
+  'unknown',
+]);
+export const VALID_CLASSIFIER_MODES = new Set([
+  'deterministic_rule',
+  'override_rule',
+  'jev_structured',
+  'manual',
+]);
+export const NON_BUSINESS_CLASSES = new Set(['ads', 'personal', 'service', 'internal']);
+export const TERMINAL_OPP_STAGES = new Set(['won', 'lost']);
+export const ONTOLOGY_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
+export const DEFAULT_WINDOW_HOURS = 48;
+export const DEFAULT_OVERRIDES_PATH = join(homedir(), '.hermes', 'state', 'crm-triage-overrides.json');
+export const DEFAULT_KNOWN_CONTACTS_PATH = join(homedir(), '.hermes', 'state', 'crm-known-contacts.json');
+export const DEFAULT_GWS_BRIDGE_PATH = join(
+  homedir(),
+  '.hermes',
+  'skills',
+  'productivity',
+  'google-workspace',
+  'scripts',
+  'gws_bridge.py',
+);
+export const DEFAULT_HERMES_ENV_PATH = join(homedir(), '.hermes', '.env');
+export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
+
+const FEISHU_SELF_OPEN_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
+const FEISHU_HERMES_DM_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
+const WECHAT_TOP_N_MSG = 8;
+const MAX_FEISHU_PAGES = 100;
+const MAX_MAIL_PAGES = 50;
+const MAX_QUERY_PAGES = 100;
+
+const WECHAT_SYSTEM_NAMES = [
+  '服务通知',
+  'notifymessage',
+  '订阅号',
+  '服务号',
+  '微信团队',
+  '文件传输助手',
+  '微信支付',
+  '腾讯新闻',
+  '折叠',
+  '微信运动',
+];
+
+const INTERNAL_COLLEAGUE_EXACT_NAMES = new Set(['qi', 'qy', 'sheng']);
+const EXCLUDED_CONTACT_NAMES = new Set(['魏蕙玲']);
+
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'qq.com',
+  'foxmail.com',
+  '163.com',
+  '126.com',
+  'yeah.net',
+  'sina.com',
+  'sina.cn',
+  'sohu.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'yahoo.com',
+  'proton.me',
+  'protonmail.com',
+  'feishu.cn',
+  'larksuite.com',
+  'mandonothing.com',
+]);
+
+const BULK_SENDER_RE =
+  /^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon|postmaster|notifications?|newsletter|bounce|billing|receipts?|alerts?|automated|system|daemon|support[-_.]?bot)(?:[+._-]|@)/i;
+
+const BULK_DOMAIN_RE =
+  /(?:^|\.)(?:cursor\.com|cursor\.sh|alipay\.com|aliyun\.com|alibabacloud\.com|stripe\.com|github\.com|gitlab\.com|vercel\.com|cloudflare\.com|amazonaws\.com|accounts\.google\.com|mailchimp\.com|sendgrid\.net|hubspotmail\.com|substack\.com|feishu\.cn|larksuite\.com|apple\.com|tencent\.com)$/i;
+
+const BULK_SUBJECT_RE =
+  /newsletter|webinar|delivery status notification|automatic reply|out of office|undeliverable|unsubscribe|verify your|verification code|security alert|billing statement|payment receipt|invoice available|未送达|退信|自动回复|验证码|登录验证码|安全提醒|登录提醒|账单通知|扣费通知|消费提醒|续费提醒|云监控告警|到期提醒|订阅确认/i;
+
+const AUTO_ACK_RE = /we (?:have )?received your (?:email|request)|您的邮件已收到|系统自动回复/i;
+
+const MAIL_QUOTE_RE =
+  /^(?:\s*>.*|\s*On .+wrote:\s*|\s*From:\s.+|\s*发件人[：:].+|\s*-{2,}.*(?:Original Message|原始邮件).*|\s*_{5,}\s*)$/im;
+
+const SUPPLIER_ANNOUNCEMENT_RE =
+  /限流|维护公告|服务通知|停机维护|系统升级公告|接口升级|API\s*变更|版本下线|费率调整|配额调整|平台公告|服务变更通知|rate\s*limit\s*(?:notice|policy)|maintenance\s*(?:window|notice)|service\s*(?:announcement|notice|disruption)|deprecation\s*notice/i;
+
+const DELIVERY_FAULT_RE =
+  /故障|报错|不可用|崩溃|线上异常|生产异常|生产故障|服务中断|接口超时|无法访问|无法登录|500\s*错误|502|503|504|outage|incident|production\s*(?:bug|issue|down)|critical\s*error|service\s*down/i;
+
+const SALES_INTENT_RE =
+  /报价|SOW|试点|方案|联调|需求|演示|合同|推进|立项|预算|排期|签约|续约|二期|Phase\s*\d|POC|评估|报价单|合作方案|商务推进|AI\s*转型|Agent|Ontology|工作坊|workshop|proposal|quote|pricing|pilot|contract|statement\s*of\s*work|follow[- ]?up|next\s*step|下一步|约时间|拉会/i;
+
+const AD_PITCH_RE =
+  /卖酒|卖茶|代开发票|低价贷款|微商|限时优惠|免费领取|刷单|招商加盟|群发推广|促销活动|优惠券|promotional\s*offer|limited[- ]time\s*discount|cold\s*outreach/i;
+
+const PERSONAL_CASUAL_RE =
+  /周末吃饭|约饭|聚餐|生日快乐|旅游攻略|打球|电影票|快递到了|外卖|剪头发|理发|物业费/i;
+
+const VENDOR_PURCHASE_RE =
+  /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
+
+const CORP_SUFFIX_RE =
+  /(?:信息技术|科技发展|网络科技|智能科技|国际物流|物流|科技|信息|集团|股份|控股)?有限公司$|\b(?:international|technology|technologies|holdings?|group|limited|ltd|inc|corp|corporation|llc|co)\b\.?/gi;
+
+const CORP_SHORT_SUFFIX_RE = /(?:国际物流|信息技术|智能科技|网络科技|科技发展|物流|科技|集团|控股)$/;
+
+const TOPIC_BUCKETS = [
+  { key: 'pilot-sow', re: /SOW|试点|pilot|POC|Phase\s*\d|二期/i, nextAction: '跟进试点范围与 SOW 方案确认' },
+  { key: 'pricing-quote', re: /报价|pricing|quote|预算|合同|签约|续约/i, nextAction: '跟进报价单与合同条款确认' },
+  { key: 'solution-demo', re: /方案|演示|demo|工作坊|workshop|proposal|需求|评估/i, nextAction: '跟进方案评审与演示排期' },
+  { key: 'integration', re: /联调|对接|接入|部署|排期|立项/i, nextAction: '跟进技术联调与推进排期' },
+  { key: 'delivery-issue', re: DELIVERY_FAULT_RE, nextAction: null },
+  { key: 'followup', re: /推进|下一步|next\s*step|follow[- ]?up|约时间|拉会/i, nextAction: '跟进客户最新反馈并确认下一步推进节点' },
+];
+
+// ---------------------------------------------------------------------------
+// Utility & Hashing Helpers
+// ---------------------------------------------------------------------------
+
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function compact(obj) {
+  return Object.fromEntries(
+    Object.entries(obj).filter(([, value]) => {
+      if (value === undefined || value === null) return false;
+      if (typeof value === 'string' && value.trim().length === 0) return false;
+      return true;
+    }),
+  );
+}
+
+function safeHashHex(seed, length = 16, prefix = '') {
+  let salt = 0;
+  for (;;) {
+    const raw = salt === 0 ? seed : `${seed}#s${salt}`;
+    const hex = sha256Hex(raw).slice(0, length);
+    const candidate = `${prefix}${hex}`;
+    if (scanSensitiveLeakage(candidate).length === 0) {
+      return candidate;
+    }
+    salt += 1;
+  }
+}
+
+export function makePeerFingerprint(channel, identity) {
+  const normalized = `${channel}|${String(identity || 'unknown').trim().toLowerCase()}`;
+  return safeHashHex(normalized, 16, 'peer-');
+}
+
+export function makeSafeSourceId(channel, rawThreadRef, latestRef) {
+  const chPrefix = String(channel || 'comm').replace(/[^a-z0-9]+/gi, '-').toLowerCase();
+  const partA = safeHashHex(`${channel}|thread|${rawThreadRef || 'default'}`, 12);
+  const partB = safeHashHex(`${channel}|msg|${latestRef || rawThreadRef || 'default'}`, 12);
+  const candidate = `${chPrefix}-${partA}-${partB}`;
+  if (scanSensitiveLeakage(candidate).length === 0) return candidate;
+  return safeHashHex(`${channel}|${rawThreadRef}|${latestRef}|safe`, 24, `${chPrefix}-`);
+}
+
+export function makeSafeKey(parts, fallbackPrefix = 'intake') {
+  const tokens = parts
+    .map(p =>
+      String(p ?? '')
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^[-._]+|[-._]+$/g, ''),
+    )
+    .filter(Boolean);
+  const base = tokens.join('-').replace(/-{2,}/g, '-');
+  const suffix = safeHashHex(parts.map(String).join('|'), 10);
+  let candidate = base ? `${base.slice(0, 66)}-${suffix}` : `${fallbackPrefix}-${suffix}`;
+  candidate = candidate.replace(/^[^A-Za-z0-9]+/, '');
+  if (!candidate || !/^[A-Za-z0-9]/.test(candidate)) {
+    candidate = `${fallbackPrefix}-${suffix}`;
+  }
+  candidate = candidate.slice(0, 80);
+  if (!ONTOLOGY_KEY_RE.test(candidate) || scanSensitiveLeakage(candidate).length > 0) {
+    return safeHashHex(parts.map(String).join('|'), 16, `${fallbackPrefix}-`);
+  }
+  return candidate;
+}
+
+export function buildIngestRequestId(channel, sourceId, projectKey) {
+  const digest = createHash('sha256')
+    .update(JSON.stringify([channel, sourceId, projectKey]))
+    .digest('hex');
+  return `comm-intake-${digest}`;
+}
+
+export function normalizeIsoTimestamp(raw, fallbackIso = new Date().toISOString()) {
+  if (raw === undefined || raw === null || raw === '') return fallbackIso;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const ms = raw > 1e11 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? fallbackIso : d.toISOString();
+  }
+  const str = String(raw).trim();
+  if (!str) return fallbackIso;
+  if (/^\d{10,13}$/.test(str)) {
+    const num = Number(str);
+    const ms = num > 1e11 ? num : num * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? fallbackIso : d.toISOString();
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(str)) {
+    return str;
+  }
+  const parsed = Date.parse(str);
+  if (Number.isFinite(parsed)) {
+    return new Date(parsed).toISOString();
+  }
+  return fallbackIso;
+}
+
+function formatOffsetIso(date, offsetMinutes = 480) {
+  const shifted = new Date(date.getTime() + offsetMinutes * 60_000);
+  const pad = n => String(n).padStart(2, '0');
+  const y = shifted.getUTCFullYear();
+  const m = pad(shifted.getUTCMonth() + 1);
+  const d = pad(shifted.getUTCDate());
+  const hh = pad(shifted.getUTCHours());
+  const mm = pad(shifted.getUTCMinutes());
+  const ss = pad(shifted.getUTCSeconds());
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Strict Layer 4 PII Desensitization & Invariant Guard
+// ---------------------------------------------------------------------------
+
+export function desensitizeIntakeText(value, maxLength = 240, fallback = undefined) {
+  if (value === undefined || value === null) return fallback;
+  let text = String(value);
+  // Strip quoted email threads before sanitization
+  const quoteIdx = text.search(MAIL_QUOTE_RE);
+  if (quoteIdx > 0) {
+    text = text.slice(0, quoteIdx);
+  }
+  // Strip URLs (including query params, authuser emails, tokens)
+  text = text.replace(/https?:\/\/[^\s<>)"']+/gi, '[链接已脱敏]');
+  // Strip angle-bracketed emails or message IDs like <foo@bar.com>
+  text = text.replace(/<[^>\s]+@[^>\s]+>/g, '[邮箱已脱敏]');
+  // Strip WeChat / Feishu / phone / email tokens
+  text = text.replace(/微信(?:号)?\s*[:：]?\s*[A-Za-z0-9._-]{4,}/gi, '微信[已脱敏]');
+  text = text.replace(/\bwxid_[A-Za-z0-9_-]+/gi, '[wxid已脱敏]');
+  text = text.replace(/\bou_[A-Za-z0-9_-]+/g, '[feishu_open_id已脱敏]');
+  text = text.replace(/\boc_[A-Za-z0-9_-]+/g, '[feishu_chat_id已脱敏]');
+  text = text.replace(/[A-Za-z0-9_-]+@chatroom/gi, '[chatroom已脱敏]');
+  text = text.replace(/\+?\d{1,3}[-\s]\d{3,4}[-\s]\d{4,}/g, '[电话已脱敏]');
+  text = text.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[手机号已脱敏]');
+  text = text.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[邮箱已脱敏]');
+  // Strip inline bearer/api keys or secret tokens
+  text = text.replace(/\b(?:sk|pk|mdn|ghp|xox[baprs])[-_][A-Za-z0-9_-]{12,}\b/gi, '[凭证已脱敏]');
+  text = text.replace(/[\r\n\t]+/g, ' ');
+  const cleaned = sanitizeText(text, maxLength);
+  return cleaned ?? fallback;
+}
+
+export function validateIntakeInputInvariants(input, opportunityOwnerMap = null) {
+  if (!input || typeof input !== 'object') {
+    throw new Error('CommunicationIntake payload must be an object');
+  }
+  if (!VALID_CHANNELS.includes(input.channel)) {
+    throw new Error(`Invalid channel: ${input.channel}`);
+  }
+  if (!VALID_RELATIONSHIP_CLASSES.has(input.relationshipClass)) {
+    throw new Error(`Invalid relationshipClass: ${input.relationshipClass}`);
+  }
+  if (!VALID_CLASSIFIER_MODES.has(input.classifierMode)) {
+    throw new Error(`Invalid classifierMode: ${input.classifierMode}`);
+  }
+  if (!ONTOLOGY_KEY_RE.test(input.projectKey)) {
+    throw new Error(`Invalid projectKey format (must match ${ONTOLOGY_KEY_RE}): ${input.projectKey}`);
+  }
+  if (!ONTOLOGY_KEY_RE.test(input.peerFingerprint) || !/^peer-[0-9a-f]{16}$/.test(input.peerFingerprint)) {
+    throw new Error(`Invalid peerFingerprint format: ${input.peerFingerprint}`);
+  }
+  if (typeof input.confidence !== 'number' || !Number.isFinite(input.confidence) || input.confidence < 0 || input.confidence > 100) {
+    throw new Error(`Invalid confidence: ${input.confidence}`);
+  }
+  if (input.matchedOpportunity) {
+    if (!input.matchedOrganization) {
+      throw new Error('Invariant violation: matchedOpportunity requires matchedOrganization');
+    }
+    if (opportunityOwnerMap && opportunityOwnerMap.has(input.matchedOpportunity.id)) {
+      const ownerOrgId = opportunityOwnerMap.get(input.matchedOpportunity.id);
+      if (ownerOrgId !== input.matchedOrganization.id) {
+        throw new Error(
+          `Invariant violation: matchedOpportunity ${input.matchedOpportunity.id} belongs to ${ownerOrgId}, not ${input.matchedOrganization.id}`,
+        );
+      }
+    }
+  }
+  const hasRev = input.targetOpportunityRevision !== undefined;
+  const hasOppAndAction = Boolean(input.matchedOpportunity && input.proposedNextAction);
+  if (hasRev !== hasOppAndAction) {
+    throw new Error(
+      'Invariant violation: targetOpportunityRevision MUST be present iff BOTH matchedOpportunity AND proposedNextAction are present',
+    );
+  }
+  if (hasRev && (!Number.isInteger(input.targetOpportunityRevision) || input.targetOpportunityRevision < 1)) {
+    throw new Error(`Invalid targetOpportunityRevision: ${input.targetOpportunityRevision}`);
+  }
+  assertNoSensitiveLeakage(input, `IngestCommunicationIntake:${input.sourceId}`);
+  return input;
+}
+
+// ---------------------------------------------------------------------------
+// Environment PATH Expansion & Process Execution (LaunchAgent Safe)
+// ---------------------------------------------------------------------------
+
+export function buildAugmentedEnv(baseEnv = process.env) {
+  const home = homedir();
+  const candidates = [
+    join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    join(home, '.hermes', 'node', 'bin'),
+    join(home, '.bun', 'bin'),
+    join(home, '.volta', 'bin'),
+  ];
+
+  // Dynamically discover nvm node versions (newest first) without shell globbing
+  const nvmDir = join(home, '.nvm', 'versions', 'node');
+  if (existsSync(nvmDir)) {
+    try {
+      const entries = readdirSync(nvmDir)
+        .filter(name => !name.startsWith('.'))
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const ver of entries) {
+        candidates.push(join(nvmDir, ver, 'bin'));
+      }
+    } catch {
+      // Ignore unreadable nvm directory
+    }
+  }
+
+  const currentParts = String(baseEnv.PATH ?? '')
+    .split(':')
+    .filter(Boolean);
+  const existingSet = new Set(currentParts);
+  const prepend = [];
+  for (const dir of candidates) {
+    if (existingSet.has(dir)) continue;
+    try {
+      if (existsSync(dir) && statSync(dir).isDirectory()) {
+        prepend.push(dir);
+        existingSet.add(dir);
+      }
+    } catch {
+      // Skip inaccessible dir
+    }
+  }
+
+  return {
+    ...baseEnv,
+    PATH: [...prepend, ...currentParts].join(':'),
+    LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+    LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+  };
+}
+
+async function execCommandJson(cmd, args, { env, timeoutMs = 90_000, retries = 1 } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const { stdout } = await execFileAsync(cmd, args, {
+        encoding: 'utf8',
+        maxBuffer: 25 * 1024 * 1024,
+        timeout: timeoutMs,
+        env,
+      });
+      const text = String(stdout ?? '').trim();
+      if (!text) throw new Error(`${cmd} returned empty output`);
+      return JSON.parse(text);
+    } catch (error) {
+      lastError = error;
+      if (attempt < retries) {
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+      }
+    }
+  }
+  const msg = lastError instanceof Error ? lastError.message : String(lastError);
+  throw new Error(`${cmd} ${args.slice(0, 2).join(' ')} failed: ${desensitizeIntakeText(msg, 200) ?? 'error'}`);
+}
+
+// ---------------------------------------------------------------------------
+// Email Parsing Helpers (Addresses, MIME, HTML Stripping, Quoted Replies)
+// ---------------------------------------------------------------------------
+
+function extractEmailsAndNames(headerValues) {
+  const emails = new Set();
+  const names = [];
+  for (const raw of headerValues) {
+    if (!raw || typeof raw !== 'string') continue;
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const angle = trimmed.match(/^(.*?)<([^<>\s]+@[^<>\s]+)>/);
+      if (angle) {
+        const displayName = angle[1].replace(/^["'\s]+|["'\s]+$/g, '').trim();
+        const email = angle[2].trim().toLowerCase();
+        emails.add(email);
+        if (displayName) names.push(displayName);
+      } else {
+        const bare = trimmed.match(/([^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)/);
+        if (bare) {
+          emails.add(bare[1].trim().toLowerCase());
+        } else {
+          names.push(trimmed.replace(/^["'\s]+|["'\s]+$/g, ''));
+        }
+      }
+    }
+  }
+  return { emails: [...emails].sort(), names: [...new Set(names)].filter(Boolean) };
+}
+
+function extractDomainsFromEmails(emails) {
+  const domains = new Set();
+  for (const email of emails) {
+    const at = email.lastIndexOf('@');
+    if (at <= 0) continue;
+    const domain = email.slice(at + 1).toLowerCase().trim();
+    if (domain && !PUBLIC_EMAIL_DOMAINS.has(domain)) {
+      domains.add(domain);
+    }
+  }
+  return [...domains].sort();
+}
+
+function decodeHtmlEntities(html) {
+  return html
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCodePoint(Number(num)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
+}
+
+function stripAuthoredEmailBody(body) {
+  if (!body || typeof body !== 'string') return '';
+  const cut = body.split(MAIL_QUOTE_RE, 1)[0] ?? '';
+  return cut.replace(/\s+/g, ' ').trim().slice(0, 1200);
+}
+
+function decodeBase64Url(data) {
+  const normalized = String(data).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  return Buffer.from(normalized + pad, 'base64').toString('utf8');
+}
+
+export function extractGmailBody(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const stack = [payload];
+  let htmlFallback = null;
+  while (stack.length > 0) {
+    const part = stack.pop();
+    if (!part || typeof part !== 'object' || part.filename) continue;
+    const mime = String(part.mimeType ?? '').toLowerCase();
+    const data = part.body?.data;
+    if (data && (mime === 'text/plain' || mime === 'text/html')) {
+      const decoded = decodeBase64Url(data);
+      if (mime === 'text/plain') {
+        return stripAuthoredEmailBody(decoded);
+      }
+      htmlFallback = decoded;
+    }
+    if (mime.startsWith('multipart/') && Array.isArray(part.parts)) {
+      for (let i = part.parts.length - 1; i >= 0; i -= 1) {
+        stack.push(part.parts[i]);
+      }
+    }
+  }
+  if (htmlFallback) {
+    let cleaned = htmlFallback.split(/<blockquote\b|<div[^>]*\bgmail_quote\b/i, 1)[0] ?? '';
+    cleaned = cleaned.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
+    cleaned = decodeHtmlEntities(cleaned.replace(/<[^>]+>/g, ' '));
+    return stripAuthoredEmailBody(cleaned);
+  }
+  return '';
+}
+
+function isBulkEmail({ senders = [], subject = '', headers = {}, body = '' }) {
+  if (senders.some(s => BULK_SENDER_RE.test(s))) return true;
+  if (
+    senders.some(s => {
+      const domain = s.split('@')[1] ?? '';
+      return BULK_DOMAIN_RE.test(domain);
+    })
+  ) {
+    return true;
+  }
+  if (BULK_SUBJECT_RE.test(subject)) return true;
+  if (headers['list-id'] || headers['list-unsubscribe']) return true;
+  const prec = String(headers.precedence ?? '').toLowerCase();
+  if (prec === 'bulk' || prec === 'list' || prec === 'junk') return true;
+  const autoSub = String(headers['auto-submitted'] ?? 'no')
+    .split(';', 1)[0]
+    .trim()
+    .toLowerCase();
+  if (autoSub && autoSub !== 'no') {
+    if (autoSub !== 'auto-generated' || !SALES_INTENT_RE.test(body) || AUTO_ACK_RE.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// 4 Real Channel Collectors (Isolated, Zero Raw Shell Injection)
+// ---------------------------------------------------------------------------
+
+async function collectWechatChannel({ startMs, nowIso, env }) {
+  const warnings = [];
+  const parsed = await execCommandJson('wx', ['sessions', '--json', '-n', '200'], {
+    env,
+    timeoutMs: 90_000,
+    retries: 1,
+  });
+  const sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sessions) ? parsed.sessions : null;
+  if (!sessions) {
+    throw new Error('wx sessions returned unexpected JSON shape');
+  }
+
+  const conversations = [];
+  for (const s of sessions) {
+    if (!s || typeof s !== 'object') continue;
+    const chatType = String(s.chat_type ?? '').toLowerCase();
+    if (chatType === 'official_account' || chatType === 'folded' || chatType === 'system') continue;
+    const chatName = String(s.chat ?? '');
+    if (WECHAT_SYSTEM_NAMES.some(sys => chatName.includes(sys))) continue;
+    const user = String(s.username || s.chat || '').trim();
+    if (!user || user.startsWith('brand') || user.startsWith('gh_')) continue;
+
+    const sessionTsIso = s.timestamp ? normalizeIsoTimestamp(s.timestamp, nowIso) : nowIso;
+    const sessionMs = Date.parse(sessionTsIso);
+    if (s.timestamp && Number.isFinite(sessionMs) && sessionMs < startMs) continue;
+
+    const msgs = [];
+    try {
+      const historyJson = await execCommandJson('wx', ['history', user, '--json', '-n', String(WECHAT_TOP_N_MSG)], {
+        env,
+        timeoutMs: 45_000,
+        retries: 0,
+      });
+      let arr = historyJson?.messages ?? historyJson?.history ?? [];
+      if ((!Array.isArray(arr) || arr.length === 0) && historyJson && typeof historyJson === 'object') {
+        for (const val of Object.values(historyJson)) {
+          if (Array.isArray(val)) {
+            arr = val;
+            break;
+          }
+        }
+      }
+      for (const m of (Array.isArray(arr) ? arr : []).slice(-WECHAT_TOP_N_MSG)) {
+        const text = String(m?.content ?? m?.text ?? '').trim();
+        if (!text) continue;
+        msgs.push({
+          id: String(m.id ?? m.message_id ?? m.timestamp ?? ''),
+          sender: String(m.sender ?? m.from ?? ''),
+          senderId: String(m.sender_id ?? m.from_id ?? ''),
+          text,
+          occurredAt: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
+          direction: m.is_self || m.direction === 'outbound' ? 'outbound' : 'inbound',
+        });
+      }
+    } catch {
+      warnings.push(`wechat history unavailable for ${desensitizeIntakeText(chatName || 'session', 40)}`);
+    }
+
+    if (msgs.length === 0 && s.summary) {
+      msgs.push({
+        id: String(s.timestamp ?? 'summary'),
+        sender: chatName,
+        senderId: user,
+        text: String(s.summary).slice(0, 300),
+        occurredAt: sessionTsIso,
+        direction: 'inbound',
+      });
+    }
+    if (msgs.length === 0) continue;
+
+    const latestOccurredAt = msgs[msgs.length - 1]?.occurredAt ?? sessionTsIso;
+    conversations.push({
+      channel: 'wechat',
+      rawKey: `wx:${user}`,
+      rawSourceRef: user,
+      occurredAt: latestOccurredAt,
+      direction: msgs.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound',
+      peerName: chatName || user,
+      peerIds: [user],
+      peerDomains: [],
+      subject: chatName || '微信会话',
+      messages: msgs,
+      automated: false,
+      isGroup: Boolean(s.is_group || user.endsWith('@chatroom')),
+    });
+  }
+  return { items: conversations, warnings };
+}
+
+async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
+  const warnings = [];
+  const startIso = formatOffsetIso(startDate, 480);
+  const endIso = formatOffsetIso(endDate, 480);
+  const baseArgs = [
+    'im',
+    '+messages-search',
+    '--start',
+    startIso,
+    '--end',
+    endIso,
+    '--as',
+    'user',
+    '--format',
+    'json',
+    '--page-size',
+    '50',
+    '--no-reactions',
+  ];
+
+  const allMsgs = [];
+  let pageToken = null;
+  const seenTokens = new Set();
+  for (let page = 0; page < MAX_FEISHU_PAGES; page += 1) {
+    const args = pageToken ? [...baseArgs, '--page-token', pageToken] : baseArgs;
+    const parsed = await execCommandJson('lark-cli', args, { env, timeoutMs: 180_000, retries: 1 });
+    const data = parsed?.data;
+    if (!parsed || parsed.ok === false || !data || typeof data !== 'object') {
+      throw new Error('lark-cli im +messages-search returned error or invalid payload');
+    }
+    const items = Array.isArray(data.messages) ? data.messages : [];
+    allMsgs.push(...items);
+    const pagination = 'has_more' in data ? data : (parsed.meta ?? {});
+    if (!pagination.has_more) break;
+    pageToken = pagination.page_token;
+    if (!pageToken || seenTokens.has(pageToken)) {
+      throw new Error('lark-cli im +messages-search returned invalid pagination cursor');
+    }
+    seenTokens.add(pageToken);
+  }
+
+  const byChat = new Map();
+  for (const m of allMsgs) {
+    if (!m || typeof m !== 'object' || m.deleted) continue;
+    const chatId = String(m.chat_id ?? '').trim();
+    if (!chatId || chatId === FEISHU_HERMES_DM_CHAT_ID) continue;
+    const sender = m.sender ?? {};
+    const senderType = sender.sender_type;
+    const senderId = String(sender.id ?? '');
+    if (senderType && senderType !== 'user') continue;
+    if (senderId.startsWith('cli_')) continue;
+    if (!byChat.has(chatId)) byChat.set(chatId, []);
+    byChat.get(chatId).push(m);
+  }
+
+  const conversations = [];
+  for (const [chatId, arr] of byChat.entries()) {
+    const chatName = String(arr[0]?.chat_name ?? '').trim();
+    const partners = [];
+    const peerIds = new Set([chatId]);
+    for (const m of arr) {
+      const s = m.sender ?? {};
+      const sid = String(s.id ?? '');
+      const sname = String(s.name ?? '').trim();
+      if (sid && sid !== FEISHU_SELF_OPEN_ID) {
+        peerIds.add(sid);
+        if (sname && !partners.includes(sname)) partners.push(sname);
+      }
+    }
+
+    let displayName = chatName;
+    if (!displayName) {
+      displayName = partners[0] ? `飞书单聊·${partners[0]}` : '飞书单聊';
+    } else if (partners.length > 0) {
+      displayName = `${chatName}（${partners.slice(0, 4).join('、')}）`;
+    }
+
+    const recent = arr.slice(-WECHAT_TOP_N_MSG);
+    const msgs = [];
+    for (const m of recent) {
+      const s = m.sender ?? {};
+      const sid = String(s.id ?? '');
+      const isSelf = sid === FEISHU_SELF_OPEN_ID;
+      let content = m.content ?? '';
+      if (typeof content === 'string') {
+        try {
+          const parsedContent = JSON.parse(content);
+          if (parsedContent && typeof parsedContent.text === 'string') {
+            content = parsedContent.text;
+          }
+        } catch {
+          // Plain text content
+        }
+      } else if (content && typeof content === 'object' && typeof content.text === 'string') {
+        content = content.text;
+      }
+      const text = String(content ?? '').trim();
+      if (!text) continue;
+      msgs.push({
+        id: String(m.message_id ?? m.id ?? m.create_time ?? ''),
+        sender: String(s.name || (isSelf ? '我方' : '对方')),
+        senderId: sid,
+        text,
+        occurredAt: normalizeIsoTimestamp(m.create_time, nowIso),
+        direction: isSelf ? 'outbound' : 'inbound',
+      });
+    }
+    if (msgs.length === 0) continue;
+
+    conversations.push({
+      channel: 'feishu_im',
+      rawKey: `fs:${chatId}`,
+      rawSourceRef: chatId,
+      occurredAt: msgs[msgs.length - 1].occurredAt,
+      direction: msgs.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound',
+      peerName: displayName,
+      partnerNames: partners,
+      peerIds: [...peerIds],
+      peerDomains: [],
+      subject: chatName || partners[0] || '飞书会话',
+      messages: msgs,
+      automated: false,
+      isGroup: arr[0]?.chat_type === 'group',
+    });
+  }
+
+  return { items: conversations, warnings };
+}
+
+async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, nowIso, env }) {
+  const warnings = [];
+  const filterJson = JSON.stringify({
+    time_range: {
+      start_time: formatOffsetIso(startDate, 480),
+      end_time: formatOffsetIso(new Date(endDate.getTime() + 1000), 480),
+    },
+  });
+  const listed = new Map();
+  for (const [folder, direction] of [
+    ['SENT', 'outbound'],
+    ['INBOX', 'inbound'],
+  ]) {
+    let pageToken = null;
+    const seenTokens = new Set();
+    for (let page = 0; page < MAX_MAIL_PAGES; page += 1) {
+      const args = [
+        'mail',
+        '+triage',
+        '--as',
+        'user',
+        '--format',
+        'json',
+        '--max',
+        '100',
+        '--folder',
+        folder,
+        '--filter',
+        filterJson,
+        ...(pageToken ? ['--page-token', pageToken] : []),
+      ];
+      const resp = await execCommandJson('lark-cli', args, { env, timeoutMs: 90_000, retries: 1 });
+      if (!resp || resp.ok === false || resp.error) {
+        throw new Error(`lark-cli mail +triage (${folder}) failed`);
+      }
+      const messages = Array.isArray(resp.messages)
+        ? resp.messages
+        : Array.isArray(resp.data?.messages)
+          ? resp.data.messages
+          : null;
+      if (!messages) {
+        throw new Error(`lark-cli mail +triage (${folder}) returned incomplete list`);
+      }
+      for (const item of messages) {
+        if (item?.message_id && !listed.has(item.message_id)) {
+          listed.set(item.message_id, direction);
+        }
+      }
+      const hasMore = Boolean(resp.has_more ?? resp.data?.has_more);
+      if (!hasMore) break;
+      pageToken = resp.page_token ?? resp.data?.page_token;
+      if (!pageToken || seenTokens.has(pageToken)) {
+        throw new Error(`lark-cli mail +triage (${folder}) invalid pagination cursor`);
+      }
+      seenTokens.add(pageToken);
+    }
+  }
+
+  const ids = [...listed.keys()];
+  const byThread = new Map();
+  for (let offset = 0; offset < ids.length; offset += 20) {
+    const batch = ids.slice(offset, offset + 20);
+    const resp = await execCommandJson(
+      'lark-cli',
+      ['mail', '+messages', '--as', 'user', '--html=false', '--format', 'json', '--message-ids', batch.join(',')],
+      { env, timeoutMs: 90_000, retries: 1 },
+    );
+    const messages = resp?.data?.messages ?? resp?.messages ?? [];
+    if (!Array.isArray(messages)) {
+      throw new Error('lark-cli mail +messages returned invalid payload');
+    }
+    for (const m of messages) {
+      if (!m?.message_id) continue;
+      const occurredAt = normalizeIsoTimestamp(m.internal_date, nowIso);
+      const occurredMs = Date.parse(occurredAt);
+      if (Number.isFinite(occurredMs) && (occurredMs < startMs || occurredMs > endMs + 1000)) {
+        continue;
+      }
+      const direction = listed.get(m.message_id) ?? 'inbound';
+      const fromAddr = m.head_from?.mail_address ? [String(m.head_from.mail_address)] : [];
+      const fromName = String(m.head_from?.name ?? '').trim();
+      const recipientList = [];
+      for (const field of ['to', 'cc']) {
+        for (const a of m[field] ?? []) {
+          if (a?.mail_address) recipientList.push(String(a.mail_address));
+        }
+      }
+      const { emails: senders } = extractEmailsAndNames(fromAddr);
+      const { emails: recipients } = extractEmailsAndNames(recipientList);
+      const subject = String(m.subject ?? '').trim();
+      const body = stripAuthoredEmailBody(m.body_plain_text ?? '');
+      const automated = isBulkEmail({ senders, subject, body });
+      const threadKey = String(m.thread_id || m.message_id);
+      const externalEmails = direction === 'outbound'
+        ? recipients.filter(e => !e.endsWith('@mandonothing.com'))
+        : senders;
+      const peerLabelRaw =
+        fromName ||
+        (externalEmails[0] ? externalEmails[0].split('@')[0] : '') ||
+        subject ||
+        '飞书邮件联系人';
+
+      if (!byThread.has(threadKey)) {
+        byThread.set(threadKey, {
+          channel: 'feishu_mail',
+          rawKey: `fmail:${threadKey}`,
+          rawSourceRef: threadKey,
+          occurredAt,
+          direction,
+          peerName: peerLabelRaw,
+          peerIds: [...new Set([...senders, ...externalEmails])],
+          peerDomains: extractDomainsFromEmails([...senders, ...externalEmails]),
+          subject: subject || '飞书邮件主题',
+          messages: [],
+          automated,
+        });
+      }
+      const entry = byThread.get(threadKey);
+      entry.messages.push({
+        id: String(m.message_id),
+        sender: fromName || senders[0] || '发件人',
+        senderId: senders[0] || '',
+        text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
+        occurredAt,
+        direction,
+      });
+      if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
+      if (!automated) entry.automated = false;
+    }
+  }
+
+  return { items: [...byThread.values()], warnings };
+}
+
+async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso, env }) {
+  const warnings = [];
+  const bridge = process.env.MDN_GWS_BRIDGE || DEFAULT_GWS_BRIDGE_PATH;
+  const gmailCall = (methodParts, params) =>
+    execCommandJson(
+      'python3',
+      [bridge, 'gmail', 'users', ...methodParts, '--params', JSON.stringify({ userId: 'me', ...params })],
+      { env, timeoutMs: 90_000, retries: 2 },
+    );
+
+  const profile = await gmailCall(['getProfile'], {});
+  const mailbox = String(profile?.emailAddress ?? '').trim().toLowerCase();
+  if (!mailbox) {
+    throw new Error('Gmail getProfile failed to confirm mailbox address');
+  }
+
+  const query = `after:${Math.floor(startDate.getTime() / 1000) - 1} before:${Math.floor(endDate.getTime() / 1000) + 1} -in:spam -in:trash -in:drafts`;
+  const fetchedIds = new Set();
+  const byThread = new Map();
+  let pageToken = null;
+  const seenTokens = new Set();
+
+  for (let page = 0; page < MAX_MAIL_PAGES; page += 1) {
+    const resp = await gmailCall(['messages', 'list'], {
+      q: query,
+      maxResults: 100,
+      ...(pageToken ? { pageToken } : {}),
+    });
+    const listItems = Array.isArray(resp?.messages)
+      ? resp.messages
+      : resp?.resultSizeEstimate === 0
+        ? []
+        : null;
+    if (!listItems) {
+      throw new Error('Gmail messages list returned incomplete payload');
+    }
+
+    for (const item of listItems) {
+      const mid = String(item?.id ?? '');
+      if (!mid || fetchedIds.has(mid)) continue;
+      fetchedIds.add(mid);
+      const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
+      if (msg?.id !== mid || !msg?.payload) {
+        throw new Error(`Gmail messages get failed for ${mid}`);
+      }
+      const labels = new Set(msg.labelIds ?? []);
+      if (labels.has('DRAFT') || labels.has('SPAM') || labels.has('TRASH') || labels.has('CHAT')) {
+        continue;
+      }
+      const occurredAt = normalizeIsoTimestamp(msg.internalDate, nowIso);
+      const occurredMs = Date.parse(occurredAt);
+      if (Number.isFinite(occurredMs) && (occurredMs < startMs || occurredMs > endMs + 1000)) {
+        continue;
+      }
+
+      const headers = {};
+      for (const h of msg.payload.headers ?? []) {
+        if (h?.name) headers[String(h.name).toLowerCase()] = String(h.value ?? '');
+      }
+      const subject = String(headers.subject ?? '').trim();
+      const body = extractGmailBody(msg.payload);
+      const fromInfo = extractEmailsAndNames([headers.from ?? '']);
+      const toInfo = extractEmailsAndNames([headers.to ?? '', headers.cc ?? '']);
+      const direction = labels.has('SENT') ? 'outbound' : 'inbound';
+      const externalEmails = direction === 'outbound'
+        ? toInfo.emails.filter(e => e !== mailbox)
+        : fromInfo.emails.filter(e => e !== mailbox);
+      const automated = isBulkEmail({ senders: fromInfo.emails, subject, headers, body });
+      const threadKey = String(msg.threadId || mid);
+      const peerLabelRaw =
+        (direction === 'inbound' ? fromInfo.names[0] : toInfo.names[0]) ||
+        (externalEmails[0] ? externalEmails[0].split('@')[0] : '') ||
+        subject ||
+        'Gmail联系人';
+
+      if (!byThread.has(threadKey)) {
+        byThread.set(threadKey, {
+          channel: 'gmail',
+          rawKey: `gmail:${threadKey}`,
+          rawSourceRef: threadKey,
+          occurredAt,
+          direction,
+          peerName: peerLabelRaw,
+          peerIds: [...new Set([...fromInfo.emails, ...externalEmails])],
+          peerDomains: extractDomainsFromEmails([...fromInfo.emails, ...externalEmails]),
+          subject: subject || 'Gmail邮件主题',
+          messages: [],
+          automated,
+        });
+      }
+      const entry = byThread.get(threadKey);
+      entry.messages.push({
+        id: mid,
+        sender: fromInfo.names[0] || fromInfo.emails[0] || '发件人',
+        senderId: fromInfo.emails[0] || '',
+        text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
+        occurredAt,
+        direction,
+      });
+      if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
+      if (!automated) entry.automated = false;
+    }
+
+    pageToken = resp.nextPageToken;
+    if (!pageToken) break;
+    if (seenTokens.has(pageToken)) {
+      throw new Error('Gmail messages list returned invalid pagination cursor');
+    }
+    seenTokens.add(pageToken);
+  }
+
+  return { items: [...byThread.values()], warnings };
+}
+
+// ---------------------------------------------------------------------------
+// Fixture Normalization (Zero External CLI Calls)
+// ---------------------------------------------------------------------------
+
+function normalizeFixtureConversation(raw, fallbackChannel, nowIso) {
+  const channel = raw.channel ?? fallbackChannel;
+  const messagesRaw = Array.isArray(raw.messages) && raw.messages.length > 0
+    ? raw.messages
+    : [
+        {
+          id: String(raw.messageId ?? raw.id ?? raw.sourceId ?? 'm1'),
+          sender: String(raw.sender ?? raw.peerName ?? raw.fromName ?? ''),
+          senderId: String(raw.senderId ?? raw.fromAddress ?? ''),
+          text: String(raw.text ?? raw.body ?? raw.summary ?? raw.subject ?? '').trim(),
+          occurredAt: normalizeIsoTimestamp(raw.occurredAt ?? raw.timestamp, nowIso),
+          direction: raw.direction ?? 'inbound',
+        },
+      ];
+  const messages = messagesRaw.map((m, idx) =>
+    typeof m === 'string'
+      ? {
+          id: `m${idx + 1}`,
+          sender: String(raw.peerName ?? ''),
+          senderId: '',
+          text: m,
+          occurredAt: normalizeIsoTimestamp(raw.occurredAt ?? raw.timestamp, nowIso),
+          direction: raw.direction ?? 'inbound',
+        }
+      : {
+          id: String(m.id ?? m.message_id ?? `m${idx + 1}`),
+          sender: String(m.sender ?? m.from ?? raw.peerName ?? ''),
+          senderId: String(m.senderId ?? m.sender_id ?? ''),
+          text: String(m.text ?? m.content ?? m.body ?? '').trim(),
+          occurredAt: normalizeIsoTimestamp(m.occurredAt ?? m.timestamp ?? raw.occurredAt, nowIso),
+          direction: m.direction ?? (m.is_self ? 'outbound' : 'inbound'),
+        },
+  );
+
+  const rawKey =
+    raw.rawKey ??
+    (channel === 'wechat'
+      ? `wx:${raw.username ?? raw.peerId ?? raw.id ?? raw.peerName ?? 'unknown'}`
+      : channel === 'feishu_im'
+        ? `fs:${raw.chatId ?? raw.chat_id ?? raw.id ?? 'unknown'}`
+        : channel === 'feishu_mail'
+          ? `fmail:${raw.threadId ?? raw.thread_id ?? raw.messageId ?? raw.id ?? 'unknown'}`
+          : `gmail:${raw.threadId ?? raw.thread_id ?? raw.messageId ?? raw.id ?? 'unknown'}`);
+
+  const senderAddresses = Array.isArray(raw.senderAddresses)
+    ? raw.senderAddresses
+    : raw.fromAddress
+      ? [raw.fromAddress]
+      : raw.from
+        ? extractEmailsAndNames([raw.from]).emails
+        : [];
+  const recipientAddresses = Array.isArray(raw.recipientAddresses)
+    ? raw.recipientAddresses
+    : raw.to
+      ? extractEmailsAndNames([raw.to]).emails
+      : [];
+  const peerIds = [
+    ...new Set([
+      ...(Array.isArray(raw.peerIds) ? raw.peerIds : []),
+      ...(raw.username ? [raw.username] : []),
+      ...(raw.peerId ? [raw.peerId] : []),
+      ...(raw.chatId ? [raw.chatId] : []),
+      ...senderAddresses,
+      ...recipientAddresses,
+    ].filter(Boolean).map(String)),
+  ];
+  const peerDomains = [
+    ...new Set([
+      ...(Array.isArray(raw.peerDomains) ? raw.peerDomains : []),
+      ...extractDomainsFromEmails([...senderAddresses, ...recipientAddresses]),
+    ].filter(Boolean)),
+  ];
+  const subject = String(raw.subject ?? raw.chatName ?? raw.peerName ?? '').trim();
+  const bodyJoined = messages.map(m => m.text).join(' ');
+  const headers = raw.headers && typeof raw.headers === 'object' ? raw.headers : {};
+  const automated =
+    Boolean(raw.automated) ||
+    ((channel === 'feishu_mail' || channel === 'gmail') &&
+      isBulkEmail({ senders: senderAddresses, subject, headers, body: bodyJoined }));
+
+  return {
+    channel,
+    rawKey,
+    rawSourceRef: String(raw.rawSourceRef ?? raw.threadId ?? raw.chatId ?? raw.username ?? raw.id ?? rawKey),
+    occurredAt: normalizeIsoTimestamp(raw.occurredAt ?? messages[messages.length - 1]?.occurredAt, nowIso),
+    direction: raw.direction ?? (messages.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound'),
+    peerName: String(raw.peerName ?? raw.chatName ?? raw.fromName ?? subject ?? '外部联系人'),
+    partnerNames: Array.isArray(raw.partnerNames) ? raw.partnerNames : [],
+    peerIds,
+    peerDomains,
+    subject: subject || String(raw.peerName ?? '沟通记录'),
+    messages,
+    automated,
+    isGroup: Boolean(raw.isGroup),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1: Overrides, Frozen Known Contacts & Hard-Excluded Rules
+// ---------------------------------------------------------------------------
+
+async function loadOptionalJson(filePath) {
+  if (!filePath) return null;
+  try {
+    const raw = await readFile(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function normalizeNameForMatch(value) {
+  let s = String(value ?? '').trim();
+  if (/^A{2,}/i.test(s)) {
+    s = s.replace(/^[A-Za-z]{1,6}[\s._-]*/, '');
+  }
+  return s.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+}
+
+function mapLegacyRelToClass(rawRel, why = '') {
+  const rel = String(rawRel ?? '').trim().toLowerCase();
+  if (VALID_RELATIONSHIP_CLASSES.has(rel)) return rel;
+  if (rel === 'known') {
+    return /服务|客服|物业|律师|法务/i.test(why) ? 'service' : 'personal';
+  }
+  if (rel === 'spam' || rel === 'promo' || rel === 'marketing') return 'ads';
+  if (rel === 'friend' || rel === 'family') return 'personal';
+  if (rel === 'colleague' || rel === 'team') return 'internal';
+  if (rel === 'vendor' || rel === 'partner' || rel === 'supplier') return 'vendor_partner';
+  if (rel === 'client' || rel === 'customer') return 'existing_client';
+  return 'ads';
+}
+
+function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = {}) {
+  // 1) Check manual overrides (exact rawKey or peerId match)
+  const candidateOverrideKeys = [conv.rawKey];
+  if (conv.channel === 'wechat') {
+    for (const pid of conv.peerIds ?? []) candidateOverrideKeys.push(`wx:${pid}`);
+  } else if (conv.channel === 'feishu_im') {
+    for (const pid of conv.peerIds ?? []) candidateOverrideKeys.push(`fs:${pid}`);
+  }
+  for (const key of candidateOverrideKeys) {
+    const ov = overrides?.[key];
+    if (ov && typeof ov === 'object') {
+      const rawRel = String(ov.rel ?? '').toLowerCase();
+      if (rawRel === 'incrm') break; // Let Layer 2 live Foundry graph match it
+      const mappedClass = mapLegacyRelToClass(ov.rel, ov.why);
+      const isNonBusiness = NON_BUSINESS_CLASSES.has(mappedClass);
+      return {
+        matched: true,
+        skipByDefault: isNonBusiness,
+        reasonCode: 'override_rule',
+        classification: {
+          relationshipClass: mappedClass,
+          sellerSide: !isNonBusiness && (mappedClass === 'lead' || mappedClass === 'existing_client'),
+          actionableSales: !isNonBusiness && (mappedClass === 'lead' || mappedClass === 'existing_client'),
+          confidence: 95,
+          classifierMode: 'override_rule',
+          triageReason: desensitizeIntakeText(`人工裁决规则命中：${ov.why || mappedClass}`, 220),
+        },
+      };
+    }
+  }
+
+  // 2) Check frozen known-contacts archive (by_wxid)
+  const byWxid = knownContacts?.by_wxid && typeof knownContacts.by_wxid === 'object' ? knownContacts.by_wxid : knownContacts;
+  if (conv.channel === 'wechat' && byWxid && typeof byWxid === 'object') {
+    for (const pid of conv.peerIds ?? []) {
+      const entry = byWxid[pid];
+      if (entry && typeof entry === 'object' && entry.archive === true) {
+        const mappedClass = mapLegacyRelToClass(entry.rel || 'known', entry.why || '');
+        return {
+          matched: true,
+          skipByDefault: true,
+          reasonCode: 'known_contacts_archived',
+          classification: {
+            relationshipClass: mappedClass,
+            sellerSide: false,
+            actionableSales: false,
+            confidence: 95,
+            classifierMode: 'override_rule',
+            triageReason: desensitizeIntakeText(`已归档联系人快照命中：${entry.why || '非商务往来'}`, 220),
+          },
+        };
+      }
+    }
+  }
+
+  // 3) Hard-excluded internal colleagues & personal legal counsel
+  const rawPeerCandidates = [
+    conv.peerName,
+    ...(conv.partnerNames ?? []),
+    ...conv.messages.filter(m => m.direction === 'inbound').map(m => m.sender),
+  ].filter(Boolean);
+
+  for (const name of rawPeerCandidates) {
+    const cleaned = String(name).replace(/^飞书单聊·/, '').trim();
+    const norm = normalizeNameForMatch(cleaned);
+    if (INTERNAL_COLLEAGUE_EXACT_NAMES.has(norm)) {
+      return {
+        matched: true,
+        skipByDefault: true,
+        reasonCode: 'hard_rule_internal_colleague',
+        classification: {
+          relationshipClass: 'internal',
+          sellerSide: false,
+          actionableSales: false,
+          confidence: 95,
+          classifierMode: 'deterministic_rule',
+          triageReason: '硬规则过滤：内部同事日常沟通，非外部销售线索',
+        },
+      };
+    }
+    for (const excluded of EXCLUDED_CONTACT_NAMES) {
+      if (cleaned.includes(excluded)) {
+        return {
+          matched: true,
+          skipByDefault: true,
+          reasonCode: 'hard_rule_excluded_contact',
+          classification: {
+            relationshipClass: 'service',
+            sellerSide: false,
+            actionableSales: false,
+            confidence: 95,
+            classifierMode: 'deterministic_rule',
+            triageReason: '硬规则过滤：已排除法务/生活服务联系人，非销售线索',
+          },
+        };
+      }
+    }
+  }
+
+  // 4) Hard-excluded bulk / automated / verification / newsletter / billing notifications
+  const allText = `${conv.subject ?? ''} ${conv.messages.map(m => m.text).join(' ')}`;
+  const hasBulkSender = (conv.peerIds ?? []).some(id => {
+    const lower = String(id).toLowerCase();
+    if (!lower.includes('@')) return false;
+    const domain = lower.split('@')[1] ?? '';
+    return BULK_SENDER_RE.test(lower) || BULK_DOMAIN_RE.test(domain);
+  });
+  if (conv.automated || hasBulkSender || BULK_SUBJECT_RE.test(conv.subject ?? '')) {
+    const isAd = /newsletter|webinar|unsubscribe|促销|优惠/i.test(allText);
+    return {
+      matched: true,
+      skipByDefault: true,
+      reasonCode: 'hard_rule_bulk_automated',
+      classification: {
+        relationshipClass: isAd ? 'ads' : 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        triageReason: '硬规则过滤：批量自动邮件/验证码/账单或平台系统通知',
+      },
+    };
+  }
+
+  return { matched: false, skipByDefault: false };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Live Foundry Graph Entity Matching
+// ---------------------------------------------------------------------------
+
+function extractOrgSearchTokens(org) {
+  const p = org.properties ?? org;
+  const rawNames = [
+    p.name,
+    p.legalName,
+    ...(Array.isArray(p.aliases) ? p.aliases : []),
+  ].filter(v => typeof v === 'string' && v.trim().length > 0);
+
+  const tokens = new Set();
+  for (const raw of rawNames) {
+    // Split multi-alias names separated by / or ｜ or （...）
+    const parts = [raw, ...raw.split(/[/｜|]/g)];
+    for (const part of parts) {
+      const strippedParens = part.replace(/[（(][^）)]*[）)]/g, '').trim();
+      const withoutLtd = strippedParens.replace(CORP_SUFFIX_RE, '').trim();
+      const shortCore = withoutLtd.replace(CORP_SHORT_SUFFIX_RE, '').trim();
+      const variants = [part, strippedParens, withoutLtd];
+      if (/^[\u4e00-\u9fff]{2,}$/.test(shortCore)) {
+        variants.push(shortCore);
+      }
+      for (const variant of variants) {
+        const norm = normalizeNameForMatch(variant);
+        if (!norm) continue;
+        const hasCjk = /[\u4e00-\u9fff]/.test(norm);
+        if ((hasCjk && norm.length >= 2) || (!hasCjk && norm.length >= 3)) {
+          tokens.add(norm);
+        }
+      }
+    }
+  }
+  return [...tokens];
+}
+
+function tokenMatchesText(token, haystackRaw, haystackNorm) {
+  if (!token) return false;
+  const hasCjk = /[\u4e00-\u9fff]/.test(token);
+  if (hasCjk) {
+    return haystackNorm.includes(token);
+  }
+  // ASCII/Latin token: require word boundary so "nova" doesn't match "innovation"
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i').test(haystackRaw);
+}
+
+function pickBestActiveOpportunity(opportunities, searchRaw, searchNorm) {
+  const active = opportunities.filter(opp => {
+    const stage = (opp.properties ?? opp).stage;
+    return !TERMINAL_OPP_STAGES.has(stage);
+  });
+  if (active.length === 0) return null;
+  if (active.length === 1) return active[0];
+
+  let best = null;
+  let bestScore = 0;
+  let tie = false;
+  for (const opp of active) {
+    const oppName = String((opp.properties ?? opp).name ?? '');
+    const words = oppName
+      .split(/[\s\-_/｜|（）()，,。.：:]+/)
+      .map(w => normalizeNameForMatch(w))
+      .filter(w => w.length >= 2);
+    let score = 0;
+    for (const w of words) {
+      if (tokenMatchesText(w, searchRaw, searchNorm)) score += w.length;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = opp;
+      tie = false;
+    } else if (score > 0 && score === bestScore) {
+      tie = true;
+    }
+  }
+  return bestScore > 0 && !tie ? best : null;
+}
+
+export function matchFoundryEntity(conversation, graph) {
+  const organizations = graph?.organizations ?? [];
+  const persons = graph?.persons ?? [];
+  const opportunities = graph?.opportunities ?? [];
+  const personOrgIds = graph?.personOrgIds ?? new Map();
+  const opportunityOrgIds = graph?.opportunityOrgIds ?? new Map();
+
+  if (organizations.length === 0) {
+    return {
+      matchedOrganization: null,
+      matchedOpportunity: null,
+      matchedPerson: null,
+      matchSource: 'no_graph',
+      ambiguous: false,
+      candidateOrgIds: [],
+    };
+  }
+
+  const orgById = new Map();
+  const orgTokens = new Map();
+  for (const org of organizations) {
+    const id = org.ref?.id ?? org.id;
+    if (!id) continue;
+    const confirmationState = (org.properties ?? org).confirmationState;
+    if (confirmationState === 'superseded' || confirmationState === 'revoked') continue;
+    orgById.set(id, org);
+    orgTokens.set(id, extractOrgSearchTokens(org));
+  }
+
+  const oppsByOrgId = new Map();
+  for (const opp of opportunities) {
+    const oppId = opp.ref?.id ?? opp.id;
+    const orgId =
+      (opportunityOrgIds instanceof Map ? opportunityOrgIds.get(oppId) : opportunityOrgIds?.[oppId]) ??
+      opp.organizationId ??
+      opp.properties?.organizationId ??
+      null;
+    if (!orgId) continue;
+    if (!oppsByOrgId.has(orgId)) oppsByOrgId.set(orgId, []);
+    oppsByOrgId.get(orgId).push(opp);
+  }
+
+  const peerHeaderRaw = [
+    conversation.peerName,
+    ...(conversation.partnerNames ?? []),
+    conversation.subject,
+    ...(conversation.peerDomains ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const peerHeaderNorm = normalizeNameForMatch(peerHeaderRaw);
+
+  const fullTextRaw = `${peerHeaderRaw} ${(conversation.messages ?? []).map(m => m.text).join(' ')}`;
+  const fullTextNorm = normalizeNameForMatch(fullTextRaw);
+
+  // Score organizations by evidence tier (header/domain > person_unique_org > body_mention > multi_org)
+  const orgScores = new Map();
+  const addScore = (orgId, tier, token, reason) => {
+    const tokenLen = String(token ?? '').length;
+    const prev = orgScores.get(orgId);
+    if (!prev || tier > prev.tier || (tier === prev.tier && tokenLen > prev.tokenLen)) {
+      orgScores.set(orgId, { tier, tokenLen, token: String(token ?? ''), reason });
+    }
+  };
+
+  for (const [orgId, tokens] of orgTokens.entries()) {
+    const org = orgById.get(orgId);
+    const p = org.properties ?? org;
+    if (p.orgRole === 'internal') continue; // Never match internal company ManDoNothing as external customer org
+
+    for (const token of tokens) {
+      // Check peerName / subject / email domain root
+      if (tokenMatchesText(token, peerHeaderRaw, peerHeaderNorm)) {
+        addScore(orgId, 100, token, 'org_header_or_domain');
+      } else if (
+        (conversation.peerDomains ?? []).some(dom => {
+          const domRoot = normalizeNameForMatch(dom.split('.')[0]);
+          return domRoot.length >= 3 && (token.includes(domRoot) || domRoot.includes(token));
+        })
+      ) {
+        addScore(orgId, 95, token, 'org_email_domain');
+      } else if (tokenMatchesText(token, fullTextRaw, fullTextNorm)) {
+        addScore(orgId, 60, token, 'org_body_mention');
+      }
+    }
+  }
+
+  // Also check Person name match -> linked Organization(s)
+  let matchedPerson = null;
+  const peerPersonNorms = [
+    conversation.peerName,
+    ...(conversation.partnerNames ?? []),
+    ...(conversation.messages ?? []).filter(m => m.direction === 'inbound').map(m => m.sender),
+  ]
+    .map(v => normalizeNameForMatch(String(v ?? '').replace(/^飞书单聊·/, '')))
+    .filter(v => v.length >= 2);
+
+  for (const person of persons) {
+    const pid = person.ref?.id ?? person.id;
+    const pname = normalizeNameForMatch((person.properties ?? person).name);
+    if (!pid || !pname || pname.length < 2) continue;
+    if (pid === DEFAULT_OWNER_PERSON_ID) continue;
+    if (peerPersonNorms.includes(pname)) {
+      matchedPerson = person;
+      const linkedOrgIds =
+        (personOrgIds instanceof Map ? personOrgIds.get(pid) : personOrgIds?.[pid]) ??
+        person.organizationIds ??
+        [];
+      const externalOrgIds = [...linkedOrgIds].filter(oid => {
+        const org = orgById.get(oid);
+        return org && (org.properties ?? org).orgRole !== 'internal';
+      });
+      if (externalOrgIds.length === 1) {
+        addScore(externalOrgIds[0], 90, pname, 'person_unique_org');
+      } else if (externalOrgIds.length > 1) {
+        for (const oid of externalOrgIds) {
+          addScore(oid, 50, pname, 'person_multi_org_ambiguous');
+        }
+      }
+    }
+  }
+
+  const ranked = [...orgScores.entries()].sort(
+    (a, b) => b[1].tier - a[1].tier || b[1].tokenLen - a[1].tokenLen || a[0].localeCompare(b[0]),
+  );
+  if (ranked.length === 0) {
+    return {
+      matchedOrganization: null,
+      matchedOpportunity: null,
+      matchedPerson,
+      matchSource: 'unmatched',
+      ambiguous: false,
+      candidateOrgIds: [],
+    };
+  }
+
+  const [topOrgId, topMeta] = ranked[0];
+  const sameTopTier = ranked.filter(([, meta]) => meta.tier === topMeta.tier);
+  if (sameTopTier.length > 1) {
+    // Allow a strict superstring token match (e.g. "滴滴出行" over "滴滴") to win unambiguously,
+    // while disjoint co-mentioned organizations (e.g. "AlphaCorp" & "BetaCorp") remain ambiguous!
+    const topIsStrictSuperstring =
+      topMeta.token.length > 0 &&
+      sameTopTier.slice(1).every(([, meta]) => meta.token.length > 0 && topMeta.token !== meta.token && topMeta.token.includes(meta.token));
+    if (!topIsStrictSuperstring) {
+      return {
+        matchedOrganization: null,
+        matchedOpportunity: null,
+        matchedPerson,
+        matchSource: 'ambiguous_tie',
+        ambiguous: true,
+        candidateOrgIds: sameTopTier.map(([id]) => id),
+      };
+    }
+  }
+
+  const matchedOrganization = orgById.get(topOrgId);
+  const ownedOpps = oppsByOrgId.get(topOrgId) ?? [];
+  const matchedOpportunity = pickBestActiveOpportunity(ownedOpps, fullTextRaw, fullTextNorm);
+
+  return {
+    matchedOrganization,
+    matchedOpportunity,
+    matchedPerson,
+    matchSource: topMeta.reason,
+    ambiguous: false,
+    candidateOrgIds: ranked.slice(0, 3).map(([id]) => id),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 3: Structured Classification (Deterministic Rules + Optional Jev)
+// ---------------------------------------------------------------------------
+
+function detectTopicBucket(text) {
+  for (const bucket of TOPIC_BUCKETS) {
+    if (bucket.re.test(text)) return bucket;
+  }
+  return { key: 'general', nextAction: null };
+}
+
+export function classifyConversationRules(conversation, matchResult = {}) {
+  const combinedText = `${conversation.subject ?? ''} ${(conversation.messages ?? []).map(m => m.text).join(' ')}`;
+  const matchedOrg = matchResult?.matchedOrganization ?? null;
+  const orgProps = matchedOrg ? (matchedOrg.properties ?? matchedOrg) : null;
+  const matchedOpp = matchResult?.matchedOpportunity ?? null;
+  const isAmbiguous = Boolean(matchResult?.ambiguous);
+
+  // 1) Supplier / platform maintenance & rate-limit announcements -> service (non-seller)
+  if (SUPPLIER_ANNOUNCEMENT_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'service',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 92,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '命中供应商/平台限流或维护公告规则，自动归类为非卖方服务通知',
+    };
+  }
+
+  // 2) Active-client delivery / production fault -> delivery_issue (escalated, NOT a sales lead)
+  const isClientOrg =
+    orgProps && (orgProps.orgRole === 'client' || orgProps.orgRole === 'mixed' || orgProps.customerStatus === 'signed');
+  if (isClientOrg && DELIVERY_FAULT_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'delivery_issue',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 88,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '已签约客户反馈交付/技术故障或异常，转交付会诊处理而非创建商机',
+    };
+  }
+
+  // 3) Matched internal org
+  if (orgProps?.orgRole === 'internal') {
+    return {
+      relationshipClass: 'internal',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 95,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '归属内部组织，归类为内部沟通',
+    };
+  }
+
+  // 4) Cold ads / marketing spam (when not matched to an active client/prospect)
+  if (!matchedOrg && AD_PITCH_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'ads',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 90,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '命中单向推广/营销广告特征，自动归类为广告噪音',
+    };
+  }
+
+  // 5) Vendor / partner orgs (unless dual-role mixed)
+  if (orgProps && (orgProps.orgRole === 'vendor' || orgProps.orgRole === 'partner')) {
+    return {
+      relationshipClass: 'vendor_partner',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 84,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: `匹配组织角色为 ${orgProps.orgRole}，归类为供应商/合作方往来`,
+    };
+  }
+
+  if (!matchedOrg && VENDOR_PURCHASE_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'vendor_partner',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 80,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '命中采购/付款/供应商往来特征，我方非卖方',
+    };
+  }
+
+  const hasSalesIntent = SALES_INTENT_RE.test(combinedText);
+  const bucket = detectTopicBucket(combinedText);
+
+  // 6) Ambiguous multi-org candidate -> escalate to Decision
+  if (isAmbiguous) {
+    return {
+      relationshipClass: 'ambiguous',
+      sellerSide: hasSalesIntent,
+      actionableSales: hasSalesIntent,
+      confidence: 55,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '匹配到多个候选组织存在归属歧义，需人工会诊确认归户',
+    };
+  }
+
+  // 7) Matched client / prospect / mixed org
+  if (orgProps && ['client', 'prospect', 'mixed'].includes(orgProps.orgRole)) {
+    const isChurned = orgProps.customerStatus === 'churned';
+    const relClass = orgProps.orgRole === 'client' || orgProps.customerStatus === 'signed' ? 'existing_client' : 'lead';
+    if (isChurned && !hasSalesIntent) {
+      return {
+        relationshipClass: relClass,
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 78,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageReason: '已流失客户无明确复购/商机推进意向，自动归档',
+      };
+    }
+
+    if (hasSalesIntent) {
+      const orgLabel = desensitizeIntakeText(orgProps.name, 40) ?? '客户';
+      const nextStepBase = bucket.nextAction ?? '跟进客户商务诉求并推进下一步方案确认';
+      const proposedNextAction = desensitizeIntakeText(`${nextStepBase}（${orgLabel}）`, 200);
+      return {
+        relationshipClass: relClass,
+        sellerSide: true,
+        actionableSales: true,
+        confidence: matchedOpp ? 90 : 86,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction,
+        triageReason: matchedOpp
+          ? '匹配建档客户及活跃商机且命中报价/方案/推进意图，移交商机自动化'
+          : '匹配建档客户且命中卖方商务/报价/试点意图，移交商机自动化',
+      };
+    }
+
+    if (matchedOpp) {
+      return {
+        relationshipClass: relClass,
+        sellerSide: true,
+        actionableSales: false,
+        confidence: 65,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageReason: '匹配到建档客户与活跃商机，但消息缺少明确商务推进动作，待会诊核验',
+      };
+    }
+
+    return {
+      relationshipClass: relClass,
+      sellerSide: true,
+      actionableSales: false,
+      confidence: 60,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '匹配建档客户常规沟通，未检测到明确商机动作',
+    };
+  }
+
+  // 8) Unmatched peer with explicit sales / inquiry keywords -> lead without matchedOrganization (Automate escalates to Decision)
+  if (hasSalesIntent) {
+    return {
+      relationshipClass: 'lead',
+      sellerSide: true,
+      actionableSales: true,
+      confidence: 68,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '检测到潜在卖方询价/方案/合作线索，但尚未匹配建档客户组织，需人工归户',
+    };
+  }
+
+  // 9) Personal / casual chat
+  if (!matchedOrg && PERSONAL_CASUAL_RE.test(combinedText)) {
+    return {
+      relationshipClass: 'personal',
+      sellerSide: false,
+      actionableSales: false,
+      confidence: 85,
+      classifierMode: 'deterministic_rule',
+      proposedNextAction: undefined,
+      triageReason: '命中私人日常闲聊特征，非商务线索',
+    };
+  }
+
+  // 10) Unmatched unknown / ambiguous
+  return {
+    relationshipClass: 'unknown',
+    sellerSide: false,
+    actionableSales: false,
+    confidence: 50,
+    classifierMode: 'deterministic_rule',
+    proposedNextAction: undefined,
+    triageReason: '未匹配建档实体且未命中明确商务或噪音规则，留待会诊确认',
+  };
+}
+
+async function loadJevApiKey() {
+  const fromEnv = process.env.TYPESAFE_API_KEY?.trim() || process.env.JEV_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const content = await readFile(DEFAULT_HERMES_ENV_PATH, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (line.startsWith('TYPESAFE_API_KEY=') || line.startsWith('JEV_API_KEY=')) {
+        const val = line.slice(line.indexOf('=') + 1).trim().replace(/^["']|["']$/g, '');
+        if (val) return val;
+      }
+    }
+  } catch {
+    // Missing ~/.hermes/.env
+  }
+  return null;
+}
+
+async function classifyBatchWithJev(entries, apiKey) {
+  const stateItems = [];
+  const questions = {};
+  const keyMap = new Map();
+
+  for (const entry of entries) {
+    const qk = sha256Hex(entry.conv.rawKey).slice(0, 24);
+    keyMap.set(entry.conv.rawKey, qk);
+    const safeLabel = desensitizeIntakeText(entry.conv.peerName, 60) ?? '联系人';
+    const safeMsgs = (entry.conv.messages ?? [])
+      .slice(-6)
+      .map(m => desensitizeIntakeText(m.text, 200))
+      .filter(Boolean);
+    stateItems.push({
+      id: qk,
+      channel: entry.conv.channel,
+      peer: safeLabel,
+      matchedOrgRole: entry.match.matchedOrganization
+        ? (entry.match.matchedOrganization.properties ?? entry.match.matchedOrganization).orgRole
+        : null,
+      messages: safeMsgs,
+    });
+    questions[`rel_${qk}`] = {
+      type: 'choice',
+      instructions: `会话「${safeLabel}」与我方（ManDoNothing）的关系属于哪一类？`,
+      criteria: {
+        existing_client: '已签约客户（商务推进、续约、增购或日常客户沟通）',
+        lead: '潜在客户 / 新商机线索',
+        vendor_partner: '供应商 / 渠道 / 合作方（我方采购或平级分工合作）',
+        delivery_issue: '已签约客户反馈的交付故障、系统报错或生产问题',
+        ads: '单向广告 / 营销推广 / 刷屏推销',
+        personal: '私人朋友日常闲聊',
+        service: '生活服务、平台公告、限流或维护通知',
+        internal: '内部同事或团队沟通',
+        ambiguous: '商务性质但归属或意图存在歧义',
+        unknown: '信息不足无法判断',
+      },
+    };
+    questions[`seller_${qk}`] = {
+      type: 'noul',
+      instructions: `会话「${safeLabel}」中我方（ManDoNothing）是否为卖方/服务提供方？`,
+    };
+    questions[`opp_${qk}`] = {
+      type: 'noul',
+      instructions: `会话「${safeLabel}」中是否存在可推进的具体商务/销售机会（报价、SOW、试点、方案、签约或明确下一步）？`,
+    };
+    questions[`delivery_${qk}`] = {
+      type: 'noul',
+      instructions: `会话「${safeLabel}」是否在报告已交付系统的故障、报错或生产事故？`,
+    };
+  }
+
+  const res = await fetch(JEV_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      state: JSON.stringify({ background: 'MDNCompany 跨渠道商务线索分类（已脱敏）', conversations: stateItems }),
+      model: 'jev-latest',
+      questions,
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Jev API HTTP ${res.status}`);
+  }
+  const resp = await res.json();
+  const answers = resp?.answers;
+  if (!answers || typeof answers !== 'object') {
+    throw new Error('Jev API returned invalid answers envelope');
+  }
+
+  const results = new Map();
+  const isValidUnitNumber = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+
+  for (const entry of entries) {
+    const qk = keyMap.get(entry.conv.rawKey);
+    const relAns = answers[`rel_${qk}`];
+    const sellerVal = answers[`seller_${qk}`]?.noul;
+    const oppVal = answers[`opp_${qk}`]?.noul;
+    const deliveryVal = answers[`delivery_${qk}`]?.noul;
+    const relChoice = relAns?.choice;
+    const relConf = relAns?.confidence;
+
+    if (
+      !relAns ||
+      !VALID_RELATIONSHIP_CLASSES.has(relChoice) ||
+      !isValidUnitNumber(relConf) ||
+      !isValidUnitNumber(sellerVal) ||
+      !isValidUnitNumber(oppVal) ||
+      !isValidUnitNumber(deliveryVal)
+    ) {
+      continue; // Invalid entry falls back to deterministic rule classifier
+    }
+
+    const matchedOrg = entry.match.matchedOrganization;
+    const orgProps = matchedOrg ? (matchedOrg.properties ?? matchedOrg) : null;
+    const isClientOrg = orgProps && (orgProps.orgRole === 'client' || orgProps.customerStatus === 'signed');
+
+    let relationshipClass = relChoice;
+    let sellerSide = sellerVal >= 0.5;
+    let actionableSales = sellerSide && oppVal >= 0.55;
+    if (deliveryVal >= 0.65 && isClientOrg) {
+      relationshipClass = 'delivery_issue';
+      sellerSide = false;
+      actionableSales = false;
+    }
+
+    const confidence = Math.round(relConf * 1000) / 10;
+    const combinedText = `${entry.conv.subject ?? ''} ${(entry.conv.messages ?? []).map(m => m.text).join(' ')}`;
+    const bucket = detectTopicBucket(combinedText);
+    const proposedNextAction =
+      sellerSide && actionableSales && matchedOrg && ['client', 'prospect', 'mixed'].includes(orgProps?.orgRole)
+        ? desensitizeIntakeText(
+            `${bucket.nextAction ?? '跟进客户商务诉求并推进下一步方案确认'}（${desensitizeIntakeText(orgProps.name, 40) ?? '客户'}）`,
+            200,
+          )
+        : undefined;
+
+    results.set(entry.conv.rawKey, {
+      relationshipClass,
+      sellerSide,
+      actionableSales,
+      confidence,
+      classifierMode: 'jev_structured',
+      proposedNextAction,
+      triageReason: `Jev结构化判定 rel=${relationshipClass}, seller=${sellerVal.toFixed(2)}, opp=${oppVal.toFixed(2)}, delivery=${deliveryVal.toFixed(2)}`,
+    });
+  }
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// Core Pure Planner: buildIntakePlan
+// ---------------------------------------------------------------------------
+
+function computeConversationDigest(conv) {
+  const normalizedMsgs = (conv.messages ?? []).map(m => ({
+    id: String(m.id ?? ''),
+    occurredAt: String(m.occurredAt ?? ''),
+    direction: String(m.direction ?? ''),
+    text: String(m.text ?? ''),
+  }));
+  return sha256Hex(stableJson({ channel: conv.channel, subject: conv.subject ?? '', messages: normalizedMsgs }));
+}
+
+function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAULT_OWNER_PERSON_ID } = {}) {
+  const digest = computeConversationDigest(conv);
+  const latestMsg = conv.messages?.[conv.messages.length - 1];
+  const latestRef = `${latestMsg?.id || 'msg'}|${digest.slice(0, 16)}`;
+  const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+
+  const matchedOrg = match?.matchedOrganization ?? null;
+  const matchedOrgId = matchedOrg ? (matchedOrg.ref?.id ?? matchedOrg.id) : null;
+  const matchedOpp = matchedOrgId && match?.matchedOpportunity ? match.matchedOpportunity : null;
+  const matchedOppId = matchedOpp ? (matchedOpp.ref?.id ?? matchedOpp.id) : null;
+  const matchedOppRev = matchedOpp && Number.isInteger(matchedOpp.revision) && matchedOpp.revision >= 1
+    ? matchedOpp.revision
+    : null;
+
+  const combinedRaw = `${conv.subject ?? ''} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
+  const bucket = detectTopicBucket(combinedRaw);
+
+  let projectKey;
+  if (matchedOppId) {
+    projectKey = makeSafeKey([matchedOppId.replace(/^opp-/, 'opp')], 'opp');
+  } else if (matchedOrgId) {
+    projectKey = makeSafeKey([matchedOrgId.replace(/^org-/, 'org'), bucket.key], 'proj');
+  } else {
+    projectKey = makeSafeKey([conv.channel.replace('_', '-'), bucket.key, peerFingerprint.slice(5, 13)], 'intake');
+  }
+
+  // Deterministically pick a safe sourceId whose derived requestId, CommunicationIntake.id,
+  // and Evidence.id digests never contain accidental 11-digit CN mobile substrings.
+  let sourceId;
+  let requestId;
+  for (let salt = 0; ; salt += 1) {
+    const saltedLatestRef = salt === 0 ? latestRef : `${latestRef}#h${salt}`;
+    const candidateSourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, saltedLatestRef);
+    const candidateRequestId = buildIngestRequestId(conv.channel, candidateSourceId, projectKey);
+    const intakeDigest = candidateRequestId.slice('comm-intake-'.length);
+    const derivedIds = [candidateSourceId, candidateRequestId, `comm-in-${intakeDigest}`];
+    if (matchedOrgId) {
+      const evDigest = sha256Hex(JSON.stringify([conv.channel, candidateSourceId, matchedOrgId, projectKey]));
+      derivedIds.push(`ev-sales-${evDigest}`);
+    }
+    if (derivedIds.every(val => scanSensitiveLeakage(val).length === 0)) {
+      sourceId = candidateSourceId;
+      requestId = candidateRequestId;
+      break;
+    }
+  }
+
+  const peerLabel =
+    desensitizeIntakeText(conv.peerName, 120) ??
+    (matchedOrg ? desensitizeIntakeText((matchedOrg.properties ?? matchedOrg).name, 120) : undefined) ??
+    '外部联系人';
+
+  const rawTitle =
+    conv.subject && conv.subject !== conv.peerName
+      ? `${conv.subject}（${peerLabel}）`
+      : `${peerLabel} · ${bucket.key === 'general' ? conv.channel : bucket.key}`;
+  const name = desensitizeIntakeText(rawTitle, 160, '跨渠道沟通线索');
+
+  const summarySeed =
+    conv.messages && conv.messages.length > 0
+      ? conv.messages
+          .slice(-2)
+          .map(m => m.text)
+          .join('；')
+      : conv.subject;
+  const topicSummary = desensitizeIntakeText(summarySeed, 240, '跨渠道沟通摘要（内容已脱敏）');
+
+  const rawProposedNext = classification.proposedNextAction
+    ? desensitizeIntakeText(classification.proposedNextAction, 240)
+    : undefined;
+  const triageReason = classification.triageReason
+    ? desensitizeIntakeText(classification.triageReason, 240)
+    : undefined;
+
+  // Enforce strict invariant:
+  // targetOpportunityRevision MUST be present IF AND ONLY IF BOTH matchedOpportunity AND proposedNextAction are present!
+  let finalOppRef = matchedOppId && matchedOrgId ? { type: 'Opportunity', id: matchedOppId } : undefined;
+  let finalNextAction = rawProposedNext;
+  let finalTargetRev;
+  if (finalOppRef && finalNextAction) {
+    if (matchedOppRev !== null) {
+      finalTargetRev = matchedOppRev;
+    } else {
+      // Without a verified positive integer revision, omit proposedNextAction so invariant holds cleanly
+      finalNextAction = undefined;
+    }
+  }
+
+  const confidence = Math.max(
+    0,
+    Math.min(100, Math.round(Number(classification.confidence ?? 50) * 10) / 10),
+  );
+
+  const input = compact({
+    channel: conv.channel,
+    sourceId,
+    occurredAt: normalizeIsoTimestamp(conv.occurredAt),
+    name,
+    projectKey,
+    peerLabel,
+    peerFingerprint,
+    topicSummary,
+    relationshipClass: classification.relationshipClass,
+    sellerSide: Boolean(classification.sellerSide),
+    actionableSales: Boolean(classification.actionableSales),
+    confidence,
+    classifierMode: classification.classifierMode,
+    ownerPerson: { type: 'Person', id: ownerPersonId },
+    matchedOrganization: matchedOrgId ? { type: 'Organization', id: matchedOrgId } : undefined,
+    matchedOpportunity: finalOppRef,
+    proposedNextAction: finalNextAction,
+    targetOpportunityRevision: finalTargetRev,
+    triageReason,
+  });
+
+  validateIntakeInputInvariants(input);
+
+  return {
+    channel: input.channel,
+    peerFingerprint,
+    digest,
+    requestId,
+    input,
+    matchSource: match?.matchSource ?? 'unmatched',
+    ambiguousMatch: Boolean(match?.ambiguous),
+  };
+}
+
+export async function buildIntakePlan({
+  conversations = [],
+  graph = {},
+  checkpoint = null,
+  overrides = {},
+  knownContacts = {},
+  includeNoise = false,
+  classifier = 'auto',
+  allowRemoteJev = false,
+  ownerPersonId = DEFAULT_OWNER_PERSON_ID,
+} = {}) {
+  const skippedCheckpoint = [];
+  const skippedPreFilter = [];
+  const preEvaluated = [];
+  const needsClassifier = [];
+  const classifierWarnings = [];
+  const watermarkUpdatesByChannel = {};
+
+  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt) => {
+    if (!watermarkUpdatesByChannel[channel]) watermarkUpdatesByChannel[channel] = {};
+    watermarkUpdatesByChannel[channel][peerFingerprint] = {
+      digest,
+      sourceId,
+      occurredAt,
+      updatedAt: new Date().toISOString(),
+    };
+  };
+
+  for (const conv of conversations) {
+    const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+    const digest = computeConversationDigest(conv);
+    const prevChannelState = checkpoint?.channels?.[conv.channel];
+    const prevFp = prevChannelState?.fingerprints?.[peerFingerprint];
+    if (prevFp && prevFp.digest === digest) {
+      skippedCheckpoint.push({
+        channel: conv.channel,
+        peerFingerprint,
+        reason: 'unchanged_digest',
+      });
+      continue;
+    }
+
+    const layer1 = evaluateLayer1PreFilter(conv, { overrides, knownContacts });
+    if (layer1.matched && layer1.skipByDefault && !includeNoise) {
+      skippedPreFilter.push({
+        channel: conv.channel,
+        peerFingerprint,
+        peerLabel: desensitizeIntakeText(conv.peerName, 80) ?? '已过滤来源',
+        relationshipClass: layer1.classification.relationshipClass,
+        reason: layer1.reasonCode,
+      });
+      recordWatermark(
+        conv.channel,
+        peerFingerprint,
+        digest,
+        makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16)),
+        normalizeIsoTimestamp(conv.occurredAt),
+      );
+      continue;
+    }
+
+    const match = matchFoundryEntity(conv, graph);
+    if (layer1.matched) {
+      preEvaluated.push({ conv, match, classification: layer1.classification });
+    } else {
+      needsClassifier.push({ conv, match });
+    }
+  }
+
+  let jevResults = new Map();
+  if (needsClassifier.length > 0 && allowRemoteJev && (classifier === 'auto' || classifier === 'jev')) {
+    const apiKey = await loadJevApiKey();
+    if (apiKey) {
+      try {
+        jevResults = await classifyBatchWithJev(needsClassifier, apiKey);
+      } catch (error) {
+        classifierWarnings.push(
+          `Jev structured classification failed, fell back to deterministic rules: ${desensitizeIntakeText(
+            error instanceof Error ? error.message : String(error),
+            160,
+          )}`,
+        );
+      }
+    } else if (classifier === 'jev') {
+      classifierWarnings.push('TYPESAFE_API_KEY / JEV_API_KEY not found, fell back to deterministic rules');
+    }
+  }
+
+  const planned = [];
+  for (const item of preEvaluated) {
+    const built = buildIntakePayload(item.conv, item.match, item.classification, { ownerPersonId });
+    planned.push(built);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+  }
+  for (const item of needsClassifier) {
+    const classification = jevResults.get(item.conv.rawKey) ?? classifyConversationRules(item.conv, item.match);
+    const built = buildIntakePayload(item.conv, item.match, classification, { ownerPersonId });
+    planned.push(built);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+  }
+
+  // Deterministic ordering by channel -> occurredAt -> sourceId
+  planned.sort((a, b) =>
+    a.channel.localeCompare(b.channel) ||
+    a.input.occurredAt.localeCompare(b.input.occurredAt) ||
+    a.input.sourceId.localeCompare(b.input.sourceId),
+  );
+
+  return {
+    planned,
+    skippedCheckpoint,
+    skippedPreFilter,
+    classifierWarnings,
+    watermarkUpdatesByChannel,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Loopback Gateway Client & Token Resolution
+// ---------------------------------------------------------------------------
+
+export function assertLoopbackGatewayUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid --gateway URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1') {
+    throw new Error(`Gateway URL must strictly be loopback http://127.0.0.1 (got ${parsed.origin})`);
+  }
+  return parsed.origin;
+}
+
+async function resolveCrmSyncToken(explicitToken) {
+  if (explicitToken && explicitToken.trim()) return explicitToken.trim();
+  const envToken = process.env.MDN_CRM_SYNC_TOKEN?.trim();
+  if (envToken) return envToken;
+
+  const homeDir = process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company');
+  const homeTokensPath = resolve(join(homeDir, 'tokens.json'));
+  const relTokensPath = resolve(fileURLToPath(new URL('../../tokens.json', import.meta.url)));
+  const candidates = homeTokensPath === relTokensPath ? [homeTokensPath] : [homeTokensPath, relTokensPath];
+
+  for (const candidate of candidates) {
+    try {
+      const doc = JSON.parse(await readFile(candidate, 'utf8'));
+      const tok = doc?.tokens?.['crm-sync']?.token;
+      if (typeof tok === 'string' && tok.trim().length > 0) return tok.trim();
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+function createLoopbackGatewayClient(gatewayOrigin, token) {
+  const headers = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+  };
+
+  async function requestJson(path, body, timeoutMs = 20_000) {
+    const res = await fetch(`${gatewayOrigin}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      redirect: 'error',
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = { raw: text };
+    }
+    return { status: res.status, data };
+  }
+
+  async function health() {
+    const { status, data } = await requestJson('/health', undefined, 5000);
+    if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
+    return data;
+  }
+
+  async function queryAll(querySpec) {
+    const items = [];
+    let cursor;
+    for (let page = 0; page < MAX_QUERY_PAGES; page += 1) {
+      const { status, data } = await requestJson('/ontology/query', {
+        query: cursor ? { ...querySpec, cursor } : querySpec,
+      });
+      if (status !== 200) {
+        const err = new Error(`Gateway query ${querySpec.type} HTTP ${status}`);
+        err.httpStatus = status;
+        err.responseData = data;
+        throw err;
+      }
+      if (Array.isArray(data?.items)) items.push(...data.items);
+      const next = data?.nextCursor ?? data?.cursor;
+      if (!next || next === cursor) break;
+      cursor = next;
+    }
+    return items;
+  }
+
+  async function invokeIngestAction(requestId, input) {
+    assertNoSensitiveLeakage(input, `IngestCommunicationIntake:${requestId}`);
+    const { status, data } = await requestJson(
+      '/ontology/actions',
+      { action: 'IngestCommunicationIntake', requestId, input },
+      30_000,
+    );
+    if (status !== 200) {
+      const err = new Error(
+        `IngestCommunicationIntake(${requestId}) HTTP ${status}: ${desensitizeIntakeText(JSON.stringify(data), 300)}`,
+      );
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
+    }
+    return data;
+  }
+
+  return { health, queryAll, invokeIngestAction };
+}
+
+async function mapInBatches(items, batchSize, fn) {
+  const out = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    out.push(...(await Promise.all(items.slice(i, i + batchSize).map(fn))));
+  }
+  return out;
+}
+
+async function loadFoundryGraphFromGateway(client) {
+  const [organizations, persons, opportunities] = await Promise.all([
+    client.queryAll({ type: 'Organization' }),
+    client.queryAll({ type: 'Person' }),
+    client.queryAll({ type: 'Opportunity' }),
+  ]);
+
+  const personOrgIds = new Map();
+  await mapInBatches(organizations, 10, async org => {
+    const people = await client.queryAll({
+      type: 'Person',
+      from: { object: org.ref, link: 'people' },
+    });
+    for (const person of people) {
+      const pid = person.ref?.id;
+      if (!pid) continue;
+      if (!personOrgIds.has(pid)) personOrgIds.set(pid, []);
+      const list = personOrgIds.get(pid);
+      if (!list.includes(org.ref.id)) list.push(org.ref.id);
+    }
+  });
+
+  const opportunityOrgIds = new Map();
+  await mapInBatches(opportunities, 10, async opp => {
+    const orgs = await client.queryAll({
+      type: 'Organization',
+      from: { object: opp.ref, link: 'organization' },
+    });
+    if (orgs[0]?.ref?.id) {
+      opportunityOrgIds.set(opp.ref.id, orgs[0].ref.id);
+    }
+  });
+
+  return { organizations, persons, opportunities, personOrgIds, opportunityOrgIds };
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint Persistence (Atomic, Per-Channel Isolated, PII-Free)
+// ---------------------------------------------------------------------------
+
+export async function loadCheckpoint(checkpointPath) {
+  if (!checkpointPath) return null;
+  try {
+    const raw = await readFile(checkpointPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+export async function saveCheckpoint(checkpointPath, checkpointDoc) {
+  if (!checkpointPath) return;
+  assertNoSensitiveLeakage(checkpointDoc, 'comm_intake_checkpoint');
+  await mkdir(dirname(checkpointPath), { recursive: true });
+  const tmpPath = `${checkpointPath}.tmp-${process.pid}-${Date.now()}`;
+  await writeFile(tmpPath, JSON.stringify(checkpointDoc, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  await chmod(tmpPath, 0o600);
+  await rename(tmpPath, checkpointPath);
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Orchestrator: collectAndIngest
+// ---------------------------------------------------------------------------
+
+export async function collectAndIngest(options = {}) {
+  const {
+    mode = 'dry-run',
+    gatewayUrl = DEFAULT_GATEWAY_URL,
+    gatewayExplicit = false,
+    token: explicitToken = null,
+    checkpointPath = null,
+    windowHours = DEFAULT_WINDOW_HOURS,
+    channels = VALID_CHANNELS,
+    classifier = 'auto',
+    fixturePath = null,
+    fixtureData = null,
+    overridesPath = DEFAULT_OVERRIDES_PATH,
+    knownContactsPath = DEFAULT_KNOWN_CONTACTS_PATH,
+    includeNoise = false,
+    ownerPersonId = DEFAULT_OWNER_PERSON_ID,
+    now = new Date(),
+  } = options;
+
+  const gatewayOrigin = assertLoopbackGatewayUrl(gatewayUrl || DEFAULT_GATEWAY_URL);
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowIso = nowDate.toISOString();
+  const endMs = nowDate.getTime();
+  const startMs = endMs - windowHours * 3600_000;
+  const startDate = new Date(startMs);
+  const env = buildAugmentedEnv(process.env);
+
+  const [checkpoint, overrides, knownContacts] = await Promise.all([
+    loadCheckpoint(checkpointPath),
+    loadOptionalJson(overridesPath),
+    loadOptionalJson(knownContactsPath),
+  ]);
+
+  // Step 1: Collect from 4 channels (or inject fixture) with strict per-channel isolation
+  const collectedByChannel = {};
+  const channelErrors = {};
+  const channelWarnings = {};
+  let fixtureGraph = null;
+
+  if (fixturePath || fixtureData) {
+    const loadedFixture = fixtureData ?? JSON.parse(await readFile(fixturePath, 'utf8'));
+    if (loadedFixture.graph && typeof loadedFixture.graph === 'object') {
+      fixtureGraph = loadedFixture.graph;
+    }
+    if (loadedFixture.channelErrors && typeof loadedFixture.channelErrors === 'object') {
+      for (const [ch, errMsg] of Object.entries(loadedFixture.channelErrors)) {
+        if (channels.includes(ch)) {
+          channelErrors[ch] = desensitizeIntakeText(errMsg, 240) ?? 'fixture_channel_error';
+        }
+      }
+    }
+    if (loadedFixture.channelWarnings && typeof loadedFixture.channelWarnings === 'object') {
+      for (const [ch, list] of Object.entries(loadedFixture.channelWarnings)) {
+        if (channels.includes(ch) && Array.isArray(list)) {
+          channelWarnings[ch] = list.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
+        }
+      }
+    }
+
+    for (const ch of channels) {
+      if (channelErrors[ch]) {
+        collectedByChannel[ch] = [];
+        continue;
+      }
+      const rawItems = Array.isArray(loadedFixture.channels?.[ch])
+        ? loadedFixture.channels[ch]
+        : Array.isArray(loadedFixture.conversations)
+          ? loadedFixture.conversations.filter(item => item.channel === ch)
+          : [];
+      collectedByChannel[ch] = rawItems.map(item => normalizeFixtureConversation(item, ch, nowIso));
+    }
+  } else {
+    const collectorFns = {
+      wechat: () => collectWechatChannel({ startMs, nowIso, env }),
+      feishu_im: () => collectFeishuImChannel({ startDate, endDate: nowDate, nowIso, env }),
+      feishu_mail: () => collectFeishuMailChannel({ startDate, endDate: nowDate, startMs, endMs, nowIso, env }),
+      gmail: () => collectGmailChannel({ startDate, endDate: nowDate, startMs, endMs, nowIso, env }),
+    };
+
+    await Promise.all(
+      channels.map(async ch => {
+        try {
+          const result = await collectorFns[ch]();
+          collectedByChannel[ch] = result.items ?? [];
+          if (result.warnings?.length) {
+            channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
+          }
+        } catch (error) {
+          collectedByChannel[ch] = [];
+          channelErrors[ch] = desensitizeIntakeText(
+            error instanceof Error ? error.message : String(error),
+            240,
+            'channel_collection_error',
+          );
+        }
+      }),
+    );
+  }
+
+  const allConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
+
+  // Step 2: Resolve token & connect to live loopback Foundry Gateway for Layer 2 graph matching (and --apply writes)
+  const resolvedToken = await resolveCrmSyncToken(explicitToken);
+  if (mode === 'apply' && !resolvedToken) {
+    throw new Error('--apply requires --token, MDN_CRM_SYNC_TOKEN, or ~/.mdn-company/tokens.json (tokens["crm-sync"].token)');
+  }
+
+  let client = null;
+  let gatewayConnected = false;
+  let gatewayRelease = null;
+  let graph = fixtureGraph ?? { organizations: [], persons: [], opportunities: [] };
+
+  const shouldConnectGateway =
+    mode === 'apply' ||
+    Boolean(resolvedToken && (gatewayExplicit || explicitToken || (!fixturePath && !fixtureData)));
+
+  if (shouldConnectGateway && resolvedToken) {
+    const candidateClient = createLoopbackGatewayClient(gatewayOrigin, resolvedToken);
+    try {
+      const h = await candidateClient.health();
+      client = candidateClient;
+      gatewayConnected = true;
+      gatewayRelease = h?.ontologyRelease ?? h?.definitionDigest ?? null;
+      graph = await loadFoundryGraphFromGateway(client);
+    } catch (error) {
+      if (mode === 'apply' || gatewayExplicit) {
+        throw error;
+      }
+      channelWarnings.gateway = [
+        `Dry-run could not reach ${gatewayOrigin}; proceeding without live Foundry graph matching`,
+      ];
+    }
+  }
+
+  // Step 3: Build deterministic intake plan (Layers 1 -> 4)
+  const plan = await buildIntakePlan({
+    conversations: allConversations,
+    graph,
+    checkpoint,
+    overrides: overrides ?? {},
+    knownContacts: knownContacts ?? {},
+    includeNoise,
+    classifier,
+    allowRemoteJev: !fixturePath && !fixtureData,
+    ownerPersonId,
+  });
+
+  // Step 4: Execute IngestCommunicationIntake in --apply mode
+  const executedIngests = [];
+  const ingestErrors = [];
+  const channelsWithIngestErrors = new Set();
+
+  if (mode === 'apply') {
+    for (const item of plan.planned) {
+      try {
+        const result = await client.invokeIngestAction(item.requestId, item.input);
+        executedIngests.push({
+          channel: item.channel,
+          sourceId: item.input.sourceId,
+          projectKey: item.input.projectKey,
+          requestId: item.requestId,
+          relationshipClass: item.input.relationshipClass,
+          matchedOrganizationId: item.input.matchedOrganization?.id ?? null,
+          matchedOpportunityId: item.input.matchedOpportunity?.id ?? null,
+          resultRef: result,
+        });
+      } catch (error) {
+        channelsWithIngestErrors.add(item.channel);
+        ingestErrors.push({
+          channel: item.channel,
+          sourceId: item.input.sourceId,
+          requestId: item.requestId,
+          message: desensitizeIntakeText(error instanceof Error ? error.message : String(error), 300),
+        });
+      }
+    }
+
+    // Step 5: Atomically save checkpoint ONLY for channels with zero source-level errors and zero ingest errors!
+    if (checkpointPath) {
+      const nextChannels = {};
+      // Preserve any previously tracked channels untouched
+      for (const [ch, prevState] of Object.entries(checkpoint?.channels ?? {})) {
+        nextChannels[ch] = prevState;
+      }
+      for (const ch of channels) {
+        if (channelErrors[ch] || channelsWithIngestErrors.has(ch)) {
+          // Preserve previous watermark verbatim when channel errored
+          if (checkpoint?.channels?.[ch]) {
+            nextChannels[ch] = checkpoint.channels[ch];
+          }
+          continue;
+        }
+        const prevFingerprints = checkpoint?.channels?.[ch]?.fingerprints ?? {};
+        nextChannels[ch] = {
+          lastCollectedAt: nowIso,
+          fingerprints: {
+            ...prevFingerprints,
+            ...(plan.watermarkUpdatesByChannel[ch] ?? {}),
+          },
+        };
+      }
+      const nextCheckpoint = {
+        schemaVersion: 'mdn-comm-intake-checkpoint-v1',
+        updatedAt: nowIso,
+        channels: nextChannels,
+      };
+      await saveCheckpoint(checkpointPath, nextCheckpoint);
+    }
+  }
+
+  const collectedCountsByChannel = {};
+  const plannedCountsByChannel = {};
+  for (const ch of channels) {
+    collectedCountsByChannel[ch] = (collectedByChannel[ch] ?? []).length;
+    plannedCountsByChannel[ch] = plan.planned.filter(item => item.channel === ch).length;
+  }
+
+  const hasErrors = Object.keys(channelErrors).length > 0 || ingestErrors.length > 0;
+  const report = {
+    status: hasErrors ? 'partial_error' : 'ok',
+    mode,
+    collectedAt: nowIso,
+    windowHours,
+    channels,
+    classifier,
+    includeNoise,
+    gatewayUrl: gatewayOrigin,
+    gatewayConnected,
+    gatewayRelease,
+    checkpointPath: checkpointPath ?? null,
+    collectedCountsByChannel,
+    plannedCount: plan.planned.length,
+    plannedCountsByChannel,
+    skippedCheckpoint: plan.skippedCheckpoint.length,
+    skippedPreFilter: plan.skippedPreFilter.length,
+    skippedPreFilterDetails: plan.skippedPreFilter,
+    executedWrites: executedIngests.length,
+    executedIngests,
+    channelErrors,
+    channelWarnings,
+    classifierWarnings: plan.classifierWarnings,
+    ingestErrors,
+    desensitizationPassed: true,
+    ...(mode === 'dry-run'
+      ? {
+          plannedPayloads: plan.planned.map(item => ({
+            requestId: item.requestId,
+            matchSource: item.matchSource,
+            ambiguousMatch: item.ambiguousMatch,
+            input: item.input,
+          })),
+        }
+      : {}),
+  };
+
+  assertNoSensitiveLeakage(report, 'comm_intake_final_report');
+  return report;
+}
+
+// ---------------------------------------------------------------------------
+// CLI Argument Parser & Entrypoint
+// ---------------------------------------------------------------------------
+
+export function parseCliArgs(argv) {
+  let mode = 'dry-run';
+  let gatewayUrl = process.env.MDN_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL;
+  let gatewayExplicit = Boolean(process.env.MDN_GATEWAY_URL?.trim());
+  let token = process.env.MDN_CRM_SYNC_TOKEN?.trim() || null;
+  let checkpointPath = null;
+  let windowHours = DEFAULT_WINDOW_HOURS;
+  let channels = [...VALID_CHANNELS];
+  let classifier = 'auto';
+  let fixturePath = null;
+  let overridesPath = DEFAULT_OVERRIDES_PATH;
+  let knownContactsPath = DEFAULT_KNOWN_CONTACTS_PATH;
+  let includeNoise = false;
+  let help = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--dry-run') mode = 'dry-run';
+    else if (arg === '--apply') mode = 'apply';
+    else if (arg === '--gateway') {
+      gatewayUrl = String(argv[++i] ?? '').trim();
+      gatewayExplicit = true;
+    } else if (arg === '--token') {
+      token = String(argv[++i] ?? '').trim();
+    } else if (arg === '--checkpoint') {
+      checkpointPath = resolve(argv[++i] ?? '');
+    } else if (arg === '--window-hours') {
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('--window-hours must be a positive number');
+      windowHours = n;
+    } else if (arg === '--channels') {
+      const list = String(argv[++i] ?? '')
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+      if (list.length === 0) throw new Error('--channels must list at least one channel');
+      for (const ch of list) {
+        if (!VALID_CHANNELS.includes(ch)) {
+          throw new Error(`Unknown channel '${ch}' (valid: ${VALID_CHANNELS.join(', ')})`);
+        }
+      }
+      channels = [...new Set(list)];
+    } else if (arg === '--classifier') {
+      const val = String(argv[++i] ?? '').trim();
+      if (!['auto', 'jev', 'rules'].includes(val)) {
+        throw new Error(`Invalid --classifier '${val}' (valid: auto|jev|rules)`);
+      }
+      classifier = val;
+    } else if (arg === '--fixture') {
+      fixturePath = resolve(argv[++i] ?? '');
+    } else if (arg === '--overrides') {
+      overridesPath = resolve(argv[++i] ?? '');
+    } else if (arg === '--known-contacts') {
+      knownContactsPath = resolve(argv[++i] ?? '');
+    } else if (arg === '--include-noise') {
+      includeNoise = true;
+    } else if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+
+  return {
+    mode,
+    gatewayUrl,
+    gatewayExplicit,
+    token,
+    checkpointPath,
+    windowHours,
+    channels,
+    classifier,
+    fixturePath,
+    overridesPath,
+    knownContactsPath,
+    includeNoise,
+    help,
+  };
+}
+
+function usageText() {
+  return [
+    'Usage: node mdn-foundry/sync/collect-comm-intake.mjs [options]',
+    '',
+    'Options:',
+    '  --dry-run                  Collect, filter, match & classify without writing (default)',
+    '  --apply                    Invoke IngestCommunicationIntake on loopback Gateway & update checkpoint',
+    `  --gateway <url>            Loopback Gateway URL (env MDN_GATEWAY_URL, default ${DEFAULT_GATEWAY_URL})`,
+    '  --token <token>            crm-sync Bearer token (env MDN_CRM_SYNC_TOKEN or ~/.mdn-company/tokens.json)',
+    '  --checkpoint <path>        Per-channel watermark JSON file',
+    `  --window-hours <N>         Lookback window in hours (default ${DEFAULT_WINDOW_HOURS})`,
+    `  --channels <csv>           Channels to collect (default ${VALID_CHANNELS.join(',')})`,
+    '  --classifier <auto|jev|rules>  Classification mode (default auto)',
+    '  --fixture <path.json>      Inject pre-collected 4-channel fixture (zero external CLI calls)',
+    `  --overrides <path>         Overrides JSON path (default ${DEFAULT_OVERRIDES_PATH})`,
+    `  --known-contacts <path>    Frozen known-contacts JSON path (default ${DEFAULT_KNOWN_CONTACTS_PATH})`,
+    '  --include-noise            Include pre-filtered noise in ingest plan so Automate archives them',
+    '  -h, --help                 Show this help message',
+  ].join('\n');
+}
+
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  try {
+    const opts = parseCliArgs(process.argv.slice(2));
+    if (opts.help) {
+      console.log(usageText());
+      process.exit(0);
+    }
+    const report = await collectAndIngest(opts);
+    console.log(JSON.stringify(report, null, 2));
+    const allChannelsFailed =
+      report.channels.length > 0 && Object.keys(report.channelErrors).length === report.channels.length;
+    if (report.ingestErrors.length > 0 || allChannelsFailed) {
+      process.exit(1);
+    }
+  } catch (error) {
+    const safeMsg = desensitizeIntakeText(error instanceof Error ? error.message : String(error), 800, 'error');
+    console.error(JSON.stringify({ status: 'error', error: safeMsg }));
+    process.exit(1);
+  }
+}

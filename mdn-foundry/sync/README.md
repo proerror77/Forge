@@ -192,8 +192,66 @@ node mdn-foundry/sync/sales-lookup.mjs receipt ev-sales-<64-hex>
 
 ### 常驻运行时自动安装
 
-执行 `node mdn-foundry/deploy/setup-local-resident.mjs`（或 `--skip-seed` 刷新运行时）时，会自动将以下三个同步脚本安装到 `~/.mdn-company/runtime/sync/` 并通过临时 worktree 路径校验（回执 `paths` 返回 `runtimeSyncPath`、`runtimeSubmitSalesSignalPath`、`runtimeSalesLookupPath`）：
+执行 `node mdn-foundry/deploy/setup-local-resident.mjs`（或 `--skip-seed` 刷新运行时）时，会自动将以下同步与采集脚本安装到 `~/.mdn-company/runtime/sync/` 并生成常驻运行包装脚本，全部通过临时 worktree 路径校验（回执 `paths` 返回 `runtimeSyncPath`、`runtimeSubmitSalesSignalPath`、`runtimeSalesLookupPath`、`runtimeCommIntakePath`、`runtimeCommIntakeRunnerPath` 以及 `plists.commIntake`）：
 
 - `~/.mdn-company/runtime/sync/sync-crm-state.mjs`
 - `~/.mdn-company/runtime/sync/submit-sales-signal.mjs`（`0700`）
 - `~/.mdn-company/runtime/sync/sales-lookup.mjs`（`0700`）
+- `~/.mdn-company/runtime/sync/collect-comm-intake.mjs`（`0700`）
+- `~/.mdn-company/runtime/run-comm-intake.sh`（`0700`）
+
+## Phase 2：4 渠道确定性沟通线索采集与 Ontology 原生 Automate 分诊（`collect-comm-intake.mjs`）
+
+`mdn-foundry/sync/collect-comm-intake.mjs` 实现了无 Prompt、零外部依赖的 **4 渠道沟通采集 → 4 层确定性过滤与实时图谱匹配 → 严格脱敏入库 → MDNCompany Automate 自动分诊** 闭环，直接调用 `IngestCommunicationIntake` Action 将脱敏沟通线索单写入 `MDNCompany 0.3.0`，交由引擎 Automate 工作流（`TriageCommunicationIntakeWorkflow` → 噪音自动归档 `archived_noise` / 合格商机信号二跳串联 `ProcessCrmSalesSignal` / 歧义或交付故障自动升级待决 `Decision`）处理。
+
+### 采集渠道与隔离策略
+
+- **`wechat`**：调用 `wx sessions --json -n 200` 与 `wx history "<user>" --json -n 8`，自动跳过系统号/公众号/折叠号/品牌号；单会话读取失败记录到 `channelWarnings` 而不中断整路，仅列表级失败标记渠道错误。
+- **`feishu_im`**：调用 `lark-cli im +messages-search --start <iso> --end <iso> --as user --format json --page-size 50 --no-reactions`（自动按 `page_token` 翻页并禁用 CLI 更新提示），排除 Hermes DM 与机器人发送者，按 `chat_id` 聚合会话并从非本人发言者解析对方姓名。
+- **`feishu_mail`**：调用 `lark-cli mail +triage --as user --format json --max 100 --folder INBOX|SENT` 与分批 `lark-cli mail +messages --as user --html=false`，自动剥离引用正文并标记批量/自动回复邮件。
+- **`gmail`**：通过 `python3 ~/.hermes/skills/productivity/google-workspace/scripts/gws_bridge.py` 执行 `messages list` + `get`（`after:<epoch> before:<epoch> -in:spam -in:trash -in:drafts`），解码 `text/plain` / `text/html` 正文、剥离引用与 `auto-submitted`/批量订阅头。
+- **渠道错误隔离与原子水位**：4 个渠道在独立 `try/catch` 中运行；任一渠道采集或写入失败不会阻断其余健康渠道，且失败渠道的 checkpoint 水位绝不推进（报告在 `channelErrors` 留痕）。
+
+### 4 层过滤、图谱匹配与 PII 零泄漏保证
+
+1. **Layer 1 确定性预过滤**：优先应用人工裁决表（`--overrides`，默认 `~/.hermes/state/crm-triage-overrides.json`）、已归档历史联系人快照（`--known-contacts`，默认 `~/.hermes/state/crm-known-contacts.json`）及硬规则（内部同事 `Qi`/`Qy`/`Sheng`、已排除法务/生活服务联系人、Cursor/支付宝/阿里云等 `no-reply`/验证码/账单/订阅邮件）。默认跳过已知噪音并计入 `skippedPreFilter`，传入 `--include-noise` 时全部摄入供 Automate 审计归档；新判定的非商务信号（如外部供应商限流/维护公告）默认直接摄入由 Automate 归档为 `archived_noise`。
+2. **Layer 2 实时 Foundry 图谱匹配**：使用最小权限 `crm-sync` 令牌查询本机回环 Gateway 的 `Organization`、`Person`、`Opportunity` 及 `Organization.people` / `Opportunity.organization` 链接，统一支持 `org-acc_<record_id>` 与 `org-acc_local-*`（如 `美设国际物流`），自动过滤终态 `won`/`lost` 商机并在多候选平局时标记为 `ambiguous` 交由人工会诊。
+3. **Layer 3 结构化分类**：内置零外网依赖的确定性规则分类器（`--classifier rules` 或默认回退），精准区分供应商公告（`service`）、已签约客户生产故障（`delivery_issue`）、卖方询价/报价/SOW/试点/方案推进（`existing_client`/`lead`, `sellerSide=true, actionableSales=true`）与未知歧义线索；在非 `--fixture` 模式且配置 `TYPESAFE_API_KEY`/`JEV_API_KEY` 时支持 `--classifier auto|jev` 调用 Jev 结构化接口并带严格数值校验与自动降级。
+4. **Layer 4 严格脱敏与契约不变量**：对 `name`、`peerLabel`、`topicSummary`、`proposedNextAction`、`triageReason` 剥离手机号、邮箱、`wxid_*`、`oc_*`、`ou_*`、`@chatroom`、含敏感参数的 URL 与引用原文，生成符合 Ontology `key` 规范的 `projectKey` 与 `peerFingerprint`（`peer-<16hex>`），强制校验 `targetOpportunityRevision` 仅当 `matchedOpportunity` 与 `proposedNextAction` 同时存在时传入，并在**每条 Action 输入与最终报告/checkpoint 落盘前**执行 `assertNoSensitiveLeakage`。
+
+### 常用 CLI 参数
+
+```bash
+# 只读预览（默认 --dry-run，零写入）
+node mdn-foundry/sync/collect-comm-intake.mjs --dry-run --window-hours 48 --classifier rules
+
+# 使用离线 4 渠道 fixture 演练（零外部 CLI 与网络调用）
+node mdn-foundry/sync/collect-comm-intake.mjs --dry-run --fixture /path/to/fixture.json --classifier rules
+
+# 执行真实写入并更新按渠道隔离的原子水位
+node mdn-foundry/sync/collect-comm-intake.mjs \
+  --apply \
+  --gateway http://127.0.0.1:4780 \
+  --checkpoint ~/.mdn-company/state/comm-intake-checkpoint.json
+
+# 端到端离线 + 实时 Foundry Automate 回归验证
+node mdn-foundry/sync/verify-comm-intake.mjs /Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine
+```
+
+支持完整参数：`--dry-run`（默认）、`--apply`、`--gateway <url>`（强制 `http://127.0.0.1` 回环，默认读取 `MDN_GATEWAY_URL`）、`--token <token>`（默认 `MDN_CRM_SYNC_TOKEN` → `~/.mdn-company/tokens.json`）、`--checkpoint <path>`、`--window-hours <N>`（默认 `48`）、`--channels <csv>`（默认 `wechat,feishu_im,feishu_mail,gmail`）、`--classifier <auto|jev|rules>`、`--fixture <path.json>`、`--overrides <path>`、`--known-contacts <path>`、`--include-noise`。
+
+### macOS 原生 LaunchAgent 定时调度
+
+执行 `setup-local-resident.mjs`（不带 `--skip-launchd` / `--no-launchd`）会自动安装并加载：
+
+- **LaunchAgent**：`~/Library/LaunchAgents/com.mandonothing.mdn-company.comm-intake.plist`（`KeepAlive: false`，`RunAtLoad: false`）
+- **调度周期（`StartCalendarInterval`）**：
+  - 工作日（周一至周五 `Weekday 1..5`）：`09:00`、`12:00`、`15:00`、`18:00`
+  - 周末（周六、周日 `Weekday 0, 6`）：`00:00`、`08:00`、`16:00`
+- **执行入口与日志**：`~/.mdn-company/runtime/run-comm-intake.sh`（自动扩展 `nvm`/`homebrew`/`hermes` 的 `PATH`）→ 日志写入 `~/.mdn-company/logs/comm-intake.log`，水位写入 `~/.mdn-company/state/comm-intake-checkpoint.json`。
+- **控制脚本快捷运维**：
+  ```bash
+  ~/.mdn-company/runtime/mdn-company-ctl.sh comm-intake status   # 查看 LaunchAgent 状态、水位摘要与最新日志
+  ~/.mdn-company/runtime/mdn-company-ctl.sh comm-intake dry-run  # 手动只读预演
+  ~/.mdn-company/runtime/mdn-company-ctl.sh comm-intake run      # 立即手动触发一次 --apply 采集
+  ```
