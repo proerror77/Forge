@@ -534,13 +534,14 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
 async function collectFeishuCalendarAndTasksChannel(nowDate) {
   const startIso = formatBeijingIso(nowDate.getTime() - 7 * 86_400_000);
   const endIso = formatBeijingIso(nowDate.getTime() + 45 * 86_400_000);
-  const [calRes, taskRes] = await Promise.all([
+  const [calRes, taskRes, completedTaskRes] = await Promise.all([
     runCmd(
       'lark-cli',
       ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'],
       45_000,
     ),
     runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
+    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=true', '--as', 'user', '--format', 'json'], 45_000),
   ]);
   const calData = calRes.ok ? parseJsonBestEffort(calRes.stdout) : null;
   const rawCal = Array.isArray(calData?.data) ? calData.data : calData?.data?.items ?? [];
@@ -572,10 +573,21 @@ async function collectFeishuCalendarAndTasksChannel(nowDate) {
     }))
     .filter(t => t.taskId && t.summary && !/^\[(?:公司|company)\]/i.test(t.summary));
 
+  const completedData = completedTaskRes.ok ? parseJsonBestEffort(completedTaskRes.stdout) : null;
+  const rawCompleted = completedData?.data?.items ?? [];
+  const completedTasks = rawCompleted
+    .map(t => ({
+      taskId: String(t?.guid ?? t?.id ?? ''),
+      summary: String(t?.summary ?? '').trim(),
+      completedAt: normalizeIso(t?.completed_at),
+    }))
+    .filter(t => t.taskId && t.summary);
+
   return {
     status: calRes.ok || taskRes.ok ? 'ok' : 'unavailable',
     calendarEvents,
     openTasks,
+    completedTasks,
   };
 }
 
@@ -1695,6 +1707,8 @@ async function main() {
     commitmentsMade: 0,
     eventsScheduledOrUpdated: 0,
     tasksCreatedOrSynced: 0,
+    tasksCompletedFromFeishu: 0,
+    calendarSyncsQueued: 0,
   };
 
   // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
@@ -2328,6 +2342,118 @@ async function main() {
     stats.tasksCreatedOrSynced += 1;
   }
 
+  // B3. Reverse-reconcile Feishu completed tasks -> CompleteTask in Ontology (positive proof only!)
+  if ((feishu.completedTasks ?? []).length > 0) {
+    const completedByDedupe = new Map();
+    const completedByGuid = new Map();
+    const completedByNormTitle = new Map();
+    for (const ct of feishu.completedTasks) {
+      completedByDedupe.set(makeSlugKey('ftask', ct.taskId), ct);
+      completedByGuid.set(ct.taskId, ct);
+      completedByNormTitle.set(normalizeTitleFingerprint(ct.summary), ct);
+    }
+    const openOntTasks = await client.evaluateFunction('ListTasks', { includeClosed: false });
+    for (const ot of openOntTasks.items ?? []) {
+      const hit =
+        (ot.externalTaskId && completedByGuid.get(ot.externalTaskId)) ||
+        (ot.dedupeKey && completedByDedupe.get(ot.dedupeKey)) ||
+        (ot.sourceChannel === 'feishu_task' && completedByNormTitle.get(normalizeTitleFingerprint(ot.title))) ||
+        null;
+      if (!hit) continue;
+      await client.applyAction(
+        'CompleteTask',
+        `complete-ftask-${ot.id}-${ot.revision}`,
+        {
+          task: { type: 'Task', id: ot.id },
+          expectedRevision: ot.revision,
+          completionNotes: `飞书任务已完成，自动反向同步结案${hit.completedAt ? `（completedAt: ${hit.completedAt}）` : ''}`,
+        },
+      );
+      stats.tasksCompletedFromFeishu += 1;
+    }
+  }
+
+  // B4. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
+  const allOntEvents = await client.evaluateFunction('ListEvents', { includeCancelled: true });
+  const nowMs = nowDate.getTime();
+  for (const ev of allOntEvents.items ?? []) {
+    if (ev.calendarSyncState !== 'pending') continue;
+    const endMs = Date.parse(ev.window?.endAt ?? '');
+    const isFutureOrCurrent = Number.isFinite(endMs) && endMs > nowMs - 2 * 3600_000;
+
+    if (ev.status === 'confirmed' && ev.timeStatus === 'confirmed') {
+      if (ev.externalCalendarEventId) {
+        const syncId = makeSlugKey('calupd', `${ev.id}-${ev.revision}-${ev.window?.startAt}`);
+        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
+          syncRecordId: syncId,
+          title: `同步改期日程至飞书日历：${ev.title}`.slice(0, 200),
+          connector: 'feishu_calendar',
+          operation: 'calendar_update',
+          targetSummary: `更新飞书主日历事件 ${ev.externalCalendarEventId}`,
+          payloadJson: JSON.stringify(
+            compact({
+              eventId: ev.externalCalendarEventId,
+              summary: ev.title,
+              startAt: ev.window?.startAt,
+              endAt: ev.window?.endAt,
+              description: ev.notes,
+            }),
+          ),
+          rationale: '个人本体已确认活动改期，自动回写本人飞书主日历',
+          accessScope: ev.accessScope ?? 'PRIVATE',
+          event: { type: 'Event', id: ev.id },
+        });
+        stats.calendarSyncsQueued += 1;
+      } else if (isFutureOrCurrent && ev.sourceChannel !== 'feishu_calendar') {
+        const syncId = makeSlugKey('calnew', `${ev.id}-${ev.window?.startAt}`);
+        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
+          syncRecordId: syncId,
+          title: `创建已确认个人日程至飞书日历：${ev.title}`.slice(0, 200),
+          connector: 'feishu_calendar',
+          operation: 'calendar_create',
+          targetSummary: `创建本人飞书主日历事件：${ev.title}`.slice(0, 200),
+          payloadJson: JSON.stringify(
+            compact({
+              summary: ev.title,
+              startAt: ev.window?.startAt,
+              endAt: ev.window?.endAt,
+              description: ev.notes,
+            }),
+          ),
+          rationale: '个人本体已确认时间窗口，自动投影至本人飞书主日历',
+          accessScope: ev.accessScope ?? 'PRIVATE',
+          event: { type: 'Event', id: ev.id },
+        });
+        stats.calendarSyncsQueued += 1;
+      }
+    } else if (ev.status === 'cancelled' && ev.externalCalendarEventId) {
+      if (isFutureOrCurrent) {
+        const syncId = makeSlugKey('caldel', `${ev.id}-${ev.revision}`);
+        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
+          syncRecordId: syncId,
+          title: `删除已取消日程的飞书日历投影：${ev.title}`.slice(0, 200),
+          connector: 'feishu_calendar',
+          operation: 'calendar_delete',
+          targetSummary: `删除本人飞书主日历事件 ${ev.externalCalendarEventId}`,
+          payloadJson: JSON.stringify({ eventId: ev.externalCalendarEventId }),
+          rationale: '个人本体活动已取消，同步清理本人未来日历占用',
+          accessScope: ev.accessScope ?? 'PRIVATE',
+          event: { type: 'Event', id: ev.id },
+        });
+        stats.calendarSyncsQueued += 1;
+      } else {
+        // Past cancelled event: mark calendarSyncState='cancelled' locally without touching historical calendar
+        await client.applyAction('MarkEventExternalSynced', `mark-cancel-${ev.id}-${ev.revision}`, {
+          event: { type: 'Event', id: ev.id },
+          expectedRevision: ev.revision,
+          calendarProvider: ev.calendarProvider ?? 'feishu_primary',
+          externalCalendarEventId: ev.externalCalendarEventId,
+          calendarSyncState: 'cancelled',
+        });
+      }
+    }
+  }
+
   const syncReceipt = {
     status: 'ok',
     syncedAt: observedAt,
@@ -2337,6 +2463,7 @@ async function main() {
         status: feishu.status,
         calendarEvents: feishu.calendarEvents.length,
         openTasks: feishu.openTasks.length,
+        completedTasks: (feishu.completedTasks ?? []).length,
       },
       gmail: { status: gmail.status, threads: gmail.threads.length },
       aiSessions: { status: aiSessions.status, sessions: aiSessions.sessions.length },

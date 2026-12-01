@@ -38,6 +38,22 @@ const PERSONAL_SCHEDULED_JOBS = [
     logFile: 'life-sync.log',
   },
   {
+    key: 'lifeOpsSync',
+    label: 'com.mandonothing.personal-life.life-ops-sync',
+    runner: 'life-automation',
+    args: ['--job', 'sync-life-ops', '--apply'],
+    intervals: [{ hour: 7, minute: 50 }, { hour: 22, minute: 50 }],
+    logFile: 'life-ops-sync.log',
+  },
+  {
+    key: 'processAlerts',
+    label: 'com.mandonothing.personal-life.process-alerts',
+    runner: 'life-automation',
+    args: ['--job', 'process-alerts', '--apply'],
+    startIntervalSeconds: 1800,
+    logFile: 'process-alerts.log',
+  },
+  {
     key: 'morningBrief',
     label: 'com.mandonothing.personal-life.morning-brief',
     runner: 'life-automation',
