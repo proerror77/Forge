@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "2.0.0",
+  "schemaVersion": "2.1.0",
   "architecture": "palantir-omcp",
-  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.3.0 and PersonalLife 1.0.0. Separates business consumption (OMCP) from platform administration/building (PMCP).",
+  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.3.0 and PersonalLife 1.0.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization.",
   "ontologies": {
     "company": {
       "id": "MDNCompany",
@@ -35,6 +35,9 @@
         "ListPendingAcceptances",
         "ListOwnedProductsAndAssets",
         "ListUpcomingCompanySchedules"
+      ],
+      "restrictedQueries": [
+        "GetExecutiveOverviewIncludingRestricted"
       ],
       "exposedActions": [
         "RegisterProject",
@@ -86,6 +89,7 @@
         "MatchActiveEventsAndCommitments",
         "AnalyzeEventContextAndImpact"
       ],
+      "restrictedQueries": [],
       "exposedActions": [
         "ResolvePersonIdentity",
         "EstablishRelationship",
