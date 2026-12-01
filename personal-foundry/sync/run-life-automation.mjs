@@ -18,6 +18,7 @@ const execFileAsync = promisify(execFile);
 const SELF_FEISHU_USER_ID = process.env.PERSONAL_SELF_FEISHU_USER_ID || 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
 const VALID_JOBS = new Set([
   'sync-life-ops',
+  'process-alerts',
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
@@ -157,27 +158,37 @@ function makeCleanKey(prefix, raw) {
 }
 
 // ---------------------------------------------------------------------------
-// Job 0: sync-life-ops (Backfill/Sync Subscriptions & MediaWatchItems -> PersonalLife Ontology)
+// Job 0: sync-life-ops (SSOT-Safe Subscriptions Seed + MediaWatchItem Sync -> PersonalLife Ontology)
 // ---------------------------------------------------------------------------
 
 async function runSyncLifeOps(opts, personalClient) {
-  const [subItems, mediaShows] = await Promise.all([
+  const [subItems, mediaShows, existingSubsRes] = await Promise.all([
     readSubscriptionsLedger(opts.subsLedgerPath),
     readQuarkTrackerShows(opts.showsJsonPath),
+    personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => ({ items: [] })),
   ]);
+
+  const existingSubKeys = new Set(
+    (existingSubsRes?.items ?? []).flatMap(s => [s.id, s.dedupeKey].filter(Boolean)),
+  );
+  const missingSubs = subItems.filter(it => {
+    const dk = makeCleanKey('sub', it.id);
+    return !existingSubKeys.has(dk) && !existingSubKeys.has(`sub-${dk}`);
+  });
 
   if (opts.mode === 'dry-run') {
     return {
       status: 'ok',
       job: 'sync-life-ops',
       mode: 'dry-run',
-      subscriptionsCandidateCount: subItems.length,
+      existingOntologySubscriptions: (existingSubsRes?.items ?? []).length,
+      missingSubscriptionsToSeed: missingSubs.length,
       mediaShowsCandidateCount: mediaShows.length,
     };
   }
 
-  let subscriptionsSynced = 0;
-  for (const it of subItems) {
+  let subscriptionsSeeded = 0;
+  for (const it of missingSubs) {
     const dk = makeCleanKey('sub', it.id);
     const payload = {
       dedupeKey: dk,
@@ -200,7 +211,7 @@ async function runSyncLifeOps(opts, personalClient) {
       `sync-sub-${dk}-${sha256Hex(JSON.stringify(payload)).slice(0, 12)}`,
       payload,
     );
-    subscriptionsSynced += 1;
+    subscriptionsSeeded += 1;
   }
 
   let mediaSynced = 0;
@@ -232,8 +243,55 @@ async function runSyncLifeOps(opts, personalClient) {
     status: 'ok',
     job: 'sync-life-ops',
     mode: 'apply',
-    subscriptionsSynced,
+    existingOntologySubscriptions: (existingSubsRes?.items ?? []).length,
+    subscriptionsSeeded,
     mediaSynced,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Job 0B: process-alerts (Bridge Foundry Native Machinery Dwell Notifications -> Feishu)
+// ---------------------------------------------------------------------------
+
+async function runProcessAlerts(opts, personalClient, nowDate) {
+  const res = await personalClient.service('process_notifications', { unread: true, limit: 20 });
+  const items = Array.isArray(res?.items) ? res.items : [];
+  if (items.length === 0) {
+    return { status: 'ok', job: 'process-alerts', silent: true, unreadCount: 0 };
+  }
+
+  const lines = [`🔔 **PersonalLife 自动治理提醒（${items.length} 条未读流程告警）**`, ''];
+  for (const n of items) {
+    const refLabel = n.object ? `${n.object.type}/${n.object.id}` : 'unknown';
+    const procLabel = n.process?.type ? `${n.process.type}→${n.process.to ?? '*'}` : 'process';
+    const msg = n.message || '状态停留超时，请核查处理';
+    lines.push(`- **[${procLabel}]** \`${refLabel}\`\n  · ${msg}`);
+  }
+
+  const dk = `procalert-${formatBeijingIso(nowDate).slice(0, 10)}-${sha256Hex(items.map(x => x.id).sort().join(',')).slice(0, 12)}`;
+  const delivery = await dispatchSelfNotification(personalClient, {
+    dedupeKey: dk,
+    title: `PersonalLife 流程告警（${items.length} 条）`,
+    markdown: lines.join('\n'),
+    dryRun: opts.mode === 'dry-run',
+  });
+
+  let markedRead = 0;
+  if (opts.mode === 'apply' && delivery.dispatched) {
+    for (const n of items) {
+      if (!n?.id) continue;
+      await personalClient.service('read_process_notification', { id: n.id }).catch(() => null);
+      markedRead += 1;
+    }
+  }
+
+  return {
+    status: 'ok',
+    job: 'process-alerts',
+    silent: false,
+    unreadCount: items.length,
+    markedRead,
+    delivery,
   };
 }
 
@@ -324,6 +382,34 @@ function createClient(url, token) {
       const res = await call('/ontology/actions', { action: name, requestId, input });
       if (res.status !== 200) throw new Error(`action(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       return res.data;
+    },
+    async service(name, input = {}) {
+      const res = await call(`/ontology/services/${name}`, input);
+      if (res.status !== 200) throw new Error(`service(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      return res.data;
+    },
+    async ingestEvidence(rows, observedAt) {
+      if (!Array.isArray(rows) || rows.length === 0) return { submitted: 0, state: 'skipped_empty' };
+      const batchId = `batch-${sha256Hex(JSON.stringify(rows)).slice(0, 24)}`;
+      const res = await call('/ingest/streams/PersonalLife/EvidenceStreamSource/subs-billing-evidence', {
+        batchId,
+        mode: 'stream',
+        observedAt,
+        rows,
+        deleted: [],
+      });
+      if (res.status !== 202 && res.status !== 200) {
+        throw new Error(`ingestEvidence HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      }
+      const txId = res.data?.id;
+      const deadline = Date.now() + 10_000;
+      while (txId && Date.now() < deadline) {
+        const st = await call('/ontology/services/index_status', { id: txId });
+        if (st.status === 200 && st.data?.state === 'applied') return { submitted: rows.length, txId, state: 'applied' };
+        if (st.status === 200 && st.data?.state === 'failed') throw new Error(`Evidence ingest failed: ${st.data?.error}`);
+        await new Promise(r => setTimeout(r, 150));
+      }
+      return { submitted: rows.length, txId, state: 'pending_indexer' };
     },
   };
 }
@@ -476,6 +562,8 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     if (Array.isArray(subRes?.items) && subRes.items.length > 0) {
       items = subRes.items.map(s => ({
         id: s.id,
+        revision: s.revision,
+        dedupeKey: s.dedupeKey,
         name: s.serviceName ?? s.title,
         status: s.status,
         amountText: s.amountText,
@@ -551,6 +639,21 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   const bridgePath = process.env.MDN_GWS_BRIDGE_PATH ||
     join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
   const failHits = [];
+  const flaggedSubscriptionIds = [];
+  const observedIso = formatBeijingIso(nowDate);
+  const matchOntologySub = combinedText => {
+    if (sourceMode !== 'ontology') return null;
+    const lower = combinedText.toLowerCase();
+    for (const it of items) {
+      if (it.muted || it.status === 'cancelled' || it.status === 'resolved' || !it.revision) continue;
+      const tokens = String(`${it.name} ${it.dedupeKey ?? ''}`)
+        .toLowerCase()
+        .split(/[^a-z0-9\u4e00-\u9fa5]+/)
+        .filter(t => t.length >= 3 && !['sub', 'card', 'vps', 'app', 'pro', 'plus', 'com', 'api'].includes(t));
+      if (tokens.some(tok => lower.includes(tok))) return it;
+    }
+    return null;
+  };
   if (!opts.skipGmail && existsSync(bridgePath)) {
     const q = 'newer_than:1d (subject:(Payment Failed OR declined OR 扣款失败 OR 欠费 OR 账单 OR 賬單) OR "payment failed" OR "unsuccessful")';
     const listRes = await runCmd('python3', [
@@ -575,6 +678,52 @@ async function runSubsAlert(opts, personalClient, nowDate) {
         if (/(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subj) &&
             /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai)/i.test(combined)) {
           failHits.push(`- [${getH('Date').slice(0, 16)}] ${frm.slice(0, 40)}｜${subj}`);
+          const matchedSub = matchOntologySub(combined);
+          if (opts.mode === 'apply' && matchedSub && matchedSub.status !== 'payment_failed') {
+            try {
+              const evId = `ev-subfail-${sha256Hex(String(m.id)).slice(0, 14)}`;
+              const excerpt = cleanText(`[Gmail 扣费告警] ${frm}｜${subj}`, 900) ?? subj;
+              await personalClient.ingestEvidence(
+                [
+                  {
+                    id: evId,
+                    title: `邮件扣费告警：${subj.slice(0, 120)}`,
+                    dedupeKey: evId,
+                    sourceRef: {
+                      sourceSystem: 'gmail',
+                      externalId: String(m.id),
+                      locator: `gmail://messages/${m.id}`,
+                      capturedAt: observedIso,
+                    },
+                    excerpt,
+                    excerptHash: sha256Hex(excerpt),
+                    observedAt: observedIso,
+                    status: 'active',
+                    accessScope: 'PRIVATE',
+                    recordedAt: observedIso,
+                    updatedAt: observedIso,
+                  },
+                ],
+                observedIso,
+              );
+              await personalClient.action(
+                'FlagSubscriptionPaymentFailure',
+                `subfail-${matchedSub.id}-${sha256Hex(String(m.id)).slice(0, 10)}`,
+                {
+                  subscription: { type: 'Subscription', id: matchedSub.id },
+                  expectedRevision: matchedSub.revision,
+                  failureDetail: `${frm.slice(0, 60)}｜${subj.slice(0, 180)}`,
+                  priority: 'P0',
+                  evidenceRefs: [{ type: 'Evidence', id: evId }],
+                },
+              );
+              matchedSub.status = 'payment_failed';
+              matchedSub.revision += 1;
+              flaggedSubscriptionIds.push(matchedSub.id);
+            } catch {
+              // Non-fatal writeback error; still alert user via Feishu
+            }
+          }
         }
       }
     }
@@ -586,7 +735,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
   if (lines.length === 0) {
-    return { status: 'ok', job: 'subs-alert', sourceMode, silent: true, subscriptionsChecked: items.length };
+    return { status: 'ok', job: 'subs-alert', sourceMode, silent: true, subscriptionsChecked: items.length, flaggedSubscriptionIds };
   }
 
   const dk = `subs-${today}-${sha256Hex(lines.join('\n')).slice(0, 10)}`;
@@ -596,7 +745,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     markdown: lines.join('\n'),
     dryRun: opts.mode === 'dry-run',
   });
-  return { status: 'ok', job: 'subs-alert', sourceMode, silent: false, subscriptionsChecked: items.length, delivery };
+  return { status: 'ok', job: 'subs-alert', sourceMode, silent: false, subscriptionsChecked: items.length, flaggedSubscriptionIds, delivery };
 }
 
 // ---------------------------------------------------------------------------
@@ -613,6 +762,7 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     personalPendingSyncs,
     ontologySubs,
     ontologyMedia,
+    unreadProcNotifs,
     companyOverview,
     companyDecisions,
     companyPendingDispatches,
@@ -623,6 +773,7 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     personalClient.fn('ListExternalSyncRecords', { status: 'pending_approval' }),
     personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => null),
     personalClient.fn('ListMediaWatchItems', { trackingOnly: true }).catch(() => null),
+    personalClient.service('process_notifications', { unread: true, limit: 10 }).catch(() => null),
     companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
     companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
@@ -683,8 +834,14 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   md.push(
     `- 推进中事项：**${(personalBriefing.activeMatters ?? []).length}** 项｜我方待履约承诺：**${(personalBriefing.myDueCommitments ?? []).length}** 项｜等他人兑现：**${(personalBriefing.waitingOnOthersCommitments ?? []).length}** 项｜开放任务：**${(personalBriefing.openTasks ?? []).length}** 项｜待批外部动作：**${personalPendingSyncs.count ?? 0}**`,
   );
-  if (candPrefs > 0 || candRels > 0) {
-    md.push(`- 待人工核验候选：偏好 **${candPrefs}** 项｜关系 **${candRels}** 项`);
+  const procAlerts = Array.isArray(unreadProcNotifs?.items) ? unreadProcNotifs.items : [];
+  if (candPrefs > 0 || candRels > 0 || procAlerts.length > 0) {
+    md.push(
+      `- 待人工核验候选：偏好 **${candPrefs}** 项｜关系 **${candRels}** 项｜未读 Automate 流程告警：**${procAlerts.length}** 条`,
+    );
+  }
+  for (const al of procAlerts.slice(0, 4)) {
+    md.push(`  · [Automate] ${al.object?.type ?? 'Object'}/${al.object?.id ?? ''}：${al.message ?? '状态停留超时'}`);
   }
   for (const ev of tbdEvents.slice(0, 4)) {
     md.push(`  · [待定地点] ${ev.title}（${String(ev.startAt ?? '').slice(5, 16).replace('T', ' ')}｜locationStatus=tbd）`);
@@ -834,6 +991,7 @@ export async function runLifeAutomation(opts) {
   const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;
 
   if (opts.job === 'sync-life-ops') return runSyncLifeOps(opts, personalClient);
+  if (opts.job === 'process-alerts') return runProcessAlerts(opts, personalClient, nowDate);
   if (opts.job === 'meeting-reminder') return runMeetingReminder(opts, personalClient, nowDate);
   if (opts.job === 'subs-alert') return runSubsAlert(opts, personalClient, nowDate);
   if (opts.job === 'morning-brief') return runMorningBrief(opts, personalClient, companyClient, nowDate);
