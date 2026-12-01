@@ -89,26 +89,50 @@ export function buildProvisionedTokensDoc(existingDoc = {}, port = PORT) {
     }
   }
 
-  // Provision / upgrade standard operator & least-privilege PA tokens idempotently
+  // Provision / upgrade standard operator & least-privilege PA tokens idempotently,
+  // strictly preserving any administrator-configured authorization restrictions on existing records.
   for (const [alias, spec] of Object.entries(DEFAULT_TOKEN_SPECS)) {
     const prevRec = prev[alias];
-    const existingTok = typeof prevRec === 'string' ? prevRec : prevRec?.token;
+    const isPrevObj = Boolean(prevRec) && typeof prevRec === 'object' && !Array.isArray(prevRec);
+    const existingTok = typeof prevRec === 'string' ? prevRec : isPrevObj ? prevRec.token : undefined;
+    const preservedClientId =
+      isPrevObj && typeof prevRec.clientId === 'string' && prevRec.clientId.trim().length > 0
+        ? prevRec.clientId.trim()
+        : spec.clientId;
+    const preservedRole =
+      isPrevObj && typeof prevRec.role === 'string' && prevRec.role.trim().length > 0
+        ? prevRec.role.trim()
+        : spec.role;
+    const preservedOntologies =
+      isPrevObj && Array.isArray(prevRec.ontologies)
+        ? [...prevRec.ontologies]
+        : [...spec.ontologies];
+
     const entry = {
+      ...(isPrevObj ? prevRec : {}),
       token: typeof existingTok === 'string' && existingTok.length >= 24 ? existingTok : makeToken(),
-      clientId: spec.clientId,
-      role: spec.role,
-      ontologies: [...spec.ontologies],
+      clientId: preservedClientId,
+      role: preservedRole,
+      ontologies: preservedOntologies,
     };
-    if (spec.upstreamAliases) {
+
+    if (isPrevObj && Object.hasOwn(prevRec, 'upstreamAliases')) {
+      if (prevRec.upstreamAliases && typeof prevRec.upstreamAliases === 'object' && !Array.isArray(prevRec.upstreamAliases)) {
+        entry.upstreamAliases = { ...prevRec.upstreamAliases };
+      } else {
+        delete entry.upstreamAliases;
+      }
+    } else if (spec.upstreamAliases) {
       entry.upstreamAliases = { ...spec.upstreamAliases };
     }
-    if (Array.isArray(prevRec?.allowedTools)) {
+
+    if (isPrevObj && Array.isArray(prevRec.allowedTools)) {
       entry.allowedTools = [...prevRec.allowedTools];
     }
-    if (Array.isArray(prevRec?.deniedTools)) {
+    if (isPrevObj && Array.isArray(prevRec.deniedTools)) {
       entry.deniedTools = [...prevRec.deniedTools];
     }
-    if (prevRec?.upstreamTokens && typeof prevRec.upstreamTokens === 'object') {
+    if (isPrevObj && prevRec.upstreamTokens && typeof prevRec.upstreamTokens === 'object' && !Array.isArray(prevRec.upstreamTokens)) {
       entry.upstreamTokens = { ...prevRec.upstreamTokens };
     }
     tokens[alias] = entry;

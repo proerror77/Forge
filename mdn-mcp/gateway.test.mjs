@@ -981,4 +981,30 @@ test('Test 6: child-process CLI startup via MDN_* env vars and setup-mdn-mcp tok
   assert.deepEqual(await res.json(), { ok: true, service: 'mdn-mcp', status: 'ok' });
 
   child.kill('SIGTERM');
+
+  // Verify setup-mdn-mcp preserves explicit ontology/role/upstreamAliases restrictions on standard clients (hermes, codex)
+  const restrictedExisting = {
+    tokens: {
+      hermes: {
+        token: 'mdn_mcp_restricted_hermes_token_1234567890',
+        clientId: 'pa-hermes-readonly',
+        role: 'viewer',
+        ontologies: ['company'],
+        upstreamAliases: { company: 'hermes-readonly' },
+      },
+      codex: {
+        token: 'mdn_mcp_restricted_codex_token_12345678901',
+        clientId: 'codex-company-scoped',
+        role: 'operator',
+        ontologies: [],
+      },
+    },
+  };
+  const reprovisioned = buildProvisionedTokensDoc(restrictedExisting, 4782);
+  assert.equal(reprovisioned.tokens.hermes.token, 'mdn_mcp_restricted_hermes_token_1234567890');
+  assert.equal(reprovisioned.tokens.hermes.clientId, 'pa-hermes-readonly');
+  assert.equal(reprovisioned.tokens.hermes.role, 'viewer');
+  assert.deepEqual(reprovisioned.tokens.hermes.ontologies, ['company']);
+  assert.deepEqual(reprovisioned.tokens.hermes.upstreamAliases, { company: 'hermes-readonly' });
+  assert.deepEqual(reprovisioned.tokens.codex.ontologies, []);
 });
