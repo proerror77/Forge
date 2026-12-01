@@ -1,4 +1,12 @@
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -18,6 +26,42 @@ const NODE_BIN = existsSync(join(homedir(), '.hermes/node/bin/node'))
   ? join(homedir(), '.hermes/node/bin/node')
   : process.execPath;
 
+export const DEFAULT_TOKEN_SPECS = Object.freeze({
+  operator: {
+    clientId: 'mdn-operator',
+    role: 'operator',
+    ontologies: ['company', 'personal'],
+  },
+  hermes: {
+    clientId: 'mdn-hermes-operator',
+    role: 'operator',
+    ontologies: ['company', 'personal'],
+  },
+  codex: {
+    clientId: 'mdn-codex-operator',
+    role: 'operator',
+    ontologies: ['company', 'personal'],
+  },
+  'company-viewer': {
+    clientId: 'pa-hermes-readonly',
+    role: 'viewer',
+    ontologies: ['company'],
+    upstreamAliases: { company: 'hermes-readonly' },
+  },
+  'company-sales-viewer': {
+    clientId: 'pa-sales-readonly',
+    role: 'viewer',
+    ontologies: ['company'],
+    upstreamAliases: { company: 'sales-readonly' },
+  },
+  'company-reviewer': {
+    clientId: 'pa-curator-internal',
+    role: 'reviewer',
+    ontologies: ['company'],
+    upstreamAliases: { company: 'pa-curator' },
+  },
+});
+
 function ensureDir(dir, mode = 0o700) {
   mkdirSync(dir, { recursive: true, mode });
   chmodSync(dir, mode);
@@ -28,8 +72,59 @@ function writeSecretJson(filePath, obj) {
   chmodSync(filePath, 0o600);
 }
 
-function makeToken() {
+export function makeToken() {
   return `mdn_mcp_${randomBytes(24).toString('base64url')}`;
+}
+
+export function buildProvisionedTokensDoc(existingDoc = {}, port = PORT) {
+  const prev = existingDoc?.tokens && typeof existingDoc.tokens === 'object' ? existingDoc.tokens : {};
+  const tokens = {};
+
+  // Preserve custom scoped client tokens configured outside DEFAULT_TOKEN_SPECS
+  for (const [alias, rec] of Object.entries(prev)) {
+    if (!Object.hasOwn(DEFAULT_TOKEN_SPECS, alias) && rec) {
+      if (typeof rec === 'object' && !Array.isArray(rec) && typeof rec.token === 'string') {
+        tokens[alias] = { ...rec };
+      }
+    }
+  }
+
+  // Provision / upgrade standard operator & least-privilege PA tokens idempotently
+  for (const [alias, spec] of Object.entries(DEFAULT_TOKEN_SPECS)) {
+    const prevRec = prev[alias];
+    const existingTok = typeof prevRec === 'string' ? prevRec : prevRec?.token;
+    const entry = {
+      token: typeof existingTok === 'string' && existingTok.length >= 24 ? existingTok : makeToken(),
+      clientId: spec.clientId,
+      role: spec.role,
+      ontologies: [...spec.ontologies],
+    };
+    if (spec.upstreamAliases) {
+      entry.upstreamAliases = { ...spec.upstreamAliases };
+    }
+    if (Array.isArray(prevRec?.allowedTools)) {
+      entry.allowedTools = [...prevRec.allowedTools];
+    }
+    if (Array.isArray(prevRec?.deniedTools)) {
+      entry.deniedTools = [...prevRec.deniedTools];
+    }
+    if (prevRec?.upstreamTokens && typeof prevRec.upstreamTokens === 'object') {
+      entry.upstreamTokens = { ...prevRec.upstreamTokens };
+    }
+    tokens[alias] = entry;
+  }
+
+  return {
+    schemaVersion: '2.0.0',
+    service: 'mdn-mcp',
+    mcpUrl: `http://127.0.0.1:${port}/mcp`,
+    healthUrl: `http://127.0.0.1:${port}/health`,
+    upstreams: {
+      company: 'http://127.0.0.1:4780/mcp',
+      personal: 'http://127.0.0.1:4781/mcp',
+    },
+    tokens,
+  };
 }
 
 function runLaunchctl(args, ignoreError = false) {
@@ -41,11 +136,12 @@ function runLaunchctl(args, ignoreError = false) {
   }
 }
 
-async function waitForHealth(url, timeoutMs = 10_000) {
+async function waitForHealth(url, bearerToken, timeoutMs = 10_000) {
   const start = Date.now();
+  const headers = bearerToken ? { authorization: `Bearer ${bearerToken}` } : {};
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { headers });
       if (res.ok) return await res.json();
     } catch {
       // retry
@@ -55,7 +151,7 @@ async function waitForHealth(url, timeoutMs = 10_000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-async function main() {
+export async function main() {
   ensureDir(HOME_DIR, 0o700);
   ensureDir(RUNTIME_DIR, 0o700);
   ensureDir(LOGS_DIR, 0o700);
@@ -72,49 +168,23 @@ async function main() {
   copyFileSync(srcScopes, dstScopes);
   chmodSync(dstScopes, 0o600);
 
-  // Idempotent token provisioning (preserve existing tokens across upgrades)
+  // Idempotent token provisioning (preserve existing tokens & custom scoped tokens across upgrades)
   const existing = existsSync(TOKENS_FILE)
     ? JSON.parse(readFileSync(TOKENS_FILE, 'utf8'))
     : { tokens: {} };
-  const prev = existing.tokens ?? {};
+  const tokensDoc = buildProvisionedTokensDoc(existing, PORT);
+  writeSecretJson(TOKENS_FILE, tokensDoc);
 
-  const aliases = {
-    operator: { clientId: 'mdn-operator', role: 'operator' },
-    hermes: { clientId: 'mdn-hermes-operator', role: 'operator' },
-    codex: { clientId: 'mdn-codex-operator', role: 'operator' },
-  };
-
-  const tokens = {};
-  for (const [alias, spec] of Object.entries(aliases)) {
-    const existingTok = prev[alias]?.token;
-    tokens[alias] = {
-      token: typeof existingTok === 'string' && existingTok.length >= 24 ? existingTok : makeToken(),
-      clientId: spec.clientId,
-      role: spec.role,
-    };
-  }
-
-  writeSecretJson(TOKENS_FILE, {
-    schemaVersion: '1.0.0',
-    service: 'mdn-mcp',
-    mcpUrl: `http://127.0.0.1:${PORT}/mcp`,
-    healthUrl: `http://127.0.0.1:${PORT}/health`,
-    upstreams: {
-      company: 'http://127.0.0.1:4780/mcp',
-      personal: 'http://127.0.0.1:4781/mcp',
-    },
-    tokens,
-  });
-
-  // Export standard client configs (chmod 600)
-  for (const alias of Object.keys(aliases)) {
+  // Export standard & scoped client configs (chmod 600)
+  const exportedAliases = Object.keys(tokensDoc.tokens);
+  for (const alias of exportedAliases) {
     writeSecretJson(join(CLIENTS_DIR, `${alias}.json`), {
       mcpServers: {
         mdn: {
           transport: 'streamable-http',
           url: `http://127.0.0.1:${PORT}/mcp`,
           headers: {
-            Authorization: `Bearer ${tokens[alias].token}`,
+            Authorization: `Bearer ${tokensDoc.tokens[alias].token}`,
           },
         },
       },
@@ -166,7 +236,10 @@ async function main() {
   runLaunchctl(['bootstrap', `gui/${uid}`, PLIST_PATH]);
   runLaunchctl(['kickstart', '-k', `gui/${uid}/${LABEL}`]);
 
-  const health = await waitForHealth(`http://127.0.0.1:${PORT}/health`);
+  const health = await waitForHealth(
+    `http://127.0.0.1:${PORT}/health`,
+    tokensDoc.tokens.operator.token,
+  );
   console.log(
     JSON.stringify(
       {
@@ -175,7 +248,7 @@ async function main() {
         plist: PLIST_PATH,
         runtime: dstGateway,
         mcpUrl: `http://127.0.0.1:${PORT}/mcp`,
-        clientConfigs: Object.keys(aliases).map(a => join(CLIENTS_DIR, `${a}.json`)),
+        clientConfigs: exportedAliases.map(a => join(CLIENTS_DIR, `${a}.json`)),
         health,
       },
       null,
@@ -184,7 +257,18 @@ async function main() {
   );
 }
 
-main().catch(err => {
-  console.error(err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectExecution()) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
