@@ -406,25 +406,31 @@ export function buildAugmentedEnv(baseEnv = process.env) {
   const currentParts = String(baseEnv.PATH ?? '')
     .split(':')
     .filter(Boolean);
-  const existingSet = new Set(currentParts);
-  const prepend = [];
+  const seen = new Set();
+  const ordered = [];
   for (const dir of candidates) {
-    if (existingSet.has(dir)) continue;
+    if (seen.has(dir)) continue;
     try {
       if (existsSync(dir) && statSync(dir).isDirectory()) {
-        prepend.push(dir);
-        existingSet.add(dir);
+        ordered.push(dir);
+        seen.add(dir);
       }
     } catch {
       // Skip inaccessible dir
     }
   }
+  for (const dir of currentParts) {
+    if (seen.has(dir)) continue;
+    ordered.push(dir);
+    seen.add(dir);
+  }
 
   return {
     ...baseEnv,
-    PATH: [...prepend, ...currentParts].join(':'),
+    PATH: ordered.join(':'),
     LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
     LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+    LARK_CLI_NO_PROXY_WARN: '1',
   };
 }
 
@@ -2260,6 +2266,27 @@ export async function buildIntakePlan({
       continue;
     }
 
+    const sourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16));
+    if (
+      graph?.existingIntakeSourceIds instanceof Set &&
+      graph.existingIntakeSourceIds.has(`${conv.channel}:${sourceId}`)
+    ) {
+      skippedCheckpoint.push({
+        channel: conv.channel,
+        peerFingerprint,
+        sourceId,
+        reason: 'already_ingested',
+      });
+      recordWatermark(
+        conv.channel,
+        peerFingerprint,
+        digest,
+        sourceId,
+        normalizeIsoTimestamp(conv.occurredAt),
+      );
+      continue;
+    }
+
     const layer1 = evaluateLayer1PreFilter(conv, { overrides, knownContacts });
     if (layer1.matched && layer1.skipByDefault && !includeNoise) {
       skippedPreFilter.push({
@@ -2479,11 +2506,21 @@ async function mapInBatches(items, batchSize, fn) {
 }
 
 async function loadFoundryGraphFromGateway(client) {
-  const [organizations, persons, opportunities] = await Promise.all([
+  const [organizations, persons, opportunities, existingIntakes] = await Promise.all([
     client.queryAll({ type: 'Organization' }),
     client.queryAll({ type: 'Person' }),
     client.queryAll({ type: 'Opportunity' }),
+    client.queryAll({ type: 'CommunicationIntake' }).catch(() => []),
   ]);
+
+  const existingIntakeSourceIds = new Set();
+  for (const intake of existingIntakes) {
+    const ch = intake?.properties?.channel;
+    const sid = intake?.properties?.sourceId;
+    if (typeof ch === 'string' && typeof sid === 'string' && ch && sid) {
+      existingIntakeSourceIds.add(`${ch}:${sid}`);
+    }
+  }
 
   const personOrgIds = new Map();
   await mapInBatches(organizations, 10, async org => {
@@ -2511,7 +2548,7 @@ async function loadFoundryGraphFromGateway(client) {
     }
   });
 
-  return { organizations, persons, opportunities, personOrgIds, opportunityOrgIds };
+  return { organizations, persons, opportunities, personOrgIds, opportunityOrgIds, existingIntakeSourceIds };
 }
 
 // ---------------------------------------------------------------------------
@@ -2695,6 +2732,7 @@ export async function collectAndIngest(options = {}) {
   const executedIngests = [];
   const ingestErrors = [];
   const channelsWithIngestErrors = new Set();
+  const failedPeerKeysByChannel = new Map();
 
   if (mode === 'apply') {
     for (const item of plan.planned) {
@@ -2711,17 +2749,40 @@ export async function collectAndIngest(options = {}) {
           resultRef: result,
         });
       } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (error?.httpStatus === 409 && /Request ID already used/i.test(errMsg)) {
+          const existingMatches = await client
+            .queryAll({ type: 'CommunicationIntake', where: { sourceId: item.input.sourceId } })
+            .catch(() => []);
+          if (existingMatches.some(obj => obj?.properties?.channel === item.channel)) {
+            plan.skippedCheckpoint.push({
+              channel: item.channel,
+              peerFingerprint: item.peerFingerprint,
+              sourceId: item.input.sourceId,
+              reason: 'already_ingested_409',
+            });
+            continue;
+          }
+        }
         channelsWithIngestErrors.add(item.channel);
+        if (!failedPeerKeysByChannel.has(item.channel)) {
+          failedPeerKeysByChannel.set(item.channel, new Set());
+        }
+        failedPeerKeysByChannel.get(item.channel).add(item.peerFingerprint);
         ingestErrors.push({
           channel: item.channel,
           sourceId: item.input.sourceId,
           requestId: item.requestId,
-          message: desensitizeIntakeText(error instanceof Error ? error.message : String(error), 300),
+          message: desensitizeIntakeText(errMsg, 300),
         });
       }
     }
 
-    // Step 5: Atomically save checkpoint ONLY for channels with zero source-level errors and zero ingest errors!
+    // Step 5: Atomically save checkpoint:
+    // - Preserve previous channel state verbatim when source-level collection errored;
+    // - When collection succeeded with partial item ingest errors, advance watermarks for
+    //   all succeeded/pre-filtered items while excluding only the failed peer fingerprints
+    //   so succeeded items never re-trigger HTTP 409 idempotency conflicts on the next run.
     if (checkpointPath) {
       const nextChannels = {};
       // Preserve any previously tracked channels untouched
@@ -2729,20 +2790,26 @@ export async function collectAndIngest(options = {}) {
         nextChannels[ch] = prevState;
       }
       for (const ch of channels) {
-        if (channelErrors[ch] || channelsWithIngestErrors.has(ch)) {
-          // Preserve previous watermark verbatim when channel errored
+        if (channelErrors[ch]) {
+          // Preserve previous watermark verbatim when channel collection errored
           if (checkpoint?.channels?.[ch]) {
             nextChannels[ch] = checkpoint.channels[ch];
           }
           continue;
         }
-        const prevFingerprints = checkpoint?.channels?.[ch]?.fingerprints ?? {};
+        const prevChannel = checkpoint?.channels?.[ch];
+        const prevFingerprints = prevChannel?.fingerprints ?? {};
+        const failedPeers = failedPeerKeysByChannel.get(ch);
+        const mergedFingerprints = { ...prevFingerprints };
+        for (const [fp, entry] of Object.entries(plan.watermarkUpdatesByChannel[ch] ?? {})) {
+          if (failedPeers?.has(fp)) continue;
+          mergedFingerprints[fp] = entry;
+        }
         nextChannels[ch] = {
-          lastCollectedAt: nowIso,
-          fingerprints: {
-            ...prevFingerprints,
-            ...(plan.watermarkUpdatesByChannel[ch] ?? {}),
-          },
+          lastCollectedAt: channelsWithIngestErrors.has(ch)
+            ? prevChannel?.lastCollectedAt ?? nowIso
+            : nowIso,
+          fingerprints: mergedFingerprints,
         };
       }
       const nextCheckpoint = {
