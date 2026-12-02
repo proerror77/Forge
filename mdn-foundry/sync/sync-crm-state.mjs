@@ -1902,6 +1902,7 @@ export async function runSync(options) {
   const executedIndexTransactions = [];
   const executedActions = [];
   const errors = [];
+  let streamStateChanged = false;
 
   if (mode === 'apply') {
     // Verify current applied_offset via index_status when checkpoint has a prior transaction ID
@@ -1913,6 +1914,7 @@ export async function runSync(options) {
           const serverApplied = Number(status.applied_offset);
           if (Number.isInteger(serverApplied) && serverApplied > streamOffsets[source]) {
             streamOffsets[source] = serverApplied;
+            streamStateChanged = true;
           }
         } catch {
           // Prior transaction ID may belong to a recreated schema; fall back to checkpoint offset
@@ -1922,33 +1924,64 @@ export async function runSync(options) {
 
     // 1) Ingest Organization & Person batches via POST /ontology/services/submit_index
     const CHUNK_SIZE = 500;
+    const MAX_OFFSET_RECOVERY_PROBES = 20;
     for (const source of [CRM_ORG_SOURCE, CRM_PERSON_SOURCE]) {
       const entries = plan.indexBatches[source];
       if (entries.length === 0) continue;
 
       for (let start = 0; start < entries.length; start += CHUNK_SIZE) {
         const chunk = entries.slice(start, start + CHUNK_SIZE);
-        const offset = streamOffsets[source] + 1;
+        let offset = streamOffsets[source] + 1;
         const observedAt = nextMonotonicObservedAt(streamObservedAt[source]);
         const hadCheckpointOffset = sameStreamCheckpoint && Number.isInteger(checkpoint?.streamOffsets?.[source]);
 
         try {
-          const submitted = await client.submitIndex({
-            source,
-            stream: streamName,
-            offset,
-            mode: 'batch',
-            observedAt,
-            rows: chunk.map(item => item.row),
-            deleted: [],
-          });
+          let submitted = null;
+          for (let probe = 0; probe <= MAX_OFFSET_RECOVERY_PROBES; probe += 1) {
+            try {
+              submitted = await client.submitIndex({
+                source,
+                stream: streamName,
+                offset,
+                mode: 'batch',
+                observedAt,
+                rows: chunk.map(item => item.row),
+                deleted: [],
+              });
+              break;
+            } catch (submitErr) {
+              const submitMsg = submitErr instanceof Error ? submitErr.message : String(submitErr);
+              if (submitErr?.httpStatus === 409 && /offset/i.test(submitMsg)) {
+                if (!hadCheckpointOffset) {
+                  throw new Error(
+                    `Missing or out-of-sync checkpoint for ${source} stream "${streamName}": offset ${offset} is already occupied on the server. ` +
+                    'Foundry v0.3.0 does not expose a stream-offset listing service without a prior transaction ID; ' +
+                    'provide the existing --checkpoint file containing streamOffsets or run with a fresh --stream <name>.',
+                  );
+                }
+                if (probe < MAX_OFFSET_RECOVERY_PROBES) {
+                  streamOffsets[source] = Math.max(streamOffsets[source], offset);
+                  streamStateChanged = true;
+                  offset += 1;
+                  continue;
+                }
+              }
+              throw submitErr;
+            }
+          }
+
+          // Persist server-accepted offset & txId immediately in memory before awaiting indexer apply,
+          // so even an indexer timeout never causes the next run to collide on this occupied offset.
+          streamOffsets[source] = Math.max(streamOffsets[source], offset);
+          streamObservedAt[source] = observedAt;
+          streamTransactionIds[source] = submitted.id;
+          streamStateChanged = true;
+
           const appliedStatus = await client.waitForIndexApplied(submitted.id, { timeoutMs: indexTimeoutMs });
           const serverAppliedOffset = Number(appliedStatus.applied_offset);
           streamOffsets[source] = Number.isInteger(serverAppliedOffset)
             ? Math.max(offset, serverAppliedOffset)
             : offset;
-          streamObservedAt[source] = observedAt;
-          streamTransactionIds[source] = submitted.id;
 
           executedIndexTransactions.push({
             source,
@@ -1963,12 +1996,8 @@ export async function runSync(options) {
           });
         } catch (error) {
           const rawMsg = error instanceof Error ? error.message : String(error);
-          if (error?.httpStatus === 409 && /offset/i.test(rawMsg) && !hadCheckpointOffset) {
-            throw new Error(
-              `Missing or out-of-sync checkpoint for ${source} stream "${streamName}": offset ${offset} is already occupied on the server. ` +
-              'Foundry v0.3.0 does not expose a stream-offset listing service without a prior transaction ID; ' +
-              'provide the existing --checkpoint file containing streamOffsets or run with a fresh --stream <name>.',
-            );
+          if (!hadCheckpointOffset && /Missing or out-of-sync checkpoint/i.test(rawMsg)) {
+            throw error;
           }
           errors.push({
             op: 'submit_index',
@@ -2090,6 +2119,21 @@ export async function runSync(options) {
           skippedCount: plan.summary.skippedCount,
         },
       );
+    } else if (errors.length > 0 && checkpointPath && streamStateChanged && checkpoint) {
+      // Preserve prior stateSha256 & entityDigests so the next run retries unapplied CRM data,
+      // while persisting any server-occupied streamOffsets / streamTransactionIds so it never 409-loops.
+      const partialCheckpoint = {
+        ...checkpoint,
+        streamName,
+        streamOffsets,
+        streamObservedAt,
+        streamTransactionIds,
+      };
+      assertNoSensitiveLeakage(partialCheckpoint, 'checkpoint');
+      await mkdir(dirname(checkpointPath), { recursive: true });
+      const tmpPath = `${checkpointPath}.tmp-${process.pid}-${Date.now()}`;
+      await writeFile(tmpPath, JSON.stringify(partialCheckpoint, null, 2) + '\n', 'utf8');
+      await rename(tmpPath, checkpointPath);
     }
   }
 

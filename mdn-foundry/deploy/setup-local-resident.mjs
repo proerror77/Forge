@@ -204,6 +204,7 @@ export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-${homeDir}}"
 export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-${publicUrl}}"
 export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
 export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+export LARK_CLI_NO_PROXY_WARN=1
 
 EXTRA_PATHS=(
   "${nodeDir}"
@@ -221,11 +222,19 @@ if [[ -d "$HOME/.nvm/versions/node" ]]; then
     fi
   done
 fi
+NEW_PATH=""
 for p in "\${EXTRA_PATHS[@]}"; do
-  if [[ -d "$p" && ":\${PATH:-}:" != *":$p:"* ]]; then
-    PATH="$p:\${PATH:-}"
+  if [[ -d "$p" && ":\${NEW_PATH}:" != *":$p:"* ]]; then
+    NEW_PATH="\${NEW_PATH:+\${NEW_PATH}:}$p"
   fi
 done
+IFS=':' read -r -a EXISTING_PATHS <<< "\${PATH:-}"
+for p in "\${EXISTING_PATHS[@]}"; do
+  if [[ -n "$p" && ":\${NEW_PATH}:" != *":$p:"* ]]; then
+    NEW_PATH="\${NEW_PATH:+\${NEW_PATH}:}$p"
+  fi
+done
+PATH="$NEW_PATH"
 export PATH
 
 NODE_BIN="${nodeBin}"
@@ -329,6 +338,7 @@ export MDN_PERSONAL_HOME="\${MDN_PERSONAL_HOME:-$HOME/.mdn-personal}"
 export PERSONAL_GATEWAY_URL="\${PERSONAL_GATEWAY_URL:-http://127.0.0.1:4781}"
 export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
 export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1
+export LARK_CLI_NO_PROXY_WARN=1
 
 EXTRA_PATHS=(
   "${nodeDir}"
@@ -347,11 +357,19 @@ if [[ -d "$HOME/.nvm/versions/node" ]]; then
     fi
   done
 fi
+NEW_PATH=""
 for p in "\${EXTRA_PATHS[@]}"; do
-  if [[ -d "$p" && ":\${PATH:-}:" != *":$p:"* ]]; then
-    PATH="$p:\${PATH:-}"
+  if [[ -d "$p" && ":\${NEW_PATH}:" != *":$p:"* ]]; then
+    NEW_PATH="\${NEW_PATH:+\${NEW_PATH}:}$p"
   fi
 done
+IFS=':' read -r -a EXISTING_PATHS <<< "\${PATH:-}"
+for p in "\${EXISTING_PATHS[@]}"; do
+  if [[ -n "$p" && ":\${NEW_PATH}:" != *":$p:"* ]]; then
+    NEW_PATH="\${NEW_PATH:+\${NEW_PATH}:}$p"
+  fi
+done
+PATH="$NEW_PATH"
 export PATH
 
 NODE_BIN="${nodeBin}"
