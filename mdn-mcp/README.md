@@ -1,25 +1,68 @@
 # MDN Ontology MCP Gateway (`mdn` — Palantir OMCP Architecture)
 
-遵循 **Palantir Ontology MCP (OMCP)** 架构设计的统一本机 MCP 网关（`http://127.0.0.1:4782/mcp`），将两套物理隔离的 Foundry Ontology（`MDNCompany 0.3.0` 与 `PersonalLife 1.0.0`）以**声明式 App Scope + 领域强类型工具**暴露给 **Hermes** 与 **Codex**。
+遵循 **Palantir Ontology MCP (OMCP)** 架构设计的统一本机 MCP 网关（`http://127.0.0.1:4782/mcp`），将两套物理隔离的 Foundry Ontology（`MDNCompany 0.3.0` 与 `PersonalLife 1.0.0`）以**声明式 App Scope + 调用方身份传播 + 非提权上游凭据绑定**暴露给 **Hermes**、**Codex** 及最小权限 PA 客户端。
 
-## 为什么符合 Palantir OMCP 架构
+## 核心安全与架构边界
 
-1. **业务消费（OMCP）与平台运维/构建（PMCP）严格分离**：
-   - `mdn` 仅面向业务消费（查询对象、调用领域 Query Function、提交受控 Action Type）。
-   - **明确移除**：任意 JS 代码执行（`execute_ontology` / `execute_action`）、176 个底层引擎运维/迁移工具后门，以及泛型 `apply_action` / `evaluate_ontology` 元工具。
-2. **领域强类型工具自动编译（零 Schema 漂移）**：
-   - 网关直接读取现网已发布的 `~/.mdn-company/installation/ontology.json` 与 `~/.mdn-personal/installation/ontology.json`，依据 [`app-scopes.json`](app-scopes.json) 自动把每个授权的 Query Function 和 Action Type 编译成带真实 JSON Schema 参数与 MCP `annotations` 的独立工具（如 `personal_ScheduleEvent`、`personal_GetPersonalDailyBriefing`、`company_AdvanceOpportunityStage`、`company_GetExecutiveOverview`）。
-3. **App-Scoped Object Reader**：
-   - 每个本体仅提供 `*_query_objects` 与 `*_get_object`（支持同时 `followLinks`），`objectType` 受枚举与服务端白名单双重限制，隐藏支持类型（如 `ExternalSyncRecord`）和内部状态日志默认不可见且 Fail-Closed 拒绝。
-4. **双库物理隔离与回环安全边界**：
-   - `company_*` → `http://127.0.0.1:4780/mcp`（`MDNCompany 0.3.0`，PG `eigos_v030`）
-   - `personal_*` → `http://127.0.0.1:4781/mcp`（`PersonalLife 1.0.0`，PG `eigos_personal_v100`）
-   - 仅监听 `127.0.0.1:4782` + `Host` 白名单 + Bearer Token 鉴权（`~/.mdn-mcp/` 权限 `700`，凭据 `600`）。
+1. **有效权限交集模型（`Caller Permission ∩ App Scope ∩ Upstream Authorization`）**：
+   - 每个 Bearer Token 解析为结构化调用主体 `principal = { alias, clientId, role, ontologies, allowedTools, deniedTools, upstreamTokens, upstreamAliases }`。
+   - 合法角色严格限定为 `'viewer' | 'reviewer' | 'operator'`，未知或缺失角色一律 **Fail-Closed（403）** 拒绝；非 `operator` 令牌若省略 `ontologies` 默认回退为空集 `[]`（Fail-Closed），仅本地既有 `operator` 令牌在省略 `ontologies` 时兼容保留 `['company', 'personal']`。
+   - 命名空间与角色过滤同时作用于发现面（`tools/list`、`mdn_ontology_overview`）与执行面（`tools/call`）：
+     - 未授权 `'personal'` 的调用方在 `tools/list` 与 `mdn_ontology_overview` 中完全不可见任何 `personal_*` 工具或个人本体元数据；手写调用 `personal_*` 或 `mdn_ontology_overview({ ontology: 'personal' })` 直接返回 `403`（`isError: true`），对 `:4781` 发起 **0 次**上游请求（`'company'` 对称同理）。
+     - `viewer`（只读）禁止发现或执行任何 `Action` 工具（如 `company_RecordAcceptance`、`company_ResolveDecision`）及受限查询（`restrictedQueries`，默认包含 `GetExecutiveOverviewIncludingRestricted`）。
+     - `reviewer` 仅允许读取及携带 `_scenarioId` 进行 Scenario 提案暂存（禁止直接修改实时账本状态），并可通过 `allowedTools` / `deniedTools` 进一步收敛工具白名单/黑名单。
+   - 提供只读 `mdn_whoami` 工具并在 `mdn_ontology_overview` 中回传 `caller: { clientId, role, ontologies }` 供客户端与验收测试自检。
 
-## 运维与验收命令
+2. **非提权上游凭据选择（严禁静默回退 `operator`）**：
+   - 网关转发至 `:4780`（`MDNCompany`）或 `:4781`（`PersonalLife`）时按严格顺序解析上游 Token：
+     1. `principal.upstreamTokens[ontology]`（显式直绑凭据，非 `operator` 禁止绑定上游 `operator` 凭据）；
+     2. `principal.upstreamAliases[ontology]` 在上游 `tokens.json` 中的映射；
+     3. `principal.clientId` 或 `principal.alias` 在上游 `tokens.json` 中的键名或 `record.clientId` 匹配（直接对接 `:4780` `resident-host.mjs` + `mcp-permissions-matrix.json` 的各 PA 独立凭据，如 `pa-sales-readonly`、`pa-hermes-readonly`、`pa-curator-internal`）；
+     4. `principal.role` 在上游 `tokens.json` 中的同名条目（如 `viewer` / `reviewer`）；
+     5. **仅当** `principal.role === 'operator'`（且非受限 PA `clientId`）且授权该本体时，才允许使用 `up.tokenAlias`（`operator`）。任何非 `operator` 调用方若在步骤 1–4 未命中非 `operator` 上游凭据，立即 **Fail-Closed（403 / `isError: true`）** 拒绝，绝不回退 `operator`。
+   - 每次上游调用均透传 `x-mdn-caller-client-id` 与 `x-mdn-caller-role` 请求头，并输出脱敏结构化审计日志（包含 `clientId`、`role`、`tool`、`ontology`、`upstreamAliasUsed`）。
+
+3. **业务消费（OMCP）与平台运维（PMCP）分离 & `/health` 最小披露**：
+   - 明确移除任意 JS 代码执行（`execute_ontology` / `execute_action`）、底层运维工具及泛型元工具；自动依据 [`app-scopes.json`](app-scopes.json) 与已发布 `ontology.json` 编译强类型工具。
+   - 未携带有效 Bearer Token 时，`GET /health` 仅返回最小状态 `{ ok, service: "mdn-mcp", status }`（200/503），不泄露 `definitionDigest`、`releaseId`、本体版本或上游地址；携带有效 Bearer Token 时仅返回 `principal.ontologies` 授权范围内的详情。
+
+## `~/.mdn-mcp/tokens.json` 令牌配置示例
+
+```json
+{
+  "schemaVersion": "2.0.0",
+  "tokens": {
+    "hermes": {
+      "token": "mdn_mcp_...",
+      "clientId": "mdn-hermes-operator",
+      "role": "operator",
+      "ontologies": ["company", "personal"]
+    },
+    "company-sales-viewer": {
+      "token": "mdn_mcp_...",
+      "clientId": "pa-sales-readonly",
+      "role": "viewer",
+      "ontologies": ["company"],
+      "upstreamAliases": { "company": "sales-readonly" },
+      "allowedTools": [
+        "mdn_whoami",
+        "mdn_ontology_overview",
+        "company_query_objects",
+        "company_get_object",
+        "company_ListActiveOpportunities"
+      ]
+    }
+  }
+}
+```
+
+## 测试、运维与验收命令
 
 ```bash
-# 部署 / 刷新 OMCP 网关与 App Scope 清单（自动保留已有 Token）
+# 运行独立自动化安全与权限交集测试套件（临时目录 + Mock 上游网关）
+node --test mdn-mcp/gateway.test.mjs
+
+# 部署 / 刷新 OMCP 网关与结构化 Token 清单（自动保留已有 Token 与自定义受限客户端）
 node mdn-mcp/setup-mdn-mcp.mjs
 
 # 端到端 OMCP 架构、安全边界与双本体实盘校验

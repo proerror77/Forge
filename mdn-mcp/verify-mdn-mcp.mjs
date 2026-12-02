@@ -54,10 +54,28 @@ async function main() {
   const tokensDoc = JSON.parse(readFileSync(TOKENS_FILE, 'utf8'));
   const hermesToken = tokensDoc.tokens?.hermes?.token;
   const codexToken = tokensDoc.tokens?.codex?.token;
+  const companyViewerToken = tokensDoc.tokens?.['company-viewer']?.token ?? null;
   assert.ok(hermesToken && codexToken, 'Expected hermes and codex tokens');
 
-  // 1. Health check (OMCP v2.0.0)
-  const healthRes = await fetch(`${BASE_URL}/health`);
+  // 1a. Unauthenticated Health check: minimal redacted status only (no digests/releases/upstream URLs)
+  const unauthHealthRes = await fetch(`${BASE_URL}/health`);
+  assert.equal(unauthHealthRes.status, 200);
+  const unauthHealth = await unauthHealthRes.json();
+  assert.deepEqual(unauthHealth, {
+    ok: true,
+    service: 'mdn-mcp',
+    status: 'ok',
+  });
+  const unauthRaw = JSON.stringify(unauthHealth);
+  assert.equal(unauthRaw.includes('definitionDigest'), false);
+  assert.equal(unauthRaw.includes('releaseId'), false);
+  assert.equal(unauthRaw.includes('4780'), false);
+  assert.equal(unauthRaw.includes('4781'), false);
+
+  // 1b. Authenticated Health check (OMCP v2.0.0)
+  const healthRes = await fetch(`${BASE_URL}/health`, {
+    headers: { authorization: `Bearer ${codexToken}` },
+  });
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json();
   assert.equal(health.ok, true);
@@ -116,7 +134,8 @@ async function main() {
   // 4. Palantir OMCP tool surface verification
   const listed = await rpc(codexToken, 'tools/list', {});
   const byName = new Map(listed.tools.map(t => [t.name, t]));
-  assert.equal(listed.tools.length, 77, `Expected 77 compiled OMCP tools, got ${listed.tools.length}`);
+  assert.equal(listed.tools.length, 78, `Expected 78 compiled OMCP tools, got ${listed.tools.length}`);
+  assert.ok(byName.has('mdn_whoami'), 'mdn_whoami must be exposed');
 
   // 4a. Negative check: NO generic RPC backdoors, NO arbitrary JS execution, NO PMCP/admin tools
   for (const forbidden of [
@@ -182,12 +201,28 @@ async function main() {
   });
   assert.equal(unexposedTool.isError, true, 'Unexposed admin tool must fail closed');
 
-  // 6. Live OMCP execution checks (read-only) across BOTH ontologies
+  // 6. Caller identity readback + Live OMCP execution checks across BOTH ontologies
+  const whoami = await rpc(hermesToken, 'tools/call', {
+    name: 'mdn_whoami',
+    arguments: {},
+  });
+  assert.notEqual(whoami.isError, true);
+  assert.deepEqual(whoami.structuredContent?.caller, {
+    clientId: 'mdn-hermes-operator',
+    role: 'operator',
+    ontologies: ['company', 'personal'],
+  });
+
   const overview = await rpc(hermesToken, 'tools/call', {
     name: 'mdn_ontology_overview',
     arguments: { ontology: 'all', includePropertyDetails: true },
   });
   assert.notEqual(overview.isError, true);
+  assert.deepEqual(overview.structuredContent?.caller, {
+    clientId: 'mdn-hermes-operator',
+    role: 'operator',
+    ontologies: ['company', 'personal'],
+  });
   const ovText = extractText(overview);
   assert.ok(ovText.includes('MDNCompany') && ovText.includes('PersonalLife'));
 
@@ -232,23 +267,62 @@ async function main() {
     assert.notEqual(got.isError, true, `personal_get_object failed: ${extractText(got).slice(0, 200)}`);
   }
 
+  // 7. Scoped non-operator token checks (when provisioned by setup-mdn-mcp.mjs)
+  const checks = [
+    'health_unauth_redacted_and_auth_full_omcp_v2',
+    'security_unauth_401_bad_token_401_host_403',
+    'handshake_and_202_notifications_hermes_and_codex',
+    'exact_78_compiled_domain_typed_tools_with_whoami',
+    'caller_identity_readback_in_whoami_and_overview',
+    'negative_no_execute_ontology_no_176_backdoor_no_generic_rpc',
+    'negative_hidden_ExternalSyncRecord_and_unscoped_ObjectTypes_rejected',
+    'positive_compiled_schemas_personal_ScheduleEvent_and_company_AdvanceOpportunityStage',
+    'live_typed_queries_GetExecutiveOverviewIncludingRestricted_GetPersonalDailyBriefing_GetActiveMattersPortfolio',
+    'live_scoped_object_readers_company_and_personal_with_followLinks',
+  ];
+
+  if (companyViewerToken) {
+    const viewerListed = await rpc(companyViewerToken, 'tools/list', {});
+    const viewerNames = new Set(viewerListed.tools.map(t => t.name));
+    assert.equal([...viewerNames].some(n => n.startsWith('personal_')), false);
+    assert.equal(viewerNames.has('company_RecordAcceptance'), false);
+    assert.equal(viewerNames.has('company_GetExecutiveOverviewIncludingRestricted'), false);
+
+    const viewerDeniedAction = await rpc(companyViewerToken, 'tools/call', {
+      name: 'company_RecordAcceptance',
+      arguments: {},
+    });
+    assert.equal(viewerDeniedAction.isError, true);
+
+    const viewerDeniedPersonal = await rpc(companyViewerToken, 'tools/call', {
+      name: 'personal_query_objects',
+      arguments: { objectType: 'Matter', limit: 1 },
+    });
+    assert.equal(viewerDeniedPersonal.isError, true);
+
+    const viewerHealthRes = await fetch(`${BASE_URL}/health`, {
+      headers: { authorization: `Bearer ${companyViewerToken}` },
+    });
+    assert.equal(viewerHealthRes.status, 200);
+    const viewerHealth = await viewerHealthRes.json();
+    assert.ok(viewerHealth.ontologies.company);
+    assert.equal(viewerHealth.ontologies.personal, undefined);
+
+    const viewerRead = await rpc(companyViewerToken, 'tools/call', {
+      name: 'company_query_objects',
+      arguments: { objectType: 'Organization', limit: 1 },
+    });
+    assert.notEqual(viewerRead.isError, true);
+    checks.push('scoped_company_viewer_non_escalating_isolation');
+  }
+
   console.log(
     JSON.stringify(
       {
         ok: true,
         architecture: 'palantir-omcp',
         toolCount: listed.tools.length,
-        checks: [
-          'health_200_omcp_v2_both_upstreams',
-          'security_unauth_401_bad_token_401_host_403',
-          'handshake_and_202_notifications_hermes_and_codex',
-          'exact_77_compiled_domain_typed_tools',
-          'negative_no_execute_ontology_no_176_backdoor_no_generic_rpc',
-          'negative_hidden_ExternalSyncRecord_and_unscoped_ObjectTypes_rejected',
-          'positive_compiled_schemas_personal_ScheduleEvent_and_company_AdvanceOpportunityStage',
-          'live_typed_queries_GetExecutiveOverviewIncludingRestricted_GetPersonalDailyBriefing_GetActiveMattersPortfolio',
-          'live_scoped_object_readers_company_and_personal_with_followLinks',
-        ],
+        checks,
         companyRelease: health.ontologies.company.releaseId,
         personalRelease: health.ontologies.personal.releaseId,
       },
