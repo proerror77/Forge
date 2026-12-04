@@ -1222,10 +1222,37 @@ function recordWorkItem({ project, commitment, ownerPerson, status = 'todo', ...
   });
 }
 
+const FEISHU_TASK_GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const OPEN_WORK_ITEM_STATUSES = new Set(['todo', 'in_progress', 'blocked']);
+
+function approvedFeishuTaskGuid(workItemId) {
+  try {
+    const bindings = JSON.parse(process.env.MDN_FEISHU_TASK_WRITEBACK_BINDINGS ?? '{}');
+    if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) return;
+    const guid = Object.hasOwn(bindings, workItemId) ? bindings[workItemId] : undefined;
+    if (typeof guid === 'string' && FEISHU_TASK_GUID.test(guid) &&
+        Object.values(bindings).filter(value => value === guid).length === 1) return guid;
+  } catch {
+    // Invalid operator configuration never grants permission to write.
+  }
+}
+
 function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...updates }, context) {
   return context.edit(workItem, async graph => {
+    const guid = updates.status === 'done' && !context.scenarioEvaluation && typeof context.deferEffect === 'function'
+      ? approvedFeishuTaskGuid(workItem.id)
+      : undefined;
+    const previous = guid ? (await graph.read(workItem)).properties : undefined;
     await graph.edit(workItem, expectedRevision, withUpdatedAt(updates));
     await replaceSingleLink(graph, 'WorkItemOwnerPerson', 'ownerPerson', workItem, ownerPerson);
+    if (previous?.sourceSystem === 'feishu_task' && previous.sourceId === guid &&
+        OPEN_WORK_ITEM_STATUSES.has(previous.status)) {
+      context.deferEffect({
+        name: 'complete_bound_feishu_task',
+        handler: 'CompleteBoundFeishuWorkItem',
+        payload: { workItem, guid },
+      });
+    }
   });
 }
 
@@ -3057,6 +3084,58 @@ async function reportDispatchReceipt(callbackMeta, { status, externalResourceId,
   }
 }
 
+async function executeBoundFeishuWorkItemCompletion({ workItem, guid }, { signal }) {
+  if (workItem?.type !== 'WorkItem' || typeof guid !== 'string' ||
+      guid !== approvedFeishuTaskGuid(workItem.id)) return 'canceled';
+
+  const gateway = new URL(process.env.MDN_EFFECT_CALLBACK_URL || 'http://127.0.0.1:4780');
+  if (gateway.protocol !== 'http:' || gateway.hostname !== '127.0.0.1' ||
+      gateway.username || gateway.password) throw new Error('飞书回写只允许核验本机 Foundry');
+  const token = resolveCallbackOperatorToken(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+  if (!token) throw new Error('飞书回写缺少工作项回读凭证');
+  const isCurrentBinding = async () => {
+    const response = await fetch(new URL('/ontology/query', gateway), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: { type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: guid }, limit: 2 } }),
+      redirect: 'error',
+      signal,
+    });
+    if (!response.ok) throw new Error('飞书回写无法核验工作项');
+    const { items } = await response.json();
+    if (!Array.isArray(items)) throw new Error('工作项回读格式无效');
+    return items.length === 1 && items[0].ref?.type === workItem.type && items[0].ref?.id === workItem.id &&
+      items[0].properties?.sourceSystem === 'feishu_task' && items[0].properties?.sourceId === guid &&
+      items[0].properties?.status === 'done';
+  };
+
+  const runFeishu = async args => parseJsonBestEffort((await execFileAsync('lark-cli', [
+    'task', ...args, '--as', 'user', '--format', 'json',
+  ], { env: buildConnectorExecEnv(), timeout: 9000, signal })).stdout);
+  const readCompletion = async () => {
+    const result = await runFeishu(['tasks', 'get', '--params', JSON.stringify({ task_guid: guid })]);
+    const task = result?.data?.task;
+    const completion = String(task?.completed_at ?? '');
+    if (result?.ok !== true || task?.guid?.toLowerCase() !== guid || !/^(0|[1-9][0-9]*)$/.test(completion)) {
+      throw new Error('飞书未返回原任务的有效完成状态');
+    }
+    return completion !== '0';
+  };
+
+  if (!await isCurrentBinding()) return 'canceled';
+  if (await readCompletion()) return;
+  if (guid !== approvedFeishuTaskGuid(workItem.id) || !await isCurrentBinding()) return 'canceled';
+  // Confirm through the original task even if the command lost its response.
+  try {
+    await runFeishu(['+complete', '--task-id', guid]);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (await readCompletion()) return;
+    throw error;
+  }
+  if (!await readCompletion()) throw new Error('飞书原任务未确认完成');
+}
+
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
   const { operation, args = {}, callback } = payload ?? {};
   const env = buildConnectorExecEnv();
@@ -3594,6 +3673,7 @@ export function register() {
     driver: () => createDeepSeekAgentDriver(),
     effects: new Map([
       ['FeishuConnectorEffect', executeFeishuConnectorEffect],
+      ['CompleteBoundFeishuWorkItem', executeBoundFeishuWorkItemCompletion],
       ['GwsConnectorEffect', executeGwsConnectorEffect],
     ]),
     handlers: new Map([
