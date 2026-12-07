@@ -12,6 +12,8 @@ import {
   DEFAULT_PERSONAL_GATEWAY_URL,
   formatBeijingIso,
 } from './sync-personal-life.mjs';
+import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
+import { isClosedPersonalStatus, shouldExcludeFromPersonalLife } from './boundary-filter.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -19,6 +21,7 @@ const SELF_FEISHU_USER_ID = process.env.PERSONAL_SELF_FEISHU_USER_ID || 'ou_4b8b
 const VALID_JOBS = new Set([
   'sync-life-ops',
   'process-alerts',
+  'lifecycle-sweep',
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
@@ -162,12 +165,24 @@ function makeCleanKey(prefix, raw) {
 // ---------------------------------------------------------------------------
 
 async function runSyncLifeOps(opts, personalClient) {
-  const [subItems, mediaShows, existingSubsRes] = await Promise.all([
+  const release = await personalClient.release();
+  const [subItems, mediaShows, existingSubsRes, existingMediaRes] = await Promise.all([
     readSubscriptionsLedger(opts.subsLedgerPath),
     readQuarkTrackerShows(opts.showsJsonPath),
-    personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => ({ items: [] })),
+    personalClient.fn('ListSubscriptions', { includeMuted: true }),
+    personalClient.fn('ListMediaWatchItems'),
   ]);
 
+  if (!Array.isArray(existingSubsRes?.items) || !Array.isArray(existingMediaRes?.items)) {
+    throw new Error('PersonalLife readback did not return complete item lists');
+  }
+  const existingMedia = new Map(existingMediaRes.items.map(row => [row.dedupeKey, row]));
+  if (existingMedia.size !== existingMediaRes.items.length || existingMedia.has(undefined)) {
+    throw new Error('PersonalLife media readback contains ambiguous keys');
+  }
+  if (new Set(mediaShows.map(sh => makeCleanKey('media', sh.id))).size !== mediaShows.length) {
+    throw new Error('Media source contains duplicate normalized keys');
+  }
   const existingSubKeys = new Set(
     (existingSubsRes?.items ?? []).flatMap(s => [s.id, s.dedupeKey].filter(Boolean)),
   );
@@ -176,6 +191,31 @@ async function runSyncLifeOps(opts, personalClient) {
     return !existingSubKeys.has(dk) && !existingSubKeys.has(`sub-${dk}`);
   });
 
+  const mediaPlan = mediaShows.map(sh => {
+    const dk = makeCleanKey('media', sh.id);
+    const payload = {
+      dedupeKey: dk,
+      title: sh.title,
+      mediaKind: sh.mediaKind,
+      watchStatus: sh.watchStatus,
+      isTracking: sh.isTracking,
+      accessScope: 'PRIVATE',
+    };
+    if (sh.originalTitle) payload.originalTitle = sh.originalTitle;
+    if (sh.driveBasePath) payload.driveBasePath = sh.driveBasePath;
+    if (sh.trackedSeasons && sh.trackedSeasons.length > 0) payload.trackedSeasons = sh.trackedSeasons;
+    if (sh.currentProgress) payload.currentProgress = sh.currentProgress;
+    if (sh.notes) payload.notes = sh.notes;
+
+    const prior = existingMedia.get(dk);
+    if (prior && (!Number.isSafeInteger(prior.revision) || prior.revision < 1)) {
+      throw new Error('PersonalLife media readback is missing an object revision');
+    }
+    return { dk, payload, prior, changed: !prior || Object.entries(payload)
+      .some(([key, value]) => JSON.stringify(value) !== JSON.stringify(prior[key])) };
+  });
+  const changedMedia = mediaPlan.filter(row => row.changed);
+  await personalClient.expectRelease(release);
   if (opts.mode === 'dry-run') {
     return {
       status: 'ok',
@@ -184,8 +224,10 @@ async function runSyncLifeOps(opts, personalClient) {
       existingOntologySubscriptions: (existingSubsRes?.items ?? []).length,
       missingSubscriptionsToSeed: missingSubs.length,
       mediaShowsCandidateCount: mediaShows.length,
+      mediaWritesPlanned: changedMedia.length,
     };
   }
+
 
   let subscriptionsSeeded = 0;
   for (const it of missingSubs) {
@@ -206,38 +248,26 @@ async function runSyncLifeOps(opts, personalClient) {
     if (it.why) payload.why = it.why;
     if (it.recommendedAction) payload.recommendedAction = it.recommendedAction;
 
+    await personalClient.expectRelease(release);
     await personalClient.action(
       'UpsertSubscription',
-      `sync-sub-${dk}-${sha256Hex(JSON.stringify(payload)).slice(0, 12)}`,
+      `sync-sub-v2-${sha256Hex(JSON.stringify([release, dk, payload])).slice(0, 48)}`,
       payload,
     );
     subscriptionsSeeded += 1;
   }
 
   let mediaSynced = 0;
-  for (const sh of mediaShows) {
-    const dk = makeCleanKey('media', sh.id);
-    const payload = {
-      dedupeKey: dk,
-      title: sh.title,
-      mediaKind: sh.mediaKind,
-      watchStatus: sh.watchStatus,
-      isTracking: sh.isTracking,
-      accessScope: 'PRIVATE',
-    };
-    if (sh.originalTitle) payload.originalTitle = sh.originalTitle;
-    if (sh.driveBasePath) payload.driveBasePath = sh.driveBasePath;
-    if (sh.trackedSeasons && sh.trackedSeasons.length > 0) payload.trackedSeasons = sh.trackedSeasons;
-    if (sh.currentProgress) payload.currentProgress = sh.currentProgress;
-    if (sh.notes) payload.notes = sh.notes;
-
+  for (const { dk, payload, prior } of changedMedia) {
+    await personalClient.expectRelease(release);
     await personalClient.action(
       'UpsertMediaWatchItem',
-      `sync-media-${dk}-${sha256Hex(JSON.stringify(payload)).slice(0, 12)}`,
+      `sync-media-v2-${sha256Hex(JSON.stringify([release, dk, prior?.revision ?? 0, payload])).slice(0, 48)}`,
       payload,
     );
     mediaSynced += 1;
   }
+  await personalClient.expectRelease(release);
 
   return {
     status: 'ok',
@@ -246,6 +276,160 @@ async function runSyncLifeOps(opts, personalClient) {
     existingOntologySubscriptions: (existingSubsRes?.items ?? []).length,
     subscriptionsSeeded,
     mediaSynced,
+    mediaUnchanged: mediaPlan.length - changedMedia.length,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fresh Closed-Object Index & Lifecycle Sweep Helpers (Never resurface closed items)
+// ---------------------------------------------------------------------------
+
+function normTitleKey(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[\s\-_—–:：,，.。()（）【】[\]「」『』/|｜]+/g, '')
+    .trim();
+}
+
+async function fetchClosedPersonalIndex(personalClient) {
+  const queryType = async (type, select) => {
+    const items = [];
+    let cursor;
+    for (let page = 0; page < 20; page += 1) {
+      const res = await personalClient.call('/ontology/query', {
+        query: { type, select, ...(cursor ? { cursor } : {}) },
+      });
+      if (res.status !== 200) break;
+      const batch = res.data?.items ?? [];
+      items.push(...batch);
+      const next = res.data?.nextCursor ?? res.data?.cursor ?? null;
+      if (!next || next === cursor || batch.length === 0) break;
+      cursor = next;
+    }
+    return items;
+  };
+
+  const comms = await queryType('Commitment', ['id', 'status', 'isOpen']);
+  const tasks = await queryType('Task', ['id', 'status', 'isOpen', 'dedupeKey', 'title']);
+  const events = await queryType('Event', ['id', 'status', 'externalCalendarEventId', 'title']);
+  const matters = await queryType('Matter', ['id', 'status', 'isOpen']);
+
+  const closedObjectKeys = new Set();
+  const closedFeishuTaskDedupeKeys = new Set();
+  const closedTaskTitles = new Set();
+  const closedFeishuEventIds = new Set();
+  const closedEventTitles = new Set();
+
+  for (const row of comms) {
+    const c = row.properties ?? row;
+    const id = row.ref?.id ?? c.id;
+    if (isClosedPersonalStatus(c.status, c.isOpen)) {
+      closedObjectKeys.add(`Commitment/${id}`);
+    }
+  }
+  for (const row of tasks) {
+    const t = row.properties ?? row;
+    const id = row.ref?.id ?? t.id;
+    if (isClosedPersonalStatus(t.status, t.isOpen)) {
+      closedObjectKeys.add(`Task/${id}`);
+      if (t.dedupeKey) closedFeishuTaskDedupeKeys.add(t.dedupeKey);
+      if (t.title) closedTaskTitles.add(normTitleKey(t.title));
+    }
+  }
+  for (const row of events) {
+    const e = row.properties ?? row;
+    const id = row.ref?.id ?? e.id;
+    if (isClosedPersonalStatus(e.status)) {
+      closedObjectKeys.add(`Event/${id}`);
+      if (e.externalCalendarEventId) closedFeishuEventIds.add(e.externalCalendarEventId);
+      if (e.title) closedEventTitles.add(normTitleKey(e.title));
+    }
+  }
+  for (const row of matters) {
+    const m = row.properties ?? row;
+    const id = row.ref?.id ?? m.id;
+    if (isClosedPersonalStatus(m.status, m.isOpen)) {
+      closedObjectKeys.add(`Matter/${id}`);
+    }
+  }
+
+  return {
+    closedObjectKeys,
+    closedFeishuTaskDedupeKeys,
+    closedTaskTitles,
+    closedFeishuEventIds,
+    closedEventTitles,
+  };
+}
+
+async function sweepPastConfirmedEvents(personalClient, nowDate, { apply = false, graceMinutes = 30 } = {}) {
+  const nowIso = formatBeijingIso(nowDate);
+  const nowMs = nowDate.getTime();
+  const listed = await personalClient.fn('ListEvents', { includeCancelled: false }).catch(() => ({ items: [] }));
+  const candidates = [];
+  for (const ev of listed?.items ?? []) {
+    if (ev.status !== 'confirmed') continue;
+    const endMs = Date.parse(ev.endAt ?? ev.window?.endAt ?? '');
+    if (Number.isFinite(endMs) && endMs <= nowMs - graceMinutes * 60_000) {
+      candidates.push(ev);
+    }
+  }
+  let completed = 0;
+  if (apply) {
+    for (const ev of candidates) {
+      await personalClient.action(
+        'CompleteEventIfPast',
+        `auto-complete-ev-${ev.id}-${ev.revision}`,
+        {
+          event: { type: 'Event', id: ev.id },
+          expectedRevision: ev.revision,
+          graceMinutes,
+          referenceTime: nowIso,
+        },
+      );
+      completed += 1;
+    }
+  }
+  return { candidateCount: candidates.length, completed };
+}
+
+async function runLifecycleSweep(opts, personalClient, nowDate) {
+  const apply = opts.mode === 'apply';
+  const [eventSweep, closedIndex, unreadRes, staleBacklog] = await Promise.all([
+    sweepPastConfirmedEvents(personalClient, nowDate, { apply }),
+    fetchClosedPersonalIndex(personalClient),
+    personalClient.service('process_notifications', { unread: true, limit: 50 }).catch(() => ({ items: [] })),
+    personalClient.fn('AnalyzeStaleBacklog', { referenceTime: formatBeijingIso(nowDate) }).catch(() => null),
+  ]);
+
+  const staleNotifs = (unreadRes?.items ?? []).filter(n => {
+    const key = n?.object ? `${n.object.type}/${n.object.id}` : null;
+    return key && closedIndex.closedObjectKeys.has(key);
+  });
+  let dismissedClosedNotifications = 0;
+  if (apply) {
+    for (const n of staleNotifs) {
+      if (!n?.id) continue;
+      await personalClient.service('read_process_notification', { id: n.id }).catch(() => null);
+      dismissedClosedNotifications += 1;
+    }
+  }
+
+  return {
+    status: 'ok',
+    job: 'lifecycle-sweep',
+    mode: opts.mode,
+    pastConfirmedEvents: eventSweep,
+    staleNotificationsForClosedObjects: staleNotifs.length,
+    dismissedClosedNotifications,
+    staleBacklog: staleBacklog
+      ? {
+          overdueTaskCount: staleBacklog.overdueTaskCount,
+          undatedStaleTaskCount: staleBacklog.undatedStaleTaskCount,
+          pastConfirmedEventCount: staleBacklog.pastConfirmedEventCount,
+          staleMatterCount: staleBacklog.staleMatterCount,
+        }
+      : null,
   };
 }
 
@@ -254,10 +438,37 @@ async function runSyncLifeOps(opts, personalClient) {
 // ---------------------------------------------------------------------------
 
 async function runProcessAlerts(opts, personalClient, nowDate) {
-  const res = await personalClient.service('process_notifications', { unread: true, limit: 20 });
-  const items = Array.isArray(res?.items) ? res.items : [];
+  const [res, closedIndex] = await Promise.all([
+    personalClient.service('process_notifications', { unread: true, limit: 20 }),
+    fetchClosedPersonalIndex(personalClient),
+  ]);
+  const rawItems = Array.isArray(res?.items) ? res.items : [];
+  const staleClosedItems = [];
+  const items = [];
+  for (const n of rawItems) {
+    const key = n?.object ? `${n.object.type}/${n.object.id}` : null;
+    if (key && closedIndex.closedObjectKeys.has(key)) {
+      staleClosedItems.push(n);
+    } else {
+      items.push(n);
+    }
+  }
+  let autoDismissedClosed = 0;
+  if (opts.mode === 'apply' && staleClosedItems.length > 0) {
+    for (const n of staleClosedItems) {
+      if (!n?.id) continue;
+      await personalClient.service('read_process_notification', { id: n.id }).catch(() => null);
+      autoDismissedClosed += 1;
+    }
+  }
   if (items.length === 0) {
-    return { status: 'ok', job: 'process-alerts', silent: true, unreadCount: 0 };
+    return {
+      status: 'ok',
+      job: 'process-alerts',
+      silent: true,
+      unreadCount: 0,
+      autoDismissedClosed,
+    };
   }
 
   const lines = [`🔔 **PersonalLife 自动治理提醒（${items.length} 条未读流程告警）**`, ''];
@@ -290,6 +501,7 @@ async function runProcessAlerts(opts, personalClient, nowDate) {
     job: 'process-alerts',
     silent: false,
     unreadCount: items.length,
+    autoDismissedClosed,
     markedRead,
     delivery,
   };
@@ -357,22 +569,44 @@ function resolveToken(homeDir, explicit, envKey) {
 function createClient(url, token) {
   const base = url.replace(/\/+$/, '');
   async function call(path, body) {
-    const res = await fetch(base + path, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(25_000),
-    });
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-    return { status: res.status, data };
+    let lastRes = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise(r => setTimeout(r, 400 * attempt));
+      try {
+        const res = await fetch(base + path, {
+          method: body === undefined ? 'GET' : 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: AbortSignal.timeout(60_000),
+        });
+        const text = await res.text();
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+        lastRes = { status: res.status, data };
+        if (res.status < 500 || path === '/ontology/actions') return lastRes;
+      } catch (err) {
+        if (attempt === 2 || path === '/ontology/actions') throw err;
+      }
+    }
+    return lastRes;
+  }
+  async function release() {
+    const res = await call('/health');
+    const id = res.data?.ontologyRelease;
+    if (res.status !== 200 || res.data?.status !== 'ok' || typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) {
+      throw new Error('Cannot verify active PersonalLife release');
+    }
+    return id;
   }
   return {
     call,
+    release,
+    async expectRelease(expected) {
+      if (await release() !== expected) throw new Error('PersonalLife release changed during sync; rerun from a fresh readback');
+    },
     async fn(name, input = {}) {
       const res = await call('/ontology/functions', { function: name, input });
       if (res.status !== 200) throw new Error(`fn(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
@@ -388,28 +622,17 @@ function createClient(url, token) {
       if (res.status !== 200) throw new Error(`service(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       return res.data;
     },
-    async ingestEvidence(rows, observedAt) {
-      if (!Array.isArray(rows) || rows.length === 0) return { submitted: 0, state: 'skipped_empty' };
-      const batchId = `batch-${sha256Hex(JSON.stringify(rows)).slice(0, 24)}`;
-      const res = await call('/ingest/streams/PersonalLife/EvidenceStreamSource/subs-billing-evidence', {
-        batchId,
-        mode: 'stream',
-        observedAt,
-        rows,
-        deleted: [],
+    // Billing evidence enters PersonalLife only through its Foundry pipeline (personal-pipeline-ingest.mjs).
+    // A quarantined row throws, so callers never cite evidence that did not reach the Ontology.
+    async ingestEvidence(rows, _observedAt) {
+      const personalHome = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
+      const result = await ingestViaPipeline((name, input) => this.service(name, input), 'subsBillingEvidence', rows, {
+        inputDir: join(personalHome, 'pipeline-inputs'),
       });
-      if (res.status !== 202 && res.status !== 200) {
-        throw new Error(`ingestEvidence HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      if (result.quarantinedIds?.length) {
+        throw new Error(`Evidence quarantined by ${result.pipeline}: ${result.quarantinedIds.join(', ')}`);
       }
-      const txId = res.data?.id;
-      const deadline = Date.now() + 10_000;
-      while (txId && Date.now() < deadline) {
-        const st = await call('/ontology/services/index_status', { id: txId });
-        if (st.status === 200 && st.data?.state === 'applied') return { submitted: rows.length, txId, state: 'applied' };
-        if (st.status === 200 && st.data?.state === 'failed') throw new Error(`Evidence ingest failed: ${st.data?.error}`);
-        await new Promise(r => setTimeout(r, 150));
-      }
-      return { submitted: rows.length, txId, state: 'pending_indexer' };
+      return result;
     },
   };
 }
@@ -752,37 +975,111 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 // Job 3: morning-brief (Dual-Ontology Daily 08:00 Brief)
 // ---------------------------------------------------------------------------
 
+// Keep these buckets disjoint and explicitly based on the same Foundry reply-state snapshot.
+function formatOutreachSnapshot(snapshot) {
+  const total = snapshot?.total;
+  const counts = snapshot?.byReplyState;
+  if (!Number.isSafeInteger(total) || total < 0 ||
+      !counts || typeof counts !== 'object' || Array.isArray(counts) ||
+      Object.values(counts).some(n => !Number.isSafeInteger(n) || n < 0) ||
+      Object.values(counts).reduce((a, b) => a + b, 0) !== total) {
+    return '- 外联追踪：待核实（本体读取失败或状态未对齐，不等于没有回信）';
+  }
+  const waiting = (counts.awaiting_reply ?? 0) + (counts.follow_up_sent ?? 0);
+  const due = (counts.follow_up_due ?? 0) + (counts.follow_up_proposed ?? 0);
+  const replied = counts.replied ?? 0;
+  const closed = counts.closed ?? 0;
+  const other = total - waiting - due - replied - closed;
+  const active = [`待回·未到跟进点 ${waiting}`, `待回·需跟进或已拟稿 ${due}`,
+    `已回复 ${replied}`, `已关闭 ${closed}`];
+  if (other) active.push(`其他状态·待核实 ${other}`);
+  return `- 外联追踪线程：**${total}** 条（${active.join('｜')}）。按本体已入库状态统计，不代表各渠道已同步至此刻。`;
+}
+
 async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   const today = formatBeijingIso(nowDate).slice(0, 10);
   const startIso = `${today}T00:00:00+08:00`;
   const endIso = formatBeijingIso(Date.parse(startIso) + 48 * 3600_000);
 
+  let companyReviewerClient = null;
+  try {
+    const companyTokens = JSON.parse(readFileSync(join(opts.companyHomeDir, 'tokens.json'), 'utf8'));
+    const revTok = companyTokens?.tokens?.['operator-reviewer']?.token;
+    if (revTok) companyReviewerClient = createClient(opts.companyGatewayUrl, revTok);
+  } catch {
+    // Optional reviewer digest
+  }
+
+  if (opts.mode === 'apply') {
+    await sweepPastConfirmedEvents(personalClient, nowDate, { apply: true }).catch(() => null);
+  }
+
+  // Run Company + Feishu reads in parallel with staged PersonalLife reads to avoid exhausting :4781's PG queryPool
+  const personalReadsPromise = (async () => {
+    const personalBriefing = await personalClient.fn('GetPersonalDailyBriefing', {
+      referenceTime: formatBeijingIso(nowDate),
+    });
+    const staleBacklog = await personalClient
+      .fn('AnalyzeStaleBacklog', { referenceTime: formatBeijingIso(nowDate) })
+      .catch(() => null);
+    const closedIndex = await fetchClosedPersonalIndex(personalClient);
+    const [personalPendingSyncs, ontologySubs, ontologyMedia, unreadProcNotifs] = await Promise.all([
+      personalClient.fn('ListExternalSyncRecords', { status: 'pending_approval' }),
+      personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => null),
+      personalClient.fn('ListMediaWatchItems', { trackingOnly: true }).catch(() => null),
+      personalClient.service('process_notifications', { unread: true, limit: 20 }).catch(() => null),
+    ]);
+    return {
+      personalBriefing,
+      staleBacklog,
+      closedIndex,
+      personalPendingSyncs,
+      ontologySubs,
+      ontologyMedia,
+      unreadProcNotifs,
+    };
+  })();
+
   const [
+    personalData,
+    companyOverview,
+    companyDecisions,
+    companyPendingDispatches,
+    companyOutreach,
+    companyCollateral,
+    companyHygiene,
+    companyPendingReviews,
+    companyMachineryReviews,
+    companyMachineryNotifs,
+    calRes,
+    taskRes,
+  ] = await Promise.all([
+    personalReadsPromise,
+    companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListOutreachThreads', {}).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('ListSalesCollateralRequests', {}).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.fn('AnalyzeCrmPipelineHygiene', {}).catch(() => null) : Promise.resolve(null),
+    companyReviewerClient ? companyReviewerClient.service('pending_scenario_reviews', { page: 1 }).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.service('machinery_reviews', {}).catch(() => null) : Promise.resolve(null),
+    companyClient ? companyClient.service('process_notifications', { unread: true, limit: 10 }).catch(() => null) : Promise.resolve(null),
+    runCmd('lark-cli', ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'], 45_000),
+    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
+  ]);
+  const {
     personalBriefing,
+    staleBacklog,
+    closedIndex,
     personalPendingSyncs,
     ontologySubs,
     ontologyMedia,
     unreadProcNotifs,
-    companyOverview,
-    companyDecisions,
-    companyPendingDispatches,
-    calRes,
-    taskRes,
-  ] = await Promise.all([
-    personalClient.fn('GetPersonalDailyBriefing', { referenceTime: formatBeijingIso(nowDate) }),
-    personalClient.fn('ListExternalSyncRecords', { status: 'pending_approval' }),
-    personalClient.fn('ListSubscriptions', { includeMuted: true }).catch(() => null),
-    personalClient.fn('ListMediaWatchItems', { trackingOnly: true }).catch(() => null),
-    personalClient.service('process_notifications', { unread: true, limit: 10 }).catch(() => null),
-    companyClient ? companyClient.fn('GetExecutiveOverview', { withinDays: 7 }).catch(() => null) : Promise.resolve(null),
-    companyClient ? companyClient.fn('ListPendingDecisions', {}).catch(() => null) : Promise.resolve(null),
-    companyClient ? companyClient.fn('ListExternalDispatches', { status: 'pending_approval' }).catch(() => null) : Promise.resolve(null),
-    runCmd('lark-cli', ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'], 45_000),
-    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
-  ]);
+  } = personalData;
 
+  // Always trust fresh Ontology state when reachable (never resurface closed records from legacy local JSON)
   const subsItems =
-    ontologySubs && Array.isArray(ontologySubs.items) && ontologySubs.items.length > 0
+    ontologySubs && Array.isArray(ontologySubs.items)
       ? ontologySubs.items.map(s => ({
           name: s.serviceName ?? s.title,
           status: s.status,
@@ -791,12 +1088,31 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
         }))
       : await readSubscriptionsLedger(opts.subsLedgerPath);
   const quarkStats =
-    ontologyMedia && typeof ontologyMedia.trackingCount === 'number' && ontologyMedia.trackingCount > 0
+    ontologyMedia && typeof ontologyMedia.trackingCount === 'number'
       ? { activeShows: ontologyMedia.trackingCount, totalShows: ontologyMedia.count }
       : await readQuarkTrackerStats(opts.showsJsonPath);
 
-  const calEvents = calRes.ok ? (Array.isArray(parseJsonTail(calRes.stdout)?.data) ? parseJsonTail(calRes.stdout).data : []) : [];
-  const openTasks = taskRes.ok ? (parseJsonTail(taskRes.stdout)?.data?.items ?? []) : [];
+  const rawCalEvents = calRes.ok ? (Array.isArray(parseJsonTail(calRes.stdout)?.data) ? parseJsonTail(calRes.stdout).data : []) : [];
+  const rawOpenTasks = taskRes.ok ? (parseJsonTail(taskRes.stdout)?.data?.items ?? []) : [];
+
+  const calEvents = rawCalEvents.filter(ev => {
+    const summary = String(ev?.summary ?? '').trim();
+    if (!summary) return false;
+    if (shouldExcludeFromPersonalLife({ title: summary, description: ev?.description ?? '' })) return false;
+    if (ev?.event_id && closedIndex.closedFeishuEventIds.has(String(ev.event_id))) return false;
+    return true;
+  });
+
+  const openTasks = rawOpenTasks.filter(t => {
+    const summary = String(t?.summary ?? '').trim();
+    if (!summary) return false;
+    if (shouldExcludeFromPersonalLife({ title: summary, description: t?.description ?? '' })) return false;
+    const guid = String(t?.guid ?? t?.id ?? '');
+    const ftaskKey = guid ? `ftask-${sha256Hex(guid).slice(0, 18)}` : null;
+    if (ftaskKey && closedIndex.closedFeishuTaskDedupeKeys.has(ftaskKey)) return false;
+    if (closedIndex.closedTaskTitles.has(normTitleKey(summary))) return false;
+    return true;
+  });
 
   const md = [`☀️ **每日晨间计划摘要｜${today}（双本体驱动）**`, ''];
 
@@ -819,7 +1135,34 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
       0;
     const decCount = companyDecisions?.count ?? companyOverview.pendingDecisions?.count ?? 0;
     const pendDisp = companyPendingDispatches?.count ?? 0;
-    md.push(`- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审批对外动作：**${pendDisp}**`);
+    const reviewItems = Array.isArray(companyPendingReviews?.items) ? companyPendingReviews.items : [];
+    md.push(
+      `- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审阅 Scenario：**${reviewItems.length}**｜待审批对外草稿：**${pendDisp}**`,
+    );
+    md.push(formatOutreachSnapshot(companyOutreach));
+    if (reviewItems.length > 0) {
+      const byWf = {};
+      for (const rv of reviewItems) byWf[rv.name] = (byWf[rv.name] ?? 0) + 1;
+      const wfBreakdown = Object.entries(byWf).map(([k, v]) => `${k}×${v}`).join('、');
+      md.push(`  · [待审阅提案] ${wfBreakdown}（命令行查看：\`~/.mdn-company/runtime/mdn-company-ctl.sh reviews-detail\`）`);
+    }
+    const decks = (companyCollateral?.items ?? []).filter(c => c.status !== 'sent' && c.status !== 'archived');
+    for (const dk of decks.slice(0, 4)) {
+      md.push(`  · [定制 Deck·${dk.status}] ${dk.name}${dk.previewUrl ? ` → ${dk.previewUrl}` : ''}`);
+    }
+    const machReviews = Array.isArray(companyMachineryReviews?.items) ? companyMachineryReviews.items : [];
+    const machNotifs = Array.isArray(companyMachineryNotifs?.items) ? companyMachineryNotifs.items : [];
+    if (machReviews.length > 0 || machNotifs.length > 0) {
+      md.push(`  · [Machinery 流程运营] 定期审视 **${machReviews.length}** 项｜未读超时告警 **${machNotifs.length}** 条`);
+      for (const mn of machNotifs.slice(0, 3)) {
+        md.push(`    - [Machinery] ${mn.object?.type ?? 'Object'}/${mn.object?.id ?? ''}：${mn.message ?? '状态停留超时'}`);
+      }
+    }
+    const stagnantCount = companyHygiene?.stagnantOpportunities?.length ?? 0;
+    const referralCount = companyHygiene?.partnerReferralUpdates?.length ?? 0;
+    if (stagnantCount > 0 || referralCount > 0) {
+      md.push(`  · [商机卫生与引荐] 停滞待清理商机 **${stagnantCount}** 条｜伙伴/VC 进展可同步 **${referralCount}** 条`);
+    }
     for (const d of (companyDecisions?.items ?? []).slice(0, 5)) {
       md.push(`  · [Decision] ${d.name}`);
     }
@@ -827,14 +1170,49 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     md.push('- （MDNCompany 暂未读取到摘要）');
   }
 
-  md.push('', '### 3. 个人本体（PersonalOntology v1.2.0：事项 · 承诺 · 活动 · 订阅 · 追剧）');
+  md.push('', '### 3. 个人本体（PersonalOntology v1.4.0：事项 · 承诺 · 活动 · 订阅 · 追剧）');
   const candPrefs = personalBriefing.candidatePreferencesCount ?? 0;
   const candRels = personalBriefing.candidateRelationshipsCount ?? 0;
-  const tbdEvents = personalBriefing.tbdLocationUpcomingEvents ?? [];
-  md.push(
-    `- 推进中事项：**${(personalBriefing.activeMatters ?? []).length}** 项｜我方待履约承诺：**${(personalBriefing.myDueCommitments ?? []).length}** 项｜等他人兑现：**${(personalBriefing.waitingOnOthersCommitments ?? []).length}** 项｜开放任务：**${(personalBriefing.openTasks ?? []).length}** 项｜待批外部动作：**${personalPendingSyncs.count ?? 0}**`,
+  const activeMatters = (personalBriefing.activeMatters ?? []).filter(
+    m => !isClosedPersonalStatus(m.status, m.isOpen) && !shouldExcludeFromPersonalLife(m),
   );
-  const procAlerts = Array.isArray(unreadProcNotifs?.items) ? unreadProcNotifs.items : [];
+  const myDueCommitments = (personalBriefing.myDueCommitments ?? []).filter(
+    c => !isClosedPersonalStatus(c.status, c.isOpen) && !shouldExcludeFromPersonalLife(c),
+  );
+  const waitingCommitments = (personalBriefing.waitingOnOthersCommitments ?? []).filter(
+    c => !isClosedPersonalStatus(c.status, c.isOpen) && !shouldExcludeFromPersonalLife(c),
+  );
+  const ontOpenTasks = (personalBriefing.openTasks ?? []).filter(
+    t => !isClosedPersonalStatus(t.status, t.isOpen) && !shouldExcludeFromPersonalLife(t),
+  );
+  const tbdEvents = (personalBriefing.tbdLocationUpcomingEvents ?? []).filter(
+    ev => !isClosedPersonalStatus(ev.status) && !shouldExcludeFromPersonalLife(ev),
+  );
+  md.push(
+    `- 推进中事项：**${activeMatters.length}** 项｜我方待履约承诺：**${myDueCommitments.length}** 项｜等他人兑现：**${waitingCommitments.length}** 项｜开放任务：**${ontOpenTasks.length}** 项｜待批外部动作：**${personalPendingSyncs.count ?? 0}**`,
+  );
+  if (
+    staleBacklog &&
+    (staleBacklog.overdueTaskCount > 0 ||
+      staleBacklog.undatedStaleTaskCount > 0 ||
+      staleBacklog.pastConfirmedEventCount > 0)
+  ) {
+    md.push(
+      `- 积压衰减巡检：超期任务 **${staleBacklog.overdueTaskCount}** 项｜无期限停滞任务 **${staleBacklog.undatedStaleTaskCount}** 项｜待自动完结历史活动 **${staleBacklog.pastConfirmedEventCount}** 场`,
+    );
+  }
+  const rawProcAlerts = Array.isArray(unreadProcNotifs?.items) ? unreadProcNotifs.items : [];
+  const procAlerts = [];
+  for (const al of rawProcAlerts) {
+    const key = al?.object ? `${al.object.type}/${al.object.id}` : null;
+    if (key && closedIndex.closedObjectKeys.has(key)) {
+      if (opts.mode === 'apply' && al.id) {
+        await personalClient.service('read_process_notification', { id: al.id }).catch(() => null);
+      }
+      continue;
+    }
+    procAlerts.push(al);
+  }
   if (candPrefs > 0 || candRels > 0 || procAlerts.length > 0) {
     md.push(
       `- 待人工核验候选：偏好 **${candPrefs}** 项｜关系 **${candRels}** 项｜未读 Automate 流程告警：**${procAlerts.length}** 条`,
@@ -846,13 +1224,13 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   for (const ev of tbdEvents.slice(0, 4)) {
     md.push(`  · [待定地点] ${ev.title}（${String(ev.startAt ?? '').slice(5, 16).replace('T', ' ')}｜locationStatus=tbd）`);
   }
-  for (const m of (personalBriefing.activeMatters ?? []).slice(0, 4)) {
+  for (const m of activeMatters.slice(0, 4)) {
     md.push(`  · [事项] ${m.title}（状态：${m.status}）`);
   }
-  for (const c of (personalBriefing.myDueCommitments ?? []).slice(0, 4)) {
+  for (const c of myDueCommitments.slice(0, 4)) {
     md.push(`  · [承诺->${c.promisedToName ?? '对方'}] ${c.title}${c.dueAt ? `（期限 ${String(c.dueAt).slice(5, 16).replace('T', ' ')}）` : ''}`);
   }
-  for (const w of (personalBriefing.waitingOnOthersCommitments ?? []).slice(0, 4)) {
+  for (const w of waitingCommitments.slice(0, 4)) {
     md.push(`  · [等待<-${w.promisedByName ?? '对方'}] ${w.title}`);
   }
 
@@ -992,6 +1370,7 @@ export async function runLifeAutomation(opts) {
 
   if (opts.job === 'sync-life-ops') return runSyncLifeOps(opts, personalClient);
   if (opts.job === 'process-alerts') return runProcessAlerts(opts, personalClient, nowDate);
+  if (opts.job === 'lifecycle-sweep') return runLifecycleSweep(opts, personalClient, nowDate);
   if (opts.job === 'meeting-reminder') return runMeetingReminder(opts, personalClient, nowDate);
   if (opts.job === 'subs-alert') return runSubsAlert(opts, personalClient, nowDate);
   if (opts.job === 'morning-brief') return runMorningBrief(opts, personalClient, companyClient, nowDate);

@@ -14,6 +14,7 @@ export const SELF_FEISHU_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
 export const COMMITMENT_TERMINAL = new Set(['fulfilled', 'waived', 'cancelled']);
 export const TASK_TERMINAL = new Set(['done', 'dropped']);
 export const EVENT_TERMINAL = new Set(['completed', 'cancelled']);
+export const MATTER_TERMINAL = new Set(['completed', 'archived']);
 export const EXTERNAL_SYNC_TERMINAL = new Set(['dispatched', 'failed', 'rejected', 'cancelled']);
 
 const TIER1_SELF_OPERATIONS = new Set([
@@ -81,8 +82,58 @@ function withUpdatedAt(fields, context) {
   return compact({ ...fields, updatedAt: nowIso(context) });
 }
 
+// A Function call runs at most FUNCTION_READ_CONCURRENCY object reads at once. Each read takes a pooled connection
+// and a follow of a type with derived properties opens its own transaction, so handlers that fan out over every
+// matter, commitment, event or task (and the daily briefing, which runs several of them at once) issued over a hundred
+// reads together, exhausted the gateway's connection pool and failed with HTTP 500 (GetActiveMattersPortfolio,
+// 2026-12-04). On a dedicated (transaction) connection the reads run one at a time.
+const FUNCTION_READ_CONCURRENCY = 4;
+const BOUNDED_READS = Symbol('boundedReads');
+const BOUNDED_READ_METHODS = new Set(['read', 'readBatch', 'readLinks', 'follow', 'query', 'queryAll']);
+
+function boundedReads(objects) {
+  if (!objects || typeof objects !== 'object' || objects[BOUNDED_READS]) return objects;
+  const dedicated = objects.client !== undefined && objects.db?.pool !== undefined && objects.client !== objects.db.pool;
+  const limit = dedicated ? 1 : FUNCTION_READ_CONCURRENCY;
+  let active = 0;
+  const waiting = [];
+  const acquire = () => {
+    if (active < limit) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => waiting.push(resolve));
+  };
+  const release = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  };
+  const methods = new Map();
+  return new Proxy(objects, {
+    get(target, property) {
+      if (property === BOUNDED_READS) return true;
+      const value = Reflect.get(target, property, target);
+      if (typeof value !== 'function') return value;
+      if (!BOUNDED_READ_METHODS.has(property)) return value.bind(target);
+      if (!methods.has(property)) {
+        methods.set(property, async (...args) => {
+          await acquire();
+          try {
+            return await value.apply(target, args);
+          } finally {
+            release();
+          }
+        });
+      }
+      return methods.get(property);
+    },
+  });
+}
+
 function withScenarioEvaluation(fn) {
-  const wrapped = (input, context) => {
+  const wrapped = (input, callContext) => {
+    const context = callContext?.objects ? { ...callContext, objects: boundedReads(callContext.objects) } : callContext;
     const inEval = Boolean(context?.scenarioEvaluation);
     const nextContext =
       inEval && typeof context?.edit === 'function'
@@ -968,6 +1019,56 @@ function upsertMatterImpl(
   });
 }
 
+function appendBoundedNote(existing, tag, addition, maxLen = 8000) {
+  const cleanAdd = String(addition ?? '').trim();
+  if (!cleanAdd) return existing;
+  const line = `${tag} ${cleanAdd}`;
+  const combined = existing ? `${String(existing).trim()}\n${line}` : line;
+  return combined.slice(0, maxLen);
+}
+
+function archiveMatterImpl({ matter, expectedRevision, reason, notes }, context) {
+  return context.edit(matter, async graph => {
+    const row = await graph.read(matter);
+    const noteText = [reason, notes].filter(v => typeof v === 'string' && v.trim()).join(' — ');
+    const nextSummary = appendBoundedNote(row.properties.currentSummary, '[归档]', noteText);
+    await graph.edit(
+      matter,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'archived',
+          isOpen: false,
+          currentSummary: nextSummary,
+        },
+        context,
+      ),
+    );
+    return matter;
+  });
+}
+
+function completeMatterImpl({ matter, expectedRevision, completionSummary, notes }, context) {
+  return context.edit(matter, async graph => {
+    const row = await graph.read(matter);
+    const noteText = [completionSummary, notes].filter(v => typeof v === 'string' && v.trim()).join(' — ');
+    const nextSummary = appendBoundedNote(row.properties.currentSummary, '[完结]', noteText);
+    await graph.edit(
+      matter,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'completed',
+          isOpen: false,
+          currentSummary: nextSummary,
+        },
+        context,
+      ),
+    );
+    return matter;
+  });
+}
+
 function recordInteractionImpl(
   {
     dedupeKey,
@@ -1285,7 +1386,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
 
 async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }) {
   const allMatters = await objects.queryAll({ type: 'Matter' });
-  const selected = includeClosed ? allMatters : allMatters.filter(m => Boolean(m.properties.isOpen));
+  const selected = includeClosed
+    ? allMatters
+    : allMatters.filter(m => Boolean(m.properties.isOpen) && !MATTER_TERMINAL.has(m.properties.status));
 
   const enriched = await Promise.all(
     selected.map(async m => {
@@ -1504,14 +1607,29 @@ function activateCommitmentImpl({ commitment, expectedRevision, dueAt, evidenceR
 }
 
 function fulfillCommitmentImpl(
-  { commitment, expectedRevision, fulfillmentSummary, fulfilledAt, evidenceRefs = [] },
+  {
+    commitment,
+    expectedRevision,
+    fulfillmentSummary,
+    fulfilledAt,
+    attestationMode,
+    evidenceRefs = [],
+  },
   context,
 ) {
-  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
-    throw new Error('履行承诺（FulfillCommitment）必须提供实际履约证据 Evidence，不能仅凭任务完成口头结案');
+  const cleanSummary = String(fulfillmentSummary ?? '').trim();
+  if (!cleanSummary) {
+    throw new Error('履行承诺（FulfillCommitment）必须提供非空的履约说明 fulfillmentSummary');
+  }
+  const hasExternalEvidence = Array.isArray(evidenceRefs) && evidenceRefs.length > 0;
+  const resolvedMode = attestationMode ?? (hasExternalEvidence ? 'evidence_backed' : 'user_self_report');
+  if (resolvedMode === 'evidence_backed' && !hasExternalEvidence) {
+    throw new Error(
+      'evidence_backed 模式履行承诺必须提供至少一条实际履约 Evidence；若为本人线下自述履约确认，请使用 attestationMode="user_self_report" 或省略 evidenceRefs',
+    );
   }
   return context.edit(commitment, async graph => {
-    await graph.read(commitment);
+    const row = await graph.read(commitment);
     const ts = fulfilledAt ?? nowIso(context);
     await graph.edit(
       commitment,
@@ -1521,7 +1639,7 @@ function fulfillCommitmentImpl(
           status: 'fulfilled',
           isOpen: false,
           fulfilledAt: ts,
-          fulfillmentSummary,
+          fulfillmentSummary: cleanSummary,
         },
         context,
       ),
@@ -1529,6 +1647,44 @@ function fulfillCommitmentImpl(
     for (const evRef of evidenceRefs) {
       await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commitment, evRef, {
         supportRole: 'fulfillment',
+      });
+    }
+    if (resolvedMode === 'user_self_report') {
+      const excerpt = `[本人自述履约确认] ${cleanSummary}`.slice(0, 8000);
+      const excerptHash = createHash('sha256').update(excerpt).digest('hex');
+      const evDedupe = slugKey(
+        `self-attest-${String(commitment.id).slice(0, 60)}-${excerptHash.slice(0, 12)}`,
+        'self-attest',
+      );
+      const evId = makeId('ev-', evDedupe);
+      const evRef = ref('Evidence', evId);
+      const [existingEv] = await graph.queryAll({ type: 'Evidence', where: { id: evId } });
+      if (!existingEv) {
+        await graph.create(
+          evRef,
+          withCreateTimestamps(
+            {
+              id: evId,
+              title: `自述履约确认：${row.properties.title ?? commitment.id}`.slice(0, 240),
+              dedupeKey: evDedupe,
+              sourceRef: {
+                sourceSystem: 'manual',
+                externalId: `self-attestation:${commitment.id}:${excerptHash.slice(0, 12)}`.slice(0, 200),
+                locator: `user_self_report://${actorId(context)}/${commitment.id}`.slice(0, 500),
+                capturedAt: ts,
+              },
+              excerpt,
+              excerptHash,
+              observedAt: ts,
+              status: 'active',
+              accessScope: row.properties.accessScope ?? 'PRIVATE',
+            },
+            context,
+          ),
+        );
+      }
+      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commitment, evRef, {
+        supportRole: 'self_attestation',
       });
     }
     return commitment;
@@ -1698,6 +1854,50 @@ function dropTaskImpl({ task, expectedRevision, reason }, context) {
       ),
     );
     return task;
+  });
+}
+
+function batchArchiveTasksImpl(
+  { items = [], terminalStatus = 'dropped', defaultReason },
+  context,
+) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('BatchArchiveTasks 至少需要提供 1 条待归档任务');
+  }
+  const seen = new Set();
+  for (const entry of items) {
+    const tid = entry?.task?.id;
+    if (!tid || seen.has(tid)) {
+      throw new Error(`BatchArchiveTasks 包含重复或无效的任务 ID: ${String(tid ?? '')}`);
+    }
+    seen.add(tid);
+  }
+  const primaryRef = items[0].task;
+  return context.edit(primaryRef, async graph => {
+    const ts = nowIso(context);
+    const tag = terminalStatus === 'done' ? '[批量完成]' : '[批量归档]';
+    for (const entry of items) {
+      const row = await graph.read(entry.task);
+      if (TASK_TERMINAL.has(row.properties.status)) {
+        throw new Error(`任务 ${entry.task.id} 已处于终态 (${row.properties.status})，不可重复归档`);
+      }
+      const note = entry.reason ?? defaultReason;
+      const nextDesc = appendBoundedNote(row.properties.description, tag, note);
+      await graph.edit(
+        entry.task,
+        entry.expectedRevision,
+        withUpdatedAt(
+          {
+            status: terminalStatus,
+            isOpen: false,
+            ...(terminalStatus === 'done' ? { completedAt: ts } : {}),
+            description: nextDesc,
+          },
+          context,
+        ),
+      );
+    }
+    return primaryRef;
   });
 }
 
@@ -2000,6 +2200,38 @@ function completeEventImpl({ event, expectedRevision, notes }, context) {
   });
 }
 
+function completeEventIfPastImpl(
+  { event, expectedRevision, graceMinutes = 30, referenceTime, notes },
+  context,
+) {
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    if (row.properties.status !== 'confirmed') {
+      return event;
+    }
+    const endMs = Date.parse(row.properties.window?.endAt ?? '');
+    const nowMs = Date.parse(referenceTime ?? nowIso(context));
+    const cutoffMs = nowMs - Math.max(0, Number(graceMinutes ?? 30)) * 60_000;
+    if (!Number.isFinite(endMs) || !Number.isFinite(nowMs) || endMs > cutoffMs) {
+      // Future or ongoing event: intentionally left untouched.
+      return event;
+    }
+    const autoNote = notes ?? `活动结束时间（${row.properties.window?.endAt}）已过，自动转为 completed`;
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          status: 'completed',
+          notes: appendBoundedNote(row.properties.notes, '[自动完结]', autoNote),
+        },
+        context,
+      ),
+    );
+    return event;
+  });
+}
+
 function markEventExternalSyncedImpl(
   { event, expectedRevision, calendarProvider, externalCalendarEventId, calendarSyncState },
   context,
@@ -2054,10 +2286,27 @@ function requestSelfSyncImpl(
   const effectHandler = resolveEffectHandlerName(connector);
 
   return context.edit(recRef, async graph => {
-    if (event) await graph.read(event);
+    const linked=event ? await graph.read(event) : null;
+    if(parsedPayload.guard==='shared-private-calendar-v1') {
+      const p=linked?.properties;
+      if(!p||p.accessScope!=='PRIVATE'||connector!=='feishu_calendar'||!guardedCalendarOps.has(operation)||
+        !['confirmed','proposed'].includes(p.status))throw new Error('Guarded operation requires a live private Event');
+      if(operation!=='calendar_create' && (p.calendarProvider!=='feishu_primary'||
+        p.externalCalendarEventId!==parsedPayload.eventId||
+        Date.parse(p.window?.startAt)!==Date.parse(parsedPayload.expectedStartAt)||
+        Date.parse(p.window?.endAt)!==Date.parse(parsedPayload.expectedEndAt)))throw new Error('Guarded operation original event mismatch');
+      if(operation==='calendar_create'&&(p.externalCalendarEventId||p.title!==parsedPayload.summary||
+        Date.parse(p.window?.startAt)!==Date.parse(parsedPayload.startAt)||
+        Date.parse(p.window?.endAt)!==Date.parse(parsedPayload.endAt)))throw new Error('Guarded create differs from the personal Event');
+    }
     if (task) await graph.read(task);
     const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
     if (prior) return recRef;
+    if(parsedPayload.guard==='shared-private-calendar-v1') {
+      const syncs=await graph.follow(event,'externalSyncRecords');
+      if(syncs.some(x=>x.properties.connector==='feishu_calendar'&&x.properties.status==='queued'))
+        throw new Error('Another calendar action is already pending');
+    }
 
     await graph.create(
       recRef,
@@ -2256,7 +2505,9 @@ function recordExternalSyncReceiptImpl(
 ) {
   return context.edit(syncRecord, async graph => {
     const row = await graph.read(syncRecord);
-    if (row.properties.status !== 'queued') return syncRecord;
+    const syncPayload=JSON.parse(row.properties.payloadJson || '{}');
+    if (row.properties.status !== 'queued' && !(syncPayload.guard==='shared-private-calendar-v1'&&
+      row.properties.status==='failed'&&outcome==='dispatched')) return syncRecord;
     const ts = nowIso(context);
     await graph.edit(
       syncRecord,
@@ -2277,12 +2528,22 @@ function recordExternalSyncReceiptImpl(
     if (linkedEvent && outcome === 'dispatched') {
       const op = row.properties.operation;
       const provider = row.properties.connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
+      const payload=JSON.parse(row.properties.payloadJson || '{}');
+      const guarded=payload.guard==='shared-private-calendar-v1';
+      const before=linkedEvent.properties;
+      if(guarded&&(before.accessScope!=='PRIVATE'||externalResourceId==null||
+        (op==='calendar_create'&&before.externalCalendarEventId&&before.externalCalendarEventId!==externalResourceId)||
+        (op!=='calendar_create'&&(before.externalCalendarEventId!==externalResourceId||
+          Date.parse(before.window?.startAt)!==Date.parse(payload.expectedStartAt)||
+          Date.parse(before.window?.endAt)!==Date.parse(payload.expectedEndAt))))) throw new Error('Ontology event changed during calendar sync');
+
       if ((op === 'calendar_create' || op === 'calendar_invite' || op === 'calendar_update') && externalResourceId) {
         await graph.edit(
           linkedEvent.ref,
           linkedEvent.revision,
           withUpdatedAt(
             {
+              ...(guarded&&op==='calendar_update'?{window:{...before.window,startAt:payload.startAt,endAt:payload.endAt}}:{}),
               calendarProvider: provider,
               externalCalendarEventId: externalResourceId,
               calendarSyncState: 'synced',
@@ -2467,7 +2728,7 @@ async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = 
   const refMs = Date.parse(asOfTime ?? new Date().toISOString());
   const all = await objects.queryAll({ type: 'Commitment' });
   const filtered = all.filter(c => {
-    if (!includeClosed && !c.properties.isOpen) return false;
+    if (!includeClosed && (!c.properties.isOpen || COMMITMENT_TERMINAL.has(c.properties.status))) return false;
     if (direction && c.properties.direction !== direction) return false;
     return true;
   });
@@ -2554,7 +2815,9 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
 
 async function listTasks({ includeClosed = false } = {}, { objects }) {
   const rows = await objects.queryAll({ type: 'Task' });
-  const filtered = includeClosed ? rows : rows.filter(r => Boolean(r.properties.isOpen));
+  const filtered = includeClosed
+    ? rows
+    : rows.filter(r => Boolean(r.properties.isOpen) && !TASK_TERMINAL.has(r.properties.status));
   const items = await Promise.all(
     filtered.map(async r => {
       const [comms, prepEvent, blocks, matter] = await Promise.all([
@@ -2603,14 +2866,15 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     listMediaWatchItems({ trackingOnly: true }, { objects }),
   ]);
 
-  const todayEvents = eventsRes.items.filter(ev => {
+  const activeEvents = eventsRes.items.filter(ev => !EVENT_TERMINAL.has(ev.status));
+  const todayEvents = activeEvents.filter(ev => {
     const startSh = ev.startAt
       ? new Date(Date.parse(ev.startAt) + 8 * 3600_000).toISOString().slice(0, 10)
       : '';
     return startSh === shanghaiDatePrefix;
   });
 
-  const upcomingEvents = eventsRes.items.filter(ev => {
+  const upcomingEvents = activeEvents.filter(ev => {
     const startMs = Date.parse(ev.startAt ?? '');
     return Number.isFinite(startMs) && startMs >= refMs - 3600_000 && startMs <= refMs + 7 * 86400_000;
   });
@@ -2639,6 +2903,117 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     tbdLocationUpcomingEvents,
     attentionSubscriptionsCount: subsRes.attentionCount,
     activeMediaTrackingCount: mediaRes.trackingCount,
+  };
+}
+
+async function analyzeStaleBacklog(
+  { referenceTime, staleDays = 14, overdueDays = 7, staleMatterDays = 30 } = {},
+  { objects },
+) {
+  const refIso = referenceTime ?? new Date().toISOString();
+  const refMs = Date.parse(refIso);
+  const staleCutoffMs = refMs - staleDays * 86400_000;
+  const overdueCutoffMs = refMs - overdueDays * 86400_000;
+  const matterCutoffMs = refMs - staleMatterDays * 86400_000;
+
+  const [tasks, events, matters] = await Promise.all([
+    objects.queryAll({
+      type: 'Task',
+      where: { isOpen: true },
+      select: ['id', 'title', 'status', 'isOpen', 'dueAt', 'updatedAt', 'recordedAt', 'sourceChannel'],
+    }),
+    objects.queryAll({
+      type: 'Event',
+      where: { status: 'confirmed' },
+      select: ['id', 'title', 'status', 'window'],
+    }),
+    objects.queryAll({
+      type: 'Matter',
+      where: { isOpen: true },
+      select: ['id', 'title', 'status', 'isOpen', 'matterKind', 'updatedAt', 'recordedAt'],
+    }),
+  ]);
+
+  const overdueTasks = [];
+  const undatedStaleTasks = [];
+  for (const t of tasks) {
+    if (!t.properties.isOpen || TASK_TERMINAL.has(t.properties.status)) continue;
+    const dueMs = t.properties.dueAt ? Date.parse(t.properties.dueAt) : NaN;
+    const touchedMs = Date.parse(t.properties.updatedAt ?? t.properties.recordedAt ?? '');
+    if (Number.isFinite(dueMs)) {
+      if (dueMs < overdueCutoffMs) {
+        overdueTasks.push({
+          id: t.ref.id,
+          revision: t.revision,
+          title: t.properties.title,
+          status: t.properties.status,
+          dueAt: t.properties.dueAt,
+          overdueDays: Math.floor((refMs - dueMs) / 86400_000),
+          sourceChannel: t.properties.sourceChannel ?? null,
+        });
+      }
+    } else if (Number.isFinite(touchedMs) && touchedMs < staleCutoffMs) {
+      undatedStaleTasks.push({
+        id: t.ref.id,
+        revision: t.revision,
+        title: t.properties.title,
+        status: t.properties.status,
+        updatedAt: t.properties.updatedAt ?? t.properties.recordedAt,
+        staleDays: Math.floor((refMs - touchedMs) / 86400_000),
+        sourceChannel: t.properties.sourceChannel ?? null,
+      });
+    }
+  }
+
+  const pastConfirmedEvents = [];
+  for (const ev of events) {
+    if (ev.properties.status !== 'confirmed') continue;
+    const endMs = Date.parse(ev.properties.window?.endAt ?? '');
+    if (Number.isFinite(endMs) && endMs < refMs) {
+      pastConfirmedEvents.push({
+        id: ev.ref.id,
+        revision: ev.revision,
+        title: ev.properties.title,
+        startAt: ev.properties.window?.startAt ?? null,
+        endAt: ev.properties.window?.endAt ?? null,
+        hoursPastEnd: Math.floor((refMs - endMs) / 3600_000),
+      });
+    }
+  }
+
+  const staleMatters = [];
+  for (const m of matters) {
+    if (!m.properties.isOpen || MATTER_TERMINAL.has(m.properties.status)) continue;
+    const touchedMs = Date.parse(m.properties.updatedAt ?? m.properties.recordedAt ?? '');
+    if (Number.isFinite(touchedMs) && touchedMs < matterCutoffMs) {
+      staleMatters.push({
+        id: m.ref.id,
+        revision: m.revision,
+        title: m.properties.title,
+        status: m.properties.status,
+        matterKind: m.properties.matterKind,
+        updatedAt: m.properties.updatedAt ?? m.properties.recordedAt,
+        staleDays: Math.floor((refMs - touchedMs) / 86400_000),
+      });
+    }
+  }
+
+  overdueTasks.sort((a, b) => b.overdueDays - a.overdueDays);
+  undatedStaleTasks.sort((a, b) => b.staleDays - a.staleDays);
+  pastConfirmedEvents.sort((a, b) => String(a.endAt ?? '').localeCompare(String(b.endAt ?? '')));
+  staleMatters.sort((a, b) => b.staleDays - a.staleDays);
+
+  return {
+    referenceTime: refIso,
+    thresholds: { staleDays, overdueDays, staleMatterDays },
+    overdueTaskCount: overdueTasks.length,
+    undatedStaleTaskCount: undatedStaleTasks.length,
+    pastConfirmedEventCount: pastConfirmedEvents.length,
+    staleMatterCount: staleMatters.length,
+    overdueTasks,
+    undatedStaleTasks,
+    pastConfirmedEvents,
+    staleMatters,
   };
 }
 
@@ -3241,7 +3616,7 @@ async function reportSyncReceipt(
     const queryBody = await queryRes.json();
     const row = queryBody?.items?.[0];
     if (!row?.revision) return;
-    await fetch(`${gatewayUrl}/ontology/actions`, {
+    const settled=await fetch(`${gatewayUrl}/ontology/actions`, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -3258,9 +3633,83 @@ async function reportSyncReceipt(
       }),
       signal,
     });
+    return settled.ok;
   } catch {
     // Non-fatal callback error
   }
+}
+
+// Guarded personal calendar effects: exact provider target, no invitations, and readback.
+const guardedCalendarOps = new Set(['calendar_create','calendar_update','calendar_delete']);
+const guardedMillis = t => t?.datetime ? Date.parse(t.datetime) : Number(t?.timestamp)*1000;
+const guardedSame = (row,start,end) => guardedMillis(row.start_time)===Date.parse(start) && guardedMillis(row.end_time)===Date.parse(end);
+const guardedAbsent = r => r?.ok===false && r.error?.type==='api' && Number(r.error?.code)===193001;
+const guardedWindow = (a,b) => Number.isFinite(Date.parse(a)) && Date.parse(b)>Date.parse(a);
+const guardedRow = r => r?.data?.event ?? r?.data;
+const guardedSnapshot = row => JSON.stringify([row.summary,row.description,row.visibility,row.free_busy_status,row.reminders]);
+
+export async function applyGuardedPersonalCalendar(operation,args,idempotencyKey,run) {
+  const id=args.calendarId;
+  if (!guardedCalendarOps.has(operation) || args.guard!=='shared-private-calendar-v1' ||
+      typeof id!=='string' || !/^[A-Za-z0-9_.@-]{10,180}$/.test(id) || id==='primary') throw new Error('Personal calendar not explicitly identified');
+  const cal=await run(['calendar','calendars','get','--as','user','--calendar-id',id,'--format','json']);
+  const calendar=cal?.data?.calendar ?? cal?.data;
+  if(cal?.ok!==true || calendar?.calendar_id!==id || calendar?.role!=='owner' || calendar?.permissions!=='private' || calendar?.is_deleted===true)
+    throw new Error('Calendar is not an owned private calendar');
+  const target=eventId=>['--as','user','--calendar-id',id,'--event-id',eventId,'--format','json'];
+  const own = (row,eventId)=>row?.event_id===eventId && row.organizer_calendar_id===id &&
+    ['private','default'].includes(row.visibility) && !row.recurrence && !row.recurring_event_id && !row.is_exception;
+  async function get(eventId){return run(['calendar','+get',...target(eventId)]);}
+  if(operation==='calendar_create') {
+    if(!guardedWindow(args.startAt,args.endAt) || !idempotencyKey || !/^(?:私人晚餐|私人航班 [A-Z][A-Z0-9]\d{3,4})$/u.test(args.summary))
+      throw new Error('Invalid private date or event title');
+    const minutes=1440;
+    const time=t=>({timestamp:String(Math.floor(Date.parse(t)/1000)),timezone:'Asia/Shanghai'});
+    const key=createHash('sha256').update(String(idempotencyKey)).digest('hex').slice(0,32);
+    const windowStart=new Date(Date.parse(args.startAt)-1000).toISOString();
+    const windowEnd=new Date(Date.parse(args.endAt)+1000).toISOString();
+    const agenda=await run(['calendar','+agenda','--as','user','--calendar-id',id,'--start',windowStart,'--end',windowEnd,'--format','json']);
+    const competing=Array.isArray(agenda?.data)?agenda.data:(agenda?.data?.items??agenda?.data?.events);
+    if(agenda?.ok!==true||!Array.isArray(competing)||agenda.data?.has_more===true||agenda.data?.page_token)throw new Error('Cannot verify private calendar for duplicate events');
+    const marker='Personal Life ref: '+key;
+    const same=competing.filter(r=>guardedSame(r,args.startAt,args.endAt));
+    const ownMatch=same.filter(r=>r.description===marker&&r.organizer_calendar_id===id);
+    if(same.length>0&&!(same.length===1&&ownMatch.length===1))throw new Error('Same-time calendar event needs review');
+    const body={summary:args.summary,description:marker,visibility:'private',free_busy_status:'free',
+      reminders:[{minutes}],start_time:time(args.startAt),end_time:time(args.endAt)};
+    const created=ownMatch.length===1?{ok:true,data:ownMatch[0]}:await run(['calendar','events','create','--as','user','--calendar-id',id,
+      '--idempotency-key',key,'--data',JSON.stringify(body),'--format','json']);
+    const eventId=guardedRow(created)?.event_id;
+    if(created?.ok!==true||!eventId)throw new Error('No create receipt');
+    const result=await get(eventId), row=guardedRow(result);
+    if(result?.ok!==true||!own(row,eventId)||row.visibility!=='private'||row.summary!==args.summary||
+      !guardedSame(row,args.startAt,args.endAt)||!row.reminders?.some(r=>Number(r.minutes)===minutes))
+      throw new Error('Create readback mismatch');
+    return {ok:true,data:{event_id:eventId}};
+  }
+  const eventId=args.eventId;
+  if(typeof eventId!=='string'||!/^[A-Za-z0-9_.-]{8,180}$/.test(eventId)||!guardedWindow(args.expectedStartAt,args.expectedEndAt))
+    throw new Error('Original private event not fully bound');
+  const response=await get(eventId), before=guardedRow(response);
+  if(operation==='calendar_delete'&&guardedAbsent(response))return {ok:true,data:{event_id:eventId}};
+  if(response?.ok!==true||!own(before,eventId))throw new Error('Wrong or non-private original event');
+  const attendees=await run(['calendar','+list-attendees',...target(eventId)]);
+  if(attendees?.ok!==true||attendees.data?.has_more!==false||!Array.isArray(attendees.data?.attendees)||attendees.data.attendees.length)
+    throw new Error('Cannot safely change an event with attendees');
+  if(operation==='calendar_update'&&guardedWindow(args.startAt,args.endAt)&&guardedSame(before,args.startAt,args.endAt))
+    return {ok:true,data:{event_id:eventId}};
+  if(!guardedSame(before,args.expectedStartAt,args.expectedEndAt))throw new Error('Original event changed since routing');
+  if(operation==='calendar_delete') {
+    const result=await run(['calendar','+delete',...target(eventId),'--notify=false','--yes']);
+    if(result?.ok!==true||!guardedAbsent(await get(eventId)))throw new Error('Delete not verified');
+  } else {
+    if(!guardedWindow(args.startAt,args.endAt))throw new Error('Invalid new event time');
+    const result=await run(['calendar','+update',...target(eventId),'--start',args.startAt,'--end',args.endAt,'--notify=false']);
+    const read=await get(eventId), after=guardedRow(read);
+    if(result?.ok!==true||read?.ok!==true||!own(after,eventId)||!guardedSame(after,args.startAt,args.endAt)||
+      guardedSnapshot(after)!==guardedSnapshot(before))throw new Error('Reschedule not verified');
+  }
+  return {ok:true,data:{event_id:eventId}};
 }
 
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
@@ -3424,13 +3873,16 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
   }
 
   try {
-    const { stdout } = await execFileAsync('lark-cli', cliArgs, {
-      env,
-      timeout: 40_000,
-      signal,
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    const parsed = parseJsonBestEffort(stdout);
+    const guarded=args.guard==='shared-private-calendar-v1';
+    const run=async argv=>{
+      try { return parseJsonBestEffort((await execFileAsync('lark-cli',argv,{env,timeout:40_000,signal,maxBuffer:8*1024*1024})).stdout); }
+      catch(error) {
+        const parsed=parseJsonBestEffort(error.stdout || error.stderr);
+        if(guarded&&guardedAbsent(parsed))return parsed;
+        throw error;
+      }
+    };
+    const parsed=guarded?await applyGuardedPersonalCalendar(operation,args,idempotencyKey,run):await run(cliArgs);
     const resourceId =
       parsed?.data?.event?.event_id ??
       parsed?.data?.event_id ??
@@ -3446,7 +3898,7 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       args.taskId ??
       args.token ??
       `p-feishu:${operation}:${String(idempotencyKey ?? '').slice(0, 16)}`;
-    await reportSyncReceipt(
+    const received=await reportSyncReceipt(
       callback,
       {
         outcome: 'dispatched',
@@ -3455,6 +3907,7 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       },
       signal,
     );
+    if(guarded&&!received)throw new Error('Calendar verified but Foundry receipt not committed');
     return 'completed';
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3658,6 +4111,154 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// External OpenAI-compatible embeddings for semantic search (added 2026-12-04)
+// ---------------------------------------------------------------------------
+// embedTextExternal@1.0.0 is one vector space: text-embedding-v4 at 1024 dimensions, currently served by
+// Alibaba Cloud Model Studio. MDN_EMBEDDING_BASE_URL and MDN_EMBEDDING_API_KEY in the installation env choose
+// the OpenAI-compatible endpoint. Another model or dimension count is another vector space: register a new
+// Function version (new implementation id) and build new semantic indexes for it. The engine lets only
+// embedTextLocal read protected text, so CONFIDENTIAL or compartmented fields never reach this Function.
+const EXTERNAL_EMBEDDING_MODEL = 'text-embedding-v4';
+const EXTERNAL_EMBEDDING_DIMENSIONS = 1024;
+const EXTERNAL_EMBEDDING_MAX_CHARS = 6000;
+const EXTERNAL_EMBEDDING_CACHE_LIMIT = 512;
+const EXTERNAL_EMBEDDING_IMPLEMENTATION_ID =
+  `mdn-openai-compatible-embedding:${EXTERNAL_EMBEDDING_MODEL}:${EXTERNAL_EMBEDDING_DIMENSIONS}:v1`;
+const externalEmbeddingCache = new Map();
+
+export const EXTERNAL_EMBEDDING_DEFINITION = {
+  apiName: 'embedTextExternal',
+  description: "外部 OpenAI 兼容向量嵌入函数（text-embedding-v4，1024 维，当前由阿里云百炼北京提供）。只用于未受保护的文本；机密或带隔离区的字段不会发往外部（引擎只允许 embedTextLocal 读取受保护文本，个人本体未配置本地嵌入）。更换模型或维度需要发布新的函数版本并重建语义索引。",
+  version: '1.0.0',
+  parameters: {
+    type: 'object',
+    properties: { text: { type: 'string' } },
+    required: ['text'],
+    additionalProperties: false,
+  },
+  returns: {
+    type: 'array',
+    items: { type: 'number' },
+    minItems: EXTERNAL_EMBEDDING_DIMENSIONS,
+    maxItems: EXTERNAL_EMBEDDING_DIMENSIONS,
+  },
+};
+
+function externalEmbeddingConfig() {
+  const baseUrl = String(process.env.MDN_EMBEDDING_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  const apiKey = String(process.env.MDN_EMBEDDING_API_KEY ?? '').trim();
+  const model = String(process.env.MDN_EMBEDDING_MODEL ?? EXTERNAL_EMBEDDING_MODEL).trim();
+  const dimensions = Number(process.env.MDN_EMBEDDING_DIMENSIONS ?? EXTERNAL_EMBEDDING_DIMENSIONS);
+  if (!baseUrl || !apiKey) {
+    throw new Error('embedTextExternal needs MDN_EMBEDDING_BASE_URL and MDN_EMBEDDING_API_KEY in the installation env');
+  }
+  let url;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error('MDN_EMBEDDING_BASE_URL is not a valid URL');
+  }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('MDN_EMBEDDING_BASE_URL must use https (plain http only on loopback)');
+  }
+  if (model !== EXTERNAL_EMBEDDING_MODEL || dimensions !== EXTERNAL_EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `embedTextExternal@1.0.0 is pinned to ${EXTERNAL_EMBEDDING_MODEL} at ${EXTERNAL_EMBEDDING_DIMENSIONS} dimensions; ` +
+        'another model needs a new Function version and new semantic indexes',
+    );
+  }
+  return { endpoint: `${baseUrl}/embeddings`, apiKey, model, dimensions };
+}
+
+function externalEmbeddingPause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Embedding request aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Embedding request aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function embedTextExternal({ text }, context = {}) {
+  const input = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, EXTERNAL_EMBEDDING_MAX_CHARS);
+  if (!input) {
+    // Whitespace has no meaning to embed; one fixed unit vector keeps such rows out of every result.
+    const unit = new Array(EXTERNAL_EMBEDDING_DIMENSIONS).fill(0);
+    unit[0] = 1;
+    return unit;
+  }
+  const config = externalEmbeddingConfig();
+  const cacheKey = createHash('sha256').update(`${config.model}\u0000${input}`).digest('hex');
+  const cached = externalEmbeddingCache.get(cacheKey);
+  if (cached) {
+    externalEmbeddingCache.delete(cacheKey);
+    externalEmbeddingCache.set(cacheKey, cached);
+    return [...cached];
+  }
+  const timeout = AbortSignal.timeout(25_000);
+  const signal = context?.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) await externalEmbeddingPause(400 * 3 ** (attempt - 1), signal);
+    let response;
+    try {
+      response = await fetch(config.endpoint, {
+        method: 'POST',
+        signal,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
+        body: JSON.stringify({
+          model: config.model,
+          input: [input],
+          dimensions: config.dimensions,
+          encoding_format: 'float',
+        }),
+      });
+    } catch (error) {
+      if (signal.aborted) throw new Error('Embedding request aborted or timed out');
+      lastError = new Error(`Embedding request failed: ${String(error?.message ?? error).slice(0, 200)}`);
+      continue;
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = String(body?.error?.message ?? body?.message ?? response.statusText).slice(0, 200);
+      lastError = new Error(`Embedding provider returned HTTP ${response.status}: ${detail}`);
+      if (response.status === 429 || response.status >= 500) continue;
+      throw lastError;
+    }
+    const vector = body?.data?.[0]?.embedding;
+    if (!Array.isArray(vector) || vector.length !== config.dimensions || !vector.every(value => Number.isFinite(value))) {
+      throw new Error(
+        `Embedding provider returned ${Array.isArray(vector) ? vector.length : 'no'} values; expected ${config.dimensions}`,
+      );
+    }
+    externalEmbeddingCache.set(cacheKey, vector);
+    if (externalEmbeddingCache.size > EXTERNAL_EMBEDDING_CACHE_LIMIT) {
+      externalEmbeddingCache.delete(externalEmbeddingCache.keys().next().value);
+    }
+    return [...vector];
+  }
+  throw lastError ?? new Error('Embedding request failed');
+}
+
+// ===========================================================================
+// Pipeline row parser for the personal stream sources
+// ===========================================================================
+// ParsePersonalPipelineRow is a component Function since PersonalLife 1.3.1 (2026-12-04): the function host
+// (~/.mdn-function-host) runs it as a WebAssembly component in its sandbox, so the parser of rows from
+// external syncs sees only its row: no files, network or environment. Source and build:
+// ~/.mdn-components/parse-personal-pipeline-row (its SHA-256 is the definition's implementation.sha256).
+
 export function register() {
   const evalEntries = [
     // Declarative Submission Criteria Guards
@@ -3686,6 +4287,8 @@ export function register() {
     ['GetActiveMattersPortfolio', getActiveMattersPortfolio],
     ['InspectEvidenceImpact', inspectEvidenceImpact],
     ['UpsertMatterImpl', upsertMatterImpl],
+    ['ArchiveMatterImpl', archiveMatterImpl],
+    ['CompleteMatterImpl', completeMatterImpl],
     ['RecordInteractionImpl', recordInteractionImpl],
     ['BindInteractionContextImpl', bindInteractionContextImpl],
     ['RecordDecisionImpl', recordDecisionImpl],
@@ -3702,6 +4305,7 @@ export function register() {
     ['ListTasks', listTasks],
     ['ListExternalSyncRecords', listExternalSyncRecords],
     ['GetPersonalDailyBriefing', getPersonalDailyBriefing],
+    ['AnalyzeStaleBacklog', analyzeStaleBacklog],
     ['MakeCommitmentImpl', makeCommitmentImpl],
     ['ActivateCommitmentImpl', activateCommitmentImpl],
     ['FulfillCommitmentImpl', fulfillCommitmentImpl],
@@ -3710,11 +4314,13 @@ export function register() {
     ['StartTaskImpl', startTaskImpl],
     ['CompleteTaskImpl', completeTaskImpl],
     ['DropTaskImpl', dropTaskImpl],
+    ['BatchArchiveTasksImpl', batchArchiveTasksImpl],
     ['ScheduleEventImpl', scheduleEventImpl],
     ['ConfirmEventImpl', confirmEventImpl],
     ['RescheduleEventImpl', rescheduleEventImpl],
     ['CancelEventImpl', cancelEventImpl],
     ['CompleteEventImpl', completeEventImpl],
+    ['CompleteEventIfPastImpl', completeEventIfPastImpl],
     ['MarkEventExternalSyncedImpl', markEventExternalSyncedImpl],
 
     // Module 4: Life Operations (Subscriptions & MediaWatchItem)
@@ -3765,6 +4371,13 @@ export function register() {
   });
 
   return {
+    functions: [
+      {
+        definition: EXTERNAL_EMBEDDING_DEFINITION,
+        implementationId: EXTERNAL_EMBEDDING_IMPLEMENTATION_ID,
+        handler: withScenarioEvaluation(embedTextExternal),
+      },
+    ],
     sources: new Map([
       ['ContactIdentityStreamSource', makeStreamSourceProjection('ContactIdentity')],
       ['InteractionStreamSource', makeStreamSourceProjection('Interaction')],

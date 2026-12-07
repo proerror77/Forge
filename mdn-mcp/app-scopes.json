@@ -92,7 +92,8 @@
         "ListSubscriptions",
         "ListMediaWatchItems",
         "MatchActiveEventsAndCommitments",
-        "AnalyzeEventContextAndImpact"
+        "AnalyzeEventContextAndImpact",
+        "AnalyzeStaleBacklog"
       ],
       "restrictedQueries": [],
       "exposedActions": [
@@ -104,6 +105,8 @@
         "StatePreference",
         "ReviewCandidatePreference",
         "UpsertMatter",
+        "ArchiveMatter",
+        "CompleteMatter",
         "RecordDecision",
         "RevokeDecision",
         "RetractEvidence",
@@ -115,11 +118,13 @@
         "StartTask",
         "CompleteTask",
         "DropTask",
+        "BatchArchiveTasks",
         "ScheduleEvent",
         "ConfirmEvent",
         "RescheduleEvent",
         "CancelEvent",
         "CompleteEvent",
+        "CompleteEventIfPast",
         "UpsertSubscription",
         "FlagSubscriptionPaymentFailure",
         "RequestSubscriptionCancellation",

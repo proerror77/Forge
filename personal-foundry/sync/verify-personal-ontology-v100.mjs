@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import {
   buildPipelineIngestionRows,
@@ -39,8 +39,17 @@ function parseEnvFile(path) {
 async function main() {
   const engineDir = resolve(process.argv[2] ?? DEFAULT_ENGINE_DIR);
   const compEnv = parseEnvFile(join(homedir(), '.mdn-company', 'env'));
-  const databaseUrl = process.env.DATABASE_URL || compEnv.DATABASE_URL;
+  const persEnv = existsSync(join(homedir(), '.mdn-personal', 'env'))
+    ? parseEnvFile(join(homedir(), '.mdn-personal', 'env'))
+    : {};
+  const databaseUrl = process.env.DATABASE_URL || persEnv.DATABASE_URL || compEnv.DATABASE_URL;
   assert(databaseUrl, '缺少 DATABASE_URL');
+  if (!process.env.EIGOS_FUNCTION_HOST_BIN && persEnv.EIGOS_FUNCTION_HOST_BIN) {
+    process.env.EIGOS_FUNCTION_HOST_BIN = persEnv.EIGOS_FUNCTION_HOST_BIN;
+  }
+  if (!process.env.EIGOS_FUNCTION_HOST_DATA && persEnv.EIGOS_FUNCTION_HOST_DATA) {
+    process.env.EIGOS_FUNCTION_HOST_DATA = persEnv.EIGOS_FUNCTION_HOST_DATA;
+  }
 
   const testSchema = `eigos_personal_g12_${randomBytes(4).toString('hex')}`;
   const tmpBuildDir = await mkdtemp(join(tmpdir(), 'personal-v100-g12-'));
@@ -64,6 +73,7 @@ async function main() {
     { openInstallation },
     { Access, businessGrants, resource, setGrants },
     { Indexing },
+    { ComponentFunctions },
     { createHostApp },
     { readConfig },
   ] = await Promise.all([
@@ -71,6 +81,7 @@ async function main() {
     fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/access.js'),
     fromEngine('packages/runtime/indexing.js'),
+    fromEngine('packages/runtime/component-functions.js'),
     fromEngine('apps/gateway/host.js'),
     fromEngine('packages/core/config.js'),
   ]);
@@ -91,6 +102,11 @@ async function main() {
     await db.initialize();
     const publisher = { owner: 'g12-deployer', scopes: [] };
     await setGrants(db, publisher.owner, [{ resource: ontologyId, permission: 'manage_definition' }]);
+    const wasmPath = join(homedir(), '.mdn-components', 'parse-personal-pipeline-row', 'dist', 'parse_personal_pipeline_row.wasm');
+    if (existsSync(wasmPath)) {
+      const cf = new ComponentFunctions(db);
+      await cf.upload(readFileSync(wasmPath), publisher);
+    }
     const capabilities = installation.assemble(db);
     await metadata.publish(model.document, capabilities, await Access.load(db, publisher));
     await setGrants(db, owner, [
@@ -154,6 +170,19 @@ async function main() {
     };
 
     const client = createPersonalOntologyClient(baseUrl, token, ontologyId);
+    client.ingestStreamBatch = async (datasource, stream, rows, observedAt) => {
+      const res = await client.call(`/ingest/streams/${ontologyId}/${datasource}/${stream}`, {
+        batchId: `g12-${randomBytes(8).toString('hex')}`,
+        mode: 'stream',
+        observedAt,
+        rows,
+        deleted: [],
+      });
+      if (res.status !== 202 && res.status !== 200) {
+        throw new Error(`ingestStream(${datasource}/${stream}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      }
+      return { submitted: rows.length, txId: res.data?.id, state: 'enqueued' };
+    };
     const reviewerClient = createPersonalOntologyClient(baseUrl, reviewerToken, ontologyId);
 
     // =======================================================================
@@ -810,7 +839,7 @@ async function main() {
     //      MergePerson/UnlinkContactIdentity, Decision Causal Links + RevokeDecision,
     //      Immutable RetractEvidence + Impact Alert, Declarative SubmissionCriteria & SoD
     // =======================================================================
-    assert.equal(model.document.version, '1.2.0');
+    assert.equal(model.document.version, '1.4.0');
     const eventDef = model.resolvedDocument.objectTypes.find(o => o.apiName === 'Event');
     assert.equal(eventDef?.bitemporal, true, 'Event 必须启用 bitemporal 双时态追踪改期历史');
     assert(Object.hasOwn(eventDef?.interfaces ?? {}, 'EvidencedRecord'), 'Event 必须实现 EvidencedRecord 接口');
