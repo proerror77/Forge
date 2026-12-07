@@ -1,0 +1,280 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import test from 'node:test';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  syncObjectViews,
+} from './workshop-installer-lib.mjs';
+import {
+  PERSONAL_LIFE_OBJECT_VIEWS,
+  PERSONAL_LIFE_WORKSHOP_ID,
+  PERSONAL_LIFE_WORKSHOP_VIEWS,
+  buildPersonalLifeOntologyPackage,
+  buildPersonalLifeOverlay,
+  buildPersonalLifeSolutionPackage,
+  resolveDefaultFoundryEngineDir,
+} from '../personal-foundry/workshop/solution-package.mjs';
+import {
+  DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
+  MDN_COMPANY_OBJECT_VIEWS,
+  MDN_COMPANY_WORKSHOP_ID,
+  MDN_COMPANY_WORKSHOP_VIEWS,
+  buildMdnCompanyOverlay,
+  buildMdnCompanySolutionPackage,
+} from '../mdn-foundry/workshop/solution-package.mjs';
+
+const engineDir = resolveDefaultFoundryEngineDir();
+const fromEngine = rel => import(pathToFileURL(resolve(engineDir, rel)).href);
+
+const [{ Ontology }, { resolveSolutionForCustomer }, { objectViewSchema }] = await Promise.all([
+  fromEngine('packages/ontology/model.js'),
+  fromEngine('packages/runtime/solution-packages.js'),
+  fromEngine('packages/runtime/applications.js'),
+]);
+
+const REQUIRED_VIEW_KINDS = ['action_form', 'approval_queue', 'detail', 'list', 'metric'];
+
+function assertValidWorkshopSolution(label, pkg, overlay, objectViews, expectedId) {
+  assert.equal(pkg.format, 'mdn-solution-package-v1');
+  assert.equal(pkg.solutionId, expectedId);
+  assert.match(pkg.packageDigest, /^[a-f0-9]{64}$/);
+  assert.equal(overlay.format, 'mdn-solution-overlay-v1');
+
+  const resolved = resolveSolutionForCustomer(pkg, overlay);
+  assert.equal(resolved.solutionId, expectedId);
+  assert.equal(resolved.packageDigest, pkg.packageDigest);
+  assert.match(resolved.solutionConfigDigest, /^[a-f0-9]{64}$/);
+
+  const model = new Ontology(resolved.resolvedDocument);
+  assert.equal(model.digest, resolved.resolvedOntologyDigest);
+
+  // All 5 view kinds must be present
+  const kinds = [...new Set(resolved.views.map(v => v.kind))].sort();
+  assert.deepEqual(kinds, REQUIRED_VIEW_KINDS, `${label}: expected all 5 view kinds`);
+
+  // Validate every view's objectType, columns, where (type + enum), and action bindings
+  const viewIds = new Set();
+  for (const view of resolved.views) {
+    assert(!viewIds.has(view.id), `${label}: duplicate view id ${view.id}`);
+    viewIds.add(view.id);
+
+    const ot = model.objects.get(view.objectType);
+    assert(ot, `${label}: unknown ObjectType ${view.objectType} in view ${view.id}`);
+
+    for (const col of view.columns ?? []) {
+      assert(ot.properties[col], `${label}: unknown column ${view.objectType}.${col} in view ${view.id}`);
+    }
+
+    for (const [propName, expectedVal] of Object.entries(view.where ?? {})) {
+      const propDef = ot.properties[propName];
+      assert(propDef, `${label}: unknown where property ${view.objectType}.${propName} in view ${view.id}`);
+      const schema = propDef.schema ?? {};
+      if (schema.type === 'string') {
+        assert.equal(typeof expectedVal, 'string', `${label}: ${view.id} where.${propName} must be string`);
+      } else if (schema.type === 'boolean') {
+        assert.equal(typeof expectedVal, 'boolean', `${label}: ${view.id} where.${propName} must be boolean`);
+      } else if (schema.type === 'integer' || schema.type === 'number') {
+        assert.equal(typeof expectedVal, 'number', `${label}: ${view.id} where.${propName} must be number`);
+      }
+      if (Array.isArray(schema.enum)) {
+        assert(
+          schema.enum.includes(expectedVal),
+          `${label}: ${view.id} where.${propName}="${expectedVal}" is not in enum ${JSON.stringify(schema.enum)}`,
+        );
+      }
+    }
+
+    if (view.kind === 'action_form' || view.kind === 'approval_queue') {
+      assert(view.action, `${label}: ${view.kind} view ${view.id} must bind an action`);
+    }
+    if (view.action) {
+      const actionDef = model.actions.get(view.action);
+      assert(actionDef, `${label}: unknown action ${view.action} in view ${view.id}`);
+      const matchingInputs = Object.entries(actionDef.objectParameters ?? {}).filter(([, targetType]) =>
+        model.implements(view.objectType, targetType),
+      );
+      assert(
+        matchingInputs.length >= 1,
+        `${label}: action ${view.action} in view ${view.id} must accept an object input implementing ${view.objectType}`,
+      );
+    }
+
+    if (view.kind === 'list' || view.kind === 'approval_queue') {
+      const hasDetail = resolved.views.some(
+        other => other.kind === 'detail' && other.objectType === view.objectType,
+      );
+      assert(hasDetail, `${label}: ${view.kind} view ${view.id} (${view.objectType}) should have a matching detail view`);
+    }
+  }
+
+  // Validate every default object_view against compiled Ontology + Foundry objectViewSchema
+  for (const ov of objectViews) {
+    const parsed = objectViewSchema.parse({ ...ov, revision: 0 });
+    assert(model.objects.has(parsed.type), `${label}: unknown object_view type ${parsed.type}`);
+    for (const field of parsed.properties) {
+      model.propertyName(parsed.type, parsed.type, field);
+    }
+    for (const link of parsed.links) {
+      model.navigation(parsed.type, link);
+    }
+    for (const action of parsed.actions) {
+      assert(model.actions.has(action), `${label}: unknown object_view action ${action} on ${parsed.type}`);
+    }
+  }
+
+  return resolved;
+}
+
+test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from source ontology and validates all views & object_views', async () => {
+  const ontologyPackage = await buildPersonalLifeOntologyPackage(engineDir);
+  assert.equal(ontologyPackage.ontology, 'PersonalLife');
+  assert.equal(ontologyPackage.version, '1.4.0');
+  assert.equal(
+    ontologyPackage.digest,
+    'b56125cd50d6df7313149a0186cc06543a7850f663f52881c3564b778ba9cbb6',
+  );
+
+  const pkg1 = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });
+  const pkg2 = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });
+  assert.equal(pkg1.packageDigest, pkg2.packageDigest, 'packageDigest must be deterministic');
+  assert.equal(pkg1.views.length, PERSONAL_LIFE_WORKSHOP_VIEWS.length);
+
+  const overlay = buildPersonalLifeOverlay();
+  const resolved = assertValidWorkshopSolution(
+    'PersonalLife',
+    pkg1,
+    overlay,
+    PERSONAL_LIFE_OBJECT_VIEWS,
+    PERSONAL_LIFE_WORKSHOP_ID,
+  );
+
+  // Verify core PersonalLife coverage
+  const boundActions = new Set(resolved.views.map(v => v.action).filter(Boolean));
+  for (const requiredAction of [
+    'CompleteTask',
+    'DropTask',
+    'FulfillCommitment',
+    'CancelCommitment',
+    'ConfirmEvent',
+    'CompleteEventIfPast',
+    'CancelEvent',
+    'ArchiveMatter',
+    'CompleteMatter',
+    'ApproveExternalSync',
+  ]) {
+    assert(boundActions.has(requiredAction), `PersonalLife workshop must bind action ${requiredAction}`);
+  }
+  assert.deepEqual(
+    PERSONAL_LIFE_OBJECT_VIEWS.map(v => v.type),
+    ['Commitment', 'Task', 'Event', 'Matter'],
+  );
+});
+
+test('MDNCompany v0.7.2 Workshop SolutionPackage builds deterministically from canonical snapshot and validates all views & object_views', async () => {
+  const pkg1 = await buildMdnCompanySolutionPackage({
+    engineDir,
+    ontologyPackagePath: DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
+  });
+  const pkg2 = await buildMdnCompanySolutionPackage({
+    engineDir,
+    ontologyPackagePath: DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
+  });
+  assert.equal(pkg1.ontologyPackage.ontology, 'MDNCompany');
+  assert.equal(pkg1.ontologyPackage.version, '0.7.2');
+  assert.equal(
+    pkg1.ontologyPackage.digest,
+    '7e23b438621e9e425d429113f24e033990504ade1afe7a2b4af3590db0da3a6e',
+  );
+  assert.equal(pkg1.packageDigest, pkg2.packageDigest, 'packageDigest must be deterministic');
+  assert.equal(pkg1.views.length, MDN_COMPANY_WORKSHOP_VIEWS.length);
+
+  const overlay = buildMdnCompanyOverlay();
+  const resolved = assertValidWorkshopSolution(
+    'MDNCompany',
+    pkg1,
+    overlay,
+    MDN_COMPANY_OBJECT_VIEWS,
+    MDN_COMPANY_WORKSHOP_ID,
+  );
+
+  // Verify core MDNCompany coverage
+  const boundActions = new Set(resolved.views.map(v => v.action).filter(Boolean));
+  for (const requiredAction of [
+    'ResolveDecision',
+    'ProposeOutreachFollowUp',
+    'UpdateOpportunityDetails',
+    'AdvanceOpportunityStage',
+    'MarkSalesCollateralDelivered',
+    'ApproveExternalDispatch',
+  ]) {
+    assert(boundActions.has(requiredAction), `MDNCompany workshop must bind action ${requiredAction}`);
+  }
+  assert.deepEqual(
+    MDN_COMPANY_OBJECT_VIEWS.map(v => v.type),
+    ['Decision', 'Opportunity', 'OutreachThread', 'SalesCollateralRequest', 'CommunicationIntake'],
+  );
+});
+
+test('syncObjectViews is idempotent across create, unchanged, and update transitions', async () => {
+  const stored = new Map();
+  let saveCalls = 0;
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/ontology/services/object_view') {
+        const existing = stored.get(body.type);
+        res.end(
+          JSON.stringify(
+            existing ?? {
+              type: body.type,
+              title: body.type,
+              properties: [],
+              links: [],
+              actions: [],
+              revision: 0,
+            },
+          ),
+        );
+        return;
+      }
+      if (req.url === '/ontology/services/save_object_view') {
+        saveCalls++;
+        const next = { ...body, revision: (body.revision ?? 0) + 1 };
+        stored.set(body.type, next);
+        res.end(JSON.stringify(next));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+  const gatewayUrl = `http://127.0.0.1:${port}`;
+  try {
+    const desired = [PERSONAL_LIFE_OBJECT_VIEWS[0]];
+    const first = await syncObjectViews({ gatewayUrl, token: 'test-token', objectViews: desired });
+    assert.equal(first[0].status, 'created');
+    assert.equal(first[0].revision, 1);
+    assert.equal(saveCalls, 1);
+
+    const second = await syncObjectViews({ gatewayUrl, token: 'test-token', objectViews: desired });
+    assert.equal(second[0].status, 'unchanged');
+    assert.equal(second[0].revision, 1);
+    assert.equal(saveCalls, 1);
+
+    const updatedDesired = [{ ...desired[0], title: '双向承诺（Updated）' }];
+    const third = await syncObjectViews({ gatewayUrl, token: 'test-token', objectViews: updatedDesired });
+    assert.equal(third[0].status, 'updated');
+    assert.equal(third[0].revision, 2);
+    assert.equal(saveCalls, 2);
+  } finally {
+    server.close();
+  }
+});
