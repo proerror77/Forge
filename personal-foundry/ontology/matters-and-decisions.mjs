@@ -471,6 +471,42 @@ export const mattersActionTypes = [
     function: 'UpsertMatterImpl',
   },
   {
+    apiName: 'ArchiveMatter',
+    description: '轻量归档个人事项（Matter）：仅需传入 matter 与 expectedRevision（及可选 reason/notes），无需重填创建时的必填字段',
+    parameters: record(
+      {
+        matter: ref('Matter'),
+        expectedRevision: revision,
+        reason: text,
+        notes: longText,
+      },
+      ['reason', 'notes'],
+    ),
+    objectParameters: { matter: 'Matter' },
+    submissionCriteria: [
+      statusGuard('matter', ['active', 'waiting', 'paused', 'completed'], '已归档的事项不可重复归档'),
+    ],
+    function: 'ArchiveMatterImpl',
+  },
+  {
+    apiName: 'CompleteMatter',
+    description: '轻量完结个人事项（Matter）：将事项状态置为 completed 并关闭开放标记（isOpen=false），保留乐观锁校验与可选收尾摘要',
+    parameters: record(
+      {
+        matter: ref('Matter'),
+        expectedRevision: revision,
+        completionSummary: longText,
+        notes: longText,
+      },
+      ['completionSummary', 'notes'],
+    ),
+    objectParameters: { matter: 'Matter' },
+    submissionCriteria: [
+      statusGuard('matter', ['active', 'waiting', 'paused'], '已完结或已归档的事项不可重复标记完成'),
+    ],
+    function: 'CompleteMatterImpl',
+  },
+  {
     apiName: 'RecordInteraction',
     description: '记录或补充一次可追溯的互动切片（关联参与人物、关联个人事项，并可提取独立 Evidence 对象）',
     parameters: record(

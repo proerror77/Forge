@@ -37,6 +37,7 @@ export const commitmentStatusSchema = choices(
   'cancelled',
 );
 export const COMMITMENT_TERMINAL_STATUSES = new Set(['fulfilled', 'waived', 'cancelled']);
+export const commitmentAttestationModeSchema = choices('evidence_backed', 'user_self_report');
 
 export const taskStatusSchema = choices('todo', 'in_progress', 'done', 'dropped');
 export const taskPrioritySchema = choices('high', 'normal', 'low');
@@ -343,7 +344,7 @@ export const commitmentsLinkTypes = [
     from: { type: 'Commitment', name: 'evidence', cardinality: 'many' },
     to: { type: 'Evidence', name: 'supportedCommitments', cardinality: 'many' },
     properties: {
-      supportRole: prop('证据用途（establishment 成立依据 / fulfillment 履约依据 / waiver 解除依据）', shortText, false),
+      supportRole: prop('证据用途（establishment 成立依据 / fulfillment 履约依据 / self_attestation 本人自述履约 / waiver 解除依据）', shortText, false),
     },
   },
   {
@@ -595,6 +596,38 @@ export const commitmentsFunctionTypes = [
       objectTypes: ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Relationship', 'Person', 'Subscription', 'MediaWatchItem'],
     },
   },
+  {
+    apiName: 'AnalyzeStaleBacklog',
+    description: '扫描积压与衰减项：识别超期未结任务、无截止日且长期停滞任务、已过结束时间仍为 confirmed 的历史活动以及长期无更新事项',
+    parameters: record(
+      {
+        referenceTime: timestamp,
+        staleDays: nonNegInt,
+        overdueDays: nonNegInt,
+        staleMatterDays: nonNegInt,
+      },
+      ['referenceTime', 'staleDays', 'overdueDays', 'staleMatterDays'],
+    ),
+    returns: record({
+      referenceTime: timestamp,
+      thresholds: record({
+        staleDays: nonNegInt,
+        overdueDays: nonNegInt,
+        staleMatterDays: nonNegInt,
+      }),
+      overdueTaskCount: nonNegInt,
+      undatedStaleTaskCount: nonNegInt,
+      pastConfirmedEventCount: nonNegInt,
+      staleMatterCount: nonNegInt,
+      overdueTasks: { type: 'array', items: { type: 'object' } },
+      undatedStaleTasks: { type: 'array', items: { type: 'object' } },
+      pastConfirmedEvents: { type: 'array', items: { type: 'object' } },
+      staleMatters: { type: 'array', items: { type: 'object' } },
+    }),
+    dependencies: {
+      objectTypes: ['Task', 'Event', 'Matter'],
+    },
+  },
 ];
 
 export const commitmentsActionTypes = [
@@ -646,16 +679,18 @@ export const commitmentsActionTypes = [
   },
   {
     apiName: 'FulfillCommitment',
-    description: '在满足承诺约定的完成条件并具备履约依据（Evidence）时，将承诺标记为已履行（fulfilled）；不能仅因关联任务勾选完成而自动调用',
+    description:
+      '将承诺标记为已履行（fulfilled）：支持 evidence_backed（关联已有 Evidence）及 user_self_report（本人自述线下履约确认，省略 evidenceRefs 时自动在事务内生成并关联 self_attestation 证据，保留完整溯源与乐观锁）；仍禁止仅因关联任务勾选而自动调用',
     parameters: record(
       {
         commitment: ref('Commitment'),
         expectedRevision: revision,
         fulfillmentSummary: longText,
         fulfilledAt: timestamp,
-        evidenceRefs: { type: 'array', items: ref('Evidence'), minItems: 1, maxItems: 20 },
+        attestationMode: commitmentAttestationModeSchema,
+        evidenceRefs: { type: 'array', items: ref('Evidence'), minItems: 0, maxItems: 20 },
       },
-      ['fulfilledAt'],
+      ['fulfilledAt', 'attestationMode', 'evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
     submissionCriteria: [
@@ -773,6 +808,33 @@ export const commitmentsActionTypes = [
       statusGuard('task', ['todo', 'in_progress'], '已完结或已放弃的任务不可重复放弃'),
     ],
     function: 'DropTaskImpl',
+  },
+  {
+    apiName: 'BatchArchiveTasks',
+    description: '原子批量归档或关闭多条开放任务（标记为 dropped 或 done），每条均受乐观锁（expectedRevision）保护并保留归档原因',
+    parameters: record(
+      {
+        items: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: record(
+            {
+              task: ref('Task'),
+              expectedRevision: revision,
+              reason: text,
+            },
+            ['reason'],
+          ),
+        },
+        terminalStatus: choices('dropped', 'done'),
+        defaultReason: text,
+      },
+      ['terminalStatus', 'defaultReason'],
+    ),
+    objectParameters: {},
+    submissionCriteria: [],
+    function: 'BatchArchiveTasksImpl',
   },
   {
     apiName: 'ScheduleEvent',
@@ -915,6 +977,25 @@ export const commitmentsActionTypes = [
       statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可重复完成'),
     ],
     function: 'CompleteEventImpl',
+  },
+  {
+    apiName: 'CompleteEventIfPast',
+    description: '仅当 confirmed 活动的结束时间已早于当前时间（含宽限分钟数）时自动转为 completed；未来或进行中的活动保持原状不被修改',
+    parameters: record(
+      {
+        event: ref('Event'),
+        expectedRevision: revision,
+        graceMinutes: nonNegInt,
+        referenceTime: timestamp,
+        notes: longText,
+      },
+      ['graceMinutes', 'referenceTime', 'notes'],
+    ),
+    objectParameters: { event: 'Event' },
+    submissionCriteria: [
+      statusGuard('event', ['confirmed'], '仅 confirmed 状态的活动支持按结束时间自动完结'),
+    ],
+    function: 'CompleteEventIfPastImpl',
   },
   {
     apiName: 'MarkEventExternalSynced',
@@ -1100,6 +1181,10 @@ export const taskMachinery = {
     { from: 'in_progress', to: 'done', action: 'CompleteTask', execution: { subject: 'task' } },
     { from: 'todo', to: 'dropped', action: 'DropTask', execution: { subject: 'task' } },
     { from: 'in_progress', to: 'dropped', action: 'DropTask', execution: { subject: 'task' } },
+    { from: 'todo', to: 'dropped', action: 'BatchArchiveTasks' },
+    { from: 'in_progress', to: 'dropped', action: 'BatchArchiveTasks' },
+    { from: 'todo', to: 'done', action: 'BatchArchiveTasks' },
+    { from: 'in_progress', to: 'done', action: 'BatchArchiveTasks' },
     { from: 'todo', to: 'dropped', action: 'CancelEvent' },
     { from: 'in_progress', to: 'dropped', action: 'CancelEvent' },
     { from: 'todo', to: 'done', action: 'RecordExternalSyncReceipt' },
@@ -1122,6 +1207,8 @@ export const eventMachinery = {
     { from: 'confirmed', to: 'confirmed', action: 'ConfirmEvent', execution: { subject: 'event' } },
     { from: 'proposed', to: 'completed', action: 'CompleteEvent', execution: { subject: 'event' } },
     { from: 'confirmed', to: 'completed', action: 'CompleteEvent', execution: { subject: 'event' } },
+    { from: 'confirmed', to: 'completed', action: 'CompleteEventIfPast', execution: { subject: 'event' } },
+    { from: 'confirmed', to: 'confirmed', action: 'CompleteEventIfPast', execution: { subject: 'event' } },
     { from: 'proposed', to: 'cancelled', action: 'CancelEvent', execution: { subject: 'event' } },
     { from: 'confirmed', to: 'cancelled', action: 'CancelEvent', execution: { subject: 'event' } },
   ],

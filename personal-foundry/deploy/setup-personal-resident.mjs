@@ -528,6 +528,64 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     },
   });
 
+  // Rule 8: Past confirmed Event -> AutoCompletePastConfirmedEventWorkflow
+  const autoCompleteEventWf = await ensureWorkflow({
+    name: 'AutoCompletePastConfirmedEventWorkflow',
+    description: '当 confirmed 活动超过结束时间（含宽限期）时自动转为 completed，不修改未来或进行中活动',
+    targetType: 'Event',
+    steps: [
+      {
+        name: 'CompleteEventIfPastStep',
+        action: 'CompleteEventIfPast',
+        input: {
+          event: { object: true },
+          expectedRevision: { property: '$revision' },
+          graceMinutes: { literal: 30 },
+        },
+      },
+    ],
+  });
+  const pastEventAutoCompleteRule = await ensureRule({
+    name: 'ConfirmedEventAutoCompleteRule',
+    spec: {
+      process: {
+        type: 'EventStatusLog',
+        to: 'confirmed',
+        dwellSeconds: 3600,
+      },
+      workflow: autoCompleteEventWf.id,
+    },
+  });
+
+  // Rule 9: Stale todo Task dwell (14d) -> native Machinery backlog decay notification
+  const staleTaskReviewRule = await ensureRule({
+    name: 'TaskTodoStaleReviewNotifyRule',
+    spec: {
+      process: {
+        type: 'TaskStatusLog',
+        to: 'todo',
+        dwellSeconds: 1209600,
+      },
+      notify: {
+        message: '存在停留在 todo 超过 14 天的待办任务，请复核是继续推进、设定期限，还是使用 DropTask / BatchArchiveTasks 归档清理',
+      },
+    },
+  });
+
+  // Disable leftover one-off test rule if present
+  const allRules = (await call('/ontology/services/rules', {})).items ?? [];
+  const legacyTestRule = allRules.find(r => r.name === 'PersonalFeishuCompletionAcceptance20261204');
+  if (legacyTestRule && legacyTestRule.enabled) {
+    await call('/ontology/services/save_rule', {
+      id: legacyTestRule.id,
+      revision: legacyTestRule.revision,
+      name: legacyTestRule.name,
+      workflow: legacyTestRule.workflow,
+      query: legacyTestRule.query,
+      enabled: false,
+    });
+  }
+
   return {
     workflowId: syncWf.id,
     ruleId: approvedSyncRule.id,
@@ -540,6 +598,8 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
       { name: proposedEventDwellRule.name, id: proposedEventDwellRule.id, mode: 'notify' },
       { name: subPayFailDwellRule.name, id: subPayFailDwellRule.id, mode: 'notify' },
       { name: subCancelDwellRule.name, id: subCancelDwellRule.id, mode: 'notify' },
+      { name: pastEventAutoCompleteRule.name, id: pastEventAutoCompleteRule.id, workflowId: autoCompleteEventWf.id },
+      { name: staleTaskReviewRule.name, id: staleTaskReviewRule.id, mode: 'notify' },
     ],
   };
 }
@@ -673,11 +733,28 @@ async function main() {
   const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
   await chmod(runtimeHostDst, 0o644);
+  for (const helper of [
+    'process-diagnostics.mjs',
+    'activate-personal-pipelines.mjs',
+    'activate-semantic-indexes.mjs',
+    'provision-personal-capabilities.mjs',
+  ]) {
+    const src = join(scriptDir, helper);
+    if (existsSync(src)) {
+      const dst = join(runtimeDir, helper);
+      await copyFile(src, dst);
+      await chmod(dst, helper === 'process-diagnostics.mjs' ? 0o644 : 0o755);
+    }
+  }
 
   const runtimeSyncDir = join(runtimeDir, 'sync');
   await mkdir(runtimeSyncDir, { recursive: true, mode: 0o700 });
+  await copyFile(join(personalFoundryDir, 'sync', 'boundary-filter.mjs'), join(runtimeSyncDir, 'boundary-filter.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'personal-pipeline-ingest.mjs'), join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
+  await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
+  await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'sync-personal-life.mjs'), 0o755);
   await chmod(join(runtimeSyncDir, 'run-life-automation.mjs'), 0o755);
 

@@ -253,6 +253,52 @@ const actionEditFunctionTypes = actionTypes
     ...(a.renderHints ? { renderHints: a.renderHints } : {}),
   }));
 
+const platformFunctionTypes = [
+  {
+    apiName: 'embedTextExternal',
+    description:
+      '外部 OpenAI 兼容向量嵌入函数（text-embedding-v4，1024 维，当前由阿里云百炼北京提供）。只用于未受保护的文本；机密或带隔离区的字段不会发往外部（引擎只允许 embedTextLocal 读取受保护文本，个人本体未配置本地嵌入）。更换模型或维度需要发布新的函数版本并重建语义索引。',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    returns: {
+      type: 'array',
+      items: { type: 'number' },
+      minItems: 1024,
+      maxItems: 1024,
+    },
+    version: '1.0.0',
+  },
+  {
+    apiName: 'ParsePersonalPipelineRow',
+    description:
+      '个人数据管线行解析函数（Wasm 沙箱组件）：把同步脚本写入 CSV 的 row_json 列还原为含嵌套结构（sourceRef、occurredWindow）和数组的完整行，并校验与 id 列一致；解析失败的行进入隔离区。由函数宿主在 WebAssembly 沙箱中运行，不能访问文件、网络或环境变量；超过 1 MiB 的行进入隔离区。',
+    parameters: {
+      type: 'object',
+      additionalProperties: true,
+    },
+    returns: {
+      type: 'object',
+      additionalProperties: true,
+    },
+    version: '1.0.0',
+    implementation: {
+      kind: 'component',
+      sha256: '5f05aed8ec63bddf0a94736e7d8d7f3526ca31cf247f121530b029c6690fed79',
+      limits: {
+        fuel: 500000000,
+        memoryMb: 64,
+        deadlineMs: 5000,
+        inputBytes: 1048576,
+        outputBytes: 1048576,
+      },
+    },
+  },
+];
+
 const functionTypes = [
   ...foundationGuardFunctionTypes,
   ...peopleFunctionTypes,
@@ -261,6 +307,7 @@ const functionTypes = [
   ...lifeOperationsFunctionTypes,
   ...hiddenBridgeFunctionTypes,
   ...actionEditFunctionTypes,
+  ...platformFunctionTypes,
 ];
 
 // Agent Profiles expose clean semantic domain objects, interfaces, links, functions & safe governed actions
@@ -313,6 +360,7 @@ export const agentProfiles = [
       'ListSubscriptions',
       'ListMediaWatchItems',
       'GetPersonalDailyBriefing',
+      'AnalyzeStaleBacklog',
     ],
     instructions: [
       {
@@ -329,7 +377,11 @@ export const agentProfiles = [
       },
       {
         action: 'FulfillCommitment',
-        text: '承诺是否履行必须依据承诺自身的完成条件与履约证据判断，不能仅因关联 Task 完成就自动标记 fulfilled。',
+        text: '承诺履行支持 evidence_backed（关联已有 Evidence）和 user_self_report（本人线下完成自述确认，省略 evidenceRefs 时自动生成 self_attestation 证据）；严禁借 CancelCommitment(waived) 替代正常履约，也严禁仅因关联 Task 勾选就自动标记 fulfilled。',
+      },
+      {
+        action: 'ArchiveMatter',
+        text: '归档或关闭个人事项应优先使用轻量的 ArchiveMatter / CompleteMatter，无需重复调用 UpsertMatter 重填创建字段。',
       },
       {
         action: 'StageExternalSync',
@@ -371,7 +423,7 @@ export const scenarioMergeAction = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.2.0',
+  version: '1.4.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,

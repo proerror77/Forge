@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { installProcessDiagnostics } from './process-diagnostics.mjs';
 
 function parseEnvFile(content) {
   const out = {};
@@ -56,6 +57,7 @@ function createTokenVerifier(tokensFile) {
 }
 
 async function main() {
+  installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
   if (!['gateway', 'worker', 'indexer'].includes(mode)) {
     throw new Error('用法: node personal-foundry/deploy/resident-host.mjs <gateway|worker|indexer>');
@@ -121,6 +123,10 @@ async function main() {
     PUBLIC_URL: process.env.PUBLIC_URL ?? 'http://127.0.0.1:4781',
     EIGOS_AUTH_MODE: 'development',
     EIGOS_DEV_TOKEN: process.env.EIGOS_DEV_TOKEN,
+    // Foundry D1 pipelines for the personal stream sources (2026-12-04): the gateway builds its
+    // data connection and snapshot services from these, as the MDN Company host does.
+    EIGOS_PIPELINE_SNAPSHOT_DIR: process.env.EIGOS_PIPELINE_SNAPSHOT_DIR,
+    EIGOS_PIPELINE_INPUT_ROOTS: process.env.EIGOS_PIPELINE_INPUT_ROOTS,
   });
 
   const host = createHostApp(config, db, capabilities, installation.model.document.id, verifyToken);

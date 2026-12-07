@@ -8,6 +8,16 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  readFreshUnifiedChannelSnapshot,
+  withChannelBusLock,
+} from '/Users/proerror/.mdn-company/runtime/sync/unified-channel-bus.mjs';
+import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
+import {
+  EXCLUDED_COMPANY_UNIFIED_CLASSES,
+  isCompanyEngineeringWorkspace,
+  shouldExcludeFromPersonalLife,
+} from './boundary-filter.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -318,50 +328,14 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       }
       return res.data;
     },
-    async ingestStreamBatch(datasource, stream, rows, observedAt, waitAppliedMs = 15_000) {
-      if (!Array.isArray(rows) || rows.length === 0) {
-        return { submitted: 0, state: 'skipped_empty' };
+    // ContactIdentity / Interaction / Evidence rows enter only through the registered Foundry pipelines
+    // (personal-pipeline-ingest.mjs); this client no longer writes the stream sources directly.
+    async service(name, input = {}) {
+      const res = await call(`/ontology/services/${name}`, input);
+      if (res.status !== 200) {
+        throw new Error(`service(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       }
-      // Deduplicate rows by primary key `id` within one transaction (Foundry Indexing contract)
-      const byId = new Map();
-      for (const r of rows) {
-        if (r && r.id) byId.set(r.id, r);
-      }
-      const dedupedRows = [...byId.values()];
-      const batchId = `batch-${sha256Hex(JSON.stringify(dedupedRows)).slice(0, 24)}`;
-      const res = await call(`/ingest/streams/${ontologyId}/${datasource}/${stream}`, {
-        batchId,
-        mode: 'stream',
-        observedAt,
-        rows: dedupedRows,
-        deleted: [],
-      });
-      if (res.status !== 202 && res.status !== 200) {
-        throw new Error(
-          `ingestStream(${datasource}/${stream}) HTTP ${res.status}: ${JSON.stringify(res.data)}`,
-        );
-      }
-      const txId = res.data?.id;
-      if (!txId || waitAppliedMs <= 0) {
-        return { submitted: dedupedRows.length, txId, state: 'enqueued' };
-      }
-      const deadline = Date.now() + waitAppliedMs;
-      while (Date.now() < deadline) {
-        const st = await call('/ontology/services/index_status', { id: txId });
-        if (st.status === 200 && st.data?.state === 'applied') {
-          return {
-            submitted: dedupedRows.length,
-            txId,
-            offset: st.data.offset,
-            state: 'applied',
-          };
-        }
-        if (st.status === 200 && st.data?.state === 'failed') {
-          throw new Error(`Indexing transaction ${txId} failed: ${st.data?.error}`);
-        }
-        await delay(150);
-      }
-      return { submitted: dedupedRows.length, txId, state: 'pending_indexer' };
+      return res.data;
     },
   };
 }
@@ -450,13 +424,87 @@ async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
 }
 
 async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
+  const cutoffMs = Date.now() - days * 86_400_000;
+  // 1. Check unified 4-channel bus snapshot first to avoid redundant wx subprocess calls
+  const unified = readFreshUnifiedChannelSnapshot({
+    maxAgeMs: 30 * 60_000,
+    minWindowHours: Math.min(days * 24, 72),
+  });
+  if (unified?.channelStatus?.wechat === 'ok' && Array.isArray(unified.channels?.wechat)) {
+    const companyOnly = unified.companyRoutedRawKeys ?? {};
+    const EXCLUDED_COMPANY_CLASSES = EXCLUDED_COMPANY_UNIFIED_CLASSES;
+    const threads = [];
+    for (const conv of unified.channels.wechat) {
+      if (threads.length >= maxChats) break;
+      const username = String(conv.rawSourceRef ?? '').trim();
+      const chatTitle = String(conv.peerName ?? username).trim();
+      if (!username || !chatTitle) continue;
+      if (
+        username.startsWith('gh_') ||
+        username.startsWith('brand') ||
+        username.startsWith('@placeholder') ||
+        username === 'notifymessage' ||
+        username === 'weixin' ||
+        username === 'filehelper' ||
+        username.endsWith('@openim')
+      ) {
+        continue;
+      }
+      if (NOISE_CHAT_RE.test(chatTitle)) continue;
+      if (shouldExcludeFromPersonalLife({ title: chatTitle })) continue;
+      const routed = companyOnly[conv.rawKey];
+      if (routed && EXCLUDED_COMPANY_CLASSES.has(routed.relationshipClass)) continue;
+
+      const cleanLines = [];
+      let earliestIso = null;
+      let latestIso = null;
+      for (const m of conv.messages ?? []) {
+        const tIso = normalizeIso(m.occurredAt);
+        if (tIso && Date.parse(tIso) < cutoffMs) continue;
+        if (tIso && (!earliestIso || tIso < earliestIso)) earliestIso = tIso;
+        if (tIso && (!latestIso || tIso > latestIso)) latestIso = tIso;
+        const txt = String(m.text ?? '').replace(/\s+/g, ' ').trim();
+        if (
+          !txt ||
+          XML_SNIPPET_RE.test(txt) ||
+          txt.startsWith('[图片]') ||
+          txt.startsWith('[表情]') ||
+          txt.startsWith('[视频]')
+        ) {
+          continue;
+        }
+        const sender = String(m.sender || (m.direction === 'outbound' ? '我' : chatTitle)).trim();
+        cleanLines.push(`[${tIso || ''}] ${sender}: ${desensitize(txt, 220)}`);
+      }
+      if (cleanLines.length === 0) continue;
+      const nowFallback = formatBeijingIso(new Date());
+      const startAt = earliestIso ?? latestIso ?? nowFallback;
+      const endAt =
+        latestIso && Date.parse(latestIso) > Date.parse(startAt)
+          ? latestIso
+          : addMinutesIso(startAt, 15);
+      threads.push({
+        sourceSystem: 'wechat',
+        channel: 'wechat',
+        sessionKey: username,
+        title: chatTitle,
+        isGroup: Boolean(conv.isGroup || username.endsWith('@chatroom')),
+        startAt,
+        endAt,
+        transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
+      });
+    }
+    return { status: 'ok', cacheHit: true, cacheAgeMs: unified.ageMs, threads };
+  }
+
+  // 2. Fallback: acquire shared bus lock before calling wx directly
+  return withChannelBusLock('personal-life-wechat', async () => {
   const sessionsRes = await runCmd('wx', ['sessions', '--limit', '120', '--json'], 30_000);
   if (!sessionsRes.ok) {
     return { status: 'unavailable', error: sessionsRes.stderr.slice(0, 200), threads: [] };
   }
   const parsed = parseJsonBestEffort(sessionsRes.stdout);
   const rawSessions = Array.isArray(parsed) ? parsed : parsed?.sessions ?? parsed?.data ?? [];
-  const cutoffMs = Date.now() - days * 86_400_000;
   const threads = [];
 
   for (const s of rawSessions) {
@@ -529,6 +577,7 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
     });
   }
   return { status: 'ok', threads };
+  });
 }
 
 async function collectFeishuCalendarAndTasksChannel(nowDate) {
@@ -560,7 +609,14 @@ async function collectFeishuCalendarAndTasksChannel(nowDate) {
         status: String(e?.status ?? 'confirmed'),
       };
     })
-    .filter(e => e.eventId && e.summary && e.startAt && !/^\[(?:公司|company)\]/i.test(e.summary));
+    .filter(
+      e =>
+        e.eventId &&
+        e.summary &&
+        e.startAt &&
+        !/^\[(?:公司|company)\]/i.test(e.summary) &&
+        !shouldExcludeFromPersonalLife({ title: e.summary, description: e.description }),
+    );
 
   const taskData = taskRes.ok ? parseJsonBestEffort(taskRes.stdout) : null;
   const rawTasks = taskData?.data?.items ?? [];
@@ -571,7 +627,13 @@ async function collectFeishuCalendarAndTasksChannel(nowDate) {
       description: desensitize(t?.description ?? '', 400),
       dueAt: normalizeIso(t?.due?.timestamp ?? t?.due_at),
     }))
-    .filter(t => t.taskId && t.summary && !/^\[(?:公司|company)\]/i.test(t.summary));
+    .filter(
+      t =>
+        t.taskId &&
+        t.summary &&
+        !/^\[(?:公司|company)\]/i.test(t.summary) &&
+        !shouldExcludeFromPersonalLife({ title: t.summary, description: t.description }),
+    );
 
   const completedData = completedTaskRes.ok ? parseJsonBestEffort(completedTaskRes.stdout) : null;
   const rawCompleted = completedData?.data?.items ?? [];
@@ -611,6 +673,60 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
   if (!existsSync(DEFAULT_GWS_BRIDGE_PATH)) {
     return { status: 'unavailable', error: 'gws_bridge.py not found', threads: [] };
   }
+  const unified = readFreshUnifiedChannelSnapshot({
+    maxAgeMs: 30 * 60_000,
+    minWindowHours: Math.min(days * 24, 72),
+  });
+  if (unified?.channelStatus?.gmail === 'ok' && Array.isArray(unified.channels?.gmail)) {
+    const cutoffMs = Date.now() - days * 86_400_000;
+    const companyOnly = unified.companyRoutedRawKeys ?? {};
+    const EXCLUDED_COMPANY_CLASSES = EXCLUDED_COMPANY_UNIFIED_CLASSES;
+    const threads = [];
+    for (const conv of unified.channels.gmail) {
+      if (threads.length >= maxThreads) break;
+      const routed = companyOnly[conv.rawKey];
+      if (routed && EXCLUDED_COMPANY_CLASSES.has(routed.relationshipClass)) continue;
+      const subject = String(conv.subject ?? '(无主题)').trim();
+      const snippet = (conv.messages ?? []).map(m => m.text).join(' ').slice(0, 400);
+      if (shouldExcludeFromPersonalLife({ title: subject, description: snippet })) continue;
+      const fromRaw = String(conv.peerIds?.[0] ?? conv.peerName ?? '');
+      const combined = `${subject} ${snippet} ${fromRaw}`;
+      const isBooking = GMAIL_BOOKING_KEEP_RE.test(combined);
+      if (GMAIL_NOISE_RE.test(combined) && !isBooking) continue;
+      const sender = parseEmailAddressHeader(fromRaw);
+      const isAutomatedSender = Boolean(sender.email && GMAIL_NOREPLY_RE.test(sender.email));
+      if (isAutomatedSender && !isBooking) continue;
+      const lines = [];
+      let startAt = null;
+      let endAt = null;
+      for (const m of conv.messages ?? []) {
+        const ts = normalizeIso(m.occurredAt) ?? formatBeijingIso(new Date());
+        if (Date.parse(ts) < cutoffMs) continue;
+        if (!startAt || ts < startAt) startAt = ts;
+        if (!endAt || ts > endAt) endAt = ts;
+        lines.push(`[${ts.slice(0, 16)}] ${desensitize(m.sender || conv.peerName, 60)}: ${desensitize(subject, 120)} — ${desensitize(m.text, 260) ?? ''}`);
+      }
+      if (lines.length === 0) continue;
+      const threadId = String(conv.rawSourceRef ?? conv.rawKey ?? '').replace(/^gmail:/, '');
+      threads.push({
+        sourceSystem: 'gmail',
+        channel: 'gmail',
+        sessionKey: `gmail-thread-${threadId}`,
+        threadId,
+        subject: desensitize(subject, 160) ?? 'Gmail 邮件',
+        senderEmail: !isAutomatedSender ? sender.email : null,
+        senderName: desensitize(conv.peerName || sender.displayName, 80) ?? '发件人',
+        isBooking,
+        startAt,
+        endAt: Date.parse(endAt) > Date.parse(startAt) ? endAt : addMinutesIso(startAt, 10),
+        lines,
+        transcript: lines.slice(0, 6).join('\n').slice(0, 2200),
+      });
+    }
+    return { status: 'ok', cacheHit: true, cacheAgeMs: unified.ageMs, totalMatched: unified.channels.gmail.length, threads };
+  }
+
+  return withChannelBusLock('personal-life-gmail', async () => {
   const primaryQuery = `newer_than:${days}d -category:promotions -category:social -category:forums -category:updates`;
   const bookingQuery = `newer_than:${days}d (reservation OR booking OR itinerary OR flight OR hotel OR ticket OR 机票 OR 酒店 OR 预约 OR 订座)`;
 
@@ -665,8 +781,8 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
 
   const fetchedDetails = [];
   const sampleMsgs = orderedMsgs.slice(0, Math.min(30, maxThreads * 2));
-  for (let i = 0; i < sampleMsgs.length; i += 4) {
-    const batch = sampleMsgs.slice(i, i + 4);
+  for (let i = 0; i < sampleMsgs.length; i += 2) {
+    const batch = sampleMsgs.slice(i, i + 2);
     const results = await Promise.all(
       batch.map(async m => {
         const res = await runCmd(
@@ -756,6 +872,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
     }));
 
   return { status: 'ok', totalMatched: orderedMsgs.length, threads };
+  });
 }
 
 function readBoundedFileHeadAndTail(filePath, maxBytes = 196_608) {
@@ -1039,6 +1156,18 @@ export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
         ? latestIso
         : addMinutesIso(startAt, 20);
     const projectRef = inferProjectFromWorkspace(workspacePath);
+    const digest = userTurns.slice(-8).join('\n---\n').slice(0, 2600);
+    // Strict Company <-> Personal boundary: never ingest company/quant engineering workspaces or prompts into PersonalLife
+    if (
+      isCompanyEngineeringWorkspace(workspacePath) ||
+      shouldExcludeFromPersonalLife({
+        title: projectRef?.displayName ?? '',
+        description: digest,
+        workspacePath,
+      })
+    ) {
+      continue;
+    }
 
     sessions.push({
       sourceSystem: 'ai_session',
@@ -1051,7 +1180,7 @@ export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
       startAt,
       endAt,
       userTurnCount: userTurns.length,
-      userPromptsDigest: userTurns.slice(-8).join('\n---\n').slice(0, 2600),
+      userPromptsDigest: digest,
     });
   }
 
@@ -1340,6 +1469,9 @@ const PALANTIR_EXTRACTION_PROMPT = [
   '   - Commitment 仅提取成立的明确承诺（区分 direction="by_self" 我答应对方 与 "to_self" 对方答应我），写明 deliverable 与 fulfillmentCriteria；单方期望不算承诺。',
   '   - Event 是占用具体时间窗口的活动安排；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
   '   - Task 是具体可执行行动项；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
+  '4. 【公司与工程边界隔离（严禁越界）】：',
+  '   - 严禁把公司 CRM/商机/客户跟进（如【滴滴出行】、【Walter】、【美设国际】、【南非车机/Lucy】、【Manner】、【Kevin】、给 Franziska 发公司介绍/pitch deck、VC 融资、OpenAI/Claude/Shopify 商务申请）提取进个人本体。',
+  '   - 严禁把公司或量化工程开发任务（如 Colab T4 重训 V3、Bybit Rust 执行器、Monday 量化/OI 策略、Forge/EIGOS/MDNCompany/Funnel 研发任务、剩余 13 条公司任务回写、测试验收任务）提取进个人本体。',
   '',
   '【输出严格 JSON Schema】',
   '{',
@@ -1665,28 +1797,25 @@ async function main() {
   }
 
   // =========================================================================
-  // Phase A: Foundry Native Pipeline Ingestion (Indexing -> Objects.ingestBatch)
+  // Phase A: Foundry D1 Pipelines (CSV snapshot -> expectations/quarantine -> Indexing -> lineage)
   // =========================================================================
+  const pipelineService = (name, input) => client.service(name, input);
+  const pipelineOptions = {
+    inputDir: join(opts.personalHomeDir, 'pipeline-inputs'),
+    companyOrgNames: companyCtx.orgNames,
+  };
   const [cidIngest, interIngest, evIngest] = await Promise.all([
-    client.ingestStreamBatch(
-      'ContactIdentityStreamSource',
-      'personal-identities',
-      pipelineRows.contactIdentities,
-      observedAt,
-    ),
-    client.ingestStreamBatch(
-      'InteractionStreamSource',
-      'personal-interactions',
-      pipelineRows.interactions,
-      observedAt,
-    ),
-    client.ingestStreamBatch(
-      'EvidenceStreamSource',
-      'personal-evidence',
-      pipelineRows.evidences,
-      observedAt,
-    ),
+    ingestViaPipeline(pipelineService, 'contactIdentities', pipelineRows.contactIdentities, pipelineOptions),
+    ingestViaPipeline(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
+    ingestViaPipeline(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
   ]);
+  // Quarantined rows never reached the Ontology: leave them out of every later binding.
+  const quarantined = new Set([cidIngest, interIngest, evIngest].flatMap(result => result.quarantinedIds ?? []));
+  if (quarantined.size) {
+    for (const key of ['contactIdentities', 'interactions', 'evidences']) {
+      pipelineRows[key] = pipelineRows[key].filter(row => !quarantined.has(row.id));
+    }
+  }
 
   const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
   const evidenceIdToChannel = new Map(
@@ -1709,6 +1838,8 @@ async function main() {
     tasksCreatedOrSynced: 0,
     tasksCompletedFromFeishu: 0,
     calendarSyncsQueued: 0,
+    pastEventsCompleted: 0,
+    boundaryFiltered: 0,
   };
 
   // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
@@ -1729,9 +1860,23 @@ async function main() {
   const commitmentKeyToRef = new Map();
   const eventKeyToRef = new Map();
 
-  // Ensure workspace-derived Matters from real AI Sessions always exist cleanly
+  // Ensure workspace-derived Matters from personal (non-company/non-quant) AI Sessions exist cleanly
   for (const s of aiSessions.sessions ?? []) {
     if (!s.projectRef) continue;
+    if (
+      isCompanyEngineeringWorkspace(s.workspacePath ?? s.projectRef.workspacePath) ||
+      shouldExcludeFromPersonalLife(
+        {
+          title: `推进 ${s.projectRef.displayName}`,
+          description: s.userPromptsDigest,
+          workspacePath: s.workspacePath ?? s.projectRef.workspacePath,
+        },
+        { companyOrgNames: companyCtx.orgNames },
+      )
+    ) {
+      stats.boundaryFiltered += 1;
+      continue;
+    }
     const mKey = `ws-${s.projectRef.externalId}`;
     if (!matterKeyToRef.has(mKey)) {
       const mRef = await client.applyAction(
@@ -1756,6 +1901,7 @@ async function main() {
       matterKeyToRef.set(mKey, mRef);
       stats.mattersUpserted += 1;
     }
+    if (!validInteractionIds.has(s._interactionId) || !validEvidenceIds.has(s._evidenceId)) continue;
     await client.applyAction(
       'BindInteractionContext',
       `bind-ai-${s._interactionId}-${observedAt.slice(0, 13)}`,
@@ -1770,6 +1916,7 @@ async function main() {
 
   // Bind WeChat & Personal Gmail Interactions to their Evidence
   for (const th of wechat.threads ?? []) {
+    if (!validInteractionIds.has(th._interactionId) || !validEvidenceIds.has(th._evidenceId)) continue;
     await client.applyAction(
       'BindInteractionContext',
       `bind-wx-${th._interactionId}-${observedAt.slice(0, 13)}`,
@@ -1781,6 +1928,7 @@ async function main() {
     );
   }
   for (const gm of gmail.threads ?? []) {
+    if (!validInteractionIds.has(gm._interactionId) || !validEvidenceIds.has(gm._evidenceId)) continue;
     await client.applyAction(
       'BindInteractionContext',
       `bind-gm-${gm._interactionId}-${observedAt.slice(0, 13)}`,
@@ -1991,6 +2139,15 @@ async function main() {
           : undefined;
 
       const mScope = extProj ? 'WORK' : classifyAccessScope(mTitle, m.purpose, companyCtx.orgNames);
+      if (
+        shouldExcludeFromPersonalLife(
+          { title: mTitle, purpose: m.purpose, description: m.currentSummary, externalProjectRef: extProj },
+          { companyOrgNames: companyCtx.orgNames },
+        )
+      ) {
+        stats.boundaryFiltered += 1;
+        continue;
+      }
       const mRef = await client.applyAction(
         'UpsertMatter',
         `mat-${mDedupe}`,
@@ -2119,6 +2276,15 @@ async function main() {
       const deliverable = desensitize(c.deliverable, 600);
       if (!cTitle || !deliverable || /^\[(?:公司|company)\]/i.test(cTitle)) continue;
       if (DAILY_HABIT_RE.test(cTitle) || DAILY_HABIT_RE.test(deliverable)) continue;
+      if (
+        shouldExcludeFromPersonalLife(
+          { title: cTitle, deliverable },
+          { companyOrgNames: companyCtx.orgNames },
+        )
+      ) {
+        stats.boundaryFiltered += 1;
+        continue;
+      }
       const cDedupe = makeSlugKey(
         'comm',
         `${c.direction}|${counterRef.id}|${normalizeTitleFingerprint(cTitle)}`,
@@ -2156,6 +2322,15 @@ async function main() {
     for (const ev of batch.events ?? []) {
       const evTitle = desensitize(ev.title, 160);
       if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
+      if (
+        shouldExcludeFromPersonalLife(
+          { title: evTitle, notes: ev.notes },
+          { companyOrgNames: companyCtx.orgNames },
+        )
+      ) {
+        stats.boundaryFiltered += 1;
+        continue;
+      }
       const startIso = normalizeIso(ev.startAt);
       const endIso = normalizeIso(ev.endAt, startIso ? addMinutesIso(startIso, 90) : null);
       const evRefs =
@@ -2260,6 +2435,15 @@ async function main() {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
       if (DAILY_HABIT_RE.test(tTitle)) continue;
+      if (
+        shouldExcludeFromPersonalLife(
+          { title: tTitle, description: t.description },
+          { companyOrgNames: companyCtx.orgNames },
+        )
+      ) {
+        stats.boundaryFiltered += 1;
+        continue;
+      }
       const tDedupe = makeSlugKey('tsk', normalizeTitleFingerprint(tTitle));
       const mRef = resolveMatterRef(t.matterKey) ?? undefined;
       const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
@@ -2291,9 +2475,18 @@ async function main() {
     }
   }
 
-  // B2. Reconcile Feishu Primary Calendar (Scope A: global time view with accurate WORK vs PRIVATE tagging!)
+  // B2. Reconcile Feishu Primary Calendar (exclude Company CRM & engineering events)
   for (const cal of feishu.calendarEvents ?? []) {
     if (!cal.startAt || !cal.endAt) continue;
+    if (
+      shouldExcludeFromPersonalLife(
+        { title: cal.summary, description: cal.description },
+        { companyOrgNames: companyCtx.orgNames },
+      )
+    ) {
+      stats.boundaryFiltered += 1;
+      continue;
+    }
     const calDedupe = makeSlugKey('fcal', cal.eventId);
     const scope = classifyAccessScope(cal.summary, cal.description, companyCtx.orgNames);
     await client.applyAction(
@@ -2323,6 +2516,15 @@ async function main() {
   }
 
   for (const ft of feishu.openTasks ?? []) {
+    if (
+      shouldExcludeFromPersonalLife(
+        { title: ft.summary, description: ft.description },
+        { companyOrgNames: companyCtx.orgNames },
+      )
+    ) {
+      stats.boundaryFiltered += 1;
+      continue;
+    }
     const fDedupe = makeSlugKey('ftask', ft.taskId);
     const scope = classifyAccessScope(ft.summary, ft.description, companyCtx.orgNames);
     await client.applyAction(
@@ -2373,11 +2575,29 @@ async function main() {
     }
   }
 
-  // B4. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
+  // B4. Auto-complete past confirmed Events (grace 30m, never touching future events)
   const allOntEvents = await client.evaluateFunction('ListEvents', { includeCancelled: true });
   const nowMs = nowDate.getTime();
   for (const ev of allOntEvents.items ?? []) {
+    if (ev.status !== 'confirmed') continue;
+    const endMs = Date.parse(ev.window?.endAt ?? ev.endAt ?? '');
+    if (Number.isFinite(endMs) && endMs <= nowMs - 30 * 60_000) {
+      await client.applyAction('CompleteEventIfPast', `auto-complete-ev-${ev.id}-${ev.revision}`, {
+        event: { type: 'Event', id: ev.id },
+        expectedRevision: ev.revision,
+        graceMinutes: 30,
+        referenceTime: observedAt,
+      });
+      stats.pastEventsCompleted += 1;
+    }
+  }
+
+  // B5. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
+  for (const ev of allOntEvents.items ?? []) {
     if (ev.calendarSyncState !== 'pending') continue;
+    if (shouldExcludeFromPersonalLife({ title: ev.title, notes: ev.notes }, { companyOrgNames: companyCtx.orgNames })) {
+      continue;
+    }
     const endMs = Date.parse(ev.window?.endAt ?? '');
     const isFutureOrCurrent = Number.isFinite(endMs) && endMs > nowMs - 2 * 3600_000;
 
