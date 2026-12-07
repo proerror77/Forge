@@ -79,6 +79,14 @@ flowchart LR
 > - 多跳 Search Around：`POST /ontology/services/evaluate_set`（如 `{ op: 'traverse', set: { op: 'query', query: { type: 'Blockable' } }, path: [{ link: 'blockingDependencies', as: 'Blockable' }] }`）；
 > - 原生分组聚合：`POST /ontology/services/aggregate_set`（如按 `currency` 对 `Opportunity` 做 `sum(amount)`）。
 
+## 飞书任务完成回写
+
+在 MDNCompany 的运行配置中，用 `MDN_FEISHU_TASK_WRITEBACK_BINDINGS` 登记已授权的映射。值为 JSON 对象，键是公司 `WorkItem` ID，值是原飞书任务 GUID。工作项的 `sourceSystem` 必须为 `feishu_task`，`sourceId` 必须与 GUID 一致。Gateway 和处理延迟动作的 Indexer 都需加载这份配置。
+
+通过 `UpdateWorkItemStatus` 将已绑定工作项从开放状态转为 `done` 后，Foundry 把回写加入队列。执行时再核对唯一绑定和当前状态，用现有飞书用户身份完成原任务，并通过相同 GUID 回读完成时间。历史已完成工作项需要单独核对，新增映射本身不会触发补写。
+
+可用 `capabilities/verify-feishu-workitem-completion.mjs` 对接独立 PostgreSQL 和模拟飞书 CLI 验证整个运行路径。
+
 ## 用 Foundry `v0.10.0` 验证
 
 本版本核对的引擎为 **Foundry `v0.10.0`**（源码提交 `0e6aca9`），使用本地已构建的 `dist/engine` 打包并通过回环地址临时 PostgreSQL 17 实跑验证。
