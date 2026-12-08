@@ -1291,6 +1291,12 @@ async function main() {
       profile: 'crm_sync',
       scopes: ['ontology:read', 'ontology:write'],
     },
+    'geo-bot': {
+      owner: companyOwner,
+      clientId: 'geo-bot',
+      profile: 'pa_geo_agent',
+      scopes: ['ontology:read', 'ontology:write'],
+    },
   };
 
   const tokens = {};

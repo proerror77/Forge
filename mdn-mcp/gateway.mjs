@@ -27,7 +27,7 @@ const VALID_ROLE_SET = new Set(VALID_ROLES);
 const VALID_ONTOLOGY_SET = new Set(VALID_ONTOLOGIES);
 const SECRET_KEY_RE = /token|secret|password|authorization|api[_-]?key|credential|cookie|private[_-]?key/i;
 const SECRET_VALUE_RE = /^(Bearer\s+\S+|mdn_mcp_\S+|(?:mdn|pers)_[A-Za-z0-9_-]{24,})/i;
-const RESTRICTED_PA_CLIENT_RE = /^(pa-|crm-sync)|-reviewer$/i;
+const RESTRICTED_PA_CLIENT_RE = /^(pa-|crm-sync|geo-bot)|-reviewer$/i;
 
 export class GatewayAuthzError extends Error {
   constructor(status, code, message) {

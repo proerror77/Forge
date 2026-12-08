@@ -8,7 +8,11 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createGatewayServer } from './gateway.mjs';
-import { buildProvisionedTokensDoc } from './setup-mdn-mcp.mjs';
+import { buildProvisionedTokensDoc, GEO_BOT_ALLOWED_TOOLS } from './setup-mdn-mcp.mjs';
+import {
+  createPolicyMiddleware,
+  createTokenVerifier,
+} from '../mdn-foundry/deploy/resident-host.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const APP_SCOPES_PATH = join(__dirname, 'app-scopes.json');
@@ -1012,4 +1016,401 @@ test('Test 6: child-process CLI startup via MDN_* env vars and setup-mdn-mcp tok
   assert.deepEqual(reprovisioned.tokens.hermes.ontologies, ['company']);
   assert.deepEqual(reprovisioned.tokens.hermes.upstreamAliases, { company: 'hermes-readonly' });
   assert.deepEqual(reprovisioned.tokens.codex.ontologies, []);
+
+  // Newly provisioned geo-bot gets pa_geo_agent least-privilege defaults; existing admin overrides are preserved
+  assert.equal(reprovisioned.tokens['geo-bot'].clientId, 'geo-bot');
+  assert.equal(reprovisioned.tokens['geo-bot'].role, 'reviewer');
+  assert.deepEqual(reprovisioned.tokens['geo-bot'].ontologies, ['company']);
+  assert.deepEqual(reprovisioned.tokens['geo-bot'].upstreamAliases, { company: 'geo-bot' });
+  assert.equal(reprovisioned.tokens['geo-bot'].allowLiveActions, true);
+  assert.deepEqual(reprovisioned.tokens['geo-bot'].allowedTools, [...GEO_BOT_ALLOWED_TOOLS]);
+
+  const customGeoBot = buildProvisionedTokensDoc(
+    {
+      tokens: {
+        'geo-bot': {
+          token: 'mdn_mcp_custom_geobot_token_123456789012',
+          clientId: 'geo-bot',
+          role: 'reviewer',
+          ontologies: ['company'],
+          upstreamAliases: { company: 'geo-bot' },
+          allowLiveActions: false,
+          allowedTools: ['mdn_whoami', 'company_ListWebPages'],
+        },
+      },
+    },
+    4782,
+  );
+  assert.equal(customGeoBot.tokens['geo-bot'].token, 'mdn_mcp_custom_geobot_token_123456789012');
+  assert.equal(customGeoBot.tokens['geo-bot'].allowLiveActions, false);
+  assert.deepEqual(customGeoBot.tokens['geo-bot'].allowedTools, ['mdn_whoami', 'company_ListWebPages']);
+});
+
+test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-host dynamic security isolation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-omcp-geobot-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const matrix = JSON.parse(
+    readFileSync(join(__dirname, '../mdn-foundry/pa/mcp-permissions-matrix.json'), 'utf8'),
+  );
+  const upstreamTokensDoc = {
+    owner: 'sonic',
+    tokens: {
+      operator: {
+        token: 'mdn_operator_test_upstream_token_111111111111',
+        owner: 'sonic',
+        clientId: 'sonic-operator',
+        profile: 'operator',
+        scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'],
+      },
+      'geo-bot': {
+        token: 'mdn_geo_bot_test_upstream_token_2222222222222',
+        owner: 'sonic',
+        clientId: 'geo-bot',
+        profile: 'pa_geo_agent',
+        scopes: ['ontology:read', 'ontology:write'],
+      },
+    },
+  };
+
+  const rawObjects = new Map([
+    ['Project:proj-growth', { id: 'proj-growth', name: 'MDN Website Growth', dataScope: 'company_internal' }],
+    ['Project:proj-confidential', { id: 'proj-confidential', name: 'Client NDA Deal', dataScope: 'client_confidential' }],
+    ['Project:proj-exec', { id: 'proj-exec', name: 'Board Plan', dataScope: 'executive_only' }],
+    ['WebPage:page-home', { id: 'page-home', path: '/', dataScope: 'public_safe' }],
+    ['WebPage:page-secret', { id: 'page-secret', path: '/nda-case/', dataScope: 'client_confidential' }],
+  ]);
+  const mutations = [];
+  const companyCalls = [];
+
+  const verifyUpstreamToken = createTokenVerifier(upstreamTokensDoc);
+  const policyMiddleware = createPolicyMiddleware(verifyUpstreamToken, matrix, 'MDNCompany', '0.8.0', {
+    dbReader: {
+      async readRawObject(_owner, ref) {
+        return rawObjects.get(`${ref.type}:${ref.id}`) ?? null;
+      },
+      async listRawObjectsByType(_owner, type) {
+        return [...rawObjects.entries()]
+          .filter(([k]) => k.startsWith(`${type}:`))
+          .map(([k, properties]) => ({ id: k.slice(type.length + 1), properties }));
+      },
+    },
+  });
+
+  const companyServer = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const urlObj = new URL(req.url, 'http://127.0.0.1');
+
+    if (urlObj.pathname === '/health' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, status: 'ok', ontologyRelease: 'rel-v080', definitionDigest: 'dig-v080' }));
+      return;
+    }
+
+    const exprReq = {
+      method: req.method,
+      path: urlObj.pathname,
+      url: req.url,
+      headers: req.headers,
+      query: Object.fromEntries(urlObj.searchParams.entries()),
+      body: raw ? JSON.parse(raw) : {},
+    };
+    const exprRes = {
+      statusCode: 200,
+      headers: {},
+      setHeader(k, v) {
+        this.headers[k.toLowerCase()] = v;
+      },
+      getHeaders() {
+        return { ...this.headers };
+      },
+      getHeaderNames() {
+        return Object.keys(this.headers);
+      },
+      removeHeader(k) {
+        delete this.headers[k.toLowerCase()];
+      },
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      writeHead(code, reasonOrHeaders, maybeHeaders) {
+        this.statusCode = code;
+        const h = typeof reasonOrHeaders === 'string' ? maybeHeaders : reasonOrHeaders;
+        if (h && typeof h === 'object') {
+          for (const [k, v] of Object.entries(h)) this.headers[k.toLowerCase()] = v;
+        }
+        return this;
+      },
+      write() {
+        return true;
+      },
+      end(body) {
+        if (!res.writableEnded) {
+          res.writeHead(this.statusCode, this.headers);
+          res.end(body);
+        }
+      },
+      json(obj) {
+        this.setHeader('content-type', 'application/json');
+        this.end(JSON.stringify(obj));
+      },
+    };
+
+    await policyMiddleware(exprReq, exprRes, () => {
+      companyCalls.push({
+        authorization: exprReq.headers.authorization,
+        callerClientId: exprReq.headers['x-mdn-caller-client-id'],
+        callerRole: exprReq.headers['x-mdn-caller-role'],
+        principal: exprReq.policyContext?.principal,
+        rpc: exprReq.body,
+      });
+
+      const rpc = exprReq.body;
+      const toolName = rpc?.params?.name;
+      const args = rpc?.params?.arguments ?? {};
+      let payload;
+
+      if (toolName === 'evaluate_ontology') {
+        payload =
+          args.function === 'ListWebPages'
+            ? { total: 44, pages: [{ ref: { type: 'WebPage', id: 'page-home' }, properties: rawObjects.get('WebPage:page-home') }] }
+            : { ok: true, function: args.function, totalWebPages: 44 };
+      } else if (toolName === 'query_ontology') {
+        const type = args.query?.type;
+        const items = [...rawObjects.entries()]
+          .filter(([k]) => k.startsWith(`${type}:`))
+          .map(([k, properties]) => ({ ref: { type, id: k.slice(type.length + 1) }, properties }));
+        payload = { items, total: items.length };
+      } else if (toolName === 'ontology_read_object') {
+        const { type, id } = args.object ?? {};
+        const props = rawObjects.get(`${type}:${id}`);
+        payload = props ? { ref: { type, id }, properties: props } : null;
+      } else if (toolName === 'apply_ontology_action') {
+        const principal = exprReq.policyContext?.principal;
+        const isOp = principal?.clientId === 'sonic-operator';
+        if (args.action === 'RegisterWebPage' && args.input?.contentIdentity === 'approved_client_case' && !isOp) {
+          exprRes.status(200).json({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    status: 409,
+                    error: 'WebPage.contentIdentity=approved_client_case 仅限 operator 权限写入',
+                  }),
+                },
+              ],
+            },
+          });
+          return;
+        }
+        mutations.push({ action: args.action, input: args.input, clientId: principal?.clientId });
+        payload = { ok: true, action: args.action, appliedBy: principal?.clientId };
+      } else {
+        payload = { ok: true, toolName };
+      }
+
+      exprRes.status(200).json({
+        jsonrpc: '2.0',
+        id: rpc.id,
+        result: {
+          content: [{ type: 'text', text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        },
+      });
+    });
+  });
+
+  await new Promise(resolveListen => companyServer.listen(0, '127.0.0.1', resolveListen));
+  t.after(() => new Promise(resolveClose => companyServer.close(resolveClose)));
+  const companyPort = companyServer.address().port;
+
+  const personalUp = await startMockUpstream('personal', {
+    releaseId: 'rel-personal-1',
+    definitionDigest: 'dig-personal-1',
+  });
+  t.after(() => personalUp.close());
+
+  const tokensDoc = buildProvisionedTokensDoc({}, 0);
+  // Also test defense-in-depth: a misconfigured geo-bot with role=operator must never escalate to upstream operator
+  tokensDoc.tokens['geo-bot-misconfigured'] = {
+    token: 'mdn_mcp_geobot_misconfigured_token_1234567890',
+    clientId: 'geo-bot',
+    role: 'operator',
+    ontologies: ['company'],
+    upstreamAliases: { company: 'operator' },
+  };
+  const tokensFile = join(dir, 'tokens.json');
+  const companyTokensFile = join(dir, 'company-tokens.json');
+  const personalTokensFile = join(dir, 'personal-tokens.json');
+  const companyOntologyFile = join(dir, 'company-ontology.json');
+  const personalOntologyFile = join(dir, 'personal-ontology.json');
+
+  writeFileSync(tokensFile, JSON.stringify(tokensDoc, null, 2));
+  writeFileSync(companyTokensFile, JSON.stringify(upstreamTokensDoc, null, 2));
+  writeFileSync(
+    personalTokensFile,
+    JSON.stringify({ tokens: { operator: { token: 'pers_operator_tok_1111111111111111' } } }),
+  );
+  const compOnt = buildSyntheticOntologyFixture('company', { version: '0.8.0', releaseDigest: 'dig-v080' });
+  // Ensure RegisterWebPage accepts contentIdentity in schema for test clarity
+  const regAction = compOnt.document.actionTypes.find(a => a.apiName === 'RegisterWebPage');
+  if (regAction) {
+    regAction.parameters = {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        url: { type: 'string' },
+        path: { type: 'string' },
+        contentIdentity: { type: 'string' },
+      },
+      additionalProperties: true,
+    };
+  }
+  writeFileSync(companyOntologyFile, JSON.stringify(compOnt));
+  writeFileSync(
+    personalOntologyFile,
+    JSON.stringify(buildSyntheticOntologyFixture('personal', { version: '1.2.0', releaseDigest: 'dig-personal-1' })),
+  );
+
+  const gw = createGatewayServer({
+    port: 0,
+    homeDir: dir,
+    tokensFile,
+    appScopesFile: APP_SCOPES_PATH,
+    companyTokensFile,
+    personalTokensFile,
+    companyOntologyFile,
+    personalOntologyFile,
+    companyMcpUrl: `http://127.0.0.1:${companyPort}/mcp`,
+    companyHealthUrl: `http://127.0.0.1:${companyPort}/health`,
+    personalMcpUrl: `${personalUp.baseUrl}/mcp`,
+    personalHealthUrl: `${personalUp.baseUrl}/health`,
+    auditLogger: () => {},
+  });
+  const info = await gw.listen(0, '127.0.0.1');
+  t.after(() => gw.close());
+
+  const geoToken = tokensDoc.tokens['geo-bot'].token;
+  const misconfiguredToken = tokensDoc.tokens['geo-bot-misconfigured'].token;
+  let rpcSeq = 1;
+  async function mcpCall(mcpUrl, token, method, params) {
+    const res = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcSeq++, method, params }),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  // 1. mdn_whoami returns dedicated geo-bot identity and non-operator role
+  const whoami = await mcpCall(info.mcpUrl, geoToken, 'tools/call', { name: 'mdn_whoami', arguments: {} });
+  assert.equal(whoami.status, 200);
+  const whoamiData = whoami.body.result.structuredContent;
+  assert.equal(whoamiData.tokenAlias, 'geo-bot');
+  assert.equal(whoamiData.caller.clientId, 'geo-bot');
+  assert.notEqual(whoamiData.caller.clientId, 'mdn-operator');
+  assert.equal(whoamiData.caller.role, 'reviewer');
+  assert.notEqual(whoamiData.caller.role, 'operator');
+  assert.deepEqual(whoamiData.caller.ontologies, ['company']);
+
+  // 2. tools/list scope boundary
+  const listed = await mcpCall(info.mcpUrl, geoToken, 'tools/list', {});
+  const tools = listed.body.result.tools;
+  const toolNames = tools.map(x => x.name);
+  assert.equal(toolNames.length, GEO_BOT_ALLOWED_TOOLS.length);
+  assert.equal(toolNames.filter(n => n.startsWith('personal_')).length, 0, '0 personal_* tools');
+  assert.equal(toolNames.includes('company_GetExecutiveOverviewIncludingRestricted'), false);
+  assert.equal(toolNames.includes('company_GetExecutiveOverview'), false);
+  assert.equal(toolNames.includes('company_sql_query'), false);
+  assert.equal(toolNames.includes('company_semantic_search'), false);
+  assert.equal(
+    toolNames.some(n => /^company_(Approve|Reject|ExecuteApproved|Merge)/.test(n)),
+    false,
+    '0 Tier-2 approval/execution/merge actions',
+  );
+  assert.equal(toolNames.includes('company_RecordGrowthPrMerged'), true);
+  assert.equal(toolNames.includes('company_SubmitScenarioReviewForMerge'), true);
+  assert.equal(toolNames.includes('company_GetSeoGeoOpsOverview'), true);
+  assert.equal(toolNames.includes('company_ListWebPages'), true);
+  assert.equal(toolNames.includes('company_RegisterWebPage'), true);
+  // Live SEO/GEO actions must NOT require _scenarioId
+  const regTool = tools.find(x => x.name === 'company_RegisterWebPage');
+  assert.equal(Array.isArray(regTool.inputSchema.required) && regTool.inputSchema.required.includes('_scenarioId'), false);
+
+  // 3. Positive read verification
+  const overviewRes = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_GetSeoGeoOpsOverview',
+    arguments: {},
+  });
+  assert.equal(overviewRes.body.result.isError, undefined);
+  const pagesRes = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_ListWebPages',
+    arguments: {},
+  });
+  assert.equal(pagesRes.body.result.isError, undefined);
+  assert.equal(JSON.parse(pagesRes.body.result.content[0].text).total, 44);
+  assert.equal(personalUp.mcpRequests.length, 0, '0 personal upstream requests');
+  assert.ok(
+    companyCalls.every(c => c.authorization === `Bearer ${upstreamTokensDoc.tokens['geo-bot'].token}`),
+    'All company calls must use geo-bot upstream token, never operator',
+  );
+
+  // 4. Negative Check 1: Confidentiality isolation (query_objects + get_object + sql_query)
+  const projQuery = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_query_objects',
+    arguments: { objectType: 'Project' },
+  });
+  assert.equal(projQuery.body.result.isError, undefined);
+  const projIds = JSON.parse(projQuery.body.result.content[0].text).items.map(i => i.ref.id);
+  assert.deepEqual(projIds, ['proj-growth']);
+
+  const confRead = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_get_object',
+    arguments: { objectType: 'Project', id: 'proj-confidential' },
+  });
+  assert.equal(confRead.body.result.isError, true, 'Reading confidential Project must be denied');
+
+  const sqlBefore = companyCalls.length;
+  const sqlAttempt = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_sql_query',
+    arguments: { query: 'SELECT * FROM "Project"' },
+  });
+  assert.equal(sqlAttempt.body.result.isError, true);
+  assert.equal(sqlAttempt.body.result.structuredContent.status, 403);
+  assert.equal(companyCalls.length, sqlBefore, 'sql_query must be blocked at gateway with 0 upstream calls');
+
+  // 5. Negative Check 2: approved_client_case operator-only gate rejects geo-bot without mutating state
+  const approvedCaseAttempt = await mcpCall(info.mcpUrl, geoToken, 'tools/call', {
+    name: 'company_RegisterWebPage',
+    arguments: {
+      id: 'page-client-case-attempt',
+      name: 'Client Case Attempt',
+      url: 'https://www.mandonothing.com/cases/nda/',
+      path: '/cases/nda/',
+      contentIdentity: 'approved_client_case',
+    },
+  });
+  assert.equal(approvedCaseAttempt.body.result.isError, true);
+  assert.match(approvedCaseAttempt.body.result.content[0].text, /approved_client_case/);
+  assert.equal(mutations.length, 0, 'Rejected approved_client_case must not mutate state');
+
+  // 6. Defense-in-depth: geo-bot clientId can never escalate to upstream operator token even if misconfigured
+  const escRes = await mcpCall(info.mcpUrl, misconfiguredToken, 'tools/call', {
+    name: 'company_GetSeoGeoOpsOverview',
+    arguments: {},
+  });
+  assert.equal(escRes.body.result.isError, true);
+  assert.equal(escRes.body.result.structuredContent.code, 'UPSTREAM_ESCALATION_BLOCKED');
 });
