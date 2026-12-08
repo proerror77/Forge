@@ -3947,8 +3947,10 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
 function resolveForgeSalesDir() {
   if (process.env.FORGE_SALES_DIR) return resolve(process.env.FORGE_SALES_DIR);
   if (process.env.MDN_FORGE_SALES_DIR) return resolve(process.env.MDN_FORGE_SALES_DIR);
-  const relativeSalesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../sales');
-  if (existsSync(relativeSalesDir)) return relativeSalesDir;
+  if (typeof import.meta.url === 'string' && import.meta.url.startsWith('file:')) {
+    const relativeSalesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../sales');
+    if (existsSync(relativeSalesDir)) return relativeSalesDir;
+  }
   return join(homedir(), 'Documents', 'Forge', 'sales');
 }
 

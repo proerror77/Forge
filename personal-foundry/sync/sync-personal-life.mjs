@@ -15,7 +15,13 @@ import {
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
+  buildClosedTaskIndex,
+  buildCompanyWorkItemIndex,
+  isClosedOrDroppedTask,
+  isClosedPersonalStatus,
   isCompanyEngineeringWorkspace,
+  isTrackedInCompanyWorkItems,
+  normalizeTitleFingerprint,
   shouldExcludeFromPersonalLife,
 } from './boundary-filter.mjs';
 
@@ -38,16 +44,77 @@ const GMAIL_BOOKING_KEEP_RE =
 const GMAIL_NOREPLY_RE =
   /(?:no-?reply|donotreply|mailer-daemon|notifications?|alerts?|billing|newsletter|marketing|digest|bounce|support@.*(?:google|apple|github|stripe|openai|aliyun|cursor))/i;
 
-const DAILY_HABIT_RE = /(?:每天|每日|天天|每周定期|养成习惯|上限\d|不超\d)/;
+const DAILY_HABIT_RE = /(?:每天|每日|天天|每周定期|养成习惯|上限\d|不超\d|护心片|软骨素.*保健品)/;
+
+const CASUAL_INTENTION_TASK_RE =
+  /(?:完成手上产物后[^\n]{0,12}写底层引擎|动手写底层引擎|以后有空再|回头有空|哪天有空)/;
 
 const WORK_SCOPE_HINT_RE =
   /(?:^【|客户|商机|报价|方案|演示|demo|交付|验收|评审|立项|合同|签约|合作|渠道|伙伴|融资|创投|VC|ManDoNothing|Foundry|Ontology|EIGOS|Monorepo|CI\b|PR\s*#|火山引擎|FORCE|Claude\s*Startups|港理工|美设|滴滴|Manner|南非车机|TPS|Kevin|Walter|Franziska|Sheng)/i;
 
-function normalizeTitleFingerprint(raw) {
-  return String(raw ?? '')
-    .toLowerCase()
-    .replace(/[\s\-_—–:：,，.。()（）【】[\]「」『』/|｜]+/g, '')
-    .trim();
+export function isDuplicateOfActiveCommitment(taskTitle, activeCommitmentFingerprints) {
+  const fp = normalizeTitleFingerprint(taskTitle);
+  if (fp.length < 4 || !activeCommitmentFingerprints || activeCommitmentFingerprints.size === 0) {
+    return false;
+  }
+  if (activeCommitmentFingerprints.has(fp)) return true;
+  for (const commFp of activeCommitmentFingerprints) {
+    if (commFp.length >= 6 && (fp.includes(commFp) || commFp.includes(fp))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldSkipExtractedPersonalTask(
+  task,
+  {
+    sourceChannel = 'manual',
+    dedupeKey = '',
+    hasSupportedCommitment = false,
+    companyOrgNames = [],
+    companyWorkItemIndex = null,
+    closedTaskIndex = null,
+    activeCommitmentFingerprints = null,
+  } = {},
+) {
+  const title = String(task?.title ?? task?.summary ?? '').trim();
+  const description = String(task?.description ?? '').trim();
+  if (!title || /^\[(?:公司|company)\]/i.test(title)) {
+    return { skip: true, reason: 'empty_or_company_prefix' };
+  }
+  if (sourceChannel === 'ai_session') {
+    return { skip: true, reason: 'ai_session_source' };
+  }
+  if (DAILY_HABIT_RE.test(title) || DAILY_HABIT_RE.test(description)) {
+    return { skip: true, reason: 'daily_habit' };
+  }
+  if (CASUAL_INTENTION_TASK_RE.test(title) || CASUAL_INTENTION_TASK_RE.test(description)) {
+    return { skip: true, reason: 'casual_intention' };
+  }
+  if (isClosedOrDroppedTask({ dedupeKey, title }, closedTaskIndex)) {
+    return { skip: true, reason: 'already_closed_or_dropped' };
+  }
+  if (
+    isTrackedInCompanyWorkItems(
+      { taskId: task?.taskId, dedupeKey, title },
+      companyWorkItemIndex,
+    )
+  ) {
+    return { skip: true, reason: 'tracked_in_company_work_item' };
+  }
+  if (
+    shouldExcludeFromPersonalLife(
+      { title, description, sourceChannel, taskId: task?.taskId, dedupeKey },
+      { companyOrgNames, companyWorkItemIndex },
+    )
+  ) {
+    return { skip: true, reason: 'boundary_filtered' };
+  }
+  if (!hasSupportedCommitment && isDuplicateOfActiveCommitment(title, activeCommitmentFingerprints)) {
+    return { skip: true, reason: 'duplicate_active_commitment' };
+  }
+  return { skip: false, reason: null };
 }
 
 const VALID_SOURCE_CHANNELS = new Set([
@@ -400,12 +467,14 @@ function parseJsonBestEffort(raw) {
 // ===========================================================================
 
 async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
-  if (!companyToken) return { orgNames: [], projects: [] };
+  const emptyWorkItemIndex = buildCompanyWorkItemIndex([]);
+  if (!companyToken) return { orgNames: [], projects: [], workItems: [], workItemIndex: emptyWorkItemIndex };
   try {
     const client = createPersonalOntologyClient(companyGatewayUrl, companyToken, 'MDNCompany');
-    const [orgs, projects] = await Promise.all([
+    const [orgs, projects, workItems] = await Promise.all([
       client.queryAll('Organization'),
       client.queryAll('Project').catch(() => []),
+      client.queryAll('WorkItem').catch(() => []),
     ]);
     const orgNames = [];
     for (const o of orgs) {
@@ -417,9 +486,10 @@ async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
       name: p.properties?.name ?? p.ref.id,
       status: p.properties?.status ?? 'active',
     }));
-    return { orgNames: [...new Set(orgNames)], projects: projectSummaries };
+    const workItemIndex = buildCompanyWorkItemIndex(workItems);
+    return { orgNames: [...new Set(orgNames)], projects: projectSummaries, workItems, workItemIndex };
   } catch {
-    return { orgNames: [], projects: [] };
+    return { orgNames: [], projects: [], workItems: [], workItemIndex: emptyWorkItemIndex };
   }
 }
 
@@ -1126,9 +1196,11 @@ export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
         const stripped = promptText
           .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
           .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
+          .replace(/<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/g, '')
           .replace(/<\/?USER_REQUEST>/g, '')
           .trim();
         if (!stripped) continue;
+        if (/^\s*#\s*AGENTS\.md\s+instructions\b/i.test(stripped)) continue;
         if (SUBAGENT_OR_NOISE_AI_PROMPT_RE.test(stripped)) {
           isSubagent = true;
           break;
@@ -1463,12 +1535,14 @@ const PALANTIR_EXTRACTION_PROMPT = [
   '   - 同一人物若有多种关系（如既是朋友又是合作方/拳友），输出多条不同 contextScope 的 relationships。',
   '   - Preferences 只记录对具体对象/类别/体验的喜好或反感；区分 basisKind="stated"（Sonic 亲口明确表达）与 "inferred"（行为推断）；绝不把隐私权限政策塞进 Preference。',
   '2. 【Matters & Decisions】：',
-  '   - Matter 是 Sonic 持续推进或关注的一项具体个人事务（有明确 purpose 和 personalRole），绝不是笼统复制项目名或剧名清单；若对应本地工程/外部项目，保留 projectRef。',
+  '   - Matter 是 Sonic 持续推进或关注的一项具体个人事务（有明确 purpose 和 personalRole），绝不是笼统复制项目名或剧名清单；严禁从 AI 编程会话（ai_session）、作图/磁盘清理指令或 # AGENTS.md instructions 模板创建 Matter。',
   '   - Decision 仅提取 Sonic 本人已明确拍板采纳的决定（必须附上对应的 _evidenceId）；AI 的单方建议或未定论探讨严禁记为 Decision！',
   '3. 【Commitments & Activities】：',
   '   - Commitment 仅提取成立的明确承诺（区分 direction="by_self" 我答应对方 与 "to_self" 对方答应我），写明 deliverable 与 fulfillmentCriteria；单方期望不算承诺。',
   '   - Event 是占用具体时间窗口的活动安排；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
-  '   - Task 是具体可执行行动项；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
+  '   - Task 仅在存在 Sonic 本人明确需要亲自执行的具体、可落地个人待办义务时才创建；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
+  '   - 严禁提取为 Task 的内容：日常闲聊中的随口想法/长期打算（如“完成手上产物后动手写底层引擎”）、每日或周期性生活/照护习惯（如“每天给狗添加护心片/保健品”）、AI 编程/作图/本地清理指令（如生成 hero.png、用 mole 清理磁盘）、被动告警/脚本通知（如【BOSS 投递】验证告警）、或他人未经确认的随口寒暄/婉拒（如微信闲聊中老徐表示不需要某事）。',
+  '   - 对照 existingActiveCommitments 与本批提取的 commitments：严禁把已存在的活跃 Commitment 重复创建为一条未关联的重复 Task，除非它是明确的具体子步骤且通过 supportedCommitmentKey 显式关联。',
   '4. 【公司与工程边界隔离（严禁越界）】：',
   '   - 严禁把公司 CRM/商机/客户跟进（如【滴滴出行】、【Walter】、【美设国际】、【南非车机/Lucy】、【Manner】、【Kevin】、给 Franziska 发公司介绍/pitch deck、VC 融资、OpenAI/Claude/Shopify 商务申请）提取进个人本体。',
   '   - 严禁把公司或量化工程开发任务（如 Colab T4 重训 V3、Bybit Rust 执行器、Monday 量化/OI 策略、Forge/EIGOS/MDNCompany/Funnel 研发任务、剩余 13 条公司任务回写、测试验收任务）提取进个人本体。',
@@ -1592,35 +1666,12 @@ async function callLlmExtractor(payload, llmConfig) {
   return {};
 }
 
-function buildDeterministicFallbackExtraction({ aiSessions }) {
-  const mattersByKey = new Map();
-  for (const s of aiSessions.sessions ?? []) {
-    if (!s.projectRef) continue;
-    const key = `ai-ws-${s.projectRef.externalId}`;
-    const existing = mattersByKey.get(key);
-    if (!existing) {
-      mattersByKey.set(key, {
-        key,
-        title: `推进 ${s.projectRef.displayName}`,
-        matterKind:
-          s.projectRef.entityType === 'ResearchProject'
-            ? 'research_exploration'
-            : 'engineering_workstream',
-        purpose: `围绕 ${s.projectRef.displayName} 持续开展架构设计与工程验证`,
-        personalRole: '主责架构与决策人',
-        status: 'active',
-        currentSummary: desensitize(s.userPromptsDigest, 360),
-        projectRef: s.projectRef,
-        interactionIds: [s._interactionId],
-      });
-    } else {
-      existing.interactionIds.push(s._interactionId);
-    }
-  }
+function buildDeterministicFallbackExtraction() {
+  // Never synthesize PersonalLife Matters or Tasks from local ai_session coding/tool workspaces.
   return {
     people: [],
     preferences: [],
-    matters: [...mattersByKey.values()],
+    matters: [],
     decisions: [],
     commitments: [],
     events: [],
@@ -1682,14 +1733,29 @@ async function main() {
 
   const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt });
 
-  // 2. Recall active ontology context BEFORE semantic extraction (prevents duplicate Events/Matters!)
-  const [activeRecall, existingMattersRes, existingPeopleRes] = await Promise.all([
+  // 2. Recall active ontology context + closed Tasks/Matters BEFORE semantic extraction
+  //    (prevents duplicate Events/Matters and guarantees dropped/done Tasks & archived Matters NEVER resurrect!)
+  const [activeRecall, existingMattersRes, existingPeopleRes, allExistingTasks, allExistingMatters] = await Promise.all([
     client.evaluateFunction('MatchActiveEventsAndCommitments', {}),
     client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false }),
     client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: true }),
+    client.queryAll('Task').catch(() => []),
+    client.queryAll('Matter').catch(() => []),
   ]);
+  const closedTaskIndex = buildClosedTaskIndex(allExistingTasks);
+  const archivedMatterDedupeKeys = new Set();
+  const archivedMatterTitleFps = new Set();
+  for (const m of allExistingMatters ?? []) {
+    const props = m?.properties ?? m;
+    if (!props || !isClosedPersonalStatus(props.status, props.isOpen)) continue;
+    if (props.dedupeKey) archivedMatterDedupeKeys.add(String(props.dedupeKey).trim());
+    const id = String(m.ref?.id ?? props.id ?? '').trim();
+    if (id.startsWith('matter-')) archivedMatterDedupeKeys.add(id.slice(7));
+    const fp = normalizeTitleFingerprint(props.title ?? '');
+    if (fp.length >= 2) archivedMatterTitleFps.add(fp);
+  }
 
-  // 3. Semantic extraction (chunked LLM with deterministic fallback)
+  // 3. Semantic extraction (chunked LLM with deterministic fallback; ai_session NEVER sent for Task/Matter extraction)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const extractedBatches = [];
   if (opts.classifier === 'llm' && llmConfig.apiKey) {
@@ -1717,17 +1783,6 @@ async function main() {
         _contactIdentityId: g._contactIdentityId,
         transcript: g.transcript,
       })),
-      ...(aiSessions.sessions ?? []).map(s => ({
-        kind: 'ai_session',
-        harness: s.harness,
-        workspacePath: s.workspacePath,
-        projectRef: s.projectRef,
-        startAt: s.startAt,
-        endAt: s.endAt,
-        _interactionId: s._interactionId,
-        _evidenceId: s._evidenceId,
-        userPromptsDigest: s.userPromptsDigest,
-      })),
     ];
 
     const chunks = [];
@@ -1751,6 +1806,12 @@ async function main() {
         window: e.window,
         status: e.status,
       })),
+      existingActiveCommitments: (activeRecall.activeCommitments ?? []).map(c => ({
+        id: c.id,
+        dedupeKey: c.dedupeKey,
+        title: c.title,
+        deliverable: c.deliverable,
+      })),
     };
 
     for (let i = 0; i < chunks.length; i += 2) {
@@ -1766,10 +1827,34 @@ async function main() {
     }
   }
   if (extractedBatches.length === 0) {
-    extractedBatches.push(buildDeterministicFallbackExtraction({ aiSessions }));
+    extractedBatches.push(buildDeterministicFallbackExtraction());
   }
 
   if (!opts.apply) {
+    const feishuTaskDryRun = {
+      totalCollected: (feishu.openTasks ?? []).length,
+      kept: 0,
+      skippedClosedOrDropped: 0,
+      skippedCompanyWorkItem: 0,
+      skippedBoundary: 0,
+    };
+    for (const ft of feishu.openTasks ?? []) {
+      const fDedupe = makeSlugKey('ftask', ft.taskId);
+      const decision = shouldSkipExtractedPersonalTask(
+        { taskId: ft.taskId, title: ft.summary, description: ft.description },
+        {
+          sourceChannel: 'feishu_task',
+          dedupeKey: fDedupe,
+          companyOrgNames: companyCtx.orgNames,
+          companyWorkItemIndex: companyCtx.workItemIndex,
+          closedTaskIndex,
+        },
+      );
+      if (!decision.skip) feishuTaskDryRun.kept += 1;
+      else if (decision.reason === 'already_closed_or_dropped') feishuTaskDryRun.skippedClosedOrDropped += 1;
+      else if (decision.reason === 'tracked_in_company_work_item') feishuTaskDryRun.skippedCompanyWorkItem += 1;
+      else feishuTaskDryRun.skippedBoundary += 1;
+    }
     console.log(
       JSON.stringify(
         {
@@ -1782,6 +1867,12 @@ async function main() {
             gmailThreads: gmail.threads.length,
             localAiSessions: aiSessions.sessions.length,
           },
+          companyContext: {
+            orgNames: companyCtx.orgNames.length,
+            trackedWorkItems: companyCtx.workItemIndex.workItemIds.size,
+          },
+          closedPersonalTasksKnown: closedTaskIndex.taskIds.size,
+          feishuTaskDryRun,
           pipelineCandidateCounts: {
             contactIdentities: pipelineRows.contactIdentities.length,
             interactions: pipelineRows.interactions.length,
@@ -1822,6 +1913,9 @@ async function main() {
     pipelineRows.evidences.map(e => [e.id, e.sourceRef?.sourceSystem ?? 'manual']),
   );
   const validInteractionIds = new Set(pipelineRows.interactions.map(x => x.id));
+  const interactionIdToChannel = new Map(
+    pipelineRows.interactions.map(x => [x.id, x.channel ?? 'manual']),
+  );
   const validCidIds = new Set(pipelineRows.contactIdentities.map(c => c.id));
 
   // =========================================================================
@@ -1840,6 +1934,8 @@ async function main() {
     calendarSyncsQueued: 0,
     pastEventsCompleted: 0,
     boundaryFiltered: 0,
+    closedTasksSkipped: 0,
+    duplicateCommitmentTasksSkipped: 0,
   };
 
   // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
@@ -1854,53 +1950,24 @@ async function main() {
   });
   stats.peopleResolved += 1;
 
-  // Bind AI Session Interactions to Self & workspace Matters
+  // Bind AI Session Interactions to Self (NEVER create workspace Matters or Tasks from ai_session!)
   const personKeyToRef = new Map([['self', selfRef]]);
   const matterKeyToRef = new Map();
   const commitmentKeyToRef = new Map();
+  const activeCommitmentFingerprints = new Set();
+  for (const ac of activeRecall.activeCommitments ?? []) {
+    if (!ac?.id) continue;
+    const cRef = { type: 'Commitment', id: ac.id };
+    commitmentKeyToRef.set(ac.id, cRef);
+    if (ac.dedupeKey) commitmentKeyToRef.set(ac.dedupeKey, cRef);
+    const titleFp = normalizeTitleFingerprint(ac.title ?? '');
+    if (titleFp.length >= 4) activeCommitmentFingerprints.add(titleFp);
+    const delivFp = normalizeTitleFingerprint(ac.deliverable ?? '');
+    if (delivFp.length >= 4) activeCommitmentFingerprints.add(delivFp);
+  }
   const eventKeyToRef = new Map();
 
-  // Ensure workspace-derived Matters from personal (non-company/non-quant) AI Sessions exist cleanly
   for (const s of aiSessions.sessions ?? []) {
-    if (!s.projectRef) continue;
-    if (
-      isCompanyEngineeringWorkspace(s.workspacePath ?? s.projectRef.workspacePath) ||
-      shouldExcludeFromPersonalLife(
-        {
-          title: `推进 ${s.projectRef.displayName}`,
-          description: s.userPromptsDigest,
-          workspacePath: s.workspacePath ?? s.projectRef.workspacePath,
-        },
-        { companyOrgNames: companyCtx.orgNames },
-      )
-    ) {
-      stats.boundaryFiltered += 1;
-      continue;
-    }
-    const mKey = `ws-${s.projectRef.externalId}`;
-    if (!matterKeyToRef.has(mKey)) {
-      const mRef = await client.applyAction(
-        'UpsertMatter',
-        `ws-matter-${mKey}-${observedAt.slice(0, 13)}`,
-        compact({
-          dedupeKey: mKey,
-          title: `推进 ${s.projectRef.displayName}`,
-          matterKind:
-            s.projectRef.entityType === 'ResearchProject'
-              ? 'research_exploration'
-              : 'engineering_workstream',
-          purpose: `在本地工作区 (${s.projectRef.displayName}) 持续推进架构设计、研发与验证`,
-          personalRole: '主责架构与决策人',
-          status: 'active',
-          externalProjectRef: compact(s.projectRef),
-          currentSummary: desensitize(s.userPromptsDigest, 420),
-          accessScope: 'WORK',
-          participants: [{ person: selfRef, role: 'owner', active: true }],
-        }),
-      );
-      matterKeyToRef.set(mKey, mRef);
-      stats.mattersUpserted += 1;
-    }
     if (!validInteractionIds.has(s._interactionId) || !validEvidenceIds.has(s._evidenceId)) continue;
     await client.applyAction(
       'BindInteractionContext',
@@ -1908,7 +1975,6 @@ async function main() {
       {
         interaction: { type: 'Interaction', id: s._interactionId },
         participantRefs: [selfRef],
-        matterRefs: [matterKeyToRef.get(mKey)],
         evidenceRefs: [{ type: 'Evidence', id: s._evidenceId }],
       },
     );
@@ -2139,10 +2205,26 @@ async function main() {
           : undefined;
 
       const mScope = extProj ? 'WORK' : classifyAccessScope(mTitle, m.purpose, companyCtx.orgNames);
+      const matterInteractionChannels = (m.interactionIds ?? [])
+        .map(id => interactionIdToChannel.get(id))
+        .filter(Boolean);
+      const matterSourceChannel = matterInteractionChannels.includes('ai_session')
+        ? 'ai_session'
+        : matterInteractionChannels[0] ?? '';
       if (
+        matterSourceChannel === 'ai_session' ||
+        archivedMatterDedupeKeys.has(mDedupe) ||
+        archivedMatterTitleFps.has(normMatterTitle) ||
         shouldExcludeFromPersonalLife(
-          { title: mTitle, purpose: m.purpose, description: m.currentSummary, externalProjectRef: extProj },
-          { companyOrgNames: companyCtx.orgNames },
+          {
+            title: mTitle,
+            purpose: m.purpose,
+            description: m.currentSummary,
+            currentSummary: m.currentSummary,
+            sourceChannel: matterSourceChannel,
+            externalProjectRef: extProj,
+          },
+          { companyOrgNames: companyCtx.orgNames, companyWorkItemIndex: companyCtx.workItemIndex },
         )
       ) {
         stats.boundaryFiltered += 1;
@@ -2315,6 +2397,10 @@ async function main() {
         }),
       );
       if (c.key) commitmentKeyToRef.set(String(c.key), cRef);
+      const newCommTitleFp = normalizeTitleFingerprint(cTitle);
+      if (newCommTitleFp.length >= 4) activeCommitmentFingerprints.add(newCommTitleFp);
+      const newCommDelivFp = normalizeTitleFingerprint(deliverable);
+      if (newCommDelivFp.length >= 4) activeCommitmentFingerprints.add(newCommDelivFp);
       stats.commitmentsMade += 1;
     }
 
@@ -2430,20 +2516,10 @@ async function main() {
       stats.eventsScheduledOrUpdated += 1;
     }
 
-    // 7. Tasks (accurate sourceChannel + graph-aware accessScope + cross-chunk resolution)
+    // 7. Tasks (accurate sourceChannel + strict semantic/boundary/closed/company/commitment guards)
     for (const t of batch.tasks ?? []) {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
-      if (DAILY_HABIT_RE.test(tTitle)) continue;
-      if (
-        shouldExcludeFromPersonalLife(
-          { title: tTitle, description: t.description },
-          { companyOrgNames: companyCtx.orgNames },
-        )
-      ) {
-        stats.boundaryFiltered += 1;
-        continue;
-      }
       const tDedupe = makeSlugKey('tsk', normalizeTitleFingerprint(tTitle));
       const mRef = resolveMatterRef(t.matterKey) ?? undefined;
       const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
@@ -2451,6 +2527,25 @@ async function main() {
         ? commitmentKeyToRef.get(String(t.supportedCommitmentKey))
         : undefined;
       const taskChannel = resolveSourceChannel(t.evidenceId, evidenceIdToChannel, 'manual');
+
+      const skipCheck = shouldSkipExtractedPersonalTask(
+        { title: tTitle, description: t.description },
+        {
+          sourceChannel: taskChannel,
+          dedupeKey: tDedupe,
+          hasSupportedCommitment: Boolean(commRef),
+          companyOrgNames: companyCtx.orgNames,
+          companyWorkItemIndex: companyCtx.workItemIndex,
+          closedTaskIndex,
+          activeCommitmentFingerprints,
+        },
+      );
+      if (skipCheck.skip) {
+        if (skipCheck.reason === 'already_closed_or_dropped') stats.closedTasksSkipped += 1;
+        else if (skipCheck.reason === 'duplicate_active_commitment') stats.duplicateCommitmentTasksSkipped += 1;
+        else stats.boundaryFiltered += 1;
+        continue;
+      }
 
       await client.applyAction(
         'CreateTask',
@@ -2516,16 +2611,22 @@ async function main() {
   }
 
   for (const ft of feishu.openTasks ?? []) {
-    if (
-      shouldExcludeFromPersonalLife(
-        { title: ft.summary, description: ft.description },
-        { companyOrgNames: companyCtx.orgNames },
-      )
-    ) {
-      stats.boundaryFiltered += 1;
+    const fDedupe = makeSlugKey('ftask', ft.taskId);
+    const skipCheck = shouldSkipExtractedPersonalTask(
+      { taskId: ft.taskId, title: ft.summary, description: ft.description },
+      {
+        sourceChannel: 'feishu_task',
+        dedupeKey: fDedupe,
+        companyOrgNames: companyCtx.orgNames,
+        companyWorkItemIndex: companyCtx.workItemIndex,
+        closedTaskIndex,
+      },
+    );
+    if (skipCheck.skip) {
+      if (skipCheck.reason === 'already_closed_or_dropped') stats.closedTasksSkipped += 1;
+      else stats.boundaryFiltered += 1;
       continue;
     }
-    const fDedupe = makeSlugKey('ftask', ft.taskId);
     const scope = classifyAccessScope(ft.summary, ft.description, companyCtx.orgNames);
     await client.applyAction(
       'CreateTask',
