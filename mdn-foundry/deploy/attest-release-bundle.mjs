@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * MDNCompany v0.7.2 Cross-Layer Candidate Bundle Attestation, Policy Gate & Scenario Suite Runner
+ * MDNCompany v0.8.1 Cross-Layer Candidate Bundle Attestation, Policy Gate & Scenario Suite Runner
  *
  * 1. Persists `set_bundle_policy` requiring both `static_check` and `agent_eval` evaluation suites.
  * 2. Creates an immutable Cross-Layer Candidate Bundle for the live release + D1 Pipelines.
  * 3. Records `static_check` attestation from `evaluateMdnCompanyRelease`.
  * 4. Runs all saved Scenario Evaluation Suites (`suitesRes.suites ?? []`) via `{ id, revision }`
- *    and records the `agent_eval` attestation bound to the Candidate Bundle digest.
+ *    — verifying both `MDN_Q4_Operating_Plan_Evaluation_Suite` AND `MDN_SEO_GEO_Evaluation_Suite`
+ *    are registered and passing on v0.8.1+ — and records the `agent_eval` attestation bound to
+ *    the Candidate Bundle digest.
  * 5. Evaluates `evaluate_bundle_gate` against the persisted required policies.
  */
 import { existsSync, readFileSync } from 'node:fs';
@@ -15,6 +17,48 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const MDN_EVAL_SUITE_POLICY = 'mdn-company-scenario-eval-suite-v1';
+
+export const REQUIRED_EVALUATION_SUITES_V081 = Object.freeze([
+  'MDN_Q4_Operating_Plan_Evaluation_Suite',
+  'MDN_SEO_GEO_Evaluation_Suite',
+]);
+
+export function requiredEvaluationSuitesForVersion(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(String(version ?? '').trim());
+  if (!m) return ['MDN_Q4_Operating_Plan_Evaluation_Suite'];
+  const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  if (major > 0 || minor > 8 || (minor === 8 && patch >= 1)) {
+    return [...REQUIRED_EVALUATION_SUITES_V081];
+  }
+  return ['MDN_Q4_Operating_Plan_Evaluation_Suite'];
+}
+
+export function buildSuiteEvaluationChecks(suiteRuns, { requiredSuites = [] } = {}) {
+  const checks = suiteRuns.map((sr) => ({
+    name: `eval_suite_${sr.name || sr.id}`.slice(0, 120),
+    passed: Boolean(sr.passed),
+    detail: sr.note ? sr.note : `revision=${sr.revision} variants=${sr.variantCount ?? 0} status=${sr.status}`,
+  }));
+  if (checks.length === 0) {
+    checks.push({
+      name: 'eval_suites_registered',
+      passed: false,
+      detail: 'No saved evaluation suites found on active release',
+    });
+  }
+  const byName = new Map(suiteRuns.map((sr) => [sr.name, sr]));
+  for (const reqName of requiredSuites) {
+    const found = byName.get(reqName);
+    if (!found) {
+      checks.push({
+        name: `required_eval_suite_missing_${reqName}`.slice(0, 120),
+        passed: false,
+        detail: `Required evaluation suite '${reqName}' is not registered on active release`,
+      });
+    }
+  }
+  return checks;
+}
 
 function resolveEngineDir(homeDir) {
   if (process.env.MDN_FOUNDRY_ENGINE_DIR) return resolve(process.env.MDN_FOUNDRY_ENGINE_DIR);
@@ -149,20 +193,8 @@ export async function runAttestation() {
   }
 
   // 7. Record immutable `agent_eval` attestation bound to the Candidate Bundle
-  const suiteChecks =
-    suiteRuns.length > 0
-      ? suiteRuns.map((sr) => ({
-          name: `eval_suite_${sr.name || sr.id}`.slice(0, 120),
-          passed: Boolean(sr.passed),
-          detail: sr.note ? sr.note : `revision=${sr.revision} variants=${sr.variantCount ?? 0} status=${sr.status}`,
-        }))
-      : [
-          {
-            name: 'eval_suites_registered',
-            passed: false,
-            detail: 'No saved evaluation suites found on active release',
-          },
-        ];
+  const requiredSuites = requiredEvaluationSuitesForVersion(ontPkg.version);
+  const suiteChecks = buildSuiteEvaluationChecks(suiteRuns, { requiredSuites });
   const suiteAttestation = await post('/ontology/services/record_bundle_evaluation', {
     bundleDigest,
     policy: MDN_EVAL_SUITE_POLICY,
@@ -172,6 +204,7 @@ export async function runAttestation() {
     summary: {
       version: ontPkg.version,
       release,
+      requiredSuites,
       suitesExecuted: suiteRuns.length,
       passedCount: suiteChecks.filter((c) => c.passed).length,
     },

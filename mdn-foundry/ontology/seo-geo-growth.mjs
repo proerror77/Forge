@@ -1,5 +1,5 @@
 // ===========================================================================
-// MDNCompany v0.8.0 — SEO / GEO Growth & External Entity Module
+// MDNCompany v0.8.1 — SEO / GEO Growth & External Entity Module
 // Strictly Additive-Only Extension (Palantir Foundry / AIP Tri-Layer Standard)
 // ObjectTypes: WebPage, BuyerIntentCluster, GeoCitationRun,
 //              DistributionAsset, GrowthHypothesis
@@ -701,6 +701,26 @@ export const seoGeoObjectTypes = [
       mergeSha: {
         description: '已核验合并的 Commit SHA（进入 pr_merged 时必填）',
         schema: { type: 'string', minLength: 7, maxLength: 64, pattern: '^[0-9a-fA-F]{7,64}$' },
+        required: false,
+        renderHints: { group: 'release' },
+      },
+      mergedAt: {
+        description: 'PR 合并进入主干的时间戳（用于与 deployedAt 核对部署时间线）',
+        schema: { type: 'string', format: 'date-time' },
+        required: false,
+        format: { kind: 'date', locale: 'zh-CN' },
+        typeClasses: [{ kind: 'temporal', name: 'timestamp' }],
+        renderHints: { group: 'release' },
+      },
+      deployedSha: {
+        description: '线上回读确认生效的部署 Commit SHA（单 PR 部署等于 mergeSha；合批部署为包含该 PR 的后代部署 SHA）',
+        schema: { type: 'string', minLength: 7, maxLength: 64, pattern: '^[0-9a-fA-F]{7,64}$' },
+        required: false,
+        renderHints: { group: 'release' },
+      },
+      deploymentEvidenceRef: {
+        description: '线上部署回读证据引用（如 Cloudflare Pages deployment ID / 线上 URL 回读回执）',
+        schema: { type: 'string', minLength: 1, maxLength: 1000 },
         required: false,
         renderHints: { group: 'release' },
       },

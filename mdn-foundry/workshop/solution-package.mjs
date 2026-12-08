@@ -8,7 +8,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const MDN_FOUNDRY_DIR = resolve(THIS_DIR, '..');
 
 export const MDN_COMPANY_WORKSHOP_ID = 'mdn-company-workshop';
-export const MDN_COMPANY_WORKSHOP_VERSION = '0.8.0';
+export const MDN_COMPANY_WORKSHOP_VERSION = '0.8.1';
 export const MDN_COMPANY_DEFAULT_CUSTOMER_ID = 'mdn-company';
 
 export const MDN_COMPANY_PARAMETERS = [
@@ -911,7 +911,7 @@ export async function buildMdnCompanySolutionPackage(options = {}) {
     solutionId: options.solutionId ?? MDN_COMPANY_WORKSHOP_ID,
     version: options.version ?? MDN_COMPANY_WORKSHOP_VERSION,
     description:
-      'MDNCompany v0.8.0 Workshop 业务应用方案包：在 v0.7.2 全量经营与 CRM 视图基础上增量扩展 MDN Search & GEO Ops 驾驶舱（核心页面巡检与 TSP、Query Fan-Out 词簇、GEO 实测观测、MDN_Growth_Closed_Loop Machinery 瓶颈队列与站外实体审批队列）。',
+      'MDNCompany v0.8.1 Workshop 业务应用方案包：在 v0.8.0 全量经营、CRM 与 SEO/GEO 视图基础上完成 v0.8.1 生产硬化（自动化只读上游抽取、合批部署 SHA 合规校验、SEO/GEO Change Subscription 与动态 Object Set / 回归评估套件）。',
     ontologyPackage,
     parameters: MDN_COMPANY_PARAMETERS,
     pipelineTemplates: [],

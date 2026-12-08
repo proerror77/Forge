@@ -92,13 +92,13 @@ const EXPECTED_CLASSIFIED_TARGETS = [
   ['Opportunity', 'amount'],
 ];
 
-test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.0 SEO/GEO extension and classifications', async () => {
+test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.1 SEO/GEO extension and classifications', async () => {
   const engineDir = resolveDefaultFoundryEngineDir();
   const { model, bundle } = await compileMdnCompanyOntology(engineDir);
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.0');
+  assert.equal(doc.version, '0.8.1');
   assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 80, 'Expected 66 v0.7.2 + 14 SEO/GEO Actions = 80');
@@ -290,7 +290,7 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.0');
+  assert.equal(ontology.version, '0.8.1');
   assert.equal(ontology.objectTypes.length, 26);
   assert.equal(ontology.dataSources.length, 10);
 });
