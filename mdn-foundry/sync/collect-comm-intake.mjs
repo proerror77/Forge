@@ -19,6 +19,24 @@ import { withChannelBusLock, writeUnifiedChannelSnapshot } from './unified-chann
 const execFileAsync = promisify(execFile);
 
 export const VALID_CHANNELS = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'];
+
+export function buildUnifiedChannelStatus(selectedChannels, channelErrors = {}) {
+  const selected = new Set(
+    Array.isArray(selectedChannels) || selectedChannels instanceof Set ? selectedChannels : [],
+  );
+  const errors = channelErrors && typeof channelErrors === 'object' ? channelErrors : {};
+  const status = {};
+  for (const ch of VALID_CHANNELS) {
+    if (!selected.has(ch)) {
+      status[ch] = 'skipped';
+    } else if (errors[ch]) {
+      status[ch] = 'error';
+    } else {
+      status[ch] = 'ok';
+    }
+  }
+  return status;
+}
 export const VALID_RELATIONSHIP_CLASSES = new Set([
   'existing_client',
   'lead',
@@ -3191,8 +3209,10 @@ export async function collectAndIngest(options = {}) {
 
   // Step 3b: Publish unified raw-channel snapshot & semantic routing table for PersonalLife
   // so PersonalLife reuses fresh WeChat/Gmail captures without duplicate polling or lock contention.
+  // Unselected channels MUST be recorded as 'skipped' (never 'ok') so PersonalLife falls back cleanly.
   let unifiedBusSnapshot = null;
-  if (!fixturePath && !fixtureData && (!channelErrors.wechat || !channelErrors.gmail)) {
+  const unifiedChannelStatus = buildUnifiedChannelStatus(channels, channelErrors);
+  if (!fixturePath && !fixtureData && (unifiedChannelStatus.wechat === 'ok' || unifiedChannelStatus.gmail === 'ok')) {
     try {
       const companyRoutedRawKeys = {};
       const COMPANY_CLAIMED = new Set([
@@ -3235,16 +3255,11 @@ export async function collectAndIngest(options = {}) {
       unifiedBusSnapshot = writeUnifiedChannelSnapshot({
         generatedAt: nowIso,
         windowHours,
-        channelStatus: {
-          wechat: channelErrors.wechat ? 'error' : 'ok',
-          feishu_im: channelErrors.feishu_im ? 'error' : 'ok',
-          feishu_mail: channelErrors.feishu_mail ? 'error' : 'ok',
-          gmail: channelErrors.gmail ? 'error' : 'ok',
-        },
+        channelStatus: unifiedChannelStatus,
         companyRoutedRawKeys,
         channels: {
-          wechat: channelErrors.wechat ? [] : collectedByChannel.wechat ?? [],
-          gmail: channelErrors.gmail ? [] : collectedByChannel.gmail ?? [],
+          wechat: unifiedChannelStatus.wechat === 'ok' ? collectedByChannel.wechat ?? [] : [],
+          gmail: unifiedChannelStatus.gmail === 'ok' ? collectedByChannel.gmail ?? [] : [],
         },
       });
     } catch (err) {

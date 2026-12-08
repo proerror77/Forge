@@ -315,6 +315,131 @@ function resolveLlmConfig(companyHomeDir) {
   return { model, baseUrl, apiKey };
 }
 
+export function resolvePersonalCalendarId({
+  explicit = undefined,
+  env = process.env,
+  personalHomeDir = null,
+  companyHomeDir = null,
+} = {}) {
+  const clean = raw => {
+    const v = String(raw ?? '').trim();
+    if (!v || v === 'primary') return null;
+    return v;
+  };
+  if (explicit !== undefined) return clean(explicit);
+  const fromEnv = clean(env?.MDN_OWN_FEISHU_CALENDAR_ID);
+  if (fromEnv) return fromEnv;
+  if (personalHomeDir) {
+    const fromPersonalEnv = clean(parseEnvFile(join(personalHomeDir, 'env')).MDN_OWN_FEISHU_CALENDAR_ID);
+    if (fromPersonalEnv) return fromPersonalEnv;
+  }
+  if (companyHomeDir) {
+    const fromCompanyEnv = clean(parseEnvFile(join(companyHomeDir, 'env')).MDN_OWN_FEISHU_CALENDAR_ID);
+    if (fromCompanyEnv) return fromCompanyEnv;
+  }
+  return null;
+}
+
+export function resolveTargetCalendarId(ev, { personalCalendarId = null, feishuEventCalendarMap = null } = {}) {
+  const targetPersonal =
+    personalCalendarId && String(personalCalendarId).trim() && String(personalCalendarId).trim() !== 'primary'
+      ? String(personalCalendarId).trim()
+      : 'primary';
+  const extId = String(ev?.externalCalendarEventId ?? '').trim();
+  if (extId && feishuEventCalendarMap?.has(extId)) {
+    const mapped = String(feishuEventCalendarMap.get(extId) ?? '').trim();
+    if (mapped) return mapped;
+  }
+  const explicitCalId = String(ev?.calendarId ?? '').trim();
+  if (explicitCalId) return explicitCalId;
+  return targetPersonal;
+}
+
+export function buildFeishuCalendarSyncRequest(
+  ev,
+  operation,
+  { personalCalendarId = null, feishuEventCalendarMap = null } = {},
+) {
+  const targetCalendarId = resolveTargetCalendarId(ev, { personalCalendarId, feishuEventCalendarMap });
+  const calLabel = targetCalendarId === 'primary' ? '飞书主日历' : '个人飞书日历';
+
+  if (operation === 'calendar_update') {
+    const syncId = makeSlugKey('calupd', `${ev.id}-${ev.revision}-${ev.window?.startAt}`);
+    return {
+      requestId: `req-${syncId}`,
+      input: {
+        syncRecordId: syncId,
+        title: `同步改期日程至飞书日历：${ev.title}`.slice(0, 200),
+        connector: 'feishu_calendar',
+        operation: 'calendar_update',
+        targetSummary: `更新${calLabel}事件 ${ev.externalCalendarEventId}`.slice(0, 200),
+        payloadJson: JSON.stringify(
+          compact({
+            calendarId: targetCalendarId,
+            eventId: ev.externalCalendarEventId,
+            summary: ev.title,
+            startAt: ev.window?.startAt,
+            endAt: ev.window?.endAt,
+            description: ev.notes,
+          }),
+        ),
+        rationale: `个人本体已确认活动改期，自动回写本人${calLabel}`,
+        accessScope: ev.accessScope ?? 'PRIVATE',
+        event: { type: 'Event', id: ev.id },
+      },
+    };
+  }
+
+  if (operation === 'calendar_create') {
+    const syncId = makeSlugKey('calnew', `${ev.id}-${ev.window?.startAt}`);
+    return {
+      requestId: `req-${syncId}`,
+      input: {
+        syncRecordId: syncId,
+        title: `创建已确认个人日程至飞书日历：${ev.title}`.slice(0, 200),
+        connector: 'feishu_calendar',
+        operation: 'calendar_create',
+        targetSummary: `创建本人${calLabel}事件：${ev.title}`.slice(0, 200),
+        payloadJson: JSON.stringify(
+          compact({
+            calendarId: targetCalendarId,
+            summary: ev.title,
+            startAt: ev.window?.startAt,
+            endAt: ev.window?.endAt,
+            description: ev.notes,
+          }),
+        ),
+        rationale: `个人本体已确认时间窗口，自动投影至本人${calLabel}`,
+        accessScope: ev.accessScope ?? 'PRIVATE',
+        event: { type: 'Event', id: ev.id },
+      },
+    };
+  }
+
+  if (operation === 'calendar_delete') {
+    const syncId = makeSlugKey('caldel', `${ev.id}-${ev.revision}`);
+    return {
+      requestId: `req-${syncId}`,
+      input: {
+        syncRecordId: syncId,
+        title: `删除已取消日程的飞书日历投影：${ev.title}`.slice(0, 200),
+        connector: 'feishu_calendar',
+        operation: 'calendar_delete',
+        targetSummary: `删除本人${calLabel}事件 ${ev.externalCalendarEventId}`.slice(0, 200),
+        payloadJson: JSON.stringify({
+          calendarId: targetCalendarId,
+          eventId: ev.externalCalendarEventId,
+        }),
+        rationale: '个人本体活动已取消，同步清理本人未来日历占用',
+        accessScope: ev.accessScope ?? 'PRIVATE',
+        event: { type: 'Event', id: ev.id },
+      },
+    };
+  }
+
+  throw new Error(`Unsupported Feishu calendar sync operation: ${operation}`);
+}
+
 function resolveToken(homeDir, explicit, envKey) {
   if (explicit?.trim()) return explicit.trim();
   if (process.env[envKey]?.trim()) return process.env[envKey].trim();
@@ -493,10 +618,46 @@ async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
   }
 }
 
-async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
-  const cutoffMs = Date.now() - days * 86_400_000;
+function recordWxMetaStaleness(meta, unknownShardSet, staleChats, chatContext = null) {
+  if (!meta || typeof meta !== 'object') return;
+  if (Array.isArray(meta.unknown_shards)) {
+    for (const shard of meta.unknown_shards) {
+      const clean = String(shard ?? '').trim();
+      if (clean) unknownShardSet.add(clean);
+    }
+  }
+  const metaStatus = String(meta.status ?? '').trim();
+  const sessionLastTs = Number(meta.session_last_timestamp ?? 0);
+  const chatLatestTs = Number(meta.chat_latest_timestamp ?? 0);
+  const sessionNewerThanScanned =
+    Number.isFinite(sessionLastTs) &&
+    Number.isFinite(chatLatestTs) &&
+    sessionLastTs > 0 &&
+    chatLatestTs > 0 &&
+    sessionLastTs > chatLatestTs;
+  const statusIndicatesStale = Boolean(metaStatus && /stale|unknown_shard/i.test(metaStatus));
+  if (chatContext && (sessionNewerThanScanned || statusIndicatesStale) && staleChats.length < 20) {
+    staleChats.push(
+      compact({
+        chat: chatContext.chat,
+        username: chatContext.username,
+        status: metaStatus || 'possibly_stale',
+        chatLatestAt: normalizeIso(chatLatestTs),
+        sessionLastAt: normalizeIso(sessionLastTs),
+      }),
+    );
+  }
+}
+
+export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20, deps = {}) {
+  const readSnapshot = deps.readSnapshot ?? readFreshUnifiedChannelSnapshot;
+  const withLock = deps.withLock ?? withChannelBusLock;
+  const runCommand = deps.runCommand ?? runCmd;
+  const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
+  const cutoffMs = nowMs - days * 86_400_000;
   // 1. Check unified 4-channel bus snapshot first to avoid redundant wx subprocess calls
-  const unified = readFreshUnifiedChannelSnapshot({
+  //    ONLY accept explicit channelStatus.wechat === 'ok' ('skipped' or 'error' MUST fall back to wx).
+  const unified = readSnapshot({
     maxAgeMs: 30 * 60_000,
     minWindowHours: Math.min(days * 24, 72),
   });
@@ -529,11 +690,11 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
       let earliestIso = null;
       let latestIso = null;
       for (const m of conv.messages ?? []) {
-        const tIso = normalizeIso(m.occurredAt);
+        const tIso = normalizeIso(m.occurredAt ?? m.timestamp ?? m.time);
         if (tIso && Date.parse(tIso) < cutoffMs) continue;
         if (tIso && (!earliestIso || tIso < earliestIso)) earliestIso = tIso;
         if (tIso && (!latestIso || tIso > latestIso)) latestIso = tIso;
-        const txt = String(m.text ?? '').replace(/\s+/g, ' ').trim();
+        const txt = String(m.text ?? m.content ?? '').replace(/\s+/g, ' ').trim();
         if (
           !txt ||
           XML_SNIPPET_RE.test(txt) ||
@@ -543,11 +704,11 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
         ) {
           continue;
         }
-        const sender = String(m.sender || (m.direction === 'outbound' ? '我' : chatTitle)).trim();
+        const sender = String(m.sender_name || m.sender || (m.direction === 'outbound' ? '我' : chatTitle)).trim();
         cleanLines.push(`[${tIso || ''}] ${sender}: ${desensitize(txt, 220)}`);
       }
       if (cleanLines.length === 0) continue;
-      const nowFallback = formatBeijingIso(new Date());
+      const nowFallback = formatBeijingIso(nowMs);
       const startAt = earliestIso ?? latestIso ?? nowFallback;
       const endAt =
         latestIso && Date.parse(latestIso) > Date.parse(startAt)
@@ -564,16 +725,37 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
         transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
       });
     }
-    return { status: 'ok', cacheHit: true, cacheAgeMs: unified.ageMs, threads };
+    return {
+      status: 'ok',
+      cacheHit: true,
+      cacheAgeMs: unified.ageMs,
+      stale: false,
+      unknownShards: [],
+      staleChats: [],
+      warnings: [],
+      threads,
+    };
   }
 
   // 2. Fallback: acquire shared bus lock before calling wx directly
-  return withChannelBusLock('personal-life-wechat', async () => {
-  const sessionsRes = await runCmd('wx', ['sessions', '--limit', '120', '--json'], 30_000);
+  return withLock('personal-life-wechat', async () => {
+  const sessionsRes = await runCommand('wx', ['--with-meta', 'sessions', '-n', '120', '--json'], 30_000);
   if (!sessionsRes.ok) {
-    return { status: 'unavailable', error: sessionsRes.stderr.slice(0, 200), threads: [] };
+    return {
+      status: 'unavailable',
+      cacheHit: false,
+      stale: false,
+      unknownShards: [],
+      staleChats: [],
+      warnings: [],
+      error: sessionsRes.stderr.slice(0, 200),
+      threads: [],
+    };
   }
   const parsed = parseJsonBestEffort(sessionsRes.stdout);
+  const unknownShardSet = new Set();
+  const staleChats = [];
+  recordWxMetaStaleness(parsed?.meta, unknownShardSet, staleChats, null);
   const rawSessions = Array.isArray(parsed) ? parsed : parsed?.sessions ?? parsed?.data ?? [];
   const threads = [];
 
@@ -596,20 +778,26 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
     }
     if (chatType === 'official_account' || chatType === 'system') continue;
     if (NOISE_CHAT_RE.test(chatTitle)) continue;
+    if (shouldExcludeFromPersonalLife({ title: chatTitle })) continue;
 
     const tsSec = Number(s?.timestamp ?? 0);
     if (tsSec > 0 && tsSec * 1000 < cutoffMs) continue;
 
-    const histRes = await runCmd('wx', ['history', username, '--limit', String(msgsPerChat), '--json'], 20_000);
+    const histRes = await runCommand(
+      'wx',
+      ['--with-meta', 'history', username, '-n', String(msgsPerChat), '--json'],
+      20_000,
+    );
     if (!histRes.ok) continue;
     const hParsed = parseJsonBestEffort(histRes.stdout);
+    recordWxMetaStaleness(hParsed?.meta, unknownShardSet, staleChats, { chat: chatTitle, username });
     const msgs = Array.isArray(hParsed) ? hParsed : hParsed?.messages ?? hParsed?.data ?? [];
     const cleanLines = [];
     let earliestIso = null;
     let latestIso = null;
     for (const m of msgs) {
-      const tStr = String(m?.time ?? m?.create_time ?? '');
-      const tIso = normalizeIso(tStr);
+      const tIso = normalizeIso(m?.timestamp) ?? normalizeIso(m?.time ?? m?.create_time);
+      const tDisplay = tIso || String(m?.time ?? m?.create_time ?? '').trim();
       if (tIso && Date.parse(tIso) < cutoffMs) continue;
       if (tIso && (!earliestIso || tIso < earliestIso)) earliestIso = tIso;
       if (tIso && (!latestIso || tIso > latestIso)) latestIso = tIso;
@@ -624,11 +812,11 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
         continue;
       }
       const sender = String(m?.sender_name ?? m?.sender ?? (m?.is_self ? '我' : chatTitle)).trim();
-      cleanLines.push(`[${tStr || ''}] ${sender}: ${desensitize(txt, 220)}`);
+      cleanLines.push(`[${tDisplay}] ${sender}: ${desensitize(txt, 220)}`);
     }
     if (cleanLines.length === 0) continue;
 
-    const nowFallback = formatBeijingIso(new Date());
+    const nowFallback = formatBeijingIso(nowMs);
     const startAt = earliestIso ?? latestIso ?? nowFallback;
     const endAt =
       latestIso && Date.parse(latestIso) > Date.parse(startAt)
@@ -646,47 +834,112 @@ async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20) {
       transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
     });
   }
-  return { status: 'ok', threads };
+  const unknownShards = [...unknownShardSet].sort();
+  const warnings = [];
+  if (unknownShards.length > 0) {
+    warnings.push(
+      `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history may be stale until 'wx init --force' is run while WeChat is open`,
+    );
+  }
+  if (staleChats.length > 0) {
+    warnings.push(
+      `wx reported ${staleChats.length} possibly stale chat(s) where session.db is newer than scanned shards`,
+    );
+  }
+  return {
+    status: 'ok',
+    cacheHit: false,
+    stale: unknownShards.length > 0 || staleChats.length > 0,
+    unknownShards,
+    staleChats,
+    warnings,
+    threads,
+  };
   });
 }
 
-async function collectFeishuCalendarAndTasksChannel(nowDate) {
+export async function collectFeishuCalendarAndTasksChannel(nowDate, options = {}) {
+  const runCommand = options.runCommand ?? runCmd;
+  const personalCalendarId =
+    options.personalCalendarId !== undefined
+      ? resolvePersonalCalendarId({ explicit: options.personalCalendarId })
+      : resolvePersonalCalendarId();
+  const calendarIdsToRead =
+    personalCalendarId && personalCalendarId !== 'primary'
+      ? [personalCalendarId, 'primary']
+      : ['primary'];
   const startIso = formatBeijingIso(nowDate.getTime() - 7 * 86_400_000);
   const endIso = formatBeijingIso(nowDate.getTime() + 45 * 86_400_000);
-  const [calRes, taskRes, completedTaskRes] = await Promise.all([
-    runCmd(
-      'lark-cli',
-      ['calendar', '+agenda', '--start', startIso, '--end', endIso, '--as', 'user', '--format', 'json'],
-      45_000,
+  const [calResults, taskRes, completedTaskRes] = await Promise.all([
+    Promise.all(
+      calendarIdsToRead.map(async calendarId => ({
+        calendarId,
+        res: await runCommand(
+          'lark-cli',
+          [
+            'calendar',
+            '+agenda',
+            '--calendar-id',
+            calendarId,
+            '--start',
+            startIso,
+            '--end',
+            endIso,
+            '--as',
+            'user',
+            '--format',
+            'json',
+          ],
+          45_000,
+        ),
+      })),
     ),
-    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
-    runCmd('lark-cli', ['task', '+get-my-tasks', '--complete=true', '--as', 'user', '--format', 'json'], 45_000),
+    runCommand('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
+    runCommand('lark-cli', ['task', '+get-my-tasks', '--complete=true', '--as', 'user', '--format', 'json'], 45_000),
   ]);
-  const calData = calRes.ok ? parseJsonBestEffort(calRes.stdout) : null;
-  const rawCal = Array.isArray(calData?.data) ? calData.data : calData?.data?.items ?? [];
-  const calendarEvents = rawCal
-    .map(e => {
+
+  const calendarStatusById = {};
+  const dedupedEvents = new Map();
+  let anyCalOk = false;
+  for (const { calendarId, res: calRes } of calResults) {
+    calendarStatusById[calendarId] = calRes.ok ? 'ok' : 'unavailable';
+    if (!calRes.ok) continue;
+    anyCalOk = true;
+    const calData = parseJsonBestEffort(calRes.stdout);
+    const rawCal = Array.isArray(calData?.data)
+      ? calData.data
+      : calData?.data?.items ?? calData?.data?.events ?? [];
+    for (const e of rawCal) {
+      const eventId = String(e?.event_id ?? '').trim();
+      const summary = String(e?.summary ?? '').trim();
       const s = normalizeIso(e?.start_time?.datetime ?? e?.start_time?.date ?? e?.start_time?.timestamp);
       const rawEnd = normalizeIso(e?.end_time?.datetime ?? e?.end_time?.date ?? e?.end_time?.timestamp);
       const end = rawEnd && s && Date.parse(rawEnd) > Date.parse(s) ? rawEnd : s ? addMinutesIso(s, 60) : null;
-      return {
-        eventId: String(e?.event_id ?? ''),
-        summary: String(e?.summary ?? '').trim(),
-        startAt: s,
-        endAt: end,
-        location: desensitize(e?.location?.name ?? e?.location ?? '', 180),
-        description: desensitize(e?.description ?? '', 400) ?? '',
-        status: String(e?.status ?? 'confirmed'),
-      };
-    })
-    .filter(
-      e =>
-        e.eventId &&
-        e.summary &&
-        e.startAt &&
-        !/^\[(?:公司|company)\]/i.test(e.summary) &&
-        !shouldExcludeFromPersonalLife({ title: e.summary, description: e.description }),
-    );
+      const description = desensitize(e?.description ?? '', 400) ?? '';
+      if (
+        !eventId ||
+        !summary ||
+        !s ||
+        /^\[(?:公司|company)\]/i.test(summary) ||
+        shouldExcludeFromPersonalLife({ title: summary, description })
+      ) {
+        continue;
+      }
+      if (!dedupedEvents.has(eventId)) {
+        dedupedEvents.set(eventId, {
+          eventId,
+          calendarId,
+          summary,
+          startAt: s,
+          endAt: end,
+          location: desensitize(e?.location?.name ?? e?.location ?? '', 180),
+          description,
+          status: String(e?.status ?? 'confirmed'),
+        });
+      }
+    }
+  }
+  const calendarEvents = [...dedupedEvents.values()];
 
   const taskData = taskRes.ok ? parseJsonBestEffort(taskRes.stdout) : null;
   const rawTasks = taskData?.data?.items ?? [];
@@ -716,7 +969,9 @@ async function collectFeishuCalendarAndTasksChannel(nowDate) {
     .filter(t => t.taskId && t.summary);
 
   return {
-    status: calRes.ok || taskRes.ok ? 'ok' : 'unavailable',
+    status: anyCalOk || taskRes.ok ? 'ok' : 'unavailable',
+    calendarsRead: calendarIdsToRead,
+    calendarStatusById,
     calendarEvents,
     openTasks,
     completedTasks,
@@ -739,16 +994,18 @@ function parseEmailAddressHeader(rawHeader) {
   return { email: null, displayName: raw.slice(0, 80) || '发件人' };
 }
 
-export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
-  if (!existsSync(DEFAULT_GWS_BRIDGE_PATH)) {
-    return { status: 'unavailable', error: 'gws_bridge.py not found', threads: [] };
-  }
-  const unified = readFreshUnifiedChannelSnapshot({
+export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, deps = {}) {
+  const readSnapshot = deps.readSnapshot ?? readFreshUnifiedChannelSnapshot;
+  const withLock = deps.withLock ?? withChannelBusLock;
+  const runCommand = deps.runCommand ?? runCmd;
+  const hasGwsBridge = deps.hasGwsBridge ?? existsSync(DEFAULT_GWS_BRIDGE_PATH);
+  const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
+  const unified = readSnapshot({
     maxAgeMs: 30 * 60_000,
     minWindowHours: Math.min(days * 24, 72),
   });
   if (unified?.channelStatus?.gmail === 'ok' && Array.isArray(unified.channels?.gmail)) {
-    const cutoffMs = Date.now() - days * 86_400_000;
+    const cutoffMs = nowMs - days * 86_400_000;
     const companyOnly = unified.companyRoutedRawKeys ?? {};
     const EXCLUDED_COMPANY_CLASSES = EXCLUDED_COMPANY_UNIFIED_CLASSES;
     const threads = [];
@@ -770,7 +1027,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
       let startAt = null;
       let endAt = null;
       for (const m of conv.messages ?? []) {
-        const ts = normalizeIso(m.occurredAt) ?? formatBeijingIso(new Date());
+        const ts = normalizeIso(m.occurredAt) ?? formatBeijingIso(nowMs);
         if (Date.parse(ts) < cutoffMs) continue;
         if (!startAt || ts < startAt) startAt = ts;
         if (!endAt || ts > endAt) endAt = ts;
@@ -796,12 +1053,16 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
     return { status: 'ok', cacheHit: true, cacheAgeMs: unified.ageMs, totalMatched: unified.channels.gmail.length, threads };
   }
 
-  return withChannelBusLock('personal-life-gmail', async () => {
+  if (!hasGwsBridge) {
+    return { status: 'unavailable', cacheHit: false, error: 'gws_bridge.py not found', threads: [] };
+  }
+
+  return withLock('personal-life-gmail', async () => {
   const primaryQuery = `newer_than:${days}d -category:promotions -category:social -category:forums -category:updates`;
   const bookingQuery = `newer_than:${days}d (reservation OR booking OR itinerary OR flight OR hotel OR ticket OR 机票 OR 酒店 OR 预约 OR 订座)`;
 
   const [primaryRes, bookingRes] = await Promise.all([
-    runCmd(
+    runCommand(
       'python3',
       [
         DEFAULT_GWS_BRIDGE_PATH,
@@ -814,7 +1075,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
       ],
       60_000,
     ),
-    runCmd(
+    runCommand(
       'python3',
       [
         DEFAULT_GWS_BRIDGE_PATH,
@@ -832,6 +1093,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
   if (!primaryRes.ok && !bookingRes.ok) {
     return {
       status: 'error',
+      cacheHit: false,
       error: (primaryRes.stderr || bookingRes.stderr).slice(0, 200),
       threads: [],
     };
@@ -855,7 +1117,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
     const batch = sampleMsgs.slice(i, i + 2);
     const results = await Promise.all(
       batch.map(async m => {
-        const res = await runCmd(
+        const res = await runCommand(
           'python3',
           [
             DEFAULT_GWS_BRIDGE_PATH,
@@ -905,7 +1167,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
     const occurredIso =
       normalizeIso(headers.date) ??
       normalizeIso(detail?.internalDate ? Number(detail.internalDate) : null) ??
-      formatBeijingIso(new Date());
+      formatBeijingIso(nowMs);
     const threadId = String(detail.threadId || detail.id);
     const entry = byThread.get(threadId) ?? {
       sourceSystem: 'gmail',
@@ -941,7 +1203,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15) {
       transcript: t.lines.slice(0, 6).join('\n').slice(0, 2200),
     }));
 
-  return { status: 'ok', totalMatched: orderedMsgs.length, threads };
+  return { status: 'ok', cacheHit: false, totalMatched: orderedMsgs.length, threads };
   });
 }
 
@@ -1483,7 +1745,7 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
       sourceRef: {
         sourceSystem: 'feishu_calendar',
         externalId: cal.eventId.slice(0, 180),
-        locator: `feishu://calendar/primary/${cal.eventId}`,
+        locator: `feishu://calendar/${cal.calendarId || 'primary'}/${cal.eventId}`,
         capturedAt: observedAt,
       },
       excerpt: desensitize(`${cal.summary} (${cal.startAt} ~ ${cal.endAt}) ${cal.description}`, 1200) ?? cal.summary,
@@ -1528,7 +1790,7 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
 // 3. Semantic Extraction (Active Context Recall + Palantir Guardrails)
 // ===========================================================================
 
-const PALANTIR_EXTRACTION_PROMPT = [
+export const PALANTIR_EXTRACTION_PROMPT = [
   '你是 Sonic 的个人本体（PersonalOntology v1.0.0）语义提取引擎，严格遵循 Palantir 官方建模原则：',
   '1. 【People & Relationships】：',
   '   - 只为与 Sonic 有实质互动或明确关系证据的真实自然人提取 Person，关联其 _contactIdentityId 和 _evidenceId；禁止抓取群聊路人，禁止仅凭同名合并不同人物。',
@@ -1539,7 +1801,9 @@ const PALANTIR_EXTRACTION_PROMPT = [
   '   - Decision 仅提取 Sonic 本人已明确拍板采纳的决定（必须附上对应的 _evidenceId）；AI 的单方建议或未定论探讨严禁记为 Decision！',
   '3. 【Commitments & Activities】：',
   '   - Commitment 仅提取成立的明确承诺（区分 direction="by_self" 我答应对方 与 "to_self" 对方答应我），写明 deliverable 与 fulfillmentCriteria；单方期望不算承诺。',
-  '   - Event 是占用具体时间窗口的活动安排；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
+  '   - Event 是占用具体时间窗口的个人活动安排（包括微信或邮件中已约定的私人约饭/聚餐、看病/理发/按摩等预约、泰拳/私教课/训练课程、朋友聚会/喝咖啡、个人出行/航班/酒店、家庭活动）；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
+  '   - Event 时间解析：遇到相对日期（如“今天/明天/后天/大后天/本周X/下周X/明晚7点/周六下午3点”），必须以对应消息行的时间戳（而非仅凭 nowBeijingIso）按 Asia/Shanghai (+08:00) 精确推算 startAt 和 endAt；若只给出开始时间则默认时长 90 分钟。',
+  '   - Event 确认状态：凡对话中双方已明确敲定具体日期与时间（含预订确认单）的个人安排，必须设置 timeStatus="confirmed"；仅日期或时间尚未敲定时才设 timeStatus="tentative"；纯随口寒暄（如“改天约”“有空再聚”）绝不建 Event。',
   '   - Task 仅在存在 Sonic 本人明确需要亲自执行的具体、可落地个人待办义务时才创建；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
   '   - 严禁提取为 Task 的内容：日常闲聊中的随口想法/长期打算（如“完成手上产物后动手写底层引擎”）、每日或周期性生活/照护习惯（如“每天给狗添加护心片/保健品”）、AI 编程/作图/本地清理指令（如生成 hero.png、用 mole 清理磁盘）、被动告警/脚本通知（如【BOSS 投递】验证告警）、或他人未经确认的随口寒暄/婉拒（如微信闲聊中老徐表示不需要某事）。',
   '   - 对照 existingActiveCommitments 与本批提取的 commitments：严禁把已存在的活跃 Commitment 重复创建为一条未关联的重复 Task，除非它是明确的具体子步骤且通过 supportedCommitmentKey 显式关联。',
@@ -1721,15 +1985,24 @@ async function main() {
   }
 
   const client = createPersonalOntologyClient(opts.personalGatewayUrl, personalToken, 'PersonalLife');
+  const personalCalendarId = resolvePersonalCalendarId({
+    personalHomeDir: opts.personalHomeDir,
+    companyHomeDir: opts.companyHomeDir,
+  });
 
   // 1. Collect from all 4 channels (WeChat + Feishu Calendar/Task + Personal Gmail + Local AI Sessions)
   const [companyCtx, wechat, feishu, gmail, aiSessions] = await Promise.all([
     loadCompanyContextSummary(opts.companyGatewayUrl, companyToken),
     collectWeChatChannel(opts.days, opts.wechatLimit, 18),
-    collectFeishuCalendarAndTasksChannel(nowDate),
+    collectFeishuCalendarAndTasksChannel(nowDate, { personalCalendarId }),
     collectPersonalGmailChannel(opts.days, opts.gmailLimit),
     Promise.resolve(collectLocalAiSessionsChannel(opts.days, opts.aiLimit)),
   ]);
+  if (wechat.warnings?.length) {
+    for (const warning of wechat.warnings) {
+      console.warn(`[sync-personal-life] ${warning}`);
+    }
+  }
 
   const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt });
 
@@ -1862,6 +2135,10 @@ async function main() {
           observedAt,
           channels: {
             wechatThreads: wechat.threads.length,
+            wechatCacheHit: Boolean(wechat.cacheHit),
+            ...(wechat.stale ? { wechatStale: true, wechatUnknownShards: wechat.unknownShards, wechatWarnings: wechat.warnings } : {}),
+            feishuCalendarsRead: feishu.calendarsRead ?? ['primary'],
+            feishuPersonalCalendarId: personalCalendarId || 'primary',
             feishuCalendarEvents: feishu.calendarEvents.length,
             feishuOpenTasks: feishu.openTasks.length,
             gmailThreads: gmail.threads.length,
@@ -2694,6 +2971,9 @@ async function main() {
   }
 
   // B5. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
+  const feishuEventCalendarMap = new Map(
+    (feishu.calendarEvents ?? []).map(c => [c.eventId, c.calendarId || 'primary']),
+  );
   for (const ev of allOntEvents.items ?? []) {
     if (ev.calendarSyncState !== 'pending') continue;
     if (shouldExcludeFromPersonalLife({ title: ev.title, notes: ev.notes }, { companyOrgNames: companyCtx.orgNames })) {
@@ -2704,63 +2984,27 @@ async function main() {
 
     if (ev.status === 'confirmed' && ev.timeStatus === 'confirmed') {
       if (ev.externalCalendarEventId) {
-        const syncId = makeSlugKey('calupd', `${ev.id}-${ev.revision}-${ev.window?.startAt}`);
-        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
-          syncRecordId: syncId,
-          title: `同步改期日程至飞书日历：${ev.title}`.slice(0, 200),
-          connector: 'feishu_calendar',
-          operation: 'calendar_update',
-          targetSummary: `更新飞书主日历事件 ${ev.externalCalendarEventId}`,
-          payloadJson: JSON.stringify(
-            compact({
-              eventId: ev.externalCalendarEventId,
-              summary: ev.title,
-              startAt: ev.window?.startAt,
-              endAt: ev.window?.endAt,
-              description: ev.notes,
-            }),
-          ),
-          rationale: '个人本体已确认活动改期，自动回写本人飞书主日历',
-          accessScope: ev.accessScope ?? 'PRIVATE',
-          event: { type: 'Event', id: ev.id },
+        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_update', {
+          personalCalendarId,
+          feishuEventCalendarMap,
         });
+        await client.applyAction('RequestSelfSync', req.requestId, req.input);
         stats.calendarSyncsQueued += 1;
       } else if (isFutureOrCurrent && ev.sourceChannel !== 'feishu_calendar') {
-        const syncId = makeSlugKey('calnew', `${ev.id}-${ev.window?.startAt}`);
-        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
-          syncRecordId: syncId,
-          title: `创建已确认个人日程至飞书日历：${ev.title}`.slice(0, 200),
-          connector: 'feishu_calendar',
-          operation: 'calendar_create',
-          targetSummary: `创建本人飞书主日历事件：${ev.title}`.slice(0, 200),
-          payloadJson: JSON.stringify(
-            compact({
-              summary: ev.title,
-              startAt: ev.window?.startAt,
-              endAt: ev.window?.endAt,
-              description: ev.notes,
-            }),
-          ),
-          rationale: '个人本体已确认时间窗口，自动投影至本人飞书主日历',
-          accessScope: ev.accessScope ?? 'PRIVATE',
-          event: { type: 'Event', id: ev.id },
+        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_create', {
+          personalCalendarId,
+          feishuEventCalendarMap,
         });
+        await client.applyAction('RequestSelfSync', req.requestId, req.input);
         stats.calendarSyncsQueued += 1;
       }
     } else if (ev.status === 'cancelled' && ev.externalCalendarEventId) {
       if (isFutureOrCurrent) {
-        const syncId = makeSlugKey('caldel', `${ev.id}-${ev.revision}`);
-        await client.applyAction('RequestSelfSync', `req-${syncId}`, {
-          syncRecordId: syncId,
-          title: `删除已取消日程的飞书日历投影：${ev.title}`.slice(0, 200),
-          connector: 'feishu_calendar',
-          operation: 'calendar_delete',
-          targetSummary: `删除本人飞书主日历事件 ${ev.externalCalendarEventId}`,
-          payloadJson: JSON.stringify({ eventId: ev.externalCalendarEventId }),
-          rationale: '个人本体活动已取消，同步清理本人未来日历占用',
-          accessScope: ev.accessScope ?? 'PRIVATE',
-          event: { type: 'Event', id: ev.id },
+        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_delete', {
+          personalCalendarId,
+          feishuEventCalendarMap,
         });
+        await client.applyAction('RequestSelfSync', req.requestId, req.input);
         stats.calendarSyncsQueued += 1;
       } else {
         // Past cancelled event: mark calendarSyncState='cancelled' locally without touching historical calendar
@@ -2779,14 +3023,24 @@ async function main() {
     status: 'ok',
     syncedAt: observedAt,
     channels: {
-      wechat: { status: wechat.status, threads: wechat.threads.length },
+      wechat: {
+        status: wechat.status,
+        cacheHit: Boolean(wechat.cacheHit),
+        threads: wechat.threads.length,
+        ...(wechat.stale ? { stale: true } : {}),
+        ...(wechat.unknownShards?.length ? { unknownShards: wechat.unknownShards } : {}),
+        ...(wechat.staleChats?.length ? { staleChats: wechat.staleChats } : {}),
+        ...(wechat.warnings?.length ? { warnings: wechat.warnings } : {}),
+      },
       feishu: {
         status: feishu.status,
+        calendarsRead: feishu.calendarsRead ?? ['primary'],
+        personalCalendarId: personalCalendarId || 'primary',
         calendarEvents: feishu.calendarEvents.length,
         openTasks: feishu.openTasks.length,
         completedTasks: (feishu.completedTasks ?? []).length,
       },
-      gmail: { status: gmail.status, threads: gmail.threads.length },
+      gmail: { status: gmail.status, cacheHit: Boolean(gmail.cacheHit), threads: gmail.threads.length },
       aiSessions: { status: aiSessions.status, sessions: aiSessions.sessions.length },
     },
     pipelineIngestion: {

@@ -9,21 +9,81 @@
  *      with launchd jobs.
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const ingestModulePath = existsSync(new URL('./sync/personal-pipeline-ingest.mjs', import.meta.url))
+  ? './sync/personal-pipeline-ingest.mjs'
+  : '../sync/personal-pipeline-ingest.mjs';
+const { selectLatestAndSupersededPipelines } = await import(ingestModulePath);
+
+const SUITE_NAME = 'PersonalLife_Archiving_And_Boundary_Suite';
+const SUITE_REQUEST_ID = 'personal-v140-eval-suite-archiving-boundary-v1';
+const EVAL_REFERENCE_TIME = '2026-12-07T12:00:00+08:00';
+const EVALUATED_AT = '2026-12-07T04:00:00Z';
+
+export const PIPELINE_INTERVALS = Object.freeze({
+  'personal-contact-identities-pipeline': 21_600,
+  'personal-interactions-pipeline': 21_600,
+  'personal-evidence-pipeline': 21_600,
+  'personal-subs-billing-evidence-pipeline': 43_200,
+});
+
+export async function syncPersonalPipelineSchedules(
+  svc,
+  { allPipelines, existingSchedules = [], intervals = PIPELINE_INTERVALS },
+) {
+  const { latest, superseded } = selectLatestAndSupersededPipelines(allPipelines);
+  const existingByPipelineId = new Map((existingSchedules ?? []).map(s => [s.pipelineId, s]));
+  const configuredSchedules = [];
+  for (const p of latest) {
+    const intervalSeconds = intervals[p.name] ?? 21_600;
+    const sched = await svc('configure_pipeline_sync_schedule', {
+      pipelineId: p.id,
+      intervalSeconds,
+      mode: 'full',
+      enabled: true,
+      startImmediately: false,
+      skipUnchanged: true,
+    });
+    configuredSchedules.push({
+      pipelineName: p.name,
+      pipelineVersion: p.version,
+      pipelineId: p.id,
+      scheduleId: sched.id,
+      intervalSeconds: sched.intervalSeconds,
+      mode: sched.mode,
+      enabled: sched.enabled,
+      skipUnchanged: sched.skipUnchanged,
+    });
+  }
+  const disabledSupersededSchedules = [];
+  for (const oldPipe of superseded) {
+    const oldSched = existingByPipelineId.get(oldPipe.id);
+    if (!oldSched || !oldSched.enabled) continue;
+    await svc('set_pipeline_sync_schedule_enabled', {
+      pipelineId: oldPipe.id,
+      enabled: false,
+    });
+    disabledSupersededSchedules.push({
+      pipelineName: oldPipe.name,
+      pipelineVersion: oldPipe.version,
+      pipelineId: oldPipe.id,
+      enabled: false,
+    });
+  }
+  return { latest, superseded, configuredSchedules, disabledSupersededSchedules };
+}
+
+async function main() {
 const HOME = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
 const GATEWAY_URL = (process.env.PERSONAL_GATEWAY_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
 const TOKEN = JSON.parse(readFileSync(join(HOME, 'tokens.json'), 'utf8')).tokens?.operator?.token;
 if (typeof TOKEN !== 'string' || TOKEN.length < 16) {
   throw new Error('PersonalLife operator token is missing');
 }
-
-const SUITE_NAME = 'PersonalLife_Archiving_And_Boundary_Suite';
-const SUITE_REQUEST_ID = 'personal-v140-eval-suite-archiving-boundary-v1';
-const EVAL_REFERENCE_TIME = '2026-12-07T12:00:00+08:00';
-const EVALUATED_AT = '2026-12-07T04:00:00Z';
 
 async function post(path, body = {}) {
   const res = await fetch(`${GATEWAY_URL}${path}`, {
@@ -60,42 +120,25 @@ async function queryAll(query) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Configure Native Pipeline Sync Schedules (4 pipelines, skipUnchanged: true)
+// 1. Configure Native Pipeline Sync Schedules (latest version per pipeline, skipUnchanged: true; disable superseded)
 // ---------------------------------------------------------------------------
-const PIPELINE_INTERVALS = {
-  'personal-contact-identities-pipeline': 21_600,
-  'personal-interactions-pipeline': 21_600,
-  'personal-evidence-pipeline': 21_600,
-  'personal-subs-billing-evidence-pipeline': 43_200,
-};
-
-const pipelines = (await svc('list_pipelines')).items ?? [];
-assert(pipelines.length >= 4, `Expected >=4 PersonalLife pipelines, found ${pipelines.length}`);
-
-const configuredSchedules = [];
-for (const p of pipelines) {
-  const intervalSeconds = PIPELINE_INTERVALS[p.name] ?? 21_600;
-  const sched = await svc('configure_pipeline_sync_schedule', {
-    pipelineId: p.id,
-    intervalSeconds,
-    mode: 'full',
-    enabled: true,
-    startImmediately: false,
-    skipUnchanged: true,
-  });
-  configuredSchedules.push({
-    pipelineName: p.name,
-    pipelineId: p.id,
-    scheduleId: sched.id,
-    intervalSeconds: sched.intervalSeconds,
-    mode: sched.mode,
-    enabled: sched.enabled,
-    skipUnchanged: sched.skipUnchanged,
-  });
-}
+const allPipelines = (await svc('list_pipelines')).items ?? [];
+const existingSchedules = (await svc('list_pipeline_sync_schedules')).items ?? [];
+const {
+  latest: pipelines,
+  superseded: supersededPipelines,
+  configuredSchedules,
+  disabledSupersededSchedules,
+} = await syncPersonalPipelineSchedules(svc, { allPipelines, existingSchedules });
+assert(pipelines.length >= 4, `Expected >=4 PersonalLife latest pipelines, found ${pipelines.length}`);
 
 const listedSchedules = (await svc('list_pipeline_sync_schedules')).items ?? [];
-assert.equal(listedSchedules.length, pipelines.length, 'All PersonalLife pipelines should have sync schedules');
+const latestIds = new Set(pipelines.map(p => p.id));
+const supersededIds = new Set(supersededPipelines.map(p => p.id));
+const activeSchedules = listedSchedules.filter(s => latestIds.has(s.pipelineId) && s.enabled === true);
+const supersededEnabledSchedules = listedSchedules.filter(s => supersededIds.has(s.pipelineId) && s.enabled === true);
+assert.equal(activeSchedules.length, pipelines.length, 'All latest PersonalLife pipelines should have enabled sync schedules');
+assert.equal(supersededEnabledSchedules.length, 0, 'Superseded pipeline versions must have sync schedules disabled');
 
 // ---------------------------------------------------------------------------
 // 2. Save & Run PersonalLife Evaluation Suite
@@ -435,17 +478,20 @@ const staticAttestation = await svc('record_bundle_evaluation', {
   bundleDigest,
   policy: PERSONAL_STATIC_POLICY,
   evaluatorKind: 'static_check',
-  passed: listedSchedules.length === pipelines.length && listedSchedules.every(s => s.skipUnchanged === true),
+  passed:
+    activeSchedules.length === pipelines.length &&
+    supersededEnabledSchedules.length === 0 &&
+    activeSchedules.every(s => s.skipUnchanged === true),
   checks: [
     {
       name: 'personal_pipeline_schedules_configured',
-      passed: listedSchedules.length === pipelines.length,
-      detail: `${listedSchedules.length}/${pipelines.length} pipeline sync schedules active`,
+      passed: activeSchedules.length === pipelines.length && supersededEnabledSchedules.length === 0,
+      detail: `${activeSchedules.length}/${pipelines.length} latest pipeline sync schedules active (${supersededEnabledSchedules.length} superseded enabled)`,
     },
     {
       name: 'personal_pipeline_skip_unchanged_enabled',
-      passed: listedSchedules.every(s => s.skipUnchanged === true),
-      detail: 'All PersonalLife pipeline sync schedules enable skipUnchanged: true',
+      passed: activeSchedules.every(s => s.skipUnchanged === true),
+      detail: 'All active PersonalLife pipeline sync schedules enable skipUnchanged: true',
     },
   ],
   summary: {
@@ -483,8 +529,9 @@ console.log(
     {
       status: 'ok',
       pipelineSchedules: {
-        count: listedSchedules.length,
+        count: activeSchedules.length,
         schedules: configuredSchedules,
+        disabledSupersededSchedules,
       },
       evaluationSuite: {
         id: savedSuite.id,
@@ -505,3 +552,11 @@ console.log(
     2,
   ),
 );
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}
