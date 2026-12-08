@@ -32,16 +32,43 @@ export class OntologyHttpError extends Error {
   }
 }
 
+function parseSemverTuple(raw) {
+  const m = /^v?(\d+)[._](\d+)(?:[._](\d+))?/.exec(String(raw ?? '').trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+}
+
+function compareSemverTuple(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
 function resolveVersionedList(value, ontologyVersion) {
   if (Array.isArray(value)) return [...value];
   if (!value || typeof value !== 'object') return [];
-  const versionKey = ontologyVersion.startsWith('0.1.')
-    ? 'v0_1_0'
-    : ontologyVersion.startsWith('0.2.')
-      ? 'v0_2_0'
-      : 'v0_3_0';
-  const exact = value[versionKey];
-  if (Array.isArray(exact)) return [...exact];
+  const target = parseSemverTuple(ontologyVersion);
+  if (target) {
+    const exactKey = `v${target[0]}_${target[1]}_${target[2]}`;
+    if (Array.isArray(value[exactKey])) return [...value[exactKey]];
+    const minorBaseKey = `v${target[0]}_${target[1]}_0`;
+    if (Array.isArray(value[minorBaseKey])) return [...value[minorBaseKey]];
+
+    const candidates = [];
+    for (const [k, list] of Object.entries(value)) {
+      if (!Array.isArray(list)) continue;
+      const parsed = parseSemverTuple(k);
+      if (parsed && compareSemverTuple(parsed, target) <= 0) {
+        candidates.push({ parsed, list });
+      }
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => compareSemverTuple(b.parsed, a.parsed));
+      return [...candidates[0].list];
+    }
+    return [];
+  }
   return [...(value.v0_3_0 ?? value.v0_2_0 ?? value.v0_1_0 ?? [])];
 }
 

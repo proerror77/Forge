@@ -2217,6 +2217,13 @@
         "SubmitScenarioReview",
         "SubmitScenarioReviewForMerge"
       ],
+      "allowedScenarioReviewers": [
+        "sonic-reviewer"
+      ],
+      "allowedAuthorizedMergeActions": [
+        "MergeScenarioProposal",
+        "MergeExternalDistributionProposal"
+      ],
       "deniedActions": [
         "ApproveExternalDispatch",
         "RejectExternalDispatch",

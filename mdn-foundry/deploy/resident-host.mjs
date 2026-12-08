@@ -317,15 +317,44 @@ export function resolveRoleForPrincipal(matrix, principal) {
   return null;
 }
 
-function resolveVersionedList(value, ontologyVersion) {
+function parseSemverTuple(raw) {
+  const m = /^v?(\d+)[._](\d+)(?:[._](\d+))?/.exec(String(raw ?? '').trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)];
+}
+
+function compareSemverTuple(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+export function resolveVersionedList(value, ontologyVersion) {
   if (Array.isArray(value)) return [...value];
   if (!value || typeof value !== 'object') return [];
-  const versionKey = ontologyVersion.startsWith('0.1.')
-    ? 'v0_1_0'
-    : ontologyVersion.startsWith('0.2.')
-      ? 'v0_2_0'
-      : 'v0_3_0';
-  if (Array.isArray(value[versionKey])) return [...value[versionKey]];
+  const target = parseSemverTuple(ontologyVersion);
+  if (target) {
+    const exactKey = `v${target[0]}_${target[1]}_${target[2]}`;
+    if (Array.isArray(value[exactKey])) return [...value[exactKey]];
+    const minorBaseKey = `v${target[0]}_${target[1]}_0`;
+    if (Array.isArray(value[minorBaseKey])) return [...value[minorBaseKey]];
+
+    // Fail-closed descending semver fallback: only activate keys <= ontologyVersion
+    const candidates = [];
+    for (const [k, list] of Object.entries(value)) {
+      if (!Array.isArray(list)) continue;
+      const parsed = parseSemverTuple(k);
+      if (parsed && compareSemverTuple(parsed, target) <= 0) {
+        candidates.push({ parsed, list });
+      }
+    }
+    if (candidates.length > 0) {
+      candidates.sort((a, b) => compareSemverTuple(b.parsed, a.parsed));
+      return [...candidates[0].list];
+    }
+    return [];
+  }
   return [...(value.v0_3_0 ?? value.v0_2_0 ?? value.v0_1_0 ?? [])];
 }
 
@@ -429,23 +458,38 @@ function collectPredicateFields(predicate, out = new Set()) {
   return out;
 }
 
+function getRowPolicyForType(profile, objectType) {
+  const policy = profile?.rowPolicies?.[objectType];
+  return policy && typeof policy === 'object' ? policy : null;
+}
+
+function hasEffectiveRowPolicy(policy) {
+  return Boolean(
+    policy &&
+      (Array.isArray(policy.allowedDisclosureLevels) || Array.isArray(policy.allowedDataScopes)),
+  );
+}
+
 function buildRowPolicyPredicate(profile, objectType) {
-  const rowPolicies = profile.rowPolicies ?? {};
-  if (objectType === 'ProjectSummary' && Array.isArray(rowPolicies.ProjectSummary?.allowedDisclosureLevels)) {
-    return {
+  const policy = getRowPolicyForType(profile, objectType);
+  if (!hasEffectiveRowPolicy(policy)) return null;
+  const predicates = [];
+  if (Array.isArray(policy.allowedDisclosureLevels)) {
+    predicates.push({
       op: 'in',
       property: 'disclosureLevel',
-      values: [...rowPolicies.ProjectSummary.allowedDisclosureLevels],
-    };
+      values: [...policy.allowedDisclosureLevels],
+    });
   }
-  if (objectType === 'Project' && Array.isArray(rowPolicies.Project?.allowedDataScopes)) {
-    return {
+  if (Array.isArray(policy.allowedDataScopes)) {
+    predicates.push({
       op: 'in',
       property: 'dataScope',
-      values: [null, ...rowPolicies.Project.allowedDataScopes],
-    };
+      values: [null, ...policy.allowedDataScopes],
+    });
   }
-  return null;
+  if (predicates.length === 0) return null;
+  return predicates.length === 1 ? predicates[0] : { op: 'all', predicates };
 }
 
 function injectRowPolicyIntoQuery(query, profile) {
@@ -460,15 +504,16 @@ function injectRowPolicyIntoQuery(query, profile) {
 }
 
 export function rowAllowedForProfile(profile, type, properties) {
-  const rowPolicies = profile.rowPolicies ?? {};
-  if (type === 'ProjectSummary' && Array.isArray(rowPolicies.ProjectSummary?.allowedDisclosureLevels)) {
-    const allowed = new Set(rowPolicies.ProjectSummary.allowedDisclosureLevels);
+  const policy = getRowPolicyForType(profile, type);
+  if (!hasEffectiveRowPolicy(policy)) return true;
+  if (Array.isArray(policy.allowedDisclosureLevels)) {
+    const allowed = new Set(policy.allowedDisclosureLevels);
     const level = properties?.disclosureLevel;
     // Fail-closed: if disclosureLevel is missing or not in the allowlist, hide the row
     if (typeof level !== 'string' || !allowed.has(level)) return false;
   }
-  if (type === 'Project' && Array.isArray(rowPolicies.Project?.allowedDataScopes)) {
-    const allowed = new Set(rowPolicies.Project.allowedDataScopes);
+  if (Array.isArray(policy.allowedDataScopes)) {
+    const allowed = new Set(policy.allowedDataScopes);
     const scope = properties?.dataScope;
     // Null/omitted dataScope defaults to allowed unless explicitly restricted; any string scope must be in allowlist
     if (scope !== undefined && scope !== null && (typeof scope !== 'string' || !allowed.has(scope))) {
@@ -1194,9 +1239,7 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     const hasPropertyRedactions = Object.values(propertyRedactions).some(
       fields => Array.isArray(fields) && fields.length > 0,
     );
-    const hasRowPolicies =
-      Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
-      Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes);
+    const hasRowPolicies = Object.values(profile.rowPolicies ?? {}).some(hasEffectiveRowPolicy);
     const hasDataRestrictions = hasPropertyRedactions || hasRowPolicies;
     const allowsExecutiveOnly =
       !Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels) ||
@@ -1327,9 +1370,7 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       if (!isObjectAllowed(refObj.type)) {
         return `Policy role '${roleName}' is denied object type '${refObj.type}'`;
       }
-      const hasRowPolicy =
-        (refObj.type === 'ProjectSummary' && profile.rowPolicies?.ProjectSummary) ||
-        (refObj.type === 'Project' && profile.rowPolicies?.Project);
+      const hasRowPolicy = hasEffectiveRowPolicy(getRowPolicyForType(profile, refObj.type));
       if (!hasRowPolicy || !dbReader) return null;
       const rawProps = await dbReader.readRawObject(principal.owner, refObj);
       if (rawProps && !rowAllowedForProfile(profile, refObj.type, rawProps)) {
@@ -1393,11 +1434,10 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     };
 
     const rowProtectedTypes = new Set();
-    if (Array.isArray(profile.rowPolicies?.ProjectSummary?.allowedDisclosureLevels)) {
-      rowProtectedTypes.add('ProjectSummary');
-    }
-    if (Array.isArray(profile.rowPolicies?.Project?.allowedDataScopes)) {
-      rowProtectedTypes.add('Project');
+    for (const [typeName, policy] of Object.entries(profile.rowPolicies ?? {})) {
+      if (hasEffectiveRowPolicy(policy)) {
+        rowProtectedTypes.add(typeName);
+      }
     }
 
     const createSetStats = () => ({
@@ -1588,25 +1628,20 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     const ensurePolicyPropsForItem = async item => {
       if (!item?.ref?.type || !item?.ref?.id) return item?.properties ?? null;
       const props = item.properties ?? {};
-      if (
-        item.ref.type === 'ProjectSummary' &&
-        profile.rowPolicies?.ProjectSummary &&
-        typeof props.disclosureLevel !== 'string' &&
-        dbReader
-      ) {
-        const raw = await dbReader.readRawObject(principal.owner, item.ref);
-        return raw ? { ...props, disclosureLevel: raw.disclosureLevel } : props;
-      }
-      if (
-        item.ref.type === 'Project' &&
-        profile.rowPolicies?.Project &&
-        !Object.hasOwn(props, 'dataScope') &&
-        dbReader
-      ) {
-        const raw = await dbReader.readRawObject(principal.owner, item.ref);
-        return raw ? { ...props, dataScope: raw.dataScope } : props;
-      }
-      return props;
+      const policy = getRowPolicyForType(profile, item.ref.type);
+      if (!hasEffectiveRowPolicy(policy) || !dbReader) return props;
+      const needDisclosure =
+        Array.isArray(policy.allowedDisclosureLevels) && typeof props.disclosureLevel !== 'string';
+      const needDataScope =
+        Array.isArray(policy.allowedDataScopes) && !Object.hasOwn(props, 'dataScope');
+      if (!needDisclosure && !needDataScope) return props;
+      const raw = await dbReader.readRawObject(principal.owner, item.ref);
+      if (!raw) return props;
+      return {
+        ...props,
+        ...(needDisclosure ? { disclosureLevel: raw.disclosureLevel } : {}),
+        ...(needDataScope ? { dataScope: raw.dataScope } : {}),
+      };
     };
 
     const redactPropertiesMap = (typeName, props) => {
@@ -1729,8 +1764,7 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
           typeof node.ref.id === 'string'
         ) {
           if (
-            (node.ref.type === 'ProjectSummary' && profile.rowPolicies?.ProjectSummary) ||
-            (node.ref.type === 'Project' && profile.rowPolicies?.Project) ||
+            hasEffectiveRowPolicy(getRowPolicyForType(profile, node.ref.type)) ||
             !isObjectAllowed(node.ref.type)
           ) {
             const visible = await isRefVisibleByRowPolicy(node.ref, node);

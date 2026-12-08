@@ -26,6 +26,38 @@ const NODE_BIN = existsSync(join(homedir(), '.hermes/node/bin/node'))
   ? join(homedir(), '.hermes/node/bin/node')
   : process.execPath;
 
+export const GEO_BOT_ALLOWED_TOOLS = Object.freeze([
+  'mdn_whoami',
+  'mdn_ontology_overview',
+  'mdn_handoff_to_hermes_pa',
+  'company_query_objects',
+  'company_get_object',
+  'company_GetSeoGeoOpsOverview',
+  'company_ListWebPages',
+  'company_ListBuyerIntentClusters',
+  'company_ListGeoCitationRuns',
+  'company_ListDistributionAssets',
+  'company_ListGrowthHypotheses',
+  'company_CheckGrowthMachineryCompliance',
+  'company_RegisterWebPage',
+  'company_RegisterBuyerIntentCluster',
+  'company_ProposeGrowthHypothesis',
+  'company_AdvanceGrowthHypothesisStage',
+  'company_RecordGrowthPrMerged',
+  'company_ConfirmWebPageDeployment',
+  'company_VerifySearchRecrawl',
+  'company_RecordGeoCitationRun',
+  'company_ProposeExternalDistribution',
+  'company_VerifyExternalDistribution',
+  'company_RecordDependency',
+  'company_ResolveDependency',
+  'company_SubmitScenarioReview',
+  'company_SubmitScenarioReviewForMerge',
+  'company_create_scenario',
+  'company_list_scenarios',
+  'company_inspect_scenario',
+]);
+
 export const DEFAULT_TOKEN_SPECS = Object.freeze({
   operator: {
     clientId: 'mdn-operator',
@@ -59,6 +91,14 @@ export const DEFAULT_TOKEN_SPECS = Object.freeze({
     role: 'reviewer',
     ontologies: ['company'],
     upstreamAliases: { company: 'pa-curator' },
+  },
+  'geo-bot': {
+    clientId: 'geo-bot',
+    role: 'reviewer',
+    ontologies: ['company'],
+    upstreamAliases: { company: 'geo-bot' },
+    allowLiveActions: true,
+    allowedTools: [...GEO_BOT_ALLOWED_TOOLS],
   },
 });
 
@@ -126,11 +166,25 @@ export function buildProvisionedTokensDoc(existingDoc = {}, port = PORT) {
       entry.upstreamAliases = { ...spec.upstreamAliases };
     }
 
+    if (isPrevObj && Object.hasOwn(prevRec, 'allowLiveActions')) {
+      if (typeof prevRec.allowLiveActions === 'boolean') {
+        entry.allowLiveActions = prevRec.allowLiveActions;
+      } else {
+        delete entry.allowLiveActions;
+      }
+    } else if (typeof spec.allowLiveActions === 'boolean') {
+      entry.allowLiveActions = spec.allowLiveActions;
+    }
+
     if (isPrevObj && Array.isArray(prevRec.allowedTools)) {
       entry.allowedTools = [...prevRec.allowedTools];
+    } else if (Array.isArray(spec.allowedTools)) {
+      entry.allowedTools = [...spec.allowedTools];
     }
     if (isPrevObj && Array.isArray(prevRec.deniedTools)) {
       entry.deniedTools = [...prevRec.deniedTools];
+    } else if (Array.isArray(spec.deniedTools)) {
+      entry.deniedTools = [...spec.deniedTools];
     }
     if (isPrevObj && prevRec.upstreamTokens && typeof prevRec.upstreamTokens === 'object' && !Array.isArray(prevRec.upstreamTokens)) {
       entry.upstreamTokens = { ...prevRec.upstreamTokens };
