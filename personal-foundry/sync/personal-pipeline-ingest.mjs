@@ -17,6 +17,8 @@ export const PERSONAL_STREAM_PIPELINES = Object.freeze({
     datasource: 'ContactIdentityStreamSource',
     connectionName: 'personal-contact-identities-csv',
     pipelineName: 'personal-contact-identities-pipeline',
+    version: '1.0.0',
+    minRows: 1,
     file: 'contact_identities.csv',
     alias: 'identities',
     prefix: 'contact_identity',
@@ -27,6 +29,8 @@ export const PERSONAL_STREAM_PIPELINES = Object.freeze({
     datasource: 'InteractionStreamSource',
     connectionName: 'personal-interactions-csv',
     pipelineName: 'personal-interactions-pipeline',
+    version: '1.0.0',
+    minRows: 1,
     file: 'interactions.csv',
     alias: 'interactions',
     prefix: 'interaction',
@@ -37,6 +41,8 @@ export const PERSONAL_STREAM_PIPELINES = Object.freeze({
     datasource: 'EvidenceStreamSource',
     connectionName: 'personal-evidence-csv',
     pipelineName: 'personal-evidence-pipeline',
+    version: '1.0.0',
+    minRows: 1,
     file: 'evidence.csv',
     alias: 'evidence',
     prefix: 'evidence',
@@ -47,6 +53,8 @@ export const PERSONAL_STREAM_PIPELINES = Object.freeze({
     datasource: 'EvidenceStreamSource',
     connectionName: 'personal-subs-billing-evidence-csv',
     pipelineName: 'personal-subs-billing-evidence-pipeline',
+    version: '1.1.0',
+    minRows: 0,
     file: 'subs_billing_evidence.csv',
     alias: 'billing',
     prefix: 'billing_evidence',
@@ -54,6 +62,40 @@ export const PERSONAL_STREAM_PIPELINES = Object.freeze({
     enums: ['status'],
   },
 });
+
+export function comparePipelineVersions(a, b) {
+  const pa = String(a ?? '').split('.').map(n => Number.parseInt(n, 10));
+  const pb = String(b ?? '').split('.').map(n => Number.parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const vb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (va !== vb) return va - vb;
+  }
+  return String(a ?? '').localeCompare(String(b ?? ''), 'en', { numeric: true });
+}
+
+export function selectLatestAndSupersededPipelines(items = []) {
+  const groups = new Map();
+  for (const item of items ?? []) {
+    if (!item?.name) continue;
+    const list = groups.get(item.name) ?? [];
+    list.push(item);
+    groups.set(item.name, list);
+  }
+  const latest = [];
+  const superseded = [];
+  const byName = new Map();
+  for (const [name, list] of groups.entries()) {
+    const sorted = [...list].sort((a, b) => comparePipelineVersions(b.version, a.version));
+    latest.push(sorted[0]);
+    byName.set(name, sorted[0]);
+    for (let i = 1; i < sorted.length; i += 1) {
+      superseded.push(sorted[i]);
+    }
+  }
+  return { latest, superseded, byName };
+}
 
 const csvCell = value => {
   const text = value === undefined || value === null ? '' : String(value);
@@ -68,13 +110,15 @@ export function personalRowsCsv(rows) {
 }
 
 const pipelineCache = new Map();
+export function clearPipelineCache() {
+  pipelineCache.clear();
+}
 async function findPipeline(service, name) {
   if (pipelineCache.has(name)) return pipelineCache.get(name);
   const items = (await service('list_pipelines', {})).items ?? [];
   const versions = items.filter(p => p.name === name);
   if (!versions.length) throw new Error(`Pipeline ${name} is not registered; run runtime/activate-personal-pipelines.mjs`);
-  const byVersion = (a, b) => b.version.localeCompare(a.version, undefined, { numeric: true });
-  const pipeline = versions.sort(byVersion)[0];
+  const pipeline = [...versions].sort((a, b) => comparePipelineVersions(b.version, a.version))[0];
   pipelineCache.set(name, pipeline);
   return pipeline;
 }
