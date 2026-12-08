@@ -178,6 +178,35 @@ function parseEnvFile(content) {
   return parsed;
 }
 
+export const PRESERVED_MULTI_SOLUTION_ENV_KEYS = Object.freeze([
+  'MDN_EXTRA_SOLUTION_IMPLEMENTATIONS',
+  'FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
+  'FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+  'MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
+  'MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+  'EIGOS_COMPONENT_SOURCE_SECRETS_FILE',
+  'EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE',
+  'FOUNDRY_PIPELINE_SNAPSHOT_DIR',
+  'FOUNDRY_PIPELINE_INPUT_ROOTS',
+  'EIGOS_PIPELINE_SNAPSHOT_DIR',
+  'EIGOS_PIPELINE_INPUT_ROOTS',
+]);
+
+export function preserveMultiSolutionEnvLines(existingEnv = {}, fallbackEnv = {}) {
+  const lines = [];
+  for (const key of PRESERVED_MULTI_SOLUTION_ENV_KEYS) {
+    const raw = existingEnv[key] !== undefined ? existingEnv[key] : fallbackEnv[key];
+    if (typeof raw !== 'string') continue;
+    const value = raw.trim();
+    if (!value) continue;
+    if (/[\r\n]/.test(value)) {
+      throw new Error(`Refusing to persist multiline value for environment key '${key}'`);
+    }
+    lines.push(`${key}=${value}`);
+  }
+  return lines;
+}
+
 // The resident launcher is also used with committed engine builds that
 // predate the FOUNDRY_* compatibility shim. Never accept the engine's
 // generic database schema default for this installation.
@@ -191,9 +220,21 @@ export function configureResidentEngineEnv(env, defaultManifest) {
     throw new Error('Conflicting MDN Company PostgreSQL schema aliases');
   }
   const manifest = choose('SOLUTION_MANIFEST') || defaultManifest;
-  for (const suffix of ['PG_SCHEMA', 'AUTH_MODE', 'DEV_TOKEN', 'PIPELINE_SNAPSHOT_DIR', 'PIPELINE_INPUT_ROOTS']) {
+  for (const suffix of [
+    'PG_SCHEMA',
+    'AUTH_MODE',
+    'DEV_TOKEN',
+    'PIPELINE_SNAPSHOT_DIR',
+    'PIPELINE_INPUT_ROOTS',
+    'COMPONENT_SOURCE_SECRETS_FILE',
+    'COMPONENT_SOURCE_SECRETS_KEY_FILE',
+  ]) {
     const value = choose(suffix);
     if (value !== undefined) env[`EIGOS_${suffix}`] = value;
+  }
+  for (const suffix of ['COMPONENT_SOURCE_SECRETS_FILE', 'COMPONENT_SOURCE_SECRETS_KEY_FILE']) {
+    const value = choose(suffix);
+    if (value !== undefined) env[`FOUNDRY_${suffix}`] = value;
   }
   env.FOUNDRY_PG_SCHEMA = schema;
   env.FOUNDRY_SOLUTION_MANIFEST = manifest;
@@ -882,6 +923,257 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         },
       },
     });
+
+    // Scoped native-RBAC ontology profiles (e.g. MondayV2 / org:monday):
+    // Strictly deny the primary ontology and any unscoped/cross-org access across all HTTP vectors,
+    // while passing valid scoped ontology requests through to native Foundry RBAC
+    // (resource_grants + object_policies + security_memberships).
+    if (profile.nativeRbacScope !== undefined) {
+      if (!profile.nativeRbacScope || typeof profile.nativeRbacScope !== 'object') {
+        return denyHttp(`Policy role '${roleName}' has invalid nativeRbacScope configuration`);
+      }
+      const scopedOnt = profile.nativeRbacScope.ontology;
+      const scopedOrg = profile.nativeRbacScope.organization;
+      if (typeof scopedOnt !== 'string' || !scopedOnt || scopedOnt === ontologyId) {
+        return denyHttp(`Policy role '${roleName}' has invalid nativeRbacScope ontology`);
+      }
+      if (scopedOrg !== undefined && (typeof scopedOrg !== 'string' || !scopedOrg)) {
+        return denyHttp(`Policy role '${roleName}' has invalid nativeRbacScope organization`);
+      }
+
+      // Fail-closed cross-ontology / cross-organization HTTP header & query-param guard across ALL routes.
+      const ontologyHeaders = ['x-foundry-ontology', 'x-ontology', 'x-mdn-ontology', 'x-eigos-ontology'];
+      for (const headerName of ontologyHeaders) {
+        const headerVal = req.headers?.[headerName];
+        if (headerVal !== undefined && headerVal !== '' && headerVal !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology header '${headerName}'`);
+        }
+      }
+      if (scopedOrg) {
+        const orgHeaders = ['x-foundry-organization', 'x-organization', 'x-mdn-organization', 'x-eigos-organization'];
+        for (const headerName of orgHeaders) {
+          const headerVal = req.headers?.[headerName];
+          if (headerVal !== undefined && headerVal !== '' && headerVal !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization header '${headerName}'`);
+          }
+        }
+      }
+      for (const qKey of ['ontology', '_ontology']) {
+        const qVal = req.query?.[qKey];
+        if (qVal !== undefined && qVal !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology query '${String(qVal)}'`);
+        }
+      }
+      if (scopedOrg) {
+        for (const qKey of ['organization', '_organization']) {
+          const qVal = req.query?.[qKey];
+          if (qVal !== undefined && qVal !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization query '${String(qVal)}'`);
+          }
+        }
+      }
+
+      const reqPath = normalizePath(req.path);
+      if (req.method === 'GET' && (reqPath === '/health' || reqPath === '/identity')) {
+        return next();
+      }
+      if (req.method === 'GET' && reqPath === '/ontology') {
+        if (req.query?.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query?.ontology ?? ontologyId}'`);
+        }
+        return next();
+      }
+      if (req.method === 'POST' && (reqPath === '/ontology/query' || reqPath === '/ontology/actions' || reqPath === '/ontology/sql')) {
+        if (req.body?.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body?.ontology ?? ontologyId}'`);
+        }
+        if (req.body?._ontology !== undefined && req.body._ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body._ontology}'`);
+        }
+        if (scopedOrg && req.body?.organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body?.organization ?? '<none>'}'`);
+        }
+        if (scopedOrg && req.body?._organization !== undefined && req.body._organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body._organization}'`);
+        }
+        return next();
+      }
+      const v2SqlMatch = /^\/api\/v2\/ontologies\/([^/]+)\/sql\/query$/.exec(reqPath);
+      if (req.method === 'POST' && v2SqlMatch) {
+        if (v2SqlMatch[1] !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${v2SqlMatch[1]}'`);
+        }
+        if (req.body?.ontology !== undefined && req.body.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body.ontology}'`);
+        }
+        if (req.body?._ontology !== undefined && req.body._ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body._ontology}'`);
+        }
+        if (scopedOrg && req.body?.organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body?.organization ?? '<none>'}'`);
+        }
+        if (scopedOrg && req.body?._organization !== undefined && req.body._organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body._organization}'`);
+        }
+        return next();
+      }
+      if (req.method === 'POST' && reqPath === '/ontology/functions') {
+        if (req.body?.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body?.ontology ?? ontologyId}'`);
+        }
+        if (req.body?._ontology !== undefined && req.body._ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body._ontology}'`);
+        }
+        if (scopedOrg && req.body?.organization !== undefined && req.body.organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body.organization}'`);
+        }
+        if (scopedOrg && req.body?._organization !== undefined && req.body._organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.body._organization}'`);
+        }
+        return next();
+      }
+      if (req.method === 'POST' && reqPath.startsWith('/ontology/services/')) {
+        const op = reqPath.slice('/ontology/services/'.length);
+        if (!op || op.includes('/')) {
+          return denyHttp(`Policy role '${roleName}' is denied invalid service path '${reqPath}'`);
+        }
+        const reqOnt = req.body?._ontology;
+        const reqOrg = req.body?._organization;
+        if (reqOnt !== undefined && reqOnt !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${reqOnt}'`);
+        }
+        if (scopedOrg && reqOrg !== undefined && reqOrg !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${reqOrg}'`);
+        }
+        // Control-plane ops validate organization/targetOntology/overlay even when _ontology is supplied.
+        const orgControlOps = new Set(['list_organizations', 'create_organization', 'get_organization', 'list_organization_members']);
+        const installReadOps = new Set(['list_solution_installations', 'list_solution_install_jobs', 'get_solution_installation']);
+        const installWriteOps = new Set(['install_solution_package', 'prepare_solution_upgrade', 'activate_solution_upgrade']);
+        if (orgControlOps.has(op)) {
+          if (scopedOrg && req.body?.organizationId !== undefined && req.body.organizationId !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization '${req.body.organizationId}'`);
+          }
+          if (scopedOrg && req.body?.id !== undefined && req.body.id !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization '${req.body.id}'`);
+          }
+          return next();
+        }
+        if (installReadOps.has(op)) {
+          if (scopedOrg && reqOrg !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' requires organization '${scopedOrg}' for '${op}'`);
+          }
+          if (req.body?.targetOntology !== undefined && req.body.targetOntology !== scopedOnt) {
+            return denyHttp(`Policy role '${roleName}' is denied targetOntology '${req.body.targetOntology}'`);
+          }
+          if (req.body && typeof req.body === 'object') req.body._ontology = scopedOnt;
+          return next();
+        }
+        if (installWriteOps.has(op)) {
+          if (scopedOrg && reqOrg !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' requires organization '${scopedOrg}' for '${op}'`);
+          }
+          if (op !== 'activate_solution_upgrade') {
+            if (req.body?.overlay?.ontologyId !== scopedOnt) {
+              return denyHttp(`Policy role '${roleName}' is denied overlay ontology '${req.body?.overlay?.ontologyId ?? '<missing>'}'`);
+            }
+            if (scopedOrg && req.body?.overlay?.organizationId !== scopedOrg) {
+              return denyHttp(`Policy role '${roleName}' is denied overlay organization '${req.body?.overlay?.organizationId ?? '<missing>'}'`);
+            }
+          }
+          return next();
+        }
+        if (reqOnt === scopedOnt) {
+          return next();
+        }
+        return denyHttp(`Policy role '${roleName}' requires explicit _ontology='${scopedOnt}' for service '${op}'`);
+      }
+      if (reqPath === '/ontology/scenarios' || reqPath.startsWith('/ontology/scenarios/')) {
+        if (req.method !== 'GET' && req.method !== 'POST') {
+          return denyHttp(`Policy role '${roleName}' is denied endpoint '${req.method} ${reqPath}'`);
+        }
+        const reqOnt = req.method === 'GET' ? req.query?.ontology : req.body?.ontology;
+        if (reqOnt !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${reqOnt ?? ontologyId}'`);
+        }
+        if (req.method === 'POST' && req.body?._ontology !== undefined && req.body._ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body._ontology}'`);
+        }
+        if (scopedOrg && req.method === 'POST') {
+          if (req.body?.organization !== undefined && req.body.organization !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization '${req.body.organization}'`);
+          }
+          if (req.body?._organization !== undefined && req.body._organization !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization '${req.body._organization}'`);
+          }
+        }
+        return next();
+      }
+      const streamMatch = /^\/ingest\/streams\/([^/]+)\/[^/]+\/[^/]+$/.exec(reqPath);
+      if (req.method === 'POST' && streamMatch) {
+        if (streamMatch[1] !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied stream ontology '${streamMatch[1]}'`);
+        }
+        return next();
+      }
+      if (req.method === 'POST' && reqPath === '/mcp') {
+        const checkScopedRpc = rpc => {
+          if (!rpc || typeof rpc !== 'object' || rpc.method !== 'tools/call') return null;
+          const toolName = rpc.params?.name;
+          const toolArgs = rpc.params?.arguments && typeof rpc.params.arguments === 'object' ? rpc.params.arguments : {};
+          if (toolArgs._ontology !== undefined && toolArgs._ontology !== scopedOnt) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied ontology '${toolArgs._ontology}'`);
+          }
+          if (toolArgs.ontology !== undefined && toolArgs.ontology !== scopedOnt) {
+            return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied ontology '${toolArgs.ontology}'`);
+          }
+          if (scopedOrg) {
+            if (toolArgs._organization !== undefined && toolArgs._organization !== scopedOrg) {
+              return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied organization '${toolArgs._organization}'`);
+            }
+            if (toolArgs.organization !== undefined && toolArgs.organization !== scopedOrg) {
+              return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied organization '${toolArgs.organization}'`);
+            }
+          }
+          const unscopedOrgTools = new Set([
+            'ontology_list_organizations',
+            'ontology_get_organization',
+            'ontology_list_organization_members',
+          ]);
+          if (unscopedOrgTools.has(toolName)) {
+            if (scopedOrg && toolArgs.organizationId !== undefined && toolArgs.organizationId !== scopedOrg) {
+              return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied organization '${toolArgs.organizationId}'`);
+            }
+            if (scopedOrg && toolArgs.id !== undefined && toolArgs.id !== scopedOrg) {
+              return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied organization '${toolArgs.id}'`);
+            }
+            return null;
+          }
+          const reqOnt = toolArgs._ontology ?? toolArgs.ontology;
+          if (reqOnt !== scopedOnt) {
+            return buildMcpDenyPayload(
+              rpc.id,
+              `Policy role '${roleName}' requires explicit ontology '${scopedOnt}' for MCP tool '${toolName ?? '<unspecified>'}'`,
+            );
+          }
+          return null;
+        };
+        if (Array.isArray(req.body)) {
+          const denials = req.body.map(checkScopedRpc);
+          if (denials.some(Boolean)) {
+            res.status(200).json(req.body.map((e, i) => denials[i] ?? buildMcpDenyPayload(e?.id, `Batch rejected by scoped policy for '${roleName}'`)));
+            return;
+          }
+        } else {
+          const denied = checkScopedRpc(req.body);
+          if (denied) {
+            res.status(200).json(denied);
+            return;
+          }
+        }
+        return next();
+      }
+      return denyHttp(`Policy role '${roleName}' is denied endpoint '${req.method} ${reqPath}'`);
+    }
 
     const allowedObjects = allowedObjectsFor(profile, ontologyVersion);
     const allowedInterfaces = allowedInterfacesFor(profile, ontologyVersion);
@@ -2049,6 +2341,103 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
   };
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export async function loadInstallationWithExtras(manifestPath, loadInstallation, env = process.env) {
+  const base = await loadInstallation(manifestPath);
+  const rawExtras = env?.MDN_EXTRA_SOLUTION_IMPLEMENTATIONS?.trim();
+  if (!rawExtras) return base;
+  let specs;
+  try {
+    specs = JSON.parse(rawExtras);
+  } catch (error) {
+    throw new Error(`Invalid MDN_EXTRA_SOLUTION_IMPLEMENTATIONS JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!Array.isArray(specs)) {
+    throw new Error('MDN_EXTRA_SOLUTION_IMPLEMENTATIONS must be a JSON array');
+  }
+  const baseOntologyId = base.model?.document?.id;
+  const seenNames = new Set(baseOntologyId ? [baseOntologyId] : []);
+  const extras = [];
+  for (const spec of specs) {
+    if (
+      !spec ||
+      typeof spec !== 'object' ||
+      typeof spec.name !== 'string' ||
+      !spec.name.trim() ||
+      typeof spec.path !== 'string' ||
+      !spec.path.trim() ||
+      typeof spec.sha256 !== 'string' ||
+      !SHA256_HEX_RE.test(spec.sha256)
+    ) {
+      throw new Error('Each MDN_EXTRA_SOLUTION_IMPLEMENTATIONS entry requires non-empty name, path, and 64-char hex sha256');
+    }
+    if (spec.manifest !== undefined && (typeof spec.manifest !== 'string' || !spec.manifest.trim())) {
+      throw new Error(`Extra solution '${spec.name}' has invalid manifest path`);
+    }
+    if (seenNames.has(spec.name)) {
+      throw new Error(`Duplicate extra solution name: '${spec.name}'`);
+    }
+    seenNames.add(spec.name);
+
+    const expectedSha = spec.sha256.toLowerCase();
+    const implPath = resolve(spec.path);
+    const implBytes = await readFile(implPath);
+    const actualSha = createHash('sha256').update(implBytes).digest('hex');
+    if (actualSha !== expectedSha) {
+      throw new Error(`Extra solution '${spec.name}' implementation SHA-256 mismatch: expected ${expectedSha}, got ${actualSha}`);
+    }
+    const extraManifestPath = spec.manifest ? resolve(spec.manifest) : resolve(dirname(implPath), 'manifest.json');
+    if (existsSync(extraManifestPath)) {
+      let extraManifest;
+      try {
+        extraManifest = JSON.parse(await readFile(extraManifestPath, 'utf8'));
+      } catch (error) {
+        throw new Error(`Extra solution '${spec.name}' manifest is invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!extraManifest?.implementation?.file || !extraManifest?.implementation?.sha256) {
+        throw new Error(`Extra solution '${spec.name}' manifest must declare implementation.file and implementation.sha256`);
+      }
+      const manifestImplPath = resolve(dirname(extraManifestPath), extraManifest.implementation.file);
+      if (manifestImplPath !== implPath) {
+        throw new Error(`Extra solution '${spec.name}' manifest implementation path '${manifestImplPath}' does not match pinned '${implPath}'`);
+      }
+      if (String(extraManifest.implementation.sha256).toLowerCase() !== expectedSha) {
+        throw new Error(`Extra solution '${spec.name}' manifest implementation SHA-256 does not match pinned '${expectedSha}'`);
+      }
+    }
+    const extra = await loadInstallation(extraManifestPath);
+    if (extra.model?.document?.id !== spec.name) {
+      throw new Error(`Extra solution manifest ontology '${extra.model?.document?.id}' does not match expected '${spec.name}'`);
+    }
+    extras.push({ name: spec.name, extra });
+  }
+  if (extras.length === 0) return base;
+  return {
+    ...base,
+    extraSolutions: extras.map(e => e.name),
+    assemble(db) {
+      const caps = base.assemble(db);
+      for (const { name, extra } of extras) {
+        const extraCaps = extra.assemble(db);
+        for (const [key, entry] of extraCaps.functions?.registered ?? []) {
+          if (caps.functions.registered.has(key)) {
+            throw new Error(`Extra solution '${name}' function handler collision: ${key}`);
+          }
+          caps.functions.registered.set(key, entry);
+        }
+        for (const [sourceName, projection] of extraCaps.sources?.projections ?? []) {
+          if (caps.sources.projections.has(sourceName)) {
+            throw new Error(`Extra solution '${name}' source projection collision: ${sourceName}`);
+          }
+          caps.sources.projections.set(sourceName, projection);
+        }
+      }
+      return caps;
+    },
+  };
+}
+
 async function main() {
   installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
@@ -2064,7 +2453,7 @@ async function main() {
   const [{ loadInstallation }] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
   ]);
-  const installation = await loadInstallation(paths.manifestPath);
+  const installation = await loadInstallationWithExtras(paths.manifestPath, loadInstallation);
 
   if (mode === 'worker') {
     const { startWorker } = await fromEngine('apps/worker/start.js');
@@ -2073,6 +2462,7 @@ async function main() {
       role: 'worker',
       ontology: installation.model.document.id,
       version: installation.model.document.version,
+      extraSolutions: installation.extraSolutions ?? [],
       definitionDigest: installation.model.digest,
       startedAt: new Date().toISOString(),
     }));
@@ -2087,6 +2477,7 @@ async function main() {
       role: 'indexer',
       ontology: installation.model.document.id,
       version: installation.model.document.version,
+      extraSolutions: installation.extraSolutions ?? [],
       definitionDigest: installation.model.digest,
       startedAt: new Date().toISOString(),
     }));
@@ -2152,7 +2543,9 @@ async function main() {
       '/ontology/actions',
       '/ontology/functions',
       '/ontology/query',
+      '/ontology/sql',
       '/ontology/scenarios',
+      '/api/v2/ontologies',
       '/tasks',
       '/a2a',
     ],
@@ -2175,6 +2568,7 @@ async function main() {
       publicUrl: config.PUBLIC_URL,
       ontology: ontologyId,
       version: ontologyVersion,
+      extraSolutions: installation.extraSolutions ?? [],
       definitionDigest: installation.model.digest,
       owner: tokensDoc.owner ?? process.env.MDN_COMPANY_OWNER ?? 'sonic',
       profilesLoaded: Object.keys(matrix.profiles ?? {}),
