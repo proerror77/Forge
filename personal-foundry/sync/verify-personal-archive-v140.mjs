@@ -65,6 +65,11 @@ function runBoundaryUnitTests() {
     { title: '处理 Monorepo CI 阻塞：确认 ACK 私有 runner 回执（PR #1262）' },
     { title: '【南非车机 TPS 平台】跟进 Lucy 12 月圣诞节前访华窗口' },
     { title: '货代业务Agent化与本体产品化' },
+    { title: '【BOSS 投递】已停：Chrome 手动过验证 + 面板点确认恢复' },
+    { title: '烈熊科技：问王宾面试/岗位进度' },
+    { title: '为 content-covers 生成 16:9 hero.png 静物主图', sourceChannel: 'ai_session' },
+    { title: '用 mole 清理本地不需要的档案', sourceChannel: 'ai_session' },
+    { title: '推进 content-covers', currentSummary: '# AGENTS.md instructions <INSTRUCTIONS> Reference links in this file resolve from `~/.codex/`.' },
   ];
   for (const item of shouldBlock) {
     const res = classifyPersonalBoundary(item);
@@ -82,7 +87,8 @@ function runBoundaryUnitTests() {
     { title: '馬代船速潛水' },
     { title: '给 Nic.Nie 分享自己用过的简报模板' },
     { title: '再次联系律师确认进展' },
-    { title: '【BOSS 投递】已停：Chrome 手动过验证 + 面板点确认恢复' },
+    { title: '退休紀念禮物' },
+    { title: '訂餐廳 前攤龍鳳樓' },
     { title: '2026 冬季火山引擎 FORCE 原动力大会' },
     { title: 'AI 编码工具链选型与额度管理' },
     { title: '自研底层引擎与手上产物推进' },

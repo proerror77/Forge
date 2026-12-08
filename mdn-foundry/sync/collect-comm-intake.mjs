@@ -123,7 +123,19 @@ const BULK_DOMAIN_RE =
   /(?:^|\.)(?:cursor\.com|cursor\.sh|alipay\.com|aliyun\.com|alibabacloud\.com|stripe\.com|github\.com|gitlab\.com|vercel\.com|cloudflare\.com|amazonaws\.com|accounts\.google\.com|mailchimp\.com|sendgrid\.net|hubspotmail\.com|substack\.com|feishu\.cn|larksuite\.com|apple\.com|tencent\.com)$/i;
 
 const BULK_SUBJECT_RE =
-  /newsletter|webinar|delivery status notification|automatic reply|out of office|undeliverable|unsubscribe|verify your|verification code|security alert|billing statement|payment receipt|invoice available|未送达|退信|自动回复|验证码|登录验证码|安全提醒|登录提醒|账单通知|扣费通知|消费提醒|续费提醒|云监控告警|到期提醒|订阅确认/i;
+  /newsletter|webinar|delivery status notification|automatic reply|out of office|undeliverable|unsubscribe|verify your|verification code|security alert|billing statement|payment receipt|invoice available|未送达|退信|自动回复|验证码|登录验证码|首次登录|Passkey|链接\s*\d+\s*分钟内有效|安全提醒|登录提醒|账单通知|扣费通知|消费提醒|续费提醒|云监控告警|到期提醒|订阅确认/i;
+
+const AUTH_VERIFICATION_NOISE_RE =
+  /(?:首次登录|Passkey|链接\s*\d+\s*分钟内有效|验证码|登录验证码|一次性密码|one-time\s*(?:password|code)|verification\s*(?:code|link)|magic\s*link|sign-?in\s*link|安全登录确认)/i;
+
+const BROADCAST_NEWS_DIGEST_RE =
+  /(?:【(?:AI\s*行业速览|行业速览|每日早报|AI\s*早报|AI\s*日报|科技早报|行业日报|每日资讯|每周精选)】|今日\s*AI\s*资讯)/i;
+
+const THIRD_PARTY_DEV_QA_GROUP_RE =
+  /(?:飞书开发者互助交流群|开放平台[^\n]{0,12}交流群|开发者互助[^\n]{0,8}群|@开放平台智能助手|SDK\s*交流群)/i;
+
+const SHORT_ACK_ONLY_RE =
+  /^(?:好的|好呀|好哒|好滴|好嘞|好|可以|可以可以|可以的|收到|收到啦|知道了|明白|了解了|没问题|行|行的|行吧|嗯|嗯嗯|哦|哦哦|哈哈|哈哈哈|谢谢|多谢|感谢|辛苦了|ok|okay|got\s*it|thanks|thx|sure|yep|yes|no|nah|cool|nice|great|roger|noted)+$/iu;
 
 const AUTO_ACK_RE = /we (?:have )?received your (?:email|request)|您的邮件已收到|系统自动回复/i;
 
@@ -149,7 +161,7 @@ const VENDOR_PURCHASE_RE =
   /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
 
 const COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE =
-  /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+  /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
 
 const LIFESTYLE_GROUP_TITLE_RE =
   /泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
@@ -1298,7 +1310,152 @@ function mapLegacyRelToClass(rawRel, why = '') {
   return 'ads';
 }
 
-function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = {}) {
+function stripToCoreText(raw) {
+  return String(raw ?? '')
+    .replace(/[\s\p{P}\p{S}\p{Extended_Pictographic}\uFE0F\u200D]+/gu, '')
+    .trim();
+}
+
+export function evaluatePreEscalationNoiseGuard(
+  conv,
+  { oppVal = null, deliveryVal = null, proposedNextAction = null, relationshipClass = null } = {},
+) {
+  const subject = String(conv?.subject ?? '').trim();
+  const peerName = String(conv?.peerName ?? '').trim();
+  const msgText = (conv?.messages ?? [])
+    .map(m => String(m?.text ?? '').trim())
+    .filter(Boolean)
+    .join(' ');
+  const bodyText = msgText || String(conv?.topicSummary ?? '').trim();
+  const titleText = [subject, peerName].filter(Boolean).join(' ');
+  const allText = `${titleText} ${bodyText}`.trim();
+
+  if (AUTH_VERIFICATION_NOISE_RE.test(allText)) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'auth_login_verification_noise',
+      classification: {
+        relationshipClass: 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：自动登录/Passkey/验证码通知，直接归档为 archived_noise',
+      },
+    };
+  }
+
+  if (BROADCAST_NEWS_DIGEST_RE.test(allText)) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'broadcast_news_digest_noise',
+      classification: {
+        relationshipClass: 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 94,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：行业速览/早报等群发资讯广播，直接归档为 archived_noise',
+      },
+    };
+  }
+
+  if (THIRD_PARTY_DEV_QA_GROUP_RE.test(allText)) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'third_party_dev_qa_group_noise',
+      classification: {
+        relationshipClass: 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 94,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：第三方开发者互助交流群问答，直接归档为 archived_noise',
+      },
+    };
+  }
+
+  const hasCommercialKeyword = SALES_INTENT_RE.test(allText) || DELIVERY_FAULT_RE.test(allText);
+  if (!hasCommercialKeyword && !proposedNextAction) {
+    const distinctSubject =
+      subject &&
+      subject !== peerName &&
+      !/^(?:飞书会话|wechat|feishu_im)$/i.test(subject) &&
+      !(peerName && peerName.startsWith(`${subject}（`))
+        ? subject
+        : '';
+    const effectiveText = distinctSubject ? `${distinctSubject} ${bodyText}`.trim() : bodyText.trim();
+    const coreText = stripToCoreText(effectiveText);
+    if (
+      effectiveText.length > 0 &&
+      (coreText.length === 0 || SHORT_ACK_ONLY_RE.test(coreText) || coreText.length <= 6)
+    ) {
+      return {
+        isNoise: true,
+        triageState: 'archived_noise',
+        reasonCode: 'short_ack_or_emoji_noise',
+        classification: {
+          relationshipClass: 'personal',
+          sellerSide: false,
+          actionableSales: false,
+          confidence: 92,
+          classifierMode: 'deterministic_rule',
+          proposedNextAction: undefined,
+          triageState: 'archived_noise',
+          triageReason: '预升级零噪音门禁：纯表情或极短无商业意图确认/寒暄消息，直接归档为 archived_noise',
+        },
+      };
+    }
+  }
+
+  if (
+    typeof oppVal === 'number' &&
+    Number.isFinite(oppVal) &&
+    typeof deliveryVal === 'number' &&
+    Number.isFinite(deliveryVal)
+  ) {
+    const hasExplicitCommercialAction = Boolean(proposedNextAction) || SALES_INTENT_RE.test(allText);
+    if (
+      oppVal < 0.25 &&
+      deliveryVal < 0.20 &&
+      !hasExplicitCommercialAction &&
+      relationshipClass !== 'delivery_issue'
+    ) {
+      const normalizedRel =
+        !relationshipClass || relationshipClass === 'unknown' || relationshipClass === 'ambiguous'
+          ? 'personal'
+          : relationshipClass;
+      return {
+        isNoise: true,
+        triageState: 'archived_noise',
+        reasonCode: 'low_signal_chatter_noise',
+        classification: {
+          relationshipClass: normalizedRel,
+          sellerSide: false,
+          actionableSales: false,
+          confidence: 90,
+          classifierMode: 'jev_structured',
+          proposedNextAction: undefined,
+          triageState: 'archived_noise',
+          triageReason: `预升级零噪音门禁：低信号闲聊（opp=${oppVal.toFixed(2)}<0.25, delivery=${deliveryVal.toFixed(2)}<0.20 且无明确商务下一步），降级为 archived_noise`,
+        },
+      };
+    }
+  }
+
+  return { isNoise: false, triageState: null, reasonCode: null, classification: null };
+}
+
+export function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = {}) {
   // 1) Check manual overrides (exact rawKey or peerId match)
   const candidateOverrideKeys = [conv.rawKey];
   if (conv.channel === 'wechat') {
@@ -1419,6 +1576,16 @@ function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = {} } = 
         classifierMode: 'deterministic_rule',
         triageReason: '硬规则过滤：批量自动邮件/验证码/账单或平台系统通知',
       },
+    };
+  }
+
+  const preEscalationNoise = evaluatePreEscalationNoiseGuard(conv);
+  if (preEscalationNoise.isNoise) {
+    return {
+      matched: true,
+      skipByDefault: true,
+      reasonCode: preEscalationNoise.reasonCode,
+      classification: preEscalationNoise.classification,
     };
   }
 
@@ -1802,6 +1969,11 @@ function detectTopicBucket(text) {
 }
 
 export function classifyConversationRules(conversation, matchResult = {}) {
+  const preEscalationNoise = evaluatePreEscalationNoiseGuard(conversation);
+  if (preEscalationNoise.isNoise) {
+    return preEscalationNoise.classification;
+  }
+
   const combinedText = `${conversation.subject ?? ''} ${(conversation.messages ?? []).map(m => m.text).join(' ')}`;
   const matchedOrg = matchResult?.matchedOrganization ?? null;
   const orgProps = matchedOrg ? (matchedOrg.properties ?? matchedOrg) : null;
@@ -2194,6 +2366,16 @@ export function resolveJevClassification(entry, { relChoice, relConf, sellerVal,
           200,
         )
       : undefined;
+
+  const preEscalationNoise = evaluatePreEscalationNoiseGuard(entry.conv, {
+    oppVal,
+    deliveryVal,
+    proposedNextAction,
+    relationshipClass,
+  });
+  if (preEscalationNoise.isNoise) {
+    return preEscalationNoise.classification;
+  }
 
   const downgradeNote = downgradedUnmatchedDelivery ? '（未匹配建档组织，已将delivery_issue降级）' : '';
   return {

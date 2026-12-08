@@ -56,8 +56,123 @@ const COMPANY_ENGINEERING_RE =
 const TEST_ARTIFACT_RE =
   /(?:用一条(?:个人\s*Ontology\s*)?测试任务(?:实跑|跑通).*回写|个人\s*Ontology\s*用一条测试任务跑通回写|个人任务回写验收|PersonalFeishuCompletionAcceptance)/i;
 
+const AI_PROMPT_LEAK_RE =
+  /(?:#\s*AGENTS\.md\s+instructions|<INSTRUCTIONS>|<\/INSTRUCTIONS>|<SYSTEM_MESSAGE>|<USER_REQUEST>|Reference\s+links\s+in\s+this\s+file\s+resolve\s+from\s+`?~\/\.codex)/i;
+
+const AI_TOOL_OR_LOCAL_CLEANUP_RE =
+  /(?:为\s*[\w.-]+\s*生成\s*(?:\d+:\d+\s*)?[^\n]{0,30}(?:hero\.png|静物主图|封面图|配图)|content-covers|生成\s*16:9\s*hero\.png|用\s*mole\s*清理|mole\s*清理本地|清理本地不需要的档案|本地磁盘档案清理)/i;
+
+const AUTOMATION_BOT_ALERT_RE =
+  /(?:【BOSS\s*投递】|Chrome\s*手动过验证|面板点确认恢复|已停[：:]\s*(?:Chrome|手动过验证|自动投递|脚本|爬虫|机器人))/i;
+
+const RECRUITING_COMMERCIAL_RE =
+  /(?:烈熊科技|面试\/岗位进度|问[^\n]{0,8}面试(?:\/岗位)?进度|猎头(?:推荐|岗位|面试)|BOSS\s*直聘[^\n]{0,12}(?:投递|自动))/i;
+
 const COMPANY_ENGINEERING_WORKSPACE_RE =
   /(?:^|\/)(?:Forge|Monday|eigo\d*|eigos|picky|b2|toc|mdn-foundry|mdn-company|mdn-agents)(?:\/|$)/i;
+
+export function normalizeTitleFingerprint(raw) {
+  return String(raw ?? '')
+    .toLowerCase()
+    .replace(/[\s\-_—–:：,，.。()（）【】[\]「」『』/|｜]+/g, '')
+    .trim();
+}
+
+export function buildCompanyWorkItemIndex(workItems = []) {
+  const workItemIds = new Set();
+  const dedupeKeys = new Set();
+  const sourceIds = new Set();
+  const titleFingerprints = new Set();
+
+  for (const item of workItems ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const props = item.properties ?? item;
+    const status = String(props.status ?? '').trim().toLowerCase();
+    if (status === 'cancelled' || status === 'dropped') continue;
+
+    const id = String(item.ref?.id ?? item.id ?? props.id ?? '').trim();
+    if (id) {
+      workItemIds.add(id);
+      if (id.startsWith('wi-')) {
+        dedupeKeys.add(id.slice(3));
+      }
+    }
+    const sourceId = String(props.sourceId ?? '').trim();
+    if (sourceId) {
+      sourceIds.add(sourceId);
+    }
+    const title = String(props.name ?? props.title ?? '').trim();
+    const fp = normalizeTitleFingerprint(title);
+    if (fp.length >= 4) {
+      titleFingerprints.add(fp);
+    }
+  }
+
+  return { workItemIds, dedupeKeys, sourceIds, titleFingerprints };
+}
+
+export function isTrackedInCompanyWorkItems(candidate, workItemIndex) {
+  if (!candidate || !workItemIndex) return false;
+  const taskId = String(candidate.taskId ?? candidate.externalTaskId ?? candidate.sourceId ?? '').trim();
+  const dedupeKey = String(candidate.dedupeKey ?? '').trim();
+  const title = String(candidate.title ?? candidate.summary ?? '').trim();
+
+  if (taskId && workItemIndex.sourceIds?.has(taskId)) return true;
+  if (dedupeKey) {
+    if (workItemIndex.dedupeKeys?.has(dedupeKey)) return true;
+    if (workItemIndex.workItemIds?.has(`wi-${dedupeKey}`)) return true;
+    if (workItemIndex.workItemIds?.has(dedupeKey)) return true;
+  }
+  const fp = normalizeTitleFingerprint(title);
+  if (fp.length >= 4 && workItemIndex.titleFingerprints?.has(fp)) return true;
+  return false;
+}
+
+export function buildClosedTaskIndex(tasks = []) {
+  const dedupeKeys = new Set();
+  const taskIds = new Set();
+  const titleFingerprints = new Set();
+
+  for (const item of tasks ?? []) {
+    if (!item || typeof item !== 'object') continue;
+    const props = item.properties ?? item;
+    if (!isClosedPersonalStatus(props.status, props.isOpen)) continue;
+
+    const id = String(item.ref?.id ?? item.id ?? props.id ?? '').trim();
+    if (id) {
+      taskIds.add(id);
+      if (id.startsWith('task-')) {
+        dedupeKeys.add(id.slice(5));
+      }
+    }
+    const dedupeKey = String(props.dedupeKey ?? '').trim();
+    if (dedupeKey) {
+      dedupeKeys.add(dedupeKey);
+    }
+    const fp = normalizeTitleFingerprint(props.title ?? '');
+    if (fp.length >= 2) {
+      titleFingerprints.add(fp);
+    }
+  }
+
+  return { dedupeKeys, taskIds, titleFingerprints };
+}
+
+export function isClosedOrDroppedTask(candidate, closedTaskIndex) {
+  if (!candidate || !closedTaskIndex) return false;
+  const dedupeKey = String(candidate.dedupeKey ?? '').trim();
+  const id = String(candidate.id ?? '').trim();
+  const title = String(candidate.title ?? candidate.summary ?? '').trim();
+
+  if (id && closedTaskIndex.taskIds?.has(id)) return true;
+  if (dedupeKey) {
+    if (closedTaskIndex.dedupeKeys?.has(dedupeKey)) return true;
+    if (closedTaskIndex.taskIds?.has(`task-${dedupeKey}`)) return true;
+  }
+  const fp = normalizeTitleFingerprint(title);
+  if (fp.length >= 2 && closedTaskIndex.titleFingerprints?.has(fp)) return true;
+  return false;
+}
 
 export function isClosedPersonalStatus(status, isOpen = undefined) {
   if (isOpen === false) return true;
@@ -77,30 +192,83 @@ export function isCompanyEngineeringWorkspace(workspacePath) {
  * Classifies whether a candidate text/item belongs outside PersonalLife.
  * Returns { excluded: boolean, category: string|null, reason: string|null }.
  */
-export function classifyPersonalBoundary(input, { companyOrgNames = [] } = {}) {
+export function classifyPersonalBoundary(input, { companyOrgNames = [], companyWorkItemIndex = null } = {}) {
   const title = typeof input === 'string' ? input : String(input?.title ?? input?.summary ?? '');
   const body =
     typeof input === 'string'
       ? ''
-      : String(
-          input?.description ??
-            input?.purpose ??
-            input?.deliverable ??
-            input?.notes ??
-            input?.excerpt ??
-            '',
-        );
+      : [
+          input?.description,
+          input?.purpose,
+          input?.deliverable,
+          input?.notes,
+          input?.excerpt,
+          input?.currentSummary,
+        ]
+          .filter(v => typeof v === 'string' && v.trim().length > 0)
+          .join('\n');
+  const sourceChannel =
+    typeof input === 'object' && input
+      ? String(input.sourceChannel ?? '').trim().toLowerCase()
+      : '';
   const workspacePath =
     typeof input === 'object' && input
       ? (input.workspacePath ?? input.externalProjectRef?.workspacePath ?? input.projectRef?.workspacePath ?? '')
       : '';
   const combined = `${title}\n${body}`.trim();
 
+  if (sourceChannel === 'ai_session') {
+    return {
+      excluded: true,
+      category: 'ai_session_noise',
+      reason: 'Excluded ai_session source from PersonalLife Task/Matter',
+    };
+  }
+  if (AI_PROMPT_LEAK_RE.test(combined)) {
+    return {
+      excluded: true,
+      category: 'ai_session_noise',
+      reason: 'Matched raw AI prompt/instructions artifact (AGENTS.md / <INSTRUCTIONS>)',
+    };
+  }
+  if (AI_TOOL_OR_LOCAL_CLEANUP_RE.test(combined)) {
+    return {
+      excluded: true,
+      category: 'ai_session_noise',
+      reason: 'Matched AI tool / image-gen / local cleanup instruction',
+    };
+  }
+  if (AUTOMATION_BOT_ALERT_RE.test(combined)) {
+    return {
+      excluded: true,
+      category: 'automation_alert',
+      reason: 'Matched automated scraper/bot operational alert',
+    };
+  }
+  if (RECRUITING_COMMERCIAL_RE.test(combined)) {
+    return {
+      excluded: true,
+      category: 'recruiting_commercial',
+      reason: 'Matched recruiting / commercial outreach pattern',
+    };
+  }
   if (TEST_ARTIFACT_RE.test(combined)) {
     return {
       excluded: true,
       category: 'test_artifact',
       reason: 'Matched one-off acceptance/test artifact pattern',
+    };
+  }
+  if (
+    companyWorkItemIndex &&
+    typeof input === 'object' &&
+    input &&
+    isTrackedInCompanyWorkItems(input, companyWorkItemIndex)
+  ) {
+    return {
+      excluded: true,
+      category: 'company_work_item',
+      reason: 'Matched existing MDNCompany WorkItem (cross-ontology dedupe)',
     };
   }
   if (COMPANY_PREFIX_RE.test(title)) {

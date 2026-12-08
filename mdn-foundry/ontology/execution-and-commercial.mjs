@@ -10902,6 +10902,22 @@ export const decisionMachinery = {
       "execution": {
         "subject": "decision"
       }
+    },
+    {
+      "from": "pending",
+      "to": "pending",
+      "action": "DismissCommunicationIntake",
+      "execution": {
+        "subject": "decision"
+      }
+    },
+    {
+      "from": "decided",
+      "to": "decided",
+      "action": "DismissCommunicationIntake",
+      "execution": {
+        "subject": "decision"
+      }
     }
   ],
   "metrics": {

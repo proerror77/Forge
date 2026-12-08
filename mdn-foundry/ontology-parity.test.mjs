@@ -278,3 +278,17 @@ test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.objectTypes.length, 21);
   assert.equal(ontology.dataSources.length, 7);
 });
+
+test('DecisionStatusLog Machinery permits DismissCommunicationIntake on pending and already-decided Decisions', async () => {
+  const engineDir = resolveDefaultFoundryEngineDir();
+  const { bundle } = await compileMdnCompanyOntology(engineDir);
+  const decisionLog = bundle.document.objectTypes.find(o => o.apiName === 'DecisionStatusLog');
+  assert.ok(decisionLog, 'Expected DecisionStatusLog compiled ObjectType');
+  const transitions = decisionLog.machinery?.transitions ?? [];
+  const dismissPairs = transitions
+    .filter(t => t.action === 'DismissCommunicationIntake' && t.execution?.subject === 'decision')
+    .map(t => `${t.from}->${t.to}`);
+  assert.ok(dismissPairs.includes('pending->decided'), 'Missing pending->decided transition');
+  assert.ok(dismissPairs.includes('pending->pending'), 'Missing pending->pending transition for sibling intakes');
+  assert.ok(dismissPairs.includes('decided->decided'), 'Missing decided->decided transition for already-decided Decisions');
+});
