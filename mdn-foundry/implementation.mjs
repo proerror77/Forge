@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -773,105 +774,7 @@ function applyCrmSalesSignal({ evidence }, context) {
   });
 }
 
-async function ingestCommunicationIntake(input, context) {
-  const {
-    channel,
-    sourceId,
-    occurredAt,
-    name,
-    projectKey,
-    peerLabel,
-    peerFingerprint,
-    topicSummary,
-    relationshipClass,
-    sellerSide,
-    actionableSales,
-    confidence,
-    classifierMode,
-    ownerPerson,
-    matchedOrganization,
-    matchedOpportunity,
-    proposedNextAction,
-    targetOpportunityRevision,
-    triageReason,
-  } = input;
-
-  if (Boolean(targetOpportunityRevision) !== Boolean(matchedOpportunity && proposedNextAction)) {
-    throw new Error('更新已有商机下一步需要同时提供 matchedOpportunity、proposedNextAction 与 targetOpportunityRevision');
-  }
-
-  const id = 'comm-in-' + salesKey([channel, sourceId, projectKey]);
-  const intake = ref('CommunicationIntake', id);
-  const version = salesKey([
-    name,
-    occurredAt,
-    peerLabel,
-    peerFingerprint,
-    topicSummary,
-    relationshipClass,
-    sellerSide,
-    actionableSales,
-    confidence,
-    classifierMode,
-    ownerPerson.id,
-    matchedOrganization?.id,
-    matchedOpportunity?.id,
-    proposedNextAction,
-    targetOpportunityRevision,
-    triageReason,
-  ]);
-
-  return context.edit(intake, async graph => {
-    const [prior] = await graph.queryAll({ type: 'CommunicationIntake', where: { id: intake.id } });
-    if (prior) {
-      if (prior.properties.sourceVersion !== version) throw new Error('沟通摄入单重放内容不一致');
-      return;
-    }
-
-    await graph.read(ownerPerson);
-    if (matchedOrganization) await graph.read(matchedOrganization);
-    if (matchedOpportunity) {
-      if (!matchedOrganization) {
-        throw new Error('指定 matchedOpportunity 时必须同时提供所属 matchedOrganization');
-      }
-      await graph.read(matchedOpportunity);
-      const companies = await graph.follow(matchedOpportunity, 'organization');
-      if (!companies.some(item => item.ref.id === matchedOrganization.id)) {
-        throw new Error('沟通摄入单匹配的商机与组织归属不一致');
-      }
-    }
-
-    await graph.create(intake, withCreateTimestamps({
-      id: intake.id,
-      name,
-      channel,
-      triageState: 'ingested',
-      relationshipClass,
-      sellerSide,
-      actionableSales,
-      confidence,
-      projectKey,
-      peerLabel,
-      peerFingerprint,
-      topicSummary,
-      classifierMode,
-      dataScope: 'company_internal',
-      proposedNextAction,
-      targetOpportunityRevision,
-      triageReason,
-      sourceSystem: channel,
-      sourceId,
-      sourceVersion: version,
-      occurredAt,
-      confirmationState: 'provisional',
-    }));
-    await linkBatch(graph, [
-      { type: 'CommunicationIntakeOwner', from: intake, to: ownerPerson },
-      matchedOrganization && { type: 'CommunicationIntakeOrganization', from: intake, to: matchedOrganization },
-      matchedOpportunity && { type: 'CommunicationIntakeOpportunity', from: intake, to: matchedOpportunity },
-    ]);
-  });
-}
+// IngestCommunicationIntake retired in v0.6.0 — replaced by native Foundry D1 Pipeline (`comm-intake-pipeline` -> `CommIntakeSource` -> `Indexing` -> `PendingCommunicationIntakeTriageRule` -> `TriageCommunicationIntake`).
 
 function triageCommunicationIntake({ intake }, context) {
   return context.edit(intake, async graph => {
@@ -879,19 +782,85 @@ function triageCommunicationIntake({ intake }, context) {
     const p = row.properties;
     if (p.triageState !== 'ingested') return;
 
-    const [matchedOrg] = await graph.follow(intake, 'matchedOrganization');
-    const [matchedOpp] = await graph.follow(intake, 'matchedOpportunity');
-    const [ownerPerson] = await graph.follow(intake, 'ownerPerson');
+    // v0.6.0 D1 Pipeline auto-linking: materialize canonical links from pipeline-ingested IDs if missing
+    let [ownerPerson] = await graph.follow(intake, 'ownerPerson');
+    if (!ownerPerson) {
+      const targetOwnerId = (typeof p.ownerPersonId === 'string' && p.ownerPersonId.trim()) ? p.ownerPersonId.trim() : 'person-sonic';
+      const [foundOwner] = await graph.queryAll({ type: 'Person', where: { id: targetOwnerId } });
+      if (foundOwner) {
+        await link(graph, 'CommunicationIntakeOwner', intake, foundOwner.ref);
+        ownerPerson = foundOwner;
+      }
+    }
 
-    // Case A: archived_noise
+    let [matchedOrg] = await graph.follow(intake, 'matchedOrganization');
+    if (!matchedOrg && typeof p.matchedOrganizationId === 'string' && p.matchedOrganizationId.trim()) {
+      const [foundOrg] = await graph.queryAll({ type: 'Organization', where: { id: p.matchedOrganizationId.trim() } });
+      if (foundOrg) {
+        await link(graph, 'CommunicationIntakeOrganization', intake, foundOrg.ref);
+        matchedOrg = foundOrg;
+      }
+    }
+
+    let [matchedOpp] = await graph.follow(intake, 'matchedOpportunity');
+    if (!matchedOpp && matchedOrg && typeof p.matchedOpportunityId === 'string' && p.matchedOpportunityId.trim()) {
+      const [foundOpp] = await graph.queryAll({ type: 'Opportunity', where: { id: p.matchedOpportunityId.trim() } });
+      if (foundOpp) {
+        const oppOrgs = await graph.follow(foundOpp.ref, 'organization').catch(() => []);
+        if (oppOrgs.some(item => item.ref.id === matchedOrg.ref.id)) {
+          await link(graph, 'CommunicationIntakeOpportunity', intake, foundOpp.ref);
+          matchedOpp = foundOpp;
+        }
+      }
+    }
+
+    // Helper: reconcile OutreachThread inside Foundry transaction (replaces legacy external UpsertOutreachThread polling)
+    const syncOutreachThreadIfApplicable = async () => {
+      if (!ownerPerson || !p.threadRef || !p.sellerSide) return;
+      const hasOutbound = Boolean(p.lastOutboundAt || p.direction === 'outbound' || p.direction === 'bidirectional');
+      const hasClientInbound = Boolean((p.lastInboundAt || p.direction === 'inbound') && matchedOrg);
+      if (!hasOutbound && !hasClientInbound) return;
+      await reconcileOutreachThreadInGraph(graph, {
+        channel: p.channel,
+        threadRef: p.threadRef,
+        name: `${p.peerLabel} · ${p.channel} · ${p.name}`.slice(0, 500),
+        peerLabel: p.peerLabel,
+        peerFingerprint: p.peerFingerprint,
+        subject: p.name,
+        direction: p.direction || (p.lastOutboundAt && p.lastInboundAt ? 'bidirectional' : p.lastOutboundAt ? 'outbound' : 'inbound'),
+        lastOutboundAt: p.lastOutboundAt,
+        lastInboundAt: p.lastInboundAt,
+        lastMessageSummary: p.topicSummary,
+        ownerPerson: ownerPerson.ref,
+        organization: matchedOrg?.ref,
+        opportunity: matchedOpp?.ref,
+        latestIntake: intake,
+        dataScope: p.dataScope ?? 'company_internal',
+        sourceSystem: p.channel,
+        sourceId: p.sourceId,
+        occurredAt: p.occurredAt,
+      });
+    };
+
+    // Case A: archived_noise (v0.5.0 Zero-Noise Triage Gate)
+    const SYSTEM_NOISE_TEXT_RE =
+      /首次登录|Passkey|验证码|verification\s*code|one-time\s*password|security\s*alert|登录提醒|密码重置|reset\s*your\s*password|no-?reply|unsubscribe|退订/i;
+    const intakeCombinedText = `${p.name ?? ''} ${p.topicSummary ?? ''} ${p.peerLabel ?? ''}`;
+    const isSystemOrUnknownNoise =
+      SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) ||
+      (p.relationshipClass === 'unknown' && !p.actionableSales) ||
+      (['existing_client', 'lead'].includes(p.relationshipClass) && !p.actionableSales && !matchedOpp);
     const isNoise =
       ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass) ||
       (!p.sellerSide && p.relationshipClass !== 'delivery_issue') ||
-      (matchedOrg?.properties.customerStatus === 'churned' && !p.actionableSales);
+      (matchedOrg?.properties.customerStatus === 'churned' && !p.actionableSales) ||
+      isSystemOrUnknownNoise;
     if (isNoise) {
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'archived_noise',
-        triageOutcome: '自动归档非商务/非卖方/已流失噪音信号',
+        triageOutcome: isSystemOrUnknownNoise
+          ? 'v0.5.0 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
+          : '自动归档非商务/非卖方/已流失噪音信号',
       }));
       return;
     }
@@ -947,17 +916,72 @@ function triageCommunicationIntake({ intake }, context) {
       if (!existingLinkedEv.some(item => item.ref.id === evId)) {
         await link(graph, 'CommunicationIntakeEvidence', intake, evidence);
       }
+
+      // P2 Auto-Trigger: if customer communication explicitly requests intro/Pitch Deck/proposal, create SalesCollateralRequest
+      if (p.collateralIntent && p.collateralIntent !== 'none') {
+        const reqKindMap = {
+          company_intro: 'company_intro',
+          pitch_deck: 'pitch_deck',
+          proposal_quote: 'pilot_proposal',
+          case_study: 'case_study',
+        };
+        const collateralKind = reqKindMap[p.collateralIntent] || 'pitch_deck';
+        const colId = 'colreq-' + salesKey([intake.id, collateralKind]).slice(0, 20);
+        const colRef = ref('SalesCollateralRequest', colId);
+        const [existingCol] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: colId } });
+        if (!existingCol) {
+          const deliveryCh = p.channel === 'gmail' ? 'gmail' : p.channel === 'feishu_mail' ? 'feishu_mail' : 'feishu_im';
+          await graph.create(colRef, withCreateTimestamps({
+            id: colId,
+            name: `[自动触发] ${matchedOrg.properties.name} — ${collateralKind === 'pitch_deck' ? '定制 Pitch Deck' : collateralKind === 'company_intro' ? '定制公司介绍' : '定制方案材料'}`.slice(0, 500),
+            collateralKind,
+            status: 'requested',
+            targetIndustry: matchedOrg.properties.industry || undefined,
+            painPointsSummary: p.topicSummary.slice(0, 3800),
+            language: 'zh',
+            deliveryChannel: deliveryCh,
+            dataScope: 'company_internal',
+            sourceSystem: p.channel,
+            sourceId: p.sourceId,
+            occurredAt: p.occurredAt,
+            confirmationState: 'provisional',
+          }));
+          await linkBatch(graph, [
+            { type: 'SalesCollateralRequestOwner', from: colRef, to: ownerPerson.ref },
+            { type: 'SalesCollateralRequestOrganization', from: colRef, to: matchedOrg.ref },
+            matchedOpp && { type: 'SalesCollateralRequestOpportunity', from: colRef, to: matchedOpp.ref },
+            { type: 'SalesCollateralRequestIntake', from: colRef, to: intake },
+          ]);
+        }
+      }
+
+      await syncOutreachThreadIfApplicable();
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'signal_submitted',
-        triageOutcome: '已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机',
+        triageOutcome: p.collateralIntent && p.collateralIntent !== 'none'
+          ? '已自动生成商务信号并触发定制销售物料/Pitch Deck 需求单'
+          : '已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机',
       }));
       return;
     }
 
-    // Case C: decision_escalated
-    const decId = 'dec-intake-' + salesKey([intake.id]).slice(0, 20);
+    // Case C: decision_escalated (v0.5.0: 7-day same-peer deduplication)
+    const peerKey = String(p.peerLabel ?? '').trim().toLowerCase();
+    const sevenDaysAgoMs = Date.now() - 7 * 86400_000;
+    const pendingDecisions = await graph.queryAll({ type: 'Decision', where: { status: 'pending' } });
+    const dupDecision = peerKey
+      ? pendingDecisions.find(d => {
+          const scope = String(d.properties.affectedScope ?? '').toLowerCase();
+          const dName = String(d.properties.name ?? '').toLowerCase();
+          const ts = Date.parse(d.properties.occurredAt || d.properties.recordedAt || 0);
+          const recent = !Number.isFinite(ts) || ts >= sevenDaysAgoMs;
+          return recent && (scope.includes(peerKey) || dName.includes(peerKey));
+        })
+      : null;
+
+    const decId = dupDecision ? dupDecision.ref.id : 'dec-intake-' + salesKey([intake.id]).slice(0, 20);
     const decision = ref('Decision', decId);
-    const [existingDec] = await graph.queryAll({ type: 'Decision', where: { id: decId } });
+    const [existingDec] = dupDecision ? [dupDecision] : await graph.queryAll({ type: 'Decision', where: { id: decId } });
     if (!existingDec) {
       const decName = ('[沟通会诊] ' + p.name).slice(0, 2000);
       const decQuestion = (p.topicSummary + (p.triageReason ? '（' + p.triageReason + '）' : '')).slice(0, 2000);
@@ -981,6 +1005,7 @@ function triageCommunicationIntake({ intake }, context) {
     if (!existingLinkedDec.some(item => item.ref.id === decId)) {
       await link(graph, 'CommunicationIntakeDecision', intake, decision);
     }
+    await syncOutreachThreadIfApplicable();
     await graph.edit(intake, row.revision, withUpdatedAt({
       triageState: 'decision_escalated',
       triageOutcome: '需人工会诊确认，已自动升级为待决事项（Decision）',
@@ -1222,13 +1247,92 @@ function recordWorkItem({ project, commitment, ownerPerson, status = 'todo', ...
   });
 }
 
+const OPEN_WORK_ITEM_STATUSES = new Set(['todo', 'in_progress', 'blocked']);
+
+function approvedFeishuTaskGuid(workItemId) {
+  try {
+    const bindings = JSON.parse(process.env.MDN_FEISHU_TASK_WRITEBACK_BINDINGS ?? '{}');
+    if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) return;
+    const guid = Object.hasOwn(bindings, workItemId) ? bindings[workItemId] : undefined;
+    if (typeof guid === 'string' && FEISHU_TASK_GUID.test(guid) &&
+        Object.values(bindings).filter(value => value === guid).length === 1) return guid;
+  } catch {
+    // Invalid operator configuration never grants permission to write.
+  }
+}
+
 function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...updates }, context) {
   return context.edit(workItem, async graph => {
+    const guid = updates.status === 'done' && !context.scenarioEvaluation && typeof context.deferEffect === 'function'
+      ? approvedFeishuTaskGuid(workItem.id)
+      : undefined;
+    const previous = guid ? (await graph.read(workItem)).properties : undefined;
     await graph.edit(workItem, expectedRevision, withUpdatedAt(updates));
     await replaceSingleLink(graph, 'WorkItemOwnerPerson', 'ownerPerson', workItem, ownerPerson);
+    if (previous?.sourceSystem === 'feishu_task' && previous.sourceId === guid &&
+        OPEN_WORK_ITEM_STATUSES.has(previous.status)) {
+      context.deferEffect({
+        name: 'complete_bound_feishu_task',
+        handler: 'CompleteBoundFeishuWorkItem',
+        payload: { workItem, guid },
+      });
+    }
   });
 }
 
+// A task event is a hint, never authority. The inbound workflow supplies the
+// bound object/revision, and the submission criterion reads the exact provider
+// GUID under the existing user identity before allowing a canonical transition.
+const FEISHU_TASK_GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const OPEN_COMPANY_TASK_STATES = new Set(['todo', 'in_progress', 'blocked']);
+function matchesFeishuTask(row, taskGuid, revision) {
+  return FEISHU_TASK_GUID.test(taskGuid) && row?.revision === revision &&
+    row.properties?.sourceSystem === 'feishu_task' && row.properties?.sourceId === taskGuid &&
+    OPEN_COMPANY_TASK_STATES.has(row.properties?.status);
+}
+async function uniqueFeishuBinding(graph, workItem, taskGuid) {
+  const rows = await graph.queryAll({ type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: taskGuid } });
+  return rows.length === 1 && rows[0].ref.id === workItem.id;
+}
+async function canApplyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, { objects, signal }) {
+  const row = await objects.read(workItem);
+  if (!matchesFeishuTask(row, taskGuid, expectedRevision) || !await uniqueFeishuBinding(objects, workItem, taskGuid)) return false;
+  const { stdout } = await execFileAsync('lark-cli', ['task', 'tasks', 'get', '--as', 'user',
+    '--params', JSON.stringify({ task_guid: taskGuid }), '--format', 'json'],
+  { env: buildConnectorExecEnv(), timeout: 9000, maxBuffer: 1024 * 1024, signal });
+  const result = parseJsonBestEffort(stdout);
+  return result?.ok === true && result?.data?.task?.guid?.toLowerCase() === taskGuid &&
+    /^[1-9][0-9]{0,15}$/.test(String(result.data.task.completed_at ?? ''));
+}
+function applyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, context) {
+  return context.edit(workItem, async graph => {
+    const row = await graph.read(workItem);
+    if (!matchesFeishuTask(row, taskGuid, expectedRevision) || !await uniqueFeishuBinding(graph, workItem, taskGuid)) throw new Error('飞书待办关联已改变或不再开放');
+    await graph.edit(workItem, expectedRevision, withUpdatedAt({ status: 'done', progressRatio: 1 }));
+  });
+}
+
+// The event authenticates that a particular source emitted a hint. The provider
+// read supplies current completion evidence; only the exact, unique active
+// WorkItem binding may be updated. Own projections and repeated events no-op.
+async function canReconcileFeishuTaskCompletionSignal({ signal }, { objects, signal: abort }) {
+  const { taskGuid, workItemId } = (await objects.read(signal)).properties;
+  const workItem = ref('WorkItem', workItemId);
+  const current = await objects.read(workItem);
+  if (current.properties.status === 'done' && current.properties.sourceId === taskGuid &&
+      current.properties.sourceSystem === 'feishu_task') return true;
+  return canApplyFeishuTaskCompletion({ workItem, taskGuid, expectedRevision: current.revision }, { objects, signal: abort });
+}
+function reconcileFeishuTaskCompletionSignal({ signal }, context) {
+  return context.edit(signal, async graph => {
+    const { taskGuid, workItemId } = (await graph.read(signal)).properties;
+    const workItem = ref('WorkItem', workItemId);
+    if (!FEISHU_TASK_GUID.test(taskGuid) || !await uniqueFeishuBinding(graph, workItem, taskGuid)) return;
+    const current = await graph.read(workItem);
+    if (!matchesFeishuTask(current, taskGuid, current.revision)) return;
+    await graph.edit(workItem, current.revision, withUpdatedAt({ status: 'done', progressRatio: 1 }));
+  });
+}
 const BLOCKABLE_LINK_BY_TYPE = {
   Commitment: 'DependencyBlockedCommitment',
   WorkItem: 'DependencyBlockedWorkItem',
@@ -1295,6 +1399,230 @@ function recordDecision({ project, deciderPerson, ...fields }, context) {
       { type: 'DecisionDeciderPerson', from: decision, to: deciderPerson },
       project && { type: 'DecisionProject', from: decision, to: project },
     ]);
+  });
+}
+
+async function resolveFirstLinkedRef(graph, subject, navName) {
+  try {
+    const linked = await graph.follow(subject, navName);
+    const first = Array.isArray(linked) ? linked[0] : linked;
+    return first?.ref ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function triageBlockedCommitment({
+  commitment,
+  defaultProject,
+  defaultOwnerPerson,
+  triageReason,
+}, context) {
+  const occurredAt = context?.now ?? nowIso(context);
+  const baseId = String(commitment?.id ?? '').replace(/[^A-Za-z0-9._-]/g, '-');
+  const suffix = createHash('sha256')
+    .update(`${baseId}:${occurredAt}:${triageReason ?? ''}`)
+    .digest('hex')
+    .slice(0, 8);
+  const workItemId = `wi-triage-${baseId}-${suffix}`.slice(0, 80);
+  const decisionId = `dec-triage-${baseId}-${suffix}`.slice(0, 80);
+  const workItem = ref('WorkItem', workItemId);
+  const decision = ref('Decision', decisionId);
+
+  return context.edit(commitment, async graph => {
+    const commitmentRow = await graph.read(commitment);
+    const linkedProject = await resolveFirstLinkedRef(graph, commitment, 'project');
+    const projectRef = linkedProject ?? defaultProject ?? null;
+
+    let ownerRef = await resolveFirstLinkedRef(graph, commitment, 'ownerPerson');
+    if (!ownerRef && projectRef) {
+      ownerRef = await resolveFirstLinkedRef(graph, projectRef, 'primaryOwnerPerson');
+    }
+    if (!ownerRef && defaultOwnerPerson) {
+      ownerRef = defaultOwnerPerson;
+    }
+
+    if (projectRef) await graph.read(projectRef);
+    if (ownerRef) await graph.read(ownerRef);
+
+    const commitmentName = commitmentRow.properties?.name || commitment.id;
+    const dueCondition =
+      commitmentRow.properties?.dueCondition ||
+      '请尽快补交交付验证制品或确认承诺调整方案';
+
+    await graph.create(
+      workItem,
+      withCreateTimestamps({
+        id: workItemId,
+        name: `整改与复验：${commitmentName}`.slice(0, 200),
+        status: 'in_progress',
+        description:
+          triageReason ||
+          'Automate 动态分诊生成：针对需整改或受阻承诺的专项修复与复验工作项',
+        dueCondition: '需尽快补交验证制品并重新提审',
+        sourceSystem: 'foundry_automate',
+        sourceId: commitment.id,
+        confirmationState: 'provisional',
+        occurredAt,
+      }),
+    );
+
+    await graph.create(
+      decision,
+      withCreateTimestamps({
+        id: decisionId,
+        name: `承诺受阻裁定：${commitmentName}`.slice(0, 200),
+        status: 'pending',
+        question: dueCondition,
+        affectedScope: '承诺交付整改与关联商业节点收款触发门禁',
+        optionsSummary:
+          '方案1：限期补交验证制品重新提审；方案2：调整范围与商业节点触发条件',
+        sourceSystem: 'foundry_automate',
+        sourceId: commitment.id,
+        confirmationState: 'provisional',
+        occurredAt,
+      }),
+    );
+
+    await linkBatch(graph, [
+      projectRef && { type: 'WorkItemProject', from: workItem, to: projectRef },
+      ownerRef && { type: 'WorkItemOwnerPerson', from: workItem, to: ownerRef },
+      { type: 'WorkItemCommitment', from: workItem, to: commitment },
+      projectRef && { type: 'DecisionProject', from: decision, to: projectRef },
+      ownerRef && { type: 'DecisionDeciderPerson', from: decision, to: ownerRef },
+    ]);
+
+    return {
+      commitmentId: commitment.id,
+      projectId: projectRef?.id ?? null,
+      ownerPersonId: ownerRef?.id ?? null,
+      workItemId,
+      decisionId,
+      occurredAt,
+    };
+  });
+}
+
+function runOpportunityQualificationPlaybook({
+  opportunity,
+  defaultProject,
+  defaultOwnerPerson,
+  playbookVersion = 'playbook-v2',
+}, context) {
+  const occurredAt = context?.now ?? nowIso(context);
+  const baseId = String(opportunity?.id ?? '').replace(/[^A-Za-z0-9._-]/g, '-');
+  const suffix = createHash('sha256')
+    .update(`${baseId}:${occurredAt}:${playbookVersion}`)
+    .digest('hex')
+    .slice(0, 8);
+  const workItemId = `wi-qual-${baseId}-${suffix}`.slice(0, 80);
+  const evidenceId = `ev-qual-${baseId}-${suffix}`.slice(0, 80);
+  const workItem = ref('WorkItem', workItemId);
+  const evidence = ref('Evidence', evidenceId);
+
+  return context.edit(opportunity, async graph => {
+    const oppRow = await graph.read(opportunity);
+    const linkedProject = await resolveFirstLinkedRef(graph, opportunity, 'projects');
+    const projectRef = linkedProject ?? defaultProject ?? null;
+    const orgRef = await resolveFirstLinkedRef(graph, opportunity, 'organization');
+
+    let ownerRef = await resolveFirstLinkedRef(graph, opportunity, 'ownerPerson');
+    if (!ownerRef && projectRef) {
+      ownerRef = await resolveFirstLinkedRef(graph, projectRef, 'primaryOwnerPerson');
+    }
+    if (!ownerRef && defaultOwnerPerson) {
+      ownerRef = defaultOwnerPerson;
+    }
+
+    if (projectRef) await graph.read(projectRef);
+    if (orgRef) await graph.read(orgRef);
+    if (ownerRef) await graph.read(ownerRef);
+
+    const oppName = oppRow.properties?.name || opportunity.id;
+    const stage = oppRow.properties?.stage || 'qualified';
+
+    await graph.create(
+      workItem,
+      withCreateTimestamps({
+        id: workItemId,
+        name: `商机推进核验：${oppName}`.slice(0, 200),
+        status: 'todo',
+        description:
+          'Automate 商机推进手册自动创建：完成客户签约主体核验、SOW 边界梳理与里程碑报价复核',
+        dueCondition: '进入方案/谈判阶段后 5 个工作日内完成范围与法务主体核验',
+        sourceSystem: 'foundry_automate',
+        sourceId: opportunity.id,
+        confirmationState: 'provisional',
+        occurredAt,
+      }),
+    );
+
+    await graph.create(
+      evidence,
+      withCreateTimestamps({
+        id: evidenceId,
+        name: `商机阶段推进记录（${stage}）：${oppName}`.slice(0, 200),
+        kind: 'outreach_activity',
+        sourceRef: `automate://playbook/opportunity-qualification/${playbookVersion}`,
+        sourceVersion: playbookVersion,
+        occurredAt,
+        sourceSystem: 'foundry_automate',
+        sourceId: opportunity.id,
+        confirmationState: 'provisional',
+        notes:
+          '商机进入 qualified/proposal/negotiation 阶段触发 Automate Playbook 自动创建推进检查项',
+      }),
+    );
+
+    await linkBatch(graph, [
+      projectRef && { type: 'WorkItemProject', from: workItem, to: projectRef },
+      ownerRef && { type: 'WorkItemOwnerPerson', from: workItem, to: ownerRef },
+      { type: 'EvidenceOpportunity', from: evidence, to: opportunity },
+      orgRef && { type: 'EvidenceOrganization', from: evidence, to: orgRef },
+      ownerRef && { type: 'EvidenceSalesOwner', from: evidence, to: ownerRef },
+    ]);
+
+    return {
+      opportunityId: opportunity.id,
+      projectId: projectRef?.id ?? null,
+      ownerPersonId: ownerRef?.id ?? null,
+      workItemId,
+      evidenceId,
+      occurredAt,
+    };
+  });
+}
+
+function dismissCommunicationIntake({
+  intake, decision, expectedIntakeRevision, expectedDecisionRevision, disposition,
+}, context) {
+  return context.edit(intake, async graph => {
+    if (disposition !== 'private_only' && disposition !== 'no_action') throw new Error('不支持的归类');
+    const intakeRow = await graph.read(intake);
+    const decisionRow = await graph.read(decision);
+    if (intakeRow.revision !== expectedIntakeRevision || decisionRow.revision !== expectedDecisionRevision) {
+      throw new Error('记录已变化，请更新卡片');
+    }
+    if (intakeRow.properties.triageState !== 'decision_escalated' ||
+        !['pending', 'decided'].includes(decisionRow.properties.status)) throw new Error('记录不再等待归类');
+    const linked = await graph.follow(intake, 'escalatedDecision');
+    if (linked.length !== 1 || linked[0]?.ref?.id !== decision.id) throw new Error('沟通和待决事项不是同一条关联');
+    const siblings = await graph.follow(decision, 'sourceIntakes');
+    const hasOtherOpen = siblings.some(row => row.ref.id !== intake.id && row.properties.triageState === 'decision_escalated');
+    const privateOnly = disposition === 'private_only';
+    const outcome = privateOnly ? '私人事项，退出公司经营处理' : '无需处理：结束本次会诊';
+    const ts = nowIso();
+    await graph.edit(intake, expectedIntakeRevision, compact({
+      triageState: 'archived_noise', triageOutcome: outcome, aipConsultationStatus: 'dismissed',
+      ...(privateOnly ? { relationshipClass: 'personal', sellerSide: false, actionableSales: false } : {}),
+      updatedAt: ts,
+    }));
+    if (!hasOtherOpen && decisionRow.properties.status === 'pending') {
+      await graph.edit(decision, expectedDecisionRevision, compact({
+        status: 'decided', decisionOutcome: outcome, rationale: '操作者核对后明确归类',
+        decidedAt: ts, decidedBy: actorId(context), updatedAt: ts,
+      }));
+    }
   });
 }
 
@@ -2288,130 +2616,7 @@ function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agen
   }
 }
 
-function recordCompanyScheduleEvent({
-  dedupeKey,
-  name,
-  eventKind,
-  startAt,
-  endAt,
-  sourceChannel,
-  ownerPerson,
-  status,
-  location,
-  agendaSummary,
-  dataScope,
-  organization,
-  opportunity,
-  project,
-  commitment,
-  sourceIntake,
-  ...provenance
-}, context) {
-  assertValidCompanyScheduleFields({ name, startAt, endAt, location, agendaSummary });
-  const eventId = makeScheduleEventId(dedupeKey);
-  const scheduleEvent = ref('ScheduleEvent', eventId);
-
-  return context.edit(scheduleEvent, async graph => {
-    await graph.read(ownerPerson);
-    if (organization) await graph.read(organization);
-    if (opportunity) {
-      await graph.read(opportunity);
-      if (organization) {
-        const oppOrgs = await graph.follow(opportunity, 'organization');
-        if (oppOrgs.length > 0 && !oppOrgs.some(item => item.ref.id === organization.id)) {
-          throw new Error('公司行程关联的商机与组织归属不一致');
-        }
-      }
-    }
-    if (project) await graph.read(project);
-    if (commitment) await graph.read(commitment);
-    if (sourceIntake) await graph.read(sourceIntake);
-
-    const [prior] = await graph.queryAll({ type: 'ScheduleEvent', where: { id: eventId } });
-    if (prior) {
-      // Idempotent enrichment & non-terminal reschedule: update schedule time/location/agenda & missing links without violating Machinery
-      const patch = {};
-      if (!SCHEDULE_EVENT_TERMINAL_STATUSES.has(prior.properties.status)) {
-        if (startAt && Date.parse(startAt) !== Date.parse(prior.properties.startAt)) patch.startAt = startAt;
-        if (endAt && Date.parse(endAt) !== Date.parse(prior.properties.endAt)) patch.endAt = endAt;
-        if (location && location !== prior.properties.location) patch.location = location;
-        if (agendaSummary && agendaSummary !== prior.properties.agendaSummary) patch.agendaSummary = agendaSummary;
-      }
-      if (Object.keys(patch).length > 0) {
-        await graph.edit(scheduleEvent, prior.revision, withUpdatedAt(patch));
-      }
-      const ensureLink = async (linkType, linkName, targetRef) => {
-        if (!targetRef) return;
-        const existing = await graph.follow(scheduleEvent, linkName);
-        if (!existing.some(item => item.ref.id === targetRef.id)) {
-          await replaceSingleLink(graph, linkType, linkName, scheduleEvent, targetRef);
-        }
-      };
-      await ensureLink('ScheduleEventOrganization', 'organization', organization);
-      await ensureLink('ScheduleEventOpportunity', 'opportunity', opportunity);
-      await ensureLink('ScheduleEventProject', 'project', project);
-      await ensureLink('ScheduleEventCommitment', 'commitment', commitment);
-      await ensureLink('ScheduleEventIntake', 'sourceIntake', sourceIntake);
-      return;
-    }
-
-    const effectiveStatus = status ?? 'confirmed';
-    await graph.create(scheduleEvent, withCreateTimestamps({
-      id: eventId,
-      name: name.trim(),
-      eventKind,
-      status: effectiveStatus,
-      startAt,
-      endAt,
-      location,
-      agendaSummary,
-      sourceChannel,
-      calendarSyncState: 'pending',
-      dataScope: dataScope ?? 'company_internal',
-      dedupeKey,
-      sourceSystem: provenance.sourceSystem ?? sourceChannel,
-      sourceId: provenance.sourceId ?? dedupeKey,
-      sourceVersion: provenance.sourceVersion,
-      occurredAt: provenance.occurredAt ?? startAt,
-      confirmationState: provenance.confirmationState ?? 'provisional',
-    }));
-
-    await linkBatch(graph, [
-      { type: 'ScheduleEventOwner', from: scheduleEvent, to: ownerPerson },
-      organization && { type: 'ScheduleEventOrganization', from: scheduleEvent, to: organization },
-      opportunity && { type: 'ScheduleEventOpportunity', from: scheduleEvent, to: opportunity },
-      project && { type: 'ScheduleEventProject', from: scheduleEvent, to: project },
-      commitment && { type: 'ScheduleEventCommitment', from: scheduleEvent, to: commitment },
-      sourceIntake && { type: 'ScheduleEventIntake', from: scheduleEvent, to: sourceIntake },
-    ]);
-  });
-}
-
-function markScheduleEventSynced({
-  scheduleEvent,
-  expectedRevision,
-  externalCalendarProvider,
-  externalCalendarEventId,
-  calendarSyncState = 'synced',
-}, context) {
-  return context.edit(scheduleEvent, async graph => {
-    const row = await graph.read(scheduleEvent);
-    if (calendarSyncState === 'synced' && !String(externalCalendarEventId ?? '').trim()) {
-      throw new Error('标记为 synced 时必须提供外部日历事件 ID（externalCalendarEventId）');
-    }
-    const currentStatus = row.properties.status;
-    const nextStatus =
-      calendarSyncState === 'synced' && (currentStatus === 'tentative' || currentStatus === 'confirmed')
-        ? 'synced'
-        : undefined;
-    await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt({
-      externalCalendarProvider,
-      externalCalendarEventId: externalCalendarEventId?.trim() || undefined,
-      calendarSyncState,
-      ...(nextStatus ? { status: nextStatus } : {}),
-    }));
-  });
-}
+// RecordCompanyScheduleEvent & MarkScheduleEventSynced retired in v0.7.0 — replaced by Foundry native D1 Pipeline (`schedule-events-pipeline` -> `ScheduleEventSource` -> `Indexing (user_wins)`).
 
 async function canUpdateScheduleEventStatus({ scheduleEvent, status, startAt, endAt }, { objects }) {
   const row = await objects.read(scheduleEvent);
@@ -2578,6 +2783,7 @@ const TIER1_SELF_OPERATIONS = new Set([
 ]);
 
 const TIER2_HITL_OPERATIONS = new Set([
+  'task_update',
   'calendar_invite',
   'mail_send',
   'im_send',
@@ -2586,7 +2792,7 @@ const TIER2_HITL_OPERATIONS = new Set([
 
 const CONNECTOR_ALLOWED_OPS = new Map([
   ['feishu_calendar', new Set(['calendar_create', 'calendar_update', 'calendar_delete', 'calendar_invite'])],
-  ['feishu_task', new Set(['task_create', 'task_complete', 'task_reopen'])],
+  ['feishu_task', new Set(['task_create', 'task_complete', 'task_reopen', 'task_update'])],
   ['feishu_mail', new Set(['mail_draft', 'mail_send'])],
   ['feishu_im', new Set(['im_send'])],
   ['feishu_docs', new Set(['doc_create'])],
@@ -2795,6 +3001,31 @@ function stageExternalDispatch({
   });
 }
 
+function updateExternalDispatchDraft({
+  dispatch,
+  expectedRevision,
+  connector,
+  operation,
+  targetSummary,
+  payloadJson,
+}, context) {
+  return context.edit(dispatch, async graph => {
+    const row = await graph.read(dispatch);
+    if (!['pending_approval', 'draft'].includes(row.properties.status)) {
+      throw new Error(`外部动作单状态为 ${row.properties.status}，仅允许编辑 pending_approval / draft 草稿`);
+    }
+    if (payloadJson !== undefined) {
+      JSON.parse(payloadJson); // validate JSON syntax
+    }
+    await graph.edit(dispatch, expectedRevision, withUpdatedAt(compact({
+      connector,
+      operation,
+      targetSummary,
+      payloadJson,
+    })));
+  });
+}
+
 async function canApproveExternalDispatch({ dispatch }, { objects }) {
   const row = await objects.read(dispatch);
   return row.properties.status === 'pending_approval';
@@ -2898,6 +3129,115 @@ function recordExternalDispatchReceipt({
           status: 'cancelled',
           calendarSyncState: 'skipped',
         }));
+      }
+    }
+
+    // P1/P2 Auto-Hook: when an outbound mail_send / im_send (or linked cross-channel follow-up task_create) succeeds, update or create OutreachThread & close SalesCollateralRequest
+    if (
+      status === 'dispatched' &&
+      (row.properties.operation === 'mail_send' ||
+        row.properties.operation === 'im_send' ||
+        row.properties.operation === 'task_create')
+    ) {
+      const nowIso = new Date().toISOString();
+      const [linkedThread] = await graph.follow(dispatch, 'outreachThread');
+      const [ownerPerson] = await graph.follow(dispatch, 'ownerPerson');
+      const [linkedOrg] = await graph.follow(dispatch, 'organization');
+      const [linkedOpp] = await graph.follow(dispatch, 'opportunity');
+
+      if (linkedThread) {
+        const tp = linkedThread.properties;
+        const nextAttempts = Number(tp.followUpAttemptCount ?? 0) + 1;
+        const cadenceDays = tp.cadenceStage === 'd1_receipt_check'
+          ? 2
+          : tp.cadenceStage === 'd3_nudge'
+            ? 5
+            : tp.cadenceStage === 'd7_value_add'
+              ? 7
+              : 5;
+        const nextFollowUpAt = new Date(Date.now() + cadenceDays * 86400_000).toISOString();
+        await graph.edit(linkedThread.ref, linkedThread.revision, withUpdatedAt({
+          replyState: 'follow_up_sent',
+          direction: tp.lastInboundAt ? 'bidirectional' : 'outbound',
+          lastOutboundAt: nowIso,
+          followUpAttemptCount: nextAttempts,
+          nextFollowUpAt,
+        }));
+      } else if (ownerPerson && (row.properties.operation === 'mail_send' || row.properties.operation === 'im_send')) {
+        const ch = row.properties.connector === 'gws_gmail'
+          ? 'gmail'
+          : row.properties.connector === 'feishu_mail'
+            ? 'feishu_mail'
+            : 'feishu_im';
+        const threadRef = String(externalResourceId || row.ref.id).slice(0, 200);
+        const threadId = 'outreach-' + salesKey([ch, threadRef]).slice(0, 20);
+        const threadObjRef = ref('OutreachThread', threadId);
+        const [priorThread] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
+        if (!priorThread) {
+          const contactPool = [];
+          if (linkedOpp) {
+            const [pc] = await graph.follow(linkedOpp.ref, 'primaryContact').catch(() => []);
+            if (pc) contactPool.push(pc);
+          }
+          if (linkedOrg) {
+            const people = await graph.follow(linkedOrg.ref, 'people').catch(() => []);
+            for (const p of people) {
+              if (!contactPool.some(x => x.ref.id === p.ref.id)) contactPool.push(p);
+            }
+          }
+          let recipientHint = '';
+          try {
+            const parsedPayload = JSON.parse(row.properties.payloadJson || '{}');
+            if (Array.isArray(parsedPayload.to)) recipientHint = parsedPayload.to.join(',');
+          } catch {}
+          const profile = detectOutreachProfile({
+            channel: ch,
+            subject: row.properties.name,
+            lastMessageSummary: row.properties.targetSummary,
+            targetRecipientHint: recipientHint,
+            contacts: contactPool,
+          });
+          const initialWaitDays = profile.isProposalOrPersonalEmail ? 1 : 3;
+          await graph.create(threadObjRef, withCreateTimestamps({
+            id: threadId,
+            name: `${row.properties.targetSummary} · ${ch}`.slice(0, 500),
+            channel: ch,
+            threadRef,
+            peerLabel: (linkedOrg?.properties.name || row.properties.targetSummary || '外联对象').slice(0, 200),
+            peerFingerprint: 'peer-' + salesKey([ch, linkedOrg?.ref.id || row.properties.targetSummary]).slice(0, 16),
+            subject: row.properties.name.slice(0, 500),
+            direction: 'outbound',
+            replyState: 'awaiting_reply',
+            cadenceStage: 'initial',
+            lastOutboundAt: nowIso,
+            followUpAttemptCount: 0,
+            nextFollowUpAt: new Date(Date.now() + initialWaitDays * 86400_000).toISOString(),
+            lastMessageSummary: row.properties.targetSummary.slice(0, 1800),
+            dataScope: row.properties.dataScope ?? 'company_internal',
+            sourceSystem: row.properties.connector,
+            sourceId: row.ref.id,
+            occurredAt: nowIso,
+            confirmationState: 'confirmed',
+          }));
+          await linkBatch(graph, [
+            { type: 'OutreachThreadOwner', from: threadObjRef, to: ownerPerson.ref },
+            linkedOrg && { type: 'OutreachThreadOrganization', from: threadObjRef, to: linkedOrg.ref },
+            linkedOpp && { type: 'OutreachThreadOpportunity', from: threadObjRef, to: linkedOpp.ref },
+            { type: 'ExternalDispatchOutreachThread', from: dispatch, to: threadObjRef },
+          ]);
+        }
+      }
+
+      if (row.properties.operation === 'mail_send' || row.properties.operation === 'im_send') {
+        const linkedColReqs = await graph.follow(dispatch, 'collateralRequests');
+        for (const colReq of linkedColReqs) {
+          if (colReq.properties.status !== 'delivered' && colReq.properties.status !== 'rejected') {
+            await graph.edit(colReq.ref, colReq.revision, withUpdatedAt({
+              status: 'delivered',
+              confirmationState: 'confirmed',
+            }));
+          }
+        }
       }
     }
   });
@@ -3057,6 +3397,215 @@ async function reportDispatchReceipt(callbackMeta, { status, externalResourceId,
   }
 }
 
+function resolveVaultRecipients(args = {}, homeDir) {
+  const PLACEHOLDER_RE = /^(?:待补|pending|tbd|unknown|none|n\/a|未配置|person-|org-)/i;
+  const rawList = Array.isArray(args.to) ? args.to : (args.to ? [args.to] : []);
+  const cleanEmails = rawList
+    .map(v => String(v ?? '').trim())
+    .filter(v => v && v.includes('@') && !PLACEHOLDER_RE.test(v));
+  if (cleanEmails.length > 0) return cleanEmails;
+
+  // Lookup verified external address in local 0600 Reachability Vault (never exposed to LLM)
+  const vaultPath = join(homeDir || process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company'), 'state', 'contact-routing-vault.json');
+  try {
+    if (!existsSync(vaultPath)) return [];
+    const vault = JSON.parse(readFileSync(vaultPath, 'utf8'));
+    const entries = Array.isArray(vault?.contacts) ? vault.contacts : [];
+    const hints = [
+      ...rawList.map(v => String(v ?? '').trim().toLowerCase()),
+      String(args.personId ?? '').trim().toLowerCase(),
+      String(args.organizationId ?? '').trim().toLowerCase(),
+      String(args.peerLabel ?? '').trim().toLowerCase(),
+      String(args.subject ?? '').trim().toLowerCase(),
+    ].filter(Boolean);
+    for (const entry of entries) {
+      const email = String(entry?.email ?? '').trim();
+      if (!email || !email.includes('@')) continue;
+      const keys = [
+        entry.personId,
+        entry.organizationId,
+        entry.name,
+        entry.orgName,
+        ...(entry.aliases ?? []),
+      ].filter(Boolean).map(k => String(k).trim().toLowerCase());
+      if (keys.some(k => k.length >= 2 && hints.some(h => h === k || h.includes(k)))) {
+        return [email];
+      }
+    }
+  } catch {
+    // Vault unavailable
+  }
+  return [];
+}
+
+async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, subject, body, externalResourceId }, signal) {
+  if (!callbackMeta || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') return;
+  const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || callbackMeta.gatewayUrl || '').replace(/\/+$/, '');
+  const token = resolveCallbackOperatorToken(callbackMeta.homeDir);
+  if (!gatewayUrl || !token) return;
+
+  const gwPost = async (path, payload) => {
+    const r = await fetch(`${gatewayUrl}${path}`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    return r.ok ? r.json() : null;
+  };
+
+  try {
+    const primaryRecipient = String(toList?.[0] ?? '外部联系人').trim();
+    const nowIso = new Date().toISOString();
+    const summaryText = String(body ?? subject ?? '').replace(/\s+/g, ' ').slice(0, 240);
+
+    // 1. Inspect the dispatched ExternalDispatch and its linked Organization / Opportunity / source OutreachThread
+    let existingThread = null;
+    let linkedOrgRef;
+    let linkedOppRef;
+    if (callbackMeta.dispatchId) {
+      const dRes = await gwPost('/ontology/query', {
+        query: { type: 'ExternalDispatch', where: { id: callbackMeta.dispatchId } },
+      });
+      const dispatchRow = dRes?.items?.[0];
+      if (dispatchRow) {
+        const [orgRes, oppRes] = await Promise.all([
+          gwPost('/ontology/query', { query: { type: 'Organization', from: { object: dispatchRow.ref, link: 'organization' } } }).catch(() => null),
+          gwPost('/ontology/query', { query: { type: 'Opportunity', from: { object: dispatchRow.ref, link: 'opportunity' } } }).catch(() => null),
+        ]);
+        if (orgRes?.items?.[0]?.ref) linkedOrgRef = orgRes.items[0].ref;
+        if (oppRes?.items?.[0]?.ref) linkedOppRef = oppRes.items[0].ref;
+
+        // Direct match if dispatch was staged by OutreachFollowUpProposalWorkflow (sourceId = thread.id)
+        const srcId = String(dispatchRow.properties?.sourceId ?? '');
+        if (srcId.startsWith('outreach-')) {
+          const tRes = await gwPost('/ontology/query', { query: { type: 'OutreachThread', where: { id: srcId } } });
+          if (tRes?.items?.[0]) existingThread = tRes.items[0];
+        }
+        // Fallback match: open OutreachThread linked to the same Organization on the same channel
+        if (!existingThread && linkedOrgRef) {
+          const tRes = await gwPost('/ontology/query', {
+            query: { type: 'OutreachThread', from: { object: linkedOrgRef, link: 'outreachThreads' } },
+          }).catch(() => null);
+          existingThread =
+            (tRes?.items ?? []).find(
+              t =>
+                t.properties.channel === channel &&
+                ['awaiting_reply', 'follow_up_due', 'follow_up_proposed', 'follow_up_sent'].includes(t.properties.replyState),
+            ) ?? null;
+        }
+      }
+    }
+
+    // 2. If updating an existing OutreachThread, reuse its EXACT (channel, threadRef) and omit forceReplyState
+    //    so upsertOutreachThread transitions follow_up_proposed -> follow_up_sent, increments followUpAttemptCount,
+    //    and advances nextFollowUpAt cleanly WITHOUT creating a duplicate thread!
+    if (existingThread) {
+      const ep = existingThread.properties;
+      await gwPost('/ontology/actions', {
+        action: 'UpsertOutreachThread',
+        requestId: `eff-outreach-upd-${callbackMeta.dispatchId}-${Date.now()}`,
+        input: compact({
+          channel: ep.channel,
+          threadRef: ep.threadRef,
+          name: ep.name,
+          peerLabel: ep.peerLabel || primaryRecipient.slice(0, 120),
+          peerFingerprint: ep.peerFingerprint,
+          subject: String(subject || ep.subject || '商务跟进').slice(0, 240),
+          direction: ep.direction === 'bidirectional' ? 'bidirectional' : 'outbound',
+          lastOutboundAt: nowIso,
+          lastMessageSummary: summaryText || ep.lastMessageSummary,
+          targetRecipientHint: primaryRecipient.slice(0, 200),
+          ownerPerson: { type: 'Person', id: 'person-sonic' },
+          organization: linkedOrgRef,
+          opportunity: linkedOppRef,
+          occurredAt: nowIso,
+        }),
+      });
+      return;
+    }
+
+    // 3. Brand-new outbound email (not tied to an existing OutreachThread): create a clean tracked thread
+    const threadRef = externalResourceId
+      ? `${channel}-${String(externalResourceId).slice(0, 60)}`
+      : `${channel}-${salesKey([primaryRecipient, subject]).slice(0, 24)}`;
+    await gwPost('/ontology/actions', {
+      action: 'UpsertOutreachThread',
+      requestId: `eff-outreach-new-${callbackMeta.dispatchId}-${Date.now()}`,
+      input: compact({
+        channel,
+        threadRef: threadRef.replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 120),
+        name: `${primaryRecipient} · ${channel} · ${String(subject ?? '跟进').slice(0, 120)}`,
+        peerLabel: primaryRecipient.slice(0, 120),
+        peerFingerprint: `peer-${salesKey([channel, primaryRecipient.toLowerCase()]).slice(0, 16)}`,
+        subject: String(subject ?? '商务跟进').slice(0, 240),
+        direction: 'outbound',
+        lastOutboundAt: nowIso,
+        lastMessageSummary: summaryText,
+        targetRecipientHint: primaryRecipient.slice(0, 200),
+        ownerPerson: { type: 'Person', id: 'person-sonic' },
+        organization: linkedOrgRef,
+        opportunity: linkedOppRef,
+        occurredAt: nowIso,
+      }),
+    });
+  } catch {
+    // Non-fatal; next intake sync will also reconcile
+  }
+}
+
+async function executeBoundFeishuWorkItemCompletion({ workItem, guid }, { signal }) {
+  if (workItem?.type !== 'WorkItem' || typeof guid !== 'string' ||
+      guid !== approvedFeishuTaskGuid(workItem.id)) return 'canceled';
+
+  const gateway = new URL(process.env.MDN_EFFECT_CALLBACK_URL || 'http://127.0.0.1:4780');
+  if (gateway.protocol !== 'http:' || gateway.hostname !== '127.0.0.1' ||
+      gateway.username || gateway.password) throw new Error('飞书回写只允许核验本机 Foundry');
+  const token = resolveCallbackOperatorToken(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
+  if (!token) throw new Error('飞书回写缺少工作项回读凭证');
+  const isCurrentBinding = async () => {
+    const response = await fetch(new URL('/ontology/query', gateway), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ query: { type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: guid }, limit: 2 } }),
+      redirect: 'error',
+      signal,
+    });
+    if (!response.ok) throw new Error('飞书回写无法核验工作项');
+    const { items } = await response.json();
+    if (!Array.isArray(items)) throw new Error('工作项回读格式无效');
+    return items.length === 1 && items[0].ref?.type === workItem.type && items[0].ref?.id === workItem.id &&
+      items[0].properties?.sourceSystem === 'feishu_task' && items[0].properties?.sourceId === guid &&
+      items[0].properties?.status === 'done';
+  };
+
+  const runFeishu = async args => parseJsonBestEffort((await execFileAsync('lark-cli', [
+    'task', ...args, '--as', 'user', '--format', 'json',
+  ], { env: buildConnectorExecEnv(), timeout: 9000, signal })).stdout);
+  const readCompletion = async () => {
+    const result = await runFeishu(['tasks', 'get', '--params', JSON.stringify({ task_guid: guid })]);
+    const task = result?.data?.task;
+    const completion = String(task?.completed_at ?? '');
+    if (result?.ok !== true || task?.guid?.toLowerCase() !== guid || !/^(0|[1-9][0-9]*)$/.test(completion)) {
+      throw new Error('飞书未返回原任务的有效完成状态');
+    }
+    return completion !== '0';
+  };
+
+  if (!await isCurrentBinding()) return 'canceled';
+  if (await readCompletion()) return;
+  if (guid !== approvedFeishuTaskGuid(workItem.id) || !await isCurrentBinding()) return 'canceled';
+  // Confirm through the original task even if the command lost its response.
+  try {
+    await runFeishu(['+complete', '--task-id', guid]);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (await readCompletion()) return;
+    throw error;
+  }
+  if (!await readCompletion()) throw new Error('飞书原任务未确认完成');
+}
+
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
   const { operation, args = {}, callback } = payload ?? {};
   const env = buildConnectorExecEnv();
@@ -3114,6 +3663,7 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       cliArgs = ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
       break;
     }
+    case 'task_update': break;
     case 'mail_draft':
     case 'mail_send': {
       cliArgs = [
@@ -3121,12 +3671,16 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
         '--subject', String(args.subject ?? ''),
         '--body', String(args.body ?? ''),
       ];
-      const toList = Array.isArray(args.to) ? args.to : (args.to ? [args.to] : []);
-      for (const addr of toList) cliArgs.push('--to', String(addr));
+      const resolvedTo = resolveVaultRecipients(args, callback?.homeDir);
+      if (operation === 'mail_send' && resolvedTo.length === 0) {
+        throw new Error('收件人邮箱未配置，请在 CRM 驾驶舱（http://127.0.0.1:4780/crm-console）补充触达邮箱后再发送');
+      }
+      for (const addr of resolvedTo) cliArgs.push('--to', String(addr));
       const ccList = Array.isArray(args.cc) ? args.cc : (args.cc ? [args.cc] : []);
       for (const addr of ccList) cliArgs.push('--cc', String(addr));
       if (operation === 'mail_send') cliArgs.push('--confirm-send');
       cliArgs.push('--format', 'json');
+      args._resolvedTo = resolvedTo;
       break;
     }
     case 'im_send': {
@@ -3167,6 +3721,35 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
   }
 
   try {
+    if (operation === 'task_update') {
+      const taskId = String(args.taskId ?? '').toLowerCase();
+      const summary = String(args.summary ?? '').trim();
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(taskId) ||
+          !summary || summary.length > 500 || typeof args.expectedSummary !== 'string' || !args.expectedSummary.trim() ||
+          Object.keys(args).some(k => !['taskId', 'summary', 'expectedSummary'].includes(k))) {
+        throw new Error('飞书待办标题回写缺少精确 GUID、预期标题或新标题');
+      }
+      const run = async argv => parseJsonBestEffort((await execFileAsync('lark-cli', argv, {
+        env, timeout: 15_000, signal, maxBuffer: 1024 * 1024,
+      })).stdout);
+      const read = async () => {
+        const r = await run(['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: taskId }), '--format', 'json']);
+        const row = r?.data?.task;
+        if (r?.ok !== true || row?.guid?.toLowerCase() !== taskId || typeof row.summary !== 'string' ||
+            !['0', 0].includes(row.completed_at)) throw new Error('未读回同一条开放飞书待办');
+        return row;
+      };
+      const before = await read();
+      if (before.summary !== summary) {
+        if (before.summary !== args.expectedSummary) throw new Error('飞书待办已有其他更新，不覆盖');
+        const write = await run(['task', '+update', '--as', 'user', '--task-id', taskId, '--summary', summary, '--format', 'json']);
+        if (write?.ok !== true || (await read()).summary !== summary) throw new Error('飞书待办标题回写未通过核验');
+      }
+      await reportDispatchReceipt(callback, {
+        status: 'dispatched', externalResourceId: taskId, dispatchReceipt: 'Feishu open-task title readback verified',
+      }, signal);
+      return 'completed';
+    }
     const { stdout } = await execFileAsync('lark-cli', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
     const parsed = parseJsonBestEffort(stdout);
     const resourceId =
@@ -3189,6 +3772,15 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       externalResourceId: String(resourceId),
       dispatchReceipt: `Feishu ${operation} succeeded (${String(resourceId)})`,
     }, signal);
+    if (operation === 'mail_send') {
+      await syncDispatchedOutreachThread(callback, {
+        channel: 'feishu_mail',
+        toList: args._resolvedTo || (Array.isArray(args.to) ? args.to : [args.to]),
+        subject: args.subject,
+        body: args.body,
+        externalResourceId: resourceId,
+      }, signal);
+    }
     return 'completed';
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3275,7 +3867,12 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
       break;
     }
     case 'mail_send': {
-      const raw = buildRawRfc2822Email(args);
+      const resolvedTo = resolveVaultRecipients(args, callback?.homeDir);
+      if (resolvedTo.length === 0) {
+        throw new Error('Gmail 收件人邮箱未配置，请在 CRM 驾驶舱补充触达邮箱后再发送');
+      }
+      args._resolvedTo = resolvedTo;
+      const raw = buildRawRfc2822Email({ ...args, to: resolvedTo });
       cliArgs = [
         bridgePath, 'gmail', 'users', 'messages', 'send',
         '--params', JSON.stringify({ userId: 'me' }),
@@ -3323,6 +3920,15 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
       externalResourceId: String(resourceId),
       dispatchReceipt: `GWS ${operation} succeeded (${String(resourceId)})`,
     }, signal);
+    if (operation === 'mail_send') {
+      await syncDispatchedOutreachThread(callback, {
+        channel: 'gmail',
+        toList: args._resolvedTo || (Array.isArray(args.to) ? args.to : [args.to]),
+        subject: args.subject,
+        body: args.body,
+        externalResourceId: resourceId,
+      }, signal);
+    }
     return 'completed';
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -3335,7 +3941,1649 @@ async function executeGwsConnectorEffect(payload, { idempotencyKey, signal }) {
 }
 
 // ---------------------------------------------------------------------------
-// Foundry 0.10.0 Native AIP AgentDriver (OpenAI-Compatible / DeepSeek 4.1 Flash)
+// P1: OutreachThread Tracking, Silence Scanning & Cognitive Follow-Up Scenarios
+// ---------------------------------------------------------------------------
+
+function resolveForgeSalesDir() {
+  if (process.env.FORGE_SALES_DIR) return resolve(process.env.FORGE_SALES_DIR);
+  if (process.env.MDN_FORGE_SALES_DIR) return resolve(process.env.MDN_FORGE_SALES_DIR);
+  const relativeSalesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../sales');
+  if (existsSync(relativeSalesDir)) return relativeSalesDir;
+  return join(homedir(), 'Documents', 'Forge', 'sales');
+}
+
+const FORGE_SALES_DIR = resolveForgeSalesDir();
+const GENERATED_DECKS_DIR = join(process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company'), 'generated-decks');
+
+function addDaysIso(baseIso, days) {
+  const baseMs = Number.isFinite(Date.parse(baseIso)) ? Date.parse(baseIso) : Date.now();
+  return new Date(baseMs + days * 86400_000).toISOString();
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const PERSONAL_EMAIL_RE = /@(?:qq|163|126|foxmail|gmail|icloud|outlook|hotmail|sina|sohu|yeah)\.com\b/i;
+const PROPOSAL_OUTREACH_RE = /(?:提案|方案|报价|公司介绍|简介|pitch\s*deck|proposal|quotation|quote|deck|\.pdf\b|附件)/i;
+
+function detectOutboundLanguage({ subject, lastMessageSummary, peerLabel }) {
+  // Strip our own internal Chinese metadata prefixes before inspecting counterpart language
+  const cleaned = `${subject ?? ''} ${lastMessageSummary ?? ''}`
+    .replace(/\[(?:主题|时间|发件|收件|邮件已脱敏|链接已脱敏|邮箱已脱敏)\]/g, ' ')
+    .replace(/商机跟进提醒[：:]/g, ' ')
+    .trim();
+  const cjkCount = (cleaned.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinWords = (cleaned.match(/\b[A-Za-z]{2,}\b/g) ?? []).length;
+  const latinChars = (cleaned.match(/[A-Za-z]/g) ?? []).length;
+  const peerAsciiOnly = Boolean(peerLabel && /^[A-Za-z0-9\s.,'&_-]+$/.test(String(peerLabel).trim()));
+  if (latinWords >= 4 && cjkCount === 0) return 'en';
+  if (latinWords >= 6 && latinChars > cjkCount * 4) return 'en';
+  if (peerAsciiOnly && latinWords >= 3 && cjkCount <= 3) return 'en';
+  return 'zh';
+}
+
+function detectOutreachProfile({ channel, subject, lastMessageSummary, targetRecipientHint, contacts = [] }) {
+  const isEmail = channel === 'feishu_mail' || channel === 'gmail';
+  const textBlob = `${subject ?? ''} ${lastMessageSummary ?? ''}`;
+  const isProposalContent = PROPOSAL_OUTREACH_RE.test(textBlob);
+  const contactRefs = contacts.map(c => String(c?.properties?.channelRef ?? c?.channelRef ?? '')).join(' ');
+  const recipientBlob = `${targetRecipientHint ?? ''} ${contactRefs}`;
+  const isPersonalEmail = PERSONAL_EMAIL_RE.test(recipientBlob) || /personal-email=/i.test(contactRefs);
+  const hasWechatChannel = contacts.some(c => /\bwechat\b|wxid_/i.test(String(c?.properties?.channelRef ?? c?.channelRef ?? '')));
+  const primaryContact = contacts[0] ?? null;
+  return {
+    isEmail,
+    isProposalContent,
+    isPersonalEmail,
+    isProposalOrPersonalEmail: isEmail && (isProposalContent || isPersonalEmail),
+    hasWechatChannel,
+    primaryContactName: primaryContact?.properties?.name ?? primaryContact?.name ?? null,
+    primaryContactChannelRef: primaryContact?.properties?.channelRef ?? primaryContact?.channelRef ?? null,
+  };
+}
+
+async function reconcileOutreachThreadInGraph(graph, {
+  channel,
+  threadRef,
+  name,
+  peerLabel,
+  peerFingerprint,
+  subject,
+  direction,
+  lastOutboundAt,
+  lastInboundAt,
+  lastMessageSummary,
+  targetRecipientHint,
+  ownerPerson,
+  organization,
+  opportunity,
+  latestIntake,
+  forceReplyState,
+  dataScope,
+  sourceSystem,
+  sourceId,
+  occurredAt,
+}) {
+  const threadId = 'outreach-' + salesKey([channel, threadRef]).slice(0, 20);
+  const threadObjRef = ref('OutreachThread', threadId);
+  const nowIso = occurredAt || new Date().toISOString();
+
+  await graph.read(ownerPerson);
+  if (organization) await graph.read(organization);
+  if (opportunity) await graph.read(opportunity);
+  if (latestIntake) await graph.read(latestIntake);
+
+  const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
+
+  const effOutbound = lastOutboundAt || (direction === 'outbound' ? nowIso : prior?.properties.lastOutboundAt);
+  const effInbound = lastInboundAt || (direction === 'inbound' ? nowIso : prior?.properties.lastInboundAt);
+  const outMs = effOutbound ? Date.parse(effOutbound) : 0;
+  const inMs = effInbound ? Date.parse(effInbound) : 0;
+
+  let replyState = forceReplyState;
+  let cadenceStage = prior?.properties.cadenceStage ?? 'initial';
+  let nextFollowUpAt = prior?.properties.nextFollowUpAt;
+  let attempts = Number(prior?.properties.followUpAttemptCount ?? 0);
+
+  if (!replyState) {
+    if (inMs > 0 && inMs >= outMs) {
+      replyState = 'replied';
+      cadenceStage = 'completed';
+      nextFollowUpAt = undefined;
+    } else if (outMs > 0) {
+      if (prior && prior.properties.replyState === 'follow_up_proposed') {
+        replyState = 'follow_up_sent';
+        attempts += 1;
+      } else if (prior && ['follow_up_due', 'follow_up_proposed'].includes(prior.properties.replyState) && prior.properties.lastOutboundAt === effOutbound) {
+        replyState = prior.properties.replyState;
+      } else {
+        replyState = attempts > 0 ? 'follow_up_sent' : 'awaiting_reply';
+      }
+      const contactPool = [];
+      if (opportunity) {
+        const [pc] = await graph.follow(opportunity, 'primaryContact').catch(() => []);
+        if (pc) contactPool.push(pc);
+      }
+      if (organization) {
+        const people = await graph.follow(organization, 'people').catch(() => []);
+        for (const p of people) {
+          if (!contactPool.some(x => x.ref.id === p.ref.id)) contactPool.push(p);
+        }
+      }
+      const profile = detectOutreachProfile({
+        channel,
+        subject,
+        lastMessageSummary: lastMessageSummary ?? prior?.properties.lastMessageSummary,
+        targetRecipientHint: targetRecipientHint ?? prior?.properties.targetRecipientHint,
+        contacts: contactPool,
+      });
+      const waitDays = cadenceStage === 'd1_receipt_check'
+        ? 2
+        : cadenceStage === 'd3_nudge'
+          ? 5
+          : cadenceStage === 'd7_value_add'
+            ? 7
+            : (attempts === 0 && cadenceStage === 'initial' && profile.isProposalOrPersonalEmail ? 1 : 3);
+      if (!nextFollowUpAt || (prior && prior.properties.lastOutboundAt !== effOutbound)) {
+        nextFollowUpAt = addDaysIso(effOutbound, waitDays);
+      }
+    } else {
+      replyState = 'replied';
+      cadenceStage = 'completed';
+    }
+  }
+
+  if (replyState === 'replied') {
+    cadenceStage = 'completed';
+    nextFollowUpAt = undefined;
+  }
+
+  const effDirection = effOutbound && effInbound ? 'bidirectional' : direction;
+  const safeName = (name || `${peerLabel} · ${channel} · ${subject}`).slice(0, 500);
+
+  const reconcileCrossChannelReplies = async () => {
+    if (inMs <= 0 || (!opportunity && !organization)) return;
+    const scopeThreads = opportunity
+      ? await graph.follow(opportunity, 'outreachThreads').catch(() => [])
+      : await graph.follow(organization, 'outreachThreads').catch(() => []);
+    for (const other of scopeThreads) {
+      if (other.ref.id === threadId) continue;
+      const op = other.properties;
+      if (!['awaiting_reply', 'follow_up_due', 'follow_up_sent'].includes(op.replyState)) continue;
+      const otherOutMs = op.lastOutboundAt ? Date.parse(op.lastOutboundAt) : 0;
+      if (otherOutMs > 0 && inMs < otherOutMs) continue;
+      const notePrefix = `[跨渠道已回复:${channel}] `;
+      const prevSummary = String(op.lastMessageSummary ?? '');
+      const mergedSummary = (
+        prevSummary.startsWith(notePrefix)
+          ? prevSummary
+          : `${notePrefix}${lastMessageSummary ? String(lastMessageSummary).slice(0, 400) : '对方已在其他渠道回复'} | 原记录：${prevSummary}`
+      ).slice(0, 2000);
+      await graph.edit(other.ref, other.revision, withUpdatedAt({
+        replyState: 'replied',
+        cadenceStage: 'completed',
+        direction: 'bidirectional',
+        lastInboundAt: effInbound,
+        lastMessageSummary: mergedSummary,
+        occurredAt: nowIso,
+      }));
+    }
+  };
+
+  if (!prior) {
+    await graph.create(threadObjRef, withCreateTimestamps(compact({
+      id: threadId,
+      name: safeName,
+      channel,
+      threadRef: String(threadRef).slice(0, 200),
+      peerLabel: String(peerLabel).slice(0, 200),
+      peerFingerprint: String(peerFingerprint).slice(0, 120),
+      subject: String(subject).slice(0, 500),
+      direction: effDirection,
+      replyState,
+      cadenceStage,
+      lastOutboundAt: effOutbound,
+      lastInboundAt: effInbound,
+      followUpAttemptCount: attempts,
+      nextFollowUpAt,
+      lastMessageSummary: lastMessageSummary ? String(lastMessageSummary).slice(0, 2000) : undefined,
+      targetRecipientHint: targetRecipientHint ? String(targetRecipientHint).slice(0, 500) : undefined,
+      dataScope: dataScope ?? 'company_internal',
+      sourceSystem: sourceSystem ?? channel,
+      sourceId: sourceId ?? threadRef,
+      occurredAt: nowIso,
+      confirmationState: 'confirmed',
+    })));
+    await linkBatch(graph, [
+      { type: 'OutreachThreadOwner', from: threadObjRef, to: ownerPerson },
+      organization && { type: 'OutreachThreadOrganization', from: threadObjRef, to: organization },
+      opportunity && { type: 'OutreachThreadOpportunity', from: threadObjRef, to: opportunity },
+      latestIntake && { type: 'OutreachThreadLatestIntake', from: threadObjRef, to: latestIntake },
+    ]);
+    await reconcileCrossChannelReplies();
+    return threadObjRef;
+  }
+
+  await graph.edit(threadObjRef, prior.revision, withUpdatedAt({
+    name: safeName,
+    peerLabel: String(peerLabel).slice(0, 200),
+    subject: String(subject).slice(0, 500),
+    direction: effDirection,
+    replyState,
+    cadenceStage,
+    ...(effOutbound ? { lastOutboundAt: effOutbound } : {}),
+    ...(effInbound ? { lastInboundAt: effInbound } : {}),
+    followUpAttemptCount: attempts,
+    ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
+    ...(lastMessageSummary ? { lastMessageSummary: String(lastMessageSummary).slice(0, 2000) } : {}),
+    ...(targetRecipientHint ? { targetRecipientHint: String(targetRecipientHint).slice(0, 500) } : {}),
+    occurredAt: nowIso,
+  }));
+  if (organization) {
+    await replaceSingleLink(graph, 'OutreachThreadOrganization', 'organization', threadObjRef, organization);
+  }
+  if (opportunity) {
+    await replaceSingleLink(graph, 'OutreachThreadOpportunity', 'opportunity', threadObjRef, opportunity);
+  }
+  if (latestIntake) {
+    await replaceSingleLink(graph, 'OutreachThreadLatestIntake', 'latestIntake', threadObjRef, latestIntake);
+  }
+  await reconcileCrossChannelReplies();
+  return threadObjRef;
+}
+
+function upsertOutreachThread(params, context) {
+  const threadId = 'outreach-' + salesKey([params.channel, params.threadRef]).slice(0, 20);
+  const threadObjRef = ref('OutreachThread', threadId);
+  return context.edit(threadObjRef, async graph => {
+    await reconcileOutreachThreadInGraph(graph, params);
+  });
+}
+
+function checkOutreachSilence({ thread, asOfIso }, context) {
+  const nowMs = asOfIso && Number.isFinite(Date.parse(asOfIso)) ? Date.parse(asOfIso) : Date.now();
+  return context.edit(thread, async graph => {
+    const row = await graph.read(thread);
+    const p = row.properties;
+    if (!['awaiting_reply', 'follow_up_sent'].includes(p.replyState)) {
+      return;
+    }
+    if (!p.nextFollowUpAt || Date.parse(p.nextFollowUpAt) > nowMs) {
+      return;
+    }
+    await graph.edit(thread, row.revision, withUpdatedAt({
+      replyState: 'follow_up_due',
+    }));
+  });
+}
+
+function scanDueOutreachAndOpportunities({
+  ownerPerson,
+  asOfIso,
+  maxThreadsPerRun = 10,
+  includeOverdueOpportunities = true,
+}, context) {
+  const nowIso = asOfIso && Number.isFinite(Date.parse(asOfIso)) ? asOfIso : new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  const limit = Math.max(1, Math.min(50, Number(maxThreadsPerRun) || 10));
+
+  return context.edit(ownerPerson, async graph => {
+    await graph.read(ownerPerson);
+    const allThreads = await graph.queryAll({ type: 'OutreachThread' });
+    let activated = 0;
+
+    // 1. Mark due OutreachThreads as follow_up_due (wakes DueOutreachFollowUpRule -> OutreachFollowUpProposalWorkflow)
+    const dueThreads = allThreads
+      .filter(t =>
+        ['awaiting_reply', 'follow_up_sent'].includes(t.properties.replyState) &&
+        t.properties.nextFollowUpAt &&
+        Date.parse(t.properties.nextFollowUpAt) <= nowMs,
+      )
+      .sort((a, b) => Date.parse(a.properties.nextFollowUpAt) - Date.parse(b.properties.nextFollowUpAt));
+
+    for (const t of dueThreads) {
+      if (activated >= limit) break;
+      await graph.edit(t.ref, t.revision, withUpdatedAt({
+        replyState: 'follow_up_due',
+      }));
+      activated += 1;
+    }
+
+    // 2. Also scan overdue active Opportunities (nextActionDue <= now) without an open OutreachThread
+    if (includeOverdueOpportunities && activated < limit) {
+      const existingByOppId = new Set();
+      for (const t of allThreads) {
+        if (['awaiting_reply', 'follow_up_due', 'follow_up_proposed', 'follow_up_sent'].includes(t.properties.replyState)) {
+          const [opp] = await graph.follow(t.ref, 'opportunity');
+          if (opp) existingByOppId.add(opp.ref.id);
+        }
+      }
+
+      const allOpps = await graph.queryAll({ type: 'Opportunity' });
+      const overdueOpps = allOpps
+        .filter(o => {
+          const p = o.properties;
+          if (!OPPORTUNITY_ACTIVE_STAGES.includes(p.stage)) return false;
+          if (!p.nextActionDue) return false;
+          const dueMs = Date.parse(p.nextActionDue);
+          return Number.isFinite(dueMs) && dueMs <= nowMs && !existingByOppId.has(o.ref.id);
+        })
+        .sort((a, b) => Date.parse(a.properties.nextActionDue) - Date.parse(b.properties.nextActionDue));
+
+      for (const opp of overdueOpps) {
+        if (activated >= limit) break;
+        const [org] = await graph.follow(opp.ref, 'organization');
+        const threadRef = `opp-overdue:${opp.ref.id}`;
+        const threadId = 'outreach-' + salesKey(['feishu_mail', threadRef]).slice(0, 20);
+        const threadObjRef = ref('OutreachThread', threadId);
+        const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
+        if (prior) {
+          if (['awaiting_reply', 'follow_up_sent'].includes(prior.properties.replyState)) {
+            await graph.edit(prior.ref, prior.revision, withUpdatedAt({ replyState: 'follow_up_due' }));
+            activated += 1;
+          }
+          continue;
+        }
+        const peerLabel = (org?.properties.name || opp.properties.name).slice(0, 200);
+        await graph.create(threadObjRef, withCreateTimestamps({
+          id: threadId,
+          name: `[商机逾期跟进] ${opp.properties.name}`.slice(0, 500),
+          channel: 'feishu_mail',
+          threadRef,
+          peerLabel,
+          peerFingerprint: 'peer-' + salesKey(['opp', opp.ref.id]).slice(0, 16),
+          subject: `商机跟进提醒：${opp.properties.name}`.slice(0, 500),
+          direction: 'outbound',
+          replyState: 'follow_up_due',
+          cadenceStage: 'd3_nudge',
+          lastOutboundAt: opp.properties.updatedAt || opp.properties.recordedAt || nowIso,
+          followUpAttemptCount: 0,
+          nextFollowUpAt: opp.properties.nextActionDue.length === 10 ? `${opp.properties.nextActionDue}T09:00:00.000Z` : nowIso,
+          lastMessageSummary: `商机阶段 ${opp.properties.stage}，原定下一步（${opp.properties.nextActionDue}）：${opp.properties.nextAction || '待确认客户反馈并推进方案'}`,
+          dataScope: 'company_internal',
+          sourceSystem: 'foundry_outreach_scanner',
+          sourceId: opp.ref.id,
+          occurredAt: nowIso,
+          confirmationState: 'provisional',
+        }));
+        await linkBatch(graph, [
+          { type: 'OutreachThreadOwner', from: threadObjRef, to: ownerPerson },
+          org && { type: 'OutreachThreadOrganization', from: threadObjRef, to: org.ref },
+          { type: 'OutreachThreadOpportunity', from: threadObjRef, to: opp.ref },
+        ]);
+        activated += 1;
+      }
+    }
+  });
+}
+
+async function getOutreachFollowUpContext({ thread }, { objects }) {
+  const row = await objects.read(thread);
+  const [[org], [opp], [latestIntake], dispatches, salesAssets] = await allOrSerial([
+    () => objects.follow(thread, 'organization'),
+    () => objects.follow(thread, 'opportunity'),
+    () => objects.follow(thread, 'latestIntake'),
+    () => objects.follow(thread, 'externalDispatches'),
+    () => objects.queryAll({ type: 'Asset' }),
+  ]);
+
+  let recentIntakes = [];
+  const contactPool = [];
+  if (opp) {
+    const [pc] = await objects.follow(opp.ref, 'primaryContact').catch(() => []);
+    if (pc) contactPool.push(pc);
+  }
+  if (org) {
+    const [orgIntakes, orgPeople] = await allOrSerial([
+      () => objects.follow(org.ref, 'communicationIntakes').catch(() => []),
+      () => objects.follow(org.ref, 'people').catch(() => []),
+    ]);
+    for (const p of orgPeople) {
+      if (!contactPool.some(x => x.ref.id === p.ref.id)) contactPool.push(p);
+    }
+    recentIntakes = orgIntakes
+      .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
+      .slice(0, 5)
+      .map(i => ({
+        id: i.ref.id,
+        channel: i.properties.channel,
+        occurredAt: i.properties.occurredAt,
+        direction: i.properties.direction ?? null,
+        topicSummary: i.properties.topicSummary,
+        triageState: i.properties.triageState,
+      }));
+  }
+
+  const profile = detectOutreachProfile({
+    channel: row.properties.channel,
+    subject: row.properties.subject,
+    lastMessageSummary: row.properties.lastMessageSummary,
+    targetRecipientHint: row.properties.targetRecipientHint,
+    contacts: contactPool,
+  });
+
+  const collateralAssets = salesAssets
+    .filter(a => ['sales_collateral', 'pitch_deck_template', 'methodology', 'website'].includes(a.properties.assetKind))
+    .map(a => ({
+      id: a.ref.id,
+      name: a.properties.name,
+      assetKind: a.properties.assetKind,
+      canonicalRef: a.properties.canonicalRef ?? null,
+      description: a.properties.description ?? null,
+    }));
+
+  const nowMs = Date.now();
+  const lastOutMs = row.properties.lastOutboundAt ? Date.parse(row.properties.lastOutboundAt) : nowMs;
+  const silentDays = Math.max(0, Math.round((nowMs - lastOutMs) / 86400_000));
+
+  const recommendedChannel =
+    profile.isProposalOrPersonalEmail && profile.hasWechatChannel && silentDays <= 2
+      ? 'wechat_manual_task'
+      : row.properties.channel;
+
+  const preferredReplyLanguage = detectOutboundLanguage({
+    subject: row.properties.subject,
+    lastMessageSummary: row.properties.lastMessageSummary,
+    peerLabel: row.properties.peerLabel,
+  });
+
+  return {
+    thread: {
+      id: row.ref.id,
+      ref: row.ref,
+      ...row.properties,
+      silentDays,
+      preferredReplyLanguage,
+    },
+    languageRule: {
+      preferredReplyLanguage,
+      instruction: preferredReplyLanguage === 'en'
+        ? 'CRITICAL: This thread is in English. You MUST write draftSubject and draftBody 100% in natural, idiomatic English (ZERO Chinese characters allowed in draftSubject or draftBody). Keep followUpStrategySummary in Chinese for internal review.'
+        : '对方使用中文沟通，请使用自然克制的中文撰写 draftSubject、draftBody 与 followUpStrategySummary。',
+    },
+    organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, customerStatus: org.properties.customerStatus ?? null, notes: org.properties.notes ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
+    contacts: contactPool.map(c => ({
+      id: c.ref.id,
+      name: c.properties.name,
+      roleTitle: c.properties.roleTitle ?? null,
+      channelRef: c.properties.channelRef ?? null,
+      contactValidity: c.properties.contactValidity ?? null,
+    })),
+    crossChannelHint: {
+      isProposalOrPersonalEmail: profile.isProposalOrPersonalEmail,
+      isProposalContent: profile.isProposalContent,
+      isPersonalEmail: profile.isPersonalEmail,
+      hasWechatChannel: profile.hasWechatChannel,
+      primaryContactName: profile.primaryContactName,
+      primaryContactChannelRef: profile.primaryContactChannelRef,
+      recommendedChannel,
+      recommendation: recommendedChannel === 'wechat_manual_task'
+        ? '该外联为发往外部个人邮箱或提案/方案类邮件且联系人具备微信渠道，建议 D+1 通过微信轻触达确认是否收到邮件及有无进垃圾箱，以 feishu_task（task_create）暂存微信查收提醒任务与口语化文案。'
+        : '按当前外联渠道与沉默周期执行常规 D+3/D+7/D+14 跟进。',
+    },
+    latestIntake: latestIntake ? { id: latestIntake.ref.id, channel: latestIntake.properties.channel, topicSummary: latestIntake.properties.topicSummary, occurredAt: latestIntake.properties.occurredAt } : null,
+    recentIntakes,
+    priorDispatches: dispatches.map(d => ({ id: d.ref.id, name: d.properties.name, status: d.properties.status, operation: d.properties.operation, targetSummary: d.properties.targetSummary })),
+    salesCollateralAssets: collateralAssets,
+  };
+}
+
+function proposeOutreachFollowUp({
+  thread,
+  strategyAction,
+  cadenceStage,
+  followUpStrategySummary,
+  nextFollowUpDays,
+  dispatchConnector,
+  dispatchOperation,
+  draftSubject,
+  draftBody,
+  draftTargetSummary,
+  recipientAddressOrChatId,
+  updatedOpportunityNextAction,
+}, context) {
+  return context.edit(thread, async graph => {
+    const row = await graph.read(thread);
+    const p = row.properties;
+    if (!['follow_up_due', 'awaiting_reply', 'follow_up_sent'].includes(p.replyState)) {
+      throw new Error(`外联线程当前状态为 ${p.replyState}，不可生成沉默跟进提案`);
+    }
+    const cleanSummary = String(followUpStrategySummary ?? '').trim();
+    if (cleanSummary.length < 12) {
+      throw new Error('跟进策略摘要过短（至少 12 个字符）');
+    }
+    if (hasSensitivePiiLeak(cleanSummary)) {
+      throw new Error('跟进策略摘要包含未脱敏敏感信息，已拒绝写入');
+    }
+
+    const [ownerPerson] = await graph.follow(thread, 'ownerPerson');
+    const [org] = await graph.follow(thread, 'organization');
+    const [opp] = await graph.follow(thread, 'opportunity');
+    if (!ownerPerson) throw new Error('外联线程缺少责任人 ownerPerson');
+
+    const nowIso = new Date().toISOString();
+    const isDormant = strategyAction === 'mark_dormant' || cadenceStage === 'dormant';
+    const nextDays = nextFollowUpDays ?? (cadenceStage === 'd1_receipt_check' ? 2 : cadenceStage === 'd3_nudge' ? 5 : cadenceStage === 'd7_value_add' ? 7 : 14);
+    const nextFollowUpAt = isDormant ? null : addDaysIso(nowIso, nextDays);
+
+    await graph.edit(thread, row.revision, withUpdatedAt({
+      replyState: isDormant ? 'dormant' : 'follow_up_proposed',
+      cadenceStage: isDormant ? 'dormant' : cadenceStage,
+      followUpStrategySummary: cleanSummary,
+      ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
+    }));
+
+    if (!isDormant) {
+      if (!draftSubject || !draftBody) {
+        throw new Error('非休眠跟进提案必须提供 draftSubject 与 draftBody');
+      }
+      const preferredLang = detectOutboundLanguage({
+        subject: p.subject,
+        lastMessageSummary: p.lastMessageSummary,
+        peerLabel: p.peerLabel,
+      });
+      const connector = dispatchConnector || (p.channel === 'gmail' ? 'gws_gmail' : p.channel === 'feishu_im' ? 'feishu_im' : 'feishu_mail');
+      const operation = dispatchOperation || (connector === 'feishu_task' ? 'task_create' : connector === 'feishu_im' ? 'im_send' : 'mail_send');
+      if (preferredLang === 'en' && operation !== 'task_create') {
+        if (/[\u4e00-\u9fff]/.test(`${draftSubject} ${draftBody}`)) {
+          throw new Error('该外联线程对方使用英文（preferredReplyLanguage=en），draftSubject 与 draftBody 必须 100% 使用地道自然英文撰写，禁止出现任何中文字符（包括括号备注）；仅内部策略摘要 followUpStrategySummary 用中文。请改写为纯英文后重新调用 ProposeOutreachFollowUp。');
+        }
+      }
+      if (operation !== 'task_create' && /\b(?:short\s+call|quick\s+call|jump\s+on\s+a\s+call|hop\s+on\s+a\s+call|phone\s+call)\b|约个?电话|打个?电话|语音通话/i.test(String(draftBody))) {
+        throw new Error('根据负责人沟通偏好，跟进邮件默认保持纯邮件异步沟通，禁止主动提议打电话/short call/quick call/jump on a call。请改为引导对方直接回复邮件交流后重新调用 ProposeOutreachFollowUp。');
+      }
+      const targetHint = recipientAddressOrChatId || p.targetRecipientHint || p.peerLabel;
+      const payloadObj = operation === 'task_create'
+        ? { summary: String(draftSubject), description: String(draftBody) }
+        : operation === 'im_send'
+          ? { chatId: targetHint, text: String(draftBody) }
+          : { to: [targetHint], subject: String(draftSubject), body: String(draftBody) };
+
+      const attemptNum = Number(p.followUpAttemptCount ?? 0) + 1;
+      const dedupeKey = `fu-${salesKey([row.ref.id, cadenceStage, attemptNum]).slice(0, 24)}`;
+      const dispatchId = makeExternalDispatchId(dedupeKey);
+      const dispatchRef = ref('ExternalDispatch', dispatchId);
+      const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+      if (!priorDisp) {
+        // Tier-2 HITL draft: status = 'pending_approval', ZERO deferEffect!
+        await graph.create(dispatchRef, withCreateTimestamps({
+          id: dispatchId,
+          name: `[跟进草稿·${cadenceStage}] ${String(draftSubject)}`.slice(0, 500),
+          connector,
+          operation,
+          governanceTier: 'tier2_hitl',
+          status: 'pending_approval',
+          targetSummary: String(draftTargetSummary || `${p.peerLabel} (${cadenceStage} 第${attemptNum}轮跟进)`).slice(0, 300),
+          payloadJson: JSON.stringify(payloadObj),
+          dataScope: p.dataScope ?? 'company_internal',
+          dedupeKey,
+          sourceSystem: 'aip_outreach_followup',
+          sourceId: row.ref.id,
+          occurredAt: nowIso,
+          confirmationState: 'provisional',
+        }));
+        await linkBatch(graph, [
+          { type: 'ExternalDispatchOwner', from: dispatchRef, to: ownerPerson.ref },
+          org && { type: 'ExternalDispatchOrganization', from: dispatchRef, to: org.ref },
+          opp && { type: 'ExternalDispatchOpportunity', from: dispatchRef, to: opp.ref },
+          { type: 'ExternalDispatchOutreachThread', from: dispatchRef, to: thread },
+        ]);
+      }
+    }
+
+    if (opp && updatedOpportunityNextAction && !hasSensitivePiiLeak(updatedOpportunityNextAction)) {
+      const nextDueDate = nextFollowUpAt ? nextFollowUpAt.slice(0, 10) : opp.properties.nextActionDue;
+      await graph.edit(opp.ref, opp.revision, withUpdatedAt({
+        nextAction: String(updatedOpportunityNextAction).slice(0, 1000),
+        ...(nextDueDate ? { nextActionDue: nextDueDate } : {}),
+      }));
+    }
+  });
+}
+
+async function validateOutreachFollowUpProposal({ thread }, { objects }) {
+  const row = await objects.read(thread);
+  const p = row.properties;
+  const dispatches = await objects.follow(thread, 'externalDispatches');
+  const hasStagedDispatch = dispatches.some(d => d.properties.status === 'pending_approval' && d.properties.governanceTier === 'tier2_hitl');
+
+  let valid = true;
+  let reason = null;
+  if (!['follow_up_proposed', 'dormant'].includes(p.replyState)) {
+    valid = false;
+    reason = `replyState 必须为 follow_up_proposed 或 dormant，当前为 ${p.replyState}`;
+  } else if (!p.followUpStrategySummary || p.followUpStrategySummary.trim().length < 12) {
+    valid = false;
+    reason = '缺少完整的中文跟进策略理由（至少 12 字）';
+  } else if (hasSensitivePiiLeak(p.followUpStrategySummary)) {
+    valid = false;
+    reason = '跟进策略摘要存在未脱敏敏感信息';
+  } else if (p.replyState === 'follow_up_proposed' && !hasStagedDispatch) {
+    valid = false;
+    reason = '跟进提案必须包含至少一条待审批（pending_approval）的 Tier-2 ExternalDispatch 草稿';
+  }
+
+  return {
+    valid,
+    reason,
+    threadId: row.ref.id,
+    replyState: p.replyState ?? null,
+    cadenceStage: p.cadenceStage ?? null,
+    hasStagedDispatch,
+  };
+}
+
+async function listOutreachThreads({ replyState, onlyDue } = {}, { objects }) {
+  const rows = await objects.queryAll({
+    type: 'OutreachThread',
+    ...(replyState ? { where: { replyState } } : {}),
+  });
+  const nowMs = Date.now();
+  const filtered = onlyDue
+    ? rows.filter(r =>
+        r.properties.replyState === 'follow_up_due' ||
+        (['awaiting_reply', 'follow_up_sent'].includes(r.properties.replyState) &&
+          r.properties.nextFollowUpAt &&
+          Date.parse(r.properties.nextFollowUpAt) <= nowMs),
+      )
+    : rows;
+
+  const counts = {};
+  for (const r of rows) {
+    counts[r.properties.replyState] = (counts[r.properties.replyState] ?? 0) + 1;
+  }
+
+  return {
+    total: rows.length,
+    filtered: filtered.length,
+    byReplyState: counts,
+    items: filtered
+      .sort((a, b) => Date.parse(a.properties.nextFollowUpAt || '2999-01-01') - Date.parse(b.properties.nextFollowUpAt || '2999-01-01'))
+      .slice(0, 100)
+      .map(r => ({
+        id: r.ref.id,
+        name: r.properties.name,
+        channel: r.properties.channel,
+        peerLabel: r.properties.peerLabel,
+        subject: r.properties.subject,
+        replyState: r.properties.replyState,
+        cadenceStage: r.properties.cadenceStage,
+        followUpAttemptCount: r.properties.followUpAttemptCount,
+        lastOutboundAt: r.properties.lastOutboundAt ?? null,
+        lastInboundAt: r.properties.lastInboundAt ?? null,
+        nextFollowUpAt: r.properties.nextFollowUpAt ?? null,
+      })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// P2: Sales Collateral & Tailored Pitch Deck Automation Pipeline
+// ---------------------------------------------------------------------------
+
+function readTextExcerpt(filePath, maxChars = 1600) {
+  try {
+    if (!filePath || !existsSync(filePath)) return null;
+    return readFileSync(filePath, 'utf8').slice(0, maxChars);
+  } catch {
+    return null;
+  }
+}
+
+function renderTailoredPitchDeckHtml({
+  templatePath,
+  orgName,
+  targetIndustry,
+  customHeadline,
+  industryPainPoints,
+  tailoredValueProps,
+  recommendedPilotScope,
+  caseStudyHighlight,
+  language,
+  generatedAtIso,
+}) {
+  const fallbackTemplate = join(FORGE_SALES_DIR, language === 'en' ? 'pitch-deck-en.html' : 'pitch-deck-v12.html');
+  const resolvedTemplate = templatePath && existsSync(templatePath) && templatePath.endsWith('.html')
+    ? templatePath
+    : fallbackTemplate;
+  let html = readFileSync(resolvedTemplate, 'utf8');
+
+  const safeOrg = escapeHtml(orgName || '目标客户');
+  const safeIndustry = escapeHtml(targetIndustry || '企业研发与 AI 转型');
+  const safeHeadline = escapeHtml(customHeadline);
+  const safePilot = escapeHtml(recommendedPilotScope);
+  const safeCase = escapeHtml(caseStudyHighlight || '基于 Operation Front 六大治理体系与首期试点交付方法论，确保可审计、可复用、可落地。');
+  const safeDate = escapeHtml(generatedAtIso.slice(0, 10));
+
+  const painListHtml = (industryPainPoints || [])
+    .slice(0, 4)
+    .map((p, i) => `<div class="pf-row"><b>0${i + 1}</b><span>${escapeHtml(p)}</span></div>`)
+    .join('\n          ');
+  const valueListHtml = (tailoredValueProps || [])
+    .slice(0, 4)
+    .map((v, i) => `<div class="pf-row"><b>0${i + 1}</b><span>${escapeHtml(v)}</span></div>`)
+    .join('\n          ');
+
+  const customSlideHtml = `
+<section class="slide active" id="s0-tailored">
+  <div class="slide-meta">定制专享 · ${safeOrg} · ${safeDate}</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">ManDoNothing · Operation Front · ${safeIndustry} 定制方案</div>
+      <h2>${safeHeadline}</h2>
+    </div>
+    <div class="context-note">
+      <p>为 <strong>${safeOrg}</strong> 定制的 AI-Native 研发与 Agent 作业体系导入简报。</p>
+      <p>基于当前沟通痛点与行业交付特征生成，后续页面附完整六大体系与试点交付框架。</p>
+    </div>
+  </div>
+  <div class="body">
+    <div style="display:grid;grid-template-columns:1fr 1fr 0.95fr;gap:24px;flex:1;min-height:0">
+      <div class="card" style="padding:32px 36px;display:flex;flex-direction:column;gap:18px">
+        <div class="pill">01 · 核心痛点诊断</div>
+        <div class="pf-rows" style="padding-top:8px">
+          ${painListHtml}
+        </div>
+      </div>
+      <div class="em" style="padding:32px 36px;display:flex;flex-direction:column;gap:18px">
+        <div class="pill">02 · Operation Front 定制价值</div>
+        <div class="pf-rows" style="padding-top:8px">
+          ${valueListHtml}
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:20px">
+        <div class="card" style="padding:28px 32px;flex:1">
+          <div class="kicker" style="margin-bottom:10px">推荐首期试点范围</div>
+          <div style="font-size:21px;line-height:1.65;color:var(--ink)">${safePilot}</div>
+        </div>
+        <div class="card" style="padding:28px 32px;flex:1">
+          <div class="kicker" style="margin-bottom:10px">同类标杆与落地依据</div>
+          <div style="font-size:20px;line-height:1.65;color:var(--ink-2)">${safeCase}</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+`;
+
+  // Update <title>
+  html = html.replace(/<title>[^<]*<\/title>/i, `<title>Operation Front — ${safeOrg} 定制方案</title>`);
+
+  // Remove initial "active" from existing first slide & prepend custom Slide 0
+  html = html.replace(/<section class="slide active"/i, '<section class="slide"');
+  html = html.replace(/<div class="deck">\s*/i, `<div class="deck">\n${customSlideHtml}\n`);
+
+  // Update slide count & navigation dots dynamically
+  const totalMatch = html.match(/const total\s*=\s*(\d+)\s*;/);
+  if (totalMatch) {
+    const oldTotal = Number(totalMatch[1]);
+    const newTotal = oldTotal + 1;
+    html = html.replace(/const total\s*=\s*\d+\s*;/, `const total = ${newTotal};`);
+    html = html.replace(
+      /<div class="counter" id="counter">[^<]*<\/div>/,
+      `<div class="counter" id="counter">01 / ${String(newTotal).padStart(2, '0')}</div>`,
+    );
+    html = html.replace(
+      /<div class="dot" onclick="goTo\(\d+\)"><\/div>\s*<\/div>/,
+      m => m.replace('</div>\n  </div>', `</div>\n    <div class="dot" onclick="goTo(${oldTotal})"></div>\n  </div>`)
+        .replace('</div></div>', `</div><div class="dot" onclick="goTo(${oldTotal})"></div></div>`),
+    );
+  }
+
+  // Rewrite relative assets/ paths so gateway /generated-decks/ and local previews resolve sales/assets cleanly
+  html = html.replace(/(src=["'])assets\//g, '$1/sales-assets/');
+
+  return html;
+}
+
+function requestSalesCollateral({
+  requestKey,
+  name,
+  collateralKind,
+  targetIndustry,
+  painPointsSummary,
+  language = 'zh',
+  deliveryChannel = 'feishu_mail',
+  ownerPerson,
+  organization,
+  opportunity,
+  sourceIntake,
+  templateAsset,
+  dataScope = 'company_internal',
+}, context) {
+  const reqId = requestKey.startsWith('colreq-') ? requestKey : `colreq-${requestKey}`.slice(0, 80);
+  const reqRef = ref('SalesCollateralRequest', reqId);
+  const nowIso = new Date().toISOString();
+
+  return context.edit(reqRef, async graph => {
+    await graph.read(ownerPerson);
+    if (organization) await graph.read(organization);
+    if (opportunity) await graph.read(opportunity);
+    if (sourceIntake) await graph.read(sourceIntake);
+    if (templateAsset) await graph.read(templateAsset);
+
+    const [prior] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: reqId } });
+    if (prior) return;
+
+    await graph.create(reqRef, withCreateTimestamps(compact({
+      id: reqId,
+      name: String(name).slice(0, 500),
+      collateralKind,
+      status: 'requested',
+      targetIndustry,
+      painPointsSummary,
+      language,
+      deliveryChannel,
+      dataScope,
+      sourceSystem: 'mdn_company_sales_pipeline',
+      sourceId: reqId,
+      occurredAt: nowIso,
+      confirmationState: 'provisional',
+    })));
+    await linkBatch(graph, [
+      { type: 'SalesCollateralRequestOwner', from: reqRef, to: ownerPerson },
+      organization && { type: 'SalesCollateralRequestOrganization', from: reqRef, to: organization },
+      opportunity && { type: 'SalesCollateralRequestOpportunity', from: reqRef, to: opportunity },
+      sourceIntake && { type: 'SalesCollateralRequestIntake', from: reqRef, to: sourceIntake },
+      templateAsset && { type: 'SalesCollateralRequestTemplateAsset', from: reqRef, to: templateAsset },
+    ]);
+  });
+}
+
+function markSalesCollateralDelivered({
+  request,
+  expectedRevision,
+  deliveryChannel,
+  deliverySummary,
+  evidenceRef,
+}, context) {
+  return context.edit(request, async graph => {
+    const row = await graph.read(request);
+    if (row.properties.status === 'delivered') return;
+    const summaryText = evidenceRef
+      ? `${String(deliverySummary).trim()} [evidence: ${String(evidenceRef).trim()}]`
+      : String(deliverySummary).trim();
+    if (hasSensitivePiiLeak(summaryText)) {
+      throw new Error('交付回执摘要包含未脱敏敏感信息，已拒绝写入');
+    }
+    await graph.edit(request, expectedRevision, withUpdatedAt(compact({
+      status: 'delivered',
+      confirmationState: 'confirmed',
+      ...(deliveryChannel ? { deliveryChannel } : {}),
+      proposalSummary: summaryText.slice(0, 4000),
+    })));
+  });
+}
+
+async function getSalesCollateralContext({ request }, { objects }) {
+  const row = await objects.read(request);
+  const [[org], [opp], [intake], [selectedTemplate], allAssets] = await allOrSerial([
+    () => objects.follow(request, 'organization'),
+    () => objects.follow(request, 'opportunity'),
+    () => objects.follow(request, 'sourceIntake'),
+    () => objects.follow(request, 'templateAsset'),
+    () => objects.queryAll({ type: 'Asset' }),
+  ]);
+
+  let recentIntakes = [];
+  if (org) {
+    const orgIntakes = await objects.follow(org.ref, 'communicationIntakes').catch(() => []);
+    recentIntakes = orgIntakes
+      .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
+      .slice(0, 5)
+      .map(i => ({ id: i.ref.id, channel: i.properties.channel, occurredAt: i.properties.occurredAt, topicSummary: i.properties.topicSummary }));
+  }
+
+  const salesAssets = allAssets
+    .filter(a => ['sales_collateral', 'pitch_deck_template'].includes(a.properties.assetKind))
+    .map(a => ({
+      id: a.ref.id,
+      ref: a.ref,
+      name: a.properties.name,
+      assetKind: a.properties.assetKind,
+      version: a.properties.version,
+      canonicalRef: a.properties.canonicalRef ?? null,
+      description: a.properties.description ?? null,
+    }));
+
+  const briefExcerpts = {
+    pitchDeckClient: readTextExcerpt(join(FORGE_SALES_DIR, '00-pitch-deck-client.md'), 1400),
+    capabilitySheet: readTextExcerpt(join(FORGE_SALES_DIR, '01-capability-sheet.md'), 1200),
+    pilotPackage: readTextExcerpt(join(FORGE_SALES_DIR, '05-pilot-package-sheet.md'), 1000),
+  };
+
+  return {
+    request: { id: row.ref.id, ref: row.ref, ...row.properties },
+    organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, notes: org.properties.notes ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null } : null,
+    sourceIntake: intake ? { id: intake.ref.id, channel: intake.properties.channel, topicSummary: intake.properties.topicSummary } : null,
+    selectedTemplate: selectedTemplate ? { id: selectedTemplate.ref.id, ref: selectedTemplate.ref, name: selectedTemplate.properties.name, canonicalRef: selectedTemplate.properties.canonicalRef } : null,
+    recentIntakes,
+    salesAssets,
+    briefExcerpts,
+  };
+}
+
+function proposeTailoredSalesCollateral({
+  request,
+  templateAsset,
+  targetIndustry,
+  customHeadline,
+  industryPainPoints,
+  tailoredValueProps,
+  recommendedPilotScope,
+  caseStudyHighlight,
+  proposalSummary,
+  dispatchConnector,
+  dispatchOperation,
+  emailSubject,
+  emailBody,
+  recipientAddressOrChatId,
+}, context) {
+  return context.edit(request, async graph => {
+    const row = await graph.read(request);
+    const p = row.properties;
+    if (!['requested', 'generating'].includes(p.status)) {
+      throw new Error(`定制物料需求单状态为 ${p.status}，不可重复生成提案`);
+    }
+    if (hasSensitivePiiLeak(proposalSummary) || hasSensitivePiiLeak(customHeadline)) {
+      throw new Error('定制 Pitch Deck 摘要或标题包含未脱敏敏感信息，已拒绝写入');
+    }
+
+    const [ownerPerson] = await graph.follow(request, 'ownerPerson');
+    const [org] = await graph.follow(request, 'organization');
+    const [opp] = await graph.follow(request, 'opportunity');
+    if (!ownerPerson) throw new Error('定制物料需求单缺少 ownerPerson');
+
+    let effectiveTemplate = null;
+    if (templateAsset) {
+      effectiveTemplate = await graph.read(templateAsset);
+    } else {
+      const [existingTpl] = await graph.follow(request, 'templateAsset');
+      if (existingTpl) {
+        effectiveTemplate = existingTpl;
+      } else {
+        const defaultTplId = p.language === 'en' ? 'asset-sales-pitch-deck-en' : 'asset-sales-pitch-deck-v12';
+        const [found] = await graph.queryAll({ type: 'Asset', where: { id: defaultTplId } });
+        effectiveTemplate = found ?? null;
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const orgName = org?.properties.name || p.name;
+    const effectiveIndustry = targetIndustry || p.targetIndustry || org?.properties.industry || '企业级 AI 研发转型';
+    const templatePath = effectiveTemplate?.properties.canonicalRef || join(FORGE_SALES_DIR, 'pitch-deck-v12.html');
+
+    // Render tailored HTML Pitch Deck file deterministically from ManDoNothing Forge/sales template
+    mkdirSync(GENERATED_DECKS_DIR, { recursive: true });
+    const fileName = `${row.ref.id}.html`;
+    const artifactPath = join(GENERATED_DECKS_DIR, fileName);
+    const renderedHtml = renderTailoredPitchDeckHtml({
+      templatePath,
+      orgName,
+      targetIndustry: effectiveIndustry,
+      customHeadline,
+      industryPainPoints,
+      tailoredValueProps,
+      recommendedPilotScope,
+      caseStudyHighlight,
+      language: p.language,
+      generatedAtIso: nowIso,
+    });
+    writeFileSync(artifactPath, renderedHtml, 'utf8');
+
+    const gatewayBase = (process.env.PUBLIC_URL || process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+    const previewUrl = `${gatewayBase}/generated-decks/${fileName}`;
+
+    // Register DeliverableVersion linked to the request
+    const delivId = 'deliv-' + salesKey([row.ref.id, 'v1']).slice(0, 20);
+    const delivRef = ref('DeliverableVersion', delivId);
+    const [priorDeliv] = await graph.queryAll({ type: 'DeliverableVersion', where: { id: delivId } });
+    if (!priorDeliv) {
+      await graph.create(delivRef, {
+        id: delivId,
+        name: `${orgName} — ${p.collateralKind} 定制版 (v1)`.slice(0, 500),
+        artifactRef: artifactPath,
+        version: 'v1.0',
+        submittedAgainstRevision: Math.max(1, row.revision),
+      });
+    }
+
+    // Stage Tier-2 HITL ExternalDispatch draft (ZERO deferEffect — requires human approval!)
+    const connector = dispatchConnector || (p.deliveryChannel === 'gmail' ? 'gws_gmail' : p.deliveryChannel === 'feishu_im' ? 'feishu_im' : 'feishu_mail');
+    const operation = dispatchOperation || (connector === 'feishu_im' ? 'im_send' : 'mail_send');
+    const fullBody = `${String(emailBody).trim()}\n\n---\n定制方案预览链接（内部审核确认后可导出 PDF 或附带发送）：${previewUrl}\n本地 HTML 制品路径：${artifactPath}`;
+    const targetHint = recipientAddressOrChatId || orgName;
+    const payloadObj = operation === 'im_send'
+      ? { chatId: targetHint, text: fullBody }
+      : { to: [targetHint], subject: String(emailSubject), body: fullBody };
+
+    const dedupeKey = `deck-${salesKey([row.ref.id, delivId]).slice(0, 24)}`;
+    const dispatchId = makeExternalDispatchId(dedupeKey);
+    const dispatchRef = ref('ExternalDispatch', dispatchId);
+    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    if (!priorDisp) {
+      await graph.create(dispatchRef, withCreateTimestamps({
+        id: dispatchId,
+        name: `[定制 Pitch Deck 外发草稿] ${orgName}`.slice(0, 500),
+        connector,
+        operation,
+        governanceTier: 'tier2_hitl',
+        status: 'pending_approval',
+        targetSummary: `${orgName} — ${String(emailSubject)}`.slice(0, 300),
+        payloadJson: JSON.stringify(payloadObj),
+        dataScope: p.dataScope ?? 'company_internal',
+        dedupeKey,
+        sourceSystem: 'aip_sales_collateral',
+        sourceId: row.ref.id,
+        occurredAt: nowIso,
+        confirmationState: 'provisional',
+      }));
+      await linkBatch(graph, [
+        { type: 'ExternalDispatchOwner', from: dispatchRef, to: ownerPerson.ref },
+        org && { type: 'ExternalDispatchOrganization', from: dispatchRef, to: org.ref },
+        opp && { type: 'ExternalDispatchOpportunity', from: dispatchRef, to: opp.ref },
+      ]);
+    }
+
+    await graph.edit(request, row.revision, withUpdatedAt({
+      status: 'proposed',
+      targetIndustry: effectiveIndustry,
+      templateAssetRef: templatePath,
+      generatedArtifactPath: artifactPath,
+      previewUrl,
+      customHeadline: String(customHeadline).slice(0, 500),
+      proposalSummary: String(proposalSummary).slice(0, 4000),
+    }));
+
+    if (effectiveTemplate) {
+      await replaceSingleLink(graph, 'SalesCollateralRequestTemplateAsset', 'templateAsset', request, effectiveTemplate.ref);
+    }
+    await replaceSingleLink(graph, 'SalesCollateralRequestDeliverable', 'deliverable', request, delivRef);
+    await replaceSingleLink(graph, 'SalesCollateralRequestDispatch', 'externalDispatch', request, dispatchRef);
+  });
+}
+
+async function validateSalesCollateralProposal({ request }, { objects }) {
+  const row = await objects.read(request);
+  const p = row.properties;
+  const [[deliv], [disp]] = await allOrSerial([
+    () => objects.follow(request, 'deliverable'),
+    () => objects.follow(request, 'externalDispatch'),
+  ]);
+  const artifactExists = Boolean(p.generatedArtifactPath && existsSync(p.generatedArtifactPath));
+  const hasDeliverable = Boolean(deliv);
+  const hasStagedDispatch = Boolean(disp && disp.properties.status === 'pending_approval' && disp.properties.governanceTier === 'tier2_hitl');
+
+  let valid = true;
+  let reason = null;
+  if (p.status !== 'proposed') {
+    valid = false;
+    reason = `SalesCollateralRequest 状态必须为 proposed，当前为 ${p.status}`;
+  } else if (!artifactExists) {
+    valid = false;
+    reason = '生成的定制 Pitch Deck HTML 文件不存在';
+  } else if (!hasDeliverable) {
+    valid = false;
+    reason = '未关联 DeliverableVersion 交付版本';
+  } else if (!hasStagedDispatch) {
+    valid = false;
+    reason = '未暂存待审批的 Tier-2 ExternalDispatch 外发草稿';
+  }
+
+  return {
+    valid,
+    reason,
+    requestId: row.ref.id,
+    status: p.status ?? null,
+    hasDeliverable,
+    hasStagedDispatch,
+    artifactExists,
+  };
+}
+
+async function listSalesCollateralRequests({ status } = {}, { objects }) {
+  const rows = await objects.queryAll({
+    type: 'SalesCollateralRequest',
+    ...(status ? { where: { status } } : {}),
+  });
+  return {
+    total: rows.length,
+    items: rows.map(r => ({
+      id: r.ref.id,
+      name: r.properties.name,
+      collateralKind: r.properties.collateralKind,
+      status: r.properties.status,
+      targetIndustry: r.properties.targetIndustry ?? null,
+      customHeadline: r.properties.customHeadline ?? null,
+      previewUrl: r.properties.previewUrl ?? null,
+      generatedArtifactPath: r.properties.generatedArtifactPath ?? null,
+      deliveryChannel: r.properties.deliveryChannel,
+      updatedAt: r.properties.updatedAt ?? null,
+    })),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.1: Pre-Meeting Battle Card, Post-Meeting Follow-Through & Pipeline Hygiene
+// ---------------------------------------------------------------------------
+
+async function generatePreMeetingBrief({ organization, opportunity, scheduleEvent }, { objects }) {
+  const org = await objects.read(organization);
+  const [linkedOpps, linkedPeople, linkedEv, linkedIntakes, linkedThreads, allDecisions] = await allOrSerial([
+    () => objects.follow(organization, 'opportunities').catch(() => []),
+    () => objects.follow(organization, 'people').catch(() => []),
+    () => objects.follow(organization, 'evidences').catch(() => []),
+    () => objects.follow(organization, 'communicationIntakes').catch(() => []),
+    () => objects.follow(organization, 'outreachThreads').catch(() => []),
+    () => objects.queryAll({ type: 'Decision', where: { status: 'pending' } }).catch(() => []),
+  ]);
+
+  let focusOpp = null;
+  if (opportunity) {
+    focusOpp = await objects.read(opportunity);
+  } else {
+    focusOpp = linkedOpps.find(o => OPPORTUNITY_ACTIVE_STAGES.includes(o.properties.stage)) ?? linkedOpps[0] ?? null;
+  }
+
+  let sched = null;
+  if (scheduleEvent) {
+    sched = await readIfExists(objects, scheduleEvent);
+  }
+
+  const recentEvidence = [...linkedEv]
+    .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
+    .slice(0, 8)
+    .map(e => ({
+      id: e.ref.id,
+      kind: e.properties.kind,
+      name: e.properties.name,
+      occurredAt: e.properties.occurredAt,
+      notes: (e.properties.notes || '').slice(0, 260),
+    }));
+
+  const recentComms = [...linkedIntakes]
+    .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
+    .slice(0, 5)
+    .map(c => ({
+      id: c.ref.id,
+      channel: c.properties.channel,
+      occurredAt: c.properties.occurredAt,
+      topicSummary: c.properties.topicSummary,
+    }));
+
+  const orgNameLower = String(org.properties.name || '').toLowerCase();
+  const relatedDecisions = allDecisions
+    .filter(d => String(d.properties.name || '').toLowerCase().includes(orgNameLower) || String(d.properties.question || '').toLowerCase().includes(orgNameLower))
+    .slice(0, 4)
+    .map(d => ({ id: d.ref.id, name: d.properties.name, question: (d.properties.question || '').slice(0, 200) }));
+
+  const activeThreads = linkedThreads
+    .filter(t => !['replied', 'closed', 'dormant'].includes(t.properties.replyState))
+    .map(t => ({
+      id: t.ref.id,
+      subject: t.properties.subject,
+      replyState: t.properties.replyState,
+      cadenceStage: t.properties.cadenceStage,
+      nextFollowUpAt: t.properties.nextFollowUpAt ?? null,
+    }));
+
+  const suggestedQuestions = [];
+  if (focusOpp?.properties.nextAction) {
+    suggestedQuestions.push(`对齐既有下一步推进卡点：${focusOpp.properties.nextAction.slice(0, 140)}`);
+  }
+  if (!focusOpp?.properties.amount || focusOpp?.properties.pricingStatus === 'unpriced') {
+    suggestedQuestions.push('确认首期试点（Pilot Package）范围边界、预算口径与拍板决策人');
+  }
+  suggestedQuestions.push('确认会后 24 小时内需发出的材料（定制 Pitch Deck / 方案报价 / SOW）与下次评审时间');
+
+  const lines = [
+    `# 会前作战简报｜${org.properties.name}`,
+    sched ? `- **会议**：${sched.properties.name}（${sched.properties.startAt}）` : null,
+    `- **客户画像**：角色 \`${org.properties.orgRole}\`｜行业：${org.properties.industry || '待补充'}｜状态：${org.properties.customerStatus || '待确认'}`,
+    focusOpp
+      ? `- **当前核心商机**：${focusOpp.properties.name}（阶段 \`${focusOpp.properties.stage}\`，报价 \`${focusOpp.properties.pricingStatus || 'unpriced'}\`${focusOpp.properties.amount ? `，金额 ${focusOpp.properties.amount} ${focusOpp.properties.currency || ''}` : ''}）`
+      : '- **当前核心商机**：暂未关联活跃商机',
+    focusOpp?.properties.nextAction ? `- **上次定好的下一步**：${focusOpp.properties.nextAction}（截止 ${focusOpp.properties.nextActionDue || '未设'}）` : null,
+    '',
+    '## 本次会议必拿结论',
+    ...suggestedQuestions.map((q, idx) => `${idx + 1}. ${q}`),
+    '',
+    `## 近期接触与历史活动（共 ${linkedEv.length} 条，展示最近 ${recentEvidence.length} 条）`,
+    ...(recentEvidence.length > 0
+      ? recentEvidence.map(e => `- [${String(e.occurredAt || '').slice(0, 10)}] **${e.name}**${e.notes ? `：${e.notes}` : ''}`)
+      : ['- 暂无历史 Evidence 记录']),
+  ].filter(v => v !== null);
+
+  if (recentComms.length > 0) {
+    lines.push('', '## 最近跨渠道沟通摘要');
+    for (const c of recentComms) {
+      lines.push(`- [${String(c.occurredAt || '').slice(0, 10)} · ${c.channel}] ${c.topicSummary}`);
+    }
+  }
+  if (relatedDecisions.length > 0) {
+    lines.push('', '## 关联未决事项（Decision）');
+    for (const d of relatedDecisions) lines.push(`- ${d.name}：${d.question}`);
+  }
+
+  return {
+    organization: {
+      id: org.ref.id,
+      name: org.properties.name,
+      orgRole: org.properties.orgRole,
+      industry: org.properties.industry ?? null,
+      customerStatus: org.properties.customerStatus ?? null,
+      notes: org.properties.notes ?? null,
+    },
+    focusOpportunity: focusOpp
+      ? {
+          id: focusOpp.ref.id,
+          name: focusOpp.properties.name,
+          stage: focusOpp.properties.stage,
+          amount: focusOpp.properties.amount ?? null,
+          pricingStatus: focusOpp.properties.pricingStatus ?? null,
+          nextAction: focusOpp.properties.nextAction ?? null,
+          nextActionDue: focusOpp.properties.nextActionDue ?? null,
+        }
+      : null,
+    contacts: linkedPeople.slice(0, 8).map(p => ({ id: p.ref.id, name: p.properties.name, roleTitle: p.properties.roleTitle ?? null })),
+    totalEvidenceCount: linkedEv.length,
+    recentEvidence,
+    recentComms,
+    activeThreads,
+    relatedDecisions,
+    suggestedQuestions,
+    markdown: lines.join('\n'),
+  };
+}
+
+async function getMeetingFollowThroughContext({ evidence }, { objects }) {
+  const row = await objects.read(evidence);
+  const [[linkedOrg], [linkedOpp], allAssets] = await allOrSerial([
+    () => objects.follow(evidence, 'organization'),
+    () => objects.follow(evidence, 'opportunity'),
+    () => objects.queryAll({ type: 'Asset' }),
+  ]);
+  let org = linkedOrg;
+  if (!org && row.properties.matchedOrganizationId) {
+    const [found] = await objects.queryAll({ type: 'Organization', where: { id: row.properties.matchedOrganizationId } });
+    if (found) org = found;
+  }
+  let opp = linkedOpp;
+  if (!opp && row.properties.matchedOpportunityId) {
+    const [found] = await objects.queryAll({ type: 'Opportunity', where: { id: row.properties.matchedOpportunityId } });
+    if (found) opp = found;
+  }
+
+  let recentOrgEvidence = [];
+  let existingCollateral = [];
+  if (org) {
+    const [orgEvs, orgCols] = await allOrSerial([
+      () => objects.follow(org.ref, 'evidences').catch(() => []),
+      () => objects.follow(org.ref, 'salesCollateralRequests').catch(() => []),
+    ]);
+    recentOrgEvidence = orgEvs
+      .filter(e => e.ref.id !== row.ref.id)
+      .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
+      .slice(0, 5)
+      .map(e => ({ id: e.ref.id, kind: e.properties.kind, name: e.properties.name, occurredAt: e.properties.occurredAt, notes: (e.properties.notes || '').slice(0, 240) }));
+    existingCollateral = orgCols.map(c => ({ id: c.ref.id, name: c.properties.name, status: c.properties.status, collateralKind: c.properties.collateralKind }));
+  }
+
+  return {
+    evidence: { id: row.ref.id, ref: row.ref, ...row.properties },
+    organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, notes: org.properties.notes ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
+    recentOrgEvidence,
+    existingCollateral,
+    salesCollateralAssets: allAssets
+      .filter(a => ['sales_collateral', 'pitch_deck_template'].includes(a.properties.assetKind))
+      .map(a => ({ id: a.ref.id, name: a.properties.name, assetKind: a.properties.assetKind })),
+  };
+}
+
+function proposePostMeetingFollowThrough({
+  evidence,
+  followThroughSummary,
+  updatedOpportunityStage,
+  updatedOpportunityNextAction,
+  updatedOpportunityNextActionDue,
+  requestCollateralKind = 'none',
+  collateralPainPointsSummary,
+  dispatchConnector = 'feishu_mail',
+  dispatchOperation = 'mail_send',
+  recapSubject,
+  recapBody,
+  recipientAddressOrChatId,
+}, context) {
+  return context.edit(evidence, async graph => {
+    const row = await graph.read(evidence);
+    const p = row.properties;
+    if (p.kind !== 'meeting_minutes') {
+      throw new Error('仅 kind="meeting_minutes" 的会议纪要 Evidence 可执行会后跟进提案');
+    }
+    if (hasSensitivePiiLeak(followThroughSummary) || hasSensitivePiiLeak(updatedOpportunityNextAction ?? '')) {
+      throw new Error('会后跟进摘要包含未脱敏敏感信息，已拒绝写入');
+    }
+
+    let [org] = await graph.follow(evidence, 'organization');
+    if (!org && p.matchedOrganizationId) {
+      const [found] = await graph.queryAll({ type: 'Organization', where: { id: p.matchedOrganizationId } });
+      if (found) {
+        await link(graph, 'EvidenceOrganization', evidence, found.ref);
+        org = found;
+      }
+    }
+    let [opp] = await graph.follow(evidence, 'opportunity');
+    if (!opp && p.matchedOpportunityId) {
+      const [found] = await graph.queryAll({ type: 'Opportunity', where: { id: p.matchedOpportunityId } });
+      if (found) {
+        await link(graph, 'EvidenceOpportunity', evidence, found.ref);
+        opp = found;
+      }
+    }
+    const ownerPersonRef = ref('Person', 'person-sonic');
+    await graph.read(ownerPersonRef);
+
+    const nowIso = new Date().toISOString();
+
+    await graph.edit(evidence, row.revision, withUpdatedAt({
+      meetingFollowThroughStatus: 'proposed',
+      notes: `${p.notes ? `${p.notes}\n\n` : ''}[AIP 会后跟进提案] ${String(followThroughSummary).trim()}`.slice(0, 2000),
+    }));
+
+    // 1. Optional Opportunity advancement / nextAction update
+    if (opp && !OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage)) {
+      const oppPatch = {};
+      if (updatedOpportunityStage && updatedOpportunityStage !== opp.properties.stage) {
+        const legal = OPPORTUNITY_LEGAL_TRANSITIONS.get(opp.properties.stage);
+        if (legal && legal.has(updatedOpportunityStage)) {
+          oppPatch.stage = updatedOpportunityStage;
+        }
+      }
+      if (updatedOpportunityNextAction) {
+        oppPatch.nextAction = String(updatedOpportunityNextAction).slice(0, 1000);
+      }
+      if (updatedOpportunityNextActionDue) {
+        oppPatch.nextActionDue = String(updatedOpportunityNextActionDue).slice(0, 40);
+      }
+      if (Object.keys(oppPatch).length > 0) {
+        await graph.edit(opp.ref, opp.revision, withUpdatedAt(oppPatch));
+      }
+    }
+
+    // 2. Optional SalesCollateralRequest if meeting promised Pitch Deck / intro / proposal
+    if (requestCollateralKind && requestCollateralKind !== 'none' && org) {
+      const colId = 'colreq-mtg-' + salesKey([row.ref.id, requestCollateralKind]).slice(0, 18);
+      const colRef = ref('SalesCollateralRequest', colId);
+      const [priorCol] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: colId } });
+      if (!priorCol) {
+        await graph.create(colRef, withCreateTimestamps(compact({
+          id: colId,
+          name: `[会后承诺] ${org.properties.name} — ${requestCollateralKind}`.slice(0, 500),
+          collateralKind: requestCollateralKind,
+          status: 'requested',
+          targetIndustry: org.properties.industry || undefined,
+          painPointsSummary: String(collateralPainPointsSummary || followThroughSummary).slice(0, 3800),
+          language: 'zh',
+          deliveryChannel: dispatchConnector === 'gws_gmail' ? 'gmail' : dispatchConnector === 'feishu_im' ? 'feishu_im' : 'feishu_mail',
+          dataScope: 'company_internal',
+          sourceSystem: 'aip_post_meeting_followthrough',
+          sourceId: row.ref.id,
+          occurredAt: nowIso,
+          confirmationState: 'provisional',
+        })));
+        await linkBatch(graph, [
+          { type: 'SalesCollateralRequestOwner', from: colRef, to: ownerPersonRef },
+          { type: 'SalesCollateralRequestOrganization', from: colRef, to: org.ref },
+          opp && { type: 'SalesCollateralRequestOpportunity', from: colRef, to: opp.ref },
+        ]);
+      }
+    }
+
+    // 3. Stage Tier-2 HITL ExternalDispatch recap email draft (ZERO deferEffect)
+    const targetHint = recipientAddressOrChatId || org?.properties.name || p.name;
+    const payloadObj = dispatchOperation === 'im_send'
+      ? { chatId: targetHint, text: String(recapBody) }
+      : { to: [targetHint], subject: String(recapSubject), body: String(recapBody) };
+    const dedupeKey = `mtg-${salesKey([row.ref.id, 'recap']).slice(0, 24)}`;
+    const dispatchId = makeExternalDispatchId(dedupeKey);
+    const dispatchRef = ref('ExternalDispatch', dispatchId);
+    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    if (!priorDisp) {
+      await graph.create(dispatchRef, withCreateTimestamps({
+        id: dispatchId,
+        name: `[会后确认草稿] ${String(recapSubject)}`.slice(0, 500),
+        connector: dispatchConnector,
+        operation: dispatchOperation,
+        governanceTier: 'tier2_hitl',
+        status: 'pending_approval',
+        targetSummary: `${org?.properties.name || p.name} — 会后 24h 纪要确认与下一步邮件草稿`.slice(0, 300),
+        payloadJson: JSON.stringify(payloadObj),
+        dataScope: 'company_internal',
+        dedupeKey,
+        sourceSystem: 'aip_post_meeting_followthrough',
+        sourceId: row.ref.id,
+        occurredAt: nowIso,
+        confirmationState: 'provisional',
+      }));
+      await linkBatch(graph, [
+        { type: 'ExternalDispatchOwner', from: dispatchRef, to: ownerPersonRef },
+        org && { type: 'ExternalDispatchOrganization', from: dispatchRef, to: org.ref },
+        opp && { type: 'ExternalDispatchOpportunity', from: dispatchRef, to: opp.ref },
+      ]);
+    }
+  });
+}
+
+async function validatePostMeetingFollowThrough({ evidence }, { objects }) {
+  const row = await objects.read(evidence);
+  const p = row.properties;
+  const dispatches = await objects.queryAll({ type: 'ExternalDispatch', where: { sourceId: row.ref.id } });
+  const hasStagedDispatch = dispatches.some(d => d.properties.status === 'pending_approval' && d.properties.governanceTier === 'tier2_hitl');
+
+  let valid = true;
+  let reason = null;
+  if (p.meetingFollowThroughStatus !== 'proposed') {
+    valid = false;
+    reason = `meetingFollowThroughStatus 必须为 proposed，当前为 ${p.meetingFollowThroughStatus ?? 'null'}`;
+  } else if (!hasStagedDispatch) {
+    valid = false;
+    reason = '会后跟进提案必须包含一条待审批的 Tier-2 ExternalDispatch 会后确认邮件草稿';
+  }
+
+  return {
+    valid,
+    reason,
+    evidenceId: row.ref.id,
+    meetingFollowThroughStatus: p.meetingFollowThroughStatus ?? null,
+    hasStagedDispatch,
+  };
+}
+
+async function analyzeCrmPipelineHygiene({
+  asOfIso,
+  leadStagnantDays = 30,
+  qualifiedStagnantDays = 21,
+} = {}, { objects }) {
+  const nowMs = asOfIso && Number.isFinite(Date.parse(asOfIso)) ? Date.parse(asOfIso) : Date.now();
+  const [opps, allEvs] = await allOrSerial([
+    () => objects.queryAll({ type: 'Opportunity' }),
+    () => objects.queryAll({ type: 'Evidence' }),
+  ]);
+
+  const latestEvByOpp = new Map();
+  for (const ev of allEvs) {
+    const [opp] = await objects.follow(ev.ref, 'opportunity').catch(() => []);
+    if (!opp) continue;
+    const ms = Date.parse(ev.properties.occurredAt || ev.properties.recordedAt || 0);
+    if (!Number.isFinite(ms)) continue;
+    const prev = latestEvByOpp.get(opp.ref.id) ?? 0;
+    if (ms > prev) latestEvByOpp.set(opp.ref.id, ms);
+  }
+
+  const stagnantOpportunities = [];
+  const partnerReferralUpdates = [];
+
+  for (const opp of opps) {
+    const p = opp.properties;
+    const [org] = await objects.follow(opp.ref, 'organization').catch(() => []);
+    const lastActivityMs = Math.max(
+      latestEvByOpp.get(opp.ref.id) ?? 0,
+      Date.parse(p.updatedAt || p.recordedAt || 0) || 0,
+    );
+    const silentDays = Math.max(0, Math.floor((nowMs - lastActivityMs) / 86400_000));
+
+    // v0.5.0: Scope B2B sales stagnation alerts strictly to client_sales track
+    if (p.pipelineTrack && p.pipelineTrack !== 'client_sales') {
+      continue;
+    }
+    if (p.stage === 'lead' && silentDays >= leadStagnantDays) {
+      stagnantOpportunities.push({
+        id: opp.ref.id,
+        name: p.name,
+        stage: p.stage,
+        organizationId: org?.ref.id ?? null,
+        organizationName: org?.properties.name ?? null,
+        silentDays,
+        recommendedAction: '建议二选一：附新白皮书/案例换切入点重启，或标记 lost 休眠清理管道',
+      });
+    } else if (p.stage === 'qualified' && silentDays >= qualifiedStagnantDays) {
+      stagnantOpportunities.push({
+        id: opp.ref.id,
+        name: p.name,
+        stage: p.stage,
+        organizationId: org?.ref.id ?? null,
+        organizationName: org?.properties.name ?? null,
+        silentDays,
+        recommendedAction: 'qualified 停滞超 21 天：建议尽快发出首期试点方案/Pitch Deck 或重评优先级',
+      });
+    }
+
+    const isPartnerOrVc =
+      (org && ['partner', 'mixed'].includes(org.properties.orgRole)) ||
+      ['channel', 'financing'].includes(p.opportunityType);
+    if (isPartnerOrVc && ['qualified', 'proposal', 'negotiation', 'won'].includes(p.stage)) {
+      partnerReferralUpdates.push({
+        id: opp.ref.id,
+        name: p.name,
+        stage: p.stage,
+        organizationId: org?.ref.id ?? null,
+        organizationName: org?.properties.name ?? null,
+        recommendedAction: '建议向引荐人/伙伴发送 3 句话进展同步与致谢草稿，巩固转介绍飞轮',
+      });
+    }
+  }
+
+  return {
+    asOf: new Date(nowMs).toISOString(),
+    stagnantCount: stagnantOpportunities.length,
+    referralSyncCount: partnerReferralUpdates.length,
+    stagnantOpportunities: stagnantOpportunities.sort((a, b) => b.silentDays - a.silentDays).slice(0, 20),
+    partnerReferralUpdates: partnerReferralUpdates.slice(0, 20),
+  };
+}
+
+function scanCrmHygieneAndReferrals({
+  ownerPerson,
+  asOfIso,
+  leadStagnantDays = 30,
+  qualifiedStagnantDays = 21,
+  maxThreadsPerRun = 5,
+}, context) {
+  const nowIso = asOfIso && Number.isFinite(Date.parse(asOfIso)) ? asOfIso : new Date().toISOString();
+  const limit = Math.max(1, Math.min(20, Number(maxThreadsPerRun) || 5));
+
+  return context.edit(ownerPerson, async graph => {
+    await graph.read(ownerPerson);
+    const report = await analyzeCrmPipelineHygiene(
+      { asOfIso: nowIso, leadStagnantDays, qualifiedStagnantDays },
+      { objects: graph },
+    );
+
+    let created = 0;
+    for (const item of report.stagnantOpportunities) {
+      if (created >= limit) break;
+      const threadRef = `hygiene-stagnant:${item.id}`;
+      const threadId = 'outreach-' + salesKey(['feishu_mail', threadRef]).slice(0, 20);
+      const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
+      if (prior) continue;
+      const threadObjRef = ref('OutreachThread', threadId);
+      await graph.create(threadObjRef, withCreateTimestamps({
+        id: threadId,
+        name: `[商机停滞卫生清理] ${item.name}`.slice(0, 500),
+        channel: 'feishu_mail',
+        threadRef,
+        peerLabel: (item.organizationName || item.name).slice(0, 200),
+        peerFingerprint: 'peer-' + salesKey(['hygiene', item.id]).slice(0, 16),
+        subject: `商机停滞（${item.silentDays}天）重启或休眠评估：${item.name}`.slice(0, 500),
+        direction: 'outbound',
+        replyState: 'follow_up_due',
+        cadenceStage: 'd14_channel_switch',
+        lastOutboundAt: nowIso,
+        followUpAttemptCount: 2,
+        nextFollowUpAt: nowIso,
+        lastMessageSummary: `${item.recommendedAction}（当前阶段 ${item.stage}，已停滞 ${item.silentDays} 天）`,
+        dataScope: 'company_internal',
+        sourceSystem: 'foundry_crm_hygiene_scanner',
+        sourceId: item.id,
+        occurredAt: nowIso,
+        confirmationState: 'provisional',
+      }));
+      await linkBatch(graph, [
+        { type: 'OutreachThreadOwner', from: threadObjRef, to: ownerPerson },
+        item.organizationId && { type: 'OutreachThreadOrganization', from: threadObjRef, to: ref('Organization', item.organizationId) },
+        { type: 'OutreachThreadOpportunity', from: threadObjRef, to: ref('Opportunity', item.id) },
+      ]);
+      created += 1;
+    }
+
+    for (const refItem of report.partnerReferralUpdates) {
+      if (created >= limit) break;
+      const threadRef = `partner-referral:${refItem.id}:${refItem.stage}`;
+      const threadId = 'outreach-' + salesKey(['feishu_mail', threadRef]).slice(0, 20);
+      const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
+      if (prior) continue;
+      const threadObjRef = ref('OutreachThread', threadId);
+      await graph.create(threadObjRef, withCreateTimestamps({
+        id: threadId,
+        name: `[引荐人进展同步] ${refItem.name}（${refItem.stage}）`.slice(0, 500),
+        channel: 'feishu_mail',
+        threadRef,
+        peerLabel: (refItem.organizationName || refItem.name).slice(0, 200),
+        peerFingerprint: 'peer-' + salesKey(['referral', refItem.id]).slice(0, 16),
+        subject: `引荐进展同步与致谢：${refItem.name}`.slice(0, 500),
+        direction: 'outbound',
+        replyState: 'follow_up_due',
+        cadenceStage: 'd7_value_add',
+        lastOutboundAt: nowIso,
+        followUpAttemptCount: 0,
+        nextFollowUpAt: nowIso,
+        lastMessageSummary: refItem.recommendedAction,
+        dataScope: 'company_internal',
+        sourceSystem: 'foundry_crm_hygiene_scanner',
+        sourceId: refItem.id,
+        occurredAt: nowIso,
+        confirmationState: 'provisional',
+      }));
+      await linkBatch(graph, [
+        { type: 'OutreachThreadOwner', from: threadObjRef, to: ownerPerson },
+        refItem.organizationId && { type: 'OutreachThreadOrganization', from: threadObjRef, to: ref('Organization', refItem.organizationId) },
+        { type: 'OutreachThreadOpportunity', from: threadObjRef, to: ref('Opportunity', refItem.id) },
+      ]);
+      created += 1;
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Foundry 0.17.0 Native AIP AgentDriver (OpenAI-Compatible / configurable MDN_AIP_MODEL)
 // ---------------------------------------------------------------------------
 
 const COGNITIVE_TOOL_JSON_SCHEMAS = Object.freeze({
@@ -3381,6 +5629,74 @@ const AIP_CONSULTATION_SYSTEM_PROMPT = [
   '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。不要在提交后继续额外调用工具。',
 ].join('\n');
 
+const AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT = [
+  '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控外联跟进 AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+  '你的职责是针对 CRM 活跃商机及外发信件/消息超过 3 天或 5 天未回复的外联线程（OutreachThread），起草自然、克制、像顾问本人写的跟进邮件/消息草稿（Tier-2 ExternalDispatch），提交独立审阅人把关后再外发。',
+  '严格遵守以下执行顺序与约束：',
+  '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+  '2. 第一步：先调用 evaluate_function，function="GetOutreachFollowUpContext"，input={"thread": <用户载荷中的 object>}，读取该外联线程、沉默天数、客户组织、商机阶段、历史往来与销售弹药库 Asset。',
+  '3. 第二步：根据已跟进次数（followUpAttemptCount）与沉默天数选择分轮次策略（3天 → 再5天 → 再7天 → 休眠）：',
+  '   - 第 1 轮（3 天未回复）：cadenceStage="d3_nudge"，strategyAction="send_follow_up"，nextFollowUpDays=5——语气真诚自然，轻声询问近期进展，关心对方是否方便看一眼上次发的内容，主动问问看是不是有什么问题、顾虑或想法可以直接回复邮件沟通；严禁生硬催促或推销口吻；',
+  '   - 第 2 轮（再 5 天未回复）：cadenceStage="d7_value_add"，strategyAction="send_follow_up"，nextFollowUpDays=7——结合该客户行业/商机痛点分享一个具体切入思路或首期试点参考，再次友好邀请对方直接回邮件给反馈；',
+  '   - 第 3 轮（再 7 天未回复）：cadenceStage="d14_channel_switch"，strategyAction="switch_channel"，nextFollowUpDays=14——温和确认对方近期是否排期较忙，提出可改换飞书/微信异步文字沟通或等对方方便时再回邮件推进；',
+  '   - 超过 3 轮仍无响应：cadenceStage="dormant"，strategyAction="mark_dormant"——建议归档休眠，不再打扰。',
+  '   【沟通方式硬规则（必须严格遵守）】默认采用纯邮件/异步文字沟通：**严禁主动提议打电话、语音通话、short call、quick call、jump on a call 或主动约 15 分钟电话会**；请直接引导对方通过回复邮件异步交流（除非对方在历史往来中明确主动要求开会或打电话）。',
+  '4. 第三步：调用一次 apply_action，action="ProposeOutreachFollowUp"，在 input 中传入 thread、strategyAction、cadenceStage、followUpStrategySummary（中文策略与理由，至少 20 字，严禁包含手机号/邮箱/密钥）、nextFollowUpDays；若非休眠，还必须提供 draftSubject、draftBody 与 draftTargetSummary。',
+  '   【语种硬规则（必须严格遵守）】先检查 GetOutreachFollowUpContext 返回的 languageRule.preferredReplyLanguage（以及原邮件 subject / lastMessageSummary 语种）：',
+  '   - 如果对方/原线程使用英文（preferredReplyLanguage="en"）：draftSubject 和 draftBody 必须 100% 使用地道、简洁、克制的自然英文撰写（严禁在 draftSubject 或 draftBody 中夹杂任何中文字符或中文括号备注！）；',
+  '   - 如果对方/原线程使用中文（preferredReplyLanguage="zh"）：使用专业、温和、像顾问本人写的中文撰写 draftSubject 和 draftBody；',
+  '   - 无论对外草稿是英文还是中文，内部审阅字段 followUpStrategySummary 始终保持中文。',
+  '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。绝不绕过 Scenario 或自动发送。',
+].join('\n');
+
+const AIP_SALES_COLLATERAL_SYSTEM_PROMPT = [
+  '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控售前方案与定制 Pitch Deck AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+  '你的职责是根据客户组织画像、商机阶段、沟通痛点与标准弹药库（Forge/sales 模板），产出客户专属定制版 HTML Pitch Deck，并起草附带预览链接的 Tier-2 ExternalDispatch 外发草稿。',
+  '严格遵守以下执行顺序与约束：',
+  '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+  '2. 第一步：先调用 evaluate_function，function="GetSalesCollateralContext"，input={"request": <用户载荷中的 object>}，读取该需求单、客户组织行业/备注、商机、近期沟通痛点、已注册的 salesAssets 以及 Forge/sales 核心素材节选。',
+  '3. 第二步：提炼该客户的 3-4 条行业核心痛点（industryPainPoints）、3-4 条 Operation Front 定制价值主张（tailoredValueProps）、一句话定制封面标题（customHeadline）、推荐首期试点范围（recommendedPilotScope）和标杆依据（caseStudyHighlight），并撰写一封简洁专业的配套发送邮件（emailSubject + emailBody）。语种必须严格跟随客户/需求单语言：若 request.language="en" 或原沟通为英文，emailSubject 与 emailBody 必须 100% 用地道英文撰写；若为中文则用中文。',
+  '4. 第三步：调用一次 apply_action，action="ProposeTailoredSalesCollateral"，传入 request、targetIndustry、customHeadline、industryPainPoints、tailoredValueProps、recommendedPilotScope、caseStudyHighlight、proposalSummary（至少 20 字中文内部说明，严禁含手机号/邮箱/密钥）、emailSubject、emailBody（以及可选的 templateAsset）。该动作会自动基于 pitch-deck-v12.html 渲染定制 HTML 制品、登记 DeliverableVersion 并暂存 Tier-2 外发草稿。',
+  '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）提交独立审阅人把关。',
+].join('\n');
+
+const AIP_POST_MEETING_SYSTEM_PROMPT = [
+  '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控会后跟进 AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+  '你的职责是根据刚入库的外部客户会议纪要（Evidence kind=meeting_minutes），在 24 小时黄金窗口内一次性起草会后跟进三件套并提交独立审阅人把关。',
+  '严格遵守以下执行顺序与约束：',
+  '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+  '2. 第一步：先调用 evaluate_function，function="GetMeetingFollowThroughContext"，input={"evidence": <用户载荷中的 object>}，读取会议纪要全文、关联组织、商机与弹药库。',
+  '3. 第二步：提炼会议共识、下一步行动（updatedOpportunityNextAction）、合理截止日期（updatedOpportunityNextActionDue，YYYY-MM-DD）及是否需要推进商机阶段；若会上客户要求发介绍/Pitch Deck/方案，设置 requestCollateralKind（如 pitch_deck / company_intro / pilot_proposal）及痛点摘要；同时撰写一封简洁专业的会后纪要确认邮件（recapSubject + recapBody），语种必须严格匹配客户会议语言（英文会议用纯英文，中文会议用中文）。',
+  '4. 第三步：调用一次 apply_action，action="ProposePostMeetingFollowThrough"，传入 evidence、followThroughSummary（至少 20 字中文内部说明，严禁含手机号/邮箱/密钥）、recapSubject、recapBody 及上述可选商机与物料参数。',
+  '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）提交审阅。',
+].join('\n');
+
+function resolveSystemPromptForWorkflow(promptText) {
+  const text = String(promptText ?? '');
+  if (text.includes('GetMeetingFollowThroughContext') || text.includes('ProposePostMeetingFollowThrough')) {
+    return {
+      systemPrompt: AIP_POST_MEETING_SYSTEM_PROMPT,
+      nudge: '请使用工具完成操作：先调 evaluate_function(GetMeetingFollowThroughContext)，再调 apply_action(ProposePostMeetingFollowThrough)，最后调 submit_workflow_proposal({})。',
+    };
+  }
+  if (text.includes('GetOutreachFollowUpContext') || text.includes('ProposeOutreachFollowUp') || text.includes('OutreachThread')) {
+    return {
+      systemPrompt: AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT,
+      nudge: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
+    };
+  }
+  if (text.includes('GetSalesCollateralContext') || text.includes('ProposeTailoredSalesCollateral') || text.includes('SalesCollateralRequest')) {
+    return {
+      systemPrompt: AIP_SALES_COLLATERAL_SYSTEM_PROMPT,
+      nudge: '请使用工具完成操作：先调 evaluate_function(GetSalesCollateralContext)，再调 apply_action(ProposeTailoredSalesCollateral)，最后调 submit_workflow_proposal({})。',
+    };
+  }
+  return {
+    systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
+    nudge: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+  };
+}
+
 function createDeepSeekAgentDriver() {
   const cfg = resolveAipDriverConfig();
   return {
@@ -3406,8 +5722,9 @@ function createDeepSeekAgentDriver() {
         },
       }));
 
+      const { systemPrompt, nudge } = resolveSystemPromptForWorkflow(prompt);
       const messages = [
-        { role: 'system', content: AIP_CONSULTATION_SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         { role: 'user', content: prompt },
       ];
 
@@ -3450,8 +5767,7 @@ function createDeepSeekAgentDriver() {
           if (turn < maxTurns - 1) {
             messages.push({
               role: 'user',
-              content:
-                '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+              content: nudge,
             });
             continue;
           }
@@ -3494,6 +5810,146 @@ function createDeepSeekAgentDriver() {
 // Module Registration
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// External OpenAI-compatible embeddings for semantic search (added 2026-12-04)
+// ---------------------------------------------------------------------------
+// embedTextExternal@1.0.0 is one vector space: text-embedding-v4 at 1024 dimensions, currently served by
+// Alibaba Cloud Model Studio. MDN_EMBEDDING_BASE_URL and MDN_EMBEDDING_API_KEY in the installation env choose
+// the OpenAI-compatible endpoint. Another model or dimension count is another vector space: register a new
+// Function version (new implementation id) and build new semantic indexes for it. The engine lets only
+// embedTextLocal read protected text, so CONFIDENTIAL or compartmented fields never reach this Function.
+const EXTERNAL_EMBEDDING_MODEL = 'text-embedding-v4';
+const EXTERNAL_EMBEDDING_DIMENSIONS = 1024;
+const EXTERNAL_EMBEDDING_MAX_CHARS = 6000;
+const EXTERNAL_EMBEDDING_CACHE_LIMIT = 512;
+const EXTERNAL_EMBEDDING_IMPLEMENTATION_ID =
+  `mdn-openai-compatible-embedding:${EXTERNAL_EMBEDDING_MODEL}:${EXTERNAL_EMBEDDING_DIMENSIONS}:v1`;
+const externalEmbeddingCache = new Map();
+
+export const EXTERNAL_EMBEDDING_DEFINITION = {
+  apiName: 'embedTextExternal',
+  description: "外部 OpenAI 兼容向量嵌入函数（text-embedding-v4，1024 维，当前由阿里云百炼北京提供）。只用于未受保护的文本；机密或带隔离区的字段由引擎强制只能使用 embedTextLocal。更换模型或维度需要发布新的函数版本并重建语义索引。",
+  version: '1.0.0',
+  parameters: {
+    type: 'object',
+    properties: { text: { type: 'string' } },
+    required: ['text'],
+    additionalProperties: false,
+  },
+  returns: {
+    type: 'array',
+    items: { type: 'number' },
+    minItems: EXTERNAL_EMBEDDING_DIMENSIONS,
+    maxItems: EXTERNAL_EMBEDDING_DIMENSIONS,
+  },
+};
+
+function externalEmbeddingConfig() {
+  const baseUrl = String(process.env.MDN_EMBEDDING_BASE_URL ?? '').trim().replace(/\/+$/, '');
+  const apiKey = String(process.env.MDN_EMBEDDING_API_KEY ?? '').trim();
+  const model = String(process.env.MDN_EMBEDDING_MODEL ?? EXTERNAL_EMBEDDING_MODEL).trim();
+  const dimensions = Number(process.env.MDN_EMBEDDING_DIMENSIONS ?? EXTERNAL_EMBEDDING_DIMENSIONS);
+  if (!baseUrl || !apiKey) {
+    throw new Error('embedTextExternal needs MDN_EMBEDDING_BASE_URL and MDN_EMBEDDING_API_KEY in the installation env');
+  }
+  let url;
+  try {
+    url = new URL(baseUrl);
+  } catch {
+    throw new Error('MDN_EMBEDDING_BASE_URL is not a valid URL');
+  }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) {
+    throw new Error('MDN_EMBEDDING_BASE_URL must use https (plain http only on loopback)');
+  }
+  if (model !== EXTERNAL_EMBEDDING_MODEL || dimensions !== EXTERNAL_EMBEDDING_DIMENSIONS) {
+    throw new Error(
+      `embedTextExternal@1.0.0 is pinned to ${EXTERNAL_EMBEDDING_MODEL} at ${EXTERNAL_EMBEDDING_DIMENSIONS} dimensions; ` +
+        'another model needs a new Function version and new semantic indexes',
+    );
+  }
+  return { endpoint: `${baseUrl}/embeddings`, apiKey, model, dimensions };
+}
+
+function externalEmbeddingPause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Embedding request aborted'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error('Embedding request aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function embedTextExternal({ text }, context = {}) {
+  const input = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, EXTERNAL_EMBEDDING_MAX_CHARS);
+  if (!input) {
+    // Whitespace has no meaning to embed; one fixed unit vector keeps such rows out of every result.
+    const unit = new Array(EXTERNAL_EMBEDDING_DIMENSIONS).fill(0);
+    unit[0] = 1;
+    return unit;
+  }
+  const config = externalEmbeddingConfig();
+  const cacheKey = createHash('sha256').update(`${config.model}\u0000${input}`).digest('hex');
+  const cached = externalEmbeddingCache.get(cacheKey);
+  if (cached) {
+    externalEmbeddingCache.delete(cacheKey);
+    externalEmbeddingCache.set(cacheKey, cached);
+    return [...cached];
+  }
+  const timeout = AbortSignal.timeout(25_000);
+  const signal = context?.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) await externalEmbeddingPause(400 * 3 ** (attempt - 1), signal);
+    let response;
+    try {
+      response = await fetch(config.endpoint, {
+        method: 'POST',
+        signal,
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${config.apiKey}` },
+        body: JSON.stringify({
+          model: config.model,
+          input: [input],
+          dimensions: config.dimensions,
+          encoding_format: 'float',
+        }),
+      });
+    } catch (error) {
+      if (signal.aborted) throw new Error('Embedding request aborted or timed out');
+      lastError = new Error(`Embedding request failed: ${String(error?.message ?? error).slice(0, 200)}`);
+      continue;
+    }
+    const body = await response.json().catch(() => null);
+    if (!response.ok) {
+      const detail = String(body?.error?.message ?? body?.message ?? response.statusText).slice(0, 200);
+      lastError = new Error(`Embedding provider returned HTTP ${response.status}: ${detail}`);
+      if (response.status === 429 || response.status >= 500) continue;
+      throw lastError;
+    }
+    const vector = body?.data?.[0]?.embedding;
+    if (!Array.isArray(vector) || vector.length !== config.dimensions || !vector.every(value => Number.isFinite(value))) {
+      throw new Error(
+        `Embedding provider returned ${Array.isArray(vector) ? vector.length : 'no'} values; expected ${config.dimensions}`,
+      );
+    }
+    externalEmbeddingCache.set(cacheKey, vector);
+    if (externalEmbeddingCache.size > EXTERNAL_EMBEDDING_CACHE_LIMIT) {
+      externalEmbeddingCache.delete(externalEmbeddingCache.keys().next().value);
+    }
+    return [...vector];
+  }
+  throw lastError ?? new Error('Embedding request failed');
+}
+
 export function register() {
   const evalEntries = [
     // Core delivery actions & guards
@@ -3530,18 +5986,23 @@ export function register() {
     ['RecordEvidence', recordEvidence],
     ['SubmitCrmSalesSignal', submitCrmSalesSignal],
     ['ApplyCrmSalesSignal', applyCrmSalesSignal],
-    ['IngestCommunicationIntake', ingestCommunicationIntake],
     ['TriageCommunicationIntake', triageCommunicationIntake],
     ['ProposeCommunicationIntakeConsultation', proposeCommunicationIntakeConsultation],
+    ['NormalizePipelineRow', normalizePipelineRow],
 
     // Execution, Blockable Dependency & Decision
     ['RecordWorkItem', recordWorkItem],
     ['UpdateWorkItemStatus', updateWorkItemStatus],
+    ['ApplyFeishuTaskCompletion', applyFeishuTaskCompletion],
+    ['ReconcileFeishuTaskCompletionSignal', reconcileFeishuTaskCompletionSignal],
+    ['CanReconcileFeishuTaskCompletionSignal', canReconcileFeishuTaskCompletionSignal],
+    ['CanApplyFeishuTaskCompletion', canApplyFeishuTaskCompletion],
     ['RecordDependency', recordDependency],
     ['CanRecordDependency', canRecordDependency],
     ['ResolveDependency', resolveDependency],
     ['CanResolveDependency', canResolveDependency],
     ['RecordDecision', recordDecision],
+    ['DismissCommunicationIntake', dismissCommunicationIntake],
     ['ResolveDecision', resolveDecision],
     ['CanResolveDecision', canResolveDecision],
 
@@ -3570,9 +6031,7 @@ export function register() {
     ['GetCommunicationIntakeContext', getCommunicationIntakeContext],
     ['ValidateCommunicationIntakeConsultation', validateCommunicationIntakeConsultation],
 
-    // Company ScheduleEvent actions, guard & read-only query
-    ['RecordCompanyScheduleEvent', recordCompanyScheduleEvent],
-    ['MarkScheduleEventSynced', markScheduleEventSynced],
+    // Company ScheduleEvent status guard & read-only query (RecordCompanyScheduleEvent & MarkScheduleEventSynced retired in v0.7.0 -> ScheduleEventSource D1 Pipeline)
     ['UpdateScheduleEventStatus', updateScheduleEventStatus],
     ['CanUpdateScheduleEventStatus', canUpdateScheduleEventStatus],
     ['ListUpcomingCompanySchedules', listUpcomingCompanySchedules],
@@ -3580,6 +6039,7 @@ export function register() {
     // Governed External Actions (Feishu + Google Workspace via Foundry action_effects)
     ['RequestSelfExternalAction', requestSelfExternalAction],
     ['StageExternalDispatch', stageExternalDispatch],
+    ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
     ['ApproveExternalDispatch', approveExternalDispatch],
     ['CanApproveExternalDispatch', canApproveExternalDispatch],
     ['RejectExternalDispatch', rejectExternalDispatch],
@@ -3588,20 +6048,85 @@ export function register() {
     ['CanExecuteApprovedExternalDispatch', canExecuteApprovedExternalDispatch],
     ['RecordExternalDispatchReceipt', recordExternalDispatchReceipt],
     ['ListExternalDispatches', listExternalDispatches],
+
+    // P1: OutreachThread tracking, silence scan & cognitive follow-up Scenarios
+    ['UpsertOutreachThread', upsertOutreachThread],
+    ['ScanDueOutreachAndOpportunities', scanDueOutreachAndOpportunities],
+    ['CheckOutreachSilence', checkOutreachSilence],
+    ['GetOutreachFollowUpContext', getOutreachFollowUpContext],
+    ['ProposeOutreachFollowUp', proposeOutreachFollowUp],
+    ['ValidateOutreachFollowUpProposal', validateOutreachFollowUpProposal],
+    ['ListOutreachThreads', listOutreachThreads],
+
+    // P2: Sales collateral & tailored Pitch Deck automation pipeline
+    ['RequestSalesCollateral', requestSalesCollateral],
+    ['MarkSalesCollateralDelivered', markSalesCollateralDelivered],
+    ['GetSalesCollateralContext', getSalesCollateralContext],
+    ['ProposeTailoredSalesCollateral', proposeTailoredSalesCollateral],
+    ['ValidateSalesCollateralProposal', validateSalesCollateralProposal],
+    ['ListSalesCollateralRequests', listSalesCollateralRequests],
+
+    // v0.4.1: Pre-Meeting Battle Card, Post-Meeting Follow-Through & Pipeline Hygiene
+    ['GeneratePreMeetingBrief', generatePreMeetingBrief],
+    ['GetMeetingFollowThroughContext', getMeetingFollowThroughContext],
+    ['ProposePostMeetingFollowThrough', proposePostMeetingFollowThrough],
+    ['ValidatePostMeetingFollowThrough', validatePostMeetingFollowThrough],
+    ['AnalyzeCrmPipelineHygiene', analyzeCrmPipelineHygiene],
+    ['ScanCrmHygieneAndReferrals', scanCrmHygieneAndReferrals],
+
+    // Dynamic workflow triage handlers (replacing hardcoded workflow literals)
+    ['TriageBlockedCommitment', triageBlockedCommitment],
+    ['RunOpportunityQualificationPlaybook', runOpportunityQualificationPlaybook],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
+
+  const embedLocalDef = {
+    apiName: 'embedTextLocal',
+    description: '本地双语（中英）语义向量嵌入函数（256 维，零外部出境，支持受保护客户数据与 SemanticSearch 增量索引）',
+    version: '1.0.0',
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    returns: {
+      type: 'array',
+      items: { type: 'number' },
+      minItems: EMBED_LOCAL_DIM,
+      maxItems: EMBED_LOCAL_DIM,
+    },
+  };
 
   return {
     driver: () => createDeepSeekAgentDriver(),
     effects: new Map([
       ['FeishuConnectorEffect', executeFeishuConnectorEffect],
+      ['CompleteBoundFeishuWorkItem', executeBoundFeishuWorkItemCompletion],
       ['GwsConnectorEffect', executeGwsConnectorEffect],
     ]),
     handlers: new Map([
       ...evalEntries,
-      // Backing Data Source readers (CRM Organization & Person only — NOT marked scenarioEvaluation)
+      // Backing Data Source readers (6 Foundry D1 Pipeline DataSources — NOT marked scenarioEvaluation)
       ['ReadCrmOrganizationSnapshot', makeCrmSnapshotReader()],
       ['ReadCrmPersonSnapshot', makeCrmSnapshotReader()],
+      ['ReadCommIntakeSnapshot', makeCrmSnapshotReader()],
+      ['ReadScheduleEventSnapshot', makeCrmSnapshotReader()],
+      ['ReadMeetingMinutesSnapshot', makeCrmSnapshotReader()],
+      ['ReadFeishuTaskCompletionSignals', makeCrmSnapshotReader()],
+      ['ReadSalesAssetSnapshot', makeCrmSnapshotReader()],
     ]),
+    functions: [
+      {
+        definition: embedLocalDef,
+        implementationId: 'mdn-bilingual-semantic-local-256-v1',
+        handler: withScenarioEvaluation(embedTextLocal),
+      },
+      {
+        definition: EXTERNAL_EMBEDDING_DEFINITION,
+        implementationId: EXTERNAL_EMBEDDING_IMPLEMENTATION_ID,
+        handler: withScenarioEvaluation(embedTextExternal),
+      },
+    ],
     sources: new Map([
       ['CrmOrganizationSource', makeCrmSourceProjection('Organization', [
         'id', 'name', 'orgRole', 'aliases', 'partnerType', 'customerStatus', 'partnerStatus',
@@ -3612,6 +6137,364 @@ export function register() {
         'id', 'name', 'roleTitle', 'contactValidity', 'channelRef',
         'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
       ])],
+      ['FeishuTaskCompletionSource', makeCrmSourceProjection('FeishuTaskCompletionSignal', ['id', 'name', 'taskGuid', 'workItemId', 'eventDigest'])],
+      ['CommIntakeSource', makeCrmSourceProjection('CommunicationIntake', [
+        'id', 'name', 'channel', 'triageState', 'relationshipClass',
+        'sellerSide', 'actionableSales', 'confidence', 'projectKey',
+        'peerLabel', 'peerFingerprint', 'topicSummary', 'classifierMode',
+        'dataScope', 'proposedNextAction', 'targetOpportunityRevision', 'triageReason',
+        'direction', 'threadRef', 'lastOutboundAt', 'lastInboundAt',
+        'replyState', 'collateralIntent',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+      ])],
+      ['ScheduleEventSource', makeCrmSourceProjection('ScheduleEvent', [
+        'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
+        'location', 'agendaSummary', 'sourceChannel',
+        'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+        'dataScope', 'dedupeKey',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+      ])],
+      ['MeetingMinutesSource', makeCrmSourceProjection('Evidence', [
+        'id', 'name', 'kind', 'meetingFollowThroughStatus',
+        'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
+        'sourceSystem', 'sourceId', 'confirmationState', 'notes',
+        'matchedOrganizationId', 'matchedOpportunityId',
+      ])],
+      ['SalesAssetSource', makeCrmSourceProjection('Asset', [
+        'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
+        'canonicalRef', 'description',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+      ])],
     ]),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// v0.5.2: Local Bilingual Semantic Embedding (256-dim, zero egress) & Release Evaluation Gate
+// ---------------------------------------------------------------------------
+
+const EMBED_LOCAL_DIM = 256;
+const EMBED_CONCEPT_DIMS = 48;
+const EMBED_HASH_DIMS = EMBED_LOCAL_DIM - EMBED_CONCEPT_DIMS;
+
+const BILINGUAL_CONCEPT_ANCHORS = [
+  /报价|比价|询价|底价|加价|利润|quote|quoting|pricing|quotation|rate/gi,
+  /孤岛|整合|打通|老系统|重构|erp|crm|cim|silo|integrat|legacy/gi,
+  /geo|seo|获客|流量|投流|sem|关键词|信源|站群|lead|marketing|traffic/gi,
+  /提案|方案|公司介绍|简介|简报|pitch|deck|proposal|brochure|intro/gi,
+  /通用版|定制版|模板|标准版|标准化|template|generic|custom|tailor/gi,
+  /合同|签约|协议|法务|条款|msa|sow|contract|agreement|legal|redline/gi,
+  /预算|费用|价格|收款|付款|发票|请款|水单|usd|rmb|budget|fee|invoice|payment/gi,
+  /试点|演示|原型|验证|demo|poc|pilot|trial|prototype|sandbox/gi,
+  /接口|api|mcp|a2a|webhook|sdk|接入|联调|准入|订位|availability|booking/gi,
+  /本体|ontology|foundry|palantir|图谱|知识图谱|语义|semantic|graph/gi,
+  /agent|智能体|工作流|自动化|调度|分流|workflow|automat|dispatch|orchestrat/gi,
+  /货代|物流|海运|空运|航线|清关|订仓|订柜|海外仓|尾程|freight|logistics|shipping|customs/gi,
+  /决策|汇报|审批|拍板|cmo|ceo|cto|vp|主管|领导|decision|approval|exec/gi,
+  /交付|验收|交接|演练|周报|里程碑|deliver|acceptance|handover|milestone/gi,
+  /微信|企微|邮件|邮箱|飞书|群聊|单聊|电话|wechat|mail|email|feishu|lark/gi,
+  /跟进|催跟|沉默|回信|回执|查收|未回|followup|follow-up|nudge|reply|receipt/gi,
+  /会议|纪要|妙记|访谈|会谈|拜访|日程|meeting|minutes|agenda|call|interview/gi,
+  /机票|酒店|出行|餐厅|餐饮|打车|旅游|flight|hotel|restaurant|ride|travel|tablecheck/gi,
+  /汽车|车机|试车|app|t-box|南非|加油站|tps|vehicle|car|auto|south africa/gi,
+  /保险|理赔|暖哇|nova|insurance|claims|underwriting/gi,
+  /电商|内容|短视频|直播|红人|ecommerce|content|retail/gi,
+  /融资|投资|vc|天使|股权|战略合作|fundrais|investor|capital|equity/gi,
+  /伙伴|生态|引荐|牵线|渠道|代理|分销|partner|ecosystem|referral|channel/gi,
+  /研发|代码|ci|cd|测试|部署|工程|sdlc|code|devops|deploy|engineer/gi,
+  /安全|权限|脱敏|合规|隐私|门禁|security|permission|compliance|privacy|guard/gi,
+  /客服|接待|工单|筛选|投诉|售后|support|service|ticket|triage/gi,
+  /财务|单据|核对|对账|报销|税务|finance|accounting|reconcil|audit/gi,
+  /模型|llm|token|deepseek|openai|claude|gemini|gpt|model|prompt|rag|vector/gi,
+  /招聘|面试|岗位|团队|工程师|hire|recruit|role|team|fde/gi,
+  /背景|尽调|主体|实体|办公|规模|entity|due diligence|background|company/gi,
+  /痛点|问题|卡点|风险|阻塞|异常|退信|pain|blocker|risk|issue|bounce|error/gi,
+  /降温|观察|休眠|关闭|丢单|取消|dormant|lost|cancel|close|stagnant/gi,
+  /升级|版本|发布|回滚|迁移|upgrade|release|rollback|migration|schema/gi,
+  /官网|网站|域名|页面|landing|website|domain|cloudflare|html|pdf/gi,
+  /数据|数据库|postgres|sql|指标|监控|data|database|metric|monitor/gi,
+  /时间|期限|截止|延期|逾期|排期|deadline|due|overdue|schedule/gi,
+  /确认|同意|认可|驳回|修改|confirm|approve|reject|revise|feedback/gi,
+  /中国|上海|海外|美国|欧洲|香港|新加坡|china|shanghai|overseas|global|singapore/gi,
+  /训练|培训|赋能|课程|工作坊|train|enable|workshop|onboarding/gi,
+  /咖啡|饮品|门店|零售|manner|coffee|store|merchant/gi,
+  /滴滴|去哪儿|美团|携程|千问|腾讯|阿里|didi|qunar|meituan|ctrip|tencent|alibaba/gi,
+  /产品|平台|中台|引擎|工具|product|platform|engine|tool|os/gi,
+  /成功|案例|标杆|效果|roi|量化|价值|case|result|value|impact/gi,
+  /承诺|待办|任务|行动|commitment|todo|task|action/gi,
+  /冲突|重复|去重|清洗|归并|conflict|dedupe|cleanse|merge|binding/gi,
+  /草稿|审阅|人机协同|hitl|draft|review|scenario|stage/gi,
+  /附件|文档|表格|云盘|知识库|attachment|doc|sheet|drive|wiki/gi,
+  /优先级|紧急|高优|重点|核心|priority|urgent|core|focus/gi,
+];
+
+function fnv1a32(str, seed = 0x811c9dc5) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+export function embedTextLocal({ text }) {
+  const raw = String(text ?? '').trim();
+  const vec = new Float64Array(EMBED_LOCAL_DIM);
+
+  // 1. Bilingual concept anchor dimensions (0..47)
+  for (let i = 0; i < BILINGUAL_CONCEPT_ANCHORS.length && i < EMBED_CONCEPT_DIMS; i++) {
+    const matches = raw.match(BILINGUAL_CONCEPT_ANCHORS[i]);
+    if (matches && matches.length > 0) {
+      vec[i] += 2.2 * Math.log1p(matches.length);
+    }
+  }
+
+  // 2. Signed feature-hashed bilingual n-gram dimensions (48..255)
+  const addFeature = (token, weight) => {
+    const h1 = fnv1a32(token, 0x811c9dc5);
+    const h2 = fnv1a32(token, 0x9e3779b1);
+    const bucket = EMBED_CONCEPT_DIMS + (h1 % EMBED_HASH_DIMS);
+    const sign = (h2 & 1) === 0 ? 1 : -1;
+    vec[bucket] += sign * weight;
+  };
+
+  const lower = raw.toLowerCase();
+  const latinTokens = lower.match(/[a-z0-9][a-z0-9_.-]{1,}/g) ?? [];
+  for (const tok of latinTokens) {
+    addFeature('w:' + tok, 1.3);
+    if (tok.length >= 4) {
+      for (let i = 0; i <= tok.length - 3; i++) {
+        addFeature('g:' + tok.slice(i, i + 3), 0.45);
+      }
+    }
+  }
+
+  const cjkRuns = raw.match(/[\u4e00-\u9fff]+/g) ?? [];
+  for (const run of cjkRuns) {
+    for (let i = 0; i < run.length; i++) {
+      addFeature('c1:' + run[i], 0.55);
+      if (i + 1 < run.length) addFeature('c2:' + run.slice(i, i + 2), 1.45);
+      if (i + 2 < run.length) addFeature('c3:' + run.slice(i, i + 3), 1.0);
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < EMBED_LOCAL_DIM; i++) normSq += vec[i] * vec[i];
+  if (normSq === 0) {
+    // Non-zero deterministic fallback for punctuation-only or empty text
+    vec[EMBED_CONCEPT_DIMS + (fnv1a32(raw || 'empty') % EMBED_HASH_DIMS)] = 1;
+    normSq = 1;
+  }
+  const invNorm = 1 / Math.sqrt(normSq);
+  const out = new Array(EMBED_LOCAL_DIM);
+  for (let i = 0; i < EMBED_LOCAL_DIM; i++) {
+    out[i] = Number((vec[i] * invNorm).toFixed(6));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.0: Deterministic D1 Pipeline Row Normalizer (CSV null -> undefined & typed coercion)
+// ---------------------------------------------------------------------------
+function normalizePipelineRow(row) {
+  const out = {};
+  const boolFields = new Set(['sellerSide', 'actionableSales']);
+  const numFields = new Set(['confidence']);
+  const intFields = new Set(['targetOpportunityRevision']);
+  for (const [key, rawVal] of Object.entries(row ?? {})) {
+    if (rawVal === null || rawVal === undefined) {
+      out[key] = undefined;
+      continue;
+    }
+    if (key === 'aliases') {
+      if (Array.isArray(rawVal)) {
+        const cleaned = rawVal.map(v => String(v).trim()).filter(Boolean);
+        out[key] = cleaned.length ? cleaned : undefined;
+      } else {
+        const s = String(rawVal).trim();
+        if (!s) {
+          out[key] = undefined;
+        } else if (s.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(s);
+            const cleaned = Array.isArray(parsed) ? parsed.map(v => String(v).trim()).filter(Boolean) : [];
+            out[key] = cleaned.length ? cleaned : undefined;
+          } catch {
+            out[key] = s.split('|').map(v => v.trim()).filter(Boolean);
+          }
+        } else {
+          const cleaned = s.split('|').map(v => v.trim()).filter(Boolean);
+          out[key] = cleaned.length ? cleaned : undefined;
+        }
+      }
+      continue;
+    }
+    if (typeof rawVal === 'string') {
+      const trimmed = rawVal.trim();
+      if (trimmed === '') {
+        out[key] = undefined;
+        continue;
+      }
+      if (boolFields.has(key)) {
+        if (trimmed.toLowerCase() === 'true') out[key] = true;
+        else if (trimmed.toLowerCase() === 'false') out[key] = false;
+        else out[key] = trimmed;
+        continue;
+      }
+      if (numFields.has(key)) {
+        const n = Number(trimmed);
+        out[key] = Number.isFinite(n) ? n : trimmed;
+        continue;
+      }
+      if (intFields.has(key)) {
+        const n = Number(trimmed);
+        out[key] = Number.isInteger(n) ? n : trimmed;
+        continue;
+      }
+      out[key] = trimmed;
+      continue;
+    }
+    out[key] = rawVal;
+  }
+  return out;
+}
+
+export const MDN_RELEASE_EVALUATION_POLICY = 'mdn-company-release-gate-v1';
+
+export function evaluateMdnCompanyRelease(model, bindings) {
+  const doc = model.document;
+  const objNames = new Set((doc.objectTypes ?? []).map(o => o.apiName));
+  const actionMap = new Map((doc.actionTypes ?? []).map(a => [a.apiName, a]));
+  const fnMap = new Map((doc.functionTypes ?? []).map(f => [f.apiName, f]));
+  const ifaceNames = new Set((doc.interfaceTypes ?? []).map(i => i.apiName));
+  const srcNames = new Set((doc.dataSources ?? []).map(s => s.apiName));
+  const described = typeof bindings?.describe === 'function' ? bindings.describe(model) : { functions: {}, sources: {} };
+
+  const requiredObjects = [
+    'Organization', 'Person', 'Opportunity', 'Evidence',
+    'Decision', 'OutreachThread', 'ExternalDispatch', 'SalesCollateralRequest',
+  ];
+  const missingObjects = requiredObjects.filter(n => !objNames.has(n));
+
+  const outreachObj = (doc.objectTypes ?? []).find(o => o.apiName === 'OutreachThread');
+  const cadenceEnum = outreachObj?.properties?.cadenceStage?.schema?.enum ?? [];
+  const proposeAction = actionMap.get('ProposeOutreachFollowUp');
+  const proposeConnectors = proposeAction?.parameters?.properties?.dispatchConnector?.enum ?? [];
+  const proposeOps = proposeAction?.parameters?.properties?.dispatchOperation?.enum ?? [];
+
+  const hitlActions = ['ApproveExternalDispatch', 'RejectExternalDispatch', 'ExecuteApprovedExternalDispatch'];
+  const missingCriteria = hitlActions.filter(name => {
+    const a = actionMap.get(name);
+    return !a || !Array.isArray(a.submissionCriteria) || a.submissionCriteria.length === 0;
+  });
+
+  const embedDef = fnMap.get('embedTextLocal');
+  const embedBound = Boolean(embedDef?.version && !embedDef.edits && described.functions?.embedTextLocal);
+
+  const entitySourcesOk = ['CrmOrganizationSource', 'CrmPersonSource'].every(
+    s => srcNames.has(s) && Boolean(described.sources?.[s]),
+  );
+
+  const machineryLogs = (doc.objectTypes ?? []).filter(o => o.machinery);
+
+  const criticalHandlers = [
+    'UpsertOutreachThread', 'CheckOutreachSilence', 'GetOutreachFollowUpContext',
+    'ProposeOutreachFollowUp', 'MarkSalesCollateralDelivered', 'ResolveDecision',
+    'NormalizePipelineRow',
+  ];
+  const missingHandlers = criticalHandlers.filter(h => !described.functions?.[h]);
+
+  const allSixPerceptionSources = [
+    'CrmOrganizationSource', 'CrmPersonSource', 'CommIntakeSource',
+    'ScheduleEventSource', 'MeetingMinutesSource', 'SalesAssetSource',
+  ];
+  const retiredPerceptionActions = [
+    'IngestCommunicationIntake', 'RecordCompanyScheduleEvent', 'MarkScheduleEventSynced',
+  ];
+  const fullPerceptionCutoverOk =
+    allSixPerceptionSources.every(s => srcNames.has(s) && Boolean(described.sources?.[s])) &&
+    retiredPerceptionActions.every(a => !actionMap.has(a) && !fnMap.has(a));
+
+  const sensitiveTypeChecks = [
+    ['Project', null],
+    ['ProjectSummary', null],
+    ['CommunicationIntake', 'topicSummary'],
+    ['ExternalDispatch', 'payloadJson'],
+    ['CommercialMilestone', 'amount'],
+    ['CommercialMilestone', 'invoiceRef'],
+    ['CommercialMilestone', 'paymentEvidenceRef'],
+    ['Person', 'channelRef'],
+    ['Evidence', 'notes'],
+    ['Opportunity', 'amount'],
+  ];
+  const objMap = new Map((doc.objectTypes ?? []).map(o => [o.apiName, o]));
+  const missingClassifications = sensitiveTypeChecks
+    .filter(([typeName, propName]) => {
+      const obj = objMap.get(typeName);
+      const cls = propName ? obj?.properties?.[propName]?.classification : obj?.classification;
+      return !cls || !['CONFIDENTIAL', 'RESTRICTED'].includes(cls.sensitivity);
+    })
+    .map(([t, p]) => (p ? `${t}.${p}` : t));
+
+  return {
+    policy: MDN_RELEASE_EVALUATION_POLICY,
+    checks: [
+      {
+        name: 'core_object_types_present',
+        passed: missingObjects.length === 0,
+        detail: missingObjects.length ? `Missing: ${missingObjects.join(', ')}` : `All ${requiredObjects.length} core ObjectTypes verified`,
+      },
+      {
+        name: 'outreach_d1_cadence_and_cross_channel_task_supported',
+        passed: cadenceEnum.includes('d1_receipt_check') && proposeConnectors.includes('feishu_task') && proposeOps.includes('task_create'),
+        detail: `cadenceStage=${cadenceEnum.join(',')}; connectors=${proposeConnectors.join(',')}`,
+      },
+      {
+        name: 'external_dispatch_hitl_guards_enforced',
+        passed: missingCriteria.length === 0,
+        detail: missingCriteria.length ? `Missing submissionCriteria: ${missingCriteria.join(', ')}` : 'All 3 Tier-2 HITL actions guarded',
+      },
+      {
+        name: 'semantic_embedding_function_bound',
+        passed: embedBound,
+        detail: embedBound ? `embedTextLocal@${embedDef.version} bound` : 'embedTextLocal missing or unbound',
+      },
+      {
+        name: 'entity_resolution_datasources_bound',
+        passed: entitySourcesOk,
+        detail: entitySourcesOk ? 'CrmOrganizationSource & CrmPersonSource bound' : 'Missing CRM entity resolution sources',
+      },
+      {
+        name: 'full_external_perception_pipelines_bound',
+        passed: fullPerceptionCutoverOk,
+        detail: fullPerceptionCutoverOk
+          ? 'All 6 D1 DataSources bound & 3 legacy sync Actions retired'
+          : 'Missing one of 6 D1 DataSources or legacy sync Action still present',
+      },
+      {
+        name: 'machinery_process_logs_intact',
+        passed: machineryLogs.length >= 9,
+        detail: `${machineryLogs.length} Machinery ProcessLog ObjectTypes active`,
+      },
+      {
+        name: 'provenance_and_accountability_interfaces_intact',
+        passed: ifaceNames.has('ProvenanceTracked') && ifaceNames.has('Accountable'),
+        detail: `interfaces=${[...ifaceNames].join(',')}`,
+      },
+      {
+        name: 'critical_commercial_handlers_bound',
+        passed: missingHandlers.length === 0,
+        detail: missingHandlers.length ? `Unbound: ${missingHandlers.join(', ')}` : `All ${criticalHandlers.length} critical handlers bound`,
+      },
+      {
+        name: 'sensitive_schema_classifications_present',
+        passed: missingClassifications.length === 0,
+        detail: missingClassifications.length
+          ? `Unclassified sensitive targets: ${missingClassifications.join(', ')}`
+          : `All ${sensitiveTypeChecks.length} sensitive types/properties classified`,
+      },
+    ],
   };
 }

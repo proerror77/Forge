@@ -2,13 +2,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compileMdnCompanyOntology } from '../ontology.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const MDN_FOUNDRY_DIR = resolve(THIS_DIR, '..');
-export const DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH = resolve(
-  THIS_DIR,
-  'mdn-company-v0.7.2-ontology.json',
-);
 
 export const MDN_COMPANY_WORKSHOP_ID = 'mdn-company-workshop';
 export const MDN_COMPANY_WORKSHOP_VERSION = '0.7.2';
@@ -483,18 +480,9 @@ export function resolveDefaultFoundryEngineDir() {
   throw new Error('Set MDN_FOUNDRY_ENGINE_DIR or configure ~/.mdn-company/env');
 }
 
-export function loadMdnCompanyOntologyPackage(explicitPath) {
-  const candidates = [
-    explicitPath ? resolve(explicitPath) : null,
-    join(process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company'), 'installation', 'ontology.json'),
-    DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return JSON.parse(readFileSync(candidate, 'utf8'));
-    }
-  }
-  throw new Error(`Unable to locate MDNCompany v0.7.2 ontology package in: ${candidates.join(', ')}`);
+export async function buildMdnCompanyOntologyPackage(engineDir = resolveDefaultFoundryEngineDir()) {
+  const { bundle } = await compileMdnCompanyOntology(engineDir);
+  return bundle;
 }
 
 export async function buildMdnCompanySolutionPackage(options = {}) {
@@ -503,7 +491,10 @@ export async function buildMdnCompanySolutionPackage(options = {}) {
     pathToFileURL(resolve(engineDir, 'packages/runtime/solution-packages.js')).href
   );
   const ontologyPackage =
-    options.ontologyPackage ?? loadMdnCompanyOntologyPackage(options.ontologyPackagePath);
+    options.ontologyPackage ??
+    (options.ontologyPackagePath
+      ? JSON.parse(readFileSync(resolve(options.ontologyPackagePath), 'utf8'))
+      : await buildMdnCompanyOntologyPackage(engineDir));
 
   return packageSolution({
     solutionId: options.solutionId ?? MDN_COMPANY_WORKSHOP_ID,

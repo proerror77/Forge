@@ -12,7 +12,9 @@ import {
   assertNoSensitiveLeakage,
   sanitizeText,
   scanSensitiveLeakage,
-} from './sync-crm-state.mjs';
+} from './pii-sanitizer.mjs';
+import { recognizePrivateImages, routePersonalFacts, deliverPersonalFacts, makeProductionPersonalClient, removePrivateScheduleFragments } from './personal-intake-action.mjs';
+import { withChannelBusLock, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -55,10 +57,10 @@ export const DEFAULT_GWS_BRIDGE_PATH = join(
 export const DEFAULT_HERMES_ENV_PATH = join(homedir(), '.hermes', '.env');
 export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
-const FEISHU_SELF_OPEN_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
-const FEISHU_HERMES_DM_CHAT_ID = 'oc_579313884fab0a8426964119b82c9016';
+const FEISHU_SELF_OPEN_ID = process.env.MDN_SELF_FEISHU_USER_ID || '';
+const FEISHU_HERMES_DM_CHAT_ID = process.env.MDN_FEISHU_HERMES_DM_CHAT_ID || '';
 const WECHAT_TOP_N_MSG = 8;
-const GMAIL_FETCH_CONCURRENCY = 4;
+const GMAIL_FETCH_CONCURRENCY = 2;
 const GMAIL_METADATA_HEADERS = [
   'From',
   'To',
@@ -135,7 +137,7 @@ const DELIVERY_FAULT_RE =
   /故障|报错|不可用|崩溃|线上异常|生产异常|生产故障|服务中断|接口超时|无法访问|无法登录|500\s*错误|502|503|504|outage|incident|production\s*(?:bug|issue|down)|critical\s*error|service\s*down/i;
 
 const SALES_INTENT_RE =
-  /报价|SOW|试点|方案|联调|需求|演示|合同|推进|立项|预算|排期|签约|续约|二期|Phase\s*\d|POC|评估|报价单|合作方案|商务推进|AI\s*转型|Agent|Ontology|工作坊|workshop|proposal|quote|pricing|pilot|contract|statement\s*of\s*work|follow[- ]?up|next\s*step|下一步|约时间|拉会/i;
+  /报价|SOW|试点|方案|联调|需求|演示|合同|推进|立项|预算|排期|签约|续约|二期|Phase\s*\d|POC|评估|报价单|合作方案|商务推进|AI\s*转型|Agent|Ontology|工作坊|workshop|proposal|quote|pricing|pilot|contract|statement\s*of\s*work|follow[- ]?up|next\s*step|下一步|约时间|拉会|公司介绍|产品介绍|能力介绍|案例介绍|企业介绍|业务介绍|介绍材料|介绍文档|pitch\s*deck|company\s*intro|capability\s*sheet|ManDoNothing|Operation\s*Front|商业计划书/i;
 
 const AD_PITCH_RE =
   /卖酒|卖茶|代开发票|低价贷款|微商|限时优惠|免费领取|刷单|招商加盟|群发推广|促销活动|优惠券|promotional\s*offer|limited[- ]time\s*discount|cold\s*outreach/i;
@@ -450,12 +452,14 @@ async function execCommandJson(cmd, args, { env, timeoutMs = 90_000, retries = 1
     } catch (error) {
       lastError = error;
       if (attempt < retries) {
-        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
       }
     }
   }
+  const stderrSnippet = lastError?.stderr ? String(lastError.stderr).trim().slice(0, 180) : '';
   const msg = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new Error(`${cmd} ${args.slice(0, 2).join(' ')} failed: ${desensitizeIntakeText(msg, 200) ?? 'error'}`);
+  const detail = stderrSnippet ? `${stderrSnippet} (${msg})` : msg;
+  throw new Error(`${cmd} ${args.slice(0, 2).join(' ')} failed: ${desensitizeIntakeText(detail, 220) ?? 'error'}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -587,13 +591,14 @@ function isBulkEmail({ senders = [], subject = '', headers = {}, body = '' }) {
 // 4 Real Channel Collectors (Isolated, Zero Raw Shell Injection)
 // ---------------------------------------------------------------------------
 
-async function collectWechatChannel({ startMs, nowIso, env }) {
+async function collectWechatChannel({ startMs, nowIso, env, personalFrom }) {
+  const localImages=[]; let pendingImages=0; const imageBudget={count:0};
   const warnings = [];
   const wxBin = process.env.MDN_WX_BIN || 'wx';
   const parsed = await execCommandJson(wxBin, ['sessions', '--json', '-n', '200'], {
     env,
     timeoutMs: 90_000,
-    retries: 1,
+    retries: 2,
   });
   const sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sessions) ? parsed.sessions : null;
   if (!sessions) {
@@ -643,7 +648,15 @@ async function collectWechatChannel({ startMs, nowIso, env }) {
           }
         }
       }
-      for (const m of (Array.isArray(arr) ? arr : []).slice(-WECHAT_TOP_N_MSG)) {
+      const captured=(Array.isArray(arr) ? arr : []).slice(-WECHAT_TOP_N_MSG);
+      if(Number.isFinite(personalFrom)) {
+        try {
+          const pictures=await recognizePrivateImages({username:user,name:chatName||user},captured,imageBudget,personalFrom,Date.parse(nowIso),wxBin);
+          localImages.push(...pictures.events);
+          pendingImages+=pictures.pending;
+        } catch { pendingImages++; }
+      }
+      for (const m of captured) {
         const text = String(m?.content ?? m?.text ?? '').trim();
         if (!text) continue;
         msgs.push({
@@ -665,6 +678,7 @@ async function collectWechatChannel({ startMs, nowIso, env }) {
         sender: chatName,
         senderId: user,
         text: String(s.summary).slice(0, 300),
+        fromSessionSummary: true,
         occurredAt: sessionTsIso,
         direction: 'inbound',
       });
@@ -687,7 +701,7 @@ async function collectWechatChannel({ startMs, nowIso, env }) {
       isGroup: Boolean(s.is_group || user.endsWith('@chatroom')),
     });
   }
-  return { items: conversations, warnings };
+  return { items: conversations, warnings, localImages, pendingImages };
 }
 
 async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
@@ -903,9 +917,13 @@ async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, no
       const fromAddr = m.head_from?.mail_address ? [String(m.head_from.mail_address)] : [];
       const fromName = String(m.head_from?.name ?? '').trim();
       const recipientList = [];
+      const recipientNames = [];
       for (const field of ['to', 'cc']) {
         for (const a of m[field] ?? []) {
           if (a?.mail_address) recipientList.push(String(a.mail_address));
+          if (a?.name && !(a.mail_address || '').endsWith('@mandonothing.com')) {
+            recipientNames.push(String(a.name).trim());
+          }
         }
       }
       const { emails: senders } = extractEmailsAndNames(fromAddr);
@@ -918,7 +936,7 @@ async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, no
         ? recipients.filter(e => !e.endsWith('@mandonothing.com'))
         : senders;
       const peerLabelRaw =
-        fromName ||
+        (direction === 'outbound' ? recipientNames[0] : fromName) ||
         (externalEmails[0] ? externalEmails[0].split('@')[0] : '') ||
         subject ||
         '飞书邮件联系人';
@@ -971,54 +989,68 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
     throw new Error('Gmail getProfile failed to confirm mailbox address');
   }
 
-  const query = `after:${Math.floor(startDate.getTime() / 1000) - 1} before:${Math.floor(endDate.getTime() / 1000) + 1} -in:spam -in:trash -in:drafts`;
+  const afterSec = Math.floor(startDate.getTime() / 1000) - 1;
+  const beforeSec = Math.floor(endDate.getTime() / 1000) + 1;
+  const gmailQueries = [
+    `in:sent after:${afterSec} before:${beforeSec} -in:spam -in:trash -in:drafts`,
+    `after:${afterSec} before:${beforeSec} -in:spam -in:trash -in:drafts -category:promotions -category:social -category:forums -from:notifications@github.com -from:noreply@github.com`,
+  ];
   const fetchedIds = new Set();
   const messageIds = [];
-  let pageToken = null;
-  const seenTokens = new Set();
 
-  for (let page = 0; page < MAX_MAIL_PAGES; page += 1) {
-    const resp = await gmailCall(['messages', 'list'], {
-      q: query,
-      maxResults: 100,
-      ...(pageToken ? { pageToken } : {}),
-    });
-    const listItems = Array.isArray(resp?.messages)
-      ? resp.messages
-      : resp?.resultSizeEstimate === 0
-        ? []
-        : null;
-    if (!listItems) {
-      throw new Error('Gmail messages list returned incomplete payload');
-    }
+  for (const query of gmailQueries) {
+    let pageToken = null;
+    const seenTokens = new Set();
+    for (let page = 0; page < MAX_MAIL_PAGES; page += 1) {
+      const resp = await gmailCall(['messages', 'list'], {
+        q: query,
+        maxResults: 100,
+        ...(pageToken ? { pageToken } : {}),
+      });
+      const listItems = Array.isArray(resp?.messages)
+        ? resp.messages
+        : resp?.resultSizeEstimate === 0
+          ? []
+          : null;
+      if (!listItems) {
+        throw new Error('Gmail messages list returned incomplete payload');
+      }
 
-    for (const item of listItems) {
-      const mid = String(item?.id ?? '');
-      if (!mid || fetchedIds.has(mid)) continue;
-      fetchedIds.add(mid);
-      messageIds.push(mid);
-    }
+      for (const item of listItems) {
+        const mid = String(item?.id ?? '');
+        if (!mid || fetchedIds.has(mid)) continue;
+        fetchedIds.add(mid);
+        messageIds.push(mid);
+      }
 
-    pageToken = resp.nextPageToken;
-    if (!pageToken) break;
-    if (seenTokens.has(pageToken)) {
-      throw new Error('Gmail messages list returned invalid pagination cursor');
+      pageToken = resp.nextPageToken;
+      if (!pageToken) break;
+      if (seenTokens.has(pageToken)) {
+        throw new Error('Gmail messages list returned invalid pagination cursor');
+      }
+      seenTokens.add(pageToken);
     }
-    seenTokens.add(pageToken);
   }
 
-  // Phase 1: Metadata-first fetch in bounded batches of 4 to drop excluded labels, out-of-window, and bulk mail
-  const metadataMsgs = await mapInBatches(messageIds, GMAIL_FETCH_CONCURRENCY, async mid => {
-    const msg = await gmailCall(['messages', 'get'], {
-      id: mid,
-      format: 'metadata',
-      metadataHeaders: GMAIL_METADATA_HEADERS,
-    });
-    if (msg?.id !== mid || !msg?.payload) {
-      throw new Error(`Gmail messages get (metadata) failed for ${mid}`);
+  // Phase 1: Metadata-first fetch in bounded batches (fault-tolerant per message so 1 bad message never kills Gmail)
+  const metadataRaw = await mapInBatches(messageIds, GMAIL_FETCH_CONCURRENCY, async mid => {
+    try {
+      const msg = await gmailCall(['messages', 'get'], {
+        id: mid,
+        format: 'metadata',
+        metadataHeaders: GMAIL_METADATA_HEADERS,
+      });
+      if (msg?.id !== mid || !msg?.payload) {
+        warnings.push(`gmail metadata incomplete for ${mid}`);
+        return null;
+      }
+      return msg;
+    } catch (err) {
+      warnings.push(`gmail metadata skipped (${mid}): ${err instanceof Error ? err.message.slice(0, 120) : 'error'}`);
+      return null;
     }
-    return msg;
   });
+  const metadataMsgs = metadataRaw.filter(Boolean);
 
   const survivingIds = [];
   for (const msg of metadataMsgs) {
@@ -1037,20 +1069,27 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
     }
     const subject = String(headers.subject ?? '').trim();
     const fromInfo = extractEmailsAndNames([headers.from ?? '']);
-    if (isBulkEmail({ senders: fromInfo.emails, subject, headers, body: '' })) {
+    if (!labels.has('SENT') && isBulkEmail({ senders: fromInfo.emails, subject, headers, body: '' })) {
       continue;
     }
     survivingIds.push(msg.id);
   }
 
-  // Phase 2: Fetch full bodies ONLY for surviving non-bulk in-window emails (bounded concurrency 4)
-  const fullMsgs = await mapInBatches(survivingIds, GMAIL_FETCH_CONCURRENCY, async mid => {
-    const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
-    if (msg?.id !== mid || !msg?.payload) {
-      throw new Error(`Gmail messages get (full) failed for ${mid}`);
+  // Phase 2: Fetch full bodies ONLY for surviving non-bulk in-window emails (fault-tolerant per message)
+  const fullRaw = await mapInBatches(survivingIds, GMAIL_FETCH_CONCURRENCY, async mid => {
+    try {
+      const msg = await gmailCall(['messages', 'get'], { id: mid, format: 'full' });
+      if (msg?.id !== mid || !msg?.payload) {
+        warnings.push(`gmail full body incomplete for ${mid}`);
+        return null;
+      }
+      return msg;
+    } catch (err) {
+      warnings.push(`gmail full body skipped (${mid}): ${err instanceof Error ? err.message.slice(0, 120) : 'error'}`);
+      return null;
     }
-    return msg;
   });
+  const fullMsgs = fullRaw.filter(Boolean);
 
   const byThread = new Map();
   for (const msg of fullMsgs) {
@@ -1553,6 +1592,12 @@ export function matchFoundryEntity(conversation, graph) {
     oppsByOrgId.get(orgId).push(opp);
   }
 
+  const personById = new Map();
+  for (const p of persons) {
+    const pid = p.ref?.id ?? p.id;
+    if (pid) personById.set(pid, p);
+  }
+
   const peerHeaderRaw = [
     conversation.peerName,
     ...(conversation.partnerNames ?? []),
@@ -1565,6 +1610,70 @@ export function matchFoundryEntity(conversation, graph) {
 
   const fullTextRaw = `${peerHeaderRaw} ${(conversation.messages ?? []).map(m => m.text).join(' ')}`;
   const fullTextNorm = normalizeNameForMatch(fullTextRaw);
+
+  // Tier-0: Authoritative Foundry Entity Resolution bindings (`entity_bindings` via `lookup_entity`)
+  const entityBindings = graph?.entityBindings;
+  if (entityBindings instanceof Map && entityBindings.size > 0) {
+    const ch = String(conversation.channel ?? '').toLowerCase();
+    const personKeys = [];
+    for (const rawPid of conversation.peerIds ?? []) {
+      const pid = String(rawPid ?? '').trim();
+      if (!pid) continue;
+      if (pid.includes('@') && !pid.endsWith('@chatroom')) personKeys.push(`email:${pid.toLowerCase()}`);
+      else if (ch === 'wechat' || pid.startsWith('wxid_')) personKeys.push(`wechat:${pid}`);
+      else if (ch === 'feishu_im') personKeys.push(`feishu_im:${pid}`);
+    }
+    const rawKey = String(conversation.rawKey ?? '').trim();
+    if (rawKey.startsWith('wx:')) personKeys.push(`wechat:${rawKey.slice(3)}`);
+    const peerNameLow = String(conversation.peerName ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (peerNameLow) personKeys.push(`peer:${peerNameLow}`);
+
+    for (const k of personKeys) {
+      const hit = entityBindings.get(`CrmPersonSource::${k}`);
+      if (hit?.type === 'Person' && personById.has(hit.id)) {
+        const matchedPerson = personById.get(hit.id);
+        const linkedOrgIds = (personOrgIds instanceof Map ? personOrgIds.get(hit.id) : personOrgIds?.[hit.id]) ?? [];
+        const validOrgIds = linkedOrgIds.filter(oid => orgById.has(oid));
+        if (validOrgIds.length === 1) {
+          const orgId = validOrgIds[0];
+          const matchedOrganization = orgById.get(orgId);
+          const matchedOpportunity = pickBestActiveOpportunity(oppsByOrgId.get(orgId) ?? [], fullTextRaw, fullTextNorm);
+          return {
+            matchedOrganization,
+            matchedOpportunity,
+            matchedPerson,
+            matchSource: 'entity_resolution_person',
+            ambiguous: false,
+            candidateOrgIds: [orgId],
+          };
+        }
+      }
+    }
+
+    const orgKeys = [];
+    if (rawKey.startsWith('wx:') && rawKey.endsWith('@chatroom')) orgKeys.push(`wechat_chatroom:${rawKey.slice(3)}`);
+    for (const dom of conversation.peerDomains ?? []) {
+      const d = String(dom ?? '').trim().toLowerCase();
+      if (d) orgKeys.push(`domain:${d}`);
+    }
+    if (peerNameLow) orgKeys.push(`alias:${peerNameLow}`);
+
+    for (const k of orgKeys) {
+      const hit = entityBindings.get(`CrmOrganizationSource::${k}`);
+      if (hit?.type === 'Organization' && orgById.has(hit.id)) {
+        const matchedOrganization = orgById.get(hit.id);
+        const matchedOpportunity = pickBestActiveOpportunity(oppsByOrgId.get(hit.id) ?? [], fullTextRaw, fullTextNorm);
+        return {
+          matchedOrganization,
+          matchedOpportunity,
+          matchedPerson: null,
+          matchSource: 'entity_resolution_org',
+          ambiguous: false,
+          candidateOrgIds: [hit.id],
+        };
+      }
+    }
+  }
 
   // Score organizations by evidence tier (header/domain > person_unique_org > body_mention > multi_org)
   const orgScores = new Map();
@@ -1976,19 +2085,35 @@ async function classifyBatchWithJev(entries, apiKey) {
     };
   }
 
-  const res = await fetch(JEV_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${apiKey}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({
-      state: JSON.stringify({ background: 'MDNCompany 跨渠道商务线索分类（已脱敏）', conversations: stateItems }),
-      model: 'jev-latest',
-      questions,
-    }),
-    signal: AbortSignal.timeout(45_000),
-  });
+  let res = null;
+  let lastFetchErr = null;
+  for (let attempt = 0; attempt <= 2; attempt += 1) {
+    try {
+      res = await fetch(JEV_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          state: JSON.stringify({ background: 'MDNCompany 跨渠道商务线索分类（已脱敏）', conversations: stateItems }),
+          model: 'jev-latest',
+          questions,
+        }),
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (res.ok || res.status < 500) break;
+      lastFetchErr = new Error(`Jev API HTTP ${res.status}`);
+    } catch (err) {
+      lastFetchErr = err;
+    }
+    if (attempt < 2) {
+      await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+    }
+  }
+  if (!res) {
+    throw lastFetchErr ?? new Error('Jev API fetch failed');
+  }
   if (!res.ok) {
     throw new Error(`Jev API HTTP ${res.status}`);
   }
@@ -2113,6 +2238,43 @@ function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAU
   const combinedRaw = `${conv.subject ?? ''} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
   const bucket = detectTopicBucket(combinedRaw);
 
+  // P1/P2 thread direction, reply state & collateral intent extraction
+  const msgList = Array.isArray(conv.messages) ? conv.messages : [];
+  let lastOutboundAt;
+  let lastInboundAt;
+  for (const m of msgList) {
+    const ts = normalizeIsoTimestamp(m.occurredAt, normalizeIsoTimestamp(conv.occurredAt));
+    if (m.direction === 'outbound') {
+      if (!lastOutboundAt || ts > lastOutboundAt) lastOutboundAt = ts;
+    } else {
+      if (!lastInboundAt || ts > lastInboundAt) lastInboundAt = ts;
+    }
+  }
+  if (!lastOutboundAt && conv.direction === 'outbound') {
+    lastOutboundAt = normalizeIsoTimestamp(conv.occurredAt);
+  }
+  if (!lastInboundAt && conv.direction === 'inbound') {
+    lastInboundAt = normalizeIsoTimestamp(conv.occurredAt);
+  }
+  const threadDirection = lastOutboundAt && lastInboundAt
+    ? 'bidirectional'
+    : lastOutboundAt
+      ? 'outbound'
+      : 'inbound';
+  const threadReplyState = lastOutboundAt
+    ? (!lastInboundAt || Date.parse(lastOutboundAt) > Date.parse(lastInboundAt) ? 'awaiting_reply' : 'replied')
+    : 'no_reply_needed';
+  const safeThreadRef = makeSafeKey([conv.channel, conv.rawSourceRef || conv.rawKey || peerFingerprint], 'thr');
+  const collateralIntent = /pitch\s*deck|BP\b|PPT|宣讲|演示稿|路演/i.test(combinedRaw)
+    ? 'pitch_deck'
+    : /公司介绍|产品介绍|能力介绍|简介|发.*资料|发一份介绍|capability\s*sheet|company\s*(?:intro|overview|profile)/i.test(combinedRaw)
+      ? 'company_intro'
+      : /案例|标杆|case\s*study|客户故事/i.test(combinedRaw)
+        ? 'case_study'
+        : /方案报价|试点方案|SOW|报价单|proposal|pilot\s*package/i.test(combinedRaw)
+          ? 'proposal_quote'
+          : 'none';
+
   let projectKey;
   if (matchedOppId) {
     projectKey = makeSafeKey([matchedOppId.replace(/^opp-/, 'opp')], 'opp');
@@ -2209,16 +2371,41 @@ function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAU
     proposedNextAction: finalNextAction,
     targetOpportunityRevision: finalTargetRev,
     triageReason,
+    direction: threadDirection,
+    threadRef: safeThreadRef,
+    lastOutboundAt,
+    lastInboundAt,
+    replyState: threadReplyState,
+    collateralIntent,
   });
 
   validateIntakeInputInvariants(input);
 
+  const outreachMeta = {
+    channel: input.channel,
+    threadRef: safeThreadRef,
+    name: `${peerLabel} · ${input.channel} · ${desensitizeIntakeText(conv.subject, 80, '商务跟进')}`.slice(0, 500),
+    peerLabel,
+    peerFingerprint,
+    subject: desensitizeIntakeText(conv.subject, 200, name),
+    direction: threadDirection,
+    lastOutboundAt,
+    lastInboundAt,
+    lastMessageSummary: topicSummary,
+    ownerPerson: { type: 'Person', id: ownerPersonId },
+    organization: matchedOrgId ? { type: 'Organization', id: matchedOrgId } : undefined,
+    opportunity: finalOppRef,
+    occurredAt: input.occurredAt,
+  };
+
   return {
     channel: input.channel,
+    isGroup: Boolean(conv.isGroup),
     peerFingerprint,
     digest,
     requestId,
     input,
+    outreachMeta,
     matchSource: match?.matchSource ?? 'unmatched',
     ambiguousMatch: Boolean(match?.ambiguous),
   };
@@ -2494,7 +2681,41 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
     return data;
   }
 
-  return { health, queryAll, invokeIngestAction };
+  async function invokeUpsertOutreachThread(requestId, input) {
+    assertNoSensitiveLeakage(input, `UpsertOutreachThread:${requestId}`);
+    const { status, data } = await requestJson(
+      '/ontology/actions',
+      { action: 'UpsertOutreachThread', requestId, input },
+      30_000,
+    );
+    if (status !== 200) {
+      const err = new Error(
+        `UpsertOutreachThread(${requestId}) HTTP ${status}: ${desensitizeIntakeText(JSON.stringify(data), 300)}`,
+      );
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function lookupEntity(source, externalId) {
+    try {
+      const { status, data } = await requestJson(
+        '/ontology/services/lookup_entity',
+        { source, externalId },
+        10_000,
+      );
+      if (status === 200 && data?.bound && data?.ref?.type && data?.ref?.id) {
+        return data;
+      }
+      return { bound: false };
+    } catch {
+      return { bound: false };
+    }
+  }
+
+  return { health, queryAll, invokeIngestAction, invokeUpsertOutreachThread, lookupEntity };
 }
 
 async function mapInBatches(items, batchSize, fn) {
@@ -2597,6 +2818,7 @@ export async function collectAndIngest(options = {}) {
     knownContactsPath = DEFAULT_KNOWN_CONTACTS_PATH,
     includeNoise = false,
     ownerPersonId = DEFAULT_OWNER_PERSON_ID,
+    personalRouteSince = null,
     now = new Date(),
   } = options;
 
@@ -2616,6 +2838,9 @@ export async function collectAndIngest(options = {}) {
 
   // Step 1: Collect from 4 channels (or inject fixture) with strict per-channel isolation
   const collectedByChannel = {};
+  const personalEnabled=mode==='dry-run'&&!fixturePath&&!fixtureData&&Number.isFinite(Date.parse(personalRouteSince));
+  const personalFrom=personalEnabled?Math.max(startMs,Date.parse(personalRouteSince)):NaN;
+  let localImages=[], pendingImages=0;
   const channelErrors = {};
   const channelWarnings = {};
   let fixtureGraph = null;
@@ -2654,33 +2879,47 @@ export async function collectAndIngest(options = {}) {
     }
   } else {
     const collectorFns = {
-      wechat: () => collectWechatChannel({ startMs, nowIso, env }),
+      wechat: () => collectWechatChannel({ startMs, nowIso, env, personalFrom }),
       feishu_im: () => collectFeishuImChannel({ startDate, endDate: nowDate, nowIso, env }),
       feishu_mail: () => collectFeishuMailChannel({ startDate, endDate: nowDate, startMs, endMs, nowIso, env }),
       gmail: () => collectGmailChannel({ startDate, endDate: nowDate, startMs, endMs, nowIso, env }),
     };
 
-    await Promise.all(
-      channels.map(async ch => {
-        try {
-          const result = await collectorFns[ch]();
-          collectedByChannel[ch] = result.items ?? [];
-          if (result.warnings?.length) {
-            channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
+    await withChannelBusLock('mdn-company-comm-intake', async () => {
+      await Promise.all(
+        channels.map(async ch => {
+          try {
+            const result = await collectorFns[ch]();
+            collectedByChannel[ch] = result.items ?? [];
+            if(ch==='wechat'){localImages=result.localImages??[];pendingImages=result.pendingImages??0;}
+            if (result.warnings?.length) {
+              channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
+            }
+          } catch (error) {
+            collectedByChannel[ch] = [];
+            channelErrors[ch] = desensitizeIntakeText(
+              error instanceof Error ? error.message : String(error),
+              240,
+              'channel_collection_error',
+            );
           }
-        } catch (error) {
-          collectedByChannel[ch] = [];
-          channelErrors[ch] = desensitizeIntakeText(
-            error instanceof Error ? error.message : String(error),
-            240,
-            'channel_collection_error',
-          );
-        }
-      }),
-    );
+        }),
+      );
+    });
   }
 
-  const allConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
+  const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
+  // Fan out before company matching/classification. No private payload in report.
+  let personalRoute = null;
+  if(personalEnabled){
+    const routed=routePersonalFacts(capturedConversations,localImages,new Date(personalFrom).toISOString(),nowIso);
+    try {
+      const personalClient = (routed.personalEvents.length || routed.reschedules.length) ? await makeProductionPersonalClient():null;
+      const counts=await deliverPersonalFacts(routed,{client:personalClient,now:endMs,calendarFrom:process.env.MDN_PERSONAL_CALENDAR_SINCE});
+      personalRoute={...counts,pendingImages,status:counts.failed?'partial_error':'ok'};
+    } catch { personalRoute={status:'personal_action_unavailable',failed:routed.personalEvents.length,pending:routed.reschedules.length,pendingImages}; }
+  }
+  const allConversations=personalEnabled?removePrivateScheduleFragments(capturedConversations):capturedConversations;
 
   // Step 2: Resolve token & connect to live loopback Foundry Gateway for Layer 2 graph matching (and --apply writes)
   const resolvedToken = await resolveCrmSyncToken(explicitToken);
@@ -2705,6 +2944,46 @@ export async function collectAndIngest(options = {}) {
       gatewayConnected = true;
       gatewayRelease = h?.ontologyRelease ?? h?.definitionDigest ?? null;
       graph = await loadFoundryGraphFromGateway(client);
+      if (typeof client.lookupEntity === 'function' && allConversations.length > 0) {
+        const probeKeys = new Map();
+        for (const conv of allConversations) {
+          const ch = String(conv.channel ?? '').toLowerCase();
+          for (const rawPid of conv.peerIds ?? []) {
+            const pid = String(rawPid ?? '').trim();
+            if (!pid) continue;
+            if (pid.includes('@') && !pid.endsWith('@chatroom')) {
+              probeKeys.set(`CrmPersonSource::email:${pid.toLowerCase()}`, ['CrmPersonSource', `email:${pid.toLowerCase()}`]);
+            } else if (ch === 'wechat' || pid.startsWith('wxid_')) {
+              probeKeys.set(`CrmPersonSource::wechat:${pid}`, ['CrmPersonSource', `wechat:${pid}`]);
+            } else if (ch === 'feishu_im') {
+              probeKeys.set(`CrmPersonSource::feishu_im:${pid}`, ['CrmPersonSource', `feishu_im:${pid}`]);
+            }
+          }
+          const rawKey = String(conv.rawKey ?? '').trim();
+          if (rawKey.startsWith('wx:')) {
+            if (rawKey.endsWith('@chatroom')) {
+              probeKeys.set(`CrmOrganizationSource::wechat_chatroom:${rawKey.slice(3)}`, ['CrmOrganizationSource', `wechat_chatroom:${rawKey.slice(3)}`]);
+            } else {
+              probeKeys.set(`CrmPersonSource::wechat:${rawKey.slice(3)}`, ['CrmPersonSource', `wechat:${rawKey.slice(3)}`]);
+            }
+          }
+          for (const dom of conv.peerDomains ?? []) {
+            const d = String(dom ?? '').trim().toLowerCase();
+            if (d) probeKeys.set(`CrmOrganizationSource::domain:${d}`, ['CrmOrganizationSource', `domain:${d}`]);
+          }
+          const pn = String(conv.peerName ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (pn && pn.length >= 2) {
+            probeKeys.set(`CrmPersonSource::peer:${pn}`, ['CrmPersonSource', `peer:${pn}`]);
+            probeKeys.set(`CrmOrganizationSource::alias:${pn}`, ['CrmOrganizationSource', `alias:${pn}`]);
+          }
+        }
+        const entityBindings = new Map();
+        await mapInBatches([...probeKeys.entries()], 12, async ([cacheKey, [src, extId]]) => {
+          const hit = await client.lookupEntity(src, extId);
+          if (hit?.bound && hit.ref) entityBindings.set(cacheKey, hit.ref);
+        });
+        graph.entityBindings = entityBindings;
+      }
     } catch (error) {
       if (mode === 'apply' || gatewayExplicit) {
         throw error;
@@ -2728,6 +3007,71 @@ export async function collectAndIngest(options = {}) {
     ownerPersonId,
   });
 
+  // Step 3b: Publish unified raw-channel snapshot & semantic routing table for PersonalLife
+  // so PersonalLife reuses fresh WeChat/Gmail captures without duplicate polling or lock contention.
+  let unifiedBusSnapshot = null;
+  if (!fixturePath && !fixtureData && (!channelErrors.wechat || !channelErrors.gmail)) {
+    try {
+      const companyRoutedRawKeys = {};
+      const COMPANY_CLAIMED = new Set([
+        'existing_client',
+        'lead',
+        'delivery_issue',
+        'internal',
+        'vendor_partner',
+        'ambiguous',
+      ]);
+      for (const item of plan.planned) {
+        if (COMPANY_CLAIMED.has(item.input.relationshipClass)) {
+          const rawKey =
+            item.channel === 'wechat'
+              ? `wx:${item.input.sourceId.replace(/^wechat-/, '')}`
+              : item.input.sourceId;
+          companyRoutedRawKeys[item.peerFingerprint] = {
+            channel: item.channel,
+            rawKey,
+            relationshipClass: item.input.relationshipClass,
+            actionableSales: Boolean(item.input.actionableSales),
+          };
+        }
+      }
+      for (const conv of allConversations) {
+        if (!['wechat', 'gmail'].includes(conv.channel)) continue;
+        const m = matchFoundryEntity(conv, graph);
+        const orgRole = m?.matchedOrganization
+          ? (m.matchedOrganization.properties ?? m.matchedOrganization).orgRole
+          : null;
+        if (orgRole && ['client', 'prospect', 'mixed', 'internal', 'vendor', 'partner'].includes(orgRole)) {
+          companyRoutedRawKeys[conv.rawKey] = {
+            channel: conv.channel,
+            rawKey: conv.rawKey,
+            relationshipClass: orgRole === 'internal' ? 'internal' : orgRole === 'vendor' || orgRole === 'partner' ? 'vendor_partner' : 'existing_client',
+            matchedOrgName: (m.matchedOrganization.properties ?? m.matchedOrganization).name ?? null,
+          };
+        }
+      }
+      unifiedBusSnapshot = writeUnifiedChannelSnapshot({
+        generatedAt: nowIso,
+        windowHours,
+        channelStatus: {
+          wechat: channelErrors.wechat ? 'error' : 'ok',
+          feishu_im: channelErrors.feishu_im ? 'error' : 'ok',
+          feishu_mail: channelErrors.feishu_mail ? 'error' : 'ok',
+          gmail: channelErrors.gmail ? 'error' : 'ok',
+        },
+        companyRoutedRawKeys,
+        channels: {
+          wechat: channelErrors.wechat ? [] : collectedByChannel.wechat ?? [],
+          gmail: channelErrors.gmail ? [] : collectedByChannel.gmail ?? [],
+        },
+      });
+    } catch (err) {
+      channelWarnings.unified_bus = [
+        `Unified channel snapshot warning: ${desensitizeIntakeText(err instanceof Error ? err.message : String(err), 140)}`,
+      ];
+    }
+  }
+
   // Step 4: Execute IngestCommunicationIntake in --apply mode
   const executedIngests = [];
   const ingestErrors = [];
@@ -2748,21 +3092,41 @@ export async function collectAndIngest(options = {}) {
           matchedOpportunityId: item.input.matchedOpportunity?.id ?? null,
           resultRef: result,
         });
+        // P1 + v0.5.1: Sync OutreachThread strictly for external 1:1 / email business threads (never group/internal/self-stub)
+        const INVALID_OUTREACH_PEER_A = /^(?:Sonic|我|飞书单聊|飞书会话|未知|外部联系人)$/i;
+        const INTERNAL_GROUP_PEER_A = /FDE✘|马渭刚|蒋臻|and \d+ more|交流群|互助群|社区/i;
+        if (
+          item.outreachMeta &&
+          !item.isGroup &&
+          !NON_BUSINESS_CLASSES.has(item.input.relationshipClass) &&
+          !INVALID_OUTREACH_PEER_A.test(String(item.outreachMeta.peerLabel ?? '')) &&
+          !INTERNAL_GROUP_PEER_A.test(String(item.outreachMeta.peerLabel ?? '')) &&
+          (item.outreachMeta.direction === 'outbound' ||
+            item.outreachMeta.direction === 'bidirectional' ||
+            item.input.actionableSales)
+        ) {
+          const thrPayload = compact({
+            ...item.outreachMeta,
+            latestIntake: result?.type === 'CommunicationIntake' ? result : undefined,
+          });
+          const thrReqId = `outreach-sync-${sha256Hex(JSON.stringify([item.outreachMeta.channel, item.outreachMeta.threadRef, item.digest])).slice(0, 40)}`;
+          await client.invokeUpsertOutreachThread(thrReqId, thrPayload).catch(err => {
+            if (!channelWarnings[item.channel]) channelWarnings[item.channel] = [];
+            channelWarnings[item.channel].push(
+              `OutreachThread sync warning: ${desensitizeIntakeText(err instanceof Error ? err.message : String(err), 140)}`,
+            );
+          });
+        }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         if (error?.httpStatus === 409 && /Request ID already used/i.test(errMsg)) {
-          const existingMatches = await client
-            .queryAll({ type: 'CommunicationIntake', where: { sourceId: item.input.sourceId } })
-            .catch(() => []);
-          if (existingMatches.some(obj => obj?.properties?.channel === item.channel)) {
-            plan.skippedCheckpoint.push({
-              channel: item.channel,
-              peerFingerprint: item.peerFingerprint,
-              sourceId: item.input.sourceId,
-              reason: 'already_ingested_409',
-            });
-            continue;
-          }
+          plan.skippedCheckpoint.push({
+            channel: item.channel,
+            peerFingerprint: item.peerFingerprint,
+            sourceId: item.input.sourceId,
+            reason: 'already_ingested_409',
+          });
+          continue;
         }
         channelsWithIngestErrors.add(item.channel);
         if (!failedPeerKeysByChannel.has(item.channel)) {
@@ -2776,6 +3140,80 @@ export async function collectAndIngest(options = {}) {
           message: desensitizeIntakeText(errMsg, 300),
         });
       }
+    }
+
+    // Step 4b: Guarantee ALL outbound/bidirectional external client/partner emails & 1:1 chats in window are tracked in OutreachThread
+    // v0.5.0 strict guard: NEVER create OutreachThread for group chats, internal colleagues, vendors, self-labels, or generic placeholders.
+    const syncedThreadKeys = new Set();
+    const INVALID_PEER_RE = /^(?:Sonic|我|飞书单聊|飞书会话|未知|外部联系人)$/i;
+    for (const conv of allConversations) {
+      if (conv.automated || conv.isGroup) continue;
+      if (/FDE✘|马渭刚|蒋臻|and \d+ more/i.test(String(conv.peerName ?? ''))) continue;
+      const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+      let lastOut;
+      let lastIn;
+      for (const m of msgs) {
+        const ts = normalizeIsoTimestamp(m.occurredAt, normalizeIsoTimestamp(conv.occurredAt));
+        const isSelfWechat = conv.channel === 'wechat' && /^sonic\b|sonic0923/i.test(String(m.sender ?? ''));
+        if (m.direction === 'outbound' || isSelfWechat) {
+          if (!lastOut || ts > lastOut) lastOut = ts;
+        } else {
+          if (!lastIn || ts > lastIn) lastIn = ts;
+        }
+      }
+      if (!lastOut && conv.direction === 'outbound') lastOut = normalizeIsoTimestamp(conv.occurredAt);
+      if (!lastIn && conv.direction === 'inbound' && msgs.length === 0) lastIn = normalizeIsoTimestamp(conv.occurredAt);
+      if (!lastOut && !lastIn) continue;
+
+      const match = matchFoundryEntity(conv, graph);
+      const matchedOrg = match?.matchedOrganization ?? null;
+      const orgRole = matchedOrg ? (matchedOrg.properties ?? matchedOrg).orgRole : null;
+      if (orgRole && ['internal', 'vendor'].includes(orgRole)) continue;
+      if (!lastOut && !matchedOrg) continue;
+      if (!matchedOrg && !['feishu_mail', 'gmail'].includes(conv.channel)) continue;
+
+      const peerFp = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+      const safeThreadRef = makeSafeKey([conv.channel, conv.rawSourceRef || conv.rawKey || peerFp], 'thr');
+      const dedupeTag = `${conv.channel}:${safeThreadRef}`;
+      if (syncedThreadKeys.has(dedupeTag)) continue;
+      syncedThreadKeys.add(dedupeTag);
+
+      const rawPeerLabel = desensitizeIntakeText(conv.peerName, 120);
+      const peerLabel =
+        rawPeerLabel && !INVALID_PEER_RE.test(rawPeerLabel)
+          ? rawPeerLabel
+          : matchedOrg
+            ? desensitizeIntakeText((matchedOrg.properties ?? matchedOrg).name, 120)
+            : desensitizeIntakeText(conv.subject, 60, null);
+      if (!peerLabel || INVALID_PEER_RE.test(peerLabel)) continue;
+      const subj = desensitizeIntakeText(conv.subject, 200, `${peerLabel} 沟通跟进`);
+      const summarySeed = msgs.length > 0 ? msgs.slice(-2).map(m => m.text).join('；') : conv.subject;
+      const matchedOrgId = matchedOrg?.ref?.id ?? matchedOrg?.id;
+      const matchedOppId = match?.matchedOpportunity?.ref?.id ?? match?.matchedOpportunity?.id;
+      const thrPayload = compact({
+        channel: conv.channel,
+        threadRef: safeThreadRef,
+        name: `${peerLabel} · ${conv.channel} · ${subj}`.slice(0, 500),
+        peerLabel,
+        peerFingerprint: peerFp,
+        subject: subj,
+        direction: lastOut && lastIn ? 'bidirectional' : lastOut ? 'outbound' : 'inbound',
+        lastOutboundAt: lastOut,
+        lastInboundAt: lastIn,
+        lastMessageSummary: desensitizeIntakeText(summarySeed, 240, subj),
+        ownerPerson: { type: 'Person', id: ownerPersonId },
+        organization: matchedOrgId ? { type: 'Organization', id: matchedOrgId } : undefined,
+        opportunity: matchedOppId && matchedOrgId ? { type: 'Opportunity', id: matchedOppId } : undefined,
+        occurredAt: normalizeIsoTimestamp(conv.occurredAt),
+      });
+      const thrReqId = `outreach-backfill-${sha256Hex(JSON.stringify([conv.channel, safeThreadRef, lastOut ?? '', lastIn ?? ''])).slice(0, 40)}`;
+      await client.invokeUpsertOutreachThread(thrReqId, thrPayload).catch(err => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/Request ID already used/i.test(msg)) {
+          if (!channelWarnings[conv.channel]) channelWarnings[conv.channel] = [];
+          channelWarnings[conv.channel].push(`OutreachThread backfill warning: ${desensitizeIntakeText(msg, 120)}`);
+        }
+      });
     }
 
     // Step 5: Atomically save checkpoint:
@@ -2849,6 +3287,8 @@ export async function collectAndIngest(options = {}) {
     skippedPreFilterDetails: plan.skippedPreFilter,
     executedWrites: executedIngests.length,
     executedIngests,
+    unifiedBusSnapshot,
+    personalRoute,
     channelErrors,
     channelWarnings,
     classifierWarnings: plan.classifierWarnings,

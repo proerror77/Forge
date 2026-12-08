@@ -208,7 +208,7 @@ const aipCommunicationIntakeConsultationWorkflow = reviewer => ({
   name: CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.name,
   targetType: CAPABILITY_RESOURCE_IDS.workflows.aipCommunicationIntakeConsultation.targetType,
   description:
-    '对经确定性初筛升级为 decision_escalated 的跨渠道沟通线索单自动唤起受控 AIP 认知会诊（DeepSeek 4.1 Flash），在隔离 Scenario 中结合企业 CRM 与商机图谱起草处置提案，经确定性校验后提交独立审阅人把关合入。',
+    `对经确定性初筛升级为 decision_escalated 的跨渠道沟通线索单自动唤起受控 AIP 认知会诊（${process.env.MDN_AIP_MODEL || 'MDN_AIP_MODEL'}），在隔离 Scenario 中结合企业 CRM 与商机图谱起草处置提案，经确定性校验后提交独立审阅人把关合入。`,
   steps: [],
   proposal: {
     name: 'AipCommunicationIntakeConsultation',
@@ -282,43 +282,16 @@ function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
       name: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.blockedCommitmentTriage.targetType,
       description:
-        '当承诺（Commitment）验收结论为需整改（needs_changes）或交付受阻时，自动创建整改执行工作项（WorkItem）并升级经营决定事项（Decision）。',
+        '当承诺（Commitment）验收结论为需整改（needs_changes）或交付受阻时，通过动态 Action（TriageBlockedCommitment）沿链接解析关联项目与负责人并按 ctx.now 自动创建整改 WorkItem 与待决 Decision。',
       steps: [
         {
-          name: 'CreateRemediationWorkItem',
-          action: 'RecordWorkItem',
+          name: 'DynamicTriageBlockedCommitment',
+          action: 'TriageBlockedCommitment',
           input: {
-            project: { literal: { type: 'Project', id: 'proj-eigos' } },
-            id: { property: 'id' },
-            name: { property: 'name' },
-            ownerPerson: { literal: { type: 'Person', id: 'person-sonic' } },
             commitment: { object: true },
-            status: { literal: 'in_progress' },
-            description: {
-              literal: 'Automate 自动分诊生成：针对需整改或受阻承诺的专项修复与复验工作项',
+            triageReason: {
+              literal: 'Automate 动态分诊生成：针对需整改或受阻承诺的专项修复与复验工作项',
             },
-            dueCondition: { property: 'dueCondition' },
-            sourceSystem: { literal: 'foundry_automate' },
-            sourceId: { property: 'id' },
-            confirmationState: { literal: 'provisional' },
-          },
-        },
-        {
-          name: 'EscalateRemediationDecision',
-          action: 'RecordDecision',
-          input: {
-            id: { property: 'id' },
-            name: { property: 'name' },
-            question: { property: 'dueCondition' },
-            deciderPerson: { literal: { type: 'Person', id: 'person-sonic' } },
-            affectedScope: { literal: '承诺交付整改与关联商业节点收款触发门禁' },
-            project: { literal: { type: 'Project', id: 'proj-eigos' } },
-            optionsSummary: {
-              literal: '方案1：限期补交验证制品重新提审；方案2：调整范围与商业节点触发条件',
-            },
-            sourceSystem: { literal: 'foundry_automate' },
-            sourceId: { property: 'id' },
-            confirmationState: { literal: 'provisional' },
           },
         },
       ],
@@ -327,43 +300,14 @@ function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
       name: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.targetType,
       description:
-        '当高价值商机推进至方案报价/商务谈判阶段（proposal / negotiation）或由销售手册触发时，自动建档范围梳理工作项（WorkItem）、登记接触追踪证据（Evidence）并打标跟进版本。',
+        '当高价值商机推进至方案报价/商务谈判阶段（proposal / negotiation）或由销售手册触发时，通过动态 Action（RunOpportunityQualificationPlaybook）沿图谱解析项目/组织/负责人并按 ctx.now 自动建档 WorkItem 与 Evidence，再打标跟进版本。',
       steps: [
         {
-          name: 'CreateQualificationScopingWorkItem',
-          action: 'RecordWorkItem',
+          name: 'ExecuteOpportunityQualificationPlaybook',
+          action: 'RunOpportunityQualificationPlaybook',
           input: {
-            project: { literal: { type: 'Project', id: 'proj-eigos' } },
-            id: { property: 'id' },
-            name: { property: 'name' },
-            ownerPerson: { literal: { type: 'Person', id: 'person-sonic' } },
-            status: { literal: 'todo' },
-            description: {
-              literal: 'Automate 商机推进手册自动创建：完成客户签约主体核验、SOW 边界梳理与里程碑报价复核',
-            },
-            dueCondition: { literal: '进入方案/谈判阶段后 5 个工作日内完成范围与法务主体核验' },
-            sourceSystem: { literal: 'foundry_automate' },
-            sourceId: { property: 'id' },
-            confirmationState: { literal: 'provisional' },
-          },
-        },
-        {
-          name: 'RecordQualificationOutreachEvidence',
-          action: 'RecordEvidence',
-          input: {
-            id: { property: 'id' },
-            name: { property: 'name' },
-            kind: { literal: 'outreach_activity' },
-            sourceRef: { literal: 'automate://playbook/opportunity-qualification-v1' },
-            sourceVersion: { literal: 'playbook-v1' },
-            occurredAt: { literal: '2026-11-29T00:00:00Z' },
             opportunity: { object: true },
-            sourceSystem: { literal: 'foundry_automate' },
-            sourceId: { property: 'id' },
-            confirmationState: { literal: 'provisional' },
-            notes: {
-              literal: 'Automate 实时监测规则触发：记录高价值商机阶段推进与售前资格核验留痕',
-            },
+            playbookVersion: { literal: 'playbook-v2' },
           },
         },
         {

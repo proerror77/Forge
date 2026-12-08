@@ -16,8 +16,11 @@ SERVICES=(
 )
 
 OPTIONAL_SERVICES=(
-  "com.mandonothing.mdn-company.crm-sync"
   "com.mandonothing.mdn-company.comm-intake"
+  "com.mandonothing.mdn-company.outreach-scan"
+  "com.mandonothing.mdn-company.minutes-sync"
+  "com.mandonothing.mdn-company.pre-meeting-brief"
+  "com.mandonothing.mdn-company.schedule-sync"
 )
 
 usage() {
@@ -29,7 +32,21 @@ usage() {
   health                    检查 /health 与 /workbench/ HTTP 200
   overview [withinDays]     以 operator 身份调用 GetExecutiveOverviewIncludingRestricted 输出经营首页摘要 JSON
   reviews [page]            以 operator-reviewer 身份列出待审阅的 HITL Scenario 提案
+  reviews-detail [page]     展开展示待审阅 Scenario 的提案摘要、拟变更对象与草稿明细
+  approve-scenario <id>     以 operator-reviewer 身份一键批准指定待审阅 Scenario 并触发合入
+  reject-scenario <id>      以 operator-reviewer 身份驳回指定待审阅 Scenario
+  notify-reviews [--send]   汇总待审阅 Scenario；默认本地输出，传 --send 时写入飞书个人待办提醒
+  outreach-scan [--apply]   扫描未回复外联线程与逾期商机（3天/5天未回自动写跟进信进 Scenario）
+  hygiene [--apply]         分析商机停滞风险与伙伴引荐同步；传 --apply 生成待审阅外联线程
+  deck-prep-check [--apply] 提前 1-7 天扫描客户会议，主动询问是否需要提前做定制简报/Pitch Deck
+  confirm-deck-prep <orgId> [--apply] 确认要做简报：建飞书工作记录 + WorkItem + 触发定制 Pitch Deck 生成
+  pre-meeting-brief <orgId> 立即查看指定客户组织的一页背景简报
+  minutes-sync [--apply]    采集飞书妙记并回写已结束外部日程接触留痕（默认 --dry-run）
   comm-intake [subcmd]      检查或运行 4 渠道沟通线索采集（subcmd: status|dry-run|run|apply，默认 status）
+  semantic-search <idx> <q> 语义向量检索（真实嵌入 idx: EvidenceNotesEmbedding|CommIntakeTopicEmbedding|OpportunityNextActionEmbedding|OutreachSummaryEmbedding；本地哈希后备: 同名 *Semantic）
+  semantic-status           查看全部 Semantic Index 覆盖率、自动索引状态与变更延迟
+  lookup-entity <src> <id>  通过 Foundry 原生 Entity Resolution 查询外部身份绑定
+  governance-status         查看 Release Evaluation Gate、Candidate Bundle、Entity Bindings 与预算护栏状态
   logs [role] [lines]       查看日志（role: gateway|worker|indexer|crm-sync|comm-intake|all，默认 all；默认 40 行）
   start                     确保 PG17 启动并加载/启动 launchd 常驻服务
   stop [--with-pg]          卸载停止 launchd 常驻服务（默认保留 PG17；加 --with-pg 同时停止容器）
@@ -150,6 +167,183 @@ cmd_reviews() {
           console.log(JSON.stringify(JSON.parse(text), null, 2));
         });
       '
+}
+
+cmd_reviews_detail() {
+  local page="${1:-1}"
+  local token node_bin
+  token="$(read_token_alias "operator-reviewer")"
+  node_bin="$(find_node)"
+  GATEWAY_URL="$GATEWAY_URL" REVIEWER_TOKEN="$token" PAGE="$page" "$node_bin" -e '
+    const base = process.env.GATEWAY_URL;
+    const token = process.env.REVIEWER_TOKEN;
+    const page = Number(process.env.PAGE || 1);
+    const post = async (op, body) => {
+      const r = await fetch(`${base}/ontology/services/${op}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!r.ok) throw new Error(`${op} HTTP ${r.status}: ${await r.text()}`);
+      return r.json();
+    };
+    (async () => {
+      const list = await post("pending_scenario_reviews", { page });
+      const items = list.items || [];
+      const details = [];
+      for (const it of items) {
+        const d = await post("inspect_scenario_review", { id: it.id });
+        const summary = (d.objects || []).map(o => ({
+          type: o.ref?.type,
+          id: o.ref?.id,
+          disposition: o.after?.aipRecommendedDisposition ?? o.after?.replyState ?? o.after?.status ?? null,
+          confidence: o.after?.aipConfidence ?? null,
+          nextAction: o.after?.proposedNextAction ?? o.after?.targetSummary ?? o.after?.previewUrl ?? null,
+          note: (o.after?.aipConsultationSummary ?? o.after?.followUpStrategySummary ?? o.after?.painPointsSummary ?? "").slice(0, 140),
+        }));
+        details.push({
+          id: d.id,
+          name: d.name,
+          revision: d.revision,
+          snapshot: d.snapshot,
+          conflicts: d.conflicts,
+          objects: summary,
+        });
+      }
+      console.log(JSON.stringify({ total: details.length, items: details }, null, 2));
+    })().catch(e => { console.error(e.message); process.exit(1); });
+  '
+}
+
+cmd_decide_scenario() {
+  local mode="$1"
+  local scenario_id="${2:-}"
+  if [[ -z "$scenario_id" ]]; then
+    echo "错误: 请提供 scenarioId" >&2
+    exit 1
+  fi
+  local token node_bin
+  token="$(read_token_alias "operator-reviewer")"
+  node_bin="$(find_node)"
+  GATEWAY_URL="$GATEWAY_URL" REVIEWER_TOKEN="$token" SCENARIO_ID="$scenario_id" MODE="$mode" "$node_bin" -e '
+    const base = process.env.GATEWAY_URL;
+    const token = process.env.REVIEWER_TOKEN;
+    const id = process.env.SCENARIO_ID;
+    const mode = process.env.MODE;
+    const post = async (op, body) => {
+      const r = await fetch(`${base}/ontology/services/${op}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const text = await r.text();
+      if (!r.ok) throw new Error(`${op} HTTP ${r.status}: ${text}`);
+      return text ? JSON.parse(text) : { ok: true };
+    };
+    (async () => {
+      const d = await post("inspect_scenario_review", { id });
+      const op = mode === "approve" ? "approve_scenario_review" : "reject_scenario_review";
+      const payload = mode === "approve"
+        ? { id: d.id, revision: d.revision, snapshot: d.snapshot }
+        : { id: d.id, revision: d.revision, snapshot: d.snapshot };
+      const res = await post(op, payload);
+      console.log(JSON.stringify({ action: op, id: d.id, name: d.name, revision: d.revision, result: res }, null, 2));
+    })().catch(e => { console.error(e.message); process.exit(1); });
+  '
+}
+
+cmd_notify_reviews() {
+  local send_flag="${1:-}"
+  local rev_token op_token node_bin
+  rev_token="$(read_token_alias "operator-reviewer")"
+  op_token="$(read_operator_token)"
+  node_bin="$(find_node)"
+  GATEWAY_URL="$GATEWAY_URL" REVIEWER_TOKEN="$rev_token" OP_TOKEN="$op_token" SEND_FLAG="$send_flag" "$node_bin" -e '
+    const base = process.env.GATEWAY_URL;
+    const revToken = process.env.REVIEWER_TOKEN;
+    const opToken = process.env.OP_TOKEN;
+    const doSend = process.env.SEND_FLAG === "--send";
+    (async () => {
+      const r = await fetch(`${base}/ontology/services/pending_scenario_reviews`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${revToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ page: 1 }),
+      });
+      if (!r.ok) throw new Error(`pending_scenario_reviews HTTP ${r.status}`);
+      const list = await r.json();
+      const items = list.items || [];
+      if (items.length === 0) {
+        console.log(JSON.stringify({ pending: 0, sent: false, message: "无待审阅 Scenario" }, null, 2));
+        return;
+      }
+      const lines = items.map((it, idx) => `${idx + 1}. [${it.name}] ${it.id} (rev ${it.revision})`);
+      const summary = `MDNCompany 待审阅 Scenario 提案（${items.length} 条）`;
+      const description = `${lines.join("\n")}\n\n查看详情: ~/.mdn-company/runtime/mdn-company-ctl.sh reviews-detail\n一键批准: ~/.mdn-company/runtime/mdn-company-ctl.sh approve-scenario <id>`;
+      if (!doSend) {
+        console.log(JSON.stringify({ pending: items.length, sent: false, summary, description }, null, 2));
+        return;
+      }
+      const dayKey = new Date().toISOString().slice(0, 10);
+      const dedupeKey = `review-remind-${dayKey}-${items.length}`;
+      const actRes = await fetch(`${base}/ontology/actions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${opToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "RequestSelfExternalAction",
+          requestId: `req-${dedupeKey}`,
+          input: {
+            dedupeKey,
+            name: summary,
+            connector: "feishu_task",
+            operation: "task_create",
+            targetSummary: summary,
+            payloadJson: JSON.stringify({ summary, description }),
+            ownerPerson: { type: "Person", id: "person-sonic" },
+            dataScope: "company_internal",
+          },
+        }),
+      });
+      const actText = await actRes.text();
+      if (!actRes.ok) throw new Error(`RequestSelfExternalAction HTTP ${actRes.status}: ${actText}`);
+      console.log(JSON.stringify({ pending: items.length, sent: true, dedupeKey, result: JSON.parse(actText) }, null, 2));
+    })().catch(e => { console.error(e.message); process.exit(1); });
+  '
+}
+
+cmd_outreach_scan() {
+  local mode="${1:---apply}"
+  local op_token node_bin
+  op_token="$(read_operator_token)"
+  node_bin="$(find_node)"
+  GATEWAY_URL="$GATEWAY_URL" OP_TOKEN="$op_token" SCAN_MODE="$mode" "$node_bin" -e '
+    const base = process.env.GATEWAY_URL;
+    const token = process.env.OP_TOKEN;
+    const dryRun = process.env.SCAN_MODE === "--dry-run";
+    (async () => {
+      if (dryRun) {
+        const r = await fetch(`${base}/ontology/functions`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ function: "ListOutreachThreads", input: { onlyDue: true } }),
+        });
+        console.log(await r.text());
+        return;
+      }
+      const reqId = `outreach-scan-${new Date().toISOString().replace(/[^0-9]/g, "").slice(0, 12)}`;
+      const r = await fetch(`${base}/ontology/actions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ScanDueOutreachAndOpportunities",
+          requestId: reqId,
+          input: { ownerPerson: { type: "Person", id: "person-sonic" }, maxThreadsPerRun: 10 },
+        }),
+      });
+      const text = await r.text();
+      if (!r.ok) throw new Error(`ScanDueOutreachAndOpportunities HTTP ${r.status}: ${text}`);
+      console.log(text);
+    })().catch(e => { console.error(e.message); process.exit(1); });
+  '
 }
 
 cmd_logs() {
@@ -323,6 +517,210 @@ case "${1:-}" in
   reviews)
     shift
     cmd_reviews "$@"
+    ;;
+  reviews-detail)
+    shift
+    cmd_reviews_detail "$@"
+    ;;
+  approve-scenario)
+    shift
+    cmd_decide_scenario approve "$@"
+    ;;
+  reject-scenario)
+    shift
+    cmd_decide_scenario reject "$@"
+    ;;
+  notify-reviews)
+    shift
+    cmd_notify_reviews "$@"
+    ;;
+  outreach-scan)
+    shift
+    cmd_outreach_scan "$@"
+    ;;
+  hygiene)
+    shift
+    if [[ "${1:-}" == "--apply" ]]; then
+      OP_TOKEN="$(read_operator_token)"
+      curl -fsS -X POST "$GATEWAY_URL/ontology/actions" \
+        -H "Authorization: Bearer $OP_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d "{\"action\":\"ScanCrmHygieneAndReferrals\",\"requestId\":\"hygiene-scan-$(date +%Y%m%d%H%M)\",\"input\":{\"ownerPerson\":{\"type\":\"Person\",\"id\":\"person-sonic\"},\"maxThreadsPerRun\":5}}"
+      echo ""
+    else
+      OP_TOKEN="$(read_operator_token)"
+      curl -fsS -X POST "$GATEWAY_URL/ontology/functions" \
+        -H "Authorization: Bearer $OP_TOKEN" \
+        -H "Content-Type: application/json" \
+        -d '{"function":"AnalyzeCrmPipelineHygiene","input":{}}' | "$(find_node)" -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(0,"utf8")),null,2))'
+    fi
+    ;;
+  deck-prep-check)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" "${1:---dry-run}"
+    ;;
+  confirm-deck-prep)
+    shift
+    org_id="${1:?请传入 Organization ID}"
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" --confirm-deck "$org_id" "$@"
+    ;;
+  pre-meeting-brief)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" --org "${1:?请传入 Organization ID}"
+    ;;
+  minutes-sync)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/collect-meeting-minutes.mjs" "${1:---dry-run}"
+    ;;
+  bridge-commitments)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" "$@"
+    ;;
+  send-review-cards)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/feishu-approval-cards.mjs" --push "$@"
+    ;;
+  crm-console)
+    echo "http://127.0.0.1:4780/crm-console"
+    ;;
+  machinery-status)
+    shift
+    OP_TOKEN="$(read_operator_token)"
+    "$(find_node)" -e '
+      const base = process.env.MDN_GATEWAY_URL || "http://127.0.0.1:4780";
+      const token = process.argv[1];
+      const svc = async (op, body = {}) => {
+        const r = await fetch(`${base}/ontology/services/${op}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return r.json();
+      };
+      Promise.all([
+        svc("rules"),
+        svc("machinery_reviews"),
+        svc("process_notifications", { unread: true, limit: 20 }),
+      ]).then(([rules, reviews, notifs]) => {
+        const dwellRules = (rules.items || []).filter(r => r.process?.dwellSeconds);
+        console.log(JSON.stringify({
+          totalRules: (rules.items || []).length,
+          machineryDwellRules: dwellRules.map(r => ({ name: r.name, process: r.process, enabled: r.enabled })),
+          machineryReviews: (reviews.items || []).map(r => ({ name: r.name, type: r.type, periodDays: r.periodDays, enabled: r.enabled, lastRunAt: r.lastRunAt })),
+          unreadProcessNotifications: (notifs.items || []).length,
+          notifications: (notifs.items || []).slice(0, 10),
+        }, null, 2));
+      });
+    ' "$OP_TOKEN"
+    ;;
+  semantic-search)
+    shift
+    OP_TOKEN="$(read_operator_token)"
+    "$(find_node)" -e '
+      const base = process.env.MDN_GATEWAY_URL || "http://127.0.0.1:4780";
+      const [token, name, text, lim] = process.argv.slice(1);
+      fetch(`${base}/ontology/services/semantic_search`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name, text, limit: Number(lim || 5) }),
+      }).then(r => r.text()).then(t => console.log(t));
+    ' "$OP_TOKEN" "${1:?请传入索引名}" "${2:?请传入查询文本}" "${3:-5}"
+    ;;
+  semantic-status)
+    shift
+    OP_TOKEN="$(read_operator_token)"
+    "$(find_node)" -e '
+      const base = process.env.MDN_GATEWAY_URL || "http://127.0.0.1:4780";
+      const token = process.argv[1];
+      const names = ["EvidenceNotesEmbedding","CommIntakeTopicEmbedding","OpportunityNextActionEmbedding","OutreachSummaryEmbedding","EvidenceNotesSemantic","CommIntakeSemantic","OpportunityNextActionSemantic","OutreachSummarySemantic"];
+      const svc = async (op, body = {}) => {
+        const r = await fetch(`${base}/ontology/services/${op}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return r.json();
+      };
+      Promise.all([
+        ...names.map(name => svc("semantic_status", { name })),
+        svc("change_consumer_lag", {}),
+      ]).then(res => {
+        console.log(JSON.stringify({ indexes: res.slice(0, names.length), consumerLag: res[names.length] }, null, 2));
+      });
+    ' "$OP_TOKEN"
+    ;;
+  lookup-entity)
+    shift
+    OP_TOKEN="$(read_operator_token)"
+    "$(find_node)" -e '
+      const base = process.env.MDN_GATEWAY_URL || "http://127.0.0.1:4780";
+      const [token, source, externalId] = process.argv.slice(1);
+      fetch(`${base}/ontology/services/lookup_entity`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ source, externalId }),
+      }).then(r => r.text()).then(t => console.log(t));
+    ' "$OP_TOKEN" "${1:?请传入 source (CrmPersonSource|CrmOrganizationSource)}" "${2:?请传入 externalId}"
+    ;;
+  pipelines-status)
+    shift
+    OP_TOKEN="$(read_operator_token)"
+    "$(find_node)" -e '
+      const base = process.env.MDN_GATEWAY_URL || "http://127.0.0.1:4780";
+      const token = process.argv[1];
+      const svc = async (op, body = {}) => {
+        const r = await fetch(`${base}/ontology/services/${op}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return r.json();
+      };
+      Promise.all([
+        svc("list_data_connections"),
+        svc("list_pipelines"),
+        svc("list_pipeline_builds", {}),
+        svc("list_pipeline_sync_schedules"),
+      ]).then(([conns, pipes, builds, scheds]) => {
+        console.log(JSON.stringify({
+          connections: (conns.items || []).map(c => ({ name: c.name, kind: c.kind, datasource: c.datasource })),
+          pipelines: (pipes.items || []).map(p => ({ name: p.name, version: p.version, targetDatasource: p.targetDatasource })),
+          recentBuilds: (builds.items || []).slice(0, 10).map(b => ({
+            id: b.id, state: b.state, inputRows: b.inputRows, emittedRows: b.emittedRows,
+            mergedRows: b.mergedRows, droppedRows: b.droppedRows, quarantinedRows: b.quarantinedRows, finishedAt: b.finishedAt,
+          })),
+          schedules: (scheds.items || []).map(s => ({
+            pipelineId: s.pipelineId, intervalSeconds: s.intervalSeconds, mode: s.mode, enabled: s.enabled, nextRunAt: s.nextRunAt, lastError: s.lastError,
+          })),
+        }, null, 2));
+      });
+    ' "$OP_TOKEN"
+    ;;
+  governance-status)
+    shift
+    docker exec "$PG_CONTAINER" psql -U mdn_company -d mdn_company -c "
+      SELECT 'data_connections' AS capability, count(*) AS rows FROM eigos_v030.data_connections
+      UNION ALL SELECT 'input_snapshots', count(*) FROM eigos_v030.input_snapshots
+      UNION ALL SELECT 'pipeline_definitions', count(*) FROM eigos_v030.pipeline_definitions
+      UNION ALL SELECT 'pipeline_builds', count(*) FROM eigos_v030.pipeline_builds
+      UNION ALL SELECT 'pipeline_row_outcomes', count(*) FROM eigos_v030.pipeline_row_outcomes
+      UNION ALL SELECT 'pipeline_sync_schedules', count(*) FROM eigos_v030.pipeline_sync_schedules
+      UNION ALL SELECT 'inbound_listeners', count(*) FROM eigos_v030.inbound_listeners
+      UNION ALL SELECT 'inbound_deliveries', count(*) FROM eigos_v030.inbound_deliveries
+      UNION ALL SELECT 'lineage_edges', count(*) FROM eigos_v030.lineage_edges
+      UNION ALL SELECT 'quarantined_rows', count(*) FROM eigos_v030.quarantined_rows
+      UNION ALL SELECT 'semantic_indexes', count(*) FROM eigos_v030.semantic_indexes
+      UNION ALL SELECT 'semantic_vectors', count(*) FROM eigos_v030.semantic_vectors
+      UNION ALL SELECT 'semantic_index_cursors', count(*) FROM eigos_v030.semantic_index_cursors
+      UNION ALL SELECT 'entity_bindings', count(*) FROM eigos_v030.entity_bindings
+      UNION ALL SELECT 'entity_binding_history', count(*) FROM eigos_v030.entity_binding_history
+      UNION ALL SELECT 'release_evaluation_policy', count(*) FROM eigos_v030.release_evaluation_policy
+      UNION ALL SELECT 'release_evaluation_receipts', count(*) FROM eigos_v030.release_evaluation_receipts
+      UNION ALL SELECT 'candidate_bundles', count(*) FROM eigos_v030.candidate_bundles
+      UNION ALL SELECT 'candidate_bundle_evaluations', count(*) FROM eigos_v030.candidate_bundle_evaluations
+      UNION ALL SELECT 'action_write_budgets', count(*) FROM eigos_v030.action_write_budgets;
+    "
     ;;
   comm-intake)
     shift

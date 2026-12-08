@@ -2,12 +2,21 @@
   "schemaVersion": "2.0.0",
   "ontology": {
     "id": "MDNCompany",
-    "version": "0.3.0",
-    "supportedVersions": ["0.1.0", "0.2.0", "0.3.0"],
+    "version": "0.7.2",
+    "supportedVersions": [
+      "0.1.0",
+      "0.2.0",
+      "0.3.0",
+      "0.4.0",
+      "0.5.0",
+      "0.6.0",
+      "0.7.0",
+      "0.7.2"
+    ],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "c518f454a28bfb93aa57521f6361ccfd3201294773d19b6a07c8abcbae5048c2",
-    "foundryEngineVersion": "0.10.0",
-    "foundrySourceCommit": "0e6aca9"
+    "definitionDigest": "5cabd980dbb7d4565c2b049506ae5bd6dc0f35edf35c2a4028d501863b7af0e0",
+    "foundryEngineVersion": "0.17.0",
+    "foundrySourceCommit": "900346b"
   },
   "enforcementModel": {
     "principle": "Fail-closed, default-deny server-side enforcement only. Unknown clientIds always receive 403 Forbidden. Any HTTP endpoint, engine service, MCP tool, function, or action not explicitly listed in a non-operator profile's allowlists is denied with 403. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
@@ -50,17 +59,34 @@
     ],
     "nativeSecurityBaseline": {
       "sensitiveProperties": [
-        { "type": "CommercialMilestone", "property": "amount" },
-        { "type": "CommercialMilestone", "property": "invoiceRef" },
-        { "type": "CommercialMilestone", "property": "paymentEvidenceRef" },
-        { "type": "Person", "property": "channelRef" }
+        {
+          "type": "CommercialMilestone",
+          "property": "amount"
+        },
+        {
+          "type": "CommercialMilestone",
+          "property": "invoiceRef"
+        },
+        {
+          "type": "CommercialMilestone",
+          "property": "paymentEvidenceRef"
+        },
+        {
+          "type": "Person",
+          "property": "channelRef"
+        }
       ],
       "objectPolicies": [
         {
           "type": "ProjectSummary",
           "policy": {
             "read": {
-              "all": [{ "op": "member", "property": "disclosureLevel" }],
+              "all": [
+                {
+                  "op": "member",
+                  "property": "disclosureLevel"
+                }
+              ],
               "any": []
             },
             "properties": {}
@@ -72,8 +98,15 @@
             "read": {
               "all": [],
               "any": [
-                { "op": "equals", "property": "dataScope", "value": null },
-                { "op": "member", "property": "dataScope" }
+                {
+                  "op": "equals",
+                  "property": "dataScope",
+                  "value": null
+                },
+                {
+                  "op": "member",
+                  "property": "dataScope"
+                }
               ]
             },
             "properties": {}
@@ -91,7 +124,11 @@
       ],
       "conflictPolicies": {
         "Organization": "user_wins",
-        "Person": "user_wins"
+        "Person": "user_wins",
+        "CommunicationIntake": "user_wins",
+        "ScheduleEvent": "user_wins",
+        "Evidence": "user_wins",
+        "Asset": "user_wins"
       }
     }
   },
@@ -107,10 +144,20 @@
       "displayName": "销售 / 商机最小子集只读 PA",
       "description": "仅暴露 CRM 组织、联系人、商机、商机阶段日志、相关证据及公开/公司内部项目摘要；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止访问 Commitment、WorkItem、Decision、CommercialMilestone 及 client_confidential / project_restricted 项目；禁用 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；自动脱敏 Person.channelRef 并隐藏 executive_only 项目摘要。",
       "clients": [
-        { "clientId": "pa-sales-readonly", "entrypoint": "Sales PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
+        {
+          "clientId": "pa-sales-readonly",
+          "entrypoint": "Sales PA / Scoped OSDK",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read"],
-      "forbiddenScopes": ["ontology:write", "tasks:write"],
+      "oauthScopes": [
+        "ontology:read"
+      ],
+      "forbiddenScopes": [
+        "ontology:write",
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_3_0": [
           "Organization",
@@ -123,27 +170,61 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable"
+        ]
       },
       "allowedLinks": {
         "v0_3_0": [
-          "PersonOrganization", "organizations", "people",
-          "OrganizationMergedInto", "mergedInto", "mergedAliases",
-          "OpportunityOrganization", "organization", "opportunities",
-          "OpportunityPrimaryContact", "primaryContact", "primaryOpportunities",
-          "OpportunityOwnerPerson", "ownerPerson", "ownedOpportunities",
-          "OpportunityStageLogProcess", "process", "stageLogs",
-          "ProjectOrganization", "clientOrganization", "clientProjects",
-          "ProjectOpportunity", "originOpportunity", "projects",
-          "ProjectBusinessOwnerOrg", "businessOwnerOrg", "ownedProjects",
-          "ProjectCommissionerOrg", "commissionerOrg", "commissionedProjects",
-          "ProjectExecutorOrg", "executorOrg", "executedProjects",
-          "ProjectPrimaryOwnerPerson", "primaryOwnerPerson",
-          "ProjectSummaryProject", "project", "summaries",
-          "SummarySupersedes", "supersedes", "supersededBy",
-          "ProjectSummaryEvidence", "evidence", "projectSummaries",
-          "EvidenceOrganization", "evidences",
-          "EvidenceOpportunity", "opportunity",
+          "PersonOrganization",
+          "organizations",
+          "people",
+          "OrganizationMergedInto",
+          "mergedInto",
+          "mergedAliases",
+          "OpportunityOrganization",
+          "organization",
+          "opportunities",
+          "OpportunityPrimaryContact",
+          "primaryContact",
+          "primaryOpportunities",
+          "OpportunityOwnerPerson",
+          "ownerPerson",
+          "ownedOpportunities",
+          "OpportunityStageLogProcess",
+          "process",
+          "stageLogs",
+          "ProjectOrganization",
+          "clientOrganization",
+          "clientProjects",
+          "ProjectOpportunity",
+          "originOpportunity",
+          "projects",
+          "ProjectBusinessOwnerOrg",
+          "businessOwnerOrg",
+          "ownedProjects",
+          "ProjectCommissionerOrg",
+          "commissionerOrg",
+          "commissionedProjects",
+          "ProjectExecutorOrg",
+          "executorOrg",
+          "executedProjects",
+          "ProjectPrimaryOwnerPerson",
+          "primaryOwnerPerson",
+          "ProjectSummaryProject",
+          "project",
+          "summaries",
+          "SummarySupersedes",
+          "supersedes",
+          "supersededBy",
+          "ProjectSummaryEvidence",
+          "evidence",
+          "projectSummaries",
+          "EvidenceOrganization",
+          "evidences",
+          "EvidenceOpportunity",
+          "opportunity",
           "accountablePerson"
         ]
       },
@@ -159,18 +240,33 @@
         "GetExecutiveOverviewIncludingRestricted"
       ],
       "allowedActions": [],
-      "deniedActions": ["*"],
+      "deniedActions": [
+        "*"
+      ],
       "rowPolicies": {
         "ProjectSummary": {
-          "allowedDisclosureLevels": ["company_internal", "partner_shareable", "public"]
+          "allowedDisclosureLevels": [
+            "company_internal",
+            "partner_shareable",
+            "public"
+          ]
         },
         "Project": {
-          "allowedDataScopes": ["company_internal", "public_safe"]
+          "allowedDataScopes": [
+            "company_internal",
+            "public_safe"
+          ]
         }
       },
       "propertyRedactions": {
-        "Person": ["channelRef"],
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
+        "Person": [
+          "channelRef"
+        ],
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ]
       },
       "allowedServices": [
         "read_object",
@@ -179,7 +275,10 @@
         "aggregate_set",
         "machinery_processes",
         "explore_graph",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -200,7 +299,10 @@
         "POST /ontology/services/machinery_processes",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/actions",
@@ -227,7 +329,10 @@
         "ontology_aggregate_set",
         "ontology_machinery_processes",
         "ontology_explore_graph",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -246,10 +351,20 @@
       "displayName": "交付执行最小子集只读 PA",
       "description": "仅暴露项目交付、承诺、验收标准、交付版本、验收结论、证据、工作项、阻塞依赖、决定事项、资产及项目摘要；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止访问 Opportunity、CommercialMilestone 与 GetExecutiveOverviewIncludingRestricted；禁用 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；隐藏 executive_only 项目摘要并脱敏 Person.channelRef。",
       "clients": [
-        { "clientId": "pa-delivery-readonly", "entrypoint": "Delivery PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
+        {
+          "clientId": "pa-delivery-readonly",
+          "entrypoint": "Delivery PA / Scoped OSDK",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read"],
-      "forbiddenScopes": ["ontology:write", "tasks:write"],
+      "oauthScopes": [
+        "ontology:read"
+      ],
+      "forbiddenScopes": [
+        "ontology:write",
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_3_0": [
           "Project",
@@ -270,49 +385,116 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable",
+          "Blockable"
+        ]
       },
       "allowedLinks": {
         "v0_3_0": [
-          "CommitmentProject", "project", "commitments",
-          "CommitmentRecipientOrg", "recipientOrg", "receivedCommitments",
-          "CriterionCommitment", "commitment", "criteria",
-          "CommitmentScopeEvidence", "scopeEvidence", "confirmedCommitment",
-          "CommitmentCurrentDelivery", "currentDelivery", "currentForCommitment",
-          "DeliveryCommitment", "deliveryVersions",
-          "DeliveryVerification", "verification", "verifiedDelivery",
-          "ReviewDelivery", "delivery", "review",
-          "ReviewCriterion", "criterion", "reviews",
-          "ReviewEvidence", "decisionEvidence", "recordedReview",
-          "PersonOrganization", "organizations", "people",
-          "ProjectOrganization", "clientOrganization", "clientProjects",
-          "ProjectCommissionerOrg", "commissionerOrg", "commissionedProjects",
-          "ProjectExecutorOrg", "executorOrg", "executedProjects",
-          "EvidenceOrganization", "organization", "evidences",
-          "WorkItemProject", "workItems",
+          "CommitmentProject",
+          "project",
+          "commitments",
+          "CommitmentRecipientOrg",
+          "recipientOrg",
+          "receivedCommitments",
+          "CriterionCommitment",
+          "commitment",
+          "criteria",
+          "CommitmentScopeEvidence",
+          "scopeEvidence",
+          "confirmedCommitment",
+          "CommitmentCurrentDelivery",
+          "currentDelivery",
+          "currentForCommitment",
+          "DeliveryCommitment",
+          "deliveryVersions",
+          "DeliveryVerification",
+          "verification",
+          "verifiedDelivery",
+          "ReviewDelivery",
+          "delivery",
+          "review",
+          "ReviewCriterion",
+          "criterion",
+          "reviews",
+          "ReviewEvidence",
+          "decisionEvidence",
+          "recordedReview",
+          "PersonOrganization",
+          "organizations",
+          "people",
+          "ProjectOrganization",
+          "clientOrganization",
+          "clientProjects",
+          "ProjectCommissionerOrg",
+          "commissionerOrg",
+          "commissionedProjects",
+          "ProjectExecutorOrg",
+          "executorOrg",
+          "executedProjects",
+          "EvidenceOrganization",
+          "organization",
+          "evidences",
+          "WorkItemProject",
+          "workItems",
           "WorkItemCommitment",
-          "DependencyProject", "dependencies",
-          "DependencyBlockedCommitment", "blockedCommitment", "blockingDependencies",
-          "DependencyBlockedWorkItem", "blockedWorkItem",
-          "DependencyBlockedProject", "blockedProject",
-          "DecisionProject", "decisions",
-          "DecisionEvidence", "basisEvidence", "supportedDecision",
-          "DecisionSupersedes", "supersededBy", "supersedes",
-          "AssetProject", "assets",
-          "ProjectSummaryProject", "summaries",
+          "DependencyProject",
+          "dependencies",
+          "DependencyBlockedCommitment",
+          "blockedCommitment",
+          "blockingDependencies",
+          "DependencyBlockedWorkItem",
+          "blockedWorkItem",
+          "DependencyBlockedProject",
+          "blockedProject",
+          "DecisionProject",
+          "decisions",
+          "DecisionEvidence",
+          "basisEvidence",
+          "supportedDecision",
+          "DecisionSupersedes",
+          "supersededBy",
+          "supersedes",
+          "AssetProject",
+          "assets",
+          "ProjectSummaryProject",
+          "summaries",
           "SummarySupersedes",
-          "ProjectSummaryEvidence", "evidence", "projectSummaries",
-          "ProjectBusinessOwnerOrg", "businessOwnerOrg", "ownedProjects",
-          "ProjectPrimaryOwnerPerson", "primaryOwnerPerson",
-          "CommitmentOwnerPerson", "ownerPerson", "ownedCommitments",
-          "WorkItemOwnerPerson", "ownedWorkItems",
-          "DependencyBlockerOwnerPerson", "blockerOwnerPerson", "ownedBlockers",
-          "DecisionDeciderPerson", "deciderPerson", "assignedDecisions",
-          "AssetOwnerOrg", "ownerOrg", "ownedAssets",
-          "AssetMaintainerPerson", "maintainerPerson", "maintainedAssets",
-          "ReviewReviewerPerson", "reviewerPerson", "acceptanceReviews",
-          "CommitmentStateLogProcess", "process", "stateLogs",
-          "DecisionStatusLogProcess", "statusLogs",
+          "ProjectSummaryEvidence",
+          "evidence",
+          "projectSummaries",
+          "ProjectBusinessOwnerOrg",
+          "businessOwnerOrg",
+          "ownedProjects",
+          "ProjectPrimaryOwnerPerson",
+          "primaryOwnerPerson",
+          "CommitmentOwnerPerson",
+          "ownerPerson",
+          "ownedCommitments",
+          "WorkItemOwnerPerson",
+          "ownedWorkItems",
+          "DependencyBlockerOwnerPerson",
+          "blockerOwnerPerson",
+          "ownedBlockers",
+          "DecisionDeciderPerson",
+          "deciderPerson",
+          "assignedDecisions",
+          "AssetOwnerOrg",
+          "ownerOrg",
+          "ownedAssets",
+          "AssetMaintainerPerson",
+          "maintainerPerson",
+          "maintainedAssets",
+          "ReviewReviewerPerson",
+          "reviewerPerson",
+          "acceptanceReviews",
+          "CommitmentStateLogProcess",
+          "process",
+          "stateLogs",
+          "DecisionStatusLogProcess",
+          "statusLogs",
           "accountablePerson"
         ]
       },
@@ -339,18 +521,35 @@
         "GetExecutiveOverviewIncludingRestricted"
       ],
       "allowedActions": [],
-      "deniedActions": ["*"],
+      "deniedActions": [
+        "*"
+      ],
       "rowPolicies": {
         "ProjectSummary": {
-          "allowedDisclosureLevels": ["company_internal", "partner_shareable", "public"]
+          "allowedDisclosureLevels": [
+            "company_internal",
+            "partner_shareable",
+            "public"
+          ]
         },
         "Project": {
-          "allowedDataScopes": ["company_internal", "project_restricted", "client_confidential", "public_safe"]
+          "allowedDataScopes": [
+            "company_internal",
+            "project_restricted",
+            "client_confidential",
+            "public_safe"
+          ]
         }
       },
       "propertyRedactions": {
-        "Person": ["channelRef"],
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
+        "Person": [
+          "channelRef"
+        ],
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ]
       },
       "allowedServices": [
         "read_object",
@@ -359,7 +558,12 @@
         "aggregate_set",
         "machinery_processes",
         "explore_graph",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity",
+        "analyze_change_impact",
+        "list_resources"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -380,7 +584,10 @@
         "POST /ontology/services/machinery_processes",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/actions",
@@ -407,7 +614,12 @@
         "ontology_aggregate_set",
         "ontology_machinery_processes",
         "ontology_explore_graph",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity",
+        "ontology_analyze_change_impact",
+        "ontology_list_resources"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -426,10 +638,20 @@
       "displayName": "经营概览只读 PA（脱敏跨线看板模式）",
       "description": "可跨线读取标准经营看板（GetExecutiveOverview）与 15 类经营对象及 4 个流程日志，默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；严格禁止调用 GetExecutiveOverviewIncludingRestricted 及 machinery_analysis / save_machinery_cases / process_status / machinery_next_actions；隐藏 executive_only 项目摘要、脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，所有写 Action 返回 403。",
       "clients": [
-        { "clientId": "pa-executive-readonly", "entrypoint": "Executive Dashboard PA / Scoped OSDK", "transport": "mcp+http+osdk", "ownerMode": "shared" }
+        {
+          "clientId": "pa-executive-readonly",
+          "entrypoint": "Executive Dashboard PA / Scoped OSDK",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read"],
-      "forbiddenScopes": ["ontology:write", "tasks:write"],
+      "oauthScopes": [
+        "ontology:read"
+      ],
+      "forbiddenScopes": [
+        "ontology:write",
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_3_0": [
           "Project",
@@ -456,9 +678,16 @@
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "ProcessLog"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable",
+          "Blockable",
+          "ProcessLog"
+        ]
       },
-      "allowedLinks": ["*"],
+      "allowedLinks": [
+        "*"
+      ],
       "allowedFunctions": {
         "v0_3_0": [
           "ListPendingDecisions",
@@ -489,18 +718,35 @@
         "GetExecutiveOverviewIncludingRestricted"
       ],
       "allowedActions": [],
-      "deniedActions": ["*"],
+      "deniedActions": [
+        "*"
+      ],
       "rowPolicies": {
         "ProjectSummary": {
-          "allowedDisclosureLevels": ["company_internal", "partner_shareable", "public"]
+          "allowedDisclosureLevels": [
+            "company_internal",
+            "partner_shareable",
+            "public"
+          ]
         },
         "Project": {
-          "allowedDataScopes": ["company_internal", "project_restricted", "client_confidential", "public_safe"]
+          "allowedDataScopes": [
+            "company_internal",
+            "project_restricted",
+            "client_confidential",
+            "public_safe"
+          ]
         }
       },
       "propertyRedactions": {
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
-        "Person": ["channelRef"]
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ],
+        "Person": [
+          "channelRef"
+        ]
       },
       "allowedServices": [
         "read_object",
@@ -510,7 +756,10 @@
         "list_action_log",
         "machinery_processes",
         "explore_graph",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -532,7 +781,10 @@
         "POST /ontology/services/machinery_processes",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/actions",
@@ -560,7 +812,10 @@
         "ontology_list_action_log",
         "ontology_machinery_processes",
         "ontology_explore_graph",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -578,14 +833,38 @@
     "pa_readonly": {
       "displayName": "通用只读 PA 兼容入口（Dots / Grok / Hermes 默认只读模式）",
       "description": "向后兼容 Dots / Grok / Hermes 现有 clientId，严格执行默认拒绝白名单与行级/字段级脱敏：隐藏 executive_only 项目摘要与 client_confidential 项目，脱敏 CommercialMilestone.{amount,invoiceRef,paymentEvidenceRef} 与 Person.channelRef，禁止调用 GetExecutiveOverviewIncludingRestricted、machinery_analysis / save_machinery_cases / process_status / machinery_next_actions、写 Action 与 Code Mode 旁路。",
-      "compatibilityAliasFor": ["pa_sales_readonly", "pa_delivery_readonly", "pa_executive_readonly"],
-      "clients": [
-        { "clientId": "pa-dots-readonly", "entrypoint": "Dots", "transport": "mcp+http", "ownerMode": "shared" },
-        { "clientId": "pa-grok-readonly", "entrypoint": "Grok", "transport": "mcp+http", "ownerMode": "shared" },
-        { "clientId": "pa-hermes-readonly", "entrypoint": "Hermes", "transport": "mcp+http", "ownerMode": "shared" }
+      "compatibilityAliasFor": [
+        "pa_sales_readonly",
+        "pa_delivery_readonly",
+        "pa_executive_readonly"
       ],
-      "oauthScopes": ["ontology:read"],
-      "forbiddenScopes": ["ontology:write", "tasks:write"],
+      "clients": [
+        {
+          "clientId": "pa-dots-readonly",
+          "entrypoint": "Dots",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "pa-grok-readonly",
+          "entrypoint": "Grok",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "pa-hermes-readonly",
+          "entrypoint": "Hermes",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        }
+      ],
+      "oauthScopes": [
+        "ontology:read"
+      ],
+      "forbiddenScopes": [
+        "ontology:write",
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_1_0": [
           "Project",
@@ -634,13 +913,31 @@
           "CommitmentStateLog",
           "DecisionStatusLog",
           "OpportunityStageLog",
-          "CommercialMilestoneStatusLog"
+          "CommercialMilestoneStatusLog",
+          "CommunicationIntake",
+          "ScheduleEvent",
+          "ExternalDispatch",
+          "OutreachThread",
+          "SalesCollateralRequest",
+          "OntologyScenario",
+          "CommunicationIntakeTriageStateLog",
+          "ScheduleEventStatusLog",
+          "ExternalDispatchStatusLog",
+          "OutreachThreadStateLog",
+          "SalesCollateralRequestStatusLog"
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "ProcessLog"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable",
+          "Blockable",
+          "ProcessLog"
+        ]
       },
-      "allowedLinks": ["*"],
+      "allowedLinks": [
+        "*"
+      ],
       "allowedFunctions": {
         "v0_1_0": [
           "CanSubmitDeliverable",
@@ -684,25 +981,52 @@
           "CanPublishProjectSummary",
           "CanMarkProjectSummaryStale",
           "CanRevokeProjectSummary",
-          "CanAdvanceCommercialMilestone"
+          "CanAdvanceCommercialMilestone",
+          "ListPendingCommunicationIntakes",
+          "GetCommunicationIntakeContext",
+          "ListUpcomingCompanySchedules",
+          "ListExternalDispatches",
+          "ListOutreachThreads",
+          "GetOutreachFollowUpContext",
+          "ListSalesCollateralRequests",
+          "GetSalesCollateralContext",
+          "GeneratePreMeetingBrief",
+          "GetMeetingFollowThroughContext",
+          "AnalyzeCrmPipelineHygiene"
         ]
       },
       "deniedFunctions": [
         "GetExecutiveOverviewIncludingRestricted"
       ],
       "allowedActions": [],
-      "deniedActions": ["*"],
+      "deniedActions": [
+        "*"
+      ],
       "rowPolicies": {
         "ProjectSummary": {
-          "allowedDisclosureLevels": ["company_internal", "partner_shareable", "public"]
+          "allowedDisclosureLevels": [
+            "company_internal",
+            "partner_shareable",
+            "public"
+          ]
         },
         "Project": {
-          "allowedDataScopes": ["company_internal", "project_restricted", "public_safe"]
+          "allowedDataScopes": [
+            "company_internal",
+            "project_restricted",
+            "public_safe"
+          ]
         }
       },
       "propertyRedactions": {
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
-        "Person": ["channelRef"]
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ],
+        "Person": [
+          "channelRef"
+        ]
       },
       "allowedServices": [
         "read_object",
@@ -712,7 +1036,10 @@
         "list_action_log",
         "machinery_processes",
         "explore_graph",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -734,7 +1061,10 @@
         "POST /ontology/services/machinery_processes",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/actions",
@@ -762,7 +1092,10 @@
         "ontology_list_action_log",
         "ontology_machinery_processes",
         "ontology_explore_graph",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -781,13 +1114,38 @@
       "displayName": "受控整理 PA（内部整理 + HITL Scenario Review 提案人）",
       "description": "可在实时账本执行白名单内部整理写入（WorkItem/Dependency/待决 Decision/ProjectSummary/SubmitDeliverable），并可通过 Foundry 原生 Scenario Review 流程在隔离 Scenario 内起草高影响更新并经 SubmitScenarioReviewForMerge 邀请独立人工审阅者批准合入；默认拒绝白名单外全部端点/服务/MCP 工具/函数/动作；禁止调用 GetExecutiveOverviewIncludingRestricted、machinery_analysis / save_machinery_cases / process_status / machinery_next_actions、RecordAcceptance、ResolveDecision、CommercialMilestone 变更、MergeScenarioProposal、自审自批及分支合并。",
       "clients": [
-        { "clientId": "pa-curator-internal", "entrypoint": "Internal Delivery Assistant", "transport": "mcp+http+osdk", "ownerMode": "shared" },
-        { "clientId": "pa-dots-curator", "entrypoint": "Dots (Curator Mode)", "transport": "mcp+http", "ownerMode": "shared" },
-        { "clientId": "pa-grok-curator", "entrypoint": "Grok (Curator Mode)", "transport": "mcp+http", "ownerMode": "shared" },
-        { "clientId": "pa-hermes-curator", "entrypoint": "Hermes (Curator Mode)", "transport": "mcp+http", "ownerMode": "shared" }
+        {
+          "clientId": "pa-curator-internal",
+          "entrypoint": "Internal Delivery Assistant",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "pa-dots-curator",
+          "entrypoint": "Dots (Curator Mode)",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "pa-grok-curator",
+          "entrypoint": "Grok (Curator Mode)",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "pa-hermes-curator",
+          "entrypoint": "Hermes (Curator Mode)",
+          "transport": "mcp+http",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read", "ontology:write"],
-      "forbiddenScopes": ["tasks:write"],
+      "oauthScopes": [
+        "ontology:read",
+        "ontology:write"
+      ],
+      "forbiddenScopes": [
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_3_0": [
           "Project",
@@ -809,13 +1167,31 @@
           "CommitmentStateLog",
           "DecisionStatusLog",
           "OpportunityStageLog",
-          "CommercialMilestoneStatusLog"
+          "CommercialMilestoneStatusLog",
+          "CommunicationIntake",
+          "ScheduleEvent",
+          "ExternalDispatch",
+          "OutreachThread",
+          "SalesCollateralRequest",
+          "CommunicationIntakeTriageStateLog",
+          "ScheduleEventStatusLog",
+          "ExternalDispatchStatusLog",
+          "OutreachThreadStateLog",
+          "SalesCollateralRequestStatusLog"
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable", "Blockable", "Scenario", "ProcessLog"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable",
+          "Blockable",
+          "Scenario",
+          "ProcessLog"
+        ]
       },
-      "allowedLinks": ["*"],
+      "allowedLinks": [
+        "*"
+      ],
       "allowedFunctions": {
         "v0_3_0": [
           "ListPendingDecisions",
@@ -832,16 +1208,33 @@
           "CanUpdateOpportunityDetails",
           "CanRecordDependency",
           "CanResolveDependency",
-          "CanPublishProjectSummary"
+          "CanPublishProjectSummary",
+          "ListPendingCommunicationIntakes",
+          "GetCommunicationIntakeContext",
+          "ListUpcomingCompanySchedules",
+          "ListExternalDispatches",
+          "ListOutreachThreads",
+          "GetOutreachFollowUpContext",
+          "ListSalesCollateralRequests",
+          "GetSalesCollateralContext",
+          "GeneratePreMeetingBrief",
+          "GetMeetingFollowThroughContext",
+          "AnalyzeCrmPipelineHygiene"
         ]
       },
       "deniedFunctions": [
         "GetExecutiveOverviewIncludingRestricted",
         "ReadCrmOrganizationSnapshot",
-        "ReadCrmPersonSnapshot"
+        "ReadCrmPersonSnapshot",
+        "ReadCommIntakeSnapshot",
+        "ReadScheduleEventSnapshot",
+        "ReadMeetingMinutesSnapshot",
+        "ReadSalesAssetSnapshot"
       ],
       "allowedActions": {
-        "v0_1_0": ["SubmitDeliverable"],
+        "v0_1_0": [
+          "SubmitDeliverable"
+        ],
         "v0_2_0": [
           "RecordWorkItem",
           "UpdateWorkItemStatus",
@@ -872,10 +1265,20 @@
           "AddAcceptanceCriterion",
           "UpdateAsset",
           "RecordEvidence",
-          "UpdateProjectDimensions"
+          "UpdateProjectDimensions",
+          "UpsertOutreachThread",
+          "RequestSalesCollateral",
+          "ProposeOutreachFollowUp",
+          "ProposeTailoredSalesCollateral",
+          "ProposePostMeetingFollowThrough",
+          "UpdateExternalDispatchDraft",
+          "MarkSalesCollateralDelivered",
+          "SubmitCrmSalesSignal"
         ]
       },
-      "allowedAuthorizedMergeActions": ["MergeScenarioProposal"],
+      "allowedAuthorizedMergeActions": [
+        "MergeScenarioProposal"
+      ],
       "deniedActions": [
         "RecordAcceptance",
         "ResolveDecision",
@@ -908,15 +1311,30 @@
       "actionPolicyMode": "default_deny_outside_allowlist",
       "rowPolicies": {
         "ProjectSummary": {
-          "allowedDisclosureLevels": ["company_internal", "partner_shareable", "public"]
+          "allowedDisclosureLevels": [
+            "company_internal",
+            "partner_shareable",
+            "public"
+          ]
         },
         "Project": {
-          "allowedDataScopes": ["company_internal", "project_restricted", "client_confidential", "public_safe"]
+          "allowedDataScopes": [
+            "company_internal",
+            "project_restricted",
+            "client_confidential",
+            "public_safe"
+          ]
         }
       },
       "propertyRedactions": {
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"],
-        "Person": ["channelRef"]
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ],
+        "Person": [
+          "channelRef"
+        ]
       },
       "allowedServices": [
         "read_object",
@@ -929,7 +1347,10 @@
         "invite_scenario_reviewers",
         "rebase_scenario",
         "explore_graph",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -966,7 +1387,17 @@
         "POST /ontology/services/rebase_scenario",
         "POST /ontology/services/explore_graph",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity",
+        "POST /ontology/services/list_data_connections",
+        "POST /ontology/services/list_pipelines",
+        "POST /ontology/services/list_pipeline_builds",
+        "POST /ontology/services/get_pipeline_build",
+        "POST /ontology/services/list_pipeline_sync_schedules",
+        "POST /ontology/services/trace_object_lineage",
+        "POST /ontology/services/trace_property_lineage"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/function-artifacts",
@@ -1001,7 +1432,10 @@
         "ontology_invite_scenario_reviewers",
         "ontology_rebase_scenario",
         "ontology_explore_graph",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -1020,10 +1454,20 @@
       "displayName": "CRM 最小权限摄入管道（crm-sync-ingest）",
       "description": "专用于 operation-forge-ontology CRM 状态单向摄入与增量对账：允许读取 Organization/Person/Opportunity/OpportunityStageLog，通过 submit_index / index_status 向 CrmOrganizationSource 与 CrmPersonSource 提交数据源事务（配合 user_wins 策略保护人工确认字段），并通过 LinkCrmRelationships / RecordOpportunity / AdvanceOpportunityStage / UpdateOpportunityDetails 维护关系与商机推进；默认拒绝所有交付/验收/决定/商业里程碑/项目/组织资料覆写及 GetExecutiveOverviewIncludingRestricted。",
       "clients": [
-        { "clientId": "crm-sync-ingest", "entrypoint": "CRM Sync Pipeline (sync-crm-state.mjs)", "transport": "http+mcp+osdk", "ownerMode": "shared" }
+        {
+          "clientId": "crm-sync-ingest",
+          "entrypoint": "CRM Sync Pipeline (sync-crm-state.mjs)",
+          "transport": "http+mcp+osdk",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read", "ontology:write"],
-      "forbiddenScopes": ["tasks:write"],
+      "oauthScopes": [
+        "ontology:read",
+        "ontology:write"
+      ],
+      "forbiddenScopes": [
+        "tasks:write"
+      ],
       "allowedObjects": {
         "v0_3_0": [
           "Organization",
@@ -1035,33 +1479,97 @@
           "ScheduleEvent",
           "ScheduleEventStatusLog",
           "ExternalDispatch",
-          "ExternalDispatchStatusLog"
+          "ExternalDispatchStatusLog",
+          "OutreachThread",
+          "OutreachThreadStateLog",
+          "SalesCollateralRequest",
+          "SalesCollateralRequestStatusLog",
+          "Asset"
         ]
       },
       "allowedInterfaces": {
-        "v0_3_0": ["ProvenanceTracked", "Accountable"]
+        "v0_3_0": [
+          "ProvenanceTracked",
+          "Accountable"
+        ]
       },
       "allowedLinks": {
         "v0_3_0": [
-          "PersonOrganization", "organizations", "people",
-          "OrganizationMergedInto", "mergedInto", "mergedAliases",
-          "OpportunityOrganization", "organization", "opportunities",
-          "OpportunityPrimaryContact", "primaryContact", "primaryOpportunities",
-          "OpportunityOwnerPerson", "ownerPerson", "ownedOpportunities",
-          "OpportunityStageLogProcess", "process", "stageLogs",
-          "CommunicationIntakeOrganization", "matchedOrganization", "communicationIntakes",
-          "CommunicationIntakeOpportunity", "matchedOpportunity",
+          "PersonOrganization",
+          "organizations",
+          "people",
+          "OrganizationMergedInto",
+          "mergedInto",
+          "mergedAliases",
+          "OpportunityOrganization",
+          "organization",
+          "opportunities",
+          "OpportunityPrimaryContact",
+          "primaryContact",
+          "primaryOpportunities",
+          "OpportunityOwnerPerson",
+          "ownerPerson",
+          "ownedOpportunities",
+          "OpportunityStageLogProcess",
+          "process",
+          "stageLogs",
+          "CommunicationIntakeOrganization",
+          "matchedOrganization",
+          "communicationIntakes",
+          "CommunicationIntakeOpportunity",
+          "matchedOpportunity",
           "CommunicationIntakeOwner",
-          "CommunicationIntakeEvidence", "emittedEvidence", "sourceIntake",
-          "CommunicationIntakeDecision", "escalatedDecision", "sourceIntakes",
-          "CommunicationIntakeTriageStateLogProcess", "triageStateLogs",
-          "ScheduleEventOwner", "ScheduleEventOrganization", "ScheduleEventOpportunity",
-          "ScheduleEventProject", "ScheduleEventCommitment", "ScheduleEventIntake",
-          "ScheduleEventStatusLogProcess", "scheduleEvents", "statusLogs",
-          "ExternalDispatchOwner", "ExternalDispatchOrganization", "ExternalDispatchOpportunity",
-          "ExternalDispatchProject", "ExternalDispatchScheduleEvent",
-          "ExternalDispatchStatusLogProcess", "externalDispatches", "scheduleEvent",
-          "accountablePerson"
+          "CommunicationIntakeEvidence",
+          "emittedEvidence",
+          "sourceIntake",
+          "CommunicationIntakeDecision",
+          "escalatedDecision",
+          "sourceIntakes",
+          "CommunicationIntakeTriageStateLogProcess",
+          "triageStateLogs",
+          "ScheduleEventOwner",
+          "ScheduleEventOrganization",
+          "ScheduleEventOpportunity",
+          "ScheduleEventProject",
+          "ScheduleEventCommitment",
+          "ScheduleEventIntake",
+          "ScheduleEventStatusLogProcess",
+          "scheduleEvents",
+          "statusLogs",
+          "ExternalDispatchOwner",
+          "ExternalDispatchOrganization",
+          "ExternalDispatchOpportunity",
+          "ExternalDispatchProject",
+          "ExternalDispatchScheduleEvent",
+          "ExternalDispatchStatusLogProcess",
+          "externalDispatches",
+          "scheduleEvent",
+          "accountablePerson",
+          "OutreachThreadOwner",
+          "OutreachThreadOrganization",
+          "OutreachThreadOpportunity",
+          "OutreachThreadLatestIntake",
+          "OutreachThreadStateLogProcess",
+          "outreachThreads",
+          "ownedOutreachThreads",
+          "latestIntake",
+          "replyStateLogs",
+          "ExternalDispatchOutreachThread",
+          "outreachThread",
+          "SalesCollateralRequestOwner",
+          "SalesCollateralRequestOrganization",
+          "SalesCollateralRequestOpportunity",
+          "SalesCollateralRequestIntake",
+          "SalesCollateralRequestTemplateAsset",
+          "SalesCollateralRequestDeliverable",
+          "SalesCollateralRequestDispatch",
+          "SalesCollateralRequestStatusLogProcess",
+          "salesCollateralRequests",
+          "ownedSalesCollateralRequests",
+          "templateAsset",
+          "deliverable",
+          "externalDispatch",
+          "collateralRequests"
         ]
       },
       "allowedFunctions": {
@@ -1071,7 +1579,10 @@
           "ListExternalDispatches",
           "CanAdvanceOpportunityStage",
           "CanUpdateOpportunityDetails",
-          "CanLinkCrmRelationships"
+          "CanLinkCrmRelationships",
+          "ListOutreachThreads",
+          "ListSalesCollateralRequests",
+          "ListOwnedProductsAndAssets"
         ]
       },
       "deniedFunctions": [
@@ -1081,15 +1592,14 @@
       "allowedActions": {
         "v0_3_0": [
           "SubmitCrmSalesSignal",
-          "IngestCommunicationIntake",
-          "RecordCompanyScheduleEvent",
-          "MarkScheduleEventSynced",
           "RequestSelfExternalAction",
           "StageExternalDispatch",
           "LinkCrmRelationships",
           "RecordOpportunity",
           "AdvanceOpportunityStage",
-          "UpdateOpportunityDetails"
+          "UpdateOpportunityDetails",
+          "UpsertOutreachThread",
+          "RequestSalesCollateral"
         ]
       },
       "deniedActions": [
@@ -1122,15 +1632,22 @@
       "actionPolicyMode": "default_deny_outside_allowlist",
       "rowPolicies": {},
       "propertyRedactions": {
-        "Person": ["channelRef"],
-        "CommercialMilestone": ["amount", "invoiceRef", "paymentEvidenceRef"]
+        "Person": [
+          "channelRef"
+        ],
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ]
       },
       "allowedServices": [
         "read_object",
         "follow_links",
         "evaluate_set",
         "submit_index",
-        "index_status"
+        "index_status",
+        "lookup_entity"
       ],
       "deniedServices": [
         "machinery_analysis",
@@ -1153,7 +1670,8 @@
         "POST /ontology/services/evaluate_set",
         "POST /ontology/services/submit_index",
         "POST /ontology/services/index_status",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/lookup_entity"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/scenarios",
@@ -1179,7 +1697,8 @@
         "ontology_follow_links",
         "ontology_evaluate_set",
         "ontology_submit_index",
-        "ontology_index_status"
+        "ontology_index_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -1200,13 +1719,29 @@
       "displayName": "HITL 提案审阅者（独立审阅主体 sonic-reviewer）",
       "description": "满足 Foundry v0.10.0 原生 Scenario Review 独立身份隔离要求（owner='sonic-reviewer' ≠ 账本主 owner='sonic'），专职查看待审阅提案、核查精确 diff 快照、只读审阅 Scenario Evaluation / Automate 状态并执行 ApproveAndMergeScenarioReview / RejectScenarioReview，获准调用 GetExecutiveOverviewIncludingRestricted，默认拒绝普通业务对象直写与未列白名单服务。",
       "clients": [
-        { "clientId": "sonic-operator-reviewer", "entrypoint": "Operator Scenario Reviewer CLI / MCP", "transport": "mcp+http+osdk", "ownerMode": "distinct_reviewer" }
+        {
+          "clientId": "sonic-operator-reviewer",
+          "entrypoint": "Operator Scenario Reviewer CLI / MCP",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "distinct_reviewer"
+        }
       ],
-      "oauthScopes": ["ontology:read", "ontology:write"],
-      "forbiddenScopes": ["tasks:write"],
-      "allowedObjects": ["*"],
-      "allowedInterfaces": ["*"],
-      "allowedLinks": ["*"],
+      "oauthScopes": [
+        "ontology:read",
+        "ontology:write"
+      ],
+      "forbiddenScopes": [
+        "tasks:write"
+      ],
+      "allowedObjects": [
+        "*"
+      ],
+      "allowedInterfaces": [
+        "*"
+      ],
+      "allowedLinks": [
+        "*"
+      ],
       "allowedFunctions": {
         "v0_3_0": [
           "ListPendingDecisions",
@@ -1219,7 +1754,17 @@
           "ListUpcomingCompanySchedules",
           "ListExternalDispatches",
           "GetExecutiveOverview",
-          "GetExecutiveOverviewIncludingRestricted"
+          "GetExecutiveOverviewIncludingRestricted",
+          "GetOutreachFollowUpContext",
+          "ValidateOutreachFollowUpProposal",
+          "ListOutreachThreads",
+          "GetSalesCollateralContext",
+          "ValidateSalesCollateralProposal",
+          "ListSalesCollateralRequests",
+          "GeneratePreMeetingBrief",
+          "GetMeetingFollowThroughContext",
+          "ValidatePostMeetingFollowThrough",
+          "AnalyzeCrmPipelineHygiene"
         ]
       },
       "allowedActions": [
@@ -1265,7 +1810,17 @@
         "machinery_rule_bindings",
         "process_notifications",
         "list_action_log",
-        "workbench_access"
+        "workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity",
+        "list_data_connections",
+        "list_pipelines",
+        "list_pipeline_builds",
+        "get_pipeline_build",
+        "list_pipeline_sync_schedules",
+        "trace_object_lineage",
+        "trace_property_lineage"
       ],
       "deniedServices": [
         "apply_action_batch",
@@ -1305,7 +1860,17 @@
         "POST /ontology/services/process_notifications",
         "POST /ontology/services/list_action_log",
         "POST /ontology/services/workbench_access",
-        "POST /mcp"
+        "POST /mcp",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/lookup_entity",
+        "POST /ontology/services/list_data_connections",
+        "POST /ontology/services/list_pipelines",
+        "POST /ontology/services/list_pipeline_builds",
+        "POST /ontology/services/get_pipeline_build",
+        "POST /ontology/services/list_pipeline_sync_schedules",
+        "POST /ontology/services/trace_object_lineage",
+        "POST /ontology/services/trace_property_lineage"
       ],
       "deniedHttpEndpoints": [
         "POST /ontology/function-artifacts",
@@ -1336,7 +1901,10 @@
         "ontology_machinery_rule_bindings",
         "ontology_process_notifications",
         "ontology_list_action_log",
-        "ontology_workbench_access"
+        "ontology_workbench_access",
+        "semantic_search",
+        "semantic_status",
+        "lookup_entity"
       ],
       "deniedMcpTools": [
         "execute_ontology",
@@ -1356,18 +1924,49 @@
       "displayName": "经营操作者（Sonic / Operator）",
       "description": "公司经营台账主操作者，拥有完整的 MDNCompany 0.3.0 经营读写权限、GetExecutiveOverviewIncludingRestricted 与全部敏感字段明文读权、RecordAcceptance / ResolveDecision / CommercialMilestone 独占权限、Datasource 摄入与 conflict policy 管理权限以及全量审计回读权限（Action Log / Edit History / Execution Trace / 4 个 Machinery ProcessLog）。",
       "clients": [
-        { "clientId": "sonic-operator", "entrypoint": "Operator CLI / Workbench", "transport": "mcp+http+osdk", "ownerMode": "shared" },
-        { "clientId": "operator-workbench", "entrypoint": "Foundry Workbench", "transport": "http", "ownerMode": "shared" }
+        {
+          "clientId": "sonic-operator",
+          "entrypoint": "Operator CLI / Workbench",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        },
+        {
+          "clientId": "operator-workbench",
+          "entrypoint": "Foundry Workbench",
+          "transport": "http",
+          "ownerMode": "shared"
+        }
       ],
-      "oauthScopes": ["ontology:read", "ontology:write", "tasks:read", "tasks:write"],
-      "allowedObjects": ["*"],
-      "allowedInterfaces": ["*"],
-      "allowedLinks": ["*"],
-      "allowedFunctions": ["*"],
-      "allowedActions": ["*"],
-      "allowedServices": ["*"],
-      "allowedMcpTools": ["*"],
-      "allowedHttpEndpoints": ["* *"],
+      "oauthScopes": [
+        "ontology:read",
+        "ontology:write",
+        "tasks:read",
+        "tasks:write"
+      ],
+      "allowedObjects": [
+        "*"
+      ],
+      "allowedInterfaces": [
+        "*"
+      ],
+      "allowedLinks": [
+        "*"
+      ],
+      "allowedFunctions": [
+        "*"
+      ],
+      "allowedActions": [
+        "*"
+      ],
+      "allowedServices": [
+        "*"
+      ],
+      "allowedMcpTools": [
+        "*"
+      ],
+      "allowedHttpEndpoints": [
+        "* *"
+      ],
       "rowPolicies": {},
       "propertyRedactions": {},
       "resourceGrants": {
