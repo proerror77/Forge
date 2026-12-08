@@ -2023,6 +2023,45 @@
         "ontology_execution_trace",
         "query_ontology"
       ]
+    },
+    "monday_operator": {
+      "description": "MondayV2 native-RBAC profile for monday-operator (strictly scoped to MondayV2 / org:monday; denied MDNCompany)",
+      "nativeRbacScope": {
+        "ontology": "MondayV2",
+        "organization": "monday"
+      },
+      "clients": [
+        {
+          "clientId": "monday-operator",
+          "owner": "monday-operator"
+        }
+      ]
+    },
+    "monday_research_agent": {
+      "description": "MondayV2 native-RBAC profile for monday-research-agent (strictly scoped to MondayV2 / org:monday; denied MDNCompany)",
+      "nativeRbacScope": {
+        "ontology": "MondayV2",
+        "organization": "monday"
+      },
+      "clients": [
+        {
+          "clientId": "monday-research-agent",
+          "owner": "monday-research-agent"
+        }
+      ]
+    },
+    "monday_independent_evaluator": {
+      "description": "MondayV2 native-RBAC profile for monday-independent-evaluator (strictly scoped to MondayV2 / org:monday; denied MDNCompany)",
+      "nativeRbacScope": {
+        "ontology": "MondayV2",
+        "organization": "monday"
+      },
+      "clients": [
+        {
+          "clientId": "monday-independent-evaluator",
+          "owner": "monday-independent-evaluator"
+        }
+      ]
     }
   }
 }

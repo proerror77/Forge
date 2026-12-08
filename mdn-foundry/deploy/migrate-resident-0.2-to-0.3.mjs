@@ -17,6 +17,7 @@ import {
   createPolicyMiddleware,
   createTokenVerifier,
   datasourceIngestGrants,
+  preserveMultiSolutionEnvLines,
   propertySecurityGrants,
 } from './resident-host.mjs';
 import {
@@ -1826,6 +1827,7 @@ export async function runMigration(opts) {
       `EIGOS_AUTH_MODE=${existingEnv.EIGOS_AUTH_MODE || 'development'}`,
       `EIGOS_DEV_TOKEN=${nextTokensDoc.tokens.operator.token}`,
       `MDN_CRM_SYNC_TOKEN=${nextTokensDoc.tokens['crm-sync'].token}`,
+      ...preserveMultiSolutionEnvLines(existingEnv, process.env),
       '',
     ];
     await writePrivateFileAtomic(envFile, nextEnvLines.join('\n'), 0o600);

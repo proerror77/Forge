@@ -12,6 +12,7 @@ import {
   ALL_SECURITY_GROUPS,
   configureNativeFoundrySecurity,
   datasourceIngestGrants,
+  preserveMultiSolutionEnvLines,
   propertySecurityGrants,
 } from './resident-host.mjs';
 
@@ -1343,6 +1344,7 @@ async function main() {
     `MDN_AIP_MODEL=${aipModel}`,
     `MDN_AIP_BASE_URL=${aipBaseUrl}`,
     ...(aipApiKey ? [`MDN_AIP_API_KEY=${aipApiKey}`] : []),
+    ...preserveMultiSolutionEnvLines(existingEnv, process.env),
     '',
   ].join('\n');
   assertNoTempWorktreeRef('~/.mdn-company/env', envContent);
