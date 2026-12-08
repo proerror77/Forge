@@ -180,6 +180,7 @@ function parseEnvFile(content) {
 
 export const PRESERVED_MULTI_SOLUTION_ENV_KEYS = Object.freeze([
   'MDN_EXTRA_SOLUTION_IMPLEMENTATIONS',
+  'MDN_EXTRA_SOLUTIONS_PARITY_MODE',
   'FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
   'FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE',
   'MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE',
@@ -2343,6 +2344,401 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 
+function normalizeExtraOrg(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith('org:') ? trimmed.slice(4) : trimmed;
+}
+
+export function resolveExpectedRuntimeId(db, ontologyId, resolveRuntimeIdFn = null) {
+  if (typeof db?.runtimeIdForOntology === 'function') {
+    const scoped = db.runtimeIdForOntology(ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (typeof resolveRuntimeIdFn === 'function') {
+    const scoped = resolveRuntimeIdFn(db, ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (typeof db?.runtimeIdFor === 'function') {
+    const scoped = db.runtimeIdFor(ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (db?.ontologyRuntimeIds instanceof Map && db.ontologyRuntimeIds.has(ontologyId)) {
+    const scoped = db.ontologyRuntimeIds.get(ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (
+    db?.ontologyRuntimeIds &&
+    typeof db.ontologyRuntimeIds === 'object' &&
+    !(db.ontologyRuntimeIds instanceof Map) &&
+    typeof db.ontologyRuntimeIds[ontologyId] === 'string' &&
+    db.ontologyRuntimeIds[ontologyId].length > 0
+  ) {
+    return db.ontologyRuntimeIds[ontologyId];
+  }
+  return db.runtimeId;
+}
+
+export function buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId = null) {
+  const details = installation?.extraSolutionDetails;
+  if (!coreDigest || !Array.isArray(details) || details.length === 0) return undefined;
+  const map = {};
+  const primaryId = installation?.model?.document?.id;
+  if (primaryId) {
+    if (typeof installation.runtimeId === 'function') {
+      map[primaryId] = installation.runtimeId(coreDigest);
+    } else if (typeof computeOntologyRuntimeId === 'function') {
+      map[primaryId] = computeOntologyRuntimeId(coreDigest, null);
+    }
+  }
+  for (const detail of details) {
+    let rt = null;
+    if (typeof detail?.installation?.runtimeId === 'function') {
+      rt = detail.installation.runtimeId(coreDigest);
+    } else if (typeof computeOntologyRuntimeId === 'function') {
+      rt = computeOntologyRuntimeId(coreDigest, detail?.sha256 ?? null);
+    }
+    if (rt) {
+      map[detail.ontology] = rt;
+    }
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
+export function buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId = null) {
+  const details = installation?.extraSolutionDetails;
+  if (!Array.isArray(details) || details.length === 0) return undefined;
+  const extraInstallations = details.map(d => d.installation).filter(Boolean);
+  const ontologyRuntimeIds = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
+  return {
+    extraInstallations,
+    ...(ontologyRuntimeIds ? { ontologyRuntimeIds } : {}),
+  };
+}
+
+/**
+ * Forward-compatible per-ontology runtimeId registration matching MDN-Foundry PR #74:
+ * registers per-ontology runtimeIds on Foundry's Database handle ONLY when the engine
+ * exposes `db.runtimeIdForOntology` (or legacy `db.runtimeIdFor`), keeping legacy
+ * Foundry 0.17/0.18 `db.runtimeId`-only hosts strictly untouched.
+ */
+export function applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId = null) {
+  const supportsPerOntology =
+    typeof db?.runtimeIdForOntology === 'function' || typeof db?.runtimeIdFor === 'function';
+  if (!db || !supportsPerOntology || !coreDigest) return false;
+  const details = installation?.extraSolutionDetails;
+  if (!Array.isArray(details) || details.length === 0) return false;
+
+  const map = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
+  if (!map) return false;
+
+  if (typeof db.registerOntologyRuntimeIds === 'function') {
+    db.registerOntologyRuntimeIds(map);
+    return true;
+  }
+
+  let applied = false;
+  for (const [ontId, perOntRuntimeId] of Object.entries(map)) {
+    if (typeof db.setOntologyRuntimeId === 'function') {
+      db.setOntologyRuntimeId(ontId, perOntRuntimeId);
+      applied = true;
+    } else if (typeof db.setOntologyImplementationDigest === 'function') {
+      const detail = details.find(d => d.ontology === ontId);
+      if (detail) {
+        db.setOntologyImplementationDigest(ontId, detail.sha256 ?? null, coreDigest);
+        applied = true;
+      }
+    } else if (typeof db.registerOntologyRuntimeId === 'function') {
+      db.registerOntologyRuntimeId(ontId, perOntRuntimeId);
+      applied = true;
+    } else if (db.ontologyRuntimeIds instanceof Map) {
+      db.ontologyRuntimeIds.set(ontId, perOntRuntimeId);
+      applied = true;
+    }
+  }
+  return applied;
+}
+
+export function resolveExtraParityMode(env = process.env, { cliMode = null, strictFlag = false } = {}) {
+  if (cliMode === 'verify') return 'strict';
+  const recovery =
+    env?.MDN_RECOVERY_MODE === 'true' ||
+    env?.MDN_RECOVERY_MODE === '1' ||
+    env?.MDN_ALLOW_EXTRA_DRIFT === 'true' ||
+    env?.MDN_ALLOW_EXTRA_DRIFT === '1';
+  if (recovery) return 'warn';
+  if (strictFlag) return 'strict';
+  const configured = env?.MDN_EXTRA_SOLUTIONS_PARITY_MODE?.trim().toLowerCase();
+  if (configured === 'strict') return 'strict';
+  if (configured === 'warn' || configured === 'degraded') return 'warn';
+  if (env?.MDN_STRICT_EXTRA_PARITY === 'true' || env?.MDN_STRICT_EXTRA_PARITY === '1') {
+    return 'strict';
+  }
+  return 'warn';
+}
+
+function findOrgForOntologyInMatrix(matrix, ontologyId) {
+  if (!matrix?.profiles || typeof matrix.profiles !== 'object') return null;
+  for (const profile of Object.values(matrix.profiles)) {
+    if (
+      profile?.nativeRbacScope?.ontology === ontologyId &&
+      typeof profile.nativeRbacScope.organization === 'string' &&
+      profile.nativeRbacScope.organization.trim()
+    ) {
+      return normalizeExtraOrg(profile.nativeRbacScope.organization);
+    }
+  }
+  return null;
+}
+
+async function resolveExtraSolutionOrg(db, detail, matrix, orgCache) {
+  if (detail.org) return detail.org;
+  if (orgCache?.has(detail.ontology)) return orgCache.get(detail.ontology);
+  let org = findOrgForOntologyInMatrix(matrix, detail.ontology);
+  if (!org && typeof db?.query === 'function' && db?.schema) {
+    try {
+      const res = await db.query(
+        `SELECT owner FROM ${db.schema}.candidate_bundles WHERE ontology = $1 AND state <> 'superseded' ORDER BY sequence DESC LIMIT 1`,
+        [detail.ontology],
+      );
+      const owner = res?.rows?.[0]?.owner;
+      if (typeof owner === 'string' && owner.startsWith('org:')) {
+        org = owner.slice(4);
+      }
+    } catch {
+      // Ignore optional lookup failures on minimal schemas or mocks
+    }
+  }
+  if (orgCache) orgCache.set(detail.ontology, org ?? null);
+  return org ?? null;
+}
+
+function checkExtraBindingsCompatible(extraMetadata, activeModel, capabilities) {
+  if (typeof extraMetadata?.isContractCompatible === 'function') {
+    return Boolean(extraMetadata.isContractCompatible(activeModel, capabilities));
+  }
+  if (typeof extraMetadata?.checkBindings === 'function') {
+    try {
+      extraMetadata.checkBindings(activeModel, capabilities, { allowCompatibleRuntime: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function checkExtraSolutionsParity({
+  installation,
+  db,
+  createMetadata,
+  capabilities,
+  matrix = null,
+  orgCache = null,
+  resolveRuntimeId = null,
+}) {
+  const details = Array.isArray(installation?.extraSolutionDetails) ? installation.extraSolutionDetails : [];
+  if (details.length === 0) {
+    return {
+      ok: true,
+      count: 0,
+      driftedCount: 0,
+      driftedOntologies: [],
+      entries: [],
+    };
+  }
+
+  const entries = [];
+  for (const detail of details) {
+    const org = await resolveExtraSolutionOrg(db, detail, matrix, orgCache);
+    const expectedRuntimeId = resolveExpectedRuntimeId(db, detail.ontology, resolveRuntimeId);
+    const extraMetadata = createMetadata(db, detail.ontology);
+    let active = null;
+    let loadError = null;
+    try {
+      active = await extraMetadata.active();
+    } catch (error) {
+      loadError = error instanceof Error ? error.message : String(error);
+    }
+
+    if (!active) {
+      entries.push({
+        org,
+        ontology: detail.ontology,
+        activeReleaseId: null,
+        expectedRuntimeId,
+        activeRuntimeId: null,
+        runtimeIdMatch: false,
+        definitionMatch: false,
+        bindingsMatch: false,
+        actionReady: false,
+        reason: loadError ? `Active release unavailable: ${loadError}` : 'Active release not published',
+      });
+      continue;
+    }
+
+    const runtimeIdMatch = active.runtimeId === expectedRuntimeId;
+    const definitionMatch = !detail.definitionDigest || active.digest === detail.definitionDigest;
+    const bindingsMatch = checkExtraBindingsCompatible(extraMetadata, active, capabilities);
+    const actionReady = Boolean(runtimeIdMatch && bindingsMatch);
+    let reason = null;
+    if (!runtimeIdMatch) {
+      reason =
+        'runtimeId mismatch (actions will fail with 409 Historical Actions are read-only; run engine-publish.mjs rebind-extras)';
+    } else if (!bindingsMatch) {
+      reason = 'bindings contract mismatch for co-hosted ontology';
+    } else if (!definitionMatch) {
+      reason = 'active release definitionDigest differs from pinned extra solution manifest';
+    }
+
+    entries.push({
+      org,
+      ontology: detail.ontology,
+      activeReleaseId: active.release,
+      expectedRuntimeId,
+      activeRuntimeId: active.runtimeId,
+      runtimeIdMatch,
+      definitionMatch,
+      bindingsMatch,
+      actionReady,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  const drifted = entries.filter(entry => !entry.runtimeIdMatch || !entry.actionReady);
+  return {
+    ok: drifted.length === 0,
+    count: entries.length,
+    driftedCount: drifted.length,
+    driftedOntologies: drifted.map(entry => entry.ontology),
+    entries,
+  };
+}
+
+export async function verifyInstallationWithExtras({
+  installation,
+  metadata,
+  capabilities,
+  db,
+  createMetadata,
+  checkInstallation,
+  matrix = null,
+  parityMode = 'warn',
+  role = 'gateway',
+  logger = console,
+  resolveRuntimeId = null,
+}) {
+  await checkInstallation(installation, metadata, capabilities);
+  const parity = await checkExtraSolutionsParity({
+    installation,
+    db,
+    createMetadata,
+    capabilities,
+    matrix,
+    resolveRuntimeId,
+  });
+  if (!parity.ok) {
+    const payload = {
+      event: 'extra_solutions_runtime_drift',
+      severity: 'CRITICAL',
+      role,
+      parityMode,
+      driftedCount: parity.driftedCount,
+      driftedOntologies: parity.driftedOntologies,
+      extraSolutions: parity.entries,
+      remediation: 'Run engine-publish.mjs rebind-extras to rebind drifted co-hosted ontologies in-place.',
+    };
+    logger.error(JSON.stringify(payload));
+    if (parityMode === 'strict') {
+      const summary = parity.entries
+        .filter(e => !e.runtimeIdMatch || !e.actionReady)
+        .map(
+          e =>
+            `${e.ontology}(activeRuntimeId=${e.activeRuntimeId ?? 'none'}, expectedRuntimeId=${e.expectedRuntimeId ?? 'none'}, reason=${e.reason ?? 'drift'})`,
+        )
+        .join('; ');
+      throw new Error(`Co-hosted extraSolutions runtimeId parity check failed: ${summary}`);
+    }
+  }
+  return parity;
+}
+
+export function createHealthParityMiddleware({
+  installation,
+  db,
+  createMetadata,
+  capabilities,
+  matrix = null,
+  resolveRuntimeId = null,
+}) {
+  const orgCache = new Map();
+  return (req, res, next) => {
+    if (req.method !== 'GET' || normalizePath(req.path) !== '/health') {
+      return next();
+    }
+    const origJson = res.json.bind(res);
+    res.json = body => {
+      if (res.statusCode >= 400 || !body || typeof body !== 'object' || Array.isArray(body)) {
+        return origJson(body);
+      }
+      const strictRequested =
+        req.query?.strict === '1' ||
+        req.query?.strict === 'true' ||
+        req.query?.strict === 'yes';
+
+      Promise.resolve(
+        checkExtraSolutionsParity({
+          installation,
+          db,
+          createMetadata,
+          capabilities,
+          matrix,
+          orgCache,
+          resolveRuntimeId,
+        }),
+      )
+        .then(parity => {
+          // Preserve all upstream Foundry /health fields (including MDN-Foundry PR #74's
+          // additive `ontologyRuntimeIds` map when present) alongside extraSolutions parity.
+          const enriched = {
+            ...body,
+            extraSolutions: parity.entries,
+            extraSolutionsParity: {
+              ok: parity.ok,
+              count: parity.count,
+              driftedCount: parity.driftedCount,
+              driftedOntologies: parity.driftedOntologies,
+            },
+          };
+          if (strictRequested && !parity.ok) {
+            res.statusCode = 503;
+          }
+          return origJson(enriched);
+        })
+        .catch(error => {
+          const message = error instanceof Error ? error.message : String(error);
+          res.statusCode = 503;
+          return origJson({
+            ...body,
+            extraSolutions: [],
+            extraSolutionsParity: {
+              ok: false,
+              count: Array.isArray(installation?.extraSolutionDetails) ? installation.extraSolutionDetails.length : 0,
+              driftedCount: Array.isArray(installation?.extraSolutionDetails)
+                ? installation.extraSolutionDetails.length
+                : 0,
+              driftedOntologies: Array.isArray(installation?.extraSolutions) ? [...installation.extraSolutions] : [],
+              error: message,
+            },
+          });
+        });
+      return res;
+    };
+    return next();
+  };
+}
+
 export async function loadInstallationWithExtras(manifestPath, loadInstallation, env = process.env) {
   const base = await loadInstallation(manifestPath);
   const rawExtras = env?.MDN_EXTRA_SOLUTION_IMPLEMENTATIONS?.trim();
@@ -2410,12 +2806,48 @@ export async function loadInstallationWithExtras(manifestPath, loadInstallation,
     if (extra.model?.document?.id !== spec.name) {
       throw new Error(`Extra solution manifest ontology '${extra.model?.document?.id}' does not match expected '${spec.name}'`);
     }
-    extras.push({ name: spec.name, extra });
+    extras.push({
+      name: spec.name,
+      org: normalizeExtraOrg(spec.organization ?? spec.org ?? null),
+      manifestPath: extraManifestPath,
+      implPath,
+      sha256: expectedSha,
+      extra,
+    });
   }
   if (extras.length === 0) return base;
+  const extraSolutionDetails = extras.map(item => ({
+    name: item.name,
+    ontology: item.extra.model.document.id,
+    version: item.extra.model.document.version,
+    definitionDigest: item.extra.model.digest,
+    org: item.org,
+    manifestPath: item.manifestPath,
+    implPath: item.implPath,
+    sha256: item.sha256,
+    installation: item.extra,
+  }));
   return {
     ...base,
     extraSolutions: extras.map(e => e.name),
+    extraSolutionDetails,
+    ontologyRuntimeIds(core) {
+      const baseId = base.model?.document?.id;
+      const baseRuntimeId = typeof base.runtimeId === 'function' ? base.runtimeId(core) : null;
+      const map = baseId ? { [baseId]: baseRuntimeId } : {};
+      for (const item of extras) {
+        map[item.name] =
+          typeof item.extra.runtimeId === 'function' ? item.extra.runtimeId(core) : baseRuntimeId;
+      }
+      return map;
+    },
+    runtimeIdFor(ontologyId, core) {
+      const matched = extras.find(item => item.name === ontologyId);
+      if (matched && typeof matched.extra.runtimeId === 'function') {
+        return matched.extra.runtimeId(core);
+      }
+      return typeof base.runtimeId === 'function' ? base.runtimeId(core) : null;
+    },
     assemble(db) {
       const caps = base.assemble(db);
       for (const { name, extra } of extras) {
@@ -2441,8 +2873,9 @@ export async function loadInstallationWithExtras(manifestPath, loadInstallation,
 async function main() {
   installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
-  if (!['gateway', 'worker', 'indexer'].includes(mode)) {
-    throw new Error('用法: node resident-host.mjs <gateway|worker|indexer>');
+  const strictFlag = process.argv.slice(3).includes('--strict-extra-parity');
+  if (!['gateway', 'worker', 'indexer', 'verify'].includes(mode)) {
+    throw new Error('用法: node resident-host.mjs <gateway|worker|indexer|verify> [--strict-extra-parity]');
   }
 
   const paths = loadEnvIntoProcess();
@@ -2450,37 +2883,124 @@ async function main() {
   const engineRequire = createRequire(resolve(paths.engineDir, 'apps/gateway/host.js'));
   const importEngineDep = async name => import(pathToFileURL(engineRequire.resolve(name)).href);
 
-  const [{ loadInstallation }] = await Promise.all([
+  const [
+    { loadInstallation },
+    { openInstallation, checkInstallation },
+    { Metadata },
+    implModule,
+    databaseModule,
+  ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
+    fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/metadata.js'),
+    fromEngine('packages/runtime/implementation.js').catch(() => ({})),
+    fromEngine('packages/runtime/database.js').catch(() => ({})),
   ]);
+  const coreDigest =
+    typeof implModule.implementationDigest === 'function' ? implModule.implementationDigest() : null;
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const resolveRuntimeIdFn =
+    typeof databaseModule.resolveRuntimeId === 'function' ? databaseModule.resolveRuntimeId : null;
   const installation = await loadInstallationWithExtras(paths.manifestPath, loadInstallation);
+  const openOpts = buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId);
+  const hostOntologyRuntimeIds = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
+  const matrix = existsSync(paths.policyFile) ? JSON.parse(await readFile(paths.policyFile, 'utf8')) : null;
+  const parityMode = resolveExtraParityMode(process.env, { cliMode: mode, strictFlag });
+  const createMetadata = (targetDb, ontId) => new Metadata(targetDb, ontId);
 
-  if (mode === 'worker') {
-    const { startWorker } = await fromEngine('apps/worker/start.js');
-    console.log(JSON.stringify({
-      event: 'resident_start',
-      role: 'worker',
-      ontology: installation.model.document.id,
-      version: installation.model.document.version,
-      extraSolutions: installation.extraSolutions ?? [],
-      definitionDigest: installation.model.digest,
-      startedAt: new Date().toISOString(),
-    }));
-    await startWorker(installation);
+  if (mode === 'verify') {
+    const { assertOwnerIsolation } = await fromEngine('packages/runtime/owner-isolation.js');
+    const { db, metadata } = openInstallation(installation, openOpts);
+    try {
+      applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
+      await assertOwnerIsolation(db);
+      const capabilities = installation.assemble(db);
+      const parity = await verifyInstallationWithExtras({
+        installation,
+        metadata,
+        capabilities,
+        db,
+        createMetadata,
+        checkInstallation,
+        matrix,
+        parityMode: 'strict',
+        role: 'verify',
+        resolveRuntimeId: resolveRuntimeIdFn,
+      });
+      const active = await metadata.active();
+      console.log(
+        JSON.stringify({
+          status: 'ok',
+          ontology: installation.model.document.id,
+          version: installation.model.document.version,
+          release: active.release,
+          runtimeId: resolveExpectedRuntimeId(db, installation.model.document.id, resolveRuntimeIdFn),
+          ...(hostOntologyRuntimeIds && typeof db.runtimeIdForOntology === 'function'
+            ? { ontologyRuntimeIds: db.ontologyRuntimeIds }
+            : {}),
+          extraSolutions: parity.entries,
+          extraSolutionsParity: {
+            ok: parity.ok,
+            count: parity.count,
+            driftedCount: parity.driftedCount,
+            driftedOntologies: parity.driftedOntologies,
+          },
+        }),
+      );
+    } finally {
+      await db.close();
+    }
     return;
   }
 
-  if (mode === 'indexer') {
-    const { startIndexer } = await fromEngine('apps/indexer/start.js');
-    console.log(JSON.stringify({
+  if (mode === 'worker' || mode === 'indexer') {
+    let extraParity = { ok: true, count: 0, driftedCount: 0, driftedOntologies: [], entries: [] };
+    if (Array.isArray(installation.extraSolutionDetails) && installation.extraSolutionDetails.length > 0) {
+      const { db, metadata } = openInstallation(installation, openOpts);
+      try {
+        applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
+        const capabilities = installation.assemble(db);
+        extraParity = await verifyInstallationWithExtras({
+          installation,
+          metadata,
+          capabilities,
+          db,
+          createMetadata,
+          checkInstallation,
+          matrix,
+          parityMode,
+          role: mode,
+          resolveRuntimeId: resolveRuntimeIdFn,
+        });
+      } finally {
+        await db.close();
+      }
+    }
+
+    const startPayload = {
       event: 'resident_start',
-      role: 'indexer',
+      role: mode,
       ontology: installation.model.document.id,
       version: installation.model.document.version,
       extraSolutions: installation.extraSolutions ?? [],
+      extraSolutionsParity: {
+        ok: extraParity.ok,
+        count: extraParity.count,
+        driftedCount: extraParity.driftedCount,
+        driftedOntologies: extraParity.driftedOntologies,
+      },
       definitionDigest: installation.model.digest,
       startedAt: new Date().toISOString(),
-    }));
+    };
+    console.log(JSON.stringify(startPayload));
+
+    if (mode === 'worker') {
+      const { startWorker } = await fromEngine('apps/worker/start.js');
+      await startWorker(installation);
+      return;
+    }
+    const { startIndexer } = await fromEngine('apps/indexer/start.js');
     await startIndexer(installation);
     return;
   }
@@ -2488,13 +3008,11 @@ async function main() {
   // Gateway mode with Fail-Closed Layer 3 Action + Row + Property Policy Gate
   const [
     { readConfig },
-    { openInstallation, checkInstallation },
     { assertOwnerIsolation },
     { createHostApp },
     expressModule,
   ] = await Promise.all([
     fromEngine('packages/core/config.js'),
-    fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/owner-isolation.js'),
     fromEngine('apps/gateway/host.js'),
     importEngineDep('express'),
@@ -2503,17 +3021,32 @@ async function main() {
   const express = expressModule.default;
   const config = readConfig();
   const tokensDoc = JSON.parse(await readFile(paths.tokensFile, 'utf8'));
-  const matrix = JSON.parse(await readFile(paths.policyFile, 'utf8'));
   const verifyToken = createTokenVerifier(tokensDoc);
 
-  const { db } = openInstallation(installation);
+  const { db } = openInstallation(installation, openOpts);
+  applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
   await assertOwnerIsolation(db);
 
   const capabilities = installation.assemble(db);
   const ontologyId = installation.model.document.id;
   const ontologyVersion = installation.model.document.version;
-  const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken);
-  await checkInstallation(installation, gateway.metadata, capabilities);
+  const hostAppOptions =
+    hostOntologyRuntimeIds && typeof db.runtimeIdForOntology === 'function'
+      ? { ontologyRuntimeIds: hostOntologyRuntimeIds }
+      : undefined;
+  const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken, undefined, hostAppOptions);
+  const startupExtraParity = await verifyInstallationWithExtras({
+    installation,
+    metadata: gateway.metadata,
+    capabilities,
+    db,
+    createMetadata,
+    checkInstallation,
+    matrix,
+    parityMode,
+    role: 'gateway',
+    resolveRuntimeId: resolveRuntimeIdFn,
+  });
 
   const dbReader = createDbPolicyReader(db, gateway.metadata, ontologyId);
 
@@ -2557,6 +3090,16 @@ async function main() {
       model: installation.model,
     }),
   );
+  outerApp.use(
+    createHealthParityMiddleware({
+      installation,
+      db,
+      createMetadata,
+      capabilities,
+      matrix,
+      resolveRuntimeId: resolveRuntimeIdFn,
+    }),
+  );
   outerApp.use(gateway.app);
 
   const server = outerApp.listen(config.PORT, config.HOST, () => {
@@ -2569,9 +3112,15 @@ async function main() {
       ontology: ontologyId,
       version: ontologyVersion,
       extraSolutions: installation.extraSolutions ?? [],
+      extraSolutionsParity: {
+        ok: startupExtraParity.ok,
+        count: startupExtraParity.count,
+        driftedCount: startupExtraParity.driftedCount,
+        driftedOntologies: startupExtraParity.driftedOntologies,
+      },
       definitionDigest: installation.model.digest,
       owner: tokensDoc.owner ?? process.env.MDN_COMPANY_OWNER ?? 'sonic',
-      profilesLoaded: Object.keys(matrix.profiles ?? {}),
+      profilesLoaded: Object.keys(matrix?.profiles ?? {}),
       identitiesLoaded: Object.keys(tokensDoc.tokens ?? {}),
       failClosed: true,
       startedAt: new Date().toISOString(),

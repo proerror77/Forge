@@ -88,8 +88,20 @@ read_operator_token() {
 
 check_health() {
   echo "=== Gateway /health ==="
-  curl -fsS --max-time 5 "$GATEWAY_URL/health"
-  echo ""
+  local health_json node_bin
+  health_json="$(curl -fsS --max-time 5 "$GATEWAY_URL/health")"
+  printf '%s\n' "$health_json"
+  node_bin="$(find_node)"
+  "$node_bin" -e '
+    const body = JSON.parse(process.argv[1]);
+    if (body.extraSolutionsParity && body.extraSolutionsParity.ok === false) {
+      const drifted = (body.extraSolutions || [])
+        .filter(e => !e.runtimeIdMatch || !e.actionReady)
+        .map(e => `${e.ontology}(active=${e.activeRuntimeId ?? "none"}, expected=${e.expectedRuntimeId ?? "none"})`);
+      console.error("错误: co-hosted extraSolutions runtimeId 漂移: " + drifted.join(", "));
+      process.exit(1);
+    }
+  ' "$health_json"
   local wb_status
   wb_status="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$GATEWAY_URL/workbench/")"
   echo "=== Workbench /workbench/ ==="

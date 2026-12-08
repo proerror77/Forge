@@ -10,11 +10,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ALL_SECURITY_GROUPS,
+  applyPerOntologyRuntimeIds,
+  buildOpenInstallationOptions,
   configureNativeFoundrySecurity,
   datasourceIngestGrants,
+  loadInstallationWithExtras,
   preserveMultiSolutionEnvLines,
   propertySecurityGrants,
 } from './resident-host.mjs';
+import { rebindExtraSolutions } from './engine-publish.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const mdnFoundryDir = resolve(scriptDir, '..');
@@ -585,7 +589,7 @@ function toDecisionId(rawId) {
   return `dec-${cleaned}`.slice(0, 80);
 }
 
-async function waitForGatewayHealth(publicUrl, expectedDigest) {
+export async function waitForGatewayHealth(publicUrl, expectedDigest) {
   const deadline = Date.now() + 90_000;
   let lastError = 'gateway not reachable';
   for (;;) {
@@ -593,10 +597,14 @@ async function waitForGatewayHealth(publicUrl, expectedDigest) {
       const res = await fetch(`${publicUrl}/health`, { signal: AbortSignal.timeout(3000) });
       if (res.status === 200) {
         const data = await res.json();
-        if (data.status === 'ok' && data.definitionDigest === expectedDigest) {
+        const extrasHealthy =
+          !data.extraSolutionsParity || data.extraSolutionsParity.ok === true;
+        if (data.status === 'ok' && data.definitionDigest === expectedDigest && extrasHealthy) {
           return data;
         }
-        lastError = `unexpected health payload: ${JSON.stringify(data)}`;
+        lastError = !extrasHealthy
+          ? `extraSolutions runtimeId parity drift: ${JSON.stringify(data.extraSolutionsParity)}`
+          : `unexpected health payload: ${JSON.stringify(data)}`;
       } else {
         lastError = `HTTP ${res.status}`;
       }
@@ -1385,6 +1393,8 @@ async function main() {
   await chmod(privateScheduleDir, 0o700);
 
   const runtimeHostDst = join(runtimeDir, 'resident-host.mjs');
+  const runtimeEnginePublishDst = join(runtimeDir, 'engine-publish.mjs');
+  const runtimeUpgradeEngineDst = join(runtimeDir, 'upgrade-engine.sh');
   const runtimeCtlDst = join(runtimeDir, 'mdn-company-ctl.sh');
   const runtimeOsdkDst = join(runtimeDir, 'scoped-osdk.mjs');
   const runtimeSyncDst = join(runtimeSyncDir, 'sync-crm-state.mjs');
@@ -1400,6 +1410,8 @@ async function main() {
   assertNoTempWorktreeRef('nodeBin', nodeBin);
 
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
+  await copyFile(join(scriptDir, 'engine-publish.mjs'), runtimeEnginePublishDst);
+  await copyFile(join(scriptDir, 'upgrade-engine.sh'), runtimeUpgradeEngineDst);
   await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyPath);
   await copyFile(join(mdnFoundryDir, 'pa', 'scoped-osdk.mjs'), runtimeOsdkDst);
   await copyFile(join(scriptDir, 'mdn-company-ctl.sh'), runtimeCtlDst);
@@ -1409,6 +1421,8 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
   await chmod(runtimeHostDst, 0o644);
+  await chmod(runtimeEnginePublishDst, 0o755);
+  await chmod(runtimeUpgradeEngineDst, 0o755);
   await chmod(runtimePolicyPath, 0o644);
   await chmod(runtimeOsdkDst, 0o644);
   await chmod(runtimeCtlDst, 0o755);
@@ -1444,6 +1458,8 @@ async function main() {
 
   assertNoTempWorktreeRef('installation.json', await readFile(manifestPath, 'utf8'));
   assertNoTempWorktreeRef('runtime/resident-host.mjs', await readFile(runtimeHostDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/engine-publish.mjs', await readFile(runtimeEnginePublishDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/upgrade-engine.sh', await readFile(runtimeUpgradeEngineDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/mcp-permissions-matrix.json', await readFile(runtimePolicyPath, 'utf8'));
   assertNoTempWorktreeRef('runtime/scoped-osdk.mjs', await readFile(runtimeOsdkDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/sync-crm-state.mjs', await readFile(runtimeSyncDst, 'utf8'));
@@ -1462,34 +1478,55 @@ async function main() {
     { openInstallation },
     { installOwnerIsolation },
     { Access, businessGrants, resource, setGrants },
+    { Metadata },
+    { CandidateBundles },
     { setConflictPolicy },
     { setModelClearance },
+    implModule,
+    databaseModule,
     pgModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
     fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/owner-isolation.js'),
     fromEngine('packages/runtime/access.js'),
+    fromEngine('packages/runtime/metadata.js'),
+    fromEngine('packages/runtime/candidate-bundles.js').catch(() => ({ CandidateBundles: null })),
     fromEngine('packages/runtime/edit-history.js'),
     fromEngine('packages/runtime/model-egress.js'),
+    fromEngine('packages/runtime/implementation.js').catch(() => ({})),
+    fromEngine('packages/runtime/database.js').catch(() => ({})),
     importEngineDep('pg'),
   ]);
   const pg = pgModule.default;
+  const coreDigest =
+    typeof implModule.implementationDigest === 'function' ? implModule.implementationDigest() : null;
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const resolveRuntimeIdFn =
+    typeof databaseModule.resolveRuntimeId === 'function' ? databaseModule.resolveRuntimeId : null;
 
   const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl, pgContainer, pgVolume);
 
   // 6. Initialize/upgrade DB schema (0.3.0/0.8.1 -> 0.10.0 idempotent), publish MDNCompany 0.3.0, configure grants + native security
   process.env.DATABASE_URL = databaseUrl;
   process.env.EIGOS_PG_SCHEMA = pgSchema;
-  const installation = await loadInstallation(manifestPath);
+  const effectiveEnv = { ...process.env, ...existingEnv };
+  const installation = await loadInstallationWithExtras(manifestPath, loadInstallation, effectiveEnv);
   const { model } = installation;
   const ontologyId = model.document.id;
   assert.equal(ontologyId, 'MDNCompany');
   assert.equal(model.document.version, '0.3.0');
 
-  const { db, metadata } = openInstallation(installation);
+  const openOpts = buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId);
+  const { db, metadata } = openInstallation(installation, openOpts);
+  applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
+  const runtimeMatrix = existsSync(runtimePolicyPath)
+    ? JSON.parse(await readFile(runtimePolicyPath, 'utf8'))
+    : null;
   let publishStatus = 'published_new';
   let activeRelease;
+  let extraSolutionsRebind = { ok: true, mode: 'rebind', count: 0, changedCount: 0, results: [] };
   try {
     await db.initialize();
     if (ownerIsolationEnabled) {
@@ -1524,6 +1561,29 @@ async function main() {
       if (existingActive) {
         publishStatus = 'upgraded_release';
       }
+    }
+
+    // Idempotently rebind any co-hosted MDN_EXTRA_SOLUTION_IMPLEMENTATIONS ontologies in-place (zero data loss)
+    if (effectiveEnv.MDN_EXTRA_SOLUTION_IMPLEMENTATIONS?.trim()) {
+      extraSolutionsRebind = await rebindExtraSolutions({
+        db,
+        env: effectiveEnv,
+        engineDir: opts.engineDir,
+        primaryOntologyId: ontologyId,
+        loadInstallation,
+        createMetadata: (targetDb, extraOntId) => new Metadata(targetDb, extraOntId),
+        Access,
+        CandidateBundles,
+        fallbackPublisher: publisher.owner,
+        matrix: runtimeMatrix,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
+      });
+      assert(
+        extraSolutionsRebind.ok,
+        `Co-hosted extraSolutions rebind failed: ${JSON.stringify(extraSolutionsRebind)}`,
+      );
     }
 
     // Grant full business + view_property + datasource ingest + definition permissions to companyOwner
@@ -1689,6 +1749,7 @@ async function main() {
       runtimeId: db.runtimeId,
       activeRelease,
       publishStatus,
+      extraSolutionsRebind,
     },
     security: {
       failClosedGatewayPolicy: true,
@@ -1726,6 +1787,8 @@ async function main() {
       tokensFile,
       manifestPath,
       runtimeDir,
+      runtimeEnginePublishPath: runtimeEnginePublishDst,
+      runtimeUpgradeEnginePath: runtimeUpgradeEngineDst,
       runtimeSyncPath: runtimeSyncDst,
       runtimeSubmitSalesSignalPath: runtimeSubmitSalesSignalDst,
       runtimeSalesLookupPath: runtimeSalesLookupDst,
@@ -1751,7 +1814,11 @@ async function main() {
   console.log(JSON.stringify(receipt, null, 2));
 }
 
-main().catch(error => {
-  console.error(error instanceof Error ? error.stack ?? error.message : String(error));
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.stack ?? error.message : String(error));
+    process.exit(1);
+  });
+}
