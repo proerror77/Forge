@@ -2,7 +2,7 @@
   "schemaVersion": "2.0.0",
   "ontology": {
     "id": "MDNCompany",
-    "version": "0.7.2",
+    "version": "0.8.0",
     "supportedVersions": [
       "0.1.0",
       "0.2.0",
@@ -11,12 +11,13 @@
       "0.5.0",
       "0.6.0",
       "0.7.0",
-      "0.7.2"
+      "0.7.2",
+      "0.8.0"
     ],
     "alignedOntologyCommit": "dcd0608a1400b4f6d7329964b8896ccf504b95d1",
-    "definitionDigest": "5cabd980dbb7d4565c2b049506ae5bd6dc0f35edf35c2a4028d501863b7af0e0",
-    "foundryEngineVersion": "0.17.0",
-    "foundrySourceCommit": "900346b"
+    "definitionDigest": "b630782e30e7ff60b4a11256c4a1e0bad14cac4d9321f6b5e263bcb90446470a",
+    "foundryEngineVersion": "0.18.0",
+    "foundrySourceCommit": "b9cb82f"
   },
   "enforcementModel": {
     "principle": "Fail-closed, default-deny server-side enforcement only. Unknown clientIds always receive 403 Forbidden. Any HTTP endpoint, engine service, MCP tool, function, or action not explicitly listed in a non-operator profile's allowlists is denied with 403. Client prompts and client-side OSDK subsets are advisory contracts and never security boundaries.",
@@ -111,6 +112,66 @@
             },
             "properties": {}
           }
+        },
+        {
+          "type": "WebPage",
+          "policy": {
+            "read": {
+              "all": [],
+              "any": [
+                {
+                  "op": "equals",
+                  "property": "dataScope",
+                  "value": "public_safe"
+                },
+                {
+                  "op": "member",
+                  "property": "dataScope"
+                }
+              ]
+            },
+            "properties": {}
+          }
+        },
+        {
+          "type": "DistributionAsset",
+          "policy": {
+            "read": {
+              "all": [],
+              "any": [
+                {
+                  "op": "equals",
+                  "property": "dataScope",
+                  "value": "public_safe"
+                },
+                {
+                  "op": "member",
+                  "property": "dataScope"
+                }
+              ]
+            },
+            "properties": {}
+          }
+        },
+        {
+          "type": "GrowthHypothesis",
+          "policy": {
+            "read": {
+              "all": [],
+              "any": [
+                {
+                  "op": "equals",
+                  "property": "dataScope",
+                  "value": "public_safe"
+                },
+                {
+                  "op": "member",
+                  "property": "dataScope"
+                }
+              ]
+            },
+            "properties": {}
+          }
         }
       ],
       "privilegedSecurityGroups": [
@@ -128,7 +189,8 @@
         "CommunicationIntake": "user_wins",
         "ScheduleEvent": "user_wins",
         "Evidence": "user_wins",
-        "Asset": "user_wins"
+        "Asset": "user_wins",
+        "WebPage": "latest_value"
       }
     }
   },
@@ -1306,7 +1368,8 @@
         "ApproveExternalDispatch",
         "RejectExternalDispatch",
         "ExecuteApprovedExternalDispatch",
-        "RecordExternalDispatchReceipt"
+        "RecordExternalDispatchReceipt",
+        "MergeExternalDistributionProposal"
       ],
       "actionPolicyMode": "default_deny_outside_allowlist",
       "rowPolicies": {
@@ -2009,7 +2072,8 @@
         "ApproveExternalDispatch",
         "RejectExternalDispatch",
         "ExecuteApprovedExternalDispatch",
-        "RecordExternalDispatchReceipt"
+        "RecordExternalDispatchReceipt",
+        "MergeExternalDistributionProposal"
       ],
       "auditReadbackEndpoints": [
         "POST /ontology/services/list_action_log",
@@ -2062,6 +2126,229 @@
           "owner": "monday-independent-evaluator"
         }
       ]
+    },
+    "pa_geo_agent": {
+      "displayName": "SEO / GEO 增长执行 Agent（动态安全隔离 Scope）",
+      "description": "GEO Bot 受控作业边界：严格过滤 dataScope IN (public_safe, company_internal)，物理排除 client_confidential / project_restricted / executive_only 对象；禁止直接批准/执行 ExternalDispatch、禁止自审自合 Scenario，且禁止写入 contentIdentity=approved_client_case。",
+      "clients": [
+        {
+          "clientId": "geo-bot",
+          "entrypoint": "GEO AIP Agent / OMCP",
+          "transport": "mcp+http+osdk",
+          "ownerMode": "shared"
+        }
+      ],
+      "oauthScopes": [
+        "ontology:read",
+        "ontology:write"
+      ],
+      "forbiddenScopes": [
+        "tasks:write"
+      ],
+      "allowedObjects": {
+        "v0_8_0": [
+          "WebPage",
+          "BuyerIntentCluster",
+          "GeoCitationRun",
+          "DistributionAsset",
+          "GrowthHypothesis",
+          "GrowthHypothesisStageLog",
+          "DistributionAssetStatusLog",
+          "Asset",
+          "Project",
+          "Opportunity",
+          "Dependency",
+          "Decision",
+          "Evidence",
+          "ExternalDispatch",
+          "Person",
+          "OntologyScenario"
+        ]
+      },
+      "allowedInterfaces": {
+        "v0_8_0": [
+          "ProvenanceTracked",
+          "Accountable",
+          "Blockable",
+          "Scenario"
+        ]
+      },
+      "allowedLinks": [
+        "*"
+      ],
+      "allowedFunctions": {
+        "v0_8_0": [
+          "GetSeoGeoOpsOverview",
+          "ListWebPages",
+          "ListBuyerIntentClusters",
+          "ListGeoCitationRuns",
+          "ListDistributionAssets",
+          "ListGrowthHypotheses",
+          "CheckGrowthMachineryCompliance",
+          "ValidateExternalDistributionProposal",
+          "CanRegisterWebPage",
+          "CanProposeGrowthHypothesis",
+          "CanAdvanceGrowthHypothesisStage",
+          "CanRecordGrowthPrMerged",
+          "CanConfirmWebPageDeployment",
+          "CanVerifySearchRecrawl",
+          "CanRecordGeoCitationRun",
+          "CanProposeExternalDistribution",
+          "CanVerifyExternalDistribution"
+        ]
+      },
+      "deniedFunctions": [
+        "GetExecutiveOverview",
+        "GetExecutiveOverviewIncludingRestricted"
+      ],
+      "allowedActions": [
+        "RegisterWebPage",
+        "RegisterBuyerIntentCluster",
+        "ProposeGrowthHypothesis",
+        "AdvanceGrowthHypothesisStage",
+        "RecordGrowthPrMerged",
+        "ConfirmWebPageDeployment",
+        "VerifySearchRecrawl",
+        "RecordGeoCitationRun",
+        "ProposeExternalDistribution",
+        "VerifyExternalDistribution",
+        "RecordDependency",
+        "ResolveDependency",
+        "SubmitScenarioReview",
+        "SubmitScenarioReviewForMerge"
+      ],
+      "deniedActions": [
+        "ApproveExternalDispatch",
+        "RejectExternalDispatch",
+        "ExecuteApprovedExternalDispatch",
+        "MergeScenarioProposal",
+        "MergeExternalDistributionProposal",
+        "ResolveDecision"
+      ],
+      "rowPolicies": {
+        "Project": {
+          "allowedDataScopes": [
+            "public_safe",
+            "company_internal"
+          ]
+        },
+        "ProjectSummary": {
+          "allowedDisclosureLevels": [
+            "public",
+            "partner_shareable",
+            "company_internal"
+          ]
+        },
+        "WebPage": {
+          "allowedDataScopes": [
+            "public_safe",
+            "company_internal"
+          ]
+        },
+        "DistributionAsset": {
+          "allowedDataScopes": [
+            "public_safe",
+            "company_internal"
+          ]
+        },
+        "GrowthHypothesis": {
+          "allowedDataScopes": [
+            "public_safe",
+            "company_internal"
+          ]
+        }
+      },
+      "propertyRedactions": {
+        "Person": [
+          "channelRef"
+        ],
+        "Opportunity": [
+          "amount"
+        ],
+        "CommercialMilestone": [
+          "amount",
+          "invoiceRef",
+          "paymentEvidenceRef"
+        ]
+      },
+      "allowedServices": [
+        "read_object",
+        "follow_links",
+        "evaluate_set",
+        "aggregate_set",
+        "read_time_series",
+        "semantic_search",
+        "semantic_status",
+        "installed_solution_views",
+        "workbench_access",
+        "explore_graph"
+      ],
+      "deniedServices": [
+        "machinery_analysis",
+        "save_machinery_cases",
+        "process_status",
+        "machinery_next_actions",
+        "merge_branch",
+        "approve_scenario_review"
+      ],
+      "allowedHttpEndpoints": [
+        "GET /health",
+        "GET /identity",
+        "GET /ontology",
+        "POST /ontology/query",
+        "POST /ontology/functions",
+        "POST /ontology/actions",
+        "POST /ontology/scenarios",
+        "GET /ontology/scenarios",
+        "GET /ontology/scenarios/:id",
+        "POST /ontology/services/read_object",
+        "POST /ontology/services/follow_links",
+        "POST /ontology/services/evaluate_set",
+        "POST /ontology/services/aggregate_set",
+        "POST /ontology/services/read_time_series",
+        "POST /ontology/services/semantic_search",
+        "POST /ontology/services/semantic_status",
+        "POST /ontology/services/installed_solution_views",
+        "POST /ontology/services/workbench_access",
+        "POST /ontology/services/explore_graph",
+        "POST /mcp"
+      ],
+      "deniedHttpEndpoints": [
+        "POST /ontology/services/merge_branch",
+        "POST /ontology/services/approve_scenario_review",
+        "POST /ontology/services/machinery_analysis",
+        "POST /ontology/services/save_machinery_cases",
+        "POST /ontology/services/process_status",
+        "POST /ontology/services/machinery_next_actions",
+        "POST /tasks",
+        "POST /a2a"
+      ],
+      "allowedMcpTools": [
+        "describe_ontology",
+        "query_ontology",
+        "evaluate_ontology",
+        "apply_ontology_action",
+        "create_scenario",
+        "list_scenarios",
+        "inspect_scenario",
+        "ontology_read_object",
+        "ontology_follow_links",
+        "ontology_evaluate_set",
+        "ontology_aggregate_set",
+        "ontology_read_time_series",
+        "ontology_semantic_search",
+        "ontology_semantic_status",
+        "ontology_installed_solution_views"
+      ],
+      "deniedMcpTools": [
+        "ontology_merge_branch",
+        "ontology_approve_scenario_review",
+        "ontology_machinery_analysis",
+        "ontology_save_machinery_cases",
+        "ontology_process_status",
+        "ontology_machinery_next_actions"
+      ],
+      "expectedDenyStatus": 403
     }
   }
 }

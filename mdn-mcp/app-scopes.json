@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "2.2.0",
+  "schemaVersion": "2.3.0",
   "architecture": "palantir-omcp",
-  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.7.0 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization. External dispatch approval/execution actions remain excluded so no remote agent can bypass human approval.",
+  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.8.0 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization. External dispatch approval/execution and Scenario merge actions remain excluded so no remote agent can bypass human approval.",
   "ontologies": {
     "company": {
       "id": "MDNCompany",
@@ -28,7 +28,12 @@
         "OutreachThread",
         "SalesCollateralRequest",
         "ExternalDispatch",
-        "OntologyScenario"
+        "OntologyScenario",
+        "WebPage",
+        "BuyerIntentCluster",
+        "GeoCitationRun",
+        "DistributionAsset",
+        "GrowthHypothesis"
       ],
       "exposedQueries": [
         "GetExecutiveOverview",
@@ -48,7 +53,14 @@
         "ListExternalDispatches",
         "AnalyzeCrmPipelineHygiene",
         "GeneratePreMeetingBrief",
-        "GetMeetingFollowThroughContext"
+        "GetMeetingFollowThroughContext",
+        "GetSeoGeoOpsOverview",
+        "ListWebPages",
+        "ListBuyerIntentClusters",
+        "ListGeoCitationRuns",
+        "ListDistributionAssets",
+        "ListGrowthHypotheses",
+        "CheckGrowthMachineryCompliance"
       ],
       "restrictedQueries": [
         "GetExecutiveOverviewIncludingRestricted"
@@ -84,7 +96,17 @@
         "UpdateExternalDispatchDraft",
         "MarkSalesCollateralDelivered",
         "SubmitScenarioReview",
-        "SubmitScenarioReviewForMerge"
+        "SubmitScenarioReviewForMerge",
+        "RegisterWebPage",
+        "RegisterBuyerIntentCluster",
+        "ProposeGrowthHypothesis",
+        "AdvanceGrowthHypothesisStage",
+        "RecordGrowthPrMerged",
+        "ConfirmWebPageDeployment",
+        "VerifySearchRecrawl",
+        "RecordGeoCitationRun",
+        "ProposeExternalDistribution",
+        "VerifyExternalDistribution"
       ],
       "semanticIndexes": [
         {
@@ -110,6 +132,18 @@
           "type": "OutreachThread",
           "property": "lastMessageSummary",
           "description": "外联最近消息摘要 / outreach last message summary"
+        },
+        {
+          "name": "BuyerIntentQuestionEmbedding",
+          "type": "BuyerIntentCluster",
+          "property": "buyerQuestion",
+          "description": "买家大问题与意图词簇 / buyer intent question"
+        },
+        {
+          "name": "GrowthHypothesisEmbedding",
+          "type": "GrowthHypothesis",
+          "property": "hypothesis",
+          "description": "SEO/GEO 增长假设 / growth hypothesis"
         }
       ]
     },

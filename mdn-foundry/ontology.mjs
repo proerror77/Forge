@@ -1,7 +1,7 @@
 // ===========================================================================
-// MDNCompany (v0.7.2) — Root Ontology Composition
-// Grounded in Palantir Official Modeling Principles & MDN Foundry 0.17.0:
-// - 4 Modular Domain Files under ./ontology/:
+// MDNCompany (v0.8.0) — Root Ontology Composition
+// Grounded in Palantir Official Modeling Principles & MDN Foundry 0.18.0:
+// - 5 Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, TypeGroups, Interfaces,
 //                                     Schema Classifications, Scenario Merge, Cross-Domain Fns
 //     * crm-and-outreach.mjs        — Organization, Person, Opportunity, Evidence,
@@ -11,8 +11,10 @@
 //     * execution-and-commercial.mjs — WorkItem, Dependency, Decision, ScheduleEvent,
 //                                     ExternalDispatch, CommercialMilestone, Asset,
 //                                     FeishuTaskCompletionSignal
-// - Compiled with 1 OntologyScenario + 9 Machinery ProcessLogs = 31 ObjectTypes,
-//   86 LinkTypes, 7 DataSources, 5 InterfaceTypes, 10 SharedProperties, 5 TypeGroups.
+//     * seo-geo-growth.mjs          — WebPage, BuyerIntentCluster, GeoCitationRun,
+//                                     DistributionAsset, GrowthHypothesis (v0.8.0 additive)
+// - Compiled with 1 OntologyScenario + 11 Machinery ProcessLogs = 38 ObjectTypes,
+//   114 LinkTypes, 10 DataSources, 5 InterfaceTypes, 10 SharedProperties, 6 TypeGroups.
 // ===========================================================================
 
 import { resolve } from 'node:path';
@@ -57,6 +59,15 @@ import {
   scheduleEventMachinery,
 } from './ontology/execution-and-commercial.mjs';
 import {
+  distributionAssetMachinery,
+  growthHypothesisMachinery,
+  seoGeoActionTypes,
+  seoGeoDataSources,
+  seoGeoFunctionTypes,
+  seoGeoLinkTypes,
+  seoGeoObjectTypes,
+} from './ontology/seo-geo-growth.mjs';
+import {
   MDN_CLASSIFICATIONS,
   MDN_COMPANY_ONTOLOGY_ID,
   MDN_COMPANY_ONTOLOGY_VERSION,
@@ -87,7 +98,9 @@ export {
   communicationIntakeMachinery,
   communicationIntakeMergeAction,
   decisionMachinery,
+  distributionAssetMachinery,
   externalDispatchMachinery,
+  growthHypothesisMachinery,
   interfaceTypes,
   opportunityMachinery,
   outreachThreadMachinery,
@@ -102,18 +115,21 @@ const objectTypes = [
   ...deliveryObjectTypes,
   ...crmObjectTypes,
   ...executionObjectTypes,
+  ...seoGeoObjectTypes,
 ];
 
 const linkTypes = [
   ...deliveryLinkTypes,
   ...crmLinkTypes,
   ...executionLinkTypes,
+  ...seoGeoLinkTypes,
 ];
 
 const actionTypes = [
   ...deliveryActionTypes,
   ...crmActionTypes,
   ...executionActionTypes,
+  ...seoGeoActionTypes,
 ];
 
 const functionTypes = [
@@ -121,11 +137,13 @@ const functionTypes = [
   ...deliveryFunctionTypes,
   ...crmFunctionTypes,
   ...executionFunctionTypes,
+  ...seoGeoFunctionTypes,
 ];
 
 export const dataSources = [
   ...crmDataSources,
   ...executionDataSources,
+  ...seoGeoDataSources,
 ];
 
 export const businessObjectTypeNames = objectTypes.map(item => item.apiName);
@@ -182,7 +200,7 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     }
   }
 
-  // Attach 8 standard Foundry Machinery ProcessLogs via addProcessLogs
+  // Attach 10 standard Foundry Machinery ProcessLogs via addProcessLogs
   addProcessLogs(definition, [
     { type: 'Commitment', property: 'state' },
     { type: 'Decision', property: 'status' },
@@ -192,6 +210,8 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     { type: 'ScheduleEvent', property: 'status' },
     { type: 'ExternalDispatch', property: 'status' },
     { type: 'SalesCollateralRequest', property: 'status' },
+    { type: 'GrowthHypothesis', property: 'stage' },
+    { type: 'DistributionAsset', property: 'status' },
   ]);
 
   // Attach OutreachThreadStateLog preserving canonical apiName used by live dwell rules
@@ -202,7 +222,7 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     definition.linkTypes.push(structuredClone(outreachThreadStateLogLinkType));
   }
 
-  // Attach all 9 Machinery process models
+  // Attach all 11 Machinery process models
   const machineryByLogName = {
     CommitmentStateLog: commitmentMachinery,
     DecisionStatusLog: decisionMachinery,
@@ -213,6 +233,8 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     ExternalDispatchStatusLog: externalDispatchMachinery,
     OutreachThreadStateLog: outreachThreadMachinery,
     SalesCollateralRequestStatusLog: salesCollateralMachinery,
+    GrowthHypothesisStageLog: growthHypothesisMachinery,
+    DistributionAssetStatusLog: distributionAssetMachinery,
   };
   for (const [logName, machinery] of Object.entries(machineryByLogName)) {
     const obj = definition.objectTypes.find(type => type.apiName === logName);
