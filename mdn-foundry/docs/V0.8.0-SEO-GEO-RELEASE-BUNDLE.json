@@ -1,0 +1,65 @@
+{
+  "format": "mdn-candidate-bundle-receipt-v1",
+  "ontology": "MDNCompany",
+  "targetVersion": "0.8.0",
+  "baselineVersion": "0.7.2",
+  "baselineLiveRelease": "f05b6679ee48cbbfa5041c452e5bee2e355c5bef61f8153772aa0203d3ca3700",
+  "baselineDefinitionDigest": "f26f3b27a8bbf5896bde3990ea3108722428310a7686305e7c9f978a3b29c885",
+  "candidateArtifacts": {
+    "definitionDigest": "b630782e30e7ff60b4a11256c4a1e0bad14cac4d9321f6b5e263bcb90446470a",
+    "implementationSha256": "4b393db2f08ef86a204ee1e9e58a04ebb47ad338304247f0dd0c32479553d1bf",
+    "workshopSolutionId": "mdn-company-workshop",
+    "workshopVersion": "0.8.0",
+    "workshopPackageDigest": "f9d7db2457ea1d1e5380390fe78059c42239c0b2c28a42668740c9667e388e66"
+  },
+  "liveFoundryIsolatedBranch": {
+    "gateway": "http://127.0.0.1:4780",
+    "branchId": "5a7a4f6a-0f52-49a9-91fb-978f32d875f6",
+    "branchName": "feat/seo-geo-ontology-v0.8.0",
+    "state": "draft",
+    "revision": 1,
+    "baseRelease": "f05b6679ee48cbbfa5041c452e5bee2e355c5bef61f8153772aa0203d3ca3700",
+    "merged": false,
+    "prepareNote": "prepare_branch on live :4780 requires v0.8.0 implementation.mjs bindings (which are intentionally not loaded on live :4780 before Sonic cutover sign-off); full prepare_branch + create_candidate_bundle + evaluate_bundle_gate verified in isolated PostgreSQL 17 sandbox."
+  },
+  "sandboxCandidateBundle": {
+    "branchId": "c121565d-fe01-4b84-acb1-9a3eae5dc32c",
+    "preparedState": "submitted",
+    "preparedRelease": "3e9157eb863a191adc628e97c459bf34d15a2953d40f7f6de2306203e9f64933",
+    "bundleDigest": "dc190f022060ef4d48c4f603e1089093b9366e6592691ae3318cbfc9af501914",
+    "bundleState": "evaluated",
+    "gatePassed": true
+  },
+  "changeImpactAnalysis": {
+    "breakingChanges": 0,
+    "impactDigest": "6da93f9289a7dd8aef1ed5ba835c3d0c8daa690e3340f938a1b92bebb3ac2e8d",
+    "canonicalDiff": {
+      "objectTypes": { "before": 31, "after": 38, "added": 7, "removed": 0, "modified": 0 },
+      "linkTypes": { "before": 86, "after": 114, "added": 28, "removed": 0, "modified": 0 },
+      "actionTypes": { "before": 66, "after": 80, "added": 14, "removed": 0, "modified": 0 },
+      "functionTypes": { "before": 113, "after": 146, "added": 33, "removed": 0, "modified": 0 },
+      "dataSources": { "before": 7, "after": 10, "added": 3, "removed": 0, "modified": 0 },
+      "interfaceTypes": { "before": 5, "after": 5, "added": 0, "removed": 0, "modified": 0 },
+      "sharedProperties": { "before": 10, "after": 10, "added": 0, "removed": 0, "modified": 0 },
+      "typeGroups": { "before": 5, "after": 6, "added": 1, "removed": 0, "modified": 0 }
+    }
+  },
+  "tspPropertyNameMapping": {
+    "note": "Foundry 0.18.0 ontologySchema enforces /^[A-Za-z][A-Za-z0-9]*$/ on property apiNames; WebPage TSP properties use camelCase apiNames while seriesId, typeClasses, and upstream pipeline source columns preserve exact RFC snake_case identifiers.",
+    "mapping": {
+      "gscImpressions7d": "gsc_impressions_7d",
+      "gscClicks7d": "gsc_clicks_7d",
+      "gscAvgPosition7d": "gsc_avg_position_7d",
+      "gscImpressions28d": "gsc_impressions_28d",
+      "httpLatencyMs": "http_latency_ms"
+    }
+  },
+  "postApprovalCutoverChecklist": [
+    "1. Sonic reviews & merges GitHub PR on proerror77/Forge (feat/seo-geo-ontology-v0.8.0 -> main).",
+    "2. Package v0.8.0 installation (`node mdn-foundry/package-installation.mjs <engineDir> ~/.mdn-company/installation`) and reload resident host on :4780 with v0.8.0 implementation.mjs bindings.",
+    "3. Run `prepare_branch` + `review_branch` (independent reviewer) + `merge_branch` on Foundry branch `5a7a4f6a-0f52-49a9-91fb-978f32d875f6` (`feat/seo-geo-ontology-v0.8.0`), then run `node mdn-foundry/deploy/attest-release-bundle.mjs` to attest the live v0.8.0 Candidate Bundle.",
+    "4. Run `node mdn-foundry/deploy/activate-v080-seo-geo.mjs` and `node mdn-foundry/deploy/activate-semantic-indexes.mjs` to register the 3 D1 Pipelines, 5 Automate rules, 3 Workflows, 2 Machinery reviews, 2 Semantic Indexes (`BuyerIntentQuestionEmbedding`, `GrowthHypothesisEmbedding`), `WebPage` `latest_value` conflict policy, and `MDN Search & GEO Ops` Workshop view.",
+    "5. Reload `mdn-mcp` gateway on :4782 so `app-scopes.json` v2.3.0 exposes the new `company_*` SEO/GEO tools and `pa_geo_agent` (`geo-bot`) dynamic security policy.",
+    "6. Seed the 36 baseline `WebPage` entries, 84 `BuyerIntentCluster` records, 2026-12-08 GSC baseline TSPs, PR #36 receipt, and `dep-gsc-oauth` `Dependency`; then switch Orca GEO scheduled runs to invoke `MDNCompany v0.8.0` Actions and read `MDN Search & GEO Ops`."
+  ]
+}

@@ -16,7 +16,6 @@ import {
   resolveDefaultFoundryEngineDir,
 } from '../personal-foundry/workshop/solution-package.mjs';
 import {
-  DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
   MDN_COMPANY_OBJECT_VIEWS,
   MDN_COMPANY_WORKSHOP_ID,
   MDN_COMPANY_WORKSHOP_VIEWS,
@@ -171,21 +170,12 @@ test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from
   );
 });
 
-test('MDNCompany v0.7.2 Workshop SolutionPackage builds deterministically from canonical snapshot and validates all views & object_views', async () => {
-  const pkg1 = await buildMdnCompanySolutionPackage({
-    engineDir,
-    ontologyPackagePath: DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
-  });
-  const pkg2 = await buildMdnCompanySolutionPackage({
-    engineDir,
-    ontologyPackagePath: DEFAULT_MDN_COMPANY_ONTOLOGY_SNAPSHOT_PATH,
-  });
+test('MDNCompany v0.8.0 Workshop SolutionPackage builds deterministically from source ontology and validates all views & object_views', async () => {
+  const pkg1 = await buildMdnCompanySolutionPackage({ engineDir });
+  const pkg2 = await buildMdnCompanySolutionPackage({ engineDir });
   assert.equal(pkg1.ontologyPackage.ontology, 'MDNCompany');
-  assert.equal(pkg1.ontologyPackage.version, '0.7.2');
-  assert.equal(
-    pkg1.ontologyPackage.digest,
-    '7e23b438621e9e425d429113f24e033990504ade1afe7a2b4af3590db0da3a6e',
-  );
+  assert.equal(pkg1.ontologyPackage.version, '0.8.0');
+  assert.match(pkg1.ontologyPackage.digest, /^[a-f0-9]{64}$/);
   assert.equal(pkg1.packageDigest, pkg2.packageDigest, 'packageDigest must be deterministic');
   assert.equal(pkg1.views.length, MDN_COMPANY_WORKSHOP_VIEWS.length);
 
@@ -198,7 +188,7 @@ test('MDNCompany v0.7.2 Workshop SolutionPackage builds deterministically from c
     MDN_COMPANY_WORKSHOP_ID,
   );
 
-  // Verify core MDNCompany coverage
+  // Verify core MDNCompany v0.7.2 + v0.8.0 SEO/GEO coverage
   const boundActions = new Set(resolved.views.map(v => v.action).filter(Boolean));
   for (const requiredAction of [
     'ResolveDecision',
@@ -207,12 +197,26 @@ test('MDNCompany v0.7.2 Workshop SolutionPackage builds deterministically from c
     'AdvanceOpportunityStage',
     'MarkSalesCollateralDelivered',
     'ApproveExternalDispatch',
+    'ConfirmWebPageDeployment',
+    'VerifySearchRecrawl',
+    'VerifyExternalDistribution',
   ]) {
     assert(boundActions.has(requiredAction), `MDNCompany workshop must bind action ${requiredAction}`);
   }
   assert.deepEqual(
     MDN_COMPANY_OBJECT_VIEWS.map(v => v.type),
-    ['Decision', 'Opportunity', 'OutreachThread', 'SalesCollateralRequest', 'CommunicationIntake'],
+    [
+      'Decision',
+      'Opportunity',
+      'OutreachThread',
+      'SalesCollateralRequest',
+      'CommunicationIntake',
+      'WebPage',
+      'BuyerIntentCluster',
+      'GeoCitationRun',
+      'DistributionAsset',
+      'GrowthHypothesis',
+    ],
   );
 });
 

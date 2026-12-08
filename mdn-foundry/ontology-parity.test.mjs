@@ -53,6 +53,16 @@ const EXPECTED_V072_OBJECT_TYPES = [
   'FeishuTaskCompletionSignal',
 ];
 
+const EXPECTED_V080_NEW_OBJECT_TYPES = [
+  'WebPage',
+  'BuyerIntentCluster',
+  'GeoCitationRun',
+  'DistributionAsset',
+  'GrowthHypothesis',
+  'GrowthHypothesisStageLog',
+  'DistributionAssetStatusLog',
+];
+
 const EXPECTED_V072_DATASOURCES = [
   'CrmOrganizationSource',
   'CrmPersonSource',
@@ -61,6 +71,12 @@ const EXPECTED_V072_DATASOURCES = [
   'MeetingMinutesSource',
   'SalesAssetSource',
   'FeishuTaskCompletionSource',
+];
+
+const EXPECTED_V080_NEW_DATASOURCES = [
+  'WebPageSiteCrawlSource',
+  'WebPageGscSyncSource',
+  'GrowthFunnelAttributionSource',
 ];
 
 const EXPECTED_CLASSIFIED_TARGETS = [
@@ -76,29 +92,29 @@ const EXPECTED_CLASSIFIED_TARGETS = [
   ['Opportunity', 'amount'],
 ];
 
-test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 structural parity and classifications', async () => {
+test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.0 SEO/GEO extension and classifications', async () => {
   const engineDir = resolveDefaultFoundryEngineDir();
   const { model, bundle } = await compileMdnCompanyOntology(engineDir);
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.7.2');
-  assert.equal(doc.objectTypes.length, 31, 'Expected 31 compiled ObjectTypes');
-  assert.equal(doc.linkTypes.length, 86, 'Expected 86 compiled LinkTypes');
-  assert.equal(doc.actionTypes.length, 66, 'Expected 64 v0.7.2 + 2 dynamic triage Actions = 66');
-  assert.equal(doc.functionTypes.length, 113, 'Expected 111 v0.7.2 + 2 dynamic triage Functions = 113');
-  assert.equal(doc.dataSources.length, 7, 'Expected 7 DataSources');
+  assert.equal(doc.version, '0.8.0');
+  assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
+  assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
+  assert.equal(doc.actionTypes.length, 80, 'Expected 66 v0.7.2 + 14 SEO/GEO Actions = 80');
+  assert.equal(doc.functionTypes.length, 146, 'Expected 113 v0.7.2 + 33 SEO/GEO Functions = 146');
+  assert.equal(doc.dataSources.length, 10, 'Expected 7 v0.7.2 + 3 SEO/GEO DataSources = 10');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
-  assert.equal(doc.typeGroups.length, 5, 'Expected 5 TypeGroups');
+  assert.equal(doc.typeGroups.length, 6, 'Expected 5 v0.7.2 + 1 SeoGeoGrowth = 6 TypeGroups');
 
   const objNames = new Set(doc.objectTypes.map(o => o.apiName));
-  for (const name of EXPECTED_V072_OBJECT_TYPES) {
+  for (const name of [...EXPECTED_V072_OBJECT_TYPES, ...EXPECTED_V080_NEW_OBJECT_TYPES]) {
     assert.ok(objNames.has(name), `Missing ObjectType: ${name}`);
   }
 
   const dsNames = new Set(doc.dataSources.map(d => d.apiName));
-  for (const name of EXPECTED_V072_DATASOURCES) {
+  for (const name of [...EXPECTED_V072_DATASOURCES, ...EXPECTED_V080_NEW_DATASOURCES]) {
     assert.ok(dsNames.has(name), `Missing DataSource: ${name}`);
   }
 
@@ -123,14 +139,14 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 structu
   const unbound = doc.functionTypes.map(f => f.apiName).filter(name => !boundFunctions.has(name));
   assert.deepEqual(unbound, [], 'Every compiled FunctionType must have a bound handler in implementation.mjs');
 
-  // Verify evaluateMdnCompanyRelease passes all 10 checks
+  // Verify evaluateMdnCompanyRelease passes all 12 checks (10 v0.7.2 + 2 v0.8.0 SEO/GEO)
   const evalReport = impl.evaluateMdnCompanyRelease(model, {
     describe: () => ({
       functions: Object.fromEntries([...boundFunctions].map(n => [n, 'bound'])),
       sources: Object.fromEntries(doc.dataSources.map(s => [s.apiName, 'bound'])),
     }),
   });
-  assert.equal(evalReport.checks.length, 10);
+  assert.equal(evalReport.checks.length, 12);
   for (const check of evalReport.checks) {
     assert.equal(check.passed, true, `Release gate check failed: ${check.name} (${check.detail})`);
   }
@@ -274,9 +290,9 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.7.2');
-  assert.equal(ontology.objectTypes.length, 21);
-  assert.equal(ontology.dataSources.length, 7);
+  assert.equal(ontology.version, '0.8.0');
+  assert.equal(ontology.objectTypes.length, 26);
+  assert.equal(ontology.dataSources.length, 10);
 });
 
 test('DecisionStatusLog Machinery permits DismissCommunicationIntake on pending and already-decided Decisions', async () => {

@@ -810,7 +810,12 @@ test('Test 5: caller readback (whoami & overview), /health redaction, reviewer s
 
   // 5c. Legacy operator backward compatibility + exact caller readback in mdn_whoami & mdn_ontology_overview
   const opTools = await h.rpc(LEGACY_OPERATOR_TOKEN, 'tools/list', {});
-  assert.equal(opTools.tools.length, 122);
+  assert.equal(opTools.tools.length, 139);
+  const opToolNames = new Set(opTools.tools.map(t => t.name));
+  assert.equal(opToolNames.has('company_RegisterWebPage'), true);
+  assert.equal(opToolNames.has('company_ProposeExternalDistribution'), true);
+  assert.equal(opToolNames.has('company_GetSeoGeoOpsOverview'), true);
+  assert.equal(opToolNames.has('company_MergeExternalDistributionProposal'), false);
 
   const whoamiOp = await h.rpc(LEGACY_OPERATOR_TOKEN, 'tools/call', { name: 'mdn_whoami', arguments: {} });
   assert.deepEqual(whoamiOp.structuredContent.caller, {

@@ -1,11 +1,11 @@
 // ===========================================================================
-// MDNCompany v0.7.2 — Foundation Module
+// MDNCompany v0.8.0 — Foundation Module
 // Shared properties, type groups, core interfaces, schema-level data
 // classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.7.2";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.0";
 
 /**
  * Schema-level Foundry data protection classifications applied to sensitive
@@ -326,6 +326,18 @@ export const typeGroups = [
     "description": "EIGOS / TOC / 客户独立项目本体获准发布的经营摘要",
     "objectTypes": [
       "ProjectSummary"
+    ]
+  },
+  {
+    "apiName": "SeoGeoGrowth",
+    "displayName": "SEO / GEO 增长与站外实体闭环",
+    "description": "官网规范页面数字孪生、买家意图 Query Fan-Out 词簇、多平台 GEO 观测、站外实体资产与决策驱动增长假设闭环",
+    "objectTypes": [
+      "WebPage",
+      "BuyerIntentCluster",
+      "GeoCitationRun",
+      "DistributionAsset",
+      "GrowthHypothesis"
     ]
   }
 ];

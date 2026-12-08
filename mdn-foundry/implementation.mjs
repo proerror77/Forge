@@ -1338,6 +1338,9 @@ const BLOCKABLE_LINK_BY_TYPE = {
   WorkItem: 'DependencyBlockedWorkItem',
   Project: 'DependencyBlockedProject',
   CommercialMilestone: 'DependencyBlockedMilestone',
+  WebPage: 'DependencyBlockedWebPage',
+  DistributionAsset: 'DependencyBlockedDistributionAsset',
+  GrowthHypothesis: 'DependencyBlockedGrowthHypothesis',
 };
 
 async function canRecordDependency({
@@ -5809,6 +5812,1148 @@ function createDeepSeekAgentDriver() {
 }
 
 // ---------------------------------------------------------------------------
+// v0.8.0: SEO / GEO Growth Ontology Extension (Actions, Guards, Queries, Compliance)
+// ---------------------------------------------------------------------------
+
+export const GROWTH_HYPOTHESIS_ADVANCE_TRANSITIONS = new Map([
+  ['identified', new Set(['evidence_ready', 'cancelled'])],
+  ['evidence_ready', new Set(['pr_opened', 'cancelled'])],
+  ['pr_opened', new Set(['cancelled'])],
+  ['recrawled', new Set(['observing'])],
+  ['observing', new Set(['closed_won', 'closed_inconclusive', 'cancelled'])],
+]);
+
+const FORBIDDEN_PUBLIC_SCOPES = new Set(['client_confidential', 'executive_only']);
+const CORE_SEO_PAGE_ROLES = new Set(['homepage', 'p1_commercial', 'decision_guide']);
+
+function isOperatorPrincipal(principal) {
+  if (!principal || typeof principal !== 'object') return false;
+  const cid = String(principal.clientId ?? '').toLowerCase();
+  const owner = String(principal.owner ?? '').toLowerCase();
+  if (!cid) {
+    return Boolean(owner) && !owner.startsWith('geo') && !owner.startsWith('pa-') && !owner.includes('reviewer');
+  }
+  if (['sonic-operator', 'operator-workbench', 'fixture-console', 'mdn-operator'].includes(cid)) {
+    return true;
+  }
+  if (cid.includes('operator') && !cid.includes('reviewer') && !cid.startsWith('monday-')) {
+    return true;
+  }
+  return false;
+}
+
+function isCanonicalHttpsUrl(rawUrl, expectedPath) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('https://')) return false;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.search !== '' || parsed.hash !== '' || !parsed.hostname) {
+    return false;
+  }
+  if (expectedPath !== undefined && expectedPath !== null) {
+    const normUrlPath = parsed.pathname.replace(/\/+$/, '') || '/';
+    const normExpected = String(expectedPath).replace(/\/+$/, '') || '/';
+    if (normUrlPath !== normExpected) return false;
+  }
+  return true;
+}
+
+function buildDefaultWebPageTspRefs(pageId) {
+  return {
+    gscImpressions7d: { sync: 'mdn-gsc-sync', seriesId: `${pageId}:gsc_impressions_7d`, valueKind: 'numeric', unit: 'impressions' },
+    gscClicks7d: { sync: 'mdn-gsc-sync', seriesId: `${pageId}:gsc_clicks_7d`, valueKind: 'numeric', unit: 'clicks' },
+    gscAvgPosition7d: { sync: 'mdn-gsc-sync', seriesId: `${pageId}:gsc_avg_position_7d`, valueKind: 'numeric', unit: 'position' },
+    gscImpressions28d: { sync: 'mdn-gsc-sync', seriesId: `${pageId}:gsc_impressions_28d`, valueKind: 'numeric', unit: 'impressions' },
+    httpLatencyMs: { sync: 'mdn-site-crawl', seriesId: `${pageId}:http_latency_ms`, valueKind: 'numeric', unit: 'ms' },
+  };
+}
+
+function hasForbiddenDisclosure(row) {
+  const p = row?.properties;
+  if (!p) return false;
+  if (FORBIDDEN_PUBLIC_SCOPES.has(p.dataScope)) return true;
+  if (p.disclosureLevel === 'executive_only') return true;
+  return false;
+}
+
+async function hasConfirmedEvidence(objects, evidenceRefs = []) {
+  if (!Array.isArray(evidenceRefs) || evidenceRefs.length === 0) return false;
+  for (const evRef of evidenceRefs) {
+    if (!evRef || evRef.type !== 'Evidence') continue;
+    const row = await readIfExists(objects, evRef);
+    if (row && row.properties?.confirmationState === 'confirmed') return true;
+  }
+  return false;
+}
+
+async function canRegisterWebPage({ url, path, contentIdentity, evidences, dataScope }, { objects, principal }) {
+  if (!isCanonicalHttpsUrl(url, path)) return false;
+  if (!contentIdentity) return false;
+  if (dataScope && FORBIDDEN_PUBLIC_SCOPES.has(dataScope)) return false;
+  if (contentIdentity === 'approved_client_case') {
+    if (!isOperatorPrincipal(principal)) return false;
+    if (!(await hasConfirmedEvidence(objects, evidences))) return false;
+  }
+  return true;
+}
+
+function registerWebPage({
+  asset,
+  ownerPerson,
+  alternateLocales,
+  evidences,
+  ...fields
+}, context) {
+  if (!isCanonicalHttpsUrl(fields.url, fields.path)) {
+    throw new Error('WebPage url 必须为不含查询参数与锚点的规范 HTTPS URL，且与 path 一致');
+  }
+  const effectiveScope = fields.dataScope ?? 'public_safe';
+  if (FORBIDDEN_PUBLIC_SCOPES.has(effectiveScope)) {
+    throw new Error(`WebPage 禁止使用受限 dataScope=${effectiveScope}`);
+  }
+  if (fields.contentIdentity === 'approved_client_case' && !isOperatorPrincipal(context.principal)) {
+    throw new Error('WebPage.contentIdentity=approved_client_case 仅限 operator 权限写入');
+  }
+  const page = ref('WebPage', fields.id);
+  const tspRefs = buildDefaultWebPageTspRefs(fields.id);
+  const properties = withCreateTimestamps({
+    indexStatus: 'unknown',
+    dataScope: effectiveScope,
+    ...tspRefs,
+    ...fields,
+  });
+  return context.edit(page, async graph => {
+    await graph.read(ownerPerson);
+    if (fields.contentIdentity === 'approved_client_case') {
+      const confirmed = await hasConfirmedEvidence(graph, evidences);
+      if (!confirmed) {
+        throw new Error('approved_client_case 页面必须关联至少一条 confirmationState=confirmed 的 Evidence');
+      }
+    }
+    let effectiveAsset = asset ?? null;
+    if (effectiveAsset) {
+      await graph.read(effectiveAsset);
+    } else {
+      const defaultAsset = await readIfExists(graph, ref('Asset', 'asset-mdn-website'));
+      if (defaultAsset) effectiveAsset = defaultAsset.ref;
+    }
+    await graph.create(page, properties);
+    await linkBatch(graph, [
+      { type: 'WebPageOwnerPerson', from: page, to: ownerPerson },
+      effectiveAsset && { type: 'WebPageAsset', from: page, to: effectiveAsset },
+    ]);
+    if (alternateLocales?.length) {
+      await ensureManyLinks(graph, 'WebPageAlternateLocale', 'alternateLocales', page, alternateLocales);
+    }
+    if (evidences?.length) {
+      await ensureManyLinks(graph, 'WebPageEvidence', 'evidences', page, evidences);
+    }
+  });
+}
+
+function registerBuyerIntentCluster({
+  primaryPage,
+  supportingPages,
+  originOpportunities,
+  ownerPerson,
+  ...fields
+}, context) {
+  const cluster = ref('BuyerIntentCluster', fields.id);
+  const properties = withCreateTimestamps({
+    searchVolumeStatus: 'unmeasured',
+    dataScope: 'company_internal',
+    ...fields,
+  });
+  return context.edit(cluster, async graph => {
+    await graph.read(primaryPage);
+    await graph.read(ownerPerson);
+    await graph.create(cluster, properties);
+    await linkBatch(graph, [
+      { type: 'BuyerIntentClusterPrimaryPage', from: cluster, to: primaryPage },
+      { type: 'BuyerIntentClusterOwnerPerson', from: cluster, to: ownerPerson },
+    ]);
+    if (supportingPages?.length) {
+      await ensureManyLinks(graph, 'BuyerIntentClusterSupportingPages', 'supportingPages', cluster, supportingPages);
+    }
+    if (originOpportunities?.length) {
+      await ensureManyLinks(graph, 'BuyerIntentClusterOriginOpportunity', 'originOpportunities', cluster, originOpportunities);
+    }
+  });
+}
+
+async function canProposeGrowthHypothesis({
+  targetPage,
+  cluster,
+  overrideReason,
+  overrideDecision,
+}, context) {
+  const { objects } = context;
+  if (!cluster || !targetPage) return false;
+  const clusterRow = await readIfExists(objects, cluster);
+  const pageRow = await readIfExists(objects, targetPage);
+  if (!clusterRow || !pageRow) return false;
+  const obsEnd = pageRow.properties?.observationWindowEnd;
+  if (obsEnd) {
+    const endMs = Date.parse(obsEnd);
+    const nowMs = Date.parse(nowIso(context));
+    if (Number.isFinite(endMs) && Number.isFinite(nowMs) && nowMs < endMs) {
+      if (typeof overrideReason !== 'string' || !overrideReason.trim()) {
+        return false;
+      }
+      if (overrideDecision && !(await readIfExists(objects, overrideDecision))) {
+        return false;
+      }
+    }
+  } else if (overrideDecision) {
+    if (!(await readIfExists(objects, overrideDecision))) return false;
+  }
+  return true;
+}
+
+function proposeGrowthHypothesis({
+  project,
+  targetPage,
+  cluster,
+  ownerPerson,
+  evidences,
+  overrideReason,
+  overrideDecision,
+  ...fields
+}, context) {
+  const hyp = ref('GrowthHypothesis', fields.id);
+  return context.edit(hyp, async graph => {
+    await graph.read(project);
+    const pageRow = await graph.read(targetPage);
+    await graph.read(cluster);
+    await graph.read(ownerPerson);
+
+    const obsEnd = pageRow.properties?.observationWindowEnd;
+    let effectiveDecision = overrideDecision ?? null;
+    if (obsEnd) {
+      const endMs = Date.parse(obsEnd);
+      const nowMs = Date.parse(nowIso(context));
+      if (Number.isFinite(endMs) && Number.isFinite(nowMs) && nowMs < endMs) {
+        if (typeof overrideReason !== 'string' || !overrideReason.trim()) {
+          throw new Error(`目标页面 ${targetPage.id} 处于 28 天观察期（至 ${obsEnd}），禁止在无 overrideReason 与升级 Decision 时发起改页假设`);
+        }
+        if (effectiveDecision) {
+          await graph.read(effectiveDecision);
+        } else {
+          const decId = `dec-override-${fields.id}`.slice(0, 80);
+          effectiveDecision = ref('Decision', decId);
+          const existingDec = await readIfExists(graph, effectiveDecision);
+          if (!existingDec) {
+            await graph.create(effectiveDecision, withCreateTimestamps({
+              id: decId,
+              name: `[观察期覆盖升级] ${fields.name}`.slice(0, 500),
+              question: `是否批准在观察期（截止 ${obsEnd}）内提前修改页面 ${targetPage.id}？理由：${overrideReason.trim()}`.slice(0, 2000),
+              status: 'pending',
+              affectedScope: `WebPage:${targetPage.id} / GrowthHypothesis:${fields.id}`,
+              optionsSummary: '批准覆盖并继续实验 | 拒绝覆盖并等待观察期结束',
+              sourceSystem: 'mdn_seo_geo_guard',
+              sourceId: fields.id,
+              occurredAt: nowIso(context),
+              confirmationState: 'provisional',
+            }));
+            await linkBatch(graph, [
+              { type: 'DecisionProject', from: effectiveDecision, to: project },
+              { type: 'DecisionDeciderPerson', from: effectiveDecision, to: ownerPerson },
+            ]);
+          }
+        }
+      }
+    } else if (effectiveDecision) {
+      await graph.read(effectiveDecision);
+    }
+
+    await graph.create(hyp, withCreateTimestamps({
+      stage: 'identified',
+      dataScope: 'company_internal',
+      ...fields,
+      ...(overrideReason ? { overrideReason: overrideReason.trim() } : {}),
+    }));
+    await linkBatch(graph, [
+      { type: 'GrowthHypothesisProject', from: hyp, to: project },
+      { type: 'GrowthHypothesisTargetPage', from: hyp, to: targetPage },
+      { type: 'GrowthHypothesisCluster', from: hyp, to: cluster },
+      { type: 'GrowthHypothesisOwnerPerson', from: hyp, to: ownerPerson },
+      effectiveDecision && { type: 'GrowthHypothesisOverrideDecision', from: hyp, to: effectiveDecision },
+    ]);
+    if (evidences?.length) {
+      await ensureManyLinks(graph, 'GrowthHypothesisEvidence', 'evidences', hyp, evidences);
+    }
+  });
+}
+
+async function canAdvanceGrowthHypothesisStage({ hypothesis, stage }, { objects }) {
+  const row = await readIfExists(objects, hypothesis);
+  if (!row) return false;
+  const allowed = GROWTH_HYPOTHESIS_ADVANCE_TRANSITIONS.get(row.properties?.stage);
+  return Boolean(allowed && allowed.has(stage));
+}
+
+function advanceGrowthHypothesisStage({ hypothesis, expectedRevision, stage, outcomeSummary, prUrl }, context) {
+  return context.edit(hypothesis, async graph => {
+    const row = await graph.read(hypothesis);
+    const allowed = GROWTH_HYPOTHESIS_ADVANCE_TRANSITIONS.get(row.properties?.stage);
+    if (!allowed || !allowed.has(stage)) {
+      throw new Error(`不允许的增长假设阶段转换: ${row.properties?.stage} -> ${stage}`);
+    }
+    await graph.edit(hypothesis, expectedRevision, withUpdatedAt(compact({
+      stage,
+      outcomeSummary,
+      prUrl,
+    })));
+  });
+}
+
+async function canRecordGrowthPrMerged({ hypothesis, prUrl, mergeSha }, { objects }) {
+  const row = await readIfExists(objects, hypothesis);
+  if (!row) return false;
+  if (!['evidence_ready', 'pr_opened'].includes(row.properties?.stage)) return false;
+  if (typeof prUrl !== 'string' || !prUrl.startsWith('https://')) return false;
+  if (typeof mergeSha !== 'string' || !/^[0-9a-fA-F]{7,64}$/.test(mergeSha)) return false;
+  return true;
+}
+
+function recordGrowthPrMerged({ hypothesis, expectedRevision, prUrl, mergeSha, sourceVersion, occurredAt }, context) {
+  return context.edit(hypothesis, async graph => {
+    const row = await graph.read(hypothesis);
+    if (!['evidence_ready', 'pr_opened'].includes(row.properties?.stage)) {
+      throw new Error(`RecordGrowthPrMerged 仅允许从 evidence_ready 或 pr_opened 流转，当前为 ${row.properties?.stage}`);
+    }
+    await graph.edit(hypothesis, expectedRevision, withUpdatedAt(compact({
+      stage: 'pr_merged',
+      prUrl,
+      mergeSha,
+      sourceVersion: sourceVersion ?? `git:${mergeSha}`,
+      occurredAt: occurredAt ?? nowIso(context),
+    })));
+  });
+}
+
+async function canConfirmWebPageDeployment({ hypothesis, deploymentEvidenceRef, deployedSha }, { objects }) {
+  const row = await readIfExists(objects, hypothesis);
+  if (!row) return false;
+  if (row.properties?.stage !== 'pr_merged') return false;
+  if (typeof deploymentEvidenceRef !== 'string' || !deploymentEvidenceRef.trim()) return false;
+  if (typeof deployedSha !== 'string' || !/^[0-9a-fA-F]{7,64}$/.test(deployedSha)) return false;
+  const [targetPage] = await objects.follow(hypothesis, 'targetPage');
+  if (!targetPage) return false;
+  return true;
+}
+
+function confirmWebPageDeployment({
+  hypothesis,
+  expectedRevision,
+  deploymentEvidenceRef,
+  deployedSha,
+  deployedAt,
+  verificationNote,
+}, context) {
+  return context.edit(hypothesis, async graph => {
+    const row = await graph.read(hypothesis);
+    if (row.properties?.stage !== 'pr_merged') {
+      throw new Error(`ConfirmWebPageDeployment 仅允许从 pr_merged 流转，当前为 ${row.properties?.stage}`);
+    }
+    const [targetPage] = await graph.follow(hypothesis, 'targetPage');
+    if (!targetPage) throw new Error('GrowthHypothesis 缺少关联目标 WebPage');
+    const ts = deployedAt ?? nowIso(context);
+    const evId = `ev-deploy-${row.ref.id}-${deployedSha.slice(0, 8)}`.slice(0, 120);
+    const evRef = ref('Evidence', evId);
+    const existingEv = await readIfExists(graph, evRef);
+    if (!existingEv) {
+      await graph.create(evRef, withCreateTimestamps({
+        id: evId,
+        name: `[线上部署回读] ${targetPage.properties.path} @ ${deployedSha.slice(0, 12)}`,
+        kind: 'internal_verification',
+        sourceRef: deploymentEvidenceRef.trim(),
+        sourceVersion: `sha:${deployedSha}`,
+        occurredAt: ts,
+        sourceSystem: 'mdn_deploy_readback',
+        sourceId: `${row.ref.id}:${deployedSha}`,
+        confirmationState: 'confirmed',
+        ...(verificationNote ? { notes: verificationNote } : {}),
+      }));
+    }
+    await graph.edit(hypothesis, expectedRevision, withUpdatedAt({
+      stage: 'deployed',
+      deployedAt: ts,
+    }));
+    await graph.edit(targetPage.ref, targetPage.revision, withUpdatedAt({
+      deployedSha,
+    }));
+    await ensureManyLinks(graph, 'GrowthHypothesisEvidence', 'evidences', hypothesis, [evRef]);
+  });
+}
+
+async function canVerifySearchRecrawl({ hypothesis }, { objects }) {
+  const row = await readIfExists(objects, hypothesis);
+  if (!row) return false;
+  if (row.properties?.stage !== 'deployed') return false;
+  const deployedAt = row.properties?.deployedAt;
+  if (!deployedAt) return false;
+  const [targetPage] = await objects.follow(hypothesis, 'targetPage');
+  if (!targetPage) return false;
+  if (targetPage.properties?.indexStatus !== 'indexed') return false;
+  const lastCrawlAt = targetPage.properties?.lastCrawlAt;
+  if (!lastCrawlAt) return false;
+  return Date.parse(lastCrawlAt) >= Date.parse(deployedAt);
+}
+
+function verifySearchRecrawl({ hypothesis, expectedRevision, recrawlVerifiedAt, observationWindowDays }, context) {
+  return context.edit(hypothesis, async graph => {
+    const row = await graph.read(hypothesis);
+    if (row.properties?.stage !== 'deployed') {
+      throw new Error(`VerifySearchRecrawl 仅允许从 deployed 流转，当前为 ${row.properties?.stage}`);
+    }
+    const [targetPage] = await graph.follow(hypothesis, 'targetPage');
+    if (!targetPage) throw new Error('GrowthHypothesis 缺少关联目标 WebPage');
+    if (targetPage.properties?.indexStatus !== 'indexed') {
+      throw new Error(`目标页面 ${targetPage.ref.id} 尚未 indexed（当前 ${targetPage.properties?.indexStatus}）`);
+    }
+    const lastCrawlAt = targetPage.properties?.lastCrawlAt;
+    if (!lastCrawlAt || Date.parse(lastCrawlAt) < Date.parse(row.properties?.deployedAt)) {
+      throw new Error(`目标页面 lastCrawlAt (${lastCrawlAt ?? 'null'}) 早于 deployedAt (${row.properties?.deployedAt})`);
+    }
+    const verifiedAt = recrawlVerifiedAt ?? nowIso(context);
+    const days = observationWindowDays ?? 28;
+    const obsEnd = new Date(Date.parse(verifiedAt) + days * 86400_000).toISOString();
+    await graph.edit(hypothesis, expectedRevision, withUpdatedAt({
+      stage: 'recrawled',
+      recrawlVerifiedAt: verifiedAt,
+      observationWindowEnd: obsEnd,
+    }));
+    await graph.edit(targetPage.ref, targetPage.revision, withUpdatedAt({
+      observationWindowEnd: obsEnd,
+    }));
+  });
+}
+
+async function canRecordGeoCitationRun({
+  measurementStatus,
+  brandMentioned,
+  entityAccurate,
+  websiteCited,
+  vendorRecommended,
+  citedUrls,
+}) {
+  const metricValues = [brandMentioned, entityAccurate, websiteCited, vendorRecommended];
+  if (measurementStatus !== 'measured') {
+    // Strictly reject ANY non-null/non-undefined boolean or value when unmeasured (no fake false/0!)
+    if (metricValues.some(v => v !== undefined && v !== null)) return false;
+    if (Array.isArray(citedUrls) && citedUrls.length > 0) return false;
+    return true;
+  }
+  if (websiteCited === true) {
+    if (!Array.isArray(citedUrls) || citedUrls.length === 0) return false;
+    if (!citedUrls.every(u => typeof u === 'string' && /^https?:\/\//i.test(u))) return false;
+  }
+  return true;
+}
+
+function recordGeoCitationRun({
+  cluster,
+  citedPages,
+  ownerPerson,
+  brandMentioned,
+  entityAccurate,
+  websiteCited,
+  vendorRecommended,
+  citedUrls,
+  ...fields
+}, context) {
+  const metricValues = [brandMentioned, entityAccurate, websiteCited, vendorRecommended];
+  if (fields.measurementStatus !== 'measured') {
+    if (metricValues.some(v => v !== undefined && v !== null)) {
+      throw new Error(`measurementStatus=${fields.measurementStatus} 为缺测状态，严禁写入非空引用布尔值（禁止缺测填 false/0）`);
+    }
+    if (Array.isArray(citedUrls) && citedUrls.length > 0) {
+      throw new Error('缺测状态严禁写入 citedUrls');
+    }
+  } else if (websiteCited === true && (!Array.isArray(citedUrls) || citedUrls.length === 0)) {
+    throw new Error('websiteCited=true 时必须提供非空 citedUrls');
+  }
+
+  const run = ref('GeoCitationRun', fields.id);
+  const cleanMetrics = fields.measurementStatus === 'measured'
+    ? compact({
+        brandMentioned: brandMentioned ?? undefined,
+        entityAccurate: entityAccurate ?? undefined,
+        websiteCited: websiteCited ?? undefined,
+        vendorRecommended: vendorRecommended ?? undefined,
+      })
+    : {};
+
+  return context.edit(run, async graph => {
+    await graph.read(cluster);
+    await graph.read(ownerPerson);
+    const existingByDedupe = await graph.queryAll({ type: 'GeoCitationRun', where: { dedupeKey: fields.dedupeKey } });
+    if (existingByDedupe.length > 0) {
+      if (existingByDedupe[0].ref.id === run.id) return;
+      throw new Error(`重复的 GeoCitationRun dedupeKey=${fields.dedupeKey}`);
+    }
+    await graph.create(run, withCreateTimestamps({
+      dataScope: 'company_internal',
+      ...fields,
+      ...cleanMetrics,
+      citedUrls: Array.isArray(citedUrls) ? citedUrls : [],
+    }));
+    await linkBatch(graph, [
+      { type: 'GeoCitationRunCluster', from: run, to: cluster },
+      { type: 'GeoCitationRunOwnerPerson', from: run, to: ownerPerson },
+    ]);
+    if (citedPages?.length) {
+      await ensureManyLinks(graph, 'GeoCitationRunCitedPages', 'citedPages', run, citedPages);
+    }
+  });
+}
+
+async function inspectExternalDistributionProvenance(objects, { targetPage, cluster, sourceObjects = [] }) {
+  const refsToCheck = dedupeRefs([targetPage, cluster, ...(sourceObjects ?? [])]);
+  for (const r of refsToCheck) {
+    const row = await readIfExists(objects, r);
+    if (!row) return { ok: false, reason: `缺少关联溯源对象 ${r.type}:${r.id}` };
+    if (hasForbiddenDisclosure(row)) {
+      return {
+        ok: false,
+        reason: `溯源对象 ${r.type}:${r.id} 包含受限披露级别（dataScope=${row.properties?.dataScope ?? row.properties?.disclosureLevel}），严禁外发`,
+      };
+    }
+    // Check linked projects when source is Opportunity / Commitment / GrowthHypothesis
+    if (r.type === 'Opportunity') {
+      const linkedProjects = await objects.follow(r, 'projects').catch(() => []);
+      for (const proj of linkedProjects) {
+        if (hasForbiddenDisclosure(proj)) {
+          return { ok: false, reason: `关联商机 ${r.id} 指向保密项目 ${proj.ref.id} (${proj.properties?.dataScope})` };
+        }
+      }
+    } else if (r.type === 'GrowthHypothesis') {
+      const linkedProjects = await objects.follow(r, 'project').catch(() => []);
+      for (const proj of linkedProjects) {
+        if (hasForbiddenDisclosure(proj)) {
+          return { ok: false, reason: `关联增长假设 ${r.id} 指向保密项目 ${proj.ref.id} (${proj.properties?.dataScope})` };
+        }
+      }
+    } else if (r.type === 'BuyerIntentCluster') {
+      const originOpps = await objects.follow(r, 'originOpportunities').catch(() => []);
+      for (const opp of originOpps) {
+        const linkedProjects = await objects.follow(opp.ref, 'projects').catch(() => []);
+        for (const proj of linkedProjects) {
+          if (hasForbiddenDisclosure(proj)) {
+            return { ok: false, reason: `词簇 ${r.id} 关联商机 ${opp.ref.id} 指向保密项目 ${proj.ref.id} (${proj.properties?.dataScope})` };
+          }
+        }
+      }
+    }
+  }
+  return { ok: true, reason: null };
+}
+
+async function canProposeExternalDistribution({
+  contentIdentity,
+  dataScope,
+  targetPage,
+  cluster,
+  sourceObjects,
+  name,
+  draftSummary,
+}, { objects, principal }) {
+  if (dataScope && FORBIDDEN_PUBLIC_SCOPES.has(dataScope)) return false;
+  if (name && hasSensitivePiiLeak(name)) return false;
+  if (draftSummary && hasSensitivePiiLeak(draftSummary)) return false;
+  if (contentIdentity === 'approved_client_case') {
+    if (!isOperatorPrincipal(principal)) return false;
+    const evRefs = (sourceObjects ?? []).filter(r => r?.type === 'Evidence');
+    if (!(await hasConfirmedEvidence(objects, evRefs))) return false;
+  }
+  const prov = await inspectExternalDistributionProvenance(objects, { targetPage, cluster, sourceObjects });
+  return prov.ok;
+}
+
+function proposeExternalDistribution({
+  targetPage,
+  cluster,
+  ownerPerson,
+  deliverable,
+  sourceObjects,
+  draftSummary,
+  ...fields
+}, context) {
+  const effectiveScope = fields.dataScope ?? 'company_internal';
+  if (FORBIDDEN_PUBLIC_SCOPES.has(effectiveScope)) {
+    throw new Error(`站外分发严禁使用受限 dataScope=${effectiveScope}`);
+  }
+  if (hasSensitivePiiLeak(fields.name) || hasSensitivePiiLeak(draftSummary)) {
+    throw new Error('站外分发标题或摘要包含未脱敏敏感信息，已拒绝');
+  }
+  if (fields.contentIdentity === 'approved_client_case' && !isOperatorPrincipal(context.principal)) {
+    throw new Error('DistributionAsset.contentIdentity=approved_client_case 仅限 operator 授权');
+  }
+  const assetRef = ref('DistributionAsset', fields.id);
+  return context.edit(assetRef, async graph => {
+    const pageRow = await graph.read(targetPage);
+    await graph.read(cluster);
+    await graph.read(ownerPerson);
+    if (deliverable) await graph.read(deliverable);
+    if (fields.contentIdentity === 'approved_client_case') {
+      const evRefs = (sourceObjects ?? []).filter(r => r?.type === 'Evidence');
+      if (!(await hasConfirmedEvidence(graph, evRefs))) {
+        throw new Error('approved_client_case 站外资产必须关联至少一条已确认 Evidence');
+      }
+    }
+    const prov = await inspectExternalDistributionProvenance(graph, { targetPage, cluster, sourceObjects });
+    if (!prov.ok) throw new Error(prov.reason);
+
+    const ts = nowIso(context);
+    const dedupeKey = `dist-${salesKey([fields.id, fields.channel, fields.draftRef]).slice(0, 24)}`;
+    const dispatchId = makeExternalDispatchId(dedupeKey);
+    const dispatchRef = ref('ExternalDispatch', dispatchId);
+    const payloadObj = {
+      kind: 'external_distribution_release',
+      distributionAssetId: fields.id,
+      channel: fields.channel,
+      locale: fields.locale,
+      contentIdentity: fields.contentIdentity,
+      draftRef: fields.draftRef,
+      targetPageUrl: pageRow.properties.url,
+      utmCampaign: fields.utmCampaign ?? null,
+      summary: draftSummary ?? fields.name,
+    };
+
+    const existingDisp = await readIfExists(graph, dispatchRef);
+    if (!existingDisp) {
+      await graph.create(dispatchRef, withCreateTimestamps({
+        id: dispatchId,
+        name: `[站外发布待审] ${fields.channel}: ${fields.name}`.slice(0, 500),
+        connector: 'feishu_task',
+        operation: 'task_create',
+        governanceTier: 'tier2_hitl',
+        status: 'pending_approval',
+        targetSummary: `${fields.channel} → ${pageRow.properties.path}`.slice(0, 300),
+        payloadJson: JSON.stringify(payloadObj),
+        dataScope: 'company_internal',
+        dedupeKey,
+        sourceSystem: 'mdn_seo_geo_distribution',
+        sourceId: fields.id,
+        occurredAt: ts,
+        confirmationState: 'provisional',
+      }));
+      await link(graph, 'ExternalDispatchOwner', dispatchRef, ownerPerson);
+    }
+
+    await graph.create(assetRef, withCreateTimestamps({
+      ...fields,
+      status: 'pending_approval',
+      dataScope: effectiveScope,
+      occurredAt: fields.occurredAt ?? ts,
+      confirmationState: fields.confirmationState ?? 'provisional',
+    }));
+    await linkBatch(graph, [
+      { type: 'DistributionAssetTargetPage', from: assetRef, to: targetPage },
+      { type: 'DistributionAssetCluster', from: assetRef, to: cluster },
+      deliverable && { type: 'DistributionAssetDeliverable', from: assetRef, to: deliverable },
+      { type: 'DistributionAssetDispatch', from: assetRef, to: dispatchRef },
+      { type: 'DistributionAssetOwnerPerson', from: assetRef, to: ownerPerson },
+    ]);
+  });
+}
+
+async function validateExternalDistributionProposal({ distributionAsset, targetPage: inputTargetPage }, { objects }) {
+  let row = distributionAsset ? await objects.read(distributionAsset) : null;
+  if (!row && inputTargetPage) {
+    const linkedAssets = await objects.follow(inputTargetPage, 'distributionAssets').catch(() => []);
+    row = linkedAssets.find(a => a.properties?.status === 'pending_approval') ?? linkedAssets[0] ?? null;
+  }
+  if (!row) {
+    return { valid: false, reason: '未找到待审的 DistributionAsset', distributionAssetId: null, status: null, hasTier2Dispatch: false, provenanceClean: false };
+  }
+  const assetRef = row.ref;
+  const p = row.properties;
+  const [[disp], [targetPage], [cluster]] = await allOrSerial([
+    () => objects.follow(assetRef, 'externalDispatch'),
+    () => objects.follow(assetRef, 'targetPage'),
+    () => objects.follow(assetRef, 'cluster'),
+  ]);
+  const hasTier2Dispatch = Boolean(
+    disp && disp.properties.governanceTier === 'tier2_hitl' && disp.properties.status === 'pending_approval',
+  );
+  const prov = targetPage && cluster
+    ? await inspectExternalDistributionProvenance(objects, { targetPage: targetPage.ref, cluster: cluster.ref })
+    : { ok: false, reason: '缺少 targetPage 或 cluster 关联' };
+
+  let valid = true;
+  let reason = null;
+  if (p.status !== 'pending_approval') {
+    valid = false;
+    reason = `DistributionAsset 状态必须为 pending_approval，当前为 ${p.status}`;
+  } else if (FORBIDDEN_PUBLIC_SCOPES.has(p.dataScope)) {
+    valid = false;
+    reason = `DistributionAsset dataScope=${p.dataScope} 违规`;
+  } else if (!hasTier2Dispatch) {
+    valid = false;
+    reason = '缺少关联的待审批 Tier-2 ExternalDispatch';
+  } else if (!prov.ok) {
+    valid = false;
+    reason = prov.reason;
+  }
+  return {
+    valid,
+    reason,
+    distributionAssetId: row.ref.id,
+    status: p.status,
+    hasTier2Dispatch,
+    provenanceClean: prov.ok,
+  };
+}
+
+async function canVerifyExternalDistribution({ distributionAsset, publishedUrl, verificationReceipt }, { objects }) {
+  const row = await readIfExists(objects, distributionAsset);
+  if (!row) return false;
+  if (!['pending_approval', 'published'].includes(row.properties?.status)) return false;
+  if (typeof publishedUrl !== 'string' || !publishedUrl.startsWith('https://')) return false;
+  if (typeof verificationReceipt !== 'string' || !verificationReceipt.trim()) return false;
+  const [disp] = await objects.follow(distributionAsset, 'externalDispatch');
+  if (!disp) return false;
+  return ['approved', 'dispatched'].includes(disp.properties?.status);
+}
+
+function verifyExternalDistribution({
+  distributionAsset,
+  expectedRevision,
+  publishedUrl,
+  publishedAt,
+  verificationReceipt,
+  targetStatus,
+  reviewDays,
+}, context) {
+  return context.edit(distributionAsset, async graph => {
+    const row = await graph.read(distributionAsset);
+    if (!['pending_approval', 'published'].includes(row.properties?.status)) {
+      throw new Error(`DistributionAsset 状态为 ${row.properties?.status}，不可执行发布核验`);
+    }
+    const [disp] = await graph.follow(distributionAsset, 'externalDispatch');
+    if (!disp || !['approved', 'dispatched'].includes(disp.properties?.status)) {
+      throw new Error('关联 Tier-2 ExternalDispatch 尚未获批（须为 approved 或 dispatched）');
+    }
+    const pubAt = publishedAt ?? row.properties.publishedAt ?? nowIso(context);
+    const days = reviewDays ?? 14;
+    const reviewDueAt = new Date(Date.parse(pubAt) + days * 86400_000).toISOString();
+    const nextStatus = targetStatus ?? (row.properties.status === 'pending_approval' ? 'published' : 'verified');
+    await graph.edit(distributionAsset, expectedRevision, withUpdatedAt({
+      status: nextStatus,
+      publishedUrl,
+      publishedAt: pubAt,
+      verificationReceipt: verificationReceipt.trim(),
+      reviewDueAt,
+      dataScope: 'public_safe',
+      confirmationState: 'confirmed',
+    }));
+  });
+}
+
+function reconcileGrowthFunnelAttribution({ hypothesis, opportunity, evidence, inquiryId }, context) {
+  return context.edit(hypothesis, async graph => {
+    await graph.read(hypothesis);
+    await graph.read(opportunity);
+    await ensureManyLinks(graph, 'GrowthHypothesisAttributedOpportunities', 'attributedOpportunities', hypothesis, [opportunity]);
+    if (evidence) {
+      await graph.read(evidence);
+      await ensureManyLinks(graph, 'GrowthHypothesisEvidence', 'evidences', hypothesis, [evidence]);
+    }
+  });
+}
+
+function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason }, context) {
+  const depId = `dep-seo-index-${webPage.id}`.slice(0, 80);
+  const depRef = ref('Dependency', depId);
+  return context.edit(depRef, async graph => {
+    const pageRow = await graph.read(webPage);
+    const p = pageRow.properties;
+    const isCore = CORE_SEO_PAGE_ROLES.has(p.pageRole);
+    const hasRegression = p.indexStatus !== 'indexed' || p.canonicalOk === false;
+    const existing = await readIfExists(graph, depRef);
+    const ts = nowIso(context);
+    if (!isCore || !hasRegression) {
+      if (existing && existing.properties.status === 'active') {
+        await graph.edit(depRef, existing.revision, withUpdatedAt({
+          status: 'resolved',
+          resolvedAt: ts,
+          resolutionNote: '页面已恢复 indexed 且 canonicalOk 正常',
+        }));
+      }
+      return;
+    }
+    const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${p.canonicalOk ?? 'unmeasured'}`;
+    if (existing) {
+      await graph.edit(depRef, existing.revision, withUpdatedAt({
+        status: 'active',
+        reason: detail.slice(0, 2000),
+      }));
+    } else {
+      await graph.create(depRef, withCreateTimestamps({
+        id: depId,
+        name: `[SEO 索引回退] ${p.path}`.slice(0, 500),
+        kind: 'blocks',
+        status: 'active',
+        reason: detail.slice(0, 2000),
+        sourceSystem: 'automate:rule-seo-index-regression',
+        sourceId: webPage.id,
+        occurredAt: ts,
+        confirmationState: 'provisional',
+      }));
+      const [pageOwner] = await graph.follow(webPage, 'ownerPerson').catch(() => []);
+      const owner = blockerOwnerPerson ?? pageOwner?.ref ?? null;
+      await linkBatch(graph, [
+        { type: 'DependencyBlockedWebPage', from: depRef, to: webPage },
+        project && { type: 'DependencyProject', from: depRef, to: project },
+        owner && { type: 'DependencyBlockerOwnerPerson', from: depRef, to: owner },
+      ]);
+    }
+  });
+}
+
+function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, project, blockedTarget, blockerOwnerPerson }, context) {
+  const depId = (dependencyId || 'dep-gsc-oauth').slice(0, 80);
+  const depRef = ref('Dependency', depId);
+  return context.edit(depRef, async graph => {
+    const existing = await readIfExists(graph, depRef);
+    const ts = nowIso(context);
+    const detail = `[${pipelineName}] ${reason}`.slice(0, 2000);
+    if (existing) {
+      // Idempotently update the single deduplicated Dependency — never create duplicate daily alerts!
+      await graph.edit(depRef, existing.revision, withUpdatedAt({
+        status: 'active',
+        reason: detail,
+        occurredAt: ts,
+      }));
+      return;
+    }
+    await graph.create(depRef, withCreateTimestamps({
+      id: depId,
+      name: `[Pipeline 凭据/同步告警] ${pipelineName}`.slice(0, 500),
+      kind: 'external_wait',
+      status: 'active',
+      reason: detail,
+      sourceSystem: 'automate:rule-seo-pipeline-auth-stale',
+      sourceId: pipelineName,
+      occurredAt: ts,
+      confirmationState: 'confirmed',
+    }));
+    const targetLink = blockedTarget && BLOCKABLE_LINK_BY_TYPE[blockedTarget.type]
+      ? { type: BLOCKABLE_LINK_BY_TYPE[blockedTarget.type], from: depRef, to: blockedTarget }
+      : null;
+    await linkBatch(graph, [
+      targetLink,
+      project && { type: 'DependencyProject', from: depRef, to: project },
+      blockerOwnerPerson && { type: 'DependencyBlockerOwnerPerson', from: depRef, to: blockerOwnerPerson },
+    ]);
+  });
+}
+
+// ---- Read-Only SEO / GEO Ops Queries & Machinery 4-Drift Compliance Audit ----
+
+async function listWebPages({ locale, pageRole, indexStatus } = {}, { objects }) {
+  const where = compact({ locale, pageRole, indexStatus });
+  const rows = await objects.queryAll({ type: 'WebPage', ...(Object.keys(where).length ? { where } : {}) });
+  return {
+    total: rows.length,
+    items: rows.map(r => ({ ref: r.ref, revision: r.revision, ...r.properties })),
+  };
+}
+
+async function listBuyerIntentClusters({ priority, intentType, locale } = {}, { objects }) {
+  const where = compact({ priority, intentType, locale });
+  const rows = await objects.queryAll({ type: 'BuyerIntentCluster', ...(Object.keys(where).length ? { where } : {}) });
+  const primaryMap = await batchFollow(objects, rows, 'primaryPage');
+  return {
+    total: rows.length,
+    items: rows.map(r => ({
+      ref: r.ref,
+      revision: r.revision,
+      ...r.properties,
+      primaryPageId: primaryMap.get(r.ref.id)?.[0]?.ref?.id ?? null,
+    })),
+  };
+}
+
+async function listGeoCitationRuns({ platform, runKind, measurementStatus } = {}, { objects }) {
+  const where = compact({ platform, runKind, measurementStatus });
+  const rows = await objects.queryAll({ type: 'GeoCitationRun', ...(Object.keys(where).length ? { where } : {}) });
+  const measured = rows.filter(r => r.properties.measurementStatus === 'measured');
+  const unmeasured = rows.filter(r => r.properties.measurementStatus !== 'measured');
+  const summarize = subset => {
+    const m = subset.filter(r => r.properties.measurementStatus === 'measured');
+    const u = subset.filter(r => r.properties.measurementStatus !== 'measured');
+    return {
+      totalRuns: subset.length,
+      measuredCount: m.length,
+      unmeasuredCount: u.length,
+      brandMentionedCount: m.filter(r => r.properties.brandMentioned === true).length,
+      websiteCitedCount: m.filter(r => r.properties.websiteCited === true).length,
+      vendorRecommendedCount: m.filter(r => r.properties.vendorRecommended === true).length,
+      // Explicitly null ("未测量") when measuredCount === 0 — NEVER 0%!
+      websiteCitationRate: m.length > 0 ? Number((m.filter(r => r.properties.websiteCited === true).length / m.length).toFixed(4)) : null,
+    };
+  };
+  return {
+    total: rows.length,
+    measuredCount: measured.length,
+    unmeasuredCount: unmeasured.length,
+    byRunKind: {
+      baseline_fixed: summarize(rows.filter(r => r.properties.runKind === 'baseline_fixed')),
+      core_retest: summarize(rows.filter(r => r.properties.runKind === 'core_retest')),
+      ad_hoc: summarize(rows.filter(r => r.properties.runKind === 'ad_hoc')),
+    },
+    items: rows.map(r => ({ ref: r.ref, revision: r.revision, ...r.properties })),
+  };
+}
+
+async function listDistributionAssets({ channel, status } = {}, { objects }) {
+  const where = compact({ channel, status });
+  const rows = await objects.queryAll({ type: 'DistributionAsset', ...(Object.keys(where).length ? { where } : {}) });
+  const dispatchMap = await batchFollow(objects, rows, 'externalDispatch');
+  return {
+    total: rows.length,
+    items: rows.map(r => {
+      const disp = dispatchMap.get(r.ref.id)?.[0];
+      return {
+        ref: r.ref,
+        revision: r.revision,
+        ...r.properties,
+        externalDispatchId: disp?.ref?.id ?? null,
+        externalDispatchStatus: disp?.properties?.status ?? null,
+      };
+    }),
+  };
+}
+
+async function listGrowthHypotheses({ stage } = {}, { objects }) {
+  const where = compact({ stage });
+  const rows = await objects.queryAll({ type: 'GrowthHypothesis', ...(Object.keys(where).length ? { where } : {}) });
+  const [pageMap, clusterMap, oppMap] = await allOrSerial([
+    () => batchFollow(objects, rows, 'targetPage'),
+    () => batchFollow(objects, rows, 'cluster'),
+    () => batchFollow(objects, rows, 'attributedOpportunities'),
+  ]);
+  const stageCounts = {};
+  for (const r of rows) {
+    const s = r.properties.stage;
+    stageCounts[s] = (stageCounts[s] ?? 0) + 1;
+  }
+  return {
+    total: rows.length,
+    stageCounts,
+    items: rows.map(r => ({
+      ref: r.ref,
+      revision: r.revision,
+      ...r.properties,
+      targetPageId: pageMap.get(r.ref.id)?.[0]?.ref?.id ?? null,
+      clusterId: clusterMap.get(r.ref.id)?.[0]?.ref?.id ?? null,
+      attributedOpportunityIds: (oppMap.get(r.ref.id) ?? []).map(o => o.ref.id),
+    })),
+  };
+}
+
+async function checkGrowthMachineryCompliance({ referenceTime } = {}, context) {
+  const { objects } = context;
+  const now = referenceTime ?? nowIso(context);
+  const [pages, hypotheses, distAssets, geoRuns] = await allOrSerial([
+    () => objects.queryAll({ type: 'WebPage' }),
+    () => objects.queryAll({ type: 'GrowthHypothesis' }),
+    () => objects.queryAll({ type: 'DistributionAsset' }),
+    () => objects.queryAll({ type: 'GeoCitationRun' }),
+  ]);
+
+  const [hypPageMap, pageEvMap, distDispMap] = await allOrSerial([
+    () => batchFollow(objects, hypotheses, 'targetPage'),
+    () => batchFollow(objects, pages, 'evidences'),
+    () => batchFollow(objects, distAssets, 'externalDispatch'),
+  ]);
+
+  // 1. Release drift: PR merged (or deployed) without matching WebPage.deployedSha
+  const releaseDrifts = [];
+  for (const hyp of hypotheses) {
+    const p = hyp.properties;
+    if (p.stage === 'pr_merged' || p.stage === 'deployed') {
+      const targetPage = hypPageMap.get(hyp.ref.id)?.[0];
+      const pageSha = targetPage?.properties?.deployedSha ?? null;
+      const mergeSha = p.mergeSha ?? null;
+      const shaMatches = Boolean(
+        pageSha && mergeSha &&
+        (pageSha.toLowerCase().startsWith(mergeSha.toLowerCase().slice(0, 7)) ||
+          mergeSha.toLowerCase().startsWith(pageSha.toLowerCase().slice(0, 7))),
+      );
+      if (!shaMatches) {
+        releaseDrifts.push({
+          hypothesisId: hyp.ref.id,
+          stage: p.stage,
+          mergeSha,
+          targetPageId: targetPage?.ref?.id ?? null,
+          pageDeployedSha: pageSha,
+          reason: p.stage === 'pr_merged'
+            ? 'PR 已合并但尚未回读确认线上部署（deployedSha 未跟进）'
+            : '线上部署 SHA 与 mergeSha 不一致',
+        });
+      }
+    }
+  }
+
+  // 2. Claim drift: approved_client_case WebPage without any confirmed Evidence link
+  const claimDrifts = [];
+  for (const page of pages) {
+    if (page.properties.contentIdentity === 'approved_client_case') {
+      const evs = pageEvMap.get(page.ref.id) ?? [];
+      const confirmed = evs.filter(e => e.properties?.confirmationState === 'confirmed');
+      if (confirmed.length === 0) {
+        claimDrifts.push({
+          webPageId: page.ref.id,
+          path: page.properties.path,
+          reason: 'WebPage.contentIdentity=approved_client_case 但未关联任何已确认 Evidence',
+        });
+      }
+    }
+  }
+
+  // 3. Receipt drift: published/verified DistributionAsset missing publishedUrl or approved ExternalDispatch
+  const receiptDrifts = [];
+  for (const asset of distAssets) {
+    const p = asset.properties;
+    if (p.status === 'published' || p.status === 'verified') {
+      const disp = distDispMap.get(asset.ref.id)?.[0];
+      const dispApproved = Boolean(disp && ['approved', 'dispatched'].includes(disp.properties?.status));
+      if (!p.publishedUrl || !dispApproved) {
+        receiptDrifts.push({
+          distributionAssetId: asset.ref.id,
+          status: p.status,
+          hasPublishedUrl: Boolean(p.publishedUrl),
+          externalDispatchStatus: disp?.properties?.status ?? null,
+          reason: !p.publishedUrl
+            ? 'DistributionAsset 标为 published/verified 但缺失 publishedUrl'
+            : 'DistributionAsset 标为 published/verified 但未关联已批准 ExternalDispatch',
+        });
+      }
+    }
+  }
+
+  // 4. Metric-definition drift: unmeasured GeoCitationRun carrying non-null boolean metrics or websiteCited=true without citedUrls
+  const metricDefinitionDrifts = [];
+  for (const run of geoRuns) {
+    const p = run.properties;
+    if (p.measurementStatus !== 'measured') {
+      const leakedFields = ['brandMentioned', 'entityAccurate', 'websiteCited', 'vendorRecommended']
+        .filter(k => p[k] !== undefined && p[k] !== null);
+      if (leakedFields.length > 0) {
+        metricDefinitionDrifts.push({
+          geoCitationRunId: run.ref.id,
+          measurementStatus: p.measurementStatus,
+          leakedFields,
+          reason: '缺测 GeoCitationRun 不应携带非空布尔指标（严禁缺测计为 0/false）',
+        });
+      }
+    } else if (p.websiteCited === true && (!Array.isArray(p.citedUrls) || p.citedUrls.length === 0)) {
+      metricDefinitionDrifts.push({
+        geoCitationRunId: run.ref.id,
+        measurementStatus: p.measurementStatus,
+        reason: 'websiteCited=true 但 citedUrls 为空',
+      });
+    }
+  }
+
+  const totalDrifts =
+    releaseDrifts.length + claimDrifts.length + receiptDrifts.length + metricDefinitionDrifts.length;
+
+  return {
+    processModel: 'MDN_Growth_Closed_Loop',
+    evaluatedAt: now,
+    compliant: totalDrifts === 0,
+    totalDrifts,
+    drifts: {
+      release_drift: releaseDrifts,
+      claim_drift: claimDrifts,
+      receipt_drift: receiptDrifts,
+      metric_definition_drift: metricDefinitionDrifts,
+    },
+  };
+}
+
+async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
+  const { objects } = context;
+  const now = referenceTime ?? nowIso(context);
+  const [pages, clusters, hypotheses, distAssets, geoRuns, compliance] = await allOrSerial([
+    () => objects.queryAll({ type: 'WebPage' }),
+    () => objects.queryAll({ type: 'BuyerIntentCluster' }),
+    () => objects.queryAll({ type: 'GrowthHypothesis' }),
+    () => objects.queryAll({ type: 'DistributionAsset' }),
+    () => objects.queryAll({ type: 'GeoCitationRun' }),
+    () => checkGrowthMachineryCompliance({ referenceTime: now }, context),
+  ]);
+  const oppMap = await batchFollow(objects, hypotheses, 'attributedOpportunities');
+  const attributedOppIds = new Set();
+  for (const opps of oppMap.values()) {
+    for (const o of opps) attributedOppIds.add(o.ref.id);
+  }
+  const activeStages = new Set(['identified', 'evidence_ready', 'pr_opened', 'pr_merged', 'deployed', 'recrawled', 'observing']);
+  const measuredRuns = geoRuns.filter(r => r.properties.measurementStatus === 'measured');
+  const unmeasuredRuns = geoRuns.filter(r => r.properties.measurementStatus !== 'measured');
+  const corePages = pages.filter(p => ['homepage', 'p1_commercial', 'decision_guide'].includes(p.properties.pageRole));
+
+  return {
+    generatedAt: now,
+    kpis: {
+      totalWebPages: pages.length,
+      indexedCanonicalPages: pages.filter(p => p.properties.indexStatus === 'indexed').length,
+      coreCommercialAndDecisionPages: corePages.length,
+      totalBuyerIntentClusters: clusters.length,
+      p1IntentClusters: clusters.filter(c => c.properties.priority === 'P1').length,
+      activeGrowthHypotheses: hypotheses.filter(h => activeStages.has(h.properties.stage)).length,
+      attributedQualifiedOpportunities: attributedOppIds.size,
+      pendingDistributionApprovals: distAssets.filter(d => d.properties.status === 'pending_approval').length,
+      measuredGeoRuns: measuredRuns.length,
+      unmeasuredGeoRuns: unmeasuredRuns.length,
+      geoWebsiteCitationRate: measuredRuns.length > 0
+        ? Number((measuredRuns.filter(r => r.properties.websiteCited === true).length / measuredRuns.length).toFixed(4))
+        : null,
+      geoCitationRateStatus: measuredRuns.length > 0 ? 'measured' : '未测量',
+    },
+    bottlenecks: {
+      prMergedAwaitingDeploy: hypotheses.filter(h => h.properties.stage === 'pr_merged').map(h => h.ref.id),
+      deployedAwaitingRecrawl: hypotheses.filter(h => h.properties.stage === 'deployed').map(h => h.ref.id),
+      distributionPendingApproval: distAssets.filter(d => d.properties.status === 'pending_approval').map(d => d.ref.id),
+    },
+    machineryCompliance: compliance,
+  };
+}
+
+function makeSeoGeoSourceProjection(objectType, fieldMapping) {
+  return {
+    async assertCurrent() {},
+    async apply(graph, name, _input, result) {
+      const rows = Array.isArray(result?.items) ? result.items : [];
+      const batch = [];
+      for (const row of rows) {
+        if (!row || typeof row !== 'object' || typeof row.id !== 'string') continue;
+        const mapped = {};
+        for (const [propName, sourceKey] of Object.entries(fieldMapping)) {
+          const val = row[sourceKey] !== undefined ? row[sourceKey] : row[propName];
+          if (val !== undefined) mapped[propName] = val;
+        }
+        batch.push({ ref: ref(objectType, row.id), properties: mapped });
+      }
+      if (batch.length) {
+        await graph.ingestBatch(batch, name);
+      }
+      return {
+        receipt: batch[0]?.ref ?? ref('Evidence', 'source-sync:' + name),
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Module Registration
 // ---------------------------------------------------------------------------
 
@@ -6079,6 +7224,38 @@ export function register() {
     // Dynamic workflow triage handlers (replacing hardcoded workflow literals)
     ['TriageBlockedCommitment', triageBlockedCommitment],
     ['RunOpportunityQualificationPlaybook', runOpportunityQualificationPlaybook],
+
+    // v0.8.0: SEO / GEO Growth Ontology Extension Actions, Guards, Validators & Ops Queries
+    ['RegisterWebPage', registerWebPage],
+    ['CanRegisterWebPage', canRegisterWebPage],
+    ['RegisterBuyerIntentCluster', registerBuyerIntentCluster],
+    ['ProposeGrowthHypothesis', proposeGrowthHypothesis],
+    ['CanProposeGrowthHypothesis', canProposeGrowthHypothesis],
+    ['AdvanceGrowthHypothesisStage', advanceGrowthHypothesisStage],
+    ['CanAdvanceGrowthHypothesisStage', canAdvanceGrowthHypothesisStage],
+    ['RecordGrowthPrMerged', recordGrowthPrMerged],
+    ['CanRecordGrowthPrMerged', canRecordGrowthPrMerged],
+    ['ConfirmWebPageDeployment', confirmWebPageDeployment],
+    ['CanConfirmWebPageDeployment', canConfirmWebPageDeployment],
+    ['VerifySearchRecrawl', verifySearchRecrawl],
+    ['CanVerifySearchRecrawl', canVerifySearchRecrawl],
+    ['RecordGeoCitationRun', recordGeoCitationRun],
+    ['CanRecordGeoCitationRun', canRecordGeoCitationRun],
+    ['ProposeExternalDistribution', proposeExternalDistribution],
+    ['CanProposeExternalDistribution', canProposeExternalDistribution],
+    ['ValidateExternalDistributionProposal', validateExternalDistributionProposal],
+    ['VerifyExternalDistribution', verifyExternalDistribution],
+    ['CanVerifyExternalDistribution', canVerifyExternalDistribution],
+    ['ReconcileGrowthFunnelAttribution', reconcileGrowthFunnelAttribution],
+    ['HandleSeoIndexRegression', handleSeoIndexRegression],
+    ['HandleSeoPipelineAuthStale', handleSeoPipelineAuthStale],
+    ['GetSeoGeoOpsOverview', getSeoGeoOpsOverview],
+    ['ListWebPages', listWebPages],
+    ['ListBuyerIntentClusters', listBuyerIntentClusters],
+    ['ListGeoCitationRuns', listGeoCitationRuns],
+    ['ListDistributionAssets', listDistributionAssets],
+    ['ListGrowthHypotheses', listGrowthHypotheses],
+    ['CheckGrowthMachineryCompliance', checkGrowthMachineryCompliance],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   const embedLocalDef = {
@@ -6116,6 +7293,10 @@ export function register() {
       ['ReadMeetingMinutesSnapshot', makeCrmSnapshotReader()],
       ['ReadFeishuTaskCompletionSignals', makeCrmSnapshotReader()],
       ['ReadSalesAssetSnapshot', makeCrmSnapshotReader()],
+      // v0.8.0 SEO / GEO D1 Pipeline Backing DataSource readers
+      ['ReadWebPageSiteCrawlSnapshot', makeCrmSnapshotReader()],
+      ['ReadWebPageGscSyncSnapshot', makeCrmSnapshotReader()],
+      ['ReadGrowthFunnelAttributionSnapshot', makeCrmSnapshotReader()],
     ]),
     functions: [
       {
@@ -6168,6 +7349,26 @@ export function register() {
         'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
         'canonicalRef', 'description',
         'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+      ])],
+      ['WebPageSiteCrawlSource', makeSeoGeoSourceProjection('WebPage', {
+        id: 'id', name: 'name', url: 'url', path: 'path', locale: 'locale',
+        pageRole: 'pageRole', contentIdentity: 'contentIdentity', indexStatus: 'indexStatus',
+        canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus',
+        lastCrawlAt: 'lastCrawlAt', deployedSha: 'deployedSha', dataScope: 'dataScope',
+        httpLatencyMs: 'http_latency_ms',
+        sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion', occurredAt: 'occurredAt',
+      })],
+      ['WebPageGscSyncSource', makeSeoGeoSourceProjection('WebPage', {
+        id: 'id', name: 'name', url: 'url', path: 'path', locale: 'locale',
+        pageRole: 'pageRole', contentIdentity: 'contentIdentity', indexStatus: 'indexStatus',
+        lastCrawlAt: 'lastCrawlAt', dataScope: 'dataScope',
+        gscImpressions7d: 'gsc_impressions_7d', gscClicks7d: 'gsc_clicks_7d',
+        gscAvgPosition7d: 'gsc_avg_position_7d', gscImpressions28d: 'gsc_impressions_28d',
+        sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion', occurredAt: 'occurredAt',
+      })],
+      ['GrowthFunnelAttributionSource', makeCrmSourceProjection('Evidence', [
+        'id', 'name', 'kind', 'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
+        'sourceSystem', 'sourceId', 'confirmationState', 'notes', 'matchedOpportunityId',
       ])],
     ]),
   };
@@ -6302,12 +7503,30 @@ export function embedTextLocal({ text }) {
 // ---------------------------------------------------------------------------
 function normalizePipelineRow(row) {
   const out = {};
-  const boolFields = new Set(['sellerSide', 'actionableSales']);
+  const boolFields = new Set(['sellerSide', 'actionableSales', 'canonicalOk', 'hreflangOk', 'inSitemap', 'isTest', 'landingPageRegistered']);
   const numFields = new Set(['confidence']);
-  const intFields = new Set(['targetOpportunityRevision']);
+  const intFields = new Set(['targetOpportunityRevision', 'httpStatus']);
+  const jsonObjFields = new Set(['gsc_impressions_7d', 'gsc_clicks_7d', 'gsc_avg_position_7d', 'gsc_impressions_28d', 'http_latency_ms']);
   for (const [key, rawVal] of Object.entries(row ?? {})) {
     if (rawVal === null || rawVal === undefined) {
       out[key] = undefined;
+      continue;
+    }
+    if (jsonObjFields.has(key)) {
+      if (typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+        out[key] = rawVal;
+      } else {
+        const s = String(rawVal).trim();
+        if (!s) {
+          out[key] = undefined;
+        } else {
+          try {
+            out[key] = JSON.parse(s);
+          } catch {
+            out[key] = undefined;
+          }
+        }
+      }
       continue;
     }
     if (key === 'aliases') {
@@ -6440,6 +7659,23 @@ export function evaluateMdnCompanyRelease(model, bindings) {
     })
     .map(([t, p]) => (p ? `${t}.${p}` : t));
 
+  const seoGeoObjects = ['WebPage', 'BuyerIntentCluster', 'GeoCitationRun', 'DistributionAsset', 'GrowthHypothesis'];
+  const missingSeoGeoObjects = seoGeoObjects.filter(n => !objNames.has(n));
+  const seoGeoActions = [
+    'RegisterWebPage', 'ProposeGrowthHypothesis', 'RecordGrowthPrMerged',
+    'ConfirmWebPageDeployment', 'VerifySearchRecrawl', 'RecordGeoCitationRun',
+    'ProposeExternalDistribution', 'VerifyExternalDistribution',
+  ];
+  const unguardedSeoGeoActions = seoGeoActions.filter(name => {
+    const a = actionMap.get(name);
+    return !a || !Array.isArray(a.submissionCriteria) || a.submissionCriteria.length === 0;
+  });
+  const seoGeoSources = ['WebPageSiteCrawlSource', 'WebPageGscSyncSource', 'GrowthFunnelAttributionSource'];
+  const seoGeoSourcesBound = seoGeoSources.every(s => srcNames.has(s) && Boolean(described.sources?.[s]));
+  const seoGeoMachineryOk = ['GrowthHypothesisStageLog', 'DistributionAssetStatusLog'].every(
+    n => Boolean(objMap.get(n)?.machinery),
+  );
+
   return {
     policy: MDN_RELEASE_EVALUATION_POLICY,
     checks: [
@@ -6477,7 +7713,7 @@ export function evaluateMdnCompanyRelease(model, bindings) {
       },
       {
         name: 'machinery_process_logs_intact',
-        passed: machineryLogs.length >= 9,
+        passed: machineryLogs.length >= 11,
         detail: `${machineryLogs.length} Machinery ProcessLog ObjectTypes active`,
       },
       {
@@ -6496,6 +7732,18 @@ export function evaluateMdnCompanyRelease(model, bindings) {
         detail: missingClassifications.length
           ? `Unclassified sensitive targets: ${missingClassifications.join(', ')}`
           : `All ${sensitiveTypeChecks.length} sensitive types/properties classified`,
+      },
+      {
+        name: 'seo_geo_v080_domain_actions_and_guards_present',
+        passed: missingSeoGeoObjects.length === 0 && unguardedSeoGeoActions.length === 0,
+        detail: missingSeoGeoObjects.length || unguardedSeoGeoActions.length
+          ? `MissingObjects=${missingSeoGeoObjects.join(',')} UnguardedActions=${unguardedSeoGeoActions.join(',')}`
+          : 'All 5 SEO/GEO ObjectTypes & 8 guarded Intent-Driven Actions verified',
+      },
+      {
+        name: 'seo_geo_v080_datasources_and_machinery_bound',
+        passed: seoGeoSourcesBound && seoGeoMachineryOk,
+        detail: `sourcesBound=${seoGeoSourcesBound}; machineryOk=${seoGeoMachineryOk}`,
       },
     ],
   };

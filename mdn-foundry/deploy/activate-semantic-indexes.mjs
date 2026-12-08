@@ -37,10 +37,14 @@ const INDEX_DEFS = [
   { name: 'CommIntakeTopicEmbedding', type: 'CommunicationIntake', property: 'topicSummary', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
   { name: 'OpportunityNextActionEmbedding', type: 'Opportunity', property: 'nextAction', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
   { name: 'OutreachSummaryEmbedding', type: 'OutreachThread', property: 'lastMessageSummary', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
+  { name: 'BuyerIntentQuestionEmbedding', type: 'BuyerIntentCluster', property: 'buyerQuestion', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
+  { name: 'GrowthHypothesisEmbedding', type: 'GrowthHypothesis', property: 'hypothesis', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
   { name: 'EvidenceNotesSemantic', type: 'Evidence', property: 'notes', embeddingFunction: 'embedTextLocal', dimensions: 256 },
   { name: 'CommIntakeSemantic', type: 'CommunicationIntake', property: 'topicSummary', embeddingFunction: 'embedTextLocal', dimensions: 256 },
   { name: 'OpportunityNextActionSemantic', type: 'Opportunity', property: 'nextAction', embeddingFunction: 'embedTextLocal', dimensions: 256 },
   { name: 'OutreachSummarySemantic', type: 'OutreachThread', property: 'lastMessageSummary', embeddingFunction: 'embedTextLocal', dimensions: 256 },
+  { name: 'BuyerIntentQuestionSemantic', type: 'BuyerIntentCluster', property: 'buyerQuestion', embeddingFunction: 'embedTextLocal', dimensions: 256 },
+  { name: 'GrowthHypothesisSemantic', type: 'GrowthHypothesis', property: 'hypothesis', embeddingFunction: 'embedTextLocal', dimensions: 256 },
 ];
 
 const summary = [];
