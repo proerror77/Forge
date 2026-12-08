@@ -1,0 +1,554 @@
+#!/usr/bin/env node
+/**
+ * MDNCompany v0.6.0 Native Foundry D1 Pipeline Activation & Registration
+ *
+ * Idempotently provisions and executes the 3 core Foundry D1 Pipelines:
+ *   1. crm-organizations-pipeline@1.0.0  (crm-org-csv     -> CrmOrganizationSource -> Organization)
+ *   2. crm-persons-pipeline@1.0.0        (crm-person-csv  -> CrmPersonSource       -> Person)
+ *   3. comm-intake-pipeline@1.0.0        (comm-intake-csv -> CommIntakeSource      -> CommunicationIntake)
+ *
+ * Each pipeline exercises native Foundry D1 capabilities:
+ *   - DataConnection (`file_csv`) + Schema Probing
+ *   - Immutable SHA-256 `InputSnapshot` capture
+ *   - Pipeline Builder steps: `normalize` + `deduplicate` + `wasm_row_transform` (`NormalizePipelineRow`)
+ *   - Native `EntityResolution` (`entity_bindings` lookup on Org & Person)
+ *   - `Data Expectations` (`primary_key`, `not_null`, `enum_in`, `range`, `row_count_bounds`)
+ *   - Row conservation (`inputRows === emitted + merged + dropped + quarantined`)
+ *   - Quarantine + `Indexing` (`user_wins`) + `Lineage` (`lineage_edges`)
+ *   - Native Foundry `PipelineSyncScheduler` inside `worker` (`pipeline_sync_schedules`)
+ */
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+const INPUT_DIR = join(HOME, 'pipeline-inputs');
+const GATEWAY_URL = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+
+function loadOperatorToken() {
+  const direct = (process.env.FOUNDRY_DEV_TOKEN || process.env.EIGOS_DEV_TOKEN || '').trim();
+  if (direct) return direct;
+  const raw = readFileSync(join(HOME, 'env'), 'utf8');
+  const m = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
+  if (!m) throw new Error('FOUNDRY_DEV_TOKEN not found in env');
+  return m[1].trim();
+}
+
+const TOKEN = loadOperatorToken();
+
+async function svc(name, body = {}) {
+  const res = await fetch(`${GATEWAY_URL}/ontology/services/${name}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    const err = new Error(`Service ${name} HTTP ${res.status}: ${JSON.stringify(data)}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+async function ensureConnection(spec) {
+  const existing = (await svc('list_data_connections')).items || [];
+  const found = existing.find((c) => c.name === spec.name);
+  if (found) return { status: 'existing', connection: found };
+  const created = await svc('register_data_connection', spec);
+  return { status: 'registered', connection: created };
+}
+
+async function ensurePipeline(spec) {
+  const existing = (await svc('list_pipelines')).items || [];
+  const found = existing.find((p) => p.name === spec.name && p.version === spec.version);
+  if (found) return { status: 'existing', pipeline: found };
+  const created = await svc('register_pipeline', spec);
+  return { status: 'registered', pipeline: created };
+}
+
+const CONNECTIONS = [
+  {
+    name: 'crm-org-csv',
+    kind: 'file_csv',
+    datasource: 'CrmOrganizationSource',
+    config: { path: join(INPUT_DIR, 'crm_organizations.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
+    name: 'crm-person-csv',
+    kind: 'file_csv',
+    datasource: 'CrmPersonSource',
+    config: { path: join(INPUT_DIR, 'crm_persons.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
+    name: 'comm-intake-csv',
+    kind: 'file_csv',
+    datasource: 'CommIntakeSource',
+    config: { path: join(INPUT_DIR, 'comm_intake.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
+    name: 'schedule-events-csv',
+    kind: 'file_csv',
+    datasource: 'ScheduleEventSource',
+    config: { path: join(INPUT_DIR, 'schedule_events.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
+    name: 'meeting-minutes-csv',
+    kind: 'file_csv',
+    datasource: 'MeetingMinutesSource',
+    config: { path: join(INPUT_DIR, 'meeting_minutes.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
+    name: 'sales-assets-csv',
+    kind: 'file_csv',
+    datasource: 'SalesAssetSource',
+    config: { path: join(INPUT_DIR, 'sales_assets.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+];
+
+const PIPELINES = [
+  {
+    name: 'crm-organizations-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'CrmOrganizationSource',
+    scheduleIntervalSeconds: 3600,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'orgs',
+      inputs: [{ alias: 'orgs', connectionName: 'crm-org-csv' }],
+      steps: [
+        {
+          id: 'norm_keys',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'externalId', trim: true, unicodeNfc: true },
+            { field: 'name', trim: true, unicodeNfc: true },
+            { field: 'orgRole', trim: true, lowercase: true },
+          ],
+        },
+        {
+          id: 'dedup_org_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_organization_id',
+        },
+        {
+          id: 'clean_typed_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'orgRole', 'aliases', 'partnerType',
+            'customerStatus', 'partnerStatus', 'industry', 'sourceChannel',
+            'customerType', 'cooperationMode', 'notes',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+          ],
+        },
+      ],
+      entityResolution: {
+        externalIdField: 'externalId',
+        primaryKeyField: 'id',
+      },
+      expectations: [
+        { name: 'org_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'org_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'org_role_valid',
+          kind: 'enum_in',
+          field: 'orgRole',
+          values: ['client', 'partner', 'vendor', 'internal', 'prospect', 'mixed'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'org_non_empty_batch', kind: 'row_count_bounds', minRows: 1, maxQuarantineRatio: 0.2, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'crm-persons-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'CrmPersonSource',
+    scheduleIntervalSeconds: 3600,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'persons',
+      inputs: [{ alias: 'persons', connectionName: 'crm-person-csv' }],
+      steps: [
+        {
+          id: 'norm_keys',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'externalId', trim: true, unicodeNfc: true },
+            { field: 'name', trim: true, unicodeNfc: true },
+          ],
+        },
+        {
+          id: 'dedup_person_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_person_id',
+        },
+        {
+          id: 'clean_typed_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'roleTitle', 'contactValidity', 'channelRef',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+          ],
+        },
+      ],
+      entityResolution: {
+        externalIdField: 'externalId',
+        primaryKeyField: 'id',
+      },
+      expectations: [
+        { name: 'person_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'person_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        { name: 'person_non_empty_batch', kind: 'row_count_bounds', minRows: 1, maxQuarantineRatio: 0.2, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'comm-intake-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'CommIntakeSource',
+    scheduleIntervalSeconds: 600, // Every 10 min natively inside Foundry worker!
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'comm',
+      inputs: [{ alias: 'comm', connectionName: 'comm-intake-csv' }],
+      steps: [
+        {
+          id: 'norm_scalars',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'channel', trim: true, lowercase: true },
+            { field: 'triageState', trim: true, lowercase: true },
+            { field: 'relationshipClass', trim: true, lowercase: true },
+            { field: 'sellerSide', parseBoolean: true },
+            { field: 'actionableSales', parseBoolean: true },
+            { field: 'confidence', parseNumber: true },
+          ],
+        },
+        {
+          id: 'dedup_intake_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_comm_intake_id',
+        },
+        {
+          id: 'clean_typed_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'channel', 'triageState', 'relationshipClass',
+            'sellerSide', 'actionableSales', 'confidence', 'projectKey',
+            'peerLabel', 'peerFingerprint', 'topicSummary', 'classifierMode',
+            'dataScope', 'proposedNextAction', 'targetOpportunityRevision', 'triageReason',
+            'direction', 'threadRef', 'lastOutboundAt', 'lastInboundAt',
+            'replyState', 'collateralIntent',
+            'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'intake_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'intake_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'intake_channel_valid',
+          kind: 'enum_in',
+          field: 'channel',
+          values: ['wechat', 'feishu_im', 'feishu_mail', 'gmail'],
+          onFailure: 'quarantine_row',
+        },
+        {
+          name: 'intake_triage_state_valid',
+          kind: 'enum_in',
+          field: 'triageState',
+          values: ['ingested', 'signal_submitted', 'decision_escalated', 'archived_noise'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'intake_confidence_range', kind: 'range', field: 'confidence', min: 0, max: 100, onFailure: 'quarantine_row' },
+        { name: 'intake_non_empty_batch', kind: 'row_count_bounds', minRows: 1, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'schedule-events-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'ScheduleEventSource',
+    scheduleIntervalSeconds: 3600,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'schedules',
+      inputs: [{ alias: 'schedules', connectionName: 'schedule-events-csv' }],
+      steps: [
+        {
+          id: 'norm_schedule_keys',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'eventKind', trim: true, lowercase: true },
+            { field: 'status', trim: true, lowercase: true },
+            { field: 'sourceChannel', trim: true, lowercase: true },
+            { field: 'calendarSyncState', trim: true, lowercase: true },
+          ],
+        },
+        {
+          id: 'dedup_schedule_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_schedule_id',
+        },
+        {
+          id: 'clean_schedule_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
+            'location', 'agendaSummary', 'sourceChannel',
+            'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+            'dataScope', 'dedupeKey',
+            'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'sched_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'sched_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'sched_status_valid',
+          kind: 'enum_in',
+          field: 'status',
+          values: ['tentative', 'confirmed', 'synced', 'completed', 'cancelled'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'sched_quarantine_guard', kind: 'row_count_bounds', minRows: 0, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'meeting-minutes-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'MeetingMinutesSource',
+    scheduleIntervalSeconds: 3600,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'minutes',
+      inputs: [{ alias: 'minutes', connectionName: 'meeting-minutes-csv' }],
+      steps: [
+        {
+          id: 'norm_minutes_keys',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'kind', trim: true, lowercase: true },
+          ],
+        },
+        {
+          id: 'dedup_minutes_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_minutes_evidence_id',
+        },
+        {
+          id: 'clean_minutes_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'kind', 'meetingFollowThroughStatus',
+            'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
+            'sourceSystem', 'sourceId', 'confirmationState', 'notes',
+            'matchedOrganizationId', 'matchedOpportunityId',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'minutes_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'minutes_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'minutes_kind_valid',
+          kind: 'enum_in',
+          field: 'kind',
+          values: ['meeting_minutes', 'outreach_activity'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'minutes_quarantine_guard', kind: 'row_count_bounds', minRows: 0, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'sales-assets-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'SalesAssetSource',
+    scheduleIntervalSeconds: 10800,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'assets',
+      inputs: [{ alias: 'assets', connectionName: 'sales-assets-csv' }],
+      steps: [
+        {
+          id: 'norm_asset_keys',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'assetKind', trim: true, lowercase: true },
+            { field: 'reuseScope', trim: true, lowercase: true },
+            { field: 'status', trim: true, lowercase: true },
+          ],
+        },
+        {
+          id: 'dedup_asset_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_sales_asset_id',
+        },
+        {
+          id: 'clean_asset_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
+            'canonicalRef', 'description',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'asset_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'asset_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'asset_kind_valid',
+          kind: 'enum_in',
+          field: 'assetKind',
+          values: ['sales_collateral', 'pitch_deck_template'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'asset_non_empty_batch', kind: 'row_count_bounds', minRows: 1, maxQuarantineRatio: 0.2, onFailure: 'abort_build' },
+      ],
+    },
+  },
+];
+
+const report = {
+  connections: [],
+  snapshots: {},
+  pipelines: [],
+  builds: [],
+  schedules: [],
+};
+
+// Step 1: Register & probe all 3 Data Connections + capture immutable SHA-256 InputSnapshots
+for (const spec of CONNECTIONS) {
+  const reg = await ensureConnection(spec);
+  const probe = await svc('probe_data_connection', { connectionName: spec.name });
+  const snap = await svc('capture_input_snapshot', { connectionName: spec.name });
+  report.connections.push({
+    name: spec.name,
+    status: reg.status,
+    datasource: spec.datasource,
+    probedColumns: probe.schema?.columns?.length ?? 0,
+    probedRows: probe.rowCount,
+  });
+  report.snapshots[spec.name] = {
+    id: snap.id,
+    rowCount: snap.rowCount,
+    sha256: snap.contentSha256?.slice(0, 16),
+  };
+}
+
+// Step 2: Register immutable Pipelines, preview, run live builds, and configure Foundry worker sync schedules
+for (const pSpec of PIPELINES) {
+  const { scheduleIntervalSeconds, ...registerBody } = pSpec;
+  const reg = await ensurePipeline(registerBody);
+  const pipeline = reg.pipeline;
+  const primaryAlias = pSpec.definition.primaryInput;
+  const connName = pSpec.definition.inputs[0].connectionName;
+  const snapId = report.snapshots[connName].id;
+
+  const preview = await svc('preview_pipeline', {
+    pipelineId: pipeline.id,
+    inputSnapshots: { [primaryAlias]: snapId },
+    mode: 'full',
+    sampleLimit: 5,
+  });
+
+  const build = await svc('run_pipeline', {
+    pipelineId: pipeline.id,
+    inputSnapshots: { [primaryAlias]: snapId },
+    mode: 'full',
+  });
+
+  const schedule = await svc('configure_pipeline_sync_schedule', {
+    pipelineId: pipeline.id,
+    intervalSeconds: scheduleIntervalSeconds,
+    mode: 'full',
+    enabled: true,
+    startImmediately: false,
+    skipUnchanged: true,
+  });
+
+  report.pipelines.push({
+    name: pipeline.name,
+    version: pipeline.version,
+    id: pipeline.id,
+    status: reg.status,
+    targetDatasource: pipeline.targetDatasource,
+  });
+  report.builds.push({
+    pipeline: pipeline.name,
+    buildId: build.id,
+    state: build.state,
+    previewSampleCount: preview.samples?.length ?? preview.emittedSamples?.length ?? 0,
+    inputRows: build.inputRows,
+    emittedRows: build.emittedRows,
+    mergedRows: build.mergedRows,
+    droppedRows: build.droppedRows,
+    quarantinedRows: build.quarantinedRows,
+    conservationOk: build.inputRows === (build.emittedRows + build.mergedRows + build.droppedRows + build.quarantinedRows),
+    indexTxIds: build.indexTxIds,
+    expectationsPassed: (build.expectationReport || []).every((e) => e.passed),
+  });
+  report.schedules.push({
+    pipeline: pipeline.name,
+    scheduleId: schedule.id,
+    intervalSeconds: schedule.intervalSeconds,
+    mode: schedule.mode,
+    enabled: schedule.enabled,
+    nextRunAt: schedule.nextRunAt,
+  });
+}
+
+console.log(JSON.stringify(report, null, 2));

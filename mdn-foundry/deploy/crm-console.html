@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MDNCompany CRM 驾驶舱 · Operation Front v0.7.2</title>
+<style>
+  :root {
+    --bg: #0c0e12;
+    --surface: #141820;
+    --surface-2: #1c222d;
+    --border: #273040;
+    --text: #e8edf5;
+    --muted: #8b97ab;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --green: #10b981;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a855f7;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.5;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 28px; border-bottom: 1px solid var(--border); background: var(--surface);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-badge {
+    background: linear-gradient(135deg, #3b82f6, #6366f1); color: #fff;
+    font-weight: 700; font-size: 12px; padding: 4px 10px; border-radius: 6px; letter-spacing: .5px;
+  }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  .brand small { color: var(--muted); font-size: 12px; display: block; }
+  .header-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+    padding: 7px 14px; border-radius: 7px; font-size: 13px; font-weight: 500; cursor: pointer;
+    transition: all .15s ease;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-success { background: var(--green); border-color: var(--green); color: #052e16; font-weight: 600; }
+  .btn-success:hover { filter: brightness(1.08); }
+  .btn-danger { background: transparent; border-color: #7f1d1d; color: #fca5a5; }
+  .btn-danger:hover { background: #7f1d1d; color: #fff; }
+  .btn-sm { padding: 4px 10px; font-size: 12px; }
+  .container { max-width: 1280px; margin: 0 auto; padding: 24px 28px 64px; }
+  .auth-banner {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 18px; margin-bottom: 18px; display: flex; justify-content: space-between;
+    align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  .auth-badges { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 22px; }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .tabs { display: flex; gap: 8px; border-bottom: 1px solid var(--border); margin-bottom: 20px; flex-wrap: wrap; }
+  .tab {
+    padding: 10px 16px; cursor: pointer; color: var(--muted); font-size: 14px; font-weight: 500;
+    border-bottom: 2px solid transparent; transition: color .15s;
+  }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px; margin-bottom: 14px;
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+  .card-title { font-size: 15px; font-weight: 600; }
+  .pill {
+    display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill-blue { background: rgba(59,130,246,.16); border-color: rgba(59,130,246,.4); color: #93c5fd; }
+  .pill-green { background: rgba(16,185,129,.16); border-color: rgba(16,185,129,.4); color: #6ee7b7; }
+  .pill-amber { background: rgba(245,158,11,.16); border-color: rgba(245,158,11,.4); color: #fcd34d; }
+  .pill-purple { background: rgba(168,85,247,.16); border-color: rgba(168,85,247,.4); color: #d8b4fe; }
+  .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  input, textarea, select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+  }
+  textarea { min-height: 110px; resize: vertical; }
+  .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
+  .track-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  @media (max-width: 960px) { .track-grid { grid-template-columns: 1fr; } .field-grid { grid-template-columns: 1fr; } }
+  .track-col { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+  .track-col h3 { margin: 0 0 12px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; }
+  .opp-item {
+    background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; margin-bottom: 10px;
+  }
+  .opp-name { font-weight: 600; font-size: 13.5px; margin-bottom: 4px; }
+  .opp-meta { font-size: 12px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .empty { text-align: center; padding: 40px 20px; color: var(--muted); font-size: 14px; }
+  .toast {
+    position: fixed; bottom: 24px; right: 24px; background: #1e293b; border: 1px solid var(--accent);
+    color: #fff; padding: 12px 18px; border-radius: 8px; font-size: 13px; display: none; z-index: 50;
+    box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0,0,0,.68); display: none;
+    align-items: center; justify-content: center; z-index: 40; padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 520px; background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 22px; box-shadow: 0 18px 48px rgba(0,0,0,.55);
+  }
+  .modal h2 { margin: 0 0 8px; font-size: 16px; }
+  .modal p { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  a { color: #60a5fa; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-badge">MDNCompany v0.7.2</span>
+    <div>
+      <h1>Operation Front · CRM 驾驶舱</h1>
+      <small>Foundry 原生 Machinery + Automate 驱动 · 双人复核鉴权模式（sessionStorage 隔离）</small>
+    </div>
+  </div>
+  <div class="header-actions">
+    <span id="last-sync" style="font-size:12px;color:var(--muted);">等待鉴权...</span>
+    <button class="btn" onclick="openAuthModal()">会话凭证</button>
+    <button class="btn" onclick="loadDashboard()">刷新数据</button>
+    <a class="btn" href="/workbench/" target="_blank">Foundry Workbench</a>
+  </div>
+</header>
+
+<div class="container">
+  <div class="auth-banner">
+    <div class="auth-badges">
+      <span id="badge-op" class="pill pill-amber">Operator 凭证：未设置</span>
+      <span id="badge-rev" class="pill">Reviewer 凭证：未设置（审阅 Scenario 时需单独输入）</span>
+    </div>
+    <div style="display:flex;gap:8px;">
+      <button class="btn btn-sm btn-primary" onclick="openAuthModal()">配置凭证</button>
+      <button class="btn btn-sm btn-danger" onclick="clearTokens()">清除会话凭证</button>
+    </div>
+  </div>
+
+  <div class="kpis" id="kpi-row"></div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="approvals" onclick="switchTab('approvals')">今日待拍板队列</div>
+    <div class="tab" data-tab="tracks" onclick="switchTab('tracks')">分轨道商机看板</div>
+    <div class="tab" data-tab="outreach" onclick="switchTab('outreach')">外部外联追踪</div>
+    <div class="tab" data-tab="decks" onclick="switchTab('decks')">定制 Deck 与物料</div>
+    <div class="tab" data-tab="machinery" onclick="switchTab('machinery')">Machinery 调度与触达库</div>
+  </div>
+
+  <div id="tab-approvals" class="panel active"></div>
+  <div id="tab-tracks" class="panel"></div>
+  <div id="tab-outreach" class="panel"></div>
+  <div id="tab-decks" class="panel"></div>
+  <div id="tab-machinery" class="panel"></div>
+</div>
+
+<div id="auth-modal" class="modal-backdrop">
+  <div class="modal">
+    <h2>配置本地会话凭证（仅存于 sessionStorage）</h2>
+    <p>所有 <code>/api/crm/*</code> 接口均强制 Bearer 鉴权。Operator 凭证用于读取看板与操作 ExternalDispatch；Reviewer 凭证独立用于审阅/批准/驳回 Scenario，关闭标签页后自动清空。</p>
+    <div style="margin-bottom:12px;">
+      <label>Operator Bearer Token（必填）</label>
+      <input id="input-op-token" type="password" autocomplete="off" placeholder="输入 operator token">
+    </div>
+    <div style="margin-bottom:14px;">
+      <label>Reviewer Bearer Token（可选，审阅 Scenario 时必填）</label>
+      <input id="input-rev-token" type="password" autocomplete="off" placeholder="输入 operator-reviewer token">
+    </div>
+    <div class="card-actions">
+      <button class="btn btn-primary" onclick="saveTokens()">保存并加载看板</button>
+      <button class="btn" onclick="closeAuthModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const STORAGE_KEYS = {
+  operator: 'mdn_crm_operator_token',
+  reviewer: 'mdn_crm_reviewer_token',
+};
+
+let STATE = null;
+
+function getOpToken() {
+  return (sessionStorage.getItem(STORAGE_KEYS.operator) || '').trim();
+}
+function getRevToken() {
+  return (sessionStorage.getItem(STORAGE_KEYS.reviewer) || '').trim();
+}
+function updateAuthBadges() {
+  const opEl = document.getElementById('badge-op');
+  const revEl = document.getElementById('badge-rev');
+  if (getOpToken()) {
+    opEl.textContent = 'Operator 凭证：已配置';
+    opEl.className = 'pill pill-green';
+  } else {
+    opEl.textContent = 'Operator 凭证：未设置';
+    opEl.className = 'pill pill-amber';
+  }
+  if (getRevToken()) {
+    revEl.textContent = 'Reviewer 凭证：已配置（双人复核就绪）';
+    revEl.className = 'pill pill-blue';
+  } else {
+    revEl.textContent = 'Reviewer 凭证：未设置（审阅 Scenario 时需单独输入）';
+    revEl.className = 'pill';
+  }
+}
+
+function openAuthModal() {
+  document.getElementById('input-op-token').value = getOpToken();
+  document.getElementById('input-rev-token').value = getRevToken();
+  document.getElementById('auth-modal').classList.add('open');
+}
+function closeAuthModal() {
+  document.getElementById('auth-modal').classList.remove('open');
+}
+async function saveTokens() {
+  const op = document.getElementById('input-op-token').value.trim();
+  const rev = document.getElementById('input-rev-token').value.trim();
+  if (!op) {
+    toast('请先填写 Operator Token', true);
+    return;
+  }
+  sessionStorage.setItem(STORAGE_KEYS.operator, op);
+  if (rev) sessionStorage.setItem(STORAGE_KEYS.reviewer, rev);
+  else sessionStorage.removeItem(STORAGE_KEYS.reviewer);
+  updateAuthBadges();
+  closeAuthModal();
+  await loadDashboard();
+}
+function clearTokens() {
+  sessionStorage.removeItem(STORAGE_KEYS.operator);
+  sessionStorage.removeItem(STORAGE_KEYS.reviewer);
+  STATE = null;
+  updateAuthBadges();
+  document.getElementById('last-sync').textContent = '凭证已清除';
+  document.getElementById('kpi-row').innerHTML = '';
+  document.getElementById('tab-approvals').innerHTML = '<div class="card"><div class="empty">已清除会话凭证，请重新配置 Operator Token 后刷新。</div></div>';
+  toast('已清除当前标签页中的会话凭证');
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? '#ef4444' : '#10b981';
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 4200);
+}
+function switchTab(id) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === id));
+  document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + id));
+}
+
+function buildAuthHeaders({ requireReviewer = false, includeOptionalReviewer = false } = {}) {
+  const op = getOpToken();
+  if (!op) {
+    openAuthModal();
+    throw new Error('请先配置 Operator Bearer Token');
+  }
+  const headers = { Authorization: `Bearer ${op}` };
+  const rev = getRevToken();
+  if (requireReviewer) {
+    if (!rev) {
+      openAuthModal();
+      throw new Error('Scenario 审阅操作需要单独配置 Reviewer Bearer Token');
+    }
+    headers['X-Reviewer-Authorization'] = `Bearer ${rev}`;
+  } else if (includeOptionalReviewer && rev) {
+    headers['X-Reviewer-Authorization'] = `Bearer ${rev}`;
+  }
+  return headers;
+}
+
+async function apiPost(path, body, opts = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...buildAuthHeaders(opts),
+  };
+  const r = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  let d = {};
+  try { d = await r.json(); } catch {}
+  if (r.status === 401 || r.status === 403) {
+    openAuthModal();
+  }
+  if (!r.ok) throw new Error(d.error || `请求失败 (HTTP ${r.status})`);
+  return d;
+}
+
+async function loadDashboard() {
+  updateAuthBadges();
+  try {
+    const headers = buildAuthHeaders({ includeOptionalReviewer: true });
+    const r = await fetch('/api/crm/dashboard', { headers });
+    let d = {};
+    try { d = await r.json(); } catch {}
+    if (r.status === 401 || r.status === 403) {
+      openAuthModal();
+      throw new Error(d.error || `鉴权失败 (HTTP ${r.status})`);
+    }
+    if (!r.ok) throw new Error(d.error || `加载失败 (HTTP ${r.status})`);
+    STATE = d;
+    document.getElementById('last-sync').textContent = '更新于 ' + new Date(STATE.generatedAt).toLocaleTimeString('zh-CN');
+    renderKpis();
+    renderApprovals();
+    renderTracks();
+    renderOutreach();
+    renderDecks();
+    renderMachinery();
+  } catch (err) {
+    toast('加载失败: ' + err.message, true);
+  }
+}
+
+function renderKpis() {
+  const s = STATE.summary;
+  const items = [
+    { label: '待审阅提案 (Scenario)', val: STATE.reviewerAuthenticated ? s.pendingReviews : '需 Reviewer 凭证', color: s.pendingReviews > 0 ? 'var(--amber)' : 'var(--green)' },
+    { label: '待发对外草稿', val: s.pendingDispatches, color: s.pendingDispatches > 0 ? 'var(--amber)' : 'var(--text)' },
+    { label: 'B2B 客户商机', val: s.activeClientSalesOpps, color: 'var(--accent)' },
+    { label: '生态/融资轨道', val: s.activePartnerOpps + s.activeVcOpps, color: 'var(--purple)' },
+    { label: '外部外联追踪中', val: s.activeOutreachThreads, color: 'var(--green)' },
+    { label: 'Machinery 规则/审视', val: `${s.machineryDwellRules} / ${s.machineryReviews}`, color: 'var(--text)' },
+  ];
+  document.getElementById('kpi-row').innerHTML = items.map(k =>
+    `<div class="kpi"><div class="kpi-label">${k.label}</div><div class="kpi-val" style="color:${k.color};font-size:${typeof k.val === 'string' && k.val.length > 8 ? '16px' : '26px'}">${k.val}</div></div>`
+  ).join('');
+}
+
+function renderApprovals() {
+  const root = document.getElementById('tab-approvals');
+  const reviews = STATE.pendingReviews || [];
+  const dispatches = STATE.pendingDispatches || [];
+  const decisions = STATE.decisions || [];
+  let html = '';
+
+  if (!STATE.reviewerAuthenticated) {
+    html += `<div class="card"><div class="empty">当前仅以 Operator 身份登录，未加载待审阅 Scenario 列表。如需审阅或批准 Scenario，请点击上方「配置凭证」补充 Reviewer Token。</div></div>`;
+  } else if (reviews.length === 0 && dispatches.length === 0) {
+    html += `<div class="card"><div class="empty">当前待审阅 Scenario 与待发邮件队列已清空，Machinery 正在后台持续监控外联与商机节奏。</div></div>`;
+  }
+
+  reviews.forEach((rv, i) => {
+    const disp = rv.stagedDispatch;
+    const p = disp?.parsedPayload || {};
+    const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
+    const deck = rv.stagedDeck;
+    html += `
+      <div class="card" id="sc-card-${i}">
+        <div class="card-head">
+          <div>
+            <span class="pill pill-amber">${esc(rv.name)}</span>
+            <div class="card-title" style="margin-top:6px;">${esc(disp?.properties?.targetSummary || deck?.properties?.name || rv.id)}</div>
+          </div>
+          <span class="pill">rev ${rv.revision}</span>
+        </div>
+        ${deck ? `<div style="margin-bottom:10px;font-size:13px;">定制物料预览：<a href="/generated-decks/${esc(deck.id)}.html" target="_blank">打开定制 Pitch Deck / 公司介绍 HTML →</a></div>` : ''}
+        ${disp ? `
+          <div class="field-grid">
+            <div>
+              <label>收件人邮箱（留空则自动按本地触达库解析）</label>
+              <input id="sc-to-${i}" value="${esc(toVal)}" placeholder="例如 client@company.com">
+            </div>
+            <div>
+              <label>发送渠道 / 动作</label>
+              <select id="sc-conn-${i}">
+                <option value="feishu_mail" ${disp.properties.connector === 'feishu_mail' ? 'selected' : ''}>飞书邮件 (feishu_mail)</option>
+                <option value="gws_gmail" ${disp.properties.connector === 'gws_gmail' ? 'selected' : ''}>Gmail (gws_gmail)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label>邮件主题</label>
+            <input id="sc-subj-${i}" value="${esc(p.subject || '')}">
+          </div>
+          <div style="margin-top:8px;">
+            <label>邮件正文（可直接修改后发送）</label>
+            <textarea id="sc-body-${i}">${esc(p.body || '')}</textarea>
+          </div>
+        ` : `<pre style="font-size:12px;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(rv.objects.map(o => ({type:o.type,id:o.id,note:o.properties?.consultationNote||o.properties?.triageOutcome})), null, 2))}</pre>`}
+        <div class="card-actions">
+          ${disp
+            ? `<button class="btn btn-success" onclick="approveScenario(${i}, 'send')">✓ 双人复核批准并发送</button>
+               <button class="btn" onclick="approveScenario(${i}, 'draft')">批准并存草稿箱</button>`
+            : `<button class="btn btn-success" onclick="approveScenario(${i}, 'merge_only')">✓ 批准合入账本</button>`}
+          <button class="btn btn-danger" onclick="rejectScenario(${i})">✕ 驳回</button>
+        </div>
+      </div>`;
+  });
+
+  dispatches.forEach((d, i) => {
+    const p = d.parsedPayload || {};
+    const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
+    html += `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <span class="pill pill-blue">待发对外动作 · ${esc(d.connector)} / ${esc(d.operation)}</span>
+            <div class="card-title" style="margin-top:6px;">${esc(d.targetSummary || d.id)}</div>
+          </div>
+          <span class="pill">${esc(d.status)}</span>
+        </div>
+        ${d.dispatchReceipt ? `<div style="font-size:12px;color:#fca5a5;margin-bottom:8px;">上次执行回执：${esc(d.dispatchReceipt)}</div>` : ''}
+        <div class="field-grid">
+          <div><label>收件人邮箱</label><input id="dp-to-${i}" value="${esc(toVal)}" placeholder="client@company.com"></div>
+          <div><label>主题</label><input id="dp-subj-${i}" value="${esc(p.subject || '')}"></div>
+        </div>
+        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>
+        <div class="card-actions">
+          <button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
+          <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>
+          <button class="btn btn-danger" onclick="rejectStandaloneDispatch('${esc(d.id)}')">✕ 驳回</button>
+        </div>
+      </div>`;
+  });
+
+  if (decisions.length > 0) {
+    html += `<div class="card"><div class="card-title" style="margin-bottom:10px;">待拍板业务决策（${decisions.length} 项）</div>
+      <table><thead><tr><th>事项</th><th>摘要</th><th style="width:110px;">操作</th></tr></thead><tbody>` +
+      decisions.map(d => `<tr>
+        <td><strong>${esc(d.name)}</strong><div style="font-size:11px;color:var(--muted);">${esc(d.affectedScope)}</div></td>
+        <td style="font-size:12px;color:var(--muted);">${esc((d.question || '').slice(0, 140))}</td>
+        <td><button class="btn btn-sm" onclick="closeDecision('${esc(d.id)}', ${d.revision})">标记已处理</button></td>
+      </tr>`).join('') + `</tbody></table></div>`;
+  }
+  root.innerHTML = html;
+}
+
+async function approveScenario(idx, mode) {
+  const rv = STATE.pendingReviews[idx];
+  const disp = rv.stagedDispatch;
+  const body = { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot, mode };
+  if (disp) {
+    body.dispatchId = disp.id;
+    const toRaw = document.getElementById('sc-to-' + idx)?.value.trim();
+    body.editedConnector = document.getElementById('sc-conn-' + idx)?.value;
+    body.editedPayload = {
+      ...(toRaw ? { to: toRaw.split(/[,;\s]+/).filter(Boolean) } : {}),
+      subject: document.getElementById('sc-subj-' + idx)?.value,
+      body: document.getElementById('sc-body-' + idx)?.value,
+    };
+  }
+  try {
+    await apiPost('/api/crm/approve-and-send', body, { requireReviewer: true });
+    toast(mode === 'send' ? '已批准并触发自动发送（已接入 OutreachThread 追踪）' : '已批准完成');
+    await loadDashboard();
+  } catch (err) {
+    toast('操作失败: ' + err.message, true);
+  }
+}
+
+async function rejectScenario(idx) {
+  const rv = STATE.pendingReviews[idx];
+  try {
+    await apiPost('/api/crm/reject', { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot }, { requireReviewer: true });
+    toast('已驳回该 Scenario');
+    await loadDashboard();
+  } catch (err) {
+    toast('驳回失败: ' + err.message, true);
+  }
+}
+
+async function approveStandaloneDispatch(idx, mode) {
+  const d = STATE.pendingDispatches[idx];
+  const toRaw = document.getElementById('dp-to-' + idx)?.value.trim();
+  try {
+    await apiPost('/api/crm/approve-and-send', {
+      dispatchId: d.id,
+      mode,
+      editedPayload: {
+        ...(toRaw ? { to: toRaw.split(/[,;\s]+/).filter(Boolean) } : {}),
+        subject: document.getElementById('dp-subj-' + idx)?.value,
+        body: document.getElementById('dp-body-' + idx)?.value,
+      },
+    });
+    toast(mode === 'send' ? '已批准并直接发送！' : '已写入草稿箱！');
+    await loadDashboard();
+  } catch (err) {
+    toast('发送失败: ' + err.message, true);
+  }
+}
+
+async function rejectStandaloneDispatch(dispatchId) {
+  try {
+    await apiPost('/api/crm/reject', { dispatchId });
+    toast('已驳回对外动作单');
+    await loadDashboard();
+  } catch (err) {
+    toast('驳回失败: ' + err.message, true);
+  }
+}
+
+async function closeDecision(decisionId, revision) {
+  try {
+    await apiPost('/api/crm/resolve-decision', { decisionId, revision });
+    toast('已关闭该待决事项');
+    await loadDashboard();
+  } catch (err) {
+    toast('操作失败: ' + err.message, true);
+  }
+}
+
+function renderTracks() {
+  const t = STATE.opportunitiesByTrack;
+  const cols = [
+    { key: 'client_sales', title: 'B2B 客户销售主漏斗', badge: 'pill-blue' },
+    { key: 'partner_ecosystem', title: '生态 / 渠道 / 供应链伙伴', badge: 'pill-green' },
+    { key: 'fundraising_vc', title: '融资 / 投资人关系', badge: 'pill-purple' },
+  ];
+  document.getElementById('tab-tracks').innerHTML = `<div class="track-grid">` + cols.map(c => {
+    const items = t[c.key] || [];
+    return `<div class="track-col">
+      <h3><span>${c.title}</span><span class="pill ${c.badge}">${items.length}</span></h3>
+      ${items.length === 0 ? '<div class="empty">暂无活跃项目</div>' : items.map(o => `
+        <div class="opp-item">
+          <div class="opp-name">${esc(o.name)}</div>
+          <div class="opp-meta">阶段：<strong>${esc(o.stage)}</strong>${o.nextActionDue ? ` · 下次动作：${esc(o.nextActionDue.slice(0,10))}` : ''}</div>
+          ${o.nextAction ? `<div class="opp-meta" style="margin-top:4px;">${esc(o.nextAction.slice(0,90))}</div>` : ''}
+        </div>
+      `).join('')}
+    </div>`;
+  }).join('') + `</div>`;
+}
+
+function renderOutreach() {
+  const rows = STATE.outreachThreads || [];
+  document.getElementById('tab-outreach').innerHTML = `<div class="card">
+    <div class="card-title" style="margin-bottom:12px;">外部外联会话追踪（由 Foundry Machinery 自动监控 D+3 / D+5 未回）</div>
+    ${rows.length === 0 ? '<div class="empty">暂无活跃外部外联线程</div>' : `
+    <table><thead><tr><th>客户/对象</th><th>渠道</th><th>主题</th><th>状态</th><th>最近发件</th><th>跟进轮次</th></tr></thead><tbody>` +
+    rows.map(r => `<tr>
+      <td><strong>${esc(r.peerLabel)}</strong></td>
+      <td><span class="pill">${esc(r.channel)}</span></td>
+      <td>${esc(r.subject)}</td>
+      <td><span class="pill ${r.replyState==='replied'?'pill-green':r.replyState==='follow_up_due'?'pill-amber':'pill-blue'}">${esc(r.replyState)}</span></td>
+      <td style="font-size:12px;color:var(--muted);">${esc((r.lastOutboundAt||'').slice(0,16).replace('T',' '))}</td>
+      <td>${r.followUpAttemptCount}</td>
+    </tr>`).join('') + `</tbody></table>`}
+  </div>`;
+}
+
+function renderDecks() {
+  const rows = STATE.collateralRequests || [];
+  document.getElementById('tab-decks').innerHTML = `<div class="card">
+    <div class="card-title" style="margin-bottom:12px;">定制公司介绍 / Pitch Deck 产物</div>
+    ${rows.length === 0 ? '<div class="empty">暂无定制物料记录</div>' : `
+    <table><thead><tr><th>名称</th><th>类型</th><th>状态</th><th>预览</th></tr></thead><tbody>` +
+    rows.map(c => `<tr>
+      <td><strong>${esc(c.name)}</strong></td>
+      <td><span class="pill">${esc(c.collateralKind)}</span></td>
+      <td><span class="pill pill-amber">${esc(c.status)}</span></td>
+      <td><a href="${esc(c.previewUrl)}" target="_blank">打开 HTML 预览 →</a></td>
+    </tr>`).join('') + `</tbody></table>`}
+  </div>`;
+}
+
+function renderMachinery() {
+  const m = STATE.machinery;
+  const vault = STATE.vault || [];
+  document.getElementById('tab-machinery').innerHTML = `
+    <div class="card">
+      <div class="card-title" style="margin-bottom:10px;">Foundry 原生 Machinery 停留超时规则（${m.dwellRules.length} 条在线）</div>
+      <table><thead><tr><th>规则名</th><th>监控 ProcessLog</th><th>触发状态</th><th>停留阈值</th></tr></thead><tbody>
+      ${m.dwellRules.map(r => `<tr>
+        <td><strong>${esc(r.name)}</strong></td>
+        <td>${esc(r.process?.type)}</td>
+        <td><span class="pill pill-blue">${esc(r.process?.to)}</span></td>
+        <td>${Math.round((r.process?.dwellSeconds||0)/3600)} 小时</td>
+      </tr>`).join('')}
+      </tbody></table>
+    </div>
+    <div class="card">
+      <div class="card-title" style="margin-bottom:10px;">本地受控触达库（0600 Vault · 仅发信执行时解析，永不进大模型）</div>
+      <div class="field-grid" style="margin-bottom:12px;">
+        <div><label>联系人 / 客户名</label><input id="v-name" placeholder="例如：示例客户 张总"></div>
+        <div><label>验证邮箱</label><input id="v-email" placeholder="name@company.com"></div>
+      </div>
+      <button class="btn btn-primary btn-sm" onclick="saveVaultContact()">+ 保存触达邮箱</button>
+      <table style="margin-top:14px;"><thead><tr><th>姓名/简称</th><th>邮箱</th><th>来源</th></tr></thead><tbody>
+      ${vault.map(v => `<tr><td>${esc(v.name)}</td><td><code>${esc(v.email)}</code></td><td style="font-size:12px;color:var(--muted);">${esc(v.source)}</td></tr>`).join('')}
+      </tbody></table>
+    </div>`;
+}
+
+async function saveVaultContact() {
+  const name = document.getElementById('v-name').value.trim();
+  const email = document.getElementById('v-email').value.trim();
+  if (!email) return toast('请填写邮箱地址', true);
+  try {
+    await apiPost('/api/crm/vault', { name, email });
+    toast('已写入本地 0600 触达库');
+    await loadDashboard();
+  } catch (err) {
+    toast('保存失败: ' + err.message, true);
+  }
+}
+
+updateAuthBadges();
+if (getOpToken()) {
+  loadDashboard();
+} else {
+  openAuthModal();
+}
+</script>
+</body>
+</html>

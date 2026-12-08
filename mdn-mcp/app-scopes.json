@@ -1,7 +1,7 @@
 {
-  "schemaVersion": "2.1.0",
+  "schemaVersion": "2.2.0",
   "architecture": "palantir-omcp",
-  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.3.0 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization.",
+  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.7.0 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization. External dispatch approval/execution actions remain excluded so no remote agent can bypass human approval.",
   "ontologies": {
     "company": {
       "id": "MDNCompany",
@@ -24,7 +24,11 @@
         "ProjectSummary",
         "CommercialMilestone",
         "ScheduleEvent",
-        "CommunicationIntake"
+        "CommunicationIntake",
+        "OutreachThread",
+        "SalesCollateralRequest",
+        "ExternalDispatch",
+        "OntologyScenario"
       ],
       "exposedQueries": [
         "GetExecutiveOverview",
@@ -34,7 +38,17 @@
         "ListActiveOpportunities",
         "ListPendingAcceptances",
         "ListOwnedProductsAndAssets",
-        "ListUpcomingCompanySchedules"
+        "ListUpcomingCompanySchedules",
+        "ListOutreachThreads",
+        "GetOutreachFollowUpContext",
+        "ListSalesCollateralRequests",
+        "GetSalesCollateralContext",
+        "ListPendingCommunicationIntakes",
+        "GetCommunicationIntakeContext",
+        "ListExternalDispatches",
+        "AnalyzeCrmPipelineHygiene",
+        "GeneratePreMeetingBrief",
+        "GetMeetingFollowThroughContext"
       ],
       "restrictedQueries": [
         "GetExecutiveOverviewIncludingRestricted"
@@ -49,15 +63,54 @@
         "UpdateOrganizationProfile",
         "RegisterPerson",
         "UpdatePersonProfile",
+        "LinkCrmRelationships",
         "RecordOpportunity",
         "AdvanceOpportunityStage",
         "UpdateOpportunityDetails",
+        "SubmitCrmSalesSignal",
         "RecordWorkItem",
         "UpdateWorkItemStatus",
+        "RecordDependency",
+        "ResolveDependency",
         "RecordDecision",
         "ResolveDecision",
-        "RecordCompanyScheduleEvent",
-        "UpdateScheduleEventStatus"
+        "RecordEvidence",
+        "UpdateScheduleEventStatus",
+        "UpsertOutreachThread",
+        "RequestSalesCollateral",
+        "ProposeOutreachFollowUp",
+        "ProposeTailoredSalesCollateral",
+        "ProposePostMeetingFollowThrough",
+        "UpdateExternalDispatchDraft",
+        "MarkSalesCollateralDelivered",
+        "SubmitScenarioReview",
+        "SubmitScenarioReviewForMerge"
+      ],
+      "semanticIndexes": [
+        {
+          "name": "EvidenceNotesEmbedding",
+          "type": "Evidence",
+          "property": "notes",
+          "description": "证据备注 / evidence notes"
+        },
+        {
+          "name": "CommIntakeTopicEmbedding",
+          "type": "CommunicationIntake",
+          "property": "topicSummary",
+          "description": "沟通线索主题摘要 / intake topic summary"
+        },
+        {
+          "name": "OpportunityNextActionEmbedding",
+          "type": "Opportunity",
+          "property": "nextAction",
+          "description": "商机下一步 / opportunity next action"
+        },
+        {
+          "name": "OutreachSummaryEmbedding",
+          "type": "OutreachThread",
+          "property": "lastMessageSummary",
+          "description": "外联最近消息摘要 / outreach last message summary"
+        }
       ]
     },
     "personal": {
@@ -77,7 +130,9 @@
         "Task",
         "Event",
         "Subscription",
-        "MediaWatchItem"
+        "MediaWatchItem",
+        "ExternalSyncRecord",
+        "OntologyScenario"
       ],
       "exposedQueries": [
         "GetPersonalDailyBriefing",
@@ -91,6 +146,8 @@
         "ListTasks",
         "ListSubscriptions",
         "ListMediaWatchItems",
+        "ListPersonalSchedules",
+        "ListExternalSyncRecords",
         "MatchActiveEventsAndCommitments",
         "AnalyzeEventContextAndImpact",
         "AnalyzeStaleBacklog"
@@ -105,8 +162,7 @@
         "StatePreference",
         "ReviewCandidatePreference",
         "UpsertMatter",
-        "ArchiveMatter",
-        "CompleteMatter",
+        "RecordInteraction",
         "RecordDecision",
         "RevokeDecision",
         "RetractEvidence",
@@ -118,13 +174,11 @@
         "StartTask",
         "CompleteTask",
         "DropTask",
-        "BatchArchiveTasks",
         "ScheduleEvent",
         "ConfirmEvent",
         "RescheduleEvent",
         "CancelEvent",
         "CompleteEvent",
-        "CompleteEventIfPast",
         "UpsertSubscription",
         "FlagSubscriptionPaymentFailure",
         "RequestSubscriptionCancellation",
@@ -133,7 +187,33 @@
         "UpsertMediaWatchItem",
         "UpdateMediaWatchStatus",
         "RequestSelfSync",
-        "StageExternalSync"
+        "StageExternalSync",
+        "SubmitScenarioReview",
+        "SubmitScenarioReviewForMerge",
+        "ArchiveMatter",
+        "CompleteMatter",
+        "BatchArchiveTasks",
+        "CompleteEventIfPast"
+      ],
+      "semanticIndexes": [
+        {
+          "name": "MatterSummaryEmbedding",
+          "type": "Matter",
+          "property": "currentSummary",
+          "description": "事项当前摘要 / matter current summary"
+        },
+        {
+          "name": "DecisionStatementEmbedding",
+          "type": "Decision",
+          "property": "decisionStatement",
+          "description": "决策陈述 / decision statement"
+        },
+        {
+          "name": "CommitmentTitleEmbedding",
+          "type": "Commitment",
+          "property": "title",
+          "description": "承诺标题 / commitment title"
+        }
       ]
     }
   }

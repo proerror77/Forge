@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { resolveDefaultFoundryEngineDir } from '../workshop/solution-package.mjs';
+import { constantTimeTokenEqual, extractBearerToken, mountCrmConsoleRoutes } from './crm-console-api.mjs';
+
+function loadExpress() {
+  try {
+    const engineDir = resolveDefaultFoundryEngineDir();
+    const req = createRequire(resolve(engineDir, '../../package.json'));
+    return req('express');
+  } catch {
+    return createRequire(import.meta.url)('express');
+  }
+}
+
+const OP_TOKEN = 'test_operator_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+const REV_TOKEN = 'test_reviewer_token_bbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+
+async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } = {}) {
+  const express = loadExpress();
+  const homeDir = mkdtempSync(join(tmpdir(), 'mdn-crm-api-test-'));
+  const gatewayCalls = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const authHeader = init.headers?.Authorization || init.headers?.authorization || '';
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    gatewayCalls.push({ path: parsed.pathname, authHeader, body });
+
+    let responseData = { items: [] };
+    if (parsed.pathname === '/ontology/services/pending_scenario_reviews') {
+      responseData = { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
+    } else if (parsed.pathname === '/ontology/services/inspect_scenario_review') {
+      responseData = {
+        id: 'sc-1',
+        name: 'Test Proposal',
+        revision: 1,
+        snapshot: 'snap-1',
+        objects: [{ ref: { type: 'ExternalDispatch', id: 'disp-1' }, properties: { status: 'pending_approval', operation: 'mail_send', payloadJson: '{}' } }],
+      };
+    } else if (parsed.pathname === '/ontology/services/approve_scenario_review') {
+      responseData = { status: 'approved', id: body.id };
+    } else if (parsed.pathname === '/ontology/services/reject_scenario_review') {
+      responseData = { status: 'rejected', id: body.id };
+    } else if (parsed.pathname === '/ontology/query' && body?.query?.type === 'ExternalDispatch') {
+      responseData = {
+        items: [
+          {
+            ref: { type: 'ExternalDispatch', id: 'disp-1' },
+            revision: 2,
+            properties: { status: 'pending_approval', operation: 'mail_send', connector: 'feishu_mail', payloadJson: '{}' },
+          },
+        ],
+      };
+    } else if (parsed.pathname === '/ontology/actions') {
+      responseData = { status: 'ok', action: body.action };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify(responseData),
+    };
+  };
+
+  const app = express();
+  const server = http.createServer(app);
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  const { port } = server.address();
+
+  mountCrmConsoleRoutes(app, {
+    homeDir,
+    port,
+    tokensDoc: {
+      tokens: {
+        operator: { token: opToken },
+        'operator-reviewer': { token: revToken },
+      },
+    },
+    express,
+    fetchImpl: mockFetch,
+    ownerFeishuUserId: 'ou_test_owner',
+  });
+
+  return {
+    port,
+    baseUrl: `http://127.0.0.1:${port}`,
+    gatewayCalls,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise(r => server.close(r));
+      rmSync(homeDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('constantTimeTokenEqual & extractBearerToken handle valid/invalid inputs safely', () => {
+  assert.equal(constantTimeTokenEqual('abc123', 'abc123'), true);
+  assert.equal(constantTimeTokenEqual('abc123', 'abc124'), false);
+  assert.equal(constantTimeTokenEqual('short', 'much-longer-token'), false);
+  assert.equal(constantTimeTokenEqual('', ''), false);
+  assert.equal(extractBearerToken('Bearer tok_123'), 'tok_123');
+  assert.equal(extractBearerToken('bearer   tok_456  '), 'tok_456');
+  assert.equal(extractBearerToken('Basic abc'), null);
+  assert.equal(extractBearerToken(''), null);
+});
+
+test('All /api/crm/* routes reject unauthenticated and invalid Bearer requests with HTTP 401', async t => {
+  const h = await startCrmTestServer();
+  t.after(() => h.close());
+
+  const endpoints = [
+    ['GET', '/api/crm/dashboard', undefined],
+    ['POST', '/api/crm/approve-and-send', { scenarioId: 'sc-1' }],
+    ['POST', '/api/crm/reject', { scenarioId: 'sc-1' }],
+    ['POST', '/api/crm/resolve-decision', { decisionId: 'dec-1', revision: 1 }],
+    ['POST', '/api/crm/vault', { email: 'user@example.com', name: 'Test' }],
+    ['POST', '/api/crm/decision-card', { key: 'a'.repeat(40), disposition: 'no_action', messageId: 'om_1', chatId: 'oc_1' }],
+  ];
+
+  for (const [method, path, body] of endpoints) {
+    const res = await fetch(`${h.baseUrl}${path}`, {
+      method,
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    assert.equal(res.status, 401, `${method} ${path} unauthenticated must return 401`);
+    assert.match(res.headers.get('www-authenticate') || '', /Bearer/i);
+
+    const badTokRes = await fetch(`${h.baseUrl}${path}`, {
+      method,
+      headers: {
+        Authorization: 'Bearer invalid_token_value',
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    assert.equal(badTokRes.status, 401, `${method} ${path} invalid token must return 401`);
+  }
+
+  assert.equal(h.gatewayCalls.length, 0, 'Unauthenticated requests must make zero upstream gateway calls');
+});
+
+test('Strict dual-identity separation: operator-only never injects revToken or approves/rejects scenarios', async t => {
+  const h = await startCrmTestServer();
+  t.after(() => h.close());
+
+  // 1. Operator-only GET /api/crm/dashboard returns 200 with reviewerAuthenticated=false and ZERO revToken calls
+  const dashRes = await fetch(`${h.baseUrl}/api/crm/dashboard`, {
+    headers: { Authorization: `Bearer ${OP_TOKEN}` },
+  });
+  assert.equal(dashRes.status, 200);
+  const dash = await dashRes.json();
+  assert.equal(dash.reviewerAuthenticated, false);
+  assert.deepEqual(dash.pendingReviews, []);
+  assert.equal(
+    h.gatewayCalls.some(c => c.authHeader.includes(REV_TOKEN)),
+    false,
+    'Operator-only dashboard must NEVER inject revToken',
+  );
+
+  // 2. Operator-only POST /api/crm/approve-and-send (with scenarioId) must be rejected 403
+  h.gatewayCalls.length = 0;
+  const opOnlyApprove = await fetch(`${h.baseUrl}/api/crm/approve-and-send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OP_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1', dispatchId: 'disp-1', mode: 'send' }),
+  });
+  assert.equal(opOnlyApprove.status, 403);
+  assert.equal(h.gatewayCalls.length, 0, 'Operator-only approve-and-send must make zero gateway calls');
+
+  // 3. Reusing opToken in X-Reviewer-Authorization must ALSO be rejected 403
+  const spoofRevApprove = await fetch(`${h.baseUrl}/api/crm/approve-and-send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OP_TOKEN}`,
+      'X-Reviewer-Authorization': `Bearer ${OP_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1', dispatchId: 'disp-1', mode: 'send' }),
+  });
+  assert.equal(spoofRevApprove.status, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+
+  // 4. Operator-only POST /api/crm/reject on scenarioId must be rejected 403
+  const opOnlyReject = await fetch(`${h.baseUrl}/api/crm/reject`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OP_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1' }),
+  });
+  assert.equal(opOnlyReject.status, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+
+  // 5. Two-person POST /api/crm/approve-and-send with BOTH opToken and revToken succeeds with separated tokens
+  const dualApprove = await fetch(`${h.baseUrl}/api/crm/approve-and-send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OP_TOKEN}`,
+      'X-Reviewer-Authorization': `Bearer ${REV_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1', dispatchId: 'disp-1', mode: 'send' }),
+  });
+  assert.equal(dualApprove.status, 200);
+  const scenarioCall = h.gatewayCalls.find(c => c.path === '/ontology/services/approve_scenario_review');
+  const dispatchCall = h.gatewayCalls.find(c => c.path === '/ontology/actions' && c.body?.action === 'ApproveExternalDispatch');
+  assert.equal(scenarioCall?.authHeader, `Bearer ${REV_TOKEN}`, 'Scenario approval must use verified revToken');
+  assert.equal(dispatchCall?.authHeader, `Bearer ${OP_TOKEN}`, 'ExternalDispatch approval must use verified opToken');
+
+  // 6. Reviewer-only Authorization works for scenario-only reject, but is denied operator-only routes
+  h.gatewayCalls.length = 0;
+  const revReject = await fetch(`${h.baseUrl}/api/crm/reject`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${REV_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1' }),
+  });
+  assert.equal(revReject.status, 200);
+  assert.equal(
+    h.gatewayCalls.find(c => c.path === '/ontology/services/reject_scenario_review')?.authHeader,
+    `Bearer ${REV_TOKEN}`,
+  );
+
+  const revDashboard = await fetch(`${h.baseUrl}/api/crm/dashboard`, {
+    headers: { Authorization: `Bearer ${REV_TOKEN}` },
+  });
+  assert.equal(revDashboard.status, 403);
+});
+
+test('Cross-origin Origin, Sec-Fetch-Site, Referer, and DNS rebinding Host headers are rejected with HTTP 403', async t => {
+  const h = await startCrmTestServer();
+  t.after(() => h.close());
+
+  const evilOrigin = await fetch(`${h.baseUrl}/api/crm/dashboard`, {
+    headers: { Authorization: `Bearer ${OP_TOKEN}`, Origin: 'https://evil.example' },
+  });
+  assert.equal(evilOrigin.status, 403);
+
+  const crossSiteFetch = await fetch(`${h.baseUrl}/api/crm/dashboard`, {
+    headers: { Authorization: `Bearer ${OP_TOKEN}`, 'Sec-Fetch-Site': 'cross-site' },
+  });
+  assert.equal(crossSiteFetch.status, 403);
+
+  const evilReferer = await fetch(`${h.baseUrl}/api/crm/dashboard`, {
+    headers: { Authorization: `Bearer ${OP_TOKEN}`, Referer: 'https://evil.example/phish' },
+  });
+  assert.equal(evilReferer.status, 403);
+
+  // DNS rebinding Host header check via raw http.request
+  const rebindStatus = await new Promise((resolveStatus, rejectErr) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: h.port,
+        path: '/api/crm/dashboard',
+        method: 'GET',
+        headers: { Host: `evil.example:${h.port}`, Authorization: `Bearer ${OP_TOKEN}` },
+      },
+      res => {
+        res.resume();
+        res.on('end', () => resolveStatus(res.statusCode));
+      },
+    );
+    req.on('error', rejectErr);
+    req.end();
+  });
+  assert.equal(rebindStatus, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+});
+
+test('Fail-closed misconfiguration: identical operator and reviewer tokens refuse reviewer actions', async t => {
+  const h = await startCrmTestServer({ opToken: OP_TOKEN, revToken: OP_TOKEN });
+  t.after(() => h.close());
+
+  const res = await fetch(`${h.baseUrl}/api/crm/approve-and-send`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OP_TOKEN}`,
+      'X-Reviewer-Authorization': `Bearer ${OP_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ scenarioId: 'sc-1', mode: 'merge_only' }),
+  });
+  assert.equal(res.status, 403);
+});

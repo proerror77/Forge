@@ -1,0 +1,582 @@
+#!/usr/bin/env node
+/**
+ * MDNCompany v0.7.0 Thin Read-Only Auxiliary Pipeline Input Extractor
+ *
+ * Strictly READ-ONLY toward MDNCompany Ontology (ZERO Action writes!):
+ *   1. `schedule_events.csv`  -> Feishu Calendar (`lark-cli calendar +agenda`) company meetings + existing ScheduleEvents
+ *   2. `meeting_minutes.csv`  -> Feishu Minutes (`lark-cli minutes +search/+detail`) + recently completed client meetings + existing Evidence
+ *   3. `sales_assets.csv`     -> Local `~/Documents/Forge/sales/` sales collateral & Pitch Deck templates (SHA-256 versioned)
+ *
+ * Consumed natively by Foundry D1 Pipelines (`schedule-events-pipeline`, `meeting-minutes-pipeline`, `sales-assets-pipeline`)
+ * with SHA-256 InputSnapshots, Data Expectations, Normalization, Indexing (`user_wins`) & Lineage.
+ */
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
+
+const execFileAsync = promisify(execFile);
+const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+const OUTPUT_DIR = resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(HOME, 'pipeline-inputs'));
+function resolveSalesDir() {
+  if (process.env.FORGE_SALES_DIR) return resolve(process.env.FORGE_SALES_DIR);
+  if (process.env.MDN_FORGE_SALES_DIR) return resolve(process.env.MDN_FORGE_SALES_DIR);
+  const relativeSalesDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../sales');
+  if (existsSync(relativeSalesDir)) return relativeSalesDir;
+  return join(homedir(), 'Documents', 'Forge', 'sales');
+}
+const SALES_DIR = resolveSalesDir();
+const GATEWAY_URL = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+
+function loadOperatorToken() {
+  const direct = (process.env.FOUNDRY_DEV_TOKEN || process.env.EIGOS_DEV_TOKEN || '').trim();
+  if (direct) return direct;
+  const raw = readFileSync(join(HOME, 'env'), 'utf8');
+  const m = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
+  if (!m) throw new Error('FOUNDRY_DEV_TOKEN not found');
+  return m[1].trim();
+}
+
+// Fallback while Feishu's completion events are not subscribed. Use this
+// existing read-only transport, not another daemon. A Foundry D1 schedule
+// independently ingests this bounded snapshot and decides whether to act.
+export async function extractBoundFeishuCompletions(token, configIds = null) {
+  const ids = [...new Set(String(configIds ?? process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS ?? '').split(',')
+    .map(x => x.trim()).filter(id=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(id)))];
+  if (!ids.length) return null;
+  if (ids.length > 10 || !/^http:\/\/127\.0\.0\.1:\d+$/.test(GATEWAY_URL)) throw new Error('Exact WorkItem pilot required');
+  const query = async where => {
+    const r=await fetch(GATEWAY_URL+'/ontology/query',{
+      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify({query:{type:'WorkItem',where,limit:2}}),signal:AbortSignal.timeout(4000),
+    });
+    if(!r.ok) throw new Error('Foundry WorkItem read failed');
+    return (await r.json()).items ?? [];
+  };
+  const records=[];
+  for(const id of ids) {
+    const [row] = await query({id});
+    const guid=String(row?.properties?.sourceId || '');
+    if (row?.ref?.id!==id || row.properties?.sourceSystem!=='feishu_task' ||
+        !['todo','in_progress','blocked'].includes(row.properties?.status) ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(guid)) continue;
+    const matches=await query({sourceSystem:'feishu_task',sourceId:guid});
+    if(matches.length!==1 || matches[0].ref?.id!==id) continue;
+    const {stdout}=await execFileAsync('lark-cli',['task','tasks','get','--as','user','--params',
+      JSON.stringify({task_guid:guid}),'--format','json'],{env:buildAugmentedEnv(),timeout:8000,maxBuffer:1024*1024});
+    const result=JSON.parse(stdout);
+    const task=result?.data?.task;
+    if(result?.ok!==true || task?.guid?.toLowerCase()!==guid || !/^\d{1,16}$/.test(String(task.completed_at ?? ''))) {
+      throw new Error('Bound Feishu task not verified');
+    }
+    if (Number(task.completed_at)===0) continue;
+    const eventDigest=createHash('sha256').update(JSON.stringify(['feishu-exact-read',guid,task.completed_at])).digest('hex');
+    records.push({id:'feishu-task-signal-'+eventDigest,name:'飞书原待办完成状态待核对',workItemId:id,taskGuid:guid,eventDigest});
+  }
+  const path=join(OUTPUT_DIR,'feishu_task_completion_signals.csv');
+  writeCsvAtomic(path,['id','name','taskGuid','workItemId','eventDigest'],records);
+  return {rows:records.length,scopedWorkItems:ids.length};
+}
+
+function csvCell(val) {
+  if (val === null || val === undefined) return '';
+  const str = typeof val === 'string' ? val : String(val);
+  if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+  return str;
+}
+
+function writeCsvAtomic(filePath, headers, rows) {
+  const lines = [headers.join(',')];
+  for (const row of rows) {
+    lines.push(headers.map((h) => csvCell(row[h])).join(','));
+  }
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, lines.join('\n') + '\n', 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+async function queryAllObjects(token, type) {
+  const items = [];
+  let cursor;
+  for (let page = 0; page < 50; page++) {
+    const res = await fetch(`${GATEWAY_URL}/ontology/query`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } }),
+    });
+    if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
+    const data = await res.json();
+    const batch = Array.isArray(data.items) ? data.items : [];
+    items.push(...batch);
+    const next = data.nextCursor ?? data.cursor;
+    if (!next || next === cursor || batch.length === 0) break;
+    cursor = next;
+  }
+  return items;
+}
+
+async function queryLink(token, targetType, fromRef, linkName) {
+  const res = await fetch(`${GATEWAY_URL}/ontology/query`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: { type: targetType, from: { object: fromRef, link: linkName } } }),
+  });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return Array.isArray(data.items) ? data.items : [];
+}
+
+function matchOrganizationByText(text, orgs) {
+  const lower = String(text || '').toLowerCase();
+  if (!lower) return null;
+  for (const org of orgs) {
+    if (['internal', 'vendor'].includes(org.properties?.orgRole)) continue;
+    const names = [org.properties?.name, ...(Array.isArray(org.properties?.aliases) ? org.properties.aliases : [])]
+      .map((s) => String(s || '').trim())
+      .filter((s) => s.length >= 2);
+    if (names.some((n) => lower.includes(n.toLowerCase()))) return org;
+  }
+  return null;
+}
+
+const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人/i;
+const SALES_ASSET_CATALOG = [
+  {
+    id: 'asset-sales-pitch-deck-v12',
+    file: 'pitch-deck-v12.html',
+    name: 'Operation Front 客户 Pitch Deck 标准模板（中文 v12）',
+    assetKind: 'pitch_deck_template',
+    version: 'v12.0',
+    description: 'ManDoNothing CI 视觉体系 8 页客户 Pitch Deck 标准 HTML 模板，作为自动生成行业定制版 Pitch Deck 的母版。',
+  },
+  {
+    id: 'asset-sales-pitch-deck-en',
+    file: 'pitch-deck-en.html',
+    name: 'Operation Front Client Pitch Deck Template (EN)',
+    assetKind: 'pitch_deck_template',
+    version: 'v1.0',
+    description: 'English client Pitch Deck HTML template for overseas / bilingual prospects.',
+  },
+  {
+    id: 'asset-sales-00-pitch-deck-client',
+    file: '00-pitch-deck-client.md',
+    name: '客户 Pitch Deck 核心叙事脚本（00-pitch-deck-client）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '面向企业 CTO/VP/CEO 的核心价值主张、问题诊断与转型路线叙事文档。',
+  },
+  {
+    id: 'asset-sales-01-capability-sheet',
+    file: '01-capability-sheet.md',
+    name: 'Operation Front 能力单页（01-capability-sheet）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: 'ManDoNothing 企业 AI 研发导入核心能力与服务边界单页介绍。',
+  },
+  {
+    id: 'asset-sales-02-proposal-structure',
+    file: '02-proposal-deck-structure.md',
+    name: '客户定制方案 Deck 结构蓝图（02-proposal-deck-structure）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '用于针对具体客户痛点组织定制化售前方案与汇报 Deck 的标准结构框架。',
+  },
+  {
+    id: 'asset-sales-03-deliverables-matrix',
+    file: '03-deliverables-matrix.md',
+    name: '交付物与验收标准矩阵（03-deliverables-matrix）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '各阶段明确交付物清单、控制框架与验收标准说明。',
+  },
+  {
+    id: 'asset-sales-05-pilot-package',
+    file: '05-pilot-package-sheet.md',
+    name: '首期试点方案单页（05-pilot-package-sheet）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '低门槛首期试点包（Pilot Package）范围、周期、团队配置与产出物说明。',
+  },
+  {
+    id: 'asset-sales-06-commercial-faq',
+    file: '06-commercial-faq.md',
+    name: '商务与安全治理 FAQ（06-commercial-faq）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '常见客户商务、数据安全、模型治理与 ROI 口径问答素材。',
+  },
+  {
+    id: 'asset-sales-07-six-systems',
+    file: '07-six-systems-client-brief.md',
+    name: '六大 AI 研发治理体系客户简报（07-six-systems-client-brief）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '面向客户管理层的六大体系精简版说明材料。',
+  },
+  {
+    id: 'asset-sales-08-rd-transformation',
+    file: '08-ai-native-rd-transformation.md',
+    name: 'AI-Native 研发体系深度转型白皮书（08-ai-native-rd-transformation）',
+    assetKind: 'sales_collateral',
+    version: 'v1.0',
+    description: '深度方法论白皮书，用于 D+7 价值跟进或技术高管深度沟通。',
+  },
+];
+
+function parseFeishuIso(val) {
+  if (!val) return null;
+  if (typeof val === 'object') {
+    if (val.timestamp) {
+      const n = Number(val.timestamp);
+      return Number.isFinite(n) ? new Date(n > 1e11 ? n : n * 1000).toISOString() : null;
+    }
+    if (val.date) return `${val.date}T09:00:00+08:00`;
+  }
+  const s = String(val).trim();
+  if (/^\d{10,13}$/.test(s)) {
+    const n = Number(s);
+    return new Date(n > 1e11 ? n : n * 1000).toISOString();
+  }
+  const ms = Date.parse(s);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+export async function extractAuxPipelineInputs() {
+  const token = loadOperatorToken();
+  const env = buildAugmentedEnv(process.env);
+  const warnings = [];
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+
+  const [orgs, opps, existingSchedules, existingEvidences] = await Promise.all([
+    queryAllObjects(token, 'Organization'),
+    queryAllObjects(token, 'Opportunity'),
+    queryAllObjects(token, 'ScheduleEvent').catch(() => []),
+    queryAllObjects(token, 'Evidence').catch(() => []),
+  ]);
+
+  const oppByOrgId = new Map();
+  for (const opp of opps) {
+    if (['won', 'lost'].includes(opp.properties?.stage)) continue;
+    const orgsForOpp = await queryLink(token, 'Organization', opp.ref, 'organization').catch(() => []);
+    const orgId = orgsForOpp[0]?.ref?.id;
+    if (orgId && !oppByOrgId.has(orgId)) oppByOrgId.set(orgId, opp);
+  }
+
+  // =========================================================================
+  // 1. schedule_events.csv (Feishu Calendar + existing ScheduleEvents)
+  // =========================================================================
+  const scheduleHeaders = [
+    'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
+    'location', 'agendaSummary', 'sourceChannel',
+    'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+    'dataScope', 'dedupeKey',
+    'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+  ];
+  const scheduleById = new Map();
+  for (const sc of existingSchedules) {
+    const p = sc.properties ?? {};
+    const id = String(p.id || sc.ref?.id || '').trim();
+    if (!id) continue;
+    scheduleById.set(id, {
+      id,
+      name: p.name ?? '',
+      eventKind: p.eventKind ?? 'client_meeting',
+      status: p.status ?? 'confirmed',
+      startAt: p.startAt ?? '',
+      endAt: p.endAt ?? '',
+      location: p.location ?? '',
+      agendaSummary: p.agendaSummary ?? '',
+      sourceChannel: p.sourceChannel ?? 'feishu_im',
+      externalCalendarProvider: p.externalCalendarProvider ?? '',
+      externalCalendarEventId: p.externalCalendarEventId ?? '',
+      calendarSyncState: p.calendarSyncState ?? 'synced',
+      dataScope: p.dataScope ?? 'company_internal',
+      dedupeKey: p.dedupeKey ?? id,
+      ownerPersonId: p.ownerPersonId ?? 'person-sonic',
+      matchedOrganizationId: p.matchedOrganizationId ?? '',
+      matchedOpportunityId: p.matchedOpportunityId ?? '',
+      sourceSystem: p.sourceSystem ?? 'feishu_calendar',
+      sourceId: p.sourceId ?? id,
+      sourceVersion: p.sourceVersion ?? `rev-${sc.revision ?? 1}`,
+      occurredAt: p.occurredAt ?? p.startAt ?? new Date().toISOString(),
+      confirmationState: p.confirmationState ?? 'confirmed',
+    });
+  }
+
+  let feishuCalCount = 0;
+  try {
+    const startIso = new Date(Date.now() - 7 * 86400_000).toISOString();
+    const endIso = new Date(Date.now() + 14 * 86400_000).toISOString();
+    const { stdout } = await execFileAsync(
+      'lark-cli',
+      ['calendar', '+agenda', '--as', 'user', '--start', startIso, '--end', endIso, '--format', 'json'],
+      { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    const parsed = JSON.parse(stdout.trim());
+    const events = parsed?.data?.items ?? parsed?.items ?? parsed?.data?.events ?? [];
+    for (const ev of events) {
+      const summary = String(ev.summary || ev.title || '').trim();
+      const desc = String(ev.description || '').trim();
+      if (!summary || PERSONAL_CALENDAR_RE.test(`${summary} ${desc}`)) continue;
+      if (String(ev.status || '').toLowerCase() === 'cancelled') continue;
+
+      const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);
+      const endAt = parseFeishuIso(ev.end_time || ev.end || ev.endTime);
+      if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) continue;
+
+      const extId = String(ev.event_id || ev.id || '').trim();
+      if (!extId) continue;
+
+      const matchedOrg = matchOrganizationByText(`${summary} ${desc}`, orgs);
+      const matchedOpp = matchedOrg ? oppByOrgId.get(matchedOrg.ref.id) : null;
+      const dedupeKey = `feishu-cal:${extId}`;
+      const id = 'sched-' + createHash('sha256').update(dedupeKey).digest('hex').slice(0, 24);
+      const isCompleted = Date.parse(endAt) < Date.now();
+      const eventKind = matchedOrg
+        ? (/demo|演示|原型/i.test(summary) ? 'sales_demo' : /交付|评审|验收/i.test(summary) ? 'delivery_review' : 'client_meeting')
+        : (/伙伴|合作|生态/i.test(summary) ? 'partner_sync' : /出差|航班|高铁/i.test(summary) ? 'travel_business' : 'internal_meeting');
+
+      const safeName = desensitizeIntakeText(summary, 300, '公司日程');
+      const safeLoc = ev.location?.name ? desensitizeIntakeText(String(ev.location.name), 200, '') : '';
+      const safeAgenda = desc ? desensitizeIntakeText(desc, 1200, '') : '';
+      const version = createHash('sha256').update(JSON.stringify([safeName, startAt, endAt, safeLoc, safeAgenda])).digest('hex').slice(0, 16);
+
+      scheduleById.set(id, {
+        id,
+        name: safeName,
+        eventKind,
+        status: isCompleted ? 'completed' : 'synced',
+        startAt,
+        endAt,
+        location: safeLoc,
+        agendaSummary: safeAgenda,
+        sourceChannel: 'feishu_im',
+        externalCalendarProvider: 'feishu_primary',
+        externalCalendarEventId: extId,
+        calendarSyncState: 'synced',
+        dataScope: 'company_internal',
+        dedupeKey,
+        ownerPersonId: 'person-sonic',
+        matchedOrganizationId: matchedOrg?.ref?.id ?? '',
+        matchedOpportunityId: matchedOpp?.ref?.id ?? '',
+        sourceSystem: 'feishu_calendar',
+        sourceId: extId,
+        sourceVersion: `fcal:${version}`,
+        occurredAt: startAt,
+        confirmationState: 'confirmed',
+      });
+      feishuCalCount += 1;
+    }
+  } catch (err) {
+    warnings.push(`feishu calendar read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
+  }
+
+  const scheduleRows = [...scheduleById.values()];
+  const scheduleCsvPath = join(OUTPUT_DIR, 'schedule_events.csv');
+  writeCsvAtomic(scheduleCsvPath, scheduleHeaders, scheduleRows);
+
+  // =========================================================================
+  // 2. meeting_minutes.csv (Feishu Minutes + completed client schedules + existing meeting Evidence)
+  // =========================================================================
+  const minutesHeaders = [
+    'id', 'name', 'kind', 'meetingFollowThroughStatus',
+    'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
+    'sourceSystem', 'sourceId', 'confirmationState', 'notes',
+    'matchedOrganizationId', 'matchedOpportunityId',
+  ];
+  const minutesById = new Map();
+
+  // Seed with existing meeting_minutes / schedule-completion Evidence rows (preserving followThroughStatus)
+  for (const ev of existingEvidences) {
+    const p = ev.properties ?? {};
+    if (!['meeting_minutes'].includes(p.kind) && !['feishu_minutes', 'mdn_schedule_completion'].includes(p.sourceSystem)) {
+      continue;
+    }
+    const id = String(p.id || ev.ref?.id || '').trim();
+    if (!id) continue;
+    minutesById.set(id, {
+      id,
+      name: p.name ?? '',
+      kind: p.kind ?? 'meeting_minutes',
+      meetingFollowThroughStatus: p.meetingFollowThroughStatus ?? '',
+      sourceRef: p.sourceRef ?? `evidence:${id}`,
+      sourceVersion: p.sourceVersion ?? `ev-rev-${ev.revision ?? 1}`,
+      occurredAt: p.occurredAt ?? new Date().toISOString(),
+      recordedAt: p.recordedAt ?? p.occurredAt ?? new Date().toISOString(),
+      sourceSystem: p.sourceSystem ?? 'feishu_minutes',
+      sourceId: p.sourceId ?? id,
+      confirmationState: p.confirmationState ?? 'confirmed',
+      notes: p.notes ?? '',
+      matchedOrganizationId: p.matchedOrganizationId ?? '',
+      matchedOpportunityId: p.matchedOpportunityId ?? '',
+    });
+  }
+
+  let newMinutesCount = 0;
+  try {
+    const startDate = new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10);
+    const { stdout } = await execFileAsync(
+      'lark-cli',
+      ['minutes', '+search', '--as', 'user', '--start', startDate, '--page-size', '20', '--format', 'json'],
+      { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    const parsed = JSON.parse(stdout.trim());
+    const items = parsed?.data?.items ?? [];
+    for (const m of items) {
+      const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
+      if (!tokenKey) continue;
+      const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
+      if (minutesById.has(evId)) continue;
+
+      let summaryText = '';
+      let todoText = '';
+      try {
+        const detOut = await execFileAsync(
+          'lark-cli',
+          ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
+          { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+        );
+        const det = JSON.parse(detOut.stdout.trim());
+        const entry = Array.isArray(det?.data?.items) ? det.data.items[0] : (det?.data ?? det);
+        summaryText = typeof entry?.summary === 'string' ? entry.summary : JSON.stringify(entry?.summary ?? '');
+        todoText = Array.isArray(entry?.todos) ? entry.todos.map((t) => t.content || t.title || '').filter(Boolean).join('；') : '';
+      } catch (err) {
+        warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
+      }
+
+      const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
+      const matchedOrg = matchOrganizationByText(`${title} ${summaryText} ${todoText}`, orgs);
+      if (!matchedOrg) continue;
+      const matchedOpp = oppByOrgId.get(matchedOrg.ref.id) ?? null;
+      const occurredAt = m.create_time
+        ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
+        : new Date().toISOString();
+      const notes = desensitizeIntakeText(
+        `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
+        1800,
+        title,
+      );
+      minutesById.set(evId, {
+        id: evId,
+        name: desensitizeIntakeText(`[客户会议纪要] ${title}`, 300, `[客户会议纪要] ${matchedOrg.properties.name}`),
+        kind: 'meeting_minutes',
+        meetingFollowThroughStatus: 'pending',
+        sourceRef: `feishu-minute:${tokenKey}`,
+        sourceVersion: `min:${createHash('sha256').update(notes).digest('hex').slice(0, 12)}`,
+        occurredAt,
+        recordedAt: new Date().toISOString(),
+        sourceSystem: 'feishu_minutes',
+        sourceId: tokenKey,
+        confirmationState: 'confirmed',
+        notes,
+        matchedOrganizationId: matchedOrg.ref.id,
+        matchedOpportunityId: matchedOpp?.ref?.id ?? '',
+      });
+      newMinutesCount += 1;
+    }
+  } catch (err) {
+    warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
+  }
+
+  // Also emit recently completed external client schedules as outreach_activity Evidence
+  const nowMs = Date.now();
+  let completedSchedEvCount = 0;
+  for (const sc of scheduleRows) {
+    if (!['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
+    if (sc.status === 'cancelled' || !sc.matchedOrganizationId) continue;
+    const endMs = Date.parse(sc.endAt || sc.startAt || 0);
+    if (!Number.isFinite(endMs) || endMs > nowMs || nowMs - endMs > 14 * 86400_000) continue;
+    const evId = `ev-cal-${createHash('sha256').update(sc.id).digest('hex').slice(0, 20)}`;
+    if (minutesById.has(evId)) continue;
+    minutesById.set(evId, {
+      id: evId,
+      name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
+      kind: 'outreach_activity',
+      meetingFollowThroughStatus: '',
+      sourceRef: `schedule:${sc.id}`,
+      sourceVersion: `sched:${sc.sourceVersion}`,
+      occurredAt: new Date(endMs).toISOString(),
+      recordedAt: new Date().toISOString(),
+      sourceSystem: 'mdn_schedule_completion',
+      sourceId: sc.id,
+      confirmationState: 'confirmed',
+      notes: desensitizeIntakeText(`客户日程已结束（${sc.startAt} ~ ${sc.endAt}），由 D1 Pipeline 自动回写接触留痕。`, 500),
+      matchedOrganizationId: sc.matchedOrganizationId,
+      matchedOpportunityId: sc.matchedOpportunityId,
+    });
+    completedSchedEvCount += 1;
+  }
+
+  const minutesRows = [...minutesById.values()];
+  const minutesCsvPath = join(OUTPUT_DIR, 'meeting_minutes.csv');
+  writeCsvAtomic(minutesCsvPath, minutesHeaders, minutesRows);
+
+  // =========================================================================
+  // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, SHA-256 versioned)
+  // =========================================================================
+  const assetHeaders = [
+    'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
+    'canonicalRef', 'description',
+    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+  ];
+  const assetRows = [];
+  const nowIso = new Date().toISOString();
+  for (const item of SALES_ASSET_CATALOG) {
+    const fullPath = join(SALES_DIR, item.file);
+    if (!existsSync(fullPath)) continue;
+    const fileSha = createHash('sha256').update(readFileSync(fullPath)).digest('hex').slice(0, 16);
+    assetRows.push({
+      id: item.id,
+      name: item.name,
+      assetKind: item.assetKind,
+      version: item.version,
+      reuseScope: 'client_reusable',
+      status: 'active',
+      canonicalRef: fullPath,
+      description: item.description,
+      sourceSystem: 'forge_sales_repo',
+      sourceId: item.file,
+      sourceVersion: fileSha,
+      occurredAt: nowIso,
+      confirmationState: 'confirmed',
+    });
+  }
+  const assetCsvPath = join(OUTPUT_DIR, 'sales_assets.csv');
+  writeCsvAtomic(assetCsvPath, assetHeaders, assetRows);
+
+  let taskCompletionSignals = null;
+  try { taskCompletionSignals = await extractBoundFeishuCompletions(token); }
+  catch { warnings.push('Bound Feishu task status unverified; no new completion snapshot'); }
+  return {
+    status: 'extracted',
+    readOnlyOntologyMode: true,
+    outputDir: OUTPUT_DIR,
+    files: {
+      schedule_events: { path: scheduleCsvPath, rows: scheduleRows.length, feishuCalendarExtracted: feishuCalCount },
+      meeting_minutes: { path: minutesCsvPath, rows: minutesRows.length, newMinutes: newMinutesCount, completedScheduleEvidences: completedSchedEvCount },
+      sales_assets: { path: assetCsvPath, rows: assetRows.length },
+      ...(taskCompletionSignals ? { feishu_task_completion_signals: taskCompletionSignals } : {}),
+    },
+    warnings,
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  let summary;
+  if (process.argv.includes('--task-completions-only')) {
+    const path = join(HOME,'state','feishu-task-inbound-allowlist.json');
+    if (!existsSync(path)) summary = {status:'disabled',taskCompletionSignals:null};
+    else {
+      const config = JSON.parse(readFileSync(path,'utf8'));
+      if (!Array.isArray(config.workItems) || config.workItems.some(x=>typeof x!=='string')) throw new Error('Invalid bounded WorkItem configuration');
+      mkdirSync(OUTPUT_DIR,{recursive:true});
+      summary = {status:'extracted',taskCompletionSignals:await extractBoundFeishuCompletions(loadOperatorToken(),config.workItems.join(','))};
+    }
+  } else summary = await extractAuxPipelineInputs();
+  console.log(JSON.stringify(summary, null, 2));
+}

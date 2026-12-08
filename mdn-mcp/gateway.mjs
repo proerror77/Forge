@@ -1,9 +1,10 @@
 import { createServer } from 'node:http';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createOAuth21Controller } from './oauth21.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -11,6 +12,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const VALID_ROLES = Object.freeze(['viewer', 'reviewer', 'operator']);
 export const VALID_ONTOLOGIES = Object.freeze(['company', 'personal']);
 export const DEFAULT_RESTRICTED_QUERIES = Object.freeze(['GetExecutiveOverviewIncludingRestricted']);
+const SCENARIO_SUBMISSION_ACTIONS = new Set(['SubmitScenarioReview', 'SubmitScenarioReviewForMerge']);
 
 const VALID_ROLE_SET = new Set(VALID_ROLES);
 const VALID_ONTOLOGY_SET = new Set(VALID_ONTOLOGIES);
@@ -31,11 +33,14 @@ const SERVER_INSTRUCTIONS = [
   'Palantir Ontology MCP (OMCP) Gateway for MDN (`MDNCompany` + `PersonalLife`).',
   'Architecture: Business-consumption OMCP only — strongly-typed domain Query Function tools, strongly-typed governed Action Type tools, and App-Scoped Object Read tools.',
   'Effective Permission Model: Caller Permission ∩ App Scope ∩ Upstream Authorization (fail-closed, non-escalating).',
-  'Namespaces (physically isolated PostgreSQL schemas & Foundry gateways):',
-  '- `company_*`: MDNCompany 0.3.0 (organizations, people, opportunities, projects, commitments, deliverables, milestones, decisions, company schedules).',
-  '- `personal_*`: PersonalLife 1.0.0 (people, multi-context relationships, preferences, matters, interactions, decisions, evidence, bidirectional commitments, tasks, events).',
+  'Namespaces (separate PostgreSQL schemas & Foundry gateways; call `mdn_ontology_overview` for live versions):',
+  '- `company_*`: MDNCompany (organizations, people, opportunities, outreach threads, sales collateral, projects, commitments, deliverables, milestones, decisions, company schedules, external dispatches, scenarios).',
+  '- `personal_*`: PersonalLife (people, multi-context relationships, preferences, matters, interactions, decisions, evidence, bidirectional commitments, tasks, events, subscriptions, media watch).',
   'Call `mdn_whoami` to verify caller identity (`clientId`, `role`, `ontologies`) or `mdn_ontology_overview` to inspect authorized ObjectTypes and compiled Query/Action tools.',
-  'Prefer dedicated typed Query tools (e.g. `company_GetExecutiveOverview`, `personal_GetPersonalDailyBriefing`) and typed Action tools (e.g. `personal_ScheduleEvent`, `company_AdvanceOpportunityStage`) directly.',
+  'Prefer dedicated typed Query tools (e.g. `company_GetExecutiveOverview`, `personal_GetPersonalDailyBriefing`) and typed Action tools (e.g. `personal_ScheduleEvent`, `company_UpdateOpportunityDetails`) directly.',
+  'For counts, joins, grouping or trends across App-approved ObjectTypes, operators can run read-only Ontology SQL with `company_sql_query` / `personal_sql_query` (one ontology per query; quote type and property names with double quotes, e.g. SELECT "stage", count(*) FROM "Opportunity" GROUP BY "stage").',
+  'To find records by meaning rather than exact values, operators can call `company_semantic_search` / `personal_semantic_search` (offered for each ontology with approved semantic indexes; see `mdn_ontology_overview`).',
+  'In Proposal Editor (`reviewer`) mode, create a Scenario first (`company_create_scenario` / `personal_create_scenario`), pass `_scenarioId` on business Actions to stage edits, then submit via `SubmitScenarioReview` / `SubmitScenarioReviewForMerge`. To escalate or hand off a task to Sonic\'s local Hermes PA, call `mdn_handoff_to_hermes_pa`.',
   'Strict isolation rule: NEVER write or leak private PersonalLife facts into MDNCompany records.',
 ].join('\n');
 
@@ -276,6 +281,56 @@ function parseUpstreamTextJson(result) {
   }
 }
 
+/** The ObjectType at one end of a LinkType: ends are `{ type, name, cardinality }` objects, or plain type names. */
+function linkEndType(end) {
+  if (typeof end === 'string') return end;
+  return isPlainObject(end) ? end.type ?? end.objectType ?? null : null;
+}
+
+/**
+ * Identifiers of an Ontology SQL query, in order: double-quoted identifiers unescaped, bare words as written.
+ * String literals and comments are skipped, so values and remarks never count as table names.
+ */
+export function sqlIdentifierTokens(sql) {
+  const tokens = [];
+  const re = /'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\/|"((?:[^"]|"")*)"|([A-Za-z_][A-Za-z0-9_$]*)/g;
+  let m;
+  while ((m = re.exec(sql)) !== null) {
+    if (m[1] !== undefined) tokens.push(m[1].replace(/""/g, '"'));
+    else if (m[2] !== undefined) tokens.push(m[2]);
+  }
+  return tokens;
+}
+
+/**
+ * Tables outside the App Scope that a query names: ObjectTypes and Interfaces anywhere as identifiers, and
+ * LinkTypes after `links.`. Names compare case-insensitively, so a match can only over-block. This check runs before
+ * the upstream call so out-of-scope data is never read; the upstream read evidence is checked again afterwards.
+ */
+export function sqlAppScopeViolations(sql, route) {
+  const deniedTables = new Map([...route.deniedTableNames].map(n => [n.toLowerCase(), n]));
+  const deniedLinks = new Map([...route.deniedLinkNames].map(n => [n.toLowerCase(), n]));
+  const tokens = sqlIdentifierTokens(sql).map(t => t.toLowerCase());
+  const hits = new Set();
+  tokens.forEach((t, i) => {
+    if (deniedTables.has(t)) hits.add(deniedTables.get(t));
+    const next = tokens[i + 1];
+    if (t === 'links' && next !== undefined && deniedLinks.has(next)) hits.add(`links.${deniedLinks.get(next)}`);
+  });
+  return [...hits];
+}
+
+/** Read evidence an upstream Ontology SQL answer reports outside the App Scope; missing evidence counts as outside. */
+export function sqlEvidenceViolations(evidence, route) {
+  if (!isPlainObject(evidence)) return ['(upstream read evidence missing)'];
+  const list = value => (Array.isArray(value) ? value.map(String) : []);
+  return [
+    ...list(evidence.objectTypes).filter(t => !route.allowedObjectSet.has(t)),
+    ...list(evidence.interfaces).filter(t => !route.allowedInterfaceSet.has(t)),
+    ...list(evidence.linkTypes).filter(t => !route.allowedLinkSet.has(t)).map(t => `links.${t}`),
+  ];
+}
+
 function readRequestBody(req) {
   return new Promise((resolveBody, rejectBody) => {
     const chunks = [];
@@ -298,6 +353,10 @@ function sendJson(res, status, data, extraHeaders = {}) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+    'access-control-allow-headers': 'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id',
+    'access-control-expose-headers': 'WWW-Authenticate, Mcp-Session-Id',
     ...extraHeaders,
   });
   res.end(JSON.stringify(data));
@@ -364,6 +423,18 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     },
   };
 
+  const publicOrigin = String(
+    overrides.publicOrigin ??
+      env.MDN_MCP_PUBLIC_ORIGIN ??
+      `http://${host}:${port}`,
+  ).replace(/\/+$/, '');
+  const publicHost = new URL(publicOrigin).host.toLowerCase();
+  const hermesWebhookSecretsFile = resolve(
+    overrides.hermesWebhookSecretsFile ??
+      env.MDN_HERMES_WEBHOOK_SECRETS_FILE ??
+      join(homedir(), '.mdn-company', 'state', 'hermes-webhook-secrets.json'),
+  );
+
   return {
     port,
     host,
@@ -372,11 +443,20 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     appScopesFile,
     upstreamTimeoutMs,
     upstreams,
+    publicOrigin,
+    publicHost,
+    hermesWebhookSecretsFile,
   };
 }
 
 export function createGatewayServer(options = {}) {
   const config = createGatewayConfig(options, options.env ?? process.env);
+  const oauth = createOAuth21Controller({
+    homeDir: config.homeDir,
+    publicOrigin: config.publicOrigin,
+    readRequestBody,
+  });
+  const handoffRateLog = new Map(); // clientId -> [timestamps]
   const auditLogger =
     typeof options.auditLogger === 'function'
       ? options.auditLogger
@@ -414,7 +494,7 @@ export function createGatewayServer(options = {}) {
     return config.port;
   }
 
-  function isAllowedHost(hostHeader) {
+  function isLoopbackHost(hostHeader) {
     if (!hostHeader || typeof hostHeader !== 'string') return false;
     const activePort = getActivePort();
     const allowed = new Set([
@@ -425,7 +505,57 @@ export function createGatewayServer(options = {}) {
     return allowed.has(hostHeader.toLowerCase());
   }
 
-  function inspectAuth(req) {
+  function isPublicHost(hostHeader) {
+    if (!hostHeader || typeof hostHeader !== 'string') return false;
+    const lower = hostHeader.toLowerCase().trim();
+    return lower === config.publicHost || lower === `${config.publicHost}:443`;
+  }
+
+  function isAllowedHost(hostHeader) {
+    return isLoopbackHost(hostHeader) || isPublicHost(hostHeader);
+  }
+
+  function isPublicRequest(req) {
+    return (
+      isPublicHost(req.headers.host) ||
+      Boolean(req.headers['x-forwarded-for']) ||
+      Boolean(req.headers['x-forwarded-host'])
+    );
+  }
+
+  function applyRouteModeConstraints(principal, { requiredMode = 'default', isPublic = false } = {}) {
+    if (isPublic && principal.role === 'operator') {
+      throw new GatewayAuthzError(
+        403,
+        'OPERATOR_LOOPBACK_ONLY',
+        'Forbidden (403): operator credentials are strictly loopback-only and cannot be used over public hosts',
+      );
+    }
+    if (requiredMode === 'readonly') {
+      return {
+        ...principal,
+        role: 'viewer',
+        allowLiveActions: false,
+      };
+    }
+    if (requiredMode === 'editor') {
+      if (principal.role === 'viewer') {
+        throw new GatewayAuthzError(
+          403,
+          'EDITOR_ROLE_REQUIRED',
+          'Forbidden (403): /mdn-editor/mcp requires reviewer/editor scope; use /mdn-readonly/mcp for viewer tokens',
+        );
+      }
+      return {
+        ...principal,
+        role: 'reviewer',
+        allowLiveActions: false,
+      };
+    }
+    return principal;
+  }
+
+  function inspectAuth(req, { requiredMode = 'default' } = {}) {
     const auth = req.headers.authorization;
     if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) {
       return { status: 'missing', principal: null, error: null };
@@ -434,6 +564,31 @@ export function createGatewayServer(options = {}) {
     if (!token) {
       return { status: 'missing', principal: null, error: null };
     }
+    const isPublic = isPublicRequest(req);
+
+    // 1) Check OAuth 2.1 access tokens first (mdn_oat_*)
+    if (token.startsWith('mdn_oat_')) {
+      const oauthRes = oauth.verifyAccessToken(token, requiredMode === 'editor' ? 'editor' : 'readonly');
+      if (!oauthRes) {
+        return { status: 'invalid_token', principal: null, error: 'Invalid or expired OAuth access token' };
+      }
+      if (oauthRes.forbidden) {
+        return { status: 'invalid_principal', httpStatus: 403, principal: null, error: oauthRes.error };
+      }
+      try {
+        const constrained = applyRouteModeConstraints(oauthRes.principal, { requiredMode, isPublic });
+        return { status: 'authenticated', principal: constrained, error: null };
+      } catch (err) {
+        return {
+          status: 'invalid_principal',
+          httpStatus: err instanceof GatewayAuthzError ? err.status : 403,
+          principal: null,
+          error: err instanceof Error ? err.message : 'Forbidden',
+        };
+      }
+    }
+
+    // 2) Static Bearer tokens from ~/.mdn-mcp/tokens.json
     let doc;
     try {
       doc = readJsonCached(config.tokensFile);
@@ -461,7 +616,10 @@ export function createGatewayServer(options = {}) {
     }
 
     try {
-      const principal = parsePrincipalFromRecord(matchedAlias, matchedRec);
+      const principal = applyRouteModeConstraints(parsePrincipalFromRecord(matchedAlias, matchedRec), {
+        requiredMode,
+        isPublic,
+      });
       return { status: 'authenticated', principal, error: null };
     } catch (err) {
       return {
@@ -756,6 +914,60 @@ export function createGatewayServer(options = {}) {
     });
     routes.set('mdn_whoami', { kind: 'whoami' });
 
+    tools.push({
+      name: 'mdn_handoff_to_hermes_pa',
+      description:
+        'Send a structured alert, question, or follow-up handoff directly to Sonic’s local Hermes PA (which verifies via local OMCP and reports to Sonic in Feishu DM). Safe for read-only and proposal-editor agents; never sends external client emails directly.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          subject: {
+            type: 'string',
+            minLength: 2,
+            maxLength: 140,
+            description: 'Short Chinese or English headline summarizing the issue or request.',
+          },
+          message: {
+            type: 'string',
+            minLength: 4,
+            maxLength: 3000,
+            description: 'Detailed observations, evidence, or requested action for Hermes PA to verify and report.',
+          },
+          urgency: {
+            type: 'string',
+            enum: ['low', 'normal', 'high'],
+            default: 'normal',
+            description: 'Urgency level for Sonic’s PA.',
+          },
+          ontology: {
+            type: 'string',
+            enum: ['company', 'personal', 'both'],
+            default: 'company',
+            description: 'Related ontology namespace.',
+          },
+          relatedObjectType: {
+            type: 'string',
+            maxLength: 80,
+            description: 'Optional ObjectType name (e.g. Opportunity, OutreachThread, Task).',
+          },
+          relatedObjectId: {
+            type: 'string',
+            maxLength: 160,
+            description: 'Optional Object ID related to this handoff.',
+          },
+          scenarioId: {
+            type: 'string',
+            maxLength: 80,
+            description: 'Optional Scenario UUID if you staged a proposal for Sonic to review.',
+          },
+        },
+        required: ['subject', 'message'],
+        additionalProperties: false,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    });
+    routes.set('mdn_handoff_to_hermes_pa', { kind: 'hermes_handoff' });
+
     for (const ontKey of VALID_ONTOLOGIES) {
       const scope = scopeDoc.ontologies?.[ontKey];
       const up = config.upstreams[ontKey];
@@ -772,8 +984,8 @@ export function createGatewayServer(options = {}) {
       const actionMap = new Map((doc.actionTypes ?? []).map(a => [a.apiName, a]));
       const linksBySource = new Map();
       for (const l of doc.linkTypes ?? []) {
-        const fromType = l.from ?? l.sourceType ?? l.source?.objectType;
-        const toType = l.to ?? l.targetType ?? l.target?.objectType;
+        const fromType = linkEndType(l.from ?? l.sourceType ?? l.source);
+        const toType = linkEndType(l.to ?? l.targetType ?? l.target);
         if (fromType) {
           if (!linksBySource.has(fromType)) linksBySource.set(fromType, []);
           linksBySource.get(fromType).push({ apiName: l.apiName, targetType: toType ?? null });
@@ -899,6 +1111,123 @@ export function createGatewayServer(options = {}) {
         allowedObjectSet,
       });
 
+      // 2b. Scoped read-only Ontology SQL (native DataFusion Query Kernel). An Interface is in scope when every
+      // implementing ObjectType is; a LinkType when both of its ends are.
+      const implementersByInterface = new Map();
+      for (const o of doc.objectTypes ?? []) {
+        for (const ifaceName of Object.keys(o.interfaces ?? {})) {
+          if (!implementersByInterface.has(ifaceName)) implementersByInterface.set(ifaceName, []);
+          implementersByInterface.get(ifaceName).push(o.apiName);
+        }
+      }
+      const interfaceNames = (doc.interfaceTypes ?? []).map(i => i.apiName ?? i.name).filter(Boolean);
+      // Scenario metadata is not queryable through Ontology SQL; leave it out of the SQL tables offered.
+      const scenarioMetadataTypes = new Set(implementersByInterface.get('Scenario') ?? []);
+      const allowedInterfaceSet = new Set(
+        interfaceNames.filter(n => {
+          const impl = implementersByInterface.get(n) ?? [];
+          return n !== 'Scenario' && impl.length > 0 && impl.every(t => allowedObjectSet.has(t));
+        }),
+      );
+      const sqlObjectTypes = allowedObjectTypes.filter(t => !scenarioMetadataTypes.has(t));
+      const linkEnds = l => [linkEndType(l.from ?? l.sourceType ?? l.source), linkEndType(l.to ?? l.targetType ?? l.target)];
+      const allowedLinkSet = new Set(
+        (doc.linkTypes ?? []).filter(l => linkEnds(l).every(t => allowedObjectSet.has(t))).map(l => l.apiName),
+      );
+      const sqlQueryName = `${scope.prefix}sql_query`;
+      tools.push({
+        name: sqlQueryName,
+        description: `[${scope.label} · Ontology SQL] Run one read-only SQL SELECT (Apache DataFusion dialect) over App-approved ${scope.id} data, for counts, joins, grouping and trends. Tables: each ObjectType as "Type" (${sqlObjectTypes.join(', ')}); Interfaces as "Interface" with a "$objectType" column (${[...allowedInterfaceSet].join(', ') || 'none'}); LinkTypes as "links"."LinkType" with "from_id" and "to_id", for links whose two ends are App-approved. Double-quote type and property names. Use "parameters" with $name placeholders for values. Upstream row, property and marking security still applies.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            query: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 65536,
+              description: 'One SQL SELECT statement, e.g. SELECT "stage", count(*) AS n FROM "Opportunity" GROUP BY "stage".',
+            },
+            parameters: {
+              type: 'object',
+              description: 'Optional values for $name placeholders in the query.',
+              additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+            },
+            maxRows: { type: 'integer', minimum: 1, maximum: 1000, default: 200 },
+            timeoutMs: { type: 'integer', minimum: 100, maximum: 30000 },
+            explain: { type: 'boolean', description: 'Also return the DataFusion execution plan.' },
+            _scenarioId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Optional Scenario UUID: query the Scenario with its staged edits.',
+            },
+          },
+          required: ['query'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      routes.set(sqlQueryName, {
+        kind: 'sql_query',
+        ontKey,
+        allowedObjectSet,
+        allowedInterfaceSet,
+        allowedLinkSet,
+        deniedTableNames: new Set([
+          ...[...objectMap.keys()].filter(n => !allowedObjectSet.has(n)),
+          ...interfaceNames.filter(n => !allowedInterfaceSet.has(n)),
+        ]),
+        deniedLinkNames: new Set(
+          (doc.linkTypes ?? []).map(l => l.apiName).filter(n => !allowedLinkSet.has(n)),
+        ),
+      });
+
+      // 2c. Semantic search over the App Scope's approved semantic indexes (`semanticIndexes`), each over an
+      // App-approved ObjectType. Offered only when the scope approves at least one index.
+      const semanticIndexes = (Array.isArray(scope.semanticIndexes) ? scope.semanticIndexes : []).filter(
+        ix => isPlainObject(ix) && typeof ix.name === 'string' && ix.name && allowedObjectSet.has(ix.type),
+      );
+      if (semanticIndexes.length > 0) {
+        const semanticSearchName = `${scope.prefix}semantic_search`;
+        const indexList = semanticIndexes
+          .map(ix => `${ix.name} (${ix.type}.${ix.property ?? '?'}${ix.description ? `: ${ix.description}` : ''})`)
+          .join('; ');
+        tools.push({
+          name: semanticSearchName,
+          description: `[${scope.label} · Semantic Search] Find ${scope.id} objects whose indexed text is closest in meaning to a natural-language query (Chinese or English), ranked by similarity score. Use it when exact filters do not fit, e.g. "who asked about pricing last month". Indexes: ${indexList}.`,
+          inputSchema: {
+            type: 'object',
+            properties: {
+              index: {
+                type: 'string',
+                enum: semanticIndexes.map(ix => ix.name),
+                description: 'Semantic index to search.',
+              },
+              text: {
+                type: 'string',
+                minLength: 1,
+                maxLength: 4000,
+                description: 'Natural-language query.',
+              },
+              limit: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+              _scenarioId: {
+                type: 'string',
+                format: 'uuid',
+                description: 'Optional Scenario UUID: search the Scenario with its staged edits.',
+              },
+            },
+            required: ['index', 'text'],
+            additionalProperties: false,
+          },
+          annotations: { readOnlyHint: true, idempotentHint: true },
+        });
+        routes.set(semanticSearchName, {
+          kind: 'semantic_search',
+          ontKey,
+          allowedObjectSet,
+          indexes: new Map(semanticIndexes.map(ix => [ix.name, ix])),
+        });
+      }
+
       // 3. Compiled Strongly-Typed Query Function Tools
       const compiledQueries = [];
       for (const fnApiName of scope.exposedQueries ?? []) {
@@ -957,6 +1286,64 @@ export function createGatewayServer(options = {}) {
         });
       }
 
+      // 5. Scenario Staging Lifecycle Tools (for reviewer / operator roles; blocked for viewer)
+      const createScenarioName = `${scope.prefix}create_scenario`;
+      tools.push({
+        name: createScenarioName,
+        description: `[${scope.label} · Scenario Staging] Create a new isolated Scenario UUID so you can stage Action proposals (pass the returned scenarioId as '_scenarioId' to ${scope.prefix}* Action tools) for Sonic to review and approve.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: {
+              type: 'string',
+              minLength: 2,
+              maxLength: 120,
+              description: 'Short descriptive name for this proposed change set.',
+            },
+            description: {
+              type: 'string',
+              maxLength: 1000,
+              description: 'Optional rationale / context explaining why this proposal is being staged.',
+            },
+          },
+          required: ['name'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      });
+      routes.set(createScenarioName, { kind: 'scenario_op', ontKey, upstreamTool: 'create_scenario' });
+
+      const listScenariosName = `${scope.prefix}list_scenarios`;
+      tools.push({
+        name: listScenariosName,
+        description: `[${scope.label} · Scenario Staging] List active Scenarios in ${scope.id}.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            cursor: { type: 'string', description: 'Optional pagination cursor.' },
+          },
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      routes.set(listScenariosName, { kind: 'scenario_op', ontKey, upstreamTool: 'list_scenarios' });
+
+      const inspectScenarioName = `${scope.prefix}inspect_scenario`;
+      tools.push({
+        name: inspectScenarioName,
+        description: `[${scope.label} · Scenario Staging] Inspect staged changes inside a ${scope.id} Scenario by scenarioId.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            scenarioId: { type: 'string', format: 'uuid', description: 'Scenario UUID to inspect.' },
+          },
+          required: ['scenarioId'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      routes.set(inspectScenarioName, { kind: 'scenario_op', ontKey, upstreamTool: 'inspect_scenario' });
+
       catalogMeta[ontKey] = {
         id: doc.id ?? scope.id,
         version: doc.version ?? ontRaw.version ?? null,
@@ -976,6 +1363,10 @@ export function createGatewayServer(options = {}) {
         }),
         queryTools: compiledQueries,
         actionTools: compiledActions,
+        sqlTool: sqlQueryName,
+        sqlInterfaces: [...allowedInterfaceSet],
+        semanticTool: semanticIndexes.length > 0 ? `${scope.prefix}semantic_search` : null,
+        semanticIndexes: semanticIndexes.map(ix => ({ name: ix.name, objectType: ix.type, property: ix.property ?? null })),
       };
     }
 
@@ -1010,18 +1401,33 @@ export function createGatewayServer(options = {}) {
       };
     }
     if (principal.role === 'viewer') {
-      if (route.kind === 'action') {
+      if (route.kind === 'action' || route.kind === 'scenario_op' || route.kind === 'hermes_handoff') {
         return {
           allowed: false,
-          reason: `Forbidden (403): role 'viewer' is read-only and cannot execute action tool '${toolName}'`,
+          reason: `Forbidden (403): role 'viewer' is read-only and cannot execute tool '${toolName}'`,
         };
       }
-      if (route.kind === 'query_function' && route.restricted) {
-        return {
-          allowed: false,
-          reason: `Forbidden (403): role 'viewer' is not authorized to execute restricted query '${toolName}'`,
-        };
-      }
+    }
+    // Upstream PA profiles enforce their row policies and property redactions per known read tool, and the company
+    // policy denies Ontology SQL to them; SQL is offered to operators, who are loopback-only.
+    if (principal.role !== 'operator' && route.kind === 'sql_query') {
+      return {
+        allowed: false,
+        reason: `Forbidden (403): Ontology SQL tool '${toolName}' is available to the operator role only`,
+      };
+    }
+    // Semantic results come back as whole objects outside the PA profiles' per-tool redaction; operators only.
+    if (principal.role !== 'operator' && route.kind === 'semantic_search') {
+      return {
+        allowed: false,
+        reason: `Forbidden (403): semantic search tool '${toolName}' is available to the operator role only`,
+      };
+    }
+    if (principal.role !== 'operator' && route.kind === 'query_function' && route.restricted) {
+      return {
+        allowed: false,
+        reason: `Forbidden (403): role '${principal.role}' is not authorized to execute restricted query '${toolName}'`,
+      };
     }
     return { allowed: true, reason: null };
   }
@@ -1052,7 +1458,12 @@ export function createGatewayServer(options = {}) {
         continue;
       }
 
-      if (route.kind === 'action' && principal.role === 'reviewer' && !principal.allowLiveActions) {
+      if (
+        route.kind === 'action' &&
+        principal.role === 'reviewer' &&
+        !principal.allowLiveActions &&
+        !SCENARIO_SUBMISSION_ACTIONS.has(route.actionName)
+      ) {
         visible.push({
           ...tool,
           inputSchema: compileActionInputSchema(route.rawParams, { requireScenarioId: true }),
@@ -1238,6 +1649,12 @@ export function createGatewayServer(options = {}) {
               .filter(qt => visibleToolSet.has(qt.tool))
               .map(({ tool, apiName, description }) => ({ tool, apiName, description })),
             actionTools: m.actionTools.filter(at => visibleToolSet.has(at.tool)),
+            sqlTool: visibleToolSet.has(m.sqlTool)
+              ? { tool: m.sqlTool, interfaces: m.sqlInterfaces }
+              : null,
+            semanticSearchTool: m.semanticTool && visibleToolSet.has(m.semanticTool)
+              ? { tool: m.semanticTool, indexes: m.semanticIndexes }
+              : null,
           };
         }
         const res = jsonTextResult({
@@ -1263,7 +1680,12 @@ export function createGatewayServer(options = {}) {
         return res;
       }
 
-      if (route.kind === 'action' && principal.role === 'reviewer' && !principal.allowLiveActions) {
+      if (
+        route.kind === 'action' &&
+        principal.role === 'reviewer' &&
+        !principal.allowLiveActions &&
+        !SCENARIO_SUBMISSION_ACTIONS.has(route.actionName)
+      ) {
         if (typeof args._scenarioId !== 'string' || args._scenarioId.trim().length === 0) {
           const res = jsonTextResult(
             {
@@ -1426,6 +1848,139 @@ export function createGatewayServer(options = {}) {
         return res;
       }
 
+      if (route.kind === 'semantic_search') {
+        const ix = typeof args.index === 'string' ? route.indexes.get(args.index) : undefined;
+        const text = typeof args.text === 'string' ? args.text.trim() : '';
+        if (!ix || !text) {
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: null,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return jsonTextResult(
+            {
+              status: ix ? 400 : 403,
+              code: ix ? 'SEMANTIC_TEXT_REQUIRED' : 'SEMANTIC_INDEX_NOT_IN_SCOPE',
+              error: ix
+                ? 'A non-empty search text is required.'
+                : `Semantic index "${String(args.index)}" is not approved in this OMCP App Scope for ${route.ontKey}.`,
+              indexes: [...route.indexes.keys()],
+            },
+            true,
+          );
+        }
+        const upstreamArgs = {
+          name: ix.name,
+          text,
+          limit: Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), 50) : 10,
+        };
+        if (typeof args._scenarioId === 'string' && args._scenarioId) upstreamArgs.scenarioId = args._scenarioId;
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: 'ontology_semantic_search', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        if (result?.isError) return result;
+        const parsed = parseUpstreamTextJson(result);
+        const items = Array.isArray(parsed?.items) ? parsed.items : [];
+        // Return only objects of App-approved ObjectTypes, whatever the index holds.
+        const kept = items.filter(it => route.allowedObjectSet.has(it?.object?.ref?.type ?? it?.object?.type));
+        return jsonTextResult({
+          index: ix.name,
+          objectType: ix.type,
+          property: ix.property ?? null,
+          embedding: { modelVersion: parsed?.modelVersion ?? null, dimensions: parsed?.dimensions ?? null },
+          search: parsed?.search ?? null,
+          backend: parsed?.backend ?? null,
+          items: kept.map(it => ({ score: it.score, object: it.object, ...(it.citation ? { citation: it.citation } : {}) })),
+          ...(kept.length < items.length ? { withheldOutsideAppScope: items.length - kept.length } : {}),
+        });
+      }
+
+      if (route.kind === 'sql_query') {
+        const query = typeof args.query === 'string' ? args.query : '';
+        const scopeDenied = (code, error, extra = {}) => {
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return jsonTextResult(
+            {
+              status: code === 'SQL_QUERY_REQUIRED' ? 400 : 403,
+              code,
+              error,
+              allowedObjectTypes: [...route.allowedObjectSet],
+              allowedInterfaces: [...route.allowedInterfaceSet],
+              ...extra,
+            },
+            true,
+          );
+        };
+        if (!query.trim()) return scopeDenied('SQL_QUERY_REQUIRED', 'A non-empty SQL query is required.');
+        const named = sqlAppScopeViolations(query, route);
+        if (named.length) {
+          return scopeDenied(
+            'SQL_APP_SCOPE_DENIED',
+            `Query names ${route.ontKey} tables outside this OMCP App Scope: ${named.join(', ')}`,
+          );
+        }
+        const upstreamArgs = {
+          query,
+          maxRows: Number.isInteger(args.maxRows) ? Math.min(Math.max(args.maxRows, 1), 1000) : 200,
+        };
+        if (isPlainObject(args.parameters)) upstreamArgs.parameters = args.parameters;
+        if (Number.isInteger(args.timeoutMs)) upstreamArgs.timeoutMs = Math.min(Math.max(args.timeoutMs, 100), 30000);
+        if (args.explain === true) upstreamArgs.explain = true;
+        if (typeof args._scenarioId === 'string' && args._scenarioId) upstreamArgs.scenarioId = args._scenarioId;
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: 'query_ontology_sql', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        if (!result?.isError) {
+          const read = sqlEvidenceViolations(parseUpstreamTextJson(result)?.readEvidence, route);
+          if (read.length) {
+            // Withhold the rows: the upstream read something this App Scope does not grant.
+            return scopeDenied(
+              'SQL_APP_SCOPE_DENIED',
+              `Ontology SQL read ${route.ontKey} data outside this OMCP App Scope: ${read.join(', ')}`,
+            );
+          }
+        }
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        return result;
+      }
+
       if (route.kind === 'query_function') {
         const { _scenarioId, ...fnInput } = args;
         const upstreamArgs = {
@@ -1437,6 +1992,111 @@ export function createGatewayServer(options = {}) {
           up,
           'tools/call',
           { name: 'evaluate_ontology', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        return result;
+      }
+
+      if (route.kind === 'hermes_handoff') {
+        const now = Date.now();
+        const key = principal.clientId || 'unknown';
+        const recent = (handoffRateLog.get(key) ?? []).filter(ts => now - ts < 3600_000);
+        if (recent.length >= 15) {
+          const limited = jsonTextResult(
+            { status: 429, error: 'Rate limit exceeded: max 15 Hermes PA handoffs per hour per client' },
+            true,
+          );
+          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
+          return limited;
+        }
+        if (!existsSync(config.hermesWebhookSecretsFile)) {
+          const missing = jsonTextResult(
+            { status: 503, error: 'Hermes PA handoff bridge is not configured on this host' },
+            true,
+          );
+          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
+          return missing;
+        }
+        const secretsDoc = readJsonCached(config.hermesWebhookSecretsFile);
+        const routeCfg = secretsDoc?.routes?.['dots-handoff'];
+        if (!routeCfg?.url || !routeCfg?.secret) {
+          const missing = jsonTextResult(
+            { status: 503, error: 'Hermes dots-handoff webhook route is not configured' },
+            true,
+          );
+          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
+          return missing;
+        }
+        const handoffId = `ho-${Date.now()}-${randomUUID().slice(0, 8)}`;
+        const payload = {
+          handoffId,
+          event_type: 'dots_handoff',
+          callerClientId: principal.clientId,
+          callerRole: principal.role,
+          authSource: principal.authSource ?? 'static_token',
+          urgency: String(args.urgency || 'normal'),
+          ontology: String(args.ontology || 'company'),
+          subject: String(args.subject || '').slice(0, 140),
+          message: String(args.message || '').slice(0, 3000),
+          relatedObjectType: String(args.relatedObjectType || '-'),
+          relatedObjectId: String(args.relatedObjectId || '-'),
+          scenarioId: String(args.scenarioId || '-'),
+          timestamp: new Date().toISOString(),
+        };
+        const rawBody = JSON.stringify(payload);
+        const ts = String(Math.floor(Date.now() / 1000));
+        const sig = createHmac('sha256', routeCfg.secret).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
+        const whRes = await fetch(routeCfg.url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Webhook-Timestamp': ts,
+            'X-Webhook-Signature-V2': sig,
+            'X-Request-ID': handoffId,
+            'X-Webhook-Event': 'dots_handoff',
+          },
+          body: rawBody,
+          signal: AbortSignal.timeout(15_000),
+        });
+        const whText = await whRes.text();
+        if (!whRes.ok) {
+          const failed = jsonTextResult(
+            { status: whRes.status, error: `Hermes PA webhook rejected handoff: ${whText.slice(0, 240)}` },
+            true,
+          );
+          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: true, args });
+          return failed;
+        }
+        recent.push(now);
+        handoffRateLog.set(key, recent);
+        const okRes = jsonTextResult({
+          ok: true,
+          deliveredTo: 'hermes-pa',
+          route: 'dots-handoff',
+          handoffId,
+          httpStatus: whRes.status,
+          note: 'Message queued for Sonic’s local Hermes PA to verify via local OMCP and report in Feishu.',
+        });
+        emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: false, args });
+        return okRes;
+      }
+
+      if (route.kind === 'scenario_op') {
+        const up = config.upstreams[route.ontKey];
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: route.upstreamTool, arguments: args },
           principal,
           auditCtx,
         );
@@ -1604,6 +2264,12 @@ export function createGatewayServer(options = {}) {
 
       const activePort = getActivePort();
       const url = new URL(req.url ?? '/', `http://${config.host}:${activePort}`);
+      const isPublic = isPublicRequest(req);
+
+      // OAuth 2.1 + RFC 9728 / RFC 8414 discovery + Dynamic Client Registration
+      if (await oauth.handleRequest(req, res, url)) {
+        return;
+      }
 
       if (url.pathname === '/health' && req.method === 'GET') {
         const auth = inspectAuth(req);
@@ -1641,8 +2307,8 @@ export function createGatewayServer(options = {}) {
           service: 'mdn-mcp',
           status: scopedOk ? 'ok' : 'degraded',
           architecture: 'palantir-omcp',
-          version: '2.0.0',
-          endpoint: `http://${config.host}:${activePort}/mcp`,
+          version: '2.1.0',
+          endpoint: isPublic ? `${config.publicOrigin}/mdn-readonly/mcp` : `http://${config.host}:${activePort}/mcp`,
           caller: callerSummary(principal),
           compiledTools: getToolsForPrincipal(principal, catalog).length,
           ontologies,
@@ -1650,30 +2316,53 @@ export function createGatewayServer(options = {}) {
         return;
       }
 
-      if (url.pathname !== '/mcp') {
+      let routeMode = null;
+      if (url.pathname === '/mdn-readonly/mcp' || url.pathname === '/mdn-readonly') {
+        routeMode = 'readonly';
+      } else if (url.pathname === '/mdn-editor/mcp' || url.pathname === '/mdn-editor') {
+        routeMode = 'editor';
+      } else if (url.pathname === '/mcp' && !isPublic) {
+        routeMode = 'default';
+      }
+
+      if (!routeMode) {
         sendJson(res, 404, { error: 'Not found' });
         return;
       }
 
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
+          'access-control-allow-headers': 'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id',
+          'access-control-expose-headers': 'WWW-Authenticate, Mcp-Session-Id',
+        });
+        res.end();
+        return;
+      }
+
+      const wwwAuth =
+        routeMode === 'default'
+          ? 'Bearer realm="mdn-mcp"'
+          : oauth.wwwAuthenticateHeader(routeMode);
+
       if (req.method === 'GET') {
-        res.writeHead(405, { Allow: 'POST, DELETE' });
+        res.writeHead(405, {
+          Allow: 'POST, DELETE, OPTIONS',
+          'access-control-allow-origin': '*',
+        });
         res.end();
         return;
       }
 
       if (req.method === 'DELETE') {
-        const auth = inspectAuth(req);
+        const auth = inspectAuth(req, { requiredMode: routeMode });
         if (auth.status === 'invalid_principal' || auth.status === 'error') {
           sendJson(res, auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
           return;
         }
         if (auth.status !== 'authenticated' || !auth.principal) {
-          sendJson(
-            res,
-            401,
-            { error: 'Unauthorized' },
-            { 'www-authenticate': 'Bearer realm="mdn-mcp"' },
-          );
+          sendJson(res, 401, { error: 'Unauthorized' }, { 'www-authenticate': wwwAuth });
           return;
         }
         res.writeHead(204);
@@ -1682,12 +2371,12 @@ export function createGatewayServer(options = {}) {
       }
 
       if (req.method !== 'POST') {
-        res.writeHead(405, { Allow: 'POST, DELETE' });
+        res.writeHead(405, { Allow: 'POST, DELETE, OPTIONS' });
         res.end();
         return;
       }
 
-      const auth = inspectAuth(req);
+      const auth = inspectAuth(req, { requiredMode: routeMode });
       if (auth.status === 'invalid_principal' || auth.status === 'error') {
         sendJson(res, auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
         return;
@@ -1696,8 +2385,8 @@ export function createGatewayServer(options = {}) {
         sendJson(
           res,
           401,
-          { error: 'Unauthorized: Bearer token required' },
-          { 'www-authenticate': 'Bearer realm="mdn-mcp"' },
+          { error: 'Unauthorized: Bearer token or OAuth 2.1 access token required' },
+          { 'www-authenticate': wwwAuth },
         );
         return;
       }

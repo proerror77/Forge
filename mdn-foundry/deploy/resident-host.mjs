@@ -3,8 +3,10 @@ import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mountCrmConsoleRoutes } from './crm-console-api.mjs';
+import { installProcessDiagnostics } from './process-diagnostics.mjs';
 
 export const DEFAULT_SENSITIVE_PROPERTIES = Object.freeze([
   { type: 'CommercialMilestone', property: 'amount' },
@@ -176,6 +178,29 @@ function parseEnvFile(content) {
   return parsed;
 }
 
+// The resident launcher is also used with committed engine builds that
+// predate the FOUNDRY_* compatibility shim. Never accept the engine's
+// generic database schema default for this installation.
+export function configureResidentEngineEnv(env, defaultManifest) {
+  const choose = suffix => env[`FOUNDRY_${suffix}`] || env[`MDN_FOUNDRY_${suffix}`] || env[`EIGOS_${suffix}`];
+  const schema = choose('PG_SCHEMA');
+  if (!schema || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(schema) || ['eigos', 'public'].includes(schema.toLowerCase())) {
+    throw new Error('MDN Company requires an explicit non-default PostgreSQL schema');
+  }
+  if ([env.FOUNDRY_PG_SCHEMA, env.MDN_FOUNDRY_PG_SCHEMA, env.EIGOS_PG_SCHEMA].some(value => value && value !== schema)) {
+    throw new Error('Conflicting MDN Company PostgreSQL schema aliases');
+  }
+  const manifest = choose('SOLUTION_MANIFEST') || defaultManifest;
+  for (const suffix of ['PG_SCHEMA', 'AUTH_MODE', 'DEV_TOKEN', 'PIPELINE_SNAPSHOT_DIR', 'PIPELINE_INPUT_ROOTS']) {
+    const value = choose(suffix);
+    if (value !== undefined) env[`EIGOS_${suffix}`] = value;
+  }
+  env.FOUNDRY_PG_SCHEMA = schema;
+  env.FOUNDRY_SOLUTION_MANIFEST = manifest;
+  env.EIGOS_SOLUTION_MANIFEST = manifest;
+  return manifest;
+}
+
 function loadEnvIntoProcess() {
   const homeDir = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   const envFile = resolve(process.env.MDN_COMPANY_ENV_FILE ?? join(homeDir, 'env'));
@@ -188,9 +213,7 @@ function loadEnvIntoProcess() {
     }
   }
   if (!process.env.MDN_COMPANY_HOME) process.env.MDN_COMPANY_HOME = homeDir;
-  if (!process.env.EIGOS_SOLUTION_MANIFEST) {
-    process.env.EIGOS_SOLUTION_MANIFEST = join(homeDir, 'installation', 'installation.json');
-  }
+  const manifest = configureResidentEngineEnv(process.env, join(homeDir, 'installation', 'installation.json'));
   if (!process.env.MDN_COMPANY_TOKENS_FILE) {
     process.env.MDN_COMPANY_TOKENS_FILE = join(homeDir, 'tokens.json');
   }
@@ -198,13 +221,13 @@ function loadEnvIntoProcess() {
     process.env.MDN_COMPANY_POLICY_FILE = join(homeDir, 'runtime', 'mcp-permissions-matrix.json');
   }
   if (!process.env.MDN_FOUNDRY_ENGINE_DIR) {
-    process.env.MDN_FOUNDRY_ENGINE_DIR = '/Users/proerror/Documents/MDN-Man-Do-Nothing-Foundry/dist/engine';
+    process.env.MDN_FOUNDRY_ENGINE_DIR = join(homedir(), 'Documents', 'MDN-Man-Do-Nothing-Foundry', 'dist', 'engine');
   }
   return {
     homeDir: resolve(process.env.MDN_COMPANY_HOME),
     envFile,
     engineDir: resolve(process.env.MDN_FOUNDRY_ENGINE_DIR),
-    manifestPath: resolve(process.env.EIGOS_SOLUTION_MANIFEST),
+    manifestPath: resolve(manifest),
     tokensFile: resolve(process.env.MDN_COMPANY_TOKENS_FILE),
     policyFile: resolve(process.env.MDN_COMPANY_POLICY_FILE),
   };
@@ -2027,6 +2050,7 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
 }
 
 async function main() {
+  installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
   if (!['gateway', 'worker', 'indexer'].includes(mode)) {
     throw new Error('用法: node resident-host.mjs <gateway|worker|indexer>');
@@ -2104,6 +2128,23 @@ async function main() {
 
   const outerApp = express();
   outerApp.disable('x-powered-by');
+  // Loopback-only read-only preview for P2 generated tailored Pitch Decks & sales visual assets
+  outerApp.use('/generated-decks', express.static(join(paths.homeDir, 'generated-decks'), { dotfiles: 'deny', index: false }));
+  const salesAssetsDir = (() => {
+    if (process.env.FORGE_SALES_DIR) return join(resolve(process.env.FORGE_SALES_DIR), 'assets');
+    if (process.env.MDN_FORGE_SALES_DIR) return join(resolve(process.env.MDN_FORGE_SALES_DIR), 'assets');
+    const relativeAssets = resolve(dirname(fileURLToPath(import.meta.url)), '../../sales/assets');
+    if (existsSync(relativeAssets)) return relativeAssets;
+    return join(homedir(), 'Documents', 'Forge', 'sales', 'assets');
+  })();
+  outerApp.use('/sales-assets', express.static(salesAssetsDir, { dotfiles: 'deny', index: false }));
+  // Loopback-only Unified CRM Cockpit & Single-Step Full-Auto Approval API (v0.5.0)
+  mountCrmConsoleRoutes(outerApp, {
+    homeDir: paths.homeDir,
+    port: config.PORT,
+    tokensDoc,
+    express,
+  });
   outerApp.use(
     [
       '/mcp',

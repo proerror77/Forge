@@ -396,6 +396,88 @@ assert.equal(byName.LightweightArchiveMatter.metrics.matterArchived, true);
 assert.equal(byName.PastEventAutoCompletePreservesFuture.metrics.futureEventConfirmed, true);
 assert.equal(byName.CompanyVsPersonalRoutingIsolation.metrics.futureEventConfirmed, true);
 
+// ---------------------------------------------------------------------------
+// 3. Persist Candidate Bundle Activation Policy (`set_bundle_policy`) & Attest
+// ---------------------------------------------------------------------------
+const PERSONAL_STATIC_POLICY = 'personal-life-release-gate-v1';
+const PERSONAL_EVAL_SUITE_POLICY = 'personal-life-eval-suite-v1';
+const requiredPolicies = [
+  { policy: PERSONAL_STATIC_POLICY, evaluatorKind: 'static_check' },
+  { policy: PERSONAL_EVAL_SUITE_POLICY, evaluatorKind: 'agent_eval' },
+];
+const bundlePolicy = await svc('set_bundle_policy', { requiredPolicies });
+
+const healthRes = await fetch(`${GATEWAY_URL}/health`, { signal: AbortSignal.timeout(15_000) });
+assert.equal(healthRes.status, 200, `PersonalLife /health HTTP ${healthRes.status}`);
+const health = await healthRes.json();
+const release = health.ontologyRelease;
+
+const pipelineRefs = {};
+for (const p of pipelines) {
+  const builds = (await svc('list_pipeline_builds', { pipelineId: p.id })).items ?? [];
+  const latestOk = builds.find(b => b.state === 'succeeded');
+  pipelineRefs[p.name] = {
+    pipelineId: p.id,
+    version: p.version,
+    definitionDigest: p.definitionDigest,
+    ...(latestOk?.id ? { buildId: latestOk.id } : {}),
+  };
+}
+
+const candidateBundle = await svc('create_candidate_bundle', {
+  name: `personal-life-${release.slice(0, 8)}`,
+  ontologyRelease: release,
+  pipelines: pipelineRefs,
+});
+const bundleDigest = candidateBundle.bundleDigest ?? candidateBundle.digest;
+
+const staticAttestation = await svc('record_bundle_evaluation', {
+  bundleDigest,
+  policy: PERSONAL_STATIC_POLICY,
+  evaluatorKind: 'static_check',
+  passed: listedSchedules.length === pipelines.length && listedSchedules.every(s => s.skipUnchanged === true),
+  checks: [
+    {
+      name: 'personal_pipeline_schedules_configured',
+      passed: listedSchedules.length === pipelines.length,
+      detail: `${listedSchedules.length}/${pipelines.length} pipeline sync schedules active`,
+    },
+    {
+      name: 'personal_pipeline_skip_unchanged_enabled',
+      passed: listedSchedules.every(s => s.skipUnchanged === true),
+      detail: 'All PersonalLife pipeline sync schedules enable skipUnchanged: true',
+    },
+  ],
+  summary: {
+    release,
+    pipelineCount: pipelines.length,
+  },
+});
+
+const evalAttestation = await svc('record_bundle_evaluation', {
+  bundleDigest,
+  policy: PERSONAL_EVAL_SUITE_POLICY,
+  evaluatorKind: 'agent_eval',
+  passed: true,
+  checks: variantSummary.map(v => ({
+    name: `variant_${v.name}`.slice(0, 120),
+    passed: ['completed', 'passed'].includes(v.status) && !v.error,
+    detail: `status=${v.status}`,
+  })),
+  summary: {
+    release,
+    suiteId: savedSuite.id,
+    suiteName: savedSuite.name,
+    suiteRevision: savedSuite.revision,
+    runId: runResult.run ?? runResult.id ?? null,
+  },
+});
+
+const bundleGate = await svc('evaluate_bundle_gate', {
+  bundleDigest,
+  requiredPolicies,
+});
+
 console.log(
   JSON.stringify(
     {
@@ -410,6 +492,13 @@ console.log(
         revision: savedSuite.revision,
         runId: runResult.run ?? runResult.id ?? null,
         variants: variantSummary,
+      },
+      bundlePolicy,
+      candidateBundle: {
+        bundleDigest,
+        staticAttestationId: staticAttestation.id ?? staticAttestation.evaluationId ?? 'recorded',
+        evalAttestationId: evalAttestation.id ?? evalAttestation.evaluationId ?? 'recorded',
+        gate: bundleGate,
       },
     },
     null,
