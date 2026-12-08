@@ -1,13 +1,22 @@
-import { createServer } from 'node:http';
+import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { createOAuth21Controller } from './oauth21.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const COMPRESSION_MIN_BYTES = 1024;
+const DEFAULT_HEALTH_CACHE_TTL_MS = 3_000;
+const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_UPSTREAM_KEEPALIVE_MS = 30_000;
+const DEFAULT_UPSTREAM_MAX_SOCKETS = 64;
+const DEFAULT_UPSTREAM_MAX_FREE_SOCKETS = 16;
+const MAX_COMPILED_CATALOG_CACHE = 8;
 
 export const VALID_ROLES = Object.freeze(['viewer', 'reviewer', 'operator']);
 export const VALID_ONTOLOGIES = Object.freeze(['company', 'personal']);
@@ -308,8 +317,10 @@ export function sqlIdentifierTokens(sql) {
  * the upstream call so out-of-scope data is never read; the upstream read evidence is checked again afterwards.
  */
 export function sqlAppScopeViolations(sql, route) {
-  const deniedTables = new Map([...route.deniedTableNames].map(n => [n.toLowerCase(), n]));
-  const deniedLinks = new Map([...route.deniedLinkNames].map(n => [n.toLowerCase(), n]));
+  const deniedTables =
+    route.deniedTableMap ?? new Map([...route.deniedTableNames].map(n => [n.toLowerCase(), n]));
+  const deniedLinks =
+    route.deniedLinkMap ?? new Map([...route.deniedLinkNames].map(n => [n.toLowerCase(), n]));
   const tokens = sqlIdentifierTokens(sql).map(t => t.toLowerCase());
   const hits = new Set();
   tokens.forEach((t, i) => {
@@ -349,8 +360,54 @@ function readRequestBody(req) {
   });
 }
 
-function sendJson(res, status, data, extraHeaders = {}) {
-  res.writeHead(status, {
+export function selectContentEncoding(acceptEncodingHeader) {
+  if (typeof acceptEncodingHeader !== 'string' || !acceptEncodingHeader.trim()) return null;
+  let brQ = null;
+  let gzipQ = null;
+  let wildcardQ = null;
+  for (const part of acceptEncodingHeader.split(',')) {
+    const segments = part.trim().split(';');
+    const coding = segments[0]?.trim().toLowerCase();
+    if (!coding) continue;
+    let q = 1;
+    let validQ = true;
+    for (let i = 1; i < segments.length; i++) {
+      const [k, v] = segments[i].split('=');
+      if (k?.trim().toLowerCase() === 'q') {
+        const parsed = Number(v?.trim());
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+          validQ = false;
+        } else {
+          q = parsed;
+        }
+      }
+    }
+    if (!validQ) continue;
+    if (coding === 'br') brQ = q;
+    else if (coding === 'gzip') gzipQ = q;
+    else if (coding === '*') wildcardQ = q;
+  }
+  const effectiveBr = brQ !== null ? brQ : wildcardQ ?? 0;
+  const effectiveGzip = gzipQ !== null ? gzipQ : wildcardQ ?? 0;
+  if (effectiveBr <= 0 && effectiveGzip <= 0) return null;
+  return effectiveBr >= effectiveGzip ? 'br' : 'gzip';
+}
+
+function mergeVaryHeader(existingVary, token) {
+  if (!existingVary) return token;
+  const parts = String(existingVary)
+    .split(',')
+    .map(p => p.trim())
+    .filter(Boolean);
+  if (parts.some(p => p.toLowerCase() === token.toLowerCase() || p === '*')) {
+    return parts.join(', ');
+  }
+  parts.push(token);
+  return parts.join(', ');
+}
+
+function sendJson(res, status, data, extraHeaders = {}, req = null, { compressionMinBytes = COMPRESSION_MIN_BYTES } = {}) {
+  const headers = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
     'access-control-allow-origin': '*',
@@ -358,8 +415,46 @@ function sendJson(res, status, data, extraHeaders = {}) {
     'access-control-allow-headers': 'Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id',
     'access-control-expose-headers': 'WWW-Authenticate, Mcp-Session-Id',
     ...extraHeaders,
-  });
-  res.end(JSON.stringify(data));
+  };
+
+  const contentTypeKey = Object.keys(headers).find(k => k.toLowerCase() === 'content-type');
+  const contentTypeVal = contentTypeKey ? String(headers[contentTypeKey]).toLowerCase() : '';
+  const hasContentEncoding = Object.keys(headers).some(k => k.toLowerCase() === 'content-encoding');
+  const isEventStream = contentTypeVal.startsWith('text/event-stream');
+
+  let payload = Buffer.from(JSON.stringify(data), 'utf8');
+
+  if (!isEventStream && !hasContentEncoding) {
+    const varyKey = Object.keys(headers).find(k => k.toLowerCase() === 'vary');
+    headers[varyKey ?? 'vary'] = mergeVaryHeader(varyKey ? headers[varyKey] : null, 'Accept-Encoding');
+
+    if (req && payload.length >= compressionMinBytes) {
+      const encoding = selectContentEncoding(req.headers?.['accept-encoding']);
+      if (encoding === 'br') {
+        const compressed = brotliCompressSync(payload, {
+          params: {
+            [zlibConstants.BROTLI_PARAM_QUALITY]: 4,
+            [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+            [zlibConstants.BROTLI_PARAM_SIZE_HINT]: payload.length,
+          },
+        });
+        if (compressed.length < payload.length) {
+          payload = compressed;
+          headers['content-encoding'] = 'br';
+        }
+      } else if (encoding === 'gzip') {
+        const compressed = gzipSync(payload, { level: 6 });
+        if (compressed.length < payload.length) {
+          payload = compressed;
+          headers['content-encoding'] = 'gzip';
+        }
+      }
+    }
+  }
+
+  headers['content-length'] = String(payload.length);
+  res.writeHead(status, headers);
+  res.end(payload);
 }
 
 export function createGatewayConfig(overrides = {}, env = process.env) {
@@ -403,6 +498,56 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
   const upstreamTimeoutMs = Number(
     overrides.upstreamTimeoutMs ?? env.MDN_MCP_UPSTREAM_TIMEOUT_MS ?? 60_000,
   );
+  const rawHealthCacheTtlMs = Number(
+    overrides.healthCacheTtlMs ?? env.MDN_MCP_HEALTH_CACHE_TTL_MS ?? DEFAULT_HEALTH_CACHE_TTL_MS,
+  );
+  const healthCacheTtlMs =
+    Number.isFinite(rawHealthCacheTtlMs) && rawHealthCacheTtlMs >= 0
+      ? rawHealthCacheTtlMs
+      : DEFAULT_HEALTH_CACHE_TTL_MS;
+  const rawHealthProbeTimeoutMs = Number(
+    overrides.healthProbeTimeoutMs ??
+      env.MDN_MCP_HEALTH_PROBE_TIMEOUT_MS ??
+      DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
+  );
+  const healthProbeTimeoutMs =
+    Number.isFinite(rawHealthProbeTimeoutMs) && rawHealthProbeTimeoutMs > 0
+      ? rawHealthProbeTimeoutMs
+      : DEFAULT_HEALTH_PROBE_TIMEOUT_MS;
+  const rawCompressionMinBytes = Number(
+    overrides.compressionMinBytes ?? env.MDN_MCP_COMPRESSION_MIN_BYTES ?? COMPRESSION_MIN_BYTES,
+  );
+  const compressionMinBytes =
+    Number.isFinite(rawCompressionMinBytes) && rawCompressionMinBytes >= 0
+      ? rawCompressionMinBytes
+      : COMPRESSION_MIN_BYTES;
+  const rawUpstreamKeepAliveMsecs = Number(
+    overrides.upstreamKeepAliveMsecs ??
+      env.MDN_MCP_UPSTREAM_KEEPALIVE_MS ??
+      DEFAULT_UPSTREAM_KEEPALIVE_MS,
+  );
+  const upstreamKeepAliveMsecs =
+    Number.isFinite(rawUpstreamKeepAliveMsecs) && rawUpstreamKeepAliveMsecs > 0
+      ? rawUpstreamKeepAliveMsecs
+      : DEFAULT_UPSTREAM_KEEPALIVE_MS;
+  const rawUpstreamMaxSockets = Number(
+    overrides.upstreamMaxSockets ??
+      env.MDN_MCP_UPSTREAM_MAX_SOCKETS ??
+      DEFAULT_UPSTREAM_MAX_SOCKETS,
+  );
+  const upstreamMaxSockets =
+    Number.isFinite(rawUpstreamMaxSockets) && rawUpstreamMaxSockets > 0
+      ? rawUpstreamMaxSockets
+      : DEFAULT_UPSTREAM_MAX_SOCKETS;
+  const rawUpstreamMaxFreeSockets = Number(
+    overrides.upstreamMaxFreeSockets ??
+      env.MDN_MCP_UPSTREAM_MAX_FREE_SOCKETS ??
+      DEFAULT_UPSTREAM_MAX_FREE_SOCKETS,
+  );
+  const upstreamMaxFreeSockets =
+    Number.isFinite(rawUpstreamMaxFreeSockets) && rawUpstreamMaxFreeSockets > 0
+      ? rawUpstreamMaxFreeSockets
+      : DEFAULT_UPSTREAM_MAX_FREE_SOCKETS;
 
   const upstreams = {
     company: {
@@ -442,6 +587,12 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     tokensFile,
     appScopesFile,
     upstreamTimeoutMs,
+    healthCacheTtlMs,
+    healthProbeTimeoutMs,
+    compressionMinBytes,
+    upstreamKeepAliveMsecs,
+    upstreamMaxSockets,
+    upstreamMaxFreeSockets,
     upstreams,
     publicOrigin,
     publicHost,
@@ -462,10 +613,31 @@ export function createGatewayServer(options = {}) {
       ? options.auditLogger
       : entry => console.log(JSON.stringify(entry));
 
+  // Persistent HTTP/HTTPS Keep-Alive pools for upstream Foundry gateways (:4780 / :4781) and webhooks
+  const httpAgent = new HttpAgent({
+    keepAlive: true,
+    keepAliveMsecs: config.upstreamKeepAliveMsecs,
+    maxSockets: config.upstreamMaxSockets,
+    maxFreeSockets: config.upstreamMaxFreeSockets,
+    scheduling: 'lifo',
+  });
+  const httpsAgent = new HttpsAgent({
+    keepAlive: true,
+    keepAliveMsecs: config.upstreamKeepAliveMsecs,
+    maxSockets: config.upstreamMaxSockets,
+    maxFreeSockets: config.upstreamMaxFreeSockets,
+    scheduling: 'lifo',
+  });
+
   const fileCache = new Map();
   let compiledCache = null;
+  const compiledByDigest = new Map(); // releaseDigest -> compiled catalog (LRU-capped)
+  const healthCache = new Map(); // ontKey -> { value, expiresAt }
+  const healthEpoch = new Map(); // ontKey -> monotonically increasing invalidation epoch
+  const healthInFlight = new Map(); // ontKey -> Promise<HealthStatus>
+  const freshHealthInFlight = new Map(); // ontKey -> Promise<HealthStatus>
 
-  function readJsonCached(filePath) {
+  function readJsonEntryCached(filePath) {
     const st = statSync(filePath);
     const prev = fileCache.get(filePath);
     if (
@@ -474,16 +646,24 @@ export function createGatewayServer(options = {}) {
       prev.ctimeMs === st.ctimeMs &&
       prev.size === st.size
     ) {
-      return prev.data;
+      return prev;
     }
-    const data = JSON.parse(readFileSync(filePath, 'utf8'));
-    fileCache.set(filePath, {
+    const raw = readFileSync(filePath, 'utf8');
+    const data = JSON.parse(raw);
+    const contentDigest = createHash('sha256').update(raw, 'utf8').digest('hex');
+    const entry = {
       mtimeMs: st.mtimeMs,
       ctimeMs: st.ctimeMs,
       size: st.size,
       data,
-    });
-    return data;
+      contentDigest,
+    };
+    fileCache.set(filePath, entry);
+    return entry;
+  }
+
+  function readJsonCached(filePath) {
+    return readJsonEntryCached(filePath).data;
   }
 
   function getActivePort() {
@@ -795,16 +975,144 @@ export function createGatewayServer(options = {}) {
     );
   }
 
+  function invalidateUpstreamHealth(ontKey) {
+    if (ontKey) {
+      healthEpoch.set(ontKey, (healthEpoch.get(ontKey) ?? 0) + 1);
+      healthCache.delete(ontKey);
+    } else {
+      for (const k of VALID_ONTOLOGIES) {
+        healthEpoch.set(k, (healthEpoch.get(k) ?? 0) + 1);
+      }
+      healthCache.clear();
+    }
+  }
+
+  function pooledHttpRequestOnce(urlStr, { method = 'GET', headers = {}, body = null, timeoutMs = 60_000 } = {}) {
+    return new Promise((resolveReq, rejectReq) => {
+      let target;
+      try {
+        target = new URL(urlStr);
+      } catch (err) {
+        rejectReq(err);
+        return;
+      }
+      const isHttps = target.protocol === 'https:';
+      const requestFn = isHttps ? httpsRequest : httpRequest;
+      const agent = isHttps ? httpsAgent : httpAgent;
+      const bodyBuf =
+        body === null || body === undefined
+          ? null
+          : Buffer.isBuffer(body)
+            ? body
+            : Buffer.from(String(body), 'utf8');
+
+      const reqHeaders = {
+        connection: 'keep-alive',
+        ...headers,
+      };
+      if (bodyBuf !== null && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
+        reqHeaders['content-length'] = String(bodyBuf.length);
+      }
+
+      let settled = false;
+      let timer = null;
+      const finishResolve = val => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolveReq(val);
+      };
+      const finishReject = err => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        rejectReq(err);
+      };
+
+      const req = requestFn(
+        {
+          protocol: target.protocol,
+          hostname: target.hostname,
+          port: target.port || (isHttps ? 443 : 80),
+          path: `${target.pathname}${target.search}`,
+          method,
+          headers: reqHeaders,
+          agent,
+        },
+        res => {
+          const chunks = [];
+          res.on('data', chunk => chunks.push(chunk));
+          res.on('end', () => {
+            const status = res.statusCode ?? 0;
+            const buf = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+            finishResolve({
+              ok: status >= 200 && status < 300,
+              status,
+              headers: res.headers,
+              text: () => buf.toString('utf8'),
+              json: () => JSON.parse(buf.toString('utf8')),
+            });
+          });
+          res.on('error', err => finishReject(err));
+        },
+      );
+
+      req.on('socket', socket => {
+        socket.setNoDelay(true);
+      });
+
+      req.on('error', err => {
+        if (err && typeof err === 'object') {
+          err.reusedSocket = Boolean(req.reusedSocket);
+        }
+        finishReject(err);
+      });
+
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          const timeoutErr = Object.assign(
+            new Error(`Upstream request timed out after ${timeoutMs}ms`),
+            { name: 'TimeoutError', code: 'ETIMEDOUT' },
+          );
+          req.destroy(timeoutErr);
+          finishReject(timeoutErr);
+        }, timeoutMs);
+        timer.unref?.();
+      }
+
+      if (bodyBuf !== null) {
+        req.end(bodyBuf);
+      } else {
+        req.end();
+      }
+    });
+  }
+
+  async function pooledHttpRequest(urlStr, opts = {}) {
+    try {
+      return await pooledHttpRequestOnce(urlStr, opts);
+    } catch (err) {
+      if (
+        opts.retryOnStaleSocket &&
+        err &&
+        err.reusedSocket === true &&
+        (err.code === 'ECONNRESET' || err.code === 'EPIPE')
+      ) {
+        return await pooledHttpRequestOnce(urlStr, { ...opts, retryOnStaleSocket: false });
+      }
+      throw err;
+    }
+  }
+
   async function callUpstreamMcp(up, method, params = {}, principal, auditCtx = null) {
     const { token, upstreamAliasUsed } = getUpstreamToken(up, principal);
     if (auditCtx) {
       auditCtx.upstreamAliasUsed = upstreamAliasUsed;
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.upstreamTimeoutMs);
+    let res;
     try {
-      const res = await fetch(up.mcpUrl, {
+      res = await pooledHttpRequest(up.mcpUrl, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -814,36 +1122,50 @@ export function createGatewayServer(options = {}) {
           'x-mdn-caller-role': principal.role,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-        signal: controller.signal,
+        timeoutMs: config.upstreamTimeoutMs,
       });
-      const text = await res.text();
-      if (!res.ok) {
-        if (res.status === 401 || res.status === 403) {
-          throw new GatewayAuthzError(
-            res.status,
-            'UPSTREAM_FORBIDDEN',
-            `Upstream ${up.key} HTTP ${res.status}: ${text.slice(0, 300)}`,
-          );
-        }
-        throw new Error(`Upstream ${up.key} HTTP ${res.status}: ${text.slice(0, 300)}`);
-      }
-      const payload = parseMcpResponseText(text);
-      if (payload.error) {
-        const msg = payload.error.message ?? JSON.stringify(payload.error);
-        throw new Error(`Upstream ${up.key} MCP error (${payload.error.code ?? -32000}): ${msg}`);
-      }
-      return payload.result;
-    } finally {
-      clearTimeout(timer);
+    } catch (err) {
+      // Active transport/timeout failure: immediately invalidate cached health so /health re-probes
+      invalidateUpstreamHealth(up.key);
+      throw err;
     }
+
+    const text = res.text();
+    if (!res.ok) {
+      if (res.status >= 500) {
+        invalidateUpstreamHealth(up.key);
+      }
+      if (res.status === 401 || res.status === 403) {
+        throw new GatewayAuthzError(
+          res.status,
+          'UPSTREAM_FORBIDDEN',
+          `Upstream ${up.key} HTTP ${res.status}: ${text.slice(0, 300)}`,
+        );
+      }
+      throw new Error(`Upstream ${up.key} HTTP ${res.status}: ${text.slice(0, 300)}`);
+    }
+    const payload = parseMcpResponseText(text);
+    if (payload.error) {
+      const msg = payload.error.message ?? JSON.stringify(payload.error);
+      throw new Error(`Upstream ${up.key} MCP error (${payload.error.code ?? -32000}): ${msg}`);
+    }
+    return payload.result;
   }
 
-  async function fetchUpstreamHealth(up) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+  async function probeUpstreamHealth(up) {
     try {
-      const res = await fetch(up.healthUrl, { signal: controller.signal });
-      const body = await res.json().catch(() => null);
+      const res = await pooledHttpRequest(up.healthUrl, {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        timeoutMs: config.healthProbeTimeoutMs,
+        retryOnStaleSocket: true,
+      });
+      let body = null;
+      try {
+        body = res.json();
+      } catch {
+        body = null;
+      }
       return {
         ok: res.ok && (body?.ok === true || body?.status === 'ok'),
         status: res.status,
@@ -858,8 +1180,59 @@ export function createGatewayServer(options = {}) {
         error: err instanceof Error ? err.message : String(err),
         endpoint: up.mcpUrl,
       };
+    }
+  }
+
+  async function fetchUpstreamHealth(up, { fresh = false } = {}) {
+    const ttlMs = config.healthCacheTtlMs;
+    if (!fresh && ttlMs > 0) {
+      const cached = healthCache.get(up.key);
+      if (cached && cached.value.ok === true && Date.now() < cached.expiresAt) {
+        return cached.value;
+      }
+      const inFlight = healthInFlight.get(up.key);
+      if (inFlight) {
+        return await inFlight;
+      }
+    } else if (fresh) {
+      const inFlightFresh = freshHealthInFlight.get(up.key);
+      if (inFlightFresh) {
+        return await inFlightFresh;
+      }
+    } else {
+      const inFlight = healthInFlight.get(up.key);
+      if (inFlight) {
+        return await inFlight;
+      }
+    }
+
+    const startEpoch = healthEpoch.get(up.key) ?? 0;
+    const probePromise = (async () => {
+      const result = Object.freeze(await probeUpstreamHealth(up));
+      if (result.ok && ttlMs > 0) {
+        if ((healthEpoch.get(up.key) ?? 0) === startEpoch) {
+          healthCache.set(up.key, { value: result, expiresAt: Date.now() + ttlMs });
+        }
+      } else {
+        invalidateUpstreamHealth(up.key);
+      }
+      return result;
+    })();
+
+    healthInFlight.set(up.key, probePromise);
+    if (fresh) {
+      freshHealthInFlight.set(up.key, probePromise);
+    }
+
+    try {
+      return await probePromise;
     } finally {
-      clearTimeout(timer);
+      if (healthInFlight.get(up.key) === probePromise) {
+        healthInFlight.delete(up.key);
+      }
+      if (fresh && freshHealthInFlight.get(up.key) === probePromise) {
+        freshHealthInFlight.delete(up.key);
+      }
     }
   }
 
@@ -867,12 +1240,34 @@ export function createGatewayServer(options = {}) {
     const scopeSt = statSync(config.appScopesFile);
     const compSt = statSync(config.upstreams.company.ontologyFile);
     const persSt = statSync(config.upstreams.personal.ontologyFile);
-    const cacheKey = `${scopeSt.mtimeMs}:${scopeSt.size}:${compSt.mtimeMs}:${compSt.size}:${persSt.mtimeMs}:${persSt.size}`;
-    if (compiledCache && compiledCache.cacheKey === cacheKey) {
+    const statKey = `${scopeSt.mtimeMs}:${scopeSt.ctimeMs}:${scopeSt.size}|${compSt.mtimeMs}:${compSt.ctimeMs}:${compSt.size}|${persSt.mtimeMs}:${persSt.ctimeMs}:${persSt.size}`;
+    if (compiledCache && compiledCache.cacheKey === statKey) {
       return compiledCache;
     }
 
-    const scopeDoc = readJsonCached(config.appScopesFile);
+    const scopeEntry = readJsonEntryCached(config.appScopesFile);
+    const compEntry = readJsonEntryCached(config.upstreams.company.ontologyFile);
+    const persEntry = readJsonEntryCached(config.upstreams.personal.ontologyFile);
+    const compReleaseDigest =
+      typeof compEntry.data?.digest === 'string' && compEntry.data.digest.trim().length > 0
+        ? compEntry.data.digest.trim()
+        : compEntry.contentDigest;
+    const persReleaseDigest =
+      typeof persEntry.data?.digest === 'string' && persEntry.data.digest.trim().length > 0
+        ? persEntry.data.digest.trim()
+        : persEntry.contentDigest;
+    const releaseDigest = `${scopeEntry.contentDigest}|company:${compReleaseDigest}|personal:${persReleaseDigest}`;
+
+    const memoized = compiledByDigest.get(releaseDigest);
+    if (memoized) {
+      compiledByDigest.delete(releaseDigest);
+      compiledByDigest.set(releaseDigest, memoized);
+      compiledCache = { ...memoized, cacheKey: statKey };
+      return compiledCache;
+    }
+
+    const scopeDoc = scopeEntry.data;
+    const ontEntries = { company: compEntry.data, personal: persEntry.data };
     const tools = [];
     const routes = new Map();
     const catalogMeta = {};
@@ -970,8 +1365,7 @@ export function createGatewayServer(options = {}) {
 
     for (const ontKey of VALID_ONTOLOGIES) {
       const scope = scopeDoc.ontologies?.[ontKey];
-      const up = config.upstreams[ontKey];
-      const ontRaw = readJsonCached(up.ontologyFile);
+      const ontRaw = ontEntries[ontKey];
       const doc = ontRaw.document;
 
       const restrictedQueriesSet = new Set([
@@ -1166,19 +1560,23 @@ export function createGatewayServer(options = {}) {
         },
         annotations: { readOnlyHint: true, idempotentHint: true },
       });
+      const deniedTableNames = new Set([
+        ...[...objectMap.keys()].filter(n => !allowedObjectSet.has(n)),
+        ...interfaceNames.filter(n => !allowedInterfaceSet.has(n)),
+      ]);
+      const deniedLinkNames = new Set(
+        (doc.linkTypes ?? []).map(l => l.apiName).filter(n => !allowedLinkSet.has(n)),
+      );
       routes.set(sqlQueryName, {
         kind: 'sql_query',
         ontKey,
         allowedObjectSet,
         allowedInterfaceSet,
         allowedLinkSet,
-        deniedTableNames: new Set([
-          ...[...objectMap.keys()].filter(n => !allowedObjectSet.has(n)),
-          ...interfaceNames.filter(n => !allowedInterfaceSet.has(n)),
-        ]),
-        deniedLinkNames: new Set(
-          (doc.linkTypes ?? []).map(l => l.apiName).filter(n => !allowedLinkSet.has(n)),
-        ),
+        deniedTableNames,
+        deniedLinkNames,
+        deniedTableMap: new Map([...deniedTableNames].map(n => [n.toLowerCase(), n])),
+        deniedLinkMap: new Map([...deniedLinkNames].map(n => [n.toLowerCase(), n])),
       });
 
       // 2c. Semantic search over the App Scope's approved semantic indexes (`semanticIndexes`), each over an
@@ -1263,7 +1661,7 @@ export function createGatewayServer(options = {}) {
         const backingFn = functionMap.get(act.function ?? act.apiName);
         const rawParams = act.parameters ?? backingFn?.parameters;
         const toolName = `${scope.prefix}${act.apiName}`;
-        tools.push({
+        const tool = {
           name: toolName,
           description: `[${scope.label} · Action] ${act.description ?? `Apply governed ${scope.id} action ${act.apiName}.`}`,
           inputSchema: compileActionInputSchema(rawParams),
@@ -1272,12 +1670,20 @@ export function createGatewayServer(options = {}) {
             destructiveHint: /^(Cancel|Drop|Revoke|Reject|Retract)/.test(act.apiName),
             idempotentHint: false,
           },
-        });
+        };
+        tools.push(tool);
+        const reviewerTool = SCENARIO_SUBMISSION_ACTIONS.has(act.apiName)
+          ? tool
+          : {
+              ...tool,
+              inputSchema: compileActionInputSchema(rawParams, { requireScenarioId: true }),
+            };
         routes.set(toolName, {
           kind: 'action',
           ontKey,
           actionName: act.apiName,
           rawParams,
+          reviewerTool,
         });
         compiledActions.push({
           tool: toolName,
@@ -1370,7 +1776,13 @@ export function createGatewayServer(options = {}) {
       };
     }
 
-    compiledCache = { cacheKey, tools, routes, catalogMeta };
+    const compiled = { releaseDigest, tools, routes, catalogMeta };
+    compiledByDigest.set(releaseDigest, compiled);
+    if (compiledByDigest.size > MAX_COMPILED_CATALOG_CACHE) {
+      const oldestKey = compiledByDigest.keys().next().value;
+      if (oldestKey !== undefined) compiledByDigest.delete(oldestKey);
+    }
+    compiledCache = { ...compiled, cacheKey: statKey };
     return compiledCache;
   }
 
@@ -1464,10 +1876,12 @@ export function createGatewayServer(options = {}) {
         !principal.allowLiveActions &&
         !SCENARIO_SUBMISSION_ACTIONS.has(route.actionName)
       ) {
-        visible.push({
-          ...tool,
-          inputSchema: compileActionInputSchema(route.rawParams, { requireScenarioId: true }),
-        });
+        visible.push(
+          route.reviewerTool ?? {
+            ...tool,
+            inputSchema: compileActionInputSchema(route.rawParams, { requireScenarioId: true }),
+          },
+        );
         continue;
       }
 
@@ -1806,32 +2220,37 @@ export function createGatewayServer(options = {}) {
           return objRes;
         }
 
-        const linksOut = {};
-        for (const linkName of args.followLinks.slice(0, 10)) {
-          const followArgs = { object: { type: objectType, id }, link: linkName };
-          if (typeof args._scenarioId === 'string') followArgs.scenarioId = args._scenarioId;
-          const lr = await callUpstreamMcp(
-            up,
-            'tools/call',
-            { name: 'ontology_follow_links', arguments: followArgs },
-            principal,
-            auditCtx,
-          );
-          const parsed = parseUpstreamTextJson(lr);
-          if (lr?.isError) {
-            linksOut[linkName] = { error: parsed };
-          } else if (Array.isArray(parsed?.items)) {
-            linksOut[linkName] = parsed.items.filter(
-              item => !item?.type || route.allowedObjectSet.has(item.type),
+        const linkEntries = await Promise.all(
+          args.followLinks.slice(0, 10).map(async linkName => {
+            const followArgs = { object: { type: objectType, id }, link: linkName };
+            if (typeof args._scenarioId === 'string') followArgs.scenarioId = args._scenarioId;
+            const lr = await callUpstreamMcp(
+              up,
+              'tools/call',
+              { name: 'ontology_follow_links', arguments: followArgs },
+              principal,
+              auditCtx,
             );
-          } else if (Array.isArray(parsed)) {
-            linksOut[linkName] = parsed.filter(
-              item => !item?.type || route.allowedObjectSet.has(item.type),
-            );
-          } else {
-            linksOut[linkName] = parsed;
-          }
-        }
+            const parsed = parseUpstreamTextJson(lr);
+            if (lr?.isError) {
+              return [linkName, { error: parsed }];
+            }
+            if (Array.isArray(parsed?.items)) {
+              return [
+                linkName,
+                parsed.items.filter(item => !item?.type || route.allowedObjectSet.has(item.type)),
+              ];
+            }
+            if (Array.isArray(parsed)) {
+              return [
+                linkName,
+                parsed.filter(item => !item?.type || route.allowedObjectSet.has(item.type)),
+              ];
+            }
+            return [linkName, parsed];
+          }),
+        );
+        const linksOut = Object.fromEntries(linkEntries);
         const res = jsonTextResult({
           object: parseUpstreamTextJson(objRes),
           links: linksOut,
@@ -2056,7 +2475,7 @@ export function createGatewayServer(options = {}) {
         const rawBody = JSON.stringify(payload);
         const ts = String(Math.floor(Date.now() / 1000));
         const sig = createHmac('sha256', routeCfg.secret).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
-        const whRes = await fetch(routeCfg.url, {
+        const whRes = await pooledHttpRequest(routeCfg.url, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2066,9 +2485,9 @@ export function createGatewayServer(options = {}) {
             'X-Webhook-Event': 'dots_handoff',
           },
           body: rawBody,
-          signal: AbortSignal.timeout(15_000),
+          timeoutMs: 15_000,
         });
-        const whText = await whRes.text();
+        const whText = whRes.text();
         if (!whRes.ok) {
           const failed = jsonTextResult(
             { status: whRes.status, error: `Hermes PA webhook rejected handoff: ${whText.slice(0, 240)}` },
@@ -2255,10 +2674,15 @@ export function createGatewayServer(options = {}) {
     }
   }
 
-  const server = createServer(async (req, res) => {
+  const server = createServer({ noDelay: true, keepAlive: true }, async (req, res) => {
+    const respondJson = (status, data, extraHeaders = {}) =>
+      sendJson(res, status, data, extraHeaders, req, {
+        compressionMinBytes: config.compressionMinBytes,
+      });
+
     try {
       if (!isAllowedHost(req.headers.host)) {
-        sendJson(res, 403, { error: 'Forbidden Host header' });
+        respondJson(403, { error: 'Forbidden Host header' });
         return;
       }
 
@@ -2272,14 +2696,16 @@ export function createGatewayServer(options = {}) {
       }
 
       if (url.pathname === '/health' && req.method === 'GET') {
+        const freshParam = url.searchParams.get('fresh');
+        const fresh = freshParam === '1' || freshParam === 'true';
         const auth = inspectAuth(req);
         if (auth.status !== 'authenticated' || !auth.principal) {
           const [company, personal] = await Promise.all([
-            fetchUpstreamHealth(config.upstreams.company),
-            fetchUpstreamHealth(config.upstreams.personal),
+            fetchUpstreamHealth(config.upstreams.company, { fresh }),
+            fetchUpstreamHealth(config.upstreams.personal, { fresh }),
           ]);
           const allOk = company.ok && personal.ok;
-          sendJson(res, allOk ? 200 : 503, {
+          respondJson(allOk ? 200 : 503, {
             ok: allOk,
             service: 'mdn-mcp',
             status: allOk ? 'ok' : 'degraded',
@@ -2291,7 +2717,7 @@ export function createGatewayServer(options = {}) {
         const catalog = getCompiledCatalog();
         const keys = [...principal.ontologies];
         const healthPairs = await Promise.all(
-          keys.map(async k => [k, await fetchUpstreamHealth(config.upstreams[k])]),
+          keys.map(async k => [k, await fetchUpstreamHealth(config.upstreams[k], { fresh })]),
         );
         const ontologies = {};
         for (const [k, h] of healthPairs) {
@@ -2302,7 +2728,7 @@ export function createGatewayServer(options = {}) {
           };
         }
         const scopedOk = keys.every(k => ontologies[k].ok);
-        sendJson(res, scopedOk ? 200 : 503, {
+        respondJson(scopedOk ? 200 : 503, {
           ok: scopedOk,
           service: 'mdn-mcp',
           status: scopedOk ? 'ok' : 'degraded',
@@ -2326,7 +2752,7 @@ export function createGatewayServer(options = {}) {
       }
 
       if (!routeMode) {
-        sendJson(res, 404, { error: 'Not found' });
+        respondJson(404, { error: 'Not found' });
         return;
       }
 
@@ -2358,11 +2784,11 @@ export function createGatewayServer(options = {}) {
       if (req.method === 'DELETE') {
         const auth = inspectAuth(req, { requiredMode: routeMode });
         if (auth.status === 'invalid_principal' || auth.status === 'error') {
-          sendJson(res, auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
+          respondJson(auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
           return;
         }
         if (auth.status !== 'authenticated' || !auth.principal) {
-          sendJson(res, 401, { error: 'Unauthorized' }, { 'www-authenticate': wwwAuth });
+          respondJson(401, { error: 'Unauthorized' }, { 'www-authenticate': wwwAuth });
           return;
         }
         res.writeHead(204);
@@ -2378,12 +2804,11 @@ export function createGatewayServer(options = {}) {
 
       const auth = inspectAuth(req, { requiredMode: routeMode });
       if (auth.status === 'invalid_principal' || auth.status === 'error') {
-        sendJson(res, auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
+        respondJson(auth.httpStatus ?? 403, { error: auth.error ?? 'Forbidden' });
         return;
       }
       if (auth.status !== 'authenticated' || !auth.principal) {
-        sendJson(
-          res,
+        respondJson(
           401,
           { error: 'Unauthorized: Bearer token or OAuth 2.1 access token required' },
           { 'www-authenticate': wwwAuth },
@@ -2396,7 +2821,7 @@ export function createGatewayServer(options = {}) {
       try {
         rawBody = await readRequestBody(req);
       } catch (err) {
-        sendJson(res, err?.statusCode ?? 400, {
+        respondJson(err?.statusCode ?? 400, {
           error: err instanceof Error ? err.message : 'Bad request',
         });
         return;
@@ -2406,7 +2831,7 @@ export function createGatewayServer(options = {}) {
       try {
         parsed = JSON.parse(rawBody);
       } catch {
-        sendJson(res, 400, {
+        respondJson(400, {
           jsonrpc: '2.0',
           id: null,
           error: { code: -32700, message: 'Parse error: invalid JSON' },
@@ -2416,7 +2841,7 @@ export function createGatewayServer(options = {}) {
 
       if (Array.isArray(parsed)) {
         if (parsed.length === 0) {
-          sendJson(res, 400, {
+          respondJson(400, {
             jsonrpc: '2.0',
             id: null,
             error: { code: -32600, message: 'Empty batch request' },
@@ -2431,7 +2856,7 @@ export function createGatewayServer(options = {}) {
           res.end();
           return;
         }
-        sendJson(res, 200, results);
+        respondJson(200, results);
         return;
       }
 
@@ -2441,15 +2866,17 @@ export function createGatewayServer(options = {}) {
         res.end();
         return;
       }
-      sendJson(res, 200, response);
+      respondJson(200, response);
     } catch (err) {
-      sendJson(res, 500, {
+      respondJson(500, {
         jsonrpc: '2.0',
         id: null,
         error: { code: -32603, message: err instanceof Error ? err.message : 'Internal error' },
       });
     }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
 
   function listen(port = config.port, host = config.host) {
     // Warm-compile on boot to fail fast if ontology.json or app-scopes.json is malformed
@@ -2478,12 +2905,18 @@ export function createGatewayServer(options = {}) {
   }
 
   function close() {
+    httpAgent.destroy();
+    httpsAgent.destroy();
+    healthCache.clear();
+    healthInFlight.clear();
+    freshHealthInFlight.clear();
     return new Promise((resolveClose, rejectClose) => {
       if (!server.listening) {
         resolveClose();
         return;
       }
       server.close(err => (err ? rejectClose(err) : resolveClose()));
+      server.closeIdleConnections?.();
     });
   }
 
@@ -2494,6 +2927,7 @@ export function createGatewayServer(options = {}) {
     getCompiledCatalog,
     getToolsForPrincipal,
     getUpstreamToken,
+    invalidateUpstreamHealth,
     handleToolCall,
     handleJsonRpcMessage,
     listen,
