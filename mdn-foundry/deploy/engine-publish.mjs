@@ -108,11 +108,19 @@ export function parseExtraSolutionsSpec(env = process.env, primaryOntologyId = n
 
 /**
  * Resolve the canonical expected runtimeId for an ontology on the active DB handle.
- * Forward-compatible with per-ontology runtimeId when supported by MDN-Foundry
- * (`db.runtimeIdFor(ontologyId)` or `db.ontologyRuntimeIds`), falling back cleanly
- * to the host canonical `db.runtimeId` on current Foundry engines.
+ * Matches MDN-Foundry PR #74's exact Database API (`db.runtimeIdForOntology(ontologyId)`
+ * and `db.ontologyRuntimeIds` Record snapshot) while remaining backward-compatible with
+ * legacy Foundry 0.17/0.18 engines that only expose host `db.runtimeId`.
  */
-export function resolveTargetRuntimeId(db, ontologyId) {
+export function resolveTargetRuntimeId(db, ontologyId, resolveRuntimeIdFn = null) {
+  if (typeof db?.runtimeIdForOntology === 'function') {
+    const scoped = db.runtimeIdForOntology(ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (typeof resolveRuntimeIdFn === 'function') {
+    const scoped = resolveRuntimeIdFn(db, ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
   if (typeof db?.runtimeIdFor === 'function') {
     const scoped = db.runtimeIdFor(ontologyId);
     if (typeof scoped === 'string' && scoped.length > 0) return scoped;
@@ -131,6 +139,99 @@ export function resolveTargetRuntimeId(db, ontologyId) {
     return db.ontologyRuntimeIds[ontologyId];
   }
   return db.runtimeId;
+}
+
+export function supportsPerOntologyRuntimeIds(db) {
+  return typeof db?.runtimeIdForOntology === 'function' || typeof db?.runtimeIdFor === 'function';
+}
+
+function computeExtraRuntimeId(extraInstallation, spec, coreDigest, computeOntologyRuntimeId = null) {
+  if (!coreDigest) return null;
+  if (typeof extraInstallation?.runtimeId === 'function') {
+    return extraInstallation.runtimeId(coreDigest);
+  }
+  if (typeof computeOntologyRuntimeId === 'function') {
+    return computeOntologyRuntimeId(coreDigest, spec?.sha256 ?? null);
+  }
+  return null;
+}
+
+/**
+ * Register per-ontology runtimeIds onto an existing MDN-Foundry PR #74 Database handle.
+ * Strictly a no-op on legacy Foundry 0.17/0.18 engines that lack `db.runtimeIdForOntology`.
+ */
+export function registerPerOntologyRuntimeIds(
+  db,
+  primaryInstallation,
+  loadedExtras,
+  coreDigest,
+  computeOntologyRuntimeId = null,
+) {
+  if (!db || !supportsPerOntologyRuntimeIds(db) || !coreDigest) return false;
+  if (!Array.isArray(loadedExtras) || loadedExtras.length === 0) return false;
+
+  const map = {};
+  const primaryId = primaryInstallation?.model?.document?.id;
+  if (primaryId && typeof primaryInstallation?.runtimeId === 'function') {
+    map[primaryId] = primaryInstallation.runtimeId(coreDigest);
+  }
+  for (const item of loadedExtras) {
+    const ontId = item?.spec?.name ?? item?.installation?.model?.document?.id;
+    if (!ontId) continue;
+    const rt = computeExtraRuntimeId(item.installation, item.spec, coreDigest, computeOntologyRuntimeId);
+    if (rt) map[ontId] = rt;
+  }
+  if (Object.keys(map).length === 0) return false;
+
+  if (typeof db.registerOntologyRuntimeIds === 'function') {
+    db.registerOntologyRuntimeIds(map);
+    return true;
+  }
+  let applied = false;
+  for (const [ontId, rt] of Object.entries(map)) {
+    if (typeof db.setOntologyRuntimeId === 'function') {
+      db.setOntologyRuntimeId(ontId, rt);
+      applied = true;
+    } else if (typeof db.setOntologyImplementationDigest === 'function') {
+      const matched = loadedExtras.find(e => (e?.spec?.name ?? e?.installation?.model?.document?.id) === ontId);
+      if (matched) {
+        db.setOntologyImplementationDigest(ontId, matched.spec?.sha256 ?? null, coreDigest);
+        applied = true;
+      }
+    } else if (typeof db.registerOntologyRuntimeId === 'function') {
+      db.registerOntologyRuntimeId(ontId, rt);
+      applied = true;
+    } else if (db.ontologyRuntimeIds instanceof Map) {
+      db.ontologyRuntimeIds.set(ontId, rt);
+      applied = true;
+    }
+  }
+  return applied;
+}
+
+function ensureSingleExtraRuntimeIdRegistered(db, extraInstallation, spec, coreDigest, computeOntologyRuntimeId = null) {
+  if (!db || !supportsPerOntologyRuntimeIds(db) || !coreDigest) return;
+  const ontId = spec.name;
+  const existingMap = db.ontologyRuntimeIds;
+  const alreadyMapped =
+    (existingMap instanceof Map && existingMap.has(ontId)) ||
+    (existingMap && typeof existingMap === 'object' && !(existingMap instanceof Map) && typeof existingMap[ontId] === 'string');
+  if (alreadyMapped) return;
+
+  const rt = computeExtraRuntimeId(extraInstallation, spec, coreDigest, computeOntologyRuntimeId);
+  if (!rt) return;
+
+  if (typeof db.setOntologyRuntimeId === 'function') {
+    db.setOntologyRuntimeId(ontId, rt);
+  } else if (typeof db.registerOntologyRuntimeIds === 'function') {
+    db.registerOntologyRuntimeIds({ [ontId]: rt });
+  } else if (typeof db.setOntologyImplementationDigest === 'function') {
+    db.setOntologyImplementationDigest(ontId, spec.sha256 ?? null, coreDigest);
+  } else if (typeof db.registerOntologyRuntimeId === 'function') {
+    db.registerOntologyRuntimeId(ontId, rt);
+  } else if (db.ontologyRuntimeIds instanceof Map) {
+    db.ontologyRuntimeIds.set(ontId, rt);
+  }
 }
 
 export async function loadValidatedExtraSolution(spec, loadInstallation) {
@@ -488,13 +589,17 @@ export async function inspectExtraSolutions({
   createMetadata,
   matrix = null,
   fallbackPublisher = 'deployment',
+  coreDigest = null,
+  computeOntologyRuntimeId = null,
+  resolveRuntimeId = null,
 }) {
   const specs = parseExtraSolutionsSpec(env, primaryOntologyId);
   const items = [];
   for (const spec of specs) {
     const { installation } = await loadValidatedExtraSolution(spec, loadInstallation);
+    ensureSingleExtraRuntimeIdRegistered(db, installation, spec, coreDigest, computeOntologyRuntimeId);
     const extraMetadata = createMetadata(db, spec.name);
-    const targetRuntimeId = resolveTargetRuntimeId(db, spec.name);
+    const targetRuntimeId = resolveTargetRuntimeId(db, spec.name, resolveRuntimeId);
     const { actorOwner, org } = await resolveExtraSolutionScopeAndPublisher({
       db,
       ontologyId: spec.name,
@@ -598,6 +703,9 @@ export async function rebindExtraSolutions({
   fallbackPublisher = 'deployment',
   matrix = null,
   rollbackPlan = null,
+  coreDigest = null,
+  computeOntologyRuntimeId = null,
+  resolveRuntimeId = null,
 }) {
   const specs = parseExtraSolutionsSpec(env, primaryOntologyId);
   const rollbackByOntology = normalizeRollbackPlan(rollbackPlan);
@@ -606,8 +714,9 @@ export async function rebindExtraSolutions({
 
   for (const spec of specs) {
     const { installation: extra } = await loadValidatedExtraSolution(spec, loadInstallation);
+    ensureSingleExtraRuntimeIdRegistered(db, extra, spec, coreDigest, computeOntologyRuntimeId);
     const extraMetadata = createMetadata(db, spec.name);
-    const targetRuntimeId = resolveTargetRuntimeId(db, spec.name);
+    const targetRuntimeId = resolveTargetRuntimeId(db, spec.name, resolveRuntimeId);
     const { actorOwner, scopeOwner, org, priorBundle } = await resolveExtraSolutionScopeAndPublisher({
       db,
       ontologyId: spec.name,
@@ -941,6 +1050,7 @@ async function runCli(argv) {
     { upgradePublicationStorage },
     { ensureColumnOnline, createIndexConcurrently },
     implModule,
+    databaseModule,
   ] = await Promise.all([
     ...[
       'packages/runtime/installation.js',
@@ -952,7 +1062,12 @@ async function runCli(argv) {
       'packages/runtime/online-migration.js',
     ].map(from),
     from('packages/runtime/implementation.js').catch(() => ({})),
+    from('packages/runtime/database.js').catch(() => ({})),
   ]);
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const resolveRuntimeIdFn =
+    typeof databaseModule.resolveRuntimeId === 'function' ? databaseModule.resolveRuntimeId : null;
 
   const policyFile = process.env.MDN_COMPANY_POLICY_FILE || join(spec.home, 'runtime', 'mcp-permissions-matrix.json');
   const matrix = existsSync(policyFile) ? JSON.parse(readFileSync(policyFile, 'utf8')) : null;
@@ -980,33 +1095,25 @@ async function runCli(argv) {
             ...Object.fromEntries(
               loadedExtras.map(e => [
                 e.spec.name,
-                typeof e.installation.runtimeId === 'function'
-                  ? e.installation.runtimeId(core)
-                  : baseInst.runtimeId(core),
+                computeExtraRuntimeId(e.installation, e.spec, core, computeOntologyRuntimeId) ??
+                  baseInst.runtimeId(core),
               ]),
             ),
           }),
           runtimeIdFor: (ontologyId, core) => {
             const matched = loadedExtras.find(e => e.spec.name === ontologyId);
-            return matched && typeof matched.installation.runtimeId === 'function'
-              ? matched.installation.runtimeId(core)
+            return matched
+              ? computeExtraRuntimeId(matched.installation, matched.spec, core, computeOntologyRuntimeId) ??
+                  baseInst.runtimeId(core)
               : baseInst.runtimeId(core);
           },
         };
-  const { db, metadata } = openInstallation(inst);
-  if (typeof db.runtimeIdFor === 'function') {
-    for (const item of loadedExtras) {
-      if (typeof item.installation.runtimeId !== 'function') continue;
-      const perOntRuntimeId = item.installation.runtimeId(coreDigest);
-      if (typeof db.setOntologyRuntimeId === 'function') {
-        db.setOntologyRuntimeId(item.spec.name, perOntRuntimeId);
-      } else if (typeof db.registerOntologyRuntimeId === 'function') {
-        db.registerOntologyRuntimeId(item.spec.name, perOntRuntimeId);
-      } else if (db.ontologyRuntimeIds instanceof Map) {
-        db.ontologyRuntimeIds.set(item.spec.name, perOntRuntimeId);
-      }
-    }
-  }
+  const openOpts =
+    loadedExtras.length > 0
+      ? { extraInstallations: loadedExtras.map(e => e.installation) }
+      : undefined;
+  const { db, metadata } = openInstallation(inst, openOpts);
+  registerPerOntologyRuntimeIds(db, baseInst, loadedExtras, coreDigest, computeOntologyRuntimeId);
   const createMetadata = (targetDb, ontologyId) => new Metadata(targetDb, ontologyId);
 
   try {
@@ -1055,6 +1162,9 @@ async function runCli(argv) {
         createMetadata,
         matrix,
         fallbackPublisher: spec.publisher,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
       console.log(JSON.stringify({ engine, runtimeId: db.runtimeId, ...summary }));
       return;
@@ -1072,6 +1182,9 @@ async function runCli(argv) {
         CandidateBundles,
         fallbackPublisher: spec.publisher,
         matrix,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
       console.log(JSON.stringify({ engine, runtimeId: db.runtimeId, ...report }));
       if (!report.ok) {
@@ -1098,6 +1211,9 @@ async function runCli(argv) {
         fallbackPublisher: spec.publisher,
         matrix,
         rollbackPlan,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
       console.log(JSON.stringify({ engine, runtimeId: db.runtimeId, ...report }));
       if (!report.ok) {
@@ -1130,14 +1246,18 @@ async function runCli(argv) {
         createMetadata,
         matrix,
         fallbackPublisher: spec.publisher,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
+      const primaryRuntimeId = resolveTargetRuntimeId(db, spec.ontology, resolveRuntimeIdFn);
       console.log(
         JSON.stringify({
           engine,
           release: live.release,
           version: live.document.version,
           definitionMatchesManifest: live.digest === inst.model.digest,
-          currentRuntimeMatches: live.runtimeId === db.runtimeId,
+          currentRuntimeMatches: live.runtimeId === primaryRuntimeId,
           effects,
           mayPublish,
           extraSolutions,

@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ALL_SECURITY_GROUPS,
   applyPerOntologyRuntimeIds,
+  buildOpenInstallationOptions,
   configureNativeFoundrySecurity,
   datasourceIngestGrants,
   loadInstallationWithExtras,
@@ -1482,6 +1483,7 @@ async function main() {
     { setConflictPolicy },
     { setModelClearance },
     implModule,
+    databaseModule,
     pgModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
@@ -1493,11 +1495,16 @@ async function main() {
     fromEngine('packages/runtime/edit-history.js'),
     fromEngine('packages/runtime/model-egress.js'),
     fromEngine('packages/runtime/implementation.js').catch(() => ({})),
+    fromEngine('packages/runtime/database.js').catch(() => ({})),
     importEngineDep('pg'),
   ]);
   const pg = pgModule.default;
   const coreDigest =
     typeof implModule.implementationDigest === 'function' ? implModule.implementationDigest() : null;
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const resolveRuntimeIdFn =
+    typeof databaseModule.resolveRuntimeId === 'function' ? databaseModule.resolveRuntimeId : null;
 
   const pgAction = await ensurePersistentPostgres(pg.Client, pgPassword, databaseUrl, pgContainer, pgVolume);
 
@@ -1511,8 +1518,9 @@ async function main() {
   assert.equal(ontologyId, 'MDNCompany');
   assert.equal(model.document.version, '0.3.0');
 
-  const { db, metadata } = openInstallation(installation);
-  applyPerOntologyRuntimeIds(db, installation, coreDigest);
+  const openOpts = buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId);
+  const { db, metadata } = openInstallation(installation, openOpts);
+  applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
   const runtimeMatrix = existsSync(runtimePolicyPath)
     ? JSON.parse(await readFile(runtimePolicyPath, 'utf8'))
     : null;
@@ -1568,6 +1576,9 @@ async function main() {
         CandidateBundles,
         fallbackPublisher: publisher.owner,
         matrix: runtimeMatrix,
+        coreDigest,
+        computeOntologyRuntimeId,
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
       assert(
         extraSolutionsRebind.ok,

@@ -13,10 +13,13 @@ const execFileAsync = promisify(execFile);
 import {
   inspectExtraSolutions,
   rebindExtraSolutions,
+  registerPerOntologyRuntimeIds,
   resolveTargetRuntimeId,
 } from './engine-publish.mjs';
 import {
   applyPerOntologyRuntimeIds,
+  buildHostOntologyRuntimeIds,
+  buildOpenInstallationOptions,
   checkExtraSolutionsParity,
   createHealthParityMiddleware,
   loadInstallationWithExtras,
@@ -165,17 +168,26 @@ function createStatefulFoundrySim({
   };
 
   function makeDbHandle(hostRuntimeId, scopedRuntimeMap = null) {
+    const perOntStore = scopedRuntimeMap ? new Map(scopedRuntimeMap) : null;
     const db = {
       schema: state.schema,
       runtimeId: hostRuntimeId,
-      ...(scopedRuntimeMap
+      ...(perOntStore
         ? {
-            ontologyRuntimeIds: new Map(scopedRuntimeMap),
-            runtimeIdFor(ont) {
-              return this.ontologyRuntimeIds.get(ont) ?? this.runtimeId;
+            runtimeIdForOntology(ont) {
+              if (!ont) return this.runtimeId;
+              return perOntStore.get(ont) ?? this.runtimeId;
             },
             setOntologyRuntimeId(ont, rt) {
-              this.ontologyRuntimeIds.set(ont, rt);
+              perOntStore.set(ont, rt);
+            },
+            registerOntologyRuntimeIds(map) {
+              for (const [ont, rt] of Object.entries(map ?? {})) {
+                perOntStore.set(ont, rt);
+              }
+            },
+            setOntologyImplementationDigest(ont, implSha, core) {
+              perOntStore.set(ont, sha256Hex(`${core}:${implSha ?? 'null'}`));
             },
           }
         : {}),
@@ -225,6 +237,14 @@ function createStatefulFoundrySim({
         return { rows: [] };
       },
     };
+    if (perOntStore) {
+      Object.defineProperty(db, 'ontologyRuntimeIds', {
+        enumerable: true,
+        get() {
+          return Object.freeze(Object.fromEntries([...perOntStore.entries()].sort()));
+        },
+      });
+    }
     return db;
   }
 
@@ -298,7 +318,11 @@ function createStatefulFoundrySim({
 
   function createMetadata(db, ontId) {
     const expectedRuntimeFor = ont =>
-      typeof db.runtimeIdFor === 'function' ? db.runtimeIdFor(ont) : db.runtimeId;
+      typeof db.runtimeIdForOntology === 'function'
+        ? db.runtimeIdForOntology(ont)
+        : typeof db.runtimeIdFor === 'function'
+          ? db.runtimeIdFor(ont)
+          : db.runtimeId;
     return {
       async active() {
         const relId = state.activeByOntology.get(ontId);
@@ -1149,4 +1173,198 @@ test('resident-host startup parity (warn vs strict/verify) and /health parity mi
     driftedOntologies: [],
     entries: [],
   });
+});
+
+test('MDN-Foundry PR #74 exact Database contract (runtimeIdForOntology, registerOntologyRuntimeIds, setOntologyRuntimeId, HostAppOptions.ontologyRuntimeIds, /health ontologyRuntimeIds) + legacy fallback', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-foundry-pr74-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const monday = writeExtraSolutionFixture(dir, { name: 'MondayV2' });
+  const coreDigest = 'c0re'.repeat(16);
+  const computeOntologyRuntimeId = (core, implSha = null) => sha256Hex(`${core}:${implSha ?? 'null'}`);
+  const baseInst = {
+    model: { document: { id: 'MDNCompany', version: '0.7.2' }, digest: 'f'.repeat(64) },
+    runtimeId: core => computeOntologyRuntimeId(core, 'base-impl-sha'),
+    assemble: () => ({
+      functions: { registered: new Map([['GetExecutiveOverview', () => 'ok']]) },
+      sources: { projections: new Map() },
+    }),
+  };
+
+  const env = {
+    MDN_EXTRA_SOLUTION_IMPLEMENTATIONS: JSON.stringify([
+      { name: monday.name, manifest: monday.manifestPath, path: monday.implPath, sha256: monday.implSha },
+    ]),
+  };
+  const merged = await loadInstallationWithExtras(
+    '/tmp/base-manifest.json',
+    async p => (p === '/tmp/base-manifest.json' ? baseInst : monday.installation),
+    env,
+  );
+
+  const primaryRt = baseInst.runtimeId(coreDigest);
+  const mondayRt = monday.installation.runtimeId(coreDigest);
+  assert.notEqual(primaryRt, mondayRt);
+
+  // 1. buildHostOntologyRuntimeIds & buildOpenInstallationOptions match PR #74 HostAppOptions / openInstallation
+  const hostMap = buildHostOntologyRuntimeIds(merged, coreDigest, computeOntologyRuntimeId);
+  assert.deepEqual(hostMap, {
+    MDNCompany: primaryRt,
+    MondayV2: mondayRt,
+  });
+  const openOpts = buildOpenInstallationOptions(merged, coreDigest, computeOntologyRuntimeId);
+  assert.equal(openOpts.extraInstallations.length, 1);
+  assert.equal(openOpts.extraInstallations[0], monday.installation);
+  assert.deepEqual(openOpts.ontologyRuntimeIds, hostMap);
+
+  // 2. PR #74 Database handle: registerOntologyRuntimeIds + runtimeIdForOntology + read-only Record snapshot
+  const pr74Store = new Map();
+  let registerCalls = 0;
+  const pr74Db = {
+    runtimeId: primaryRt,
+    get ontologyRuntimeIds() {
+      return Object.freeze(Object.fromEntries([...pr74Store.entries()].sort()));
+    },
+    runtimeIdForOntology(ont) {
+      return (ont && pr74Store.get(ont)) || this.runtimeId;
+    },
+    registerOntologyRuntimeIds(map) {
+      registerCalls += 1;
+      for (const [k, v] of Object.entries(map)) pr74Store.set(k, v);
+    },
+    setOntologyRuntimeId(ont, rt) {
+      pr74Store.set(ont, rt);
+    },
+    setOntologyImplementationDigest(ont, sha, core) {
+      pr74Store.set(ont, computeOntologyRuntimeId(core, sha));
+    },
+  };
+  assert.equal(applyPerOntologyRuntimeIds(pr74Db, merged, coreDigest, computeOntologyRuntimeId), true);
+  assert.equal(registerCalls, 1);
+  assert.equal(pr74Db.runtimeIdForOntology('MDNCompany'), primaryRt);
+  assert.equal(pr74Db.runtimeIdForOntology('MondayV2'), mondayRt);
+  assert.deepEqual(pr74Db.ontologyRuntimeIds, { MDNCompany: primaryRt, MondayV2: mondayRt });
+  assert.equal(resolveExpectedRuntimeId(pr74Db, 'MondayV2'), mondayRt);
+  assert.equal(resolveTargetRuntimeId(pr74Db, 'MondayV2'), mondayRt);
+
+  // Also verify setOntologyImplementationDigest fallback path when only that setter is present
+  const digestOnlyStore = new Map();
+  const digestOnlyDb = {
+    runtimeId: primaryRt,
+    runtimeIdForOntology: ont => digestOnlyStore.get(ont) ?? primaryRt,
+    setOntologyImplementationDigest: (ont, sha, core) => digestOnlyStore.set(ont, computeOntologyRuntimeId(core, sha)),
+  };
+  assert.equal(applyPerOntologyRuntimeIds(digestOnlyDb, merged, coreDigest, computeOntologyRuntimeId), true);
+  assert.equal(digestOnlyDb.runtimeIdForOntology('MondayV2'), mondayRt);
+
+  // 3. registerPerOntologyRuntimeIds + rebindExtraSolutions registers MondayV2's own runtimeId
+  //    BEFORE prepare/activate/checkBindings on PR #74 DB, while falling back to host db.runtimeId on legacy DB!
+  const simPr74 = createStatefulFoundrySim({
+    initialHostRuntimeId: 'rt-stale-000000000000000000000000000000000000000000000000000000',
+    defDigest: monday.defDigest,
+  });
+  // Start with empty per-ontology map on PR #74 DB (only primaryRt as host default)
+  const freshPr74Db = simPr74.makeDbHandle(primaryRt, new Map([['MDNCompany', primaryRt]]));
+  assert.equal(freshPr74Db.runtimeIdForOntology('MondayV2'), primaryRt, 'Before registration falls back to host runtimeId');
+
+  const rebindPr74 = await rebindExtraSolutions({
+    db: freshPr74Db,
+    env,
+    primaryOntologyId: 'MDNCompany',
+    loadInstallation: async () => monday.installation,
+    createMetadata: simPr74.createMetadata,
+    Access: simPr74.Access,
+    CandidateBundles: simPr74.CandidateBundles,
+    coreDigest,
+    computeOntologyRuntimeId,
+  });
+  assert.equal(rebindPr74.ok, true);
+  assert.equal(freshPr74Db.runtimeIdForOntology('MondayV2'), mondayRt, 'rebindExtraSolutions must register per-ontology runtimeId before prepare/activate');
+  assert.equal(rebindPr74.results[0].runtimeId, mondayRt);
+  assert.equal(rebindPr74.results[0].targetRuntimeId, mondayRt);
+  assert.notEqual(rebindPr74.results[0].runtimeId, primaryRt);
+
+  // Legacy Foundry 0.17/0.18 DB without runtimeIdForOntology: registerPerOntologyRuntimeIds is no-op,
+  // and rebindExtraSolutions binds MondayV2 to host db.runtimeId cleanly!
+  const simLegacy = createStatefulFoundrySim({
+    initialHostRuntimeId: 'rt-stale-legacy-000000000000000000000000000000000000000000000000',
+    defDigest: monday.defDigest,
+  });
+  const legacyDb = simLegacy.makeDbHandle(primaryRt);
+  assert.equal(
+    registerPerOntologyRuntimeIds(
+      legacyDb,
+      baseInst,
+      [{ spec: { name: 'MondayV2', sha256: monday.implSha }, installation: monday.installation }],
+      coreDigest,
+      computeOntologyRuntimeId,
+    ),
+    false,
+  );
+  const rebindLegacy = await rebindExtraSolutions({
+    db: legacyDb,
+    env,
+    primaryOntologyId: 'MDNCompany',
+    loadInstallation: async () => monday.installation,
+    createMetadata: simLegacy.createMetadata,
+    Access: simLegacy.Access,
+    CandidateBundles: simLegacy.CandidateBundles,
+    coreDigest,
+    computeOntologyRuntimeId,
+  });
+  assert.equal(rebindLegacy.ok, true);
+  assert.equal(rebindLegacy.results[0].runtimeId, primaryRt);
+  assert.equal(rebindLegacy.results[0].targetRuntimeId, primaryRt);
+
+  // 4. /health preserves Foundry PR #74's additive `ontologyRuntimeIds` alongside `extraSolutions` & `extraSolutionsParity`
+  const healthMiddleware = createHealthParityMiddleware({
+    installation: merged,
+    db: freshPr74Db,
+    createMetadata: simPr74.createMetadata,
+    capabilities: merged.assemble(freshPr74Db),
+    matrix: realMatrix,
+  });
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url, 'http://127.0.0.1');
+    req.path = parsed.pathname;
+    req.query = Object.fromEntries(parsed.searchParams.entries());
+    res.status = code => {
+      res.statusCode = code;
+      return res;
+    };
+    res.json = payload => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(payload));
+      return res;
+    };
+    healthMiddleware(req, res, () => {
+      res.status(200).json({
+        status: 'ok',
+        backend: 'postgres',
+        sourceCommit: '8722268',
+        ontologyRelease: 'rel-primary-pr74',
+        definitionDigest: merged.model.digest,
+        implementationDigest: primaryRt,
+        ontologyRuntimeIds: freshPr74Db.ontologyRuntimeIds,
+      });
+    });
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const res = await fetch(`http://127.0.0.1:${port}/health?strict=1`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.deepEqual(body.ontologyRuntimeIds, {
+    MDNCompany: primaryRt,
+    MondayV2: mondayRt,
+  });
+  assert.equal(body.implementationDigest, primaryRt);
+  assert.equal(body.extraSolutionsParity.ok, true);
+  assert.equal(body.extraSolutions[0].ontology, 'MondayV2');
+  assert.equal(body.extraSolutions[0].expectedRuntimeId, mondayRt);
+  assert.equal(body.extraSolutions[0].activeRuntimeId, mondayRt);
+  assert.equal(body.extraSolutions[0].runtimeIdMatch, true);
+  assert.equal(body.extraSolutions[0].actionReady, true);
 });

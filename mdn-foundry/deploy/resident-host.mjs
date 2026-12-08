@@ -2351,7 +2351,15 @@ function normalizeExtraOrg(raw) {
   return trimmed.startsWith('org:') ? trimmed.slice(4) : trimmed;
 }
 
-export function resolveExpectedRuntimeId(db, ontologyId) {
+export function resolveExpectedRuntimeId(db, ontologyId, resolveRuntimeIdFn = null) {
+  if (typeof db?.runtimeIdForOntology === 'function') {
+    const scoped = db.runtimeIdForOntology(ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
+  if (typeof resolveRuntimeIdFn === 'function') {
+    const scoped = resolveRuntimeIdFn(db, ontologyId);
+    if (typeof scoped === 'string' && scoped.length > 0) return scoped;
+  }
   if (typeof db?.runtimeIdFor === 'function') {
     const scoped = db.runtimeIdFor(ontologyId);
     if (typeof scoped === 'string' && scoped.length > 0) return scoped;
@@ -2372,27 +2380,80 @@ export function resolveExpectedRuntimeId(db, ontologyId) {
   return db.runtimeId;
 }
 
+export function buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId = null) {
+  const details = installation?.extraSolutionDetails;
+  if (!coreDigest || !Array.isArray(details) || details.length === 0) return undefined;
+  const map = {};
+  const primaryId = installation?.model?.document?.id;
+  if (primaryId) {
+    if (typeof installation.runtimeId === 'function') {
+      map[primaryId] = installation.runtimeId(coreDigest);
+    } else if (typeof computeOntologyRuntimeId === 'function') {
+      map[primaryId] = computeOntologyRuntimeId(coreDigest, null);
+    }
+  }
+  for (const detail of details) {
+    let rt = null;
+    if (typeof detail?.installation?.runtimeId === 'function') {
+      rt = detail.installation.runtimeId(coreDigest);
+    } else if (typeof computeOntologyRuntimeId === 'function') {
+      rt = computeOntologyRuntimeId(coreDigest, detail?.sha256 ?? null);
+    }
+    if (rt) {
+      map[detail.ontology] = rt;
+    }
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
+export function buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId = null) {
+  const details = installation?.extraSolutionDetails;
+  if (!Array.isArray(details) || details.length === 0) return undefined;
+  const extraInstallations = details.map(d => d.installation).filter(Boolean);
+  const ontologyRuntimeIds = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
+  return {
+    extraInstallations,
+    ...(ontologyRuntimeIds ? { ontologyRuntimeIds } : {}),
+  };
+}
+
 /**
- * Forward-compatible per-ontology runtimeId registration: passes per-ontology
- * runtimeIds to Foundry's Database handle ONLY when the engine exposes
- * `db.runtimeIdFor` (indicating per-ontology runtimeId enforcement in actions/metadata).
+ * Forward-compatible per-ontology runtimeId registration matching MDN-Foundry PR #74:
+ * registers per-ontology runtimeIds on Foundry's Database handle ONLY when the engine
+ * exposes `db.runtimeIdForOntology` (or legacy `db.runtimeIdFor`), keeping legacy
+ * Foundry 0.17/0.18 `db.runtimeId`-only hosts strictly untouched.
  */
-export function applyPerOntologyRuntimeIds(db, installation, coreDigest) {
-  if (!db || typeof db.runtimeIdFor !== 'function' || !coreDigest) return false;
+export function applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId = null) {
+  const supportsPerOntology =
+    typeof db?.runtimeIdForOntology === 'function' || typeof db?.runtimeIdFor === 'function';
+  if (!db || !supportsPerOntology || !coreDigest) return false;
   const details = installation?.extraSolutionDetails;
   if (!Array.isArray(details) || details.length === 0) return false;
+
+  const map = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
+  if (!map) return false;
+
+  if (typeof db.registerOntologyRuntimeIds === 'function') {
+    db.registerOntologyRuntimeIds(map);
+    return true;
+  }
+
   let applied = false;
-  for (const detail of details) {
-    if (typeof detail?.installation?.runtimeId !== 'function') continue;
-    const perOntRuntimeId = detail.installation.runtimeId(coreDigest);
+  for (const [ontId, perOntRuntimeId] of Object.entries(map)) {
     if (typeof db.setOntologyRuntimeId === 'function') {
-      db.setOntologyRuntimeId(detail.ontology, perOntRuntimeId);
+      db.setOntologyRuntimeId(ontId, perOntRuntimeId);
       applied = true;
+    } else if (typeof db.setOntologyImplementationDigest === 'function') {
+      const detail = details.find(d => d.ontology === ontId);
+      if (detail) {
+        db.setOntologyImplementationDigest(ontId, detail.sha256 ?? null, coreDigest);
+        applied = true;
+      }
     } else if (typeof db.registerOntologyRuntimeId === 'function') {
-      db.registerOntologyRuntimeId(detail.ontology, perOntRuntimeId);
+      db.registerOntologyRuntimeId(ontId, perOntRuntimeId);
       applied = true;
     } else if (db.ontologyRuntimeIds instanceof Map) {
-      db.ontologyRuntimeIds.set(detail.ontology, perOntRuntimeId);
+      db.ontologyRuntimeIds.set(ontId, perOntRuntimeId);
       applied = true;
     }
   }
@@ -2475,6 +2536,7 @@ export async function checkExtraSolutionsParity({
   capabilities,
   matrix = null,
   orgCache = null,
+  resolveRuntimeId = null,
 }) {
   const details = Array.isArray(installation?.extraSolutionDetails) ? installation.extraSolutionDetails : [];
   if (details.length === 0) {
@@ -2490,7 +2552,7 @@ export async function checkExtraSolutionsParity({
   const entries = [];
   for (const detail of details) {
     const org = await resolveExtraSolutionOrg(db, detail, matrix, orgCache);
-    const expectedRuntimeId = resolveExpectedRuntimeId(db, detail.ontology);
+    const expectedRuntimeId = resolveExpectedRuntimeId(db, detail.ontology, resolveRuntimeId);
     const extraMetadata = createMetadata(db, detail.ontology);
     let active = null;
     let loadError = null;
@@ -2565,6 +2627,7 @@ export async function verifyInstallationWithExtras({
   parityMode = 'warn',
   role = 'gateway',
   logger = console,
+  resolveRuntimeId = null,
 }) {
   await checkInstallation(installation, metadata, capabilities);
   const parity = await checkExtraSolutionsParity({
@@ -2573,6 +2636,7 @@ export async function verifyInstallationWithExtras({
     createMetadata,
     capabilities,
     matrix,
+    resolveRuntimeId,
   });
   if (!parity.ok) {
     const payload = {
@@ -2606,6 +2670,7 @@ export function createHealthParityMiddleware({
   createMetadata,
   capabilities,
   matrix = null,
+  resolveRuntimeId = null,
 }) {
   const orgCache = new Map();
   return (req, res, next) => {
@@ -2630,9 +2695,12 @@ export function createHealthParityMiddleware({
           capabilities,
           matrix,
           orgCache,
+          resolveRuntimeId,
         }),
       )
         .then(parity => {
+          // Preserve all upstream Foundry /health fields (including MDN-Foundry PR #74's
+          // additive `ontologyRuntimeIds` map when present) alongside extraSolutions parity.
           const enriched = {
             ...body,
             extraSolutions: parity.entries,
@@ -2820,24 +2888,32 @@ async function main() {
     { openInstallation, checkInstallation },
     { Metadata },
     implModule,
+    databaseModule,
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
     fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/metadata.js'),
     fromEngine('packages/runtime/implementation.js').catch(() => ({})),
+    fromEngine('packages/runtime/database.js').catch(() => ({})),
   ]);
   const coreDigest =
     typeof implModule.implementationDigest === 'function' ? implModule.implementationDigest() : null;
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const resolveRuntimeIdFn =
+    typeof databaseModule.resolveRuntimeId === 'function' ? databaseModule.resolveRuntimeId : null;
   const installation = await loadInstallationWithExtras(paths.manifestPath, loadInstallation);
+  const openOpts = buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId);
+  const hostOntologyRuntimeIds = buildHostOntologyRuntimeIds(installation, coreDigest, computeOntologyRuntimeId);
   const matrix = existsSync(paths.policyFile) ? JSON.parse(await readFile(paths.policyFile, 'utf8')) : null;
   const parityMode = resolveExtraParityMode(process.env, { cliMode: mode, strictFlag });
   const createMetadata = (targetDb, ontId) => new Metadata(targetDb, ontId);
 
   if (mode === 'verify') {
     const { assertOwnerIsolation } = await fromEngine('packages/runtime/owner-isolation.js');
-    const { db, metadata } = openInstallation(installation);
+    const { db, metadata } = openInstallation(installation, openOpts);
     try {
-      applyPerOntologyRuntimeIds(db, installation, coreDigest);
+      applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
       await assertOwnerIsolation(db);
       const capabilities = installation.assemble(db);
       const parity = await verifyInstallationWithExtras({
@@ -2850,6 +2926,7 @@ async function main() {
         matrix,
         parityMode: 'strict',
         role: 'verify',
+        resolveRuntimeId: resolveRuntimeIdFn,
       });
       const active = await metadata.active();
       console.log(
@@ -2858,7 +2935,10 @@ async function main() {
           ontology: installation.model.document.id,
           version: installation.model.document.version,
           release: active.release,
-          runtimeId: db.runtimeId,
+          runtimeId: resolveExpectedRuntimeId(db, installation.model.document.id, resolveRuntimeIdFn),
+          ...(hostOntologyRuntimeIds && typeof db.runtimeIdForOntology === 'function'
+            ? { ontologyRuntimeIds: db.ontologyRuntimeIds }
+            : {}),
           extraSolutions: parity.entries,
           extraSolutionsParity: {
             ok: parity.ok,
@@ -2877,9 +2957,9 @@ async function main() {
   if (mode === 'worker' || mode === 'indexer') {
     let extraParity = { ok: true, count: 0, driftedCount: 0, driftedOntologies: [], entries: [] };
     if (Array.isArray(installation.extraSolutionDetails) && installation.extraSolutionDetails.length > 0) {
-      const { db, metadata } = openInstallation(installation);
+      const { db, metadata } = openInstallation(installation, openOpts);
       try {
-        applyPerOntologyRuntimeIds(db, installation, coreDigest);
+        applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
         const capabilities = installation.assemble(db);
         extraParity = await verifyInstallationWithExtras({
           installation,
@@ -2891,6 +2971,7 @@ async function main() {
           matrix,
           parityMode,
           role: mode,
+          resolveRuntimeId: resolveRuntimeIdFn,
         });
       } finally {
         await db.close();
@@ -2942,14 +3023,18 @@ async function main() {
   const tokensDoc = JSON.parse(await readFile(paths.tokensFile, 'utf8'));
   const verifyToken = createTokenVerifier(tokensDoc);
 
-  const { db } = openInstallation(installation);
-  applyPerOntologyRuntimeIds(db, installation, coreDigest);
+  const { db } = openInstallation(installation, openOpts);
+  applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
   await assertOwnerIsolation(db);
 
   const capabilities = installation.assemble(db);
   const ontologyId = installation.model.document.id;
   const ontologyVersion = installation.model.document.version;
-  const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken);
+  const hostAppOptions =
+    hostOntologyRuntimeIds && typeof db.runtimeIdForOntology === 'function'
+      ? { ontologyRuntimeIds: hostOntologyRuntimeIds }
+      : undefined;
+  const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken, undefined, hostAppOptions);
   const startupExtraParity = await verifyInstallationWithExtras({
     installation,
     metadata: gateway.metadata,
@@ -2960,6 +3045,7 @@ async function main() {
     matrix,
     parityMode,
     role: 'gateway',
+    resolveRuntimeId: resolveRuntimeIdFn,
   });
 
   const dbReader = createDbPolicyReader(db, gateway.metadata, ontologyId);
@@ -3011,6 +3097,7 @@ async function main() {
       createMetadata,
       capabilities,
       matrix,
+      resolveRuntimeId: resolveRuntimeIdFn,
     }),
   );
   outerApp.use(gateway.app);
