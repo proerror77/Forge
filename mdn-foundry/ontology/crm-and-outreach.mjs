@@ -177,10 +177,8 @@ export const crmObjectTypes = [
           "group": "summary"
         },
         "classification": {
-          "sensitivity": "CONFIDENTIAL",
-          "compartments": [
-            "communications"
-          ]
+          "sensitivity": "INTERNAL",
+          "compartments": []
         }
       },
       "meetingFollowThroughStatus": {
@@ -1299,10 +1297,8 @@ export const crmObjectTypes = [
           "group": "intake"
         },
         "classification": {
-          "sensitivity": "CONFIDENTIAL",
-          "compartments": [
-            "communications"
-          ]
+          "sensitivity": "INTERNAL",
+          "compartments": []
         }
       },
       "classifierMode": {

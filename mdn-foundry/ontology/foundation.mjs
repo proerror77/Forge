@@ -13,6 +13,7 @@ export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.1";
  * respects native classification enforcement.
  */
 export const MDN_CLASSIFICATIONS = Object.freeze({
+  redactedSummary: Object.freeze({ sensitivity: "INTERNAL", compartments: [] }),
   communications: Object.freeze({ sensitivity: "CONFIDENTIAL", compartments: ["communications"] }),
   externalDispatch: Object.freeze({ sensitivity: "CONFIDENTIAL", compartments: ["external_dispatch"] }),
   commercialFinance: Object.freeze({ sensitivity: "CONFIDENTIAL", compartments: ["commercial_finance"] }),
