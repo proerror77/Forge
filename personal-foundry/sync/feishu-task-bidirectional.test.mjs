@@ -17,6 +17,7 @@ import {
   buildOwnedFeishuTaskIndex,
   collectFeishuCalendarAndTasksChannel,
   collectFeishuTasklistTasks,
+  createPersonalOntologyClient,
   planPersonalTaskOutboundSync,
   reconcileFeishuTaskCompletions,
   reconcileFeishuTaskReadback,
@@ -959,4 +960,298 @@ if (args[0] === 'task' && args[1] === '+create') {
     else process.env.MDN_PERSONAL_FEISHU_TASKLIST_GUID = savedTasklist;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('createPersonalOntologyClient.queryAll paginates >100 rows using cursor and legacy nextCursor without truncation or loops', async () => {
+  const totalTasks = 135;
+  const allTasks = Array.from({ length: totalTasks }, (_, i) => ({
+    ref: { type: 'Task', id: `task-p-${i + 1}` },
+    revision: 1,
+    properties: { id: `task-p-${i + 1}`, title: `Task ${i + 1}`, status: 'done', isOpen: false },
+  }));
+  const legacyItems = Array.from({ length: 120 }, (_, i) => ({
+    ref: { type: 'ExternalSyncRecord', id: `psync-${i + 1}` },
+    revision: 1,
+    properties: { id: `psync-${i + 1}`, connector: 'feishu_task', status: 'dispatched' },
+  }));
+
+  const seenRequests = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      seenRequests.push(body.query);
+      const { type, limit = 100, cursor } = body.query;
+      if (type === 'Task') {
+        const offset = cursor === 'cur-page-2' ? 100 : 0;
+        const page = allTasks.slice(offset, offset + limit);
+        const next = offset + limit < allTasks.length ? 'cur-page-2' : undefined;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ items: page, ...(next ? { cursor: next } : {}) }));
+        return;
+      }
+      if (type === 'ExternalSyncRecord') {
+        const offset = cursor === 'legacy-page-2' ? 100 : 0;
+        const page = legacyItems.slice(offset, offset + limit);
+        const next = offset + limit < legacyItems.length ? 'legacy-page-2' : null;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ items: page, nextCursor: next }));
+        return;
+      }
+      if (type === 'LoopGuard') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ items: [{ ref: { type: 'LoopGuard', id: 'lg-1' } }], cursor: 'same-cursor' }));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unexpected_type' }));
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const client = createPersonalOntologyClient(`http://127.0.0.1:${port}`, 'test-token');
+
+    const tasks = await client.queryAll('Task');
+    assert.equal(tasks.length, totalTasks, 'must paginate past 100 rows using Foundry res.data.cursor');
+    assert.equal(tasks[0].ref.id, 'task-p-1');
+    assert.equal(tasks[totalTasks - 1].ref.id, `task-p-${totalTasks}`);
+    assert.equal(seenRequests[0].cursor, undefined);
+    assert.equal(seenRequests[1].cursor, 'cur-page-2');
+
+    const syncRecs = await client.queryAll('ExternalSyncRecord');
+    assert.equal(syncRecs.length, 120, 'must still support legacy res.data.nextCursor');
+
+    const guarded = await client.queryAll('LoopGuard');
+    assert.equal(guarded.length, 2, 'must break cleanly when server repeats the same cursor');
+  } finally {
+    server.close();
+  }
+});
+
+test('reconcilePersonalTasksToFeishu runs sequential paginated queryAll (>100 tasks) without calling ListTasks and falls back when queryAll fails', async () => {
+  // 1. Real HTTP server serving 116 tasks across 2 pages (100 closed + 16 including open WeChat + closed Feishu-linked on page 2)
+  const page1Closed = Array.from({ length: 100 }, (_, i) => ({
+    ref: { type: 'Task', id: `task-closed-${i + 1}` },
+    revision: 1,
+    properties: {
+      id: `task-closed-${i + 1}`,
+      title: `历史任务 ${i + 1}`,
+      status: 'done',
+      isOpen: false,
+      sourceChannel: 'wechat',
+      accessScope: 'PRIVATE',
+      externalTaskId: null,
+    },
+  }));
+  const page2Tasks = [
+    ...Array.from({ length: 14 }, (_, i) => ({
+      ref: { type: 'Task', id: `task-closed-${101 + i}` },
+      revision: 1,
+      properties: {
+        id: `task-closed-${101 + i}`,
+        title: `历史任务 ${101 + i}`,
+        status: 'done',
+        isOpen: false,
+        sourceChannel: 'wechat',
+        accessScope: 'PRIVATE',
+        externalTaskId: null,
+      },
+    })),
+    {
+      ref: { type: 'Task', id: 'task-page2-wechat-open' },
+      revision: 1,
+      properties: {
+        id: 'task-page2-wechat-open',
+        title: '再次联系律师确认进展',
+        status: 'todo',
+        isOpen: true,
+        sourceChannel: 'wechat',
+        accessScope: 'PRIVATE',
+        externalTaskId: null,
+      },
+    },
+    {
+      ref: { type: 'Task', id: 'task-page2-closed-remote-open' },
+      revision: 3,
+      properties: {
+        id: 'task-page2-closed-remote-open',
+        title: '订餐厅 前摊龙凤楼',
+        status: 'done',
+        isOpen: false,
+        sourceChannel: 'feishu_task',
+        accessScope: 'PRIVATE',
+        externalTaskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
+      },
+    },
+  ];
+  const syncRecords = [
+    {
+      ref: { type: 'ExternalSyncRecord', id: 'psync-existing-1' },
+      revision: 1,
+      properties: {
+        id: 'psync-existing-1',
+        connector: 'feishu_task',
+        operation: 'task_create',
+        status: 'dispatched',
+        dedupeKey: 'other-key',
+      },
+    },
+  ];
+
+  const eventLog = [];
+  let inFlightQueries = 0;
+  let maxConcurrentQueries = 0;
+  let evaluateFunctionCalls = 0;
+  const actionsDispatched = [];
+
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', async () => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok', ontologyRelease: 'rel12345678' }));
+        return;
+      }
+      if (req.url === '/ontology/functions') {
+        evaluateFunctionCalls += 1;
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'evaluateFunction_must_not_be_called_when_queryAll_succeeds' }));
+        return;
+      }
+      if (req.url === '/ontology/query') {
+        inFlightQueries += 1;
+        maxConcurrentQueries = Math.max(maxConcurrentQueries, inFlightQueries);
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const { type, cursor } = body.query;
+        eventLog.push(`start:${type}:${cursor ?? 'p1'}`);
+        // Small delay to prove Task completes before ExternalSyncRecord starts
+        await new Promise(r => setTimeout(r, 10));
+        eventLog.push(`end:${type}:${cursor ?? 'p1'}`);
+        inFlightQueries -= 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (type === 'Task') {
+          if (!cursor) {
+            res.end(JSON.stringify({ items: page1Closed, cursor: 'task-p2' }));
+          } else {
+            res.end(JSON.stringify({ items: page2Tasks }));
+          }
+          return;
+        }
+        if (type === 'ExternalSyncRecord') {
+          res.end(JSON.stringify({ items: syncRecords }));
+          return;
+        }
+      }
+      if (req.url === '/ontology/actions') {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        actionsDispatched.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, id: body.requestId }));
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const client = createPersonalOntologyClient(`http://127.0.0.1:${port}`, 'test-token');
+    const feishu = {
+      status: 'ok',
+      openTaskIds: [GUID_CLOSED_LOCAL_OPEN_REMOTE],
+      openTasks: [],
+      completedTasks: [],
+    };
+    const stats = {};
+    const out = await reconcilePersonalTasksToFeishu({
+      client,
+      feishu,
+      personalTasklistGuid: PERSONAL_LIST_GUID,
+      apply: true,
+      stats,
+    });
+
+    assert.equal(evaluateFunctionCalls, 0, 'Step B6 must not call slow ListTasks/ListExternalSyncRecords when queryAll succeeds');
+    assert.equal(maxConcurrentQueries, 1, 'Step B6 must fetch Task and ExternalSyncRecord sequentially without gateway contention');
+    assert.deepEqual(eventLog, [
+      'start:Task:p1',
+      'end:Task:p1',
+      'start:Task:task-p2',
+      'end:Task:task-p2',
+      'start:ExternalSyncRecord:p1',
+      'end:ExternalSyncRecord:p1',
+    ]);
+    assert.equal(out.createsQueued, 1, 'must discover open WeChat task located on page 2 (>100 rows)');
+    assert.equal(out.completesQueued, 1, 'must discover closed Feishu-linked task located on page 2 (>100 rows)');
+    assert.equal(actionsDispatched.length, 2);
+  } finally {
+    server.close();
+  }
+
+  // 2. Fallback verification: when queryAll rejects, falls back sequentially to evaluateFunction
+  const fallbackEvents = [];
+  let fallbackInFlight = 0;
+  let fallbackMaxConcurrent = 0;
+  const fallbackActions = [];
+  const fallbackClient = {
+    async queryAll(type) {
+      fallbackEvents.push(`queryAll:${type}:fail`);
+      throw new Error(`simulated queryAll failure for ${type}`);
+    },
+    async evaluateFunction(fn) {
+      fallbackInFlight += 1;
+      fallbackMaxConcurrent = Math.max(fallbackMaxConcurrent, fallbackInFlight);
+      fallbackEvents.push(`start:${fn}`);
+      await new Promise(r => setTimeout(r, 10));
+      fallbackEvents.push(`end:${fn}`);
+      fallbackInFlight -= 1;
+      if (fn === 'ListTasks') {
+        return {
+          items: [
+            {
+              id: 'task-fallback-open',
+              revision: 1,
+              title: '跟进魏蕙玲完成本周款项汇出安排',
+              status: 'todo',
+              isOpen: true,
+              sourceChannel: 'wechat',
+              accessScope: 'PRIVATE',
+              externalTaskId: null,
+            },
+          ],
+        };
+      }
+      if (fn === 'ListExternalSyncRecords') return { items: [] };
+      throw new Error(`unexpected fn ${fn}`);
+    },
+    async applyAction(action, requestId, input) {
+      fallbackActions.push({ action, requestId, input });
+      return { ok: true };
+    },
+  };
+
+  const fallbackOut = await reconcilePersonalTasksToFeishu({
+    client: fallbackClient,
+    feishu: { status: 'ok', openTaskIds: [], openTasks: [], completedTasks: [] },
+    personalTasklistGuid: PERSONAL_LIST_GUID,
+    apply: true,
+    stats: {},
+  });
+  assert.equal(fallbackMaxConcurrent, 1, 'fallback evaluateFunction calls must also remain sequential');
+  assert.deepEqual(fallbackEvents, [
+    'queryAll:Task:fail',
+    'start:ListTasks',
+    'end:ListTasks',
+    'queryAll:ExternalSyncRecord:fail',
+    'start:ListExternalSyncRecords',
+    'end:ListExternalSyncRecords',
+  ]);
+  assert.equal(fallbackOut.createsQueued, 1);
+  assert.equal(fallbackActions.length, 1);
 });
