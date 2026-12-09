@@ -11,6 +11,16 @@ const execFileAsync = promisify(execFile);
 const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const GATEWAY = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
 const CHECKPOINT_PATH = join(HOME, 'state', 'meeting-deck-prep-checkpoint.json');
+const CRM_TASKLIST_GUID = (() => {
+  const direct = String(process.env.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID ?? '').trim();
+  if (direct) return direct;
+  const envPath = join(HOME, 'env');
+  if (existsSync(envPath)) {
+    const m = readFileSync(envPath, 'utf8').match(/^MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID=(.+)$/m);
+    if (m) return m[1].trim().replace(/^["']|["']$/g, '');
+  }
+  return '';
+})();
 const tokens = JSON.parse(readFileSync(join(HOME, 'tokens.json'), 'utf8'));
 const token = tokens.tokens.operator.token;
 
@@ -178,6 +188,8 @@ if (CONFIRM_ORG_ID) {
         summary: `[简报制作] ${orgName} — 定制会议简报 / Pitch Deck`,
         description: `关联本体需求单：${colRes.id}\n工作项：wi-${reqKey}\n\n${brief.markdown.slice(0, 2400)}`,
         dueAt: dueIso,
+        tasklistKind: 'crm',
+        ...(CRM_TASKLIST_GUID ? { tasklistId: CRM_TASKLIST_GUID } : {}),
       }),
       ownerPerson: { type: 'Person', id: 'person-sonic' },
       organization: { type: 'Organization', id: CONFIRM_ORG_ID },
@@ -342,6 +354,8 @@ for (const mtg of candidateMeetings) {
           summary: `[是否需做简报] ${mtg.org.properties.name}（${startLabel}｜${mtg.title}）`,
           description: `${question}\n\n如确认需要提前制作简报/Pitch Deck 并建飞书工作记录，请回复或执行：\n${confirmCmd}\n\n---\n${brief.markdown.slice(0, 2200)}`,
           dueAt: new Date(Math.max(nowMs + 4 * 3600_000, Date.parse(mtg.startAt) - 24 * 3600_000)).toISOString(),
+          tasklistKind: 'crm',
+          ...(CRM_TASKLIST_GUID ? { tasklistId: CRM_TASKLIST_GUID } : {}),
         }),
         ownerPerson: { type: 'Person', id: 'person-sonic' },
         organization: mtg.org.ref,

@@ -309,7 +309,14 @@ cmd_notify_reviews() {
             connector: "feishu_task",
             operation: "task_create",
             targetSummary: summary,
-            payloadJson: JSON.stringify({ summary, description }),
+            payloadJson: JSON.stringify({
+              summary,
+              description,
+              tasklistKind: "ops",
+              ...(process.env.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID
+                ? { tasklistId: process.env.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID.trim() }
+                : {}),
+            }),
             ownerPerson: { type: "Person", id: "person-sonic" },
             dataScope: "company_internal",
           },
@@ -588,6 +595,10 @@ case "${1:-}" in
   bridge-commitments)
     shift
     "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" "$@"
+    ;;
+  sync-feishu-tasks)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/sync-feishu-tasks.mjs" "$@"
     ;;
   send-review-cards)
     shift

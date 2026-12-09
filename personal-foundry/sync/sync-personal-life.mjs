@@ -15,8 +15,10 @@ import {
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
+  FEISHU_TASK_GUID_RE,
   buildClosedTaskIndex,
   buildCompanyWorkItemIndex,
+  extractFeishuTaskGuid,
   isClosedOrDroppedTask,
   isClosedPersonalStatus,
   isCompanyEngineeringWorkspace,
@@ -100,7 +102,12 @@ export function shouldSkipExtractedPersonalTask(
   if (CASUAL_INTENTION_TASK_RE.test(title) || CASUAL_INTENTION_TASK_RE.test(description)) {
     return { skip: true, reason: 'casual_intention' };
   }
-  if (isClosedOrDroppedTask({ dedupeKey, title }, closedTaskIndex)) {
+  if (
+    isClosedOrDroppedTask(
+      { dedupeKey, title, taskId: task?.taskId, externalTaskId: task?.externalTaskId, description },
+      closedTaskIndex,
+    )
+  ) {
     return { skip: true, reason: 'already_closed_or_dropped' };
   }
   if (
@@ -321,6 +328,651 @@ function resolveLlmConfig(companyHomeDir) {
     ''
   ).trim();
   return { model, baseUrl, apiKey };
+}
+
+export function resolvePersonalTasklistGuid({
+  explicit = undefined,
+  env = process.env,
+  personalHomeDir = null,
+  companyHomeDir = null,
+} = {}) {
+  const clean = raw => {
+    const v = String(raw ?? '').trim().toLowerCase();
+    return FEISHU_TASK_GUID_RE.test(v) ? v : null;
+  };
+  if (explicit !== undefined) return clean(explicit);
+  const fromEnv = clean(env?.MDN_PERSONAL_FEISHU_TASKLIST_GUID);
+  if (fromEnv) return fromEnv;
+  if (personalHomeDir) {
+    const fromPersonalEnv = clean(
+      parseEnvFile(join(personalHomeDir, 'env')).MDN_PERSONAL_FEISHU_TASKLIST_GUID,
+    );
+    if (fromPersonalEnv) return fromPersonalEnv;
+  }
+  if (companyHomeDir) {
+    const fromCompanyEnv = clean(
+      parseEnvFile(join(companyHomeDir, 'env')).MDN_PERSONAL_FEISHU_TASKLIST_GUID,
+    );
+    if (fromCompanyEnv) return fromCompanyEnv;
+  }
+  return null;
+}
+
+export function resolveExcludedCompanyTasklistGuids({
+  explicit = undefined,
+  env = process.env,
+  personalHomeDir = null,
+  companyHomeDir = null,
+} = {}) {
+  const guids = new Set();
+  const add = raw => {
+    const v = String(raw ?? '').trim().toLowerCase();
+    if (FEISHU_TASK_GUID_RE.test(v)) guids.add(v);
+  };
+  if (explicit !== undefined) {
+    const list = explicit instanceof Set ? [...explicit] : Array.isArray(explicit) ? explicit : [explicit];
+    for (const item of list) add(item);
+    return guids;
+  }
+  add(env?.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID);
+  add(env?.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID);
+  if (companyHomeDir) {
+    const compEnv = parseEnvFile(join(companyHomeDir, 'env'));
+    add(compEnv.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID);
+    add(compEnv.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID);
+  }
+  if (personalHomeDir) {
+    const persEnv = parseEnvFile(join(personalHomeDir, 'env'));
+    add(persEnv.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID);
+    add(persEnv.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID);
+  }
+  return guids;
+}
+
+export function isFeishuTaskCompleted(rawTask) {
+  if (!rawTask || typeof rawTask !== 'object') return false;
+  if (String(rawTask.status ?? '').trim().toLowerCase() === 'done') return true;
+  const completedAt = String(rawTask.completed_at ?? '').trim();
+  return /^[1-9]\d{0,15}$/.test(completedAt);
+}
+
+export function isFeishuTaskNotFoundError(parsed, stderr = '') {
+  if (!parsed || typeof parsed !== 'object' || parsed.ok !== false) return false;
+  const err = parsed.error ?? parsed;
+  const code = Number(err?.code ?? NaN);
+  const status = Number(err?.http_status ?? err?.status ?? NaN);
+  const msg = String(err?.message ?? err?.msg ?? stderr ?? '');
+  if (code === 1470404 || status === 404) return true;
+  if (/\b(?:task[\s_-]*not[\s_-]*found|resource[\s_-]*not[\s_-]*found|1470404)\b|任务不存在|任务已删除/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+export async function collectFeishuTasklistTasks(
+  tasklistGuid,
+  { completed = undefined, runCommand = runCmd, maxPages = 20, pageSize = 100 } = {},
+) {
+  const cleanGuid = String(tasklistGuid ?? '').trim().toLowerCase();
+  if (!FEISHU_TASK_GUID_RE.test(cleanGuid)) {
+    return { ok: false, items: [], pagesRead: 0, error: 'invalid_tasklist_guid' };
+  }
+  const items = [];
+  const seenTokens = new Set();
+  let pageToken = null;
+  let pagesRead = 0;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const params = {
+      tasklist_guid: cleanGuid,
+      page_size: pageSize,
+      ...(typeof completed === 'boolean' ? { completed } : {}),
+      ...(pageToken ? { page_token: pageToken } : {}),
+    };
+    const res = await runCommand(
+      'lark-cli',
+      ['task', 'tasklists', 'tasks', '--as', 'user', '--params', JSON.stringify(params), '--format', 'json'],
+      45_000,
+    );
+    if (!res.ok) {
+      return {
+        ok: pagesRead > 0,
+        items,
+        pagesRead,
+        error: String(res.stderr || res.stdout || 'tasklist_read_failed').slice(0, 200),
+      };
+    }
+    const parsed = parseJsonBestEffort(res.stdout);
+    if (!parsed || parsed.ok === false) {
+      return {
+        ok: pagesRead > 0,
+        items,
+        pagesRead,
+        error: String(parsed?.error?.message || 'tasklist_invalid_response').slice(0, 200),
+      };
+    }
+    pagesRead += 1;
+    const batch = Array.isArray(parsed?.data?.items) ? parsed.data.items : [];
+    items.push(...batch);
+    const hasMore = Boolean(parsed?.data?.has_more);
+    const nextToken = String(parsed?.data?.page_token ?? '').trim();
+    if (!hasMore || !nextToken || seenTokens.has(nextToken)) break;
+    seenTokens.add(nextToken);
+    pageToken = nextToken;
+  }
+
+  return { ok: true, items, pagesRead, error: null };
+}
+
+export function buildFeishuTaskSyncRequest(
+  task,
+  operation,
+  { personalTasklistGuid = null, assignee = null } = {},
+) {
+  const taskId = String(task?.id ?? task?.ref?.id ?? '').trim();
+  const title = String(task?.title ?? '').trim() || '个人待办';
+  const revision = Number(task?.revision ?? 1);
+  const accessScope = task?.accessScope ?? 'PRIVATE';
+
+  if (operation === 'task_create') {
+    const syncId = makeSlugKey('tsknew', taskId);
+    const payload = compact({
+      summary: title.slice(0, 200),
+      description: task?.description ? String(task.description).slice(0, 1500) : undefined,
+      dueAt: task?.dueAt || undefined,
+      tasklistId: personalTasklistGuid || undefined,
+      assignee: assignee || undefined,
+    });
+    return {
+      requestId: `req-${syncId}`,
+      input: {
+        syncRecordId: syncId,
+        title: `同步个人任务至飞书任务：${title}`.slice(0, 200),
+        connector: 'feishu_task',
+        operation: 'task_create',
+        targetSummary: `创建飞书个人任务：${title}`.slice(0, 200),
+        payloadJson: JSON.stringify(payload),
+        rationale: '个人本体开放待办尚未同步至飞书任务，自动投影至本人「个人」清单',
+        accessScope,
+        task: { type: 'Task', id: taskId },
+      },
+    };
+  }
+
+  if (operation === 'task_complete') {
+    const externalGuid = extractFeishuTaskGuid(task) || String(task?.externalTaskId ?? '').trim();
+    if (!externalGuid) {
+      throw new Error(`task_complete requires externalTaskId or Feishu GUID anchor on task ${taskId}`);
+    }
+    const syncId = makeSlugKey('tskdone', `${taskId}-${revision}`);
+    return {
+      requestId: `req-${syncId}`,
+      input: {
+        syncRecordId: syncId,
+        title: `同步完结飞书任务：${title}`.slice(0, 200),
+        connector: 'feishu_task',
+        operation: 'task_complete',
+        targetSummary: `完结飞书任务 ${externalGuid}（本体状态：${task?.status ?? 'done'}）`.slice(0, 200),
+        payloadJson: JSON.stringify({ taskId: externalGuid }),
+        rationale: `个人本体任务已结案（${task?.status ?? 'done'}），同步完结关联飞书任务`,
+        accessScope,
+        task: { type: 'Task', id: taskId },
+      },
+    };
+  }
+
+  throw new Error(`Unsupported Feishu task sync operation: ${operation}`);
+}
+
+export function buildOwnedFeishuTaskIndex(existingTasks = [], existingSyncRecords = []) {
+  const byExternalId = new Map();
+  const addOwner = (rawGuid, owner) => {
+    const guid = String(rawGuid ?? '').trim().toLowerCase();
+    if (!guid) return;
+    const list = byExternalId.get(guid) ?? [];
+    if (!list.some(x => x.id === owner.id && x.dedupeKey === owner.dedupeKey)) {
+      list.push(owner);
+      byExternalId.set(guid, list);
+    }
+  };
+
+  for (const raw of existingTasks ?? []) {
+    const props = raw?.properties ?? raw;
+    if (!props) continue;
+    const id = String(raw?.ref?.id ?? props.id ?? '').trim();
+    const dedupeKey = String(props.dedupeKey ?? '').trim();
+    const status = String(props.status ?? '').trim();
+    const isOpen = props.isOpen;
+    const owner = { id, dedupeKey, status, isOpen, title: props.title ?? '' };
+
+    if (props.externalTaskId) addOwner(props.externalTaskId, owner);
+    const extracted = extractFeishuTaskGuid(props);
+    if (extracted) addOwner(extracted, owner);
+  }
+
+  for (const rec of existingSyncRecords ?? []) {
+    const props = rec?.properties ?? rec;
+    if (
+      props?.connector === 'feishu_task' &&
+      props?.operation === 'task_create' &&
+      props?.status === 'dispatched' &&
+      props?.externalResourceId
+    ) {
+      addOwner(props.externalResourceId, {
+        id: String(rec?.taskId ?? props.dedupeKey ?? rec?.ref?.id ?? '').trim(),
+        dedupeKey: String(props.dedupeKey ?? '').trim(),
+        status: 'todo',
+        isOpen: true,
+        title: props.title ?? '',
+      });
+    }
+  }
+
+  return byExternalId;
+}
+
+export function shouldSkipFeishuTaskReadback(
+  ft,
+  existingTasksOrIndex,
+  { fDedupe = null } = {},
+) {
+  const extId = String(ft?.taskId ?? ft?.guid ?? '').trim().toLowerCase();
+  if (!extId) {
+    return { skip: false, reason: null, ownerTaskId: null };
+  }
+  const resolvedDedupe = fDedupe || makeSlugKey('ftask', extId);
+  const readbackTaskId = `task-${resolvedDedupe}`;
+  const index =
+    existingTasksOrIndex instanceof Map
+      ? existingTasksOrIndex
+      : buildOwnedFeishuTaskIndex(existingTasksOrIndex);
+  const owners = index.get(extId) ?? [];
+  const nonReadbackOwner = owners.find(
+    t =>
+      (!t.id || t.id !== readbackTaskId) &&
+      (!t.dedupeKey || t.dedupeKey !== resolvedDedupe),
+  );
+  if (nonReadbackOwner) {
+    const isClosed = isClosedPersonalStatus(nonReadbackOwner.status, nonReadbackOwner.isOpen);
+    return {
+      skip: true,
+      reason: isClosed ? 'owned_by_closed_task' : 'owned_by_existing_task',
+      ownerTaskId: nonReadbackOwner.id || null,
+    };
+  }
+  return { skip: false, reason: null, ownerTaskId: null };
+}
+
+export async function reconcileFeishuTaskReadback({
+  client,
+  feishuOpenTasks = [],
+  existingTasks = [],
+  existingSyncRecords = [],
+  companyOrgNames = [],
+  companyWorkItemIndex = null,
+  closedTaskIndex = null,
+  stats = {},
+}) {
+  if (!Array.isArray(feishuOpenTasks) || feishuOpenTasks.length === 0) {
+    return { createdOrSynced: 0, ownedSkipped: 0, closedSkipped: 0, boundaryFiltered: 0 };
+  }
+  const ownedIndex = buildOwnedFeishuTaskIndex(existingTasks, existingSyncRecords);
+  let createdOrSynced = 0;
+  let ownedSkipped = 0;
+  let closedSkipped = 0;
+  let boundaryFiltered = 0;
+
+  for (const ft of feishuOpenTasks) {
+    const fDedupe = makeSlugKey('ftask', ft.taskId);
+    const echoCheck = shouldSkipFeishuTaskReadback(ft, ownedIndex, { fDedupe });
+    if (echoCheck.skip) {
+      ownedSkipped += 1;
+      stats.taskReadbackOwnedSkipped = (stats.taskReadbackOwnedSkipped ?? 0) + 1;
+      continue;
+    }
+    const skipCheck = shouldSkipExtractedPersonalTask(
+      { taskId: ft.taskId, externalTaskId: ft.taskId, title: ft.summary, description: ft.description },
+      {
+        sourceChannel: 'feishu_task',
+        dedupeKey: fDedupe,
+        companyOrgNames,
+        companyWorkItemIndex,
+        closedTaskIndex,
+      },
+    );
+    if (skipCheck.skip) {
+      if (skipCheck.reason === 'already_closed_or_dropped') {
+        closedSkipped += 1;
+        stats.closedTasksSkipped = (stats.closedTasksSkipped ?? 0) + 1;
+      } else {
+        boundaryFiltered += 1;
+        stats.boundaryFiltered = (stats.boundaryFiltered ?? 0) + 1;
+      }
+      continue;
+    }
+    const scope = classifyAccessScope(ft.summary, ft.description, companyOrgNames);
+    const createInput = compact({
+      dedupeKey: fDedupe,
+      title: ft.summary.slice(0, 200),
+      description: ft.description,
+      status: 'todo',
+      priority: 'normal',
+      dueAt: ft.dueAt,
+      externalTaskId: ft.taskId,
+      sourceChannel: 'feishu_task',
+      accessScope: scope,
+    });
+    try {
+      await client.applyAction('CreateTask', `ftask-${fDedupe}`, createInput);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/HTTP 400/i.test(msg) && /externalTaskId|additionalProperties/i.test(msg)) {
+        const fallbackDesc = ft.description
+          ? (ft.description.includes(ft.taskId) ? ft.description : `${ft.description} (guid=${ft.taskId})`)
+          : `guid=${ft.taskId}`;
+        const { externalTaskId: _omit, ...legacyInput } = createInput;
+        await client.applyAction(
+          'CreateTask',
+          `ftask-${fDedupe}`,
+          compact({ ...legacyInput, description: fallbackDesc }),
+        );
+      } else {
+        throw err;
+      }
+    }
+    createdOrSynced += 1;
+    stats.tasksCreatedOrSynced = (stats.tasksCreatedOrSynced ?? 0) + 1;
+  }
+
+  return { createdOrSynced, ownedSkipped, closedSkipped, boundaryFiltered };
+}
+
+export async function reconcileFeishuTaskCompletions({
+  client,
+  feishu = {},
+  openTasks = null,
+  runCommand = runCmd,
+  maxPointReads = 25,
+  stats = {},
+}) {
+  const completedByDedupe = new Map();
+  const completedByGuid = new Map();
+  const completedByNormTitle = new Map();
+  for (const ct of feishu.completedTasks ?? []) {
+    const tid = String(ct.taskId ?? '').trim().toLowerCase();
+    if (!tid) continue;
+    completedByDedupe.set(makeSlugKey('ftask', tid), ct);
+    completedByGuid.set(tid, ct);
+    const norm = normalizeTitleFingerprint(ct.summary);
+    if (norm) completedByNormTitle.set(norm, ct);
+  }
+  const openFeishuGuidSet = new Set(
+    (feishu.openTaskIds ?? (feishu.openTasks ?? []).map(t => t.taskId))
+      .map(id => String(id ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const openOntTasks = Array.isArray(openTasks)
+    ? openTasks
+    : (await client.evaluateFunction('ListTasks', { includeClosed: false }))?.items ?? [];
+
+  let completedCount = 0;
+  let droppedCount = 0;
+  let pointReads = 0;
+
+  for (const ot of openOntTasks) {
+    const extRaw = String(ot.externalTaskId ?? '').trim().toLowerCase();
+    const extGuid = extractFeishuTaskGuid(ot);
+    const hit =
+      (extGuid && completedByGuid.get(extGuid)) ||
+      (extRaw && completedByGuid.get(extRaw)) ||
+      (ot.dedupeKey && completedByDedupe.get(ot.dedupeKey)) ||
+      (ot.sourceChannel === 'feishu_task' && completedByNormTitle.get(normalizeTitleFingerprint(ot.title))) ||
+      null;
+
+    if (hit) {
+      await client.applyAction(
+        'CompleteTask',
+        `complete-ftask-${ot.id}-${ot.revision}`,
+        {
+          task: { type: 'Task', id: ot.id },
+          expectedRevision: ot.revision,
+          completionNotes: `飞书任务已完成，自动反向同步结案${hit.completedAt ? `（completedAt: ${hit.completedAt}）` : ''}`,
+        },
+      );
+      completedCount += 1;
+      stats.tasksCompletedFromFeishu = (stats.tasksCompletedFromFeishu ?? 0) + 1;
+      continue;
+    }
+
+    // Point-read fallback: if a Feishu-anchored open Task is missing from openTasks & completedTasks,
+    // verify its real status via `lark-cli task tasks get` so completed/deleted tasks don't stay stuck forever.
+    const shouldPointRead =
+      Boolean(extGuid) &&
+      (Boolean(ot.externalTaskId) || ot.sourceChannel === 'feishu_task') &&
+      feishu.status === 'ok' &&
+      !openFeishuGuidSet.has(extGuid) &&
+      pointReads < maxPointReads;
+
+    if (!shouldPointRead) continue;
+
+    pointReads += 1;
+    const res = await runCommand(
+      'lark-cli',
+      ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: extGuid }), '--format', 'json'],
+      15_000,
+    );
+    const parsed = parseJsonBestEffort(res.stdout || res.stderr);
+    const remoteTask = parsed?.data?.task;
+    if (res.ok && parsed?.ok === true && remoteTask && String(remoteTask.guid ?? '').toLowerCase() === extGuid) {
+      if (isFeishuTaskCompleted(remoteTask)) {
+        const completedAt = normalizeIso(remoteTask.completed_at);
+        await client.applyAction(
+          'CompleteTask',
+          `complete-ftask-${ot.id}-${ot.revision}`,
+          {
+            task: { type: 'Task', id: ot.id },
+            expectedRevision: ot.revision,
+            completionNotes: `飞书任务已完成（point-read 核验），自动反向同步结案${completedAt ? `（completedAt: ${completedAt}）` : ''}`,
+          },
+        );
+        completedCount += 1;
+        stats.tasksCompletedFromFeishu = (stats.tasksCompletedFromFeishu ?? 0) + 1;
+      }
+      continue;
+    }
+    if (isFeishuTaskNotFoundError(parsed, res.stderr)) {
+      await client.applyAction(
+        'DropTask',
+        `drop-ftask-${ot.id}-${ot.revision}`,
+        {
+          task: { type: 'Task', id: ot.id },
+          expectedRevision: ot.revision,
+          reason: `飞书原任务已删除或不存在（guid=${extGuid}，point-read 核验确认），自动反向归档`,
+        },
+      );
+      droppedCount += 1;
+      stats.tasksDroppedFromFeishu = (stats.tasksDroppedFromFeishu ?? 0) + 1;
+    }
+  }
+
+  return { completedCount, droppedCount, pointReads };
+}
+
+export function planPersonalTaskOutboundSync({
+  tasks = [],
+  feishu = {},
+  existingSyncRecords = [],
+  companyOrgNames = [],
+  companyWorkItemIndex = null,
+  personalTasklistGuid = null,
+  assignee = null,
+} = {}) {
+  const existingSyncKeys = new Set();
+  for (const rec of existingSyncRecords ?? []) {
+    const props = rec?.properties ?? rec;
+    if (!props || props.connector !== 'feishu_task') continue;
+    if (props.status === 'queued' || props.status === 'dispatched') {
+      if (props.dedupeKey) existingSyncKeys.add(String(props.dedupeKey).trim());
+    }
+  }
+
+  const openFeishuGuidSet = new Set(
+    (feishu.openTaskIds ?? (feishu.openTasks ?? []).map(t => t.taskId))
+      .map(id => String(id ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const completedFeishuGuidSet = new Set(
+    (feishu.completedTasks ?? [])
+      .map(t => String(t.taskId ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+  const creates = [];
+  const completes = [];
+  const skipped = [];
+
+  for (const raw of tasks ?? []) {
+    const props = raw?.properties ?? raw;
+    if (!props) continue;
+    const taskId = String(raw?.ref?.id ?? props.id ?? '').trim();
+    if (!taskId) continue;
+    const revision = Number(raw?.revision ?? props.revision ?? 1);
+    const title = String(props.title ?? '').trim();
+    const description = String(props.description ?? '').trim();
+    const accessScope = String(props.accessScope ?? 'PRIVATE').trim();
+    const anchoredGuid =
+      extractFeishuTaskGuid(props) || String(props.externalTaskId ?? '').trim().toLowerCase() || null;
+    const isClosed = isClosedPersonalStatus(props.status, props.isOpen);
+
+    if (!isClosed) {
+      if (props.sourceChannel === 'feishu_task') {
+        skipped.push({ taskId, action: 'task_create', reason: 'origin_feishu_task' });
+        continue;
+      }
+      if (anchoredGuid) {
+        skipped.push({ taskId, action: 'task_create', reason: 'already_linked' });
+        continue;
+      }
+      if (accessScope === 'WORK') {
+        skipped.push({ taskId, action: 'task_create', reason: 'work_scope_excluded' });
+        continue;
+      }
+      if (
+        !title ||
+        isTrackedInCompanyWorkItems({ dedupeKey: props.dedupeKey, title }, companyWorkItemIndex) ||
+        shouldExcludeFromPersonalLife(
+          { title, description, sourceChannel: props.sourceChannel, dedupeKey: props.dedupeKey },
+          { companyOrgNames, companyWorkItemIndex },
+        )
+      ) {
+        skipped.push({ taskId, action: 'task_create', reason: 'boundary_filtered' });
+        continue;
+      }
+      const req = buildFeishuTaskSyncRequest(
+        { ...props, id: taskId, revision },
+        'task_create',
+        { personalTasklistGuid, assignee },
+      );
+      if (existingSyncKeys.has(req.input.syncRecordId)) {
+        skipped.push({ taskId, action: 'task_create', reason: 'already_queued_or_dispatched' });
+        continue;
+      }
+      creates.push({ taskId, title, req });
+    } else {
+      if (!anchoredGuid) continue;
+      if (accessScope === 'WORK') {
+        skipped.push({ taskId, action: 'task_complete', reason: 'work_scope_excluded' });
+        continue;
+      }
+      if (
+        isTrackedInCompanyWorkItems(
+          { taskId: anchoredGuid, dedupeKey: props.dedupeKey, title },
+          companyWorkItemIndex,
+        ) ||
+        shouldExcludeFromPersonalLife(
+          { taskId: anchoredGuid, title, description, dedupeKey: props.dedupeKey },
+          { companyOrgNames, companyWorkItemIndex },
+        )
+      ) {
+        skipped.push({ taskId, action: 'task_complete', reason: 'boundary_filtered' });
+        continue;
+      }
+      if (!openFeishuGuidSet.has(anchoredGuid) || completedFeishuGuidSet.has(anchoredGuid)) {
+        skipped.push({ taskId, action: 'task_complete', reason: 'not_open_in_feishu' });
+        continue;
+      }
+      const req = buildFeishuTaskSyncRequest(
+        { ...props, id: taskId, revision, externalTaskId: anchoredGuid },
+        'task_complete',
+        { personalTasklistGuid, assignee },
+      );
+      if (existingSyncKeys.has(req.input.syncRecordId)) {
+        skipped.push({ taskId, action: 'task_complete', reason: 'already_queued_or_dispatched' });
+        continue;
+      }
+      completes.push({ taskId, externalTaskId: anchoredGuid, status: props.status, title, req });
+    }
+  }
+
+  return { creates, completes, skipped };
+}
+
+export async function reconcilePersonalTasksToFeishu({
+  client,
+  feishu = {},
+  tasks = null,
+  existingSyncRecords = null,
+  companyOrgNames = [],
+  companyWorkItemIndex = null,
+  personalTasklistGuid = null,
+  assignee = null,
+  apply = true,
+  stats = {},
+}) {
+  const [taskList, syncList] = await Promise.all([
+    Array.isArray(tasks)
+      ? tasks
+      : (await client.evaluateFunction('ListTasks', { includeClosed: true }))?.items ?? [],
+    Array.isArray(existingSyncRecords)
+      ? existingSyncRecords
+      : (await client.evaluateFunction('ListExternalSyncRecords', {}).catch(() => ({ items: [] })))?.items ?? [],
+  ]);
+
+  const plan = planPersonalTaskOutboundSync({
+    tasks: taskList,
+    feishu,
+    existingSyncRecords: syncList,
+    companyOrgNames,
+    companyWorkItemIndex,
+    personalTasklistGuid,
+    assignee,
+  });
+
+  let createsQueued = 0;
+  let completesQueued = 0;
+
+  if (apply) {
+    for (const item of plan.creates) {
+      await client.applyAction('RequestSelfSync', item.req.requestId, item.req.input);
+      createsQueued += 1;
+      stats.taskCreatesQueued = (stats.taskCreatesQueued ?? 0) + 1;
+    }
+    for (const item of plan.completes) {
+      await client.applyAction('RequestSelfSync', item.req.requestId, item.req.input);
+      completesQueued += 1;
+      stats.taskCompletesQueued = (stats.taskCompletesQueued ?? 0) + 1;
+    }
+  }
+
+  return {
+    createsPlanned: plan.creates.length,
+    completesPlanned: plan.completes.length,
+    createsQueued,
+    completesQueued,
+    skippedCount: plan.skipped.length,
+    plan,
+  };
 }
 
 export function resolvePersonalCalendarId({
@@ -1125,14 +1777,34 @@ export async function collectFeishuCalendarAndTasksChannel(nowDate, options = {}
   const personalCalendarId =
     options.personalCalendarId !== undefined
       ? resolvePersonalCalendarId({ explicit: options.personalCalendarId })
-      : resolvePersonalCalendarId();
+      : resolvePersonalCalendarId({
+          env: options.env ?? process.env,
+          personalHomeDir: options.personalHomeDir ?? null,
+          companyHomeDir: options.companyHomeDir ?? null,
+        });
+  const personalTasklistGuid =
+    options.personalTasklistGuid !== undefined
+      ? resolvePersonalTasklistGuid({ explicit: options.personalTasklistGuid })
+      : resolvePersonalTasklistGuid({
+          env: options.env ?? process.env,
+          personalHomeDir: options.personalHomeDir ?? null,
+          companyHomeDir: options.companyHomeDir ?? null,
+        });
+  const excludedCompanyTasklistGuids =
+    options.excludedCompanyTasklistGuids !== undefined
+      ? resolveExcludedCompanyTasklistGuids({ explicit: options.excludedCompanyTasklistGuids })
+      : resolveExcludedCompanyTasklistGuids({
+          env: options.env ?? process.env,
+          personalHomeDir: options.personalHomeDir ?? null,
+          companyHomeDir: options.companyHomeDir ?? null,
+        });
   const calendarIdsToRead =
     personalCalendarId && personalCalendarId !== 'primary'
       ? [personalCalendarId, 'primary']
       : ['primary'];
   const startIso = formatBeijingIso(nowDate.getTime() - 7 * 86_400_000);
   const endIso = formatBeijingIso(nowDate.getTime() + 45 * 86_400_000);
-  const [calResults, taskRes, completedTaskRes] = await Promise.all([
+  const [calResults, taskRes, completedTaskRes, personalListOpenRes, personalListCompletedRes] = await Promise.all([
     Promise.all(
       calendarIdsToRead.map(async calendarId => ({
         calendarId,
@@ -1156,8 +1828,22 @@ export async function collectFeishuCalendarAndTasksChannel(nowDate, options = {}
         ),
       })),
     ),
-    runCommand('lark-cli', ['task', '+get-my-tasks', '--complete=false', '--as', 'user', '--format', 'json'], 45_000),
-    runCommand('lark-cli', ['task', '+get-my-tasks', '--complete=true', '--as', 'user', '--format', 'json'], 45_000),
+    runCommand(
+      'lark-cli',
+      ['task', '+get-my-tasks', '--complete=false', '--page-all', '--as', 'user', '--format', 'json'],
+      60_000,
+    ),
+    runCommand(
+      'lark-cli',
+      ['task', '+get-my-tasks', '--complete=true', '--page-all', '--as', 'user', '--format', 'json'],
+      60_000,
+    ),
+    personalTasklistGuid
+      ? collectFeishuTasklistTasks(personalTasklistGuid, { completed: false, runCommand })
+      : Promise.resolve(null),
+    personalTasklistGuid
+      ? collectFeishuTasklistTasks(personalTasklistGuid, { completed: true, runCommand, maxPages: 10 })
+      : Promise.resolve(null),
   ]);
 
   const calendarStatusById = {};
@@ -1203,40 +1889,110 @@ export async function collectFeishuCalendarAndTasksChannel(nowDate, options = {}
   }
   const calendarEvents = [...dedupedEvents.values()];
 
+  const openById = new Map();
+  const completedById = new Map();
+  const rawOpenTaskIds = new Set();
+
+  const belongsToExcludedCompanyList = rawTask => {
+    if (!excludedCompanyTasklistGuids || excludedCompanyTasklistGuids.size === 0) return false;
+    const lists = Array.isArray(rawTask?.tasklists) ? rawTask.tasklists : [];
+    if (lists.length === 0) return false;
+    const guids = lists.map(l => String(l?.tasklist_guid ?? '').trim().toLowerCase()).filter(Boolean);
+    return guids.some(g => excludedCompanyTasklistGuids.has(g) && g !== personalTasklistGuid);
+  };
+
+  const upsertOpenTask = (rawTask, { fromPersonalTasklist = false } = {}) => {
+    const taskId = String(rawTask?.guid ?? rawTask?.id ?? '').trim().toLowerCase();
+    const summary = String(rawTask?.summary ?? '').trim();
+    if (!taskId || !summary) return;
+    if (isFeishuTaskCompleted(rawTask)) {
+      completedById.set(taskId, {
+        taskId,
+        summary,
+        completedAt: normalizeIso(rawTask?.completed_at),
+      });
+      return;
+    }
+    rawOpenTaskIds.add(taskId);
+    if (!fromPersonalTasklist && belongsToExcludedCompanyList(rawTask)) return;
+    const description = desensitize(rawTask?.description ?? '', 400);
+    const dueAt = normalizeIso(rawTask?.due?.timestamp ?? rawTask?.due_at);
+    const existing = openById.get(taskId);
+    if (existing) {
+      if (!existing.description && description) existing.description = description;
+      if (!existing.dueAt && dueAt) existing.dueAt = dueAt;
+      if (fromPersonalTasklist) {
+        existing.fromPersonalTasklist = true;
+        existing.tasklistGuid = personalTasklistGuid;
+      }
+    } else {
+      openById.set(taskId, {
+        taskId,
+        summary,
+        description,
+        dueAt,
+        ...(fromPersonalTasklist ? { fromPersonalTasklist: true, tasklistGuid: personalTasklistGuid } : {}),
+      });
+    }
+  };
+
+  const upsertCompletedTask = rawTask => {
+    const taskId = String(rawTask?.guid ?? rawTask?.id ?? '').trim().toLowerCase();
+    const summary = String(rawTask?.summary ?? '').trim();
+    if (!taskId || !summary) return;
+    if (!isFeishuTaskCompleted(rawTask) && rawTask?.completed_at !== undefined && String(rawTask.completed_at) === '0') {
+      return;
+    }
+    completedById.set(taskId, {
+      taskId,
+      summary,
+      completedAt: normalizeIso(rawTask?.completed_at),
+    });
+  };
+
+  for (const t of personalListOpenRes?.items ?? []) {
+    upsertOpenTask(t, { fromPersonalTasklist: true });
+  }
+  for (const t of personalListCompletedRes?.items ?? []) {
+    upsertCompletedTask(t);
+  }
+
   const taskData = taskRes.ok ? parseJsonBestEffort(taskRes.stdout) : null;
-  const rawTasks = taskData?.data?.items ?? [];
-  const openTasks = rawTasks
-    .map(t => ({
-      taskId: String(t?.guid ?? t?.id ?? ''),
-      summary: String(t?.summary ?? '').trim(),
-      description: desensitize(t?.description ?? '', 400),
-      dueAt: normalizeIso(t?.due?.timestamp ?? t?.due_at),
-    }))
-    .filter(
-      t =>
-        t.taskId &&
-        t.summary &&
-        !/^\[(?:公司|company)\]/i.test(t.summary) &&
-        !shouldExcludeFromPersonalLife({ title: t.summary, description: t.description }),
-    );
+  for (const t of taskData?.data?.items ?? []) {
+    upsertOpenTask(t, { fromPersonalTasklist: false });
+  }
 
   const completedData = completedTaskRes.ok ? parseJsonBestEffort(completedTaskRes.stdout) : null;
-  const rawCompleted = completedData?.data?.items ?? [];
-  const completedTasks = rawCompleted
-    .map(t => ({
-      taskId: String(t?.guid ?? t?.id ?? ''),
-      summary: String(t?.summary ?? '').trim(),
-      completedAt: normalizeIso(t?.completed_at),
-    }))
-    .filter(t => t.taskId && t.summary);
+  for (const t of completedData?.data?.items ?? []) {
+    upsertCompletedTask(t);
+  }
+
+  // If a task appears in completedById, never keep it in openById or rawOpenTaskIds
+  for (const cid of completedById.keys()) {
+    openById.delete(cid);
+    rawOpenTaskIds.delete(cid);
+  }
+
+  const openTasks = [...openById.values()].filter(
+    t =>
+      t.taskId &&
+      t.summary &&
+      !/^\[(?:公司|company)\]/i.test(t.summary) &&
+      !shouldExcludeFromPersonalLife({ title: t.summary, description: t.description }),
+  );
+
+  const completedTasks = [...completedById.values()].filter(t => t.taskId && t.summary);
 
   return {
-    status: anyCalOk || taskRes.ok ? 'ok' : 'unavailable',
+    status: anyCalOk || taskRes.ok || Boolean(personalListOpenRes?.ok) ? 'ok' : 'unavailable',
     calendarsRead: calendarIdsToRead,
     calendarStatusById,
+    tasklistsRead: personalTasklistGuid ? [personalTasklistGuid] : [],
+    personalTasklistGuid: personalTasklistGuid ?? null,
     calendarEvents,
     openTasks,
     completedTasks,
+    openTaskIds: [...rawOpenTaskIds],
   };
 }
 
@@ -2304,12 +3060,24 @@ async function main() {
     personalHomeDir: opts.personalHomeDir,
     companyHomeDir: opts.companyHomeDir,
   });
+  const personalTasklistGuid = resolvePersonalTasklistGuid({
+    personalHomeDir: opts.personalHomeDir,
+    companyHomeDir: opts.companyHomeDir,
+  });
+  const excludedCompanyTasklistGuids = resolveExcludedCompanyTasklistGuids({
+    personalHomeDir: opts.personalHomeDir,
+    companyHomeDir: opts.companyHomeDir,
+  });
 
   // 1. Collect from all 4 channels (WeChat + Feishu Calendar/Task + Personal Gmail + Local AI Sessions)
   const [companyCtx, wechat, feishu, gmail, aiSessions] = await Promise.all([
     loadCompanyContextSummary(opts.companyGatewayUrl, companyToken),
     collectWeChatChannel(opts.days, opts.wechatLimit, 18),
-    collectFeishuCalendarAndTasksChannel(nowDate, { personalCalendarId }),
+    collectFeishuCalendarAndTasksChannel(nowDate, {
+      personalCalendarId,
+      personalTasklistGuid,
+      excludedCompanyTasklistGuids,
+    }),
     collectPersonalGmailChannel(opts.days, opts.gmailLimit),
     Promise.resolve(collectLocalAiSessionsChannel(opts.days, opts.aiLimit)),
   ]);
@@ -2419,17 +3187,27 @@ async function main() {
   }
 
   if (!opts.apply) {
+    const existingSyncRecords = (
+      await client.evaluateFunction('ListExternalSyncRecords', {}).catch(() => ({ items: [] }))
+    )?.items ?? [];
+    const ownedTaskIndex = buildOwnedFeishuTaskIndex(allExistingTasks, existingSyncRecords);
     const feishuTaskDryRun = {
       totalCollected: (feishu.openTasks ?? []).length,
       kept: 0,
+      skippedOwnedEcho: 0,
       skippedClosedOrDropped: 0,
       skippedCompanyWorkItem: 0,
       skippedBoundary: 0,
     };
     for (const ft of feishu.openTasks ?? []) {
       const fDedupe = makeSlugKey('ftask', ft.taskId);
+      const echoCheck = shouldSkipFeishuTaskReadback(ft, ownedTaskIndex, { fDedupe });
+      if (echoCheck.skip) {
+        feishuTaskDryRun.skippedOwnedEcho += 1;
+        continue;
+      }
       const decision = shouldSkipExtractedPersonalTask(
-        { taskId: ft.taskId, title: ft.summary, description: ft.description },
+        { taskId: ft.taskId, externalTaskId: ft.taskId, title: ft.summary, description: ft.description },
         {
           sourceChannel: 'feishu_task',
           dedupeKey: fDedupe,
@@ -2443,6 +3221,14 @@ async function main() {
       else if (decision.reason === 'tracked_in_company_work_item') feishuTaskDryRun.skippedCompanyWorkItem += 1;
       else feishuTaskDryRun.skippedBoundary += 1;
     }
+    const outboundPlan = planPersonalTaskOutboundSync({
+      tasks: allExistingTasks,
+      feishu,
+      existingSyncRecords,
+      companyOrgNames: companyCtx.orgNames,
+      companyWorkItemIndex: companyCtx.workItemIndex,
+      personalTasklistGuid,
+    });
     console.log(
       JSON.stringify(
         {
@@ -2464,8 +3250,11 @@ async function main() {
             ...(wechat.warnings?.length ? { wechatWarnings: wechat.warnings } : {}),
             feishuCalendarsRead: feishu.calendarsRead ?? ['primary'],
             feishuPersonalCalendarId: personalCalendarId || 'primary',
+            feishuTasklistsRead: feishu.tasklistsRead ?? [],
+            feishuPersonalTasklistGuid: personalTasklistGuid || null,
             feishuCalendarEvents: feishu.calendarEvents.length,
             feishuOpenTasks: feishu.openTasks.length,
+            feishuCompletedTasks: (feishu.completedTasks ?? []).length,
             gmailThreads: gmail.threads.length,
             localAiSessions: aiSessions.sessions.length,
           },
@@ -2475,6 +3264,17 @@ async function main() {
           },
           closedPersonalTasksKnown: closedTaskIndex.taskIds.size,
           feishuTaskDryRun,
+          feishuTaskOutboundDryRun: {
+            createsPlanned: outboundPlan.creates.length,
+            completesPlanned: outboundPlan.completes.length,
+            creates: outboundPlan.creates.map(c => ({ taskId: c.taskId, title: c.title })),
+            completes: outboundPlan.completes.map(c => ({
+              taskId: c.taskId,
+              externalTaskId: c.externalTaskId,
+              status: c.status,
+              title: c.title,
+            })),
+          },
           pipelineCandidateCounts: {
             contactIdentities: pipelineRows.contactIdentities.length,
             interactions: pipelineRows.interactions.length,
@@ -2528,7 +3328,11 @@ async function main() {
     eventsScheduledOrUpdated: 0,
     calendarReadbackOwnedSkipped: 0,
     tasksCreatedOrSynced: 0,
+    taskReadbackOwnedSkipped: 0,
     tasksCompletedFromFeishu: 0,
+    tasksDroppedFromFeishu: 0,
+    taskCreatesQueued: 0,
+    taskCompletesQueued: 0,
     calendarSyncsQueued: 0,
     pastEventsCompleted: 0,
     boundaryFiltered: 0,
@@ -3151,71 +3955,27 @@ async function main() {
     stats,
   });
 
-  for (const ft of feishu.openTasks ?? []) {
-    const fDedupe = makeSlugKey('ftask', ft.taskId);
-    const skipCheck = shouldSkipExtractedPersonalTask(
-      { taskId: ft.taskId, title: ft.summary, description: ft.description },
-      {
-        sourceChannel: 'feishu_task',
-        dedupeKey: fDedupe,
-        companyOrgNames: companyCtx.orgNames,
-        companyWorkItemIndex: companyCtx.workItemIndex,
-        closedTaskIndex,
-      },
-    );
-    if (skipCheck.skip) {
-      if (skipCheck.reason === 'already_closed_or_dropped') stats.closedTasksSkipped += 1;
-      else stats.boundaryFiltered += 1;
-      continue;
-    }
-    const scope = classifyAccessScope(ft.summary, ft.description, companyCtx.orgNames);
-    await client.applyAction(
-      'CreateTask',
-      `ftask-${fDedupe}`,
-      compact({
-        dedupeKey: fDedupe,
-        title: ft.summary.slice(0, 200),
-        description: ft.description,
-        status: 'todo',
-        priority: 'normal',
-        dueAt: ft.dueAt,
-        sourceChannel: 'feishu_task',
-        accessScope: scope,
-      }),
-    );
-    stats.tasksCreatedOrSynced += 1;
-  }
+  // B2b. Reconcile Feishu Open Tasks (persist externalTaskId, skip owned echoes & company boundary items)
+  const existingSyncRecordsForB2 = (
+    await client.evaluateFunction('ListExternalSyncRecords', {}).catch(() => ({ items: [] }))
+  )?.items ?? [];
+  await reconcileFeishuTaskReadback({
+    client,
+    feishuOpenTasks: feishu.openTasks ?? [],
+    existingTasks: allExistingTasks,
+    existingSyncRecords: existingSyncRecordsForB2,
+    companyOrgNames: companyCtx.orgNames,
+    companyWorkItemIndex: companyCtx.workItemIndex,
+    closedTaskIndex,
+    stats,
+  });
 
-  // B3. Reverse-reconcile Feishu completed tasks -> CompleteTask in Ontology (positive proof only!)
-  if ((feishu.completedTasks ?? []).length > 0) {
-    const completedByDedupe = new Map();
-    const completedByGuid = new Map();
-    const completedByNormTitle = new Map();
-    for (const ct of feishu.completedTasks) {
-      completedByDedupe.set(makeSlugKey('ftask', ct.taskId), ct);
-      completedByGuid.set(ct.taskId, ct);
-      completedByNormTitle.set(normalizeTitleFingerprint(ct.summary), ct);
-    }
-    const openOntTasks = await client.evaluateFunction('ListTasks', { includeClosed: false });
-    for (const ot of openOntTasks.items ?? []) {
-      const hit =
-        (ot.externalTaskId && completedByGuid.get(ot.externalTaskId)) ||
-        (ot.dedupeKey && completedByDedupe.get(ot.dedupeKey)) ||
-        (ot.sourceChannel === 'feishu_task' && completedByNormTitle.get(normalizeTitleFingerprint(ot.title))) ||
-        null;
-      if (!hit) continue;
-      await client.applyAction(
-        'CompleteTask',
-        `complete-ftask-${ot.id}-${ot.revision}`,
-        {
-          task: { type: 'Task', id: ot.id },
-          expectedRevision: ot.revision,
-          completionNotes: `飞书任务已完成，自动反向同步结案${hit.completedAt ? `（completedAt: ${hit.completedAt}）` : ''}`,
-        },
-      );
-      stats.tasksCompletedFromFeishu += 1;
-    }
-  }
+  // B3. Reverse-reconcile Feishu completed/deleted tasks -> CompleteTask / DropTask in Ontology (positive proof only!)
+  await reconcileFeishuTaskCompletions({
+    client,
+    feishu,
+    stats,
+  });
 
   // B4. Auto-complete past confirmed Events (grace 30m, never touching future events)
   const allOntEvents = await client.evaluateFunction('ListEvents', { includeCancelled: true });
@@ -3283,6 +4043,18 @@ async function main() {
     }
   }
 
+  // B6. Outbound Feishu Task Sync: open non-feishu_task personal Tasks -> task_create (to 个人 tasklist),
+  //     and closed (done/dropped) Feishu-linked personal Tasks still open in Feishu -> task_complete
+  await reconcilePersonalTasksToFeishu({
+    client,
+    feishu,
+    companyOrgNames: companyCtx.orgNames,
+    companyWorkItemIndex: companyCtx.workItemIndex,
+    personalTasklistGuid,
+    apply: true,
+    stats,
+  });
+
   const syncReceipt = {
     status: 'ok',
     syncedAt: observedAt,
@@ -3292,6 +4064,8 @@ async function main() {
         status: feishu.status,
         calendarsRead: feishu.calendarsRead ?? ['primary'],
         personalCalendarId: personalCalendarId || 'primary',
+        tasklistsRead: feishu.tasklistsRead ?? [],
+        personalTasklistGuid: personalTasklistGuid || null,
         calendarEvents: feishu.calendarEvents.length,
         openTasks: feishu.openTasks.length,
         completedTasks: (feishu.completedTasks ?? []).length,

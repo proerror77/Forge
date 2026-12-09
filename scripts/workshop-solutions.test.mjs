@@ -135,9 +135,10 @@ test('PersonalLife v1.5.0 Workshop SolutionPackage builds deterministically from
   const ontologyPackage = await buildPersonalLifeOntologyPackage(engineDir);
   assert.equal(ontologyPackage.ontology, 'PersonalLife');
   assert.equal(ontologyPackage.version, '1.4.0');
+  // Item #83: additive optional CreateTask.externalTaskId parameter updated PersonalLife v1.4.0 digest deterministically
   assert.equal(
     ontologyPackage.digest,
-    'b56125cd50d6df7313149a0186cc06543a7850f663f52881c3564b778ba9cbb6',
+    'f341074f5ff22b807078de2a6263ddf759c6a459eece9996d2992e952cfd1f97',
   );
 
   const pkg1 = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });

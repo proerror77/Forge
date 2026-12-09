@@ -41,45 +41,206 @@ function loadOperatorToken() {
   return m[1].trim();
 }
 
+export const FEISHU_TASK_GUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const WORK_ITEM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const OPEN_WORK_ITEM_STATUSES = new Set(['todo', 'in_progress', 'blocked']);
+
+export function resolveFeishuTaskInboundConfig({
+  allowlistPath = join(HOME, 'state', 'feishu-task-inbound-allowlist.json'),
+  env = process.env,
+} = {}) {
+  const envOverride = String(env?.MDN_FEISHU_TASK_PILOT_WORK_ITEMS ?? '').trim();
+  if (envOverride) {
+    if (envOverride === 'all_linked' || envOverride === '*') {
+      return { mode: 'all_linked', workItems: null, source: 'env' };
+    }
+    if (envOverride === 'disabled' || envOverride === 'none') {
+      return { mode: 'disabled', workItems: [], source: 'env' };
+    }
+    const ids = [...new Set(envOverride.split(',').map(x => x.trim()).filter(id => WORK_ITEM_ID_RE.test(id)))];
+    return { mode: 'allowlist', workItems: ids, source: 'env' };
+  }
+
+  if (allowlistPath && existsSync(allowlistPath)) {
+    const config = JSON.parse(readFileSync(allowlistPath, 'utf8'));
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new Error('Invalid bounded WorkItem configuration');
+    }
+    if (config.enabled === false || config.mode === 'disabled') {
+      return { mode: 'disabled', workItems: [], source: 'allowlist_file' };
+    }
+    if (config.mode === 'all_linked') {
+      return { mode: 'all_linked', workItems: null, source: 'allowlist_file' };
+    }
+    if (Array.isArray(config.workItems)) {
+      if (config.workItems.some(x => typeof x !== 'string')) {
+        throw new Error('Invalid bounded WorkItem configuration');
+      }
+      const ids = [...new Set(config.workItems.map(x => x.trim()).filter(id => WORK_ITEM_ID_RE.test(id)))];
+      return { mode: 'allowlist', workItems: ids, source: 'allowlist_file' };
+    }
+    throw new Error('Invalid bounded WorkItem configuration');
+  }
+
+  // Default when allowlist file is absent: dynamically inspect ALL open MDNCompany WorkItems
+  // linked to feishu_task (bounded by maxTasks + unique 1:1 GUID binding).
+  return { mode: 'all_linked', workItems: null, source: 'default' };
+}
+
 // Fallback while Feishu's completion events are not subscribed. Use this
 // existing read-only transport, not another daemon. A Foundry D1 schedule
 // independently ingests this bounded snapshot and decides whether to act.
-export async function extractBoundFeishuCompletions(token, configIds = null) {
-  const ids = [...new Set(String(configIds ?? process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS ?? '').split(',')
-    .map(x => x.trim()).filter(id=>/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(id)))];
-  if (!ids.length) return null;
-  if (ids.length > 10 || !/^http:\/\/127\.0\.0\.1:\d+$/.test(GATEWAY_URL)) throw new Error('Exact WorkItem pilot required');
-  const query = async where => {
-    const r=await fetch(GATEWAY_URL+'/ontology/query',{
-      method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:JSON.stringify({query:{type:'WorkItem',where,limit:2}}),signal:AbortSignal.timeout(4000),
-    });
-    if(!r.ok) throw new Error('Foundry WorkItem read failed');
-    return (await r.json()).items ?? [];
-  };
-  const records=[];
-  for(const id of ids) {
-    const [row] = await query({id});
-    const guid=String(row?.properties?.sourceId || '');
-    if (row?.ref?.id!==id || row.properties?.sourceSystem!=='feishu_task' ||
-        !['todo','in_progress','blocked'].includes(row.properties?.status) ||
-        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(guid)) continue;
-    const matches=await query({sourceSystem:'feishu_task',sourceId:guid});
-    if(matches.length!==1 || matches[0].ref?.id!==id) continue;
-    const {stdout}=await execFileAsync('lark-cli',['task','tasks','get','--as','user','--params',
-      JSON.stringify({task_guid:guid}),'--format','json'],{env:buildAugmentedEnv(),timeout:8000,maxBuffer:1024*1024});
-    const result=JSON.parse(stdout);
-    const task=result?.data?.task;
-    if(result?.ok!==true || task?.guid?.toLowerCase()!==guid || !/^\d{1,16}$/.test(String(task.completed_at ?? ''))) {
-      throw new Error('Bound Feishu task not verified');
-    }
-    if (Number(task.completed_at)===0) continue;
-    const eventDigest=createHash('sha256').update(JSON.stringify(['feishu-exact-read',guid,task.completed_at])).digest('hex');
-    records.push({id:'feishu-task-signal-'+eventDigest,name:'飞书原待办完成状态待核对',workItemId:id,taskGuid:guid,eventDigest});
+export async function extractBoundFeishuCompletions(token, configOrOptions = null) {
+  let opts;
+  if (typeof configOrOptions === 'string') {
+    const ids = [...new Set(configOrOptions.split(',').map(x => x.trim()).filter(id => WORK_ITEM_ID_RE.test(id)))];
+    opts = { mode: 'allowlist', workItems: ids };
+  } else if (configOrOptions && typeof configOrOptions === 'object') {
+    opts = configOrOptions;
+  } else {
+    opts = resolveFeishuTaskInboundConfig();
   }
-  const path=join(OUTPUT_DIR,'feishu_task_completion_signals.csv');
-  writeCsvAtomic(path,['id','name','taskGuid','workItemId','eventDigest'],records);
-  return {rows:records.length,scopedWorkItems:ids.length};
+
+  const mode = opts.mode ?? (Array.isArray(opts.workItems) ? 'allowlist' : 'all_linked');
+  if (mode === 'disabled') return null;
+
+  const gatewayUrl = String(opts.gatewayUrl ?? GATEWAY_URL).replace(/\/+$/, '');
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(gatewayUrl)) {
+    throw new Error('Exact WorkItem pilot required');
+  }
+  const outputDir = opts.outputDir ?? OUTPUT_DIR;
+  const maxTasks = Math.max(1, Number(opts.maxTasks ?? 100));
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const runCommand = opts.runCommand ?? (async (cmd, args, execOpts) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(cmd, args, execOpts);
+      return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+    } catch (err) {
+      return { ok: false, stdout: err?.stdout ?? '', stderr: err?.stderr ?? String(err) };
+    }
+  });
+  const dryRun = Boolean(opts.dryRun);
+
+  const query = async (where, limit = 100) => {
+    const items = [];
+    let cursor;
+    for (let page = 0; page < 20; page += 1) {
+      const r = await fetchImpl(`${gatewayUrl}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: { type: 'WorkItem', where, limit, ...(cursor ? { cursor } : {}) } }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) throw new Error('Foundry WorkItem read failed');
+      const data = await r.json();
+      const batch = Array.isArray(data.items) ? data.items : [];
+      items.push(...batch);
+      const next = data.nextCursor ?? data.cursor;
+      if (!next || next === cursor || batch.length < limit) break;
+      cursor = next;
+    }
+    return items;
+  };
+
+  const candidates = [];
+  if (mode === 'allowlist') {
+    const ids = [...new Set((opts.workItems ?? []).map(x => String(x).trim()).filter(id => WORK_ITEM_ID_RE.test(id)))];
+    if (!ids.length) return null;
+    if (ids.length > maxTasks) throw new Error('Bounded WorkItem limit exceeded');
+    for (const id of ids) {
+      const [row] = await query({ id }, 2);
+      const guid = String(row?.properties?.sourceId || '').trim().toLowerCase();
+      if (
+        row?.ref?.id !== id ||
+        row.properties?.sourceSystem !== 'feishu_task' ||
+        !OPEN_WORK_ITEM_STATUSES.has(row.properties?.status) ||
+        !FEISHU_TASK_GUID_RE.test(guid)
+      ) {
+        continue;
+      }
+      const matches = await query({ sourceSystem: 'feishu_task', sourceId: guid }, 2);
+      if (matches.length !== 1 || matches[0].ref?.id !== id) continue;
+      candidates.push({ id, guid });
+    }
+  } else {
+    const allLinked = await query({ sourceSystem: 'feishu_task' }, 100);
+    const countByGuid = new Map();
+    for (const row of allLinked) {
+      const guid = String(row?.properties?.sourceId || '').trim().toLowerCase();
+      if (!FEISHU_TASK_GUID_RE.test(guid)) continue;
+      countByGuid.set(guid, (countByGuid.get(guid) ?? 0) + 1);
+    }
+    for (const row of allLinked) {
+      if (candidates.length >= maxTasks) break;
+      const id = String(row?.ref?.id ?? '').trim();
+      const guid = String(row?.properties?.sourceId || '').trim().toLowerCase();
+      if (
+        !WORK_ITEM_ID_RE.test(id) ||
+        row.properties?.sourceSystem !== 'feishu_task' ||
+        !OPEN_WORK_ITEM_STATUSES.has(row.properties?.status) ||
+        !FEISHU_TASK_GUID_RE.test(guid)
+      ) {
+        continue;
+      }
+      if (countByGuid.get(guid) !== 1) continue;
+      candidates.push({ id, guid });
+    }
+  }
+
+  const records = [];
+  const warnings = [];
+  const seenWorkItems = new Set();
+
+  for (const { id, guid } of candidates) {
+    if (seenWorkItems.has(id)) continue;
+    seenWorkItems.add(id);
+    const res = await runCommand(
+      'lark-cli',
+      ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: guid }), '--format', 'json'],
+      { env: buildAugmentedEnv(), timeout: 8000, maxBuffer: 1024 * 1024 },
+    );
+    if (!res.ok) {
+      warnings.push(`Feishu task get failed for ${id} (${guid})`);
+      continue;
+    }
+    let result;
+    try {
+      result = JSON.parse(res.stdout);
+    } catch {
+      warnings.push(`Feishu task get invalid JSON for ${id} (${guid})`);
+      continue;
+    }
+    const task = result?.data?.task;
+    const completedAtRaw = String(task?.completed_at ?? '').trim();
+    if (result?.ok !== true || task?.guid?.toLowerCase() !== guid || !/^\d{1,16}$/.test(completedAtRaw)) {
+      warnings.push(`Bound Feishu task not verified for ${id} (${guid})`);
+      continue;
+    }
+    if (Number(completedAtRaw) === 0 && String(task?.status ?? '').toLowerCase() !== 'done') continue;
+    const eventDigest = createHash('sha256')
+      .update(JSON.stringify(['feishu-exact-read', guid, completedAtRaw]))
+      .digest('hex');
+    records.push({
+      id: 'feishu-task-signal-' + eventDigest,
+      name: '飞书原待办完成状态待核对',
+      workItemId: id,
+      taskGuid: guid,
+      eventDigest,
+    });
+  }
+
+  if (!dryRun) {
+    mkdirSync(outputDir, { recursive: true });
+    const path = join(outputDir, 'feishu_task_completion_signals.csv');
+    writeCsvAtomic(path, ['id', 'name', 'taskGuid', 'workItemId', 'eventDigest'], records);
+  }
+  return {
+    mode,
+    rows: records.length,
+    scopedWorkItems: candidates.length,
+    completedWorkItems: records.map(r => r.workItemId),
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
 }
 
 function csvCell(val) {
@@ -550,8 +711,12 @@ export async function extractAuxPipelineInputs() {
   writeCsvAtomic(assetCsvPath, assetHeaders, assetRows);
 
   let taskCompletionSignals = null;
-  try { taskCompletionSignals = await extractBoundFeishuCompletions(token); }
-  catch { warnings.push('Bound Feishu task status unverified; no new completion snapshot'); }
+  try {
+    const inboundConfig = resolveFeishuTaskInboundConfig();
+    taskCompletionSignals = await extractBoundFeishuCompletions(token, inboundConfig);
+  } catch {
+    warnings.push('Bound Feishu task status unverified; no new completion snapshot');
+  }
   return {
     status: 'extracted',
     readOnlyOntologyMode: true,
@@ -569,13 +734,21 @@ export async function extractAuxPipelineInputs() {
 if (import.meta.url === `file://${process.argv[1]}`) {
   let summary;
   if (process.argv.includes('--task-completions-only')) {
-    const path = join(HOME,'state','feishu-task-inbound-allowlist.json');
-    if (!existsSync(path)) summary = {status:'disabled',taskCompletionSignals:null};
-    else {
-      const config = JSON.parse(readFileSync(path,'utf8'));
-      if (!Array.isArray(config.workItems) || config.workItems.some(x=>typeof x!=='string')) throw new Error('Invalid bounded WorkItem configuration');
-      mkdirSync(OUTPUT_DIR,{recursive:true});
-      summary = {status:'extracted',taskCompletionSignals:await extractBoundFeishuCompletions(loadOperatorToken(),config.workItems.join(','))};
+    const dryRun = process.argv.includes('--dry-run');
+    const inboundConfig = resolveFeishuTaskInboundConfig();
+    if (inboundConfig.mode === 'disabled') {
+      summary = { status: 'disabled', mode: 'disabled', taskCompletionSignals: null };
+    } else {
+      if (!dryRun) mkdirSync(OUTPUT_DIR, { recursive: true });
+      summary = {
+        status: 'extracted',
+        mode: dryRun ? 'dry-run' : 'apply',
+        inboundMode: inboundConfig.mode,
+        taskCompletionSignals: await extractBoundFeishuCompletions(loadOperatorToken(), {
+          ...inboundConfig,
+          dryRun,
+        }),
+      };
     }
   } else summary = await extractAuxPipelineInputs();
   console.log(JSON.stringify(summary, null, 2));
