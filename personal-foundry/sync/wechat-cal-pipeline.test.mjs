@@ -7,14 +7,17 @@ import {
   PALANTIR_EXTRACTION_PROMPT,
   bindPersistedInteractionContexts,
   buildFeishuCalendarSyncRequest,
+  buildOwnedFeishuCalendarEventIndex,
   buildPipelineIngestionRows,
   collectFeishuCalendarAndTasksChannel,
   collectPersonalGmailChannel,
   collectWeChatChannel,
   filterPersistedPipelineRows,
   normalizeIso,
+  reconcileFeishuCalendarReadback,
   resolvePersonalCalendarId,
   resolveTargetCalendarId,
+  shouldSkipFeishuCalendarReadback,
 } from './sync-personal-life.mjs';
 import {
   PERSONAL_STREAM_PIPELINES,
@@ -665,4 +668,227 @@ test('ingestViaPipeline propagates excludedIds so boundary-excluded interactions
   } finally {
     rmSync(tmpInputDir, { recursive: true, force: true });
   }
+});
+
+test('shouldSkipFeishuCalendarReadback skips echoes owned by existing non-cancelled Events and allows unowned Feishu-only events', () => {
+  const existingEvents = [
+    {
+      id: 'evt-20261209-mz-weihuang-dinner',
+      dedupeKey: '20261209-mz-weihuang-dinner',
+      title: '和老魏黄晚饭',
+      status: 'confirmed',
+      externalCalendarEventId: 'fcal_ext_dinner_001',
+    },
+    {
+      id: 'evt-20261209-mz-les-miserables-movie',
+      dedupeKey: '20261209-mz-les-miserables-movie',
+      title: '看悲惨世界电影',
+      status: 'completed',
+      externalCalendarEventId: 'fcal_ext_movie_002',
+    },
+    {
+      id: 'evt-cancelled-legacy',
+      dedupeKey: 'cancelled-legacy',
+      title: '已取消聚餐',
+      status: 'cancelled',
+      externalCalendarEventId: 'fcal_ext_cancelled_003',
+    },
+    {
+      id: 'evt-synced-via-receipt-only',
+      dedupeKey: 'synced-via-receipt-only',
+      title: '通过同步回执关联的聚会',
+      status: 'confirmed',
+      externalCalendarEventId: null,
+      externalSyncs: [
+        {
+          id: 'sync-1',
+          connector: 'feishu_calendar',
+          operation: 'calendar_create',
+          status: 'dispatched',
+          externalResourceId: 'fcal_ext_receipt_004',
+        },
+      ],
+    },
+  ];
+
+  const index = buildOwnedFeishuCalendarEventIndex(existingEvents);
+
+  // 1. Owned by confirmed existing event -> skip echo
+  const dinnerCheck = shouldSkipFeishuCalendarReadback({ eventId: 'fcal_ext_dinner_001' }, index);
+  assert.deepEqual(dinnerCheck, {
+    skip: true,
+    reason: 'owned_by_existing_event',
+    ownerEventId: 'evt-20261209-mz-weihuang-dinner',
+  });
+
+  // 2. Owned by completed (non-cancelled) existing event -> skip echo
+  const movieCheck = shouldSkipFeishuCalendarReadback({ eventId: 'fcal_ext_movie_002' }, existingEvents);
+  assert.deepEqual(movieCheck, {
+    skip: true,
+    reason: 'owned_by_existing_event',
+    ownerEventId: 'evt-20261209-mz-les-miserables-movie',
+  });
+
+  // 3. Owned via dispatched externalSyncs receipt -> skip echo
+  const receiptCheck = shouldSkipFeishuCalendarReadback({ eventId: 'fcal_ext_receipt_004' }, index);
+  assert.deepEqual(receiptCheck, {
+    skip: true,
+    reason: 'owned_by_existing_event',
+    ownerEventId: 'evt-synced-via-receipt-only',
+  });
+
+  // 4. Existing event is cancelled -> does NOT own -> do NOT skip
+  const cancelledCheck = shouldSkipFeishuCalendarReadback({ eventId: 'fcal_ext_cancelled_003' }, index);
+  assert.deepEqual(cancelledCheck, { skip: false, reason: null, ownerEventId: null });
+
+  // 5. Unowned Feishu-only event -> import normally
+  const unownedCheck = shouldSkipFeishuCalendarReadback({ eventId: 'fcal_ext_feishu_only_999' }, index);
+  assert.deepEqual(unownedCheck, { skip: false, reason: null, ownerEventId: null });
+
+  // 6. Previously imported Feishu-only evt-fcal-* event with NO other owner -> allow in-place update
+  const selfReadbackCheck = shouldSkipFeishuCalendarReadback(
+    { eventId: 'fcal_ext_feishu_only_999' },
+    [
+      {
+        id: 'evt-fcal-customhash',
+        dedupeKey: 'fcal-customhash',
+        status: 'confirmed',
+        externalCalendarEventId: 'fcal_ext_feishu_only_999',
+      },
+    ],
+    { calDedupe: 'fcal-customhash' },
+  );
+  assert.deepEqual(selfReadbackCheck, { skip: false, reason: null, ownerEventId: null });
+
+  // 7. Legacy echo evt-fcal-* AND authoritative owner both exist -> STILL skip!
+  const dualExistingCheck = shouldSkipFeishuCalendarReadback(
+    { eventId: 'fcal_ext_dinner_001' },
+    [
+      {
+        id: 'evt-fcal-legacydup',
+        dedupeKey: 'fcal-legacydup',
+        status: 'confirmed',
+        externalCalendarEventId: 'fcal_ext_dinner_001',
+      },
+      existingEvents[0],
+    ],
+    { calDedupe: 'fcal-legacydup' },
+  );
+  assert.deepEqual(dualExistingCheck, {
+    skip: true,
+    reason: 'owned_by_existing_event',
+    ownerEventId: 'evt-20261209-mz-weihuang-dinner',
+  });
+});
+
+test('reconcileFeishuCalendarReadback (Step B2) skips owned echoes, filters company events, and imports unowned Feishu-only events', async () => {
+  const scheduledCalls = [];
+  const listEventsCalls = [];
+  const client = {
+    async evaluateFunction(fn, input) {
+      listEventsCalls.push({ fn, input });
+      assert.equal(fn, 'ListEvents');
+      return {
+        items: [
+          {
+            id: 'evt-20261209-mz-weihuang-dinner',
+            dedupeKey: '20261209-mz-weihuang-dinner',
+            title: '和老魏黄晚饭',
+            status: 'confirmed',
+            externalCalendarEventId: 'feishu_evt_dinner_owned',
+          },
+          {
+            id: 'evt-20261209-mz-les-miserables-movie',
+            dedupeKey: '20261209-mz-les-miserables-movie',
+            title: '悲惨世界电影',
+            status: 'confirmed',
+            externalCalendarEventId: 'feishu_evt_movie_owned',
+          },
+          {
+            id: 'evt-cancelled-one',
+            dedupeKey: 'cancelled-one',
+            title: '已取消体检',
+            status: 'cancelled',
+            externalCalendarEventId: 'feishu_evt_rebooked_after_cancel',
+          },
+        ],
+      };
+    },
+    async applyAction(action, requestId, input) {
+      scheduledCalls.push({ action, requestId, input });
+      return { type: 'Event', id: `evt-${input.dedupeKey}` };
+    },
+  };
+
+  const stats = {
+    eventsScheduledOrUpdated: 0,
+    calendarReadbackOwnedSkipped: 0,
+    boundaryFiltered: 0,
+  };
+
+  const result = await reconcileFeishuCalendarReadback({
+    client,
+    selfRef: { type: 'Person', id: 'person-self' },
+    companyOrgNames: ['AcmeCorp'],
+    validEvidenceIds: new Set(['ev-valid-1', 'ev-valid-2']),
+    stats,
+    feishuCalendarEvents: [
+      {
+        eventId: 'feishu_evt_dinner_owned',
+        summary: '和老魏黄晚饭',
+        startAt: '2026-12-09T18:30:00+08:00',
+        endAt: '2026-12-09T20:30:00+08:00',
+        status: 'confirmed',
+        _evidenceId: 'ev-valid-1',
+      },
+      {
+        eventId: 'feishu_evt_movie_owned',
+        summary: '悲惨世界电影',
+        startAt: '2026-12-09T21:00:00+08:00',
+        endAt: '2026-12-09T23:30:00+08:00',
+        status: 'confirmed',
+        _evidenceId: 'ev-valid-1',
+      },
+      {
+        eventId: 'feishu_evt_company_blocked',
+        summary: 'AcmeCorp 商务方案评审',
+        description: '客户报价沟通',
+        startAt: '2026-12-10T14:00:00+08:00',
+        endAt: '2026-12-10T15:00:00+08:00',
+        status: 'confirmed',
+      },
+      {
+        eventId: 'feishu_evt_personal_dentist_only',
+        summary: '洗牙预约',
+        location: '静安牙科诊所',
+        startAt: '2026-12-11T10:00:00+08:00',
+        endAt: '2026-12-11T11:00:00+08:00',
+        status: 'confirmed',
+        _evidenceId: 'ev-valid-2',
+      },
+      {
+        eventId: 'feishu_evt_rebooked_after_cancel',
+        summary: '年度体检',
+        startAt: '2026-12-12T08:30:00+08:00',
+        endAt: '2026-12-12T10:30:00+08:00',
+        status: 'confirmed',
+        _evidenceId: 'ev-quarantined-not-valid',
+      },
+    ],
+  });
+
+  assert.equal(listEventsCalls.length, 1);
+  assert.deepEqual(listEventsCalls[0], { fn: 'ListEvents', input: { includeCancelled: false } });
+  assert.deepEqual(result, { scheduledOrUpdated: 2, ownedSkipped: 2, boundaryFiltered: 1 });
+  assert.equal(stats.calendarReadbackOwnedSkipped, 2);
+  assert.equal(stats.eventsScheduledOrUpdated, 2);
+  assert.equal(stats.boundaryFiltered, 1);
+
+  assert.equal(scheduledCalls.length, 2);
+  assert.deepEqual(
+    scheduledCalls.map(c => c.input.externalCalendarEventId),
+    ['feishu_evt_personal_dentist_only', 'feishu_evt_rebooked_after_cancel'],
+  );
+  assert.deepEqual(scheduledCalls[0].input.evidenceRefs, [{ type: 'Evidence', id: 'ev-valid-2' }]);
+  assert.equal(scheduledCalls[1].input.evidenceRefs, undefined);
 });

@@ -448,6 +448,145 @@ export function buildFeishuCalendarSyncRequest(
   throw new Error(`Unsupported Feishu calendar sync operation: ${operation}`);
 }
 
+export function buildOwnedFeishuCalendarEventIndex(existingEvents = []) {
+  const byExternalId = new Map();
+  for (const raw of existingEvents ?? []) {
+    const props = raw?.properties ?? raw;
+    if (!props) continue;
+    const status = String(props.status ?? '').trim();
+    if (status === 'cancelled') continue;
+    const eventId = String(raw?.ref?.id ?? props.id ?? '').trim();
+    const dedupeKey = String(props.dedupeKey ?? '').trim();
+    const extIds = new Set();
+    const primaryExtId = String(props.externalCalendarEventId ?? '').trim();
+    if (primaryExtId) extIds.add(primaryExtId);
+    for (const s of raw?.externalSyncs ?? []) {
+      if (
+        s?.connector === 'feishu_calendar' &&
+        s?.status === 'dispatched' &&
+        s?.operation !== 'calendar_delete' &&
+        s?.externalResourceId
+      ) {
+        extIds.add(String(s.externalResourceId).trim());
+      }
+    }
+    for (const extId of extIds) {
+      if (!extId) continue;
+      const list = byExternalId.get(extId) ?? [];
+      list.push({ id: eventId, dedupeKey, status, title: props.title ?? '' });
+      byExternalId.set(extId, list);
+    }
+  }
+  return byExternalId;
+}
+
+export function shouldSkipFeishuCalendarReadback(
+  cal,
+  existingEventsOrIndex,
+  { calDedupe = null } = {},
+) {
+  const extId = String(cal?.eventId ?? '').trim();
+  if (!extId) {
+    return { skip: false, reason: null, ownerEventId: null };
+  }
+  const resolvedDedupe = calDedupe || makeSlugKey('fcal', extId);
+  const readbackEventId = `evt-${resolvedDedupe}`;
+  const index =
+    existingEventsOrIndex instanceof Map
+      ? existingEventsOrIndex
+      : buildOwnedFeishuCalendarEventIndex(existingEventsOrIndex);
+  const owners = index.get(extId) ?? [];
+  const nonReadbackOwner = owners.find(
+    ev =>
+      ev.status !== 'cancelled' &&
+      (!ev.id || ev.id !== readbackEventId) &&
+      (!ev.dedupeKey || ev.dedupeKey !== resolvedDedupe),
+  );
+  if (nonReadbackOwner) {
+    return {
+      skip: true,
+      reason: 'owned_by_existing_event',
+      ownerEventId: nonReadbackOwner.id || null,
+    };
+  }
+  return { skip: false, reason: null, ownerEventId: null };
+}
+
+export async function reconcileFeishuCalendarReadback({
+  client,
+  feishuCalendarEvents = [],
+  existingEvents = null,
+  companyOrgNames = [],
+  selfRef,
+  validEvidenceIds = null,
+  stats = {},
+}) {
+  if (!Array.isArray(feishuCalendarEvents) || feishuCalendarEvents.length === 0) {
+    return { scheduledOrUpdated: 0, ownedSkipped: 0, boundaryFiltered: 0 };
+  }
+  const existingList = Array.isArray(existingEvents)
+    ? existingEvents
+    : (await client.evaluateFunction('ListEvents', { includeCancelled: false }))?.items ?? [];
+  const ownedFeishuEventIndex = buildOwnedFeishuCalendarEventIndex(existingList);
+
+  let scheduledOrUpdated = 0;
+  let ownedSkipped = 0;
+  let boundaryFiltered = 0;
+
+  for (const cal of feishuCalendarEvents) {
+    if (!cal.startAt || !cal.endAt) continue;
+    if (
+      shouldExcludeFromPersonalLife(
+        { title: cal.summary, description: cal.description },
+        { companyOrgNames },
+      )
+    ) {
+      boundaryFiltered += 1;
+      stats.boundaryFiltered = (stats.boundaryFiltered ?? 0) + 1;
+      continue;
+    }
+    const calDedupe = makeSlugKey('fcal', cal.eventId);
+    const readbackCheck = shouldSkipFeishuCalendarReadback(cal, ownedFeishuEventIndex, { calDedupe });
+    if (readbackCheck.skip) {
+      ownedSkipped += 1;
+      stats.calendarReadbackOwnedSkipped = (stats.calendarReadbackOwnedSkipped ?? 0) + 1;
+      continue;
+    }
+    const scope = classifyAccessScope(cal.summary, cal.description, companyOrgNames);
+    const evidenceId =
+      cal._evidenceId && (!validEvidenceIds || validEvidenceIds.has(cal._evidenceId))
+        ? cal._evidenceId
+        : null;
+    await client.applyAction(
+      'ScheduleEvent',
+      `fcal-${calDedupe}`,
+      compact({
+        dedupeKey: calDedupe,
+        title: cal.summary.slice(0, 200),
+        eventKind: scope === 'WORK' ? 'external_meeting' : 'personal_appointment',
+        window: { startAt: cal.startAt, endAt: cal.endAt, timezone: 'Asia/Shanghai' },
+        locationText: cal.location,
+        status: cal.status === 'cancelled' ? 'cancelled' : 'confirmed',
+        basisKind: 'stated',
+        timeStatus: 'confirmed',
+        locationStatus: cal.location ? 'confirmed' : 'tbd',
+        calendarSyncState: 'synced',
+        calendarProvider: 'feishu_primary',
+        externalCalendarEventId: cal.eventId,
+        sourceChannel: 'feishu_calendar',
+        notes: cal.description || undefined,
+        accessScope: scope,
+        participants: [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }],
+        evidenceRefs: evidenceId ? [{ type: 'Evidence', id: evidenceId }] : undefined,
+      }),
+    );
+    scheduledOrUpdated += 1;
+    stats.eventsScheduledOrUpdated = (stats.eventsScheduledOrUpdated ?? 0) + 1;
+  }
+
+  return { scheduledOrUpdated, ownedSkipped, boundaryFiltered };
+}
+
 function resolveToken(homeDir, explicit, envKey) {
   if (explicit?.trim()) return explicit.trim();
   if (process.env[envKey]?.trim()) return process.env[envKey].trim();
@@ -2387,6 +2526,7 @@ async function main() {
     decisionsRecorded: 0,
     commitmentsMade: 0,
     eventsScheduledOrUpdated: 0,
+    calendarReadbackOwnedSkipped: 0,
     tasksCreatedOrSynced: 0,
     tasksCompletedFromFeishu: 0,
     calendarSyncsQueued: 0,
@@ -3001,45 +3141,15 @@ async function main() {
     }
   }
 
-  // B2. Reconcile Feishu Primary Calendar (exclude Company CRM & engineering events)
-  for (const cal of feishu.calendarEvents ?? []) {
-    if (!cal.startAt || !cal.endAt) continue;
-    if (
-      shouldExcludeFromPersonalLife(
-        { title: cal.summary, description: cal.description },
-        { companyOrgNames: companyCtx.orgNames },
-      )
-    ) {
-      stats.boundaryFiltered += 1;
-      continue;
-    }
-    const calDedupe = makeSlugKey('fcal', cal.eventId);
-    const scope = classifyAccessScope(cal.summary, cal.description, companyCtx.orgNames);
-    await client.applyAction(
-      'ScheduleEvent',
-      `fcal-${calDedupe}`,
-      compact({
-        dedupeKey: calDedupe,
-        title: cal.summary.slice(0, 200),
-        eventKind: scope === 'WORK' ? 'external_meeting' : 'personal_appointment',
-        window: { startAt: cal.startAt, endAt: cal.endAt, timezone: 'Asia/Shanghai' },
-        locationText: cal.location,
-        status: cal.status === 'cancelled' ? 'cancelled' : 'confirmed',
-        basisKind: 'stated',
-        timeStatus: 'confirmed',
-        locationStatus: cal.location ? 'confirmed' : 'tbd',
-        calendarSyncState: 'synced',
-        calendarProvider: 'feishu_primary',
-        externalCalendarEventId: cal.eventId,
-        sourceChannel: 'feishu_calendar',
-        notes: cal.description || undefined,
-        accessScope: scope,
-        participants: [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }],
-        evidenceRefs: cal._evidenceId ? [{ type: 'Evidence', id: cal._evidenceId }] : undefined,
-      }),
-    );
-    stats.eventsScheduledOrUpdated += 1;
-  }
+  // B2. Reconcile Feishu Primary Calendar (exclude Company CRM & engineering events, and skip echo readbacks owned by existing Events)
+  await reconcileFeishuCalendarReadback({
+    client,
+    feishuCalendarEvents: feishu.calendarEvents ?? [],
+    companyOrgNames: companyCtx.orgNames,
+    selfRef,
+    validEvidenceIds,
+    stats,
+  });
 
   for (const ft of feishu.openTasks ?? []) {
     const fDedupe = makeSlugKey('ftask', ft.taskId);
