@@ -21,16 +21,30 @@ export const FORBIDDEN_INTAKE_LEAKAGE_FIELDS = Object.freeze([
 ]);
 
 /**
- * Target-defining fields that MUST NEVER be used as input features for
- * `crm-opportunity-priority-scorer` engagement propensity training.
+ * Target-defining, CONFIDENTIAL, and post-outcome mutable fields that MUST NEVER
+ * be used as input features for `crm-opportunity-priority-scorer` engagement propensity.
  */
 export const FORBIDDEN_OPPORTUNITY_LEAKAGE_FIELDS = Object.freeze([
   'stage',
   'winRate',
+  'amount',
+  'hasAmount',
+  'amountUsdApprox',
+  'currency',
+  'pricingStatus',
+  'orgCustomerStatus',
   'replyState',
   'cadenceStage',
   'outreachRepliedCount',
+  'outreachClosedCount',
+  'outreachFollowUpDueCount',
+  'outreachTransitionCount',
   'outreachReplyTransitionCount',
+  'outreachBidirectionalCount',
+  'linkedIntakeCount',
+  'linkedSellerSideIntakeCount',
+  'linkedEvidenceCount',
+  'daysSinceLastTouch',
   'engaged',
   'target',
 ]);
@@ -84,7 +98,6 @@ const OPP_SOURCE_SYSTEMS = Object.freeze([
   'feishu_task',
   'mdn_operator_confirmation',
 ]);
-const OPP_PRICING_STATUSES = Object.freeze(['unpriced', 'indicative', 'quoted', 'contracted']);
 const OPP_CONFIRMATION_STATES = Object.freeze(['provisional', 'confirmed']);
 
 function logNorm(value, maxVal) {
@@ -111,41 +124,53 @@ function diffHours(laterIso, earlierIso) {
 export function deriveIntakeLabel(record) {
   const t = record?.target || record || {};
   const triageState = t.triageState ?? null;
+  const triageOutcome = t.triageOutcome ?? null;
   const actionableSales = Boolean(t.actionableSales);
   const consultStatus = t.aipConsultationStatus ?? null;
   const consultDisp = t.aipRecommendedDisposition ?? null;
+  const mutatedInPlacePrivateOnly = Boolean(
+    t.mutatedInPlacePrivateOnly ||
+    (consultStatus === 'dismissed' && triageOutcome === '私人事项，退出公司经营处理'),
+  );
 
   if (consultStatus === 'dismissed') {
-    return { label: 0, labelReason: 'human_dismissed_override', isHumanOverride: true };
+    return {
+      label: 0,
+      labelReason: mutatedInPlacePrivateOnly ? 'human_dismissed_private_only_mutated' : 'human_dismissed_override',
+      isHumanOverride: true,
+      mutatedInPlacePrivateOnly,
+    };
   }
   if (consultStatus === 'approved' && consultDisp === 'archive_noise') {
-    return { label: 0, labelReason: 'human_approved_archive_noise', isHumanOverride: true };
+    return { label: 0, labelReason: 'human_approved_archive_noise', isHumanOverride: true, mutatedInPlacePrivateOnly: false };
   }
   if (consultStatus === 'approved' && consultDisp === 'submit_sales_signal') {
-    return { label: 1, labelReason: 'human_approved_sales_signal', isHumanOverride: true };
+    return { label: 1, labelReason: 'human_approved_sales_signal', isHumanOverride: true, mutatedInPlacePrivateOnly: false };
   }
   if (actionableSales || triageState === 'signal_submitted' || triageState === 'decision_escalated') {
     return {
       label: 1,
       labelReason: actionableSales ? 'actionable_sales' : triageState,
       isHumanOverride: false,
+      mutatedInPlacePrivateOnly: false,
     };
   }
   if (triageState === 'archived_noise') {
-    return { label: 0, labelReason: 'archived_noise', isHumanOverride: false };
+    return { label: 0, labelReason: 'archived_noise', isHumanOverride: false, mutatedInPlacePrivateOnly: false };
   }
-  return { label: null, labelReason: 'unlabeled_ingested', isHumanOverride: false };
+  return { label: null, labelReason: 'unlabeled_ingested', isHumanOverride: false, mutatedInPlacePrivateOnly: false };
 }
 
 /**
  * Compute strictly point-in-time historical `peerFingerprint` activity (ts_prior < ts_current).
  * Uses ONLY pre-triage observable attributes (never label/triageState/actionableSales).
+ * Missing peerFingerprint values are NEVER pooled together (count=0, matching live inference).
  */
 export function computePointInTimePeerHistory(intakes) {
   const indexed = intakes.map((item, idx) => ({
     idx,
     id: String(item.id || idx),
-    peerGroupKey: String(item.peerGroupKey || 'peer_missing'),
+    peerGroupKey: item.peerGroupKey ? String(item.peerGroupKey).trim() || null : null,
     tsMs: Number.isFinite(Date.parse(item.occurredAt || '')) ? Date.parse(item.occurredAt) : 0,
     sellerSide: Boolean(item.sellerSide),
     isInbound: item.direction === 'inbound' || item.direction === 'bidirectional' || Boolean(item.lastInboundAt),
@@ -171,6 +196,17 @@ export function computePointInTimePeerHistory(intakes) {
 
     // First emit point-in-time stats strictly from prior timestamps
     for (const row of batch) {
+      if (!row.peerGroupKey) {
+        historyByIdx[row.idx] = {
+          priorPeerMessageCount: 0,
+          priorPeerSellerSideRate: 0.5,
+          priorPeerInboundRate: 0.5,
+          hoursSincePriorPeerMessage: null,
+          priorPeerHasOrgLink: false,
+          priorPeerHasOppLink: false,
+        };
+        continue;
+      }
       const st = stateByPeer.get(row.peerGroupKey);
       if (!st || st.count === 0) {
         historyByIdx[row.idx] = {
@@ -199,6 +235,7 @@ export function computePointInTimePeerHistory(intakes) {
 
     // Then advance running counters with this timestamp batch
     for (const row of batch) {
+      if (!row.peerGroupKey) continue;
       let st = stateByPeer.get(row.peerGroupKey);
       if (!st) {
         st = {
@@ -419,7 +456,7 @@ export function fitBilingualTfidf(trainDocs, {
     return { vocabulary: [], idf: {}, config: { maxVocab, minDocDf, minPeerGroupDf, maxDocFreqRatio } };
   }
 
-  const distinctPeers = new Set(trainDocs.map(d => d.peerGroupKey || 'peer_missing'));
+  const distinctPeers = new Set(trainDocs.map((d, idx) => d.peerGroupKey || `missing_peer_${d.id || idx}`));
   const effectiveMinPeerDf = distinctPeers.size >= minPeerGroupDf ? minPeerGroupDf : 1;
 
   const docFreq = new Map();
@@ -427,10 +464,11 @@ export function fitBilingualTfidf(trainDocs, {
   const peerFreq = new Map();
   let totalPos = 0;
 
-  for (const doc of trainDocs) {
+  for (let di = 0; di < trainDocs.length; di += 1) {
+    const doc = trainDocs[di];
     if (doc.label === 1) totalPos += 1;
     const uniqueTokens = new Set(tokenizeBilingualNgrams(doc.text));
-    const peerKey = doc.peerGroupKey || 'peer_missing';
+    const peerKey = doc.peerGroupKey || `missing_peer_${doc.id || di}`;
     for (const tok of uniqueTokens) {
       docFreq.set(tok, (docFreq.get(tok) || 0) + 1);
       if (doc.label === 1) posDocFreq.set(tok, (posDocFreq.get(tok) || 0) + 1);
@@ -535,7 +573,9 @@ export function classifyOpportunitySegment(opp) {
   const pipelineTrack = opp.pipelineTrack ?? null;
   const opportunityType = opp.opportunityType ?? null;
   const orgSourceChannel = opp.orgSourceChannel ?? null;
-  const text = scrubPiiText(`${opp.contextTextScrubbed ?? opp.contextText ?? ''} ${opp.name ?? ''} ${opp.nextAction ?? ''}`);
+  const text = scrubPiiText(
+    `${opp.segmentContextTextScrubbed ?? opp.contextTextScrubbed ?? opp.contextText ?? ''} ${opp.name ?? ''} ${opp.nextAction ?? ''}`,
+  );
 
   const hasBoss = BOSS_MARKER_RE.test(`${orgSourceChannel || ''} ${text}`);
   const isInterviewChannel = Boolean(orgSourceChannel && INTERVIEW_ORG_CHANNELS.has(orgSourceChannel));
@@ -568,14 +608,13 @@ export function classifyOpportunitySegment(opp) {
 }
 
 /**
- * Build an Opportunity scoring input object from a sanitized Opportunity record
- * plus its linked OutreachThreads, OutreachThreadStateLogs, CommunicationIntakes, and Evidences.
+ * Build a strictly pre-outcome, non-CONFIDENTIAL Opportunity scoring input object.
+ * Excludes CONFIDENTIAL `Opportunity.amount` (and derived `hasAmount`/`amountUsdApprox`)
+ * as well as post-outcome mutable state (`orgCustomerStatus`, `pricingStatus`,
+ * `linkedEvidenceCount`, `linkedIntakeCount`, post-reply `lastInboundAt`/`daysSinceLastTouch`).
  */
 export function buildOpportunityScoringInput(opp, {
   outreachThreads = [],
-  outreachStateLogs = [],
-  linkedIntakes = [],
-  linkedEvidences = [],
   referenceTimeIso,
 } = {}) {
   const seg = classifyOpportunitySegment(opp);
@@ -583,67 +622,12 @@ export function buildOpportunityScoringInput(opp, {
     ? Date.parse(referenceTimeIso)
     : Date.now();
 
-  const logsByThread = new Map();
-  for (const l of outreachStateLogs) {
-    const pid = l.processId;
-    if (!pid) continue;
-    let arr = logsByThread.get(pid);
-    if (!arr) {
-      arr = [];
-      logsByThread.set(pid, arr);
-    }
-    arr.push(l);
-  }
-
-  let outreachRepliedCount = 0;
-  let outreachClosedCount = 0;
-  let outreachFollowUpDueCount = 0;
-  let outreachTransitionCount = 0;
-  let outreachReplyTransitionCount = 0;
-  let outreachBidirectionalCount = 0;
   const channelSet = new Set();
-  const touchTimestamps = [];
-
-  if (opp.occurredAt) touchTimestamps.push(opp.occurredAt);
-  if (opp.updatedAt) touchTimestamps.push(opp.updatedAt);
-
   for (const th of outreachThreads) {
-    const thLogs = logsByThread.get(th.id) || [];
-    const replyLogs = thLogs.filter(l => l.newState === 'replied').length;
-    outreachTransitionCount += thLogs.length;
-    outreachReplyTransitionCount += replyLogs;
-    if (th.replyState === 'replied' || replyLogs > 0) outreachRepliedCount += 1;
-    if (th.replyState === 'closed') outreachClosedCount += 1;
-    if (th.replyState === 'follow_up_due') outreachFollowUpDueCount += 1;
-    if (th.direction === 'bidirectional') outreachBidirectionalCount += 1;
     if (th.channel) channelSet.add(th.channel);
-    if (th.lastInboundAt) touchTimestamps.push(th.lastInboundAt);
-    if (th.lastOutboundAt) touchTimestamps.push(th.lastOutboundAt);
-    if (th.updatedAt) touchTimestamps.push(th.updatedAt);
   }
 
-  let linkedSellerSideIntakeCount = 0;
-  for (const ci of linkedIntakes) {
-    if (ci.sellerSide) linkedSellerSideIntakeCount += 1;
-    if (ci.channel) channelSet.add(ci.channel);
-    if (ci.occurredAt) touchTimestamps.push(ci.occurredAt);
-  }
-
-  for (const ev of linkedEvidences) {
-    if (ev.occurredAt) touchTimestamps.push(ev.occurredAt);
-  }
-
-  const validMs = touchTimestamps.map(t => Date.parse(t)).filter(Number.isFinite);
-  const lastTouchMs = validMs.length ? Math.max(...validMs) : null;
   const createdMs = Date.parse(opp.occurredAt || opp.recordedAt || '');
-
-  const amountNum = opp.amount !== null && opp.amount !== undefined && Number.isFinite(Number(opp.amount))
-    ? Number(opp.amount)
-    : null;
-  // Rough USD normalization when currency is CNY/RMB
-  const amountUsdApprox = amountNum === null
-    ? null
-    : (String(opp.currency || '').toUpperCase() === 'CNY' ? amountNum / 7.2 : amountNum);
 
   return {
     opportunityId: opp.id ?? opp.opportunityId ?? undefined,
@@ -651,40 +635,26 @@ export function buildOpportunityScoringInput(opp, {
     pipelineTrack: opp.pipelineTrack ?? null,
     opportunityType: opp.opportunityType ?? null,
     sourceSystem: opp.sourceSystem ?? null,
-    pricingStatus: opp.pricingStatus ?? null,
     confirmationState: opp.confirmationState ?? null,
     salesFollowUpOwned: Boolean(opp.salesFollowUpOwned),
-    hasAmount: Boolean(opp.hasAmount ?? (amountNum !== null)),
-    amountUsdApprox,
     hasNextAction: Boolean(opp.hasNextAction ?? (opp.nextAction && String(opp.nextAction).trim())),
     hasNextActionDue: Boolean(opp.hasNextActionDue ?? (opp.nextActionDue && String(opp.nextActionDue).trim())),
     orgRole: opp.orgRole ?? null,
-    orgCustomerStatus: opp.orgCustomerStatus ?? null,
     orgSourceChannel: opp.orgSourceChannel ?? null,
     commercialSegment: seg.commercialSegment,
     isHistoricalJobInterviewLost: seg.isHistoricalJobInterviewLost,
     isRecruitingPipeline: seg.isRecruitingPipeline,
     outreachThreadCount: outreachThreads.length,
-    outreachRepliedCount,
-    outreachClosedCount,
-    outreachFollowUpDueCount,
-    outreachTransitionCount,
-    outreachReplyTransitionCount,
-    outreachBidirectionalCount,
     outreachChannels: [...channelSet].sort(),
-    linkedIntakeCount: linkedIntakes.length,
-    linkedSellerSideIntakeCount,
-    linkedEvidenceCount: linkedEvidences.length || (opp.evidenceIds?.length ?? 0),
-    daysSinceLastTouch: lastTouchMs !== null ? Math.max(0, (nowMs - lastTouchMs) / 86_400_000) : null,
     ageDays: Number.isFinite(createdMs) ? Math.max(0, (nowMs - createdMs) / 86_400_000) : null,
     contextText: scrubPiiText(opp.contextTextScrubbed ?? opp.contextText ?? ''),
   };
 }
 
 /**
- * Extract STRICTLY LEAK-FREE pre-outcome features for Track 2 engagement propensity.
- * Notice: NEVER uses `stage`, `replyState`, `cadenceStage`, `outreachRepliedCount`,
- * or `outreachReplyTransitionCount` as features, preventing target leakage!
+ * Extract STRICTLY LEAK-FREE, non-CONFIDENTIAL pre-outcome features for Track 2
+ * engagement propensity. Excludes `stage`, `amount`, `pricingStatus`, `orgCustomerStatus`,
+ * `linkedEvidenceCount`, `linkedIntakeCount`, `daysSinceLastTouch`, and post-reply counts.
  */
 export function extractOpportunityPropensityFeatures(input) {
   const f = {};
@@ -703,11 +673,6 @@ export function extractOpportunityPropensityFeatures(input) {
     : 'other';
   for (const v of [...OPP_SOURCE_SYSTEMS, 'other']) f[`src:${v}`] = src === v ? 1 : 0;
 
-  const pricing = input.pricingStatus && OPP_PRICING_STATUSES.includes(input.pricingStatus)
-    ? input.pricingStatus
-    : 'missing';
-  for (const v of [...OPP_PRICING_STATUSES, 'missing']) f[`pricing:${v}`] = pricing === v ? 1 : 0;
-
   const conf = input.confirmationState && OPP_CONFIRMATION_STATES.includes(input.confirmationState)
     ? input.confirmationState
     : 'missing';
@@ -715,11 +680,6 @@ export function extractOpportunityPropensityFeatures(input) {
 
   const orgRole = input.orgRole && ORG_ROLES.includes(input.orgRole) ? input.orgRole : 'missing';
   for (const v of [...ORG_ROLES, 'missing']) f[`orgRole:${v}`] = orgRole === v ? 1 : 0;
-
-  const orgStatus = input.orgCustomerStatus && ORG_STATUSES.includes(input.orgCustomerStatus)
-    ? input.orgCustomerStatus
-    : 'missing';
-  for (const v of [...ORG_STATUSES, 'missing']) f[`orgStatus:${v}`] = orgStatus === v ? 1 : 0;
 
   const channels = new Set(Array.isArray(input.outreachChannels) ? input.outreachChannels : []);
   f['chan:feishu_im'] = channels.has('feishu_im') ? 1 : 0;
@@ -733,25 +693,13 @@ export function extractOpportunityPropensityFeatures(input) {
   f['orgSrc:socialCold'] = input.sourceSystem === 'social_job_leads' ? 1 : 0;
 
   const threadCount = Number(input.outreachThreadCount || 0);
-  const intakeCount = Number(input.linkedIntakeCount || 0);
-  const sellerIntakeCount = Number(input.linkedSellerSideIntakeCount || 0);
-  const evCount = Number(input.linkedEvidenceCount || 0);
   const text = scrubPiiText(input.contextText || '');
 
   f['num:salesFollowUpOwned'] = input.salesFollowUpOwned ? 1 : 0;
-  f['num:hasAmount'] = input.hasAmount ? 1 : 0;
-  f['num:logAmountUsd'] = logNorm(input.amountUsdApprox, 200_000);
   f['num:hasNextAction'] = input.hasNextAction ? 1 : 0;
   f['num:hasNextActionDue'] = input.hasNextActionDue ? 1 : 0;
   f['num:hasOutreachThread'] = threadCount > 0 ? 1 : 0;
   f['num:logOutreachThreadCount'] = logNorm(threadCount, 10);
-  f['num:hasLinkedIntake'] = intakeCount > 0 ? 1 : 0;
-  f['num:logLinkedIntakeCount'] = logNorm(intakeCount, 50);
-  f['num:linkedSellerIntakeRatio'] = intakeCount > 0 ? Math.min(1, sellerIntakeCount / intakeCount) : 0;
-  f['num:logLinkedEvidenceCount'] = logNorm(evCount, 20);
-  f['num:recencyScore'] = input.daysSinceLastTouch !== null && input.daysSinceLastTouch !== undefined
-    ? Math.exp(-Math.max(0, Number(input.daysSinceLastTouch)) / 14)
-    : 0.25;
   f['num:logAgeDays'] = logNorm(input.ageDays, 180);
   f['num:hasCommercialKeyword'] = COMMERCIAL_INTENT_RE.test(text) ? 1 : 0;
   f['num:isDirectCrmOrSignal'] =

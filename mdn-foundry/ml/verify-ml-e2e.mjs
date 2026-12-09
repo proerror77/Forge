@@ -532,6 +532,20 @@ async function main() {
     assert.equal(invReadback.status, 'succeeded');
     assert.equal(invReadback.modelArtifactDigest, trained.intakeArtifact.artifactDigest);
 
+    // P0-3 live PG verification: CONFIDENTIAL Opportunity.amount must NEVER be stored in INTERNAL compute_invocations.request_payload!
+    const oppInvRow = (await db.query(
+      `SELECT request_payload FROM ${schemaName}.compute_invocations WHERE id = $1`,
+      [oppInvocationId],
+    )).rows[0];
+    assert.ok(oppInvRow?.request_payload?.input, 'Expected persisted request_payload.input');
+    for (const forbidden of ['amount', 'hasAmount', 'amountUsdApprox', 'currency', 'pricingStatus', 'orgCustomerStatus', 'linkedEvidenceCount', 'linkedIntakeCount', 'daysSinceLastTouch']) {
+      assert.equal(
+        Object.hasOwn(oppInvRow.request_payload.input, forbidden),
+        false,
+        `Persisted compute_invocations.request_payload.input must NEVER contain ${forbidden}`,
+      );
+    }
+
     // -----------------------------------------------------------------------
     // Step 7: Real Downstream Transitions + `record_compute_outcome` Closed Loop
     // -----------------------------------------------------------------------

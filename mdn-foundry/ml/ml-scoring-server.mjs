@@ -37,6 +37,11 @@ function assertLoopbackHost(host) {
   return normalized;
 }
 
+function formatUrlHost(host) {
+  const s = String(host || DEFAULT_ML_SERVER_HOST).trim();
+  return s.includes(':') && !s.startsWith('[') ? `[${s}]` : s;
+}
+
 function constantTimeTokenMatch(provided, expected) {
   const a = Buffer.from(String(provided || ''), 'utf8');
   const b = Buffer.from(String(expected || ''), 'utf8');
@@ -49,18 +54,24 @@ function readJsonBody(req, maxBytes = MAX_REQUEST_BYTES) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    let exceeded = false;
     req.on('data', chunk => {
-      if (settled) return;
+      if (exceeded) return; // drain remaining bytes cleanly without buffering so 413 flushes
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        const err = new Error(`Request body exceeded ${maxBytes} bytes`);
-        err.statusCode = 413;
-        rejectPromise(err);
-        req.destroy();
+        exceeded = true;
+        chunks.length = 0;
+        if (!settled) {
+          settled = true;
+          const err = new Error(`Request body exceeded ${maxBytes} bytes`);
+          err.statusCode = 413;
+          rejectPromise(err);
+        }
         return;
       }
-      chunks.push(chunk);
+      if (!settled) {
+        chunks.push(chunk);
+      }
     });
     req.on('end', () => {
       if (settled) return;
@@ -93,12 +104,13 @@ function readJsonBody(req, maxBytes = MAX_REQUEST_BYTES) {
   });
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, { closeConnection = false } = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body, 'utf8'),
     'cache-control': 'no-store',
+    ...(closeConnection ? { connection: 'close' } : {}),
   });
   res.end(body);
 }
@@ -174,21 +186,12 @@ function validateOpportunityInput(features) {
   if (typeof features.stage !== 'string' || !features.stage.trim()) {
     return 'Missing required string field: stage';
   }
-  for (const numField of [
-    'amountUsdApprox',
-    'outreachThreadCount',
-    'outreachRepliedCount',
-    'outreachClosedCount',
-    'outreachFollowUpDueCount',
-    'outreachTransitionCount',
-    'outreachReplyTransitionCount',
-    'outreachBidirectionalCount',
-    'linkedIntakeCount',
-    'linkedSellerSideIntakeCount',
-    'linkedEvidenceCount',
-    'daysSinceLastTouch',
-    'ageDays',
-  ]) {
+  for (const forbiddenConfidential of ['amount', 'hasAmount', 'amountUsdApprox', 'currency']) {
+    if (Object.hasOwn(features, forbiddenConfidential)) {
+      return `Forbidden CONFIDENTIAL/derived field in INTERNAL scoring payload: ${forbiddenConfidential}`;
+    }
+  }
+  for (const numField of ['outreachThreadCount', 'ageDays']) {
     const v = features[numField];
     if (v !== undefined && v !== null && (typeof v !== 'number' || !Number.isFinite(v) || v < 0)) {
       return `Invalid non-negative numeric field: ${numField}`;
@@ -247,116 +250,133 @@ export function createMlScoringServer(options = {}) {
   let opportunityScores = 0;
 
   const server = http.createServer(async (req, res) => {
-    totalRequests += 1;
-    const url = new URL(req.url || '/', `http://${host}:${port || 80}`);
-
-    if (req.method === 'GET' && url.pathname === '/health') {
-      sendJson(res, 200, {
-        status: 'ok',
-        loopbackOnly: true,
-        host,
-        port: server.address()?.port ?? port,
-        uptimeSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(2)),
-        stats: { totalRequests, intakeScores, opportunityScores },
-        models: {
-          intake: {
-            modelName: intakeArtifact.modelName,
-            modelVersion: intakeArtifact.modelVersion,
-            artifactDigest: intakeArtifact.artifactDigest,
-            datasetSnapshotDigest: intakeArtifact.datasetSnapshotDigest,
-          },
-          opportunity: {
-            modelName: opportunityArtifact.modelName,
-            modelVersion: opportunityArtifact.modelVersion,
-            artifactDigest: opportunityArtifact.artifactDigest,
-            datasetSnapshotDigest: opportunityArtifact.datasetSnapshotDigest,
-          },
-        },
-      });
-      return;
-    }
-
-    if (authToken) {
-      const authHeader = String(req.headers.authorization || '');
-      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-      if (!constantTimeTokenMatch(provided, authToken)) {
-        sendJson(res, 401, { error: 'Unauthorized' });
-        return;
-      }
-    }
-
-    if (req.method !== 'POST') {
-      sendJson(res, 405, { error: `Method ${req.method} not allowed` });
-      return;
-    }
-
-    let body;
     try {
-      body = await readJsonBody(req);
-    } catch (err) {
-      sendJson(res, err.statusCode || 400, { error: err.message });
-      return;
-    }
+      totalRequests += 1;
+      const urlHost = formatUrlHost(host);
+      const urlPort = server.address()?.port ?? port;
+      const url = new URL(req.url || '/', `http://${urlHost}:${urlPort || 80}`);
 
-    const { features, requestedDigest, requestedModelName } = unwrapFoundryPayload(req, body);
-
-    let target = null;
-    if (url.pathname === '/score/intake') {
-      target = 'intake';
-    } else if (url.pathname === '/score/opportunity') {
-      target = 'opportunity';
-    } else if (url.pathname === '/score') {
-      const explicitTarget = String(body.target || features.target || '').toLowerCase();
-      if (explicitTarget === 'intake' || requestedModelName === INTAKE_MODEL_NAME) target = 'intake';
-      else if (explicitTarget === 'opportunity' || requestedModelName === OPPORTUNITY_MODEL_NAME) target = 'opportunity';
-      else if (Object.hasOwn(features, 'relationshipClass') && Object.hasOwn(features, 'sellerSide')) target = 'intake';
-      else if (Object.hasOwn(features, 'stage')) target = 'opportunity';
-    } else {
-      sendJson(res, 404, { error: `Unknown path: ${url.pathname}` });
-      return;
-    }
-
-    if (!target) {
-      sendJson(res, 400, { error: 'Unable to determine scoring target (use /score/intake or /score/opportunity)' });
-      return;
-    }
-
-    const activeArtifact = target === 'intake' ? intakeArtifact : opportunityArtifact;
-
-    // Strict immutable artifact pinning verification when Foundry sends bound digest!
-    if (requestedDigest) {
-      if (!SHA256_RE.test(requestedDigest)) {
-        sendJson(res, 400, { error: 'Invalid modelArtifactDigest format' });
-        return;
-      }
-      if (requestedDigest !== activeArtifact.artifactDigest.toLowerCase()) {
-        sendJson(res, 409, {
-          error: `Artifact digest mismatch: requested ${requestedDigest}, loaded ${activeArtifact.artifactDigest}`,
+      if (req.method === 'GET' && url.pathname === '/health') {
+        sendJson(res, 200, {
+          status: 'ok',
+          loopbackOnly: true,
+          host,
+          port: server.address()?.port ?? port,
+          uptimeSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(2)),
+          stats: { totalRequests, intakeScores, opportunityScores },
+          models: {
+            intake: {
+              modelName: intakeArtifact.modelName,
+              modelVersion: intakeArtifact.modelVersion,
+              artifactDigest: intakeArtifact.artifactDigest,
+              datasetSnapshotDigest: intakeArtifact.datasetSnapshotDigest,
+            },
+            opportunity: {
+              modelName: opportunityArtifact.modelName,
+              modelVersion: opportunityArtifact.modelVersion,
+              artifactDigest: opportunityArtifact.artifactDigest,
+              datasetSnapshotDigest: opportunityArtifact.datasetSnapshotDigest,
+            },
+          },
         });
         return;
       }
-    }
 
-    if (target === 'intake') {
-      const validationErr = validateIntakeInput(features);
+      if (authToken) {
+        const authHeader = String(req.headers.authorization || '');
+        const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        if (!constantTimeTokenMatch(provided, authToken)) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+      }
+
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: `Method ${req.method} not allowed` });
+        return;
+      }
+
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const statusCode = err?.statusCode || 400;
+        const isPayloadTooLarge = statusCode === 413;
+        sendJson(res, statusCode, { error: err?.message || 'Invalid request body' }, { closeConnection: isPayloadTooLarge });
+        if (isPayloadTooLarge) {
+          res.once('finish', () => {
+            if (!req.destroyed) req.resume();
+          });
+        }
+        return;
+      }
+
+      const { features, requestedDigest, requestedModelName } = unwrapFoundryPayload(req, body);
+
+      let target = null;
+      if (url.pathname === '/score/intake') {
+        target = 'intake';
+      } else if (url.pathname === '/score/opportunity') {
+        target = 'opportunity';
+      } else if (url.pathname === '/score') {
+        const explicitTarget = String(body.target || features.target || '').toLowerCase();
+        if (explicitTarget === 'intake' || requestedModelName === INTAKE_MODEL_NAME) target = 'intake';
+        else if (explicitTarget === 'opportunity' || requestedModelName === OPPORTUNITY_MODEL_NAME) target = 'opportunity';
+        else if (Object.hasOwn(features, 'relationshipClass') && Object.hasOwn(features, 'sellerSide')) target = 'intake';
+        else if (Object.hasOwn(features, 'stage')) target = 'opportunity';
+      } else {
+        sendJson(res, 404, { error: `Unknown path: ${url.pathname}` });
+        return;
+      }
+
+      if (!target) {
+        sendJson(res, 400, { error: 'Unable to determine scoring target (use /score/intake or /score/opportunity)' });
+        return;
+      }
+
+      const activeArtifact = target === 'intake' ? intakeArtifact : opportunityArtifact;
+
+      // Strict immutable artifact pinning verification when Foundry sends bound digest!
+      if (requestedDigest) {
+        if (!SHA256_RE.test(requestedDigest)) {
+          sendJson(res, 400, { error: 'Invalid modelArtifactDigest format' });
+          return;
+        }
+        if (requestedDigest !== activeArtifact.artifactDigest.toLowerCase()) {
+          sendJson(res, 409, {
+            error: `Artifact digest mismatch: requested ${requestedDigest}, loaded ${activeArtifact.artifactDigest}`,
+          });
+          return;
+        }
+      }
+
+      if (target === 'intake') {
+        const validationErr = validateIntakeInput(features);
+        if (validationErr) {
+          sendJson(res, 400, { error: validationErr });
+          return;
+        }
+        intakeScores += 1;
+        const result = scoreIntakeWithArtifact(intakeArtifact, features);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const validationErr = validateOpportunityInput(features);
       if (validationErr) {
         sendJson(res, 400, { error: validationErr });
         return;
       }
-      intakeScores += 1;
-      const result = scoreIntakeWithArtifact(intakeArtifact, features);
+      opportunityScores += 1;
+      const result = scoreOpportunityWithArtifact(opportunityArtifact, features);
       sendJson(res, 200, result);
-      return;
+    } catch (err) {
+      if (!res.headersSent) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : 'Internal server error' });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
     }
-
-    const validationErr = validateOpportunityInput(features);
-    if (validationErr) {
-      sendJson(res, 400, { error: validationErr });
-      return;
-    }
-    opportunityScores += 1;
-    const result = scoreOpportunityWithArtifact(opportunityArtifact, features);
-    sendJson(res, 200, result);
   });
 
   return {
@@ -377,7 +397,7 @@ export function createMlScoringServer(options = {}) {
       return {
         host,
         port: addr.port,
-        baseUrl: `http://${host}:${addr.port}`,
+        baseUrl: `http://${formatUrlHost(host)}:${addr.port}`,
       };
     },
     async close() {

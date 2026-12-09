@@ -284,16 +284,16 @@ export function fitLogisticRegressionL2(featureMaps, labels, {
     grad = nextEval.grad;
   }
 
-  // Compute Fisher Information / Hessian in sample-sum scale (for Laplace uncertainty intervals)
-  // Unscaled Hessian H = X^T W_fisher X + (n * l2) * I_features (plus tiny jitter on bias)
+  // Compute Fisher Information / Hessian consistent with weighted objective:
+  // H = sum_i weights[i] * p_i * (1 - p_i) * x_i x_i^T + (totalWeight * l2) * I_features
   const hessDiag = new Float64Array(dim);
-  for (let j = 0; j < d; j += 1) hessDiag[j] = n * l2;
+  for (let j = 0; j < d; j += 1) hessDiag[j] = totalWeight * l2;
   hessDiag[d] = 1e-3;
 
   const fullHess = computeFullCovariance && dim <= 96
     ? Array.from({ length: dim }, (_, i) => {
         const row = new Float64Array(dim);
-        row[i] = i < d ? n * l2 : 1e-3;
+        row[i] = i < d ? totalWeight * l2 : 1e-3;
         return row;
       })
     : null;
@@ -305,7 +305,7 @@ export function fitLogisticRegressionL2(featureMaps, labels, {
       z += theta[row.indices[k]] * row.values[k];
     }
     const p = sigmoid(z);
-    const fisherW = Math.max(1e-6, p * (1 - p));
+    const fisherW = Math.max(1e-6, weights[i] * p * (1 - p));
     hessDiag[d] += fisherW;
     for (let k = 0; k < row.indices.length; k += 1) {
       const idx = row.indices[k];

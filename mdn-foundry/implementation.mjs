@@ -1035,6 +1035,23 @@ function triageCommunicationIntake({ intake }, context) {
           ? '已自动生成商务信号并触发定制销售物料/Pitch Deck 需求单'
           : '已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机',
       }));
+      if (p.lastMlComputeInvocationId) {
+        enqueueMlComputeOutcomeEffect(context, {
+          invocationId: p.lastMlComputeInvocationId,
+          actualValue: 1,
+          outcomeLabel: 'sales_signal_submitted',
+          priorProbability: p.mlCalibratedProbability,
+          linkedObjectType: 'CommunicationIntake',
+          linkedObjectId: intake.id,
+          observedAt: nowIso(context),
+          metadata: {
+            sourceAction: 'TriageCommunicationIntake',
+            evidenceId: evId,
+            opportunityId: matchedOpp?.ref?.id ?? null,
+            priorPriorityScore: p.mlPriorityScore ?? null,
+          },
+        });
+      }
       return;
     }
 
@@ -7646,68 +7663,29 @@ async function buildOpportunityComputePayloadFromGraph(objects, oppRef, context)
   const row = await objects.read(oppRef);
   const p = row.properties || {};
 
-  const [orgs, threads, intakes, evidences] = await allOrSerial([
+  // Note: CONFIDENTIAL Opportunity.amount is NEVER read or sent to the INTERNAL ML endpoint,
+  // and post-outcome mutable fields (pricingStatus, orgCustomerStatus, linkedEvidenceCount,
+  // linkedIntakeCount, post-reply OutreachThread lastInboundAt/reply counts) are excluded.
+  const [orgs, threads, evidences] = await allOrSerial([
     () => objects.follow(oppRef, 'organization').catch(() => []),
     () => objects.follow(oppRef, 'outreachThreads').catch(() => []),
-    () => objects.follow(oppRef, 'communicationIntakes').catch(() => []),
     () => objects.follow(oppRef, 'evidences').catch(() => []),
   ]);
 
   const orgProps = orgs[0]?.properties || null;
   const evText = evidences.map(e => `${e.properties?.name || ''} ${e.properties?.notes || ''}`).join(' ');
-  const contextText = scrubMlPiiText(`${p.name || ''} ${p.nextAction || ''} ${evText}`).slice(0, 1200);
-  const seg = classifyMlOpportunitySegment(p, orgProps, contextText);
+  const segmentContextText = scrubMlPiiText(`${p.name || ''} ${p.nextAction || ''} ${evText}`).slice(0, 1200);
+  const contextText = scrubMlPiiText(`${p.name || ''} ${p.nextAction || ''}`).slice(0, 800);
+  const seg = classifyMlOpportunitySegment(p, orgProps, segmentContextText);
 
-  let outreachRepliedCount = 0;
-  let outreachClosedCount = 0;
-  let outreachFollowUpDueCount = 0;
-  let outreachTransitionCount = 0;
-  let outreachReplyTransitionCount = 0;
-  let outreachBidirectionalCount = 0;
   const channels = new Set();
-  const touchTimestamps = [p.occurredAt, p.updatedAt].filter(Boolean);
-
   for (const th of threads) {
     const tp = th.properties || {};
-    const thLogs = await objects.queryAll({
-      type: 'OutreachThreadStateLog',
-      where: { processId: th.ref.id },
-    }).catch(() => []);
-    const replyLogs = thLogs.filter(l => l.properties?.newState === 'replied').length;
-    outreachTransitionCount += thLogs.length;
-    outreachReplyTransitionCount += replyLogs;
-    if (tp.replyState === 'replied' || replyLogs > 0) outreachRepliedCount += 1;
-    if (tp.replyState === 'closed') outreachClosedCount += 1;
-    if (tp.replyState === 'follow_up_due') outreachFollowUpDueCount += 1;
-    if (tp.direction === 'bidirectional') outreachBidirectionalCount += 1;
     if (tp.channel) channels.add(tp.channel);
-    if (tp.lastInboundAt) touchTimestamps.push(tp.lastInboundAt);
-    if (tp.lastOutboundAt) touchTimestamps.push(tp.lastOutboundAt);
-    if (tp.updatedAt) touchTimestamps.push(tp.updatedAt);
-  }
-
-  let linkedSellerSideIntakeCount = 0;
-  for (const ci of intakes) {
-    const cip = ci.properties || {};
-    if (cip.sellerSide) linkedSellerSideIntakeCount += 1;
-    if (cip.channel) channels.add(cip.channel);
-    if (cip.occurredAt) touchTimestamps.push(cip.occurredAt);
-  }
-  for (const ev of evidences) {
-    if (ev.properties?.occurredAt) touchTimestamps.push(ev.properties.occurredAt);
   }
 
   const nowMs = Date.parse(nowIso(context));
-  const validMs = touchTimestamps.map(t => Date.parse(t)).filter(Number.isFinite);
-  const lastTouchMs = validMs.length ? Math.max(...validMs) : null;
   const createdMs = Date.parse(p.occurredAt || p.recordedAt || '');
-
-  const amountNum = p.amount !== null && p.amount !== undefined && Number.isFinite(Number(p.amount))
-    ? Number(p.amount)
-    : null;
-  const amountUsdApprox = amountNum === null
-    ? null
-    : (String(p.currency || '').toUpperCase() === 'CNY' ? amountNum / 7.2 : amountNum);
 
   return {
     opportunityId: oppRef.id,
@@ -7715,34 +7693,35 @@ async function buildOpportunityComputePayloadFromGraph(objects, oppRef, context)
     pipelineTrack: p.pipelineTrack ?? null,
     opportunityType: p.opportunityType ?? null,
     sourceSystem: p.sourceSystem ?? null,
-    pricingStatus: p.pricingStatus ?? null,
     confirmationState: p.confirmationState ?? null,
     salesFollowUpOwned: Boolean(p.salesFollowUpOwned),
-    hasAmount: amountNum !== null,
-    amountUsdApprox,
     hasNextAction: Boolean(p.nextAction && String(p.nextAction).trim()),
     hasNextActionDue: Boolean(p.nextActionDue && String(p.nextActionDue).trim()),
     orgRole: orgProps?.orgRole ?? null,
-    orgCustomerStatus: orgProps?.customerStatus ?? null,
     orgSourceChannel: orgProps?.sourceChannel ?? null,
     commercialSegment: seg.commercialSegment,
     isHistoricalJobInterviewLost: seg.isHistoricalJobInterviewLost,
     isRecruitingPipeline: seg.isRecruitingPipeline,
     outreachThreadCount: threads.length,
-    outreachRepliedCount,
-    outreachClosedCount,
-    outreachFollowUpDueCount,
-    outreachTransitionCount,
-    outreachReplyTransitionCount,
-    outreachBidirectionalCount,
     outreachChannels: [...channels].sort(),
-    linkedIntakeCount: intakes.length,
-    linkedSellerSideIntakeCount,
-    linkedEvidenceCount: evidences.length,
-    daysSinceLastTouch: lastTouchMs !== null && Number.isFinite(nowMs) ? Math.max(0, (nowMs - lastTouchMs) / 86_400_000) : null,
     ageDays: Number.isFinite(createdMs) && Number.isFinite(nowMs) ? Math.max(0, (nowMs - createdMs) / 86_400_000) : null,
     contextText,
   };
+}
+
+function resolveAuthoritativeArtifactDigest(endpointName, invocation, result) {
+  const boundDigest = typeof invocation?.modelArtifactDigest === 'string' && invocation.modelArtifactDigest.trim()
+    ? invocation.modelArtifactDigest.trim().toLowerCase()
+    : '';
+  const responseDigest = typeof result?.artifactDigest === 'string' && result.artifactDigest.trim()
+    ? result.artifactDigest.trim().toLowerCase()
+    : '';
+  if (boundDigest && responseDigest && boundDigest !== responseDigest) {
+    throw new Error(
+      `Compute endpoint "${endpointName}" artifactDigest mismatch: Foundry bound ${boundDigest}, service returned ${responseDigest}`,
+    );
+  }
+  return boundDigest || responseDigest;
 }
 
 async function scoreCommunicationIntakePriority(
@@ -7760,14 +7739,15 @@ async function scoreCommunicationIntakePriority(
     );
   }
   const r = invocation.result;
+  const authoritativeDigest = resolveAuthoritativeArtifactDigest(endpointName, invocation, r);
   return {
     intakeId: intake.id,
     computeInvocationId: String(invocation.invocationId || invocation.id),
     endpointId: String(invocation.endpointId || ''),
     endpointRid: String(invocation.endpointRid || ''),
-    modelName: String(r.modelName || invocation.modelName || 'crm-intake-priority-scorer'),
-    modelVersion: String(r.modelVersion || invocation.modelVersion || '1.0.0'),
-    artifactDigest: String(r.artifactDigest || invocation.modelArtifactDigest || ''),
+    modelName: String(invocation.modelName || r.modelName || 'crm-intake-priority-scorer'),
+    modelVersion: String(invocation.modelVersion || r.modelVersion || '1.0.0'),
+    artifactDigest: authoritativeDigest,
     calibratedProbability: Number(r.calibratedProbability),
     rawProbability: Number(r.rawProbability ?? r.calibratedProbability),
     priorityScore: Number(r.priorityScore),
@@ -7793,14 +7773,15 @@ async function scoreOpportunityPriority(
     );
   }
   const r = invocation.result;
+  const authoritativeDigest = resolveAuthoritativeArtifactDigest(endpointName, invocation, r);
   return {
     opportunityId: opportunity.id,
     computeInvocationId: String(invocation.invocationId || invocation.id),
     endpointId: String(invocation.endpointId || ''),
     endpointRid: String(invocation.endpointRid || ''),
-    modelName: String(r.modelName || invocation.modelName || 'crm-opportunity-priority-scorer'),
-    modelVersion: String(r.modelVersion || invocation.modelVersion || '1.0.0'),
-    artifactDigest: String(r.artifactDigest || invocation.modelArtifactDigest || ''),
+    modelName: String(invocation.modelName || r.modelName || 'crm-opportunity-priority-scorer'),
+    modelVersion: String(invocation.modelVersion || r.modelVersion || '1.0.0'),
+    artifactDigest: authoritativeDigest,
     commercialSegment: String(r.commercialSegment || input.commercialSegment),
     isHistoricalJobInterviewLost: Boolean(r.isHistoricalJobInterviewLost),
     engagementProb: Number(r.engagementProb),
@@ -7874,7 +7855,9 @@ function enqueueMlComputeOutcomeEffect(context, {
 
   const homeDir = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
   const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || process.env.MDN_COMPANY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
-  const effectName = `record_ml_outcome_${String(linkedObjectId || invocationId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
+  const safeLabel = String(outcomeLabel || 'outcome').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+  const safeTarget = String(linkedObjectId || invocationId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 36);
+  const effectName = `record_ml_outcome_${safeLabel}_${safeTarget}`;
 
   try {
     context.deferEffect({

@@ -26,7 +26,7 @@ import {
 
 function hashPeerFingerprint(raw) {
   const normalized = String(raw || '').trim();
-  if (!normalized) return 'peer_missing';
+  if (!normalized) return null;
   return `peer_${sha256Hex(normalized).slice(0, 20)}`;
 }
 
@@ -78,12 +78,15 @@ export async function exportRealMdnDataset({
   const orgById = new Map(organizations.map(o => [o.ref.id, o.properties || {}]));
   const oppById = new Map(opportunities.map(o => [o.ref.id, o.properties || {}]));
 
-  // Follow links for Opportunities (73 records -> fast)
+  // Follow links for Opportunities (paginated for communicationIntakes to avoid 100-item truncation)
   const oppLinksList = await mapWithConcurrency(opportunities, concurrency, async opp => {
     const [orgs, threads, intakes, evs] = await Promise.all([
       followObjectLinks(gatewayUrl, opp.ref, 'organization', opts).catch(() => []),
       followObjectLinks(gatewayUrl, opp.ref, 'outreachThreads', opts).catch(() => []),
-      followObjectLinks(gatewayUrl, opp.ref, 'communicationIntakes', opts).catch(() => []),
+      queryAllObjects(gatewayUrl, 'CommunicationIntake', {
+        ...opts,
+        from: { object: opp.ref, link: 'communicationIntakes' },
+      }).catch(() => followObjectLinks(gatewayUrl, opp.ref, 'communicationIntakes', opts).catch(() => [])),
       followObjectLinks(gatewayUrl, opp.ref, 'evidences', opts).catch(() => []),
     ]);
     return {
@@ -95,6 +98,19 @@ export async function exportRealMdnDataset({
     };
   });
   const oppLinksById = new Map(oppLinksList.map(x => [x.oppId, x]));
+
+  // Follow links for Organizations -> CommunicationIntakes symmetrically across ALL organizations
+  // (100% label-blind: resolves org edges identically for archived_noise and non-archived intakes!)
+  const orgIntakeLinksList = await mapWithConcurrency(organizations, concurrency, async org => {
+    const intakes = await queryAllObjects(gatewayUrl, 'CommunicationIntake', {
+      ...opts,
+      from: { object: org.ref, link: 'communicationIntakes' },
+    }).catch(() => followObjectLinks(gatewayUrl, org.ref, 'communicationIntakes', opts).catch(() => []));
+    return {
+      orgId: org.ref.id,
+      communicationIntakeIds: intakes.map(x => x.ref.id),
+    };
+  });
 
   // Follow links for OutreachThreads (50 records -> fast)
   const threadLinksList = await mapWithConcurrency(outreachThreads, concurrency, async th => {
@@ -112,9 +128,18 @@ export async function exportRealMdnDataset({
   });
   const threadLinksById = new Map(threadLinksList.map(x => [x.threadId, x]));
 
-  // Build reverse intake -> opp lookup from Opportunity.communicationIntakes links
+  // Build symmetric, label-blind reverse intake -> org / opp lookup from ALL orgs and ALL opps
+  // (sorted deterministically by orgId/oppId so reverse maps never depend on network completion order)
+  const intakeToOrgFromLinks = new Map();
+  for (const link of [...orgIntakeLinksList].sort((a, b) => a.orgId.localeCompare(b.orgId))) {
+    for (const intakeId of link.communicationIntakeIds) {
+      if (!intakeToOrgFromLinks.has(intakeId)) {
+        intakeToOrgFromLinks.set(intakeId, link.orgId);
+      }
+    }
+  }
   const intakeToOppFromLinks = new Map();
-  for (const link of oppLinksList) {
+  for (const link of [...oppLinksList].sort((a, b) => a.oppId.localeCompare(b.oppId))) {
     for (const intakeId of link.communicationIntakeIds) {
       if (!intakeToOppFromLinks.has(intakeId)) {
         intakeToOppFromLinks.set(intakeId, link.oppId);
@@ -122,24 +147,14 @@ export async function exportRealMdnDataset({
     }
   }
 
-  // For non-archived or unlinked-prop intakes where matchedOrganizationId/matchedOpportunityId may only live on graph edges,
-  // follow links on intakes that lack explicit IDs and are non-archived (at most ~100 rows -> fast, bounded)
-  const intakesNeedingEdgeLookup = communicationIntakes.filter(ci => {
-    const p = ci.properties || {};
-    return (!p.matchedOrganizationId || !p.matchedOpportunityId) && p.triageState !== 'archived_noise';
-  });
-  const extraIntakeLinks = await mapWithConcurrency(intakesNeedingEdgeLookup, concurrency, async ci => {
-    const [orgs, opps] = await Promise.all([
-      followObjectLinks(gatewayUrl, ci.ref, 'matchedOrganization', opts).catch(() => []),
-      followObjectLinks(gatewayUrl, ci.ref, 'matchedOpportunity', opts).catch(() => []),
-    ]);
-    return {
-      intakeId: ci.ref.id,
-      matchedOrganizationId: orgs[0]?.ref?.id ?? null,
-      matchedOpportunityId: opps[0]?.ref?.id ?? null,
-    };
-  });
-  const extraIntakeLinksById = new Map(extraIntakeLinks.map(x => [x.intakeId, x]));
+  // Track intakes that transitioned decision_escalated -> archived_noise (for in-place private_only detection)
+  const dismissedEscalationIntakeIds = new Set();
+  for (const log of intakeTriageLogs) {
+    const lp = log.properties || {};
+    if (lp.oldState === 'decision_escalated' && lp.newState === 'archived_noise' && lp.processId) {
+      dismissedEscalationIntakeIds.add(lp.processId);
+    }
+  }
 
   // Sanitize & structure records (scrub PII from free text, hash peerFingerprint, omit peerLabel)
   const sanitizedOrganizations = organizations.map(o => {
@@ -174,15 +189,23 @@ export async function exportRealMdnDataset({
 
   const sanitizedIntakes = communicationIntakes.map(ci => {
     const p = ci.properties || {};
-    const extra = extraIntakeLinksById.get(ci.ref.id);
-    const matchedOrganizationId = p.matchedOrganizationId ?? extra?.matchedOrganizationId ?? null;
+    const matchedOrganizationId =
+      p.matchedOrganizationId ??
+      intakeToOrgFromLinks.get(ci.ref.id) ??
+      null;
     const matchedOpportunityId =
       p.matchedOpportunityId ??
-      extra?.matchedOpportunityId ??
       intakeToOppFromLinks.get(ci.ref.id) ??
       null;
     const matchedOrg = matchedOrganizationId ? orgById.get(matchedOrganizationId) : null;
     const matchedOpp = matchedOpportunityId ? oppById.get(matchedOpportunityId) : null;
+    const mutatedInPlacePrivateOnly = Boolean(
+      p.aipConsultationStatus === 'dismissed' &&
+      (
+        p.triageOutcome === '私人事项，退出公司经营处理' ||
+        (p.relationshipClass === 'personal' && !p.sellerSide && dismissedEscalationIntakeIds.has(ci.ref.id))
+      ),
+    );
 
     return {
       id: ci.ref.id,
@@ -208,9 +231,11 @@ export async function exportRealMdnDataset({
       // Labels & human overrides (STRICTLY target-only; excluded from model features)
       target: {
         triageState: p.triageState ?? null,
+        triageOutcome: p.triageOutcome ?? null,
         actionableSales: Boolean(p.actionableSales),
         aipConsultationStatus: p.aipConsultationStatus ?? null,
         aipRecommendedDisposition: p.aipRecommendedDisposition ?? null,
+        mutatedInPlacePrivateOnly,
       },
     };
   });
@@ -295,18 +320,15 @@ export async function exportRealMdnDataset({
       .map(e => `${e.scrubbedName} ${e.scrubbedNotes}`)
       .join(' ');
 
+    // Note: CONFIDENTIAL Opportunity.amount is intentionally omitted from the INTERNAL ML snapshot!
     return {
       id: o.ref.id,
       stage: p.stage ?? 'lead',
       pipelineTrack: p.pipelineTrack ?? null,
       opportunityType: p.opportunityType ?? null,
       sourceSystem: p.sourceSystem ?? null,
-      pricingStatus: p.pricingStatus ?? null,
       confirmationState: p.confirmationState ?? null,
       salesFollowUpOwned: Boolean(p.salesFollowUpOwned),
-      hasAmount: p.amount !== null && p.amount !== undefined && Number.isFinite(Number(p.amount)),
-      amount: p.amount !== null && p.amount !== undefined && Number.isFinite(Number(p.amount)) ? Number(p.amount) : null,
-      currency: p.currency ?? null,
       hasNextAction: Boolean(p.nextAction && String(p.nextAction).trim()),
       hasNextActionDue: Boolean(p.nextActionDue && String(p.nextActionDue).trim()),
       occurredAt: pickTimestamp(p.occurredAt, p.recordedAt, p.updatedAt),
@@ -314,12 +336,14 @@ export async function exportRealMdnDataset({
       updatedAt: pickTimestamp(p.updatedAt),
       organizationId: primaryOrgId,
       orgRole: primaryOrg?.orgRole ?? null,
-      orgCustomerStatus: primaryOrg?.customerStatus ?? null,
       orgSourceChannel: primaryOrg?.sourceChannel ?? null,
       outreachThreadIds: links.outreachThreadIds,
       communicationIntakeIds: links.communicationIntakeIds,
       evidenceIds: links.evidenceIds,
-      contextTextScrubbed: scrubPiiText(`${p.name || ''} ${p.nextAction || ''} ${linkedEvTexts}`).slice(0, 1200),
+      // Pre-outcome opportunity text only (zero post-progression Evidence notes in propensity features)
+      contextTextScrubbed: scrubPiiText(`${p.name || ''} ${p.nextAction || ''}`).slice(0, 800),
+      // Full context text strictly for historical BOSS job-interview segmentation (never used as propensity feature)
+      segmentContextTextScrubbed: scrubPiiText(`${p.name || ''} ${p.nextAction || ''} ${linkedEvTexts}`).slice(0, 1200),
     };
   });
 

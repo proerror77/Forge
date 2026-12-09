@@ -8332,7 +8332,21 @@ export const crmFunctionTypes = [
     "renderHints": {
       "category": "mutation"
     },
-    "edits": true
+    "edits": true,
+    "dependencies": {
+      "objectTypes": [
+        "Evidence",
+        "Organization",
+        "Person",
+        "Opportunity",
+        "CommunicationIntake"
+      ],
+      "linkTypes": [
+        "EvidenceOrganization",
+        "EvidenceSalesOwner",
+        "EvidenceOpportunity"
+      ]
+    }
   },
   {
     "apiName": "ApplyCrmSalesSignal",
@@ -12211,6 +12225,7 @@ export const crmFunctionTypes = [
         "Opportunity",
         "Organization",
         "OutreachThread",
+        "OutreachThreadStateLog",
         "CommunicationIntake",
         "Evidence"
       ],
@@ -12363,6 +12378,7 @@ export const crmFunctionTypes = [
         "Opportunity",
         "Organization",
         "OutreachThread",
+        "OutreachThreadStateLog",
         "CommunicationIntake",
         "Evidence"
       ],

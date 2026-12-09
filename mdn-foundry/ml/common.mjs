@@ -157,7 +157,7 @@ export async function postGatewayJson(gatewayUrl, path, body, { token, fetcher =
   return json;
 }
 
-export async function queryAllObjects(gatewayUrl, type, { token, where, limit = 100, maxPages = 100, fetcher = fetch, timeoutMs = 20_000 } = {}) {
+export async function queryAllObjects(gatewayUrl, type, { token, where, from, limit = 100, maxPages = 100, fetcher = fetch, timeoutMs = 20_000 } = {}) {
   const items = [];
   let cursor;
   for (let page = 0; page < maxPages; page += 1) {
@@ -165,6 +165,7 @@ export async function queryAllObjects(gatewayUrl, type, { token, where, limit = 
       type,
       limit,
       ...(where ? { where } : {}),
+      ...(from ? { from } : {}),
       ...(cursor ? { cursor } : {}),
     };
     const data = await postGatewayJson(gatewayUrl, '/ontology/query', { query }, { token, fetcher, timeoutMs });
@@ -240,7 +241,7 @@ export const INTAKE_INPUT_SCHEMA = Object.freeze({
     unansweredInboundHours: { type: ['number', 'null'], minimum: 0 },
     hasProjectKey: { type: 'boolean' },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 });
 
 export const INTAKE_OUTPUT_SCHEMA = Object.freeze({
@@ -294,35 +295,21 @@ export const OPPORTUNITY_INPUT_SCHEMA = Object.freeze({
     pipelineTrack: { type: ['string', 'null'] },
     opportunityType: { type: ['string', 'null'] },
     sourceSystem: { type: ['string', 'null'] },
-    pricingStatus: { type: ['string', 'null'] },
     confirmationState: { type: ['string', 'null'] },
     salesFollowUpOwned: { type: 'boolean' },
-    hasAmount: { type: 'boolean' },
-    amountUsdApprox: { type: ['number', 'null'], minimum: 0 },
     hasNextAction: { type: 'boolean' },
     hasNextActionDue: { type: 'boolean' },
     orgRole: { type: ['string', 'null'] },
-    orgCustomerStatus: { type: ['string', 'null'] },
     orgSourceChannel: { type: ['string', 'null'] },
     commercialSegment: { type: ['string', 'null'] },
     isHistoricalJobInterviewLost: { type: 'boolean' },
     isRecruitingPipeline: { type: 'boolean' },
     outreachThreadCount: { type: 'number', minimum: 0 },
-    outreachRepliedCount: { type: 'number', minimum: 0 },
-    outreachClosedCount: { type: 'number', minimum: 0 },
-    outreachFollowUpDueCount: { type: 'number', minimum: 0 },
-    outreachTransitionCount: { type: 'number', minimum: 0 },
-    outreachReplyTransitionCount: { type: 'number', minimum: 0 },
-    outreachBidirectionalCount: { type: 'number', minimum: 0 },
     outreachChannels: { type: 'array', items: { type: 'string' } },
-    linkedIntakeCount: { type: 'number', minimum: 0 },
-    linkedSellerSideIntakeCount: { type: 'number', minimum: 0 },
-    linkedEvidenceCount: { type: 'number', minimum: 0 },
-    daysSinceLastTouch: { type: ['number', 'null'], minimum: 0 },
     ageDays: { type: ['number', 'null'], minimum: 0 },
     contextText: { type: ['string', 'null'] },
   },
-  additionalProperties: true,
+  additionalProperties: false,
 });
 
 export const OPPORTUNITY_OUTPUT_SCHEMA = Object.freeze({

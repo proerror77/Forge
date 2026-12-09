@@ -17,6 +17,7 @@ import {
   DEFAULT_GATEWAY_URL,
   followObjectLinks,
   INTAKE_MODEL_NAME,
+  mapWithConcurrency,
   OPPORTUNITY_MODEL_NAME,
   postGatewayJson,
   queryAllObjects,
@@ -45,13 +46,66 @@ function buildErrorMetrics(predictedProb, actualValue) {
   };
 }
 
+function parseIsoMs(val) {
+  if (typeof val !== 'string' || !val.trim()) return null;
+  const ms = Date.parse(val);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Find the latest state-log transition timestamp matching `expectedNewState` that occurred
+ * strictly at or after `scoredAtMs`. Returns `{ verified, observedAt }`.
+ *
+ * When state logs are provided for an object, ONLY an actual transition log at `>= scoredAtMs`
+ * passes (pre-scoring transitions are rejected even if `Record*PriorityScore` touched `updatedAt`).
+ * When no state logs exist for the transition (e.g. declarative `MergeCommunicationIntakeConsultation`),
+ * requires `fallbackUpdatedAt` strictly `> scoredAtMs`.
+ */
+function resolvePostScoringTransitionTime({
+  scoredAtMs,
+  logs,
+  expectedNewState,
+  fallbackUpdatedAt,
+}) {
+  if (scoredAtMs === null) return { verified: false, observedAt: null };
+  if (Array.isArray(logs) && logs.length > 0) {
+    let latestMatchingMs = null;
+    let latestMatchingIso = null;
+    for (const log of logs) {
+      const lp = log.properties || log;
+      if (expectedNewState && lp.newState !== expectedNewState) continue;
+      const ts = lp.timestamp || lp.recordedAt || null;
+      const ms = parseIsoMs(ts);
+      if (ms !== null && ms >= scoredAtMs && (latestMatchingMs === null || ms > latestMatchingMs)) {
+        latestMatchingMs = ms;
+        latestMatchingIso = new Date(ms).toISOString();
+      }
+    }
+    return latestMatchingMs !== null
+      ? { verified: true, observedAt: latestMatchingIso }
+      : { verified: false, observedAt: null };
+  }
+  const fbMs = parseIsoMs(fallbackUpdatedAt);
+  if (fbMs !== null && fbMs > scoredAtMs) {
+    return { verified: true, observedAt: new Date(fbMs).toISOString() };
+  }
+  return { verified: false, observedAt: null };
+}
+
 /**
  * Pure derivation of `record_compute_outcome` candidate payloads from MDNCompany objects.
+ * Enforces:
+ *   1. Strict post-scoring causality: ignores states that already existed before `mlScoredAt`.
+ *   2. Explicit terminal dispositions only: skips `keep_decision_pending`.
+ *   3. Exact per-invocation/outcome deduplication.
  */
 export function derivePendingOutcomePayloads({
   intakes = [],
   opportunities = [],
   outreachThreadsByOppId = new Map(),
+  intakeTriageLogsById = new Map(),
+  opportunityStageLogsById = new Map(),
+  outreachThreadLogsById = new Map(),
   existingOutcomes = [],
 }) {
   const existingKeys = new Set(
@@ -69,27 +123,52 @@ export function derivePendingOutcomePayloads({
     const id = row.ref?.id || row.id;
     const invocationId = p.lastMlComputeInvocationId;
     if (!invocationId || !UUID_RE.test(invocationId)) continue;
+    const scoredAtMs = parseIsoMs(p.mlScoredAt);
+    if (scoredAtMs === null) continue;
 
+    const logs = intakeTriageLogsById.get(id) || [];
     let derived = null;
+
     if (p.aipConsultationStatus === 'dismissed') {
       if (existingDismissedKeys.has(`${invocationId}|${id}`)) continue;
+      const check = resolvePostScoringTransitionTime({
+        scoredAtMs,
+        logs,
+        expectedNewState: 'archived_noise',
+        fallbackUpdatedAt: p.updatedAt,
+      });
+      if (!check.verified) continue;
       derived = {
         actualValue: 0,
         outcomeLabel: 'consultation_dismissed',
         sourceTransition: 'DismissCommunicationIntake',
+        observedAt: check.observedAt,
       };
     } else if (p.aipConsultationStatus === 'approved') {
-      const isNoise = p.aipRecommendedDisposition === 'archive_noise';
+      // Only map explicit terminal consultation dispositions; NEVER label `keep_decision_pending` as sales positive!
+      const disp = p.aipRecommendedDisposition;
+      if (disp !== 'archive_noise' && disp !== 'submit_sales_signal') continue;
+      const fbMs = parseIsoMs(p.updatedAt);
+      if (fbMs === null || fbMs <= scoredAtMs) continue;
       derived = {
-        actualValue: isNoise ? 0 : 1,
-        outcomeLabel: `consultation_merged_${p.aipRecommendedDisposition || 'approved'}`,
+        actualValue: disp === 'archive_noise' ? 0 : 1,
+        outcomeLabel: `consultation_merged_${disp}`,
         sourceTransition: 'MergeCommunicationIntakeConsultation',
+        observedAt: new Date(fbMs).toISOString(),
       };
     } else if (p.triageState === 'signal_submitted') {
+      const check = resolvePostScoringTransitionTime({
+        scoredAtMs,
+        logs,
+        expectedNewState: 'signal_submitted',
+        fallbackUpdatedAt: p.updatedAt,
+      });
+      if (!check.verified) continue;
       derived = {
         actualValue: 1,
         outcomeLabel: 'sales_signal_submitted',
         sourceTransition: 'SubmitCrmSalesSignal',
+        observedAt: check.observedAt,
       };
     }
 
@@ -103,7 +182,7 @@ export function derivePendingOutcomePayloads({
       actualValue: derived.actualValue,
       outcomeLabel: derived.outcomeLabel,
       errorMetrics: buildErrorMetrics(p.mlCalibratedProbability, derived.actualValue),
-      observedAt: p.updatedAt || new Date().toISOString(),
+      observedAt: derived.observedAt,
       linkedObjectType: 'CommunicationIntake',
       linkedObjectId: id,
       metadata: {
@@ -120,38 +199,57 @@ export function derivePendingOutcomePayloads({
     const id = row.ref?.id || row.id;
     const invocationId = p.lastMlComputeInvocationId;
     if (!invocationId || !UUID_RE.test(invocationId)) continue;
+    const scoredAtMs = parseIsoMs(p.mlScoredAt);
+    if (scoredAtMs === null) continue;
 
-    // 1. Opportunity stage advancement outcomes
+    // 1. Opportunity stage advancement outcomes (strictly post-scoring)
     if (['qualified', 'proposal', 'negotiation', 'won', 'lost'].includes(p.stage)) {
-      const actualValue = p.stage === 'lost' ? 0 : 1;
-      const outcomeLabel = `opportunity_stage_${p.stage}`;
-      const key = `${invocationId}|${outcomeLabel}|${id}`;
-      if (!existingKeys.has(key)) {
-        existingKeys.add(key);
-        candidates.push({
-          invocationId,
-          actualValue,
-          outcomeLabel,
-          errorMetrics: buildErrorMetrics(p.mlEngagementProb, actualValue),
-          observedAt: p.updatedAt || new Date().toISOString(),
-          linkedObjectType: 'Opportunity',
-          linkedObjectId: id,
-          metadata: {
-            sourceTransition: 'AdvanceOpportunityStage',
-            stage: p.stage,
-            commercialSegment: p.mlCommercialSegment ?? null,
-            priorPriorityScore: p.mlPriorityScore ?? null,
-          },
-        });
+      const stageLogs = opportunityStageLogsById.get(id) || [];
+      const check = resolvePostScoringTransitionTime({
+        scoredAtMs,
+        logs: stageLogs,
+        expectedNewState: p.stage,
+        fallbackUpdatedAt: p.updatedAt,
+      });
+      if (check.verified) {
+        const actualValue = p.stage === 'lost' ? 0 : 1;
+        const outcomeLabel = `opportunity_stage_${p.stage}`;
+        const key = `${invocationId}|${outcomeLabel}|${id}`;
+        if (!existingKeys.has(key)) {
+          existingKeys.add(key);
+          candidates.push({
+            invocationId,
+            actualValue,
+            outcomeLabel,
+            errorMetrics: buildErrorMetrics(p.mlEngagementProb, actualValue),
+            observedAt: check.observedAt,
+            linkedObjectType: 'Opportunity',
+            linkedObjectId: id,
+            metadata: {
+              sourceTransition: 'AdvanceOpportunityStage',
+              stage: p.stage,
+              commercialSegment: p.mlCommercialSegment ?? null,
+              priorPriorityScore: p.mlPriorityScore ?? null,
+            },
+          });
+        }
       }
     }
 
-    // 2. OutreachThread replied/closed outcomes linked to scored Opportunity
+    // 2. OutreachThread replied/closed outcomes linked to scored Opportunity (strictly post-scoring)
     const linkedThreads = outreachThreadsByOppId.get(id) || [];
     for (const th of linkedThreads) {
       const tp = th.properties || th;
       const thId = th.ref?.id || th.id;
       if (tp.replyState !== 'replied' && tp.replyState !== 'closed') continue;
+      const thLogs = outreachThreadLogsById.get(thId) || [];
+      const check = resolvePostScoringTransitionTime({
+        scoredAtMs,
+        logs: thLogs,
+        expectedNewState: tp.replyState,
+        fallbackUpdatedAt: tp.updatedAt,
+      });
+      if (!check.verified) continue;
       const actualValue = tp.replyState === 'replied' ? 1 : 0;
       const outcomeLabel = tp.replyState === 'replied' ? 'outreach_replied' : 'outreach_closed';
       const key = `${invocationId}|${outcomeLabel}|${id}`;
@@ -162,7 +260,7 @@ export function derivePendingOutcomePayloads({
         actualValue,
         outcomeLabel,
         errorMetrics: buildErrorMetrics(p.mlEngagementProb, actualValue),
-        observedAt: tp.updatedAt || new Date().toISOString(),
+        observedAt: check.observedAt,
         linkedObjectType: 'Opportunity',
         linkedObjectId: id,
         metadata: {
@@ -179,35 +277,121 @@ export function derivePendingOutcomePayloads({
   return candidates;
 }
 
+/**
+ * Paginate through ALL persisted outcomes via `untilObservedAt` sliding windowing
+ * (never silently truncates at Foundry's 500-row single-page maximum).
+ */
+export async function listAllComputeOutcomes(gatewayUrl, { token, fetcher = fetch, pageSize = 500, maxPages = 50 } = {}) {
+  const seenIds = new Set();
+  const all = [];
+  let untilObservedAt;
+  for (let page = 0; page < maxPages; page += 1) {
+    const body = { limit: pageSize, ...(untilObservedAt ? { untilObservedAt } : {}) };
+    const res = await postGatewayJson(gatewayUrl, '/ontology/services/list_compute_outcomes', body, { token, fetcher });
+    const items = Array.isArray(res.items) ? res.items : [];
+    let added = 0;
+    let oldestMs = null;
+    for (const item of items) {
+      if (item.id && seenIds.has(item.id)) continue;
+      if (item.id) seenIds.add(item.id);
+      all.push(item);
+      added += 1;
+      const ms = parseIsoMs(item.observedAt);
+      if (ms !== null && (oldestMs === null || ms < oldestMs)) oldestMs = ms;
+    }
+    if (items.length < pageSize || added === 0 || oldestMs === null) break;
+    // Step back by 1ms to avoid infinite loop on ties while still capturing the next window cleanly
+    untilObservedAt = new Date(oldestMs).toISOString();
+    if (items.every(it => parseIsoMs(it.observedAt) === oldestMs)) {
+      untilObservedAt = new Date(oldestMs - 1).toISOString();
+    }
+  }
+  return all;
+}
+
 export async function syncDownstreamOutcomes({
   gatewayUrl = process.env.MDN_COMPANY_URL || DEFAULT_GATEWAY_URL,
   token,
   tokenAlias = 'operator',
   dryRun = false,
+  concurrency = 8,
   fetcher = fetch,
 } = {}) {
   const authToken = resolveGatewayToken({ token, tokenAlias });
   if (!authToken) throw new Error('Missing Foundry gateway token');
   const opts = { token: authToken, fetcher };
 
-  const [intakes, opportunities, existingOutcomesRes] = await Promise.all([
+  const [intakes, opportunities] = await Promise.all([
     queryAllObjects(gatewayUrl, 'CommunicationIntake', opts),
     queryAllObjects(gatewayUrl, 'Opportunity', opts),
-    postGatewayJson(gatewayUrl, '/ontology/services/list_compute_outcomes', { limit: 500 }, opts),
   ]);
 
-  const scoredOpps = opportunities.filter(o => o.properties?.lastMlComputeInvocationId);
+  const scoredIntakes = intakes.filter(
+    i => i.properties?.lastMlComputeInvocationId && UUID_RE.test(i.properties.lastMlComputeInvocationId),
+  );
+  const scoredOpps = opportunities.filter(
+    o => o.properties?.lastMlComputeInvocationId && UUID_RE.test(o.properties.lastMlComputeInvocationId),
+  );
+
+  // Per-invocation targeted outcome dedupe (immune to >500 global outcome cap!)
+  const uniqueInvocationIds = [
+    ...new Set([
+      ...scoredIntakes.map(i => i.properties.lastMlComputeInvocationId),
+      ...scoredOpps.map(o => o.properties.lastMlComputeInvocationId),
+    ]),
+  ];
+  const existingPerInvocation = await mapWithConcurrency(uniqueInvocationIds, concurrency, async invocationId => {
+    const res = await postGatewayJson(
+      gatewayUrl,
+      '/ontology/services/list_compute_outcomes',
+      { invocationId, limit: 100 },
+      opts,
+    );
+    return Array.isArray(res.items) ? res.items : [];
+  });
+  const existingOutcomes = existingPerInvocation.flat();
+
+  // Fetch state logs ONLY for scored objects so pre-scoring state transitions are strictly rejected
+  const intakeTriageLogsById = new Map();
+  await mapWithConcurrency(scoredIntakes, concurrency, async ci => {
+    const logs = await queryAllObjects(gatewayUrl, 'CommunicationIntakeTriageStateLog', {
+      ...opts,
+      where: { processId: ci.ref.id },
+    }).catch(() => []);
+    intakeTriageLogsById.set(ci.ref.id, logs);
+  });
+
+  const opportunityStageLogsById = new Map();
   const outreachThreadsByOppId = new Map();
-  for (const opp of scoredOpps) {
-    const threads = await followObjectLinks(gatewayUrl, opp.ref, 'outreachThreads', opts).catch(() => []);
+  const outreachThreadLogsById = new Map();
+  await mapWithConcurrency(scoredOpps, concurrency, async opp => {
+    const [stageLogs, threads] = await Promise.all([
+      queryAllObjects(gatewayUrl, 'OpportunityStageLog', {
+        ...opts,
+        where: { processId: opp.ref.id },
+      }).catch(() => []),
+      followObjectLinks(gatewayUrl, opp.ref, 'outreachThreads', opts).catch(() => []),
+    ]);
+    opportunityStageLogsById.set(opp.ref.id, stageLogs);
     outreachThreadsByOppId.set(opp.ref.id, threads);
-  }
+    for (const th of threads) {
+      if (outreachThreadLogsById.has(th.ref.id)) continue;
+      const thLogs = await queryAllObjects(gatewayUrl, 'OutreachThreadStateLog', {
+        ...opts,
+        where: { processId: th.ref.id },
+      }).catch(() => []);
+      outreachThreadLogsById.set(th.ref.id, thLogs);
+    }
+  });
 
   const payloads = derivePendingOutcomePayloads({
-    intakes,
-    opportunities,
+    intakes: scoredIntakes,
+    opportunities: scoredOpps,
     outreachThreadsByOppId,
-    existingOutcomes: existingOutcomesRes.items || [],
+    intakeTriageLogsById,
+    opportunityStageLogsById,
+    outreachThreadLogsById,
+    existingOutcomes,
   });
 
   if (dryRun) {
@@ -442,13 +626,7 @@ export async function runErrorAnalysisAndRetrain({
     } else {
       const authToken = resolveGatewayToken({ token, tokenAlias });
       if (!authToken) throw new Error('Missing Foundry gateway token for list_compute_outcomes');
-      const res = await postGatewayJson(
-        gatewayUrl,
-        '/ontology/services/list_compute_outcomes',
-        { limit: 500 },
-        { token: authToken, fetcher },
-      );
-      outcomes = res.items || [];
+      outcomes = await listAllComputeOutcomes(gatewayUrl, { token: authToken, fetcher });
     }
   }
 

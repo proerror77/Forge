@@ -71,7 +71,8 @@ export function splitGroupedChronological(records, {
   const byGroup = new Map();
   for (let i = 0; i < records.length; i += 1) {
     const rec = records[i];
-    const gKey = String(groupKeyFn(rec) || `group_${i}`);
+    const rawKey = groupKeyFn(rec);
+    const gKey = rawKey ? String(rawKey) : `missing_group_${rec.id || rec.entityId || i}`;
     const ts = String(timestampFn(rec) || '');
     const y = labelFn(rec) === 1 ? 1 : 0;
     let g = byGroup.get(gKey);
@@ -114,10 +115,10 @@ export function splitGroupedChronological(records, {
     trainEnd = posGroupIndices[trainPosGroups - 1] + 1;
     valEnd = posGroupIndices[trainPosGroups + valPosGroups - 1] + 1;
 
-    // Ensure every split also has negative examples
+    // Ensure every split also has negative examples (strictly preserving non-empty train, val, holdout)
     const hasNeg = (start, end) => groups.slice(start, end).some(g => g.negCount > 0);
     while (valEnd < G - 1 && !hasNeg(trainEnd, valEnd)) valEnd += 1;
-    while (trainEnd > 1 && !hasNeg(0, trainEnd)) trainEnd += 1;
+    while (trainEnd < valEnd - 1 && !hasNeg(0, trainEnd)) trainEnd += 1;
     if (!hasNeg(valEnd, G) && valEnd > trainEnd + 1) valEnd -= 1;
   } else {
     trainEnd = Math.max(1, Math.floor(G * 0.6));
@@ -181,7 +182,8 @@ export function splitGroupedChronological(records, {
 export function buildGroupedKFolds(records, groupKeyFn, labelFn, k = 5) {
   const byGroup = new Map();
   for (let i = 0; i < records.length; i += 1) {
-    const gKey = String(groupKeyFn(records[i]) || `g_${i}`);
+    const rawKey = groupKeyFn(records[i]);
+    const gKey = rawKey ? String(rawKey) : `missing_group_${records[i]?.id || records[i]?.entityId || i}`;
     let g = byGroup.get(gKey);
     if (!g) {
       g = { key: gKey, indices: [], pos: 0, total: 0 };
@@ -251,6 +253,7 @@ export function trainIntakePriorityScorer(snapshot, {
 
   const labeledRows = [];
   let unlabeledCount = 0;
+  let mutatedInPlacePrivateOnlyExcluded = 0;
   let humanOverrideCount = 0;
   let outcomeFeedbackAppliedCount = 0;
 
@@ -262,13 +265,18 @@ export function trainIntakePriorityScorer(snapshot, {
       unlabeledCount += 1;
       continue;
     }
+    // Exclude historical private_only dismissals whose pre-triage relationshipClass/sellerSide were mutated in place
+    if (!override && derived.mutatedInPlacePrivateOnly) {
+      mutatedInPlacePrivateOnlyExcluded += 1;
+      continue;
+    }
     if (override) outcomeFeedbackAppliedCount += 1;
     if (derived.isHumanOverride) humanOverrideCount += 1;
 
     const scoringInput = buildIntakeScoringInput(rec, peerHistory[i]);
     labeledRows.push({
       id: rec.id,
-      peerGroupKey: rec.peerGroupKey,
+      peerGroupKey: rec.peerGroupKey || `missing_peer_${rec.id || i}`,
       occurredAt: rec.occurredAt || rec.recordedAt || rec.updatedAt || '',
       label: derived.label,
       labelReason: derived.labelReason,
@@ -455,6 +463,7 @@ export function trainIntakePriorityScorer(snapshot, {
       counts: {
         totalLabeled: labeledRows.length,
         unlabeledExcluded: unlabeledCount,
+        mutatedInPlacePrivateOnlyExcluded,
         humanOverridesIncluded: humanOverrideCount,
         outcomeFeedbackApplied: outcomeFeedbackAppliedCount,
         train: trainRows.length,
@@ -594,32 +603,25 @@ export function trainOpportunityPriorityScorer(snapshot, {
     const linkedOpp = th.opportunityId ? oppById.get(th.opportunityId) : null;
     if (linkedOpp && classifyOpportunitySegment(linkedOpp).commercialSegment !== 'b2b_commercial') continue;
     const org = th.organizationId ? orgById.get(th.organizationId) : null;
-    const linkedIntake = th.latestIntakeId ? intakeById.get(th.latestIntakeId) : null;
+    // Strictly pre-reply thread attributes only (omit nextFollowUpAt/lastMessageSummary which mutate on reply)
     const syntheticOppView = {
       id: `thread_ctx_${th.id}`,
       stage: 'lead',
       pipelineTrack: 'client_sales',
       opportunityType: 'sales',
       sourceSystem: th.sourceSystem || th.channel,
-      pricingStatus: null,
       confirmationState: th.confirmationState,
       salesFollowUpOwned: true,
-      hasAmount: false,
-      amount: null,
-      hasNextAction: Boolean(th.nextFollowUpAt),
-      hasNextActionDue: Boolean(th.nextFollowUpAt),
+      hasNextAction: false,
+      hasNextActionDue: false,
       occurredAt: th.occurredAt,
       updatedAt: th.updatedAt,
       orgRole: org?.orgRole ?? null,
-      orgCustomerStatus: org?.customerStatus ?? null,
       orgSourceChannel: org?.sourceChannel ?? null,
-      contextTextScrubbed: th.lastMessageSummaryScrubbed || '',
+      contextTextScrubbed: '',
     };
     const scoringInput = buildOpportunityScoringInput(syntheticOppView, {
       outreachThreads: [th],
-      outreachStateLogs: threadLogs,
-      linkedIntakes: linkedIntake ? [linkedIntake] : [],
-      linkedEvidences: [],
       referenceTimeIso: refTime,
     });
     const engaged = repliedThreadIds.has(th.id) ? 1 : 0;
@@ -650,46 +652,60 @@ export function trainOpportunityPriorityScorer(snapshot, {
   const valSamples = split.valIndices.map(i => trainingSamples[i]);
   const holdoutSamples = split.holdoutIndices.map(i => trainingSamples[i]);
 
-  // Strong L2 grid to enforce small-sample shrinkage discipline
+  // Helper: select best L2 strictly inside a provided training subset via grouped CV
   const l2Grid = [0.25, 0.5, 1.0, 2.0, 4.0];
-  const cvFolds = buildGroupedKFolds(trainingSamples, s => s.groupKey, s => s.label, 5);
-
-  let bestL2 = 1.0;
-  let bestCvScore = -Infinity;
-  let bestOofProbs = null;
-
-  for (const l2 of l2Grid) {
-    const oofLogits = new Array(trainingSamples.length).fill(0);
-    for (let f = 0; f < cvFolds.length; f += 1) {
-      const teSet = new Set(cvFolds[f]);
-      const tr = [];
-      const teIdx = [];
-      for (let i = 0; i < trainingSamples.length; i += 1) {
-        if (teSet.has(i)) teIdx.push(i);
-        else tr.push(trainingSamples[i]);
+  function selectBestL2OnSubset(subset) {
+    const distinctGroups = new Set(subset.map(s => s.groupKey));
+    const hasBothClasses = subset.some(s => s.label === 1) && subset.some(s => s.label === 0);
+    if (distinctGroups.size < 2 || !hasBothClasses) {
+      return { bestL2: 1.0, gridSummary: [] };
+    }
+    const innerFolds = buildGroupedKFolds(subset, s => s.groupKey, s => s.label, Math.min(4, distinctGroups.size));
+    let chosenL2 = 1.0;
+    let bestScore = -Infinity;
+    const gridSummary = [];
+    for (const l2 of l2Grid) {
+      const oofProbs = new Array(subset.length).fill(0.5);
+      for (let f = 0; f < innerFolds.length; f += 1) {
+        const teSet = new Set(innerFolds[f]);
+        const tr = [];
+        const teIdx = [];
+        for (let i = 0; i < subset.length; i += 1) {
+          if (teSet.has(i)) teIdx.push(i);
+          else tr.push(subset[i]);
+        }
+        if (tr.length === 0 || teIdx.length === 0) continue;
+        const m = fitLogisticRegressionL2(
+          tr.map(s => s.features),
+          tr.map(s => s.label),
+          { featureNames, l2, classWeight: null, maxIter: 200 },
+        );
+        for (const idx of teIdx) {
+          oofProbs[idx] = applyCalibration(predictRawLogit(m, subset[idx].features), null);
+        }
       }
-      const m = fitLogisticRegressionL2(
-        tr.map(s => s.features),
-        tr.map(s => s.label),
-        { featureNames, l2, classWeight: null, maxIter: 200 },
-      );
-      for (const idx of teIdx) {
-        oofLogits[idx] = predictRawLogit(m, trainingSamples[idx].features);
+      const labelsSub = subset.map(s => s.label);
+      const pr = computePrAuc(oofProbs, labelsSub) ?? 0;
+      const ev = evaluateBinaryClassifier(oofProbs, labelsSub);
+      const score = pr - 0.5 * (ev.brierScore ?? 1);
+      gridSummary.push({
+        l2,
+        innerPrAuc: Number(pr.toFixed(4)),
+        innerRocAuc: ev.rocAuc,
+        innerBrier: ev.brierScore,
+      });
+      if (score > bestScore) {
+        bestScore = score;
+        chosenL2 = l2;
       }
     }
-    const labelsAll = trainingSamples.map(s => s.label);
-    const oofProbs = oofLogits.map(z => applyCalibration(z, null));
-    const pr = computePrAuc(oofProbs, labelsAll) ?? 0;
-    const ev = evaluateBinaryClassifier(oofProbs, labelsAll);
-    const score = pr - 0.5 * (ev.brierScore ?? 1);
-    if (score > bestCvScore) {
-      bestCvScore = score;
-      bestL2 = l2;
-      bestOofProbs = oofProbs;
-    }
+    return { bestL2: chosenL2, gridSummary };
   }
 
-  // Fit holdout-evaluating model strictly on train split, calibrate on val, score holdout ONCE
+  // Strictly train-only inner grouped CV for L2 selection (ZERO val/holdout leakage!)
+  const { bestL2, gridSummary: trainInnerCvGridSearch } = selectBestL2OnSubset(trainSamples);
+
+  // Fit holdout-evaluating model strictly on train split, calibrate & tune threshold on val, score holdout ONCE
   const holdoutModel = fitLogisticRegressionL2(
     trainSamples.map(s => s.features),
     trainSamples.map(s => s.label),
@@ -713,10 +729,39 @@ export function trainOpportunityPriorityScorer(snapshot, {
     threshold: decisionThreshold,
     topKs: [3, 5, 10],
   });
+
+  // Independent nested 5-fold grouped CV diagnostic (inner L2 + inner Platt calibration strictly per outer fold;
+  // evaluated at standard 0.5 / prevalence-anchored threshold rather than val-tuned holdout threshold)
+  const outerFolds = buildGroupedKFolds(trainingSamples, s => s.groupKey, s => s.label, 5);
+  const nestedOofProbs = new Array(trainingSamples.length).fill(0);
+  const nestedFoldChosenL2 = [];
+  for (let f = 0; f < outerFolds.length; f += 1) {
+    const teSet = new Set(outerFolds[f]);
+    const tr = [];
+    const teIdx = [];
+    for (let i = 0; i < trainingSamples.length; i += 1) {
+      if (teSet.has(i)) teIdx.push(i);
+      else tr.push(trainingSamples[i]);
+    }
+    const { bestL2: foldL2 } = selectBestL2OnSubset(tr);
+    nestedFoldChosenL2.push(foldL2);
+    const m = fitLogisticRegressionL2(
+      tr.map(s => s.features),
+      tr.map(s => s.label),
+      { featureNames, l2: foldL2, classWeight: null, maxIter: 220 },
+    );
+    // Unweighted L2 logistic regression outputs native probabilities; avoid fitting Platt on in-sample training logits
+    for (const idx of teIdx) {
+      nestedOofProbs[idx] = applyCalibration(predictRawLogit(m, trainingSamples[idx].features), null);
+    }
+  }
+  const nestedCvThreshold = Number(
+    Math.max(0.15, Math.min(0.5, trainingSamples.filter(s => s.label === 1).length / Math.max(1, trainingSamples.length))).toFixed(4),
+  );
   const grouped5FoldCvMetrics = evaluateBinaryClassifier(
-    bestOofProbs,
+    nestedOofProbs,
     trainingSamples.map(s => s.label),
-    { threshold: decisionThreshold, topKs: [5, 10, 20] },
+    { threshold: nestedCvThreshold, topKs: [5, 10, 20] },
   );
 
   // Fit serving model on train+val (or full commercial engagement data with exact full Hessian covariance
@@ -784,6 +829,8 @@ export function trainOpportunityPriorityScorer(snapshot, {
       calibrationVal: valMetrics,
       holdout: holdoutMetrics,
       grouped5FoldCvCommercial: grouped5FoldCvMetrics,
+      trainInnerCvGridSearch,
+      nestedCvFoldL2s: nestedFoldChosenL2,
     },
   });
 
