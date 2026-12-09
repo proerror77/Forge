@@ -43,6 +43,7 @@ usage() {
   pre-meeting-brief <orgId> 立即查看指定客户组织的一页背景简报
   minutes-sync [--apply]    采集飞书妙记并回写已结束外部日程接触留痕（默认 --dry-run）
   comm-intake [subcmd]      检查或运行 4 渠道沟通线索采集（subcmd: status|dry-run|run|apply，默认 status）
+  social-leads [dry-run|apply] 采集 Boss(只读)+小红书(VLM) 14天内新线索并接入 MDNCompany 本体与 Tier-2 草稿（默认 --dry-run）
   semantic-search <idx> <q> 语义向量检索（真实嵌入 idx: EvidenceNotesEmbedding|CommIntakeTopicEmbedding|OpportunityNextActionEmbedding|OutreachSummaryEmbedding；本地哈希后备: 同名 *Semantic）
   semantic-status           查看全部 Semantic Index 覆盖率、自动索引状态与变更延迟
   lookup-entity <src> <id>  通过 Foundry 原生 Entity Resolution 查询外部身份绑定
@@ -748,6 +749,23 @@ case "${1:-}" in
   comm-intake)
     shift
     cmd_comm_intake "$@"
+    ;;
+  social-leads)
+    shift
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    RUNNER="$MDN_COMPANY_HOME/runtime/deploy/run-social-leads-sync.sh"
+    if [[ ! -x "$RUNNER" ]]; then
+      RUNNER="$SCRIPT_DIR/run-social-leads-sync.sh"
+    fi
+    if [[ "${1:-}" == "dry-run" ]]; then
+      shift
+      exec bash "$RUNNER" --dry-run "$@"
+    elif [[ "${1:-}" == "apply" ]]; then
+      shift
+      exec bash "$RUNNER" --apply "$@"
+    else
+      exec bash "$RUNNER" "$@"
+    fi
     ;;
   logs)
     shift
