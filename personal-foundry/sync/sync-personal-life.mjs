@@ -930,14 +930,34 @@ export async function reconcilePersonalTasksToFeishu({
   apply = true,
   stats = {},
 }) {
-  const [taskList, syncList] = await Promise.all([
-    Array.isArray(tasks)
-      ? tasks
-      : (await client.evaluateFunction('ListTasks', { includeClosed: true }))?.items ?? [],
-    Array.isArray(existingSyncRecords)
-      ? existingSyncRecords
-      : (await client.evaluateFunction('ListExternalSyncRecords', {}).catch(() => ({ items: [] })))?.items ?? [],
-  ]);
+  let taskList = Array.isArray(tasks) ? tasks : null;
+  if (!taskList) {
+    if (typeof client?.queryAll === 'function') {
+      try {
+        taskList = await client.queryAll('Task');
+      } catch {
+        taskList = null;
+      }
+    }
+    if (!Array.isArray(taskList)) {
+      taskList = (await client.evaluateFunction('ListTasks', { includeClosed: true }))?.items ?? [];
+    }
+  }
+
+  let syncList = Array.isArray(existingSyncRecords) ? existingSyncRecords : null;
+  if (!syncList) {
+    if (typeof client?.queryAll === 'function') {
+      try {
+        syncList = await client.queryAll('ExternalSyncRecord');
+      } catch {
+        syncList = null;
+      }
+    }
+    if (!Array.isArray(syncList)) {
+      syncList =
+        (await client.evaluateFunction('ListExternalSyncRecords', {}).catch(() => ({ items: [] })))?.items ?? [];
+    }
+  }
 
   const plan = planPersonalTaskOutboundSync({
     tasks: taskList,
@@ -1288,6 +1308,7 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
     async queryAll(type, where) {
       const items = [];
       let cursor;
+      const seenCursors = new Set();
       for (let i = 0; i < 25; i += 1) {
         const res = await call('/ontology/query', {
           query: { type, ...(where ? { where } : {}), limit: 100, ...(cursor ? { cursor } : {}) },
@@ -1297,8 +1318,10 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
         }
         const batch = res.data?.items ?? [];
         items.push(...batch);
-        cursor = res.data?.nextCursor ?? null;
-        if (!cursor || batch.length < 100) break;
+        const nextCursor = res.data?.cursor ?? res.data?.nextCursor ?? null;
+        if (!nextCursor || batch.length === 0 || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       }
       return items;
     },
