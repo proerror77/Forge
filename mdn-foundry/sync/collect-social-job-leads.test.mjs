@@ -10,12 +10,16 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 import {
   collectSocialJobLeads,
+  createLoopbackGatewayClient,
   desensitizeLeadText,
+  executeOntologyActionsForLead,
   maskEmailForSanitizedReport,
   parseCliArgs,
+  planOntologyActionsForLead,
   renderMarkdownReport,
   validateOntologyActionPayload,
 } from './collect-social-job-leads.mjs';
+import { register as registerMdnImplementation } from '../implementation.mjs';
 import {
   classifyBossThread,
   collectBossLeads,
@@ -732,6 +736,19 @@ test('Native MDNCompany Ontology (:4780) schema validation, dedupe, LinkCrmRelat
     assert.ok(actionNames.includes('ProposeOutreachFollowUp'));
     assert.ok(actionNames.includes('SubmitScenarioReviewForMerge'));
 
+    // Ensure EVERY UpsertOutreachThread uses awaiting_reply (never follow_up_due)
+    const upsertCalls = executedCalls.filter((c) => c.action === 'UpsertOutreachThread');
+    assert.equal(upsertCalls.length, 2);
+    for (const u of upsertCalls) {
+      assert.equal(u.input.forceReplyState, 'awaiting_reply');
+      assert.notEqual(u.input.forceReplyState, 'follow_up_due');
+    }
+
+    // Ensure SubmitCrmSalesSignal passed numeric expectedRevision when opportunity + nextAction are present
+    const signalCall = executedCalls.find((c) => c.action === 'SubmitCrmSalesSignal');
+    assert.ok(signalCall);
+    assert.equal(signalCall.input.expectedRevision, 1);
+
     // Ensure EVERY ProposeOutreachFollowUp was staged inside a Scenario (never live auto-send!)
     const proposeCalls = executedCalls.filter((c) => c.action === 'ProposeOutreachFollowUp');
     assert.equal(proposeCalls.length, 2);
@@ -1200,4 +1217,500 @@ test('XHS AI-native startup targeting: upgraded default queries, non-literal AI-
   assert.match(xhsMd, /RelayFlow Labs \(ai_native_startup\/seed_or_angel\)/);
   assert.match(xhsMd, /excludedInternCount=1/);
   assert.match(xhsMd, /excludedBigTechCount=2/);
+});
+
+test('Item #96 regression: SubmitCrmSalesSignal resolves exact live Opportunity expectedRevision (rev 1, rev > 1, read_object fallback, minimal mock fallback) and passes real implementation handler', async () => {
+  const b2bLead = {
+    sourceTimestamp: '2026-12-08T08:00:00.000Z',
+    sourceChannel: 'xiaohongshu',
+    sourceUrl: 'https://www.xiaohongshu.com/explore/6b0508fd000000002b009601',
+    companyName: '智链星河科技',
+    contactName: '陈总',
+    contactTitle: 'CTO',
+    contactEmail: 'cto@zhilian-ai.cn',
+    contactWechat: null,
+    positionTitle: '企业级 AI Agent 架构咨询与落地',
+    leadType: 'company_b2b',
+    intentSignal: 'xhs_b2b_inquiry',
+    location: '上海',
+    salaryOrBudget: '50万预算',
+    summary: '智链星河科技寻求企业级 AI Agent 架构咨询与落地服务。',
+    confidence: 0.95,
+    noteId: '6b0508fd000000002b009601',
+  };
+
+  // Case 1: Newly created Opportunity (rev 1 via POST /ontology/query after RecordOpportunity)
+  {
+    const opportunitiesById = new Map();
+    const signalPayloads = [];
+    const queryWhereIds = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/health')) return { status: 200, text: async () => '{"status":"ok"}' };
+      if (u.endsWith('/ontology/query')) {
+        const q = JSON.parse(init.body).query;
+        if (q.type === 'Opportunity' && q.where?.id) {
+          queryWhereIds.push(q.where.id);
+          const found = opportunitiesById.get(q.where.id);
+          return { status: 200, text: async () => JSON.stringify({ items: found ? [found] : [] }) };
+        }
+        return { status: 200, text: async () => '{"items":[]}' };
+      }
+      if (u.endsWith('/ontology/actions')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'RecordOpportunity') {
+          opportunitiesById.set(body.input.id, {
+            ref: { type: 'Opportunity', id: body.input.id },
+            revision: 1,
+            properties: { ...body.input },
+          });
+        } else if (body.action === 'SubmitCrmSalesSignal') {
+          signalPayloads.push(body.input);
+        }
+        return { status: 200, text: async () => JSON.stringify({ ok: true }) };
+      }
+      if (u.endsWith('/ontology/scenarios')) {
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-rev1', revision: 1 }) };
+      }
+      if (u.includes('/ontology/scenarios/scen-rev1')) {
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-rev1', revision: 2 }) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const report = await collectSocialJobLeads({
+      mode: 'apply',
+      channels: ['xhs'],
+      windowDays: 14,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'test-op-token',
+      fetchImpl,
+      xhsCollector: async () => ({
+        channel: 'xiaohongshu',
+        readOnly: true,
+        counts: { queriesExecuted: 1, notesScanned: 1, notesRead: 1, excludedStaleCount: 0, filteredOut: 0 },
+        leads: [b2bLead],
+        warnings: [],
+      }),
+    });
+
+    assert.equal(report.applyErrors.length, 0);
+    assert.equal(signalPayloads.length, 1);
+    assert.equal(signalPayloads[0].expectedRevision, 1);
+    assert.equal(queryWhereIds.length, 1);
+    assert.equal(queryWhereIds[0], signalPayloads[0].opportunity.id);
+  }
+
+  // Case 2: Existing Opportunity with rev > 1 (e.g. rev 5) resolved via POST /ontology/services/read_object fallback
+  {
+    const plannedProbe = planOntologyActionsForLead(b2bLead);
+    const oppId = 'opp-existing-rev5';
+    const orgId = 'org-existing-zhilian';
+    const signalPayloads = [];
+    const readObjectCalls = [];
+
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith('/health')) return { status: 200, text: async () => '{"status":"ok"}' };
+      if (u.endsWith('/ontology/query')) {
+        const q = JSON.parse(init.body).query;
+        if (q.type === 'Organization') {
+          return {
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                items: [{ ref: { type: 'Organization', id: orgId }, revision: 2, properties: { id: orgId, name: '智链星河科技', orgRole: 'prospect' } }],
+              }),
+          };
+        }
+        if (q.type === 'Opportunity' && !q.where?.id) {
+          return {
+            status: 200,
+            text: async () =>
+              JSON.stringify({
+                items: [{ ref: { type: 'Opportunity', id: oppId }, revision: 3, properties: { id: oppId, sourceId: plannedProbe.sourceId, name: '智链星河科技 · 企业级 AI Agent 架构咨询与落地' } }],
+              }),
+          };
+        }
+        // Force query-by-id empty so getObject exercises POST /ontology/services/read_object fallback
+        return { status: 200, text: async () => '{"items":[]}' };
+      }
+      if (u.endsWith('/ontology/services/read_object')) {
+        const body = JSON.parse(init.body);
+        readObjectCalls.push(body);
+        assert.deepEqual(body, { object: { type: 'Opportunity', id: oppId } });
+        // Live rev advanced from 3 -> 5 since initial dedupe snapshot
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              ref: { type: 'Opportunity', id: oppId },
+              revision: 5,
+              properties: { id: oppId, stage: 'lead' },
+            }),
+        };
+      }
+      if (u.endsWith('/ontology/actions')) {
+        const body = JSON.parse(init.body);
+        if (body.action === 'SubmitCrmSalesSignal') {
+          signalPayloads.push(body.input);
+        }
+        return { status: 200, text: async () => JSON.stringify({ ok: true }) };
+      }
+      if (u.endsWith('/ontology/scenarios')) {
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-rev5', revision: 1 }) };
+      }
+      if (u.includes('/ontology/scenarios/scen-rev5')) {
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-rev5', revision: 2 }) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const report = await collectSocialJobLeads({
+      mode: 'apply',
+      channels: ['xhs'],
+      windowDays: 14,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'test-op-token',
+      fetchImpl,
+      xhsCollector: async () => ({
+        channel: 'xiaohongshu',
+        readOnly: true,
+        counts: { queriesExecuted: 1, notesScanned: 1, notesRead: 1, excludedStaleCount: 0, filteredOut: 0 },
+        leads: [b2bLead],
+        warnings: [],
+      }),
+    });
+
+    assert.equal(report.applyErrors.length, 0);
+    assert.equal(readObjectCalls.length, 1);
+    assert.equal(signalPayloads.length, 1);
+    assert.equal(signalPayloads[0].opportunity.id, oppId);
+    assert.equal(signalPayloads[0].expectedRevision, 5);
+    assert.deepEqual(validateOntologyActionPayload('SubmitCrmSalesSignal', signalPayloads[0]), []);
+
+    // Verify exact payload against the real MDNCompany SubmitCrmSalesSignal implementation handler!
+    const handlers = registerMdnImplementation().handlers;
+    const submitHandler = handlers.get('SubmitCrmSalesSignal');
+    const createdNodes = [];
+    await submitHandler(signalPayloads[0], {
+      edit: async (_anchor, fn) =>
+        fn({
+          queryAll: async () => [],
+          read: async (refObj) => {
+            if (refObj.type === 'Organization') return { ref: refObj, revision: 2, properties: { orgRole: 'prospect' } };
+            return { ref: refObj, revision: 5, properties: {} };
+          },
+          follow: async (_refObj, link) =>
+            link === 'organization' ? [{ ref: { type: 'Organization', id: orgId }, properties: {} }] : [],
+          create: async (refObj, props) => createdNodes.push({ ref: refObj, props }),
+          link: async () => {},
+        }),
+    });
+    assert.equal(createdNodes.length, 1);
+    assert.equal(createdNodes[0].props.salesTargetRevision, 5);
+  }
+
+  // Case 3: Minimal unit-test mock client WITHOUT getObject falls back cleanly to 1
+  {
+    const planned = planOntologyActionsForLead(b2bLead);
+    const invoked = [];
+    const minimalClient = {
+      invokeAction: async (action, _reqId, input) => {
+        invoked.push({ action, input });
+        return { ok: true };
+      },
+      createScenario: async () => ({ id: 'scen-min', revision: 1 }),
+      inspectScenario: async () => ({ id: 'scen-min', revision: 2 }),
+    };
+    const { errors } = await executeOntologyActionsForLead(planned, minimalClient);
+    assert.equal(errors.length, 0);
+    const sig = invoked.find((c) => c.action === 'SubmitCrmSalesSignal');
+    assert.ok(sig);
+    assert.equal(sig.input.expectedRevision, 1);
+  }
+});
+
+test('Item #96 regression: UpsertOutreachThread uses awaiting_reply (never follow_up_due), avoids DueOutreachFollowUpRule & CheckOutreachSilence, and passes real ProposeOutreachFollowUp handler', async () => {
+  const lead = {
+    sourceTimestamp: '2026-12-08T08:00:00.000Z',
+    sourceChannel: 'boss_zhipin',
+    sourceUrl: 'https://www.zhipin.com/job_detail/reply-state-check.html',
+    companyName: '星辰智算科技',
+    contactName: '林女士',
+    contactTitle: 'HRD',
+    contactEmail: null,
+    contactWechat: null,
+    positionTitle: 'AI Agent 架构师',
+    leadType: 'personal_ai_role',
+    intentSignal: 'warm_resume_or_email',
+    location: '上海',
+    salaryOrBudget: '45-70K',
+    summary: '星辰智算科技招聘 AI Agent 架构师，欢迎发简历交流。',
+    confidence: 0.92,
+    conversationKey: '林女士星辰智算HRD',
+  };
+
+  const planned = planOntologyActionsForLead(lead);
+  assert.deepEqual(planned.schemaValidationErrors, []);
+
+  const upsertAct = planned.plannedOntologyActions.find((a) => a.action === 'UpsertOutreachThread');
+  const proposeAct = planned.plannedOntologyActions.find((a) => a.action === 'ProposeOutreachFollowUp');
+  assert.ok(upsertAct, 'Expected UpsertOutreachThread action');
+  assert.ok(proposeAct, 'Expected ProposeOutreachFollowUp action');
+  assert.equal(upsertAct.input.forceReplyState, 'awaiting_reply');
+  assert.notEqual(upsertAct.input.forceReplyState, 'follow_up_due');
+
+  // Execute UpsertOutreachThread -> CheckOutreachSilence -> ProposeOutreachFollowUp against the REAL mdn-foundry/implementation.mjs handlers!
+  const handlers = registerMdnImplementation().handlers;
+  const upsertHandler = handlers.get('UpsertOutreachThread');
+  const silenceHandler = handlers.get('CheckOutreachSilence');
+  const proposeHandler = handlers.get('ProposeOutreachFollowUp');
+
+  const store = new Map();
+  const links = [];
+  const keyOf = (r) => `${r.type}:${r.id}`;
+  // Seed referenced objects (ownerPerson, organization, opportunity)
+  store.set(keyOf(upsertAct.input.ownerPerson), { ref: upsertAct.input.ownerPerson, revision: 1, properties: { id: upsertAct.input.ownerPerson.id, name: 'Sonic' } });
+  if (upsertAct.input.organization) {
+    store.set(keyOf(upsertAct.input.organization), { ref: upsertAct.input.organization, revision: 1, properties: { id: upsertAct.input.organization.id, name: lead.companyName, orgRole: 'prospect' } });
+  }
+  if (upsertAct.input.opportunity) {
+    store.set(keyOf(upsertAct.input.opportunity), { ref: upsertAct.input.opportunity, revision: 1, properties: { id: upsertAct.input.opportunity.id, stage: 'lead', nextAction: 'initial' } });
+  }
+
+  const graphApi = {
+    read: async (r) => {
+      const row = store.get(keyOf(r));
+      if (!row) throw new Error(`Missing ${keyOf(r)}`);
+      return row;
+    },
+    queryAll: async (q) => {
+      if (q.from) {
+        const matched = links
+          .filter((l) => keyOf(l.from) === keyOf(q.from.object) && l.linkName === q.from.link)
+          .map((l) => store.get(keyOf(l.to)))
+          .filter(Boolean);
+        return matched;
+      }
+      const all = [...store.values()].filter((row) => row.ref.type === q.type);
+      if (q.where?.id) return all.filter((row) => row.ref.id === q.where.id);
+      return all;
+    },
+    follow: async (r, linkName) =>
+      links
+        .filter((l) => keyOf(l.from) === keyOf(r) && l.linkName === linkName)
+        .map((l) => store.get(keyOf(l.to)))
+        .filter(Boolean),
+    create: async (r, props) => {
+      store.set(keyOf(r), { ref: r, revision: 1, properties: { ...props } });
+    },
+    edit: async (r, expectedRev, patch) => {
+      const cur = store.get(keyOf(r));
+      assert.equal(cur.revision, expectedRev);
+      store.set(keyOf(r), { ref: r, revision: cur.revision + 1, properties: { ...cur.properties, ...patch } });
+    },
+    link: async ({ type, from, to }) => {
+      const linkNameMap = {
+        OutreachThreadOwner: 'ownerPerson',
+        OutreachThreadOrganization: 'organization',
+        OutreachThreadOpportunity: 'opportunity',
+        OutreachThreadLatestIntake: 'latestIntake',
+        ExternalDispatchOwner: 'ownerPerson',
+        ExternalDispatchOrganization: 'organization',
+        ExternalDispatchOpportunity: 'opportunity',
+        ExternalDispatchOutreachThread: 'outreachThread',
+      };
+      links.push({ type, linkName: linkNameMap[type] || type, from, to });
+    },
+  };
+  const ctx = { edit: async (_anchor, fn) => fn(graphApi) };
+
+  // 1. UpsertOutreachThread creates thread with replyState='awaiting_reply' and NO nextFollowUpAt
+  await upsertHandler(upsertAct.input, ctx);
+  const threadRow = store.get(keyOf(proposeAct.input.thread));
+  assert.ok(threadRow, 'Expected OutreachThread to be created');
+  assert.equal(threadRow.properties.replyState, 'awaiting_reply');
+  assert.equal(threadRow.properties.nextFollowUpAt, undefined);
+  assert.notEqual(threadRow.properties.replyState, 'follow_up_due'); // DueOutreachFollowUpRule does NOT fire!
+
+  // 2. CheckOutreachSilence (dwell rule effect) MUST be a complete no-op while nextFollowUpAt is unset
+  await silenceHandler({ thread: proposeAct.input.thread, asOfIso: '2026-12-30T00:00:00.000Z' }, ctx);
+  assert.equal(store.get(keyOf(proposeAct.input.thread)).properties.replyState, 'awaiting_reply');
+
+  // 3. ProposeOutreachFollowUp inside Scenario accepts awaiting_reply cleanly and transitions to follow_up_proposed + Tier-2 pending_approval ExternalDispatch!
+  await proposeHandler(proposeAct.input, ctx);
+  const stagedThread = store.get(keyOf(proposeAct.input.thread));
+  assert.equal(stagedThread.properties.replyState, 'follow_up_proposed');
+  const stagedDispatches = [...store.values()].filter((r) => r.ref.type === 'ExternalDispatch');
+  assert.equal(stagedDispatches.length, 1);
+  assert.equal(stagedDispatches[0].properties.status, 'pending_approval');
+  assert.equal(stagedDispatches[0].properties.governanceTier, 'tier2_hitl');
+});
+
+test('Item #96 regression: repeat --apply idempotency prevents duplicate Scenarios (existing OutreachThread AND 409 createScenario)', async () => {
+  const sampleLead = {
+    sourceTimestamp: '2026-12-08T08:00:00.000Z',
+    sourceChannel: 'xiaohongshu',
+    sourceUrl: 'https://www.xiaohongshu.com/explore/6b0508fd000000002b009602',
+    companyName: '量子工坊科技',
+    contactName: '赵总',
+    contactTitle: 'Founder',
+    contactEmail: 'founder@quantumforge.ai',
+    contactWechat: null,
+    positionTitle: 'Founding AI Agent Architect',
+    leadType: 'company_b2b',
+    intentSignal: 'xhs_b2b_inquiry',
+    location: '上海',
+    salaryOrBudget: '40万',
+    summary: '量子工坊科技寻求企业级 AI Agent 合作。',
+    confidence: 0.94,
+    noteId: '6b0508fd000000002b009602',
+  };
+
+  // Part A: Stateful two-pass --apply run (Run 1 creates thread + 1 Scenario; Run 2 sees existing thread -> 0 duplicate Scenarios!)
+  const liveStore = {
+    Organization: [],
+    Person: [],
+    Opportunity: [],
+    CommunicationIntake: [],
+    OutreachThread: [],
+  };
+  const usedActionReqIds = new Set();
+  let scenariosCreated = 0;
+
+  const statefulFetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith('/health')) return { status: 200, text: async () => '{"status":"ok"}' };
+    if (u.endsWith('/ontology/query')) {
+      const q = JSON.parse(init.body).query;
+      const list = liveStore[q.type] ?? [];
+      const items = q.where?.id ? list.filter((row) => row.ref.id === q.where.id) : list;
+      return { status: 200, text: async () => JSON.stringify({ items }) };
+    }
+    if (u.endsWith('/ontology/scenarios')) {
+      scenariosCreated += 1;
+      return { status: 200, text: async () => JSON.stringify({ id: `scen-run-${scenariosCreated}`, revision: 1 }) };
+    }
+    if (u.includes('/ontology/scenarios/scen-run-')) {
+      const sid = u.split('/').pop();
+      return { status: 200, text: async () => JSON.stringify({ id: sid, revision: 2 }) };
+    }
+    if (u.endsWith('/ontology/actions')) {
+      const body = JSON.parse(init.body);
+      if (usedActionReqIds.has(body.requestId)) {
+        return { status: 409, text: async () => JSON.stringify({ error: `Request ID ${body.requestId} already used` }) };
+      }
+      usedActionReqIds.add(body.requestId);
+      if (body.action === 'RegisterOrganization') {
+        liveStore.Organization.push({ ref: { type: 'Organization', id: body.input.id }, revision: 1, properties: { ...body.input } });
+      } else if (body.action === 'RegisterPerson') {
+        liveStore.Person.push({ ref: { type: 'Person', id: body.input.id }, revision: 1, properties: { ...body.input } });
+      } else if (body.action === 'RecordOpportunity') {
+        liveStore.Opportunity.push({ ref: { type: 'Opportunity', id: body.input.id }, revision: 1, properties: { ...body.input } });
+      } else if (body.action === 'UpsertOutreachThread') {
+        const tid = `outreach-${body.input.threadRef}`;
+        liveStore.OutreachThread.push({
+          ref: { type: 'OutreachThread', id: tid },
+          revision: 1,
+          properties: {
+            id: tid,
+            channel: body.input.channel,
+            threadRef: body.input.threadRef,
+            sourceId: body.input.sourceId,
+            replyState: body.input.forceReplyState,
+          },
+        });
+      }
+      return { status: 200, text: async () => JSON.stringify({ ok: true }) };
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const runOpts = () => ({
+    mode: 'apply',
+    channels: ['xhs'],
+    windowDays: 14,
+    gatewayUrl: 'http://127.0.0.1:4780',
+    token: 'test-op-token',
+    fetchImpl: statefulFetch,
+    xhsCollector: async () => ({
+      channel: 'xiaohongshu',
+      readOnly: true,
+      counts: { queriesExecuted: 1, notesScanned: 1, notesRead: 1, excludedStaleCount: 0, filteredOut: 0 },
+      leads: [sampleLead],
+      warnings: [],
+    }),
+  });
+
+  const run1 = await collectSocialJobLeads(runOpts());
+  assert.equal(run1.applyErrors.length, 0);
+  assert.equal(scenariosCreated, 1);
+  assert.equal(liveStore.OutreachThread.length, 1);
+  assert.equal(liveStore.OutreachThread[0].properties.replyState, 'awaiting_reply');
+
+  // Repeat --apply Run 2: existing OutreachThread matched -> ZERO duplicate Scenarios created!
+  const run2 = await collectSocialJobLeads(runOpts());
+  assert.equal(run2.applyErrors.length, 0);
+  assert.equal(scenariosCreated, 1, 'Repeat --apply MUST NOT create duplicate Scenarios when OutreachThread exists');
+  assert.equal(run2.leads[0].dedupe.outreachThreadExists, true);
+  assert.equal(run2.leads[0].dedupe.outreachThreadStatus, 'matched_existing');
+  assert.equal(run2.ontologyPlan.outreachThreadsPlanned, 0);
+  assert.equal(run2.ontologyPlan.outreachProposalsPlanned, 0);
+
+  // Part B: Direct executeOntologyActionsForLead guard when dedupe.outreachThreadExists=true
+  {
+    const planned = planOntologyActionsForLead(sampleLead);
+    planned.dedupe.outreachThreadExists = true;
+    planned.dedupe.outreachThreadStatus = 'existing';
+    let createScenarioCalled = 0;
+    const { executed, errors } = await executeOntologyActionsForLead(planned, {
+      getObject: async () => ({ revision: 2 }),
+      invokeAction: async () => ({ ok: true }),
+      createScenario: async () => {
+        createScenarioCalled += 1;
+        return { id: 'should-not-happen', revision: 1 };
+      },
+      inspectScenario: async () => ({ id: 'should-not-happen', revision: 2 }),
+    });
+    assert.equal(errors.length, 0);
+    assert.equal(createScenarioCalled, 0);
+    const proposeRes = executed.find((e) => e.action === 'ProposeOutreachFollowUp');
+    const upsertRes = executed.find((e) => e.action === 'UpsertOutreachThread');
+    assert.equal(proposeRes?.status, 'idempotent_existing');
+    assert.equal(upsertRes?.status, 'idempotent_existing');
+  }
+
+  // Part C: createScenario returning HTTP 409 ("Request ID already used") via real createLoopbackGatewayClient
+  {
+    const planned = planOntologyActionsForLead(sampleLead);
+    const scenarioOnlyLead = {
+      ...planned,
+      plannedOntologyActions: planned.plannedOntologyActions.filter((a) => a.action === 'ProposeOutreachFollowUp'),
+    };
+    const actionCallsAfter409 = [];
+    const client409 = createLoopbackGatewayClient('http://127.0.0.1:4780', 'test-token', {
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.endsWith('/ontology/scenarios')) {
+          return {
+            status: 409,
+            text: async () => JSON.stringify({ error: 'Request ID already used' }),
+          };
+        }
+        if (u.endsWith('/ontology/actions')) {
+          actionCallsAfter409.push(JSON.parse(init.body).action);
+          return { status: 200, text: async () => '{"ok":true}' };
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      },
+    });
+    const { executed, errors } = await executeOntologyActionsForLead(scenarioOnlyLead, client409);
+    assert.equal(errors.length, 0, JSON.stringify(errors));
+    assert.equal(actionCallsAfter409.length, 0, 'Must NOT call ProposeOutreachFollowUp/SubmitScenarioReviewForMerge after 409 createScenario');
+    assert.equal(executed.length, 1);
+    assert.equal(executed[0].action, 'ProposeOutreachFollowUp');
+    assert.equal(executed[0].status, 'idempotent_existing');
+    assert.equal(executed[0].autoSent, false);
+  }
 });
