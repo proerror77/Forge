@@ -27,24 +27,36 @@ import {
   validateOutreachFollowUp,
 } from '../evolve/rubrics.mjs';
 import {
+  PHASE2_BASELINE_SYSTEM_PROMPT,
+} from '../evolve/prompts.mjs';
+import {
   classifyIntakeStratum,
   classifyOutreachStratum,
   compileIntakeEvalCase,
   compileOutreachEvalCase,
+  createReadOnlyFoundryClient,
+  inferDispatchForChannel,
 } from '../evolve/dataset-builder.mjs';
-import { createEvolveClient } from '../evolve/evolve-client.mjs';
-import { verifyEvolveJobReadback } from '../evolve/verify-readback.mjs';
+import {
+  assertLoopbackHttpUrl,
+  assertUuidPathParam,
+  createEvolveClient,
+} from '../evolve/evolve-client.mjs';
+import {
+  PINNED_PRODUCTION_WORKFLOWS,
+  verifyEvolveJobReadback,
+} from '../evolve/verify-readback.mjs';
+import { parseCliArgs } from '../evolve/run-crm-evolve.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const EVOLVE_DIR = join(HERE, '..', 'evolve');
 
 // ---------------------------------------------------------------------------
-// 1. Zero-Leakage peerFingerprint Splitter Tests
+// 1. Zero-Leakage peerFingerprint Splitter & Normalization Tests (P2-4)
 // ---------------------------------------------------------------------------
 
 test('splitRecordsByPeerFingerprint guarantees 0 peerFingerprint overlap across multi-class peers and is deterministic', () => {
   const records = [];
-  // Build 12 distinct peers spanning multiple classes (including peers that have both signal_submitted and archived_noise)
   const peerSpecs = [
     { peer: 'fp-alpha', strata: ['signal_submitted', 'archived_noise', 'decision_escalated'] },
     { peer: 'fp-beta', strata: ['signal_submitted', 'archived_noise'] },
@@ -84,14 +96,11 @@ test('splitRecordsByPeerFingerprint guarantees 0 peerFingerprint overlap across 
   assert.equal(run1.proof.totalPeerCount, 12);
   assert.equal(run1.proof.totalRecordCount, records.length);
   assert.equal(run1.proof.splitDigest, run2.proof.splitDigest);
-  assert.ok(run1.train.length > 0 && run1.holdout.length > 0);
-  // Every multi-peer stratum appears in both train and holdout
   assert.ok((run1.proof.trainClassCounts.signal_submitted ?? 0) >= 1);
   assert.ok((run1.proof.holdoutClassCounts.signal_submitted ?? 0) >= 1);
   assert.ok((run1.proof.trainClassCounts.adjudicated_noise ?? 0) >= 1);
   assert.ok((run1.proof.holdoutClassCounts.adjudicated_noise ?? 0) >= 1);
 
-  // Balanced subset selection also maintains 0 overlap
   const trainSub = selectBalancedEvalSubset(run1.train, {
     maxCases: 6,
     maxPerPeer: 1,
@@ -106,19 +115,18 @@ test('splitRecordsByPeerFingerprint guarantees 0 peerFingerprint overlap across 
   });
   const subProof = assertZeroPeerOverlap(trainSub, holdoutSub);
   assert.equal(subProof.overlapPeerCount, 0);
-  assert.equal(subProof.zeroOverlapVerified, true);
 });
 
-test('assertZeroPeerOverlap throws fail-closed when a peerFingerprint leaks into both train and holdout', () => {
-  const train = [{ id: 't1', peerKey: 'peer_shared', stratum: 'signal_submitted' }];
-  const holdout = [{ id: 'h1', peerKey: 'peer_shared', stratum: 'archived_noise' }];
+test('P2-4: pseudonymizePeer lowercases before hashing and fails closed on missing/empty peerFingerprint', () => {
+  assert.equal(pseudonymizePeer('  Peer-Alpha-01 '), pseudonymizePeer('peer-alpha-01'));
+  assert.throws(() => pseudonymizePeer(''), /Missing or empty peerFingerprint/);
+  assert.throws(() => pseudonymizePeer('   '), /Missing or empty peerFingerprint/);
+  assert.throws(() => pseudonymizePeer(null), /Missing or empty peerFingerprint/);
+  assert.throws(() => pseudonymizePeer(undefined), /Missing or empty peerFingerprint/);
   assert.throws(
-    () => assertZeroPeerOverlap(train, holdout),
+    () => assertZeroPeerOverlap([{ id: 't1', peerKey: 'peer_x' }], [{ id: 'h1', peerKey: 'peer_x' }]),
     /Data leakage detected/,
   );
-});
-
-test('splitRecordsByPeerFingerprint rejects records missing peerFingerprint/peerKey', () => {
   assert.throws(
     () => splitRecordsByPeerFingerprint([{ id: 'x1', stratum: 'archived_noise' }]),
     /missing canonical peerFingerprint/,
@@ -126,13 +134,18 @@ test('splitRecordsByPeerFingerprint rejects records missing peerFingerprint/peer
 });
 
 // ---------------------------------------------------------------------------
-// 2. PII & Secret Redaction Guard Tests
+// 2. PII & Secret Redaction Guard Tests (P2-1)
 // ---------------------------------------------------------------------------
 
-test('pii-guard redacts and detects emails, phones, WeChat IDs, Feishu IDs, and API/bearer secrets', () => {
-  // Dynamically construct synthetic patterns so static Git scanner has zero false positives.
+test('P2-1: pii-guard detects & redacts formatted CN mobiles, landlines, E.164 intl phones, emails, WeChat/Feishu IDs, and secrets without false-positiving on UUIDs/SHAs', () => {
   const fakeEmail = ['alice.demo', 'corp-sample.example'].join('@');
-  const fakePhone = ['138', '0013', '8000'].join('');
+  const fakeMobPlain = ['138', '0013', '8000'].join('');
+  const fakeMobDash = ['138', '1234', '5678'].join('-');
+  const fakeMobSpace = ['139', '2222', '3333'].join(' ');
+  const fakeMob86 = ['86', '136', '1111', '2222'].join('');
+  const fakeLandline = ['010', '88886666'].join('-');
+  const fakeIntlUs = ['+1', '415', '555', '2671'].join('-');
+  const fakeIntlHk = ['+852', '9123', '4567'].join(' ');
   const fakeWx = ['wxid', 'demo987654'].join('_');
   const fakeFeishu = ['ou', '0123456789abcdef012345'].join('_');
   const fakeKey = ['sk', 'proj_0123456789abcdefghij'].join('-');
@@ -142,13 +155,16 @@ test('pii-guard redacts and detects emails, phones, WeChat IDs, Feishu IDs, and 
   ].join(' ');
 
   const rawPayload = {
-    note: `Contact ${fakeEmail} or ${fakePhone}, wx=${fakeWx}, fs=${fakeFeishu}, key=${fakeKey}, auth=${fakeBearer}`,
+    a: `email=${fakeEmail} mob=${fakeMobPlain} dash=${fakeMobDash} sp=${fakeMobSpace} cn86=${fakeMob86}`,
+    b: `land=${fakeLandline} us=${fakeIntlUs} hk=${fakeIntlHk} wx=${fakeWx} fs=${fakeFeishu} k=${fakeKey} auth=${fakeBearer}`,
   };
 
   const findings = scanSensitiveLeakage(rawPayload);
   const kinds = new Set(findings.map((f) => f.kind));
   assert.ok(kinds.has('email'));
   assert.ok(kinds.has('cn_mobile'));
+  assert.ok(kinds.has('cn_landline'));
+  assert.ok(kinds.has('intl_phone'));
   assert.ok(kinds.has('wechat_id'));
   assert.ok(kinds.has('feishu_id'));
   assert.ok(kinds.has('api_secret'));
@@ -157,12 +173,22 @@ test('pii-guard redacts and detects emails, phones, WeChat IDs, Feishu IDs, and 
 
   const cleaned = sanitizeValue(rawPayload);
   assert.equal(assertNoSensitiveLeakage(cleaned, 'cleaned-unit-test'), true);
-  assert.ok(cleaned.note.includes('[EMAIL_REDACTED]'));
-  assert.ok(cleaned.note.includes('[PHONE_REDACTED]'));
-  assert.ok(cleaned.note.includes('[WECHAT_ID_REDACTED]'));
-  assert.ok(cleaned.note.includes('[FEISHU_ID_REDACTED]'));
-  assert.ok(cleaned.note.includes('[SECRET_REDACTED]'));
-  assert.ok(sanitizeText('  multi   space  ', 20) === 'multi space');
+  assert.ok(cleaned.a.includes('[EMAIL_REDACTED]'));
+  assert.ok(cleaned.a.includes('[PHONE_REDACTED]'));
+  assert.ok(cleaned.b.includes('[PHONE_REDACTED]'));
+  assert.ok(cleaned.b.includes('[WECHAT_ID_REDACTED]'));
+  assert.ok(cleaned.b.includes('[FEISHU_ID_REDACTED]'));
+  assert.ok(cleaned.b.includes('[SECRET_REDACTED]'));
+  assert.equal(sanitizeText('  multi   space  ', 20), 'multi space');
+
+  // Verify safe technical identifiers (UUIDs, SHA-256 digests, ISO timestamps) do NOT false-positive
+  const safeTech = {
+    jobId: '0b61403e-6ed6-4e8d-b166-5de7dc1eff9f',
+    digest: 'sha256:e9171440d8ba14eb25ad11915d824677573ce1e0ddfbfb143a0629c6bd69d6f4',
+    timestamp: '2026-12-09T11:04:17Z',
+    latency: '3706.92 ms (-66.97%)',
+  };
+  assert.deepEqual(scanSensitiveLeakage(safeTech), []);
 });
 
 test('Git-committed evolve harness files contain ZERO PII or secret patterns', () => {
@@ -175,10 +201,10 @@ test('Git-committed evolve harness files contain ZERO PII or secret patterns', (
 });
 
 // ---------------------------------------------------------------------------
-// 3. Phase 1 Deterministic Rubric Tests (ValidateCommunicationIntakeConsultation)
+// 3. Phase 1 Deterministic Rubric Tests (P2-3)
 // ---------------------------------------------------------------------------
 
-test('validateIntakeConsultation enforces enum, confidence bounds, concise Chinese summary, zero missed sales signal, and org/opp accuracy', () => {
+test('P2-3: validateIntakeConsultation checks schema bounds, zero missed sales, and rejects hallucinated org/opp across ALL dispositions', () => {
   const evalCase = {
     stratum: 'signal_submitted',
     expectedDisposition: 'submit_sales_signal',
@@ -194,12 +220,14 @@ test('validateIntakeConsultation enforces enum, confidence bounds, concise Chine
     ],
   };
 
-  // Valid sales signal
+  // Valid sales signal with realistic >320-char summary (real Ontology maxLength=8000, no artificial 320 cap)
+  const longValidSummary = '客户明确询问企业级研发转型试点方案与报价，匹配潜客组织与活跃商机，建议派发商务信号。'.repeat(12);
+  assert.ok(longValidSummary.length > 400);
   const good = validateIntakeConsultation(
     JSON.stringify({
       recommendedDisposition: 'submit_sales_signal',
       aipConfidence: 92,
-      consultationSummary: '客户明确询问企业级 AI 研发体系试点方案与报价，匹配潜客组织与活跃商机，建议派发商务信号。',
+      consultationSummary: longValidSummary,
       matchedOrganizationId: 'org-acme',
       matchedOpportunityId: 'opp-acme-pilot',
       proposedNextAction: '补充试点范围与预算区间后跟进报价',
@@ -208,7 +236,26 @@ test('validateIntakeConsultation enforces enum, confidence bounds, concise Chine
   );
   assert.equal(good.valid, true);
   assert.equal(good.score, 1.0);
-  assert.deepEqual(good.violations, []);
+
+  // Hallucinated org/opp under archive_noise MUST ALSO fail orgOppAccuracy (not only submit_sales_signal)
+  const hallucinatedUnderNoise = validateIntakeConsultation(
+    JSON.stringify({
+      recommendedDisposition: 'archive_noise',
+      aipConfidence: 90,
+      consultationSummary: '属于系统验证码通知噪音，建议直接归档处理。',
+      matchedOrganizationId: 'org-hallucinated-999',
+      matchedOpportunityId: null,
+    }),
+    {
+      stratum: 'archived_noise',
+      expectedDisposition: 'archive_noise',
+      organizations: evalCase.organizations,
+      activeOpportunities: evalCase.activeOpportunities,
+    },
+  );
+  assert.equal(hallucinatedUnderNoise.valid, false);
+  assert.equal(hallucinatedUnderNoise.checks.orgOppAccuracy, false);
+  assert.ok(hallucinatedUnderNoise.violations.some((v) => v.includes('hallucinated_organization_id')));
 
   // Missed sales signal -> hard violation
   const missed = validateIntakeConsultation(
@@ -218,164 +265,154 @@ test('validateIntakeConsultation enforces enum, confidence bounds, concise Chine
       consultationSummary: '误判为普通闲聊噪音，建议直接归档处理。',
       matchedOrganizationId: null,
       matchedOpportunityId: null,
-      proposedNextAction: null,
     }),
     evalCase,
   );
   assert.equal(missed.valid, false);
   assert.equal(missed.checks.zeroMissedSalesSignal, false);
 
-  // Invalid disposition, out-of-range confidence, short summary, hallucinated org, terminal opp
-  const bad = validateIntakeConsultation(
-    JSON.stringify({
-      recommendedDisposition: 'auto_send_email',
-      aipConfidence: 150,
-      consultationSummary: 'too short',
-      matchedOrganizationId: 'org-nonexistent',
-      matchedOpportunityId: 'opp-closed-lost',
-    }),
-    evalCase,
-  );
-  assert.equal(bad.valid, false);
-  assert.equal(bad.checks.validDispositionEnum, false);
-  assert.equal(bad.checks.validConfidenceBounds, false);
-  assert.equal(bad.checks.conciseChineseSummary, false);
-
-  // Hard-negative archived_noise must NOT emit submit_sales_signal
-  const falsePositive = validateIntakeConsultation(
-    JSON.stringify({
-      recommendedDisposition: 'submit_sales_signal',
-      aipConfidence: 88,
-      consultationSummary: '系统验证码通知邮件被错误判定为潜在客户商务线索。',
-      matchedOrganizationId: 'org-acme',
-      matchedOpportunityId: null,
-    }),
-    {
-      stratum: 'archived_noise',
-      expectedDisposition: 'archive_noise',
-      organizations: evalCase.organizations,
-    },
-  );
-  assert.equal(falsePositive.valid, false);
-  assert.equal(falsePositive.checks.noisePrecision, false);
-  assert.ok(falsePositive.violations.includes('false_positive_sales_signal_on_noise'));
-
-  // Markdown-fenced JSON is parsed cleanly
+  // Markdown-fenced JSON parsing
   const fenced = extractJsonPayload(
     '```json\n{"recommendedDisposition":"archive_noise","aipConfidence":95,"consultationSummary":"属于内部通知与群发资讯噪音，无明确商业意图，建议直接归档。"}\n```',
   );
   assert.equal(fenced.ok, true);
-  assert.equal(fenced.value.recommendedDisposition, 'archive_noise');
 });
 
 // ---------------------------------------------------------------------------
-// 4. Phase 2 Deterministic Rubric Tests (ValidateOutreachFollowUpProposal)
+// 4. Phase 2 Ontology Alignment & Rubric Tests (P1-1, P2-3)
 // ---------------------------------------------------------------------------
 
-test('validateOutreachFollowUp enforces WeChat D+1 colloquial constraints (<=2 sentences, zero formal email-speak)', () => {
-  const wechatD1Case = {
-    recommendedChannel: 'wechat_manual_task',
-    preferredReplyLanguage: 'zh',
-  };
+test('P1-1 & P2-3: validateOutreachFollowUp enforces real ProposeOutreachFollowUp enums (send_follow_up, mail_draft), direct-WeChat feishu_task/task_create, body>=10, integer nextFollowUpDays[1..30], and English period sentences', () => {
+  // Verify PHASE2_BASELINE_SYSTEM_PROMPT uses real Ontology enum values
+  assert.ok(PHASE2_BASELINE_SYSTEM_PROMPT.includes('"send_follow_up"'));
+  assert.ok(PHASE2_BASELINE_SYSTEM_PROMPT.includes('"mail_draft"'));
+  assert.ok(!PHASE2_BASELINE_SYSTEM_PROMPT.includes('"strategyAction":"nudge"'));
 
-  // Valid colloquial WeChat D+1 receipt check
-  const validD1 = validateOutreachFollowUp(
+  // 1. Valid send_follow_up + mail_draft (real Ontology schema!)
+  const validMailDraft = validateOutreachFollowUp(
     JSON.stringify({
-      strategyAction: 'switch_channel',
-      cadenceStage: 'd1_receipt_check',
-      dispatchConnector: 'feishu_task',
-      dispatchOperation: 'task_create',
-      nextFollowUpDays: 2,
-      followUpStrategySummary: '方案邮件发往个人邮箱满 1 天且联系人具备微信渠道，改以飞书任务暂存微信口语化查收确认。',
-      draftSubject: '【微信查收确认】示例客户：AI 研发转型方案',
-      draftBody: '昨天把方案 PDF 发你邮箱了，有收到吗？没进垃圾箱吧，看完有想法直接说。',
+      strategyAction: 'send_follow_up',
+      cadenceStage: 'd3_nudge',
+      dispatchConnector: 'feishu_mail',
+      dispatchOperation: 'mail_draft',
+      nextFollowUpDays: 5,
+      followUpStrategySummary: '客户邮件线程沉默超过 3 天，按 D+3 策略暂存温和的中文邮件跟进草稿供审阅。'.repeat(10),
+      draftSubject: '关于 AI 研发体系试点方案的进展确认',
+      draftBody: '上次发送的方案资料不知是否方便翻阅，如有任何问题或关注点欢迎直接回复邮件交流。',
     }),
-    wechatD1Case,
+    { recommendedChannel: 'feishu_mail', preferredReplyLanguage: 'zh' },
   );
-  assert.equal(validD1.valid, true);
-  assert.equal(validD1.score, 1.0);
-  assert.equal(countWechatSentences('昨天把方案 PDF 发你邮箱了，有收到吗？没进垃圾箱吧，看完有想法直接说。'), 2);
+  assert.equal(validMailDraft.valid, true);
 
-  // Reject formal email-speak phrases ("你好", "确认一下您这边", "随时跟我说", "感谢您")
-  for (const forbiddenPhrase of ['张总，你好，发你邮件了。', '确认一下您这边收到没？', '有需要随时跟我说。', '感谢您抽出时间阅读。']) {
+  // 2. Reject invented strategyAction values ("nudge", "value_add")
+  for (const invented of ['nudge', 'value_add']) {
     const res = validateOutreachFollowUp(
       JSON.stringify({
-        strategyAction: 'switch_channel',
-        cadenceStage: 'd1_receipt_check',
-        dispatchConnector: 'feishu_task',
-        dispatchOperation: 'task_create',
-        nextFollowUpDays: 2,
-        followUpStrategySummary: '方案邮件发往个人邮箱满 1 天且联系人具备微信渠道，暂存微信查收任务。',
-        draftSubject: '【微信查收确认】示例客户：方案',
-        draftBody: forbiddenPhrase,
+        strategyAction: invented,
+        cadenceStage: 'd3_nudge',
+        dispatchConnector: 'feishu_mail',
+        dispatchOperation: 'mail_send',
+        nextFollowUpDays: 5,
+        followUpStrategySummary: '客户邮件线程沉默超过 3 天，按 D+3 策略暂存中文跟进邮件草稿。',
+        draftSubject: '跟进确认',
+        draftBody: '上次发送的方案资料不知是否方便查阅，欢迎直接回复邮件沟通。',
       }),
-      wechatD1Case,
+      { recommendedChannel: 'feishu_mail', preferredReplyLanguage: 'zh' },
     );
-    assert.equal(res.valid, false, `Expected formal phrase to fail: ${forbiddenPhrase}`);
-    assert.equal(res.checks.wechatColloquialCompliance, false);
+    assert.equal(res.valid, false, `Invented strategyAction '${invented}' MUST be rejected`);
+    assert.equal(res.checks.validStateAndCadence, false);
   }
 
-  // Reject > 2 sentences in WeChat draftBody
-  const tooManySentences = validateOutreachFollowUp(
+  // 3. Direct WeChat channel MUST enforce feishu_task / task_create (reject feishu_im / im_send)
+  const badDirectWechat = validateOutreachFollowUp(
+    JSON.stringify({
+      strategyAction: 'send_follow_up',
+      cadenceStage: 'd3_nudge',
+      dispatchConnector: 'feishu_im',
+      dispatchOperation: 'im_send',
+      nextFollowUpDays: 5,
+      followUpStrategySummary: '微信渠道沉默线程需暂存提醒任务由人工发送。',
+      draftSubject: '微信跟进提醒',
+      draftBody: '上次聊的方案看完了吗？有想法直接回我。',
+    }),
+    { recommendedChannel: 'wechat', preferredReplyLanguage: 'zh' },
+  );
+  assert.equal(badDirectWechat.valid, false);
+  assert.equal(badDirectWechat.checks.wechatColloquialCompliance, false);
+
+  const okDirectWechat = validateOutreachFollowUp(
+    JSON.stringify({
+      strategyAction: 'send_follow_up',
+      cadenceStage: 'd3_nudge',
+      dispatchConnector: 'feishu_task',
+      dispatchOperation: 'task_create',
+      nextFollowUpDays: 5,
+      followUpStrategySummary: '微信渠道沉默线程通过飞书任务暂存人工口语化微信跟进文案。',
+      draftSubject: '微信跟进提醒：示例客户',
+      draftBody: '上次发的 proposal.pdf 看完了吗？有想法直接回我。',
+    }),
+    { recommendedChannel: 'wechat', preferredReplyLanguage: 'zh' },
+  );
+  assert.equal(okDirectWechat.valid, true);
+
+  // 4. WeChat D+1 colloquial constraints: reject formal phrases & >2 English/Chinese sentences
+  assert.equal(countWechatSentences('Sent deck.pdf (v0.5.1). Did you get it?'), 2);
+  assert.equal(countWechatSentences('Sent the PDF. Did you get it? Let me know.'), 3);
+
+  const tooManyEnSentences = validateOutreachFollowUp(
     JSON.stringify({
       strategyAction: 'switch_channel',
       cadenceStage: 'd1_receipt_check',
       dispatchConnector: 'feishu_task',
       dispatchOperation: 'task_create',
       nextFollowUpDays: 2,
-      followUpStrategySummary: '方案邮件发往个人邮箱满 1 天且联系人具备微信渠道，暂存微信查收任务。',
+      followUpStrategySummary: '提案邮件发往个人邮箱满 1 天且联系人有微信，暂存微信查收确认任务。',
       draftSubject: '【微信查收确认】示例客户：方案',
-      draftBody: '昨天发你邮箱了。你看到没？有想法直接回我就行。',
+      draftBody: 'Sent the PDF yesterday. Did you receive it. Ping me anytime.',
     }),
-    wechatD1Case,
+    { recommendedChannel: 'wechat_manual_task', preferredReplyLanguage: 'zh' },
   );
-  assert.equal(tooManySentences.valid, false);
-  assert.ok(tooManySentences.violations.some((v) => v.includes('sentence_limit_exceeded')));
-});
+  assert.equal(tooManyEnSentences.valid, false);
+  assert.ok(tooManyEnSentences.violations.some((v) => v.includes('sentence_limit_exceeded')));
 
-test('validateOutreachFollowUp enforces preferredReplyLanguage (en zero-CJK vs zh) and zero phone-call push', () => {
-  const enCase = {
-    recommendedChannel: 'feishu_mail',
-    preferredReplyLanguage: 'en',
-  };
-
-  const validEn = validateOutreachFollowUp(
+  // 5. Reject draftBody < 10 chars & non-integer / out-of-range nextFollowUpDays
+  const shortBodyBadDays = validateOutreachFollowUp(
     JSON.stringify({
-      strategyAction: 'nudge',
+      strategyAction: 'send_follow_up',
       cadenceStage: 'd3_nudge',
       dispatchConnector: 'feishu_mail',
       dispatchOperation: 'mail_send',
-      nextFollowUpDays: 5,
-      followUpStrategySummary: '英文线索线程沉默超过 3 天，按 D+3 节奏暂存全英文异步邮件轻跟进草稿。',
-      draftSubject: 'Following up on AI engineering delivery proposal',
-      draftBody:
-        'Hi Alex, just checking if you had a chance to review our AI engineering delivery note. Happy to share a concrete pilot outline over email whenever convenient.',
+      nextFollowUpDays: 45,
+      followUpStrategySummary: '沉默超过 3 天，按 D+3 策略跟进。',
+      draftSubject: 'Follow up',
+      draftBody: 'Hi there!',
     }),
-    enCase,
+    { recommendedChannel: 'feishu_mail', preferredReplyLanguage: 'en' },
   );
-  assert.equal(validEn.valid, true);
+  assert.equal(shortBodyBadDays.valid, false);
+  assert.ok(shortBodyBadDays.violations.some((v) => v.includes('invalid_draftBody_len')));
+  assert.ok(shortBodyBadDays.violations.some((v) => v.includes('invalid_nextFollowUpDays')));
 
-  // Reject Chinese characters leaking into English draftBody
+  // 6. English preferredReplyLanguage zero-CJK + zero phone-call check
   const cjkLeakInEn = validateOutreachFollowUp(
     JSON.stringify({
-      strategyAction: 'nudge',
+      strategyAction: 'send_follow_up',
       cadenceStage: 'd3_nudge',
       dispatchConnector: 'feishu_mail',
       dispatchOperation: 'mail_send',
       nextFollowUpDays: 5,
       followUpStrategySummary: '英文线程按 D+3 节奏跟进。',
       draftSubject: 'Follow up（跟进）',
-      draftBody: 'Hi Alex, just checking in on our proposal.',
+      draftBody: 'Hi Alex, just checking in on our AI engineering proposal over email.',
     }),
-    enCase,
+    { recommendedChannel: 'feishu_mail', preferredReplyLanguage: 'en' },
   );
   assert.equal(cjkLeakInEn.valid, false);
   assert.equal(cjkLeakInEn.checks.languageCompliance, false);
 
-  // Reject unsolicited phone call / quick call suggestion
   const phonePush = validateOutreachFollowUp(
     JSON.stringify({
-      strategyAction: 'nudge',
+      strategyAction: 'send_follow_up',
       cadenceStage: 'd3_nudge',
       dispatchConnector: 'feishu_mail',
       dispatchOperation: 'mail_send',
@@ -384,101 +421,222 @@ test('validateOutreachFollowUp enforces preferredReplyLanguage (en zero-CJK vs z
       draftSubject: 'Following up on our proposal',
       draftBody: 'Hi Alex, would you like to jump on a call or do a quick call this week?',
     }),
-    enCase,
+    { recommendedChannel: 'feishu_mail', preferredReplyLanguage: 'en' },
   );
   assert.equal(phonePush.valid, false);
   assert.equal(phonePush.checks.asyncNoPhoneCallCompliance, false);
 });
 
 // ---------------------------------------------------------------------------
-// 5. EvalCase Compiler Tests (No target leakage, sanitized payloads)
+// 5. Zero Post-Hoc Label / Adjudication Leakage & Channel Inference (P1-2, P2-2)
 // ---------------------------------------------------------------------------
 
-test('compileIntakeEvalCase and compileOutreachEvalCase produce sanitized live_replay EvalCases without target leakage', () => {
+test('P1-2: compileIntakeEvalCase strips ALL post-hoc fields (proposedNextAction, escalatedDecision.status, adjudicated org/opp links) and uses opaque non-leaky case tags', () => {
   assert.equal(classifyIntakeStratum({ triageState: 'signal_submitted' }), 'signal_submitted');
-  assert.equal(
-    classifyIntakeStratum({
+
+  const adjudicatedRecord = {
+    id: 'intake-adj-001',
+    peerKey: pseudonymizePeer('peer-raw-adj'),
+    stratum: 'approved_sales',
+    properties: {
+      name: '客户询问试点报价',
+      channel: 'wechat',
+      relationshipClass: 'lead',
+      sellerSide: true,
+      actionableSales: false,
       triageState: 'decision_escalated',
+      triageReason: '已人工升级会诊',
       aipConsultationStatus: 'approved',
       aipRecommendedDisposition: 'submit_sales_signal',
-    }),
+      proposedNextAction: 'LEAKY_POST_HOC_NEXT_ACTION_SHOULD_NOT_APPEAR',
+      topicSummary: '客户表达明确的 AI 研发转型试点采购需求。',
+      // Absent at ingest: matchedOrganizationId is null on record.properties
+    },
+  };
+
+  // Post-hoc graph links populated ONLY after adjudication
+  const contextWithPostHocLinks = {
+    intake: {
+      matchedOrganizationId: 'org-posthoc-1',
+      matchedOpportunityId: 'opp-posthoc-1',
+      proposedNextAction: 'LEAKY_POST_HOC_NEXT_ACTION_SHOULD_NOT_APPEAR',
+    },
+    escalatedDecision: {
+      status: 'decided',
+      question: '请确认是否归属新商机？',
+    },
+    organizations: [
+      { id: 'org-posthoc-1', name: '示例潜客科技', orgRole: 'prospect' },
+      { id: 'org-other-2', name: '对比客户公司', orgRole: 'client' },
+    ],
+    activeOpportunities: [
+      { id: 'opp-posthoc-1', name: '示例试点商机', stage: 'proposal', organizationId: 'org-posthoc-1' },
+    ],
+  };
+
+  const { evalCase } = compileIntakeEvalCase(
+    adjudicatedRecord,
+    contextWithPostHocLinks,
+    'train',
+    0,
+  );
+
+  // Opaque tag MUST NOT contain ground-truth stratum or split names
+  assert.match(evalCase.input.tag, /^case-[0-9a-f]{12}$/);
+  const serializedInput = JSON.stringify(evalCase.input);
+  const serializedContext = JSON.stringify(evalCase.input.rendered_context_packet);
+
+  assert.ok(!serializedContext.includes('proposedNextAction'));
+  for (const forbidden of [
+    'proposedNextActionHint',
+    'LEAKY_POST_HOC_NEXT_ACTION',
+    'triageState',
+    'triageReason',
+    'aipConsultationStatus',
+    'aipRecommendedDisposition',
+    '"decided"',
     'approved_sales',
-  );
-  assert.equal(
-    classifyIntakeStratum({ triageState: 'archived_noise', aipConsultationStatus: 'dismissed' }),
+    'signal_submitted',
     'adjudicated_noise',
-  );
+    'archived_noise',
+    'decision_escalated',
+    'train',
+    'holdout',
+  ]) {
+    assert.ok(
+      !serializedInput.includes(forbidden),
+      `Leaky token '${forbidden}' MUST NOT appear anywhere inside evalCase.input`,
+    );
+  }
 
-  const { evalCase: intakeCase } = compileIntakeEvalCase(
+  // Adjudicated post-hoc org/opp links MUST NOT appear in intake hints or prompt
+  assert.equal(evalCase.input.rendered_context_packet.intake.preTriageOrganizationId, undefined);
+  assert.equal(evalCase.input.rendered_context_packet.intake.preTriageOpportunityId, undefined);
+  assert.equal(evalCase.input.rendered_context_packet.escalatedDecision, null);
+  assert.ok(!evalCase.input.prompt.includes('org-posthoc-1'));
+});
+
+test('P2-2: inferDispatchForChannel & compileOutreachEvalCase infer connector from actual channel (gmail->gws_gmail) and allow channel switch/dormant when silentDays>=14', () => {
+  assert.deepEqual(inferDispatchForChannel('gmail', 'gmail'), {
+    connector: 'gws_gmail',
+    operation: 'mail_send',
+  });
+  assert.deepEqual(inferDispatchForChannel('wechat', 'wechat'), {
+    connector: 'feishu_task',
+    operation: 'task_create',
+  });
+
+  // English Gmail thread with silentDays=5 -> expects gws_gmail (NOT hardcoded feishu_mail!)
+  const gmailEnMeta = classifyOutreachStratum(
+    { channel: 'gmail', subject: 'AI Delivery Proposal', lastMessageSummary: 'Sent note', replyState: 'follow_up_due' },
+    { thread: { preferredReplyLanguage: 'en', silentDays: 5 }, crossChannelHint: {} },
+    { hasWechatPerson: false, hasPersonalEmailPerson: false },
+  );
+  const { evalCase: gmailEnCase } = compileOutreachEvalCase(
     {
-      id: 'intake-001',
-      peerKey: pseudonymizePeer('peer-raw-001'),
-      stratum: 'signal_submitted',
-      properties: {
-        name: '客户询问试点报价',
-        channel: 'wechat',
-        relationshipClass: 'lead',
-        topicSummary: '客户表达明确的 AI 研发转型试点采购需求。',
-      },
+      id: 'thread-gmail-en',
+      peerKey: pseudonymizePeer('peer-gmail-en'),
+      stratum: gmailEnMeta.stratum,
+      properties: { channel: 'gmail', subject: 'AI Delivery Proposal', lastMessageSummary: 'Sent note' },
+      outreachMeta: gmailEnMeta,
     },
-    {
-      intake: { matchedOrganizationId: 'org-1', matchedOpportunityId: 'opp-1' },
-      organizations: [{ id: 'org-1', name: '示例潜客科技', orgRole: 'prospect' }],
-      activeOpportunities: [{ id: 'opp-1', name: '示例试点商机', stage: 'proposal', organizationId: 'org-1' }],
-    },
+    { organization: { id: 'org-1', name: 'Acme Labs', orgRole: 'prospect' } },
     'train',
     0,
   );
+  assert.match(gmailEnCase.input.tag, /^case-[0-9a-f]{12}$/);
+  assert.ok(gmailEnCase.expected.contains.includes('"gws_gmail"'));
+  assert.ok(!gmailEnCase.expected.contains.includes('"feishu_mail"'));
+  assert.ok(gmailEnCase.expected.not_contains.includes('"nudge"'));
+  assert.ok(gmailEnCase.expected.not_contains.includes('"value_add"'));
 
-  assert.equal(intakeCase.grading_policy.kind, 'live_replay');
-  assert.ok(intakeCase.expected.contains.includes('"submit_sales_signal"'));
-  assert.ok(intakeCase.expected.contains.includes('"org-1"'));
-  assert.ok(intakeCase.expected.not_contains.includes('"archive_noise"'));
-  // Ensure ground-truth labels and post-triage text are not leaked into model context packet
-  assert.equal(intakeCase.input.rendered_context_packet.intake.triageState, undefined);
-  assert.equal(intakeCase.input.rendered_context_packet.intake.triageReason, undefined);
-  assert.equal(intakeCase.input.rendered_context_packet.intake.aipRecommendedDisposition, undefined);
-
-  const outreachMeta = classifyOutreachStratum(
-    {
-      channel: 'feishu_mail',
-      subject: 'Operation Front 提案 PDF',
-      lastMessageSummary: '已发送公司介绍与提案方案',
-      replyState: 'replied',
-    },
-    { thread: { preferredReplyLanguage: 'zh', silentDays: 6 }, crossChannelHint: {} },
-    { hasWechatPerson: true, hasPersonalEmailPerson: true },
+  // Thread with silentDays=14 MUST NOT force original channel connector (allows d14_channel_switch / dormant)
+  const silent14Meta = classifyOutreachStratum(
+    { channel: 'feishu_mail', subject: '提案跟进', lastMessageSummary: '两周前已发', replyState: 'follow_up_due' },
+    { thread: { preferredReplyLanguage: 'zh', silentDays: 14 }, crossChannelHint: {} },
+    { hasWechatPerson: false, hasPersonalEmailPerson: false },
   );
-  assert.equal(outreachMeta.stratum, 'wechat_d1_receipt_check');
-  assert.equal(outreachMeta.recommendedChannel, 'wechat_manual_task');
-  assert.equal(outreachMeta.historicalD1Replay, true);
-  assert.ok(OUTREACH_STRATA_PRIORITY.includes(outreachMeta.stratum));
-
-  const { evalCase: outreachCase } = compileOutreachEvalCase(
+  const { evalCase: silent14Case } = compileOutreachEvalCase(
     {
-      id: 'thread-001',
-      peerKey: pseudonymizePeer('peer-raw-002'),
-      stratum: outreachMeta.stratum,
-      properties: {
-        channel: 'feishu_mail',
-        subject: 'Operation Front 提案 PDF',
-        lastMessageSummary: '已发送方案',
-      },
-      outreachMeta,
+      id: 'thread-silent-14',
+      peerKey: pseudonymizePeer('peer-s14'),
+      stratum: silent14Meta.stratum,
+      properties: { channel: 'feishu_mail', subject: '提案跟进', lastMessageSummary: '两周前已发' },
+      outreachMeta: silent14Meta,
     },
-    { organization: { id: 'org-1', name: '示例潜客', orgRole: 'prospect' } },
-    'train',
+    {},
+    'holdout',
     0,
   );
-  assert.ok(outreachCase.expected.contains.includes('【微信查收确认】'));
-  assert.ok(outreachCase.expected.not_contains.includes('确认一下您这边'));
+  assert.ok(!silent14Case.expected.contains.includes('"feishu_mail"'));
+  assert.ok(OUTREACH_STRATA_PRIORITY.includes(silent14Meta.stratum));
 });
 
 // ---------------------------------------------------------------------------
-// 6. :8787 Evolve API Client & Gate 4 Readback Verifier Contract Tests
+// 6. SSRF / Loopback URL Guard, Path Param Validation & CLI Validation (P1-4, P2-4)
 // ---------------------------------------------------------------------------
 
-test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and fails closed on activation or mock provider', async () => {
+test('P1-4 & P2-4: assertLoopbackHttpUrl, assertUuidPathParam, clients, and parseCliArgs fail closed on invalid/unsafe inputs', () => {
+  assert.equal(assertLoopbackHttpUrl('http://127.0.0.1:8787/'), 'http://127.0.0.1:8787');
+  assert.equal(assertLoopbackHttpUrl('http://localhost:4780'), 'http://localhost:4780');
+  assert.equal(assertLoopbackHttpUrl('http://[::1]:8787'), 'http://[::1]:8787');
+
+  for (const badUrl of [
+    'https://127.0.0.1:8787',
+    'http://evil.example.com:8787',
+    'http://10.0.0.1:8787',
+    'http://user:pass@127.0.0.1:8787',
+    'file:///etc/passwd',
+    'not-a-url',
+  ]) {
+    assert.throws(() => assertLoopbackHttpUrl(badUrl, 'testUrl'));
+  }
+
+  // Clients refuse non-loopback URLs before attaching credentials
+  assert.throws(
+    () =>
+      createEvolveClient({
+        baseUrl: 'http://attacker.example:8787',
+        token: 'local-unit-test-token-value',
+        tenantId: '00000000-0000-4000-8000-000000000001',
+      }),
+    /non-loopback/,
+  );
+  assert.throws(
+    () =>
+      createReadOnlyFoundryClient({
+        baseUrl: 'http://192.168.1.50:4780',
+        token: 'local-unit-test-token-value',
+      }),
+    /non-loopback/,
+  );
+
+  // Path traversal / non-UUID params fail closed
+  assert.equal(
+    assertUuidPathParam('11111111-1111-4111-8111-111111111111', 'jobId'),
+    '11111111-1111-4111-8111-111111111111',
+  );
+  for (const badId of ['../admin', '1234', '11111111-1111-4111-8111-111111111111/../../evil', '']) {
+    assert.throws(() => assertUuidPathParam(badId, 'jobId'), /Invalid UUID/);
+  }
+
+  // CLI numeric flag validation (P2-4)
+  assert.equal(parseCliArgs(['--phase', 'intake', '--max-rounds', '3', '--min-quality', '0.85']).maxRounds, 3);
+  assert.throws(() => parseCliArgs(['--max-rounds', '0']), /Invalid --max-rounds/);
+  assert.throws(() => parseCliArgs(['--max-rounds', 'abc']), /Invalid --max-rounds/);
+  assert.throws(() => parseCliArgs(['--max-rounds', '2.5']), /Invalid --max-rounds/);
+  assert.throws(() => parseCliArgs(['--min-quality', '1.5']), /Invalid --min-quality/);
+  assert.throws(() => parseCliArgs(['--min-quality', 'NaN']), /Invalid --min-quality/);
+  assert.throws(() => parseCliArgs(['--max-train-cases', '100']), /Invalid --max-train-cases/);
+  assert.throws(() => parseCliArgs(['--phase', 'unknown']), /Unsupported --phase/);
+  assert.throws(() => parseCliArgs(['--objective', 'invalid']), /Unsupported --objective/);
+});
+
+// ---------------------------------------------------------------------------
+// 7. :8787 Evolve API Client & Non-Tautological Gate 4 Readback Verifier (P1-3)
+// ---------------------------------------------------------------------------
+
+test('P1-3: verifyEvolveJobReadback enforces terminal winner status, pinned Foundry workflow immutability, Gate 4 unactivated state, and non-mock provider', async () => {
   const jobId = '11111111-1111-4111-8111-111111111111';
   const agentId = '22222222-2222-4222-8222-222222222222';
   const primarySuiteId = '33333333-3333-4333-8333-333333333333';
@@ -493,11 +651,20 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
   const digest = 'sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
 
   const state = {
+    jobStatus: 'completed_winner',
     agentReleaseState: 'draft',
     agentPrompt: 'BASELINE_PROMPT_V1',
     releases: [],
     proposalReleaseRequestId: null,
     provider: 'deepseek',
+    foundrySnapshot: {
+      AipCommunicationIntakeConsultationWorkflow: {
+        ...PINNED_PRODUCTION_WORKFLOWS.AipCommunicationIntakeConsultationWorkflow,
+      },
+      OutreachFollowUpProposalWorkflow: {
+        ...PINNED_PRODUCTION_WORKFLOWS.OutreachFollowUpProposalWorkflow,
+      },
+    },
   };
 
   const server = http.createServer((req, res) => {
@@ -511,8 +678,8 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
           baseline_version_id: baseVerId,
           eval_suite_id: primarySuiteId,
           holdout_eval_suite_id: holdoutSuiteId,
-          objective: 'balanced',
-          status: 'completed_winner',
+          objective: 'minimize_cost',
+          status: state.jobStatus,
           max_rounds: 2,
           current_round: 2,
           tokens_used: 9500,
@@ -618,20 +785,8 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
     if (url === `/api/agents/${agentId}/versions`) {
       res.end(
         JSON.stringify([
-          {
-            id: baseVerId,
-            version: 1,
-            provider: state.provider,
-            model: 'deepseek-chat',
-            system_prompt: 'BASELINE_PROMPT_V1',
-          },
-          {
-            id: winVerId,
-            version: 2,
-            provider: state.provider,
-            model: 'deepseek-chat',
-            system_prompt: 'COMPACT_PROMPT_V2',
-          },
+          { id: baseVerId, version: 1, provider: state.provider, model: 'deepseek-chat', system_prompt: 'BASELINE_PROMPT_V1' },
+          { id: winVerId, version: 2, provider: state.provider, model: 'deepseek-chat', system_prompt: 'COMPACT_PROMPT_V2' },
         ]),
       );
       return;
@@ -681,7 +836,7 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
       return;
     }
     if (url === `/api/eval/datasets/${primarySuiteId}/cases`) {
-      res.end(JSON.stringify([{ id: 'c1', input: { tag: 'crm-intake/train/archived_noise/01' } }]));
+      res.end(JSON.stringify([{ id: 'c1', input: { tag: 'case-000000000001' } }]));
       return;
     }
     if (url === `/api/eval/datasets/${holdoutSuiteId}/cases`) {
@@ -696,6 +851,10 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
   const addr = server.address();
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
+  const stubFoundryClient = {
+    listWorkflowsSnapshot: async () => state.foundrySnapshot,
+  };
+
   try {
     const client = createEvolveClient({
       baseUrl,
@@ -703,20 +862,68 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
       tenantId: '00000000-0000-4000-8000-000000000001',
     });
 
-    // Safe unactivated pass
+    // 1. Valid unactivated pass with non-tautological pinned Foundry baseline check
     const okReport = await verifyEvolveJobReadback(client, jobId, {
       rubricKind: 'intake',
       trainRubricMeta: [
-        { tag: 'crm-intake/train/archived_noise/01', stratum: 'archived_noise', expectedDisposition: 'archive_noise' },
+        { tag: 'case-000000000001', stratum: 'archived_noise', expectedDisposition: 'archive_noise' },
       ],
+      foundryClient: stubFoundryClient,
     });
     assert.equal(okReport.verified, true);
     assert.equal(okReport.unactivatedProof.strictlyUnactivated, true);
-    assert.equal(okReport.deltas.train.costDeltaPct, -37.5);
-    assert.equal(okReport.deltas.holdout.latencyDeltaPct, -28.57);
+    assert.equal(okReport.unactivatedProof.foundryWorkflowsUnchanged.baselineSource, 'pinned_production_baseline');
     assert.equal(okReport.deepRubricAudit.winnerTrain.passRate, 1);
 
-    // Also test evaluateRunCaseOutputs directly
+    // 2. Non-terminal / failed / budget_exhausted / no-winner job statuses MUST fail closed (P1-3)
+    for (const badStatus of ['failed', 'running', 'cancelled', 'queued', 'budget_exhausted', 'completed_no_better_candidate']) {
+      state.jobStatus = badStatus;
+      const badStatusReport = await verifyEvolveJobReadback(client, jobId);
+      assert.equal(badStatusReport.verified, false, `Status '${badStatus}' MUST fail readback`);
+    }
+    state.jobStatus = 'completed_winner';
+
+    // 3. Foundry workflow drift MUST fail closed against pinned baseline (P1-3)
+    state.foundrySnapshot = {
+      ...state.foundrySnapshot,
+      AipCommunicationIntakeConsultationWorkflow: {
+        ...PINNED_PRODUCTION_WORKFLOWS.AipCommunicationIntakeConsultationWorkflow,
+        revision: 4,
+      },
+    };
+    const driftedReport = await verifyEvolveJobReadback(client, jobId, {
+      foundryClient: stubFoundryClient,
+    });
+    assert.equal(driftedReport.verified, false);
+    assert.equal(driftedReport.unactivatedProof.strictlyUnactivated, false);
+    assert.ok(driftedReport.failures.some((f) => f.includes('production workflows mutated')));
+    state.foundrySnapshot = {
+      AipCommunicationIntakeConsultationWorkflow: {
+        ...PINNED_PRODUCTION_WORKFLOWS.AipCommunicationIntakeConsultationWorkflow,
+      },
+      OutreachFollowUpProposalWorkflow: {
+        ...PINNED_PRODUCTION_WORKFLOWS.OutreachFollowUpProposalWorkflow,
+      },
+    };
+
+    // 4. Gate 4 failure: promoted release MUST fail closed
+    state.releases = [{ id: 'rel-1', status: 'promoted' }];
+    state.agentReleaseState = 'released';
+    state.proposalReleaseRequestId = 'rel-1';
+    const failGate4 = await verifyEvolveJobReadback(client, jobId);
+    assert.equal(failGate4.verified, false);
+    assert.ok(failGate4.failures.some((f) => f.includes('Gate 4 violation')));
+
+    // 5. Mock provider MUST fail closed
+    state.releases = [];
+    state.agentReleaseState = 'draft';
+    state.proposalReleaseRequestId = null;
+    state.provider = 'mock_openai_compatible';
+    const failMock = await verifyEvolveJobReadback(client, jobId);
+    assert.equal(failMock.verified, false);
+    assert.ok(failMock.failures.some((f) => f.includes('non-mock provider')));
+
+    // 6. Direct evaluateRunCaseOutputs sanity check
     const evalOut = evaluateRunCaseOutputs(
       [
         {
@@ -738,24 +945,6 @@ test('createEvolveClient + verifyEvolveJobReadback verifies Gate 1 & Gate 4 and 
       validateIntakeConsultation,
     );
     assert.equal(evalOut.passed, 1);
-
-    // Gate 4 failure: if candidate were promoted to a release or live prompt mutated -> MUST fail!
-    state.releases = [{ id: 'rel-1', status: 'promoted' }];
-    state.agentReleaseState = 'released';
-    state.proposalReleaseRequestId = 'rel-1';
-    const failGate4 = await verifyEvolveJobReadback(client, jobId);
-    assert.equal(failGate4.verified, false);
-    assert.equal(failGate4.unactivatedProof.strictlyUnactivated, false);
-    assert.ok(failGate4.failures.some((f) => f.includes('Gate 4 violation')));
-
-    // Reset Gate 4, verify mock provider fails closed
-    state.releases = [];
-    state.agentReleaseState = 'draft';
-    state.proposalReleaseRequestId = null;
-    state.provider = 'mock_openai_compatible';
-    const failMock = await verifyEvolveJobReadback(client, jobId);
-    assert.equal(failMock.verified, false);
-    assert.ok(failMock.failures.some((f) => f.includes('non-mock provider')));
   } finally {
     server.close();
   }

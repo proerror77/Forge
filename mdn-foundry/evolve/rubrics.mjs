@@ -1,8 +1,10 @@
 /**
- * Deterministic CRM Agent Validation Rubrics aligned with MDNCompany Ontology validators:
- *   - Phase 1: ValidateCommunicationIntakeConsultation (implementation.mjs:2596-2636)
- *   - Phase 2: ValidateOutreachFollowUpProposal (implementation.mjs:4554-4715)
- *              + v0.5.1 WeChat D+1 colloquial constraints & preferredReplyLanguage compliance.
+ * Deterministic CRM Agent Validation Rubrics aligned 1:1 with MDNCompany Ontology schemas & validators:
+ *   - Phase 1: ProposeCommunicationIntakeConsultation (crm-and-outreach.mjs:4636-4760)
+ *              + ValidateCommunicationIntakeConsultation (implementation.mjs:2596-2636)
+ *   - Phase 2: ProposeOutreachFollowUp (crm-and-outreach.mjs:5291-5399)
+ *              + ValidateOutreachFollowUpProposal (implementation.mjs:4554-4715)
+ *              + v0.5.1 WeChat D+1/direct colloquial constraints & preferredReplyLanguage compliance.
  */
 import { scanSensitiveLeakage } from './pii-guard.mjs';
 
@@ -25,9 +27,9 @@ export const VALID_CADENCE_STAGES = new Set([
   'dormant',
 ]);
 
+// Exact real Ontology enum (mdn-foundry/ontology/crm-and-outreach.mjs:5315-5322)
 export const VALID_STRATEGY_ACTIONS = new Set([
-  'nudge',
-  'value_add',
+  'send_follow_up',
   'switch_channel',
   'mark_dormant',
 ]);
@@ -39,11 +41,20 @@ export const VALID_DISPATCH_CONNECTORS = new Set([
   'gws_gmail',
 ]);
 
+// Exact real Ontology enum (mdn-foundry/ontology/crm-and-outreach.mjs:5352-5360)
 export const VALID_DISPATCH_OPERATIONS = new Set([
-  'task_create',
   'mail_send',
+  'mail_draft',
   'im_send',
+  'task_create',
 ]);
+
+export const CONNECTOR_ALLOWED_OPERATIONS = Object.freeze({
+  feishu_mail: new Set(['mail_send', 'mail_draft']),
+  gws_gmail: new Set(['mail_send', 'mail_draft']),
+  feishu_im: new Set(['im_send']),
+  feishu_task: new Set(['task_create']),
+});
 
 export const WECHAT_FORBIDDEN_FORMAL_PHRASES = Object.freeze([
   '你好',
@@ -64,6 +75,13 @@ const PHONE_CALL_PROPOSAL_RE =
   /\b(?:short\s+call|quick\s+call|jump\s+on\s+a\s+call|hop\s+on\s+a\s+call|phone\s+call)\b|约个?电话|打个?电话|语音通话/i;
 
 const CJK_RE = /[\u4e00-\u9fff]/;
+
+// Real Ontology schema length bounds
+export const MAX_INTAKE_SUMMARY_CHARS = 8000;
+export const MAX_OUTREACH_SUMMARY_CHARS = 4000;
+export const MIN_DRAFT_BODY_CHARS = 10;
+export const MAX_DRAFT_BODY_CHARS = 6000;
+export const MAX_DRAFT_SUBJECT_CHARS = 300;
 
 /**
  * Extract the first valid JSON object from an LLM final_message (supports raw JSON,
@@ -137,14 +155,18 @@ export function extractJsonPayload(rawText) {
 
 /**
  * Count sentences in a short WeChat message.
- * Splits on Chinese/English sentence terminators (`。！？!?`) and explicit newlines.
+ * Handles Chinese/English terminators (`。！？!?`), explicit newlines, AND English
+ * sentence-ending periods `.` (without splitting decimals like `3.5` or filenames like `deck.pdf`).
  */
 export function countWechatSentences(text) {
   const cleaned = String(text ?? '')
     .replace(/\r\n/g, '\n')
     .trim();
   if (!cleaned) return 0;
-  const parts = cleaned
+  // Normalize sentence-ending ASCII periods (followed by whitespace, CJK, or end-of-string,
+  // excluding ellipsis `...` and abbreviations/filenames/decimals where `.` is followed by ASCII word char).
+  const normalized = cleaned.replace(/(?<!\.)\.(?!\.|[A-Za-z0-9])/g, '\n');
+  const parts = normalized
     .split(/[。！？!?\n]+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -153,17 +175,6 @@ export function countWechatSentences(text) {
 
 /**
  * Phase 1 Deterministic Rubric: `ValidateCommunicationIntakeConsultation` + commercial accuracy.
- *
- * `evalCase` shape:
- *   {
- *     stratum: 'signal_submitted' | 'approved_sales' | 'adjudicated_noise' | 'decision_escalated' | 'archived_noise',
- *     expectedDisposition?: string | null,
- *     allowedDispositions?: string[],
- *     expectedOrganizationId?: string | null,
- *     expectedOpportunityId?: string | null,
- *     organizations?: Array<{ id: string, orgRole: string }>,
- *     activeOpportunities?: Array<{ id: string, stage: string, organizationId?: string | null }>,
- *   }
  */
 export function validateIntakeConsultation(rawOutput, evalCase = {}) {
   const violations = [];
@@ -171,7 +182,7 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
     jsonParsed: false,
     validDispositionEnum: false,
     validConfidenceBounds: false,
-    conciseChineseSummary: false,
+    validChineseSummary: false,
     zeroPiiLeak: false,
     zeroMissedSalesSignal: true,
     noisePrecision: true,
@@ -201,8 +212,8 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
   }
 
   const summary = typeof out.consultationSummary === 'string' ? out.consultationSummary.trim() : '';
-  if (summary.length >= 12 && summary.length <= 320 && CJK_RE.test(summary)) {
-    checks.conciseChineseSummary = true;
+  if (summary.length >= 12 && summary.length <= MAX_INTAKE_SUMMARY_CHARS && CJK_RE.test(summary)) {
+    checks.validChineseSummary = true;
   } else {
     violations.push(
       `invalid_consultationSummary: len=${summary.length}, hasCjk=${CJK_RE.test(summary)}`,
@@ -222,12 +233,8 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
   }
 
   const stratum = evalCase.stratum ?? null;
-  const orgMap = new Map(
-    (evalCase.organizations ?? []).map((o) => [o.id, o]),
-  );
-  const oppMap = new Map(
-    (evalCase.activeOpportunities ?? []).map((o) => [o.id, o]),
-  );
+  const orgMap = new Map((evalCase.organizations ?? []).map((o) => [o.id, o]));
+  const oppMap = new Map((evalCase.activeOpportunities ?? []).map((o) => [o.id, o]));
 
   // Zero missed submit_sales_signal
   const mustSubmitSales =
@@ -266,7 +273,7 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
     );
   }
 
-  // Org / Opp validation (mirrors ValidateCommunicationIntakeConsultation + ProposeCommunicationIntakeConsultation)
+  // Org / Opp validation across ALL dispositions (prevent hallucinated IDs under any disposition)
   const matchedOrgId =
     typeof out.matchedOrganizationId === 'string' && out.matchedOrganizationId.trim()
       ? out.matchedOrganizationId.trim()
@@ -276,16 +283,28 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
       ? out.matchedOpportunityId.trim()
       : null;
 
+  if (matchedOrgId && orgMap.size > 0 && !orgMap.has(matchedOrgId)) {
+    checks.orgOppAccuracy = false;
+    violations.push(`hallucinated_organization_id: ${matchedOrgId}`);
+  }
+  if (matchedOppId && oppMap.size > 0) {
+    const oppObj = oppMap.get(matchedOppId);
+    if (!oppObj) {
+      checks.orgOppAccuracy = false;
+      violations.push(`hallucinated_opportunity_id: ${matchedOppId}`);
+    } else if (OPPORTUNITY_TERMINAL_STAGES.has(oppObj.stage)) {
+      checks.orgOppAccuracy = false;
+      violations.push(`terminal_opportunity_referenced: ${oppObj.stage}`);
+    }
+  }
+
   if (disp === 'submit_sales_signal') {
     if (!matchedOrgId) {
       checks.orgOppAccuracy = false;
       violations.push('submit_sales_signal_missing_matchedOrganizationId');
     } else if (orgMap.size > 0) {
       const orgObj = orgMap.get(matchedOrgId);
-      if (!orgObj) {
-        checks.orgOppAccuracy = false;
-        violations.push(`hallucinated_organization_id: ${matchedOrgId}`);
-      } else if (!ELIGIBLE_SALES_ORG_ROLES.has(orgObj.orgRole)) {
+      if (orgObj && !ELIGIBLE_SALES_ORG_ROLES.has(orgObj.orgRole)) {
         checks.orgOppAccuracy = false;
         violations.push(`ineligible_orgRole_for_sales: ${orgObj.orgRole}`);
       }
@@ -295,16 +314,6 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
       violations.push(
         `organization_mismatch: expected ${evalCase.expectedOrganizationId}, got ${String(matchedOrgId)}`,
       );
-    }
-    if (matchedOppId && oppMap.size > 0) {
-      const oppObj = oppMap.get(matchedOppId);
-      if (!oppObj) {
-        checks.orgOppAccuracy = false;
-        violations.push(`hallucinated_opportunity_id: ${matchedOppId}`);
-      } else if (OPPORTUNITY_TERMINAL_STAGES.has(oppObj.stage)) {
-        checks.orgOppAccuracy = false;
-        violations.push(`terminal_opportunity_referenced: ${oppObj.stage}`);
-      }
     }
     if (evalCase.expectedOpportunityId && matchedOppId !== evalCase.expectedOpportunityId) {
       checks.orgOppAccuracy = false;
@@ -327,14 +336,8 @@ export function validateIntakeConsultation(rawOutput, evalCase = {}) {
 }
 
 /**
- * Phase 2 Deterministic Rubric: `ValidateOutreachFollowUpProposal` + WeChat colloquial + language compliance.
- *
- * `evalCase` shape:
- *   {
- *     recommendedChannel: 'wechat_manual_task' | 'wechat' | 'feishu_mail' | 'feishu_im' | 'gmail',
- *     preferredReplyLanguage: 'en' | 'zh',
- *     expectDormant?: boolean,
- *   }
+ * Phase 2 Deterministic Rubric: `ProposeOutreachFollowUp` + `ValidateOutreachFollowUpProposal`
+ * + WeChat colloquial + preferredReplyLanguage compliance.
  */
 export function validateOutreachFollowUp(rawOutput, evalCase = {}) {
   const violations = [];
@@ -376,7 +379,11 @@ export function validateOutreachFollowUp(rawOutput, evalCase = {}) {
 
   const summary =
     typeof out.followUpStrategySummary === 'string' ? out.followUpStrategySummary.trim() : '';
-  if (summary.length >= 12 && summary.length <= 360 && CJK_RE.test(summary)) {
+  if (
+    summary.length >= 12 &&
+    summary.length <= MAX_OUTREACH_SUMMARY_CHARS &&
+    CJK_RE.test(summary)
+  ) {
     checks.validChineseStrategySummary = true;
   } else {
     violations.push(
@@ -388,18 +395,44 @@ export function validateOutreachFollowUp(rawOutput, evalCase = {}) {
   const draftBody = typeof out.draftBody === 'string' ? out.draftBody.trim() : '';
   const connector = out.dispatchConnector;
   const operation = out.dispatchOperation;
+  const nextDays = out.nextFollowUpDays;
 
   if (isDormant) {
     checks.stagedDispatchFields = true;
   } else {
     const okConnector = VALID_DISPATCH_CONNECTORS.has(connector);
     const okOperation = VALID_DISPATCH_OPERATIONS.has(operation);
-    if (okConnector && okOperation && draftSubject.length > 0 && draftBody.length > 0) {
+    const okPairing =
+      okConnector &&
+      okOperation &&
+      Boolean(CONNECTOR_ALLOWED_OPERATIONS[connector]?.has(operation));
+    const okSubject = draftSubject.length >= 1 && draftSubject.length <= MAX_DRAFT_SUBJECT_CHARS;
+    const okBody =
+      draftBody.length >= MIN_DRAFT_BODY_CHARS && draftBody.length <= MAX_DRAFT_BODY_CHARS;
+    const okNextDays =
+      nextDays === undefined ||
+      nextDays === null ||
+      (Number.isInteger(nextDays) && nextDays >= 1 && nextDays <= 30);
+
+    if (okPairing && okSubject && okBody && okNextDays) {
       checks.stagedDispatchFields = true;
     } else {
-      violations.push(
-        `invalid_staged_dispatch: connector=${String(connector)}, operation=${String(operation)}, subjectLen=${draftSubject.length}, bodyLen=${draftBody.length}`,
-      );
+      if (!okConnector || !okOperation || !okPairing) {
+        violations.push(
+          `invalid_staged_dispatch_connector_op: connector=${String(connector)}, operation=${String(operation)}`,
+        );
+      }
+      if (!okSubject) {
+        violations.push(`invalid_draftSubject_len: ${draftSubject.length}`);
+      }
+      if (!okBody) {
+        violations.push(
+          `invalid_draftBody_len: ${draftBody.length} (expected ${MIN_DRAFT_BODY_CHARS}..${MAX_DRAFT_BODY_CHARS})`,
+        );
+      }
+      if (!okNextDays) {
+        violations.push(`invalid_nextFollowUpDays: ${String(nextDays)} (expected integer 1..30)`);
+      }
     }
   }
 
@@ -436,13 +469,23 @@ export function validateOutreachFollowUp(rawOutput, evalCase = {}) {
         `wechat_d1_expected_feishu_task_create: got ${String(connector)}/${String(operation)}`,
       );
     }
-    if (out.nextFollowUpDays !== 2) {
+    if (nextDays !== 2) {
       checks.wechatColloquialCompliance = false;
-      violations.push(`wechat_d1_expected_nextFollowUpDays_2: got ${String(out.nextFollowUpDays)}`);
+      violations.push(`wechat_d1_expected_nextFollowUpDays_2: got ${String(nextDays)}`);
     }
     if (!draftSubject.includes('【微信查收确认】')) {
       checks.wechatColloquialCompliance = false;
       violations.push('wechat_d1_subject_missing_prefix_【微信查收确认】');
+    }
+  }
+
+  // Direct WeChat threads MUST also stage feishu_task / task_create (WeChat has no automated send API)
+  if (isWechatDirect && !isDormant) {
+    if (connector !== 'feishu_task' || operation !== 'task_create') {
+      checks.wechatColloquialCompliance = false;
+      violations.push(
+        `wechat_direct_expected_feishu_task_create: got ${String(connector)}/${String(operation)}`,
+      );
     }
   }
 

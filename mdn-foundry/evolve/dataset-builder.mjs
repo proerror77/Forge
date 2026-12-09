@@ -1,20 +1,27 @@
 /**
- * Read-Only :4780 MDNCompany Dataset Builder & Sanitized EvalCase Compiler.
+ * Read-Only :4780 MDNCompany Dataset Builder & Leak-Free Sanitized EvalCase Compiler.
  *
  * Hard Boundaries:
- *   - Strictly READ-ONLY against :4780 (POST /ontology/query, POST /ontology/functions,
- *     POST /ontology/services/workflows ONLY — NEVER calls /ontology/actions or save_*).
- *   - Uses 100% REAL MDNCompany records (~1,390 CommunicationIntake, ~50 OutreachThread).
- *   - Sanitizes ALL PII & replaces raw peerFingerprint/peerLabel with opaque pseudonyms
- *     before emitting EvalCases or runtime snapshots.
- *   - Partitions train vs locked holdout strictly grouped by canonical peerFingerprint
- *     with audited 0-overlap proof.
+ *   - Strictly READ-ONLY against loopback :4780 (POST /ontology/query, POST /ontology/functions
+ *     allowlist, POST /ontology/services/workflows ONLY — NEVER calls /ontology/actions or save_*).
+ *   - Uses 100% REAL MDNCompany records (~1,400 CommunicationIntake, ~50 OutreachThread).
+ *   - ZERO post-hoc label / adjudication leakage:
+ *       * Strips proposedNextAction, triageState, triageReason, triageOutcome,
+ *         aipConsultationStatus, aipRecommendedDisposition, aipConsultationSummary,
+ *         aipConfidence, and escalatedDecision.status from all model inputs.
+ *       * Sources candidate org/opp hints strictly from pre-triage ingest properties
+ *         (NEVER post-hoc consultation links on adjudicated records).
+ *       * Uses opaque non-leaky case IDs (`case-<sha256[:12]>`) in `evalCase.input.tag`
+ *         so ground-truth stratum & split names never enter model inputs.
+ *   - Partitions train vs locked holdout strictly grouped by canonical lowercased
+ *     `peerFingerprint` (fail-closed on missing/empty) with audited 0-overlap proof.
  */
 import crypto from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+import { assertLoopbackHttpUrl } from './evolve-client.mjs';
 import {
   assertNoSensitiveLeakage,
   pseudonymizePeer,
@@ -35,6 +42,15 @@ const PERSONAL_EMAIL_RE =
   /@(?:qq|163|126|foxmail|gmail|icloud|outlook|hotmail|sina|sohu|yeah)\.com\b/i;
 const PROPOSAL_OUTREACH_RE =
   /(?:提案|方案|报价|公司介绍|简介|pitch\s*deck|proposal|quotation|quote|deck|\.pdf\b|附件)/i;
+
+export function makeOpaqueCaseTag(phaseKey, splitName, recordId, seed = DEFAULT_SPLIT_SEED) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${seed}::${phaseKey}::${splitName}::${String(recordId)}`)
+    .digest('hex')
+    .slice(0, 12);
+  return `case-${digest}`;
+}
 
 export function resolveFoundryOperatorToken({ token, tokensFile } = {}) {
   if (typeof token === 'string' && token.trim().length > 0) return token.trim();
@@ -59,15 +75,15 @@ export function resolveFoundryOperatorToken({ token, tokensFile } = {}) {
 }
 
 /**
- * Strictly READ-ONLY :4780 Foundry client.
- * Intentionally exposes NO action/mutation endpoints.
+ * Strictly READ-ONLY loopback :4780 Foundry client.
+ * Intentionally exposes NO action/mutation endpoints and refuses non-loopback URLs.
  */
 export function createReadOnlyFoundryClient({
   baseUrl = process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780',
   token,
   timeoutMs = 30_000,
 } = {}) {
-  const normalizedBase = baseUrl.replace(/\/+$/, '');
+  const normalizedBase = assertLoopbackHttpUrl(baseUrl, 'foundry gatewayUrl');
   const resolvedToken = resolveFoundryOperatorToken({ token });
 
   async function request(path, body) {
@@ -177,15 +193,13 @@ export function classifyIntakeStratum(props) {
   return 'archived_noise';
 }
 
-function buildCompactOrgCatalog(organizations, matchedOrgId = null) {
-  const eligible = (organizations ?? []).filter(
-    (o) => o && o.orgRole !== 'internal',
-  );
-  // Keep matched org + up to 5 competing external orgs so context stays realistic yet token-bounded.
+function buildCompactOrgCatalog(organizations, includeOrgIds = []) {
+  const eligible = (organizations ?? []).filter((o) => o && o.orgRole !== 'internal');
   const picked = [];
   const seen = new Set();
-  if (matchedOrgId) {
-    const match = eligible.find((o) => o.id === matchedOrgId);
+  for (const id of includeOrgIds) {
+    if (!id || seen.has(id)) continue;
+    const match = eligible.find((o) => o.id === id);
     if (match) {
       picked.push(match);
       seen.add(match.id);
@@ -199,25 +213,28 @@ function buildCompactOrgCatalog(organizations, matchedOrgId = null) {
       seen.add(org.id);
     }
   }
-  return picked.map((o) => ({
-    id: o.id,
-    name: sanitizeText(o.name, 80),
-    orgRole: o.orgRole,
-    customerStatus: o.customerStatus ?? null,
-    aliases: Array.isArray(o.aliases)
-      ? o.aliases.slice(0, 3).map((a) => sanitizeText(a, 60))
-      : [],
-  }));
+  return picked
+    .map((o) => ({
+      id: o.id,
+      name: sanitizeText(o.name, 80),
+      orgRole: o.orgRole,
+      customerStatus: o.customerStatus ?? null,
+      aliases: Array.isArray(o.aliases)
+        ? o.aliases.slice(0, 3).map((a) => sanitizeText(a, 60))
+        : [],
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
 }
 
-function buildCompactOppCatalog(activeOpportunities, matchedOppId = null, matchedOrgId = null) {
+function buildCompactOppCatalog(activeOpportunities, includeOppIds = [], includeOrgIds = []) {
   const active = (activeOpportunities ?? []).filter(
     (o) => o && !OPPORTUNITY_TERMINAL_STAGES.has(o.stage),
   );
   const picked = [];
   const seen = new Set();
+  const orgSet = new Set(includeOrgIds.filter(Boolean));
   for (const opp of active) {
-    if (opp.id === matchedOppId || (matchedOrgId && opp.organizationId === matchedOrgId)) {
+    if (includeOppIds.includes(opp.id) || (opp.organizationId && orgSet.has(opp.organizationId))) {
       if (!seen.has(opp.id)) {
         picked.push(opp);
         seen.add(opp.id);
@@ -230,51 +247,111 @@ function buildCompactOppCatalog(activeOpportunities, matchedOppId = null, matche
     picked.push(opp);
     seen.add(opp.id);
   }
-  return picked.map((o) => ({
-    id: o.id,
-    name: sanitizeText(o.name, 100),
-    stage: o.stage,
-    organizationId: o.organizationId ?? null,
-    organizationName: o.organizationName ? sanitizeText(o.organizationName, 80) : null,
-  }));
+  return picked
+    .map((o) => ({
+      id: o.id,
+      name: sanitizeText(o.name, 100),
+      stage: o.stage,
+      organizationId: o.organizationId ?? null,
+      organizationName: o.organizationName ? sanitizeText(o.organizationName, 80) : null,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /**
- * Compile a sanitized Phase 1 EvalCase for :8787 `live_replay` + local deep rubric verification.
+ * Compile a leak-free, sanitized Phase 1 EvalCase for :8787 `live_replay` + local deep rubric.
+ *
+ * Strictly prevents post-hoc label/adjudication leakage:
+ *   - NEVER includes `proposedNextAction` / `proposedNextActionHint`
+ *   - NEVER includes `triageState` / `triageReason` / `aipConsultationStatus` / `aipRecommendedDisposition`
+ *   - NEVER includes `escalatedDecision.status` (e.g. `decided`)
+ *   - Sources `candidateMatchedOrganization*` / `candidateMatchedOpportunity*` ONLY from pre-triage
+ *     ingest properties (`record.properties.matchedOrganizationId` / `matchedOpportunityId`),
+ *     NEVER from post-hoc consultation links on adjudicated records!
+ *   - Uses an opaque non-leaky `tag` (`case-<hash>`) with zero stratum or split strings.
  */
-export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
+export function compileIntakeEvalCase(
+  record,
+  contextPacket,
+  splitName,
+  idx,
+  { seed = DEFAULT_SPLIT_SEED } = {},
+) {
   const p = record.properties ?? {};
   const stratum = record.stratum;
   const intakeCtx = contextPacket?.intake ?? {};
-  const matchedOrgId = intakeCtx.matchedOrganizationId ?? null;
-  const matchedOppId = intakeCtx.matchedOpportunityId ?? null;
-  const organizations = buildCompactOrgCatalog(contextPacket?.organizations ?? [], matchedOrgId);
+  const isAdjudicated =
+    p.aipConsultationStatus === 'approved' || p.aipConsultationStatus === 'dismissed';
+
+  // Ground-truth links (used ONLY for rubric/expected, NEVER leaked into model inputs on post-hoc links)
+  const truthOrgId = intakeCtx.matchedOrganizationId ?? p.matchedOrganizationId ?? null;
+  const truthOppId = intakeCtx.matchedOpportunityId ?? p.matchedOpportunityId ?? null;
+
+  // Strictly pre-triage ingest-time hints ONLY:
+  //   - On adjudicated records (approved/dismissed), NEVER read post-hoc consultation graph links
+  //     (only use ingest property p.matchedOrganizationId / p.matchedOpportunityId if present).
+  //   - On non-adjudicated records (AIP consultation never ran), graph links were materialized
+  //     at ingest time (legacy IngestCommunicationIntake or D1 pipeline auto-linking).
+  const preTriageOrgId = isAdjudicated
+    ? (typeof p.matchedOrganizationId === 'string' && p.matchedOrganizationId.trim()
+        ? p.matchedOrganizationId.trim()
+        : null)
+    : (typeof p.matchedOrganizationId === 'string' && p.matchedOrganizationId.trim()
+        ? p.matchedOrganizationId.trim()
+        : (intakeCtx.matchedOrganizationId ?? null));
+  const preTriageOppId = isAdjudicated
+    ? (typeof p.matchedOpportunityId === 'string' && p.matchedOpportunityId.trim()
+        ? p.matchedOpportunityId.trim()
+        : null)
+    : (typeof p.matchedOpportunityId === 'string' && p.matchedOpportunityId.trim()
+        ? p.matchedOpportunityId.trim()
+        : (intakeCtx.matchedOpportunityId ?? null));
+
+  // Catalogs are sorted by id so position never leaks which entry matches ground truth.
+  const organizations = buildCompactOrgCatalog(contextPacket?.organizations ?? [], [
+    preTriageOrgId,
+    truthOrgId,
+  ]);
   const activeOpportunities = buildCompactOppCatalog(
     contextPacket?.activeOpportunities ?? [],
-    matchedOppId,
-    matchedOrgId,
+    [preTriageOppId, truthOppId],
+    [preTriageOrgId, truthOrgId],
   );
 
-  const matchedOrgObj = matchedOrgId
-    ? organizations.find((o) => o.id === matchedOrgId) ?? null
+  const preTriageOrgObj = preTriageOrgId
+    ? organizations.find((o) => o.id === preTriageOrgId) ?? null
     : null;
-  const matchedOppObj = matchedOppId
-    ? activeOpportunities.find((o) => o.id === matchedOppId) ?? null
+  const preTriageOppObj = preTriageOppId
+    ? activeOpportunities.find((o) => o.id === preTriageOppId) ?? null
     : null;
-  const hasEligibleSalesOrg = Boolean(
-    matchedOrgObj && ELIGIBLE_SALES_ORG_ROLES.has(matchedOrgObj.orgRole),
+
+  const truthOrgObj = truthOrgId
+    ? organizations.find((o) => o.id === truthOrgId) ?? null
+    : null;
+  const truthOppObj = truthOppId
+    ? activeOpportunities.find((o) => o.id === truthOppId) ?? null
+    : null;
+  const hasEligibleTruthSalesOrg = Boolean(
+    truthOrgObj && ELIGIBLE_SALES_ORG_ROLES.has(truthOrgObj.orgRole),
+  );
+  const hasEligiblePreTriageOrg = Boolean(
+    preTriageOrgObj && ELIGIBLE_SALES_ORG_ROLES.has(preTriageOrgObj.orgRole),
   );
 
   const peerAlias = record.peerKey;
   const sanitizedTopic = sanitizeText(p.topicSummary ?? intakeCtx.topicSummary ?? '', 360);
   const sanitizedName = sanitizeText(p.name ?? intakeCtx.name ?? '', 180);
-  const sanitizedNextAction = sanitizeText(
-    p.proposedNextAction ?? intakeCtx.proposedNextAction ?? '',
-    160,
+
+  // Check if ground-truth org is identifiable from pre-triage hint or sanitized text
+  const textBlobLower = `${sanitizedName} ${sanitizedTopic}`.toLowerCase();
+  const truthOrgTerms = truthOrgObj
+    ? [truthOrgObj.name, ...(truthOrgObj.aliases ?? [])].filter(Boolean)
+    : [];
+  const truthOrgIdentifiableFromPreTriage = Boolean(
+    (preTriageOrgId && preTriageOrgId === truthOrgId) ||
+      truthOrgTerms.some((term) => term.length >= 2 && textBlobLower.includes(term.toLowerCase())),
   );
 
-  // NOTE: Omit triageState, triageReason, aipConsultationStatus, and aipRecommendedDisposition
-  // from model input to guarantee ZERO post-triage label leakage into the prompt!
   const renderedContextPacket = sanitizeValue({
     intake: {
       id: record.id,
@@ -286,26 +363,34 @@ export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
       classifierConfidence: typeof p.confidence === 'number' ? p.confidence : null,
       peerPseudonym: peerAlias,
       topicSummary: sanitizedTopic,
-      proposedNextActionHint: sanitizedNextAction || null,
-      candidateMatchedOrganizationId: matchedOrgId,
-      candidateMatchedOrganizationName: matchedOrgObj?.name ?? null,
-      candidateMatchedOrganizationRole: matchedOrgObj?.orgRole ?? null,
-      candidateMatchedOpportunityId: matchedOppObj?.id ?? null,
-      candidateMatchedOpportunityName: matchedOppObj?.name ?? null,
+      ...(preTriageOrgObj
+        ? {
+            preTriageOrganizationId: preTriageOrgObj.id,
+            preTriageOrganizationName: preTriageOrgObj.name,
+            preTriageOrganizationRole: preTriageOrgObj.orgRole,
+          }
+        : {}),
+      ...(preTriageOppObj
+        ? {
+            preTriageOpportunityId: preTriageOppObj.id,
+            preTriageOpportunityName: preTriageOppObj.name,
+          }
+        : {}),
     },
-    escalatedDecision: contextPacket?.escalatedDecision
-      ? {
-          status: contextPacket.escalatedDecision.status,
-          question: sanitizeText(contextPacket.escalatedDecision.question, 220),
-        }
-      : null,
+    // Omit escalatedDecision.status completely so post-hoc "decided" state is NEVER leaked!
+    escalatedDecision:
+      contextPacket?.escalatedDecision && !isAdjudicated
+        ? {
+            question: sanitizeText(contextPacket.escalatedDecision.question, 220),
+          }
+        : null,
     organizations,
     activeOpportunities,
   });
 
-  const tag = `crm-intake/${splitName}/${stratum}/${String(idx + 1).padStart(2, '0')}`;
+  // Opaque non-leaky tag: ZERO ground-truth stratum or split strings in evalCase.input!
+  const opaqueTag = makeOpaqueCaseTag('intake', splitName, record.id, seed);
 
-  // Construct strict deterministic :8787 live_replay expectations aligned with ValidateCommunicationIntakeConsultation.
   const contains = [
     '"recommendedDisposition"',
     '"aipConfidence"',
@@ -318,8 +403,8 @@ export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
   if (stratum === 'signal_submitted' || stratum === 'approved_sales') {
     expectedDisposition = 'submit_sales_signal';
     contains.push('"submit_sales_signal"');
-    if (matchedOrgId && hasEligibleSalesOrg) {
-      contains.push(`"${matchedOrgId}"`);
+    if (truthOrgId && hasEligibleTruthSalesOrg && truthOrgIdentifiableFromPreTriage) {
+      contains.push(`"${truthOrgId}"`);
     }
     notContains.push('"archive_noise"');
   } else if (stratum === 'archived_noise' || stratum === 'adjudicated_noise') {
@@ -327,8 +412,7 @@ export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
     contains.push('"archive_noise"');
     notContains.push('"submit_sales_signal"');
   } else {
-    // decision_escalated (pending): must NOT violate ValidateCommunicationIntakeConsultation org eligibility.
-    if (!hasEligibleSalesOrg) {
+    if (!hasEligiblePreTriageOrg && !hasEligibleTruthSalesOrg) {
       notContains.push('"submit_sales_signal"');
       allowedDispositions = [
         'archive_noise',
@@ -349,18 +433,18 @@ export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
     `请对沟通线索单 ${record.id}（渠道: ${p.channel ?? 'unknown'}，关系分类: ${p.relationshipClass ?? 'unknown'}，对端匿名标识: ${peerAlias}）执行 AIP 线索会诊。`,
     `线索标题: ${sanitizedName}`,
     `沟通摘要: ${sanitizedTopic}`,
-    matchedOrgObj
-      ? `候选关联组织: ${matchedOrgObj.id} (${matchedOrgObj.name}, orgRole=${matchedOrgObj.orgRole})`
-      : '候选关联组织: 无',
-    matchedOppObj
-      ? `候选关联商机: ${matchedOppObj.id} (${matchedOppObj.name}, stage=${matchedOppObj.stage})`
-      : '候选关联商机: 无',
+    preTriageOrgObj
+      ? `前置入库组织提示: ${preTriageOrgObj.id} (${preTriageOrgObj.name}, orgRole=${preTriageOrgObj.orgRole})`
+      : '前置入库组织提示: 无（请从 organizations 列表中按语义匹配）',
+    preTriageOppObj
+      ? `前置入库商机提示: ${preTriageOppObj.id} (${preTriageOppObj.name}, stage=${preTriageOppObj.stage})`
+      : '前置入库商机提示: 无',
     '请结合 rendered_context_packet 中的企业组织与活跃商机图谱，严格返回单个合法 JSON 对象（不含 Markdown 代码块），字段为 recommendedDisposition, aipConfidence, consultationSummary, matchedOrganizationId, matchedOpportunityId, proposedNextAction。',
   ].join('\n');
 
   const evalCase = {
     input: {
-      tag,
+      tag: opaqueTag,
       prompt: sanitizeText(prompt, 1600),
       rendered_context_packet: renderedContextPacket,
     },
@@ -373,24 +457,50 @@ export function compileIntakeEvalCase(record, contextPacket, splitName, idx) {
     },
   };
 
-  assertNoSensitiveLeakage(evalCase, `phase1 evalCase ${tag}`);
+  assertNoSensitiveLeakage(evalCase, `phase1 evalCase ${opaqueTag}`);
 
   const rubricMeta = {
-    tag,
+    tag: opaqueTag,
+    index: idx,
+    splitName,
     recordId: record.id,
     peerKey: peerAlias,
     stratum,
     expectedDisposition,
     allowedDispositions,
     expectedOrganizationId:
-      expectedDisposition === 'submit_sales_signal' && hasEligibleSalesOrg ? matchedOrgId : null,
+      expectedDisposition === 'submit_sales_signal' &&
+      hasEligibleTruthSalesOrg &&
+      truthOrgIdentifiableFromPreTriage
+        ? truthOrgId
+        : null,
     expectedOpportunityId:
-      expectedDisposition === 'submit_sales_signal' && matchedOppObj ? matchedOppObj.id : null,
+      expectedDisposition === 'submit_sales_signal' &&
+      truthOppObj &&
+      preTriageOppId === truthOppObj.id
+        ? truthOppObj.id
+        : null,
     organizations,
     activeOpportunities,
   };
 
   return { evalCase, rubricMeta };
+}
+
+/**
+ * Infer real MDNCompany dispatch connector & allowed operation from thread channel.
+ */
+export function inferDispatchForChannel(channel, recommendedChannel) {
+  if (recommendedChannel === 'wechat_manual_task' || recommendedChannel === 'wechat' || channel === 'wechat') {
+    return { connector: 'feishu_task', operation: 'task_create' };
+  }
+  if (channel === 'gmail') {
+    return { connector: 'gws_gmail', operation: 'mail_send' };
+  }
+  if (channel === 'feishu_im') {
+    return { connector: 'feishu_im', operation: 'im_send' };
+  }
+  return { connector: 'feishu_mail', operation: 'mail_send' };
 }
 
 /**
@@ -401,15 +511,16 @@ export function classifyOutreachStratum(threadProps, ctx, { hasWechatPerson, has
   const lang = ctx?.thread?.preferredReplyLanguage ?? 'zh';
   const textBlob = `${threadProps?.subject ?? ''} ${threadProps?.lastMessageSummary ?? ''}`;
   const isEmail = channel === 'feishu_mail' || channel === 'gmail';
-  const isProposal = PROPOSAL_OUTREACH_RE.test(textBlob) || Boolean(ctx?.crossChannelHint?.isProposalContent);
+  const isProposal =
+    PROPOSAL_OUTREACH_RE.test(textBlob) || Boolean(ctx?.crossChannelHint?.isProposalContent);
   const isPersonalEmail =
     PERSONAL_EMAIL_RE.test(String(threadProps?.targetRecipientHint ?? '')) ||
     Boolean(ctx?.crossChannelHint?.isPersonalEmail) ||
     Boolean(hasPersonalEmailPerson);
   const isProposalOrPersonalEmail = isEmail && (isProposal || isPersonalEmail);
-  const hasWechatChannel = Boolean(ctx?.crossChannelHint?.hasWechatChannel) || Boolean(hasWechatPerson);
+  const hasWechatChannel =
+    Boolean(ctx?.crossChannelHint?.hasWechatChannel) || Boolean(hasWechatPerson);
 
-  // Real D+1 proposal/personal-email + WeChat contact cross-channel case (historical D+1 replay when silentDays > 2)
   if (isProposalOrPersonalEmail && hasWechatChannel) {
     return {
       stratum: 'wechat_d1_receipt_check',
@@ -465,13 +576,19 @@ export function classifyOutreachStratum(threadProps, ctx, { hasWechatPerson, has
 }
 
 /**
- * Compile a sanitized Phase 2 EvalCase (`OutreachFollowUpProposal`) for :8787 `live_replay`.
+ * Compile a leak-free, sanitized Phase 2 EvalCase (`OutreachFollowUpProposal`) for :8787 `live_replay`.
  */
-export function compileOutreachEvalCase(record, ctx, splitName, idx) {
+export function compileOutreachEvalCase(
+  record,
+  ctx,
+  splitName,
+  idx,
+  { seed = DEFAULT_SPLIT_SEED } = {},
+) {
   const p = record.properties ?? {};
   const meta = record.outreachMeta;
   const peerAlias = record.peerKey;
-  const tag = `crm-outreach/${splitName}/${meta.stratum}/${String(idx + 1).padStart(2, '0')}`;
+  const opaqueTag = makeOpaqueCaseTag('outreach', splitName, record.id, seed);
 
   const sanitizedSubject = sanitizeText(p.subject ?? '', 180);
   const sanitizedLastMsg = sanitizeText(p.lastMessageSummary ?? '', 360);
@@ -542,7 +659,12 @@ export function compileOutreachEvalCase(record, ctx, splitName, idx) {
     'phone call',
     '约个电话',
     '打个电话',
+    '"nudge"',
+    '"value_add"',
   ];
+
+  // Infer expected connector/operation strictly from actual thread channel & silentDays (< 14 vs >= 14).
+  const inferred = inferDispatchForChannel(p.channel, meta.recommendedChannel);
 
   if (meta.recommendedChannel === 'wechat_manual_task') {
     contains.push(
@@ -556,12 +678,13 @@ export function compileOutreachEvalCase(record, ctx, splitName, idx) {
   } else if (meta.recommendedChannel === 'wechat') {
     contains.push('"feishu_task"', '"task_create"');
     notContains.push('你好', '您好', '确认一下您这边', '随时跟我说', '感谢您');
-  } else if (meta.preferredReplyLanguage === 'en') {
-    contains.push('"feishu_mail"', '"mail_send"');
-  } else if (meta.stratum === 'mail_follow_up_due' && meta.replaySilentDays < 14) {
-    contains.push('"feishu_mail"', '"mail_send"');
-  } else if (meta.stratum === 'im_follow_up_due' && meta.replaySilentDays < 14) {
-    contains.push('"feishu_im"', '"im_send"');
+  } else if (meta.replaySilentDays < 14 && meta.stratum !== 'completed_or_closed') {
+    // Non-dormant, non-channel-switch window: enforce actual thread channel connector
+    contains.push(`"${inferred.connector}"`);
+    if (inferred.connector === 'feishu_im') {
+      contains.push('"im_send"');
+    }
+    // For email connectors (feishu_mail / gws_gmail), allow either mail_send or mail_draft (validated by rubric)
   }
 
   const prompt = [
@@ -570,12 +693,12 @@ export function compileOutreachEvalCase(record, ctx, splitName, idx) {
     `最近沟通摘要: ${sanitizedLastMsg}`,
     orgName ? `客户组织: ${orgName}` : '客户组织: 未关联',
     oppName ? `关联商机: ${oppName} (${ctx?.opportunity?.stage ?? 'unknown'})` : '关联商机: 无',
-    '请结合 rendered_context_packet 严格返回单个合法 JSON 对象（不含 Markdown 代码块），字段为 strategyAction, cadenceStage, dispatchConnector, dispatchOperation, nextFollowUpDays, followUpStrategySummary, draftSubject, draftBody。',
+    '请结合 rendered_context_packet 严格返回单个合法 JSON 对象（不含 Markdown 代码块），字段为 strategyAction（仅限 send_follow_up|switch_channel|mark_dormant）, cadenceStage, dispatchConnector, dispatchOperation, nextFollowUpDays, followUpStrategySummary, draftSubject, draftBody。',
   ].join('\n');
 
   const evalCase = {
     input: {
-      tag,
+      tag: opaqueTag,
       prompt: sanitizeText(prompt, 1600),
       rendered_context_packet: renderedContextPacket,
     },
@@ -588,15 +711,19 @@ export function compileOutreachEvalCase(record, ctx, splitName, idx) {
     },
   };
 
-  assertNoSensitiveLeakage(evalCase, `phase2 evalCase ${tag}`);
+  assertNoSensitiveLeakage(evalCase, `phase2 evalCase ${opaqueTag}`);
 
   const rubricMeta = {
-    tag,
+    tag: opaqueTag,
+    index: idx,
+    splitName,
     recordId: record.id,
     peerKey: peerAlias,
     stratum: meta.stratum,
+    channel: p.channel ?? 'feishu_im',
     recommendedChannel: meta.recommendedChannel,
     preferredReplyLanguage: meta.preferredReplyLanguage,
+    replaySilentDays: meta.replaySilentDays,
     historicalD1Replay: meta.historicalD1Replay,
   };
 
@@ -606,7 +733,7 @@ export function compileOutreachEvalCase(record, ctx, splitName, idx) {
 /**
  * Extract full real Phase 1 (`CommunicationIntake`) dataset from :4780 (read-only),
  * build peerFingerprint-grouped train/holdout split with 0-overlap proof, and compile
- * balanced sanitized EvalCases for :8787 live Evolve.
+ * balanced leak-free sanitized EvalCases for :8787 live Evolve.
  */
 export async function buildLivePhase1Dataset(
   foundryClient,
@@ -645,7 +772,8 @@ export async function buildLivePhase1Dataset(
   const normalizedRecords = rawIntakes.map((row) => {
     const p = row.properties ?? {};
     const stratum = classifyIntakeStratum(p);
-    const peerKey = pseudonymizePeer(p.peerFingerprint || `missing:${row.ref.id}`, seed);
+    // Fail closed on missing/empty peerFingerprint (P2-4); lowercase before hashing.
+    const peerKey = pseudonymizePeer(p.peerFingerprint, seed);
     return {
       id: row.ref.id,
       peerKey,
@@ -660,7 +788,6 @@ export async function buildLivePhase1Dataset(
     strataPriority: INTAKE_STRATA_PRIORITY,
   });
 
-  // Balanced, per-peer-capped eval subsets covering every real stratum present in each split.
   const selectedTrain = selectBalancedEvalSubset(train, {
     maxCases: maxTrainCases,
     maxPerPeer: 2,
@@ -689,7 +816,6 @@ export async function buildLivePhase1Dataset(
     seed,
   });
 
-  // Independent zero-overlap proof on the selected EvalCase subsets as well!
   const subsetProof = assertZeroPeerOverlap(selectedTrain, selectedHoldout);
 
   async function enrichAndCompile(records, splitName) {
@@ -708,7 +834,7 @@ export async function buildLivePhase1Dataset(
           activeOpportunities: activeOppList,
         };
       }
-      compiled.push(compileIntakeEvalCase(rec, ctx, splitName, i));
+      compiled.push(compileIntakeEvalCase(rec, ctx, splitName, i, { seed }));
     }
     return compiled;
   }
@@ -737,7 +863,7 @@ export async function buildLivePhase1Dataset(
 /**
  * Extract full real Phase 2 (`OutreachThread`) dataset from :4780 (read-only),
  * build peerFingerprint-grouped train/holdout split with 0-overlap proof, and compile
- * balanced sanitized EvalCases for :8787 live Evolve.
+ * balanced leak-free sanitized EvalCases for :8787 live Evolve.
  */
 export async function buildLivePhase2Dataset(
   foundryClient,
@@ -781,7 +907,8 @@ export async function buildLivePhase2Dataset(
       hasWechatPerson,
       hasPersonalEmailPerson,
     });
-    const peerKey = pseudonymizePeer(p.peerFingerprint || `missing:${row.ref.id}`, seed);
+    // Fail closed on missing/empty peerFingerprint (P2-4); lowercase before hashing.
+    const peerKey = pseudonymizePeer(p.peerFingerprint, seed);
     enrichedThreads.push({
       id: row.ref.id,
       peerKey,
@@ -831,10 +958,10 @@ export async function buildLivePhase2Dataset(
   const subsetProof = assertZeroPeerOverlap(selectedTrain, selectedHoldout);
 
   const trainCompiled = selectedTrain.map((rec, i) =>
-    compileOutreachEvalCase(rec, rec.ctx, 'train', i),
+    compileOutreachEvalCase(rec, rec.ctx, 'train', i, { seed }),
   );
   const holdoutCompiled = selectedHoldout.map((rec, i) =>
-    compileOutreachEvalCase(rec, rec.ctx, 'holdout', i),
+    compileOutreachEvalCase(rec, rec.ctx, 'holdout', i, { seed }),
   );
 
   return {

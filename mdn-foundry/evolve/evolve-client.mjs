@@ -1,14 +1,63 @@
 /**
  * Safe Non-Activating :8787 MDN-Agents Evolve API Client (PR #117 / Item #89).
  *
- * GATE 4 HARD SAFETY GUARANTEE:
- *   This client intentionally exposes ZERO production activation, release promotion,
- *   release approval, policy activation, or agent cutover methods.
- *   All target agents created for Evolve runs are strictly `release_state: "draft"`.
+ * HARD SAFETY GUARANTEES:
+ *   1. Gate 4: Intentionally exposes ZERO production activation, release promotion,
+ *      release approval, policy activation, or agent cutover methods. All target
+ *      agents created for Evolve runs are strictly `release_state: "draft"`.
+ *   2. SSRF / Token Exfiltration Guard: Rejects any non-loopback or non-http URL
+ *      before attaching Bearer credentials.
+ *   3. Path Injection Guard: Validates UUID format and URL-encodes every path param.
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Enforce strict loopback-only http:// URL before sending any Bearer/admin/operator token.
+ */
+export function assertLoopbackHttpUrl(rawUrl, label = 'baseUrl') {
+  const value = String(rawUrl ?? '').trim();
+  if (!value) {
+    throw new Error(`${label} is required and must be a loopback http:// URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${label} URL: ${value}`);
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error(
+      `Refusing to send credentials to non-http ${label} protocol '${parsed.protocol}' (loopback http:// only)`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Refusing ${label} URL containing embedded credentials`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new Error(
+      `Refusing to send credentials to non-loopback ${label} host '${parsed.hostname}' (allowed: 127.0.0.1, localhost, [::1])`,
+    );
+  }
+  const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
+/**
+ * Validate UUID format and URL-encode path parameter before URL interpolation.
+ */
+export function assertUuidPathParam(value, paramName = 'id') {
+  const trimmed = String(value ?? '').trim();
+  if (!UUID_RE.test(trimmed)) {
+    throw new Error(`Invalid UUID for path parameter '${paramName}': ${trimmed.slice(0, 64)}`);
+  }
+  return encodeURIComponent(trimmed);
+}
 
 function parseEnvFile(filePath) {
   const out = {};
@@ -46,17 +95,16 @@ export function resolveAgentsConfig({
   const resolvedEnvPath = resolve(envFile ?? join(homeDir, 'env'));
   const fileEnv = parseEnvFile(resolvedEnvPath);
 
-  const resolvedBaseUrl = (
+  const rawBaseUrl =
     baseUrl ||
     process.env.MDN_AGENTS_EVOLVE_URL ||
     process.env.FOUNDRY_AIFDE_URL ||
     process.env.FOUNDRY_AGENTS_API_URL ||
     fileEnv.FOUNDRY_AIFDE_URL ||
     fileEnv.FOUNDRY_AGENTS_API_URL ||
-    'http://127.0.0.1:8787'
-  )
-    .trim()
-    .replace(/\/+$/, '');
+    'http://127.0.0.1:8787';
+
+  const resolvedBaseUrl = assertLoopbackHttpUrl(rawBaseUrl, 'agents baseUrl');
 
   const resolvedToken = (
     token ||
@@ -141,8 +189,10 @@ export function createEvolveClient({
     readyz: () => request('GET', '/readyz'),
     listProviders: () => request('GET', '/api/providers'),
     listAgents: () => request('GET', '/api/agents'),
-    listAgentVersions: (agentId) => request('GET', `/api/agents/${agentId}/versions`),
-    listAgentReleases: (agentId) => request('GET', `/api/agents/${agentId}/releases`),
+    listAgentVersions: (agentId) =>
+      request('GET', `/api/agents/${assertUuidPathParam(agentId, 'agentId')}/versions`),
+    listAgentReleases: (agentId) =>
+      request('GET', `/api/agents/${assertUuidPathParam(agentId, 'agentId')}/releases`),
 
     /**
      * Create an isolated, strictly unactivated draft target agent (`release_state: "draft"`).
@@ -170,25 +220,36 @@ export function createEvolveClient({
     listEvalDatasets: () => request('GET', '/api/eval/datasets'),
     createEvalDataset: ({ name, description }) =>
       request('POST', '/api/eval/datasets', { name, description }),
-    listEvalCases: (datasetId) => request('GET', `/api/eval/datasets/${datasetId}/cases`),
+    listEvalCases: (datasetId) =>
+      request('GET', `/api/eval/datasets/${assertUuidPathParam(datasetId, 'datasetId')}/cases`),
     createEvalCase: (datasetId, evalCase) =>
-      request('POST', `/api/eval/datasets/${datasetId}/cases`, evalCase),
-    listDatasetEvalRuns: (datasetId) => request('GET', `/api/eval/datasets/${datasetId}/runs`),
+      request(
+        'POST',
+        `/api/eval/datasets/${assertUuidPathParam(datasetId, 'datasetId')}/cases`,
+        evalCase,
+      ),
+    listDatasetEvalRuns: (datasetId) =>
+      request('GET', `/api/eval/datasets/${assertUuidPathParam(datasetId, 'datasetId')}/runs`),
     listEvalRuns: () => request('GET', '/api/eval/runs'),
     listEvolveProposals: () => request('GET', '/api/eval/evolve-proposals'),
 
     // Autonomous Multi-Round Evolve Jobs (PR #117)
     listEvolveJobs: () => request('GET', '/api/evolve/jobs'),
     createEvolveJob: (payload) => request('POST', '/api/evolve/jobs', payload),
-    getEvolveJob: (jobId) => request('GET', `/api/evolve/jobs/${jobId}`),
+    getEvolveJob: (jobId) =>
+      request('GET', `/api/evolve/jobs/${assertUuidPathParam(jobId, 'jobId')}`),
     runEvolveJob: (jobId, { maxRoundsThisRun } = {}, { timeoutMs = 600_000 } = {}) =>
       request(
         'POST',
-        `/api/evolve/jobs/${jobId}/run`,
+        `/api/evolve/jobs/${assertUuidPathParam(jobId, 'jobId')}/run`,
         maxRoundsThisRun ? { max_rounds_this_run: maxRoundsThisRun } : {},
         { timeoutMs },
       ),
     cancelEvolveJob: (jobId, reason) =>
-      request('POST', `/api/evolve/jobs/${jobId}/cancel`, { reason }),
+      request(
+        'POST',
+        `/api/evolve/jobs/${assertUuidPathParam(jobId, 'jobId')}/cancel`,
+        { reason },
+      ),
   };
 }

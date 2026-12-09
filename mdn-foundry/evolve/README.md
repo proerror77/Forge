@@ -52,7 +52,7 @@ node mdn-foundry/evolve/run-crm-evolve.mjs --phase intake --objective minimize_c
 # 执行 Phase 2（沉默外联 Agent）真实 :8787 多轮 Evolve（严格非激活）
 node mdn-foundry/evolve/run-crm-evolve.mjs --phase outreach --objective minimize_cost --max-rounds 3 --min-quality 0.8
 
-# 独立 Gate 1 + Gate 4 回读验证指定 Job（同时核验 :4780 生产工作流未变更）
+# 独立 Gate 1 + Gate 4 回读验证指定 Job（默认相对固定生产基线核验 :4780 工作流未变更，亦支持 --expected-workflow-snapshot）
 node mdn-foundry/evolve/verify-readback.mjs --job-id <evolve-job-uuid> --check-foundry
 ```
 

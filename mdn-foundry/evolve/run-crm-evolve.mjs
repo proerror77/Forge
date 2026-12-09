@@ -3,9 +3,9 @@
  * Reproducible Autonomous Multi-Round CRM Agents Evolve Runner (Live :8787).
  *
  * Orchestrates:
- *   1. Pre-run :4780 workflow immutability snapshot (strictly read-only).
+ *   1. Pre-run :4780 workflow immutability snapshot (strictly read-only loopback).
  *   2. Real MDNCompany data extraction + peerFingerprint-grouped train/holdout split
- *      with mathematical 0-overlap proof.
+ *      with mathematical 0-overlap proof and zero post-hoc label leakage.
  *   3. Private runtime artifact archival under ~/.mdn-company/runtime/evolve-runs/<runTag>/
  *      (NEVER inside the Git workspace).
  *   4. Draft-only target agent + primary/holdout EvalDataset upload to local :8787.
@@ -13,6 +13,7 @@
  *      `POST /api/evolve/jobs/{id}/run` round-by-round -> `GET /api/evolve/jobs/{id}`).
  *   6. Independent Gate 1 + Gate 4 readback verification proving real provider execution,
  *      locked holdout pass, canonical candidate_digest, and strictly UNACTIVATED state.
+ *      Exits non-zero if ANY phase fails readback verification!
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -35,14 +36,97 @@ import {
 import { DEFAULT_SPLIT_SEED } from './splitter.mjs';
 import { verifyEvolveJobReadback } from './verify-readback.mjs';
 
+const VALID_OBJECTIVES = new Set([
+  'minimize_cost',
+  'minimize_latency',
+  'maximize_quality',
+  'balanced',
+]);
+
 function makeRunTag() {
-  const iso = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-  return iso;
+  return new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
 }
 
 function defaultRuntimeDir(runTag) {
   const home = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   return join(home, 'runtime', 'evolve-runs', runTag);
+}
+
+function parseBoundedInt(raw, flagName, min, max) {
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < min || num > max) {
+    throw new Error(`Invalid ${flagName} '${raw}': expected integer in [${min}, ${max}]`);
+  }
+  return num;
+}
+
+function parseBoundedFloat(raw, flagName, min, max) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min || num > max) {
+    throw new Error(`Invalid ${flagName} '${raw}': expected finite number in [${min}, ${max}]`);
+  }
+  return num;
+}
+
+export function parseCliArgs(argv) {
+  const opts = {
+    phase: 'both',
+    objective: 'minimize_cost',
+    maxRounds: 3,
+    minQualityScore: 0.8,
+    maxTrainCases: undefined,
+    maxHoldoutCases: undefined,
+    seed: DEFAULT_SPLIT_SEED,
+    outputJson: null,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const next = argv[i + 1];
+    if (arg === '--phase') {
+      if (!next) throw new Error('--phase requires a value (intake|outreach|both)');
+      opts.phase = next;
+      i += 1;
+    } else if (arg === '--objective') {
+      if (!next) throw new Error('--objective requires a value');
+      opts.objective = next;
+      i += 1;
+    } else if (arg === '--max-rounds') {
+      if (!next) throw new Error('--max-rounds requires a value');
+      opts.maxRounds = parseBoundedInt(next, '--max-rounds', 1, 50);
+      i += 1;
+    } else if (arg === '--min-quality') {
+      if (!next) throw new Error('--min-quality requires a value');
+      opts.minQualityScore = parseBoundedFloat(next, '--min-quality', 0.0, 1.0);
+      i += 1;
+    } else if (arg === '--max-train-cases') {
+      if (!next) throw new Error('--max-train-cases requires a value');
+      opts.maxTrainCases = parseBoundedInt(next, '--max-train-cases', 1, 50);
+      i += 1;
+    } else if (arg === '--max-holdout-cases') {
+      if (!next) throw new Error('--max-holdout-cases requires a value');
+      opts.maxHoldoutCases = parseBoundedInt(next, '--max-holdout-cases', 1, 50);
+      i += 1;
+    } else if (arg === '--seed') {
+      if (!next || !next.trim()) throw new Error('--seed requires a non-empty value');
+      opts.seed = next.trim();
+      i += 1;
+    } else if (arg === '--output-json') {
+      if (!next || !next.trim()) throw new Error('--output-json requires a path');
+      opts.outputJson = next;
+      i += 1;
+    } else {
+      throw new Error(`Unknown CLI argument: ${arg}`);
+    }
+  }
+  if (!['intake', 'outreach', 'both'].includes(opts.phase)) {
+    throw new Error(`Unsupported --phase '${opts.phase}': expected intake, outreach, or both`);
+  }
+  if (!VALID_OBJECTIVES.has(opts.objective)) {
+    throw new Error(
+      `Unsupported --objective '${opts.objective}': expected minimize_cost, minimize_latency, maximize_quality, or balanced`,
+    );
+  }
+  return opts;
 }
 
 async function uploadEvalSuite(evolveClient, name, description, cases) {
@@ -100,10 +184,17 @@ export async function runPhaseEvolve({
     `[evolve:${phase}] Split verified: full=${datasetBundle.fullSplitProof.trainRecordCount}/${datasetBundle.fullSplitProof.holdoutRecordCount} records (${datasetBundle.fullSplitProof.trainPeerCount}/${datasetBundle.fullSplitProof.holdoutPeerCount} peers, overlap=${datasetBundle.fullSplitProof.overlapPeerCount}); evalSubset=${datasetBundle.trainCases.length}/${datasetBundle.holdoutCases.length} cases (overlap=${datasetBundle.evalSubsetProof.overlapPeerCount})`,
   );
 
-  // Persist sanitized dataset bundle outside Git for auditability & local replay.
   mkdirSync(runtimeDir, { recursive: true });
-  const datasetPath = join(runtimeDir, `${phase}-dataset.json`);
-  writeFileSync(datasetPath, JSON.stringify(datasetBundle, null, 2), 'utf8');
+  writeFileSync(
+    join(runtimeDir, 'pre-workflow-snapshot.json'),
+    JSON.stringify({ preWorkflowSnapshot }, null, 2),
+    'utf8',
+  );
+  writeFileSync(
+    join(runtimeDir, `${phase}-dataset.json`),
+    JSON.stringify(datasetBundle, null, 2),
+    'utf8',
+  );
 
   console.error(`[evolve:${phase}] 2/5 Registering draft-only target agent & train/holdout suites on :8787...`);
   const agentName = `${target.agentName}-${runTag}`;
@@ -179,6 +270,7 @@ export async function runPhaseEvolve({
 
   console.error(`[evolve:${phase}] 5/5 Running independent Gate 1 + Gate 4 readback verification...`);
   const readback = await verifyEvolveJobReadback(evolveClient, job.id, {
+    requireWinner: true,
     rubricKind: phase,
     trainRubricMeta: datasetBundle.trainRubricMeta,
     holdoutRubricMeta: datasetBundle.holdoutRubricMeta,
@@ -207,61 +299,13 @@ export async function runPhaseEvolve({
   return aggregateSummary;
 }
 
-function parseCliArgs(argv) {
-  const opts = {
-    phase: 'both',
-    objective: 'minimize_cost',
-    maxRounds: 3,
-    minQualityScore: 0.8,
-    maxTrainCases: undefined,
-    maxHoldoutCases: undefined,
-    seed: DEFAULT_SPLIT_SEED,
-    outputJson: null,
-  };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const next = argv[i + 1];
-    if (arg === '--phase' && next) {
-      opts.phase = next;
-      i += 1;
-    } else if (arg === '--objective' && next) {
-      opts.objective = next;
-      i += 1;
-    } else if (arg === '--max-rounds' && next) {
-      opts.maxRounds = Number(next);
-      i += 1;
-    } else if (arg === '--min-quality' && next) {
-      opts.minQualityScore = Number(next);
-      i += 1;
-    } else if (arg === '--max-train-cases' && next) {
-      opts.maxTrainCases = Number(next);
-      i += 1;
-    } else if (arg === '--max-holdout-cases' && next) {
-      opts.maxHoldoutCases = Number(next);
-      i += 1;
-    } else if (arg === '--seed' && next) {
-      opts.seed = next;
-      i += 1;
-    } else if (arg === '--output-json' && next) {
-      opts.outputJson = next;
-      i += 1;
-    }
-  }
-  return opts;
-}
-
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (!['intake', 'outreach', 'both'].includes(opts.phase)) {
-    throw new Error(`Unsupported --phase '${opts.phase}': expected intake, outreach, or both`);
-  }
-
   const runTag = makeRunTag();
   const runtimeDir = defaultRuntimeDir(runTag);
   const foundryClient = createReadOnlyFoundryClient();
   const evolveClient = createEvolveClient();
 
-  // Pre-flight readiness checks (read-only)
   const [readyz, aifdeStatus, preWorkflowSnapshot] = await Promise.all([
     evolveClient.readyz(),
     foundryClient.aifdeStatus(),
@@ -315,6 +359,15 @@ async function main() {
     writeFileSync(opts.outputJson, JSON.stringify(finalReport, null, 2), 'utf8');
   }
   console.log(JSON.stringify(finalReport, null, 2));
+
+  // Fail closed with non-zero exit code if ANY phase failed Gate 1 / Gate 4 readback (P1-3)
+  const failedPhases = Object.entries(results)
+    .filter(([, r]) => r?.readback?.verified !== true)
+    .map(([phaseName, r]) => `${phaseName}: ${(r?.readback?.failures ?? ['unverified']).join('; ')}`);
+  if (failedPhases.length > 0) {
+    console.error(`[evolve] Readback verification FAILED:\n  - ${failedPhases.join('\n  - ')}`);
+    process.exit(1);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

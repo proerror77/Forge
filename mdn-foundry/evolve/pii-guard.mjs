@@ -1,8 +1,9 @@
 /**
  * Pure PII & Secret Sanitizer / Leakage Guard for MDNCompany CRM Evolve Harness.
  *
- * Ensures zero raw customer emails, phone numbers, WeChat IDs, Feishu open/chat IDs,
- * Chinese ID cards, bank cards, or API/bearer secrets leak into:
+ * Ensures zero raw customer emails, phone numbers (CN mobile/formatted/landline/E.164),
+ * WeChat IDs, Feishu open/chat IDs, Chinese ID cards, bank cards, or API/bearer secrets
+ * leak into:
  *   1. EvalCase payloads uploaded to local :8787 MDN-Agents Evolve runs
  *   2. Runtime snapshots stored under ~/.mdn-company/runtime/evolve-runs/
  *   3. Any Git-committed reports, fixtures, or source files under mdn-foundry/evolve/
@@ -12,7 +13,18 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const SENSITIVE_PATTERNS = Object.freeze([
-  { name: 'cn_mobile', re: /(?:^|[^\d])1[3-9]\d{9}(?:[^\d]|$)/ },
+  {
+    name: 'cn_mobile',
+    re: /(?:^|[^\dA-Za-z])(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?:[^\dA-Za-z]|$)/,
+  },
+  {
+    name: 'cn_landline',
+    re: /(?:^|[^\dA-Za-z])0\d{2,3}[-\s]\d{7,8}(?:[^\dA-Za-z]|$)/,
+  },
+  {
+    name: 'intl_phone',
+    re: /(?:^|[^\dA-Za-z])\+[1-9]\d{0,2}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?:[^\dA-Za-z]|$)/,
+  },
   { name: 'email', re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/ },
   {
     name: 'api_secret',
@@ -31,8 +43,15 @@ export const SENSITIVE_PATTERNS = Object.freeze([
   { name: 'feishu_id', re: /\b(?:ou|oc|on|om)_[0-9a-f]{16,}\b/i },
 ]);
 
+/**
+ * Deterministically pseudonymize a canonical peerFingerprint.
+ * Lowercases & trims before hashing; fails closed on missing/empty peerFingerprint.
+ */
 export function pseudonymizePeer(rawPeerFingerprint, salt = 'mdncompany-crm-evolve-v1') {
-  const normalized = String(rawPeerFingerprint ?? '').trim() || 'unknown-peer';
+  const normalized = String(rawPeerFingerprint ?? '').trim().toLowerCase();
+  if (!normalized) {
+    throw new Error('Missing or empty peerFingerprint: refusing to fabricate fallback peer key');
+  }
   const digest = crypto
     .createHash('sha256')
     .update(`${salt}::${normalized}`)
@@ -56,7 +75,18 @@ export function sanitizeText(raw, maxLen = 1200) {
     /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
     '[EMAIL_REDACTED]',
   );
-  text = text.replace(/(?<!\d)1[3-9]\d{9}(?!\d)/g, '[PHONE_REDACTED]');
+  text = text.replace(
+    /(?<![\dA-Za-z])(?:\+?86[\s-]?)?1[3-9]\d[\s-]?\d{4}[\s-]?\d{4}(?![\dA-Za-z])/g,
+    '[PHONE_REDACTED]',
+  );
+  text = text.replace(
+    /(?<![\dA-Za-z])0\d{2,3}[-\s]\d{7,8}(?![\dA-Za-z])/g,
+    '[PHONE_REDACTED]',
+  );
+  text = text.replace(
+    /(?<![\dA-Za-z])\+[1-9]\d{0,2}[\s.-]?\(?\d{2,4}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}(?![\dA-Za-z])/g,
+    '[PHONE_REDACTED]',
+  );
   text = text.replace(
     /(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)/g,
     '[ID_REDACTED]',
