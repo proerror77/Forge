@@ -71,6 +71,35 @@ const RECRUITING_COMMERCIAL_RE =
 const COMPANY_ENGINEERING_WORKSPACE_RE =
   /(?:^|\/)(?:Forge|Monday|eigo\d*|eigos|picky|b2|toc|mdn-foundry|mdn-company|mdn-agents)(?:\/|$)/i;
 
+export const FEISHU_TASK_GUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+const FEISHU_TASK_GUID_EMBEDDED_RE =
+  /(?:feishu:\/\/task\/|client\/todo\/(?:task|detail)\?[^\s]*?\bguid=|\bguid=)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i;
+
+export function extractFeishuTaskGuid(input) {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (FEISHU_TASK_GUID_RE.test(trimmed)) return trimmed.toLowerCase();
+    const embedded = trimmed.match(FEISHU_TASK_GUID_EMBEDDED_RE);
+    return embedded ? embedded[1].toLowerCase() : null;
+  }
+  const props = input.properties ?? input;
+  for (const field of [props.externalTaskId, props.taskId, props.sourceId, props.guid]) {
+    if (typeof field === 'string') {
+      const trimmed = field.trim();
+      if (FEISHU_TASK_GUID_RE.test(trimmed)) return trimmed.toLowerCase();
+    }
+  }
+  for (const textField of [props.description, props.notes, props.url]) {
+    if (typeof textField === 'string') {
+      const embedded = textField.match(FEISHU_TASK_GUID_EMBEDDED_RE);
+      if (embedded) return embedded[1].toLowerCase();
+    }
+  }
+  return null;
+}
+
 export function normalizeTitleFingerprint(raw) {
   return String(raw ?? '')
     .toLowerCase()
@@ -131,6 +160,7 @@ export function isTrackedInCompanyWorkItems(candidate, workItemIndex) {
 export function buildClosedTaskIndex(tasks = []) {
   const dedupeKeys = new Set();
   const taskIds = new Set();
+  const externalTaskIds = new Set();
   const titleFingerprints = new Set();
 
   for (const item of tasks ?? []) {
@@ -149,13 +179,21 @@ export function buildClosedTaskIndex(tasks = []) {
     if (dedupeKey) {
       dedupeKeys.add(dedupeKey);
     }
+    const extRaw = String(props.externalTaskId ?? '').trim();
+    if (extRaw) {
+      externalTaskIds.add(extRaw.toLowerCase());
+    }
+    const extractedGuid = extractFeishuTaskGuid(props);
+    if (extractedGuid) {
+      externalTaskIds.add(extractedGuid);
+    }
     const fp = normalizeTitleFingerprint(props.title ?? '');
     if (fp.length >= 2) {
       titleFingerprints.add(fp);
     }
   }
 
-  return { dedupeKeys, taskIds, titleFingerprints };
+  return { dedupeKeys, taskIds, externalTaskIds, titleFingerprints };
 }
 
 export function isClosedOrDroppedTask(candidate, closedTaskIndex) {
@@ -163,8 +201,12 @@ export function isClosedOrDroppedTask(candidate, closedTaskIndex) {
   const dedupeKey = String(candidate.dedupeKey ?? '').trim();
   const id = String(candidate.id ?? '').trim();
   const title = String(candidate.title ?? candidate.summary ?? '').trim();
+  const extRaw = String(candidate.externalTaskId ?? candidate.taskId ?? '').trim().toLowerCase();
+  const extractedGuid = extractFeishuTaskGuid(candidate);
 
   if (id && closedTaskIndex.taskIds?.has(id)) return true;
+  if (extRaw && closedTaskIndex.externalTaskIds?.has(extRaw)) return true;
+  if (extractedGuid && closedTaskIndex.externalTaskIds?.has(extractedGuid)) return true;
   if (dedupeKey) {
     if (closedTaskIndex.dedupeKeys?.has(dedupeKey)) return true;
     if (closedTaskIndex.taskIds?.has(`task-${dedupeKey}`)) return true;

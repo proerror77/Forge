@@ -3658,6 +3658,63 @@ async function executeBoundFeishuWorkItemCompletion({ workItem, guid }, { signal
   if (!await readCompletion()) throw new Error('飞书原任务未确认完成');
 }
 
+const COMPANY_CRM_TASK_HINT_RE =
+  /【微信查收确认】|\[(?:是否需做简报|简报制作|跟进草稿)|Pitch\s*Deck|定制简报|商机|外联|跟进|客户|\bCRM\b/i;
+
+export function resolveCompanyFeishuTasklistId(args = {}, { env = process.env } = {}) {
+  const cleanGuid = raw => {
+    const v = String(raw ?? '').trim().toLowerCase();
+    return FEISHU_TASK_GUID.test(v) ? v : null;
+  };
+  const personalGuid = cleanGuid(env?.MDN_PERSONAL_FEISHU_TASKLIST_GUID);
+  const crmGuid = cleanGuid(env?.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID);
+  const opsGuid = cleanGuid(env?.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID);
+
+  const explicit = String(args?.tasklistId ?? '').trim();
+  if (explicit) {
+    if (personalGuid && explicit.toLowerCase() === personalGuid) {
+      throw new Error('边界拦截：MDNCompany 禁止将公司任务写入个人飞书任务清单');
+    }
+    return explicit;
+  }
+
+  const kind = String(args?.tasklistKind ?? '').trim().toLowerCase();
+  if (kind === 'crm') return crmGuid && crmGuid !== personalGuid ? crmGuid : null;
+  if (kind === 'ops') return opsGuid && opsGuid !== personalGuid ? opsGuid : null;
+  if (String(args?.kind ?? '').trim() === 'external_distribution_release') {
+    return opsGuid && opsGuid !== personalGuid ? opsGuid : null;
+  }
+
+  const text = `${args?.summary ?? ''} ${args?.description ?? ''}`;
+  const preferred = COMPANY_CRM_TASK_HINT_RE.test(text) ? (crmGuid || opsGuid) : (opsGuid || crmGuid);
+  return preferred && preferred !== personalGuid ? preferred : null;
+}
+
+export function buildMdnFeishuTaskCliArgs(operation, args = {}, { idempotencyKey = '', env = process.env } = {}) {
+  if (operation === 'task_create') {
+    const cliArgs = [
+      'task', '+create', '--as', 'user',
+      '--summary', String(args.summary ?? ''),
+      '--idempotency-key', String(idempotencyKey ?? '').slice(0, 48),
+    ];
+    if (args.description) cliArgs.push('--description', String(args.description));
+    if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
+    const assignee = String(args.assignee ?? env?.MDN_SELF_FEISHU_USER_ID ?? '').trim();
+    if (assignee) cliArgs.push('--assignee', assignee);
+    const tasklistId = resolveCompanyFeishuTasklistId(args, { env });
+    if (tasklistId) cliArgs.push('--tasklist-id', tasklistId);
+    cliArgs.push('--format', 'json');
+    return cliArgs;
+  }
+  if (operation === 'task_complete') {
+    return ['task', '+complete', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+  }
+  if (operation === 'task_reopen') {
+    return ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+  }
+  throw new Error(`Unsupported MDN Feishu task operation: ${operation}`);
+}
+
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
   const { operation, args = {}, callback } = payload ?? {};
   const env = buildConnectorExecEnv();
@@ -3695,24 +3752,10 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       ];
       break;
     }
-    case 'task_create': {
-      cliArgs = [
-        'task', '+create', '--as', 'user',
-        '--summary', String(args.summary ?? ''),
-        '--idempotency-key', String(idempotencyKey ?? '').slice(0, 48),
-      ];
-      if (args.description) cliArgs.push('--description', String(args.description));
-      if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
-      if (args.tasklistId) cliArgs.push('--tasklist-id', String(args.tasklistId));
-      cliArgs.push('--format', 'json');
-      break;
-    }
-    case 'task_complete': {
-      cliArgs = ['task', '+complete', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
-      break;
-    }
+    case 'task_create':
+    case 'task_complete':
     case 'task_reopen': {
-      cliArgs = ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+      cliArgs = buildMdnFeishuTaskCliArgs(operation, args, { idempotencyKey, env });
       break;
     }
     case 'task_update': break;
@@ -3804,11 +3847,17 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     }
     const { stdout } = await execFileAsync('lark-cli', cliArgs, { env, timeout: 40_000, signal, maxBuffer: 8 * 1024 * 1024 });
     const parsed = parseJsonBestEffort(stdout);
+    if (parsed && parsed.ok === false) {
+      throw new Error(parsed?.error?.message || JSON.stringify(parsed.error || parsed));
+    }
+    const createdTaskGuid = parsed?.data?.task?.guid ?? parsed?.data?.guid ?? null;
+    if (operation === 'task_create' && !createdTaskGuid) {
+      throw new Error('Feishu task_create returned no task guid');
+    }
     const resourceId =
       parsed?.data?.event?.event_id ??
       parsed?.data?.event_id ??
-      parsed?.data?.task?.guid ??
-      parsed?.data?.guid ??
+      createdTaskGuid ??
       parsed?.data?.draft_id ??
       parsed?.data?.message_id ??
       parsed?.data?.document?.document_id ??
@@ -4575,8 +4624,14 @@ function proposeOutreachFollowUp({
         throw new Error('根据负责人沟通偏好，跟进邮件默认保持纯邮件异步沟通，禁止主动提议打电话/short call/quick call/jump on a call。请改为引导对方直接回复邮件交流后重新调用 ProposeOutreachFollowUp。');
       }
       const targetHint = recipientAddressOrChatId || p.targetRecipientHint || p.peerLabel;
+      const crmTasklistId = resolveCompanyFeishuTasklistId({ tasklistKind: 'crm' });
       const payloadObj = operation === 'task_create'
-        ? { summary: String(draftSubject), description: String(draftBody) }
+        ? {
+            summary: String(draftSubject),
+            description: String(draftBody),
+            tasklistKind: 'crm',
+            ...(crmTasklistId ? { tasklistId: crmTasklistId } : {}),
+          }
         : operation === 'im_send'
           ? { chatId: targetHint, text: String(draftBody) }
           : { to: [targetHint], subject: String(draftSubject), body: String(draftBody) };
@@ -6527,6 +6582,7 @@ function proposeExternalDistribution({
     const dedupeKey = `dist-${salesKey([fields.id, fields.channel, fields.draftRef]).slice(0, 24)}`;
     const dispatchId = makeExternalDispatchId(dedupeKey);
     const dispatchRef = ref('ExternalDispatch', dispatchId);
+    const opsTasklistId = resolveCompanyFeishuTasklistId({ tasklistKind: 'ops' });
     const payloadObj = {
       kind: 'external_distribution_release',
       distributionAssetId: fields.id,
@@ -6537,6 +6593,8 @@ function proposeExternalDistribution({
       targetPageUrl: pageRow.properties.url,
       utmCampaign: fields.utmCampaign ?? null,
       summary: draftSummary ?? fields.name,
+      tasklistKind: 'ops',
+      ...(opsTasklistId ? { tasklistId: opsTasklistId } : {}),
     };
 
     const existingDisp = await readIfExists(graph, dispatchRef);

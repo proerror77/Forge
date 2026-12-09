@@ -69,8 +69,9 @@ run_step() {
   fi
 }
 
-# 0. Exact Feishu task point reads; Foundry D1 owns the sync schedule, state and Action.
-if [[ -f "$MDN_COMPANY_HOME/state/feishu-task-inbound-allowlist.json" ]]; then
+# 0. Dynamic Feishu task completion check (defaults to all_linked open feishu_task WorkItems;
+#    honors optional feishu-task-inbound-allowlist.json mode/disabled); Foundry D1 owns schedule & Action.
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" ]]; then
   run_step "extract_feishu_task_completions" \
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" --task-completions-only || true
 fi
@@ -93,6 +94,12 @@ run_step "extract_pipeline_inputs" \
 if [[ -f "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" ]]; then
   run_step "bridge_personal_business_commitments" \
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" --apply || true
+fi
+
+# 2b. Bidirectional MDNCompany Feishu Task Sync (CRM/业务运营 tasklists <-> WorkItem + governed completion)
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/sync-feishu-tasks.mjs" ]]; then
+  run_step "sync_feishu_tasks" \
+    "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-feishu-tasks.mjs" --apply || true
 fi
 
 # 3. Reconcile any overdue backfilled OutreachThread silence via native CheckOutreachSilence

@@ -254,6 +254,12 @@ function parseAndValidateExternalPayload(
       throw new Error('self_notify 必须提供 text 或 markdown 内容');
     }
   }
+  if (operation === 'task_create' && parsed.assignee) {
+    const allowedUser = process.env.PERSONAL_SELF_FEISHU_USER_ID || SELF_FEISHU_USER_ID;
+    if (String(parsed.assignee).trim() !== allowedUser) {
+      throw new Error('Tier 1 task_create 仅允许指派给本人账号');
+    }
+  }
   if (expectedTier === 'tier1_auto') {
     if (!TIER1_SELF_OPERATIONS.has(operation)) {
       throw new Error(`操作 ${operation} 属于 Tier 2 涉他动作，必须走 StageExternalSync 人工审批`);
@@ -1718,6 +1724,9 @@ function cancelCommitmentImpl(
   });
 }
 
+const FEISHU_TASK_GUID_IN_TEXT_RE =
+  /(?:feishu:\/\/task\/|client\/todo\/(?:task|detail)\?[^\s]*?\bguid=|\bguid=)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/i;
+
 function createTaskImpl(
   {
     dedupeKey,
@@ -1726,6 +1735,7 @@ function createTaskImpl(
     status = 'todo',
     priority = 'normal',
     dueAt,
+    externalTaskId,
     sourceChannel = 'manual',
     accessScope = 'PRIVATE',
     matter,
@@ -1736,6 +1746,13 @@ function createTaskImpl(
   context,
 ) {
   const cleanTitle = assertNotCompanyPrefixed(title);
+  const extractedFromDesc =
+    !externalTaskId && sourceChannel === 'feishu_task' && typeof description === 'string'
+      ? description.match(FEISHU_TASK_GUID_IN_TEXT_RE)?.[1]?.toLowerCase()
+      : undefined;
+  const cleanExternalTaskId = externalTaskId
+    ? String(externalTaskId).trim()
+    : extractedFromDesc;
   const taskId = makeId('task-', dedupeKey);
   const taskRef = ref('Task', taskId);
 
@@ -1757,6 +1774,7 @@ function createTaskImpl(
             isOpen: !TASK_TERMINAL.has(status),
             priority,
             dueAt,
+            externalTaskId: cleanExternalTaskId,
             sourceChannel,
             accessScope,
           },
@@ -1773,6 +1791,7 @@ function createTaskImpl(
             description: description ?? prior.properties.description,
             priority: priority ?? prior.properties.priority,
             dueAt: dueAt ?? prior.properties.dueAt,
+            externalTaskId: cleanExternalTaskId ?? prior.properties.externalTaskId,
             accessScope: accessScope ?? prior.properties.accessScope,
           },
           context,
@@ -3712,6 +3731,40 @@ export async function applyGuardedPersonalCalendar(operation,args,idempotencyKey
   return {ok:true,data:{event_id:eventId}};
 }
 
+export function buildPersonalFeishuTaskCliArgs(operation, args = {}, { idempotencyKey = '', env = process.env } = {}) {
+  if (operation === 'task_create') {
+    const cliArgs = [
+      'task',
+      '+create',
+      '--as',
+      'user',
+      '--summary',
+      String(args.summary ?? ''),
+      '--idempotency-key',
+      String(idempotencyKey ?? '').slice(0, 48),
+    ];
+    if (args.description) cliArgs.push('--description', String(args.description));
+    if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
+    const assignee = String(
+      args.assignee ?? env?.PERSONAL_SELF_FEISHU_USER_ID ?? SELF_FEISHU_USER_ID,
+    ).trim();
+    if (assignee) cliArgs.push('--assignee', assignee);
+    const tasklistId = String(
+      args.tasklistId ?? env?.MDN_PERSONAL_FEISHU_TASKLIST_GUID ?? '',
+    ).trim();
+    if (tasklistId) cliArgs.push('--tasklist-id', tasklistId);
+    cliArgs.push('--format', 'json');
+    return cliArgs;
+  }
+  if (operation === 'task_complete') {
+    return ['task', '+complete', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+  }
+  if (operation === 'task_reopen') {
+    return ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+  }
+  throw new Error(`Unsupported personal Feishu task operation: ${operation}`);
+}
+
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
   const { operation, args = {}, callback } = payload ?? {};
   const env = buildConnectorExecEnv();
@@ -3777,28 +3830,10 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       ];
       break;
     }
-    case 'task_create': {
-      cliArgs = [
-        'task',
-        '+create',
-        '--as',
-        'user',
-        '--summary',
-        String(args.summary ?? ''),
-        '--idempotency-key',
-        String(idempotencyKey ?? '').slice(0, 48),
-      ];
-      if (args.description) cliArgs.push('--description', String(args.description));
-      if (args.dueAt || args.due) cliArgs.push('--due', String(args.dueAt ?? args.due));
-      if (args.tasklistId) cliArgs.push('--tasklist-id', String(args.tasklistId));
-      cliArgs.push('--format', 'json');
-      break;
-    }
+    case 'task_create':
     case 'task_complete':
-      cliArgs = ['task', '+complete', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
-      break;
     case 'task_reopen':
-      cliArgs = ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
+      cliArgs = buildPersonalFeishuTaskCliArgs(operation, args, { idempotencyKey, env });
       break;
     case 'mail_draft':
     case 'mail_send': {
@@ -3883,11 +3918,17 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       }
     };
     const parsed=guarded?await applyGuardedPersonalCalendar(operation,args,idempotencyKey,run):await run(cliArgs);
+    if (!guarded && parsed && parsed.ok === false) {
+      throw new Error(parsed?.error?.message || JSON.stringify(parsed.error || parsed));
+    }
+    const createdTaskGuid = parsed?.data?.task?.guid ?? parsed?.data?.guid ?? null;
+    if (operation === 'task_create' && !createdTaskGuid) {
+      throw new Error('Feishu task_create returned no task guid');
+    }
     const resourceId =
       parsed?.data?.event?.event_id ??
       parsed?.data?.event_id ??
-      parsed?.data?.task?.guid ??
-      parsed?.data?.guid ??
+      createdTaskGuid ??
       parsed?.data?.draft_id ??
       parsed?.data?.message_id ??
       parsed?.data?.document?.document_id ??
