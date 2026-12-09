@@ -82,14 +82,17 @@ const EXPECTED_V080_NEW_DATASOURCES = [
 const EXPECTED_CLASSIFIED_TARGETS = [
   ['Project', null],
   ['ProjectSummary', null],
-  ['CommunicationIntake', 'topicSummary'],
   ['ExternalDispatch', 'payloadJson'],
   ['CommercialMilestone', 'amount'],
   ['CommercialMilestone', 'invoiceRef'],
   ['CommercialMilestone', 'paymentEvidenceRef'],
   ['Person', 'channelRef'],
-  ['Evidence', 'notes'],
   ['Opportunity', 'amount'],
+];
+
+const EXPECTED_INTERNAL_SUMMARY_TARGETS = [
+  ['CommunicationIntake', 'topicSummary'],
+  ['Evidence', 'notes'],
 ];
 
 test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.1 SEO/GEO extension and classifications', async () => {
@@ -128,6 +131,16 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
     assert.equal(cls.sensitivity, 'CONFIDENTIAL');
     assert.ok(Array.isArray(cls.compartments) && cls.compartments.length > 0);
   }
+  for (const [typeName, propName] of EXPECTED_INTERNAL_SUMMARY_TARGETS) {
+    const obj = objByName.get(typeName);
+    assert.ok(obj, `Missing redacted summary type ${typeName}`);
+    const cls = obj.properties[propName]?.classification;
+    assert.ok(cls, `Missing INTERNAL classification on ${typeName}.${propName}`);
+    assert.equal(cls.sensitivity, 'INTERNAL');
+    assert.deepEqual(cls.compartments, []);
+  }
+  assert.ok(MDN_CLASSIFICATIONS.redactedSummary.sensitivity === 'INTERNAL');
+  assert.deepEqual(MDN_CLASSIFICATIONS.redactedSummary.compartments, []);
   assert.ok(MDN_CLASSIFICATIONS.communications.sensitivity === 'CONFIDENTIAL');
 
   // Verify every compiled FunctionType is bound in implementation.mjs

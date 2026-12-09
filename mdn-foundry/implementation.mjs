@@ -177,6 +177,28 @@ async function readIfExists(objects, targetRef) {
   }
 }
 
+async function replaceSingleLinkProjected(graph, linkType, navName, fromRef, nextTargetRef) {
+  if (!nextTargetRef) return;
+  const [exists] = await graph.queryAll({
+    type: nextTargetRef.type,
+    where: { id: nextTargetRef.id },
+    select: ['id'],
+  });
+  if (!exists) {
+    throw new Error(`Link target not found: ${nextTargetRef.type}:${nextTargetRef.id}`);
+  }
+  const existing = await graph.queryAll({
+    type: nextTargetRef.type,
+    from: { object: fromRef, link: navName },
+    select: ['id'],
+  });
+  for (const prev of existing) {
+    if (prev.ref.type === nextTargetRef.type && prev.ref.id === nextTargetRef.id) return;
+    await graph.unlink({ type: linkType, from: fromRef, to: prev.ref });
+  }
+  await link(graph, linkType, fromRef, nextTargetRef);
+}
+
 async function replaceSingleLink(graph, linkType, navName, fromRef, nextTargetRef) {
   if (!nextTargetRef) return;
   await graph.read(nextTargetRef);
@@ -1123,14 +1145,30 @@ function proposeCommunicationIntakeConsultation({
 
     let effectiveOpp = null;
     if (matchedOpportunity) {
-      effectiveOpp = await graph.read(matchedOpportunity);
-      await replaceSingleLink(graph, 'CommunicationIntakeOpportunity', 'matchedOpportunity', intake, effectiveOpp.ref);
+      const [foundOpp] = await graph.queryAll({
+        type: 'Opportunity',
+        where: { id: matchedOpportunity.id },
+        select: ['id', 'stage'],
+      });
+      if (!foundOpp) {
+        throw new Error(`关联商机不存在: ${matchedOpportunity.id}`);
+      }
+      effectiveOpp = foundOpp;
+      await replaceSingleLinkProjected(graph, 'CommunicationIntakeOpportunity', 'matchedOpportunity', intake, effectiveOpp.ref);
     } else {
-      const [existingOpp] = await graph.follow(intake, 'matchedOpportunity');
+      const [existingOpp] = await graph.queryAll({
+        type: 'Opportunity',
+        from: { object: intake, link: 'matchedOpportunity' },
+        select: ['id', 'stage'],
+      });
       effectiveOpp = existingOpp ?? null;
     }
 
-    const [ownerPerson] = await graph.follow(intake, 'ownerPerson');
+    const [ownerPerson] = await graph.queryAll({
+      type: 'Person',
+      from: { object: intake, link: 'ownerPerson' },
+      select: ['id', 'name'],
+    });
     const aipConfig = resolveAipDriverConfig();
     const effectiveNextAction = proposedNextAction?.trim() || p.proposedNextAction;
 
@@ -2455,11 +2493,22 @@ async function getCommunicationIntakeContext({ intake }, { objects }) {
   const p = row.properties;
   const [[org], [opp], [ev], [dec], allOrgs, allOpps] = await allOrSerial([
     () => objects.follow(intake, 'matchedOrganization'),
-    () => objects.follow(intake, 'matchedOpportunity'),
-    () => objects.follow(intake, 'emittedEvidence'),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      from: { object: intake, link: 'matchedOpportunity' },
+      select: ['id', 'name'],
+    }),
+    () => objects.queryAll({
+      type: 'Evidence',
+      from: { object: intake, link: 'emittedEvidence' },
+      select: ['id'],
+    }),
     () => objects.follow(intake, 'escalatedDecision'),
     () => objects.queryAll({ type: 'Organization' }),
-    () => objects.queryAll({ type: 'Opportunity' }),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      select: ['id', 'name', 'stage', 'nextAction'],
+    }),
   ]);
 
   const activeOpps = allOpps.filter(item => !OPPORTUNITY_TERMINAL_STAGES.has(item.properties.stage));
@@ -4332,22 +4381,35 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
   const row = await objects.read(thread);
   const [[org], [opp], [latestIntake], dispatches, salesAssets] = await allOrSerial([
     () => objects.follow(thread, 'organization'),
-    () => objects.follow(thread, 'opportunity'),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      from: { object: thread, link: 'opportunity' },
+      select: ['id', 'name', 'stage', 'nextAction', 'nextActionDue'],
+    }),
     () => objects.follow(thread, 'latestIntake'),
-    () => objects.follow(thread, 'externalDispatches'),
+    () => objects.queryAll({
+      type: 'ExternalDispatch',
+      from: { object: thread, link: 'externalDispatches' },
+      select: ['id', 'name', 'status', 'operation', 'targetSummary'],
+    }),
     () => objects.queryAll({ type: 'Asset' }),
   ]);
 
   let recentIntakes = [];
   const contactPool = [];
-  if (opp) {
-    const [pc] = await objects.follow(opp.ref, 'primaryContact').catch(() => []);
-    if (pc) contactPool.push(pc);
+  let effectiveOrg = org;
+  if (!effectiveOrg && opp) {
+    const oppOrgs = await batchFollow(objects, [opp], 'organization').catch(() => new Map());
+    effectiveOrg = oppOrgs.get(opp.ref.id)?.[0] ?? null;
   }
-  if (org) {
+  if (effectiveOrg) {
     const [orgIntakes, orgPeople] = await allOrSerial([
-      () => objects.follow(org.ref, 'communicationIntakes').catch(() => []),
-      () => objects.follow(org.ref, 'people').catch(() => []),
+      () => objects.follow(effectiveOrg.ref, 'communicationIntakes').catch(() => []),
+      () => objects.queryAll({
+        type: 'Person',
+        from: { object: effectiveOrg.ref, link: 'people' },
+        select: ['id', 'name', 'roleTitle', 'contactValidity'],
+      }).catch(() => []),
     ]);
     for (const p of orgPeople) {
       if (!contactPool.some(x => x.ref.id === p.ref.id)) contactPool.push(p);
@@ -4413,12 +4475,12 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
         : '对方使用中文沟通，请使用自然克制的中文撰写 draftSubject、draftBody 与 followUpStrategySummary。',
     },
     organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, customerStatus: org.properties.customerStatus ?? null, notes: org.properties.notes ?? null } : null,
-    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
     contacts: contactPool.map(c => ({
       id: c.ref.id,
       name: c.properties.name,
       roleTitle: c.properties.roleTitle ?? null,
-      channelRef: c.properties.channelRef ?? null,
+      channelRef: null,
       contactValidity: c.properties.contactValidity ?? null,
     })),
     crossChannelHint: {
@@ -4468,9 +4530,17 @@ function proposeOutreachFollowUp({
       throw new Error('跟进策略摘要包含未脱敏敏感信息，已拒绝写入');
     }
 
-    const [ownerPerson] = await graph.follow(thread, 'ownerPerson');
+    const [ownerPerson] = await graph.queryAll({
+      type: 'Person',
+      from: { object: thread, link: 'ownerPerson' },
+      select: ['id', 'name'],
+    });
     const [org] = await graph.follow(thread, 'organization');
-    const [opp] = await graph.follow(thread, 'opportunity');
+    const [opp] = await graph.queryAll({
+      type: 'Opportunity',
+      from: { object: thread, link: 'opportunity' },
+      select: ['id', 'stage', 'nextAction', 'nextActionDue'],
+    });
     if (!ownerPerson) throw new Error('外联线程缺少责任人 ownerPerson');
 
     const nowIso = new Date().toISOString();
@@ -4515,7 +4585,7 @@ function proposeOutreachFollowUp({
       const dedupeKey = `fu-${salesKey([row.ref.id, cadenceStage, attemptNum]).slice(0, 24)}`;
       const dispatchId = makeExternalDispatchId(dedupeKey);
       const dispatchRef = ref('ExternalDispatch', dispatchId);
-      const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+      const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId }, select: ['id'] });
       if (!priorDisp) {
         // Tier-2 HITL draft: status = 'pending_approval', ZERO deferEffect!
         await graph.create(dispatchRef, withCreateTimestamps({
@@ -4556,7 +4626,11 @@ function proposeOutreachFollowUp({
 async function validateOutreachFollowUpProposal({ thread }, { objects }) {
   const row = await objects.read(thread);
   const p = row.properties;
-  const dispatches = await objects.follow(thread, 'externalDispatches');
+  const dispatches = await objects.queryAll({
+    type: 'ExternalDispatch',
+    from: { object: thread, link: 'externalDispatches' },
+    select: ['id', 'status', 'governanceTier'],
+  });
   const hasStagedDispatch = dispatches.some(d => d.properties.status === 'pending_approval' && d.properties.governanceTier === 'tier2_hitl');
 
   let valid = true;
@@ -4830,7 +4904,11 @@ async function getSalesCollateralContext({ request }, { objects }) {
   const row = await objects.read(request);
   const [[org], [opp], [intake], [selectedTemplate], allAssets] = await allOrSerial([
     () => objects.follow(request, 'organization'),
-    () => objects.follow(request, 'opportunity'),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      from: { object: request, link: 'opportunity' },
+      select: ['id', 'name', 'stage', 'nextAction'],
+    }),
     () => objects.follow(request, 'sourceIntake'),
     () => objects.follow(request, 'templateAsset'),
     () => objects.queryAll({ type: 'Asset' }),
@@ -4866,7 +4944,7 @@ async function getSalesCollateralContext({ request }, { objects }) {
   return {
     request: { id: row.ref.id, ref: row.ref, ...row.properties },
     organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, notes: org.properties.notes ?? null } : null,
-    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: null, nextAction: opp.properties.nextAction ?? null } : null,
     sourceIntake: intake ? { id: intake.ref.id, channel: intake.properties.channel, topicSummary: intake.properties.topicSummary } : null,
     selectedTemplate: selectedTemplate ? { id: selectedTemplate.ref.id, ref: selectedTemplate.ref, name: selectedTemplate.properties.name, canonicalRef: selectedTemplate.properties.canonicalRef } : null,
     recentIntakes,
@@ -4901,9 +4979,17 @@ function proposeTailoredSalesCollateral({
       throw new Error('定制 Pitch Deck 摘要或标题包含未脱敏敏感信息，已拒绝写入');
     }
 
-    const [ownerPerson] = await graph.follow(request, 'ownerPerson');
+    const [ownerPerson] = await graph.queryAll({
+      type: 'Person',
+      from: { object: request, link: 'ownerPerson' },
+      select: ['id', 'name'],
+    });
     const [org] = await graph.follow(request, 'organization');
-    const [opp] = await graph.follow(request, 'opportunity');
+    const [opp] = await graph.queryAll({
+      type: 'Opportunity',
+      from: { object: request, link: 'opportunity' },
+      select: ['id', 'stage', 'nextAction'],
+    });
     if (!ownerPerson) throw new Error('定制物料需求单缺少 ownerPerson');
 
     let effectiveTemplate = null;
@@ -4972,7 +5058,7 @@ function proposeTailoredSalesCollateral({
     const dedupeKey = `deck-${salesKey([row.ref.id, delivId]).slice(0, 24)}`;
     const dispatchId = makeExternalDispatchId(dedupeKey);
     const dispatchRef = ref('ExternalDispatch', dispatchId);
-    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId }, select: ['id'] });
     if (!priorDisp) {
       await graph.create(dispatchRef, withCreateTimestamps({
         id: dispatchId,
@@ -5020,7 +5106,11 @@ async function validateSalesCollateralProposal({ request }, { objects }) {
   const p = row.properties;
   const [[deliv], [disp]] = await allOrSerial([
     () => objects.follow(request, 'deliverable'),
-    () => objects.follow(request, 'externalDispatch'),
+    () => objects.queryAll({
+      type: 'ExternalDispatch',
+      from: { object: request, link: 'externalDispatch' },
+      select: ['id', 'status', 'governanceTier'],
+    }),
   ]);
   const artifactExists = Boolean(p.generatedArtifactPath && existsSync(p.generatedArtifactPath));
   const hasDeliverable = Boolean(deliv);
@@ -5212,7 +5302,11 @@ async function getMeetingFollowThroughContext({ evidence }, { objects }) {
   const row = await objects.read(evidence);
   const [[linkedOrg], [linkedOpp], allAssets] = await allOrSerial([
     () => objects.follow(evidence, 'organization'),
-    () => objects.follow(evidence, 'opportunity'),
+    () => objects.queryAll({
+      type: 'Opportunity',
+      from: { object: evidence, link: 'opportunity' },
+      select: ['id', 'name', 'stage', 'nextAction', 'nextActionDue'],
+    }),
     () => objects.queryAll({ type: 'Asset' }),
   ]);
   let org = linkedOrg;
@@ -5222,7 +5316,11 @@ async function getMeetingFollowThroughContext({ evidence }, { objects }) {
   }
   let opp = linkedOpp;
   if (!opp && row.properties.matchedOpportunityId) {
-    const [found] = await objects.queryAll({ type: 'Opportunity', where: { id: row.properties.matchedOpportunityId } });
+    const [found] = await objects.queryAll({
+      type: 'Opportunity',
+      where: { id: row.properties.matchedOpportunityId },
+      select: ['id', 'name', 'stage', 'nextAction', 'nextActionDue'],
+    });
     if (found) opp = found;
   }
 
@@ -5244,7 +5342,7 @@ async function getMeetingFollowThroughContext({ evidence }, { objects }) {
   return {
     evidence: { id: row.ref.id, ref: row.ref, ...row.properties },
     organization: org ? { id: org.ref.id, ref: org.ref, name: org.properties.name, orgRole: org.properties.orgRole, industry: org.properties.industry ?? null, notes: org.properties.notes ?? null } : null,
-    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: opp.properties.amount ?? null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
+    opportunity: opp ? { id: opp.ref.id, ref: opp.ref, name: opp.properties.name, stage: opp.properties.stage, amount: null, nextAction: opp.properties.nextAction ?? null, nextActionDue: opp.properties.nextActionDue ?? null } : null,
     recentOrgEvidence,
     existingCollateral,
     salesCollateralAssets: allAssets
@@ -5285,16 +5383,25 @@ function proposePostMeetingFollowThrough({
         org = found;
       }
     }
-    let [opp] = await graph.follow(evidence, 'opportunity');
+    let [opp] = await graph.queryAll({
+      type: 'Opportunity',
+      from: { object: evidence, link: 'opportunity' },
+      select: ['id', 'stage', 'nextAction', 'nextActionDue'],
+    });
     if (!opp && p.matchedOpportunityId) {
-      const [found] = await graph.queryAll({ type: 'Opportunity', where: { id: p.matchedOpportunityId } });
+      const [found] = await graph.queryAll({
+        type: 'Opportunity',
+        where: { id: p.matchedOpportunityId },
+        select: ['id', 'stage', 'nextAction', 'nextActionDue'],
+      });
       if (found) {
         await link(graph, 'EvidenceOpportunity', evidence, found.ref);
         opp = found;
       }
     }
     const ownerPersonRef = ref('Person', 'person-sonic');
-    await graph.read(ownerPersonRef);
+    const [ownerPerson] = await graph.queryAll({ type: 'Person', where: { id: 'person-sonic' }, select: ['id'] });
+    if (!ownerPerson) throw new Error('缺少默认责任人 person-sonic');
 
     const nowIso = new Date().toISOString();
 
@@ -5360,7 +5467,7 @@ function proposePostMeetingFollowThrough({
     const dedupeKey = `mtg-${salesKey([row.ref.id, 'recap']).slice(0, 24)}`;
     const dispatchId = makeExternalDispatchId(dedupeKey);
     const dispatchRef = ref('ExternalDispatch', dispatchId);
-    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId } });
+    const [priorDisp] = await graph.queryAll({ type: 'ExternalDispatch', where: { id: dispatchId }, select: ['id'] });
     if (!priorDisp) {
       await graph.create(dispatchRef, withCreateTimestamps({
         id: dispatchId,
@@ -5390,7 +5497,11 @@ function proposePostMeetingFollowThrough({
 async function validatePostMeetingFollowThrough({ evidence }, { objects }) {
   const row = await objects.read(evidence);
   const p = row.properties;
-  const dispatches = await objects.queryAll({ type: 'ExternalDispatch', where: { sourceId: row.ref.id } });
+  const dispatches = await objects.queryAll({
+    type: 'ExternalDispatch',
+    where: { sourceId: row.ref.id },
+    select: ['id', 'status', 'governanceTier'],
+  });
   const hasStagedDispatch = dispatches.some(d => d.properties.status === 'pending_approval' && d.properties.governanceTier === 'tier2_hitl');
 
   let valid = true;
@@ -7772,23 +7883,34 @@ export function evaluateMdnCompanyRelease(model, bindings) {
   const sensitiveTypeChecks = [
     ['Project', null],
     ['ProjectSummary', null],
-    ['CommunicationIntake', 'topicSummary'],
     ['ExternalDispatch', 'payloadJson'],
     ['CommercialMilestone', 'amount'],
     ['CommercialMilestone', 'invoiceRef'],
     ['CommercialMilestone', 'paymentEvidenceRef'],
     ['Person', 'channelRef'],
-    ['Evidence', 'notes'],
     ['Opportunity', 'amount'],
   ];
+  const internalRedactedSummaryChecks = [
+    ['CommunicationIntake', 'topicSummary'],
+    ['Evidence', 'notes'],
+  ];
   const objMap = new Map((doc.objectTypes ?? []).map(o => [o.apiName, o]));
-  const missingClassifications = sensitiveTypeChecks
-    .filter(([typeName, propName]) => {
-      const obj = objMap.get(typeName);
-      const cls = propName ? obj?.properties?.[propName]?.classification : obj?.classification;
-      return !cls || !['CONFIDENTIAL', 'RESTRICTED'].includes(cls.sensitivity);
-    })
-    .map(([t, p]) => (p ? `${t}.${p}` : t));
+  const missingClassifications = [
+    ...sensitiveTypeChecks
+      .filter(([typeName, propName]) => {
+        const obj = objMap.get(typeName);
+        const cls = propName ? obj?.properties?.[propName]?.classification : obj?.classification;
+        return !cls || !['CONFIDENTIAL', 'RESTRICTED'].includes(cls.sensitivity);
+      })
+      .map(([t, p]) => (p ? `${t}.${p}` : t)),
+    ...internalRedactedSummaryChecks
+      .filter(([typeName, propName]) => {
+        const obj = objMap.get(typeName);
+        const cls = obj?.properties?.[propName]?.classification;
+        return !cls || cls.sensitivity !== 'INTERNAL' || (Array.isArray(cls.compartments) && cls.compartments.length > 0);
+      })
+      .map(([t, p]) => `${t}.${p}(expected INTERNAL)`),
+  ];
 
   const seoGeoObjects = ['WebPage', 'BuyerIntentCluster', 'GeoCitationRun', 'DistributionAsset', 'GrowthHypothesis'];
   const missingSeoGeoObjects = seoGeoObjects.filter(n => !objNames.has(n));
@@ -7862,7 +7984,7 @@ export function evaluateMdnCompanyRelease(model, bindings) {
         passed: missingClassifications.length === 0,
         detail: missingClassifications.length
           ? `Unclassified sensitive targets: ${missingClassifications.join(', ')}`
-          : `All ${sensitiveTypeChecks.length} sensitive types/properties classified`,
+          : `All ${sensitiveTypeChecks.length} CONFIDENTIAL targets + ${internalRedactedSummaryChecks.length} INTERNAL redacted summaries classified`,
       },
       {
         name: 'seo_geo_v080_domain_actions_and_guards_present',
