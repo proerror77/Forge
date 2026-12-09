@@ -698,7 +698,32 @@ async function canAdvanceOpportunityStage({ opportunity, stage }, { objects }) {
 
 function advanceOpportunityStage({ opportunity, expectedRevision, ...updates }, context) {
   return context.edit(opportunity, async graph => {
+    const existing = await graph.read(opportunity);
+    const prevProps = existing?.properties ? { ...existing.properties } : {};
     await graph.edit(opportunity, expectedRevision, withUpdatedAt(updates));
+    const invocationId = prevProps.lastMlComputeInvocationId;
+    const nextStage = updates.stage;
+    if (
+      invocationId &&
+      ['qualified', 'proposal', 'negotiation', 'won', 'lost'].includes(nextStage) &&
+      prevProps.stage !== nextStage
+    ) {
+      enqueueMlComputeOutcomeEffect(context, {
+        invocationId,
+        actualValue: nextStage === 'lost' ? 0 : 1,
+        outcomeLabel: `opportunity_stage_${nextStage}`,
+        priorProbability: prevProps.mlEngagementProb,
+        linkedObjectType: 'Opportunity',
+        linkedObjectId: opportunity.id,
+        observedAt: nowIso(context),
+        metadata: {
+          sourceAction: 'AdvanceOpportunityStage',
+          previousStage: prevProps.stage ?? null,
+          nextStage,
+          priorPriorityScore: prevProps.mlPriorityScore ?? null,
+        },
+      });
+    }
   });
 }
 
@@ -759,6 +784,32 @@ async function submitCrmSalesSignal(input, context) {
       { type: 'EvidenceSalesOwner', from: evidence, to: ownerPerson },
       opportunity && { type: 'EvidenceOpportunity', from: evidence, to: opportunity },
     ]);
+    // Wire real ML outcome feedback when a scored CommunicationIntake converts to a formal sales signal
+    const matchingIntakes = await graph.queryAll({
+      type: 'CommunicationIntake',
+      where: { sourceId },
+    }).catch(() => []);
+    for (const ci of matchingIntakes) {
+      const invocationId = ci?.properties?.lastMlComputeInvocationId;
+      if (invocationId && (!ci.properties.channel || ci.properties.channel === sourceSystem || sourceSystem === 'crm_sales_signal')) {
+        enqueueMlComputeOutcomeEffect(context, {
+          invocationId,
+          actualValue: 1,
+          outcomeLabel: 'sales_signal_submitted',
+          priorProbability: ci.properties.mlCalibratedProbability,
+          linkedObjectType: 'CommunicationIntake',
+          linkedObjectId: ci.ref.id,
+          observedAt: nowIso(context),
+          metadata: {
+            sourceAction: 'SubmitCrmSalesSignal',
+            evidenceId: evidence.id,
+            opportunityId: opportunity?.id ?? null,
+            priorPriorityScore: ci.properties.mlPriorityScore ?? null,
+          },
+        });
+        break;
+      }
+    }
   });
 }
 
@@ -861,7 +912,7 @@ function triageCommunicationIntake({ intake }, context) {
         sourceSystem: p.channel,
         sourceId: p.sourceId,
         occurredAt: p.occurredAt,
-      });
+      }, context, 'TriageCommunicationIntake');
     };
 
     // Case A: archived_noise (v0.5.0 Zero-Noise Triage Gate)
@@ -1663,6 +1714,24 @@ function dismissCommunicationIntake({
         status: 'decided', decisionOutcome: outcome, rationale: '操作者核对后明确归类',
         decidedAt: ts, decidedBy: actorId(context), updatedAt: ts,
       }));
+    }
+    const invocationId = intakeRow?.properties?.lastMlComputeInvocationId;
+    if (invocationId) {
+      enqueueMlComputeOutcomeEffect(context, {
+        invocationId,
+        actualValue: 0,
+        outcomeLabel: privateOnly ? 'dismissed_private_only' : 'dismissed_no_action',
+        priorProbability: intakeRow.properties.mlCalibratedProbability,
+        linkedObjectType: 'CommunicationIntake',
+        linkedObjectId: intake.id,
+        decisionId: decision.id,
+        observedAt: ts,
+        metadata: {
+          sourceAction: 'DismissCommunicationIntake',
+          disposition,
+          priorPriorityScore: intakeRow.properties.mlPriorityScore ?? null,
+        },
+      });
     }
   });
 }
@@ -4132,7 +4201,7 @@ async function reconcileOutreachThreadInGraph(graph, {
   sourceSystem,
   sourceId,
   occurredAt,
-}) {
+}, context = null, sourceAction = 'UpsertOutreachThread') {
   const threadId = 'outreach-' + salesKey([channel, threadRef]).slice(0, 20);
   const threadObjRef = ref('OutreachThread', threadId);
   const nowIso = occurredAt || new Date().toISOString();
@@ -4239,6 +4308,31 @@ async function reconcileOutreachThreadInGraph(graph, {
     }
   };
 
+  const maybeEmitOutreachMlOutcome = async (prevState, nextState) => {
+    if (!context || (nextState !== 'replied' && nextState !== 'closed') || nextState === prevState) return;
+    const oppRef = opportunity || (await graph.follow(threadObjRef, 'opportunity').catch(() => []))[0]?.ref;
+    if (!oppRef) return;
+    const oppRow = await graph.read(oppRef).catch(() => null);
+    const invocationId = oppRow?.properties?.lastMlComputeInvocationId;
+    if (!invocationId) return;
+    enqueueMlComputeOutcomeEffect(context, {
+      invocationId,
+      actualValue: nextState === 'replied' ? 1 : 0,
+      outcomeLabel: nextState === 'replied' ? 'outreach_replied' : 'outreach_closed',
+      priorProbability: oppRow.properties.mlEngagementProb,
+      linkedObjectType: 'Opportunity',
+      linkedObjectId: oppRef.id,
+      observedAt: nowIso,
+      metadata: {
+        sourceAction,
+        outreachThreadId: threadId,
+        previousReplyState: prevState ?? null,
+        nextReplyState: nextState,
+        priorPriorityScore: oppRow.properties.mlPriorityScore ?? null,
+      },
+    });
+  };
+
   if (!prior) {
     await graph.create(threadObjRef, withCreateTimestamps(compact({
       id: threadId,
@@ -4270,9 +4364,11 @@ async function reconcileOutreachThreadInGraph(graph, {
       latestIntake && { type: 'OutreachThreadLatestIntake', from: threadObjRef, to: latestIntake },
     ]);
     await reconcileCrossChannelReplies();
+    await maybeEmitOutreachMlOutcome(null, replyState);
     return threadObjRef;
   }
 
+  const prevReplyState = prior.properties?.replyState ?? null;
   await graph.edit(threadObjRef, prior.revision, withUpdatedAt({
     name: safeName,
     peerLabel: String(peerLabel).slice(0, 200),
@@ -4298,6 +4394,7 @@ async function reconcileOutreachThreadInGraph(graph, {
     await replaceSingleLink(graph, 'OutreachThreadLatestIntake', 'latestIntake', threadObjRef, latestIntake);
   }
   await reconcileCrossChannelReplies();
+  await maybeEmitOutreachMlOutcome(prevReplyState, replyState);
   return threadObjRef;
 }
 
@@ -4305,7 +4402,7 @@ function upsertOutreachThread(params, context) {
   const threadId = 'outreach-' + salesKey([params.channel, params.threadRef]).slice(0, 20);
   const threadObjRef = ref('OutreachThread', threadId);
   return context.edit(threadObjRef, async graph => {
-    await reconcileOutreachThreadInGraph(graph, params);
+    await reconcileOutreachThreadInGraph(graph, params, context, 'UpsertOutreachThread');
   });
 }
 
@@ -7397,6 +7494,446 @@ export async function embedTextExternal({ text }, context = {}) {
   throw lastError ?? new Error('Embedding request failed');
 }
 
+// ---------------------------------------------------------------------------
+// Dual-Track ML Priority Scoring (`ctx.compute.invoke`) & Outcome Feedback Loop
+// Self-contained in implementation.mjs (single-file Foundry installation contract)
+// ---------------------------------------------------------------------------
+
+const ML_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ML_BOSS_RE = /boss|直聘/i;
+const ML_INTERVIEW_TEXT_RE = /面试|求职|应聘|薪资|入职|转正|offer|简历|hc|岗位面试/i;
+const ML_INTERVIEW_ORG_CHANNELS = new Set(['招聘/面试', '邮件/招聘接触']);
+
+function scrubMlPiiText(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, ' __EMAIL__ ')
+    .replace(/https?:\/\/[^\s)>"']+/gi, ' __URL__ ')
+    .replace(/\bwxid_[A-Za-z0-9_-]{4,}\b/gi, ' __WXID__ ')
+    .replace(/(?:\+?\d{1,3}[\s-]?)?(?:1[3-9]\d{9}|\d{3,4}[\s-]\d{7,8})/g, ' __PHONE__ ')
+    .replace(/\b\d{7,}\b/g, ' __NUM__ ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function mlDiffHours(laterIso, earlierIso) {
+  const a = Date.parse(laterIso || '');
+  const b = Date.parse(earlierIso || '');
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return Math.max(0, (a - b) / 3_600_000);
+}
+
+function classifyMlOpportunitySegment(oppProps, orgProps, contextText) {
+  const stage = String(oppProps.stage || 'lead');
+  const sourceSystem = String(oppProps.sourceSystem || '');
+  const pipelineTrack = oppProps.pipelineTrack ?? null;
+  const opportunityType = oppProps.opportunityType ?? null;
+  const orgSourceChannel = orgProps?.sourceChannel ?? null;
+  const combined = `${orgSourceChannel || ''} ${contextText || ''}`;
+  const hasBoss = ML_BOSS_RE.test(combined);
+  const isInterviewChannel = Boolean(orgSourceChannel && ML_INTERVIEW_ORG_CHANNELS.has(orgSourceChannel));
+  const hasInterviewText = ML_INTERVIEW_TEXT_RE.test(contextText || '');
+
+  if (
+    stage === 'lost' &&
+    (isInterviewChannel || (sourceSystem === 'operation_forge_crm' && (hasBoss || hasInterviewText)))
+  ) {
+    return {
+      commercialSegment: hasBoss ? 'historical_boss_interview_lost' : 'historical_interview_lost',
+      isHistoricalJobInterviewLost: true,
+      isRecruitingPipeline: false,
+    };
+  }
+  if (opportunityType === 'recruiting' || (pipelineTrack === 'internal_other' && sourceSystem === 'social_job_leads')) {
+    return {
+      commercialSegment: 'recruiting_pipeline',
+      isHistoricalJobInterviewLost: false,
+      isRecruitingPipeline: true,
+    };
+  }
+  return {
+    commercialSegment: 'b2b_commercial',
+    isHistoricalJobInterviewLost: false,
+    isRecruitingPipeline: false,
+  };
+}
+
+async function buildIntakeComputePayloadFromGraph(objects, intakeRef) {
+  const row = await objects.read(intakeRef);
+  const p = row.properties || {};
+
+  let [matchedOrg] = await objects.follow(intakeRef, 'matchedOrganization').catch(() => []);
+  if (!matchedOrg && p.matchedOrganizationId) {
+    [matchedOrg] = await objects.queryAll({ type: 'Organization', where: { id: p.matchedOrganizationId } }).catch(() => []);
+  }
+  let [matchedOpp] = await objects.follow(intakeRef, 'matchedOpportunity').catch(() => []);
+  if (!matchedOpp && p.matchedOpportunityId) {
+    [matchedOpp] = await objects.queryAll({ type: 'Opportunity', where: { id: p.matchedOpportunityId } }).catch(() => []);
+  }
+
+  // Strictly point-in-time prior peer activity (ts_prior < current occurredAt; zero post-triage fields)
+  const occurredAt = p.occurredAt || p.recordedAt || p.updatedAt || null;
+  const currentTsMs = Number.isFinite(Date.parse(occurredAt || '')) ? Date.parse(occurredAt) : null;
+  let priorPeerMessageCount = 0;
+  let priorSellerCount = 0;
+  let priorInboundCount = 0;
+  let latestPriorTsMs = 0;
+  let priorPeerHasOrgLink = false;
+  let priorPeerHasOppLink = false;
+
+  if (p.peerFingerprint && currentTsMs !== null) {
+    const peerRows = await objects.queryAll({
+      type: 'CommunicationIntake',
+      where: { peerFingerprint: p.peerFingerprint },
+    }).catch(() => []);
+    for (const r of peerRows) {
+      if (r.ref?.id === intakeRef.id) continue;
+      const rp = r.properties || {};
+      const rTs = Date.parse(rp.occurredAt || rp.recordedAt || rp.updatedAt || '');
+      if (!Number.isFinite(rTs) || rTs >= currentTsMs) continue;
+      priorPeerMessageCount += 1;
+      if (rp.sellerSide) priorSellerCount += 1;
+      if (rp.direction === 'inbound' || rp.direction === 'bidirectional' || rp.lastInboundAt) {
+        priorInboundCount += 1;
+      }
+      if (rTs > latestPriorTsMs) latestPriorTsMs = rTs;
+      if (rp.matchedOrganizationId) priorPeerHasOrgLink = true;
+      if (rp.matchedOpportunityId) priorPeerHasOppLink = true;
+    }
+  }
+
+  const lastInboundAt = p.lastInboundAt ?? null;
+  const lastOutboundAt = p.lastOutboundAt ?? null;
+  const inMs = Date.parse(lastInboundAt || '');
+  const outMs = Date.parse(lastOutboundAt || '');
+  const inboundAfterOutbound = Number.isFinite(inMs) && (!Number.isFinite(outMs) || inMs >= outMs);
+
+  return {
+    intakeId: intakeRef.id,
+    channel: String(p.channel || 'unknown'),
+    direction: p.direction ?? null,
+    relationshipClass: String(p.relationshipClass || 'unknown'),
+    sellerSide: Boolean(p.sellerSide),
+    replyState: p.replyState ?? null,
+    collateralIntent: p.collateralIntent ?? null,
+    occurredAt,
+    lastInboundAt,
+    lastOutboundAt,
+    topicSummary: scrubMlPiiText(p.topicSummary || ''),
+    hasMatchedOrganization: Boolean(matchedOrg || p.matchedOrganizationId),
+    hasMatchedOpportunity: Boolean(matchedOpp || p.matchedOpportunityId),
+    matchedOrgRole: matchedOrg?.properties?.orgRole ?? null,
+    matchedOrgCustomerStatus: matchedOrg?.properties?.customerStatus ?? null,
+    matchedOppStage: matchedOpp?.properties?.stage ?? null,
+    priorPeerMessageCount,
+    priorPeerSellerSideRate:
+      priorPeerMessageCount > 0 ? (priorSellerCount + 1) / (priorPeerMessageCount + 2) : 0.5,
+    priorPeerInboundRate:
+      priorPeerMessageCount > 0 ? (priorInboundCount + 1) / (priorPeerMessageCount + 2) : 0.5,
+    hoursSincePriorPeerMessage:
+      latestPriorTsMs > 0 && currentTsMs !== null ? Math.max(0, (currentTsMs - latestPriorTsMs) / 3_600_000) : null,
+    priorPeerHasOrgLink,
+    priorPeerHasOppLink,
+    inboundLagHours: mlDiffHours(occurredAt, lastInboundAt),
+    outboundLagHours: mlDiffHours(occurredAt, lastOutboundAt),
+    inboundAfterOutbound,
+    unansweredInboundHours: inboundAfterOutbound ? mlDiffHours(occurredAt, lastInboundAt) : null,
+    hasProjectKey: Boolean(p.projectKey && String(p.projectKey).trim()),
+  };
+}
+
+async function buildOpportunityComputePayloadFromGraph(objects, oppRef, context) {
+  const row = await objects.read(oppRef);
+  const p = row.properties || {};
+
+  const [orgs, threads, intakes, evidences] = await allOrSerial([
+    () => objects.follow(oppRef, 'organization').catch(() => []),
+    () => objects.follow(oppRef, 'outreachThreads').catch(() => []),
+    () => objects.follow(oppRef, 'communicationIntakes').catch(() => []),
+    () => objects.follow(oppRef, 'evidences').catch(() => []),
+  ]);
+
+  const orgProps = orgs[0]?.properties || null;
+  const evText = evidences.map(e => `${e.properties?.name || ''} ${e.properties?.notes || ''}`).join(' ');
+  const contextText = scrubMlPiiText(`${p.name || ''} ${p.nextAction || ''} ${evText}`).slice(0, 1200);
+  const seg = classifyMlOpportunitySegment(p, orgProps, contextText);
+
+  let outreachRepliedCount = 0;
+  let outreachClosedCount = 0;
+  let outreachFollowUpDueCount = 0;
+  let outreachTransitionCount = 0;
+  let outreachReplyTransitionCount = 0;
+  let outreachBidirectionalCount = 0;
+  const channels = new Set();
+  const touchTimestamps = [p.occurredAt, p.updatedAt].filter(Boolean);
+
+  for (const th of threads) {
+    const tp = th.properties || {};
+    const thLogs = await objects.queryAll({
+      type: 'OutreachThreadStateLog',
+      where: { processId: th.ref.id },
+    }).catch(() => []);
+    const replyLogs = thLogs.filter(l => l.properties?.newState === 'replied').length;
+    outreachTransitionCount += thLogs.length;
+    outreachReplyTransitionCount += replyLogs;
+    if (tp.replyState === 'replied' || replyLogs > 0) outreachRepliedCount += 1;
+    if (tp.replyState === 'closed') outreachClosedCount += 1;
+    if (tp.replyState === 'follow_up_due') outreachFollowUpDueCount += 1;
+    if (tp.direction === 'bidirectional') outreachBidirectionalCount += 1;
+    if (tp.channel) channels.add(tp.channel);
+    if (tp.lastInboundAt) touchTimestamps.push(tp.lastInboundAt);
+    if (tp.lastOutboundAt) touchTimestamps.push(tp.lastOutboundAt);
+    if (tp.updatedAt) touchTimestamps.push(tp.updatedAt);
+  }
+
+  let linkedSellerSideIntakeCount = 0;
+  for (const ci of intakes) {
+    const cip = ci.properties || {};
+    if (cip.sellerSide) linkedSellerSideIntakeCount += 1;
+    if (cip.channel) channels.add(cip.channel);
+    if (cip.occurredAt) touchTimestamps.push(cip.occurredAt);
+  }
+  for (const ev of evidences) {
+    if (ev.properties?.occurredAt) touchTimestamps.push(ev.properties.occurredAt);
+  }
+
+  const nowMs = Date.parse(nowIso(context));
+  const validMs = touchTimestamps.map(t => Date.parse(t)).filter(Number.isFinite);
+  const lastTouchMs = validMs.length ? Math.max(...validMs) : null;
+  const createdMs = Date.parse(p.occurredAt || p.recordedAt || '');
+
+  const amountNum = p.amount !== null && p.amount !== undefined && Number.isFinite(Number(p.amount))
+    ? Number(p.amount)
+    : null;
+  const amountUsdApprox = amountNum === null
+    ? null
+    : (String(p.currency || '').toUpperCase() === 'CNY' ? amountNum / 7.2 : amountNum);
+
+  return {
+    opportunityId: oppRef.id,
+    stage: String(p.stage || 'lead'),
+    pipelineTrack: p.pipelineTrack ?? null,
+    opportunityType: p.opportunityType ?? null,
+    sourceSystem: p.sourceSystem ?? null,
+    pricingStatus: p.pricingStatus ?? null,
+    confirmationState: p.confirmationState ?? null,
+    salesFollowUpOwned: Boolean(p.salesFollowUpOwned),
+    hasAmount: amountNum !== null,
+    amountUsdApprox,
+    hasNextAction: Boolean(p.nextAction && String(p.nextAction).trim()),
+    hasNextActionDue: Boolean(p.nextActionDue && String(p.nextActionDue).trim()),
+    orgRole: orgProps?.orgRole ?? null,
+    orgCustomerStatus: orgProps?.customerStatus ?? null,
+    orgSourceChannel: orgProps?.sourceChannel ?? null,
+    commercialSegment: seg.commercialSegment,
+    isHistoricalJobInterviewLost: seg.isHistoricalJobInterviewLost,
+    isRecruitingPipeline: seg.isRecruitingPipeline,
+    outreachThreadCount: threads.length,
+    outreachRepliedCount,
+    outreachClosedCount,
+    outreachFollowUpDueCount,
+    outreachTransitionCount,
+    outreachReplyTransitionCount,
+    outreachBidirectionalCount,
+    outreachChannels: [...channels].sort(),
+    linkedIntakeCount: intakes.length,
+    linkedSellerSideIntakeCount,
+    linkedEvidenceCount: evidences.length,
+    daysSinceLastTouch: lastTouchMs !== null && Number.isFinite(nowMs) ? Math.max(0, (nowMs - lastTouchMs) / 86_400_000) : null,
+    ageDays: Number.isFinite(createdMs) && Number.isFinite(nowMs) ? Math.max(0, (nowMs - createdMs) / 86_400_000) : null,
+    contextText,
+  };
+}
+
+async function scoreCommunicationIntakePriority(
+  { intake, endpointName = 'crm_intake_priority_scorer', version, idempotencyKey },
+  context,
+) {
+  if (!context?.compute || typeof context.compute.invoke !== 'function') {
+    throw new Error('Foundry context.compute.invoke() bridge is unavailable in this runtime');
+  }
+  const input = await buildIntakeComputePayloadFromGraph(context.objects, intake);
+  const invocation = await context.compute.invoke(endpointName, input, compact({ version, idempotencyKey }));
+  if (invocation?.status !== 'succeeded' || !invocation?.result || typeof invocation.result !== 'object') {
+    throw new Error(
+      `Compute endpoint "${endpointName}" invocation failed (status=${invocation?.status ?? 'unknown'}): ${invocation?.error || 'no result'}`,
+    );
+  }
+  const r = invocation.result;
+  return {
+    intakeId: intake.id,
+    computeInvocationId: String(invocation.invocationId || invocation.id),
+    endpointId: String(invocation.endpointId || ''),
+    endpointRid: String(invocation.endpointRid || ''),
+    modelName: String(r.modelName || invocation.modelName || 'crm-intake-priority-scorer'),
+    modelVersion: String(r.modelVersion || invocation.modelVersion || '1.0.0'),
+    artifactDigest: String(r.artifactDigest || invocation.modelArtifactDigest || ''),
+    calibratedProbability: Number(r.calibratedProbability),
+    rawProbability: Number(r.rawProbability ?? r.calibratedProbability),
+    priorityScore: Number(r.priorityScore),
+    recommendedTriageLane: String(r.recommendedTriageLane),
+    decisionThreshold: Number(r.decisionThreshold ?? 0.5),
+    topAttributions: Array.isArray(r.topAttributions) ? r.topAttributions : [],
+    durationMs: Number(invocation.durationMs ?? r.latencyMs ?? 0),
+  };
+}
+
+async function scoreOpportunityPriority(
+  { opportunity, endpointName = 'crm_opportunity_priority_scorer', version, idempotencyKey },
+  context,
+) {
+  if (!context?.compute || typeof context.compute.invoke !== 'function') {
+    throw new Error('Foundry context.compute.invoke() bridge is unavailable in this runtime');
+  }
+  const input = await buildOpportunityComputePayloadFromGraph(context.objects, opportunity, context);
+  const invocation = await context.compute.invoke(endpointName, input, compact({ version, idempotencyKey }));
+  if (invocation?.status !== 'succeeded' || !invocation?.result || typeof invocation.result !== 'object') {
+    throw new Error(
+      `Compute endpoint "${endpointName}" invocation failed (status=${invocation?.status ?? 'unknown'}): ${invocation?.error || 'no result'}`,
+    );
+  }
+  const r = invocation.result;
+  return {
+    opportunityId: opportunity.id,
+    computeInvocationId: String(invocation.invocationId || invocation.id),
+    endpointId: String(invocation.endpointId || ''),
+    endpointRid: String(invocation.endpointRid || ''),
+    modelName: String(r.modelName || invocation.modelName || 'crm-opportunity-priority-scorer'),
+    modelVersion: String(r.modelVersion || invocation.modelVersion || '1.0.0'),
+    artifactDigest: String(r.artifactDigest || invocation.modelArtifactDigest || ''),
+    commercialSegment: String(r.commercialSegment || input.commercialSegment),
+    isHistoricalJobInterviewLost: Boolean(r.isHistoricalJobInterviewLost),
+    engagementProb: Number(r.engagementProb),
+    priorityScore: Number(r.priorityScore),
+    priorityBand: String(r.priorityBand),
+    uncertaintyInterval: r.uncertaintyInterval || { lower: 0, upper: 1, confidenceLevel: 0.9, method: 'unknown' },
+    coldStartNotice: String(r.coldStartNotice || ''),
+    topAttributions: Array.isArray(r.topAttributions) ? r.topAttributions : [],
+    durationMs: Number(invocation.durationMs ?? r.latencyMs ?? 0),
+  };
+}
+
+async function recordCommunicationIntakePriorityScore(params, context) {
+  const scored = await scoreCommunicationIntakePriority(params, context);
+  const ts = nowIso(context);
+  return context.edit(params.intake, async graph => {
+    const row = await graph.read(params.intake);
+    await graph.edit(params.intake, row.revision, withUpdatedAt(compact({
+      lastMlComputeInvocationId: scored.computeInvocationId,
+      mlPriorityScore: scored.priorityScore,
+      mlCalibratedProbability: scored.calibratedProbability,
+      mlRecommendedTriageLane: scored.recommendedTriageLane,
+      mlModelArtifactDigest: /^[a-f0-9]{64}$/i.test(scored.artifactDigest) ? scored.artifactDigest.toLowerCase() : undefined,
+      mlScoredAt: ts,
+    })));
+  });
+}
+
+async function recordOpportunityPriorityScore(params, context) {
+  const scored = await scoreOpportunityPriority(params, context);
+  const ts = nowIso(context);
+  return context.edit(params.opportunity, async graph => {
+    const row = await graph.read(params.opportunity);
+    await graph.edit(params.opportunity, row.revision, withUpdatedAt(compact({
+      lastMlComputeInvocationId: scored.computeInvocationId,
+      mlPriorityScore: scored.priorityScore,
+      mlEngagementProb: scored.engagementProb,
+      mlCommercialSegment: scored.commercialSegment,
+      mlModelArtifactDigest: /^[a-f0-9]{64}$/i.test(scored.artifactDigest) ? scored.artifactDigest.toLowerCase() : undefined,
+      mlScoredAt: ts,
+    })));
+  });
+}
+
+function enqueueMlComputeOutcomeEffect(context, {
+  invocationId,
+  actualValue,
+  outcomeLabel,
+  priorProbability,
+  linkedObjectType,
+  linkedObjectId,
+  decisionId,
+  observedAt,
+  metadata = {},
+}) {
+  if (!invocationId || !ML_UUID_RE.test(String(invocationId))) return false;
+  if (context?.scenarioEvaluation || context?.directAction === false || typeof context?.deferEffect !== 'function') {
+    return false;
+  }
+  const numericActual = Number(actualValue);
+  const hasPriorProb = priorProbability !== null && priorProbability !== undefined && Number.isFinite(Number(priorProbability));
+  const p = hasPriorProb ? Number(priorProbability) : null;
+  const errorMetrics = hasPriorProb && Number.isFinite(numericActual)
+    ? {
+        predictedProbability: Number(p.toFixed(6)),
+        actualLabel: numericActual,
+        absError: Number(Math.abs(p - numericActual).toFixed(6)),
+        brierError: Number(((p - numericActual) ** 2).toFixed(6)),
+      }
+    : {};
+
+  const homeDir = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+  const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || process.env.MDN_COMPANY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+  const effectName = `record_ml_outcome_${String(linkedObjectId || invocationId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}`;
+
+  try {
+    context.deferEffect({
+      name: effectName,
+      handler: 'RecordMlComputeOutcomeEffect',
+      payload: compact({
+        invocationId: String(invocationId),
+        actualValue,
+        outcomeLabel,
+        errorMetrics,
+        observedAt: observedAt || new Date().toISOString(),
+        linkedObjectType,
+        linkedObjectId,
+        decisionId,
+        metadata,
+        callbackMeta: { gatewayUrl, homeDir },
+      }),
+    });
+    return true;
+  } catch {
+    // Non-fatal in Scenario evaluations where external effects are intentionally disallowed
+    return false;
+  }
+}
+
+async function executeRecordMlComputeOutcomeEffect(payload, { signal } = {}) {
+  if (!payload?.invocationId || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') {
+    return { skipped: true };
+  }
+  const homeDir = payload.callbackMeta?.homeDir || process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+  const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || payload.callbackMeta?.gatewayUrl || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+  const token = resolveCallbackOperatorToken(homeDir);
+  if (!gatewayUrl || !token) {
+    return { skipped: true, reason: 'missing_callback_gateway_or_token' };
+  }
+  const body = compact({
+    invocationId: payload.invocationId,
+    actualValue: payload.actualValue,
+    outcomeLabel: payload.outcomeLabel,
+    errorMetrics: payload.errorMetrics ?? {},
+    observedAt: payload.observedAt,
+    linkedObjectType: payload.linkedObjectType,
+    linkedObjectId: payload.linkedObjectId,
+    decisionId: payload.decisionId,
+    metadata: payload.metadata ?? {},
+  });
+  const res = await fetch(`${gatewayUrl}/ontology/services/record_compute_outcome`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`record_compute_outcome callback HTTP ${res.status}: ${text.slice(0, 240)}`);
+  }
+  return res.json();
+}
+
 export function register() {
   const evalEntries = [
     // Core delivery actions & guards
@@ -7556,6 +8093,12 @@ export function register() {
     ['ListDistributionAssets', listDistributionAssets],
     ['ListGrowthHypotheses', listGrowthHypotheses],
     ['CheckGrowthMachineryCompliance', checkGrowthMachineryCompliance],
+
+    // Dual-track ML priority scoring via Foundry ctx.compute.invoke()
+    ['ScoreCommunicationIntakePriority', scoreCommunicationIntakePriority],
+    ['ScoreOpportunityPriority', scoreOpportunityPriority],
+    ['RecordCommunicationIntakePriorityScore', recordCommunicationIntakePriorityScore],
+    ['RecordOpportunityPriorityScore', recordOpportunityPriorityScore],
   ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
 
   const embedLocalDef = {
@@ -7582,6 +8125,7 @@ export function register() {
       ['FeishuConnectorEffect', executeFeishuConnectorEffect],
       ['CompleteBoundFeishuWorkItem', executeBoundFeishuWorkItemCompletion],
       ['GwsConnectorEffect', executeGwsConnectorEffect],
+      ['RecordMlComputeOutcomeEffect', executeRecordMlComputeOutcomeEffect],
     ]),
     handlers: new Map([
       ...evalEntries,
