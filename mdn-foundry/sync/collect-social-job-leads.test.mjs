@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 import {
   collectSocialJobLeads,
   desensitizeLeadText,
@@ -756,5 +761,105 @@ test('Native MDNCompany Ontology (:4780) schema validation, dedupe, LinkCrmRelat
     assert.ok(!desensitizeLeadText('AIXKDZMM 顾先生的微信号 AIXKDZMM', 200, '', ['AIXKDZMM']).includes('AIXKDZMM'));
   } finally {
     await rm(outDir, { recursive: true, force: true });
+  }
+});
+
+test('run-social-leads-sync.sh expands empty MODE_ARGS and zero args safely under macOS /bin/bash 3.2 set -u', async () => {
+  const runnerPath = fileURLToPath(new URL('../deploy/run-social-leads-sync.sh', import.meta.url));
+  const collectorPath = fileURLToPath(new URL('./collect-social-job-leads.mjs', import.meta.url));
+  const tmpDir = await mkdtemp(join(tmpdir(), 'mdn-bash32-test-'));
+  try {
+    // 1. Passing BOTH --dry-run and --window-days leaves MODE_ARGS=() empty (reproduces Bash 3.2 unbound variable bug)
+    const bothArgs = await execFileAsync(
+      '/bin/bash',
+      [runnerPath, '--dry-run', '--window-days', '14', '--help'],
+      { env: { ...process.env, MDN_SOCIAL_LEADS_SCRIPT: collectorPath } },
+    );
+    assert.match(bothArgs.stdout, /Usage: node mdn-foundry\/sync\/collect-social-job-leads\.mjs/);
+
+    // 2. Passing --apply and --window-days also leaves MODE_ARGS=() empty
+    const applyArgs = await execFileAsync(
+      '/bin/bash',
+      [runnerPath, '--apply', '--window-days', '7', '--help'],
+      { env: { ...process.env, MDN_SOCIAL_LEADS_SCRIPT: collectorPath } },
+    );
+    assert.match(applyArgs.stdout, /Usage: node mdn-foundry\/sync\/collect-social-job-leads\.mjs/);
+
+    // 3. Passing --help alone populates MODE_ARGS=(--window-days 14)
+    const helpOnly = await execFileAsync('/bin/bash', [runnerPath, '--help'], {
+      env: { ...process.env, MDN_SOCIAL_LEADS_SCRIPT: collectorPath },
+    });
+    assert.match(helpOnly.stdout, /Usage: node mdn-foundry\/sync\/collect-social-job-leads\.mjs/);
+
+    // 4. Zero-arg dry invocation against a stub collector verifies ${1+"$@"} safety & default --dry-run --window-days 14
+    const stubScript = join(tmpDir, 'stub-collector.mjs');
+    await writeFile(stubScript, 'console.log(JSON.stringify(process.argv.slice(2)));\n', 'utf8');
+    const zeroArgs = await execFileAsync('/bin/bash', [runnerPath], {
+      env: { ...process.env, MDN_SOCIAL_LEADS_SCRIPT: stubScript },
+    });
+    const received = JSON.parse(zeroArgs.stdout.trim());
+    assert.ok(received.includes('--dry-run'), `Expected default --dry-run in ${JSON.stringify(received)}`);
+    const winIdx = received.indexOf('--window-days');
+    assert.ok(winIdx >= 0 && received[winIdx + 1] === '14', `Expected default --window-days 14 in ${JSON.stringify(received)}`);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('collect-social-job-leads.mjs loads & runs cleanly from a deployed runtime/sync dir without ../ontology.mjs', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'mdn-deployed-sync-'));
+  try {
+    const syncDir = join(tmpDir, 'runtime', 'sync');
+    const bossDir = join(tmpDir, 'boss-data');
+    await mkdir(syncDir, { recursive: true });
+    await mkdir(bossDir, { recursive: true });
+
+    // Copy ONLY sync/*.mjs files (deliberately NO ../ontology.mjs — mirrors live ~/.mdn-company/runtime/sync/)
+    for (const fileName of [
+      'collect-social-job-leads.mjs',
+      'social-job-leads-boss.mjs',
+      'social-job-leads-xhs.mjs',
+      'pii-sanitizer.mjs',
+    ]) {
+      const src = fileURLToPath(new URL(`./${fileName}`, import.meta.url));
+      await copyFile(src, join(syncDir, fileName));
+    }
+
+    const nowIso = new Date().toISOString();
+    await writeFile(
+      join(bossDir, 'chat-threads.ndjson'),
+      JSON.stringify({
+        conversation_key: '王总测试科技CEO',
+        conversation_title: '王总测试科技CEO',
+        message_key: 'deploy-m1',
+        index: 0,
+        direction: 'incoming',
+        text: '你这边的收费大概是怎样的？我们可以合作',
+        captured_at: nowIso,
+      }) + '\n',
+      'utf8',
+    );
+
+    const { stdout } = await execFileAsync(process.execPath, [
+      join(syncDir, 'collect-social-job-leads.mjs'),
+      '--dry-run',
+      '--offline',
+      '--channels',
+      'boss',
+      '--boss-data-dir',
+      bossDir,
+      '--window-days',
+      '14',
+    ]);
+    const report = JSON.parse(stdout);
+    assert.equal(report.status, 'ok');
+    assert.equal(report.ontologyPlan.schemaValidationErrorCount, 0);
+    assert.equal(report.leads.length, 1);
+    assert.equal(report.leads[0].sourceChannel, 'boss_zhipin');
+    assert.equal(report.leads[0].leadType, 'company_b2b');
+    assert.ok(report.leads[0].plannedActionNames.includes('RegisterOrganization'));
+    assert.ok(report.leads[0].plannedActionNames.includes('ProposeOutreachFollowUp(Scenario/Tier-2)'));
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
   }
 });

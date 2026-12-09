@@ -22,12 +22,11 @@
  *   - Every external dispatch stays in Tier-2 HITL (`pending_approval`) awaiting Sonic Feishu card approval.
  */
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ontology as MDN_ONTOLOGY } from '../ontology.mjs';
 import {
   DEFAULT_OWNER_PERSON_ID,
   assertNoSensitiveLeakage,
@@ -58,9 +57,27 @@ const XHS_NO_DM_NOTICE =
 const BOSS_READONLY_NOTICE =
   'Boss 直聘采集器严格只读本地数据（零请求 zhipin.com）；系统严禁自动回复，需 Sonic 人工审阅后在 Boss 端手动回复。';
 
-const ACTION_SCHEMA_BY_NAME = new Map(
-  (MDN_ONTOLOGY.actionTypes || []).map((a) => [a.apiName, a]),
-);
+const ACTION_SCHEMA_BY_NAME = new Map();
+
+function registerActionSchemas(actionTypes) {
+  if (!Array.isArray(actionTypes)) return;
+  for (const a of actionTypes) {
+    if (a?.apiName) ACTION_SCHEMA_BY_NAME.set(a.apiName, a);
+  }
+}
+
+// Optional local schema loading when running inside the Forge repo tree.
+// Deployed runtimes (e.g. ~/.mdn-company/runtime/sync/) do NOT bundle ../ontology.mjs
+// and safely fall back to live :4780/ontology schemas + built-in runtime invariants.
+const LOCAL_ONTOLOGY_URL = new URL('../ontology.mjs', import.meta.url);
+if (existsSync(LOCAL_ONTOLOGY_URL)) {
+  try {
+    const mod = await import(LOCAL_ONTOLOGY_URL.href);
+    registerActionSchemas(mod?.ontology?.actionTypes);
+  } catch {
+    // Ignore local ontology load errors outside Forge repo tree
+  }
+}
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value)).digest('hex');
@@ -173,76 +190,79 @@ export async function resolveOntologyToken(explicitToken, { preferOperator = tru
  */
 export function validateOntologyActionPayload(actionName, input) {
   const errors = [];
-  const def = ACTION_SCHEMA_BY_NAME.get(actionName);
-  if (!def) {
-    return [`Unknown MDNCompany Ontology action: ${actionName}`];
-  }
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     return [`${actionName}: input must be an object`];
   }
 
-  const schema = def.parameters || {};
-  const props = schema.properties || {};
-  const required = Array.isArray(schema.required) ? schema.required : [];
-
-  for (const reqKey of required) {
-    if (input[reqKey] === undefined || input[reqKey] === null) {
-      errors.push(`${actionName}: missing required property '${reqKey}'`);
+  if (ACTION_SCHEMA_BY_NAME.size > 0) {
+    const def = ACTION_SCHEMA_BY_NAME.get(actionName);
+    if (!def) {
+      return [`Unknown MDNCompany Ontology action: ${actionName}`];
     }
-  }
 
-  if (schema.additionalProperties === false) {
-    for (const key of Object.keys(input)) {
-      if (!(key in props)) {
-        errors.push(`${actionName}: unexpected additional property '${key}'`);
+    const schema = def.parameters || {};
+    const props = schema.properties || {};
+    const required = Array.isArray(schema.required) ? schema.required : [];
+
+    for (const reqKey of required) {
+      if (input[reqKey] === undefined || input[reqKey] === null) {
+        errors.push(`${actionName}: missing required property '${reqKey}'`);
       }
     }
-  }
 
-  for (const [key, val] of Object.entries(input)) {
-    if (val === undefined) continue;
-    const pSchema = props[key];
-    if (!pSchema) continue;
-
-    if (pSchema.type === 'string') {
-      if (typeof val !== 'string') {
-        errors.push(`${actionName}.${key}: expected string`);
-        continue;
-      }
-      if (pSchema.minLength && val.length < pSchema.minLength) {
-        errors.push(`${actionName}.${key}: length ${val.length} < minLength ${pSchema.minLength}`);
-      }
-      if (pSchema.maxLength && val.length > pSchema.maxLength) {
-        errors.push(`${actionName}.${key}: length ${val.length} > maxLength ${pSchema.maxLength}`);
-      }
-      if (pSchema.enum && !pSchema.enum.includes(val)) {
-        errors.push(`${actionName}.${key}: '${val}' not in enum [${pSchema.enum.join(', ')}]`);
-      }
-      if (pSchema.pattern && !new RegExp(pSchema.pattern).test(val)) {
-        errors.push(`${actionName}.${key}: '${val}' does not match pattern ${pSchema.pattern}`);
-      }
-      if (pSchema.format === 'date-time' && !Number.isFinite(Date.parse(val))) {
-        errors.push(`${actionName}.${key}: invalid date-time '${val}'`);
-      }
-    } else if (pSchema.type === 'integer') {
-      if (!Number.isInteger(val)) errors.push(`${actionName}.${key}: expected integer`);
-      if (pSchema.minimum !== undefined && val < pSchema.minimum) errors.push(`${actionName}.${key}: < minimum ${pSchema.minimum}`);
-      if (pSchema.maximum !== undefined && val > pSchema.maximum) errors.push(`${actionName}.${key}: > maximum ${pSchema.maximum}`);
-    } else if (pSchema.type === 'number') {
-      if (typeof val !== 'number' || !Number.isFinite(val)) errors.push(`${actionName}.${key}: expected finite number`);
-    } else if (pSchema.type === 'object') {
-      if (!val || typeof val !== 'object' || Array.isArray(val)) {
-        errors.push(`${actionName}.${key}: expected object ref`);
-      } else if (pSchema.properties?.type?.enum) {
-        if (!pSchema.properties.type.enum.includes(val.type)) {
-          errors.push(`${actionName}.${key}.type: expected ${pSchema.properties.type.enum.join('|')}, got ${val.type}`);
-        }
-        if (typeof val.id !== 'string' || val.id.length === 0) {
-          errors.push(`${actionName}.${key}.id: required non-empty string`);
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(input)) {
+        if (!(key in props)) {
+          errors.push(`${actionName}: unexpected additional property '${key}'`);
         }
       }
-    } else if (pSchema.type === 'array') {
-      if (!Array.isArray(val)) errors.push(`${actionName}.${key}: expected array`);
+    }
+
+    for (const [key, val] of Object.entries(input)) {
+      if (val === undefined) continue;
+      const pSchema = props[key];
+      if (!pSchema) continue;
+
+      if (pSchema.type === 'string') {
+        if (typeof val !== 'string') {
+          errors.push(`${actionName}.${key}: expected string`);
+          continue;
+        }
+        if (pSchema.minLength && val.length < pSchema.minLength) {
+          errors.push(`${actionName}.${key}: length ${val.length} < minLength ${pSchema.minLength}`);
+        }
+        if (pSchema.maxLength && val.length > pSchema.maxLength) {
+          errors.push(`${actionName}.${key}: length ${val.length} > maxLength ${pSchema.maxLength}`);
+        }
+        if (pSchema.enum && !pSchema.enum.includes(val)) {
+          errors.push(`${actionName}.${key}: '${val}' not in enum [${pSchema.enum.join(', ')}]`);
+        }
+        if (pSchema.pattern && !new RegExp(pSchema.pattern).test(val)) {
+          errors.push(`${actionName}.${key}: '${val}' does not match pattern ${pSchema.pattern}`);
+        }
+        if (pSchema.format === 'date-time' && !Number.isFinite(Date.parse(val))) {
+          errors.push(`${actionName}.${key}: invalid date-time '${val}'`);
+        }
+      } else if (pSchema.type === 'integer') {
+        if (!Number.isInteger(val)) errors.push(`${actionName}.${key}: expected integer`);
+        if (pSchema.minimum !== undefined && val < pSchema.minimum) errors.push(`${actionName}.${key}: < minimum ${pSchema.minimum}`);
+        if (pSchema.maximum !== undefined && val > pSchema.maximum) errors.push(`${actionName}.${key}: > maximum ${pSchema.maximum}`);
+      } else if (pSchema.type === 'number') {
+        if (typeof val !== 'number' || !Number.isFinite(val)) errors.push(`${actionName}.${key}: expected finite number`);
+      } else if (pSchema.type === 'object') {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) {
+          errors.push(`${actionName}.${key}: expected object ref`);
+        } else if (pSchema.properties?.type?.enum) {
+          if (!pSchema.properties.type.enum.includes(val.type)) {
+            errors.push(`${actionName}.${key}.type: expected ${pSchema.properties.type.enum.join('|')}, got ${val.type}`);
+          }
+          if (typeof val.id !== 'string' || val.id.length === 0) {
+            errors.push(`${actionName}.${key}.id: required non-empty string`);
+          }
+        }
+      } else if (pSchema.type === 'array') {
+        if (!Array.isArray(val)) errors.push(`${actionName}.${key}: expected array`);
+      }
     }
   }
 
@@ -362,7 +382,18 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
     return data;
   }
 
-  return { health, queryAll, invokeAction, createScenario, inspectScenario };
+  async function fetchOntologySchemas() {
+    try {
+      const { status, data } = await requestJson('/ontology', undefined, 15_000);
+      if (status !== 200 || !data || typeof data !== 'object') return [];
+      const def = data.ontology || data.definition || data;
+      return Array.isArray(def?.actionTypes) ? def.actionTypes : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return { health, queryAll, invokeAction, createScenario, inspectScenario, fetchOntologySchemas };
 }
 
 /**
@@ -370,6 +401,10 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
  * Organization, Person, Opportunity, CommunicationIntake, and OutreachThread.
  */
 export async function loadMdnDedupeGraph(client) {
+  if (ACTION_SCHEMA_BY_NAME.size === 0 && typeof client.fetchOntologySchemas === 'function') {
+    const liveSchemas = await client.fetchOntologySchemas().catch(() => []);
+    registerActionSchemas(liveSchemas);
+  }
   const [organizations, persons, opportunities, intakes, outreachThreads] = await Promise.all([
     client.queryAll({ type: 'Organization' }).catch(() => []),
     client.queryAll({ type: 'Person' }).catch(() => []),
@@ -1523,7 +1558,17 @@ function usageText() {
   ].join('\n');
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+function resolveRealPath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+const isMain = Boolean(
+  process.argv[1] && resolveRealPath(process.argv[1]) === resolveRealPath(fileURLToPath(import.meta.url)),
+);
 if (isMain) {
   try {
     const opts = parseCliArgs(process.argv.slice(2));

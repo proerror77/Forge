@@ -759,12 +759,12 @@ case "${1:-}" in
     fi
     if [[ "${1:-}" == "dry-run" ]]; then
       shift
-      exec bash "$RUNNER" --dry-run "$@"
+      exec bash "$RUNNER" --dry-run ${1+"$@"}
     elif [[ "${1:-}" == "apply" ]]; then
       shift
-      exec bash "$RUNNER" --apply "$@"
+      exec bash "$RUNNER" --apply ${1+"$@"}
     else
-      exec bash "$RUNNER" "$@"
+      exec bash "$RUNNER" ${1+"$@"}
     fi
     ;;
   logs)
