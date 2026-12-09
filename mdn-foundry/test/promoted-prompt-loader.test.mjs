@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -12,6 +12,8 @@ import {
   AIP_CONSULTATION_SYSTEM_PROMPT,
   AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT,
   DEFAULT_PROMOTED_AGENT_IDS,
+  PROMOTED_PROMPT_MAX_RAW_LEN,
+  PROMOTED_PROMPT_MAX_RESPONSE_BYTES,
   adaptPromotedPromptForFoundryTools,
   assertLoopbackHttpUrl,
   assertUuidPathParam,
@@ -785,14 +787,237 @@ test('createDeepSeekAgentDriver consumes composed promoted prompt, executes tool
 });
 
 // ---------------------------------------------------------------------------
-// 7. Single-file Foundry installation portability & zero PII/secrets in Git
+// 7. P0-1, P1-1, P2-1 Regression Tests (Bounded I/O, Workflow Routing, Env File)
 // ---------------------------------------------------------------------------
 
-test('implementation.mjs remains 100% self-contained when copied standalone (package-installation.mjs contract)', async () => {
+test('P0-1: fetchJson cancels !res.ok bodies and rejects oversized Content-Length, oversized chunked streams, and oversized system_prompt', async () => {
+  // 1. !res.ok cancels response body
+  let errorBodyCancelled = 0;
+  const errLoader = createPromotedPromptLoader({
+    baseUrl: 'http://127.0.0.1:8787',
+    token: 'synthetic-token',
+    envFile: null,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      body: {
+        async cancel() {
+          errorBodyCancelled += 1;
+        },
+      },
+    }),
+  });
+  const errRes = await errLoader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+  assert.equal(errRes.provenance.source, 'inline_fallback');
+  assert.equal(errRes.provenance.fallbackReason, 'http_503');
+  assert.equal(errorBodyCancelled, 1, '!res.ok response body must be cancelled');
+
+  // 2. Oversized Content-Length cancels body immediately without reading
+  let oversizedBodyCancelled = 0;
+  let readerCalled = 0;
+  const clLoader = createPromotedPromptLoader({
+    baseUrl: 'http://127.0.0.1:8787',
+    token: 'synthetic-token',
+    envFile: null,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-length': String(PROMOTED_PROMPT_MAX_RESPONSE_BYTES + 1) }),
+      body: {
+        async cancel() {
+          oversizedBodyCancelled += 1;
+        },
+        getReader() {
+          readerCalled += 1;
+          throw new Error('should not read oversized Content-Length body');
+        },
+      },
+    }),
+  });
+  const clRes = await clLoader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+  assert.equal(clRes.provenance.source, 'inline_fallback');
+  assert.equal(clRes.provenance.fallbackReason, 'response_too_large');
+  assert.equal(oversizedBodyCancelled, 1);
+  assert.equal(readerCalled, 0);
+
+  // 3. Oversized streamed chunked response (NO Content-Length header) aborts & falls back cleanly
+  const chunkServer = await startMockAgentsServer(async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const chunk = Buffer.alloc(64 * 1024, 0x61); // 64 KiB
+    const chunksNeeded = Math.ceil((PROMOTED_PROMPT_MAX_RESPONSE_BYTES + 128 * 1024) / chunk.length);
+    for (let i = 0; i < chunksNeeded; i += 1) {
+      if (res.destroyed || res.writableEnded) break;
+      res.write(chunk);
+    }
+    res.end();
+  });
+  try {
+    const chunkLoader = createPromotedPromptLoader({
+      baseUrl: chunkServer.baseUrl,
+      token: 'synthetic-token',
+      envFile: null,
+    });
+    const chunkRes = await chunkLoader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+    assert.equal(chunkRes.provenance.source, 'inline_fallback');
+    assert.equal(chunkRes.provenance.fallbackReason, 'response_too_large');
+  } finally {
+    await chunkServer.close();
+  }
+
+  // 4. Minimal mock Response without res.body still enforces byte limit via res.text()
+  const textOnlyLoader = createPromotedPromptLoader({
+    baseUrl: 'http://127.0.0.1:8787',
+    token: 'synthetic-token',
+    envFile: null,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => 'x'.repeat(PROMOTED_PROMPT_MAX_RESPONSE_BYTES + 10),
+    }),
+  });
+  const textOnlyRes = await textOnlyLoader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+  assert.equal(textOnlyRes.provenance.source, 'inline_fallback');
+  assert.equal(textOnlyRes.provenance.fallbackReason, 'response_too_large');
+
+  // 5. Oversized system_prompt (> 64,000 chars) rejected in both adaptPromotedPromptForFoundryTools and loader
+  const hugePrompt = '规则说明：请遵守企业 CRM 规范。'.repeat(Math.ceil((PROMOTED_PROMPT_MAX_RAW_LEN + 500) / 16));
+  assert.ok(hugePrompt.length > PROMOTED_PROMPT_MAX_RAW_LEN);
+  assert.throws(
+    () => adaptPromotedPromptForFoundryTools('consultation', hugePrompt),
+    /exceeds maximum length/,
+  );
+
+  const hugeMock = await startMockAgentsServer(async (req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url.endsWith('/releases')) {
+      res.end(JSON.stringify([{ id: 'r-huge', agent_version_id: 'v-huge', status: 'promoted', environment: 'production' }]));
+      return;
+    }
+    res.end(JSON.stringify([{ id: 'v-huge', version: 9, system_prompt: hugePrompt }]));
+  });
+  try {
+    const hugeLoader = createPromotedPromptLoader({
+      baseUrl: hugeMock.baseUrl,
+      token: 'synthetic-token',
+      envFile: null,
+    });
+    const hugeRes = await hugeLoader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+    assert.equal(hugeRes.provenance.source, 'inline_fallback');
+    assert.equal(hugeRes.provenance.fallbackReason, 'promoted_prompt_too_large');
+    assert.equal(hugeLoader.getCacheStats().entries, 0, 'rejected huge prompt must never be cached');
+  } finally {
+    await hugeMock.close();
+  }
+});
+
+test('P0-1: mid-body stall timeout after 200 OK headers reports fallbackReason=timeout (not invalid_*_json)', async () => {
+  const stallTimers = [];
+  const stallServer = await startMockAgentsServer(async (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('[{"id":"partial-json"');
+    res.flushHeaders?.();
+    const timer = setTimeout(() => {
+      if (!res.destroyed && !res.writableEnded) res.end('}]');
+    }, 500);
+    stallTimers.push(timer);
+  });
+  try {
+    const loader = createPromotedPromptLoader({
+      baseUrl: stallServer.baseUrl,
+      token: 'synthetic-token',
+      envFile: null,
+      timeoutMs: 60,
+    });
+    const res = await loader.resolveForWorkflow('consultation', AIP_CONSULTATION_SYSTEM_PROMPT);
+    assert.equal(res.provenance.source, 'inline_fallback');
+    assert.equal(res.provenance.fallbackReason, 'timeout');
+  } finally {
+    for (const t of stallTimers) clearTimeout(t);
+    await stallServer.close();
+  }
+});
+
+test('P1-1: unmapped workflows (including ExternalDistributionProposalWorkflow) never trigger :8787 consultation prompt injection', async () => {
+  let httpCalls = 0;
+  const loader = createPromotedPromptLoader({
+    baseUrl: 'http://127.0.0.1:8787',
+    token: 'synthetic-token',
+    envFile: null,
+    fetchImpl: async () => {
+      httpCalls += 1;
+      throw new Error('must not call :8787 for unmapped workflows');
+    },
+  });
+
+  const externalDistPrompt = [
+    'Use only the assigned Scenario and listed Ontology tools.',
+    JSON.stringify({
+      scenarioId: 'sc-ext-dist',
+      object: { type: 'GrowthHypothesis', id: 'gh-1' },
+      goal: 'Call ListWebPages, ListBuyerIntentClusters, ListDistributionAssets, ProposeExternalDistribution and ValidateExternalDistributionProposal.',
+    }),
+  ].join('\n');
+
+  const syncExt = resolveSystemPromptForWorkflow(externalDistPrompt);
+  assert.equal(syncExt.workflowKey, 'unmapped');
+
+  const effExt = await resolveEffectiveSystemPromptForWorkflow(externalDistPrompt, { promptLoader: loader });
+  assert.equal(effExt.workflowKey, 'unmapped');
+  assert.equal(effExt.provenance.source, 'inline_fallback');
+  assert.equal(effExt.provenance.fallbackReason, 'workflow_not_mapped');
+  assert.equal(httpCalls, 0);
+
+  for (const arbitrary of ['', 'Perform generic read-only check on Project status', 'UnknownWorkflowAction']) {
+    const syncUnk = resolveSystemPromptForWorkflow(arbitrary);
+    assert.equal(syncUnk.workflowKey, 'unmapped');
+    const effUnk = await resolveEffectiveSystemPromptForWorkflow(arbitrary, { promptLoader: loader });
+    assert.equal(effUnk.workflowKey, 'unmapped');
+    assert.equal(effUnk.provenance.fallbackReason, 'workflow_not_mapped');
+  }
+  assert.equal(httpCalls, 0);
+
+  // Explicit consultation markers still route to 'consultation'
+  for (const marker of ['GetCommunicationIntakeContext', 'ProposeCommunicationIntakeConsultation', 'CommunicationIntake']) {
+    assert.equal(resolveSystemPromptForWorkflow(`Workflow using ${marker}`).workflowKey, 'consultation');
+  }
+});
+
+test('P2-1: resolvePromotedPromptConfig honors MDN_COMPANY_ENV_FILE and fileEnv.MDN_AGENTS_EVOLVE_URL', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mdn-env-file-test-'));
+  try {
+    const customEnvPath = join(dir, 'custom.env');
+    await writeFile(
+      customEnvPath,
+      [
+        'MDN_AGENTS_EVOLVE_URL=http://localhost:8787',
+        'FOUNDRY_AGENTS_API_TOKEN=custom-file-read-tok',
+        'FOUNDRY_AGENTS_TENANT_ID=custom-tenant-42',
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const cfg = resolvePromotedPromptConfig('consultation', {
+      env: { MDN_COMPANY_ENV_FILE: customEnvPath },
+    });
+    assert.equal(cfg.rawBaseUrl, 'http://localhost:8787');
+    assert.equal(cfg.token, 'custom-file-read-tok');
+    assert.equal(cfg.tenantId, 'custom-tenant-42');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Single-file Foundry installation portability (file copy + data: URI) & zero PII/secrets
+// ---------------------------------------------------------------------------
+
+test('implementation.mjs remains 100% self-contained when copied standalone or loaded via data:text/javascript;base64 URI', async () => {
   const isolatedDir = await mkdtemp(join(tmpdir(), 'mdn-impl-standalone-'));
   try {
+    const implSrcPath = join(MDN_FOUNDRY_DIR, 'implementation.mjs');
     const copiedPath = join(isolatedDir, 'implementation.mjs');
-    await copyFile(join(MDN_FOUNDRY_DIR, 'implementation.mjs'), copiedPath);
+    await copyFile(implSrcPath, copiedPath);
     const mod = await import(`${pathToFileURL(copiedPath).href}?t=${Date.now()}`);
     assert.equal(typeof mod.register, 'function');
     assert.equal(typeof mod.createDeepSeekAgentDriver, 'function');
@@ -800,16 +1025,37 @@ test('implementation.mjs remains 100% self-contained when copied standalone (pac
     assert.equal(typeof mod.adaptPromotedPromptForFoundryTools, 'function');
     const reg = mod.register();
     assert.equal(typeof reg.driver, 'function');
+
+    // Mirror Foundry engine packages/runtime/installation.js data:-URI dynamic import contract
+    const bytes = await readFile(implSrcPath);
+    const dataMod = await import(`data:text/javascript;base64,${bytes.toString('base64')}`);
+    const dataReg = dataMod.register();
+    assert.equal(typeof dataReg.driver, 'function');
+    assert.ok(dataReg.handlers.size > 0);
   } finally {
     await rm(isolatedDir, { recursive: true, force: true });
   }
 });
 
-test('Promoted prompt loader module, E2E verifier, and tests contain ZERO PII or secret patterns', () => {
+test('Promoted prompt loader module, E2E verifier, prompt/envelope constants, and tests contain ZERO PII or secret patterns', () => {
   const findings = scanFilesForLeakage([
     join(MDN_FOUNDRY_DIR, 'evolve', 'promoted-prompt-loader.mjs'),
     join(MDN_FOUNDRY_DIR, 'evolve', 'verify-promoted-prompt-e2e.mjs'),
     fileURLToPath(import.meta.url),
   ]);
-  assert.deepEqual(findings, [], `Unexpected PII/secret patterns found: ${JSON.stringify(findings)}`);
+  assert.deepEqual(findings, [], `Unexpected PII/secret patterns found in files: ${JSON.stringify(findings)}`);
+
+  const adaptedConsultation = adaptPromotedPromptForFoundryTools('consultation', SAMPLE_PROMOTED_CONSULTATION_PROMPT);
+  const adaptedOutreach = adaptPromotedPromptForFoundryTools('outreach', SAMPLE_PROMOTED_OUTREACH_PROMPT);
+  const promptConstantFindings = scanSensitiveLeakage({
+    inlineConsultation: AIP_CONSULTATION_SYSTEM_PROMPT,
+    inlineOutreach: AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT,
+    adaptedConsultation: adaptedConsultation.systemPrompt,
+    adaptedOutreach: adaptedOutreach.systemPrompt,
+  });
+  assert.deepEqual(
+    promptConstantFindings,
+    [],
+    `Unexpected PII/secret patterns found in prompt/envelope constants: ${JSON.stringify(promptConstantFindings)}`,
+  );
 });

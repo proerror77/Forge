@@ -863,6 +863,13 @@ export async function runLiveGate1Verification() {
             false,
             'English thread draft must have ZERO Chinese characters',
           );
+          const callBookingForbiddenRe =
+            /\b(?:short\s+call|quick\s+call|brief\s+call|jump\s+on\s+a\s+call|hop\s+on\s+a\s+call|phone\s+call|schedule\s+a\s+call|book\s+a\s+call|set\s+up\s+a\s+call|15[-\s]?min(?:ute)?\s+call|video\s+call)\b|约个?电话|打个?电话|语音通话|电话会/i;
+          assert.equal(
+            callBookingForbiddenRe.test(`${lastActionInput.draftSubject} ${lastActionInput.draftBody}`),
+            false,
+            `English follow-up draft must not propose phone/call booking: ${lastActionInput.draftSubject} | ${lastActionInput.draftBody}`,
+          );
           assert.ok(
             /[\u4e00-\u9fff]/.test(lastActionInput.followUpStrategySummary),
             'Internal followUpStrategySummary must remain in Chinese',

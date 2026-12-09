@@ -5973,6 +5973,8 @@ const PROMOTED_PROMPT_DISABLED_VALUES = new Set(['0', 'false', 'no', 'off', 'dis
 const PROMOTED_PROMPT_DEFAULT_TTL_MS = 60_000;
 const PROMOTED_PROMPT_DEFAULT_TIMEOUT_MS = 3_000;
 const PROMOTED_PROMPT_MIN_RAW_LEN = 20;
+export const PROMOTED_PROMPT_MAX_RAW_LEN = 64_000;
+export const PROMOTED_PROMPT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const PROMOTED_PROMPT_MIN_ADAPTED_LEN = 50;
 const PROMOTED_PROMPT_HISTORY_LIMIT = 20;
 
@@ -6256,6 +6258,9 @@ export function adaptPromotedPromptForFoundryTools(workflowKey, promotedPrompt, 
   if (raw.trim().length < PROMOTED_PROMPT_MIN_RAW_LEN) {
     throw new Error('Promoted system_prompt is empty or too short');
   }
+  if (raw.length > PROMOTED_PROMPT_MAX_RAW_LEN) {
+    throw new Error(`Promoted system_prompt exceeds maximum length (${PROMOTED_PROMPT_MAX_RAW_LEN})`);
+  }
   const { cleanedPrompt, strippedLineCount } = stripConflictingRawJsonDirectives(raw);
   if (cleanedPrompt.length < PROMOTED_PROMPT_MIN_ADAPTED_LEN) {
     throw new Error('Adapted promoted system_prompt is too short after stripping JSON-only directives');
@@ -6297,10 +6302,11 @@ export function resolvePromotedPromptConfig(workflowKey, options = {}) {
   const env = options.env ?? process.env;
   let fileEnv = {};
   if (options.envFile !== null && options.envFile !== false && options.envFile !== '') {
+    const defaultEnvPath =
+      firstNonEmpty(env.MDN_COMPANY_ENV_FILE) ||
+      join(resolve(firstNonEmpty(env.MDN_COMPANY_HOME) || join(homedir(), '.mdn-company')), 'env');
     const resolvedEnvPath =
-      typeof options.envFile === 'string'
-        ? resolve(options.envFile)
-        : join(resolve(env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company')), 'env');
+      typeof options.envFile === 'string' ? resolve(options.envFile) : resolve(defaultEnvPath);
     fileEnv = parseEnvFileMap(resolvedEnvPath);
   }
 
@@ -6322,6 +6328,7 @@ export function resolvePromotedPromptConfig(workflowKey, options = {}) {
     env.FOUNDRY_AIFDE_URL,
     fileEnv.MDN_AGENTS_API_URL,
     fileEnv.FOUNDRY_AGENTS_API_URL,
+    fileEnv.MDN_AGENTS_EVOLVE_URL,
     fileEnv.FOUNDRY_AIFDE_URL,
     'http://127.0.0.1:8787',
   );
@@ -6381,6 +6388,71 @@ export function resolvePromotedPromptConfig(workflowKey, options = {}) {
     ttlMs,
     timeoutMs,
   };
+}
+
+function isAbortOrTimeoutError(err, fetchSignal) {
+  return (
+    Boolean(fetchSignal?.aborted) ||
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    err?.code === 'ABORT_ERR' ||
+    err?.cause?.name === 'TimeoutError' ||
+    err?.cause?.name === 'AbortError' ||
+    err?.cause?.code === 'ABORT_ERR'
+  );
+}
+
+async function readBoundedResponseText(res, maxBytes) {
+  const contentLengthRaw = res.headers?.get?.('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined && String(contentLengthRaw).trim() !== '') {
+    const declaredLen = Number(contentLengthRaw);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: 'response_too_large' };
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          const chunk =
+            value instanceof Uint8Array
+              ? value
+              : typeof value === 'string'
+                ? Buffer.from(value, 'utf8')
+                : new Uint8Array(value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, reason: 'response_too_large' };
+          }
+          chunks.push(chunk);
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be closed or released
+      }
+    }
+    return { ok: true, text: Buffer.concat(chunks, totalBytes).toString('utf8') };
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, reason: 'response_too_large' };
+  }
+  return { ok: true, text };
 }
 
 function awaitWithCallerSignal(promise, signal) {
@@ -6495,10 +6567,23 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
             signal: fetchSignal,
           });
           if (!res.ok) {
+            await res.body?.cancel?.().catch(() => {});
             return { ok: false, reason: `http_${res.status}` };
           }
+          let bodyResult;
           try {
-            const data = await res.json();
+            bodyResult = await readBoundedResponseText(res, PROMOTED_PROMPT_MAX_RESPONSE_BYTES);
+          } catch (err) {
+            if (isAbortOrTimeoutError(err, fetchSignal)) {
+              throw err;
+            }
+            return { ok: false, reason: 'network_error' };
+          }
+          if (!bodyResult.ok) {
+            return bodyResult;
+          }
+          try {
+            const data = JSON.parse(bodyResult.text);
             return { ok: true, data };
           } catch {
             return { ok: false, reason: invalidJsonReason };
@@ -6564,6 +6649,15 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
               candidateDigest,
             });
           }
+          if (rawPrompt.length > PROMOTED_PROMPT_MAX_RAW_LEN) {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'promoted_prompt_too_large', {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: targetVersion.id ?? null,
+              version: targetVersion.version ?? null,
+              candidateDigest,
+            });
+          }
 
           let adapted;
           try {
@@ -6611,14 +6705,10 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
           }
           return resolved;
         } catch (err) {
-          const isTimeout =
-            err?.name === 'TimeoutError' ||
-            err?.name === 'AbortError' ||
-            err?.code === 'ABORT_ERR';
           return makeFallback(
             workflowKey,
             inlineSystemPrompt,
-            isTimeout ? 'timeout' : 'network_error',
+            isAbortOrTimeoutError(err, fetchSignal) ? 'timeout' : 'network_error',
             { agentId: cfg.agentId },
           );
         }
@@ -6668,10 +6758,21 @@ export function resolveSystemPromptForWorkflow(promptText) {
       nudge: '请使用工具完成操作：先调 evaluate_function(GetSalesCollateralContext)，再调 apply_action(ProposeTailoredSalesCollateral)，最后调 submit_workflow_proposal({})。',
     };
   }
+  if (
+    text.includes('GetCommunicationIntakeContext') ||
+    text.includes('ProposeCommunicationIntakeConsultation') ||
+    text.includes('CommunicationIntake')
+  ) {
+    return {
+      workflowKey: 'consultation',
+      systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
+      nudge: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+    };
+  }
   return {
-    workflowKey: 'consultation',
+    workflowKey: 'unmapped',
     systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
-    nudge: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+    nudge: '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。',
   };
 }
 
