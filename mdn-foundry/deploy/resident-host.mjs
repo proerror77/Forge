@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import { mountCrmConsoleRoutes } from './crm-console-api.mjs';
 import { installProcessDiagnostics } from './process-diagnostics.mjs';
 
@@ -576,7 +577,41 @@ export function createDbPolicyReader(db, metadata, ontologyId) {
   };
 }
 
-function wrapPolicyResponse(res, { roleName, transformFn }) {
+const MAX_POLICY_DECOMPRESSED_BYTES = 32 * 1024 * 1024;
+
+function decodePolicyResponseBody(rawBuf, contentEncodingHeader) {
+  const rawEncoding = Array.isArray(contentEncodingHeader)
+    ? contentEncodingHeader.join(',')
+    : String(contentEncodingHeader ?? '');
+  const normalized = rawEncoding.trim().toLowerCase();
+  if (!normalized || normalized === 'identity') {
+    return { ok: true, buffer: rawBuf };
+  }
+  try {
+    if (normalized === 'br') {
+      return { ok: true, buffer: brotliDecompressSync(rawBuf, { maxOutputLength: MAX_POLICY_DECOMPRESSED_BYTES }) };
+    }
+    if (normalized === 'gzip' || normalized === 'x-gzip') {
+      return { ok: true, buffer: gunzipSync(rawBuf, { maxOutputLength: MAX_POLICY_DECOMPRESSED_BYTES }) };
+    }
+    if (normalized === 'deflate') {
+      return { ok: true, buffer: inflateSync(rawBuf, { maxOutputLength: MAX_POLICY_DECOMPRESSED_BYTES }) };
+    }
+    return { ok: false, reason: `unsupported content-encoding '${normalized}'` };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `invalid '${normalized}' compressed response body (${error instanceof Error ? error.message : String(error)})`,
+    };
+  }
+}
+
+export function wrapPolicyResponse(res, { roleName, transformFn }) {
+  // Signal Foundry's dynamic httpCompressionMiddleware (apps/gateway/http-compression.js)
+  // to skip br/gzip compression so this outer policy interceptor receives raw JSON directly.
+  res.locals = res.locals || {};
+  res.locals.skipDynamicCompression = true;
+
   const origWriteHead = res.writeHead.bind(res);
   const origWrite = res.write.bind(res);
   const origEnd = res.end.bind(res);
@@ -656,6 +691,10 @@ function wrapPolicyResponse(res, { roleName, transformFn }) {
       }
       delete mergedHeaders['content-length'];
       delete mergedHeaders['transfer-encoding'];
+      if (outBuf !== rawBuf || overrideContentType) {
+        delete mergedHeaders['content-encoding'];
+        delete mergedHeaders['etag'];
+      }
       if (overrideContentType) {
         mergedHeaders['content-type'] = overrideContentType;
       }
@@ -698,9 +737,15 @@ function wrapPolicyResponse(res, { roleName, transformFn }) {
       return res;
     }
 
+    const decoded = decodePolicyResponseBody(rawBuf, mergedHeaders['content-encoding']);
+    if (!decoded.ok) {
+      failClosed(`Policy role '${roleName}' rejected compressed JSON response: ${decoded.reason}`);
+      return res;
+    }
+
     let parsed;
     try {
-      parsed = JSON.parse(rawBuf.toString('utf8'));
+      parsed = JSON.parse(decoded.buffer.toString('utf8'));
     } catch {
       failClosed(`Policy role '${roleName}' rejected malformed JSON response`);
       return res;
