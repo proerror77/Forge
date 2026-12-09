@@ -5899,7 +5899,7 @@ const COGNITIVE_TOOL_JSON_SCHEMAS = Object.freeze({
   },
 });
 
-const AIP_CONSULTATION_SYSTEM_PROMPT = [
+export const AIP_CONSULTATION_SYSTEM_PROMPT = [
   '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控 AIP 认知会诊助手，运行在 Foundry 隔离 Scenario 沙箱内。',
   '你的职责是对已通过前置滤网、但存在歧义或需结合企业上下文判断的跨渠道沟通线索单（CommunicationIntake）完成严谨的中文商业会诊，并将提案提交独立审阅人把关。',
   '严格遵守以下执行顺序与约束：',
@@ -5914,7 +5914,7 @@ const AIP_CONSULTATION_SYSTEM_PROMPT = [
   '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。不要在提交后继续额外调用工具。',
 ].join('\n');
 
-const AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT = [
+export const AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT = [
   '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控外联跟进 AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
   '你的职责是针对 CRM 活跃商机及外发信件/消息超过 3 天或 5 天未回复的外联线程（OutreachThread），起草自然、克制、像顾问本人写的跟进邮件/消息草稿（Tier-2 ExternalDispatch），提交独立审阅人把关后再外发。',
   '严格遵守以下执行顺序与约束：',
@@ -5956,38 +5956,877 @@ const AIP_POST_MEETING_SYSTEM_PROMPT = [
   '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）提交审阅。',
 ].join('\n');
 
-function resolveSystemPromptForWorkflow(promptText) {
+// ---------------------------------------------------------------------------
+// :8787 MDN-Agents Promoted Evolve Prompt Loader & Foundry Tool-Calling Composer
+// Self-contained in implementation.mjs (single-file Foundry installation contract)
+// Re-exported by mdn-foundry/evolve/promoted-prompt-loader.mjs
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_PROMOTED_AGENT_IDS = Object.freeze({
+  consultation: 'e6a4c9d9-be52-4de8-bbf5-023305aade3d',
+  outreach: 'd49d7fe5-9ea2-4fb2-9299-cf14d10792ea',
+});
+
+const PROMOTED_PROMPT_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const PROMOTED_PROMPT_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PROMOTED_PROMPT_DISABLED_VALUES = new Set(['0', 'false', 'no', 'off', 'disabled']);
+const PROMOTED_PROMPT_DEFAULT_TTL_MS = 60_000;
+const PROMOTED_PROMPT_DEFAULT_TIMEOUT_MS = 3_000;
+const PROMOTED_PROMPT_MIN_RAW_LEN = 20;
+export const PROMOTED_PROMPT_MAX_RAW_LEN = 64_000;
+export const PROMOTED_PROMPT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const PROMOTED_PROMPT_MIN_ADAPTED_LEN = 50;
+const PROMOTED_PROMPT_HISTORY_LIMIT = 20;
+
+const RAW_JSON_SECTION_HEADER_RE =
+  /^\s*\d+[.、)]\s*(?:输出格式|返回格式|JSON\s*(?:输出|格式)|Output\s+Format\b)/i;
+const NUMBERED_SECTION_HEADER_RE = /^\s*\d+[.、)]\s+\S/;
+const RAW_JSON_DIRECTIVE_LINE_PATTERNS = [
+  /(?:仅|只)(?:输出|返回)[^\n]*(?:最终\s*)?(?:单个\s*)?JSON/i,
+  /(?:仅|只)(?:输出|返回)[^\n]*第\s*\d+\s*条[^\n]*JSON/i,
+  /直接输出(?:单个)?(?:合法\s*)?JSON/i,
+  /不要包含\s*Markdown\s*代码块|JSON\s*之外的多余/i,
+  /\b(?:output|return|respond(?:\s+with)?)\s+(?:only\s+)?(?:a\s+single\s+)?(?:raw\s+|valid\s+|final\s+)?json\b/i,
+  /\b(?:do\s+not|don't|never)\s+(?:call|invoke|use)\s+tools?\b/i,
+  /^\s*\{["'](?:recommendedDisposition|strategyAction|cadenceStage|aipConfidence)["']\s*:.*\}\s*$/,
+];
+
+const FOUNDRY_TOOL_PROTOCOL_ENVELOPES = Object.freeze({
+  consultation: Object.freeze({
+    readFunction: 'GetCommunicationIntakeContext',
+    readParam: 'intake',
+    proposeAction: 'ProposeCommunicationIntakeConsultation',
+    envelopeTop: [
+      '【Foundry Scenario 工具调用协议（最高优先级，严格覆盖下文任何纯文本或 JSON 输出表述）】',
+      '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控 AIP 认知会诊助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+      '严禁直接以纯文本或原始 JSON 回复结束对话！你必须按以下顺序通过函数工具调用完成会诊并将提案提交独立审阅人把关（零自动外发、零绕过 Scenario）：',
+      '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+      '2. 第一步：先调用 evaluate_function，function="GetCommunicationIntakeContext"，input={"intake": <用户载荷中的 object>}，读取该沟通线索单及其关联对象、当前所有 CRM 客户组织（organizations）与活跃商机（activeOpportunities）。',
+      '3. 第二步：严格遵循下文「MDN-Agents Promoted 业务裁决 SOP」完成判断，并调用一次 apply_action，action="ProposeCommunicationIntakeConsultation"，将裁决结果严格映射到以下 Action 入参（严禁传入未声明字段或值为 null 的可选字段）：',
+      '   - intake（必填）：与用户载荷中 object 完全一致的引用对象 {"type":"CommunicationIntake","id":"<线索ID>"}。',
+      '   - recommendedDisposition（必填）：精确四选一 "archive_noise" | "submit_sales_signal" | "keep_decision_pending" | "escalate_delivery_issue"。',
+      '   - consultationSummary（必填）：中文简洁结论与依据（至少 12 字，遵循下文 SOP 字数控制，严禁包含手机号/邮箱/身份证/密钥）。',
+      '   - aipConfidence（必填）：0 到 100 之间的数值。',
+      '   - matchedOrganization（可选；仅在匹配到有效组织时传入；无匹配或归档噪音时省略该键，严禁传 null，严禁传 matchedOrganizationId）：对象引用 {"type":"Organization","id":"<组织ID>"}（直接使用上下文 organizations[].ref）。',
+      '   - matchedOpportunity（可选；仅在匹配到活跃商机时传入；无匹配、终态商机或归档噪音时省略该键，严禁传 null，严禁传 matchedOpportunityId）：对象引用 {"type":"Opportunity","id":"<商机ID>"}（直接使用上下文 activeOpportunities[].ref）。',
+      '   - proposedNextAction（可选；有明确可执行下一步动作时传非空中文字符串；归档噪音或无动作时省略该键，严禁传 null 或空字符串）。',
+      '   注意：下文 SOP 中提及的 matchedOrganizationId / matchedOpportunityId 均对应上述 matchedOrganization / matchedOpportunity 对象引用；凡下文写「填 null」的可选字段在 apply_action 入参中一律省略该键。',
+      '4. 第三步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。不要在提交后继续调用工具，也不要输出原始 JSON 文本。',
+    ].join('\n'),
+    reminderBottom:
+      '【执行提醒】务必依次通过工具调用 evaluate_function(GetCommunicationIntakeContext) -> apply_action(ProposeCommunicationIntakeConsultation) -> submit_workflow_proposal({})；严禁仅输出 JSON 文本而不调用工具，严禁向 apply_action 传入 null 或未定义字段。',
+  }),
+  outreach: Object.freeze({
+    readFunction: 'GetOutreachFollowUpContext',
+    readParam: 'thread',
+    proposeAction: 'ProposeOutreachFollowUp',
+    envelopeTop: [
+      '【Foundry Scenario 工具调用协议（最高优先级，严格覆盖下文任何纯文本或 JSON 输出表述）】',
+      '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控外联跟进 AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
+      '严禁直接以纯文本或原始 JSON 回复结束对话！你必须按以下顺序通过函数工具调用起草 Tier-2 待审草稿并提交独立审阅人把关（绝不自动外发、绝不绕过 Scenario）：',
+      '1. 所有 evaluate_function 和 apply_action 调用都必须携带用户载荷中提供的 scenarioId。',
+      '2. 第一步：先调用 evaluate_function，function="GetOutreachFollowUpContext"，input={"thread": <用户载荷中的 object>}，读取该外联线程、沉默天数、客户组织、商机阶段、联系人渠道画像（contacts 与 crossChannelHint）、语种规则（languageRule.preferredReplyLanguage）与销售弹药库。',
+      '3. 第二步：严格遵循下文「MDN-Agents Promoted 外联跟进 SOP」完成策略判定与文案起草，并调用一次 apply_action，action="ProposeOutreachFollowUp"，将结果严格映射到以下 Action 入参（严禁传入未声明字段或值为 null 的可选字段）：',
+      '   - thread（必填）：与用户载荷中 object 完全一致的引用对象 {"type":"OutreachThread","id":"<线程ID>"}。',
+      '   - strategyAction（必填）：精确三选一 "send_follow_up" | "switch_channel" | "mark_dormant"。',
+      '   - cadenceStage（必填）：精确五选一 "d1_receipt_check" | "d3_nudge" | "d7_value_add" | "d14_channel_switch" | "dormant"。',
+      '   - followUpStrategySummary（必填）：中文策略与依据（至少 12 字，遵循下文 SOP 字数控制，严禁包含手机号/邮箱/身份证/密钥）。',
+      '   - nextFollowUpDays（可选）：1 到 30 的整数（休眠时省略该键，严禁传 null）。',
+      '   - dispatchConnector（可选；休眠时省略）：精确四选一 "feishu_mail" | "gws_gmail" | "feishu_im" | "feishu_task"。',
+      '   - dispatchOperation（可选；休眠时省略）：精确四选一 "mail_send" | "mail_draft" | "im_send" | "task_create"。',
+      '   - draftSubject（非休眠必填；休眠时省略，严禁传 null 或空字符串）：1–300 字草稿主题。',
+      '   - draftBody（非休眠必填；休眠时省略，严禁传 null 或空字符串）：不少于 10 字的草稿正文（微信口语与英/中语种严格遵循下文 SOP）。',
+      '   - draftTargetSummary（可选；非休眠建议填写，不含手机号/邮箱）：1–300 字目标说明。',
+      '   - updatedOpportunityNextAction（可选；有明确商机推进动作时填写，无则省略）。',
+      '   注意：凡下文 SOP 写「休眠时可为 null」的可选字段在 apply_action 入参中一律省略该键，绝不传 null。',
+      '4. 第三步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。绝不绕过 Scenario 或自动外发，不要仅输出原始 JSON 文本。',
+    ].join('\n'),
+    reminderBottom:
+      '【执行提醒】务必依次通过工具调用 evaluate_function(GetOutreachFollowUpContext) -> apply_action(ProposeOutreachFollowUp) -> submit_workflow_proposal({})；严禁仅输出 JSON 文本而不调用工具，严禁向 apply_action 传入 null 或未定义字段。',
+  }),
+});
+
+function sha256Prefixed(text) {
+  return `sha256:${createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex')}`;
+}
+
+export function assertLoopbackHttpUrl(rawUrl, label = 'baseUrl') {
+  const value = String(rawUrl ?? '').trim();
+  if (!value) {
+    throw new Error(`${label} is required and must be a loopback http:// URL`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`Invalid ${label} URL`);
+  }
+  if (parsed.protocol !== 'http:') {
+    throw new Error(
+      `Refusing to send credentials to non-http ${label} protocol '${parsed.protocol}' (loopback http:// only)`,
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Refusing ${label} URL containing embedded credentials`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Refusing ${label} URL containing query or fragment`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!PROMOTED_PROMPT_LOOPBACK_HOSTS.has(host)) {
+    throw new Error(
+      `Refusing to send credentials to non-loopback ${label} host '${parsed.hostname}' (allowed: 127.0.0.1, localhost, [::1])`,
+    );
+  }
+  const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function assertUuidPathParam(value, paramName = 'id') {
+  const trimmed = String(value ?? '').trim();
+  if (!PROMOTED_PROMPT_UUID_RE.test(trimmed)) {
+    throw new Error(`Invalid UUID for path parameter '${paramName}'`);
+  }
+  return encodeURIComponent(trimmed);
+}
+
+function parseEnvFileMap(filePath) {
+  const out = {};
+  if (!filePath || typeof filePath !== 'string') return out;
+  try {
+    if (!existsSync(filePath)) return out;
+    const content = readFileSync(filePath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eq = line.indexOf('=');
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      let val = line.slice(eq + 1).trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      out[key] = val;
+    }
+  } catch {
+    // Ignore unreadable fallback env file
+  }
+  return out;
+}
+
+function compareIsoTimestampDesc(a, b) {
+  const strA = typeof a === 'string' ? a.trim() : '';
+  const strB = typeof b === 'string' ? b.trim() : '';
+  const msA = strA ? Date.parse(strA) : Number.NaN;
+  const msB = strB ? Date.parse(strB) : Number.NaN;
+  const validA = Number.isFinite(msA);
+  const validB = Number.isFinite(msB);
+  if (validA !== validB) return validB ? 1 : -1;
+  if (validA && validB && msA !== msB) return msB - msA;
+  if (strB > strA) return 1;
+  if (strB < strA) return -1;
+  return 0;
+}
+
+function normalizeCandidateDigest(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^sha256:[0-9a-f]{64}$/i.test(trimmed)) {
+    return `sha256:${trimmed.slice(7).toLowerCase()}`;
+  }
+  if (/^[0-9a-f]{64}$/i.test(trimmed)) {
+    return `sha256:${trimmed.toLowerCase()}`;
+  }
+  return trimmed;
+}
+
+export function extractReleaseCandidateDigest(release) {
+  if (!release || typeof release !== 'object') return null;
+  const candidates = [
+    release.candidate_digest,
+    release.promotion_readback_json?.identity_chain?.approval?.recomputed_candidate_digest,
+    release.automation_policy?.winning_candidate_digest,
+    release.promotion_readback_json?.candidate_digest,
+    release.promotion_readback_json?.identity_chain?.evaluation?.candidate_digest,
+    release.evolve_provenance_json?.candidate_digest,
+  ];
+  for (const candidate of candidates) {
+    const normalized = normalizeCandidateDigest(candidate);
+    if (normalized) return normalized;
+  }
+  return null;
+}
+
+export function selectActiveProductionRelease(releasesInput) {
+  const list = Array.isArray(releasesInput)
+    ? releasesInput
+    : Array.isArray(releasesInput?.items)
+      ? releasesInput.items
+      : Array.isArray(releasesInput?.releases)
+        ? releasesInput.releases
+        : [];
+
+  const eligible = list.filter((r) => {
+    if (!r || typeof r !== 'object') return false;
+    const status = String(r.status ?? '').trim().toLowerCase();
+    const environment = String(r.environment ?? '').trim().toLowerCase();
+    const policySource = String(r.automation_policy?.source ?? '').trim().toLowerCase();
+    const versionId = typeof r.agent_version_id === 'string' ? r.agent_version_id.trim() : '';
+    return (
+      status === 'promoted' &&
+      environment === 'production' &&
+      policySource !== 'workflow_pack_release' &&
+      versionId.length > 0
+    );
+  });
+
+  if (eligible.length === 0) return null;
+
+  eligible.sort((a, b) => {
+    const primary = compareIsoTimestampDesc(a.promoted_at || a.created_at, b.promoted_at || b.created_at);
+    if (primary !== 0) return primary;
+    const created = compareIsoTimestampDesc(a.created_at, b.created_at);
+    if (created !== 0) return created;
+    const idA = String(a.id ?? '');
+    const idB = String(b.id ?? '');
+    if (idB > idA) return 1;
+    if (idB < idA) return -1;
+    return 0;
+  });
+
+  return eligible[0];
+}
+
+export function stripConflictingRawJsonDirectives(rawPrompt) {
+  const normalized = String(rawPrompt ?? '').replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const out = [];
+  let inRawJsonFormatSection = false;
+  let preservedHeaderEmitted = false;
+  let strippedLineCount = 0;
+
+  for (const line of lines) {
+    const isNumberedHeader = NUMBERED_SECTION_HEADER_RE.test(line);
+    if (RAW_JSON_SECTION_HEADER_RE.test(line)) {
+      inRawJsonFormatSection = true;
+      preservedHeaderEmitted = false;
+      strippedLineCount += 1;
+      continue;
+    }
+    if (inRawJsonFormatSection && isNumberedHeader) {
+      inRawJsonFormatSection = false;
+      preservedHeaderEmitted = false;
+    }
+
+    const matchesRawJsonDirective = RAW_JSON_DIRECTIVE_LINE_PATTERNS.some((re) => re.test(line));
+    if (matchesRawJsonDirective) {
+      strippedLineCount += 1;
+      continue;
+    }
+
+    if (inRawJsonFormatSection) {
+      if (!line.trim()) continue;
+      if (/^\s*\{.*\}\s*$/.test(line) || /JSON\s*对象|包含精确字段|代码块围栏/i.test(line)) {
+        strippedLineCount += 1;
+        continue;
+      }
+      if (!preservedHeaderEmitted) {
+        out.push('补充字段值校验要求（映射到 apply_action 对应参数）：');
+        preservedHeaderEmitted = true;
+      }
+      out.push(line);
+      continue;
+    }
+
+    out.push(line);
+  }
+
+  const cleanedPrompt = out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { cleanedPrompt, strippedLineCount };
+}
+
+export function adaptPromotedPromptForFoundryTools(workflowKey, promotedPrompt, meta = {}) {
+  const spec = FOUNDRY_TOOL_PROTOCOL_ENVELOPES[workflowKey];
+  if (!spec) {
+    throw new Error(`Unsupported workflowKey for promoted prompt adaptation: ${String(workflowKey)}`);
+  }
+  const raw = typeof promotedPrompt === 'string' ? promotedPrompt : '';
+  if (raw.trim().length < PROMOTED_PROMPT_MIN_RAW_LEN) {
+    throw new Error('Promoted system_prompt is empty or too short');
+  }
+  if (raw.length > PROMOTED_PROMPT_MAX_RAW_LEN) {
+    throw new Error(`Promoted system_prompt exceeds maximum length (${PROMOTED_PROMPT_MAX_RAW_LEN})`);
+  }
+  const { cleanedPrompt, strippedLineCount } = stripConflictingRawJsonDirectives(raw);
+  if (cleanedPrompt.length < PROMOTED_PROMPT_MIN_ADAPTED_LEN) {
+    throw new Error('Adapted promoted system_prompt is too short after stripping JSON-only directives');
+  }
+  const composedPrompt = [
+    spec.envelopeTop,
+    '【MDN-Agents Promoted 业务裁决与文案 SOP（以下所有规则均通过上述 apply_action 入参体现）】',
+    cleanedPrompt,
+    spec.reminderBottom,
+  ].join('\n\n');
+
+  return {
+    workflowKey,
+    systemPrompt: composedPrompt,
+    promptSha256: sha256Prefixed(raw),
+    composedPromptSha256: sha256Prefixed(composedPrompt),
+    strippedLineCount,
+    meta,
+  };
+}
+
+function parseBoundedMs(raw, fallback, min, max) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < min) return fallback;
+  return Math.min(max, Math.floor(num));
+}
+
+function firstNonEmpty(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+export function resolvePromotedPromptConfig(workflowKey, options = {}) {
+  const env = options.env ?? process.env;
+  let fileEnv = {};
+  if (options.envFile !== null && options.envFile !== false && options.envFile !== '') {
+    const defaultEnvPath =
+      firstNonEmpty(env.MDN_COMPANY_ENV_FILE) ||
+      join(resolve(firstNonEmpty(env.MDN_COMPANY_HOME) || join(homedir(), '.mdn-company')), 'env');
+    const resolvedEnvPath =
+      typeof options.envFile === 'string' ? resolve(options.envFile) : resolve(defaultEnvPath);
+    fileEnv = parseEnvFileMap(resolvedEnvPath);
+  }
+
+  const enabledRaw =
+    options.enabled !== undefined
+      ? String(options.enabled)
+      : firstNonEmpty(
+          env.MDN_EVOLVE_PROMOTED_PROMPTS_ENABLED,
+          fileEnv.MDN_EVOLVE_PROMOTED_PROMPTS_ENABLED,
+        );
+  const enabledNorm = String(enabledRaw).trim().toLowerCase();
+  const enabled = enabledNorm === '' ? true : !PROMOTED_PROMPT_DISABLED_VALUES.has(enabledNorm);
+
+  const rawBaseUrl = firstNonEmpty(
+    options.baseUrl,
+    env.MDN_AGENTS_API_URL,
+    env.FOUNDRY_AGENTS_API_URL,
+    env.MDN_AGENTS_EVOLVE_URL,
+    env.FOUNDRY_AIFDE_URL,
+    fileEnv.MDN_AGENTS_API_URL,
+    fileEnv.FOUNDRY_AGENTS_API_URL,
+    fileEnv.MDN_AGENTS_EVOLVE_URL,
+    fileEnv.FOUNDRY_AIFDE_URL,
+    'http://127.0.0.1:8787',
+  );
+
+  const token = firstNonEmpty(
+    options.token,
+    env.MDN_AGENTS_READ_TOKEN,
+    env.FOUNDRY_AGENTS_API_TOKEN,
+    env.MDN_AGENTS_EVOLVE_TOKEN,
+    env.FOUNDRY_AIFDE_TOKEN,
+    fileEnv.MDN_AGENTS_READ_TOKEN,
+    fileEnv.FOUNDRY_AGENTS_API_TOKEN,
+    fileEnv.MDN_AGENTS_EVOLVE_TOKEN,
+    fileEnv.FOUNDRY_AIFDE_TOKEN,
+  );
+
+  const tenantId = firstNonEmpty(
+    options.tenantId,
+    env.MDN_AGENTS_TENANT_ID,
+    env.FOUNDRY_AGENTS_TENANT_ID,
+    fileEnv.MDN_AGENTS_TENANT_ID,
+    fileEnv.FOUNDRY_AGENTS_TENANT_ID,
+  );
+
+  const agentEnvKey =
+    workflowKey === 'consultation'
+      ? 'MDN_EVOLVE_CONSULTATION_AGENT_ID'
+      : workflowKey === 'outreach'
+        ? 'MDN_EVOLVE_OUTREACH_AGENT_ID'
+        : null;
+  const rawAgentId = firstNonEmpty(
+    options.agentIds?.[workflowKey],
+    agentEnvKey ? env[agentEnvKey] : '',
+    agentEnvKey ? fileEnv[agentEnvKey] : '',
+    DEFAULT_PROMOTED_AGENT_IDS[workflowKey],
+  );
+
+  const ttlMs = parseBoundedMs(
+    options.ttlMs ?? env.MDN_EVOLVE_PROMOTED_PROMPT_TTL_MS ?? fileEnv.MDN_EVOLVE_PROMOTED_PROMPT_TTL_MS,
+    PROMOTED_PROMPT_DEFAULT_TTL_MS,
+    0,
+    3_600_000,
+  );
+  const timeoutMs = parseBoundedMs(
+    options.timeoutMs ?? env.MDN_EVOLVE_PROMOTED_PROMPT_TIMEOUT_MS ?? fileEnv.MDN_EVOLVE_PROMOTED_PROMPT_TIMEOUT_MS,
+    PROMOTED_PROMPT_DEFAULT_TIMEOUT_MS,
+    20,
+    30_000,
+  );
+
+  return {
+    enabled,
+    rawBaseUrl,
+    token,
+    tenantId,
+    agentId: String(rawAgentId ?? '').trim(),
+    ttlMs,
+    timeoutMs,
+  };
+}
+
+function isAbortOrTimeoutError(err, fetchSignal) {
+  return (
+    Boolean(fetchSignal?.aborted) ||
+    err?.name === 'TimeoutError' ||
+    err?.name === 'AbortError' ||
+    err?.code === 'ABORT_ERR' ||
+    err?.cause?.name === 'TimeoutError' ||
+    err?.cause?.name === 'AbortError' ||
+    err?.cause?.code === 'ABORT_ERR'
+  );
+}
+
+async function readBoundedResponseText(res, maxBytes) {
+  const contentLengthRaw = res.headers?.get?.('content-length');
+  if (contentLengthRaw !== null && contentLengthRaw !== undefined && String(contentLengthRaw).trim() !== '') {
+    const declaredLen = Number(contentLengthRaw);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: 'response_too_large' };
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          const chunk =
+            value instanceof Uint8Array
+              ? value
+              : typeof value === 'string'
+                ? Buffer.from(value, 'utf8')
+                : new Uint8Array(value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return { ok: false, reason: 'response_too_large' };
+          }
+          chunks.push(chunk);
+        }
+      }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be closed or released
+      }
+    }
+    return { ok: true, text: Buffer.concat(chunks, totalBytes).toString('utf8') };
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    return { ok: false, reason: 'response_too_large' };
+  }
+  return { ok: true, text };
+}
+
+function awaitWithCallerSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onAbort = () => {
+      rejectPromise(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolvePromise(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        rejectPromise(err);
+      },
+    );
+  });
+}
+
+export function createPromotedPromptLoader(loaderOptions = {}) {
+  const fetchImpl = loaderOptions.fetchImpl ?? globalThis.fetch;
+  const now = loaderOptions.now ?? (() => Date.now());
+  const cache = new Map();
+  const inFlight = new Map();
+
+  function makeFallback(workflowKey, inlineSystemPrompt, fallbackReason, meta = {}) {
+    return {
+      systemPrompt: inlineSystemPrompt,
+      provenance: Object.freeze({
+        source: 'inline_fallback',
+        workflowKey,
+        agentId: meta.agentId ?? null,
+        releaseId: meta.releaseId ?? null,
+        agentVersionId: meta.agentVersionId ?? null,
+        version: meta.version ?? null,
+        promptSha256: meta.promptSha256 ?? null,
+        candidateDigest: meta.candidateDigest ?? null,
+        composedPromptSha256: sha256Prefixed(inlineSystemPrompt),
+        fallbackReason,
+        cacheHit: false,
+      }),
+    };
+  }
+
+  async function resolveForWorkflow(workflowKey, inlineSystemPrompt, { signal } = {}) {
+    signal?.throwIfAborted?.();
+    if (!Object.hasOwn(FOUNDRY_TOOL_PROTOCOL_ENVELOPES, workflowKey)) {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'workflow_not_mapped');
+    }
+
+    const cfg = resolvePromotedPromptConfig(workflowKey, loaderOptions);
+    if (!cfg.enabled) {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'disabled_by_env');
+    }
+
+    const agentIdLower = cfg.agentId.toLowerCase();
+    if (!cfg.agentId || PROMOTED_PROMPT_DISABLED_VALUES.has(agentIdLower) || agentIdLower === 'none') {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'agent_disabled');
+    }
+
+    let safeAgentId;
+    try {
+      safeAgentId = assertUuidPathParam(cfg.agentId, 'agentId');
+    } catch {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'invalid_agent_id');
+    }
+
+    let safeBaseUrl;
+    try {
+      safeBaseUrl = assertLoopbackHttpUrl(cfg.rawBaseUrl, 'agents baseUrl');
+    } catch {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'invalid_base_url', { agentId: cfg.agentId });
+    }
+
+    if (!cfg.token) {
+      return makeFallback(workflowKey, inlineSystemPrompt, 'missing_read_token', { agentId: cfg.agentId });
+    }
+
+    const cacheKey = JSON.stringify([workflowKey, safeBaseUrl, cfg.tenantId, cfg.agentId]);
+    if (cfg.ttlMs > 0) {
+      const cached = cache.get(cacheKey);
+      if (cached && cached.expiresAt > now()) {
+        return {
+          systemPrompt: cached.systemPrompt,
+          provenance: Object.freeze({ ...cached.provenance, cacheHit: true }),
+        };
+      }
+      if (cached) cache.delete(cacheKey);
+    }
+
+    let pending = inFlight.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const headers = {
+          authorization: `Bearer ${cfg.token}`,
+          accept: 'application/json',
+          ...(cfg.tenantId ? { 'x-tenant-id': cfg.tenantId } : {}),
+        };
+        const fetchSignal = AbortSignal.timeout(cfg.timeoutMs);
+
+        const fetchJson = async (path, invalidJsonReason) => {
+          const res = await fetchImpl(`${safeBaseUrl}${path}`, {
+            method: 'GET',
+            headers,
+            redirect: 'error',
+            signal: fetchSignal,
+          });
+          if (!res.ok) {
+            await res.body?.cancel?.().catch(() => {});
+            return { ok: false, reason: `http_${res.status}` };
+          }
+          let bodyResult;
+          try {
+            bodyResult = await readBoundedResponseText(res, PROMOTED_PROMPT_MAX_RESPONSE_BYTES);
+          } catch (err) {
+            if (isAbortOrTimeoutError(err, fetchSignal)) {
+              throw err;
+            }
+            return { ok: false, reason: 'network_error' };
+          }
+          if (!bodyResult.ok) {
+            return bodyResult;
+          }
+          try {
+            const data = JSON.parse(bodyResult.text);
+            return { ok: true, data };
+          } catch {
+            return { ok: false, reason: invalidJsonReason };
+          }
+        };
+
+        try {
+          const releasesResp = await fetchJson(
+            `/api/agents/${safeAgentId}/releases`,
+            'invalid_releases_json',
+          );
+          if (!releasesResp.ok) {
+            return makeFallback(workflowKey, inlineSystemPrompt, releasesResp.reason, {
+              agentId: cfg.agentId,
+            });
+          }
+
+          const release = selectActiveProductionRelease(releasesResp.data);
+          if (!release) {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'no_promoted_production_release', {
+              agentId: cfg.agentId,
+            });
+          }
+
+          const candidateDigest = extractReleaseCandidateDigest(release);
+          const versionsResp = await fetchJson(
+            `/api/agents/${safeAgentId}/versions`,
+            'invalid_versions_json',
+          );
+          if (!versionsResp.ok) {
+            return makeFallback(workflowKey, inlineSystemPrompt, versionsResp.reason, {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: release.agent_version_id ?? null,
+              candidateDigest,
+            });
+          }
+
+          const versionsList = Array.isArray(versionsResp.data)
+            ? versionsResp.data
+            : Array.isArray(versionsResp.data?.items)
+              ? versionsResp.data.items
+              : Array.isArray(versionsResp.data?.versions)
+                ? versionsResp.data.versions
+                : [];
+          const targetVersion = versionsList.find((v) => v && v.id === release.agent_version_id) ?? null;
+          if (!targetVersion) {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'version_not_found', {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: release.agent_version_id ?? null,
+              candidateDigest,
+            });
+          }
+
+          const rawPrompt = typeof targetVersion.system_prompt === 'string' ? targetVersion.system_prompt : '';
+          if (rawPrompt.trim().length < PROMOTED_PROMPT_MIN_RAW_LEN) {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'empty_promoted_prompt', {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: targetVersion.id ?? null,
+              version: targetVersion.version ?? null,
+              candidateDigest,
+            });
+          }
+          if (rawPrompt.length > PROMOTED_PROMPT_MAX_RAW_LEN) {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'promoted_prompt_too_large', {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: targetVersion.id ?? null,
+              version: targetVersion.version ?? null,
+              candidateDigest,
+            });
+          }
+
+          let adapted;
+          try {
+            adapted = adaptPromotedPromptForFoundryTools(workflowKey, rawPrompt, {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: targetVersion.id ?? null,
+              version: targetVersion.version ?? null,
+            });
+          } catch {
+            return makeFallback(workflowKey, inlineSystemPrompt, 'adapted_prompt_invalid', {
+              agentId: cfg.agentId,
+              releaseId: release.id ?? null,
+              agentVersionId: targetVersion.id ?? null,
+              version: targetVersion.version ?? null,
+              promptSha256: sha256Prefixed(rawPrompt),
+              candidateDigest,
+            });
+          }
+
+          const provenance = Object.freeze({
+            source: 'mdn_agents_promoted',
+            workflowKey,
+            agentId: cfg.agentId,
+            releaseId: release.id ?? null,
+            agentVersionId: targetVersion.id ?? null,
+            version: targetVersion.version ?? null,
+            promptSha256: adapted.promptSha256,
+            candidateDigest,
+            composedPromptSha256: adapted.composedPromptSha256,
+            fallbackReason: null,
+            cacheHit: false,
+          });
+
+          const resolved = { systemPrompt: adapted.systemPrompt, provenance };
+          if (cfg.ttlMs > 0) {
+            if (cache.size >= 64 && !cache.has(cacheKey)) {
+              cache.delete(cache.keys().next().value);
+            }
+            cache.set(cacheKey, {
+              expiresAt: now() + cfg.ttlMs,
+              systemPrompt: adapted.systemPrompt,
+              provenance,
+            });
+          }
+          return resolved;
+        } catch (err) {
+          return makeFallback(
+            workflowKey,
+            inlineSystemPrompt,
+            isAbortOrTimeoutError(err, fetchSignal) ? 'timeout' : 'network_error',
+            { agentId: cfg.agentId },
+          );
+        }
+      })().finally(() => {
+        inFlight.delete(cacheKey);
+      });
+      inFlight.set(cacheKey, pending);
+    }
+
+    return awaitWithCallerSignal(pending, signal);
+  }
+
+  return {
+    resolveForWorkflow,
+    clearCache() {
+      cache.clear();
+    },
+    getCacheStats() {
+      return {
+        entries: cache.size,
+        inFlight: inFlight.size,
+      };
+    },
+  };
+}
+
+export function resolveSystemPromptForWorkflow(promptText) {
   const text = String(promptText ?? '');
   if (text.includes('GetMeetingFollowThroughContext') || text.includes('ProposePostMeetingFollowThrough')) {
     return {
+      workflowKey: 'post_meeting',
       systemPrompt: AIP_POST_MEETING_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetMeetingFollowThroughContext)，再调 apply_action(ProposePostMeetingFollowThrough)，最后调 submit_workflow_proposal({})。',
     };
   }
   if (text.includes('GetOutreachFollowUpContext') || text.includes('ProposeOutreachFollowUp') || text.includes('OutreachThread')) {
     return {
+      workflowKey: 'outreach',
       systemPrompt: AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
     };
   }
   if (text.includes('GetSalesCollateralContext') || text.includes('ProposeTailoredSalesCollateral') || text.includes('SalesCollateralRequest')) {
     return {
+      workflowKey: 'sales_collateral',
       systemPrompt: AIP_SALES_COLLATERAL_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetSalesCollateralContext)，再调 apply_action(ProposeTailoredSalesCollateral)，最后调 submit_workflow_proposal({})。',
     };
   }
+  if (
+    text.includes('GetCommunicationIntakeContext') ||
+    text.includes('ProposeCommunicationIntakeConsultation') ||
+    text.includes('CommunicationIntake')
+  ) {
+    return {
+      workflowKey: 'consultation',
+      systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
+      nudge: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+    };
+  }
   return {
+    workflowKey: 'unmapped',
     systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
-    nudge: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+    nudge: '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。',
   };
 }
 
-function createDeepSeekAgentDriver() {
+export async function resolveEffectiveSystemPromptForWorkflow(
+  promptText,
+  { promptLoader, signal } = {},
+) {
+  const base = resolveSystemPromptForWorkflow(promptText);
+  const loader = promptLoader ?? createPromotedPromptLoader();
+  const resolved = await loader.resolveForWorkflow(base.workflowKey, base.systemPrompt, { signal });
+  return {
+    workflowKey: base.workflowKey,
+    systemPrompt: resolved.systemPrompt,
+    nudge: base.nudge,
+    provenance: resolved.provenance,
+  };
+}
+
+function defaultPromptProvenanceLogger(entry) {
+  const logRaw = String(process.env.MDN_EVOLVE_PROMPT_LOG ?? '').trim().toLowerCase();
+  if (PROMOTED_PROMPT_DISABLED_VALUES.has(logRaw)) return;
+  try {
+    process.stderr.write(`${JSON.stringify({ event: 'aip_prompt_resolved', ...entry })}\n`);
+  } catch {
+    // Non-fatal diagnostic log failure
+  }
+}
+
+export function createDeepSeekAgentDriver(driverOptions = {}) {
   const cfg = resolveAipDriverConfig();
+  const promptLoader = driverOptions.promptLoader ?? createPromotedPromptLoader();
+  const onPromptResolved =
+    typeof driverOptions.onPromptResolved === 'function' ? driverOptions.onPromptResolved : null;
+  const logger =
+    driverOptions.logger === null
+      ? null
+      : typeof driverOptions.logger === 'function'
+        ? driverOptions.logger
+        : defaultPromptProvenanceLogger;
+  const provenanceHistory = [];
+  let lastProvenance = null;
+
   return {
     provider: cfg.provider,
     model: cfg.model,
+    promptLoader,
+    get lastPromptProvenance() {
+      return lastProvenance;
+    },
+    getPromptProvenanceHistory() {
+      return [...provenanceHistory];
+    },
     async run(prompt, tools, signal) {
+      signal?.throwIfAborted?.();
       const liveCfg = resolveAipDriverConfig();
       if (!liveCfg.apiKey) {
         throw new Error(
@@ -6007,7 +6846,33 @@ function createDeepSeekAgentDriver() {
         },
       }));
 
-      const { systemPrompt, nudge } = resolveSystemPromptForWorkflow(prompt);
+      const { systemPrompt, nudge, provenance } = await resolveEffectiveSystemPromptForWorkflow(
+        prompt,
+        { promptLoader, signal },
+      );
+      signal?.throwIfAborted?.();
+
+      const provenanceRecord = Object.freeze({
+        ...provenance,
+        model: liveCfg.model,
+        resolvedAt: new Date().toISOString(),
+      });
+      lastProvenance = provenanceRecord;
+      provenanceHistory.push(provenanceRecord);
+      if (provenanceHistory.length > PROMOTED_PROMPT_HISTORY_LIMIT) {
+        provenanceHistory.shift();
+      }
+      if (onPromptResolved) {
+        try {
+          onPromptResolved(provenanceRecord);
+        } catch {
+          // Non-fatal observer callback error
+        }
+      }
+      if (logger) {
+        logger(provenanceRecord);
+      }
+
       const messages = [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: prompt },
@@ -6015,7 +6880,7 @@ function createDeepSeekAgentDriver() {
 
       const maxTurns = Math.max(4, Math.min(20, Number(process.env.MDN_AIP_MAX_TURNS ?? 10) || 10));
       for (let turn = 0; turn < maxTurns; turn += 1) {
-        signal.throwIfAborted();
+        signal?.throwIfAborted?.();
         const res = await fetch(`${liveCfg.baseUrl}/chat/completions`, {
           method: 'POST',
           headers: {
@@ -6061,7 +6926,7 @@ function createDeepSeekAgentDriver() {
 
         // Cognitive tools MUST execute sequentially (Foundry rejects concurrent cognitive tool calls)
         for (const call of toolCalls) {
-          signal.throwIfAborted();
+          signal?.throwIfAborted?.();
           const toolName = call?.function?.name;
           const tool = tools.get(toolName);
           let parsedArgs = {};
