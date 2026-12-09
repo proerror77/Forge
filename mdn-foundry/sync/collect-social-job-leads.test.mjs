@@ -23,7 +23,10 @@ import {
   parseBossTimestamp,
 } from './social-job-leads-boss.mjs';
 import {
+  DEFAULT_XHS_QUERIES,
   MAX_IMAGES_PER_NOTE_HARD_CAP,
+  MAX_NOTES_PER_QUERY_DEFAULT,
+  VISION_EXTRACTION_SYSTEM_PROMPT,
   buildVisionChatRequest,
   collectXhsLeads,
   computePoliteDelayMs,
@@ -31,7 +34,9 @@ import {
   extractContactsFromText,
   extractNoteImageUrls,
   extractXhsLeadWithVision,
+  inferStartupAndFilterSignals,
   readProxyApiKeyFromYaml,
+  resolveDefaultXhsQueries,
   resolveVisionConfig,
 } from './social-job-leads-xhs.mjs';
 
@@ -679,7 +684,7 @@ test('Native MDNCompany Ontology (:4780) schema validation, dedupe, LinkCrmRelat
 
     // Check Markdown table columns & masked contact display
     const md = await readFile(outMd, 'utf8');
-    assert.match(md, /\| 时间 \| 渠道 \| 公司 \| 联系人 \| Email\/微信 \| 职位\/需求 \| 拟写入 MDNCompany 本体动作 \|/);
+    assert.match(md, /\| 时间 \| 渠道 \| 公司\(类型\/阶段\) \| 联系人 \| Email\/微信 \| 职位\/需求 \| 拟写入 MDNCompany 本体动作 \|/);
     assert.ok(md.includes(maskEmailForSanitizedReport('biz@yunfan-ai.com')));
     assert.ok(!md.includes('biz@yunfan-ai.com'));
     assert.ok(!md.includes('YunFanVP88'));
@@ -862,4 +867,337 @@ test('collect-social-job-leads.mjs loads & runs cleanly from a deployed runtime/
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('XHS AI-native startup targeting: upgraded default queries, non-literal AI-native detection, intern/big-tech default filters & overrides', async () => {
+  // 1. Upgraded 8 high-signal AI-native startup default queries & conservative max notes default
+  assert.deepEqual(DEFAULT_XHS_QUERIES, [
+    'AI 创业 招聘',
+    'AI native 招聘',
+    'Founding Engineer 招聘',
+    'AI 出海 招聘',
+    'Agent 创业 招聘',
+    'AI 初创 团队 招人',
+    'Forward Deployed Engineer 招聘',
+    'AI 产品 早期 招聘',
+  ]);
+  assert.ok(MAX_NOTES_PER_QUERY_DEFAULT >= 5 && MAX_NOTES_PER_QUERY_DEFAULT <= 6);
+  assert.deepEqual(resolveDefaultXhsQueries('Founding Engineer 招聘, AI 出海 招聘'), [
+    'Founding Engineer 招聘',
+    'AI 出海 招聘',
+  ]);
+  assert.match(VISION_EXTRACTION_SYSTEM_PROMPT, /ai_native_startup/);
+  assert.match(VISION_EXTRACTION_SYSTEM_PROMPT, /isInternOrCampusOnly/);
+  assert.match(VISION_EXTRACTION_SYSTEM_PROMPT, /isAiNativeOrStartup/);
+
+  // 2. CLI defaults: includeBigTech=false, includeInterns=false; overrides toggle cleanly
+  const cliDefaults = parseCliArgs([]);
+  assert.equal(cliDefaults.includeBigTech, false);
+  assert.equal(cliDefaults.includeInterns, false);
+  const cliOverrides = parseCliArgs(['--include-big-tech', '--include-interns', '--xhs-queries', 'AI native 招聘']);
+  assert.equal(cliOverrides.includeBigTech, true);
+  assert.equal(cliOverrides.includeInterns, true);
+  assert.deepEqual(cliOverrides.xhsQueries, ['AI native 招聘']);
+
+  // 3. Deterministic fallback signal inference (non-literal AI-native startup, ex-big-tech founder, big tech, lab intern)
+  const indieStartupSig = inferStartupAndFilterSignals({
+    title: '出海效率工具团队招 Founding Engineer',
+    desc: '12人早期种子轮团队，面向北美用户的开发工具，老板直招，期权丰厚',
+    companyName: 'FlowCraft',
+    positionTitle: 'Founding Engineer',
+  });
+  assert.equal(indieStartupSig.companyCategory, 'ai_native_startup');
+  assert.equal(indieStartupSig.companyStage, 'seed_or_angel');
+  assert.equal(indieStartupSig.isAiNativeOrStartup, true);
+  assert.equal(indieStartupSig.isInternOrCampusOnly, false);
+
+  const exBigTechFounderSig = inferStartupAndFilterSignals({
+    title: '前阿里CTO创业团队招全栈产品工程师',
+    desc: '天使轮融资，打造海外工作流产品，创始人直招',
+    positionTitle: 'Full-stack Product Engineer',
+  });
+  assert.equal(exBigTechFounderSig.companyCategory, 'ai_native_startup');
+  assert.equal(exBigTechFounderSig.isAiNativeOrStartup, true);
+
+  const bigTechSig = inferStartupAndFilterSignals({
+    title: '阿里云招高级架构师，负责大模型从0到1落地',
+    companyName: '阿里云',
+    positionTitle: 'AI 架构师',
+  });
+  assert.equal(bigTechSig.companyCategory, 'big_tech');
+  assert.equal(bigTechSig.companyStage, 'public_or_giant');
+  assert.equal(bigTechSig.isAiNativeOrStartup, false);
+
+  const labInternSig = inferStartupAndFilterSignals({
+    title: '上海人工智能实验室暑期科研实习生招募',
+    companyName: '上海人工智能实验室',
+    positionTitle: 'Agent 科研实习生',
+  });
+  assert.equal(labInternSig.companyCategory, 'research_lab');
+  assert.equal(labInternSig.isInternOrCampusOnly, true);
+
+  // 4. End-to-end collector filtering: AI-native startup (without literal "AI公司") + B2B enterprise kept;
+  //    intern-only, big_tech, research_lab, traditional_enterprise (personal_ai_role) excluded by default!
+  const refDate = new Date('2026-12-09T06:00:00.000Z');
+  const noteFixtures = {
+    'note-ai-native': {
+      title: '10人出海协作工具团队招 Founding Engineer',
+      desc: 'Seed 轮融资，硅谷+上海分布式小团队，创始人直招，不写空话，邮件见海报',
+      author: 'Alex创始人',
+      time: Date.parse('2026-12-08T10:00:00Z'),
+      vision: {
+        isRelevant: true,
+        leadType: 'personal_ai_role',
+        companyCategory: 'ai_native_startup',
+        companyStage: 'seed_or_angel',
+        isAiNativeOrStartup: true,
+        isInternOrCampusOnly: false,
+        sourceTimestamp: '2026-12-08T10:00:00.000Z',
+        companyName: 'RelayFlow Labs',
+        contactName: 'Alex',
+        contactTitle: 'Founder & CEO',
+        contactEmail: 'founders[at]relayflow.dev',
+        contactWechat: null,
+        positionTitle: 'Founding Engineer (Full-stack & Agent Workflow)',
+        location: '上海 / Remote',
+        salaryOrBudget: '40-65K + 期权',
+        summary: '出海 Seed 轮 AI-native 效率工具团队创始人直招 Founding Engineer（全文未写“AI公司”）。',
+        confidence: 0.95,
+      },
+    },
+    'note-intern-lab': {
+      title: '上海人工智能实验室 2026 暑期科研实习生招募',
+      desc: '面向在校硕博生，多智能体方向日常实习',
+      author: 'Lab招募',
+      time: Date.parse('2026-12-08T08:00:00Z'),
+      vision: {
+        isRelevant: true,
+        leadType: 'personal_ai_role',
+        companyCategory: 'research_lab',
+        companyStage: 'public_or_giant',
+        isAiNativeOrStartup: false,
+        isInternOrCampusOnly: true,
+        sourceTimestamp: '2026-12-08T08:00:00.000Z',
+        companyName: '上海人工智能实验室',
+        contactName: '研究员',
+        contactTitle: '课题组',
+        contactEmail: 'lab@shlab.org.cn',
+        contactWechat: null,
+        positionTitle: '大模型科研实习生',
+        location: '上海',
+        salaryOrBudget: '400/天',
+        summary: '上海人工智能实验室招募科研实习生。',
+        confidence: 0.92,
+      },
+    },
+    'note-big-tech': {
+      title: '阿里云通义工程团队社招 AI 应用工程师',
+      desc: '杭州/上海社招 P7/P8',
+      author: '阿里云HR',
+      time: Date.parse('2026-12-08T07:00:00Z'),
+      vision: {
+        isRelevant: true,
+        leadType: 'personal_ai_role',
+        companyCategory: 'big_tech',
+        companyStage: 'public_or_giant',
+        isAiNativeOrStartup: false,
+        isInternOrCampusOnly: false,
+        sourceTimestamp: '2026-12-08T07:00:00.000Z',
+        companyName: '阿里云',
+        contactName: '阿里云招聘',
+        contactTitle: 'HR',
+        contactEmail: 'ali-recruiting@alibaba-inc.com',
+        contactWechat: null,
+        positionTitle: '高级 AI 应用工程师',
+        location: '杭州',
+        salaryOrBudget: '50-80K',
+        summary: '阿里云社招高级 AI 应用工程师。',
+        confidence: 0.9,
+      },
+    },
+    'note-trad-enterprise-role': {
+      title: '博世中国招聘 AI 架构师',
+      desc: '传统汽车零部件巨头数字化部门社招',
+      author: 'BoschHR',
+      time: Date.parse('2026-12-07T10:00:00Z'),
+      vision: {
+        isRelevant: true,
+        leadType: 'personal_ai_role',
+        companyCategory: 'traditional_enterprise',
+        companyStage: 'public_or_giant',
+        isAiNativeOrStartup: false,
+        isInternOrCampusOnly: false,
+        sourceTimestamp: '2026-12-07T10:00:00.000Z',
+        companyName: '博世中国',
+        contactName: 'HR',
+        contactTitle: '招聘经理',
+        contactEmail: 'jobs@bosch-demo.cn',
+        contactWechat: null,
+        positionTitle: 'AI 架构师',
+        location: '苏州',
+        salaryOrBudget: '40-55K',
+        summary: '博世中国社招 AI 架构师。',
+        confidence: 0.88,
+      },
+    },
+    'note-trad-b2b': {
+      title: '寻企业 AI Agent 研发转型顾问与定制交付团队',
+      desc: '传统制造业集团有明确年度预算，找成熟 B2B 顾问团队导入 AI-Native 研发流程',
+      author: 'CIO办公室',
+      time: Date.parse('2026-12-07T09:00:00Z'),
+      vision: {
+        isRelevant: true,
+        leadType: 'company_b2b',
+        companyCategory: 'traditional_enterprise',
+        companyStage: 'public_or_giant',
+        isAiNativeOrStartup: false,
+        isInternOrCampusOnly: false,
+        sourceTimestamp: '2026-12-07T09:00:00.000Z',
+        companyName: '华工智造集团',
+        contactName: '陈总监',
+        contactTitle: '数字化总监',
+        contactEmail: 'cio@huagong-mfg.cn',
+        contactWechat: null,
+        positionTitle: '企业 AI Agent 研发体系咨询与落地外包',
+        location: '上海',
+        salaryOrBudget: '百万级预算',
+        summary: '传统制造集团采购企业 AI 研发转型咨询与落地服务（ManDoNothing B2B 需求）。',
+        confidence: 0.91,
+      },
+    },
+  };
+
+  const makeMockRunXhsCli = () => async (args) => {
+    if (args[0] === 'search') {
+      return {
+        ok: true,
+        exitCode: 0,
+        data: {
+          items: Object.entries(noteFixtures).map(([id, n]) => ({
+            id,
+            note_card: { display_title: n.title },
+          })),
+        },
+      };
+    }
+    if (args[0] === 'read') {
+      const f = noteFixtures[args[1]];
+      return {
+        ok: true,
+        exitCode: 0,
+        data: {
+          items: [
+            {
+              id: args[1],
+              note_card: {
+                title: f.title,
+                desc: f.desc,
+                time: f.time,
+                user: { nickname: f.author },
+                interact_info: { comment_count: '0' },
+                image_list: [],
+              },
+            },
+          ],
+        },
+      };
+    }
+    return { ok: true, exitCode: 0, data: {} };
+  };
+
+  const mockVisionExtractor = async ({ note }) => noteFixtures[note.noteId].vision;
+
+  // Default mode: includeBigTech=false, includeInterns=false
+  const defaultRes = await collectXhsLeads({
+    queries: ['Founding Engineer 招聘'],
+    maxNotesPerQuery: 6,
+    windowDays: 14,
+    referenceDate: refDate,
+    sleepFn: async () => {},
+    imageLoader: async () => ({ dataUrls: [], warnings: [] }),
+    runXhsCli: makeMockRunXhsCli(),
+    visionExtractor: mockVisionExtractor,
+  });
+  assert.equal(defaultRes.counts.excludedInternCount, 1); // note-intern-lab
+  assert.equal(defaultRes.counts.excludedBigTechCount, 2); // note-big-tech + note-trad-enterprise-role
+  assert.equal(defaultRes.leads.length, 2); // note-ai-native + note-trad-b2b (B2B kept!)
+  assert.equal(defaultRes.leads[0].companyName, 'RelayFlow Labs'); // AI-native startup prioritized #1!
+  assert.equal(defaultRes.leads[0].companyCategory, 'ai_native_startup');
+  assert.equal(defaultRes.leads[0].companyStage, 'seed_or_angel');
+  assert.equal(defaultRes.leads[0].isAiNativeOrStartup, true);
+  assert.equal(defaultRes.leads[0].isInternOrCampusOnly, false);
+  assert.equal(defaultRes.leads[0].contactEmail, 'founders@relayflow.dev');
+  assert.equal(defaultRes.leads[1].companyName, '华工智造集团'); // Enterprise B2B consulting preserved!
+  assert.equal(defaultRes.leads[1].leadType, 'company_b2b');
+
+  // Override mode: --include-big-tech (still excludes interns by default!)
+  const withBigTech = await collectXhsLeads({
+    queries: ['Founding Engineer 招聘'],
+    maxNotesPerQuery: 6,
+    windowDays: 14,
+    referenceDate: refDate,
+    includeBigTech: true,
+    includeInterns: false,
+    sleepFn: async () => {},
+    imageLoader: async () => ({ dataUrls: [], warnings: [] }),
+    runXhsCli: makeMockRunXhsCli(),
+    visionExtractor: mockVisionExtractor,
+  });
+  assert.equal(withBigTech.counts.excludedInternCount, 1);
+  assert.equal(withBigTech.counts.excludedBigTechCount, 0);
+  assert.equal(withBigTech.leads.length, 4);
+  assert.equal(withBigTech.leads[0].companyName, 'RelayFlow Labs'); // AI-native startup STILL ranked ahead of big_tech!
+
+  // Override mode: --include-big-tech + --include-interns
+  const withAll = await collectXhsLeads({
+    queries: ['Founding Engineer 招聘'],
+    maxNotesPerQuery: 6,
+    windowDays: 14,
+    referenceDate: refDate,
+    includeBigTech: true,
+    includeInterns: true,
+    sleepFn: async () => {},
+    imageLoader: async () => ({ dataUrls: [], warnings: [] }),
+    runXhsCli: makeMockRunXhsCli(),
+    visionExtractor: mockVisionExtractor,
+  });
+  assert.equal(withAll.counts.excludedInternCount, 0);
+  assert.equal(withAll.counts.excludedBigTechCount, 0);
+  assert.equal(withAll.leads.length, 5);
+
+  // Verify XHS-only orchestrator dry-run summary, RecordEvidence provenance, and exact Markdown table header
+  const orchestratorReport = await collectSocialJobLeads({
+    mode: 'dry-run',
+    offline: true,
+    channels: ['xhs'],
+    windowDays: 14,
+    now: refDate,
+    xhsQueries: ['Founding Engineer 招聘'],
+    maxNotesPerQuery: 6,
+    sleepFn: async () => {},
+    imageLoader: async () => ({ dataUrls: [], warnings: [] }),
+    xhsCliRunner: makeMockRunXhsCli(),
+    visionExtractor: mockVisionExtractor,
+  });
+  assert.equal(orchestratorReport.ontologyPlan.schemaValidationErrorCount, 0);
+  assert.equal(orchestratorReport.summary.excludedInternCount, 1);
+  assert.equal(orchestratorReport.summary.excludedBigTechCount, 2);
+  assert.equal(orchestratorReport.summary.xhsAiNativeOrStartupLeads, 1);
+  assert.equal(orchestratorReport.leads[0].companyCategory, 'ai_native_startup');
+  assert.equal(orchestratorReport.leads[0].companyStage, 'seed_or_angel');
+  assert.equal(orchestratorReport.leads[0].isAiNativeOrStartup, true);
+  assert.equal(orchestratorReport.leads[0].isInternOrCampusOnly, false);
+
+  const evAction = orchestratorReport.leads[0].plannedOntologyActions.find((a) => a.action === 'RecordEvidence');
+  const evNotes = JSON.parse(evAction.input.notes);
+  assert.equal(evNotes.companyCategory, 'ai_native_startup');
+  assert.equal(evNotes.companyStage, 'seed_or_angel');
+  assert.equal(evNotes.isAiNativeOrStartup, true);
+  assert.equal(evNotes.isInternOrCampusOnly, false);
+
+  const xhsMd = renderMarkdownReport(orchestratorReport, { maskContacts: true });
+  assert.match(xhsMd, /\| 时间 \| 公司\(类型\/阶段\) \| 联系人 \| Email\/微信 \| 职位\/需求 \| 拟写入本体动作 \|/);
+  assert.match(xhsMd, /RelayFlow Labs \(ai_native_startup\/seed_or_angel\)/);
+  assert.match(xhsMd, /excludedInternCount=1/);
+  assert.match(xhsMd, /excludedBigTechCount=2/);
 });

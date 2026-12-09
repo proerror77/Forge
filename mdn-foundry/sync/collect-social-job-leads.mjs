@@ -44,6 +44,7 @@ import {
   MAX_IMAGES_PER_NOTE_DEFAULT,
   MAX_NOTES_PER_QUERY_DEFAULT,
   collectXhsLeads,
+  resolveDefaultXhsQueries,
 } from './social-job-leads-xhs.mjs';
 
 export const VALID_SOCIAL_CHANNELS = ['boss', 'xhs'];
@@ -609,6 +610,15 @@ export function planOntologyActionsForLead(
   let orgActionKind = existingOrg ? 'matched_existing' : alreadyPlannedOrgId ? 'reused_in_batch' : 'none';
 
   // 1. RegisterOrganization (when companyName present and not yet registered)
+  const companyCategory = lead.companyCategory || 'unknown';
+  const companyStage = lead.companyStage || 'unknown';
+  const isAiNativeOrStartup = Boolean(lead.isAiNativeOrStartup);
+  const isInternOrCampusOnly = Boolean(lead.isInternOrCampusOnly);
+  const orgCategoryTag =
+    companyCategory !== 'unknown' || companyStage !== 'unknown'
+      ? `${companyCategory}/${companyStage}, `
+      : '';
+
   if (lead.companyName && normComp.length >= 2 && !orgId) {
     orgId = safeHexKey(`org:${normComp}`, 12, 'org-social-');
     plannedState.orgIdsByNorm.set(normComp, orgId);
@@ -624,7 +634,7 @@ export function planOntologyActionsForLead(
         customerStatus: 'target',
         sourceChannel,
         notes: desensitizeLeadText(
-          `来自 ${sourceChannel}（${lead.intentSignal}）：${lead.positionTitle || lead.summary}`,
+          `来自 ${sourceChannel}（${orgCategoryTag}${lead.intentSignal}）：${lead.positionTitle || lead.summary}`,
           500,
           `${sourceChannel} prospect`,
         ),
@@ -788,6 +798,10 @@ export function planOntologyActionsForLead(
     sourceChannel: lead.sourceChannel,
     sourceUrl: lead.sourceUrl,
     companyName: lead.companyName,
+    companyCategory,
+    companyStage,
+    isAiNativeOrStartup,
+    isInternOrCampusOnly,
     contactName: lead.contactName,
     contactTitle: lead.contactTitle,
     contactEmail: lead.contactEmail,
@@ -916,6 +930,10 @@ export function planOntologyActionsForLead(
     sourceChannel: lead.sourceChannel,
     sourceUrl: lead.sourceUrl || null,
     companyName: lead.companyName || null,
+    companyCategory,
+    companyStage,
+    isAiNativeOrStartup,
+    isInternOrCampusOnly,
     contactName: lead.contactName || null,
     contactTitle: lead.contactTitle || null,
     contactEmail: lead.contactEmail || null,
@@ -1030,11 +1048,13 @@ async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAUL
 }
 
 /**
- * Render clean Markdown report with exact required lead table:
- * [时间 | 渠道 | 公司 | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作]
+ * Render clean Markdown report with structured lead table:
+ * - XHS-only runs: [时间 | 公司(类型/阶段) | 联系人 | Email/微信 | 职位/需求 | 拟写入本体动作]
+ * - Dual-channel / Boss runs: [时间 | 渠道 | 公司(类型/阶段) | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作]
  */
 export function renderMarkdownReport(report, { maskContacts = true } = {}) {
   const s = report.summary;
+  const xhsOnly = Array.isArray(report.channels) && report.channels.length === 1 && report.channels[0] === 'xhs';
   const lines = [
     '# Dual-Channel Social & Job Leads Report (v2 — Multimodal Vision + Native MDNCompany Ontology)',
     '',
@@ -1043,6 +1063,7 @@ export function renderMarkdownReport(report, { maskContacts = true } = {}) {
     `- **Recency Window**: last **${report.windowDays} days** (\`oldestIncludedAt=${s.oldestIncludedAt || 'n/a'}\`, \`newestIncludedAt=${s.newestIncludedAt || 'n/a'}\`, \`excludedStaleCount=${s.excludedStaleCount}\`)`,
     `- **MDNCompany Ontology (:4780)**: ${report.gatewayConnected ? `connected (${report.gatewayUrl}, existing Orgs=${s.liveOntologyCounts?.organizations ?? 0}, Persons=${s.liveOntologyCounts?.persons ?? 0}, Opps=${s.liveOntologyCounts?.opportunities ?? 0}, Threads=${s.liveOntologyCounts?.outreachThreads ?? 0})` : 'offline local dedupe'}`,
     `- **Vision Model**: \`${s.xhsVisionModel || 'n/a'}\` (calls=${s.xhsVisionCalls}, imagesSent=${s.xhsVisionImagesSent}, visionEmailHits=${s.xhsVisionEmailHits})`,
+    `- **XHS AI-Native Startup Targeting**: qualified=${s.xhsQualifiedLeads ?? 0} (aiNativeOrStartup=${s.xhsAiNativeOrStartupLeads ?? 0}), \`excludedInternCount=${s.excludedInternCount ?? 0}\`, \`excludedBigTechCount=${s.excludedBigTechCount ?? 0}\` (\`includeBigTech=${Boolean(report.filters?.includeBigTech)}\`, \`includeInterns=${Boolean(report.filters?.includeInterns)}\`)`,
     `- **Boss Local Freshness**: \`${s.bossDataFreshnessAt || 'n/a'}\` (fresh warm leads=${s.bossWarmLeads}, fresh ICP companies=${s.bossIcpCompanies}, excluded stale=${s.bossExcludedStaleCount})`,
     `- **Planned MDNCompany Ontology Actions**: Orgs=${report.ontologyPlan.organizationsToCreate}, Persons=${report.ontologyPlan.personsToCreate}, Opps=${report.ontologyPlan.opportunitiesPlanned}, Links=${report.ontologyPlan.linksPlanned}, Signals=${report.ontologyPlan.signalsPlanned}, Evidences=${report.ontologyPlan.evidencesPlanned}, Threads=${report.ontologyPlan.outreachThreadsPlanned}, Tier-2 Proposals=${report.ontologyPlan.outreachProposalsPlanned} (schema errors: ${report.ontologyPlan.schemaValidationErrorCount})`,
     '',
@@ -1055,19 +1076,31 @@ export function renderMarkdownReport(report, { maskContacts = true } = {}) {
     lines.push(`> **Xiaohongshu Fail-Closed Stop**: ${s.xhsStoppedReason}`, '');
   }
 
-  lines.push(
-    '## Fresh Qualified Leads (Strict Recency Window)',
-    '',
-    '| 时间 | 渠道 | 公司 | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作 |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-  );
+  lines.push('## Fresh Qualified Leads (Strict Recency Window)', '');
+  if (xhsOnly) {
+    lines.push(
+      '| 时间 | 公司(类型/阶段) | 联系人 | Email/微信 | 职位/需求 | 拟写入本体动作 |',
+      '| --- | --- | --- | --- | --- | --- |',
+    );
+  } else {
+    lines.push(
+      '| 时间 | 渠道 | 公司(类型/阶段) | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作 |',
+      '| --- | --- | --- | --- | --- | --- | --- |',
+    );
+  }
 
   const esc = (v) => String(v ?? '-').replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim() || '-';
 
   for (const l of report.leads) {
     const timeStr = l.sourceTimestamp ? l.sourceTimestamp.slice(0, 10) : '-';
     const chStr = l.sourceChannel === 'xiaohongshu' ? '小红书' : l.intentSignal === 'high_icp_company' ? 'Boss(ICP)' : 'Boss';
-    const companyStr = esc(l.companyName || '-');
+    const hasMeta =
+      (l.companyCategory && l.companyCategory !== 'unknown') ||
+      (l.companyStage && l.companyStage !== 'unknown');
+    const companyWithMeta = hasMeta
+      ? `${l.companyName || '未具名团队'} (${l.companyCategory || 'unknown'}/${l.companyStage || 'unknown'})`
+      : l.companyName || '-';
+    const companyStr = esc(companyWithMeta);
     const contactStr = esc([l.contactName, l.contactTitle].filter(Boolean).join(' / ') || '-');
     const emailDisp = maskContacts ? l.contactEmailMasked : l.contactEmail;
     const wxDisp = maskContacts ? l.contactWechatMasked : l.contactWechat;
@@ -1079,7 +1112,11 @@ export function renderMarkdownReport(report, { maskContacts = true } = {}) {
       .join('; ') || `(${l.outreachChannel})`;
     const posStr = esc(`${l.positionTitle || l.summary}`.slice(0, 48));
     const actsStr = esc(l.plannedActionNames.join(' → '));
-    lines.push(`| ${timeStr} | ${chStr} | ${companyStr} | ${contactStr} | ${esc(contactChan)} | ${posStr} | ${actsStr} |`);
+    if (xhsOnly) {
+      lines.push(`| ${timeStr} | ${companyStr} | ${contactStr} | ${esc(contactChan)} | ${posStr} | ${actsStr} |`);
+    } else {
+      lines.push(`| ${timeStr} | ${chStr} | ${companyStr} | ${contactStr} | ${esc(contactChan)} | ${posStr} | ${actsStr} |`);
+    }
   }
 
   lines.push('');
@@ -1111,9 +1148,11 @@ export async function collectSocialJobLeads(options = {}) {
     bossDataDir = DEFAULT_BOSS_DATA_DIR,
     includeIcpCompanies = true,
     maxIcpCompanies = 15,
-    xhsQueries = DEFAULT_XHS_QUERIES,
+    xhsQueries = resolveDefaultXhsQueries(),
     maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT,
     maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT,
+    includeBigTech = false,
+    includeInterns = false,
     skipVision = false,
     visionBaseUrl = DEFAULT_VISION_BASE_URL,
     visionModel = DEFAULT_VISION_MODEL,
@@ -1176,6 +1215,8 @@ export async function collectSocialJobLeads(options = {}) {
       maxImagesPerNote,
       windowDays: effectiveWindowDays,
       referenceDate: refDate,
+      includeBigTech,
+      includeInterns,
       skipVision,
       visionBaseUrl,
       visionModel,
@@ -1320,6 +1361,8 @@ export async function collectSocialJobLeads(options = {}) {
   const includedTs = plannedLeads.map((l) => l.sourceTimestamp).filter(Boolean).sort();
   const bossExcludedStale = Number(channelResults.boss?.excludedStaleCount ?? 0);
   const xhsExcludedStale = Number(channelResults.xhs?.counts?.excludedStaleCount ?? 0);
+  const excludedInternCount = Number(channelResults.xhs?.counts?.excludedInternCount ?? 0);
+  const excludedBigTechCount = Number(channelResults.xhs?.counts?.excludedBigTechCount ?? 0);
 
   const report = {
     status:
@@ -1333,6 +1376,11 @@ export async function collectSocialJobLeads(options = {}) {
     generatedAt: nowIso,
     windowDays: effectiveWindowDays,
     channels: selectedChannels,
+    filters: {
+      includeBigTech: Boolean(includeBigTech),
+      includeInterns: Boolean(includeInterns),
+      includeIcpCompanies: Boolean(includeIcpCompanies),
+    },
     governance: {
       tier: 'tier2_hitl',
       autoSendEnabled: false,
@@ -1350,6 +1398,8 @@ export async function collectSocialJobLeads(options = {}) {
       excludedStaleCount: bossExcludedStale + xhsExcludedStale,
       bossExcludedStaleCount: bossExcludedStale,
       xhsExcludedStaleCount: xhsExcludedStale,
+      excludedInternCount,
+      excludedBigTechCount,
       oldestIncludedAt: includedTs[0] ?? null,
       newestIncludedAt: includedTs[includedTs.length - 1] ?? null,
       bossDataFreshnessAt: channelResults.boss?.bossDataFreshnessAt ?? null,
@@ -1366,6 +1416,7 @@ export async function collectSocialJobLeads(options = {}) {
       xhsVisionImagesSent: channelResults.xhs?.counts?.visionImagesSent ?? 0,
       xhsVisionEmailHits: channelResults.xhs?.counts?.visionEmailHits ?? 0,
       xhsQualifiedLeads: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu').length,
+      xhsAiNativeOrStartupLeads: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu' && l.isAiNativeOrStartup).length,
       xhsWithEmail: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu' && Boolean(l.contactEmail)).length,
       xhsWithWechat: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu' && Boolean(l.contactWechat)).length,
       xhsFilteredOut: channelResults.xhs?.counts?.filteredOut ?? 0,
@@ -1407,9 +1458,11 @@ export function parseCliArgs(argv) {
   let bossDataDir = DEFAULT_BOSS_DATA_DIR;
   let includeIcpCompanies = true;
   let maxIcpCompanies = 15;
-  let xhsQueries = [...DEFAULT_XHS_QUERIES];
+  let xhsQueries = resolveDefaultXhsQueries();
   let maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT;
   let maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT;
+  let includeBigTech = false;
+  let includeInterns = false;
   let skipVision = false;
   let visionBaseUrl = DEFAULT_VISION_BASE_URL;
   let visionModel = DEFAULT_VISION_MODEL;
@@ -1469,6 +1522,14 @@ export function parseCliArgs(argv) {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n < 0 || n > 4) throw new Error('--max-images-per-note must be an integer 0..4');
       maxImagesPerNote = n;
+    } else if (arg === '--include-big-tech') {
+      includeBigTech = true;
+    } else if (arg === '--no-include-big-tech') {
+      includeBigTech = false;
+    } else if (arg === '--include-interns') {
+      includeInterns = true;
+    } else if (arg === '--no-include-interns') {
+      includeInterns = false;
     } else if (arg === '--skip-vision') {
       skipVision = true;
     } else if (arg === '--vision-base-url') {
@@ -1510,6 +1571,8 @@ export function parseCliArgs(argv) {
     xhsQueries,
     maxNotesPerQuery,
     maxImagesPerNote,
+    includeBigTech,
+    includeInterns,
     skipVision,
     visionBaseUrl,
     visionModel,
@@ -1539,9 +1602,11 @@ function usageText() {
     '  --include-icp-companies       Include fresh high-ICP AI companies from gate-decisions (default: true)',
     '  --no-include-icp-companies    Skip gate-decisions ICP company aggregation',
     '  --max-icp-companies <N>       Max supplementary ICP companies (default: 15)',
-    `  --xhs-queries <csv>           Xiaohongshu search queries (default: ${DEFAULT_XHS_QUERIES.join(',')})`,
+    `  --xhs-queries <csv>           Xiaohongshu search queries (env MDN_XHS_QUERIES, default: ${DEFAULT_XHS_QUERIES.join(',')})`,
     `  --max-notes-per-query <N>     Bounded notes read per XHS query (default: ${MAX_NOTES_PER_QUERY_DEFAULT}, hard cap: 20)`,
     `  --max-images-per-note <0..4>  Max WB_DFT images sent to Vision per note (default: ${MAX_IMAGES_PER_NOTE_DEFAULT}, hard cap: 4)`,
+    '  --include-big-tech            Include big_tech / research_lab / traditional_enterprise hiring leads (default: false; B2B always kept)',
+    '  --include-interns             Include intern-only / campus-recruiting-only posts (default: false)',
     `  --vision-base-url <url>       Antigravity proxy base URL (env MDN_SOCIAL_VISION_BASE_URL, default: ${DEFAULT_VISION_BASE_URL})`,
     `  --vision-model <name>         Multimodal Vision model (env MDN_SOCIAL_VISION_MODEL, default: ${DEFAULT_VISION_MODEL})`,
     '  --vision-mock <path.json>     Inject mock Vision JSON map by noteId (zero Vision network calls)',

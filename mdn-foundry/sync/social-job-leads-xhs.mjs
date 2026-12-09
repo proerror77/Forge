@@ -23,11 +23,52 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_XHS_BIN = process.env.XHS_BIN?.trim() || '/Users/proerror/.local/bin/xhs';
 export const DEFAULT_XHS_QUERIES = [
-  'AI Agent 招聘',
-  'AI Agent 工程师 招聘',
-  'AI 外包 合作',
-  'AI 应用 架构师 招聘',
+  'AI 创业 招聘',
+  'AI native 招聘',
+  'Founding Engineer 招聘',
+  'AI 出海 招聘',
+  'Agent 创业 招聘',
+  'AI 初创 团队 招人',
+  'Forward Deployed Engineer 招聘',
+  'AI 产品 早期 招聘',
 ];
+
+export function resolveDefaultXhsQueries(envValue = process.env.MDN_XHS_QUERIES) {
+  if (typeof envValue === 'string' && envValue.trim()) {
+    const parsed = envValue
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parsed.length > 0) return parsed;
+  }
+  return [...DEFAULT_XHS_QUERIES];
+}
+
+export const VALID_COMPANY_CATEGORIES = [
+  'ai_native_startup',
+  'ai_startup',
+  'big_tech',
+  'research_lab',
+  'traditional_enterprise',
+  'agency_or_recruiter',
+  'unknown',
+];
+
+export const VALID_COMPANY_STAGES = [
+  'pre_seed_or_indie',
+  'seed_or_angel',
+  'series_a_b',
+  'growth',
+  'public_or_giant',
+  'unknown',
+];
+
+const EXCLUDED_LARGE_ORG_CATEGORIES = new Set([
+  'big_tech',
+  'research_lab',
+  'traditional_enterprise',
+]);
+
 export const DEFAULT_VISION_BASE_URL =
   process.env.MDN_SOCIAL_VISION_BASE_URL?.trim() || 'http://127.0.0.1:8317/v1';
 export const DEFAULT_VISION_MODEL =
@@ -35,7 +76,7 @@ export const DEFAULT_VISION_MODEL =
 export const DEFAULT_PROXY_CONFIG_PATH = join(homedir(), '.cli-proxy-api', 'config.yaml');
 
 export const MAX_QUERIES_HARD_CAP = 8;
-export const MAX_NOTES_PER_QUERY_DEFAULT = 8;
+export const MAX_NOTES_PER_QUERY_DEFAULT = 6;
 export const MAX_NOTES_PER_QUERY_HARD_CAP = 20;
 export const MAX_IMAGES_PER_NOTE_DEFAULT = 4;
 export const MAX_IMAGES_PER_NOTE_HARD_CAP = 4;
@@ -70,7 +111,7 @@ const JOB_SEEKER_SELF_POST_RE =
   /(?:求内推|求捞|找工作(?:求助|好难)|求职日记|待业第?\d+|投了\d+份简历|被拒了|求各位大佬捞|本人求职|求一份.*工作|找实习中|26届求职|25届求职)/u;
 
 const HIRING_OR_B2B_SIGNAL_RE =
-  /招聘|诚聘|急招|热招|扩招|社招|校招|直招|内推|寻|招募|外包|合作|接单|甲方|项目外包|技术合作|顾问|架构师|工程师|研发|开发|岗位|JD|投递|简历|邮箱|Base|薪资|年薪|\d+\s*[-~]\s*\d+\s*[Kk]|FDE|Agent|智能体/i;
+  /招聘|招人|诚聘|急招|热招|扩招|社招|校招|直招|内推|寻|招募|外包|合作|接单|甲方|项目外包|技术合作|顾问|架构师|工程师|研发|开发|岗位|JD|投递|简历|邮箱|Base|薪资|年薪|\d+\s*[-~]\s*\d+\s*[Kk]|Founding|Forward\s*Deployed|Product\s*Engineer|Growth\s*Engineer|全栈|早期成员|合伙人|FDE|Agent|智能体/i;
 
 const COMPANY_B2B_PATTERNS = [
   /AI\s*外包/i,
@@ -91,7 +132,96 @@ const PERSONAL_AI_ROLE_PATTERNS = [
 ];
 
 const AI_TECH_RE =
-  /AI|Agent|智能体|大模型|LLM|RAG|MCP|AIGC|Coze|Dify|LangGraph|Claude|GPT|工作流|Workflow|提示词|Prompt|多智能体|Harness/i;
+  /AI|Agent|智能体|大模型|LLM|RAG|MCP|AIGC|Coze|Dify|LangGraph|Claude|GPT|工作流|Workflow|提示词|Prompt|多智能体|Harness|Founding\s*Engineer|Forward\s*Deployed|FDE|AI[\s-]*native|出海.*(?:SaaS|工具|产品|创业)/i;
+
+const INTERN_OR_CAMPUS_RE =
+  /实习生|暑期实习|日常实习|寒假实习|科研实习|校招|校园招聘|应届生|秋招|春招|2[5678]届|管培生|\bintern\b|\binternship\b|\bcampus\b/i;
+
+const EXPERIENCED_OR_FULLTIME_RE =
+  /社招|全职|正式岗|资深|高级|专家|架构师|负责人|总监|合伙人|技术带头人|Founding\s*Engineer|Forward\s*Deployed|\bFDE\b|Staff\s*Engineer|Principal|Tech\s*Lead|\bCTO\b|\bVP\b|外包|甲方|项目合作/i;
+
+const RESEARCH_LAB_RE =
+  /上海人工智能实验室|Shanghai\s*AI\s*Lab|智源研究院|\bBAAI\b|中科院|中国科学院|研究所|课题组|大学实验室|高校实验室|鹏城实验室|之江实验室/i;
+
+const BIG_TECH_RE =
+  /(?<![前原])(?:阿里云|阿里巴巴|淘宝|天猫|蚂蚁集团|字节跳动|抖音|飞书|火山引擎|腾讯|微信事业群|百度|华为|美团|京东|拼多多|网易|小米|快手|滴滴|携程|微软|Microsoft|Google|Meta|Amazon|AWS|Apple|NVIDIA|英伟达|Oracle|IBM)/i;
+
+const TRADITIONAL_ENTERPRISE_RE =
+  /(?<![前原])(?:博世|Bosch|西门子|Siemens|宝马|奔驰|大众汽车|比亚迪|上汽|广汽|中国平安|招商银行|工商银行|建设银行|农业银行|国有银行|国企|央企|中国移动|中国电信|中国联通|埃森哲|德勤|普华永道|麦肯锡)/i;
+
+const AGENCY_RE = /猎头|\bRPO\b|劳务派遣|人力外包|代招|猎聘顾问/i;
+
+const AI_NATIVE_STARTUP_CUE_RE =
+  /AI[\s-]*native|Founding\s*Engineer|Forward\s*Deployed|\bFDE\b|AI\s*出海|出海\s*(?:AI|SaaS|产品|应用|工具|团队)|Product\s*Engineer|Growth\s*Engineer|创始人直招|老板直招|CTO直招|CEO直招|早期团队|核心早期成员|从\s*0\s*到\s*1|0-?1|奇绩创坛|MiraclePlus|\bY\s*Combinator\b|\bYC\b|天使轮|种子轮|Pre-?A|\bSeed\b|Series\s*[AB]|独立开发|小而美|期权|股权激励|前(?:阿里|字节|腾讯|华为|百度|美团|大厂|谷歌|微软|Meta|OpenAI).{0,12}(?:创业|创立|联合创始|CTO|CEO)/i;
+
+const AI_STARTUP_CUE_RE =
+  /(?:AI|Agent|智能体|大模型|LLM|AIGC|具身智能).{0,8}(?:创业|初创)|(?:创业|初创)(?:公司|团队).{0,16}(?:AI|Agent|大模型|LLM|智能体)/i;
+
+const EX_BIG_TECH_FOUNDER_RE =
+  /前(?:阿里|字节|腾讯|华为|百度|美团|大厂|谷歌|微软|Meta|OpenAI).{0,12}(?:创业|创立|联合创始|CTO|CEO|合伙人)|(?:创业|初创)(?:公司|团队)/i;
+
+/**
+ * Deterministic startup/intern/big-tech signal inference used for `--skip-vision` fallback
+ * or when a Vision payload omits any of the 4 startup-targeting fields.
+ */
+export function inferStartupAndFilterSignals({
+  title = '',
+  desc = '',
+  extraText = '',
+  companyName = '',
+  positionTitle = '',
+  query = '',
+} = {}) {
+  const combined = `${title}\n${companyName}\n${positionTitle}\n${desc}\n${extraText}`;
+  const isPositionInternOnly =
+    Boolean(positionTitle) &&
+    INTERN_OR_CAMPUS_RE.test(positionTitle) &&
+    !EXPERIENCED_OR_FULLTIME_RE.test(positionTitle);
+  const isInternOrCampusOnly =
+    isPositionInternOnly || (INTERN_OR_CAMPUS_RE.test(combined) && !EXPERIENCED_OR_FULLTIME_RE.test(combined));
+
+  const explicitStartupFounder = EX_BIG_TECH_FOUNDER_RE.test(combined);
+
+  let companyCategory = 'unknown';
+  if (!explicitStartupFounder && RESEARCH_LAB_RE.test(combined)) {
+    companyCategory = 'research_lab';
+  } else if (!explicitStartupFounder && BIG_TECH_RE.test(combined)) {
+    companyCategory = 'big_tech';
+  } else if (!explicitStartupFounder && TRADITIONAL_ENTERPRISE_RE.test(combined)) {
+    companyCategory = 'traditional_enterprise';
+  } else if (AI_NATIVE_STARTUP_CUE_RE.test(combined)) {
+    companyCategory = 'ai_native_startup';
+  } else if (AI_STARTUP_CUE_RE.test(combined)) {
+    companyCategory = 'ai_startup';
+  } else if (AGENCY_RE.test(combined)) {
+    companyCategory = 'agency_or_recruiter';
+  } else if (/创业|初创|AI native|Founding|出海|早期/i.test(query) && /团队|直招|早期|初创|创业|出海/i.test(combined)) {
+    companyCategory = 'ai_native_startup';
+  }
+
+  let companyStage = 'unknown';
+  if (EXCLUDED_LARGE_ORG_CATEGORIES.has(companyCategory)) {
+    companyStage = 'public_or_giant';
+  } else if (/种子轮|天使轮|Pre-?A|\bseed\b|\bangel\b|奇绩创坛|MiraclePlus|\bYC\b/i.test(combined)) {
+    companyStage = 'seed_or_angel';
+  } else if (/A\+?\s*轮|B\+?\s*轮|Series\s*[AB]\b/i.test(combined)) {
+    companyStage = 'series_a_b';
+  } else if (/C\+?\s*轮|D\+?\s*轮|Pre-?IPO|独角兽|Series\s*[CD]\b/i.test(combined)) {
+    companyStage = 'growth';
+  } else if (/独立开发|自举|bootstrapped|pre-?seed|创始团队|早期团队|从\s*0\s*到\s*1|0-?1/i.test(combined)) {
+    companyStage = 'pre_seed_or_indie';
+  }
+
+  const isAiNativeOrStartup =
+    companyCategory === 'ai_native_startup' || companyCategory === 'ai_startup';
+
+  return {
+    companyCategory,
+    companyStage,
+    isAiNativeOrStartup,
+    isInternOrCampusOnly,
+  };
+}
 
 const PLACEHOLDER_EMAIL_DOMAINS = new Set([
   'example.com',
@@ -488,13 +618,23 @@ function normalizeIsoOrNull(val) {
 
 export const VISION_EXTRACTION_SYSTEM_PROMPT = [
   'You are an enterprise AI recruiting & B2B lead intelligence analyst for ManDoNothing (Operation Front) and Sonic.',
-  'Carefully inspect the Xiaohongshu note text, top comments, AND ALL attached carousel images (which often contain JD posters, company names, recruiter titles, salaries, and obfuscated emails/WeChat IDs).',
+  'Carefully inspect the Xiaohongshu note text, top comments, AND ALL attached carousel images (which often contain JD posters, company names, funding stage, team size, recruiter titles, salaries, and obfuscated emails/WeChat IDs).',
+  'Our primary recruiting focus is AI-native startups & early/growth AI startups (alongside enterprise B2B AI consulting/FDE/outsourcing demand for ManDoNothing).',
+  'CRITICAL TARGETING RULE: Detect AI-native startup signals EVEN WHEN the post NEVER literally writes "AI公司" or "人工智能公司"!',
+  'AI-native startup signals include: small founding/early team (e.g. 5-80 people), Pre-seed/Angel/Seed/Series A-B funding (YC, MiraclePlus/奇绩创坛, top VC, or profitable indie/bootstrapped), overseas/global AI SaaS/consumer/devtool/vertical workflow product, LLM/Agent/AI-workflow embedded in the core product or engineering workflow, roles like Founding Engineer / Full-stack Product Engineer / Forward Deployed Engineer (FDE) / Growth Engineer / AI Product Engineer / Agent Engineer / Founding CTO, or founder/CEO/CTO direct hiring ("创始人直招/老板直招/核心早期成员/期权/从0到1") — including ex-big-tech founders ("前阿里/前字节CTO创业") who are running a startup, NOT big tech.',
+  'Also accurately classify and flag:',
+  '- Intern-only or campus-recruiting-only posts (isInternOrCampusOnly=true, e.g. 实习生/暑期实习/日常实习/科研实习/校招/校园招聘/应届生专场 with no experienced full-time role).',
+  '- Traditional big-tech giants, academic/public research labs, and traditional enterprises (e.g. 阿里云/腾讯/字节/华为/大厂通用社招, 上海人工智能实验室/BAAI/高校课题组, 博世/银行/传统车企/国企).',
   'Distinguish genuine hiring / B2B AI consulting / AI outsourcing / technical partnership demand from training bootcamps, paid courses, clickbait, or job-seeker self-promotion posts.',
   'De-obfuscate any email addresses (e.g. "[at]", "#", "艾特", spaces around @ or .) into a real valid email address string.',
   'Return STRICT JSON ONLY with this exact schema (no markdown explanation outside JSON):',
   '{',
   '  "isRelevant": boolean,',
   '  "leadType": "company_b2b" | "personal_ai_role" | "irrelevant",',
+  '  "companyCategory": "ai_native_startup" | "ai_startup" | "big_tech" | "research_lab" | "traditional_enterprise" | "agency_or_recruiter" | "unknown",',
+  '  "companyStage": "pre_seed_or_indie" | "seed_or_angel" | "series_a_b" | "growth" | "public_or_giant" | "unknown",',
+  '  "isAiNativeOrStartup": boolean,',
+  '  "isInternOrCampusOnly": boolean,',
   '  "sourceTimestamp": "ISO-8601 string or null",',
   '  "companyName": "string or null",',
   '  "contactName": "string or null",',
@@ -510,8 +650,12 @@ export const VISION_EXTRACTION_SYSTEM_PROMPT = [
   'Rules:',
   '- Set isRelevant=false and leadType="irrelevant" for bootcamps, tutorials, ads, news commentary, or job-seeker self-posts ("求内推/求捞/找工作求助").',
   '- Set leadType="company_b2b" when the poster is looking for an AI agency, outsourcing/development team, enterprise AI consulting/FDE vendor, or technical project partner.',
-  '- Set leadType="personal_ai_role" when hiring an AI Agent engineer, AI architect, AI tech lead, CTO, or advisor.',
-  '- Never invent emails, company names, or salaries not grounded in the text, comments, or images.',
+  '- Set leadType="personal_ai_role" when hiring an AI Agent engineer, Founding Engineer, Full-stack Product Engineer, FDE, Growth Engineer, AI architect, AI tech lead, CTO, or advisor (keep isRelevant=true even for big_tech or intern-only hiring posts and mark companyCategory / isInternOrCampusOnly accurately so downstream filters can track exclusions cleanly).',
+  '- Set companyCategory="ai_native_startup" when the company is an early/growth startup building an AI-native product or workflow (e.g. overseas AI SaaS/consumer/devtool, Founding Engineer / Product Engineer / FDE / founder direct hiring) even if it never literally writes "AI公司".',
+  '- Set companyCategory="ai_startup" for explicit AI / Agent / LLM / AIGC / robotics startups.',
+  '- Set isAiNativeOrStartup=true when companyCategory is "ai_native_startup" or "ai_startup" (or clear early AI-native startup signals). Set false for big_tech, research_lab, and traditional_enterprise.',
+  '- Set isInternOrCampusOnly=true when the post ONLY recruits interns or campus/new-grad candidates (实习生/暑期实习/校招/应届生). Set false if it recruits experienced full-time engineers, founding engineers, tech leads, or B2B partners.',
+  '- Never invent emails, company names, funding stages, or salaries not grounded in the text, comments, or images.',
 ].join('\n');
 
 /**
@@ -613,13 +757,13 @@ export async function extractXhsLeadWithVision({
     : String(content ?? '');
 
   const parsed = parseVisionJsonResponse(contentStr);
-  return normalizeVisionExtraction(parsed, { note, topComments });
+  return normalizeVisionExtraction(parsed, { note, topComments, query });
 }
 
 /**
  * Normalize & validate VLM structured extraction output into guaranteed first-class fields.
  */
-export function normalizeVisionExtraction(raw, { note = {}, topComments = [] } = {}) {
+export function normalizeVisionExtraction(raw, { note = {}, topComments = [], query = '' } = {}) {
   const leadTypeRaw = String(raw?.leadType ?? 'irrelevant').trim().toLowerCase();
   const leadType = ['company_b2b', 'personal_ai_role', 'irrelevant'].includes(leadTypeRaw)
     ? leadTypeRaw
@@ -646,6 +790,44 @@ export function normalizeVisionExtraction(raw, { note = {}, topComments = [] } =
     normalizeIsoOrNull(raw?.sourceTimestamp) ||
     null;
 
+  const companyName = cleanNullableString(raw?.companyName, 120);
+  const positionTitle = cleanNullableString(raw?.positionTitle, 120) || cleanNullableString(note.title, 120);
+
+  const fallbackSignals = inferStartupAndFilterSignals({
+    title: note.title || '',
+    desc: note.desc || '',
+    extraText: commentText,
+    companyName: companyName || '',
+    positionTitle: positionTitle || '',
+    query,
+  });
+
+  const rawCategory = String(raw?.companyCategory ?? '').trim().toLowerCase();
+  const companyCategory = VALID_COMPANY_CATEGORIES.includes(rawCategory)
+    ? rawCategory
+    : fallbackSignals.companyCategory;
+
+  const rawStage = String(raw?.companyStage ?? '').trim().toLowerCase();
+  const companyStage = VALID_COMPANY_STAGES.includes(rawStage)
+    ? rawStage
+    : fallbackSignals.companyStage;
+
+  let isAiNativeOrStartup;
+  if (companyCategory === 'ai_native_startup' || companyCategory === 'ai_startup') {
+    isAiNativeOrStartup = true;
+  } else if (EXCLUDED_LARGE_ORG_CATEGORIES.has(companyCategory)) {
+    isAiNativeOrStartup = false;
+  } else if (typeof raw?.isAiNativeOrStartup === 'boolean') {
+    isAiNativeOrStartup = raw.isAiNativeOrStartup;
+  } else {
+    isAiNativeOrStartup = fallbackSignals.isAiNativeOrStartup;
+  }
+
+  const isInternOrCampusOnly =
+    typeof raw?.isInternOrCampusOnly === 'boolean'
+      ? raw.isInternOrCampusOnly
+      : fallbackSignals.isInternOrCampusOnly;
+
   const confNum = Number(raw?.confidence);
   const confidence = Number.isFinite(confNum)
     ? Math.max(0, Math.min(1, confNum > 1 ? confNum / 100 : confNum))
@@ -656,13 +838,17 @@ export function normalizeVisionExtraction(raw, { note = {}, topComments = [] } =
   return {
     isRelevant,
     leadType,
+    companyCategory,
+    companyStage,
+    isAiNativeOrStartup,
+    isInternOrCampusOnly,
     sourceTimestamp,
-    companyName: cleanNullableString(raw?.companyName, 120),
+    companyName,
     contactName: cleanNullableString(raw?.contactName, 80) || cleanNullableString(note.author, 80),
     contactTitle: cleanNullableString(raw?.contactTitle, 80),
     contactEmail,
     contactWechat,
-    positionTitle: cleanNullableString(raw?.positionTitle, 120) || cleanNullableString(note.title, 120),
+    positionTitle,
     location: cleanNullableString(raw?.location, 80) || cleanNullableString(note.ipLocation, 80),
     salaryOrBudget: cleanNullableString(raw?.salaryOrBudget, 80),
     summary: cleanNullableString(raw?.summary, 280) || cleanNullableString(note.title || note.desc, 200) || '小红书 AI 线索',
@@ -779,11 +965,13 @@ function unwrapTopComments(data, maxComments = 10) {
  * and strict `--window-days` recency filtering.
  */
 export async function collectXhsLeads({
-  queries = DEFAULT_XHS_QUERIES,
+  queries = resolveDefaultXhsQueries(),
   maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT,
   maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT,
   windowDays = DEFAULT_WINDOW_DAYS,
   referenceDate = new Date(),
+  includeBigTech = false,
+  includeInterns = false,
   skipVision = false,
   visionBaseUrl = null,
   visionModel = null,
@@ -801,7 +989,7 @@ export async function collectXhsLeads({
   const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
   const cutoffMs = refDate.getTime() - Math.max(1, Number(windowDays) || DEFAULT_WINDOW_DAYS) * 86_400_000;
 
-  const boundedQueries = (Array.isArray(queries) ? queries : DEFAULT_XHS_QUERIES)
+  const boundedQueries = (Array.isArray(queries) ? queries : resolveDefaultXhsQueries())
     .map((q) => String(q ?? '').trim())
     .filter(Boolean)
     .slice(0, MAX_QUERIES_HARD_CAP);
@@ -826,6 +1014,8 @@ export async function collectXhsLeads({
   const leads = [];
   const filteredOut = [];
   const staleExcluded = [];
+  const internExcluded = [];
+  const bigTechExcluded = [];
   const seenNoteIds = new Set();
 
   let failClosed = false;
@@ -963,7 +1153,7 @@ export async function collectXhsLeads({
       if (visionMockData) {
         const mockEntry = visionMockData[noteObj.noteId] ?? visionMockData.default ?? null;
         if (mockEntry) {
-          extracted = normalizeVisionExtraction(mockEntry, { note: noteObj, topComments });
+          extracted = normalizeVisionExtraction(mockEntry, { note: noteObj, topComments, query });
           usedVisionModel = `${visionConfig.model}:mock`;
           visionCalls += 1;
           imagesSent = imageUrls.length;
@@ -976,7 +1166,7 @@ export async function collectXhsLeads({
           imagesSent = imgRes.dataUrls.length;
           visionImagesSent += imagesSent;
           visionCalls += 1;
-          extracted = await visionExtractor({
+          const rawExtracted = await visionExtractor({
             note: noteObj,
             topComments,
             imageDataUrls: imgRes.dataUrls,
@@ -984,6 +1174,7 @@ export async function collectXhsLeads({
             visionConfig,
             fetchImpl,
           });
+          extracted = normalizeVisionExtraction(rawExtracted, { note: noteObj, topComments, query });
           usedVisionModel = visionConfig.model;
         } catch (err) {
           warnings.push(
@@ -1021,7 +1212,7 @@ export async function collectXhsLeads({
             summary: (noteObj.title || noteObj.desc).slice(0, 160),
             confidence: cls.confidence,
           },
-          { note: noteObj, topComments },
+          { note: noteObj, topComments, query },
         );
         usedVisionModel = skipVision ? 'skipped_text_only' : 'fallback_text_only';
       }
@@ -1051,6 +1242,41 @@ export async function collectXhsLeads({
         }
       }
 
+      // Default filter 1: exclude intern-only / campus-recruiting-only posts unless --include-interns
+      if (extracted.isInternOrCampusOnly && !includeInterns) {
+        internExcluded.push({
+          noteId: noteObj.noteId,
+          title: noteObj.title,
+          companyName: extracted.companyName,
+          companyCategory: extracted.companyCategory,
+          positionTitle: extracted.positionTitle,
+          query,
+          reason: 'intern_or_campus_only',
+        });
+        continue;
+      }
+
+      // Default filter 2: exclude big_tech / research_lab / traditional_enterprise (or public_or_giant non-startup)
+      // unless --include-big-tech is passed OR it is a clear company_b2b consulting/procurement need for ManDoNothing!
+      const isExcludedLargeOrg =
+        !extracted.isAiNativeOrStartup &&
+        extracted.leadType !== 'company_b2b' &&
+        (EXCLUDED_LARGE_ORG_CATEGORIES.has(extracted.companyCategory) ||
+          (extracted.companyCategory === 'unknown' && extracted.companyStage === 'public_or_giant'));
+      if (isExcludedLargeOrg && !includeBigTech) {
+        bigTechExcluded.push({
+          noteId: noteObj.noteId,
+          title: noteObj.title,
+          companyName: extracted.companyName,
+          companyCategory: extracted.companyCategory,
+          companyStage: extracted.companyStage,
+          positionTitle: extracted.positionTitle,
+          query,
+          reason: `excluded_category:${extracted.companyCategory}`,
+        });
+        continue;
+      }
+
       const emailFromVisionImage = Boolean(
         extracted.contactEmail && !textOnlyContacts.emails.includes(extracted.contactEmail),
       );
@@ -1062,6 +1288,10 @@ export async function collectXhsLeads({
         sourceChannel: 'xiaohongshu',
         sourceUrl: noteObj.noteUrl,
         companyName: extracted.companyName,
+        companyCategory: extracted.companyCategory,
+        companyStage: extracted.companyStage,
+        isAiNativeOrStartup: extracted.isAiNativeOrStartup,
+        isInternOrCampusOnly: extracted.isInternOrCampusOnly,
         contactName: extracted.contactName,
         contactTitle: extracted.contactTitle,
         contactEmail: extracted.contactEmail,
@@ -1087,8 +1317,16 @@ export async function collectXhsLeads({
     }
   }
 
-  // Sort: emails found first -> company_b2b -> recency -> confidence
+  // Sort: AI-native startups & AI startups prioritized first (alongside B2B) -> email/WeChat -> company_b2b -> recency -> confidence
+  const startupPriority = (l) => {
+    if (l.companyCategory === 'ai_native_startup') return 3;
+    if (l.companyCategory === 'ai_startup' || l.isAiNativeOrStartup) return 2;
+    if (l.leadType === 'company_b2b') return 2;
+    return 0;
+  };
   leads.sort((a, b) => {
+    const spDiff = startupPriority(b) - startupPriority(a);
+    if (spDiff !== 0) return spDiff;
     const aHasContact = a.contactEmail ? 2 : a.contactWechat ? 1 : 0;
     const bHasContact = b.contactEmail ? 2 : b.contactWechat ? 1 : 0;
     if (bHasContact !== aHasContact) return bHasContact - aHasContact;
@@ -1108,6 +1346,8 @@ export async function collectXhsLeads({
     visionModel: skipVision ? 'skipped_text_only' : visionConfig.model,
     visionBaseUrl: visionConfig.baseUrl,
     windowDays,
+    includeBigTech: Boolean(includeBigTech),
+    includeInterns: Boolean(includeInterns),
     failClosed,
     stoppedReason,
     queries: boundedQueries,
@@ -1120,18 +1360,23 @@ export async function collectXhsLeads({
       visionImagesSent,
       visionEmailHits,
       qualifiedLeads: leads.length,
+      aiNativeOrStartupLeads: leads.filter((l) => l.isAiNativeOrStartup).length,
       company_b2b: leads.filter((l) => l.leadType === 'company_b2b').length,
       personal_ai_role: leads.filter((l) => l.leadType === 'personal_ai_role').length,
       withEmail: leads.filter((l) => Boolean(l.contactEmail)).length,
       withWechat: leads.filter((l) => Boolean(l.contactWechat)).length,
       filteredOut: filteredOut.length,
       excludedStaleCount: staleExcluded.length,
+      excludedInternCount: internExcluded.length,
+      excludedBigTechCount: bigTechExcluded.length,
     },
     oldestIncludedAt: timestamps[0] ?? null,
     newestIncludedAt: timestamps[timestamps.length - 1] ?? null,
     leads,
     filteredOut,
     staleExcluded,
+    internExcluded,
+    bigTechExcluded,
     warnings,
   };
 }
