@@ -176,7 +176,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.8.0');
+  assert.equal(model.document.version, '0.8.1');
   summary.version = model.document.version;
   summary.definitionDigest = model.digest;
 
@@ -446,6 +446,7 @@ try {
     token: 'operator',
     includeExternalEmbeddings: false,
     inputDir: csvDir,
+    includeEvaluationSuite: false,
   });
   assert.equal(activated.rules.length, 5);
   assert.equal(activated.workflows.length, 3);

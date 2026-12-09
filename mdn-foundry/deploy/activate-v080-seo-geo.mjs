@@ -1,28 +1,27 @@
 #!/usr/bin/env node
 /**
- * MDNCompany v0.8.0 SEO / GEO Data Foundation, Automate Rules, Machinery Reviews
- * & Workshop View Declarative Provisioner.
+ * MDNCompany v0.8.1 SEO / GEO Data Foundation, Automate Rules, Machinery Reviews,
+ * Change Subscription, Dynamic Object Sets, Evaluation Suite & Workshop View Provisioner.
  *
  * Exports declarative specs for sandbox verification AND supports idempotent
- * post-approval production cutover against a target MDNCompany v0.8.0 gateway.
+ * post-approval production cutover against a target MDNCompany v0.8.1 gateway.
  *
- * NEVER run this directly against production :4780 until Sonic merges v0.8.0!
+ * NEVER run this directly against production :4780 until Sonic approves Stage 2 cutover!
  *
  * Covers:
  *   - 3 Upstream Data Connections & Pipelines with Quarantine & Lineage:
  *       1. pipe-mdn-site-crawl      (daily 08:50 CST) -> WebPageSiteCrawlSource
  *       2. pipe-mdn-gsc-sync        (daily 09:00 CST) -> WebPageGscSyncSource
  *       3. pipe-mdn-crm-funnel-link (daily 09:05 CST) -> GrowthFunnelAttributionSource
- *   - 5 Event/Dwell Automate Rules + External Distribution Proposal Workflow:
- *       1. rule-seo-index-regression
- *       2. rule-seo-pipeline-auth-stale
- *       3. rule-seo-merge-deploy-drift
- *       4. rule-seo-deploy-recrawl-check
- *       5. rule-geo-distribution-d14-review
- *   - 2 Semantic Search Indexes (+ local zero-egress mirrors):
- *       1. BuyerIntentQuestionEmbedding  (BuyerIntentCluster.buyerQuestion)
- *       2. GrowthHypothesisEmbedding     (GrowthHypothesis.hypothesis)
+ *   - 5 Event/Dwell Automate Rules + External Distribution Proposal Workflow
+ *   - 2 Semantic Search Indexes (+ local zero-egress mirrors)
  *   - 2 Machinery Process Reviews (MDN_Growth_Closed_Loop + DistributionAsset)
+ *   - Change Subscription (`mdncompany-seo-geo-machinery-wake-v1` on `mdncompany-machinery-exceptions`,
+ *     disjoint footprint: WebPage, GrowthHypothesis, DistributionAsset — zero duplicate wakes)
+ *   - 3 Dynamic Object Sets (`ActiveGrowthHypotheses`, `UnindexedCoreWebPages`, `PendingDistributionAssets`)
+ *   - `MDN_SEO_GEO_Evaluation_Suite` (bound to `ActiveGrowthHypotheses`, 3 variants regress-testing
+ *     unmeasured GEO protection, 28d observation window, batched-deploy compliance + negative drift,
+ *     and Dynamic Security isolation)
  *   - Workshop View: MDN Search & GEO Ops (`mdn-search-geo-ops`)
  */
 import { readFileSync } from 'node:fs';
@@ -439,14 +438,727 @@ export const SEO_GEO_MACHINERY_REVIEWS = [
 ];
 
 /**
- * Provision v0.8.0 Automate rules, Workflow, Machinery Reviews, Semantic Indexes (local or external),
- * and Workshop View against a target Foundry gateway URL.
+ * Dedicated disjoint SEO/GEO Change Subscription targeting the existing
+ * `mdncompany-machinery-exceptions` conversation mapped in `FOUNDRY_AGENTS_SESSION_MAP` (:8787).
+ * Strictly disjoint from `mdncompany-machinery-exception-wake-v1` (which watches
+ * Commitment, ExternalDispatch, Opportunity, OutreachThread, SalesCollateralRequest)
+ * so zero duplicate wakes occur and live in-flight tasks on v1 are never disrupted.
+ */
+export const SEO_GEO_CHANGE_SUBSCRIPTION = Object.freeze({
+  requestId: 'mdncompany-seo-geo-machinery-wake-v1',
+  conversationId: 'mdncompany-machinery-exceptions',
+  types: Object.freeze(['DistributionAsset', 'GrowthHypothesis', 'WebPage']),
+});
+
+export const SEO_GEO_OBJECT_SETS = Object.freeze([
+  {
+    name: 'ActiveGrowthHypotheses',
+    requestId: 'mdn-seo-geo-set-active-growth-hypotheses-v1',
+    mode: 'dynamic',
+    set: {
+      op: 'query',
+      query: {
+        type: 'GrowthHypothesis',
+        filter: {
+          op: 'in',
+          property: 'stage',
+          values: ['identified', 'evidence_ready', 'pr_opened', 'pr_merged', 'deployed', 'recrawled', 'observing'],
+        },
+      },
+    },
+  },
+  {
+    name: 'UnindexedCoreWebPages',
+    requestId: 'mdn-seo-geo-set-unindexed-core-webpages-v1',
+    mode: 'dynamic',
+    set: {
+      op: 'query',
+      query: {
+        type: 'WebPage',
+        filter: {
+          op: 'all',
+          predicates: [
+            { op: 'in', property: 'pageRole', values: ['homepage', 'p1_commercial', 'decision_guide'] },
+            { op: 'ne', property: 'indexStatus', value: 'indexed' },
+          ],
+        },
+      },
+    },
+  },
+  {
+    name: 'PendingDistributionAssets',
+    requestId: 'mdn-seo-geo-set-pending-distribution-assets-v1',
+    mode: 'dynamic',
+    set: {
+      op: 'query',
+      query: {
+        type: 'DistributionAsset',
+        where: { status: 'pending_approval' },
+      },
+    },
+  },
+]);
+
+export const SEO_GEO_EVALUATION_SUITE_SPEC = Object.freeze({
+  name: 'MDN_SEO_GEO_Evaluation_Suite',
+  requestId: 'mdn-seo-geo-eval-suite-v081',
+  caseName: 'SeoGeoInvariants_v081',
+  variants: Object.freeze({
+    guardsAndSecurity: 'GeoGuardAndDynamicSecurity',
+    batchedDeployPositive: 'BatchedDeployCompliancePositive',
+    batchedDeployNegative: 'BatchedDeployDriftDetectionNegative',
+  }),
+});
+
+function stableJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(',')}}`;
+}
+
+function normalizeSetExpr(expr) {
+  if (!expr || typeof expr !== 'object') return expr;
+  if (expr.op === 'query' && expr.query) {
+    return { ...expr, query: { where: {}, ...expr.query } };
+  }
+  return expr;
+}
+
+export async function ensureSeoGeoChangeSubscription(svc) {
+  const listed = await svc('list_change_subscriptions', {});
+  const items = Array.isArray(listed) ? listed : (listed?.items ?? []);
+  const requiredTypes = [...SEO_GEO_CHANGE_SUBSCRIPTION.types];
+  const existingCovering = items.find(sub => {
+    if (sub.conversationId !== SEO_GEO_CHANGE_SUBSCRIPTION.conversationId) return false;
+    const types = new Set(sub?.footprint?.types ?? []);
+    return requiredTypes.every(t => types.has(t));
+  });
+  if (existingCovering) {
+    return {
+      action: 'unchanged',
+      id: existingCovering.id,
+      requestId: existingCovering.requestId,
+      conversationId: existingCovering.conversationId,
+      types: existingCovering.footprint?.types ?? requiredTypes,
+      position: existingCovering.position ?? null,
+    };
+  }
+  const created = await svc('subscribe_changes', {
+    requestId: SEO_GEO_CHANGE_SUBSCRIPTION.requestId,
+    conversationId: SEO_GEO_CHANGE_SUBSCRIPTION.conversationId,
+    types: requiredTypes,
+  });
+  return {
+    action: 'created',
+    id: created.id,
+    requestId: SEO_GEO_CHANGE_SUBSCRIPTION.requestId,
+    conversationId: SEO_GEO_CHANGE_SUBSCRIPTION.conversationId,
+    types: created.footprint?.types ?? requiredTypes,
+    position: created.position ?? null,
+  };
+}
+
+export async function ensureSeoGeoObjectSets(svc) {
+  const listed = await svc('list_sets', { limit: 100 });
+  const existingItems = listed?.items ?? [];
+  const results = [];
+  for (const spec of SEO_GEO_OBJECT_SETS) {
+    const existing = existingItems.find(item => item.name === spec.name);
+    let saved;
+    let action;
+    if (!existing) {
+      saved = await svc('save_set', {
+        requestId: spec.requestId,
+        name: spec.name,
+        mode: spec.mode,
+        set: spec.set,
+      });
+      action = 'created';
+    } else if (
+      existing.mode === spec.mode &&
+      stableJson(normalizeSetExpr(existing.set)) === stableJson(normalizeSetExpr(spec.set))
+    ) {
+      saved = existing;
+      action = 'unchanged';
+    } else {
+      saved = await svc('save_set', {
+        id: existing.id,
+        revision: existing.revision,
+        requestId: `${spec.requestId}-r${existing.revision + 1}`,
+        name: spec.name,
+        mode: spec.mode,
+        set: spec.set,
+      });
+      action = 'updated';
+    }
+    const evaluated = await svc('evaluate_set', { set: { op: 'saved', id: saved.id }, limit: 100 });
+    results.push({
+      id: saved.id,
+      name: spec.name,
+      revision: saved.revision,
+      action,
+      memberCount: evaluated?.total ?? (evaluated?.items ?? []).length,
+    });
+  }
+  return results;
+}
+
+export function buildSeoGeoEvaluationTrial({
+  mdnOrg,
+  sonicPerson,
+  growthProject,
+  sampleCluster,
+  sampleWebPage,
+  setCases = [],
+  evaluatedAt = '2026-12-08T22:25:00Z',
+}) {
+  const evidenceMap = new Map();
+  const addEvidence = obj => {
+    if (!obj?.ref || !obj?.revision) return;
+    evidenceMap.set(`${obj.ref.type}:${obj.ref.id}`, { object: obj.ref, revision: obj.revision });
+  };
+  for (const obj of [mdnOrg, sonicPerson, growthProject, sampleCluster, sampleWebPage]) {
+    addEvidence(obj);
+  }
+  for (const item of setCases ?? []) {
+    for (const ev of item.evidence ?? []) {
+      if (evidenceMap.size >= 20) break;
+      if (ev?.object && ev?.revision) {
+        evidenceMap.set(`${ev.object.type}:${ev.object.id}`, { object: ev.object, revision: ev.revision });
+      }
+    }
+  }
+
+  const inputs = {
+    mdnOrg: mdnOrg.ref,
+    sonicPerson: sonicPerson.ref,
+    growthProject: growthProject.ref,
+    sampleCluster: sampleCluster.ref,
+    sampleWebPage: sampleWebPage.ref,
+  };
+
+  // Variant 1: Unmeasured GEO protection + 28d Observation Window guard + Dynamic Security isolation
+  const variant1Steps = [
+    {
+      kind: 'check',
+      name: 'RejectFakeFalseOnUnmeasuredGeo',
+      function: 'CanRecordGeoCitationRun',
+      path: [],
+      input: {
+        measurementStatus: { value: 'unmeasured_auth_blocked' },
+        brandMentioned: { value: false },
+        citedUrls: { value: [] },
+      },
+      equals: false,
+    },
+    {
+      kind: 'action',
+      name: 'RecordValidUnmeasuredGeoRun',
+      action: 'RecordGeoCitationRun',
+      input: {
+        id: { value: 'georun-20261208-chatgpt_search-eval-01' },
+        name: { value: 'Eval Suite Unmeasured GEO Run' },
+        platform: { value: 'chatgpt_search' },
+        questionSetVersion: { value: 'eval-v081' },
+        runKind: { value: 'baseline_fixed' },
+        promptText: { value: 'enterprise business ontology vs RAG' },
+        locale: { value: 'en' },
+        region: { value: 'SG' },
+        webSearchEnabled: { value: true },
+        measurementStatus: { value: 'unmeasured_auth_blocked' },
+        citedUrls: { value: [] },
+        rawAnswerRef: { value: 'eval://geo/unmeasured-v081.txt' },
+        dedupeKey: { value: 'eval-suite-unmeasured-v081' },
+        cluster: { input: 'sampleCluster' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'RegisterObservationProtectedPage',
+      action: 'RegisterWebPage',
+      input: {
+        id: { value: 'page-en-eval-obs-guard' },
+        name: { value: 'Eval Observation Protected Page' },
+        url: { value: 'https://www.mandonothing.com/eval-obs-guard/' },
+        path: { value: '/eval-obs-guard/' },
+        locale: { value: 'en' },
+        pageRole: { value: 'decision_guide' },
+        contentIdentity: { value: 'architecture_guide' },
+        indexStatus: { value: 'indexed' },
+        observationWindowEnd: { value: '2099-01-01T00:00:00Z' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'BlockHypothesisInObservationWindow',
+      function: 'CanProposeGrowthHypothesis',
+      path: [],
+      input: {
+        targetPage: { result: 'RegisterObservationProtectedPage' },
+        cluster: { input: 'sampleCluster' },
+      },
+      equals: false,
+    },
+    {
+      kind: 'check',
+      name: 'AllowOverrideInObservationWindow',
+      function: 'CanProposeGrowthHypothesis',
+      path: [],
+      input: {
+        targetPage: { result: 'RegisterObservationProtectedPage' },
+        cluster: { input: 'sampleCluster' },
+        overrideReason: { value: 'Emergency compliance copy correction' },
+      },
+      equals: true,
+    },
+    {
+      kind: 'action',
+      name: 'CreateConfidentialProject',
+      action: 'RegisterProject',
+      input: {
+        id: { value: 'proj-eval-confidential-guard' },
+        name: { value: 'Eval Confidential Client Project' },
+        kind: { value: 'client_delivery' },
+        objective: { value: 'Verify client_confidential Dynamic Security isolation' },
+        dataScope: { value: 'client_confidential' },
+        businessOwnerOrg: { input: 'mdnOrg' },
+        primaryOwnerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'BlockConfidentialExternalDistribution',
+      function: 'CanProposeExternalDistribution',
+      path: [],
+      input: {
+        contentIdentity: { value: 'architecture_guide' },
+        dataScope: { value: 'company_internal' },
+        targetPage: { input: 'sampleWebPage' },
+        cluster: { input: 'sampleCluster' },
+        sourceObjects: { value: [{ type: 'Project', id: 'proj-eval-confidential-guard' }] },
+        name: { value: 'Eval Confidential Provenance Attempt' },
+      },
+      equals: false,
+    },
+    {
+      kind: 'check',
+      name: 'BlockExecutiveOnlyExternalDistribution',
+      function: 'CanProposeExternalDistribution',
+      path: [],
+      input: {
+        contentIdentity: { value: 'architecture_guide' },
+        dataScope: { value: 'executive_only' },
+        targetPage: { input: 'sampleWebPage' },
+        cluster: { input: 'sampleCluster' },
+        name: { value: 'Eval Executive Only Attempt' },
+      },
+      equals: false,
+    },
+    {
+      kind: 'check',
+      name: 'AssertCompliantAfterGuardTests',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['compliant'],
+      input: {},
+      equals: true,
+    },
+  ];
+
+  // Variant 2: Positive batched descendant deploy compliance (PR #36 + PR #38 deployed together @ 8d72c3dd)
+  const variant2Steps = [
+    {
+      kind: 'action',
+      name: 'RegisterBatchedTargetPage',
+      action: 'RegisterWebPage',
+      input: {
+        id: { value: 'page-en-eval-batch-target' },
+        name: { value: 'Eval Batched Deploy Target Page' },
+        url: { value: 'https://www.mandonothing.com/eval-batch-target/' },
+        path: { value: '/eval-batch-target/' },
+        locale: { value: 'en' },
+        pageRole: { value: 'decision_guide' },
+        contentIdentity: { value: 'architecture_guide' },
+        indexStatus: { value: 'indexed' },
+        deployedSha: { value: '1111111aaaaaaa' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ProposeAncestorPr36',
+      action: 'ProposeGrowthHypothesis',
+      input: {
+        id: { value: 'hyp-202612-eval-pr36' },
+        name: { value: 'Eval Batched PR36 Ancestor' },
+        hypothesis: { value: 'Verify batched deploy clears ancestor SHA drift' },
+        requiredEvidenceSummary: { value: 'Eval suite synthetic PR36 baseline' },
+        stage: { value: 'pr_opened' },
+        project: { input: 'growthProject' },
+        targetPage: { result: 'RegisterBatchedTargetPage' },
+        cluster: { input: 'sampleCluster' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ProposeAncestorPr38',
+      action: 'ProposeGrowthHypothesis',
+      input: {
+        id: { value: 'hyp-202612-eval-pr38' },
+        name: { value: 'Eval Batched PR38 Ancestor' },
+        hypothesis: { value: 'Verify batched deploy clears second ancestor SHA drift' },
+        requiredEvidenceSummary: { value: 'Eval suite synthetic PR38 baseline' },
+        stage: { value: 'pr_opened' },
+        project: { input: 'growthProject' },
+        targetPage: { result: 'RegisterBatchedTargetPage' },
+        cluster: { input: 'sampleCluster' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'MergeAncestorPr36',
+      action: 'RecordGrowthPrMerged',
+      input: {
+        hypothesis: { result: 'ProposeAncestorPr36' },
+        expectedRevision: { value: 1 },
+        prUrl: { value: 'https://github.com/proerror77/man-do-nothing/pull/36' },
+        mergeSha: { value: 'aa43c3a2937c1ff90973c431dd861a088d8167a6' },
+        occurredAt: { value: '2026-12-08T16:08:14Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'MergeAncestorPr38',
+      action: 'RecordGrowthPrMerged',
+      input: {
+        hypothesis: { result: 'ProposeAncestorPr38' },
+        expectedRevision: { value: 1 },
+        prUrl: { value: 'https://github.com/proerror77/man-do-nothing/pull/38' },
+        mergeSha: { value: '995089779c870e3b73c63c41e9202d26fd085275' },
+        occurredAt: { value: '2026-12-08T20:27:44Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ConfirmBatchDeployPr36',
+      action: 'ConfirmWebPageDeployment',
+      input: {
+        hypothesis: { result: 'ProposeAncestorPr36' },
+        expectedRevision: { value: 2 },
+        deploymentEvidenceRef: { value: 'cf-pages:090ce040-7805-4f4d-beaa-33fe5d710fb5' },
+        deployedSha: { value: '8d72c3ddaa5817634bc9bfdf0816655e750c2890' },
+        deployedAt: { value: '2026-12-08T22:20:37Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ConfirmBatchDeployPr38',
+      action: 'ConfirmWebPageDeployment',
+      input: {
+        hypothesis: { result: 'ProposeAncestorPr38' },
+        expectedRevision: { value: 2 },
+        deploymentEvidenceRef: { value: 'cf-pages:090ce040-7805-4f4d-beaa-33fe5d710fb5' },
+        deployedSha: { value: '8d72c3ddaa5817634bc9bfdf0816655e750c2890' },
+        deployedAt: { value: '2026-12-08T22:20:37Z' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'AssertZeroReleaseDrifts',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['totalDrifts'],
+      input: {},
+      equals: 0,
+    },
+    {
+      kind: 'check',
+      name: 'AssertBatchedDeployCompliant',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['compliant'],
+      input: {},
+      equals: true,
+    },
+  ];
+
+  // Variant 3: Negative drift detection (un-deployed pr_merged AND rolled-back page.deployedSha mismatch)
+  const variant3Steps = [
+    {
+      kind: 'action',
+      name: 'RegisterDriftTargetPage',
+      action: 'RegisterWebPage',
+      input: {
+        id: { value: 'page-en-eval-drift-target' },
+        name: { value: 'Eval Drift Target Page' },
+        url: { value: 'https://www.mandonothing.com/eval-drift-target/' },
+        path: { value: '/eval-drift-target/' },
+        locale: { value: 'en' },
+        pageRole: { value: 'decision_guide' },
+        contentIdentity: { value: 'architecture_guide' },
+        indexStatus: { value: 'indexed' },
+        deployedSha: { value: '1111111aaaaaaa' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'ProposePrimaryHyp',
+      action: 'ProposeGrowthHypothesis',
+      input: {
+        id: { value: 'hyp-202612-eval-drift-a' },
+        name: { value: 'Eval Drift Detection Primary Hypothesis' },
+        hypothesis: { value: 'Verify un-deployed pr_merged and rollback drift are caught' },
+        requiredEvidenceSummary: { value: 'Eval suite negative drift test' },
+        stage: { value: 'pr_opened' },
+        project: { input: 'growthProject' },
+        targetPage: { result: 'RegisterDriftTargetPage' },
+        cluster: { input: 'sampleCluster' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'MergePrimaryHyp',
+      action: 'RecordGrowthPrMerged',
+      input: {
+        hypothesis: { result: 'ProposePrimaryHyp' },
+        expectedRevision: { value: 1 },
+        prUrl: { value: 'https://github.com/proerror77/man-do-nothing/pull/36' },
+        mergeSha: { value: 'aa43c3a2937c1ff90973c431dd861a088d8167a6' },
+        occurredAt: { value: '2026-12-08T16:08:14Z' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'CatchUndeployedPrMergedDrift',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['compliant'],
+      input: {},
+      equals: false,
+    },
+    {
+      kind: 'action',
+      name: 'ConfirmPrimaryBatchDeploy',
+      action: 'ConfirmWebPageDeployment',
+      input: {
+        hypothesis: { result: 'ProposePrimaryHyp' },
+        expectedRevision: { value: 2 },
+        deploymentEvidenceRef: { value: 'cf-pages:090ce040-7805-4f4d-beaa-33fe5d710fb5' },
+        deployedSha: { value: '8d72c3ddaa5817634bc9bfdf0816655e750c2890' },
+        deployedAt: { value: '2026-12-08T22:20:37Z' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'VerifyCompliantBeforeRollback',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['compliant'],
+      input: {},
+      equals: true,
+    },
+    {
+      kind: 'action',
+      name: 'ProposeRollbackHyp',
+      action: 'ProposeGrowthHypothesis',
+      input: {
+        id: { value: 'hyp-202612-eval-drift-rb' },
+        name: { value: 'Eval Rollback Overwrite Simulation' },
+        hypothesis: { value: 'Simulate page deployedSha rollback mismatch' },
+        requiredEvidenceSummary: { value: 'Eval suite rollback test' },
+        stage: { value: 'pr_opened' },
+        project: { input: 'growthProject' },
+        targetPage: { result: 'RegisterDriftTargetPage' },
+        cluster: { input: 'sampleCluster' },
+        ownerPerson: { input: 'sonicPerson' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'MergeRollbackHyp',
+      action: 'RecordGrowthPrMerged',
+      input: {
+        hypothesis: { result: 'ProposeRollbackHyp' },
+        expectedRevision: { value: 1 },
+        prUrl: { value: 'https://github.com/proerror77/man-do-nothing/pull/999' },
+        mergeSha: { value: '0000000deadbeef' },
+        occurredAt: { value: '2026-12-08T22:21:00Z' },
+      },
+    },
+    {
+      kind: 'action',
+      name: 'OverwritePageWithRollbackSha',
+      action: 'ConfirmWebPageDeployment',
+      input: {
+        hypothesis: { result: 'ProposeRollbackHyp' },
+        expectedRevision: { value: 2 },
+        deploymentEvidenceRef: { value: 'cf-pages:rollback-sim' },
+        deployedSha: { value: '0000000deadbeef' },
+        deployedAt: { value: '2026-12-08T22:22:00Z' },
+      },
+    },
+    {
+      kind: 'check',
+      name: 'CatchRolledBackPageShaDrift',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['compliant'],
+      input: {},
+      equals: false,
+    },
+  ];
+
+  const metrics = [
+    {
+      name: 'complianceTotalDrifts',
+      function: 'CheckGrowthMachineryCompliance',
+      path: ['totalDrifts'],
+      input: {},
+    },
+    {
+      name: 'totalWebPages',
+      function: 'GetSeoGeoOpsOverview',
+      path: ['kpis', 'totalWebPages'],
+      input: {},
+    },
+    {
+      name: 'activeGrowthHypotheses',
+      function: 'GetSeoGeoOpsOverview',
+      path: ['kpis', 'activeGrowthHypotheses'],
+      input: {},
+    },
+  ];
+
+  return {
+    cases: [
+      {
+        name: SEO_GEO_EVALUATION_SUITE_SPEC.caseName,
+        inputs,
+        evaluatedAt,
+        evidence: [...evidenceMap.values()],
+      },
+    ],
+    variants: [
+      { name: SEO_GEO_EVALUATION_SUITE_SPEC.variants.guardsAndSecurity, steps: variant1Steps },
+      { name: SEO_GEO_EVALUATION_SUITE_SPEC.variants.batchedDeployPositive, steps: variant2Steps },
+      { name: SEO_GEO_EVALUATION_SUITE_SPEC.variants.batchedDeployNegative, steps: variant3Steps },
+    ],
+    metrics,
+  };
+}
+
+export async function ensureSeoGeoEvaluationSuite({
+  svc,
+  queryAll,
+  activeGrowthHypothesesSetId,
+  runSuite = true,
+}) {
+  const [orgs, persons, projects, clusters, pages] = await Promise.all([
+    queryAll({ type: 'Organization', limit: 100 }),
+    queryAll({ type: 'Person', limit: 100 }),
+    queryAll({ type: 'Project', limit: 100 }),
+    queryAll({ type: 'BuyerIntentCluster', limit: 20 }),
+    queryAll({ type: 'WebPage', limit: 20 }),
+  ]);
+
+  const mdnOrg = orgs.find(o => o.ref.id === 'org-mandonothing') ?? orgs[0];
+  const sonicPerson = persons.find(p => p.ref.id === 'person-sonic') ?? persons[0];
+  const growthProject = projects.find(p => p.ref.id === 'proj-mdn-website-growth') ?? projects.find(p => p.properties?.dataScope !== 'client_confidential') ?? projects[0];
+  const sampleCluster = clusters[0];
+  const sampleWebPage = pages.find(p => p.ref.id === 'page-en-home') ?? pages[0];
+
+  if (!mdnOrg || !sonicPerson || !growthProject || !sampleCluster || !sampleWebPage) {
+    throw new Error('Missing prerequisite seed objects (Organization, Person, Project, BuyerIntentCluster, WebPage) to build MDN_SEO_GEO_Evaluation_Suite');
+  }
+
+  let setCases = [];
+  if (activeGrowthHypothesesSetId) {
+    try {
+      const fromSet = await svc('evaluation_cases_from_set', {
+        set: activeGrowthHypothesesSetId,
+        parameter: 'focalHypothesis',
+        limit: 4,
+      });
+      setCases = fromSet?.cases ?? [];
+    } catch {
+      setCases = [];
+    }
+  }
+
+  const trial = buildSeoGeoEvaluationTrial({
+    mdnOrg,
+    sonicPerson,
+    growthProject,
+    sampleCluster,
+    sampleWebPage,
+    setCases,
+  });
+
+  const suitesRes = await svc('evaluation_suites', {});
+  const existing = (suitesRes?.suites ?? []).find(s => s.name === SEO_GEO_EVALUATION_SUITE_SPEC.name);
+
+  let savedSuite;
+  let action;
+  if (!existing) {
+    savedSuite = await svc('save_evaluation_suite', {
+      requestId: SEO_GEO_EVALUATION_SUITE_SPEC.requestId,
+      name: SEO_GEO_EVALUATION_SUITE_SPEC.name,
+      ...(activeGrowthHypothesesSetId ? { machinerySet: activeGrowthHypothesesSetId } : {}),
+      trial,
+    });
+    action = 'created';
+  } else {
+    savedSuite = await svc('save_evaluation_suite', {
+      id: existing.id,
+      revision: existing.revision,
+      requestId: `${SEO_GEO_EVALUATION_SUITE_SPEC.requestId}-r${existing.revision + 1}`,
+      name: SEO_GEO_EVALUATION_SUITE_SPEC.name,
+      ...(activeGrowthHypothesesSetId ? { machinerySet: activeGrowthHypothesesSetId } : {}),
+      trial,
+    });
+    action = 'updated';
+  }
+
+  let runResult = null;
+  if (runSuite) {
+    runResult = await svc('run_evaluation_suite', {
+      id: savedSuite.id,
+      revision: savedSuite.revision,
+    });
+  }
+
+  const variants = (runResult?.cases ?? []).flatMap(c => c.variants ?? []);
+  const passed = runSuite
+    ? variants.length > 0 && variants.every(v => ['completed', 'passed'].includes(v.status) && !v.error)
+    : null;
+
+  return {
+    id: savedSuite.id,
+    name: SEO_GEO_EVALUATION_SUITE_SPEC.name,
+    revision: savedSuite.revision,
+    action,
+    machinerySet: activeGrowthHypothesesSetId ?? null,
+    passed,
+    runId: runResult?.run ?? null,
+    variants: variants.map(v => ({ name: v.name, status: v.status, metrics: v.metrics ?? null, error: v.error ?? null })),
+  };
+}
+
+/**
+ * Provision v0.8.1 Automate rules, Workflow, Machinery Reviews, Semantic Indexes (local or external),
+ * Workshop View, Change Subscription, 3 Dynamic Object Sets, MDN_SEO_GEO_Evaluation_Suite,
+ * and optional Data Connections & Pipelines against a target Foundry gateway URL.
  */
 export async function activateSeoGeoOnGateway({
   gatewayUrl,
   token,
   includeExternalEmbeddings = false,
   inputDir = null,
+  includeChangeSubscription = true,
+  includeObjectSets = true,
+  includeEvaluationSuite = true,
+  runEvaluationSuite = true,
 }) {
   const base = gatewayUrl.replace(/\/+$/, '');
   async function svc(op, body = {}) {
@@ -459,6 +1171,18 @@ export async function activateSeoGeoOnGateway({
     const data = text ? JSON.parse(text) : {};
     if (!res.ok) throw new Error(`${op} HTTP ${res.status}: ${text}`);
     return data;
+  }
+
+  async function queryAll(query) {
+    const res = await fetch(`${base}/ontology/query`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) throw new Error(`query ${query.type} HTTP ${res.status}: ${text}`);
+    return data.items ?? [];
   }
 
   // 0. Configure WebPage latest_value conflict policy so GSC/site-crawl pipelines refresh indexStatus & lastCrawlAt cleanly while Actions own deployedSha & observationWindowEnd
@@ -537,7 +1261,41 @@ export async function activateSeoGeoOnGateway({
     }
   }
 
-  return { rules, workflows, reviews, semanticIndexes, workshopView, pipelines };
+  // 7. Change Subscription covering WebPage, GrowthHypothesis, DistributionAsset
+  let changeSubscription = null;
+  if (includeChangeSubscription) {
+    changeSubscription = await ensureSeoGeoChangeSubscription(svc);
+  }
+
+  // 8. 3 Dynamic Object Sets (ActiveGrowthHypotheses, UnindexedCoreWebPages, PendingDistributionAssets)
+  let objectSets = [];
+  if (includeObjectSets) {
+    objectSets = await ensureSeoGeoObjectSets(svc);
+  }
+
+  // 9. MDN_SEO_GEO_Evaluation_Suite (bound to ActiveGrowthHypotheses dynamic set)
+  let evaluationSuite = null;
+  if (includeEvaluationSuite) {
+    const activeHypsSet = objectSets.find(s => s.name === 'ActiveGrowthHypotheses');
+    evaluationSuite = await ensureSeoGeoEvaluationSuite({
+      svc,
+      queryAll,
+      activeGrowthHypothesesSetId: activeHypsSet?.id ?? null,
+      runSuite: runEvaluationSuite,
+    });
+  }
+
+  return {
+    rules,
+    workflows,
+    reviews,
+    semanticIndexes,
+    workshopView,
+    pipelines,
+    changeSubscription,
+    objectSets,
+    evaluationSuite,
+  };
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {

@@ -6125,12 +6125,14 @@ function recordGrowthPrMerged({ hypothesis, expectedRevision, prUrl, mergeSha, s
     if (!['evidence_ready', 'pr_opened'].includes(row.properties?.stage)) {
       throw new Error(`RecordGrowthPrMerged 仅允许从 evidence_ready 或 pr_opened 流转，当前为 ${row.properties?.stage}`);
     }
+    const mergeTs = occurredAt ?? nowIso(context);
     await graph.edit(hypothesis, expectedRevision, withUpdatedAt(compact({
       stage: 'pr_merged',
       prUrl,
       mergeSha,
+      mergedAt: mergeTs,
       sourceVersion: sourceVersion ?? `git:${mergeSha}`,
-      occurredAt: occurredAt ?? nowIso(context),
+      occurredAt: mergeTs,
     })));
   });
 }
@@ -6181,6 +6183,8 @@ function confirmWebPageDeployment({
     }
     await graph.edit(hypothesis, expectedRevision, withUpdatedAt({
       stage: 'deployed',
+      deployedSha,
+      deploymentEvidenceRef: deploymentEvidenceRef.trim(),
       deployedAt: ts,
     }));
     await graph.edit(targetPage.ref, targetPage.revision, withUpdatedAt({
@@ -6758,7 +6762,152 @@ async function listGrowthHypotheses({ stage } = {}, { objects }) {
   };
 }
 
-async function checkGrowthMachineryCompliance({ referenceTime } = {}, context) {
+export function shaPrefixMatches(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const la = a.trim().toLowerCase();
+  const lb = b.trim().toLowerCase();
+  if (!/^[0-9a-f]{7,64}$/.test(la) || !/^[0-9a-f]{7,64}$/.test(lb)) return false;
+  const minLen = Math.min(la.length, lb.length);
+  return la.slice(0, minLen) === lb.slice(0, minLen);
+}
+
+/**
+ * Extract the authoritative attested deployment SHA for a GrowthHypothesis:
+ *   1. Direct `GrowthHypothesis.deployedSha` (persisted by v0.8.1+ ConfirmWebPageDeployment), OR
+ *   2. Latest confirmed `mdn_deploy_readback` Evidence linked to this hypothesis
+ *      (`sourceVersion: "sha:<deployedSha>"` / `sourceId: "<hypId>:<deployedSha>"`),
+ *      preserving backward compatibility with pre-v0.8.1 confirmed deployments (e.g. PR #36 / #38).
+ */
+export function resolveAttestedDeployReceipt(hyp, linkedEvidences = []) {
+  const p = hyp?.properties ?? {};
+  const hypId = hyp?.ref?.id ?? p.id ?? '';
+  if (typeof p.deployedSha === 'string' && /^[0-9a-fA-F]{7,64}$/.test(p.deployedSha.trim())) {
+    return {
+      attestedDeployedSha: p.deployedSha.trim(),
+      source: 'hypothesis_property',
+      evidenceRef: p.deploymentEvidenceRef ?? null,
+    };
+  }
+  const candidates = [];
+  for (const ev of linkedEvidences ?? []) {
+    const ep = ev?.properties ?? {};
+    if (ep.confirmationState !== 'confirmed') continue;
+    if (ep.sourceSystem !== 'mdn_deploy_readback') continue;
+    const idPrefix = `ev-deploy-${hypId}-`;
+    const sourceIdMatches = typeof ep.sourceId === 'string' && ep.sourceId.startsWith(`${hypId}:`);
+    const evIdMatches = typeof ev?.ref?.id === 'string' && ev.ref.id.startsWith(idPrefix);
+    if (!sourceIdMatches && !evIdMatches) continue;
+    let sha = null;
+    const svMatch = typeof ep.sourceVersion === 'string' ? /^sha:([0-9a-fA-F]{7,64})$/.exec(ep.sourceVersion.trim()) : null;
+    if (svMatch) {
+      sha = svMatch[1];
+    } else if (sourceIdMatches) {
+      const tail = ep.sourceId.slice(`${hypId}:`.length).trim();
+      if (/^[0-9a-fA-F]{7,64}$/.test(tail)) sha = tail;
+    }
+    if (!sha) continue;
+    const tsMs = Date.parse(ep.occurredAt ?? ep.recordedAt ?? ep.updatedAt ?? '');
+    candidates.push({
+      attestedDeployedSha: sha,
+      source: 'deploy_readback_evidence',
+      evidenceRef: ep.sourceRef ?? ev?.ref?.id ?? null,
+      tsMs: Number.isFinite(tsMs) ? tsMs : 0,
+    });
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.tsMs - a.tsMs);
+  return candidates[0];
+}
+
+/**
+ * Evaluate release_drift for a single GrowthHypothesis.
+ * Returns null when compliant, or a structured drift object when non-compliant.
+ */
+export function evaluateGrowthReleaseDrift({ hyp, targetPage, linkedEvidences = [] }) {
+  const p = hyp?.properties ?? {};
+  const stage = p.stage;
+  if (stage !== 'pr_merged' && stage !== 'deployed') return null;
+
+  const pageSha = targetPage?.properties?.deployedSha ?? null;
+  const mergeSha = p.mergeSha ?? null;
+  const targetPageId = targetPage?.ref?.id ?? null;
+
+  if (stage === 'pr_merged') {
+    return {
+      hypothesisId: hyp.ref.id,
+      stage,
+      mergeSha,
+      targetPageId,
+      pageDeployedSha: pageSha,
+      reason: 'PR 已合并但尚未回读确认线上部署（stage 仍为 pr_merged）',
+    };
+  }
+
+  // stage === 'deployed'
+  if (!pageSha) {
+    return {
+      hypothesisId: hyp.ref.id,
+      stage,
+      mergeSha,
+      targetPageId,
+      pageDeployedSha: null,
+      reason: '目标页面缺失线上 deployedSha，无法验证部署生效',
+    };
+  }
+
+  const deployedAt = p.deployedAt ?? null;
+  const deployedMs = deployedAt ? Date.parse(deployedAt) : Number.NaN;
+  if (!deployedAt || !Number.isFinite(deployedMs)) {
+    return {
+      hypothesisId: hyp.ref.id,
+      stage,
+      mergeSha,
+      targetPageId,
+      pageDeployedSha: pageSha,
+      reason: 'stage=deployed 但缺失合法 deployedAt 时间戳',
+    };
+  }
+
+  const mergedAt = p.mergedAt ?? p.occurredAt ?? null;
+  const mergedMs = mergedAt ? Date.parse(mergedAt) : Number.NaN;
+  if (mergedAt && Number.isFinite(mergedMs) && deployedMs < mergedMs) {
+    return {
+      hypothesisId: hyp.ref.id,
+      stage,
+      mergeSha,
+      targetPageId,
+      pageDeployedSha: pageSha,
+      mergedAt,
+      deployedAt,
+      reason: `deployedAt (${deployedAt}) 早于 mergedAt (${mergedAt})，部署时间线异常`,
+    };
+  }
+
+  // Path 1: Direct single-PR deploy where page.deployedSha matches mergeSha
+  if (shaPrefixMatches(pageSha, mergeSha)) {
+    return null;
+  }
+
+  // Path 2: Attested batched descendant deploy (ConfirmWebPageDeployment receipt on hypothesis or confirmed mdn_deploy_readback Evidence)
+  const receipt = resolveAttestedDeployReceipt(hyp, linkedEvidences);
+  if (receipt && shaPrefixMatches(pageSha, receipt.attestedDeployedSha)) {
+    return null;
+  }
+
+  return {
+    hypothesisId: hyp.ref.id,
+    stage,
+    mergeSha,
+    attestedDeployedSha: receipt?.attestedDeployedSha ?? null,
+    targetPageId,
+    pageDeployedSha: pageSha,
+    reason: receipt
+      ? '线上部署 SHA 与 mergeSha 及已确认的合批部署回执 SHA 均不一致（可能发生回滚或未确认覆盖）'
+      : '线上部署 SHA 与 mergeSha 不一致且缺失已确认的合批部署回执',
+  };
+}
+
+export async function checkGrowthMachineryCompliance({ referenceTime } = {}, context) {
   const { objects } = context;
   const now = referenceTime ?? nowIso(context);
   const [pages, hypotheses, distAssets, geoRuns] = await allOrSerial([
@@ -6768,38 +6917,20 @@ async function checkGrowthMachineryCompliance({ referenceTime } = {}, context) {
     () => objects.queryAll({ type: 'GeoCitationRun' }),
   ]);
 
-  const [hypPageMap, pageEvMap, distDispMap] = await allOrSerial([
+  const [hypPageMap, hypEvMap, pageEvMap, distDispMap] = await allOrSerial([
     () => batchFollow(objects, hypotheses, 'targetPage'),
+    () => batchFollow(objects, hypotheses, 'evidences'),
     () => batchFollow(objects, pages, 'evidences'),
     () => batchFollow(objects, distAssets, 'externalDispatch'),
   ]);
 
-  // 1. Release drift: PR merged (or deployed) without matching WebPage.deployedSha
+  // 1. Release drift: PR merged without deploy confirmation, or deployed without matching direct/batched attested SHA or valid timeline
   const releaseDrifts = [];
   for (const hyp of hypotheses) {
-    const p = hyp.properties;
-    if (p.stage === 'pr_merged' || p.stage === 'deployed') {
-      const targetPage = hypPageMap.get(hyp.ref.id)?.[0];
-      const pageSha = targetPage?.properties?.deployedSha ?? null;
-      const mergeSha = p.mergeSha ?? null;
-      const shaMatches = Boolean(
-        pageSha && mergeSha &&
-        (pageSha.toLowerCase().startsWith(mergeSha.toLowerCase().slice(0, 7)) ||
-          mergeSha.toLowerCase().startsWith(pageSha.toLowerCase().slice(0, 7))),
-      );
-      if (!shaMatches) {
-        releaseDrifts.push({
-          hypothesisId: hyp.ref.id,
-          stage: p.stage,
-          mergeSha,
-          targetPageId: targetPage?.ref?.id ?? null,
-          pageDeployedSha: pageSha,
-          reason: p.stage === 'pr_merged'
-            ? 'PR 已合并但尚未回读确认线上部署（deployedSha 未跟进）'
-            : '线上部署 SHA 与 mergeSha 不一致',
-        });
-      }
-    }
+    const targetPage = hypPageMap.get(hyp.ref.id)?.[0];
+    const linkedEvidences = hypEvMap.get(hyp.ref.id) ?? [];
+    const drift = evaluateGrowthReleaseDrift({ hyp, targetPage, linkedEvidences });
+    if (drift) releaseDrifts.push(drift);
   }
 
   // 2. Claim drift: approved_client_case WebPage without any confirmed Evidence link

@@ -246,20 +246,22 @@ async function startGeoPolicyServer(ontologyVersion = '0.8.0') {
   };
 }
 
-test('resolveVersionedList resolves v0_8_0 and falls back fail-closed for older/newer semver versions', () => {
+test('resolveVersionedList resolves v0_8_0 on 0.8.0 and 0.8.1 and falls back fail-closed for older/newer semver versions', () => {
   const geoSpec = { v0_8_0: ['WebPage', 'GrowthHypothesis'] };
   assert.deepEqual(resolveVersionedList(geoSpec, '0.8.0'), ['WebPage', 'GrowthHypothesis']);
+  assert.deepEqual(resolveVersionedList(geoSpec, '0.8.1'), ['WebPage', 'GrowthHypothesis']);
   assert.deepEqual(resolveVersionedList(geoSpec, '0.8.2'), ['WebPage', 'GrowthHypothesis']);
   assert.deepEqual(resolveVersionedList(geoSpec, '0.9.0'), ['WebPage', 'GrowthHypothesis']);
   // Fail-closed: must not activate v0_8_0 grants on older ontology versions
   assert.deepEqual(resolveVersionedList(geoSpec, '0.7.2'), []);
   assert.deepEqual(resolveVersionedList(geoSpec, '0.3.0'), []);
 
-  // Existing v0_3_0 profiles continue resolving cleanly on 0.8.0
+  // Existing v0_3_0 profiles continue resolving cleanly on 0.8.0 and 0.8.1
   const legacySpec = { v0_1_0: ['A'], v0_2_0: ['A', 'B'], v0_3_0: ['A', 'B', 'C'] };
   assert.deepEqual(resolveVersionedList(legacySpec, '0.1.0'), ['A']);
   assert.deepEqual(resolveVersionedList(legacySpec, '0.2.0'), ['A', 'B']);
   assert.deepEqual(resolveVersionedList(legacySpec, '0.8.0'), ['A', 'B', 'C']);
+  assert.deepEqual(resolveVersionedList(legacySpec, '0.8.1'), ['A', 'B', 'C']);
 });
 
 test('rowAllowedForProfile enforces allowedDataScopes across Project, WebPage, DistributionAsset, and GrowthHypothesis', () => {
@@ -273,8 +275,8 @@ test('rowAllowedForProfile enforces allowedDataScopes across Project, WebPage, D
   }
 });
 
-test('createPolicyMiddleware enforces pa_geo_agent dynamic security on MDNCompany v0.8.0', async t => {
-  const srv = await startGeoPolicyServer('0.8.0');
+test('createPolicyMiddleware enforces pa_geo_agent dynamic security on MDNCompany v0.8.1', async t => {
+  const srv = await startGeoPolicyServer('0.8.1');
   t.after(() => srv.close());
 
   // 1. Positive SEO/GEO query functions succeed (proves v0_8_0 resolution works)

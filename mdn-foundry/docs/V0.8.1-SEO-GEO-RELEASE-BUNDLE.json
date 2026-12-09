@@ -1,0 +1,80 @@
+{
+  "format": "mdn-candidate-bundle-receipt-v1",
+  "ontology": "MDNCompany",
+  "targetVersion": "0.8.1",
+  "baselineVersion": "0.8.0",
+  "baselineLiveRelease": "452a899624f92e5b1897b685f67fde1063b2b73461a6f028c9e2ed3248eab57a",
+  "baselineDefinitionDigest": "b630782e30e7ff60b4a11256c4a1e0bad14cac4d9321f6b5e263bcb90446470a",
+  "candidateArtifacts": {
+    "definitionDigest": "d67a05bd8f3424c6ba385cc81fb787dbfd2d6df7cd82d8c7b548af4ccbe2c06c",
+    "implementationSha256": "e7cab051d2fbbcf0720aecfcbc138d9fceaa2401b2b53bba91ef99e63d2aca54",
+    "workshopSolutionId": "mdn-company-workshop",
+    "workshopVersion": "0.8.1",
+    "workshopPackageDigest": "7d60e8f3ac03cba89055c7a983b456a796a9785f56f07f787cc7ce5d50c954d4"
+  },
+  "sandboxUpgradeVerification": {
+    "baselineDigest": "b630782e30e7ff60b4a11256c4a1e0bad14cac4d9321f6b5e263bcb90446470a",
+    "targetDigest": "d67a05bd8f3424c6ba385cc81fb787dbfd2d6df7cd82d8c7b548af4ccbe2c06c",
+    "breakingChanges": 0,
+    "staticChecksPassed": 12,
+    "requiredEvalSuites": [
+      "MDN_Q4_Operating_Plan_Evaluation_Suite",
+      "MDN_SEO_GEO_Evaluation_Suite"
+    ],
+    "gatePassed": true
+  },
+  "deliverablesSummary": {
+    "deliverable1_extractorAndPipelines": {
+      "extractor": "mdn-foundry/sync/extract-seo-geo-inputs.mjs",
+      "runner": "mdn-foundry/deploy/run-seo-geo-extract.sh",
+      "launchdLabel": "com.mandonothing.mdn-company.seo-geo-extract",
+      "schedule": "Daily 08:40 CST (10 min before 08:50/09:00/09:05 D1 pipeline window)",
+      "gscOauthFailureInvariant": "Emits 0-row CSV + warning sidecar JSON (dep-gsc-oauth), preserves historical TSP with 0 fabricated zeros, and pipe-mdn-gsc-sync completes with state=succeeded (minRows=0)"
+    },
+    "deliverable2_batchedDeployCompliance": {
+      "additiveProperties": [
+        "GrowthHypothesis.mergedAt",
+        "GrowthHypothesis.deployedSha",
+        "GrowthHypothesis.deploymentEvidenceRef"
+      ],
+      "livePr36Pr38BackfillNeeded": false,
+      "livePr36Pr38Note": "Live :4780 hyp-202612-pr36 and hyp-202612-pr38 already carry confirmed mdn_deploy_readback Evidence receipts (ev-deploy-hyp-202612-pr36-8d72c3dd and ev-deploy-hyp-202612-pr38-8d72c3dd, sourceVersion=sha:8d72c3ddaa5817634bc9bfdf0816655e750c2890, occurredAt=2026-12-08T22:20:37Z >= merge occurredAt). Cutting over to v0.8.1 immediately resolves release_drift to totalDrifts=0, compliant=true without destructive re-confirmation; all future ConfirmWebPageDeployment calls also persist deployedSha and deploymentEvidenceRef directly on GrowthHypothesis."
+    },
+    "deliverable3_changeSubscription": {
+      "requestId": "mdncompany-seo-geo-machinery-wake-v1",
+      "conversationId": "mdncompany-machinery-exceptions",
+      "types": [
+        "DistributionAsset",
+        "GrowthHypothesis",
+        "WebPage"
+      ],
+      "disjointFromLegacyV1": true
+    },
+    "deliverable4_objectSetsAndEvalSuite": {
+      "objectSets": [
+        "ActiveGrowthHypotheses",
+        "UnindexedCoreWebPages",
+        "PendingDistributionAssets"
+      ],
+      "evaluationSuite": "MDN_SEO_GEO_Evaluation_Suite",
+      "boundMachinerySet": "ActiveGrowthHypotheses",
+      "variants": [
+        "GeoGuardAndDynamicSecurity",
+        "BatchedDeployCompliancePositive",
+        "BatchedDeployDriftDetectionNegative"
+      ]
+    }
+  },
+  "stage2CutoverChecklist": [
+    "1. Sonic reviews & merges the Stage 1 GitHub PR on proerror77/Forge into main.",
+    "2. Take pre-cutover PostgreSQL 17 backup of mdn-company-pg17 (`~/.mdn-company/backups/v0.8.1-seo-geo-hardening-<YYYYMMDD>/mdn-company-pg17-pre-v081.sql`) and backup `~/.mdn-company/installation` + `~/.mdn-company/runtime`.",
+    "3. Package v0.8.1 installation (`node mdn-foundry/package-installation.mjs <engineDir> ~/.mdn-company/installation`), copy updated `mcp-permissions-matrix.json` into `~/.mdn-company/runtime/`, and reload `:4780` resident host (gateway/worker/indexer) + `:4782` mdn-mcp gateway.",
+    "4. Publish/upgrade MDNCompany v0.8.1 on `:4780` (via `engine-publish.mjs` or Foundry branch prepare/review/merge) and verify `extraSolutions` (`MondayV2`) parity remains clean (`extraSolutionsParity.ok === true`).",
+    "5. Verify `CheckGrowthMachineryCompliance` immediately returns `totalDrifts: 0, compliant: true` (no re-confirmation needed on `hyp-202612-pr36` / `hyp-202612-pr38` because both already carry confirmed `mdn_deploy_readback` receipts @ `8d72c3dd`).",
+    "6. Run `node mdn-foundry/deploy/install-seo-geo-extract-launchd.mjs --apply` to install `~/.mdn-company/runtime/run-seo-geo-extract.sh`, `extract-seo-geo-inputs.mjs`, and `com.mandonothing.mdn-company.seo-geo-extract` LaunchAgent, then run one live extraction (`~/.mdn-company/runtime/run-seo-geo-extract.sh`) into `~/.mdn-company/pipeline-inputs/`.",
+    "7. Run `node mdn-foundry/deploy/activate-v080-seo-geo.mjs` to provision `mdncompany-seo-geo-machinery-wake-v1` Change Subscription, 3 dynamic Object Sets (`ActiveGrowthHypotheses`, `UnindexedCoreWebPages`, `PendingDistributionAssets`), and `MDN_SEO_GEO_Evaluation_Suite` (verified passing).",
+    "8. Trigger first live builds (`probe_data_connection` + `capture_input_snapshot` + `run_pipeline`) for `pipe-mdn-site-crawl`, `pipe-mdn-gsc-sync`, and `pipe-mdn-crm-funnel-link`, verifying all 3 transition from `lastRunAt: null` to `succeeded` / `applied`.",
+    "9. Run `node mdn-foundry/deploy/attest-release-bundle.mjs` to attest the live v0.8.1 Candidate Bundle against `static_check` (12/12) + `agent_eval` (`MDN_Q4_Operating_Plan_Evaluation_Suite` + `MDN_SEO_GEO_Evaluation_Suite`) and confirm `gate.passed === true`.",
+    "10. Verify `geo-bot` (`pa_geo_agent`) token queries `:4782` cleanly on v0.8.1 and `change_consumer_lag` reports `lagCommits: 0` on both `mdncompany-machinery-exception-wake-v1` and `mdncompany-seo-geo-machinery-wake-v1`."
+  ]
+}

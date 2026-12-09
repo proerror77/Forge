@@ -170,11 +170,11 @@ test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from
   );
 });
 
-test('MDNCompany v0.8.0 Workshop SolutionPackage builds deterministically from source ontology and validates all views & object_views', async () => {
+test('MDNCompany v0.8.1 Workshop SolutionPackage builds deterministically from source ontology and validates all views & object_views', async () => {
   const pkg1 = await buildMdnCompanySolutionPackage({ engineDir });
   const pkg2 = await buildMdnCompanySolutionPackage({ engineDir });
   assert.equal(pkg1.ontologyPackage.ontology, 'MDNCompany');
-  assert.equal(pkg1.ontologyPackage.version, '0.8.0');
+  assert.equal(pkg1.ontologyPackage.version, '0.8.1');
   assert.match(pkg1.ontologyPackage.digest, /^[a-f0-9]{64}$/);
   assert.equal(pkg1.packageDigest, pkg2.packageDigest, 'packageDigest must be deterministic');
   assert.equal(pkg1.views.length, MDN_COMPANY_WORKSHOP_VIEWS.length);

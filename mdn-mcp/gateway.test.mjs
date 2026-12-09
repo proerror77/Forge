@@ -1084,7 +1084,7 @@ test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-
   const companyCalls = [];
 
   const verifyUpstreamToken = createTokenVerifier(upstreamTokensDoc);
-  const policyMiddleware = createPolicyMiddleware(verifyUpstreamToken, matrix, 'MDNCompany', '0.8.0', {
+  const policyMiddleware = createPolicyMiddleware(verifyUpstreamToken, matrix, 'MDNCompany', '0.8.1', {
     dbReader: {
       async readRawObject(_owner, ref) {
         return rawObjects.get(`${ref.type}:${ref.id}`) ?? null;
@@ -1258,7 +1258,7 @@ test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-
     personalTokensFile,
     JSON.stringify({ tokens: { operator: { token: 'pers_operator_tok_1111111111111111' } } }),
   );
-  const compOnt = buildSyntheticOntologyFixture('company', { version: '0.8.0', releaseDigest: 'dig-v080' });
+  const compOnt = buildSyntheticOntologyFixture('company', { version: '0.8.1', releaseDigest: 'dig-v081' });
   // Ensure RegisterWebPage accepts contentIdentity in schema for test clarity
   const regAction = compOnt.document.actionTypes.find(a => a.apiName === 'RegisterWebPage');
   if (regAction) {
