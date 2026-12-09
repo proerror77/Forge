@@ -5,11 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   PALANTIR_EXTRACTION_PROMPT,
+  bindPersistedInteractionContexts,
   buildFeishuCalendarSyncRequest,
   buildPipelineIngestionRows,
   collectFeishuCalendarAndTasksChannel,
   collectPersonalGmailChannel,
   collectWeChatChannel,
+  filterPersistedPipelineRows,
   normalizeIso,
   resolvePersonalCalendarId,
   resolveTargetCalendarId,
@@ -527,6 +529,139 @@ test('personal-subs-billing-evidence-pipeline@1.1.0 allows 0-row CSV batches and
     );
     assert.equal(ranPipelineId, 'pipe-subs-110');
     assert.equal(ingestRes.state, 'applied');
+  } finally {
+    rmSync(tmpInputDir, { recursive: true, force: true });
+  }
+});
+
+test('ingestViaPipeline propagates excludedIds so boundary-excluded interactions never reach BindInteractionContext', async () => {
+  const tmpInputDir = mkdtempSync(join(tmpdir(), 'personal-pipe-excluded-'));
+  try {
+    const observedAt = '2026-12-09T11:15:00+08:00';
+    const wechat = {
+      threads: [
+        {
+          sessionKey: 'wxid_friend_alice',
+          title: 'Alice',
+          isGroup: false,
+          startAt: '2026-12-09T09:00:00+08:00',
+          endAt: '2026-12-09T09:15:00+08:00',
+          transcript: '[2026-12-09T09:00:00+08:00] Alice: 周末一起打球吧',
+        },
+      ],
+    };
+    const gmail = {
+      threads: [
+        {
+          sessionKey: 'gmail-thread-acme-001',
+          threadId: 'acme-001',
+          subject: 'AcmeCorp Q4 合作报价确认',
+          senderEmail: 'partner@external.example',
+          senderName: 'External Partner',
+          isBooking: false,
+          startAt: '2026-12-09T10:00:00+08:00',
+          endAt: '2026-12-09T10:10:00+08:00',
+          lines: ['关于 AcmeCorp 项目后续交付安排'],
+          transcript: '[2026-12-09T10:00] External Partner: AcmeCorp Q4 合作报价确认',
+        },
+      ],
+    };
+
+    const pipelineRows = buildPipelineIngestionRows({
+      wechat,
+      feishu: { calendarEvents: [] },
+      gmail,
+      aiSessions: { sessions: [] },
+      observedAt,
+    });
+    const wxInteractionId = wechat.threads[0]._interactionId;
+    const gmInteractionId = gmail.threads[0]._interactionId;
+    const gmEvidenceId = gmail.threads[0]._evidenceId;
+    assert.ok(wxInteractionId && gmInteractionId && gmEvidenceId);
+
+    clearPipelineCache();
+    const mockSvc = async (name) => {
+      if (name === 'list_pipelines') {
+        return {
+          items: [
+            { id: 'pipe-cid', name: 'personal-contact-identities-pipeline', version: '1.0.0', definition: { primaryInput: 'identities' } },
+            { id: 'pipe-int', name: 'personal-interactions-pipeline', version: '1.0.0', definition: { primaryInput: 'interactions' } },
+            { id: 'pipe-ev', name: 'personal-evidence-pipeline', version: '1.0.0', definition: { primaryInput: 'evidence' } },
+          ],
+        };
+      }
+      if (name === 'capture_input_snapshot') return { id: 'snap-1', rowCount: 1 };
+      if (name === 'run_pipeline') {
+        return {
+          id: 'bld-1',
+          state: 'succeeded',
+          inputRows: 1,
+          emittedRows: 1,
+          mergedRows: 0,
+          droppedRows: 0,
+          quarantinedRows: 0,
+          indexTxIds: [],
+        };
+      }
+      throw new Error(`Unexpected pipeline service ${name}`);
+    };
+
+    const opts = { inputDir: tmpInputDir, companyOrgNames: ['AcmeCorp'] };
+    const [cidIngest, interIngest, evIngest] = await Promise.all([
+      ingestViaPipeline(mockSvc, 'contactIdentities', pipelineRows.contactIdentities, opts),
+      ingestViaPipeline(mockSvc, 'interactions', pipelineRows.interactions, opts),
+      ingestViaPipeline(mockSvc, 'evidences', pipelineRows.evidences, opts),
+    ]);
+
+    assert.equal(interIngest.excludedByBoundary, 1);
+    assert.deepEqual(interIngest.excludedIds, [gmInteractionId]);
+    assert.equal(evIngest.excludedByBoundary, 1);
+    assert.deepEqual(evIngest.excludedIds, [gmEvidenceId]);
+
+    // Also verify skipped_empty returns excludedIds when all candidate rows are excluded by boundary
+    const allExcluded = await ingestViaPipeline(
+      mockSvc,
+      'interactions',
+      pipelineRows.interactions.filter(r => r.id === gmInteractionId),
+      opts,
+    );
+    assert.equal(allExcluded.state, 'skipped_empty');
+    assert.equal(allExcluded.excludedByBoundary, 1);
+    assert.deepEqual(allExcluded.excludedIds, [gmInteractionId]);
+
+    // Strip quarantined & excluded rows before computing valid IDs and binding contexts
+    filterPersistedPipelineRows(pipelineRows, [cidIngest, interIngest, evIngest]);
+    const validInteractionIds = new Set(pipelineRows.interactions.map(x => x.id));
+    const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
+    assert.equal(validInteractionIds.has(wxInteractionId), true);
+    assert.equal(validInteractionIds.has(gmInteractionId), false);
+    assert.equal(validEvidenceIds.has(gmEvidenceId), false);
+
+    const boundCalls = [];
+    const boundCount = await bindPersistedInteractionContexts({
+      client: {
+        async applyAction(action, requestId, input) {
+          boundCalls.push({ action, requestId, input });
+          return { ok: true };
+        },
+      },
+      selfRef: { type: 'Person', id: 'person-self' },
+      observedAt,
+      aiSessions: { sessions: [] },
+      wechat,
+      gmail,
+      validInteractionIds,
+      validEvidenceIds,
+    });
+
+    assert.equal(boundCount, 1);
+    assert.equal(boundCalls.length, 1);
+    assert.equal(boundCalls[0].action, 'BindInteractionContext');
+    assert.equal(boundCalls[0].input.interaction.id, wxInteractionId);
+    assert.ok(
+      boundCalls.every(c => c.input.interaction.id !== gmInteractionId),
+      'Boundary-excluded Gmail interaction MUST NOT reach BindInteractionContext',
+    );
   } finally {
     rmSync(tmpInputDir, { recursive: true, force: true });
   }

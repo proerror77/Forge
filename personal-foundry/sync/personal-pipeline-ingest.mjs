@@ -160,6 +160,7 @@ export async function ingestViaPipeline(
   if (!inputDir) throw new Error('ingestViaPipeline needs inputDir');
   const byId = new Map();
   let excludedByBoundary = 0;
+  const excludedIdSet = new Set();
   const applyBoundaryGuard = !bypassBoundaryFilter && (key === 'interactions' || key === 'evidences');
   for (const row of rows ?? []) {
     if (!row || typeof row.id !== 'string' || !row.id) continue;
@@ -174,16 +175,19 @@ export async function ingestViaPipeline(
       )
     ) {
       excludedByBoundary += 1;
+      excludedIdSet.add(row.id);
       continue;
     }
     byId.set(row.id, row);
   }
   const deduped = [...byId.values()];
+  const excludedIds = [...excludedIdSet].filter(id => !byId.has(id));
   if (!deduped.length) {
     return {
       pipeline: spec.pipelineName,
       submitted: 0,
       excludedByBoundary,
+      excludedIds,
       state: 'skipped_empty',
       quarantinedIds: [],
     };
@@ -200,7 +204,15 @@ export async function ingestViaPipeline(
   const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
   if (preview) {
     const result = await service('preview_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full', sampleLimit: 3 });
-    return { pipeline: spec.pipelineName, submitted: deduped.length, snapshotRows: snapshot.rowCount, state: 'previewed', preview: result };
+    return {
+      pipeline: spec.pipelineName,
+      submitted: deduped.length,
+      excludedByBoundary,
+      excludedIds,
+      snapshotRows: snapshot.rowCount,
+      state: 'previewed',
+      preview: result,
+    };
   }
   const build = await service('run_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full' });
   const summary = {
@@ -225,5 +237,5 @@ export async function ingestViaPipeline(
     quarantinedIds = (listed.items ?? []).map(quarantinedRowId).filter(Boolean);
   }
   const state = await waitApplied(service, summary.txIds, waitAppliedMs);
-  return { ...summary, excludedByBoundary, quarantinedIds, state };
+  return { ...summary, excludedByBoundary, excludedIds, quarantinedIds, state };
 }

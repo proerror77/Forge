@@ -1648,6 +1648,59 @@ export function collectLocalAiSessionsChannel(days = 7, maxSessions = 10) {
 // 2. Pipeline Normalization (Produces ContactIdentity, Interaction, Evidence Rows)
 // ===========================================================================
 
+export function filterPersistedPipelineRows(pipelineRows, ingestResults = []) {
+  const dropped = new Set(
+    (ingestResults ?? []).flatMap(result => [
+      ...(result?.quarantinedIds ?? []),
+      ...(result?.excludedIds ?? []),
+    ]),
+  );
+  if (dropped.size === 0 || !pipelineRows || typeof pipelineRows !== 'object') {
+    return pipelineRows;
+  }
+  for (const key of ['contactIdentities', 'interactions', 'evidences']) {
+    if (Array.isArray(pipelineRows[key])) {
+      pipelineRows[key] = pipelineRows[key].filter(row => !dropped.has(row.id));
+    }
+  }
+  return pipelineRows;
+}
+
+export async function bindPersistedInteractionContexts({
+  client,
+  selfRef,
+  observedAt,
+  aiSessions,
+  wechat,
+  gmail,
+  validInteractionIds,
+  validEvidenceIds,
+}) {
+  const hourTag = String(observedAt ?? '').slice(0, 13);
+  const bindings = [
+    ...(aiSessions?.sessions ?? []).map(item => ({ prefix: 'bind-ai', item })),
+    ...(wechat?.threads ?? []).map(item => ({ prefix: 'bind-wx', item })),
+    ...(gmail?.threads ?? []).map(item => ({ prefix: 'bind-gm', item })),
+  ];
+  let bound = 0;
+  for (const { prefix, item } of bindings) {
+    if (!validInteractionIds.has(item._interactionId) || !validEvidenceIds.has(item._evidenceId)) {
+      continue;
+    }
+    await client.applyAction(
+      'BindInteractionContext',
+      `${prefix}-${item._interactionId}-${hourTag}`,
+      {
+        interaction: { type: 'Interaction', id: item._interactionId },
+        participantRefs: [selfRef],
+        evidenceRefs: [{ type: 'Evidence', id: item._evidenceId }],
+      },
+    );
+    bound += 1;
+  }
+  return bound;
+}
+
 export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt }) {
   const contactIdentities = [
     {
@@ -2310,13 +2363,8 @@ async function main() {
     ingestViaPipeline(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
     ingestViaPipeline(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
   ]);
-  // Quarantined rows never reached the Ontology: leave them out of every later binding.
-  const quarantined = new Set([cidIngest, interIngest, evIngest].flatMap(result => result.quarantinedIds ?? []));
-  if (quarantined.size) {
-    for (const key of ['contactIdentities', 'interactions', 'evidences']) {
-      pipelineRows[key] = pipelineRows[key].filter(row => !quarantined.has(row.id));
-    }
-  }
+  // Quarantined and boundary-excluded rows never reached the Ontology: leave them out of every later binding.
+  filterPersistedPipelineRows(pipelineRows, [cidIngest, interIngest, evIngest]);
 
   const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
   const evidenceIdToChannel = new Map(
@@ -2377,44 +2425,17 @@ async function main() {
   }
   const eventKeyToRef = new Map();
 
-  for (const s of aiSessions.sessions ?? []) {
-    if (!validInteractionIds.has(s._interactionId) || !validEvidenceIds.has(s._evidenceId)) continue;
-    await client.applyAction(
-      'BindInteractionContext',
-      `bind-ai-${s._interactionId}-${observedAt.slice(0, 13)}`,
-      {
-        interaction: { type: 'Interaction', id: s._interactionId },
-        participantRefs: [selfRef],
-        evidenceRefs: [{ type: 'Evidence', id: s._evidenceId }],
-      },
-    );
-  }
-
-  // Bind WeChat & Personal Gmail Interactions to their Evidence
-  for (const th of wechat.threads ?? []) {
-    if (!validInteractionIds.has(th._interactionId) || !validEvidenceIds.has(th._evidenceId)) continue;
-    await client.applyAction(
-      'BindInteractionContext',
-      `bind-wx-${th._interactionId}-${observedAt.slice(0, 13)}`,
-      {
-        interaction: { type: 'Interaction', id: th._interactionId },
-        participantRefs: [selfRef],
-        evidenceRefs: [{ type: 'Evidence', id: th._evidenceId }],
-      },
-    );
-  }
-  for (const gm of gmail.threads ?? []) {
-    if (!validInteractionIds.has(gm._interactionId) || !validEvidenceIds.has(gm._evidenceId)) continue;
-    await client.applyAction(
-      'BindInteractionContext',
-      `bind-gm-${gm._interactionId}-${observedAt.slice(0, 13)}`,
-      {
-        interaction: { type: 'Interaction', id: gm._interactionId },
-        participantRefs: [selfRef],
-        evidenceRefs: [{ type: 'Evidence', id: gm._evidenceId }],
-      },
-    );
-  }
+  // Bind AI Session, WeChat & Personal Gmail Interactions to their Evidence (skipping quarantined/excluded rows)
+  await bindPersistedInteractionContexts({
+    client,
+    selfRef,
+    observedAt,
+    aiSessions,
+    wechat,
+    gmail,
+    validInteractionIds,
+    validEvidenceIds,
+  });
 
   // Pre-index existing authoritative Persons & Matters & Relationships for cross-chunk resolution and graph-aware scoping
   // IMPORTANT: Never auto-merge a new ContactIdentity onto a same-name Person with different verified identities!
