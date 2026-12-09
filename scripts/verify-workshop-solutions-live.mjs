@@ -92,9 +92,15 @@ async function verifyTarget({ label, homeDir, defaultGatewayUrl, solutionId, exp
       if (view.kind === 'action_form' || view.kind === 'approval_queue') {
         assert(view.action?.name, `${label}: ${view.kind} view ${view.id} missing bound action`);
         assert(
-          Array.isArray(view.action.objectInputs) && view.action.objectInputs.length > 0,
-          `${label}: ${view.kind} view ${view.id} missing objectInputs`,
+          Array.isArray(view.action.objectInputs),
+          `${label}: ${view.kind} view ${view.id} missing objectInputs array`,
         );
+        if (view.kind === 'approval_queue') {
+          assert(
+            view.action.objectInputs.length > 0,
+            `${label}: approval_queue view ${view.id} missing objectInputs`,
+          );
+        }
       }
       viewChecks.push({
         id: view.id,

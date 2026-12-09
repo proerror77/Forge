@@ -192,6 +192,208 @@ export function loadOperatorAuth(tokensPath) {
   };
 }
 
+export function validateWorkshopViewsAgainstModel(model, views = []) {
+  const seenIds = new Set();
+  for (const view of views) {
+    if (seenIds.has(view.id)) {
+      throw new Error(`Duplicate workshop view id "${view.id}"`);
+    }
+    seenIds.add(view.id);
+    const ot = model.objects.get(view.objectType);
+    if (!ot) {
+      throw new Error(`Workshop view "${view.id}" references unknown ObjectType "${view.objectType}"`);
+    }
+    for (const col of view.columns ?? []) {
+      if (!ot.properties[col]) {
+        throw new Error(`Workshop view "${view.id}" references unknown column "${view.objectType}.${col}"`);
+      }
+    }
+    for (const [propName, expectedVal] of Object.entries(view.where ?? {})) {
+      const propDef = ot.properties[propName];
+      if (!propDef) {
+        throw new Error(`Workshop view "${view.id}" references unknown where property "${view.objectType}.${propName}"`);
+      }
+      const schema = propDef.schema ?? {};
+      if (Array.isArray(schema.enum) && !schema.enum.includes(expectedVal)) {
+        throw new Error(
+          `Workshop view "${view.id}" where.${propName}="${expectedVal}" not in enum ${JSON.stringify(schema.enum)}`,
+        );
+      }
+    }
+    if ((view.kind === 'action_form' || view.kind === 'approval_queue') && !view.action) {
+      throw new Error(`Workshop view "${view.id}" (${view.kind}) requires an action`);
+    }
+    if (view.action) {
+      const actionDef = model.actions.get(view.action);
+      if (!actionDef) {
+        throw new Error(`Workshop view "${view.id}" references unknown action "${view.action}"`);
+      }
+      const objectParams = Object.entries(actionDef.objectParameters ?? {});
+      const matchingInputs = objectParams.filter(([, targetType]) =>
+        model.implements(view.objectType, targetType),
+      );
+      if (view.kind === 'approval_queue' && matchingInputs.length < 1) {
+        throw new Error(
+          `Workshop approval_queue "${view.id}" action "${view.action}" must accept an object input implementing "${view.objectType}"`,
+        );
+      }
+      if (objectParams.length > 0 && matchingInputs.length < 1) {
+        throw new Error(
+          `Workshop view "${view.id}" action "${view.action}" has objectParameters incompatible with "${view.objectType}"`,
+        );
+      }
+    }
+  }
+  return [
+    {
+      name: 'workshop_views_schema_valid',
+      passed: true,
+      detail: `Validated ${views.length} declarative views against ${model.document.id}@${model.document.version}`,
+    },
+  ];
+}
+
+export async function attestPreparedWorkshopUpgrade({
+  bundles,
+  actor,
+  preparedModel,
+  bundleDigest,
+  resolved,
+  gatewayUrl,
+  token,
+  retryOptions = {},
+  callService = callGatewayService,
+}) {
+  const requiredPolicies = await bundles.candidatePolicies(actor, preparedModel, bundleDigest);
+  if (!requiredPolicies.length) {
+    return { attestedPolicies: [], requiredPolicies: [] };
+  }
+  const initialGate = await bundles.evaluateGate(actor, preparedModel, bundleDigest, requiredPolicies);
+  const statusByPolicy = new Map((initialGate.policies ?? []).map(p => [p.policy, p.status]));
+  const missingPolicies = requiredPolicies.filter(req => statusByPolicy.get(req.policy) !== 'passed');
+  if (!missingPolicies.length) {
+    return { attestedPolicies: [], requiredPolicies };
+  }
+
+  const attestedPolicies = [];
+  let cachedSuiteEval = null;
+
+  for (const req of missingPolicies) {
+    const kind = req.evaluatorKind ?? 'static_check';
+    if (kind === 'static_check') {
+      const checks = validateWorkshopViewsAgainstModel(preparedModel, resolved.views);
+      await bundles.recordEvaluation(actor, preparedModel, {
+        bundleDigest,
+        policy: req.policy,
+        evaluatorKind: 'static_check',
+        passed: true,
+        checks,
+        summary: {
+          solutionId: resolved.solutionId,
+          solutionVersion: resolved.solutionVersion,
+          solutionConfigDigest: resolved.solutionConfigDigest,
+          ontologyRelease: preparedModel.release,
+          viewCount: resolved.views.length,
+        },
+      });
+      attestedPolicies.push({ policy: req.policy, evaluatorKind: 'static_check' });
+      continue;
+    }
+
+    if (kind === 'agent_eval') {
+      if (!gatewayUrl || !token) {
+        throw new Error(
+          `Cannot attest required agent_eval policy "${req.policy}" for bundle ${bundleDigest}: gatewayUrl/token missing`,
+        );
+      }
+      if (!cachedSuiteEval) {
+        const suitesRes = await callService(gatewayUrl, token, 'evaluation_suites', {}, retryOptions);
+        const suites = Array.isArray(suitesRes?.suites) ? suitesRes.suites : [];
+        if (suites.length === 0) {
+          throw new Error(
+            `Cannot attest required agent_eval policy "${req.policy}": no saved evaluation suites found on active release`,
+          );
+        }
+        const checks = [];
+        const suiteSummaries = [];
+        for (const suite of suites) {
+          const run = await callService(
+            gatewayUrl,
+            token,
+            'run_evaluation_suite',
+            { id: suite.id, revision: suite.revision },
+            retryOptions,
+          );
+          const variants = (run.cases ?? []).flatMap(c => c.variants ?? []);
+          const passed =
+            variants.length > 0
+              ? variants.every(v => ['completed', 'passed'].includes(v.status) && !v.error)
+              : Boolean(run.passed ?? false);
+          checks.push({
+            name: `eval_suite_${suite.name || suite.id}`.slice(0, 120),
+            passed,
+            detail: `revision=${suite.revision} variants=${variants.length} status=${run.status ?? (passed ? 'passed' : 'failed')}`,
+          });
+          suiteSummaries.push({
+            id: suite.id,
+            name: suite.name,
+            revision: suite.revision,
+            passed,
+            variantCount: variants.length,
+          });
+        }
+        cachedSuiteEval = {
+          passed: checks.every(c => c.passed === true),
+          checks,
+          suiteSummaries,
+        };
+      }
+
+      if (!cachedSuiteEval.passed) {
+        await bundles.recordEvaluation(actor, preparedModel, {
+          bundleDigest,
+          policy: req.policy,
+          evaluatorKind: 'agent_eval',
+          passed: false,
+          checks: cachedSuiteEval.checks,
+          summary: {
+            solutionId: resolved.solutionId,
+            solutionVersion: resolved.solutionVersion,
+            ontologyRelease: preparedModel.release,
+            suites: cachedSuiteEval.suiteSummaries,
+          },
+        });
+        throw new Error(
+          `Evaluation suite gate failed for policy "${req.policy}" on bundle ${bundleDigest}: ${JSON.stringify(cachedSuiteEval.checks)}`,
+        );
+      }
+
+      await bundles.recordEvaluation(actor, preparedModel, {
+        bundleDigest,
+        policy: req.policy,
+        evaluatorKind: 'agent_eval',
+        passed: true,
+        checks: cachedSuiteEval.checks,
+        summary: {
+          solutionId: resolved.solutionId,
+          solutionVersion: resolved.solutionVersion,
+          solutionConfigDigest: resolved.solutionConfigDigest,
+          ontologyRelease: preparedModel.release,
+          suites: cachedSuiteEval.suiteSummaries,
+        },
+      });
+      attestedPolicies.push({ policy: req.policy, evaluatorKind: 'agent_eval' });
+      continue;
+    }
+
+    throw new Error(
+      `Bundle ${bundleDigest} requires "${req.policy}" (${kind}) before workshop upgrade activation; complete that attestation explicitly`,
+    );
+  }
+
+  return { attestedPolicies, requiredPolicies };
+}
+
 export async function installOrUpgradeWorkshopSolution({
   engineDir,
   manifestPath,
@@ -361,6 +563,16 @@ export async function installOrUpgradeWorkshopSolution({
         pkg,
         overlay,
       );
+      const attestation = await attestPreparedWorkshopUpgrade({
+        bundles: installer.bundles,
+        actor,
+        preparedModel: prepared.preparedModel,
+        bundleDigest: prepared.bundle.bundleDigest,
+        resolved,
+        gatewayUrl,
+        token,
+        retryOptions,
+      });
       const activated = await installer.activateUpgrade(
         actor,
         metadata,
@@ -380,6 +592,7 @@ export async function installOrUpgradeWorkshopSolution({
         packageDigest: activated.installation.packageDigest,
         overlayDigest: activated.installation.overlayDigest,
         viewCount: activated.installation.details?.views?.length ?? 0,
+        attestedPolicies: attestation.attestedPolicies,
       };
     });
   } finally {

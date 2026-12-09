@@ -4,7 +4,8 @@
  *
  * Adopts the live PersonalLife v1.4.0 ontology on :4781 in-place via Foundry's
  * SolutionInstaller.reconcileLegacyInstall (or upgrades cleanly if already installed with a new
- * solutionConfigDigest), then seeds default object_views for Commitment, Task, Event, and Matter.
+ * solutionConfigDigest), then seeds default object_views for Commitment, Task, Event, Matter,
+ * Person, and Relationship.
  *
  * Usage:
  *   node personal-foundry/deploy/install-workshop-solution.mjs [--dry-run]

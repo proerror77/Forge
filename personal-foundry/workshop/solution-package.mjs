@@ -16,7 +16,7 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const PERSONAL_FOUNDRY_DIR = resolve(THIS_DIR, '..');
 
 export const PERSONAL_LIFE_WORKSHOP_ID = 'personal-life-workshop';
-export const PERSONAL_LIFE_WORKSHOP_VERSION = '1.4.0';
+export const PERSONAL_LIFE_WORKSHOP_VERSION = '1.5.0';
 export const PERSONAL_LIFE_DEFAULT_CUSTOMER_ID = 'sonic-personal';
 
 export const PERSONAL_LIFE_PARAMETERS = [
@@ -37,7 +37,7 @@ export const PERSONAL_LIFE_PARAMETERS = [
 ];
 
 export const PERSONAL_LIFE_WORKSHOP_VIEWS = [
-  // ---- Metrics (4) ----
+  // ---- Metrics (6) ----
   {
     id: 'metric-todo-tasks',
     title: '待办个人任务',
@@ -65,6 +65,19 @@ export const PERSONAL_LIFE_WORKSHOP_VIEWS = [
     kind: 'metric',
     objectType: 'ExternalSyncRecord',
     where: { status: 'pending_approval' },
+  },
+  {
+    id: 'metric-active-people',
+    title: '活跃人物',
+    kind: 'metric',
+    objectType: 'Person',
+  },
+  {
+    id: 'metric-candidate-relationships',
+    title: '待复核候选关系',
+    kind: 'metric',
+    objectType: 'Relationship',
+    where: { status: 'candidate' },
   },
 
   // ---- Task: list + detail + CompleteTask + DropTask ----
@@ -320,6 +333,101 @@ export const PERSONAL_LIFE_WORKSHOP_VIEWS = [
     action: 'RejectExternalSync',
     columns: ['title', 'connector', 'operation', 'targetSummary'],
   },
+
+  // ---- Person: list + detail + EstablishRelationship + ResolvePersonIdentity ----
+  {
+    id: 'list-people',
+    title: '人物列表',
+    kind: 'list',
+    objectType: 'Person',
+    columns: ['name', 'aliases', 'recordStatus', 'identityCount', 'relationshipCount', 'matterCount', 'updatedAt'],
+  },
+  {
+    id: 'detail-person',
+    title: '人物详情',
+    kind: 'detail',
+    objectType: 'Person',
+    columns: [
+      'name',
+      'dedupeKey',
+      'isSelf',
+      'aliases',
+      'summary',
+      'recordStatus',
+      'mergedIntoPersonId',
+      'accessScope',
+      'identityCount',
+      'relationshipCount',
+      'outboundRelationshipCount',
+      'matterCount',
+      'commitmentsFromThemCount',
+      'recordedAt',
+      'updatedAt',
+    ],
+  },
+  {
+    id: 'action-establish-relationship',
+    title: '建立/更新人物关系',
+    kind: 'action_form',
+    objectType: 'Person',
+    action: 'EstablishRelationship',
+    columns: ['name', 'aliases', 'recordStatus', 'relationshipCount', 'updatedAt'],
+  },
+  {
+    id: 'action-resolve-person-identity',
+    title: '维护人物信息与别名',
+    kind: 'action_form',
+    objectType: 'Person',
+    action: 'ResolvePersonIdentity',
+    columns: ['name', 'dedupeKey', 'aliases', 'recordStatus', 'updatedAt'],
+  },
+
+  // ---- Relationship: active + candidate + detail + ReviewCandidateRelationship ----
+  {
+    id: 'list-active-relationships',
+    title: '活跃关系列表',
+    kind: 'list',
+    objectType: 'Relationship',
+    where: { status: 'active' },
+    columns: ['title', 'relationshipType', 'contextScope', 'basisKind', 'accessScope', 'updatedAt'],
+  },
+  {
+    id: 'list-candidate-relationships',
+    title: '候选关系列表',
+    kind: 'list',
+    objectType: 'Relationship',
+    where: { status: 'candidate' },
+    columns: ['title', 'relationshipType', 'contextScope', 'basisKind', 'reviewNotes', 'updatedAt'],
+  },
+  {
+    id: 'detail-relationship',
+    title: '关系详情',
+    kind: 'detail',
+    objectType: 'Relationship',
+    columns: [
+      'title',
+      'status',
+      'relationshipType',
+      'contextScope',
+      'basisKind',
+      'effectiveFrom',
+      'effectiveTo',
+      'notes',
+      'reviewNotes',
+      'accessScope',
+      'recordedAt',
+      'updatedAt',
+    ],
+  },
+  {
+    id: 'action-review-candidate-relationship',
+    title: '复核候选关系',
+    kind: 'action_form',
+    objectType: 'Relationship',
+    where: { status: 'candidate' },
+    action: 'ReviewCandidateRelationship',
+    columns: ['title', 'relationshipType', 'contextScope', 'basisKind', 'updatedAt'],
+  },
 ];
 
 export const PERSONAL_LIFE_OBJECT_VIEWS = [
@@ -396,6 +504,56 @@ export const PERSONAL_LIFE_OBJECT_VIEWS = [
     links: ['commitments', 'tasks', 'events', 'decisions', 'interactions', 'participants'],
     actions: ['CompleteMatter', 'ArchiveMatter', 'RecordDecision'],
   },
+  {
+    type: 'Person',
+    title: '自然人（Person）',
+    properties: [
+      'name',
+      'dedupeKey',
+      'isSelf',
+      'aliases',
+      'summary',
+      'recordStatus',
+      'accessScope',
+      'identityCount',
+      'relationshipCount',
+      'outboundRelationshipCount',
+      'matterCount',
+      'commitmentsFromThemCount',
+      'updatedAt',
+    ],
+    links: [
+      'identities',
+      'inboundRelationships',
+      'outboundRelationships',
+      'matters',
+      'events',
+      'commitmentsPromisedBy',
+      'commitmentsPromisedTo',
+      'interactions',
+      'preferences',
+    ],
+    actions: ['ResolvePersonIdentity', 'EstablishRelationship', 'MergePerson'],
+  },
+  {
+    type: 'Relationship',
+    title: '人物关系（Relationship）',
+    properties: [
+      'title',
+      'status',
+      'relationshipType',
+      'contextScope',
+      'basisKind',
+      'effectiveFrom',
+      'effectiveTo',
+      'notes',
+      'reviewNotes',
+      'accessScope',
+      'updatedAt',
+    ],
+    links: ['subject', 'counterparty', 'evidence'],
+    actions: ['ReviewCandidateRelationship', 'EstablishRelationship'],
+  },
 ];
 
 export function resolveDefaultFoundryEngineDir() {
@@ -467,7 +625,7 @@ export async function buildPersonalLifeSolutionPackage(options = {}) {
     solutionId: options.solutionId ?? PERSONAL_LIFE_WORKSHOP_ID,
     version: options.version ?? PERSONAL_LIFE_WORKSHOP_VERSION,
     description:
-      'PersonalLife v1.4.0 Workshop 业务应用方案包：覆盖待办任务、未结承诺、日程安排、个人事项与外部同步审批队列五类声明式视图。',
+      'PersonalLife v1.5.0 Workshop 业务应用方案包：覆盖待办任务、未结承诺、日程安排、个人事项、外部同步审批队列及人物与关系管理七类声明式视图。',
     ontologyPackage,
     parameters: PERSONAL_LIFE_PARAMETERS,
     pipelineTemplates: [],

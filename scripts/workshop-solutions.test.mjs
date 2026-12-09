@@ -4,11 +4,14 @@ import test from 'node:test';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
+  attestPreparedWorkshopUpgrade,
   syncObjectViews,
+  validateWorkshopViewsAgainstModel,
 } from './workshop-installer-lib.mjs';
 import {
   PERSONAL_LIFE_OBJECT_VIEWS,
   PERSONAL_LIFE_WORKSHOP_ID,
+  PERSONAL_LIFE_WORKSHOP_VERSION,
   PERSONAL_LIFE_WORKSHOP_VIEWS,
   buildPersonalLifeOntologyPackage,
   buildPersonalLifeOverlay,
@@ -90,13 +93,16 @@ function assertValidWorkshopSolution(label, pkg, overlay, objectViews, expectedI
     if (view.action) {
       const actionDef = model.actions.get(view.action);
       assert(actionDef, `${label}: unknown action ${view.action} in view ${view.id}`);
-      const matchingInputs = Object.entries(actionDef.objectParameters ?? {}).filter(([, targetType]) =>
+      const objectParams = Object.entries(actionDef.objectParameters ?? {});
+      const matchingInputs = objectParams.filter(([, targetType]) =>
         model.implements(view.objectType, targetType),
       );
-      assert(
-        matchingInputs.length >= 1,
-        `${label}: action ${view.action} in view ${view.id} must accept an object input implementing ${view.objectType}`,
-      );
+      if (view.kind === 'approval_queue' || objectParams.length > 0) {
+        assert(
+          matchingInputs.length >= 1,
+          `${label}: action ${view.action} in view ${view.id} must accept an object input implementing ${view.objectType}`,
+        );
+      }
     }
 
     if (view.kind === 'list' || view.kind === 'approval_queue') {
@@ -125,7 +131,7 @@ function assertValidWorkshopSolution(label, pkg, overlay, objectViews, expectedI
   return resolved;
 }
 
-test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from source ontology and validates all views & object_views', async () => {
+test('PersonalLife v1.5.0 Workshop SolutionPackage builds deterministically from PersonalLife v1.4.0 ontology and validates all views & object_views', async () => {
   const ontologyPackage = await buildPersonalLifeOntologyPackage(engineDir);
   assert.equal(ontologyPackage.ontology, 'PersonalLife');
   assert.equal(ontologyPackage.version, '1.4.0');
@@ -136,8 +142,11 @@ test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from
 
   const pkg1 = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });
   const pkg2 = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });
+  assert.equal(pkg1.version, PERSONAL_LIFE_WORKSHOP_VERSION);
+  assert.equal(pkg1.version, '1.5.0');
   assert.equal(pkg1.packageDigest, pkg2.packageDigest, 'packageDigest must be deterministic');
   assert.equal(pkg1.views.length, PERSONAL_LIFE_WORKSHOP_VIEWS.length);
+  assert.equal(pkg1.views.length, 36);
 
   const overlay = buildPersonalLifeOverlay();
   const resolved = assertValidWorkshopSolution(
@@ -148,7 +157,23 @@ test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from
     PERSONAL_LIFE_WORKSHOP_ID,
   );
 
-  // Verify core PersonalLife coverage
+  // Verify core PersonalLife coverage (including Item #82 Person & Relationship views)
+  const viewIds = new Set(resolved.views.map(v => v.id));
+  for (const requiredViewId of [
+    'metric-active-people',
+    'metric-candidate-relationships',
+    'list-people',
+    'detail-person',
+    'action-establish-relationship',
+    'action-resolve-person-identity',
+    'list-active-relationships',
+    'list-candidate-relationships',
+    'detail-relationship',
+    'action-review-candidate-relationship',
+  ]) {
+    assert(viewIds.has(requiredViewId), `PersonalLife workshop must include view ${requiredViewId}`);
+  }
+
   const boundActions = new Set(resolved.views.map(v => v.action).filter(Boolean));
   for (const requiredAction of [
     'CompleteTask',
@@ -161,12 +186,15 @@ test('PersonalLife v1.4.0 Workshop SolutionPackage builds deterministically from
     'ArchiveMatter',
     'CompleteMatter',
     'ApproveExternalSync',
+    'EstablishRelationship',
+    'ResolvePersonIdentity',
+    'ReviewCandidateRelationship',
   ]) {
     assert(boundActions.has(requiredAction), `PersonalLife workshop must bind action ${requiredAction}`);
   }
   assert.deepEqual(
     PERSONAL_LIFE_OBJECT_VIEWS.map(v => v.type),
-    ['Commitment', 'Task', 'Event', 'Matter'],
+    ['Commitment', 'Task', 'Event', 'Matter', 'Person', 'Relationship'],
   );
 });
 
@@ -281,4 +309,132 @@ test('syncObjectViews is idempotent across create, unchanged, and update transit
   } finally {
     server.close();
   }
+});
+
+test('attestPreparedWorkshopUpgrade attests static_check + agent_eval policies and fails closed on suite or human_signoff failures', async () => {
+  const ontologyPackage = await buildPersonalLifeOntologyPackage(engineDir);
+  const pkg = await buildPersonalLifeSolutionPackage({ engineDir, ontologyPackage });
+  const overlay = buildPersonalLifeOverlay();
+  const resolved = resolveSolutionForCustomer(pkg, overlay);
+  const preparedModel = new Ontology(resolved.resolvedDocument);
+  preparedModel.release = 'rel-personal-140';
+
+  const staticChecks = validateWorkshopViewsAgainstModel(preparedModel, resolved.views);
+  assert.equal(staticChecks.length, 1);
+  assert.equal(staticChecks[0].passed, true);
+
+  // 1. Happy path: static_check + agent_eval both pass
+  const recorded = [];
+  const res = await attestPreparedWorkshopUpgrade({
+    bundles: {
+      async candidatePolicies() {
+        return [
+          { policy: 'personal-life-release-gate-v1', evaluatorKind: 'static_check' },
+          { policy: 'personal-life-eval-suite-v1', evaluatorKind: 'agent_eval' },
+        ];
+      },
+      async evaluateGate() {
+        return {
+          passed: false,
+          policies: [
+            { policy: 'personal-life-release-gate-v1', status: 'missing' },
+            { policy: 'personal-life-eval-suite-v1', status: 'missing' },
+          ],
+        };
+      },
+      async recordEvaluation(_actor, _model, payload) {
+        recorded.push(payload);
+        return { evaluation: payload, bundleState: 'approved' };
+      },
+    },
+    actor: { principal: { owner: 'sonic-personal' } },
+    preparedModel,
+    bundleDigest: 'b'.repeat(64),
+    resolved,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    token: 'tok-test',
+    callService: async (_url, _tok, serviceName) => {
+      if (serviceName === 'evaluation_suites') {
+        return { suites: [{ id: 'suite-1', name: 'PersonalLife_Archiving_And_Boundary_Suite', revision: 1 }] };
+      }
+      if (serviceName === 'run_evaluation_suite') {
+        return {
+          status: 'completed',
+          cases: [{ variants: [{ name: 'v1', status: 'passed', error: null }] }],
+        };
+      }
+      throw new Error(`Unexpected service ${serviceName}`);
+    },
+  });
+
+  assert.equal(res.attestedPolicies.length, 2);
+  assert.equal(recorded.length, 2);
+  assert.equal(recorded[0].policy, 'personal-life-release-gate-v1');
+  assert.equal(recorded[0].evaluatorKind, 'static_check');
+  assert.equal(recorded[0].passed, true);
+  assert.equal(recorded[1].policy, 'personal-life-eval-suite-v1');
+  assert.equal(recorded[1].evaluatorKind, 'agent_eval');
+  assert.equal(recorded[1].passed, true);
+
+  // 2. Fail closed when evaluation suite fails
+  const failedRecords = [];
+  await assert.rejects(
+    () =>
+      attestPreparedWorkshopUpgrade({
+        bundles: {
+          async candidatePolicies() {
+            return [{ policy: 'personal-life-eval-suite-v1', evaluatorKind: 'agent_eval' }];
+          },
+          async evaluateGate() {
+            return { passed: false, policies: [{ policy: 'personal-life-eval-suite-v1', status: 'missing' }] };
+          },
+          async recordEvaluation(_actor, _model, payload) {
+            failedRecords.push(payload);
+          },
+        },
+        actor: {},
+        preparedModel,
+        bundleDigest: 'c'.repeat(64),
+        resolved,
+        gatewayUrl: 'http://127.0.0.1:4781',
+        token: 'tok-test',
+        callService: async (_url, _tok, serviceName) => {
+          if (serviceName === 'evaluation_suites') {
+            return { suites: [{ id: 'suite-1', name: 'PersonalLife_Suite', revision: 1 }] };
+          }
+          return {
+            status: 'failed',
+            cases: [{ variants: [{ name: 'v1', status: 'failed', error: 'boom' }] }],
+          };
+        },
+      }),
+    /Evaluation suite gate failed/,
+  );
+  assert.equal(failedRecords.length, 1);
+  assert.equal(failedRecords[0].passed, false);
+
+  // 3. Fail closed on human_signoff policy (never fabricate sign-off)
+  await assert.rejects(
+    () =>
+      attestPreparedWorkshopUpgrade({
+        bundles: {
+          async candidatePolicies() {
+            return [{ policy: 'manual-release-signoff', evaluatorKind: 'human_signoff' }];
+          },
+          async evaluateGate() {
+            return { passed: false, policies: [{ policy: 'manual-release-signoff', status: 'missing' }] };
+          },
+          async recordEvaluation() {
+            throw new Error('must not record human_signoff automatically');
+          },
+        },
+        actor: {},
+        preparedModel,
+        bundleDigest: 'd'.repeat(64),
+        resolved,
+        gatewayUrl: 'http://127.0.0.1:4781',
+        token: 'tok-test',
+      }),
+    /human_signoff/,
+  );
 });
