@@ -351,6 +351,33 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
     return items;
   }
 
+  async function getObject(type, id) {
+    try {
+      const { status, data } = await requestJson('/ontology/query', {
+        query: { type, where: { id } },
+      });
+      if (status === 200 && Array.isArray(data?.items) && data.items.length > 0) {
+        return data.items[0];
+      }
+    } catch {
+      // Fall through to read_object service fallback
+    }
+    try {
+      const { status, data } = await requestJson('/ontology/services/read_object', {
+        object: { type, id },
+      });
+      if (status === 200 && data && typeof data === 'object') {
+        const obj = data.item ?? data.object ?? data;
+        if (obj && typeof obj === 'object' && (obj.revision != null || obj.ref?.id || obj.properties)) {
+          return obj;
+        }
+      }
+    } catch {
+      // Ignore fallback lookup errors when endpoint is unstubbed in minimal mocks
+    }
+    return null;
+  }
+
   async function invokeAction(action, requestId, input, { scenarioId = null } = {}) {
     const payload = { action, requestId, input, ...(scenarioId ? { scenarioId } : {}) };
     const { status, data } = await requestJson('/ontology/actions', payload, 30_000);
@@ -370,7 +397,10 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
       25_000,
     );
     if (status !== 200 && status !== 201) {
-      throw new Error(`CreateScenario(${requestId}) HTTP ${status}: ${desensitizeLeadText(JSON.stringify(data), 200)}`);
+      const err = new Error(`CreateScenario(${requestId}) HTTP ${status}: ${desensitizeLeadText(JSON.stringify(data), 200)}`);
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
     }
     return data;
   }
@@ -378,7 +408,10 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
   async function inspectScenario(scenarioId) {
     const { status, data } = await requestJson(`/ontology/scenarios/${scenarioId}`, undefined, 20_000);
     if (status !== 200) {
-      throw new Error(`InspectScenario(${scenarioId}) HTTP ${status}`);
+      const err = new Error(`InspectScenario(${scenarioId}) HTTP ${status}`);
+      err.httpStatus = status;
+      err.responseData = data;
+      throw err;
     }
     return data;
   }
@@ -394,7 +427,7 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
     }
   }
 
-  return { health, queryAll, invokeAction, createScenario, inspectScenario, fetchOntologySchemas };
+  return { health, queryAll, getObject, invokeAction, createScenario, inspectScenario, fetchOntologySchemas };
 }
 
 /**
@@ -465,12 +498,16 @@ export async function loadMdnDedupeGraph(client) {
 
   const outreachThreadById = new Map();
   const outreachThreadByRef = new Map();
+  const outreachThreadBySourceId = new Map();
   for (const thr of outreachThreads) {
     const p = thr?.properties ?? {};
     const tid = thr?.ref?.id || p.id;
     if (tid) outreachThreadById.set(tid, thr);
     if (p.channel && p.threadRef) {
       outreachThreadByRef.set(`${p.channel}:${p.threadRef}`, thr);
+    }
+    if (typeof p.sourceId === 'string' && p.sourceId.trim()) {
+      outreachThreadBySourceId.set(p.sourceId.trim(), thr);
     }
   }
 
@@ -491,6 +528,7 @@ export async function loadMdnDedupeGraph(client) {
     existingIntakeSourceIds,
     outreachThreadById,
     outreachThreadByRef,
+    outreachThreadBySourceId,
   };
 }
 
@@ -581,7 +619,7 @@ export function planOntologyActionsForLead(
   lead,
   {
     dedupeGraph = null,
-    plannedState = { orgIdsByNorm: new Map(), personIdsByKey: new Map(), oppIdsByKey: new Map() },
+    plannedState = { orgIdsByNorm: new Map(), personIdsByKey: new Map(), oppIdsByKey: new Map(), threadIds: new Set() },
     ownerPersonId = DEFAULT_OWNER_PERSON_ID,
     cvPdfPath = null,
     nowIso = new Date().toISOString(),
@@ -840,10 +878,22 @@ export function planOntologyActionsForLead(
   const existingThread =
     dedupeGraph?.outreachThreadById?.get(threadId) ||
     dedupeGraph?.outreachThreadByRef?.get(`${bridgeChannel}:${threadRef}`) ||
+    dedupeGraph?.outreachThreadBySourceId?.get(sourceId) ||
     null;
+  const alreadyPlannedThread = Boolean(plannedState.threadIds?.has(threadId));
+  const resolvedThreadId = existingThread?.ref?.id || existingThread?.properties?.id || threadId;
 
   const shouldStageOutreach = isHighIntent;
-  if (shouldStageOutreach) {
+  const threadActionKind = !shouldStageOutreach
+    ? 'none'
+    : existingThread
+      ? 'matched_existing'
+      : alreadyPlannedThread
+        ? 'reused_in_batch'
+        : 'create';
+
+  if (shouldStageOutreach && !existingThread && !alreadyPlannedThread) {
+    plannedState.threadIds?.add(threadId);
     const peerLabel = desensitizeLeadText(
       lead.contactName && lead.companyName
         ? `${lead.companyName} · ${lead.contactName}`
@@ -855,7 +905,7 @@ export function planOntologyActionsForLead(
     actions.push({
       action: 'UpsertOutreachThread',
       targetId: threadId,
-      summary: existingThread ? `更新外联线程 ${threadId}` : `建立外联线程 ${threadId}`,
+      summary: `建立外联线程 ${threadId}`,
       input: {
         channel: bridgeChannel,
         threadRef,
@@ -864,7 +914,11 @@ export function planOntologyActionsForLead(
         peerFingerprint,
         subject: draft.subject,
         direction,
-        forceReplyState: 'follow_up_due',
+        // Use awaiting_reply (leaving nextFollowUpAt unset) instead of follow_up_due so:
+        // 1) DueOutreachFollowUpRule (where replyState === 'follow_up_due') does NOT auto-spawn duplicate Scenarios,
+        // 2) CheckOutreachSilence dwell rules remain no-ops while awaiting human review,
+        // 3) ProposeOutreachFollowUp (implementation.mjs:4571) accepts 'awaiting_reply' and transitions cleanly to 'follow_up_proposed' on merge.
+        forceReplyState: 'awaiting_reply',
         ...(direction === 'inbound' ? { lastInboundAt: occurredAt } : { lastOutboundAt: occurredAt }),
         lastMessageSummary: desensitizeLeadText(lead.summary, 600, oppTitle),
         targetRecipientHint: (lead.contactEmail || lead.contactWechat || lead.sourceUrl || peerLabel).slice(0, 300),
@@ -962,7 +1016,9 @@ export function planOntologyActionsForLead(
       personId,
       opportunityStatus: oppActionKind,
       opportunityId: oppId,
-      outreachThreadId: shouldStageOutreach ? threadId : null,
+      opportunityRevision: Number.isSafeInteger(existingOpp?.revision) && existingOpp.revision >= 1 ? existingOpp.revision : null,
+      outreachThreadStatus: threadActionKind,
+      outreachThreadId: shouldStageOutreach ? resolvedThreadId : null,
       outreachThreadExists: Boolean(existingThread),
       alreadyInCommunicationIntake: alreadyInIntake,
     },
@@ -978,10 +1034,16 @@ export function planOntologyActionsForLead(
   };
 }
 
+function parsePositiveRevision(value) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
 /**
  * Execute planned MDNCompany Ontology actions in `--apply` mode (strictly ZERO auto-send!).
  */
-async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAULT_REVIEWER_ID } = {}) {
+export async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAULT_REVIEWER_ID } = {}) {
   const executed = [];
   const errors = [];
 
@@ -993,7 +1055,20 @@ async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAUL
     const reqId = `social-v2-${safeHexKey(`${lead.sourceId}:${act.action}:${act.targetId}`, 28)}`;
 
     try {
+      const threadAlreadyExists =
+        Boolean(lead.dedupe?.outreachThreadExists) ||
+        ['existing', 'matched_existing'].includes(lead.dedupe?.outreachThreadStatus);
+
       if (act.stagedInScenario && act.action === 'ProposeOutreachFollowUp') {
+        if (threadAlreadyExists) {
+          executed.push({
+            action: 'ProposeOutreachFollowUp',
+            targetId: act.targetId,
+            status: 'idempotent_existing',
+            autoSent: false,
+          });
+          continue;
+        }
         const scenReqId = `social-scen-${safeHexKey(`${lead.sourceId}:scenario`, 24)}`;
         const scenario = await client.createScenario({
           requestId: scenReqId,
@@ -1025,7 +1100,38 @@ async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAUL
           autoSent: false,
         });
       } else {
-        const res = await client.invokeAction(act.action, reqId, act.input);
+        if (act.action === 'UpsertOutreachThread' && threadAlreadyExists) {
+          executed.push({
+            action: 'UpsertOutreachThread',
+            targetId: act.targetId,
+            status: 'idempotent_existing',
+            autoSent: false,
+          });
+          continue;
+        }
+        let actionInput = act.input;
+        if (
+          act.action === 'SubmitCrmSalesSignal' &&
+          act.input?.opportunity?.id &&
+          act.input?.nextAction &&
+          act.input?.expectedRevision == null
+        ) {
+          let resolvedRev = null;
+          if (typeof client.getObject === 'function') {
+            const liveOpp = await client.getObject('Opportunity', act.input.opportunity.id);
+            resolvedRev = parsePositiveRevision(
+              liveOpp?.revision ?? liveOpp?.object?.revision ?? liveOpp?.item?.revision,
+            );
+          }
+          if (resolvedRev === null) {
+            resolvedRev = parsePositiveRevision(lead.dedupe?.opportunityRevision);
+          }
+          if (resolvedRev === null) {
+            resolvedRev = 1;
+          }
+          actionInput = { ...act.input, expectedRevision: Number(resolvedRev) };
+        }
+        const res = await client.invokeAction(act.action, reqId, actionInput);
         executed.push({
           action: act.action,
           targetId: act.targetId,
@@ -1295,6 +1401,7 @@ export async function collectSocialJobLeads(options = {}) {
     orgIdsByNorm: new Map(),
     personIdsByKey: new Map(),
     oppIdsByKey: new Map(),
+    threadIds: new Set(),
   };
   const plannedLeads = [];
   const seenDedupeKeys = new Set();
