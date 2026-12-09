@@ -1033,6 +1033,80 @@ export const crmObjectTypes = [
           "group": "commercial",
           "badge": true
         }
+      },
+      "lastMlComputeInvocationId": {
+        "description": "最近一次调用 crm_opportunity_priority_scorer 产生的 Foundry ComputeInvocation UUID（用于串联 record_compute_outcome）",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F-]{36}$"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlPriorityScore": {
+        "description": "冷启动商机推进优先级评分（0–100，基于真实 OutreachThread 与商业互动校准）",
+        "schema": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlEngagementProb": {
+        "description": "校准后的商机互动/推进倾向概率（0–1，冷启动阶段非成交胜率）",
+        "schema": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlCommercialSegment": {
+        "description": "商机口径分层（明确隔离历史 BOSS 面试失利与招聘通道记录）",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "b2b_commercial",
+            "historical_boss_interview_lost",
+            "historical_interview_lost",
+            "recruiting_pipeline"
+          ]
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring",
+          "badge": true
+        }
+      },
+      "mlModelArtifactDigest": {
+        "description": "产生最近一次 ML 评分的不可变模型产物 SHA-256 摘要",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlScoredAt": {
+        "description": "最近一次 ML 评分时间戳（ISO-8601）",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
       }
     },
     "typeClasses": [
@@ -1682,6 +1756,80 @@ export const crmObjectTypes = [
         "required": false,
         "renderHints": {
           "group": "intake"
+        }
+      },
+      "lastMlComputeInvocationId": {
+        "description": "最近一次调用 crm_intake_priority_scorer 产生的 Foundry ComputeInvocation UUID（用于串联 record_compute_outcome）",
+        "schema": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F-]{36}$"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlPriorityScore": {
+        "description": "商业优先级 ML 校准评分（0–100）",
+        "schema": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlCalibratedProbability": {
+        "description": "商业优先级 Platt 校准概率（0–1）",
+        "schema": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlRecommendedTriageLane": {
+        "description": "ML 推荐分诊泳道",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "priority_sales_signal",
+            "human_consultation_review",
+            "monitor_low_priority",
+            "archive_noise"
+          ]
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring",
+          "badge": true
+        }
+      },
+      "mlModelArtifactDigest": {
+        "description": "产生最近一次 ML 评分的不可变模型产物 SHA-256 摘要",
+        "schema": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
+        }
+      },
+      "mlScoredAt": {
+        "description": "最近一次 ML 评分时间戳（ISO-8601）",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "required": false,
+        "renderHints": {
+          "group": "ml_scoring"
         }
       }
     },
@@ -6546,6 +6694,136 @@ export const crmActionTypes = [
     },
     "submissionCriteria": [],
     "function": "RunOpportunityQualificationPlaybook"
+  },
+  {
+    "apiName": "RecordCommunicationIntakePriorityScore",
+    "description": "通过 Foundry ctx.compute.invoke() 调用已绑定的 crm_intake_priority_scorer 模型为沟通线索打分，并将 computeInvocationId 与不可变模型摘要落盘至 CommunicationIntake 以串联后续真实结果反馈",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "commercial"
+      },
+      {
+        "kind": "action-kind",
+        "name": "ml-scoring"
+      }
+    ],
+    "renderHints": {
+      "category": "commercial",
+      "confirmRequired": false
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "intake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "CommunicationIntake"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "intake"
+      ]
+    },
+    "objectParameters": {
+      "intake": "CommunicationIntake"
+    },
+    "submissionCriteria": [],
+    "function": "RecordCommunicationIntakePriorityScore"
+  },
+  {
+    "apiName": "RecordOpportunityPriorityScore",
+    "description": "通过 Foundry ctx.compute.invoke() 调用已绑定的 crm_opportunity_priority_scorer 冷启动模型为商机打分，并将 computeInvocationId 与口径分层落盘至 Opportunity 以串联后续阶段推进/外联反馈",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "commercial"
+      },
+      {
+        "kind": "action-kind",
+        "name": "ml-scoring"
+      }
+    ],
+    "renderHints": {
+      "category": "commercial",
+      "confirmRequired": false
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "Opportunity"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "opportunity"
+      ]
+    },
+    "objectParameters": {
+      "opportunity": "Opportunity"
+    },
+    "submissionCriteria": [],
+    "function": "RecordOpportunityPriorityScore"
   }
 ];
 
@@ -8054,7 +8332,21 @@ export const crmFunctionTypes = [
     "renderHints": {
       "category": "mutation"
     },
-    "edits": true
+    "edits": true,
+    "dependencies": {
+      "objectTypes": [
+        "Evidence",
+        "Organization",
+        "Person",
+        "Opportunity",
+        "CommunicationIntake"
+      ],
+      "linkTypes": [
+        "EvidenceOrganization",
+        "EvidenceSalesOwner",
+        "EvidenceOpportunity"
+      ]
+    }
   },
   {
     "apiName": "ApplyCrmSalesSignal",
@@ -11757,6 +12049,344 @@ export const crmFunctionTypes = [
         "WorkItemOwnerPerson",
         "EvidenceOpportunity",
         "EvidenceOrganization"
+      ]
+    }
+  },
+  {
+    "apiName": "ScoreCommunicationIntakePriority",
+    "description": "通过 Foundry ctx.compute.invoke() 调用已绑定不可变模型 crm_intake_priority_scorer 对沟通线索做无泄漏商业优先级评分，返回校准概率、0–100 优先级分数、建议泳道、特征归因及 computeInvocationId",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "intake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "CommunicationIntake"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "intake"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "intakeId": { "type": "string" },
+        "computeInvocationId": { "type": "string" },
+        "endpointId": { "type": "string" },
+        "endpointRid": { "type": "string" },
+        "modelName": { "type": "string" },
+        "modelVersion": { "type": "string" },
+        "artifactDigest": { "type": "string" },
+        "calibratedProbability": { "type": "number" },
+        "rawProbability": { "type": "number" },
+        "priorityScore": { "type": "number" },
+        "recommendedTriageLane": { "type": "string" },
+        "decisionThreshold": { "type": "number" },
+        "topAttributions": { "type": "array", "items": { "type": "object" } },
+        "durationMs": { "type": "number" }
+      },
+      "required": [
+        "intakeId",
+        "computeInvocationId",
+        "modelName",
+        "modelVersion",
+        "artifactDigest",
+        "calibratedProbability",
+        "priorityScore",
+        "recommendedTriageLane",
+        "topAttributions"
+      ]
+    },
+    "dependencies": {
+      "objectTypes": [
+        "CommunicationIntake",
+        "Organization",
+        "Opportunity"
+      ],
+      "linkTypes": [
+        "CommunicationIntakeOrganization",
+        "CommunicationIntakeOpportunity"
+      ]
+    }
+  },
+  {
+    "apiName": "ScoreOpportunityPriority",
+    "description": "通过 Foundry ctx.compute.invoke() 调用已绑定不可变模型 crm_opportunity_priority_scorer 对商机做冷启动互动/推进倾向评分，显式隔离历史 BOSS 面试与招聘记录并返回不确定性区间、冷启动声明及 computeInvocationId",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "Opportunity"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "opportunity"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "opportunityId": { "type": "string" },
+        "computeInvocationId": { "type": "string" },
+        "endpointId": { "type": "string" },
+        "endpointRid": { "type": "string" },
+        "modelName": { "type": "string" },
+        "modelVersion": { "type": "string" },
+        "artifactDigest": { "type": "string" },
+        "commercialSegment": { "type": "string" },
+        "isHistoricalJobInterviewLost": { "type": "boolean" },
+        "engagementProb": { "type": "number" },
+        "priorityScore": { "type": "number" },
+        "priorityBand": { "type": "string" },
+        "uncertaintyInterval": { "type": "object" },
+        "coldStartNotice": { "type": "string" },
+        "topAttributions": { "type": "array", "items": { "type": "object" } },
+        "durationMs": { "type": "number" }
+      },
+      "required": [
+        "opportunityId",
+        "computeInvocationId",
+        "modelName",
+        "modelVersion",
+        "artifactDigest",
+        "commercialSegment",
+        "isHistoricalJobInterviewLost",
+        "engagementProb",
+        "priorityScore",
+        "priorityBand",
+        "uncertaintyInterval",
+        "coldStartNotice",
+        "topAttributions"
+      ]
+    },
+    "dependencies": {
+      "objectTypes": [
+        "Opportunity",
+        "Organization",
+        "OutreachThread",
+        "OutreachThreadStateLog",
+        "CommunicationIntake",
+        "Evidence"
+      ],
+      "linkTypes": [
+        "OpportunityOrganization",
+        "OutreachThreadOpportunity",
+        "CommunicationIntakeOpportunity",
+        "EvidenceOpportunity"
+      ]
+    }
+  },
+  {
+    "apiName": "RecordCommunicationIntakePriorityScore",
+    "description": "执行 crm_intake_priority_scorer 并将 computeInvocationId 与不可变模型评分结果写入 CommunicationIntake",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "intake": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "CommunicationIntake"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "intake"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "CommunicationIntake"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "edits": true,
+    "dependencies": {
+      "objectTypes": [
+        "CommunicationIntake",
+        "Organization",
+        "Opportunity"
+      ],
+      "linkTypes": [
+        "CommunicationIntakeOrganization",
+        "CommunicationIntakeOpportunity"
+      ]
+    }
+  },
+  {
+    "apiName": "RecordOpportunityPriorityScore",
+    "description": "执行 crm_opportunity_priority_scorer 并将 computeInvocationId 与不可变模型评分结果写入 Opportunity",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "Opportunity"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "endpointName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "idempotencyKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "opportunity"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "Opportunity"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "edits": true,
+    "dependencies": {
+      "objectTypes": [
+        "Opportunity",
+        "Organization",
+        "OutreachThread",
+        "OutreachThreadStateLog",
+        "CommunicationIntake",
+        "Evidence"
+      ],
+      "linkTypes": [
+        "OpportunityOrganization",
+        "OutreachThreadOpportunity",
+        "CommunicationIntakeOpportunity",
+        "EvidenceOpportunity"
       ]
     }
   }
