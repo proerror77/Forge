@@ -2615,6 +2615,7 @@ export async function checkExtraSolutionsParity({
   capabilities,
   matrix = null,
   orgCache = null,
+  metadataCache = null,
   resolveRuntimeId = null,
 }) {
   const details = Array.isArray(installation?.extraSolutionDetails) ? installation.extraSolutionDetails : [];
@@ -2632,7 +2633,13 @@ export async function checkExtraSolutionsParity({
   for (const detail of details) {
     const org = await resolveExtraSolutionOrg(db, detail, matrix, orgCache);
     const expectedRuntimeId = resolveExpectedRuntimeId(db, detail.ontology, resolveRuntimeId);
-    const extraMetadata = createMetadata(db, detail.ontology);
+    let extraMetadata = metadataCache?.get(detail.ontology);
+    if (!extraMetadata) {
+      extraMetadata = createMetadata(db, detail.ontology);
+      if (metadataCache && extraMetadata) {
+        metadataCache.set(detail.ontology, extraMetadata);
+      }
+    }
     let active = null;
     let loadError = null;
     try {
@@ -2743,6 +2750,22 @@ export async function verifyInstallationWithExtras({
   return parity;
 }
 
+const DEFAULT_HEALTH_PARITY_CACHE_TTL_MS = 5000;
+
+function resolveHealthParityCacheTtlMs(raw) {
+  if (raw === undefined || raw === null) {
+    return DEFAULT_HEALTH_PARITY_CACHE_TTL_MS;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') {
+    return DEFAULT_HEALTH_PARITY_CACHE_TTL_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_HEALTH_PARITY_CACHE_TTL_MS;
+  }
+  return parsed;
+}
+
 export function createHealthParityMiddleware({
   installation,
   db,
@@ -2750,8 +2773,78 @@ export function createHealthParityMiddleware({
   capabilities,
   matrix = null,
   resolveRuntimeId = null,
+  ttlMs = resolveHealthParityCacheTtlMs(process.env.MDN_HEALTH_PARITY_CACHE_TTL_MS),
+  now = () => Date.now(),
 }) {
   const orgCache = new Map();
+  const metadataCache = new Map();
+  const effectiveTtlMs = resolveHealthParityCacheTtlMs(ttlMs);
+  let cachedParity = null;
+  let inFlight = null;
+  let freshInFlight = null;
+  let checkSeq = 0;
+
+  const getParity = ({ bypassCache = false } = {}) => {
+    if (!bypassCache && effectiveTtlMs > 0 && cachedParity && now() < cachedParity.expiresAt) {
+      return Promise.resolve(cachedParity.parity);
+    }
+    if (bypassCache) {
+      if (freshInFlight) {
+        return freshInFlight;
+      }
+    } else if (inFlight) {
+      return inFlight;
+    }
+
+    const seq = ++checkSeq;
+    const promise = Promise.resolve()
+      .then(() =>
+        checkExtraSolutionsParity({
+          installation,
+          db,
+          createMetadata,
+          capabilities,
+          matrix,
+          orgCache,
+          metadataCache,
+          resolveRuntimeId,
+        }),
+      )
+      .then(parity => {
+        if (parity?.ok === true && effectiveTtlMs > 0) {
+          if (seq === checkSeq) {
+            cachedParity = {
+              parity,
+              expiresAt: now() + effectiveTtlMs,
+            };
+          }
+        } else {
+          checkSeq += 1;
+          cachedParity = null;
+        }
+        return parity;
+      })
+      .catch(error => {
+        checkSeq += 1;
+        cachedParity = null;
+        throw error;
+      })
+      .finally(() => {
+        if (inFlight === promise) {
+          inFlight = null;
+        }
+        if (bypassCache && freshInFlight === promise) {
+          freshInFlight = null;
+        }
+      });
+
+    inFlight = promise;
+    if (bypassCache) {
+      freshInFlight = promise;
+    }
+    return promise;
+  };
+
   return (req, res, next) => {
     if (req.method !== 'GET' || normalizePath(req.path) !== '/health') {
       return next();
@@ -2765,18 +2858,12 @@ export function createHealthParityMiddleware({
         req.query?.strict === '1' ||
         req.query?.strict === 'true' ||
         req.query?.strict === 'yes';
+      const freshRequested =
+        req.query?.fresh === '1' ||
+        req.query?.fresh === 'true';
+      const bypassCache = freshRequested || strictRequested;
 
-      Promise.resolve(
-        checkExtraSolutionsParity({
-          installation,
-          db,
-          createMetadata,
-          capabilities,
-          matrix,
-          orgCache,
-          resolveRuntimeId,
-        }),
-      )
+      getParity({ bypassCache })
         .then(parity => {
           // Preserve all upstream Foundry /health fields (including MDN-Foundry PR #74's
           // additive `ontologyRuntimeIds` map when present) alongside extraSolutions parity.
