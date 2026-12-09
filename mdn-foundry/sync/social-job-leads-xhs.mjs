@@ -1,5 +1,6 @@
 /**
- * Channel B: Xiaohongshu (`xhs` CLI) AI Recruiting & B2B Opportunity Collector WITH macOS Vision OCR.
+ * Channel B: Xiaohongshu (`xhs` CLI) AI Recruiting & B2B Opportunity Collector
+ * WITH Antigravity `gemini-4-neon-xhigh` Multimodal Vision Extraction.
  *
  * STRICT SAFETY & COMPLIANCE INVARIANTS:
  *   - Uses ONLY read-only `xhs` CLI subcommands (`search`, `read`, `comments`).
@@ -7,15 +8,15 @@
  *   - Conservative human pacing: bounded max queries & notes, randomized 2-5s polite delay between reads.
  *   - FAIL-CLOSED IMMEDIATELY on any auth, CAPTCHA, verification, IP block, 429, or risk-control error.
  *   - NEVER implements or invokes any CAPTCHA solver, anti-bot bypass, login-wall bypass, or stealth evasion.
+ *   - NEVER logs, prints, or exposes the Antigravity proxy API key.
  *   - Note: `xhs` CLI does not support web DM; all outreach stays in Tier-2 human-approved drafts.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, unlinkSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -27,15 +28,22 @@ export const DEFAULT_XHS_QUERIES = [
   'AI 外包 合作',
   'AI 应用 架构师 招聘',
 ];
+export const DEFAULT_VISION_BASE_URL =
+  process.env.MDN_SOCIAL_VISION_BASE_URL?.trim() || 'http://127.0.0.1:8317/v1';
+export const DEFAULT_VISION_MODEL =
+  process.env.MDN_SOCIAL_VISION_MODEL?.trim() || 'gemini-4-neon-xhigh';
+export const DEFAULT_PROXY_CONFIG_PATH = join(homedir(), '.cli-proxy-api', 'config.yaml');
+
 export const MAX_QUERIES_HARD_CAP = 8;
 export const MAX_NOTES_PER_QUERY_DEFAULT = 8;
 export const MAX_NOTES_PER_QUERY_HARD_CAP = 20;
-export const MAX_IMAGES_PER_NOTE_DEFAULT = 5;
-export const MAX_IMAGES_PER_NOTE_HARD_CAP = 9;
+export const MAX_IMAGES_PER_NOTE_DEFAULT = 4;
+export const MAX_IMAGES_PER_NOTE_HARD_CAP = 4;
+export const MAX_SINGLE_IMAGE_RAW_BYTES = 10 * 1024 * 1024;
+export const MAX_TOTAL_ENCODED_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MIN_POLITE_DELAY_MS = 2000;
 export const MAX_POLITE_DELAY_MS = 5000;
-
-const OCR_SWIFT_SCRIPT_PATH = fileURLToPath(new URL('./social-job-leads-ocr.swift', import.meta.url));
+export const DEFAULT_WINDOW_DAYS = 14;
 
 const FAIL_CLOSED_ERROR_CODES = new Set([
   'not_authenticated',
@@ -50,7 +58,7 @@ const FAIL_CLOSED_ERROR_CODES = new Set([
 const FAIL_CLOSED_TEXT_RE =
   /not_authenticated|verification_required|ip_blocked|session.?expired|no.?cookie|captcha|verify.?slider|need.?verify|rate.?limit|too many requests|\b429\b|\b461\b|\b471\b|访问受限|安全验证|人机验证|滑块|风控|频次过[高快]|操作(?:太|过于)频繁|请先?登录|未登录|登录已过期|异常访问/i;
 
-// Obvious spam, training bootcamps, paid courses, and clickbait filters
+// Obvious spam, training bootcamps, paid courses, and clickbait pre-filters
 const SPAM_OR_BOOTCAMP_PATTERNS = [
   { reason: 'training_bootcamp', re: /训练营|培训班|速成班|实训营|高薪就业班|转行班|保就业|包就业|零基础学|0基础学|零基础转行|0基础转行/u },
   { reason: 'paid_course_or_lead_magnet', re: /免费领(?:取)?资料|评论区(?:扣|回复)\s*(?:666|111|资料|领取)|私信领(?:取)?(?:课|资料|合集)|资料包免费|教程合集|卖课|付费社群|副业变现|月入过万|副业接单教学/u },
@@ -58,15 +66,12 @@ const SPAM_OR_BOOTCAMP_PATTERNS = [
   { reason: 'clickbait_general', re: /普通人如何用AI赚钱|AI副业|躺赚|副业搞钱|变现指南/u },
 ];
 
-// Job-seeker self-promotion posts (not hiring / not B2B buyers)
 const JOB_SEEKER_SELF_POST_RE =
   /(?:求内推|求捞|找工作(?:求助|好难)|求职日记|待业第?\d+|投了\d+份简历|被拒了|求各位大佬捞|本人求职|求一份.*工作|找实习中|26届求职|25届求职)/u;
 
-// Signals indicating real hiring or B2B project / consulting demand
 const HIRING_OR_B2B_SIGNAL_RE =
   /招聘|诚聘|急招|热招|扩招|社招|校招|直招|内推|寻|招募|外包|合作|接单|甲方|项目外包|技术合作|顾问|架构师|工程师|研发|开发|岗位|JD|投递|简历|邮箱|Base|薪资|年薪|\d+\s*[-~]\s*\d+\s*[Kk]|FDE|Agent|智能体/i;
 
-// B2B / agency / outsourcing / enterprise AI build classification signals
 const COMPANY_B2B_PATTERNS = [
   /AI\s*外包/i,
   /外包(?:合作|需求|项目|团队|开发)/u,
@@ -79,7 +84,6 @@ const COMPANY_B2B_PATTERNS = [
   /招(?:募)?(?:AI)?(?:合作伙伴|技术合伙人|开发团队|供应商|外协)/u,
 ];
 
-// Personal AI engineer / architect / advisor role classification signals
 const PERSONAL_AI_ROLE_PATTERNS = [
   /(?:AI|Agent|智能体|大模型|LLM|应用)\s*(?:工程师|架构师|开发|研发|负责人|总监|专家|CTO|顾问)/i,
   /招聘|诚聘|急招|热招|直招|社招|内推|岗(?:位)?|全职|兼职|远程办公|Base|月薪|年薪|\d+\s*[-~]\s*\d+\s*[Kk]/i,
@@ -111,6 +115,57 @@ export function computePoliteDelayMs(randomFn = Math.random) {
 }
 
 /**
+ * Parse first api-key cleanly from ~/.cli-proxy-api/config.yaml without logging or printing secrets.
+ */
+export function readProxyApiKeyFromYaml(configPath = DEFAULT_PROXY_CONFIG_PATH) {
+  if (!configPath || !existsSync(configPath)) return null;
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const blockMatch = raw.match(/^api-keys:\s*\n((?:[ \t]+(?:#.*|-\s*[^\n]+)\n?)+)/m);
+    if (!blockMatch) return null;
+    for (const line of blockMatch[1].split('\n')) {
+      const m = line.match(/^\s*-\s*["']?([^"'\s#]+)["']?/);
+      if (m && m[1]) return m[1].trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve Antigravity VLM endpoint, model, and API key cleanly (never exposing the key in return logs).
+ */
+export function resolveVisionConfig({
+  visionBaseUrl = null,
+  visionModel = null,
+  visionApiKey = null,
+  proxyConfigPath = DEFAULT_PROXY_CONFIG_PATH,
+} = {}) {
+  const baseUrl = String(
+    visionBaseUrl || process.env.MDN_SOCIAL_VISION_BASE_URL || DEFAULT_VISION_BASE_URL,
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const model = String(
+    visionModel || process.env.MDN_SOCIAL_VISION_MODEL || DEFAULT_VISION_MODEL,
+  ).trim();
+  const apiKey =
+    (typeof visionApiKey === 'string' && visionApiKey.trim()) ||
+    process.env.MDN_SOCIAL_VISION_API_KEY?.trim() ||
+    readProxyApiKeyFromYaml(proxyConfigPath) ||
+    null;
+
+  return {
+    baseUrl,
+    chatCompletionsUrl: baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`,
+    model,
+    apiKey,
+    hasApiKey: Boolean(apiKey),
+  };
+}
+
+/**
  * Detect fail-closed auth / CAPTCHA / rate-limit / risk-control condition from xhs CLI output or error.
  */
 export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stderr, exitCode } = {}) {
@@ -137,31 +192,33 @@ export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stder
 }
 
 /**
- * Normalize & de-obfuscate common email obfuscation patterns in Xiaohongshu text / OCR output.
+ * Normalize & de-obfuscate common email obfuscation patterns in Xiaohongshu text / image text.
  */
 export function deobfuscateEmailText(rawText) {
   let text = String(rawText ?? '').normalize('NFKC');
-  // Replace bracketed / spoken "@" obfuscations
   text = text.replace(
     /([A-Za-z0-9._%+-]+)\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|【\s*at\s*】|（\s*at\s*）|\s+at\s+|艾特|＠)\s*([A-Za-z0-9.-]+)/gi,
     '$1@$2',
   );
-  // Replace "#" or "＃" between local-part and domain ending in common TLD
   text = text.replace(
     /([A-Za-z0-9._%+-]{2,})\s*[#＃]\s*([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:com|cn|ai|io|net|org|co|tech|dev|me|edu|gov|hk|sg|jp|uk|us|xyz|top|cc))\b/gi,
     '$1@$2',
   );
-  // Replace bracketed "[dot]" / "(dot)" inside email-like sequences
   text = text.replace(
     /(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|【\s*dot\s*】|（\s*dot\s*）)\s*([A-Za-z]{2,12})/gi,
     '$1.$2',
   );
-  // Repair spaces around "@" and "." caused by OCR or anti-spam spacing (only when followed by real TLD)
   text = text.replace(
     /([A-Za-z0-9._%+-]{2,})\s*@\s*([A-Za-z0-9-]+(?:\s*\.\s*[A-Za-z0-9-]+)*\s*\.\s*(?:com|cn|ai|io|net|org|co|tech|dev|me|edu|gov|hk|sg|jp|uk|us|xyz|top|cc))\b/gi,
     (_m, local, dom) => `${local}@${dom.replace(/\s+/g, '')}`,
   );
   return text;
+}
+
+export function normalizeSingleEmail(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const contacts = extractContactsFromText(raw);
+  return contacts.emails[0] ?? null;
 }
 
 /**
@@ -191,7 +248,8 @@ export function extractContactsFromText(rawText) {
   const textStr = String(rawText ?? '');
   const wechatHandles = [];
   const seenWx = new Set();
-  const wxRe = /(?:微信号|微信|加[微vV]|(?<![A-Za-z])(?:vx|wx|wechat)(?![A-Za-z]))\s*[:：\-—]?\s*([A-Za-z][A-Za-z0-9_-]{5,24})/gi;
+  const wxRe =
+    /(?:微信号|微信|加[微vV]|(?<![A-Za-z])(?:vx|wx|wechat)(?![A-Za-z]))\s*[:：\-—]?\s*([A-Za-z][A-Za-z0-9_-]{5,24})/gi;
   let m;
   while ((m = wxRe.exec(textStr)) !== null) {
     const handle = m[1].trim();
@@ -212,8 +270,8 @@ export function extractContactsFromText(rawText) {
 /**
  * Check if a Xiaohongshu note is obvious spam / bootcamp / training / clickbait / job-seeker self-post.
  */
-export function checkXhsSpamOrNonLead({ title = '', desc = '', ocrText = '', tags = [] } = {}) {
-  const combined = `${title}\n${desc}\n${ocrText}\n${tags.join(' ')}`;
+export function checkXhsSpamOrNonLead({ title = '', desc = '', extraText = '', tags = [] } = {}) {
+  const combined = `${title}\n${desc}\n${extraText}\n${tags.join(' ')}`;
 
   for (const rule of SPAM_OR_BOOTCAMP_PATTERNS) {
     if (rule.re.test(combined)) {
@@ -221,7 +279,10 @@ export function checkXhsSpamOrNonLead({ title = '', desc = '', ocrText = '', tag
     }
   }
 
-  if (JOB_SEEKER_SELF_POST_RE.test(`${title}\n${desc}`) && !/我们(?:在|正在)?招|诚聘|急招|热招|团队招|甲方/u.test(combined)) {
+  if (
+    JOB_SEEKER_SELF_POST_RE.test(`${title}\n${desc}`) &&
+    !/我们(?:在|正在)?招|诚聘|急招|热招|团队招|甲方/u.test(combined)
+  ) {
     return { filtered: true, reason: 'job_seeker_self_post' };
   }
 
@@ -237,126 +298,40 @@ export function checkXhsSpamOrNonLead({ title = '', desc = '', ocrText = '', tag
 }
 
 /**
- * Extract company/team name and role/need type from Xiaohongshu note + OCR text.
+ * Deterministic fallback classifier when `--skip-vision` is used.
  */
-export function extractXhsLeadEntities({ title = '', desc = '', ocrText = '', author = '', emails = [] } = {}) {
-  const combined = `${title}\n${desc}\n${ocrText}`;
-
-  // 1. Company / team name extraction heuristics
-  let companyName = '';
-  const companyPatterns = [
-    /(?:公司|团队|企业|机构|品牌|实验室|工作室)\s*[:：]\s*([^\n，。,；;（）()]{2,30})/u,
-    /【([^】]{2,24}(?:科技|智能|AI|网络|数据|软件|实验室|Lab|Studio|Tech|集团|咨询|团队))】/i,
-    /([\u4e00-\u9fa5A-Za-z0-9]{2,18}(?:科技有限公司|智能科技有限公司|网络科技有限公司|人工智能|科技|智能|Lab|Labs|AI))/u,
-  ];
-  for (const re of companyPatterns) {
-    const m = combined.match(re);
-    if (m && m[1]) {
-      const candidate = m[1].trim().replace(/^[「『【\[]|[」』】\]]$/g, '');
-      if (candidate.length >= 2 && !/^(?:我们公司|本公司|创业公司|AI公司|科技公司|互联网公司)$/i.test(candidate)) {
-        companyName = candidate;
-        break;
-      }
-    }
-  }
-
-  // Fallback to non-public corporate email domain if found
-  if (!companyName && emails.length > 0) {
-    const publicDomains = new Set([
-      'gmail.com', 'qq.com', 'foxmail.com', '163.com', '126.com', 'outlook.com',
-      'hotmail.com', 'icloud.com', 'sina.com', 'yahoo.com', 'proton.me', 'feishu.cn',
-    ]);
-    for (const email of emails) {
-      const domain = email.split('@')[1] || '';
-      if (domain && !publicDomains.has(domain)) {
-        companyName = domain;
-        break;
-      }
-    }
-  }
-  if (!companyName && author) {
-    companyName = `${author} (XHS)`;
-  }
-
-  // 2. Role / need summary extraction
-  const rolePatterns = [
-    /(?:招聘|诚聘|急招|热招|岗位|职位)\s*[:：]?\s*([^\n，。,；;]{2,36})/u,
-    /((?:AI\s*Agent|AI\s*应用|大模型|LLM|智能体|企业\s*AI|AIGC)[^\n，。,；;]{0,24}(?:工程师|架构师|负责人|专家|开发|顾问|外包|合作|团队))/i,
-  ];
-  let roleOrNeed = '';
-  for (const re of rolePatterns) {
-    const m = combined.match(re);
-    if (m && m[1]) {
-      roleOrNeed = m[1].trim().slice(0, 80);
-      break;
-    }
-  }
-  if (!roleOrNeed) {
-    roleOrNeed = String(title || desc).trim().slice(0, 80);
-  }
-
-  // 3. Location / salary hints
-  const locMatch = combined.match(/(?:Base|坐标|地点|城市)\s*[:：]?\s*(上海|北京|深圳|杭州|广州|成都|苏州|南京|武汉|远程|Remote|香港|新加坡|出海)/i);
-  const salMatch = combined.match(/(\d{1,3}\s*[-~]\s*\d{1,3}\s*[KkWw万](?:[·*]\d+薪)?)/);
-
-  return {
-    companyName: companyName || 'Unknown XHS Team',
-    roleOrNeed,
-    locationHint: locMatch ? locMatch[1] : null,
-    salaryHint: salMatch ? salMatch[1] : null,
-  };
-}
-
-/**
- * Classify Xiaohongshu lead into `company_b2b` or `personal_ai_role`.
- */
-export function classifyXhsLead({ title = '', desc = '', ocrText = '', query = '' } = {}) {
-  const combined = `${title}\n${desc}\n${ocrText}`;
+export function classifyXhsLead({ title = '', desc = '', extraText = '', query = '' } = {}) {
+  const combined = `${title}\n${desc}\n${extraText}`;
   let b2bScore = 0;
   let roleScore = 0;
-  const matchedB2b = [];
-  const matchedRole = [];
 
   for (const re of COMPANY_B2B_PATTERNS) {
-    if (re.test(combined)) {
-      b2bScore += 2;
-      matchedB2b.push(re.source);
-    }
+    if (re.test(combined)) b2bScore += 2;
   }
   if (/外包|合作/.test(query)) b2bScore += 1;
 
   for (const re of PERSONAL_AI_ROLE_PATTERNS) {
-    if (re.test(combined)) {
-      roleScore += 1;
-      matchedRole.push(re.source);
-    }
+    if (re.test(combined)) roleScore += 1;
   }
   if (/招聘|工程师|架构师/.test(query)) roleScore += 1;
 
-  // Strong B2B triggers override generic hiring mentions
   const isCompanyB2b = b2bScore >= 2 && b2bScore >= roleScore;
-  const leadTrack = isCompanyB2b ? 'company_b2b' : 'personal_ai_role';
-  const confidence = Math.min(95, 65 + Math.max(b2bScore, roleScore) * 7);
-
-  return {
-    leadTrack,
-    confidence,
-    reason: isCompanyB2b
-      ? `Classified as company_b2b (score ${b2bScore} vs ${roleScore}): ${matchedB2b.slice(0, 3).join(', ')}`
-      : `Classified as personal_ai_role (score ${roleScore} vs ${b2bScore}): ${matchedRole.slice(0, 3).join(', ')}`,
-  };
+  const leadType = isCompanyB2b ? 'company_b2b' : 'personal_ai_role';
+  const confidence = Math.min(0.95, Number((0.6 + Math.max(b2bScore, roleScore) * 0.06).toFixed(2)));
+  return { leadType, confidence };
 }
 
 /**
- * Extract WB_DFT (with fallback) image URLs from Xiaohongshu note image_list.
+ * Extract WB_DFT (with fallback) image URLs from Xiaohongshu note image_list (hard-capped at 4).
  */
 export function extractNoteImageUrls(noteCard, maxImages = MAX_IMAGES_PER_NOTE_DEFAULT) {
+  const cap = Math.min(MAX_IMAGES_PER_NOTE_HARD_CAP, Math.max(0, Number(maxImages) || 0));
   const list = Array.isArray(noteCard?.image_list) ? noteCard.image_list : [];
   const urls = [];
   const seen = new Set();
 
   for (const img of list) {
-    if (urls.length >= maxImages) break;
+    if (urls.length >= cap) break;
     if (!img || typeof img !== 'object') continue;
     let url = '';
     if (Array.isArray(img.info_list)) {
@@ -374,89 +349,44 @@ export function extractNoteImageUrls(noteCard, maxImages = MAX_IMAGES_PER_NOTE_D
   return urls;
 }
 
-function guessImageExt(url, contentType = '') {
+function guessMimeFromUrlOrHeader(url, contentType = '') {
   const ct = String(contentType).toLowerCase();
-  if (ct.includes('png')) return '.png';
-  if (ct.includes('webp')) return '.webp';
-  if (ct.includes('jpeg') || ct.includes('jpg')) return '.jpg';
+  if (ct.includes('png')) return 'image/png';
+  if (ct.includes('jpeg') || ct.includes('jpg')) return 'image/jpeg';
+  if (ct.includes('webp')) return 'image/webp';
   try {
     const ext = extname(new URL(url).pathname).toLowerCase();
-    if (['.jpg', '.jpeg', '.png', '.webp', '.heic'].includes(ext)) return ext;
+    if (ext === '.png') return 'image/png';
+    if (ext === '.webp') return 'image/webp';
   } catch {}
-  return '.jpg';
-}
-
-let cachedOcrBinaryPath = null;
-let exitCleanupRegistered = false;
-
-async function resolveOcrCommand({
-  swiftBin = '/usr/bin/swift',
-  swiftcBin = '/usr/bin/swiftc',
-  execFileImpl = execFileAsync,
-} = {}) {
-  // Compile once per process into tmpdir for ~50x faster repeated macOS Vision OCR calls
-  if (cachedOcrBinaryPath && existsSync(cachedOcrBinaryPath)) {
-    return { bin: cachedOcrBinaryPath, prefixArgs: [] };
-  }
-  if (existsSync(swiftcBin)) {
-    const binPath = join(tmpdir(), `mdn-social-job-leads-ocr-${process.pid}`);
-    try {
-      await execFileImpl(swiftcBin, ['-O', OCR_SWIFT_SCRIPT_PATH, '-o', binPath], { timeout: 60_000 });
-      if (existsSync(binPath)) {
-        cachedOcrBinaryPath = binPath;
-        if (!exitCleanupRegistered) {
-          exitCleanupRegistered = true;
-          process.once('exit', () => {
-            try {
-              if (cachedOcrBinaryPath && existsSync(cachedOcrBinaryPath)) unlinkSync(cachedOcrBinaryPath);
-            } catch {}
-          });
-        }
-        return { bin: binPath, prefixArgs: [] };
-      }
-    } catch {
-      // Fallback cleanly to `swift` interpreter
-    }
-  }
-  return { bin: swiftBin, prefixArgs: [OCR_SWIFT_SCRIPT_PATH] };
+  return 'image/jpeg';
 }
 
 /**
- * Run macOS native Vision OCR on a batch of downloaded image URLs.
- * Gracefully degrades on non-macOS or when swift is unavailable.
+ * Download up to 4 WB_DFT carousel images, safely resize/transcode oversized/webp assets via macOS `sips`
+ * when available, and return OpenAI-compatible `data:<mime>;base64,...` URLs.
  */
-export async function runMacOsVisionOcrOnImageUrls(
+export async function prepareCarouselImagesForVision(
   imageUrls,
   {
-    skipOcr = false,
+    maxImages = MAX_IMAGES_PER_NOTE_DEFAULT,
     fetchImpl = fetch,
     execFileImpl = execFileAsync,
     platform = process.platform,
-    swiftBin = '/usr/bin/swift',
-    maxImages = MAX_IMAGES_PER_NOTE_DEFAULT,
-    timeoutMs = 45_000,
+    sipsBin = '/usr/bin/sips',
   } = {},
 ) {
-  const urls = Array.isArray(imageUrls) ? imageUrls.slice(0, maxImages) : [];
-  if (skipOcr || urls.length === 0) {
-    return { available: !skipOcr, skipped: skipOcr, imagesProcessed: 0, texts: [], joinedText: '', warnings: [] };
-  }
-
-  if (platform !== 'darwin' || !existsSync(swiftBin) || !existsSync(OCR_SWIFT_SCRIPT_PATH)) {
-    return {
-      available: false,
-      skipped: false,
-      imagesProcessed: 0,
-      texts: [],
-      joinedText: '',
-      warnings: ['macOS Vision OCR unavailable on this host; falling back to text-only extraction'],
-    };
-  }
+  const cap = Math.min(MAX_IMAGES_PER_NOTE_HARD_CAP, Math.max(0, Number(maxImages) || 0));
+  const urls = Array.isArray(imageUrls) ? imageUrls.slice(0, cap) : [];
+  if (urls.length === 0) return { dataUrls: [], warnings: [] };
 
   const warnings = [];
-  const tempDir = await mkdtemp(join(tmpdir(), 'mdn-xhs-ocr-'));
+  const dataUrls = [];
+  let totalBytes = 0;
+  let tempDir = null;
+
   try {
-    const localPaths = [];
+    const canSips = platform === 'darwin' && existsSync(sipsBin);
     for (let idx = 0; idx < urls.length; idx += 1) {
       const url = urls[idx];
       try {
@@ -467,58 +397,277 @@ export async function runMacOsVisionOcrOnImageUrls(
           headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
         });
         if (!res.ok) {
-          warnings.push(`Image download HTTP ${res.status} for image #${idx + 1}`);
+          warnings.push(`Image #${idx + 1} download HTTP ${res.status}`);
           continue;
         }
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length === 0 || buf.length > 15 * 1024 * 1024) {
+        let buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length === 0 || buf.length > MAX_SINGLE_IMAGE_RAW_BYTES) {
           warnings.push(`Skipped empty/oversized image #${idx + 1} (${buf.length} bytes)`);
           continue;
         }
-        const ext = guessImageExt(url, res.headers?.get?.('content-type') || '');
-        const filePath = join(tempDir, `img-${idx}${ext}`);
-        await writeFile(filePath, buf);
-        localPaths.push(filePath);
+
+        let mime = guessMimeFromUrlOrHeader(url, res.headers?.get?.('content-type') || '');
+
+        // Transcode webp or resize large images to crisp max-1400px JPEG for universal VLM fidelity & size safety
+        if (canSips && (mime === 'image/webp' || buf.length > 500 * 1024)) {
+          try {
+            if (!tempDir) tempDir = await mkdtemp(join(tmpdir(), 'mdn-xhs-vlm-'));
+            const inPath = join(tempDir, `in-${idx}${mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg'}`);
+            const outPath = join(tempDir, `out-${idx}.jpg`);
+            await writeFile(inPath, buf);
+            await execFileImpl(
+              sipsBin,
+              ['-Z', '1400', '-s', 'format', 'jpeg', '-s', 'formatOptions', '80', inPath, '--out', outPath],
+              { timeout: 15_000 },
+            );
+            const converted = await readFile(outPath);
+            if (converted.length > 0 && converted.length <= MAX_SINGLE_IMAGE_RAW_BYTES) {
+              buf = converted;
+              mime = 'image/jpeg';
+            }
+          } catch {
+            // Keep original bytes if sips cannot process this format
+          }
+        }
+
+        if (totalBytes + buf.length > MAX_TOTAL_ENCODED_IMAGE_BYTES) {
+          warnings.push(`Capped image payload at ${dataUrls.length} image(s) to respect size budget`);
+          break;
+        }
+
+        totalBytes += buf.length;
+        dataUrls.push(`data:${mime};base64,${buf.toString('base64')}`);
       } catch (err) {
-        warnings.push(`Image download failed (#${idx + 1}): ${err instanceof Error ? err.message : String(err)}`);
+        warnings.push(`Image #${idx + 1} fetch error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-
-    if (localPaths.length === 0) {
-      return { available: true, skipped: false, imagesProcessed: 0, texts: [], joinedText: '', warnings };
-    }
-
-    const ocrCmd = await resolveOcrCommand({ swiftBin, execFileImpl });
-    const { stdout } = await execFileImpl(ocrCmd.bin, [...ocrCmd.prefixArgs, ...localPaths], {
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const parsed = JSON.parse(String(stdout || '{}'));
-    const items = Array.isArray(parsed.results) ? parsed.results : [];
-    const texts = [];
-    for (const item of items) {
-      if (item.error) {
-        warnings.push(`Vision OCR error: ${String(item.error).slice(0, 120)}`);
-      }
-      if (typeof item.text === 'string' && item.text.trim()) {
-        texts.push(item.text.trim());
-      }
-    }
-
-    return {
-      available: true,
-      skipped: false,
-      imagesProcessed: localPaths.length,
-      texts,
-      joinedText: texts.join('\n---\n'),
-      warnings,
-    };
-  } catch (err) {
-    warnings.push(`macOS Vision OCR invocation failed: ${err instanceof Error ? err.message : String(err)}`);
-    return { available: false, skipped: false, imagesProcessed: 0, texts: [], joinedText: '', warnings };
   } finally {
-    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
+
+  return { dataUrls, warnings };
+}
+
+/**
+ * Parse strict JSON returned by the multimodal VLM (tolerant of markdown fences).
+ */
+export function parseVisionJsonResponse(rawContent) {
+  let text = String(rawContent ?? '').trim();
+  if (!text) throw new Error('Empty Vision model response');
+
+  const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) text = fenceMatch[1].trim();
+
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    text = text.slice(firstBrace, lastBrace + 1);
+  }
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Vision model response must be a JSON object');
+  }
+  return parsed;
+}
+
+function cleanNullableString(val, maxLen = 200) {
+  if (val === null || val === undefined) return null;
+  const s = String(val).replace(/\s+/g, ' ').trim();
+  if (!s || /^(?:null|none|n\/a|unknown|未知|无)$/i.test(s)) return null;
+  return s.slice(0, maxLen);
+}
+
+function normalizeIsoOrNull(val) {
+  if (!val || typeof val !== 'string') return null;
+  const ms = Date.parse(val.trim());
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+export const VISION_EXTRACTION_SYSTEM_PROMPT = [
+  'You are an enterprise AI recruiting & B2B lead intelligence analyst for ManDoNothing (Operation Front) and Sonic.',
+  'Carefully inspect the Xiaohongshu note text, top comments, AND ALL attached carousel images (which often contain JD posters, company names, recruiter titles, salaries, and obfuscated emails/WeChat IDs).',
+  'Distinguish genuine hiring / B2B AI consulting / AI outsourcing / technical partnership demand from training bootcamps, paid courses, clickbait, or job-seeker self-promotion posts.',
+  'De-obfuscate any email addresses (e.g. "[at]", "#", "艾特", spaces around @ or .) into a real valid email address string.',
+  'Return STRICT JSON ONLY with this exact schema (no markdown explanation outside JSON):',
+  '{',
+  '  "isRelevant": boolean,',
+  '  "leadType": "company_b2b" | "personal_ai_role" | "irrelevant",',
+  '  "sourceTimestamp": "ISO-8601 string or null",',
+  '  "companyName": "string or null",',
+  '  "contactName": "string or null",',
+  '  "contactTitle": "string or null",',
+  '  "contactEmail": "de-obfuscated real email string or null",',
+  '  "contactWechat": "WeChat ID string or null",',
+  '  "positionTitle": "exact role or B2B project need string or null",',
+  '  "location": "string or null",',
+  '  "salaryOrBudget": "string or null",',
+  '  "summary": "concise Chinese summary (<= 160 chars)",',
+  '  "confidence": 0.0 to 1.0',
+  '}',
+  'Rules:',
+  '- Set isRelevant=false and leadType="irrelevant" for bootcamps, tutorials, ads, news commentary, or job-seeker self-posts ("求内推/求捞/找工作求助").',
+  '- Set leadType="company_b2b" when the poster is looking for an AI agency, outsourcing/development team, enterprise AI consulting/FDE vendor, or technical project partner.',
+  '- Set leadType="personal_ai_role" when hiring an AI Agent engineer, AI architect, AI tech lead, CTO, or advisor.',
+  '- Never invent emails, company names, or salaries not grounded in the text, comments, or images.',
+].join('\n');
+
+/**
+ * Build OpenAI-compatible multimodal chat/completions payload for gemini-4-neon-xhigh.
+ */
+export function buildVisionChatRequest({
+  model = DEFAULT_VISION_MODEL,
+  note,
+  topComments = [],
+  imageDataUrls = [],
+  query = '',
+} = {}) {
+  const commentsBlock =
+    topComments.length > 0
+      ? topComments
+          .slice(0, 10)
+          .map((c, idx) => `${idx + 1}. ${c.nickname || 'User'}: ${c.content}`)
+          .join('\n')
+      : '(none)';
+
+  const textContext = [
+    `Search Query: ${query}`,
+    `Note ID: ${note.noteId || ''}`,
+    `Note URL: ${note.noteUrl || ''}`,
+    `Publish Timestamp (xhs metadata): ${note.publishedAt || 'unknown'}`,
+    `Author: ${note.author || 'unknown'}`,
+    `IP Location: ${note.ipLocation || 'unknown'}`,
+    `Tags: ${(note.tags || []).join(', ') || '(none)'}`,
+    `Title: ${note.title || ''}`,
+    `Body:\n${note.desc || '(empty)'}`,
+    `Top Comments:\n${commentsBlock}`,
+    `Attached Carousel Images: ${imageDataUrls.length}`,
+  ].join('\n');
+
+  const userContent = [{ type: 'text', text: textContext }];
+  for (const dataUrl of imageDataUrls.slice(0, MAX_IMAGES_PER_NOTE_HARD_CAP)) {
+    userContent.push({
+      type: 'image_url',
+      image_url: { url: dataUrl },
+    });
+  }
+
+  return {
+    model,
+    temperature: 0,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: VISION_EXTRACTION_SYSTEM_PROMPT },
+      { role: 'user', content: userContent },
+    ],
+  };
+}
+
+/**
+ * Call local Antigravity proxy (`http://127.0.0.1:8317/v1/chat/completions`) with `gemini-4-neon-xhigh`.
+ */
+export async function extractXhsLeadWithVision({
+  note,
+  topComments = [],
+  imageDataUrls = [],
+  query = '',
+  visionConfig = resolveVisionConfig(),
+  fetchImpl = fetch,
+  timeoutMs = 120_000,
+} = {}) {
+  if (!visionConfig?.apiKey) {
+    throw new Error(
+      'Missing Vision proxy API key (set MDN_SOCIAL_VISION_API_KEY or configure api-keys in ~/.cli-proxy-api/config.yaml)',
+    );
+  }
+
+  const body = buildVisionChatRequest({
+    model: visionConfig.model,
+    note,
+    topComments,
+    imageDataUrls,
+    query,
+  });
+
+  const res = await fetchImpl(visionConfig.chatCompletionsUrl, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${visionConfig.apiKey}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`Vision API HTTP ${res.status} (${visionConfig.model}): ${rawText.slice(0, 200)}`);
+  }
+
+  const envelope = JSON.parse(rawText);
+  const content = envelope?.choices?.[0]?.message?.content;
+  const contentStr = Array.isArray(content)
+    ? content.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('\n')
+    : String(content ?? '');
+
+  const parsed = parseVisionJsonResponse(contentStr);
+  return normalizeVisionExtraction(parsed, { note, topComments });
+}
+
+/**
+ * Normalize & validate VLM structured extraction output into guaranteed first-class fields.
+ */
+export function normalizeVisionExtraction(raw, { note = {}, topComments = [] } = {}) {
+  const leadTypeRaw = String(raw?.leadType ?? 'irrelevant').trim().toLowerCase();
+  const leadType = ['company_b2b', 'personal_ai_role', 'irrelevant'].includes(leadTypeRaw)
+    ? leadTypeRaw
+    : 'irrelevant';
+  const isRelevant = Boolean(raw?.isRelevant) && leadType !== 'irrelevant';
+
+  const commentText = topComments.map((c) => `${c.nickname || ''}: ${c.content || ''}`).join('\n');
+  const textFallbackContacts = extractContactsFromText(`${note.title || ''}\n${note.desc || ''}\n${commentText}`);
+
+  const contactEmail =
+    normalizeSingleEmail(raw?.contactEmail) ||
+    textFallbackContacts.emails[0] ||
+    null;
+
+  const rawWechat = cleanNullableString(raw?.contactWechat, 80);
+  const contactWechat =
+    (rawWechat && !/^(?:私信|评论|见评论区|有|无)$/u.test(rawWechat) ? rawWechat : null) ||
+    textFallbackContacts.wechatHandles[0] ||
+    null;
+
+  // Prefer exact xhs metadata timestamp when valid; else VLM-extracted ISO timestamp
+  const sourceTimestamp =
+    normalizeIsoOrNull(note.publishedAt) ||
+    normalizeIsoOrNull(raw?.sourceTimestamp) ||
+    null;
+
+  const confNum = Number(raw?.confidence);
+  const confidence = Number.isFinite(confNum)
+    ? Math.max(0, Math.min(1, confNum > 1 ? confNum / 100 : confNum))
+    : isRelevant
+      ? 0.75
+      : 0.2;
+
+  return {
+    isRelevant,
+    leadType,
+    sourceTimestamp,
+    companyName: cleanNullableString(raw?.companyName, 120),
+    contactName: cleanNullableString(raw?.contactName, 80) || cleanNullableString(note.author, 80),
+    contactTitle: cleanNullableString(raw?.contactTitle, 80),
+    contactEmail,
+    contactWechat,
+    positionTitle: cleanNullableString(raw?.positionTitle, 120) || cleanNullableString(note.title, 120),
+    location: cleanNullableString(raw?.location, 80) || cleanNullableString(note.ipLocation, 80),
+    salaryOrBudget: cleanNullableString(raw?.salaryOrBudget, 80),
+    summary: cleanNullableString(raw?.summary, 280) || cleanNullableString(note.title || note.desc, 200) || '小红书 AI 线索',
+    confidence: Number(confidence.toFixed(2)),
+  };
 }
 
 /**
@@ -585,35 +734,32 @@ function unwrapSearchItems(data) {
 
 function unwrapNoteDetail(data) {
   if (!data || typeof data !== 'object') return null;
-  if (Array.isArray(data.items) && data.items[0]) {
-    const entry = data.items[0];
-    const card = entry.note_card && typeof entry.note_card === 'object' ? entry.note_card : entry;
-    return {
-      noteId: String(entry.id || card.note_id || '').trim(),
-      title: String(card.title || card.display_title || '').trim(),
-      desc: String(card.desc || '').trim(),
-      author: String(card.user?.nickname || '').trim(),
-      authorId: String(card.user?.user_id || '').trim(),
-      ipLocation: String(card.ip_location || '').trim(),
-      timeMs: Number(card.time || card.last_update_time || 0) || null,
-      tags: Array.isArray(card.tag_list) ? card.tag_list.map((t) => String(t?.name || '')).filter(Boolean) : [],
-      interactInfo: card.interact_info ?? {},
-      imageList: Array.isArray(card.image_list) ? card.image_list : [],
-      rawCard: card,
-    };
-  }
+  const entry = Array.isArray(data.items) && data.items[0] ? data.items[0] : data;
+  const card = entry.note_card && typeof entry.note_card === 'object' ? entry.note_card : entry;
+  const noteId = String(entry.id || card.note_id || data.note_id || data.id || '').trim();
+  const timeVal = Number(card.time || card.last_update_time || data.time || 0) || null;
+  const publishedAt =
+    timeVal && Number.isFinite(timeVal)
+      ? new Date(timeVal > 1e12 ? timeVal : timeVal * 1000).toISOString()
+      : normalizeIsoOrNull(card.publishedAt || data.publishedAt);
+
   return {
-    noteId: String(data.note_id || data.id || '').trim(),
-    title: String(data.title || '').trim(),
-    desc: String(data.desc || '').trim(),
-    author: String(data.author || data.user?.nickname || '').trim(),
-    authorId: String(data.user?.user_id || '').trim(),
-    ipLocation: String(data.ip_location || '').trim(),
-    timeMs: Number(data.time || 0) || null,
-    tags: Array.isArray(data.tags) ? data.tags : [],
-    interactInfo: data.interact_info ?? {},
-    imageList: Array.isArray(data.image_list) ? data.image_list : [],
-    rawCard: data,
+    noteId,
+    noteUrl: noteId ? `https://www.xiaohongshu.com/explore/${noteId}` : null,
+    title: String(card.title || card.display_title || '').trim(),
+    desc: String(card.desc || '').trim(),
+    author: String(card.user?.nickname || card.author || '').trim(),
+    authorId: String(card.user?.user_id || '').trim(),
+    ipLocation: String(card.ip_location || '').trim(),
+    publishedAt,
+    tags: Array.isArray(card.tag_list)
+      ? card.tag_list.map((t) => String(t?.name || '')).filter(Boolean)
+      : Array.isArray(card.tags)
+        ? card.tags.map(String)
+        : [],
+    interactInfo: card.interact_info ?? {},
+    imageList: Array.isArray(card.image_list) ? card.image_list : [],
+    rawCard: card,
   };
 }
 
@@ -629,19 +775,32 @@ function unwrapTopComments(data, maxComments = 10) {
 }
 
 /**
- * Main Channel B collector entrypoint.
+ * Main Channel B collector entrypoint with Antigravity `gemini-4-neon-xhigh` multimodal extraction
+ * and strict `--window-days` recency filtering.
  */
 export async function collectXhsLeads({
   queries = DEFAULT_XHS_QUERIES,
   maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT,
   maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT,
-  skipOcr = false,
+  windowDays = DEFAULT_WINDOW_DAYS,
+  referenceDate = new Date(),
+  skipVision = false,
+  visionBaseUrl = null,
+  visionModel = null,
+  visionApiKey = null,
+  proxyConfigPath = DEFAULT_PROXY_CONFIG_PATH,
+  visionMockData = null,
   xhsBin = DEFAULT_XHS_BIN,
   runXhsCli = defaultRunXhsCli,
-  ocrRunner = runMacOsVisionOcrOnImageUrls,
+  imageLoader = prepareCarouselImagesForVision,
+  visionExtractor = extractXhsLeadWithVision,
+  fetchImpl = fetch,
   sleepFn = delay,
   randomFn = Math.random,
 } = {}) {
+  const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const cutoffMs = refDate.getTime() - Math.max(1, Number(windowDays) || DEFAULT_WINDOW_DAYS) * 86_400_000;
+
   const boundedQueries = (Array.isArray(queries) ? queries : DEFAULT_XHS_QUERIES)
     .map((q) => String(q ?? '').trim())
     .filter(Boolean)
@@ -656,9 +815,17 @@ export async function collectXhsLeads({
     Math.max(0, Number(maxImagesPerNote) ?? MAX_IMAGES_PER_NOTE_DEFAULT),
   );
 
+  const visionConfig = resolveVisionConfig({
+    visionBaseUrl,
+    visionModel,
+    visionApiKey,
+    proxyConfigPath,
+  });
+
   const warnings = [];
   const leads = [];
   const filteredOut = [];
+  const staleExcluded = [];
   const seenNoteIds = new Set();
 
   let failClosed = false;
@@ -667,8 +834,9 @@ export async function collectXhsLeads({
   let notesScanned = 0;
   let notesRead = 0;
   let commentsFetched = 0;
-  let ocrImagesProcessed = 0;
-  let ocrEmailHitCount = 0;
+  let visionCalls = 0;
+  let visionImagesSent = 0;
+  let visionEmailHits = 0;
   let hasMadeRequest = false;
 
   async function politePause() {
@@ -708,14 +876,12 @@ export async function collectXhsLeads({
       seenNoteIds.add(item.noteId);
       notesScanned += 1;
 
-      // Fast title-level bootcamp/clickbait pre-filter before consuming a `read` request
       const titleSpam = SPAM_OR_BOOTCAMP_PATTERNS.find((rule) => rule.re.test(item.title));
       if (titleSpam) {
         filteredOut.push({ noteId: item.noteId, title: item.title, query, reason: `title:${titleSpam.reason}` });
         continue;
       }
 
-      // Read full note detail
       await politePause();
       const readArgs = ['read', item.noteId, '--json'];
       if (item.xsecToken) readArgs.splice(2, 0, '--xsec-token', item.xsecToken);
@@ -738,51 +904,40 @@ export async function collectXhsLeads({
       const detail = unwrapNoteDetail(readRes.data);
       if (!detail) continue;
 
-      const title = detail.title || item.title;
-      const desc = detail.desc || '';
-      const author = detail.author || item.author;
-      const imageUrls = extractNoteImageUrls(detail.rawCard, boundedMaxImages);
+      const noteObj = {
+        ...detail,
+        noteId: detail.noteId || item.noteId,
+        noteUrl: detail.noteUrl || `https://www.xiaohongshu.com/explore/${item.noteId}`,
+        title: detail.title || item.title,
+        author: detail.author || item.author,
+      };
 
-      // Run OCR on WB_DFT images (if enabled and note isn't already obvious spam)
-      const preTextSpam = SPAM_OR_BOOTCAMP_PATTERNS.find((rule) => rule.re.test(`${title}\n${desc}`));
-      if (preTextSpam) {
-        filteredOut.push({ noteId: item.noteId, title, query, reason: preTextSpam.reason });
-        continue;
-      }
-
-      let ocrResult = { available: !skipOcr, skipped: skipOcr, imagesProcessed: 0, texts: [], joinedText: '', warnings: [] };
-      if (!skipOcr && imageUrls.length > 0) {
-        ocrResult = await ocrRunner(imageUrls, { skipOcr, maxImages: boundedMaxImages });
-        ocrImagesProcessed += ocrResult.imagesProcessed || 0;
-        if (Array.isArray(ocrResult.warnings)) {
-          for (const w of ocrResult.warnings) warnings.push(`OCR(${item.noteId}): ${w}`);
+      // Early strict recency gate using xhs publish timestamp BEFORE spending Vision tokens or comments call!
+      if (noteObj.publishedAt) {
+        const pubMs = Date.parse(noteObj.publishedAt);
+        if (Number.isFinite(pubMs) && pubMs < cutoffMs) {
+          staleExcluded.push({
+            noteId: noteObj.noteId,
+            title: noteObj.title,
+            sourceTimestamp: noteObj.publishedAt,
+            reason: `older_than_${windowDays}d`,
+          });
+          continue;
         }
       }
 
-      // Check relevance & spam after combining title + desc + OCR
-      const spamCheck = checkXhsSpamOrNonLead({
-        title,
-        desc,
-        ocrText: ocrResult.joinedText,
-        tags: detail.tags,
-      });
-      if (spamCheck.filtered) {
-        filteredOut.push({ noteId: item.noteId, title, query, reason: spamCheck.reason });
+      const preTextSpam = SPAM_OR_BOOTCAMP_PATTERNS.find((rule) => rule.re.test(`${noteObj.title}\n${noteObj.desc}`));
+      if (preTextSpam) {
+        filteredOut.push({ noteId: noteObj.noteId, title: noteObj.title, query, reason: preTextSpam.reason });
         continue;
       }
 
-      // Extract contacts from text and OCR separately so we know OCR hit provenance
-      const textContacts = extractContactsFromText(`${title}\n${desc}`);
-      const ocrContacts = extractContactsFromText(ocrResult.joinedText);
-
-      // Fetch top comments when note has comments and we want author-pinned contacts/details
-      const commentCount = Number(detail.interactInfo?.comment_count || 0) || 0;
+      // Fetch top comments when note has comments
+      const commentCount = Number(noteObj.interactInfo?.comment_count || 0) || 0;
       let topComments = [];
-      let commentContacts = { emails: [], wechatHandles: [], wechatMentioned: false };
-      const shouldFetchComments = commentCount > 0 && (textContacts.emails.length + ocrContacts.emails.length === 0 || commentCount >= 2);
-      if (shouldFetchComments && !failClosed) {
+      if (commentCount > 0 && !failClosed) {
         await politePause();
-        const commentArgs = ['comments', item.noteId, '--json'];
+        const commentArgs = ['comments', noteObj.noteId, '--json'];
         if (item.xsecToken) commentArgs.splice(2, 0, '--xsec-token', item.xsecToken);
         const commentRes = await runXhsCli(commentArgs, { xhsBin });
         commentsFetched += 1;
@@ -791,96 +946,168 @@ export async function collectXhsLeads({
         if (commentGuard.failClosed) {
           failClosed = true;
           stoppedReason = commentGuard.reason;
-          warnings.push(`XHS fail-closed stop during comments(${item.noteId}): ${commentGuard.reason}`);
-          // Still record the note we already read before breaking!
+          warnings.push(`XHS fail-closed stop during comments(${noteObj.noteId}): ${commentGuard.reason}`);
         } else if (commentRes.ok) {
           topComments = unwrapTopComments(commentRes.data, 10);
-          // Prioritize author's own comments for contact details, plus all top comments
-          const commentText = topComments.map((c) => `${c.nickname}: ${c.content}`).join('\n');
-          commentContacts = extractContactsFromText(commentText);
         }
       }
 
-      const emailSources = new Map();
-      for (const e of textContacts.emails) emailSources.set(e, new Set([...(emailSources.get(e) ?? []), 'text']));
-      for (const e of ocrContacts.emails) emailSources.set(e, new Set([...(emailSources.get(e) ?? []), 'ocr']));
-      for (const e of commentContacts.emails) emailSources.set(e, new Set([...(emailSources.get(e) ?? []), 'comments']));
+      const imageUrls = extractNoteImageUrls(noteObj.rawCard, boundedMaxImages);
+      const commentText = topComments.map((c) => `${c.nickname}: ${c.content}`).join('\n');
+      const textOnlyContacts = extractContactsFromText(`${noteObj.title}\n${noteObj.desc}\n${commentText}`);
 
-      const allEmails = [...emailSources.keys()];
-      const emailsFromOcr = ocrContacts.emails;
-      if (emailsFromOcr.length > 0) ocrEmailHitCount += emailsFromOcr.length;
+      let extracted = null;
+      let imagesSent = 0;
+      let usedVisionModel = null;
 
-      const allWechatHandles = [
-        ...new Set([...textContacts.wechatHandles, ...ocrContacts.wechatHandles, ...commentContacts.wechatHandles]),
-      ];
-      const wechatMentioned =
-        textContacts.wechatMentioned || ocrContacts.wechatMentioned || commentContacts.wechatMentioned;
+      if (visionMockData) {
+        const mockEntry = visionMockData[noteObj.noteId] ?? visionMockData.default ?? null;
+        if (mockEntry) {
+          extracted = normalizeVisionExtraction(mockEntry, { note: noteObj, topComments });
+          usedVisionModel = `${visionConfig.model}:mock`;
+          visionCalls += 1;
+          imagesSent = imageUrls.length;
+          visionImagesSent += imagesSent;
+        }
+      } else if (!skipVision) {
+        try {
+          const imgRes = await imageLoader(imageUrls, { maxImages: boundedMaxImages, fetchImpl });
+          for (const w of imgRes.warnings ?? []) warnings.push(`XHS img(${noteObj.noteId}): ${w}`);
+          imagesSent = imgRes.dataUrls.length;
+          visionImagesSent += imagesSent;
+          visionCalls += 1;
+          extracted = await visionExtractor({
+            note: noteObj,
+            topComments,
+            imageDataUrls: imgRes.dataUrls,
+            query,
+            visionConfig,
+            fetchImpl,
+          });
+          usedVisionModel = visionConfig.model;
+        } catch (err) {
+          warnings.push(
+            `Vision(${noteObj.noteId}) failed (${visionConfig.model}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
 
-      const entities = extractXhsLeadEntities({
-        title,
-        desc,
-        ocrText: ocrResult.joinedText,
-        author,
-        emails: allEmails,
-      });
-      const classification = classifyXhsLead({
-        title,
-        desc,
-        ocrText: ocrResult.joinedText,
-        query,
-      });
+      // Deterministic fallback ONLY if `--skip-vision` or Vision call failed
+      if (!extracted) {
+        const spamCheck = checkXhsSpamOrNonLead({
+          title: noteObj.title,
+          desc: noteObj.desc,
+          extraText: commentText,
+          tags: noteObj.tags,
+        });
+        if (spamCheck.filtered) {
+          filteredOut.push({ noteId: noteObj.noteId, title: noteObj.title, query, reason: spamCheck.reason });
+          continue;
+        }
+        const cls = classifyXhsLead({ title: noteObj.title, desc: noteObj.desc, extraText: commentText, query });
+        extracted = normalizeVisionExtraction(
+          {
+            isRelevant: true,
+            leadType: cls.leadType,
+            sourceTimestamp: noteObj.publishedAt,
+            companyName: null,
+            contactName: noteObj.author || null,
+            contactTitle: null,
+            contactEmail: textOnlyContacts.emails[0] || null,
+            contactWechat: textOnlyContacts.wechatHandles[0] || null,
+            positionTitle: noteObj.title,
+            location: noteObj.ipLocation || null,
+            salaryOrBudget: null,
+            summary: (noteObj.title || noteObj.desc).slice(0, 160),
+            confidence: cls.confidence,
+          },
+          { note: noteObj, topComments },
+        );
+        usedVisionModel = skipVision ? 'skipped_text_only' : 'fallback_text_only';
+      }
 
-      const publishedAt =
-        detail.timeMs && Number.isFinite(detail.timeMs)
-          ? new Date(detail.timeMs > 1e12 ? detail.timeMs : detail.timeMs * 1000).toISOString()
-          : null;
+      if (!extracted.isRelevant || extracted.leadType === 'irrelevant') {
+        filteredOut.push({
+          noteId: noteObj.noteId,
+          title: noteObj.title,
+          query,
+          reason: `vision_irrelevant:${extracted.summary.slice(0, 60)}`,
+        });
+        continue;
+      }
+
+      // Post-Vision recency check (handles cases where publish date came from image poster text)
+      const effectiveTimestamp = extracted.sourceTimestamp || noteObj.publishedAt;
+      if (effectiveTimestamp) {
+        const tsMs = Date.parse(effectiveTimestamp);
+        if (Number.isFinite(tsMs) && tsMs < cutoffMs) {
+          staleExcluded.push({
+            noteId: noteObj.noteId,
+            title: noteObj.title,
+            sourceTimestamp: effectiveTimestamp,
+            reason: `older_than_${windowDays}d`,
+          });
+          continue;
+        }
+      }
+
+      const emailFromVisionImage = Boolean(
+        extracted.contactEmail && !textOnlyContacts.emails.includes(extracted.contactEmail),
+      );
+      if (emailFromVisionImage) visionEmailHits += 1;
 
       leads.push({
+        // First-class top-level structured fields
+        sourceTimestamp: effectiveTimestamp,
         sourceChannel: 'xiaohongshu',
-        noteId: item.noteId,
-        noteUrl: `https://www.xiaohongshu.com/explore/${item.noteId}`,
+        sourceUrl: noteObj.noteUrl,
+        companyName: extracted.companyName,
+        contactName: extracted.contactName,
+        contactTitle: extracted.contactTitle,
+        contactEmail: extracted.contactEmail,
+        contactWechat: extracted.contactWechat,
+        positionTitle: extracted.positionTitle,
+        leadType: extracted.leadType,
+        intentSignal: extracted.leadType === 'company_b2b' ? 'xhs_b2b_inquiry' : 'xhs_ai_hiring',
+        location: extracted.location,
+        salaryOrBudget: extracted.salaryOrBudget,
+        summary: extracted.summary,
+        confidence: extracted.confidence,
+        // Channel provenance metadata
+        noteId: noteObj.noteId,
         query,
-        title,
-        author,
-        ipLocation: detail.ipLocation || null,
-        publishedAt,
-        company: entities.companyName,
-        roleOrNeed: entities.roleOrNeed,
-        locationHint: entities.locationHint,
-        salaryHint: entities.salaryHint,
-        leadTrack: classification.leadTrack,
-        confidence: classification.confidence,
-        classificationReason: classification.reason,
-        extractedEmails: allEmails,
-        emailsFromOcr,
-        emailSources: Object.fromEntries([...emailSources.entries()].map(([k, v]) => [k, [...v]])),
-        wechatMentioned,
-        wechatHandles: allWechatHandles,
-        imageCount: imageUrls.length,
-        ocrImagesProcessed: ocrResult.imagesProcessed || 0,
-        ocrExtractedTextSnippet: ocrResult.joinedText.slice(0, 320),
-        descSnippet: desc.slice(0, 320),
-        topCommentsCount: topComments.length,
-        tags: detail.tags.slice(0, 10),
-        likedCount: Number(detail.interactInfo?.liked_count ?? item.likedCount ?? 0) || 0,
+        title: noteObj.title,
+        author: noteObj.author,
+        visionModel: usedVisionModel,
+        imagesSentToVision: imagesSent,
+        emailFromVisionImage,
+        wechatMentioned: Boolean(extracted.contactWechat || textOnlyContacts.wechatMentioned),
+        likedCount: Number(noteObj.interactInfo?.liked_count ?? item.likedCount ?? 0) || 0,
       });
     }
   }
 
-  // Sort: emails found first (especially B2B), then OCR hits, then confidence
+  // Sort: emails found first -> company_b2b -> recency -> confidence
   leads.sort((a, b) => {
-    const aHasEmail = a.extractedEmails.length > 0 ? 1 : 0;
-    const bHasEmail = b.extractedEmails.length > 0 ? 1 : 0;
-    if (bHasEmail !== aHasEmail) return bHasEmail - aHasEmail;
-    if (a.leadTrack !== b.leadTrack) return a.leadTrack === 'company_b2b' ? -1 : 1;
-    if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-    return a.noteId.localeCompare(b.noteId);
+    const aHasContact = a.contactEmail ? 2 : a.contactWechat ? 1 : 0;
+    const bHasContact = b.contactEmail ? 2 : b.contactWechat ? 1 : 0;
+    if (bHasContact !== aHasContact) return bHasContact - aHasContact;
+    if (a.leadType !== b.leadType) return a.leadType === 'company_b2b' ? -1 : 1;
+    if (a.sourceTimestamp && b.sourceTimestamp && a.sourceTimestamp !== b.sourceTimestamp) {
+      return b.sourceTimestamp.localeCompare(a.sourceTimestamp);
+    }
+    return (b.confidence ?? 0) - (a.confidence ?? 0);
   });
+
+  const timestamps = leads.map((l) => l.sourceTimestamp).filter(Boolean).sort();
 
   return {
     channel: 'xiaohongshu',
     readOnly: true,
     xhsDmSupportedByCli: false,
+    visionModel: skipVision ? 'skipped_text_only' : visionConfig.model,
+    visionBaseUrl: visionConfig.baseUrl,
+    windowDays,
     failClosed,
     stoppedReason,
     queries: boundedQueries,
@@ -889,16 +1116,22 @@ export async function collectXhsLeads({
       notesScanned,
       notesRead,
       commentsFetched,
-      ocrImagesProcessed,
-      ocrEmailHitCount,
+      visionCalls,
+      visionImagesSent,
+      visionEmailHits,
       qualifiedLeads: leads.length,
-      company_b2b: leads.filter((l) => l.leadTrack === 'company_b2b').length,
-      personal_ai_role: leads.filter((l) => l.leadTrack === 'personal_ai_role').length,
-      withEmail: leads.filter((l) => l.extractedEmails.length > 0).length,
+      company_b2b: leads.filter((l) => l.leadType === 'company_b2b').length,
+      personal_ai_role: leads.filter((l) => l.leadType === 'personal_ai_role').length,
+      withEmail: leads.filter((l) => Boolean(l.contactEmail)).length,
+      withWechat: leads.filter((l) => Boolean(l.contactWechat)).length,
       filteredOut: filteredOut.length,
+      excludedStaleCount: staleExcluded.length,
     },
+    oldestIncludedAt: timestamps[0] ?? null,
+    newestIncludedAt: timestamps[timestamps.length - 1] ?? null,
     leads,
     filteredOut,
+    staleExcluded,
     warnings,
   };
 }

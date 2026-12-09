@@ -1,803 +1,760 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  buildMdnLeadPayloads,
-  buildOutreachDraft,
   collectSocialJobLeads,
   desensitizeLeadText,
   maskEmailForSanitizedReport,
   parseCliArgs,
+  renderMarkdownReport,
+  validateOntologyActionPayload,
 } from './collect-social-job-leads.mjs';
-import { assertNoSensitiveLeakage } from './pii-sanitizer.mjs';
 import {
   classifyBossThread,
   collectBossLeads,
   parseBossConversationTitle,
-  parseMegaSidebarPreview,
+  parseBossTimestamp,
 } from './social-job-leads-boss.mjs';
 import {
-  checkXhsSpamOrNonLead,
-  classifyXhsLead,
+  MAX_IMAGES_PER_NOTE_HARD_CAP,
+  buildVisionChatRequest,
   collectXhsLeads,
   computePoliteDelayMs,
   detectXhsFailClosed,
   extractContactsFromText,
   extractNoteImageUrls,
-  runMacOsVisionOcrOnImageUrls,
+  extractXhsLeadWithVision,
+  readProxyApiKeyFromYaml,
+  resolveVisionConfig,
 } from './social-job-leads-xhs.mjs';
 
-test('Boss Zhipin classification: pricing/B2B, resume/email, WeChat, engaged, rejection & UI boilerplate guards', () => {
-  // 1. warm_pricing_or_b2b — Sonic's own outgoing "不好意思" MUST NOT trigger rejection!
-  const b2bRes = classifyBossThread({
-    messages: [
-      { direction: 'outgoing', text: '10-11 14:21 已读 你好，看过您的职位，觉得比较适合自己，希望有机会能和你相互进一步了解。谢谢' },
-      { direction: 'incoming', text: '10-14 15:26 您这边是一个工作室是吗？' },
-      { direction: 'incoming', text: '你这边的收费大概是怎样的' },
-      { direction: 'outgoing', text: '已读 你好不好意思 那个电话是 agent 接了就挂掉了' },
-    ],
-  });
-  assert.equal(b2bRes.classification, 'warm_pricing_or_b2b');
-  assert.equal(b2bRes.isWarmLead, true);
-  assert.equal(b2bRes.leadTrack, 'company_b2b');
-  assert.equal(b2bRes.priority, 'high');
+const REQUIRED_TOP_LEVEL_LEAD_FIELDS = [
+  'sourceTimestamp',
+  'sourceChannel',
+  'sourceUrl',
+  'companyName',
+  'contactName',
+  'contactTitle',
+  'contactEmail',
+  'contactWechat',
+  'positionTitle',
+  'leadType',
+  'intentSignal',
+  'location',
+  'salaryOrBudget',
+  'summary',
+];
 
-  // 2. warm_resume_or_email
-  const resumeRes = classifyBossThread({
-    messages: [
-      { direction: 'outgoing', text: '你好，看过您的职位，觉得比较适合自己，希望有机会能和你相互进一步了解。谢谢' },
-      { direction: 'incoming', text: '09:25 麻烦发一下简历' },
-      { direction: 'incoming', text: '我想要一份您的附件简历，您是否同意 拒绝 同意' },
-    ],
-  });
-  assert.equal(resumeRes.classification, 'warm_resume_or_email');
-  assert.equal(resumeRes.isWarmLead, true);
-  assert.equal(resumeRes.priority, 'high');
+test('gemini-4-neon-xhigh Vision config, YAML key resolution, multimodal base64 payload & JSON email de-obfuscation', async () => {
+  const tmpDir = await mkdtemp(join(tmpdir(), 'mdn-vlm-cfg-'));
+  try {
+    const yamlPath = join(tmpDir, 'config.yaml');
+    await writeFile(
+      yamlPath,
+      [
+        'host: "127.0.0.1"',
+        'port: 8317',
+        'api-keys:',
+        '  # local key',
+        '  - "sk-local-proxy-test-key-9999"',
+      ].join('\n'),
+      'utf8',
+    );
+    assert.equal(readProxyApiKeyFromYaml(yamlPath), 'sk-local-proxy-test-key-9999');
 
-  // 3. warm_engaged with WeChat shared + PK banner noise filtered out
-  const wxRes = classifyBossThread({
-    messages: [
-      { direction: 'incoming', text: '你与该职位竞争者PK情况 共人投递，你超过竞争者 优秀竞争者会，建议你 查看详细分析' },
-      { direction: 'incoming', text: '11-05 11:57 烦请您添加微信号 我们微信上详聊' },
-      { direction: 'incoming', text: '11-05 12:43 AIXKDZMM 顾先生的微信号 AIXKDZMM 复制微信号' },
-    ],
-  });
-  assert.equal(wxRes.classification, 'warm_engaged');
-  assert.equal(wxRes.isWarmLead, true);
-  assert.equal(wxRes.wechatShared, true);
-  assert.ok(wxRes.wechatHandles.includes('AIXKDZMM'));
+    const cfg = resolveVisionConfig({
+      visionBaseUrl: 'http://127.0.0.1:8317/v1/',
+      visionModel: 'gemini-4-neon-xhigh',
+      proxyConfigPath: yamlPath,
+    });
+    assert.equal(cfg.chatCompletionsUrl, 'http://127.0.0.1:8317/v1/chat/completions');
+    assert.equal(cfg.model, 'gemini-4-neon-xhigh');
+    assert.equal(cfg.hasApiKey, true);
 
-  // 4. UI button text "暂不考虑可以接受" MUST NOT falsely trigger rejected
-  const uiButtonRes = classifyBossThread({
-    messages: [
-      { direction: 'incoming', text: '14:09 您是否接受此工作地点? 新江湾城(上海杨浦区新江湾城101) 暂不考虑可以接受' },
-      { direction: 'incoming', text: '学历是计算机相关专业、4年制全日制本科学信可查的学历吗？' },
-    ],
-  });
-  assert.equal(uiButtonRes.classification, 'warm_engaged');
-  assert.equal(uiButtonRes.isWarmLead, true);
-
-  // 5. Explicit rejections excluded
-  for (const rejectText of [
-    '不好意思，不太合适哦',
-    '我们认真审阅了您的简历，但暂不完全匹配岗位情况。祝您在BOSS直聘找到更合适的机会！',
-    '抱歉，该岗位已招满，暂不考虑新候选人。',
-  ]) {
-    const rejRes = classifyBossThread({
-      messages: [
-        { direction: 'incoming', text: '你与该职位竞争者PK情况 共人投递，你超过竞争者 优秀竞争者会，建议你 查看详细分析' },
-        { direction: 'incoming', text: rejectText },
+    // Multimodal request caps images at MAX_IMAGES_PER_NOTE_HARD_CAP (4)
+    const req = buildVisionChatRequest({
+      model: 'gemini-4-neon-xhigh',
+      query: 'AI Agent 招聘',
+      note: {
+        noteId: 'note-vlm-1',
+        noteUrl: 'https://www.xiaohongshu.com/explore/note-vlm-1',
+        publishedAt: '2026-12-08T08:00:00.000Z',
+        title: '上海急招 AI Agent 架构师',
+        desc: '岗位要求与投递邮箱见配图',
+        author: '星途AI招聘',
+        tags: ['AI招聘', 'Agent'],
+      },
+      topComments: [{ nickname: '星途AI招聘', content: '欢迎直接发简历' }],
+      imageDataUrls: [
+        'data:image/jpeg;base64,AAA=',
+        'data:image/jpeg;base64,BBB=',
+        'data:image/jpeg;base64,CCC=',
+        'data:image/jpeg;base64,DDD=',
+        'data:image/jpeg;base64,EEE=', // 5th must be dropped!
       ],
     });
-    assert.equal(rejRes.classification, 'rejected', `Expected rejected for: ${rejectText}`);
-    assert.equal(rejRes.isWarmLead, false);
-  }
+    assert.equal(req.model, 'gemini-4-neon-xhigh');
+    assert.equal(req.response_format.type, 'json_object');
+    const imgParts = req.messages[1].content.filter((p) => p.type === 'image_url');
+    assert.equal(imgParts.length, MAX_IMAGES_PER_NOTE_HARD_CAP);
+    assert.equal(imgParts[0].image_url.url, 'data:image/jpeg;base64,AAA=');
 
-  // 6. Standard outbound auto-greeting with zero replies -> cold_or_no_reply
-  const coldRes = classifyBossThread({
-    messages: [
-      { direction: 'outgoing', text: '16:55 送达 你好，看过您的职位，觉得比较适合自己，希望有机会能和你相互进一步了解。谢谢' },
-    ],
-  });
-  assert.equal(coldRes.classification, 'cold_or_no_reply');
-  assert.equal(coldRes.isWarmLead, false);
+    // Call extractXhsLeadWithVision against mock local proxy returning markdown-fenced JSON with obfuscated email
+    let capturedAuth = null;
+    let capturedBody = null;
+    const extracted = await extractXhsLeadWithVision({
+      note: {
+        noteId: 'note-vlm-1',
+        publishedAt: '2026-12-08T08:00:00.000Z',
+        title: '上海急招 AI Agent 架构师',
+        desc: '详见海报图片',
+        author: '星途AI招聘',
+      },
+      topComments: [],
+      imageDataUrls: ['data:image/jpeg;base64,ZmFrZQ=='],
+      query: 'AI Agent 招聘',
+      visionConfig: cfg,
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'http://127.0.0.1:8317/v1/chat/completions');
+        capturedAuth = init.headers.authorization;
+        capturedBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content:
+                      '```json\n' +
+                      JSON.stringify({
+                        isRelevant: true,
+                        leadType: 'personal_ai_role',
+                        sourceTimestamp: '2026-12-08T08:00:00.000Z',
+                        companyName: '星途智能科技',
+                        contactName: '林女士',
+                        contactTitle: '技术招聘负责人',
+                        contactEmail: 'talent[at]xingtu-ai.com',
+                        contactWechat: 'XingTuAI2026',
+                        positionTitle: 'AI Agent 架构师',
+                        location: '上海·张江',
+                        salaryOrBudget: '45-70K·15薪',
+                        summary: '星途智能科技招聘上海 AI Agent 架构师，海报含投递邮箱。',
+                        confidence: 0.94,
+                      }) +
+                      '\n```',
+                  },
+                },
+              ],
+            }),
+        };
+      },
+    });
+
+    assert.equal(capturedAuth, 'Bearer sk-local-proxy-test-key-9999');
+    assert.equal(capturedBody.model, 'gemini-4-neon-xhigh');
+    assert.equal(extracted.isRelevant, true);
+    assert.equal(extracted.leadType, 'personal_ai_role');
+    assert.equal(extracted.companyName, '星途智能科技');
+    assert.equal(extracted.contactName, '林女士');
+    assert.equal(extracted.contactTitle, '技术招聘负责人');
+    assert.equal(extracted.contactEmail, 'talent@xingtu-ai.com');
+    assert.equal(extracted.contactWechat, 'XingTuAI2026');
+    assert.equal(extracted.positionTitle, 'AI Agent 架构师');
+    assert.equal(extracted.location, '上海·张江');
+    assert.equal(extracted.salaryOrBudget, '45-70K·15薪');
+    assert.equal(extracted.confidence, 0.94);
+
+    // Extra email de-obfuscation checks
+    const c = extractContactsFromText('hr#neuralforge.ai / jobs (at) agentlabs [dot] io / ceo @ enterprise-ai . cn');
+    assert.deepEqual(c.emails, ['hr@neuralforge.ai', 'jobs@agentlabs.io', 'ceo@enterprise-ai.cn']);
+    assert.equal(extractNoteImageUrls({ image_list: Array.from({ length: 7 }, (_, i) => ({ url_default: `https://x/${i}.jpg` })) }).length, 4);
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
-test('Boss Zhipin local collector: reads chat-threads + ledger + gate-decisions, dedupes, handles missing files gracefully', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'mdn-boss-test-'));
+test('Boss Zhipin timestamp parser & strict 14-day recency window reject 2026-03 and 2026-11-08 stale threads while keeping fresh Dec threads', async () => {
+  const refDate = new Date('2026-12-09T06:00:00.000Z'); // 2026-12-09 14:00 CST
+
+  // 1. Timestamp parsing accuracy
+  assert.equal(parseBossTimestamp('12月02日', '2026-12-08T05:24:01.164Z', refDate).slice(0, 10), '2026-12-02');
+  assert.equal(parseBossTimestamp('03月19日', '2026-03-23T07:53:59.605Z', refDate).slice(0, 10), '2026-03-19');
+  assert.equal(parseBossTimestamp('10-22 18:46', '2026-11-08T06:03:07.868Z', refDate).slice(0, 10), '2026-10-22');
+  assert.equal(parseBossTimestamp('昨天 12:08', '2026-12-07T03:56:45.878Z', refDate).slice(0, 10), '2026-12-06');
+  // Year boundary rollover: "12月28日" observed on 2026-01-05 must resolve to 2025-12-28!
+  assert.equal(parseBossTimestamp('12月28日', '2026-01-05T04:00:00.000Z', new Date('2026-01-05T04:00:00.000Z')).slice(0, 10), '2025-12-28');
+
+  // 2. Boss classification & UI guards
+  assert.equal(
+    classifyBossThread({
+      messages: [
+        { direction: 'incoming', text: '你这边的收费大概是怎样的' },
+        { direction: 'outgoing', text: '不好意思刚才没接到' },
+      ],
+    }).classification,
+    'warm_pricing_or_b2b',
+  );
+  assert.equal(
+    classifyBossThread({
+      messages: [
+        { direction: 'incoming', text: '您是否接受此工作地点? 新江湾城 暂不考虑可以接受' },
+        { direction: 'incoming', text: '有兴趣聊聊岗位吗？' },
+      ],
+    }).classification,
+    'warm_engaged',
+  );
+  assert.equal(parseBossConversationTitle('杨晨上海有色网招聘者').companyHint, '上海有色网');
+  assert.equal(parseBossConversationTitle('CHENXUN上海卓陟网络科技CEO').recruiterName, 'CHENXUN');
+
+  // 3. Full local directory test: chat-snapshot-latest.json + chat-threads.ndjson + ledger.json + gate-decisions.jsonl
+  const dir = await mkdtemp(join(tmpdir(), 'mdn-boss-v2-'));
   try {
     const objDir = join(dir, 'gate-decisions.jsonl.objects');
     await mkdir(objDir, { recursive: true });
 
-    // chat-threads.ndjson (includes one warm_pricing_or_b2b + one rejected + one malformed line)
+    // chat-snapshot-latest.json with fresh Dec 2 + Dec 1 + rejected Nov 29 + stale Nov 17
+    await writeFile(
+      join(dir, 'chat-snapshot-latest.json'),
+      JSON.stringify({
+        generatedAt: '2026-12-08T05:24:01.164Z',
+        buckets: {
+          replied: [
+            {
+              title: '阮琴艾沃格林咨询合伙人',
+              timeText: '11月29日',
+              observedAt: '2026-11-29T04:00:00.000Z',
+              status: 'replied',
+              preview: '11月29日 阮琴艾沃格林咨询合伙人 感谢您的投递，但是很抱歉我们正在寻找其他背景的候选人。祝您在BOSS直聘找到完美的工作机会！',
+            },
+            {
+              title: '傅女士上海圆盛HRBP',
+              timeText: '11月17日',
+              observedAt: '2026-11-17T04:00:00.000Z',
+              status: 'replied',
+              preview: '11月17日 傅女士上海圆盛HRBP 收到您的简历，我们会认真查看',
+            },
+          ],
+          no_reply: [
+            {
+              title: '韦女士零氪云人事总监',
+              timeText: '12月02日',
+              observedAt: '2026-12-02T04:00:00.000Z',
+              status: 'no_reply',
+              preview: '12月02日 韦女士零氪云人事总监 您的附件简历 Sonic-企业... 已发送给Boss点击查看附件',
+            },
+            {
+              title: '李女士VeevaHR',
+              timeText: '12月01日',
+              observedAt: '2026-12-01T04:00:00.000Z',
+              status: 'no_reply',
+              preview: '12月01日 李女士VeevaHR 对方已同意，您的附件简历已发送给对方',
+            },
+          ],
+          rejected: [
+            {
+              title: '袁先生拉拓科技招聘主管',
+              timeText: '11月26日',
+              observedAt: '2026-11-26T04:00:00.000Z',
+              status: 'rejected',
+              preview: '11月26日 袁先生拉拓科技招聘主管 [已读] 哦 那可能不太合适',
+            },
+          ],
+        },
+      }),
+      'utf8',
+    );
+
+    // chat-threads.ndjson: 1 stale Nov 8 thread + 1 fresh Dec 7 thread
     await writeFile(
       join(dir, 'chat-threads.ndjson'),
       [
         JSON.stringify({
           conversation_key: '王明珠观缪AD',
           conversation_title: '王明珠观缪AD',
-          message_key: 'm1',
+          message_key: 'old1',
           index: 0,
           direction: 'incoming',
-          text: '你这边的收费大概是怎样的',
-          captured_at: '2026-12-08T01:00:00Z',
+          text: '10-22 18:46 你这边的收费大概是怎样的',
+          captured_at: '2026-11-08T06:03:07.868Z',
         }),
         JSON.stringify({
-          conversation_key: '韩先生长城汽车招聘经理',
-          conversation_title: '韩先生长城汽车招聘经理',
-          message_key: 'm2',
+          conversation_key: '冯珍艳安慧兴人事',
+          conversation_title: '冯珍艳安慧兴人事',
+          message_key: 'fresh1',
           index: 0,
           direction: 'incoming',
-          text: '不好意思，不太合适哦',
-          captured_at: '2026-12-08T02:00:00Z',
+          text: '12-05 19:19 您好，我们是AI初创公司，正在组建核心技术团队，麻烦发一下简历',
+          captured_at: '2026-12-07T03:56:45.878Z',
         }),
-        '{broken json line',
       ].join('\n'),
       'utf8',
     );
 
-    // ledger.json with mega-sidebar containing duplicate rejected + new email request + active CEO thread
+    // ledger.json: stale March 2026 conversations (MUST BE EXCLUDED!) + restricted siteHealth + job lookup
     await writeFile(
       join(dir, 'ledger.json'),
       JSON.stringify({
-        updatedAt: '2026-12-08T10:00:00Z',
-        siteHealth: { status: 'restricted', reason: '访问受限', restrictedAt: '2026-12-08T19:04:01Z' },
+        updatedAt: '2026-12-08T19:04:01.102Z',
+        siteHealth: {
+          status: 'restricted',
+          reason: '访问受限',
+          restrictedAt: '2026-12-08T19:04:01.102Z',
+          updatedAt: '2026-12-08T19:04:01.102Z',
+        },
+        jobs: {
+          j1: {
+            company: '零氪云',
+            title: 'FDE前沿部署工程师-上海',
+            location: '上海·虹桥',
+            salary: '35-60K',
+            url: 'https://www.zhipin.com/job_detail/demo1.html',
+            updatedAt: '2026-12-02T01:00:00Z',
+          },
+        },
         conversations: {
-          '.chat-user:0:全部': {
-            id: '.chat-user:0:全部',
-            title: '全部',
-            preview:
-              '全部 未读 新招呼 仅沟通 更多 17:37 徐怡菲上海耀素创始人助理 谢谢！可以麻烦把过往项目经历（英文）一并发到邮箱吗？ 16:08 董女士美团HR 我们认真审阅了您的简历，但暂不完全匹配岗位情况。祝您在BOSS直聘找到更合适的机会！ 15:00 陈先生潜链科技CEO [送达] 不只是agent 经验 已经在开发 Harness Engineering 14:00 侯先生益海嘉里HR [已读] 你好，看过您的职位，觉得比较适合自己，希望有机会能和你相互进一步了解。谢谢 滚动加载更多',
-            updatedAt: '2026-12-08T10:00:00Z',
+          '.user-list-content li:2': {
+            title: '徐怡菲上海耀素创始人助理',
+            timeText: '03月19日',
+            preview: '03月19日 徐怡菲上海耀素创始人助理 谢谢！可以麻烦把过往项目经历一并发到邮箱吗？',
+            updatedAt: '2026-03-23T07:53:59.605Z',
+          },
+          '.user-list-content li:3': {
+            title: '陈先生潜链科技CEO',
+            timeText: '03月18日',
+            preview: '03月18日 陈先生潜链科技CEO [送达] 不只是agent 经验 已经在开发 Harness Engineering',
+            updatedAt: '2026-03-23T07:53:59.605Z',
           },
         },
       }),
       'utf8',
     );
 
-    // gate-decisions.jsonl + object store with high-ICP AI company
+    // gate-decisions.jsonl: 1 fresh Dec 8 + 1 stale Nov 1
     await writeFile(
-      join(objDir, 'snap-1.json'),
+      join(objDir, 'snap-fresh.json'),
       JSON.stringify({
-        url: 'https://www.zhipin.com/job_detail/abc.html',
-        input: {
-          title: 'AI Agent 架构师',
-          company: '星云智能科技',
-          location: '上海·浦东新区',
-          companySize: '100-499人',
-          stage: 'B轮',
-          recruiterTitle: 'CTO',
-          salaryText: '40-70K·15薪',
-          jdRef: 'jd-1',
-        },
+        url: 'https://www.zhipin.com/job_detail/fresh.html',
+        input: { title: 'AI Agent 架构师', company: '未来智能', location: '上海', salaryText: '40-65K', recruiterTitle: 'CTO' },
       }),
       'utf8',
     );
     await writeFile(
-      join(objDir, 'jd-1.json'),
-      JSON.stringify('负责企业级 AI Agent 从 0→1 架构设计，主导 MCP / Workflow / Tool Calling 与 Evaluation 评估体系落地。'),
-      'utf8',
-    );
-    await writeFile(
       join(dir, 'gate-decisions.jsonl'),
-      JSON.stringify({
-        decidedAt: '2026-12-08T08:00:00Z',
-        allow: true,
-        snapshotRef: 'snap-1',
-        identityKey: '星云智能科技::aiagent架构师',
-      }) + '\n',
+      [
+        JSON.stringify({ decidedAt: '2026-12-08T10:00:00Z', allow: true, snapshotRef: 'snap-fresh', identityKey: '未来智能::aiagent架构师' }),
+        JSON.stringify({ decidedAt: '2026-11-01T10:00:00Z', allow: true, snapshotRef: 'snap-fresh', identityKey: '旧公司::ai' }),
+      ].join('\n'),
       'utf8',
     );
 
-    const res = await collectBossLeads({ bossDataDir: dir, includeIcpCompanies: true });
+    const res = await collectBossLeads({ bossDataDir: dir, windowDays: 14, referenceDate: refDate });
     assert.equal(res.readOnly, true);
-    assert.equal(res.siteHealth.status, 'restricted');
-    assert.equal(res.counts.warm_pricing_or_b2b, 1);
-    assert.equal(res.counts.warm_resume_or_email, 1);
-    assert.equal(res.counts.warm_engaged, 1);
-    assert.equal(res.counts.rejected, 2);
-    assert.equal(res.counts.cold_or_no_reply, 1);
-    assert.equal(res.warmLeads.length, 3);
-    assert.equal(res.warmLeads[0].classification, 'warm_pricing_or_b2b');
-    assert.equal(res.warmLeads[1].classification, 'warm_resume_or_email');
-    assert.equal(res.icpCompanies.length, 1);
-    assert.equal(res.icpCompanies[0].company, '星云智能科技');
-    assert.equal(res.icpCompanies[0].hasExecutiveRecruiter, true);
-    assert.ok(res.icpCompanies[0].icpScore >= 80);
-    assert.ok(res.icpCompanies[0].jdPainPoints.length >= 2);
-    assert.ok(res.warnings.some((w) => w.includes('malformed')));
+    assert.equal(res.windowDays, 14);
+    assert.equal(res.warmLeads.length, 3); // 冯珍艳(Dec 5), 韦女士(Dec 2), 李女士(Dec 1)
+    assert.ok(res.warmLeads.some((l) => l.companyName === '零氪云' && l.positionTitle === 'FDE前沿部署工程师-上海'));
+    assert.ok(res.warmLeads.some((l) => l.companyName === 'Veeva'));
+    assert.ok(res.warmLeads.some((l) => l.companyName === '安慧兴'));
+    // Stale 2026-03, 2026-11-08, 2026-11-17 MUST be excluded!
+    assert.ok(!res.warmLeads.some((l) => l.conversationTitle.includes('王明珠')));
+    assert.ok(!res.warmLeads.some((l) => l.conversationTitle.includes('徐怡菲')));
+    assert.ok(!res.warmLeads.some((l) => l.conversationTitle.includes('陈先生潜链科技')));
+    assert.ok(!res.warmLeads.some((l) => l.conversationTitle.includes('傅女士')));
+    assert.equal(res.counts.excludedStaleWarm, 4); // 王明珠, 傅女士, 徐怡菲, 陈先生
+    assert.equal(res.icpCompanies.length, 1); // 未来智能 (old Nov 1 decision excluded!)
+    assert.equal(res.icpMeta.staleDecisionsExcluded, 1);
+    assert.ok(res.bossDataFreshnessAt >= '2026-12-08T19:04:01.102Z');
+    assert.match(res.bossPausedWarning, /访问受限/);
 
-    // Missing directory must degrade gracefully with zero throw
-    const emptyRes = await collectBossLeads({ bossDataDir: join(dir, 'nonexistent') });
-    assert.equal(emptyRes.warmLeads.length, 0);
-    assert.equal(emptyRes.icpCompanies.length, 0);
-    assert.ok(emptyRes.warnings.length >= 2);
+    // Verify every Boss lead has all 14 required structured top-level fields
+    for (const lead of [...res.warmLeads, ...res.icpCompanies]) {
+      for (const field of REQUIRED_TOP_LEVEL_LEAD_FIELDS) {
+        assert.ok(field in lead, `Boss lead missing required field: ${field}`);
+      }
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('XHS contact extraction & de-obfuscation + spam/bootcamp filtering + classification', () => {
-  const contacts = extractContactsFromText(
-    '简历请发 hr[at]acme-ai.com 或 talent#neuralforge.ai 或 jobs (at) agentlabs [dot] io，也可 ceo @ enterprise-ai . cn，加微：SonicLead88，忽略 demo@example.com 和 icon@2x.png',
-  );
-  assert.deepEqual(contacts.emails, [
-    'hr@acme-ai.com',
-    'talent@neuralforge.ai',
-    'jobs@agentlabs.io',
-    'ceo@enterprise-ai.cn',
-  ]);
-  assert.equal(contacts.wechatMentioned, true);
-  assert.deepEqual(contacts.wechatHandles, ['SonicLead88']);
-
-  // Spam / bootcamp filtering
-  assert.equal(
-    checkXhsSpamOrNonLead({
-      title: '0基础学AI Agent训练营，评论区回复666免费领取资料包！',
-      desc: '月入过万保就业',
-    }).filtered,
-    true,
-  );
-  assert.equal(
-    checkXhsSpamOrNonLead({
-      title: '26届求职求助：投了100份AI Agent简历被拒了求内推',
-      desc: '本人求职，求各位大佬捞一捞',
-    }).filtered,
-    true,
-  );
-  assert.equal(
-    checkXhsSpamOrNonLead({
-      title: '上海 AI Agent 工程师急招（35-60K）',
-      desc: '团队正在落地多智能体与 MCP 工具链，欢迎投递简历',
-    }).filtered,
-    false,
-  );
-
-  // Classification: company_b2b vs personal_ai_role
-  const b2b = classifyXhsLead({
-    title: '寻 AI 外包开发团队合作｜企业级 Agent 工作流定制',
-    desc: '甲方有明确预算，寻找靠谱的企业 AI 落地顾问 / 技术合作团队承接 POC 交付',
-    query: 'AI 外包 合作',
-  });
-  assert.equal(b2b.leadTrack, 'company_b2b');
-
-  const role = classifyXhsLead({
-    title: '急招 AI Agent 架构师 / 工程师 Base上海 40-70K',
-    desc: '全职社招，负责智能体系统架构，简历直投邮箱',
-    query: 'AI Agent 招聘',
-  });
-  assert.equal(role.leadTrack, 'personal_ai_role');
-
-  // WB_DFT image extraction
-  const urls = extractNoteImageUrls({
-    image_list: [
-      {
-        url_pre: 'https://cdn.example.net/pre1.jpg',
-        info_list: [
-          { image_scene: 'WB_PRV', url: 'https://cdn.example.net/prv1.jpg' },
-          { image_scene: 'WB_DFT', url: 'https://cdn.example.net/dft1.jpg' },
-        ],
-      },
-      { url_default: 'https://cdn.example.net/fallback2.jpg' },
-    ],
-  });
-  assert.deepEqual(urls, ['https://cdn.example.net/dft1.jpg', 'https://cdn.example.net/fallback2.jpg']);
-});
-
-test('XHS collector: mocked OCR extracts email embedded in carousel image, enforces 2-5s polite pacing & fails closed on CAPTCHA/risk', async () => {
-  // 1. Happy path with mocked OCR extracting an image-only email + polite delay check
+test('XHS collector: recency gate, Vision extraction, fail-closed CAPTCHA/429 stop & 2-5s polite pacing', async () => {
+  const refDate = new Date('2026-12-09T06:00:00.000Z');
   const sleeps = [];
-  const cliCalls = [];
+
   const res = await collectXhsLeads({
-    queries: ['AI Agent 招聘', 'AI 外包 合作'],
-    maxNotesPerQuery: 3,
-    sleepFn: async (ms) => {
-      sleeps.push(ms);
-    },
-    randomFn: () => 0.5, // 2000 + floor(0.5 * 3001) = 3500ms
+    queries: ['AI Agent 招聘'],
+    maxNotesPerQuery: 4,
+    windowDays: 14,
+    referenceDate: refDate,
+    sleepFn: async (ms) => sleeps.push(ms),
+    randomFn: () => 0.5,
+    imageLoader: async (urls) => ({ dataUrls: urls.map(() => 'data:image/jpeg;base64,ZmFrZQ=='), warnings: [] }),
     runXhsCli: async (args) => {
-      cliCalls.push(args);
-      if (args[0] === 'search' && args[1] === 'AI Agent 招聘') {
-        return {
-          ok: true,
-          exitCode: 0,
-          data: {
-            items: [
-              { id: 'note-spam', note_card: { display_title: 'AI Agent训练营0基础转行速成班', user: { nickname: '卖课号' } } },
-              { id: 'note-ocr-1', xsec_token: 'tok1', note_card: { display_title: '上海AI Agent工程师直招，岗位详情看图', user: { nickname: '星途AI招聘' } } },
-            ],
-          },
-        };
-      }
-      if (args[0] === 'search' && args[1] === 'AI 外包 合作') {
-        return {
-          ok: true,
-          exitCode: 0,
-          data: {
-            items: [
-              { id: 'note-b2b-1', xsec_token: 'tok2', note_card: { display_title: '寻找企业AI外包合作团队，有预算', user: { nickname: '甲方负责人' } } },
-            ],
-          },
-        };
-      }
-      if (args[0] === 'read' && args[1] === 'note-ocr-1') {
-        return {
-          ok: true,
-          exitCode: 0,
-          data: {
-            items: [
-              {
-                id: 'note-ocr-1',
-                note_card: {
-                  title: '上海AI Agent工程师直招，岗位详情看图',
-                  desc: '公司：星途智能科技，急招 AI Agent 架构师，投递方式见配图！',
-                  user: { nickname: '星途AI招聘' },
-                  interact_info: { liked_count: '25', comment_count: '0' },
-                  image_list: [
-                    { info_list: [{ image_scene: 'WB_DFT', url: 'https://img.example.invalid/jd-card.jpg' }] },
-                  ],
-                },
-              },
-            ],
-          },
-        };
-      }
-      if (args[0] === 'read' && args[1] === 'note-b2b-1') {
-        return {
-          ok: true,
-          exitCode: 0,
-          data: {
-            items: [
-              {
-                id: 'note-b2b-1',
-                note_card: {
-                  title: '寻找企业AI外包合作团队，有预算',
-                  desc: '甲方寻 AI 落地咨询与工作流定制合作团队，欢迎私信或评论对接。',
-                  user: { nickname: '甲方负责人' },
-                  interact_info: { liked_count: '12', comment_count: '0' },
-                  image_list: [],
-                },
-              },
-            ],
-          },
-        };
-      }
-      return { ok: true, exitCode: 0, data: {} };
-    },
-    ocrRunner: async (urls) => {
-      assert.deepEqual(urls, ['https://img.example.invalid/jd-card.jpg']);
-      return {
-        available: true,
-        skipped: false,
-        imagesProcessed: 1,
-        texts: ['星途智能科技\nAI Agent 工程师 40-65K\n投递邮箱：recruit[at]xingtu-ai.com'],
-        joinedText: '星途智能科技\nAI Agent 工程师 40-65K\n投递邮箱：recruit[at]xingtu-ai.com',
-        warnings: [],
-      };
-    },
-  });
-
-  assert.equal(res.failClosed, false);
-  assert.equal(res.xhsDmSupportedByCli, false);
-  assert.equal(res.counts.filteredOut, 1); // note-spam pre-filtered before read!
-  assert.equal(res.counts.notesRead, 2);
-  assert.equal(res.counts.ocrImagesProcessed, 1);
-  assert.equal(res.counts.ocrEmailHitCount, 1);
-  assert.equal(res.leads.length, 2);
-  assert.ok(sleeps.length >= 2);
-  assert.ok(sleeps.every((ms) => ms >= 2000 && ms <= 5000));
-
-  const ocrLead = res.leads.find((l) => l.noteId === 'note-ocr-1');
-  assert.ok(ocrLead);
-  assert.equal(ocrLead.leadTrack, 'personal_ai_role');
-  assert.deepEqual(ocrLead.extractedEmails, ['recruit@xingtu-ai.com']);
-  assert.deepEqual(ocrLead.emailsFromOcr, ['recruit@xingtu-ai.com']);
-
-  const b2bLead = res.leads.find((l) => l.noteId === 'note-b2b-1');
-  assert.ok(b2bLead);
-  assert.equal(b2bLead.leadTrack, 'company_b2b');
-  assert.deepEqual(b2bLead.extractedEmails, []);
-
-  // 2. Fail-closed immediately on CAPTCHA / verification_required / 429 — ZERO subsequent calls!
-  const failCalls = [];
-  const fcRes = await collectXhsLeads({
-    queries: ['AI Agent 招聘', 'AI 外包 合作'],
-    maxNotesPerQuery: 5,
-    skipOcr: true,
-    sleepFn: async () => {},
-    runXhsCli: async (args) => {
-      failCalls.push(args);
       if (args[0] === 'search') {
         return {
           ok: true,
           exitCode: 0,
           data: {
             items: [
-              { id: 'n1', note_card: { display_title: 'AI Agent 招聘' } },
-              { id: 'n2', note_card: { display_title: 'AI 架构师 招聘' } },
+              { id: 'note-stale', note_card: { display_title: '半年前AI招聘' } },
+              { id: 'note-fresh-b2b', xsec_token: 't1', note_card: { display_title: '寻找企业AI Agent外包合作团队' } },
+              { id: 'note-irrelevant', xsec_token: 't2', note_card: { display_title: 'AI行业趋势讨论' } },
             ],
           },
         };
       }
-      if (args[0] === 'read' && args[1] === 'n1') {
+      if (args[0] === 'read' && args[1] === 'note-stale') {
         return {
-          ok: false,
-          exitCode: 1,
-          errorCode: 'verification_required',
-          errorMessage: '安全验证 / CAPTCHA required (461)',
+          ok: true,
+          exitCode: 0,
+          data: {
+            items: [{ id: 'note-stale', note_card: { title: '半年前AI招聘', desc: '招人', time: Date.parse('2026-10-01T00:00:00Z'), image_list: [] } }],
+          },
         };
       }
-      throw new Error(`Should have stopped fail-closed before calling: ${args.join(' ')}`);
+      if (args[0] === 'read' && args[1] === 'note-fresh-b2b') {
+        return {
+          ok: true,
+          exitCode: 0,
+          data: {
+            items: [
+              {
+                id: 'note-fresh-b2b',
+                note_card: {
+                  title: '寻找企业AI Agent外包合作团队',
+                  desc: '有明确项目预算，详细需求与联系邮箱见配图',
+                  time: Date.parse('2026-12-07T10:00:00Z'),
+                  user: { nickname: '云帆科技VP' },
+                  interact_info: { comment_count: '0' },
+                  image_list: [{ info_list: [{ image_scene: 'WB_DFT', url: 'https://img.example.invalid/b2b.jpg' }] }],
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (args[0] === 'read' && args[1] === 'note-irrelevant') {
+        return {
+          ok: true,
+          exitCode: 0,
+          data: {
+            items: [{ id: 'note-irrelevant', note_card: { title: 'AI行业趋势讨论', desc: '随便聊聊', time: Date.parse('2026-12-08T10:00:00Z'), image_list: [] } }],
+          },
+        };
+      }
+      return { ok: true, exitCode: 0, data: {} };
+    },
+    visionExtractor: async ({ note }) => {
+      if (note.noteId === 'note-irrelevant') {
+        return {
+          isRelevant: false,
+          leadType: 'irrelevant',
+          sourceTimestamp: note.publishedAt,
+          companyName: null,
+          contactName: null,
+          contactTitle: null,
+          contactEmail: null,
+          contactWechat: null,
+          positionTitle: null,
+          location: null,
+          salaryOrBudget: null,
+          summary: '非招聘非商业合作讨论帖',
+          confidence: 0.9,
+        };
+      }
+      return {
+        isRelevant: true,
+        leadType: 'company_b2b',
+        sourceTimestamp: note.publishedAt,
+        companyName: '云帆智能科技',
+        contactName: '周总',
+        contactTitle: 'VP',
+        contactEmail: 'biz@yunfan-ai.com',
+        contactWechat: 'YunFanVP88',
+        positionTitle: '企业级 AI Agent 工作流外包开发',
+        location: '上海',
+        salaryOrBudget: '30-50万项目预算',
+        summary: '云帆智能科技寻企业级 AI Agent 合作交付团队，配图提供商务邮箱。',
+        confidence: 0.93,
+      };
     },
   });
 
-  assert.equal(fcRes.failClosed, true);
-  assert.match(fcRes.stoppedReason, /verification_required/);
-  assert.equal(failCalls.length, 2); // Only search #1 + read n1; NEVER read n2 or search #2!
+  assert.equal(res.failClosed, false);
+  assert.equal(res.counts.excludedStaleCount, 1); // note-stale excluded before Vision!
+  assert.equal(res.counts.visionCalls, 2);
+  assert.equal(res.counts.visionEmailHits, 1);
+  assert.equal(res.leads.length, 1);
+  assert.equal(res.leads[0].contactEmail, 'biz@yunfan-ai.com');
+  assert.equal(res.leads[0].emailFromVisionImage, true);
+  assert.ok(sleeps.every((ms) => ms >= 2000 && ms <= 5000));
+  for (const field of REQUIRED_TOP_LEVEL_LEAD_FIELDS) {
+    assert.ok(field in res.leads[0], `XHS lead missing required field: ${field}`);
+  }
 
-  // 3. Non-macOS OCR graceful fallback
-  const fallbackOcr = await runMacOsVisionOcrOnImageUrls(['https://example.invalid/a.jpg'], {
-    platform: 'linux',
+  // Fail-closed immediately on verification_required
+  const calls = [];
+  const fc = await collectXhsLeads({
+    queries: ['AI Agent 招聘', 'AI 外包 合作'],
+    skipVision: true,
+    sleepFn: async () => {},
+    runXhsCli: async (args) => {
+      calls.push(args);
+      if (args[0] === 'search') return { ok: true, exitCode: 0, data: { items: [{ id: 'a', note_card: { display_title: 'AI招聘' } }, { id: 'b', note_card: { display_title: 'AI架构' } }] } };
+      return { ok: false, exitCode: 1, errorCode: 'verification_required', errorMessage: 'CAPTCHA required (461)' };
+    },
   });
-  assert.equal(fallbackOcr.available, false);
-  assert.equal(fallbackOcr.imagesProcessed, 0);
-  assert.ok(fallbackOcr.warnings.length === 1);
+  assert.equal(fc.failClosed, true);
+  assert.equal(calls.length, 2); // Stopped immediately after first failed read!
   assert.equal(computePoliteDelayMs(() => 0), 2000);
   assert.equal(computePoliteDelayMs(() => 0.999999), 5000);
-  assert.equal(detectXhsFailClosed({ ok: false, errorCode: 'not_authenticated' }).failClosed, true);
   assert.equal(detectXhsFailClosed({ ok: false, stderr: 'HTTP 429 Too Many Requests' }).failClosed, true);
 });
 
-test('End-to-end MDNCompany Tier-2 payload formatting, dedupe, PII guard & ZERO auto-send invariant', async () => {
-  const outDir = await mkdtemp(join(tmpdir(), 'mdn-social-e2e-'));
+test('Native MDNCompany Ontology (:4780) schema validation, dedupe, LinkCrmRelationships guard & Scenario Tier-2 apply (ZERO auto-send)', async () => {
+  // 1. Direct Ontology schema & runtime invariant validation checks
+  assert.ok(
+    validateOntologyActionPayload('LinkCrmRelationships', { person: { type: 'Person', id: 'person-1' } }).some((e) =>
+      /NEVER pass person without organizations/.test(e),
+    ),
+  );
+  assert.deepEqual(
+    validateOntologyActionPayload('LinkCrmRelationships', {
+      opportunity: { type: 'Opportunity', id: 'opp-1' },
+      primaryContact: { type: 'Person', id: 'person-1' },
+      organization: { type: 'Organization', id: 'org-1' },
+    }),
+    [],
+  );
+  assert.ok(
+    validateOntologyActionPayload('RegisterOrganization', { id: 'org-acc_bad', name: 'Bad', orgRole: 'prospect' }).some((e) =>
+      /reserved CRM prefix/.test(e),
+    ),
+  );
+
+  const outDir = await mkdtemp(join(tmpdir(), 'mdn-ont-apply-'));
   try {
     const outJson = join(outDir, 'leads.json');
     const outMd = join(outDir, 'leads.md');
 
-    const gatewayCalls = [];
+    const executedCalls = [];
     const mockFetch = async (url, init) => {
-      gatewayCalls.push({ url: String(url), method: init?.method || 'GET', body: init?.body });
-      if (String(url).endsWith('/health')) {
-        return { status: 200, text: async () => JSON.stringify({ status: 'ok' }) };
-      }
-      if (String(url).endsWith('/ontology/query')) {
-        const req = JSON.parse(init.body);
-        if (req.query.type === 'Organization') {
-          return {
-            status: 200,
-            text: async () =>
-              JSON.stringify({
-                items: [{ ref: { type: 'Organization', id: 'org-xingtu' }, properties: { id: 'org-xingtu', name: '星途智能科技' } }],
-              }),
-          };
-        }
-        return { status: 200, text: async () => JSON.stringify({ items: [] }) };
-      }
-      throw new Error(`Unexpected gateway write in dry-run: ${url}`);
-    };
-
-    const report = await collectSocialJobLeads({
-      mode: 'dry-run',
-      channels: ['boss', 'xhs'],
-      gatewayUrl: 'http://127.0.0.1:4780',
-      gatewayExplicit: true,
-      token: 'test-token-not-real',
-      fetchImpl: mockFetch,
-      outputJsonPath: outJson,
-      outputMdPath: outMd,
-      bossCollector: async () => ({
-        channel: 'boss_zhipin',
-        readOnly: true,
-        siteHealth: { status: 'restricted', reason: '访问受限' },
-        counts: { totalThreadsScanned: 2, warm_pricing_or_b2b: 1, warm_resume_or_email: 0, warm_engaged: 0, rejected: 1, cold_or_no_reply: 0 },
-        warmLeads: [
-          {
-            sourceChannel: 'boss_zhipin',
-            conversationKey: '王明珠观缪AD',
-            conversationTitle: '王明珠观缪AD',
-            company: '观缪',
-            recruiterTitle: 'AD',
-            classification: 'warm_pricing_or_b2b',
-            priority: 'high',
-            leadTrack: 'company_b2b',
-            reason: 'Incoming pricing inquiry',
-            latestAt: '2026-12-08T05:00:00Z',
-            extractedEmails: [],
-            wechatShared: false,
-            wechatHandles: [],
-            lastMessageSnippet: '你这边的收费大概是怎样的',
-          },
-        ],
-        icpCompanies: [],
-        warnings: [],
-      }),
-      xhsCollector: async () => ({
-        channel: 'xiaohongshu',
-        readOnly: true,
-        xhsDmSupportedByCli: false,
-        failClosed: false,
-        stoppedReason: null,
-        counts: {
-          queriesExecuted: 1,
-          notesScanned: 2,
-          notesRead: 2,
-          commentsFetched: 0,
-          ocrImagesProcessed: 1,
-          ocrEmailHitCount: 1,
-          qualifiedLeads: 2,
-          company_b2b: 1,
-          personal_ai_role: 1,
-          withEmail: 1,
-          filteredOut: 0,
-        },
-        leads: [
-          {
-            sourceChannel: 'xiaohongshu',
-            noteId: 'note-role-1',
-            noteUrl: 'https://www.xiaohongshu.com/explore/note-role-1',
-            title: 'AI Agent 架构师招聘',
-            author: '星途HR',
-            company: '星途智能科技',
-            roleOrNeed: 'AI Agent 架构师',
-            leadTrack: 'personal_ai_role',
-            confidence: 88,
-            classificationReason: 'role match',
-            extractedEmails: ['recruit@xingtu-ai.com'],
-            emailsFromOcr: ['recruit@xingtu-ai.com'],
-            wechatMentioned: false,
-            wechatHandles: [],
-          },
-          {
-            sourceChannel: 'xiaohongshu',
-            noteId: 'note-b2b-noemail',
-            noteUrl: 'https://www.xiaohongshu.com/explore/note-b2b-noemail',
-            title: '寻找企业AI外包合作团队',
-            author: '某甲方',
-            company: '云帆数科',
-            roleOrNeed: '企业AI外包合作',
-            leadTrack: 'company_b2b',
-            confidence: 85,
-            classificationReason: 'b2b match',
-            extractedEmails: [],
-            emailsFromOcr: [],
-            wechatMentioned: true,
-            wechatHandles: ['YunFanAI2026'],
-          },
-        ],
-        warnings: [],
-      }),
-    });
-
-    assert.equal(report.status, 'ok');
-    assert.equal(report.governance.tier, 'tier2_hitl');
-    assert.equal(report.governance.autoSendEnabled, false);
-    assert.equal(report.governance.bossNetworkRequests, 0);
-    assert.equal(report.governance.xhsDmSupportedByCli, false);
-    assert.equal(report.gatewayConnected, true);
-    assert.equal(report.appliedActions.length, 0);
-    assert.equal(report.leads.length, 3);
-
-    // Every single lead MUST be strictly Tier-2 draft with autoSend=false & pass PII guard
-    for (const lead of report.leads) {
-      const disp = lead.payloads.externalDispatchDraft;
-      assert.equal(disp.governanceTier, 'tier2_hitl');
-      assert.equal(disp.status, 'draft');
-      assert.equal(disp.autoSend, false);
-      assert.equal(disp.requiresHumanApproval, true);
-      assert.notEqual(disp.operation, 'mail_send');
-      assert.notEqual(disp.operation, 'im_send');
-    }
-
-    // Verify Boss B2B lead uses ManDoNothing / Operation Front intro & manual_boss_reply
-    const bossLead = report.leads.find((l) => l.sourceChannel === 'boss_zhipin');
-    assert.equal(bossLead.outreachChannel, 'manual_boss_reply');
-    assert.match(bossLead.payloads.proposeOutreachFollowUp.draftBody, /ManDoNothing/);
-    assert.match(bossLead.payloads.proposeOutreachFollowUp.draftBody, /Operation Front/);
-
-    // Verify XHS email lead matched existing MDN Organization + noted missing CV PDF path + masked email
-    const xhsEmailLead = report.leads.find((l) => l.noteUrl?.includes('note-role-1'));
-    assert.equal(xhsEmailLead.outreachChannel, 'email');
-    assert.equal(xhsEmailLead.matchedOrganizationId, 'org-xingtu');
-    assert.equal(xhsEmailLead.dedupeStatus, 'matched_existing_org');
-    assert.match(xhsEmailLead.cvAttachmentNotice, /PDF CV 路径尚未配置/);
-    assert.deepEqual(xhsEmailLead.contactsSummary.emailsFromOcrMasked, [maskEmailForSanitizedReport('recruit@xingtu-ai.com')]);
-
-    // Verify XHS non-email lead routes to manual_xhs_dm_or_comment and explicitly states CLI lacks web DM
-    const xhsManualLead = report.leads.find((l) => l.noteUrl?.includes('note-b2b-noemail'));
-    assert.equal(xhsManualLead.outreachChannel, 'manual_xhs_dm_or_comment');
-    assert.match(xhsManualLead.channelNotice, /不支持小红书网页私信/);
-
-    // Verify zero PII leakage in written JSON and Markdown files
-    const jsonContent = await readFile(outJson, 'utf8');
-    const mdContent = await readFile(outMd, 'utf8');
-    assertNoSensitiveLeakage(JSON.parse(jsonContent), 'written_json_report');
-    assertNoSensitiveLeakage(mdContent, 'written_md_report');
-    assert.ok(!jsonContent.includes('recruit@xingtu-ai.com'));
-    assert.ok(!jsonContent.includes('YunFanAI2026'));
-
-    // Verify gateway was ONLY queried read-only (zero /ontology/actions calls in dry-run)
-    assert.ok(gatewayCalls.every((c) => !c.url.includes('/ontology/actions')));
-
-    // Verify CLI parser defaults & flags
-    const parsed = parseCliArgs(['--channels', 'boss,xhs', '--max-notes-per-query', '5', '--skip-ocr', '--no-include-icp-companies']);
-    assert.equal(parsed.mode, 'dry-run');
-    assert.deepEqual(parsed.channels, ['boss', 'xhs']);
-    assert.equal(parsed.maxNotesPerQuery, 5);
-    assert.equal(parsed.skipOcr, true);
-    assert.equal(parsed.includeIcpCompanies, false);
-
-    // Direct helper smoke check
-    const rawDraft = buildOutreachDraft({
-      sourceChannel: 'xiaohongshu',
-      leadTrack: 'personal_ai_role',
-      company: 'TestCo',
-      roleOrNeed: 'AI Agent Engineer',
-      extractedEmails: ['hr@testco.ai'],
-    });
-    assert.equal(rawDraft.autoSend, false);
-    assert.equal(rawDraft.outreachChannel, 'email');
-    assert.ok(parseMegaSidebarPreview('10:00 张三测试公司CEO [已读] 可以合作').length === 1);
-    const singlePayload = buildMdnLeadPayloads({
-      sourceChannel: 'xiaohongshu',
-      leadKind: 'xhs_post',
-      noteId: 'abc',
-      company: 'TestCo',
-      roleOrNeed: 'AI Agent',
-      leadTrack: 'company_b2b',
-      extractedEmails: [],
-    });
-    assert.equal(singlePayload.payloads.externalDispatchDraft.governanceTier, 'tier2_hitl');
-  } finally {
-    await rm(outDir, { recursive: true, force: true });
-  }
-});
-
-test('Offline dry-run makes ZERO gateway requests; opt-in --apply stages only SubmitCrmSalesSignal and skips existing intake duplicates', async () => {
-  // 1. Offline dry-run must never touch gateway/fetch
-  const offlineReport = await collectSocialJobLeads({
-    mode: 'dry-run',
-    channels: ['boss'],
-    fetchImpl: async () => {
-      throw new Error('Default dry-run must not perform any HTTP requests to MDNCompany gateway');
-    },
-    bossCollector: async () => ({
-      channel: 'boss_zhipin',
-      readOnly: true,
-      counts: { totalThreadsScanned: 1, warm_pricing_or_b2b: 1, warm_resume_or_email: 0, warm_engaged: 0, rejected: 0, cold_or_no_reply: 0 },
-      warmLeads: [
-        {
-          sourceChannel: 'boss_zhipin',
-          conversationKey: '测试公司CEO',
-          conversationTitle: '测试公司CEO',
-          company: '测试公司',
-          recruiterTitle: 'CEO',
-          classification: 'warm_pricing_or_b2b',
-          priority: 'high',
-          leadTrack: 'company_b2b',
-          reason: 'pricing',
-          extractedEmails: [],
-          wechatShared: false,
-          wechatHandles: [],
-          lastMessageSnippet: '报价多少',
-        },
-      ],
-      icpCompanies: [],
-      warnings: [],
-    }),
-  });
-  assert.equal(offlineReport.gatewayConnected, false);
-  assert.equal(offlineReport.leads.length, 1);
-
-  // 2. Opt-in --apply stages ONLY SubmitCrmSalesSignal for matched orgs & skips duplicates
-  const existingSourceId = buildMdnLeadPayloads({
-    sourceChannel: 'boss_zhipin',
-    leadKind: 'boss_warm_reply',
-    conversationKey: '重复客户CEO',
-    conversationTitle: '重复客户CEO',
-    company: '重复客户',
-    leadTrack: 'company_b2b',
-    extractedEmails: [],
-  }).sourceId;
-
-  const invokedActions = [];
-  const applyReport = await collectSocialJobLeads({
-    mode: 'apply',
-    channels: ['boss'],
-    gatewayUrl: 'http://127.0.0.1:4780',
-    gatewayExplicit: true,
-    token: 'test-token-apply',
-    fetchImpl: async (url, init) => {
-      if (String(url).endsWith('/health')) return { status: 200, text: async () => '{"status":"ok"}' };
-      if (String(url).endsWith('/ontology/query')) {
+      const u = String(url);
+      if (u.endsWith('/health')) return { status: 200, text: async () => '{"status":"ok"}' };
+      if (u.endsWith('/ontology/query')) {
         const q = JSON.parse(init.body).query;
         if (q.type === 'Organization') {
           return {
             status: 200,
             text: async () =>
               JSON.stringify({
-                items: [
-                  { ref: { type: 'Organization', id: 'org-matched' }, properties: { id: 'org-matched', name: '测试公司' } },
-                  { ref: { type: 'Organization', id: 'org-dup' }, properties: { id: 'org-dup', name: '重复客户' } },
-                ],
+                items: [{ ref: { type: 'Organization', id: 'org-existing-yunfan' }, properties: { id: 'org-existing-yunfan', name: '云帆智能科技' } }],
               }),
           };
         }
-        if (q.type === 'CommunicationIntake') {
+        if (q.type === 'Person') {
+          // Generic honorific at an UNRELATED org MUST NOT falsely match a lead at a different org!
           return {
             status: 200,
             text: async () =>
               JSON.stringify({
-                items: [{ ref: { type: 'CommunicationIntake', id: 'ci-1' }, properties: { sourceId: existingSourceId } }],
+                items: [
+                  { ref: { type: 'Person', id: 'person-other-org' }, properties: { id: 'person-other-org', name: '冯珍艳', organizationId: 'org-unrelated' } },
+                ],
               }),
           };
         }
         return { status: 200, text: async () => '{"items":[]}' };
       }
-      if (String(url).endsWith('/ontology/actions')) {
+      if (u.endsWith('/ontology/scenarios')) {
         const body = JSON.parse(init.body);
-        invokedActions.push(body);
-        return { status: 200, text: async () => '{"type":"Evidence","id":"ev-1"}' };
+        executedCalls.push({ endpoint: '/ontology/scenarios', body });
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-test-1', revision: 1 }) };
       }
-      throw new Error(`Unexpected URL: ${url}`);
-    },
-    bossCollector: async () => ({
-      channel: 'boss_zhipin',
-      readOnly: true,
-      counts: { totalThreadsScanned: 2, warm_pricing_or_b2b: 2, warm_resume_or_email: 0, warm_engaged: 0, rejected: 0, cold_or_no_reply: 0 },
-      warmLeads: [
-        {
-          sourceChannel: 'boss_zhipin',
-          conversationKey: '测试公司CEO',
-          conversationTitle: '测试公司CEO',
-          company: '测试公司',
-          recruiterTitle: 'CEO',
-          classification: 'warm_pricing_or_b2b',
-          priority: 'high',
-          leadTrack: 'company_b2b',
-          reason: 'pricing',
-          extractedEmails: [],
-          wechatShared: false,
-          wechatHandles: [],
-          lastMessageSnippet: '报价多少',
-        },
-        {
-          sourceChannel: 'boss_zhipin',
-          conversationKey: '重复客户CEO',
-          conversationTitle: '重复客户CEO',
-          company: '重复客户',
-          recruiterTitle: 'CEO',
-          classification: 'warm_pricing_or_b2b',
-          priority: 'high',
-          leadTrack: 'company_b2b',
-          reason: 'pricing',
-          extractedEmails: [],
-          wechatShared: false,
-          wechatHandles: [],
-          lastMessageSnippet: '报价多少',
-        },
-      ],
-      icpCompanies: [],
-      warnings: [],
-    }),
-  });
+      if (u.includes('/ontology/scenarios/scen-test-1')) {
+        return { status: 200, text: async () => JSON.stringify({ id: 'scen-test-1', revision: 2 }) };
+      }
+      if (u.endsWith('/ontology/actions')) {
+        const body = JSON.parse(init.body);
+        executedCalls.push({ endpoint: '/ontology/actions', action: body.action, scenarioId: body.scenarioId ?? null, input: body.input });
+        return { status: 200, text: async () => JSON.stringify({ ok: true, id: body.input?.id || 'ok' }) };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
 
-  assert.equal(applyReport.appliedActions.length, 1);
-  assert.equal(invokedActions.length, 1);
-  assert.equal(invokedActions[0].action, 'SubmitCrmSalesSignal');
-  assert.equal(applyReport.appliedActions[0].autoSent, false);
+    const sampleBossLead = {
+      sourceTimestamp: '2026-12-07T03:56:45.878Z',
+      sourceChannel: 'boss_zhipin',
+      sourceUrl: 'https://www.zhipin.com/job_detail/ahx.html',
+      companyName: '北京安慧兴智能科技',
+      contactName: '冯珍艳',
+      contactTitle: '招聘专员',
+      contactEmail: null,
+      contactWechat: null,
+      positionTitle: 'AI 核心技术架构师',
+      leadType: 'personal_ai_role',
+      intentSignal: 'warm_resume_or_email',
+      location: '北京',
+      salaryOrBudget: '40-65K',
+      summary: '北京安慧兴智能科技正在组建核心技术团队，已同意查看简历。',
+      confidence: 0.9,
+      conversationKey: '冯珍艳安慧兴人事',
+    };
 
-  // Regression guards from live dry-run inspection:
-  // 1. Both occurrences of shared Boss WeChat ID are redacted
-  const redacted = desensitizeLeadText('AIXKDZMM 顾先生的微信号 AIXKDZMM 复制微信号', 200, '', ['AIXKDZMM']);
-  assert.ok(!redacted.includes('AIXKDZMM'), `Expected WeChat handle fully redacted, got: ${redacted}`);
-  // 2. 2-char Chinese name before city prefix does not clip city name
-  assert.equal(parseBossConversationTitle('杨晨上海有色网招聘者').companyHint, '上海有色网');
-  assert.equal(parseBossConversationTitle('李冉海南中安赋集团招聘者').companyHint, '海南中安赋集团');
-  // 3. Outsourcing buyer query classifies as company_b2b
-  assert.equal(
-    classifyXhsLead({ title: '求推荐可以承接AI项目的公司或个人外包', desc: '有实际项目外包预算', query: 'AI 外包 合作' }).leadTrack,
-    'company_b2b',
-  );
+    const sampleXhsLead = {
+      sourceTimestamp: '2026-12-08T08:00:00.000Z',
+      sourceChannel: 'xiaohongshu',
+      sourceUrl: 'https://www.xiaohongshu.com/explore/6b0508fd000000002b00794f',
+      companyName: '云帆智能科技', // Already exists in live :4780 -> MUST NOT re-create Organization!
+      contactName: '周总',
+      contactTitle: 'VP',
+      contactEmail: 'biz@yunfan-ai.com',
+      contactWechat: 'YunFanVP88',
+      positionTitle: '企业级 AI Agent 定制落地合作',
+      leadType: 'company_b2b',
+      intentSignal: 'xhs_b2b_inquiry',
+      location: '上海',
+      salaryOrBudget: '30-50万',
+      summary: '云帆智能科技寻求 AI Agent 外包与技术落地合作伙伴。',
+      confidence: 0.94,
+      noteId: '6b0508fd000000002b00794f',
+      visionModel: 'gemini-4-neon-xhigh',
+      emailFromVisionImage: true,
+    };
+
+    // 2. Run --dry-run first -> verify ZERO mutations, live dedupe works, and ZERO schema errors
+    const dryReport = await collectSocialJobLeads({
+      mode: 'dry-run',
+      channels: ['boss', 'xhs'],
+      windowDays: 14,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'test-op-token',
+      fetchImpl: mockFetch,
+      outputJsonPath: outJson,
+      outputMdPath: outMd,
+      bossCollector: async () => ({
+        channel: 'boss_zhipin',
+        readOnly: true,
+        windowDays: 14,
+        bossDataFreshnessAt: '2026-12-08T19:04:01.102Z',
+        bossPausedWarning: 'paused',
+        excludedStaleCount: 5,
+        counts: { totalThreadsScanned: 6 },
+        warmLeads: [sampleBossLead],
+        icpCompanies: [],
+        warnings: [],
+      }),
+      xhsCollector: async () => ({
+        channel: 'xiaohongshu',
+        readOnly: true,
+        visionModel: 'gemini-4-neon-xhigh',
+        failClosed: false,
+        stoppedReason: null,
+        counts: { queriesExecuted: 1, notesScanned: 1, notesRead: 1, visionCalls: 1, visionImagesSent: 2, visionEmailHits: 1, excludedStaleCount: 0, filteredOut: 0 },
+        leads: [sampleXhsLead],
+        warnings: [],
+      }),
+    });
+
+    assert.equal(dryReport.status, 'ok');
+    assert.equal(dryReport.gatewayConnected, true);
+    assert.equal(dryReport.ontologyPlan.schemaValidationErrorCount, 0, JSON.stringify(dryReport.ontologyPlan.schemaValidationErrors));
+    assert.equal(dryReport.ontologyPlan.organizationsToCreate, 1); // Only 安慧兴! 云帆智能科技 matched existing org!
+    assert.equal(dryReport.ontologyPlan.personsToCreate, 2);
+    assert.equal(dryReport.ontologyPlan.opportunitiesPlanned, 2);
+    assert.equal(dryReport.ontologyPlan.linksPlanned, 2);
+    assert.equal(dryReport.ontologyPlan.signalsPlanned, 1); // B2B lead
+    assert.equal(dryReport.ontologyPlan.evidencesPlanned, 2);
+    assert.equal(dryReport.ontologyPlan.outreachThreadsPlanned, 2);
+    assert.equal(dryReport.ontologyPlan.outreachProposalsPlanned, 2);
+    assert.equal(executedCalls.length, 0); // ZERO writes in dry-run!
+
+    // Check Markdown table columns & masked contact display
+    const md = await readFile(outMd, 'utf8');
+    assert.match(md, /\| 时间 \| 渠道 \| 公司 \| 联系人 \| Email\/微信 \| 职位\/需求 \| 拟写入 MDNCompany 本体动作 \|/);
+    assert.ok(md.includes(maskEmailForSanitizedReport('biz@yunfan-ai.com')));
+    assert.ok(!md.includes('biz@yunfan-ai.com'));
+    assert.ok(!md.includes('YunFanVP88'));
+    assert.ok(renderMarkdownReport(dryReport).includes('RegisterOrganization'));
+
+    // 3. Run --apply -> verify full governed Ontology execution & Scenario Tier-2 staging (ZERO auto-send!)
+    const applyReport = await collectSocialJobLeads({
+      mode: 'apply',
+      channels: ['boss', 'xhs'],
+      windowDays: 14,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'test-op-token',
+      fetchImpl: mockFetch,
+      bossCollector: async () => ({
+        channel: 'boss_zhipin',
+        readOnly: true,
+        windowDays: 14,
+        excludedStaleCount: 0,
+        counts: { totalThreadsScanned: 1 },
+        warmLeads: [sampleBossLead],
+        icpCompanies: [],
+        warnings: [],
+      }),
+      xhsCollector: async () => ({
+        channel: 'xiaohongshu',
+        readOnly: true,
+        visionModel: 'gemini-4-neon-xhigh',
+        failClosed: false,
+        stoppedReason: null,
+        counts: { queriesExecuted: 1, notesScanned: 1, notesRead: 1, visionCalls: 1, visionImagesSent: 2, visionEmailHits: 1, excludedStaleCount: 0, filteredOut: 0 },
+        leads: [sampleXhsLead],
+        warnings: [],
+      }),
+    });
+
+    assert.equal(applyReport.applyErrors.length, 0);
+    const actionNames = executedCalls.filter((c) => c.endpoint === '/ontology/actions').map((c) => c.action);
+    assert.ok(actionNames.includes('RegisterOrganization'));
+    assert.ok(actionNames.includes('RegisterPerson'));
+    assert.ok(actionNames.includes('RecordOpportunity'));
+    assert.ok(actionNames.includes('LinkCrmRelationships'));
+    assert.ok(actionNames.includes('SubmitCrmSalesSignal'));
+    assert.ok(actionNames.includes('RecordEvidence'));
+    assert.ok(actionNames.includes('UpsertOutreachThread'));
+    assert.ok(actionNames.includes('ProposeOutreachFollowUp'));
+    assert.ok(actionNames.includes('SubmitScenarioReviewForMerge'));
+
+    // Ensure EVERY ProposeOutreachFollowUp was staged inside a Scenario (never live auto-send!)
+    const proposeCalls = executedCalls.filter((c) => c.action === 'ProposeOutreachFollowUp');
+    assert.equal(proposeCalls.length, 2);
+    for (const p of proposeCalls) {
+      assert.equal(p.scenarioId, 'scen-test-1');
+      assert.notEqual(p.input.dispatchOperation, 'mail_send');
+      assert.notEqual(p.input.dispatchOperation, 'im_send');
+    }
+
+    // Ensure LinkCrmRelationships NEVER passed `person` without `organizations`
+    for (const l of executedCalls.filter((c) => c.action === 'LinkCrmRelationships')) {
+      assert.equal(l.input.person, undefined);
+      assert.ok(l.input.opportunity && l.input.primaryContact);
+    }
+
+    // Verify all applied records confirm autoSent=false
+    assert.ok(applyReport.appliedActions.every((a) => a.autoSent === false));
+
+    // Verify RecordEvidence preserves full provenance metadata
+    const evCall = executedCalls.find((c) => c.action === 'RecordEvidence' && c.input.sourceSystem === 'xiaohongshu');
+    const evNotes = JSON.parse(evCall.input.notes);
+    assert.equal(evNotes.contactEmail, 'biz@yunfan-ai.com');
+    assert.equal(evNotes.visionModel, 'gemini-4-neon-xhigh');
+    assert.equal(evNotes.sourceTimestamp, '2026-12-08T08:00:00.000Z');
+
+    // Verify CLI parser & WeChat redaction helper
+    const cli = parseCliArgs(['--window-days', '14', '--max-notes-per-query', '5', '--vision-model', 'gemini-4-neon-xhigh', '--offline']);
+    assert.equal(cli.windowDays, 14);
+    assert.equal(cli.maxNotesPerQuery, 5);
+    assert.equal(cli.visionModel, 'gemini-4-neon-xhigh');
+    assert.equal(cli.offline, true);
+    assert.ok(!desensitizeLeadText('AIXKDZMM 顾先生的微信号 AIXKDZMM', 200, '', ['AIXKDZMM']).includes('AIXKDZMM'));
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
 });

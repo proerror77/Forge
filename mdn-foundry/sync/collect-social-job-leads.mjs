@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 /**
- * Dual-Channel Social & Job Leads Collector -> MDNCompany Tier-2 Lead Intake & Approval-Gated Outreach Pipeline.
+ * Dual-Channel Social & Job Leads Collector (v2) -> Native MDNCompany Ontology (:4780)
+ * Governed Intake & Tier-2 Approval-Gated Outreach Pipeline.
  *
  * Channels:
- *   - `boss`: 100% READ-ONLY local collector reading ~/Library/Application Support/boss-auto-zhipin/data/
+ *   - `boss`: 100% READ-ONLY local collector reading chat-snapshot-latest.json, chat-threads.ndjson,
+ *             ledger.json, and gate-decisions.jsonl (+ objects) under --boss-data-dir
  *             (ZERO HTTP requests to zhipin.com).
- *   - `xhs`:  Read-only `xhs` CLI collector with conservative 2-5s randomized pacing, macOS Vision OCR
- *             on carousel images, and immediate fail-closed stop on auth/CAPTCHA/429/risk errors.
+ *   - `xhs`:  Read-only `xhs` CLI collector with conservative 2-5s randomized pacing,
+ *             Antigravity `gemini-4-neon-xhigh` multimodal VLM extraction on carousel images,
+ *             and immediate fail-closed stop on auth/CAPTCHA/429/risk errors.
  *
  * Governance & Safety Invariants:
- *   - Default mode is `--dry-run` (offline local dedupe; NEVER touches live ~/.mdn-company/ or :4780/:4781
- *     unless `--gateway` is explicitly configured or `--apply` is requested).
- *   - NEVER auto-sends any external email, Xiaohongshu DM, Xiaohongshu comment, or Boss Zhipin message.
- *   - Every external outreach action stays strictly in Tier-2 `ExternalDispatch` (`governanceTier: 'tier2_hitl'`,
- *     `status: 'draft'`, `autoSend: false`) awaiting Sonic's human approval via Feishu Interactive Card 2.0.
- *   - `xhs` CLI does not support web DM; non-email XHS leads route to `manual_xhs_dm_or_comment`.
+ *   - Enforces strict `--window-days` recency filter (default 14 days) on BOTH Boss & XHS.
+ *   - Default mode is `--dry-run` (read-only live :4780 Ontology dedupe when reachable; ZERO mutations).
+ *   - Opt-in `--apply` executes sanctioned MDNCompany Ontology actions:
+ *       RegisterOrganization -> RegisterPerson -> RecordOpportunity -> LinkCrmRelationships
+ *       -> SubmitCrmSalesSignal -> RecordEvidence -> UpsertOutreachThread
+ *       -> Isolated Scenario: ProposeOutreachFollowUp + SubmitScenarioReviewForMerge.
+ *   - NEVER auto-sends any external email, Xiaohongshu DM/comment, or Boss Zhipin reply.
+ *   - Every external dispatch stays in Tier-2 HITL (`pending_approval`) awaiting Sonic Feishu card approval.
  */
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -22,6 +27,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ontology as MDN_ONTOLOGY } from '../ontology.mjs';
 import {
   DEFAULT_OWNER_PERSON_ID,
   assertNoSensitiveLeakage,
@@ -30,6 +36,10 @@ import {
 } from './pii-sanitizer.mjs';
 import { DEFAULT_BOSS_DATA_DIR, collectBossLeads } from './social-job-leads-boss.mjs';
 import {
+  DEFAULT_PROXY_CONFIG_PATH,
+  DEFAULT_VISION_BASE_URL,
+  DEFAULT_VISION_MODEL,
+  DEFAULT_WINDOW_DAYS,
   DEFAULT_XHS_BIN,
   DEFAULT_XHS_QUERIES,
   MAX_IMAGES_PER_NOTE_DEFAULT,
@@ -40,14 +50,24 @@ import {
 export const VALID_SOCIAL_CHANNELS = ['boss', 'xhs'];
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
 const MAX_QUERY_PAGES = 50;
+const RESERVED_CRM_ID_PREFIXES = ['org-acc_', 'org-par_', 'person-con_'];
+const DEFAULT_REVIEWER_ID = 'sonic-reviewer';
 
 const XHS_NO_DM_NOTICE =
-  'xhs CLI 不支持小红书网页私信（Web DM），且系统严禁自动评论/私信；本线索仅生成草稿与待办，需 Sonic 人工审阅后在小红书 App/网页端手动触达。';
+  'xhs CLI 不支持小红书网页私信（Web DM），且系统严禁自动评论/私信；本线索仅在本体登记并生成待办草稿，需 Sonic 人工审阅后在小红书端手动触达。';
 const BOSS_READONLY_NOTICE =
-  'Boss 直聘采集器严格只读本地数据（零请求 zhipin.com）；系统严禁自动回复，需 Sonic 人工审阅后在 Boss 直聘端手动回复。';
+  'Boss 直聘采集器严格只读本地数据（零请求 zhipin.com）；系统严禁自动回复，需 Sonic 人工审阅后在 Boss 端手动回复。';
+
+const ACTION_SCHEMA_BY_NAME = new Map(
+  (MDN_ONTOLOGY.actionTypes || []).map((a) => [a.apiName, a]),
+);
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function salesKey(parts) {
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 function safeHexKey(seed, length = 16, prefix = '') {
@@ -63,19 +83,24 @@ function safeHexKey(seed, length = 16, prefix = '') {
 export function maskEmailForSanitizedReport(email) {
   const clean = String(email ?? '').trim().toLowerCase();
   const atIdx = clean.indexOf('@');
-  if (atIdx <= 0) return '[EMAIL_MASKED]';
+  if (atIdx <= 0) return null;
   const local = clean.slice(0, atIdx);
   const domain = clean.slice(atIdx + 1);
   const visible = local.slice(0, Math.min(2, local.length));
   return `${visible}***[at]${domain}`;
 }
 
+export function maskWechatForSanitizedReport(wechat) {
+  const clean = String(wechat ?? '').trim();
+  if (!clean) return null;
+  if (clean.length <= 3) return `${clean[0]}***`;
+  return `${clean.slice(0, 2)}***${clean.slice(-2)}`;
+}
+
 export function desensitizeLeadText(raw, maxLen = 400, fallback = '', extraRedactTokens = []) {
   if (raw === null || raw === undefined) return fallback;
   let text = String(raw);
-  // Mask emails cleanly with domain hint preserved when safe, else redact
-  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmailForSanitizedReport(m));
-  // Redact explicit WeChat handles (run leading-token lookahead BEFORE stripping "的微信号")
+  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => maskEmailForSanitizedReport(m) || '[EMAIL]');
   text = text.replace(/\b[A-Za-z][A-Za-z0-9_-]{5,24}(?=\s+[^\s]{1,12}的微信号)/gi, '[微信号已脱敏]');
   text = text.replace(
     /(?:的微信号|微信号|微信|加[微vV]|(?<![A-Za-z])(?:vx|wx|wechat)(?![A-Za-z]))\s*[:：\-—]?\s*[A-Za-z][A-Za-z0-9_-]{5,24}/gi,
@@ -91,12 +116,19 @@ export function desensitizeLeadText(raw, maxLen = 400, fallback = '', extraRedac
   return cleaned || fallback;
 }
 
-function normalizeCompanyName(raw) {
+function assertNoSecretLeakage(value, contextLabel = 'report') {
+  const findings = scanSensitiveLeakage(value).filter((f) => f.kind === 'api_secret');
+  if (findings.length > 0) {
+    throw new Error(`Secret leakage blocked in ${contextLabel}: ${findings.map((f) => f.path).join(', ')}`);
+  }
+}
+
+export function normalizeCompanyName(raw) {
   return String(raw ?? '')
     .toLowerCase()
     .replace(/(?:信息技术|科技发展|网络科技|智能科技|人工智能|科技|信息|集团|股份|控股)?有限公司$/gu, '')
     .replace(/\b(?:inc|ltd|limited|corp|corporation|llc|co|tech|technology|technologies)\b\.?/gi, '')
-    .replace(/[\s·\-_()（）【】[\]]+/g, '')
+    .replace(/[\s·\-_()（）【】[\]….]+/g, '')
     .trim();
 }
 
@@ -108,35 +140,161 @@ function assertLoopbackGatewayUrl(rawUrl) {
   return parsed.origin;
 }
 
-async function resolveCrmSyncToken(explicitToken) {
-  if (explicitToken && explicitToken.trim()) return explicitToken.trim();
-  const envToken = process.env.MDN_CRM_SYNC_TOKEN?.trim();
-  if (envToken) return envToken;
+/**
+ * Resolve operator (preferred for full CRM Ontology write actions) or crm-sync Bearer token.
+ * NEVER logs or returns token in reports.
+ */
+export async function resolveOntologyToken(explicitToken, { preferOperator = true } = {}) {
+  if (explicitToken && explicitToken.trim()) return { token: explicitToken.trim(), alias: 'explicit' };
+  const opEnv = process.env.MDN_OPERATOR_TOKEN?.trim() || process.env.MDN_COMPANY_OPERATOR_TOKEN?.trim();
+  const crmEnv = process.env.MDN_CRM_SYNC_TOKEN?.trim();
+  if (preferOperator && opEnv) return { token: opEnv, alias: 'operator' };
+  if (!preferOperator && crmEnv) return { token: crmEnv, alias: 'crm-sync' };
+
   const homeDir = process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company');
   const tokensPath = resolve(join(homeDir, 'tokens.json'));
   try {
     const doc = JSON.parse(await readFile(tokensPath, 'utf8'));
-    const tok = doc?.tokens?.['crm-sync']?.token;
-    if (typeof tok === 'string' && tok.trim()) return tok.trim();
+    const order = preferOperator ? ['operator', 'crm-sync', 'sales-readonly'] : ['crm-sync', 'operator', 'sales-readonly'];
+    for (const alias of order) {
+      const tok = doc?.tokens?.[alias]?.token;
+      if (typeof tok === 'string' && tok.trim()) return { token: tok.trim(), alias };
+    }
   } catch {
-    // No local token available
+    // Missing local tokens file
   }
-  return null;
+  if (crmEnv) return { token: crmEnv, alias: 'crm-sync' };
+  if (opEnv) return { token: opEnv, alias: 'operator' };
+  return { token: null, alias: null };
 }
 
-export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = fetch } = {}) {
+/**
+ * Validate an action payload against the real MDNCompany Ontology action JSON Schema + runtime invariants.
+ */
+export function validateOntologyActionPayload(actionName, input) {
+  const errors = [];
+  const def = ACTION_SCHEMA_BY_NAME.get(actionName);
+  if (!def) {
+    return [`Unknown MDNCompany Ontology action: ${actionName}`];
+  }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return [`${actionName}: input must be an object`];
+  }
+
+  const schema = def.parameters || {};
+  const props = schema.properties || {};
+  const required = Array.isArray(schema.required) ? schema.required : [];
+
+  for (const reqKey of required) {
+    if (input[reqKey] === undefined || input[reqKey] === null) {
+      errors.push(`${actionName}: missing required property '${reqKey}'`);
+    }
+  }
+
+  if (schema.additionalProperties === false) {
+    for (const key of Object.keys(input)) {
+      if (!(key in props)) {
+        errors.push(`${actionName}: unexpected additional property '${key}'`);
+      }
+    }
+  }
+
+  for (const [key, val] of Object.entries(input)) {
+    if (val === undefined) continue;
+    const pSchema = props[key];
+    if (!pSchema) continue;
+
+    if (pSchema.type === 'string') {
+      if (typeof val !== 'string') {
+        errors.push(`${actionName}.${key}: expected string`);
+        continue;
+      }
+      if (pSchema.minLength && val.length < pSchema.minLength) {
+        errors.push(`${actionName}.${key}: length ${val.length} < minLength ${pSchema.minLength}`);
+      }
+      if (pSchema.maxLength && val.length > pSchema.maxLength) {
+        errors.push(`${actionName}.${key}: length ${val.length} > maxLength ${pSchema.maxLength}`);
+      }
+      if (pSchema.enum && !pSchema.enum.includes(val)) {
+        errors.push(`${actionName}.${key}: '${val}' not in enum [${pSchema.enum.join(', ')}]`);
+      }
+      if (pSchema.pattern && !new RegExp(pSchema.pattern).test(val)) {
+        errors.push(`${actionName}.${key}: '${val}' does not match pattern ${pSchema.pattern}`);
+      }
+      if (pSchema.format === 'date-time' && !Number.isFinite(Date.parse(val))) {
+        errors.push(`${actionName}.${key}: invalid date-time '${val}'`);
+      }
+    } else if (pSchema.type === 'integer') {
+      if (!Number.isInteger(val)) errors.push(`${actionName}.${key}: expected integer`);
+      if (pSchema.minimum !== undefined && val < pSchema.minimum) errors.push(`${actionName}.${key}: < minimum ${pSchema.minimum}`);
+      if (pSchema.maximum !== undefined && val > pSchema.maximum) errors.push(`${actionName}.${key}: > maximum ${pSchema.maximum}`);
+    } else if (pSchema.type === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) errors.push(`${actionName}.${key}: expected finite number`);
+    } else if (pSchema.type === 'object') {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) {
+        errors.push(`${actionName}.${key}: expected object ref`);
+      } else if (pSchema.properties?.type?.enum) {
+        if (!pSchema.properties.type.enum.includes(val.type)) {
+          errors.push(`${actionName}.${key}.type: expected ${pSchema.properties.type.enum.join('|')}, got ${val.type}`);
+        }
+        if (typeof val.id !== 'string' || val.id.length === 0) {
+          errors.push(`${actionName}.${key}.id: required non-empty string`);
+        }
+      }
+    } else if (pSchema.type === 'array') {
+      if (!Array.isArray(val)) errors.push(`${actionName}.${key}: expected array`);
+    }
+  }
+
+  // Runtime implementation.mjs invariants
+  if ((actionName === 'RegisterOrganization' || actionName === 'RegisterPerson') && typeof input.id === 'string') {
+    if (RESERVED_CRM_ID_PREFIXES.some((p) => input.id.startsWith(p))) {
+      errors.push(`${actionName}.id: uses reserved CRM prefix (${input.id})`);
+    }
+  }
+  if (actionName === 'LinkCrmRelationships') {
+    const hasPersonOp = input.person !== undefined || input.organizations !== undefined;
+    if (hasPersonOp && (input.person === undefined || input.organizations === undefined)) {
+      errors.push('LinkCrmRelationships: NEVER pass person without organizations (or vice versa)');
+    }
+    const hasOppOp = input.opportunity !== undefined || input.organization !== undefined || input.primaryContact !== undefined;
+    if (hasOppOp && (input.opportunity === undefined || (input.organization === undefined && input.primaryContact === undefined))) {
+      errors.push('LinkCrmRelationships: opportunity op requires opportunity + (organization or primaryContact)');
+    }
+    if (!hasPersonOp && !hasOppOp) {
+      errors.push('LinkCrmRelationships: requires at least one valid link operation');
+    }
+  }
+  if (actionName === 'ProposeOutreachFollowUp') {
+    if (scanSensitiveLeakage(input.followUpStrategySummary || '').length > 0) {
+      errors.push('ProposeOutreachFollowUp.followUpStrategySummary: must not contain raw PII');
+    }
+    if (
+      input.dispatchOperation !== 'task_create' &&
+      /\b(?:short\s+call|quick\s+call|jump\s+on\s+a\s+call|hop\s+on\s+a\s+call|phone\s+call)\b|约个?电话|打个?电话|语音通话/i.test(
+        String(input.draftBody || ''),
+      )
+    ) {
+      errors.push('ProposeOutreachFollowUp.draftBody: must stay async email-first (no phone/short call wording)');
+    }
+  }
+
+  return errors;
+}
+
+export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = fetch, timeoutMs = 25_000 } = {}) {
   const headers = {
     authorization: `Bearer ${token}`,
     'content-type': 'application/json',
   };
 
-  async function requestJson(path, body, timeoutMs = 15_000) {
+  async function requestJson(path, body, reqTimeout = timeoutMs) {
     const res = await fetchImpl(`${gatewayOrigin}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       redirect: 'error',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(reqTimeout),
     });
     const text = await res.text();
     let data = null;
@@ -149,7 +307,7 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
   }
 
   async function health() {
-    const { status, data } = await requestJson('/health', undefined, 5000);
+    const { status, data } = await requestJson('/health', undefined, Math.min(timeoutMs, 25_000));
     if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
     return data;
   }
@@ -172,36 +330,60 @@ export function createLoopbackGatewayClient(gatewayOrigin, token, { fetchImpl = 
     return items;
   }
 
-  async function invokeAction(action, requestId, input) {
-    assertNoSensitiveLeakage(input, `${action}:${requestId}`);
-    const { status, data } = await requestJson('/ontology/actions', { action, requestId, input }, 25_000);
+  async function invokeAction(action, requestId, input, { scenarioId = null } = {}) {
+    const payload = { action, requestId, input, ...(scenarioId ? { scenarioId } : {}) };
+    const { status, data } = await requestJson('/ontology/actions', payload, 30_000);
     if (status !== 200) {
       const err = new Error(`${action}(${requestId}) HTTP ${status}: ${desensitizeLeadText(JSON.stringify(data), 240)}`);
       err.httpStatus = status;
+      err.responseData = data;
       throw err;
     }
     return data;
   }
 
-  return { health, queryAll, invokeAction };
-}
-
-async function loadMdnDedupeGraph(client) {
-  const [organizations, opportunities, intakes] = await Promise.all([
-    client.queryAll({ type: 'Organization' }).catch(() => []),
-    client.queryAll({ type: 'Opportunity' }).catch(() => []),
-    client.queryAll({ type: 'CommunicationIntake' }).catch(() => []),
-  ]);
-
-  const existingIntakeSourceIds = new Set();
-  for (const row of intakes) {
-    const sid = row?.properties?.sourceId;
-    if (typeof sid === 'string' && sid.trim()) existingIntakeSourceIds.add(sid.trim());
+  async function createScenario({ requestId, name, description }) {
+    const { status, data } = await requestJson(
+      '/ontology/scenarios',
+      { requestId, name, description, kind: 'persisted' },
+      25_000,
+    );
+    if (status !== 200 && status !== 201) {
+      throw new Error(`CreateScenario(${requestId}) HTTP ${status}: ${desensitizeLeadText(JSON.stringify(data), 200)}`);
+    }
+    return data;
   }
 
+  async function inspectScenario(scenarioId) {
+    const { status, data } = await requestJson(`/ontology/scenarios/${scenarioId}`, undefined, 20_000);
+    if (status !== 200) {
+      throw new Error(`InspectScenario(${scenarioId}) HTTP ${status}`);
+    }
+    return data;
+  }
+
+  return { health, queryAll, invokeAction, createScenario, inspectScenario };
+}
+
+/**
+ * Load existing MDNCompany Ontology graph (read-only) for live deduplication across
+ * Organization, Person, Opportunity, CommunicationIntake, and OutreachThread.
+ */
+export async function loadMdnDedupeGraph(client) {
+  const [organizations, persons, opportunities, intakes, outreachThreads] = await Promise.all([
+    client.queryAll({ type: 'Organization' }).catch(() => []),
+    client.queryAll({ type: 'Person' }).catch(() => []),
+    client.queryAll({ type: 'Opportunity' }).catch(() => []),
+    client.queryAll({ type: 'CommunicationIntake' }).catch(() => []),
+    client.queryAll({ type: 'OutreachThread' }).catch(() => []),
+  ]);
+
   const orgByNormName = new Map();
+  const orgById = new Map();
   for (const org of organizations) {
     const p = org?.properties ?? {};
+    const id = org?.ref?.id || p.id;
+    if (id) orgById.set(id, org);
     const names = [p.name, p.legalName, ...(Array.isArray(p.aliases) ? p.aliases : [])].filter(Boolean);
     for (const n of names) {
       const norm = normalizeCompanyName(n);
@@ -211,25 +393,80 @@ async function loadMdnDedupeGraph(client) {
     }
   }
 
-  const oppByOrgId = new Map();
-  for (const opp of opportunities) {
-    const p = opp?.properties ?? {};
+  const personByChannelRef = new Map();
+  const personByNameAndOrg = new Map();
+  const personOrgIds = new Map();
+  for (const person of persons) {
+    const p = person?.properties ?? {};
+    const pid = person?.ref?.id || p.id;
+    if (typeof p.channelRef === 'string' && p.channelRef.trim()) {
+      personByChannelRef.set(p.channelRef.trim().toLowerCase(), person);
+    }
     const orgId = p.organizationId || p.organization?.id || null;
-    if (orgId && !oppByOrgId.has(orgId)) oppByOrgId.set(orgId, opp);
+    if (pid && orgId) personOrgIds.set(pid, orgId);
+    if (typeof p.name === 'string' && p.name.trim() && orgId) {
+      personByNameAndOrg.set(`${orgId}::${p.name.trim().toLowerCase()}`, person);
+    }
   }
 
-  return { organizations, opportunities, intakes, existingIntakeSourceIds, orgByNormName, oppByOrgId };
+  const oppBySourceId = new Map();
+  const oppByNameKey = new Map();
+  for (const opp of opportunities) {
+    const p = opp?.properties ?? {};
+    if (typeof p.sourceId === 'string' && p.sourceId.trim()) {
+      oppBySourceId.set(p.sourceId.trim(), opp);
+    }
+    if (typeof p.name === 'string' && p.name.trim()) {
+      oppByNameKey.set(p.name.trim().toLowerCase(), opp);
+    }
+  }
+
+  const existingIntakeSourceIds = new Set();
+  for (const intake of intakes) {
+    const sid = intake?.properties?.sourceId;
+    if (typeof sid === 'string' && sid.trim()) existingIntakeSourceIds.add(sid.trim());
+  }
+
+  const outreachThreadById = new Map();
+  const outreachThreadByRef = new Map();
+  for (const thr of outreachThreads) {
+    const p = thr?.properties ?? {};
+    const tid = thr?.ref?.id || p.id;
+    if (tid) outreachThreadById.set(tid, thr);
+    if (p.channel && p.threadRef) {
+      outreachThreadByRef.set(`${p.channel}:${p.threadRef}`, thr);
+    }
+  }
+
+  return {
+    counts: {
+      organizations: organizations.length,
+      persons: persons.length,
+      opportunities: opportunities.length,
+      communicationIntakes: intakes.length,
+      outreachThreads: outreachThreads.length,
+    },
+    orgByNormName,
+    orgById,
+    personByChannelRef,
+    personByNameAndOrg,
+    oppBySourceId,
+    oppByNameKey,
+    existingIntakeSourceIds,
+    outreachThreadById,
+    outreachThreadByRef,
+  };
 }
 
 /**
- * Build tailored bilingual / Chinese outreach draft for Tier-2 human approval (ZERO auto-send).
+ * Build tailored Chinese async outreach draft compliant with MDNCompany `ProposeOutreachFollowUp`
+ * invariants (pure Chinese for zh threads, ZERO phone/short-call phrasing, Tier-2 HITL only).
  */
 export function buildOutreachDraft(lead, { cvPdfPath = null } = {}) {
-  const isB2b = lead.leadTrack === 'company_b2b';
-  const companyDisplay = desensitizeLeadText(lead.company || lead.peerLabel || '贵司团队', 80, '贵司团队');
-  const roleDisplay = desensitizeLeadText(lead.roleOrNeed || 'AI Agent 架构与落地', 100, 'AI Agent 架构与落地');
-  const hasEmail = Array.isArray(lead.extractedEmails) && lead.extractedEmails.length > 0;
-  const emailDomains = [...new Set((lead.extractedEmails || []).map((e) => e.split('@')[1]).filter(Boolean))];
+  const isB2b = lead.leadType === 'company_b2b';
+  const companyDisplay = desensitizeLeadText(lead.companyName || lead.contactName || '贵司团队', 80, '贵司团队');
+  const roleDisplay = desensitizeLeadText(lead.positionTitle || 'AI Agent 架构与落地', 100, 'AI Agent 架构与落地');
+  const hasEmail = Boolean(lead.contactEmail);
   const cvConfigured = Boolean(cvPdfPath && existsSync(cvPdfPath));
 
   const outreachChannel = hasEmail
@@ -241,11 +478,11 @@ export function buildOutreachDraft(lead, { cvPdfPath = null } = {}) {
   const cvNotice = isB2b
     ? null
     : cvConfigured
-      ? `已配置 Sonic PDF CV 路径（待人工审阅确认后随邮件附带）。`
-      : '⚠️ Sonic PDF CV 路径尚未配置（可通过 --cv-pdf-path 或 MDN_SONIC_CV_PDF_PATH 指定），请在飞书审批或发信前手动附上最新 PDF 简历。';
+      ? '已配置 Sonic PDF CV 路径（待 Sonic 飞书审批确认后附带）。'
+      : '待补附件：Sonic PDF CV 路径尚未配置（可通过 --cv-pdf-path 或 MDN_SONIC_CV_PDF_PATH 指定），请在审批放行前手动附上最新 PDF 简历。';
 
   const pitchDeckNotice = isB2b
-    ? '建议附带 ManDoNothing · Operation Front 企业能力单页 / 定制 Pitch Deck（详见 sales/01-capability-sheet.md，待 Sonic 审批确认）。'
+    ? '建议附带 ManDoNothing · Operation Front 企业能力单页或定制 Pitch Deck（详见 sales/01-capability-sheet.md）。'
     : null;
 
   const channelNotice =
@@ -253,53 +490,44 @@ export function buildOutreachDraft(lead, { cvPdfPath = null } = {}) {
       ? XHS_NO_DM_NOTICE
       : outreachChannel === 'manual_boss_reply'
         ? BOSS_READONLY_NOTICE
-        : '已提取到投递/联系邮箱，已组装 Tier-2 ExternalDispatch 邮件草稿（status=draft，零自动发送），等待 Sonic 飞书审批卡片放行。';
+        : '已提取到投递/联系邮箱，已组装 Tier-2 ExternalDispatch 邮件草稿（零自动发送），等待 Sonic 飞书审批卡片放行。';
 
   let subject;
   let body;
 
   if (isB2b) {
-    subject = `[ManDoNothing · Operation Front] 关于「${roleDisplay.slice(0, 36)}」的企业 AI Agent 架构与落地合作交流`;
+    subject = `关于「${roleDisplay.slice(0, 40)}」的企业 AI Agent 架构与落地合作交流 — ManDoNothing`;
     body = [
       `您好（${companyDisplay} 团队），`,
       '',
-      `关注到贵司在「${roleDisplay}」方向的需求。我们是 ManDoNothing（产品化服务：Operation Front），专注于帮助企业构建可审计、可治理的 AI Agent 基础设施与 AI-Native 研发/运营作业系统（Human Thinks. Agents Execute.）。`,
+      `关注到贵司近期在「${roleDisplay}」方向的推进需求。我们是 ManDoNothing（产品化服务：Operation Front），专注帮助企业建设可审计、可治理的 AI Agent 基础设施与 AI-Native 研发/运营作业系统。`,
       '',
-      '我们在多智能体编排、SDD/TDD 工程化导入、MCP/Tool 工作流落地以及人机审批闭环方面有成熟交付方法论与可复用控制框架。方便的话，期待安排一次 20 分钟的线上架构对齐，并为您同步一版针对贵司场景的 ManDoNothing Pitch Deck 与能力说明。',
+      '我们在多智能体编排、SDD/TDD 工程化导入、MCP/Tool 工作流落地与人机审批控制框架方面有成熟交付实践。如方向契合，欢迎直接回复邮件交流贵司目标场景，我方也可为您同步一版 ManDoNothing 能力单页与定制方案简报。',
       '',
-      '---',
-      `Hello ${companyDisplay} team,`,
-      `We noticed your initiative around "${roleDisplay}". ManDoNothing (Operation Front) helps engineering teams adopt auditable AI Agent infrastructure and AI-native delivery systems with clear governance deliverables. Would you be open to a brief 20-minute architecture call? Happy to share our tailored company intro deck upon confirmation.`,
-      '',
-      'Best regards,',
-      'Sonic · ManDoNothing (Operation Front)',
+      '顺颂商祺，',
+      'Sonic · ManDoNothing（Operation Front）',
     ].join('\n');
   } else {
-    subject = `[AI Agent 架构 / 工程] 关于「${roleDisplay.slice(0, 36)}」的简历与项目经历交流 — Sonic`;
+    subject = `应聘 / 交流「${roleDisplay.slice(0, 40)}」— Sonic（AI Agent 架构与工程）`;
     body = [
-      `您好（${companyDisplay} 招聘/技术团队），`,
+      `您好（${companyDisplay} 招聘与技术团队），`,
       '',
-      `看到贵司正在招募「${roleDisplay}」，对方向非常感兴趣。我长期聚焦企业级 AI Agent 架构设计、Harness Engineering、多智能体与 MCP/Tool 工作流编排、Agent Evaluation 质量闭环以及 AI-Native 研发效能落地。`,
+      `看到贵司正在招募「${roleDisplay}」，对方向高度匹配。我长期聚焦企业级 AI Agent 架构设计、Harness Engineering、多智能体与 MCP/Tool 工作流编排、Agent Evaluation 质量闭环以及 AI-Native 研发效能落地。`,
       '',
-      '随信附上我的个人简历与代表性项目经历概览（含从 0→1 Agent 系统设计与生产治理实践），期待进一步沟通岗位目标与团队技术架构。',
-      '',
-      '---',
-      `Hello ${companyDisplay} team,`,
-      `I am writing regarding "${roleDisplay}". My focus spans enterprise AI Agent architecture, Harness Engineering, MCP/workflow orchestration, evaluation pipelines, and AI-native delivery systems. Looking forward to sharing my CV and portfolio and discussing how I can contribute.`,
+      '期待通过邮件为您同步我的完整简历与代表性项目经历（涵盖从 0→1 Agent 系统架构设计与生产级治理实践），方便的话欢迎直接回复邮件进一步沟通岗位目标与团队方向。',
       '',
       cvNotice,
       '',
-      'Best regards,',
+      '此致，',
       'Sonic',
     ].join('\n');
   }
 
   return {
     outreachChannel,
-    leadTrack: lead.leadTrack,
+    leadType: lead.leadType,
     subject: desensitizeLeadText(subject, 240),
     body: desensitizeLeadText(body, 3200),
-    emailDomains,
     cvConfigured,
     cvAttachmentNotice: cvNotice,
     pitchDeckNotice,
@@ -311,278 +539,520 @@ export function buildOutreachDraft(lead, { cvPdfPath = null } = {}) {
 }
 
 /**
- * Format a qualified social/job lead into MDNCompany Tier-2 intake & approval-gated dispatch payloads.
+ * Plan exact schema-valid MDNCompany Ontology actions for a single fresh qualified lead.
  */
-export function buildMdnLeadPayloads(lead, { dedupeGraph = null, ownerPersonId = DEFAULT_OWNER_PERSON_ID, cvPdfPath = null, nowIso = new Date().toISOString() } = {}) {
-  const sourceChannel = lead.sourceChannel; // 'boss_zhipin' | 'xiaohongshu'
+export function planOntologyActionsForLead(
+  lead,
+  {
+    dedupeGraph = null,
+    plannedState = { orgIdsByNorm: new Map(), personIdsByKey: new Map(), oppIdsByKey: new Map() },
+    ownerPersonId = DEFAULT_OWNER_PERSON_ID,
+    cvPdfPath = null,
+    nowIso = new Date().toISOString(),
+  } = {},
+) {
+  const sourceChannel = lead.sourceChannel;
+  const occurredAt = lead.sourceTimestamp || nowIso;
   const rawIdentity =
-    lead.leadKind === 'boss_icp_company'
-      ? `boss-icp:${normalizeCompanyName(lead.company)}`
+    lead.intentSignal === 'high_icp_company'
+      ? `boss-icp:${normalizeCompanyName(lead.companyName)}`
       : sourceChannel === 'boss_zhipin'
-        ? `boss-warm:${lead.conversationKey || lead.conversationTitle}`
-        : `xhs-note:${lead.noteId}`;
+        ? `boss-warm:${lead.conversationKey || lead.companyName || lead.contactName}`
+        : `xhs-note:${lead.noteId || lead.sourceUrl || lead.companyName}`;
 
   const dedupeKey = `social:${sourceChannel}:${safeHexKey(rawIdentity, 20)}`;
   const sourceId = `social-${sourceChannel === 'boss_zhipin' ? 'boss' : 'xhs'}-${safeHexKey(rawIdentity, 16)}`;
   const projectKey = safeHexKey(`proj:${rawIdentity}`, 16, sourceChannel === 'boss_zhipin' ? 'boss-' : 'xhs-');
   const peerFingerprint = safeHexKey(`peer:${rawIdentity}`, 16, 'peer-');
+  const actions = [];
 
-  // Check MDNCompany graph matches (when connected)
-  const normComp = normalizeCompanyName(lead.company);
-  const matchedOrg = dedupeGraph?.orgByNormName?.get(normComp) ?? null;
-  const matchedOrgId = matchedOrg?.ref?.id ?? matchedOrg?.properties?.id ?? null;
-  const matchedOpp = matchedOrgId ? dedupeGraph?.oppByOrgId?.get(matchedOrgId) ?? null : null;
-  const matchedOppId = matchedOpp?.ref?.id ?? matchedOpp?.properties?.id ?? null;
-  const alreadyIngested = Boolean(dedupeGraph?.existingIntakeSourceIds?.has(sourceId));
+  const normComp = normalizeCompanyName(lead.companyName);
+  const existingOrg = normComp ? dedupeGraph?.orgByNormName?.get(normComp) ?? null : null;
+  const alreadyPlannedOrgId = normComp ? plannedState.orgIdsByNorm.get(normComp) ?? null : null;
+
+  let orgId = existingOrg?.ref?.id || existingOrg?.properties?.id || alreadyPlannedOrgId || null;
+  let orgActionKind = existingOrg ? 'matched_existing' : alreadyPlannedOrgId ? 'reused_in_batch' : 'none';
+
+  // 1. RegisterOrganization (when companyName present and not yet registered)
+  if (lead.companyName && normComp.length >= 2 && !orgId) {
+    orgId = safeHexKey(`org:${normComp}`, 12, 'org-social-');
+    plannedState.orgIdsByNorm.set(normComp, orgId);
+    orgActionKind = 'create';
+    actions.push({
+      action: 'RegisterOrganization',
+      targetId: orgId,
+      summary: `登记新组织 ${lead.companyName}`,
+      input: {
+        id: orgId,
+        name: lead.companyName.slice(0, 200),
+        orgRole: 'prospect',
+        customerStatus: 'target',
+        sourceChannel,
+        notes: desensitizeLeadText(
+          `来自 ${sourceChannel}（${lead.intentSignal}）：${lead.positionTitle || lead.summary}`,
+          500,
+          `${sourceChannel} prospect`,
+        ),
+        sourceSystem: 'social_job_leads',
+        sourceId: `org-${sourceId}`,
+        sourceVersion: 'social-leads-v2',
+        occurredAt,
+        confirmationState: 'provisional',
+      },
+    });
+  }
+
+  // 2. RegisterPerson (when contactName, contactEmail, or contactWechat is present)
+  const hasContactInfo = Boolean(lead.contactName || lead.contactEmail || lead.contactWechat);
+  const personChannelRef = lead.contactEmail
+    ? `email:${lead.contactEmail}`
+    : lead.contactWechat
+      ? `wechat:${lead.contactWechat}`
+      : lead.sourceUrl
+        ? `${sourceChannel}:${lead.sourceUrl}`
+        : `${sourceChannel}:${sourceId}`;
+
+  const existingPerson =
+    (lead.contactEmail && dedupeGraph?.personByChannelRef?.get(`email:${lead.contactEmail.toLowerCase()}`)) ||
+    (lead.contactWechat && dedupeGraph?.personByChannelRef?.get(`wechat:${lead.contactWechat.toLowerCase()}`)) ||
+    (orgId && lead.contactName && dedupeGraph?.personByNameAndOrg?.get(`${orgId}::${lead.contactName.trim().toLowerCase()}`)) ||
+    null;
+
+  const personKeys = [];
+  if (lead.contactEmail) personKeys.push(`email:${lead.contactEmail.toLowerCase()}`);
+  if (lead.contactWechat) personKeys.push(`wechat:${lead.contactWechat.toLowerCase()}`);
+  if (normComp && lead.contactName) personKeys.push(`orgname:${normComp}:${lead.contactName.trim().toLowerCase()}`);
+  const alreadyPlannedPersonId = personKeys.map((k) => plannedState.personIdsByKey.get(k)).find(Boolean) ?? null;
+
+  let personId = existingPerson?.ref?.id || existingPerson?.properties?.id || alreadyPlannedPersonId || null;
+  let personActionKind = existingPerson ? 'matched_existing' : alreadyPlannedPersonId ? 'reused_in_batch' : 'none';
+
+  if (hasContactInfo && !personId) {
+    personId = safeHexKey(`person:${personKeys[0] || sourceId}`, 12, 'person-social-');
+    for (const k of personKeys) plannedState.personIdsByKey.set(k, personId);
+    personActionKind = 'create';
+    const personName = (lead.contactName || (lead.companyName ? `${lead.companyName} 联系人` : 'Social Lead Contact')).slice(0, 120);
+    const personInput = {
+      id: personId,
+      name: personName,
+      contactValidity: lead.contactEmail || lead.contactWechat ? 'reachable' : 'pending',
+      channelRef: personChannelRef.slice(0, 300),
+      sourceSystem: 'social_job_leads',
+      sourceId: `person-${sourceId}`,
+      sourceVersion: 'social-leads-v2',
+      occurredAt,
+      confirmationState: 'provisional',
+      ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
+      ...(lead.contactTitle ? { roleTitle: lead.contactTitle.slice(0, 120) } : {}),
+    };
+    actions.push({
+      action: 'RegisterPerson',
+      targetId: personId,
+      summary: `登记联系人 ${personName}`,
+      input: personInput,
+    });
+  }
 
   const draft = buildOutreachDraft(lead, { cvPdfPath });
-  const hasEmail = (lead.extractedEmails || []).length > 0;
-  const bridgeChannel = hasEmail ? 'feishu_mail' : 'feishu_im';
-  const occurredAt = lead.occurredAt || nowIso;
+  const isHighIntent =
+    lead.leadType === 'company_b2b' ||
+    Boolean(lead.contactEmail) ||
+    ['warm_pricing_or_b2b', 'warm_resume_or_email', 'warm_engaged'].includes(lead.intentSignal);
 
-  const redactHandles = Array.isArray(lead.wechatHandles) ? lead.wechatHandles : [];
-  const peerLabel = desensitizeLeadText(
-    lead.peerLabel || lead.conversationTitle || `${lead.company}${lead.author ? ` · ${lead.author}` : ''}`,
-    120,
-    'Social Lead',
-    redactHandles,
+  // 3. RecordOpportunity + LinkCrmRelationships (NEVER pass `person` without `organizations`!)
+  const oppTitle = desensitizeLeadText(
+    `${lead.companyName || lead.contactName || 'AI 线索'} · ${lead.positionTitle || (lead.leadType === 'company_b2b' ? '企业 AI 合作' : 'AI 架构/工程机会')}`,
+    200,
+    'AI 商机线索',
   );
-  const topicSummary = desensitizeLeadText(
-    `[${sourceChannel}:${lead.subClass || lead.leadTrack}] ${lead.company || ''} | ${lead.roleOrNeed || ''} | ${lead.snippet || ''}`,
-    480,
-    `${sourceChannel} AI lead`,
-    redactHandles,
-  );
-  const proposedNextAction = desensitizeLeadText(
+  const existingOpp =
+    dedupeGraph?.oppBySourceId?.get(sourceId) ||
+    dedupeGraph?.oppByNameKey?.get(oppTitle.toLowerCase()) ||
+    null;
+  const oppKey = `${orgId || 'no-org'}:${oppTitle.toLowerCase()}`;
+  const alreadyPlannedOppId = plannedState.oppIdsByKey.get(oppKey) ?? null;
+
+  let oppId = existingOpp?.ref?.id || existingOpp?.properties?.id || alreadyPlannedOppId || null;
+  let oppActionKind = existingOpp ? 'matched_existing' : alreadyPlannedOppId ? 'reused_in_batch' : 'none';
+
+  const nextActionText = desensitizeLeadText(
     draft.outreachChannel === 'email'
-      ? `审批并经邮箱外发（${lead.leadTrack === 'company_b2b' ? 'ManDoNothing Pitch Deck' : 'Sonic CV'}），禁止自动发送`
+      ? `审批 Tier-2 邮件草稿（${lead.leadType === 'company_b2b' ? 'ManDoNothing 能力单页' : 'Sonic 简历'}）并由 Sonic 决定外发`
       : draft.outreachChannel === 'manual_xhs_dm_or_comment'
-        ? '人工在小红书端私信/评论跟进（xhs CLI 不支持网页私信）'
+        ? '人工在小红书 App/网页端私信或评论跟进（xhs CLI 不支持网页私信）'
         : '人工在 Boss 直聘端回复跟进（本采集器严格只读）',
     240,
   );
 
-  // 1. CommunicationIntake payload (strictly sanitized, matching MDNCompany schema invariants)
-  const communicationIntake = {
-    name: desensitizeLeadText(`[${sourceChannel}] ${peerLabel}`, 200),
-    channel: bridgeChannel,
-    originChannel: sourceChannel,
-    sourceId,
-    occurredAt,
-    relationshipClass: matchedOrg ? 'existing_client' : 'lead',
-    sellerSide: lead.leadTrack === 'company_b2b',
-    actionableSales: lead.leadKind !== 'boss_icp_company' || (lead.icpScore ?? 0) >= 65,
-    confidence: Number(lead.confidence ?? 80),
-    classifierMode: 'deterministic_rule',
-    projectKey,
-    peerLabel,
-    peerFingerprint,
-    topicSummary,
-    proposedNextAction,
-    triageReason: desensitizeLeadText(lead.reason || `${sourceChannel} qualified lead`, 240),
-    ownerPerson: { type: 'Person', id: ownerPersonId },
-    ...(matchedOrgId ? { matchedOrganization: { type: 'Organization', id: matchedOrgId } } : {}),
-    ...(matchedOrgId && matchedOppId
-      ? {
-          matchedOpportunity: { type: 'Opportunity', id: matchedOppId },
-          targetOpportunityRevision: Number(matchedOpp?.revision || 1),
-        }
-      : {}),
+  if (isHighIntent && !oppId) {
+    oppId = safeHexKey(`opp:${sourceId}`, 12, 'opp-social-');
+    plannedState.oppIdsByKey.set(oppKey, oppId);
+    oppActionKind = 'create';
+    actions.push({
+      action: 'RecordOpportunity',
+      targetId: oppId,
+      summary: `创建商机/机会 ${oppTitle.slice(0, 60)}`,
+      input: {
+        id: oppId,
+        name: oppTitle,
+        stage: 'lead',
+        ownerPerson: { type: 'Person', id: ownerPersonId },
+        ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
+        ...(personId ? { primaryContact: { type: 'Person', id: personId } } : {}),
+        opportunityType: lead.leadType === 'company_b2b' ? 'sales' : 'recruiting',
+        pipelineTrack: lead.leadType === 'company_b2b' ? 'client_sales' : 'internal_other',
+        nextAction: nextActionText,
+        sourceSystem: 'social_job_leads',
+        sourceId,
+        sourceVersion: 'social-leads-v2',
+        occurredAt,
+        confirmationState: 'provisional',
+      },
+    });
+
+    // LinkCrmRelationships: strictly `{ opportunity, primaryContact, ...(organization) }` — NEVER `person` without `organizations`!
+    if (personId) {
+      actions.push({
+        action: 'LinkCrmRelationships',
+        targetId: oppId,
+        summary: `绑定商机主联系人 ${personId}`,
+        input: {
+          opportunity: { type: 'Opportunity', id: oppId },
+          primaryContact: { type: 'Person', id: personId },
+          ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
+        },
+      });
+    }
+  }
+
+  // 4. SubmitCrmSalesSignal (for company_b2b leads linked to an Organization)
+  const bridgeChannel = lead.contactEmail ? 'feishu_mail' : 'feishu_im';
+  if (lead.leadType === 'company_b2b' && orgId) {
+    actions.push({
+      action: 'SubmitCrmSalesSignal',
+      targetId: `ev-sales-${salesKey([bridgeChannel, sourceId, orgId, projectKey]).slice(0, 12)}`,
+      summary: `提交 B2B 商务信号 (${lead.companyName || orgId})`,
+      input: {
+        sourceSystem: bridgeChannel,
+        sourceId,
+        occurredAt,
+        name: desensitizeLeadText(`[${sourceChannel}] ${oppTitle}`, 240),
+        projectKey,
+        nextAction: nextActionText,
+        organization: { type: 'Organization', id: orgId },
+        ownerPerson: { type: 'Person', id: ownerPersonId },
+        ...(oppId ? { opportunity: { type: 'Opportunity', id: oppId } } : {}),
+      },
+    });
+  }
+
+  // 5. RecordEvidence (ALWAYS recorded per fresh qualified lead preserving full structured provenance!)
+  const evidenceId = safeHexKey(`ev:${sourceId}`, 16, 'ev-social-');
+  const evidenceMeta = {
+    sourceTimestamp: lead.sourceTimestamp,
+    sourceChannel: lead.sourceChannel,
+    sourceUrl: lead.sourceUrl,
+    companyName: lead.companyName,
+    contactName: lead.contactName,
+    contactTitle: lead.contactTitle,
+    contactEmail: lead.contactEmail,
+    contactWechat: lead.contactWechat,
+    positionTitle: lead.positionTitle,
+    leadType: lead.leadType,
+    intentSignal: lead.intentSignal,
+    location: lead.location,
+    salaryOrBudget: lead.salaryOrBudget,
+    visionModel: lead.visionModel || null,
+    summary: lead.summary,
   };
-
-  // 2. SubmitCrmSalesSignal payload (for matched or candidate organizations)
-  const candidateOrgId = matchedOrgId || safeHexKey(`org:${normComp || rawIdentity}`, 12, 'org-cand-');
-  const submitCrmSalesSignal = {
-    sourceSystem: bridgeChannel,
-    sourceId,
-    occurredAt,
-    name: desensitizeLeadText(`${lead.company || peerLabel} · ${lead.roleOrNeed || 'AI 线索'}`, 240),
-    projectKey,
-    nextAction: proposedNextAction,
-    organization: { type: 'Organization', id: candidateOrgId },
-    organizationRegistered: Boolean(matchedOrgId),
-    ownerPerson: { type: 'Person', id: ownerPersonId },
-    ...(matchedOrgId && matchedOppId ? { opportunity: { type: 'Opportunity', id: matchedOppId } } : {}),
-  };
-
-  // 3. ProposeOutreachFollowUp payload (Scenario draft proposal, Tier-2 HITL)
-  const dispatchConnector = draft.outreachChannel === 'email' ? 'feishu_mail' : 'feishu_task';
-  const dispatchOperation = draft.outreachChannel === 'email' ? 'mail_draft' : 'task_create';
-  const targetSummary = desensitizeLeadText(
-    draft.outreachChannel === 'email'
-      ? `${lead.company || peerLabel} (${(lead.extractedEmails || []).map(maskEmailForSanitizedReport).join(', ')})`
-      : `${peerLabel} (${draft.outreachChannel})`,
-    240,
-  );
-
-  const proposeOutreachFollowUp = {
-    strategyAction: draft.outreachChannel === 'email' ? 'send_follow_up' : 'switch_channel',
-    cadenceStage: 'd1_receipt_check',
-    followUpStrategySummary: desensitizeLeadText(
-      `来源 ${sourceChannel}（${lead.subClass || lead.leadTrack}）：${draft.channelNotice}`,
-      600,
-    ),
-    nextFollowUpDays: 3,
-    dispatchConnector,
-    dispatchOperation,
-    draftSubject: draft.subject,
-    draftBody: draft.body,
-    draftTargetSummary: targetSummary,
-    updatedOpportunityNextAction: proposedNextAction,
-  };
-
-  // 4. Tier-2 ExternalDispatch Draft (HARDCODED tier2_hitl + status=draft + autoSend=false)
-  const externalDispatchDraft = {
-    name: desensitizeLeadText(`[Tier-2 草稿] ${peerLabel} · ${draft.outreachChannel}`, 240),
-    connector: dispatchConnector,
-    operation: dispatchOperation,
-    governanceTier: 'tier2_hitl',
-    status: 'draft',
-    requiresHumanApproval: true,
-    approvalSurface: 'feishu_card_2_0',
-    autoSend: false,
-    outreachChannel: draft.outreachChannel,
-    targetSummary,
-    dataScope: 'company_internal',
-    payloadJson: JSON.stringify({
-      sourceChannel,
+  actions.push({
+    action: 'RecordEvidence',
+    targetId: evidenceId,
+    summary: `留存完整线索证据 ${evidenceId}`,
+    input: {
+      id: evidenceId,
+      name: desensitizeLeadText(`[线索证据·${sourceChannel}] ${oppTitle}`, 240),
+      kind: 'outreach_activity',
+      sourceRef: (lead.sourceUrl || `${sourceChannel}:${sourceId}`).slice(0, 500),
+      sourceVersion: lead.visionModel ? `v2:${lead.visionModel}` : 'social-leads-v2',
+      occurredAt,
+      ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
+      ...(oppId ? { opportunity: { type: 'Opportunity', id: oppId } } : {}),
+      sourceSystem: sourceChannel,
       sourceId,
-      dedupeKey,
-      leadTrack: lead.leadTrack,
-      outreachChannel: draft.outreachChannel,
-      recipientMasked: (lead.extractedEmails || []).map(maskEmailForSanitizedReport),
-      emailDomains: draft.emailDomains,
-      hasWechat: Boolean(lead.wechatMentioned || lead.wechatShared),
-      subject: draft.subject,
-      body: draft.body,
-      cvAttachmentNotice: draft.cvAttachmentNotice,
-      pitchDeckNotice: draft.pitchDeckNotice,
-      channelNotice: draft.channelNotice,
-      requiresHumanApproval: true,
-      autoSend: false,
-    }),
-  };
+      confirmationState: 'provisional',
+      notes: JSON.stringify(evidenceMeta).slice(0, 3800),
+    },
+  });
 
-  assertNoSensitiveLeakage(communicationIntake, `CommunicationIntake:${sourceId}`);
-  assertNoSensitiveLeakage(submitCrmSalesSignal, `SubmitCrmSalesSignal:${sourceId}`);
-  assertNoSensitiveLeakage(proposeOutreachFollowUp, `ProposeOutreachFollowUp:${sourceId}`);
-  assertNoSensitiveLeakage(externalDispatchDraft, `ExternalDispatch:${sourceId}`);
+  // 6. UpsertOutreachThread + Scenario ProposeOutreachFollowUp (Tier-2 ExternalDispatch, ZERO auto-send!)
+  const threadRef = sourceId;
+  const threadId = `outreach-${salesKey([bridgeChannel, threadRef]).slice(0, 20)}`;
+  const existingThread =
+    dedupeGraph?.outreachThreadById?.get(threadId) ||
+    dedupeGraph?.outreachThreadByRef?.get(`${bridgeChannel}:${threadRef}`) ||
+    null;
+
+  const shouldStageOutreach = isHighIntent;
+  if (shouldStageOutreach) {
+    const peerLabel = desensitizeLeadText(
+      lead.contactName && lead.companyName
+        ? `${lead.companyName} · ${lead.contactName}`
+        : lead.companyName || lead.contactName || 'Social Lead',
+      120,
+      'Social Lead',
+    );
+    const direction = sourceChannel === 'boss_zhipin' ? 'inbound' : 'outbound';
+    actions.push({
+      action: 'UpsertOutreachThread',
+      targetId: threadId,
+      summary: existingThread ? `更新外联线程 ${threadId}` : `建立外联线程 ${threadId}`,
+      input: {
+        channel: bridgeChannel,
+        threadRef,
+        name: desensitizeLeadText(`${peerLabel} · ${sourceChannel} · ${lead.positionTitle || lead.leadType}`, 400),
+        peerLabel,
+        peerFingerprint,
+        subject: draft.subject,
+        direction,
+        forceReplyState: 'follow_up_due',
+        ...(direction === 'inbound' ? { lastInboundAt: occurredAt } : { lastOutboundAt: occurredAt }),
+        lastMessageSummary: desensitizeLeadText(lead.summary, 600, oppTitle),
+        targetRecipientHint: (lead.contactEmail || lead.contactWechat || lead.sourceUrl || peerLabel).slice(0, 300),
+        ownerPerson: { type: 'Person', id: ownerPersonId },
+        ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
+        ...(oppId ? { opportunity: { type: 'Opportunity', id: oppId } } : {}),
+        dataScope: 'company_internal',
+        sourceSystem: sourceChannel,
+        sourceId,
+        occurredAt,
+      },
+    });
+
+    const dispatchConnector = draft.outreachChannel === 'email' ? 'feishu_mail' : 'feishu_task';
+    const dispatchOperation = draft.outreachChannel === 'email' ? 'mail_draft' : 'task_create';
+    const targetSummary = desensitizeLeadText(
+      draft.outreachChannel === 'email'
+        ? `${lead.companyName || peerLabel} (${maskEmailForSanitizedReport(lead.contactEmail)})`
+        : `${peerLabel} (${draft.outreachChannel})`,
+      240,
+    );
+    const strategySummary = desensitizeLeadText(
+      `来源 ${sourceChannel}（${lead.intentSignal}，${lead.leadType}）：${draft.channelNotice}`,
+      600,
+    );
+
+    actions.push({
+      action: 'ProposeOutreachFollowUp',
+      targetId: threadId,
+      stagedInScenario: true,
+      governanceTier: 'tier2_hitl',
+      autoSend: false,
+      summary: `Scenario 暂存 Tier-2 外联草稿 (${dispatchConnector}:${dispatchOperation}，待飞书审批)`,
+      input: {
+        thread: { type: 'OutreachThread', id: threadId },
+        strategyAction: draft.outreachChannel === 'email' ? 'send_follow_up' : 'switch_channel',
+        cadenceStage: 'd1_receipt_check',
+        followUpStrategySummary: strategySummary,
+        nextFollowUpDays: 3,
+        dispatchConnector,
+        dispatchOperation,
+        draftSubject: draft.subject,
+        draftBody: draft.body,
+        draftTargetSummary: targetSummary,
+        recipientAddressOrChatId: (lead.contactEmail || lead.contactWechat || peerLabel).slice(0, 280),
+        updatedOpportunityNextAction: nextActionText,
+      },
+    });
+  }
+
+  // Validate EVERY planned action against real MDNCompany Ontology schemas
+  const schemaValidationErrors = [];
+  for (const act of actions) {
+    const errs = validateOntologyActionPayload(act.action, act.input);
+    for (const e of errs) schemaValidationErrors.push(e);
+  }
+
+  const alreadyInIntake = Boolean(dedupeGraph?.existingIntakeSourceIds?.has(sourceId));
 
   return {
+    // First-class top-level structured fields (explicitly guaranteed on EVERY lead!)
+    sourceTimestamp: lead.sourceTimestamp || null,
+    sourceChannel: lead.sourceChannel,
+    sourceUrl: lead.sourceUrl || null,
+    companyName: lead.companyName || null,
+    contactName: lead.contactName || null,
+    contactTitle: lead.contactTitle || null,
+    contactEmail: lead.contactEmail || null,
+    contactWechat: lead.contactWechat || null,
+    positionTitle: lead.positionTitle || null,
+    leadType: lead.leadType,
+    intentSignal: lead.intentSignal,
+    location: lead.location || null,
+    salaryOrBudget: lead.salaryOrBudget || null,
+    summary: desensitizeLeadText(lead.summary, 320, oppTitle),
+    confidence: Number(lead.confidence ?? 0.8),
+    // Masked views & governance / dedupe metadata
+    contactEmailMasked: maskEmailForSanitizedReport(lead.contactEmail),
+    contactWechatMasked: maskWechatForSanitizedReport(lead.contactWechat),
     dedupeKey,
     sourceId,
-    sourceChannel,
-    leadKind: lead.leadKind,
-    subClass: lead.subClass || lead.leadTrack,
-    leadTrack: lead.leadTrack,
-    priority: lead.priority || (lead.leadTrack === 'company_b2b' ? 'high' : 'warm'),
-    dedupeStatus: alreadyIngested ? 'duplicate_in_mdn_intake' : matchedOrgId ? 'matched_existing_org' : 'new_lead',
-    matchedOrganizationId: matchedOrgId,
-    matchedOpportunityId: matchedOppId,
-    company: desensitizeLeadText(lead.company, 120, 'Unknown'),
-    peerLabel,
-    roleOrNeed: desensitizeLeadText(lead.roleOrNeed, 160),
-    noteUrl: lead.noteUrl || null,
-    occurredAt,
+    visionModel: lead.visionModel || null,
+    emailFromVisionImage: Boolean(lead.emailFromVisionImage),
     outreachChannel: draft.outreachChannel,
-    contactsSummary: {
-      emailCount: (lead.extractedEmails || []).length,
-      emailsMasked: (lead.extractedEmails || []).map(maskEmailForSanitizedReport),
-      emailDomains: draft.emailDomains,
-      emailsFromOcrCount: (lead.emailsFromOcr || []).length,
-      emailsFromOcrMasked: (lead.emailsFromOcr || []).map(maskEmailForSanitizedReport),
-      wechatMentioned: Boolean(lead.wechatMentioned || lead.wechatShared),
-      wechatHandleCount: (lead.wechatHandles || []).length,
-    },
     cvAttachmentNotice: draft.cvAttachmentNotice,
     channelNotice: draft.channelNotice,
-    payloads: {
-      communicationIntake,
-      submitCrmSalesSignal,
-      proposeOutreachFollowUp,
-      externalDispatchDraft,
+    dedupe: {
+      organizationStatus: orgActionKind,
+      organizationId: orgId,
+      personStatus: personActionKind,
+      personId,
+      opportunityStatus: oppActionKind,
+      opportunityId: oppId,
+      outreachThreadId: shouldStageOutreach ? threadId : null,
+      outreachThreadExists: Boolean(existingThread),
+      alreadyInCommunicationIntake: alreadyInIntake,
+    },
+    plannedActionNames: actions.map((a) => (a.stagedInScenario ? `${a.action}(Scenario/Tier-2)` : a.action)),
+    plannedOntologyActions: actions,
+    schemaValidationErrors,
+    governance: {
+      tier: 'tier2_hitl',
+      autoSend: false,
+      requiresHumanApproval: true,
+      approvalSurface: 'feishu_card_2_0',
     },
   };
 }
 
 /**
- * Render human-readable Markdown summary report (100% sanitized).
+ * Execute planned MDNCompany Ontology actions in `--apply` mode (strictly ZERO auto-send!).
  */
-export function renderMarkdownReport(report) {
+async function executeOntologyActionsForLead(lead, client, { reviewerId = DEFAULT_REVIEWER_ID } = {}) {
+  const executed = [];
+  const errors = [];
+
+  for (const act of lead.plannedOntologyActions) {
+    if (act.schemaValidationErrors?.length) {
+      errors.push({ action: act.action, error: 'schema_validation_failed' });
+      continue;
+    }
+    const reqId = `social-v2-${safeHexKey(`${lead.sourceId}:${act.action}:${act.targetId}`, 28)}`;
+
+    try {
+      if (act.stagedInScenario && act.action === 'ProposeOutreachFollowUp') {
+        const scenReqId = `social-scen-${safeHexKey(`${lead.sourceId}:scenario`, 24)}`;
+        const scenario = await client.createScenario({
+          requestId: scenReqId,
+          name: `Social Lead Outreach: ${desensitizeLeadText(lead.companyName || lead.contactName || lead.sourceId, 80)}`,
+          description: `隔离 Scenario 暂存 Tier-2 外联草稿（来源 ${lead.sourceChannel}，零自动发送，待飞书卡片审批）`,
+        });
+        const scenarioId = scenario.id;
+        await client.invokeAction('ProposeOutreachFollowUp', reqId, act.input, { scenarioId });
+        const inspected = await client.inspectScenario(scenarioId);
+        const submitReqId = `social-submit-${safeHexKey(`${lead.sourceId}:submit`, 24)}`;
+        await client.invokeAction('SubmitScenarioReviewForMerge', submitReqId, {
+          id: scenarioId,
+          revision: inspected.revision,
+          reviewers: [reviewerId],
+          merge: {
+            action: 'MergeOutreachFollowUpProposal',
+            input: {
+              thread: act.input.thread,
+              scenarioId,
+              revision: inspected.revision + 1,
+            },
+          },
+        });
+        executed.push({
+          action: 'ProposeOutreachFollowUp',
+          targetId: act.targetId,
+          scenarioId,
+          status: 'pending_human_approval',
+          autoSent: false,
+        });
+      } else {
+        const res = await client.invokeAction(act.action, reqId, act.input);
+        executed.push({
+          action: act.action,
+          targetId: act.targetId,
+          status: 'applied',
+          autoSent: false,
+          result: res,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err?.httpStatus === 409 && /already used|already exists/i.test(msg)) {
+        executed.push({ action: act.action, targetId: act.targetId, status: 'idempotent_existing', autoSent: false });
+      } else {
+        errors.push({ action: act.action, targetId: act.targetId, error: desensitizeLeadText(msg, 240) });
+      }
+    }
+  }
+
+  return { executed, errors };
+}
+
+/**
+ * Render clean Markdown report with exact required lead table:
+ * [时间 | 渠道 | 公司 | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作]
+ */
+export function renderMarkdownReport(report, { maskContacts = true } = {}) {
+  const s = report.summary;
   const lines = [
-    '# Dual-Channel Social & Job Leads Report (Boss Zhipin + Xiaohongshu)',
+    '# Dual-Channel Social & Job Leads Report (v2 — Multimodal Vision + Native MDNCompany Ontology)',
     '',
     `- **Generated At**: ${report.generatedAt}`,
     `- **Mode**: \`${report.mode}\` (Auto-Send: **DISABLED / Tier-2 HITL Approval Required**)`,
-    `- **Channels**: ${report.channels.join(', ')}`,
-    `- **Gateway Lookup**: ${report.gatewayConnected ? `connected (${report.gatewayUrl})` : 'offline local dedupe'}`,
-    `- **Total Qualified Leads (Post-Dedupe)**: ${report.summary.totalQualifiedLeads}`,
-    `  - Boss Zhipin Warm Leads: ${report.summary.bossWarmLeads} (pricing/B2B: ${report.summary.bossByClass.warm_pricing_or_b2b}, resume/email: ${report.summary.bossByClass.warm_resume_or_email}, engaged: ${report.summary.bossByClass.warm_engaged}; excluded rejected: ${report.summary.bossByClass.rejected})`,
-    `  - Boss Zhipin High-ICP AI Companies: ${report.summary.bossIcpCompanies}`,
-    `  - Xiaohongshu Qualified Leads: ${report.summary.xhsQualifiedLeads} (company_b2b: ${report.summary.xhsByTrack.company_b2b}, personal_ai_role: ${report.summary.xhsByTrack.personal_ai_role}, with email: ${report.summary.xhsWithEmail}, image OCR email hits: ${report.summary.xhsOcrEmailHits})`,
-    `  - Xiaohongshu Fail-Closed Triggered: ${report.summary.xhsFailClosed ? `YES (${report.summary.xhsStoppedReason})` : 'no'}`,
-    '',
-    '> **Governance Notice**: Every outreach draft is staged strictly as Tier-2 `ExternalDispatch` (`governanceTier: "tier2_hitl"`, `status: "draft"`, `autoSend: false`). `xhs` CLI does not support web DM; Boss Zhipin collector is strictly read-only against local files.',
+    `- **Recency Window**: last **${report.windowDays} days** (\`oldestIncludedAt=${s.oldestIncludedAt || 'n/a'}\`, \`newestIncludedAt=${s.newestIncludedAt || 'n/a'}\`, \`excludedStaleCount=${s.excludedStaleCount}\`)`,
+    `- **MDNCompany Ontology (:4780)**: ${report.gatewayConnected ? `connected (${report.gatewayUrl}, existing Orgs=${s.liveOntologyCounts?.organizations ?? 0}, Persons=${s.liveOntologyCounts?.persons ?? 0}, Opps=${s.liveOntologyCounts?.opportunities ?? 0}, Threads=${s.liveOntologyCounts?.outreachThreads ?? 0})` : 'offline local dedupe'}`,
+    `- **Vision Model**: \`${s.xhsVisionModel || 'n/a'}\` (calls=${s.xhsVisionCalls}, imagesSent=${s.xhsVisionImagesSent}, visionEmailHits=${s.xhsVisionEmailHits})`,
+    `- **Boss Local Freshness**: \`${s.bossDataFreshnessAt || 'n/a'}\` (fresh warm leads=${s.bossWarmLeads}, fresh ICP companies=${s.bossIcpCompanies}, excluded stale=${s.bossExcludedStaleCount})`,
+    `- **Planned MDNCompany Ontology Actions**: Orgs=${report.ontologyPlan.organizationsToCreate}, Persons=${report.ontologyPlan.personsToCreate}, Opps=${report.ontologyPlan.opportunitiesPlanned}, Links=${report.ontologyPlan.linksPlanned}, Signals=${report.ontologyPlan.signalsPlanned}, Evidences=${report.ontologyPlan.evidencesPlanned}, Threads=${report.ontologyPlan.outreachThreadsPlanned}, Tier-2 Proposals=${report.ontologyPlan.outreachProposalsPlanned} (schema errors: ${report.ontologyPlan.schemaValidationErrorCount})`,
     '',
   ];
 
-  const bossWarm = report.leads.filter((l) => l.leadKind === 'boss_warm_reply');
-  if (bossWarm.length > 0) {
-    lines.push('## Channel A1 — Boss Zhipin Warm Leads (Read-Only Local)', '');
-    lines.push('| Class | Track | Company / Peer | Outreach Channel | Contact Signals | Summary |');
-    lines.push('| --- | --- | --- | --- | --- | --- |');
-    for (const l of bossWarm) {
-      const contactStr =
-        l.contactsSummary.emailCount > 0
-          ? l.contactsSummary.emailsMasked.join(', ')
-          : l.contactsSummary.wechatMentioned
-            ? 'WeChat mentioned/shared'
-            : 'Boss chat only';
-      lines.push(
-        `| \`${l.subClass}\` | \`${l.leadTrack}\` | ${l.peerLabel.replace(/\|/g, '/')} | \`${l.outreachChannel}\` | ${contactStr} | ${l.payloads.communicationIntake.topicSummary.slice(0, 90).replace(/\|/g, '/')} |`,
-      );
-    }
-    lines.push('');
+  if (s.bossPausedWarning) {
+    lines.push(`> **Boss Zhipin Freshness Notice**: ${s.bossPausedWarning}`, '');
+  }
+  if (s.xhsFailClosed) {
+    lines.push(`> **Xiaohongshu Fail-Closed Stop**: ${s.xhsStoppedReason}`, '');
   }
 
-  const xhsLeads = report.leads.filter((l) => l.leadKind === 'xhs_post');
-  if (xhsLeads.length > 0) {
-    lines.push('## Channel B — Xiaohongshu AI Recruiting & B2B Leads (Text + macOS Vision OCR)', '');
-    lines.push('| Track | Company / Team | Role / Need | Outreach Channel | Extracted Emails (Masked / OCR) | Note |');
-    lines.push('| --- | --- | --- | --- | --- | --- |');
-    for (const l of xhsLeads) {
-      const emailStr =
-        l.contactsSummary.emailCount > 0
-          ? `${l.contactsSummary.emailsMasked.join(', ')}${l.contactsSummary.emailsFromOcrCount > 0 ? ' **(OCR hit)**' : ''}`
-          : l.contactsSummary.wechatMentioned
-            ? 'WeChat mentioned (manual)'
-            : 'None (manual XHS)';
-      lines.push(
-        `| \`${l.leadTrack}\` | ${l.company.replace(/\|/g, '/')} | ${l.roleOrNeed.slice(0, 60).replace(/\|/g, '/')} | \`${l.outreachChannel}\` | ${emailStr} | ${l.noteUrl || '-'} |`,
-      );
-    }
-    lines.push('');
+  lines.push(
+    '## Fresh Qualified Leads (Strict Recency Window)',
+    '',
+    '| 时间 | 渠道 | 公司 | 联系人 | Email/微信 | 职位/需求 | 拟写入 MDNCompany 本体动作 |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+  );
+
+  const esc = (v) => String(v ?? '-').replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim() || '-';
+
+  for (const l of report.leads) {
+    const timeStr = l.sourceTimestamp ? l.sourceTimestamp.slice(0, 10) : '-';
+    const chStr = l.sourceChannel === 'xiaohongshu' ? '小红书' : l.intentSignal === 'high_icp_company' ? 'Boss(ICP)' : 'Boss';
+    const companyStr = esc(l.companyName || '-');
+    const contactStr = esc([l.contactName, l.contactTitle].filter(Boolean).join(' / ') || '-');
+    const emailDisp = maskContacts ? l.contactEmailMasked : l.contactEmail;
+    const wxDisp = maskContacts ? l.contactWechatMasked : l.contactWechat;
+    const contactChan = [
+      emailDisp ? `Email: ${emailDisp}${l.emailFromVisionImage ? ' (Vision)' : ''}` : null,
+      wxDisp ? `WX: ${wxDisp}` : null,
+    ]
+      .filter(Boolean)
+      .join('; ') || `(${l.outreachChannel})`;
+    const posStr = esc(`${l.positionTitle || l.summary}`.slice(0, 48));
+    const actsStr = esc(l.plannedActionNames.join(' → '));
+    lines.push(`| ${timeStr} | ${chStr} | ${companyStr} | ${contactStr} | ${esc(contactChan)} | ${posStr} | ${actsStr} |`);
   }
 
-  const bossIcp = report.leads.filter((l) => l.leadKind === 'boss_icp_company');
-  if (bossIcp.length > 0) {
-    lines.push('## Channel A2 — Boss Zhipin High-ICP AI Hiring Companies (Supplementary B2B Signals)', '');
-    lines.push('| Company | Roles / Pain Points | Recruiter / Salary |');
-    lines.push('| --- | --- | --- |');
-    for (const l of bossIcp.slice(0, 15)) {
-      lines.push(
-        `| ${l.company.replace(/\|/g, '/')} | ${l.roleOrNeed.slice(0, 90).replace(/\|/g, '/')} | ${l.payloads.communicationIntake.topicSummary.slice(0, 80).replace(/\|/g, '/')} |`,
-      );
-    }
-    lines.push('');
-  }
-
+  lines.push('');
   if (report.warnings.length > 0) {
     lines.push('## Warnings & Diagnostics', '');
     for (const w of report.warnings) lines.push(`- ${w}`);
     lines.push('');
   }
-
   return lines.join('\n');
 }
 
@@ -596,64 +1066,92 @@ async function writeAtomicFile(targetPath, content, mode = 0o600) {
 }
 
 /**
- * Top-level dual-channel orchestrator.
+ * Top-level dual-channel orchestrator (v2).
  */
 export async function collectSocialJobLeads(options = {}) {
   const {
     mode = 'dry-run',
     channels = VALID_SOCIAL_CHANNELS,
+    windowDays = DEFAULT_WINDOW_DAYS,
     bossDataDir = DEFAULT_BOSS_DATA_DIR,
     includeIcpCompanies = true,
-    maxIcpCompanies = 20,
+    maxIcpCompanies = 15,
     xhsQueries = DEFAULT_XHS_QUERIES,
     maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT,
     maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT,
-    skipOcr = false,
+    skipVision = false,
+    visionBaseUrl = DEFAULT_VISION_BASE_URL,
+    visionModel = DEFAULT_VISION_MODEL,
+    visionApiKey = null,
+    proxyConfigPath = DEFAULT_PROXY_CONFIG_PATH,
+    visionMockPath = null,
+    visionMockData: explicitVisionMockData = null,
     xhsBin = DEFAULT_XHS_BIN,
     cvPdfPath = process.env.MDN_SONIC_CV_PDF_PATH?.trim() || null,
-    gatewayUrl = null,
-    gatewayExplicit = false,
+    gatewayUrl = process.env.MDN_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL,
+    offline = false,
     token: explicitToken = null,
     outputJsonPath = null,
     outputMdPath = null,
+    maskReportContacts = true,
     ownerPersonId = DEFAULT_OWNER_PERSON_ID,
+    reviewerId = DEFAULT_REVIEWER_ID,
     now = new Date(),
-    // Injectable hooks for tests
+    // Test / DI hooks
     bossCollector = collectBossLeads,
     xhsCollector = collectXhsLeads,
     xhsCliRunner = undefined,
-    ocrRunner = undefined,
+    imageLoader = undefined,
+    visionExtractor = undefined,
     sleepFn = undefined,
     randomFn = undefined,
     fetchImpl = fetch,
   } = options;
 
-  const nowIso = (now instanceof Date ? now : new Date(now)).toISOString();
+  const refDate = now instanceof Date ? now : new Date(now);
+  const nowIso = refDate.toISOString();
+  const effectiveWindowDays = Math.max(1, Number(windowDays) || DEFAULT_WINDOW_DAYS);
   const selectedChannels = [...new Set(channels.filter((c) => VALID_SOCIAL_CHANNELS.includes(c)))];
   const warnings = [];
   const channelResults = {};
 
-  // Step 1: Collect Channel A (Boss Zhipin 100% local read-only)
+  let visionMockData = explicitVisionMockData;
+  if (!visionMockData && visionMockPath) {
+    visionMockData = JSON.parse(await readFile(visionMockPath, 'utf8'));
+  }
+
+  // Step 1: Channel A — Boss Zhipin 100% read-only local collector (strict recency window)
   if (selectedChannels.includes('boss')) {
     const bossRes = await bossCollector({
       bossDataDir,
       includeIcpCompanies,
       maxIcpCompanies,
+      windowDays: effectiveWindowDays,
+      referenceDate: refDate,
     });
     channelResults.boss = bossRes;
     for (const w of bossRes.warnings ?? []) warnings.push(`boss: ${desensitizeLeadText(w, 240)}`);
   }
 
-  // Step 2: Collect Channel B (Xiaohongshu xhs CLI + macOS Vision OCR)
+  // Step 2: Channel B — Xiaohongshu xhs CLI + gemini-4-neon-xhigh Multimodal Vision (strict recency window)
   if (selectedChannels.includes('xhs')) {
     const xhsRes = await xhsCollector({
       queries: xhsQueries,
       maxNotesPerQuery,
       maxImagesPerNote,
-      skipOcr,
+      windowDays: effectiveWindowDays,
+      referenceDate: refDate,
+      skipVision,
+      visionBaseUrl,
+      visionModel,
+      visionApiKey,
+      proxyConfigPath,
+      visionMockData,
       xhsBin,
+      fetchImpl,
       ...(xhsCliRunner ? { runXhsCli: xhsCliRunner } : {}),
-      ...(ocrRunner ? { ocrRunner } : {}),
+      ...(imageLoader ? { imageLoader } : {}),
+      ...(visionExtractor ? { visionExtractor } : {}),
       ...(sleepFn ? { sleepFn } : {}),
       ...(randomFn ? { randomFn } : {}),
     });
@@ -661,21 +1159,23 @@ export async function collectSocialJobLeads(options = {}) {
     for (const w of xhsRes.warnings ?? []) warnings.push(`xhs: ${desensitizeLeadText(w, 240)}`);
   }
 
-  // Step 3: Optional MDNCompany Gateway read-only dedupe (ONLY when explicitly configured or --apply)
+  // Step 3: Live Read-Only MDNCompany Ontology (:4780) Dedupe (unless --offline)
   let gatewayConnected = false;
   let gatewayOrigin = null;
+  let gatewayTokenAlias = null;
   let dedupeGraph = null;
   let gatewayClient = null;
 
-  const shouldConnectGateway = mode === 'apply' || Boolean(gatewayExplicit && gatewayUrl);
-  if (shouldConnectGateway) {
-    gatewayOrigin = assertLoopbackGatewayUrl(gatewayUrl || DEFAULT_GATEWAY_URL);
-    const resolvedToken = await resolveCrmSyncToken(explicitToken);
+  const shouldConnectGateway = mode === 'apply' || !offline;
+  if (shouldConnectGateway && gatewayUrl) {
+    gatewayOrigin = assertLoopbackGatewayUrl(gatewayUrl);
+    const { token: resolvedToken, alias } = await resolveOntologyToken(explicitToken, { preferOperator: true });
+    gatewayTokenAlias = alias;
     if (!resolvedToken) {
       if (mode === 'apply') {
-        throw new Error('--apply requires --token, MDN_CRM_SYNC_TOKEN, or ~/.mdn-company/tokens.json');
+        throw new Error('--apply requires --token, MDN_OPERATOR_TOKEN, or ~/.mdn-company/tokens.json');
       }
-      warnings.push('gateway: skipped live dedupe lookup (no crm-sync token provided)');
+      warnings.push('gateway: skipped live :4780 Ontology dedupe (no token configured)');
     } else {
       const candidate = createLoopbackGatewayClient(gatewayOrigin, resolvedToken, { fetchImpl });
       try {
@@ -686,177 +1186,117 @@ export async function collectSocialJobLeads(options = {}) {
       } catch (err) {
         if (mode === 'apply') throw err;
         warnings.push(
-          `gateway: could not reach ${gatewayOrigin}; proceeding with local dedupe (${desensitizeLeadText(err.message, 120)})`,
+          `gateway: could not reach ${gatewayOrigin} for live dedupe (${desensitizeLeadText(err.message, 120)}); proceeding with offline local dedupe`,
         );
       }
     }
   }
 
-  // Step 4: Normalize, Deduplicate & Format MDNCompany Tier-2 Payloads
-  const rawLeads = [];
+  // Step 4: Merge fresh leads across channels, dedupe, and plan schema-valid MDNCompany Ontology actions
+  const rawFreshLeads = [];
   const warmBossCompanyKeys = new Set();
 
   if (channelResults.boss) {
     for (const w of channelResults.boss.warmLeads ?? []) {
-      const normComp = normalizeCompanyName(w.company);
-      if (normComp) warmBossCompanyKeys.add(normComp);
-      rawLeads.push({
-        sourceChannel: 'boss_zhipin',
-        leadKind: 'boss_warm_reply',
-        subClass: w.classification,
-        leadTrack: w.leadTrack,
-        priority: w.priority,
-        confidence: w.classification === 'warm_pricing_or_b2b' ? 92 : w.classification === 'warm_resume_or_email' ? 90 : 80,
-        conversationKey: w.conversationKey,
-        conversationTitle: w.conversationTitle,
-        peerLabel: w.conversationTitle,
-        company: w.company,
-        roleOrNeed: w.recruiterTitle ? `${w.recruiterTitle} · Boss 沟通线索` : 'Boss 活跃沟通线索',
-        snippet: w.lastMessageSnippet,
-        reason: w.reason,
-        occurredAt: w.latestAt || nowIso,
-        extractedEmails: w.extractedEmails ?? [],
-        emailsFromOcr: [],
-        wechatShared: Boolean(w.wechatShared),
-        wechatMentioned: Boolean(w.wechatShared),
-        wechatHandles: w.wechatHandles ?? [],
-      });
+      const ck = normalizeCompanyName(w.companyName);
+      if (ck) warmBossCompanyKeys.add(ck);
+      rawFreshLeads.push(w);
     }
-
     for (const icp of channelResults.boss.icpCompanies ?? []) {
-      const normComp = normalizeCompanyName(icp.company);
-      if (normComp && warmBossCompanyKeys.has(normComp)) continue; // Avoid duplicating company already in active warm replies
-      const painStr = (icp.jdPainPoints || []).slice(0, 3).join(' / ');
-      const salStr = (icp.salaryTexts || []).slice(0, 2).join(', ');
-      const recStr = (icp.recruiterTitles || []).slice(0, 2).join(', ');
-      rawLeads.push({
-        sourceChannel: 'boss_zhipin',
-        leadKind: 'boss_icp_company',
-        subClass: 'high_icp_company',
-        leadTrack: 'company_b2b',
-        priority: icp.icpScore >= 75 ? 'high' : 'supplementary',
-        confidence: icp.icpScore,
-        icpScore: icp.icpScore,
-        peerLabel: `${icp.company}${recStr ? ` (${recStr})` : ''}`,
-        company: icp.company,
-        roleOrNeed: (icp.roles || []).slice(0, 3).join(' / ') || 'AI / Agent 招聘企业',
-        snippet: [salStr && `薪资:${salStr}`, painStr && `痛点:${painStr}`, icp.companySize, icp.stage]
-          .filter(Boolean)
-          .join(' | '),
-        reason: `Boss gate-decisions high-ICP AI hiring signal (score=${icp.icpScore}, roles=${(icp.roles || []).length})`,
-        occurredAt: icp.latestDecidedAt || nowIso,
-        extractedEmails: [],
-        emailsFromOcr: [],
-        wechatShared: false,
-        wechatMentioned: false,
-        wechatHandles: [],
-      });
+      const ck = normalizeCompanyName(icp.companyName);
+      if (ck && warmBossCompanyKeys.has(ck)) continue;
+      rawFreshLeads.push(icp);
     }
   }
 
   if (channelResults.xhs) {
     for (const note of channelResults.xhs.leads ?? []) {
-      rawLeads.push({
-        sourceChannel: 'xiaohongshu',
-        leadKind: 'xhs_post',
-        subClass: note.leadTrack,
-        leadTrack: note.leadTrack,
-        priority: (note.extractedEmails || []).length > 0 ? 'high' : 'warm',
-        confidence: note.confidence ?? 78,
-        noteId: note.noteId,
-        noteUrl: note.noteUrl,
-        author: note.author,
-        peerLabel: `${note.company} · ${note.author || 'XHS'}`,
-        company: note.company,
-        roleOrNeed: note.roleOrNeed || note.title,
-        snippet: [note.title, note.salaryHint, note.locationHint].filter(Boolean).join(' | '),
-        reason: note.classificationReason,
-        occurredAt: note.publishedAt || nowIso,
-        extractedEmails: note.extractedEmails ?? [],
-        emailsFromOcr: note.emailsFromOcr ?? [],
-        wechatShared: false,
-        wechatMentioned: Boolean(note.wechatMentioned),
-        wechatHandles: note.wechatHandles ?? [],
-      });
+      rawFreshLeads.push(note);
     }
   }
 
-  const formattedLeads = [];
+  const plannedState = {
+    orgIdsByNorm: new Map(),
+    personIdsByKey: new Map(),
+    oppIdsByKey: new Map(),
+  };
+  const plannedLeads = [];
   const seenDedupeKeys = new Set();
   let localDuplicatesSkipped = 0;
 
-  for (const raw of rawLeads) {
-    const formatted = buildMdnLeadPayloads(raw, {
+  for (const raw of rawFreshLeads) {
+    const planned = planOntologyActionsForLead(raw, {
       dedupeGraph,
+      plannedState,
       ownerPersonId,
       cvPdfPath,
       nowIso,
     });
-    if (seenDedupeKeys.has(formatted.dedupeKey)) {
+    if (seenDedupeKeys.has(planned.dedupeKey)) {
       localDuplicatesSkipped += 1;
       continue;
     }
-    seenDedupeKeys.add(formatted.dedupeKey);
-    formattedLeads.push(formatted);
+    seenDedupeKeys.add(planned.dedupeKey);
+    plannedLeads.push(planned);
   }
 
-  // Step 5: Opt-in --apply mode (ONLY stages sanitized MDNCompany sales signal for matched orgs; ZERO auto-send!)
+  // Step 5: Opt-in --apply execution against live :4780 (ZERO auto-send!)
   const appliedActions = [];
   const applyErrors = [];
   if (mode === 'apply' && gatewayClient) {
-    for (const lead of formattedLeads) {
-      if (lead.dedupeStatus === 'duplicate_in_mdn_intake') continue;
-      if (lead.matchedOrganizationId) {
-        const signalInput = { ...lead.payloads.submitCrmSalesSignal };
-        delete signalInput.organizationRegistered;
-        const reqId = `social-signal-${safeHexKey(`${lead.sourceId}:${lead.occurredAt}`, 24)}`;
-        try {
-          const res = await gatewayClient.invokeAction('SubmitCrmSalesSignal', reqId, signalInput);
-          appliedActions.push({
-            action: 'SubmitCrmSalesSignal',
-            requestId: reqId,
-            sourceId: lead.sourceId,
-            status: 'staged',
-            autoSent: false,
-            result: res,
-          });
-        } catch (err) {
-          applyErrors.push({
-            sourceId: lead.sourceId,
-            action: 'SubmitCrmSalesSignal',
-            error: desensitizeLeadText(err instanceof Error ? err.message : String(err), 240),
-          });
-        }
-      }
+    for (const lead of plannedLeads) {
+      if (lead.dedupe.alreadyInCommunicationIntake) continue;
+      const { executed, errors } = await executeOntologyActionsForLead(lead, gatewayClient, { reviewerId });
+      for (const ex of executed) appliedActions.push({ sourceId: lead.sourceId, ...ex });
+      for (const er of errors) applyErrors.push({ sourceId: lead.sourceId, ...er });
     }
   }
 
-  const bossCounts = channelResults.boss?.counts ?? {
-    totalThreadsScanned: 0,
-    warm_pricing_or_b2b: 0,
-    warm_resume_or_email: 0,
-    warm_engaged: 0,
-    rejected: 0,
-    cold_or_no_reply: 0,
+  // Aggregate Ontology plan counters
+  const ontologyPlan = {
+    organizationsToCreate: 0,
+    personsToCreate: 0,
+    opportunitiesPlanned: 0,
+    linksPlanned: 0,
+    signalsPlanned: 0,
+    evidencesPlanned: 0,
+    outreachThreadsPlanned: 0,
+    outreachProposalsPlanned: 0,
+    schemaValidationErrorCount: 0,
+    schemaValidationErrors: [],
   };
-  const xhsCounts = channelResults.xhs?.counts ?? {
-    queriesExecuted: 0,
-    notesScanned: 0,
-    notesRead: 0,
-    commentsFetched: 0,
-    ocrImagesProcessed: 0,
-    ocrEmailHitCount: 0,
-    qualifiedLeads: 0,
-    company_b2b: 0,
-    personal_ai_role: 0,
-    withEmail: 0,
-    filteredOut: 0,
-  };
+  for (const l of plannedLeads) {
+    for (const a of l.plannedOntologyActions) {
+      if (a.action === 'RegisterOrganization') ontologyPlan.organizationsToCreate += 1;
+      else if (a.action === 'RegisterPerson') ontologyPlan.personsToCreate += 1;
+      else if (a.action === 'RecordOpportunity') ontologyPlan.opportunitiesPlanned += 1;
+      else if (a.action === 'LinkCrmRelationships') ontologyPlan.linksPlanned += 1;
+      else if (a.action === 'SubmitCrmSalesSignal') ontologyPlan.signalsPlanned += 1;
+      else if (a.action === 'RecordEvidence') ontologyPlan.evidencesPlanned += 1;
+      else if (a.action === 'UpsertOutreachThread') ontologyPlan.outreachThreadsPlanned += 1;
+      else if (a.action === 'ProposeOutreachFollowUp') ontologyPlan.outreachProposalsPlanned += 1;
+    }
+    for (const err of l.schemaValidationErrors) {
+      ontologyPlan.schemaValidationErrorCount += 1;
+      ontologyPlan.schemaValidationErrors.push(`${l.sourceId}: ${err}`);
+    }
+  }
+
+  const includedTs = plannedLeads.map((l) => l.sourceTimestamp).filter(Boolean).sort();
+  const bossExcludedStale = Number(channelResults.boss?.excludedStaleCount ?? 0);
+  const xhsExcludedStale = Number(channelResults.xhs?.counts?.excludedStaleCount ?? 0);
 
   const report = {
-    status: applyErrors.length > 0 ? 'partial_error' : channelResults.xhs?.failClosed ? 'fail_closed_partial' : 'ok',
+    status:
+      applyErrors.length > 0 || ontologyPlan.schemaValidationErrorCount > 0
+        ? 'partial_error'
+        : channelResults.xhs?.failClosed
+          ? 'fail_closed_partial'
+          : 'ok',
+    schemaVersion: 'social-job-leads-v2',
     mode,
     generatedAt: nowIso,
+    windowDays: effectiveWindowDays,
     channels: selectedChannels,
     governance: {
       tier: 'tier2_hitl',
@@ -867,53 +1307,54 @@ export async function collectSocialJobLeads(options = {}) {
     },
     gatewayConnected,
     gatewayUrl: gatewayOrigin,
+    gatewayTokenAlias,
+    ontologyPlan,
     summary: {
-      totalQualifiedLeads: formattedLeads.length,
+      totalQualifiedLeads: plannedLeads.length,
       localDuplicatesSkipped,
-      bossThreadsScanned: bossCounts.totalThreadsScanned,
-      bossWarmLeads: formattedLeads.filter((l) => l.leadKind === 'boss_warm_reply').length,
-      bossByClass: {
-        warm_pricing_or_b2b: bossCounts.warm_pricing_or_b2b,
-        warm_resume_or_email: bossCounts.warm_resume_or_email,
-        warm_engaged: bossCounts.warm_engaged,
-        rejected: bossCounts.rejected,
-        cold_or_no_reply: bossCounts.cold_or_no_reply,
-      },
+      excludedStaleCount: bossExcludedStale + xhsExcludedStale,
+      bossExcludedStaleCount: bossExcludedStale,
+      xhsExcludedStaleCount: xhsExcludedStale,
+      oldestIncludedAt: includedTs[0] ?? null,
+      newestIncludedAt: includedTs[includedTs.length - 1] ?? null,
+      bossDataFreshnessAt: channelResults.boss?.bossDataFreshnessAt ?? null,
+      bossPausedWarning: channelResults.boss?.bossPausedWarning ?? null,
       bossSiteHealth: channelResults.boss?.siteHealth ?? null,
-      bossIcpCompanies: formattedLeads.filter((l) => l.leadKind === 'boss_icp_company').length,
-      xhsQueriesExecuted: xhsCounts.queriesExecuted,
-      xhsNotesScanned: xhsCounts.notesScanned,
-      xhsNotesRead: xhsCounts.notesRead,
-      xhsOcrImagesProcessed: xhsCounts.ocrImagesProcessed,
-      xhsOcrEmailHits: xhsCounts.ocrEmailHitCount,
-      xhsQualifiedLeads: formattedLeads.filter((l) => l.leadKind === 'xhs_post').length,
-      xhsByTrack: {
-        company_b2b: xhsCounts.company_b2b,
-        personal_ai_role: xhsCounts.personal_ai_role,
-      },
-      xhsWithEmail: xhsCounts.withEmail,
-      xhsFilteredOut: xhsCounts.filteredOut,
+      bossThreadsScanned: channelResults.boss?.counts?.totalThreadsScanned ?? 0,
+      bossWarmLeads: plannedLeads.filter((l) => l.sourceChannel === 'boss_zhipin' && l.intentSignal !== 'high_icp_company').length,
+      bossIcpCompanies: plannedLeads.filter((l) => l.sourceChannel === 'boss_zhipin' && l.intentSignal === 'high_icp_company').length,
+      xhsVisionModel: channelResults.xhs?.visionModel ?? null,
+      xhsQueriesExecuted: channelResults.xhs?.counts?.queriesExecuted ?? 0,
+      xhsNotesScanned: channelResults.xhs?.counts?.notesScanned ?? 0,
+      xhsNotesRead: channelResults.xhs?.counts?.notesRead ?? 0,
+      xhsVisionCalls: channelResults.xhs?.counts?.visionCalls ?? 0,
+      xhsVisionImagesSent: channelResults.xhs?.counts?.visionImagesSent ?? 0,
+      xhsVisionEmailHits: channelResults.xhs?.counts?.visionEmailHits ?? 0,
+      xhsQualifiedLeads: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu').length,
+      xhsWithEmail: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu' && Boolean(l.contactEmail)).length,
+      xhsWithWechat: plannedLeads.filter((l) => l.sourceChannel === 'xiaohongshu' && Boolean(l.contactWechat)).length,
+      xhsFilteredOut: channelResults.xhs?.counts?.filteredOut ?? 0,
       xhsFailClosed: Boolean(channelResults.xhs?.failClosed),
       xhsStoppedReason: channelResults.xhs?.stoppedReason
         ? desensitizeLeadText(channelResults.xhs.stoppedReason, 240)
         : null,
+      liveOntologyCounts: dedupeGraph?.counts ?? null,
       appliedActionsCount: appliedActions.length,
     },
-    leads: formattedLeads,
+    leads: plannedLeads,
     appliedActions,
     applyErrors,
     warnings,
-    desensitizationPassed: true,
   };
 
-  assertNoSensitiveLeakage(report, 'social_job_leads_final_report');
+  assertNoSecretLeakage(report, 'social_job_leads_v2_report');
 
   if (outputJsonPath) {
     await writeAtomicFile(outputJsonPath, JSON.stringify(report, null, 2) + '\n', 0o600);
   }
   if (outputMdPath) {
-    const md = renderMarkdownReport(report);
-    assertNoSensitiveLeakage(md, 'social_job_leads_markdown_report');
+    const md = renderMarkdownReport(report, { maskContacts: maskReportContacts });
+    assertNoSecretLeakage(md, 'social_job_leads_v2_markdown');
     await writeAtomicFile(outputMdPath, md + '\n', 0o600);
   }
 
@@ -927,20 +1368,25 @@ export async function collectSocialJobLeads(options = {}) {
 export function parseCliArgs(argv) {
   let mode = 'dry-run';
   let channels = [...VALID_SOCIAL_CHANNELS];
+  let windowDays = DEFAULT_WINDOW_DAYS;
   let bossDataDir = DEFAULT_BOSS_DATA_DIR;
   let includeIcpCompanies = true;
-  let maxIcpCompanies = 20;
+  let maxIcpCompanies = 15;
   let xhsQueries = [...DEFAULT_XHS_QUERIES];
   let maxNotesPerQuery = MAX_NOTES_PER_QUERY_DEFAULT;
   let maxImagesPerNote = MAX_IMAGES_PER_NOTE_DEFAULT;
-  let skipOcr = false;
+  let skipVision = false;
+  let visionBaseUrl = DEFAULT_VISION_BASE_URL;
+  let visionModel = DEFAULT_VISION_MODEL;
+  let visionMockPath = null;
   let xhsBin = DEFAULT_XHS_BIN;
   let cvPdfPath = process.env.MDN_SONIC_CV_PDF_PATH?.trim() || null;
-  let gatewayUrl = null;
-  let gatewayExplicit = false;
-  let token = process.env.MDN_CRM_SYNC_TOKEN?.trim() || null;
+  let gatewayUrl = process.env.MDN_GATEWAY_URL?.trim() || DEFAULT_GATEWAY_URL;
+  let offline = false;
+  let token = process.env.MDN_OPERATOR_TOKEN?.trim() || process.env.MDN_CRM_SYNC_TOKEN?.trim() || null;
   let outputJsonPath = null;
   let outputMdPath = null;
+  let maskReportContacts = true;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -959,6 +1405,10 @@ export function parseCliArgs(argv) {
         }
       }
       channels = [...new Set(list)];
+    } else if (arg === '--window-days') {
+      const n = Number(argv[++i]);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('--window-days must be a positive number');
+      windowDays = n;
     } else if (arg === '--boss-data-dir') {
       bossDataDir = resolve(String(argv[++i] ?? ''));
     } else if (arg === '--include-icp-companies') {
@@ -982,23 +1432,32 @@ export function parseCliArgs(argv) {
       maxNotesPerQuery = n;
     } else if (arg === '--max-images-per-note') {
       const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 0) throw new Error('--max-images-per-note must be a non-negative integer');
+      if (!Number.isInteger(n) || n < 0 || n > 4) throw new Error('--max-images-per-note must be an integer 0..4');
       maxImagesPerNote = n;
-    } else if (arg === '--skip-ocr') {
-      skipOcr = true;
+    } else if (arg === '--skip-vision') {
+      skipVision = true;
+    } else if (arg === '--vision-base-url') {
+      visionBaseUrl = String(argv[++i] ?? '').trim();
+    } else if (arg === '--vision-model') {
+      visionModel = String(argv[++i] ?? '').trim();
+    } else if (arg === '--vision-mock') {
+      visionMockPath = resolve(String(argv[++i] ?? ''));
     } else if (arg === '--xhs-bin') {
       xhsBin = String(argv[++i] ?? '').trim();
     } else if (arg === '--cv-pdf-path') {
       cvPdfPath = resolve(String(argv[++i] ?? ''));
     } else if (arg === '--gateway') {
       gatewayUrl = String(argv[++i] ?? '').trim();
-      gatewayExplicit = true;
+    } else if (arg === '--offline') {
+      offline = true;
     } else if (arg === '--token') {
       token = String(argv[++i] ?? '').trim();
     } else if (arg === '--output-json') {
       outputJsonPath = resolve(String(argv[++i] ?? ''));
     } else if (arg === '--output-md') {
       outputMdPath = resolve(String(argv[++i] ?? ''));
+    } else if (arg === '--raw-contacts-in-md') {
+      maskReportContacts = false;
     } else if (arg === '--help' || arg === '-h') {
       help = true;
     } else {
@@ -1009,20 +1468,25 @@ export function parseCliArgs(argv) {
   return {
     mode,
     channels,
+    windowDays,
     bossDataDir,
     includeIcpCompanies,
     maxIcpCompanies,
     xhsQueries,
     maxNotesPerQuery,
     maxImagesPerNote,
-    skipOcr,
+    skipVision,
+    visionBaseUrl,
+    visionModel,
+    visionMockPath,
     xhsBin,
     cvPdfPath,
     gatewayUrl,
-    gatewayExplicit,
+    offline,
     token,
     outputJsonPath,
     outputMdPath,
+    maskReportContacts,
     help,
   };
 }
@@ -1032,23 +1496,29 @@ function usageText() {
     'Usage: node mdn-foundry/sync/collect-social-job-leads.mjs [options]',
     '',
     'Options:',
-    '  --dry-run                     Collect, classify & build Tier-2 drafts offline without mutating MDNCompany (default)',
-    '  --apply                       Opt-in: stage sanitized sales signals for matched orgs on loopback Gateway (NEVER auto-sends)',
+    '  --dry-run                     Read-only live :4780 Ontology dedupe + action plan, zero writes (default)',
+    '  --apply                       Execute planned MDNCompany Ontology actions + Scenario Tier-2 drafts (ZERO auto-send)',
     '  --channels <boss,xhs>         Comma-separated channels (default: boss,xhs)',
+    `  --window-days <N>             Strict recency window in days for BOTH Boss & XHS (default: ${DEFAULT_WINDOW_DAYS})`,
     `  --boss-data-dir <dir>         Local read-only Boss Zhipin data dir (default: ${DEFAULT_BOSS_DATA_DIR})`,
-    '  --include-icp-companies       Include supplementary high-ICP AI companies from gate-decisions (default: true)',
+    '  --include-icp-companies       Include fresh high-ICP AI companies from gate-decisions (default: true)',
     '  --no-include-icp-companies    Skip gate-decisions ICP company aggregation',
-    '  --max-icp-companies <N>       Max supplementary ICP companies (default: 20)',
+    '  --max-icp-companies <N>       Max supplementary ICP companies (default: 15)',
     `  --xhs-queries <csv>           Xiaohongshu search queries (default: ${DEFAULT_XHS_QUERIES.join(',')})`,
     `  --max-notes-per-query <N>     Bounded notes read per XHS query (default: ${MAX_NOTES_PER_QUERY_DEFAULT}, hard cap: 20)`,
-    `  --max-images-per-note <N>     Max WB_DFT images OCRed per XHS note (default: ${MAX_IMAGES_PER_NOTE_DEFAULT}, hard cap: 9)`,
-    '  --skip-ocr                    Disable macOS Vision OCR (useful for fast unit tests / non-macOS)',
+    `  --max-images-per-note <0..4>  Max WB_DFT images sent to Vision per note (default: ${MAX_IMAGES_PER_NOTE_DEFAULT}, hard cap: 4)`,
+    `  --vision-base-url <url>       Antigravity proxy base URL (env MDN_SOCIAL_VISION_BASE_URL, default: ${DEFAULT_VISION_BASE_URL})`,
+    `  --vision-model <name>         Multimodal Vision model (env MDN_SOCIAL_VISION_MODEL, default: ${DEFAULT_VISION_MODEL})`,
+    '  --vision-mock <path.json>     Inject mock Vision JSON map by noteId (zero Vision network calls)',
+    '  --skip-vision                 Disable Vision extraction (deterministic text-only fallback)',
     `  --xhs-bin <path>              Path to local xhs CLI binary (default: ${DEFAULT_XHS_BIN})`,
     '  --cv-pdf-path <path>          Optional Sonic CV PDF path (env: MDN_SONIC_CV_PDF_PATH)',
-    '  --gateway <url>               Optional loopback MDNCompany Gateway URL for read-only dedupe lookup',
-    '  --token <token>               Optional crm-sync Bearer token (only used with --gateway or --apply)',
-    '  --output-json <path>          Write sanitized JSON report atomically (0600)',
-    '  --output-md <path>            Write sanitized Markdown summary report atomically (0600)',
+    `  --gateway <url>               Loopback MDNCompany Gateway URL (default: ${DEFAULT_GATEWAY_URL})`,
+    '  --offline                     Skip live :4780 Ontology dedupe lookup in --dry-run',
+    '  --token <token>               MDNCompany Bearer token (env MDN_OPERATOR_TOKEN or ~/.mdn-company/tokens.json)',
+    '  --output-json <path>          Write structured JSON report atomically (0600)',
+    '  --output-md <path>            Write Markdown lead summary table atomically (0600)',
+    '  --raw-contacts-in-md          Show unmasked emails/WeChat in local 0600 Markdown report (masked by default)',
     '  -h, --help                    Show this help message',
   ].join('\n');
 }
