@@ -24,6 +24,14 @@ import {
   normalizeTitleFingerprint,
   shouldExcludeFromPersonalLife,
 } from './boundary-filter.mjs';
+import {
+  createWechatFtsFallback,
+  getLatestMessageUnixTs,
+  isSessionStaleAfterMerge,
+  mergeWechatHistoryWithFts,
+  shouldTriggerWechatFtsFallback,
+  toUnixSeconds,
+} from './wechat-fts-fallback.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -618,7 +626,7 @@ async function loadCompanyContextSummary(companyGatewayUrl, companyToken) {
   }
 }
 
-function recordWxMetaStaleness(meta, unknownShardSet, staleChats, chatContext = null) {
+function recordWxUnknownShards(meta, unknownShardSet) {
   if (!meta || typeof meta !== 'object') return;
   if (Array.isArray(meta.unknown_shards)) {
     for (const shard of meta.unknown_shards) {
@@ -626,27 +634,25 @@ function recordWxMetaStaleness(meta, unknownShardSet, staleChats, chatContext = 
       if (clean) unknownShardSet.add(clean);
     }
   }
-  const metaStatus = String(meta.status ?? '').trim();
-  const sessionLastTs = Number(meta.session_last_timestamp ?? 0);
-  const chatLatestTs = Number(meta.chat_latest_timestamp ?? 0);
-  const sessionNewerThanScanned =
-    Number.isFinite(sessionLastTs) &&
-    Number.isFinite(chatLatestTs) &&
-    sessionLastTs > 0 &&
-    chatLatestTs > 0 &&
-    sessionLastTs > chatLatestTs;
-  const statusIndicatesStale = Boolean(metaStatus && /stale|unknown_shard/i.test(metaStatus));
-  if (chatContext && (sessionNewerThanScanned || statusIndicatesStale) && staleChats.length < 20) {
-    staleChats.push(
-      compact({
-        chat: chatContext.chat,
-        username: chatContext.username,
-        status: metaStatus || 'possibly_stale',
-        chatLatestAt: normalizeIso(chatLatestTs),
-        sessionLastAt: normalizeIso(sessionLastTs),
-      }),
-    );
-  }
+}
+
+export function buildPersonalWechatSyncReceipt(wechat) {
+  return {
+    status: wechat.status,
+    cacheHit: Boolean(wechat.cacheHit),
+    threads: (wechat.threads ?? []).length,
+    ...(wechat.stale ? { stale: true } : {}),
+    ...(wechat.unknownShards?.length ? { unknownShards: wechat.unknownShards } : {}),
+    ...(wechat.staleChats?.length ? { staleChats: wechat.staleChats } : {}),
+    ftsFallbackUsed: Boolean(wechat.ftsFallbackUsed),
+    ftsRecoveredThreads: Number(wechat.ftsRecoveredThreads ?? 0),
+    ftsRecoveredMessages: Number(wechat.ftsRecoveredMessages ?? 0),
+    ftsLatestTs:
+      Number.isFinite(Number(wechat.ftsLatestTs)) && Number(wechat.ftsLatestTs) > 0
+        ? Number(wechat.ftsLatestTs)
+        : null,
+    ...(wechat.warnings?.length ? { warnings: wechat.warnings } : {}),
+  };
 }
 
 export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20, deps = {}) {
@@ -655,6 +661,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   const runCommand = deps.runCommand ?? runCmd;
   const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
   const cutoffMs = nowMs - days * 86_400_000;
+  const cutoffTs = Math.max(0, Math.floor(cutoffMs / 1000));
   // 1. Check unified 4-channel bus snapshot first to avoid redundant wx subprocess calls
   //    ONLY accept explicit channelStatus.wechat === 'ok' ('skipped' or 'error' MUST fall back to wx).
   const unified = readSnapshot({
@@ -725,14 +732,33 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
       });
     }
+    const cachedMeta = unified.channelMeta?.wechat ?? {};
+    const cachedUnknownShards = Array.isArray(cachedMeta.unknownShards) ? cachedMeta.unknownShards : [];
+    const cachedStaleChats = Array.isArray(cachedMeta.staleChats) ? cachedMeta.staleChats : [];
+    const cachedWarnings = Array.isArray(cachedMeta.warnings) ? cachedMeta.warnings : [];
+    const cachedFtsFallbackUsed = Boolean(cachedMeta.ftsFallbackUsed);
+    const cachedFtsRecoveredThreads = Number(cachedMeta.ftsRecoveredThreads ?? 0);
+    const cachedFtsRecoveredMessages = Number(cachedMeta.ftsRecoveredMessages ?? 0);
+    const cachedFtsLatestTs =
+      Number.isFinite(Number(cachedMeta.ftsLatestTs)) && Number(cachedMeta.ftsLatestTs) > 0
+        ? Number(cachedMeta.ftsLatestTs)
+        : null;
+    const cachedStale =
+      typeof cachedMeta.stale === 'boolean'
+        ? cachedMeta.stale
+        : cachedStaleChats.length > 0 || (cachedUnknownShards.length > 0 && !cachedFtsFallbackUsed);
     return {
       status: 'ok',
       cacheHit: true,
       cacheAgeMs: unified.ageMs,
-      stale: false,
-      unknownShards: [],
-      staleChats: [],
-      warnings: [],
+      stale: cachedStale,
+      unknownShards: cachedUnknownShards,
+      staleChats: cachedStaleChats,
+      ftsFallbackUsed: cachedFtsFallbackUsed,
+      ftsRecoveredThreads: cachedFtsRecoveredThreads,
+      ftsRecoveredMessages: cachedFtsRecoveredMessages,
+      ftsLatestTs: cachedFtsLatestTs,
+      warnings: cachedWarnings,
       threads,
     };
   }
@@ -747,6 +773,10 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       stale: false,
       unknownShards: [],
       staleChats: [],
+      ftsFallbackUsed: false,
+      ftsRecoveredThreads: 0,
+      ftsRecoveredMessages: 0,
+      ftsLatestTs: null,
       warnings: [],
       error: sessionsRes.stderr.slice(0, 200),
       threads: [],
@@ -755,9 +785,27 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   const parsed = parseJsonBestEffort(sessionsRes.stdout);
   const unknownShardSet = new Set();
   const staleChats = [];
-  recordWxMetaStaleness(parsed?.meta, unknownShardSet, staleChats, null);
+  recordWxUnknownShards(parsed?.meta, unknownShardSet);
   const rawSessions = Array.isArray(parsed) ? parsed : parsed?.sessions ?? parsed?.data ?? [];
   const threads = [];
+
+  // Lazily create read-only FTS fallback session (never touches wx-cli or SQLite unless triggered).
+  // In mocked unit tests that pass `deps.runCommand` without `ftsOptions`/`ftsFallback` or WX_CLI_CACHE_DIR,
+  // avoid reading the developer host's live `~/Library/Caches/wx-cli`.
+  const allowHostDefaultFts =
+    !deps.runCommand || Boolean(process.env.WX_CLI_CACHE_DIR || process.env.WX_FTS_DB_PATH);
+  const ftsFallback =
+    deps.ftsFallback ??
+    (deps.ftsOptions
+      ? createWechatFtsFallback(deps.ftsOptions)
+      : allowHostDefaultFts
+        ? createWechatFtsFallback()
+        : null);
+
+  let ftsFallbackUsed = false;
+  let ftsRecoveredThreads = 0;
+  let ftsRecoveredMessages = 0;
+  let ftsLatestTs = null;
 
   for (const s of rawSessions) {
     if (threads.length >= maxChats) break;
@@ -780,7 +828,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
     if (NOISE_CHAT_RE.test(chatTitle)) continue;
     if (shouldExcludeFromPersonalLife({ title: chatTitle })) continue;
 
-    const tsSec = Number(s?.timestamp ?? 0);
+    const tsSec = toUnixSeconds(s?.timestamp) ?? 0;
     if (tsSec > 0 && tsSec * 1000 < cutoffMs) continue;
 
     const histRes = await runCommand(
@@ -788,10 +836,75 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       ['--with-meta', 'history', username, '-n', String(msgsPerChat), '--json'],
       20_000,
     );
-    if (!histRes.ok) continue;
-    const hParsed = parseJsonBestEffort(histRes.stdout);
-    recordWxMetaStaleness(hParsed?.meta, unknownShardSet, staleChats, { chat: chatTitle, username });
-    const msgs = Array.isArray(hParsed) ? hParsed : hParsed?.messages ?? hParsed?.data ?? [];
+    const hParsed = histRes.ok ? parseJsonBestEffort(histRes.stdout) : null;
+    const hMeta = hParsed?.meta ?? null;
+    recordWxUnknownShards(hMeta, unknownShardSet);
+    const wxMsgs = histRes.ok
+      ? Array.isArray(hParsed)
+        ? hParsed
+        : hParsed?.messages ?? hParsed?.data ?? []
+      : [];
+
+    const sessionTs = Math.max(tsSec, toUnixSeconds(hMeta?.session_last_timestamp) ?? 0);
+    const latestHistoryTs = getLatestMessageUnixTs(wxMsgs, toUnixSeconds(hMeta?.chat_latest_timestamp) ?? 0);
+
+    let msgs = wxMsgs;
+    const triggerFts = shouldTriggerWechatFtsFallback({
+      unknownShards: [...unknownShardSet],
+      sessionTs,
+      latestHistoryTs,
+      historyMessageCount: wxMsgs.length,
+      cutoffTs,
+    });
+    if (triggerFts && ftsFallback) {
+      const ftsRes = await ftsFallback.querySessionMessages(username, {
+        cutoffTs,
+        limit: msgsPerChat,
+        chatTitle,
+        wxMessages: wxMsgs,
+      });
+      if (ftsRes?.used) {
+        ftsFallbackUsed = true;
+      }
+      if (ftsRes?.ok && Array.isArray(ftsRes.messages) && ftsRes.messages.length > 0) {
+        const merged = mergeWechatHistoryWithFts(wxMsgs, ftsRes.messages, {
+          limit: msgsPerChat,
+          cutoffTs,
+        });
+        msgs = merged.messages;
+        if (merged.ftsRecoveredCount > 0) {
+          ftsRecoveredThreads += 1;
+          ftsRecoveredMessages += merged.ftsRecoveredCount;
+          if (merged.latestFtsTs && (!ftsLatestTs || merged.latestFtsTs > ftsLatestTs)) {
+            ftsLatestTs = merged.latestFtsTs;
+          }
+        }
+      }
+    }
+
+    const effectiveLatestTs = getLatestMessageUnixTs(msgs, latestHistoryTs);
+    const metaStatus = String(hMeta?.status ?? '').trim();
+    const stillStale = isSessionStaleAfterMerge({
+      sessionTs,
+      effectiveLatestTs,
+      metaStatus,
+      messageCount: msgs.length,
+      cutoffTs,
+    });
+    if (stillStale && (histRes.ok || sessionTs >= cutoffTs) && staleChats.length < 20) {
+      staleChats.push(
+        compact({
+          chat: chatTitle,
+          username,
+          status: metaStatus || (histRes.ok ? 'possibly_stale' : 'history_unavailable'),
+          chatLatestAt: normalizeIso(effectiveLatestTs),
+          sessionLastAt: normalizeIso(sessionTs),
+        }),
+      );
+    }
+
+    if (!histRes.ok && msgs.length === 0) continue;
+
     const cleanLines = [];
     let earliestIso = null;
     let latestIso = null;
@@ -837,9 +950,15 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   const unknownShards = [...unknownShardSet].sort();
   const warnings = [];
   if (unknownShards.length > 0) {
-    warnings.push(
-      `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history may be stale until 'wx init --force' is run while WeChat is open`,
-    );
+    if (ftsFallbackUsed && ftsRecoveredMessages > 0) {
+      warnings.push(
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; recovered ${ftsRecoveredMessages} message(s) across ${ftsRecoveredThreads} thread(s) via read-only message_fts.db fallback (raw media/XML still requires 'wx init --force')`,
+      );
+    } else {
+      warnings.push(
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history may be stale until 'wx init --force' is run while WeChat is open`,
+      );
+    }
   }
   if (staleChats.length > 0) {
     warnings.push(
@@ -849,9 +968,13 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   return {
     status: 'ok',
     cacheHit: false,
-    stale: unknownShards.length > 0 || staleChats.length > 0,
+    stale: staleChats.length > 0 || (unknownShards.length > 0 && !ftsFallbackUsed),
     unknownShards,
     staleChats,
+    ftsFallbackUsed,
+    ftsRecoveredThreads,
+    ftsRecoveredMessages,
+    ftsLatestTs,
     warnings,
     threads,
   };
@@ -2136,7 +2259,17 @@ async function main() {
           channels: {
             wechatThreads: wechat.threads.length,
             wechatCacheHit: Boolean(wechat.cacheHit),
-            ...(wechat.stale ? { wechatStale: true, wechatUnknownShards: wechat.unknownShards, wechatWarnings: wechat.warnings } : {}),
+            ...(wechat.stale ? { wechatStale: true } : {}),
+            ...(wechat.unknownShards?.length ? { wechatUnknownShards: wechat.unknownShards } : {}),
+            ...(wechat.ftsFallbackUsed
+              ? {
+                  wechatFtsFallbackUsed: true,
+                  wechatFtsRecoveredThreads: Number(wechat.ftsRecoveredThreads ?? 0),
+                  wechatFtsRecoveredMessages: Number(wechat.ftsRecoveredMessages ?? 0),
+                  wechatFtsLatestTs: wechat.ftsLatestTs ?? null,
+                }
+              : {}),
+            ...(wechat.warnings?.length ? { wechatWarnings: wechat.warnings } : {}),
             feishuCalendarsRead: feishu.calendarsRead ?? ['primary'],
             feishuPersonalCalendarId: personalCalendarId || 'primary',
             feishuCalendarEvents: feishu.calendarEvents.length,
@@ -3023,15 +3156,7 @@ async function main() {
     status: 'ok',
     syncedAt: observedAt,
     channels: {
-      wechat: {
-        status: wechat.status,
-        cacheHit: Boolean(wechat.cacheHit),
-        threads: wechat.threads.length,
-        ...(wechat.stale ? { stale: true } : {}),
-        ...(wechat.unknownShards?.length ? { unknownShards: wechat.unknownShards } : {}),
-        ...(wechat.staleChats?.length ? { staleChats: wechat.staleChats } : {}),
-        ...(wechat.warnings?.length ? { warnings: wechat.warnings } : {}),
-      },
+      wechat: buildPersonalWechatSyncReceipt(wechat),
       feishu: {
         status: feishu.status,
         calendarsRead: feishu.calendarsRead ?? ['primary'],
