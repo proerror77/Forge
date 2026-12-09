@@ -751,10 +751,12 @@ async function main() {
   await mkdir(runtimeSyncDir, { recursive: true, mode: 0o700 });
   await copyFile(join(personalFoundryDir, 'sync', 'boundary-filter.mjs'), join(runtimeSyncDir, 'boundary-filter.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'personal-pipeline-ingest.mjs'), join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), join(runtimeSyncDir, 'wechat-fts-fallback.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
   await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
+  await chmod(join(runtimeSyncDir, 'wechat-fts-fallback.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'sync-personal-life.mjs'), 0o755);
   await chmod(join(runtimeSyncDir, 'run-life-automation.mjs'), 0o755);
 

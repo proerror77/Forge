@@ -111,6 +111,9 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     windowHours: Number(snapshot.windowHours ?? 48),
     source: snapshot.source || 'mdn-company-comm-intake',
     channelStatus: snapshot.channelStatus || {},
+    ...(snapshot.channelMeta && typeof snapshot.channelMeta === 'object'
+      ? { channelMeta: snapshot.channelMeta }
+      : {}),
     companyRoutedRawKeys: snapshot.companyRoutedRawKeys || {},
     channels: {
       wechat: Array.isArray(snapshot.channels?.wechat) ? snapshot.channels.wechat : [],
@@ -125,7 +128,28 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     // ignore
   }
   renameSync(tmpPath, cachePath);
-  return { path: cachePath, wechatCount: payload.channels.wechat.length, gmailCount: payload.channels.gmail.length };
+  const wechatMeta = payload.channelMeta?.wechat;
+  return {
+    path: cachePath,
+    wechatCount: payload.channels.wechat.length,
+    gmailCount: payload.channels.gmail.length,
+    ...(wechatMeta
+      ? {
+          wechatTelemetry: {
+            stale: Boolean(wechatMeta.stale),
+            unknownShards: Array.isArray(wechatMeta.unknownShards) ? wechatMeta.unknownShards : [],
+            staleChatCount: Array.isArray(wechatMeta.staleChats) ? wechatMeta.staleChats.length : 0,
+            ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
+            ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
+            ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),
+            ftsLatestTs:
+              Number.isFinite(Number(wechatMeta.ftsLatestTs)) && Number(wechatMeta.ftsLatestTs) > 0
+                ? Number(wechatMeta.ftsLatestTs)
+                : null,
+          },
+        }
+      : {}),
+  };
 }
 
 export function readFreshUnifiedChannelSnapshot(options = {}) {
