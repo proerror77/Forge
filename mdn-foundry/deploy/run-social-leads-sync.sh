@@ -27,7 +27,7 @@ for p in "${EXTRA_PATHS[@]}"; do
   fi
 done
 IFS=':' read -r -a EXISTING_PATHS <<< "${PATH:-}"
-for p in "${EXISTING_PATHS[@]}"; do
+for p in ${EXISTING_PATHS[@]+"${EXISTING_PATHS[@]}"}; do
   if [[ -n "$p" && ":${NEW_PATH}:" != *":$p:"* ]]; then
     NEW_PATH="${NEW_PATH:+${NEW_PATH}:}$p"
   fi
@@ -50,7 +50,7 @@ fi
 MODE_ARGS=()
 HAS_MODE=0
 HAS_WINDOW=0
-for arg in "$@"; do
+for arg in ${1+"$@"}; do
   if [[ "$arg" == "--apply" || "$arg" == "--dry-run" || "$arg" == "--help" || "$arg" == "-h" ]]; then
     HAS_MODE=1
   elif [[ "$arg" == "--window-days" ]]; then
@@ -68,5 +68,5 @@ exec "$NODE_BIN" "$COLLECTOR_SCRIPT" \
   --gateway "$MDN_GATEWAY_URL" \
   --vision-base-url "$MDN_SOCIAL_VISION_BASE_URL" \
   --vision-model "$MDN_SOCIAL_VISION_MODEL" \
-  "${MODE_ARGS[@]}" \
-  "$@"
+  ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} \
+  ${1+"$@"}
