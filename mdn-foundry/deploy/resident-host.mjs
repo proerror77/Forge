@@ -2496,6 +2496,71 @@ export function buildOpenInstallationOptions(installation, coreDigest, computeOn
   };
 }
 
+function isComputeAllowLocalHttpEnabled(env = process.env) {
+  const raw = env?.MDN_COMPUTE_ALLOW_LOCAL_HTTP;
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
+/**
+ * Build HostAppOptions passed to Foundry's `createHostApp(...)`.
+ *
+ * Strictly fail-closed by default: `dataConnections.allowLocalHttp` is NEVER
+ * enabled unless `env.MDN_COMPUTE_ALLOW_LOCAL_HTTP` is explicitly `"1"` or
+ * `"true"` (case-insensitive). When enabled, existing DataConnection options
+ * (snapshotStorageRoot, allowedInputRoots, secrets) are resolved via
+ * `configuredDataConnectionOptions(...)` and preserved alongside
+ * `allowLocalHttp: true`.
+ */
+export function buildGatewayHostAppOptions({
+  hostOntologyRuntimeIds = null,
+  db = null,
+  env = process.env,
+  config = {},
+  configuredDataConnectionOptions = null,
+} = {}) {
+  const options = {};
+  if (hostOntologyRuntimeIds && typeof db?.runtimeIdForOntology === 'function') {
+    options.ontologyRuntimeIds = hostOntologyRuntimeIds;
+  }
+
+  if (isComputeAllowLocalHttpEnabled(env)) {
+    const effectiveEnv = env ?? {};
+    const effectiveConfig = config ?? {};
+    const snapshotDir = effectiveConfig.EIGOS_PIPELINE_SNAPSHOT_DIR;
+    const inputRoots = effectiveConfig.EIGOS_PIPELINE_INPUT_ROOTS;
+    const secretsFile =
+      effectiveEnv.FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE ??
+      effectiveEnv.MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE ??
+      effectiveEnv.EIGOS_COMPONENT_SOURCE_SECRETS_FILE;
+    const secretsKeyFile =
+      effectiveEnv.FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE ??
+      effectiveEnv.MDN_FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE ??
+      effectiveEnv.EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE;
+    const baseConn =
+      typeof configuredDataConnectionOptions === 'function'
+        ? configuredDataConnectionOptions({
+            FOUNDRY_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+            FOUNDRY_PIPELINE_INPUT_ROOTS: inputRoots,
+            FOUNDRY_COMPONENT_SOURCE_SECRETS_FILE: secretsFile,
+            FOUNDRY_COMPONENT_SOURCE_SECRETS_KEY_FILE: secretsKeyFile,
+            // Preserve compatibility with committed engine builds predating foundryEnv()
+            EIGOS_PIPELINE_SNAPSHOT_DIR: snapshotDir,
+            EIGOS_PIPELINE_INPUT_ROOTS: inputRoots,
+            EIGOS_COMPONENT_SOURCE_SECRETS_FILE: secretsFile,
+            EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE: secretsKeyFile,
+          })
+        : undefined;
+    options.dataConnections = {
+      ...(baseConn && typeof baseConn === 'object' ? baseConn : {}),
+      allowLocalHttp: true,
+    };
+  }
+
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
 /**
  * Forward-compatible per-ontology runtimeId registration matching MDN-Foundry PR #74:
  * registers per-ontology runtimeIds on Foundry's Database handle ONLY when the engine
@@ -3176,14 +3241,20 @@ async function main() {
     { readConfig },
     { assertOwnerIsolation },
     { createHostApp },
+    dataConnectionsModule,
     expressModule,
   ] = await Promise.all([
     fromEngine('packages/core/config.js'),
     fromEngine('packages/runtime/owner-isolation.js'),
     fromEngine('apps/gateway/host.js'),
+    fromEngine('packages/runtime/data-connections.js').catch(() => ({})),
     importEngineDep('express'),
   ]);
 
+  const configuredDataConnectionOptions =
+    typeof dataConnectionsModule?.configuredDataConnectionOptions === 'function'
+      ? dataConnectionsModule.configuredDataConnectionOptions
+      : null;
   const express = expressModule.default;
   const config = readConfig();
   const tokensDoc = JSON.parse(await readFile(paths.tokensFile, 'utf8'));
@@ -3196,10 +3267,13 @@ async function main() {
   const capabilities = installation.assemble(db);
   const ontologyId = installation.model.document.id;
   const ontologyVersion = installation.model.document.version;
-  const hostAppOptions =
-    hostOntologyRuntimeIds && typeof db.runtimeIdForOntology === 'function'
-      ? { ontologyRuntimeIds: hostOntologyRuntimeIds }
-      : undefined;
+  const hostAppOptions = buildGatewayHostAppOptions({
+    hostOntologyRuntimeIds,
+    db,
+    env: process.env,
+    config,
+    configuredDataConnectionOptions,
+  });
   const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken, undefined, hostAppOptions);
   const startupExtraParity = await verifyInstallationWithExtras({
     installation,
@@ -3289,6 +3363,7 @@ async function main() {
       profilesLoaded: Object.keys(matrix?.profiles ?? {}),
       identitiesLoaded: Object.keys(tokensDoc.tokens ?? {}),
       failClosed: true,
+      computeAllowLocalHttp: Boolean(hostAppOptions?.dataConnections?.allowLocalHttp),
       startedAt: new Date().toISOString(),
     }));
   });
