@@ -40,7 +40,7 @@
 
 ---
 
-### 任务 0：基线
+### Task 0: 基线
 
 - [ ] 在工作区运行“全部节点测试”，记下已有失败。这些失败写进 PR 说明，本批不修。
 - [ ] 起合成库，运行以下验证并记下结果：
@@ -51,7 +51,7 @@
   - `node mdn-foundry/pa/verify-pa-mcp.mjs "$ENG"`
 - [ ] 打包检查：`node mdn-foundry/package-installation.mjs "$ENG" "$PKG"`，然后执行 `EIGOS_SOLUTION_MANIFEST="$PKG/installation.json" node "$ENG/apps/engine.js" check`。
 
-### 任务 1：规则与静态检查
+### Task 1: 规则与静态检查
 
 **文件**
 - 改：`mdn-foundry/implementation.mjs`，在 `withScenarioEvaluation` 之前新增“字段权威规则”区段；`makeCrmSourceProjection` 和 `makeSeoGeoSourceProjection` 的返回值增加 `fields`。
@@ -141,7 +141,7 @@
 - [ ] **步骤 4：** 重跑该测试和 `ontology-parity.test.mjs`，全部通过。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): add field authority rules and static checks`。
 
-### 任务 2：会后跟进摘要独立成字段
+### Task 2: 会后跟进摘要独立成字段
 
 **文件：** 改 `ontology/crm-and-outreach.mjs`（Evidence 新增 `followThroughSummary`）和 `implementation.mjs`（`proposePostMeetingFollowThrough` 以及规则中 Evidence 的 `followThroughSummary: mdn`）；建 `mdn-foundry/test/fake-graph.mjs` 与 `mdn-foundry/test/field-authority-writers.test.mjs`。
 
@@ -162,7 +162,7 @@
 - [ ] **步骤 4：** 测试通过，`ontology-parity.test.mjs` 通过（属性数如有断言，同步更新）。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): keep meeting follow-up summaries out of minutes notes`。
 
-### 任务 3：WebPage 两个数据源与部署回读
+### Task 3: WebPage 两个数据源与部署回读
 
 **文件：** 改 `ontology/seo-geo-growth.mjs`、`implementation.mjs`、`sync/extract-seo-geo-inputs.mjs`、`deploy/activate-v080-seo-geo.mjs`；测试写在 `test/field-authority-writers.test.mjs`，并调整 `seo-geo-v081.test.mjs`、`verify-seo-geo-v081.mjs`。
 
@@ -186,7 +186,7 @@
 - [ ] **步骤 4：** 本任务测试与 `seo-geo-v081.test.mjs` 通过；在合成库上运行 `verify-seo-geo-v081.mjs` 通过。
 - [ ] **步骤 5：** 提交 `fix(mdn-foundry): let crawl and GSC own their WebPage fields`。
 
-### 任务 4：组织合并与别名
+### Task 4: 组织合并与别名
 
 **文件**
 - 改 `ontology/crm-and-outreach.mjs`：Organization 新增 `mergedAliases`。
@@ -223,7 +223,7 @@
 - [ ] **步骤 4：** 测试通过，`verify-crm-sync.mjs` 通过。
 - [ ] **步骤 5：** 提交 `fix(mdn-foundry): keep CRM organization fields CRM-owned through merges and sync`。
 
-### 任务 5：商机同步只写 CRM 负责的字段
+### Task 5: 商机同步只写 CRM 负责的字段
 
 **文件：** 改 `sync/sync-crm-state.mjs`；测试写在 `sync/sync-crm-state.field-authority.test.mjs`。
 
@@ -244,7 +244,7 @@
 - [ ] **步骤 4：** 测试和 `verify-crm-sync.mjs` 通过。
 - [ ] **步骤 5：** 提交 `fix(mdn-foundry): stop CRM sync from overwriting MDN-owned opportunity progress`。
 
-### 任务 6：行程改期经由日历
+### Task 6: 行程改期经由日历
 
 **文件**
 - 改 `ontology/execution-and-commercial.mjs`：新增 Action 与 Function `RequestScheduleEventReschedule`；更新 `UpdateScheduleEventStatus` 的说明。
@@ -277,7 +277,7 @@
 - [ ] **步骤 4：** 测试、`ontology-parity.test.mjs` 和 `verify-schedule-sync.mjs` 通过。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): reschedule company events through the calendar`。
 
-### 任务 7：统一守卫
+### Task 7: 统一守卫
 
 **文件：** 改 `implementation.mjs`（新增 `FieldAuthorityError`、`withFieldAuthority`，在 `register()` 中把 `evalEntries` 改为 `[name, guarded(name, fn)]`）；建 `test/field-authority-guard.test.mjs`。
 
@@ -327,7 +327,7 @@
 - [ ] **步骤 4：** 本任务测试和“全部节点测试”通过，任务 0 已有的失败除外。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): enforce field authority on every edit function`。
 
-### 任务 8：关系链接对账
+### Task 8: 关系链接对账
 
 **文件**
 - 改 `ontology/execution-and-commercial.mjs`：新增 Action 与 Function `ReconcileSourceLinks`（Action 83→84，Function 151→152）。
@@ -361,7 +361,7 @@
 - [ ] **步骤 4：** 测试和 `ontology-parity.test.mjs` 通过。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): reconcile source object links from pipeline IDs`。
 
-### 任务 9：策略函数与上线脚本
+### Task 9: 策略函数与上线脚本
 
 **文件**
 - 建 `deploy/edit-policies.mjs`、`deploy/apply-field-authority.mjs`、`deploy/edit-policies.test.mjs`。
@@ -401,7 +401,7 @@
 - [ ] **步骤 4：** 单元测试、合成库用例和 `verify-pa-mcp.mjs` 通过。
 - [ ] **步骤 5：** 提交 `feat(mdn-foundry): derive edit policies and add a gated field authority rollout`。
 
-### 任务 10：版本、文档与交付
+### Task 10: 版本、文档与交付
 
 **文件**
 - 按提交 `a20cb1c` 的范围把 0.8.1 升到 0.8.2：
