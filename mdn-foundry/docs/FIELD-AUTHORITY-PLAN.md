@@ -310,8 +310,12 @@
   - `只有同步身份能创建 CRM 商机`：operator 调 `RecordOpportunity` 并传 `sourceSystem: 'operation_forge_crm'`，被拒绝。
   - `所有操作都经过守卫`：`register().handlers` 中除 `Read*Snapshot` 外，每个处理函数都有 `fieldAuthority === true`。
   - `从本体推导的编辑操作都会拒绝来源字段`（设计检查 2）：
-    - 推导方法：从 `ontology.actionTypes` 中找出 `objectParameters` 指向来源对象类型、且参数名与该类型 `source` 或 `sources` 字段重名的操作（不含 `CrmOpportunitySync` 字段）。
-    - 断言推导结果恰好是 `['MergeOrganizations','UpdateAsset','UpdateOrganizationProfile','UpdatePersonProfile','UpdateScheduleEventStatus']`。
+    - 推导方法：从 `ontology.actionTypes` 中找出同时满足三个条件的操作：
+      - 有修订号参数，即 `expectedRevision` 或 `*ExpectedRevision`；
+      - `objectParameters` 指向来源对象类型；
+      - 有参数与该类型 `source` 或 `sources` 字段重名（不含 `CrmOpportunitySync` 的字段）。
+    - 测试文件中维护豁免表 `DERIVED_EDIT_EXEMPTIONS = { SubmitCrmSalesSignal: '新建 Evidence，同名参数描述的是新对象' }`。
+    - 断言推导结果去掉豁免后，恰好是 `['MergeOrganizations','UpdateAsset','UpdateOrganizationProfile','UpdatePersonProfile','UpdateScheduleEventStatus']`。2026-12-11 按 0.8.1 推导核对过。新出现的操作必须二选一：要么被守卫拒绝，要么写进豁免表并说明理由。
     - 对每个操作，用来源对象和变化后的值调用，都抛出 `FieldAuthorityError`。
   - 审查重点 1：`ApplyCrmSalesSignal` 以 `crm-sync-ingest` 身份写 `nextAction`，放行。
   - 审查重点 2：`startAt` 用 `+08:00` 写法带回同一时刻，放行。
