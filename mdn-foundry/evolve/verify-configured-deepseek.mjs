@@ -334,16 +334,16 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     db, capabilities, ontology, async credential => credential === token ? operator : undefined, undefined,
     { licenseGate: false, warmKernel: false, workflowLlmDriver: driver });
   const gateway = await loopback(host.app);
-  async function gatewayRequest(path, method, input) {
+  async function gatewayRequest(path, method, input, status = 200) {
     const response = await fetch(gateway + path, {
       method, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: input === undefined ? undefined : JSON.stringify(input),
     });
     const json = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(json));
+    assert.equal(response.status, status, JSON.stringify(json));
     return json;
   }
-  const call = (operation, input) => gatewayRequest('/ontology/services/' + operation, 'POST', input);
+  const call = (operation, input, status) => gatewayRequest('/ontology/services/' + operation, 'POST', input, status);
 
   const times = { occurredAt: date, recordedAt: date, updatedAt: date };
   async function seed(object) {
@@ -492,13 +492,20 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     const disable = () => call('save_rule', { ...rule, id: binding.id, revision: binding.revision, enabled: false });
     const expected = effectivePrompts[fixture.key];
     const legacy = await complete(fixture, await enqueue(fixture, 'legacy', 1), expected);
-    const save = (revision, llm) => call('save_workflow', {
+    const save = (revision, llm, status) => call('save_workflow', {
       ...fixture.workflow, id: original.id, revision,
       proposal: { ...fixture.workflow.proposal, llm },
-    });
+    }, status);
     const migratedLlm = { model: destination, systemPrompt: expected,
       ...(fixture.migrationReminder === undefined ? {} : { noToolReminder: fixture.migrationReminder }),
     };
+    if (fixture.key === 'consultation') {
+      const sends = captured.length;
+      for (const noToolReminder of [null, 42, '', ' \r\n\t']) {
+        await save(1, { ...migratedLlm, noToolReminder }, 400);
+      }
+      assert.equal(captured.length, sends);
+    }
     const migration = await save(1, migratedLlm);
     await publish(migration.revision);
     if (fixture.key !== 'consultation') {
@@ -524,10 +531,22 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     await clearance(true);
     await complete(fixture, await enqueue(fixture, 'reminder-canceled', 3), changedPrompt, changedLlm, 'canceled');
     await complete(fixture, await enqueue(fixture, 'turn-cap', 3), changedPrompt, changedLlm, 'turn-cap');
-    const restored = await save(3, migratedLlm);
-    await publish(restored.revision);
-    const rolledBack = await complete(fixture, await enqueue(fixture, 'restored-configuration', 4), expected, migratedLlm);
+    const pending = await enqueue(fixture, 'pinned-before-rollback', 3);
+    const readWorkflow = async () => (await call('workflows', {})).items.find(item => item.id === original.id);
+    const before = await readWorkflow();
+    const input = { id: original.id, revision: migration.revision, targetType: fixture.type,
+      expectedGeneration: before.publicationGeneration, requestId: randomUUID() };
+    const restored = await call('rollback_workflow', input);
+    assert.equal(restored.previousRevision, draft.revision);
+    assert.equal(restored.revision, migration.revision);
+    assert.deepEqual(await call('rollback_workflow', input), restored);
+    const after = await readWorkflow();
+    assert.deepEqual(after, { ...before, publicationGeneration: restored.generation,
+      publication: { revision: migration.revision, targetType: fixture.type } });
+    await complete(fixture, pending, changedPrompt, changedLlm);
+    const rolledBack = await complete(fixture, await enqueue(fixture, 'restored-configuration', migration.revision), expected, migratedLlm);
     compareNoToolRuns(t, fixture, legacy, rolledBack);
+    t.diagnostic(JSON.stringify({ synthetic: true, rollback: restored, unchangedDraftRevision: after.revision }));
     await disable();
   }
 

@@ -111,7 +111,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
     [{ ...configuration, model: { ...model, url: endpoint + '/redirected' } }, /Invalid configured/],
     [{ ...configuration, systemPrompt: '  \n' }, /Invalid configured/],
     [{ ...configuration, workflow: { ...configuration.workflow, revision: 0 } }, /Invalid configured/],
-    ...[null, undefined, 42, false, [], {}, new String('synthetic')].map(noToolReminder => [
+    ...[null, undefined, 42, false, [], {}, new String('synthetic'), '', ' \r\n\t'].map(noToolReminder => [
       { ...configuration, noToolReminder }, /Invalid configured/,
     ]),
   ]) {
@@ -182,7 +182,6 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
     ['Use an unmapped synthetic tool.', genericReminder, true],
     [prompt, genericReminder, false],
     [prompt, exactReminder, false],
-    [prompt, '', false],
   ]) {
     const start = requests.length;
     if (legacy) {

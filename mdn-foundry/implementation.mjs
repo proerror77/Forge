@@ -7011,7 +7011,7 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
         throw new Error('Invalid configured Workflow model session');
       }
       const reminder = Object.hasOwn(configuration, 'noToolReminder') ? configuration.noToolReminder : AIP_TOOL_NUDGE;
-      if (typeof reminder !== 'string') throw new Error('Invalid configured Workflow model session');
+      if (typeof reminder !== 'string' || !/\S/.test(reminder)) throw new Error('Invalid configured Workflow model session');
       const { provider, name } = configuration.model;
       if (!supportedModels.some(model => model.provider === provider && model.name === name)) {
         throw new Error('Installed DeepSeek driver does not support the configured Workflow model');
