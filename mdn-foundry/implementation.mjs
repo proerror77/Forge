@@ -192,7 +192,10 @@ export const FIELD_AUTHORITY = Object.freeze({
   Evidence: {
     represents: '一条证据记录。',
     identity: '会议纪要 ev-min-、ev-cal- 与增长归因 ev-funnel- 由数据源写入；其余由操作派生。',
-    sourceObject: { idPrefixes: ['ev-min-', 'ev-cal-', 'ev-funnel-'] },
+    sourceObject: {
+      idPrefixes: ['ev-min-', 'ev-cal-', 'ev-funnel-'],
+      writerByPrefix: { 'ev-funnel-': 'GrowthFunnelAttributionSource' },
+    },
     idLinks: {
       matchedOrganizationId: { link: 'EvidenceOrganization', end: 'organization', target: 'Organization' },
       matchedOpportunityId: { link: 'EvidenceOpportunity', end: 'opportunity', target: 'Opportunity' },
@@ -264,6 +267,17 @@ export function fieldOwner(type, field) {
   return rule && Object.hasOwn(rule.fields, field) ? rule.fields[field] : undefined;
 }
 
+/** 写入违反字段权威时抛出：type/field 指出被拒绝的字段，writer 是负责它的写入方（MDN 字段为 'MDN'）。 */
+export class FieldAuthorityError extends Error {
+  constructor(message, { type, field, writer } = {}) {
+    super(message);
+    this.name = 'FieldAuthorityError';
+    this.type = type;
+    this.field = field;
+    this.writer = writer;
+  }
+}
+
 /** 对象是否由来源（数据源或 CRM 同步）创建；MDN 登记的对象返回 false。 */
 export function isSourceObject(type, id, properties = {}) {
   const rule = Object.hasOwn(FIELD_AUTHORITY, type) ? FIELD_AUTHORITY[type] : undefined;
@@ -294,6 +308,141 @@ export function deriveEditPolicies() {
     policies.push({ type, policy: 'latest_value', propertyPolicies, sourcePriorities });
   }
   return policies;
+}
+
+// ---------------------------------------------------------------------------
+// 字段权威守卫：每个编辑函数写入上面 9 类对象时都经过这里，越权写入抛出 FieldAuthorityError。
+// ---------------------------------------------------------------------------
+
+const MDN_WRITER = 'MDN';
+const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function stableJsonValue(value) {
+  if (Array.isArray(value)) return `[${value.map(item => stableJsonValue(item ?? null)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).filter(key => value[key] !== undefined).sort();
+    return `{${keys.map(key => `${JSON.stringify(key)}:${stableJsonValue(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** 写入的值是否确实改变了字段：同一时刻的另一种写法、只是顺序不同的字符串数组都不算改变。 */
+function fieldValueChanged(before, after) {
+  const empty = value => value === undefined || value === null;
+  if (empty(before) || empty(after)) return empty(before) !== empty(after);
+  if (typeof before === 'string' && typeof after === 'string' && ISO_DATE_TIME_RE.test(before) && ISO_DATE_TIME_RE.test(after)) {
+    return Date.parse(before) !== Date.parse(after);
+  }
+  const isStringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+  if (isStringArray(before) && isStringArray(after)) {
+    return stableJsonValue([...before].sort()) !== stableJsonValue([...after].sort());
+  }
+  return stableJsonValue(before) !== stableJsonValue(after);
+}
+
+const writerOf = owner => (owner.kind === 'sources' ? owner.writers[0] : owner.writer);
+
+function sourceFieldError(type, field, owner) {
+  const writer = writerOf(owner);
+  const { label, changeVia } = FIELD_AUTHORITY_WRITERS[writer];
+  return new FieldAuthorityError(`${type}.${field} 由${label}负责，MDN 内部不能修改。${changeVia}`, { type, field, writer });
+}
+
+function crmSyncFieldError(type, field) {
+  return new FieldAuthorityError(`${type}.${field} 由 MDN 负责，CRM 同步不能修改。`, { type, field, writer: MDN_WRITER });
+}
+
+function sourceCreateError(type, id) {
+  const { sourceObject } = FIELD_AUTHORITY[type];
+  const byPrefix = Object.entries(sourceObject.writerByPrefix ?? {}).find(([prefix]) => String(id).startsWith(prefix));
+  const writer = byPrefix?.[1] ?? writerOf(fieldOwner(type, 'sourceSystem') ?? fieldOwner(type, 'name'));
+  return new FieldAuthorityError(`${type} ${id} 属于${FIELD_AUTHORITY_WRITERS[writer].label}，MDN 内部不能创建。`, { type, writer });
+}
+
+async function checkFieldAuthorityEdit(graph, objectRef, patch, { crmSync }) {
+  const { type, id } = objectRef ?? {};
+  if (!Object.hasOwn(FIELD_AUTHORITY, type)) return;
+  const definedPatch = Object.fromEntries(Object.entries(patch ?? {}).filter(([, value]) => value !== undefined));
+  const before = (await graph.read(objectRef)).properties ?? {};
+  const changed = Object.keys(definedPatch)
+    .filter(field => field !== 'updatedAt' && fieldValueChanged(before[field], definedPatch[field]));
+  if (changed.length === 0) return;
+
+  if (!isSourceObject(type, id, before)) {
+    // MDN 登记的对象由 MDN 维护；只是不能写入让它变成来源对象的判定依据。
+    if (isSourceObject(type, id, { ...before, ...definedPatch })) {
+      throw sourceFieldError(type, 'sourceSystem', fieldOwner(type, 'sourceSystem'));
+    }
+    if (crmSync) throw crmSyncFieldError(type, changed[0]);
+    return;
+  }
+
+  for (const field of changed) {
+    const owner = fieldOwner(type, field) ?? MDN_OWNED;
+    const sourceOwned = owner.kind === 'source' || owner.kind === 'sources';
+    if (type === 'Opportunity') {
+      // 商机没有数据源：CRM 字段只归 CRM 同步写入，MDN 字段 CRM 同步不能改。
+      if (sourceOwned && !crmSync) throw sourceFieldError(type, field, owner);
+      if (!sourceOwned && crmSync) throw crmSyncFieldError(type, field);
+    } else if (sourceOwned) {
+      throw sourceFieldError(type, field, owner);
+    }
+  }
+}
+
+function checkFieldAuthorityCreate(objectRef, properties, { crmSync }) {
+  const { type, id } = objectRef ?? {};
+  if (!Object.hasOwn(FIELD_AUTHORITY, type) || !isSourceObject(type, id, properties)) return;
+  if (type === 'WebPage') return; // 站点页面允许 MDN 登记
+  if (type === 'Opportunity' && crmSync) return; // CRM 商机由 CRM 同步创建
+  throw sourceCreateError(type, id);
+}
+
+function guardGraph(graph, scope) {
+  return new Proxy(graph, {
+    get(target, property) {
+      if (property === 'edit') {
+        return async (objectRef, revision, patch, ...rest) => {
+          await checkFieldAuthorityEdit(target, objectRef, patch, scope);
+          return target.edit(objectRef, revision, patch, ...rest);
+        };
+      }
+      if (property === 'create') {
+        return async (objectRef, properties, ...rest) => {
+          checkFieldAuthorityCreate(objectRef, properties, scope);
+          return target.create(objectRef, properties, ...rest);
+        };
+      }
+      if (property === 'createBatch' && typeof target.createBatch === 'function') {
+        return async (items, ...rest) => {
+          for (const item of items) checkFieldAuthorityCreate(item?.ref, item?.properties, scope);
+          return target.createBatch(items, ...rest);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** 包装编辑函数：交给写入回调的 graph 先按字段权威检查 edit/create/createBatch。读函数原样调用。 */
+function withFieldAuthority(name, fn) {
+  return (input, context) => {
+    if (typeof context?.edit !== 'function') return fn(input, context);
+    const scope = {
+      crmSync: context.principal?.clientId === CRM_SYNC_CLIENT_ID && CRM_SYNC_ACTIONS.has(name),
+    };
+    return fn(input, {
+      ...context,
+      edit: (result, write) => context.edit(result, graph => write(guardGraph(graph, scope))),
+    });
+  };
+}
+
+function guarded(name, fn) {
+  const wrapped = withScenarioEvaluation(withFieldAuthority(name, fn));
+  wrapped.fieldAuthority = true;
+  return wrapped;
 }
 
 // ---------------------------------------------------------------------------
@@ -9313,7 +9462,7 @@ export function register() {
     ['ScoreOpportunityPriority', scoreOpportunityPriority],
     ['RecordCommunicationIntakePriorityScore', recordCommunicationIntakePriorityScore],
     ['RecordOpportunityPriorityScore', recordOpportunityPriorityScore],
-  ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
+  ].map(([name, fn]) => [name, guarded(name, fn)]);
 
   const embedLocalDef = {
     apiName: 'embedTextLocal',

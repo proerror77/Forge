@@ -300,10 +300,17 @@ try {
     objective: '通过业务本体驱动官网 SEO/GEO 闭环增长', dataScope: 'company_internal',
     businessOwnerOrg: mdnOrg, primaryOwnerPerson: sonic,
   }));
+  // 字段权威：CRM 商机只能由 CRM 同步创建，操作者登记 sourceSystem=operation_forge_crm 的商机会被拒绝。
+  const deniedCrmOpp = await action('RecordOpportunity', 'seed-opp-crm-denied', {
+    id: 'opp-web-inquiry-crm', name: 'APAC 货代企业官网询盘商机（CRM）', stage: 'qualified',
+    ownerPerson: sonic, organization: clientOrg, opportunityType: 'sales',
+    sourceSystem: 'operation_forge_crm', sourceId: 'inq_20261209_crm', confirmationState: 'confirmed',
+  });
+  assert(deniedCrmOpp.status >= 400, `操作者不能创建 CRM 商机，实际 HTTP ${deniedCrmOpp.status}`);
   const opp1 = await ok(action('RecordOpportunity', 'seed-opp-1', {
     id: 'opp-web-inquiry-001', name: 'APAC 货代企业官网询盘商机', stage: 'qualified',
     ownerPerson: sonic, organization: clientOrg, opportunityType: 'sales',
-    sourceSystem: 'operation_forge_crm', sourceId: 'inq_20261209_001', confirmationState: 'confirmed',
+    sourceSystem: 'website_inquiry', sourceId: 'inq_20261209_001', confirmationState: 'confirmed',
   }));
 
   // Seed initial WebPages & BuyerIntentCluster
