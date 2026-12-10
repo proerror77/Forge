@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -557,6 +557,7 @@ function parseJsonTail(raw) {
 function resolveToken(homeDir, explicit, envKey) {
   if (explicit?.trim()) return explicit.trim();
   if (process.env[envKey]?.trim()) return process.env[envKey].trim();
+  if (!homeDir) return null;
   const p = join(homeDir, 'tokens.json');
   if (existsSync(p)) {
     const doc = JSON.parse(readFileSync(p, 'utf8'));
@@ -1292,21 +1293,33 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
   }
 
   let output = '';
+  let stderrText = '';
   let exitCode = 0;
-  if (opts.injectedScriptOutput !== undefined) {
-    output = String(opts.injectedScriptOutput);
+  if (opts.injectedScriptOutput !== undefined || opts.injectedExitCode !== undefined) {
+    output = opts.injectedScriptOutput !== undefined ? String(opts.injectedScriptOutput) : '';
+    exitCode =
+      opts.injectedExitCode !== undefined
+        ? Number.isInteger(opts.injectedExitCode)
+          ? opts.injectedExitCode
+          : 1
+        : 0;
   } else {
     const res = await runCmd(cmd, args, 300_000);
     exitCode = res.code;
     output = String(res.stdout ?? '').trim();
-    if (!res.ok && !output) {
-      output = `❌ ${job} 执行失败（exit=${res.code}）：${String(res.stderr ?? '').slice(0, 400)}`;
-    }
+    stderrText = String(res.stderr ?? '').trim();
   }
 
-  const trimmed = output.trim();
+  const succeeded = exitCode === 0;
+  const status = succeeded ? 'ok' : 'error';
+  let trimmed = output.trim();
   if (!trimmed || trimmed === '[SILENT]') {
-    return { status: 'ok', job, exitCode, silent: true };
+    if (succeeded) {
+      return { status: 'ok', job, exitCode, silent: true };
+    }
+    trimmed = stderrText
+      ? `❌ ${job} 执行失败（exit=${exitCode}）：${stderrText.slice(0, 400)}`
+      : `❌ ${job} 执行失败（exit=${exitCode}）`;
   }
 
   const dk = `${job.slice(0, 12)}-${today}-${sha256Hex(trimmed).slice(0, 12)}`;
@@ -1316,7 +1329,14 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
     markdown: `🎬 **${title}**\n\n${trimmed.slice(0, 6500)}`,
     dryRun: opts.mode === 'dry-run',
   });
-  return { status: 'ok', job, exitCode, silent: false, delivery };
+  return {
+    status,
+    job,
+    exitCode,
+    silent: false,
+    ...(succeeded ? {} : { error: `${job} exited with code ${exitCode}` }),
+    delivery,
+  };
 }
 
 function parseArgs(argv) {
@@ -1377,10 +1397,33 @@ export async function runLifeAutomation(opts) {
   return runMediaScriptJob(opts.job, opts, personalClient, nowDate);
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+export function resolveCliExitCode(result) {
+  if (result?.status === 'error' || (Number.isInteger(result?.exitCode) && result.exitCode !== 0)) {
+    return Number.isInteger(result?.exitCode) && result.exitCode > 0 && result.exitCode <= 255
+      ? result.exitCode
+      : 1;
+  }
+  return 0;
+}
+
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isDirectExecution()) {
   runLifeAutomation(parseArgs(process.argv.slice(2)))
-    .then(r => console.log(JSON.stringify(r, null, 2)))
+    .then(r => {
+      console.log(JSON.stringify(r, null, 2));
+      const code = resolveCliExitCode(r);
+      if (code !== 0) {
+        process.exitCode = code;
+      }
+    })
     .catch(err => {
       console.error(err instanceof Error ? err.stack ?? err.message : String(err));
       process.exit(1);

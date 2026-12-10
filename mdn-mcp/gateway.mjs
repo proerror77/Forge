@@ -1,6 +1,17 @@
 import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,6 +28,12 @@ const DEFAULT_UPSTREAM_KEEPALIVE_MS = 30_000;
 const DEFAULT_UPSTREAM_MAX_SOCKETS = 64;
 const DEFAULT_UPSTREAM_MAX_FREE_SOCKETS = 16;
 const MAX_COMPILED_CATALOG_CACHE = 8;
+const DEFAULT_HANDOFF_MAX_PER_CLIENT_PER_HOUR = 10;
+const DEFAULT_HANDOFF_MAX_GLOBAL_PER_HOUR = 20;
+const DEFAULT_HANDOFF_DEDUPE_WINDOW_MS = 1800_000;
+const HANDOFF_RATE_WINDOW_MS = 3600_000;
+const HANDOFF_MIN_RETENTION_MS = 24 * 3600_000;
+const HANDOFF_DEGRADED_WARN_INTERVAL_MS = 60_000;
 
 export const VALID_ROLES = Object.freeze(['viewer', 'reviewer', 'operator']);
 export const VALID_ONTOLOGIES = Object.freeze(['company', 'personal']);
@@ -457,6 +474,392 @@ function sendJson(res, status, data, extraHeaders = {}, req = null, { compressio
   res.end(payload);
 }
 
+function parsePositiveInt(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+function nonEmptyTrimmed(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return null;
+}
+
+class CorruptHandoffStateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CorruptHandoffStateError';
+  }
+}
+
+export function computeHandoffContentHash(principal, args = {}) {
+  const tuple = [
+    principal?.clientId || 'unknown',
+    String(args.ontology || 'company'),
+    String(args.subject || '').trim().slice(0, 140),
+    String(args.message || '').trim().slice(0, 3000),
+    String(args.relatedObjectType || '-'),
+    String(args.relatedObjectId || '-'),
+    String(args.scenarioId || '-'),
+  ];
+  return createHash('sha256').update(JSON.stringify(tuple), 'utf8').digest('hex');
+}
+
+function createPersistentHandoffGuard({
+  stateFile,
+  maxPerClientPerHour,
+  maxGlobalPerHour,
+  dedupeWindowMs,
+  nowFn = () => Date.now(),
+  warnFn = msg => console.error(msg),
+}) {
+  function emptyState() {
+    return {
+      version: 1,
+      updatedAt: null,
+      globalDeliveries: [],
+      clientDeliveries: Object.create(null),
+      dedupe: Object.create(null),
+    };
+  }
+
+  function cloneState(st) {
+    const clientDeliveries = Object.create(null);
+    for (const [cid, arr] of Object.entries(st.clientDeliveries)) {
+      clientDeliveries[cid] = [...arr];
+    }
+    const dedupe = Object.create(null);
+    for (const [h, rec] of Object.entries(st.dedupe)) {
+      dedupe[h] = { ...rec };
+    }
+    return {
+      version: 1,
+      updatedAt: st.updatedAt ?? null,
+      globalDeliveries: [...st.globalDeliveries],
+      clientDeliveries,
+      dedupe,
+    };
+  }
+
+  function validateAndNormalizeState(parsed) {
+    if (!isPlainObject(parsed)) {
+      throw new CorruptHandoffStateError('Handoff guard state root must be a JSON object');
+    }
+    if (parsed.globalDeliveries !== undefined && !Array.isArray(parsed.globalDeliveries)) {
+      throw new CorruptHandoffStateError('Invalid globalDeliveries array');
+    }
+    if (parsed.clientDeliveries !== undefined && !isPlainObject(parsed.clientDeliveries)) {
+      throw new CorruptHandoffStateError('Invalid clientDeliveries object');
+    }
+    if (parsed.dedupe !== undefined && !isPlainObject(parsed.dedupe)) {
+      throw new CorruptHandoffStateError('Invalid dedupe object');
+    }
+
+    const globalDeliveries = (parsed.globalDeliveries ?? []).filter(
+      ts => typeof ts === 'number' && Number.isFinite(ts),
+    );
+    const clientDeliveries = Object.create(null);
+    for (const [cid, list] of Object.entries(parsed.clientDeliveries ?? {})) {
+      if (!Array.isArray(list)) {
+        throw new CorruptHandoffStateError(`Invalid clientDeliveries entry for '${cid}'`);
+      }
+      const valid = list.filter(ts => typeof ts === 'number' && Number.isFinite(ts));
+      if (valid.length > 0) clientDeliveries[cid] = valid;
+    }
+    const dedupe = Object.create(null);
+    for (const [hash, rec] of Object.entries(parsed.dedupe ?? {})) {
+      if (
+        !isPlainObject(rec) ||
+        typeof rec.handoffId !== 'string' ||
+        typeof rec.firstDeliveredAt !== 'string' ||
+        typeof rec.deliveredAtMs !== 'number' ||
+        !Number.isFinite(rec.deliveredAtMs)
+      ) {
+        throw new CorruptHandoffStateError(`Invalid dedupe entry for '${hash.slice(0, 16)}'`);
+      }
+      dedupe[hash] = {
+        handoffId: rec.handoffId,
+        firstDeliveredAt: rec.firstDeliveredAt,
+        deliveredAtMs: rec.deliveredAtMs,
+        clientId: typeof rec.clientId === 'string' ? rec.clientId : 'unknown',
+      };
+    }
+
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      globalDeliveries,
+      clientDeliveries,
+      dedupe,
+    };
+  }
+
+  let fallbackState = emptyState();
+  let inMemoryFallbackActive = false;
+  let lastDegradedWarnKey = null;
+  let lastDegradedWarnAtMs = -Infinity;
+
+  function warnDegradedOnce(key, message, nowMs) {
+    if (
+      lastDegradedWarnKey === key &&
+      nowMs - lastDegradedWarnAtMs < HANDOFF_DEGRADED_WARN_INTERVAL_MS
+    ) {
+      return;
+    }
+    lastDegradedWarnKey = key;
+    lastDegradedWarnAtMs = nowMs;
+    warnFn(message);
+  }
+
+  function backupCorruptStateFile(err, nowMs) {
+    let isRegularFile = false;
+    try {
+      isRegularFile = lstatSync(stateFile).isFile();
+    } catch {
+      isRegularFile = false;
+    }
+    if (!isRegularFile) {
+      warnDegradedOnce(
+        'corrupt_non_regular_file',
+        `[mdn-mcp] Warning: handoff guard state path (${stateFile}) is not a regular file; refusing to rename and using in-memory fallback.`,
+        nowMs,
+      );
+      return { backedUp: false, backupPath: null };
+    }
+
+    let backupPath = `${stateFile}.corrupt.${nowMs}`;
+    if (existsSync(backupPath)) {
+      backupPath = `${backupPath}.${randomUUID().slice(0, 8)}`;
+    }
+    try {
+      renameSync(stateFile, backupPath);
+      warnFn(
+        `[mdn-mcp] Warning: handoff guard state file corrupt or unreadable (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; backed up to ${backupPath} and recovered with empty state.`,
+      );
+      return { backedUp: true, backupPath };
+    } catch (renameErr) {
+      warnDegradedOnce(
+        `corrupt_backup_failed:${renameErr?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: handoff guard state file corrupt (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; backup rename failed (${
+          renameErr instanceof Error ? renameErr.message : String(renameErr)
+        }); continuing with in-memory fallback guard.`,
+        nowMs,
+      );
+      return { backedUp: false, backupPath };
+    }
+  }
+
+  function writeJsonAtomic0600(data, nowMs) {
+    mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
+    const tmp = `${stateFile}.tmp.${process.pid}.${nowMs}.${randomUUID().slice(0, 8)}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, stateFile);
+    } catch (err) {
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {}
+      throw err;
+    }
+  }
+
+  function pruneState(state, nowMs) {
+    const retentionMs = Math.max(HANDOFF_MIN_RETENTION_MS, dedupeWindowMs);
+    const cutoff = nowMs - retentionMs;
+    state.globalDeliveries = state.globalDeliveries.filter(ts => ts > cutoff);
+    for (const [cid, arr] of Object.entries(state.clientDeliveries)) {
+      const kept = arr.filter(ts => ts > cutoff);
+      if (kept.length > 0) state.clientDeliveries[cid] = kept;
+      else delete state.clientDeliveries[cid];
+    }
+    for (const [hash, rec] of Object.entries(state.dedupe)) {
+      if (rec.deliveredAtMs <= cutoff) {
+        delete state.dedupe[hash];
+      }
+    }
+    state.updatedAt = new Date(nowMs).toISOString();
+    return state;
+  }
+
+  function loadState(nowMs = nowFn()) {
+    if (inMemoryFallbackActive) {
+      return cloneState(fallbackState);
+    }
+
+    let st;
+    try {
+      st = lstatSync(stateFile);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        fallbackState = emptyState();
+        return emptyState();
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `stat_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: failed to inspect handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    if (!st.isFile()) {
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        'not_regular_file',
+        `[mdn-mcp] Warning: handoff guard state path (${stateFile}) is not a regular file; refusing to rename and keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    let raw;
+    try {
+      raw = readFileSync(stateFile, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        fallbackState = emptyState();
+        return emptyState();
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `read_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: transient OS error reading handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; refusing to rename and keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    try {
+      const parsed = JSON.parse(raw);
+      const normalized = validateAndNormalizeState(parsed);
+      fallbackState = cloneState(normalized);
+      return normalized;
+    } catch (err) {
+      if (err instanceof SyntaxError || err instanceof CorruptHandoffStateError) {
+        const { backedUp } = backupCorruptStateFile(err, nowMs);
+        if (backedUp) {
+          fallbackState = emptyState();
+          inMemoryFallbackActive = false;
+          return emptyState();
+        }
+        inMemoryFallbackActive = true;
+        return cloneState(fallbackState);
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `load_unexpected:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: unexpected error loading handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+  }
+
+  // Load existing state on startup so corrupt files are recovered proactively
+  loadState(nowFn());
+
+  function check({ clientId, contentHash, nowMs = nowFn() }) {
+    const state = loadState(nowMs);
+    const existing = Object.hasOwn(state.dedupe, contentHash)
+      ? state.dedupe[contentHash]
+      : undefined;
+    if (existing && nowMs - existing.deliveredAtMs < dedupeWindowMs) {
+      return {
+        allowed: false,
+        kind: 'deduplicated',
+        previousHandoffId: existing.handoffId,
+        firstDeliveredAt: existing.firstDeliveredAt,
+      };
+    }
+
+    const clientEntries = Object.hasOwn(state.clientDeliveries, clientId)
+      ? state.clientDeliveries[clientId]
+      : [];
+    const clientRecent = clientEntries.filter(ts => nowMs - ts < HANDOFF_RATE_WINDOW_MS);
+    if (clientRecent.length >= maxPerClientPerHour) {
+      return {
+        allowed: false,
+        kind: 'rate_limit_client',
+        count: clientRecent.length,
+        limit: maxPerClientPerHour,
+      };
+    }
+
+    const globalRecent = state.globalDeliveries.filter(ts => nowMs - ts < HANDOFF_RATE_WINDOW_MS);
+    if (globalRecent.length >= maxGlobalPerHour) {
+      return {
+        allowed: false,
+        kind: 'rate_limit_global',
+        count: globalRecent.length,
+        limit: maxGlobalPerHour,
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  function recordDelivery({ clientId, contentHash, handoffId, deliveredAtMs, deliveredAtIso }) {
+    const state = loadState(deliveredAtMs);
+    state.globalDeliveries.push(deliveredAtMs);
+    if (
+      !Object.hasOwn(state.clientDeliveries, clientId) ||
+      !Array.isArray(state.clientDeliveries[clientId])
+    ) {
+      state.clientDeliveries[clientId] = [];
+    }
+    state.clientDeliveries[clientId].push(deliveredAtMs);
+    state.dedupe[contentHash] = {
+      handoffId,
+      firstDeliveredAt: deliveredAtIso,
+      deliveredAtMs,
+      clientId,
+    };
+    pruneState(state, deliveredAtMs);
+    fallbackState = cloneState(state);
+    try {
+      writeJsonAtomic0600(state, deliveredAtMs);
+      inMemoryFallbackActive = false;
+      lastDegradedWarnKey = null;
+      lastDegradedWarnAtMs = -Infinity;
+      return { persisted: true };
+    } catch (err) {
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `persist_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: failed to persist handoff guard state (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; continuing with in-memory fallback guard.`,
+        deliveredAtMs,
+      );
+      return { persisted: false };
+    }
+  }
+
+  return {
+    stateFile,
+    check,
+    recordDelivery,
+  };
+}
+
 export function createGatewayConfig(overrides = {}, env = process.env) {
   const port = Number(overrides.port ?? env.MDN_MCP_PORT ?? 4782);
   const host = overrides.host ?? env.MDN_MCP_HOST ?? '127.0.0.1';
@@ -579,6 +982,33 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
       env.MDN_HERMES_WEBHOOK_SECRETS_FILE ??
       join(homedir(), '.mdn-company', 'state', 'hermes-webhook-secrets.json'),
   );
+  const defaultHandoffGuardStateFile = join(
+    dirname(tokensFile || hermesWebhookSecretsFile || '.'),
+    'state',
+    'hermes-handoff-guard.json',
+  );
+  const handoffGuardStateFile = resolve(
+    nonEmptyTrimmed(overrides.handoffGuardStateFile, env.MDN_MCP_HANDOFF_STATE_FILE) ??
+      defaultHandoffGuardStateFile,
+  );
+  const handoffMaxPerClientPerHour = parsePositiveInt(
+    overrides.handoffMaxPerClientPerHour ??
+      overrides.maxPerClientPerHour ??
+      env.MDN_HANDOFF_MAX_PER_HOUR,
+    DEFAULT_HANDOFF_MAX_PER_CLIENT_PER_HOUR,
+  );
+  const handoffMaxGlobalPerHour = parsePositiveInt(
+    overrides.handoffMaxGlobalPerHour ??
+      overrides.maxGlobalPerHour ??
+      env.MDN_HANDOFF_GLOBAL_MAX_PER_HOUR,
+    DEFAULT_HANDOFF_MAX_GLOBAL_PER_HOUR,
+  );
+  const handoffDedupeWindowMs = parsePositiveInt(
+    overrides.handoffDedupeWindowMs ??
+      overrides.dedupeWindowMs ??
+      env.MDN_HANDOFF_DEDUPE_WINDOW_MS,
+    DEFAULT_HANDOFF_DEDUPE_WINDOW_MS,
+  );
 
   return {
     port,
@@ -597,6 +1027,10 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     publicOrigin,
     publicHost,
     hermesWebhookSecretsFile,
+    handoffGuardStateFile,
+    handoffMaxPerClientPerHour,
+    handoffMaxGlobalPerHour,
+    handoffDedupeWindowMs,
   };
 }
 
@@ -607,7 +1041,26 @@ export function createGatewayServer(options = {}) {
     publicOrigin: config.publicOrigin,
     readRequestBody,
   });
-  const handoffRateLog = new Map(); // clientId -> [timestamps]
+  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
+  const warnLogger =
+    typeof options.warnLogger === 'function' ? options.warnLogger : msg => console.error(msg);
+  const handoffGuard = createPersistentHandoffGuard({
+    stateFile: config.handoffGuardStateFile,
+    maxPerClientPerHour: config.handoffMaxPerClientPerHour,
+    maxGlobalPerHour: config.handoffMaxGlobalPerHour,
+    dedupeWindowMs: config.handoffDedupeWindowMs,
+    nowFn,
+    warnFn: warnLogger,
+  });
+  let handoffMutex = Promise.resolve();
+  function withHandoffLock(fn) {
+    const next = handoffMutex.then(fn, fn);
+    handoffMutex = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
   const auditLogger =
     typeof options.auditLogger === 'function'
       ? options.auditLogger
@@ -2427,87 +2880,144 @@ export function createGatewayServer(options = {}) {
       }
 
       if (route.kind === 'hermes_handoff') {
-        const now = Date.now();
-        const key = principal.clientId || 'unknown';
-        const recent = (handoffRateLog.get(key) ?? []).filter(ts => now - ts < 3600_000);
-        if (recent.length >= 15) {
-          const limited = jsonTextResult(
-            { status: 429, error: 'Rate limit exceeded: max 15 Hermes PA handoffs per hour per client' },
-            true,
-          );
-          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
-          return limited;
-        }
-        if (!existsSync(config.hermesWebhookSecretsFile)) {
-          const missing = jsonTextResult(
-            { status: 503, error: 'Hermes PA handoff bridge is not configured on this host' },
-            true,
-          );
-          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
-          return missing;
-        }
-        const secretsDoc = readJsonCached(config.hermesWebhookSecretsFile);
-        const routeCfg = secretsDoc?.routes?.['dots-handoff'];
-        if (!routeCfg?.url || !routeCfg?.secret) {
-          const missing = jsonTextResult(
-            { status: 503, error: 'Hermes dots-handoff webhook route is not configured' },
-            true,
-          );
-          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
-          return missing;
-        }
-        const handoffId = `ho-${Date.now()}-${randomUUID().slice(0, 8)}`;
-        const payload = {
-          handoffId,
-          event_type: 'dots_handoff',
-          callerClientId: principal.clientId,
-          callerRole: principal.role,
-          authSource: principal.authSource ?? 'static_token',
-          urgency: String(args.urgency || 'normal'),
-          ontology: String(args.ontology || 'company'),
-          subject: String(args.subject || '').slice(0, 140),
-          message: String(args.message || '').slice(0, 3000),
-          relatedObjectType: String(args.relatedObjectType || '-'),
-          relatedObjectId: String(args.relatedObjectId || '-'),
-          scenarioId: String(args.scenarioId || '-'),
-          timestamp: new Date().toISOString(),
-        };
-        const rawBody = JSON.stringify(payload);
-        const ts = String(Math.floor(Date.now() / 1000));
-        const sig = createHmac('sha256', routeCfg.secret).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
-        const whRes = await pooledHttpRequest(routeCfg.url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Webhook-Timestamp': ts,
-            'X-Webhook-Signature-V2': sig,
-            'X-Request-ID': handoffId,
-            'X-Webhook-Event': 'dots_handoff',
-          },
-          body: rawBody,
-          timeoutMs: 15_000,
+        return await withHandoffLock(async () => {
+          const now = nowFn();
+          const key = principal.clientId || 'unknown';
+          const contentHash = computeHandoffContentHash(principal, args);
+          const verdict = handoffGuard.check({ clientId: key, contentHash, nowMs: now });
+
+          if (!verdict.allowed) {
+            if (verdict.kind === 'deduplicated') {
+              const dedupedRes = jsonTextResult({
+                ok: true,
+                deduplicated: true,
+                deliveredTo: 'hermes-pa',
+                route: 'dots-handoff',
+                previousHandoffId: verdict.previousHandoffId,
+                firstDeliveredAt: verdict.firstDeliveredAt,
+                contentHash: contentHash.slice(0, 16),
+                note: 'Duplicate handoff suppressed within dedupe window.',
+              });
+              emitToolAudit({
+                principal,
+                tool: name,
+                ontology: null,
+                upstreamAliasUsed: 'hermes-webhook-deduped',
+                allowed: true,
+                isError: false,
+                args,
+              });
+              return dedupedRes;
+            }
+
+            const errorMsg =
+              verdict.kind === 'rate_limit_global'
+                ? `Rate limit exceeded: max ${verdict.limit} Hermes PA handoffs per hour globally`
+                : `Rate limit exceeded: max ${verdict.limit} Hermes PA handoffs per hour per client`;
+            const limited = jsonTextResult(
+              {
+                status: 429,
+                code: 'HANDOFF_RATE_LIMIT_EXCEEDED',
+                scope: verdict.kind === 'rate_limit_global' ? 'global' : 'client',
+                limit: verdict.limit,
+                windowMs: HANDOFF_RATE_WINDOW_MS,
+                error: errorMsg,
+              },
+              true,
+            );
+            emitToolAudit({
+              principal,
+              tool: name,
+              ontology: null,
+              upstreamAliasUsed: null,
+              allowed: false,
+              isError: true,
+              args,
+            });
+            return limited;
+          }
+
+          if (!existsSync(config.hermesWebhookSecretsFile)) {
+            const missing = jsonTextResult(
+              { status: 503, error: 'Hermes PA handoff bridge is not configured on this host' },
+              true,
+            );
+            emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
+            return missing;
+          }
+          const secretsDoc = readJsonCached(config.hermesWebhookSecretsFile);
+          const routeCfg = secretsDoc?.routes?.['dots-handoff'];
+          if (!routeCfg?.url || !routeCfg?.secret) {
+            const missing = jsonTextResult(
+              { status: 503, error: 'Hermes dots-handoff webhook route is not configured' },
+              true,
+            );
+            emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: null, allowed: false, isError: true, args });
+            return missing;
+          }
+
+          const handoffId = `ho-${now}-${randomUUID().slice(0, 8)}`;
+          const deliveredAtIso = new Date(now).toISOString();
+          const payload = {
+            handoffId,
+            event_type: 'dots_handoff',
+            callerClientId: principal.clientId,
+            callerRole: principal.role,
+            authSource: principal.authSource ?? 'static_token',
+            urgency: String(args.urgency || 'normal'),
+            ontology: String(args.ontology || 'company'),
+            subject: String(args.subject || '').trim().slice(0, 140),
+            message: String(args.message || '').trim().slice(0, 3000),
+            relatedObjectType: String(args.relatedObjectType || '-'),
+            relatedObjectId: String(args.relatedObjectId || '-'),
+            scenarioId: String(args.scenarioId || '-'),
+            timestamp: deliveredAtIso,
+          };
+          const rawBody = JSON.stringify(payload);
+          const ts = String(Math.floor(now / 1000));
+          const sig = createHmac('sha256', routeCfg.secret).update(`${ts}.${rawBody}`, 'utf8').digest('hex');
+          const whRes = await pooledHttpRequest(routeCfg.url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Webhook-Timestamp': ts,
+              'X-Webhook-Signature-V2': sig,
+              'X-Request-ID': handoffId,
+              'X-Webhook-Event': 'dots_handoff',
+            },
+            body: rawBody,
+            timeoutMs: 15_000,
+          });
+          const whText = whRes.text();
+          if (!whRes.ok) {
+            const failed = jsonTextResult(
+              { status: whRes.status, error: `Hermes PA webhook rejected handoff: ${whText.slice(0, 240)}` },
+              true,
+            );
+            emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: true, args });
+            return failed;
+          }
+
+          handoffGuard.recordDelivery({
+            clientId: key,
+            contentHash,
+            handoffId,
+            deliveredAtMs: now,
+            deliveredAtIso,
+          });
+
+          const okRes = jsonTextResult({
+            ok: true,
+            deliveredTo: 'hermes-pa',
+            route: 'dots-handoff',
+            handoffId,
+            contentHash: contentHash.slice(0, 16),
+            httpStatus: whRes.status,
+            note: 'Message queued for Sonic’s local Hermes PA to verify via local OMCP and report in Feishu.',
+          });
+          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: false, args });
+          return okRes;
         });
-        const whText = whRes.text();
-        if (!whRes.ok) {
-          const failed = jsonTextResult(
-            { status: whRes.status, error: `Hermes PA webhook rejected handoff: ${whText.slice(0, 240)}` },
-            true,
-          );
-          emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: true, args });
-          return failed;
-        }
-        recent.push(now);
-        handoffRateLog.set(key, recent);
-        const okRes = jsonTextResult({
-          ok: true,
-          deliveredTo: 'hermes-pa',
-          route: 'dots-handoff',
-          handoffId,
-          httpStatus: whRes.status,
-          note: 'Message queued for Sonic’s local Hermes PA to verify via local OMCP and report in Feishu.',
-        });
-        emitToolAudit({ principal, tool: name, ontology: null, upstreamAliasUsed: 'hermes-webhook', allowed: true, isError: false, args });
-        return okRes;
       }
 
       if (route.kind === 'scenario_op') {
