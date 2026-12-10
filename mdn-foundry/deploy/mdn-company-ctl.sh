@@ -438,7 +438,7 @@ cmd_stop() {
   if [[ "$with_pg" -eq 1 ]]; then
     docker stop "$PG_CONTAINER" >/dev/null 2>&1 || true
   fi
-  echo "已停止 launchd 常驻服务（with_pg=$with_pg）"
+  echo "已停止 launchd 常驻服务（with_pg=${with_pg}）"
 }
 
 cmd_restart() {
