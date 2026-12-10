@@ -1399,7 +1399,9 @@ export async function runLifeAutomation(opts) {
 
 export function resolveCliExitCode(result) {
   if (result?.status === 'error' || (Number.isInteger(result?.exitCode) && result.exitCode !== 0)) {
-    return Number.isInteger(result?.exitCode) && result.exitCode > 0 ? result.exitCode : 1;
+    return Number.isInteger(result?.exitCode) && result.exitCode > 0 && result.exitCode <= 255
+      ? result.exitCode
+      : 1;
   }
   return 0;
 }

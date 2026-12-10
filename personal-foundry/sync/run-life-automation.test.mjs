@@ -275,10 +275,14 @@ test('CLI invocation propagates non-zero exit code when media-fullrun fails and 
     silent: true,
   });
 
-  // 4. resolveCliExitCode handles missing/negative exit codes safely
+  // 4. resolveCliExitCode handles missing/negative/>255 exit codes safely (never wraps 256 -> 0)
   assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 0 }), 0);
   assert.equal(resolveCliExitCode({ status: 'error' }), 1);
   assert.equal(resolveCliExitCode({ status: 'error', exitCode: -1 }), 1);
   assert.equal(resolveCliExitCode({ status: 'error', exitCode: 2 }), 2);
+  assert.equal(resolveCliExitCode({ status: 'error', exitCode: 255 }), 255);
+  assert.equal(resolveCliExitCode({ status: 'error', exitCode: 256 }), 1);
+  assert.equal(resolveCliExitCode({ status: 'error', exitCode: 512 }), 1);
   assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 3 }), 3);
+  assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 256 }), 1);
 });

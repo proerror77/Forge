@@ -3,6 +3,7 @@ import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -32,6 +33,7 @@ const DEFAULT_HANDOFF_MAX_GLOBAL_PER_HOUR = 20;
 const DEFAULT_HANDOFF_DEDUPE_WINDOW_MS = 1800_000;
 const HANDOFF_RATE_WINDOW_MS = 3600_000;
 const HANDOFF_MIN_RETENTION_MS = 24 * 3600_000;
+const HANDOFF_DEGRADED_WARN_INTERVAL_MS = 60_000;
 
 export const VALID_ROLES = Object.freeze(['viewer', 'reviewer', 'operator']);
 export const VALID_ONTOLOGIES = Object.freeze(['company', 'personal']);
@@ -479,6 +481,23 @@ function parsePositiveInt(raw, fallback) {
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
+function nonEmptyTrimmed(...candidates) {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return null;
+}
+
+class CorruptHandoffStateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CorruptHandoffStateError';
+  }
+}
+
 export function computeHandoffContentHash(principal, args = {}) {
   const tuple = [
     principal?.clientId || 'unknown',
@@ -505,17 +524,17 @@ function createPersistentHandoffGuard({
       version: 1,
       updatedAt: null,
       globalDeliveries: [],
-      clientDeliveries: {},
-      dedupe: {},
+      clientDeliveries: Object.create(null),
+      dedupe: Object.create(null),
     };
   }
 
   function cloneState(st) {
-    const clientDeliveries = {};
+    const clientDeliveries = Object.create(null);
     for (const [cid, arr] of Object.entries(st.clientDeliveries)) {
       clientDeliveries[cid] = [...arr];
     }
-    const dedupe = {};
+    const dedupe = Object.create(null);
     for (const [h, rec] of Object.entries(st.dedupe)) {
       dedupe[h] = { ...rec };
     }
@@ -530,30 +549,30 @@ function createPersistentHandoffGuard({
 
   function validateAndNormalizeState(parsed) {
     if (!isPlainObject(parsed)) {
-      throw new Error('Handoff guard state root must be a JSON object');
+      throw new CorruptHandoffStateError('Handoff guard state root must be a JSON object');
     }
     if (parsed.globalDeliveries !== undefined && !Array.isArray(parsed.globalDeliveries)) {
-      throw new Error('Invalid globalDeliveries array');
+      throw new CorruptHandoffStateError('Invalid globalDeliveries array');
     }
     if (parsed.clientDeliveries !== undefined && !isPlainObject(parsed.clientDeliveries)) {
-      throw new Error('Invalid clientDeliveries object');
+      throw new CorruptHandoffStateError('Invalid clientDeliveries object');
     }
     if (parsed.dedupe !== undefined && !isPlainObject(parsed.dedupe)) {
-      throw new Error('Invalid dedupe object');
+      throw new CorruptHandoffStateError('Invalid dedupe object');
     }
 
     const globalDeliveries = (parsed.globalDeliveries ?? []).filter(
       ts => typeof ts === 'number' && Number.isFinite(ts),
     );
-    const clientDeliveries = {};
+    const clientDeliveries = Object.create(null);
     for (const [cid, list] of Object.entries(parsed.clientDeliveries ?? {})) {
       if (!Array.isArray(list)) {
-        throw new Error(`Invalid clientDeliveries entry for '${cid}'`);
+        throw new CorruptHandoffStateError(`Invalid clientDeliveries entry for '${cid}'`);
       }
       const valid = list.filter(ts => typeof ts === 'number' && Number.isFinite(ts));
       if (valid.length > 0) clientDeliveries[cid] = valid;
     }
-    const dedupe = {};
+    const dedupe = Object.create(null);
     for (const [hash, rec] of Object.entries(parsed.dedupe ?? {})) {
       if (
         !isPlainObject(rec) ||
@@ -562,7 +581,7 @@ function createPersistentHandoffGuard({
         typeof rec.deliveredAtMs !== 'number' ||
         !Number.isFinite(rec.deliveredAtMs)
       ) {
-        throw new Error(`Invalid dedupe entry for '${hash.slice(0, 16)}'`);
+        throw new CorruptHandoffStateError(`Invalid dedupe entry for '${hash.slice(0, 16)}'`);
       }
       dedupe[hash] = {
         handoffId: rec.handoffId,
@@ -581,23 +600,63 @@ function createPersistentHandoffGuard({
     };
   }
 
+  let fallbackState = emptyState();
+  let inMemoryFallbackActive = false;
+  let lastDegradedWarnKey = null;
+  let lastDegradedWarnAtMs = -Infinity;
+
+  function warnDegradedOnce(key, message, nowMs) {
+    if (
+      lastDegradedWarnKey === key &&
+      nowMs - lastDegradedWarnAtMs < HANDOFF_DEGRADED_WARN_INTERVAL_MS
+    ) {
+      return;
+    }
+    lastDegradedWarnKey = key;
+    lastDegradedWarnAtMs = nowMs;
+    warnFn(message);
+  }
+
   function backupCorruptStateFile(err, nowMs) {
+    let isRegularFile = false;
+    try {
+      isRegularFile = lstatSync(stateFile).isFile();
+    } catch {
+      isRegularFile = false;
+    }
+    if (!isRegularFile) {
+      warnDegradedOnce(
+        'corrupt_non_regular_file',
+        `[mdn-mcp] Warning: handoff guard state path (${stateFile}) is not a regular file; refusing to rename and using in-memory fallback.`,
+        nowMs,
+      );
+      return { backedUp: false, backupPath: null };
+    }
+
     let backupPath = `${stateFile}.corrupt.${nowMs}`;
     if (existsSync(backupPath)) {
       backupPath = `${backupPath}.${randomUUID().slice(0, 8)}`;
     }
     try {
-      if (existsSync(stateFile)) {
-        renameSync(stateFile, backupPath);
-      }
-    } catch {
-      // Best-effort backup; never wedge the gateway
+      renameSync(stateFile, backupPath);
+      warnFn(
+        `[mdn-mcp] Warning: handoff guard state file corrupt or unreadable (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; backed up to ${backupPath} and recovered with empty state.`,
+      );
+      return { backedUp: true, backupPath };
+    } catch (renameErr) {
+      warnDegradedOnce(
+        `corrupt_backup_failed:${renameErr?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: handoff guard state file corrupt (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; backup rename failed (${
+          renameErr instanceof Error ? renameErr.message : String(renameErr)
+        }); continuing with in-memory fallback guard.`,
+        nowMs,
+      );
+      return { backedUp: false, backupPath };
     }
-    warnFn(
-      `[mdn-mcp] Warning: handoff guard state file corrupt or unreadable (${stateFile}): ${
-        err instanceof Error ? err.message : String(err)
-      }; backed up to ${backupPath} and recovered with empty state.`,
-    );
   }
 
   function writeJsonAtomic0600(data, nowMs) {
@@ -633,29 +692,84 @@ function createPersistentHandoffGuard({
     return state;
   }
 
-  let fallbackState = emptyState();
-  let lastWriteFailed = false;
-
   function loadState(nowMs = nowFn()) {
-    if (!existsSync(stateFile)) {
-      if (lastWriteFailed) return cloneState(fallbackState);
-      fallbackState = emptyState();
-      return emptyState();
+    if (inMemoryFallbackActive) {
+      return cloneState(fallbackState);
     }
+
+    let st;
     try {
-      const raw = readFileSync(stateFile, 'utf8');
+      st = lstatSync(stateFile);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        fallbackState = emptyState();
+        return emptyState();
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `stat_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: failed to inspect handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    if (!st.isFile()) {
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        'not_regular_file',
+        `[mdn-mcp] Warning: handoff guard state path (${stateFile}) is not a regular file; refusing to rename and keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    let raw;
+    try {
+      raw = readFileSync(stateFile, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        fallbackState = emptyState();
+        return emptyState();
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `read_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: transient OS error reading handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; refusing to rename and keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
+    }
+
+    try {
       const parsed = JSON.parse(raw);
       const normalized = validateAndNormalizeState(parsed);
-      if (lastWriteFailed) {
-        return cloneState(fallbackState);
-      }
       fallbackState = cloneState(normalized);
       return normalized;
     } catch (err) {
-      backupCorruptStateFile(err, nowMs);
-      fallbackState = emptyState();
-      lastWriteFailed = false;
-      return emptyState();
+      if (err instanceof SyntaxError || err instanceof CorruptHandoffStateError) {
+        const { backedUp } = backupCorruptStateFile(err, nowMs);
+        if (backedUp) {
+          fallbackState = emptyState();
+          inMemoryFallbackActive = false;
+          return emptyState();
+        }
+        inMemoryFallbackActive = true;
+        return cloneState(fallbackState);
+      }
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `load_unexpected:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: unexpected error loading handoff guard state file (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; keeping in-memory fallback guard.`,
+        nowMs,
+      );
+      return cloneState(fallbackState);
     }
   }
 
@@ -664,7 +778,9 @@ function createPersistentHandoffGuard({
 
   function check({ clientId, contentHash, nowMs = nowFn() }) {
     const state = loadState(nowMs);
-    const existing = state.dedupe[contentHash];
+    const existing = Object.hasOwn(state.dedupe, contentHash)
+      ? state.dedupe[contentHash]
+      : undefined;
     if (existing && nowMs - existing.deliveredAtMs < dedupeWindowMs) {
       return {
         allowed: false,
@@ -674,9 +790,10 @@ function createPersistentHandoffGuard({
       };
     }
 
-    const clientRecent = (state.clientDeliveries[clientId] ?? []).filter(
-      ts => nowMs - ts < HANDOFF_RATE_WINDOW_MS,
-    );
+    const clientEntries = Object.hasOwn(state.clientDeliveries, clientId)
+      ? state.clientDeliveries[clientId]
+      : [];
+    const clientRecent = clientEntries.filter(ts => nowMs - ts < HANDOFF_RATE_WINDOW_MS);
     if (clientRecent.length >= maxPerClientPerHour) {
       return {
         allowed: false,
@@ -702,7 +819,10 @@ function createPersistentHandoffGuard({
   function recordDelivery({ clientId, contentHash, handoffId, deliveredAtMs, deliveredAtIso }) {
     const state = loadState(deliveredAtMs);
     state.globalDeliveries.push(deliveredAtMs);
-    if (!Array.isArray(state.clientDeliveries[clientId])) {
+    if (
+      !Object.hasOwn(state.clientDeliveries, clientId) ||
+      !Array.isArray(state.clientDeliveries[clientId])
+    ) {
       state.clientDeliveries[clientId] = [];
     }
     state.clientDeliveries[clientId].push(deliveredAtMs);
@@ -716,10 +836,20 @@ function createPersistentHandoffGuard({
     fallbackState = cloneState(state);
     try {
       writeJsonAtomic0600(state, deliveredAtMs);
-      lastWriteFailed = false;
+      inMemoryFallbackActive = false;
+      lastDegradedWarnKey = null;
+      lastDegradedWarnAtMs = -Infinity;
+      return { persisted: true };
     } catch (err) {
-      lastWriteFailed = true;
-      throw err;
+      inMemoryFallbackActive = true;
+      warnDegradedOnce(
+        `persist_failed:${err?.code ?? 'ERR'}`,
+        `[mdn-mcp] Warning: failed to persist handoff guard state (${stateFile}): ${
+          err instanceof Error ? err.message : String(err)
+        }; continuing with in-memory fallback guard.`,
+        deliveredAtMs,
+      );
+      return { persisted: false };
     }
   }
 
@@ -852,14 +982,14 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
       env.MDN_HERMES_WEBHOOK_SECRETS_FILE ??
       join(homedir(), '.mdn-company', 'state', 'hermes-webhook-secrets.json'),
   );
+  const defaultHandoffGuardStateFile = join(
+    dirname(tokensFile || hermesWebhookSecretsFile || '.'),
+    'state',
+    'hermes-handoff-guard.json',
+  );
   const handoffGuardStateFile = resolve(
-    overrides.handoffGuardStateFile ??
-      env.MDN_MCP_HANDOFF_STATE_FILE ??
-      join(
-        dirname(tokensFile || hermesWebhookSecretsFile || '.'),
-        'state',
-        'hermes-handoff-guard.json',
-      ),
+    nonEmptyTrimmed(overrides.handoffGuardStateFile, env.MDN_MCP_HANDOFF_STATE_FILE) ??
+      defaultHandoffGuardStateFile,
   );
   const handoffMaxPerClientPerHour = parsePositiveInt(
     overrides.handoffMaxPerClientPerHour ??
@@ -2836,8 +2966,8 @@ export function createGatewayServer(options = {}) {
             authSource: principal.authSource ?? 'static_token',
             urgency: String(args.urgency || 'normal'),
             ontology: String(args.ontology || 'company'),
-            subject: String(args.subject || '').slice(0, 140),
-            message: String(args.message || '').slice(0, 3000),
+            subject: String(args.subject || '').trim().slice(0, 140),
+            message: String(args.message || '').trim().slice(0, 3000),
             relatedObjectType: String(args.relatedObjectType || '-'),
             relatedObjectId: String(args.relatedObjectId || '-'),
             scenarioId: String(args.scenarioId || '-'),
@@ -2868,21 +2998,13 @@ export function createGatewayServer(options = {}) {
             return failed;
           }
 
-          try {
-            handoffGuard.recordDelivery({
-              clientId: key,
-              contentHash,
-              handoffId,
-              deliveredAtMs: now,
-              deliveredAtIso,
-            });
-          } catch (persistErr) {
-            warnLogger(
-              `[mdn-mcp] Warning: failed to persist handoff guard state (${config.handoffGuardStateFile}): ${
-                persistErr instanceof Error ? persistErr.message : String(persistErr)
-              }`,
-            );
-          }
+          handoffGuard.recordDelivery({
+            clientId: key,
+            contentHash,
+            handoffId,
+            deliveredAtMs: now,
+            deliveredAtIso,
+          });
 
           const okRes = jsonTextResult({
             ok: true,

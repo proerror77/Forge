@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import {
+  chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -1653,8 +1655,29 @@ test('Test 8: Hermes PA handoff persistent content-hash dedupe survives restart 
   assert.equal(first.structuredContent.deliveredTo, 'hermes-pa');
   assert.equal(first.structuredContent.route, 'dots-handoff');
   assert.equal(fx.hermesMock.requests.length, 1);
+  assert.equal(fx.hermesMock.requests[0].body.subject, 'Escalate Opportunity X');
+  assert.equal(
+    fx.hermesMock.requests[0].body.message,
+    'Please review pricing addendum before Friday.',
+  );
   assert.ok(existsSync(fx.handoffGuardStateFile));
   assert.equal(statSync(fx.handoffGuardStateFile).mode & 0o777, 0o600);
+  const rawGuardText = readFileSync(fx.handoffGuardStateFile, 'utf8');
+  assert.equal(
+    rawGuardText.includes('Escalate Opportunity X'),
+    false,
+    'State file must never persist raw subject',
+  );
+  assert.equal(
+    rawGuardText.includes('Please review pricing addendum before Friday.'),
+    false,
+    'State file must never persist raw message',
+  );
+  assert.equal(
+    rawGuardText.includes('test_hermes_webhook_hmac_secret_value_001'),
+    false,
+    'State file must never persist webhook secret',
+  );
   const firstHandoffId = first.structuredContent.handoffId;
   assert.equal(s1.auditEntries.at(-1).upstreamAliasUsed, 'hermes-webhook');
   assert.equal(s1.auditEntries.at(-1).allowed, true);
@@ -1945,4 +1968,304 @@ test('Test 9: Hermes PA handoff per-client & global rate caps persist across res
   assert.equal(invalidEnvCfg.handoffMaxPerClientPerHour, 10);
   assert.equal(invalidEnvCfg.handoffMaxGlobalPerHour, 20);
   assert.equal(invalidEnvCfg.handoffDedupeWindowMs, 1800_000);
+});
+
+test('Test 10: PR #38 regressions — blank state path, read-only corrupt fallback, non-regular/OS-error preservation, network throw, prototype-key clientIds', async t => {
+  const fx = await createHandoffTestFixture(t);
+  let nowMs = Date.parse('2026-12-10T06:00:00.000Z');
+
+  // 1. Blank/whitespace MDN_MCP_HANDOFF_STATE_FILE & override fall back to default path (NEVER process.cwd())
+  const expectedDefault = join(fx.dir, 'state', 'hermes-handoff-guard.json');
+  for (const blankVal of ['', '   ', '\t\n']) {
+    const cfgFromEnv = createGatewayConfig(
+      { tokensFile: join(fx.dir, 'gateway-tokens.json') },
+      { MDN_MCP_HANDOFF_STATE_FILE: blankVal },
+    );
+    assert.equal(cfgFromEnv.handoffGuardStateFile, expectedDefault);
+    assert.notEqual(cfgFromEnv.handoffGuardStateFile, process.cwd());
+
+    const cfgFromOverride = createGatewayConfig(
+      {
+        tokensFile: join(fx.dir, 'gateway-tokens.json'),
+        handoffGuardStateFile: blankVal,
+      },
+      { MDN_MCP_HANDOFF_STATE_FILE: blankVal },
+    );
+    assert.equal(cfgFromOverride.handoffGuardStateFile, expectedDefault);
+    assert.notEqual(cfgFromOverride.handoffGuardStateFile, process.cwd());
+  }
+
+  // 2. Non-regular path (directory) and transient OS read error (EACCES) must NEVER be renamed
+  const dirAsStatePath = join(fx.dir, 'dir-as-state');
+  mkdirSync(dirAsStatePath, { recursive: true });
+  const dirSrv = await fx.bootServer({
+    nowFn: () => nowMs,
+    handoffGuardStateFile: dirAsStatePath,
+    handoffMaxPerClientPerHour: 2,
+    handoffMaxGlobalPerHour: 5,
+  });
+  assert.equal(existsSync(dirAsStatePath), true, 'Directory path must never be renamed');
+  assert.equal(
+    readdirSync(fx.dir).some(f => f.startsWith('dir-as-state.corrupt.')),
+    false,
+    'Directory must not be backed up as .corrupt',
+  );
+  await dirSrv.gw.close();
+
+  const eaccesStateFile = join(fx.dir, 'unreadable-valid-state.json');
+  writeFileSync(
+    eaccesStateFile,
+    JSON.stringify({ version: 1, globalDeliveries: [nowMs], clientDeliveries: {}, dedupe: {} }),
+    { mode: 0o600 },
+  );
+  chmodSync(eaccesStateFile, 0o000);
+  t.after(() => {
+    try {
+      chmodSync(eaccesStateFile, 0o600);
+    } catch {}
+  });
+  const eaccesSrv = await fx.bootServer({
+    nowFn: () => nowMs,
+    handoffGuardStateFile: eaccesStateFile,
+    handoffMaxPerClientPerHour: 2,
+    handoffMaxGlobalPerHour: 5,
+  });
+  assert.equal(existsSync(eaccesStateFile), true, 'Valid unreadable file must NEVER be renamed on EACCES');
+  assert.equal(
+    readdirSync(fx.dir).some(f => f.startsWith('unreadable-valid-state.json.corrupt.')),
+    false,
+    'Valid unreadable file must not be backed up as .corrupt',
+  );
+  await eaccesSrv.gw.close();
+  chmodSync(eaccesStateFile, 0o600);
+
+  // 3. Corrupt stateFile inside a read-only directory (backup rename fails):
+  //    preserves in-memory fallbackState and STILL enforces dedupe + rate limit without warning spam!
+  const roDir = join(fx.dir, 'ro-state-dir');
+  mkdirSync(roDir, { recursive: true, mode: 0o700 });
+  const roStateFile = join(roDir, 'hermes-handoff-guard.json');
+  writeFileSync(roStateFile, '{corrupt-in-readonly-dir', 'utf8');
+  chmodSync(roDir, 0o500);
+  t.after(() => {
+    try {
+      chmodSync(roDir, 0o700);
+    } catch {}
+  });
+
+  const roSrv = await fx.bootServer({
+    nowFn: () => nowMs,
+    handoffGuardStateFile: roStateFile,
+    handoffMaxPerClientPerHour: 2,
+    handoffMaxGlobalPerHour: 5,
+    handoffDedupeWindowMs: 1800_000,
+  });
+  const warningsAfterBoot = roSrv.warnings.length;
+  assert.equal(warningsAfterBoot, 1, 'Startup in read-only corrupt dir should emit exactly 1 warning');
+
+  const reqBeforeRo = fx.hermesMock.requests.length;
+  const roFirst = await roSrv.callHandoff(
+    fx.CLIENT_A_TOKEN,
+    { subject: 'RO Fallback 1', message: 'First message in degraded mode' },
+    1,
+  );
+  assert.notEqual(roFirst.isError, true);
+  assert.equal(roFirst.structuredContent.ok, true);
+  assert.equal(fx.hermesMock.requests.length, reqBeforeRo + 1);
+
+  // Duplicate in degraded read-only mode MUST still be deduplicated!
+  nowMs += 1000;
+  const roDup = await roSrv.callHandoff(
+    fx.CLIENT_A_TOKEN,
+    { subject: 'RO Fallback 1', message: 'First message in degraded mode' },
+    2,
+  );
+  assert.notEqual(roDup.isError, true);
+  assert.equal(roDup.structuredContent.deduplicated, true);
+  assert.equal(fx.hermesMock.requests.length, reqBeforeRo + 1, 'Degraded mode must preserve dedupe');
+
+  // Second distinct delivery succeeds (hits cap 2/2)
+  nowMs += 1000;
+  const roSecond = await roSrv.callHandoff(
+    fx.CLIENT_A_TOKEN,
+    { subject: 'RO Fallback 2', message: 'Second message in degraded mode' },
+    3,
+  );
+  assert.notEqual(roSecond.isError, true);
+  assert.equal(roSecond.structuredContent.ok, true);
+  assert.equal(fx.hermesMock.requests.length, reqBeforeRo + 2);
+
+  // Third distinct delivery MUST hit 429 (never fails open!)
+  nowMs += 1000;
+  const roRateLimited = await roSrv.callHandoff(
+    fx.CLIENT_A_TOKEN,
+    { subject: 'RO Fallback 3', message: 'Must hit 429 in degraded mode' },
+    4,
+  );
+  assert.equal(roRateLimited.isError, true);
+  assert.equal(roRateLimited.structuredContent.status, 429);
+  assert.equal(fx.hermesMock.requests.length, reqBeforeRo + 2, 'Degraded mode must enforce 429');
+  assert.ok(
+    roSrv.warnings.length <= 2,
+    `Degraded warnings must be rate-limited (expected <=2, got ${roSrv.warnings.length})`,
+  );
+  await roSrv.gw.close();
+  chmodSync(roDir, 0o700);
+
+  // 4. Network/rejected error on Hermes webhook (pooledHttpRequest throws) does NOT consume rate limit or poison dedupe
+  const deadServer = createServer((_req, res) => res.end());
+  await new Promise(resolveListen => deadServer.listen(0, '127.0.0.1', resolveListen));
+  const deadPort = deadServer.address().port;
+  await new Promise(resolveClose => deadServer.close(resolveClose));
+
+  const netErrSecretsFile = join(fx.dir, 'hermes-webhook-dead.json');
+  const netErrStateFile = join(fx.dir, 'state', 'net-err-guard.json');
+  writeFileSync(
+    netErrSecretsFile,
+    JSON.stringify({
+      routes: {
+        'dots-handoff': {
+          url: `http://127.0.0.1:${deadPort}/hooks/dots-handoff`,
+          secret: 'dead_port_webhook_secret_001',
+        },
+      },
+    }),
+  );
+
+  const netErrSrv = await fx.bootServer({
+    nowFn: () => nowMs,
+    hermesWebhookSecretsFile: netErrSecretsFile,
+    handoffGuardStateFile: netErrStateFile,
+    handoffMaxPerClientPerHour: 1,
+    handoffMaxGlobalPerHour: 2,
+  });
+
+  const rawNetErrRes = await fetch(netErrSrv.info.mcpUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      authorization: `Bearer ${fx.CLIENT_A_TOKEN}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: {
+        name: 'mdn_handoff_to_hermes_pa',
+        arguments: { subject: 'Network Failure Retry', message: 'Must not consume budget or dedupe' },
+      },
+    }),
+  });
+  assert.equal(rawNetErrRes.status, 200);
+  const netErrBody = await rawNetErrRes.json();
+  assert.ok(netErrBody.error, 'Network failure should return JSON-RPC error');
+  assert.equal(existsSync(netErrStateFile), false, 'Thrown webhook error must not persist guard state');
+  await netErrSrv.gw.close();
+
+  // Retry exact same payload against live webhook with maxPerClientPerHour=1 -> must deliver cleanly (not deduped, not 429)
+  const retryLiveSrv = await fx.bootServer({
+    nowFn: () => nowMs,
+    handoffGuardStateFile: netErrStateFile,
+    handoffMaxPerClientPerHour: 1,
+    handoffMaxGlobalPerHour: 2,
+  });
+  const reqBeforeRetry = fx.hermesMock.requests.length;
+  const retryLiveRes = await retryLiveSrv.callHandoff(
+    fx.CLIENT_A_TOKEN,
+    { subject: 'Network Failure Retry', message: 'Must not consume budget or dedupe' },
+    100,
+  );
+  assert.notEqual(retryLiveRes.isError, true);
+  assert.equal(retryLiveRes.structuredContent.ok, true);
+  assert.equal(retryLiveRes.structuredContent.deduplicated, undefined);
+  assert.equal(fx.hermesMock.requests.length, reqBeforeRetry + 1);
+  await retryLiveSrv.gw.close();
+
+  // 5. Prototype-key clientIds ("constructor", "toString", "__proto__") never collide or throw
+  const protoTokensFile = join(fx.dir, 'proto-tokens.json');
+  const protoStateFile = join(fx.dir, 'state', 'proto-guard.json');
+  const CTOR_TOKEN = 'mdn_mcp_proto_ctor_11111111111111111111';
+  const TOSTRING_TOKEN = 'mdn_mcp_proto_tostr_222222222222222222';
+  const PROTO_TOKEN = 'mdn_mcp_proto_dunder_33333333333333333';
+  writeFileSync(
+    protoTokensFile,
+    JSON.stringify({
+      tokens: {
+        ctor_alias: {
+          token: CTOR_TOKEN,
+          clientId: 'constructor',
+          role: 'reviewer',
+          ontologies: ['company'],
+        },
+        tostring_alias: {
+          token: TOSTRING_TOKEN,
+          clientId: 'toString',
+          role: 'reviewer',
+          ontologies: ['company'],
+        },
+        proto_alias: {
+          token: PROTO_TOKEN,
+          clientId: '__proto__',
+          role: 'reviewer',
+          ontologies: ['company'],
+        },
+      },
+    }),
+  );
+
+  const protoSrv1 = await fx.bootServer({
+    nowFn: () => nowMs,
+    tokensFile: protoTokensFile,
+    handoffGuardStateFile: protoStateFile,
+    handoffMaxPerClientPerHour: 1,
+    handoffMaxGlobalPerHour: 10,
+  });
+
+  for (const [tok, label] of [
+    [CTOR_TOKEN, 'constructor'],
+    [TOSTRING_TOKEN, 'toString'],
+    [PROTO_TOKEN, '__proto__'],
+  ]) {
+    const ok = await protoSrv1.callHandoff(
+      tok,
+      { subject: `Proto ${label} 1`, message: `Safe delivery for ${label}` },
+      1,
+    );
+    assert.notEqual(ok.isError, true, `clientId=${label} first call must succeed`);
+    assert.equal(ok.structuredContent.ok, true);
+
+    const dup = await protoSrv1.callHandoff(
+      tok,
+      { subject: `Proto ${label} 1`, message: `Safe delivery for ${label}` },
+      2,
+    );
+    assert.equal(dup.structuredContent.deduplicated, true, `clientId=${label} duplicate must dedupe`);
+
+    const limited = await protoSrv1.callHandoff(
+      tok,
+      { subject: `Proto ${label} 2`, message: `Second distinct call for ${label}` },
+      3,
+    );
+    assert.equal(limited.isError, true, `clientId=${label} over cap must 429`);
+    assert.equal(limited.structuredContent.status, 429);
+  }
+  await protoSrv1.gw.close();
+
+  // Verify persisted prototype-key state reloads cleanly after restart
+  const protoSrv2 = await fx.bootServer({
+    nowFn: () => nowMs,
+    tokensFile: protoTokensFile,
+    handoffGuardStateFile: protoStateFile,
+    handoffMaxPerClientPerHour: 1,
+    handoffMaxGlobalPerHour: 10,
+  });
+  t.after(() => protoSrv2.gw.close());
+
+  const ctorAfterRestart = await protoSrv2.callHandoff(
+    CTOR_TOKEN,
+    { subject: 'Proto constructor after restart', message: 'Still rate limited' },
+    4,
+  );
+  assert.equal(ctorAfterRestart.isError, true);
+  assert.equal(ctorAfterRestart.structuredContent.status, 429);
 });
