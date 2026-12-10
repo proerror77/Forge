@@ -72,6 +72,233 @@ function hasReservedCrmPrefix(id) {
 }
 
 // ---------------------------------------------------------------------------
+// 字段权威规则（docs/FIELD-AUTHORITY-DESIGN.md）
+// 每个字段只有一个负责方：某个数据源、几个数据源按优先级、来源给起始值后归 MDN（initial），
+// 或者 MDN。下表按本体字面列出，运行时不推导；test/field-authority.test.mjs 校验它与本体一致。
+// ---------------------------------------------------------------------------
+
+export const CRM_SYNC_CLIENT_ID = 'crm-sync-ingest';
+export const CRM_SYNC_ACTIONS = new Set([
+  'RecordOpportunity',
+  'UpdateOpportunityDetails',
+  'AdvanceOpportunityStage',
+  'LinkCrmRelationships',
+]);
+/** 商机没有数据源：CRM 同步通过上面的操作写入，在规则里以这个写入方名表示。 */
+export const CRM_OPPORTUNITY_SYNC = 'CrmOpportunitySync';
+
+const CRM_WRITER = Object.freeze({ label: 'CRM', changeVia: '请在 CRM 中修改，下一次同步后生效。' });
+export const FIELD_AUTHORITY_WRITERS = Object.freeze({
+  CrmOrganizationSource: CRM_WRITER,
+  CrmPersonSource: CRM_WRITER,
+  [CRM_OPPORTUNITY_SYNC]: CRM_WRITER,
+  SalesAssetSource: { label: '销售资料库（Forge sales/ 目录）', changeVia: '请修改 sales/ 目录中的资料，下一次同步后生效。' },
+  CommIntakeSource: { label: '沟通采集', changeVia: '这是采集到的原始信息，不能在 MDN 中修改。' },
+  MeetingMinutesSource: { label: '会议纪要', changeVia: '请在会议纪要中修改，下一次同步后生效。' },
+  ScheduleEventSource: { label: '日历', changeVia: '请在日历中修改；改期可用 RequestScheduleEventReschedule 向日历发送更新。' },
+  WebPageSiteCrawlSource: { label: '站点巡检', changeVia: '请修改并部署站点，下一次巡检后生效。' },
+  WebPageGscSyncSource: { label: 'Google Search Console', changeVia: '该值来自 Google Search Console，不能在 MDN 中修改。' },
+  GrowthFunnelAttributionSource: { label: '增长归因采集', changeVia: '这是采集到的归因记录，不能在 MDN 中修改。' },
+  FeishuTaskCompletionSource: { label: '飞书任务', changeVia: '请在飞书任务中修改。' },
+});
+
+const fromSource = writer => Object.freeze({ kind: 'source', writer });
+const fromSources = (...writers) => Object.freeze({ kind: 'sources', writers: Object.freeze(writers) });
+const initialFrom = writer => Object.freeze({ kind: 'initial', writer });
+const MDN_OWNED = Object.freeze({ kind: 'mdn' });
+const owned = (owner, fields) => Object.fromEntries(fields.map(field => [field, owner]));
+
+export const FIELD_AUTHORITY = Object.freeze({
+  Organization: {
+    represents: '外部组织：客户、伙伴、供应商或潜在客户。',
+    identity: 'CRM 组织为 org-acc_<CRM 客户 ID> 或 org-par_<CRM 伙伴 ID>；MDN 登记的组织为 org-<slug>。',
+    sourceObject: { idPrefixes: ['org-acc_', 'org-par_'] },
+    fields: {
+      ...owned(fromSource('CrmOrganizationSource'), [
+        'name', 'orgRole', 'aliases', 'partnerType', 'customerStatus', 'partnerStatus', 'industry',
+        'sourceChannel', 'customerType', 'cooperationMode', 'notes', 'sourceSystem', 'sourceId',
+        'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['legalName', 'recordedAt', 'updatedAt', 'confirmationState']),
+    },
+  },
+  Person: {
+    represents: '外部联系人。',
+    identity: 'CRM 联系人为 person-con_<CRM ID>；MDN 登记的人员为 person-<slug>。',
+    sourceObject: { idPrefixes: ['person-con_'] },
+    fields: {
+      ...owned(fromSource('CrmPersonSource'), [
+        'name', 'roleTitle', 'contactValidity', 'channelRef', 'sourceSystem', 'sourceId', 'sourceVersion',
+        'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt', 'confirmationState']),
+    },
+  },
+  Asset: {
+    represents: '可复用的销售或交付资产。',
+    identity: 'Forge sales/ 目录同步的资产 sourceSystem = forge_sales_repo；其余由 RegisterAsset 登记。',
+    sourceObject: { sourceSystem: 'forge_sales_repo' },
+    fields: {
+      ...owned(fromSource('SalesAssetSource'), [
+        'name', 'assetKind', 'version', 'reuseScope', 'status', 'canonicalRef', 'description', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
+      ...owned(initialFrom('SalesAssetSource'), ['confirmationState']),
+    },
+  },
+  Opportunity: {
+    represents: '一笔销售机会。',
+    identity: 'CRM 商机为 opp-<CRM ID>，sourceSystem = operation_forge_crm；其余由 MDN 登记。',
+    sourceObject: { sourceSystem: 'operation_forge_crm' },
+    fields: {
+      ...owned(fromSource(CRM_OPPORTUNITY_SYNC), [
+        'name', 'opportunityType', 'amount', 'currency', 'pricingStatus', 'winRate', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(initialFrom(CRM_OPPORTUNITY_SYNC), [
+        'stage', 'nextAction', 'nextActionDue', 'confirmationState',
+      ]),
+      ...owned(MDN_OWNED, [
+        'salesFollowUpOwned', 'recordedAt', 'updatedAt', 'pipelineTrack', 'lastMlComputeInvocationId',
+        'mlPriorityScore', 'mlEngagementProb', 'mlCommercialSegment', 'mlModelArtifactDigest', 'mlScoredAt',
+      ]),
+    },
+  },
+  CommunicationIntake: {
+    represents: '采集到的一条外部沟通线索。',
+    identity: '由沟通采集管道按渠道消息生成，全部是来源对象。',
+    sourceObject: { always: true },
+    idSuggestions: ['ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId'],
+    fields: {
+      ...owned(fromSource('CommIntakeSource'), [
+        'name', 'channel', 'confidence', 'projectKey', 'peerLabel', 'peerFingerprint', 'topicSummary',
+        'classifierMode', 'dataScope', 'targetOpportunityRevision', 'triageReason', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState', 'direction', 'threadRef',
+        'lastOutboundAt', 'lastInboundAt', 'replyState', 'collateralIntent', 'ownerPersonId',
+        'matchedOrganizationId', 'matchedOpportunityId',
+      ]),
+      ...owned(initialFrom('CommIntakeSource'), [
+        'triageState', 'relationshipClass', 'sellerSide', 'actionableSales', 'proposedNextAction',
+      ]),
+      ...owned(MDN_OWNED, [
+        'triageOutcome', 'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
+        'aipConfidence', 'aipModel', 'recordedAt', 'updatedAt', 'lastMlComputeInvocationId',
+        'mlPriorityScore', 'mlCalibratedProbability', 'mlRecommendedTriageLane', 'mlModelArtifactDigest',
+        'mlScoredAt',
+      ]),
+    },
+  },
+  Evidence: {
+    represents: '一条证据记录。',
+    identity: '会议纪要 ev-min-、ev-cal- 与增长归因 ev-funnel- 由数据源写入；其余由操作派生。',
+    sourceObject: { idPrefixes: ['ev-min-', 'ev-cal-', 'ev-funnel-'] },
+    idLinks: {
+      matchedOrganizationId: { link: 'EvidenceOrganization', end: 'organization', target: 'Organization' },
+      matchedOpportunityId: { link: 'EvidenceOpportunity', end: 'opportunity', target: 'Opportunity' },
+    },
+    fields: {
+      ...owned(fromSources('MeetingMinutesSource', 'GrowthFunnelAttributionSource'), [
+        'name', 'kind', 'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt', 'sourceSystem', 'sourceId',
+        'confirmationState', 'notes', 'matchedOpportunityId',
+      ]),
+      ...owned(MDN_OWNED, [
+        'leadProcessing', 'salesFollowUp', 'salesTargetRevision', 'salesFollowUpApplied', 'salesProjectKey',
+        'updatedAt',
+      ]),
+      ...owned(initialFrom('MeetingMinutesSource'), ['meetingFollowThroughStatus']),
+      ...owned(fromSource('MeetingMinutesSource'), ['matchedOrganizationId']),
+    },
+  },
+  ScheduleEvent: {
+    represents: '公司日历上的一个行程。',
+    identity: '由日历管道按 dedupeKey 写入，全部是来源对象。',
+    sourceObject: { always: true },
+    idLinks: {
+      ownerPersonId: { link: 'ScheduleEventOwner', end: 'ownerPerson', target: 'Person' },
+      matchedOrganizationId: { link: 'ScheduleEventOrganization', end: 'organization', target: 'Organization' },
+      matchedOpportunityId: { link: 'ScheduleEventOpportunity', end: 'opportunity', target: 'Opportunity' },
+    },
+    fields: {
+      ...owned(fromSource('ScheduleEventSource'), [
+        'name', 'eventKind', 'startAt', 'endAt', 'location', 'agendaSummary', 'sourceChannel', 'dataScope',
+        'dedupeKey', 'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+      ]),
+      ...owned(initialFrom('ScheduleEventSource'), [
+        'status', 'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
+    },
+  },
+  WebPage: {
+    represents: '官网上的一个页面。',
+    identity: '页面 ID 由语言与路径派生；站点巡检和 GSC 共同写入，MDN 也可登记。',
+    sourceObject: { always: true },
+    fields: {
+      ...owned(fromSources('WebPageSiteCrawlSource', 'WebPageGscSyncSource'), [
+        'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity', 'dataScope', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(fromSources('WebPageGscSyncSource', 'WebPageSiteCrawlSource'), ['indexStatus', 'lastCrawlAt']),
+      ...owned(fromSource('WebPageSiteCrawlSource'), [
+        'canonicalOk', 'hreflangOk', 'httpStatus', 'deployedSha', 'httpLatencyMs',
+      ]),
+      ...owned(MDN_OWNED, ['observationWindowEnd', 'recordedAt', 'updatedAt', 'confirmationState']),
+      ...owned(fromSource('WebPageGscSyncSource'), [
+        'gscImpressions7d', 'gscClicks7d', 'gscAvgPosition7d', 'gscImpressions28d',
+      ]),
+    },
+  },
+  FeishuTaskCompletionSignal: {
+    represents: '飞书任务完成的回执信号。',
+    identity: '由飞书任务管道按事件摘要写入，全部是来源对象。',
+    sourceObject: { always: true },
+    fields: {
+      ...owned(fromSource('FeishuTaskCompletionSource'), ['name', 'taskGuid', 'workItemId', 'eventDigest']),
+    },
+  },
+});
+
+/** 负责方（source / sources / initial / mdn）；规则未覆盖的类型或字段返回 undefined。 */
+export function fieldOwner(type, field) {
+  const rule = Object.hasOwn(FIELD_AUTHORITY, type) ? FIELD_AUTHORITY[type] : undefined;
+  return rule && Object.hasOwn(rule.fields, field) ? rule.fields[field] : undefined;
+}
+
+/** 对象是否由来源（数据源或 CRM 同步）创建；MDN 登记的对象返回 false。 */
+export function isSourceObject(type, id, properties = {}) {
+  const rule = Object.hasOwn(FIELD_AUTHORITY, type) ? FIELD_AUTHORITY[type] : undefined;
+  if (!rule) return false;
+  const { always, idPrefixes, sourceSystem } = rule.sourceObject;
+  if (always) return true;
+  if (idPrefixes) return typeof id === 'string' && idPrefixes.some(prefix => id.startsWith(prefix));
+  if (sourceSystem) return properties?.sourceSystem === sourceSystem;
+  return false;
+}
+
+/**
+ * 由规则推导引擎的编辑冲突策略：来源字段取最新值（下一次同步覆盖 MDN 内部的旧改动），
+ * initial 字段 MDN 改过即保留，多来源字段写明优先级。商机没有数据源，引擎策略对它不起作用，不在此列。
+ */
+export function deriveEditPolicies() {
+  const policies = [];
+  for (const [type, rule] of Object.entries(FIELD_AUTHORITY)) {
+    const owners = Object.values(rule.fields);
+    const writers = owners.flatMap(owner => (owner.kind === 'sources' ? owner.writers : owner.writer ? [owner.writer] : []));
+    if (!writers.some(writer => writer !== CRM_OPPORTUNITY_SYNC)) continue;
+    const propertyPolicies = {};
+    const sourcePriorities = {};
+    for (const [field, owner] of Object.entries(rule.fields)) {
+      if (owner.kind === 'initial') propertyPolicies[field] = 'user_wins';
+      if (owner.kind === 'sources') sourcePriorities[field] = [...owner.writers];
+    }
+    policies.push({ type, policy: 'latest_value', propertyPolicies, sourcePriorities });
+  }
+  return policies;
+}
+
+// ---------------------------------------------------------------------------
 // Shared Graph & Utility Helpers
 // ---------------------------------------------------------------------------
 
@@ -2069,6 +2296,7 @@ function makeCrmSnapshotReader() {
 function makeCrmSourceProjection(objectType, allowedFields) {
   const allowed = new Set(allowedFields);
   return {
+    fields: [...allowedFields],
     async assertCurrent() {},
     async apply(graph, name, _input, result) {
       const rows = Array.isArray(result?.items) ? result.items : [];
@@ -8282,6 +8510,7 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
 
 function makeSeoGeoSourceProjection(objectType, fieldMapping) {
   return {
+    fields: Object.keys(fieldMapping),
     async assertCurrent() {},
     async apply(graph, name, _input, result) {
       const rows = Array.isArray(result?.items) ? result.items : [];
