@@ -1521,6 +1521,12 @@ async function resolveFirstLinkedRef(graph, subject, navName) {
   }
 }
 
+// Foundry sets this flag for both direct and orchestrated Actions. Standalone
+// callers of the edit helpers keep their existing callback results.
+function isFoundryAction(context) {
+  return typeof context.directAction === 'boolean';
+}
+
 function triageBlockedCommitment({
   commitment,
   defaultProject,
@@ -1601,6 +1607,7 @@ function triageBlockedCommitment({
       ownerRef && { type: 'DecisionDeciderPerson', from: decision, to: ownerRef },
     ]);
 
+    if (isFoundryAction(context)) return commitment;
     return {
       commitmentId: commitment.id,
       projectId: projectRef?.id ?? null,
@@ -1691,6 +1698,7 @@ function runOpportunityQualificationPlaybook({
       ownerRef && { type: 'EvidenceSalesOwner', from: evidence, to: ownerRef },
     ]);
 
+    if (isFoundryAction(context)) return opportunity;
     return {
       opportunityId: opportunity.id,
       projectId: projectRef?.id ?? null,
@@ -7771,7 +7779,14 @@ function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason
 function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, project, blockedTarget, blockerOwnerPerson }, context) {
   const depId = (dependencyId || 'dep-gsc-oauth').slice(0, 80);
   const depRef = ref('Dependency', depId);
+  const receipt = isFoundryAction(context) ? depRef : undefined;
   return context.edit(depRef, async graph => {
+    // Optional references are checked under the Action's write transaction
+    // when supplied, including when the existing Dependency needs no new links.
+    if (receipt) {
+      if (project) await graph.read(project);
+      if (blockerOwnerPerson) await graph.read(blockerOwnerPerson);
+    }
     const existing = await readIfExists(graph, depRef);
     const ts = nowIso(context);
     const detail = `[${pipelineName}] ${reason}`.slice(0, 2000);
@@ -7782,7 +7797,7 @@ function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, projec
         reason: detail,
         occurredAt: ts,
       }));
-      return;
+      return receipt;
     }
     await graph.create(depRef, withCreateTimestamps({
       id: depId,
@@ -7803,6 +7818,7 @@ function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, projec
       project && { type: 'DependencyProject', from: depRef, to: project },
       blockerOwnerPerson && { type: 'DependencyBlockerOwnerPerson', from: depRef, to: blockerOwnerPerson },
     ]);
+    return receipt;
   });
 }
 

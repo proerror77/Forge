@@ -1604,7 +1604,8 @@ export const seoGeoActionTypes = [
     typeClasses: [{ kind: 'domain', name: 'seo-geo' }, { kind: 'action-kind', name: 'automation' }],
     renderHints: { category: 'seo-geo' },
     parameters: handleSeoPipelineAuthStaleParams,
-    objectParameters: { project: 'Project', blockerOwnerPerson: 'Person' },
+    // Foundry requires every named object parameter. These two references are optional.
+    objectParameters: {},
     submissionCriteria: [],
     function: 'HandleSeoPipelineAuthStale',
   },

@@ -219,11 +219,8 @@ test('Dynamic workflow handlers TriageBlockedCommitment & RunOpportunityQualific
           created.push({ ref: r, props });
           objects.set(`${r.type}:${r.id}`, { ref: r, properties: props });
         },
-        async addLink(type, from, to) {
-          links.push({ type, from, to });
-        },
-        async link(type, from, to) {
-          links.push({ type, from, to });
+        async link(edge) {
+          links.push(edge);
         },
       });
     },
@@ -241,6 +238,89 @@ test('Dynamic workflow handlers TriageBlockedCommitment & RunOpportunityQualific
   const createdEvidence = created.find(c => c.ref.type === 'Evidence');
   assert.equal(createdEvidence.props.occurredAt, '2026-12-08T10:30:00.000Z', 'Evidence occurredAt must use ctx.now');
   assert.notEqual(createdEvidence.props.occurredAt, '2026-11-29T00:00:00Z');
+
+  for (const directAction of [true, false]) {
+    created.length = 0;
+    links.length = 0;
+    const actionContext = { ...fakeContext, directAction };
+    const commitment = { type: 'Commitment', id: 'comm-acme-1' };
+    const opportunity = { type: 'Opportunity', id: 'opp-acme-1' };
+    assert.deepEqual(await triageFn({ commitment }, actionContext), commitment);
+    assert.deepEqual(await playbookFn({ opportunity }, actionContext), opportunity);
+    assert.deepEqual(created.map(({ ref }) => ref), [
+      { type: 'WorkItem', id: triageRes.workItemId },
+      { type: 'Decision', id: triageRes.decisionId },
+      { type: 'WorkItem', id: playRes.workItemId },
+      { type: 'Evidence', id: playRes.evidenceId },
+    ]);
+    assert.deepEqual(links.map(({ type }) => type), [
+      'WorkItemProject', 'WorkItemOwnerPerson', 'WorkItemCommitment',
+      'DecisionProject', 'DecisionDeciderPerson',
+      'WorkItemProject', 'WorkItemOwnerPerson', 'EvidenceOpportunity',
+      'EvidenceOrganization', 'EvidenceSalesOwner',
+    ]);
+  }
+});
+
+test('HandleSeoPipelineAuthStale returns the same Dependency receipt on create and update', async () => {
+  const handler = impl.register().handlers.get('HandleSeoPipelineAuthStale');
+  const dep = { type: 'Dependency', id: 'dep-gsc-oauth' };
+  const blockedTarget = { type: 'WebPage', id: 'synthetic-page' };
+  const project = { type: 'Project', id: 'synthetic-project' };
+  const blockerOwnerPerson = { type: 'Person', id: 'synthetic-person' };
+  const pipelineName = 'pipe-mdn-gsc-sync';
+
+  for (const directAction of [true, false, undefined]) {
+    let row;
+    const links = [];
+    const checkedRefs = [];
+    const graph = {
+      async read(ref) {
+        if (ref.type !== 'Dependency') {
+          checkedRefs.push(ref);
+          return { ref };
+        }
+        assert.deepEqual(ref, dep);
+        if (!row) throw Object.assign(new Error('Synthetic dependency is absent'), { status: 404 });
+        return row;
+      },
+      async create(ref, properties) {
+        assert.deepEqual(ref, dep);
+        assert.equal(row, undefined);
+        row = { revision: 1, properties };
+      },
+      async edit(ref, revision, fields) {
+        assert.deepEqual(ref, dep);
+        assert.equal(revision, row.revision);
+        row = { revision: revision + 1, properties: { ...row.properties, ...fields } };
+      },
+      async link(edge) {
+        links.push(edge);
+      },
+    };
+    const context = {
+      directAction,
+      now: '2026-12-08T10:30:00.000Z',
+      async edit(ref, write) {
+        assert.deepEqual(ref, dep);
+        return write(graph);
+      },
+    };
+    const receipt = directAction === undefined ? undefined : dep;
+    const options = { pipelineName, blockedTarget, project, blockerOwnerPerson };
+    assert.deepEqual(await handler({ ...options, reason: 'Synthetic creation' }, context), receipt);
+    assert.deepEqual(await handler({ ...options, reason: 'Synthetic refresh' }, context), receipt);
+    assert.equal(row.revision, 2);
+    assert.equal(row.properties.reason, '[pipe-mdn-gsc-sync] Synthetic refresh');
+    assert.deepEqual(links, [
+      { type: 'DependencyBlockedWebPage', from: dep, to: blockedTarget },
+      { type: 'DependencyProject', from: dep, to: project },
+      { type: 'DependencyBlockerOwnerPerson', from: dep, to: blockerOwnerPerson },
+    ]);
+    assert.deepEqual(checkedRefs, directAction === undefined ? [] : [
+      project, blockerOwnerPerson, project, blockerOwnerPerson,
+    ]);
+  }
 });
 
 test('attest-release-bundle helpers extract suitesRes.suites and require static_check + agent_eval policies', () => {
