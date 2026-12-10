@@ -7,7 +7,8 @@
 # Strictly READ-ONLY:
 #   - Queries live WebPage / Opportunity / Evidence / GrowthHypothesis via POST /ontology/query
 #   - Crawls https://www.mandonothing.com sitemap & canonical pages
-#   - Reads Google Search Console Search Analytics (preserving TSP with 0-row CSV on OAuth failure)
+#   - Reads Google Search Console Search Analytics (7d & 28d) + URL Inspection (indexStatus & lastCrawlAt),
+#     preserving TSP with 0-row CSV on OAuth failure and degrading gracefully per-URL on URL Inspection failure
 #   - Writes mdn_site_crawl.csv, mdn_gsc_sync.csv, mdn_crm_funnel_link.csv atomically into
 #     $MDN_COMPANY_PIPELINE_INPUTS_DIR (default ~/.mdn-company/pipeline-inputs/)
 set -euo pipefail

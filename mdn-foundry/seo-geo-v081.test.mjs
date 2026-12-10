@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   checkGrowthMachineryCompliance,
   evaluateGrowthReleaseDrift,
@@ -26,8 +29,14 @@ import {
   evaluateHreflangReciprocity,
   extractCrmFunnelLinks,
   extractGscSync,
+  extractSeoGeoInputs,
+  gscPropertyCoversUrl,
+  inspectGscUrls,
+  mapGscUrlInspectionToIndexStatus,
   parseHtmlSeoSignals,
   parseSitemapUrls,
+  parseValidIsoTimestamp,
+  VALID_WEBPAGE_INDEX_STATUSES,
 } from './sync/extract-seo-geo-inputs.mjs';
 
 // ---------------------------------------------------------------------------
@@ -326,6 +335,572 @@ test('Deliverable 1: extractGscSync preserves existing TSP and emits 0 rows on O
   assert.equal(api401.tspPreserved, true);
   assert.deepEqual(api401.rows, []);
   assert.deepEqual(api401.tspPoints, []);
+  assert.equal(api401.urlInspection.status, 'skipped');
+});
+
+test('GSC URL Inspection: verdict & coverageState map strictly onto MDNCompany WebPage.indexStatus enum', () => {
+  const validSet = new Set(VALID_WEBPAGE_INDEX_STATUSES);
+  const cases = [
+    [{ verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-09T08:52:09Z' }, undefined, 'indexed'],
+    [{ verdict: 'PASS', coverageState: 'Indexed, not submitted in sitemap' }, undefined, 'indexed'],
+    [{ verdict: 'PARTIAL', coverageState: 'Indexed, though blocked by robots.txt' }, undefined, 'indexed'],
+    [{ verdict: 'NEUTRAL', coverageState: 'Discovered - currently not indexed' }, undefined, 'discovered_not_indexed'],
+    [{ verdict: 'NEUTRAL', coverageState: '已发现 - 尚未编入索引' }, undefined, 'discovered_not_indexed'],
+    [{ verdict: 'NEUTRAL', coverageState: 'Crawled - currently not indexed', lastCrawlTime: '2026-12-09T04:00:00Z' }, undefined, 'crawled_not_indexed'],
+    [{ verdict: 'NEUTRAL', coverageState: '已抓取 - 尚未编入索引', lastCrawlTime: '2026-12-09T04:00:00Z' }, undefined, 'crawled_not_indexed'],
+    [{ verdict: 'NEUTRAL', coverageState: 'URL is unknown to Google', pageFetchState: 'PAGE_FETCH_STATE_UNSPECIFIED' }, undefined, 'unknown'],
+    [{ verdict: 'NEUTRAL', coverageState: 'Google 不知道该网址' }, undefined, 'unknown'],
+    [{ verdict: 'NEUTRAL', coverageState: "Excluded by 'noindex' tag", indexingState: 'BLOCKED_BY_META_TAG' }, undefined, 'noindex_intended'],
+    [{ verdict: 'NEUTRAL', indexingState: 'BLOCKED_BY_HTTP_HEADER' }, undefined, 'noindex_intended'],
+    [{ verdict: 'FAIL', coverageState: "Submitted URL marked 'noindex'", indexingState: 'BLOCKED_BY_META_TAG', lastCrawlTime: '2026-12-09T02:00:00Z' }, { pageRole: 'decision_guide' }, 'crawled_not_indexed'],
+    [{ verdict: 'FAIL', coverageState: "Submitted URL marked 'noindex'", indexingState: 'BLOCKED_BY_META_TAG' }, { pageRole: 'embed_noindex' }, 'noindex_intended'],
+    [{ verdict: 'NEUTRAL', coverageState: 'Duplicate without user-selected canonical', lastCrawlTime: '2026-12-09T01:00:00Z' }, undefined, 'crawled_not_indexed'],
+    [{ verdict: 'FAIL', coverageState: 'Server error (5xx)', lastCrawlTime: '2026-12-09T01:00:00Z' }, undefined, 'crawled_not_indexed'],
+    [{ verdict: 'FAIL', coverageState: 'Submitted URL blocked by robots.txt', pageFetchState: 'BLOCKED_ROBOTS_TXT' }, undefined, 'unknown'],
+    [{ verdict: 'NEUTRAL', coverageState: 'Blocked by robots.txt' }, undefined, 'unknown'],
+  ];
+
+  for (const [input, ctx, expected] of cases) {
+    const mapped = mapGscUrlInspectionToIndexStatus(input, ctx);
+    assert.equal(mapped, expected, `Unexpected mapping for ${JSON.stringify(input)}`);
+    assert.ok(validSet.has(mapped), `Mapped value "${mapped}" MUST be in MDNCompany WebPage.indexStatus enum`);
+  }
+
+  // Unusable/missing verdicts return null so callers treat them as inspection failures/degraded
+  assert.equal(mapGscUrlInspectionToIndexStatus(null), null);
+  assert.equal(mapGscUrlInspectionToIndexStatus({}), null);
+  assert.equal(mapGscUrlInspectionToIndexStatus({ verdict: 'VERDICT_UNSPECIFIED', coverageState: 'Unknown' }), null);
+  assert.equal(mapGscUrlInspectionToIndexStatus({ verdict: 'SOMETHING_UNEXPECTED' }), null);
+});
+
+test('GSC URL Inspection: ISO8601 lastCrawlAt validation and gscPropertyCoversUrl checks', () => {
+  assert.equal(parseValidIsoTimestamp('2026-12-09T08:52:09Z'), '2026-12-09T08:52:09Z');
+  assert.equal(parseValidIsoTimestamp('2026-12-09T08:52:09.123456Z'), '2026-12-09T08:52:09.123456Z');
+  assert.equal(parseValidIsoTimestamp('2026-12-09T16:52:09+08:00'), '2026-12-09T16:52:09+08:00');
+  assert.equal(parseValidIsoTimestamp('2024-02-29T12:00:00Z'), '2024-02-29T12:00:00Z');
+
+  // Invalid / missing / non-date-time / calendar rollover values must become empty string
+  for (const bad of [
+    null,
+    undefined,
+    '',
+    '   ',
+    12345,
+    '2026-12-09',
+    '2026-12-09T08:52:09',
+    '2026-02-29T00:00:00Z',
+    '2026-02-31T00:00:00Z',
+    '2026-12-09T25:00:00Z',
+    '2026-12-09T08:52:09+25:00',
+    'not-a-timestamp',
+  ]) {
+    assert.equal(parseValidIsoTimestamp(bad), '', `Expected invalid timestamp ${JSON.stringify(bad)} to normalize to ""`);
+  }
+
+  assert.equal(gscPropertyCoversUrl('sc-domain:mandonothing.com', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'), true);
+  assert.equal(gscPropertyCoversUrl('sc-domain:mandonothing.com', 'https://mandonothing.com/'), true);
+  assert.equal(gscPropertyCoversUrl('sc-domain:mandonothing.com', 'https://evil-mandonothing.com/'), false);
+  assert.equal(gscPropertyCoversUrl('https://www.mandonothing.com/', 'https://www.mandonothing.com/about/'), true);
+  assert.equal(gscPropertyCoversUrl('https://www.mandonothing.com/', 'https://other.example.com/about/'), false);
+});
+
+test('GSC URL Inspection: merges indexStatus & lastCrawlAt with 7d/28d Search Analytics + TSP while preserving /hyperframes/* isolation', async () => {
+  const inspectedUrls = [];
+  const urls = {
+    guideOnt: 'https://www.mandonothing.com/guides/business-ontology-vs-rag/',
+    guideApac: 'https://www.mandonothing.com/guides/palantir-foundry-alternative-apac/',
+    guideSafe: 'https://www.mandonothing.com/guides/ai-agent-erp-crm-writeback-safety/',
+    guideDisc: 'https://www.mandonothing.com/practice/auto-claims/',
+    hyperLeak1: 'https://www.mandonothing.com/hyperframes/enterprise-ontology/',
+    hyperLeak2: 'https://www.mandonothing.com/hyperframes/operating-layer-concept',
+  };
+
+  const existingWebPages = [
+    {
+      properties: {
+        id: 'page-en-guide-business-ontology-vs-rag',
+        name: 'Business Ontology vs RAG (EN)',
+        url: urls.guideOnt,
+        path: '/guides/business-ontology-vs-rag/',
+        locale: 'en',
+        pageRole: 'decision_guide',
+        contentIdentity: 'architecture_guide',
+        indexStatus: 'unknown',
+      },
+    },
+    {
+      properties: {
+        id: 'page-en-guide-palantir-foundry-alternative-apac',
+        name: 'Palantir Foundry Alternative APAC (EN)',
+        url: urls.guideApac,
+        path: '/guides/palantir-foundry-alternative-apac/',
+        locale: 'en',
+        pageRole: 'decision_guide',
+        contentIdentity: 'architecture_guide',
+        indexStatus: 'unknown',
+      },
+    },
+    {
+      properties: {
+        id: 'page-en-guide-ai-agent-erp-crm-writeback-safety',
+        name: 'AI Agent ERP/CRM Write-Back Safety (EN)',
+        url: urls.guideSafe,
+        path: '/guides/ai-agent-erp-crm-writeback-safety/',
+        locale: 'en',
+        pageRole: 'decision_guide',
+        contentIdentity: 'architecture_guide',
+        indexStatus: 'unknown',
+      },
+    },
+    {
+      properties: {
+        id: 'page-en-practice-auto-claims',
+        name: 'Auto Claims (EN)',
+        url: urls.guideDisc,
+        path: '/practice/auto-claims/',
+        locale: 'en',
+        pageRole: 'p2_vertical',
+        contentIdentity: 'workflow_demo',
+        indexStatus: 'unknown',
+      },
+    },
+  ];
+
+  const mockFetcher = async (endpoint, init) => {
+    const body = JSON.parse(init.body);
+    if (endpoint.includes('/searchAnalytics/query')) {
+      const is7d = body.startDate === '2026-12-01';
+      return Response.json({
+        rows: is7d
+          ? [
+              { keys: [urls.guideOnt], impressions: 14, clicks: 2, position: 6.25 },
+              { keys: [urls.hyperLeak1], impressions: 3, clicks: 0, position: 12 },
+            ]
+          : [
+              { keys: [urls.guideOnt], impressions: 40, clicks: 5, position: 7.1 },
+              { keys: [urls.guideApac], impressions: 9, clicks: 1, position: 11.4 },
+              { keys: [urls.hyperLeak1], impressions: 8, clicks: 0, position: 13 },
+              { keys: [urls.hyperLeak2], impressions: 2, clicks: 0, position: 18 },
+            ],
+      });
+    }
+    if (endpoint.includes('/urlInspection/index:inspect')) {
+      inspectedUrls.push(body.inspectionUrl);
+      assert.equal(body.siteUrl, 'sc-domain:mandonothing.com');
+      assert.equal(body.languageCode, 'en-US');
+      if (body.inspectionUrl === urls.guideOnt) {
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: {
+              verdict: 'PASS',
+              coverageState: 'Submitted and indexed',
+              lastCrawlTime: '2026-12-09T08:52:09Z',
+            },
+          },
+        });
+      }
+      if (body.inspectionUrl === urls.guideApac) {
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: {
+              verdict: 'PASS',
+              coverageState: 'Submitted and indexed',
+              lastCrawlTime: '2026-12-09T09:52:01Z',
+            },
+          },
+        });
+      }
+      if (body.inspectionUrl === urls.guideSafe) {
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: {
+              verdict: 'NEUTRAL',
+              coverageState: 'URL is unknown to Google',
+              pageFetchState: 'PAGE_FETCH_STATE_UNSPECIFIED',
+            },
+          },
+        });
+      }
+      if (body.inspectionUrl === urls.guideDisc) {
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: {
+              verdict: 'NEUTRAL',
+              coverageState: 'Discovered - currently not indexed',
+            },
+          },
+        });
+      }
+    }
+    throw new Error(`Unexpected request to ${endpoint}`);
+  };
+
+  const res = await extractGscSync({
+    existingWebPages,
+    sitemapUrls: [urls.guideOnt, urls.guideApac, urls.guideSafe, urls.guideDisc],
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'SECRET_TOKEN_SHOULD_NOT_LEAK', source: 'env' }),
+    fetcher: mockFetcher,
+    urlInspectionRetryBaseDelayMs: 0,
+    now: new Date('2026-12-10T00:40:00Z'),
+  });
+
+  assert.equal(res.status, 'measured');
+  assert.equal(res.warning, null);
+  assert.equal(res.tspPreserved, true);
+  assert.equal(res.stats.rowsEmitted, 6);
+  assert.equal(res.stats.measuredPages7d, 2);
+  assert.equal(res.stats.measuredPages28d, 4);
+  assert.equal(res.stats.unregisteredLeakedUrls, 2);
+
+  // /hyperframes/* leaks MUST NOT be inspected (even if a /hyperframes/* URL were accidentally in sitemapUrls)!
+  assert.deepEqual([...inspectedUrls].sort(), [urls.guideSafe, urls.guideOnt, urls.guideApac, urls.guideDisc].sort());
+
+  // Regression check: authoritative URL Inspection verdict overrides stale 28d impressions AND /hyperframes/* in sitemapUrls stays isolated
+  const regRes = await extractGscSync({
+    existingWebPages: [
+      { properties: { id: 'page-en-ontology', url: 'https://www.mandonothing.com/ontology/', path: '/ontology/', indexStatus: 'indexed', lastCrawlAt: '2026-12-08T01:00:00Z' } },
+    ],
+    sitemapUrls: ['https://www.mandonothing.com/ontology/', urls.hyperLeak1],
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'REG_TOKEN', source: 'env' }),
+    urlInspectionMaxRetries: 0,
+    fetcher: async (endpoint, init) => {
+      const body = JSON.parse(init.body);
+      if (endpoint.includes('/searchAnalytics/query')) {
+        return Response.json({
+          rows: [
+            { keys: ['https://www.mandonothing.com/ontology/'], impressions: 25, clicks: 3, position: 5.0 },
+            { keys: [urls.hyperLeak1], impressions: 4, clicks: 0, position: 15.0 },
+          ],
+        });
+      }
+      assert.equal(body.inspectionUrl, 'https://www.mandonothing.com/ontology/', '/hyperframes/* MUST never be inspected even if in sitemapUrls');
+      return Response.json({
+        inspectionResult: {
+          indexStatusResult: {
+            verdict: 'NEUTRAL',
+            coverageState: 'Crawled - currently not indexed',
+            lastCrawlTime: '2026-12-09T07:00:00Z',
+          },
+        },
+      });
+    },
+    now: new Date('2026-12-10T00:40:00Z'),
+  });
+  const regById = new Map(regRes.rows.map(r => [r.id, r]));
+  assert.equal(regById.get('page-en-ontology').indexStatus, 'crawled_not_indexed');
+  assert.equal(regById.get('page-en-ontology').lastCrawlAt, '2026-12-09T07:00:00Z');
+  assert.equal(regById.get('page-en-hyperframes-enterprise-ontology').inSitemap, false);
+  assert.equal(regById.get('page-en-hyperframes-enterprise-ontology').indexStatus, 'unknown');
+  assert.equal(regById.get('page-en-hyperframes-enterprise-ontology').gsc_impressions_7d, '');
+  assert.equal(regRes.stats.unregisteredLeakedUrls, 1);
+
+  const byId = new Map(res.rows.map(r => [r.id, r]));
+  assert.equal(byId.get('page-en-guide-business-ontology-vs-rag').indexStatus, 'indexed');
+  assert.equal(byId.get('page-en-guide-business-ontology-vs-rag').lastCrawlAt, '2026-12-09T08:52:09Z');
+  assert.equal(byId.get('page-en-guide-palantir-foundry-alternative-apac').indexStatus, 'indexed');
+  assert.equal(byId.get('page-en-guide-palantir-foundry-alternative-apac').lastCrawlAt, '2026-12-09T09:52:01Z');
+  assert.equal(byId.get('page-en-guide-ai-agent-erp-crm-writeback-safety').indexStatus, 'unknown');
+  assert.equal(byId.get('page-en-guide-ai-agent-erp-crm-writeback-safety').lastCrawlAt, '');
+  assert.equal(byId.get('page-en-practice-auto-claims').indexStatus, 'discovered_not_indexed');
+  assert.equal(byId.get('page-en-practice-auto-claims').lastCrawlAt, '');
+
+  // /hyperframes/* rows stay isolated: inSitemap=false, indexStatus=unknown, lastCrawlAt='', zero TSP descriptors
+  const hyper1 = byId.get('page-en-hyperframes-enterprise-ontology');
+  assert.equal(hyper1.inSitemap, false);
+  assert.equal(hyper1.indexStatus, 'unknown');
+  assert.equal(hyper1.lastCrawlAt, '');
+  assert.equal(hyper1.gsc_impressions_7d, '');
+  assert.equal(hyper1.gsc_impressions_28d, '');
+
+  // TSP points emitted ONLY for sitemap-registered pages actually observed in Search Analytics (3 for 7d guideOnt + 1 for 28d guideOnt + 1 for 28d guideApac = 5)
+  assert.equal(res.tspPoints.length, 5);
+  assert.ok(res.tspPoints.every(p => !p.seriesId.includes('hyperframes')));
+
+  assert.equal(res.urlInspection.status, 'measured');
+  assert.equal(res.urlInspection.targetUrls, 4);
+  assert.equal(res.urlInspection.inspected, 4);
+  assert.equal(res.urlInspection.failed, 0);
+  assert.equal(res.urlInspection.indexed, 2);
+  assert.equal(res.urlInspection.nonIndexed, 2);
+  assert.equal(res.urlInspection.withLastCrawlAt, 2);
+  assert.deepEqual(res.urlInspection.statusBreakdown, {
+    indexed: 2,
+    discovered_not_indexed: 1,
+    crawled_not_indexed: 0,
+    unknown: 1,
+    noindex_intended: 0,
+    unmeasured: 0,
+  });
+  assert.ok(!JSON.stringify(res).includes('SECRET_TOKEN_SHOULD_NOT_LEAK'));
+});
+
+test('GSC URL Inspection: retries 429/5xx, respects bounded concurrency, and enforces time budget cap', async () => {
+  // 1. Retry on 429 + 503 then succeed on attempt 3
+  let attempts = 0;
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const retryRes = await inspectGscUrls({
+    urls: [
+      'https://www.mandonothing.com/',
+      'https://www.mandonothing.com/about/',
+      'https://www.mandonothing.com/ontology/',
+      'https://www.mandonothing.com/privacy/',
+      'https://www.mandonothing.com/terms/',
+    ],
+    siteUrl: 'https://www.mandonothing.com/',
+    gscProperty: 'sc-domain:mandonothing.com',
+    token: 'RETRY_SECRET_TOKEN',
+    concurrency: 2,
+    maxRetries: 2,
+    retryBaseDelayMs: 0,
+    fetcher: async (_url, init) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 5));
+      try {
+        const { inspectionUrl } = JSON.parse(init.body);
+        if (inspectionUrl === 'https://www.mandonothing.com/') {
+          attempts += 1;
+          if (attempts === 1) {
+            return new Response(JSON.stringify({ error: { message: 'Rate limit exceeded' } }), {
+              status: 429,
+              headers: { 'Retry-After': '0' },
+            });
+          }
+          if (attempts === 2) {
+            return new Response(JSON.stringify({ error: { message: 'Backend 503' } }), { status: 503 });
+          }
+        }
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: {
+              verdict: 'PASS',
+              coverageState: 'Submitted and indexed',
+              lastCrawlTime: '2026-12-09T08:00:00Z',
+            },
+          },
+        });
+      } finally {
+        inFlight -= 1;
+      }
+    },
+  });
+  assert.equal(retryRes.status, 'measured');
+  assert.equal(retryRes.inspected, 5);
+  assert.equal(retryRes.failed, 0);
+  assert.equal(retryRes.retries, 2);
+  assert.ok(maxInFlight <= 2, `Concurrency cap violated: maxInFlight=${maxInFlight}`);
+
+  // 2. Budget cap stops cleanly when wall clock exceeds budgetMs
+  let fakeClock = 1_000;
+  const budgetRes = await inspectGscUrls({
+    urls: [
+      'https://www.mandonothing.com/',
+      'https://www.mandonothing.com/about/',
+      'https://www.mandonothing.com/ontology/',
+    ],
+    siteUrl: 'https://www.mandonothing.com/',
+    gscProperty: 'sc-domain:mandonothing.com',
+    token: 'BUDGET_TOKEN',
+    concurrency: 1,
+    budgetMs: 1_500,
+    nowMsFn: () => fakeClock,
+    fetcher: async () => {
+      fakeClock += 2_000;
+      return Response.json({
+        inspectionResult: {
+          indexStatusResult: {
+            verdict: 'PASS',
+            coverageState: 'Submitted and indexed',
+            lastCrawlTime: '2026-12-09T08:00:00Z',
+          },
+        },
+      });
+    },
+  });
+  assert.equal(budgetRes.status, 'partial');
+  assert.equal(budgetRes.inspected, 1);
+  assert.equal(budgetRes.failed, 2);
+  assert.equal(budgetRes.resultsByUrl.get('https://www.mandonothing.com/about/').reason, 'budget_exceeded');
+});
+
+test('GSC URL Inspection: partial and total URL Inspection failures degrade gracefully without losing Search Analytics or TSP', async () => {
+  const uOk = 'https://www.mandonothing.com/';
+  const uExisting = 'https://www.mandonothing.com/about/';
+  const uImpressions = 'https://www.mandonothing.com/ontology/';
+  const uUnknown = 'https://www.mandonothing.com/guides/ai-agent-erp-crm-writeback-safety/';
+
+  const existingWebPages = [
+    { properties: { id: 'page-en-home', url: uOk, path: '/', indexStatus: 'unknown' } },
+    { properties: { id: 'page-en-about', url: uExisting, path: '/about/', indexStatus: 'indexed', lastCrawlAt: '2026-12-08T04:00:00Z' } },
+    { properties: { id: 'page-en-ontology', url: uImpressions, path: '/ontology/', indexStatus: 'unknown' } },
+    { properties: { id: 'page-en-guide-ai-agent-erp-crm-writeback-safety', url: uUnknown, path: '/guides/ai-agent-erp-crm-writeback-safety/', indexStatus: 'unknown' } },
+  ];
+
+  // 1. Partial failure (1 PASS with invalid lastCrawlTime ignored + 3 URL Inspection failures)
+  const partial = await extractGscSync({
+    existingWebPages,
+    sitemapUrls: [uOk, uExisting, uImpressions, uUnknown],
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'PARTIAL_SECRET_TOKEN', source: 'env' }),
+    urlInspectionMaxRetries: 1,
+    urlInspectionRetryBaseDelayMs: 0,
+    fetcher: async (endpoint, init) => {
+      const body = JSON.parse(init.body);
+      if (endpoint.includes('/searchAnalytics/query')) {
+        return Response.json({
+          rows: [
+            { keys: [uOk], impressions: 10, clicks: 1, position: 4.5 },
+            { keys: [uImpressions], impressions: 6, clicks: 0, position: 9.0 },
+          ],
+        });
+      }
+      if (body.inspectionUrl === uOk) {
+        return Response.json({
+          inspectionResult: {
+            indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: 'bad-timestamp' },
+          },
+        });
+      }
+      if (body.inspectionUrl === uExisting) {
+        return new Response(JSON.stringify({ error: { message: 'Quota exceeded for PARTIAL_SECRET_TOKEN' } }), { status: 429 });
+      }
+      if (body.inspectionUrl === uImpressions) {
+        return new Response(JSON.stringify({ error: { message: 'Internal error' } }), { status: 500 });
+      }
+      const err = new Error('The operation timed out');
+      err.name = 'TimeoutError';
+      throw err;
+    },
+    now: new Date('2026-12-10T00:40:00Z'),
+  });
+
+  assert.equal(partial.status, 'measured');
+  assert.equal(partial.tspPreserved, true);
+  assert.equal(partial.stats.rowsEmitted, 4);
+  assert.equal(partial.tspPoints.length, 8); // 2 pages * (3 7d + 1 28d)
+  assert.equal(partial.urlInspection.status, 'partial');
+  assert.equal(partial.urlInspection.inspected, 1);
+  assert.equal(partial.urlInspection.failed, 3);
+  assert.equal(partial.urlInspection.invalidLastCrawlTime, 1);
+  assert.equal(partial.urlInspection.degradedFromExisting, 1);
+  assert.equal(partial.urlInspection.degradedFromImpressions, 1);
+  assert.equal(partial.urlInspection.degradedToUnknown, 1);
+  assert.ok(partial.warning && partial.warning.includes('3/4'));
+  assert.ok(!JSON.stringify(partial).includes('PARTIAL_SECRET_TOKEN'), 'Secret token MUST never appear in warnings/output');
+
+  const pById = new Map(partial.rows.map(r => [r.id, r]));
+  assert.equal(pById.get('page-en-home').indexStatus, 'indexed');
+  assert.equal(pById.get('page-en-home').lastCrawlAt, ''); // Invalid timestamp rejected!
+  assert.equal(pById.get('page-en-about').indexStatus, 'indexed');
+  assert.equal(pById.get('page-en-about').lastCrawlAt, '2026-12-08T04:00:00Z'); // Existing valid timestamp preserved!
+  assert.equal(pById.get('page-en-ontology').indexStatus, 'indexed'); // Safe fallback from positive impressions!
+  assert.equal(pById.get('page-en-ontology').lastCrawlAt, ''); // NEVER fabricated!
+  assert.equal(pById.get('page-en-guide-ai-agent-erp-crm-writeback-safety').indexStatus, 'unknown');
+  assert.equal(pById.get('page-en-guide-ai-agent-erp-crm-writeback-safety').lastCrawlAt, '');
+
+  // 2. Total URL Inspection failure (HTTP 403 on all URLs, VERDICT_UNSPECIFIED, and gscProperty mismatch)
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-seo-geo-total-fail-'));
+  try {
+    const totalFail = await extractGscSync({
+      existingWebPages,
+      sitemapUrls: [uOk, uExisting, uImpressions, uUnknown],
+      gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+      tokenResolver: () => ({ ok: true, token: 'TOTAL_FAIL_TOKEN', source: 'env' }),
+      urlInspectionMaxRetries: 0,
+      fetcher: async endpoint => {
+        if (endpoint.includes('/searchAnalytics/query')) {
+          return Response.json({ rows: [{ keys: [uImpressions], impressions: 7, clicks: 1, position: 8.1 }] });
+        }
+        return new Response(JSON.stringify({ error: { message: 'insufficientPermissions' } }), { status: 403 });
+      },
+      now: new Date('2026-12-10T00:40:00Z'),
+    });
+    assert.equal(totalFail.status, 'measured');
+    assert.equal(totalFail.tspPreserved, true);
+    assert.equal(totalFail.stats.rowsEmitted, 4);
+    assert.equal(totalFail.tspPoints.length, 4);
+    assert.equal(totalFail.urlInspection.status, 'unavailable');
+    assert.equal(totalFail.urlInspection.inspected, 0);
+    assert.equal(totalFail.urlInspection.failed, 4);
+    assert.equal(totalFail.urlInspection.degradedFromExisting, 1);
+    assert.equal(totalFail.urlInspection.degradedFromImpressions, 1);
+    assert.equal(totalFail.urlInspection.degradedToUnknown, 2);
+
+    // Unusable verdict (VERDICT_UNSPECIFIED) and gscProperty mismatch must also degrade cleanly
+    const unspecified = await extractGscSync({
+      existingWebPages: [existingWebPages[2]],
+      sitemapUrls: [uImpressions],
+      gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+      tokenResolver: () => ({ ok: true, token: 'UNSPEC_TOKEN', source: 'env' }),
+      fetcher: async endpoint => {
+        if (endpoint.includes('/searchAnalytics/query')) {
+          return Response.json({ rows: [{ keys: [uImpressions], impressions: 5, clicks: 0, position: 10 }] });
+        }
+        return Response.json({ inspectionResult: { indexStatusResult: { verdict: 'VERDICT_UNSPECIFIED' } } });
+      },
+      now: new Date('2026-12-10T00:40:00Z'),
+    });
+    assert.equal(unspecified.urlInspection.status, 'unavailable');
+    assert.equal(unspecified.urlInspection.failed, 1);
+    assert.equal(unspecified.urlInspection.degradedFromImpressions, 1);
+    assert.equal(unspecified.rows[0].indexStatus, 'indexed');
+    assert.equal(unspecified.rows[0].lastCrawlAt, '');
+
+    const propMismatch = await extractGscSync({
+      existingWebPages: [existingWebPages[3]],
+      sitemapUrls: [uUnknown],
+      gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:elsewhere.example' },
+      tokenResolver: () => ({ ok: true, token: 'MISMATCH_TOKEN', source: 'env' }),
+      fetcher: async endpoint => {
+        if (endpoint.includes('/searchAnalytics/query')) {
+          return Response.json({ rows: [] });
+        }
+        throw new Error('Should not invoke urlInspection when gscProperty does not cover siteUrl');
+      },
+      now: new Date('2026-12-10T00:40:00Z'),
+    });
+    assert.equal(propMismatch.status, 'measured');
+    assert.equal(propMismatch.urlInspection.status, 'unavailable');
+    assert.equal(propMismatch.urlInspection.failed, 1);
+    assert.equal(propMismatch.urlInspection.degradedToUnknown, 1);
+    assert.equal(propMismatch.rows[0].indexStatus, 'unknown');
+
+    // Also verify extractSeoGeoInputs propagates urlInspection degraded status -> overallStatus 'ok_with_warnings' & writes CSV
+    const degradedReceipt = await extractSeoGeoInputs({
+      outputDir: join(tmpDir, 'inputs-degraded'),
+      statusFile: join(tmpDir, 'status-degraded.json'),
+      skipGateway: false,
+      token: 'operator',
+      skipCrawl: true,
+      skipFunnel: true,
+      gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+      gscTokenResolver: () => ({ ok: true, token: 'TOTAL_FAIL_TOKEN', source: 'env' }),
+      urlInspectionMaxRetries: 0,
+      fetcher: async (endpoint, init) => {
+        if (endpoint.includes('/ontology/query')) {
+          const req = JSON.parse(init.body);
+          return Response.json({ items: req.query.type === 'WebPage' ? existingWebPages : [] });
+        }
+        if (endpoint.includes('/searchAnalytics/query')) {
+          return Response.json({ rows: [{ keys: [uImpressions], impressions: 7, clicks: 1, position: 8.1 }] });
+        }
+        return new Response(JSON.stringify({ error: { message: 'insufficientPermissions' } }), { status: 403 });
+      },
+      now: new Date('2026-12-10T00:40:00Z'),
+    });
+    assert.equal(degradedReceipt.status, 'ok_with_warnings');
+    assert.equal(degradedReceipt.gsc.status, 'measured');
+    assert.equal(degradedReceipt.gsc.tspPreserved, true);
+    assert.equal(degradedReceipt.gsc.urlInspection.status, 'unavailable');
+    assert.equal(degradedReceipt.gsc.urlInspection.failed, 4);
+    const csvText = readFileSync(join(tmpDir, 'inputs-degraded', 'mdn_gsc_sync.csv'), 'utf8');
+    assert.equal(csvText.trim().split('\n').length, 5); // header + 4 rows
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('Deliverable 1: extractCrmFunnelLinks handles 0-row and real attributed CRM opportunities cleanly', () => {

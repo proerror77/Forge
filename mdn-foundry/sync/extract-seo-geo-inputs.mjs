@@ -9,11 +9,21 @@
  *   - Crawls https://www.mandonothing.com (sitemap.xml + registered WebPage URLs) with
  *     bounded concurrency and timeouts to extract real HTTP status, latency, canonical,
  *     reciprocal hreflang, and robots indexability signals.
- *   - Queries Google Search Console Search Analytics (7d & 28d by page, read-only) using
- *     existing local read-only gcloud credentials (mandonothingpage watchwords.json config).
- *     CRITICAL INVARIANT: On GSC OAuth failure or missing credentials, NEVER fabricate 0 values
- *     or overwrite existing TSP — emits header-only 0-row mdn_gsc_sync.csv and records an
- *     explicit warning status in the sidecar status JSON (referencing dep-gsc-oauth).
+ *   - Queries Google Search Console Search Analytics (7d & 28d by page, read-only) AND
+ *     GSC URL Inspection (`urlInspection/index:inspect`, read-only with bounded concurrency,
+ *     per-request timeout, retry on 429/5xx, and time-budget cap) using existing local
+ *     read-only gcloud credentials (mandonothingpage watchwords.json config) to populate
+ *     accurate WebPage `indexStatus` and ISO8601 `lastCrawlAt` in `mdn_gsc_sync.csv`.
+ *     CRITICAL INVARIANTS:
+ *     1. On GSC OAuth or Search Analytics failure, NEVER fabricate 0 values or overwrite
+ *        existing TSP — emits header-only 0-row mdn_gsc_sync.csv and records an explicit
+ *        warning status in the sidecar status JSON (referencing dep-gsc-oauth).
+ *     2. On partial or total URL Inspection failure, NEVER fail Search Analytics extraction
+ *        or wipe TSP — degrades cleanly per-URL (preserving verified status, falling back
+ *        safely to positive Search Analytics impression evidence or `unknown`, without
+ *        corrupting or fabricating `lastCrawlAt`) and records structured counters + warnings.
+ *     3. `/hyperframes/*` and unregistered leaked URLs remain strictly isolated (`inSitemap=false`,
+ *        excluded from URL Inspection, never promoted to `indexed`, zero TSP refs).
  *   - Extracts website-inquiry CRM funnel attribution links from read-only Opportunity /
  *     Evidence records, writing header-only 0-row mdn_crm_funnel_link.csv cleanly when none exist.
  *   - Writes all 3 CSVs and sidecar status JSON atomically (temp file + rename) into
@@ -27,10 +37,34 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const GSC_API_BASE = 'https://www.googleapis.com/webmasters/v3';
+const GSC_URL_INSPECTION_ENDPOINT = 'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect';
 const DEFAULT_SITE_URL = 'https://www.mandonothing.com/';
 const DEFAULT_WEBSITE_REPO_DIR = join(homedir(), 'Documents', 'mandonothingpage');
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const DEFAULT_URL_INSPECTION_CONCURRENCY = 4;
+const DEFAULT_URL_INSPECTION_TIMEOUT_MS = 25_000;
+const DEFAULT_URL_INSPECTION_MAX_RETRIES = 2;
+const DEFAULT_URL_INSPECTION_RETRY_BASE_MS = 1_000;
+const DEFAULT_URL_INSPECTION_RETRY_MAX_MS = 5_000;
+const DEFAULT_URL_INSPECTION_BUDGET_MS = 240_000;
+const MAX_URL_INSPECTION_WARNINGS = 10;
+
+export const VALID_WEBPAGE_INDEX_STATUSES = Object.freeze([
+  'indexed',
+  'discovered_not_indexed',
+  'crawled_not_indexed',
+  'unknown',
+  'noindex_intended',
+  'unmeasured',
+]);
+
+const VERIFIED_INDEX_STATUSES = new Set([
+  'indexed',
+  'discovered_not_indexed',
+  'crawled_not_indexed',
+  'noindex_intended',
+]);
 
 export const SITE_CRAWL_HEADERS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
@@ -545,6 +579,422 @@ function buildGscDateRange(days, now) {
   return { startDate: formatUtcDate(start), endDate: formatUtcDate(end) };
 }
 
+function defaultSleep(ms) {
+  return new Promise(resolveTimer => setTimeout(resolveTimer, Math.max(0, ms)));
+}
+
+function isHyperframesPath(pathname) {
+  return /^\/hyperframes(?:\/|$)/.test(String(pathname ?? ''));
+}
+
+function sanitizeErrorMessage(err, secretToken = '') {
+  let msg = err instanceof Error ? err.message : String(err ?? 'unknown error');
+  if (secretToken && msg.includes(secretToken)) {
+    msg = msg.split(secretToken).join('[REDACTED]');
+  }
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'unknown error';
+}
+
+function parseRetryAfterMs(headerVal, maxDelayMs) {
+  if (!headerVal) return null;
+  const trimmed = String(headerVal).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(maxDelayMs, Math.max(0, Number(trimmed) * 1000));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(maxDelayMs, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
+export function gscPropertyCoversUrl(property, rawUrl) {
+  if (typeof property !== 'string' || !property.trim() || typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (property.startsWith('sc-domain:')) {
+    const host = parsed.hostname.toLowerCase();
+    const domain = property.slice('sc-domain:'.length).trim().toLowerCase();
+    if (!domain) return false;
+    return host === domain || host.endsWith(`.${domain}`);
+  }
+  return parsed.href.startsWith(property);
+}
+
+export function parseValidIsoTimestamp(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/.exec(trimmed);
+  if (!match) return '';
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+  if (hour > 23 || minute > 59 || second > 59) return '';
+  if (match[8] !== 'Z') {
+    const tzHour = Number(match[10]);
+    const tzMinute = Number(match[11]);
+    if (tzHour > 23 || tzMinute > 59) return '';
+  }
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() + 1 !== month ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return '';
+  }
+  if (!Number.isFinite(Date.parse(trimmed))) return '';
+  return trimmed;
+}
+
+/**
+ * Maps GSC URL Inspection `indexStatusResult` onto the strict MDNCompany
+ * `WebPage.indexStatus` enum (`indexed`, `discovered_not_indexed`,
+ * `crawled_not_indexed`, `unknown`, `noindex_intended`, `unmeasured`).
+ * Returns `null` when the payload has no usable verdict (`VERDICT_UNSPECIFIED` / missing).
+ */
+export function mapGscUrlInspectionToIndexStatus(
+  indexStatusResult,
+  { pageRole = null, existingIndexStatus = null } = {},
+) {
+  if (!indexStatusResult || typeof indexStatusResult !== 'object') {
+    return null;
+  }
+  const verdict = String(indexStatusResult.verdict ?? '').trim().toUpperCase();
+  if (!verdict || verdict === 'VERDICT_UNSPECIFIED') {
+    return null;
+  }
+
+  const coverageRaw = String(indexStatusResult.coverageState ?? '').trim();
+  const coverage = coverageRaw.toLowerCase();
+  const indexingState = String(indexStatusResult.indexingState ?? '').trim().toUpperCase();
+  const pageFetchState = String(indexStatusResult.pageFetchState ?? '').trim().toUpperCase();
+  const hasCrawlTime = Boolean(parseValidIsoTimestamp(indexStatusResult.lastCrawlTime));
+
+  if (verdict === 'PASS') {
+    return 'indexed';
+  }
+
+  if (verdict === 'PARTIAL') {
+    if (
+      (/\bindexed\b/.test(coverage) && !/\bnot\s+indexed\b/.test(coverage)) ||
+      (coverageRaw.includes('编入索引') && !coverageRaw.includes('尚未编入索引') && !coverageRaw.includes('未编入索引'))
+    ) {
+      return 'indexed';
+    }
+  }
+
+  const isNoindex =
+    indexingState === 'BLOCKED_BY_META_TAG' ||
+    indexingState === 'BLOCKED_BY_HTTP_HEADER' ||
+    /\bnoindex\b/i.test(coverageRaw);
+
+  if (isNoindex) {
+    if (verdict === 'NEUTRAL' || pageRole === 'embed_noindex' || existingIndexStatus === 'noindex_intended') {
+      return 'noindex_intended';
+    }
+    return hasCrawlTime || pageFetchState === 'SUCCESSFUL' ? 'crawled_not_indexed' : 'unknown';
+  }
+
+  if (
+    (/\bdiscovered\b/.test(coverage) && /\bnot\s+indexed\b/.test(coverage)) ||
+    (coverageRaw.includes('已发现') && coverageRaw.includes('尚未编入索引'))
+  ) {
+    return 'discovered_not_indexed';
+  }
+
+  if (
+    (/\bcrawled\b/.test(coverage) && /\bnot\s+indexed\b/.test(coverage)) ||
+    (coverageRaw.includes('已抓取') && coverageRaw.includes('尚未编入索引'))
+  ) {
+    return 'crawled_not_indexed';
+  }
+
+  if (
+    coverage.includes('unknown to google') ||
+    coverageRaw.includes('不知道该网址')
+  ) {
+    return 'unknown';
+  }
+
+  if (verdict === 'NEUTRAL' || verdict === 'FAIL' || verdict === 'PARTIAL') {
+    // MDNCompany WebPage.indexStatus enum has no 'excluded' literal; map non-indexed
+    // excluded/error states onto crawled_not_indexed when crawled, else unknown.
+    if (hasCrawlTime || pageFetchState === 'SUCCESSFUL') {
+      return 'crawled_not_indexed';
+    }
+    return 'unknown';
+  }
+
+  return null;
+}
+
+function emptyStatusBreakdown() {
+  return {
+    indexed: 0,
+    discovered_not_indexed: 0,
+    crawled_not_indexed: 0,
+    unknown: 0,
+    noindex_intended: 0,
+    unmeasured: 0,
+  };
+}
+
+function buildSkippedUrlInspectionSummary(warning = null) {
+  return {
+    status: 'skipped',
+    targetUrls: 0,
+    inspected: 0,
+    failed: 0,
+    retries: 0,
+    indexed: 0,
+    nonIndexed: 0,
+    withLastCrawlAt: 0,
+    invalidLastCrawlTime: 0,
+    degradedFromExisting: 0,
+    degradedFromImpressions: 0,
+    degradedToUnknown: 0,
+    statusBreakdown: emptyStatusBreakdown(),
+    durationMs: 0,
+    warnings: warning ? [warning] : [],
+  };
+}
+
+export async function inspectGscUrls({
+  urls = [],
+  siteUrl = DEFAULT_SITE_URL,
+  gscProperty = '',
+  token = '',
+  fetcher = fetch,
+  concurrency = DEFAULT_URL_INSPECTION_CONCURRENCY,
+  timeoutMs = DEFAULT_URL_INSPECTION_TIMEOUT_MS,
+  maxRetries = DEFAULT_URL_INSPECTION_MAX_RETRIES,
+  retryBaseDelayMs = DEFAULT_URL_INSPECTION_RETRY_BASE_MS,
+  retryMaxDelayMs = DEFAULT_URL_INSPECTION_RETRY_MAX_MS,
+  budgetMs = DEFAULT_URL_INSPECTION_BUDGET_MS,
+  languageCode = 'en-US',
+  sleepFn = defaultSleep,
+  nowMsFn = () => Date.now(),
+} = {}) {
+  const startedAt = nowMsFn();
+  const targetList = [...new Set(urls.filter(Boolean))];
+  const resultsByUrl = new Map();
+
+  if (targetList.length === 0) {
+    return {
+      status: 'skipped',
+      targetUrls: 0,
+      inspected: 0,
+      failed: 0,
+      retries: 0,
+      invalidLastCrawlTime: 0,
+      durationMs: Math.max(0, nowMsFn() - startedAt),
+      warnings: [],
+      resultsByUrl,
+    };
+  }
+
+  if (!gscProperty || !gscPropertyCoversUrl(gscProperty, siteUrl)) {
+    const warning = `GSC property (${gscProperty || 'unset'}) does not cover siteUrl (${siteUrl}); URL Inspection skipped`;
+    for (const url of targetList) {
+      resultsByUrl.set(url, { url, ok: false, reason: 'property_mismatch', error: warning });
+    }
+    return {
+      status: 'unavailable',
+      targetUrls: targetList.length,
+      inspected: 0,
+      failed: targetList.length,
+      retries: 0,
+      invalidLastCrawlTime: 0,
+      durationMs: Math.max(0, nowMsFn() - startedAt),
+      warnings: [warning],
+      resultsByUrl,
+    };
+  }
+
+  const effectiveBudgetMs = Math.max(1_000, Number.isFinite(budgetMs) ? budgetMs : DEFAULT_URL_INSPECTION_BUDGET_MS);
+  const deadline = startedAt + effectiveBudgetMs;
+  const effectiveTimeoutMs = Math.max(250, Number.isFinite(timeoutMs) ? timeoutMs : DEFAULT_URL_INSPECTION_TIMEOUT_MS);
+  const effectiveConcurrency = Math.max(1, Number.isFinite(concurrency) ? Math.floor(concurrency) : DEFAULT_URL_INSPECTION_CONCURRENCY);
+  const effectiveMaxRetries = Math.max(0, Number.isFinite(maxRetries) ? Math.floor(maxRetries) : DEFAULT_URL_INSPECTION_MAX_RETRIES);
+  const effectiveRetryBaseMs = Math.max(0, Number.isFinite(retryBaseDelayMs) ? retryBaseDelayMs : DEFAULT_URL_INSPECTION_RETRY_BASE_MS);
+  const effectiveRetryMaxMs = Math.max(effectiveRetryBaseMs, Number.isFinite(retryMaxDelayMs) ? retryMaxDelayMs : DEFAULT_URL_INSPECTION_RETRY_MAX_MS);
+
+  let retries = 0;
+  let invalidLastCrawlTime = 0;
+  const rawWarnings = [];
+
+  const outcomes = await mapWithConcurrency(targetList, effectiveConcurrency, async url => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return { url, ok: false, reason: 'invalid_url', error: 'Invalid inspection URL' };
+    }
+    if (parsedUrl.hash || !gscPropertyCoversUrl(gscProperty, url)) {
+      return { url, ok: false, reason: 'property_mismatch', error: 'URL not covered by configured GSC property' };
+    }
+
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt += 1) {
+      const remainingMs = deadline - nowMsFn();
+      if (remainingMs <= 0) {
+        return { url, ok: false, reason: 'budget_exceeded', error: 'URL Inspection time budget exceeded' };
+      }
+
+      const reqTimeoutMs = Math.max(100, Math.min(effectiveTimeoutMs, remainingMs));
+      try {
+        const res = await fetcher(GSC_URL_INSPECTION_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            inspectionUrl: url,
+            siteUrl: gscProperty,
+            languageCode,
+          }),
+          signal: AbortSignal.timeout(reqTimeoutMs),
+        });
+
+        const text = await res.text();
+        let data = {};
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          data = {};
+        }
+
+        if (!res.ok) {
+          const retryable = res.status === 429 || (res.status >= 500 && res.status <= 599);
+          const apiMsg = data?.error?.message || `HTTP ${res.status}`;
+          const errMsg = sanitizeErrorMessage(`GSC urlInspection HTTP ${res.status}: ${apiMsg}`, token);
+          if (retryable && attempt < effectiveMaxRetries) {
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), effectiveRetryMaxMs);
+            const backoffMs = Math.min(effectiveRetryMaxMs, effectiveRetryBaseMs * (2 ** attempt));
+            const delayMs = retryAfterMs ?? backoffMs;
+            if (deadline - nowMsFn() > delayMs + 250) {
+              retries += 1;
+              if (delayMs > 0) await sleepFn(delayMs);
+              continue;
+            }
+          }
+          const reason = res.status === 429
+            ? 'rate_limited'
+            : (res.status === 401 || res.status === 403 ? 'auth_error' : 'http_error');
+          return { url, ok: false, httpStatus: res.status, reason, error: errMsg };
+        }
+
+        const indexStatusResult = data?.inspectionResult?.indexStatusResult;
+        const probeStatus = mapGscUrlInspectionToIndexStatus(indexStatusResult);
+        if (!probeStatus) {
+          return {
+            url,
+            ok: false,
+            reason: 'missing_verdict',
+            error: 'URL Inspection returned no usable index verdict',
+          };
+        }
+
+        const rawLastCrawlTime = indexStatusResult?.lastCrawlTime;
+        const lastCrawlAt = parseValidIsoTimestamp(rawLastCrawlTime);
+        const hasInvalidLastCrawlTime =
+          rawLastCrawlTime !== null &&
+          rawLastCrawlTime !== undefined &&
+          String(rawLastCrawlTime).trim() !== '' &&
+          !lastCrawlAt;
+        if (hasInvalidLastCrawlTime) {
+          invalidLastCrawlTime += 1;
+          rawWarnings.push(`${parsedUrl.pathname}: ignored invalid lastCrawlTime (${sanitizeErrorMessage(rawLastCrawlTime, token)})`);
+        }
+
+        return {
+          url,
+          ok: true,
+          verdict: indexStatusResult.verdict,
+          coverageState: indexStatusResult.coverageState ?? null,
+          indexingState: indexStatusResult.indexingState ?? null,
+          pageFetchState: indexStatusResult.pageFetchState ?? null,
+          lastCrawlTime: rawLastCrawlTime ?? null,
+          lastCrawlAt,
+          googleCanonical: indexStatusResult.googleCanonical ?? null,
+          indexStatusResult,
+        };
+      } catch (err) {
+        const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+        const errMsg = sanitizeErrorMessage(err, token);
+        if (attempt < effectiveMaxRetries) {
+          const delayMs = Math.min(effectiveRetryMaxMs, effectiveRetryBaseMs * (2 ** attempt));
+          if (deadline - nowMsFn() > delayMs + 250) {
+            retries += 1;
+            if (delayMs > 0) await sleepFn(delayMs);
+            continue;
+          }
+        }
+        return {
+          url,
+          ok: false,
+          reason: isTimeout ? 'timeout' : 'network_error',
+          error: isTimeout ? `URL Inspection timeout (${reqTimeoutMs}ms)` : errMsg,
+        };
+      }
+    }
+
+    return { url, ok: false, reason: 'retry_exhausted', error: 'URL Inspection retries exhausted' };
+  });
+
+  let inspected = 0;
+  let failed = 0;
+  for (const outcome of outcomes) {
+    resultsByUrl.set(outcome.url, outcome);
+    if (outcome.ok) {
+      inspected += 1;
+    } else {
+      failed += 1;
+      let pathLabel = outcome.url;
+      try {
+        pathLabel = new URL(outcome.url).pathname;
+      } catch {
+        // keep raw url
+      }
+      rawWarnings.push(`${pathLabel}: ${outcome.error}`);
+    }
+  }
+
+  const warnings = rawWarnings.slice(0, MAX_URL_INSPECTION_WARNINGS);
+  if (rawWarnings.length > MAX_URL_INSPECTION_WARNINGS) {
+    warnings.push(`... and ${rawWarnings.length - MAX_URL_INSPECTION_WARNINGS} more URL Inspection warning(s)`);
+  }
+
+  const status = failed === 0
+    ? 'measured'
+    : (inspected > 0 ? 'partial' : 'unavailable');
+
+  return {
+    status,
+    targetUrls: targetList.length,
+    inspected,
+    failed,
+    retries,
+    invalidLastCrawlTime,
+    durationMs: Math.max(0, nowMsFn() - startedAt),
+    warnings,
+    resultsByUrl,
+  };
+}
+
 export async function extractGscSync({
   websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
   existingWebPages = [],
@@ -553,6 +1003,15 @@ export async function extractGscSync({
   tokenResolver = resolveGscAccessToken,
   fetcher = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  skipUrlInspection = false,
+  urlInspectionConcurrency = DEFAULT_URL_INSPECTION_CONCURRENCY,
+  urlInspectionTimeoutMs = DEFAULT_URL_INSPECTION_TIMEOUT_MS,
+  urlInspectionMaxRetries = DEFAULT_URL_INSPECTION_MAX_RETRIES,
+  urlInspectionRetryBaseDelayMs = DEFAULT_URL_INSPECTION_RETRY_BASE_MS,
+  urlInspectionRetryMaxDelayMs = DEFAULT_URL_INSPECTION_RETRY_MAX_MS,
+  urlInspectionBudgetMs = DEFAULT_URL_INSPECTION_BUDGET_MS,
+  sleepFn = defaultSleep,
+  nowMsFn = () => Date.now(),
   now = new Date(),
 } = {}) {
   const gscConfig = { ...loadGscConfig(websiteRepoDir), ...(gscConfigOverride ?? {}) };
@@ -572,6 +1031,7 @@ export async function extractGscSync({
         measuredPages28d: 0,
         unregisteredLeakedUrls: 0,
       },
+      urlInspection: buildSkippedUrlInspectionSummary('Skipped: GSC OAuth credentials unavailable'),
     };
   }
 
@@ -606,7 +1066,7 @@ export async function extractGscSync({
     }
     if (!res.ok) {
       const msg = data?.error?.message || `HTTP ${res.status}`;
-      const err = new Error(`GSC searchAnalytics HTTP ${res.status}: ${String(msg).slice(0, 180)}`);
+      const err = new Error(`GSC searchAnalytics HTTP ${res.status}: ${sanitizeErrorMessage(msg, tokenRes.token)}`);
       err.httpStatus = res.status;
       throw err;
     }
@@ -622,7 +1082,7 @@ export async function extractGscSync({
     const status = err?.httpStatus === 401 || err?.httpStatus === 403 ? 'auth_unavailable' : 'api_error';
     return {
       status,
-      warning: err instanceof Error ? err.message : String(err),
+      warning: sanitizeErrorMessage(err, tokenRes.token),
       dependencyId: 'dep-gsc-oauth',
       tspPreserved: true,
       rows: [],
@@ -633,6 +1093,7 @@ export async function extractGscSync({
         measuredPages28d: 0,
         unregisteredLeakedUrls: 0,
       },
+      urlInspection: buildSkippedUrlInspectionSummary(`Skipped: Search Analytics ${status}`),
     };
   }
 
@@ -691,14 +1152,61 @@ export async function extractGscSync({
   for (const u of metrics7dByUrl.keys()) registerUrl(u);
   for (const u of metrics28dByUrl.keys()) registerUrl(u);
 
+  const sortedCleanUrls = [...cleanUrlMap.keys()].sort();
+  const inspectionTargetUrls = [];
+  for (const cleanUrl of sortedCleanUrls) {
+    const { parsed } = cleanUrlMap.get(cleanUrl);
+    const sameOrigin = parsed.origin === siteOrigin;
+    const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    if (inSitemap) {
+      inspectionTargetUrls.push(cleanUrl);
+    }
+  }
+
+  const inspection = skipUrlInspection
+    ? {
+        status: 'skipped',
+        targetUrls: inspectionTargetUrls.length,
+        inspected: 0,
+        failed: 0,
+        retries: 0,
+        invalidLastCrawlTime: 0,
+        durationMs: 0,
+        warnings: ['Skipped via --skip-url-inspection'],
+        resultsByUrl: new Map(),
+      }
+    : await inspectGscUrls({
+        urls: inspectionTargetUrls,
+        siteUrl: gscConfig.siteUrl,
+        gscProperty: gscConfig.gscProperty,
+        token: tokenRes.token,
+        fetcher,
+        concurrency: urlInspectionConcurrency,
+        timeoutMs: urlInspectionTimeoutMs,
+        maxRetries: urlInspectionMaxRetries,
+        retryBaseDelayMs: urlInspectionRetryBaseDelayMs,
+        retryMaxDelayMs: urlInspectionRetryMaxDelayMs,
+        budgetMs: urlInspectionBudgetMs,
+        sleepFn,
+        nowMsFn,
+      });
+
   const csvRows = [];
   const tspPoints = [];
   let unregisteredLeakedUrls = 0;
+  let inspectedIndexedCount = 0;
+  let inspectedNonIndexedCount = 0;
+  let withLastCrawlAtCount = 0;
+  let degradedFromExisting = 0;
+  let degradedFromImpressions = 0;
+  let degradedToUnknown = 0;
+  const statusBreakdown = emptyStatusBreakdown();
 
-  for (const cleanUrl of [...cleanUrlMap.keys()].sort()) {
+  for (const cleanUrl of sortedCleanUrls) {
     const { parsed, rawUrls } = cleanUrlMap.get(cleanUrl);
     const sameOrigin = parsed.origin === siteOrigin;
-    const inSitemap = sameOrigin && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    const isCanonicalInspectable = inSitemap;
     const existing = sameOrigin ? (pageByUrl.get(cleanUrl) ?? pageByPath.get(parsed.pathname)) : null;
     const baseMeta = existing ?? deriveFallbackPageMeta(cleanUrl);
     const meta = sameOrigin
@@ -709,8 +1217,66 @@ export async function extractGscSync({
         };
     const m7 = rawUrls.map(u => metrics7dByUrl.get(u)).find(Boolean) ?? null;
     const m28 = rawUrls.map(u => metrics28dByUrl.get(u)).find(Boolean) ?? null;
+    const hasPositiveImpressions = rawUrls.some(
+      u => (metrics7dByUrl.get(u)?.impressions ?? 0) > 0 || (metrics28dByUrl.get(u)?.impressions ?? 0) > 0,
+    );
 
     if (!inSitemap) unregisteredLeakedUrls += 1;
+
+    const existingStatus = VALID_WEBPAGE_INDEX_STATUSES.includes(existing?.indexStatus)
+      ? existing.indexStatus
+      : null;
+    const inspected = inspection.resultsByUrl.get(cleanUrl) ?? null;
+
+    let indexStatus;
+    let lastCrawlAt;
+
+    if (inspected?.ok) {
+      const mapped = mapGscUrlInspectionToIndexStatus(inspected.indexStatusResult, {
+        pageRole: existing?.pageRole ?? meta.pageRole,
+        existingIndexStatus: existingStatus,
+      });
+      indexStatus = mapped ?? (existingStatus ?? meta.indexStatus ?? 'unknown');
+      if (indexStatus === 'indexed') inspectedIndexedCount += 1;
+      else inspectedNonIndexedCount += 1;
+      // Populate validated ISO8601 lastCrawlAt from GSC URL Inspection; leave empty when absent.
+      lastCrawlAt = inspected.lastCrawlAt || '';
+    } else if (isCanonicalInspectable && inspected && !inspected.ok) {
+      // Graceful per-URL degradation on URL Inspection failure: preserve verified existing status,
+      // fall back safely to positive Search Analytics impression evidence or 'unknown',
+      // and NEVER fabricate or corrupt lastCrawlAt.
+      if (existingStatus && VERIFIED_INDEX_STATUSES.has(existingStatus)) {
+        indexStatus = existingStatus;
+        degradedFromExisting += 1;
+      } else if (hasPositiveImpressions) {
+        indexStatus = 'indexed';
+        degradedFromImpressions += 1;
+      } else {
+        indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+        degradedToUnknown += 1;
+      }
+      lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
+    } else if (isCanonicalInspectable && skipUrlInspection) {
+      if (existingStatus && VERIFIED_INDEX_STATUSES.has(existingStatus)) {
+        indexStatus = existingStatus;
+      } else if (hasPositiveImpressions) {
+        indexStatus = 'indexed';
+      } else {
+        indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+      }
+      lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
+    } else {
+      // Isolated unregistered / leaked URL (e.g. /hyperframes/*): never synthesize 'indexed' or fabricate lastCrawlAt.
+      indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+      lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
+    }
+
+    if (isCanonicalInspectable && Object.hasOwn(statusBreakdown, indexStatus)) {
+      statusBreakdown[indexStatus] += 1;
+    }
+    if (lastCrawlAt) {
+      withLastCrawlAtCount += 1;
+    }
 
     csvRows.push({
       id: meta.id,
@@ -720,10 +1286,9 @@ export async function extractGscSync({
       locale: existing?.locale ?? meta.locale,
       pageRole: existing?.pageRole ?? meta.pageRole,
       contentIdentity: existing?.contentIdentity ?? meta.contentIdentity,
-      // Preserve existing verified indexStatus; do NOT synthesize 'indexed' without URL Inspection verdict
-      indexStatus: existing?.indexStatus ?? meta.indexStatus ?? 'unknown',
+      indexStatus,
       inSitemap,
-      lastCrawlAt: existing?.lastCrawlAt ?? '',
+      lastCrawlAt,
       dataScope: existing?.dataScope ?? 'public_safe',
       gsc_impressions_7d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_impressions_7d', 'impressions') : '',
       gsc_clicks_7d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_clicks_7d', 'clicks') : '',
@@ -754,9 +1319,33 @@ export async function extractGscSync({
     }
   }
 
+  const urlInspectionSummary = {
+    status: inspection.status,
+    targetUrls: inspection.targetUrls,
+    inspected: inspection.inspected,
+    failed: inspection.failed,
+    retries: inspection.retries,
+    indexed: inspectedIndexedCount,
+    nonIndexed: inspectedNonIndexedCount,
+    withLastCrawlAt: withLastCrawlAtCount,
+    invalidLastCrawlTime: inspection.invalidLastCrawlTime,
+    degradedFromExisting,
+    degradedFromImpressions,
+    degradedToUnknown,
+    statusBreakdown,
+    durationMs: inspection.durationMs,
+    warnings: inspection.warnings,
+  };
+
+  const inspectionWarning = inspection.failed > 0
+    ? `GSC URL Inspection ${inspection.status}: ${inspection.failed}/${inspection.targetUrls} URL(s) failed; degraded cleanly per-URL without affecting Search Analytics or TSP`
+    : (inspection.invalidLastCrawlTime > 0
+        ? `GSC URL Inspection ignored ${inspection.invalidLastCrawlTime} invalid lastCrawlTime value(s)`
+        : null);
+
   return {
     status: 'measured',
-    warning: null,
+    warning: inspectionWarning,
     dependencyId: 'dep-gsc-oauth',
     property: gscConfig.gscProperty,
     window7d: range7d,
@@ -770,6 +1359,7 @@ export async function extractGscSync({
       measuredPages28d: metrics28dByUrl.size,
       unregisteredLeakedUrls,
     },
+    urlInspection: urlInspectionSummary,
   };
 }
 
@@ -949,7 +1539,16 @@ export async function extractSeoGeoInputs(options = {}) {
 
   // 2. mdn_gsc_sync.csv
   const gscResult = options.skipGsc
-    ? { status: 'skipped', warning: 'Skipped via --skip-gsc', dependencyId: 'dep-gsc-oauth', tspPreserved: true, rows: [], tspPoints: [], stats: { rowsEmitted: 0, measuredPages7d: 0, measuredPages28d: 0, unregisteredLeakedUrls: 0 } }
+    ? {
+        status: 'skipped',
+        warning: 'Skipped via --skip-gsc',
+        dependencyId: 'dep-gsc-oauth',
+        tspPreserved: true,
+        rows: [],
+        tspPoints: [],
+        stats: { rowsEmitted: 0, measuredPages7d: 0, measuredPages28d: 0, unregisteredLeakedUrls: 0 },
+        urlInspection: buildSkippedUrlInspectionSummary('Skipped via --skip-gsc'),
+      }
     : await extractGscSync({
         websiteRepoDir,
         existingWebPages,
@@ -958,6 +1557,15 @@ export async function extractSeoGeoInputs(options = {}) {
         tokenResolver: options.gscTokenResolver ?? resolveGscAccessToken,
         fetcher,
         timeoutMs,
+        skipUrlInspection: Boolean(options.skipUrlInspection),
+        urlInspectionConcurrency: options.urlInspectionConcurrency,
+        urlInspectionTimeoutMs: options.urlInspectionTimeoutMs,
+        urlInspectionMaxRetries: options.urlInspectionMaxRetries,
+        urlInspectionRetryBaseDelayMs: options.urlInspectionRetryBaseDelayMs,
+        urlInspectionRetryMaxDelayMs: options.urlInspectionRetryMaxDelayMs,
+        urlInspectionBudgetMs: options.urlInspectionBudgetMs,
+        sleepFn: options.sleepFn,
+        nowMsFn: options.nowMsFn,
         now,
       });
 
@@ -978,8 +1586,16 @@ export async function extractSeoGeoInputs(options = {}) {
   const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
   writeCsvAtomic(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
 
+  const urlInspectionDegraded =
+    gscResult.urlInspection?.status === 'partial' ||
+    gscResult.urlInspection?.status === 'unavailable' ||
+    (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
+
   const overallStatus =
-    gscResult.status === 'auth_unavailable' || gscResult.status === 'api_error' || gatewayReadStatus !== 'ok'
+    gscResult.status === 'auth_unavailable' ||
+    gscResult.status === 'api_error' ||
+    urlInspectionDegraded ||
+    gatewayReadStatus !== 'ok'
       ? 'ok_with_warnings'
       : 'ok';
 
@@ -1021,6 +1637,7 @@ export async function extractSeoGeoInputs(options = {}) {
       tspPreserved: gscResult.tspPreserved,
       ...gscResult.stats,
       tspPointCount: gscResult.tspPoints.length,
+      urlInspection: gscResult.urlInspection ?? buildSkippedUrlInspectionSummary(),
     },
     crmFunnel: {
       ...funnelResult.stats,
@@ -1049,6 +1666,11 @@ function parseCliArgs(argv) {
     else if (a === '--token') opts.token = argv[++i];
     else if (a === '--concurrency') opts.concurrency = Number(argv[++i]);
     else if (a === '--timeout-ms') opts.timeoutMs = Number(argv[++i]);
+    else if (a === '--url-inspection-concurrency') opts.urlInspectionConcurrency = Number(argv[++i]);
+    else if (a === '--url-inspection-timeout-ms') opts.urlInspectionTimeoutMs = Number(argv[++i]);
+    else if (a === '--url-inspection-max-retries') opts.urlInspectionMaxRetries = Number(argv[++i]);
+    else if (a === '--url-inspection-budget-ms') opts.urlInspectionBudgetMs = Number(argv[++i]);
+    else if (a === '--skip-url-inspection') opts.skipUrlInspection = true;
     else if (a === '--skip-gsc') opts.skipGsc = true;
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
@@ -1056,17 +1678,22 @@ function parseCliArgs(argv) {
     else if (a === '--help' || a === '-h') {
       console.log([
         'Usage: node mdn-foundry/sync/extract-seo-geo-inputs.mjs [options]',
-        '  --output-dir <dir>     Target directory for mdn_*.csv (default $MDN_COMPANY_PIPELINE_INPUTS_DIR or ~/.mdn-company/pipeline-inputs)',
-        '  --state-dir <dir>      Directory for sidecar status JSON (default ~/.mdn-company/state)',
-        '  --status-file <path>   Explicit sidecar status JSON file path',
-        '  --gateway-url <url>    Read-only MDNCompany Gateway URL (default http://127.0.0.1:4780)',
-        '  --site-url <url>       Target website origin (default https://www.mandonothing.com/)',
-        '  --website-repo <dir>   Local mandonothingpage repo dir for watchwords.json GSC config',
-        '  --concurrency <n>      Bounded crawl concurrency (default 6)',
-        '  --timeout-ms <ms>      Per-request timeout in ms (default 12000)',
-        '  --skip-gsc             Skip GSC query (writes header-only 0-row mdn_gsc_sync.csv)',
-        '  --skip-crawl           Skip live HTTP crawl',
-        '  --skip-funnel          Skip CRM funnel link extraction',
+        '  --output-dir <dir>                  Target directory for mdn_*.csv (default $MDN_COMPANY_PIPELINE_INPUTS_DIR or ~/.mdn-company/pipeline-inputs)',
+        '  --state-dir <dir>                   Directory for sidecar status JSON (default ~/.mdn-company/state)',
+        '  --status-file <path>                Explicit sidecar status JSON file path',
+        '  --gateway-url <url>                 Read-only MDNCompany Gateway URL (default http://127.0.0.1:4780)',
+        '  --site-url <url>                    Target website origin (default https://www.mandonothing.com/)',
+        '  --website-repo <dir>                Local mandonothingpage repo dir for watchwords.json GSC config',
+        '  --concurrency <n>                   Bounded crawl concurrency (default 6)',
+        '  --timeout-ms <ms>                   Per-request timeout in ms for crawl/gateway/analytics (default 12000)',
+        '  --url-inspection-concurrency <n>    Bounded GSC URL Inspection concurrency (default 4)',
+        '  --url-inspection-timeout-ms <ms>    Per-request GSC URL Inspection timeout in ms (default 25000)',
+        '  --url-inspection-max-retries <n>    Max retries per URL on HTTP 429/5xx/network error (default 2)',
+        '  --url-inspection-budget-ms <ms>     Total wall-clock budget for URL Inspection in ms (default 240000)',
+        '  --skip-url-inspection               Skip GSC URL Inspection (Search Analytics only)',
+        '  --skip-gsc                          Skip GSC query (writes header-only 0-row mdn_gsc_sync.csv)',
+        '  --skip-crawl                        Skip live HTTP crawl',
+        '  --skip-funnel                       Skip CRM funnel link extraction',
       ].join('\n'));
       process.exit(0);
     } else {
