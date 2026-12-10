@@ -3383,6 +3383,61 @@ function stageExternalDispatch({
   });
 }
 
+// 行程的时间、地点和议程以日历为准：MDN 改期只向日历发送更新，新时间等日历同步回来后才显示。
+// 无外部参会人的内部行程自动执行（Tier 1），其余先审批（Tier 2）。
+export const RESCHEDULE_AUTO_EVENT_KINDS = new Set(['internal_meeting', 'travel_business', 'milestone_deadline']);
+
+function rescheduleDedupeKey(eventId, startAt, endAt) {
+  const timeHash = createHash('sha256').update(`${startAt}|${endAt}`).digest('hex').slice(0, 12);
+  // 外发单 id 为 `ext-` + dedupeKey（上限 80）：过长或含其他字符的行程 id 改用其摘要，保证时间摘要完整保留。
+  const idPart = /^[A-Za-z0-9._-]{1,52}$/.test(eventId)
+    ? eventId
+    : createHash('sha256').update(String(eventId)).digest('hex').slice(0, 24);
+  return `reschedule-${idPart}-${timeHash}`;
+}
+
+async function requestScheduleEventReschedule({
+  scheduleEvent,
+  startAt,
+  endAt,
+  reason,
+  ownerPerson,
+  summary,
+  description,
+}, context) {
+  const event = await context.objects.read(scheduleEvent);
+  const props = event.properties;
+  if (['completed', 'cancelled'].includes(props.status)) {
+    throw new Error('已完成或已取消的行程不能改期。');
+  }
+  if (!props.externalCalendarEventId) {
+    throw new Error('该行程还没有对应的日历事件，不能改期；请先在日历中创建，或等待日历同步。');
+  }
+  assertValidCompanyScheduleFields({ name: props.name, startAt, endAt });
+
+  const dispatchInput = {
+    dedupeKey: rescheduleDedupeKey(scheduleEvent.id, startAt, endAt),
+    name: `改期公司行程：${props.name}`.slice(0, 200),
+    connector: props.externalCalendarProvider === 'google_primary' ? 'gws_calendar' : 'feishu_calendar',
+    operation: 'calendar_update',
+    targetSummary: `${props.name}（${props.externalCalendarEventId}）改到 ${startAt} – ${endAt}；原因：${String(reason).trim()}`.slice(0, 2000),
+    payloadJson: JSON.stringify(compact({
+      eventId: props.externalCalendarEventId,
+      startAt,
+      endAt,
+      summary,
+      description,
+    })),
+    ownerPerson,
+    dataScope: props.dataScope,
+    scheduleEvent,
+  };
+  const autoRun = RESCHEDULE_AUTO_EVENT_KINDS.has(props.eventKind) && !props.matchedOrganizationId;
+  return autoRun
+    ? requestSelfExternalAction(dispatchInput, context)
+    : stageExternalDispatch(dispatchInput, context);
+}
+
 function updateExternalDispatchDraft({
   dispatch,
   expectedRevision,
@@ -9181,6 +9236,7 @@ export function register() {
     // Governed External Actions (Feishu + Google Workspace via Foundry action_effects)
     ['RequestSelfExternalAction', requestSelfExternalAction],
     ['StageExternalDispatch', stageExternalDispatch],
+    ['RequestScheduleEventReschedule', requestScheduleEventReschedule],
     ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
     ['ApproveExternalDispatch', approveExternalDispatch],
     ['CanApproveExternalDispatch', canApproveExternalDispatch],

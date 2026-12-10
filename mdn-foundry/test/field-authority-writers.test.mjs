@@ -175,3 +175,151 @@ test('同步脚本只通过 organizationNames 读组织别名', async () => {
     .filter(file => /\.aliases\b/.test(readFileSync(new URL(file, dir), 'utf8')));
   assert.deepEqual(offenders, []);
 });
+
+const scheduleEvent = (id, properties = {}) => ({
+  type: 'ScheduleEvent',
+  id,
+  properties: {
+    id,
+    name: '周会',
+    eventKind: 'internal_meeting',
+    status: 'confirmed',
+    startAt: '2026-12-20T10:00:00+08:00',
+    endAt: '2026-12-20T11:00:00+08:00',
+    sourceChannel: 'feishu_calendar',
+    externalCalendarProvider: 'feishu_primary',
+    externalCalendarEventId: 'cal-evt-1',
+    calendarSyncState: 'synced',
+    dataScope: 'company_internal',
+    dedupeKey: `k-${id}`,
+    confirmationState: 'confirmed',
+    ...properties,
+  },
+});
+const rescheduleInput = (id, extra = {}) => ({
+  scheduleEvent: ref('ScheduleEvent', id),
+  startAt: '2026-12-21T10:00:00+08:00',
+  endAt: '2026-12-21T11:00:00+08:00',
+  reason: '对方改到周一',
+  ownerPerson: ref('Person', 'person-sonic'),
+  ...extra,
+});
+const dispatchesOf = objects =>
+  [...objects.values()].filter(row => row.ref.type === 'ExternalDispatch').map(row => row.properties);
+const reschedule = async (event, extra) => {
+  const fake = makeFakeContext({ objects: [event, ownerPerson] });
+  const effects = [];
+  fake.context.deferEffect = effect => effects.push(effect);
+  const result = await handlers.get('RequestScheduleEventReschedule')(rescheduleInput(event.id, extra), fake.context);
+  return { ...fake, effects, result };
+};
+
+test('内部行程改期自动发送日历更新', async () => {
+  const { objects, effects, result } = await reschedule(scheduleEvent('sched-1'));
+  const [dispatch] = dispatchesOf(objects);
+  assert.equal(result.type, 'ExternalDispatch');
+  assert.equal(dispatch.id, result.id);
+  assert.equal(dispatch.operation, 'calendar_update');
+  assert.equal(dispatch.connector, 'feishu_calendar');
+  assert.equal(dispatch.governanceTier, 'tier1_auto');
+  assert.deepEqual(JSON.parse(dispatch.payloadJson), {
+    eventId: 'cal-evt-1',
+    startAt: '2026-12-21T10:00:00+08:00',
+    endAt: '2026-12-21T11:00:00+08:00',
+  });
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].payload.args.eventId, 'cal-evt-1');
+  assert.equal(objects.get('ScheduleEvent/sched-1').properties.startAt, '2026-12-20T10:00:00+08:00');
+});
+
+test('客户会议改期先审批', async () => {
+  const { objects, effects } = await reschedule(
+    scheduleEvent('sched-2', { eventKind: 'client_meeting', externalCalendarProvider: 'google_primary' }),
+  );
+  const [dispatch] = dispatchesOf(objects);
+  assert.equal(dispatch.governanceTier, 'tier2_hitl');
+  assert.equal(dispatch.status, 'pending_approval');
+  assert.equal(dispatch.connector, 'gws_calendar');
+  assert.equal(effects.length, 0);
+});
+
+test('匹配到客户组织的内部行程改期也先审批', async () => {
+  const { objects, effects } = await reschedule(scheduleEvent('sched-4', { matchedOrganizationId: 'org-acc_1' }));
+  assert.equal(dispatchesOf(objects)[0].governanceTier, 'tier2_hitl');
+  assert.equal(effects.length, 0);
+});
+
+test('没有日历事件的行程不能改期', async () => {
+  await assert.rejects(
+    reschedule(scheduleEvent('sched-3', { externalCalendarEventId: undefined })),
+    { message: '该行程还没有对应的日历事件，不能改期；请先在日历中创建，或等待日历同步。' },
+  );
+  await assert.rejects(
+    reschedule(scheduleEvent('sched-5', { status: 'completed' })),
+    { message: '已完成或已取消的行程不能改期。' },
+  );
+});
+
+const linkedScheduleRow = {
+  id: 'sched-1',
+  ref: ref('ScheduleEvent', 'sched-1'),
+  revision: 3,
+  status: 'confirmed',
+  name: '周会',
+  eventKind: 'internal_meeting',
+  agendaSummary: '原议程',
+  dataScope: 'company_internal',
+  dedupeKey: 'k-sched-1',
+  ownerPersonRef: ref('Person', 'person-sonic'),
+  externalCalendarEventId: 'cal-evt-1',
+};
+const scheduleMutation = (operation, extra = {}) => ({
+  operation,
+  scope: 'company',
+  targetCalendarEventId: 'cal-evt-1',
+  targetSummary: '[公司] 周会',
+  title: '周会',
+  calendarSummary: '[公司] 周会',
+  startAt: '2026-12-21T10:00:00+08:00',
+  endAt: '2026-12-21T11:00:00+08:00',
+  sourceChannel: 'feishu_im',
+  reason: '对方改到周一',
+  ...extra,
+});
+
+test('同步脚本改期只发日历更新', async () => {
+  const { planScheduleMutationActions } = await import('../sync/sync-schedules.mjs');
+  const planned = planScheduleMutationActions(scheduleMutation('reschedule'), linkedScheduleRow, { calendarId: 'primary' });
+  assert.deepEqual(planned.map(item => item.action), ['RequestScheduleEventReschedule']);
+  assert.deepEqual(planned[0].input.scheduleEvent, linkedScheduleRow.ref);
+  assert.equal(planned[0].input.startAt, '2026-12-21T10:00:00+08:00');
+  assert.equal(planned[0].input.endAt, '2026-12-21T11:00:00+08:00');
+});
+
+test('同步脚本取消只改状态', async () => {
+  const { planScheduleMutationActions } = await import('../sync/sync-schedules.mjs');
+  const planned = planScheduleMutationActions(
+    scheduleMutation('cancel', { startAt: undefined, endAt: undefined }),
+    linkedScheduleRow,
+    { calendarId: 'primary' },
+  );
+  assert.deepEqual(planned.map(item => item.action), ['UpdateScheduleEventStatus', 'RequestSelfExternalAction']);
+  assert.deepEqual(planned[0].input, { scheduleEvent: linkedScheduleRow.ref, expectedRevision: 3, status: 'cancelled' });
+  assert.equal(planned[1].input.operation, 'calendar_delete');
+});
+
+test('未关联行程的改期照旧直接更新日历', async () => {
+  const { planScheduleMutationActions } = await import('../sync/sync-schedules.mjs');
+  const planned = planScheduleMutationActions(scheduleMutation('reschedule'), null, { calendarId: 'primary' });
+  assert.deepEqual(planned.map(item => item.action), ['RequestSelfExternalAction']);
+  assert.equal(planned[0].input.operation, 'calendar_update');
+});
+
+test('改期动作只开放给操作者', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const matrix = JSON.parse(await readFile(new URL('../pa/mcp-permissions-matrix.json', import.meta.url), 'utf8'));
+  assert.ok(matrix.profiles.operator.exclusiveActions.includes('RequestScheduleEventReschedule'));
+  for (const profile of ['crm_sync', 'operator_reviewer', 'pa_curator']) {
+    assert.ok(matrix.profiles[profile].deniedActions.includes('RequestScheduleEventReschedule'), profile);
+  }
+});

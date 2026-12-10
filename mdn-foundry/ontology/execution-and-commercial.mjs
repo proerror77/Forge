@@ -4701,7 +4701,7 @@ export const executionActionTypes = [
   },
   {
     "apiName": "UpdateScheduleEventStatus",
-    "description": "按合法状态机更新公司行程状态或改期时间/地点（仅限操作者独占）",
+    "description": "按合法状态机更新公司行程状态（仅限操作者独占）；时间、地点和议程以日历为准：改期请用 RequestScheduleEventReschedule，地点和议程请在日历中修改",
     "typeClasses": [
       {
         "kind": "domain",
@@ -4809,6 +4809,113 @@ export const executionActionTypes = [
       }
     ],
     "function": "UpdateScheduleEventStatus"
+  },
+  {
+    "apiName": "RequestScheduleEventReschedule",
+    "description": "改期公司行程：向日历发送新的时间（无外部参会人的内部行程自动执行，其余先审批）；新时间等日历同步回来后才显示（仅限操作者独占）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "registration"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "delivery",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "scheduleEvent": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "startAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "scheduleEvent",
+        "startAt",
+        "endAt",
+        "reason",
+        "ownerPerson"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "scheduleEvent": "ScheduleEvent",
+      "ownerPerson": "Person"
+    },
+    "submissionCriteria": [],
+    "function": "RequestScheduleEventReschedule"
   },
   {
     "apiName": "RequestSelfExternalAction",
@@ -7568,7 +7675,7 @@ export const executionFunctionTypes = [
   },
   {
     "apiName": "UpdateScheduleEventStatus",
-    "description": "按合法状态机更新公司行程状态或改期时间/地点（仅限操作者独占）",
+    "description": "按合法状态机更新公司行程状态（仅限操作者独占）；时间、地点和议程以日历为准：改期请用 RequestScheduleEventReschedule，地点和议程请在日历中修改",
     "parameters": {
       "type": "object",
       "properties": {
@@ -7630,6 +7737,118 @@ export const executionFunctionTypes = [
         "scheduleEvent",
         "expectedRevision",
         "status"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "RequestScheduleEventReschedule",
+    "description": "改期公司行程：向日历发送新的时间（无外部参会人的内部行程自动执行，其余先审批）；新时间等日历同步回来后才显示（仅限操作者独占）",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "scheduleEvent": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "startAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "scheduleEvent",
+        "startAt",
+        "endAt",
+        "reason",
+        "ownerPerson"
       ],
       "additionalProperties": false
     },
