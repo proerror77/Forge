@@ -8,6 +8,8 @@
 		<string>__HOME__</string>
 		<key>MDN_COMPANY_HOME</key>
 		<string>__MDN_COMPANY_HOME__</string>
+		<key>MDN_SELF_FEISHU_USER_ID</key>
+		<string>__MDN_SELF_FEISHU_USER_ID__</string>
 		<key>PATH</key>
 		<string>__PATH__</string>
 	</dict>

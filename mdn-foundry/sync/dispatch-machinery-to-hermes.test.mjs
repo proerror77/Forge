@@ -4,10 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
+  MISSING_FEISHU_USER_ID_ERROR,
   buildCooldownKeys,
   evaluateAlertEligibility,
   pruneAlertState,
+  resolveFeishuAlertUserId,
   runDispatch,
+  sendDirectFeishuAlert,
 } from './dispatch-machinery-to-hermes.mjs';
 
 function makeJsonResponse(data, status = 200) {
@@ -88,6 +91,8 @@ test('default direct_feishu mode sends infra alerts with 0 Hermes webhook calls,
       nowMs,
       paths,
       opToken: 'test-op-token',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         assert.ok(args.idempotencyKey.length <= 50, 'idempotency key must be <= 50 chars');
@@ -155,6 +160,8 @@ test('explicit MDN_ALERT_ALLOWED_RULES dispatches allowlisted machinery rule and
       nowMs,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -196,6 +203,8 @@ test('24h cooldown suppresses duplicates across exact key, objectId tuple, and s
       nowMs: t0,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -212,6 +221,8 @@ test('24h cooldown suppresses duplicates across exact key, objectId tuple, and s
       nowMs: t0 + 2 * 3600_000,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -238,6 +249,8 @@ test('24h cooldown suppresses duplicates across exact key, objectId tuple, and s
       nowMs: t0 + 3 * 3600_000,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -257,6 +270,8 @@ test('24h cooldown suppresses duplicates across exact key, objectId tuple, and s
       nowMs: t0 + 24 * 3600_000 + 1000,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -316,6 +331,8 @@ test('daily hard cap (10/day) + MAX_ALERTS_PER_RUN (3) suppress remaining alerts
       nowMs,
       paths,
       opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         feishuSent.push(args);
@@ -385,6 +402,8 @@ test('fail-closed fuse file halts all dispatches (active, future expiresAt, corr
       apply: true,
       nowMs,
       paths,
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       fetchImpl,
       sendDirectFeishu: async args => {
         sent.push(args);
@@ -439,4 +458,274 @@ test('buildCooldownKeys, evaluateAlertEligibility, and pruneAlertState unit cont
   );
   assert.deepEqual(Object.keys(pruned.dispatched), ['b']);
   assert.deepEqual(Object.keys(pruned.dailyCounts), ['2026-12-09']);
+});
+
+test('P1: failed-delivery and run_cap-deferred allowlisted notifications remain unread, while delivered, routine, cooldown/daily-cap, and seeded notifications are marked read', async () => {
+  const { dir, paths } = makeTempPaths();
+  try {
+    const nowMs = Date.parse('2026-12-10T11:00:00.000Z');
+    const markedReadIds = [];
+
+    const notifications = [
+      { id: 'n-delivered', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-1' }, message: '告警1：成功送达' },
+      { id: 'n-failed', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-2' }, message: '告警2：投递失败' },
+      { id: 'n-runcap', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-3' }, message: '告警3：本轮配额延后' },
+      { id: 'n-routine', readAt: null, rule: 'CommunicationIntakeEscalatedNotificationRule', object: { type: 'CommunicationIntake', id: 'ci-99' }, message: '例行沟通升级' },
+    ];
+
+    const fetchImpl = async (url, init = {}) => {
+      if (String(url).endsWith('/api/crm/dashboard')) {
+        return makeJsonResponse({ machinery: { notifications }, pendingDispatches: [] });
+      }
+      if (String(url).endsWith('/ontology/services/process_notifications')) {
+        return makeJsonResponse({ items: [] });
+      }
+      if (String(url).endsWith('/ontology/services/read_process_notification')) {
+        const body = JSON.parse(init.body);
+        markedReadIds.push(body.id);
+        return makeJsonResponse({ read: true, id: body.id });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const report = await runDispatch({
+      apply: true,
+      allowedRules: 'CriticalRule',
+      maxPerRun: 1,
+      nowMs,
+      paths,
+      opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
+      fetchImpl,
+      sendDirectFeishu: async ({ item, idempotencyKey }) => {
+        if (item.notificationId === 'n-failed') {
+          throw new Error('transient lark-cli failure');
+        }
+        return { deliveryId: idempotencyKey, status: 200 };
+      },
+    });
+
+    // Note: n-delivered uses the 1 run_cap slot, so n-failed is actually run_cap deferred unless we allow 2 per run!
+    // Verify with maxPerRun = 2 in the next assertion; here verify n-delivered & n-routine marked read while n-failed & n-runcap retained unread.
+    assert.deepEqual(markedReadIds.sort(), ['n-delivered', 'n-routine']);
+    assert.deepEqual(report.retainedUnread.sort(), ['n-failed', 'n-runcap']);
+
+    // Now test explicit delivery failure (n-failed fails delivery, n-delivered succeeds, n-runcap deferred by maxPerRun=1 after n-delivered):
+    markedReadIds.length = 0;
+    const notifications2 = [
+      { id: 'n-fail-first', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-10' }, message: '先失败的告警' },
+      { id: 'n-ok-second', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-11' }, message: '随后成功的告警' },
+      { id: 'n-deferred-third', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-12' }, message: '被run_cap延后的告警' },
+      { id: 'n-routine-fourth', readAt: null, rule: 'OpportunityLeadStagnationDwellRule', object: { type: 'Opportunity', id: 'opp-9' }, message: '例行停滞' },
+    ];
+    const report2 = await runDispatch({
+      apply: true,
+      allowedRules: 'CriticalRule',
+      maxPerRun: 1,
+      nowMs: nowMs + 60_000,
+      paths,
+      opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/api/crm/dashboard')) {
+          return makeJsonResponse({ machinery: { notifications: notifications2 }, pendingDispatches: [] });
+        }
+        if (String(url).endsWith('/ontology/services/process_notifications')) {
+          return makeJsonResponse({ items: [] });
+        }
+        if (String(url).endsWith('/ontology/services/read_process_notification')) {
+          const body = JSON.parse(init.body);
+          markedReadIds.push(body.id);
+          return makeJsonResponse({ read: true, id: body.id });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+      sendDirectFeishu: async ({ item, idempotencyKey }) => {
+        if (item.notificationId === 'n-fail-first') {
+          throw new Error('Feishu API 500');
+        }
+        return { deliveryId: idempotencyKey, status: 200 };
+      },
+    });
+
+    assert.equal(report2.status, 'partial');
+    assert.equal(report2.errors.length, 1);
+    assert.equal(report2.sent.length, 1);
+    assert.equal(report2.sent[0].key, 'machinery:n-ok-second');
+    // Failed-delivery (n-fail-first) and run_cap-deferred (n-deferred-third) MUST stay unread!
+    assert.deepEqual(markedReadIds.sort(), ['n-ok-second', 'n-routine-fourth']);
+    assert.deepEqual(report2.retainedUnread.sort(), ['n-deferred-third', 'n-fail-first']);
+
+    // Verify --seed-existing marks seeded notifications read
+    markedReadIds.length = 0;
+    const reportSeed = await runDispatch({
+      seedOnly: true,
+      allowedRules: 'CriticalRule',
+      nowMs: nowMs + 120_000,
+      paths,
+      opToken: 'tok',
+      env: {},
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/api/crm/dashboard')) {
+          return makeJsonResponse({
+            machinery: {
+              notifications: [
+                { id: 'n-seed-1', readAt: null, rule: 'CriticalRule', object: { type: 'Order', id: 'ord-99' }, message: '种子化通知' },
+              ],
+            },
+            pendingDispatches: [],
+          });
+        }
+        if (String(url).endsWith('/ontology/services/process_notifications')) return makeJsonResponse({ items: [] });
+        if (String(url).endsWith('/ontology/services/read_process_notification')) {
+          markedReadIds.push(JSON.parse(init.body).id);
+          return makeJsonResponse({ read: true });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+    });
+    assert.deepEqual(reportSeed.seeded, ['machinery:n-seed-1']);
+    assert.deepEqual(markedReadIds, ['n-seed-1']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-3: direct_feishu fails cleanly when MDN_ALERT_FEISHU_USER_ID and MDN_SELF_FEISHU_USER_ID are both unset, and falls back to MDN_SELF_FEISHU_USER_ID', async () => {
+  const { dir, paths } = makeTempPaths();
+  try {
+    assert.equal(resolveFeishuAlertUserId(undefined, {}), '');
+    assert.equal(resolveFeishuAlertUserId(undefined, { MDN_ALERT_FEISHU_USER_ID: '  ', MDN_SELF_FEISHU_USER_ID: 'ou_fallback_self' }), 'ou_fallback_self');
+    await assert.rejects(
+      () => sendDirectFeishuAlert({ text: 'hello', env: {} }),
+      new RegExp(MISSING_FEISHU_USER_ID_ERROR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    const markedReadIds = [];
+    const report = await runDispatch({
+      apply: true,
+      allowedRules: 'CriticalRule',
+      nowMs: Date.parse('2026-12-10T12:00:00.000Z'),
+      paths,
+      opToken: 'tok',
+      env: {},
+      fetchImpl: async (url, init = {}) => {
+        if (String(url).endsWith('/api/crm/dashboard')) {
+          return makeJsonResponse({
+            machinery: {
+              notifications: [
+                { id: 'n-no-uid', readAt: null, rule: 'CriticalRule', object: { type: 'Gateway', id: 'gw-1' }, message: '需要发送给飞书' },
+              ],
+            },
+            pendingDispatches: [],
+          });
+        }
+        if (String(url).endsWith('/ontology/services/process_notifications')) return makeJsonResponse({ items: [] });
+        if (String(url).endsWith('/ontology/services/read_process_notification')) {
+          markedReadIds.push(JSON.parse(init.body).id);
+          return makeJsonResponse({ read: true });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      },
+      sendDirectFeishu: async () => {
+        throw new Error('should fail before invoking sendDirectFeishu');
+      },
+    });
+    assert.equal(report.status, 'partial');
+    assert.equal(report.errors.length, 1);
+    assert.equal(report.errors[0].error, MISSING_FEISHU_USER_ID_ERROR);
+    assert.deepEqual(markedReadIds, [], 'Failed allowlisted notification must remain unread');
+    assert.deepEqual(report.retainedUnread, ['n-no-uid']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-5: retention honors Math.max(14d, cooldownMs) and custom cooldownMs < 24h rotates Feishu idempotencyKey without same-day collision', async () => {
+  const { dir, paths } = makeTempPaths();
+  try {
+    const t0 = Date.parse('2026-12-10T01:00:00.000Z');
+    const customCooldownMs = 3_600_000; // 1h
+    const idempotencyKeys = [];
+
+    const fetchImpl = async url => {
+      if (String(url).endsWith('/api/crm/dashboard')) {
+        return makeJsonResponse({
+          machinery: { notifications: [] },
+          pendingDispatches: [{ id: 'ed-repeat', revision: 1, status: 'failed', targetSummary: '重复测试' }],
+        });
+      }
+      return makeJsonResponse({ items: [] });
+    };
+
+    const r1 = await runDispatch({
+      apply: true,
+      cooldownMs: customCooldownMs,
+      nowMs: t0,
+      paths,
+      opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
+      fetchImpl,
+      sendDirectFeishu: async args => {
+        assert.ok(args.idempotencyKey.length <= 50);
+        idempotencyKeys.push(args.idempotencyKey);
+        return { deliveryId: args.idempotencyKey, status: 200 };
+      },
+    });
+    assert.equal(r1.sent.length, 1);
+
+    // 2 hours later on the SAME day -> outside 1h cooldown, must produce a DIFFERENT <=50-char idempotencyKey!
+    const r2 = await runDispatch({
+      apply: true,
+      cooldownMs: customCooldownMs,
+      nowMs: t0 + 2 * 3_600_000,
+      paths,
+      opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
+      fetchImpl,
+      sendDirectFeishu: async args => {
+        assert.ok(args.idempotencyKey.length <= 50);
+        idempotencyKeys.push(args.idempotencyKey);
+        return { deliveryId: args.idempotencyKey, status: 200 };
+      },
+    });
+    assert.equal(r2.sent.length, 1);
+    assert.equal(idempotencyKeys.length, 2);
+    assert.notEqual(idempotencyKeys[0], idempotencyKeys[1], 'Same-day dispatches across custom <24h cooldown buckets must have distinct idempotency keys');
+
+    // Verify retention >= cooldownMs when cooldownMs > 14d (e.g. 20 days retains a 16-day-old entry!)
+    const longCooldownMs = 20 * 86_400_000;
+    const sixteenDaysAgoIso = new Date(t0 - 16 * 86_400_000).toISOString();
+    writeFileSync(
+      paths.statePath,
+      JSON.stringify({
+        dispatched: { 'long:key': { dispatchedAt: sixteenDaysAgoIso } },
+        cooldowns: { 'long:cd': { lastSentAt: sixteenDaysAgoIso, lastSentMs: Date.parse(sixteenDaysAgoIso) } },
+        dailyCounts: { [sixteenDaysAgoIso.slice(0, 10)]: 1 },
+      }),
+      { mode: 0o600 },
+    );
+    await runDispatch({
+      apply: true,
+      cooldownMs: longCooldownMs,
+      nowMs: t0,
+      paths,
+      opToken: 'tok',
+      feishuUserId: 'ou_test_recipient',
+      env: {},
+      fetchImpl: async url =>
+        String(url).endsWith('/api/crm/dashboard')
+          ? makeJsonResponse({ machinery: { notifications: [] }, pendingDispatches: [] })
+          : makeJsonResponse({ items: [] }),
+    });
+    const persisted = JSON.parse(readFileSync(paths.statePath, 'utf8'));
+    assert.equal('long:key' in persisted.dispatched, true, '16-day-old entry must be retained when cooldownMs=20d');
+    assert.equal('long:cd' in persisted.cooldowns, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

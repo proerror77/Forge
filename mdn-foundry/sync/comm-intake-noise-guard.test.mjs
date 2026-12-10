@@ -8,10 +8,12 @@ import {
   collectFeishuMailChannel,
   collectGmailChannel,
   collectWechatChannel,
+  compareIsoTimestampsAsc,
   computeStableLatestRef,
   evaluateLayer1PreFilter,
   evaluatePreEscalationNoiseGuard,
   resolveJevClassification,
+  sortConversationMessages,
 } from './collect-comm-intake.mjs';
 
 const EMPTY_GRAPH = {
@@ -790,4 +792,114 @@ test('hard-filters public creator & project-management community groups in Layer
     ['public_community_group_noise', 'public_community_group_noise'],
   );
   assert.equal(plan.planned.length, 4);
+});
+
+test('P2-2: compareIsoTimestampsAsc ties equal instants across Z / .000Z / +08:00 to 0 (tie-breaking by id ASC) and sorts missing/invalid timestamps before valid ones', () => {
+  const isoZ = '2026-12-09T02:00:00Z';
+  const isoMs = '2026-12-09T02:00:00.000Z';
+  const isoOffset = '2026-12-09T10:00:00+08:00';
+
+  assert.equal(compareIsoTimestampsAsc(isoZ, isoMs), 0);
+  assert.equal(compareIsoTimestampsAsc(isoZ, isoOffset), 0);
+  assert.equal(compareIsoTimestampsAsc(isoMs, isoOffset), 0);
+  assert.equal(compareIsoTimestampsAsc('', isoZ), -1);
+  assert.equal(compareIsoTimestampsAsc('not-a-timestamp', isoZ), -1);
+  assert.equal(compareIsoTimestampsAsc(isoZ, ''), 1);
+  assert.equal(compareIsoTimestampsAsc(isoZ, 'invalid'), 1);
+
+  const msgs = [
+    { id: 'om_b', occurredAt: isoOffset, text: 'second by id' },
+    { id: 'om_undated', occurredAt: '', text: 'undated message' },
+    { id: 'om_c', occurredAt: isoZ, text: 'third by id' },
+    { id: 'om_a', occurredAt: isoMs, text: 'first by id' },
+    { id: 'om_bad_ts', occurredAt: 'invalid-date', text: 'bad ts' },
+  ];
+  const sorted = sortConversationMessages(msgs);
+  assert.deepEqual(
+    sorted.map(m => m.id),
+    ['om_undated', 'om_bad_ts', 'om_a', 'om_b', 'om_c'],
+    'Undated/invalid timestamps must sort before valid dates, and equal instants must tie-break strictly by id ASC',
+  );
+  assert.equal(computeStableLatestRef({ messages: msgs }), 'om_c');
+});
+
+test('P2-4: collectFeishuImChannel does not promote undated messages to latestMsg via nowIso, falls back occurredAt only if all undated, and computeStableLatestRef supports message_id', async () => {
+  const nowIso = '2026-12-10T09:00:00.000Z';
+  const startDate = new Date('2026-12-07T09:00:00.000Z');
+  const endDate = new Date(nowIso);
+  const env = { MDN_SELF_FEISHU_USER_ID: 'ou_self_test' };
+
+  const mixed = await collectFeishuImChannel({
+    startDate,
+    endDate,
+    nowIso,
+    env,
+    execJson: async () => ({
+      ok: true,
+      data: {
+        messages: [
+          {
+            chat_id: 'oc_undated_mix',
+            chat_name: '暖哇交付群',
+            chat_type: 'group',
+            message_id: 'om_missing_ts',
+            create_time: '',
+            sender: { id: 'ou_other', name: '张总', sender_type: 'user' },
+            content: JSON.stringify({ text: '缺失时间戳的旧消息' }),
+          },
+          {
+            chat_id: 'oc_undated_mix',
+            chat_name: '暖哇交付群',
+            chat_type: 'group',
+            message_id: 'om_dated_latest',
+            create_time: '2026-12-09T04:00:00.000Z',
+            sender: { id: 'ou_other', name: '张总', sender_type: 'user' },
+            content: JSON.stringify({ text: '请尽快确认最终 SOW 报价单' }),
+          },
+        ],
+        has_more: false,
+      },
+    }),
+  });
+  assert.equal(mixed.items.length, 1);
+  assert.deepEqual(mixed.items[0].messages.map(m => m.id), ['om_missing_ts', 'om_dated_latest']);
+  assert.equal(mixed.items[0].occurredAt, '2026-12-09T04:00:00.000Z');
+  assert.equal(computeStableLatestRef(mixed.items[0]), 'om_dated_latest');
+
+  // When ALL messages lack timestamps, conv.occurredAt falls back to nowIso
+  const allUndated = await collectFeishuImChannel({
+    startDate,
+    endDate,
+    nowIso,
+    env,
+    execJson: async () => ({
+      ok: true,
+      data: {
+        messages: [
+          {
+            chat_id: 'oc_all_undated',
+            chat_name: '滴滴对接群',
+            chat_type: 'group',
+            message_id: 'om_u1',
+            sender: { id: 'ou_other', name: '李总', sender_type: 'user' },
+            content: JSON.stringify({ text: '无时间戳消息测试' }),
+          },
+        ],
+        has_more: false,
+      },
+    }),
+  });
+  assert.equal(allUndated.items.length, 1);
+  assert.equal(allUndated.items[0].occurredAt, nowIso);
+
+  // computeStableLatestRef honors message_id consistently with sortConversationMessages
+  assert.equal(
+    computeStableLatestRef({
+      messages: [
+        { message_id: 'om_from_msg_id_1', occurredAt: '2026-12-09T01:00:00Z', text: 'first' },
+        { message_id: 'om_from_msg_id_2', occurredAt: '2026-12-09T02:00:00Z', text: 'second' },
+      ],
+    }),
+    'om_from_msg_id_2',
+  );
 });

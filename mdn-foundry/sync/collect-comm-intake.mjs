@@ -226,14 +226,18 @@ function compareStrings(a, b) {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-function compareIsoTimestampsAsc(tsA, tsB) {
-  const sa = String(tsA ?? '');
-  const sb = String(tsB ?? '');
-  const msA = Date.parse(sa);
-  const msB = Date.parse(sb);
-  if (Number.isFinite(msA) && Number.isFinite(msB) && msA !== msB) {
+export function compareIsoTimestampsAsc(tsA, tsB) {
+  const sa = String(tsA ?? '').trim();
+  const sb = String(tsB ?? '').trim();
+  const msA = sa ? Date.parse(sa) : NaN;
+  const msB = sb ? Date.parse(sb) : NaN;
+  const validA = Number.isFinite(msA);
+  const validB = Number.isFinite(msB);
+  if (validA && validB) {
     return msA - msB;
   }
+  if (!validA && validB) return -1;
+  if (validA && !validB) return 1;
   return compareStrings(sa, sb);
 }
 
@@ -241,6 +245,14 @@ function extractRawContentComparable(rawContent) {
   if (typeof rawContent === 'string') return rawContent;
   if (rawContent && typeof rawContent === 'object') return stableJson(rawContent);
   return String(rawContent ?? '');
+}
+
+function extractMessageId(m) {
+  const primary = typeof m?.id === 'string' || typeof m?.id === 'number' ? String(m.id).trim() : '';
+  if (primary) return primary;
+  return typeof m?.message_id === 'string' || typeof m?.message_id === 'number'
+    ? String(m.message_id).trim()
+    : '';
 }
 
 export function sortConversationMessages(messages, fallbackIso = '') {
@@ -251,7 +263,7 @@ export function sortConversationMessages(messages, fallbackIso = '') {
       const occurredAt = fallbackIso
         ? normalizeIsoTimestamp(m.occurredAt, fallbackIso)
         : String(m.occurredAt ?? '');
-      const id = String(m.id ?? m.message_id ?? '').trim();
+      const id = extractMessageId(m);
       const text = String(m.text ?? '');
       return { msg: m, occurredAt, id, text };
     });
@@ -283,10 +295,7 @@ export function sortConversationMessages(messages, fallbackIso = '') {
 export function computeStableLatestRef(conv) {
   const sortedMsgs = sortConversationMessages(conv?.messages);
   const latestMsg = sortedMsgs[sortedMsgs.length - 1];
-  const rawId =
-    typeof latestMsg?.id === 'string' || typeof latestMsg?.id === 'number'
-      ? String(latestMsg.id).trim()
-      : '';
+  const rawId = extractMessageId(latestMsg);
   if (rawId && rawId !== 'msg' && rawId !== 'summary') {
     return rawId;
   }
@@ -1090,7 +1099,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
     const sortedDecorated = rawArr
       .map(m => ({
         m,
-        ts: normalizeIsoTimestamp(m.create_time, nowIso),
+        ts: normalizeIsoTimestamp(m.create_time, ''),
         id: String(m.message_id ?? m.id ?? '').trim(),
         contentKey: extractRawContentComparable(m.content),
       }))
@@ -1166,7 +1175,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
         sender: String(s.name || (isSelf ? '我方' : '对方')),
         senderId: sid,
         text,
-        occurredAt: normalizeIsoTimestamp(m.create_time, nowIso),
+        occurredAt: normalizeIsoTimestamp(m.create_time, ''),
         direction: isSelf ? 'outbound' : 'inbound',
       });
     }
@@ -1182,7 +1191,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
       channel: 'feishu_im',
       rawKey: `fs:${chatId}`,
       rawSourceRef: chatId,
-      occurredAt: msgs[msgs.length - 1].occurredAt,
+      occurredAt: msgs[msgs.length - 1].occurredAt || nowIso,
       direction: msgs.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound',
       peerName: displayName,
       partnerNames: partners,
@@ -2844,7 +2853,6 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
   const sortedMsgs = sortConversationMessages(conv.messages);
   const normalizedConv = { ...conv, messages: sortedMsgs };
   const digest = computeConversationDigest(normalizedConv);
-  const latestMsg = sortedMsgs[sortedMsgs.length - 1];
   const latestRef = computeStableLatestRef(normalizedConv);
   const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
 

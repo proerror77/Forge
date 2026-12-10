@@ -14,10 +14,12 @@
  *   - Strict infra-only default event filter (`gateway_unhealthy`, `gateway_unreachable`,
  *     `external_dispatch_failed`); routine CRM/SEO/GEO `machinery_notification` events are
  *     suppressed by default unless explicitly listed in `MDN_ALERT_ALLOWED_RULES`.
- *   - Best-effort mark-read (`read_process_notification`) for EVERY seen unread Machinery
- *     notification in `--apply` mode (both dispatched and suppressed).
+ *   - Best-effort mark-read (`read_process_notification`) for seen unread Machinery
+ *     notifications in `--apply` / `--seed-existing` mode when delivered, suppressed as
+ *     non-allowlisted routine/cooldown/daily-cap, or seeded — while preserving unread
+ *     status for allowlisted notifications that failed delivery or were deferred by run_cap.
  *   - 24h cooldown across 3 keys (exact key, object tuple, summary hash) + daily hard cap
- *     (default 10/day) + per-run cap (3/run) + 14-day state pruning.
+ *     (default 10/day) + per-run cap (3/run) + >=14-day (or cooldownMs) state pruning.
  *   - PersonalLife (:4781) health check strictly opt-in (`MDN_ALERT_CHECK_PERSONAL=1`).
  *
  * Usage:
@@ -35,8 +37,9 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_FEISHU_USER_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
 export const DEFAULT_DELIVERY_MODE = 'direct_feishu';
+export const MISSING_FEISHU_USER_ID_ERROR =
+  'MDN_ALERT_FEISHU_USER_ID or MDN_SELF_FEISHU_USER_ID is required for direct_feishu delivery';
 export const DEFAULT_ALLOWED_EVENT_TYPES = new Set([
   'gateway_unhealthy',
   'gateway_unreachable',
@@ -309,12 +312,24 @@ export function formatDirectFeishuAlertText(item) {
   return lines.join('\n');
 }
 
+export function resolveFeishuAlertUserId(explicitUserId, env = process.env) {
+  for (const candidate of [explicitUserId, env?.MDN_ALERT_FEISHU_USER_ID, env?.MDN_SELF_FEISHU_USER_ID]) {
+    const trimmed = String(candidate ?? '').trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
 export async function sendDirectFeishuAlert({
-  userId = process.env.MDN_ALERT_FEISHU_USER_ID || DEFAULT_FEISHU_USER_ID,
+  userId,
   text,
   idempotencyKey,
   env = process.env,
 }) {
+  const targetUserId = resolveFeishuAlertUserId(userId, env);
+  if (!targetUserId) {
+    throw new Error(MISSING_FEISHU_USER_ID_ERROR);
+  }
   const safeKey = String(idempotencyKey || buildFeishuIdempotencyKey('mdn-alert', text))
     .replace(/[^a-zA-Z0-9._-]/g, '_')
     .slice(0, 50);
@@ -323,7 +338,7 @@ export async function sendDirectFeishuAlert({
     [
       'im', '+messages-send',
       '--as', 'bot',
-      '--user-id', String(userId),
+      '--user-id', targetUserId,
       '--msg-type', 'text',
       '--content', JSON.stringify({ text: String(text ?? '') }),
       '--idempotency-key', safeKey,
@@ -580,7 +595,7 @@ export async function runDispatch(options = {}) {
   const seedOnly = Boolean(options.seedOnly);
   const rawMode = String(options.deliveryMode ?? env.MDN_ALERT_DELIVERY_MODE ?? DEFAULT_DELIVERY_MODE).trim().toLowerCase();
   const deliveryMode = rawMode === 'hermes_webhook' ? 'hermes_webhook' : 'direct_feishu';
-  const feishuUserId = String(options.feishuUserId ?? env.MDN_ALERT_FEISHU_USER_ID ?? DEFAULT_FEISHU_USER_ID).trim();
+  const feishuUserId = resolveFeishuAlertUserId(options.feishuUserId, env);
   const allowedRules = parseAllowedRules(options.allowedRules ?? env.MDN_ALERT_ALLOWED_RULES ?? '');
   const checkPersonal = options.checkPersonal !== undefined
     ? Boolean(options.checkPersonal)
@@ -613,15 +628,17 @@ export async function runDispatch(options = {}) {
       seeded: [],
       suppressed: [],
       markedRead: [],
+      retainedUnread: [],
       markReadErrors: [],
       dailyCapReached: false,
       errors: [],
     };
   }
 
-  // 2. Load & prune persisted state (14-day retention)
+  // 2. Load & prune persisted state (at least 14 days, or cooldownMs if longer)
   const rawState = loadJson(paths.statePath, { dispatched: {}, cooldowns: {}, dailyCounts: {} });
-  const state = pruneAlertState(rawState, nowMs, STATE_RETENTION_MS);
+  const retentionMs = Math.max(STATE_RETENTION_MS, cooldownMs);
+  const state = pruneAlertState(rawState, nowMs, retentionMs);
   // Separate working copy for dry-run so we never mutate persisted state during dry-run
   const workingState = {
     dispatched: { ...state.dispatched },
@@ -644,6 +661,7 @@ export async function runDispatch(options = {}) {
   const seeded = [];
   const suppressed = [];
   const errors = [];
+  const retainUnreadNotificationIds = new Set();
   let eligibleCount = 0;
   let sentToday = Number(workingState.dailyCounts[todayKey] || 0);
   let sentInRun = 0;
@@ -699,6 +717,9 @@ export async function runDispatch(options = {}) {
     }
 
     if (sentInRun >= maxPerRun) {
+      if (item.event_type === 'machinery_notification' && item.notificationId) {
+        retainUnreadNotificationIds.add(String(item.notificationId));
+      }
       suppressed.push({
         key: item.key,
         event_type: item.event_type,
@@ -736,8 +757,12 @@ export async function runDispatch(options = {}) {
           nowMs,
         });
       } else {
+        if (!feishuUserId) {
+          throw new Error(MISSING_FEISHU_USER_ID_ERROR);
+        }
         const text = formatDirectFeishuAlertText(item);
-        const idempotencyKey = buildFeishuIdempotencyKey('mdn-alert', `${item.key}|${todayKey}`);
+        const cooldownBucket = Math.floor(nowMs / Math.max(60_000, cooldownMs));
+        const idempotencyKey = buildFeishuIdempotencyKey('mdn-alert', `${item.key}|${todayKey}|b${cooldownBucket}`);
         result = await sendDirectFeishu({
           userId: feishuUserId,
           text,
@@ -773,6 +798,9 @@ export async function runDispatch(options = {}) {
         deliveryId: result?.deliveryId ?? null,
       });
     } catch (err) {
+      if (item.event_type === 'machinery_notification' && item.notificationId) {
+        retainUnreadNotificationIds.add(String(item.notificationId));
+      }
       errors.push({
         key: item.key,
         deliveryMode,
@@ -781,12 +809,15 @@ export async function runDispatch(options = {}) {
     }
   }
 
-  // 4. In --apply mode, best-effort mark EVERY seen unread machinery_notification as read
-  //    (both dispatched AND suppressed) so routine notifications never accumulate or re-fire.
+  // 4. In --apply / --seed-existing mode, best-effort mark seen unread machinery_notification
+  //    items as read EXCEPT allowlisted notifications that failed delivery or were deferred by run_cap
+  //    so undelivered critical alerts remain unread and retry on the next cycle.
   const markedRead = [];
   const markReadErrors = [];
-  if (apply && seenMachineryNotificationIds.length > 0) {
+  const retainedUnread = seenMachineryNotificationIds.filter(id => retainUnreadNotificationIds.has(id));
+  if ((apply || seedOnly) && seenMachineryNotificationIds.length > 0) {
     for (const notifId of seenMachineryNotificationIds) {
+      if (retainUnreadNotificationIds.has(notifId)) continue;
       try {
         const r = await fetchImpl(`${companyGw}/ontology/services/read_process_notification`, {
           method: 'POST',
@@ -833,6 +864,7 @@ export async function runDispatch(options = {}) {
     seeded,
     suppressed,
     markedRead,
+    retainedUnread,
     markReadErrors,
     errors,
   };

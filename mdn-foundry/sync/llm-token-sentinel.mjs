@@ -33,7 +33,8 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_FEISHU_USER_ID = 'ou_4b8ba6507b5ea5139fd994fe470d47e0';
+export const MISSING_FEISHU_USER_ID_ERROR =
+  'MDN_ALERT_FEISHU_USER_ID or MDN_SELF_FEISHU_USER_ID is required for direct_feishu delivery';
 export const DEFAULT_1H_MAX_CALLS = 50;
 export const DEFAULT_1H_MAX_TOKENS = 5_000_000;
 export const DEFAULT_ALERT_COOLDOWN_MS = 7_200_000; // 2 hours
@@ -244,13 +245,14 @@ function formatTokensCompact(count) {
   return String(n);
 }
 
-export function buildSentinelSummaryLine({ metrics1h, metrics24h, fuseActive }) {
+export function buildSentinelSummaryLine({ metrics1h, metrics24h, fuseActive, fuseCorrupt = false }) {
+  const fuseLabel = fuseActive ? (fuseCorrupt ? '已触发(熔断文件损坏)' : '已触发') : '正常';
   return (
     `24h LLM 用量摘要：DeepSeek ${metrics24h.deepseekCalls} 次调用 / ${formatTokensCompact(metrics24h.deepseekTokens)} tokens` +
     `（24h 总计 ${metrics24h.calls} 次 / ${formatTokensCompact(metrics24h.tokens)} tokens；` +
     `近1h ${metrics1h.calls} 次 / ${formatTokensCompact(metrics1h.tokens)} tokens；` +
     `Webhook 1h ${metrics1h.webhookCalls} 次 / ${formatTokensCompact(metrics1h.webhookTokens)} tokens；` +
-    `告警熔断=${fuseActive ? '已触发' : '正常'}）`
+    `告警熔断=${fuseLabel}）`
   );
 }
 
@@ -266,12 +268,24 @@ export function formatSentinelAlertText({ reason, metrics1h, metrics24h, autoFus
   return lines.join('\n');
 }
 
+export function resolveFeishuAlertUserId(explicitUserId, env = process.env) {
+  for (const candidate of [explicitUserId, env?.MDN_ALERT_FEISHU_USER_ID, env?.MDN_SELF_FEISHU_USER_ID]) {
+    const trimmed = String(candidate ?? '').trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
+}
+
 export async function sendSentinelFeishuAlert({
-  userId = process.env.MDN_ALERT_FEISHU_USER_ID || DEFAULT_FEISHU_USER_ID,
+  userId,
   text,
   idempotencyKey,
   env = process.env,
 }) {
+  const targetUserId = resolveFeishuAlertUserId(userId, env);
+  if (!targetUserId) {
+    throw new Error(MISSING_FEISHU_USER_ID_ERROR);
+  }
   const safeKey = String(idempotencyKey || `sentinel-${sha256Hex(text).slice(0, 32)}`)
     .replace(/[^a-zA-Z0-9._-]/g, '_')
     .slice(0, 50);
@@ -280,7 +294,7 @@ export async function sendSentinelFeishuAlert({
     [
       'im', '+messages-send',
       '--as', 'bot',
-      '--user-id', String(userId),
+      '--user-id', targetUserId,
       '--msg-type', 'text',
       '--content', JSON.stringify({ text: String(text ?? '') }),
       '--idempotency-key', safeKey,
@@ -332,15 +346,37 @@ function readAgentLogs(agentLogPath) {
   return { calls: deduped, sessionMap, logFilesRead };
 }
 
-function isFuseCurrentlyActive(fusePath, nowMs) {
-  if (!fusePath || !existsSync(fusePath)) return false;
-  const doc = loadJson(fusePath, null);
-  if (!doc || doc.fused !== true) return false;
-  if (doc.expiresAt) {
-    const expMs = Date.parse(String(doc.expiresAt));
-    if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+export function readFuseState(fusePath, nowMs = Date.now()) {
+  if (!fusePath || !existsSync(fusePath)) {
+    return { active: false, corrupt: false, reason: null, fusePath: fusePath ?? null };
   }
-  return true;
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(fusePath, 'utf8'));
+  } catch {
+    // Fail-closed: corrupt/unparseable fuse JSON halts dispatch, so report active=true!
+    return { active: true, corrupt: true, reason: 'corrupt_fuse_file', fusePath };
+  }
+  if (!doc || typeof doc !== 'object') {
+    return { active: true, corrupt: true, reason: 'corrupt_fuse_file', fusePath };
+  }
+  if (doc.fused !== true) {
+    return { active: false, corrupt: false, reason: null, fusePath };
+  }
+  if (doc.expiresAt !== undefined && doc.expiresAt !== null && String(doc.expiresAt).trim() !== '') {
+    const expMs = Date.parse(String(doc.expiresAt));
+    if (!Number.isFinite(expMs)) {
+      return { active: true, corrupt: true, reason: 'corrupt_fuse_file', fusePath };
+    }
+    if (expMs <= nowMs) {
+      return { active: false, corrupt: false, reason: 'expired', fusePath };
+    }
+  }
+  return { active: true, corrupt: false, reason: String(doc.reason || 'fused'), fusePath };
+}
+
+export function isFuseCurrentlyActive(fusePath, nowMs = Date.now()) {
+  return readFuseState(fusePath, nowMs);
 }
 
 export async function runTokenSentinel(options = {}) {
@@ -376,7 +412,7 @@ export async function runTokenSentinel(options = {}) {
     options.alertCooldownMs ?? env.MDN_SENTINEL_ALERT_COOLDOWN_MS,
     DEFAULT_ALERT_COOLDOWN_MS,
   );
-  const feishuUserId = String(options.feishuUserId ?? env.MDN_ALERT_FEISHU_USER_ID ?? DEFAULT_FEISHU_USER_ID).trim();
+  const feishuUserId = resolveFeishuAlertUserId(options.feishuUserId, env);
   const sendFeishu = options.sendFeishu ?? sendSentinelFeishuAlert;
 
   const { calls, logFilesRead } = readAgentLogs(paths.agentLogPath);
@@ -395,7 +431,7 @@ export async function runTokenSentinel(options = {}) {
 
   const webhookDominant =
     (metrics1h.tokens > 0 && metrics1h.webhookTokens >= metrics1h.tokens * 0.5) ||
-    metrics1h.webhookCalls >= Math.ceil(maxCalls1h * 0.5);
+    (metrics1h.webhookCalls > 0 && metrics1h.webhookCalls >= Math.max(1, Math.ceil(maxCalls1h * 0.5)));
 
   const prevSentinelState = loadJson(paths.statePath, {});
   const lastAlertMs = typeof prevSentinelState?.lastAlertMs === 'number'
@@ -429,6 +465,9 @@ export async function runTokenSentinel(options = {}) {
         const cooldownBucket = alertCooldownMs > 0 ? Math.floor(nowMs / alertCooldownMs) : nowMs;
         const idempotencyKey = `sentinel-${sha256Hex(`${cooldownBucket}|${reason}`).slice(0, 32)}`.slice(0, 50);
         try {
+          if (!feishuUserId) {
+            throw new Error(MISSING_FEISHU_USER_ID_ERROR);
+          }
           const res = await sendFeishu({
             userId: feishuUserId,
             text,
@@ -451,8 +490,16 @@ export async function runTokenSentinel(options = {}) {
     }
   }
 
-  const fuseActive = autoFused || isFuseCurrentlyActive(paths.fusePath, nowMs);
-  const summaryLine = buildSentinelSummaryLine({ metrics1h, metrics24h, fuseActive });
+  const fuseState = autoFused
+    ? { active: true, corrupt: false, reason, fusePath: paths.fusePath }
+    : readFuseState(paths.fusePath, nowMs);
+  const fuseActive = fuseState.active;
+  const summaryLine = buildSentinelSummaryLine({
+    metrics1h,
+    metrics24h,
+    fuseActive,
+    fuseCorrupt: fuseState.corrupt,
+  });
 
   const report = {
     status: alertError ? 'partial' : (triggered ? 'alert' : 'ok'),
@@ -468,6 +515,8 @@ export async function runTokenSentinel(options = {}) {
     reason,
     webhookDominant,
     fuseActive,
+    fuseCorrupt: fuseState.corrupt,
+    fuseReason: fuseState.reason,
     autoFused,
     wouldAutoFuse: Boolean(triggered && webhookDominant),
     alertSent,

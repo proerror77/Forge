@@ -6,8 +6,13 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  MISSING_FEISHU_USER_ID_ERROR,
+  isFuseCurrentlyActive,
   parseHermesAgentLogText,
+  readFuseState as readSentinelFuseState,
+  resolveFeishuAlertUserId,
   runTokenSentinel,
+  sendSentinelFeishuAlert,
   summarizeWindowMetrics,
 } from './llm-token-sentinel.mjs';
 import { readFuseState } from './dispatch-machinery-to-hermes.mjs';
@@ -108,6 +113,8 @@ test('runTokenSentinel triggers auto-fuse + cooldown Feishu alert on webhook cal
       apply: true,
       nowMs,
       paths,
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       sendFeishu: async args => {
         assert.ok(args.idempotencyKey.length <= 50);
         sentAlerts.push(args);
@@ -141,6 +148,8 @@ test('runTokenSentinel triggers auto-fuse + cooldown Feishu alert on webhook cal
       apply: true,
       nowMs: nowMs + 60_000,
       paths,
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       sendFeishu: async args => {
         sentAlerts.push(args);
         return { deliveryId: args.idempotencyKey };
@@ -177,6 +186,8 @@ test('runTokenSentinel triggers on >5M tokens/1h for non-webhook interactive tra
       apply: true,
       nowMs,
       paths,
+      feishuUserId: 'ou_test_recipient',
+      env: {},
       sendFeishu: async args => {
         sentAlerts.push(args);
         return { deliveryId: args.idempotencyKey };
@@ -234,6 +245,7 @@ test('CLI --summary and --unfuse work cleanly in isolated env, and plist templat
     const plistPath = join(DEPLOY_DIR, 'com.mandonothing.mdn-company.llm-token-sentinel.plist.template');
     const plistXml = readFileSync(plistPath, 'utf8');
     assert.match(plistXml, /<string>com\.mandonothing\.mdn-company\.llm-token-sentinel<\/string>/);
+    assert.match(plistXml, /<key>MDN_SELF_FEISHU_USER_ID<\/key>\s*<string>__MDN_SELF_FEISHU_USER_ID__<\/string>/);
     assert.match(plistXml, /<key>StartInterval<\/key>\s*<integer>1800<\/integer>/);
     assert.match(plistXml, /<key>RunAtLoad<\/key>\s*<true\/>/);
     assert.match(plistXml, /<string>__NODE_BIN__<\/string>\s*<string>__SCRIPT_PATH__<\/string>\s*<string>--apply<\/string>/);
@@ -244,6 +256,69 @@ test('CLI --summary and --unfuse work cleanly in isolated env, and plist templat
     const ctlContent = readFileSync(ctlPath, 'utf8');
     assert.match(ctlContent, /token-sentinel\)/);
     assert.match(ctlContent, /llm-token-sentinel\.mjs" \$\{1\+"\$@"\}/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-1: readFuseState / isFuseCurrentlyActive fail CLOSED on corrupt fuse JSON so --summary reports fuseActive=true', async () => {
+  const { dir, paths } = makeTempEnv();
+  try {
+    const nowMs = new Date(2026, 11, 10, 9, 30, 0, 0).getTime();
+    writeFileSync(paths.fusePath, '{not valid json', { mode: 0o600 });
+
+    const st = readSentinelFuseState(paths.fusePath, nowMs);
+    assert.equal(st.active, true);
+    assert.equal(st.corrupt, true);
+    assert.equal(st.reason, 'corrupt_fuse_file');
+    assert.deepEqual(isFuseCurrentlyActive(paths.fusePath, nowMs), st);
+
+    const summaryReport = await runTokenSentinel({ summary: true, nowMs, paths, env: {} });
+    assert.equal(summaryReport.fuseActive, true);
+    assert.equal(summaryReport.fuseCorrupt, true);
+    assert.equal(summaryReport.fuseReason, 'corrupt_fuse_file');
+    assert.match(summaryReport.summaryLine, /告警熔断=已触发/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2-3 & P2-5: sentinel requires MDN_ALERT_FEISHU_USER_ID or MDN_SELF_FEISHU_USER_ID and never vacuously triggers webhookDominant when maxCalls1h=0', async () => {
+  const { dir, paths } = makeTempEnv();
+  try {
+    assert.equal(resolveFeishuAlertUserId(undefined, {}), '');
+    assert.equal(resolveFeishuAlertUserId(undefined, { MDN_SELF_FEISHU_USER_ID: 'ou_self_only' }), 'ou_self_only');
+    await assert.rejects(
+      () => sendSentinelFeishuAlert({ text: 'spike', env: {} }),
+      new RegExp(MISSING_FEISHU_USER_ID_ERROR.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+
+    const nowMs = new Date(2026, 11, 10, 10, 30, 0, 0).getTime();
+    // 1 non-webhook CLI call with 0 tokens and maxCalls1h=0: triggered=true, webhookCalls=0 -> webhookDominant MUST be false!
+    const lines = [
+      `${fmtLocalLogTs(nowMs - 5 * 60_000)} INFO [sess_cli_zero] agent.turn_context: session=sess_cli_zero platform=cli`,
+      `${fmtLocalLogTs(nowMs - 4 * 60_000)} INFO [sess_cli_zero] agent.conversation_loop: API call #1: model=deepseek-chat provider=deepseek in=0 out=0 total=0`,
+    ];
+    writeFileSync(paths.agentLogPath, lines.join('\n') + '\n', 'utf8');
+
+    const rNoUid = await runTokenSentinel({
+      apply: true,
+      maxCalls1h: 0,
+      nowMs,
+      paths,
+      env: {},
+      sendFeishu: async () => {
+        throw new Error('should fail before invoking sendFeishu');
+      },
+    });
+
+    assert.equal(rNoUid.triggered, true);
+    assert.equal(rNoUid.webhookDominant, false, 'webhookDominant MUST NOT be vacuously true when maxCalls1h=0 and webhookCalls=0');
+    assert.equal(rNoUid.autoFused, false);
+    assert.equal(existsSync(paths.fusePath), false);
+    assert.equal(rNoUid.alertSent, false);
+    assert.equal(rNoUid.alertError, MISSING_FEISHU_USER_ID_ERROR);
+    assert.equal(existsSync(paths.statePath), false, 'Cooldown state must not be recorded on missing-user-id error');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
