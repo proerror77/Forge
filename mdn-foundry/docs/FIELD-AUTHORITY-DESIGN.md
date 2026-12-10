@@ -1,6 +1,6 @@
 # MDNCompany 字段权威设计（第二批）
 
-- 状态：设计稿，待负责人审阅
+- 状态：已批准（2026-12-11）；实施计划见 [FIELD-AUTHORITY-PLAN.md](FIELD-AUTHORITY-PLAN.md)
 - 日期：2026-12-11
 - 适用：MDNCompany 0.8.1，Forge `mdn-foundry/`，基线 `origin/main` `4ff7f1d`
 - 关联：外部本体评审第二批“业务规范”；[ADR-001](CRM-INTEGRATION-ADR.md) §4.2、§5；MDN-Foundry PR #99
@@ -166,7 +166,7 @@ ADR-001 已按对象规定了单一写入方，并禁止“最后写入静默覆
 
 ### 6.6 规则放在哪里，怎样执行
 
-- **规则文件** `mdn-foundry/ontology/field-authority.mjs`，按对象列出：代表什么、身份规则（ID 格式）、来源对象判定、各字段负责方。
+- **规则位置。** 规则写在 `implementation.mjs` 的“字段权威规则”区段（原定 `mdn-foundry/ontology/field-authority.mjs`，原因见第 10 节）。规则按对象列出：代表什么、身份规则（ID 格式）、来源对象判定、各字段负责方。
 - **安装配置。** 所有设置策略的部署脚本（目前是 `setup-local-resident.mjs` 和 `activate-v080-seo-geo.mjs`）改为调用同一个函数。这个函数从规则推导每类对象的完整策略（默认策略、字段策略、来源优先级），每次都传完整映射。
 - **编辑操作。** 受影响的编辑函数读取规则，对来源对象拒绝修改来源字段。商机按调用者身份区分 CRM 同步和其他写入。
 - **自动检查** `mdn-foundry/test/field-authority.test.mjs`：
@@ -217,3 +217,38 @@ ADR-001 已按对象规定了单一写入方，并禁止“最后写入静默覆
 8. `MergeOrganizations` 不改写 CRM 目标组织的别名。
 9. 切换后来源字段用 `latest_value`，只用来让历史人工值让位于来源的新值。上线前先导出这些人工值，由负责人逐条决定保留还是放弃。
 10. 采集脚本保留把线上对象写回 CSV 的做法，只去掉写回其他来源负责的字段。
+
+## 10. 计划阶段的补充（2026-12-11）
+
+写实施计划时又核对了一遍全部写入路径，下面是新发现和处理办法。标 ★ 的几条会改变行为，交负责人复核。
+
+**新发现的写入冲突，按 6.1 归类**
+
+| 位置 | 情况 | 处理 |
+|---|---|---|
+| `DismissCommunicationIntake` | 驳回线索时，会改写采集给出的 `relationshipClass`、`sellerSide`、`actionableSales` | 归 `initial`：采集给起始值，MDN 驳回后以 MDN 为准 |
+| 日历外发回执 | 还会写 `externalCalendarProvider` | 归 `initial`，与 `externalCalendarEventId` 相同 |
+| ★ `ConfirmWebPageDeployment` | 回读确认时写 WebPage 的 `deployedSha`，站点巡检也写这个字段 | 归站点巡检，页面上显示线上实际部署的 SHA。该操作只写 GrowthHypothesis 和回读证据。确认后到下一次巡检之前，页面仍显示旧 SHA |
+| `RegisterWebPage` | MDN 也能登记 WebPage | 允许登记，之后由两个数据源接管 |
+| `MergeOrganizations` | 除了别名，还会改目标组织的 `orgRole`、`partnerType`、`partnerStatus`、`cooperationMode`、`notes` | 目标是 CRM 组织时，不改这些字段 |
+| ★ CRM 组织同步 | 同步时把 MDN 人工升级的 `orgRole` 和 MDN 添加的别名写进 CRM 数据行 | 去掉这两项，CRM 数据行只反映 CRM 本身。上线前的核对清单要包括这类差异，可从 `sync-crm-state.mjs` 的预演结果看到 |
+| `sync-schedules.mjs` | 改期时先调用已在 v0.7.0 下线的 `RecordCompanyScheduleEvent` 修改 MDN 中的时间；取消时把原因追加到议程 | 改期只发送日历更新，由新的改期操作决定是否需要审批；取消只改状态 |
+
+**实现方式的调整**
+
+1. **规则位置。** 安装包只带 `implementation.mjs` 一个文件，它不能引用仓库里的其他模块。所以规则写在 `implementation.mjs` 的“字段权威规则”区段，不另建 `ontology/field-authority.mjs`。
+2. **拦截位置。** 拦截放在注册处：所有编辑函数统一经过一层守卫，以后新写的函数也自动受约束，Scenario 评估中同样生效。
+3. **CRM 同步的识别。** 运行身份是 `crm-sync-ingest`，并且调用的是 `RecordOpportunity`、`UpdateOpportunityDetails`、`AdvanceOpportunityStage`、`LinkCrmRelationships` 之一。同一身份触发的其他自动化（例如商务信号写下一步）按 MDN 写入处理。同步匹配到 MDN 登记的商机时跳过，不覆盖。
+4. ★ **巡检给的 `indexStatus`。** 原定巡检给 `unmeasured`，但 `unmeasured` 已被“GSC 授权失效”告警规则用作筛选条件，所以改为 `unknown`。
+5. ★ **地点和议程。** 飞书日历的更新命令不支持修改地点。MDN 的改期只发送新的时间，可附带标题和说明；地点和议程请直接在日历中修改，在 MDN 中修改会被拒绝，并提示到日历中修改。
+6. **是否有外部参会人。** 行程数据里没有参会人名单，所以按保守规则判断：只有行程类型是内部会议、差旅或里程碑截止，并且没有关联组织时，才自动执行；其余情况一律先审批。没有对应日历事件的行程，拒绝改期并说明原因。
+7. **合并后的名称。** 新增 MDN 字段 `mergedAliases`，记录合并进来的名称。按名称匹配组织的 7 处脚本统一改用同一个读取函数，同时读取 `aliases` 和 `mergedAliases`。
+8. **会后跟进摘要。** 新字段名为 `followThroughSummary`。
+9. **策略切换。** 新增上线脚本 `deploy/apply-field-authority.mjs`。默认只读，导出存有人工值的字段清单；加 `--apply` 才切换策略、安装对账规则并补全存量链接。现有部署脚本继续设置原来的策略，但每次都传完整映射。激活脚本不再通过 HTTP 设置 WebPage 的策略：本机引擎的 HTTP 接口不接受字段级映射，调用一次就会把它们清空。
+10. **未解析的 ID。** 记在对账操作的返回结果里，随操作记录保存，不新增字段。
+
+**已确认的事实**
+
+- 管道每次运行都以运行时间作为观测时间，来源值没有变化时观测时间也会刷新。所以切换策略后，历史人工值会在下一次同步时让位于来源值，不需要另外清理。
+- 引擎按数据源的 apiName 记录来源，所以来源优先级直接写数据源名。
+- GSC 在 `NEUTRAL` 判定下检测到 noindex 时，会映射为 `noindex_intended`。
