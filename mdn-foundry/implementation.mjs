@@ -1521,6 +1521,12 @@ async function resolveFirstLinkedRef(graph, subject, navName) {
   }
 }
 
+// Foundry sets this flag for both direct and orchestrated Actions. Standalone
+// callers of the edit helpers keep their existing callback results.
+function isFoundryAction(context) {
+  return typeof context.directAction === 'boolean';
+}
+
 function triageBlockedCommitment({
   commitment,
   defaultProject,
@@ -1601,6 +1607,7 @@ function triageBlockedCommitment({
       ownerRef && { type: 'DecisionDeciderPerson', from: decision, to: ownerRef },
     ]);
 
+    if (isFoundryAction(context)) return commitment;
     return {
       commitmentId: commitment.id,
       projectId: projectRef?.id ?? null,
@@ -1691,6 +1698,7 @@ function runOpportunityQualificationPlaybook({
       ownerRef && { type: 'EvidenceSalesOwner', from: evidence, to: ownerRef },
     ]);
 
+    if (isFoundryAction(context)) return opportunity;
     return {
       opportunityId: opportunity.id,
       projectId: projectRef?.id ?? null,
@@ -6735,6 +6743,8 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
   };
 }
 
+const AIP_TOOL_NUDGE = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
+
 export function resolveSystemPromptForWorkflow(promptText) {
   const text = String(promptText ?? '');
   if (text.includes('GetMeetingFollowThroughContext') || text.includes('ProposePostMeetingFollowThrough')) {
@@ -6772,7 +6782,7 @@ export function resolveSystemPromptForWorkflow(promptText) {
   return {
     workflowKey: 'unmapped',
     systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
-    nudge: '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。',
+    nudge: AIP_TOOL_NUDGE,
   };
 }
 
@@ -6801,6 +6811,14 @@ function defaultPromptProvenanceLogger(entry) {
   }
 }
 
+const AIP_MODEL_IDENTIFIER = /^[A-Za-z0-9_.:/-]{1,160}$/;
+
+function hasExactKeys(value, keys, optionalKeys = []) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && keys.every(key => Object.prototype.propertyIsEnumerable.call(value, key))
+    && Object.keys(value).every(key => keys.includes(key) || optionalKeys.includes(key));
+}
+
 export function createDeepSeekAgentDriver(driverOptions = {}) {
   const cfg = resolveAipDriverConfig();
   const promptLoader = driverOptions.promptLoader ?? createPromotedPromptLoader();
@@ -6815,9 +6833,124 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
   const provenanceHistory = [];
   let lastProvenance = null;
 
+  // Advertise the one destination installed for this driver. The configured route
+  // keeps that transport for the entire session, independently of the legacy env reads.
+  const supportedModels = Object.freeze(
+    cfg.apiKey && AIP_MODEL_IDENTIFIER.test(cfg.provider) && AIP_MODEL_IDENTIFIER.test(cfg.model)
+      ? [Object.freeze({ provider: cfg.provider, name: cfg.model })]
+      : [],
+  );
+
+  async function runSession(prompt, tools, signal, liveCfg, systemPrompt, nudge, authorizeSend) {
+    const openAiTools = [...tools.entries()].map(([toolName, toolDef]) => ({
+      type: 'function',
+      function: {
+        name: toolName,
+        description: toolDef.description,
+        parameters: COGNITIVE_TOOL_JSON_SCHEMAS[toolName] ?? {
+          type: 'object',
+          additionalProperties: true,
+        },
+      },
+    }));
+
+    const messages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: prompt },
+    ];
+
+    const endpoint = `${liveCfg.baseUrl}/chat/completions`;
+    const maxTurns = Math.max(4, Math.min(20, Number(process.env.MDN_AIP_MAX_TURNS ?? 10) || 10));
+    for (let turn = 0; turn < maxTurns; turn += 1) {
+      signal?.throwIfAborted?.();
+      const request = {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${liveCfg.apiKey}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: liveCfg.model,
+          messages,
+          tools: openAiTools,
+          tool_choice: 'auto',
+          temperature: 0.1,
+        }),
+        signal,
+        // A redirect would send again without another authorization check.
+        ...(authorizeSend ? { redirect: 'error' } : {}),
+      };
+      if (authorizeSend) await authorizeSend();
+      const res = await fetch(endpoint, request);
+      if (!res.ok) {
+        if (authorizeSend) {
+          await res.body?.cancel().catch(() => {});
+          throw new Error(`DeepSeek AIP API HTTP ${res.status}`);
+        }
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`DeepSeek AIP API HTTP ${res.status}: ${errBody.slice(0, 300)}`);
+      }
+      const payload = await res.json().catch(error => {
+        if (authorizeSend) throw new Error('DeepSeek AIP API returned invalid JSON');
+        throw error;
+      });
+      const message = payload?.choices?.[0]?.message;
+      if (!message) {
+        throw new Error('DeepSeek AIP API returned empty completion message');
+      }
+
+      const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+      messages.push({
+        role: 'assistant',
+        content: message.content ?? null,
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      });
+
+      if (toolCalls.length === 0) {
+        if (turn < maxTurns - 1) {
+          messages.push({
+            role: 'user',
+            content: nudge,
+          });
+          continue;
+        }
+        return;
+      }
+
+      // Cognitive tools MUST execute sequentially (Foundry rejects concurrent cognitive tool calls)
+      for (const call of toolCalls) {
+        signal?.throwIfAborted?.();
+        const toolName = call?.function?.name;
+        const tool = tools.get(toolName);
+        let parsedArgs = {};
+        let toolResult;
+        if (!tool) {
+          toolResult = { error: `Unknown tool: ${toolName}` };
+        } else {
+          try {
+            const rawArgs = call?.function?.arguments;
+            parsedArgs = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : {};
+            toolResult = await tool.invoke(parsedArgs);
+          } catch (err) {
+            toolResult = { error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+        if (toolResult && typeof toolResult === 'object' && toolResult.completed === true) {
+          return;
+        }
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          content: JSON.stringify(toolResult ?? null),
+        });
+      }
+    }
+  }
+
   return {
     provider: cfg.provider,
     model: cfg.model,
+    supportedModels,
     promptLoader,
     get lastPromptProvenance() {
       return lastProvenance;
@@ -6825,26 +6958,15 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
     getPromptProvenanceHistory() {
       return [...provenanceHistory];
     },
-    async run(prompt, tools, signal) {
+    async run(prompt, tools, signal, configuration) {
       signal?.throwIfAborted?.();
+      if (configuration !== undefined) throw new Error('Configured Workflow requires runConfigured');
       const liveCfg = resolveAipDriverConfig();
       if (!liveCfg.apiKey) {
         throw new Error(
           'Missing DeepSeek API key for MDNCompany AIP AgentDriver (set MDN_AIP_API_KEY / DEEPSEEK_API_KEY in ~/.mdn-company/env or ~/.hermes/.env)',
         );
       }
-
-      const openAiTools = [...tools.entries()].map(([toolName, toolDef]) => ({
-        type: 'function',
-        function: {
-          name: toolName,
-          description: toolDef.description,
-          parameters: COGNITIVE_TOOL_JSON_SCHEMAS[toolName] ?? {
-            type: 'object',
-            additionalProperties: true,
-          },
-        },
-      }));
 
       const { systemPrompt, nudge, provenance } = await resolveEffectiveSystemPromptForWorkflow(
         prompt,
@@ -6854,6 +6976,7 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
 
       const provenanceRecord = Object.freeze({
         ...provenance,
+        legacy_prompt_mapping: true,
         model: liveCfg.model,
         resolvedAt: new Date().toISOString(),
       });
@@ -6873,85 +6996,27 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
         logger(provenanceRecord);
       }
 
-      const messages = [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: prompt },
-      ];
-
-      const maxTurns = Math.max(4, Math.min(20, Number(process.env.MDN_AIP_MAX_TURNS ?? 10) || 10));
-      for (let turn = 0; turn < maxTurns; turn += 1) {
-        signal?.throwIfAborted?.();
-        const res = await fetch(`${liveCfg.baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${liveCfg.apiKey}`,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: liveCfg.model,
-            messages,
-            tools: openAiTools,
-            tool_choice: 'auto',
-            temperature: 0.1,
-          }),
-          signal,
-        });
-        if (!res.ok) {
-          const errBody = await res.text().catch(() => '');
-          throw new Error(`DeepSeek AIP API HTTP ${res.status}: ${errBody.slice(0, 300)}`);
-        }
-        const payload = await res.json();
-        const message = payload?.choices?.[0]?.message;
-        if (!message) {
-          throw new Error('DeepSeek AIP API returned empty completion message');
-        }
-
-        const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-        messages.push({
-          role: 'assistant',
-          content: message.content ?? null,
-          ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-        });
-
-        if (toolCalls.length === 0) {
-          if (turn < maxTurns - 1) {
-            messages.push({
-              role: 'user',
-              content: nudge,
-            });
-            continue;
-          }
-          return;
-        }
-
-        // Cognitive tools MUST execute sequentially (Foundry rejects concurrent cognitive tool calls)
-        for (const call of toolCalls) {
-          signal?.throwIfAborted?.();
-          const toolName = call?.function?.name;
-          const tool = tools.get(toolName);
-          let parsedArgs = {};
-          let toolResult;
-          if (!tool) {
-            toolResult = { error: `Unknown tool: ${toolName}` };
-          } else {
-            try {
-              const rawArgs = call?.function?.arguments;
-              parsedArgs = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : {};
-              toolResult = await tool.invoke(parsedArgs);
-            } catch (err) {
-              toolResult = { error: err instanceof Error ? err.message : String(err) };
-            }
-          }
-          if (toolResult && typeof toolResult === 'object' && toolResult.completed === true) {
-            return;
-          }
-          messages.push({
-            role: 'tool',
-            tool_call_id: call.id,
-            content: JSON.stringify(toolResult ?? null),
-          });
-        }
+      await runSession(prompt, tools, signal, liveCfg, systemPrompt, nudge);
+    },
+    async runConfigured(prompt, tools, signal, configuration, authorizeSend) {
+      signal?.throwIfAborted?.();
+      if (typeof authorizeSend !== 'function') throw new Error('Configured Workflow requires send authorization');
+      if (!hasExactKeys(configuration, ['model', 'systemPrompt', 'workflow'], ['noToolReminder'])
+        || !hasExactKeys(configuration.model, ['provider', 'name'])
+        || typeof configuration.systemPrompt !== 'string' || !configuration.systemPrompt.trim()
+        || !hasExactKeys(configuration.workflow, ['id', 'revision', 'step'])
+        || typeof configuration.workflow.id !== 'string' || !configuration.workflow.id.trim()
+        || !Number.isSafeInteger(configuration.workflow.revision) || configuration.workflow.revision < 1
+        || typeof configuration.workflow.step !== 'string' || !configuration.workflow.step.trim()) {
+        throw new Error('Invalid configured Workflow model session');
       }
+      const reminder = Object.hasOwn(configuration, 'noToolReminder') ? configuration.noToolReminder : AIP_TOOL_NUDGE;
+      if (typeof reminder !== 'string' || !/\S/.test(reminder)) throw new Error('Invalid configured Workflow model session');
+      const { provider, name } = configuration.model;
+      if (!supportedModels.some(model => model.provider === provider && model.name === name)) {
+        throw new Error('Installed DeepSeek driver does not support the configured Workflow model');
+      }
+      await runSession(prompt, tools, signal, cfg, configuration.systemPrompt, reminder, authorizeSend);
     },
   };
 }
@@ -7771,7 +7836,14 @@ function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason
 function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, project, blockedTarget, blockerOwnerPerson }, context) {
   const depId = (dependencyId || 'dep-gsc-oauth').slice(0, 80);
   const depRef = ref('Dependency', depId);
+  const receipt = isFoundryAction(context) ? depRef : undefined;
   return context.edit(depRef, async graph => {
+    // Optional references are checked under the Action's write transaction
+    // when supplied, including when the existing Dependency needs no new links.
+    if (receipt) {
+      if (project) await graph.read(project);
+      if (blockerOwnerPerson) await graph.read(blockerOwnerPerson);
+    }
     const existing = await readIfExists(graph, depRef);
     const ts = nowIso(context);
     const detail = `[${pipelineName}] ${reason}`.slice(0, 2000);
@@ -7782,7 +7854,7 @@ function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, projec
         reason: detail,
         occurredAt: ts,
       }));
-      return;
+      return receipt;
     }
     await graph.create(depRef, withCreateTimestamps({
       id: depId,
@@ -7803,6 +7875,7 @@ function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, projec
       project && { type: 'DependencyProject', from: depRef, to: project },
       blockerOwnerPerson && { type: 'DependencyBlockerOwnerPerson', from: depRef, to: blockerOwnerPerson },
     ]);
+    return receipt;
   });
 }
 
