@@ -26,6 +26,7 @@ import {
   selectActiveProductionRelease,
   stripConflictingRawJsonDirectives,
 } from '../evolve/promoted-prompt-loader.mjs';
+import { SEO_GEO_WORKFLOWS } from '../deploy/activate-v080-seo-geo.mjs';
 import { scanFilesForLeakage, scanSensitiveLeakage } from '../evolve/pii-guard.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -654,37 +655,69 @@ test('resolvePromotedPromptConfig prioritizes least-privilege read token over ad
   assert.equal(cfg2.rawBaseUrl, 'http://localhost:8787');
 });
 
-test('createDeepSeekAgentDriver consumes composed promoted prompt, executes tools, records non-sensitive provenance, and preserves sync resolveSystemPromptForWorkflow', async () => {
+test('Phase 1 driver baseline preserves promoted and inline routing, model and provenance', async (t) => {
   // Sync export remains intact
   const syncBase = resolveSystemPromptForWorkflow('Use GetCommunicationIntakeContext');
   assert.equal(syncBase.workflowKey, 'consultation');
   assert.equal(syncBase.systemPrompt, AIP_CONSULTATION_SYSTEM_PROMPT);
 
-  const agentId = DEFAULT_PROMOTED_AGENT_IDS.consultation;
-  const relId = '1bab2970-1d9e-4996-8dc1-5d00fd69988e';
-  const verId = 'b1ca40ac-8145-4bd2-bba6-55cbc4f60840';
-  const digest = 'sha256:6c3a5aaf3c1fa23df8f7337b2b1f9c1a6f0413e39a2337690b1ce9c024ca283a';
+  // These digests freeze the system messages sent by the legacy driver for synthetic inputs.
+  const fixtures = [
+    {
+      workflow: 'AipCommunicationIntakeConsultationWorkflow',
+      key: 'consultation',
+      type: 'CommunicationIntake',
+      goal: 'Use GetCommunicationIntakeContext then ProposeCommunicationIntakeConsultation.',
+      inlineDigest: 'sha256:b0508f1707827ad23d830a6355a8febc5961a7d794e532f963aef893e1f02912',
+      promoted: SAMPLE_PROMOTED_CONSULTATION_PROMPT,
+      promotedDigest: 'sha256:d2984042ba937a8c1332405d15add932123cd7fb09ac8e8bde9818f76ed012b8',
+      releaseId: '00000000-0000-4000-8000-000000000001',
+      versionId: '00000000-0000-4000-8000-000000000002',
+    },
+    {
+      workflow: 'OutreachFollowUpProposalWorkflow',
+      key: 'outreach',
+      type: 'OutreachThread',
+      goal: 'Use GetOutreachFollowUpContext then ProposeOutreachFollowUp.',
+      inlineDigest: 'sha256:f615b595774e8926779b8285eb8ac53b61c94588e743bbdbca7396999a190da3',
+      promoted: SAMPLE_PROMOTED_OUTREACH_PROMPT,
+      promotedDigest: 'sha256:781c58a003efe1e9450583365145565dc1a392f2c280221ff75f02e751ed2f19',
+      releaseId: '00000000-0000-4000-8000-000000000003',
+      versionId: '00000000-0000-4000-8000-000000000004',
+    },
+    {
+      workflow: 'ExternalDistributionProposalWorkflow',
+      key: 'unmapped',
+      type: 'WebPage',
+      goal: SEO_GEO_WORKFLOWS.find(({ name }) => name === 'ExternalDistributionProposalWorkflow').proposal.goal,
+      inlineDigest: 'sha256:b0508f1707827ad23d830a6355a8febc5961a7d794e532f963aef893e1f02912',
+    },
+  ];
+  const digest = sha256('synthetic-candidate');
 
   const agentsMock = await startMockAgentsServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
-    if (req.url === `/api/agents/${agentId}/releases`) {
-      res.end(
-        JSON.stringify([
-          {
-            id: relId,
-            agent_version_id: verId,
-            status: 'promoted',
-            environment: 'production',
-            promoted_at: '2026-12-09T18:13:49.911743Z',
-            candidate_digest: digest,
-          },
-        ]),
-      );
-      return;
+    for (const fixture of fixtures.filter(({ promoted }) => promoted)) {
+      const agentId = DEFAULT_PROMOTED_AGENT_IDS[fixture.key];
+      if (req.url === `/api/agents/${agentId}/releases`) {
+        res.end(JSON.stringify([{
+          id: fixture.releaseId,
+          agent_version_id: fixture.versionId,
+          status: 'promoted',
+          environment: 'production',
+          candidate_digest: digest,
+        }]));
+        return;
+      }
+      if (req.url === `/api/agents/${agentId}/versions`) {
+        // The overlay's model differs from the installed driver's default.
+        res.end(JSON.stringify([{
+          id: fixture.versionId, version: 2, model: 'deepseek-chat', system_prompt: fixture.promoted,
+        }]));
+        return;
+      }
     }
-    if (req.url === `/api/agents/${agentId}/versions`) {
-      res.end(JSON.stringify([{ id: verId, version: 3, model: 'deepseek-chat', system_prompt: SAMPLE_PROMOTED_CONSULTATION_PROMPT }]));
-    }
+    res.writeHead(404).end();
   });
 
   const capturedLlmBodies = [];
@@ -718,10 +751,14 @@ test('createDeepSeekAgentDriver consumes composed promoted prompt, executes tool
     MDN_AIP_BASE_URL: process.env.MDN_AIP_BASE_URL,
     MDN_AIP_API_KEY: process.env.MDN_AIP_API_KEY,
     MDN_AIP_MODEL: process.env.MDN_AIP_MODEL,
+    MDN_DEEPSEEK_MODEL: process.env.MDN_DEEPSEEK_MODEL,
+    MDN_AIP_PROVIDER: process.env.MDN_AIP_PROVIDER,
   };
   process.env.MDN_AIP_BASE_URL = `http://127.0.0.1:${llmPort}/v1`;
   process.env.MDN_AIP_API_KEY = 'synthetic-deepseek-key';
-  process.env.MDN_AIP_MODEL = 'deepseek-flash';
+  delete process.env.MDN_AIP_MODEL;
+  delete process.env.MDN_DEEPSEEK_MODEL;
+  delete process.env.MDN_AIP_PROVIDER;
 
   try {
     const observed = [];
@@ -730,52 +767,93 @@ test('createDeepSeekAgentDriver consumes composed promoted prompt, executes tool
       baseUrl: agentsMock.baseUrl,
       token: 'synthetic-agents-token',
       tenantId: 'tenant-test',
+      env: {},
       envFile: null,
     });
-    const driver = createDeepSeekAgentDriver({
-      promptLoader: loader,
+    const disabledLoader = createPromotedPromptLoader({
+      baseUrl: agentsMock.baseUrl,
+      env: { MDN_EVOLVE_PROMOTED_PROMPTS_ENABLED: 'off' },
+      envFile: null,
+    });
+    const drivers = [loader, disabledLoader].map((promptLoader) => createDeepSeekAgentDriver({
+      promptLoader,
       onPromptResolved: (p) => observed.push(p),
       logger: (p) => logged.push(p),
-    });
+    }));
 
+    const submissions = [];
     const tools = new Map([
-      ['submit_workflow_proposal', { description: 'submit', invoke: async () => ({ completed: true }) }],
+      ['submit_workflow_proposal', {
+        description: 'submit',
+        invoke: async (args) => {
+          submissions.push(args);
+          return { completed: true };
+        },
+      }],
     ]);
 
-    await driver.run(
-      'Use GetCommunicationIntakeContext then ProposeCommunicationIntakeConsultation {"scenarioId":"sc-1"}',
-      tools,
-      new AbortController().signal,
-    );
+    for (const [index, driver] of drivers.entries()) {
+      assert.equal(driver.provider, 'deepseek');
+      assert.equal(driver.model, 'deepseek-flash');
+      for (const fixture of fixtures) {
+        const prompt = [
+          'Use only the assigned Scenario and listed Ontology tools.',
+          JSON.stringify({ scenarioId: 'synthetic-scenario', object: { type: fixture.type, id: 'synthetic-object' }, goal: fixture.goal }),
+        ].join('\n');
+        const promoted = index === 0 && fixture.promoted;
+        const expectedDigest = promoted ? fixture.promotedDigest : fixture.inlineDigest;
+        const previousReads = agentsMock.requests.length;
+        const previousCompletions = capturedLlmBodies.length;
+        await driver.run(prompt, tools, AbortSignal.timeout(5000));
 
-    assert.equal(capturedLlmBodies.length, 1);
-    const sentSystemPrompt = capturedLlmBodies[0].messages[0].content;
-    assert.ok(sentSystemPrompt.includes('MDN-Agents Promoted 业务裁决与文案 SOP'));
-    assert.ok(sentSystemPrompt.includes('GetCommunicationIntakeContext'));
-    assert.equal(sentSystemPrompt.includes('仅输出最终 JSON'), false);
+        assert.equal(agentsMock.requests.length - previousReads, promoted ? 2 : 0, fixture.workflow);
+        assert.equal(capturedLlmBodies.length, previousCompletions + 1, fixture.workflow);
+        const request = capturedLlmBodies.at(-1);
+        assert.equal(request.model, 'deepseek-flash');
+        const [systemMessage, userMessage] = request.messages;
+        const effectivePromptSha256 = sha256(systemMessage.content);
+        assert.equal(systemMessage.role, 'system');
+        assert.equal(effectivePromptSha256, expectedDigest, fixture.workflow);
+        assert.deepEqual(userMessage, { role: 'user', content: prompt });
 
-    assert.equal(observed.length, 1);
-    assert.equal(logged.length, 1);
-    assert.equal(driver.lastPromptProvenance.source, 'mdn_agents_promoted');
-    assert.equal(driver.lastPromptProvenance.releaseId, relId);
-    assert.equal(driver.lastPromptProvenance.promptSha256, sha256(SAMPLE_PROMOTED_CONSULTATION_PROMPT));
-    assert.equal(driver.lastPromptProvenance.candidateDigest, digest);
-    assert.equal(driver.lastPromptProvenance.composedPromptSha256, sha256(sentSystemPrompt));
-    assert.equal(driver.getPromptProvenanceHistory().length, 1);
-
-    // Ensure provenance contains ZERO tokens or sensitive PII patterns
-    assert.deepEqual(scanSensitiveLeakage(driver.lastPromptProvenance), []);
-    assert.equal(JSON.stringify(driver.lastPromptProvenance).includes('synthetic-agents-token'), false);
-    assert.equal(JSON.stringify(driver.lastPromptProvenance).includes('synthetic-deepseek-key'), false);
+        const provenance = driver.lastPromptProvenance;
+        const fallbackReason = fixture.key === 'unmapped' ? 'workflow_not_mapped' : 'disabled_by_env';
+        assert.equal(provenance.workflowKey, fixture.key);
+        assert.equal(provenance.source, promoted ? 'mdn_agents_promoted' : 'inline_fallback');
+        assert.equal(provenance.fallbackReason, promoted ? null : fallbackReason);
+        assert.equal(provenance.model, request.model);
+        if (promoted) {
+          assert.equal(provenance.releaseId, fixture.releaseId);
+          assert.equal(provenance.promptSha256, sha256(fixture.promoted));
+          assert.equal(provenance.candidateDigest, digest);
+          assert.equal(provenance.composedPromptSha256, effectivePromptSha256);
+          assert.equal(request.messages[0].content.includes('仅输出最终 JSON'), false);
+        }
+        assert.deepEqual(scanSensitiveLeakage(provenance), []);
+        assert.doesNotMatch(JSON.stringify(provenance), /synthetic-agents-token|synthetic-deepseek-key/);
+        t.diagnostic(JSON.stringify({
+          workflow: fixture.workflow,
+          provider: driver.provider,
+          model: request.model,
+          source: provenance.source,
+          fallbackReason: provenance.fallbackReason,
+          effectivePromptSha256,
+        }));
+      }
+      assert.equal(driver.getPromptProvenanceHistory().length, fixtures.length);
+    }
+    assert.deepEqual(logged, observed);
+    assert.equal(observed.length, fixtures.length * drivers.length);
+    assert.deepEqual(submissions, Array.from({ length: observed.length }, () => ({})));
 
     // Verify caller AbortSignal aborts before LLM call
     const abortedCtrl = new AbortController();
     abortedCtrl.abort(new Error('task-cancelled'));
     await assert.rejects(
-      () => driver.run('GetCommunicationIntakeContext', tools, abortedCtrl.signal),
+      () => drivers[0].run('GetCommunicationIntakeContext', tools, abortedCtrl.signal),
       /task-cancelled/,
     );
-    assert.equal(capturedLlmBodies.length, 1);
+    assert.equal(capturedLlmBodies.length, observed.length);
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k];
