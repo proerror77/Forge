@@ -4918,6 +4918,59 @@ export const executionActionTypes = [
     "function": "RequestScheduleEventReschedule"
   },
   {
+    "apiName": "ReconcileSourceLinks",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "automation"
+      }
+    ],
+    "renderHints": {
+      "category": "delivery"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent",
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "object": "ProvenanceTracked"
+    },
+    "submissionCriteria": [],
+    "function": "ReconcileSourceLinks"
+  },
+  {
     "apiName": "RequestSelfExternalAction",
     "description": "Tier 1 自控外部动作（仅限本人无外邀日历增改删、任务、邮件草稿、新建文档/目录），提交即进入 Foundry action_effects 事务出盒由 indexer 自动执行",
     "typeClasses": [
@@ -7849,6 +7902,71 @@ export const executionFunctionTypes = [
         "endAt",
         "reason",
         "ownerPerson"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "ReconcileSourceLinks",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent",
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
       ],
       "additionalProperties": false
     },

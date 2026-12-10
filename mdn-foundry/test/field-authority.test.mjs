@@ -129,3 +129,39 @@ test('来源对象判定', () => {
   assert.equal(isSourceObject('WebPage', 'page-en-home', {}), true);
   assert.equal(isSourceObject('Decision', 'd', {}), false);
 });
+
+test('每个 ID 字段都有对账规则', async () => {
+  const { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } = await import('../deploy/field-authority-automation.mjs');
+  const ID_FIELD = /^(ownerPersonId|matched[A-Z][A-Za-z]*Id)$/;
+  for (const source of ontology.dataSources) {
+    const rule = FIELD_AUTHORITY[source.objectType];
+    if (!rule) continue;
+    for (const field of Object.values(source.properties).filter(name => ID_FIELD.test(name))) {
+      assert.ok(
+        Object.hasOwn(rule.idLinks ?? {}, field) || (rule.idSuggestions ?? []).includes(field),
+        `${source.apiName} 映射的 ${source.objectType}.${field} 不在 idLinks 或 idSuggestions 中`,
+      );
+    }
+  }
+  for (const [type, rule] of Object.entries(FIELD_AUTHORITY)) {
+    if (!rule.idLinks) continue;
+    for (const [field, spec] of Object.entries(rule.idLinks)) {
+      const linkType = ontology.linkTypes.find(candidate => candidate.apiName === spec.link);
+      assert.ok(linkType, `${type}.${field} 的链接 ${spec.link} 不存在`);
+      assert.equal(linkType.from.type, type, `${spec.link}.from.type`);
+      assert.equal(linkType.from.name, spec.end, `${spec.link}.from.name`);
+      assert.equal(linkType.to.type, spec.target, `${spec.link}.to.type`);
+    }
+    const rules = FIELD_AUTHORITY_AUTOMATE_RULES.filter(candidate => candidate.query?.type === type);
+    assert.equal(rules.length, 1, `${type} 应有一条对账自动化规则`);
+    const [automate] = rules;
+    assert.equal(automate.onModified.includeAdded, true);
+    assert.deepEqual(
+      [...new Set(automate.onModified.watch.flatMap(watch => watch.properties))].sort(),
+      Object.keys(rule.idLinks).sort(),
+    );
+    const workflow = FIELD_AUTHORITY_WORKFLOWS.find(candidate => candidate.name === automate.workflowName);
+    assert.deepEqual(workflow?.steps.map(step => step.action), ['ReconcileSourceLinks']);
+    assert.deepEqual(workflow.steps[0].input, { object: { object: true } });
+  }
+});

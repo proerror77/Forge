@@ -3149,6 +3149,52 @@ function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agen
 
 // RecordCompanyScheduleEvent & MarkScheduleEventSynced retired in v0.7.0 — replaced by Foundry native D1 Pipeline (`schedule-events-pipeline` -> `ScheduleEventSource` -> `Indexing (user_wins)`).
 
+/**
+ * 按数据源写入的 ID 字段对账来源对象的关系链接（ScheduleEvent 与来源 Evidence，见 FIELD_AUTHORITY[type].idLinks）：
+ * 链接与 ID 不一致就替换；ID 为空就移除链接；目标不存在就移除链接，并记入 unresolved（ID 字段保留管道写入的值）。
+ * 引擎的编辑操作只返回对象引用，ReconcileSourceLinks 因此只返回对象；这份报告供测试与上线脚本使用。
+ */
+export async function reconcileSourceLinksInGraph(graph, object) {
+  const report = { object: ref(object.type, object.id), changed: [], unresolved: [] };
+  const rule = ['ScheduleEvent', 'Evidence'].includes(object.type) ? FIELD_AUTHORITY[object.type] : undefined;
+  if (!rule?.idLinks) {
+    throw new Error(`ReconcileSourceLinks 只处理 ScheduleEvent 与来源 Evidence，收到 ${object.type}`);
+  }
+  const row = await graph.read(object);
+  if (!isSourceObject(object.type, object.id, row.properties)) return { ...report, skipped: 'not_source_object' };
+
+  for (const [field, { link: linkType, end, target }] of Object.entries(rule.idLinks)) {
+    const raw = row.properties[field];
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    let desired = null;
+    if (id) {
+      const [found] = await graph.queryAll({ type: target, where: { id } });
+      if (found) desired = found.ref;
+      else report.unresolved.push({ field, id });
+    }
+    const isDesired = item => Boolean(desired) && item.ref.type === desired.type && item.ref.id === desired.id;
+    const current = await graph.follow(object, end);
+    let fieldChanged = false;
+    for (const prev of current) {
+      if (isDesired(prev)) continue;
+      await graph.unlink({ type: linkType, from: object, to: prev.ref });
+      fieldChanged = true;
+    }
+    if (desired && !current.some(isDesired)) {
+      await link(graph, linkType, object, desired);
+      fieldChanged = true;
+    }
+    if (fieldChanged) report.changed.push(field);
+  }
+  return report;
+}
+
+function reconcileSourceLinks({ object }, context) {
+  return context.edit(object, async graph => {
+    await reconcileSourceLinksInGraph(graph, object);
+  });
+}
+
 async function canUpdateScheduleEventStatus({ scheduleEvent, status, startAt, endAt }, { objects }) {
   const row = await objects.read(scheduleEvent);
   const current = row.properties.status;
@@ -9386,6 +9432,7 @@ export function register() {
     ['RequestSelfExternalAction', requestSelfExternalAction],
     ['StageExternalDispatch', stageExternalDispatch],
     ['RequestScheduleEventReschedule', requestScheduleEventReschedule],
+    ['ReconcileSourceLinks', reconcileSourceLinks],
     ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
     ['ApproveExternalDispatch', approveExternalDispatch],
     ['CanApproveExternalDispatch', canApproveExternalDispatch],

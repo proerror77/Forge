@@ -323,3 +323,65 @@ test('改期动作只开放给操作者', async () => {
     assert.ok(matrix.profiles[profile].deniedActions.includes('RequestScheduleEventReschedule'), profile);
   }
 });
+
+const linkedIds = (links, linkType, fromId) =>
+  links.filter(edge => edge.type === linkType && edge.from.id === fromId).map(edge => edge.to.id).sort();
+const linkTargets = [
+  { type: 'Person', id: 'person-sonic', properties: { id: 'person-sonic', name: 'Sonic' } },
+  { type: 'Organization', id: 'org-acc_1', properties: { id: 'org-acc_1', name: 'A' } },
+  { type: 'Organization', id: 'org-old', properties: { id: 'org-old', name: 'Old' } },
+  { type: 'Opportunity', id: 'opp-1', properties: { id: 'opp-1', name: 'Deal', stage: 'lead' } },
+];
+const reconcileWith = async (objects, links, object) => {
+  const { reconcileSourceLinksInGraph } = await import('../implementation.mjs');
+  const fake = makeFakeContext({ objects: [...linkTargets, ...objects], links });
+  const report = await reconcileSourceLinksInGraph(fake.graph, object);
+  return { ...fake, report };
+};
+
+test('对账替换过期链接', async () => {
+  const event = scheduleEvent('sched-l1', { ownerPersonId: 'person-sonic', matchedOrganizationId: 'org-acc_1' });
+  const { links, report } = await reconcileWith([event], [
+    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l1'), to: ref('Organization', 'org-old') },
+  ], ref('ScheduleEvent', 'sched-l1'));
+  assert.deepEqual(linkedIds(links, 'ScheduleEventOrganization', 'sched-l1'), ['org-acc_1']);
+  assert.deepEqual(linkedIds(links, 'ScheduleEventOwner', 'sched-l1'), ['person-sonic']);
+  assert.deepEqual(report.changed.sort(), ['matchedOrganizationId', 'ownerPersonId']);
+  assert.deepEqual(report.unresolved, []);
+  assert.deepEqual(report.object, ref('ScheduleEvent', 'sched-l1'));
+
+  const fake = makeFakeContext({ objects: [...linkTargets, event] });
+  const result = await handlers.get('ReconcileSourceLinks')({ object: ref('ScheduleEvent', 'sched-l1') }, fake.context);
+  assert.deepEqual(result, ref('ScheduleEvent', 'sched-l1'));
+  assert.deepEqual(linkedIds(fake.links, 'ScheduleEventOrganization', 'sched-l1'), ['org-acc_1']);
+});
+
+test('ID 为空时移除链接', async () => {
+  const minutes = minutesEvidence('ev-min-l2', { matchedOrganizationId: 'org-acc_1' });
+  const { links, report } = await reconcileWith([minutes], [
+    { type: 'EvidenceOpportunity', from: ref('Evidence', 'ev-min-l2'), to: ref('Opportunity', 'opp-1') },
+  ], ref('Evidence', 'ev-min-l2'));
+  assert.deepEqual(linkedIds(links, 'EvidenceOpportunity', 'ev-min-l2'), []);
+  assert.deepEqual(linkedIds(links, 'EvidenceOrganization', 'ev-min-l2'), ['org-acc_1']);
+  assert.deepEqual(report.changed.sort(), ['matchedOpportunityId', 'matchedOrganizationId']);
+});
+
+test('目标不存在时记为未解析', async () => {
+  const event = scheduleEvent('sched-l3', { matchedOrganizationId: 'org-missing' });
+  const { links, report } = await reconcileWith([event], [
+    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l3'), to: ref('Organization', 'org-old') },
+  ], ref('ScheduleEvent', 'sched-l3'));
+  assert.deepEqual(linkedIds(links, 'ScheduleEventOrganization', 'sched-l3'), []);
+  assert.deepEqual(report.unresolved, [{ field: 'matchedOrganizationId', id: 'org-missing' }]);
+  assert.deepEqual(report.changed, ['matchedOrganizationId']);
+});
+
+test('MDN 证据不对账', async () => {
+  const mdnEvidence = minutesEvidence('ev-qual-l4', { matchedOrganizationId: 'org-acc_1', sourceSystem: 'mdn' });
+  const { links, report } = await reconcileWith([mdnEvidence], [
+    { type: 'EvidenceOrganization', from: ref('Evidence', 'ev-qual-l4'), to: ref('Organization', 'org-old') },
+  ], ref('Evidence', 'ev-qual-l4'));
+  assert.equal(report.skipped, 'not_source_object');
+  assert.deepEqual(report.changed, []);
+  assert.deepEqual(linkedIds(links, 'EvidenceOrganization', 'ev-qual-l4'), ['org-old']);
+});
