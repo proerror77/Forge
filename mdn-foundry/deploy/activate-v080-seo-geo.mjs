@@ -116,8 +116,8 @@ export const SEO_GEO_PIPELINES = [
           functionName: 'NormalizePipelineRow',
           outputFields: [
             'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
-            'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'lastCrawlAt',
-            'deployedSha', 'dataScope', 'http_latency_ms',
+            'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+            'dataScope', 'http_latency_ms',
             'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
           ],
         },
@@ -1185,11 +1185,8 @@ export async function activateSeoGeoOnGateway({
     return data.items ?? [];
   }
 
-  // 0. Configure WebPage latest_value conflict policy so GSC/site-crawl pipelines refresh indexStatus & lastCrawlAt cleanly while Actions own deployedSha & observationWindowEnd
-  await svc('edit_policy', {
-    type: 'WebPage',
-    policy: 'latest_value',
-  });
+  // 编辑冲突策略不在这里设置：HTTP edit_policy 只接受总策略，会清空字段策略与来源优先级。
+  // 字段权威策略统一由 deploy/apply-field-authority.mjs 写入。
 
   // 1. Workflows (saved first so object-set rules can bind workflow UUID)
   const existingWfs = (await svc('workflows', {})).items ?? [];

@@ -1017,8 +1017,6 @@ export const seoGeoDataSources = [
       canonicalOk: 'canonicalOk',
       hreflangOk: 'hreflangOk',
       httpStatus: 'httpStatus',
-      lastCrawlAt: 'lastCrawlAt',
-      deployedSha: 'deployedSha',
       dataScope: 'dataScope',
       httpLatencyMs: 'http_latency_ms',
       sourceSystem: 'sourceSystem',

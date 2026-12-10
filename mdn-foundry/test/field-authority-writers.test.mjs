@@ -39,3 +39,56 @@ test('会后跟进写入 followThroughSummary，不改 notes', async () => {
   assert.equal(evidence.followThroughSummary, '下周发方案');
   assert.equal(evidence.meetingFollowThroughStatus, 'proposed');
 });
+
+test('巡检只给 unknown 或 noindex_intended，不回写 lastCrawlAt 与 deployedSha', async () => {
+  const { crawlSiteInventory, siteCrawlIndexStatus, SITE_CRAWL_HEADERS } = await import('../sync/extract-seo-geo-inputs.mjs');
+  assert.equal(siteCrawlIndexStatus({ noindex: true }), 'noindex_intended');
+  assert.equal(siteCrawlIndexStatus({ noindex: false }), 'unknown');
+  assert.ok(!SITE_CRAWL_HEADERS.includes('lastCrawlAt'));
+  assert.ok(!SITE_CRAWL_HEADERS.includes('deployedSha'));
+
+  const url = 'https://www.mandonothing.com/en/';
+  const fetcher = async target => (String(target).endsWith('/sitemap.xml')
+    ? new Response(`<urlset><url><loc>${url}</loc></url></urlset>`)
+    : new Response(`<html><head><title>Home</title><link rel="canonical" href="${url}"></head><body></body></html>`));
+  const { rows } = await crawlSiteInventory({
+    siteUrl: 'https://www.mandonothing.com/',
+    existingWebPages: [{
+      properties: {
+        id: 'page-en-home', url, path: '/en/', locale: 'en', name: 'Home', pageRole: 'home',
+        contentIdentity: 'brand_overview', indexStatus: 'indexed', lastCrawlAt: AT, deployedSha: 'abc1234def',
+      },
+    }],
+    fetcher,
+    now: new Date('2026-12-11T00:00:00.000Z'),
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].indexStatus, 'unknown');
+  assert.ok(!Object.hasOwn(rows[0], 'lastCrawlAt'));
+  assert.ok(!Object.hasOwn(rows[0], 'deployedSha'));
+});
+
+test('部署回读的 SHA 由 MDN 负责：巡检不映射，回读写入页面与假设', async () => {
+  const { fieldOwner } = await import('../implementation.mjs');
+  assert.deepEqual(fieldOwner('WebPage', 'deployedSha'), { kind: 'mdn' });
+  assert.deepEqual(fieldOwner('WebPage', 'lastCrawlAt'), { kind: 'source', writer: 'WebPageGscSyncSource' });
+
+  const sha = '8d72c3ddaa5817634bc9bfdf0816655e750c2890';
+  const { context, objects } = makeFakeContext({
+    objects: [
+      { type: 'GrowthHypothesis', id: 'hyp-1', revision: 3, properties: { id: 'hyp-1', name: '假设', stage: 'pr_merged' } },
+      { type: 'WebPage', id: 'page-en-home', properties: { id: 'page-en-home', path: '/en/', deployedSha: '1111111aaaa' } },
+    ],
+    links: [{ type: 'GrowthHypothesisTargetPage', from: ref('GrowthHypothesis', 'hyp-1'), to: ref('WebPage', 'page-en-home') }],
+  });
+  await handlers.get('ConfirmWebPageDeployment')({
+    hypothesis: ref('GrowthHypothesis', 'hyp-1'),
+    expectedRevision: 3,
+    deploymentEvidenceRef: 'https://example.invalid/deploy/1',
+    deployedSha: sha,
+    deployedAt: AT,
+  }, context);
+  assert.equal(objects.get('GrowthHypothesis/hyp-1').properties.deployedSha, sha);
+  assert.equal(objects.get('GrowthHypothesis/hyp-1').properties.stage, 'deployed');
+  assert.equal(objects.get('WebPage/page-en-home').properties.deployedSha, sha);
+});
