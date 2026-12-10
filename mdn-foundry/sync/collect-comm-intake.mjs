@@ -187,7 +187,10 @@ const VENDOR_PURCHASE_RE =
   /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
 
 const COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE =
-  /交流群|互助群|创作者社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+  /交流群|互助群|(?:创作者|项目管理|开发者|技术|用户|产品|开源|行业)社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+
+const HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE =
+  /(?:创作者社区|项目管理社区|开发者互助交流群|开发者交流群|技术交流群|实践交流群|用户交流群|粉丝群|行业交流群)/i;
 
 const LIFESTYLE_GROUP_TITLE_RE =
   /泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
@@ -215,6 +218,97 @@ const TOPIC_BUCKETS = [
 
 function sha256Hex(value) {
   return createHash('sha256').update(String(value)).digest('hex');
+}
+
+function compareStrings(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+export function compareIsoTimestampsAsc(tsA, tsB) {
+  const sa = String(tsA ?? '').trim();
+  const sb = String(tsB ?? '').trim();
+  const msA = sa ? Date.parse(sa) : NaN;
+  const msB = sb ? Date.parse(sb) : NaN;
+  const validA = Number.isFinite(msA);
+  const validB = Number.isFinite(msB);
+  if (validA && validB) {
+    return msA - msB;
+  }
+  if (!validA && validB) return -1;
+  if (validA && !validB) return 1;
+  return compareStrings(sa, sb);
+}
+
+function extractRawContentComparable(rawContent) {
+  if (typeof rawContent === 'string') return rawContent;
+  if (rawContent && typeof rawContent === 'object') return stableJson(rawContent);
+  return String(rawContent ?? '');
+}
+
+function extractMessageId(m) {
+  const primary = typeof m?.id === 'string' || typeof m?.id === 'number' ? String(m.id).trim() : '';
+  if (primary) return primary;
+  return typeof m?.message_id === 'string' || typeof m?.message_id === 'number'
+    ? String(m.message_id).trim()
+    : '';
+}
+
+export function sortConversationMessages(messages, fallbackIso = '') {
+  const rawList = Array.isArray(messages) ? messages : [];
+  const decorated = rawList
+    .filter(m => m && typeof m === 'object')
+    .map(m => {
+      const occurredAt = fallbackIso
+        ? normalizeIsoTimestamp(m.occurredAt, fallbackIso)
+        : String(m.occurredAt ?? '');
+      const id = extractMessageId(m);
+      const text = String(m.text ?? '');
+      return { msg: m, occurredAt, id, text };
+    });
+  decorated.sort(
+    (a, b) =>
+      compareIsoTimestampsAsc(a.occurredAt, b.occurredAt) ||
+      compareStrings(a.id, b.id) ||
+      compareStrings(a.text, b.text),
+  );
+  const seenIds = new Map();
+  const deduped = [];
+  for (const entry of decorated) {
+    if (entry.id) {
+      const isTimestampFallbackId = /^\d{10,13}$/.test(entry.id);
+      if (isTimestampFallbackId) {
+        const compositeKey = `${entry.id}\0${entry.occurredAt}\0${entry.text}`;
+        if (seenIds.has(compositeKey)) continue;
+        seenIds.set(compositeKey, true);
+      } else {
+        if (seenIds.has(entry.id)) continue;
+        seenIds.set(entry.id, true);
+      }
+    }
+    deduped.push(entry.msg);
+  }
+  return deduped;
+}
+
+export function computeStableLatestRef(conv) {
+  const sortedMsgs = sortConversationMessages(conv?.messages);
+  const latestMsg = sortedMsgs[sortedMsgs.length - 1];
+  const rawId = extractMessageId(latestMsg);
+  if (rawId && rawId !== 'msg' && rawId !== 'summary') {
+    return rawId;
+  }
+  return (
+    'fallback|' +
+    sha256Hex(
+      stableJson({
+        occurredAt: String(latestMsg?.occurredAt ?? conv?.occurredAt ?? ''),
+        direction: String(latestMsg?.direction ?? conv?.direction ?? ''),
+        text: String(latestMsg?.text ?? conv?.subject ?? ''),
+      }),
+    ).slice(0, 16)
+  );
 }
 
 function stableJson(value) {
@@ -755,7 +849,30 @@ export async function collectWechatChannel({
           }
         }
       }
-      captured = (Array.isArray(arr) ? arr : []).slice(-maxMsgsPerChat);
+      const rawArr = Array.isArray(arr) ? arr.filter(m => m && typeof m === 'object') : [];
+      const sortedRawWechat = rawArr
+        .map(m => ({
+          m,
+          ts: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
+          id: String(m.id ?? m.message_id ?? '').trim(),
+          text: String(m.content ?? m.text ?? ''),
+        }))
+        .sort(
+          (a, b) =>
+            compareIsoTimestampsAsc(a.ts, b.ts) ||
+            compareStrings(a.id, b.id) ||
+            compareStrings(a.text, b.text),
+        );
+      const seenWechatRawIds = new Set();
+      const dedupedRawWechat = [];
+      for (const entry of sortedRawWechat) {
+        if (entry.id) {
+          if (seenWechatRawIds.has(entry.id)) continue;
+          seenWechatRawIds.add(entry.id);
+        }
+        dedupedRawWechat.push(entry.m);
+      }
+      captured = dedupedRawWechat.slice(-maxMsgsPerChat);
       if(Number.isFinite(personalFrom)) {
         try {
           const pictures=await recognizeImages({username:user,name:chatName||user},captured,imageBudget,personalFrom,Date.parse(nowIso),wxBin);
@@ -831,11 +948,18 @@ export async function collectWechatChannel({
       );
     }
 
+    const seenWechatFinalIds = new Set();
     for (const m of finalCaptured) {
+      if (!m || typeof m !== 'object') continue;
+      const explicitId = String(m.id ?? m.message_id ?? '').trim();
+      if (explicitId) {
+        if (seenWechatFinalIds.has(explicitId)) continue;
+        seenWechatFinalIds.add(explicitId);
+      }
       const text = String(m?.content ?? m?.text ?? '').trim();
       if (!text) continue;
       msgs.push({
-        id: String(m.id ?? m.message_id ?? m.timestamp ?? ''),
+        id: explicitId || String(m.timestamp ?? ''),
         sender: String(m.sender ?? m.from ?? ''),
         senderId: String(m.sender_id ?? m.from_id ?? ''),
         text,
@@ -843,6 +967,12 @@ export async function collectWechatChannel({
         direction: m.is_self || m.direction === 'outbound' ? 'outbound' : 'inbound',
       });
     }
+    msgs.sort(
+      (a, b) =>
+        compareIsoTimestampsAsc(a.occurredAt, b.occurredAt) ||
+        compareStrings(a.id, b.id) ||
+        compareStrings(a.text, b.text),
+    );
 
     if (msgs.length === 0 && s.summary) {
       msgs.push({
@@ -905,8 +1035,11 @@ export async function collectWechatChannel({
   return { items: conversations, warnings, localImages, pendingImages, meta };
 }
 
-async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
+export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, execJson } = {}) {
   const warnings = [];
+  const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
+  const selfOpenId = env?.MDN_SELF_FEISHU_USER_ID ?? FEISHU_SELF_OPEN_ID;
+  const hermesDmChatId = env?.MDN_FEISHU_HERMES_DM_CHAT_ID ?? FEISHU_HERMES_DM_CHAT_ID;
   const startIso = formatOffsetIso(startDate, 480);
   const endIso = formatOffsetIso(endDate, 480);
   const baseArgs = [
@@ -930,7 +1063,7 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
   const seenTokens = new Set();
   for (let page = 0; page < MAX_FEISHU_PAGES; page += 1) {
     const args = pageToken ? [...baseArgs, '--page-token', pageToken] : baseArgs;
-    const parsed = await execCommandJson('lark-cli', args, { env, timeoutMs: 180_000, retries: 1 });
+    const parsed = await runJson('lark-cli', args, { env, timeoutMs: 180_000, retries: 1 });
     const data = parsed?.data;
     if (!parsed || parsed.ok === false || !data || typeof data !== 'object') {
       throw new Error('lark-cli im +messages-search returned error or invalid payload');
@@ -950,7 +1083,7 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
   for (const m of allMsgs) {
     if (!m || typeof m !== 'object' || m.deleted) continue;
     const chatId = String(m.chat_id ?? '').trim();
-    if (!chatId || chatId === FEISHU_HERMES_DM_CHAT_ID) continue;
+    if (!chatId || (hermesDmChatId && chatId === hermesDmChatId)) continue;
     const sender = m.sender ?? {};
     const senderType = sender.sender_type;
     const senderId = String(sender.id ?? '');
@@ -961,19 +1094,53 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
   }
 
   const conversations = [];
-  for (const [chatId, arr] of byChat.entries()) {
-    const chatName = String(arr[0]?.chat_name ?? '').trim();
-    const partners = [];
-    const peerIds = new Set([chatId]);
+  const sortedChatEntries = [...byChat.entries()].sort((a, b) => compareStrings(a[0], b[0]));
+  for (const [chatId, rawArr] of sortedChatEntries) {
+    const sortedDecorated = rawArr
+      .map(m => ({
+        m,
+        ts: normalizeIsoTimestamp(m.create_time, ''),
+        id: String(m.message_id ?? m.id ?? '').trim(),
+        contentKey: extractRawContentComparable(m.content),
+      }))
+      .sort(
+        (a, b) =>
+          compareIsoTimestampsAsc(a.ts, b.ts) ||
+          compareStrings(a.id, b.id) ||
+          compareStrings(a.contentKey, b.contentKey),
+      );
+    const seenMsgIds = new Set();
+    const arr = [];
+    for (const entry of sortedDecorated) {
+      if (entry.id) {
+        if (seenMsgIds.has(entry.id)) continue;
+        seenMsgIds.add(entry.id);
+      }
+      arr.push(entry.m);
+    }
+
+    let chatName = '';
     for (const m of arr) {
-      const s = m.sender ?? {};
-      const sid = String(s.id ?? '');
-      const sname = String(s.name ?? '').trim();
-      if (sid && sid !== FEISHU_SELF_OPEN_ID) {
-        peerIds.add(sid);
-        if (sname && !partners.includes(sname)) partners.push(sname);
+      const candidateName = String(m.chat_name ?? '').trim();
+      if (candidateName) {
+        chatName = candidateName;
+        break;
       }
     }
+
+    const partnerSet = new Set();
+    const peerIdSet = new Set([chatId]);
+    for (const m of arr) {
+      const s = m.sender ?? {};
+      const sid = String(s.id ?? '').trim();
+      const sname = String(s.name ?? '').trim();
+      if (sid && sid !== selfOpenId) {
+        peerIdSet.add(sid);
+        if (sname) partnerSet.add(sname);
+      }
+    }
+    const partners = [...partnerSet].sort();
+    const peerIds = [...peerIdSet].sort();
 
     let displayName = chatName;
     if (!displayName) {
@@ -987,7 +1154,7 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
     for (const m of recent) {
       const s = m.sender ?? {};
       const sid = String(s.id ?? '');
-      const isSelf = sid === FEISHU_SELF_OPEN_ID;
+      const isSelf = Boolean(selfOpenId) && sid === selfOpenId;
       let content = m.content ?? '';
       if (typeof content === 'string') {
         try {
@@ -1008,21 +1175,27 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
         sender: String(s.name || (isSelf ? '我方' : '对方')),
         senderId: sid,
         text,
-        occurredAt: normalizeIsoTimestamp(m.create_time, nowIso),
+        occurredAt: normalizeIsoTimestamp(m.create_time, ''),
         direction: isSelf ? 'outbound' : 'inbound',
       });
     }
     if (msgs.length === 0) continue;
+    msgs.sort(
+      (a, b) =>
+        compareIsoTimestampsAsc(a.occurredAt, b.occurredAt) ||
+        compareStrings(a.id, b.id) ||
+        compareStrings(a.text, b.text),
+    );
 
     conversations.push({
       channel: 'feishu_im',
       rawKey: `fs:${chatId}`,
       rawSourceRef: chatId,
-      occurredAt: msgs[msgs.length - 1].occurredAt,
+      occurredAt: msgs[msgs.length - 1].occurredAt || nowIso,
       direction: msgs.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound',
       peerName: displayName,
       partnerNames: partners,
-      peerIds: [...peerIds],
+      peerIds,
       peerDomains: [],
       subject: chatName || partners[0] || '飞书会话',
       messages: msgs,
@@ -1036,8 +1209,9 @@ async function collectFeishuImChannel({ startDate, endDate, nowIso, env }) {
   return { items: conversations, warnings };
 }
 
-async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, nowIso, env }) {
+export async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, nowIso, env, execJson } = {}) {
   const warnings = [];
+  const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
   const filterJson = JSON.stringify({
     time_range: {
       start_time: formatOffsetIso(startDate, 480),
@@ -1067,7 +1241,7 @@ async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, no
         filterJson,
         ...(pageToken ? ['--page-token', pageToken] : []),
       ];
-      const resp = await execCommandJson('lark-cli', args, { env, timeoutMs: 90_000, retries: 1 });
+      const resp = await runJson('lark-cli', args, { env, timeoutMs: 90_000, retries: 1 });
       if (!resp || resp.ok === false || resp.error) {
         throw new Error(`lark-cli mail +triage (${folder}) failed`);
       }
@@ -1094,11 +1268,11 @@ async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, no
     }
   }
 
-  const ids = [...listed.keys()];
-  const byThread = new Map();
+  const ids = [...listed.keys()].sort();
+  const threadRecords = new Map();
   for (let offset = 0; offset < ids.length; offset += 20) {
     const batch = ids.slice(offset, offset + 20);
-    const resp = await execCommandJson(
+    const resp = await runJson(
       'lark-cli',
       ['mail', '+messages', '--as', 'user', '--html=false', '--format', 'json', '--message-ids', batch.join(',')],
       { env, timeoutMs: 90_000, retries: 1 },
@@ -1142,43 +1316,70 @@ async function collectFeishuMailChannel({ startDate, endDate, startMs, endMs, no
         subject ||
         '飞书邮件联系人';
 
-      if (!byThread.has(threadKey)) {
-        byThread.set(threadKey, {
-          channel: 'feishu_mail',
-          rawKey: `fmail:${threadKey}`,
-          rawSourceRef: threadKey,
-          occurredAt,
-          direction,
-          peerName: peerLabelRaw,
-          peerIds: [...new Set([...senders, ...externalEmails])],
-          peerDomains: extractDomainsFromEmails([...senders, ...externalEmails]),
-          subject: subject || '飞书邮件主题',
-          messages: [],
-          automated,
-        });
-      }
-      const entry = byThread.get(threadKey);
-      entry.messages.push({
+      if (!threadRecords.has(threadKey)) threadRecords.set(threadKey, []);
+      threadRecords.get(threadKey).push({
         id: String(m.message_id),
-        sender: fromName || senders[0] || '发件人',
-        senderId: senders[0] || '',
-        text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
         occurredAt,
         direction,
+        peerLabelRaw,
+        peerEmails: [...senders, ...externalEmails],
+        subject,
+        automated,
+        message: {
+          id: String(m.message_id),
+          sender: fromName || senders[0] || '发件人',
+          senderId: senders[0] || '',
+          text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
+          occurredAt,
+          direction,
+        },
       });
-      if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
-      if (!automated) entry.automated = false;
     }
   }
 
-  return { items: [...byThread.values()], warnings };
+  const conversations = [];
+  for (const [threadKey, rawRecs] of [...threadRecords.entries()].sort((a, b) => compareStrings(a[0], b[0]))) {
+    rawRecs.sort(
+      (a, b) =>
+        compareIsoTimestampsAsc(a.occurredAt, b.occurredAt) ||
+        compareStrings(a.id, b.id) ||
+        compareStrings(a.message.text, b.message.text),
+    );
+    const seenIds = new Set();
+    const recs = [];
+    for (const rec of rawRecs) {
+      if (rec.id && seenIds.has(rec.id)) continue;
+      if (rec.id) seenIds.add(rec.id);
+      recs.push(rec);
+    }
+    if (recs.length === 0) continue;
+    const first = recs[0];
+    const last = recs[recs.length - 1];
+    const allPeerEmails = [...new Set(recs.flatMap(r => r.peerEmails).filter(Boolean))].sort();
+    conversations.push({
+      channel: 'feishu_mail',
+      rawKey: `fmail:${threadKey}`,
+      rawSourceRef: threadKey,
+      occurredAt: last.occurredAt,
+      direction: recs.some(r => r.direction === 'inbound') ? 'inbound' : 'outbound',
+      peerName: first.peerLabelRaw,
+      peerIds: allPeerEmails,
+      peerDomains: extractDomainsFromEmails(allPeerEmails),
+      subject: recs.find(r => r.subject)?.subject || '飞书邮件主题',
+      messages: recs.map(r => r.message),
+      automated: recs.every(r => r.automated),
+    });
+  }
+
+  return { items: conversations, warnings };
 }
 
-async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso, env }) {
+export async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso, env, execJson } = {}) {
   const warnings = [];
+  const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
   const bridge = process.env.MDN_GWS_BRIDGE || DEFAULT_GWS_BRIDGE_PATH;
   const gmailCall = (methodParts, params) =>
-    execCommandJson(
+    runJson(
       'python3',
       [bridge, 'gmail', 'users', ...methodParts, '--params', JSON.stringify({ userId: 'me', ...params })],
       { env, timeoutMs: 90_000, retries: 2 },
@@ -1292,7 +1493,7 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
   });
   const fullMsgs = fullRaw.filter(Boolean);
 
-  const byThread = new Map();
+  const threadRecords = new Map();
   for (const msg of fullMsgs) {
     const mid = String(msg.id);
     const labels = new Set(msg.labelIds ?? []);
@@ -1325,35 +1526,61 @@ async function collectGmailChannel({ startDate, endDate, startMs, endMs, nowIso,
       subject ||
       'Gmail联系人';
 
-    if (!byThread.has(threadKey)) {
-      byThread.set(threadKey, {
-        channel: 'gmail',
-        rawKey: `gmail:${threadKey}`,
-        rawSourceRef: threadKey,
-        occurredAt,
-        direction,
-        peerName: peerLabelRaw,
-        peerIds: [...new Set([...fromInfo.emails, ...externalEmails])],
-        peerDomains: extractDomainsFromEmails([...fromInfo.emails, ...externalEmails]),
-        subject: subject || 'Gmail邮件主题',
-        messages: [],
-        automated,
-      });
-    }
-    const entry = byThread.get(threadKey);
-    entry.messages.push({
+    if (!threadRecords.has(threadKey)) threadRecords.set(threadKey, []);
+    threadRecords.get(threadKey).push({
       id: mid,
-      sender: fromInfo.names[0] || fromInfo.emails[0] || '发件人',
-      senderId: fromInfo.emails[0] || '',
-      text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
       occurredAt,
       direction,
+      peerLabelRaw,
+      peerEmails: [...fromInfo.emails, ...externalEmails],
+      subject,
+      automated,
+      message: {
+        id: mid,
+        sender: fromInfo.names[0] || fromInfo.emails[0] || '发件人',
+        senderId: fromInfo.emails[0] || '',
+        text: `${subject ? `[主题] ${subject} ` : ''}${body}`.trim(),
+        occurredAt,
+        direction,
+      },
     });
-    if (occurredAt > entry.occurredAt) entry.occurredAt = occurredAt;
-    if (!automated) entry.automated = false;
   }
 
-  return { items: [...byThread.values()], warnings };
+  const conversations = [];
+  for (const [threadKey, rawRecs] of [...threadRecords.entries()].sort((a, b) => compareStrings(a[0], b[0]))) {
+    rawRecs.sort(
+      (a, b) =>
+        compareIsoTimestampsAsc(a.occurredAt, b.occurredAt) ||
+        compareStrings(a.id, b.id) ||
+        compareStrings(a.message.text, b.message.text),
+    );
+    const seenIds = new Set();
+    const recs = [];
+    for (const rec of rawRecs) {
+      if (rec.id && seenIds.has(rec.id)) continue;
+      if (rec.id) seenIds.add(rec.id);
+      recs.push(rec);
+    }
+    if (recs.length === 0) continue;
+    const first = recs[0];
+    const last = recs[recs.length - 1];
+    const allPeerEmails = [...new Set(recs.flatMap(r => r.peerEmails).filter(Boolean))].sort();
+    conversations.push({
+      channel: 'gmail',
+      rawKey: `gmail:${threadKey}`,
+      rawSourceRef: threadKey,
+      occurredAt: last.occurredAt,
+      direction: recs.some(r => r.direction === 'inbound') ? 'inbound' : 'outbound',
+      peerName: first.peerLabelRaw,
+      peerIds: allPeerEmails,
+      peerDomains: extractDomainsFromEmails(allPeerEmails),
+      subject: recs.find(r => r.subject)?.subject || 'Gmail邮件主题',
+      messages: recs.map(r => r.message),
+      automated: recs.every(r => r.automated),
+    });
+  }
+
+  return { items: conversations, warnings };
 }
 
 // ---------------------------------------------------------------------------
@@ -1569,6 +1796,36 @@ export function evaluatePreEscalationNoiseGuard(
         proposedNextAction: undefined,
         triageState: 'archived_noise',
         triageReason: '预升级零噪音门禁：第三方开发者互助交流群问答，直接归档为 archived_noise',
+      },
+    };
+  }
+
+  const rawGroupPeerTitle =
+    conv?.channel === 'feishu_im' &&
+    subject &&
+    peerName &&
+    peerName.startsWith(`${subject}（`)
+      ? subject
+      : peerName;
+  const groupTitleText = [subject, rawGroupPeerTitle].filter(Boolean).join(' ');
+  const isExplicitOneToOne = conv?.isGroup === false || /^飞书单聊(?:·|$)/.test(peerName);
+  const isGroupOrCommunityChat =
+    conv?.isGroup === true ||
+    ((conv?.channel === 'feishu_im' || conv?.channel === 'wechat') && !isExplicitOneToOne);
+  if (isGroupOrCommunityChat && HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE.test(groupTitleText)) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'public_community_group_noise',
+      classification: {
+        relationshipClass: 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：公开创作者/项目管理/社区交流群，直接归档为 archived_noise',
       },
     };
   }
@@ -2583,7 +2840,7 @@ export function resolveJevClassification(entry, { relChoice, relConf, sellerVal,
 // ---------------------------------------------------------------------------
 
 function computeConversationDigest(conv) {
-  const normalizedMsgs = (conv.messages ?? []).map(m => ({
+  const normalizedMsgs = sortConversationMessages(conv.messages).map(m => ({
     id: String(m.id ?? ''),
     occurredAt: String(m.occurredAt ?? ''),
     direction: String(m.direction ?? ''),
@@ -2592,10 +2849,11 @@ function computeConversationDigest(conv) {
   return sha256Hex(stableJson({ channel: conv.channel, subject: conv.subject ?? '', messages: normalizedMsgs }));
 }
 
-function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAULT_OWNER_PERSON_ID } = {}) {
-  const digest = computeConversationDigest(conv);
-  const latestMsg = conv.messages?.[conv.messages.length - 1];
-  const latestRef = `${latestMsg?.id || 'msg'}|${digest.slice(0, 16)}`;
+export function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAULT_OWNER_PERSON_ID } = {}) {
+  const sortedMsgs = sortConversationMessages(conv.messages);
+  const normalizedConv = { ...conv, messages: sortedMsgs };
+  const digest = computeConversationDigest(normalizedConv);
+  const latestRef = computeStableLatestRef(normalizedConv);
   const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
 
   const matchedOrg = match?.matchedOrganization ?? null;
@@ -2606,11 +2864,11 @@ function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAU
     ? matchedOpp.revision
     : null;
 
-  const combinedRaw = `${conv.subject ?? ''} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
+  const combinedRaw = `${conv.subject ?? ''} ${sortedMsgs.map(m => m.text).join(' ')}`;
   const bucket = detectTopicBucket(combinedRaw);
 
   // P1/P2 thread direction, reply state & collateral intent extraction
-  const msgList = Array.isArray(conv.messages) ? conv.messages : [];
+  const msgList = sortedMsgs;
   let lastOutboundAt;
   let lastInboundAt;
   for (const m of msgList) {
@@ -2688,8 +2946,8 @@ function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAU
   const name = desensitizeIntakeText(rawTitle, 160, '跨渠道沟通线索');
 
   const summarySeed =
-    conv.messages && conv.messages.length > 0
-      ? conv.messages
+    sortedMsgs.length > 0
+      ? sortedMsgs
           .slice(-2)
           .map(m => m.text)
           .join('；')
@@ -2813,18 +3071,20 @@ export async function buildIntakePlan({
   for (const conv of conversations) {
     const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
     const digest = computeConversationDigest(conv);
+    const latestRef = computeStableLatestRef(conv);
+    const sourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, latestRef);
     const prevChannelState = checkpoint?.channels?.[conv.channel];
     const prevFp = prevChannelState?.fingerprints?.[peerFingerprint];
-    if (prevFp && prevFp.digest === digest) {
+    if (prevFp && (prevFp.digest === digest || (prevFp.sourceId && prevFp.sourceId === sourceId))) {
       skippedCheckpoint.push({
         channel: conv.channel,
         peerFingerprint,
-        reason: 'unchanged_digest',
+        ...(prevFp.sourceId ? { sourceId: prevFp.sourceId } : {}),
+        reason: prevFp.digest === digest ? 'unchanged_digest' : 'unchanged_latest_ref',
       });
       continue;
     }
 
-    const sourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16));
     if (
       graph?.existingIntakeSourceIds instanceof Set &&
       graph.existingIntakeSourceIds.has(`${conv.channel}:${sourceId}`)
@@ -2858,7 +3118,7 @@ export async function buildIntakePlan({
         conv.channel,
         peerFingerprint,
         digest,
-        makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16)),
+        sourceId,
         normalizeIsoTimestamp(conv.occurredAt),
       );
       continue;
@@ -2884,7 +3144,7 @@ export async function buildIntakePlan({
           conv.channel,
           peerFingerprint,
           digest,
-          makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, digest.slice(0, 16)),
+          sourceId,
           normalizeIsoTimestamp(conv.occurredAt),
         );
         continue;

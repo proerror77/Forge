@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>MDN_COMPANY_HOME</key>
+		<string>__MDN_COMPANY_HOME__</string>
+		<key>MDN_SELF_FEISHU_USER_ID</key>
+		<string>__MDN_SELF_FEISHU_USER_ID__</string>
+		<key>PATH</key>
+		<string>__PATH__</string>
+	</dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.mandonothing.mdn-company.llm-token-sentinel</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__NODE_BIN__</string>
+		<string>__SCRIPT_PATH__</string>
+		<string>--apply</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>__LOG_PATH__</string>
+	<key>StandardOutPath</key>
+	<string>__LOG_PATH__</string>
+	<key>StartInterval</key>
+	<integer>1800</integer>
+	<key>WorkingDirectory</key>
+	<string>__MDN_COMPANY_HOME__</string>
+</dict>
+</plist>

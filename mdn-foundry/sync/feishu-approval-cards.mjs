@@ -338,50 +338,96 @@ function automaticDecisionEligible(decision, intake, cfg, now=Date.now()) {
     ['existing_client','vendor_partner'].includes(i.relationshipClass) &&
     i.aipConsultationStatus==='pending' && !String(i.sourceSystem??'').startsWith('synthetic');
 }
-async function listNewScopedDecisionIds() {
-  const setting=join(HOME,'state','feishu-decision-dispatch.json');
-  if (!existsSync(setting)) return {ids:[],cfg:null};
-  const cfg=JSON.parse(readFileSync(setting,'utf8'));
-  if (cfg.enabled!==true || !Number.isFinite(Date.parse(cfg.after))) return {ids:[],cfg:null};
-  const page=await decisionGateway('query',{query:{type:'Decision',where:{status:'pending'},limit:50}});
-  return {ids:(page.items??[]).map(r=>r.ref?.id).filter(id=>/^dec-intake-[a-f0-9]+$/.test(id??'')),cfg};
+function defaultLoadDecisionDispatchSetting() {
+  const setting = join(HOME, 'state', 'feishu-decision-dispatch.json');
+  if (!existsSync(setting)) return null;
+  return JSON.parse(readFileSync(setting, 'utf8'));
 }
 
-async function pushEligibleDecisions(state, dryRun) {
+async function defaultSendDecisionCard(card, binding) {
+  const { stdout } = await execFileAsync(
+    'lark-cli',
+    [
+      'im', '+messages-send', '--as', 'bot',
+      '--user-id', SELF_FEISHU_USER_ID, '--msg-type', 'interactive', '--content', JSON.stringify(card),
+      '--idempotency-key', `decision-${binding.key}`, '--format', 'json',
+    ],
+    { timeout: 20_000 },
+  );
+  const answer = JSON.parse(stdout);
+  const { message_id: messageId, chat_id: chatId } = answer?.data ?? {};
+  if (!answer?.ok || !messageId || !chatId) throw new Error('Unconfirmed Feishu Decision card identity');
+  return { messageId, chatId };
+}
+
+async function listNewScopedDecisionIds(gw = decisionGateway, loadSetting = defaultLoadDecisionDispatchSetting) {
+  const cfg = await loadSetting();
+  if (!cfg || cfg.enabled !== true || !Number.isFinite(Date.parse(cfg.after))) return { ids: [], cfg: null };
+  const page = await gw('query', { query: { type: 'Decision', where: { status: 'pending' }, limit: 50 } });
+  return {
+    ids: (page?.items ?? []).map(r => r.ref?.id).filter(id => /^dec-intake-[a-f0-9]+$/.test(id ?? '')),
+    cfg,
+  };
+}
+
+export async function pushEligibleDecisions(state, dryRun, deps = {}) {
+  const gw = deps.decisionGateway ?? decisionGateway;
+  const sendCard = deps.sendCard ?? defaultSendDecisionCard;
+  const loadSetting = deps.loadSetting ?? defaultLoadDecisionDispatchSetting;
+  const hasInjectedDeps = Boolean(
+    deps && (deps.decisionGateway || deps.sendCard || deps.loadSetting || deps.explicitIds !== undefined),
+  );
+  const persistState = deps.saveState ?? (hasInjectedDeps ? () => {} : saveState);
+  const now = typeof deps.nowMs === 'number' ? deps.nowMs : Date.now();
+
   // Explicit pilot IDs take precedence; normal transport only reads current Foundry Decisions.
-  const explicit = String(process.env.MDN_FEISHU_DECISION_CARD_PILOT_IDS || '').split(',').map(s => s.trim())
+  const rawExplicit = deps.explicitIds !== undefined ? deps.explicitIds : process.env.MDN_FEISHU_DECISION_CARD_PILOT_IDS;
+  const explicitList = Array.isArray(rawExplicit) ? rawExplicit : String(rawExplicit || '').split(',');
+  const explicit = explicitList
+    .map(s => String(s ?? '').trim())
     .filter(id => /^dec-intake-[a-f0-9]+$/.test(id));
-  const {ids,cfg} = explicit.length ? {ids:explicit,cfg:null} : await listNewScopedDecisionIds();
+  const { ids, cfg } = explicit.length ? { ids: explicit, cfg: null } : await listNewScopedDecisionIds(gw, loadSetting);
   const results = [];
   for (const id of new Set(ids)) {
-    const object = { type: 'Decision', id };
-    const row = await decisionGateway('services/read_object', { object });
-    const rel = await decisionGateway('services/follow_links', { object, link: 'sourceIntakes' });
-    const linked=Array.isArray(rel) ? rel : rel.items;
-    const candidate=row.item ?? row;
-    if (cfg) {
-      if (Object.values(state.decisions??{}).some(x=>x.decision?.id===id) ||
-          !automaticDecisionEligible(candidate,linked?.[0],cfg)) continue;
-      // Require a canonical relationship, not a string match against a name.
-      const side=await decisionGateway('services/follow_links',{object:linked[0].ref,link:'matchedOrganization'});
-      const related=Array.isArray(side)?side:side.items??[];
-      if(related.length!==1) continue;
+    try {
+      const object = { type: 'Decision', id };
+      const row = await gw('services/read_object', { object });
+      const rel = await gw('query', {
+        query: { type: 'CommunicationIntake', from: { object, link: 'sourceIntakes' }, limit: 2 },
+      });
+      const linked = Array.isArray(rel) ? rel : (rel?.items ?? []);
+      const hasMoreLinked = Boolean(rel && !Array.isArray(rel) && (rel.cursor || rel.nextCursor));
+      if (linked.length !== 1 || hasMoreLinked) continue;
+      const candidate = row.item ?? row;
+      if (cfg) {
+        if (
+          Object.values(state.decisions ?? {}).some(x => x.decision?.id === id) ||
+          !automaticDecisionEligible(candidate, linked[0], cfg, now)
+        ) continue;
+        // Require a canonical relationship, not a string match against a name.
+        const side = await gw('services/follow_links', { object: linked[0].ref, link: 'matchedOrganization' });
+        const related = Array.isArray(side) ? side : (side?.items ?? []);
+        if (related.length !== 1) continue;
+      }
+      const binding = makeDecisionBinding(candidate, linked);
+      if (!binding || state.decisions?.[binding.key]) continue;
+      const card = buildDecisionCard(binding);
+      if (dryRun) { results.push({ id, mode: 'dry-run' }); if (cfg) break; continue; }
+      const sent = await sendCard(card, binding);
+      const messageId = sent?.messageId ?? sent?.data?.message_id;
+      const chatId = sent?.chatId ?? sent?.data?.chat_id;
+      if (!messageId || !chatId) throw new Error('Unconfirmed Feishu Decision card identity');
+      state.decisions ??= {};
+      state.decisions[binding.key] = { ...binding, messageId, chatId };
+      persistState(state);
+      results.push({ id, mode: 'sent' });
+      if (cfg) break; // at most one new card per existing runner cycle
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      console.error(JSON.stringify({ event: 'decision_card_push_error', decisionId: id, error }));
+      results.push({ id, mode: 'error', error });
+      continue;
     }
-    const binding = makeDecisionBinding(candidate,linked);
-    if (!binding || state.decisions?.[binding.key]) continue;
-    const card = buildDecisionCard(binding);
-    if (dryRun) { results.push({ id, mode: 'dry-run' }); if(cfg) break; continue; }
-    const { stdout } = await execFileAsync('lark-cli', ['im', '+messages-send', '--as', 'bot',
-      '--user-id', SELF_FEISHU_USER_ID, '--msg-type', 'interactive', '--content', JSON.stringify(card),
-      '--idempotency-key', `decision-${binding.key}`, '--format', 'json'], { timeout: 20_000 });
-    const answer = JSON.parse(stdout);
-    const { message_id: messageId, chat_id: chatId } = answer?.data ?? {};
-    if (!answer?.ok || !messageId || !chatId) throw new Error('Unconfirmed Feishu Decision card identity');
-    state.decisions ??= {};
-    state.decisions[binding.key] = { ...binding, messageId, chatId };
-    saveState(state);
-    results.push({ id, mode: 'sent' });
-    if (cfg) break; // at most one new card per existing runner cycle
   }
   return results;
 }
