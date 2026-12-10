@@ -43,6 +43,7 @@ export function renderSeoGeoExtractPlist({
     join(home, '.hermes', 'node', 'bin'),
     join(home, '.local', 'bin'),
     '/opt/homebrew/bin',
+    join(home, 'google-cloud-sdk', 'bin'),
     '/opt/homebrew/share/google-cloud-sdk/bin',
     '/usr/local/bin',
     '/usr/bin',
