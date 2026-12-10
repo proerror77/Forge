@@ -204,7 +204,7 @@ export const FIELD_AUTHORITY = Object.freeze({
       ]),
       ...owned(MDN_OWNED, [
         'leadProcessing', 'salesFollowUp', 'salesTargetRevision', 'salesFollowUpApplied', 'salesProjectKey',
-        'updatedAt',
+        'updatedAt', 'followThroughSummary',
       ]),
       ...owned(initialFrom('MeetingMinutesSource'), ['meetingFollowThroughStatus']),
       ...owned(fromSource('MeetingMinutesSource'), ['matchedOrganizationId']),
@@ -5812,7 +5812,7 @@ function proposePostMeetingFollowThrough({
 
     await graph.edit(evidence, row.revision, withUpdatedAt({
       meetingFollowThroughStatus: 'proposed',
-      notes: `${p.notes ? `${p.notes}\n\n` : ''}[AIP 会后跟进提案] ${String(followThroughSummary).trim()}`.slice(0, 2000),
+      followThroughSummary: String(followThroughSummary).trim().slice(0, 2000),
     }));
 
     // 1. Optional Opportunity advancement / nextAction update

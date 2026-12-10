@@ -198,6 +198,21 @@ export const crmObjectTypes = [
           "badge": true
         }
       },
+      "followThroughSummary": {
+        "description": "会后跟进提案摘要（MDN 维护）",
+        "schema": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "required": false,
+        "renderHints": {
+          "group": "summary"
+        },
+        "classification": {
+          "sensitivity": "INTERNAL",
+          "compartments": []
+        }
+      },
       "matchedOrganizationId": {
         "description": "D1 Pipeline 会议妙记摄入时匹配的客户组织 Organization ID",
         "schema": {
