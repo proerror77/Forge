@@ -842,6 +842,7 @@ test('collect-social-job-leads.mjs loads & runs cleanly from a deployed runtime/
       'social-job-leads-boss.mjs',
       'social-job-leads-xhs.mjs',
       'pii-sanitizer.mjs',
+      'organization-names.mjs',
     ]) {
       const src = fileURLToPath(new URL(`./${fileName}`, import.meta.url));
       await copyFile(src, join(syncDir, fileName));

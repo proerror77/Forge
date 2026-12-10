@@ -23,6 +23,7 @@ import {
   shouldTriggerWechatFtsFallback,
   toUnixSeconds,
 } from './wechat-fts-fallback.mjs';
+import { organizationNames } from './organization-names.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -2089,11 +2090,7 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
 
 function extractOrgSearchTokens(org) {
   const p = org.properties ?? org;
-  const rawNames = [
-    p.name,
-    p.legalName,
-    ...(Array.isArray(p.aliases) ? p.aliases : []),
-  ].filter(v => typeof v === 'string' && v.trim().length > 0);
+  const rawNames = organizationNames(p, { includeLegalName: true });
 
   const tokens = new Set();
   for (const raw of rawNames) {

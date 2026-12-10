@@ -119,7 +119,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'sourceChannel', 'customerType', 'cooperationMode', 'notes', 'sourceSystem', 'sourceId',
         'sourceVersion', 'occurredAt',
       ]),
-      ...owned(MDN_OWNED, ['legalName', 'recordedAt', 'updatedAt', 'confirmationState']),
+      ...owned(MDN_OWNED, ['legalName', 'mergedAliases', 'recordedAt', 'updatedAt', 'confirmationState']),
     },
   },
   Person: {
@@ -743,10 +743,11 @@ async function canUpdateOrganizationProfile({ organization }, { objects }) {
   return !['superseded', 'revoked'].includes(properties.confirmationState);
 }
 
-function updateOrganizationProfile({ organization, expectedRevision, aliases, ...updates }, context) {
+function updateOrganizationProfile({ organization, expectedRevision, aliases, mergedAliases, ...updates }, context) {
   const patch = compact({
     ...updates,
     ...(aliases ? { aliases: dedupeStrings(aliases) } : {}),
+    ...(mergedAliases ? { mergedAliases: dedupeStrings(mergedAliases) } : {}),
   });
   return context.edit(organization, async graph => {
     await graph.edit(organization, expectedRevision, withUpdatedAt(patch));
@@ -775,26 +776,35 @@ function mergeOrganizations({
   return context.edit(targetOrganization, async graph => {
     const src = await graph.read(sourceOrganization);
     const dst = await graph.read(targetOrganization);
-    const combinedAliases = dedupeStrings([
-      ...(dst.properties.aliases ?? []),
+    // 被合并组织的名称记入目标的 mergedAliases（MDN 维护），目标的 aliases 不动。
+    const targetNames = new Set([dst.properties.name, ...(dst.properties.aliases ?? [])]);
+    const mergedAliases = dedupeStrings([
+      ...(dst.properties.mergedAliases ?? []),
+      src.properties.name,
       ...(src.properties.aliases ?? []),
-      ...(src.properties.name !== dst.properties.name ? [src.properties.name] : []),
-    ]);
-    let resolvedRole = targetOrgRole;
-    if (!resolvedRole && src.properties.orgRole !== dst.properties.orgRole) {
-      const roles = new Set([src.properties.orgRole, dst.properties.orgRole]);
-      if ((roles.has('partner') || roles.has('vendor')) && (roles.has('client') || roles.has('prospect'))) {
-        resolvedRole = 'mixed';
+      ...(src.properties.mergedAliases ?? []),
+    ]).filter(name => !targetNames.has(name)).slice(0, 200);
+    let targetPatch;
+    if (isSourceObject('Organization', dst.ref.id, dst.properties)) {
+      // CRM 组织的角色、合作字段和备注归 CRM：不再推算；调用方显式传入的值交给字段权威守卫判断。
+      targetPatch = compact({ mergedAliases, orgRole: targetOrgRole, notes });
+    } else {
+      let resolvedRole = targetOrgRole;
+      if (!resolvedRole && src.properties.orgRole !== dst.properties.orgRole) {
+        const roles = new Set([src.properties.orgRole, dst.properties.orgRole]);
+        if ((roles.has('partner') || roles.has('vendor')) && (roles.has('client') || roles.has('prospect'))) {
+          resolvedRole = 'mixed';
+        }
       }
+      targetPatch = compact({
+        mergedAliases,
+        orgRole: resolvedRole,
+        partnerType: dst.properties.partnerType ?? src.properties.partnerType,
+        partnerStatus: dst.properties.partnerStatus ?? src.properties.partnerStatus,
+        cooperationMode: dst.properties.cooperationMode ?? src.properties.cooperationMode,
+        notes: notes ?? dst.properties.notes,
+      });
     }
-    const targetPatch = compact({
-      aliases: combinedAliases,
-      orgRole: resolvedRole,
-      partnerType: dst.properties.partnerType ?? src.properties.partnerType,
-      partnerStatus: dst.properties.partnerStatus ?? src.properties.partnerStatus,
-      cooperationMode: dst.properties.cooperationMode ?? src.properties.cooperationMode,
-      notes: notes ?? dst.properties.notes,
-    });
     await graph.edit(sourceOrganization, sourceExpectedRevision, withUpdatedAt({
       confirmationState: 'superseded',
     }));

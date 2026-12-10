@@ -92,3 +92,86 @@ test('部署回读的 SHA 由 MDN 负责：巡检不映射，回读写入页面�
   assert.equal(objects.get('GrowthHypothesis/hyp-1').properties.stage, 'deployed');
   assert.equal(objects.get('WebPage/page-en-home').properties.deployedSha, sha);
 });
+
+const organization = (id, properties) => ({ type: 'Organization', id, properties: { id, confirmationState: 'confirmed', ...properties } });
+const mergeDecision = { type: 'Decision', id: 'dec-merge', properties: { id: 'dec-merge', name: '合并', status: 'decided' } };
+
+test('合并到 CRM 组织只写 mergedAliases', async () => {
+  const { context, objects } = makeFakeContext({
+    objects: [
+      organization('org-acc_1', { name: 'Acc One', aliases: ['A'], orgRole: 'client' }),
+      organization('org-old', { name: 'Old', aliases: ['O2'], orgRole: 'partner', partnerType: 'channel' }),
+      mergeDecision,
+    ],
+  });
+  await handlers.get('MergeOrganizations')({
+    sourceOrganization: ref('Organization', 'org-old'),
+    sourceExpectedRevision: 1,
+    targetOrganization: ref('Organization', 'org-acc_1'),
+    targetExpectedRevision: 1,
+    decision: ref('Decision', 'dec-merge'),
+  }, context);
+  const target = objects.get('Organization/org-acc_1').properties;
+  assert.deepEqual(target.mergedAliases, ['O2', 'Old']);
+  assert.deepEqual(target.aliases, ['A']);
+  assert.equal(target.orgRole, 'client');
+  assert.equal(target.partnerType, undefined);
+  assert.equal(objects.get('Organization/org-old').properties.confirmationState, 'superseded');
+});
+
+test('合并到 MDN 组织仍合并角色', async () => {
+  const { context, objects } = makeFakeContext({
+    objects: [
+      organization('org-acme', { name: 'Acme', aliases: ['ACM'], orgRole: 'client' }),
+      organization('org-acme-partner', { name: 'Acme Partner', orgRole: 'partner', partnerType: 'channel' }),
+      mergeDecision,
+    ],
+  });
+  await handlers.get('MergeOrganizations')({
+    sourceOrganization: ref('Organization', 'org-acme-partner'),
+    sourceExpectedRevision: 1,
+    targetOrganization: ref('Organization', 'org-acme'),
+    targetExpectedRevision: 1,
+    decision: ref('Decision', 'dec-merge'),
+  }, context);
+  const target = objects.get('Organization/org-acme').properties;
+  assert.equal(target.orgRole, 'mixed');
+  assert.equal(target.partnerType, 'channel');
+  assert.deepEqual(target.mergedAliases, ['Acme Partner']);
+  assert.deepEqual(target.aliases, ['ACM']);
+});
+
+test('UpdateOrganizationProfile 可维护 mergedAliases', async () => {
+  const { context, objects } = makeFakeContext({ objects: [organization('org-acc_2', { name: 'Two', aliases: ['T'] })] });
+  await handlers.get('UpdateOrganizationProfile')({
+    organization: ref('Organization', 'org-acc_2'),
+    expectedRevision: 1,
+    mergedAliases: ['Two Old', 'Ex', 'Ex'],
+  }, context);
+  assert.deepEqual(objects.get('Organization/org-acc_2').properties.mergedAliases, ['Ex', 'Two Old']);
+  const { ontology } = await import('../ontology.mjs');
+  const fn = ontology.functionTypes.find(item => item.apiName === 'UpdateOrganizationProfile');
+  const action = ontology.actionTypes.find(item => item.apiName === 'UpdateOrganizationProfile');
+  for (const schema of [fn.parameters ?? fn.input, action.parameters]) {
+    assert.equal(schema.properties.mergedAliases?.type, 'array', 'UpdateOrganizationProfile 应接受 mergedAliases');
+  }
+});
+
+test('organizationNames 包含 mergedAliases', async () => {
+  const { organizationNames } = await import('../sync/organization-names.mjs');
+  const properties = { name: 'Acme', legalName: 'Acme Ltd', aliases: ['ACM', 'Acme', ''], mergedAliases: ['Old', 'ACM'] };
+  assert.deepEqual(organizationNames(properties), ['Acme', 'ACM', 'Old']);
+  assert.deepEqual(organizationNames(properties, { includeLegalName: true }), ['Acme', 'Acme Ltd', 'ACM', 'Old']);
+  assert.deepEqual(organizationNames({}), []);
+});
+
+test('同步脚本只通过 organizationNames 读组织别名', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dir = new URL('../sync/', import.meta.url);
+  // organization-names 是读取函数本身；sync-crm-state 写 CRM 的别名；extract-pipeline-inputs 原样转存 CRM 数据行，不做名称匹配。
+  const exempt = new Set(['organization-names.mjs', 'sync-crm-state.mjs', 'extract-pipeline-inputs.mjs']);
+  const offenders = readdirSync(dir)
+    .filter(file => file.endsWith('.mjs') && !file.endsWith('.test.mjs') && !file.startsWith('verify-') && !exempt.has(file))
+    .filter(file => /\.aliases\b/.test(readFileSync(new URL(file, dir), 'utf8')));
+  assert.deepEqual(offenders, []);
+});

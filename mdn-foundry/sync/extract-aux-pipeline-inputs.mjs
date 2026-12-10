@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
+import { organizationNames } from './organization-names.mjs';
 
 const execFileAsync = promisify(execFile);
 const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
@@ -296,7 +297,7 @@ function matchOrganizationByText(text, orgs) {
   if (!lower) return null;
   for (const org of orgs) {
     if (['internal', 'vendor'].includes(org.properties?.orgRole)) continue;
-    const names = [org.properties?.name, ...(Array.isArray(org.properties?.aliases) ? org.properties.aliases : [])]
+    const names = organizationNames(org.properties)
       .map((s) => String(s || '').trim())
       .filter((s) => s.length >= 2);
     if (names.some((n) => lower.includes(n.toLowerCase()))) return org;

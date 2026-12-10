@@ -14,6 +14,7 @@ import {
   ONTOLOGY_KEY_RE,
   desensitizeIntakeText,
 } from './collect-comm-intake.mjs';
+import { organizationNames } from './organization-names.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -820,7 +821,7 @@ async function loadCompanyContext(client) {
     id: o.ref.id,
     name: o.properties.name,
     orgRole: o.properties.orgRole,
-    aliases: Array.isArray(o.properties.aliases) ? o.properties.aliases : [],
+    names: organizationNames(o.properties),
   }));
   const opportunities = (oppsRes.items ?? [])
     .filter(o => !['won', 'lost'].includes(o.properties.stage))
@@ -1038,7 +1039,7 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
     let matchedOrg = null;
     for (const org of companyContext.organizations) {
       if (org.orgRole === 'internal') continue;
-      const names = [org.name, ...(org.aliases ?? [])].filter(n => typeof n === 'string' && n.length >= 2);
+      const names = (org.names ?? organizationNames(org)).filter(n => typeof n === 'string' && n.length >= 2);
       if (names.some(n => combined.includes(n))) {
         matchedOrg = org;
         break;

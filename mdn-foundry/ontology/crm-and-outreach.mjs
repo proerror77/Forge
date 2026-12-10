@@ -353,6 +353,22 @@ export const crmObjectTypes = [
           "group": "identity"
         }
       },
+      "mergedAliases": {
+        "description": "合并进本组织的其他组织名称（MDN 维护）",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
+        },
+        "required": false,
+        "renderHints": {
+          "group": "identity"
+        }
+      },
       "partnerType": {
         "description": "合作方类别",
         "schema": {
@@ -3422,6 +3438,15 @@ export const crmActionTypes = [
             "maxLength": 2000
           },
           "maxItems": 50
+        },
+        "mergedAliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
         },
         "partnerType": {
           "type": "string",
@@ -7071,6 +7096,15 @@ export const crmFunctionTypes = [
             "maxLength": 2000
           },
           "maxItems": 50
+        },
+        "mergedAliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
         },
         "partnerType": {
           "type": "string",

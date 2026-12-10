@@ -1149,19 +1149,14 @@ function diffScalarFields(existingProps, desiredProps, fieldNames) {
   return changed;
 }
 
-function hasNewAliases(existingAliases, desiredAliases) {
-  if (!Array.isArray(desiredAliases) || desiredAliases.length === 0) return false;
-  const existingSet = new Set(Array.isArray(existingAliases) ? existingAliases : []);
-  return desiredAliases.some(alias => !existingSet.has(alias));
+/** CRM 别名去重、排序；没有别名时返回 undefined，数据行不带该字段。 */
+function crmAliases(aliases) {
+  const sorted = [...new Set(Array.isArray(aliases) ? aliases.filter(Boolean) : [])].sort();
+  return sorted.length > 0 ? sorted : undefined;
 }
 
-function mergeAliases(existingAliases, desiredAliases) {
-  const combined = new Set([
-    ...(Array.isArray(existingAliases) ? existingAliases : []),
-    ...(Array.isArray(desiredAliases) ? desiredAliases : []),
-  ]);
-  const sorted = [...combined].filter(Boolean).sort();
-  return sorted.length > 0 ? sorted : undefined;
+function sameAliases(existingAliases, desiredAliases) {
+  return JSON.stringify(crmAliases(existingAliases) ?? []) === JSON.stringify(crmAliases(desiredAliases) ?? []);
 }
 
 export function computeSyncPlan(model, existing = null, checkpoint = null) {
@@ -1248,19 +1243,11 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    // Protect human-upgraded orgRole on confirmed organizations from being downgraded to prospect
-    let effectiveOrgRole = org.payload.orgRole;
-    if (
-      existingConfirmation === 'confirmed' &&
-      ['client', 'internal', 'mixed'].includes(match.properties?.orgRole) &&
-      effectiveOrgRole === 'prospect'
-    ) {
-      effectiveOrgRole = match.properties.orgRole;
-    }
-
-    const desiredComparable = { ...org.payload, orgRole: effectiveOrgRole };
+    // CRM 组织的数据行只反映 CRM：orgRole、aliases 都取 CRM 的值（字段权威见 docs/FIELD-AUTHORITY-DESIGN.md）。
+    // MDN 合并进来的名称在 mergedAliases，由 MDN 维护，不经过这里。
+    const desiredComparable = { ...org.payload };
     const changedFields = diffScalarFields(match.properties, desiredComparable, ORG_SYNC_SCALAR_FIELDS);
-    if (hasNewAliases(match.properties?.aliases, desiredComparable.aliases)) {
+    if (!sameAliases(match.properties?.aliases, desiredComparable.aliases)) {
       changedFields.push('aliases');
     }
 
@@ -1274,12 +1261,11 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    // Build full datasource row preserving existing aliases + omitting human-owned edit-only fields
-    const mergedAliases = mergeAliases(match.properties?.aliases, desiredComparable.aliases);
+    // Full datasource row from CRM only; edit-only fields stay out of the row.
     const row = pickFields({
       ...desiredComparable,
       id: existingId,
-      aliases: mergedAliases,
+      aliases: crmAliases(desiredComparable.aliases),
     }, CRM_ORG_SOURCE_FIELDS);
 
     orgIndexRows.push({
