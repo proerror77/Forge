@@ -109,10 +109,78 @@ const effectivePrompts = {
   outreach: adaptPromotedPromptForFoundryTools('outreach', overlay.outreach).systemPrompt,
   unmapped: AIP_CONSULTATION_SYSTEM_PROMPT,
 };
+const noToolReply = 'Synthetic model acknowledgement without a tool call.';
+const configuredReminder = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
+const legacyReminders = {
+  consultation: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
+  outreach: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
+  unmapped: configuredReminder,
+};
 const changedPrompt = '  合成工作流修订版。\r\n\n';
 const toolCall = (name, input, turn) => ({
   id: 'synthetic-tool-' + turn, type: 'function', function: { name, arguments: JSON.stringify(input) },
 });
+
+// 仅归一化隔离运行生成的标识与时间。每个请求的系统提示词仍独立进行逐字比较。
+function comparableRun({ requests, result, scenario }) {
+  const { taskId, workflowRunId, object } = requests[0].context;
+  const ids = [
+    [taskId, '<task>'], [workflowRunId, '<run>'], [scenario.id, '<scenario>'], [object.id, '<target>'],
+  ];
+  for (const { ref, after } of scenario.objects) {
+    if (ref.type === 'ExternalDispatch') {
+      assert.ok(after.dedupeKey);
+      ids.push([ref.id, '<dispatch>'], [after.dedupeKey, '<dispatch-dedupe>']);
+    }
+  }
+  const normalize = (value, key) => {
+    if (Array.isArray(value)) return value.map(item => normalize(item));
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, normalize(item, name)]));
+    }
+    if (typeof value !== 'string') return value;
+    if (['nextFollowUpAt', 'occurredAt', 'recordedAt', 'updatedAt'].includes(key)
+      && /^\d{4}-\d{2}-\d{2}T.+Z$/.test(value) && Date.parse(value) !== Date.parse(date)) {
+      return '<generated-time>';
+    }
+    return ids.reduce((text, [id, placeholder]) => text.replaceAll(id, placeholder), value);
+  };
+  const bodies = requests.map(({ body }, turn) => normalize({
+    ...body,
+    messages: body.messages.map((message, index) => {
+      if (turn > 0 && index === 3) return { ...message, content: '<reminder>' };
+      if (message.role === 'tool') return { ...message, content: JSON.parse(message.content) };
+      return message;
+    }),
+  }));
+  const sortByDigest = list => list.map(item => normalize(item)).sort((a, b) => digest(a).localeCompare(digest(b)));
+  return {
+    bodies,
+    effects: {
+      validator: normalize(result), objects: sortByDigest(scenario.objects), links: sortByDigest(scenario.links),
+      scenarioState: scenario.state, scenarioRevision: scenario.revision, review: scenario.review,
+    },
+  };
+}
+
+function compareNoToolRuns(t, fixture, legacy, configured) {
+  const actual = comparableRun(configured);
+  const expected = comparableRun(legacy);
+  for (const [turn, body] of actual.bodies.entries()) {
+    assert.equal(digest(body), digest(expected.bodies[turn]), fixture.key + ' HTTP turn ' + (turn + 1));
+  }
+  assert.equal(digest(actual.effects), digest(expected.effects), fixture.key + ' Scenario and validator effects');
+  const earlier = legacy.requests[1].body.messages[3].content;
+  const later = configured.requests[1].body.messages[3].content;
+  const reminderEvidence = text => ({
+    codePoints: [...text].length, utf8Bytes: Buffer.byteLength(text), sha256: sha(text),
+  });
+  t.diagnostic(JSON.stringify({ synthetic: true, workflow: fixture.workflow.name, comparedTurns: actual.bodies.length,
+    reminderMatches: earlier === later, legacyReminder: reminderEvidence(earlier), configuredReminder: reminderEvidence(later),
+    comparableRequestDigest: digest(actual.bodies), comparableEffectsDigest: digest(actual.effects),
+    stagedObjects: actual.effects.objects.map(item => item.ref.type), stagedLinks: actual.effects.links.map(item => item.type),
+  }));
+}
 
 test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge validators', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'forge-driver-evidence-'));
@@ -133,42 +201,63 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     owner: operator.owner, provider: destination.provider, model: destination.name, active,
     clearance: { sensitivity: 'CONFIDENTIAL', compartments: [] },
   });
+  const fixtureOrigins = new Set();
+  let unexpectedFetches = 0;
   const loopback = async (handler) => {
     const server = createServer(handler);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(() => new Promise(done => server.close(done)));
-    return 'http://127.0.0.1:' + server.address().port;
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    fixtureOrigins.add(origin);
+    return origin;
   };
   const nativeFetch = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', (input, options) => {
-    assert.equal(new URL(input).hostname, '127.0.0.1');
+    if (!fixtureOrigins.has(new URL(input).origin)) {
+      unexpectedFetches++;
+      throw new Error('Unexpected fetch destination in the isolated fixture');
+    }
     return nativeFetch(input, options);
   });
   const modelUrl = await loopback(async (request, response) => {
     try {
+      assert.equal(request.method, 'POST');
       assert.equal(request.url, '/v1/chat/completions');
+      assert.equal(request.headers['content-type'], 'application/json');
       assert.equal(request.headers.authorization, 'Bearer ' + modelToken);
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
       const context = JSON.parse(body.messages[1].content.split('\n').at(-1));
       const fixture = fixtures.find(item => item.type === context.object.type);
-      const turn = body.messages.filter(message => message.role === 'tool').length;
-      captured.push({ body, context, turn });
+      const toolResults = body.messages.filter(message => message.role === 'tool');
+      captured.push({ body, context });
+      const firstTurn = body.messages.length === 2;
+      if ((firstTurn && context.object.id !== 'consultation-revoked') || context.object.id.endsWith('-turn-cap')) {
+        if (context.object.id.endsWith('-reminder-denied')) await clearance(false);
+        if (context.object.id.endsWith('-reminder-canceled')) {
+          const canceled = await gatewayRequest('/tasks/' + context.taskId + '/cancel', 'POST');
+          assert.equal(canceled.state, 'canceled');
+        }
+        response.end(JSON.stringify({ choices: [{ message: { content: noToolReply } }] }));
+        return;
+      }
       const { proposal } = fixture.workflow;
       const action = { action: proposal.actions[0], scenarioId: context.scenarioId, input: fixture.actionInput(context.object) };
       const validator = { function: proposal.validation.function, scenarioId: context.scenarioId,
         input: { [proposal.validation.objectParameter]: context.object } };
-      const calls = [
-        toolCall('evaluate_function', { function: proposal.functions[0], scenarioId: context.scenarioId,
+      const stageCalls = [
+        toolCall('evaluate_function', { function: fixture.type === 'WebPage' ? 'ListBuyerIntentClusters' : proposal.functions[0], scenarioId: context.scenarioId,
           input: fixture.contextInput(context.object) }, 0),
         toolCall('apply_action', action, 1),
         ...(!proposal.functions.includes(proposal.validation.function) ? [] : [toolCall('evaluate_function', validator, 2)]),
-        toolCall('submit_workflow_proposal', {}, 3),
       ];
-      if (turn > 0) assert.equal(JSON.parse(body.messages.at(-1).content)?.error, undefined);
-      response.end(JSON.stringify({ choices: [{ message: { tool_calls: [calls[turn]] } }] }));
+      const toolCalls = toolResults.length === 0
+        ? (context.object.id === 'consultation-revoked' ? stageCalls.slice(0, 1) : stageCalls)
+        : [toolCall('submit_workflow_proposal', {}, 3)];
+      for (const result of toolResults) assert.equal(JSON.parse(result.content)?.error, undefined);
+      response.end(JSON.stringify({ choices: [{ message: { tool_calls: toolCalls } }] }));
     } catch (error) {
       httpFailure ??= error;
       response.writeHead(500).end();
@@ -176,7 +265,8 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
   });
   Object.assign(process.env, {
     MDN_AIP_PROVIDER: destination.provider, MDN_AIP_MODEL: destination.name, MDN_AIP_API_KEY: modelToken,
-    MDN_AIP_BASE_URL: modelUrl + '/v1', FOUNDRY_RULE_WORKFLOW_RESOLUTION: 'published-v1',
+    MDN_AIP_BASE_URL: modelUrl + '/v1', MDN_AIP_MAX_TURNS: '5',
+    FOUNDRY_RULE_WORKFLOW_RESOLUTION: 'published-v1',
   });
   const manifest = execFileSync(process.execPath, [
     fileURLToPath(new URL('../package-installation.mjs', import.meta.url)), engine, dir,
@@ -245,15 +335,16 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     db, capabilities, ontology, async credential => credential === token ? operator : undefined, undefined,
     { licenseGate: false, warmKernel: false, workflowLlmDriver: driver });
   const gateway = await loopback(host.app);
-  async function call(operation, input, status = 200) {
-    const response = await fetch(gateway + '/ontology/services/' + operation, {
-      method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-      body: JSON.stringify(input),
+  async function gatewayRequest(path, method, input) {
+    const response = await fetch(gateway + path, {
+      method, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: input === undefined ? undefined : JSON.stringify(input),
     });
     const json = await response.json();
-    assert.equal(response.status, status, JSON.stringify(json));
+    assert.equal(response.status, 200, JSON.stringify(json));
     return json;
   }
+  const call = (operation, input) => gatewayRequest('/ontology/services/' + operation, 'POST', input);
 
   const times = { occurredAt: date, recordedAt: date, updatedAt: date };
   async function seed(object) {
@@ -293,24 +384,50 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     assert.equal(queued.workflow_revision, revision);
     return queued;
   };
-  async function complete(fixture, queued, expectedPrompt, configured, denied = false) {
+  async function complete(fixture, queued, expectedPrompt, configured, outcome = 'completed') {
     const before = captured.length;
     assert.equal(await automate.runOne(), true);
     const dispatch = await row('workflow_runs', queued.id);
     assert.equal(dispatch.state, 'waiting-proposal', dispatch.error);
+    const workerStarted = Date.now();
     assert.equal(await worker.runOne(), true);
+    const workerFinished = Date.now();
     assert.ifError(httpFailure);
     const task = await row('tasks', dispatch.proposal_task);
     assert.equal(task.input.message, fixture.workflow.proposal.goal);
-    assert.equal(task.state, denied ? 'failed' : 'completed', task.error);
+    assert.equal(task.state, ['completed', 'canceled'].includes(outcome) ? outcome : 'failed', task.error);
     assert.equal(await automate.runOne(), true);
     const settled = await row('workflow_runs', queued.id);
-    assert.equal(settled.state, denied ? 'failed' : 'waiting-approval', settled.error);
+    assert.equal(settled.state, outcome === 'completed' ? 'waiting-approval' : 'failed', settled.error);
     const requests = captured.slice(before);
-    assert.equal(requests.length, denied ? 1 : fixture.type === 'WebPage' ? 4 : 3);
+    const expectedSends = outcome === 'completed' ? 3 : outcome === 'turn-cap' ? 5 : 1;
+    assert.equal(requests.length, expectedSends);
+    const reminder = configured ? configuredReminder : legacyReminders[fixture.key];
+    for (const { body } of requests.slice(1, outcome === 'turn-cap' ? undefined : 2)) {
+      assert.ok(body.messages.length > 2);
+      for (let index = 2; index < body.messages.length; index += 2) {
+        assert.deepEqual(body.messages.slice(index, index + 2), [
+          { role: 'assistant', content: noToolReply }, { role: 'user', content: reminder },
+        ]);
+      }
+    }
+    if (outcome === 'turn-cap') {
+      assert.deepEqual(requests.map(({ body }) => body.messages.length), [2, 4, 6, 8, 10]);
+    }
+    if (outcome === 'completed') {
+      const stageCalls = requests[2].body.messages[4].tool_calls;
+      const expectedTools = ['evaluate_function', 'apply_action'];
+      if (fixture.type === 'WebPage') expectedTools.push('evaluate_function');
+      assert.deepEqual(stageCalls.map(call => call.function.name), expectedTools);
+      assert.equal(JSON.parse(stageCalls[1].function.arguments).action, fixture.workflow.proposal.actions[0]);
+    }
+    if (outcome !== 'completed' && queued.object_ref.id !== 'consultation-revoked') {
+      assert.equal(task.cognitive_tool_calls, 0);
+    }
     for (const { body, context } of requests) {
       assert.equal(body.model, destination.name);
-      assert.deepEqual(body.messages[0], { role: 'system', content: expectedPrompt });
+      assert.ok(body.messages[0].role === 'system' && body.messages[0].content === expectedPrompt,
+        'System message differs from the effective workflow prompt');
       assert.equal(context.goal, fixture.workflow.proposal.goal);
       assert.equal(context.scenarioId, dispatch.proposal_scenario);
     }
@@ -323,20 +440,30 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
       assert.deepEqual(promptEvent.effectiveModel, destination);
       assert.equal(promptEvent.configurationDigest, digest({ model: destination, systemPrompt: expectedPrompt }));
     }
-    assert.equal(JSON.stringify(trace).includes(JSON.stringify(expectedPrompt.trim()).slice(1, -1)), false);
-    if (denied) {
+    const traceJson = JSON.stringify(trace);
+    assert.equal(traceJson.includes(JSON.stringify(expectedPrompt.trim()).slice(1, -1)), false);
+    assert.equal(traceJson.includes(fixture.workflow.proposal.goal), false);
+    let evidence;
+    if (outcome === 'denied') {
       assert.ok(trace.events.some(event => event.kind === 'egress' && event.state === 'blocked'));
-    } else {
+    } else if (outcome === 'completed') {
       const validator = fixture.workflow.proposal.validation;
-      const validation = await fetch(gateway + '/ontology/functions', {
-        method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-        body: JSON.stringify({ function: validator.function, scenarioId: dispatch.proposal_scenario,
-          input: { [validator.objectParameter]: queued.object_ref } }),
+      const result = await gatewayRequest('/ontology/functions', 'POST', {
+        function: validator.function, scenarioId: dispatch.proposal_scenario,
+        input: { [validator.objectParameter]: queued.object_ref },
       });
-      const result = await validation.json();
-      assert.equal(validation.status, 200, JSON.stringify(result));
       assert.equal(result.valid, true, JSON.stringify(result));
       if (fixture.type !== 'CommunicationIntake') assert.equal(result.hasTier2Dispatch ?? result.hasStagedDispatch, true);
+      const scenario = await gatewayRequest('/ontology/scenarios/' + dispatch.proposal_scenario, 'GET');
+      assert.equal(scenario.conflicts, false);
+      assert.ok(scenario.objects.length > 0);
+      if (fixture.key === 'outreach') {
+        const thread = scenario.objects.find(item => item.ref.type === fixture.type);
+        const scheduledFrom = Date.parse(thread.after.nextFollowUpAt) - 5 * 86400_000;
+        assert.ok(scheduledFrom >= workerStarted && scheduledFrom <= workerFinished,
+          'Expected a staged follow-up five days after the worker run');
+      }
+      evidence = { requests, result, scenario };
     }
     if (fixture.stateProperty) {
       const live = await objects.read(queued.object_ref);
@@ -348,8 +475,10 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
       task: task.id, scenario: dispatch.proposal_scenario, workflowId: queued.workflow_id,
       workflow: fixture.workflow.name, revision: queued.workflow_revision,
       configured, configurationDigest: promptEvent?.configurationDigest, promptSha256: sha(expectedPrompt),
-      providerSends: requests.length, result: settled.state }));
-    return requests[0].body.messages[0].content;
+      providerSends: requests.length, taskState: task.state, result: settled.state, outcome, fixtureCase: queued.object_ref.id,
+      modelTrace: trace.events.filter(event => event.kind === 'model').map(event => event.state),
+    }));
+    return evidence;
   }
 
   for (const fixture of fixtures) {
@@ -365,30 +494,37 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
       ...fixture.workflow, id: original.id, revision,
       proposal: { ...fixture.workflow.proposal, llm: { model: destination, systemPrompt } },
     });
-    const migration = await save(1, legacy);
+    const migration = await save(1, legacy.requests[0].body.messages[0].content);
     await publish(migration.revision);
     if (fixture.key !== 'consultation') {
-      await complete(fixture, await enqueue(fixture, 'migrated', 2), expected, true);
+      const migrated = await complete(fixture, await enqueue(fixture, 'migrated', 2), expected, true);
+      compareNoToolRuns(t, fixture, legacy, migrated);
       await disable();
       continue;
     }
     const draft = await save(2, changedPrompt);
     const pinned = await enqueue(fixture, 'pinned-before-publication', 2);
     await publish(draft.revision);
-    await complete(fixture, pinned, expected, true);
+    const migrated = await complete(fixture, pinned, expected, true);
+    compareNoToolRuns(t, fixture, legacy, migrated);
     await complete(fixture, await enqueue(fixture, 'next-publication', 3), changedPrompt, true);
     const revoked = await enqueue(fixture, 'revoked', 3);
     revokeAfterTurnOne = true;
-    await complete(fixture, revoked, changedPrompt, true, true);
+    await complete(fixture, revoked, changedPrompt, true, 'denied');
     assert.equal(revokedAfterToolResult, true);
     revokeAfterTurnOne = false;
     await clearance(true);
+    await complete(fixture, await enqueue(fixture, 'reminder-denied', 3), changedPrompt, true, 'denied');
+    await clearance(true);
+    await complete(fixture, await enqueue(fixture, 'reminder-canceled', 3), changedPrompt, true, 'canceled');
+    await complete(fixture, await enqueue(fixture, 'turn-cap', 3), changedPrompt, true, 'turn-cap');
     await disable();
   }
 
   assert.equal(await automate.runOne(), false);
   assert.equal(await worker.runOne(), false);
   assert.equal(promotedReads, 4);
+  assert.equal(unexpectedFetches, 0);
   assert.deepEqual(provenance.map(item => [item.workflowKey, item.source, item.legacy_prompt_mapping]), [
     ['consultation', 'mdn_agents_promoted', true],
     ['outreach', 'mdn_agents_promoted', true],
@@ -396,7 +532,8 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
   ]);
   assert.equal((await db.query(`SELECT id FROM ${db.schema}.action_effects`)).rowCount, 0);
   const diagnostics = JSON.stringify([provenance, ...logs.map(log => log.mock.calls.map(call => call.arguments))]);
-  for (const prompt of [...Object.values(overlay), ...Object.values(effectivePrompts), changedPrompt]) {
+  for (const prompt of [...Object.values(overlay), ...Object.values(effectivePrompts), changedPrompt,
+    ...fixtures.map(item => item.workflow.proposal.goal)]) {
     assert.equal(diagnostics.includes(JSON.stringify(prompt).slice(1, -1)), false);
   }
 });

@@ -44,6 +44,10 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
       res.writeHead(503).end(body.messages[0].content);
       return;
     }
+    if (mode === 'no-tool') {
+      res.end(JSON.stringify({ choices: [{ message: { content: 'Synthetic reply without tools.' } }] }));
+      return;
+    }
     const first = body.messages.length === 2;
     res.end(JSON.stringify(first ? completion('read_fixture', { id: 'only' }) : completion('submit_workflow_proposal', {})));
   });
@@ -53,7 +57,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   const endpoint = `http://127.0.0.1:${server.address().port}`;
   const installedEnv = {
     MDN_AIP_PROVIDER: model.provider, MDN_AIP_MODEL: model.name,
-    MDN_AIP_BASE_URL: endpoint + '/v1', MDN_AIP_API_KEY: token,
+    MDN_AIP_BASE_URL: endpoint + '/v1', MDN_AIP_API_KEY: token, MDN_AIP_MAX_TURNS: '10',
   };
   const previous = Object.fromEntries(Object.keys(installedEnv).map(key => [key, process.env[key]]));
   Object.assign(process.env, installedEnv);
@@ -144,6 +148,31 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   });
   assert.deepEqual(events.splice(0), ['authorize', 'fetch']);
   assert.equal(requests.length, 5);
+  mode = 'no-tool';
+  const controller = new AbortController();
+  const cancellation = new Error('Synthetic cancellation during second authorization');
+  let checks = 0;
+  await assert.rejects(driver.runConfigured(prompt, tools, controller.signal, configuration, async () => {
+    events.push('authorize');
+    if (++checks === 2) controller.abort(cancellation);
+  }), error => error === cancellation);
+  assert.deepEqual(events.splice(0), ['authorize', 'fetch', 'authorize']);
+  assert.equal(requests.length, 6);
+
+  Object.assign(process.env, installedEnv);
+  const legacyDriver = createDeepSeekAgentDriver({
+    promptLoader: { async resolveForWorkflow(workflowKey, systemPrompt) {
+      return { systemPrompt, provenance: { workflowKey, source: 'synthetic-inline' } };
+    } },
+    logger: null,
+  });
+  for (const [maxTurns, expected] of [['1', 4], ['100', 20]]) {
+    process.env.MDN_AIP_MAX_TURNS = maxTurns;
+    await driver.runConfigured(prompt, tools, signal, configuration, authorize);
+    assert.deepEqual(events.splice(0), Array.from({ length: expected }, () => ['authorize', 'fetch']).flat());
+    await legacyDriver.run(prompt, tools, signal);
+    assert.deepEqual(events.splice(0), Array(expected).fill('fetch'));
+  }
   assert.equal(overlayReads, 0);
   assert.deepEqual(provenance, []);
   assert.deepEqual(driver.getPromptProvenanceHistory(), []);
