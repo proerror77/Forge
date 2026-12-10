@@ -595,7 +595,7 @@ function sanitizeErrorMessage(err, secretToken = '') {
   return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'unknown error';
 }
 
-function parseRetryAfterMs(headerVal, maxDelayMs) {
+function parseRetryAfterMs(headerVal, maxDelayMs, nowMsFn = () => Date.now()) {
   if (!headerVal) return null;
   const trimmed = String(headerVal).trim();
   if (!trimmed) return null;
@@ -604,28 +604,69 @@ function parseRetryAfterMs(headerVal, maxDelayMs) {
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(maxDelayMs, Math.max(0, dateMs - Date.now()));
+    return Math.min(maxDelayMs, Math.max(0, dateMs - nowMsFn()));
   }
   return null;
+}
+
+function sanitizeWebPageIndexStatus(raw, fallback = 'unknown') {
+  return VALID_WEBPAGE_INDEX_STATUSES.includes(raw) ? raw : fallback;
+}
+
+function disambiguateCollidingRowId(baseId, cleanUrl, takenIds) {
+  if (!takenIds.has(baseId)) return baseId;
+  const hash = createHash('sha256').update(cleanUrl).digest('hex').slice(0, 8);
+  const prefix = String(baseId).slice(0, 136);
+  let candidate = `${prefix}-var-${hash}`;
+  let suffix = 2;
+  while (takenIds.has(candidate)) {
+    candidate = `${prefix.slice(0, 130)}-var-${hash}-${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
 }
 
 export function gscPropertyCoversUrl(property, rawUrl) {
   if (typeof property !== 'string' || !property.trim() || typeof rawUrl !== 'string' || !rawUrl.trim()) {
     return false;
   }
+  const trimmedProp = property.trim();
   let parsed;
   try {
-    parsed = new URL(rawUrl);
+    parsed = new URL(rawUrl.trim());
   } catch {
     return false;
   }
-  if (property.startsWith('sc-domain:')) {
-    const host = parsed.hostname.toLowerCase();
-    const domain = property.slice('sc-domain:'.length).trim().toLowerCase();
-    if (!domain) return false;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (/^sc-domain:/i.test(trimmedProp)) {
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    const domain = trimmedProp.slice('sc-domain:'.length).trim().toLowerCase().replace(/\.$/, '');
+    if (!domain || /[\s/:@]/.test(domain)) return false;
     return host === domain || host.endsWith(`.${domain}`);
   }
-  return parsed.href.startsWith(property);
+  let propUrl;
+  try {
+    propUrl = new URL(trimmedProp);
+  } catch {
+    return false;
+  }
+  if (propUrl.protocol !== 'http:' && propUrl.protocol !== 'https:') {
+    return false;
+  }
+  if (propUrl.search || propUrl.hash) {
+    return false;
+  }
+  if (parsed.origin !== propUrl.origin) {
+    return false;
+  }
+  const propPath = propUrl.pathname || '/';
+  if (propPath === '/') return true;
+  if (propPath.endsWith('/')) {
+    return parsed.pathname.startsWith(propPath);
+  }
+  return parsed.pathname === propPath || parsed.pathname.startsWith(`${propPath}/`);
 }
 
 export function parseValidIsoTimestamp(raw) {
@@ -882,7 +923,7 @@ export async function inspectGscUrls({
           const apiMsg = data?.error?.message || `HTTP ${res.status}`;
           const errMsg = sanitizeErrorMessage(`GSC urlInspection HTTP ${res.status}: ${apiMsg}`, token);
           if (retryable && attempt < effectiveMaxRetries) {
-            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), effectiveRetryMaxMs);
+            const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after'), effectiveRetryMaxMs, nowMsFn);
             const backoffMs = Math.min(effectiveRetryMaxMs, effectiveRetryBaseMs * (2 ** attempt));
             const delayMs = retryAfterMs ?? backoffMs;
             if (deadline - nowMsFn() > delayMs + 250) {
@@ -997,6 +1038,7 @@ export async function inspectGscUrls({
 
 export async function extractGscSync({
   websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
+  siteUrl = null,
   existingWebPages = [],
   sitemapUrls = [],
   gscConfigOverride = null,
@@ -1014,7 +1056,11 @@ export async function extractGscSync({
   nowMsFn = () => Date.now(),
   now = new Date(),
 } = {}) {
-  const gscConfig = { ...loadGscConfig(websiteRepoDir), ...(gscConfigOverride ?? {}) };
+  const gscConfig = {
+    ...loadGscConfig(websiteRepoDir),
+    ...(siteUrl ? { siteUrl } : {}),
+    ...(gscConfigOverride ?? {}),
+  };
   const tokenRes = tokenResolver(gscConfig);
   if (!tokenRes?.ok || !tokenRes.token) {
     // CRITICAL INVARIANT: NEVER fabricate 0 values or overwrite existing TSP on OAuth failure!
@@ -1154,13 +1200,26 @@ export async function extractGscSync({
 
   const sortedCleanUrls = [...cleanUrlMap.keys()].sort();
   const inspectionTargetUrls = [];
+  const rowDescriptors = [];
+  const canonicalReservedIds = new Set();
+
   for (const cleanUrl of sortedCleanUrls) {
-    const { parsed } = cleanUrlMap.get(cleanUrl);
+    const { parsed, rawUrls } = cleanUrlMap.get(cleanUrl);
     const sameOrigin = parsed.origin === siteOrigin;
     const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    const existing = sameOrigin ? (pageByUrl.get(cleanUrl) ?? pageByPath.get(parsed.pathname)) : null;
+    const baseMeta = existing ?? deriveFallbackPageMeta(cleanUrl);
+    const meta = sameOrigin
+      ? baseMeta
+      : {
+          ...baseMeta,
+          id: `page-alt-${parsed.hostname.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${baseMeta.id.replace(/^page-/, '')}`.slice(0, 150),
+        };
     if (inSitemap) {
       inspectionTargetUrls.push(cleanUrl);
+      canonicalReservedIds.add(meta.id);
     }
+    rowDescriptors.push({ cleanUrl, parsed, rawUrls, sameOrigin, inSitemap, existing, meta });
   }
 
   const inspection = skipUrlInspection
@@ -1193,6 +1252,8 @@ export async function extractGscSync({
 
   const csvRows = [];
   const tspPoints = [];
+  const emittedIds = new Set();
+  const nonCanonicalTakenIds = new Set(canonicalReservedIds);
   let unregisteredLeakedUrls = 0;
   let inspectedIndexedCount = 0;
   let inspectedNonIndexedCount = 0;
@@ -1202,19 +1263,15 @@ export async function extractGscSync({
   let degradedToUnknown = 0;
   const statusBreakdown = emptyStatusBreakdown();
 
-  for (const cleanUrl of sortedCleanUrls) {
-    const { parsed, rawUrls } = cleanUrlMap.get(cleanUrl);
-    const sameOrigin = parsed.origin === siteOrigin;
-    const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+  for (const descriptor of rowDescriptors) {
+    const { cleanUrl, parsed, rawUrls, inSitemap, existing, meta } = descriptor;
     const isCanonicalInspectable = inSitemap;
-    const existing = sameOrigin ? (pageByUrl.get(cleanUrl) ?? pageByPath.get(parsed.pathname)) : null;
-    const baseMeta = existing ?? deriveFallbackPageMeta(cleanUrl);
-    const meta = sameOrigin
-      ? baseMeta
-      : {
-          ...baseMeta,
-          id: `page-alt-${parsed.hostname.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${baseMeta.id.replace(/^page-/, '')}`.slice(0, 150),
-        };
+    const rowId = inSitemap
+      ? disambiguateCollidingRowId(meta.id, cleanUrl, emittedIds)
+      : disambiguateCollidingRowId(meta.id, cleanUrl, nonCanonicalTakenIds);
+    emittedIds.add(rowId);
+    nonCanonicalTakenIds.add(rowId);
+
     const m7 = rawUrls.map(u => metrics7dByUrl.get(u)).find(Boolean) ?? null;
     const m28 = rawUrls.map(u => metrics28dByUrl.get(u)).find(Boolean) ?? null;
     const hasPositiveImpressions = rawUrls.some(
@@ -1223,9 +1280,8 @@ export async function extractGscSync({
 
     if (!inSitemap) unregisteredLeakedUrls += 1;
 
-    const existingStatus = VALID_WEBPAGE_INDEX_STATUSES.includes(existing?.indexStatus)
-      ? existing.indexStatus
-      : null;
+    const existingStatus = sanitizeWebPageIndexStatus(existing?.indexStatus, null);
+    const fallbackStatus = existingStatus ?? sanitizeWebPageIndexStatus(meta.indexStatus, 'unknown');
     const inspected = inspection.resultsByUrl.get(cleanUrl) ?? null;
 
     let indexStatus;
@@ -1236,7 +1292,7 @@ export async function extractGscSync({
         pageRole: existing?.pageRole ?? meta.pageRole,
         existingIndexStatus: existingStatus,
       });
-      indexStatus = mapped ?? (existingStatus ?? meta.indexStatus ?? 'unknown');
+      indexStatus = sanitizeWebPageIndexStatus(mapped, fallbackStatus);
       if (indexStatus === 'indexed') inspectedIndexedCount += 1;
       else inspectedNonIndexedCount += 1;
       // Populate validated ISO8601 lastCrawlAt from GSC URL Inspection; leave empty when absent.
@@ -1252,7 +1308,7 @@ export async function extractGscSync({
         indexStatus = 'indexed';
         degradedFromImpressions += 1;
       } else {
-        indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+        indexStatus = fallbackStatus;
         degradedToUnknown += 1;
       }
       lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
@@ -1262,24 +1318,26 @@ export async function extractGscSync({
       } else if (hasPositiveImpressions) {
         indexStatus = 'indexed';
       } else {
-        indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+        indexStatus = fallbackStatus;
       }
       lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
     } else {
       // Isolated unregistered / leaked URL (e.g. /hyperframes/*): never synthesize 'indexed' or fabricate lastCrawlAt.
-      indexStatus = existingStatus ?? meta.indexStatus ?? 'unknown';
+      indexStatus = fallbackStatus;
       lastCrawlAt = parseValidIsoTimestamp(existing?.lastCrawlAt);
     }
+
+    indexStatus = sanitizeWebPageIndexStatus(indexStatus, 'unknown');
 
     if (isCanonicalInspectable && Object.hasOwn(statusBreakdown, indexStatus)) {
       statusBreakdown[indexStatus] += 1;
     }
-    if (lastCrawlAt) {
+    if (isCanonicalInspectable && lastCrawlAt) {
       withLastCrawlAtCount += 1;
     }
 
     csvRows.push({
-      id: meta.id,
+      id: rowId,
       name: existing?.name ?? meta.name,
       url: cleanUrl,
       path: existing?.path ?? parsed.pathname,
@@ -1290,10 +1348,10 @@ export async function extractGscSync({
       inSitemap,
       lastCrawlAt,
       dataScope: existing?.dataScope ?? 'public_safe',
-      gsc_impressions_7d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_impressions_7d', 'impressions') : '',
-      gsc_clicks_7d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_clicks_7d', 'clicks') : '',
-      gsc_avg_position_7d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_avg_position_7d', 'position') : '',
-      gsc_impressions_28d: inSitemap ? buildTspRef('mdn-gsc-sync', meta.id, 'gsc_impressions_28d', 'impressions') : '',
+      gsc_impressions_7d: inSitemap ? buildTspRef('mdn-gsc-sync', rowId, 'gsc_impressions_7d', 'impressions') : '',
+      gsc_clicks_7d: inSitemap ? buildTspRef('mdn-gsc-sync', rowId, 'gsc_clicks_7d', 'clicks') : '',
+      gsc_avg_position_7d: inSitemap ? buildTspRef('mdn-gsc-sync', rowId, 'gsc_avg_position_7d', 'position') : '',
+      gsc_impressions_28d: inSitemap ? buildTspRef('mdn-gsc-sync', rowId, 'gsc_impressions_28d', 'impressions') : '',
       sourceSystem: 'pipe-mdn-gsc-sync',
       sourceId: existing?.path ?? parsed.pathname,
       sourceVersion,
@@ -1303,18 +1361,18 @@ export async function extractGscSync({
     // Only record numeric TSP points for sitemap-registered pages ACTUALLY observed in GSC (never zero-fill absent pages!)
     if (inSitemap && m7) {
       tspPoints.push(
-        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${meta.id}:gsc_impressions_7d`, points: [{ ts: occurredAt, value: m7.impressions }] },
-        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${meta.id}:gsc_clicks_7d`, points: [{ ts: occurredAt, value: m7.clicks }] },
+        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_7d`, points: [{ ts: occurredAt, value: m7.impressions }] },
+        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_clicks_7d`, points: [{ ts: occurredAt, value: m7.clicks }] },
       );
       if (m7.position !== null) {
         tspPoints.push({
-          sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${meta.id}:gsc_avg_position_7d`, points: [{ ts: occurredAt, value: m7.position }],
+          sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_avg_position_7d`, points: [{ ts: occurredAt, value: m7.position }],
         });
       }
     }
     if (inSitemap && m28) {
       tspPoints.push({
-        sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${meta.id}:gsc_impressions_28d`, points: [{ ts: occurredAt, value: m28.impressions }],
+        sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_28d`, points: [{ ts: occurredAt, value: m28.impressions }],
       });
     }
   }
@@ -1551,6 +1609,7 @@ export async function extractSeoGeoInputs(options = {}) {
       }
     : await extractGscSync({
         websiteRepoDir,
+        siteUrl: options.siteUrl,
         existingWebPages,
         sitemapUrls: crawlResult.sitemapUrls,
         gscConfigOverride: options.gscConfigOverride,
