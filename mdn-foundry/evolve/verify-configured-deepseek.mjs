@@ -63,6 +63,7 @@ const distribution = SEO_GEO_WORKFLOWS.find(workflow => workflow.name === 'Exter
 const fixtures = [
   {
     type: 'CommunicationIntake', rule: 'EscalatedCommunicationIntakeAipRule', key: 'consultation',
+    migrationReminder: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
     workflow: coreWorkflow('AipCommunicationIntakeConsultation',
       '调用 GetCommunicationIntakeContext 读取合成沟通线索。调用 ProposeCommunicationIntakeConsultation 暂存提案，提交审批。',
       'ProposeCommunicationIntakeConsultation', 'GetCommunicationIntakeContext', 'ValidateCommunicationIntakeConsultation',
@@ -76,6 +77,7 @@ const fixtures = [
   },
   {
     type: 'OutreachThread', rule: 'DueOutreachFollowUpRule', key: 'outreach',
+    migrationReminder: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
     workflow: coreWorkflow('OutreachFollowUpProposal',
       '调用 GetOutreachFollowUpContext 读取合成外联线程，再用 ProposeOutreachFollowUp 暂存提案，提交审批。',
       'ProposeOutreachFollowUp', 'GetOutreachFollowUpContext', 'ValidateOutreachFollowUpProposal',
@@ -110,13 +112,9 @@ const effectivePrompts = {
   unmapped: AIP_CONSULTATION_SYSTEM_PROMPT,
 };
 const noToolReply = 'Synthetic model acknowledgement without a tool call.';
-const configuredReminder = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
-const legacyReminders = {
-  consultation: '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。',
-  outreach: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
-  unmapped: configuredReminder,
-};
+const genericReminder = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
 const changedPrompt = '  合成工作流修订版。\r\n\n';
+const changedReminder = '  合成工作流提醒修订版 🧪。\r\n\n';
 const toolCall = (name, input, turn) => ({
   id: 'synthetic-tool-' + turn, type: 'function', function: { name, arguments: JSON.stringify(input) },
 });
@@ -145,10 +143,9 @@ function comparableRun({ requests, result, scenario }) {
     }
     return ids.reduce((text, [id, placeholder]) => text.replaceAll(id, placeholder), value);
   };
-  const bodies = requests.map(({ body }, turn) => normalize({
+  const bodies = requests.map(({ body }) => normalize({
     ...body,
-    messages: body.messages.map((message, index) => {
-      if (turn > 0 && index === 3) return { ...message, content: '<reminder>' };
+    messages: body.messages.map(message => {
       if (message.role === 'tool') return { ...message, content: JSON.parse(message.content) };
       return message;
     }),
@@ -166,12 +163,14 @@ function comparableRun({ requests, result, scenario }) {
 function compareNoToolRuns(t, fixture, legacy, configured) {
   const actual = comparableRun(configured);
   const expected = comparableRun(legacy);
+  assert.equal(actual.bodies.length, expected.bodies.length);
   for (const [turn, body] of actual.bodies.entries()) {
     assert.equal(digest(body), digest(expected.bodies[turn]), fixture.key + ' HTTP turn ' + (turn + 1));
   }
   assert.equal(digest(actual.effects), digest(expected.effects), fixture.key + ' Scenario and validator effects');
   const earlier = legacy.requests[1].body.messages[3].content;
   const later = configured.requests[1].body.messages[3].content;
+  assert.deepEqual(Buffer.from(later, 'utf8'), Buffer.from(earlier, 'utf8'));
   const reminderEvidence = text => ({
     codePoints: [...text].length, utf8Bytes: Buffer.byteLength(text), sha256: sha(text),
   });
@@ -384,7 +383,8 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     assert.equal(queued.workflow_revision, revision);
     return queued;
   };
-  async function complete(fixture, queued, expectedPrompt, configured, outcome = 'completed') {
+  async function complete(fixture, queued, expectedPrompt, llm, outcome = 'completed') {
+    const configured = llm !== undefined;
     const before = captured.length;
     assert.equal(await automate.runOne(), true);
     const dispatch = await row('workflow_runs', queued.id);
@@ -402,7 +402,8 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     const requests = captured.slice(before);
     const expectedSends = outcome === 'completed' ? 3 : outcome === 'turn-cap' ? 5 : 1;
     assert.equal(requests.length, expectedSends);
-    const reminder = configured ? configuredReminder : legacyReminders[fixture.key];
+    const reminder = (configured ? llm.noToolReminder : fixture.migrationReminder) ?? genericReminder;
+    assert.equal(requests[0].body.messages.length, 2);
     for (const { body } of requests.slice(1, outcome === 'turn-cap' ? undefined : 2)) {
       assert.ok(body.messages.length > 2);
       for (let index = 2; index < body.messages.length; index += 2) {
@@ -438,10 +439,11 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
       assert.deepEqual(promptEvent.workflow, { id: queued.workflow_id, revision: queued.workflow_revision,
         step: fixture.workflow.proposal.name });
       assert.deepEqual(promptEvent.effectiveModel, destination);
-      assert.equal(promptEvent.configurationDigest, digest({ model: destination, systemPrompt: expectedPrompt }));
+      assert.equal(promptEvent.configurationDigest, digest(llm));
     }
     const traceJson = JSON.stringify(trace);
     assert.equal(traceJson.includes(JSON.stringify(expectedPrompt.trim()).slice(1, -1)), false);
+    assert.equal(traceJson.includes(JSON.stringify(reminder).slice(1, -1)), false);
     assert.equal(traceJson.includes(fixture.workflow.proposal.goal), false);
     let evidence;
     if (outcome === 'denied') {
@@ -489,35 +491,43 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
     const binding = await call('save_rule', rule);
     const disable = () => call('save_rule', { ...rule, id: binding.id, revision: binding.revision, enabled: false });
     const expected = effectivePrompts[fixture.key];
-    const legacy = await complete(fixture, await enqueue(fixture, 'legacy', 1), expected, false);
-    const save = (revision, systemPrompt) => call('save_workflow', {
+    const legacy = await complete(fixture, await enqueue(fixture, 'legacy', 1), expected);
+    const save = (revision, llm) => call('save_workflow', {
       ...fixture.workflow, id: original.id, revision,
-      proposal: { ...fixture.workflow.proposal, llm: { model: destination, systemPrompt } },
+      proposal: { ...fixture.workflow.proposal, llm },
     });
-    const migration = await save(1, legacy.requests[0].body.messages[0].content);
+    const migratedLlm = { model: destination, systemPrompt: expected,
+      ...(fixture.migrationReminder === undefined ? {} : { noToolReminder: fixture.migrationReminder }),
+    };
+    const migration = await save(1, migratedLlm);
     await publish(migration.revision);
     if (fixture.key !== 'consultation') {
-      const migrated = await complete(fixture, await enqueue(fixture, 'migrated', 2), expected, true);
+      const migrated = await complete(fixture, await enqueue(fixture, 'migrated', 2), expected, migratedLlm);
       compareNoToolRuns(t, fixture, legacy, migrated);
       await disable();
       continue;
     }
-    const draft = await save(2, changedPrompt);
+    const changedLlm = { model: destination, systemPrompt: changedPrompt, noToolReminder: changedReminder };
+    const draft = await save(2, changedLlm);
     const pinned = await enqueue(fixture, 'pinned-before-publication', 2);
     await publish(draft.revision);
-    const migrated = await complete(fixture, pinned, expected, true);
+    const migrated = await complete(fixture, pinned, expected, migratedLlm);
     compareNoToolRuns(t, fixture, legacy, migrated);
-    await complete(fixture, await enqueue(fixture, 'next-publication', 3), changedPrompt, true);
+    await complete(fixture, await enqueue(fixture, 'next-publication', 3), changedPrompt, changedLlm);
     const revoked = await enqueue(fixture, 'revoked', 3);
     revokeAfterTurnOne = true;
-    await complete(fixture, revoked, changedPrompt, true, 'denied');
+    await complete(fixture, revoked, changedPrompt, changedLlm, 'denied');
     assert.equal(revokedAfterToolResult, true);
     revokeAfterTurnOne = false;
     await clearance(true);
-    await complete(fixture, await enqueue(fixture, 'reminder-denied', 3), changedPrompt, true, 'denied');
+    await complete(fixture, await enqueue(fixture, 'reminder-denied', 3), changedPrompt, changedLlm, 'denied');
     await clearance(true);
-    await complete(fixture, await enqueue(fixture, 'reminder-canceled', 3), changedPrompt, true, 'canceled');
-    await complete(fixture, await enqueue(fixture, 'turn-cap', 3), changedPrompt, true, 'turn-cap');
+    await complete(fixture, await enqueue(fixture, 'reminder-canceled', 3), changedPrompt, changedLlm, 'canceled');
+    await complete(fixture, await enqueue(fixture, 'turn-cap', 3), changedPrompt, changedLlm, 'turn-cap');
+    const restored = await save(3, migratedLlm);
+    await publish(restored.revision);
+    const rolledBack = await complete(fixture, await enqueue(fixture, 'restored-configuration', 4), expected, migratedLlm);
+    compareNoToolRuns(t, fixture, legacy, rolledBack);
     await disable();
   }
 
@@ -532,7 +542,8 @@ test('Forge DeepSeek transport through isolated Foundry Rules, Worker and Forge 
   ]);
   assert.equal((await db.query(`SELECT id FROM ${db.schema}.action_effects`)).rowCount, 0);
   const diagnostics = JSON.stringify([provenance, ...logs.map(log => log.mock.calls.map(call => call.arguments))]);
-  for (const prompt of [...Object.values(overlay), ...Object.values(effectivePrompts), changedPrompt,
+  for (const prompt of [...Object.values(overlay), ...Object.values(effectivePrompts), changedPrompt, changedReminder,
+    genericReminder, ...fixtures.map(item => item.migrationReminder).filter(Boolean),
     ...fixtures.map(item => item.workflow.proposal.goal)]) {
     assert.equal(diagnostics.includes(JSON.stringify(prompt).slice(1, -1)), false);
   }
