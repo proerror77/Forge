@@ -6813,9 +6813,10 @@ function defaultPromptProvenanceLogger(entry) {
 
 const AIP_MODEL_IDENTIFIER = /^[A-Za-z0-9_.:/-]{1,160}$/;
 
-function hasExactKeys(value, keys) {
+function hasExactKeys(value, keys, optionalKeys = []) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+    && keys.every(key => Object.prototype.propertyIsEnumerable.call(value, key))
+    && Object.keys(value).every(key => keys.includes(key) || optionalKeys.includes(key));
 }
 
 export function createDeepSeekAgentDriver(driverOptions = {}) {
@@ -7000,7 +7001,7 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
     async runConfigured(prompt, tools, signal, configuration, authorizeSend) {
       signal?.throwIfAborted?.();
       if (typeof authorizeSend !== 'function') throw new Error('Configured Workflow requires send authorization');
-      if (!hasExactKeys(configuration, ['model', 'systemPrompt', 'workflow'])
+      if (!hasExactKeys(configuration, ['model', 'systemPrompt', 'workflow'], ['noToolReminder'])
         || !hasExactKeys(configuration.model, ['provider', 'name'])
         || typeof configuration.systemPrompt !== 'string' || !configuration.systemPrompt.trim()
         || !hasExactKeys(configuration.workflow, ['id', 'revision', 'step'])
@@ -7009,11 +7010,13 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
         || typeof configuration.workflow.step !== 'string' || !configuration.workflow.step.trim()) {
         throw new Error('Invalid configured Workflow model session');
       }
+      const reminder = Object.hasOwn(configuration, 'noToolReminder') ? configuration.noToolReminder : AIP_TOOL_NUDGE;
+      if (typeof reminder !== 'string' || !/\S/.test(reminder)) throw new Error('Invalid configured Workflow model session');
       const { provider, name } = configuration.model;
       if (!supportedModels.some(model => model.provider === provider && model.name === name)) {
         throw new Error('Installed DeepSeek driver does not support the configured Workflow model');
       }
-      await runSession(prompt, tools, signal, cfg, configuration.systemPrompt, AIP_TOOL_NUDGE, authorizeSend);
+      await runSession(prompt, tools, signal, cfg, configuration.systemPrompt, reminder, authorizeSend);
     },
   };
 }

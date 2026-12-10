@@ -12,6 +12,10 @@ const configuration = {
   workflow: { id: 'synthetic-workflow', revision: 2, step: 'synthetic-proposal' },
 };
 const prompt = 'Use GetCommunicationIntakeContext for the existing synthetic goal.';
+const genericReminder = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
+const consultationReminder = '请使用工具完成操作：先调 evaluate_function(GetCommunicationIntakeContext)，再调 apply_action(ProposeCommunicationIntakeConsultation)，最后调 submit_workflow_proposal({})。';
+const outreachReminder = '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。';
+const exactReminder = '  合成提醒 🧪\r\n\n';
 
 function completion(tool, args) {
   return { choices: [{ message: { tool_calls: [
@@ -23,6 +27,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   const requests = [];
   const events = [];
   const provenance = [];
+  const configured = { ...configuration, noToolReminder: exactReminder };
   let mode = 'tools';
   let redirectHits = 0;
   const server = createServer(async (req, res) => {
@@ -106,6 +111,9 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
     [{ ...configuration, model: { ...model, url: endpoint + '/redirected' } }, /Invalid configured/],
     [{ ...configuration, systemPrompt: '  \n' }, /Invalid configured/],
     [{ ...configuration, workflow: { ...configuration.workflow, revision: 0 } }, /Invalid configured/],
+    ...[null, undefined, 42, false, [], {}, new String('synthetic'), '', ' \r\n\t'].map(noToolReminder => [
+      { ...configuration, noToolReminder }, /Invalid configured/,
+    ]),
   ]) {
     await assert.rejects(driver.runConfigured(prompt, tools, signal, invalid, authorize), error);
   }
@@ -117,7 +125,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   assert.equal(requests.length, 0);
   revoked = false;
 
-  await driver.runConfigured(prompt, tools, signal, configuration, authorize);
+  await driver.runConfigured(prompt, tools, signal, configured, authorize);
   assert.deepEqual(events.splice(0), ['authorize', 'fetch', 'tool', 'authorize', 'fetch', 'complete']);
   assert.equal(requests.length, 2);
   for (const request of requests) {
@@ -131,6 +139,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   assert.deepEqual(requests[1].body.messages.at(-1), {
     role: 'tool', tool_call_id: 'call-read_fixture', content: '{"value":"synthetic-tool-result"}',
   });
+  assert.equal(requests.some(({ body }) => body.messages.some(message => message.content === exactReminder)), false);
 
   revokeOnTool = true;
   await assert.rejects(driver.runConfigured(prompt, tools, signal, configuration, authorize), error => error === denial);
@@ -152,7 +161,7 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   const controller = new AbortController();
   const cancellation = new Error('Synthetic cancellation during second authorization');
   let checks = 0;
-  await assert.rejects(driver.runConfigured(prompt, tools, controller.signal, configuration, async () => {
+  await assert.rejects(driver.runConfigured(prompt, tools, controller.signal, configured, async () => {
     events.push('authorize');
     if (++checks === 2) controller.abort(cancellation);
   }), error => error === cancellation);
@@ -166,6 +175,32 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
     } },
     logger: null,
   });
+  process.env.MDN_AIP_MAX_TURNS = '4';
+  for (const [goal, expected, legacy] of [
+    [prompt, consultationReminder, true],
+    ['Use GetOutreachFollowUpContext for the synthetic goal.', outreachReminder, true],
+    ['Use an unmapped synthetic tool.', genericReminder, true],
+    [prompt, genericReminder, false],
+    [prompt, exactReminder, false],
+  ]) {
+    const start = requests.length;
+    if (legacy) {
+      await legacyDriver.run(goal, tools, signal);
+    } else {
+      const selected = expected === genericReminder ? configuration : { ...configuration, noToolReminder: expected };
+      await driver.runConfigured(goal, tools, signal, selected, authorize);
+    }
+    const turns = requests.slice(start);
+    assert.deepEqual(turns.map(({ body }) => body.messages.length), [2, 4, 6, 8]);
+    for (const { body } of turns.slice(1)) {
+      for (let index = 2; index < body.messages.length; index += 2) {
+        assert.equal(body.messages[index].role, 'assistant');
+        assert.equal(body.messages[index + 1].role, 'user');
+        assert.deepEqual(Buffer.from(body.messages[index + 1].content, 'utf8'), Buffer.from(expected, 'utf8'));
+      }
+    }
+    assert.deepEqual(events.splice(0), Array.from({ length: 4 }, () => legacy ? ['fetch'] : ['authorize', 'fetch']).flat());
+  }
   for (const [maxTurns, expected] of [['1', 4], ['100', 20]]) {
     process.env.MDN_AIP_MAX_TURNS = maxTurns;
     await driver.runConfigured(prompt, tools, signal, configuration, authorize);
