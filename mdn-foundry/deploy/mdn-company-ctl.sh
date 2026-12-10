@@ -21,6 +21,7 @@ OPTIONAL_SERVICES=(
   "com.mandonothing.mdn-company.minutes-sync"
   "com.mandonothing.mdn-company.pre-meeting-brief"
   "com.mandonothing.mdn-company.schedule-sync"
+  "com.mandonothing.mdn-company.llm-token-sentinel"
 )
 
 usage() {
@@ -44,6 +45,7 @@ usage() {
   minutes-sync [--apply]    采集飞书妙记并回写已结束外部日程接触留痕（默认 --dry-run）
   comm-intake [subcmd]      检查或运行 4 渠道沟通线索采集（subcmd: status|dry-run|run|apply，默认 status）
   social-leads [dry-run|apply] 采集 Boss(只读)+小红书(VLM) 14天内新线索并接入 MDNCompany 本体与 Tier-2 草稿（默认 --dry-run）
+  token-sentinel [args]     运行本地零 LLM Token/调用哨兵（支持 --dry-run|--apply|--summary|--unfuse）
   semantic-search <idx> <q> 语义向量检索（真实嵌入 idx: EvidenceNotesEmbedding|CommIntakeTopicEmbedding|OpportunityNextActionEmbedding|OutreachSummaryEmbedding；本地哈希后备: 同名 *Semantic）
   semantic-status           查看全部 Semantic Index 覆盖率、自动索引状态与变更延迟
   lookup-entity <src> <id>  通过 Foundry 原生 Entity Resolution 查询外部身份绑定
@@ -604,6 +606,10 @@ case "${1:-}" in
   send-review-cards)
     shift
     "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/feishu-approval-cards.mjs" --push "$@"
+    ;;
+  token-sentinel)
+    shift
+    "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/llm-token-sentinel.mjs" ${1+"$@"}
     ;;
   crm-console)
     echo "http://127.0.0.1:4780/crm-console"
