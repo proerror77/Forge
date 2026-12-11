@@ -208,10 +208,13 @@ function assertSlot(slot, files) {
 }
 
 function previousSlotDigests(config, slot) {
-  const paths = ['installation/installation.json', 'installation/ontology.json', 'installation/implementation.mjs', ...config.runtimeFiles];
-  return Object.fromEntries(paths.map(key => {
+  const required = ['installation/installation.json', 'installation/ontology.json', 'installation/implementation.mjs'];
+  return Object.fromEntries([...required, ...config.runtimeFiles].map(key => {
     const path = join(slot, key);
-    if (!existsSync(path)) return [key, null];
+    if (!existsSync(path)) {
+      requireCondition(!required.includes(key), 'PREVIOUS_RUNTIME_FILE_MISMATCH');
+      return [key, null];
+    }
     requireCondition(realpathSync(path) === path, 'PREVIOUS_RUNTIME_FILE_MISMATCH');
     return [key, sha(path)];
   }));
@@ -313,7 +316,8 @@ function checkPriorFiles(config, live) {
     .every(value => typeof value === 'string' && hex.test(value)), 'ALIGNMENT_PROOF_REQUIRED');
   const slot = realpathSync(absolute(config.previousSlot));
   const manifest = json(join(slot, 'installation/installation.json'));
-  requireCondition(manifest.definitionDigest === live.resident.definitionDigest &&
+  requireCondition(manifest.format === 'ontology-installation-v1' &&
+    manifest.definition === 'ontology.json' && manifest.definitionDigest === live.resident.definitionDigest &&
     manifest.implementation?.file === 'implementation.mjs' &&
     manifest.implementation.sha256 === material.implementationDigest &&
     sha(join(slot, 'installation/implementation.mjs')) === material.implementationDigest,
@@ -325,6 +329,14 @@ function checkPriorFiles(config, live) {
     proof.ontologyPackage?.digest === live.resident.definitionDigest && proof.packageDigest === material.packageDigest &&
     ['views', 'pipelineTemplates', 'requiredPolicies'].every(key => Array.isArray(proof[key]) && !proof[key].length),
   'RESIDENT_PROOF_MISMATCH');
+  const definitionPath = join(slot, 'installation', manifest.definition);
+  let definition;
+  try {
+    if (realpathSync(definitionPath) === definitionPath) definition = json(definitionPath);
+  } catch {
+    // A missing or unreadable old definition cannot be used for recovery.
+  }
+  requireCondition(isDeepStrictEqual(definition, proof.ontologyPackage), 'PREVIOUS_DEFINITION_MISMATCH');
   return { slot, proof };
 }
 
@@ -366,6 +378,8 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     state.previousSlot = slot;
     state.previousFiles = previousSlotDigests(config, slot);
     persist();
+  } else {
+    checkPriorFiles(config, state.baseline);
   }
   const base = state.baseline;
   const slot = stageSlot(realpathSync(absolute(config.stateDirectory)), payload.files);
@@ -531,6 +545,13 @@ async function run() {
   validateRuntimeConfig(config);
   const { pkg, overlay } = checkCandidate(input);
   const payload = runtimePayload(config, pkg);
+  const journalPath = join(config.stateDirectory, input.digest + '.json');
+  const savedBaseline = (phase === 'apply' || phase === 'restore') && existsSync(journalPath)
+    ? json(journalPath).baseline
+    : undefined;
+  const prior = phase === 'preflight' || phase === 'apply' || savedBaseline
+    ? checkPriorFiles(config, savedBaseline ?? input.baseline)
+    : undefined;
   const client = api(config, input.identity);
   const resolved = await client.resolvePackage(pkg, overlay);
   requireCondition(resolved.solutionId === solution && resolved.customerId === input.identity.customerId &&
@@ -543,7 +564,7 @@ async function run() {
   if (phase === 'preflight') {
     observed = await client.readback();
     assertBaseline(observed);
-    const { slot, proof } = checkPriorFiles(config, observed);
+    const { slot, proof } = prior;
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };

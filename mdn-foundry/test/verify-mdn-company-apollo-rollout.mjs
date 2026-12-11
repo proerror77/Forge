@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
 import { once } from 'node:events';
-import { copyFile, readFile, mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -132,7 +132,14 @@ try {
   const oldSlot=join(fixture,'old-slot');
   const state=join(fixture,'state');
   const activeSlot=join(fixture,'active');
-  await Promise.all([mkdir(residentRoot),mkdir(state),mkdir(join(oldSlot,'installation'),{recursive:true})]);
+  const previousUmask=process.umask(0o022);
+  try {
+    await mkdir(state,{mode:0o700});
+  } finally {
+    process.umask(previousUmask);
+  }
+  assert.equal((await stat(state)).mode & 0o777,0o700);
+  await Promise.all([mkdir(residentRoot),mkdir(join(oldSlot,'installation'),{recursive:true})]);
   for(const file of ['installation.json','ontology.json','implementation.mjs']) {
     await copyFile(join(liveManifest,'..',file),join(oldSlot,'installation',file));
   }
@@ -278,6 +285,32 @@ try {
   const untrusted={...release,alignmentProof:{...alignmentProof,sha256:hash('wrong proof')}};
   requireResult(await run('preflight',untrusted),2,'blocked','RESIDENT_PROOF_SHA_MISMATCH');
   assert.deepEqual(await readdir(state),[]);
+  const previousOntology=join(oldSlot,'installation/ontology.json');
+  const baselineBytes=await readFile(previousOntology);
+  const beforeInvalidDefinition=await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  });
+  await unlink(previousOntology);
+  const missingDefinition=[];
+  for (const phase of ['preflight','apply']) {
+    missingDefinition.push(requireResult(await run(phase,release),2,'blocked','PREVIOUS_DEFINITION_MISMATCH'));
+  }
+  const altered=JSON.parse(baselineBytes);
+  // Keep the claimed digest intact while changing the actual definition.
+  altered.document.version='0.8.0';
+  await writeJson(previousOntology,altered);
+  const corruptedDefinition=[];
+  for (const phase of ['preflight','apply']) {
+    corruptedDefinition.push(requireResult(await run(phase,release),2,'blocked','PREVIOUS_DEFINITION_MISMATCH'));
+  }
+  assert.deepEqual(await readdir(state),[]);
+  assert.equal(restartCount,0);
+  assert.deepEqual(await reader.getSolutionInstallationAlignment(anchor.id),{alignment:null});
+  assert.deepEqual(await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  }),beforeInvalidDefinition);
+  assert.equal((await independent.active()).release,actual.release);
+  await writeFile(previousOntology,baselineBytes);
   const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
   const applied=requireResult(await run('apply',release),0,'applied');
   assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
@@ -336,7 +369,8 @@ try {
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
-  console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,missingMigration,ready,fault,applied,verified,
+  console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
+    missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
