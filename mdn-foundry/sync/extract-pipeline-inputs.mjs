@@ -186,11 +186,13 @@ export async function extractPipelineInputs(opts = {}) {
     queryAllObjects(token, 'CommunicationIntake'),
   ]);
 
+  const orgRows = crmOrganizationRows(orgs);
   const orgCsvPath = join(OUTPUT_DIR, 'crm_organizations.csv');
-  writeCsvAtomic(orgCsvPath, orgHeaders, crmOrganizationRows(orgs));
+  writeCsvAtomic(orgCsvPath, orgHeaders, orgRows);
 
+  const personRows = crmPersonRows(persons);
   const personCsvPath = join(OUTPUT_DIR, 'crm_persons.csv');
-  writeCsvAtomic(personCsvPath, personHeaders, crmPersonRows(persons));
+  writeCsvAtomic(personCsvPath, personHeaders, personRows);
 
   // 2. Capture live 4-channel communications in strict dry-run mode (ZERO Ontology writes)
   let captureReport = null;

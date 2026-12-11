@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { FIELD_AUTHORITY } from '../implementation.mjs';
 import * as extractor from './extract-pipeline-inputs.mjs';
 
@@ -23,4 +31,48 @@ test('CRM 回写只导出 CRM 来源的组织和联系人', () => {
 test('CRM 回写判定 CRM 对象的前缀与字段权威规则一致', () => {
   assert.deepEqual(extractor.CRM_ORGANIZATION_ID_PREFIXES, FIELD_AUTHORITY.Organization.sourceObject.idPrefixes);
   assert.deepEqual(extractor.CRM_PERSON_ID_PREFIXES, FIELD_AUTHORITY.Person.sourceObject.idPrefixes);
+});
+
+test('CRM 抽取命令成功退出，摘要与回写文件行数一致', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mdn-crm-extract-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const objects = {
+    Organization: [live('Organization', 'org-acc_1'), live('Organization', 'org-manual')],
+    Person: [live('Person', 'person-con_1'), live('Person', 'person-con_2'), live('Person', 'person-manual')],
+    CommunicationIntake: [],
+  };
+  const gateway = createServer(async (request, response) => {
+    if (request.method !== 'POST' || request.url !== '/ontology/query') {
+      response.writeHead(404).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const { query } = JSON.parse(body);
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ items: objects[query.type] }));
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => new Promise(resolve => gateway.close(resolve)));
+
+  const script = fileURLToPath(new URL('./extract-pipeline-inputs.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script, '--crm-only'], {
+    timeout: 10_000,
+    env: {
+      MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
+      MDN_PIPELINE_INPUT_DIR: directory,
+      FOUNDRY_DEV_TOKEN: 'synthetic-extractor-token',
+    },
+  });
+  const receipt = JSON.parse(stdout);
+  assert.equal(receipt.status, 'extracted');
+  assert.equal(receipt.channelCapture.skipped, true);
+  for (const [name, expectedRows] of [['crm_organizations', 1], ['crm_persons', 2]]) {
+    const path = join(directory, `${name}.csv`);
+    assert.deepEqual(receipt.files[name], { path, rows: expectedRows });
+    const csv = await readFile(path, 'utf8');
+    assert.equal(csv.trimEnd().split('\n').length - 1, expectedRows);
+    assert.doesNotMatch(csv, /(?:org|person)-manual/);
+  }
 });
