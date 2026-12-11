@@ -2,8 +2,10 @@
 /**
  * 字段权威上线脚本（docs/FIELD-AUTHORITY-DESIGN.md §6.7；--apply 需负责人单独批准）。
  *
- *   node deploy/apply-field-authority.mjs [--report]  只读：列出来源对象上、来源负责的字段里存有的人工值
- *   node deploy/apply-field-authority.mjs --apply     补 mergedAliases → 写入字段权威策略 → 安装对账规则 → 补全存量链接
+ *   node deploy/apply-field-authority.mjs [--report]  只读：列出来源对象上、来源负责的字段里存有的人工值，
+ *                                                     以及 D1 回写文件里还有没有 MDN 登记的对象
+ *   node deploy/apply-field-authority.mjs --apply     补 mergedAliases → 写入字段权威策略 → 安装对账规则 → 补全存量链接；
+ *                                                     D1 回写文件里还有 MDN 登记的对象时拒绝执行
  *
  * 选项：--home <dir>（默认 MDN_COMPANY_HOME 或 ~/.mdn-company）、--engine <dir>（默认 env 中的
  * MDN_FOUNDRY_ENGINE_DIR）。引擎在进程内打开，方式与 setup-local-resident.mjs 相同；--apply 的
@@ -28,8 +30,8 @@ const REQUEST_ID_MAX = 128;
 const MERGED_ALIASES_MAX = 200;
 
 export const FIELD_AUTHORITY_ROLLOUT_ORDER = Object.freeze([
-  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks 与 mergedAliases），之后才能运行 --apply。',
-  '2. 运行 --report，由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。',
+  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.2 后被守卫拒绝。',
+  '2. 运行 --report，由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。crmWriteback 里 MDN 登记的对象数必须为 0（新的抽取脚本约 10 分钟内重写这两个文件），否则 --apply 拒绝执行：切换策略后，回写的旧值会盖掉 MDN 登记对象上的修改。',
   '3. 运行 --apply：补 mergedAliases → 写入字段权威策略（含 indexStatus 的来源优先级：GSC 先于站点巡检）→ 安装对账规则 → 补全存量链接。',
   '4. 策略写入之后，再重新安装新的站点巡检抽取器；顺序反过来时，巡检的 unknown 可能盖过 GSC 的 indexed，触发收录回退规则。',
   '5. 某个来源下一次提交某一行时，这一行上的旧人工值让位于来源的值（引擎每次收到数据行都会更新观测时间，值没变也一样）；来源不再提交的行、或数据行里没有的字段，人工值会一直保留，需要清除的另行处理并取得批准。',
@@ -65,6 +67,68 @@ function sourceWriterFor(type, id, owner) {
  * rows: [{ type, id, overrides, properties, deleted }]，overrides 为引擎 object_edits 的字段映射。
  * 只统计来源对象上、负责方为 source / sources 的字段；已删除的对象不随新观测重新计算，不计入。
  */
+/** D1 管道把这两个文件写回 CRM 数据源（deploy/activate-d1-pipelines.mjs），文件里只能有 CRM 对象。 */
+export const CRM_WRITEBACK_FILES = Object.freeze([
+  Object.freeze({ file: 'crm_organizations.csv', type: 'Organization' }),
+  Object.freeze({ file: 'crm_persons.csv', type: 'Person' }),
+]);
+
+/** 按 RFC 4180 解析 CSV，返回表头为 column 的那一列；字段可含引号、逗号和换行。 */
+export function csvColumn(text, column) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quoted) {
+      if (ch !== '"') field += ch;
+      else if (source[i + 1] === '"') {
+        field += '"';
+        i += 1;
+      } else quoted = false;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && source[i + 1] === '\n') i += 1;
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else field += ch;
+  }
+  if (field !== '' || row.length) rows.push([...row, field]);
+  const [header = [], ...body] = rows.filter(cells => cells.some(cell => cell !== ''));
+  const index = header.indexOf(column);
+  if (index < 0) throw new Error(`CSV 缺少 ${column} 列`);
+  return body.map(cells => cells[index] ?? '');
+}
+
+/** 读取 D1 回写文件，列出其中 MDN 登记（非 CRM）的对象；文件不存在时按 0 行计。 */
+export function inspectCrmWriteback(inputDir) {
+  return CRM_WRITEBACK_FILES.map(({ file, type }) => {
+    const path = join(inputDir, file);
+    const ids = existsSync(path)
+      ? csvColumn(readFileSync(path, 'utf8'), 'id').map(id => id.trim()).filter(Boolean)
+      : [];
+    const mdnIds = ids.filter(id => !isSourceObject(type, id));
+    return { file, type, rows: ids.length, mdnObjects: mdnIds.length, sampleIds: mdnIds.slice(0, SAMPLE_LIMIT) };
+  });
+}
+
+function assertCrmWritebackHasOnlyCrmObjects(inputDir) {
+  const blocked = inspectCrmWriteback(inputDir).filter(item => item.mdnObjects > 0);
+  if (!blocked.length) return;
+  const detail = blocked.map(item => `${item.file} 有 ${item.mdnObjects} 个（如 ${item.sampleIds.join('、')}）`).join('；');
+  throw new Error(
+    `D1 回写文件里还有 MDN 登记的对象：${detail}。切换策略后，回写的旧值会盖掉这些对象上的 MDN 修改。` +
+      '请先把 sync/extract-pipeline-inputs.mjs 复制到运行目录的 runtime/sync/，等下一次抽取（约 10 分钟）重写这两个文件，再运行 --apply。',
+  );
+}
+
 export function buildOverrideReport(rows) {
   const groups = new Map();
   for (const row of rows) {
@@ -168,10 +232,12 @@ const queriedObject = item => ({ id: item.ref?.id, revision: item.revision, prop
 
 /**
  * --apply 的全部步骤，按顺序执行；gateway 提供 queryAll / follow / action / svc（见 createGatewayClient）。
+ * pipelineInputDir 是 D1 回写文件所在目录（命令行总会传入），其中还有 MDN 登记的对象时一条都不写。
  * 合并名称回填失败时在切换策略前中止；单个对象对账失败记入 reconciled.failed，其余继续。
  */
-export async function applyFieldAuthority({ db, access, model, setConflictPolicy, gateway }) {
+export async function applyFieldAuthority({ db, access, model, setConflictPolicy, gateway, pipelineInputDir }) {
   assertFieldAuthorityRelease(model);
+  if (pipelineInputDir !== undefined) assertCrmWritebackHasOnlyCrmObjects(pipelineInputDir);
 
   // 1. 切换 Organization 策略之前，把旧合并写进 aliases 的名称补进 mergedAliases。
   const merges = [];
@@ -315,6 +381,8 @@ async function main(argv) {
   if (!engineDir || !existsSync(engineDir)) {
     throw new Error('找不到 Foundry 引擎目录：用 --engine 指定，或在 env 中设置 MDN_FOUNDRY_ENGINE_DIR。');
   }
+  // D1 管道读取的回写目录（deploy/activate-d1-pipelines.mjs 的 INPUT_DIR）。
+  const pipelineInputDir = join(home, 'pipeline-inputs');
   const engine = await openEngine({ engineDir, manifestPath: join(home, 'installation', 'installation.json') });
   try {
     const model = await engine.metadata.active();
@@ -324,6 +392,7 @@ async function main(argv) {
         mode: 'report',
         ontologyVersion: model.document.version,
         overrides: report.items,
+        crmWriteback: inspectCrmWriteback(pipelineInputDir),
         rolloutOrder: FIELD_AUTHORITY_ROLLOUT_ORDER,
       }, null, 2));
       return;
@@ -334,7 +403,14 @@ async function main(argv) {
       token: tokens.tokens.operator.token,
     });
     const access = await engine.Access.load(engine.db, { owner: 'deployment', scopes: [] });
-    const summary = await applyFieldAuthority({ db: engine.db, access, model, setConflictPolicy: engine.setConflictPolicy, gateway });
+    const summary = await applyFieldAuthority({
+      db: engine.db,
+      access,
+      model,
+      setConflictPolicy: engine.setConflictPolicy,
+      gateway,
+      pipelineInputDir,
+    });
     console.log(JSON.stringify({ mode: 'apply', ontologyVersion: model.document.version, ...summary }, null, 2));
     if (summary.reconciled.failed.length) process.exitCode = 1;
   } finally {

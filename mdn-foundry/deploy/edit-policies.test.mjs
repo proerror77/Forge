@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { deriveEditPolicies } from '../implementation.mjs';
 import { ontology } from '../ontology.mjs';
 import {
   applyFieldAuthority,
   buildOverrideReport,
+  inspectCrmWriteback,
   planMergedAliasBackfill,
   reconcileBackfillRequestId,
 } from './apply-field-authority.mjs';
@@ -199,6 +203,7 @@ test('上线按顺序执行：先补合并名称，再切换策略，再装规�
     model: ontologyModel(),
     setConflictPolicy: recordingSetConflictPolicy(calls, log),
     gateway,
+    pipelineInputDir: writebackDir({ mdnOrganization: false }),
   });
   assert.deepEqual(log, [
     'action:UpdateOrganizationProfile:field-authority-merged-aliases-org-acc_1-r4',
@@ -219,6 +224,44 @@ test('上线按顺序执行：先补合并名称，再切换策略，再装规�
   assert.deepEqual(summary.unresolved, [
     { type: 'ScheduleEvent', id: 'sched-1', field: 'ownerPersonId', targetId: 'person-missing' },
   ]);
+});
+
+/** D1 回写文件（pipeline-inputs 目录）：组织文件里可放一个 MDN 登记的组织；备注带引号、逗号和换行，换行后像一行 MDN 组织。 */
+function writebackDir({ mdnOrganization = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'fa-writeback-'));
+  const orgRows = ['externalId,id,name,notes', 'crm:1,org-acc_1,甲,"第一行\nx,org-trap,假行, 含逗号 ""引号"""'];
+  if (mdnOrganization) orgRows.push('org-mandonothing,org-mandonothing,MDN,');
+  writeFileSync(join(dir, 'crm_organizations.csv'), `${orgRows.join('\n')}\n`);
+  writeFileSync(join(dir, 'crm_persons.csv'), 'externalId,id,name\ncrm:9,person-con_9,张三\n');
+  return dir;
+}
+
+test('报告列出 CRM 回写文件里 MDN 登记的对象', () => {
+  assert.deepEqual(inspectCrmWriteback(writebackDir()), [
+    { file: 'crm_organizations.csv', type: 'Organization', rows: 2, mdnObjects: 1, sampleIds: ['org-mandonothing'] },
+    { file: 'crm_persons.csv', type: 'Person', rows: 1, mdnObjects: 0, sampleIds: [] },
+  ]);
+  assert.deepEqual(inspectCrmWriteback(writebackDir({ mdnOrganization: false }))[0].mdnObjects, 0);
+  assert.deepEqual(inspectCrmWriteback(join(tmpdir(), 'fa-writeback-missing')), [
+    { file: 'crm_organizations.csv', type: 'Organization', rows: 0, mdnObjects: 0, sampleIds: [] },
+    { file: 'crm_persons.csv', type: 'Person', rows: 0, mdnObjects: 0, sampleIds: [] },
+  ]);
+});
+
+test('CRM 回写仍导出 MDN 登记的对象时拒绝上线，不做任何写入', async () => {
+  const log = [];
+  await assert.rejects(
+    applyFieldAuthority({
+      db: DB,
+      access: ACCESS,
+      model: ontologyModel(),
+      setConflictPolicy: recordingSetConflictPolicy([], log),
+      gateway: fakeGateway(APPLY_DATA, log),
+      pipelineInputDir: writebackDir(),
+    }),
+    /crm_organizations\.csv.*org-mandonothing/s,
+  );
+  assert.deepEqual(log, []);
 });
 
 test('方案版本缺少对账操作时拒绝上线，不做任何写入', async () => {
