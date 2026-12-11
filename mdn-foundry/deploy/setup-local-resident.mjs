@@ -1411,6 +1411,7 @@ async function main() {
   const runtimeUnifiedBusDst = join(runtimeSyncDir, 'unified-channel-bus.mjs');
   const runtimeWechatFtsDst = join(runtimeSyncDir, 'wechat-fts-fallback.mjs');
   const runtimeScheduleSyncDst = join(runtimeSyncDir, 'sync-schedules.mjs');
+  const runtimeOrganizationNamesDst = join(runtimeSyncDir, 'organization-names.mjs');
   const runtimeCommIntakeRunnerDst = join(runtimeDir, 'run-comm-intake.sh');
   const runtimeScheduleSyncRunnerDst = join(runtimeDir, 'run-schedule-sync.sh');
   const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
@@ -1431,6 +1432,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'unified-channel-bus.mjs'), runtimeUnifiedBusDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimeEnginePublishDst, 0o755);
   await chmod(runtimeUpgradeEngineDst, 0o755);
@@ -1444,6 +1446,7 @@ async function main() {
   await chmod(runtimeUnifiedBusDst, 0o644);
   await chmod(runtimeWechatFtsDst, 0o644);
   await chmod(runtimeScheduleSyncDst, 0o700);
+  await chmod(runtimeOrganizationNamesDst, 0o644);
 
   const commIntakeRunnerContent = buildCommIntakeRunnerScript({
     nodeBin,
