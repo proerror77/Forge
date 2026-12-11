@@ -18,6 +18,7 @@ import {
   preserveMultiSolutionEnvLines,
   propertySecurityGrants,
 } from './resident-host.mjs';
+import { applyEditPolicies } from './edit-policies.mjs';
 import { rebindExtraSolutions } from './engine-publish.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -1609,11 +1610,11 @@ async function main() {
       { resource: ontologyId, permission: 'manage_definition' },
     ]);
 
-    // Configure user_wins conflict policy for CRM-ingested master entities (Organization & Person)
+    // Configure user_wins conflict policy for CRM-ingested master entities (Organization & Person).
+    // 字段权威策略由 deploy/apply-field-authority.mjs 单独切换；这里沿用原策略，但每次都传完整映射。
     const activeModel = await metadata.active();
     const publisherAccess = await Access.load(db, publisher);
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
+    await applyEditPolicies(db, publisherAccess, activeModel, setConflictPolicy, { fieldAuthority: false });
 
     // Grant distinct HITL reviewer identity (reviewerOwner) read + view_property + scenario approval actions ONLY
     const reviewerGrants = [

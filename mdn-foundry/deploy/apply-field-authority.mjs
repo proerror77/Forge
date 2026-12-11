@@ -1,0 +1,350 @@
+#!/usr/bin/env node
+/**
+ * 字段权威上线脚本（docs/FIELD-AUTHORITY-DESIGN.md §6.7；--apply 需负责人单独批准）。
+ *
+ *   node deploy/apply-field-authority.mjs [--report]  只读：列出来源对象上、来源负责的字段里存有的人工值
+ *   node deploy/apply-field-authority.mjs --apply     补 mergedAliases → 写入字段权威策略 → 安装对账规则 → 补全存量链接
+ *
+ * 选项：--home <dir>（默认 MDN_COMPANY_HOME 或 ~/.mdn-company）、--engine <dir>（默认 env 中的
+ * MDN_FOUNDRY_ENGINE_DIR）。引擎在进程内打开，方式与 setup-local-resident.mjs 相同；--apply 的
+ * 操作和规则经网关以 operator 身份提交。
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, isSourceObject } from '../implementation.mjs';
+import { applyEditPolicies } from './edit-policies.mjs';
+import { parseEnvFile } from './engine-publish.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
+
+/** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
+const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
+/** 补全存量链接的类型，与 ReconcileSourceLinks 接受的类型一致。 */
+const RECONCILE_TYPES = Object.freeze(['ScheduleEvent', 'Evidence']);
+const SAMPLE_LIMIT = 3;
+const REQUEST_ID_MAX = 128;
+const MERGED_ALIASES_MAX = 200;
+
+export const FIELD_AUTHORITY_ROLLOUT_ORDER = Object.freeze([
+  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks 与 mergedAliases），之后才能运行 --apply。',
+  '2. 运行 --report，由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。',
+  '3. 运行 --apply：补 mergedAliases → 写入字段权威策略（含 indexStatus 的来源优先级：GSC 先于站点巡检）→ 安装对账规则 → 补全存量链接。',
+  '4. 策略写入之后，再重新安装新的站点巡检抽取器；顺序反过来时，巡检的 unknown 可能盖过 GSC 的 indexed，触发收录回退规则。',
+  '5. 某个来源下一次提交某一行时，这一行上的旧人工值让位于来源的值（引擎每次收到数据行都会更新观测时间，值没变也一样）；来源不再提交的行、或数据行里没有的字段，人工值会一直保留，需要清除的另行处理并取得批准。',
+]);
+
+function dedupeNames(values) {
+  return [...new Set(values.filter(value => typeof value === 'string' && value.length > 0))].sort();
+}
+
+function boundedRequestId(prefix, key) {
+  const plain = `${prefix}-${key}`;
+  return plain.length <= REQUEST_ID_MAX ? plain : `${prefix}-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`;
+}
+
+/** 存量对账的请求号；对象 ID 过长时改用摘要，保证不超过引擎的 128 个字符上限且可重复得到。 */
+export function reconcileBackfillRequestId(type, id) {
+  return boundedRequestId(`reconcile-backfill-${type}`, id);
+}
+
+function mergedAliasesRequestId(id, revision) {
+  return boundedRequestId('field-authority-merged-aliases', `${id}-r${revision}`);
+}
+
+/** 来源字段实际由哪个来源写入：多来源字段按对象 ID 前缀落到对应来源，否则取优先级最高的来源。 */
+function sourceWriterFor(type, id, owner) {
+  if (owner.kind === 'source') return owner.writer;
+  const byPrefix = Object.entries(FIELD_AUTHORITY[type].sourceObject.writerByPrefix ?? {})
+    .find(([prefix]) => String(id).startsWith(prefix));
+  return byPrefix && owner.writers.includes(byPrefix[1]) ? byPrefix[1] : owner.writers[0];
+}
+
+/**
+ * rows: [{ type, id, overrides, properties, deleted }]，overrides 为引擎 object_edits 的字段映射。
+ * 只统计来源对象上、负责方为 source / sources 的字段；已删除的对象不随新观测重新计算，不计入。
+ */
+export function buildOverrideReport(rows) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (row.deleted || !POLICY_TYPES.includes(row.type)) continue;
+    if (!isSourceObject(row.type, row.id, row.properties ?? {})) continue;
+    for (const field of Object.keys(row.overrides ?? {})) {
+      const owner = fieldOwner(row.type, field);
+      if (owner?.kind !== 'source' && owner?.kind !== 'sources') continue;
+      const writer = sourceWriterFor(row.type, row.id, owner);
+      const key = JSON.stringify([row.type, field, writer]);
+      const group = groups.get(key) ?? { type: row.type, field, writer, count: 0, sampleIds: [] };
+      group.count += 1;
+      if (group.sampleIds.length < SAMPLE_LIMIT) group.sampleIds.push(row.id);
+      groups.set(key, group);
+    }
+  }
+  const items = [...groups.values()].sort((a, b) =>
+    a.type.localeCompare(b.type) || a.field.localeCompare(b.field) || a.writer.localeCompare(b.writer));
+  return { items };
+}
+
+/** 读取策略覆盖类型的 object_edits 及对象当前属性（只读）。 */
+export async function readOverrideRows(db, model) {
+  const { rows } = await db.query(
+    `SELECT e.type, e.id, e.overrides, e.deleted, o.properties
+       FROM ${db.schema}.object_edits e
+       LEFT JOIN ${db.schema}.objects o
+         ON o.projection = e.projection AND o.owner = e.owner AND o.type = e.type AND o.id = e.id
+      WHERE e.projection = $1 AND e.type = ANY($2::text[])
+      ORDER BY e.type, e.id, e.owner`,
+    [model.projection, [...POLICY_TYPES]],
+  );
+  return rows.map(row => ({
+    type: row.type,
+    id: row.id,
+    overrides: row.overrides ?? {},
+    deleted: row.deleted === true,
+    properties: row.properties ?? {},
+  }));
+}
+
+/**
+ * merges: [{ target: { id, revision, properties }, merged: [{ id, properties }] }]。
+ * 旧的合并把被合并组织的名称写进了目标的 aliases；CRM 组织切换到 latest_value 后，aliases 会回到
+ * CRM 的值，所以先把这些名称记进 MDN 负责的 mergedAliases。只与目标的 name 去重：旧合并写进
+ * aliases 的名称正是要保留的，与 CRM 别名重复只是冗余。MDN 登记的组织不受策略影响，跳过。
+ */
+export function planMergedAliasBackfill(merges) {
+  const plan = [];
+  for (const { target, merged } of merges) {
+    if (!isSourceObject('Organization', target.id, target.properties ?? {})) continue;
+    const current = dedupeNames(target.properties?.mergedAliases ?? []);
+    const next = dedupeNames([
+      ...current,
+      ...merged.flatMap(org => [
+        org.properties?.name,
+        ...(org.properties?.aliases ?? []),
+        ...(org.properties?.mergedAliases ?? []),
+      ]),
+    ]).filter(name => name !== target.properties?.name).slice(0, MERGED_ALIASES_MAX);
+    if (JSON.stringify(next) === JSON.stringify(current)) continue;
+    plan.push({ organization: { type: 'Organization', id: target.id }, expectedRevision: target.revision, mergedAliases: next });
+  }
+  return plan;
+}
+
+/** 经网关保存对账工作流和规则，写法同 activate-v080-seo-geo.mjs：同名则按 id/revision 更新。 */
+export async function saveFieldAuthorityAutomation(svc) {
+  const existingWorkflows = (await svc('workflows', {})).items ?? [];
+  const workflowIdByName = new Map();
+  const workflows = [];
+  for (const def of FIELD_AUTHORITY_WORKFLOWS) {
+    const found = existingWorkflows.find(workflow => workflow.name === def.name);
+    const saved = await svc('save_workflow', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
+    workflowIdByName.set(saved.name, saved.id);
+    workflows.push({ id: saved.id, name: saved.name });
+  }
+  const existingRules = (await svc('rules', {})).items ?? [];
+  const rules = [];
+  for (const { workflowName, ...rest } of FIELD_AUTHORITY_AUTOMATE_RULES) {
+    const workflow = workflowIdByName.get(workflowName);
+    if (!workflow) throw new Error(`对账规则 ${rest.name} 引用的工作流 ${workflowName} 没有保存`);
+    const def = { ...rest, workflow };
+    const found = existingRules.find(rule => rule.name === def.name);
+    const saved = await svc('save_rule', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
+    rules.push({ id: saved.id, name: saved.name });
+  }
+  return { workflows, rules };
+}
+
+function assertFieldAuthorityRelease(model) {
+  try {
+    model.action('ReconcileSourceLinks');
+  } catch {
+    throw new Error('当前生效的方案版本没有 ReconcileSourceLinks：请先安装 MDNCompany 0.8.2，再运行 --apply。');
+  }
+}
+
+/** 网关查询结果为 { ref: { type, id }, revision, properties }。 */
+const queriedObject = item => ({ id: item.ref?.id, revision: item.revision, properties: item.properties ?? {} });
+
+/**
+ * --apply 的全部步骤，按顺序执行；gateway 提供 queryAll / follow / action / svc（见 createGatewayClient）。
+ * 合并名称回填失败时在切换策略前中止；单个对象对账失败记入 reconciled.failed，其余继续。
+ */
+export async function applyFieldAuthority({ db, access, model, setConflictPolicy, gateway }) {
+  assertFieldAuthorityRelease(model);
+
+  // 1. 切换 Organization 策略之前，把旧合并写进 aliases 的名称补进 mergedAliases。
+  const merges = [];
+  for (const target of (await gateway.queryAll('Organization')).map(queriedObject)) {
+    if (!isSourceObject('Organization', target.id, target.properties)) continue;
+    const merged = (await gateway.follow({ type: 'Organization', id: target.id }, 'mergedAliases', 'Organization')).map(queriedObject);
+    if (merged.length) merges.push({ target, merged });
+  }
+  const backfill = planMergedAliasBackfill(merges);
+  for (const input of backfill) {
+    await gateway.action('UpdateOrganizationProfile', mergedAliasesRequestId(input.organization.id, input.expectedRevision), input);
+  }
+
+  // 2. 字段权威策略（每个类型完整映射）。
+  const policies = await applyEditPolicies(db, access, model, setConflictPolicy, { fieldAuthority: true });
+
+  // 3. 对账工作流与规则。
+  const automation = await saveFieldAuthorityAutomation(gateway.svc);
+
+  // 4. 存量对账：全部 ScheduleEvent 与来源 Evidence；未解析的 ID 按对账前的目标清单列出。
+  const targetTypes = [...new Set(RECONCILE_TYPES.flatMap(type => Object.values(FIELD_AUTHORITY[type].idLinks).map(({ target }) => target)))];
+  const existingIds = new Map();
+  for (const target of targetTypes) existingIds.set(target, new Set((await gateway.queryAll(target)).map(item => item.ref?.id)));
+  const reconciled = { failed: [] };
+  const unresolved = [];
+  for (const type of RECONCILE_TYPES) {
+    reconciled[type] = 0;
+    for (const object of (await gateway.queryAll(type)).map(queriedObject)) {
+      if (!isSourceObject(type, object.id, object.properties)) continue;
+      try {
+        await gateway.action('ReconcileSourceLinks', reconcileBackfillRequestId(type, object.id), { object: { type, id: object.id } });
+      } catch (error) {
+        reconciled.failed.push({ type, id: object.id, error: error instanceof Error ? error.message : String(error) });
+        continue;
+      }
+      reconciled[type] += 1;
+      for (const [field, { target }] of Object.entries(FIELD_AUTHORITY[type].idLinks)) {
+        const raw = object.properties?.[field];
+        const targetId = typeof raw === 'string' ? raw.trim() : '';
+        if (targetId && !existingIds.get(target).has(targetId)) unresolved.push({ type, id: object.id, field, targetId });
+      }
+    }
+  }
+
+  return {
+    mergedAliases: { targetsWithMerges: merges.length, updated: backfill.map(input => input.organization.id) },
+    policies: policies.map(({ type }) => type),
+    automation,
+    reconciled,
+    unresolved,
+  };
+}
+
+/** 网关客户端：POST JSON，查询按 cursor 翻页；错误信息不含令牌。 */
+export function createGatewayClient({ gatewayUrl, token, fetchImpl = fetch }) {
+  const base = gatewayUrl.replace(/\/+$/, '');
+  async function post(path, body) {
+    const res = await fetchImpl(`${base}${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`${path} HTTP ${res.status}: ${text.slice(0, 500)}`);
+    return text ? JSON.parse(text) : {};
+  }
+  async function pages(query) {
+    const items = [];
+    let cursor;
+    for (let page = 0; page < 1000; page += 1) {
+      const data = await post('/ontology/query', { query: cursor ? { ...query, cursor } : query });
+      items.push(...(data.items ?? []));
+      const next = data.nextCursor ?? data.cursor;
+      if (!next || next === cursor) return items;
+      cursor = next;
+    }
+    throw new Error(`查询 ${query.type} 超过 1000 页`);
+  }
+  return {
+    svc: (op, body = {}) => post(`/ontology/services/${op}`, body),
+    queryAll: type => pages({ type }),
+    follow: (objectRef, link, targetType) => pages({ type: targetType, from: { object: objectRef, link } }),
+    action: (name, requestId, input) => post('/ontology/actions', { action: name, requestId, input }),
+  };
+}
+
+function parseArgs(argv) {
+  const opts = { mode: 'report', home: undefined, engine: undefined };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--report') opts.mode = 'report';
+    else if (arg === '--apply') opts.mode = 'apply';
+    else if (arg === '--home') opts.home = resolve(argv[++i] ?? '');
+    else if (arg === '--engine') opts.engine = resolve(argv[++i] ?? '');
+    else throw new Error(`未知参数 ${arg}；用法：apply-field-authority.mjs [--report | --apply] [--home <dir>] [--engine <dir>]`);
+  }
+  return opts;
+}
+
+/** 按 setup-local-resident.mjs 的方式在进程内打开引擎；不初始化数据库结构。 */
+async function openEngine({ engineDir, manifestPath }) {
+  const fromEngine = rel => import(pathToFileURL(resolve(engineDir, rel)).href);
+  const [
+    { loadInstallation },
+    { openInstallation },
+    { Access },
+    { setConflictPolicy },
+    implModule,
+    databaseModule,
+    residentHost,
+  ] = await Promise.all([
+    fromEngine('packages/runtime/installation.js'),
+    fromEngine('packages/runtime/open-installation.js'),
+    fromEngine('packages/runtime/access.js'),
+    fromEngine('packages/runtime/edit-history.js'),
+    fromEngine('packages/runtime/implementation.js').catch(() => ({})),
+    fromEngine('packages/runtime/database.js').catch(() => ({})),
+    import('./resident-host.mjs'),
+  ]);
+  const coreDigest = typeof implModule.implementationDigest === 'function' ? implModule.implementationDigest() : null;
+  const computeOntologyRuntimeId =
+    typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
+  const installation = await residentHost.loadInstallationWithExtras(manifestPath, loadInstallation, process.env);
+  const openOpts = residentHost.buildOpenInstallationOptions(installation, coreDigest, computeOntologyRuntimeId);
+  const { db, metadata } = openInstallation(installation, openOpts);
+  residentHost.applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
+  return { db, metadata, Access, setConflictPolicy };
+}
+
+async function main(argv) {
+  const opts = parseArgs(argv);
+  const home = opts.home ?? process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company');
+  const envFile = join(home, 'env');
+  if (existsSync(envFile)) {
+    for (const [key, value] of Object.entries(parseEnvFile(readFileSync(envFile, 'utf8')))) {
+      if (process.env[key] === undefined) process.env[key] = value;
+    }
+  }
+  const engineDir = opts.engine ?? process.env.MDN_FOUNDRY_ENGINE_DIR;
+  if (!engineDir || !existsSync(engineDir)) {
+    throw new Error('找不到 Foundry 引擎目录：用 --engine 指定，或在 env 中设置 MDN_FOUNDRY_ENGINE_DIR。');
+  }
+  const engine = await openEngine({ engineDir, manifestPath: join(home, 'installation', 'installation.json') });
+  try {
+    const model = await engine.metadata.active();
+    if (opts.mode === 'report') {
+      const report = buildOverrideReport(await readOverrideRows(engine.db, model));
+      console.log(JSON.stringify({
+        mode: 'report',
+        ontologyVersion: model.document.version,
+        overrides: report.items,
+        rolloutOrder: FIELD_AUTHORITY_ROLLOUT_ORDER,
+      }, null, 2));
+      return;
+    }
+    const tokens = JSON.parse(readFileSync(join(home, 'tokens.json'), 'utf8'));
+    const gateway = createGatewayClient({
+      gatewayUrl: process.env.MDN_GATEWAY_URL ?? process.env.PUBLIC_URL ?? 'http://127.0.0.1:4780',
+      token: tokens.tokens.operator.token,
+    });
+    const access = await engine.Access.load(engine.db, { owner: 'deployment', scopes: [] });
+    const summary = await applyFieldAuthority({ db: engine.db, access, model, setConflictPolicy: engine.setConflictPolicy, gateway });
+    console.log(JSON.stringify({ mode: 'apply', ontologyVersion: model.document.version, ...summary }, null, 2));
+    if (summary.reconciled.failed.length) process.exitCode = 1;
+  } finally {
+    await engine.db.close?.();
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

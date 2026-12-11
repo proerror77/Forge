@@ -22,6 +22,9 @@
  *   4. Deliverable 4: 3 Dynamic Object Sets (`ActiveGrowthHypotheses`, `UnindexedCoreWebPages`,
  *      `PendingDistributionAssets`) + `MDN_SEO_GEO_Evaluation_Suite` (3 variants / 4 invariants)
  *      + `MDN_Q4_Operating_Plan_Evaluation_Suite` + Candidate Bundle Gate (`gatePassed: true`).
+ *   5. field-authority-policies-accepted: deploy/apply-field-authority.mjs 的 --apply 步骤在合成库上执行；
+ *      引擎接受 8 个类型的推导策略，CRM 组织 name 上的旧人工值在来源重新提交同一行后让位于 CRM，
+ *      legalName 的人工值保留；对账规则保存成功，存量行程按 ID 补全链接并列出未解析的 ID。
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -44,7 +47,13 @@ import {
   MDN_EVAL_SUITE_POLICY,
   requiredEvaluationSuitesForVersion,
 } from './deploy/attest-release-bundle.mjs';
-import { evaluateMdnCompanyRelease } from './implementation.mjs';
+import {
+  applyFieldAuthority,
+  buildOverrideReport,
+  createGatewayClient,
+  readOverrideRows,
+} from './deploy/apply-field-authority.mjs';
+import { deriveEditPolicies, evaluateMdnCompanyRelease } from './implementation.mjs';
 import { extractSeoGeoInputs } from './sync/extract-seo-geo-inputs.mjs';
 import { buildMdnCompanySolutionPackage, resolveDefaultFoundryEngineDir } from './workshop/solution-package.mjs';
 
@@ -69,6 +78,7 @@ const [
   { readConfig },
   { Ontology },
   { ChangeSubscriptions },
+  { setConflictPolicy },
 ] = await Promise.all([
   fromEngine('packages/runtime/installation.js'),
   fromEngine('packages/runtime/database.js'),
@@ -79,6 +89,7 @@ const [
   fromEngine('packages/core/config.js'),
   fromEngine('packages/ontology/model.js'),
   fromEngine('packages/runtime/change-subscriptions.js'),
+  fromEngine('packages/runtime/edit-history.js'),
 ]);
 
 const fixture = await mkdtemp(join(tmpdir(), 'mdn-v081-sandbox-'));
@@ -735,6 +746,109 @@ try {
     staticChecksPassed: evalReport.checks.length,
     requiredEvalSuites: requiredSuites,
     gatePassed: gate.passed,
+  };
+
+  // -------------------------------------------------------------------------
+  // 5. field-authority-policies-accepted：字段权威上线步骤在合成库上执行
+  // -------------------------------------------------------------------------
+  const faOrgId = 'org-acc_fa1';
+  const faOrgRow = {
+    id: faOrgId, name: '字段权威测试组织', orgRole: 'client', aliases: ['字段权威测试'],
+    sourceSystem: 'operation_forge_crm', sourceId: 'fa1', sourceVersion: 'v1', occurredAt: '2026-12-01T00:00:00Z',
+  };
+  const faStreamOffsets = {};
+  async function submitSourceRow(source, row) {
+    faStreamOffsets[source] = (faStreamOffsets[source] ?? 0) + 1;
+    const tx = await svc('submit_index', {
+      source, stream: 'field-authority-case', offset: faStreamOffsets[source], mode: 'batch',
+      observedAt: new Date().toISOString(), rows: [row], deleted: [],
+    });
+    await drainIndexing();
+    const status = await svc('index_status', { id: tx.id });
+    assert.equal(status.state, 'applied', `${source} 数据行未应用：${JSON.stringify(status)}`);
+  }
+  const readFaOrg = async () => (await query({ type: 'Organization', where: { id: faOrgId } }))[0];
+
+  await submitSourceRow('CrmOrganizationSource', faOrgRow);
+  const faOrgSeeded = await readFaOrg();
+  assert.equal(faOrgSeeded.properties.name, faOrgRow.name);
+  // legalName 由 MDN 负责：经操作写入。
+  await ok(action('UpdateOrganizationProfile', 'fa-legal-name', {
+    organization: { type: 'Organization', id: faOrgId },
+    expectedRevision: faOrgSeeded.revision,
+    legalName: '字段权威测试组织有限公司',
+  }));
+  // name 由 CRM 负责，守卫已拒绝 MDN 写入；直接写 object_edits，模拟上线前留下的人工值。
+  const legacyOverride = await db.query(
+    `UPDATE ${db.schema}.object_edits SET overrides = overrides || $3::jsonb WHERE type = $1 AND id = $2`,
+    ['Organization', faOrgId, JSON.stringify({ name: { value: '上线前的人工名称', at: new Date().toISOString() } })],
+  );
+  assert.equal(legacyOverride.rowCount, 1);
+  // 旧策略（user_wins）下，来源重新提交同一行也盖不过人工值。
+  await submitSourceRow('CrmOrganizationSource', faOrgRow);
+  assert.equal((await readFaOrg()).properties.name, '上线前的人工名称');
+
+  // --report：只列来源对象上、来源负责的字段。
+  const faActiveModel = await metadata.active();
+  const faReport = buildOverrideReport(await readOverrideRows(db, faActiveModel));
+  assert.deepEqual(
+    faReport.items.filter(item => item.type === 'Organization'),
+    [{ type: 'Organization', field: 'name', writer: 'CrmOrganizationSource', count: 1, sampleIds: [faOrgId] }],
+  );
+
+  // 存量行程：ID 指向已有的人员和组织，商机 ID 不存在。
+  const faEventId = 'sched-fa-001';
+  await submitSourceRow('ScheduleEventSource', {
+    id: faEventId, name: '字段权威对账测试行程', eventKind: 'internal_meeting', status: 'confirmed',
+    startAt: '2026-12-20T02:00:00Z', endAt: '2026-12-20T03:00:00Z', sourceChannel: 'feishu_im',
+    calendarSyncState: 'synced', dataScope: 'company_internal', dedupeKey: faEventId,
+    ownerPersonId: 'person-sonic', matchedOrganizationId: faOrgId, matchedOpportunityId: 'opp-fa-missing',
+    sourceSystem: 'feishu_calendar', sourceId: 'fa-001', sourceVersion: 'v1', occurredAt: '2026-12-11T00:00:00Z',
+  });
+
+  // --apply：补 mergedAliases → 推导策略 → 对账规则 → 存量对账。
+  const faApply = await applyFieldAuthority({
+    db,
+    access: await Access.load(db, publisher),
+    model: faActiveModel,
+    setConflictPolicy,
+    gateway: createGatewayClient({ gatewayUrl: base, token: 'operator' }),
+  });
+  const byType = (a, b) => a.type.localeCompare(b.type);
+  assert.deepEqual(faApply.policies, deriveEditPolicies().map(({ type }) => type));
+  const storedPolicies = (await db.query(
+    `SELECT type, policy, property_policies, source_priorities FROM ${db.schema}.edit_policies WHERE ontology = $1`,
+    [model.document.id],
+  )).rows.map(row => ({ type: row.type, policy: row.policy, propertyPolicies: row.property_policies, sourcePriorities: row.source_priorities }));
+  assert.deepEqual(storedPolicies.sort(byType), deriveEditPolicies().sort(byType));
+  assert.deepEqual(faApply.mergedAliases, { targetsWithMerges: 0, updated: [] });
+  assert.deepEqual(faApply.automation.workflows.map(w => w.name), ['ReconcileSourceLinksWorkflow']);
+  assert.deepEqual(faApply.automation.rules.map(r => r.name), ['rule-reconcile-schedule-event-links', 'rule-reconcile-evidence-links']);
+  assert.deepEqual(faApply.reconciled.failed, []);
+  assert.ok(faApply.reconciled.ScheduleEvent >= 1 && faApply.reconciled.Evidence >= 1, JSON.stringify(faApply.reconciled));
+  assert.deepEqual(
+    faApply.unresolved.filter(item => item.id === faEventId),
+    [{ type: 'ScheduleEvent', id: faEventId, field: 'matchedOpportunityId', targetId: 'opp-fa-missing' }],
+  );
+  const faEventRef = { type: 'ScheduleEvent', id: faEventId };
+  assert.deepEqual((await query({ type: 'Person', from: { object: faEventRef, link: 'ownerPerson' } })).map(p => p.ref.id), ['person-sonic']);
+  assert.deepEqual((await query({ type: 'Organization', from: { object: faEventRef, link: 'organization' } })).map(o => o.ref.id), [faOrgId]);
+
+  // 切换后，来源重新提交同一行（值没变），name 让位于 CRM；MDN 负责的 legalName 保留。
+  await submitSourceRow('CrmOrganizationSource', faOrgRow);
+  const faOrgAfter = await readFaOrg();
+  assert.equal(faOrgAfter.properties.name, faOrgRow.name);
+  assert.equal(faOrgAfter.properties.legalName, '字段权威测试组织有限公司');
+
+  summary.fieldAuthorityPoliciesAccepted = {
+    policies: faApply.policies,
+    legacyNameKeptUnderUserWins: true,
+    nameFollowsCrmAfterSwitch: faOrgAfter.properties.name === faOrgRow.name,
+    legalNameKept: faOrgAfter.properties.legalName === '字段权威测试组织有限公司',
+    reportItems: faReport.items.length,
+    reconciled: faApply.reconciled,
+    unresolved: faApply.unresolved.length,
+    automation: faApply.automation,
   };
 
   console.log(JSON.stringify({ status: 'PASSED', summary }, null, 2));

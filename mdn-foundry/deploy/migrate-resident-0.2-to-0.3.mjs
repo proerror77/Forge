@@ -25,6 +25,7 @@ import {
   DEFAULT_STATE_PATH,
   runSync,
 } from '../sync/sync-crm-state.mjs';
+import { applyEditPolicies } from './edit-policies.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const mdnFoundryDir = resolve(scriptDir, '..');
@@ -1508,11 +1509,10 @@ export async function runMigration(opts) {
       ],
     });
 
-    // Configure edit_policy = user_wins for Organization & Person
+    // Configure edit_policy = user_wins for Organization & Person（每次都传完整映射）
     const activeModel = await metadata.active();
     const publisherAccess = await Access.load(db, publisher);
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
+    await applyEditPolicies(db, publisherAccess, activeModel, setConflictPolicy, { fieldAuthority: false });
 
     // Prepare next tokensDoc in memory (preserving all existing tokens verbatim)
     const publicUrl = existingEnv.PUBLIC_URL || existingTokensDoc.gatewayUrl || 'http://127.0.0.1:4780';
