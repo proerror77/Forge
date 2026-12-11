@@ -25,6 +25,7 @@
 3. **业务消费（OMCP）与平台运维（PMCP）分离 & `/health` 最小披露**：
    - 明确移除任意 JS 代码执行（`execute_ontology` / `execute_action`）、底层运维工具及泛型元工具；自动依据 [`app-scopes.json`](app-scopes.json) 与已发布 `ontology.json` 编译强类型工具。
    - 未携带有效 Bearer Token 时，`GET /health` 仅返回最小状态 `{ ok, service: "mdn-mcp", status }`（200/503），不泄露 `definitionDigest`、`releaseId`、本体版本或上游地址；携带有效 Bearer Token 时仅返回 `principal.ontologies` 授权范围内的详情。
+   - `get_object.followLinks` 接受目录里的 Link apiName，例如 `OpportunityOrganization`，也接受已有的关系端名 `organization`，结果以请求中提供的名字为键。自关联的 apiName 使用目录公布的出端，反向遍历使用反向关系端名。有效关系没有目标时返回空数组，未知关系或发布定义摘要不匹配时在该键下返回错误。
 
 ## `~/.mdn-mcp/tokens.json` 令牌配置示例
 

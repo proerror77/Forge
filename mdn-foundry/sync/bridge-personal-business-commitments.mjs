@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { organizationNames } from './organization-names.mjs';
 
 const COMPANY_HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const PERSONAL_HOME = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
@@ -88,7 +89,7 @@ function matchOrganizationAndOpportunity(text, orgs, opps) {
   const lower = text.toLowerCase();
   let matchedOrg = null;
   for (const org of orgs) {
-    const names = [org.properties?.name, ...(org.properties?.aliases ?? [])]
+    const names = organizationNames(org.properties)
       .filter(Boolean)
       .map(s => String(s).trim())
       .filter(s => s.length >= 2);

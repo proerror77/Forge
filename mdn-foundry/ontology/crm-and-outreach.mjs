@@ -198,6 +198,21 @@ export const crmObjectTypes = [
           "badge": true
         }
       },
+      "followThroughSummary": {
+        "description": "会后跟进提案摘要（MDN 维护）",
+        "schema": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "required": false,
+        "renderHints": {
+          "group": "summary"
+        },
+        "classification": {
+          "sensitivity": "INTERNAL",
+          "compartments": []
+        }
+      },
       "matchedOrganizationId": {
         "description": "D1 Pipeline 会议妙记摄入时匹配的客户组织 Organization ID",
         "schema": {
@@ -332,6 +347,22 @@ export const crmObjectTypes = [
             "maxLength": 2000
           },
           "maxItems": 50
+        },
+        "required": false,
+        "renderHints": {
+          "group": "identity"
+        }
+      },
+      "mergedAliases": {
+        "description": "合并进本组织的其他组织名称（MDN 维护）",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
         },
         "required": false,
         "renderHints": {
@@ -3407,6 +3438,15 @@ export const crmActionTypes = [
             "maxLength": 2000
           },
           "maxItems": 50
+        },
+        "mergedAliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
         },
         "partnerType": {
           "type": "string",
@@ -7056,6 +7096,15 @@ export const crmFunctionTypes = [
             "maxLength": 2000
           },
           "maxItems": 50
+        },
+        "mergedAliases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "maxItems": 200
         },
         "partnerType": {
           "type": "string",

@@ -313,6 +313,26 @@ function linkEndType(end) {
   return isPlainObject(end) ? end.type ?? end.objectType ?? null : null;
 }
 
+function linkNavigations(linkTypes) {
+  const byType = new Map();
+  for (const link of linkTypes) {
+    const from = link.from, to = link.to;
+    for (const [source, target, forward] of [[from, to, true], [to, from, false]]) {
+      if (!source?.type || !source.name || !target?.type) continue;
+      if (!byType.has(source.type)) byType.set(source.type, []);
+      byType.get(source.type).push({
+        // The catalog advertises the outgoing end of a self-link. Its inverse
+        // is available explicitly by relationship name.
+        apiName: forward || source.type !== target.type ? link.apiName : null,
+        end: source.name,
+        targetType: target.type,
+        forward,
+      });
+    }
+  }
+  return byType;
+}
+
 /**
  * Identifiers of an Ontology SQL query, in order: double-quoted identifiers unescaped, bare words as written.
  * String literals and comments are skipped, so values and remarks never count as table names.
@@ -1829,15 +1849,7 @@ export function createGatewayServer(options = {}) {
       const objectMap = new Map((doc.objectTypes ?? []).map(o => [o.apiName, o]));
       const functionMap = new Map((doc.functionTypes ?? []).map(f => [f.apiName, f]));
       const actionMap = new Map((doc.actionTypes ?? []).map(a => [a.apiName, a]));
-      const linksBySource = new Map();
-      for (const l of doc.linkTypes ?? []) {
-        const fromType = linkEndType(l.from ?? l.sourceType ?? l.source);
-        const toType = linkEndType(l.to ?? l.targetType ?? l.target);
-        if (fromType) {
-          if (!linksBySource.has(fromType)) linksBySource.set(fromType, []);
-          linksBySource.get(fromType).push({ apiName: l.apiName, targetType: toType ?? null });
-        }
-      }
+      const linksBySource = linkNavigations(doc.linkTypes ?? []);
 
       const allowedObjectTypes = (scope.allowedObjectTypes ?? []).filter(name => {
         const obj = objectMap.get(name);
@@ -1939,7 +1951,7 @@ export function createGatewayServer(options = {}) {
               maxItems: 10,
               items: { type: 'string', minLength: 1 },
               description:
-                'Optional list of outgoing Link apiNames to traverse and return alongside the object.',
+                'Link apiNames or relationship names to traverse from this ObjectType. Results use the supplied names.',
             },
             _scenarioId: {
               type: 'string',
@@ -1956,6 +1968,8 @@ export function createGatewayServer(options = {}) {
         kind: 'get_object',
         ontKey,
         allowedObjectSet,
+        linksBySource,
+        definitionDigest: ontRaw.digest,
       });
 
       // 2b. Scoped read-only Ontology SQL (native DataFusion Query Kernel). An Interface is in scope when every
@@ -2216,7 +2230,7 @@ export function createGatewayServer(options = {}) {
             description: obj?.description ?? '',
             properties: Object.keys(obj?.properties ?? {}),
             outgoingLinks: (linksBySource.get(name) ?? [])
-              .filter(l => !l.targetType || allowedObjectSet.has(l.targetType))
+              .filter(l => l.forward && allowedObjectSet.has(l.targetType))
               .map(l => l.apiName),
           };
         }),
@@ -2673,9 +2687,24 @@ export function createGatewayServer(options = {}) {
           return objRes;
         }
 
+        // The catalog and navigation come from the same installation bundle.
+        // During a release switch, do not translate names using another release's ends.
+        const live = await fetchUpstreamHealth(up, { fresh: true });
+        const navigations = route.linksBySource.get(objectType) ?? [];
         const linkEntries = await Promise.all(
           args.followLinks.slice(0, 10).map(async linkName => {
-            const followArgs = { object: { type: objectType, id }, link: linkName };
+            const matches = navigations.filter(link => link.apiName === linkName || link.end === linkName);
+            if (matches.length > 1 || (matches.length && navigations.filter(link => link.end === matches[0].end).length > 1)) {
+              return [linkName, { error: { status: 400, error: `Ambiguous relationship ${objectType}.${linkName}` } }];
+            }
+            const [navigation] = matches;
+            if (!navigation || !route.allowedObjectSet.has(navigation.targetType)) {
+              return [linkName, { error: { status: 400, error: `Unknown or unavailable relationship ${objectType}.${linkName}` } }];
+            }
+            if (!live.ok || !route.definitionDigest || live.definitionDigest !== route.definitionDigest) {
+              return [linkName, { error: { status: 503, error: 'Link schema does not match the active Ontology release' } }];
+            }
+            const followArgs = { object: { type: objectType, id }, link: navigation.end };
             if (typeof args._scenarioId === 'string') followArgs.scenarioId = args._scenarioId;
             const lr = await callUpstreamMcp(
               up,
@@ -2688,19 +2717,11 @@ export function createGatewayServer(options = {}) {
             if (lr?.isError) {
               return [linkName, { error: parsed }];
             }
-            if (Array.isArray(parsed?.items)) {
-              return [
-                linkName,
-                parsed.items.filter(item => !item?.type || route.allowedObjectSet.has(item.type)),
-              ];
+            const items = Array.isArray(parsed) ? parsed : parsed?.items;
+            if (!Array.isArray(items)) {
+              return [linkName, { error: { status: 502, error: 'Invalid upstream relationship response' } }];
             }
-            if (Array.isArray(parsed)) {
-              return [
-                linkName,
-                parsed.filter(item => !item?.type || route.allowedObjectSet.has(item.type)),
-              ];
-            }
-            return [linkName, parsed];
+            return [linkName, items.filter(item => (item?.ref?.type ?? item?.type) === navigation.targetType)];
           }),
         );
         const linksOut = Object.fromEntries(linkEntries);

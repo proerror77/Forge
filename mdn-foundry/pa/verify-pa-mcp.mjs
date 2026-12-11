@@ -17,6 +17,7 @@ import {
   datasourceIngestGrants,
   propertySecurityGrants,
 } from '../deploy/resident-host.mjs';
+import { applyEditPolicies } from '../deploy/edit-policies.mjs';
 import {
   ContractPinMismatchError,
   ScopeBoundaryError,
@@ -161,11 +162,10 @@ try {
     ...datasourceIngestGrants(ontologyId, model),
   ]);
 
-  // Configure user_wins conflict policies for CRM-ingested master entities
+  // Configure user_wins conflict policies for CRM-ingested master entities（每次都传完整映射）
   const activeModel = await metadata.active();
   const publisherAccess = await Access.load(db, publisher);
-  await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
-  await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
+  await applyEditPolicies(db, publisherAccess, activeModel, setConflictPolicy, { fieldAuthority: false });
   const indexing = new Indexing(db, metadata);
   const drainIndexing = async () => {
     let applied = 0;

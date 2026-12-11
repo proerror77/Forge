@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { OPPORTUNITY_LEGAL_TRANSITIONS, OPPORTUNITY_TERMINAL_STAGES } from '../implementation.mjs';
+import { isSourceObject, OPPORTUNITY_TERMINAL_STAGES } from '../implementation.mjs';
 
 export const DEFAULT_STATE_PATH = '/Users/proerror/Documents/operation-forge-ontology/data/state.ttl';
 export const SOURCE_SYSTEM = 'operation_forge_crm';
@@ -1132,8 +1132,6 @@ const OPP_SYNC_SCALAR_FIELDS = [
   'currency',
   'pricingStatus',
   'winRate',
-  'nextAction',
-  'nextActionDue',
 ];
 
 function diffScalarFields(existingProps, desiredProps, fieldNames) {
@@ -1149,19 +1147,14 @@ function diffScalarFields(existingProps, desiredProps, fieldNames) {
   return changed;
 }
 
-function hasNewAliases(existingAliases, desiredAliases) {
-  if (!Array.isArray(desiredAliases) || desiredAliases.length === 0) return false;
-  const existingSet = new Set(Array.isArray(existingAliases) ? existingAliases : []);
-  return desiredAliases.some(alias => !existingSet.has(alias));
+/** CRM 别名去重、排序；没有别名时返回 undefined，数据行不带该字段。 */
+function crmAliases(aliases) {
+  const sorted = [...new Set(Array.isArray(aliases) ? aliases.filter(Boolean) : [])].sort();
+  return sorted.length > 0 ? sorted : undefined;
 }
 
-function mergeAliases(existingAliases, desiredAliases) {
-  const combined = new Set([
-    ...(Array.isArray(existingAliases) ? existingAliases : []),
-    ...(Array.isArray(desiredAliases) ? desiredAliases : []),
-  ]);
-  const sorted = [...combined].filter(Boolean).sort();
-  return sorted.length > 0 ? sorted : undefined;
+function sameAliases(existingAliases, desiredAliases) {
+  return JSON.stringify(crmAliases(existingAliases) ?? []) === JSON.stringify(crmAliases(desiredAliases) ?? []);
 }
 
 export function computeSyncPlan(model, existing = null, checkpoint = null) {
@@ -1173,11 +1166,13 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const existingOppLinks = existing?.opportunityLinks ?? null;
   const checkpointEntityDigests = checkpoint?.entityDigests ?? null;
 
+  // 数据源冲突策略按类型生效，匹配时只使用 CRM 对象，避免同 sourceId 的 MDN 对象收到数据行。
   const orgById = new Map();
   const orgBySourceId = new Map();
   for (const item of existingOrgs) {
     const id = item.ref?.id ?? item.properties?.id;
-    if (id) orgById.set(id, item);
+    if (!isSourceObject('Organization', id)) continue;
+    orgById.set(id, item);
     if (item.properties?.sourceId) orgBySourceId.set(item.properties.sourceId, item);
   }
 
@@ -1185,7 +1180,8 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const personBySourceId = new Map();
   for (const item of existingPersons) {
     const id = item.ref?.id ?? item.properties?.id;
-    if (id) personById.set(id, item);
+    if (!isSourceObject('Person', id)) continue;
+    personById.set(id, item);
     if (item.properties?.sourceId) personBySourceId.set(item.properties.sourceId, item);
   }
 
@@ -1214,7 +1210,6 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const resolvedPersonIdByPlannedId = new Map();
 
   // 1) Organizations -> CrmOrganizationSource via submit_index
-  //    (edit_policy: user_wins preserves human-owned legalName & confirmationState='confirmed')
   for (const org of model.organizations) {
     const match =
       orgById.get(org.id) ??
@@ -1248,19 +1243,11 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    // Protect human-upgraded orgRole on confirmed organizations from being downgraded to prospect
-    let effectiveOrgRole = org.payload.orgRole;
-    if (
-      existingConfirmation === 'confirmed' &&
-      ['client', 'internal', 'mixed'].includes(match.properties?.orgRole) &&
-      effectiveOrgRole === 'prospect'
-    ) {
-      effectiveOrgRole = match.properties.orgRole;
-    }
-
-    const desiredComparable = { ...org.payload, orgRole: effectiveOrgRole };
+    // CRM 组织的数据行只反映 CRM：orgRole、aliases 都取 CRM 的值（字段权威见 docs/FIELD-AUTHORITY-DESIGN.md）。
+    // MDN 合并进来的名称在 mergedAliases，由 MDN 维护，不经过这里。
+    const desiredComparable = { ...org.payload };
     const changedFields = diffScalarFields(match.properties, desiredComparable, ORG_SYNC_SCALAR_FIELDS);
-    if (hasNewAliases(match.properties?.aliases, desiredComparable.aliases)) {
+    if (!sameAliases(match.properties?.aliases, desiredComparable.aliases)) {
       changedFields.push('aliases');
     }
 
@@ -1274,12 +1261,11 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    // Build full datasource row preserving existing aliases + omitting human-owned edit-only fields
-    const mergedAliases = mergeAliases(match.properties?.aliases, desiredComparable.aliases);
+    // Full datasource row from CRM only; edit-only fields stay out of the row.
     const row = pickFields({
       ...desiredComparable,
       id: existingId,
-      aliases: mergedAliases,
+      aliases: crmAliases(desiredComparable.aliases),
     }, CRM_ORG_SOURCE_FIELDS);
 
     orgIndexRows.push({
@@ -1430,6 +1416,16 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
     }
 
     const existingId = match.ref?.id ?? match.properties?.id ?? opp.id;
+    if (match.properties?.sourceSystem !== SOURCE_SYSTEM) {
+      // MDN 登记的商机归 MDN：即使 sourceId 与 CRM 相同，同步也不覆盖。
+      skipped.push({
+        objectType: 'Opportunity',
+        id: existingId,
+        sourceId: opp.sourceId,
+        reason: 'mdn_owned_opportunity',
+      });
+      continue;
+    }
     const existingConfirmation = match.properties?.confirmationState;
     if (['superseded', 'revoked'].includes(existingConfirmation)) {
       skipped.push({
@@ -1441,88 +1437,10 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    const syncFields = match.properties?.salesFollowUpOwned
-      ? OPP_SYNC_SCALAR_FIELDS.filter(field => field !== 'nextAction')
-      : OPP_SYNC_SCALAR_FIELDS;
-    const nextAction = match.properties?.salesFollowUpOwned ? undefined : opp.payload.nextAction;
+    // 阶段、下一步与下一步期限归 MDN：同步只在新建商机时给起始值，之后不再推进或改写（字段权威）。
+    // 已结束（won/lost）的商机不再被同步修改。
     const currentStage = match.properties?.stage;
-    const isTerminal = OPPORTUNITY_TERMINAL_STAGES.has(currentStage);
-
-    // Stage change validation against the canonical 0.3.0 Opportunity transition table
-    if (currentStage !== opp.stage) {
-      const allowedNext = OPPORTUNITY_LEGAL_TRANSITIONS.get(currentStage) ?? new Set();
-      if (!allowedNext.has(opp.stage)) {
-        const entry = {
-          objectType: 'Opportunity',
-          id: existingId,
-          sourceId: opp.sourceId,
-          fromStage: currentStage,
-          toStage: opp.stage,
-          allowedNextStages: [...allowedNext].sort(),
-          reason: 'illegal_transition',
-          detail: isTerminal
-            ? `terminal_stage_locked:${currentStage}`
-            : `disallowed_stage_transition:${currentStage}->${opp.stage}`,
-        };
-        illegalTransitions.push(entry);
-        skipped.push(entry);
-        continue;
-      }
-
-      const advanceInput = compact({
-        opportunity: { type: 'Opportunity', id: existingId },
-        expectedRevision: match.revision,
-        stage: opp.stage,
-        nextAction,
-        nextActionDue: opp.payload.nextActionDue,
-        pricingStatus: opp.payload.pricingStatus,
-        winRate: opp.payload.winRate,
-        amount: opp.payload.amount,
-        currency: opp.payload.currency,
-        sourceVersion: opp.payload.sourceVersion,
-      });
-      opportunityOperations.push({
-        op: 'advance_stage',
-        objectType: 'Opportunity',
-        action: 'AdvanceOpportunityStage',
-        id: existingId,
-        sourceId: opp.sourceId,
-        fromStage: currentStage,
-        toStage: opp.stage,
-        changedFields: ['stage'],
-        requestId: `crm-sync:Opportunity:advance:${existingId}:${currentStage}-to-${opp.stage}:r${match.revision}`,
-        input: advanceInput,
-      });
-
-      const existingLinks = existingOppLinks?.get(existingId);
-      const linkPatch = {};
-      if (existingLinks && resolvedOrgRef && existingLinks.organizationId !== resolvedOrgRef.id) {
-        linkPatch.organization = resolvedOrgRef;
-      }
-      if (existingLinks && resolvedContactRef && existingLinks.primaryContactId !== resolvedContactRef.id) {
-        linkPatch.primaryContact = resolvedContactRef;
-      }
-      if (Object.keys(linkPatch).length > 0) {
-        const linkDigest = sha256Hex(stableJson({ opp: existingId, ...linkPatch })).slice(0, 12);
-        linkOperations.push({
-          op: 'link',
-          objectType: 'Opportunity',
-          action: 'LinkCrmRelationships',
-          id: existingId,
-          sourceId: opp.sourceId,
-          changedFields: Object.keys(linkPatch),
-          requestId: `crm-sync:Link:Opportunity:${existingId}:${linkDigest}`,
-          input: {
-            opportunity: { type: 'Opportunity', id: existingId },
-            ...linkPatch,
-          },
-        });
-      }
-      continue;
-    }
-
-    // Same stage: terminal won/lost records are immutable
-    if (isTerminal) {
+    if (OPPORTUNITY_TERMINAL_STAGES.has(currentStage)) {
       skipped.push({
         objectType: 'Opportunity',
         id: existingId,
@@ -1532,7 +1450,7 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
       continue;
     }
 
-    const changedScalarFields = diffScalarFields(match.properties, opp.payload, syncFields);
+    const changedScalarFields = diffScalarFields(match.properties, opp.payload, OPP_SYNC_SCALAR_FIELDS);
     const existingLinks = existingOppLinks?.get(existingId);
     const oppLinkPatch = {};
     if (existingLinks) {
@@ -1565,8 +1483,6 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
         currency: opp.payload.currency,
         pricingStatus: opp.payload.pricingStatus,
         winRate: opp.payload.winRate,
-        nextAction,
-        nextActionDue: opp.payload.nextActionDue,
         ownerPerson: needsOwnerLink ? defaultOwnerPersonRef : undefined,
         sourceVersion: opp.payload.sourceVersion,
       });

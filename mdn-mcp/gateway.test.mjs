@@ -94,8 +94,15 @@ function buildSyntheticOntologyFixture(ontKey, { version, releaseDigest }) {
 
   const linkTypes =
     ontKey === 'personal'
-      ? [{ apiName: 'MatterHasTask', from: 'Matter', to: 'Task' }]
-      : [{ apiName: 'ProjectCommitment', from: 'Project', to: 'Commitment' }];
+      ? [{ apiName: 'MatterHasTask', from: { type: 'Matter', name: 'tasks' }, to: { type: 'Task', name: 'matter' } }]
+      : [
+          { apiName: 'ProjectCommitment', from: { type: 'Project', name: 'commitments' }, to: { type: 'Commitment', name: 'project' } },
+          { apiName: 'OpportunityOrganization', from: { type: 'Opportunity', name: 'organization' }, to: { type: 'Organization', name: 'opportunities' } },
+          { apiName: 'EvidenceOrganization', from: { type: 'Evidence', name: 'organization' }, to: { type: 'Organization', name: 'evidences' } },
+          { apiName: 'EvidenceOpportunity', from: { type: 'Evidence', name: 'opportunity' }, to: { type: 'Opportunity', name: 'evidences' } },
+          { apiName: 'EvidenceInternal', from: { type: 'Evidence', name: 'internal' }, to: { type: 'ExternalSyncRecord', name: 'evidence' } },
+          { apiName: 'OrganizationMerge', from: { type: 'Organization', name: 'mergedAliases' }, to: { type: 'Organization', name: 'mergedInto' } },
+        ];
 
   return {
     version,
@@ -159,12 +166,28 @@ async function startMockUpstream(ontKey, { releaseId, definitionDigest }) {
         items: [{ id: `${ontKey}-obj-1`, type: toolArgs?.query?.type ?? toolArgs?.object?.type ?? 'Item' }],
       };
 
+      let isError = false;
+      if (toolName === 'ontology_follow_links') {
+        const targetType = {
+          commitments: 'Commitment', organization: 'Organization', opportunity: 'Opportunity',
+          opportunities: 'Opportunity', mergedAliases: 'Organization', mergedInto: 'Organization',
+        }[toolArgs.link];
+        isError = !targetType;
+        if (isError) mockPayload.error = `Unknown relationship ${toolArgs.object.type}.${toolArgs.link}`;
+        mockPayload.items = toolArgs.object.id === 'empty' ? [] : [
+          { ref: { type: targetType, id: toolArgs.link } },
+          { ref: { type: 'ExternalSyncRecord', id: 'hidden' } },
+          { ref: { type: 'Person', id: 'another-visible-type' } },
+        ];
+      }
+
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
         JSON.stringify({
           jsonrpc: '2.0',
           id: parsed?.id ?? 1,
           result: {
+            ...(isError && { isError }),
             content: [{ type: 'text', text: JSON.stringify(mockPayload) }],
             structuredContent: mockPayload,
           },
@@ -624,13 +647,16 @@ test('Test 3: viewer token never escalates to upstream operator token; uses view
 
   const aliasAndLinksRes = await h.rpc('mdn_mcp_alias_viewer_token_3434343434343434', 'tools/call', {
     name: 'company_get_object',
-    arguments: { objectType: 'Project', id: 'proj-1', followLinks: ['ProjectCommitment'] },
+    arguments: { objectType: 'Project', id: 'proj-1', followLinks: ['ProjectCommitment'], _scenarioId: '2c47c65f-1e0e-4b4b-9038-4bc84abe9871' },
   });
   assert.notEqual(aliasAndLinksRes.isError, true);
   assert.equal(h.companyMock.mcpRequests.length, 3);
   assert.equal(h.companyMock.mcpRequests[1].authorization, `Bearer ${ALIAS_BOUND_TOKEN}`);
   assert.equal(h.companyMock.mcpRequests[2].authorization, `Bearer ${ALIAS_BOUND_TOKEN}`);
   assert.equal(h.companyMock.mcpRequests[2].rpc.params.name, 'ontology_follow_links');
+  assert.deepEqual(h.companyMock.mcpRequests[2].rpc.params.arguments, {
+    object: { type: 'Project', id: 'proj-1' }, link: 'commitments', scenarioId: '2c47c65f-1e0e-4b4b-9038-4bc84abe9871',
+  });
 
   // Restricted PA clientId ('pa-*') without its own upstream token never falls back to operator even if role='operator'
   const misconfigPaRes = await h.rpc('mdn_mcp_misconfig_pa_op_token_5656565656565', 'tools/call', {
@@ -640,6 +666,52 @@ test('Test 3: viewer token never escalates to upstream operator token; uses view
   assert.equal(misconfigPaRes.isError, true);
   assert.equal(misconfigPaRes.structuredContent?.status, 403);
   assert.equal(h.companyMock.mcpRequests.length, 3);
+});
+
+test('catalog Link apiNames and relationship ends traverse the scoped source type', async t => {
+  const token = 'mdn_mcp_link_operator_777777777777777';
+  const h = await createTestHarness(t, {
+    gatewayTokens: { operator: { token, role: 'operator', ontologies: ['company'] } },
+    companyTokens: { operator: { token: 'foundry-link-operator' } },
+    personalTokens: {},
+  });
+  const call = (name, args) => h.rpc(token, 'tools/call', { name, arguments: args });
+  const overview = await call('mdn_ontology_overview', { ontology: 'company' });
+  const { objectTypes } = overview.structuredContent.ontologies.company;
+  const follow = (objectType, id, followLinks) => call('company_get_object', { objectType, id, followLinks });
+  const expected = (type, end) => [{ ref: { type, id: end } }];
+
+  const opportunity = objectTypes.find(item => item.apiName === 'Opportunity');
+  assert.ok(opportunity.outgoingLinks.includes('OpportunityOrganization'));
+  const opp = await follow('Opportunity', 'opp', ['OpportunityOrganization', 'organization', 'EvidenceOrganization']);
+  assert.deepEqual(opp.structuredContent.links.OpportunityOrganization, expected('Organization', 'organization'));
+  assert.deepEqual(opp.structuredContent.links.organization, expected('Organization', 'organization'));
+  assert.match(opp.structuredContent.links.EvidenceOrganization.error.error, /Unknown.*Opportunity/);
+
+  const evidence = objectTypes.find(item => item.apiName === 'Evidence');
+  assert.deepEqual(evidence.outgoingLinks, ['EvidenceOrganization', 'EvidenceOpportunity']);
+  const ev = await follow('Evidence', 'ev', [...evidence.outgoingLinks, 'opportunity', 'internal']);
+  assert.deepEqual(ev.structuredContent.links.EvidenceOrganization, expected('Organization', 'organization'));
+  assert.deepEqual(ev.structuredContent.links.EvidenceOpportunity, expected('Opportunity', 'opportunity'));
+  assert.deepEqual(ev.structuredContent.links.opportunity, expected('Opportunity', 'opportunity'));
+  assert.match(ev.structuredContent.links.internal.error.error, /Unknown or unavailable/);
+
+  const org = await follow('Organization', 'org', ['OpportunityOrganization', 'OrganizationMerge', 'mergedInto']);
+  assert.deepEqual(org.structuredContent.links.OpportunityOrganization, expected('Opportunity', 'opportunities'));
+  assert.deepEqual(org.structuredContent.links.OrganizationMerge, expected('Organization', 'mergedAliases'));
+  assert.deepEqual(org.structuredContent.links.mergedInto, expected('Organization', 'mergedInto'));
+
+  const empty = await follow('Evidence', 'empty', ['EvidenceOpportunity', 'notAnEnd']);
+  assert.deepEqual(empty.structuredContent.links.EvidenceOpportunity, []);
+  assert.equal(empty.structuredContent.links.notAnEnd.error.status, 400);
+  assert.equal(h.companyMock.mcpRequests.filter(req => req.rpc.params.name === 'ontology_follow_links').length, 9);
+
+  const mismatched = { ...JSON.parse(readFileSync(h.companyOntologyFile, 'utf8')), digest: 'different-definition' };
+  writeFileSync(h.companyOntologyFile, JSON.stringify(mismatched));
+  const stale = await follow('Evidence', 'ev', ['EvidenceOpportunity', 'opportunity']);
+  assert.equal(stale.structuredContent.links.EvidenceOpportunity.error.status, 503);
+  assert.equal(stale.structuredContent.links.opportunity.error.status, 503);
+  assert.equal(h.companyMock.mcpRequests.filter(req => req.rpc.params.name === 'ontology_follow_links').length, 9);
 });
 
 test('Test 4: company-only token cannot discover or call personal_* tools (and symmetric personal-only isolation)', async t => {
@@ -1094,7 +1166,7 @@ test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-
   const companyCalls = [];
 
   const verifyUpstreamToken = createTokenVerifier(upstreamTokensDoc);
-  const policyMiddleware = createPolicyMiddleware(verifyUpstreamToken, matrix, 'MDNCompany', '0.8.1', {
+  const policyMiddleware = createPolicyMiddleware(verifyUpstreamToken, matrix, 'MDNCompany', '0.8.2', {
     dbReader: {
       async readRawObject(_owner, ref) {
         return rawObjects.get(`${ref.type}:${ref.id}`) ?? null;
@@ -1268,7 +1340,7 @@ test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-
     personalTokensFile,
     JSON.stringify({ tokens: { operator: { token: 'pers_operator_tok_1111111111111111' } } }),
   );
-  const compOnt = buildSyntheticOntologyFixture('company', { version: '0.8.1', releaseDigest: 'dig-v081' });
+  const compOnt = buildSyntheticOntologyFixture('company', { version: '0.8.2', releaseDigest: 'dig-v082' });
   // Ensure RegisterWebPage accepts contentIdentity in schema for test clarity
   const regAction = compOnt.document.actionTypes.find(a => a.apiName === 'RegisterWebPage');
   if (regAction) {

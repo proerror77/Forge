@@ -72,6 +72,380 @@ function hasReservedCrmPrefix(id) {
 }
 
 // ---------------------------------------------------------------------------
+// 字段权威规则（docs/FIELD-AUTHORITY-DESIGN.md）
+// 每个字段只有一个负责方：某个数据源、几个数据源按优先级、来源给起始值后归 MDN（initial），
+// 或者 MDN。下表按本体字面列出，运行时不推导；test/field-authority.test.mjs 校验它与本体一致。
+// ---------------------------------------------------------------------------
+
+export const CRM_SYNC_CLIENT_ID = 'crm-sync-ingest';
+export const CRM_SYNC_ACTIONS = new Set([
+  'RecordOpportunity',
+  'UpdateOpportunityDetails',
+  'AdvanceOpportunityStage',
+  'LinkCrmRelationships',
+]);
+/** 商机没有数据源：CRM 同步通过上面的操作写入，在规则里以这个写入方名表示。 */
+export const CRM_OPPORTUNITY_SYNC = 'CrmOpportunitySync';
+
+const CRM_WRITER = Object.freeze({ label: 'CRM', changeVia: '请在 CRM 中修改，下一次同步后生效。' });
+export const FIELD_AUTHORITY_WRITERS = Object.freeze({
+  CrmOrganizationSource: CRM_WRITER,
+  CrmPersonSource: CRM_WRITER,
+  [CRM_OPPORTUNITY_SYNC]: CRM_WRITER,
+  SalesAssetSource: { label: '销售资料库（Forge sales/ 目录）', changeVia: '请修改 sales/ 目录中的资料，下一次同步后生效。' },
+  CommIntakeSource: { label: '沟通采集', changeVia: '这是采集到的原始信息，不能在 MDN 中修改。' },
+  MeetingMinutesSource: { label: '会议纪要', changeVia: '请在会议纪要中修改，下一次同步后生效。' },
+  ScheduleEventSource: { label: '日历', changeVia: '请在日历中修改；改期可用 RequestScheduleEventReschedule 向日历发送更新。' },
+  WebPageSiteCrawlSource: { label: '站点巡检', changeVia: '请修改并部署站点，下一次巡检后生效。' },
+  WebPageGscSyncSource: { label: 'Google Search Console', changeVia: '该值来自 Google Search Console，不能在 MDN 中修改。' },
+  GrowthFunnelAttributionSource: { label: '增长归因采集', changeVia: '这是采集到的归因记录，不能在 MDN 中修改。' },
+  FeishuTaskCompletionSource: { label: '飞书任务', changeVia: '请在飞书任务中修改。' },
+});
+
+const fromSource = writer => Object.freeze({ kind: 'source', writer });
+const fromSources = (...writers) => Object.freeze({ kind: 'sources', writers: Object.freeze(writers) });
+const initialFrom = writer => Object.freeze({ kind: 'initial', writer });
+const MDN_OWNED = Object.freeze({ kind: 'mdn' });
+const owned = (owner, fields) => Object.fromEntries(fields.map(field => [field, owner]));
+
+export const FIELD_AUTHORITY = Object.freeze({
+  Organization: {
+    represents: '外部组织：客户、伙伴、供应商或潜在客户。',
+    identity: 'CRM 组织为 org-acc_<CRM 客户 ID> 或 org-par_<CRM 伙伴 ID>；MDN 登记的组织为 org-<slug>。',
+    sourceObject: { idPrefixes: ['org-acc_', 'org-par_'] },
+    fields: {
+      ...owned(fromSource('CrmOrganizationSource'), [
+        'name', 'orgRole', 'aliases', 'partnerType', 'customerStatus', 'partnerStatus', 'industry',
+        'sourceChannel', 'customerType', 'cooperationMode', 'notes', 'sourceSystem', 'sourceId',
+        'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['legalName', 'mergedAliases', 'recordedAt', 'updatedAt', 'confirmationState']),
+    },
+  },
+  Person: {
+    represents: '外部联系人。',
+    identity: 'CRM 联系人为 person-con_<CRM ID>；MDN 登记的人员为 person-<slug>。',
+    sourceObject: { idPrefixes: ['person-con_'] },
+    fields: {
+      ...owned(fromSource('CrmPersonSource'), [
+        'name', 'roleTitle', 'contactValidity', 'channelRef', 'sourceSystem', 'sourceId', 'sourceVersion',
+        'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt', 'confirmationState']),
+    },
+  },
+  Asset: {
+    represents: '可复用的销售或交付资产。',
+    identity: 'Forge sales/ 目录同步的资产 sourceSystem = forge_sales_repo；其余由 RegisterAsset 登记。',
+    sourceObject: { sourceSystem: 'forge_sales_repo' },
+    fields: {
+      ...owned(fromSource('SalesAssetSource'), [
+        'name', 'assetKind', 'version', 'reuseScope', 'status', 'canonicalRef', 'description', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
+      ...owned(initialFrom('SalesAssetSource'), ['confirmationState']),
+    },
+  },
+  Opportunity: {
+    represents: '一笔销售机会。',
+    identity: 'CRM 商机为 opp-<CRM ID>，sourceSystem = operation_forge_crm；其余由 MDN 登记。',
+    sourceObject: { sourceSystem: 'operation_forge_crm' },
+    fields: {
+      ...owned(fromSource(CRM_OPPORTUNITY_SYNC), [
+        'name', 'opportunityType', 'amount', 'currency', 'pricingStatus', 'winRate', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(initialFrom(CRM_OPPORTUNITY_SYNC), [
+        'stage', 'nextAction', 'nextActionDue', 'confirmationState',
+      ]),
+      ...owned(MDN_OWNED, [
+        'salesFollowUpOwned', 'recordedAt', 'updatedAt', 'pipelineTrack', 'lastMlComputeInvocationId',
+        'mlPriorityScore', 'mlEngagementProb', 'mlCommercialSegment', 'mlModelArtifactDigest', 'mlScoredAt',
+      ]),
+    },
+  },
+  CommunicationIntake: {
+    represents: '采集到的一条外部沟通线索。',
+    identity: '由沟通采集管道按渠道消息生成，全部是来源对象。',
+    sourceObject: { always: true },
+    idSuggestions: ['ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId'],
+    fields: {
+      ...owned(fromSource('CommIntakeSource'), [
+        'name', 'channel', 'confidence', 'projectKey', 'peerLabel', 'peerFingerprint', 'topicSummary',
+        'classifierMode', 'dataScope', 'targetOpportunityRevision', 'triageReason', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState', 'direction', 'threadRef',
+        'lastOutboundAt', 'lastInboundAt', 'replyState', 'collateralIntent', 'ownerPersonId',
+        'matchedOrganizationId', 'matchedOpportunityId',
+      ]),
+      ...owned(initialFrom('CommIntakeSource'), [
+        'triageState', 'relationshipClass', 'sellerSide', 'actionableSales', 'proposedNextAction',
+      ]),
+      ...owned(MDN_OWNED, [
+        'triageOutcome', 'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
+        'aipConfidence', 'aipModel', 'recordedAt', 'updatedAt', 'lastMlComputeInvocationId',
+        'mlPriorityScore', 'mlCalibratedProbability', 'mlRecommendedTriageLane', 'mlModelArtifactDigest',
+        'mlScoredAt',
+      ]),
+    },
+  },
+  Evidence: {
+    represents: '一条证据记录。',
+    identity: '会议纪要 ev-min-、ev-cal- 与增长归因 ev-funnel- 由数据源写入；其余由操作派生。',
+    sourceObject: {
+      idPrefixes: ['ev-min-', 'ev-cal-', 'ev-funnel-'],
+      writerByPrefix: { 'ev-funnel-': 'GrowthFunnelAttributionSource' },
+    },
+    idLinks: {
+      matchedOrganizationId: { link: 'EvidenceOrganization', end: 'organization', target: 'Organization' },
+      matchedOpportunityId: { link: 'EvidenceOpportunity', end: 'opportunity', target: 'Opportunity' },
+    },
+    fields: {
+      ...owned(fromSources('MeetingMinutesSource', 'GrowthFunnelAttributionSource'), [
+        'name', 'kind', 'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt', 'sourceSystem', 'sourceId',
+        'confirmationState', 'notes', 'matchedOpportunityId',
+      ]),
+      ...owned(MDN_OWNED, [
+        'leadProcessing', 'salesFollowUp', 'salesTargetRevision', 'salesFollowUpApplied', 'salesProjectKey',
+        'updatedAt', 'followThroughSummary',
+      ]),
+      ...owned(initialFrom('MeetingMinutesSource'), ['meetingFollowThroughStatus']),
+      ...owned(fromSource('MeetingMinutesSource'), ['matchedOrganizationId']),
+    },
+  },
+  ScheduleEvent: {
+    represents: '公司日历上的一个行程。',
+    identity: '由日历管道按 dedupeKey 写入，全部是来源对象。',
+    sourceObject: { always: true },
+    idLinks: {
+      ownerPersonId: { link: 'ScheduleEventOwner', end: 'ownerPerson', target: 'Person' },
+      matchedOrganizationId: { link: 'ScheduleEventOrganization', end: 'organization', target: 'Organization' },
+      matchedOpportunityId: { link: 'ScheduleEventOpportunity', end: 'opportunity', target: 'Opportunity' },
+    },
+    fields: {
+      ...owned(fromSource('ScheduleEventSource'), [
+        'name', 'eventKind', 'startAt', 'endAt', 'location', 'agendaSummary', 'sourceChannel', 'dataScope',
+        'dedupeKey', 'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+      ]),
+      ...owned(initialFrom('ScheduleEventSource'), [
+        'status', 'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
+    },
+  },
+  WebPage: {
+    represents: '官网上的一个页面。',
+    identity: '页面 ID 由语言与路径派生；站点巡检和 GSC 共同写入，MDN 也可登记。',
+    sourceObject: { always: true },
+    fields: {
+      ...owned(fromSources('WebPageSiteCrawlSource', 'WebPageGscSyncSource'), [
+        'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity', 'dataScope', 'sourceSystem',
+        'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(fromSources('WebPageGscSyncSource', 'WebPageSiteCrawlSource'), ['indexStatus']),
+      ...owned(fromSource('WebPageSiteCrawlSource'), ['canonicalOk', 'hreflangOk', 'httpStatus', 'httpLatencyMs']),
+      ...owned(MDN_OWNED, ['deployedSha', 'observationWindowEnd', 'recordedAt', 'updatedAt', 'confirmationState']),
+      ...owned(fromSource('WebPageGscSyncSource'), [
+        'lastCrawlAt', 'gscImpressions7d', 'gscClicks7d', 'gscAvgPosition7d', 'gscImpressions28d',
+      ]),
+    },
+  },
+  FeishuTaskCompletionSignal: {
+    represents: '飞书任务完成的回执信号。',
+    identity: '由飞书任务管道按事件摘要写入，全部是来源对象。',
+    sourceObject: { always: true },
+    fields: {
+      ...owned(fromSource('FeishuTaskCompletionSource'), ['name', 'taskGuid', 'workItemId', 'eventDigest']),
+    },
+  },
+});
+
+/** 负责方（source / sources / initial / mdn）；规则未覆盖的类型或字段返回 undefined。 */
+export function fieldOwner(type, field) {
+  const rule = Object.hasOwn(FIELD_AUTHORITY, type) ? FIELD_AUTHORITY[type] : undefined;
+  return rule && Object.hasOwn(rule.fields, field) ? rule.fields[field] : undefined;
+}
+
+/** 写入违反字段权威时抛出：type/field 指出被拒绝的字段，writer 是负责它的写入方（MDN 字段为 'MDN'）。 */
+export class FieldAuthorityError extends Error {
+  constructor(message, { type, field, writer } = {}) {
+    super(message);
+    this.name = 'FieldAuthorityError';
+    this.type = type;
+    this.field = field;
+    this.writer = writer;
+  }
+}
+
+/** 对象是否由来源（数据源或 CRM 同步）创建；MDN 登记的对象返回 false。 */
+export function isSourceObject(type, id, properties = {}) {
+  const rule = Object.hasOwn(FIELD_AUTHORITY, type) ? FIELD_AUTHORITY[type] : undefined;
+  if (!rule) return false;
+  const { always, idPrefixes, sourceSystem } = rule.sourceObject;
+  if (always) return true;
+  if (idPrefixes) return typeof id === 'string' && idPrefixes.some(prefix => id.startsWith(prefix));
+  if (sourceSystem) return properties?.sourceSystem === sourceSystem;
+  return false;
+}
+
+/**
+ * 由规则推导引擎的编辑冲突策略：来源字段取最新值（下一次同步覆盖 MDN 内部的旧改动），
+ * initial 字段 MDN 改过即保留，多来源字段写明优先级。商机没有数据源，引擎策略对它不起作用，不在此列。
+ */
+export function deriveEditPolicies() {
+  const policies = [];
+  for (const [type, rule] of Object.entries(FIELD_AUTHORITY)) {
+    const owners = Object.values(rule.fields);
+    const writers = owners.flatMap(owner => (owner.kind === 'sources' ? owner.writers : owner.writer ? [owner.writer] : []));
+    if (!writers.some(writer => writer !== CRM_OPPORTUNITY_SYNC)) continue;
+    const propertyPolicies = {};
+    const sourcePriorities = {};
+    for (const [field, owner] of Object.entries(rule.fields)) {
+      if (owner.kind === 'initial') propertyPolicies[field] = 'user_wins';
+      if (owner.kind === 'sources') sourcePriorities[field] = [...owner.writers];
+    }
+    policies.push({ type, policy: 'latest_value', propertyPolicies, sourcePriorities });
+  }
+  return policies;
+}
+
+// ---------------------------------------------------------------------------
+// 字段权威守卫：每个编辑函数写入上面 9 类对象时都经过这里，越权写入抛出 FieldAuthorityError。
+// ---------------------------------------------------------------------------
+
+const MDN_WRITER = 'MDN';
+const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+function stableJsonValue(value) {
+  if (Array.isArray(value)) return `[${value.map(item => stableJsonValue(item ?? null)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).filter(key => value[key] !== undefined).sort();
+    return `{${keys.map(key => `${JSON.stringify(key)}:${stableJsonValue(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+/** 写入的值是否确实改变了字段：同一时刻的另一种写法、只是顺序不同的字符串数组都不算改变。 */
+function fieldValueChanged(before, after) {
+  const empty = value => value === undefined || value === null;
+  if (empty(before) || empty(after)) return empty(before) !== empty(after);
+  if (typeof before === 'string' && typeof after === 'string' && ISO_DATE_TIME_RE.test(before) && ISO_DATE_TIME_RE.test(after)) {
+    return Date.parse(before) !== Date.parse(after);
+  }
+  const isStringArray = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+  if (isStringArray(before) && isStringArray(after)) {
+    return stableJsonValue([...before].sort()) !== stableJsonValue([...after].sort());
+  }
+  return stableJsonValue(before) !== stableJsonValue(after);
+}
+
+const writerOf = owner => (owner.kind === 'sources' ? owner.writers[0] : owner.writer);
+
+function sourceFieldError(type, field, owner) {
+  const writer = writerOf(owner);
+  const { label, changeVia } = FIELD_AUTHORITY_WRITERS[writer];
+  return new FieldAuthorityError(`${type}.${field} 由${label}负责，MDN 内部不能修改。${changeVia}`, { type, field, writer });
+}
+
+function crmSyncFieldError(type, field) {
+  return new FieldAuthorityError(`${type}.${field} 由 MDN 负责，CRM 同步不能修改。`, { type, field, writer: MDN_WRITER });
+}
+
+function sourceCreateError(type, id) {
+  const { sourceObject } = FIELD_AUTHORITY[type];
+  const byPrefix = Object.entries(sourceObject.writerByPrefix ?? {}).find(([prefix]) => String(id).startsWith(prefix));
+  const writer = byPrefix?.[1] ?? writerOf(fieldOwner(type, 'sourceSystem') ?? fieldOwner(type, 'name'));
+  return new FieldAuthorityError(`${type} ${id} 属于${FIELD_AUTHORITY_WRITERS[writer].label}，MDN 内部不能创建。`, { type, writer });
+}
+
+async function checkFieldAuthorityEdit(graph, objectRef, patch, { crmSync }) {
+  const { type, id } = objectRef ?? {};
+  if (!Object.hasOwn(FIELD_AUTHORITY, type)) return;
+  const definedPatch = Object.fromEntries(Object.entries(patch ?? {}).filter(([, value]) => value !== undefined));
+  const before = (await graph.read(objectRef)).properties ?? {};
+  const changed = Object.keys(definedPatch)
+    .filter(field => field !== 'updatedAt' && fieldValueChanged(before[field], definedPatch[field]));
+  if (changed.length === 0) return;
+
+  if (!isSourceObject(type, id, before)) {
+    // MDN 登记的对象由 MDN 维护；只是不能写入让它变成来源对象的判定依据。
+    if (isSourceObject(type, id, { ...before, ...definedPatch })) {
+      throw sourceFieldError(type, 'sourceSystem', fieldOwner(type, 'sourceSystem'));
+    }
+    if (crmSync) throw crmSyncFieldError(type, changed[0]);
+    return;
+  }
+
+  for (const field of changed) {
+    const owner = fieldOwner(type, field) ?? MDN_OWNED;
+    const sourceOwned = owner.kind === 'source' || owner.kind === 'sources';
+    if (type === 'Opportunity') {
+      // 商机没有数据源：CRM 字段只归 CRM 同步写入，MDN 字段 CRM 同步不能改。
+      if (sourceOwned && !crmSync) throw sourceFieldError(type, field, owner);
+      if (!sourceOwned && crmSync) throw crmSyncFieldError(type, field);
+    } else if (sourceOwned) {
+      throw sourceFieldError(type, field, owner);
+    }
+  }
+}
+
+function checkFieldAuthorityCreate(objectRef, properties, { crmSync }) {
+  const { type, id } = objectRef ?? {};
+  if (!Object.hasOwn(FIELD_AUTHORITY, type) || !isSourceObject(type, id, properties)) return;
+  if (type === 'WebPage') return; // 站点页面允许 MDN 登记
+  if (type === 'Opportunity' && crmSync) return; // CRM 商机由 CRM 同步创建
+  throw sourceCreateError(type, id);
+}
+
+function guardGraph(graph, scope) {
+  return new Proxy(graph, {
+    get(target, property) {
+      if (property === 'edit') {
+        return async (objectRef, revision, patch, ...rest) => {
+          await checkFieldAuthorityEdit(target, objectRef, patch, scope);
+          return target.edit(objectRef, revision, patch, ...rest);
+        };
+      }
+      if (property === 'create') {
+        return async (objectRef, properties, ...rest) => {
+          checkFieldAuthorityCreate(objectRef, properties, scope);
+          return target.create(objectRef, properties, ...rest);
+        };
+      }
+      if (property === 'createBatch' && typeof target.createBatch === 'function') {
+        return async (items, ...rest) => {
+          for (const item of items) checkFieldAuthorityCreate(item?.ref, item?.properties, scope);
+          return target.createBatch(items, ...rest);
+        };
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/** 包装编辑函数：交给写入回调的 graph 先按字段权威检查 edit/create/createBatch。读函数原样调用。 */
+function withFieldAuthority(name, fn) {
+  return (input, context) => {
+    if (typeof context?.edit !== 'function') return fn(input, context);
+    const scope = {
+      crmSync: context.principal?.clientId === CRM_SYNC_CLIENT_ID && CRM_SYNC_ACTIONS.has(name),
+    };
+    return fn(input, {
+      ...context,
+      edit: (result, write) => context.edit(result, graph => write(guardGraph(graph, scope))),
+    });
+  };
+}
+
+function guarded(name, fn) {
+  const wrapped = withScenarioEvaluation(withFieldAuthority(name, fn));
+  wrapped.fieldAuthority = true;
+  return wrapped;
+}
+
+// ---------------------------------------------------------------------------
 // Shared Graph & Utility Helpers
 // ---------------------------------------------------------------------------
 
@@ -142,6 +516,13 @@ function withUpdatedAt(fields) {
 
 function dedupeStrings(values = []) {
   return [...new Set(values.filter(v => typeof v === 'string' && v.length > 0))].sort();
+}
+
+export function mergeOrganizationAliases(target, sources) {
+  return dedupeStrings([
+    ...(target.mergedAliases ?? []),
+    ...sources.flatMap(source => [source.name, ...(source.aliases ?? []), ...(source.mergedAliases ?? [])]),
+  ]).filter(name => name !== target.name).slice(0, 200);
 }
 
 function dedupeRefs(refs = []) {
@@ -518,10 +899,11 @@ async function canUpdateOrganizationProfile({ organization }, { objects }) {
   return !['superseded', 'revoked'].includes(properties.confirmationState);
 }
 
-function updateOrganizationProfile({ organization, expectedRevision, aliases, ...updates }, context) {
+function updateOrganizationProfile({ organization, expectedRevision, aliases, mergedAliases, ...updates }, context) {
   const patch = compact({
     ...updates,
     ...(aliases ? { aliases: dedupeStrings(aliases) } : {}),
+    ...(mergedAliases ? { mergedAliases: dedupeStrings(mergedAliases) } : {}),
   });
   return context.edit(organization, async graph => {
     await graph.edit(organization, expectedRevision, withUpdatedAt(patch));
@@ -550,26 +932,29 @@ function mergeOrganizations({
   return context.edit(targetOrganization, async graph => {
     const src = await graph.read(sourceOrganization);
     const dst = await graph.read(targetOrganization);
-    const combinedAliases = dedupeStrings([
-      ...(dst.properties.aliases ?? []),
-      ...(src.properties.aliases ?? []),
-      ...(src.properties.name !== dst.properties.name ? [src.properties.name] : []),
-    ]);
-    let resolvedRole = targetOrgRole;
-    if (!resolvedRole && src.properties.orgRole !== dst.properties.orgRole) {
-      const roles = new Set([src.properties.orgRole, dst.properties.orgRole]);
-      if ((roles.has('partner') || roles.has('vendor')) && (roles.has('client') || roles.has('prospect'))) {
-        resolvedRole = 'mixed';
+    // 被合并组织的名称记入目标的 mergedAliases（MDN 维护），目标的 aliases 不动。
+    const mergedAliases = mergeOrganizationAliases(dst.properties, [src.properties]);
+    let targetPatch;
+    if (isSourceObject('Organization', dst.ref.id, dst.properties)) {
+      // CRM 组织的角色、合作字段和备注归 CRM：不再推算；调用方显式传入的值交给字段权威守卫判断。
+      targetPatch = compact({ mergedAliases, orgRole: targetOrgRole, notes });
+    } else {
+      let resolvedRole = targetOrgRole;
+      if (!resolvedRole && src.properties.orgRole !== dst.properties.orgRole) {
+        const roles = new Set([src.properties.orgRole, dst.properties.orgRole]);
+        if ((roles.has('partner') || roles.has('vendor')) && (roles.has('client') || roles.has('prospect'))) {
+          resolvedRole = 'mixed';
+        }
       }
+      targetPatch = compact({
+        mergedAliases,
+        orgRole: resolvedRole,
+        partnerType: dst.properties.partnerType ?? src.properties.partnerType,
+        partnerStatus: dst.properties.partnerStatus ?? src.properties.partnerStatus,
+        cooperationMode: dst.properties.cooperationMode ?? src.properties.cooperationMode,
+        notes: notes ?? dst.properties.notes,
+      });
     }
-    const targetPatch = compact({
-      aliases: combinedAliases,
-      orgRole: resolvedRole,
-      partnerType: dst.properties.partnerType ?? src.properties.partnerType,
-      partnerStatus: dst.properties.partnerStatus ?? src.properties.partnerStatus,
-      cooperationMode: dst.properties.cooperationMode ?? src.properties.cooperationMode,
-      notes: notes ?? dst.properties.notes,
-    });
     await graph.edit(sourceOrganization, sourceExpectedRevision, withUpdatedAt({
       confirmationState: 'superseded',
     }));
@@ -2069,6 +2454,7 @@ function makeCrmSnapshotReader() {
 function makeCrmSourceProjection(objectType, allowedFields) {
   const allowed = new Set(allowedFields);
   return {
+    fields: [...allowedFields],
     async assertCurrent() {},
     async apply(graph, name, _input, result) {
       const rows = Array.isArray(result?.items) ? result.items : [];
@@ -2764,6 +3150,66 @@ function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agen
 
 // RecordCompanyScheduleEvent & MarkScheduleEventSynced retired in v0.7.0 — replaced by Foundry native D1 Pipeline (`schedule-events-pipeline` -> `ScheduleEventSource` -> `Indexing (user_wins)`).
 
+/**
+ * 按数据源写入的 ID 字段对账来源对象的关系链接（ScheduleEvent 与来源 Evidence，见 FIELD_AUTHORITY[type].idLinks）：
+ * 链接与 ID 不一致就替换；ID 为空就移除链接；目标不存在就移除链接，并记入 unresolved（ID 字段保留管道写入的值）。
+ * 引擎的编辑操作只返回对象引用，ReconcileSourceLinks 因此只返回对象；这份报告供测试与上线脚本使用。
+ */
+export async function reconcileSourceLinksInGraph(graph, object) {
+  const report = { object: ref(object.type, object.id), changed: [], unresolved: [] };
+  const rule = ['ScheduleEvent', 'Evidence'].includes(object.type) ? FIELD_AUTHORITY[object.type] : undefined;
+  if (!rule?.idLinks) {
+    throw new Error(`ReconcileSourceLinks 只处理 ScheduleEvent 与来源 Evidence，收到 ${object.type}`);
+  }
+  const row = await graph.read(object);
+  if (!isSourceObject(object.type, object.id, row.properties)) return { ...report, skipped: 'not_source_object' };
+
+  for (const [field, { link: linkType, end, target }] of Object.entries(rule.idLinks)) {
+    const raw = row.properties[field];
+    const id = typeof raw === 'string' ? raw.trim() : '';
+    let desired = null;
+    if (id) {
+      const [found] = await graph.queryAll({ type: target, where: { id } });
+      if (found) desired = found.ref;
+      else report.unresolved.push({ field, id });
+    }
+    if (await reconcileIdLink(graph, object, { link: linkType, end }, desired)) report.changed.push(field);
+  }
+  return report;
+}
+
+function reconcileSourceLinks({ object }, context) {
+  return context.edit(object, async graph => {
+    await reconcileSourceLinksInGraph(graph, object);
+  });
+}
+
+async function reconcileIdLink(graph, source, { link: linkType, end }, desired) {
+  const current = await graph.follow(source, end);
+  const isDesired = item => desired && item.ref.type === desired.type && item.ref.id === desired.id;
+  const obsolete = current.filter(item => !isDesired(item));
+  for (const prev of obsolete) await graph.unlink({ type: linkType, from: source, to: prev.ref });
+  const missing = desired && !current.some(isDesired);
+  if (missing) await link(graph, linkType, source, desired);
+  return obsolete.length > 0 || Boolean(missing);
+}
+
+// 目标新增只查当前引用该 ID 的来源行。查询与边的对账处于同一引擎编辑事务，
+// 因此迟到的旧目标不会覆盖已改写的 ID，也不会触及其它受管或人工链接。
+function reconcileTargetLinks({ object }, context) {
+  return context.edit(object, async graph => {
+    for (const type of ['ScheduleEvent', 'Evidence']) {
+      for (const [field, spec] of Object.entries(FIELD_AUTHORITY[type].idLinks)) {
+        if (spec.target !== object.type) continue;
+        const sources = await graph.queryAll({ type, where: { [field]: object.id } });
+        for (const { ref: source, properties } of sources) {
+          if (isSourceObject(type, source.id, properties)) await reconcileIdLink(graph, source, spec, object);
+        }
+      }
+    }
+  });
+}
+
 async function canUpdateScheduleEventStatus({ scheduleEvent, status, startAt, endAt }, { objects }) {
   const row = await objects.read(scheduleEvent);
   const current = row.properties.status;
@@ -3145,6 +3591,81 @@ function stageExternalDispatch({
       scheduleEvent && { type: 'ExternalDispatchScheduleEvent', from: dispatchRef, to: scheduleEvent },
     ]);
   });
+}
+
+// 行程的时间、地点和议程以日历为准：MDN 改期只向日历发送更新，新时间等日历同步回来后才显示。
+// 无外部参会人的内部行程自动执行（Tier 1），其余先审批（Tier 2）。
+export const RESCHEDULE_AUTO_EVENT_KINDS = new Set(['internal_meeting', 'travel_business', 'milestone_deadline']);
+
+/** 外发单还没有结果时，同一改期请求沿用它；已发送、失败、被驳回或取消之后，再次请求另开一张。 */
+const IN_FLIGHT_DISPATCH_STATUSES = new Set(['draft', 'pending_approval', 'approved', 'queued']);
+const RESCHEDULE_ATTEMPT_LIMIT = 20;
+
+function rescheduleDedupeKey(eventId, startAt, endAt, attempt = 0) {
+  const timeKey = attempt ? `${startAt}|${endAt}|${attempt}` : `${startAt}|${endAt}`;
+  const timeHash = createHash('sha256').update(timeKey).digest('hex').slice(0, 12);
+  // 外发单 id 为 `ext-` + dedupeKey（上限 80）：过长或含其他字符的行程 id 改用其摘要，保证时间摘要完整保留。
+  const idPart = /^[A-Za-z0-9._-]{1,52}$/.test(eventId)
+    ? eventId
+    : createHash('sha256').update(String(eventId)).digest('hex').slice(0, 24);
+  return `reschedule-${idPart}-${timeHash}`;
+}
+
+/** 同一行程、同一时间的第几张改期外发单：取第一张不存在或还没有结果的。 */
+async function rescheduleDispatchKey(context, eventId, startAt, endAt) {
+  for (let attempt = 0; attempt < RESCHEDULE_ATTEMPT_LIMIT; attempt += 1) {
+    const dedupeKey = rescheduleDedupeKey(eventId, startAt, endAt, attempt);
+    const [prior] = await context.objects.queryAll({
+      type: 'ExternalDispatch',
+      where: { id: makeExternalDispatchId(dedupeKey) },
+    });
+    if (!prior || IN_FLIGHT_DISPATCH_STATUSES.has(prior.properties?.status)) return dedupeKey;
+  }
+  throw new Error(`这个行程改到同一时间已申请 ${RESCHEDULE_ATTEMPT_LIMIT} 次，请直接在日历中修改。`);
+}
+
+async function requestScheduleEventReschedule({
+  scheduleEvent,
+  startAt,
+  endAt,
+  reason,
+  ownerPerson,
+  calendarId,
+  summary,
+  description,
+}, context) {
+  const event = await context.objects.read(scheduleEvent);
+  const props = event.properties;
+  if (['completed', 'cancelled'].includes(props.status)) {
+    throw new Error('已完成或已取消的行程不能改期。');
+  }
+  if (!props.externalCalendarEventId) {
+    throw new Error('该行程还没有对应的日历事件，不能改期；请先在日历中创建，或等待日历同步。');
+  }
+  assertValidCompanyScheduleFields({ name: props.name, startAt, endAt });
+
+  const dispatchInput = {
+    dedupeKey: await rescheduleDispatchKey(context, scheduleEvent.id, startAt, endAt),
+    name: `改期公司行程：${props.name}`.slice(0, 200),
+    connector: props.externalCalendarProvider === 'google_primary' ? 'gws_calendar' : 'feishu_calendar',
+    operation: 'calendar_update',
+    targetSummary: `${props.name}（${props.externalCalendarEventId}）改到 ${startAt} – ${endAt}；原因：${String(reason).trim()}`.slice(0, 2000),
+    payloadJson: JSON.stringify(compact({
+      calendarId,
+      eventId: props.externalCalendarEventId,
+      startAt,
+      endAt,
+      summary,
+      description,
+    })),
+    ownerPerson,
+    dataScope: props.dataScope,
+    scheduleEvent,
+  };
+  const autoRun = RESCHEDULE_AUTO_EVENT_KINDS.has(props.eventKind) && !props.matchedOrganizationId;
+  return autoRun
+    ? requestSelfExternalAction(dispatchInput, context)
+    : stageExternalDispatch(dispatchInput, context);
 }
 
 function updateExternalDispatchDraft({
@@ -5346,6 +5867,28 @@ async function listSalesCollateralRequests({ status } = {}, { objects }) {
 // v0.4.1: Pre-Meeting Battle Card, Post-Meeting Follow-Through & Pipeline Hygiene
 // ---------------------------------------------------------------------------
 
+function briefEvidence({ ref, properties }, maxLength) {
+  const { kind, name, occurredAt, followThroughSummary } = properties;
+  let notes = properties.notes || '';
+  if (followThroughSummary) {
+    const legacySummary = `[AIP 会后跟进提案] ${followThroughSummary}`;
+    if (notes.endsWith(legacySummary)) notes = notes.slice(0, -legacySummary.length).trimEnd();
+  }
+  return {
+    id: ref.id,
+    kind,
+    name,
+    occurredAt,
+    notes: notes.slice(0, maxLength),
+    followThroughSummary: followThroughSummary?.slice(0, maxLength),
+  };
+}
+
+export function briefEvidenceText({ notes, followThroughSummary }) {
+  if (!followThroughSummary || notes?.includes(followThroughSummary)) return notes || '';
+  return [notes, `[会后跟进] ${followThroughSummary}`].filter(Boolean).join('；');
+}
+
 async function generatePreMeetingBrief({ organization, opportunity, scheduleEvent }, { objects }) {
   const org = await objects.read(organization);
   const [linkedOpps, linkedPeople, linkedEv, linkedIntakes, linkedThreads, allDecisions] = await allOrSerial([
@@ -5372,13 +5915,7 @@ async function generatePreMeetingBrief({ organization, opportunity, scheduleEven
   const recentEvidence = [...linkedEv]
     .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
     .slice(0, 8)
-    .map(e => ({
-      id: e.ref.id,
-      kind: e.properties.kind,
-      name: e.properties.name,
-      occurredAt: e.properties.occurredAt,
-      notes: (e.properties.notes || '').slice(0, 260),
-    }));
+    .map(e => briefEvidence(e, 260));
 
   const recentComms = [...linkedIntakes]
     .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
@@ -5429,7 +5966,10 @@ async function generatePreMeetingBrief({ organization, opportunity, scheduleEven
     '',
     `## 近期接触与历史活动（共 ${linkedEv.length} 条，展示最近 ${recentEvidence.length} 条）`,
     ...(recentEvidence.length > 0
-      ? recentEvidence.map(e => `- [${String(e.occurredAt || '').slice(0, 10)}] **${e.name}**${e.notes ? `：${e.notes}` : ''}`)
+      ? recentEvidence.map(e => {
+          const text = briefEvidenceText(e);
+          return `- [${String(e.occurredAt || '').slice(0, 10)}] **${e.name}**${text ? `：${text}` : ''}`;
+        })
       : ['- 暂无历史 Evidence 记录']),
   ].filter(v => v !== null);
 
@@ -5512,7 +6052,7 @@ async function getMeetingFollowThroughContext({ evidence }, { objects }) {
       .filter(e => e.ref.id !== row.ref.id)
       .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
       .slice(0, 5)
-      .map(e => ({ id: e.ref.id, kind: e.properties.kind, name: e.properties.name, occurredAt: e.properties.occurredAt, notes: (e.properties.notes || '').slice(0, 240) }));
+      .map(e => briefEvidence(e, 240));
     existingCollateral = orgCols.map(c => ({ id: c.ref.id, name: c.properties.name, status: c.properties.status, collateralKind: c.properties.collateralKind }));
   }
 
@@ -5584,7 +6124,7 @@ function proposePostMeetingFollowThrough({
 
     await graph.edit(evidence, row.revision, withUpdatedAt({
       meetingFollowThroughStatus: 'proposed',
-      notes: `${p.notes ? `${p.notes}\n\n` : ''}[AIP 会后跟进提案] ${String(followThroughSummary).trim()}`.slice(0, 2000),
+      followThroughSummary: String(followThroughSummary).trim().slice(0, 2000),
     }));
 
     // 1. Optional Opportunity advancement / nextAction update
@@ -8282,6 +8822,7 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
 
 function makeSeoGeoSourceProjection(objectType, fieldMapping) {
   return {
+    fields: Object.keys(fieldMapping),
     async assertCurrent() {},
     async apply(graph, name, _input, result) {
       const rows = Array.isArray(result?.items) ? result.items : [];
@@ -8944,6 +9485,9 @@ export function register() {
     // Governed External Actions (Feishu + Google Workspace via Foundry action_effects)
     ['RequestSelfExternalAction', requestSelfExternalAction],
     ['StageExternalDispatch', stageExternalDispatch],
+    ['RequestScheduleEventReschedule', requestScheduleEventReschedule],
+    ['ReconcileSourceLinks', reconcileSourceLinks],
+    ['ReconcileTargetLinks', reconcileTargetLinks],
     ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
     ['ApproveExternalDispatch', approveExternalDispatch],
     ['CanApproveExternalDispatch', canApproveExternalDispatch],
@@ -9020,7 +9564,7 @@ export function register() {
     ['ScoreOpportunityPriority', scoreOpportunityPriority],
     ['RecordCommunicationIntakePriorityScore', recordCommunicationIntakePriorityScore],
     ['RecordOpportunityPriorityScore', recordOpportunityPriorityScore],
-  ].map(([name, fn]) => [name, withScenarioEvaluation(fn)]);
+  ].map(([name, fn]) => [name, guarded(name, fn)]);
 
   const embedLocalDef = {
     apiName: 'embedTextLocal',
@@ -9119,7 +9663,7 @@ export function register() {
         id: 'id', name: 'name', url: 'url', path: 'path', locale: 'locale',
         pageRole: 'pageRole', contentIdentity: 'contentIdentity', indexStatus: 'indexStatus',
         canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus',
-        lastCrawlAt: 'lastCrawlAt', deployedSha: 'deployedSha', dataScope: 'dataScope',
+        dataScope: 'dataScope',
         httpLatencyMs: 'http_latency_ms',
         sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion', occurredAt: 'occurredAt',
       })],

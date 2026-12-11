@@ -126,6 +126,8 @@ flowchart TB
 | **`ProjectSummary`**（跨项目联邦摘要 + `SummarySupersedes` + 结构化 `ProjectSummaryEvidence`） | **来源项目本体生成 + `MDNCompany` 受控接收（`PublishProjectSummary`）** | 同左 | EIGOS / TOC / 客户独立 Foundry 安装 | 可选只读跨项目驾驶舱 | 强制关联 `Project`、`expiresAt > occurredAt`、受控 `summaryKind`、结构化 `evidence` 对象（取代旧裸字符串引用）、四元组同内容幂等 200 / 异内容 409 |
 | **`WorkItem` / `Dependency` / `Decision` / `CommercialMilestone` / `Evidence`** | **MDNCompany**（CRM `Activity` 刻意排除出数据源入库，仅需留证时走 `RecordEvidence`） | **MDNCompany** | Forge `weekly-log.md`、`P-xxx`、`H-xxx`、`invoices/` | 只读阻塞/待决/应收看板 | `Dependency` 仅接受单一 `blockedTarget: Blockable` 并创建唯一具体链接（同时暴露 `Blockable.actions.recordBlocker`）；`Decision` 强制 `deciderPerson` 且 `DecisionStatusLog` 永久保留被替代前原定案记录；`CommercialMilestone` 移除了 `disputed → paid`（`paid` 仅可由 `invoiced` 到达） |
 
+> **字段权威（MDNCompany 0.8.2）。** 上表的对象级写入权威已细化到字段：每个字段只有一个负责方，规则在 `implementation.mjs` 的 `FIELD_AUTHORITY`，设计见 `docs/FIELD-AUTHORITY-DESIGN.md`。与上表不同之处：`Opportunity` 的 `stage`、`nextAction`、`nextActionDue` 归 MDN，CRM 同步只在新建商机时给出起始值，不再调用 `AdvanceOpportunityStage`；合并进来的组织名称记在 MDN 负责的 `mergedAliases`，CRM 组织的 `aliases`、`orgRole` 等字段只随 CRM 更新；`ScheduleEvent` 的时间、地点和议程归日历，MDN 改期经 `RequestScheduleEventReschedule` 向日历发送更新。
+
 ---
 
 ## 5. 冲突处理与一致性治理策略
@@ -142,6 +144,8 @@ flowchart TB
 | **6. 非权威端手工修改与 PA 提案** | Stage 1 下操作者在飞书表手工改状态，或受控整理 PA 希望提交经营修订 | **Single Writer + HITL `Scenario Review`**：非权威端改动不得直写权威账本，统一在持久化 `OntologyScenario` 暂存并通过 `SubmitScenarioReviewForMerge` 提交，由独立身份经营操作者审阅并调用 `ApproveAndMergeScenarioReview` 触发 `MergeScenarioProposal` 原子合入。 | `OntologyScenario` 快照与审阅日志永久留痕 |
 | **7. 跨源实体疑似重复（Entity Resolution）** | CRM `Account` 与 `Partner` 出现同名机构 | **宁缺毋滥，严禁自动模糊合并**：同步期仅按 `APPROVED_PARTNER_TO_ACCOUNT_MERGE` 精确 ID 映射归并；线上合并必须调用 `MergeOrganizations` 并由 `CanMergeOrganizations` 强校验已定案治理 `Decision(status='decided')`，将源组织置为终态 `superseded`。 | 合并决定作为 `Decision(status='decided')` 永久留痕 |
 | **8. 内部验证冒充客户验收** | 调用方用内部测试/发件记录作为 `RecordAcceptance` 的 `decisionEvidence` | **代码级硬 Guard 拦截**：`CanRecordAcceptance` 强制校验 `decisionEvidence` 与 `DeliverableVersion.verification` 的 `(sourceRef, sourceVersion)` 必须不同，违者返回 HTTP 409 拒绝。 | 保留未通过记录与原状态，防止静默误标完成 |
+
+> **字段权威（MDNCompany 0.8.2）。** 冲突不再靠 `user_wins` 裁决：MDN 内部写入来源负责的字段时，守卫直接拒绝；上线后来源字段改用 `latest_value`，只让上线前留下的人工值在来源下一次提交时让位。第 1 条里 `legalName` 等 MDN 负责的字段不由数据源提供，人工值照旧保留；第 3 条中 CRM 同步已不推进商机阶段，阶段由 MDN 维护。详见 `docs/FIELD-AUTHORITY-DESIGN.md`。
 
 ---
 

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { organizationNames } from './organization-names.mjs';
 
 const VALID_MODES = new Set(['organization', 'find', 'opportunities', 'receipt']);
 const EVIDENCE_ID_RE = /^ev-sales-[0-9a-f]{64}$/;
@@ -49,10 +50,7 @@ async function loadSalesReadonlyToken() {
 
 function organizationSearchValues(row) {
   const p = row.properties ?? {};
-  const values = [row.ref?.id, p.id, p.sourceId, p.name, p.legalName, p.notes];
-  if (Array.isArray(p.aliases)) {
-    values.push(...p.aliases);
-  }
+  const values = [row.ref?.id, p.id, p.sourceId, ...organizationNames(p, { includeLegalName: true }), p.notes];
   return values
     .filter(value => typeof value === 'string' && value.trim().length > 0)
     .map(value => value.toLowerCase());
@@ -60,10 +58,7 @@ function organizationSearchValues(row) {
 
 function organizationExactValues(row) {
   const p = row.properties ?? {};
-  const values = [row.ref?.id, p.id, p.sourceId, p.name, p.legalName];
-  if (Array.isArray(p.aliases)) {
-    values.push(...p.aliases);
-  }
+  const values = [row.ref?.id, p.id, p.sourceId, ...organizationNames(p, { includeLegalName: true })];
   return values
     .filter(value => typeof value === 'string' && value.trim().length > 0)
     .map(value => value.trim().toLowerCase());
@@ -91,7 +86,7 @@ function formatOrganization(row) {
     revision: row.revision,
     name: p.name ?? null,
     legalName: p.legalName ?? null,
-    aliases: Array.isArray(p.aliases) ? p.aliases : [],
+    aliases: organizationNames(p).filter(name => name !== p.name),
     role: p.orgRole ?? null,
     sourceId: p.sourceId ?? null,
   };

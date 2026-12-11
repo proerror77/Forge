@@ -95,17 +95,17 @@ const EXPECTED_INTERNAL_SUMMARY_TARGETS = [
   ['Evidence', 'notes'],
 ];
 
-test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.1 SEO/GEO extension and classifications', async () => {
+test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.2 SEO/GEO extension, field authority and classifications', async () => {
   const engineDir = resolveDefaultFoundryEngineDir();
   const { model, bundle } = await compileMdnCompanyOntology(engineDir);
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.1');
+  assert.equal(doc.version, '0.8.2');
   assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
-  assert.equal(doc.actionTypes.length, 82, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring Actions = 82');
-  assert.equal(doc.functionTypes.length, 150, 'Expected 113 v0.7.2 + 33 SEO/GEO + 4 ML Scoring Functions = 150');
+  assert.equal(doc.actionTypes.length, 85, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 3 field-authority Actions = 85');
+  assert.equal(doc.functionTypes.length, 153, 'Expected 113 v0.7.2 + 33 SEO/GEO + 4 ML Scoring + 3 field-authority Functions = 153');
   assert.equal(doc.dataSources.length, 10, 'Expected 7 v0.7.2 + 3 SEO/GEO DataSources = 10');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
@@ -383,7 +383,7 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.1');
+  assert.equal(ontology.version, '0.8.2');
   assert.equal(ontology.objectTypes.length, 26);
   assert.equal(ontology.dataSources.length, 10);
 });

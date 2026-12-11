@@ -18,6 +18,7 @@ import {
   preserveMultiSolutionEnvLines,
   propertySecurityGrants,
 } from './resident-host.mjs';
+import { applyEditPolicies } from './edit-policies.mjs';
 import { rebindExtraSolutions } from './engine-publish.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
@@ -1410,6 +1411,7 @@ async function main() {
   const runtimeUnifiedBusDst = join(runtimeSyncDir, 'unified-channel-bus.mjs');
   const runtimeWechatFtsDst = join(runtimeSyncDir, 'wechat-fts-fallback.mjs');
   const runtimeScheduleSyncDst = join(runtimeSyncDir, 'sync-schedules.mjs');
+  const runtimeOrganizationNamesDst = join(runtimeSyncDir, 'organization-names.mjs');
   const runtimeCommIntakeRunnerDst = join(runtimeDir, 'run-comm-intake.sh');
   const runtimeScheduleSyncRunnerDst = join(runtimeDir, 'run-schedule-sync.sh');
   const runtimeImplLink = join(runtimeDir, 'implementation.mjs');
@@ -1430,6 +1432,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'unified-channel-bus.mjs'), runtimeUnifiedBusDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimeEnginePublishDst, 0o755);
   await chmod(runtimeUpgradeEngineDst, 0o755);
@@ -1443,6 +1446,7 @@ async function main() {
   await chmod(runtimeUnifiedBusDst, 0o644);
   await chmod(runtimeWechatFtsDst, 0o644);
   await chmod(runtimeScheduleSyncDst, 0o700);
+  await chmod(runtimeOrganizationNamesDst, 0o644);
 
   const commIntakeRunnerContent = buildCommIntakeRunnerScript({
     nodeBin,
@@ -1609,11 +1613,11 @@ async function main() {
       { resource: ontologyId, permission: 'manage_definition' },
     ]);
 
-    // Configure user_wins conflict policy for CRM-ingested master entities (Organization & Person)
+    // Configure user_wins conflict policy for CRM-ingested master entities (Organization & Person).
+    // 字段权威策略由 deploy/apply-field-authority.mjs 单独切换；这里沿用原策略，但每次都传完整映射。
     const activeModel = await metadata.active();
     const publisherAccess = await Access.load(db, publisher);
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Organization', 'user_wins');
-    await setConflictPolicy(db, publisherAccess, activeModel, 'Person', 'user_wins');
+    await applyEditPolicies(db, publisherAccess, activeModel, setConflictPolicy, { fieldAuthority: false });
 
     // Grant distinct HITL reviewer identity (reviewerOwner) read + view_property + scenario approval actions ONLY
     const reviewerGrants = [

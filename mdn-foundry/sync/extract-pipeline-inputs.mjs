@@ -9,9 +9,11 @@
  *     mode via `collectAndIngest({ mode: 'dry-run' })`, which also refreshes `unified-channel-cache.json`
  *     for PersonalLife without writing to Ontology.
  *   - Atomically writes 3 RFC-4180 UTF-8 CSV datasets into `~/.mdn-company/pipeline-inputs/`:
- *       1. crm_organizations.csv
- *       2. crm_persons.csv
+ *       1. crm_organizations.csv（只含 CRM 组织：org-acc_ / org-par_）
+ *       2. crm_persons.csv（只含 CRM 联系人：person-con_）
  *       3. comm_intake.csv
+ *     前两个文件经 D1 管道写回 CrmOrganizationSource / CrmPersonSource。字段权威上线后这两个数据源的字段取最新值，
+ *     写回 MDN 登记的组织和人员会让抽取之后、管道运行之前的 MDN 修改被旧值盖掉，所以不导出它们。
  *
  * Foundry's native D1 Pipelines (`DataConnections` -> `InputSnapshots` -> `Pipelines` ->
  * `Data Expectations` -> `EntityResolution` -> `Indexing` -> `Lineage`) consume these files
@@ -104,25 +106,21 @@ function parseArgs(argv) {
   return { windowHours, crmOnly, channels };
 }
 
-export async function extractPipelineInputs(opts = {}) {
-  const { windowHours = 72, crmOnly = false, channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'] } = opts;
-  const token = loadOperatorToken();
-  mkdirSync(OUTPUT_DIR, { recursive: true });
+/** CRM 对象的 ID 前缀，与 implementation.mjs 字段权威规则的来源对象判定一致（运行目录里的副本不能引入 implementation.mjs）。 */
+export const CRM_ORGANIZATION_ID_PREFIXES = Object.freeze(['org-acc_', 'org-par_']);
+export const CRM_PERSON_ID_PREFIXES = Object.freeze(['person-con_']);
+const hasPrefix = (prefixes, id) => prefixes.some(prefix => id.startsWith(prefix));
 
-  // 1. Export canonical CRM Organizations & Persons (strictly read-only query)
-  const [orgs, persons, existingIntakes] = await Promise.all([
-    queryAllObjects(token, 'Organization'),
-    queryAllObjects(token, 'Person'),
-    queryAllObjects(token, 'CommunicationIntake'),
-  ]);
+const orgHeaders = [
+  'externalId', 'id', 'name', 'orgRole', 'aliases', 'partnerType',
+  'customerStatus', 'partnerStatus', 'industry', 'sourceChannel',
+  'customerType', 'cooperationMode', 'notes',
+  'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+];
 
-  const orgHeaders = [
-    'externalId', 'id', 'name', 'orgRole', 'aliases', 'partnerType',
-    'customerStatus', 'partnerStatus', 'industry', 'sourceChannel',
-    'customerType', 'cooperationMode', 'notes',
-    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
-  ];
-  const orgRows = orgs.map((obj) => {
+/** crm_organizations.csv 的数据行：只含 CRM 组织。 */
+export function crmOrganizationRows(orgs) {
+  return orgs.map((obj) => {
     const p = obj.properties ?? {};
     const id = String(p.id || obj.ref?.id || '').trim();
     const sourceId = p.sourceId ? String(p.sourceId).trim() : '';
@@ -146,15 +144,17 @@ export async function extractPipelineInputs(opts = {}) {
       sourceVersion: p.sourceVersion ?? `v060-${obj.revision ?? 1}`,
       occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? new Date().toISOString(),
     };
-  });
-  const orgCsvPath = join(OUTPUT_DIR, 'crm_organizations.csv');
-  writeCsvAtomic(orgCsvPath, orgHeaders, orgRows);
+  }).filter(row => hasPrefix(CRM_ORGANIZATION_ID_PREFIXES, row.id));
+}
 
-  const personHeaders = [
-    'externalId', 'id', 'name', 'roleTitle', 'contactValidity', 'channelRef',
-    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
-  ];
-  const personRows = persons.map((obj) => {
+const personHeaders = [
+  'externalId', 'id', 'name', 'roleTitle', 'contactValidity', 'channelRef',
+  'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+];
+
+/** crm_persons.csv 的数据行：只含 CRM 联系人。 */
+export function crmPersonRows(persons) {
+  return persons.map((obj) => {
     const p = obj.properties ?? {};
     const id = String(p.id || obj.ref?.id || '').trim();
     const sourceId = p.sourceId ? String(p.sourceId).trim() : '';
@@ -171,9 +171,26 @@ export async function extractPipelineInputs(opts = {}) {
       sourceVersion: p.sourceVersion ?? `v060-${obj.revision ?? 1}`,
       occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? new Date().toISOString(),
     };
-  });
+  }).filter(row => hasPrefix(CRM_PERSON_ID_PREFIXES, row.id));
+}
+
+export async function extractPipelineInputs(opts = {}) {
+  const { windowHours = 72, crmOnly = false, channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'] } = opts;
+  const token = loadOperatorToken();
+  mkdirSync(OUTPUT_DIR, { recursive: true });
+
+  // 1. Export CRM Organizations & Persons for the D1 writeback (strictly read-only query; CRM objects only)
+  const [orgs, persons, existingIntakes] = await Promise.all([
+    queryAllObjects(token, 'Organization'),
+    queryAllObjects(token, 'Person'),
+    queryAllObjects(token, 'CommunicationIntake'),
+  ]);
+
+  const orgCsvPath = join(OUTPUT_DIR, 'crm_organizations.csv');
+  writeCsvAtomic(orgCsvPath, orgHeaders, crmOrganizationRows(orgs));
+
   const personCsvPath = join(OUTPUT_DIR, 'crm_persons.csv');
-  writeCsvAtomic(personCsvPath, personHeaders, personRows);
+  writeCsvAtomic(personCsvPath, personHeaders, crmPersonRows(persons));
 
   // 2. Capture live 4-channel communications in strict dry-run mode (ZERO Ontology writes)
   let captureReport = null;

@@ -14,6 +14,7 @@ import {
   ONTOLOGY_KEY_RE,
   desensitizeIntakeText,
 } from './collect-comm-intake.mjs';
+import { organizationNames } from './organization-names.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -740,6 +741,81 @@ export function findMatchingFeishuEvent(candidate, agendaEvents, dedupeKey) {
 // MDNCompany Ontology Gateway Client (Company Schedules ONLY!)
 // ---------------------------------------------------------------------------
 
+/**
+ * 一条公司行程取消/改期要提交的 MDN 动作，按顺序执行。
+ * - 已关联且未结束的行程：改期只请求日历更新（RequestScheduleEventReschedule）——时间以日历为准，
+ *   新时间等日历同步回来后才显示；取消先把状态改为 cancelled，再照旧发送 calendar_delete。
+ * - 未关联（或已结束）的行程：照旧直接发送日历更新或删除。
+ * - skipCalendarWrite 时不发送任何日历写入。
+ */
+export function planScheduleMutationActions(mut, linkedRow, opts = {}) {
+  const isCancel = mut.operation === 'cancel';
+  const linked = Boolean(linkedRow) && !['completed', 'cancelled'].includes(linkedRow.status);
+  const planned = [];
+
+  if (linked && !isCancel) {
+    if (opts.skipCalendarWrite) return planned;
+    const input = compact({
+      scheduleEvent: linkedRow.ref,
+      startAt: mut.startAt,
+      endAt: mut.endAt,
+      reason: mut.reason || '会话中识别到改期',
+      ownerPerson: linkedRow.ownerPersonRef ?? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
+      calendarId: opts.calendarId || undefined,
+      summary: mut.calendarSummary ? String(mut.calendarSummary).slice(0, 200) : undefined,
+      description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*`.slice(0, 4000) : undefined,
+    });
+    planned.push({
+      action: 'RequestScheduleEventReschedule',
+      requestId: `sched-resched-${linkedRow.id}-${sha256Hex(JSON.stringify([linkedRow.revision, input])).slice(0, 16)}`,
+      input,
+    });
+    return planned;
+  }
+
+  if (linked && isCancel) {
+    planned.push({
+      action: 'UpdateScheduleEventStatus',
+      requestId: `sched-cancel-${linkedRow.id}-${linkedRow.revision}`,
+      input: { scheduleEvent: linkedRow.ref, expectedRevision: linkedRow.revision, status: 'cancelled' },
+    });
+  }
+  if (opts.skipCalendarWrite) return planned;
+
+  const mutHash = sha256Hex(`${mut.operation}|${mut.targetCalendarEventId}|${mut.startAt ?? ''}`).slice(0, 16);
+  const dispatchDedupe = isCancel ? `cal-del-${mutHash}` : `cal-upd-${mutHash}`;
+  const payload = isCancel
+    ? { calendarId: opts.calendarId, eventId: mut.targetCalendarEventId }
+    : compact({
+        calendarId: opts.calendarId,
+        eventId: mut.targetCalendarEventId,
+        summary: mut.calendarSummary,
+        startAt: mut.startAt,
+        endAt: mut.endAt,
+        description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
+      });
+  planned.push({
+    action: 'RequestSelfExternalAction',
+    requestId: `sched-mut-${dispatchDedupe}`,
+    input: compact({
+      dedupeKey: dispatchDedupe,
+      name: `${isCancel ? '取消' : '改期'}飞书公司日程：${mut.title}`.slice(0, 120),
+      connector: 'feishu_calendar',
+      operation: isCancel ? 'calendar_delete' : 'calendar_update',
+      targetSummary: `${mut.targetSummary} (${mut.targetCalendarEventId})`.slice(0, 200),
+      payloadJson: JSON.stringify(payload),
+      ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
+      dataScope: linkedRow?.dataScope ?? 'company_internal',
+      scheduleEvent: linkedRow?.ref,
+      sourceSystem: mut.sourceChannel,
+      sourceId: mut.targetCalendarEventId,
+      occurredAt: mut.startAt ?? formatBeijingIso(opts.nowDate ?? new Date()),
+      confirmationState: 'confirmed',
+    }),
+  });
+  return planned;
+}
+
 function createOntologyClient(gatewayUrl, token) {
   const base = gatewayUrl.replace(/\/+$/, '');
   async function call(path, body) {
@@ -820,7 +896,7 @@ async function loadCompanyContext(client) {
     id: o.ref.id,
     name: o.properties.name,
     orgRole: o.properties.orgRole,
-    aliases: Array.isArray(o.properties.aliases) ? o.properties.aliases : [],
+    names: organizationNames(o.properties),
   }));
   const opportunities = (oppsRes.items ?? [])
     .filter(o => !['won', 'lost'].includes(o.properties.stage))
@@ -1038,7 +1114,7 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
     let matchedOrg = null;
     for (const org of companyContext.organizations) {
       if (org.orgRole === 'internal') continue;
-      const names = [org.name, ...(org.aliases ?? [])].filter(n => typeof n === 'string' && n.length >= 2);
+      const names = (org.names ?? organizationNames(org)).filter(n => typeof n === 'string' && n.length >= 2);
       if (names.some(n => combined.includes(n))) {
         matchedOrg = org;
         break;
@@ -1645,80 +1721,25 @@ export async function runScheduleSync(opts) {
     }
 
     let ontologyAction = 'no_linked_ontology_record';
-    if (linkedRow && !['completed', 'cancelled'].includes(linkedRow.status)) {
-      if (mut.operation === 'cancel') {
-        await ontologyClient.applyAction(
-          'UpdateScheduleEventStatus',
-          `sched-cancel-${linkedRow.id}-${linkedRow.revision}`,
-          {
-            scheduleEvent: linkedRow.ref,
-            expectedRevision: linkedRow.revision,
-            status: 'cancelled',
-            agendaSummary: desensitizeIntakeText(
-              `${linkedRow.agendaSummary ? linkedRow.agendaSummary + ' | ' : ''}已取消：${mut.reason}`,
-              800,
-            ),
-          },
-        );
-        ontologyAction = 'marked_ontology_cancelled';
-      } else {
-        await ontologyClient.applyAction(
-          'RecordCompanyScheduleEvent',
-          `sched-resched-${linkedRow.id}-${linkedRow.revision}-${mut.startAt}`,
-          compact({
-            dedupeKey: linkedRow.dedupeKey,
-            name: linkedRow.name,
-            eventKind: linkedRow.eventKind,
-            startAt: mut.startAt,
-            endAt: mut.endAt,
-            sourceChannel: linkedRow.sourceChannel,
-            ownerPerson: linkedRow.ownerPersonRef ?? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
-            location: mut.location ?? linkedRow.location ?? undefined,
-            agendaSummary: mut.notes ?? linkedRow.agendaSummary ?? undefined,
-            dataScope: linkedRow.dataScope,
-          }),
-        );
-        ontologyAction = 'updated_ontology_schedule';
-      }
-    }
-
     let calendarAction = 'skipped_calendar_write';
     let dispatchId = null;
-    if (!opts.skipCalendarWrite) {
-      const mutHash = sha256Hex(`${mut.operation}|${mut.targetCalendarEventId}|${mut.startAt ?? ''}`).slice(0, 16);
-      const isCancel = mut.operation === 'cancel';
-      const dispatchDedupe = isCancel ? `cal-del-${mutHash}` : `cal-upd-${mutHash}`;
-      const payload = isCancel
-        ? { calendarId: opts.calendarId, eventId: mut.targetCalendarEventId }
-        : compact({
-            calendarId: opts.calendarId,
-            eventId: mut.targetCalendarEventId,
-            summary: mut.calendarSummary,
-            startAt: mut.startAt,
-            endAt: mut.endAt,
-            description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
-          });
-      const dispatchRef = await ontologyClient.applyAction(
-        'RequestSelfExternalAction',
-        `sched-mut-${dispatchDedupe}`,
-        compact({
-          dedupeKey: dispatchDedupe,
-          name: `${isCancel ? '取消' : '改期'}飞书公司日程：${mut.title}`.slice(0, 120),
-          connector: 'feishu_calendar',
-          operation: isCancel ? 'calendar_delete' : 'calendar_update',
-          targetSummary: `${mut.targetSummary} (${mut.targetCalendarEventId})`.slice(0, 200),
-          payloadJson: JSON.stringify(payload),
-          ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
-          dataScope: linkedRow?.dataScope ?? 'company_internal',
-          scheduleEvent: linkedRow?.ref,
-          sourceSystem: mut.sourceChannel,
-          sourceId: mut.targetCalendarEventId,
-          occurredAt: mut.startAt ?? formatBeijingIso(nowDate),
-          confirmationState: 'confirmed',
-        }),
-      );
-      dispatchId = dispatchRef.id;
-      calendarAction = isCancel ? 'dispatched_feishu_delete_action' : 'dispatched_feishu_update_action';
+    const plannedActions = planScheduleMutationActions(mut, linkedRow, {
+      calendarId: opts.calendarId,
+      skipCalendarWrite: opts.skipCalendarWrite,
+      nowDate,
+    });
+    for (const planned of plannedActions) {
+      const result = await ontologyClient.applyAction(planned.action, planned.requestId, planned.input);
+      if (planned.action === 'UpdateScheduleEventStatus') {
+        ontologyAction = 'marked_ontology_cancelled';
+      } else if (planned.action === 'RequestScheduleEventReschedule') {
+        ontologyAction = 'requested_calendar_reschedule';
+        dispatchId = result?.id ?? null;
+        calendarAction = 'dispatched_calendar_reschedule';
+      } else {
+        dispatchId = result?.id ?? null;
+        calendarAction = mut.operation === 'cancel' ? 'dispatched_feishu_delete_action' : 'dispatched_feishu_update_action';
+      }
     }
 
     companyMutationResults.push({

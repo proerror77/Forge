@@ -46,6 +46,7 @@ import {
   collectXhsLeads,
   resolveDefaultXhsQueries,
 } from './social-job-leads-xhs.mjs';
+import { organizationNames } from './organization-names.mjs';
 
 export const VALID_SOCIAL_CHANNELS = ['boss', 'xhs'];
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
@@ -453,7 +454,7 @@ export async function loadMdnDedupeGraph(client) {
     const p = org?.properties ?? {};
     const id = org?.ref?.id || p.id;
     if (id) orgById.set(id, org);
-    const names = [p.name, p.legalName, ...(Array.isArray(p.aliases) ? p.aliases : [])].filter(Boolean);
+    const names = organizationNames(p, { includeLegalName: true });
     for (const n of names) {
       const norm = normalizeCompanyName(n);
       if (norm.length >= 2 && !orgByNormName.has(norm)) {

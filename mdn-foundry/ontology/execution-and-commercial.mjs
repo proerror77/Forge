@@ -4701,7 +4701,7 @@ export const executionActionTypes = [
   },
   {
     "apiName": "UpdateScheduleEventStatus",
-    "description": "按合法状态机更新公司行程状态或改期时间/地点（仅限操作者独占）",
+    "description": "按合法状态机更新公司行程状态（仅限操作者独占）；时间、地点和议程以日历为准：改期请用 RequestScheduleEventReschedule，地点和议程请在日历中修改",
     "typeClasses": [
       {
         "kind": "domain",
@@ -4809,6 +4809,225 @@ export const executionActionTypes = [
       }
     ],
     "function": "UpdateScheduleEventStatus"
+  },
+  {
+    "apiName": "RequestScheduleEventReschedule",
+    "description": "改期公司行程：向日历发送新的时间（无外部参会人的内部行程自动执行，其余先审批）；新时间等日历同步回来后才显示（仅限操作者独占）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "registration"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "delivery",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "scheduleEvent": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "startAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "calendarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "scheduleEvent",
+        "startAt",
+        "endAt",
+        "reason",
+        "ownerPerson"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "scheduleEvent": "ScheduleEvent",
+      "ownerPerson": "Person"
+    },
+    "submissionCriteria": [],
+    "function": "RequestScheduleEventReschedule"
+  },
+  {
+    "apiName": "ReconcileSourceLinks",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "automation"
+      }
+    ],
+    "renderHints": {
+      "category": "delivery"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent",
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "object": "ProvenanceTracked"
+    },
+    "submissionCriteria": [],
+    "function": "ReconcileSourceLinks"
+  },
+  {
+    "apiName": "ReconcileTargetLinks",
+    "description": "人员、组织或商机新增后，按当前来源 ID 补全指向该目标的行程和来源证据链接",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "automation"
+      }
+    ],
+    "renderHints": {
+      "category": "delivery"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person",
+                "Organization",
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "object": "ProvenanceTracked"
+    },
+    "submissionCriteria": [],
+    "function": "ReconcileTargetLinks"
   },
   {
     "apiName": "RequestSelfExternalAction",
@@ -7568,7 +7787,7 @@ export const executionFunctionTypes = [
   },
   {
     "apiName": "UpdateScheduleEventStatus",
-    "description": "按合法状态机更新公司行程状态或改期时间/地点（仅限操作者独占）",
+    "description": "按合法状态机更新公司行程状态（仅限操作者独占）；时间、地点和议程以日历为准：改期请用 RequestScheduleEventReschedule，地点和议程请在日历中修改",
     "parameters": {
       "type": "object",
       "properties": {
@@ -7630,6 +7849,254 @@ export const executionFunctionTypes = [
         "scheduleEvent",
         "expectedRevision",
         "status"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "RequestScheduleEventReschedule",
+    "description": "改期公司行程：向日历发送新的时间（无外部参会人的内部行程自动执行，其余先审批）；新时间等日历同步回来后才显示（仅限操作者独占）",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "scheduleEvent": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "startAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "calendarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        }
+      },
+      "required": [
+        "scheduleEvent",
+        "startAt",
+        "endAt",
+        "reason",
+        "ownerPerson"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "ReconcileSourceLinks",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent",
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "ReconcileTargetLinks",
+    "description": "人员、组织或商机新增后，按当前来源 ID 补全指向该目标的行程和来源证据链接",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person",
+                "Organization",
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
       ],
       "additionalProperties": false
     },

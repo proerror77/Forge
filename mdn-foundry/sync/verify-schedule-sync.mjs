@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createGatewayClient } from '../deploy/apply-field-authority.mjs';
 import {
   ALL_SECURITY_GROUPS,
   configureNativeFoundrySecurity,
@@ -17,7 +18,7 @@ import {
   datasourceIngestGrants,
   propertySecurityGrants,
 } from '../deploy/resident-host.mjs';
-import { runScheduleSync } from './sync-schedules.mjs';
+import { planScheduleMutationActions, runScheduleSync } from './sync-schedules.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const mdnFoundryDir = resolve(scriptDir, '..');
@@ -35,6 +36,7 @@ const [
   { loadInstallation },
   { Database },
   { Metadata },
+  { Indexing },
   { Access, businessGrants, setGrants },
   { createHostApp },
   { readConfig },
@@ -44,6 +46,7 @@ const [
   fromEngine('packages/runtime/installation.js'),
   fromEngine('packages/runtime/database.js'),
   fromEngine('packages/runtime/metadata.js'),
+  fromEngine('packages/runtime/indexing.js'),
   fromEngine('packages/runtime/access.js'),
   fromEngine('apps/gateway/host.js'),
   fromEngine('packages/core/config.js'),
@@ -359,7 +362,61 @@ let personalGatewayServer;
 let deepSeekStub;
 let containerId;
 
-try {
+async function verifyLinkedReschedule({ gatewayUrl, metadata, capabilities, calendarDbPath }) {
+  const gateway = createGatewayClient({ gatewayUrl, token: 'tok-operator' });
+  await gateway.action('RegisterPerson', 'linked-reschedule-owner', { id: 'person-sonic', name: '测试负责人' });
+  const id = 'sched-linked-reschedule-test';
+  const calendarId = 'synthetic-company-calendar';
+  const eventId = 'synthetic-event';
+  const times = [
+    { startAt: '2026-12-20T02:00:00Z', endAt: '2026-12-20T03:00:00Z' },
+    { startAt: '2026-12-21T02:00:00Z', endAt: '2026-12-21T03:00:00Z' },
+  ];
+  const ledger = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  ledger.events.push({ event_id: eventId, calendar_id: calendarId, summary: '测试内部会议' });
+  await writeFile(calendarDbPath, JSON.stringify(ledger));
+  const indexing = new Indexing(db, metadata);
+  for (const [index, time] of [times[0], times[1], times[0]].entries()) {
+    const tx = await gateway.svc('submit_index', {
+      source: 'ScheduleEventSource', stream: 'reschedule-test', offset: index + 1, mode: 'batch',
+      observedAt: new Date(Date.now() + index * 1000).toISOString(),
+      rows: [{
+        id, name: '测试内部会议', eventKind: 'internal_meeting', status: 'synced',
+        ...time, sourceChannel: 'feishu_im', externalCalendarProvider: 'feishu_primary',
+        externalCalendarEventId: eventId, calendarSyncState: 'synced', dataScope: 'company_internal',
+        dedupeKey: id, sourceSystem: 'feishu_calendar', sourceId: eventId, sourceVersion: `v${index + 1}`,
+        occurredAt: time.startAt,
+      }],
+      deleted: [],
+    });
+    while (await indexing.runOne()) { /* 等待测试数据行入库 */ }
+    assert.equal((await gateway.svc('index_status', { id: tx.id })).state, 'applied');
+    const [schedule] = await gateway.queryAll('ScheduleEvent');
+    assert.equal(Date.parse(schedule.properties.startAt), Date.parse(time.startAt));
+    const [request] = planScheduleMutationActions({
+      operation: 'reschedule', ...times[(index + 1) % 2], reason: '合成改期',
+    }, { ...schedule.properties, ref: schedule.ref, revision: schedule.revision }, { calendarId });
+    const invoke = () => gateway.action(request.action, request.requestId, request.input);
+    const dispatch = await invoke();
+    assert.equal(await capabilities.effects.runOne(), true);
+    assert.equal((await invoke()).id, dispatch.id);
+    assert.equal(await capabilities.effects.runOne(), false);
+    const dispatches = await gateway.queryAll('ExternalDispatch');
+    assert.equal(dispatches.length, index + 1);
+    assert.equal(dispatches.find(row => row.ref.id === dispatch.id).properties.status, 'dispatched');
+    const [after] = await gateway.queryAll('ScheduleEvent');
+    assert.equal(Date.parse(after.properties.startAt), Date.parse(time.startAt));
+  }
+  const { updateCalls } = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  assert.deepEqual(updateCalls.map(({ calendarId, eventId, start }) => [calendarId, eventId, start]), [
+    [calendarId, eventId, times[1].startAt],
+    [calendarId, eventId, times[0].startAt],
+    [calendarId, eventId, times[1].startAt],
+  ]);
+  console.log(JSON.stringify({ status: 'PASS', gate: 'linked-reschedule', calendarId, updates: updateCalls.length }));
+}
+
+async function verify() {
   const pgInfo = await ensurePostgres();
   containerId = pgInfo.containerId;
   const databaseUrl = pgInfo.url;
@@ -453,6 +510,11 @@ try {
   const gatewayUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
   process.env.MDN_EFFECT_CALLBACK_URL = gatewayUrl;
   process.env.MDN_EFFECT_CALLBACK_TOKEN = 'tok-operator';
+
+  if (process.argv.includes('--linked-reschedule-only')) {
+    await verifyLinkedReschedule({ gatewayUrl, metadata, capabilities, calendarDbPath });
+    return;
+  }
 
   // 1B. Package & boot physically isolated PersonalLife Gateway (separate PG schema + separate owner!)
   const personalManifestPath = execFileSync(
@@ -1048,6 +1110,10 @@ try {
       2,
     ),
   );
+}
+
+try {
+  await verify();
 } finally {
   process.env.PATH = originalPath;
   for (const [k, v] of Object.entries(savedEnv)) {

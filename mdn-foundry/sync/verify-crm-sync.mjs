@@ -20,6 +20,7 @@ import {
   scanSensitiveLeakage,
 } from './sync-crm-state.mjs';
 import { createDbPolicyReader, createPolicyMiddleware } from '../deploy/resident-host.mjs';
+import { deriveEditPolicies } from '../implementation.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -52,17 +53,19 @@ function parseArgs(argv) {
   let engineDirectory = defaultEngineDir;
   let statePath = DEFAULT_STATE_PATH;
   let seedPath = defaultSeedPath;
+  let sourceIdentityOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--state') statePath = resolve(argv[++i] ?? '');
     else if (arg === '--seed') seedPath = resolve(argv[++i] ?? '');
+    else if (arg === '--source-identity-only') sourceIdentityOnly = true;
     else if (!arg.startsWith('--')) engineDirectory = resolve(arg);
     else throw new Error(`Unknown argument: ${arg}`);
   }
-  return { engineDirectory, statePath, seedPath };
+  return { engineDirectory, statePath, seedPath, sourceIdentityOnly };
 }
 
-const { engineDirectory, statePath, seedPath } = parseArgs(process.argv.slice(2));
+const { engineDirectory, statePath, seedPath, sourceIdentityOnly } = parseArgs(process.argv.slice(2));
 
 const fromEngine = path => import(pathToFileURL(resolve(engineDirectory, path)).href);
 const engineRequire = createRequire(resolve(engineDirectory, 'apps/gateway/host.js'));
@@ -73,6 +76,7 @@ const [
   { Database },
   { Metadata },
   { Indexing },
+  { setConflictPolicy },
   { Access, businessGrants, setGrants },
   { createHostApp },
   { readConfig },
@@ -83,6 +87,7 @@ const [
   fromEngine('packages/runtime/database.js'),
   fromEngine('packages/runtime/metadata.js'),
   fromEngine('packages/runtime/indexing.js'),
+  fromEngine('packages/runtime/edit-history.js'),
   fromEngine('packages/runtime/access.js'),
   fromEngine('apps/gateway/host.js'),
   fromEngine('packages/core/config.js'),
@@ -209,7 +214,7 @@ async function runSyncCliExpectFailure(args, env = {}) {
   }
 }
 
-const seed = JSON.parse(await readFile(seedPath, 'utf8'));
+const seed = sourceIdentityOnly ? null : JSON.parse(await readFile(seedPath, 'utf8'));
 
 // Regression check: cryptographic hex digests & UUIDs containing 1[3-9]\d{9} must NOT false-positive,
 // while real Chinese mobile phone numbers in free text MUST still be blocked!
@@ -241,7 +246,7 @@ let containerId;
 let indexerAbort;
 let indexerTask;
 
-try {
+async function verify() {
   const pgInfo = await ensurePostgres();
   const databaseUrl = pgInfo.url;
   containerId = pgInfo.containerId;
@@ -254,7 +259,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.3.0');
+  if (!sourceIdentityOnly) assert.equal(model.document.version, '0.3.0');
 
   db = new Database(
     databaseUrl,
@@ -336,6 +341,55 @@ try {
     assert.equal(items.length, 1, `Expected 1 ${type}:${id}, found ${items.length}`);
     return items[0];
   };
+
+  if (sourceIdentityOnly) {
+    const access = await Access.load(db, publisher);
+    for (const { type, policy, propertyPolicies, sourcePriorities } of deriveEditPolicies()) {
+      if (type === 'Organization' || type === 'Person') {
+        await setConflictPolicy(db, access, model, type, policy, { propertyPolicies, sourcePriorities });
+      }
+    }
+    const manualOrg = await action('RegisterOrganization', 'ingest-test-manual-org', {
+      id: 'org-manual', name: 'MDN 手工组织', orgRole: 'client', sourceId: 'acc_synthetic',
+    });
+    const manualPerson = await action('RegisterPerson', 'ingest-test-manual-person', {
+      id: 'person-manual', name: 'MDN 手工联系人', organization: manualOrg, sourceId: 'con_synthetic',
+    });
+    const manualBefore = await Promise.all([
+      readOne('Organization', manualOrg.id), readOne('Person', manualPerson.id),
+    ]);
+    assert.deepEqual(manualBefore.map(row => row.properties.sourceId), ['acc_synthetic', 'con_synthetic']);
+    const syntheticStatePath = join(workDir, 'synthetic-state.ttl');
+    await writeFile(syntheticStatePath, `of:acc_synthetic a of:Account ;
+    of:name "CRM 合成组织" .
+
+of:con_synthetic a of:Contact ;
+    of:contactOfAccount of:acc_synthetic ;
+    of:name "CRM 合成联系人" .
+`);
+    indexerAbort = new AbortController();
+    indexerTask = indexing.run(indexerAbort.signal);
+    const args = ['--state', syntheticStatePath, '--apply', '--gateway', gatewayUrl, '--checkpoint', checkpointPath];
+    const env = { MDN_CRM_SYNC_TOKEN: crmSyncToken };
+    const first = await runSyncCli(args, env);
+    assert.deepEqual(first.errors, []);
+    assert.deepEqual(first.executedIndexTransactions.map(tx => [tx.source, tx.rowCount]), [
+      [CRM_ORG_SOURCE, 1], [CRM_PERSON_SOURCE, 1],
+    ]);
+    const org = await readOne('Organization', 'org-acc_synthetic');
+    const person = await readOne('Person', 'person-con_synthetic');
+    assert.equal(org.properties.name, 'CRM 合成组织');
+    assert.equal(person.properties.name, 'CRM 合成联系人');
+    assert.deepEqual((await follow(person.ref, 'organizations', 'Organization')).map(row => row.ref), [org.ref]);
+    assert.deepEqual(await Promise.all([
+      readOne('Organization', manualOrg.id), readOne('Person', manualPerson.id),
+    ]), manualBefore);
+    const replay = await runSyncCli([...args, '--force'], env);
+    assert.deepEqual(replay.errors, []);
+    assert.equal(replay.executedWrites, 0);
+    console.log(JSON.stringify({ status: 'PASS', gate: 'crm-source-identities', ingestedRows: 2 }));
+    return;
+  }
 
   // Configure user_wins conflict policy for Organization & Person BEFORE ingestion
   assert.equal((await service('edit_policy', { type: 'Organization', policy: 'user_wins' })).policy, 'user_wins');
@@ -1229,6 +1283,10 @@ of:opp_synth_delta_001 a of:Opportunity ;
       zeroSensitiveLeakage: true,
     },
   }, null, 2));
+}
+
+try {
+  await verify();
 } finally {
   if (indexerAbort) {
     indexerAbort.abort();

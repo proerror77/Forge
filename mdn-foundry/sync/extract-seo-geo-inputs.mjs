@@ -68,8 +68,8 @@ const VERIFIED_INDEX_STATUSES = new Set([
 
 export const SITE_CRAWL_HEADERS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
-  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'lastCrawlAt',
-  'deployedSha', 'dataScope', 'http_latency_ms',
+  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+  'dataScope', 'http_latency_ms',
   'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
 ]);
 
@@ -362,6 +362,14 @@ async function mapWithConcurrency(items, concurrency, fn) {
   return results;
 }
 
+/**
+ * 巡检只判断页面是否主动 noindex；是否已被收录由 GSC 负责（WebPage.indexStatus 的来源优先级为 GSC、巡检）。
+ * 不用 unmeasured：那个值会触发 GSC 授权过期的自动化。
+ */
+export function siteCrawlIndexStatus(res) {
+  return res?.noindex ? 'noindex_intended' : 'unknown';
+}
+
 export async function crawlSiteInventory({
   siteUrl = DEFAULT_SITE_URL,
   existingWebPages = [],
@@ -460,9 +468,7 @@ export async function crawlSiteInventory({
     const existing = pageByUrl.get(res.url) ?? pageByPath.get(parsed.pathname);
     const meta = existing ?? deriveFallbackPageMeta(res.url);
     const hreflangOk = hreflangOkByUrl.get(res.url) ?? false;
-    const indexStatus = res.noindex
-      ? 'noindex_intended'
-      : (existing?.indexStatus ?? meta.indexStatus ?? 'unknown');
+    const indexStatus = siteCrawlIndexStatus(res);
 
     if (res.httpStatus === 200) http200Count += 1;
     if (res.canonicalOk) canonicalOkCount += 1;
@@ -481,10 +487,7 @@ export async function crawlSiteInventory({
       canonicalOk: res.canonicalOk,
       hreflangOk,
       httpStatus: res.httpStatus || 503,
-      // Preserve existing search-engine lastCrawlAt; NEVER conflate local HTTP probe with Googlebot crawl!
-      lastCrawlAt: existing?.lastCrawlAt ?? '',
-      // Preserve existing Action-owned deployedSha; omit when absent so pipeline does not fabricate one.
-      deployedSha: existing?.deployedSha ?? '',
+      // lastCrawlAt 归 GSC，deployedSha 归部署回读（ConfirmWebPageDeployment）：巡检不写这两个字段。
       dataScope: existing?.dataScope ?? 'public_safe',
       http_latency_ms: buildTspRef('mdn-site-crawl', meta.id, 'http_latency_ms', 'ms'),
       sourceSystem: 'pipe-mdn-site-crawl',
