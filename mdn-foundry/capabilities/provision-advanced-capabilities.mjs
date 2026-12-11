@@ -272,7 +272,7 @@ const approvedExternalDispatchRule = workflow => ({
   workflow,
 });
 
-function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
+export function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
   return [
     salesWorkflow,
     commIntakeTriageWorkflow,
@@ -300,7 +300,7 @@ function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
       name: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.name,
       targetType: CAPABILITY_RESOURCE_IDS.workflows.opportunityQualificationPlaybook.targetType,
       description:
-        '当高价值商机推进至方案报价/商务谈判阶段（proposal / negotiation）或由销售手册触发时，通过动态 Action（RunOpportunityQualificationPlaybook）沿图谱解析项目/组织/负责人并按 ctx.now 自动建档 WorkItem 与 Evidence，再打标跟进版本。',
+        '当高价值商机推进至方案报价/商务谈判阶段（proposal / negotiation）或由销售手册触发时，通过动态 Action（RunOpportunityQualificationPlaybook）沿图谱解析项目/组织/负责人并按 ctx.now 自动建档 WorkItem 与 Evidence（手册版本记在 Evidence 上），再把商机标为待确认（provisional）。商机的 sourceVersion 归 CRM，这里不写。',
       steps: [
         {
           name: 'ExecuteOpportunityQualificationPlaybook',
@@ -317,7 +317,6 @@ function buildWorkflowSpecs(reviewer = 'sonic-reviewer') {
             opportunity: { object: true },
             expectedRevision: { property: '$revision' },
             confirmationState: { literal: 'provisional' },
-            sourceVersion: { literal: 'automate:qualification-playbook-v1' },
           },
         },
       ],
@@ -487,25 +486,19 @@ export function buildEvaluationTrialFromLiveObjects({
             opportunity: { input: 'lucyOpp' },
             expectedRevision: { input: 'lucyOppRev' },
             stage: { value: lucyNext },
-            amount: { value: 850_000 },
-            currency: { value: 'USD' },
-            pricingStatus: { value: 'quoted' },
-            winRate: { value: 65 },
             nextAction: { value: '提交南非车机 TPS 一期 SOW 与 T-BOX 协议联调里程碑报价' },
             nextActionDue: { value: '2026-12-10' },
           },
         }
       : {
           kind: 'action',
-          name: 'UpdateLucyPilotQuote',
+          name: 'UpdateLucyPilotNextAction',
           action: 'UpdateOpportunityDetails',
           input: {
             opportunity: { input: 'lucyOpp' },
             expectedRevision: { input: 'lucyOppRev' },
-            amount: { value: 850_000 },
-            currency: { value: 'USD' },
-            pricingStatus: { value: 'quoted' },
-            winRate: { value: 65 },
+            nextAction: { value: '提交南非车机 TPS 一期 SOW 与 T-BOX 协议联调里程碑报价' },
+            nextActionDue: { value: '2026-12-10' },
           },
         },
     meisheNext
@@ -517,24 +510,19 @@ export function buildEvaluationTrialFromLiveObjects({
             opportunity: { input: 'meisheOpp' },
             expectedRevision: { input: 'meisheOppRev' },
             stage: { value: meisheNext },
-            amount: { value: 120_000 },
-            currency: { value: 'USD' },
-            pricingStatus: { value: 'indicative' },
-            winRate: { value: 35 },
             nextAction: { value: '交付美设多航线运价自动比价 POC 实测样本' },
             nextActionDue: { value: '2026-12-12' },
           },
         }
       : {
           kind: 'action',
-          name: 'UpdateMeisheFreightDemo',
+          name: 'UpdateMeisheFreightDemoNextAction',
           action: 'UpdateOpportunityDetails',
           input: {
             opportunity: { input: 'meisheOpp' },
             expectedRevision: { input: 'meisheOppRev' },
-            amount: { value: 120_000 },
-            currency: { value: 'USD' },
-            winRate: { value: 35 },
+            nextAction: { value: '交付美设多航线运价自动比价 POC 实测样本' },
+            nextActionDue: { value: '2026-12-12' },
           },
         },
     {
@@ -612,24 +600,19 @@ export function buildEvaluationTrialFromLiveObjects({
             opportunity: { input: 'qunarOpp' },
             expectedRevision: { input: 'qunarOppRev' },
             stage: { value: qunarNext },
-            amount: { value: 180_000 },
-            currency: { value: 'USD' },
-            pricingStatus: { value: 'indicative' },
-            winRate: { value: 45 },
             nextAction: { value: '完成 EIGOS 酒店与机票供应链 API 实时询价沙箱联调' },
             nextActionDue: { value: '2026-12-09' },
           },
         }
       : {
           kind: 'action',
-          name: 'UpdateQunarSupplyChain',
+          name: 'UpdateQunarSupplyChainNextAction',
           action: 'UpdateOpportunityDetails',
           input: {
             opportunity: { input: 'qunarOpp' },
             expectedRevision: { input: 'qunarOppRev' },
-            amount: { value: 180_000 },
-            currency: { value: 'USD' },
-            winRate: { value: 45 },
+            nextAction: { value: '完成 EIGOS 酒店与机票供应链 API 实时询价沙箱联调' },
+            nextActionDue: { value: '2026-12-09' },
           },
         },
     didiNext
@@ -641,24 +624,19 @@ export function buildEvaluationTrialFromLiveObjects({
             opportunity: { input: 'didiOpp' },
             expectedRevision: { input: 'didiOppRev' },
             stage: { value: didiNext },
-            amount: { value: 150_000 },
-            currency: { value: 'USD' },
-            pricingStatus: { value: 'indicative' },
-            winRate: { value: 35 },
             nextAction: { value: '对齐滴滴出行生态分销结算与履约状态回调契约' },
             nextActionDue: { value: '2026-12-14' },
           },
         }
       : {
           kind: 'action',
-          name: 'UpdateDidiDistribution',
+          name: 'UpdateDidiDistributionNextAction',
           action: 'UpdateOpportunityDetails',
           input: {
             opportunity: { input: 'didiOpp' },
             expectedRevision: { input: 'didiOppRev' },
-            amount: { value: 150_000 },
-            currency: { value: 'USD' },
-            winRate: { value: 35 },
+            nextAction: { value: '对齐滴滴出行生态分销结算与履约状态回调契约' },
+            nextActionDue: { value: '2026-12-14' },
           },
         },
     ...(dec03.properties.status === 'pending'
@@ -734,7 +712,6 @@ export function buildEvaluationTrialFromLiveObjects({
       input: {
         opportunity: { input: 'lucyOpp' },
         expectedRevision: { input: 'lucyOppRev' },
-        winRate: { value: 30 },
         nextAction: { value: '暂停对外正式报价，优先完成南非签约主体法定全称与收款合规核验（OQ-10）' },
         nextActionDue: { value: '2026-12-08' },
       },
