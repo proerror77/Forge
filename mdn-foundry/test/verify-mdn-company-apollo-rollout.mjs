@@ -1,0 +1,347 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createServer, request as forwardHttp } from 'node:http';
+import { once } from 'node:events';
+import { copyFile, readFile, mkdir, readdir, symlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [oldEngine, engine, sdkDist, oldManifest, liveManifest, oldPackage, candidateManifest, candidatePackage, overlayPath, fixture, source, runnerSource] = process.argv.slice(2);
+const url = process.env.MDN_TEST_DATABASE_URL;
+assert.equal(new URL(url).hostname, '127.0.0.1');
+assert.equal(new URL(url).password, 'synthetic-only');
+assert.notEqual(new URL(url).port, '5439');
+const load = (root, path) => import(pathToFileURL(join(root,path)));
+const modules = async root => Object.assign({}, ...await Promise.all([
+  'runtime/database','runtime/metadata','runtime/access','runtime/installation','runtime/solution-packages',
+  'runtime/objects','runtime/owner-isolation','runtime/open-installation','runtime/implementation','runtime/solution-views','runtime/upgrade','core/config',
+].map(p => load(root,'packages/'+p+'.js')).concat(load(root,'apps/gateway/host.js'))));
+const base = await modules(oldEngine);
+const head = await modules(engine);
+const { OntologyClient, OntologyHttpError } = await load(sdkDist, 'packages/sdk/client.js').catch(() => load(sdkDist, 'client.js'));
+const json = async p => JSON.parse(await readFile(p,'utf8'));
+const [old, live, candidate, headLive, headCandidate, oldPkg, candidatePkg, overlay] = await Promise.all([
+  base.loadInstallation(oldManifest), base.loadInstallation(liveManifest), base.loadInstallation(candidateManifest),
+  head.loadInstallation(liveManifest), head.loadInstallation(candidateManifest), json(oldPackage), json(candidatePackage), json(overlayPath),
+]);
+const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version:'0.8.1',description:'Verified isolated resident definition',
+  ontologyPackage:await json(join(liveManifest,'../ontology.json')),parameters:oldPkg.parameters});
+const id = 'MDNCompany';
+const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
+const token = 'synthetic-alignment-worker-token';
+const schema = 'eigos_alignment_'+randomUUID().replaceAll('-','');
+const oldCore = base.implementationDigest(), newCore = head.implementationDigest();
+assert.notEqual(oldCore,newCore);
+const runtimeRole='runtime_'+randomUUID().replaceAll('-','').slice(0,15);
+const catalogRole='catalog_'+randomUUID().replaceAll('-','').slice(0,15);
+const baseDb = new base.Database(url,schema,old.runtimeId(oldCore));
+const baseMeta = new base.Metadata(baseDb,id);
+const storage = join(fixture,'snapshots');
+await mkdir(storage);
+const opts = {dataConnections:{allowedInputRoots:[fixture],snapshotStorageRoot:storage}};
+const configFile = join(fixture,'tokens.json'), gatewayFile = join(fixture,'company-tokens.json');
+const omcpToken = 'synthetic-omcp-alignment-token';
+await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,role:'operator',ontologies:['company']}}}));
+await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
+const servers = [], gateways = [], pools = [baseDb];
+const http = async (api, db, installation) => {
+  const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
+  const server = api.createHostApp(config,db,installation.assemble(db),id,async value => {
+    assert.equal(value,token);
+    return principal;
+  },undefined,opts).app.listen(0,'127.0.0.1');
+  servers.push(server);
+  await once(server,'listening');
+  const testUrl='http://127.0.0.1:'+server.address().port;
+  return Object.assign(new OntologyClient({baseUrl:testUrl,token,ontology:id}),{testUrl});
+};
+const code = (status,part) => e => e instanceof OntologyHttpError && e.status===status && (!part || e.message.includes(part));
+const ref = (type,id) => ({type,id});
+const org = ref('Organization','isolated-existing-org'), asset = ref('Asset','isolated-asset');
+const date = '2026-12-04T00:00:00Z';
+try {
+  await baseDb.initialize();
+  await base.setGrants(baseDb,principal.owner,[...base.businessGrants(candidate.model),
+    {resource:id,permission:'manage_definition'},{resource:id,permission:'edit_definition'}]);
+  const baseAccess = await base.Access.load(baseDb,principal);
+  const legacyInstaller = new base.SolutionInstaller(baseDb,opts);
+  const anchor = (await legacyInstaller.install(baseAccess,baseMeta,old.assemble(baseDb),baseAccess,oldPkg,overlay)).installation;
+  baseDb.setOntologyRuntimeId(id,live.runtimeId(oldCore));
+  const actual = await baseMeta.publish(live.model.document,live.assemble(baseDb),baseAccess);
+  const baselineGraph = new base.Objects(baseDb,actual,baseAccess);
+  await baselineGraph.create(org,{id:org.id,name:'Retained synthetic organization',orgRole:'internal'});
+  await baselineGraph.ingestBatch([{ref:asset,properties:{id:asset.id,name:'Synthetic asset',assetKind:'sales_collateral',
+    version:'1',reuseScope:'client_reusable',status:'active',sourceSystem:'forge_sales_repo',sourceId:asset.id,
+    sourceVersion:'fixture-1',occurredAt:date}}],'SalesAssetSource');
+  await baselineGraph.edit(asset,(await baselineGraph.read(asset)).revision,{occurredAt:'2026-12-03T00:00:00Z'});
+  await base.saveWorkshopView(baseDb,baseAccess,actual,{id:'isolated-other-solution',title:'Unrelated Workshop views',
+    version:'1.0.0',views:[{id:'org-view',title:'Organizations',kind:'list',objectType:'Organization',columns:['name']}]});
+  const other = (await legacyInstaller.listInstallations(baseAccess)).find(row=>row.solutionId==='isolated-other-solution');
+  assert.ok(other);
+  const baseSdk = await http(base,baseDb,live);
+  const person = ref('Person','person-fixture'), deal = ref('Opportunity','deal-fixture');
+  await baselineGraph.create(person,{id:person.id,name:'Synthetic owner'});
+  await baseSdk.apply({action:'RecordOpportunity',requestId:randomUUID(),input:{
+    id:deal.id,name:'Synthetic deal',stage:'lead',ownerPerson:person,organization:org,
+  }});
+  const workflow=await baseSdk.service('save_workflow',{name:'Isolation rule workflow',steps:[{name:'change',action:'UpdateOrganizationProfile',
+    input:{organization:{object:true},expectedRevision:{property:'$revision'},name:{literal:'synthetic value'}}}]});
+  await baseSdk.service('publish_workflow',{id:workflow.id,revision:workflow.revision,targetType:'Organization'});
+  const priorRule=await baseSdk.service('save_rule',{name:'isolation-baseline-rule',workflow:workflow.id,enabled:true,
+    query:{type:'Organization',where:{name:'unused fixture match'}}});
+  const ruleSnapshot=async sdk=>(await sdk.service('rules',{})).items.find(rule=>rule.id===priorRule.id);
+  const beforeRule=await ruleSnapshot(baseSdk);
+  await assert.rejects(baseSdk.prepareSolutionUpgrade({package:candidatePkg,overlay}), code(409,'Live Ontology no longer matches'));
+  await assert.rejects(legacyInstaller.reconcileLegacyInstall(baseAccess,baseMeta,live.assemble(baseDb),baseAccess,residentProof,overlay,actual.release),
+    /already published/);
+  assert.equal((await baseMeta.active()).release,actual.release);
+
+  const postgres = new head.Database(url,schema,headLive.runtimeId(newCore));
+  pools.push(postgres);
+  if(process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1') {
+    await base.installOwnerIsolation(baseDb);
+    await baseDb.query(`CREATE ROLE ${runtimeRole} LOGIN NOINHERIT PASSWORD 'synthetic-only';
+      CREATE ROLE ${catalogRole} NOLOGIN BYPASSRLS; GRANT ${catalogRole} TO ${runtimeRole};
+      GRANT USAGE ON SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole}`);
+  }
+  const schemaChange = await head.upgradePublicationStorage(postgres);
+  const useRoles = process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1';
+  const tenantUrl = new URL(url);
+  if(useRoles) {
+    tenantUrl.username = runtimeRole;
+    process.env.FOUNDRY_CATALOG_ROLE=catalogRole;
+  }
+  const db = new head.Database(tenantUrl.href,schema,headLive.runtimeId(newCore),undefined,useRoles);
+  const read = new head.Database(url,schema,headLive.runtimeId(newCore));
+  pools.push(db,read);
+  if(useRoles) assert.equal((await db.query('SELECT row_security_active($1::regclass) AS active',[db.schema+'.objects'])).rows[0].active,true);
+  const rw = await head.Access.load(db,principal);
+  const ro = await head.Access.load(read,principal);
+  const metadata = new head.Metadata(db,id), independent = new head.Metadata(read,id);
+  await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
+  assert.equal(useRoles,true);
+  assert.equal(schemaChange.mode,'online');
+  const previousApi=await http(head,db,headLive), reader=previousApi;
+  const candidateDb=new head.Database(tenantUrl.href,schema,headCandidate.runtimeId(newCore),undefined,useRoles);
+  pools.push(candidateDb);
+  const candidateApi=await http(head,candidateDb,headCandidate);
+  const residentRoot=join(fixture,'resident');
+  const oldSlot=join(fixture,'old-slot');
+  const state=join(fixture,'state');
+  const activeSlot=join(fixture,'active');
+  await Promise.all([mkdir(residentRoot),mkdir(state),mkdir(join(oldSlot,'installation'),{recursive:true})]);
+  for(const file of ['installation.json','ontology.json','implementation.mjs']) {
+    await copyFile(join(liveManifest,'..',file),join(oldSlot,'installation',file));
+  }
+  await symlink(oldSlot,activeSlot);
+  const executable=join(residentRoot,'runner.mjs'), config=join(residentRoot,'mdn-company-apollo-rollout.config.json');
+  await copyFile(runnerSource,executable);
+  const writeJson = (file,value)=>writeFile(file,JSON.stringify(value));
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const fileHash=async path=>hash(await readFile(path));
+  const proofPath=join(fixture,'resident-proof.json');
+  await writeJson(proofPath,residentProof);
+  const implPath=join(candidateManifest,'..','implementation.mjs');
+  const runtimePath=join(fixture,'signed-runtime.json');
+  const runtimeFiles={
+    'runtime/mcp-permissions-matrix.json':'mdn-foundry/pa/mcp-permissions-matrix.json',
+    'runtime/sync/extract-pipeline-inputs.mjs':'mdn-foundry/sync/extract-pipeline-inputs.mjs',
+    'omcp/runtime/gateway.mjs':'mdn-mcp/gateway.mjs','omcp/runtime/app-scopes.json':'mdn-mcp/app-scopes.json',
+    'omcp/runtime/oauth21.mjs':'mdn-mcp/oauth21.mjs',
+  };
+  await mkdir(join(oldSlot,'omcp/runtime'),{recursive:true});
+  for(const [key,path] of Object.entries(runtimeFiles).filter(([key])=>key.startsWith('omcp/'))) {
+    await copyFile(join(source,path),join(oldSlot,key));
+  }
+  const map = Object.fromEntries(await Promise.all(Object.entries(runtimeFiles).map(async ([key,path])=>[key,(await readFile(join(source,path))).toString('base64')])));
+  await writeJson(runtimePath,{format:'mdn-company-runtime-files-v1',overlaySha256:await fileHash(overlayPath),files:map});
+  let residentUpstream=baseSdk.testUrl, omcpUpstream;
+  const proxy=async current=>{
+    const server=createServer((req,res)=>{
+      const upstream=forwardHttp(current()+req.url,{method:req.method,headers:{...req.headers,host:new URL(current()).host}},response=>{
+        res.writeHead(response.statusCode,response.headers);response.pipe(res);
+      });
+      upstream.on('error',()=>res.writeHead(503).end());
+      req.pipe(upstream);
+    }).listen(0,'127.0.0.1');
+    servers.push(server);
+    await once(server,'listening');
+    return 'http://127.0.0.1:'+server.address().port;
+  };
+  const residentOrigin=await proxy(()=>residentUpstream);
+  const snapshot=async (slot, buildDb, install, {oldEngine=false}={})=>{
+    if(!oldEngine) await head.checkInstallation(install,new head.Metadata(buildDb,id),install.assemble(buildDb));
+    const api=oldEngine?baseSdk:await http(head,buildDb,install);
+    residentUpstream=api.testUrl;
+    const installedOmcp = await import(pathToFileURL(join(slot,'omcp/runtime/gateway.mjs')));
+    const gateway=installedOmcp.createGatewayServer({env:{},port:0,homeDir:fixture,tokensFile:configFile,companyTokensFile:gatewayFile,
+      companyOntologyFile:join(slot,'installation/ontology.json'),personalOntologyFile:join(fixture,'personal/ontology.json'),
+      companyMcpUrl:residentOrigin+'/mcp',companyHealthUrl:residentOrigin+'/health',auditLogger:()=>{},warnLogger:()=>{}});
+    gateways.push(gateway);
+    const {port}=await gateway.listen();
+    omcpUpstream='http://127.0.0.1:'+port;
+  };
+  await snapshot(oldSlot,baseDb,live,{oldEngine:true});
+  const omcpOrigin=await proxy(()=>omcpUpstream);
+  let failRestart = true;
+  let restartCount = 0;
+  const control=createServer(async (req,res)=>{
+    assert.equal(req.method,'POST');
+    let body='';
+    for await(const chunk of req)body+=chunk;
+    const slot=JSON.parse(body).slot;
+    try {
+      restartCount++;
+      if(slot!==oldSlot && failRestart) {
+        failRestart=false;
+        res.writeHead(503).end('injected restart fault');
+        return;
+      }
+      const manifest=join(slot,'installation/installation.json');
+      const installed=await head.loadInstallation(manifest);
+      await snapshot(slot,slot===oldSlot?db:candidateDb,installed);
+      res.writeHead(200).end('ready');
+    } catch(error) {res.writeHead(500).end(error.message);}
+  }).listen(0,'127.0.0.1');
+  servers.push(control);
+  await once(control,'listening');
+  const restartCommand=join(residentRoot,'restart.mjs');
+  await writeFile(restartCommand,`#!${process.execPath}\nconst r=await fetch('http://127.0.0.1:${control.address().port}',{method:'POST',body:JSON.stringify({slot:process.argv[2]})}); if(!r.ok) throw new Error(await r.text());\n`,{mode:0o700});
+  const residentTokenFile=join(residentRoot,'foundry-token'),omcpTokenFile=join(residentRoot,'omcp-token');
+  await Promise.all([writeFile(residentTokenFile,token,{mode:0o600}),writeFile(omcpTokenFile,omcpToken,{mode:0o600})]);
+  const identity={solutionId:oldPkg.solutionId,ontologyId:id,customerId:overlay.customerId,owner:principal.owner,installationId:anchor.id,organizationId:null};
+  await writeJson(config,{protocol:'mdn-company-rollout-v1',isolated:true,target:'isolated-fixture',identity,residentOrigin,omcpOrigin,
+    previousMaintenanceOrigin:previousApi.testUrl,candidateMaintenanceOrigin:candidateApi.testUrl,maintenanceOrigin:reader.testUrl,
+    residentTokenFile,omcpTokenFile,activeSlot,previousSlot:oldSlot,stateDirectory:state,restartCommand,runtimeFiles:Object.keys(runtimeFiles)});
+  const expected={version:'0.8.3',packageDigest:candidatePkg.packageDigest,definitionDigest:headCandidate.model.digest,
+    implementationDigest:await fileHash(implPath),runtimeId:headCandidate.runtimeId(newCore),runtimeSha256:await fileHash(runtimePath)};
+  const alignmentProof={path:proofPath,sha256:await fileHash(proofPath),packageDigest:residentProof.packageDigest,
+    rollbackRuntimeId:headLive.runtimeId(newCore),implementationDigest:await fileHash(join(oldSlot,'installation/implementation.mjs'))};
+  const payload={protocol:'mdn-company-rollout-v1',target:'isolated-fixture',digest:hash('isolated archive 1'),identity,expected,
+    packagePath:candidatePackage,implementationPath:implPath,runtimePath,overlayPath,rollback:false,alignmentProof,
+    maintenance:{origin:reader.testUrl}};
+  const residentHealth=()=>fetch(residentOrigin+'/health').then(r=>r.json());
+  const gatewayHealth=()=>fetch(omcpOrigin+'/health?fresh=1',{headers:{authorization:'Bearer '+omcpToken}}).then(r=>r.json());
+  async function currentBaseline() {
+    const [health, gateway, receipts]=await Promise.all([residentHealth(),gatewayHealth(),
+      reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId})]);
+    const installed=receipts.items.find(x=>x.state==='installed');
+    const stored=await reader.getSolutionInstallationAlignment(installed.id);
+    return {workshop:{id:installed.id,version:installed.solutionVersion,release:installed.ontologyRelease,
+      packageDigest:installed.packageDigest,bundleDigest:installed.bundleDigest,solutionConfigDigest:installed.solutionConfigDigest},
+      resident:{version:gateway.ontologies.company.version,release:health.ontologyRelease,definitionDigest:health.definitionDigest,
+        runtimeId:health.implementationDigest},
+      omcp:{endpoint:gateway.ontologies.company.endpoint,release:gateway.ontologies.company.releaseId,version:gateway.ontologies.company.version},
+      alignment:stored.alignment,
+      effective:{installationId:installed.id,version:gateway.ontologies.company.version,release:health.ontologyRelease,
+        bundleDigest:stored.alignment?.bundleDigest??(installed.ontologyRelease===health.ontologyRelease?installed.bundleDigest:null),
+        definitionDigest:health.definitionDigest,runtimeId:health.implementationDigest,
+        packageDigest:stored.alignment?.packageDigest??(installed.ontologyRelease===health.ontologyRelease?installed.packageDigest:null),
+        solutionConfigDigest:installed.solutionConfigDigest},
+    };
+  }
+  const run=(phase,input)=>new Promise((resolve,reject)=>{
+    const child=execFile(process.execPath,[executable,phase],{timeout:90000},(err,out,stderr)=>{
+      try {
+        assert.equal(out.trimEnd().split('\n').length,1,stderr);
+        resolve({code:err?.code??0,...JSON.parse(out)});
+      } catch(cause) {reject(cause);}
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+  const requireResult=(r,code,status,reason)=>{
+    assert.equal(r.code,code,JSON.stringify(r));
+    assert.equal(r.status,status,JSON.stringify(r));
+    if(reason)assert.equal(r.reason,reason,JSON.stringify(r));
+    return r;
+  };
+  const readAssetDate=async ()=>(await new head.Objects(read,await independent.active(),ro).read(asset)).properties.occurredAt;
+  const baseline=await currentBaseline();
+  assert.equal(baseline.workshop.version,'0.7.2');
+  assert.equal(baseline.resident.version,'0.8.1');
+  const release={...payload,baseline};
+  const unmigratedOrigin=baseSdk.testUrl;
+  const oldConfig=JSON.parse(await readFile(config,'utf8'));
+  await writeJson(config,{...oldConfig,maintenanceOrigin:unmigratedOrigin});
+  const missingMigration=await run('preflight',{...release,maintenance:{origin:unmigratedOrigin}});
+  assert.equal(missingMigration.code,2);
+  assert.equal(missingMigration.status,'blocked');
+  assert.equal(missingMigration.maintenance,undefined);
+  assert.deepEqual(await readdir(state),[]);
+  await writeJson(config,oldConfig);
+  const ready=requireResult(await run('preflight',release),0,'ready');
+  assert.deepEqual(ready.maintenance,{origin:reader.testUrl,storageMigrationApplied:true});
+  assert.deepEqual(await readdir(state),[]);
+  const untrusted={...release,alignmentProof:{...alignmentProof,sha256:hash('wrong proof')}};
+  requireResult(await run('preflight',untrusted),2,'blocked','RESIDENT_PROOF_SHA_MISMATCH');
+  assert.deepEqual(await readdir(state),[]);
+  const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
+  const applied=requireResult(await run('apply',release),0,'applied');
+  assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
+  const active=await reader.getSolutionInstallation(applied.installationId);
+  assert.equal(active.details.alignmentBundleDigest,applied.alignment.bundleDigest);
+  assert.equal(active.details.baseInstallationId,anchor.id);
+  const verified=requireResult(await run('verify',release),0,'verified');
+  assert.equal(verified.implementationDigest,expected.implementationDigest);
+  assert.deepEqual(verified.alignment,applied.alignment);
+  assert.equal(restartCount,2);
+  assert.equal(requireResult(await run('apply',release),0,'applied').installationId,applied.installationId);
+  assert.equal(restartCount,2);
+  const verifiedGateway=await gatewayHealth();
+  assert.equal(verifiedGateway.ontologies.company.releaseId,applied.release);
+  const linkRead=await fetch(omcpOrigin+'/mcp',{method:'POST',headers:{authorization:'Bearer '+omcpToken,
+    'content-type':'application/json',accept:'application/json, text/event-stream'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'company_get_object',
+      arguments:{objectType:deal.type,id:deal.id,followLinks:['OpportunityOrganization','organization']}}})});
+  const links=(await linkRead.json()).result.structuredContent.links;
+  assert.deepEqual(links.OpportunityOrganization,links.organization);
+  assert.equal(links.organization[0].ref.id,org.id);
+  const restored=requireResult(await run('restore',release),0,'restored');
+  assert.equal(restored.implementationDigest,alignmentProof.implementationDigest);
+  assert.equal(restored.targetRelease,actual.release);
+  assert.equal(restored.rollback.targetInstallationId,anchor.id);
+  assert.notEqual(restored.installationId,anchor.id);
+  assert.equal((await independent.active()).release,restored.release);
+  assert.equal((await gatewayHealth()).ontologies.company.version,'0.8.1');
+  assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
+  const retried=requireResult(await run('restore',release),0,'restored');
+  assert.deepEqual(restored,retried);
+  assert.equal(restartCount,3);
+  const second={...release,digest:hash('isolated archive 2'),baseline:await currentBaseline()};
+  const appliedAgain=requireResult(await run('apply',second),0,'applied');
+  const current=await metadata.active();
+  const event=ref('ScheduleEvent','isolated-new-schema-write');
+  const graph=new head.Objects(candidateDb,current,await head.Access.load(candidateDb,principal));
+  await candidateDb.withOwner(principal.owner,()=>graph.ingestBatch([{ref:event,properties:{
+    id:event.id,name:'Synthetic new-schema event',eventKind:'internal_meeting',status:'confirmed',
+    startAt:'2026-12-28T02:00:00Z',endAt:'2026-12-28T03:00:00Z',
+    externalCalendarProvider:'feishu_primary',externalCalendarId:'fixture-cal',externalCalendarEventId:'fixture-event',
+    sourceChannel:'feishu_im',calendarSyncState:'synced',dataScope:'company_internal',dedupeKey:event.id,
+    matchedOrganizationId:org.id,sourceSystem:'feishu_calendar',sourceId:event.id,sourceVersion:'v1',occurredAt:date,
+  }}],'ScheduleEventSource'));
+  await candidateApi.apply({action:'ReconcileSourceLinks',requestId:randomUUID(),input:{object:event}});
+  const blocked=requireResult(await run('restore',second),2,'blocked','FOUNDRY_ROLLBACK_CONFLICT');
+  assert.equal(blocked.foundryStatus,409);
+  assert.deepEqual(blocked.source,{installationId:appliedAgain.installationId,release:appliedAgain.release,bundleDigest:appliedAgain.bundleDigest});
+  const beforeRetry=await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId});
+  assert.deepEqual(requireResult(await run('restore',second),2,'blocked','FOUNDRY_ROLLBACK_CONFLICT'),blocked);
+  assert.deepEqual(await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId}),beforeRetry);
+  assert.equal((await independent.active()).release,appliedAgain.release);
+  const persisted=new head.Objects(read,await independent.active(),ro);
+  assert.equal((await persisted.read(event)).properties.externalCalendarId,'fixture-cal');
+  assert.equal((await persisted.readLinks(event,'organization'))[0].properties.sourceAuthority,'mdn-source-reconciliation');
+  assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
+  assert.deepEqual(await ruleSnapshot(reader),beforeRule);
+  assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
+  console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,missingMigration,ready,fault,applied,verified,
+    restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
+      retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
+} finally {
+  for (const server of servers.reverse()) await new Promise(resolve => server.close(resolve));
+  for (const gateway of gateways) await gateway.close();
+  try { await baseDb.query('DROP SCHEMA IF EXISTS '+baseDb.schema+' CASCADE'); }
+  finally { await Promise.all(pools.map(db => db.close())); }
+}
