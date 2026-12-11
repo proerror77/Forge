@@ -1,11 +1,11 @@
 // ===========================================================================
-// MDNCompany v0.8.2 — Foundation Module
+// MDNCompany v0.8.3 — Foundation Module
 // Shared properties, type groups, core interfaces, schema-level data
 // classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.2";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.3";
 
 /**
  * Schema-level Foundry data protection classifications applied to sensitive

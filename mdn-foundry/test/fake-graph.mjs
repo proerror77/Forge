@@ -48,16 +48,20 @@ export function makeFakeContext({ objects = [], links = [], principal = { owner:
     async createBatch(items) {
       for (const item of items) await graph.create(item.ref, item.properties);
     },
-    async follow(ref, end) {
+    async readLinks(ref, end) {
       const { link, forward } = resolveEnd(ref.type, end);
-      const targets = edges
-        .filter(edge => edge.type === link && sameRef(forward ? edge.from : edge.to, ref))
-        .map(edge => (forward ? edge.to : edge.from));
-      return targets.map(target => store.get(keyOf(target))).filter(Boolean).map(snapshot);
+      return edges.filter(edge => edge.type === link && sameRef(forward ? edge.from : edge.to, ref))
+        .flatMap(edge => {
+          const row = store.get(keyOf(forward ? edge.to : edge.from));
+          return row ? [{ target: snapshot(row), properties: structuredClone(edge.properties ?? {}) }] : [];
+        });
+    },
+    async follow(ref, end) {
+      return (await graph.readLinks(ref, end)).map(entry => entry.target);
     },
     async link(edge) {
       if (!edges.some(item => item.type === edge.type && sameRef(item.from, edge.from) && sameRef(item.to, edge.to))) {
-        edges.push({ type: edge.type, from: { ...edge.from }, to: { ...edge.to } });
+        edges.push(structuredClone(edge));
       }
     },
     async unlink(edge) {

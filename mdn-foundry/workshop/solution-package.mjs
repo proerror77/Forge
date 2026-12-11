@@ -3,12 +3,13 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileMdnCompanyOntology } from '../ontology.mjs';
+import { MDN_COMPANY_ONTOLOGY_VERSION } from '../ontology/foundation.mjs';
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const MDN_FOUNDRY_DIR = resolve(THIS_DIR, '..');
 
 export const MDN_COMPANY_WORKSHOP_ID = 'mdn-company-workshop';
-export const MDN_COMPANY_WORKSHOP_VERSION = '0.8.2';
+export const MDN_COMPANY_WORKSHOP_VERSION = MDN_COMPANY_ONTOLOGY_VERSION;
 export const MDN_COMPANY_DEFAULT_CUSTOMER_ID = 'mdn-company';
 
 export const MDN_COMPANY_PARAMETERS = [

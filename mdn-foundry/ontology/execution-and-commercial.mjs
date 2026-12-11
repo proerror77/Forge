@@ -1308,6 +1308,10 @@ export const executionObjectTypes = [
     "primaryKey": "id",
     "titleProperty": "name",
     "properties": {
+      "relationshipReview": {
+        "description": "来源匹配存在歧义时记录待确认原因及候选 ID。",
+        "schema": { "type": "string", "maxLength": 8000 }
+      },
       "id": {
         "description": "Shared property",
         "schema": {},
@@ -1509,6 +1513,10 @@ export const executionObjectTypes = [
           "tone": "status",
           "group": "calendar"
         }
+      },
+      "externalCalendarId": {
+        "description": "提供方日历命名空间，与 event ID 共同标识日程。",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 200 }
       },
       "externalCalendarEventId": {
         "description": "外部日历事件 ID（飞书 event_id）",
@@ -2666,6 +2674,12 @@ export const executionLinkTypes = [
       "prominent": true,
       "category": "accountability"
     },
+    "properties": {
+      "sourceAuthority": {
+        "description": "来源对账在创建此边时写入的归属。历史未标记边保留原归属。",
+        "schema": { "type": "string", "enum": ["mdn-source-reconciliation"] }
+      }
+    },
     "from": {
       "type": "ScheduleEvent",
       "name": "ownerPerson",
@@ -2694,6 +2708,12 @@ export const executionLinkTypes = [
       "prominent": true,
       "category": "schedule"
     },
+    "properties": {
+      "sourceAuthority": {
+        "description": "来源对账在创建此边时写入的归属。历史未标记边保留原归属。",
+        "schema": { "type": "string", "enum": ["mdn-source-reconciliation"] }
+      }
+    },
     "from": {
       "type": "ScheduleEvent",
       "name": "organization",
@@ -2721,6 +2741,12 @@ export const executionLinkTypes = [
     "renderHints": {
       "prominent": true,
       "category": "schedule"
+    },
+    "properties": {
+      "sourceAuthority": {
+        "description": "来源对账在创建此边时写入的归属。历史未标记边保留原归属。",
+        "schema": { "type": "string", "enum": ["mdn-source-reconciliation"] }
+      }
     },
     "from": {
       "type": "ScheduleEvent",
@@ -2982,6 +3008,35 @@ export const executionLinkTypes = [
     }
   }
 ];
+
+const referenceString = { type: 'string', minLength: 1, maxLength: 200 };
+const objectRef = type => ({
+  type: 'object',
+  properties: { type: type ? { ...referenceString, enum: [type] } : referenceString, id: referenceString },
+  required: ['type', 'id'],
+  additionalProperties: false,
+});
+const scheduleObservation = {
+  apiName: 'RecordScheduleObservation',
+  description: '核对现有公司日程的飞书日历实例与可选项目／承诺，发现冲突时保留原关联。',
+  parameters: {
+    type: 'object',
+    properties: {
+      scheduleEvent: objectRef('ScheduleEvent'),
+      expectedRevision: { type: 'integer', minimum: 1 },
+      calendar: {
+        type: 'object',
+        properties: { calendarId: referenceString, eventId: referenceString },
+        required: ['calendarId', 'eventId'],
+        additionalProperties: false,
+      },
+      project: objectRef('Project'),
+      commitment: objectRef('Commitment'),
+    },
+    required: ['scheduleEvent', 'expectedRevision'],
+    additionalProperties: false,
+  },
+};
 
 export const executionActionTypes = [
   {
@@ -4923,8 +4978,14 @@ export const executionActionTypes = [
     "function": "RequestScheduleEventReschedule"
   },
   {
+    ...scheduleObservation,
+    objectParameters: { scheduleEvent: 'ScheduleEvent' },
+    submissionCriteria: [],
+    function: scheduleObservation.apiName,
+  },
+  {
     "apiName": "ReconcileSourceLinks",
-    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：仅自动替换或清除已标记来源归属的边，保留历史边。待确认项可通过 InspectSourceLinks 查询。",
     "typeClasses": [
       {
         "kind": "domain",
@@ -8001,8 +8062,58 @@ export const executionFunctionTypes = [
     "edits": true
   },
   {
+    "apiName": "InspectSourceLinks",
+    "description": "只读检查五类来源关系的当前目标、归属、拟变更及待确认原因。",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "ScheduleEvent",
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "object": { "type": "object", "additionalProperties": true },
+        "differences": { "type": "array", "items": { "type": "object", "additionalProperties": true } },
+        "skipped": { "type": "string" }
+      },
+      "required": ["object", "differences"],
+      "additionalProperties": false
+    }
+  },
+  {
+    ...scheduleObservation,
+    returns: objectRef(),
+    edits: true,
+  },
+  {
     "apiName": "ReconcileSourceLinks",
-    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：不一致就替换，ID 为空或目标不存在就移除（由自动化在对象新增或这些 ID 变化时调用）",
+    "description": "按数据源写入的 ID 字段（ownerPersonId、matchedOrganizationId、matchedOpportunityId）对账行程与来源证据的关系链接：仅自动替换或清除已标记来源归属的边，保留历史边。待确认项可通过 InspectSourceLinks 查询。",
     "parameters": {
       "type": "object",
       "properties": {
@@ -10095,7 +10206,8 @@ export const executionFunctionTypes = [
                   "null"
                 ]
               },
-              "externalCalendarEventId": {
+              "externalCalendarId": { "type": ["string", "null"] },
+            "externalCalendarEventId": {
                 "type": [
                   "string",
                   "null"
@@ -11259,6 +11371,8 @@ export const executionDataSources = [
     "objectType": "ScheduleEvent",
     "function": "ReadScheduleEventSnapshot",
     "properties": {
+      "externalCalendarId": "externalCalendarId",
+      "relationshipReview": "relationshipReview",
       "id": "id",
       "name": "name",
       "eventKind": "eventKind",

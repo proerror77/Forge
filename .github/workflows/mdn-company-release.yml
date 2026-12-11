@@ -1,0 +1,66 @@
+name: MDNCompany 发布验收
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mdn-company-release.yml'
+      - 'mdn-foundry/**'
+      - 'mdn-mcp/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  foundry-compatibility:
+    name: Foundry v0.20.2 兼容性
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: synthetic-only
+        ports:
+          - 5432/tcp
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: proerror77/MDN-Foundry
+          ref: 9e5721c7a283d171d647f8ce68aae3d8894cc795
+          path: foundry-test-engine
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - name: 构建引擎
+        working-directory: foundry-test-engine
+        run: |
+          npm ci
+          npm run build
+      - name: 构建合并版本与候选安装包
+        env:
+          MDN_FOUNDRY_ENGINE_DIR: ${{ github.workspace }}/foundry-test-engine/dist/engine
+        run: |
+          mkdir -p "$RUNNER_TEMP/forge-pr44"
+          git archive 2597beb10ed5af4ed98c623c8754d049d11e9a5e mdn-foundry | tar -x -C "$RUNNER_TEMP/forge-pr44"
+          node "$RUNNER_TEMP/forge-pr44/mdn-foundry/package-installation.mjs" "$MDN_FOUNDRY_ENGINE_DIR" "$RUNNER_TEMP/forge-pr44-package"
+          node mdn-foundry/package-installation.mjs "$MDN_FOUNDRY_ENGINE_DIR" "$RUNNER_TEMP/mdn-company-release"
+      - name: 仓库契约与隔离运行验收
+        env:
+          MDN_TEST_DATABASE_URL: postgres://postgres:synthetic-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          MDN_FOUNDRY_ENGINE_DIR: ${{ github.workspace }}/foundry-test-engine/dist/engine
+          MDN_BASELINE_MANIFEST: ${{ runner.temp }}/forge-pr44-package/installation.json
+        run: |
+          node --test mdn-foundry/ontology-parity.test.mjs mdn-foundry/deploy/*.test.mjs mdn-foundry/test/field-authority*.test.mjs mdn-foundry/sync/{sync-crm-state,feishu-task-bidirectional}.test.mjs mdn-mcp/*.test.mjs
+          node mdn-foundry/verify-installation.mjs "$MDN_FOUNDRY_ENGINE_DIR" --schedule-contract-only
+          node mdn-foundry/verify-field-authority-links.mjs "$MDN_FOUNDRY_ENGINE_DIR"
+          node mdn-foundry/sync/verify-crm-sync.mjs "$MDN_FOUNDRY_ENGINE_DIR" --source-identity-only
+          node mdn-foundry/sync/verify-schedule-sync.mjs "$MDN_FOUNDRY_ENGINE_DIR" --company-only
+          node mdn-foundry/sync/verify-schedule-sync.mjs "$MDN_FOUNDRY_ENGINE_DIR" --linked-reschedule-only

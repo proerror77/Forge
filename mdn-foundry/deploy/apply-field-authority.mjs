@@ -17,10 +17,10 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
+import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, inspectSourceLinksInGraph, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW, PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -30,7 +30,7 @@ const SAMPLE_LIMIT = 3;
 const REQUEST_ID_MAX = 128;
 
 export const FIELD_AUTHORITY_ROLLOUT_ORDER = Object.freeze([
-  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks、ReconcileTargetLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.2 后被守卫拒绝。',
+  '1. 安装含字段权威的方案版本 MDNCompany 0.8.3（含 ReconcileSourceLinks、ReconcileTargetLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.3 后被守卫拒绝。',
   '2. 运行 --report，由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。crmWriteback 里 MDN 登记的对象数必须为 0（新的抽取脚本约 10 分钟内重写这两个文件），否则 --apply 拒绝执行：切换策略后，回写的旧值会盖掉 MDN 登记对象上的修改。',
   '3. 运行 --apply：预检查并发布对账工作流 → 补 mergedAliases → 写入字段权威策略（含 indexStatus 的来源优先级：GSC 先于站点巡检）→ 绑定规则 → 补全存量链接。',
   '4. 策略写入之后，再重新安装新的站点巡检抽取器；顺序反过来时，巡检的 unknown 可能盖过 GSC 的 indexed，触发收录回退规则。',
@@ -236,7 +236,8 @@ async function prepareFieldAuthorityAutomation(svc) {
       const legacy = def.onModified && namedDefinition(existingWorkflows, LEGACY_SOURCE_LINK_WORKFLOW.name);
       const ownsBinding = found.workflow === plan.found?.id ||
         (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW));
-      if (!matchesRule(found, def) || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
+      const prior = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.find(rule => rule.name === def.name);
+      if ((!matchesRule(found, def) && !matchesRule(found, prior)) || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
     }
     return { def, workflowName, found };
   });
@@ -264,7 +265,7 @@ async function prepareFieldAuthorityAutomation(svc) {
     const rules = [];
     for (const { def, workflowName, found } of bindings) {
       const workflow = workflows.find(item => item.name === workflowName).id;
-      const saved = found?.enabled && !found.error && found.workflow === workflow
+      const saved = found?.enabled && !found.error && found.workflow === workflow && matchesRule(found, def)
         ? found
         : await svc('save_rule', { ...def, workflow, ...(found ? { id: found.id, revision: found.revision } : { revision: 0 }) });
       rules.push({ id: saved.id, name: saved.name, revision: saved.revision, workflow });
@@ -289,8 +290,9 @@ function assertFieldAuthorityRelease(model) {
   try {
     model.action('ReconcileSourceLinks');
     model.action('ReconcileTargetLinks');
+    if (!model.functions.has('InspectSourceLinks')) throw new Error('InspectSourceLinks 缺失');
   } catch {
-    throw new Error('当前生效的方案版本没有 ReconcileSourceLinks 或 ReconcileTargetLinks：请先安装 MDNCompany 0.8.2，再运行 --apply。');
+    throw new Error('当前生效的方案版本没有 ReconcileSourceLinks 或 ReconcileTargetLinks：请先安装 MDNCompany 0.8.3，再运行 --apply。');
   }
 }
 
@@ -326,13 +328,9 @@ export async function applyFieldAuthority({ db, access, model, setConflictPolicy
   // 3. 对账工作流与规则。
   const automation = await bindAutomation();
 
-  // 4. 存量对账：全部 ScheduleEvent 与来源 Evidence；未解析的 ID 按对账前的目标清单列出。
-  const targetTypes = [...new Set(RECONCILE_TYPES.flatMap(type => Object.values(FIELD_AUTHORITY[type].idLinks).map(({ target }) => target)))];
-  const existingIds = new Map();
-  for (const target of targetTypes) existingIds.set(target, new Set((await gateway.queryAll(target)).map(item => item.ref?.id)));
+  // 4. 存量对账后从同一规则读回未决关系与拟变更。
   const reconciled = { failed: [] };
   const runId = randomUUID();
-  const unresolved = [];
   for (const type of RECONCILE_TYPES) {
     reconciled[type] = 0;
     for (const object of (await gateway.queryAll(type)).map(queriedObject)) {
@@ -344,11 +342,6 @@ export async function applyFieldAuthority({ db, access, model, setConflictPolicy
         continue;
       }
       reconciled[type] += 1;
-      for (const [field, { target }] of Object.entries(FIELD_AUTHORITY[type].idLinks)) {
-        const raw = object.properties?.[field];
-        const targetId = typeof raw === 'string' ? raw.trim() : '';
-        if (targetId && !existingIds.get(target).has(targetId)) unresolved.push({ type, id: object.id, field, targetId });
-      }
     }
   }
 
@@ -357,8 +350,31 @@ export async function applyFieldAuthority({ db, access, model, setConflictPolicy
     policies: policies.map(({ type }) => type),
     automation,
     reconciled,
-    unresolved,
+    unresolved: (await inspectExistingLinks(gateway)).flatMap(row => row.differences.filter(item => item.issue)
+      .map(item => ({ object: row.object, ...item }))),
   };
+}
+
+export async function inspectExistingLinks(gateway, { legacy = false, scanned = {} } = {}) {
+  // 旧方案没有声明归属属性。旧网关能读取目标，所有旧边按归属不明处理。
+  const graph = legacy && {
+    read: object => gateway.svc('read_object', { object }),
+    follow: (object, link) => gateway.svc('follow_links', { object, link }),
+    async readLinks(object, link) {
+      return (await this.follow(object, link)).map(target => ({ target, properties: {} }));
+    },
+  };
+  const reports = [];
+  for (const type of RECONCILE_TYPES) {
+    const visible = await gateway.queryAll(type);
+    const sources = visible.filter(({ ref, properties }) => isSourceObject(type, ref.id, properties));
+    scanned[type] = { visible: visible.length, sources: sources.length };
+    for (const { ref: object } of sources) {
+      const report = legacy ? await inspectSourceLinksInGraph(graph, object) : await gateway.evaluate('InspectSourceLinks', { object });
+      reports.push(report);
+    }
+  }
+  return reports;
 }
 
 /** 网关客户端：POST JSON，查询按 cursor 翻页；错误信息不含令牌。 */
@@ -372,7 +388,11 @@ export function createGatewayClient({ gatewayUrl, token, fetchImpl = fetch }) {
       signal: AbortSignal.timeout(60_000),
     });
     const text = await res.text();
-    if (!res.ok) throw new Error(`${path} HTTP ${res.status}: ${text.slice(0, 500)}`);
+    if (!res.ok) {
+      const error = new Error(`${path} HTTP ${res.status}: ${text.slice(0, 500)}`);
+      error.status = res.status;
+      throw error;
+    }
     return text ? JSON.parse(text) : {};
   }
   async function pages(query) {
@@ -391,6 +411,7 @@ export function createGatewayClient({ gatewayUrl, token, fetchImpl = fetch }) {
     svc: (op, body = {}) => post(`/ontology/services/${op}`, body),
     queryAll: type => pages({ type }),
     follow: (objectRef, link, targetType) => pages({ type: targetType, from: { object: objectRef, link } }),
+    evaluate: (name, input) => post('/ontology/functions', { function: name, input }),
     action: (name, requestId, input) => post('/ontology/actions', { action: name, requestId, input }),
   };
 }
@@ -456,22 +477,27 @@ async function main(argv) {
   const engine = await openEngine({ engineDir, manifestPath: join(home, 'installation', 'installation.json') });
   try {
     const model = await engine.metadata.active();
-    if (opts.mode === 'report') {
-      const report = buildOverrideReport(await readOverrideRows(engine.db, model));
-      console.log(JSON.stringify({
-        mode: 'report',
-        ontologyVersion: model.document.version,
-        overrides: report.items,
-        crmWriteback: inspectCrmWriteback(pipelineInputDir),
-        rolloutOrder: FIELD_AUTHORITY_ROLLOUT_ORDER,
-      }, null, 2));
-      return;
-    }
     const tokens = JSON.parse(readFileSync(join(home, 'tokens.json'), 'utf8'));
     const gateway = createGatewayClient({
       gatewayUrl: process.env.MDN_GATEWAY_URL ?? process.env.PUBLIC_URL ?? 'http://127.0.0.1:4780',
       token: tokens.tokens.operator.token,
     });
+    if (opts.mode === 'report') {
+      const report = buildOverrideReport(await readOverrideRows(engine.db, model));
+      const scanned = {};
+      const links = await inspectExistingLinks(gateway, { legacy: !model.functions.has('InspectSourceLinks'), scanned });
+      console.log(JSON.stringify({
+        mode: 'report',
+        ontologyVersion: model.document.version,
+        overrides: report.items,
+        definitionDigest: model.digest,
+        scanned,
+        links,
+        crmWriteback: inspectCrmWriteback(pipelineInputDir),
+        rolloutOrder: FIELD_AUTHORITY_ROLLOUT_ORDER,
+      }, null, 2));
+      return;
+    }
     const access = await engine.Access.load(engine.db, { owner: 'deployment', scopes: [] });
     const summary = await applyFieldAuthority({
       db: engine.db,

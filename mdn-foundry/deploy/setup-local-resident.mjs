@@ -86,6 +86,7 @@ function parseArgs(argv) {
     schema: null,
     skipSeed: false,
     skipLaunchd: false,
+    enableScheduleSync: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -94,6 +95,7 @@ function parseArgs(argv) {
     else if (arg === '--seed') opts.seedPath = resolve(argv[++i] ?? '');
     else if (arg === '--schema') opts.schema = String(argv[++i] ?? '').trim();
     else if (arg === '--skip-seed') opts.skipSeed = true;
+    else if (arg === '--enable-schedule-sync') opts.enableScheduleSync = true;
     else if (arg === '--skip-launchd' || arg === '--no-launchd') opts.skipLaunchd = true;
     else throw new Error(`未知参数: ${arg}`);
   }
@@ -1433,6 +1435,12 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'schedule-identity.mjs'), join(runtimeSyncDir, 'schedule-identity.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'extract-aux-pipeline-inputs.mjs'), join(runtimeSyncDir, 'extract-aux-pipeline-inputs.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'pii-sanitizer.mjs'), join(runtimeSyncDir, 'pii-sanitizer.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'personal-intake-action.mjs'), join(runtimeSyncDir, 'personal-intake-action.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'route-dual-intake.mjs'), join(runtimeSyncDir, 'route-dual-intake.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'wechat-itinerary.mjs'), join(runtimeSyncDir, 'wechat-itinerary.mjs'));
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimeEnginePublishDst, 0o755);
   await chmod(runtimeUpgradeEngineDst, 0o755);
@@ -1727,18 +1735,21 @@ async function main() {
     await loadLaunchdPlist(COMM_INTAKE_LAUNCHD_LABEL, commIntakePlistPath);
 
     const scheduleSyncPlistPath = join(launchAgentsDir, `${SCHEDULE_SYNC_LAUNCHD_LABEL}.plist`);
-    const scheduleSyncPlistXml = buildScheduleSyncLaunchdPlist({
-      label: SCHEDULE_SYNC_LAUNCHD_LABEL,
-      runnerPath: runtimeScheduleSyncRunnerDst,
-      homeDir: opts.homeDir,
-      logsDir,
-      publicUrl,
-      nodeBin,
-    });
-    assertNoTempWorktreeRef(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistXml);
-    await writePrivateFile(scheduleSyncPlistPath, scheduleSyncPlistXml, 0o600);
-    plistPaths.scheduleSync = scheduleSyncPlistPath;
-    await loadLaunchdPlist(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistPath);
+    // 旧调度在当前 resident 上为可选入口，升级不自动启用未安装的定时任务。
+    if (opts.enableScheduleSync || existsSync(scheduleSyncPlistPath)) {
+      const scheduleSyncPlistXml = buildScheduleSyncLaunchdPlist({
+        label: SCHEDULE_SYNC_LAUNCHD_LABEL,
+        runnerPath: runtimeScheduleSyncRunnerDst,
+        homeDir: opts.homeDir,
+        logsDir,
+        publicUrl,
+        nodeBin,
+      });
+      assertNoTempWorktreeRef(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistXml);
+      await writePrivateFile(scheduleSyncPlistPath, scheduleSyncPlistXml, 0o600);
+      plistPaths.scheduleSync = scheduleSyncPlistPath;
+      await loadLaunchdPlist(SCHEDULE_SYNC_LAUNCHD_LABEL, scheduleSyncPlistPath);
+    }
   }
 
   // 8. Wait for Gateway /health and verify /workbench/ returns 200 when launchd or seeding is active

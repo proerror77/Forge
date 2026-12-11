@@ -6,6 +6,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { DEFAULT_OWNER_PERSON_ID, scanSensitiveLeakage } from './sync-crm-state.mjs';
 import {
@@ -15,6 +16,7 @@ import {
   desensitizeIntakeText,
 } from './collect-comm-intake.mjs';
 import { organizationNames } from './organization-names.mjs';
+import { buildCalendarIndex, calendarIdentity, calendarIdentityKey, calendarScheduleId, cleanReference, matchScheduleRelationships } from './schedule-identity.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -675,7 +677,7 @@ async function collectAndroidNotifications(adbDevice) {
 // Foundry Actions -> transactional action_effects -> indexer FeishuConnectorEffect!
 // ---------------------------------------------------------------------------
 
-export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOKAHEAD_DAYS) {
+export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOKAHEAD_DAYS, calendarId = DEFAULT_CALENDAR_ID) {
   const startOfToday = new Date(nowDate.getTime());
   const todayIsoDate = formatBeijingIso(startOfToday).slice(0, 10);
   const startIso = `${todayIsoDate}T00:00:00+08:00`;
@@ -687,6 +689,7 @@ export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOK
     [
       'calendar',
       '+agenda',
+      '--calendar-id', calendarId,
       '--start',
       startIso,
       '--end',
@@ -702,16 +705,18 @@ export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOK
     return { status: 'error', error: res.stderr.slice(0, 200), events: [] };
   }
   const parsed = parseJsonSafe(res.stdout);
-  const rawEvents = Array.isArray(parsed?.data)
-    ? parsed.data
-    : (parsed?.data?.items ?? parsed?.data?.events ?? []);
+  const rawEvents = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? parsed?.data?.events ?? parsed?.items);
+  if (parsed?.ok === false || !Array.isArray(rawEvents)) {
+    return { status: 'error', error: '飞书日历快照无有效事件列表', events: [] };
+  }
   const events = rawEvents.map(ev => ({
-    eventId: String(ev?.event_id ?? ev?.id ?? ''),
-    calendarId: String(ev?.organizer_calendar_id ?? DEFAULT_CALENDAR_ID),
+    eventId: calendarIdentity(ev).eventId,
+    calendarId: calendarIdentity(ev).calendarId || (calendarId !== DEFAULT_CALENDAR_ID ? calendarId : ''),
     summary: String(ev?.summary ?? ''),
     description: String(ev?.description ?? ''),
     startAt: normalizeBeijingIso(ev?.start_time?.datetime ?? ev?.start_time?.date ?? ev?.start_time),
     endAt: normalizeBeijingIso(ev?.end_time?.datetime ?? ev?.end_time?.date ?? ev?.end_time),
+    status: String(ev?.status ?? '').toLowerCase(),
     isAllDay: Boolean(ev?.start_time?.date && !ev?.start_time?.datetime),
   }));
   return { status: 'ok', events };
@@ -857,9 +862,9 @@ function createOntologyClient(gatewayUrl, token) {
       const batch = res.data?.items ?? [];
       items.push(...batch);
       cursor = res.data?.nextCursor ?? null;
-      if (!cursor || batch.length < 100) break;
+      if (!cursor) return { forbidden: false, items };
     }
-    return { forbidden: false, items };
+    throw new Error(`Ontology query(${type}) exceeded the pagination limit`);
   }
 
   async function evaluateFunction(fnName, input = {}) {
@@ -878,21 +883,51 @@ function createOntologyClient(gatewayUrl, token) {
     return res.data;
   }
 
-  return { call, queryAll, evaluateFunction, applyAction };
+  async function service(operation, body) {
+    const result = await call(`/ontology/services/${operation}`, body);
+    if (result.status !== 200) throw new Error(`${operation} HTTP ${result.status}: ${JSON.stringify(result.data)}`);
+    return result.data;
+  }
+
+  async function indexSchedule(row) {
+    const observedAt = new Date().toISOString();
+    // Indexing 流从 offset=1 连续消费；一次可重放的来源快照占一个流。
+    const snapshot = createHash('sha256').update(JSON.stringify([row, observedAt])).digest('hex');
+    const submitted = await service('submit_index', {
+      source: 'ScheduleEventSource', stream: `schedule-intake:${snapshot}`, offset: 1, mode: 'batch',
+      observedAt, rows: [row], deleted: [],
+    });
+    for (const deadline = Date.now() + 60_000; Date.now() < deadline; await delay(200)) {
+      const status = await service('index_status', { id: submitted.id });
+      if (status.state === 'applied') return service('read_object', { object: { type: 'ScheduleEvent', id: row.id } });
+      if (['failed', 'canceled'].includes(status.state)) {
+        throw new Error(`日程摄入 ${submitted.id} ${status.state}: ${status.error ?? ''}`);
+      }
+    }
+    throw new Error(`等待日程摄入 ${submitted.id} 超时`);
+  }
+
+  return { call, queryAll, evaluateFunction, applyAction, service, indexSchedule };
 }
 
 async function loadCompanyContext(client) {
-  const [orgsRes, oppsRes, projsRes, commsRes] = await Promise.all([
+  const [orgsRes, oppsRes, projsRes, commsRes, schedulesRes] = await Promise.all([
     client.queryAll('Organization'),
     client.queryAll('Opportunity'),
     client.queryAll('Project'),
     client.queryAll('Commitment'),
+    client.queryAll('ScheduleEvent'),
   ]);
+  if ([orgsRes, oppsRes, projsRes, commsRes, schedulesRes].some(item => item.forbidden)) {
+    throw new Error('公司日程同步缺少完整对象读取权限');
+  }
   const existingSchedulesRes = await client.evaluateFunction('ListUpcomingCompanySchedules', {
     includeCancelled: true,
   });
 
-  const organizations = (orgsRes.items ?? []).map(o => ({
+  const organizations = (orgsRes.items ?? [])
+    .filter(o => !['superseded', 'revoked'].includes(o.properties.confirmationState))
+    .map(o => ({
     id: o.ref.id,
     name: o.properties.name,
     orgRole: o.properties.orgRole,
@@ -906,6 +941,18 @@ async function loadCompanyContext(client) {
       stage: o.properties.stage,
       nextAction: o.properties.nextAction ?? null,
     }));
+  const opportunitiesByOrg = new Map();
+  for (const opportunity of opportunities) {
+    const { status, data } = await client.call('/ontology/query', {
+      query: { type: 'Organization', from: { object: { type: 'Opportunity', id: opportunity.id }, link: 'organization' } },
+    });
+    if (status !== 200) throw new Error(`公司商机关联读取 HTTP ${status}`);
+    if (data.items.length !== 1) continue;
+    const id = cleanReference(data.items[0].ref.id);
+    const ids = opportunitiesByOrg.get(id) ?? [];
+    ids.push(opportunity.id);
+    opportunitiesByOrg.set(id, ids);
+  }
   const projects = (projsRes.items ?? []).map(p => ({
     id: p.ref.id,
     name: p.properties.name,
@@ -921,12 +968,18 @@ async function loadCompanyContext(client) {
       dueAt: c.properties.dueAt ?? null,
     }));
 
+  const sourceSchedules = new Map(schedulesRes.items.map(item => [item.ref.id, item.properties]));
   return {
     organizations,
     opportunities,
+    opportunitiesByOrg,
+    organizationsSource: orgsRes.items,
     projects,
     commitments,
-    existingSchedules: existingSchedulesRes?.items ?? [],
+    existingSchedules: (existingSchedulesRes?.items ?? []).map(item => ({
+      ...item,
+      sourceProperties: sourceSchedules.get(item.id) ?? {},
+    })),
     orgById: new Map(organizations.map(o => [o.id, o])),
     oppById: new Map(opportunities.map(o => [o.id, o])),
     projById: new Map(projects.map(p => [p.id, p])),
@@ -1111,19 +1164,11 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
     if (!startAt) continue;
     const endAt = formatBeijingIso(Date.parse(startAt) + 3600_000);
 
-    let matchedOrg = null;
-    for (const org of companyContext.organizations) {
-      if (org.orgRole === 'internal') continue;
-      const names = (org.names ?? organizationNames(org)).filter(n => typeof n === 'string' && n.length >= 2);
-      if (names.some(n => combined.includes(n))) {
-        matchedOrg = org;
-        break;
-      }
-    }
-    let matchedOpp = null;
-    if (matchedOrg) {
-      matchedOpp = companyContext.opportunities.find(o => o.name.includes(matchedOrg.name)) ?? null;
-    }
+    const orgMatches = companyContext.organizations.filter(org => org.orgRole !== 'internal' &&
+      (org.names ?? organizationNames(org)).some(name => name.trim().length >= 2 && combined.toLowerCase().includes(name.trim().toLowerCase())));
+    const matchedOrg = orgMatches.length === 1 ? orgMatches[0] : null;
+    const oppMatches = matchedOrg ? companyContext.opportunities.filter(o => o.name.includes(matchedOrg.name)) : [];
+    const matchedOpp = oppMatches.length === 1 ? oppMatches[0] : null;
     let matchedProj = null;
     for (const proj of companyContext.projects) {
       if (proj.name.length >= 2 && combined.includes(proj.name)) {
@@ -1133,7 +1178,7 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
     }
 
     const isPersonal = !matchedOrg && !matchedProj && PERSONAL_BOOKING_HINT_RE.test(combined);
-    const isCompany = Boolean(matchedOrg || matchedProj || (!isPersonal && COMPANY_BUSINESS_HINT_RE.test(combined)));
+    const isCompany = Boolean(orgMatches.length || matchedProj || (!isPersonal && COMPANY_BUSINESS_HINT_RE.test(combined)));
     if (!isPersonal && !isCompany) continue;
 
     if (isCompany) {
@@ -1162,6 +1207,10 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
         sourceChannel: c.channel,
         organizationId: matchedOrg?.id ?? null,
         opportunityId: matchedOpp?.id ?? null,
+        relationshipIssues: [
+          ...(orgMatches.length > 1 ? [{ field: 'matchedOrganizationId', reason: 'ambiguous_organization', candidateIds: orgMatches.map(item => item.id).sort() }] : []),
+          ...(oppMatches.length > 1 ? [{ field: 'matchedOpportunityId', reason: 'ambiguous_opportunity', candidateIds: oppMatches.map(item => item.id).sort() }] : []),
+        ],
         projectId: matchedProj?.id ?? null,
         commitmentId: null,
         confidence: matchedOrg ? 88 : 76,
@@ -1208,7 +1257,12 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
   const ignoredEvents = [];
   const seenDedupeKeys = new Set();
   const seenMutationTargets = new Set();
-  const agendaById = new Map((agendaEvents ?? []).map(e => [e.eventId, e]));
+  const agendaById = new Map();
+  for (const event of agendaEvents ?? []) {
+    const candidates = agendaById.get(event.eventId) ?? new Map();
+    candidates.set(calendarIdentityKey(calendarIdentity(event)), event);
+    agendaById.set(event.eventId, candidates);
+  }
 
   for (const item of rawEvents ?? []) {
     if (!item || typeof item !== 'object') continue;
@@ -1233,12 +1287,18 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
     // Handle CANCEL or RESCHEDULE mutations against an exact existing Feishu Calendar eventId
     if (operation === 'cancel' || operation === 'reschedule') {
       const targetId = String(item.targetCalendarEventId ?? '').trim();
-      const targetEvent = agendaById.get(targetId);
+      const targets = agendaById.get(targetId);
+      if (targets?.size > 1) {
+        ignoredEvents.push({ reason: 'ambiguous_calendar_event_id', targetCalendarEventId: targetId,
+          calendarIds: [...targets.values()].map(event => event.calendarId).sort() });
+        continue;
+      }
+      const targetEvent = targets?.values().next().value;
       if (!targetEvent) {
         ignoredEvents.push({ reason: `unknown_targetCalendarEventId(${targetId})`, title: item.title ?? '' });
         continue;
       }
-      const mutKey = `${operation}:${targetId}`;
+      const mutKey = JSON.stringify([operation, targetEvent.calendarId, targetId]);
       if (seenMutationTargets.has(mutKey)) continue;
       seenMutationTargets.add(mutKey);
 
@@ -1265,7 +1325,7 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
         operation,
         scope,
         targetCalendarEventId: targetId,
-        targetCalendarId: targetEvent.calendarId || DEFAULT_CALENDAR_ID,
+        targetCalendarId: targetEvent.calendarId,
         targetSummary: targetEvent.summary,
         targetStartAt: targetEvent.startAt,
         title,
@@ -1313,12 +1373,9 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
 
     if (scope === 'company') {
       const eventKind = COMPANY_EVENT_KINDS.has(item.eventKind) ? item.eventKind : 'client_meeting';
-      const organizationId = item.organizationId && companyContext.orgById.has(item.organizationId)
-        ? item.organizationId
-        : null;
-      const opportunityId = item.opportunityId && companyContext.oppById.has(item.opportunityId)
-        ? item.opportunityId
-        : null;
+      const match = matchScheduleRelationships(`${title} ${notes ?? ''}`, companyContext.organizationsSource, companyContext.opportunitiesByOrg);
+      const organizationId = match.organizationId ?? null;
+      const opportunityId = match.opportunityId ?? null;
       const projectId = item.projectId && companyContext.projById.has(item.projectId)
         ? item.projectId
         : null;
@@ -1342,6 +1399,7 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
         opportunityId,
         projectId,
         commitmentId,
+        relationshipIssues: match.issues,
         confidence,
         reason,
       });
@@ -1464,7 +1522,113 @@ function parseArgs(argv) {
   return opts;
 }
 
+function matchCompanyCalendar(candidate, agendaEvents, calendarId) {
+  const eligible = agendaEvents.filter(event => event.eventId && event.calendarId && event.status !== 'cancelled' &&
+    (calendarId === DEFAULT_CALENDAR_ID || event.calendarId === calendarId));
+  const marked = eligible.filter(event => event.description.includes(`去重键：\`${candidate.dedupeKey}\``));
+  const matches = marked.length ? marked : eligible.filter(event => findMatchingFeishuEvent(candidate, [event], null));
+  const unique = new Map(matches.map(event => [calendarIdentityKey(calendarIdentity(event)), event]));
+  if (unique.size > 1 || (unique.size === 1 && matches.some(event =>
+    JSON.stringify(event) !== JSON.stringify(unique.values().next().value)))) return {
+    issue: { reason: 'ambiguous_calendar_match', candidates: [...unique.keys()].sort().map(key => JSON.parse(key)) },
+  };
+  return { event: unique.values().next().value };
+}
+
+async function recordCompanySchedule(client, candidate, id, existing, matched) {
+  if (existing && !matched) return { ref: existing.ref, properties: existing.sourceProperties, revision: existing.revision };
+  if (existing && existing.sourceProperties.externalCalendarEventId) {
+    return { ref: existing.ref, properties: existing.sourceProperties, revision: existing.revision };
+  }
+  if (scanSensitiveLeakage([candidate.title, candidate.location, candidate.notes].filter(Boolean).join(' ')).length) {
+    throw new Error('公司日程包含未脱敏敏感信息');
+  }
+  return client.indexSchedule(compact({
+    id, name: candidate.title, eventKind: candidate.eventKind, status: existing?.status ?? 'confirmed',
+    startAt: candidate.startAt, endAt: candidate.endAt, sourceChannel: candidate.sourceChannel,
+    location: candidate.location, agendaSummary: candidate.notes, dataScope: 'company_internal',
+    calendarSyncState: existing?.calendarSyncState ?? 'pending', dedupeKey: existing?.dedupeKey ?? candidate.dedupeKey,
+    ownerPersonId: existing?.sourceProperties.ownerPersonId || DEFAULT_OWNER_PERSON_ID,
+    matchedOrganizationId: candidate.organizationId ?? existing?.sourceProperties.matchedOrganizationId,
+    matchedOpportunityId: candidate.opportunityId ?? existing?.sourceProperties.matchedOpportunityId,
+    relationshipReview: candidate.relationshipIssues?.length ? JSON.stringify(candidate.relationshipIssues) : undefined,
+    sourceSystem: existing?.sourceProperties.sourceSystem ?? candidate.sourceChannel,
+    sourceId: existing?.sourceProperties.sourceId ?? candidate.dedupeKey,
+    sourceVersion: createHash('sha256').update(JSON.stringify(candidate)).digest('hex'),
+    occurredAt: candidate.startAt, confirmationState: 'provisional',
+  }));
+}
+
+async function applyCompanySchedule(client, recorded, candidate, match, companyContext, opts) {
+  const { ref: scheduleEvent, properties, revision } = recorded;
+  const identity = match && calendarIdentity(match);
+  const calendar = identity && properties.status !== 'completed' && properties.status !== 'cancelled' &&
+    (!properties.externalCalendarEventId || !properties.externalCalendarId)
+    ? { calendarId: identity.calendarId, eventId: identity.eventId } : undefined;
+  const project = candidate.projectId ? { type: 'Project', id: candidate.projectId } : undefined;
+  const commitment = candidate.commitmentId ? { type: 'Commitment', id: candidate.commitmentId } : undefined;
+  if (calendar || project || commitment) {
+    const key = createHash('sha256').update(JSON.stringify([scheduleEvent.id, revision, calendar, project, commitment])).digest('hex');
+    await client.applyAction('RecordScheduleObservation', `schedule-observe-${key}`, compact({
+      scheduleEvent, expectedRevision: revision, calendar, project, commitment,
+    }));
+  }
+  if (calendar) return {
+    calendarAction: properties.calendarSyncState === 'synced' ? 'already_synced' : 'linked_existing_feishu_event',
+    externalCalendarEventId: calendar.eventId,
+  };
+  if (properties.status === 'cancelled' || properties.status === 'completed' || properties.calendarSyncState === 'synced') {
+    return { calendarAction: 'already_synced', externalCalendarEventId: properties.externalCalendarEventId ?? null };
+  }
+  if (properties.externalCalendarEventId) {
+    return { calendarAction: 'pending_review', externalCalendarEventId: properties.externalCalendarEventId, issue: { reason: 'calendar_binding_unverified' } };
+  }
+  if (opts.skipCalendarWrite) return { calendarAction: 'skipped_calendar_write' };
+
+  const dispatchDedupe = `cal-create-${properties.dedupeKey ?? candidate.dedupeKey}`;
+  const prior = await client.queryAll('ExternalDispatch', { dedupeKey: dispatchDedupe });
+  if (prior.forbidden) throw new Error('无法确认已有日历派发');
+  if (prior.items.length > 1) throw new Error('同一去重键存在多个日历派发，待确认');
+  if (prior.items.length) {
+    const [item] = prior.items;
+    if (item.properties.status === 'failed') return {
+      calendarAction: 'pending_review', dispatchId: item.ref.id, issue: { reason: 'calendar_dispatch_failed' },
+    };
+    return { calendarAction: 'calendar_dispatch_exists', dispatchId: item.ref.id };
+  }
+  const dispatch = await client.applyAction(
+    'RequestSelfExternalAction',
+    `sched-act-${dispatchDedupe}`,
+    compact({
+      dedupeKey: dispatchDedupe,
+      name: `创建飞书公司日程：${candidate.title}`.slice(0, 120),
+      connector: 'feishu_calendar',
+      operation: 'calendar_create',
+      targetSummary: `${candidate.calendarSummary} (${candidate.startAt} ~ ${candidate.endAt})`.slice(0, 200),
+      payloadJson: JSON.stringify({
+        calendarId: opts.calendarId,
+        summary: candidate.calendarSummary,
+        startAt: candidate.startAt,
+        endAt: candidate.endAt,
+        description: buildCompanyCalendarDescription({ ...candidate, dedupeKey: properties.dedupeKey }, scheduleEvent.id, companyContext),
+      }),
+      ownerPerson: { type: 'Person', id: properties.ownerPersonId || DEFAULT_OWNER_PERSON_ID },
+      dataScope: properties.dataScope ?? 'company_internal',
+      organization: candidate.organizationId ? { type: 'Organization', id: candidate.organizationId } : undefined,
+      opportunity: candidate.opportunityId ? { type: 'Opportunity', id: candidate.opportunityId } : undefined,
+      project,
+      scheduleEvent,
+      sourceSystem: candidate.sourceChannel,
+      sourceId: properties.dedupeKey,
+      occurredAt: candidate.startAt,
+      confirmationState: 'confirmed',
+    }),
+  );
+  return { calendarAction: 'dispatched_feishu_create_action', dispatchId: dispatch.id };
+}
+
 export async function runScheduleSync(opts) {
+  opts = { ...opts, calendarId: opts.calendarId ?? DEFAULT_CALENDAR_ID };
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const startDate = new Date(nowDate.getTime() - opts.hours * 3600_000);
   const lookaheadDays = opts.lookaheadDays ?? DEFAULT_AGENDA_LOOKAHEAD_DAYS;
@@ -1481,7 +1645,7 @@ export async function runScheduleSync(opts) {
   // 1. Load live company Ontology context + 30-day Feishu Primary Calendar baseline + PersonalLife Ontology context
   const [companyContext, feishuAgendaRes, personalContext] = await Promise.all([
     loadCompanyContext(ontologyClient),
-    fetchFeishuAgenda(nowDate, lookaheadDays),
+    fetchFeishuAgenda(nowDate, lookaheadDays, opts.calendarId),
     loadPersonalContext(personalClient),
   ]);
   const agendaEvents = [...(feishuAgendaRes.events ?? [])];
@@ -1559,150 +1723,84 @@ export async function runScheduleSync(opts) {
     ignoredEvents,
   } = sanitizeAndSplitExtractedEvents(classification.events, companyContext, agendaEvents);
 
-  // 5A. Process COMPANY Creates -> MDNCompany ScheduleEvent + RequestSelfExternalAction(feishu_calendar/calendar_create)
+  // 5A. 新建或匹配公司日程。来源 Indexing 成功后才允许提交日历 Action。
   const companyResults = [];
-  const existingScheduleByDedupe = new Map(
-    companyContext.existingSchedules.map(s => [s.dedupeKey, s]),
-  );
-  const existingScheduleByCalId = new Map(
-    companyContext.existingSchedules
-      .filter(s => s.externalCalendarEventId)
-      .map(s => [s.externalCalendarEventId, s]),
-  );
+  const calendarIndex = buildCalendarIndex(companyContext.existingSchedules, agendaEvents);
+  const processedScheduleIds = new Set();
+  const byDedupe = new Map();
+  for (const row of companyContext.existingSchedules) {
+    const rows = byDedupe.get(row.dedupeKey) ?? [];
+    rows.push(row);
+    byDedupe.set(row.dedupeKey, rows);
+  }
+  const existingScheduleByCalId = new Map();
+  for (const event of agendaEvents) {
+    if (!event.calendarId || !event.eventId) continue;
+    const identity = calendarIdentity(event);
+    existingScheduleByCalId.set(calendarIdentityKey(identity), calendarIndex.resolve(identity, event.description));
+  }
 
   for (const ev of companyEvents) {
-    const existingObj = existingScheduleByDedupe.get(ev.dedupeKey) ?? null;
-    const matchedCal = findMatchingFeishuEvent(ev, agendaEvents, ev.dedupeKey);
-    const scheduleEventId = `evt-${ev.dedupeKey}`.slice(0, 80);
-
+    const prior = byDedupe.get(ev.dedupeKey) ?? [];
+    const matching = matchCompanyCalendar(ev, agendaEvents, opts.calendarId);
+    const { event } = matching;
+    const identity = event && calendarIdentity(event);
+    const calendar = identity && calendarIndex.resolve(identity, event.description);
+    const existing = prior[0] ?? calendar?.row;
+    const previousIdentity = existing?.externalCalendarEventId ? calendarIdentity(existing) : null;
+    const bindingConflict = identity && previousIdentity &&
+      (previousIdentity.eventId !== identity.eventId || previousIdentity.provider !== identity.provider ||
+        (previousIdentity.calendarId && previousIdentity.calendarId !== identity.calendarId));
+    const issue = matching.issue ?? calendar?.issue ?? (bindingConflict ? { reason: 'calendar_binding_conflict', ...identity } : undefined) ??
+      (prior.length > 1 || (prior[0] && calendar?.row && prior[0].id !== calendar.row.id) || calendarIndex.blocked.has(existing?.id)
+        ? { reason: 'ambiguous_schedule_identity', scheduleIds: [...new Set([...prior.map(row => row.id), calendar?.row?.id].filter(Boolean))].sort() }
+        : feishuAgendaRes.status !== 'ok' ? { reason: 'calendar_snapshot_unavailable' } : undefined);
+    const id = existing?.id ?? (identity ? calendarScheduleId(identity) : `evt-${ev.dedupeKey}`.slice(0, 80));
+    for (const item of [...prior, calendar?.row].filter(Boolean)) processedScheduleIds.add(item.id);
+    if (issue) {
+      companyResults.push({ operation: 'create', scheduleEventId: existing?.id, dedupeKey: ev.dedupeKey, calendarAction: 'pending_review', issue });
+      continue;
+    }
+    const result = {
+      operation: 'create', scheduleEventId: id, calendarSummary: ev.calendarSummary, startAt: ev.startAt, endAt: ev.endAt,
+      organizationId: ev.organizationId, opportunityId: ev.opportunityId, projectId: ev.projectId, commitmentId: ev.commitmentId,
+      dedupeKey: ev.dedupeKey, externalCalendarEventId: identity?.eventId ?? existing?.externalCalendarEventId ?? null,
+    };
     if (opts.mode === 'dry-run') {
       companyResults.push({
-        operation: 'create',
-        action: existingObj ? 'already_in_ontology' : 'would_record_company_schedule',
-        calendarAction: matchedCal
-          ? 'already_on_feishu_calendar'
-          : 'would_dispatch_feishu_create_action',
-        scheduleEventId,
-        calendarSummary: ev.calendarSummary,
-        startAt: ev.startAt,
-        endAt: ev.endAt,
-        organizationId: ev.organizationId,
-        opportunityId: ev.opportunityId,
-        projectId: ev.projectId,
-        commitmentId: ev.commitmentId,
-        existingCalendarEventId: matchedCal?.eventId ?? existingObj?.externalCalendarEventId ?? null,
-        dedupeKey: ev.dedupeKey,
+        ...result,
+        action: existing ? 'already_in_ontology' : 'would_record_company_schedule',
+        calendarAction: event ? 'already_on_feishu_calendar' : 'would_dispatch_feishu_create_action',
       });
       continue;
     }
-
-    const recordedRef = await ontologyClient.applyAction(
-      'RecordCompanyScheduleEvent',
-      `sched-rec-${ev.dedupeKey}`,
-      compact({
-        dedupeKey: ev.dedupeKey,
-        name: ev.title,
-        eventKind: ev.eventKind,
-        startAt: ev.startAt,
-        endAt: ev.endAt,
-        sourceChannel: ev.sourceChannel,
-        ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
-        status: 'confirmed',
-        location: ev.location,
-        agendaSummary: ev.notes,
-        dataScope: 'company_internal',
-        organization: ev.organizationId ? { type: 'Organization', id: ev.organizationId } : undefined,
-        opportunity: ev.opportunityId ? { type: 'Opportunity', id: ev.opportunityId } : undefined,
-        project: ev.projectId ? { type: 'Project', id: ev.projectId } : undefined,
-        commitment: ev.commitmentId ? { type: 'Commitment', id: ev.commitmentId } : undefined,
-        sourceSystem: ev.sourceChannel,
-        sourceId: ev.dedupeKey,
-        occurredAt: ev.startAt,
-        confirmationState: 'provisional',
-      }),
-    );
-
-    const latestList = await ontologyClient.evaluateFunction('ListUpcomingCompanySchedules', {
-      includeCancelled: true,
-    });
-    const currentRow = (latestList.items ?? []).find(x => x.id === recordedRef.id);
-    const calendarEventId = currentRow?.externalCalendarEventId ?? matchedCal?.eventId ?? null;
-    let calendarAction = 'already_synced';
-    let dispatchId = null;
-
-    if (currentRow && currentRow.calendarSyncState !== 'synced') {
-      if (calendarEventId) {
-        calendarAction = 'linked_existing_feishu_event';
-        await ontologyClient.applyAction(
-          'MarkScheduleEventSynced',
-          `sched-sync-${ev.dedupeKey}-${currentRow.revision}`,
-          {
-            scheduleEvent: recordedRef,
-            expectedRevision: currentRow.revision,
-            externalCalendarProvider: 'feishu_primary',
-            externalCalendarEventId: calendarEventId,
-            calendarSyncState: 'synced',
-          },
-        );
-      } else if (!opts.skipCalendarWrite) {
-        const dispatchDedupe = `cal-create-${ev.dedupeKey}`;
-        const dispatchRef = await ontologyClient.applyAction(
-          'RequestSelfExternalAction',
-          `sched-act-${dispatchDedupe}`,
-          compact({
-            dedupeKey: dispatchDedupe,
-            name: `创建飞书公司日程：${ev.title}`.slice(0, 120),
-            connector: 'feishu_calendar',
-            operation: 'calendar_create',
-            targetSummary: `${ev.calendarSummary} (${ev.startAt} ~ ${ev.endAt})`.slice(0, 200),
-            payloadJson: JSON.stringify({
-              calendarId: opts.calendarId,
-              summary: ev.calendarSummary,
-              startAt: ev.startAt,
-              endAt: ev.endAt,
-              description: buildCompanyCalendarDescription(ev, recordedRef.id, companyContext),
-            }),
-            ownerPerson: { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
-            dataScope: 'company_internal',
-            organization: ev.organizationId ? { type: 'Organization', id: ev.organizationId } : undefined,
-            opportunity: ev.opportunityId ? { type: 'Opportunity', id: ev.opportunityId } : undefined,
-            project: ev.projectId ? { type: 'Project', id: ev.projectId } : undefined,
-            scheduleEvent: recordedRef,
-            sourceSystem: ev.sourceChannel,
-            sourceId: ev.dedupeKey,
-            occurredAt: ev.startAt,
-            confirmationState: 'confirmed',
-          }),
-        );
-        dispatchId = dispatchRef.id;
-        calendarAction = 'dispatched_feishu_create_action';
-      } else {
-        calendarAction = 'skipped_calendar_write';
-      }
+    if (companyResults.some(item => item.scheduleEventId === id)) continue;
+    const recorded = await recordCompanySchedule(ontologyClient, ev, id, existing, event);
+    processedScheduleIds.add(id);
+    const applied = await applyCompanySchedule(ontologyClient, recorded, ev, event, companyContext, opts);
+    if (identity && applied.externalCalendarEventId === identity.eventId) {
+      const updated = await ontologyClient.service('read_object', { object: recorded.ref });
+      existingScheduleByCalId.set(calendarIdentityKey(identity), {
+        row: { ...updated.properties, ref: updated.ref, revision: updated.revision },
+      });
     }
-
     companyResults.push({
-      operation: 'create',
-      action: existingObj ? 'enriched_existing_company_schedule' : 'recorded_company_schedule',
-      calendarAction,
-      scheduleEventId: recordedRef.id,
-      dispatchId,
-      calendarSummary: ev.calendarSummary,
-      externalCalendarEventId: calendarEventId,
-      startAt: ev.startAt,
-      endAt: ev.endAt,
-      organizationId: ev.organizationId,
-      opportunityId: ev.opportunityId,
-      projectId: ev.projectId,
-      commitmentId: ev.commitmentId,
-      dedupeKey: ev.dedupeKey,
+      ...result, action: existing ? 'enriched_existing_company_schedule' : 'recorded_company_schedule', ...applied,
     });
   }
 
   // 5B. Process COMPANY Mutations (Cancel / Reschedule) via RequestSelfExternalAction
   const companyMutationResults = [];
   for (const mut of companyMutations) {
-    const linkedRow = existingScheduleByCalId.get(mut.targetCalendarEventId) ?? null;
+    const identity = calendarIdentity({ eventId: mut.targetCalendarEventId, calendarId: mut.targetCalendarId });
+    const binding = existingScheduleByCalId.get(calendarIdentityKey(identity));
+    if (binding?.issue || !identity.calendarId || feishuAgendaRes.status !== 'ok') {
+      const issue = binding?.issue ?? { reason: 'calendar_identity_unverified' };
+      companyMutationResults.push({ operation: mut.operation, targetCalendarEventId: identity.eventId, calendarAction: 'pending_review', issue });
+      continue;
+    }
+    const linkedRow = binding?.row ?? null;
+    if (linkedRow) processedScheduleIds.add(linkedRow.id);
     if (opts.mode === 'dry-run') {
       companyMutationResults.push({
         operation: mut.operation,
@@ -1724,7 +1822,7 @@ export async function runScheduleSync(opts) {
     let calendarAction = 'skipped_calendar_write';
     let dispatchId = null;
     const plannedActions = planScheduleMutationActions(mut, linkedRow, {
-      calendarId: opts.calendarId,
+      calendarId: identity.calendarId || opts.calendarId,
       skipCalendarWrite: opts.skipCalendarWrite,
       nowDate,
     });
@@ -1756,91 +1854,31 @@ export async function runScheduleSync(opts) {
     });
   }
 
-  // 5C. Sync any pre-existing Ontology ScheduleEvent with calendarSyncState === 'pending' via Action
-  const processedCompanyDedupeKeys = new Set(companyEvents.map(e => e.dedupeKey));
+  // 5C. 补登已有待同步日程，复用同一匹配、绑定与派发路径。
   const backlogSynced = [];
   for (const row of companyContext.existingSchedules) {
-    if (row.calendarSyncState !== 'pending' || row.status === 'cancelled') continue;
-    if (processedCompanyDedupeKeys.has(row.dedupeKey)) continue;
-
-    const syntheticEv = {
-      scope: 'company',
-      dedupeKey: row.dedupeKey,
-      title: row.name,
-      calendarSummary: `[公司] ${row.name}`,
-      eventKind: row.eventKind,
-      startAt: normalizeBeijingIso(row.startAt) ?? row.startAt,
-      endAt: normalizeBeijingIso(row.endAt) ?? row.endAt,
-      location: row.location,
-      notes: row.agendaSummary,
-      sourceChannel: row.sourceChannel,
-      organizationId: row.organizationId,
-      opportunityId: row.opportunityId,
-      projectId: row.projectId,
-      commitmentId: row.commitmentId,
+    if (row.calendarSyncState !== 'pending' || row.status === 'cancelled' || processedScheduleIds.has(row.id)) continue;
+    const candidate = {
+      dedupeKey: row.dedupeKey, title: row.name, calendarSummary: `[公司] ${row.name}`, eventKind: row.eventKind,
+      startAt: normalizeBeijingIso(row.startAt) ?? row.startAt, endAt: normalizeBeijingIso(row.endAt) ?? row.endAt,
+      location: row.location, notes: row.agendaSummary, sourceChannel: row.sourceChannel,
+      organizationId: row.organizationId, opportunityId: row.opportunityId, projectId: row.projectId, commitmentId: row.commitmentId,
     };
-    const matchedCal = findMatchingFeishuEvent(syntheticEv, agendaEvents, row.dedupeKey);
-    if (opts.mode === 'dry-run') {
-      backlogSynced.push({
-        scheduleEventId: row.id,
-        calendarAction: matchedCal ? 'would_link_existing' : 'would_dispatch_feishu_create_action',
-        calendarSummary: syntheticEv.calendarSummary,
-      });
+    const matching = matchCompanyCalendar(candidate, agendaEvents, opts.calendarId);
+    const matched = matching.event && calendarIndex.resolve(calendarIdentity(matching.event), matching.event.description);
+    const issue = matching.issue ?? matched?.issue ??
+      (calendarIndex.blocked.has(row.id) || (matched?.row && matched.row.id !== row.id) || byDedupe.get(row.dedupeKey)?.length > 1
+        ? { reason: 'ambiguous_schedule_identity', scheduleIds: [row.id, matched?.row?.id].filter(Boolean).sort() }
+        : feishuAgendaRes.status !== 'ok' ? { reason: 'calendar_snapshot_unavailable' } : undefined);
+    if (issue) {
+      backlogSynced.push({ scheduleEventId: row.id, calendarAction: 'pending_review', issue });
       continue;
     }
-    if (matchedCal?.eventId) {
-      await ontologyClient.applyAction(
-        'MarkScheduleEventSynced',
-        `sched-backlog-sync-${row.id}-${row.revision}`,
-        {
-          scheduleEvent: row.ref,
-          expectedRevision: row.revision,
-          externalCalendarProvider: 'feishu_primary',
-          externalCalendarEventId: matchedCal.eventId,
-          calendarSyncState: 'synced',
-        },
-      );
-      backlogSynced.push({
-        scheduleEventId: row.id,
-        calendarAction: 'linked_existing_feishu_event',
-        externalCalendarEventId: matchedCal.eventId,
-      });
-    } else if (!opts.skipCalendarWrite) {
-      const dispatchDedupe = `cal-create-${row.dedupeKey}`;
-      const dispatchRef = await ontologyClient.applyAction(
-        'RequestSelfExternalAction',
-        `sched-backlog-act-${dispatchDedupe}`,
-        compact({
-          dedupeKey: dispatchDedupe,
-          name: `创建飞书公司日程：${row.name}`.slice(0, 120),
-          connector: 'feishu_calendar',
-          operation: 'calendar_create',
-          targetSummary: `${syntheticEv.calendarSummary} (${syntheticEv.startAt} ~ ${syntheticEv.endAt})`.slice(0, 200),
-          payloadJson: JSON.stringify({
-            calendarId: opts.calendarId,
-            summary: syntheticEv.calendarSummary,
-            startAt: syntheticEv.startAt,
-            endAt: syntheticEv.endAt,
-            description: buildCompanyCalendarDescription(syntheticEv, row.id, companyContext),
-          }),
-          ownerPerson: row.ownerPersonRef ?? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
-          dataScope: row.dataScope ?? 'company_internal',
-          organization: row.organizationId ? { type: 'Organization', id: row.organizationId } : undefined,
-          opportunity: row.opportunityId ? { type: 'Opportunity', id: row.opportunityId } : undefined,
-          project: row.projectId ? { type: 'Project', id: row.projectId } : undefined,
-          scheduleEvent: row.ref,
-          sourceSystem: row.sourceChannel,
-          sourceId: row.dedupeKey,
-          occurredAt: syntheticEv.startAt,
-          confirmationState: 'confirmed',
-        }),
-      );
-      backlogSynced.push({
-        scheduleEventId: row.id,
-        dispatchId: dispatchRef.id,
-        calendarAction: 'dispatched_feishu_create_action',
-      });
-    }
+    const result = opts.mode === 'dry-run'
+      ? { calendarAction: matching.event ? 'would_link_existing' : 'would_dispatch_feishu_create_action' }
+      : await applyCompanySchedule(ontologyClient, { ref: row.ref, properties: row.sourceProperties, revision: row.revision },
+        candidate, matching.event, companyContext, opts);
+    backlogSynced.push({ scheduleEventId: row.id, calendarSummary: candidate.calendarSummary, ...result });
   }
 
   // 6A. Process PERSONAL Creates -> Strictly Independent PersonalLife Ontology (Port 4781, personal_v010)

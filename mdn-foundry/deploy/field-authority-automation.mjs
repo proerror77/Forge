@@ -29,10 +29,17 @@ export const FIELD_AUTHORITY_WORKFLOWS = triggers.map(({ type, watch }) => ({
   }],
 }));
 
-export const FIELD_AUTHORITY_AUTOMATE_RULES = triggers.map(({ type, slug, watch }) => ({
+const onModified = properties => ({ watch: [{ path: [], properties }], includeAdded: true });
+export const PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES = triggers.map(({ type, slug, watch }) => ({
   name: `rule-reconcile-${slug}-links`,
   enabled: true,
   workflowName: workflowName(type),
   query: { type },
-  ...(watch && { onModified: { watch: [{ path: [], properties: watch }], includeAdded: true } }),
+  ...(watch && { onModified: onModified(watch) }),
+}));
+
+export const FIELD_AUTHORITY_AUTOMATE_RULES = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.map(rule => ({
+  ...rule,
+  ...(rule.onModified && { onModified: onModified([...rule.onModified.watch[0].properties, 'relationshipReview']) }),
+  ...(rule.query.type === 'Organization' && { onModified: onModified(['confirmationState']) }),
 }));
