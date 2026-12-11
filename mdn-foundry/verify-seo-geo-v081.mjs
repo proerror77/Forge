@@ -25,6 +25,8 @@
  *   5. field-authority-policies-accepted: deploy/apply-field-authority.mjs 的 --apply 步骤在合成库上执行；
  *      引擎接受 8 个类型的推导策略，CRM 组织 name 上的旧人工值在来源重新提交同一行后让位于 CRM，
  *      legalName 的人工值保留；对账规则保存成功，存量行程按 ID 补全链接并列出未解析的 ID。
+ *   6. field-authority-crm-sync-identity: CRM 同步身份（clientId crm-sync-ingest）经真实网关和引擎
+ *      创建 CRM 商机并更新金额，不能改 MDN 负责的下一步；操作者不能改金额，能改下一步。
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -169,6 +171,8 @@ try {
   const principals = new Map([
     ['operator', { owner, scopes: writeScopes, clientId: 'sonic-operator' }],
     ['reviewer', { owner: reviewerOwner, scopes: ['ontology:read', 'ontology:write'], clientId: 'sonic-operator-reviewer' }],
+    // 字段权威按 clientId 认出 CRM 同步；授权与操作者相同。
+    ['crm-sync', { owner, scopes: writeScopes, clientId: 'crm-sync-ingest' }],
   ]);
 
   process.env.FOUNDRY_PIPELINE_INPUT_ROOTS = `${csvDir}:${failCsvDir}`;
@@ -849,6 +853,42 @@ try {
     reconciled: faApply.reconciled,
     unresolved: faApply.unresolved.length,
     automation: faApply.automation,
+  };
+
+  // -------------------------------------------------------------------------
+  // 6. field-authority-crm-sync-identity：守卫按函数上下文里的 clientId 认出 CRM 同步
+  // -------------------------------------------------------------------------
+  const crmSyncOpp = await ok(action('RecordOpportunity', 'fa-crm-sync-create', {
+    id: 'opp-fa-crm-sync', name: '字段权威 CRM 同步商机', stage: 'lead', ownerPerson: sonic, organization: clientOrg,
+    opportunityType: 'sales', amount: 1000, currency: 'CNY', nextAction: '首次沟通',
+    sourceSystem: 'operation_forge_crm', sourceId: 'fa-crm-sync-1', confirmationState: 'confirmed',
+  }, 'crm-sync'));
+  const readCrmSyncOpp = async () => (await query({ type: 'Opportunity', where: { id: crmSyncOpp.id } }))[0];
+  let crmSyncRev = (await readCrmSyncOpp()).revision;
+  const operatorAmount = await action('UpdateOpportunityDetails', 'fa-crm-sync-operator-amount', {
+    opportunity: crmSyncOpp, expectedRevision: crmSyncRev, amount: 2000,
+  });
+  assert(operatorAmount.status >= 400, `操作者不能改 CRM 商机的金额，实际 HTTP ${operatorAmount.status}`);
+  await ok(action('UpdateOpportunityDetails', 'fa-crm-sync-amount', {
+    opportunity: crmSyncOpp, expectedRevision: crmSyncRev, amount: 2000,
+  }, 'crm-sync'));
+  crmSyncRev = (await readCrmSyncOpp()).revision;
+  const crmSyncNextAction = await action('UpdateOpportunityDetails', 'fa-crm-sync-next-action', {
+    opportunity: crmSyncOpp, expectedRevision: crmSyncRev, nextAction: '同步改的下一步',
+  }, 'crm-sync');
+  assert(crmSyncNextAction.status >= 400, `CRM 同步不能改 MDN 负责的下一步，实际 HTTP ${crmSyncNextAction.status}`);
+  await ok(action('UpdateOpportunityDetails', 'fa-crm-sync-operator-next-action', {
+    opportunity: crmSyncOpp, expectedRevision: crmSyncRev, nextAction: 'MDN 安排的下一步',
+  }));
+  const crmSyncFinal = await readCrmSyncOpp();
+  assert.equal(crmSyncFinal.properties.amount, 2000);
+  assert.equal(crmSyncFinal.properties.nextAction, 'MDN 安排的下一步');
+  summary.fieldAuthorityCrmSyncIdentity = {
+    created: crmSyncOpp.id,
+    operatorAmountStatus: operatorAmount.status,
+    amountAfterCrmSync: crmSyncFinal.properties.amount,
+    crmSyncNextActionStatus: crmSyncNextAction.status,
+    nextActionAfterOperator: crmSyncFinal.properties.nextAction,
   };
 
   console.log(JSON.stringify({ status: 'PASSED', summary }, null, 2));
