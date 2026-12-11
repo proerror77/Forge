@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { briefEvidenceText } from '../implementation.mjs';
 import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
 import { organizationNames } from './organization-names.mjs';
 
@@ -116,7 +117,7 @@ if (CONFIRM_ORG_ID) {
   const painPoints = [
     EXPLICIT_TOPIC ? `会议/需求主题：${EXPLICIT_TOPIC}` : '',
     opp?.nextAction ? `商机下一步：${opp.nextAction}` : '',
-    ...(brief.recentEvidence ?? []).slice(0, 3).map(e => `${e.name}：${e.notes}`),
+    ...(brief.recentEvidence ?? []).slice(0, 3).map(e => `${e.name}：${briefEvidenceText(e)}`),
   ].filter(Boolean).join('\n').slice(0, 3500) || `为 ${orgName} 定制会议演示简报与 Operation Front 方案 Pitch Deck`;
 
   const plan = {

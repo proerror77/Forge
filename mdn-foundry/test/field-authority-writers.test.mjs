@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { register } from '../implementation.mjs';
 import { makeFakeContext } from './fake-graph.mjs';
 
@@ -38,6 +46,69 @@ test('会后跟进写入 followThroughSummary，不改 notes', async () => {
   assert.equal(evidence.notes, '原始纪要');
   assert.equal(evidence.followThroughSummary, '下周发方案');
   assert.equal(evidence.meetingFollowThroughStatus, 'proposed');
+});
+
+test('会前简报与会后上下文读取独立摘要并兼容历史纪要', async () => {
+  const org = organization('org-brief', { name: '测试组织' });
+  const rows = [
+    minutesEvidence('ev-min-current'),
+    minutesEvidence('ev-min-short', { name: '近期会议', notes: '原始纪要', followThroughSummary: '下周发方案' }),
+    minutesEvidence('ev-min-empty', { name: '项目会', followThroughSummary: '本周确认预算' }),
+    minutesEvidence('ev-min-legacy', { name: '历史会议', notes: '[AIP 会后跟进提案] 等待确认排期' }),
+    minutesEvidence('ev-min-both', { name: '重复摘要', notes: '原纪要\n\n[AIP 会后跟进提案] 补发交付清单', followThroughSummary: '补发交付清单' }),
+  ];
+  const organizationRef = ref('Organization', org.id);
+  const { context } = makeFakeContext({
+    objects: [org, ...rows],
+    links: rows.map(row => ({
+      type: 'EvidenceOrganization', from: ref('Evidence', row.id), to: organizationRef,
+    })),
+  });
+  const brief = await handlers.get('GeneratePreMeetingBrief')({ organization: organizationRef }, context);
+  const follow = await handlers.get('GetMeetingFollowThroughContext')({ evidence: ref('Evidence', rows[0].id) }, context);
+  assert.deepEqual(follow.recentOrgEvidence, brief.recentEvidence.filter(e => e.id !== rows[0].id));
+  assert.equal(follow.recentOrgEvidence[0].notes, '原始纪要');
+  assert.equal(follow.recentOrgEvidence[0].followThroughSummary, '下周发方案');
+  assert.equal(follow.recentOrgEvidence[1].followThroughSummary, '本周确认预算');
+  assert.match(brief.markdown, /原始纪要；\[会后跟进\] 下周发方案/);
+  assert.match(brief.markdown, /项目会\*\*：\[会后跟进\] 本周确认预算/);
+  assert.match(brief.markdown, /\[AIP 会后跟进提案\] 等待确认排期/);
+  assert.equal(follow.recentOrgEvidence.find(e => e.id === 'ev-min-both').notes, '原纪要');
+  assert.equal(brief.markdown.match(/补发交付清单/g)?.length, 1);
+});
+
+test('确认制作简报的 CLI 将独立摘要送入物料需求且只拼接一次', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'forge-brief-test-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await writeFile(join(home, 'tokens.json'), JSON.stringify({ tokens: { operator: { token: 'synthetic' } } }));
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    calls.push(body);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(body.function === 'GeneratePreMeetingBrief' ? {
+      organization: { name: '测试组织' },
+      markdown: '测试简报',
+      recentEvidence: [
+        { name: '近期会议', notes: '', followThroughSummary: '本周确认预算' },
+        { name: '历史会议', notes: '[AIP 会后跟进提案] 补发交付清单', followThroughSummary: '补发交付清单' },
+      ],
+    } : { id: 'synthetic' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const script = fileURLToPath(new URL('../sync/run-pre-meeting-brief.mjs', import.meta.url));
+  const { stdout } = await promisify(execFile)(process.execPath, [script, '--confirm-deck', 'org-brief', '--apply'], {
+    env: { MDN_COMPANY_HOME: home, MDN_GATEWAY_URL: `http://127.0.0.1:${server.address().port}` },
+    timeout: 10_000,
+  });
+  assert.equal(JSON.parse(stdout).mode, 'apply-confirm-deck');
+  const painPoints = calls.find(call => call.action === 'RequestSalesCollateral').input.painPointsSummary;
+  assert.match(painPoints, /近期会议：\[会后跟进\] 本周确认预算/);
+  assert.equal(painPoints.match(/补发交付清单/g)?.length, 1);
 });
 
 test('巡检只给 unknown 或 noindex_intended，不回写 lastCrawlAt 与 deployedSha', async () => {
@@ -99,8 +170,8 @@ const mergeDecision = { type: 'Decision', id: 'dec-merge', properties: { id: 'de
 test('合并到 CRM 组织只写 mergedAliases', async () => {
   const { context, objects } = makeFakeContext({
     objects: [
-      organization('org-acc_1', { name: 'Acc One', aliases: ['A'], orgRole: 'client' }),
-      organization('org-old', { name: 'Old', aliases: ['O2'], orgRole: 'partner', partnerType: 'channel' }),
+      organization('org-acc_1', { name: 'Acc One', aliases: ['A', 'Old', 'Prior'], mergedAliases: ['Prior'], orgRole: 'client' }),
+      organization('org-old', { name: 'Old', aliases: ['O2', 'Acc One'], mergedAliases: ['O2', 'Older'], orgRole: 'partner', partnerType: 'channel' }),
       mergeDecision,
     ],
   });
@@ -112,11 +183,19 @@ test('合并到 CRM 组织只写 mergedAliases', async () => {
     decision: ref('Decision', 'dec-merge'),
   }, context);
   const target = objects.get('Organization/org-acc_1').properties;
-  assert.deepEqual(target.mergedAliases, ['O2', 'Old']);
-  assert.deepEqual(target.aliases, ['A']);
+  assert.deepEqual(target.mergedAliases, ['O2', 'Old', 'Older', 'Prior']);
+  assert.deepEqual(target.aliases, ['A', 'Old', 'Prior']);
   assert.equal(target.orgRole, 'client');
   assert.equal(target.partnerType, undefined);
   assert.equal(objects.get('Organization/org-old').properties.confirmationState, 'superseded');
+  const { matchFoundryEntity } = await import('../sync/collect-comm-intake.mjs');
+  const organizations = [
+    { ref: ref('Organization', 'org-acc_1'), properties: { ...target, aliases: ['A'] } },
+    objects.get('Organization/org-old'),
+  ];
+  for (const peerName of ['Old', 'Prior']) {
+    assert.equal(matchFoundryEntity({ peerName }, { organizations }).matchedOrganization?.ref.id, 'org-acc_1');
+  }
 });
 
 test('合并到 MDN 组织仍合并角色', async () => {
@@ -344,11 +423,34 @@ const scheduleMutation = (operation, extra = {}) => ({
 
 test('同步脚本改期只发日历更新', async () => {
   const { planScheduleMutationActions } = await import('../sync/sync-schedules.mjs');
-  const planned = planScheduleMutationActions(scheduleMutation('reschedule'), linkedScheduleRow, { calendarId: 'primary' });
+  const planned = planScheduleMutationActions(scheduleMutation('reschedule'), linkedScheduleRow, { calendarId: 'company-calendar' });
   assert.deepEqual(planned.map(item => item.action), ['RequestScheduleEventReschedule']);
   assert.deepEqual(planned[0].input.scheduleEvent, linkedScheduleRow.ref);
   assert.equal(planned[0].input.startAt, '2026-12-21T10:00:00+08:00');
   assert.equal(planned[0].input.endAt, '2026-12-21T11:00:00+08:00');
+  assert.equal(planned[0].input.calendarId, 'company-calendar');
+  const { effects, objects } = await reschedule(scheduleEvent(linkedScheduleRow.id), planned[0].input);
+  assert.equal(JSON.parse(dispatchesOf(objects)[0].payloadJson).calendarId, 'company-calendar');
+  assert.equal(effects[0].payload.args.calendarId, 'company-calendar');
+  const { ontology } = await import('../ontology.mjs');
+  for (const types of [ontology.actionTypes, ontology.functionTypes]) {
+    const { parameters } = types.find(item => item.apiName === 'RequestScheduleEventReschedule');
+    assert.equal(parameters.properties.calendarId.type, 'string');
+    assert.ok(!parameters.required.includes('calendarId'));
+  }
+});
+
+test('同一版本重复同步复用请求 ID，改回原时段后重用目标时间生成新请求 ID', async () => {
+  const { planScheduleMutationActions } = await import('../sync/sync-schedules.mjs');
+  const plan = (time, revision) => planScheduleMutationActions(
+    scheduleMutation('reschedule', time), { ...linkedScheduleRow, revision }, { calendarId: 'company-calendar' },
+  )[0];
+  const first = plan(T1, 3);
+  const back = plan(T0, 4);
+  const later = plan(T1, 5);
+  assert.equal(plan(T1, 3).requestId, first.requestId);
+  assert.equal(plan(T1, 5).requestId, later.requestId);
+  assert.equal(new Set([first.requestId, back.requestId, later.requestId]).size, 3);
 });
 
 test('同步脚本取消只改状态', async () => {

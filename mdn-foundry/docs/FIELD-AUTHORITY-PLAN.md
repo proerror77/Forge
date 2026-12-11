@@ -200,7 +200,7 @@
 - `mergedAliases` 定义为 `{ type: 'array', items: { type: 'string', minLength: 1, maxLength: 2000 }, maxItems: 200 }`，说明为“合并进本组织的其他组织名称（MDN 维护）”。
 - `organizationNames(properties, { includeLegalName = false } = {}) -> string[]`：返回去重后的 `name`、可选的 `legalName`、`aliases`、`mergedAliases`。各脚本原有的长度过滤等条件保留。
 - `mergeOrganizations` 改动：
-  - 被合并方的 `name`、`aliases`、`mergedAliases` 并入目标的 `mergedAliases`，去掉与目标 `name`、`aliases` 重复的项。
+  - 被合并方的 `name`、`aliases`、`mergedAliases` 并入目标的 `mergedAliases`。合并与回填都只排除目标主名称，保留与当前 `aliases` 重复的合并名称。
   - 目标的 `aliases` 不再改动。
   - 目标是 CRM 组织时，不再计算 `orgRole`、`partnerType`、`partnerStatus`、`cooperationMode`、`notes`。调用方显式传入的 `targetOrgRole` 和 `notes` 照原样放进补丁，由守卫判断是否拒绝。
   - 目标是 MDN 组织时，这几个字段的处理不变。
@@ -252,17 +252,17 @@
 - 测试写在 `test/field-authority-writers.test.mjs`。
 
 **接口**
-- `requestScheduleEventReschedule({ scheduleEvent, startAt, endAt, reason, ownerPerson, summary?, description? }, context) -> ExternalDispatch ref`：
+- `requestScheduleEventReschedule({ scheduleEvent, startAt, endAt, reason, ownerPerson, calendarId?, summary?, description? }, context) -> ExternalDispatch ref`：
   - 状态为 `completed` 或 `cancelled` 时拒绝：“已完成或已取消的行程不能改期。”
   - 没有 `externalCalendarEventId` 时拒绝：“该行程还没有对应的日历事件，不能改期；请先在日历中创建，或等待日历同步。”
   - 连接器：`externalCalendarProvider === 'google_primary'` 用 `gws_calendar`，否则用 `feishu_calendar`。
-  - 载荷为 `{ eventId, startAt, endAt, summary?, description? }`。
+  - 载荷为 `{ calendarId?, eventId, startAt, endAt, summary?, description? }`。
   - `dedupeKey` 为 `reschedule-${event.id}-${sha256(startAt+'|'+endAt).slice(0,12)}`。
   - `eventKind` 属于 `RESCHEDULE_AUTO_EVENT_KINDS = new Set(['internal_meeting','travel_business','milestone_deadline'])` 且没有 `matchedOrganizationId` 时，调用 `requestSelfExternalAction` 自动执行；否则调用 `stageExternalDispatch`，先审批。
   - 不修改行程本身，新时间等日历同步回来后才显示。
 - `sync-schedules.mjs` 导出 `planScheduleMutationActions(mut, linkedRow, opts) -> Array<{ action, requestId, input }>`，供改期和取消使用：
   - 已关联行程的取消：`UpdateScheduleEventStatus` 只写 `status: 'cancelled'`，不再追加议程；然后照旧发送 `calendar_delete`。
-  - 已关联行程的改期：只调用 `RequestScheduleEventReschedule`，删除对已下线的 `RecordCompanyScheduleEvent` 的调用。
+  - 已关联行程的改期：调用 `RequestScheduleEventReschedule`，传递 `--calendar-id`。请求 ID 包含行程版本与操作参数，同一版本的相同请求可重放。
   - 未关联行程：保持原样。
 - 权限矩阵：`RequestScheduleEventReschedule` 放入 `operator.exclusiveActions`，并放入 `crm_sync`、`operator_reviewer`、`pa_curator` 的 `deniedActions`。
 

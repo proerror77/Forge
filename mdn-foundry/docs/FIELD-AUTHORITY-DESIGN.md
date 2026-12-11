@@ -268,3 +268,10 @@ ADR-001 已按对象规定了单一写入方，并禁止“最后写入静默覆
 9. ★ **D1 回写只导出 CRM 对象。** `sync/extract-pipeline-inputs.mjs` 每 10 分钟把组织和人员导出为 `crm_organizations.csv`、`crm_persons.csv`，D1 管道每小时把它们写回 `CrmOrganizationSource`、`CrmPersonSource`。原来导出全部对象，包括 MDN 登记的。引擎策略按类型和字段设置，分不清来源对象和 MDN 登记的对象：切换到 `latest_value` 后，抽取之后、管道运行之前对 MDN 登记对象的修改，会被回写的旧值盖掉，而且不报错。第 6.5 节“写回 MDN 负责的字段不会造成覆盖”没有考虑到这一点。现在这两个文件只含 CRM 对象（ID 前缀与第 6.2 节的判定一致）。`--report` 列出回写文件里的 MDN 登记对象，还有的时候 `--apply` 拒绝执行。引擎只在来源提交新数据时重新解析对象，所以停止回写后，MDN 登记对象上的值不再被来源改动。
 10. ★ **已保存的自动化。** 商机推进手册工作流的第二步原来给 CRM 商机写 `sourceVersion`；Q4 经营方案评估的三个方案原来改 CRM 商机的金额、币种、报价状态和赢率。装上 0.8.2 后，这些写入都会被守卫拒绝，评估套件失败，发布证明也不通过（第 3 节：不能破坏 Scenario 审阅流程）。现在手册只把商机标为待确认，版本记在它生成的 Evidence 上；三个方案只改 MDN 负责的阶段、下一步和到期日，金额以 CRM 为准，方案之间的金额差异体现在商业里程碑上。上线时要重新运行 `capabilities/provision-advanced-capabilities.mjs`，更新本机已保存的定义。
 11. **改期的去重。** 同一行程改到同一时间时，只有外发单还没有结果（草稿、待审批、已批准、排队中）才沿用它；已发送、失败、被驳回或取消之后，再次申请会另开一张。原来一律沿用旧单：被驳回后重新申请、改回原时间后再改过去，都会静默返回旧单，日历不变。
+
+PR #44 的回归验证覆盖以下入口：
+
+- 关联行程改期把 `--calendar-id` 传入外发单。同步请求 ID 包含行程版本，网关可重放同一版本的请求，也能处理 A→B→A→B。运行 `node mdn-foundry/sync/verify-schedule-sync.mjs "$ENG" --linked-reschedule-only` 在临时库和桩日历上验证。
+- 组织合并和历史回填共用名称去重规则。与目标 `aliases` 重复的名称继续留在 `mergedAliases`，供 CRM 别名移除后的沟通匹配使用。
+- 会前简报、会后跟进上下文和物料需求读取 `followThroughSummary`，仍可读到旧纪要中的内嵌提案摘要。两处保存了同一提案时，简报与物料预览只展示一次。
+- CRM CLI 直写与 D1 回写使用相同的来源身份规则。遇到同 `sourceId` 的 MDN 自建对象，直写使用匹配到的 CRM 身份或创建规范 CRM ID。运行 `node mdn-foundry/sync/verify-crm-sync.mjs "$ENG" --source-identity-only` 在临时库里验证入库、关系、已有 MDN 对象和重复同步。

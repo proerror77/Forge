@@ -4890,6 +4890,11 @@ export const executionActionTypes = [
           ],
           "additionalProperties": false
         },
+        "calendarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
         "summary": {
           "type": "string",
           "minLength": 1,
@@ -7884,6 +7889,11 @@ export const executionFunctionTypes = [
             "id"
           ],
           "additionalProperties": false
+        },
+        "calendarId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
         },
         "summary": {
           "type": "string",

@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { OPPORTUNITY_TERMINAL_STAGES } from '../implementation.mjs';
+import { isSourceObject, OPPORTUNITY_TERMINAL_STAGES } from '../implementation.mjs';
 
 export const DEFAULT_STATE_PATH = '/Users/proerror/Documents/operation-forge-ontology/data/state.ttl';
 export const SOURCE_SYSTEM = 'operation_forge_crm';
@@ -1166,11 +1166,13 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const existingOppLinks = existing?.opportunityLinks ?? null;
   const checkpointEntityDigests = checkpoint?.entityDigests ?? null;
 
+  // 数据源冲突策略按类型生效，匹配时只使用 CRM 对象，避免同 sourceId 的 MDN 对象收到数据行。
   const orgById = new Map();
   const orgBySourceId = new Map();
   for (const item of existingOrgs) {
     const id = item.ref?.id ?? item.properties?.id;
-    if (id) orgById.set(id, item);
+    if (!isSourceObject('Organization', id)) continue;
+    orgById.set(id, item);
     if (item.properties?.sourceId) orgBySourceId.set(item.properties.sourceId, item);
   }
 
@@ -1178,7 +1180,8 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const personBySourceId = new Map();
   for (const item of existingPersons) {
     const id = item.ref?.id ?? item.properties?.id;
-    if (id) personById.set(id, item);
+    if (!isSourceObject('Person', id)) continue;
+    personById.set(id, item);
     if (item.properties?.sourceId) personBySourceId.set(item.properties.sourceId, item);
   }
 
@@ -1207,7 +1210,6 @@ export function computeSyncPlan(model, existing = null, checkpoint = null) {
   const resolvedPersonIdByPlannedId = new Map();
 
   // 1) Organizations -> CrmOrganizationSource via submit_index
-  //    (edit_policy: user_wins preserves human-owned legalName & confirmationState='confirmed')
   for (const org of model.organizations) {
     const match =
       orgById.get(org.id) ??

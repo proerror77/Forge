@@ -16,7 +16,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, isSourceObject } from '../implementation.mjs';
+import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
 import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
@@ -27,7 +27,6 @@ const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type))
 const RECONCILE_TYPES = Object.freeze(['ScheduleEvent', 'Evidence']);
 const SAMPLE_LIMIT = 3;
 const REQUEST_ID_MAX = 128;
-const MERGED_ALIASES_MAX = 200;
 
 export const FIELD_AUTHORITY_ROLLOUT_ORDER = Object.freeze([
   '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.2 后被守卫拒绝。',
@@ -181,14 +180,7 @@ export function planMergedAliasBackfill(merges) {
   for (const { target, merged } of merges) {
     if (!isSourceObject('Organization', target.id, target.properties ?? {})) continue;
     const current = dedupeNames(target.properties?.mergedAliases ?? []);
-    const next = dedupeNames([
-      ...current,
-      ...merged.flatMap(org => [
-        org.properties?.name,
-        ...(org.properties?.aliases ?? []),
-        ...(org.properties?.mergedAliases ?? []),
-      ]),
-    ]).filter(name => name !== target.properties?.name).slice(0, MERGED_ALIASES_MAX);
+    const next = mergeOrganizationAliases(target.properties ?? {}, merged.map(org => org.properties ?? {}));
     if (JSON.stringify(next) === JSON.stringify(current)) continue;
     plan.push({ organization: { type: 'Organization', id: target.id }, expectedRevision: target.revision, mergedAliases: next });
   }

@@ -518,6 +518,13 @@ function dedupeStrings(values = []) {
   return [...new Set(values.filter(v => typeof v === 'string' && v.length > 0))].sort();
 }
 
+export function mergeOrganizationAliases(target, sources) {
+  return dedupeStrings([
+    ...(target.mergedAliases ?? []),
+    ...sources.flatMap(source => [source.name, ...(source.aliases ?? []), ...(source.mergedAliases ?? [])]),
+  ]).filter(name => name !== target.name).slice(0, 200);
+}
+
 function dedupeRefs(refs = []) {
   const seen = new Set();
   const out = [];
@@ -926,13 +933,7 @@ function mergeOrganizations({
     const src = await graph.read(sourceOrganization);
     const dst = await graph.read(targetOrganization);
     // 被合并组织的名称记入目标的 mergedAliases（MDN 维护），目标的 aliases 不动。
-    const targetNames = new Set([dst.properties.name, ...(dst.properties.aliases ?? [])]);
-    const mergedAliases = dedupeStrings([
-      ...(dst.properties.mergedAliases ?? []),
-      src.properties.name,
-      ...(src.properties.aliases ?? []),
-      ...(src.properties.mergedAliases ?? []),
-    ]).filter(name => !targetNames.has(name)).slice(0, 200);
+    const mergedAliases = mergeOrganizationAliases(dst.properties, [src.properties]);
     let targetPatch;
     if (isSourceObject('Organization', dst.ref.id, dst.properties)) {
       // CRM 组织的角色、合作字段和备注归 CRM：不再推算；调用方显式传入的值交给字段权威守卫判断。
@@ -3615,6 +3616,7 @@ async function requestScheduleEventReschedule({
   endAt,
   reason,
   ownerPerson,
+  calendarId,
   summary,
   description,
 }, context) {
@@ -3635,6 +3637,7 @@ async function requestScheduleEventReschedule({
     operation: 'calendar_update',
     targetSummary: `${props.name}（${props.externalCalendarEventId}）改到 ${startAt} – ${endAt}；原因：${String(reason).trim()}`.slice(0, 2000),
     payloadJson: JSON.stringify(compact({
+      calendarId,
       eventId: props.externalCalendarEventId,
       startAt,
       endAt,
@@ -5850,6 +5853,28 @@ async function listSalesCollateralRequests({ status } = {}, { objects }) {
 // v0.4.1: Pre-Meeting Battle Card, Post-Meeting Follow-Through & Pipeline Hygiene
 // ---------------------------------------------------------------------------
 
+function briefEvidence({ ref, properties }, maxLength) {
+  const { kind, name, occurredAt, followThroughSummary } = properties;
+  let notes = properties.notes || '';
+  if (followThroughSummary) {
+    const legacySummary = `[AIP 会后跟进提案] ${followThroughSummary}`;
+    if (notes.endsWith(legacySummary)) notes = notes.slice(0, -legacySummary.length).trimEnd();
+  }
+  return {
+    id: ref.id,
+    kind,
+    name,
+    occurredAt,
+    notes: notes.slice(0, maxLength),
+    followThroughSummary: followThroughSummary?.slice(0, maxLength),
+  };
+}
+
+export function briefEvidenceText({ notes, followThroughSummary }) {
+  if (!followThroughSummary || notes?.includes(followThroughSummary)) return notes || '';
+  return [notes, `[会后跟进] ${followThroughSummary}`].filter(Boolean).join('；');
+}
+
 async function generatePreMeetingBrief({ organization, opportunity, scheduleEvent }, { objects }) {
   const org = await objects.read(organization);
   const [linkedOpps, linkedPeople, linkedEv, linkedIntakes, linkedThreads, allDecisions] = await allOrSerial([
@@ -5876,13 +5901,7 @@ async function generatePreMeetingBrief({ organization, opportunity, scheduleEven
   const recentEvidence = [...linkedEv]
     .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
     .slice(0, 8)
-    .map(e => ({
-      id: e.ref.id,
-      kind: e.properties.kind,
-      name: e.properties.name,
-      occurredAt: e.properties.occurredAt,
-      notes: (e.properties.notes || '').slice(0, 260),
-    }));
+    .map(e => briefEvidence(e, 260));
 
   const recentComms = [...linkedIntakes]
     .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
@@ -5933,7 +5952,10 @@ async function generatePreMeetingBrief({ organization, opportunity, scheduleEven
     '',
     `## 近期接触与历史活动（共 ${linkedEv.length} 条，展示最近 ${recentEvidence.length} 条）`,
     ...(recentEvidence.length > 0
-      ? recentEvidence.map(e => `- [${String(e.occurredAt || '').slice(0, 10)}] **${e.name}**${e.notes ? `：${e.notes}` : ''}`)
+      ? recentEvidence.map(e => {
+          const text = briefEvidenceText(e);
+          return `- [${String(e.occurredAt || '').slice(0, 10)}] **${e.name}**${text ? `：${text}` : ''}`;
+        })
       : ['- 暂无历史 Evidence 记录']),
   ].filter(v => v !== null);
 
@@ -6016,7 +6038,7 @@ async function getMeetingFollowThroughContext({ evidence }, { objects }) {
       .filter(e => e.ref.id !== row.ref.id)
       .sort((a, b) => Date.parse(b.properties.occurredAt || 0) - Date.parse(a.properties.occurredAt || 0))
       .slice(0, 5)
-      .map(e => ({ id: e.ref.id, kind: e.properties.kind, name: e.properties.name, occurredAt: e.properties.occurredAt, notes: (e.properties.notes || '').slice(0, 240) }));
+      .map(e => briefEvidence(e, 240));
     existingCollateral = orgCols.map(c => ({ id: c.ref.id, name: c.properties.name, status: c.properties.status, collateralKind: c.properties.collateralKind }));
   }
 

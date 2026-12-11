@@ -761,12 +761,13 @@ export function planScheduleMutationActions(mut, linkedRow, opts = {}) {
       endAt: mut.endAt,
       reason: mut.reason || '会话中识别到改期',
       ownerPerson: linkedRow.ownerPersonRef ?? { type: 'Person', id: DEFAULT_OWNER_PERSON_ID },
+      calendarId: opts.calendarId || undefined,
       summary: mut.calendarSummary ? String(mut.calendarSummary).slice(0, 200) : undefined,
       description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*`.slice(0, 4000) : undefined,
     });
     planned.push({
       action: 'RequestScheduleEventReschedule',
-      requestId: `sched-resched-${linkedRow.id}-${sha256Hex(JSON.stringify(input)).slice(0, 16)}`,
+      requestId: `sched-resched-${linkedRow.id}-${sha256Hex(JSON.stringify([linkedRow.revision, input])).slice(0, 16)}`,
       input,
     });
     return planned;

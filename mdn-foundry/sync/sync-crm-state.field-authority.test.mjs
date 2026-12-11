@@ -48,6 +48,39 @@ test('CRM 组织行不保留 MDN 升级的 orgRole', () => {
   assert.ok(row.changedFields.includes('orgRole'));
 });
 
+test('直接同步按 CRM 身份入库，忽略同 sourceId 的 MDN 对象', () => {
+  const org = crmOrg();
+  const person = {
+    id: 'person-con_1', sourceId: 'con_1', organizationIds: [org.id],
+    payload: { id: 'person-con_1', name: 'CRM 联系人', sourceId: 'con_1' },
+  };
+  const row = (type, id, sourceId) => ({
+    ref: { type, id },
+    properties: { id, name: '存量名称', sourceId, confirmationState: 'confirmed' },
+  });
+  const manualOrg = row('Organization', 'org-manual', 'acc_1');
+  const manualPerson = row('Person', 'person-manual', 'con_1');
+  const variants = [
+    { organizations: [manualOrg], persons: [manualPerson], op: 'create', orgId: org.id, personId: person.id },
+    {
+      organizations: [row('Organization', 'org-par_legacy', 'acc_1'), manualOrg],
+      persons: [row('Person', 'person-con_legacy', 'con_1'), manualPerson],
+      op: 'update', orgId: 'org-par_legacy', personId: 'person-con_legacy',
+    },
+  ];
+  for (const { organizations, persons, op, orgId, personId } of variants) {
+    const plan = computeSyncPlan({ ...model([org]), persons: [person] }, {
+      organizations, persons, personOrgIds: new Map(),
+    });
+    assert.deepEqual(orgRows(plan).map(item => [item.op, item.id, item.row.id]), [[op, orgId, orgId]]);
+    assert.deepEqual(plan.indexBatches.CrmPersonSource.map(item => [item.op, item.id, item.row.id]), [[op, personId, personId]]);
+    assert.deepEqual(plan.linkOperations.map(item => item.input), [{
+      person: { type: 'Person', id: personId },
+      organizations: [{ type: 'Organization', id: orgId }],
+    }]);
+  }
+});
+
 const crmOpp = payload => ({
   id: 'opp-o1',
   sourceId: 'o1',
