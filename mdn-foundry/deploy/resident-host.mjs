@@ -3226,13 +3226,31 @@ async function main() {
     };
     console.log(JSON.stringify(startPayload));
 
+    // The engine opens a different DB handle for the long-running role.
+    // Install the same per-Ontology bindings on that handle before it serves work.
+    const roleInstallation = {
+      ...installation,
+      assemble(runtimeDb) {
+        if (applyPerOntologyRuntimeIds(runtimeDb, installation, coreDigest, computeOntologyRuntimeId)) {
+          console.log(JSON.stringify({
+            event: 'resident_runtime_bindings',
+            role: mode,
+            ontologyRuntimeIds: Object.fromEntries(
+              [installation.model.document.id, ...installation.extraSolutions].map(id =>
+                [id, resolveExpectedRuntimeId(runtimeDb, id, resolveRuntimeIdFn)]),
+            ),
+          }));
+        }
+        return installation.assemble(runtimeDb);
+      },
+    };
     if (mode === 'worker') {
       const { startWorker } = await fromEngine('apps/worker/start.js');
-      await startWorker(installation);
+      await startWorker(roleInstallation);
       return;
     }
     const { startIndexer } = await fromEngine('apps/indexer/start.js');
-    await startIndexer(installation);
+    await startIndexer(roleInstallation);
     return;
   }
 

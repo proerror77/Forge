@@ -32,3 +32,17 @@
 `test/verify-mdn-company-apollo-rollout.mjs` 需要 0.20.2 与 #108 的编译产物、旧 0.7.2 Workshop 包、0.8.1 resident 文件、已验 0.8.3 候选以及原 overlay。使用临时 PostgreSQL 和回环端口。运行时角色 NOBYPASSRLS，catalog 通过独立角色授权。入口由测试作为子进程调用，找到真实新版本文件后，通过保留启动校验的进程加载实际 resident 和 OMCP 代码。
 
 演练覆盖旧存储 expand、缺 API 阻断、零写预检、签名证明校验、真实错位对齐、激活后重启故障、同 digest 修复、双 Link 名读取、受控后继回补以及回补冲突后的独立数据读回。规则与字段权威保持独立，历史资产日期继续受保护。
+
+## 同进程托管的运行时绑定
+
+Gateway 和异步角色分别打开数据库连接。Worker/Indexer 在实际引擎连接组装能力前注册每个 Ontology 的运行时 ID，并发出 resident_runtime_bindings 日志。启动预检连接上的映射不能替代常驻连接。共享切换时仍需先使 MondayV2 的发布与目标引擎匹配，并保留其 legacy 规则路径。
+
+真实进程回归使用 Node、临时 PostgreSQL 和已打包的定义。运行时需要以下软件制品。
+
+```sh
+MDN_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:<test-port>/postgres \
+  node mdn-foundry/test/verify-resident-process-bindings.mjs \
+  <target-engine> <previous-engine> <company-manifest> <monday-manifest>
+```
+
+回归从实际 Gateway、Worker、Indexer 的连接读取两个本体的运行时 ID，验证 Monday 旧草稿规则生成可回读的合成结果，并检查历史模型及跨租户请求仍被拒绝。
