@@ -1,7 +1,7 @@
 {
   "schemaVersion": "2.3.0",
   "architecture": "palantir-omcp",
-  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.8.1 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization. External dispatch approval/execution and Scenario merge actions remain excluded so no remote agent can bypass human approval.",
+  "description": "Declarative Palantir Ontology MCP (OMCP) App Scope Manifest for MDNCompany 0.8.2 and PersonalLife 1.2.0. Separates business consumption (OMCP) from platform administration/building (PMCP), enforced under Caller Permission ∩ App Scope ∩ Upstream Authorization. External dispatch approval/execution and Scenario merge actions remain excluded so no remote agent can bypass human approval.",
   "ontologies": {
     "company": {
       "id": "MDNCompany",

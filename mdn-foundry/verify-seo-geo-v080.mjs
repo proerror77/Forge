@@ -176,7 +176,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.8.1');
+  assert.equal(model.document.version, '0.8.2');
   summary.version = model.document.version;
   summary.definitionDigest = model.digest;
 
@@ -299,7 +299,8 @@ try {
   const existingOpp = await ok(action('RecordOpportunity', 'seed-opp-crm-1', {
     id: 'opp-web-inquiry-001', name: 'APAC 货代企业官网询盘商机', stage: 'qualified',
     ownerPerson: sonic, organization: clientOrg, opportunityType: 'sales',
-    sourceSystem: 'operation_forge_crm', sourceId: 'inq_20261209_001', confirmationState: 'confirmed',
+    // 字段权威：CRM 商机只能由 CRM 同步创建；这里登记的是官网询盘来源的商机。
+    sourceSystem: 'website_inquiry', sourceId: 'inq_20261209_001', confirmationState: 'confirmed',
   }));
   const confirmedEv = await ok(action('RecordEvidence', 'seed-ev-confirmed', {
     id: 'ev-approved-case-001', name: '客户书面公开授权确认', kind: 'confirmed_scope',

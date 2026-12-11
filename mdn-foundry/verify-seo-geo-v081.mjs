@@ -122,7 +122,7 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.8.1');
+  assert.equal(model.document.version, '0.8.2');
 
   const implSha256 = createHash('sha256')
     .update(readFileSync(fileURLToPath(new URL('./implementation.mjs', import.meta.url))))
@@ -706,7 +706,7 @@ try {
   await svc('set_bundle_policy', { requiredPolicies });
 
   const bundle = await svc('create_candidate_bundle', {
-    name: `mdn-company-0.8.1-${merged.release.slice(0, 8)}`,
+    name: `mdn-company-${model.document.version}-${merged.release.slice(0, 8)}`,
     ontologyRelease: merged.release,
   });
   const bundleDigest = bundle.bundleDigest ?? bundle.digest;
