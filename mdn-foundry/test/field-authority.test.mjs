@@ -164,4 +164,15 @@ test('每个 ID 字段都有对账规则', async () => {
     assert.deepEqual(workflow?.steps.map(step => step.action), ['ReconcileSourceLinks']);
     assert.deepEqual(workflow.steps[0].input, { object: { object: true } });
   }
+  const targets = new Set(Object.values(FIELD_AUTHORITY).flatMap(rule =>
+    Object.values(rule.idLinks ?? {}).map(spec => spec.target)));
+  const targetRules = FIELD_AUTHORITY_AUTOMATE_RULES.filter(rule => !rule.onModified);
+  assert.equal(targetRules.length, targets.size);
+  assert.deepEqual(new Set(targetRules.map(rule => rule.query.type)), targets);
+  for (const rule of targetRules) {
+    const workflow = FIELD_AUTHORITY_WORKFLOWS.find(candidate => candidate.name === rule.workflowName);
+    assert.equal(workflow.targetType, rule.query.type);
+    assert.deepEqual(workflow.steps.map(step => step.action), ['ReconcileTargetLinks']);
+    assert.deepEqual(workflow.steps[0].input, { object: { object: true } });
+  }
 });

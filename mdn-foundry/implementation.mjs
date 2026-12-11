@@ -3173,19 +3173,7 @@ export async function reconcileSourceLinksInGraph(graph, object) {
       if (found) desired = found.ref;
       else report.unresolved.push({ field, id });
     }
-    const isDesired = item => Boolean(desired) && item.ref.type === desired.type && item.ref.id === desired.id;
-    const current = await graph.follow(object, end);
-    let fieldChanged = false;
-    for (const prev of current) {
-      if (isDesired(prev)) continue;
-      await graph.unlink({ type: linkType, from: object, to: prev.ref });
-      fieldChanged = true;
-    }
-    if (desired && !current.some(isDesired)) {
-      await link(graph, linkType, object, desired);
-      fieldChanged = true;
-    }
-    if (fieldChanged) report.changed.push(field);
+    if (await reconcileIdLink(graph, object, { link: linkType, end }, desired)) report.changed.push(field);
   }
   return report;
 }
@@ -3193,6 +3181,32 @@ export async function reconcileSourceLinksInGraph(graph, object) {
 function reconcileSourceLinks({ object }, context) {
   return context.edit(object, async graph => {
     await reconcileSourceLinksInGraph(graph, object);
+  });
+}
+
+async function reconcileIdLink(graph, source, { link: linkType, end }, desired) {
+  const current = await graph.follow(source, end);
+  const isDesired = item => desired && item.ref.type === desired.type && item.ref.id === desired.id;
+  const obsolete = current.filter(item => !isDesired(item));
+  for (const prev of obsolete) await graph.unlink({ type: linkType, from: source, to: prev.ref });
+  const missing = desired && !current.some(isDesired);
+  if (missing) await link(graph, linkType, source, desired);
+  return obsolete.length > 0 || Boolean(missing);
+}
+
+// 目标新增只查当前引用该 ID 的来源行。查询与边的对账处于同一引擎编辑事务，
+// 因此迟到的旧目标不会覆盖已改写的 ID，也不会触及其它受管或人工链接。
+function reconcileTargetLinks({ object }, context) {
+  return context.edit(object, async graph => {
+    for (const type of ['ScheduleEvent', 'Evidence']) {
+      for (const [field, spec] of Object.entries(FIELD_AUTHORITY[type].idLinks)) {
+        if (spec.target !== object.type) continue;
+        const sources = await graph.queryAll({ type, where: { [field]: object.id } });
+        for (const { ref: source, properties } of sources) {
+          if (isSourceObject(type, source.id, properties)) await reconcileIdLink(graph, source, spec, object);
+        }
+      }
+    }
   });
 }
 
@@ -9473,6 +9487,7 @@ export function register() {
     ['StageExternalDispatch', stageExternalDispatch],
     ['RequestScheduleEventReschedule', requestScheduleEventReschedule],
     ['ReconcileSourceLinks', reconcileSourceLinks],
+    ['ReconcileTargetLinks', reconcileTargetLinks],
     ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
     ['ApproveExternalDispatch', approveExternalDispatch],
     ['CanApproveExternalDispatch', canApproveExternalDispatch],

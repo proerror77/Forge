@@ -4,22 +4,23 @@
  *
  *   node deploy/apply-field-authority.mjs [--report]  只读：列出来源对象上、来源负责的字段里存有的人工值，
  *                                                     以及 D1 回写文件里还有没有 MDN 登记的对象
- *   node deploy/apply-field-authority.mjs --apply     补 mergedAliases → 写入字段权威策略 → 安装对账规则 → 补全存量链接；
+ *   node deploy/apply-field-authority.mjs --apply     预检查并发布工作流 → 补 mergedAliases → 写入字段权威策略 → 绑定规则 → 补全存量链接；
  *                                                     D1 回写文件里还有 MDN 登记的对象时拒绝执行
  *
  * 选项：--home <dir>（默认 MDN_COMPANY_HOME 或 ~/.mdn-company）、--engine <dir>（默认 env 中的
  * MDN_FOUNDRY_ENGINE_DIR）。引擎在进程内打开，方式与 setup-local-resident.mjs 相同；--apply 的
  * 操作和规则经网关以 operator 身份提交。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -29,9 +30,9 @@ const SAMPLE_LIMIT = 3;
 const REQUEST_ID_MAX = 128;
 
 export const FIELD_AUTHORITY_ROLLOUT_ORDER = Object.freeze([
-  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.2 后被守卫拒绝。',
+  '1. 安装含字段权威的方案版本 MDNCompany 0.8.2（含 ReconcileSourceLinks、ReconcileTargetLinks 与 mergedAliases），同时更新运行目录里的权限矩阵和 runtime/sync 下改过的脚本（含只导出 CRM 对象的 extract-pipeline-inputs.mjs 和新增的 organization-names.mjs），并运行 capabilities/provision-advanced-capabilities.mjs 更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会写 CRM 字段，装上 0.8.2 后被守卫拒绝。',
   '2. 运行 --report，由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。crmWriteback 里 MDN 登记的对象数必须为 0（新的抽取脚本约 10 分钟内重写这两个文件），否则 --apply 拒绝执行：切换策略后，回写的旧值会盖掉 MDN 登记对象上的修改。',
-  '3. 运行 --apply：补 mergedAliases → 写入字段权威策略（含 indexStatus 的来源优先级：GSC 先于站点巡检）→ 安装对账规则 → 补全存量链接。',
+  '3. 运行 --apply：预检查并发布对账工作流 → 补 mergedAliases → 写入字段权威策略（含 indexStatus 的来源优先级：GSC 先于站点巡检）→ 绑定规则 → 补全存量链接。',
   '4. 策略写入之后，再重新安装新的站点巡检抽取器；顺序反过来时，巡检的 unknown 可能盖过 GSC 的 indexed，触发收录回退规则。',
   '5. 某个来源下一次提交某一行时，这一行上的旧人工值让位于来源的值（引擎每次收到数据行都会更新观测时间，值没变也一样）；来源不再提交的行、或数据行里没有的字段，人工值会一直保留，需要清除的另行处理并取得批准。',
 ]);
@@ -45,9 +46,9 @@ function boundedRequestId(prefix, key) {
   return plain.length <= REQUEST_ID_MAX ? plain : `${prefix}-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`;
 }
 
-/** 存量对账的请求号；对象 ID 过长时改用摘要，保证不超过引擎的 128 个字符上限且可重复得到。 */
-export function reconcileBackfillRequestId(type, id) {
-  return boundedRequestId(`reconcile-backfill-${type}`, id);
+/** 一次回填内使用稳定请求号；下次回填重新对账。长 ID 用摘要满足引擎的 128 字符上限。 */
+export function reconcileBackfillRequestId(type, id, runId) {
+  return boundedRequestId(`reconcile-backfill-${type}`, `${id}-${runId}`);
 }
 
 function mergedAliasesRequestId(id, revision) {
@@ -187,35 +188,109 @@ export function planMergedAliasBackfill(merges) {
   return plan;
 }
 
-/** 经网关保存对账工作流和规则，写法同 activate-v080-seo-geo.mjs：同名则按 id/revision 更新。 */
-export async function saveFieldAuthorityAutomation(svc) {
-  const existingWorkflows = (await svc('workflows', {})).items ?? [];
-  const workflowIdByName = new Map();
+function namedDefinition(items, name) {
+  const matches = items.filter(item => item.name === name);
+  if (matches.length > 1) throw new Error(`有多个同名的对账定义：${name}`);
+  return matches[0];
+}
+
+function matchesWorkflow(found, def) {
+  return found?.description === def.description && !found.proposal && !found.kind &&
+    isDeepStrictEqual(found.steps, def.steps);
+}
+
+function matchesRule(found, def) {
+  return !found.process && !found.effect && !found.notify && !found.onRemoved &&
+    isDeepStrictEqual(found.query, { where: {}, ...def.query }) &&
+    isDeepStrictEqual(found.onModified, def.onModified);
+}
+
+async function automationList(svc, operation) {
+  const { items, hasMore } = await svc(operation, {});
+  if (hasMore) throw new Error(`${operation} 返回的定义不完整，无法安全安装对账规则`);
+  return items ?? [];
+}
+
+async function prepareFieldAuthorityAutomation(svc) {
+  const [existingWorkflows, existingRules, published, access] = await Promise.all([
+    automationList(svc, 'workflows'),
+    automationList(svc, 'rules'),
+    automationList(svc, 'published_workflows'),
+    svc('workbench_access', {}),
+  ]);
+  if (!access.canPublishWorkflows) throw new Error('当前操作身份没有发布对账工作流的权限');
+
+  // 先检查所有名称与绑定。只直接接管旧安装器保存的确切定义。
+  const planned = FIELD_AUTHORITY_WORKFLOWS.map(({ targetType, ...def }) => {
+    const found = namedDefinition(existingWorkflows, def.name);
+    if (found && !matchesWorkflow(found, def)) throw new Error(`同名工作流的定义不同：${def.name}`);
+    if (found?.publication && (found.publication.revision !== found.revision || found.publication.targetType !== targetType)) {
+      throw new Error(`对账工作流的草稿与发布指针不同，请先检查：${def.name}`);
+    }
+    return { targetType, def, found };
+  });
+  const bindings = FIELD_AUTHORITY_AUTOMATE_RULES.map(({ workflowName, ...def }) => {
+    const plan = planned.find(item => item.def.name === workflowName);
+    const found = namedDefinition(existingRules, def.name);
+    if (found) {
+      const legacy = def.onModified && namedDefinition(existingWorkflows, LEGACY_SOURCE_LINK_WORKFLOW.name);
+      const ownsBinding = found.workflow === plan.found?.id ||
+        (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW));
+      if (!matchesRule(found, def) || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
+    }
+    return { def, workflowName, found };
+  });
+
   const workflows = [];
-  for (const def of FIELD_AUTHORITY_WORKFLOWS) {
-    const found = existingWorkflows.find(workflow => workflow.name === def.name);
-    const saved = await svc('save_workflow', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
-    workflowIdByName.set(saved.name, saved.id);
-    workflows.push({ id: saved.id, name: saved.name });
+  for (const { targetType, def, found } of planned) {
+    const { id, revision } = found ?? await svc('save_workflow', { ...def, revision: 0 });
+    const visible = published.some(item => item.id === id && item.revision === revision && item.targetType === targetType);
+    if (!visible) await svc('publish_workflow', { id, revision, targetType });
+    workflows.push({ id, name: def.name, revision, targetType });
   }
-  const existingRules = (await svc('rules', {})).items ?? [];
-  const rules = [];
-  for (const { workflowName, ...rest } of FIELD_AUTHORITY_AUTOMATE_RULES) {
-    const workflow = workflowIdByName.get(workflowName);
-    if (!workflow) throw new Error(`对账规则 ${rest.name} 引用的工作流 ${workflowName} 没有保存`);
-    const def = { ...rest, workflow };
-    const found = existingRules.find(rule => rule.name === def.name);
-    const saved = await svc('save_rule', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
-    rules.push({ id: saved.id, name: saved.name });
-  }
-  return { workflows, rules };
+
+  return async () => {
+    // 规则绑定 Workflow ID，运行器选取该 ID 的当前发布态。保存规则前读回确切版本。
+    const current = await automationList(svc, 'published_workflows');
+    const drafts = await automationList(svc, 'workflows');
+    for (const { id, name, revision, targetType } of workflows) {
+      const draft = namedDefinition(drafts, name);
+      const plan = planned.find(item => item.def.name === name);
+      if (!current.some(item => item.id === id && item.revision === revision && item.targetType === targetType) ||
+          draft?.id !== id || draft.revision !== revision || !matchesWorkflow(draft, plan.def)) {
+        throw new Error(`无法确认对账工作流的确切发布定义：${name}@${revision}`);
+      }
+    }
+    const rules = [];
+    for (const { def, workflowName, found } of bindings) {
+      const workflow = workflows.find(item => item.name === workflowName).id;
+      const saved = found?.enabled && !found.error && found.workflow === workflow
+        ? found
+        : await svc('save_rule', { ...def, workflow, ...(found ? { id: found.id, revision: found.revision } : { revision: 0 }) });
+      rules.push({ id: saved.id, name: saved.name, revision: saved.revision, workflow });
+    }
+    const installed = await automationList(svc, 'rules');
+    for (const rule of rules) {
+      const found = namedDefinition(installed, rule.name);
+      if (found?.id !== rule.id || found.revision !== rule.revision || found.workflow !== rule.workflow ||
+          !found.enabled || found.error || !matchesRule(found, bindings.find(item => item.def.name === rule.name).def)) {
+        throw new Error(`无法确认已启用的对账规则：${rule.name}@${rule.revision}`);
+      }
+    }
+    return { workflows, rules };
+  };
+}
+
+export async function saveFieldAuthorityAutomation(svc) {
+  return (await prepareFieldAuthorityAutomation(svc))();
 }
 
 function assertFieldAuthorityRelease(model) {
   try {
     model.action('ReconcileSourceLinks');
+    model.action('ReconcileTargetLinks');
   } catch {
-    throw new Error('当前生效的方案版本没有 ReconcileSourceLinks：请先安装 MDNCompany 0.8.2，再运行 --apply。');
+    throw new Error('当前生效的方案版本没有 ReconcileSourceLinks 或 ReconcileTargetLinks：请先安装 MDNCompany 0.8.2，再运行 --apply。');
   }
 }
 
@@ -230,6 +305,8 @@ const queriedObject = item => ({ id: item.ref?.id, revision: item.revision, prop
 export async function applyFieldAuthority({ db, access, model, setConflictPolicy, gateway, pipelineInputDir }) {
   assertFieldAuthorityRelease(model);
   if (pipelineInputDir !== undefined) assertCrmWritebackHasOnlyCrmObjects(pipelineInputDir);
+
+  const bindAutomation = await prepareFieldAuthorityAutomation(gateway.svc);
 
   // 1. 切换 Organization 策略之前，把旧合并写进 aliases 的名称补进 mergedAliases。
   const merges = [];
@@ -247,20 +324,21 @@ export async function applyFieldAuthority({ db, access, model, setConflictPolicy
   const policies = await applyEditPolicies(db, access, model, setConflictPolicy, { fieldAuthority: true });
 
   // 3. 对账工作流与规则。
-  const automation = await saveFieldAuthorityAutomation(gateway.svc);
+  const automation = await bindAutomation();
 
   // 4. 存量对账：全部 ScheduleEvent 与来源 Evidence；未解析的 ID 按对账前的目标清单列出。
   const targetTypes = [...new Set(RECONCILE_TYPES.flatMap(type => Object.values(FIELD_AUTHORITY[type].idLinks).map(({ target }) => target)))];
   const existingIds = new Map();
   for (const target of targetTypes) existingIds.set(target, new Set((await gateway.queryAll(target)).map(item => item.ref?.id)));
   const reconciled = { failed: [] };
+  const runId = randomUUID();
   const unresolved = [];
   for (const type of RECONCILE_TYPES) {
     reconciled[type] = 0;
     for (const object of (await gateway.queryAll(type)).map(queriedObject)) {
       if (!isSourceObject(type, object.id, object.properties)) continue;
       try {
-        await gateway.action('ReconcileSourceLinks', reconcileBackfillRequestId(type, object.id), { object: { type, id: object.id } });
+        await gateway.action('ReconcileSourceLinks', reconcileBackfillRequestId(type, object.id, runId), { object: { type, id: object.id } });
       } catch (error) {
         reconciled.failed.push({ type, id: object.id, error: error instanceof Error ? error.message : String(error) });
         continue;

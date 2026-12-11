@@ -4976,6 +4976,60 @@ export const executionActionTypes = [
     "function": "ReconcileSourceLinks"
   },
   {
+    "apiName": "ReconcileTargetLinks",
+    "description": "人员、组织或商机新增后，按当前来源 ID 补全指向该目标的行程和来源证据链接",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "automation"
+      }
+    ],
+    "renderHints": {
+      "category": "delivery"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person",
+                "Organization",
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "objectParameters": {
+      "object": "ProvenanceTracked"
+    },
+    "submissionCriteria": [],
+    "function": "ReconcileTargetLinks"
+  },
+  {
     "apiName": "RequestSelfExternalAction",
     "description": "Tier 1 自控外部动作（仅限本人无外邀日历增改删、任务、邮件草稿、新建文档/目录），提交即进入 Foundry action_effects 事务出盒由 indexer 自动执行",
     "typeClasses": [
@@ -7960,6 +8014,72 @@ export const executionFunctionTypes = [
               "enum": [
                 "ScheduleEvent",
                 "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "object"
+      ],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "ReconcileTargetLinks",
+    "description": "人员、组织或商机新增后，按当前来源 ID 补全指向该目标的行程和来源证据链接",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "object": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person",
+                "Organization",
+                "Opportunity"
               ]
             },
             "id": {

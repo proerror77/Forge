@@ -55,6 +55,7 @@ import {
   createGatewayClient,
   readOverrideRows,
 } from './deploy/apply-field-authority.mjs';
+import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES } from './deploy/field-authority-automation.mjs';
 import { deriveEditPolicies, evaluateMdnCompanyRelease } from './implementation.mjs';
 import { extractSeoGeoInputs } from './sync/extract-seo-geo-inputs.mjs';
 import { buildMdnCompanySolutionPackage, resolveDefaultFoundryEngineDir } from './workshop/solution-package.mjs';
@@ -826,8 +827,8 @@ try {
   )).rows.map(row => ({ type: row.type, policy: row.policy, propertyPolicies: row.property_policies, sourcePriorities: row.source_priorities }));
   assert.deepEqual(storedPolicies.sort(byType), deriveEditPolicies().sort(byType));
   assert.deepEqual(faApply.mergedAliases, { targetsWithMerges: 0, updated: [] });
-  assert.deepEqual(faApply.automation.workflows.map(w => w.name), ['ReconcileSourceLinksWorkflow']);
-  assert.deepEqual(faApply.automation.rules.map(r => r.name), ['rule-reconcile-schedule-event-links', 'rule-reconcile-evidence-links']);
+  assert.deepEqual(faApply.automation.workflows.map(w => w.name), FIELD_AUTHORITY_WORKFLOWS.map(w => w.name));
+  assert.deepEqual(faApply.automation.rules.map(r => r.name), FIELD_AUTHORITY_AUTOMATE_RULES.map(r => r.name));
   assert.deepEqual(faApply.reconciled.failed, []);
   assert.ok(faApply.reconciled.ScheduleEvent >= 1 && faApply.reconciled.Evidence >= 1, JSON.stringify(faApply.reconciled));
   assert.deepEqual(

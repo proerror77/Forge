@@ -60,12 +60,13 @@ ManDoNothing 用 `MDNCompany 0.3.0` 统一管理客户关系、商机推进、�
 - 商机：CRM 同步只更新 `name`、`opportunityType`、`amount`、`currency`、`pricingStatus`、`winRate` 等 CRM 字段。`stage`、`nextAction`、`nextActionDue` 在新建时取 CRM 的起始值，之后归 MDN。
 - 合并进来的组织名称记在 MDN 负责的 `mergedAliases`；按名称匹配组织的脚本统一用 `sync/organization-names.mjs` 的 `organizationNames()`。
 - 行程和来源证据上的 `ownerPersonId`、`matchedOrganizationId`、`matchedOpportunityId` 由 `ReconcileSourceLinks` 对账成链接。规则 `rule-reconcile-schedule-event-links`、`rule-reconcile-evidence-links` 在这些 ID 变化或对象新增时触发。
+- 人员、组织或商机新增时，另外三条规则调用 `ReconcileTargetLinks`，按当前来源字段中的规范 ID 精确补链。人工登记证据与未列入 `FIELD_AUTHORITY.idLinks` 的链接继续由各自操作管理。
 
 ### 上线步骤（需负责人单独批准）
 
 1. 安装 `MDNCompany 0.8.2`，同时更新运行时副本：`pa/mcp-permissions-matrix.json` 复制为 `$MDN_COMPANY_HOME/runtime/mcp-permissions-matrix.json`；`sync/` 下本次改过的脚本（`sync-crm-state`、`sync-schedules`、`sales-lookup`、`collect-comm-intake`、`collect-social-job-leads`、`extract-pipeline-inputs`、`extract-aux-pipeline-inputs`、`run-pre-meeting-brief`、`bridge-personal-business-commitments`）连同新增的 `organization-names.mjs` 复制到 `$MDN_COMPANY_HOME/runtime/sync/`。然后运行 `node capabilities/provision-advanced-capabilities.mjs`，更新已保存的商机推进手册工作流和 Q4 经营方案评估套件：旧定义会改 CRM 商机的 `sourceVersion`、金额和赢率，装上 0.8.2 后会被拒绝，发布证明也会因此不通过。
 2. 运行 `node deploy/apply-field-authority.mjs --report`（只读），由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。报告里的 `crmWriteback` 必须没有 MDN 登记的对象：`pipeline-inputs/` 下的 `crm_organizations.csv`、`crm_persons.csv` 经 D1 管道写回 CRM 数据源，切换策略后，回写的旧值会盖掉 MDN 登记的组织和人员上的修改。新的 `extract-pipeline-inputs.mjs` 只导出 CRM 对象，约 10 分钟内会重写这两个文件；没重写之前 `--apply` 会拒绝执行。
-3. 运行 `node deploy/apply-field-authority.mjs --apply`：补 `mergedAliases` → 写入字段权威策略 → 安装对账规则 → 补全存量链接，并列出未解析的 ID。
+3. 运行 `node deploy/apply-field-authority.mjs --apply`。脚本先检查名称和发布权限，按触发对象类型准备五个已发布的工作流，再补 `mergedAliases`、写策略、绑定对账规则并回填存量链接。输出包含绑定的工作流、发布修订号和未解析的 ID。
 4. 策略写入之后，再用 `deploy/install-seo-geo-extract-launchd.mjs` 重新安装站点巡检抽取器；顺序反过来时，巡检的 `unknown` 可能盖过 GSC 的 `indexed`。
 5. 某个来源下一次提交某一行时，这一行上的旧人工值让位于来源的值；来源不再提交的行、或数据行里没有的字段，人工值会一直保留，需要清除的另行处理并取得批准。
 

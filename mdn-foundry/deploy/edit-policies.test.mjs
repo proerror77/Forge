@@ -11,8 +11,10 @@ import {
   inspectCrmWriteback,
   planMergedAliasBackfill,
   reconcileBackfillRequestId,
+  saveFieldAuthorityAutomation,
 } from './apply-field-authority.mjs';
 import { applyEditPolicies, LEGACY_EDIT_POLICIES } from './edit-policies.mjs';
+import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
 
 const DB = Object.freeze({ name: 'db' });
 const ACCESS = Object.freeze({ name: 'access' });
@@ -156,18 +158,30 @@ function fakeGateway(data, log) {
       return input.organization ?? input.object;
     },
     async svc(op, body = {}) {
-      if (op === 'workflows' || op === 'rules') return { items: [] };
+      if (op === 'workflows' || op === 'rules') return { items: saved[op] };
+      if (op === 'workbench_access') return { canPublishWorkflows: true };
+      if (op === 'published_workflows') return { items: saved.workflows.filter(w => w.publication)
+        .map(w => ({ id: w.id, ...w.publication })) };
       if (op === 'save_workflow') {
         log.push(`svc:save_workflow:${body.name}`);
-        saved.workflows.push(body);
-        ids.workflow += 1;
-        return { id: `wf-${ids.workflow}`, name: body.name, revision: 1 };
+        const item = { ...body, id: `wf-${++ids.workflow}`, revision: 1 };
+        saved.workflows.push(item);
+        return item;
+      }
+      if (op === 'publish_workflow') {
+        log.push(`svc:publish_workflow:${body.id}`);
+        const item = saved.workflows.find(w => w.id === body.id);
+        assert.equal(item.revision, body.revision);
+        item.publication = { revision: body.revision, targetType: body.targetType };
+        return body;
       }
       if (op === 'save_rule') {
         log.push(`svc:save_rule:${body.name}`);
-        saved.rules.push(body);
-        ids.rule += 1;
-        return { id: `rule-${ids.rule}`, name: body.name, revision: 1 };
+        const workflow = saved.workflows.find(w => w.id === body.workflow);
+        assert.equal(workflow.publication?.targetType, body.query.type);
+        const item = { ...body, query: { where: {}, ...body.query }, id: `rule-${++ids.rule}`, revision: 1 };
+        saved.rules.push(item);
+        return item;
       }
       throw new Error(`unexpected service ${op}`);
     },
@@ -193,7 +207,7 @@ const APPLY_DATA = {
   follow: { 'org-acc_1:mergedAliases': [item('Organization', 'org-yi', { name: '乙分公司' }, 2)] },
 };
 
-test('上线按顺序执行：先补合并名称，再切换策略，再装规则，最后对账', async () => {
+test('上线预先发布工作流，再补合并名称、切换策略、绑定规则和回填', async () => {
   const log = [];
   const calls = [];
   const gateway = fakeGateway(APPLY_DATA, log);
@@ -205,17 +219,16 @@ test('上线按顺序执行：先补合并名称，再切换策略，再装规�
     gateway,
     pipelineInputDir: writebackDir({ mdnOrganization: false }),
   });
-  assert.deepEqual(log, [
+  const backfillAt = log.findIndex(line => line.startsWith('action:ReconcileSourceLinks:'));
+  assert.deepEqual(log.slice(0, backfillAt), [
+    ...FIELD_AUTHORITY_WORKFLOWS.flatMap(({ name }, i) => [`svc:save_workflow:${name}`, `svc:publish_workflow:wf-${i + 1}`]),
     'action:UpdateOrganizationProfile:field-authority-merged-aliases-org-acc_1-r4',
     ...deriveEditPolicies().map(({ type }) => `policy:${type}`),
-    'svc:save_workflow:ReconcileSourceLinksWorkflow',
-    'svc:save_rule:rule-reconcile-schedule-event-links',
-    'svc:save_rule:rule-reconcile-evidence-links',
-    'action:ReconcileSourceLinks:reconcile-backfill-ScheduleEvent-sched-1',
-    'action:ReconcileSourceLinks:reconcile-backfill-Evidence-ev-min-1',
+    ...FIELD_AUTHORITY_AUTOMATE_RULES.map(({ name }) => `svc:save_rule:${name}`),
   ]);
-  for (const rule of gateway.saved.rules) {
-    assert.equal(rule.workflow, 'wf-1');
+  assert.equal(log.length - backfillAt, 2);
+  for (const [i, rule] of gateway.saved.rules.entries()) {
+    assert.equal(rule.workflow, `wf-${i + 1}`);
     assert.equal(Object.hasOwn(rule, 'workflowName'), false);
   }
   assert.deepEqual(summary.mergedAliases, { targetsWithMerges: 1, updated: ['org-acc_1'] });
@@ -280,11 +293,28 @@ test('方案版本缺少对账操作时拒绝上线，不做任何写入', async
 });
 
 test('对账请求号不超过 128 个字符', () => {
-  assert.equal(reconcileBackfillRequestId('ScheduleEvent', 'sched-1'), 'reconcile-backfill-ScheduleEvent-sched-1');
-  const longA = reconcileBackfillRequestId('ScheduleEvent', `sched-${'a'.repeat(190)}`);
-  const longB = reconcileBackfillRequestId('ScheduleEvent', `sched-${'b'.repeat(190)}`);
+  assert.equal(reconcileBackfillRequestId('ScheduleEvent', 'sched-1', 'run'), 'reconcile-backfill-ScheduleEvent-sched-1-run');
+  const longA = reconcileBackfillRequestId('ScheduleEvent', `sched-${'a'.repeat(190)}`, 'run');
+  const longB = reconcileBackfillRequestId('ScheduleEvent', `sched-${'b'.repeat(190)}`, 'run');
   assert.ok(longA.length <= 128, longA);
   assert.ok(longA.startsWith('reconcile-backfill-ScheduleEvent-'));
   assert.notEqual(longA, longB);
-  assert.equal(longA, reconcileBackfillRequestId('ScheduleEvent', `sched-${'a'.repeat(190)}`));
+  assert.equal(longA, reconcileBackfillRequestId('ScheduleEvent', `sched-${'a'.repeat(190)}`, 'run'));
+});
+
+test('重复安装复用发布和绑定，同名人工定义拒绝接管', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log);
+  const first = await saveFieldAuthorityAutomation(gateway.svc);
+  log.length = 0;
+  assert.deepEqual(await saveFieldAuthorityAutomation(gateway.svc), first);
+  assert.deepEqual(log, []);
+
+  const workflow = gateway.saved.workflows[1];
+  workflow.revision += 1;
+  await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /草稿与发布指针不同/);
+  workflow.revision -= 1;
+  workflow.steps = [{ name: 'manual', action: 'UpdateOrganizationProfile', input: {} }];
+  await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /同名工作流的定义不同/);
+  assert.deepEqual(log, []);
 });
