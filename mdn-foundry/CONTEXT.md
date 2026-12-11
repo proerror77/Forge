@@ -31,9 +31,43 @@ ManDoNothing 用 `MDNCompany 0.3.0` 统一管理客户关系、商机推进、�
 ### Backing Data Sources、单一事实源与 `user_wins` 冲突策略
 
 - **仅声明 2 个真实 CRM Backing Data Sources**：`CrmOrganizationSource`（绑定 `Organization`）与 `CrmPersonSource`（绑定 `Person`），通过 `POST /ontology/services/submit_index` 提交有序批次并由 Foundry Indexer 落盘。
-- **人工编辑字段隔离**：两类数据源的 `properties` 映射与投影白名单均**不包含** `legalName`、`confirmationState`、`recordedAt`、`updatedAt`；运行时为 `Organization` 与 `Person` 配置 `edit_policy: 'user_wins'`，确保 `UpdateOrganizationProfile` / `UpdatePersonProfile` / `MergeOrganizations` 写入的人工核实值在后续 `submit_index` 重放后持续保留。
+- **人工编辑字段隔离**：两类数据源的 `properties` 映射与投影白名单均**不包含** `legalName`、`confirmationState`、`recordedAt`、`updatedAt`；运行时为 `Organization` 与 `Person` 配置 `edit_policy: 'user_wins'`，确保 `UpdateOrganizationProfile` / `UpdatePersonProfile` / `MergeOrganizations` 写入的人工核实值在后续 `submit_index` 重放后持续保留。这是字段权威上线前的策略，上线后的规则见下文“字段权威”。
 - **保留前缀守卫**：`CanRegisterOrganization` 与 `CanRegisterPerson` 拒绝手工登记 `org-acc_`、`org-par_`、`person-con_` 前缀 ID；CRM 实体间图谱关系（`PersonOrganization`、`OpportunityOrganization`、`OpportunityPrimaryContact`）由纯链接幂等 Action `LinkCrmRelationships` 维护，不触碰对象属性。
 - **人/组织/证据单一事实源**：所有业务对象不存冗余的负责人/组织/验收人/证据 URI 文本属性，统一通过强类型 `Person`、`Organization`、`Evidence` 链接表达，只读查询按需遍历派生显示名。审计身份字段（`Decision.decidedBy`、`Decision.supersededByActor`、`AcceptanceReview.recordedBy`）记录操作主体标识（`principal.clientId ?? principal.owner`），不属于自然人链接。
+
+## 字段权威
+
+每个字段只有一个负责方：某个数据源、几个数据源按优先级、来源给起始值后归 MDN（`initial`），或者 MDN。设计与实现记录见 `docs/FIELD-AUTHORITY-DESIGN.md`。
+
+### 规则在哪里
+
+- `implementation.mjs` 的 `FIELD_AUTHORITY`：`Organization`、`Person`、`Asset`、`Opportunity`、`CommunicationIntake`、`Evidence`、`ScheduleEvent`、`WebPage`、`FeishuTaskCompletionSignal` 各自代表什么、怎样判定来源对象、每个字段由谁负责。`test/field-authority.test.mjs` 校验它与本体一致。
+- 守卫：全部操作和编辑函数注册时都经过 `guarded()`。MDN 内部写来源负责的字段、创建来源对象，或者 CRM 同步身份写 MDN 负责的字段，都会抛出 `FieldAuthorityError`，消息写明该到哪里修改。经 HTTP 或 MCP 调用时，引擎只返回 500 “Internal server error”，具体消息在网关日志里。
+- 引擎冲突策略由 `deriveEditPolicies()` 推导，统一经 `deploy/edit-policies.mjs` 的 `applyEditPolicies()` 写入，每次都传完整的字段策略与来源优先级。
+
+### 来源字段到哪里修改
+
+| 负责方 | 修改位置 |
+| --- | --- |
+| CRM（组织、联系人，以及商机的 CRM 字段） | 在 CRM 中修改，下一次同步后生效 |
+| 销售资料库 | Forge `sales/` 目录 |
+| 会议纪要 | 会议纪要原文 |
+| 日历（行程的时间、地点、议程） | 在日历中修改；改期用 `RequestScheduleEventReschedule`，没有外部组织的内部行程自动发送更新，客户或外部组织的行程先审批，新时间在日历同步回来后显示 |
+| 站点巡检 | 修改并部署站点 |
+| Google Search Console、沟通采集、增长归因 | 采集到的观测，不能在 MDN 中修改 |
+| 飞书任务 | 飞书任务 |
+
+- 商机：CRM 同步只更新 `name`、`opportunityType`、`amount`、`currency`、`pricingStatus`、`winRate` 等 CRM 字段。`stage`、`nextAction`、`nextActionDue` 在新建时取 CRM 的起始值，之后归 MDN。
+- 合并进来的组织名称记在 MDN 负责的 `mergedAliases`；按名称匹配组织的脚本统一用 `sync/organization-names.mjs` 的 `organizationNames()`。
+- 行程和来源证据上的 `ownerPersonId`、`matchedOrganizationId`、`matchedOpportunityId` 由 `ReconcileSourceLinks` 对账成链接。规则 `rule-reconcile-schedule-event-links`、`rule-reconcile-evidence-links` 在这些 ID 变化或对象新增时触发。
+
+### 上线步骤（需负责人单独批准）
+
+1. 安装 `MDNCompany 0.8.2`，同时更新运行时副本：`pa/mcp-permissions-matrix.json` 复制为 `$MDN_COMPANY_HOME/runtime/mcp-permissions-matrix.json`；`sync/` 下本次改过的脚本（`sync-crm-state`、`sync-schedules`、`sales-lookup`、`collect-comm-intake`、`collect-social-job-leads`、`extract-aux-pipeline-inputs`、`run-pre-meeting-brief`、`bridge-personal-business-commitments`）连同新增的 `organization-names.mjs` 复制到 `$MDN_COMPANY_HOME/runtime/sync/`。
+2. 运行 `node deploy/apply-field-authority.mjs --report`（只读），由负责人逐条决定导出的人工值保留还是放弃；要保留的值先在来源系统里改好。
+3. 运行 `node deploy/apply-field-authority.mjs --apply`：补 `mergedAliases` → 写入字段权威策略 → 安装对账规则 → 补全存量链接，并列出未解析的 ID。
+4. 策略写入之后，再用 `deploy/install-seo-geo-extract-launchd.mjs` 重新安装站点巡检抽取器；顺序反过来时，巡检的 `unknown` 可能盖过 GSC 的 `indexed`。
+5. 某个来源下一次提交某一行时，这一行上的旧人工值让位于来源的值；来源不再提交的行、或数据行里没有的字段，人工值会一直保留，需要清除的另行处理并取得批准。
 
 ## 经营与关系层
 
