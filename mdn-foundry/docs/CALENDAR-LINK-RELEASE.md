@@ -14,7 +14,7 @@ node mdn-foundry/deploy/apply-field-authority.mjs --report --home '<MDNCompany �
 
 ## 日程和来源身份
 
-日程实例按提供方、日历 ID、外部事件 ID 识别。旧 `evt-` 和 `sched-` 有唯一实例映射时沿用原主键。跨日历同号独立处理。既有重号、无法确认日历的旧记录和同一实例的矛盾快照由 `pipeline-inputs/calendar-identity-review.json` 列出。涉及既有重复日程或完成证据的行暂停出现在新的来源快照中，供审批后再处理。管道使用 upsert，缺席的行继续留存。
+日程实例按提供方、日历 ID、外部事件 ID 识别。旧 `evt-` 和 `sched-` 有唯一实例映射时沿用原主键。跨日历同号独立处理。既有重号、无法确认日历的旧记录、同一实例的矛盾快照和多个实例认领同一条待同步日程，均由 `pipeline-inputs/calendar-identity-review.json` 列出。待确认的日程及其完成证据暂停出现在新的来源快照中，供审批后再处理。管道使用 upsert，缺席的行继续留存。
 
 渠道消息导致新建时，`sync-schedules.mjs` 先等待 ScheduleEventSource Indexing 回执，再通过 `RequestSelfExternalAction` 派发。已有日历实例由 `RecordScheduleObservation` 绑定到同一对象。补登沿用同一去重键和已有派发。改期继续使用 `RequestScheduleEventReschedule`，客户日程走现有审批，时间由后续日历快照更新。业务名称匹配仅产出单一候选的权威 ID。共享别名或多笔活跃商机通过 `InspectSourceLinks` 读回原因和候选。
 

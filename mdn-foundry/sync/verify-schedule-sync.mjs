@@ -575,6 +575,16 @@ async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir
     startAt: pastStart, endAt: pastEnd, eventKind: 'client_meeting', matchedOrganizationId: org.id,
     externalCalendarProvider: 'feishu_primary', externalCalendarEventId: 'duplicate-history-event',
   })));
+  const claimedSchedule = legacyRow('evt-copied-calendar-claim', { name: '待同步内部例会' });
+  await ingestScheduled([claimedSchedule]);
+  const beforeClaims = await read('ScheduleEvent', claimedSchedule.id);
+  const claimMarker = `**MDNCompany ID**：\`${claimedSchedule.id}\`\n去重键：\`${claimedSchedule.dedupeKey}\``;
+  const claimIds = ['calendar-claim-first', 'calendar-claim-second'];
+  for (const [index, id] of claimIds.entries()) {
+    current.events.push({
+      ...event(id, opts.calendarId, `日历副本 ${index + 1}`, futureStart, futureEnd), description: claimMarker,
+    });
+  }
   await writeCalendar(current);
   const child = promisify(execFile);
   const env = {
@@ -614,6 +624,11 @@ async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir
   assert.deepEqual(forExternalId('old-calendar-1').map(item => item.ref.id), [legacyMatched.id]);
   assert.deepEqual(forExternalId('two-calendars-event').map(item => item.properties.externalCalendarId).sort(), ['synthetic-primary', 'synthetic-secondary']);
   const reviews = JSON.parse(await readFile(join(homeDir, 'pipeline-inputs', 'calendar-identity-review.json'), 'utf8'));
+  assert.deepEqual(await read('ScheduleEvent', claimedSchedule.id), beforeClaims);
+  assert.ok(claimIds.every(id => forExternalId(id).length === 0));
+  const duplicateClaim = reviews.issues.find(item => item.reason === 'ambiguous_pending_schedule_claims');
+  assert.deepEqual(duplicateClaim?.scheduleIds, [claimedSchedule.id]);
+  assert.deepEqual(duplicateClaim?.calendarIdentities.map(([, , id]) => id), claimIds);
   assert.ok(reviews.issues.some(item => item.reason === 'ambiguous_existing_calendar_identity' &&
     item.scheduleIds.includes('evt-historical-duplicate') && item.scheduleIds.includes('sched-historical-duplicate')));
   for (const [externalId, field, reason] of [

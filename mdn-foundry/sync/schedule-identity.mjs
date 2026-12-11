@@ -32,10 +32,35 @@ function group(items, keyOf) {
 
 export function buildCalendarIndex(rows, observations) {
   const rowsById = new Map(rows.map(row => [row.id, row]));
+  function pendingSchedule(description) {
+    if (typeof description !== 'string') return undefined;
+    const marker = description.match(/MDNCompany ID\*\*：`([^`]+)`/)?.[1];
+    const row = rowsById.get(marker);
+    if (row && !row.externalCalendarEventId && description.includes(`去重键：\`${row.dedupeKey}\``)) return row;
+    return undefined;
+  }
   const existing = group(rows.filter(row => row.externalCalendarEventId), row => calendarResourceKey(calendarIdentity(row)));
   const observed = group(observations.map(calendarIdentity).filter(item => item.eventId), calendarResourceKey);
   const blocked = new Set();
   const issues = [];
+  const claimsBySchedule = new Map();
+  for (const event of observations) {
+    if (String(event.status ?? '').toLowerCase() === 'cancelled') continue;
+    const row = pendingSchedule(event.description);
+    const identity = calendarIdentity(event);
+    if (!row || !identity.eventId) continue;
+    const claims = claimsBySchedule.get(row.id) ?? new Set();
+    claims.add(calendarIdentityKey(identity));
+    claimsBySchedule.set(row.id, claims);
+  }
+  for (const [id, claims] of claimsBySchedule) {
+    if (claims.size < 2) continue;
+    blocked.add(id);
+    issues.push({
+      reason: 'ambiguous_pending_schedule_claims', scheduleIds: [id],
+      calendarIdentities: [...claims].sort().map(key => JSON.parse(key)),
+    });
+  }
   for (const [resource, candidates] of existing) {
     const identities = candidates.map(calendarIdentity);
     const observedCalendars = uniq((observed.get(resource) ?? []).map(item => item.calendarId));
@@ -55,10 +80,8 @@ export function buildCalendarIndex(rows, observations) {
         const stored = calendarIdentity(row);
         return !stored.calendarId || !identity.calendarId || stored.calendarId === identity.calendarId;
       });
-      const marker = description.match(/MDNCompany ID\*\*：`([^\`]+)`/)?.[1];
-      const hinted = rowsById.get(marker);
-      if (hinted && !hinted.externalCalendarEventId && description.includes(`去重键：\`${hinted.dedupeKey}\``) &&
-          !compatible.some(row => row.id === hinted.id)) compatible.push(hinted);
+      const hinted = pendingSchedule(description);
+      if (hinted && !compatible.some(row => row.id === hinted.id)) compatible.push(hinted);
       const namespaces = uniq((observed.get(calendarResourceKey(identity)) ?? []).map(item => item.calendarId));
       if (!identity.calendarId || compatible.length > 1 || compatible.some(row => blocked.has(row.id)) ||
           (compatible.some(row => !calendarIdentity(row).calendarId) && namespaces.length !== 1)) {
