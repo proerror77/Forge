@@ -12,6 +12,10 @@ export const crmObjectTypes = [
     "primaryKey": "id",
     "titleProperty": "name",
     "properties": {
+      "relationshipReview": {
+        "description": "来源匹配存在歧义时记录待确认原因及候选 ID。",
+        "schema": { "type": "string", "maxLength": 8000 }
+      },
       "id": {
         "description": "Shared property",
         "schema": {},
@@ -2691,6 +2695,12 @@ export const crmLinkTypes = [
       "prominent": true,
       "category": "evidence"
     },
+    "properties": {
+      "sourceAuthority": {
+        "description": "来源对账在创建此边时写入的归属。历史未标记边保留原归属。",
+        "schema": { "type": "string", "enum": ["mdn-source-reconciliation"] }
+      }
+    },
     "from": {
       "type": "Evidence",
       "name": "organization",
@@ -2746,6 +2756,12 @@ export const crmLinkTypes = [
     "renderHints": {
       "prominent": true,
       "category": "evidence"
+    },
+    "properties": {
+      "sourceAuthority": {
+        "description": "来源对账在创建此边时写入的归属。历史未标记边保留原归属。",
+        "schema": { "type": "string", "enum": ["mdn-source-reconciliation"] }
+      }
     },
     "from": {
       "type": "Evidence",
@@ -12524,6 +12540,7 @@ export const crmDataSources = [
     "objectType": "Evidence",
     "function": "ReadMeetingMinutesSnapshot",
     "properties": {
+      "relationshipReview": "relationshipReview",
       "id": "id",
       "name": "name",
       "kind": "kind",

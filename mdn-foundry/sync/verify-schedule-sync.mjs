@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -8,8 +8,9 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createGatewayClient } from '../deploy/apply-field-authority.mjs';
+import { createGatewayClient, saveFieldAuthorityAutomation } from '../deploy/apply-field-authority.mjs';
 import {
   ALL_SECURITY_GROUPS,
   configureNativeFoundrySecurity,
@@ -32,11 +33,16 @@ const fromEngine = relPath => import(pathToFileURL(resolve(engineDirectory, relP
 const engineRequire = createRequire(resolve(engineDirectory, 'apps/gateway/host.js'));
 const importEngineDep = async pkg => import(pathToFileURL(engineRequire.resolve(pkg)).href);
 
+process.env.FOUNDRY_RULE_WORKFLOW_RESOLUTION = 'legacy';
+process.env.FOUNDRY_RULE_PUBLISHED_WORKFLOW_ONTOLOGIES = 'MDNCompany';
+
 const [
   { loadInstallation },
   { Database },
   { Metadata },
   { Indexing },
+  { Automation },
+  { setConflictPolicy },
   { Access, businessGrants, setGrants },
   { createHostApp },
   { readConfig },
@@ -47,6 +53,8 @@ const [
   fromEngine('packages/runtime/database.js'),
   fromEngine('packages/runtime/metadata.js'),
   fromEngine('packages/runtime/indexing.js'),
+  fromEngine('packages/runtime/automation.js'),
+  fromEngine('packages/runtime/edit-history.js'),
   fromEngine('packages/runtime/access.js'),
   fromEngine('apps/gateway/host.js'),
   fromEngine('packages/core/config.js'),
@@ -277,6 +285,11 @@ if (args[0] === 'calendar' && args[1] === '+agenda') {
   process.exit(0);
 }
 
+if (args[0] === 'minutes' && args[1] === '+search') {
+  console.log(JSON.stringify({ ok: true, data: { items: [] } }));
+  process.exit(0);
+}
+
 if (args[0] === 'calendar' && args[1] === '+create') {
   const summary = getFlag('--summary');
   const start = getFlag('--start');
@@ -416,6 +429,229 @@ async function verifyLinkedReschedule({ gatewayUrl, metadata, capabilities, cale
   console.log(JSON.stringify({ status: 'PASS', gate: 'linked-reschedule', calendarId, updates: updateCalls.length }));
 }
 
+async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir, calendarDbPath, candidatesPath,
+  emptyCandidatesPath, runWithIndex, withIndexWorker }) {
+  const ref = (type, id) => ({ type, id });
+  const action = (name, id, input) => gateway.action(name, id, input);
+  const read = (type, id) => gateway.svc('read_object', { object: ref(type, id) });
+  const follow = async (object, link) => (await gateway.svc('follow_links', { object, link })).map(item => item.ref.id);
+  const calendar = async () => JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  const writeCalendar = data => writeFile(calendarDbPath, JSON.stringify(data));
+  const person = ref('Person', 'person-sonic');
+  const org = ref('Organization', 'org-meishe-test');
+  const opp = ref('Opportunity', 'opp-meishe-freight');
+  await action('RegisterPerson', 'release-person', { id: person.id, name: '测试负责人' });
+  await action('RegisterOrganization', 'release-org', { id: org.id, name: '美设国际物流', orgRole: 'prospect', aliases: ['共同别名'] });
+  await action('RecordOpportunity', 'release-opp', { id: opp.id, name: '美设国际物流合作', stage: 'qualified', ownerPerson: person, organization: org });
+  const project = ref('Project', 'proj-meishe-pilot');
+  await action('RegisterProject', 'release-project', {
+    id: project.id, name: '合成试点', kind: 'client_delivery', objective: '验收行程项目关系',
+    businessOwnerOrg: org, primaryOwnerPerson: person, clientOrganization: org, originOpportunity: opp, dataScope: 'company_internal',
+  });
+  const commitment = ref('Commitment', 'comm-meishe-sow');
+  await action('RecordCommitment', 'release-commitment', {
+    project, id: commitment.id, name: '合成承诺', ownerPerson: person, recipientOrg: org,
+    dueCondition: '测试完成', criterion: '确认日程关系', scopeEvidence: {
+      sourceRef: 'fixture:schedule-release', sourceVersion: 'v1', occurredAt: '2026-11-30T10:00:00+08:00',
+    },
+  });
+  const opts = {
+    homeDir, gatewayUrl, token: 'tok-operator', personalHomeDir: join(homeDir, 'unused-personal'),
+    checkpointPath: join(homeDir, 'state', 'schedule-sync-checkpoint.json'), calendarId: 'synthetic-primary',
+    mode: 'apply', hours: 8, channels: ['wechat'], classifier: 'deepseek', nowIso: '2026-11-30T14:00:00+08:00',
+    candidatesFile: candidatesPath, skipCalendarWrite: false,
+  };
+  await writeFile(candidatesPath, JSON.stringify([{ channel: 'wechat', chatTitle: '合成客户', text: '美设 12月2日 15:00 评审' }]));
+  await writeFile(emptyCandidatesPath, '[]');
+  const preview = await runWithIndex({ ...opts, mode: 'dry-run' });
+  assert.equal(preview.company.items[0].calendarAction, 'would_dispatch_feishu_create_action');
+  assert.equal((await gateway.queryAll('ScheduleEvent')).length, 0);
+  assert.equal((await calendar()).createCalls.length, 0);
+
+  const created = (await runWithIndex(opts)).company.items[0];
+  const schedule = ref('ScheduleEvent', created.scheduleEventId);
+  assert.equal(created.calendarAction, 'dispatched_feishu_create_action');
+  assert.equal((await calendar()).createCalls.length, 0);
+  const queuedReplay = (await runWithIndex(opts)).company.items[0];
+  assert.equal(queuedReplay.dispatchId, created.dispatchId);
+  assert.equal(await capabilities.effects.runOne(), true);
+  assert.equal(await capabilities.effects.runOne(), false);
+  const synced = await read(schedule.type, schedule.id);
+  assert.equal(synced.properties.externalCalendarId, opts.calendarId);
+  assert.equal(synced.properties.calendarSyncState, 'synced');
+  const eventId = synced.properties.externalCalendarEventId;
+  assert.equal((await runWithIndex(opts)).company.items[0].calendarAction, 'already_synced');
+  assert.equal((await calendar()).createCalls.length, 1);
+  for (const [end, target, reverse] of [['ownerPerson', person, 'scheduleEvents'],
+    ['organization', org, 'scheduleEvents'], ['opportunity', opp, 'scheduleEvents']]) {
+    assert.deepEqual(await follow(schedule, end), [target.id]);
+    assert.deepEqual(await follow(target, reverse), [schedule.id]);
+  }
+
+  assert.deepEqual(await follow(schedule, 'project'), [project.id]);
+  assert.deepEqual(await follow(schedule, 'commitment'), [commitment.id]);
+
+  let offset = 0;
+  async function ingestScheduled(rows) {
+    return withIndexWorker(async () => {
+      const tx = await gateway.svc('submit_index', {
+        source: 'ScheduleEventSource', stream: 'synthetic-history', offset: ++offset, mode: 'batch',
+        observedAt: new Date().toISOString(), rows, deleted: [],
+      });
+      for (let attempts = 0; attempts < 100; attempts += 1) {
+        const receipt = await gateway.svc('index_status', { id: tx.id });
+        if (receipt.state === 'applied') return;
+        assert.equal(receipt.state, 'pending', JSON.stringify(receipt));
+        await delay(30);
+      }
+      assert.fail('合成日程摄入未完成');
+    });
+  }
+  const startAt = '2026-12-05T10:00:00+08:00';
+  const endAt = '2026-12-05T11:00:00+08:00';
+  const legacyRow = (id, fields) => ({
+    id, name: id, eventKind: 'internal_meeting', status: 'confirmed', startAt, endAt, sourceChannel: 'manual',
+    calendarSyncState: 'pending', dataScope: 'company_internal', ownerPersonId: person.id, dedupeKey: id,
+    sourceSystem: 'manual', sourceId: id, ...fields,
+  });
+  const legacyMatched = legacyRow('evt-old-matched', {
+    name: '已有日历进度会', externalCalendarProvider: 'feishu_primary', externalCalendarEventId: 'old-calendar-1',
+    matchedOrganizationId: org.id,
+  });
+  const pending = legacyRow('evt-old-pending', { name: '未登记业务例会' });
+  await ingestScheduled([legacyMatched, pending]);
+  const snapshot = await calendar();
+  const event = (eventId, calendarId, summary, start = startAt, end = endAt) => ({
+    event_id: eventId, calendar_id: calendarId, summary,
+    start_time: { datetime: start }, end_time: { datetime: end },
+  });
+  snapshot.events.push(event('old-calendar-1', opts.calendarId, legacyMatched.name));
+  await writeCalendar(snapshot);
+  const backlog = await runWithIndex({ ...opts, classifier: 'rules', candidatesFile: emptyCandidatesPath });
+  assert.equal(backlog.company.backlogSyncedCount, 2);
+  assert.equal((await read('ScheduleEvent', legacyMatched.id)).properties.externalCalendarId, opts.calendarId);
+  assert.deepEqual(await follow(ref('ScheduleEvent', legacyMatched.id), 'organization'), [org.id]);
+  assert.equal(await capabilities.effects.runOne(), true);
+  assert.equal(await capabilities.effects.runOne(), false);
+  assert.equal((await read('ScheduleEvent', pending.id)).properties.calendarSyncState, 'synced');
+  assert.equal((await calendar()).createCalls.length, 2, '新建和补登各一次，绑定已存在事件没有外发');
+
+  const rescheduleCandidates = [{ channel: 'wechat', chatTitle: '合成客户', text: '美设改到 12月3日 16:00' }];
+  await writeFile(candidatesPath, JSON.stringify(rescheduleCandidates));
+  const [reschedule] = (await runWithIndex(opts)).company.mutations;
+  assert.equal(reschedule.linkedScheduleEventId, schedule.id);
+  const dispatch = await read('ExternalDispatch', reschedule.dispatchId);
+  assert.equal(dispatch.properties.status, 'pending_approval');
+  assert.equal((await calendar()).updateCalls.length, 0);
+  await action('ApproveExternalDispatch', 'release-reschedule-approval', { dispatch: dispatch.ref, expectedRevision: dispatch.revision });
+  const approved = await read(dispatch.ref.type, dispatch.ref.id);
+  await action('ExecuteApprovedExternalDispatch', 'release-reschedule-dispatch', { dispatch: approved.ref, expectedRevision: approved.revision });
+  assert.equal(await capabilities.effects.runOne(), true);
+  assert.equal(await capabilities.effects.runOne(), false);
+  assert.equal((await calendar()).updateCalls.length, 1);
+  assert.equal((await read(schedule.type, schedule.id)).properties.startAt, synced.properties.startAt);
+
+  // 用真实只读提取脚本、CSV 管道以及 Indexer 验证改期和模糊身份场景。
+  await action('RegisterOrganization', 'release-shared-alias', {
+    id: 'org-shared', name: '第二个组织', orgRole: 'prospect', aliases: ['共同别名'],
+  });
+  await action('RecordOpportunity', 'release-second-opp', {
+    id: 'opp-second', name: '第二个活跃商机', stage: 'qualified', ownerPerson: person, organization: org,
+  });
+  const current = await calendar();
+  const pastStart = new Date(Date.now() - 2 * 86400_000).toISOString();
+  const pastEnd = new Date(Date.now() - 2 * 86400_000 + 3600_000).toISOString();
+  const futureStart = new Date(Date.now() + 3 * 86400_000).toISOString();
+  const futureEnd = new Date(Date.now() + 3 * 86400_000 + 3600_000).toISOString();
+  current.events.push(
+    event('shared-alias-event', opts.calendarId, '[公司] 共同别名评审', futureStart, futureEnd),
+    event('multiple-opps-event', opts.calendarId, '[公司] 美设国际物流新项目', futureStart, futureEnd),
+    event('two-calendars-event', 'synthetic-primary', '内部复盘 A', futureStart, futureEnd),
+    event('two-calendars-event', 'synthetic-secondary', '内部复盘 B', futureStart, futureEnd),
+    event('duplicate-history-event', opts.calendarId, '美设国际物流会议', pastStart, pastEnd),
+    event('new-completed-event', opts.calendarId, '美设国际物流完成会议', pastStart, pastEnd),
+  );
+  await ingestScheduled(['evt-historical-duplicate', 'sched-historical-duplicate'].map(id => legacyRow(id, {
+    startAt: pastStart, endAt: pastEnd, eventKind: 'client_meeting', matchedOrganizationId: org.id,
+    externalCalendarProvider: 'feishu_primary', externalCalendarEventId: 'duplicate-history-event',
+  })));
+  const claimedSchedule = legacyRow('evt-copied-calendar-claim', { name: '待同步内部例会' });
+  await ingestScheduled([claimedSchedule]);
+  const beforeClaims = await read('ScheduleEvent', claimedSchedule.id);
+  const claimMarker = `**MDNCompany ID**：\`${claimedSchedule.id}\`\n去重键：\`${claimedSchedule.dedupeKey}\``;
+  const claimIds = ['calendar-claim-first', 'calendar-claim-second'];
+  for (const [index, id] of claimIds.entries()) {
+    current.events.push({
+      ...event(id, opts.calendarId, `日历副本 ${index + 1}`, futureStart, futureEnd), description: claimMarker,
+    });
+  }
+  await writeCalendar(current);
+  const child = promisify(execFile);
+  const env = {
+    ...process.env,
+    MDN_COMPANY_HOME: homeDir, MDN_GATEWAY_URL: gatewayUrl, FOUNDRY_DEV_TOKEN: 'tok-operator',
+    MDN_LARK_CLI_PATH: join(fixture, 'bin', 'lark-cli'), MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'disabled',
+  };
+  const run = (file, ...args) => child(process.execPath, [join(mdnFoundryDir, file), ...args], { env, timeout: 90_000 });
+  const legacyPipelines = [];
+  for (let iteration = 0; iteration < 2; iteration += 1) {
+    await run('sync/extract-aux-pipeline-inputs.mjs');
+    const activation = await withIndexWorker(() => run('deploy/activate-d1-pipelines.mjs', '--calendar-only'));
+    const result = JSON.parse(activation.stdout);
+    assert.deepEqual(result.pipelines.map(item => item.version), ['1.0.1', '1.0.1']);
+    assert.ok(result.builds.every(item => item.state === 'succeeded' && item.conservationOk && item.quarantinedRows === 0));
+    if (iteration === 0) {
+      const definitions = (await gateway.svc('list_pipelines')).items;
+      for (const { name, targetDatasource, definition } of definitions.filter(item => item.version === '1.0.1')) {
+        const old = await gateway.svc('register_pipeline', { name, version: '1.0.0', targetDatasource, definition });
+        await gateway.svc('configure_pipeline_sync_schedule', {
+          pipelineId: old.id, intervalSeconds: 3600, mode: 'full', enabled: true, startImmediately: false,
+        });
+        legacyPipelines.push(old.id);
+      }
+    }
+  }
+  const schedulesAfterCutover = (await gateway.svc('list_pipeline_sync_schedules')).items;
+  assert.equal(legacyPipelines.length, 2);
+  for (const id of legacyPipelines) assert.equal(schedulesAfterCutover.find(item => item.pipelineId === id).enabled, false);
+  assert.equal(schedulesAfterCutover.filter(item => item.enabled).length, 2);
+  const refreshed = await read(schedule.type, schedule.id);
+  assert.equal(refreshed.properties.externalCalendarEventId, eventId);
+  assert.equal(Date.parse(refreshed.properties.startAt), Date.parse('2026-12-03T16:00:00+08:00'));
+  assert.deepEqual(await follow(schedule, 'organization'), [org.id]);
+  const schedules = await gateway.queryAll('ScheduleEvent');
+  const forExternalId = id => schedules.filter(item => item.properties.externalCalendarEventId === id);
+  assert.deepEqual(forExternalId('old-calendar-1').map(item => item.ref.id), [legacyMatched.id]);
+  assert.deepEqual(forExternalId('two-calendars-event').map(item => item.properties.externalCalendarId).sort(), ['synthetic-primary', 'synthetic-secondary']);
+  const reviews = JSON.parse(await readFile(join(homeDir, 'pipeline-inputs', 'calendar-identity-review.json'), 'utf8'));
+  assert.deepEqual(await read('ScheduleEvent', claimedSchedule.id), beforeClaims);
+  assert.ok(claimIds.every(id => forExternalId(id).length === 0));
+  const duplicateClaim = reviews.issues.find(item => item.reason === 'ambiguous_pending_schedule_claims');
+  assert.deepEqual(duplicateClaim?.scheduleIds, [claimedSchedule.id]);
+  assert.deepEqual(duplicateClaim?.calendarIdentities.map(([, , id]) => id), claimIds);
+  assert.ok(reviews.issues.some(item => item.reason === 'ambiguous_existing_calendar_identity' &&
+    item.scheduleIds.includes('evt-historical-duplicate') && item.scheduleIds.includes('sched-historical-duplicate')));
+  for (const [externalId, field, reason] of [
+    ['shared-alias-event', 'matchedOrganizationId', 'ambiguous_organization'],
+    ['multiple-opps-event', 'matchedOpportunityId', 'ambiguous_opportunity'],
+  ]) {
+    const [row] = forExternalId(externalId);
+    assert(row);
+    assert.equal(row.properties[field], undefined);
+    const review = await gateway.evaluate('InspectSourceLinks', { object: row.ref });
+    assert.equal(review.differences.find(item => item.field === field).issue, reason);
+  }
+  const evidences = await gateway.queryAll('Evidence');
+  const [completed] = forExternalId('new-completed-event');
+  assert.equal(evidences.filter(item => item.properties.sourceId === completed.ref.id).length, 1);
+  assert.equal(evidences.filter(item => item.properties.sourceId?.includes('historical-duplicate')).length, 0);
+  assert.equal((await calendar()).createCalls.length, 2);
+  assert.equal((await calendar()).updateCalls.length, 1);
+  console.log(JSON.stringify({ status: 'PASS', gate: 'company-calendar-release', scheduleId: schedule.id,
+    matchedHistoricalId: legacyMatched.id, backedUpId: pending.id, creates: 2, updates: 1,
+    identityReviews: reviews.issues, pipelineReplays: 2 }, null, 2));
+}
+
 async function verify() {
   const pgInfo = await ensurePostgres();
   containerId = pgInfo.containerId;
@@ -434,6 +670,7 @@ async function verify() {
   await mkdir(personalHomeDir, { recursive: true, mode: 0o700 });
   await installStubLarkCli(binDir, calendarDbPath);
   process.env.PATH = `${binDir}:${originalPath}`;
+  process.env.FOUNDRY_PIPELINE_INPUT_ROOTS = homeDir;
 
   deepSeekStub = await startDeepSeekScheduleStub();
   process.env.MDN_AIP_PROVIDER = 'deepseek';
@@ -475,6 +712,8 @@ async function verify() {
     ...businessGrants(model),
     ...propertySecurityGrants(ontologyId),
     ...datasourceIngestGrants(ontologyId, model),
+    { resource: ontologyId, permission: 'manage_definition' },
+    { resource: ontologyId, permission: 'edit_definition' },
   ]);
   await configureNativeFoundrySecurity(db, ontologyId, {
     memberships: [{ subject: owner, groups: [...ALL_SECURITY_GROUPS] }],
@@ -497,6 +736,8 @@ async function verify() {
     EIGOS_AUTH_MODE: 'development',
     EIGOS_DEV_TOKEN: 'unused-gate10-dev-token-'.repeat(2),
     PUBLIC_URL: 'http://127.0.0.1',
+    EIGOS_PIPELINE_INPUT_ROOTS: homeDir,
+    EIGOS_PIPELINE_SNAPSHOT_DIR: join(homeDir, 'pipeline-snapshots'),
   });
   const gatewayHost = createHostApp(config, db, capabilities, ontologyId, verifyToken);
   const dbReader = createDbPolicyReader(db, gatewayHost.metadata, ontologyId);
@@ -513,6 +754,38 @@ async function verify() {
 
   if (process.argv.includes('--linked-reschedule-only')) {
     await verifyLinkedReschedule({ gatewayUrl, metadata, capabilities, calendarDbPath });
+    return;
+  }
+
+  const gateway = createGatewayClient({ gatewayUrl, token: 'tok-operator' });
+  const indexing = new Indexing(db, metadata);
+  const automation = new Automation(db, metadata, capabilities.actions);
+  await saveFieldAuthorityAutomation(gateway.svc);
+  await setConflictPolicy(db, await Access.load(db, publisher), await metadata.active(),
+    'ScheduleEvent', 'latest_value', { propertyPolicies: { status: 'user_wins', calendarSyncState: 'user_wins',
+      externalCalendarId: 'user_wins', externalCalendarEventId: 'user_wins', externalCalendarProvider: 'user_wins' } });
+  async function withIndexWorker(work) {
+    const stop = new AbortController();
+    const worker = (async () => {
+      while (!stop.signal.aborted) {
+        const indexed = await indexing.runOne();
+        const scanned = await automation.scanObjectRules(true);
+        const reconciled = await automation.runOne();
+        if (!indexed && !scanned && !reconciled) await delay(20);
+      }
+    })();
+    try {
+      return await Promise.race([work(), worker]);
+    } finally {
+      stop.abort();
+      await worker;
+    }
+  }
+  const runWithIndex = options => withIndexWorker(() => runScheduleSync(options));
+
+  if (process.argv.includes('--company-only')) {
+    await verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir, calendarDbPath, candidatesPath,
+      emptyCandidatesPath, runWithIndex, withIndexWorker });
     return;
   }
 
@@ -720,7 +993,7 @@ async function verify() {
   // =========================================================================
   // 10.1 DRY-RUN: zero Ontology writes, zero PersonalLife writes, zero Calendar writes
   // =========================================================================
-  const dryRun = await runScheduleSync({
+  const dryRun = await runWithIndex({
     ...baseSyncOpts,
     mode: 'dry-run',
     hours: 8,
@@ -750,7 +1023,7 @@ async function verify() {
   // =========================================================================
   // 10.2 APPLY + ACTION->EFFECT->INDEXER + HARD DUAL-ONTOLOGY ISOLATION
   // =========================================================================
-  const applyRun1 = await runScheduleSync({
+  const applyRun1 = await runWithIndex({
     ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
@@ -777,6 +1050,7 @@ async function verify() {
   assert.equal(calBeforeEffects.createCalls.length, 0, 'sync-schedules 严禁直调 lark-cli 写入，必须经 Foundry action_effects 投递');
 
   // Now drain BOTH MDNCompany & PersonalLife Foundry Effects queues (exact same as resident indexers)!
+  while ((await automation.scanObjectRules(true)) || (await automation.runOne())) { /* 等待来源关系收敛 */ }
   const drained1 = await drainAllEffects();
   assert.equal(drained1, 2, 'MDNCompany 与 PersonalLife 应各执行 1 条 FeishuConnectorEffect');
 
@@ -830,21 +1104,15 @@ async function verify() {
   assert.equal(personalListed.data.items[0].calendarSyncState, 'synced');
   assert(!JSON.stringify(personalListed.data.items).includes('美设'), '公司行程严禁出现在 PersonalLife PostgreSQL 中');
 
-  // Engine defense-in-depth: direct attempt to write [私人] or PII into MDNCompany OR [公司] into PersonalLife MUST fail
-  const rejectPrivate = await apiCall('/ontology/actions', {
-    action: 'RecordCompanyScheduleEvent',
-    requestId: 'g10-reject-private',
-    input: {
-      dedupeKey: 'bad-private-1',
-      name: '[私人] 体检预约',
-      eventKind: 'internal_meeting',
-      startAt: '2026-12-04T09:00:00+08:00',
-      endAt: '2026-12-04T10:00:00+08:00',
-      sourceChannel: 'sms',
-      ownerPerson: { type: 'Person', id: 'person-sonic' },
-    },
+  // 旧写入口必须缺失，新的观察 Action 无法创建缺失的 ScheduleEvent。
+  assert.equal(model.actions.has('RecordCompanyScheduleEvent'), false);
+  assert.equal(model.actions.has('MarkScheduleEventSynced'), false);
+  const missingSchedule = await apiCall('/ontology/actions', {
+    action: 'RecordScheduleObservation',
+    requestId: 'g10-no-record-through-observation',
+    input: { scheduleEvent: { type: 'ScheduleEvent', id: 'missing' }, expectedRevision: 1 },
   });
-  assert(rejectPrivate.status >= 400, `MDNCompany 引擎必须拒绝 [私人] 行程入账，实际 ${rejectPrivate.status}`);
+  assert(missingSchedule.status >= 400);
 
   const rejectCompanyInPersonal = await personalApiCall('/ontology/actions', {
     action: 'ScheduleEvent',
@@ -863,21 +1131,6 @@ async function verify() {
   });
   assert(rejectCompanyInPersonal.status >= 400, `PersonalLife 引擎必须拒绝 [公司] 行程入账，实际 ${rejectCompanyInPersonal.status}`);
 
-  const rejectPii = await apiCall('/ontology/actions', {
-    action: 'RecordCompanyScheduleEvent',
-    requestId: 'g10-reject-pii',
-    input: {
-      dedupeKey: 'bad-pii-1',
-      name: '客户电话会议 13812345678',
-      eventKind: 'client_meeting',
-      startAt: '2026-12-04T14:00:00+08:00',
-      endAt: '2026-12-04T15:00:00+08:00',
-      sourceChannel: 'wechat',
-      ownerPerson: { type: 'Person', id: 'person-sonic' },
-    },
-  });
-  assert(rejectPii.status >= 400, `本体引擎必须拒绝含手机号的行程入账，实际 ${rejectPii.status}`);
-
   // Feishu Primary Calendar received BOTH [公司] and [私人] with +08:00 timezone via Effects!
   const calAfterApply1 = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterApply1.createCalls.length, 2, '飞书主日历应恰好收到 2 条新建（1 公司 + 1 私人）');
@@ -890,7 +1143,7 @@ async function verify() {
   // =========================================================================
   // 10.4 IDEMPOTENT RE-RUN: zero duplicate Feishu events & zero duplicate Effects
   // =========================================================================
-  const applyRun2 = await runScheduleSync({
+  const applyRun2 = await runWithIndex({
     ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
@@ -914,26 +1167,35 @@ async function verify() {
   // =========================================================================
   // 10.5 BACKLOG SYNC + OPERATOR LIFECYCLE + PA LEAST-PRIVILEGE 403 ENFORCEMENT
   // =========================================================================
-  const manualPending = await apiCall(
-    '/ontology/actions',
-    {
-      action: 'RecordCompanyScheduleEvent',
-      requestId: 'g10-backlog-rec',
-      input: {
-        dedupeKey: 'comp-manual-backlog-1',
-        name: 'Operation Front 周度经营例会',
-        eventKind: 'internal_meeting',
-        startAt: '2026-12-04T10:00:00+08:00',
-        endAt: '2026-12-04T11:00:00+08:00',
-        sourceChannel: 'manual',
-        ownerPerson: { type: 'Person', id: 'person-sonic' },
-      },
-    },
-    'tok-crm-sync',
-  );
-  assert.equal(manualPending.status, 200, `crm_sync RecordCompanyScheduleEvent 应返回 200: ${JSON.stringify(manualPending)}`);
+  let scheduleOffset = 0;
+  const sourceSchedule = async (id, fields) => {
+    const receipt = await gateway.svc('submit_index', {
+      source: 'ScheduleEventSource', stream: 'fixture-schedule-history', offset: ++scheduleOffset, mode: 'batch',
+      observedAt: new Date().toISOString(), deleted: [],
+      rows: [{
+        id, name: fields.name, eventKind: 'internal_meeting', status: 'confirmed',
+        startAt: '2026-12-04T10:00:00+08:00', endAt: '2026-12-04T11:00:00+08:00', sourceChannel: 'manual',
+        dataScope: 'company_internal', calendarSyncState: 'pending', dedupeKey: id,
+        ownerPersonId: 'person-sonic', sourceSystem: 'manual', sourceId: id, ...fields,
+      }],
+    });
+    assert.equal(await indexing.runOne(), true);
+    assert.equal((await gateway.svc('index_status', { id: receipt.id })).state, 'applied');
+    return id;
+  };
+  const manualPending = await sourceSchedule('evt-manual-backlog', { name: 'Operation Front 周度经营例会' });
+  const matchedId = await sourceSchedule('evt-historical-match', {
+    name: '已存在公司进度会', startAt: '2026-12-05T10:00:00+08:00', endAt: '2026-12-05T11:00:00+08:00',
+    externalCalendarEventId: 'feishu-historical-0', externalCalendarProvider: 'feishu_primary',
+  });
+  const calendarFixture = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  calendarFixture.events.push({
+    event_id: 'feishu-historical-0', calendar_id: 'primary', summary: '[公司] 已存在公司进度会',
+    start_time: { datetime: '2026-12-05T10:00:00+08:00' }, end_time: { datetime: '2026-12-05T11:00:00+08:00' },
+  });
+  await writeFile(calendarDbPath, JSON.stringify(calendarFixture));
 
-  const backlogRun = await runScheduleSync({
+  const backlogRun = await runWithIndex({
     ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
@@ -942,7 +1204,11 @@ async function verify() {
     nowIso: '2026-11-30T14:10:00+08:00',
     candidatesFile: emptyCandidatesPath,
   });
-  assert.equal(backlogRun.company.backlogSyncedCount, 1, '应自动派发本体中待同步公司行程的 Action Effect');
+  assert.equal(backlogRun.company.backlogSyncedCount, 2, '应分别补登和绑定已有日程');
+  const bound = await gateway.svc('read_object', { object: { type: 'ScheduleEvent', id: matchedId } });
+  assert.equal(bound.properties.externalCalendarId, 'primary');
+  assert.equal(bound.properties.calendarSyncState, 'synced');
+  assert.deepEqual((await gateway.svc('follow_links', { object: bound.ref, link: 'ownerPerson' })).map(item => item.ref.id), ['person-sonic']);
   assert.equal(await drainAllEffects(), 1, '应通过 Effect 执行 1 条 backlog 日历创建');
   const calAfterBacklog = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   assert.equal(calAfterBacklog.createCalls.length, 3);
@@ -953,7 +1219,7 @@ async function verify() {
     function: 'ListUpcomingCompanySchedules',
     input: {},
   });
-  const backlogEvt = listBeforeComplete.data.items.find(i => i.id === manualPending.data.id);
+  const backlogEvt = listBeforeComplete.data.items.find(i => i.id === manualPending);
   assert.equal(backlogEvt.status, 'synced');
   const completedRes = await apiCall('/ontology/actions', {
     action: 'UpdateScheduleEventStatus',
@@ -996,21 +1262,13 @@ async function verify() {
     const denyRec = await apiCall(
       '/ontology/actions',
       {
-        action: 'RecordCompanyScheduleEvent',
+        action: 'RecordScheduleObservation',
         requestId: `g10-deny-rec-${role}`,
-        input: {
-          dedupeKey: `deny-${role}`,
-          name: '未授权写入测试',
-          eventKind: 'internal_meeting',
-          startAt: '2026-12-05T10:00:00+08:00',
-          endAt: '2026-12-05T11:00:00+08:00',
-          sourceChannel: 'manual',
-          ownerPerson: { type: 'Person', id: 'person-sonic' },
-        },
+        input: { scheduleEvent: compEvt.ref, expectedRevision: compEvt.revision },
       },
       tok,
     );
-    assert.equal(denyRec.status, 403, `${role} 调用 RecordCompanyScheduleEvent 必须返回 403`);
+    assert.equal(denyRec.status, 403, `${role} 调用 RecordScheduleObservation 必须返回 403`);
   }
   verifiedCases.push('10.5-backlog-sync-lifecycle-and-pa-403-isolation');
 
@@ -1044,7 +1302,7 @@ async function verify() {
     ),
   );
 
-  const mutRun = await runScheduleSync({
+  const mutRun = await runWithIndex({
     ...baseSyncOpts,
     mode: 'apply',
     hours: 8,
@@ -1059,8 +1317,15 @@ async function verify() {
   assert.equal(mutRun.personal.mutations[0].calendarAction, 'dispatched_personal_feishu_delete_action');
   assert.equal(mutRun.company.mutationsCount, 1, '应识别并派发 1 条公司行程改期 Action（美设国际物流）');
   assert.equal(mutRun.company.mutations[0].operation, 'reschedule');
-  assert.equal(mutRun.company.mutations[0].calendarAction, 'dispatched_feishu_update_action');
-  assert.equal(mutRun.company.mutations[0].ontologyAction, 'updated_ontology_schedule');
+  assert.equal(mutRun.company.mutations[0].calendarAction, 'dispatched_calendar_reschedule');
+  assert.equal(mutRun.company.mutations[0].ontologyAction, 'requested_calendar_reschedule');
+  const reschedule = { type: 'ExternalDispatch', id: mutRun.company.mutations[0].dispatchId };
+  const requested = await gateway.svc('read_object', { object: reschedule });
+  assert.equal(requested.properties.status, 'pending_approval');
+  assert.equal(JSON.parse(await readFile(calendarDbPath, 'utf8')).updateCalls.length, 0);
+  await seedAction('ApproveExternalDispatch', 'g10-approve-reschedule', { dispatch: reschedule, expectedRevision: requested.revision });
+  const approved = await gateway.svc('read_object', { object: reschedule });
+  await seedAction('ExecuteApprovedExternalDispatch', 'g10-execute-reschedule', { dispatch: reschedule, expectedRevision: approved.revision });
 
   // Drain BOTH Effects queues -> executes ONE 174 delete via PersonalLife + Meishe update via MDNCompany!
   const drainedMut = await drainAllEffects();
@@ -1074,11 +1339,23 @@ async function verify() {
   assert.equal(calAfterMut.updateCalls[0].start, '2026-12-03T16:00:00+08:00');
 
   // Hard privacy check: ONE 174 cancellation MUST stay strictly in PersonalLife, NEVER in MDNCompany PG!
+  const Child = promisify(execFile);
+  const pipelineEnv = {
+    ...process.env,
+    MDN_COMPANY_HOME: homeDir, MDN_GATEWAY_URL: gatewayUrl, FOUNDRY_DEV_TOKEN: 'tok-operator',
+    MDN_LARK_CLI_PATH: join(fixture, 'bin', 'lark-cli'), MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'disabled',
+  };
+  const runScript = (path, ...args) => Child(process.execPath, [join(mdnFoundryDir, path), ...args], { env: pipelineEnv, timeout: 90_000 });
+  await runScript('sync/extract-aux-pipeline-inputs.mjs');
+  const activation = await withIndexWorker(() => runScript('deploy/activate-d1-pipelines.mjs', '--calendar-only'));
+  const pipelineReport = JSON.parse(activation.stdout);
+  assert.deepEqual(pipelineReport.pipelines.map(item => item.version), ['1.0.1', '1.0.1']);
+  assert.ok(pipelineReport.builds.every(item => item.state === 'succeeded' && item.conservationOk));
   const pgAfterMut = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   const pgAfterMutJson = JSON.stringify(pgAfterMut.data.items);
   assert(!pgAfterMutJson.includes('ONE 174'), 'ONE 174 私人取消记录严禁进入 MDNCompany PostgreSQL');
   const rescheduledMeishe = pgAfterMut.data.items.find(i => i.properties.name === '美设国际物流货代方案评审');
-  assert(rescheduledMeishe, '美设国际物流公司行程应存在');
+  assert.equal(rescheduledMeishe?.ref.id, compEvt.id, '改期之后读回同一公司日程');
   assert.equal(
     Date.parse(rescheduledMeishe.properties.startAt),
     Date.parse('2026-12-03T16:00:00+08:00'),

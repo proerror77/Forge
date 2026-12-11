@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createGatewayServer } from '../mdn-mcp/gateway.mjs';
-import { applyFieldAuthority, createGatewayClient, saveFieldAuthorityAutomation } from './deploy/apply-field-authority.mjs';
+import { applyFieldAuthority, createGatewayClient, inspectExistingLinks, saveFieldAuthorityAutomation } from './deploy/apply-field-authority.mjs';
 import { LEGACY_SOURCE_LINK_WORKFLOW } from './deploy/field-authority-automation.mjs';
 
 const [engineDir] = process.argv.slice(2);
@@ -34,6 +34,46 @@ const [
   fromEngine('packages/runtime/edit-history.js'), fromEngine('packages/runtime/objects.js'),
 ]);
 
+async function verifyUpgrade({ baselinePath, installation }) {
+  const baseline = await loadInstallation(baselinePath);
+  assert.equal(baseline.model.document.version, '0.8.2');
+  const schema = 'eigos_mdn_upgrade_' + randomUUID().replaceAll('-', '');
+  const db = new Database(databaseUrl, schema, installation.runtimeId('link-upgrade'));
+  try {
+    await db.initialize();
+    const model = installation.model;
+    const metadata = new Metadata(db, model.document.id);
+    const publisher = { owner: 'fixture-publisher', scopes: [] };
+    const operator = { owner: 'fixture-operator', scopes: ['ontology:read', 'ontology:write'] };
+    await setGrants(db, publisher.owner, [{ resource: model.document.id, permission: 'manage_definition' }]);
+    await setGrants(db, operator.owner, businessGrants(model));
+    const publisherAccess = await Access.load(db, publisher);
+    const access = await Access.load(db, operator);
+    const old = await metadata.publish(baseline.model.document, baseline.assemble(db), publisherAccess);
+    const previous = new Objects(db, old, access);
+    const org = { type: 'Organization', id: 'org-legacy-manual' };
+    const ev = { type: 'Evidence', id: 'ev-min-legacy-manual' };
+    await previous.create(org, { id: org.id, name: '合成组织', orgRole: 'prospect' });
+    await previous.ingestBatch([{ ref: ev, properties: {
+      id: ev.id, name: '合成历史证据', kind: 'meeting_minutes', sourceRef: 'fixture:legacy',
+      recordedAt: '2026-11-28T00:00:00.000Z', occurredAt: '2026-11-28T00:00:00.000Z',
+      sourceVersion: 'legacy', confirmationState: 'confirmed',
+    } }], 'MeetingMinutesSource');
+    await previous.link({ type: 'EvidenceOrganization', from: ev, to: org });
+    assert.deepEqual((await previous.follow(ev, 'organization')).map(item => item.ref), [org]);
+    const capabilities = installation.assemble(db);
+    const candidate = await metadata.publish(model.document, capabilities, publisherAccess);
+    const current = new Objects(db, candidate, access);
+    const [retained] = await current.readLinks(ev, 'organization');
+    assert.deepEqual(retained.target.ref, org);
+    assert.deepEqual(retained.properties, {});
+    assert.equal(candidate.document.version, '0.8.3');
+    return { from: old.digest, to: candidate.digest, retainedManualLink: { from: ev, to: org } };
+  } finally {
+    try { await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); } finally { await db.close(); }
+  }
+}
+
 const fixture = await mkdtemp(join(tmpdir(), 'mdn-field-links-'));
 const schema = 'eigos_pr44_links_' + randomUUID().replaceAll('-', '');
 let db, server, omcp;
@@ -45,6 +85,8 @@ try {
   const personalDir = join(fixture, 'personal');
   pack('../personal-foundry/package-installation.mjs', personalDir);
   const installation = await loadInstallation(manifest);
+  const baselinePath = process.env.MDN_BASELINE_MANIFEST;
+  const upgrade = baselinePath ? await verifyUpgrade({ baselinePath, installation }) : undefined;
   db = new Database(databaseUrl, schema, installation.runtimeId('field-authority-links'));
   await db.initialize();
   const { model } = installation;
@@ -73,7 +115,10 @@ try {
   server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
-  const gateway = createGatewayClient({ gatewayUrl: base, token: upstreamToken });
+  const gateway = createGatewayClient({
+    gatewayUrl: base, token: upstreamToken,
+    fetchImpl: (url, options) => fetch(url, { ...options, headers: { ...options.headers, connection: 'close' } }),
+  });
   const { svc } = gateway;
   const indexing = new Indexing(db, metadata);
   const automation = new Automation(db, metadata, capabilities.actions);
@@ -159,7 +204,7 @@ try {
     organization: ref('Organization', earlyOrg), opportunity: ref('Opportunity', earlyOpp),
   });
   await ingest('ScheduleEventSource', scheduleRow(sched.id, latePerson, oldOrg, lateOpp));
-  await ingest('MeetingMinutesSource', evidenceRow(evidence.id, lateOrg, lateOpp));
+  await ingest('MeetingMinutesSource', evidenceRow(evidence.id, `  ${lateOrg}  `, ` ${lateOpp} `));
   // 合成历史记录：人工证据有相同建议 ID；来源证据同时有一条不受对账管理的边。
   const operatorAccess = await Access.load(db, principal);
   const manualBefore = await read(manual.type, manual.id);
@@ -253,11 +298,128 @@ try {
   assert.deepEqual(evidenceResult.links.EvidenceOrganization.map(item => item.ref.id), [lateOrg]);
   assert.deepEqual(evidenceResult.links.EvidenceOpportunity.map(item => item.ref.id), [lateOpp]);
   assert.equal(evidenceResult.links.unknown.error.status, 400);
+  for (const [object, end, targetId, type, linkType, reverse] of [
+    [sched, 'ownerPerson', latePerson, 'Person', 'ScheduleEventOwner', 'scheduleEvents'],
+    [sched, 'organization', lateOrg, 'Organization', 'ScheduleEventOrganization', 'scheduleEvents'],
+    [sched, 'opportunity', lateOpp, 'Opportunity', 'ScheduleEventOpportunity', 'scheduleEvents'],
+    [evidence, 'organization', lateOrg, 'Organization', 'EvidenceOrganization', 'evidences'],
+    [evidence, 'opportunity', lateOpp, 'Opportunity', 'EvidenceOpportunity', 'evidences'],
+  ]) {
+    const source = await readLinks(object, [end, linkType]);
+    assert.deepEqual(source.links[end].map(item => item.ref.id), [targetId]);
+    assert.deepEqual(source.links[linkType], source.links[end]);
+    const target = await readLinks(ref(type, targetId), [reverse, linkType]);
+    assert.ok(target.links[reverse].some(item => item.ref.id === object.id));
+    assert.deepEqual(target.links[linkType], target.links[reverse]);
+  }
+
+  const pairs = [
+    ['ScheduleEvent', 'ScheduleEventOwner', 'ownerPerson', 'Person', earlyPerson, latePerson],
+    ['ScheduleEvent', 'ScheduleEventOrganization', 'organization', 'Organization', earlyOrg, lateOrg],
+    ['ScheduleEvent', 'ScheduleEventOpportunity', 'opportunity', 'Opportunity', earlyOpp, lateOpp],
+    ['Evidence', 'EvidenceOrganization', 'organization', 'Organization', earlyOrg, lateOrg],
+    ['Evidence', 'EvidenceOpportunity', 'opportunity', 'Opportunity', earlyOpp, lateOpp],
+  ];
+  const legacySchedule = ref('ScheduleEvent', 'sched-historical-manual');
+  const legacyEvidence = ref('Evidence', 'ev-min-historical-manual');
+  await ingest('ScheduleEventSource', scheduleRow(legacySchedule.id));
+  await ingest('MeetingMinutesSource', evidenceRow(legacyEvidence.id, 'missing-owner-target'));
+  for (const [type, linkType, , targetType, id] of pairs) {
+    await graph.link({ type: linkType, from: type === 'Evidence' ? legacyEvidence : legacySchedule, to: ref(targetType, id) });
+  }
+  await settleRules();
+  await ingest('ScheduleEventSource', scheduleRow(legacySchedule.id, latePerson, lateOrg, lateOpp));
+  await ingest('MeetingMinutesSource', evidenceRow(legacyEvidence.id, lateOrg, lateOpp));
+  await settleRules();
+  for (const [type, linkType, end, , id] of pairs) {
+    const source = type === 'Evidence' ? legacyEvidence : legacySchedule;
+    const result = await gateway.evaluate('InspectSourceLinks', { object: source });
+    const line = result.differences.find(item => item.linkType === linkType);
+    assert.deepEqual(await linked(source, end), [id]);
+    assert.equal(line.issue, 'existing_edge_authority_unknown');
+    assert.equal(line.current[0].authority, 'unknown');
+    assert.deepEqual(line.remove, []);
+  }
+
+  // 重新装载 Gateway 与执行器，归属必须仍可从引擎读取。
+  const port = server.address().port;
+  await new Promise(resolve => server.close(resolve));
+  const restarted = createHostApp(config, db, installation.assemble(db), model.document.id,
+    async token => token === upstreamToken ? principal : undefined);
+  server = restarted.app.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  const authorityAfterRestart = await gateway.evaluate('InspectSourceLinks', { object: sched });
+  assert.ok(authorityAfterRestart.differences.every(item => item.current[0].authority === 'source'));
+
+  // 并行索引和旧目标对账。来源和目标共用检查，最终只保留新选目标。
+  await Promise.all([
+    ingest('ScheduleEventSource', scheduleRow(sched.id, earlyPerson, earlyOrg, earlyOpp)),
+    gateway.action('ReconcileTargetLinks', 'concurrent-old-target', { object: ref('Organization', lateOrg) }),
+  ]);
+  await ingest('MeetingMinutesSource', evidenceRow(evidence.id, earlyOrg, earlyOpp));
+  await settleRules();
+  for (const [type, , end, , id] of pairs) assert.deepEqual(await linked(type === 'Evidence' ? evidence : sched, end), [id]);
+  await ingest('ScheduleEventSource', scheduleRow(sched.id, 'person-invisible', 'org-absent', 'opp-absent'));
+  await settleRules();
+  const unresolvedSource = await gateway.evaluate('InspectSourceLinks', { object: sched });
+  assert.ok(unresolvedSource.differences.every(item => item.issue === 'target_missing_or_unreadable' && item.current.length === 1));
+
+  await ingest('ScheduleEventSource', scheduleRow(sched.id));
+  await ingest('MeetingMinutesSource', evidenceRow(evidence.id));
+  await settleRules();
+  for (const [type, , end] of pairs) assert.deepEqual(await linked(type === 'Evidence' ? evidence : sched, end), []);
+  const readOnlyDiff = await inspectExistingLinks(gateway);
+  assert.equal(readOnlyDiff.flatMap(row => row.differences).filter(item => item.issue === 'existing_edge_authority_unknown').length, 5);
+  const finalBackfill = await applyFieldAuthority({ db, model: active, access: publisherAccess, setConflictPolicy, gateway });
+  assert.deepEqual(finalBackfill.reconciled.failed, []);
+  for (const [type, , end, , id] of pairs) {
+    assert.deepEqual(await linked(type === 'Evidence' ? legacyEvidence : legacySchedule, end), [id]);
+  }
+
+  // 真正的归并 Action 使用已定案 Decision。老证据保持旧 ID，活动日程随归并变化。
+  const old = ref('Organization', 'org-merge-legacy');
+  const current = ref('Organization', 'org-merge-current');
+  for (const org of [old, current]) {
+    await gateway.action('RegisterOrganization', org.id, { id: org.id, name: org.id, orgRole: 'prospect' });
+  }
+  const mergeSchedule = ref('ScheduleEvent', 'sched-merge-current');
+  const mergeEvidence = ref('Evidence', 'ev-min-merge-history');
+  await ingest('ScheduleEventSource', scheduleRow(mergeSchedule.id, earlyPerson, old.id, earlyOpp));
+  await ingest('MeetingMinutesSource', evidenceRow(mergeEvidence.id, old.id, earlyOpp));
+  await settleRules();
+  assert.deepEqual(await linked(mergeSchedule, 'organization'), [old.id]);
+  const decision = await gateway.action('RecordDecision', 'record-merge-fixture', {
+    id: 'dec-merge-fixture', name: '合并测试组织', question: '是否合并两个测试组织',
+    deciderPerson: ref('Person', earlyPerson), affectedScope: '合成测试',
+  });
+  await gateway.action('ResolveDecision', 'resolve-merge-fixture', {
+    decision, expectedRevision: (await read(decision.type, decision.id)).revision, status: 'decided', decisionOutcome: '合并', rationale: '两条测试记录指同一组织',
+  });
+  await gateway.action('MergeOrganizations', 'merge-fixture', {
+    sourceOrganization: old, sourceExpectedRevision: (await read(old.type, old.id)).revision,
+    targetOrganization: current, targetExpectedRevision: (await read(current.type, current.id)).revision, decision,
+  });
+  await settleRules();
+  assert.deepEqual(await linked(mergeSchedule, 'organization'), [current.id]);
+  assert.deepEqual(await linked(mergeEvidence, 'organization'), [old.id]);
+  assert.equal((await read(mergeSchedule.type, mergeSchedule.id)).properties.matchedOrganizationId, old.id);
+  const noDecision = ref('Organization', 'org-unresolved-merge');
+  await gateway.action('RegisterOrganization', noDecision.id, { id: noDecision.id, name: noDecision.id, orgRole: 'prospect' });
+  const undecided = await read(noDecision.type, noDecision.id);
+  await graph.edit(noDecision, undecided.revision, { confirmationState: 'superseded' });
+  await graph.link({ type: 'OrganizationMergedInto', from: noDecision, to: current });
+  await ingest('ScheduleEventSource', scheduleRow(mergeSchedule.id, earlyPerson, noDecision.id, earlyOpp));
+  await settleRules();
+  const unresolvedMerge = await gateway.evaluate('InspectSourceLinks', { object: mergeSchedule });
+  assert.equal(unresolvedMerge.differences.find(item => item.field === 'matchedOrganizationId').issue, 'merge_unresolved');
+  assert.deepEqual(await linked(mergeSchedule, 'organization'), [current.id]);
 
   console.log(JSON.stringify({
-    passed: true, ontologyRelease: active.release, definitionDigest: active.digest,
+    passed: true, upgrade, ontologyRelease: active.release, definitionDigest: active.digest,
     publishedWorkflows: first.automation.workflows, bindings: first.automation.rules,
     lateRuns, lateEdges: expected.slice(0, 5), omcpTraversal: ['OpportunityOrganization', 'organization', 'EvidenceOrganization', 'EvidenceOpportunity'],
+    preservedHistoricalEdges: 5, ownershipAfterRestart: 'source', concurrentTarget: 'current source wins',
+    merge: { currentScheduleOrganization: current.id, historicalEvidenceOrganization: old.id, unresolved: true },
     backfill: first.reconciled, repeatedBackfill: reapplied.reconciled, repeatedInstall: 'same workflow and rule revisions',
   }, null, 2));
 } finally {

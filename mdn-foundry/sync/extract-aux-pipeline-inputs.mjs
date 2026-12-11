@@ -18,9 +18,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
-import { organizationNames } from './organization-names.mjs';
+import {
+  buildCalendarIndex, calendarIdentity, calendarIdentityKey, calendarScheduleId, cleanReference, matchScheduleRelationships,
+} from './schedule-identity.mjs';
 
 const execFileAsync = promisify(execFile);
+const LARK_CLI = process.env.MDN_LARK_CLI_PATH || 'lark-cli';
 const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const OUTPUT_DIR = resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(HOME, 'pipeline-inputs'));
 function resolveSalesDir() {
@@ -275,10 +278,11 @@ async function queryAllObjects(token, type) {
     const batch = Array.isArray(data.items) ? data.items : [];
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (!next) return items;
+    if (next === cursor) throw new Error(`Query ${type} returned a repeated cursor`);
     cursor = next;
   }
-  return items;
+  throw new Error(`Query ${type} exceeded the snapshot pagination limit`);
 }
 
 async function queryLink(token, targetType, fromRef, linkName) {
@@ -287,22 +291,9 @@ async function queryLink(token, targetType, fromRef, linkName) {
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query: { type: targetType, from: { object: fromRef, link: linkName } } }),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw new Error(`Follow ${fromRef.type}.${linkName} failed: HTTP ${res.status}`);
   const data = await res.json();
   return Array.isArray(data.items) ? data.items : [];
-}
-
-function matchOrganizationByText(text, orgs) {
-  const lower = String(text || '').toLowerCase();
-  if (!lower) return null;
-  for (const org of orgs) {
-    if (['internal', 'vendor'].includes(org.properties?.orgRole)) continue;
-    const names = organizationNames(org.properties)
-      .map((s) => String(s || '').trim())
-      .filter((s) => s.length >= 2);
-    if (names.some((n) => lower.includes(n.toLowerCase()))) return org;
-  }
-  return null;
 }
 
 const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人/i;
@@ -396,6 +387,7 @@ function parseFeishuIso(val) {
       const n = Number(val.timestamp);
       return Number.isFinite(n) ? new Date(n > 1e11 ? n : n * 1000).toISOString() : null;
     }
+    if (val.datetime) return parseFeishuIso(val.datetime);
     if (val.date) return `${val.date}T09:00:00+08:00`;
   }
   const s = String(val).trim();
@@ -416,16 +408,19 @@ export async function extractAuxPipelineInputs() {
   const [orgs, opps, existingSchedules, existingEvidences] = await Promise.all([
     queryAllObjects(token, 'Organization'),
     queryAllObjects(token, 'Opportunity'),
-    queryAllObjects(token, 'ScheduleEvent').catch(() => []),
-    queryAllObjects(token, 'Evidence').catch(() => []),
+    queryAllObjects(token, 'ScheduleEvent'),
+    queryAllObjects(token, 'Evidence'),
   ]);
 
   const oppByOrgId = new Map();
   for (const opp of opps) {
     if (['won', 'lost'].includes(opp.properties?.stage)) continue;
-    const orgsForOpp = await queryLink(token, 'Organization', opp.ref, 'organization').catch(() => []);
-    const orgId = orgsForOpp[0]?.ref?.id;
-    if (orgId && !oppByOrgId.has(orgId)) oppByOrgId.set(orgId, opp);
+    const orgsForOpp = await queryLink(token, 'Organization', opp.ref, 'organization');
+    if (orgsForOpp.length !== 1) continue;
+    const orgId = cleanReference(orgsForOpp[0].ref.id);
+    const candidates = oppByOrgId.get(orgId) ?? [];
+    candidates.push(cleanReference(opp.ref.id));
+    oppByOrgId.set(orgId, candidates);
   }
 
   // =========================================================================
@@ -434,15 +429,17 @@ export async function extractAuxPipelineInputs() {
   const scheduleHeaders = [
     'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
     'location', 'agendaSummary', 'sourceChannel',
-    'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+    'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
     'dataScope', 'dedupeKey',
-    'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+    'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
     'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
   ];
   const scheduleById = new Map();
+  const identityIssues = [];
+  const blockedSchedules = new Set();
   for (const sc of existingSchedules) {
     const p = sc.properties ?? {};
-    const id = String(p.id || sc.ref?.id || '').trim();
+    const id = sc.ref?.id;
     if (!id) continue;
     scheduleById.set(id, {
       id,
@@ -455,13 +452,15 @@ export async function extractAuxPipelineInputs() {
       agendaSummary: p.agendaSummary ?? '',
       sourceChannel: p.sourceChannel ?? 'feishu_im',
       externalCalendarProvider: p.externalCalendarProvider ?? '',
+      externalCalendarId: p.externalCalendarId ?? '',
       externalCalendarEventId: p.externalCalendarEventId ?? '',
       calendarSyncState: p.calendarSyncState ?? 'synced',
       dataScope: p.dataScope ?? 'company_internal',
       dedupeKey: p.dedupeKey ?? id,
-      ownerPersonId: p.ownerPersonId ?? 'person-sonic',
-      matchedOrganizationId: p.matchedOrganizationId ?? '',
-      matchedOpportunityId: p.matchedOpportunityId ?? '',
+      ownerPersonId: cleanReference(p.ownerPersonId),
+      matchedOrganizationId: cleanReference(p.matchedOrganizationId),
+      matchedOpportunityId: cleanReference(p.matchedOpportunityId),
+      relationshipReview: p.relationshipReview ?? '',
       sourceSystem: p.sourceSystem ?? 'feishu_calendar',
       sourceId: p.sourceId ?? id,
       sourceVersion: p.sourceVersion ?? `rev-${sc.revision ?? 1}`,
@@ -475,13 +474,26 @@ export async function extractAuxPipelineInputs() {
     const startIso = new Date(Date.now() - 7 * 86400_000).toISOString();
     const endIso = new Date(Date.now() + 14 * 86400_000).toISOString();
     const { stdout } = await execFileAsync(
-      'lark-cli',
+      LARK_CLI,
       ['calendar', '+agenda', '--as', 'user', '--start', startIso, '--end', endIso, '--format', 'json'],
       { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
     );
     const parsed = JSON.parse(stdout.trim());
-    const events = parsed?.data?.items ?? parsed?.items ?? parsed?.data?.events ?? [];
+    const events = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? parsed?.data?.events ?? parsed?.items);
+    if (parsed?.ok === false || !Array.isArray(events)) throw new Error('飞书日历快照无有效事件列表');
+    const index = buildCalendarIndex([...scheduleById.values()], events);
+    index.blocked.forEach(id => blockedSchedules.add(id));
+    identityIssues.push(...index.issues);
+    const observations = new Map();
     for (const ev of events) {
+      const identity = calendarIdentity(ev);
+      const key = calendarIdentityKey(identity);
+      const snapshot = JSON.stringify([ev.summary ?? ev.title, ev.description, ev.start_time ?? ev.start, ev.end_time ?? ev.end, ev.status, ev.location]);
+      const previous = observations.get(key);
+      if (!previous) observations.set(key, { ev, identity, snapshot, conflict: false });
+      else if (previous.snapshot !== snapshot) previous.conflict = true;
+    }
+    for (const { ev, identity, conflict } of observations.values()) {
       const summary = String(ev.summary || ev.title || '').trim();
       const desc = String(ev.description || '').trim();
       if (!summary || PERSONAL_CALENDAR_RE.test(`${summary} ${desc}`)) continue;
@@ -491,17 +503,26 @@ export async function extractAuxPipelineInputs() {
       const endAt = parseFeishuIso(ev.end_time || ev.end || ev.endTime);
       if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) continue;
 
-      const extId = String(ev.event_id || ev.id || '').trim();
-      if (!extId) continue;
+      if (!identity.eventId) continue;
+      const resolved = index.resolve(identity, desc);
+      if (conflict || resolved.issue) {
+        identityIssues.push(resolved.issue ?? { reason: 'conflicting_calendar_observations', ...identity });
+        if (resolved.row) blockedSchedules.add(resolved.row.id);
+        continue;
+      }
 
-      const matchedOrg = matchOrganizationByText(`${summary} ${desc}`, orgs);
-      const matchedOpp = matchedOrg ? oppByOrgId.get(matchedOrg.ref.id) : null;
-      const dedupeKey = `feishu-cal:${extId}`;
-      const id = 'sched-' + createHash('sha256').update(dedupeKey).digest('hex').slice(0, 24);
+      const previous = resolved.row;
+      const id = previous?.id ?? calendarScheduleId(identity);
+      const dedupeKey = previous?.dedupeKey ?? `feishu-cal-${id}`;
       const isCompleted = Date.parse(endAt) < Date.now();
-      const eventKind = matchedOrg
+      const isHistorical = previous?.status === 'completed' || previous?.status === 'cancelled';
+      const preserveMatch = isHistorical || (previous && previous.sourceSystem !== 'feishu_calendar');
+      const match = preserveMatch ? {
+        organizationId: previous.matchedOrganizationId, opportunityId: previous.matchedOpportunityId, issues: [],
+      } : matchScheduleRelationships(`${summary} ${desc}`, orgs, oppByOrgId, { historical: isCompleted });
+      const eventKind = previous?.eventKind ?? (match.organizationId
         ? (/demo|演示|原型/i.test(summary) ? 'sales_demo' : /交付|评审|验收/i.test(summary) ? 'delivery_review' : 'client_meeting')
-        : (/伙伴|合作|生态/i.test(summary) ? 'partner_sync' : /出差|航班|高铁/i.test(summary) ? 'travel_business' : 'internal_meeting');
+        : (/伙伴|合作|生态/i.test(summary) ? 'partner_sync' : /出差|航班|高铁/i.test(summary) ? 'travel_business' : 'internal_meeting'));
 
       const safeName = desensitizeIntakeText(summary, 300, '公司日程');
       const safeLoc = ev.location?.name ? desensitizeIntakeText(String(ev.location.name), 200, '') : '';
@@ -512,22 +533,24 @@ export async function extractAuxPipelineInputs() {
         id,
         name: safeName,
         eventKind,
-        status: isCompleted ? 'completed' : 'synced',
+        status: isHistorical ? previous.status : isCompleted ? 'completed' : 'synced',
         startAt,
         endAt,
         location: safeLoc,
         agendaSummary: safeAgenda,
-        sourceChannel: 'feishu_im',
-        externalCalendarProvider: 'feishu_primary',
-        externalCalendarEventId: extId,
+        sourceChannel: previous?.sourceChannel ?? 'feishu_im',
+        externalCalendarProvider: identity.provider,
+        externalCalendarId: identity.calendarId,
+        externalCalendarEventId: identity.eventId,
         calendarSyncState: 'synced',
         dataScope: 'company_internal',
         dedupeKey,
-        ownerPersonId: 'person-sonic',
-        matchedOrganizationId: matchedOrg?.ref?.id ?? '',
-        matchedOpportunityId: matchedOpp?.ref?.id ?? '',
-        sourceSystem: 'feishu_calendar',
-        sourceId: extId,
+        ownerPersonId: previous?.ownerPersonId ?? 'person-sonic',
+        matchedOrganizationId: match.organizationId ?? '',
+        matchedOpportunityId: match.opportunityId ?? '',
+        relationshipReview: preserveMatch ? previous.relationshipReview : match.issues.length ? JSON.stringify(match.issues) : '',
+        sourceSystem: previous?.sourceSystem ?? 'feishu_calendar',
+        sourceId: previous?.sourceId ?? identity.eventId,
         sourceVersion: `fcal:${version}`,
         occurredAt: startAt,
         confirmationState: 'confirmed',
@@ -538,7 +561,12 @@ export async function extractAuxPipelineInputs() {
     warnings.push(`feishu calendar read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
   }
 
-  const scheduleRows = [...scheduleById.values()];
+  const historicalIndex = buildCalendarIndex([...scheduleById.values()], []);
+  for (const issue of historicalIndex.issues) {
+    if (!identityIssues.some(existing => JSON.stringify(existing.resource) === JSON.stringify(issue.resource))) identityIssues.push(issue);
+  }
+  historicalIndex.blocked.forEach(id => blockedSchedules.add(id));
+  const scheduleRows = [...scheduleById.values()].filter(row => !blockedSchedules.has(row.id));
   const scheduleCsvPath = join(OUTPUT_DIR, 'schedule_events.csv');
   writeCsvAtomic(scheduleCsvPath, scheduleHeaders, scheduleRows);
 
@@ -549,7 +577,7 @@ export async function extractAuxPipelineInputs() {
     'id', 'name', 'kind', 'meetingFollowThroughStatus',
     'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
     'sourceSystem', 'sourceId', 'confirmationState', 'notes',
-    'matchedOrganizationId', 'matchedOpportunityId',
+    'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
   ];
   const minutesById = new Map();
 
@@ -559,8 +587,8 @@ export async function extractAuxPipelineInputs() {
     if (!['meeting_minutes'].includes(p.kind) && !['feishu_minutes', 'mdn_schedule_completion'].includes(p.sourceSystem)) {
       continue;
     }
-    const id = String(p.id || ev.ref?.id || '').trim();
-    if (!id) continue;
+    const id = ev.ref?.id;
+    if (!id || !/^ev-(min|cal)-/.test(id)) continue;
     minutesById.set(id, {
       id,
       name: p.name ?? '',
@@ -574,8 +602,9 @@ export async function extractAuxPipelineInputs() {
       sourceId: p.sourceId ?? id,
       confirmationState: p.confirmationState ?? 'confirmed',
       notes: p.notes ?? '',
-      matchedOrganizationId: p.matchedOrganizationId ?? '',
-      matchedOpportunityId: p.matchedOpportunityId ?? '',
+      matchedOrganizationId: cleanReference(p.matchedOrganizationId),
+      matchedOpportunityId: cleanReference(p.matchedOpportunityId),
+      relationshipReview: p.relationshipReview ?? '',
     });
   }
 
@@ -583,7 +612,7 @@ export async function extractAuxPipelineInputs() {
   try {
     const startDate = new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10);
     const { stdout } = await execFileAsync(
-      'lark-cli',
+      LARK_CLI,
       ['minutes', '+search', '--as', 'user', '--start', startDate, '--page-size', '20', '--format', 'json'],
       { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
     );
@@ -599,7 +628,7 @@ export async function extractAuxPipelineInputs() {
       let todoText = '';
       try {
         const detOut = await execFileAsync(
-          'lark-cli',
+          LARK_CLI,
           ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
           { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
         );
@@ -612,9 +641,11 @@ export async function extractAuxPipelineInputs() {
       }
 
       const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
-      const matchedOrg = matchOrganizationByText(`${title} ${summaryText} ${todoText}`, orgs);
-      if (!matchedOrg) continue;
-      const matchedOpp = oppByOrgId.get(matchedOrg.ref.id) ?? null;
+      const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      if (!match.organizationId) {
+        if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
+        continue;
+      }
       const occurredAt = m.create_time
         ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
         : new Date().toISOString();
@@ -625,7 +656,7 @@ export async function extractAuxPipelineInputs() {
       );
       minutesById.set(evId, {
         id: evId,
-        name: desensitizeIntakeText(`[客户会议纪要] ${title}`, 300, `[客户会议纪要] ${matchedOrg.properties.name}`),
+        name: desensitizeIntakeText(`[客户会议纪要] ${title}`, 300, '[客户会议纪要]'),
         kind: 'meeting_minutes',
         meetingFollowThroughStatus: 'pending',
         sourceRef: `feishu-minute:${tokenKey}`,
@@ -636,8 +667,9 @@ export async function extractAuxPipelineInputs() {
         sourceId: tokenKey,
         confirmationState: 'confirmed',
         notes,
-        matchedOrganizationId: matchedOrg.ref.id,
-        matchedOpportunityId: matchedOpp?.ref?.id ?? '',
+        matchedOrganizationId: match.organizationId,
+        matchedOpportunityId: match.opportunityId ?? '',
+        relationshipReview: match.issues.length ? JSON.stringify(match.issues) : '',
       });
       newMinutesCount += 1;
     }
@@ -648,13 +680,25 @@ export async function extractAuxPipelineInputs() {
   // Also emit recently completed external client schedules as outreach_activity Evidence
   const nowMs = Date.now();
   let completedSchedEvCount = 0;
+  const priorScheduleEvidence = new Map();
+  const blockedEvidence = new Set();
+  for (const ev of minutesById.values()) {
+    if (ev.sourceSystem !== 'mdn_schedule_completion') continue;
+    const scheduleId = ev.sourceRef.startsWith('schedule:') ? ev.sourceRef.slice('schedule:'.length) : ev.sourceId;
+    const ids = priorScheduleEvidence.get(scheduleId) ?? [];
+    priorScheduleEvidence.set(scheduleId, [...ids, ev.id]);
+  }
+  for (const [scheduleId, ids] of priorScheduleEvidence) {
+    if (ids.length > 1) identityIssues.push({ reason: 'duplicate_schedule_evidence', scheduleId, evidenceIds: ids.sort() });
+    if (ids.length > 1 || blockedSchedules.has(scheduleId)) ids.forEach(id => blockedEvidence.add(id));
+  }
   for (const sc of scheduleRows) {
     if (!['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
     if (sc.status === 'cancelled' || !sc.matchedOrganizationId) continue;
     const endMs = Date.parse(sc.endAt || sc.startAt || 0);
     if (!Number.isFinite(endMs) || endMs > nowMs || nowMs - endMs > 14 * 86400_000) continue;
     const evId = `ev-cal-${createHash('sha256').update(sc.id).digest('hex').slice(0, 20)}`;
-    if (minutesById.has(evId)) continue;
+    if (minutesById.has(evId) || priorScheduleEvidence.has(sc.id)) continue;
     minutesById.set(evId, {
       id: evId,
       name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
@@ -670,13 +714,24 @@ export async function extractAuxPipelineInputs() {
       notes: desensitizeIntakeText(`客户日程已结束（${sc.startAt} ~ ${sc.endAt}），由 D1 Pipeline 自动回写接触留痕。`, 500),
       matchedOrganizationId: sc.matchedOrganizationId,
       matchedOpportunityId: sc.matchedOpportunityId,
+      relationshipReview: sc.relationshipReview,
     });
     completedSchedEvCount += 1;
   }
 
-  const minutesRows = [...minutesById.values()];
+  for (const issue of identityIssues) {
+    if (issue.scheduleIds) {
+      const evidenceIds = [...new Set(issue.scheduleIds.flatMap(id => priorScheduleEvidence.get(id) ?? []))].sort();
+      if (evidenceIds.length) issue.evidenceIds = evidenceIds;
+    }
+  }
+  const minutesRows = [...minutesById.values()].filter(row => !blockedEvidence.has(row.id));
   const minutesCsvPath = join(OUTPUT_DIR, 'meeting_minutes.csv');
   writeCsvAtomic(minutesCsvPath, minutesHeaders, minutesRows);
+  const reviewPath = join(OUTPUT_DIR, 'calendar-identity-review.json');
+  const temporaryReview = `${reviewPath}.${process.pid}.tmp`;
+  writeFileSync(temporaryReview, JSON.stringify({ issues: identityIssues }, null, 2) + '\n', { mode: 0o600 });
+  renameSync(temporaryReview, reviewPath);
 
   // =========================================================================
   // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, SHA-256 versioned)

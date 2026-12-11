@@ -210,7 +210,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'updatedAt', 'followThroughSummary',
       ]),
       ...owned(initialFrom('MeetingMinutesSource'), ['meetingFollowThroughStatus']),
-      ...owned(fromSource('MeetingMinutesSource'), ['matchedOrganizationId']),
+      ...owned(fromSource('MeetingMinutesSource'), ['matchedOrganizationId', 'relationshipReview']),
     },
   },
   ScheduleEvent: {
@@ -226,10 +226,10 @@ export const FIELD_AUTHORITY = Object.freeze({
       ...owned(fromSource('ScheduleEventSource'), [
         'name', 'eventKind', 'startAt', 'endAt', 'location', 'agendaSummary', 'sourceChannel', 'dataScope',
         'dedupeKey', 'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
-        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
       ]),
       ...owned(initialFrom('ScheduleEventSource'), [
-        'status', 'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+        'status', 'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
       ]),
       ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
     },
@@ -3121,15 +3121,6 @@ async function validateCommunicationIntakeConsultation({ intake }, { objects }) 
 
 const PERSONAL_SCHEDULE_FORBIDDEN_RE = /^\[(?:私人|个人|private)\]/i;
 
-function makeScheduleEventId(dedupeKey) {
-  const cleaned = String(dedupeKey ?? '').trim();
-  if (!cleaned || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(cleaned)) {
-    throw new Error('dedupeKey 格式不合法');
-  }
-  const candidate = cleaned.startsWith('evt-') ? cleaned : `evt-${cleaned}`;
-  return candidate.slice(0, 80);
-}
-
 function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agendaSummary }) {
   const cleanName = String(name ?? '').trim();
   if (!cleanName) throw new Error('公司行程名称不能为空');
@@ -3148,64 +3139,176 @@ function assertValidCompanyScheduleFields({ name, startAt, endAt, location, agen
   }
 }
 
-// RecordCompanyScheduleEvent & MarkScheduleEventSynced retired in v0.7.0 — replaced by Foundry native D1 Pipeline (`schedule-events-pipeline` -> `ScheduleEventSource` -> `Indexing (user_wins)`).
+// 排期来源通过 ScheduleEventSource Indexing 写入；日历绑定和项目／承诺由授权 Action 补充。
 
-/**
- * 按数据源写入的 ID 字段对账来源对象的关系链接（ScheduleEvent 与来源 Evidence，见 FIELD_AUTHORITY[type].idLinks）：
- * 链接与 ID 不一致就替换；ID 为空就移除链接；目标不存在就移除链接，并记入 unresolved（ID 字段保留管道写入的值）。
- * 引擎的编辑操作只返回对象引用，ReconcileSourceLinks 因此只返回对象；这份报告供测试与上线脚本使用。
- */
-export async function reconcileSourceLinksInGraph(graph, object) {
-  const report = { object: ref(object.type, object.id), changed: [], unresolved: [] };
-  const rule = ['ScheduleEvent', 'Evidence'].includes(object.type) ? FIELD_AUTHORITY[object.type] : undefined;
-  if (!rule?.idLinks) {
-    throw new Error(`ReconcileSourceLinks 只处理 ScheduleEvent 与来源 Evidence，收到 ${object.type}`);
+const SOURCE_LINK_TYPES = ['ScheduleEvent', 'Evidence'];
+const LINK_AUTHORITY = 'mdn-source-reconciliation';
+const referenceId = raw => typeof raw === 'string' ? raw.trim() : '';
+const sameRef = (left, right) => left?.type === right?.type && left?.id === right?.id;
+
+async function authorizedResolution(read) {
+  try {
+    return await read();
+  } catch (error) {
+    if ([403, 404].includes(error.status) || ['PermissionDenied', 'NotFound'].includes(error.constructor?.name)) return undefined;
+    throw error;
   }
-  const row = await graph.read(object);
-  if (!isSourceObject(object.type, object.id, row.properties)) return { ...report, skipped: 'not_source_object' };
+}
 
-  for (const [field, { link: linkType, end, target }] of Object.entries(rule.idLinks)) {
-    const raw = row.properties[field];
-    const id = typeof raw === 'string' ? raw.trim() : '';
-    let desired = null;
-    if (id) {
-      const [found] = await graph.queryAll({ type: target, where: { id } });
-      if (found) desired = found.ref;
-      else report.unresolved.push({ field, id });
+async function resolveSourceLink(graph, row, spec, id) {
+  // 历史证据保留观察当时的组织。未结束的当前日程只沿有已定案决定的明确归并链解析。
+  const currentOrganization = spec.target === 'Organization' && row.ref.type === 'ScheduleEvent' &&
+    !SCHEDULE_EVENT_TERMINAL_STATUSES.has(row.properties.status);
+  const visited = new Set();
+  let target = await authorizedResolution(() => graph.read(ref(spec.target, id)));
+  if (!target) return { issue: 'target_missing_or_unreadable' };
+  while (currentOrganization && target.properties.confirmationState === 'superseded') {
+    if (visited.has(target.ref.id)) return { issue: 'merge_cycle' };
+    visited.add(target.ref.id);
+    const [next, decision] = await Promise.all([
+      authorizedResolution(() => graph.follow(target.ref, 'mergedInto')),
+      authorizedResolution(() => graph.follow(target.ref, 'mergeDecision')),
+    ]);
+    if (next?.length !== 1 || decision?.length !== 1 || decision[0].properties.status !== 'decided') {
+      return { issue: 'merge_unresolved' };
     }
-    if (await reconcileIdLink(graph, object, { link: linkType, end }, desired)) report.changed.push(field);
+    target = next[0];
+  }
+  if (currentOrganization && target.properties.confirmationState === 'revoked') return { issue: 'target_revoked' };
+  return { desired: target.ref };
+}
+
+export async function inspectSourceLinksInGraph(graph, object, fields) {
+  if (!SOURCE_LINK_TYPES.includes(object.type)) throw new Error(`不支持来源链接对账：${object.type}`);
+  const row = await graph.read(object);
+  if (!isSourceObject(object.type, object.id, row.properties)) {
+    return { object, skipped: 'not_source_object', differences: [] };
+  }
+  const differences = [];
+  let matchIssues = [];
+  try {
+    matchIssues = JSON.parse(row.properties.relationshipReview ?? '[]');
+    if (!Array.isArray(matchIssues)) throw new Error('invalid relationship review');
+  } catch {
+    matchIssues = [{ reason: 'relationship_review_unreadable' }];
+  }
+  for (const [field, spec] of Object.entries(FIELD_AUTHORITY[object.type].idLinks)) {
+    if (fields && !fields.has(field)) continue;
+    const id = referenceId(row.properties[field]);
+    const raw = row.properties[field];
+    const { desired, issue } = id ? await resolveSourceLink(graph, row, spec, id) :
+      raw === null ? { issue: 'source_reference_unreadable' } : {};
+    const edges = await authorizedResolution(() => graph.readLinks(object, spec.end));
+    const current = (edges ?? []).map(({ target, properties }) => ({
+      target: target.ref,
+      authority: properties.sourceAuthority === LINK_AUTHORITY ? 'source' : 'unknown',
+    }));
+    const obsolete = current.filter(edge => !sameRef(edge.target, desired));
+    const matching = matchIssues.find(item => item && (!item.field || item.field === field ||
+      (field === 'matchedOpportunityId' && item.field === 'matchedOrganizationId')));
+    const unresolved = !edges ? 'relationship_unreadable' : issue ?? matching?.reason ??
+      (current.some(edge => edge.authority !== 'source') ? 'existing_edge_authority_unknown' : undefined);
+    const remove = unresolved ? [] : obsolete.map(edge => edge.target);
+    const add = unresolved || current.some(edge => sameRef(edge.target, desired)) ? undefined : desired;
+    differences.push({
+      field, linkType: spec.link, sourceId: id || null, current, desired: desired ?? null,
+      remove, add: add ?? null, issue: unresolved ?? null,
+      ...(matching?.candidateIds && { candidateIds: matching.candidateIds }),
+    });
+  }
+  return { object, differences };
+}
+
+function inspectSourceLinks({ object }, { objects }) {
+  return inspectSourceLinksInGraph(objects, object);
+}
+
+export async function reconcileSourceLinksInGraph(graph, object, fields) {
+  const report = await inspectSourceLinksInGraph(graph, object, fields);
+  for (const difference of report.differences) {
+    const { linkType, remove, add } = difference;
+    for (const previous of remove) await graph.unlink({ type: linkType, from: object, to: previous });
+    if (add) {
+      try {
+        await graph.link({ type: linkType, from: object, to: add, properties: { sourceAuthority: LINK_AUTHORITY } });
+      } catch (error) {
+        // 不可见的单值边会受引擎约束保护。让本次事务回滚，保留可见和不可见的现有边。
+        if (error.message === 'Link cardinality exceeded') throw new Error('单值关系已有不可见或并发新增的边，待确认', { cause: error });
+        throw error;
+      }
+    }
   }
   return report;
 }
 
 function reconcileSourceLinks({ object }, context) {
+  return context.edit(object, async graph => { await reconcileSourceLinksInGraph(graph, object); });
+}
+
+function reconcileTargetLinks({ object }, context) {
   return context.edit(object, async graph => {
-    await reconcileSourceLinksInGraph(graph, object);
+    const ids = new Set([object.id]);
+    // 归并链变化也影响仍引用旧组织的当前日程。历史 Evidence 仍按原 ID 收敛。
+    if (object.type === 'Organization') {
+      for (const id of ids) {
+        const aliases = await authorizedResolution(() => graph.follow(ref('Organization', id), 'mergedAliases'));
+        for (const alias of aliases ?? []) ids.add(alias.ref.id);
+      }
+    }
+    for (const type of SOURCE_LINK_TYPES) {
+      const targetIds = type === 'Evidence' ? [object.id] : ids;
+      const fields = Object.entries(FIELD_AUTHORITY[type].idLinks).filter(([, spec]) => spec.target === object.type);
+      for (const [field] of fields) for (const id of targetIds) {
+        if (referenceId(id) !== id) continue;
+        // 目标迟到时也识别历史输入中的首尾空白；事务重新读取来源，防止旧目标覆盖新目标。
+        const literal = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const query = literal.length <= 248
+          ? { filter: { op: 'regex', property: field, value: `^\\s*${literal}\\s*$` } }
+          : {};
+        const sources = await graph.queryAll({ type, ...query });
+        for (const { ref: source, properties } of sources) {
+          if (referenceId(properties[field]) === id) await reconcileSourceLinksInGraph(graph, source, new Set([field]));
+        }
+      }
+    }
   });
 }
 
-async function reconcileIdLink(graph, source, { link: linkType, end }, desired) {
-  const current = await graph.follow(source, end);
-  const isDesired = item => desired && item.ref.type === desired.type && item.ref.id === desired.id;
-  const obsolete = current.filter(item => !isDesired(item));
-  for (const prev of obsolete) await graph.unlink({ type: linkType, from: source, to: prev.ref });
-  const missing = desired && !current.some(isDesired);
-  if (missing) await link(graph, linkType, source, desired);
-  return obsolete.length > 0 || Boolean(missing);
-}
-
-// 目标新增只查当前引用该 ID 的来源行。查询与边的对账处于同一引擎编辑事务，
-// 因此迟到的旧目标不会覆盖已改写的 ID，也不会触及其它受管或人工链接。
-function reconcileTargetLinks({ object }, context) {
-  return context.edit(object, async graph => {
-    for (const type of ['ScheduleEvent', 'Evidence']) {
-      for (const [field, spec] of Object.entries(FIELD_AUTHORITY[type].idLinks)) {
-        if (spec.target !== object.type) continue;
-        const sources = await graph.queryAll({ type, where: { [field]: object.id } });
-        for (const { ref: source, properties } of sources) {
-          if (isSourceObject(type, source.id, properties)) await reconcileIdLink(graph, source, spec, object);
-        }
+function recordScheduleObservation({ scheduleEvent, expectedRevision, calendar, project, commitment }, context) {
+  return context.edit(scheduleEvent, async graph => {
+    const row = await graph.read(scheduleEvent);
+    const patch = {};
+    if (calendar) {
+      const { calendarId, eventId } = calendar;
+      const { externalCalendarProvider, externalCalendarId, externalCalendarEventId } = row.properties;
+      if (SCHEDULE_EVENT_TERMINAL_STATUSES.has(row.properties.status) ||
+          (externalCalendarProvider && externalCalendarProvider !== 'feishu_primary') ||
+          (externalCalendarId && externalCalendarId !== calendarId) ||
+          (externalCalendarEventId && externalCalendarEventId !== eventId)) {
+        throw new Error('日程已终止或绑定其他日历实例，待确认');
       }
+      const existing = await graph.queryAll({ type: 'ScheduleEvent', where: { externalCalendarEventId: eventId } });
+      if (existing.some(item => item.ref.id !== row.ref.id &&
+        (!item.properties.externalCalendarProvider || item.properties.externalCalendarProvider === 'feishu_primary') &&
+        (!item.properties.externalCalendarId || item.properties.externalCalendarId === calendarId))) {
+        throw new Error('此日历实例已关联其他公司日程，待确认');
+      }
+      Object.assign(patch, {
+        externalCalendarProvider: 'feishu_primary', externalCalendarId: calendarId,
+        externalCalendarEventId: eventId, calendarSyncState: 'synced',
+        ...(row.properties.status === 'confirmed' || row.properties.status === 'tentative' ? { status: 'synced' } : {}),
+      });
+    }
+    if (row.revision !== expectedRevision || Object.entries(patch).some(([key, value]) => row.properties[key] !== value)) {
+      await graph.edit(scheduleEvent, expectedRevision, withUpdatedAt(patch));
+    }
+    for (const [target, type, end] of [[project, 'ScheduleEventProject', 'project'], [commitment, 'ScheduleEventCommitment', 'commitment']]) {
+      if (!target) continue;
+      const existing = await graph.follow(scheduleEvent, end);
+      if (existing.length && !existing.some(item => sameRef(item.ref, target))) {
+        throw new Error(`日程已有其他 ${end} 关联，待确认`);
+      }
+      if (!existing.length) await link(graph, type, scheduleEvent, target);
     }
   });
 }
@@ -3324,6 +3427,7 @@ async function listUpcomingCompanySchedules({
       agendaSummary: p.agendaSummary ?? null,
       sourceChannel: p.sourceChannel,
       externalCalendarProvider: p.externalCalendarProvider ?? null,
+      externalCalendarId: p.externalCalendarId ?? null,
       externalCalendarEventId: p.externalCalendarEventId ?? null,
       calendarSyncState: p.calendarSyncState,
       dataScope: p.dataScope,
@@ -3785,8 +3889,16 @@ function recordExternalDispatchReceipt({
       if ((op === 'calendar_create' || op === 'calendar_invite') && externalResourceId) {
         const curStatus = linkedSchedule.properties.status;
         const nextStatus = curStatus === 'tentative' || curStatus === 'confirmed' ? 'synced' : undefined;
+        const { calendarId } = JSON.parse(row.properties.payloadJson);
+        const concreteId = typeof calendarId === 'string' && calendarId !== 'primary' ? calendarId : undefined;
+        const { externalCalendarEventId, externalCalendarId } = linkedSchedule.properties;
+        if ((externalCalendarEventId && externalCalendarEventId !== externalResourceId) ||
+            (externalCalendarId && concreteId && externalCalendarId !== concreteId)) {
+          throw new Error('日历回执与已确认的日程绑定冲突，待确认');
+        }
         await graph.edit(linkedSchedule.ref, linkedSchedule.revision, withUpdatedAt({
           externalCalendarProvider: provider,
+          externalCalendarId: concreteId ?? externalCalendarId,
           externalCalendarEventId: externalResourceId,
           calendarSyncState: 'synced',
           ...(nextStatus ? { status: nextStatus } : {}),
@@ -4469,9 +4581,12 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     if (operation === 'task_create' && !createdTaskGuid) {
       throw new Error('Feishu task_create returned no task guid');
     }
+    const calendarEventId = parsed?.data?.event?.event_id ?? parsed?.data?.event_id;
+    if (['calendar_create', 'calendar_invite'].includes(operation) && !calendarEventId) {
+      throw new Error('Feishu calendar create returned no event ID');
+    }
     const resourceId =
-      parsed?.data?.event?.event_id ??
-      parsed?.data?.event_id ??
+      calendarEventId ??
       createdTaskGuid ??
       parsed?.data?.draft_id ??
       parsed?.data?.message_id ??
@@ -9486,6 +9601,8 @@ export function register() {
     ['RequestSelfExternalAction', requestSelfExternalAction],
     ['StageExternalDispatch', stageExternalDispatch],
     ['RequestScheduleEventReschedule', requestScheduleEventReschedule],
+    ['InspectSourceLinks', inspectSourceLinks],
+    ['RecordScheduleObservation', recordScheduleObservation],
     ['ReconcileSourceLinks', reconcileSourceLinks],
     ['ReconcileTargetLinks', reconcileTargetLinks],
     ['UpdateExternalDispatchDraft', updateExternalDispatchDraft],
@@ -9643,16 +9760,16 @@ export function register() {
       ['ScheduleEventSource', makeCrmSourceProjection('ScheduleEvent', [
         'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
         'location', 'agendaSummary', 'sourceChannel',
-        'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+        'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
         'dataScope', 'dedupeKey',
-        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+        'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
         'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
       ])],
       ['MeetingMinutesSource', makeCrmSourceProjection('Evidence', [
         'id', 'name', 'kind', 'meetingFollowThroughStatus',
         'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
         'sourceSystem', 'sourceId', 'confirmationState', 'notes',
-        'matchedOrganizationId', 'matchedOpportunityId',
+        'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
       ])],
       ['SalesAssetSource', makeCrmSourceProjection('Asset', [
         'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',

@@ -496,15 +496,17 @@ const reconcileWith = async (objects, links, object) => {
   return { ...fake, report };
 };
 
-test('对账替换过期链接', async () => {
+const sourceAuthority = { sourceAuthority: 'mdn-source-reconciliation' };
+const proposedChanges = report => report.differences.filter(item => item.add || item.remove.length).map(item => item.field).sort();
+
+test('对账替换已标记来源归属的过期链接', async () => {
   const event = scheduleEvent('sched-l1', { ownerPersonId: 'person-sonic', matchedOrganizationId: 'org-acc_1' });
   const { links, report } = await reconcileWith([event], [
-    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l1'), to: ref('Organization', 'org-old') },
+    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l1'), to: ref('Organization', 'org-old'), properties: sourceAuthority },
   ], ref('ScheduleEvent', 'sched-l1'));
   assert.deepEqual(linkedIds(links, 'ScheduleEventOrganization', 'sched-l1'), ['org-acc_1']);
   assert.deepEqual(linkedIds(links, 'ScheduleEventOwner', 'sched-l1'), ['person-sonic']);
-  assert.deepEqual(report.changed.sort(), ['matchedOrganizationId', 'ownerPersonId']);
-  assert.deepEqual(report.unresolved, []);
+  assert.deepEqual(proposedChanges(report), ['matchedOrganizationId', 'ownerPersonId']);
   assert.deepEqual(report.object, ref('ScheduleEvent', 'sched-l1'));
 
   const fake = makeFakeContext({ objects: [...linkTargets, event] });
@@ -513,24 +515,26 @@ test('对账替换过期链接', async () => {
   assert.deepEqual(linkedIds(fake.links, 'ScheduleEventOrganization', 'sched-l1'), ['org-acc_1']);
 });
 
-test('ID 为空时移除链接', async () => {
+test('来源字段清空时仅移除已标记来源的链接', async () => {
   const minutes = minutesEvidence('ev-min-l2', { matchedOrganizationId: 'org-acc_1' });
   const { links, report } = await reconcileWith([minutes], [
-    { type: 'EvidenceOpportunity', from: ref('Evidence', 'ev-min-l2'), to: ref('Opportunity', 'opp-1') },
+    { type: 'EvidenceOpportunity', from: ref('Evidence', 'ev-min-l2'), to: ref('Opportunity', 'opp-1'), properties: sourceAuthority },
+    { type: 'EvidenceOrganization', from: ref('Evidence', 'ev-min-l2'), to: ref('Organization', 'org-old') },
   ], ref('Evidence', 'ev-min-l2'));
   assert.deepEqual(linkedIds(links, 'EvidenceOpportunity', 'ev-min-l2'), []);
-  assert.deepEqual(linkedIds(links, 'EvidenceOrganization', 'ev-min-l2'), ['org-acc_1']);
-  assert.deepEqual(report.changed.sort(), ['matchedOpportunityId', 'matchedOrganizationId']);
+  assert.deepEqual(linkedIds(links, 'EvidenceOrganization', 'ev-min-l2'), ['org-old']);
+  assert.deepEqual(proposedChanges(report), ['matchedOpportunityId']);
+  assert.equal(report.differences.find(item => item.field === 'matchedOrganizationId').issue, 'existing_edge_authority_unknown');
 });
 
-test('目标不存在时记为未解析', async () => {
+test('目标不存在时输出待确认并保留最近确认的边', async () => {
   const event = scheduleEvent('sched-l3', { matchedOrganizationId: 'org-missing' });
   const { links, report } = await reconcileWith([event], [
-    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l3'), to: ref('Organization', 'org-old') },
+    { type: 'ScheduleEventOrganization', from: ref('ScheduleEvent', 'sched-l3'), to: ref('Organization', 'org-old'), properties: sourceAuthority },
   ], ref('ScheduleEvent', 'sched-l3'));
-  assert.deepEqual(linkedIds(links, 'ScheduleEventOrganization', 'sched-l3'), []);
-  assert.deepEqual(report.unresolved, [{ field: 'matchedOrganizationId', id: 'org-missing' }]);
-  assert.deepEqual(report.changed, ['matchedOrganizationId']);
+  assert.deepEqual(linkedIds(links, 'ScheduleEventOrganization', 'sched-l3'), ['org-old']);
+  assert.equal(report.differences.find(item => item.field === 'matchedOrganizationId').issue, 'target_missing_or_unreadable');
+  assert.deepEqual(proposedChanges(report), []);
 });
 
 test('MDN 证据不对账', async () => {
@@ -539,6 +543,6 @@ test('MDN 证据不对账', async () => {
     { type: 'EvidenceOrganization', from: ref('Evidence', 'ev-qual-l4'), to: ref('Organization', 'org-old') },
   ], ref('Evidence', 'ev-qual-l4'));
   assert.equal(report.skipped, 'not_source_object');
-  assert.deepEqual(report.changed, []);
+  assert.deepEqual(report.differences, []);
   assert.deepEqual(linkedIds(links, 'EvidenceOrganization', 'ev-qual-l4'), ['org-old']);
 });

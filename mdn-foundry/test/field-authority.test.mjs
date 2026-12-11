@@ -158,7 +158,7 @@ test('每个 ID 字段都有对账规则', async () => {
     assert.equal(automate.onModified.includeAdded, true);
     assert.deepEqual(
       [...new Set(automate.onModified.watch.flatMap(watch => watch.properties))].sort(),
-      Object.keys(rule.idLinks).sort(),
+      [...Object.keys(rule.idLinks), 'relationshipReview'].sort(),
     );
     const workflow = FIELD_AUTHORITY_WORKFLOWS.find(candidate => candidate.name === automate.workflowName);
     assert.deepEqual(workflow?.steps.map(step => step.action), ['ReconcileSourceLinks']);
@@ -166,7 +166,7 @@ test('每个 ID 字段都有对账规则', async () => {
   }
   const targets = new Set(Object.values(FIELD_AUTHORITY).flatMap(rule =>
     Object.values(rule.idLinks ?? {}).map(spec => spec.target)));
-  const targetRules = FIELD_AUTHORITY_AUTOMATE_RULES.filter(rule => !rule.onModified);
+  const targetRules = FIELD_AUTHORITY_AUTOMATE_RULES.filter(rule => targets.has(rule.query.type));
   assert.equal(targetRules.length, targets.size);
   assert.deepEqual(new Set(targetRules.map(rule => rule.query.type)), targets);
   for (const rule of targetRules) {

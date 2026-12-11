@@ -1,5 +1,5 @@
 // ===========================================================================
-// MDNCompany (v0.8.2) — Root Ontology Composition
+// MDNCompany (v0.8.3) — Root Ontology Composition
 // Grounded in Palantir Official Modeling Principles & MDN Foundry 0.18.0:
 // - 5 Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, TypeGroups, Interfaces,

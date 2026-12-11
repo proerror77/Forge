@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { MDN_COMPANY_ONTOLOGY_VERSION } from './ontology/foundation.mjs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -71,7 +72,18 @@ try {
   const installation = await loadInstallation(manifest);
   const { model } = installation;
   assert.equal(model.document.id, 'MDNCompany');
-  assert.equal(model.document.version, '0.3.0');
+  assert.equal(model.document.version, MDN_COMPANY_ONTOLOGY_VERSION);
+  for (const name of ['RecordCompanyScheduleEvent', 'MarkScheduleEventSynced']) assert(!model.actions.has(name));
+  for (const name of ['RecordScheduleObservation', 'RequestScheduleEventReschedule', 'UpdateScheduleEventStatus', 'RecordExternalDispatchReceipt']) {
+    assert(model.actions.has(name), name);
+  }
+  assert(model.functions.has('InspectSourceLinks'));
+  assert(model.sources.has('ScheduleEventSource'));
+  if (process.argv.includes('--schedule-contract-only')) {
+    console.log(JSON.stringify({ status: 'PASS', version: model.document.version, definitionDigest: model.digest }));
+    process.exitCode = 0;
+  } else {
+
 
   // =========================================================================
   // Structural 0.3.0 Contract Assertions (Items 3, 4, 5, 6, 7)
@@ -79,9 +91,10 @@ try {
   // Item 3: Only 2 real CRM dataSources; edit-only fields excluded; no Sync* dual-writer actions
   assert.deepEqual(
     model.resolvedDocument.dataSources.map(ds => ds.apiName).sort(),
-    ['CrmOrganizationSource', 'CrmPersonSource'],
+    ['CommIntakeSource', 'CrmOrganizationSource', 'CrmPersonSource', 'FeishuTaskCompletionSource', 'GrowthFunnelAttributionSource',
+      'MeetingMinutesSource', 'SalesAssetSource', 'ScheduleEventSource', 'WebPageGscSyncSource', 'WebPageSiteCrawlSource'],
   );
-  for (const ds of model.resolvedDocument.dataSources) {
+  for (const ds of model.resolvedDocument.dataSources.filter(ds => ['CrmOrganizationSource', 'CrmPersonSource'].includes(ds.apiName))) {
     for (const forbidden of ['legalName', 'confirmationState', 'recordedAt', 'updatedAt']) {
       assert.equal(
         Object.hasOwn(ds.properties, forbidden),
@@ -140,7 +153,9 @@ try {
   assert(model.interfaces.get('Blockable').actions.recordBlocker);
   assert.deepEqual(
     model.concreteTypes('Accountable').sort(),
-    ['Asset', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'ExternalDispatch', 'Opportunity', 'Project', 'ScheduleEvent', 'WorkItem'],
+    ['Asset', 'BuyerIntentCluster', 'Commitment', 'CommunicationIntake', 'Decision', 'Dependency', 'DistributionAsset',
+      'ExternalDispatch', 'GeoCitationRun', 'GrowthHypothesis', 'Opportunity', 'OutreachThread', 'Project',
+      'SalesCollateralRequest', 'ScheduleEvent', 'WebPage', 'WorkItem'],
   );
   const depParams = Object.keys(model.actions.get('RecordDependency').parameters.properties);
   for (const forbidden of ['blockedCommitment', 'blockedWorkItem', 'blockedProject', 'blockedMilestone', 'blockerOwner']) {
@@ -165,11 +180,9 @@ try {
   assert(model.objects.has('ScheduleEventStatusLog'));
   assert(model.objects.has('ExternalDispatch'));
   assert(model.objects.has('ExternalDispatchStatusLog'));
-  assert(model.actions.has('IngestCommunicationIntake'));
+  assert(!model.actions.has('IngestCommunicationIntake'));
   assert(model.actions.has('TriageCommunicationIntake'));
   assert(model.functions.has('ListPendingCommunicationIntakes'));
-  assert(model.actions.has('RecordCompanyScheduleEvent'));
-  assert(model.actions.has('MarkScheduleEventSynced'));
   assert(model.actions.has('UpdateScheduleEventStatus'));
   assert(model.functions.has('ListUpcomingCompanySchedules'));
   assert(model.actions.has('RequestSelfExternalAction'));
@@ -1474,6 +1487,7 @@ try {
       'executive-overview-standard-vs-restricted', 'scenario-review-and-merge-closed-loop',
     ],
   }));
+  }
 } finally {
   if (server?.listening) await new Promise(resolve => server.close(resolve));
   try {

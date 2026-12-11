@@ -20,6 +20,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const INPUT_DIR = join(HOME, 'pipeline-inputs');
@@ -300,7 +301,7 @@ const PIPELINES = [
   },
   {
     name: 'schedule-events-pipeline',
-    version: '1.0.0',
+    version: '1.0.1',
     targetDatasource: 'ScheduleEventSource',
     scheduleIntervalSeconds: 3600,
     definition: {
@@ -334,9 +335,9 @@ const PIPELINES = [
           outputFields: [
             'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
             'location', 'agendaSummary', 'sourceChannel',
-            'externalCalendarProvider', 'externalCalendarEventId', 'calendarSyncState',
+            'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
             'dataScope', 'dedupeKey',
-            'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+            'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
             'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
           ],
         },
@@ -357,7 +358,7 @@ const PIPELINES = [
   },
   {
     name: 'meeting-minutes-pipeline',
-    version: '1.0.0',
+    version: '1.0.1',
     targetDatasource: 'MeetingMinutesSource',
     scheduleIntervalSeconds: 3600,
     definition: {
@@ -389,7 +390,7 @@ const PIPELINES = [
             'id', 'name', 'kind', 'meetingFollowThroughStatus',
             'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
             'sourceSystem', 'sourceId', 'confirmationState', 'notes',
-            'matchedOrganizationId', 'matchedOpportunityId',
+            'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
           ],
         },
       ],
@@ -462,6 +463,36 @@ const PIPELINES = [
   },
 ];
 
+const calendarTargets = new Set(['ScheduleEventSource', 'MeetingMinutesSource']);
+const calendarOnly = process.argv.includes('--calendar-only');
+const pipelines = calendarOnly ? PIPELINES.filter(item => calendarTargets.has(item.targetDatasource)) : PIPELINES;
+const connections = calendarOnly ? CONNECTIONS.filter(item => calendarTargets.has(item.datasource)) : CONNECTIONS;
+
+async function confirmCalendarIndex(build) {
+  if (build.state !== 'succeeded' || build.quarantinedRows) {
+    throw new Error(`日历管道 ${build.id} 状态 ${build.state}，隔离行 ${build.quarantinedRows}，保留旧调度：${build.error ?? JSON.stringify(build.expectationReport)}`);
+  }
+  for (const id of build.indexTxIds ?? []) {
+    for (const deadline = Date.now() + 60_000; ; await delay(250)) {
+      const receipt = await svc('index_status', { id });
+      if (receipt.state === 'applied') break;
+      if (['failed', 'canceled'].includes(receipt.state) || Date.now() >= deadline) {
+        throw new Error(`日历管道摄入 ${id} 状态为 ${receipt.state}，保留旧调度`);
+      }
+    }
+  }
+}
+
+async function retirePreviousCalendarSchedule(pipeline) {
+  const { items: definitions } = await svc('list_pipelines');
+  const previous = definitions.find(item => item.name === pipeline.name && item.version === '1.0.0');
+  if (!previous) return null;
+  const { items: scheduled } = await svc('list_pipeline_sync_schedules');
+  const old = scheduled.find(item => item.pipelineId === previous.id && item.enabled);
+  if (!old) return null;
+  return svc('set_pipeline_sync_schedule_enabled', { pipelineId: previous.id, enabled: false });
+}
+
 const report = {
   connections: [],
   snapshots: {},
@@ -471,7 +502,7 @@ const report = {
 };
 
 // Step 1: Register & probe all 3 Data Connections + capture immutable SHA-256 InputSnapshots
-for (const spec of CONNECTIONS) {
+for (const spec of connections) {
   const reg = await ensureConnection(spec);
   const probe = await svc('probe_data_connection', { connectionName: spec.name });
   const snap = await svc('capture_input_snapshot', { connectionName: spec.name });
@@ -490,7 +521,7 @@ for (const spec of CONNECTIONS) {
 }
 
 // Step 2: Register immutable Pipelines, preview, run live builds, and configure Foundry worker sync schedules
-for (const pSpec of PIPELINES) {
+for (const pSpec of pipelines) {
   const { scheduleIntervalSeconds, ...registerBody } = pSpec;
   const reg = await ensurePipeline(registerBody);
   const pipeline = reg.pipeline;
@@ -511,6 +542,8 @@ for (const pSpec of PIPELINES) {
     mode: 'full',
   });
 
+  const replacesCalendarPipeline = calendarTargets.has(pipeline.targetDatasource) && pipeline.version === '1.0.1';
+  if (replacesCalendarPipeline) await confirmCalendarIndex(build);
   const schedule = await svc('configure_pipeline_sync_schedule', {
     pipelineId: pipeline.id,
     intervalSeconds: scheduleIntervalSeconds,
@@ -519,6 +552,8 @@ for (const pSpec of PIPELINES) {
     startImmediately: false,
     skipUnchanged: true,
   });
+
+  const retired = replacesCalendarPipeline ? await retirePreviousCalendarSchedule(pipeline) : null;
 
   report.pipelines.push({
     name: pipeline.name,
@@ -548,6 +583,7 @@ for (const pSpec of PIPELINES) {
     mode: schedule.mode,
     enabled: schedule.enabled,
     nextRunAt: schedule.nextRunAt,
+    ...(retired && { replacedScheduleId: retired.id }),
   });
 }
 

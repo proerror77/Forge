@@ -25,6 +25,7 @@ function ontologyModel({ withoutTypes = [], withoutActions = [] } = {}) {
   const objects = new Map(ontology.objectTypes.filter(o => !withoutTypes.includes(o.apiName)).map(o => [o.apiName, o]));
   const actions = new Set(ontology.actionTypes.map(a => a.apiName).filter(name => !withoutActions.includes(name)));
   return {
+    functions: new Map(ontology.functionTypes.map(fn => [fn.apiName, fn])),
     object(name) {
       if (!objects.has(name)) throw new Error(`Unknown ontology resource ${name}`);
       return objects.get(name);
@@ -153,6 +154,15 @@ function fakeGateway(data, log) {
       assert.equal(targetType, 'Organization');
       return data.follow?.[`${objectRef.id}:${link}`] ?? [];
     },
+    async evaluate(name, { object }) {
+      assert.equal(name, 'InspectSourceLinks');
+      return {
+        object,
+        differences: object.id === 'sched-1'
+          ? [{ field: 'ownerPersonId', sourceId: 'person-missing', issue: 'target_missing_or_unreadable' }]
+          : [],
+      };
+    },
     async action(name, requestId, input) {
       log.push(`action:${name}:${requestId}`);
       return input.organization ?? input.object;
@@ -235,7 +245,7 @@ test('上线预先发布工作流，再补合并名称、切换策略、绑定�
   assert.deepEqual(summary.policies, deriveEditPolicies().map(({ type }) => type));
   assert.deepEqual(summary.reconciled, { ScheduleEvent: 1, Evidence: 1, failed: [] });
   assert.deepEqual(summary.unresolved, [
-    { type: 'ScheduleEvent', id: 'sched-1', field: 'ownerPersonId', targetId: 'person-missing' },
+    { object: { type: 'ScheduleEvent', id: 'sched-1' }, field: 'ownerPersonId', sourceId: 'person-missing', issue: 'target_missing_or_unreadable' },
   ]);
 });
 
@@ -287,7 +297,7 @@ test('方案版本缺少对账操作时拒绝上线，不做任何写入', async
       setConflictPolicy: recordingSetConflictPolicy([], log),
       gateway: fakeGateway(APPLY_DATA, log),
     }),
-    /0\.8\.2/,
+    /0\.8\.3/,
   );
   assert.deepEqual(log, []);
 });
