@@ -3582,13 +3582,31 @@ function stageExternalDispatch({
 // 无外部参会人的内部行程自动执行（Tier 1），其余先审批（Tier 2）。
 export const RESCHEDULE_AUTO_EVENT_KINDS = new Set(['internal_meeting', 'travel_business', 'milestone_deadline']);
 
-function rescheduleDedupeKey(eventId, startAt, endAt) {
-  const timeHash = createHash('sha256').update(`${startAt}|${endAt}`).digest('hex').slice(0, 12);
+/** 外发单还没有结果时，同一改期请求沿用它；已发送、失败、被驳回或取消之后，再次请求另开一张。 */
+const IN_FLIGHT_DISPATCH_STATUSES = new Set(['draft', 'pending_approval', 'approved', 'queued']);
+const RESCHEDULE_ATTEMPT_LIMIT = 20;
+
+function rescheduleDedupeKey(eventId, startAt, endAt, attempt = 0) {
+  const timeKey = attempt ? `${startAt}|${endAt}|${attempt}` : `${startAt}|${endAt}`;
+  const timeHash = createHash('sha256').update(timeKey).digest('hex').slice(0, 12);
   // 外发单 id 为 `ext-` + dedupeKey（上限 80）：过长或含其他字符的行程 id 改用其摘要，保证时间摘要完整保留。
   const idPart = /^[A-Za-z0-9._-]{1,52}$/.test(eventId)
     ? eventId
     : createHash('sha256').update(String(eventId)).digest('hex').slice(0, 24);
   return `reschedule-${idPart}-${timeHash}`;
+}
+
+/** 同一行程、同一时间的第几张改期外发单：取第一张不存在或还没有结果的。 */
+async function rescheduleDispatchKey(context, eventId, startAt, endAt) {
+  for (let attempt = 0; attempt < RESCHEDULE_ATTEMPT_LIMIT; attempt += 1) {
+    const dedupeKey = rescheduleDedupeKey(eventId, startAt, endAt, attempt);
+    const [prior] = await context.objects.queryAll({
+      type: 'ExternalDispatch',
+      where: { id: makeExternalDispatchId(dedupeKey) },
+    });
+    if (!prior || IN_FLIGHT_DISPATCH_STATUSES.has(prior.properties?.status)) return dedupeKey;
+  }
+  throw new Error(`这个行程改到同一时间已申请 ${RESCHEDULE_ATTEMPT_LIMIT} 次，请直接在日历中修改。`);
 }
 
 async function requestScheduleEventReschedule({
@@ -3611,7 +3629,7 @@ async function requestScheduleEventReschedule({
   assertValidCompanyScheduleFields({ name: props.name, startAt, endAt });
 
   const dispatchInput = {
-    dedupeKey: rescheduleDedupeKey(scheduleEvent.id, startAt, endAt),
+    dedupeKey: await rescheduleDispatchKey(context, scheduleEvent.id, startAt, endAt),
     name: `改期公司行程：${props.name}`.slice(0, 200),
     connector: props.externalCalendarProvider === 'google_primary' ? 'gws_calendar' : 'feishu_calendar',
     operation: 'calendar_update',

@@ -260,6 +260,61 @@ test('没有日历事件的行程不能改期', async () => {
   );
 });
 
+const T0 = { startAt: '2026-12-20T10:00:00+08:00', endAt: '2026-12-20T11:00:00+08:00' };
+const T1 = { startAt: '2026-12-21T10:00:00+08:00', endAt: '2026-12-21T11:00:00+08:00' };
+/** 在同一张图上连续改期；thenStatus 模拟外发单之后的结局（已发送、失败、被驳回）。 */
+const rescheduleSequence = async (event, steps) => {
+  let objects = [event, ownerPerson];
+  let links = [];
+  const runs = [];
+  for (const { thenStatus, ...time } of steps) {
+    const fake = makeFakeContext({ objects, links });
+    const effects = [];
+    fake.context.deferEffect = effect => effects.push(effect);
+    const result = await handlers.get('RequestScheduleEventReschedule')(rescheduleInput(event.id, time), fake.context);
+    if (thenStatus) fake.objects.get(`ExternalDispatch/${result.id}`).properties.status = thenStatus;
+    objects = [...fake.objects.values()].map(row => ({ ...row.ref, properties: row.properties, revision: row.revision }));
+    links = fake.links;
+    runs.push({ result, effects });
+  }
+  return { runs, dispatches: objects.filter(row => row.type === 'ExternalDispatch').map(row => row.properties) };
+};
+
+test('被驳回或失败的改期可以再次申请同一时间', async () => {
+  const rejected = await rescheduleSequence(scheduleEvent('sched-6', { eventKind: 'client_meeting' }), [
+    { ...T1, thenStatus: 'rejected' },
+    T1,
+  ]);
+  assert.equal(rejected.dispatches.length, 2);
+  assert.notEqual(rejected.runs[1].result.id, rejected.runs[0].result.id);
+  assert.equal(rejected.dispatches.find(row => row.id === rejected.runs[1].result.id).status, 'pending_approval');
+
+  const failed = await rescheduleSequence(scheduleEvent('sched-7'), [{ ...T1, thenStatus: 'failed' }, T1]);
+  assert.equal(failed.dispatches.length, 2);
+  assert.equal(failed.runs[1].effects.length, 1);
+});
+
+test('改回原时间后再改期仍会发送日历更新', async () => {
+  const { runs, dispatches } = await rescheduleSequence(scheduleEvent('sched-8'), [
+    { ...T1, thenStatus: 'dispatched' },
+    { ...T0, thenStatus: 'dispatched' },
+    T1,
+  ]);
+  assert.equal(dispatches.length, 3);
+  assert.equal(runs[2].effects.length, 1);
+  assert.equal(runs[2].effects[0].payload.args.startAt, T1.startAt);
+});
+
+test('审批中或排队中的同一改期不重复创建', async () => {
+  const pending = await rescheduleSequence(scheduleEvent('sched-9', { eventKind: 'client_meeting' }), [T1, T1]);
+  assert.equal(pending.dispatches.length, 1);
+  assert.equal(pending.runs[1].result.id, pending.runs[0].result.id);
+
+  const queued = await rescheduleSequence(scheduleEvent('sched-10'), [T1, T1]);
+  assert.equal(queued.dispatches.length, 1);
+  assert.equal(queued.runs[1].effects.length, 0);
+});
+
 const linkedScheduleRow = {
   id: 'sched-1',
   ref: ref('ScheduleEvent', 'sched-1'),
