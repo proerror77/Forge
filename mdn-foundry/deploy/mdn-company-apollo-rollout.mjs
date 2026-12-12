@@ -132,7 +132,12 @@ function api(config, identity) {
       ...(body && { body: JSON.stringify(body) }),
     });
     if (!response.ok) {
-      throw Object.assign(new Error('FOUNDRY_HTTP_' + response.status), { status: response.status });
+      const detail = await response.json().catch(() => ({}));
+      const reason = detail.reason ?? detail.code;
+      const code = typeof reason === 'string' && /^[A-Z_]{1,80}$/u.test(reason) ? reason : undefined;
+      throw Object.assign(new Error(code ?? 'FOUNDRY_HTTP_' + response.status), {
+        status: response.status, code, nativeMessage: detail.error,
+      });
     }
     return response.json();
   }
@@ -338,9 +343,41 @@ async function assertPhaseState(client, config, receipt, activeRelease, slots) {
 }
 
 const evaluationProtocol = 'mdn-company-release-evaluation-v1';
+const nativeEvaluationContract = 'solution-activation-evidence-v1';
 const staticPolicy = 'mdn-company-release-gate-v1';
 const scenarioPolicy = 'mdn-company-scenario-eval-suite-v1';
 const expectedEvaluators = new Map([[staticPolicy, 'static_check'], [scenarioPolicy, 'agent_eval']]);
+function canonicalPolicyDigest(value) {
+  const ordered = item => Array.isArray(item) ? item.map(ordered)
+    : item && typeof item === 'object'
+      ? Object.fromEntries(Object.keys(item).sort((a, b) => a.localeCompare(b, 'en')).map(key => [key, ordered(item[key])]))
+      : item;
+  return createHash('sha256').update(JSON.stringify(ordered(value))).digest('hex');
+}
+const validEvaluationSuites = suites => Array.isArray(suites) && suites.length === 2 &&
+  new Set(suites.map(suite => suite.id)).size === suites.length &&
+  suites.every(suite => uuid.test(suite.id) && Number.isSafeInteger(suite.revision) && suite.revision > 0 &&
+    hex.test(suite.trialDigest) && uuid.test(suite.set?.id) && Number.isSafeInteger(suite.set?.revision) &&
+    suite.set.revision > 0 && hex.test(suite.set.digest));
+function isRollbackDataConflict(error, evaluation) {
+  return error.status === 409 && (error.code === 'SOLUTION_ROLLBACK_DATA_CONFLICT' || (!evaluation && [
+    'Rollback would change or hide live projection data', 'Rollback would hide live source or override fields',
+  ].includes(error.nativeMessage)));
+}
+
+async function requireNativeEvaluation(service, activeRelease, runtimeId, actor) {
+  let current;
+  try {
+    current = await service('workbench_access', {solutionEvaluation:true});
+  } catch (error) {
+    if (error.status !== 400 && error.status !== 404) throw error;
+  }
+  const capability = current?.solutionEvaluation;
+  requireCondition(typeof actor === 'string' && actor.length > 0 && current?.ontology === ontology &&
+    current.release === activeRelease && capability?.contract === nativeEvaluationContract &&
+    capability.owner === input.identity.owner && capability.actor === actor && capability.runtimeId === runtimeId,
+  'NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+}
 
 async function evaluatePolicyMode(service, approvedPlanDigest, activeRelease, catalog) {
   const policy = await service('get_bundle_policy');
@@ -361,10 +398,11 @@ async function evaluatePolicyMode(service, approvedPlanDigest, activeRelease, ca
       item.policy === name && item.evaluatorKind === kind &&
       (approvedPlanDigest === undefined || Object.keys(item).length === 2))), 'FOUNDRY_POLICY_CONFIGURATION_MISMATCH');
   }
-  return needsEvaluation;
+  return needsEvaluation ? canonicalPolicyDigest(policy) : null;
 }
 
 async function checkPublishers(client, activeRelease, approval, evaluationBaseline) {
+  let evaluation;
   for (const [service, expected] of [
     [client.previous, { runtimeId: input.alignmentProof?.rollbackRuntimeId,
       implementationDigest: input.alignmentProof?.implementationDigest,
@@ -378,37 +416,56 @@ async function checkPublishers(client, activeRelease, approval, evaluationBaseli
       catalog.release === activeRelease && catalog.storageId === approval.backupStorageId && catalog.authorized === true &&
       Object.hasOwn(catalog, 'releasePolicy'),
     'MAINTENANCE_CATALOG_PERMISSION_DENIED');
-    const needsEvaluation = await evaluatePolicyMode(service, approval.evaluationPlanDigest, activeRelease, catalog);
-    if (evaluationBaseline && needsEvaluation) {
+    const policyDigest = await evaluatePolicyMode(service, approval.evaluationPlanDigest, activeRelease, catalog);
+    if (policyDigest) await requireNativeEvaluation(service, activeRelease, expected.runtimeId,
+      approval.evaluationActor ?? (!input.identity.organizationId ? input.identity.owner : null));
+    if (evaluationBaseline && policyDigest) {
       const readiness = await service.evaluation();
       requireCondition(catalog.releasePolicy === staticPolicy && readiness.protocol === evaluationProtocol &&
         readiness.status === 'ready' && readiness.activeRelease === activeRelease &&
         readiness.runtimeId === expected.runtimeId && readiness.implementationDigest === expected.implementationDigest &&
-        readiness.definitionDigest === expected.definitionDigest && readiness.planDigest === approval.evaluationPlanDigest,
+        readiness.definitionDigest === expected.definitionDigest && readiness.planDigest === approval.evaluationPlanDigest &&
+        validEvaluationSuites(readiness.evaluationSuites),
       'MAINTENANCE_EVALUATION_UNAVAILABLE');
+      const prepared = {evaluationPlanDigest:readiness.planDigest, evaluationPolicyDigest:policyDigest,
+        evaluationSuites:readiness.evaluationSuites};
+      requireCondition(!evaluation || isDeepStrictEqual(prepared, evaluation), 'MAINTENANCE_EVALUATION_UNAVAILABLE');
+      evaluation = prepared;
     }
   }
+  return evaluation;
 }
 
-async function expectGate(service, target, expected, activeRelease, approvedPlanDigest) {
+async function expectGate(service, target, expected, activeRelease, approval, evaluation) {
   const bundleDigest = target.bundle;
   const gateBefore = await service('evaluate_bundle_gate', { bundleDigest });
-  if (await evaluatePolicyMode(service, approvedPlanDigest, activeRelease)) {
+  const policyDigest = await evaluatePolicyMode(service, approval?.evaluationPlanDigest, activeRelease);
+  if (policyDigest || evaluation) {
+    const suites = evaluation?.evaluationSuites;
+    requireCondition(validEvaluationSuites(suites) && policyDigest === evaluation.evaluationPolicyDigest,
+      'FOUNDRY_POLICY_CONFIGURATION_MISMATCH');
+    await requireNativeEvaluation(service, activeRelease, expected.runtimeId,
+      approval?.evaluationActor ?? (!input.identity.organizationId ? input.identity.owner : null));
     const result = await service.evaluation(target);
     requireCondition(result.protocol === evaluationProtocol && result.status === 'evaluated' &&
-      result.activeRelease === activeRelease && result.release === target.release && result.bundleDigest === bundleDigest &&
+      result.installationId === target.id && result.activeRelease === activeRelease &&
+      result.release === target.release && result.bundleDigest === bundleDigest &&
       result.runtimeId === expected.runtimeId && result.implementationDigest === expected.implementationDigest &&
       result.definitionDigest === expected.definitionDigest && hex.test(result.projectionFingerprint) && hex.test(result.planDigest) &&
-      (approvedPlanDigest === undefined || result.planDigest === approvedPlanDigest) &&
+      result.planDigest === evaluation.evaluationPlanDigest &&
       result.staticChecks.length > 0 && result.staticChecks.every(check => check.passed === true) &&
-      result.evaluations.length === 2 && result.evaluations.every(report =>
+      Array.isArray(result.evaluations) &&
+      isDeepStrictEqual(result.evaluations.map(report => ({id:report.id, revision:report.revision, trialDigest:report.trialDigest,
+        set:{id:report.setId, revision:report.setRevision, digest:report.setDigest}})), suites) &&
+      new Set(result.evaluations.map(report => report.evidenceId)).size === suites.length &&
+      result.evaluations.every(report => uuid.test(report.evidenceId) &&
         hex.test(report.reportDigest) && hex.test(report.experimentDigest) &&
         Array.isArray(report.caseInputDigests) && report.caseInputDigests.length > 0 &&
         report.caseInputDigests.every(digest => hex.test(digest)) &&
         report.checks.length > 0 && report.checks.every(check => check.passed === true)),
     'FOUNDRY_EVALUATION_READBACK_MISMATCH');
     const summary = { activeRelease, release: target.release, projectionFingerprint: result.projectionFingerprint,
-      planDigest: result.planDigest, definitionDigest: result.definitionDigest,
+      planDigest: result.planDigest, evaluationPolicyDigest: policyDigest, definitionDigest: result.definitionDigest,
       implementationDigest: result.implementationDigest, runtimeId: result.runtimeId };
     const record = async (policy, evaluatorKind, checks, summary, evalSuiteDigest) => {
       const receipt = await service('record_bundle_evaluation', {
@@ -426,12 +483,13 @@ async function expectGate(service, target, expected, activeRelease, approvedPlan
     await record(scenarioPolicy, 'agent_eval', checks,
       { ...summary, evaluations: result.evaluations.map(({ checks, ...report }) => report) },
       createHash('sha256').update(JSON.stringify(result.evaluations)).digest('hex'));
+    const gate = await service('evaluate_bundle_gate', { bundleDigest });
+    requireCondition(gate.passed === true && gate.bundleDigest === bundleDigest, 'FOUNDRY_GATE_BLOCKED');
+    return result.evaluations.map(report => report.evidenceId);
   } else {
     requireCondition(gateBefore.passed === true && gateBefore.bundleDigest === bundleDigest, 'FOUNDRY_GATE_BLOCKED');
     return;
   }
-  const gate = await service('evaluate_bundle_gate', { bundleDigest });
-  requireCondition(gate.passed === true && gate.bundleDigest === bundleDigest, 'FOUNDRY_GATE_BLOCKED');
 }
 
 function assertBaseline(live) {
@@ -538,7 +596,22 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const { slot, proof } = checkPriorFiles(config, observed);
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
-    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production, observed);
+    if (config.mode === 'production') {
+      state.evaluation = await checkPublishers(client, observed.resident.release, config.production, observed);
+    } else {
+      const policyDigest = await evaluatePolicyMode(client.candidate, undefined, observed.resident.release);
+      if (policyDigest) {
+        const [previous, candidate, previousPolicyDigest] = await Promise.all([client.previous.evaluation(),
+          client.candidate.evaluation(), evaluatePolicyMode(client.previous, undefined, observed.resident.release)]);
+        requireCondition(previous.protocol === evaluationProtocol && candidate.protocol === evaluationProtocol &&
+          previous.status === 'ready' && candidate.status === 'ready' && previous.planDigest === candidate.planDigest &&
+          hex.test(candidate.planDigest) && previousPolicyDigest === policyDigest &&
+          validEvaluationSuites(candidate.evaluationSuites) &&
+          isDeepStrictEqual(previous.evaluationSuites, candidate.evaluationSuites), 'MAINTENANCE_EVALUATION_UNAVAILABLE');
+        state.evaluation = {evaluationPlanDigest:candidate.planDigest, evaluationPolicyDigest:policyDigest,
+          evaluationSuites:candidate.evaluationSuites};
+      }
+    }
     state.baseline = observed;
     state.previousSlot = slot;
     state.previousFiles = previousSlotDigests(config, slot);
@@ -550,10 +623,14 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   const staged = candidateSlot(config);
   let installed = await client.installed();
   const activeCandidate = state.candidate && receiptContains(installed, state.candidate.id, state.candidate.release, state.candidate.bundle);
+  if (activeCandidate) requireCondition(isDeepStrictEqual(installed.details?.evaluationGuard, state.evaluation),
+    'INSTALLED_EVALUATION_GUARD_MISMATCH');
   const required = activeCandidate ? state.candidate : base.workshop;
   const activeRelease = activeCandidate ? state.candidate.release : base.resident.release;
   await assertPhaseState(client, config, required, activeRelease, activeCandidate ? [state.previousSlot, staged] : [state.previousSlot]);
   if (config.mode === 'production') await checkPublishers(client, activeRelease, config.production);
+  if (config.production?.evaluationPlanDigest) requireCondition(
+    state.evaluation?.evaluationPlanDigest === config.production.evaluationPlanDigest, 'JOURNAL_EVALUATION_PLAN_MISMATCH');
   const slot = stageSlot(realpathSync(absolute(config.stateDirectory)), payload.files);
   if (!state.candidate) {
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
@@ -575,9 +652,10 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
         hex.test(alignment.bundleDigest), 'ALIGNMENT_READBACK_MISMATCH');
     }
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
-    const prepared = await client.candidate('prepare_solution_upgrade', { package: pkg, overlay });
+    const prepared = await client.candidate('prepare_solution_upgrade', { package: pkg, overlay, ...state.evaluation });
     requireCondition(prepared.installation.details?.baseInstallationId === base.workshop.id &&
-      (alignment === undefined || prepared.installation.details.alignmentBundleDigest === alignment.bundleDigest),
+      (alignment === undefined || prepared.installation.details.alignmentBundleDigest === alignment.bundleDigest) &&
+      isDeepStrictEqual(prepared.installation.details?.evaluationGuard, state.evaluation),
     'PREPARED_INSTALLATION_LINEAGE_MISMATCH');
     state.candidate = { id: prepared.installation.id, release: prepared.preparedRelease, bundle: prepared.bundleDigest };
     state.alignment = alignment ?? null;
@@ -587,10 +665,11 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   if (!receiptContains(installed, expected.id, expected.release, expected.bundle)) {
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
       'FOUNDRY_INSTALLATION_CHANGED');
-    await expectGate(client.candidate, expected, input.expected, base.resident.release,
-      config.production && (config.production.evaluationPlanDigest ?? null));
+    const evaluationEvidenceIds = await expectGate(client.candidate, expected, input.expected, base.resident.release,
+      config.production, state.evaluation);
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
-    await client.candidate('activate_solution_upgrade', { installationId: expected.id });
+    await client.candidate('activate_solution_upgrade', { installationId: expected.id,
+      ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
     installed = await client.installed();
   }
   requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
@@ -620,6 +699,8 @@ async function restore(client, config, state, persist) {
   const current = activeRecovery ? state.recovery : expected;
   await assertPhaseState(client, config, current, current.release, slots);
   if (config.mode === 'production') await checkPublishers(client, current.release, config.production);
+  if (config.production?.evaluationPlanDigest) requireCondition(
+    state.evaluation?.evaluationPlanDigest === config.production.evaluationPlanDigest, 'JOURNAL_EVALUATION_PLAN_MISMATCH');
   requireCondition(isDeepStrictEqual(state.previousFiles, previousSlotDigests(config, state.previousSlot)),
     'PREVIOUS_RUNTIME_FILE_MISMATCH');
   if (!state.recovery) {
@@ -630,30 +711,34 @@ async function restore(client, config, state, persist) {
       preparation = await client.previous('prepare_solution_rollback', {
         installationId: expected.id, expectedRelease: expected.release, expectedBundleDigest: expected.bundle,
         targetRelease: state.baseline.resident.release, expectedRuntimeId: input.alignmentProof.rollbackRuntimeId,
+        ...state.evaluation,
       });
     } catch (error) {
-      if (error.status !== 409) throw error;
+      if (!isRollbackDataConflict(error, state.evaluation)) throw error;
       await assertOwnedPublication(client, expected);
       state.protectedConflict = true;
       persist();
       return protectCandidate(client, expected);
     }
+    requireCondition(isDeepStrictEqual(preparation.installation.details?.evaluationGuard, state.evaluation),
+      'PREPARED_INSTALLATION_EVALUATION_GUARD_MISMATCH');
     state.recovery = { id: preparation.installation.id, release: preparation.preparedRelease, bundle: preparation.bundleDigest };
     persist();
   }
   const recovered = state.recovery;
   if (!receiptContains(installed, recovered.id, recovered.release, recovered.bundle)) {
     requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
-    await expectGate(client.previous, recovered, {
+    const evaluationEvidenceIds = await expectGate(client.previous, recovered, {
       runtimeId: input.alignmentProof.rollbackRuntimeId,
       implementationDigest: input.alignmentProof.implementationDigest,
       definitionDigest: state.baseline.resident.definitionDigest,
-    }, expected.release, config.production && (config.production.evaluationPlanDigest ?? null));
+    }, expected.release, config.production, state.evaluation);
     await assertPhaseState(client, config, expected, expected.release, slots);
     try {
-      await client.previous('activate_solution_upgrade', { installationId: recovered.id });
+      await client.previous('activate_solution_upgrade', { installationId: recovered.id,
+        ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
     } catch (error) {
-      if (error.status !== 409) throw error;
+      if (!isRollbackDataConflict(error, state.evaluation)) throw error;
       await assertOwnedPublication(client, expected);
       state.protectedConflict = true;
       persist();
@@ -662,6 +747,7 @@ async function restore(client, config, state, persist) {
     installed = await client.installed();
   }
   requireCondition(receiptContains(installed, recovered.id, recovered.release, recovered.bundle) &&
+    isDeepStrictEqual(installed.details?.evaluationGuard, state.evaluation) &&
     installed.details?.baseInstallationId === expected.id &&
     installed.details?.rollback?.request?.targetRelease === state.baseline.resident.release, 'ROLLBACK_LINEAGE_MISMATCH');
   await assertPhaseState(client, config, recovered, recovered.release, slots);

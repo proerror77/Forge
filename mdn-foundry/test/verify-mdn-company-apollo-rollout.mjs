@@ -34,6 +34,9 @@ const [old, live, candidate, headLive, headCandidate, oldPkg, candidatePkg, over
 const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version:'0.8.1',description:'Verified isolated resident definition',
   ontologyPackage:await json(join(liveManifest,'../ontology.json')),parameters:oldPkg.parameters});
 const id = 'MDNCompany';
+const missingNativeEvidence = process.env.MDN_TEST_RELEASE_EVIDENCE_MISSING === '1';
+const guardedEvaluation = process.env.MDN_TEST_RELEASE_POLICY === '1';
+const driftCase = process.env.MDN_TEST_RELEASE_EVIDENCE_DRIFT;
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
 const schema = 'eigos_v030';
@@ -53,6 +56,7 @@ await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
 let failPreviousGate = false;
+const beforeActivation = {candidate:null, previous:null};
 const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
   const verifyToken = async value => {
@@ -63,27 +67,34 @@ const http = async (api, db, installation, {readOnly=false, catalog=process.env.
     computeRuntimeId:evaluationModules.computeOntologyRuntimeId }) : null;
   const host = api.createHostApp(config,db,evidence?.capabilities ?? installation.assemble(db),id,verifyToken,undefined,opts);
   const {app} = host;
+  let sdk;
   mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
   if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
-    plan,...head,...evaluationModules});
+    plan,nativeService:(name,input)=>sdk.service(name,input),...head,...evaluationModules});
   const server = createServer((req,res)=>{
     if((candidate ? failCandidateGate : failPreviousGate) && req.url==='/ontology/services/evaluate_bundle_gate'){
       if (candidate) failCandidateGate=false;
       else failPreviousGate=false;
       req.resume();
       res.writeHead(503,{'content-type':'application/json'}).end('{}');
+    } else if (req.url==='/ontology/services/activate_solution_upgrade' && beforeActivation[candidate?'candidate':'previous']) {
+      const slot = candidate?'candidate':'previous';
+      const mutate = beforeActivation[slot];
+      beforeActivation[slot] = null;
+      void mutate().then(()=>app(req,res),error=>res.writeHead(500).end(error.message));
     } else app(req,res);
   }).listen(0,'127.0.0.1');
   servers.push(server);
   await once(server,'listening');
   const testUrl='http://127.0.0.1:'+server.address().port;
-  return Object.assign(new OntologyClient({baseUrl:testUrl,token,ontology:id}),{testUrl});
+  sdk = Object.assign(new OntologyClient({baseUrl:testUrl,token,ontology:id}),{testUrl});
+  return sdk;
 };
 const code = (status,part) => e => e instanceof OntologyHttpError && e.status===status && (!part || e.message.includes(part));
 const ref = (type,id) => ({type,id});
 const org = ref('Organization','isolated-existing-org'), asset = ref('Asset','isolated-asset');
 const date = '2026-12-04T00:00:00Z';
-try {
+acceptance: try {
   await baseDb.initialize();
   await base.setGrants(baseDb,principal.owner,[...base.businessGrants(candidate.model),
     {resource:id,permission:'manage_definition'},{resource:id,permission:'edit_definition'}]);
@@ -122,8 +133,19 @@ try {
 
   const postgres = new head.Database(url,schema,headLive.runtimeId(newCore));
   pools.push(postgres);
+  const requiredCatalog = structuredClone(companyPublicationCatalogPrivileges);
+  if (guardedEvaluation) for (const table of [
+    'objects','links','source_values','object_edits','edit_policies','object_sets','scenario_evaluation_suites',
+    'semantic_indexes','semantic_vectors','time_series_points','edit_history','link_history','change_commits','change_journal',
+    'security_epoch','bundle_evaluation_policy','release_evaluation_policy','candidate_bundles','candidate_bundle_evaluations',
+  ]) {
+    const privileges = new Set(requiredCatalog[table] ?? []);
+    privileges.add('SELECT');
+    if (!['UPDATE','DELETE','TRUNCATE'].some(privilege=>privileges.has(privilege))) privileges.add('UPDATE');
+    requiredCatalog[table]=[...privileges];
+  }
   const grantCatalog = async role => {
-    for (const [table, privileges] of Object.entries(companyPublicationCatalogPrivileges)) {
+    for (const [table, privileges] of Object.entries(requiredCatalog)) {
       await baseDb.query(`GRANT ${privileges.join(', ')} ON ${baseDb.schema}.${table} TO ${role}`);
     }
   };
@@ -156,7 +178,7 @@ try {
   const {rows:catalogAcl}=await baseDb.query(`SELECT table_name,privilege_type
     FROM information_schema.table_privileges WHERE table_schema=$1 AND grantee=$2
     ORDER BY table_name,privilege_type`,[db.rawSchema,catalogRole]);
-  const expectedAcl=Object.entries(companyPublicationCatalogPrivileges).flatMap(([table,privileges])=>
+  const expectedAcl=Object.entries(requiredCatalog).flatMap(([table,privileges])=>
     privileges.map(privilege=>[table,privilege].join(':'))).sort();
   assert.deepEqual(catalogAcl.map(row=>[row.table_name,row.privilege_type].join(':')).sort(),expectedAcl);
   await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
@@ -164,7 +186,7 @@ try {
   assert.equal(schemaChange.mode,'online');
   const unboundApi = await http(head,db,headLive);
   let plan;
-  if (process.env.MDN_TEST_RELEASE_POLICY === '1') {
+  if (guardedEvaluation || missingNativeEvidence) {
     const setName = 'Synthetic rollout evaluation';
     const set = await unboundApi.service('save_set',{ requestId:randomUUID(), name:setName, mode:'dynamic',
       set:{op:'query',query:{type:'Organization',where:{}}} });
@@ -519,6 +541,15 @@ try {
       [id,'mdn-company-release-gate-v1']);
     await previousApi.service('set_bundle_policy',{requiredPolicies});
     oldConfig={...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:evaluationDigest(plan)}};
+    if (missingNativeEvidence) {
+      await writeJson(config,oldConfig);
+      const ready = requireResult(await run('preflight',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+      const apply = requireResult(await run('apply',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+      assert.deepEqual(await readdir(state),[]);
+      assert.equal((await independent.active()).release,actual.release);
+      console.log(JSON.stringify({ready,apply,activeRelease:actual.release},null,2));
+      break acceptance;
+    }
     const broken = structuredClone(plan);
     broken.suites[0].revision++;
     const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
@@ -567,6 +598,32 @@ try {
   assert.equal(restartCount,0);
   await unlink(activeSlot);
   await symlink(oldSlot,activeSlot);
+  if (driftCase === 'evidence' || driftCase === 'membership') {
+    const change = driftCase === 'evidence' ? async () => {
+      await baseSdk.apply({action:'UpdateOrganizationProfile',requestId:randomUUID(),input:{
+        organization:org,expectedRevision:(await baselineGraph.read(org)).revision,name:'Later synthetic evidence',
+      }});
+    } : async () => {
+      await baseSdk.apply({action:'RegisterOrganization',requestId:randomUUID(),input:{
+        id:'fixture-member-arriving-during-activation',name:'Later synthetic set member',orgRole:'internal',
+      }});
+    };
+    beforeActivation.candidate = change;
+    const rejected = requireResult(await run('apply',release),2,'blocked','SOLUTION_EVALUATION_STALE');
+    assert.equal((await independent.active()).release,actual.release);
+    assert.equal(restartCount,0);
+    assert.equal(beforeActivation.candidate,null);
+    if (driftCase === 'membership') {
+      // The approved case still exists at its pinned revision. Fresh native
+      // evidence permits the existing digest to resume through the normal path.
+      const retry = requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
+      assert.notEqual((await independent.active()).release,actual.release);
+      console.log(JSON.stringify({driftCase,rejected,retry,recoveredRelease:(await independent.active()).release},null,2));
+    } else {
+      console.log(JSON.stringify({driftCase,rejected,activeRelease:actual.release},null,2));
+    }
+    break acceptance;
+  }
   const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
   // Model an interruption after database activation but before pointer replacement.
   await unlink(activeSlot);
@@ -599,6 +656,18 @@ try {
     const stagedRecovery=await readFile(journalPath,'utf8');
     assert.ok(JSON.parse(stagedRecovery).recovery.bundle);
     await verifyPolicyRemoval('restore',applied.release,stagedRecovery);
+  }
+  if (driftCase === 'rollback') {
+    const {setId,setRevision}=plan.suites[0];
+    beforeActivation.previous = () => candidateApi.service('save_set',{
+      id:setId,revision:setRevision,name:'Synthetic rollout evaluation',mode:'dynamic',
+      set:{op:'query',query:{type:'Organization',where:{name:'Synthetic changed matcher'}}},
+    });
+    const rejected=requireResult(await run('restore',release),2,'blocked','SOLUTION_EVALUATION_STALE');
+    assert.equal((await independent.active()).release,applied.release);
+    assert.notEqual(JSON.parse(await readFile(journalPath,'utf8')).protectedConflict,true);
+    console.log(JSON.stringify({driftCase,rejected,activeRelease:applied.release},null,2));
+    break acceptance;
   }
   const restored=requireResult(await run('restore',release),0,'restored');
   assert.equal(restored.implementationDigest,alignmentProof.implementationDigest);

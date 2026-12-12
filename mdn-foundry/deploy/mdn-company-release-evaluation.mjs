@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 const ontology = 'MDNCompany';
 const solution = 'mdn-company-workshop';
 const protocol = 'mdn-company-release-evaluation-v1';
+const nativeContract = 'solution-activation-evidence-v1';
 const hex = /^[a-f0-9]{64}$/u;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/iu;
 const suiteNames = [
@@ -80,7 +81,7 @@ export function verifyCompanyTrial(trial, report, release) {
 
 export function mountCompanyReleaseEvaluation(app, {
   db, host, evidence, verifyToken, token, runtimeId, plan,
-  Access, CandidateBundles, Objects, ObjectSets, ScenarioEvaluations,
+  Access, CandidateBundles, Objects, ObjectSets, nativeService,
 }) {
   requireEvaluation(plan?.dataBasis === 'current-projection' && typeof plan.owner === 'string' && plan.owner.length > 0 &&
     typeof plan.customerId === 'string' && plan.customerId.length > 0 &&
@@ -91,9 +92,10 @@ export function mountCompanyReleaseEvaluation(app, {
       Number.isSafeInteger(suite.setRevision) && suite.setRevision > 0 &&
       hex.test(suite.trialDigest) && hex.test(suite.setDigest)), 'EVALUATION_PLAN_INCOMPLETE');
   const sets = new ObjectSets(db);
-  const scenarios = new ScenarioEvaluations(db, evidence.capabilities.actions, evidence.capabilities.functions);
   const bundles = new CandidateBundles(db);
   const planDigest = evaluationDigest(plan);
+  const evaluationSuites = plan.suites.map(pin => ({id:pin.id, revision:pin.revision, trialDigest:pin.trialDigest,
+    set:{id:pin.setId, revision:pin.setRevision, digest:pin.setDigest}}));
   const tokensEqual = (a, b) => timingSafeEqual(
     createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
   async function loadAccess(principal) {
@@ -112,15 +114,17 @@ export function mountCompanyReleaseEvaluation(app, {
       access.require(ontology, 'manage_definition', ontology);
       const live = await host.metadata.active(ontology, tx);
       requireEvaluation(active.release === live.release, 'EVALUATION_BASE_CHANGED');
+      let installationId;
       if (bundleDigest) {
         const exact = await db.query(`
-          SELECT 1 FROM ${db.schema}.releases r JOIN ${db.schema}.solution_installations i
+          SELECT i.id::text FROM ${db.schema}.releases r JOIN ${db.schema}.solution_installations i
             ON i.id=r.solution_installation_id AND i.ontology_release=r.digest
           WHERE r.digest=$1 AND r.prepared_from=$2 AND r.state='prepared'
             AND i.bundle_digest=$3 AND i.ontology=$4 AND i.owner=$5 AND i.solution_id=$6
             AND i.customer_id=$7 AND i.state='upgrade_prepared'`,
         [model.release, active.release, bundleDigest, ontology, plan.owner, solution, plan.customerId], tx);
         requireEvaluation(exact.rows.length === 1, 'PREPARED_INSTALLATION_MISMATCH');
+        installationId = exact.rows[0].id;
       }
       const scoped = bundleDigest ? model.scoped(undefined, { base: active.release, client: tx }) : model;
       const graph = new Objects(db, scoped, access, tx);
@@ -151,7 +155,7 @@ export function mountCompanyReleaseEvaluation(app, {
         suites.push({ pin, trial: suite.body });
       }
       requireEvaluation(await access.canReturn(access.dataRequirements(), tx), 'EVALUATION_READ_PERMISSION_DENIED');
-      return suites;
+      return {installationId, suites};
     }));
   }
 
@@ -167,11 +171,21 @@ export function mountCompanyReleaseEvaluation(app, {
         'EVALUATION_SCOPE_DENIED');
       const access = await loadAccess(principal);
       const active = await host.metadata.active(ontology);
+      let admission;
+      try {
+        admission = await nativeService?.('workbench_access', {solutionEvaluation:true});
+      } catch (error) {
+        if (error.status !== 400 && error.status !== 404) throw error;
+      }
+      const capabilities = admission?.solutionEvaluation;
+      requireEvaluation(admission?.release === active.release && capabilities?.contract === nativeContract &&
+        capabilities.owner === access.principal.owner && capabilities.actor === access.actorOwner &&
+        capabilities.runtimeId === runtimeId, 'NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
       const base = { protocol, activeRelease: active.release, runtimeId, planDigest,
         implementationDigest: evidence.implementationDigest, definitionDigest: evidence.definitionDigest };
       if (req.method === 'GET' && req.params.release === 'ready' && req.params.bundle === 'ready') {
         await publicationInputs(access, active, active);
-        return res.json({ ...base, status: 'ready' });
+        return res.json({ ...base, status: 'ready', evaluationSuites });
       }
       const { release, bundle: bundleDigest } = req.params;
       requireEvaluation(req.method === 'POST' && hex.test(release) && hex.test(bundleDigest), 'INVALID_EVALUATION_TARGET');
@@ -182,24 +196,26 @@ export function mountCompanyReleaseEvaluation(app, {
       const bundle = await bundles.get(access, active, bundleDigest);
       requireEvaluation(bundle.ontologyRelease === release && bundle.owner === plan.owner &&
         bundle.state !== 'superseded', 'PREPARED_BUNDLE_MISMATCH');
-      const suites = await publicationInputs(access, active, model, bundleDigest);
+      const { installationId, suites } = await publicationInputs(access, active, model, bundleDigest);
       const report = evidence.capabilities.evaluateRelease(model);
       requireEvaluation(report.policy === 'mdn-company-release-gate-v1' && report.checks.length > 0 &&
         report.checks.every(check => check.passed === true), 'STATIC_EVALUATION_FAILED');
       const evaluations = [];
       for (const { pin, trial } of suites) {
-        // Native trials track reads of temporary objects that disappear at each
-        // branch savepoint. Keep those separate from persistent evidence reads.
-        const result = await scenarios.trial(await loadAccess(principal), model, trial, active.release);
+        const result = await nativeService('trial_candidate_scenarios',
+          {release, installationId, suite:{id:pin.id, revision:pin.revision}});
+        requireEvaluation(uuid.test(result.evidenceId), 'NATIVE_TRIAL_EVIDENCE_MISSING');
         const checks = verifyCompanyTrial(trial, result, release);
         evaluations.push({ ...pin, experimentDigest: result.experimentDigest,
-          caseInputDigests: result.cases.map(item => item.inputDigest), reportDigest: evaluationDigest(result), checks });
+          evidenceId: result.evidenceId, caseInputDigests: result.cases.map(item => item.inputDigest),
+          reportDigest: evaluationDigest(result), checks });
       }
       await publicationInputs(access, active, model, bundleDigest);
-      return res.json({ ...base, status: 'evaluated', release, bundleDigest,
+      return res.json({ ...base, status: 'evaluated', installationId, release, bundleDigest,
         projectionFingerprint: bundle.projectionFingerprint, staticChecks: report.checks, evaluations });
     } catch (error) {
       return res.status(409).json({ protocol, status: 'blocked',
+        ...(error.evaluationReason === 'NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE' && {code:error.evaluationReason}),
         reason: error.evaluationReason ?? 'FOUNDRY_EVALUATION_REJECTED' });
     }
   });
