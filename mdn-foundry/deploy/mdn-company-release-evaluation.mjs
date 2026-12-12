@@ -142,8 +142,15 @@ export function mountCompanyReleaseEvaluation(app, {
           WHERE ontology=$1 AND owner=$2 AND id=$3`, [ontology, access.principal.owner, pin.setId], tx);
         requireEvaluation(set && Number(set.revision) === pin.setRevision &&
           evaluationDigest(set.expression) === pin.setDigest, 'SAVED_OBJECT_SET_CHANGED');
-        const members = new Set((await sets.members(access, scoped, { op: 'saved', id: pin.setId }, tx))
-          .map(object => evaluationDigest(object)));
+        let members;
+        try {
+          members = new Set((await sets.members(access, scoped, { op: 'saved', id: pin.setId }, tx, true))
+            .map(object => evaluationDigest(object)));
+        } catch (error) {
+          requireEvaluation(error.message !== 'Guarded Solution evaluation requires a snapshot-local Object Set expression',
+            'OBJECT_SET_NOT_SNAPSHOT_LOCAL');
+          throw error;
+        }
         for (const item of suite.body.cases) {
           requireEvaluation(!item.evaluatedAt, 'HISTORICAL_SCENARIO_SNAPSHOT_REQUIRED');
           requireEvaluation(item.evidence.some(ref => members.has(evaluationDigest(ref.object))), 'CASE_NOT_IN_OBJECT_SET');

@@ -37,7 +37,7 @@
 
 runner 根据两宿主读回的计划，向准备动作提交 `evaluationPlanDigest`、实际 bundle policy 完整读回的 canonical SHA-256 `evaluationPolicyDigest` 及两套 `evaluationSuites`。评估入口核对实际准备发布与 bundle、密封实现、套件原始内容、动态集合成员和证据修订，再把 `{release,installationId,suite:{id,revision}}` 交给原生离线 Scenario trial。它核对每个分支的 Action、业务断言的期望值和实际值、完整指标与冲突状态，记录原生 evidenceId、输入和试验摘要。runner 验证两套回执、写入两类 bundle attestation 并重读原生 gate，正式激活提交该安装的原生 `evaluationEvidenceIds`。回补独立使用旧宿主和回补 bundle。原生 `SOLUTION_EVALUATION_STALE` 保留可重评状态，只有实际回补数据冲突经独立候选读回后才进入受保护暂停。
 
-保存套件的 `evaluatedAt` 只控制离线分支的时钟。原生 prepared trial 会读取候选当前投影，无法载入原时点的完整授权图。保存套件仍固定旧时点时，入口阻断。成功的离线 trial 不产生有名套件的运行号。生产套件更新需要已批准的新证据定义与业务断言，保全原套件及回执。
+保存套件的 `evaluatedAt` 只控制离线分支的时钟。原生 prepared trial 会读取候选当前投影，无法载入原时点的完整授权图。保存套件仍固定旧时点时，入口阻断。集合按 Foundry 同快照模式解析，包括嵌套保存集合。需要独立事务的 Machinery analysis 表达式在预检拒绝。成功的离线 trial 不产生有名套件的运行号。生产套件更新需要已批准的新证据定义与业务断言，保全原套件及回执。
 
 备份清单形式为 `{format:"mdn-company-schema-backup-v1",schema:"eigos_v030",target,installationId,storageId,dumpSha256,baseline:{workshop,resident}}`。用已验证 dump 的实际 SHA 和发布前读回生成该私有清单，再运行以下签发命令。验收器关闭网络，在临时 PostgreSQL 中恢复 dump。只有 pg_restore 成功且数据库自己的只读查询与清单完全相符，才创建新回执文件。
 

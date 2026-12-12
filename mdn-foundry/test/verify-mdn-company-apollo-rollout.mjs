@@ -210,6 +210,11 @@ acceptance: try {
       suites.push({name,id:suite.id,revision:suite.revision,trialDigest:evaluationDigest(savedSuite.body),
         setId:set.id,setRevision:set.revision,setDigest:evaluationDigest(savedSet.expression)});
     }
+    if (driftCase === 'machinery') {
+      const historicalExpression={op:'union',sets:[savedSet.expression,{op:'machinery',analysis:{}}]};
+      await baseDb.query(`UPDATE ${db.schema}.object_sets SET expression=$2 WHERE id=$1`,[set.id,JSON.stringify(historicalExpression)]);
+      for (const suite of suites) suite.setDigest=evaluationDigest(historicalExpression);
+    }
     plan={owner:principal.owner,customerId:overlay.customerId,dataBasis:'current-projection',suites};
   }
   const previousApi=plan?await http(head,db,headLive,{plan,manifestPath:liveManifest}):unboundApi, reader=previousApi;
@@ -555,6 +560,15 @@ acceptance: try {
       console.log(JSON.stringify({ready,apply,activeRelease:actual.release},null,2));
       break acceptance;
     }
+    if (driftCase === 'machinery') {
+      await writeJson(config,oldConfig);
+      const ready=requireResult(await run('preflight',release),2,'blocked','OBJECT_SET_NOT_SNAPSHOT_LOCAL');
+      const apply=requireResult(await run('apply',release),2,'blocked','OBJECT_SET_NOT_SNAPSHOT_LOCAL');
+      assert.deepEqual(await readdir(state),[]);
+      assert.equal((await independent.active()).release,actual.release);
+      console.log(JSON.stringify({driftCase,ready,apply,activeRelease:actual.release},null,2));
+      break acceptance;
+    }
     const broken = structuredClone(plan);
     broken.suites[0].revision++;
     const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
@@ -673,7 +687,7 @@ acceptance: try {
   if (driftCase === 'rollback') {
     const {setId,setRevision}=plan.suites[0];
     beforeActivation.previous = () => candidateApi.service('save_set',{
-      id:setId,revision:setRevision,name:'Synthetic rollout evaluation',mode:'dynamic',
+      id:setId,revision:setRevision,requestId:randomUUID(),name:'Synthetic rollout evaluation',mode:'dynamic',
       set:{op:'query',query:{type:'Organization',where:{name:'Synthetic changed matcher'}}},
     });
     const rejected=requireResult(await run('restore',release),2,'blocked','SOLUTION_EVALUATION_STALE');
