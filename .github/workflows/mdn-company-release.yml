@@ -58,7 +58,7 @@ jobs:
           MDN_FOUNDRY_ENGINE_DIR: ${{ github.workspace }}/foundry-test-engine/dist/engine
           MDN_BASELINE_MANIFEST: ${{ runner.temp }}/forge-pr44-package/installation.json
         run: |
-          node --test mdn-foundry/ontology-parity.test.mjs mdn-foundry/deploy/*.test.mjs mdn-foundry/test/field-authority*.test.mjs mdn-foundry/sync/{sync-crm-state,feishu-task-bidirectional}.test.mjs mdn-mcp/*.test.mjs
+          node --test mdn-foundry/ontology-parity.test.mjs mdn-foundry/deploy/*.test.mjs mdn-foundry/test/field-authority*.test.mjs mdn-foundry/sync/{sync-crm-state,feishu-task-bidirectional,extract-pipeline-inputs}.test.mjs mdn-mcp/*.test.mjs
           node mdn-foundry/verify-installation.mjs "$MDN_FOUNDRY_ENGINE_DIR" --schedule-contract-only
           node mdn-foundry/verify-field-authority-links.mjs "$MDN_FOUNDRY_ENGINE_DIR"
           node mdn-foundry/sync/verify-crm-sync.mjs "$MDN_FOUNDRY_ENGINE_DIR" --source-identity-only
