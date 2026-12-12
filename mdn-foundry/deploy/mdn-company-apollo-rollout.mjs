@@ -122,9 +122,9 @@ function api(config, identity) {
   requireCondition(resident !== omcp, 'OMCP_PROCESS_MUST_BE_INDEPENDENT');
   const residentToken = token(config.residentTokenFile);
   const omcpToken = token(config.omcpTokenFile);
-  async function request(base, route, bearer, body) {
+  async function request(base, route, bearer, body, timeout = 5000) {
     const response = await fetch(base + route, {
-      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(5000),
+      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(timeout),
       headers: { authorization: 'Bearer ' + bearer, ...(body && { 'content-type': 'application/json' }) },
       ...(body && { body: JSON.stringify(body) }),
     });
@@ -147,6 +147,9 @@ function api(config, identity) {
       ...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId }),
     });
     service.catalog = () => request(base, '/forge-rollout/catalog-access', bearer);
+    service.evaluation = target => target
+      ? request(base, '/forge-rollout/release-evaluation/' + target.release + '/' + target.bundle, bearer, {}, 45_000)
+      : request(base, '/forge-rollout/release-evaluation/ready/ready', bearer);
     return service;
   }
   const previous = maintenance(config.previousMaintenanceOrigin);
@@ -331,20 +334,82 @@ async function assertPhaseState(client, config, receipt, activeRelease, slots) {
   requireCondition(slots.includes(realpathSync(absolute(config.activeSlot))), 'RUNTIME_POINTER_CHANGED');
 }
 
-async function checkPublishers(client, activeRelease, storageId) {
-  for (const service of [client.previous, client.candidate]) {
+const evaluationProtocol = 'mdn-company-release-evaluation-v1';
+const staticPolicy = 'mdn-company-release-gate-v1';
+const scenarioPolicy = 'mdn-company-scenario-eval-suite-v1';
+
+async function checkPublishers(client, activeRelease, storageId, evaluationBaseline = null) {
+  let planDigest;
+  for (const [service, expected] of [
+    [client.previous, { runtimeId: input.alignmentProof?.rollbackRuntimeId,
+      implementationDigest: input.alignmentProof?.implementationDigest,
+      definitionDigest: evaluationBaseline?.resident.definitionDigest }],
+    [client.candidate, input.expected],
+  ]) {
     const [access, catalog] = await Promise.all([service('workbench_access'), service.catalog()]);
     requireCondition(access.ontology === ontology && access.release === activeRelease && access.role === 'admin' &&
       access.canAuthorWorkflows === true && access.canPublishWorkflows === true, 'MAINTENANCE_PUBLISH_PERMISSION_DENIED');
     requireCondition(catalog.protocol === 'mdn-company-catalog-access-v1' && catalog.ontology === ontology &&
-      catalog.release === activeRelease && catalog.storageId === storageId && catalog.authorized === true,
+      catalog.release === activeRelease && catalog.storageId === storageId && catalog.authorized === true &&
+      Object.hasOwn(catalog, 'releasePolicy'),
     'MAINTENANCE_CATALOG_PERMISSION_DENIED');
+    if (evaluationBaseline && catalog.releasePolicy) {
+      const readiness = await service.evaluation();
+      requireCondition(catalog.releasePolicy === staticPolicy && readiness.protocol === evaluationProtocol &&
+        readiness.status === 'ready' && readiness.activeRelease === activeRelease &&
+        readiness.runtimeId === expected.runtimeId && readiness.implementationDigest === expected.implementationDigest &&
+        readiness.definitionDigest === expected.definitionDigest && hex.test(readiness.planDigest) &&
+        (!planDigest || readiness.planDigest === planDigest),
+      'MAINTENANCE_EVALUATION_UNAVAILABLE');
+      planDigest = readiness.planDigest;
+    }
   }
 }
-const expectGate = async (service, digest) => {
-  const gate = await service('evaluate_bundle_gate', { bundleDigest: digest });
-  requireCondition(gate.passed === true && gate.bundleDigest === digest, 'FOUNDRY_GATE_BLOCKED');
-};
+
+async function expectGate(service, target, expected, activeRelease) {
+  const bundleDigest = target.bundle;
+  const gateBefore = await service('evaluate_bundle_gate', { bundleDigest });
+  const policy = await service('get_bundle_policy');
+  const required = policy.requiredPolicies ?? [];
+  if (required.some(item => item.policy === staticPolicy || item.policy === scenarioPolicy)) {
+    requireCondition(required.some(item => item.policy === staticPolicy && item.evaluatorKind === 'static_check') &&
+      required.some(item => item.policy === scenarioPolicy && item.evaluatorKind === 'agent_eval'),
+    'FOUNDRY_POLICY_CONFIGURATION_MISMATCH');
+    const result = await service.evaluation(target);
+    requireCondition(result.protocol === evaluationProtocol && result.status === 'evaluated' &&
+      result.activeRelease === activeRelease && result.release === target.release && result.bundleDigest === bundleDigest &&
+      result.runtimeId === expected.runtimeId && result.implementationDigest === expected.implementationDigest &&
+      result.definitionDigest === expected.definitionDigest && hex.test(result.projectionFingerprint) && hex.test(result.planDigest) &&
+      result.staticChecks.length > 0 && result.staticChecks.every(check => check.passed === true) &&
+      result.evaluations.length === 2 && result.evaluations.every(report =>
+        hex.test(report.reportDigest) && hex.test(report.experimentDigest) &&
+        report.checks.length > 0 && report.checks.every(check => check.passed === true)),
+    'FOUNDRY_EVALUATION_READBACK_MISMATCH');
+    const summary = { release: target.release, projectionFingerprint: result.projectionFingerprint, planDigest: result.planDigest,
+      implementationDigest: result.implementationDigest };
+    const record = async (policy, evaluatorKind, checks, summary, evalSuiteDigest) => {
+      const receipt = await service('record_bundle_evaluation', {
+        bundleDigest, policy, evaluatorKind, passed: true, checks, summary,
+        ...(evalSuiteDigest && { evalSuiteDigest }),
+      });
+      requireCondition(uuid.test(receipt.evaluation?.id) && receipt.evaluation.bundleDigest === bundleDigest &&
+        receipt.evaluation.policy === policy && receipt.evaluation.evaluatorKind === evaluatorKind &&
+        receipt.evaluation.passed === true, 'FOUNDRY_ATTESTATION_MISMATCH');
+    };
+    await record(staticPolicy, 'static_check', result.staticChecks, summary);
+    const checks = result.evaluations.flatMap(report => report.checks.map(check => ({
+      ...check, name: report.name + '_' + check.name,
+    })));
+    await record(scenarioPolicy, 'agent_eval', checks,
+      { ...summary, evaluations: result.evaluations.map(({ checks, ...report }) => report) },
+      createHash('sha256').update(JSON.stringify(result.evaluations)).digest('hex'));
+  } else {
+    requireCondition(gateBefore.passed === true && gateBefore.bundleDigest === bundleDigest, 'FOUNDRY_GATE_BLOCKED');
+    return;
+  }
+  const gate = await service('evaluate_bundle_gate', { bundleDigest });
+  requireCondition(gate.passed === true && gate.bundleDigest === bundleDigest, 'FOUNDRY_GATE_BLOCKED');
+}
 
 function assertBaseline(live) {
   for (const key of ['workshop', 'resident', 'omcp']) {
@@ -450,7 +515,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const { slot, proof } = checkPriorFiles(config, observed);
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
-    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId);
+    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId, observed);
     state.baseline = observed;
     state.previousSlot = slot;
     state.previousFiles = previousSlotDigests(config, slot);
@@ -499,7 +564,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   if (!receiptContains(installed, expected.id, expected.release, expected.bundle)) {
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
       'FOUNDRY_INSTALLATION_CHANGED');
-    await expectGate(client.candidate, expected.bundle);
+    await expectGate(client.candidate, expected, input.expected, base.resident.release);
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
     await client.candidate('activate_solution_upgrade', { installationId: expected.id });
     installed = await client.installed();
@@ -555,7 +620,11 @@ async function restore(client, config, state, persist) {
   const recovered = state.recovery;
   if (!receiptContains(installed, recovered.id, recovered.release, recovered.bundle)) {
     requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
-    await expectGate(client.previous, recovered.bundle);
+    await expectGate(client.previous, recovered, {
+      runtimeId: input.alignmentProof.rollbackRuntimeId,
+      implementationDigest: input.alignmentProof.implementationDigest,
+      definitionDigest: state.baseline.resident.definitionDigest,
+    }, expected.release);
     await assertPhaseState(client, config, expected, expected.release, slots);
     try {
       await client.previous('activate_solution_upgrade', { installationId: recovered.id });
@@ -667,12 +736,13 @@ async function run() {
     const { slot, proof } = prior;
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
-    if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId);
+    if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId, observed);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
   }
   if (mode === 'production') {
     const { release } = await client.reader('workbench_access');
-    await checkPublishers(client, release, config.production.backupStorageId);
+    await checkPublishers(client, release, config.production.backupStorageId,
+      phase === 'apply' && !savedBaseline ? input.baseline : null);
   }
   return withJournal(config, mode, (state, persist) => phase === 'apply'
     ? apply(client, config, resolved, pkg, overlay, payload, state, persist)

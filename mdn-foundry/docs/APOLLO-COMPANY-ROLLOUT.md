@@ -25,6 +25,16 @@
 
 生产维护宿主需用自己的实际数据库池挂载 `mountCompanyCatalogProbe`（`mdn-company-catalog-probe.mjs`），使用相同维护 Bearer 和实际 catalog role。探针在只读事务检查角色切换、catalog 权限、RLS 和实际数据库身份。runner 还在两个绑定上分别读取 `workbench_access`，要求同时具备 edit/manage 和写 scope。缺探针或任一权限未验证则生产不进入 ready。
 
+### 发布评估
+
+当 MDNCompany 使用 `mdn-company-release-gate-v1` 和 `mdn-company-scenario-eval-suite-v1` 时，两套维护宿主各调用 `bindCompanyReleaseEvaluation`，并把返回的 capabilities 交给自己的 Foundry `createHostApp`。传入该宿主已加载的 installation、同份密封 manifest 的绝对路径、实际 db、引擎 `implementationDigest()` 和 `computeOntologyRuntimeId`。随后调用同一模块的 `mountCompanyReleaseEvaluation`，传入 host、返回的绑定证据、现有维护 Bearer 和验证器、该 installation 的 runtimeId，以及该引擎导出的 Access、CandidateBundles、Objects、ObjectSets 和 ScenarioEvaluations。只在已授权的公司回环维护宿主挂载。
+
+部署者从私有审批配置传入评估计划 `{owner,customerId,organizationId?,dataBasis:"current-projection",suites:[{name,id,revision,trialDigest,setId,setRevision,setDigest}]}`。两项必须分别固定经营计划和 SEO/GEO 的已审查保存套件。trialDigest 是数据库中保存的 body 的 `evaluationDigest`，setDigest 是该 Object Set 的 expression 摘要。批准前检查套件时钟、预期断言、数据范围和候选/回补行为。签名归档不能修改这个计划或提供维护宿主代码。
+
+评估入口在实际准备发布上读取对应 bundle、按该宿主的实现执行静态评估，核对套件原始内容、动态集合成员和证据修订，再运行 Foundry 的离线 Scenario trial。对每个分支核对 Action、业务断言的期望值和实际值、完整指标以及冲突状态。分支执行结束后复读范围与证据。runner 验证两套回执和当前包的摘要，再由原生接口写入两类 bundle attestation，最后重读原生 gate。Foundry activate 仍执行原生 release 评估。回补独立使用旧宿主和回补 bundle。原生回执只记录套件版本、结果摘要和检查，不记录客户输入。
+
+保存套件的 `evaluatedAt` 只控制离线分支的时钟。原生 prepared trial 会读取候选当前投影，无法载入原时点的完整授权图。保存套件仍固定旧时点时，入口阻断。成功的离线 trial 不产生有名套件的运行号。生产套件更新需要已批准的新证据定义与业务断言，保全原套件及回执。
+
 备份清单形式为 `{format:"mdn-company-schema-backup-v1",schema:"eigos_v030",target,installationId,storageId,dumpSha256,baseline:{workshop,resident}}`。用已验证 dump 的实际 SHA 和发布前读回生成该私有清单，再运行以下签发命令。验收器关闭网络，在临时 PostgreSQL 中恢复 dump。只有 pg_restore 成功且数据库自己的只读查询与清单完全相符，才创建新回执文件。
 
 ```sh

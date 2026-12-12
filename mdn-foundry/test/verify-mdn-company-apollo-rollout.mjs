@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { companyPublicationCatalogPrivileges, mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
+import { bindCompanyReleaseEvaluation, evaluationDigest, mountCompanyReleaseEvaluation } from '../deploy/mdn-company-release-evaluation.mjs';
 import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
@@ -21,6 +22,9 @@ const modules = async root => Object.assign({}, ...await Promise.all([
 ].map(p => load(root,'packages/'+p+'.js')).concat(load(root,'apps/gateway/host.js'))));
 const base = await modules(oldEngine);
 const head = await modules(engine);
+const evaluationModules = Object.assign({}, ...await Promise.all([
+  'runtime/runtime-id', 'runtime/candidate-bundles', 'runtime/scenario-evaluation', 'runtime/object-sets',
+].map(path => load(engine, 'packages/' + path + '.js'))));
 const { OntologyClient, OntologyHttpError } = await load(sdkDist, 'packages/sdk/client.js').catch(() => load(sdkDist, 'client.js'));
 const json = async p => JSON.parse(await readFile(p,'utf8'));
 const [old, live, candidate, headLive, headCandidate, oldPkg, candidatePkg, overlay] = await Promise.all([
@@ -48,13 +52,19 @@ await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,rol
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
-const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false}={}) => {
+const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
-  const app = api.createHostApp(config,db,installation.assemble(db),id,async value => {
+  const verifyToken = async value => {
     assert.equal(value,token);
     return readOnly ? {...principal,scopes:['ontology:read']} : principal;
-  },undefined,opts).app;
+  };
+  const evidence = plan ? await bindCompanyReleaseEvaluation({ installation, manifestPath, db, coreDigest:newCore,
+    computeRuntimeId:evaluationModules.computeOntologyRuntimeId }) : null;
+  const host = api.createHostApp(config,db,evidence?.capabilities ?? installation.assemble(db),id,verifyToken,undefined,opts);
+  const {app} = host;
   mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
+  if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
+    plan,...head,...evaluationModules});
   const server = createServer((req,res)=>{
     if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
       failCandidateGate=false;
@@ -150,10 +160,33 @@ try {
   await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
   assert.equal(useRoles,true);
   assert.equal(schemaChange.mode,'online');
-  const previousApi=await http(head,db,headLive), reader=previousApi;
+  const unboundApi = await http(head,db,headLive);
+  let plan;
+  if (process.env.MDN_TEST_RELEASE_POLICY === '1') {
+    const setName = 'Synthetic rollout evaluation';
+    const set = await unboundApi.service('save_set',{ requestId:randomUUID(), name:setName, mode:'dynamic',
+      set:{op:'query',query:{type:'Organization',where:{}}} });
+    const {rows:[savedSet]}=await baseDb.query(`SELECT expression FROM ${db.schema}.object_sets WHERE id=$1`,[set.id]);
+    const suites = [];
+    for (const [name,fn,path] of [
+      ['MDN_Q4_Operating_Plan_Evaluation_Suite','ListAttentionCommitments',['count']],
+      ['MDN_SEO_GEO_Evaluation_Suite','GetSeoGeoOpsOverview',['kpis','totalWebPages']],
+    ]) {
+      const suite = await unboundApi.service('save_evaluation_suite',{ requestId:randomUUID(), name, machinerySet:set.id,
+        trial:{cases:[{name:'SyntheticEvidence',inputs:{},evidence:[{object:org,revision:(await baselineGraph.read(org)).revision}]}],
+          variants:['First','Second'].map(variant=>({name:variant,steps:[{
+            kind:'check',name:'VerifyFixture',function:fn,path,input:{},equals:0,
+          }]})),metrics:[{name:'ComputedCount',function:fn,path,input:{}}]} });
+      const {rows:[savedSuite]}=await baseDb.query(`SELECT body FROM ${db.schema}.scenario_evaluation_suites WHERE id=$1`,[suite.id]);
+      suites.push({name,id:suite.id,revision:suite.revision,trialDigest:evaluationDigest(savedSuite.body),
+        setId:set.id,setRevision:set.revision,setDigest:evaluationDigest(savedSet.expression)});
+    }
+    plan={owner:principal.owner,customerId:overlay.customerId,dataBasis:'current-projection',suites};
+  }
+  const previousApi=plan?await http(head,db,headLive,{plan,manifestPath:liveManifest}):unboundApi, reader=previousApi;
   const candidateDb=new head.Database(tenantUrl.href,schema,headCandidate.runtimeId(newCore),undefined,useRoles);
   pools.push(candidateDb);
-  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true});
+  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true,plan,manifestPath:candidateManifest});
   const residentRoot=join(fixture,'resident');
   const oldSlot=join(fixture,'old-slot');
   const state=join(fixture,'state');
@@ -474,6 +507,24 @@ try {
   }),beforeInvalidDefinition);
   assert.equal((await independent.active()).release,actual.release);
   await writeFile(previousOntology,baselineBytes);
+  if (plan) {
+    await baseDb.query(`INSERT INTO ${db.schema}.release_evaluation_policy(ontology,required_policy) VALUES($1,$2)`,
+      [id,'mdn-company-release-gate-v1']);
+    await previousApi.service('set_bundle_policy',{requiredPolicies:[
+      {policy:'mdn-company-release-gate-v1',evaluatorKind:'static_check'},
+      {policy:'mdn-company-scenario-eval-suite-v1',evaluatorKind:'agent_eval'},
+    ]});
+    const broken = structuredClone(plan);
+    broken.suites[0].revision++;
+    const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
+    await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:badHost.testUrl});
+    requireResult(await run('preflight',release),2,'blocked','FOUNDRY_HTTP_409');
+    requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_409');
+    assert.deepEqual(await readdir(state),[]);
+    assert.equal((await independent.active()).release,actual.release);
+    await writeJson(config,oldConfig);
+    requireResult(await run('preflight',release),0,'ready');
+  }
   failCandidateGate=true;
   requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
   const journalPath=join(state,release.digest+'.json');
@@ -556,15 +607,22 @@ try {
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
-  const beforeInPlace=await independent.active();
-  const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
-  assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
-  const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
-  assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
-  assert.equal((await independent.active()).projection,beforeInPlace.projection);
+  let nativeInPlaceActivated = null;
+  if (!plan) {
+    const beforeInPlace=await independent.active();
+    const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
+    assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
+    const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
+    assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
+    assert.equal((await independent.active()).projection,beforeInPlace.projection);
+    nativeInPlaceActivated = inPlace.ontologyRelease;
+  }
+  const {rows:policyReceipts}=await baseDb.query(`SELECT release, policy, checks FROM ${db.schema}.release_evaluation_receipts
+    WHERE release=ANY($1::text[]) ORDER BY release`,[[applied.release,restored.release]]);
+  assert.equal(policyReceipts.length,plan?2:0);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
     catalogLeastPrivilege:{tableGrants:catalogAcl.length,superuser:false,canLogin:false,upgradeProjection,recoveryRebuiltProjection,
-      nativeInPlaceActivated:inPlace.ontologyRelease},
+      nativeInPlaceActivated},policyReceipts,
     productionNegativeCases:15,catalogCases,queueCatalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
