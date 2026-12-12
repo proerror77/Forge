@@ -680,7 +680,14 @@ acceptance: try {
     failPreviousGate=true;
     requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_503');
     const stagedRecovery=await readFile(journalPath,'utf8');
-    assert.ok(JSON.parse(stagedRecovery).recovery.bundle);
+    const staged=JSON.parse(stagedRecovery);
+    const rollbackRequest={installationId:applied.installationId,expectedRelease:applied.release,
+      expectedBundleDigest:applied.bundleDigest,targetRelease:actual.release,expectedRuntimeId:alignmentProof.rollbackRuntimeId};
+    const preparedAgain=await previousApi.service('prepare_solution_rollback',{...rollbackRequest,...staged.evaluation});
+    assert.equal(preparedAgain.installation.id,staged.recovery.id);
+    assert.equal(preparedAgain.bundleDigest,staged.recovery.bundle);
+    assert.deepEqual(preparedAgain.installation.details.rollback.request,rollbackRequest);
+    assert.deepEqual(preparedAgain.installation.details.evaluationGuard,staged.evaluation);
     await verifyPolicyRemoval('restore',applied.release,stagedRecovery);
     failUnknownRollback=true;
     requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_409');
