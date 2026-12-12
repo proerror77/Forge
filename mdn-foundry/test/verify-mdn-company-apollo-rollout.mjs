@@ -52,6 +52,7 @@ await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,rol
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
+let failPreviousGate = false;
 const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
   const verifyToken = async value => {
@@ -66,8 +67,9 @@ const http = async (api, db, installation, {readOnly=false, catalog=process.env.
   if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
     plan,...head,...evaluationModules});
   const server = createServer((req,res)=>{
-    if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
-      failCandidateGate=false;
+    if((candidate ? failCandidateGate : failPreviousGate) && req.url==='/ontology/services/evaluate_bundle_gate'){
+      if (candidate) failCandidateGate=false;
+      else failPreviousGate=false;
       req.resume();
       res.writeHead(503,{'content-type':'application/json'}).end('{}');
     } else app(req,res);
@@ -332,12 +334,12 @@ try {
   const unmigratedOrigin=baseSdk.testUrl;
   const {isolated,...productionConfig}=JSON.parse(await readFile(config,'utf8'));
   assert.equal(isolated,true);
-  const approve=async request=>({...productionConfig,mode:'production',production:{
+  const approve=async (request,evaluationPlanDigest=null)=>({...productionConfig,mode:'production',production:{
     archiveDigest:request.digest,backup:await prepareBackup({fixture:residentRoot,db:read,target:request.target,identity,baseline:request.baseline}),
     baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
-    ...(plan && {evaluationPlanDigest:evaluationDigest(plan)}),
+    evaluationPlanDigest,
   }});
-  const oldConfig=await approve(release);
+  let oldConfig=await approve(release);
   await writeJson(config,oldConfig);
   await chmod(config,0o600);
   requireResult(await run('preflight',{...release,target:'wrong-target'}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
@@ -508,13 +510,15 @@ try {
   }),beforeInvalidDefinition);
   assert.equal((await independent.active()).release,actual.release);
   await writeFile(previousOntology,baselineBytes);
+  const requiredPolicies = [
+    {policy:'mdn-company-release-gate-v1',evaluatorKind:'static_check'},
+    {policy:'mdn-company-scenario-eval-suite-v1',evaluatorKind:'agent_eval'},
+  ];
   if (plan) {
     await baseDb.query(`INSERT INTO ${db.schema}.release_evaluation_policy(ontology,required_policy) VALUES($1,$2)`,
       [id,'mdn-company-release-gate-v1']);
-    await previousApi.service('set_bundle_policy',{requiredPolicies:[
-      {policy:'mdn-company-release-gate-v1',evaluatorKind:'static_check'},
-      {policy:'mdn-company-scenario-eval-suite-v1',evaluatorKind:'agent_eval'},
-    ]});
+    await previousApi.service('set_bundle_policy',{requiredPolicies});
+    oldConfig={...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:evaluationDigest(plan)}};
     const broken = structuredClone(plan);
     broken.suites[0].revision++;
     const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
@@ -533,7 +537,19 @@ try {
   requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
   const journalPath=join(state,release.digest+'.json');
   const journalBefore=await readFile(journalPath,'utf8');
+  const policyRemovalRejections=[];
+  async function verifyPolicyRemoval(phase, activeRelease, journal) {
+    await previousApi.service('set_bundle_policy',{requiredPolicies:[]});
+    const cleared = await previousApi.service('get_bundle_policy');
+    assert.deepEqual(cleared.requiredPolicies,[]);
+    const result=requireResult(await run(phase,release),2,'blocked','FOUNDRY_POLICY_CONFIGURATION_MISMATCH');
+    assert.equal(await readFile(journalPath,'utf8'),journal);
+    assert.equal((await independent.active()).release,activeRelease);
+    policyRemovalRejections.push({phase,result,activeRelease,nativeRequiredPolicies:cleared.requiredPolicies});
+    await previousApi.service('set_bundle_policy',{requiredPolicies});
+  }
   if (plan) {
+    await verifyPolicyRemoval('apply',actual.release,journalBefore);
     await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('different plan')}});
     requireResult(await run('apply',release),2,'blocked','JOURNAL_EVALUATION_PLAN_MISMATCH');
     assert.equal(await readFile(journalPath,'utf8'),journalBefore);
@@ -577,6 +593,13 @@ try {
   const links=(await linkRead.json()).result.structuredContent.links;
   assert.deepEqual(links.OpportunityOrganization,links.organization);
   assert.equal(links.organization[0].ref.id,org.id);
+  if (plan) {
+    failPreviousGate=true;
+    requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_503');
+    const stagedRecovery=await readFile(journalPath,'utf8');
+    assert.ok(JSON.parse(stagedRecovery).recovery.bundle);
+    await verifyPolicyRemoval('restore',applied.release,stagedRecovery);
+  }
   const restored=requireResult(await run('restore',release),0,'restored');
   assert.equal(restored.implementationDigest,alignmentProof.implementationDigest);
   assert.equal(restored.targetRelease,actual.release);
@@ -591,7 +614,7 @@ try {
   assert.deepEqual(restored,retried);
   assert.equal(restartCount,3);
   const second={...release,digest:hash('isolated archive 2'),baseline:await currentBaseline()};
-  await writeJson(config,await approve(second));
+  await writeJson(config,await approve(second,oldConfig.production.evaluationPlanDigest));
   const appliedAgain=requireResult(await run('apply',second),0,'applied');
   const current=await metadata.active();
   const event=ref('ScheduleEvent','isolated-new-schema-write');
@@ -632,7 +655,7 @@ try {
   assert.equal(policyReceipts.length,plan?2:0);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
     catalogLeastPrivilege:{tableGrants:catalogAcl.length,superuser:false,canLogin:false,upgradeProjection,recoveryRebuiltProjection,
-      nativeInPlaceActivated},policyReceipts,
+      nativeInPlaceActivated},policyReceipts,policyRemovalRejections,
     productionNegativeCases:15,catalogCases,queueCatalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));

@@ -31,6 +31,8 @@
 
 部署者从私有审批配置传入评估计划 `{owner,customerId,organizationId?,dataBasis:"current-projection",suites:[{name,id,revision,trialDigest,setId,setRevision,setDigest}]}`。两项必须分别固定经营计划和 SEO/GEO 的已审查保存套件。trialDigest 是数据库中保存的 body 的 `evaluationDigest`，setDigest 是该 Object Set 的 expression 摘要。批准前检查套件时钟、预期断言、数据范围和候选/回补行为。把两宿主共同使用的计划摘要写入运行器私有配置的 `production.evaluationPlanDigest`，初次执行和后续恢复都须匹配该摘要。签名归档不能修改这个计划或提供维护宿主代码。
 
+生产批准必须显式选择评估计划摘要，或在没有 release 和 bundle 策略的目标上选择 `evaluationPlanDigest:null`。存在已批准摘要时，预检、apply 与 restore 都要求现网保留上述 release 策略和两条 bundle 策略，以及本部署审查过的空 bundle policy config。
+
 评估入口在实际准备发布上读取对应 bundle、按该宿主的实现执行静态评估，核对套件原始内容、动态集合成员和证据修订，再运行 Foundry 的离线 Scenario trial。对每个分支核对 Action、业务断言的期望值和实际值、完整指标以及冲突状态。分支执行结束后复读范围与证据。runner 验证两套回执和当前包的摘要，再由原生接口写入两类 bundle attestation，最后重读原生 gate。Foundry activate 仍执行原生 release 评估。回补独立使用旧宿主和回补 bundle。原生回执只记录套件版本、结果摘要和检查，不记录客户输入。
 
 保存套件的 `evaluatedAt` 只控制离线分支的时钟。原生 prepared trial 会读取候选当前投影，无法载入原时点的完整授权图。保存套件仍固定旧时点时，入口阻断。成功的离线 trial 不产生有名套件的运行号。生产套件更新需要已批准的新证据定义与业务断言，保全原套件及回执。
