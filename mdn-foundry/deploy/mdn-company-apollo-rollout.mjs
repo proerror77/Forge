@@ -1,0 +1,587 @@
+#!/usr/bin/env node
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual, promisify } from 'node:util';
+
+const protocol = 'mdn-company-rollout-v1';
+const ontology = 'MDNCompany';
+const solution = 'mdn-company-workshop';
+const hex = /^[a-f0-9]{64}$/u;
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
+const phase = process.argv[2];
+let input;
+let observed;
+let conflict;
+
+function requireCondition(condition, reason) {
+  if (!condition) throw new Error(reason);
+}
+
+function absolute(path) {
+  requireCondition(typeof path === 'string' && isAbsolute(path), 'ABSOLUTE_FILE_REQUIRED');
+  return path;
+}
+
+const read = path => readFileSync(absolute(path));
+const json = path => JSON.parse(read(path));
+const sha = path => createHash('sha256').update(read(path)).digest('hex');
+
+function origin(text) {
+  const url = new URL(text);
+  requireCondition(
+    url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname) && url.origin === text,
+    'LOOPBACK_ORIGIN_REQUIRED',
+  );
+  return url.origin;
+}
+
+function token(path) {
+  const value = read(path).toString('utf8').trim();
+  requireCondition(value.length > 0 && !/[\r\n]/u.test(value), 'INVALID_CONFIGURED_BEARER');
+  return value;
+}
+
+function checkCandidate({ identity, expected, packagePath, implementationPath, overlayPath, runtimePath }) {
+  requireCondition(identity.solutionId === solution && identity.ontologyId === ontology &&
+    typeof identity.customerId === 'string' && typeof identity.owner === 'string' && uuid.test(identity.installationId),
+  'INVALID_INSTALLATION_IDENTITY');
+  requireCondition(typeof expected.version === 'string' && [
+    expected.definitionDigest, expected.packageDigest, expected.implementationDigest, expected.runtimeId, expected.runtimeSha256,
+  ].every(value => typeof value === 'string' && hex.test(value)), 'INVALID_EXPECTED_DIGESTS');
+  const pkg = json(packagePath);
+  const overlay = json(overlayPath);
+  requireCondition(pkg.format === 'mdn-solution-package-v1' && pkg.solutionId === solution &&
+    pkg.version === expected.version && pkg.packageDigest === expected.packageDigest &&
+    pkg.ontologyPackage?.ontology === ontology && pkg.ontologyPackage?.version === expected.version &&
+    pkg.ontologyPackage?.digest === expected.definitionDigest, 'SOLUTION_PACKAGE_MISMATCH');
+  requireCondition(overlay.format === 'mdn-solution-overlay-v1' && overlay.customerId === identity.customerId &&
+    (overlay.ontologyId ?? ontology) === ontology && (overlay.organizationId ?? null) === (identity.organizationId ?? null),
+  'OVERLAY_IDENTITY_MISMATCH');
+  requireCondition(sha(implementationPath) === expected.implementationDigest && sha(runtimePath) === expected.runtimeSha256,
+    'PAYLOAD_FILE_DIGEST_MISMATCH');
+  return { pkg, overlay };
+}
+
+function api(config, identity) {
+  const resident = origin(config.residentOrigin);
+  const omcp = origin(config.omcpOrigin);
+  requireCondition(resident !== omcp, 'OMCP_PROCESS_MUST_BE_INDEPENDENT');
+  const residentToken = token(config.residentTokenFile);
+  const omcpToken = token(config.omcpTokenFile);
+  async function request(base, route, bearer, body) {
+    const response = await fetch(base + route, {
+      method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(5000),
+      headers: { authorization: 'Bearer ' + bearer, ...(body && { 'content-type': 'application/json' }) },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    if (!response.ok) {
+      throw Object.assign(new Error('FOUNDRY_HTTP_' + response.status), { status: response.status });
+    }
+    return response.json();
+  }
+  const svc = (name, values = {}) => request(resident, '/ontology/services/' + name, residentToken, {
+    ...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId }),
+  });
+  const get = installationId => svc('get_solution_installation', { installationId });
+  const checkIdentity = row => requireCondition(uuid.test(row?.id) && row.owner === identity.owner &&
+    row.ontology === ontology && row.solutionId === solution && row.customerId === identity.customerId,
+  'WORKSHOP_INSTALLATION_IDENTITY_MISMATCH');
+  function maintenance(path, bearer = residentToken) {
+    const base = origin(path);
+    requireCondition(base !== resident && base !== omcp, 'MAINTENANCE_ORIGIN_MUST_BE_INDEPENDENT');
+    return (name, values = {}) => request(base, '/ontology/services/' + name, bearer, {
+      ...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId }),
+    });
+  }
+  const previous = maintenance(config.previousMaintenanceOrigin);
+  const candidate = maintenance(config.candidateMaintenanceOrigin);
+  requireCondition(config.previousMaintenanceOrigin !== config.candidateMaintenanceOrigin, 'DISTINCT_MAINTENANCE_BINDINGS_REQUIRED');
+  const reader = maintenance(config.maintenanceOrigin, token(config.maintenanceTokenFile ?? config.residentTokenFile));
+  requireCondition(input.maintenance?.origin === config.maintenanceOrigin, 'MAINTENANCE_ORIGIN_MISMATCH');
+  return {
+    previous, candidate, reader,
+    async installed() {
+      const rows = (await reader('list_solution_installations', { solutionId: solution, customerId: identity.customerId }))
+        .items.filter(row => row.state === 'installed');
+      requireCondition(rows.length === 1, 'WORKSHOP_INSTALLATION_NOT_UNIQUE');
+      const row = await reader('get_solution_installation', { installationId: rows[0].id });
+      checkIdentity(row);
+      requireCondition(row.state === 'installed' && row.id === rows[0].id && row.ontologyRelease === rows[0].ontologyRelease,
+        'WORKSHOP_INSTALLATION_MOVED_DURING_READ');
+      return row;
+    },
+    async readback() {
+      const [foundry, access, gateway, list] = await Promise.all([
+        request(resident, '/health', residentToken), svc('workbench_access'),
+        request(omcp, '/health?fresh=1', omcpToken),
+        svc('list_solution_installations', { solutionId: solution, customerId: identity.customerId }),
+      ]);
+      const company = gateway.ontologies?.company;
+      const runtimeId = foundry.ontologyRuntimeIds?.[ontology] ?? foundry.implementationDigest;
+      requireCondition(foundry.status === 'ok' && access.ontology === ontology && hex.test(foundry.definitionDigest) &&
+        hex.test(foundry.ontologyRelease) && hex.test(runtimeId) && access.release === foundry.ontologyRelease &&
+        (!foundry.extraSolutionsParity || foundry.extraSolutionsParity.ok === true), 'FOUNDRY_READBACK_NOT_HEALTHY');
+      requireCondition(gateway.ok === true && gateway.service === 'mdn-mcp' && company?.ok === true &&
+        company.ontology === ontology && company.endpoint === resident + '/mcp' && company.version === access.version &&
+        company.releaseId === access.release && company.definitionDigest === foundry.definitionDigest,
+      'OMCP_READBACK_MISMATCH');
+      const installed = list.items.filter(row => row.state === 'installed');
+      requireCondition(installed.length === 1, 'WORKSHOP_INSTALLATION_NOT_UNIQUE');
+      const receipt = await get(installed[0].id);
+      checkIdentity(receipt);
+      requireCondition(receipt.state === 'installed' && receipt.ontologyRelease === installed[0].ontologyRelease,
+        'WORKSHOP_INSTALLATION_MOVED_DURING_READ');
+      let ancestor = receipt;
+      const visited = new Set();
+      while (ancestor.id !== identity.installationId) {
+        const parent = ancestor.details?.baseInstallationId;
+        requireCondition(uuid.test(parent) && !visited.has(parent) && visited.size < 32, 'WORKSHOP_LINEAGE_MISMATCH');
+        visited.add(parent);
+        ancestor = await get(parent);
+        checkIdentity(ancestor);
+        requireCondition(ancestor.id === parent && ancestor.state === 'superseded', 'WORKSHOP_LINEAGE_MISMATCH');
+      }
+      return {
+        workshop: {
+          id: receipt.id, version: receipt.solutionVersion, release: receipt.ontologyRelease, packageDigest: receipt.packageDigest,
+          solutionConfigDigest: receipt.solutionConfigDigest, bundleDigest: receipt.bundleDigest,
+        },
+        resident: { version: access.version, release: access.release, definitionDigest: foundry.definitionDigest, runtimeId },
+        omcp: { endpoint: company.endpoint, release: company.releaseId, version: company.version },
+      };
+    },
+    resolvePackage: (pkg, overlay) => candidate('resolve_solution_for_customer', { package: pkg, overlay }),
+  };
+}
+
+function durableRename(from, to) {
+  renameSync(from, to);
+  const directory = openSync(dirname(to), 'r');
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
+
+function writeJournal(path, state) {
+  const temp = path + '.' + randomUUID();
+  writeFileSync(temp, JSON.stringify(state) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+  durableRename(temp, path);
+}
+
+function runtimePayload(config, pkg) {
+  const descriptor = json(input.runtimePath);
+  requireCondition(descriptor.format === 'mdn-company-runtime-files-v1' && descriptor.files &&
+    typeof descriptor.files === 'object' && !Array.isArray(descriptor.files) &&
+    hex.test(descriptor.overlaySha256) && sha(input.overlayPath) === descriptor.overlaySha256,
+  'RUNTIME_OVERLAY_SHA_MISMATCH');
+  const keys = Object.keys(descriptor.files).sort();
+  requireCondition(isDeepStrictEqual(keys, [...config.runtimeFiles].sort()) &&
+    keys.includes('runtime/mcp-permissions-matrix.json') && keys.includes('omcp/runtime/gateway.mjs') &&
+    keys.includes('omcp/runtime/app-scopes.json'), 'RUNTIME_INVENTORY_MISMATCH');
+  const files = new Map(keys.map(key => {
+    requireCondition(/^(?:runtime\/(?:sync\/[\w.-]+\.mjs|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u.test(key),
+      'INVALID_RUNTIME_FILE_PATH');
+    const value = descriptor.files[key];
+    requireCondition(typeof value === 'string', 'INVALID_RUNTIME_FILE');
+    const bytes = Buffer.from(value, 'base64');
+    requireCondition(bytes.length > 0 && bytes.toString('base64') === value, 'INVALID_RUNTIME_FILE');
+    return [key, bytes];
+  }));
+  const matrix = JSON.parse(files.get('runtime/mcp-permissions-matrix.json'));
+  requireCondition(matrix.ontology?.definitionDigest === input.expected.definitionDigest &&
+    matrix.ontology.version === input.expected.version, 'RUNTIME_POLICY_MATRIX_MISMATCH');
+  files.set('installation/ontology.json', Buffer.from(JSON.stringify(pkg.ontologyPackage) + '\n'));
+  files.set('installation/implementation.mjs', read(input.implementationPath));
+  files.set('installation/installation.json', Buffer.from(JSON.stringify({
+    format: 'ontology-installation-v1', definition: 'ontology.json', definitionDigest: input.expected.definitionDigest,
+    implementation: { file: 'implementation.mjs', sha256: input.expected.implementationDigest },
+  }) + '\n'));
+  return { files };
+}
+
+function assertSlot(slot, files) {
+  for (const [key, bytes] of files) {
+    const path = join(slot, key);
+    requireCondition(realpathSync(path) === path && read(path).equals(bytes), 'RUNTIME_SLOT_DRIFT');
+  }
+}
+
+function previousSlotDigests(config, slot) {
+  const required = ['installation/installation.json', 'installation/ontology.json', 'installation/implementation.mjs'];
+  return Object.fromEntries([...required, ...config.runtimeFiles].map(key => {
+    const path = join(slot, key);
+    if (!existsSync(path)) {
+      requireCondition(!required.includes(key), 'PREVIOUS_RUNTIME_FILE_MISMATCH');
+      return [key, null];
+    }
+    requireCondition(realpathSync(path) === path, 'PREVIOUS_RUNTIME_FILE_MISMATCH');
+    return [key, sha(path)];
+  }));
+}
+
+function stageSlot(root, files) {
+  const slot = join(root, input.digest);
+  if (!existsSync(slot)) {
+    const staging = join(root, '.stage-' + randomUUID());
+    mkdirSync(staging, { mode: 0o700 });
+    for (const [key, content] of files) {
+      const path = join(staging, key);
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(path, content, { mode: 0o600, flag: 'wx', flush: true });
+    }
+    durableRename(staging, slot);
+  }
+  assertSlot(slot, files);
+  return slot;
+}
+
+function validateRuntimeConfig(config) {
+  const pointer = absolute(config.activeSlot);
+  const state = absolute(config.stateDirectory);
+  requireCondition(lstatSync(pointer).isSymbolicLink() && realpathSync(state) === state &&
+    lstatSync(state).isDirectory() && (lstatSync(state).mode & 0o077) === 0, 'INVALID_RUNTIME_DIRECTORY');
+  const restart = realpathSync(absolute(config.restartCommand));
+  requireCondition(!restart.startsWith(state + '/') && !restart.startsWith(realpathSync(config.previousSlot) + '/') &&
+    lstatSync(restart).isFile() && (lstatSync(restart).mode & 0o100) !== 0, 'UNTRUSTED_RESTART_COMMAND');
+  return restart;
+}
+
+async function switchRuntime(config, from, to) {
+  const restartCommand = validateRuntimeConfig(config);
+  const pointer = absolute(config.activeSlot);
+  const active = realpathSync(pointer);
+  requireCondition(active === from || active === to, 'RUNTIME_POINTER_CHANGED');
+  if (active !== to) {
+    const link = pointer + '.' + randomUUID();
+    symlinkSync(to, link, 'dir');
+    durableRename(link, pointer);
+  }
+  // This executable is installed by the deployer, never extracted from the release.
+  // It must restart the actual resident and OMCP with normal startup checks.
+  await promisify(execFile)(restartCommand, [to], { timeout: 45_000, maxBuffer: 64 * 1024 })
+    .catch(() => { throw new Error('RUNTIME_RESTART_FAILED'); });
+}
+
+const receiptContains = (row, id, release, bundle) =>
+  row.id === id && row.ontologyRelease === release && row.bundleDigest === bundle;
+const expectGate = async (service, digest) => {
+  const gate = await service('evaluate_bundle_gate', { bundleDigest: digest });
+  requireCondition(gate.passed === true && gate.bundleDigest === digest, 'FOUNDRY_GATE_BLOCKED');
+};
+
+function assertBaseline(live) {
+  for (const key of ['workshop', 'resident', 'omcp']) {
+    requireCondition(isDeepStrictEqual(input.baseline?.[key], live[key]), 'BASELINE_CHANGED_SINCE_APOLLO_READ');
+  }
+}
+
+async function checkMaintenance(client, baseline, proof, overlay) {
+  const { id } = baseline.workshop;
+  const [current, workbench, result, resolvedProof] = await Promise.all([
+    client.installed(), client.reader('workbench_access'),
+    client.reader('get_solution_installation_alignment', { installationId: id }),
+    client.previous('resolve_solution_for_customer', { package: proof, overlay }),
+  ]);
+  requireCondition(receiptContains(current, id, baseline.workshop.release, baseline.workshop.bundleDigest) &&
+    workbench.ontology === ontology && workbench.release === baseline.resident.release &&
+    workbench.version === baseline.resident.version && result && Object.hasOwn(result, 'alignment'),
+  'MAINTENANCE_SCOPE_OR_STORAGE_MISMATCH');
+  requireCondition(resolvedProof.overlayDigest === current.overlayDigest &&
+    resolvedProof.packageDigest === input.alignmentProof.packageDigest &&
+    resolvedProof.resolvedOntologyDigest === baseline.resident.definitionDigest &&
+    resolvedProof.solutionVersion === baseline.resident.version, 'RESIDENT_PROOF_RESOLUTION_MISMATCH');
+  const actual = result.alignment;
+  requireCondition(isDeepStrictEqual(input.baseline.alignment, actual), 'MAINTENANCE_ALIGNMENT_CHANGED');
+  const split = baseline.workshop.release !== baseline.resident.release;
+  const effective = {
+    installationId: id, version: baseline.resident.version, release: baseline.resident.release,
+    bundleDigest: actual?.bundleDigest ?? (split ? null : baseline.workshop.bundleDigest),
+    definitionDigest: baseline.resident.definitionDigest, runtimeId: baseline.resident.runtimeId,
+    packageDigest: actual?.packageDigest ?? (split ? null : baseline.workshop.packageDigest),
+    solutionConfigDigest: baseline.workshop.solutionConfigDigest,
+  };
+  requireCondition(isDeepStrictEqual(input.baseline.effective, effective), 'EFFECTIVE_BASELINE_MISMATCH');
+  if (actual) {
+    requireCondition(actual.installationId === id && actual.originalRelease === baseline.workshop.release &&
+      actual.originalBundleDigest === baseline.workshop.bundleDigest && actual.ontologyRelease === baseline.resident.release &&
+      actual.runtimeId === baseline.resident.runtimeId && actual.definitionDigest === baseline.resident.definitionDigest &&
+      actual.packageDigest === resolvedProof.packageDigest, 'MAINTENANCE_ALIGNMENT_CHANGED');
+  }
+}
+
+function checkPriorFiles(config, live) {
+  const material = input.alignmentProof;
+  requireCondition(material && [material.sha256, material.packageDigest, material.rollbackRuntimeId, material.implementationDigest]
+    .every(value => typeof value === 'string' && hex.test(value)), 'ALIGNMENT_PROOF_REQUIRED');
+  const slot = realpathSync(absolute(config.previousSlot));
+  const manifest = json(join(slot, 'installation/installation.json'));
+  requireCondition(manifest.format === 'ontology-installation-v1' &&
+    manifest.definition === 'ontology.json' && manifest.definitionDigest === live.resident.definitionDigest &&
+    manifest.implementation?.file === 'implementation.mjs' &&
+    manifest.implementation.sha256 === material.implementationDigest &&
+    sha(join(slot, 'installation/implementation.mjs')) === material.implementationDigest,
+  'PREVIOUS_RUNTIME_FILE_MISMATCH');
+  const proofPath = absolute(material.path);
+  requireCondition(sha(proofPath) === material.sha256, 'RESIDENT_PROOF_SHA_MISMATCH');
+  const proof = json(proofPath);
+  requireCondition(proof.solutionId === solution && proof.version === live.resident.version &&
+    proof.ontologyPackage?.digest === live.resident.definitionDigest && proof.packageDigest === material.packageDigest &&
+    ['views', 'pipelineTemplates', 'requiredPolicies'].every(key => Array.isArray(proof[key]) && !proof[key].length),
+  'RESIDENT_PROOF_MISMATCH');
+  const definitionPath = join(slot, 'installation', manifest.definition);
+  let definition;
+  try {
+    if (realpathSync(definitionPath) === definitionPath) definition = json(definitionPath);
+  } catch {
+    // A missing or unreadable old definition cannot be used for recovery.
+  }
+  requireCondition(isDeepStrictEqual(definition, proof.ontologyPackage), 'PREVIOUS_DEFINITION_MISMATCH');
+  return { slot, proof };
+}
+
+async function verify(client, config, resolved, files) {
+  observed = await client.readback();
+  const { expected } = input;
+  requireCondition(observed.workshop.release === observed.resident.release &&
+    observed.workshop.version === observed.resident.version, 'WORKSHOP_RESIDENT_BASELINE_DIVERGENCE');
+  requireCondition(observed.resident.version === expected.version && observed.resident.runtimeId === expected.runtimeId &&
+    observed.resident.definitionDigest === expected.definitionDigest && observed.workshop.packageDigest === expected.packageDigest &&
+    observed.workshop.solutionConfigDigest === resolved.solutionConfigDigest && hex.test(observed.workshop.bundleDigest),
+  'CANDIDATE_NOT_ACTIVE');
+  const slot = realpathSync(absolute(config.activeSlot));
+  requireCondition(slot === join(realpathSync(absolute(config.stateDirectory)), input.digest), 'RUNTIME_POINTER_CHANGED');
+  assertSlot(slot, files);
+  const installed = await client.installed();
+  requireCondition(receiptContains(installed, observed.workshop.id, observed.resident.release, observed.workshop.bundleDigest),
+    'FOUNDRY_INSTALLATION_CHANGED');
+  const alignment = installed.details?.alignmentBundleDigest
+    ? (await client.reader('get_solution_installation_alignment', { installationId: installed.details.baseInstallationId })).alignment
+    : null;
+  requireCondition((alignment?.bundleDigest ?? null) === (installed.details?.alignmentBundleDigest ?? null),
+    'ALIGNMENT_READBACK_MISMATCH');
+  return {
+    alignment,
+    installationId: observed.workshop.id, release: observed.resident.release, bundleDigest: observed.workshop.bundleDigest,
+    implementationDigest: sha(join(slot, 'installation/implementation.mjs')),
+  };
+}
+
+async function apply(client, config, resolved, pkg, overlay, payload, state, persist) {
+  if (!state.baseline) {
+    observed = await client.readback();
+    assertBaseline(observed);
+    const { slot, proof } = checkPriorFiles(config, observed);
+    requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
+    await checkMaintenance(client, observed, proof, overlay);
+    state.baseline = observed;
+    state.previousSlot = slot;
+    state.previousFiles = previousSlotDigests(config, slot);
+    persist();
+  } else {
+    checkPriorFiles(config, state.baseline);
+  }
+  const base = state.baseline;
+  const slot = stageSlot(realpathSync(absolute(config.stateDirectory)), payload.files);
+  let installed = await client.installed();
+  if (!state.candidate) {
+    requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
+      'FOUNDRY_INSTALLATION_CHANGED');
+    let alignment;
+    if (base.workshop.release !== base.resident.release) {
+      const { proof } = checkPriorFiles(config, base);
+      const argumentsForAlignment = {
+        installationId: base.workshop.id, expectedInstallationRelease: base.workshop.release,
+        expectedLiveRelease: base.resident.release, expectedLiveRuntimeId: base.resident.runtimeId,
+        package: proof, overlay,
+      };
+      alignment = await client.previous('align_solution_installation', argumentsForAlignment);
+      const independent = await client.reader('get_solution_installation_alignment', { installationId: base.workshop.id });
+      requireCondition(isDeepStrictEqual(alignment, independent.alignment) &&
+        alignment.installationId === base.workshop.id && alignment.originalRelease === base.workshop.release &&
+        alignment.ontologyRelease === base.resident.release && alignment.runtimeId === base.resident.runtimeId &&
+        alignment.definitionDigest === base.resident.definitionDigest && alignment.packageDigest === input.alignmentProof.packageDigest &&
+        hex.test(alignment.bundleDigest), 'ALIGNMENT_READBACK_MISMATCH');
+    }
+    const prepared = await client.candidate('prepare_solution_upgrade', { package: pkg, overlay });
+    requireCondition(prepared.installation.details?.baseInstallationId === base.workshop.id &&
+      (alignment === undefined || prepared.installation.details.alignmentBundleDigest === alignment.bundleDigest),
+    'PREPARED_INSTALLATION_LINEAGE_MISMATCH');
+    state.candidate = { id: prepared.installation.id, release: prepared.preparedRelease, bundle: prepared.bundleDigest };
+    state.alignment = alignment ?? null;
+    persist();
+  }
+  const expected = state.candidate;
+  if (!receiptContains(installed, expected.id, expected.release, expected.bundle)) {
+    requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
+      'FOUNDRY_INSTALLATION_CHANGED');
+    await expectGate(client.candidate, expected.bundle);
+    await client.candidate('activate_solution_upgrade', { installationId: expected.id });
+    installed = await client.installed();
+  }
+  requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
+  // On retry, the exact committed receipt owns any runtime repair for this digest.
+  const currentSlot = realpathSync(absolute(config.activeSlot));
+  let found;
+  if (currentSlot === slot && state.runtimeVerified === true) {
+    found = await verify(client, config, resolved, payload.files).catch(() => undefined);
+  }
+  if (!found) {
+    await assertOwnedPublication(client, expected);
+    await switchRuntime(config, state.previousSlot, slot);
+    found = await verify(client, config, resolved, payload.files);
+  }
+  state.runtimeVerified = true;
+  persist();
+  return { status: 'applied', ...found, alignment: state.alignment };
+}
+
+async function restore(client, config, state, persist) {
+  requireCondition(state.baseline && state.candidate, 'NO_OWNED_ACTIVATION');
+  const expected = state.candidate;
+  let installed = await client.installed();
+  if (state.protectedConflict === true) return protectCandidate(client, expected);
+  requireCondition(isDeepStrictEqual(state.previousFiles, previousSlotDigests(config, state.previousSlot)),
+    'PREVIOUS_RUNTIME_FILE_MISMATCH');
+  if (!state.recovery) {
+    requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
+    checkPriorFiles(config, state.baseline);
+    let preparation;
+    try {
+      preparation = await client.previous('prepare_solution_rollback', {
+        installationId: expected.id, expectedRelease: expected.release, expectedBundleDigest: expected.bundle,
+        targetRelease: state.baseline.resident.release, expectedRuntimeId: input.alignmentProof.rollbackRuntimeId,
+      });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      await assertOwnedPublication(client, expected);
+      state.protectedConflict = true;
+      persist();
+      return protectCandidate(client, expected);
+    }
+    state.recovery = { id: preparation.installation.id, release: preparation.preparedRelease, bundle: preparation.bundleDigest };
+    persist();
+  }
+  const recovered = state.recovery;
+  if (!receiptContains(installed, recovered.id, recovered.release, recovered.bundle)) {
+    requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
+    await expectGate(client.previous, recovered.bundle);
+    try {
+      await client.previous('activate_solution_upgrade', { installationId: recovered.id });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      await assertOwnedPublication(client, expected);
+      state.protectedConflict = true;
+      persist();
+      return protectCandidate(client, expected);
+    }
+    installed = await client.installed();
+  }
+  requireCondition(receiptContains(installed, recovered.id, recovered.release, recovered.bundle) &&
+    installed.details?.baseInstallationId === expected.id &&
+    installed.details?.rollback?.request?.targetRelease === state.baseline.resident.release, 'ROLLBACK_LINEAGE_MISMATCH');
+  const candidateSlot = join(realpathSync(absolute(config.stateDirectory)), input.digest);
+  await assertOwnedPublication(client, recovered);
+  if (realpathSync(config.activeSlot) !== state.previousSlot || state.rollbackVerified !== true) {
+    await switchRuntime(config, candidateSlot, state.previousSlot);
+  }
+  observed = await client.readback();
+  requireCondition(observed.workshop.id === recovered.id && observed.resident.release === recovered.release &&
+    observed.resident.definitionDigest === state.baseline.resident.definitionDigest &&
+    observed.resident.version === state.baseline.resident.version &&
+    observed.resident.runtimeId === input.alignmentProof.rollbackRuntimeId, 'ROLLBACK_READBACK_MISMATCH');
+  checkPriorFiles(config, state.baseline);
+  state.rollbackVerified = true;
+  persist();
+  return {
+    status: 'restored', installationId: recovered.id, release: recovered.release, bundleDigest: recovered.bundle,
+    targetRelease: state.baseline.resident.release, implementationDigest: input.alignmentProof.implementationDigest,
+    alignment: state.alignment, rollback: installed.details.rollback,
+  };
+}
+
+async function assertOwnedPublication(client, expected) {
+  const [installed, runtime] = await Promise.all([client.installed(), client.reader('workbench_access')]);
+  requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle) &&
+    runtime.release === expected.release, 'FOUNDRY_INSTALLATION_CHANGED');
+}
+
+async function protectCandidate(client, expected) {
+  await assertOwnedPublication(client, expected);
+  conflict = { foundryStatus: 409, source: { installationId: expected.id, release: expected.release, bundleDigest: expected.bundle } };
+  throw new Error('FOUNDRY_ROLLBACK_CONFLICT');
+}
+
+async function withJournal(config, execute) {
+  const path = absolute(config.stateDirectory);
+  requireCondition(realpathSync(path) === path, 'INVALID_STATE_DIRECTORY');
+  const { DatabaseSync } = await import('node:sqlite');
+  const lock = new DatabaseSync(join(path, 'rollout-lock.sqlite'));
+  try {
+    try { lock.exec('BEGIN IMMEDIATE'); } catch { throw new Error('ROLLOUT_LOCK_BUSY'); }
+    const journalPath = join(path, input.digest + '.json');
+    const saved = existsSync(journalPath) ? json(journalPath) : { identity: input.identity, target: input.target, expected: input.expected, alignmentProof: input.alignmentProof && {
+      sha256: input.alignmentProof.sha256, packageDigest: input.alignmentProof.packageDigest,
+      rollbackRuntimeId: input.alignmentProof.rollbackRuntimeId, implementationDigest: input.alignmentProof.implementationDigest,
+    } };
+    requireCondition(saved.target === input.target && isDeepStrictEqual(saved.identity, input.identity) &&
+      isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
+      Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value), 'JOURNAL_IDENTITY_MISMATCH');
+    return await execute(saved, () => writeJournal(journalPath, saved));
+  } finally { lock.close(); }
+}
+
+async function run() {
+  input = JSON.parse(readFileSync(0, 'utf8'));
+  requireCondition(input.protocol === protocol && hex.test(input.digest) && typeof input.rollback === 'boolean',
+    'INVALID_PROTOCOL_ENVELOPE');
+  const executable = realpathSync(fileURLToPath(import.meta.url));
+  const config = json(resolve(dirname(executable), 'mdn-company-apollo-rollout.config.json'));
+  requireCondition(config.protocol === protocol && config.isolated === true && config.target === input.target &&
+    isDeepStrictEqual(config.identity, input.identity), 'CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+
+  requireCondition(['preflight', 'verify', 'apply', 'restore'].includes(phase), 'INVALID_ROLLOUT_PHASE');
+  requireCondition(phase !== 'apply' || !input.rollback, 'USE_GUARDED_RESTORE');
+  validateRuntimeConfig(config);
+  const { pkg, overlay } = checkCandidate(input);
+  const payload = runtimePayload(config, pkg);
+  const journalPath = join(config.stateDirectory, input.digest + '.json');
+  const savedBaseline = (phase === 'apply' || phase === 'restore') && existsSync(journalPath)
+    ? json(journalPath).baseline
+    : undefined;
+  const prior = phase === 'preflight' || phase === 'apply' || savedBaseline
+    ? checkPriorFiles(config, savedBaseline ?? input.baseline)
+    : undefined;
+  const client = api(config, input.identity);
+  const resolved = await client.resolvePackage(pkg, overlay);
+  requireCondition(resolved.solutionId === solution && resolved.customerId === input.identity.customerId &&
+    (resolved.organizationId ?? null) === (input.identity.organizationId ?? null) &&
+    resolved.resolvedDocument?.id === ontology && resolved.solutionVersion === input.expected.version &&
+    resolved.resolvedOntologyDigest === input.expected.definitionDigest && resolved.packageDigest === input.expected.packageDigest,
+  'FOUNDRY_SOLUTION_RESOLUTION_MISMATCH');
+
+  if (phase === 'verify') return { status: 'verified', ...await verify(client, config, resolved, payload.files) };
+  if (phase === 'preflight') {
+    observed = await client.readback();
+    assertBaseline(observed);
+    const { slot, proof } = prior;
+    requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
+    await checkMaintenance(client, observed, proof, overlay);
+    return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
+  }
+  return withJournal(config, (state, persist) => phase === 'apply'
+    ? apply(client, config, resolved, pkg, overlay, payload, state, persist)
+    : restore(client, config, state, persist));
+}
+
+const envelope = () => ({
+  protocol, phase, target: input?.target ?? null, digest: input?.digest ?? null, identity: input?.identity ?? null,
+});
+run().then(
+  result => process.stdout.write(JSON.stringify({ ...envelope(), ...result }) + '\n'),
+  error => {
+    const reason = /^[A-Z_0-9]+$/u.test(error.message) ? error.message : 'INVALID_INPUT_OR_READBACK';
+    process.stdout.write(JSON.stringify({ ...envelope(), status: 'blocked', reason, ...(observed && { observed }), ...conflict }) + '\n');
+    process.exitCode = 2;
+  },
+);

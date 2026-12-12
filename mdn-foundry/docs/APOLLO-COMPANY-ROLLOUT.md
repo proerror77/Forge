@@ -1,0 +1,48 @@
+# MDNCompany Apollo 隔离发布入口
+
+`deploy/mdn-company-apollo-rollout.mjs` 接受 `preflight`、`apply`、`verify` 和 `restore`。把 Apollo 提供的 `mdn-company-rollout-v1` JSON 写到标准输入，每次调用返回一行 JSON。入口需要 Node.js 22.22.3 以及 Foundry #108 的对齐、回补接口。此版本需要显式隔离配置，尚未用于生产。
+
+## 文件和配置
+
+- 配置 `mdn-company-apollo-rollout.config.json` 与部署者安装的可执行文件同目录。提供 `protocol`、`isolated:true`、`target`、`identity`、`residentOrigin`、`omcpOrigin`、`previousMaintenanceOrigin`、`candidateMaintenanceOrigin`、`maintenanceOrigin`。OMCP 可使用同一个 resident 上游。维护 origin 必须为独立回环监听，候选和旧绑定各用一个宿主。独立读取可复用其中一个维护宿主。
+- 通过 `residentTokenFile`、`omcpTokenFile` 和可选 `maintenanceTokenFile` 指向本地凭据文件。维护宿主以现有 owner 作用域执行，通过 Foundry 的 catalog 授权提交发布。先应用存储 expand。正式 resident 仍在重启前校验安装定义和运行时绑定。
+- 配置绝对路径 `previousSlot`、`activeSlot`、`stateDirectory` 和 `restartCommand`。状态目录权限为 0700。部署者安装的重启命令接收已核对的版本目录，须按该目录加载 resident、OMCP 及同步副本并保留原有启动校验。运行器只写入每个 digest 的版本目录和本地日志，并切换 `activeSlot` 符号链接。实际进程读回仍需通过。归档内没有可供运行器执行的启动命令。
+- Apollo 签名覆盖候选 Solution、实现文件、运行时归档及 `alignmentProof:{file,sha256,packageDigest,rollbackRuntimeId,implementationSha256}`。运行器收到的 ABI 把 `file` 转成绝对 `path`，把 `implementationSha256` 传作 `implementationDigest`。原证明是只含 resident 定义和客户参数的 sealed Solution。原 overlay 的字节摘要进入运行时文件，后续对照原 Workshop 收据的 overlay digest。
+- `runtimePath` 指向签名的 `mdn-company-runtime-files-v1` JSON。顶层包含 `format`、`overlaySha256`、`files`。 `files` 是角色固定的相对路径到 Base64 字节的映射，须与配置 `runtimeFiles` 一致，至少包括权限矩阵、OMCP gateway 与 app scopes。网关的 OAuth 模块和所需同步脚本一起列入。安装定义与实现从已校验的 Solution 和实现文件构造。
+
+## 调用与回执
+
+```sh
+/path/to/mdn-company-apollo-rollout.mjs preflight < request.json
+/path/to/mdn-company-apollo-rollout.mjs apply < request.json
+/path/to/mdn-company-apollo-rollout.mjs verify < request.json
+/path/to/mdn-company-apollo-rollout.mjs restore < request.json
+```
+
+每份请求包含 `protocol`、`target`、`digest`、`identity`、`expected`、`packagePath`、`implementationPath`、`runtimePath`、`overlayPath`、`baseline`、`alignmentProof`、`maintenance:{origin}` 和 `rollback`。identity 固定原 Workshop `installationId` 与客户、owner、Ontology、Solution。baseline 保留 Workshop、resident、OMCP、effective 和原生 alignment。expected 包含候选版本、packageDigest、definitionDigest、实现文件 implementationDigest、Foundry runtimeId 和 runtimeSha256。
+
+- `preflight` 零写。迁移 API 和独立活跃 release 核对通过才返回 `status: ready` 与 `maintenance:{origin,storageMigrationApplied:true}`。
+- `apply` 保存原安装锚与实际 baseline。发现错位时通过原 sealed proof 对齐，独立读取对齐回执，再按原锚和 alignment bundle 准备、核对门禁并激活。提交收据后按有权的指针同步运行时。响应 `applied` 带安装 ID、release、bundleDigest、活跃文件 SHA 和原生 alignment。
+- `verify` 通过真实 resident/OMCP 读取版本、release 和 runtime ID，核对激活收据及实际文件，响应 `verified`。
+- `restore` 用本 digest 日志中确切的候选安装、release 和 bundle 调用 `prepare_solution_rollback`，经门禁后激活并验证同家谱后继收据。响应 `restored` 带后继安装、release、bundleDigest、实现 SHA、targetRelease、alignment 和 Foundry 原生 rollback。
+- 回补受到 Foundry 409 保护时，从独立维护宿主确认候选仍活跃，保持候选和数据，返回 exit 2、`status:blocked`、`reason:FOUNDRY_ROLLBACK_CONFLICT`、`foundryStatus:409`、`source:{installationId,release,bundleDigest}`。再次调用同 digest 只读回该状态。未知漂移走失败回执。
+
+## 隔离重现
+
+`test/verify-mdn-company-apollo-rollout.mjs` 需要 0.20.2 与 #108 的编译产物、旧 0.7.2 Workshop 包、0.8.1 resident 文件、已验 0.8.3 候选以及原 overlay。使用临时 PostgreSQL 和回环端口。运行时角色 NOBYPASSRLS，catalog 通过独立角色授权。入口由测试作为子进程调用，找到真实新版本文件后，通过保留启动校验的进程加载实际 resident 和 OMCP 代码。
+
+演练覆盖旧存储 expand、缺 API 阻断、零写预检、签名证明校验、真实错位对齐、激活后重启故障、同 digest 修复、双 Link 名读取、受控后继回补以及回补冲突后的独立数据读回。规则与字段权威保持独立，历史资产日期继续受保护。
+
+## 同进程托管的运行时绑定
+
+Gateway 和异步角色分别打开数据库连接。Worker/Indexer 在实际引擎连接组装能力前注册每个 Ontology 的运行时 ID，并发出 resident_runtime_bindings 日志。启动预检连接上的映射不能替代常驻连接。共享切换时仍需先使 MondayV2 的发布与目标引擎匹配，并保留其 legacy 规则路径。
+
+真实进程回归使用 Node、临时 PostgreSQL 和已打包的定义。运行时需要以下软件制品。
+
+```sh
+MDN_TEST_DATABASE_URL=postgres://postgres:synthetic-only@127.0.0.1:<test-port>/postgres \
+  node mdn-foundry/test/verify-resident-process-bindings.mjs \
+  <target-engine> <previous-engine> <company-manifest> <monday-manifest>
+```
+
+回归从实际 Gateway、Worker、Indexer 的连接读取两个本体的运行时 ID，验证 Monday 旧草稿规则生成可回读的合成结果，并检查历史模型及跨租户请求仍被拒绝。
