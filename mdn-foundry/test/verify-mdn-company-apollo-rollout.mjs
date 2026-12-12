@@ -335,6 +335,7 @@ try {
   const approve=async request=>({...productionConfig,mode:'production',production:{
     archiveDigest:request.digest,backup:await prepareBackup({fixture:residentRoot,db:read,target:request.target,identity,baseline:request.baseline}),
     baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
+    ...(plan && {evaluationPlanDigest:evaluationDigest(plan)}),
   }});
   const oldConfig=await approve(release);
   await writeJson(config,oldConfig);
@@ -524,11 +525,20 @@ try {
     assert.equal((await independent.active()).release,actual.release);
     await writeJson(config,oldConfig);
     requireResult(await run('preflight',release),0,'ready');
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('unapproved plan')}});
+    requireResult(await run('preflight',release),2,'blocked','MAINTENANCE_EVALUATION_UNAVAILABLE');
+    await writeJson(config,oldConfig);
   }
   failCandidateGate=true;
   requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
   const journalPath=join(state,release.digest+'.json');
   const journalBefore=await readFile(journalPath,'utf8');
+  if (plan) {
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('different plan')}});
+    requireResult(await run('apply',release),2,'blocked','JOURNAL_EVALUATION_PLAN_MISMATCH');
+    assert.equal(await readFile(journalPath,'utf8'),journalBefore);
+    await writeJson(config,oldConfig);
+  }
   const receiptsBefore=await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId});
   const unknownSlot=join(fixture,'unknown-slot');
   await mkdir(unknownSlot);

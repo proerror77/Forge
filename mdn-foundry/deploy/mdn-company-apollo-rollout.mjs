@@ -338,8 +338,7 @@ const evaluationProtocol = 'mdn-company-release-evaluation-v1';
 const staticPolicy = 'mdn-company-release-gate-v1';
 const scenarioPolicy = 'mdn-company-scenario-eval-suite-v1';
 
-async function checkPublishers(client, activeRelease, storageId, evaluationBaseline = null) {
-  let planDigest;
+async function checkPublishers(client, activeRelease, storageId, evaluationBaseline, approvedPlanDigest) {
   for (const [service, expected] of [
     [client.previous, { runtimeId: input.alignmentProof?.rollbackRuntimeId,
       implementationDigest: input.alignmentProof?.implementationDigest,
@@ -358,15 +357,14 @@ async function checkPublishers(client, activeRelease, storageId, evaluationBasel
       requireCondition(catalog.releasePolicy === staticPolicy && readiness.protocol === evaluationProtocol &&
         readiness.status === 'ready' && readiness.activeRelease === activeRelease &&
         readiness.runtimeId === expected.runtimeId && readiness.implementationDigest === expected.implementationDigest &&
-        readiness.definitionDigest === expected.definitionDigest && hex.test(readiness.planDigest) &&
-        (!planDigest || readiness.planDigest === planDigest),
+        readiness.definitionDigest === expected.definitionDigest && hex.test(approvedPlanDigest) &&
+        readiness.planDigest === approvedPlanDigest,
       'MAINTENANCE_EVALUATION_UNAVAILABLE');
-      planDigest = readiness.planDigest;
     }
   }
 }
 
-async function expectGate(service, target, expected, activeRelease) {
+async function expectGate(service, target, expected, activeRelease, approvedPlanDigest) {
   const bundleDigest = target.bundle;
   const gateBefore = await service('evaluate_bundle_gate', { bundleDigest });
   const policy = await service('get_bundle_policy');
@@ -380,6 +378,7 @@ async function expectGate(service, target, expected, activeRelease) {
       result.activeRelease === activeRelease && result.release === target.release && result.bundleDigest === bundleDigest &&
       result.runtimeId === expected.runtimeId && result.implementationDigest === expected.implementationDigest &&
       result.definitionDigest === expected.definitionDigest && hex.test(result.projectionFingerprint) && hex.test(result.planDigest) &&
+      (approvedPlanDigest === undefined || result.planDigest === approvedPlanDigest) &&
       result.staticChecks.length > 0 && result.staticChecks.every(check => check.passed === true) &&
       result.evaluations.length === 2 && result.evaluations.every(report =>
         hex.test(report.reportDigest) && hex.test(report.experimentDigest) &&
@@ -515,7 +514,8 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const { slot, proof } = checkPriorFiles(config, observed);
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
-    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId, observed);
+    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId,
+      observed, config.production.evaluationPlanDigest);
     state.baseline = observed;
     state.previousSlot = slot;
     state.previousFiles = previousSlotDigests(config, slot);
@@ -564,7 +564,8 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   if (!receiptContains(installed, expected.id, expected.release, expected.bundle)) {
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
       'FOUNDRY_INSTALLATION_CHANGED');
-    await expectGate(client.candidate, expected, input.expected, base.resident.release);
+    await expectGate(client.candidate, expected, input.expected, base.resident.release,
+      config.production && (config.production.evaluationPlanDigest ?? null));
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
     await client.candidate('activate_solution_upgrade', { installationId: expected.id });
     installed = await client.installed();
@@ -624,7 +625,7 @@ async function restore(client, config, state, persist) {
       runtimeId: input.alignmentProof.rollbackRuntimeId,
       implementationDigest: input.alignmentProof.implementationDigest,
       definitionDigest: state.baseline.resident.definitionDigest,
-    }, expected.release);
+    }, expected.release, config.production && (config.production.evaluationPlanDigest ?? null));
     await assertPhaseState(client, config, expected, expected.release, slots);
     try {
       await client.previous('activate_solution_upgrade', { installationId: recovered.id });
@@ -679,7 +680,9 @@ async function withJournal(config, mode, execute) {
   try {
     try { lock.exec('BEGIN IMMEDIATE'); } catch { throw new Error('ROLLOUT_LOCK_BUSY'); }
     const journalPath = join(path, input.digest + '.json');
-    const saved = existsSync(journalPath) ? json(journalPath) : { mode, identity: input.identity, target: input.target, expected: input.expected, alignmentProof: input.alignmentProof && {
+    const evaluationPlanDigest = config.production?.evaluationPlanDigest ?? null;
+    const saved = existsSync(journalPath) ? json(journalPath) : { mode, identity: input.identity,
+      target: input.target, expected: input.expected, evaluationPlanDigest, alignmentProof: input.alignmentProof && {
       sha256: input.alignmentProof.sha256, packageDigest: input.alignmentProof.packageDigest,
       rollbackRuntimeId: input.alignmentProof.rollbackRuntimeId, implementationDigest: input.alignmentProof.implementationDigest,
     } };
@@ -687,6 +690,7 @@ async function withJournal(config, mode, execute) {
       isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
       Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value), 'JOURNAL_IDENTITY_MISMATCH');
     requireCondition((saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
+    requireCondition((saved.evaluationPlanDigest ?? null) === evaluationPlanDigest, 'JOURNAL_EVALUATION_PLAN_MISMATCH');
     if (mode === 'production') checkProductionBaseline(config, saved.baseline ?? input.baseline);
     return await execute(saved, () => writeJournal(journalPath, saved));
   } finally { lock.close(); }
@@ -736,13 +740,14 @@ async function run() {
     const { slot, proof } = prior;
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
-    if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId, observed);
+    if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId,
+      observed, config.production.evaluationPlanDigest);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
   }
   if (mode === 'production') {
     const { release } = await client.reader('workbench_access');
     await checkPublishers(client, release, config.production.backupStorageId,
-      phase === 'apply' && !savedBaseline ? input.baseline : null);
+      phase === 'apply' && !savedBaseline ? input.baseline : null, config.production.evaluationPlanDigest);
   }
   return withJournal(config, mode, (state, persist) => phase === 'apply'
     ? apply(client, config, resolved, pkg, overlay, payload, state, persist)

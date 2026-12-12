@@ -96,6 +96,13 @@ export function mountCompanyReleaseEvaluation(app, {
   const planDigest = evaluationDigest(plan);
   const tokensEqual = (a, b) => timingSafeEqual(
     createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest());
+  async function loadAccess(principal) {
+    const base = await Access.load(db, principal, undefined, [ontology]);
+    const access = plan.organizationId ? base.forOrganization(plan.organizationId) : base;
+    requireEvaluation(access.principal.owner === plan.owner, 'EVALUATION_OWNER_MISMATCH');
+    access.requireWriteScope(access.principal.owner);
+    return access;
+  }
 
   async function publicationInputs(access, active, model, bundleDigest) {
     return db.withOwner(access.actorOwner, () => db.transaction(async tx => {
@@ -158,10 +165,7 @@ export function mountCompanyReleaseEvaluation(app, {
       const principal = await verifyToken(authorization.slice(7));
       requireEvaluation(principal.scopes.includes('ontology:read') && principal.scopes.includes('ontology:write'),
         'EVALUATION_SCOPE_DENIED');
-      const baseAccess = await Access.load(db, principal, undefined, [ontology]);
-      const access = plan.organizationId ? baseAccess.forOrganization(plan.organizationId) : baseAccess;
-      requireEvaluation(access.principal.owner === plan.owner, 'EVALUATION_OWNER_MISMATCH');
-      access.requireWriteScope(access.principal.owner);
+      const access = await loadAccess(principal);
       const active = await host.metadata.active(ontology);
       const base = { protocol, activeRelease: active.release, runtimeId, planDigest,
         implementationDigest: evidence.implementationDigest, definitionDigest: evidence.definitionDigest };
@@ -184,7 +188,9 @@ export function mountCompanyReleaseEvaluation(app, {
         report.checks.every(check => check.passed === true), 'STATIC_EVALUATION_FAILED');
       const evaluations = [];
       for (const { pin, trial } of suites) {
-        const result = await scenarios.trial(access, model, trial, active.release);
+        // Native trials track reads of temporary objects that disappear at each
+        // branch savepoint. Keep those separate from persistent evidence reads.
+        const result = await scenarios.trial(await loadAccess(principal), model, trial, active.release);
         const checks = verifyCompanyTrial(trial, result, release);
         evaluations.push({ ...pin, experimentDigest: result.experimentDigest, reportDigest: evaluationDigest(result), checks });
       }

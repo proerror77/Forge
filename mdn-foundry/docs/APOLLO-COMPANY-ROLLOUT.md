@@ -29,7 +29,7 @@
 
 当 MDNCompany 使用 `mdn-company-release-gate-v1` 和 `mdn-company-scenario-eval-suite-v1` 时，两套维护宿主各调用 `bindCompanyReleaseEvaluation`，并把返回的 capabilities 交给自己的 Foundry `createHostApp`。传入该宿主已加载的 installation、同份密封 manifest 的绝对路径、实际 db、引擎 `implementationDigest()` 和 `computeOntologyRuntimeId`。随后调用同一模块的 `mountCompanyReleaseEvaluation`，传入 host、返回的绑定证据、现有维护 Bearer 和验证器、该 installation 的 runtimeId，以及该引擎导出的 Access、CandidateBundles、Objects、ObjectSets 和 ScenarioEvaluations。只在已授权的公司回环维护宿主挂载。
 
-部署者从私有审批配置传入评估计划 `{owner,customerId,organizationId?,dataBasis:"current-projection",suites:[{name,id,revision,trialDigest,setId,setRevision,setDigest}]}`。两项必须分别固定经营计划和 SEO/GEO 的已审查保存套件。trialDigest 是数据库中保存的 body 的 `evaluationDigest`，setDigest 是该 Object Set 的 expression 摘要。批准前检查套件时钟、预期断言、数据范围和候选/回补行为。签名归档不能修改这个计划或提供维护宿主代码。
+部署者从私有审批配置传入评估计划 `{owner,customerId,organizationId?,dataBasis:"current-projection",suites:[{name,id,revision,trialDigest,setId,setRevision,setDigest}]}`。两项必须分别固定经营计划和 SEO/GEO 的已审查保存套件。trialDigest 是数据库中保存的 body 的 `evaluationDigest`，setDigest 是该 Object Set 的 expression 摘要。批准前检查套件时钟、预期断言、数据范围和候选/回补行为。把两宿主共同使用的计划摘要写入运行器私有配置的 `production.evaluationPlanDigest`，初次执行和后续恢复都须匹配该摘要。签名归档不能修改这个计划或提供维护宿主代码。
 
 评估入口在实际准备发布上读取对应 bundle、按该宿主的实现执行静态评估，核对套件原始内容、动态集合成员和证据修订，再运行 Foundry 的离线 Scenario trial。对每个分支核对 Action、业务断言的期望值和实际值、完整指标以及冲突状态。分支执行结束后复读范围与证据。runner 验证两套回执和当前包的摘要，再由原生接口写入两类 bundle attestation，最后重读原生 gate。Foundry activate 仍执行原生 release 评估。回补独立使用旧宿主和回补 bundle。原生回执只记录套件版本、结果摘要和检查，不记录客户输入。
 
