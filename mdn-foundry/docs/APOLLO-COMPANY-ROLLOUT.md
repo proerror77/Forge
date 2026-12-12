@@ -1,10 +1,12 @@
 # MDNCompany Apollo 隔离发布入口
 
-`deploy/mdn-company-apollo-rollout.mjs` 接受 `preflight`、`apply`、`verify` 和 `restore`。把 Apollo 提供的 `mdn-company-rollout-v1` JSON 写到标准输入，每次调用返回一行 JSON。入口需要 Node.js 22.22.3 以及 Foundry #108 的对齐、回补接口。此版本需要显式隔离配置，尚未用于生产。
+`deploy/mdn-company-apollo-rollout.mjs` 接受 `preflight`、`apply`、`verify` 和 `restore`。把 Apollo 提供的 `mdn-company-rollout-v1` JSON 写到标准输入，每次调用返回一行 JSON。入口需要 Node.js 22.22.3 以及 Foundry #108 的对齐、回补接口。隔离使用已有的 isolated 配置。生产使用经操作者批准的独立模式，并把归档摘要与原基线钉在私有配置中。
 
 ## 文件和配置
 
-- 配置 `mdn-company-apollo-rollout.config.json` 与部署者安装的可执行文件同目录。提供 `protocol`、`isolated:true`、`target`、`identity`、`residentOrigin`、`omcpOrigin`、`previousMaintenanceOrigin`、`candidateMaintenanceOrigin`、`maintenanceOrigin`。OMCP 可使用同一个 resident 上游。维护 origin 必须为独立回环监听，候选和旧绑定各用一个宿主。独立读取可复用其中一个维护宿主。
+- 配置 `mdn-company-apollo-rollout.config.json` 与部署者安装的可执行文件同目录。提供 `protocol`、`target`、`identity`、`residentOrigin`、`omcpOrigin`、`previousMaintenanceOrigin`、`candidateMaintenanceOrigin`、`maintenanceOrigin`。OMCP 可使用同一个 resident 上游。维护 origin 必须为独立回环监听，候选和旧绑定各用一个宿主。独立读取可复用其中一个维护宿主。
+- 隔离模式继续使用 `isolated:true`。生产设置 `mode:"production"`，不设置 `isolated`。生产目录、配置与凭据文件须由当前运行账户独占访问。主机审批文件不进入归档。
+- 生产配置增加 `production:{archiveDigest,backup:{path,sha256},baseline:{workshop,resident}}`。archiveDigest 是经 Apollo 验签的完整归档 SHA。backup 指向已有隔离恢复验证的本地回执文件与 SHA。baseline 是已批准的 Workshop 和 resident 实际读回，保留两个不同的发布指针。生产入口验证这些值，然后保留既有实际读回、对齐和恢复守卫。首次申请需匹配批准的原基线，已提交 rollout 按持久日志继续核验原审批。隔离日志不可接到生产模式。
 - 通过 `residentTokenFile`、`omcpTokenFile` 和可选 `maintenanceTokenFile` 指向本地凭据文件。维护宿主以现有 owner 作用域执行，通过 Foundry 的 catalog 授权提交发布。先应用存储 expand。正式 resident 仍在重启前校验安装定义和运行时绑定。
 - 配置绝对路径 `previousSlot`、`activeSlot`、`stateDirectory` 和 `restartCommand`。状态目录权限为 0700。部署者安装的重启命令接收已核对的版本目录，须按该目录加载 resident、OMCP 及同步副本并保留原有启动校验。运行器只写入每个 digest 的版本目录和本地日志，并切换 `activeSlot` 符号链接。实际进程读回仍需通过。归档内没有可供运行器执行的启动命令。
 - Apollo 签名覆盖候选 Solution、实现文件、运行时归档及 `alignmentProof:{file,sha256,packageDigest,rollbackRuntimeId,implementationSha256}`。运行器收到的 ABI 把 `file` 转成绝对 `path`，把 `implementationSha256` 传作 `implementationDigest`。原证明是只含 resident 定义和客户参数的 sealed Solution。原 overlay 的字节摘要进入运行时文件，后续对照原 Workshop 收据的 overlay digest。

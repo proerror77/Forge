@@ -44,6 +44,38 @@ function token(path) {
   return value;
 }
 
+function requirePrivatePath(path, directory = false) {
+  const info = lstatSync(absolute(path));
+  requireCondition((directory ? info.isDirectory() : info.isFile()) &&
+    info.uid === process.getuid() && (info.mode & 0o077) === 0, 'PRODUCTION_CONFIG_NOT_PRIVATE');
+}
+
+function checkDeploymentMode(config, configPath) {
+  const isolated = config.isolated === true && config.mode === undefined && config.production === undefined;
+  const production = config.mode === 'production' && config.isolated === undefined;
+  requireCondition(isolated || production, 'CONFIGURED_DEPLOYMENT_MODE_MISMATCH');
+  if (!production) return 'isolated';
+
+  requirePrivatePath(dirname(configPath), true);
+  requirePrivatePath(configPath);
+  for (const tokenPath of [config.residentTokenFile, config.omcpTokenFile, config.maintenanceTokenFile].filter(Boolean)) {
+    requirePrivatePath(tokenPath);
+  }
+  const approval = config.production;
+  requireCondition(approval?.archiveDigest === input.digest, 'PRODUCTION_ARCHIVE_NOT_APPROVED');
+  requireCondition(approval.backup && hex.test(approval.backup.sha256), 'PRODUCTION_BACKUP_RECEIPT_REQUIRED');
+  requirePrivatePath(approval.backup.path);
+  requireCondition(sha(approval.backup.path) === approval.backup.sha256, 'PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  return 'production';
+}
+
+function checkProductionBaseline(config, baseline) {
+  const approved = config.production.baseline;
+  requireCondition(approved?.workshop && approved.resident && baseline?.workshop && baseline.resident &&
+    isDeepStrictEqual(approved.workshop, baseline.workshop) &&
+    isDeepStrictEqual(approved.resident, baseline.resident), 'PRODUCTION_BASELINE_NOT_APPROVED');
+}
+
 function checkCandidate({ identity, expected, packagePath, implementationPath, overlayPath, runtimePath }) {
   requireCondition(identity.solutionId === solution && identity.ontologyId === ontology &&
     typeof identity.customerId === 'string' && typeof identity.owner === 'string' && uuid.test(identity.installationId),
@@ -512,7 +544,7 @@ async function protectCandidate(client, expected) {
   throw new Error('FOUNDRY_ROLLBACK_CONFLICT');
 }
 
-async function withJournal(config, execute) {
+async function withJournal(config, mode, execute) {
   const path = absolute(config.stateDirectory);
   requireCondition(realpathSync(path) === path, 'INVALID_STATE_DIRECTORY');
   const { DatabaseSync } = await import('node:sqlite');
@@ -520,13 +552,15 @@ async function withJournal(config, execute) {
   try {
     try { lock.exec('BEGIN IMMEDIATE'); } catch { throw new Error('ROLLOUT_LOCK_BUSY'); }
     const journalPath = join(path, input.digest + '.json');
-    const saved = existsSync(journalPath) ? json(journalPath) : { identity: input.identity, target: input.target, expected: input.expected, alignmentProof: input.alignmentProof && {
+    const saved = existsSync(journalPath) ? json(journalPath) : { mode, identity: input.identity, target: input.target, expected: input.expected, alignmentProof: input.alignmentProof && {
       sha256: input.alignmentProof.sha256, packageDigest: input.alignmentProof.packageDigest,
       rollbackRuntimeId: input.alignmentProof.rollbackRuntimeId, implementationDigest: input.alignmentProof.implementationDigest,
     } };
     requireCondition(saved.target === input.target && isDeepStrictEqual(saved.identity, input.identity) &&
       isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
       Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value), 'JOURNAL_IDENTITY_MISMATCH');
+    requireCondition((saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
+    if (mode === 'production') checkProductionBaseline(config, saved.baseline ?? input.baseline);
     return await execute(saved, () => writeJournal(journalPath, saved));
   } finally { lock.close(); }
 }
@@ -536,9 +570,11 @@ async function run() {
   requireCondition(input.protocol === protocol && hex.test(input.digest) && typeof input.rollback === 'boolean',
     'INVALID_PROTOCOL_ENVELOPE');
   const executable = realpathSync(fileURLToPath(import.meta.url));
-  const config = json(resolve(dirname(executable), 'mdn-company-apollo-rollout.config.json'));
-  requireCondition(config.protocol === protocol && config.isolated === true && config.target === input.target &&
+  const configPath = resolve(dirname(executable), 'mdn-company-apollo-rollout.config.json');
+  const config = json(configPath);
+  requireCondition(config.protocol === protocol && config.target === input.target &&
     isDeepStrictEqual(config.identity, input.identity), 'CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+  const mode = checkDeploymentMode(config, configPath);
 
   requireCondition(['preflight', 'verify', 'apply', 'restore'].includes(phase), 'INVALID_ROLLOUT_PHASE');
   requireCondition(phase !== 'apply' || !input.rollback, 'USE_GUARDED_RESTORE');
@@ -546,9 +582,15 @@ async function run() {
   const { pkg, overlay } = checkCandidate(input);
   const payload = runtimePayload(config, pkg);
   const journalPath = join(config.stateDirectory, input.digest + '.json');
-  const savedBaseline = (phase === 'apply' || phase === 'restore') && existsSync(journalPath)
-    ? json(journalPath).baseline
-    : undefined;
+  const saved = existsSync(journalPath) ? json(journalPath) : undefined;
+  requireCondition(!saved || (saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
+  const savedBaseline = (phase === 'apply' || phase === 'restore') ? saved?.baseline : undefined;
+  if (mode === 'production') {
+    // Verification after activation may observe the successor, so use the journal's
+    // original approval. A first preflight must always match the current request.
+    const baseline = phase === 'preflight' ? input.baseline : saved?.baseline ?? input.baseline;
+    checkProductionBaseline(config, baseline);
+  }
   const prior = phase === 'preflight' || phase === 'apply' || savedBaseline
     ? checkPriorFiles(config, savedBaseline ?? input.baseline)
     : undefined;
@@ -569,7 +611,7 @@ async function run() {
     await checkMaintenance(client, observed, proof, overlay);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
   }
-  return withJournal(config, (state, persist) => phase === 'apply'
+  return withJournal(config, mode, (state, persist) => phase === 'apply'
     ? apply(client, config, resolved, pkg, overlay, payload, state, persist)
     : restore(client, config, state, persist));
 }

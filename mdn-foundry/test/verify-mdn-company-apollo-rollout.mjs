@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
 import { once } from 'node:events';
-import { copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -139,7 +139,7 @@ try {
     process.umask(previousUmask);
   }
   assert.equal((await stat(state)).mode & 0o777,0o700);
-  await Promise.all([mkdir(residentRoot),mkdir(join(oldSlot,'installation'),{recursive:true})]);
+  await Promise.all([mkdir(residentRoot,{mode:0o700}),mkdir(join(oldSlot,'installation'),{recursive:true})]);
   for(const file of ['installation.json','ontology.json','implementation.mjs']) {
     await copyFile(join(liveManifest,'..',file),join(oldSlot,'installation',file));
   }
@@ -271,7 +271,36 @@ try {
   assert.equal(baseline.resident.version,'0.8.1');
   const release={...payload,baseline};
   const unmigratedOrigin=baseSdk.testUrl;
-  const oldConfig=JSON.parse(await readFile(config,'utf8'));
+  const {isolated,...productionConfig}=JSON.parse(await readFile(config,'utf8'));
+  assert.equal(isolated,true);
+  const backupReceipt=join(residentRoot,'backup-verified.json');
+  await writeFile(backupReceipt,JSON.stringify({fixture:true,restore:'checked'}),{mode:0o600});
+  const approve=async request=>({...productionConfig,mode:'production',production:{
+    archiveDigest:request.digest,backup:{path:backupReceipt,sha256:await fileHash(backupReceipt)},
+    baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
+  }});
+  const oldConfig=await approve(release);
+  await writeJson(config,oldConfig);
+  await chmod(config,0o600);
+  requireResult(await run('preflight',{...release,target:'wrong-target'}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+  requireResult(await run('apply',{...release,identity:{...identity,owner:'wrong-owner'}}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+  requireResult(await run('apply',{...release,digest:hash('unapproved archive')}),2,'blocked','PRODUCTION_ARCHIVE_NOT_APPROVED');
+  const wrongBaseline={...release,baseline:{...baseline,resident:{...baseline.resident,release:hash('wrong live release')}}};
+  requireResult(await run('apply',wrongBaseline),2,'blocked','PRODUCTION_BASELINE_NOT_APPROVED');
+  await writeJson(config,{...oldConfig,isolated:true});
+  requireResult(await run('apply',release),2,'blocked','CONFIGURED_DEPLOYMENT_MODE_MISMATCH');
+  await writeJson(config,await approve(wrongBaseline));
+  requireResult(await run('preflight',wrongBaseline),2,'blocked','BASELINE_CHANGED_SINCE_APOLLO_READ');
+  await writeJson(config,oldConfig);
+  await chmod(config,0o644);
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_CONFIG_NOT_PRIVATE');
+  await chmod(config,0o600);
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...oldConfig.production.backup,sha256:hash('wrong backup')}}});
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  assert.deepEqual(await readdir(state),[]);
+  assert.equal((await independent.active()).release,actual.release);
+  assert.equal(restartCount,0);
+  assert.deepEqual(await reader.getSolutionInstallationAlignment(anchor.id),{alignment:null});
   await writeJson(config,{...oldConfig,maintenanceOrigin:unmigratedOrigin});
   const missingMigration=await run('preflight',{...release,maintenance:{origin:unmigratedOrigin}});
   assert.equal(missingMigration.code,2);
@@ -317,7 +346,7 @@ try {
   const active=await reader.getSolutionInstallation(applied.installationId);
   assert.equal(active.details.alignmentBundleDigest,applied.alignment.bundleDigest);
   assert.equal(active.details.baseInstallationId,anchor.id);
-  const verified=requireResult(await run('verify',release),0,'verified');
+  const verified=requireResult(await run('verify',{...release,baseline:await currentBaseline()}),0,'verified');
   assert.equal(verified.implementationDigest,expected.implementationDigest);
   assert.deepEqual(verified.alignment,applied.alignment);
   assert.equal(restartCount,2);
@@ -344,6 +373,7 @@ try {
   assert.deepEqual(restored,retried);
   assert.equal(restartCount,3);
   const second={...release,digest:hash('isolated archive 2'),baseline:await currentBaseline()};
+  await writeJson(config,await approve(second));
   const appliedAgain=requireResult(await run('apply',second),0,'applied');
   const current=await metadata.active();
   const event=ref('ScheduleEvent','isolated-new-schema-write');
@@ -370,7 +400,7 @@ try {
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
-    missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
+    productionNegativeCases:8,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
