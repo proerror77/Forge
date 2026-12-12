@@ -640,8 +640,11 @@ acceptance: try {
       // The approved case still exists at its pinned revision. Fresh native
       // evidence permits the existing digest to resume through the normal path.
       const retry = requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
-      assert.notEqual((await independent.active()).release,actual.release);
-      console.log(JSON.stringify({driftCase,rejected,retry,recoveredRelease:(await independent.active()).release},null,2));
+      const recoveredRelease = (await independent.active()).release;
+      assert.notEqual(recoveredRelease,actual.release);
+      const resumed = requireResult(await run('apply',release),0,'applied');
+      assert.equal(resumed.release,recoveredRelease);
+      console.log(JSON.stringify({driftCase,rejected,retry,resumed,recoveredRelease},null,2));
     } else {
       console.log(JSON.stringify({driftCase,rejected,activeRelease:actual.release},null,2));
     }
