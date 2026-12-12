@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { companyPublicationCatalogPrivileges, mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
+import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
 import { once } from 'node:events';
-import { copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -30,7 +32,7 @@ const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version
 const id = 'MDNCompany';
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
-const schema = 'eigos_alignment_'+randomUUID().replaceAll('-','');
+const schema = 'eigos_v030';
 const oldCore = base.implementationDigest(), newCore = head.implementationDigest();
 assert.notEqual(oldCore,newCore);
 const runtimeRole='runtime_'+randomUUID().replaceAll('-','').slice(0,15);
@@ -45,12 +47,21 @@ const omcpToken = 'synthetic-omcp-alignment-token';
 await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,role:'operator',ontologies:['company']}}}));
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
-const http = async (api, db, installation) => {
+let failCandidateGate = false;
+const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
-  const server = api.createHostApp(config,db,installation.assemble(db),id,async value => {
+  const app = api.createHostApp(config,db,installation.assemble(db),id,async value => {
     assert.equal(value,token);
-    return principal;
-  },undefined,opts).app.listen(0,'127.0.0.1');
+    return readOnly ? {...principal,scopes:['ontology:read']} : principal;
+  },undefined,opts).app;
+  mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
+  const server = createServer((req,res)=>{
+    if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
+      failCandidateGate=false;
+      req.resume();
+      res.writeHead(503,{'content-type':'application/json'}).end('{}');
+    } else app(req,res);
+  }).listen(0,'127.0.0.1');
   servers.push(server);
   await once(server,'listening');
   const testUrl='http://127.0.0.1:'+server.address().port;
@@ -99,18 +110,24 @@ try {
 
   const postgres = new head.Database(url,schema,headLive.runtimeId(newCore));
   pools.push(postgres);
+  const grantCatalog = async role => {
+    for (const [table, privileges] of Object.entries(companyPublicationCatalogPrivileges)) {
+      await baseDb.query(`GRANT ${privileges.join(', ')} ON ${baseDb.schema}.${table} TO ${role}`);
+    }
+  };
   if(process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1') {
     await base.installOwnerIsolation(baseDb);
     await baseDb.query(`CREATE ROLE ${runtimeRole} LOGIN NOINHERIT PASSWORD 'synthetic-only';
       CREATE ROLE ${catalogRole} NOLOGIN BYPASSRLS; GRANT ${catalogRole} TO ${runtimeRole};
       GRANT USAGE ON SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
-      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
-      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole}`);
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${baseDb.schema} TO ${runtimeRole};
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${baseDb.schema} TO ${runtimeRole}`);
   }
   const schemaChange = await head.upgradePublicationStorage(postgres);
   const useRoles = process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1';
   const tenantUrl = new URL(url);
   if(useRoles) {
+    await grantCatalog(catalogRole);
     tenantUrl.username = runtimeRole;
     process.env.FOUNDRY_CATALOG_ROLE=catalogRole;
   }
@@ -121,13 +138,22 @@ try {
   const rw = await head.Access.load(db,principal);
   const ro = await head.Access.load(read,principal);
   const metadata = new head.Metadata(db,id), independent = new head.Metadata(read,id);
+  const {rows:[catalogFlags]}=await baseDb.query(
+    'SELECT rolsuper,rolcanlogin FROM pg_roles WHERE rolname=$1',[catalogRole]);
+  assert.deepEqual(catalogFlags,{rolsuper:false,rolcanlogin:false});
+  const {rows:catalogAcl}=await baseDb.query(`SELECT table_name,privilege_type
+    FROM information_schema.table_privileges WHERE table_schema=$1 AND grantee=$2
+    ORDER BY table_name,privilege_type`,[db.rawSchema,catalogRole]);
+  const expectedAcl=Object.entries(companyPublicationCatalogPrivileges).flatMap(([table,privileges])=>
+    privileges.map(privilege=>[table,privilege].join(':'))).sort();
+  assert.deepEqual(catalogAcl.map(row=>[row.table_name,row.privilege_type].join(':')).sort(),expectedAcl);
   await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
   assert.equal(useRoles,true);
   assert.equal(schemaChange.mode,'online');
   const previousApi=await http(head,db,headLive), reader=previousApi;
   const candidateDb=new head.Database(tenantUrl.href,schema,headCandidate.runtimeId(newCore),undefined,useRoles);
   pools.push(candidateDb);
-  const candidateApi=await http(head,candidateDb,headCandidate);
+  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true});
   const residentRoot=join(fixture,'resident');
   const oldSlot=join(fixture,'old-slot');
   const state=join(fixture,'state');
@@ -139,7 +165,7 @@ try {
     process.umask(previousUmask);
   }
   assert.equal((await stat(state)).mode & 0o777,0o700);
-  await Promise.all([mkdir(residentRoot),mkdir(join(oldSlot,'installation'),{recursive:true})]);
+  await Promise.all([mkdir(residentRoot,{mode:0o700}),mkdir(join(oldSlot,'installation'),{recursive:true})]);
   for(const file of ['installation.json','ontology.json','implementation.mjs']) {
     await copyFile(join(liveManifest,'..',file),join(oldSlot,'installation',file));
   }
@@ -271,7 +297,144 @@ try {
   assert.equal(baseline.resident.version,'0.8.1');
   const release={...payload,baseline};
   const unmigratedOrigin=baseSdk.testUrl;
-  const oldConfig=JSON.parse(await readFile(config,'utf8'));
+  const {isolated,...productionConfig}=JSON.parse(await readFile(config,'utf8'));
+  assert.equal(isolated,true);
+  const approve=async request=>({...productionConfig,mode:'production',production:{
+    archiveDigest:request.digest,backup:await prepareBackup({fixture:residentRoot,db:read,target:request.target,identity,baseline:request.baseline}),
+    baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
+  }});
+  const oldConfig=await approve(release);
+  await writeJson(config,oldConfig);
+  await chmod(config,0o600);
+  requireResult(await run('preflight',{...release,target:'wrong-target'}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+  requireResult(await run('apply',{...release,identity:{...identity,owner:'wrong-owner'}}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
+  requireResult(await run('apply',{...release,digest:hash('unapproved archive')}),2,'blocked','PRODUCTION_ARCHIVE_NOT_APPROVED');
+  const wrongBaseline={...release,baseline:{...baseline,resident:{...baseline.resident,release:hash('wrong live release')}}};
+  requireResult(await run('apply',wrongBaseline),2,'blocked','PRODUCTION_BASELINE_NOT_APPROVED');
+  await writeJson(config,{...oldConfig,isolated:true});
+  requireResult(await run('apply',release),2,'blocked','CONFIGURED_DEPLOYMENT_MODE_MISMATCH');
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,
+    baseline:{workshop:wrongBaseline.baseline.workshop,resident:wrongBaseline.baseline.resident}}});
+  requireResult(await run('preflight',wrongBaseline),2,'blocked','PRODUCTION_BACKUP_RESTORE_MISMATCH');
+  await writeJson(config,oldConfig);
+  await chmod(config,0o644);
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_CONFIG_NOT_PRIVATE');
+  await chmod(config,0o600);
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...oldConfig.production.backup,sha256:hash('wrong backup')}}});
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  const goodBackup=oldConfig.production.backup;
+  const tamperReceipt=async (change, reason='PRODUCTION_BACKUP_RESTORE_MISMATCH')=>{
+    const receipt=await json(goodBackup.path);
+    change(receipt);
+    const path=join(residentRoot,randomUUID()+'.invalid-receipt');
+    await writeFile(path,JSON.stringify(receipt),{mode:0o600});
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...goodBackup,path,sha256:await fileHash(path)}}});
+    requireResult(await run('apply',release),2,'blocked',reason);
+  };
+  await tamperReceipt(r=>{r.restored.schema='eigos_personal_v100';});
+  await tamperReceipt(r=>{r.restored.resident.version='0.8.0';});
+  await tamperReceipt(r=>{r.restoreExitCode=1;});
+  await tamperReceipt(r=>{r.dumpSha256=hash('other dump');});
+  const unrelatedDump=join(residentRoot,'unrelated.pgdump');
+  await writeFile(unrelatedDump,'not the approved dump',{mode:0o600});
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...goodBackup,dumpPath:unrelatedDump}}});
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_BACKUP_DUMP_MISMATCH');
+  const readingOnly=await http(head,db,headLive,{readOnly:true});
+  await writeJson(config,{...oldConfig,previousMaintenanceOrigin:readingOnly.testUrl});
+  requireResult(await run('apply',release),2,'blocked','MAINTENANCE_PUBLISH_PERMISSION_DENIED');
+  const noCatalog=await http(head,candidateDb,headCandidate,{catalog:'invalid_catalog_role'});
+  await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:noCatalog.testUrl});
+  requireResult(await run('apply',release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+  const installationsBeforeProbe=await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  });
+  const missingInsertRole='minus_insert_'+randomUUID().replaceAll('-','').slice(0,15);
+  const restrictedRole='single_rls_'+randomUUID().replaceAll('-','').slice(0,15);
+  await baseDb.query(`CREATE ROLE ${missingInsertRole} NOLOGIN BYPASSRLS;
+    CREATE ROLE ${restrictedRole} NOLOGIN NOBYPASSRLS;
+    GRANT ${missingInsertRole},${restrictedRole} TO ${runtimeRole};
+    GRANT USAGE ON SCHEMA ${db.schema} TO ${missingInsertRole},${restrictedRole};
+    GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${db.schema} TO ${missingInsertRole},${restrictedRole};
+    REVOKE INSERT ON ${db.schema}.ontology FROM ${missingInsertRole}`);
+  const catalogCases=[];
+  async function expectCatalogDenial(catalog, expected) {
+    const scope=await db.transaction(async tx=>{
+      await db.query('SET TRANSACTION READ ONLY',[],tx);
+      await db.query(`SET LOCAL ROLE "${catalog}"`,[],tx);
+      return (await db.query(`SELECT current_user AS role,
+        has_table_privilege(current_user,$1,'INSERT') AS insert,
+        row_security_active($2::regclass) AS objects,
+        row_security_active($3::regclass) AS installations,
+        row_security_active($4::regclass) AS alignments`,[
+        ...['ontology','objects','solution_installations','solution_installation_alignments'].map(t=>db.schema+'.'+t),
+      ],tx)).rows[0];
+    });
+    assert.deepEqual(scope,{role:catalog,...expected});
+    for(const [slot,handle,installation] of [['previous',db,headLive],['candidate',candidateDb,headCandidate]]) {
+      const denied=await http(head,handle,installation,{catalog});
+      const response=await fetch(denied.testUrl+'/forge-rollout/catalog-access',{headers:{authorization:'Bearer '+token}});
+      assert.equal(response.status,200);
+      const probe=await response.json();
+      assert.equal(probe.release,actual.release);
+      assert.equal(probe.authorized,false);
+      await writeJson(config,{...oldConfig,[slot+'MaintenanceOrigin']:denied.testUrl});
+      for(const phase of ['preflight','apply']) {
+        requireResult(await run(phase,release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+      }
+      catalogCases.push({slot,scope,blockedPhases:['preflight','apply']});
+    }
+  }
+  await expectCatalogDenial(missingInsertRole,{insert:false,objects:false,installations:false,alignments:false});
+  for(const restricted of ['solution_installations','solution_installation_alignments']) {
+    const other=restricted==='solution_installations'?'solution_installation_alignments':'solution_installations';
+    // The fixture owner is exempt from RLS on just these two tables. All
+    // policies remain enabled, and the checked receipt table stays restricted.
+    await baseDb.query(`ALTER TABLE ${db.schema}.objects OWNER TO ${restrictedRole};
+      ALTER TABLE ${db.schema}.${other} OWNER TO ${restrictedRole}`);
+    try {
+      await expectCatalogDenial(restrictedRole,{insert:true,objects:false,
+        installations:restricted==='solution_installations',alignments:restricted==='solution_installation_alignments'});
+    } finally {
+      await baseDb.query(`ALTER TABLE ${db.schema}.objects OWNER TO postgres;
+        ALTER TABLE ${db.schema}.${other} OWNER TO postgres`);
+    }
+  }
+  const queueCatalog='without_queue_'+randomUUID().replaceAll('-','').slice(0,15);
+  await baseDb.query(`CREATE ROLE ${queueCatalog} NOLOGIN BYPASSRLS;
+    GRANT ${queueCatalog} TO ${runtimeRole};
+    GRANT USAGE ON SCHEMA ${db.schema} TO ${queueCatalog}`);
+  await grantCatalog(queueCatalog);
+  const queueCatalogCases=[];
+  for (const table of ['tasks','index_transactions','workflow_runs']) {
+    await baseDb.query(`REVOKE SELECT ON ${db.schema}.${table} FROM ${queueCatalog}`);
+    try {
+      const {role,actual}=await db.transaction(async tx=>{
+        await db.query('SET TRANSACTION READ ONLY',[],tx);
+        await db.query(`SET LOCAL ROLE "${queueCatalog}"`,[],tx);
+        return (await db.query(`SELECT current_user AS role,
+          has_table_privilege(current_user,$1,'SELECT') AS actual`,[db.schema+'.'+table],tx)).rows[0];
+      });
+      assert.equal(role,queueCatalog);
+      assert.equal(actual,false);
+      for(const [slot,handle,installation] of [['previous',db,headLive],['candidate',candidateDb,headCandidate]]) {
+        const host=await http(head,handle,installation,{catalog:queueCatalog});
+        await writeJson(config,{...oldConfig,[slot+'MaintenanceOrigin']:host.testUrl});
+        for (const phase of ['preflight','apply']) {
+          requireResult(await run(phase,release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+        }
+        queueCatalogCases.push({table,slot,blockedPhases:['preflight','apply']});
+      }
+    } finally {
+      await baseDb.query(`GRANT SELECT ON ${db.schema}.${table} TO ${queueCatalog}`);
+    }
+  }
+  assert.deepEqual(await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  }),installationsBeforeProbe);
+  assert.deepEqual(await readdir(state),[]);
+  assert.equal((await independent.active()).release,actual.release);
+  assert.equal(restartCount,0);
+  assert.deepEqual(await reader.getSolutionInstallationAlignment(anchor.id),{alignment:null});
   await writeJson(config,{...oldConfig,maintenanceOrigin:unmigratedOrigin});
   const missingMigration=await run('preflight',{...release,maintenance:{origin:unmigratedOrigin}});
   assert.equal(missingMigration.code,2);
@@ -311,13 +474,34 @@ try {
   }),beforeInvalidDefinition);
   assert.equal((await independent.active()).release,actual.release);
   await writeFile(previousOntology,baselineBytes);
+  failCandidateGate=true;
+  requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
+  const journalPath=join(state,release.digest+'.json');
+  const journalBefore=await readFile(journalPath,'utf8');
+  const receiptsBefore=await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId});
+  const unknownSlot=join(fixture,'unknown-slot');
+  await mkdir(unknownSlot);
+  await unlink(activeSlot);
+  await symlink(unknownSlot,activeSlot);
+  requireResult(await run('apply',release),2,'blocked','RUNTIME_POINTER_CHANGED');
+  assert.equal(await readFile(journalPath,'utf8'),journalBefore);
+  assert.deepEqual(await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId}),receiptsBefore);
+  assert.equal((await independent.active()).release,actual.release);
+  assert.equal(restartCount,0);
+  await unlink(activeSlot);
+  await symlink(oldSlot,activeSlot);
   const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
+  // Model an interruption after database activation but before pointer replacement.
+  await unlink(activeSlot);
+  await symlink(oldSlot,activeSlot);
+
   const applied=requireResult(await run('apply',release),0,'applied');
   assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
   const active=await reader.getSolutionInstallation(applied.installationId);
+  const upgradeProjection=(await independent.active()).projection===actual.projection?'in-place':'rebuilt';
   assert.equal(active.details.alignmentBundleDigest,applied.alignment.bundleDigest);
   assert.equal(active.details.baseInstallationId,anchor.id);
-  const verified=requireResult(await run('verify',release),0,'verified');
+  const verified=requireResult(await run('verify',{...release,baseline:await currentBaseline()}),0,'verified');
   assert.equal(verified.implementationDigest,expected.implementationDigest);
   assert.deepEqual(verified.alignment,applied.alignment);
   assert.equal(restartCount,2);
@@ -338,12 +522,15 @@ try {
   assert.equal(restored.rollback.targetInstallationId,anchor.id);
   assert.notEqual(restored.installationId,anchor.id);
   assert.equal((await independent.active()).release,restored.release);
+  const recoveryRebuiltProjection=(await independent.active()).projection!==(await independent.get(applied.release)).projection;
+  assert.equal(recoveryRebuiltProjection,true);
   assert.equal((await gatewayHealth()).ontologies.company.version,'0.8.1');
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   const retried=requireResult(await run('restore',release),0,'restored');
   assert.deepEqual(restored,retried);
   assert.equal(restartCount,3);
   const second={...release,digest:hash('isolated archive 2'),baseline:await currentBaseline()};
+  await writeJson(config,await approve(second));
   const appliedAgain=requireResult(await run('apply',second),0,'applied');
   const current=await metadata.active();
   const event=ref('ScheduleEvent','isolated-new-schema-write');
@@ -369,8 +556,16 @@ try {
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
+  const beforeInPlace=await independent.active();
+  const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
+  assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
+  const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
+  assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
+  assert.equal((await independent.active()).projection,beforeInPlace.projection);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
-    missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
+    catalogLeastPrivilege:{tableGrants:catalogAcl.length,superuser:false,canLogin:false,upgradeProjection,recoveryRebuiltProjection,
+      nativeInPlaceActivated:inPlace.ontologyRelease},
+    productionNegativeCases:15,catalogCases,queueCatalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
