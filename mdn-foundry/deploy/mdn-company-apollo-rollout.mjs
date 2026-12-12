@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -50,7 +50,7 @@ function requirePrivatePath(path, directory = false) {
     info.uid === process.getuid() && (info.mode & 0o077) === 0, 'PRODUCTION_CONFIG_NOT_PRIVATE');
 }
 
-function checkDeploymentMode(config, configPath) {
+async function checkDeploymentMode(config, configPath) {
   const isolated = config.isolated === true && config.mode === undefined && config.production === undefined;
   const production = config.mode === 'production' && config.isolated === undefined;
   requireCondition(isolated || production, 'CONFIGURED_DEPLOYMENT_MODE_MISMATCH');
@@ -63,9 +63,28 @@ function checkDeploymentMode(config, configPath) {
   }
   const approval = config.production;
   requireCondition(approval?.archiveDigest === input.digest, 'PRODUCTION_ARCHIVE_NOT_APPROVED');
-  requireCondition(approval.backup && hex.test(approval.backup.sha256), 'PRODUCTION_BACKUP_RECEIPT_REQUIRED');
-  requirePrivatePath(approval.backup.path);
-  requireCondition(sha(approval.backup.path) === approval.backup.sha256, 'PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  const backup = approval.backup;
+  requireCondition(backup && hex.test(backup.sha256) && hex.test(backup.manifestSha256), 'PRODUCTION_BACKUP_RECEIPT_REQUIRED');
+  for (const path of [backup.path, backup.manifestPath, backup.dumpPath]) requirePrivatePath(path);
+  requireCondition(sha(backup.path) === backup.sha256 && sha(backup.manifestPath) === backup.manifestSha256,
+    'PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  const manifest = json(backup.manifestPath);
+  const receipt = json(backup.path);
+  requireCondition(manifest.format === 'mdn-company-schema-backup-v1' &&
+    receipt.format === 'mdn-company-backup-restore-v1' && manifest.target === config.target &&
+    manifest.schema === 'eigos_v030' && manifest.installationId === config.identity.installationId &&
+    isDeepStrictEqual(manifest.baseline, approval.baseline) && uuid.test(manifest.storageId) &&
+    receipt.restoreExitCode === 0 && receipt.manifestSha256 === backup.manifestSha256 &&
+    hex.test(manifest.dumpSha256) && receipt.dumpSha256 === manifest.dumpSha256 &&
+    receipt.restored?.schema === manifest.schema && receipt.restored.storageId === manifest.storageId &&
+    receipt.restored.anchorId === config.identity.installationId &&
+    isDeepStrictEqual(receipt.restored.workshop, manifest.baseline.workshop) &&
+    isDeepStrictEqual(receipt.restored.resident, manifest.baseline.resident),
+  'PRODUCTION_BACKUP_RESTORE_MISMATCH');
+  const dumpHash = createHash('sha256');
+  for await (const chunk of createReadStream(backup.dumpPath)) dumpHash.update(chunk);
+  requireCondition(dumpHash.digest('hex') === manifest.dumpSha256, 'PRODUCTION_BACKUP_DUMP_MISMATCH');
+  config.production.backupStorageId = manifest.storageId;
   return 'production';
 }
 
@@ -124,9 +143,11 @@ function api(config, identity) {
   function maintenance(path, bearer = residentToken) {
     const base = origin(path);
     requireCondition(base !== resident && base !== omcp, 'MAINTENANCE_ORIGIN_MUST_BE_INDEPENDENT');
-    return (name, values = {}) => request(base, '/ontology/services/' + name, bearer, {
+    const service = (name, values = {}) => request(base, '/ontology/services/' + name, bearer, {
       ...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId }),
     });
+    service.catalog = () => request(base, '/forge-rollout/catalog-access', bearer);
+    return service;
   }
   const previous = maintenance(config.previousMaintenanceOrigin);
   const candidate = maintenance(config.candidateMaintenanceOrigin);
@@ -297,6 +318,29 @@ async function switchRuntime(config, from, to) {
 
 const receiptContains = (row, id, release, bundle) =>
   row.id === id && row.ontologyRelease === release && row.bundleDigest === bundle;
+const candidateSlot = config => join(realpathSync(absolute(config.stateDirectory)), input.digest);
+
+async function assertPhaseState(client, config, receipt, activeRelease, slots) {
+  const [installed, ...readbacks] = await Promise.all([
+    client.installed(),
+    ...[client.reader, client.previous, client.candidate].map(service => service('workbench_access')),
+  ]);
+  requireCondition(receiptContains(installed, receipt.id, receipt.release, receipt.bundle ?? receipt.bundleDigest) &&
+    readbacks.every(result => result.ontology === ontology && result.release === activeRelease),
+  'FOUNDRY_INSTALLATION_CHANGED');
+  requireCondition(slots.includes(realpathSync(absolute(config.activeSlot))), 'RUNTIME_POINTER_CHANGED');
+}
+
+async function checkPublishers(client, activeRelease, storageId) {
+  for (const service of [client.previous, client.candidate]) {
+    const [access, catalog] = await Promise.all([service('workbench_access'), service.catalog()]);
+    requireCondition(access.ontology === ontology && access.release === activeRelease && access.role === 'admin' &&
+      access.canAuthorWorkflows === true && access.canPublishWorkflows === true, 'MAINTENANCE_PUBLISH_PERMISSION_DENIED');
+    requireCondition(catalog.protocol === 'mdn-company-catalog-access-v1' && catalog.ontology === ontology &&
+      catalog.release === activeRelease && catalog.storageId === storageId && catalog.authorized === true,
+    'MAINTENANCE_CATALOG_PERMISSION_DENIED');
+  }
+}
 const expectGate = async (service, digest) => {
   const gate = await service('evaluate_bundle_gate', { bundleDigest: digest });
   requireCondition(gate.passed === true && gate.bundleDigest === digest, 'FOUNDRY_GATE_BLOCKED');
@@ -406,6 +450,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const { slot, proof } = checkPriorFiles(config, observed);
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
+    if (config.mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId);
     state.baseline = observed;
     state.previousSlot = slot;
     state.previousFiles = previousSlotDigests(config, slot);
@@ -414,8 +459,14 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     checkPriorFiles(config, state.baseline);
   }
   const base = state.baseline;
-  const slot = stageSlot(realpathSync(absolute(config.stateDirectory)), payload.files);
+  const staged = candidateSlot(config);
   let installed = await client.installed();
+  const activeCandidate = state.candidate && receiptContains(installed, state.candidate.id, state.candidate.release, state.candidate.bundle);
+  const required = activeCandidate ? state.candidate : base.workshop;
+  const activeRelease = activeCandidate ? state.candidate.release : base.resident.release;
+  await assertPhaseState(client, config, required, activeRelease, activeCandidate ? [state.previousSlot, staged] : [state.previousSlot]);
+  if (config.mode === 'production') await checkPublishers(client, activeRelease, config.production.backupStorageId);
+  const slot = stageSlot(realpathSync(absolute(config.stateDirectory)), payload.files);
   if (!state.candidate) {
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
       'FOUNDRY_INSTALLATION_CHANGED');
@@ -435,6 +486,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
         alignment.definitionDigest === base.resident.definitionDigest && alignment.packageDigest === input.alignmentProof.packageDigest &&
         hex.test(alignment.bundleDigest), 'ALIGNMENT_READBACK_MISMATCH');
     }
+    await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
     const prepared = await client.candidate('prepare_solution_upgrade', { package: pkg, overlay });
     requireCondition(prepared.installation.details?.baseInstallationId === base.workshop.id &&
       (alignment === undefined || prepared.installation.details.alignmentBundleDigest === alignment.bundleDigest),
@@ -448,6 +500,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     requireCondition(receiptContains(installed, base.workshop.id, base.workshop.release, base.workshop.bundleDigest),
       'FOUNDRY_INSTALLATION_CHANGED');
     await expectGate(client.candidate, expected.bundle);
+    await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
     await client.candidate('activate_solution_upgrade', { installationId: expected.id });
     installed = await client.installed();
   }
@@ -459,7 +512,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     found = await verify(client, config, resolved, payload.files).catch(() => undefined);
   }
   if (!found) {
-    await assertOwnedPublication(client, expected);
+    await assertPhaseState(client, config, expected, expected.release, [state.previousSlot, slot]);
     await switchRuntime(config, state.previousSlot, slot);
     found = await verify(client, config, resolved, payload.files);
   }
@@ -473,6 +526,11 @@ async function restore(client, config, state, persist) {
   const expected = state.candidate;
   let installed = await client.installed();
   if (state.protectedConflict === true) return protectCandidate(client, expected);
+  const slots = [state.previousSlot, candidateSlot(config)];
+  const activeRecovery = state.recovery && receiptContains(installed, state.recovery.id, state.recovery.release, state.recovery.bundle);
+  const current = activeRecovery ? state.recovery : expected;
+  await assertPhaseState(client, config, current, current.release, slots);
+  if (config.mode === 'production') await checkPublishers(client, current.release, config.production.backupStorageId);
   requireCondition(isDeepStrictEqual(state.previousFiles, previousSlotDigests(config, state.previousSlot)),
     'PREVIOUS_RUNTIME_FILE_MISMATCH');
   if (!state.recovery) {
@@ -498,6 +556,7 @@ async function restore(client, config, state, persist) {
   if (!receiptContains(installed, recovered.id, recovered.release, recovered.bundle)) {
     requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
     await expectGate(client.previous, recovered.bundle);
+    await assertPhaseState(client, config, expected, expected.release, slots);
     try {
       await client.previous('activate_solution_upgrade', { installationId: recovered.id });
     } catch (error) {
@@ -512,10 +571,9 @@ async function restore(client, config, state, persist) {
   requireCondition(receiptContains(installed, recovered.id, recovered.release, recovered.bundle) &&
     installed.details?.baseInstallationId === expected.id &&
     installed.details?.rollback?.request?.targetRelease === state.baseline.resident.release, 'ROLLBACK_LINEAGE_MISMATCH');
-  const candidateSlot = join(realpathSync(absolute(config.stateDirectory)), input.digest);
-  await assertOwnedPublication(client, recovered);
+  await assertPhaseState(client, config, recovered, recovered.release, slots);
   if (realpathSync(config.activeSlot) !== state.previousSlot || state.rollbackVerified !== true) {
-    await switchRuntime(config, candidateSlot, state.previousSlot);
+    await switchRuntime(config, candidateSlot(config), state.previousSlot);
   }
   observed = await client.readback();
   requireCondition(observed.workshop.id === recovered.id && observed.resident.release === recovered.release &&
@@ -574,7 +632,7 @@ async function run() {
   const config = json(configPath);
   requireCondition(config.protocol === protocol && config.target === input.target &&
     isDeepStrictEqual(config.identity, input.identity), 'CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
-  const mode = checkDeploymentMode(config, configPath);
+  const mode = await checkDeploymentMode(config, configPath);
 
   requireCondition(['preflight', 'verify', 'apply', 'restore'].includes(phase), 'INVALID_ROLLOUT_PHASE');
   requireCondition(phase !== 'apply' || !input.rollback, 'USE_GUARDED_RESTORE');
@@ -609,7 +667,12 @@ async function run() {
     const { slot, proof } = prior;
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
+    if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production.backupStorageId);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
+  }
+  if (mode === 'production') {
+    const { release } = await client.reader('workbench_access');
+    await checkPublishers(client, release, config.production.backupStorageId);
   }
   return withJournal(config, mode, (state, persist) => phase === 'apply'
     ? apply(client, config, resolved, pkg, overlay, payload, state, persist)

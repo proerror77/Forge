@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
+import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
 import { once } from 'node:events';
@@ -30,7 +32,7 @@ const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version
 const id = 'MDNCompany';
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
-const schema = 'eigos_alignment_'+randomUUID().replaceAll('-','');
+const schema = 'eigos_v030';
 const oldCore = base.implementationDigest(), newCore = head.implementationDigest();
 assert.notEqual(oldCore,newCore);
 const runtimeRole='runtime_'+randomUUID().replaceAll('-','').slice(0,15);
@@ -45,12 +47,21 @@ const omcpToken = 'synthetic-omcp-alignment-token';
 await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,role:'operator',ontologies:['company']}}}));
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
-const http = async (api, db, installation) => {
+let failCandidateGate = false;
+const http = async (api, db, installation, {readOnly=false, badCatalog=false, candidate=false}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
-  const server = api.createHostApp(config,db,installation.assemble(db),id,async value => {
+  const app = api.createHostApp(config,db,installation.assemble(db),id,async value => {
     assert.equal(value,token);
-    return principal;
-  },undefined,opts).app.listen(0,'127.0.0.1');
+    return readOnly ? {...principal,scopes:['ontology:read']} : principal;
+  },undefined,opts).app;
+  mountCompanyCatalogProbe(app,{db,token,catalogRole:badCatalog?'invalid_catalog_role':process.env.FOUNDRY_CATALOG_ROLE??null});
+  const server = createServer((req,res)=>{
+    if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
+      failCandidateGate=false;
+      req.resume();
+      res.writeHead(503,{'content-type':'application/json'}).end('{}');
+    } else app(req,res);
+  }).listen(0,'127.0.0.1');
   servers.push(server);
   await once(server,'listening');
   const testUrl='http://127.0.0.1:'+server.address().port;
@@ -127,7 +138,7 @@ try {
   const previousApi=await http(head,db,headLive), reader=previousApi;
   const candidateDb=new head.Database(tenantUrl.href,schema,headCandidate.runtimeId(newCore),undefined,useRoles);
   pools.push(candidateDb);
-  const candidateApi=await http(head,candidateDb,headCandidate);
+  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true});
   const residentRoot=join(fixture,'resident');
   const oldSlot=join(fixture,'old-slot');
   const state=join(fixture,'state');
@@ -273,10 +284,8 @@ try {
   const unmigratedOrigin=baseSdk.testUrl;
   const {isolated,...productionConfig}=JSON.parse(await readFile(config,'utf8'));
   assert.equal(isolated,true);
-  const backupReceipt=join(residentRoot,'backup-verified.json');
-  await writeFile(backupReceipt,JSON.stringify({fixture:true,restore:'checked'}),{mode:0o600});
   const approve=async request=>({...productionConfig,mode:'production',production:{
-    archiveDigest:request.digest,backup:{path:backupReceipt,sha256:await fileHash(backupReceipt)},
+    archiveDigest:request.digest,backup:await prepareBackup({fixture:residentRoot,db:read,target:request.target,identity,baseline:request.baseline}),
     baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
   }});
   const oldConfig=await approve(release);
@@ -289,14 +298,38 @@ try {
   requireResult(await run('apply',wrongBaseline),2,'blocked','PRODUCTION_BASELINE_NOT_APPROVED');
   await writeJson(config,{...oldConfig,isolated:true});
   requireResult(await run('apply',release),2,'blocked','CONFIGURED_DEPLOYMENT_MODE_MISMATCH');
-  await writeJson(config,await approve(wrongBaseline));
-  requireResult(await run('preflight',wrongBaseline),2,'blocked','BASELINE_CHANGED_SINCE_APOLLO_READ');
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,
+    baseline:{workshop:wrongBaseline.baseline.workshop,resident:wrongBaseline.baseline.resident}}});
+  requireResult(await run('preflight',wrongBaseline),2,'blocked','PRODUCTION_BACKUP_RESTORE_MISMATCH');
   await writeJson(config,oldConfig);
   await chmod(config,0o644);
   requireResult(await run('apply',release),2,'blocked','PRODUCTION_CONFIG_NOT_PRIVATE');
   await chmod(config,0o600);
   await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...oldConfig.production.backup,sha256:hash('wrong backup')}}});
   requireResult(await run('apply',release),2,'blocked','PRODUCTION_BACKUP_RECEIPT_MISMATCH');
+  const goodBackup=oldConfig.production.backup;
+  const tamperReceipt=async (change, reason='PRODUCTION_BACKUP_RESTORE_MISMATCH')=>{
+    const receipt=await json(goodBackup.path);
+    change(receipt);
+    const path=join(residentRoot,randomUUID()+'.invalid-receipt');
+    await writeFile(path,JSON.stringify(receipt),{mode:0o600});
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...goodBackup,path,sha256:await fileHash(path)}}});
+    requireResult(await run('apply',release),2,'blocked',reason);
+  };
+  await tamperReceipt(r=>{r.restored.schema='eigos_personal_v100';});
+  await tamperReceipt(r=>{r.restored.resident.version='0.8.0';});
+  await tamperReceipt(r=>{r.restoreExitCode=1;});
+  await tamperReceipt(r=>{r.dumpSha256=hash('other dump');});
+  const unrelatedDump=join(residentRoot,'unrelated.pgdump');
+  await writeFile(unrelatedDump,'not the approved dump',{mode:0o600});
+  await writeJson(config,{...oldConfig,production:{...oldConfig.production,backup:{...goodBackup,dumpPath:unrelatedDump}}});
+  requireResult(await run('apply',release),2,'blocked','PRODUCTION_BACKUP_DUMP_MISMATCH');
+  const readingOnly=await http(head,db,headLive,{readOnly:true});
+  await writeJson(config,{...oldConfig,previousMaintenanceOrigin:readingOnly.testUrl});
+  requireResult(await run('apply',release),2,'blocked','MAINTENANCE_PUBLISH_PERMISSION_DENIED');
+  const noCatalog=await http(head,candidateDb,headCandidate,{badCatalog:true});
+  await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:noCatalog.testUrl});
+  requireResult(await run('apply',release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
   assert.deepEqual(await readdir(state),[]);
   assert.equal((await independent.active()).release,actual.release);
   assert.equal(restartCount,0);
@@ -340,7 +373,27 @@ try {
   }),beforeInvalidDefinition);
   assert.equal((await independent.active()).release,actual.release);
   await writeFile(previousOntology,baselineBytes);
+  failCandidateGate=true;
+  requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
+  const journalPath=join(state,release.digest+'.json');
+  const journalBefore=await readFile(journalPath,'utf8');
+  const receiptsBefore=await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId});
+  const unknownSlot=join(fixture,'unknown-slot');
+  await mkdir(unknownSlot);
+  await unlink(activeSlot);
+  await symlink(unknownSlot,activeSlot);
+  requireResult(await run('apply',release),2,'blocked','RUNTIME_POINTER_CHANGED');
+  assert.equal(await readFile(journalPath,'utf8'),journalBefore);
+  assert.deepEqual(await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId}),receiptsBefore);
+  assert.equal((await independent.active()).release,actual.release);
+  assert.equal(restartCount,0);
+  await unlink(activeSlot);
+  await symlink(oldSlot,activeSlot);
   const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
+  // Model an interruption after database activation but before pointer replacement.
+  await unlink(activeSlot);
+  await symlink(oldSlot,activeSlot);
+
   const applied=requireResult(await run('apply',release),0,'applied');
   assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
   const active=await reader.getSolutionInstallation(applied.installationId);
@@ -400,7 +453,7 @@ try {
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
-    productionNegativeCases:8,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
+    productionNegativeCases:15,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
