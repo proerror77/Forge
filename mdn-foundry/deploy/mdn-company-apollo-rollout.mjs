@@ -403,10 +403,13 @@ async function expectGate(service, target, expected, activeRelease, approvedPlan
       result.staticChecks.length > 0 && result.staticChecks.every(check => check.passed === true) &&
       result.evaluations.length === 2 && result.evaluations.every(report =>
         hex.test(report.reportDigest) && hex.test(report.experimentDigest) &&
+        Array.isArray(report.caseInputDigests) && report.caseInputDigests.length > 0 &&
+        report.caseInputDigests.every(digest => hex.test(digest)) &&
         report.checks.length > 0 && report.checks.every(check => check.passed === true)),
     'FOUNDRY_EVALUATION_READBACK_MISMATCH');
-    const summary = { release: target.release, projectionFingerprint: result.projectionFingerprint, planDigest: result.planDigest,
-      implementationDigest: result.implementationDigest };
+    const summary = { activeRelease, release: target.release, projectionFingerprint: result.projectionFingerprint,
+      planDigest: result.planDigest, definitionDigest: result.definitionDigest,
+      implementationDigest: result.implementationDigest, runtimeId: result.runtimeId };
     const record = async (policy, evaluatorKind, checks, summary, evalSuiteDigest) => {
       const receipt = await service('record_bundle_evaluation', {
         bundleDigest, policy, evaluatorKind, passed: true, checks, summary,

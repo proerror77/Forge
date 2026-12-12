@@ -192,7 +192,8 @@ export function mountCompanyReleaseEvaluation(app, {
         // branch savepoint. Keep those separate from persistent evidence reads.
         const result = await scenarios.trial(await loadAccess(principal), model, trial, active.release);
         const checks = verifyCompanyTrial(trial, result, release);
-        evaluations.push({ ...pin, experimentDigest: result.experimentDigest, reportDigest: evaluationDigest(result), checks });
+        evaluations.push({ ...pin, experimentDigest: result.experimentDigest,
+          caseInputDigests: result.cases.map(item => item.inputDigest), reportDigest: evaluationDigest(result), checks });
       }
       await publicationInputs(access, active, model, bundleDigest);
       return res.json({ ...base, status: 'evaluated', release, bundleDigest,
