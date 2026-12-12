@@ -63,6 +63,7 @@ export function mountCompanyCatalogProbe(app, { db, token, catalogRole = null })
           privileges.map(privilege => [db.schema + '.' + table, privilege]));
         const { rows: [row] } = await db.query(`
           SELECT s.id::text AS "storageId", o.release,
+            (SELECT required_policy FROM ${db.schema}.release_evaluation_policy WHERE ontology=o.id) AS "releasePolicy",
             NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS checked(rel)
               WHERE row_security_active(to_regclass(rel))) AND
             (SELECT bool_and(coalesce(has_table_privilege(current_user, to_regclass(rel), privilege), false))

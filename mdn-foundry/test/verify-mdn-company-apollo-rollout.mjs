@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { companyPublicationCatalogPrivileges, mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
+import { bindCompanyReleaseEvaluation, evaluationDigest, mountCompanyReleaseEvaluation } from '../deploy/mdn-company-release-evaluation.mjs';
 import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
@@ -21,6 +22,9 @@ const modules = async root => Object.assign({}, ...await Promise.all([
 ].map(p => load(root,'packages/'+p+'.js')).concat(load(root,'apps/gateway/host.js'))));
 const base = await modules(oldEngine);
 const head = await modules(engine);
+const evaluationModules = Object.assign({}, ...await Promise.all([
+  'runtime/runtime-id', 'runtime/candidate-bundles', 'runtime/scenario-evaluation', 'runtime/object-sets',
+].map(path => load(engine, 'packages/' + path + '.js'))));
 const { OntologyClient, OntologyHttpError } = await load(sdkDist, 'packages/sdk/client.js').catch(() => load(sdkDist, 'client.js'));
 const json = async p => JSON.parse(await readFile(p,'utf8'));
 const [old, live, candidate, headLive, headCandidate, oldPkg, candidatePkg, overlay] = await Promise.all([
@@ -30,6 +34,9 @@ const [old, live, candidate, headLive, headCandidate, oldPkg, candidatePkg, over
 const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version:'0.8.1',description:'Verified isolated resident definition',
   ontologyPackage:await json(join(liveManifest,'../ontology.json')),parameters:oldPkg.parameters});
 const id = 'MDNCompany';
+const missingNativeEvidence = process.env.MDN_TEST_RELEASE_EVIDENCE_MISSING === '1';
+const guardedEvaluation = process.env.MDN_TEST_RELEASE_POLICY === '1';
+const driftCase = process.env.MDN_TEST_RELEASE_EVIDENCE_DRIFT;
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
 const schema = 'eigos_v030';
@@ -48,30 +55,51 @@ await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,rol
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
-const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false}={}) => {
+let failPreviousGate = false;
+let failUnknownRollback = false;
+const beforeActivation = {candidate:null, previous:null};
+const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
-  const app = api.createHostApp(config,db,installation.assemble(db),id,async value => {
+  const verifyToken = async value => {
     assert.equal(value,token);
     return readOnly ? {...principal,scopes:['ontology:read']} : principal;
-  },undefined,opts).app;
+  };
+  const evidence = plan ? await bindCompanyReleaseEvaluation({ installation, manifestPath, db, coreDigest:newCore,
+    computeRuntimeId:evaluationModules.computeOntologyRuntimeId }) : null;
+  const host = api.createHostApp(config,db,evidence?.capabilities ?? installation.assemble(db),id,verifyToken,undefined,opts);
+  const {app} = host;
+  let sdk;
   mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
+  if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
+    plan,nativeService:(name,input)=>sdk.service(name,input),...head,...evaluationModules});
   const server = createServer((req,res)=>{
-    if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
-      failCandidateGate=false;
+    if((candidate ? failCandidateGate : failPreviousGate) && req.url==='/ontology/services/evaluate_bundle_gate'){
+      if (candidate) failCandidateGate=false;
+      else failPreviousGate=false;
       req.resume();
       res.writeHead(503,{'content-type':'application/json'}).end('{}');
+    } else if (!candidate && failUnknownRollback && req.url==='/ontology/services/activate_solution_upgrade') {
+      failUnknownRollback = false;
+      req.resume();
+      res.writeHead(409,{'content-type':'application/json'}).end('{"error":"Unclassified synthetic conflict"}');
+    } else if (req.url==='/ontology/services/activate_solution_upgrade' && beforeActivation[candidate?'candidate':'previous']) {
+      const slot = candidate?'candidate':'previous';
+      const mutate = beforeActivation[slot];
+      beforeActivation[slot] = null;
+      void mutate().then(()=>app(req,res),error=>res.writeHead(500).end(error.message));
     } else app(req,res);
   }).listen(0,'127.0.0.1');
   servers.push(server);
   await once(server,'listening');
   const testUrl='http://127.0.0.1:'+server.address().port;
-  return Object.assign(new OntologyClient({baseUrl:testUrl,token,ontology:id}),{testUrl});
+  sdk = Object.assign(new OntologyClient({baseUrl:testUrl,token,ontology:id}),{testUrl});
+  return sdk;
 };
 const code = (status,part) => e => e instanceof OntologyHttpError && e.status===status && (!part || e.message.includes(part));
 const ref = (type,id) => ({type,id});
 const org = ref('Organization','isolated-existing-org'), asset = ref('Asset','isolated-asset');
 const date = '2026-12-04T00:00:00Z';
-try {
+acceptance: try {
   await baseDb.initialize();
   await base.setGrants(baseDb,principal.owner,[...base.businessGrants(candidate.model),
     {resource:id,permission:'manage_definition'},{resource:id,permission:'edit_definition'}]);
@@ -110,8 +138,19 @@ try {
 
   const postgres = new head.Database(url,schema,headLive.runtimeId(newCore));
   pools.push(postgres);
+  const requiredCatalog = structuredClone(companyPublicationCatalogPrivileges);
+  if (guardedEvaluation) for (const table of [
+    'objects','links','source_values','object_edits','edit_policies','object_sets','scenario_evaluation_suites',
+    'semantic_indexes','semantic_vectors','time_series_points','edit_history','link_history','change_commits','change_journal',
+    'security_epoch','bundle_evaluation_policy','release_evaluation_policy','candidate_bundles','candidate_bundle_evaluations',
+  ]) {
+    const privileges = new Set(requiredCatalog[table] ?? []);
+    privileges.add('SELECT');
+    if (!['UPDATE','DELETE','TRUNCATE'].some(privilege=>privileges.has(privilege))) privileges.add('UPDATE');
+    requiredCatalog[table]=[...privileges];
+  }
   const grantCatalog = async role => {
-    for (const [table, privileges] of Object.entries(companyPublicationCatalogPrivileges)) {
+    for (const [table, privileges] of Object.entries(requiredCatalog)) {
       await baseDb.query(`GRANT ${privileges.join(', ')} ON ${baseDb.schema}.${table} TO ${role}`);
     }
   };
@@ -144,16 +183,44 @@ try {
   const {rows:catalogAcl}=await baseDb.query(`SELECT table_name,privilege_type
     FROM information_schema.table_privileges WHERE table_schema=$1 AND grantee=$2
     ORDER BY table_name,privilege_type`,[db.rawSchema,catalogRole]);
-  const expectedAcl=Object.entries(companyPublicationCatalogPrivileges).flatMap(([table,privileges])=>
+  const expectedAcl=Object.entries(requiredCatalog).flatMap(([table,privileges])=>
     privileges.map(privilege=>[table,privilege].join(':'))).sort();
   assert.deepEqual(catalogAcl.map(row=>[row.table_name,row.privilege_type].join(':')).sort(),expectedAcl);
   await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
   assert.equal(useRoles,true);
   assert.equal(schemaChange.mode,'online');
-  const previousApi=await http(head,db,headLive), reader=previousApi;
+  const unboundApi = await http(head,db,headLive);
+  let plan;
+  if (guardedEvaluation || missingNativeEvidence) {
+    const setName = 'Synthetic rollout evaluation';
+    const set = await unboundApi.service('save_set',{ requestId:randomUUID(), name:setName, mode:'dynamic',
+      set:{op:'query',query:{type:'Organization',where:{}}} });
+    const {rows:[savedSet]}=await baseDb.query(`SELECT expression FROM ${db.schema}.object_sets WHERE id=$1`,[set.id]);
+    const suites = [];
+    for (const [name,fn,path] of [
+      ['MDN_Q4_Operating_Plan_Evaluation_Suite','ListAttentionCommitments',['count']],
+      ['MDN_SEO_GEO_Evaluation_Suite','GetSeoGeoOpsOverview',['kpis','totalWebPages']],
+    ]) {
+      const suite = await unboundApi.service('save_evaluation_suite',{ requestId:randomUUID(), name, machinerySet:set.id,
+        trial:{cases:[{name:'SyntheticEvidence',inputs:{},evidence:[{object:org,revision:(await baselineGraph.read(org)).revision}]}],
+          variants:['First','Second'].map(variant=>({name:variant,steps:[{
+            kind:'check',name:'VerifyFixture',function:fn,path,input:{},equals:0,
+          }]})),metrics:[{name:'ComputedCount',function:fn,path,input:{}}]} });
+      const {rows:[savedSuite]}=await baseDb.query(`SELECT body FROM ${db.schema}.scenario_evaluation_suites WHERE id=$1`,[suite.id]);
+      suites.push({name,id:suite.id,revision:suite.revision,trialDigest:evaluationDigest(savedSuite.body),
+        setId:set.id,setRevision:set.revision,setDigest:evaluationDigest(savedSet.expression)});
+    }
+    if (driftCase === 'machinery') {
+      const historicalExpression={op:'union',sets:[savedSet.expression,{op:'machinery',analysis:{}}]};
+      await baseDb.query(`UPDATE ${db.schema}.object_sets SET expression=$2 WHERE id=$1`,[set.id,JSON.stringify(historicalExpression)]);
+      for (const suite of suites) suite.setDigest=evaluationDigest(historicalExpression);
+    }
+    plan={owner:principal.owner,customerId:overlay.customerId,dataBasis:'current-projection',suites};
+  }
+  const previousApi=plan?await http(head,db,headLive,{plan,manifestPath:liveManifest}):unboundApi, reader=previousApi;
   const candidateDb=new head.Database(tenantUrl.href,schema,headCandidate.runtimeId(newCore),undefined,useRoles);
   pools.push(candidateDb);
-  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true});
+  const candidateApi=await http(head,candidateDb,headCandidate,{candidate:true,plan,manifestPath:candidateManifest});
   const residentRoot=join(fixture,'resident');
   const oldSlot=join(fixture,'old-slot');
   const state=join(fixture,'state');
@@ -299,11 +366,12 @@ try {
   const unmigratedOrigin=baseSdk.testUrl;
   const {isolated,...productionConfig}=JSON.parse(await readFile(config,'utf8'));
   assert.equal(isolated,true);
-  const approve=async request=>({...productionConfig,mode:'production',production:{
+  const approve=async (request,evaluationPlanDigest=null)=>({...productionConfig,mode:'production',production:{
     archiveDigest:request.digest,backup:await prepareBackup({fixture:residentRoot,db:read,target:request.target,identity,baseline:request.baseline}),
     baseline:{workshop:request.baseline.workshop,resident:request.baseline.resident},
+    evaluationPlanDigest,
   }});
-  const oldConfig=await approve(release);
+  let oldConfig=await approve(release);
   await writeJson(config,oldConfig);
   await chmod(config,0o600);
   requireResult(await run('preflight',{...release,target:'wrong-target'}),2,'blocked','CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
@@ -474,10 +542,73 @@ try {
   }),beforeInvalidDefinition);
   assert.equal((await independent.active()).release,actual.release);
   await writeFile(previousOntology,baselineBytes);
+  const requiredPolicies = [
+    {policy:'mdn-company-release-gate-v1',evaluatorKind:'static_check'},
+    {policy:'mdn-company-scenario-eval-suite-v1',evaluatorKind:'agent_eval'},
+  ];
+  if (plan) {
+    await baseDb.query(`INSERT INTO ${db.schema}.release_evaluation_policy(ontology,required_policy) VALUES($1,$2)`,
+      [id,'mdn-company-release-gate-v1']);
+    await previousApi.service('set_bundle_policy',{requiredPolicies});
+    oldConfig={...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:evaluationDigest(plan)}};
+    if (missingNativeEvidence) {
+      await writeJson(config,oldConfig);
+      const ready = requireResult(await run('preflight',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+      const apply = requireResult(await run('apply',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+      assert.deepEqual(await readdir(state),[]);
+      assert.equal((await independent.active()).release,actual.release);
+      console.log(JSON.stringify({ready,apply,activeRelease:actual.release},null,2));
+      break acceptance;
+    }
+    if (driftCase === 'machinery') {
+      await writeJson(config,oldConfig);
+      const ready=requireResult(await run('preflight',release),2,'blocked','OBJECT_SET_NOT_SNAPSHOT_LOCAL');
+      const apply=requireResult(await run('apply',release),2,'blocked','OBJECT_SET_NOT_SNAPSHOT_LOCAL');
+      assert.deepEqual(await readdir(state),[]);
+      assert.equal((await independent.active()).release,actual.release);
+      console.log(JSON.stringify({driftCase,ready,apply,activeRelease:actual.release},null,2));
+      break acceptance;
+    }
+    const broken = structuredClone(plan);
+    broken.suites[0].revision++;
+    const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
+    await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:badHost.testUrl});
+    requireResult(await run('preflight',release),2,'blocked','SAVED_SUITE_CHANGED');
+    requireResult(await run('apply',release),2,'blocked','SAVED_SUITE_CHANGED');
+    assert.deepEqual(await readdir(state),[]);
+    assert.equal((await independent.active()).release,actual.release);
+    await writeJson(config,oldConfig);
+    requireResult(await run('preflight',release),0,'ready');
+    const wrongRuntime = await http(head,db,headLive,{plan,manifestPath:liveManifest});
+    await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:wrongRuntime.testUrl});
+    requireResult(await run('preflight',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+    assert.deepEqual(await readdir(state),[]);
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('unapproved plan')}});
+    requireResult(await run('preflight',release),2,'blocked','MAINTENANCE_EVALUATION_UNAVAILABLE');
+    await writeJson(config,oldConfig);
+  }
   failCandidateGate=true;
   requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
   const journalPath=join(state,release.digest+'.json');
   const journalBefore=await readFile(journalPath,'utf8');
+  const policyRemovalRejections=[];
+  async function verifyPolicyRemoval(phase, activeRelease, journal) {
+    await previousApi.service('set_bundle_policy',{requiredPolicies:[]});
+    const cleared = await previousApi.service('get_bundle_policy');
+    assert.deepEqual(cleared.requiredPolicies,[]);
+    const result=requireResult(await run(phase,release),2,'blocked','FOUNDRY_POLICY_CONFIGURATION_MISMATCH');
+    assert.equal(await readFile(journalPath,'utf8'),journal);
+    assert.equal((await independent.active()).release,activeRelease);
+    policyRemovalRejections.push({phase,result,activeRelease,nativeRequiredPolicies:cleared.requiredPolicies});
+    await previousApi.service('set_bundle_policy',{requiredPolicies});
+  }
+  if (plan) {
+    await verifyPolicyRemoval('apply',actual.release,journalBefore);
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('different plan')}});
+    requireResult(await run('apply',release),2,'blocked','JOURNAL_EVALUATION_PLAN_MISMATCH');
+    assert.equal(await readFile(journalPath,'utf8'),journalBefore);
+    await writeJson(config,oldConfig);
+  }
   const receiptsBefore=await reader.service('list_solution_installations',{solutionId:oldPkg.solutionId,customerId:overlay.customerId});
   const unknownSlot=join(fixture,'unknown-slot');
   await mkdir(unknownSlot);
@@ -490,6 +621,35 @@ try {
   assert.equal(restartCount,0);
   await unlink(activeSlot);
   await symlink(oldSlot,activeSlot);
+  if (driftCase === 'evidence' || driftCase === 'membership') {
+    const change = driftCase === 'evidence' ? async () => {
+      await baseSdk.apply({action:'UpdateOrganizationProfile',requestId:randomUUID(),input:{
+        organization:org,expectedRevision:(await baselineGraph.read(org)).revision,name:'Later synthetic evidence',
+      }});
+    } : async () => {
+      await baseSdk.apply({action:'RegisterOrganization',requestId:randomUUID(),input:{
+        id:'fixture-member-arriving-during-activation',name:'Later synthetic set member',orgRole:'internal',
+      }});
+    };
+    beforeActivation.candidate = change;
+    const rejected = requireResult(await run('apply',release),2,'blocked','SOLUTION_EVALUATION_STALE');
+    assert.equal((await independent.active()).release,actual.release);
+    assert.equal(restartCount,0);
+    assert.equal(beforeActivation.candidate,null);
+    if (driftCase === 'membership') {
+      // The approved case still exists at its pinned revision. Fresh native
+      // evidence permits the existing digest to resume through the normal path.
+      const retry = requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
+      const recoveredRelease = (await independent.active()).release;
+      assert.notEqual(recoveredRelease,actual.release);
+      const resumed = requireResult(await run('apply',release),0,'applied');
+      assert.equal(resumed.release,recoveredRelease);
+      console.log(JSON.stringify({driftCase,rejected,retry,resumed,recoveredRelease},null,2));
+    } else {
+      console.log(JSON.stringify({driftCase,rejected,activeRelease:actual.release},null,2));
+    }
+    break acceptance;
+  }
   const fault=requireResult(await run('apply',release),2,'blocked','RUNTIME_RESTART_FAILED');
   // Model an interruption after database activation but before pointer replacement.
   await unlink(activeSlot);
@@ -516,6 +676,36 @@ try {
   const links=(await linkRead.json()).result.structuredContent.links;
   assert.deepEqual(links.OpportunityOrganization,links.organization);
   assert.equal(links.organization[0].ref.id,org.id);
+  if (plan) {
+    failPreviousGate=true;
+    requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_503');
+    const stagedRecovery=await readFile(journalPath,'utf8');
+    const staged=JSON.parse(stagedRecovery);
+    const rollbackRequest={installationId:applied.installationId,expectedRelease:applied.release,
+      expectedBundleDigest:applied.bundleDigest,targetRelease:actual.release,expectedRuntimeId:alignmentProof.rollbackRuntimeId};
+    const preparedAgain=await previousApi.service('prepare_solution_rollback',{...rollbackRequest,...staged.evaluation});
+    assert.equal(preparedAgain.installation.id,staged.recovery.id);
+    assert.equal(preparedAgain.bundleDigest,staged.recovery.bundle);
+    assert.deepEqual(preparedAgain.installation.details.rollback.request,rollbackRequest);
+    assert.deepEqual(preparedAgain.installation.details.evaluationGuard,staged.evaluation);
+    await verifyPolicyRemoval('restore',applied.release,stagedRecovery);
+    failUnknownRollback=true;
+    requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_409');
+    assert.notEqual(JSON.parse(await readFile(journalPath,'utf8')).protectedConflict,true);
+    assert.equal((await independent.active()).release,applied.release);
+  }
+  if (driftCase === 'rollback') {
+    const {setId,setRevision}=plan.suites[0];
+    beforeActivation.previous = () => candidateApi.service('save_set',{
+      id:setId,revision:setRevision,requestId:randomUUID(),name:'Synthetic rollout evaluation',mode:'dynamic',
+      set:{op:'query',query:{type:'Organization',where:{name:'Synthetic changed matcher'}}},
+    });
+    const rejected=requireResult(await run('restore',release),2,'blocked','SOLUTION_EVALUATION_STALE');
+    assert.equal((await independent.active()).release,applied.release);
+    assert.notEqual(JSON.parse(await readFile(journalPath,'utf8')).protectedConflict,true);
+    console.log(JSON.stringify({driftCase,rejected,activeRelease:applied.release},null,2));
+    break acceptance;
+  }
   const restored=requireResult(await run('restore',release),0,'restored');
   assert.equal(restored.implementationDigest,alignmentProof.implementationDigest);
   assert.equal(restored.targetRelease,actual.release);
@@ -530,7 +720,7 @@ try {
   assert.deepEqual(restored,retried);
   assert.equal(restartCount,3);
   const second={...release,digest:hash('isolated archive 2'),baseline:await currentBaseline()};
-  await writeJson(config,await approve(second));
+  await writeJson(config,await approve(second,oldConfig.production.evaluationPlanDigest));
   const appliedAgain=requireResult(await run('apply',second),0,'applied');
   const current=await metadata.active();
   const event=ref('ScheduleEvent','isolated-new-schema-write');
@@ -556,15 +746,22 @@ try {
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
-  const beforeInPlace=await independent.active();
-  const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
-  assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
-  const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
-  assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
-  assert.equal((await independent.active()).projection,beforeInPlace.projection);
+  let nativeInPlaceActivated = null;
+  if (!plan) {
+    const beforeInPlace=await independent.active();
+    const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
+    assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
+    const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
+    assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
+    assert.equal((await independent.active()).projection,beforeInPlace.projection);
+    nativeInPlaceActivated = inPlace.ontologyRelease;
+  }
+  const {rows:policyReceipts}=await baseDb.query(`SELECT release, policy, checks FROM ${db.schema}.release_evaluation_receipts
+    WHERE release=ANY($1::text[]) ORDER BY release`,[[applied.release,restored.release]]);
+  assert.equal(policyReceipts.length,plan?2:0);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
     catalogLeastPrivilege:{tableGrants:catalogAcl.length,superuser:false,canLogin:false,upgradeProjection,recoveryRebuiltProjection,
-      nativeInPlaceActivated:inPlace.ontologyRelease},
+      nativeInPlaceActivated},policyReceipts,policyRemovalRejections,
     productionNegativeCases:15,catalogCases,queueCatalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
