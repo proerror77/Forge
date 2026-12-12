@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
+import { companyPublicationCatalogPrivileges, mountCompanyCatalogProbe } from '../deploy/mdn-company-catalog-probe.mjs';
 import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
@@ -110,18 +110,24 @@ try {
 
   const postgres = new head.Database(url,schema,headLive.runtimeId(newCore));
   pools.push(postgres);
+  const grantCatalog = async role => {
+    for (const [table, privileges] of Object.entries(companyPublicationCatalogPrivileges)) {
+      await baseDb.query(`GRANT ${privileges.join(', ')} ON ${baseDb.schema}.${table} TO ${role}`);
+    }
+  };
   if(process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1') {
     await base.installOwnerIsolation(baseDb);
     await baseDb.query(`CREATE ROLE ${runtimeRole} LOGIN NOINHERIT PASSWORD 'synthetic-only';
       CREATE ROLE ${catalogRole} NOLOGIN BYPASSRLS; GRANT ${catalogRole} TO ${runtimeRole};
       GRANT USAGE ON SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
-      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole};
-      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${baseDb.schema} TO ${runtimeRole},${catalogRole}`);
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${baseDb.schema} TO ${runtimeRole};
+      GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${baseDb.schema} TO ${runtimeRole}`);
   }
   const schemaChange = await head.upgradePublicationStorage(postgres);
   const useRoles = process.env.ALLOW_SYNTHETIC_ROLE_ISOLATION==='1';
   const tenantUrl = new URL(url);
   if(useRoles) {
+    await grantCatalog(catalogRole);
     tenantUrl.username = runtimeRole;
     process.env.FOUNDRY_CATALOG_ROLE=catalogRole;
   }
@@ -132,6 +138,15 @@ try {
   const rw = await head.Access.load(db,principal);
   const ro = await head.Access.load(read,principal);
   const metadata = new head.Metadata(db,id), independent = new head.Metadata(read,id);
+  const {rows:[catalogFlags]}=await baseDb.query(
+    'SELECT rolsuper,rolcanlogin FROM pg_roles WHERE rolname=$1',[catalogRole]);
+  assert.deepEqual(catalogFlags,{rolsuper:false,rolcanlogin:false});
+  const {rows:catalogAcl}=await baseDb.query(`SELECT table_name,privilege_type
+    FROM information_schema.table_privileges WHERE table_schema=$1 AND grantee=$2
+    ORDER BY table_name,privilege_type`,[db.rawSchema,catalogRole]);
+  const expectedAcl=Object.entries(companyPublicationCatalogPrivileges).flatMap(([table,privileges])=>
+    privileges.map(privilege=>[table,privilege].join(':'))).sort();
+  assert.deepEqual(catalogAcl.map(row=>[row.table_name,row.privilege_type].join(':')).sort(),expectedAcl);
   await assert.rejects(head.checkInstallation(headLive,metadata,headLive.assemble(db)),/does not match this runtime/);
   assert.equal(useRoles,true);
   assert.equal(schemaChange.mode,'online');
@@ -384,6 +399,35 @@ try {
         ALTER TABLE ${db.schema}.${other} OWNER TO postgres`);
     }
   }
+  const queueCatalog='without_queue_'+randomUUID().replaceAll('-','').slice(0,15);
+  await baseDb.query(`CREATE ROLE ${queueCatalog} NOLOGIN BYPASSRLS;
+    GRANT ${queueCatalog} TO ${runtimeRole};
+    GRANT USAGE ON SCHEMA ${db.schema} TO ${queueCatalog}`);
+  await grantCatalog(queueCatalog);
+  const queueCatalogCases=[];
+  for (const table of ['tasks','index_transactions','workflow_runs']) {
+    await baseDb.query(`REVOKE SELECT ON ${db.schema}.${table} FROM ${queueCatalog}`);
+    try {
+      const {role,actual}=await db.transaction(async tx=>{
+        await db.query('SET TRANSACTION READ ONLY',[],tx);
+        await db.query(`SET LOCAL ROLE "${queueCatalog}"`,[],tx);
+        return (await db.query(`SELECT current_user AS role,
+          has_table_privilege(current_user,$1,'SELECT') AS actual`,[db.schema+'.'+table],tx)).rows[0];
+      });
+      assert.equal(role,queueCatalog);
+      assert.equal(actual,false);
+      for(const [slot,handle,installation] of [['previous',db,headLive],['candidate',candidateDb,headCandidate]]) {
+        const host=await http(head,handle,installation,{catalog:queueCatalog});
+        await writeJson(config,{...oldConfig,[slot+'MaintenanceOrigin']:host.testUrl});
+        for (const phase of ['preflight','apply']) {
+          requireResult(await run(phase,release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+        }
+        queueCatalogCases.push({table,slot,blockedPhases:['preflight','apply']});
+      }
+    } finally {
+      await baseDb.query(`GRANT SELECT ON ${db.schema}.${table} TO ${queueCatalog}`);
+    }
+  }
   assert.deepEqual(await reader.service('list_solution_installations',{
     solutionId:oldPkg.solutionId,customerId:overlay.customerId,
   }),installationsBeforeProbe);
@@ -454,6 +498,7 @@ try {
   const applied=requireResult(await run('apply',release),0,'applied');
   assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
   const active=await reader.getSolutionInstallation(applied.installationId);
+  const upgradeProjection=(await independent.active()).projection===actual.projection?'in-place':'rebuilt';
   assert.equal(active.details.alignmentBundleDigest,applied.alignment.bundleDigest);
   assert.equal(active.details.baseInstallationId,anchor.id);
   const verified=requireResult(await run('verify',{...release,baseline:await currentBaseline()}),0,'verified');
@@ -477,6 +522,8 @@ try {
   assert.equal(restored.rollback.targetInstallationId,anchor.id);
   assert.notEqual(restored.installationId,anchor.id);
   assert.equal((await independent.active()).release,restored.release);
+  const recoveryRebuiltProjection=(await independent.active()).projection!==(await independent.get(applied.release)).projection;
+  assert.equal(recoveryRebuiltProjection,true);
   assert.equal((await gatewayHealth()).ontologies.company.version,'0.8.1');
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   const retried=requireResult(await run('restore',release),0,'restored');
@@ -509,8 +556,16 @@ try {
   assert.equal(await readAssetDate(),'2026-12-03T00:00:00Z');
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
+  const beforeInPlace=await independent.active();
+  const preparedInPlace=await candidateApi.prepareSolutionUpgrade({package:candidatePkg,overlay});
+  assert.equal((await candidateApi.evaluateBundleGate({bundleDigest:preparedInPlace.bundleDigest})).passed,true);
+  const inPlace=await candidateApi.activateSolutionUpgrade(preparedInPlace.installation.id);
+  assert.notEqual(inPlace.ontologyRelease,beforeInPlace.release);
+  assert.equal((await independent.active()).projection,beforeInPlace.projection);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
-    productionNegativeCases:15,catalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
+    catalogLeastPrivilege:{tableGrants:catalogAcl.length,superuser:false,canLogin:false,upgradeProjection,recoveryRebuiltProjection,
+      nativeInPlaceActivated:inPlace.ontologyRelease},
+    productionNegativeCases:15,catalogCases,queueCatalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
