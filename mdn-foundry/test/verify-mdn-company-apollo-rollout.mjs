@@ -56,6 +56,7 @@ await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
 let failPreviousGate = false;
+let failUnknownRollback = false;
 const beforeActivation = {candidate:null, previous:null};
 const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
@@ -77,6 +78,10 @@ const http = async (api, db, installation, {readOnly=false, catalog=process.env.
       else failPreviousGate=false;
       req.resume();
       res.writeHead(503,{'content-type':'application/json'}).end('{}');
+    } else if (!candidate && failUnknownRollback && req.url==='/ontology/services/activate_solution_upgrade') {
+      failUnknownRollback = false;
+      req.resume();
+      res.writeHead(409,{'content-type':'application/json'}).end('{"error":"Unclassified synthetic conflict"}');
     } else if (req.url==='/ontology/services/activate_solution_upgrade' && beforeActivation[candidate?'candidate':'previous']) {
       const slot = candidate?'candidate':'previous';
       const mutate = beforeActivation[slot];
@@ -554,12 +559,16 @@ acceptance: try {
     broken.suites[0].revision++;
     const badHost = await http(head,candidateDb,headCandidate,{plan:broken,manifestPath:candidateManifest});
     await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:badHost.testUrl});
-    requireResult(await run('preflight',release),2,'blocked','FOUNDRY_HTTP_409');
-    requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_409');
+    requireResult(await run('preflight',release),2,'blocked','SAVED_SUITE_CHANGED');
+    requireResult(await run('apply',release),2,'blocked','SAVED_SUITE_CHANGED');
     assert.deepEqual(await readdir(state),[]);
     assert.equal((await independent.active()).release,actual.release);
     await writeJson(config,oldConfig);
     requireResult(await run('preflight',release),0,'ready');
+    const wrongRuntime = await http(head,db,headLive,{plan,manifestPath:liveManifest});
+    await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:wrongRuntime.testUrl});
+    requireResult(await run('preflight',release),2,'blocked','NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+    assert.deepEqual(await readdir(state),[]);
     await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('unapproved plan')}});
     requireResult(await run('preflight',release),2,'blocked','MAINTENANCE_EVALUATION_UNAVAILABLE');
     await writeJson(config,oldConfig);
@@ -656,6 +665,10 @@ acceptance: try {
     const stagedRecovery=await readFile(journalPath,'utf8');
     assert.ok(JSON.parse(stagedRecovery).recovery.bundle);
     await verifyPolicyRemoval('restore',applied.release,stagedRecovery);
+    failUnknownRollback=true;
+    requireResult(await run('restore',release),2,'blocked','FOUNDRY_HTTP_409');
+    assert.notEqual(JSON.parse(await readFile(journalPath,'utf8')).protectedConflict,true);
+    assert.equal((await independent.active()).release,applied.release);
   }
   if (driftCase === 'rollback') {
     const {setId,setRevision}=plan.suites[0];

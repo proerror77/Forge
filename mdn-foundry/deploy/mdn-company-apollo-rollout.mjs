@@ -133,10 +133,10 @@ function api(config, identity) {
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}));
-      const reason = detail.reason ?? detail.code;
+      const reason = detail?.reason ?? detail?.code;
       const code = typeof reason === 'string' && /^[A-Z_]{1,80}$/u.test(reason) ? reason : undefined;
       throw Object.assign(new Error(code ?? 'FOUNDRY_HTTP_' + response.status), {
-        status: response.status, code, nativeMessage: detail.error,
+        status: response.status, code, nativeMessage: detail?.error,
       });
     }
     return response.json();
