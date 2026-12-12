@@ -48,13 +48,13 @@ await writeFile(configFile,JSON.stringify({tokens:{operator:{token:omcpToken,rol
 await writeFile(gatewayFile,JSON.stringify({tokens:{operator:{token}}}));
 const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
-const http = async (api, db, installation, {readOnly=false, badCatalog=false, candidate=false}={}) => {
+const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
   const app = api.createHostApp(config,db,installation.assemble(db),id,async value => {
     assert.equal(value,token);
     return readOnly ? {...principal,scopes:['ontology:read']} : principal;
   },undefined,opts).app;
-  mountCompanyCatalogProbe(app,{db,token,catalogRole:badCatalog?'invalid_catalog_role':process.env.FOUNDRY_CATALOG_ROLE??null});
+  mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
   const server = createServer((req,res)=>{
     if(candidate && failCandidateGate && req.url==='/ontology/services/evaluate_bundle_gate'){
       failCandidateGate=false;
@@ -327,9 +327,66 @@ try {
   const readingOnly=await http(head,db,headLive,{readOnly:true});
   await writeJson(config,{...oldConfig,previousMaintenanceOrigin:readingOnly.testUrl});
   requireResult(await run('apply',release),2,'blocked','MAINTENANCE_PUBLISH_PERMISSION_DENIED');
-  const noCatalog=await http(head,candidateDb,headCandidate,{badCatalog:true});
+  const noCatalog=await http(head,candidateDb,headCandidate,{catalog:'invalid_catalog_role'});
   await writeJson(config,{...oldConfig,candidateMaintenanceOrigin:noCatalog.testUrl});
   requireResult(await run('apply',release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+  const installationsBeforeProbe=await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  });
+  const missingInsertRole='minus_insert_'+randomUUID().replaceAll('-','').slice(0,15);
+  const restrictedRole='single_rls_'+randomUUID().replaceAll('-','').slice(0,15);
+  await baseDb.query(`CREATE ROLE ${missingInsertRole} NOLOGIN BYPASSRLS;
+    CREATE ROLE ${restrictedRole} NOLOGIN NOBYPASSRLS;
+    GRANT ${missingInsertRole},${restrictedRole} TO ${runtimeRole};
+    GRANT USAGE ON SCHEMA ${db.schema} TO ${missingInsertRole},${restrictedRole};
+    GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA ${db.schema} TO ${missingInsertRole},${restrictedRole};
+    REVOKE INSERT ON ${db.schema}.ontology FROM ${missingInsertRole}`);
+  const catalogCases=[];
+  async function expectCatalogDenial(catalog, expected) {
+    const scope=await db.transaction(async tx=>{
+      await db.query('SET TRANSACTION READ ONLY',[],tx);
+      await db.query(`SET LOCAL ROLE "${catalog}"`,[],tx);
+      return (await db.query(`SELECT current_user AS role,
+        has_table_privilege(current_user,$1,'INSERT') AS insert,
+        row_security_active($2::regclass) AS objects,
+        row_security_active($3::regclass) AS installations,
+        row_security_active($4::regclass) AS alignments`,[
+        ...['ontology','objects','solution_installations','solution_installation_alignments'].map(t=>db.schema+'.'+t),
+      ],tx)).rows[0];
+    });
+    assert.deepEqual(scope,{role:catalog,...expected});
+    for(const [slot,handle,installation] of [['previous',db,headLive],['candidate',candidateDb,headCandidate]]) {
+      const denied=await http(head,handle,installation,{catalog});
+      const response=await fetch(denied.testUrl+'/forge-rollout/catalog-access',{headers:{authorization:'Bearer '+token}});
+      assert.equal(response.status,200);
+      const probe=await response.json();
+      assert.equal(probe.release,actual.release);
+      assert.equal(probe.authorized,false);
+      await writeJson(config,{...oldConfig,[slot+'MaintenanceOrigin']:denied.testUrl});
+      for(const phase of ['preflight','apply']) {
+        requireResult(await run(phase,release),2,'blocked','MAINTENANCE_CATALOG_PERMISSION_DENIED');
+      }
+      catalogCases.push({slot,scope,blockedPhases:['preflight','apply']});
+    }
+  }
+  await expectCatalogDenial(missingInsertRole,{insert:false,objects:false,installations:false,alignments:false});
+  for(const restricted of ['solution_installations','solution_installation_alignments']) {
+    const other=restricted==='solution_installations'?'solution_installation_alignments':'solution_installations';
+    // The fixture owner is exempt from RLS on just these two tables. All
+    // policies remain enabled, and the checked receipt table stays restricted.
+    await baseDb.query(`ALTER TABLE ${db.schema}.objects OWNER TO ${restrictedRole};
+      ALTER TABLE ${db.schema}.${other} OWNER TO ${restrictedRole}`);
+    try {
+      await expectCatalogDenial(restrictedRole,{insert:true,objects:false,
+        installations:restricted==='solution_installations',alignments:restricted==='solution_installation_alignments'});
+    } finally {
+      await baseDb.query(`ALTER TABLE ${db.schema}.objects OWNER TO postgres;
+        ALTER TABLE ${db.schema}.${other} OWNER TO postgres`);
+    }
+  }
+  assert.deepEqual(await reader.service('list_solution_installations',{
+    solutionId:oldPkg.solutionId,customerId:overlay.customerId,
+  }),installationsBeforeProbe);
   assert.deepEqual(await readdir(state),[]);
   assert.equal((await independent.active()).release,actual.release);
   assert.equal(restartCount,0);
@@ -453,7 +510,7 @@ try {
   assert.deepEqual(await ruleSnapshot(reader),beforeRule);
   assert.deepEqual(await reader.getSolutionInstallation(other.id),other);
   console.log(JSON.stringify({schemaChange,roleIsolation:useRoles,startupGuardRejectedBeforeActivation:true,
-    productionNegativeCases:15,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
+    productionNegativeCases:15,catalogCases,missingMigration,missingDefinition,corruptedDefinition,ready,fault,applied,verified,
     restored,retried,blocked,checks:{historicalAssetPreserved:true,otherSolutionPreserved:true,existingRulePreserved:true,
       retainedCandidateFieldsAfter409:true,linksEqualAfterRepair:true}},null,2));
 } finally {
