@@ -1042,6 +1042,7 @@ export function buildFeishuCalendarSyncRequest(
 ) {
   const targetCalendarId = resolveTargetCalendarId(ev, { personalCalendarId, feishuEventCalendarMap });
   const calLabel = targetCalendarId === 'primary' ? '飞书主日历' : '个人飞书日历';
+  const extId = String(ev?.externalCalendarEventId ?? '').trim();
 
   if (operation === 'calendar_update') {
     const syncId = makeSlugKey('calupd', `${ev.id}-${ev.revision}-${ev.window?.startAt}`);
@@ -1052,11 +1053,11 @@ export function buildFeishuCalendarSyncRequest(
         title: `同步改期日程至飞书日历：${ev.title}`.slice(0, 200),
         connector: 'feishu_calendar',
         operation: 'calendar_update',
-        targetSummary: `更新${calLabel}事件 ${ev.externalCalendarEventId}`.slice(0, 200),
+        targetSummary: `更新${calLabel}事件 ${extId}`.slice(0, 200),
         payloadJson: JSON.stringify(
           compact({
             calendarId: targetCalendarId,
-            eventId: ev.externalCalendarEventId,
+            eventId: extId,
             summary: ev.title,
             startAt: ev.window?.startAt,
             endAt: ev.window?.endAt,
@@ -1105,10 +1106,10 @@ export function buildFeishuCalendarSyncRequest(
         title: `删除已取消日程的飞书日历投影：${ev.title}`.slice(0, 200),
         connector: 'feishu_calendar',
         operation: 'calendar_delete',
-        targetSummary: `删除本人${calLabel}事件 ${ev.externalCalendarEventId}`.slice(0, 200),
+        targetSummary: `删除本人${calLabel}事件 ${extId}`.slice(0, 200),
         payloadJson: JSON.stringify({
           calendarId: targetCalendarId,
-          eventId: ev.externalCalendarEventId,
+          eventId: extId,
         }),
         rationale: '个人本体活动已取消，同步清理本人未来日历占用',
         accessScope: ev.accessScope ?? 'PRIVATE',
@@ -1126,13 +1127,13 @@ export function buildOwnedFeishuCalendarEventIndex(existingEvents = []) {
     const props = raw?.properties ?? raw;
     if (!props) continue;
     const status = String(props.status ?? '').trim();
-    if (status === 'cancelled') continue;
+    if (status.toLowerCase() === 'cancelled') continue;
     const eventId = String(raw?.ref?.id ?? props.id ?? '').trim();
     const dedupeKey = String(props.dedupeKey ?? '').trim();
     const extIds = new Set();
     const primaryExtId = String(props.externalCalendarEventId ?? '').trim();
     if (primaryExtId) extIds.add(primaryExtId);
-    for (const s of raw?.externalSyncs ?? []) {
+    for (const s of raw?.externalSyncs ?? props?.externalSyncs ?? []) {
       if (
         s?.connector === 'feishu_calendar' &&
         s?.status === 'dispatched' &&
@@ -1150,6 +1151,277 @@ export function buildOwnedFeishuCalendarEventIndex(existingEvents = []) {
     }
   }
   return byExternalId;
+}
+
+export function shouldSkipFeishuCalendarDelete(ev, existingEventsOrIndex) {
+  const props = ev?.properties ?? ev ?? {};
+  const extId = String(props.externalCalendarEventId ?? '').trim();
+  if (!extId) {
+    return { skip: false, reason: null, ownerEventIds: [] };
+  }
+  const selfId = String(ev?.ref?.id ?? props.id ?? '').trim();
+  const index =
+    existingEventsOrIndex instanceof Map
+      ? existingEventsOrIndex
+      : buildOwnedFeishuCalendarEventIndex(existingEventsOrIndex);
+  const owners = index.get(extId) ?? [];
+  const otherActiveOwners = owners.filter(
+    owner =>
+      String(owner?.status ?? '').trim().toLowerCase() !== 'cancelled' &&
+      (!selfId || !owner?.id || owner.id !== selfId),
+  );
+  if (otherActiveOwners.length > 0) {
+    const ownerEventIds = [...new Set(otherActiveOwners.map(o => o.id).filter(Boolean))];
+    return {
+      skip: true,
+      reason: 'shared_external_calendar_event_owned_by_active_event',
+      ownerEventIds,
+    };
+  }
+  return { skip: false, reason: null, ownerEventIds: [] };
+}
+
+export function planPersonalCalendarOutboundSync({
+  events = [],
+  feishu = {},
+  companyOrgNames = [],
+  personalCalendarId = null,
+  nowDate = new Date(),
+  ownedFeishuEventIndex = null,
+} = {}) {
+  const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.parse(String(nowDate));
+  const ownedIndex =
+    ownedFeishuEventIndex instanceof Map
+      ? ownedFeishuEventIndex
+      : buildOwnedFeishuCalendarEventIndex(events);
+  const feishuEventCalendarMap = new Map(
+    (feishu.calendarEvents ?? [])
+      .map(c => [String(c?.eventId ?? '').trim(), c?.calendarId || 'primary'])
+      .filter(([id]) => Boolean(id)),
+  );
+
+  const updates = [];
+  const creates = [];
+  const deletes = [];
+  const sharedDeleteSkips = [];
+  const pastCancelSettles = [];
+
+  for (const raw of events ?? []) {
+    const props = raw?.properties ?? raw;
+    if (!props) continue;
+    if (props.calendarSyncState !== 'pending') continue;
+    if (shouldExcludeFromPersonalLife({ title: props.title, notes: props.notes }, { companyOrgNames })) {
+      continue;
+    }
+    const eventId = String(raw?.ref?.id ?? props.id ?? '').trim();
+    if (!eventId) continue;
+    const revision = Number(raw?.revision ?? props.revision ?? 1);
+    const status = String(props.status ?? '').trim();
+    const externalCalendarEventId = String(props.externalCalendarEventId ?? '').trim();
+    const endMs = Date.parse(props.window?.endAt ?? props.endAt ?? '');
+    const isFutureOrCurrent = Number.isFinite(endMs) && Number.isFinite(nowMs) && endMs > nowMs - 2 * 3600_000;
+    const normalizedEv = {
+      ...props,
+      id: eventId,
+      revision,
+      externalCalendarEventId: externalCalendarEventId || undefined,
+    };
+
+    if (status === 'confirmed' && props.timeStatus === 'confirmed') {
+      if (externalCalendarEventId) {
+        const req = buildFeishuCalendarSyncRequest(normalizedEv, 'calendar_update', {
+          personalCalendarId,
+          feishuEventCalendarMap,
+        });
+        updates.push({
+          eventId,
+          revision,
+          title: props.title ?? '',
+          externalCalendarEventId,
+          req,
+        });
+      } else if (isFutureOrCurrent && props.sourceChannel !== 'feishu_calendar') {
+        const req = buildFeishuCalendarSyncRequest(normalizedEv, 'calendar_create', {
+          personalCalendarId,
+          feishuEventCalendarMap,
+        });
+        creates.push({
+          eventId,
+          revision,
+          title: props.title ?? '',
+          req,
+        });
+      }
+    } else if (status === 'cancelled' && externalCalendarEventId) {
+      if (isFutureOrCurrent) {
+        const sharedCheck = shouldSkipFeishuCalendarDelete(normalizedEv, ownedIndex);
+        if (sharedCheck.skip) {
+          const ownerSummary =
+            sharedCheck.ownerEventIds.length > 0 ? sharedCheck.ownerEventIds.join(', ') : 'unknown';
+          sharedDeleteSkips.push({
+            eventId,
+            revision,
+            title: props.title ?? '',
+            externalCalendarEventId,
+            ownerEventIds: sharedCheck.ownerEventIds,
+            reason: sharedCheck.reason,
+            note: `shared externalCalendarEventId still owned by active event ${ownerSummary}`,
+            requestId: `mark-cancel-shared-${eventId}-${revision}`,
+            input: {
+              event: { type: 'Event', id: eventId },
+              expectedRevision: revision,
+              calendarProvider: props.calendarProvider || 'feishu_primary',
+              externalCalendarEventId,
+              calendarSyncState: 'cancelled',
+            },
+          });
+        } else {
+          const req = buildFeishuCalendarSyncRequest(normalizedEv, 'calendar_delete', {
+            personalCalendarId,
+            feishuEventCalendarMap,
+          });
+          deletes.push({
+            eventId,
+            revision,
+            title: props.title ?? '',
+            externalCalendarEventId,
+            req,
+          });
+        }
+      } else {
+        // Past cancelled event: mark calendarSyncState='cancelled' locally without touching historical calendar
+        pastCancelSettles.push({
+          eventId,
+          revision,
+          title: props.title ?? '',
+          externalCalendarEventId,
+          reason: 'past_cancelled_event',
+          requestId: `mark-cancel-${eventId}-${revision}`,
+          input: {
+            event: { type: 'Event', id: eventId },
+            expectedRevision: revision,
+            calendarProvider: props.calendarProvider || 'feishu_primary',
+            externalCalendarEventId,
+            calendarSyncState: 'cancelled',
+          },
+        });
+      }
+    }
+  }
+
+  return {
+    updates,
+    creates,
+    deletes,
+    sharedDeleteSkips,
+    pastCancelSettles,
+  };
+}
+
+export function formatPersonalCalendarOutboundDryRun(plan) {
+  return {
+    createsPlanned: plan.creates.length,
+    updatesPlanned: plan.updates.length,
+    deletesPlanned: plan.deletes.length,
+    sharedDeleteSkipsPlanned: plan.sharedDeleteSkips.length,
+    pastCancelSettlesPlanned: plan.pastCancelSettles.length,
+    creates: plan.creates.map(c => ({ eventId: c.eventId, title: c.title })),
+    updates: plan.updates.map(u => ({
+      eventId: u.eventId,
+      externalCalendarEventId: u.externalCalendarEventId,
+      title: u.title,
+    })),
+    deletes: plan.deletes.map(d => ({
+      eventId: d.eventId,
+      externalCalendarEventId: d.externalCalendarEventId,
+      title: d.title,
+    })),
+    sharedDeleteSkips: plan.sharedDeleteSkips.map(s => ({
+      eventId: s.eventId,
+      externalCalendarEventId: s.externalCalendarEventId,
+      ownerEventIds: s.ownerEventIds,
+      reason: s.reason,
+      note: s.note,
+      title: s.title,
+    })),
+    pastCancelSettles: plan.pastCancelSettles.map(p => ({
+      eventId: p.eventId,
+      externalCalendarEventId: p.externalCalendarEventId,
+      reason: p.reason,
+      title: p.title,
+    })),
+  };
+}
+
+export async function reconcilePersonalEventsToFeishuCalendar({
+  client,
+  events = null,
+  feishu = {},
+  companyOrgNames = [],
+  personalCalendarId = null,
+  nowDate = new Date(),
+  apply = true,
+  stats = {},
+}) {
+  const eventList = Array.isArray(events)
+    ? events
+    : (await client.evaluateFunction('ListEvents', { includeCancelled: true }))?.items ?? [];
+
+  const plan = planPersonalCalendarOutboundSync({
+    events: eventList,
+    feishu,
+    companyOrgNames,
+    personalCalendarId,
+    nowDate,
+  });
+
+  let updatesQueued = 0;
+  let createsQueued = 0;
+  let deletesQueued = 0;
+  let sharedDeletesSettled = 0;
+  let pastCancelsSettled = 0;
+
+  if (apply) {
+    for (const item of plan.updates) {
+      await client.applyAction('RequestSelfSync', item.req.requestId, item.req.input);
+      updatesQueued += 1;
+      stats.calendarSyncsQueued = (stats.calendarSyncsQueued ?? 0) + 1;
+    }
+    for (const item of plan.creates) {
+      await client.applyAction('RequestSelfSync', item.req.requestId, item.req.input);
+      createsQueued += 1;
+      stats.calendarSyncsQueued = (stats.calendarSyncsQueued ?? 0) + 1;
+    }
+    for (const item of plan.deletes) {
+      await client.applyAction('RequestSelfSync', item.req.requestId, item.req.input);
+      deletesQueued += 1;
+      stats.calendarSyncsQueued = (stats.calendarSyncsQueued ?? 0) + 1;
+    }
+    for (const item of plan.sharedDeleteSkips) {
+      await client.applyAction('MarkEventExternalSynced', item.requestId, item.input);
+      sharedDeletesSettled += 1;
+      stats.calendarDeleteSkippedShared = (stats.calendarDeleteSkippedShared ?? 0) + 1;
+    }
+    for (const item of plan.pastCancelSettles) {
+      await client.applyAction('MarkEventExternalSynced', item.requestId, item.input);
+      pastCancelsSettled += 1;
+    }
+  }
+
+  return {
+    updatesPlanned: plan.updates.length,
+    createsPlanned: plan.creates.length,
+    deletesPlanned: plan.deletes.length,
+    sharedDeleteSkipsPlanned: plan.sharedDeleteSkips.length,
+    pastCancelSettlesPlanned: plan.pastCancelSettles.length,
+    updatesQueued,
+    createsQueued,
+    deletesQueued,
+    sharedDeletesSettled,
+    pastCancelsSettled,
+    plan,
+    dryRunSummary: formatPersonalCalendarOutboundDryRun(plan),
+  };
 }
 
 export function shouldSkipFeishuCalendarReadback(
@@ -3041,7 +3313,7 @@ function buildDeterministicFallbackExtraction() {
 // 4. Main Orchestrator: Pipeline Ingestion + Controlled Action State Updates
 // ===========================================================================
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {
     apply: false,
     days: 7,
@@ -3252,6 +3524,18 @@ async function main() {
       companyWorkItemIndex: companyCtx.workItemIndex,
       personalTasklistGuid,
     });
+    const allOntEventsDryRun = (
+      await client.evaluateFunction('ListEvents', { includeCancelled: true }).catch(() => ({ items: [] }))
+    )?.items ?? [];
+    const calendarOutboundDryRun = await reconcilePersonalEventsToFeishuCalendar({
+      client,
+      events: allOntEventsDryRun,
+      feishu,
+      companyOrgNames: companyCtx.orgNames,
+      personalCalendarId,
+      nowDate,
+      apply: false,
+    });
     console.log(
       JSON.stringify(
         {
@@ -3298,6 +3582,7 @@ async function main() {
               title: c.title,
             })),
           },
+          feishuCalendarOutboundDryRun: calendarOutboundDryRun.dryRunSummary,
           pipelineCandidateCounts: {
             contactIdentities: pipelineRows.contactIdentities.length,
             interactions: pipelineRows.interactions.length,
@@ -3357,6 +3642,7 @@ async function main() {
     taskCreatesQueued: 0,
     taskCompletesQueued: 0,
     calendarSyncsQueued: 0,
+    calendarDeleteSkippedShared: 0,
     pastEventsCompleted: 0,
     boundaryFiltered: 0,
     closedTasksSkipped: 0,
@@ -4018,52 +4304,21 @@ async function main() {
   }
 
   // B5. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
-  const feishuEventCalendarMap = new Map(
-    (feishu.calendarEvents ?? []).map(c => [c.eventId, c.calendarId || 'primary']),
-  );
-  for (const ev of allOntEvents.items ?? []) {
-    if (ev.calendarSyncState !== 'pending') continue;
-    if (shouldExcludeFromPersonalLife({ title: ev.title, notes: ev.notes }, { companyOrgNames: companyCtx.orgNames })) {
-      continue;
-    }
-    const endMs = Date.parse(ev.window?.endAt ?? '');
-    const isFutureOrCurrent = Number.isFinite(endMs) && endMs > nowMs - 2 * 3600_000;
-
-    if (ev.status === 'confirmed' && ev.timeStatus === 'confirmed') {
-      if (ev.externalCalendarEventId) {
-        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_update', {
-          personalCalendarId,
-          feishuEventCalendarMap,
-        });
-        await client.applyAction('RequestSelfSync', req.requestId, req.input);
-        stats.calendarSyncsQueued += 1;
-      } else if (isFutureOrCurrent && ev.sourceChannel !== 'feishu_calendar') {
-        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_create', {
-          personalCalendarId,
-          feishuEventCalendarMap,
-        });
-        await client.applyAction('RequestSelfSync', req.requestId, req.input);
-        stats.calendarSyncsQueued += 1;
-      }
-    } else if (ev.status === 'cancelled' && ev.externalCalendarEventId) {
-      if (isFutureOrCurrent) {
-        const req = buildFeishuCalendarSyncRequest(ev, 'calendar_delete', {
-          personalCalendarId,
-          feishuEventCalendarMap,
-        });
-        await client.applyAction('RequestSelfSync', req.requestId, req.input);
-        stats.calendarSyncsQueued += 1;
-      } else {
-        // Past cancelled event: mark calendarSyncState='cancelled' locally without touching historical calendar
-        await client.applyAction('MarkEventExternalSynced', `mark-cancel-${ev.id}-${ev.revision}`, {
-          event: { type: 'Event', id: ev.id },
-          expectedRevision: ev.revision,
-          calendarProvider: ev.calendarProvider ?? 'feishu_primary',
-          externalCalendarEventId: ev.externalCalendarEventId,
-          calendarSyncState: 'cancelled',
-        });
-      }
-    }
+  //     Safety guard: NEVER issue calendar_delete when another non-cancelled Event still owns the same externalCalendarEventId!
+  const calendarOutboundResult = await reconcilePersonalEventsToFeishuCalendar({
+    client,
+    events: allOntEvents.items ?? [],
+    feishu,
+    companyOrgNames: companyCtx.orgNames,
+    personalCalendarId,
+    nowDate,
+    apply: true,
+    stats,
+  });
+  for (const skipped of calendarOutboundResult.plan.sharedDeleteSkips) {
+    console.warn(
+      `[sync-personal-life] Skip calendar_delete for ${skipped.eventId} (${skipped.externalCalendarEventId}): ${skipped.note}`,
+    );
   }
 
   // B6. Outbound Feishu Task Sync: open non-feishu_task personal Tasks -> task_create (to 个人 tasklist),
