@@ -871,11 +871,66 @@ async function ensureSavedObjectSet(client, { name, requestId, mode, set }) {
   return { ...updated, action: 'updated' };
 }
 
-async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentRelease) {
+/**
+ * Carry forward the currently published cognitive proposal's governed `llm` and `goal` fields
+ * whenever an existing workflow is re-provisioned. `llm` and `goal` are seeded from code ONLY
+ * when creating a brand-new workflow; structural re-provisioning NEVER reverts an evolved or
+ * migrated revision.
+ */
+export function mergeProposalPreservingPublishedConfig(specProposal, publishedProposal) {
+  if (!specProposal) return undefined;
+  const next = structuredClone(specProposal);
+  delete next.llm;
+  if (publishedProposal && Object.hasOwn(publishedProposal, 'llm') && publishedProposal.llm !== undefined) {
+    next.llm = structuredClone(publishedProposal.llm);
+  }
+  if (publishedProposal && typeof publishedProposal.goal === 'string' && publishedProposal.goal.length > 0) {
+    next.goal = publishedProposal.goal;
+  }
+  return next;
+}
+
+async function resolvePublishedWorkflowBody(client, existing, currentRelease) {
+  const publishedRevision = existing?.publication?.revision;
+  if (publishedRevision === undefined || publishedRevision === null) {
+    return { body: existing, sourceRevision: existing.revision, hasPublication: false };
+  }
+  if (existing.publishedBody && typeof existing.publishedBody === 'object') {
+    return { body: existing.publishedBody, sourceRevision: publishedRevision, hasPublication: true };
+  }
+  if (Number(publishedRevision) === Number(existing.revision)) {
+    return { body: existing, sourceRevision: publishedRevision, hasPublication: true };
+  }
+  const requestPayload = {
+    id: existing.id,
+    release: currentRelease,
+    revision: Number(publishedRevision),
+  };
+  if (typeof client.serviceRaw === 'function') {
+    const res = await client.serviceRaw('get_workflow_revision', requestPayload);
+    if (res.status === 200 && res.data?.body && typeof res.data.body === 'object') {
+      return { body: res.data.body, sourceRevision: publishedRevision, hasPublication: true };
+    }
+    throw new Error(
+      `Unable to read currently published revision r${publishedRevision} for workflow ${existing.name} (HTTP ${res.status}); refusing to overwrite without verifying published llm and goal`,
+    );
+  }
+  const rev = await client.service('get_workflow_revision', requestPayload);
+  if (!rev?.body || typeof rev.body !== 'object') {
+    throw new Error(
+      `Unable to read currently published revision r${publishedRevision} for workflow ${existing.name}; refusing to overwrite without verifying published llm and goal`,
+    );
+  }
+  return { body: rev.body, sourceRevision: publishedRevision, hasPublication: true };
+}
+
+export async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentRelease) {
   const existing = existingWorkflows.find(w => w.name === spec.name);
   let workflowId;
   let revision;
   let saveAction = 'unchanged';
+  let preservedProposalConfig = null;
+  let effectiveProposal = spec.proposal;
 
   if (!existing) {
     const saved = await client.service('save_workflow', {
@@ -889,13 +944,31 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
     revision = saved.revision;
     saveAction = 'created';
   } else {
+    const published = await resolvePublishedWorkflowBody(client, existing, currentRelease);
+    const publishedProposal = published.body?.proposal;
+    effectiveProposal = spec.proposal
+      ? mergeProposalPreservingPublishedConfig(spec.proposal, publishedProposal)
+      : undefined;
+
+    if (spec.proposal) {
+      preservedProposalConfig = {
+        carriedForwardLlm: Boolean(effectiveProposal && Object.hasOwn(effectiveProposal, 'llm')),
+        carriedForwardGoal: Boolean(
+          publishedProposal && typeof publishedProposal.goal === 'string' && publishedProposal.goal.length > 0,
+        ),
+        sourceRevision: published.sourceRevision,
+        fromPublishedRevision: published.hasPublication,
+      };
+    }
+
     const sameDefinition =
-      (existing.description ?? '') === spec.description &&
-      stableJson(existing.steps) === stableJson(spec.steps) &&
-      stableJson(existing.proposal ?? null) === stableJson(spec.proposal ?? null);
+      (published.body?.description ?? '') === (spec.description ?? '') &&
+      stableJson(published.body?.steps ?? []) === stableJson(spec.steps ?? []) &&
+      stableJson(publishedProposal ?? null) === stableJson(effectiveProposal ?? null);
+
     if (sameDefinition) {
       workflowId = existing.id;
-      revision = existing.revision;
+      revision = published.hasPublication ? published.sourceRevision : existing.revision;
     } else {
       const updated = await client.service('save_workflow', {
         id: existing.id,
@@ -903,7 +976,7 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
         name: spec.name,
         description: spec.description,
         steps: spec.steps,
-        ...(spec.proposal ? { proposal: spec.proposal } : {}),
+        ...(effectiveProposal ? { proposal: effectiveProposal } : {}),
       });
       workflowId = updated.id;
       revision = updated.revision;
@@ -931,6 +1004,18 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
       item => item.id === workflowId && item.revision === revision && item.targetType === spec.targetType,
     );
     if (!visible) {
+      if (Number(existing.revision) !== Number(revision)) {
+        const republishedDraft = await client.service('save_workflow', {
+          id: existing.id,
+          revision: existing.revision,
+          name: spec.name,
+          description: spec.description,
+          steps: spec.steps,
+          ...(effectiveProposal ? { proposal: effectiveProposal } : {}),
+        });
+        revision = republishedDraft.revision;
+        saveAction = 'updated';
+      }
       await client.service('publish_workflow', {
         id: workflowId,
         revision,
@@ -948,6 +1033,7 @@ async function ensurePublishedWorkflow(client, spec, existingWorkflows, currentR
     release: currentRelease,
     saveAction,
     publishAction,
+    ...(preservedProposalConfig ? { preservedProposalConfig } : {}),
   };
 }
 

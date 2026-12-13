@@ -1,6 +1,19 @@
-# MDNCompany CRM Agents Evolve 自治闭环套件（`:8787`）
+# MDNCompany CRM Agents Evolve 自治闭环套件（已退役 / Retired）
 
-面向 **MDNCompany CRM Agents** 的可复现、零泄漏、严格非激活（Gate 4）多轮自治优化套件，对接已部署的本地 `:8787` `MDN-Agents` Evolve Engine（PR #117 / Item #89，`migrations_applied=95`）。
+> **状态声明（RETIRED / SUPERSEDED）**：本目录下的影子 Agent CLI 运行器（`run-crm-evolve.mjs`）以及外挂提示词覆盖层（`createPromotedPromptLoader` / `DEFAULT_PROMOTED_AGENT_IDS`）**已针对 Foundry 工作流目标正式退役**，由 **Palantir 对齐的 AIP Evolve 架构**取代（参见 `2026-12-10-aip-evolve-palantir-alignment-design.md`）：
+>
+> - **配置归属工作流本身**：每个认知提案步骤的 `model`、`systemPrompt` 与可选 `noToolReminder` 直接保存在 Foundry 不可变工作流修订（`proposal.llm`）中，并由 `createDeepSeekAgentDriver().runConfigured(...)` 严格按每轮 `ModelEgress` 授权执行；不再通过 `:8787` 外挂覆盖层隐式注入或回退。
+> - **Phase 1 保行为迁移工具**：使用 `node mdn-foundry/scripts/migrate-workflow-llm.mjs`（默认 `--dry-run` 只读输出差异与摘要；需显式 `--apply` + 操作人确认与 `planDigest` 校验）将现有生产行为无损迁移至不可变已发布工作流修订。
+> - **生产保真验证闭环**：由 Foundry 隔离 Scenario 试跑服务 `trial_workflow_step` 在真实生产模型（`deepseek-flash`）与真实工具/校验函数上对比基线与候选修订，彻底关闭旧 `live_replay` 零工具 + `deepseek-chat` 验证缺口。
+> - **统一入口与四眼发布**：从 Foundry Workbench 的 **AIP Evolve** 页面发起 MDN Agents AI FDE（`mode=evolve`）运行，经独立审批人审批后通过 `workflow_revision` 路径发布精确候选修订；`run-crm-evolve.mjs` 直接运行默认以非零退出码（exit 2）拒绝执行。
+>
+> 以下内容仅保留作为历史归档参考（Historical Reference）。
+
+---
+
+## 历史架构（已退役，仅作归档参考）
+
+面向 **MDNCompany CRM Agents** 的历史多轮优化脚本（原对接本地 `:8787` `MDN-Agents` Evolve Engine PR #117 / Item #89，`migrations_applied=95`）。
 
 ## 目标 Agent
 

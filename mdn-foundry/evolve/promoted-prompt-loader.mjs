@@ -1,5 +1,14 @@
 /**
- * Canonical :8787 MDN-Agents Promoted Evolve Prompt Loader & Foundry Tool-Calling Composer.
+ * @deprecated RETIRED FOR FOUNDRY WORKFLOW TARGETS (AIP Evolve Phase 1).
+ *
+ * The out-of-band `:8787` promoted-prompt overlay (`createPromotedPromptLoader` /
+ * `DEFAULT_PROMOTED_AGENT_IDS`) has been removed from the default `createDeepSeekAgentDriver()`
+ * path and superseded by workflow-owned immutable `proposal.llm` revisions executed through
+ * `runConfigured` (see `mdn-foundry/scripts/migrate-workflow-llm.mjs` and Palantir-aligned
+ * AIP Evolve design Section 7.2).
+ *
+ * Retained only for historical one-time migration readback and legacy backward-compatibility
+ * unit tests.
  *
  * NOTE ON SINGLE-FILE FOUNDRY INSTALLATION CONTRACT:
  * `mdn-foundry/package-installation.mjs` packages `mdn-foundry/implementation.mjs` as a standalone

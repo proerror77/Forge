@@ -1,0 +1,57 @@
+{
+  "fixtureKind": "governed_external_distribution_followup_revision",
+  "description": "Explicit opt-in fixture for the FIRST governed revision AFTER Phase 1 behavior-preserving migration (Design Spec Section 7.2 Step 6). Replaces ExternalDistributionProposalWorkflow's carried-over unmapped AIP_CONSULTATION_SYSTEM_PROMPT with a dedicated ExternalDistribution systemPrompt and noToolReminder. Must be validated via Foundry trial_workflow_step on deepseek-flash and approved via four-eyes workflow_revision governance before publication.",
+  "remediatesDefectCode": "external_distribution_unmapped_consultation_prompt",
+  "requiresTrialValidation": true,
+  "requiresOwnerAuthorization": true,
+  "targetWorkflowName": "ExternalDistributionProposalWorkflow",
+  "targetType": "WebPage",
+  "candidateModel": {
+    "provider": "deepseek",
+    "name": "deepseek-flash"
+  },
+  "workflows": [
+    {
+      "id": "00000000-0000-4000-8000-000000000103",
+      "name": "ExternalDistributionProposalWorkflow",
+      "revision": 2,
+      "publication": {
+        "revision": 2,
+        "targetType": "WebPage"
+      },
+      "description": "当 GEO Bot 起草 GitHub / LinkedIn 站外实体共现资产时，在隔离 Scenario 中执行 ProposeExternalDistribution，校验零保密信息泄露与 Tier-2 ExternalDispatch 暂存后提交独立审阅人把关（零自动外发）。",
+      "steps": [],
+      "proposal": {
+        "name": "ExternalDistributionProposal",
+        "goal": "检查目标 WebPage、BuyerIntentCluster 与素材溯源均不含 client_confidential 或 executive_only 信息；调用 ProposeExternalDistribution 在隔离 Scenario 创建 DistributionAsset(pending_approval) 与 Tier-2 ExternalDispatch；调用 ValidateExternalDistributionProposal 校验通过后提交独立审阅人审阅。",
+        "actions": [
+          "ProposeExternalDistribution"
+        ],
+        "functions": [
+          "ListWebPages",
+          "ListBuyerIntentClusters",
+          "ListDistributionAssets",
+          "ValidateExternalDistributionProposal"
+        ],
+        "reviewers": [
+          "sonic-reviewer"
+        ],
+        "validation": {
+          "function": "ValidateExternalDistributionProposal",
+          "objectParameter": "targetPage"
+        },
+        "mergeAction": "MergeExternalDistributionProposal",
+        "mergeObjectParameter": "targetPage",
+        "maxToolCalls": 10,
+        "timeoutSeconds": 86400,
+        "llm": {
+          "model": {
+            "provider": "deepseek",
+            "name": "deepseek-flash"
+          },
+          "systemPrompt": "Phase-1 migrated carry-over placeholder (matches unmapped AIP_CONSULTATION_SYSTEM_PROMPT in live migrated base revision)"
+        }
+      }
+    }
+  ]
+}
