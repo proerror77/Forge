@@ -12,20 +12,36 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
+import {
+  resolveGatewayOperatorToken,
+  triggerFoundryPipelines,
+  writeCsvIfChanged,
+  writeFileIfChanged,
+} from './foundry-pipeline-trigger.mjs';
 import {
   buildCalendarIndex, calendarIdentity, calendarIdentityKey, calendarScheduleId, cleanReference, matchScheduleRelationships,
 } from './schedule-identity.mjs';
 
 const execFileAsync = promisify(execFile);
-const LARK_CLI = process.env.MDN_LARK_CLI_PATH || 'lark-cli';
-const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
-const OUTPUT_DIR = resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(HOME, 'pipeline-inputs'));
+
+function resolveDefaultLarkCli() {
+  return process.env.MDN_LARK_CLI_PATH || 'lark-cli';
+}
+
+function resolveDefaultHome() {
+  return process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+}
+
+function resolveDefaultOutputDir(homeDir) {
+  return resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(homeDir, 'pipeline-inputs'));
+}
+
 function resolveSalesDir() {
   if (process.env.FORGE_SALES_DIR) return resolve(process.env.FORGE_SALES_DIR);
   if (process.env.MDN_FORGE_SALES_DIR) return resolve(process.env.MDN_FORGE_SALES_DIR);
@@ -33,16 +49,15 @@ function resolveSalesDir() {
   if (existsSync(relativeSalesDir)) return relativeSalesDir;
   return join(homedir(), 'Documents', 'Forge', 'sales');
 }
-const SALES_DIR = resolveSalesDir();
-const GATEWAY_URL = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
 
-function loadOperatorToken() {
-  const direct = (process.env.FOUNDRY_DEV_TOKEN || process.env.EIGOS_DEV_TOKEN || '').trim();
-  if (direct) return direct;
-  const raw = readFileSync(join(HOME, 'env'), 'utf8');
-  const m = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
-  if (!m) throw new Error('FOUNDRY_DEV_TOKEN not found');
-  return m[1].trim();
+function resolveDefaultGatewayUrl() {
+  return (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+}
+
+function loadOperatorToken({ token, homeDir } = {}) {
+  const resolved = resolveGatewayOperatorToken({ token, homeDir: homeDir || resolveDefaultHome(), env: process.env });
+  if (!resolved) throw new Error('FOUNDRY_DEV_TOKEN not found');
+  return resolved;
 }
 
 export const FEISHU_TASK_GUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -50,7 +65,7 @@ const WORK_ITEM_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 const OPEN_WORK_ITEM_STATUSES = new Set(['todo', 'in_progress', 'blocked']);
 
 export function resolveFeishuTaskInboundConfig({
-  allowlistPath = join(HOME, 'state', 'feishu-task-inbound-allowlist.json'),
+  allowlistPath = join(resolveDefaultHome(), 'state', 'feishu-task-inbound-allowlist.json'),
   env = process.env,
 } = {}) {
   const envOverride = String(env?.MDN_FEISHU_TASK_PILOT_WORK_ITEMS ?? '').trim();
@@ -108,11 +123,12 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   const mode = opts.mode ?? (Array.isArray(opts.workItems) ? 'allowlist' : 'all_linked');
   if (mode === 'disabled') return null;
 
-  const gatewayUrl = String(opts.gatewayUrl ?? GATEWAY_URL).replace(/\/+$/, '');
+  const gatewayUrl = String(opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(gatewayUrl)) {
     throw new Error('Exact WorkItem pilot required');
   }
-  const outputDir = opts.outputDir ?? OUTPUT_DIR;
+  const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
   const maxTasks = Math.max(1, Number(opts.maxTasks ?? 100));
   const fetchImpl = opts.fetchImpl ?? fetch;
   const runCommand = opts.runCommand ?? (async (cmd, args, execOpts) => {
@@ -166,6 +182,7 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       if (matches.length !== 1 || matches[0].ref?.id !== id) continue;
       candidates.push({ id, guid });
     }
+    candidates.sort((a, b) => a.id.localeCompare(b.id));
   } else {
     const allLinked = await query({ sourceSystem: 'feishu_task' }, 100);
     const countByGuid = new Map();
@@ -174,8 +191,8 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       if (!FEISHU_TASK_GUID_RE.test(guid)) continue;
       countByGuid.set(guid, (countByGuid.get(guid) ?? 0) + 1);
     }
+    const eligible = [];
     for (const row of allLinked) {
-      if (candidates.length >= maxTasks) break;
       const id = String(row?.ref?.id ?? '').trim();
       const guid = String(row?.properties?.sourceId || '').trim().toLowerCase();
       if (
@@ -187,8 +204,10 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
         continue;
       }
       if (countByGuid.get(guid) !== 1) continue;
-      candidates.push({ id, guid });
+      eligible.push({ id, guid });
     }
+    eligible.sort((a, b) => a.id.localeCompare(b.id));
+    candidates.push(...eligible.slice(0, maxTasks));
   }
 
   const records = [];
@@ -199,7 +218,7 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
     if (seenWorkItems.has(id)) continue;
     seenWorkItems.add(id);
     const res = await runCommand(
-      'lark-cli',
+      opts.larkCli ?? resolveDefaultLarkCli(),
       ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: guid }), '--format', 'json'],
       { env: buildAugmentedEnv(), timeout: 8000, maxBuffer: 1024 * 1024 },
     );
@@ -233,42 +252,29 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
     });
   }
 
+  records.sort((a, b) => a.id.localeCompare(b.id));
+
+  let csvChange = null;
   if (!dryRun) {
     mkdirSync(outputDir, { recursive: true });
     const path = join(outputDir, 'feishu_task_completion_signals.csv');
-    writeCsvAtomic(path, ['id', 'name', 'taskGuid', 'workItemId', 'eventDigest'], records);
+    csvChange = writeCsvIfChanged(path, ['id', 'name', 'taskGuid', 'workItemId', 'eventDigest'], records);
   }
   return {
     mode,
     rows: records.length,
     scopedWorkItems: candidates.length,
     completedWorkItems: records.map(r => r.workItemId),
+    csvChange,
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
-function csvCell(val) {
-  if (val === null || val === undefined) return '';
-  const str = typeof val === 'string' ? val : String(val);
-  if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
-  return str;
-}
-
-function writeCsvAtomic(filePath, headers, rows) {
-  const lines = [headers.join(',')];
-  for (const row of rows) {
-    lines.push(headers.map((h) => csvCell(row[h])).join(','));
-  }
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, lines.join('\n') + '\n', 'utf8');
-  renameSync(tmpPath, filePath);
-}
-
-async function queryAllObjects(token, type) {
+async function queryAllObjects(gatewayUrl, token, type, fetchImpl = fetch) {
   const items = [];
   let cursor;
   for (let page = 0; page < 50; page++) {
-    const res = await fetch(`${GATEWAY_URL}/ontology/query`, {
+    const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } }),
@@ -285,8 +291,8 @@ async function queryAllObjects(token, type) {
   throw new Error(`Query ${type} exceeded the snapshot pagination limit`);
 }
 
-async function queryLink(token, targetType, fromRef, linkName) {
-  const res = await fetch(`${GATEWAY_URL}/ontology/query`, {
+async function queryLink(gatewayUrl, token, targetType, fromRef, linkName, fetchImpl = fetch) {
+  const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query: { type: targetType, from: { object: fromRef, link: linkName } } }),
@@ -399,29 +405,381 @@ function parseFeishuIso(val) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-export async function extractAuxPipelineInputs() {
-  const token = loadOperatorToken();
-  const env = buildAugmentedEnv(process.env);
-  const warnings = [];
-  mkdirSync(OUTPUT_DIR, { recursive: true });
+const MINUTES_HEADERS = Object.freeze([
+  'id', 'name', 'kind', 'meetingFollowThroughStatus',
+  'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
+  'sourceSystem', 'sourceId', 'confirmationState', 'notes',
+  'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
+]);
 
-  const [orgs, opps, existingSchedules, existingEvidences] = await Promise.all([
-    queryAllObjects(token, 'Organization'),
-    queryAllObjects(token, 'Opportunity'),
-    queryAllObjects(token, 'ScheduleEvent'),
-    queryAllObjects(token, 'Evidence'),
-  ]);
-
+async function buildOppByOrgId(gatewayUrl, token, opps, fetchImpl = fetch) {
   const oppByOrgId = new Map();
   for (const opp of opps) {
     if (['won', 'lost'].includes(opp.properties?.stage)) continue;
-    const orgsForOpp = await queryLink(token, 'Organization', opp.ref, 'organization');
+    const orgsForOpp = await queryLink(gatewayUrl, token, 'Organization', opp.ref, 'organization', fetchImpl);
     if (orgsForOpp.length !== 1) continue;
     const orgId = cleanReference(orgsForOpp[0].ref.id);
     const candidates = oppByOrgId.get(orgId) ?? [];
     candidates.push(cleanReference(opp.ref.id));
     oppByOrgId.set(orgId, candidates);
   }
+  return oppByOrgId;
+}
+
+function seedExistingMinutesMap(existingEvidences) {
+  const minutesById = new Map();
+  for (const ev of existingEvidences) {
+    const p = ev.properties ?? {};
+    if (!['meeting_minutes'].includes(p.kind) && !['feishu_minutes', 'mdn_schedule_completion'].includes(p.sourceSystem)) {
+      continue;
+    }
+    const id = ev.ref?.id;
+    if (!id || !/^ev-(min|cal)-/.test(id)) continue;
+    minutesById.set(id, {
+      id,
+      name: p.name ?? '',
+      kind: p.kind ?? 'meeting_minutes',
+      meetingFollowThroughStatus: p.meetingFollowThroughStatus ?? '',
+      sourceRef: p.sourceRef ?? `evidence:${id}`,
+      sourceVersion: p.sourceVersion ?? `ev-rev-${ev.revision ?? 1}`,
+      occurredAt: p.occurredAt ?? '',
+      recordedAt: p.recordedAt ?? p.occurredAt ?? '',
+      sourceSystem: p.sourceSystem ?? 'feishu_minutes',
+      sourceId: p.sourceId ?? id,
+      confirmationState: p.confirmationState ?? 'confirmed',
+      notes: p.notes ?? '',
+      matchedOrganizationId: cleanReference(p.matchedOrganizationId),
+      matchedOpportunityId: cleanReference(p.matchedOpportunityId),
+      relationshipReview: p.relationshipReview ?? '',
+    });
+  }
+  return minutesById;
+}
+
+function defaultExecRunner() {
+  return async (cmd, args, execOpts) => {
+    const { stdout, stderr } = await execFileAsync(cmd, args, execOpts);
+    return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
+  };
+}
+
+async function fetchFeishuMinutesIntoMap({
+  minutesById,
+  orgs,
+  oppByOrgId,
+  larkCli,
+  env,
+  runCommand,
+  warnings,
+  identityIssues,
+  now = new Date(),
+}) {
+  let newMinutesCount = 0;
+  try {
+    const startDate = new Date(now.getTime() - 14 * 86400_000).toISOString().slice(0, 10);
+    const searchOut = await runCommand(
+      larkCli,
+      ['minutes', '+search', '--as', 'user', '--start', startDate, '--page-size', '20', '--format', 'json'],
+      { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+    );
+    if (searchOut && searchOut.ok === false) {
+      throw new Error(searchOut.stderr || 'lark-cli minutes +search failed');
+    }
+    const parsed = JSON.parse(String(searchOut?.stdout ?? '').trim());
+    const items = parsed?.data?.items ?? [];
+    for (const m of items) {
+      const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
+      if (!tokenKey) continue;
+      const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
+      if (minutesById.has(evId)) continue;
+
+      let summaryText = '';
+      let todoText = '';
+      try {
+        const detOut = await runCommand(
+          larkCli,
+          ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
+          { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+        );
+        if (detOut && detOut.ok === false) {
+          throw new Error(detOut.stderr || 'lark-cli minutes +detail failed');
+        }
+        const det = JSON.parse(String(detOut?.stdout ?? '').trim());
+        const entry = Array.isArray(det?.data?.items) ? det.data.items[0] : (det?.data ?? det);
+        summaryText = typeof entry?.summary === 'string' ? entry.summary : JSON.stringify(entry?.summary ?? '');
+        todoText = Array.isArray(entry?.todos) ? entry.todos.map((t) => t.content || t.title || '').filter(Boolean).join('；') : '';
+      } catch (err) {
+        warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
+      }
+
+      const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
+      const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      if (!match.organizationId) {
+        if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
+        continue;
+      }
+      const occurredAt = m.create_time
+        ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
+        : '';
+      const notes = desensitizeIntakeText(
+        `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
+        1800,
+        title,
+      );
+      minutesById.set(evId, {
+        id: evId,
+        name: desensitizeIntakeText(`[客户会议纪要] ${title}`, 300, '[客户会议纪要]'),
+        kind: 'meeting_minutes',
+        meetingFollowThroughStatus: 'pending',
+        sourceRef: `feishu-minute:${tokenKey}`,
+        sourceVersion: `min:${createHash('sha256').update(notes).digest('hex').slice(0, 12)}`,
+        occurredAt,
+        recordedAt: occurredAt,
+        sourceSystem: 'feishu_minutes',
+        sourceId: tokenKey,
+        confirmationState: 'confirmed',
+        notes,
+        matchedOrganizationId: match.organizationId,
+        matchedOpportunityId: match.opportunityId ?? '',
+        relationshipReview: match.issues.length ? JSON.stringify(match.issues) : '',
+      });
+      newMinutesCount += 1;
+    }
+  } catch (err) {
+    warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
+  }
+  return newMinutesCount;
+}
+
+function collectDuplicateScheduleEvidence(minutesById, blockedSchedules = new Set()) {
+  const priorScheduleEvidence = new Map();
+  const blockedEvidence = new Set();
+  const duplicateIssues = [];
+  for (const ev of minutesById.values()) {
+    if (ev.sourceSystem !== 'mdn_schedule_completion') continue;
+    const scheduleId = ev.sourceRef.startsWith('schedule:') ? ev.sourceRef.slice('schedule:'.length) : ev.sourceId;
+    const ids = priorScheduleEvidence.get(scheduleId) ?? [];
+    priorScheduleEvidence.set(scheduleId, [...ids, ev.id]);
+  }
+  for (const [scheduleId, ids] of priorScheduleEvidence) {
+    if (ids.length > 1) {
+      duplicateIssues.push({ reason: 'duplicate_schedule_evidence', scheduleId, evidenceIds: [...ids].sort() });
+    }
+    if (ids.length > 1 || blockedSchedules.has(scheduleId)) {
+      ids.forEach(id => blockedEvidence.add(id));
+    }
+  }
+  return { priorScheduleEvidence, blockedEvidence, duplicateIssues };
+}
+
+export function parseAuxArgs(argv = []) {
+  let minutesOnly = false;
+  let taskCompletionsOnly = false;
+  let dryRun = false;
+  let triggerPipelines = true;
+  let forceTrigger = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--minutes-only') minutesOnly = true;
+    else if (a === '--task-completions-only') taskCompletionsOnly = true;
+    else if (a === '--dry-run') dryRun = true;
+    else if (a === '--trigger-pipelines') triggerPipelines = true;
+    else if (a === '--no-trigger') triggerPipelines = false;
+    else if (a === '--force-trigger') forceTrigger = true;
+  }
+  return { minutesOnly, taskCompletionsOnly, dryRun, triggerPipelines, forceTrigger };
+}
+
+/**
+ * Fast-path for real-time Feishu `minutes.minute.generated_v1` / `vc.note.generated_v1` events:
+ * refreshes ONLY `meeting_minutes.csv` and immediately triggers `meeting-minutes-pipeline`
+ * when changed (skipping calendar, sales assets, and task completions).
+ */
+export async function extractMeetingMinutesOnly(opts = {}) {
+  const {
+    triggerPipelines = true,
+    forceTrigger = false,
+    dryRun = false,
+    fetchImpl = fetch,
+    runCommand = defaultExecRunner(),
+    pipelineTimeoutMs,
+    now = new Date(),
+  } = opts;
+  const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
+  const gatewayUrl = (opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
+  const larkCli = opts.larkCli ?? resolveDefaultLarkCli();
+  const token = loadOperatorToken({ token: opts.token, homeDir });
+  const env = buildAugmentedEnv(process.env);
+  const warnings = [];
+  const identityIssues = [];
+
+  if (!dryRun) mkdirSync(outputDir, { recursive: true });
+
+  const [orgs, opps, existingEvidences] = await Promise.all([
+    queryAllObjects(gatewayUrl, token, 'Organization', fetchImpl),
+    queryAllObjects(gatewayUrl, token, 'Opportunity', fetchImpl),
+    queryAllObjects(gatewayUrl, token, 'Evidence', fetchImpl),
+  ]);
+  const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
+
+  const minutesById = seedExistingMinutesMap(existingEvidences);
+  const newMinutesCount = await fetchFeishuMinutesIntoMap({
+    minutesById,
+    orgs,
+    oppByOrgId,
+    larkCli,
+    env,
+    runCommand,
+    warnings,
+    identityIssues,
+    now,
+  });
+
+  const { blockedEvidence } = collectDuplicateScheduleEvidence(minutesById);
+  const minutesRows = [...minutesById.values()]
+    .filter(row => !blockedEvidence.has(row.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const minutesCsvPath = join(outputDir, 'meeting_minutes.csv');
+  const minutesWrite = dryRun
+    ? { path: minutesCsvPath, changed: false, skipped: true, rows: minutesRows.length }
+    : writeCsvIfChanged(minutesCsvPath, MINUTES_HEADERS, minutesRows);
+
+  const pipelinesToTrigger = minutesWrite.changed || forceTrigger ? ['meeting-minutes-pipeline'] : [];
+  const pipelineTrigger = triggerPipelines
+    ? await triggerFoundryPipelines({
+        gatewayUrl,
+        token,
+        pipelineNames: pipelinesToTrigger,
+        fetcher: fetchImpl,
+        timeoutMs: pipelineTimeoutMs,
+        dryRun,
+      })
+    : {
+        status: 'skipped',
+        reason: 'trigger_disabled',
+        triggered: [],
+        skipped: pipelinesToTrigger,
+        errors: [],
+      };
+
+  return {
+    status: 'extracted',
+    mode: dryRun ? 'dry-run' : 'minutes-only',
+    readOnlyOntologyMode: true,
+    outputDir,
+    files: {
+      meeting_minutes: {
+        path: minutesCsvPath,
+        rows: minutesRows.length,
+        newMinutes: newMinutesCount,
+      },
+    },
+    csvChanges: {
+      meeting_minutes: minutesWrite,
+    },
+    pipelineTrigger,
+    warnings,
+  };
+}
+
+export async function extractTaskCompletionsOnly(opts = {}) {
+  const {
+    dryRun = false,
+    triggerPipelines = true,
+    forceTrigger = false,
+    fetchImpl = fetch,
+    runCommand,
+    pipelineTimeoutMs,
+  } = opts;
+  const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
+  const gatewayUrl = (opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
+  const inboundConfig = opts.inboundConfig ?? resolveFeishuTaskInboundConfig({
+    allowlistPath: opts.allowlistPath ?? join(homeDir, 'state', 'feishu-task-inbound-allowlist.json'),
+    env: opts.env ?? process.env,
+  });
+  if (inboundConfig.mode === 'disabled') {
+    return {
+      status: 'disabled',
+      mode: 'disabled',
+      taskCompletionSignals: null,
+      pipelineTrigger: { status: 'no_change', triggered: [], skipped: [], errors: [] },
+    };
+  }
+  const token = loadOperatorToken({ token: opts.token, homeDir });
+  if (!dryRun) mkdirSync(outputDir, { recursive: true });
+  const taskCompletionSignals = await extractBoundFeishuCompletions(token, {
+    ...inboundConfig,
+    homeDir,
+    outputDir,
+    gatewayUrl,
+    fetchImpl,
+    ...(runCommand ? { runCommand } : {}),
+    dryRun,
+  });
+  const csvChange = taskCompletionSignals?.csvChange ?? null;
+  const pipelinesToTrigger =
+    csvChange?.changed || forceTrigger ? ['feishu-bound-task-completion-pipeline'] : [];
+  const pipelineTrigger = triggerPipelines
+    ? await triggerFoundryPipelines({
+        gatewayUrl,
+        token,
+        pipelineNames: pipelinesToTrigger,
+        fetcher: fetchImpl,
+        timeoutMs: pipelineTimeoutMs,
+        dryRun,
+      })
+    : {
+        status: 'skipped',
+        reason: 'trigger_disabled',
+        triggered: [],
+        skipped: pipelinesToTrigger,
+        errors: [],
+      };
+  return {
+    status: 'extracted',
+    mode: dryRun ? 'dry-run' : 'apply',
+    inboundMode: inboundConfig.mode,
+    taskCompletionSignals,
+    csvChanges: {
+      feishu_task_completion_signals: csvChange,
+    },
+    pipelineTrigger,
+  };
+}
+
+export async function extractAuxPipelineInputs(opts = {}) {
+  if (opts.minutesOnly) return extractMeetingMinutesOnly(opts);
+  if (opts.taskCompletionsOnly) return extractTaskCompletionsOnly(opts);
+
+  const {
+    triggerPipelines = true,
+    forceTrigger = false,
+    dryRun = false,
+    fetchImpl = fetch,
+    runCommand = defaultExecRunner(),
+    pipelineTimeoutMs,
+    now = new Date(),
+  } = opts;
+  const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
+  const gatewayUrl = (opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
+  const salesDir = resolve(opts.salesDir ?? resolveSalesDir());
+  const larkCli = opts.larkCli ?? resolveDefaultLarkCli();
+  const token = loadOperatorToken({ token: opts.token, homeDir });
+  const env = buildAugmentedEnv(process.env);
+  const warnings = [];
+  if (!dryRun) mkdirSync(outputDir, { recursive: true });
+
+  const [orgs, opps, existingSchedules, existingEvidences] = await Promise.all([
+    queryAllObjects(gatewayUrl, token, 'Organization', fetchImpl),
+    queryAllObjects(gatewayUrl, token, 'Opportunity', fetchImpl),
+    queryAllObjects(gatewayUrl, token, 'ScheduleEvent', fetchImpl),
+    queryAllObjects(gatewayUrl, token, 'Evidence', fetchImpl),
+  ]);
+
+  const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
 
   // =========================================================================
   // 1. schedule_events.csv (Feishu Calendar + existing ScheduleEvents)
@@ -464,21 +822,24 @@ export async function extractAuxPipelineInputs() {
       sourceSystem: p.sourceSystem ?? 'feishu_calendar',
       sourceId: p.sourceId ?? id,
       sourceVersion: p.sourceVersion ?? `rev-${sc.revision ?? 1}`,
-      occurredAt: p.occurredAt ?? p.startAt ?? new Date().toISOString(),
+      occurredAt: p.occurredAt ?? p.startAt ?? '',
       confirmationState: p.confirmationState ?? 'confirmed',
     });
   }
 
   let feishuCalCount = 0;
   try {
-    const startIso = new Date(Date.now() - 7 * 86400_000).toISOString();
-    const endIso = new Date(Date.now() + 14 * 86400_000).toISOString();
-    const { stdout } = await execFileAsync(
-      LARK_CLI,
+    const startIso = new Date(now.getTime() - 7 * 86400_000).toISOString();
+    const endIso = new Date(now.getTime() + 14 * 86400_000).toISOString();
+    const calOut = await runCommand(
+      larkCli,
       ['calendar', '+agenda', '--as', 'user', '--start', startIso, '--end', endIso, '--format', 'json'],
       { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
     );
-    const parsed = JSON.parse(stdout.trim());
+    if (calOut && calOut.ok === false) {
+      throw new Error(calOut.stderr || 'lark-cli calendar +agenda failed');
+    }
+    const parsed = JSON.parse(String(calOut?.stdout ?? '').trim());
     const events = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? parsed?.data?.events ?? parsed?.items);
     if (parsed?.ok === false || !Array.isArray(events)) throw new Error('飞书日历快照无有效事件列表');
     const index = buildCalendarIndex([...scheduleById.values()], events);
@@ -514,7 +875,7 @@ export async function extractAuxPipelineInputs() {
       const previous = resolved.row;
       const id = previous?.id ?? calendarScheduleId(identity);
       const dedupeKey = previous?.dedupeKey ?? `feishu-cal-${id}`;
-      const isCompleted = Date.parse(endAt) < Date.now();
+      const isCompleted = Date.parse(endAt) < now.getTime();
       const isHistorical = previous?.status === 'completed' || previous?.status === 'cancelled';
       const preserveMatch = isHistorical || (previous && previous.sourceSystem !== 'feishu_calendar');
       const match = preserveMatch ? {
@@ -566,132 +927,39 @@ export async function extractAuxPipelineInputs() {
     if (!identityIssues.some(existing => JSON.stringify(existing.resource) === JSON.stringify(issue.resource))) identityIssues.push(issue);
   }
   historicalIndex.blocked.forEach(id => blockedSchedules.add(id));
-  const scheduleRows = [...scheduleById.values()].filter(row => !blockedSchedules.has(row.id));
-  const scheduleCsvPath = join(OUTPUT_DIR, 'schedule_events.csv');
-  writeCsvAtomic(scheduleCsvPath, scheduleHeaders, scheduleRows);
+  const scheduleRows = [...scheduleById.values()]
+    .filter(row => !blockedSchedules.has(row.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const scheduleCsvPath = join(outputDir, 'schedule_events.csv');
+  const scheduleWrite = dryRun
+    ? { path: scheduleCsvPath, changed: false, skipped: true, rows: scheduleRows.length }
+    : writeCsvIfChanged(scheduleCsvPath, scheduleHeaders, scheduleRows);
 
   // =========================================================================
   // 2. meeting_minutes.csv (Feishu Minutes + completed client schedules + existing meeting Evidence)
   // =========================================================================
-  const minutesHeaders = [
-    'id', 'name', 'kind', 'meetingFollowThroughStatus',
-    'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
-    'sourceSystem', 'sourceId', 'confirmationState', 'notes',
-    'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
-  ];
-  const minutesById = new Map();
-
-  // Seed with existing meeting_minutes / schedule-completion Evidence rows (preserving followThroughStatus)
-  for (const ev of existingEvidences) {
-    const p = ev.properties ?? {};
-    if (!['meeting_minutes'].includes(p.kind) && !['feishu_minutes', 'mdn_schedule_completion'].includes(p.sourceSystem)) {
-      continue;
-    }
-    const id = ev.ref?.id;
-    if (!id || !/^ev-(min|cal)-/.test(id)) continue;
-    minutesById.set(id, {
-      id,
-      name: p.name ?? '',
-      kind: p.kind ?? 'meeting_minutes',
-      meetingFollowThroughStatus: p.meetingFollowThroughStatus ?? '',
-      sourceRef: p.sourceRef ?? `evidence:${id}`,
-      sourceVersion: p.sourceVersion ?? `ev-rev-${ev.revision ?? 1}`,
-      occurredAt: p.occurredAt ?? new Date().toISOString(),
-      recordedAt: p.recordedAt ?? p.occurredAt ?? new Date().toISOString(),
-      sourceSystem: p.sourceSystem ?? 'feishu_minutes',
-      sourceId: p.sourceId ?? id,
-      confirmationState: p.confirmationState ?? 'confirmed',
-      notes: p.notes ?? '',
-      matchedOrganizationId: cleanReference(p.matchedOrganizationId),
-      matchedOpportunityId: cleanReference(p.matchedOpportunityId),
-      relationshipReview: p.relationshipReview ?? '',
-    });
-  }
-
-  let newMinutesCount = 0;
-  try {
-    const startDate = new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10);
-    const { stdout } = await execFileAsync(
-      LARK_CLI,
-      ['minutes', '+search', '--as', 'user', '--start', startDate, '--page-size', '20', '--format', 'json'],
-      { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
-    );
-    const parsed = JSON.parse(stdout.trim());
-    const items = parsed?.data?.items ?? [];
-    for (const m of items) {
-      const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
-      if (!tokenKey) continue;
-      const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
-      if (minutesById.has(evId)) continue;
-
-      let summaryText = '';
-      let todoText = '';
-      try {
-        const detOut = await execFileAsync(
-          LARK_CLI,
-          ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
-          { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
-        );
-        const det = JSON.parse(detOut.stdout.trim());
-        const entry = Array.isArray(det?.data?.items) ? det.data.items[0] : (det?.data ?? det);
-        summaryText = typeof entry?.summary === 'string' ? entry.summary : JSON.stringify(entry?.summary ?? '');
-        todoText = Array.isArray(entry?.todos) ? entry.todos.map((t) => t.content || t.title || '').filter(Boolean).join('；') : '';
-      } catch (err) {
-        warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
-      }
-
-      const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
-      const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
-      if (!match.organizationId) {
-        if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
-        continue;
-      }
-      const occurredAt = m.create_time
-        ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
-        : new Date().toISOString();
-      const notes = desensitizeIntakeText(
-        `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
-        1800,
-        title,
-      );
-      minutesById.set(evId, {
-        id: evId,
-        name: desensitizeIntakeText(`[客户会议纪要] ${title}`, 300, '[客户会议纪要]'),
-        kind: 'meeting_minutes',
-        meetingFollowThroughStatus: 'pending',
-        sourceRef: `feishu-minute:${tokenKey}`,
-        sourceVersion: `min:${createHash('sha256').update(notes).digest('hex').slice(0, 12)}`,
-        occurredAt,
-        recordedAt: new Date().toISOString(),
-        sourceSystem: 'feishu_minutes',
-        sourceId: tokenKey,
-        confirmationState: 'confirmed',
-        notes,
-        matchedOrganizationId: match.organizationId,
-        matchedOpportunityId: match.opportunityId ?? '',
-        relationshipReview: match.issues.length ? JSON.stringify(match.issues) : '',
-      });
-      newMinutesCount += 1;
-    }
-  } catch (err) {
-    warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
-  }
+  const minutesById = seedExistingMinutesMap(existingEvidences);
+  const newMinutesCount = await fetchFeishuMinutesIntoMap({
+    minutesById,
+    orgs,
+    oppByOrgId,
+    larkCli,
+    env,
+    runCommand,
+    warnings,
+    identityIssues,
+    now,
+  });
 
   // Also emit recently completed external client schedules as outreach_activity Evidence
-  const nowMs = Date.now();
+  const nowMs = now.getTime();
   let completedSchedEvCount = 0;
-  const priorScheduleEvidence = new Map();
-  const blockedEvidence = new Set();
-  for (const ev of minutesById.values()) {
-    if (ev.sourceSystem !== 'mdn_schedule_completion') continue;
-    const scheduleId = ev.sourceRef.startsWith('schedule:') ? ev.sourceRef.slice('schedule:'.length) : ev.sourceId;
-    const ids = priorScheduleEvidence.get(scheduleId) ?? [];
-    priorScheduleEvidence.set(scheduleId, [...ids, ev.id]);
-  }
-  for (const [scheduleId, ids] of priorScheduleEvidence) {
-    if (ids.length > 1) identityIssues.push({ reason: 'duplicate_schedule_evidence', scheduleId, evidenceIds: ids.sort() });
-    if (ids.length > 1 || blockedSchedules.has(scheduleId)) ids.forEach(id => blockedEvidence.add(id));
-  }
+  const {
+    priorScheduleEvidence,
+    blockedEvidence,
+    duplicateIssues,
+  } = collectDuplicateScheduleEvidence(minutesById, blockedSchedules);
+  identityIssues.push(...duplicateIssues);
   for (const sc of scheduleRows) {
     if (!['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
     if (sc.status === 'cancelled' || !sc.matchedOrganizationId) continue;
@@ -699,6 +967,7 @@ export async function extractAuxPipelineInputs() {
     if (!Number.isFinite(endMs) || endMs > nowMs || nowMs - endMs > 14 * 86400_000) continue;
     const evId = `ev-cal-${createHash('sha256').update(sc.id).digest('hex').slice(0, 20)}`;
     if (minutesById.has(evId) || priorScheduleEvidence.has(sc.id)) continue;
+    const endedIso = new Date(endMs).toISOString();
     minutesById.set(evId, {
       id: evId,
       name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
@@ -706,8 +975,8 @@ export async function extractAuxPipelineInputs() {
       meetingFollowThroughStatus: '',
       sourceRef: `schedule:${sc.id}`,
       sourceVersion: `sched:${sc.sourceVersion}`,
-      occurredAt: new Date(endMs).toISOString(),
-      recordedAt: new Date().toISOString(),
+      occurredAt: endedIso,
+      recordedAt: endedIso,
       sourceSystem: 'mdn_schedule_completion',
       sourceId: sc.id,
       confirmationState: 'confirmed',
@@ -725,13 +994,17 @@ export async function extractAuxPipelineInputs() {
       if (evidenceIds.length) issue.evidenceIds = evidenceIds;
     }
   }
-  const minutesRows = [...minutesById.values()].filter(row => !blockedEvidence.has(row.id));
-  const minutesCsvPath = join(OUTPUT_DIR, 'meeting_minutes.csv');
-  writeCsvAtomic(minutesCsvPath, minutesHeaders, minutesRows);
-  const reviewPath = join(OUTPUT_DIR, 'calendar-identity-review.json');
-  const temporaryReview = `${reviewPath}.${process.pid}.tmp`;
-  writeFileSync(temporaryReview, JSON.stringify({ issues: identityIssues }, null, 2) + '\n', { mode: 0o600 });
-  renameSync(temporaryReview, reviewPath);
+  const minutesRows = [...minutesById.values()]
+    .filter(row => !blockedEvidence.has(row.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const minutesCsvPath = join(outputDir, 'meeting_minutes.csv');
+  const minutesWrite = dryRun
+    ? { path: minutesCsvPath, changed: false, skipped: true, rows: minutesRows.length }
+    : writeCsvIfChanged(minutesCsvPath, MINUTES_HEADERS, minutesRows);
+  const reviewPath = join(outputDir, 'calendar-identity-review.json');
+  if (!dryRun) {
+    writeFileIfChanged(reviewPath, JSON.stringify({ issues: identityIssues }, null, 2) + '\n', { mode: 0o600 });
+  }
 
   // =========================================================================
   // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, SHA-256 versioned)
@@ -742,11 +1015,11 @@ export async function extractAuxPipelineInputs() {
     'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
   ];
   const assetRows = [];
-  const nowIso = new Date().toISOString();
   for (const item of SALES_ASSET_CATALOG) {
-    const fullPath = join(SALES_DIR, item.file);
+    const fullPath = join(salesDir, item.file);
     if (!existsSync(fullPath)) continue;
     const fileSha = createHash('sha256').update(readFileSync(fullPath)).digest('hex').slice(0, 16);
+    const fileMtimeIso = statSync(fullPath).mtime.toISOString();
     assetRows.push({
       id: item.id,
       name: item.name,
@@ -759,53 +1032,91 @@ export async function extractAuxPipelineInputs() {
       sourceSystem: 'forge_sales_repo',
       sourceId: item.file,
       sourceVersion: fileSha,
-      occurredAt: nowIso,
+      occurredAt: fileMtimeIso,
       confirmationState: 'confirmed',
     });
   }
-  const assetCsvPath = join(OUTPUT_DIR, 'sales_assets.csv');
-  writeCsvAtomic(assetCsvPath, assetHeaders, assetRows);
+  const assetCsvPath = join(outputDir, 'sales_assets.csv');
+  const assetWrite = dryRun
+    ? { path: assetCsvPath, changed: false, skipped: true, rows: assetRows.length }
+    : writeCsvIfChanged(assetCsvPath, assetHeaders, assetRows);
 
   let taskCompletionSignals = null;
   try {
-    const inboundConfig = resolveFeishuTaskInboundConfig();
-    taskCompletionSignals = await extractBoundFeishuCompletions(token, inboundConfig);
+    const inboundConfig = opts.inboundConfig ?? resolveFeishuTaskInboundConfig({
+      allowlistPath: opts.allowlistPath ?? join(homeDir, 'state', 'feishu-task-inbound-allowlist.json'),
+      env: opts.env ?? process.env,
+    });
+    taskCompletionSignals = await extractBoundFeishuCompletions(token, {
+      ...inboundConfig,
+      homeDir,
+      outputDir,
+      gatewayUrl,
+      fetchImpl,
+      ...(opts.runCommand ? { runCommand: opts.runCommand } : {}),
+      dryRun,
+    });
   } catch {
     warnings.push('Bound Feishu task status unverified; no new completion snapshot');
   }
+
+  // =========================================================================
+  // 4. Immediately trigger changed Foundry D1 pipelines in exact dependency order
+  // =========================================================================
+  const pipelinesToTrigger = [];
+  if (taskCompletionSignals?.csvChange?.changed || (forceTrigger && taskCompletionSignals)) {
+    pipelinesToTrigger.push('feishu-bound-task-completion-pipeline');
+  }
+  if (minutesWrite.changed || forceTrigger) {
+    pipelinesToTrigger.push('meeting-minutes-pipeline');
+  }
+  if (scheduleWrite.changed || forceTrigger) {
+    pipelinesToTrigger.push('schedule-events-pipeline');
+  }
+  if (assetWrite.changed || forceTrigger) {
+    pipelinesToTrigger.push('sales-assets-pipeline');
+  }
+
+  const pipelineTrigger = triggerPipelines
+    ? await triggerFoundryPipelines({
+        gatewayUrl,
+        token,
+        pipelineNames: pipelinesToTrigger,
+        fetcher: fetchImpl,
+        timeoutMs: pipelineTimeoutMs,
+        dryRun,
+      })
+    : {
+        status: 'skipped',
+        reason: 'trigger_disabled',
+        triggered: [],
+        skipped: pipelinesToTrigger,
+        errors: [],
+      };
+
   return {
     status: 'extracted',
     readOnlyOntologyMode: true,
-    outputDir: OUTPUT_DIR,
+    outputDir,
     files: {
       schedule_events: { path: scheduleCsvPath, rows: scheduleRows.length, feishuCalendarExtracted: feishuCalCount },
       meeting_minutes: { path: minutesCsvPath, rows: minutesRows.length, newMinutes: newMinutesCount, completedScheduleEvidences: completedSchedEvCount },
       sales_assets: { path: assetCsvPath, rows: assetRows.length },
       ...(taskCompletionSignals ? { feishu_task_completion_signals: taskCompletionSignals } : {}),
     },
+    csvChanges: {
+      ...(taskCompletionSignals ? { feishu_task_completion_signals: taskCompletionSignals.csvChange ?? null } : {}),
+      meeting_minutes: minutesWrite,
+      schedule_events: scheduleWrite,
+      sales_assets: assetWrite,
+    },
+    pipelineTrigger,
     warnings,
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  let summary;
-  if (process.argv.includes('--task-completions-only')) {
-    const dryRun = process.argv.includes('--dry-run');
-    const inboundConfig = resolveFeishuTaskInboundConfig();
-    if (inboundConfig.mode === 'disabled') {
-      summary = { status: 'disabled', mode: 'disabled', taskCompletionSignals: null };
-    } else {
-      if (!dryRun) mkdirSync(OUTPUT_DIR, { recursive: true });
-      summary = {
-        status: 'extracted',
-        mode: dryRun ? 'dry-run' : 'apply',
-        inboundMode: inboundConfig.mode,
-        taskCompletionSignals: await extractBoundFeishuCompletions(loadOperatorToken(), {
-          ...inboundConfig,
-          dryRun,
-        }),
-      };
-    }
-  } else summary = await extractAuxPipelineInputs();
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const args = parseAuxArgs(process.argv.slice(2));
+  const summary = await extractAuxPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));
 }

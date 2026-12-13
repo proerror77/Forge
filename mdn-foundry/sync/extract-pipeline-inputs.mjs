@@ -20,54 +20,47 @@
  * on schedule inside `worker` (via `PipelineSyncScheduler`) or on demand.
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { collectAndIngest } from './collect-comm-intake.mjs';
+import {
+  resolveGatewayOperatorToken,
+  triggerFoundryPipelines,
+  writeCsvIfChanged,
+} from './foundry-pipeline-trigger.mjs';
 
-const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
-const OUTPUT_DIR = resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(HOME, 'pipeline-inputs'));
-const GATEWAY_URL = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+function resolveDefaultHome() {
+  return process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+}
 
-function loadOperatorToken() {
-  const direct = (process.env.FOUNDRY_DEV_TOKEN || process.env.EIGOS_DEV_TOKEN || '').trim();
-  if (direct) return direct;
-  const envPath = join(HOME, 'env');
-  const raw = readFileSync(envPath, 'utf8');
-  const m = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
-  if (!m) throw new Error(`FOUNDRY_DEV_TOKEN not found in ${envPath}`);
-  return m[1].trim();
+function resolveDefaultOutputDir(homeDir) {
+  return resolve(process.env.MDN_PIPELINE_INPUT_DIR || join(homeDir, 'pipeline-inputs'));
+}
+
+function resolveDefaultGatewayUrl() {
+  return (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
+}
+
+function loadOperatorToken({ token, homeDir } = {}) {
+  const resolved = resolveGatewayOperatorToken({ token, homeDir, env: process.env });
+  if (!resolved) {
+    throw new Error(`FOUNDRY_DEV_TOKEN not found in ${join(homeDir || resolveDefaultHome(), 'env')}`);
+  }
+  return resolved;
 }
 
 function salesKey(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-function csvCell(val) {
-  if (val === null || val === undefined) return '';
-  const str = typeof val === 'string' ? val : String(val);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-function writeCsvAtomic(filePath, headers, rows) {
-  const lines = [headers.join(',')];
-  for (const row of rows) {
-    lines.push(headers.map((h) => csvCell(row[h])).join(','));
-  }
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, lines.join('\n') + '\n', 'utf8');
-  renameSync(tmpPath, filePath);
-}
-
-async function queryAllObjects(token, type) {
+async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   const items = [];
   let cursor;
   for (let page = 0; page < 50; page++) {
     const body = { query: { type, limit: 100, ...(cursor ? { cursor } : {}) } };
-    const res = await fetch(`${GATEWAY_URL}/ontology/query`, {
+    const res = await fetcher(`${gatewayUrl}/ontology/query`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -88,10 +81,13 @@ async function queryAllObjects(token, type) {
   return items;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let windowHours = 72;
   let crmOnly = false;
   let channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'];
+  let triggerPipelines = true;
+  let forceTrigger = false;
+  let dryRun = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--window-hours') windowHours = Number(argv[++i] || 72);
@@ -101,9 +97,17 @@ function parseArgs(argv) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+    } else if (a === '--trigger-pipelines') {
+      triggerPipelines = true;
+    } else if (a === '--no-trigger') {
+      triggerPipelines = false;
+    } else if (a === '--force-trigger') {
+      forceTrigger = true;
+    } else if (a === '--dry-run') {
+      dryRun = true;
     }
   }
-  return { windowHours, crmOnly, channels };
+  return { windowHours, crmOnly, channels, triggerPipelines, forceTrigger, dryRun };
 }
 
 /** CRM 对象的 ID 前缀，与 implementation.mjs 字段权威规则的来源对象判定一致（运行目录里的副本不能引入 implementation.mjs）。 */
@@ -142,7 +146,7 @@ export function crmOrganizationRows(orgs) {
       sourceSystem: p.sourceSystem ?? 'mdn_company_crm',
       sourceId: sourceId || id,
       sourceVersion: p.sourceVersion ?? `v060-${obj.revision ?? 1}`,
-      occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? new Date().toISOString(),
+      occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? '',
     };
   }).filter(row => hasPrefix(CRM_ORGANIZATION_ID_PREFIXES, row.id));
 }
@@ -169,37 +173,50 @@ export function crmPersonRows(persons) {
       sourceSystem: p.sourceSystem ?? 'mdn_company_crm',
       sourceId: sourceId || id,
       sourceVersion: p.sourceVersion ?? `v060-${obj.revision ?? 1}`,
-      occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? new Date().toISOString(),
+      occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? '',
     };
   }).filter(row => hasPrefix(CRM_PERSON_ID_PREFIXES, row.id));
 }
 
 export async function extractPipelineInputs(opts = {}) {
-  const { windowHours = 72, crmOnly = false, channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'] } = opts;
-  const token = loadOperatorToken();
-  mkdirSync(OUTPUT_DIR, { recursive: true });
+  const {
+    windowHours = 72,
+    crmOnly = false,
+    channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'],
+    triggerPipelines = true,
+    forceTrigger = false,
+    dryRun = false,
+    fetcher = fetch,
+    pipelineTimeoutMs,
+    collectAndIngestFn = collectAndIngest,
+  } = opts;
+  const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
+  const gatewayUrl = (opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
+  const token = loadOperatorToken({ token: opts.token, homeDir });
+  mkdirSync(outputDir, { recursive: true });
 
   // 1. Export CRM Organizations & Persons for the D1 writeback (strictly read-only query; CRM objects only)
   const [orgs, persons, existingIntakes] = await Promise.all([
-    queryAllObjects(token, 'Organization'),
-    queryAllObjects(token, 'Person'),
-    queryAllObjects(token, 'CommunicationIntake'),
+    queryAllObjects(gatewayUrl, token, 'Organization', fetcher),
+    queryAllObjects(gatewayUrl, token, 'Person', fetcher),
+    queryAllObjects(gatewayUrl, token, 'CommunicationIntake', fetcher),
   ]);
 
-  const orgRows = crmOrganizationRows(orgs);
-  const orgCsvPath = join(OUTPUT_DIR, 'crm_organizations.csv');
-  writeCsvAtomic(orgCsvPath, orgHeaders, orgRows);
+  const orgRows = crmOrganizationRows(orgs).sort((a, b) => a.id.localeCompare(b.id));
+  const orgCsvPath = join(outputDir, 'crm_organizations.csv');
+  const orgWrite = writeCsvIfChanged(orgCsvPath, orgHeaders, orgRows);
 
-  const personRows = crmPersonRows(persons);
-  const personCsvPath = join(OUTPUT_DIR, 'crm_persons.csv');
-  writeCsvAtomic(personCsvPath, personHeaders, personRows);
+  const personRows = crmPersonRows(persons).sort((a, b) => a.id.localeCompare(b.id));
+  const personCsvPath = join(outputDir, 'crm_persons.csv');
+  const personWrite = writeCsvIfChanged(personCsvPath, personHeaders, personRows);
 
   // 2. Capture live 4-channel communications in strict dry-run mode (ZERO Ontology writes)
   let captureReport = null;
   if (!crmOnly) {
-    captureReport = await collectAndIngest({
+    captureReport = await collectAndIngestFn({
       mode: 'dry-run',
-      gatewayUrl: GATEWAY_URL,
+      gatewayUrl,
       gatewayExplicit: true,
       token,
       windowHours,
@@ -257,7 +274,7 @@ export async function extractPipelineInputs(opts = {}) {
       sourceSystem: p.sourceSystem ?? p.channel ?? '',
       sourceId: p.sourceId ?? id,
       sourceVersion: p.sourceVersion ?? '',
-      occurredAt: p.occurredAt ?? p.recordedAt ?? new Date().toISOString(),
+      occurredAt: p.occurredAt ?? p.recordedAt ?? '',
       confirmationState: p.confirmationState ?? 'provisional',
     });
   }
@@ -316,25 +333,56 @@ export async function extractPipelineInputs(opts = {}) {
       sourceSystem: inp.channel,
       sourceId: inp.sourceId,
       sourceVersion: version,
-      occurredAt: inp.occurredAt ?? new Date().toISOString(),
+      occurredAt: inp.occurredAt ?? '',
       confirmationState: 'provisional',
     });
     newlyExtractedCount += 1;
   }
 
-  const commRows = [...byId.values()].sort((a, b) => String(b.occurredAt).localeCompare(String(a.occurredAt)));
-  const commCsvPath = join(OUTPUT_DIR, 'comm_intake.csv');
-  writeCsvAtomic(commCsvPath, commHeaders, commRows);
+  const commRows = [...byId.values()].sort(
+    (a, b) => String(b.occurredAt).localeCompare(String(a.occurredAt)) || String(a.id).localeCompare(String(b.id)),
+  );
+  const commCsvPath = join(outputDir, 'comm_intake.csv');
+  const commWrite = writeCsvIfChanged(commCsvPath, commHeaders, commRows);
+
+  // 4. Immediately trigger changed Foundry D1 pipelines in strict dependency order
+  const pipelinesToTrigger = [];
+  if (orgWrite.changed || forceTrigger) pipelinesToTrigger.push('crm-organizations-pipeline');
+  if (personWrite.changed || forceTrigger) pipelinesToTrigger.push('crm-persons-pipeline');
+  if (commWrite.changed || forceTrigger) pipelinesToTrigger.push('comm-intake-pipeline');
+
+  const pipelineTrigger = triggerPipelines
+    ? await triggerFoundryPipelines({
+        gatewayUrl,
+        token,
+        pipelineNames: pipelinesToTrigger,
+        fetcher,
+        timeoutMs: pipelineTimeoutMs,
+        dryRun,
+      })
+    : {
+        status: 'skipped',
+        reason: 'trigger_disabled',
+        triggered: [],
+        skipped: pipelinesToTrigger,
+        errors: [],
+      };
 
   return {
     status: 'extracted',
     readOnlyOntologyMode: !captureReport?.personalRoute,
-    outputDir: OUTPUT_DIR,
+    outputDir,
     files: {
       crm_organizations: { path: orgCsvPath, rows: orgRows.length },
       crm_persons: { path: personCsvPath, rows: personRows.length },
       comm_intake: { path: commCsvPath, rows: commRows.length, newlyExtracted: newlyExtractedCount },
     },
+    csvChanges: {
+      crm_organizations: orgWrite,
+      crm_persons: personWrite,
+      comm_intake: commWrite,
+    },
+    pipelineTrigger,
     channelCapture: captureReport
       ? {
           status: captureReport.status,
@@ -348,7 +396,7 @@ export async function extractPipelineInputs(opts = {}) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = parseArgs(process.argv.slice(2));
   const summary = await extractPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));

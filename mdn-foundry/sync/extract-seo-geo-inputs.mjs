@@ -35,6 +35,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  ingestFoundryTimeSeries,
+  resolveGatewayOperatorToken,
+  sanitizeSecret,
+  triggerFoundryPipelines,
+  writeCsvIfChanged,
+} from './foundry-pipeline-trigger.mjs';
 
 const GSC_API_BASE = 'https://www.googleapis.com/webmasters/v3';
 const GSC_URL_INSPECTION_ENDPOINT = 'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect';
@@ -101,6 +108,88 @@ export function formatCsv(headers, rows) {
     lines.push(headers.map(h => csvCell(row[h])).join(','));
   }
   return lines.join('\n') + '\n';
+}
+
+function parseCsvRecords(csvText) {
+  const text = String(csvText ?? '');
+  const records = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      row.push(field);
+      records.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      records.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    records.push(row);
+  }
+  if (records.length < 2) return [];
+  const headers = records[0];
+  const out = [];
+  for (let r = 1; r < records.length; r += 1) {
+    const cols = records[r];
+    if (cols.length === 1 && cols[0] === '') continue;
+    const obj = {};
+    for (let c = 0; c < headers.length; c += 1) {
+      obj[headers[c]] = cols[c] ?? '';
+    }
+    out.push(obj);
+  }
+  return out;
+}
+
+function loadPreviousCsvRowsById(csvPath) {
+  const map = new Map();
+  if (!csvPath || !existsSync(csvPath)) return map;
+  try {
+    const rows = parseCsvRecords(readFileSync(csvPath, 'utf8'));
+    for (const row of rows) {
+      if (row.id) map.set(row.id, row);
+    }
+  } catch {
+    // Ignore unreadable/corrupt prior CSV; fresh crawl will overwrite atomically
+  }
+  return map;
+}
+
+const SITE_CRAWL_SEMANTIC_FIELDS = Object.freeze([
+  'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
+  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+  'dataScope', 'http_latency_ms', 'sourceSystem', 'sourceId',
+]);
+
+function siteCrawlSemanticKey(row) {
+  return JSON.stringify(SITE_CRAWL_SEMANTIC_FIELDS.map(field => String(row?.[field] ?? '')));
 }
 
 export function writeFileAtomic(filePath, content) {
@@ -293,31 +382,7 @@ export function deriveFallbackPageMeta(urlStr) {
 }
 
 export function resolveOperatorToken({ token, homeDir } = {}) {
-  if (typeof token === 'string' && token.trim().length > 0) return token.trim();
-  for (const key of ['MDN_OPERATOR_TOKEN', 'FOUNDRY_DEV_TOKEN', 'EIGOS_DEV_TOKEN']) {
-    if (typeof process.env[key] === 'string' && process.env[key].trim().length > 0) {
-      return process.env[key].trim();
-    }
-  }
-  const tokensPath = join(homeDir, 'tokens.json');
-  if (existsSync(tokensPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(tokensPath, 'utf8'));
-      const candidate = parsed?.tokens?.operator?.token ?? parsed?.tokens?.['sonic-operator']?.token;
-      if (typeof candidate === 'string' && candidate.trim().length >= 16) {
-        return candidate.trim();
-      }
-    } catch {
-      // Fallback to env file
-    }
-  }
-  const envPath = join(homeDir, 'env');
-  if (existsSync(envPath)) {
-    const raw = readFileSync(envPath, 'utf8');
-    const match = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
-    if (match?.[1]) return match[1].trim().replace(/^['"]|['"]$/g, '');
-  }
-  return null;
+  return resolveGatewayOperatorToken({ token, homeDir, env: process.env });
 }
 
 async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeoutMs = DEFAULT_TIMEOUT_MS) {
@@ -373,6 +438,8 @@ export function siteCrawlIndexStatus(res) {
 export async function crawlSiteInventory({
   siteUrl = DEFAULT_SITE_URL,
   existingWebPages = [],
+  previousRowsById = null,
+  previousCsvPath = null,
   concurrency = DEFAULT_CONCURRENCY,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetcher = fetch,
@@ -453,8 +520,11 @@ export async function crawlSiteInventory({
 
   const crawlByUrl = new Map(crawledResults.map(r => [r.url, r]));
   const hreflangOkByUrl = evaluateHreflangReciprocity(crawlByUrl);
-  const occurredAt = now.toISOString();
-  const sourceVersion = `crawl:${occurredAt.slice(0, 10)}`;
+  const observedAt = now.toISOString();
+  const defaultSourceVersion = `crawl:${observedAt.slice(0, 10)}`;
+  const prevById = previousRowsById instanceof Map
+    ? previousRowsById
+    : loadPreviousCsvRowsById(previousCsvPath);
 
   const rows = [];
   const tspPoints = [];
@@ -475,7 +545,7 @@ export async function crawlSiteInventory({
     if (hreflangOk) hreflangOkCount += 1;
     if (res.error) errorCount += 1;
 
-    rows.push({
+    const baseRow = {
       id: meta.id,
       name: existing?.name ?? (res.title || meta.name),
       url: res.url,
@@ -492,8 +562,37 @@ export async function crawlSiteInventory({
       http_latency_ms: buildTspRef('mdn-site-crawl', meta.id, 'http_latency_ms', 'ms'),
       sourceSystem: 'pipe-mdn-site-crawl',
       sourceId: existing?.path ?? parsed.pathname,
-      sourceVersion,
-      occurredAt,
+    };
+
+    const semanticKey = siteCrawlSemanticKey(baseRow);
+    const prevRow = prevById.get(baseRow.id);
+    let rowSourceVersion = defaultSourceVersion;
+    let rowOccurredAt = observedAt;
+    if (prevRow && siteCrawlSemanticKey(prevRow) === semanticKey && prevRow.occurredAt) {
+      rowSourceVersion = prevRow.sourceVersion || defaultSourceVersion;
+      rowOccurredAt = prevRow.occurredAt;
+    } else if (
+      existing?.occurredAt &&
+      existing.name === baseRow.name &&
+      existing.url === baseRow.url &&
+      existing.path === baseRow.path &&
+      existing.locale === baseRow.locale &&
+      existing.pageRole === baseRow.pageRole &&
+      existing.contentIdentity === baseRow.contentIdentity &&
+      existing.indexStatus === baseRow.indexStatus &&
+      existing.canonicalOk === baseRow.canonicalOk &&
+      existing.hreflangOk === baseRow.hreflangOk &&
+      existing.httpStatus === baseRow.httpStatus &&
+      (existing.dataScope ?? 'public_safe') === baseRow.dataScope
+    ) {
+      rowSourceVersion = existing.sourceVersion || `crawl:${String(existing.occurredAt).slice(0, 10)}`;
+      rowOccurredAt = existing.occurredAt;
+    }
+
+    rows.push({
+      ...baseRow,
+      sourceVersion: rowSourceVersion,
+      occurredAt: rowOccurredAt,
     });
 
     if (res.httpStatus > 0) {
@@ -501,7 +600,7 @@ export async function crawlSiteInventory({
         sync: 'mdn-site-crawl',
         datasource: 'WebPageSiteCrawlSource',
         seriesId: `${meta.id}:http_latency_ms`,
-        points: [{ ts: occurredAt, value: res.latencyMs }],
+        points: [{ ts: observedAt, value: res.latencyMs }],
       });
     }
   }
@@ -1177,7 +1276,8 @@ export async function extractGscSync({
     if (p.path) pageByPath.set(p.path, p);
   }
   const sitemapSet = new Set(sitemapUrls);
-  const occurredAt = now.toISOString();
+  const observedAt = now.toISOString();
+  const rowOccurredAt = `${range28d.endDate}T23:59:59Z`;
   const sourceVersion = `gsc:${range28d.endDate}`;
 
   // Group raw URLs by normalized canonical URL so query-param variants never emit duplicate IDs
@@ -1358,24 +1458,24 @@ export async function extractGscSync({
       sourceSystem: 'pipe-mdn-gsc-sync',
       sourceId: existing?.path ?? parsed.pathname,
       sourceVersion,
-      occurredAt,
+      occurredAt: rowOccurredAt,
     });
 
     // Only record numeric TSP points for sitemap-registered pages ACTUALLY observed in GSC (never zero-fill absent pages!)
     if (inSitemap && m7) {
       tspPoints.push(
-        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_7d`, points: [{ ts: occurredAt, value: m7.impressions }] },
-        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_clicks_7d`, points: [{ ts: occurredAt, value: m7.clicks }] },
+        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_7d`, points: [{ ts: observedAt, value: m7.impressions }] },
+        { sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_clicks_7d`, points: [{ ts: observedAt, value: m7.clicks }] },
       );
       if (m7.position !== null) {
         tspPoints.push({
-          sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_avg_position_7d`, points: [{ ts: occurredAt, value: m7.position }],
+          sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_avg_position_7d`, points: [{ ts: observedAt, value: m7.position }],
         });
       }
     }
     if (inSitemap && m28) {
       tspPoints.push({
-        sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_28d`, points: [{ ts: occurredAt, value: m28.impressions }],
+        sync: 'mdn-gsc-sync', datasource: 'WebPageGscSyncSource', seriesId: `${rowId}:gsc_impressions_28d`, points: [{ ts: observedAt, value: m28.impressions }],
       });
     }
   }
@@ -1483,7 +1583,6 @@ export function extractCrmFunnelLinks({
 
   const rows = [];
   const seenInquiryIds = new Set();
-  const occurredAt = now.toISOString();
 
   // 1. Existing funnel/website-inquiry Evidence records with matchedOpportunityId
   for (const ev of existingEvidences) {
@@ -1513,26 +1612,36 @@ export function extractCrmFunnelLinks({
     const landingPagePath = pathMatch ? pathMatch[1] : '/';
     const isTest = /\btest\b|测试单|inq_test/i.test(`${p?.name ?? ''} ${sourceId} ${notesText}`);
     const digest = createHash('sha256').update(`${oppId}:${sourceId}`).digest('hex').slice(0, 12);
+    const landingPageRegistered = registeredPaths.has(landingPagePath);
+    const rowName = `官网询盘归因 ${sourceId} -> ${p?.name ?? oppId}`.slice(0, 500);
+    const rowNotes = `Matched read-only CRM opportunity ${oppId} (${p?.stage ?? 'unknown'})`;
+    const confirmationState = p?.confirmationState ?? 'confirmed';
+    const contentVersion = createHash('sha256')
+      .update(JSON.stringify([oppId, sourceId, rowName, rowNotes, confirmationState, landingPagePath, isTest, landingPageRegistered]))
+      .digest('hex')
+      .slice(0, 12);
     rows.push({
       id: `ev-funnel-${digest}`,
-      name: `官网询盘归因 ${sourceId} -> ${p?.name ?? oppId}`.slice(0, 500),
+      name: rowName,
       kind: 'outreach_activity',
       sourceRef: `growth-funnel:organic:${landingPagePath}`,
-      sourceVersion: `crm:${occurredAt.slice(0, 10)}`,
-      occurredAt: p?.occurredAt ?? p?.recordedAt ?? occurredAt,
-      recordedAt: p?.recordedAt ?? occurredAt,
+      sourceVersion: `crm:${contentVersion}`,
+      occurredAt: p?.occurredAt ?? p?.recordedAt ?? '',
+      recordedAt: p?.recordedAt ?? p?.occurredAt ?? '',
       sourceSystem: 'pipe-mdn-crm-funnel-link',
       sourceId,
-      confirmationState: p?.confirmationState ?? 'confirmed',
-      notes: `Matched read-only CRM opportunity ${oppId} (${p?.stage ?? 'unknown'})`,
+      confirmationState,
+      notes: rowNotes,
       matchedOpportunityId: oppId,
       inquiryId: sourceId,
       hypothesisId: '',
       landingPagePath,
       isTest,
-      landingPageRegistered: registeredPaths.has(landingPagePath),
+      landingPageRegistered,
     });
   }
+
+  rows.sort((a, b) => String(a.id).localeCompare(String(b.id)));
 
   return {
     rows,
@@ -1581,24 +1690,41 @@ export async function extractSeoGeoInputs(options = {}) {
       ]);
     } catch (err) {
       gatewayReadStatus = 'unavailable';
-      gatewayWarning = err instanceof Error ? err.message : String(err);
+      gatewayWarning = sanitizeSecret(err, token);
     }
   } else if (!options.skipGateway) {
     gatewayReadStatus = 'no_token';
     gatewayWarning = 'No operator token resolved; proceeding with sitemap-only extraction';
   }
 
+  const dryRun = Boolean(options.dryRun);
+  const ingestTsp = options.ingestTsp !== false;
+  const triggerPipelines = options.triggerPipelines !== false;
+  const forceTrigger = Boolean(options.forceTrigger);
+  const tspConcurrency = options.tspConcurrency ?? 4;
+
   mkdirSync(outputDir, { recursive: true });
 
   // 1. mdn_site_crawl.csv
+  const siteCrawlPath = join(outputDir, 'mdn_site_crawl.csv');
   const crawlResult = options.skipCrawl
     ? { sitemapUrls: [], sitemapError: null, rows: [], tspPoints: [], stats: { totalUrls: 0, sitemapCount: 0, http200Count: 0, canonicalOkCount: 0, hreflangOkCount: 0, errorCount: 0 } }
-    : await crawlSiteInventory({ siteUrl, existingWebPages, concurrency, timeoutMs, fetcher, now });
+    : await crawlSiteInventory({
+        siteUrl,
+        existingWebPages,
+        previousCsvPath: siteCrawlPath,
+        concurrency,
+        timeoutMs,
+        fetcher,
+        now,
+      });
 
-  const siteCrawlPath = join(outputDir, 'mdn_site_crawl.csv');
-  writeCsvAtomic(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
+  const siteCrawlWrite = options.skipCrawl
+    ? { path: siteCrawlPath, changed: false, skipped: true, rows: 0 }
+    : writeCsvIfChanged(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
 
   // 2. mdn_gsc_sync.csv
+  const gscSyncPath = join(outputDir, 'mdn_gsc_sync.csv');
   const gscResult = options.skipGsc
     ? {
         status: 'skipped',
@@ -1631,10 +1757,12 @@ export async function extractSeoGeoInputs(options = {}) {
         now,
       });
 
-  const gscSyncPath = join(outputDir, 'mdn_gsc_sync.csv');
-  writeCsvAtomic(gscSyncPath, GSC_SYNC_HEADERS, gscResult.rows);
+  const gscSyncWrite = options.skipGsc
+    ? { path: gscSyncPath, changed: false, skipped: true, rows: 0 }
+    : writeCsvIfChanged(gscSyncPath, GSC_SYNC_HEADERS, gscResult.rows);
 
   // 3. mdn_crm_funnel_link.csv
+  const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
   const funnelResult = options.skipFunnel
     ? { rows: [], stats: { rowsEmitted: 0, registeredWebPagesChecked: existingWebPages.length, opportunitiesScanned: 0, evidencesScanned: 0 } }
     : extractCrmFunnelLinks({
@@ -1645,18 +1773,106 @@ export async function extractSeoGeoInputs(options = {}) {
         now,
       });
 
-  const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
-  writeCsvAtomic(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
+  const funnelWrite = options.skipFunnel
+    ? { path: funnelPath, changed: false, skipped: true, rows: 0 }
+    : writeCsvIfChanged(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
+
+  // 4. Native Foundry TimeSeries ingestion (`POST /ontology/services/ingest_time_series`)
+  //    CRITICAL INVARIANT: ONLY ingest real observed points; NEVER zero-fill unmeasured pages
+  //    or ingest GSC points when GSC status !== 'measured' (e.g. OAuth failure / API error).
+  const observedGscTspPoints = gscResult.status === 'measured' ? (gscResult.tspPoints ?? []) : [];
+  const allTspEntries = [
+    ...(crawlResult.tspPoints ?? []),
+    ...observedGscTspPoints,
+  ];
+  let tspIngest;
+  if (options.skipGateway) {
+    tspIngest = {
+      status: 'skipped',
+      reason: 'skip_gateway',
+      seriesAttempted: allTspEntries.length,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [],
+    };
+  } else if (!ingestTsp) {
+    tspIngest = {
+      status: 'skipped',
+      reason: 'tsp_ingest_disabled',
+      seriesAttempted: allTspEntries.length,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [],
+    };
+  } else {
+    tspIngest = await ingestFoundryTimeSeries({
+      gatewayUrl,
+      token,
+      seriesEntries: allTspEntries,
+      fetcher,
+      concurrency: tspConcurrency,
+      timeoutMs: options.tspTimeoutMs ?? timeoutMs,
+      dryRun,
+    });
+  }
+
+  // 5. Immediate native Foundry D1 `run_pipeline` trigger in exact dependency order
+  const pipelinesToTrigger = [];
+  if (!options.skipCrawl && (siteCrawlWrite.changed || forceTrigger)) {
+    pipelinesToTrigger.push('pipe-mdn-site-crawl');
+  }
+  if (!options.skipGsc && (gscSyncWrite.changed || forceTrigger)) {
+    pipelinesToTrigger.push('pipe-mdn-gsc-sync');
+  }
+  if (!options.skipFunnel && (funnelWrite.changed || forceTrigger)) {
+    pipelinesToTrigger.push('pipe-mdn-crm-funnel-link');
+  }
+
+  let pipelineTrigger;
+  if (options.skipGateway) {
+    pipelineTrigger = {
+      status: 'skipped',
+      reason: 'skip_gateway',
+      triggered: [],
+      skipped: pipelinesToTrigger,
+      errors: [],
+    };
+  } else if (!triggerPipelines) {
+    pipelineTrigger = {
+      status: 'skipped',
+      reason: 'trigger_disabled',
+      triggered: [],
+      skipped: pipelinesToTrigger,
+      errors: [],
+    };
+  } else {
+    pipelineTrigger = await triggerFoundryPipelines({
+      gatewayUrl,
+      token,
+      pipelineNames: pipelinesToTrigger,
+      fetcher,
+      timeoutMs: options.pipelineTimeoutMs ?? Math.max(timeoutMs, 30_000),
+      dryRun,
+    });
+  }
 
   const urlInspectionDegraded =
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
+  const tspIngestDegraded =
+    tspIngest.status === 'partial' || tspIngest.status === 'error';
+  const pipelineTriggerDegraded =
+    pipelineTrigger.status === 'partial' || pipelineTrigger.status === 'error';
 
   const overallStatus =
     gscResult.status === 'auth_unavailable' ||
     gscResult.status === 'api_error' ||
     urlInspectionDegraded ||
+    tspIngestDegraded ||
+    pipelineTriggerDegraded ||
     gatewayReadStatus !== 'ok'
       ? 'ok_with_warnings'
       : 'ok';
@@ -1673,6 +1889,11 @@ export async function extractSeoGeoInputs(options = {}) {
       siteCrawl: siteCrawlPath,
       gscSync: gscSyncPath,
       crmFunnelLink: funnelPath,
+    },
+    csvChanges: {
+      siteCrawl: siteCrawlWrite,
+      gscSync: gscSyncWrite,
+      crmFunnelLink: funnelWrite,
     },
     gateway: {
       url: gatewayUrl,
@@ -1704,6 +1925,8 @@ export async function extractSeoGeoInputs(options = {}) {
     crmFunnel: {
       ...funnelResult.stats,
     },
+    tspIngest,
+    pipelineTrigger,
     tspPoints: {
       httpLatencyMs: crawlResult.tspPoints,
       gsc: gscResult.tspPoints,
@@ -1714,7 +1937,7 @@ export async function extractSeoGeoInputs(options = {}) {
   return receipt;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -1728,6 +1951,7 @@ function parseCliArgs(argv) {
     else if (a === '--token') opts.token = argv[++i];
     else if (a === '--concurrency') opts.concurrency = Number(argv[++i]);
     else if (a === '--timeout-ms') opts.timeoutMs = Number(argv[++i]);
+    else if (a === '--tsp-concurrency') opts.tspConcurrency = Number(argv[++i]);
     else if (a === '--url-inspection-concurrency') opts.urlInspectionConcurrency = Number(argv[++i]);
     else if (a === '--url-inspection-timeout-ms') opts.urlInspectionTimeoutMs = Number(argv[++i]);
     else if (a === '--url-inspection-max-retries') opts.urlInspectionMaxRetries = Number(argv[++i]);
@@ -1737,25 +1961,36 @@ function parseCliArgs(argv) {
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
     else if (a === '--skip-gateway') opts.skipGateway = true;
+    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--no-tsp-ingest') opts.ingestTsp = false;
+    else if (a === '--trigger-pipelines') opts.triggerPipelines = true;
+    else if (a === '--no-trigger') opts.triggerPipelines = false;
+    else if (a === '--force-trigger') opts.forceTrigger = true;
     else if (a === '--help' || a === '-h') {
       console.log([
         'Usage: node mdn-foundry/sync/extract-seo-geo-inputs.mjs [options]',
         '  --output-dir <dir>                  Target directory for mdn_*.csv (default $MDN_COMPANY_PIPELINE_INPUTS_DIR or ~/.mdn-company/pipeline-inputs)',
         '  --state-dir <dir>                   Directory for sidecar status JSON (default ~/.mdn-company/state)',
         '  --status-file <path>                Explicit sidecar status JSON file path',
-        '  --gateway-url <url>                 Read-only MDNCompany Gateway URL (default http://127.0.0.1:4780)',
+        '  --gateway-url <url>                 MDNCompany Gateway URL (default http://127.0.0.1:4780)',
         '  --site-url <url>                    Target website origin (default https://www.mandonothing.com/)',
         '  --website-repo <dir>                Local mandonothingpage repo dir for watchwords.json GSC config',
         '  --concurrency <n>                   Bounded crawl concurrency (default 6)',
         '  --timeout-ms <ms>                   Per-request timeout in ms for crawl/gateway/analytics (default 12000)',
+        '  --tsp-concurrency <n>               Bounded concurrency for native ingest_time_series calls (default 4)',
         '  --url-inspection-concurrency <n>    Bounded GSC URL Inspection concurrency (default 4)',
         '  --url-inspection-timeout-ms <ms>    Per-request GSC URL Inspection timeout in ms (default 25000)',
         '  --url-inspection-max-retries <n>    Max retries per URL on HTTP 429/5xx/network error (default 2)',
         '  --url-inspection-budget-ms <ms>     Total wall-clock budget for URL Inspection in ms (default 240000)',
         '  --skip-url-inspection               Skip GSC URL Inspection (Search Analytics only)',
-        '  --skip-gsc                          Skip GSC query (writes header-only 0-row mdn_gsc_sync.csv)',
+        '  --skip-gsc                          Skip GSC query (leaves existing mdn_gsc_sync.csv untouched)',
         '  --skip-crawl                        Skip live HTTP crawl',
         '  --skip-funnel                       Skip CRM funnel link extraction',
+        '  --dry-run                           Skip native ingest_time_series and run_pipeline calls',
+        '  --no-tsp-ingest                     Disable native ingest_time_series calls',
+        '  --trigger-pipelines                 Trigger changed D1 pipelines immediately (default: enabled)',
+        '  --no-trigger                        Disable immediate D1 run_pipeline triggers',
+        '  --force-trigger                     Trigger all 3 SEO/GEO D1 pipelines even when CSVs are unchanged',
       ].join('\n'));
       process.exit(0);
     } else {

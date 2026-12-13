@@ -19,6 +19,7 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE_PATH = join(SCRIPT_DIR, `${SEO_GEO_EXTRACT_LABEL}.plist.template`);
 const RUNNER_SRC = join(SCRIPT_DIR, 'run-seo-geo-extract.sh');
 const EXTRACTOR_SRC = resolve(SCRIPT_DIR, '../sync/extract-seo-geo-inputs.mjs');
+const TRIGGER_HELPER_SRC = resolve(SCRIPT_DIR, '../sync/foundry-pipeline-trigger.mjs');
 
 function xmlEscape(value) {
   return String(value)
@@ -77,6 +78,7 @@ export function installSeoGeoExtractLaunchd({
   const logsDir = join(mdnCompanyHome, 'logs');
   const runnerDst = join(runtimeDir, 'run-seo-geo-extract.sh');
   const extractorDst = join(runtimeSyncDir, 'extract-seo-geo-inputs.mjs');
+  const triggerHelperDst = join(runtimeSyncDir, 'foundry-pipeline-trigger.mjs');
   const plistXml = renderSeoGeoExtractPlist({
     home,
     mdnCompanyHome,
@@ -97,6 +99,7 @@ export function installSeoGeoExtractLaunchd({
       label: SEO_GEO_EXTRACT_LABEL,
       runnerDst,
       extractorDst,
+      triggerHelperDst,
       plistPath,
       plistXml,
     };
@@ -109,6 +112,8 @@ export function installSeoGeoExtractLaunchd({
   chmodSync(runnerDst, 0o700);
   copyFileSync(EXTRACTOR_SRC, extractorDst);
   chmodSync(extractorDst, 0o600);
+  copyFileSync(TRIGGER_HELPER_SRC, triggerHelperDst);
+  chmodSync(triggerHelperDst, 0o600);
   writeFileSync(plistPath, plistXml, { encoding: 'utf8', mode: 0o644 });
 
   let bootstrapped = false;
@@ -128,6 +133,7 @@ export function installSeoGeoExtractLaunchd({
     label: SEO_GEO_EXTRACT_LABEL,
     runnerDst,
     extractorDst,
+    triggerHelperDst,
     plistPath,
     bootstrapped,
   };

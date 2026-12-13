@@ -1436,6 +1436,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'schedule-identity.mjs'), join(runtimeSyncDir, 'schedule-identity.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'foundry-pipeline-trigger.mjs'), join(runtimeSyncDir, 'foundry-pipeline-trigger.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'extract-aux-pipeline-inputs.mjs'), join(runtimeSyncDir, 'extract-aux-pipeline-inputs.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'pii-sanitizer.mjs'), join(runtimeSyncDir, 'pii-sanitizer.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'personal-intake-action.mjs'), join(runtimeSyncDir, 'personal-intake-action.mjs'));
