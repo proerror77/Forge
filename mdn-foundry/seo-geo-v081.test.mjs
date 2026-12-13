@@ -1172,6 +1172,12 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
           const body = JSON.parse(init.body);
           return Response.json({ id: '55555555-5555-4555-8555-555555555501', pipelineId: body.pipelineId, state: 'succeeded' });
         }
+        if (endpoint.includes('/ontology/services/get_pipeline_build')) {
+          return Response.json({ id: '55555555-5555-4555-8555-555555555501', indexTxIds: [] });
+        }
+        if (endpoint.includes('/ontology/functions')) {
+          return Response.json({ scannedPainSignals: 0, provisionalCandidates: [], geoCitationGapUpdates: [], crmMatchedClusterUpdates: [], sourceRows: [] });
+        }
         throw new Error(`Unexpected endpoint: ${endpoint}`);
       },
       now: new Date('2026-12-10T00:40:00Z'),

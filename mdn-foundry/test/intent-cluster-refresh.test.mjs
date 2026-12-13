@@ -34,7 +34,9 @@ import {
   extractGscQueries,
   extractSeoGeoInputs,
   GSC_QUERIES_HEADERS,
+  ingestIntentClusterTspSeries,
   normalizeGscQueryText,
+  syncIntentClusterSignals,
 } from '../sync/extract-seo-geo-inputs.mjs';
 
 function parseCsvLine(line) {
@@ -1032,4 +1034,208 @@ test('Contract B: promoted candidate preservation, homepage/multi-cluster path a
   assert.equal(rSecond.gscQueries.status, 'auth_unavailable');
   assert.equal(rSecond.csvChanges.gscQueries.preserved, true);
   assert.equal(readFileSync(existingCsvPath, 'utf8'), priorCsv, 'Prior valid mdn_gsc_queries.csv MUST be preserved verbatim on OAuth failure');
+});
+
+test('Codex review regressions: non-canonical host isolation, short-name redaction, sourceIntake deduplication, cluster TSP ingest & signal sync', async (t) => {
+  // 1. [4905873545] Subdomain staging.mandonothing.com MUST NOT merge into canonical www.mandonothing.com metrics!
+  const hostRes = await extractGscQueries({
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'GSC_HOST_TEST_TOKEN', source: 'env' }),
+    now: new Date('2026-12-14T01:10:00Z'),
+    fetcher: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.startDate === '2026-12-05') return Response.json({ rows: [] });
+      return Response.json({
+        rows: [
+          { keys: ['enterprise ontology guide', 'https://www.mandonothing.com/guides/ontology/'], impressions: 1, clicks: 0, position: 8.0 },
+          { keys: ['enterprise ontology guide', 'https://staging.mandonothing.com/guides/ontology/'], impressions: 100, clicks: 10, position: 2.0 },
+        ],
+      });
+    },
+  });
+  assert.equal(hostRes.status, 'measured');
+  assert.equal(hostRes.rows.length, 2, 'Canonical and staging subdomain rows MUST NOT merge');
+  assert.equal(hostRes.stats.nonCanonicalHostRows, 1);
+  assert.equal(hostRes.stats.highSignalQueries28d, 0, 'Staging 100 impressions MUST NOT promote 1-impression canonical query');
+  const canonRow = hostRes.rows.find((r) => r.url === 'https://www.mandonothing.com/guides/ontology/');
+  const stagingRow = hostRes.rows.find((r) => r.url === 'https://staging.mandonothing.com/guides/ontology/');
+  assert.ok(canonRow && stagingRow);
+  assert.notEqual(canonRow.id, stagingRow.id);
+  assert.equal(canonRow.impressions, 1, 'Canonical impressions MUST stay 1 (NOT 101)');
+  assert.equal(stagingRow.impressions, 100, 'Staging row keeps its non-canonical URL for pipeline quarantine');
+
+  // 2. [4905873548] Short registered names (IBM, Amy, SAP, Li) MUST be redacted while preserving domain terms (AI, RAG, ERP, API) & prepositions
+  const redacted = sanitizeIntentSignalText(
+    'Amy from IBM asked to integrate SAP ERP with AI RAG API in production',
+    { redactTerms: ['IBM', 'Amy', 'SAP', 'Li'] },
+  );
+  assert.ok(!/\bIBM\b/i.test(redacted), `Short org name IBM leaked: ${redacted}`);
+  assert.ok(!/\bAmy\b/i.test(redacted), `Short person name Amy leaked: ${redacted}`);
+  assert.ok(!/\bSAP\b/i.test(redacted), `Short org name SAP leaked: ${redacted}`);
+  for (const keep of ['ERP', 'AI', 'RAG', 'API', 'to', 'in']) {
+    assert.ok(redacted.includes(keep), `Domain term/preposition "${keep}" MUST be preserved: ${redacted}`);
+  }
+
+  // 3. [4905873555] Single triaged CommunicationIntake + its emitted outreach_activity Evidence MUST count ONCE (signalCount = 1, NOT 2!)
+  const orgIbm = { ref: { type: 'Organization', id: 'org-ibm' }, properties: { id: 'org-ibm', name: 'IBM', orgRole: 'client' } };
+  const personAmy = { ref: { type: 'Person', id: 'person-amy' }, properties: { id: 'person-amy', name: 'Amy' } };
+  const opp1 = { ref: { type: 'Opportunity', id: 'opp-dedupe-1' }, properties: { id: 'opp-dedupe-1', stage: 'qualified', confirmationState: 'confirmed' } };
+  const triagedIntake = {
+    ref: { type: 'CommunicationIntake', id: 'ci-triaged-single' },
+    properties: {
+      id: 'ci-triaged-single',
+      triageState: 'signal_submitted',
+      sourceSystem: 'feishu_im',
+      dataScope: 'project_restricted',
+      topicSummary: 'Amy at IBM needs multi-region warehouse inventory ontology sync',
+      occurredAt: '2026-12-13T08:00:00Z',
+    },
+  };
+  const emittedEvidence = {
+    ref: { type: 'Evidence', id: 'ev-emitted-single' },
+    properties: {
+      id: 'ev-emitted-single',
+      kind: 'outreach_activity',
+      sourceSystem: 'feishu_im',
+      notes: 'Amy at IBM needs multi-region warehouse inventory ontology sync',
+      occurredAt: '2026-12-13T08:00:00Z',
+    },
+  };
+  const dedupeGraph = createMockObjectsGraph({
+    objectsByType: {
+      BuyerIntentCluster: [],
+      WebPage: [],
+      GeoCitationRun: [],
+      Opportunity: [opp1],
+      CommunicationIntake: [triagedIntake],
+      Organization: [orgIbm],
+      Person: [personAmy],
+      Project: [],
+    },
+    links: {
+      'Opportunity:opp-dedupe-1:evidences': [emittedEvidence],
+      'Evidence:ev-emitted-single:sourceIntake': [triagedIntake],
+    },
+  });
+  const dedupeSynth = await synthesizeIntentClusterPainSignals(
+    { minPainFrequency: 2, referenceTime: '2026-12-14T01:15:00Z' },
+    { objects: dedupeGraph },
+  );
+  assert.equal(dedupeSynth.scannedPainSignals, 1, 'Triaged intake + its emitted Evidence MUST deduplicate to 1 signal');
+  assert.equal(dedupeSynth.provisionalCandidates.length, 0, 'Single underlying observation MUST NOT reach frequency=2 candidate threshold');
+
+  // Also verify with minPainFrequency=1 that IBM & Amy are redacted from the resulting candidate
+  const freq1Synth = await synthesizeIntentClusterPainSignals(
+    { minPainFrequency: 1, referenceTime: '2026-12-14T01:15:00Z' },
+    { objects: dedupeGraph },
+  );
+  assert.equal(freq1Synth.provisionalCandidates.length, 1);
+  assert.ok(!JSON.stringify(freq1Synth).includes('IBM'), 'Short client name IBM MUST be redacted');
+  assert.ok(!JSON.stringify(freq1Synth).includes('Amy'), 'Short contact name Amy MUST be redacted');
+
+  // 4 & 5. [4905873531 & 4905873539] ingestIntentClusterTspSeries & syncIntentClusterSignals HTTP integration
+  const tspPosts = [];
+  const submitIndexPosts = [];
+  const mockGw = createServer(async (req, res) => {
+    res.setHeader('Connection', 'close');
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/services/get_pipeline_build') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: body.buildId, indexTxIds: ['tx-1'] }));
+      return;
+    }
+    if (req.url === '/ontology/services/index_status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: body.id, state: 'applied' }));
+      return;
+    }
+    if (req.url === '/ontology/query') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        items: [
+          {
+            ref: { type: 'BuyerIntentCluster', id: 'intent-en-01' },
+            properties: {
+              id: 'intent-en-01',
+              searchVolumeStatus: 'measured',
+              gscMetricsSummary: JSON.stringify({
+                sourceVersion: 'gsc-queries:2026-12-11',
+                window7d: { impressions: 15, clicks: 3, ctr: 0.2, avgPosition: 4.2, queryCount: 1 },
+                window28d: { impressions: 59, clicks: 10, ctr: 0.1695, avgPosition: 5.2, queryCount: 2 },
+              }),
+              gscImpressions7d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-en-01:cluster_gsc_impressions_7d', valueKind: 'numeric', unit: 'impressions' },
+              gscClicks7d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-en-01:cluster_gsc_clicks_7d', valueKind: 'numeric', unit: 'clicks' },
+              gscImpressions28d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-en-01:cluster_gsc_impressions_28d', valueKind: 'numeric', unit: 'impressions' },
+              gscClicks28d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-en-01:cluster_gsc_clicks_28d', valueKind: 'numeric', unit: 'clicks' },
+              gscAvgPosition28d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-en-01:cluster_gsc_avg_position_28d', valueKind: 'numeric', unit: 'position' },
+            },
+          },
+          {
+            ref: { type: 'BuyerIntentCluster', id: 'intent-en-unmeasured' },
+            properties: { id: 'intent-en-unmeasured', searchVolumeStatus: 'unmeasured' },
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/ingest_time_series') {
+      tspPosts.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ sync: body.sync, seriesId: body.seriesId, written: body.points.length }));
+      return;
+    }
+    if (req.url === '/ontology/functions' && body.function === 'SynthesizeIntentClusterPainSignals') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        scannedPainSignals: 2,
+        provisionalCandidates: [{ id: 'intent-cand-en-12345678', confirmationState: 'provisional', searchVolumeStatus: 'unmeasured' }],
+        geoCitationGapUpdates: [{ clusterId: 'intent-en-04' }],
+        crmMatchedClusterUpdates: [],
+        sourceRows: [{ id: 'intent-cand-en-12345678', searchVolumeStatus: 'unmeasured', confirmationState: 'provisional' }],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/submit_stream_batch') {
+      submitIndexPosts.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'tx-signals-1', batchId: body.batchId, offset: 1, duplicate: false }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  mockGw.listen(0, '127.0.0.1');
+  await once(mockGw, 'listening');
+  t.after(() => new Promise((r) => mockGw.close(r)));
+  const gwUrl = `http://127.0.0.1:${mockGw.address().port}`;
+
+  const tspRes = await ingestIntentClusterTspSeries({
+    gatewayUrl: gwUrl,
+    token: 'tok-test',
+    buildId: 'build-1',
+    observedAt: '2026-12-14T01:10:00Z',
+    expectedSourceVersion: 'gsc-queries:2026-12-11',
+  });
+  assert.equal(tspRes.status, 'ok');
+  assert.equal(tspRes.clustersWithMetrics, 1);
+  assert.equal(tspRes.seriesSucceeded, 5, 'All 5 cluster_gsc_* TSP series MUST be ingested');
+  assert.deepEqual(tspPosts.map((p) => [p.seriesId, p.points[0].value]).sort(), [
+    ['intent-en-01:cluster_gsc_avg_position_28d', 5.2],
+    ['intent-en-01:cluster_gsc_clicks_28d', 10],
+    ['intent-en-01:cluster_gsc_clicks_7d', 3],
+    ['intent-en-01:cluster_gsc_impressions_28d', 59],
+    ['intent-en-01:cluster_gsc_impressions_7d', 15],
+  ]);
+
+  const sigRes = await syncIntentClusterSignals({
+    gatewayUrl: gwUrl,
+    token: 'tok-test',
+    referenceTime: '2026-12-14T01:10:00Z',
+  });
+  assert.equal(sigRes.status, 'ok');
+  assert.equal(sigRes.sourceRowsSubmitted, 1);
+  assert.equal(submitIndexPosts.length, 1);
+  assert.equal(submitIndexPosts[0].source, 'BuyerIntentClusterRefreshSource');
+  assert.equal(submitIndexPosts[0].stream, 'mdn-intent-cluster-signals');
 });

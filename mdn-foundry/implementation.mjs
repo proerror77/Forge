@@ -9019,6 +9019,10 @@ const INTENT_SAFE_LATIN_DOMAIN_TERMS = new Set([
   'governance', 'pilot', 'claims', 'ocean', 'shipping', 'transshipment', 'replanning', 'retail',
   'supply', 'credit', 'hospital', 'apac', 'singapore', 'china', 'integration', 'alternative',
   'audit', 'approval', 'erp', 'crm', 'mes', 'rag', 'seo', 'geo', 'b2b', 'fde',
+  'ai', 'bi', 'it', 'os', 'ml', 'qa', 'ui', 'ux', 'pr', 'ci', 'cd', 'sdd', 'tdd',
+  'kpi', 'roi', 'sla', 'api', 'sdk', 'sql', 'csv', 'gsc', 'tsp', 'mcp', 'llm', 'p1', 'p2', 'en', 'zh',
+  // Common 2-letter English function words so short registered names never corrupt grammar
+  'an', 'as', 'at', 'be', 'by', 'do', 'go', 'if', 'in', 'is', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
 ]);
 
 const INTENT_SAFE_CJK_DOMAIN_TERMS = new Set([
@@ -9088,7 +9092,7 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 }
         text = text.split(trimmed).join(' ');
       } else {
         const lower = trimmed.toLowerCase();
-        if (trimmed.length < 4 || INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower)) continue;
+        if (trimmed.length < 2 || INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower)) continue;
         const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(trimmed)}(?![A-Za-z0-9])`, 'gi');
         text = text.replace(re, ' ');
       }
@@ -9461,7 +9465,7 @@ export function buildIntentCandidateCluster({
   };
 }
 
-function summarizeClusterWindowMetrics(acc) {
+function summarizeClusterWindowMetrics(acc, sourceVersion = null) {
   const payload = {};
   if (acc.w28.rows > 0) {
     const impr = acc.w28.impressions;
@@ -9498,6 +9502,9 @@ function summarizeClusterWindowMetrics(acc) {
   }
   if (acc.crmPainMatchCount > 0) {
     payload.crmPainSignalCount = acc.crmPainMatchCount;
+  }
+  if (sourceVersion && Object.keys(payload).length > 0) {
+    payload.sourceVersion = sourceVersion;
   }
   return Object.keys(payload).length > 0 ? JSON.stringify(payload).slice(0, 2000) : undefined;
 }
@@ -9657,6 +9664,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   }
 
   const rawPainSignals = [];
+  const coveredIntakeIds = new Set();
   for (const ev of safeEvidenceList) {
     const linkedIntakes = evidenceSourceIntakesMap.get(ev.ref.id) ?? [];
     if (linkedIntakes.some(ci => INTENT_CONFIDENTIAL_SCOPES.has(ci?.properties?.dataScope))) continue;
@@ -9665,6 +9673,10 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     const p = ev.properties ?? {};
     const text = String(p.notes ?? p.name ?? '').trim();
     if (!text) continue;
+    // Deduplicate against originating CommunicationIntake so one triaged message + its emitted Evidence counts once.
+    for (const ci of linkedIntakes) {
+      if (ci?.ref?.id) coveredIntakeIds.add(ci.ref.id);
+    }
     rawPainSignals.push({
       signalId: ev.ref.id,
       signalType: 'evidence',
@@ -9678,6 +9690,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   const candidateIntakes = commIntakes.filter(intake => {
     const p = intake?.properties ?? {};
     return (
+      !coveredIntakeIds.has(intake?.ref?.id) &&
       INTENT_HIGH_SIGNAL_TRIAGE_STATES.has(p.triageState) &&
       p.sourceSystem !== 'social_job_leads' &&
       !INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope) &&
@@ -9870,7 +9883,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
     );
     const latestGeoCitationGapSummary =
       state.geoGapByClusterId.get(existing.id) ?? existingProps.latestGeoCitationGapSummary ?? undefined;
-    const gscMetricsSummary = summarizeClusterWindowMetrics(acc);
+    const gscMetricsSummary = summarizeClusterWindowMetrics(acc, sourceVersion);
     const tspRefs = buildClusterTspRefsForAcc(existing.id, acc, existingProps);
 
     // CRITICAL FIELD AUTHORITY INVARIANT:
@@ -9941,7 +9954,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
       searchVolumeStatus: 'measured',
       latestGeoCitationGapSummary:
         state.geoGapByClusterId.get(candId) ?? existingProps.latestGeoCitationGapSummary ?? undefined,
-      gscMetricsSummary: summarizeClusterWindowMetrics(acc),
+      gscMetricsSummary: summarizeClusterWindowMetrics(acc, sourceVersion),
       ...buildClusterTspRefsForAcc(candId, acc, existingProps),
       dataScope: existingProps.dataScope ?? 'company_internal',
       sourceSystem: 'pipe-mdn-intent-cluster-refresh',
@@ -9990,7 +10003,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
     path: sourcePath,
     evidenceOrigin: meetsCrmPainThreshold && !meets28dThreshold ? 'crm_opportunity' : 'gsc_query',
     searchVolumeStatus: 'measured',
-    gscMetricsSummary: summarizeClusterWindowMetrics(acc),
+    gscMetricsSummary: summarizeClusterWindowMetrics(acc, sourceVersion),
     tspRefs: buildClusterTspRefsForAcc(candId, acc),
     sourceVersion,
     occurredAt,
@@ -10131,9 +10144,13 @@ export async function synthesizeIntentClusterPainSignals(
     });
     const existingCand = state.clusterById.get(cand.id);
     if (existingCand) {
-      // Never overwrite Action-owned fields or downgrade confirmed!
+      // Never overwrite Action-owned fields or downgrade confirmed; emit only if fanOutQueries or GEO gap actually changed!
       const p = existingCand.properties;
-      if (!emittedClusterIds.has(cand.id)) {
+      const prevFanOut = Array.isArray(p.fanOutQueries) ? p.fanOutQueries : [];
+      const mergedFanOut = mergeFanOutQueries(prevFanOut, [theme.canonicalLabel], INTENT_MAX_FAN_OUT_QUERIES);
+      const nextGap = state.geoGapByClusterId.get(cand.id) ?? p.latestGeoCitationGapSummary;
+      const hasChange = mergedFanOut.length > prevFanOut.length || nextGap !== p.latestGeoCitationGapSummary;
+      if (hasChange && !emittedClusterIds.has(cand.id)) {
         emittedClusterIds.add(cand.id);
         sourceRows.push({
           id: cand.id,
@@ -10143,11 +10160,16 @@ export async function synthesizeIntentClusterPainSignals(
           locale: p.locale,
           intentType: p.intentType,
           priority: p.priority,
-          fanOutQueries: mergeFanOutQueries(p.fanOutQueries ?? [], [theme.canonicalLabel], INTENT_MAX_FAN_OUT_QUERIES),
+          fanOutQueries: mergedFanOut,
           evidenceOrigin: p.evidenceOrigin,
           searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
-          latestGeoCitationGapSummary: state.geoGapByClusterId.get(cand.id) ?? p.latestGeoCitationGapSummary,
+          latestGeoCitationGapSummary: nextGap,
           gscMetricsSummary: p.gscMetricsSummary,
+          cluster_gsc_impressions_7d: p.gscImpressions7d,
+          cluster_gsc_clicks_7d: p.gscClicks7d,
+          cluster_gsc_impressions_28d: p.gscImpressions28d,
+          cluster_gsc_clicks_28d: p.gscClicks28d,
+          cluster_gsc_avg_position_28d: p.gscAvgPosition28d,
           dataScope: p.dataScope ?? 'company_internal',
           sourceSystem: 'pipe-mdn-intent-cluster-refresh',
           sourceId: p.sourceId || cand.id,

@@ -84,6 +84,7 @@ mkdirSync(snapshotRoot, { recursive: true });
 
 let db;
 let server;
+let indexingTimer;
 
 const report = {
   upgradeCheck: {},
@@ -200,7 +201,24 @@ try {
   const indexing = new Indexing(db, hostMetadata);
   const semanticIndexer = new SemanticIndexer(db, hostMetadata, capabilities.functions);
 
+  // Run a live background Indexing loop (mirroring resident Foundry) so `extractSeoGeoInputs`
+  // executes pipe-mdn-intent-cluster-refresh -> cluster_gsc_* TSP ingest -> SynthesizeIntentClusterPainSignals
+  // + submit_index completely end-to-end with ZERO manual glue!
+  let indexingBusy = false;
+  indexingTimer = setInterval(async () => {
+    if (indexingBusy) return;
+    indexingBusy = true;
+    try {
+      while (await indexing.runOne()) { /* drain */ }
+    } catch {
+      // Non-fatal in background tick
+    } finally {
+      indexingBusy = false;
+    }
+  }, 50);
+
   async function drainIndexing() {
+    while (indexingBusy) await new Promise(r => setTimeout(r, 20));
     let count = 0;
     while (await indexing.runOne()) count += 1;
     return count;
@@ -303,11 +321,17 @@ try {
   await act('RegisterOrganization', {
     id: 'org-acme-secret', name: 'Acme Fintech Holdings', legalName: 'Acme Fintech Ltd', aliases: ['AcmeFin'], orgRole: 'client',
   });
+  await act('RegisterOrganization', {
+    id: 'org-ibm-short', name: 'IBM', orgRole: 'client',
+  });
   await act('RegisterPerson', {
     id: 'person-sonic', name: 'Sonic', roleTitle: 'Founder',
   });
   await act('RegisterPerson', {
     id: 'person-alice', name: 'Alice Zhang', roleTitle: 'VP Engineering',
+  });
+  await act('RegisterPerson', {
+    id: 'person-amy-short', name: 'Amy', roleTitle: 'Director',
   });
   const orgMdnRef = ref('Organization', 'org-mandonothing');
   const orgAcmeRef = ref('Organization', 'org-acme-secret');
@@ -468,6 +492,27 @@ try {
     rawAnswerRef: 'e2e://geo/unmeasured-b01.txt',
     dedupeKey: 'e2e-unmeasured-b01',
     cluster: cluster1Ref,
+    ownerPerson: personSonicRef,
+  });
+  // GEO-only measured gap on cluster4 (ZERO GSC rows -> proves scheduled refresh applies GEO-only updates!)
+  await act('RecordGeoCitationRun', {
+    id: 'georun-20261213-chatgpt_search-B04-03',
+    name: 'GEO-Only Measured Gap B04',
+    platform: 'chatgpt_search',
+    questionSetVersion: 'v2026.12',
+    runKind: 'baseline_fixed',
+    promptText: 'How do engineering leaders govern AI software workflows for topic B04?',
+    locale: 'en',
+    region: 'SG',
+    webSearchEnabled: true,
+    measurementStatus: 'measured',
+    brandMentioned: false,
+    websiteCited: false,
+    citedUrls: [],
+    entityGapSummary: 'Amy at IBM noticed ChatGPT omitted mandonothing.com for topic B04 governance',
+    rawAnswerRef: 'e2e://geo/measured-b04.txt',
+    dedupeKey: 'e2e-measured-b04',
+    cluster: ref('BuyerIntentCluster', 'intent-en-04'),
     ownerPerson: personSonicRef,
   });
 
@@ -661,8 +706,10 @@ try {
             { keys: ['foundry style agent os pricing model', 'https://www.mandonothing.com/pricing/'], impressions: 6, clicks: 1, position: 9.2 },
             // Unmatched high-signal ZH query (28d impressions = 5 >= 3) -> provisional candidate
             { keys: ['企业级 agent os 审批流 治理方案', 'https://www.mandonothing.com/zh/guides/agent-os/'], impressions: 5, clicks: 1, position: 8.0 },
-            // Unmatched low-signal query (28d impressions = 1 < 3) -> dropped
-            { keys: ['one off random search string', 'https://www.mandonothing.com/'], impressions: 1, clicks: 0, position: 45.0 },
+            // Unmatched low-signal canonical query (impressions = 1) colliding with staging subdomain (impressions = 100)!
+            // Staging MUST be quarantined and MUST NOT contaminate canonical query or promote it!
+            { keys: ['one off random search string', 'https://www.mandonothing.com/guides/staging-test/'], impressions: 1, clicks: 0, position: 45.0 },
+            { keys: ['one off random search string', 'https://staging.mandonothing.com/guides/staging-test/'], impressions: 100, clicks: 10, position: 2.0 },
           ],
         });
       }
@@ -673,6 +720,9 @@ try {
     });
   };
 
+  // Reset embedding counter BEFORE extractSeoGeoInputs runs pipe-mdn-intent-cluster-refresh,
+  // cluster_gsc_* TSP ingest, AND SynthesizeIntentClusterPainSignals + submit_index automatically!
+  embedInvocations.length = 0;
   const t0 = new Date('2026-12-14T01:10:00Z');
   const extract1 = await extractSeoGeoInputs({
     outputDir: csvDir,
@@ -681,7 +731,6 @@ try {
     token: 'operator',
     skipCrawl: true,
     skipFunnel: true,
-    skipTspIngest: true,
     gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'E2E_GSC_TOKEN', source: 'env' }),
     fetcher: mockFetcher,
@@ -690,6 +739,7 @@ try {
 
   assert.equal(extract1.gscQueries.status, 'measured');
   assert.equal(extract1.csvChanges.gscQueries.changed, true);
+  assert.equal(extract1.gscQueries.nonCanonicalHostRows, 1);
   const queriesCsvPath = join(csvDir, 'mdn_gsc_queries.csv');
   const queriesCsvText = readFileSync(queriesCsvPath, 'utf8');
   assert.equal(queriesCsvText.split('\n')[0], GSC_QUERIES_HEADERS.join(','));
@@ -697,17 +747,34 @@ try {
   assert.ok(triggeredIntent, `Expected pipe-mdn-intent-cluster-refresh to trigger, got: ${JSON.stringify(extract1.pipelineTrigger)}`);
   assert.equal(triggeredIntent.buildStatus, 'succeeded');
 
-  // Reset embedding counter BEFORE draining Indexing + SemanticIndexer to prove ZERO wasted embedding calls on confirmed clusters!
-  embedInvocations.length = 0;
-  const indexedCount1 = await drainIndexing();
-  assert.ok(indexedCount1 >= 1, 'Expected Foundry Indexing to apply pipeline build commits');
+  // Verify operational refresh automatically ingested cluster_gsc_* TSP series & synced CRM/GEO signals!
+  assert.equal(extract1.clusterTspIngest.status, 'ok', `Unexpected clusterTspIngest: ${JSON.stringify(extract1.clusterTspIngest)}`);
+  assert.ok(extract1.clusterTspIngest.seriesSucceeded >= 14, `Expected >=14 cluster_gsc_* series ingested across 4 measured clusters, got ${extract1.clusterTspIngest.seriesSucceeded}`);
+  assert.equal(extract1.intentSignalSync.status, 'ok', `Unexpected intentSignalSync: ${JSON.stringify(extract1.intentSignalSync)}`);
+  assert.equal(extract1.intentSignalSync.sourceRowsSubmitted, 2, 'Expected 1 CRM-only provisional candidate + 1 GEO-only B04 update');
+  await drainIndexing();
 
-  // Verify native Quarantine caught /hyperframes/
+  // Verify native Quarantine caught BOTH /hyperframes/ AND staging.mandonothing.com!
   const quarantined = await svc('list_quarantined_rows', { buildId: triggeredIntent.buildId });
   const qItems = quarantined.items ?? [];
-  assert.equal(qItems.length, 1, `Expected exactly 1 quarantined /hyperframes/ row, got: ${JSON.stringify(qItems)}`);
-  assert.equal(qItems[0].reasonCode, 'quarantine_unknown_source');
-  assert.ok(JSON.stringify(qItems[0].rawRow).includes('/hyperframes/enterprise-ontology/'));
+  assert.equal(qItems.length, 2, `Expected 2 quarantined rows (/hyperframes/ + staging subdomain), got: ${JSON.stringify(qItems)}`);
+  assert.ok(qItems.every(q => q.reasonCode === 'quarantine_unknown_source'));
+  assert.ok(qItems.some(q => JSON.stringify(q.rawRow).includes('/hyperframes/enterprise-ontology/')));
+  assert.ok(qItems.some(q => JSON.stringify(q.rawRow).includes('staging.mandonothing.com')));
+
+  // Verify real TimeSeries points are stored and readable in PG17 via Foundry read_time_series (resolving TSP refs on BuyerIntentCluster)!
+  const ts7d = await svc('read_time_series', {
+    object: { type: 'BuyerIntentCluster', id: 'intent-en-01' },
+    property: 'gscImpressions7d',
+  });
+  const ts28d = await svc('read_time_series', {
+    object: { type: 'BuyerIntentCluster', id: 'intent-en-01' },
+    property: 'gscImpressions28d',
+  });
+  const ts7dPoints = ts7d.points ?? [];
+  const ts28dPoints = ts28d.points ?? [];
+  assert.equal(ts7dPoints.at(-1)?.value, 15, `Expected live PG17 TSP 7d impressions=15, got ${JSON.stringify(ts7d)}`);
+  assert.equal(ts28dPoints.at(-1)?.value, 59, `Expected live PG17 TSP 28d impressions=59, got ${JSON.stringify(ts28d)}`);
 
   // Verify Field Authority on confirmed cluster1 (Tier 1 + Tier 2)
   const c1After = await readObj('BuyerIntentCluster', 'intent-en-01');
@@ -751,48 +818,35 @@ try {
   assert.equal(c3After.properties.searchVolumeStatus, 'unmeasured');
   assert.equal(c3After.properties.gscMetricsSummary, undefined);
 
-  // Verify 2 GSC provisional candidates (EN + ZH) created cleanly
-  const allClustersAfterGsc = (await queryObjs('BuyerIntentCluster')).items ?? [];
-  const gscProvisional = allClustersAfterGsc.filter(c => c.properties.confirmationState === 'provisional');
-  assert.equal(gscProvisional.length, 2, `Expected 2 GSC provisional candidates (EN + ZH), got ${gscProvisional.length}`);
-  assert.ok(gscProvisional.some(c => c.ref.id.startsWith('intent-cand-en-') && c.properties.priority === 'backlog' && c.properties.searchVolumeStatus === 'measured'));
-  assert.ok(gscProvisional.some(c => c.ref.id.startsWith('intent-cand-zh-') && c.properties.priority === 'backlog' && c.properties.searchVolumeStatus === 'measured'));
+  // Verify GEO-only confirmed cluster4 received latestGeoCitationGapSummary automatically (with ZERO GSC traffic & short names IBM/Amy redacted!)
+  const c4After = await readObj('BuyerIntentCluster', 'intent-en-04');
+  assert.equal(c4After.properties.confirmationState, 'confirmed');
+  assert.equal(c4After.properties.searchVolumeStatus, 'unmeasured', 'GEO-only cluster MUST keep searchVolumeStatus=unmeasured (never fake 0)');
+  assert.ok(c4After.properties.latestGeoCitationGapSummary?.includes('chatgpt_search'));
+  assert.ok(!c4After.properties.latestGeoCitationGapSummary.includes('IBM'), 'Short client name IBM MUST be redacted');
+  assert.ok(!c4After.properties.latestGeoCitationGapSummary.includes('Amy'), 'Short contact name Amy MUST be redacted');
 
-  // 9. Run SynthesizeIntentClusterPainSignals via Foundry Function & ingest via native submit_index
-  const painSynth = await fnCall('SynthesizeIntentClusterPainSignals', {
-    minPainFrequency: 2,
-    referenceTime: '2026-12-14T01:12:00Z',
-  });
-  assert.equal(painSynth.scannedPainSignals, 2);
-  assert.equal(painSynth.provisionalCandidates.length, 1);
-  const crmCandMeta = painSynth.provisionalCandidates[0];
-  assert.equal(crmCandMeta.confirmationState, 'provisional');
-  assert.equal(crmCandMeta.searchVolumeStatus, 'unmeasured', 'CRM-only candidate MUST keep unmeasured (never fake 0)');
-  if (painSynth.sourceRows.length > 0) {
-    await svc('submit_index', {
-      source: 'BuyerIntentClusterRefreshSource',
-      stream: 'e2e-intent-pain-signals',
-      offset: 1,
-      mode: 'batch',
-      observedAt: '2026-12-14T01:12:00Z',
-      rows: painSynth.sourceRows,
-      deleted: [],
-    });
-    await drainIndexing();
-  }
-  const crmCandObj = await readObj('BuyerIntentCluster', crmCandMeta.id);
-  assert.equal(crmCandObj.properties.confirmationState, 'provisional');
-  assert.equal(crmCandObj.properties.searchVolumeStatus, 'unmeasured');
-  assert.equal(crmCandObj.properties.gscMetricsSummary, undefined);
-
-  // Global PII / confidential / noise leak sweep across ALL BuyerIntentClusters in PG17
+  // Verify ALL 3 provisional candidates (2 GSC measured + 1 CRM-only unmeasured) were created automatically by extractSeoGeoInputs!
   const allClustersFinal = (await queryObjs('BuyerIntentCluster')).items ?? [];
   assert.equal(allClustersFinal.length, 87, '84 confirmed + 2 GSC provisional + 1 CRM provisional = 87 clusters');
+  const provisionalAll = allClustersFinal.filter(c => c.properties.confirmationState === 'provisional');
+  assert.equal(provisionalAll.length, 3);
+  const gscProvisional = provisionalAll.filter(c => c.properties.searchVolumeStatus === 'measured');
+  const crmProvisional = provisionalAll.filter(c => c.properties.searchVolumeStatus === 'unmeasured');
+  assert.equal(gscProvisional.length, 2);
+  assert.equal(crmProvisional.length, 1);
+  assert.equal(crmProvisional[0].properties.gscMetricsSummary, undefined, 'CRM-only candidate MUST NOT fabricate 0 GSC metrics');
+  assert.ok(gscProvisional.some(c => c.ref.id.startsWith('intent-cand-en-') && c.properties.priority === 'backlog'));
+  assert.ok(gscProvisional.some(c => c.ref.id.startsWith('intent-cand-zh-') && c.properties.priority === 'backlog'));
+
+  // Global PII / confidential / noise / short-name / leak sweep across ALL BuyerIntentClusters in PG17
   const serializedAll = JSON.stringify(allClustersFinal);
   for (const forbidden of [
     'Acme Fintech Holdings',
     'AcmeFin',
     'Alice Zhang',
+    'IBM',
+    'Amy',
     'alice@acmefin.io',
     '13800138000',
     'internal.acmefin.io',
@@ -801,6 +855,7 @@ try {
     'ARCHIVED_NOISE_SPAM_MARKER',
     'CLIENT_CONFIDENTIAL_INTAKE_MARKER',
     '/hyperframes/',
+    'staging.mandonothing.com',
   ]) {
     assert.ok(!serializedAll.includes(forbidden), `Forbidden string leaked into PG17 BuyerIntentCluster table: ${forbidden}`);
   }
@@ -849,6 +904,7 @@ try {
   });
   assert.equal(extractNoChange.csvChanges.gscQueries.changed, false);
   assert.equal(extractNoChange.pipelineTrigger.status, 'no_change');
+  assert.equal(extractNoChange.intentSignalSync.status, 'no_change', 'Second unchanged operational run MUST be a true no-op on CRM/GEO signal sync');
   assert.equal(statSync(queriesCsvPath).mtimeMs, pinned.getTime());
 
   failGsc500 = true;
@@ -881,17 +937,20 @@ try {
     pipelineId: registeredPipe.id,
     buildId: triggeredIntent.buildId,
     buildStatus: triggeredIntent.buildStatus,
-    quarantinedHyperframesCount: qItems.length,
+    quarantinedCount: qItems.length,
     confirmedClustersSeeded: 84,
     totalClustersFinal: allClustersFinal.length,
     gscProvisionalCreated: 2,
     crmProvisionalCreated: 1,
+    geoOnlyClusterUpdated: true,
+    clusterTspSeriesIngested: extract1.clusterTspIngest.seriesSucceeded,
     confirmedFieldAuthorityIntact: true,
     zeroPiiAndConfidentialLeakage: true,
   };
 
   console.log(JSON.stringify({ status: 'PASSED', ...report }, null, 2));
 } finally {
+  if (typeof indexingTimer !== 'undefined') clearInterval(indexingTimer);
   if (server) await new Promise(r => server.close(r));
   if (db) await db.close();
   await rm(fixture, { recursive: true, force: true });

@@ -1609,9 +1609,12 @@ export function deriveGscQueryLocale(pathname) {
   return norm === '/zh' || norm.startsWith('/zh/') ? 'zh' : 'en';
 }
 
-export function buildGscQueryId(windowKind, locale, normalizedQuery, normalizedPath) {
+export function buildGscQueryId(windowKind, locale, normalizedQuery, normalizedPath, nonCanonicalOrigin = null) {
+  const key = nonCanonicalOrigin
+    ? `${nonCanonicalOrigin}|${locale}|${normalizedQuery}|${normalizedPath}`
+    : `${locale}|${normalizedQuery}|${normalizedPath}`;
   const hash16 = createHash('sha256')
-    .update(`${locale}|${normalizedQuery}|${normalizedPath}`)
+    .update(key)
     .digest('hex')
     .slice(0, 16);
   return `gscq:${windowKind}:${hash16}`;
@@ -1819,7 +1822,10 @@ export async function extractGscQueries({
       if (normPath !== '/' && !normPath.endsWith('/') && !/\.[a-z0-9]{1,8}$/i.test(normPath)) {
         normPath = `${normPath}/`;
       }
-      if (parsed.protocol === 'https:' && (parsed.hostname === 'mandonothing.com' || parsed.hostname === 'www.mandonothing.com')) {
+      const isCanonicalHost =
+        parsed.protocol === 'https:' &&
+        (parsed.hostname === 'mandonothing.com' || parsed.hostname === 'www.mandonothing.com');
+      if (isCanonicalHost) {
         cleanUrl = `https://www.mandonothing.com${normPath}`;
       }
       const locale = deriveGscQueryLocale(normPath);
@@ -1836,7 +1842,16 @@ export async function extractGscQueries({
       const safePos = Math.max(1, position);
       const rawCtr = Number(r.ctr);
 
-      const id = buildGscQueryId(windowKind, locale, normalizedQuery, normPath);
+      // Isolate non-canonical hosts (e.g. staging.mandonothing.com) by origin BEFORE aggregation
+      // so subdomain/http traffic NEVER merges into canonical mandonothing.com metrics and always
+      // reaches pipe-mdn-intent-cluster-refresh's `quarantine_non_canonical_url` expectation intact.
+      const id = buildGscQueryId(
+        windowKind,
+        locale,
+        normalizedQuery,
+        normPath,
+        isCanonicalHost ? null : parsed.origin.toLowerCase(),
+      );
       const prev = aggregated.get(id);
       if (!prev) {
         aggregated.set(id, {
@@ -1847,6 +1862,7 @@ export async function extractGscQueries({
           locale,
           url: cleanUrl,
           path: normPath,
+          isCanonicalHost,
           windowKind,
           impressions,
           clicks,
@@ -1911,6 +1927,7 @@ export async function extractGscQueries({
   let brandNavRows = 0;
   let nonBrandRows = 0;
   let hyperframesLeakRows = 0;
+  let nonCanonicalHostRows = 0;
   const highSignal28dKeys = new Set();
 
   for (const item of aggregated.values()) {
@@ -1928,8 +1945,9 @@ export async function extractGscQueries({
     else rows28d += 1;
     if (item.isBrandNav) brandNavRows += 1;
     else nonBrandRows += 1;
+    if (!item.isCanonicalHost) nonCanonicalHostRows += 1;
     if (isHyperframesPath(item.path)) hyperframesLeakRows += 1;
-    if (item.windowKind === '28d' && !item.isBrandNav && !isHyperframesPath(item.path) && impressions >= 3) {
+    if (item.isCanonicalHost && item.windowKind === '28d' && !item.isBrandNav && !isHyperframesPath(item.path) && impressions >= 3) {
       highSignal28dKeys.add(`${item.locale}|${item.normalizedQuery}`);
     }
 
@@ -1959,6 +1977,7 @@ export async function extractGscQueries({
     warning: null,
     dependencyId: 'dep-gsc-oauth',
     property: gscConfig.gscProperty,
+    sourceVersion,
     window7d: range7d,
     window28d: range28d,
     incompletePagination: false,
@@ -1970,10 +1989,348 @@ export async function extractGscQueries({
       brandNavRows,
       nonBrandRows,
       hyperframesLeakRows,
+      nonCanonicalHostRows,
       highSignalQueries28d: highSignal28dKeys.size,
       pagesFetched: totalPagesFetched,
     },
   };
+}
+
+async function waitForFoundryIndexTransactions({
+  gatewayUrl,
+  token,
+  txIds = [],
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxWaitMs = 5_000,
+}) {
+  const pending = new Set((Array.isArray(txIds) ? txIds : []).filter(Boolean));
+  if (pending.size === 0) return { settled: true, remaining: 0 };
+  const base = gatewayUrl.replace(/\/+$/, '');
+  const deadline = Date.now() + Math.max(200, maxWaitMs);
+  while (pending.size > 0 && Date.now() < deadline) {
+    for (const id of [...pending]) {
+      try {
+        const res = await fetcher(`${base}/ontology/services/index_status`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+        });
+        if (res.status === 404) return { settled: false, remaining: pending.size, unsupported: true };
+        if (!res.ok) break;
+        const data = await res.json();
+        if (['applied', 'failed', 'cancelled'].includes(data?.state)) {
+          pending.delete(id);
+        }
+      } catch {
+        return { settled: false, remaining: pending.size };
+      }
+    }
+    if (pending.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  return { settled: pending.size === 0, remaining: pending.size };
+}
+
+/**
+ * Ingest accumulated cluster-level GSC 7d/28d metrics into Foundry native TimeSeries
+ * (`cluster_gsc_*` on `BuyerIntentClusterRefreshSource`) so every published cluster TSP ref
+ * resolves to real measured observations (never fabricated zeros).
+ */
+export async function ingestIntentClusterTspSeries({
+  gatewayUrl = DEFAULT_GATEWAY_URL,
+  token = '',
+  buildId = null,
+  observedAt = new Date().toISOString(),
+  expectedSourceVersion = null,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  concurrency = 4,
+  indexApplyTimeoutMs = 5_000,
+  dryRun = false,
+} = {}) {
+  if (dryRun) {
+    return { status: 'skipped', reason: 'dry_run', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  }
+  if (!token) {
+    return { status: 'skipped', reason: 'missing_token', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  }
+
+  const base = gatewayUrl.replace(/\/+$/, '');
+
+  // If a fresh pipe-mdn-intent-cluster-refresh build ran, wait briefly for its index tx(s) to apply
+  if (buildId) {
+    try {
+      const buildRes = await fetcher(`${base}/ontology/services/get_pipeline_build`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ buildId }),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+      });
+      if (buildRes.ok) {
+        const buildData = await buildRes.json();
+        const txIds = buildData?.indexTxIds ?? [];
+        if (txIds.length > 0) {
+          await waitForFoundryIndexTransactions({
+            gatewayUrl: base,
+            token,
+            txIds,
+            fetcher,
+            timeoutMs,
+            maxWaitMs: indexApplyTimeoutMs,
+          });
+        }
+      }
+    } catch {
+      // Non-fatal: proceed to query current BuyerIntentCluster state
+    }
+  }
+
+  // Paginate all BuyerIntentClusters from Gateway
+  const clusters = [];
+  let cursor;
+  try {
+    for (let page = 0; page < 25; page += 1) {
+      const res = await fetcher(`${base}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: { type: 'BuyerIntentCluster', limit: 100, ...(cursor ? { cursor } : {}) } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return {
+          status: 'error',
+          clustersScanned: clusters.length,
+          clustersWithMetrics: 0,
+          seriesAttempted: 0,
+          seriesSucceeded: 0,
+          seriesFailed: 0,
+          pointsIngested: 0,
+          errors: [sanitizeErrorMessage(`query BuyerIntentCluster HTTP ${res.status}: ${text}`, token)],
+        };
+      }
+      const data = await res.json();
+      clusters.push(...(data.items ?? []));
+      if (!data.cursor) break;
+      cursor = data.cursor;
+    }
+  } catch (err) {
+    return {
+      status: 'error',
+      clustersScanned: clusters.length,
+      clustersWithMetrics: 0,
+      seriesAttempted: 0,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [sanitizeErrorMessage(err, token)],
+    };
+  }
+
+  const seriesEntries = [];
+  let clustersWithMetrics = 0;
+
+  for (const item of clusters) {
+    const p = item?.properties ?? {};
+    if (p.searchVolumeStatus !== 'measured' || typeof p.gscMetricsSummary !== 'string' || !p.gscMetricsSummary.trim()) {
+      continue;
+    }
+    let summary;
+    try {
+      summary = JSON.parse(p.gscMetricsSummary);
+    } catch {
+      continue;
+    }
+    if (!summary || typeof summary !== 'object') continue;
+    if (expectedSourceVersion && summary.sourceVersion && summary.sourceVersion !== expectedSourceVersion) {
+      continue;
+    }
+
+    let addedForCluster = false;
+    const pushIfValid = (tspRef, value) => {
+      if (!tspRef || typeof tspRef !== 'object' || !tspRef.sync || !tspRef.seriesId) return;
+      if (typeof value !== 'number' || !Number.isFinite(value)) return;
+      seriesEntries.push({
+        sync: tspRef.sync,
+        datasource: 'BuyerIntentClusterRefreshSource',
+        seriesId: tspRef.seriesId,
+        points: [{ ts: observedAt, value }],
+      });
+      addedForCluster = true;
+    };
+
+    if (summary.window7d && typeof summary.window7d === 'object') {
+      pushIfValid(p.gscImpressions7d, summary.window7d.impressions);
+      pushIfValid(p.gscClicks7d, summary.window7d.clicks);
+    }
+    if (summary.window28d && typeof summary.window28d === 'object') {
+      pushIfValid(p.gscImpressions28d, summary.window28d.impressions);
+      pushIfValid(p.gscClicks28d, summary.window28d.clicks);
+      pushIfValid(p.gscAvgPosition28d, summary.window28d.avgPosition);
+    }
+    if (addedForCluster) clustersWithMetrics += 1;
+  }
+
+  const ingestRes = await ingestFoundryTimeSeries({
+    gatewayUrl: base,
+    token,
+    seriesEntries,
+    fetcher,
+    concurrency,
+    timeoutMs,
+    dryRun,
+  });
+
+  return {
+    ...ingestRes,
+    clustersScanned: clusters.length,
+    clustersWithMetrics,
+  };
+}
+
+/**
+ * Operational hook for CRM-only pain candidates & GEO-only citation gap updates:
+ * invokes Foundry `SynthesizeIntentClusterPainSignals` and submits non-empty `sourceRows`
+ * via native `submit_index` (`BuyerIntentClusterRefreshSource`) with zero sidecar services.
+ */
+export async function syncIntentClusterSignals({
+  gatewayUrl = DEFAULT_GATEWAY_URL,
+  token = '',
+  referenceTime = new Date().toISOString(),
+  minPainFrequency = 2,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  indexApplyTimeoutMs = 5_000,
+  dryRun = false,
+} = {}) {
+  if (dryRun) {
+    return { status: 'skipped', reason: 'dry_run', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  }
+  if (!token) {
+    return { status: 'skipped', reason: 'missing_token', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  }
+
+  const base = gatewayUrl.replace(/\/+$/, '');
+  let synth;
+  try {
+    const res = await fetcher(`${base}/ontology/functions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        function: 'SynthesizeIntentClusterPainSignals',
+        input: { minPainFrequency, referenceTime },
+      }),
+      signal: AbortSignal.timeout(Math.max(timeoutMs, 20_000)),
+    });
+    if (res.status === 404) {
+      return { status: 'unsupported', reason: 'function_not_available', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        status: 'error',
+        sourceRowsSubmitted: 0,
+        provisionalCandidates: 0,
+        geoGapUpdates: 0,
+        crmMatchedUpdates: 0,
+        warning: sanitizeErrorMessage(`SynthesizeIntentClusterPainSignals HTTP ${res.status}: ${text}`, token),
+      };
+    }
+    synth = text ? JSON.parse(text) : {};
+  } catch (err) {
+    return {
+      status: 'error',
+      sourceRowsSubmitted: 0,
+      provisionalCandidates: 0,
+      geoGapUpdates: 0,
+      crmMatchedUpdates: 0,
+      warning: sanitizeErrorMessage(err, token),
+    };
+  }
+
+  const sourceRows = Array.isArray(synth?.sourceRows) ? synth.sourceRows : [];
+  const geoGapUpdates = Array.isArray(synth?.geoCitationGapUpdates) ? synth.geoCitationGapUpdates.length : 0;
+  const crmMatchedUpdates = Array.isArray(synth?.crmMatchedClusterUpdates) ? synth.crmMatchedClusterUpdates.length : 0;
+  const provisionalCandidates = Array.isArray(synth?.provisionalCandidates) ? synth.provisionalCandidates.length : 0;
+
+  if (sourceRows.length === 0) {
+    return {
+      status: 'no_change',
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: 0,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+      warning: null,
+    };
+  }
+
+  const batchPayload = {
+    source: 'BuyerIntentClusterRefreshSource',
+    stream: 'mdn-intent-cluster-signals',
+    mode: 'batch',
+    observedAt: referenceTime,
+    rows: sourceRows,
+    deleted: [],
+  };
+  const batchId = `intent-signals-${createHash('sha256').update(JSON.stringify(batchPayload)).digest('hex').slice(0, 24)}`;
+  try {
+    const idxRes = await fetcher(`${base}/ontology/services/submit_stream_batch`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batchId,
+        ...batchPayload,
+      }),
+      signal: AbortSignal.timeout(Math.max(timeoutMs, 20_000)),
+    });
+    const text = await idxRes.text();
+    if (!idxRes.ok) {
+      return {
+        status: 'error',
+        scannedPainSignals: synth?.scannedPainSignals ?? 0,
+        sourceRowsSubmitted: 0,
+        provisionalCandidates,
+        geoGapUpdates,
+        crmMatchedUpdates,
+        warning: sanitizeErrorMessage(`submit_stream_batch BuyerIntentClusterRefreshSource HTTP ${idxRes.status}: ${text}`, token),
+      };
+    }
+    const tx = text ? JSON.parse(text) : {};
+    if (tx?.id) {
+      await waitForFoundryIndexTransactions({
+        gatewayUrl: base,
+        token,
+        txIds: [tx.id],
+        fetcher,
+        timeoutMs,
+        maxWaitMs: indexApplyTimeoutMs,
+      });
+    }
+    return {
+      status: 'ok',
+      txId: tx?.id ?? null,
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: sourceRows.length,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+      warning: null,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: 0,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+      warning: sanitizeErrorMessage(err, token),
+    };
+  }
 }
 
 const PII_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -3685,14 +4042,60 @@ export async function extractSeoGeoInputs(options = {}) {
     });
   }
 
+  // 5b. Ingest cluster-level GSC 7d/28d TSP observations into Foundry native TimeSeries
+  const triggeredIntentBuild = (pipelineTrigger.triggered ?? []).find(
+    (entry) => entry.name === 'pipe-mdn-intent-cluster-refresh',
+  );
+  let clusterTspIngest;
+  if (options.skipGateway) {
+    clusterTspIngest = { status: 'skipped', reason: 'skip_gateway', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else if (!ingestTsp) {
+    clusterTspIngest = { status: 'skipped', reason: 'tsp_ingest_disabled', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else if (skipGscQueriesEffective || gscQueriesFailed || gscQueriesResult.status !== 'measured') {
+    clusterTspIngest = { status: 'skipped', reason: gscQueriesFailed ? 'gsc_queries_failed' : 'gsc_queries_not_measured', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else {
+    clusterTspIngest = await ingestIntentClusterTspSeries({
+      gatewayUrl,
+      token,
+      buildId: triggeredIntentBuild?.buildId ?? null,
+      observedAt: now.toISOString(),
+      expectedSourceVersion: gscQueriesResult.sourceVersion ?? null,
+      fetcher,
+      concurrency: options.tspConcurrency ?? 4,
+      timeoutMs: options.tspTimeoutMs ?? timeoutMs,
+      indexApplyTimeoutMs: options.indexApplyTimeoutMs ?? 5_000,
+      dryRun,
+    });
+  }
+
+  // 5c. Operational refresh for CRM-only pain candidates & GEO-only citation gap updates
+  let intentSignalSync;
+  if (options.skipGateway) {
+    intentSignalSync = { status: 'skipped', reason: 'skip_gateway', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  } else if (options.skipIntentSignalSync || !triggerPipelines) {
+    intentSignalSync = { status: 'skipped', reason: options.skipIntentSignalSync ? 'skip_intent_signals' : 'trigger_disabled', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  } else {
+    intentSignalSync = await syncIntentClusterSignals({
+      gatewayUrl,
+      token,
+      referenceTime: now.toISOString(),
+      fetcher,
+      timeoutMs: options.pipelineTimeoutMs ?? Math.max(timeoutMs, 20_000),
+      indexApplyTimeoutMs: options.indexApplyTimeoutMs ?? 5_000,
+      dryRun,
+    });
+  }
+
   const urlInspectionDegraded =
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
   const tspIngestDegraded =
-    tspIngest.status === 'partial' || tspIngest.status === 'error';
+    tspIngest.status === 'partial' || tspIngest.status === 'error' ||
+    clusterTspIngest.status === 'partial' || clusterTspIngest.status === 'error';
   const pipelineTriggerDegraded =
     pipelineTrigger.status === 'partial' || pipelineTrigger.status === 'error';
+  const intentSignalSyncDegraded = intentSignalSync.status === 'error';
 
   const overallStatus =
     gscResult.status === 'auth_unavailable' ||
@@ -3702,6 +4105,7 @@ export async function extractSeoGeoInputs(options = {}) {
     feishuInquiriesDegraded ||
     tspIngestDegraded ||
     pipelineTriggerDegraded ||
+    intentSignalSyncDegraded ||
     gatewayReadStatus !== 'ok'
       ? 'ok_with_warnings'
       : 'ok';
@@ -3782,7 +4186,9 @@ export async function extractSeoGeoInputs(options = {}) {
       },
     },
     tspIngest,
+    clusterTspIngest,
     pipelineTrigger,
+    intentSignalSync,
     tspPoints: {
       httpLatencyMs: crawlResult.tspPoints,
       gsc: gscResult.tspPoints,
@@ -3816,6 +4222,7 @@ export function parseCliArgs(argv) {
     else if (a === '--skip-url-inspection') opts.skipUrlInspection = true;
     else if (a === '--skip-gsc') opts.skipGsc = true;
     else if (a === '--skip-gsc-queries') opts.skipGscQueries = true;
+    else if (a === '--skip-intent-signals') opts.skipIntentSignalSync = true;
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
     else if (a === '--skip-feishu-inquiries') opts.skipFeishuInquiries = true;
@@ -3845,6 +4252,7 @@ export function parseCliArgs(argv) {
         '  --skip-url-inspection               Skip GSC URL Inspection (Search Analytics only)',
         '  --skip-gsc                          Skip GSC query (leaves existing mdn_gsc_sync.csv & mdn_gsc_queries.csv untouched)',
         '  --skip-gsc-queries                  Skip GSC query+page snapshot extraction (leaves mdn_gsc_queries.csv untouched)',
+        '  --skip-intent-signals               Skip CRM-only / GEO-only BuyerIntentCluster signal synthesis sync',
         '  --skip-crawl                        Skip live HTTP crawl',
         '  --skip-funnel                       Skip CRM funnel link extraction',
         '  --skip-feishu-inquiries             Skip read-only Feishu Website Inquiries (tblr1YajEUwf6sRA) fetch',
