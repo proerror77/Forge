@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1129,18 +1131,44 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
         if (endpoint.includes('/searchAnalytics/query')) {
           return Response.json({ rows: [{ keys: [stagingUrl], impressions: 3, clicks: 0, position: 7 }] });
         }
-        const body = JSON.parse(init.body);
-        inspected.push(body.inspectionUrl);
-        return Response.json({
-          inspectionResult: {
-            indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-09T08:00:00Z' },
-          },
-        });
+        if (endpoint.includes('/urlInspection/index:inspect')) {
+          const body = JSON.parse(init.body);
+          inspected.push(body.inspectionUrl);
+          return Response.json({
+            inspectionResult: {
+              indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-09T08:00:00Z' },
+            },
+          });
+        }
+        if (endpoint.includes('/ontology/services/ingest_time_series')) {
+          const body = JSON.parse(init.body);
+          return Response.json({ sync: body.sync, seriesId: body.seriesId, written: body.points.length });
+        }
+        if (endpoint.includes('/ontology/services/list_pipelines')) {
+          return Response.json({
+            items: [
+              { id: '33333333-3333-4333-8333-333333333301', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
+              { id: '33333333-3333-4333-8333-333333333302', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
+              { id: '33333333-3333-4333-8333-333333333303', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+            ],
+          });
+        }
+        if (endpoint.includes('/ontology/services/capture_input_snapshot')) {
+          return Response.json({ id: '44444444-4444-4444-8444-444444444401' });
+        }
+        if (endpoint.includes('/ontology/services/run_pipeline')) {
+          const body = JSON.parse(init.body);
+          return Response.json({ id: '55555555-5555-4555-8555-555555555501', pipelineId: body.pipelineId, state: 'succeeded' });
+        }
+        throw new Error(`Unexpected endpoint: ${endpoint}`);
       },
       now: new Date('2026-12-10T00:40:00Z'),
     });
     assert.deepEqual(inspected, [stagingUrl]);
     assert.equal(receipt.status, 'ok');
+    assert.equal(receipt.tspIngest.status, 'ok');
+    assert.equal(receipt.tspIngest.pointsIngested, 4);
+    assert.equal(receipt.pipelineTrigger.status, 'ok');
     assert.equal(receipt.gsc.unregisteredLeakedUrls, 0);
     assert.equal(receipt.gsc.urlInspection.indexed, 1);
   } finally {
@@ -1278,4 +1306,293 @@ test('Deliverable 4: Dynamic Object Sets, MDN_SEO_GEO_Evaluation_Suite spec, and
     { requiredSuites: requiredEvaluationSuitesForVersion('0.8.1') },
   );
   assert.equal(bothPassedChecks.every(c => c.passed), true);
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2 Track A: Real Local Loopback HTTP E2E for SEO/GEO TSP + Instant run_pipeline
+// ---------------------------------------------------------------------------
+
+test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP points, skips fake 0s on OAuth failure, preserves mtime when unchanged, and triggers pipelines in dependency order', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-seo-wave2-e2e-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const outDir = join(tmpDir, 'pipeline-inputs');
+  const statusFile = join(tmpDir, 'seo-geo-status.json');
+  const secretToken = 'tok-seo-wave2-secret-never-leak-777';
+
+  const tspIngestedCalls = [];
+  const pipelineRunCalls = [];
+  const snapshotCalls = [];
+  let failFoundry500 = false;
+
+  const pageHome = 'https://www.mandonothing.com/';
+  const pageAbout = 'https://www.mandonothing.com/about/';
+  const pageHyper = 'https://www.mandonothing.com/hyperframes/internal-demo/';
+
+  const existingWebPages = [
+    {
+      properties: {
+        id: 'page-en-home',
+        name: 'MDN Homepage (EN)',
+        url: pageHome,
+        path: '/',
+        locale: 'en',
+        pageRole: 'homepage',
+        contentIdentity: 'brand_overview',
+        indexStatus: 'indexed',
+        deployedSha: '8d72c3ddaa5817634bc9bfdf0816655e750c2890',
+      },
+    },
+    {
+      properties: {
+        id: 'page-en-about',
+        name: 'About ManDoNothing (EN)',
+        url: pageAbout,
+        path: '/about/',
+        locale: 'en',
+        pageRole: 'about_legal',
+        contentIdentity: 'brand_overview',
+        indexStatus: 'unknown',
+        deployedSha: '8d72c3ddaa5817634bc9bfdf0816655e750c2890',
+      },
+    },
+  ];
+
+  let snapSeq = 0;
+  let buildSeq = 0;
+  const gatewayServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    assert.equal(req.headers.authorization, `Bearer ${secretToken}`);
+
+    if (req.url === '/ontology/query') {
+      const items = body.query?.type === 'WebPage' ? existingWebPages : [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ items }));
+      return;
+    }
+
+    if (failFoundry500 && req.url.startsWith('/ontology/services/')) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: `Simulated gateway failure leaking ${secretToken}` }));
+      return;
+    }
+
+    if (req.url === '/ontology/services/ingest_time_series') {
+      tspIngestedCalls.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ sync: body.sync, seriesId: body.seriesId, written: body.points.length }));
+      return;
+    }
+
+    if (req.url === '/ontology/services/list_pipelines') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        items: [
+          { id: '66666666-6666-4666-8666-666666666601', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { primaryInput: 'crawl', inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
+          { id: '66666666-6666-4666-8666-666666666602', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { primaryInput: 'gsc', inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
+          { id: '66666666-6666-4666-8666-666666666603', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { primaryInput: 'funnel', inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+        ],
+      }));
+      return;
+    }
+
+    if (req.url === '/ontology/services/capture_input_snapshot') {
+      snapSeq += 1;
+      snapshotCalls.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `77777777-7777-4777-8777-${String(snapSeq).padStart(12, '0')}` }));
+      return;
+    }
+
+    if (req.url === '/ontology/services/run_pipeline') {
+      buildSeq += 1;
+      pipelineRunCalls.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        id: `88888888-8888-4888-8888-${String(buildSeq).padStart(12, '0')}`,
+        pipelineId: body.pipelineId,
+        state: 'succeeded',
+        inputRows: 2,
+        emittedRows: 2,
+        quarantinedRows: 0,
+      }));
+      return;
+    }
+
+    res.writeHead(404).end();
+  });
+
+  gatewayServer.listen(0, '127.0.0.1');
+  await once(gatewayServer, 'listening');
+  t.after(() => new Promise((r) => gatewayServer.close(r)));
+  const gatewayUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
+
+  // Hybrid fetcher: routes gateway calls to real loopback HTTP server, intercepts external mandonothing.com & Google APIs
+  const hybridFetcher = async (url, init) => {
+    const s = String(url);
+    if (s.startsWith(gatewayUrl)) {
+      return fetch(url, init);
+    }
+    if (s === 'https://www.mandonothing.com/sitemap.xml') {
+      return new Response(`<urlset><url><loc>${pageHome}</loc></url><url><loc>${pageAbout}</loc></url></urlset>`);
+    }
+    if (s === pageHome) {
+      return new Response(`<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
+    }
+    if (s === pageAbout) {
+      return new Response(`<html><head><title>About</title><link rel="canonical" href="${pageAbout}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
+    }
+    if (s.includes('/searchAnalytics/query')) {
+      // ONLY pageHome observed in GSC (pageAbout unobserved -> MUST NOT fabricate 0s; pageHyper leaked -> MUST NOT emit TSP)
+      return Response.json({
+        rows: [
+          { keys: [pageHome], impressions: 42, clicks: 5, position: 3.5 },
+          { keys: [pageHyper], impressions: 9, clicks: 0, position: 15.0 },
+        ],
+      });
+    }
+    if (s.includes('/urlInspection/index:inspect')) {
+      return Response.json({
+        inspectionResult: {
+          indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-09T08:00:00Z' },
+        },
+      });
+    }
+    throw new Error(`Unexpected external fetch: ${s}`);
+  };
+
+  const fixedNow = new Date('2026-12-10T00:40:00Z');
+
+  // Run 1: Full crawl + GSC + funnel -> posts real http_latency_ms (2 pages) + GSC TSP (4 series for pageHome ONLY!) + triggers all 3 pipelines in exact order
+  const r1 = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    now: fixedNow,
+  });
+
+  assert.equal(r1.status, 'ok');
+  assert.equal(r1.tspIngest.status, 'ok');
+  assert.equal(r1.tspIngest.seriesSucceeded, 6, '2 http_latency_ms + 4 GSC metrics for observed pageHome ONLY');
+  assert.equal(r1.tspIngest.pointsIngested, 6);
+  const ingestedIds = tspIngestedCalls.map((c) => c.seriesId).sort();
+  assert.deepEqual(ingestedIds, [
+    'page-en-about:http_latency_ms',
+    'page-en-home:gsc_avg_position_7d',
+    'page-en-home:gsc_clicks_7d',
+    'page-en-home:gsc_impressions_28d',
+    'page-en-home:gsc_impressions_7d',
+    'page-en-home:http_latency_ms',
+  ]);
+  assert.ok(tspIngestedCalls.every((c) => !c.seriesId.includes('page-en-about:gsc_')), 'Unobserved page MUST NOT get fake 0 GSC TSP');
+  assert.ok(tspIngestedCalls.every((c) => !c.seriesId.includes('hyperframes')), 'Leaked /hyperframes/* MUST NOT get TSP');
+
+  // Verify deployedSha is Action-owned (NEVER emitted into CSVs)
+  assert.ok(!readFileSync(join(outDir, 'mdn_site_crawl.csv'), 'utf8').includes('deployedSha'));
+  assert.ok(!readFileSync(join(outDir, 'mdn_gsc_sync.csv'), 'utf8').includes('deployedSha'));
+
+  // Verify exact dependency order: pipe-mdn-site-crawl -> pipe-mdn-gsc-sync -> pipe-mdn-crm-funnel-link
+  assert.equal(r1.pipelineTrigger.status, 'ok');
+  assert.deepEqual(r1.pipelineTrigger.triggered.map((x) => x.name), [
+    'pipe-mdn-site-crawl',
+    'pipe-mdn-gsc-sync',
+    'pipe-mdn-crm-funnel-link',
+  ]);
+  assert.deepEqual(pipelineRunCalls.map((c) => c.pipelineId), [
+    '66666666-6666-4666-8666-666666666601',
+    '66666666-6666-4666-8666-666666666602',
+    '66666666-6666-4666-8666-666666666603',
+  ]);
+  assert.ok(!readFileSync(statusFile, 'utf8').includes(secretToken), 'Operator token MUST NEVER appear in status file');
+
+  // Run 2: Identical fixedNow & data -> CSVs NOT rewritten (mtime preserved) and run_pipeline NOT called!
+  const pinned = new Date('2025-04-04T00:00:00.000Z');
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+    utimesSync(join(outDir, f), pinned, pinned);
+  }
+  pipelineRunCalls.length = 0;
+  snapshotCalls.length = 0;
+  const r2 = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    now: fixedNow,
+  });
+  assert.equal(r2.csvChanges.siteCrawl.changed, false);
+  assert.equal(r2.csvChanges.gscSync.changed, false);
+  assert.equal(r2.csvChanges.crmFunnelLink.changed, false);
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+    assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime(), `${f} mtime MUST be preserved when unchanged`);
+  }
+  assert.equal(r2.pipelineTrigger.status, 'no_change');
+  assert.equal(pipelineRunCalls.length, 0);
+
+  // Run 3: GSC OAuth failure -> ZERO GSC TSP points posted (only real crawl http_latency_ms!)
+  tspIngestedCalls.length = 0;
+  const r3 = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: false, error: 'GSC OAuth expired' }),
+    fetcher: hybridFetcher,
+    now: fixedNow,
+  });
+  assert.equal(r3.gsc.status, 'auth_unavailable');
+  assert.equal(r3.gsc.tspPreserved, true);
+  assert.equal(r3.tspIngest.status, 'ok');
+  assert.deepEqual(
+    tspIngestedCalls.map((c) => c.seriesId).sort(),
+    ['page-en-about:http_latency_ms', 'page-en-home:http_latency_ms'],
+    'GSC OAuth failure MUST post ZERO GSC TSP points (strictly no fabricated zeros)',
+  );
+
+  // Run 4: dryRun / --no-tsp-ingest / --no-trigger -> 0 service calls
+  tspIngestedCalls.length = 0;
+  pipelineRunCalls.length = 0;
+  const rDry = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    dryRun: true,
+    forceTrigger: true,
+    now: fixedNow,
+  });
+  assert.equal(rDry.tspIngest.status, 'skipped');
+  assert.equal(rDry.pipelineTrigger.status, 'skipped');
+  assert.equal(tspIngestedCalls.length, 0);
+  assert.equal(pipelineRunCalls.length, 0);
+
+  // Run 5: Gateway HTTP 500 degrades non-fatally with ok_with_warnings & ZERO token leakage
+  failFoundry500 = true;
+  const r500 = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    forceTrigger: true,
+    now: fixedNow,
+  });
+  assert.equal(r500.status, 'ok_with_warnings');
+  assert.equal(r500.tspIngest.status, 'error');
+  assert.equal(r500.pipelineTrigger.status, 'error');
+  assert.ok(!JSON.stringify(r500).includes(secretToken), 'Token MUST NEVER leak on gateway HTTP 500');
+  assert.ok(!readFileSync(statusFile, 'utf8').includes(secretToken));
 });

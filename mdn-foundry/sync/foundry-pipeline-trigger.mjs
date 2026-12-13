@@ -1,0 +1,710 @@
+#!/usr/bin/env node
+/**
+ * Shared Foundry Native Incremental CSV Writer, Instant `run_pipeline` Trigger,
+ * and Native `ingest_time_series` Client (Wave 2 Track A).
+ *
+ * Zero external dependencies — uses ONLY Node built-ins and Foundry's native HTTP
+ * service endpoints:
+ *   - POST /ontology/services/list_pipelines
+ *   - POST /ontology/services/capture_input_snapshot
+ *   - POST /ontology/services/run_pipeline
+ *   - POST /ontology/services/ingest_time_series
+ *
+ * Strictly fail-safe / non-fatal:
+ *   - Never hardcodes pipeline UUIDs (always resolves name -> latest semver pipelineId).
+ *   - Never leaks operator tokens into return receipts, warnings, or error messages.
+ *   - Never fabricates 0 values for TimeSeries ingestion.
+ *   - Leaves Foundry's native PipelineSyncScheduler schedules intact as fallback.
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+const DEFAULT_PIPELINE_TIMEOUT_MS = 30_000;
+const DEFAULT_TSP_TIMEOUT_MS = 15_000;
+const DEFAULT_TSP_CONCURRENCY = 4;
+const ISO_DATETIME_WITH_OFFSET_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+export function sha256Hex(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+export function csvCell(val) {
+  if (val === null || val === undefined) return '';
+  const str = typeof val === 'string' ? val : String(val);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function formatCsv(headers, rows) {
+  const lines = [headers.join(',')];
+  for (const row of rows) {
+    lines.push(headers.map((h) => csvCell(row?.[h])).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Computes SHA-256 of existing on-disk file (if present) vs new UTF-8 content.
+ * Performs an atomic write (`.tmp.<pid>.<rand>` + `renameSync`) ONLY when content
+ * differs or the target file does not yet exist — preserving mtime & inode on no-op.
+ */
+export function writeFileIfChanged(filePath, content, { mode } = {}) {
+  const newBuf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8');
+  const sha256 = createHash('sha256').update(newBuf).digest('hex');
+
+  let previousSha256 = null;
+  if (existsSync(filePath)) {
+    const existingBuf = readFileSync(filePath);
+    previousSha256 = createHash('sha256').update(existingBuf).digest('hex');
+    if (previousSha256 === sha256) {
+      return {
+        path: filePath,
+        changed: false,
+        sha256,
+        previousSha256,
+        bytes: newBuf.length,
+      };
+    }
+  }
+
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    if (mode !== undefined) {
+      writeFileSync(tmpPath, newBuf, { mode });
+    } else {
+      writeFileSync(tmpPath, newBuf);
+    }
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup of temp file
+    }
+    throw err;
+  }
+
+  return {
+    path: filePath,
+    changed: true,
+    sha256,
+    previousSha256,
+    bytes: newBuf.length,
+  };
+}
+
+export function writeCsvIfChanged(filePath, headers, rows, options = {}) {
+  const result = writeFileIfChanged(filePath, formatCsv(headers, rows), options);
+  return {
+    ...result,
+    rows: Array.isArray(rows) ? rows.length : 0,
+  };
+}
+
+function stripQuotes(val) {
+  const trimmed = String(val ?? '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Resolves the Foundry gateway operator token from explicit arg, env vars,
+ * `$MDN_COMPANY_HOME/tokens.json`, or `$MDN_COMPANY_HOME/env`.
+ * NEVER logs or echoes the token.
+ */
+export function resolveGatewayOperatorToken({ token, homeDir, env = process.env } = {}) {
+  if (typeof token === 'string' && token.trim().length > 0) {
+    return token.trim();
+  }
+  if (env && typeof env === 'object') {
+    for (const key of ['MDN_OPERATOR_TOKEN', 'FOUNDRY_DEV_TOKEN', 'EIGOS_DEV_TOKEN']) {
+      if (typeof env[key] === 'string' && env[key].trim().length > 0) {
+        return env[key].trim();
+      }
+    }
+  }
+
+  const effectiveHome = homeDir || env?.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+  if (!effectiveHome) return null;
+
+  const tokensPath = join(effectiveHome, 'tokens.json');
+  if (existsSync(tokensPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(tokensPath, 'utf8'));
+      const candidate =
+        parsed?.tokens?.operator?.token ?? parsed?.tokens?.['sonic-operator']?.token;
+      if (typeof candidate === 'string' && candidate.trim().length >= 16) {
+        return candidate.trim();
+      }
+    } catch {
+      // Fallback to env file
+    }
+  }
+
+  const envPath = join(effectiveHome, 'env');
+  if (existsSync(envPath)) {
+    try {
+      const raw = readFileSync(envPath, 'utf8');
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const match = /^(?:export\s+)?(MDN_OPERATOR_TOKEN|FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/.exec(
+          line,
+        );
+        if (match?.[2]) {
+          const val = stripQuotes(match[2]);
+          if (val) return val;
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function sanitizeSecret(errOrText, secretToken = '') {
+  let msg =
+    errOrText instanceof Error
+      ? errOrText.message
+      : typeof errOrText === 'string'
+        ? errOrText
+        : String(errOrText ?? 'unknown error');
+  if (secretToken && msg.includes(secretToken)) {
+    msg = msg.split(secretToken).join('[REDACTED]');
+  }
+  msg = msg.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 300) || 'unknown error';
+}
+
+export function comparePipelineVersions(a, b) {
+  const pa = String(a ?? '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10));
+  const pb = String(b ?? '')
+    .split('.')
+    .map((n) => Number.parseInt(n, 10));
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const va = Number.isFinite(pa[i]) ? pa[i] : 0;
+    const vb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    if (va !== vb) return va - vb;
+  }
+  return String(a ?? '').localeCompare(String(b ?? ''), 'en', { numeric: true });
+}
+
+function selectLatestPipeline(items, name) {
+  const matches = (Array.isArray(items) ? items : []).filter((p) => p?.name === name && p?.id);
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  return [...matches].sort((a, b) => {
+    const cmp = comparePipelineVersions(b.version, a.version);
+    if (cmp !== 0) return cmp;
+    return String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? ''));
+  })[0];
+}
+
+async function readResponseData(res) {
+  if (typeof res.text === 'function') {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { raw: text };
+    }
+  }
+  if (typeof res.json === 'function') {
+    return (await res.json()) ?? {};
+  }
+  return {};
+}
+
+async function postFoundryService({ gatewayUrl, token, serviceName, body, fetcher, timeoutMs }) {
+  const baseUrl = String(gatewayUrl).replace(/\/+$/, '');
+  const controller = new AbortController();
+  const effectiveTimeoutMs = Math.max(50, Number.isFinite(timeoutMs) ? timeoutMs : DEFAULT_PIPELINE_TIMEOUT_MS);
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Foundry service ${serviceName} timed out after ${effectiveTimeoutMs}ms`));
+  }, effectiveTimeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+
+  try {
+    const res = await fetcher(`${baseUrl}/ontology/services/${serviceName}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body ?? {}),
+      signal: controller.signal,
+    });
+    const data = await readResponseData(res);
+    if (!res.ok) {
+      const detail =
+        data?.error?.message ??
+        (typeof data?.error === 'string' ? data.error : null) ??
+        data?.message ??
+        (typeof data?.raw === 'string' ? data.raw.slice(0, 160) : null) ??
+        `HTTP ${res.status}`;
+      const err = new Error(`Foundry ${serviceName} HTTP ${res.status}: ${detail}`);
+      err.httpStatus = res.status;
+      throw err;
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Triggers Foundry native D1 pipelines sequentially in exact dependency order.
+ *
+ * Resolves `pipelineName -> latest pipelineId` dynamically via `list_pipelines`,
+ * captures fresh immutable SHA-256 `InputSnapshot`s for each `definition.inputs`
+ * entry via `capture_input_snapshot` (as required by Foundry's `runPipelineSchema`),
+ * and executes `run_pipeline`. Non-fatal on HTTP / timeout errors.
+ */
+export async function triggerFoundryPipelines({
+  gatewayUrl,
+  token,
+  pipelineNames = [],
+  fetcher = fetch,
+  timeoutMs = DEFAULT_PIPELINE_TIMEOUT_MS,
+  dryRun = false,
+  mode = 'full',
+  observedAt,
+} = {}) {
+  const orderedNames = [];
+  const seen = new Set();
+  for (const rawName of Array.isArray(pipelineNames) ? pipelineNames : []) {
+    const name = typeof rawName === 'string' ? rawName.trim() : '';
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    orderedNames.push(name);
+  }
+
+  if (orderedNames.length === 0) {
+    return { status: 'no_change', triggered: [], skipped: [], errors: [] };
+  }
+  if (dryRun) {
+    return { status: 'skipped', reason: 'dry_run', triggered: [], skipped: orderedNames, errors: [] };
+  }
+  if (!gatewayUrl || !String(gatewayUrl).trim()) {
+    return {
+      status: 'skipped',
+      reason: 'missing_gateway_url',
+      triggered: [],
+      skipped: orderedNames,
+      errors: [],
+    };
+  }
+  if (!token || !String(token).trim()) {
+    return {
+      status: 'skipped',
+      reason: 'missing_token',
+      triggered: [],
+      skipped: orderedNames,
+      errors: [],
+    };
+  }
+
+  let listedPipelines;
+  try {
+    const listResp = await postFoundryService({
+      gatewayUrl,
+      token,
+      serviceName: 'list_pipelines',
+      body: {},
+      fetcher,
+      timeoutMs,
+    });
+    listedPipelines = Array.isArray(listResp?.items)
+      ? listResp.items
+      : Array.isArray(listResp)
+        ? listResp
+        : [];
+  } catch (err) {
+    return {
+      status: 'error',
+      triggered: [],
+      skipped: orderedNames,
+      errors: [
+        {
+          stage: 'list_pipelines',
+          message: sanitizeSecret(err, token),
+        },
+      ],
+    };
+  }
+
+  const triggered = [];
+  const skipped = [];
+  const errors = [];
+  let succeededCount = 0;
+
+  for (const name of orderedNames) {
+    const pipeline = selectLatestPipeline(listedPipelines, name);
+    if (!pipeline) {
+      skipped.push(name);
+      errors.push({
+        pipeline: name,
+        stage: 'resolve_pipeline',
+        message: `Pipeline not registered on gateway: ${name}`,
+      });
+      continue;
+    }
+
+    const startedAt = Date.now();
+    let currentStage = 'capture_input_snapshot';
+    try {
+      const inputDefs = Array.isArray(pipeline.definition?.inputs) ? pipeline.definition.inputs : [];
+      const runBody = {
+        pipelineId: pipeline.id,
+        mode,
+        ...(observedAt ? { observedAt } : {}),
+      };
+
+      if (inputDefs.length > 0) {
+        const inputSnapshots = {};
+        for (const inp of inputDefs) {
+          if (!inp?.alias || !inp?.connectionName) {
+            throw new Error(`Invalid pipeline input definition on ${name}`);
+          }
+          const snap = await postFoundryService({
+            gatewayUrl,
+            token,
+            serviceName: 'capture_input_snapshot',
+            body: {
+              connectionName: inp.connectionName,
+              ...(observedAt ? { observedAt } : {}),
+            },
+            fetcher,
+            timeoutMs,
+          });
+          if (!snap?.id) {
+            throw new Error(`capture_input_snapshot returned no snapshot id for ${inp.connectionName}`);
+          }
+          inputSnapshots[inp.alias] = snap.id;
+        }
+        runBody.inputSnapshots = inputSnapshots;
+      }
+
+      currentStage = 'run_pipeline';
+      const build = await postFoundryService({
+        gatewayUrl,
+        token,
+        serviceName: 'run_pipeline',
+        body: runBody,
+        fetcher,
+        timeoutMs,
+      });
+
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const buildId = build?.id ?? build?.buildId ?? null;
+      const buildStatus = build?.state ?? build?.status ?? 'succeeded';
+      const entry = {
+        name,
+        pipelineId: pipeline.id,
+        ...(pipeline.version ? { version: pipeline.version } : {}),
+        buildId,
+        buildStatus,
+        ...(runBody.inputSnapshots ? { inputSnapshots: runBody.inputSnapshots } : {}),
+        ...(typeof build?.inputRows === 'number' ? { inputRows: build.inputRows } : {}),
+        ...(typeof build?.emittedRows === 'number' ? { emittedRows: build.emittedRows } : {}),
+        ...(typeof build?.quarantinedRows === 'number' ? { quarantinedRows: build.quarantinedRows } : {}),
+        durationMs,
+      };
+      triggered.push(entry);
+
+      if (['succeeded', 'running', 'ok'].includes(String(buildStatus).toLowerCase())) {
+        succeededCount += 1;
+      } else {
+        errors.push({
+          pipeline: name,
+          pipelineId: pipeline.id,
+          buildId,
+          stage: 'run_pipeline',
+          message: `Pipeline build ended with status: ${buildStatus}`,
+        });
+      }
+    } catch (err) {
+      errors.push({
+        pipeline: name,
+        pipelineId: pipeline.id,
+        stage: currentStage,
+        message: sanitizeSecret(err, token),
+      });
+    }
+  }
+
+  let status;
+  if (errors.length === 0) {
+    status = 'ok';
+  } else if (succeededCount > 0) {
+    status = 'partial';
+  } else {
+    status = 'error';
+  }
+
+  return {
+    status,
+    triggered,
+    skipped,
+    errors,
+  };
+}
+
+function isValidIsoTimestamp(ts) {
+  if (typeof ts !== 'string') return false;
+  const trimmed = ts.trim();
+  const match = ISO_DATETIME_WITH_OFFSET_RE.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  if (match[8] !== 'Z') {
+    const tzHour = Number(match[10]);
+    const tzMinute = Number(match[11]);
+    if (tzHour > 23 || tzMinute > 59) return false;
+  }
+  const calCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calCheck.getUTCFullYear() !== year ||
+    calCheck.getUTCMonth() + 1 !== month ||
+    calCheck.getUTCDate() !== day
+  ) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(trimmed));
+}
+
+function validateSeriesEntry(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return { ok: false, error: 'TimeSeries entry must be an object' };
+  }
+  const sync = typeof entry.sync === 'string' ? entry.sync.trim() : '';
+  const datasource = typeof entry.datasource === 'string' ? entry.datasource.trim() : '';
+  const seriesId = typeof entry.seriesId === 'string' ? entry.seriesId.trim() : '';
+  if (!sync || sync.length > 80) {
+    return { ok: false, error: `Invalid sync: ${sync || '(empty)'}` };
+  }
+  if (!datasource || datasource.length > 80) {
+    return { ok: false, error: `Invalid datasource for ${seriesId || sync}` };
+  }
+  if (!seriesId || seriesId.length > 200) {
+    return { ok: false, error: `Invalid seriesId for sync ${sync}` };
+  }
+  if (!Array.isArray(entry.points) || entry.points.length === 0) {
+    return { ok: false, error: `Empty points array for ${seriesId}` };
+  }
+
+  const normalizedPoints = [];
+  for (const pt of entry.points) {
+    if (!pt || typeof pt !== 'object') {
+      return { ok: false, error: `Invalid point object in ${seriesId}` };
+    }
+    if (!isValidIsoTimestamp(pt.ts)) {
+      return { ok: false, error: `Invalid ISO timestamp in ${seriesId}: ${String(pt.ts ?? '')}` };
+    }
+    if (typeof pt.value !== 'number' || !Number.isFinite(pt.value)) {
+      return { ok: false, error: `Non-finite numeric value in ${seriesId}` };
+    }
+    const pointPayload = { ts: pt.ts.trim(), value: pt.value };
+    if (pt.observedAt !== undefined) {
+      if (!isValidIsoTimestamp(pt.observedAt)) {
+        return { ok: false, error: `Invalid observedAt timestamp in ${seriesId}` };
+      }
+      pointPayload.observedAt = pt.observedAt.trim();
+    }
+    normalizedPoints.push(pointPayload);
+  }
+
+  return {
+    ok: true,
+    payload: {
+      sync,
+      datasource,
+      seriesId,
+      points: normalizedPoints,
+    },
+  };
+}
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length || 1));
+  async function worker() {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
+/**
+ * Ingests validated numeric TimeSeries points into Foundry via native
+ * `POST /ontology/services/ingest_time_series` with bounded concurrency and
+ * per-request AbortController timeout.
+ *
+ * Strictly validates every entry & point (NO fabricated zeros, non-fatal error capture).
+ */
+export async function ingestFoundryTimeSeries({
+  gatewayUrl,
+  token,
+  seriesEntries = [],
+  fetcher = fetch,
+  concurrency = DEFAULT_TSP_CONCURRENCY,
+  timeoutMs = DEFAULT_TSP_TIMEOUT_MS,
+  dryRun = false,
+} = {}) {
+  const entries = Array.isArray(seriesEntries) ? seriesEntries : [];
+  if (entries.length === 0) {
+    return {
+      status: 'no_points',
+      seriesAttempted: 0,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [],
+    };
+  }
+
+  const validPayloads = [];
+  const errors = [];
+  let validationFailures = 0;
+
+  for (const entry of entries) {
+    const check = validateSeriesEntry(entry);
+    if (!check.ok) {
+      validationFailures += 1;
+      errors.push({
+        sync: typeof entry?.sync === 'string' ? entry.sync : null,
+        seriesId: typeof entry?.seriesId === 'string' ? entry.seriesId : null,
+        stage: 'validate',
+        message: check.error,
+      });
+    } else {
+      validPayloads.push(check.payload);
+    }
+  }
+
+  if (dryRun) {
+    return {
+      status: 'skipped',
+      reason: 'dry_run',
+      seriesAttempted: entries.length,
+      seriesSucceeded: 0,
+      seriesFailed: validationFailures,
+      pointsIngested: 0,
+      errors,
+    };
+  }
+  if (!gatewayUrl || !String(gatewayUrl).trim()) {
+    return {
+      status: 'skipped',
+      reason: 'missing_gateway_url',
+      seriesAttempted: entries.length,
+      seriesSucceeded: 0,
+      seriesFailed: validationFailures,
+      pointsIngested: 0,
+      errors,
+    };
+  }
+  if (!token || !String(token).trim()) {
+    return {
+      status: 'skipped',
+      reason: 'missing_token',
+      seriesAttempted: entries.length,
+      seriesSucceeded: 0,
+      seriesFailed: validationFailures,
+      pointsIngested: 0,
+      errors,
+    };
+  }
+
+  if (validPayloads.length === 0) {
+    return {
+      status: 'error',
+      seriesAttempted: entries.length,
+      seriesSucceeded: 0,
+      seriesFailed: validationFailures,
+      pointsIngested: 0,
+      errors,
+    };
+  }
+
+  const effectiveConcurrency = Math.max(
+    1,
+    Number.isFinite(concurrency) ? Math.floor(concurrency) : DEFAULT_TSP_CONCURRENCY,
+  );
+  let seriesSucceeded = 0;
+  let seriesFailed = validationFailures;
+  let pointsIngested = 0;
+
+  await mapWithConcurrency(validPayloads, effectiveConcurrency, async (payload) => {
+    try {
+      const resp = await postFoundryService({
+        gatewayUrl,
+        token,
+        serviceName: 'ingest_time_series',
+        body: payload,
+        fetcher,
+        timeoutMs,
+      });
+      seriesSucceeded += 1;
+      pointsIngested +=
+        typeof resp?.written === 'number' && Number.isFinite(resp.written)
+          ? resp.written
+          : payload.points.length;
+    } catch (err) {
+      seriesFailed += 1;
+      errors.push({
+        sync: payload.sync,
+        seriesId: payload.seriesId,
+        stage: 'ingest_time_series',
+        message: sanitizeSecret(err, token),
+      });
+    }
+  });
+
+  let status;
+  if (seriesFailed === 0 && errors.length === 0) {
+    status = 'ok';
+  } else if (seriesSucceeded > 0) {
+    status = 'partial';
+  } else {
+    status = 'error';
+  }
+
+  return {
+    status,
+    seriesAttempted: entries.length,
+    seriesSucceeded,
+    seriesFailed,
+    pointsIngested,
+    errors,
+  };
+}

@@ -450,6 +450,8 @@ try {
     outputDir: csvDir,
     statusFile: join(fixture, 'seo-geo-extract-status.json'),
     gatewayUrl: 'http://127.0.0.1:4780',
+    ingestTsp: false,
+    triggerPipelines: false,
   });
   assert.equal(extractReceipt.readOnly, true);
   assert.equal(extractReceipt.siteCrawl.http200Count, 44);
@@ -465,6 +467,8 @@ try {
     gatewayUrl: base,
     token: 'operator',
     gscConfigOverride: { gcloudConfigDir: join(fixture, 'nonexistent-gcloud') },
+    ingestTsp: false,
+    triggerPipelines: false,
   });
   assert.equal(gscFailReceipt.gsc.status, 'auth_unavailable');
   assert.equal(gscFailReceipt.gsc.rowsEmitted, 0);

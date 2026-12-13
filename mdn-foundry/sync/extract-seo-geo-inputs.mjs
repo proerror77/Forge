@@ -35,6 +35,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  ingestFoundryTimeSeries,
+  resolveGatewayOperatorToken,
+  sanitizeSecret,
+  triggerFoundryPipelines,
+  writeCsvIfChanged,
+} from './foundry-pipeline-trigger.mjs';
 
 const GSC_API_BASE = 'https://www.googleapis.com/webmasters/v3';
 const GSC_URL_INSPECTION_ENDPOINT = 'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect';
@@ -293,31 +300,7 @@ export function deriveFallbackPageMeta(urlStr) {
 }
 
 export function resolveOperatorToken({ token, homeDir } = {}) {
-  if (typeof token === 'string' && token.trim().length > 0) return token.trim();
-  for (const key of ['MDN_OPERATOR_TOKEN', 'FOUNDRY_DEV_TOKEN', 'EIGOS_DEV_TOKEN']) {
-    if (typeof process.env[key] === 'string' && process.env[key].trim().length > 0) {
-      return process.env[key].trim();
-    }
-  }
-  const tokensPath = join(homeDir, 'tokens.json');
-  if (existsSync(tokensPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(tokensPath, 'utf8'));
-      const candidate = parsed?.tokens?.operator?.token ?? parsed?.tokens?.['sonic-operator']?.token;
-      if (typeof candidate === 'string' && candidate.trim().length >= 16) {
-        return candidate.trim();
-      }
-    } catch {
-      // Fallback to env file
-    }
-  }
-  const envPath = join(homeDir, 'env');
-  if (existsSync(envPath)) {
-    const raw = readFileSync(envPath, 'utf8');
-    const match = raw.match(/^(?:FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/m);
-    if (match?.[1]) return match[1].trim().replace(/^['"]|['"]$/g, '');
-  }
-  return null;
+  return resolveGatewayOperatorToken({ token, homeDir, env: process.env });
 }
 
 async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeoutMs = DEFAULT_TIMEOUT_MS) {
@@ -1581,12 +1564,18 @@ export async function extractSeoGeoInputs(options = {}) {
       ]);
     } catch (err) {
       gatewayReadStatus = 'unavailable';
-      gatewayWarning = err instanceof Error ? err.message : String(err);
+      gatewayWarning = sanitizeSecret(err, token);
     }
   } else if (!options.skipGateway) {
     gatewayReadStatus = 'no_token';
     gatewayWarning = 'No operator token resolved; proceeding with sitemap-only extraction';
   }
+
+  const dryRun = Boolean(options.dryRun);
+  const ingestTsp = options.ingestTsp !== false;
+  const triggerPipelines = options.triggerPipelines !== false;
+  const forceTrigger = Boolean(options.forceTrigger);
+  const tspConcurrency = options.tspConcurrency ?? 4;
 
   mkdirSync(outputDir, { recursive: true });
 
@@ -1596,7 +1585,7 @@ export async function extractSeoGeoInputs(options = {}) {
     : await crawlSiteInventory({ siteUrl, existingWebPages, concurrency, timeoutMs, fetcher, now });
 
   const siteCrawlPath = join(outputDir, 'mdn_site_crawl.csv');
-  writeCsvAtomic(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
+  const siteCrawlWrite = writeCsvIfChanged(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
 
   // 2. mdn_gsc_sync.csv
   const gscResult = options.skipGsc
@@ -1632,7 +1621,7 @@ export async function extractSeoGeoInputs(options = {}) {
       });
 
   const gscSyncPath = join(outputDir, 'mdn_gsc_sync.csv');
-  writeCsvAtomic(gscSyncPath, GSC_SYNC_HEADERS, gscResult.rows);
+  const gscSyncWrite = writeCsvIfChanged(gscSyncPath, GSC_SYNC_HEADERS, gscResult.rows);
 
   // 3. mdn_crm_funnel_link.csv
   const funnelResult = options.skipFunnel
@@ -1646,17 +1635,98 @@ export async function extractSeoGeoInputs(options = {}) {
       });
 
   const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
-  writeCsvAtomic(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
+  const funnelWrite = writeCsvIfChanged(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
+
+  // 4. Native Foundry TimeSeries ingestion (`POST /ontology/services/ingest_time_series`)
+  //    CRITICAL INVARIANT: ONLY ingest real observed points; NEVER zero-fill unmeasured pages
+  //    or ingest GSC points when GSC status !== 'measured' (e.g. OAuth failure / API error).
+  const observedGscTspPoints = gscResult.status === 'measured' ? (gscResult.tspPoints ?? []) : [];
+  const allTspEntries = [
+    ...(crawlResult.tspPoints ?? []),
+    ...observedGscTspPoints,
+  ];
+  let tspIngest;
+  if (options.skipGateway) {
+    tspIngest = {
+      status: 'skipped',
+      reason: 'skip_gateway',
+      seriesAttempted: allTspEntries.length,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [],
+    };
+  } else if (!ingestTsp) {
+    tspIngest = {
+      status: 'skipped',
+      reason: 'tsp_ingest_disabled',
+      seriesAttempted: allTspEntries.length,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [],
+    };
+  } else {
+    tspIngest = await ingestFoundryTimeSeries({
+      gatewayUrl,
+      token,
+      seriesEntries: allTspEntries,
+      fetcher,
+      concurrency: tspConcurrency,
+      timeoutMs: options.tspTimeoutMs ?? timeoutMs,
+      dryRun,
+    });
+  }
+
+  // 5. Immediate native Foundry D1 `run_pipeline` trigger in exact dependency order
+  const pipelinesToTrigger = [];
+  if (siteCrawlWrite.changed || forceTrigger) pipelinesToTrigger.push('pipe-mdn-site-crawl');
+  if (gscSyncWrite.changed || forceTrigger) pipelinesToTrigger.push('pipe-mdn-gsc-sync');
+  if (funnelWrite.changed || forceTrigger) pipelinesToTrigger.push('pipe-mdn-crm-funnel-link');
+
+  let pipelineTrigger;
+  if (options.skipGateway) {
+    pipelineTrigger = {
+      status: 'skipped',
+      reason: 'skip_gateway',
+      triggered: [],
+      skipped: pipelinesToTrigger,
+      errors: [],
+    };
+  } else if (!triggerPipelines) {
+    pipelineTrigger = {
+      status: 'skipped',
+      reason: 'trigger_disabled',
+      triggered: [],
+      skipped: pipelinesToTrigger,
+      errors: [],
+    };
+  } else {
+    pipelineTrigger = await triggerFoundryPipelines({
+      gatewayUrl,
+      token,
+      pipelineNames: pipelinesToTrigger,
+      fetcher,
+      timeoutMs: options.pipelineTimeoutMs ?? Math.max(timeoutMs, 30_000),
+      dryRun,
+    });
+  }
 
   const urlInspectionDegraded =
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
+  const tspIngestDegraded =
+    tspIngest.status === 'partial' || tspIngest.status === 'error';
+  const pipelineTriggerDegraded =
+    pipelineTrigger.status === 'partial' || pipelineTrigger.status === 'error';
 
   const overallStatus =
     gscResult.status === 'auth_unavailable' ||
     gscResult.status === 'api_error' ||
     urlInspectionDegraded ||
+    tspIngestDegraded ||
+    pipelineTriggerDegraded ||
     gatewayReadStatus !== 'ok'
       ? 'ok_with_warnings'
       : 'ok';
@@ -1673,6 +1743,11 @@ export async function extractSeoGeoInputs(options = {}) {
       siteCrawl: siteCrawlPath,
       gscSync: gscSyncPath,
       crmFunnelLink: funnelPath,
+    },
+    csvChanges: {
+      siteCrawl: siteCrawlWrite,
+      gscSync: gscSyncWrite,
+      crmFunnelLink: funnelWrite,
     },
     gateway: {
       url: gatewayUrl,
@@ -1704,6 +1779,8 @@ export async function extractSeoGeoInputs(options = {}) {
     crmFunnel: {
       ...funnelResult.stats,
     },
+    tspIngest,
+    pipelineTrigger,
     tspPoints: {
       httpLatencyMs: crawlResult.tspPoints,
       gsc: gscResult.tspPoints,
@@ -1714,7 +1791,7 @@ export async function extractSeoGeoInputs(options = {}) {
   return receipt;
 }
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv) {
   const opts = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
@@ -1728,6 +1805,7 @@ function parseCliArgs(argv) {
     else if (a === '--token') opts.token = argv[++i];
     else if (a === '--concurrency') opts.concurrency = Number(argv[++i]);
     else if (a === '--timeout-ms') opts.timeoutMs = Number(argv[++i]);
+    else if (a === '--tsp-concurrency') opts.tspConcurrency = Number(argv[++i]);
     else if (a === '--url-inspection-concurrency') opts.urlInspectionConcurrency = Number(argv[++i]);
     else if (a === '--url-inspection-timeout-ms') opts.urlInspectionTimeoutMs = Number(argv[++i]);
     else if (a === '--url-inspection-max-retries') opts.urlInspectionMaxRetries = Number(argv[++i]);
@@ -1737,17 +1815,23 @@ function parseCliArgs(argv) {
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
     else if (a === '--skip-gateway') opts.skipGateway = true;
+    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--no-tsp-ingest') opts.ingestTsp = false;
+    else if (a === '--trigger-pipelines') opts.triggerPipelines = true;
+    else if (a === '--no-trigger') opts.triggerPipelines = false;
+    else if (a === '--force-trigger') opts.forceTrigger = true;
     else if (a === '--help' || a === '-h') {
       console.log([
         'Usage: node mdn-foundry/sync/extract-seo-geo-inputs.mjs [options]',
         '  --output-dir <dir>                  Target directory for mdn_*.csv (default $MDN_COMPANY_PIPELINE_INPUTS_DIR or ~/.mdn-company/pipeline-inputs)',
         '  --state-dir <dir>                   Directory for sidecar status JSON (default ~/.mdn-company/state)',
         '  --status-file <path>                Explicit sidecar status JSON file path',
-        '  --gateway-url <url>                 Read-only MDNCompany Gateway URL (default http://127.0.0.1:4780)',
+        '  --gateway-url <url>                 MDNCompany Gateway URL (default http://127.0.0.1:4780)',
         '  --site-url <url>                    Target website origin (default https://www.mandonothing.com/)',
         '  --website-repo <dir>                Local mandonothingpage repo dir for watchwords.json GSC config',
         '  --concurrency <n>                   Bounded crawl concurrency (default 6)',
         '  --timeout-ms <ms>                   Per-request timeout in ms for crawl/gateway/analytics (default 12000)',
+        '  --tsp-concurrency <n>               Bounded concurrency for native ingest_time_series calls (default 4)',
         '  --url-inspection-concurrency <n>    Bounded GSC URL Inspection concurrency (default 4)',
         '  --url-inspection-timeout-ms <ms>    Per-request GSC URL Inspection timeout in ms (default 25000)',
         '  --url-inspection-max-retries <n>    Max retries per URL on HTTP 429/5xx/network error (default 2)',
@@ -1756,6 +1840,11 @@ function parseCliArgs(argv) {
         '  --skip-gsc                          Skip GSC query (writes header-only 0-row mdn_gsc_sync.csv)',
         '  --skip-crawl                        Skip live HTTP crawl',
         '  --skip-funnel                       Skip CRM funnel link extraction',
+        '  --dry-run                           Skip native ingest_time_series and run_pipeline calls',
+        '  --no-tsp-ingest                     Disable native ingest_time_series calls',
+        '  --trigger-pipelines                 Trigger changed D1 pipelines immediately (default: enabled)',
+        '  --no-trigger                        Disable immediate D1 run_pipeline triggers',
+        '  --force-trigger                     Trigger all 3 SEO/GEO D1 pipelines even when CSVs are unchanged',
       ].join('\n'));
       process.exit(0);
     } else {
