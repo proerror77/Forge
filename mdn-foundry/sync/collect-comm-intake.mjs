@@ -291,8 +291,8 @@ const PERSONAL_CASUAL_RE =
 const VENDOR_PURCHASE_RE =
   /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
 
-const COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE =
-  /交流群|互助群|(?:创作者|项目管理|开发者|技术|用户|产品|开源|行业)社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购|家人群|家庭群|一家人|家族群|亲戚群|老家群|爸妈群|羽毛球|篮球群?|足球群?|网球群?|高尔夫|跑步群?|跑团|骑行群?|徒步群?|登山群?|潜水群?|冲浪群?|健身群?|瑜伽群?|约饭|干饭|聚餐群?|吃喝玩乐|剧本杀|麻将群?|桌游群?|宠物群?|猫奴|遛狗|同学群|校友群|老乡群|业主群|物业群|小区群|邻居群|家长群|班群|宝妈群|拼车群|拼单群|代购群|二手闲置/i;
+const NON_LIFESTYLE_COMMUNITY_GROUP_TITLE_RE =
+  /交流群|互助群|(?:创作者|项目管理|开发者|技术|用户|产品|开源|行业)社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转/i;
 
 const HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE =
   /(?:创作者社区|项目管理社区|开发者互助交流群|开发者交流群|技术交流群|实践交流群|用户交流群|粉丝群|行业交流群)/i;
@@ -703,6 +703,13 @@ async function execCommandJsonWithStderr(cmd, args, { env, timeoutMs = 90_000, r
       return { parsed: JSON.parse(text), stderr: String(stderr ?? '') };
     } catch (error) {
       lastError = error;
+      const rawErr = `${String(error?.stderr ?? '')}\n${String(error?.message ?? error)}`;
+      const isNonRetryableCliUsage =
+        error?.code === 'ENOENT' ||
+        /unknown (?:option|flag|argument)|unrecognized|invalid option|未支持的命令|unsupported command/i.test(rawErr);
+      if (isNonRetryableCliUsage) {
+        break;
+      }
       if (attempt < retries) {
         await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
       }
@@ -909,7 +916,7 @@ export async function collectWechatChannel({
     const sessRes = await runWxJson(wxBin, ['--with-meta', 'sessions', '-n', '200', '--json'], {
       env,
       timeoutMs: 90_000,
-      retries: 2,
+      retries: 0,
     });
     parsed = sessRes.parsed;
     sessionsStderr = sessRes.stderr;
@@ -1028,11 +1035,17 @@ export async function collectWechatChannel({
       const sortedRawWechat = rawArr
         .map(m => {
           const text = String(m.content ?? m.text ?? '');
+          const senderStr = String(m.sender ?? m.from ?? '');
+          const senderKey = String(m.sender_id ?? m.from_id ?? senderStr).trim().toLowerCase();
+          const direction =
+            m.is_self || m.direction === 'outbound' || senderStr.trim() === '我' ? 'outbound' : 'inbound';
           return {
             m,
             ts: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
             id: extractWechatMessageStableId(m),
             contentHash: computeWechatContentHash(text),
+            direction,
+            senderKey,
             text,
           };
         })
@@ -1040,6 +1053,8 @@ export async function collectWechatChannel({
           (a, b) =>
             compareIsoTimestampsAsc(a.ts, b.ts) ||
             compareStrings(a.id, b.id) ||
+            compareStrings(a.direction, b.direction) ||
+            compareStrings(a.senderKey, b.senderKey) ||
             compareStrings(a.contentHash, b.contentHash) ||
             compareStrings(a.text, b.text),
         );
@@ -1051,7 +1066,7 @@ export async function collectWechatChannel({
           if (seenWechatRawIds.has(entry.id)) continue;
           seenWechatRawIds.add(entry.id);
         } else if (entry.text.trim()) {
-          const contentKey = `${entry.ts}\0${entry.contentHash}`;
+          const contentKey = `${entry.ts}\0${entry.direction}\0${entry.senderKey}\0${entry.contentHash}`;
           if (seenWechatRawContentKeys.has(contentKey)) continue;
           seenWechatRawContentKeys.add(contentKey);
         }
@@ -1147,23 +1162,29 @@ export async function collectWechatChannel({
       const contentHash = computeWechatContentHash(text);
       const stableId = extractWechatMessageStableId(m);
       const tsSec = toUnixSeconds(m.timestamp ?? m.create_time);
-      const finalId = stableId || `wx:${tsSec ?? 0}:${contentHash}`;
-      if (seenWechatFinalIds.has(finalId)) continue;
-      seenWechatFinalIds.add(finalId);
-      const contentKey = `${occurredAt}\0${contentHash}`;
-      if (seenWechatFinalContentKeys.has(contentKey)) continue;
-      seenWechatFinalContentKeys.add(contentKey);
       const senderStr = String(m.sender ?? m.from ?? '');
+      const senderIdStr = String(m.sender_id ?? m.from_id ?? '');
       const isOutbound = Boolean(
         m.is_self || m.direction === 'outbound' || senderStr.trim() === '我',
       );
+      const direction = isOutbound ? 'outbound' : 'inbound';
+      const senderKey = (senderIdStr || senderStr).trim().toLowerCase();
+      const finalId =
+        stableId || `wx:${tsSec ?? 0}:${computeWechatContentHash(`${direction}\0${senderKey}\0${text}`)}`;
+      if (seenWechatFinalIds.has(finalId)) continue;
+      seenWechatFinalIds.add(finalId);
+      if (!stableId) {
+        const contentKey = `${occurredAt}\0${direction}\0${senderStr.trim()}\0${contentHash}`;
+        if (seenWechatFinalContentKeys.has(contentKey)) continue;
+        seenWechatFinalContentKeys.add(contentKey);
+      }
       msgs.push({
         id: finalId,
         sender: senderStr,
-        senderId: String(m.sender_id ?? m.from_id ?? ''),
+        senderId: senderIdStr,
         text,
         occurredAt,
-        direction: isOutbound ? 'outbound' : 'inbound',
+        direction,
       });
     }
     msgs.sort(
@@ -2315,7 +2336,14 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
   const titleText = [conv.subject, rawPeerTitle].filter(Boolean).join(' ');
   const combinedText = `${titleText} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
 
-  const matchesCommunityOrLifestyleTitle = COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const isHardPublicCommunity = HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE.test(titleText);
+  const matchesCommunityTitle = NON_LIFESTYLE_COMMUNITY_GROUP_TITLE_RE.test(titleText);
+  const matchesLifestyleTitle = LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const hasWorkGroupOverride = WORK_OR_CLIENT_GROUP_OVERRIDE_RE.test(titleText);
+  const matchesCommunityOrLifestyleTitle =
+    isHardPublicCommunity ||
+    matchesCommunityTitle ||
+    (matchesLifestyleTitle && !hasWorkGroupOverride);
   if (!conv?.isGroup && !matchesCommunityOrLifestyleTitle) {
     return { matched: false, skipByDefault: false };
   }
@@ -2326,7 +2354,7 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
     return { matched: false, skipByDefault: false };
   }
 
-  const isLifestyle = LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const isLifestyle = matchesLifestyleTitle && !matchesCommunityTitle && !isHardPublicCommunity;
   return {
     matched: true,
     skipByDefault: true,
@@ -3316,12 +3344,14 @@ export async function buildIntakePlan({
   const classifierWarnings = [];
   const watermarkUpdatesByChannel = {};
 
-  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt) => {
+  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt, meta = null) => {
     if (!watermarkUpdatesByChannel[channel]) watermarkUpdatesByChannel[channel] = {};
     watermarkUpdatesByChannel[channel][peerFingerprint] = {
       digest,
       sourceId,
       occurredAt,
+      ...(meta?.relationshipClass ? { relationshipClass: meta.relationshipClass } : {}),
+      ...(typeof meta?.actionableSales === 'boolean' ? { actionableSales: meta.actionableSales } : {}),
       updatedAt: new Date().toISOString(),
     };
   };
@@ -3337,7 +3367,9 @@ export async function buildIntakePlan({
       skippedCheckpoint.push({
         channel: conv.channel,
         peerFingerprint,
-        ...(prevFp.sourceId ? { sourceId: prevFp.sourceId } : {}),
+        sourceId: prevFp.sourceId || sourceId,
+        ...(prevFp.relationshipClass ? { relationshipClass: prevFp.relationshipClass } : {}),
+        ...(typeof prevFp.actionableSales === 'boolean' ? { actionableSales: prevFp.actionableSales } : {}),
         reason: prevFp.digest === digest ? 'unchanged_digest' : 'unchanged_latest_ref',
       });
       continue;
@@ -3437,13 +3469,19 @@ export async function buildIntakePlan({
   for (const item of preEvaluated) {
     const built = buildIntakePayload(item.conv, item.match, item.classification, { ownerPersonId });
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+      relationshipClass: built.input.relationshipClass,
+      actionableSales: Boolean(built.input.actionableSales),
+    });
   }
   for (const item of needsClassifier) {
     const classification = jevResults.get(item.conv.rawKey) ?? classifyConversationRules(item.conv, item.match);
     const built = buildIntakePayload(item.conv, item.match, classification, { ownerPersonId });
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+      relationshipClass: built.input.relationshipClass,
+      actionableSales: Boolean(built.input.actionableSales),
+    });
   }
 
   // Deterministic ordering by channel -> occurredAt -> sourceId
@@ -3624,11 +3662,19 @@ async function loadFoundryGraphFromGateway(client) {
   ]);
 
   const existingIntakeSourceIds = new Set();
+  const existingIntakeMetaBySourceId = new Map();
   for (const intake of existingIntakes) {
-    const ch = intake?.properties?.channel;
-    const sid = intake?.properties?.sourceId;
+    const p = intake?.properties ?? {};
+    const ch = p.channel;
+    const sid = p.sourceId;
     if (typeof ch === 'string' && typeof sid === 'string' && ch && sid) {
-      existingIntakeSourceIds.add(`${ch}:${sid}`);
+      const key = `${ch}:${sid}`;
+      existingIntakeSourceIds.add(key);
+      existingIntakeMetaBySourceId.set(key, {
+        relationshipClass: typeof p.relationshipClass === 'string' ? p.relationshipClass : 'unknown',
+        actionableSales: p.actionableSales === true,
+        triageState: typeof p.triageState === 'string' ? p.triageState : '',
+      });
     }
   }
 
@@ -3658,7 +3704,15 @@ async function loadFoundryGraphFromGateway(client) {
     }
   });
 
-  return { organizations, persons, opportunities, personOrgIds, opportunityOrgIds, existingIntakeSourceIds };
+  return {
+    organizations,
+    persons,
+    opportunities,
+    personOrgIds,
+    opportunityOrgIds,
+    existingIntakeSourceIds,
+    existingIntakeMetaBySourceId,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3928,6 +3982,11 @@ export async function collectAndIngest(options = {}) {
         'vendor_partner',
         'ambiguous',
       ]);
+      const PERSONAL_SKIP_REASONS = new Set([
+        'unmatched_community_or_lifestyle_group',
+        'personal_family_contact_noise',
+        'known_contacts_archived',
+      ]);
       const rawKeyByPeerFp = new Map();
       for (const conv of allConversations) {
         if (!['wechat', 'gmail'].includes(conv.channel)) continue;
@@ -3936,35 +3995,101 @@ export async function collectAndIngest(options = {}) {
           rawKeyByPeerFp.set(`${conv.channel}:${fp}`, conv.rawKey);
         }
       }
-      for (const item of plan.planned) {
-        if (COMPANY_CLAIMED.has(item.input.relationshipClass)) {
-          const actualRawKey = rawKeyByPeerFp.get(`${item.channel}:${item.peerFingerprint}`) ?? null;
-          const fallbackRawKey =
-            item.channel === 'wechat'
-              ? `wx:${item.input.sourceId.replace(/^wechat-/, '')}`
-              : item.input.sourceId;
-          const routedRelClass =
-            item.input.relationshipClass === 'lead' && item.input.actionableSales
-              ? 'sales_lead'
-              : item.input.relationshipClass;
-          companyRoutedRawKeys[item.peerFingerprint] = {
-            channel: item.channel,
-            rawKey: actualRawKey || fallbackRawKey,
-            relationshipClass: item.input.relationshipClass,
-            actionableSales: Boolean(item.input.actionableSales),
+
+      const skippedPersonalFingerprints = new Set();
+      for (const skipped of plan.skippedPreFilter ?? []) {
+        if (!['wechat', 'gmail'].includes(skipped.channel)) continue;
+        const fpKey = `${skipped.channel}:${skipped.peerFingerprint}`;
+        if (skipped.relationshipClass === 'internal') {
+          const actualRawKey = rawKeyByPeerFp.get(fpKey) ?? null;
+          companyRoutedRawKeys[skipped.peerFingerprint] = {
+            channel: skipped.channel,
+            rawKey: actualRawKey || skipped.peerFingerprint,
+            relationshipClass: 'internal',
+            actionableSales: false,
           };
           if (actualRawKey) {
             companyRoutedRawKeys[actualRawKey] = {
-              channel: item.channel,
+              channel: skipped.channel,
               rawKey: actualRawKey,
-              relationshipClass: routedRelClass,
-              actionableSales: Boolean(item.input.actionableSales),
+              relationshipClass: 'internal',
+              actionableSales: false,
             };
           }
+          continue;
+        }
+        if (skipped.relationshipClass === 'personal' || PERSONAL_SKIP_REASONS.has(skipped.reason)) {
+          skippedPersonalFingerprints.add(fpKey);
         }
       }
+
+      const recordCompanyClaim = (channel, peerFingerprint, sourceId, relClass, actionableSales) => {
+        const actualRawKey = rawKeyByPeerFp.get(`${channel}:${peerFingerprint}`) ?? null;
+        const fallbackRawKey =
+          channel === 'wechat' && sourceId
+            ? `wx:${sourceId.replace(/^wechat-/, '')}`
+            : sourceId || peerFingerprint;
+        const routedRelClass = relClass === 'lead' && actionableSales ? 'sales_lead' : relClass;
+        companyRoutedRawKeys[peerFingerprint] = {
+          channel,
+          rawKey: actualRawKey || fallbackRawKey,
+          relationshipClass: relClass,
+          actionableSales: Boolean(actionableSales),
+        };
+        if (actualRawKey) {
+          companyRoutedRawKeys[actualRawKey] = {
+            channel,
+            rawKey: actualRawKey,
+            relationshipClass: routedRelClass,
+            actionableSales: Boolean(actionableSales),
+          };
+        }
+      };
+
+      for (const item of plan.planned) {
+        if (COMPANY_CLAIMED.has(item.input.relationshipClass)) {
+          recordCompanyClaim(
+            item.channel,
+            item.peerFingerprint,
+            item.input.sourceId,
+            item.input.relationshipClass,
+            Boolean(item.input.actionableSales),
+          );
+        }
+      }
+
+      const existingMetaMap = graph?.existingIntakeMetaBySourceId;
+      const getExistingMeta = (ch, sid) => {
+        if (!sid || !existingMetaMap) return null;
+        const key = `${ch}:${sid}`;
+        return existingMetaMap instanceof Map ? (existingMetaMap.get(key) ?? null) : (existingMetaMap[key] ?? null);
+      };
+      for (const skipped of plan.skippedCheckpoint ?? []) {
+        if (!['wechat', 'gmail'].includes(skipped.channel)) continue;
+        const fpKey = `${skipped.channel}:${skipped.peerFingerprint}`;
+        if (skippedPersonalFingerprints.has(fpKey)) continue;
+        const existingMeta = getExistingMeta(skipped.channel, skipped.sourceId);
+        const prevCheckpointFp = checkpoint?.channels?.[skipped.channel]?.fingerprints?.[skipped.peerFingerprint];
+        const relClass =
+          existingMeta?.relationshipClass ?? skipped.relationshipClass ?? prevCheckpointFp?.relationshipClass ?? null;
+        const actionableSales = Boolean(
+          existingMeta?.actionableSales ?? skipped.actionableSales ?? prevCheckpointFp?.actionableSales ?? false,
+        );
+        if (relClass && COMPANY_CLAIMED.has(relClass)) {
+          recordCompanyClaim(
+            skipped.channel,
+            skipped.peerFingerprint,
+            skipped.sourceId ?? prevCheckpointFp?.sourceId ?? null,
+            relClass,
+            actionableSales,
+          );
+        }
+      }
+
       for (const conv of allConversations) {
         if (!['wechat', 'gmail'].includes(conv.channel)) continue;
+        const fp = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+        if (skippedPersonalFingerprints.has(`${conv.channel}:${fp}`)) continue;
         const m = matchFoundryEntity(conv, graph);
         const orgRole = m?.matchedOrganization
           ? (m.matchedOrganization.properties ?? m.matchedOrganization).orgRole

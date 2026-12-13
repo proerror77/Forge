@@ -674,6 +674,53 @@ test('extractUnknownShardsFromStderr, stable ID extraction, official-account loo
   assert.deepEqual(r1.messages.map(m => m.content), r2.messages.map(m => m.content));
   assert.equal(r1.messages.length, 3);
 
+  // P1-1: 6-permutation transitivity test with mixed sort_seq=0 and positive sort_seq
+  const mA = { id: 'pA', content: 'a', timestamp: ts, sort_seq: 200 };
+  const mB = { id: 'pB', content: 'b', timestamp: ts, sort_seq: 0 };
+  const mC = { id: 'pC', content: 'c', timestamp: ts, sort_seq: 100 };
+  for (const perm of [
+    [mA, mB, mC],
+    [mA, mC, mB],
+    [mB, mA, mC],
+    [mB, mC, mA],
+    [mC, mA, mB],
+    [mC, mB, mA],
+  ]) {
+    assert.deepEqual(
+      mergeWechatHistoryWithFts(perm, [], { limit: 2 }).messages.map(m => m.id),
+      ['pC', 'pA'],
+    );
+  }
+
+  // P1-2 + P2-5: Cross-shard same local_id rows & distinct same-second senders are all retained
+  const tmpMulti = mkdtempSync(join(tmpdir(), 'wx-fts-xshard-'));
+  try {
+    createSyntheticWechatStorage(tmpMulti, 'sonic0923_aa22', {
+      name2id: ['sonic0923', 'wxid_group_member_a', 'wxid_group_member_b', '112233@chatroom'],
+      contacts: [
+        { username: 'wxid_group_member_a', remark: 'Alice', nick_name: 'A' },
+        { username: 'wxid_group_member_b', remark: 'Bob', nick_name: 'B' },
+      ],
+      shards: {
+        message_fts_v4_0_content: [
+          { c0: '收到', c1: 77, c2: ts * 1000, c3: 1, c4: 4, c5: 2, c6: ts },
+        ],
+        message_fts_v4_1_content: [
+          { c0: '收到', c1: 77, c2: ts * 1000, c3: 1, c4: 4, c5: 3, c6: ts },
+        ],
+      },
+    });
+    const reader = createWechatFtsFallback({ cacheDir: tmpMulti, autoRefresh: false });
+    const qRes = await reader.querySessionMessages('112233@chatroom', { cutoffTs: ts - 60, limit: 10 });
+    assert.equal(qRes.ok, true);
+    assert.equal(qRes.messages.length, 2, 'Cross-shard rows with same local_id MUST both be returned');
+    assert.notEqual(qRes.messages[0].id, qRes.messages[1].id);
+    const merged = mergeWechatHistoryWithFts([], qRes.messages, { limit: 10, cutoffTs: ts - 60 });
+    assert.equal(merged.messages.length, 2, 'Both cross-shard distinct-sender replies MUST survive merge');
+  } finally {
+    rmSync(tmpMulti, { recursive: true, force: true });
+  }
+
   // loadWechatOfficialAccountUsernames degrades cleanly when contact.db lacks verify_flag column
   const tmp = mkdtempSync(join(tmpdir(), 'wx-fts-oa-compat-'));
   try {

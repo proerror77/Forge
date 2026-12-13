@@ -1,14 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   CHANNEL_EXTRACT_LABEL,
   DEFAULT_CHANNEL_EXTRACT_CHANNELS,
   installChannelExtractLaunchd,
   parseChannelList,
   parseCliArgs,
+  readExistingPlistEnv,
   renderChannelExtractPlist,
 } from './install-channel-extract-launchd.mjs';
 
@@ -86,7 +88,7 @@ test('installChannelExtractLaunchd refuses ephemeral worktree paths and defaults
   }
 });
 
-test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing Feishu env vars and restores wechat channel', () => {
+test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup dir + 0600 backup, writes 0600 validated plist, preserves extra env & XML chars, and handles binary plists', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'mdn-channel-extract-apply-'));
   try {
     const fakeHome = join(tmp, 'home');
@@ -94,13 +96,17 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing F
     const plistPath = join(tmp, 'existing.plist');
 
     // Seed pre-existing plist missing wechat (matching Dec 04 production regression)
-    writeFileSync(
-      plistPath,
-      `<?xml version="1.0" encoding="UTF-8"?>
+    // plus non-whitelisted extra env vars containing XML special characters
+    const priorPlistXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>CUSTOM_Z_NOTE</key>
+    <string>alpha &amp; beta &lt;tag&gt; &quot;q&quot; &apos;s&apos;</string>
+    <key>CUSTOM_A_FLAG</key>
+    <string>enabled</string>
     <key>FORGE_SALES_DIR</key>
     <string>/Users/tester/Documents/Forge/sales</string>
     <key>MDN_FEISHU_HERMES_DM_CHAT_ID</key>
@@ -110,6 +116,8 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing F
     <key>MDN_SELF_FEISHU_USER_ID</key>
     <string>ou_synthetic_self_user</string>
   </dict>
+  <key>Label</key>
+  <string>${CHANNEL_EXTRACT_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
     <string>${mdnHome}/runtime/run-channel-extract.sh</string>
@@ -118,9 +126,8 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing F
   </array>
 </dict>
 </plist>
-`,
-      'utf8',
-    );
+`;
+    writeFileSync(plistPath, priorPlistXml, 'utf8');
 
     const applied = installChannelExtractLaunchd({
       apply: true,
@@ -141,6 +148,16 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing F
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'collect-comm-intake.mjs')), true);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-fts-fallback.mjs')), true);
 
+    // P1-4: Verify backup dir is 0o700, backup file is 0o600 and matches prior plist verbatim
+    assert.ok(applied.backupPath, 'Expected backupPath to be returned when overwriting existing plist');
+    assert.equal(existsSync(applied.backupPath), true);
+    assert.equal(statSync(dirname(applied.backupPath)).mode & 0o777, 0o700);
+    assert.equal(statSync(applied.backupPath).mode & 0o777, 0o600);
+    assert.equal(readFileSync(applied.backupPath, 'utf8'), priorPlistXml);
+
+    // P1-4: Verify rendered plist has mode 0o600 (not 0o644)
+    assert.equal(statSync(plistPath).mode & 0o777, 0o600);
+
     const writtenXml = readFileSync(plistPath, 'utf8');
     assert.match(writtenXml, /<string>--channels<\/string>\s*<string>wechat,feishu_im,feishu_mail,gmail<\/string>/);
     assert.match(writtenXml, /<key>MDN_FEISHU_HERMES_DM_CHAT_ID<\/key>\s*<string>oc_synthetic_hermes_dm<\/string>/);
@@ -149,6 +166,33 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap preserves existing F
       /<key>MDN_OWN_FEISHU_CALENDAR_ID<\/key>\s*<string>feishu\.cn_synthetic_cal@group\.calendar\.feishu\.cn<\/string>/,
     );
     assert.match(writtenXml, /<key>MDN_SELF_FEISHU_USER_ID<\/key>\s*<string>ou_synthetic_self_user<\/string>/);
+
+    // Verify deterministic sorted order of extra env keys and XML special-character round-trip
+    assert.ok(
+      writtenXml.indexOf('<key>CUSTOM_A_FLAG</key>') < writtenXml.indexOf('<key>CUSTOM_Z_NOTE</key>'),
+      'Extra env keys MUST be deterministically sorted',
+    );
+    const roundTripped = readExistingPlistEnv(plistPath);
+    assert.equal(roundTripped.CUSTOM_A_FLAG, 'enabled');
+    assert.equal(roundTripped.CUSTOM_Z_NOTE, `alpha & beta <tag> "q" 's'`);
+
+    // When macOS `plutil` is available, verify plutil -lint passes AND binary plist reading works
+    let hasPlutil = false;
+    try {
+      execFileSync('plutil', ['-lint', plistPath], { stdio: 'pipe' });
+      hasPlutil = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    if (hasPlutil) {
+      const binPlistPath = join(tmp, 'binary.plist');
+      execFileSync('plutil', ['-convert', 'binary1', '-o', binPlistPath, plistPath], { stdio: 'pipe' });
+      assert.equal(readFileSync(binPlistPath).subarray(0, 6).toString('ascii'), 'bplist');
+      const fromBinary = readExistingPlistEnv(binPlistPath);
+      assert.equal(fromBinary.CUSTOM_A_FLAG, 'enabled');
+      assert.equal(fromBinary.CUSTOM_Z_NOTE, `alpha & beta <tag> "q" 's'`);
+      assert.equal(fromBinary.MDN_SELF_FEISHU_USER_ID, 'ou_synthetic_self_user');
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

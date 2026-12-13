@@ -12,7 +12,16 @@
  * and refreshes `unified-channel-cache.json` cleanly for PersonalLife.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -88,11 +97,37 @@ export function parseChannelList(raw) {
   return deduped;
 }
 
-function readExistingPlistEnv(plistPath) {
+const MANAGED_ENV_KEYS = Object.freeze(
+  new Set([
+    'FORGE_SALES_DIR',
+    'HOME',
+    'MDN_COMPANY_HOME',
+    'MDN_FEISHU_HERMES_DM_CHAT_ID',
+    'MDN_GATEWAY_URL',
+    'MDN_OWN_FEISHU_CALENDAR_ID',
+    'MDN_SELF_FEISHU_USER_ID',
+    'PATH',
+  ]),
+);
+
+function compareAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function readExistingPlistEnv(plistPath) {
   const found = {};
   if (!plistPath || !existsSync(plistPath)) return found;
   try {
-    const xml = readFileSync(plistPath, 'utf8');
+    const rawBuf = readFileSync(plistPath);
+    let xml;
+    if (rawBuf.length >= 6 && rawBuf.subarray(0, 6).toString('ascii') === 'bplist') {
+      xml = execFileSync('plutil', ['-convert', 'xml1', '-o', '-', plistPath], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } else {
+      xml = rawBuf.toString('utf8');
+    }
     const envBlockMatch = xml.match(/<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/);
     if (!envBlockMatch) return found;
     const pairRe = /<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g;
@@ -118,6 +153,7 @@ export function renderChannelExtractPlist({
   feishuHermesDmChatId = '',
   ownFeishuCalendarId = '',
   selfFeishuUserId = '',
+  extraEnv = {},
 } = {}) {
   const validChannels = parseChannelList(channels);
   const interval = Number(startIntervalSec);
@@ -134,12 +170,21 @@ export function renderChannelExtractPlist({
     '/bin',
   ].join(':');
 
-  const optionalEntries = [
+  const optionalManaged = [
     ['MDN_FEISHU_HERMES_DM_CHAT_ID', feishuHermesDmChatId],
     ['MDN_OWN_FEISHU_CALENDAR_ID', ownFeishuCalendarId],
     ['MDN_SELF_FEISHU_USER_ID', selfFeishuUserId],
-  ]
+  ];
+  const extraEntries =
+    extraEnv && typeof extraEnv === 'object'
+      ? Object.entries(extraEnv)
+          .filter(([key, val]) => !MANAGED_ENV_KEYS.has(key) && typeof val === 'string' && val.trim().length > 0)
+          .sort((a, b) => compareAscii(a[0], b[0]))
+      : [];
+
+  const optionalEntries = [...optionalManaged, ...extraEntries]
     .filter(([, val]) => typeof val === 'string' && val.trim().length > 0)
+    .sort((a, b) => compareAscii(a[0], b[0]))
     .map(
       ([key, val]) =>
         `\t\t<key>${xmlEscape(key)}</key>\n\t\t<string>${xmlEscape(val.trim())}</string>\n`,
@@ -160,6 +205,19 @@ export function renderChannelExtractPlist({
     .replaceAll('__START_INTERVAL__', String(interval));
 }
 
+function validatePlistWithPlutil(filePath) {
+  try {
+    execFileSync('plutil', ['-lint', filePath], { stdio: 'pipe', encoding: 'utf8' });
+    return { checked: true, ok: true };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { checked: false, ok: true };
+    }
+    const detail = String(err?.stderr || err?.stdout || err?.message || err).trim();
+    throw new Error(`Rendered plist failed plutil -lint validation: ${detail}`);
+  }
+}
+
 export function installChannelExtractLaunchd({
   apply = false,
   skipBootstrap = false,
@@ -173,6 +231,7 @@ export function installChannelExtractLaunchd({
   feishuHermesDmChatId = process.env.MDN_FEISHU_HERMES_DM_CHAT_ID || '',
   ownFeishuCalendarId = process.env.MDN_OWN_FEISHU_CALENDAR_ID || '',
   selfFeishuUserId = process.env.MDN_SELF_FEISHU_USER_ID || '',
+  extraEnv = {},
   preserveExistingEnv = true,
 } = {}) {
   const existingEnv = preserveExistingEnv ? readExistingPlistEnv(plistPath) : {};
@@ -188,6 +247,20 @@ export function installChannelExtractLaunchd({
   const resolvedOwnCal = ownFeishuCalendarId || existingEnv.MDN_OWN_FEISHU_CALENDAR_ID || '';
   const resolvedSelfUser = selfFeishuUserId || existingEnv.MDN_SELF_FEISHU_USER_ID || '';
 
+  const preservedExtraEnv = {};
+  for (const [key, val] of Object.entries(existingEnv)) {
+    if (!MANAGED_ENV_KEYS.has(key) && typeof val === 'string' && val.trim().length > 0) {
+      preservedExtraEnv[key] = val;
+    }
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [key, val] of Object.entries(extraEnv)) {
+      if (!MANAGED_ENV_KEYS.has(key) && typeof val === 'string' && val.trim().length > 0) {
+        preservedExtraEnv[key] = val;
+      }
+    }
+  }
+
   const plistXml = renderChannelExtractPlist({
     home,
     mdnCompanyHome,
@@ -200,6 +273,7 @@ export function installChannelExtractLaunchd({
     feishuHermesDmChatId: resolvedHermesDm,
     ownFeishuCalendarId: resolvedOwnCal,
     selfFeishuUserId: resolvedSelfUser,
+    extraEnv: preservedExtraEnv,
   });
 
   if (plistXml.includes('/orca/workspaces/') || plistXml.includes('.worktrees')) {
@@ -223,6 +297,18 @@ export function installChannelExtractLaunchd({
   mkdirSync(runtimeSyncDir, { recursive: true });
   mkdirSync(logsDir, { recursive: true });
   mkdirSync(dirname(plistPath), { recursive: true });
+
+  let backupPath = null;
+  if (existsSync(plistPath)) {
+    const backupDir = join(mdnCompanyHome, 'backups', 'launchd');
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    chmodSync(backupDir, 0o700);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    backupPath = join(backupDir, `${CHANNEL_EXTRACT_LABEL}.${stamp}.${process.pid}.plist.bak`);
+    copyFileSync(plistPath, backupPath);
+    chmodSync(backupPath, 0o600);
+  }
+
   copyFileSync(RUNNER_SRC, runnerDst);
   chmodSync(runnerDst, 0o700);
   for (const f of RUNTIME_SYNC_FILES) {
@@ -233,7 +319,22 @@ export function installChannelExtractLaunchd({
       chmodSync(dst, f.mode);
     }
   }
-  writeFileSync(plistPath, plistXml, { encoding: 'utf8', mode: 0o644 });
+
+  const tmpPlistPath = `${plistPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync(tmpPlistPath, plistXml, { encoding: 'utf8', mode: 0o600 });
+    chmodSync(tmpPlistPath, 0o600);
+    validatePlistWithPlutil(tmpPlistPath);
+    renameSync(tmpPlistPath, plistPath);
+    chmodSync(plistPath, 0o600);
+  } catch (err) {
+    try {
+      if (existsSync(tmpPlistPath)) unlinkSync(tmpPlistPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    throw err;
+  }
 
   let bootstrapped = false;
   if (!skipBootstrap) {
@@ -254,6 +355,7 @@ export function installChannelExtractLaunchd({
     runnerDst,
     copiedSyncFiles,
     plistPath,
+    backupPath,
     bootstrapped,
   };
 }

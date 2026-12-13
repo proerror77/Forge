@@ -621,21 +621,41 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
     const sortSeq = Number(msg?.sort_seq ?? 0) || 0;
     const stableId = extractWechatMessageStableId(msg);
     const contentHash = computeWechatContentHash(rawText);
-    return { msg, source, rawText, normText, strippedTagNorm, ts, minuteOnly, sortSeq, stableId, contentHash };
+    const rawSender = String(msg?.sender_id ?? msg?.from_id ?? msg?.sender_name ?? msg?.sender ?? msg?.from ?? '')
+      .trim()
+      .toLowerCase();
+    const direction =
+      msg?.is_self || msg?.direction === 'outbound' || rawSender === '我' ? 'outbound' : 'inbound';
+    const senderKey = `${direction}:${rawSender}`;
+    return {
+      msg,
+      source,
+      rawText,
+      normText,
+      strippedTagNorm,
+      ts,
+      minuteOnly,
+      sortSeq,
+      stableId,
+      contentHash,
+      senderKey,
+    };
   };
 
   const compareDecorated = (a, b) => {
     const ta = a.ts ?? 0;
     const tb = b.ts ?? 0;
     if (ta !== tb) return ta - tb;
-    if (a.sortSeq && b.sortSeq && a.sortSeq !== b.sortSeq) {
+    if (a.sortSeq !== b.sortSeq) {
       return a.sortSeq - b.sortSeq;
     }
     const idCmp = compareStrings(a.stableId, b.stableId);
     if (idCmp !== 0) return idCmp;
     const hashCmp = compareStrings(a.contentHash, b.contentHash);
     if (hashCmp !== 0) return hashCmp;
-    return compareStrings(a.normText, b.normText);
+    const textCmp = compareStrings(a.normText, b.normText);
+    if (textCmp !== 0) return textCmp;
+    return compareStrings(a.senderKey, b.senderKey);
   };
 
   const registerAccepted = entry => {
@@ -644,20 +664,17 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
     fingerprints.push(entry);
   };
 
-  const isDuplicate = (entry, { allowEmptyText = false, strictExactForWx = false } = {}) => {
+  const isDuplicate = (entry, { allowEmptyText = false } = {}) => {
     if (!allowEmptyText && !entry.normText) return true;
     if (entry.stableId && seenStableIds.has(entry.stableId)) return true;
 
     for (const fp of fingerprints) {
-      if (entry.ts !== null && fp.ts !== null) {
+      if (entry.ts === null || fp.ts === null) continue;
+      if (entry.source !== fp.source) {
+        // Cross-source (`wx` vs `message_fts`) overlap dedupe: IDs live in separate namespaces
+        // and timestamps/tags may differ slightly (±2s, minute-only, or `[Link]` prefix).
         if (entry.ts === fp.ts && entry.rawText === fp.rawText) {
           return true;
-        }
-        if (strictExactForWx) {
-          if (entry.ts === fp.ts && entry.normText && entry.normText === fp.normText) {
-            return true;
-          }
-          continue;
         }
         if (Math.abs(entry.ts - fp.ts) <= 2) {
           if (entry.normText === fp.normText) {
@@ -670,6 +687,15 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
         if (fp.minuteOnly && Math.floor(entry.ts / 60) === Math.floor(fp.ts / 60) && entry.normText === fp.normText) {
           return true;
         }
+        continue;
+      }
+
+      // Same-source dedupe: NEVER drop two distinct messages that carry distinct explicit IDs
+      // or come from distinct senders/directions (e.g. same-second group replies).
+      if (entry.stableId && fp.stableId) continue;
+      if (entry.senderKey !== fp.senderKey) continue;
+      if (entry.ts === fp.ts && (entry.rawText === fp.rawText || (entry.normText && entry.normText === fp.normText))) {
+        return true;
       }
     }
     return false;
@@ -681,7 +707,7 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
     .sort(compareDecorated);
 
   for (const entry of decoratedWx) {
-    if (isDuplicate(entry, { allowEmptyText: true, strictExactForWx: true })) continue;
+    if (isDuplicate(entry, { allowEmptyText: true })) continue;
     registerAccepted(entry);
   }
 
@@ -692,7 +718,7 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
 
   for (const entry of decoratedFts) {
     if (cutoffTs > 0 && entry.ts !== null && entry.ts < cutoffTs) continue;
-    if (isDuplicate(entry, { allowEmptyText: false, strictExactForWx: false })) continue;
+    if (isDuplicate(entry, { allowEmptyText: false })) continue;
     registerAccepted(entry);
   }
 
@@ -895,12 +921,15 @@ export function createWechatFtsFallback(options = {}) {
       const fetchLimit = Math.max(requestedLimit * 4, 60);
 
       const unions = state.ftsTables
-        .map(
-          tbl =>
-            `SELECT c0, c1, c2, c3, c4, c5, c6 FROM "${tbl}" WHERE c4 = ? AND c6 >= ? AND c0 IS NOT NULL AND length(c0) > 0`,
-        )
+        .map(tbl => {
+          const shardKey = tbl.slice('message_fts_v4_'.length, -'_content'.length);
+          if (!/^[A-Za-z0-9_]+$/.test(shardKey)) {
+            throw new Error(`Invalid FTS shard key: ${shardKey}`);
+          }
+          return `SELECT '${shardKey}' AS fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM "${tbl}" WHERE c4 = ? AND c6 >= ? AND c0 IS NOT NULL AND length(c0) > 0`;
+        })
         .join(' UNION ALL ');
-      const sql = `SELECT c0, c1, c2, c3, c4, c5, c6 FROM (${unions}) ORDER BY c6 DESC, c2 DESC, c1 DESC, c0 DESC LIMIT ?`;
+      const sql = `SELECT fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM (${unions}) ORDER BY c6 DESC, c2 DESC, c1 DESC, fts_shard DESC, c5 DESC, c0 DESC LIMIT ?`;
       const params = [];
       for (let i = 0; i < state.ftsTables.length; i += 1) {
         params.push(sessionId, safeCutoff);
@@ -954,8 +983,11 @@ export function createWechatFtsFallback(options = {}) {
           ? '我'
           : contactDisplayName || senderUsername || String(chatTitle || '').trim();
 
+        const ftsShard = String(row?.fts_shard ?? '').trim() || '0';
+        const contentHash8 = computeWechatContentHash(rawText).slice(0, 8);
         messages.push({
-          id: `fts:${localId}:${sortSeq || createTime}`,
+          id: `fts:${ftsShard}:${localId}:${sortSeq || createTime}:${contentHash8}`,
+          fts_shard: ftsShard,
           local_id: localId,
           sort_seq: sortSeq,
           local_type: localType,
@@ -974,12 +1006,16 @@ export function createWechatFtsFallback(options = {}) {
         });
       }
 
-      // Return chronological order (ascending by create_time, sort_seq, local_id, content, id)
+      // Return chronological order (ascending by create_time, sort_seq, local_id, fts_shard, content, id)
       messages.sort((a, b) => {
         if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
         if (a.sort_seq !== b.sort_seq) return a.sort_seq - b.sort_seq;
         if (a.local_id !== b.local_id) return a.local_id - b.local_id;
-        return compareStrings(a.content, b.content) || compareStrings(a.id, b.id);
+        return (
+          compareStrings(a.fts_shard, b.fts_shard) ||
+          compareStrings(a.content, b.content) ||
+          compareStrings(a.id, b.id)
+        );
       });
 
       return {
