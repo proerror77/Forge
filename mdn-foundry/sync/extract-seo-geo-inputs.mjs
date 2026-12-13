@@ -2005,7 +2005,8 @@ async function waitForFoundryIndexTransactions({
   maxWaitMs = 5_000,
 }) {
   const pending = new Set((Array.isArray(txIds) ? txIds : []).filter(Boolean));
-  if (pending.size === 0) return { settled: true, remaining: 0 };
+  const failedTxs = [];
+  if (pending.size === 0) return { settled: true, remaining: 0, failedTxs };
   const base = gatewayUrl.replace(/\/+$/, '');
   const deadline = Date.now() + Math.max(200, maxWaitMs);
   while (pending.size > 0 && Date.now() < deadline) {
@@ -2017,21 +2018,28 @@ async function waitForFoundryIndexTransactions({
           body: JSON.stringify({ id }),
           signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
         });
-        if (res.status === 404) return { settled: false, remaining: pending.size, unsupported: true };
+        if (res.status === 404) return { settled: false, remaining: pending.size, failedTxs, unsupported: true };
         if (!res.ok) break;
         const data = await res.json();
-        if (['applied', 'failed', 'cancelled'].includes(data?.state)) {
+        if (data?.state === 'applied') {
           pending.delete(id);
+        } else if (data?.state === 'failed' || data?.state === 'canceled' || data?.state === 'cancelled') {
+          pending.delete(id);
+          failedTxs.push({
+            id,
+            state: data.state,
+            error: data?.error ? sanitizeErrorMessage(data.error, token) : `index transaction ${data.state}`,
+          });
         }
       } catch {
-        return { settled: false, remaining: pending.size };
+        return { settled: false, remaining: pending.size, failedTxs };
       }
     }
     if (pending.size > 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  return { settled: pending.size === 0, remaining: pending.size };
+  return { settled: pending.size === 0 && failedTxs.length === 0, remaining: pending.size, failedTxs };
 }
 
 /**
@@ -2302,7 +2310,7 @@ export async function syncIntentClusterSignals({
     }
     const tx = text ? JSON.parse(text) : {};
     if (tx?.id) {
-      await waitForFoundryIndexTransactions({
+      const waitRes = await waitForFoundryIndexTransactions({
         gatewayUrl: base,
         token,
         txIds: [tx.id],
@@ -2310,6 +2318,22 @@ export async function syncIntentClusterSignals({
         timeoutMs,
         maxWaitMs: indexApplyTimeoutMs,
       });
+      if (waitRes.failedTxs.length > 0) {
+        const firstFail = waitRes.failedTxs[0];
+        return {
+          status: 'error',
+          txId: tx.id,
+          scannedPainSignals: synth?.scannedPainSignals ?? 0,
+          sourceRowsSubmitted: 0,
+          provisionalCandidates,
+          geoGapUpdates,
+          crmMatchedUpdates,
+          warning: sanitizeErrorMessage(
+            `BuyerIntentClusterRefreshSource index transaction ${tx.id} ${firstFail.state}: ${firstFail.error}`,
+            token,
+          ),
+        };
+      }
     }
     return {
       status: 'ok',

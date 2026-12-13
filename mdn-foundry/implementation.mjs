@@ -9341,7 +9341,8 @@ function buildGeoCitationGapSummariesByCluster(geoRuns, clusterByRunId, redactTe
 export function matchQueryToIntentCluster({ query, normalizedQuery, locale, path }, index) {
   const normQ = normalizedQuery || normalizeIntentQuery(query);
   const normLocale = locale === 'zh' ? 'zh' : 'en';
-  const pathKey = canonicalPathKey(path);
+  const hasPath = typeof path === 'string' && path.trim().length > 0;
+  const pathKey = hasPath ? canonicalPathKey(path) : null;
   const queryVec = embedTextLocal({ text: normQ });
   const queryTokens = extractTopicTokens(normQ);
 
@@ -9357,8 +9358,8 @@ export function matchQueryToIntentCluster({ query, normalizedQuery, locale, path
     return { matched: sorted[0], matchTier: 'exact_fanout', similarity: 1.0 };
   }
 
-  // Tier 2: Path reverse-lookup via BuyerIntentClusterPrimaryPage
-  const pageEntry = index.clustersByPrimaryPath.get(pathKey);
+  // Tier 2: Path reverse-lookup via BuyerIntentClusterPrimaryPage (only when an actual source landing path exists)
+  const pageEntry = pathKey ? index.clustersByPrimaryPath.get(pathKey) : null;
   if (pageEntry) {
     const localeMatches = pageEntry.clusters.filter(c => c.locale === normLocale || c.locale === 'bilingual');
     if (localeMatches.length === 1) {

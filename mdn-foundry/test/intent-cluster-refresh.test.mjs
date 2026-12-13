@@ -1319,4 +1319,111 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
   assert.equal(pagedRes.clustersScanned, 2);
   assert.equal(pagedRes.seriesSucceeded, 1);
   assert.equal(pagedTspPosts[0].points[0].value, 33);
+
+  // 9. [4905963487] CRM-only themes with empty path MUST NOT match homepage-linked clusters via Tier-2 path lookup
+  const homePageOnly = {
+    ref: { type: 'WebPage', id: 'page-en-home' },
+    properties: { id: 'page-en-home', path: '/', pageRole: 'homepage', locale: 'en' },
+  };
+  const homeAgentCluster = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-home-agent' },
+    properties: {
+      id: 'intent-en-home-agent',
+      clusterCode: 'B01',
+      name: 'AI Agent Governance',
+      buyerQuestion: 'How do enterprises automate AI agent governance and compliance workflows?',
+      locale: 'en',
+      intentType: 'architecture_governance',
+      priority: 'P1',
+      fanOutQueries: ['enterprise ai agent governance automation'],
+      evidenceOrigin: 'market_research',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  const insIntake1 = {
+    ref: { type: 'CommunicationIntake', id: 'ci-ins-1' },
+    properties: {
+      id: 'ci-ins-1',
+      triageState: 'signal_submitted',
+      sourceSystem: 'feishu_im',
+      dataScope: 'company_internal',
+      topicSummary: 'Insurance claims triage automation workflow for regional health underwriters',
+      occurredAt: '2026-12-13T09:00:00Z',
+    },
+  };
+  const insIntake2 = {
+    ref: { type: 'CommunicationIntake', id: 'ci-ins-2' },
+    properties: {
+      id: 'ci-ins-2',
+      triageState: 'decision_escalated',
+      sourceSystem: 'feishu_im',
+      dataScope: 'company_internal',
+      topicSummary: 'Insurance claims triage automation workflow for health policy operations',
+      occurredAt: '2026-12-13T10:00:00Z',
+    },
+  };
+  const crmPathGraph = createMockObjectsGraph({
+    objectsByType: {
+      BuyerIntentCluster: [homeAgentCluster],
+      WebPage: [homePageOnly],
+      GeoCitationRun: [],
+      Opportunity: [],
+      CommunicationIntake: [insIntake1, insIntake2],
+      Organization: [],
+      Person: [],
+      Project: [],
+    },
+    links: {
+      'BuyerIntentCluster:intent-en-home-agent:primaryPage': [homePageOnly],
+    },
+  });
+  const crmPathSynth = await synthesizeIntentClusterPainSignals(
+    { minPainFrequency: 2, referenceTime: '2026-12-14T01:15:00Z' },
+    { objects: crmPathGraph },
+  );
+  assert.equal(crmPathSynth.crmMatchedClusterUpdates.length, 0, 'Unrelated CRM theme with path="" MUST NOT match homepage-linked cluster via Tier-2');
+  assert.equal(crmPathSynth.provisionalCandidates.length, 1, 'Unrelated CRM theme MUST emit its own provisional candidate');
+
+  // 10. [4905963490] syncIntentClusterSignals MUST propagate terminal index_status failed/canceled as status='error'
+  const failIdxGw = createServer(async (req, res) => {
+    res.setHeader('Connection', 'close');
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/functions' && body.function === 'SynthesizeIntentClusterPainSignals') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        scannedPainSignals: 2,
+        provisionalCandidates: [{ id: 'intent-cand-en-99999999' }],
+        geoCitationGapUpdates: [],
+        crmMatchedClusterUpdates: [],
+        sourceRows: [{ id: 'intent-cand-en-99999999', searchVolumeStatus: 'unmeasured' }],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/submit_stream_batch') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'tx-fail-1', batchId: body.batchId, offset: 1, duplicate: false }));
+      return;
+    }
+    if (req.url === '/ontology/services/index_status') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: body.id, state: 'failed', error: 'schema constraint rejected' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  failIdxGw.listen(0, '127.0.0.1');
+  await once(failIdxGw, 'listening');
+  t.after(() => new Promise((r) => failIdxGw.close(r)));
+  const failSigRes = await syncIntentClusterSignals({
+    gatewayUrl: `http://127.0.0.1:${failIdxGw.address().port}`,
+    token: 'tok-fail-secret',
+    referenceTime: '2026-12-14T01:10:00Z',
+  });
+  assert.equal(failSigRes.status, 'error', 'Terminal failed index transaction MUST propagate as status=error');
+  assert.equal(failSigRes.sourceRowsSubmitted, 0);
+  assert.match(failSigRes.warning, /schema constraint rejected/i);
 });
