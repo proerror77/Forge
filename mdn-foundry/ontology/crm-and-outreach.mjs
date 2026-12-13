@@ -13044,6 +13044,14 @@ export const outreachThreadMachinery = {
       }
     },
     {
+      "from": "awaiting_reply",
+      "to": "awaiting_reply",
+      "action": "CheckOutreachSilence",
+      "execution": {
+        "subject": "thread"
+      }
+    },
+    {
       "from": "follow_up_sent",
       "to": "follow_up_due",
       "action": "ScanDueOutreachAndOpportunities"
@@ -13051,6 +13059,14 @@ export const outreachThreadMachinery = {
     {
       "from": "follow_up_sent",
       "to": "follow_up_due",
+      "action": "CheckOutreachSilence",
+      "execution": {
+        "subject": "thread"
+      }
+    },
+    {
+      "from": "follow_up_sent",
+      "to": "follow_up_sent",
       "action": "CheckOutreachSilence",
       "execution": {
         "subject": "thread"

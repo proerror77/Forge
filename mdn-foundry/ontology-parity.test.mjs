@@ -95,13 +95,13 @@ const EXPECTED_INTERNAL_SUMMARY_TARGETS = [
   ['Evidence', 'notes'],
 ];
 
-test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.3 SEO/GEO extension, field authority and classifications', async () => {
+test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additive parity + v0.8.4 SEO/GEO extension, field authority, classifications and outreach silence self-transitions', async () => {
   const engineDir = resolveDefaultFoundryEngineDir();
   const { model, bundle } = await compileMdnCompanyOntology(engineDir);
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.3');
+  assert.equal(doc.version, '0.8.4');
   assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
@@ -383,7 +383,7 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.3');
+  assert.equal(ontology.version, '0.8.4');
   assert.equal(ontology.objectTypes.length, 26);
   assert.equal(ontology.dataSources.length, 10);
 });
@@ -400,4 +400,25 @@ test('DecisionStatusLog Machinery permits DismissCommunicationIntake on pending 
   assert.ok(dismissPairs.includes('pending->decided'), 'Missing pending->decided transition');
   assert.ok(dismissPairs.includes('pending->pending'), 'Missing pending->pending transition for sibling intakes');
   assert.ok(dismissPairs.includes('decided->decided'), 'Missing decided->decided transition for already-decided Decisions');
+});
+
+test('OutreachThreadStateLog Machinery permits CheckOutreachSilence conditional no-op self-transitions on awaiting_reply and follow_up_sent only', async () => {
+  const engineDir = resolveDefaultFoundryEngineDir();
+  const { bundle } = await compileMdnCompanyOntology(engineDir);
+  const outreachLog = bundle.document.objectTypes.find(o => o.apiName === 'OutreachThreadStateLog');
+  assert.ok(outreachLog, 'Expected OutreachThreadStateLog compiled ObjectType');
+  const transitions = outreachLog.machinery?.transitions ?? [];
+  const silenceTransitions = transitions.filter(t => t.action === 'CheckOutreachSilence');
+  assert.equal(
+    silenceTransitions.every(t => t.execution?.subject === 'thread'),
+    true,
+    'Every CheckOutreachSilence Machinery transition must keep execution.subject = thread',
+  );
+  const silencePairs = silenceTransitions.map(t => `${t.from}->${t.to}`).sort();
+  assert.deepEqual(silencePairs, [
+    'awaiting_reply->awaiting_reply',
+    'awaiting_reply->follow_up_due',
+    'follow_up_sent->follow_up_due',
+    'follow_up_sent->follow_up_sent',
+  ]);
 });
