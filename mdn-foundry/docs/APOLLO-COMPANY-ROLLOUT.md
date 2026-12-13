@@ -57,11 +57,15 @@ Apollo 的受权恢复请求可在原 `mdn-company-rollout-v1` 请求中增加 `
 
 恢复 `preflight` 零写核对旧活跃槽、原安装锚、维护宿主权限、原生准备收据及 bundle、评估 guard 与已有日志。返回 `ready` 时原样回显 `recovery`。恢复 `apply` 持同一日志锁完成复核并保存读回的准备收据，然后对这份收据运行原生评估、门禁和激活。成功返回 `applied` 并原样回显 `recovery`。无唯一可信准备收据、曾激活、槽位发生变化或受保护冲突时阻断。Apollo 在回显后独立验证实际状态。
 
+部署者在两个维护宿主上加载 Foundry 单独校验的 `prepared-solution-recovery.mjs` 扩展，并在运行器私有配置固定 `production.recoveryEngineCoreDigest`。两宿主都须通过原生 `prepared_solution_recovery_capability` 回读合同、作用域、操作者、原活跃发布、各自 runtime ID 和同一份 Engine 摘要，缺扩展或绑定不符时拒绝。获批恢复只调用 `activate_prepared_solution_recovery`，由 Foundry 在原生发布事务锁内再次校验准备收据唯一性并执行原生评估与门禁验证。原生 `SOLUTION_PREPARED_RECOVERY_CONFLICT` 原样作为 409 阻断回执。
+
 两类原生 prepare 调用各有 30 秒 HTTP 预算。常规读回仍为 5 秒，评估及重启仍为 45 秒。prepare 请求失败回执带 `failedStage`，并使用去敏的原生机器原因或请求错误分类。操作员根据独立读回的收据和原暂停记录决定是否走受权恢复。
 
 ## 隔离重现
 
 `test/verify-mdn-company-apollo-rollout.mjs` 需要 0.20.2 与 #108 的编译产物、旧 0.7.2 Workshop 包、0.8.1 resident 文件、已验 0.8.3 候选以及原 overlay。使用临时 PostgreSQL 和回环端口。运行时角色 NOBYPASSRLS，catalog 通过独立角色授权。入口由测试作为子进程调用，找到真实新版本文件后，通过保留启动校验的进程加载实际 resident 和 OMCP 代码。
+
+准备响应丢失的回归使用支持原生评估的 Engine 和配套维护扩展。为隔离测试设置 `MDN_TEST_RELEASE_POLICY=1`、`MDN_TEST_PREACTIVATION_RECOVERY=socket` 或 `timeout`，以及指向已校验扩展的 `MDN_TEST_PREPARED_RECOVERY_EXTENSION`。测试验证任一宿主缺扩展时拒绝，并从实际原生回执确认恢复只复用一次准备收据及提交的评估证据。
 
 演练覆盖旧存储 expand、缺 API 阻断、零写预检、签名证明校验、真实错位对齐、激活后重启故障、同 digest 修复、双 Link 名读取、受控后继回补以及回补冲突后的独立数据读回。规则与字段权威保持独立，历史资产日期继续受保护。
 

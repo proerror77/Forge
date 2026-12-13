@@ -361,6 +361,7 @@ async function assertPhaseState(client, config, receipt, activeRelease, slots) {
 
 const evaluationProtocol = 'mdn-company-release-evaluation-v1';
 const nativeEvaluationContract = 'solution-activation-evidence-v1';
+const nativePreparedRecoveryContract = 'prepared-solution-recovery-v1';
 const staticPolicy = 'mdn-company-release-gate-v1';
 const scenarioPolicy = 'mdn-company-scenario-eval-suite-v1';
 const expectedEvaluators = new Map([[staticPolicy, 'static_check'], [scenarioPolicy, 'agent_eval']]);
@@ -394,6 +395,27 @@ async function requireNativeEvaluation(service, activeRelease, runtimeId, actor)
     current.release === activeRelease && capability?.contract === nativeEvaluationContract &&
     capability.owner === input.identity.owner && capability.actor === actor && capability.runtimeId === runtimeId,
   'NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
+}
+
+async function requireNativePreparedRecovery(client, activeRelease, approval) {
+  const actor = approval.evaluationActor ?? input.identity.owner;
+  await Promise.all([
+    [client.previous, input.alignmentProof.rollbackRuntimeId],
+    [client.candidate, input.expected.runtimeId],
+  ].map(async ([service, runtimeId]) => {
+    let capability;
+    try {
+      capability = await service('prepared_solution_recovery_capability');
+    } catch (error) {
+      if (error.status !== 400 && error.status !== 404) throw error;
+    }
+    requireCondition(capability?.contract === nativePreparedRecoveryContract &&
+      capability.ontology === ontology && capability.solutionId === solution &&
+      capability.owner === input.identity.owner && capability.customerId === input.identity.customerId &&
+      capability.actor === actor && capability.release === activeRelease &&
+      capability.runtimeId === runtimeId && capability.engineCoreDigest === approval.recoveryEngineCoreDigest,
+    'NATIVE_PREPARED_RECOVERY_UNAVAILABLE');
+  }));
 }
 
 async function evaluatePolicyMode(service, approvedPlanDigest, activeRelease, catalog) {
@@ -687,8 +709,17 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const evaluationEvidenceIds = await expectGate(client.candidate, expected, input.expected, base.resident.release,
       config.production, state.evaluation);
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
-    await client.candidate('activate_solution_upgrade', { installationId: expected.id,
-      ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
+    if (input.recovery) {
+      const activated = await client.candidate('activate_prepared_solution_recovery', {
+        ...input.recovery, evaluationEvidenceIds,
+      });
+      requireCondition(activated?.ontologyRelease === expected.release && activated.installation?.state === 'installed' &&
+        receiptContains(activated.installation, expected.id, expected.release, expected.bundle),
+      'PREPARED_RECOVERY_ACTIVATION_RECEIPT_MISMATCH');
+    } else {
+      await client.candidate('activate_solution_upgrade', { installationId: expected.id,
+        ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
+    }
     installed = await client.installed();
   }
   requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
@@ -725,6 +756,7 @@ async function checkPreactivationRecovery(client, config, resolved, overlay, fil
     (state.alignment === undefined || isDeepStrictEqual(state.alignment, alignment)), 'RECOVERY_ALIGNMENT_MISMATCH');
   const evaluation = await checkPublishers(client, observed.resident.release, config.production, observed);
   requireCondition(isDeepStrictEqual(evaluation, state.evaluation), 'RECOVERY_EVALUATION_GUARD_MISMATCH');
+  await requireNativePreparedRecovery(client, observed.resident.release, config.production);
 
   const { installationId: id, release, bundleDigest: bundle } = input.recovery;
   const target = { id, release, bundle };
@@ -922,6 +954,8 @@ async function run() {
       Object.values(recovery).every(value => typeof value === 'string') &&
       uuid.test(recovery.installationId) && hex.test(recovery.release) && hex.test(recovery.bundleDigest),
     'INVALID_PREACTIVATION_RECOVERY');
+    const coreDigest = config.production.recoveryEngineCoreDigest;
+    requireCondition(typeof coreDigest === 'string' && hex.test(coreDigest), 'PREPARED_RECOVERY_ENGINE_NOT_APPROVED');
   }
   validateRuntimeConfig(config);
   const { pkg, overlay } = checkCandidate(input);
@@ -989,7 +1023,9 @@ run().then(
   error => {
     const reason = /^[A-Z_0-9]+$/u.test(error.message) ? error.message : 'INVALID_INPUT_OR_READBACK';
     process.stdout.write(JSON.stringify({ ...envelope(), status: 'blocked', reason,
-      ...(error.failedStage && { failedStage: error.failedStage }), ...(observed && { observed }), ...conflict }) + '\n');
+      ...(error.failedStage && { failedStage: error.failedStage }), ...(observed && { observed }),
+      ...(error.status === 409 && error.code === 'SOLUTION_PREPARED_RECOVERY_CONFLICT' && { foundryStatus: 409 }),
+      ...conflict }) + '\n');
     process.exitCode = 2;
   },
 );

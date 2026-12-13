@@ -37,6 +37,9 @@ const id = 'MDNCompany';
 const missingNativeEvidence = process.env.MDN_TEST_RELEASE_EVIDENCE_MISSING === '1';
 const guardedEvaluation = process.env.MDN_TEST_RELEASE_POLICY === '1';
 const recoveryMode = process.env.MDN_TEST_PREACTIVATION_RECOVERY;
+const recoveryExtension = recoveryMode && (await import(pathToFileURL(
+  resolve(process.env.MDN_TEST_PREPARED_RECOVERY_EXTENSION),
+))).withPreparedSolutionRecovery;
 const driftCase = process.env.MDN_TEST_RELEASE_EVIDENCE_DRIFT;
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
@@ -61,8 +64,10 @@ let failUnknownRollback = false;
 let losePrepareResponse = false;
 let upgradePrepares = 0;
 let rollbackPrepares = 0;
+const activations = [];
 const beforeActivation = {candidate:null, previous:null};
-const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
+const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false,
+  plan, manifestPath, withRecovery=true}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
   const verifyToken = async value => {
     assert.equal(value,token);
@@ -70,13 +75,21 @@ const http = async (api, db, installation, {readOnly=false, catalog=process.env.
   };
   const evidence = plan ? await bindCompanyReleaseEvaluation({ installation, manifestPath, db, coreDigest:newCore,
     computeRuntimeId:evaluationModules.computeOntologyRuntimeId }) : null;
-  const host = api.createHostApp(config,db,evidence?.capabilities ?? installation.assemble(db),id,verifyToken,undefined,opts);
+  let bindings = evidence?.capabilities ?? installation.assemble(db);
+  if (recoveryExtension && evidence && withRecovery) {
+    bindings = await recoveryExtension(bindings,{engineRoot:engine,engineCoreDigest:newCore,
+      scope:{ontology:id,owner:principal.owner,customerId:overlay.customerId,solutionId:oldPkg.solutionId},
+      dataConnections:opts.dataConnections});
+  }
+  const host = api.createHostApp(config,db,bindings,id,verifyToken,undefined,opts);
   const {app} = host;
   let sdk;
   mountCompanyCatalogProbe(app,{db,token,catalogRole:catalog});
   if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
     plan,nativeService:(name,input)=>sdk.service(name,input),...head,...evaluationModules});
   const server = createServer((req,res)=>{
+    if (recoveryMode && ['/ontology/services/activate_solution_upgrade',
+      '/ontology/services/activate_prepared_solution_recovery'].includes(req.url)) activations.push(req.url.split('/').at(-1));
     if (recoveryMode && req.url === '/ontology/services/prepare_solution_upgrade') {
       upgradePrepares++;
       if (losePrepareResponse) {
@@ -613,6 +626,8 @@ acceptance: try {
   }
   if (recoveryMode) {
     assert.ok(plan);
+    oldConfig = {...oldConfig,production:{...oldConfig.production,recoveryEngineCoreDigest:newCore}};
+    await writeJson(config,oldConfig);
     const priorAssetDate = await readAssetDate();
     const filter = {solutionId:oldPkg.solutionId,customerId:overlay.customerId};
     const listInstallations = () => reader.service('list_solution_installations',filter);
@@ -650,6 +665,15 @@ acceptance: try {
         rejections.push({phase,reason:result.reason});
       }
     }
+    const legacyPrevious = await http(head,db,headLive,{plan,manifestPath:liveManifest,withRecovery:false});
+    const legacyCandidate = await http(head,candidateDb,headCandidate,{plan,manifestPath:candidateManifest,withRecovery:false});
+    for (const [key, host] of [['previousMaintenanceOrigin',legacyPrevious],['candidateMaintenanceOrigin',legacyCandidate]]) {
+      await writeJson(config,{...oldConfig,[key]:host.testUrl});
+      await rejectBoth(request,'NATIVE_PREPARED_RECOVERY_UNAVAILABLE');
+    }
+    await writeJson(config,{...oldConfig,production:{...oldConfig.production,recoveryEngineCoreDigest:hash('unapproved Engine')}});
+    await rejectBoth(request,'NATIVE_PREPARED_RECOVERY_UNAVAILABLE');
+    await writeJson(config,oldConfig);
     await rejectBoth({...request,recovery:{...recovery,bundleDigest:[recovery.bundleDigest]}},'INVALID_PREACTIVATION_RECOVERY');
     await rejectBoth({...request,recovery:{...recovery,installationId:randomUUID()}},'RECOVERY_PREPARED_INSTALLATION_NOT_UNIQUE');
     const duplicate = randomUUID();
@@ -681,11 +705,15 @@ acceptance: try {
     assert.deepEqual(await listInstallations(),installs);
     assert.equal((await independent.active()).release,actual.release);
     assert.equal(restartCount,0);
+    assert.deepEqual(activations,[]);
     failRestart = false;
     const applied = requireResult(await run('apply',request),0,'applied');
     assert.deepEqual(applied.recovery,recovery);
     assert.equal(applied.installationId,recovery.installationId);
     assert.equal(upgradePrepares,1);
+    assert.deepEqual(activations,['activate_prepared_solution_recovery']);
+    const activation = (await reader.getSolutionInstallation(recovery.installationId)).details.evaluationActivation;
+    assert.equal(activation.evidenceIds.length,plan.suites.length);
     assert.equal((await independent.active()).release,recovery.release);
     await rejectBoth(request,'RECOVERY_JOURNAL_NOT_PREACTIVATION');
     const verified = requireResult(await run('verify',{...release,baseline:await currentBaseline()}),0,'verified');
@@ -694,9 +722,10 @@ acceptance: try {
     const restored = requireResult(await run('restore',{...release,rollback:true}),0,'restored');
     assert.equal(restored.targetRelease,actual.release);
     assert.equal(rollbackPrepares,1);
+    assert.deepEqual(activations,['activate_prepared_solution_recovery','activate_solution_upgrade']);
     assert.equal(await readAssetDate(),priorAssetDate);
     console.log(JSON.stringify({lost,elapsedMs,recovery,ready,rejections,applied,verified,restored,
-      upgradePrepares,rollbackPrepares,rollbackElapsedMs:Date.now()-rollbackStart},null,2));
+      activations,evidenceCount:activation.evidenceIds.length,upgradePrepares,rollbackPrepares,rollbackElapsedMs:Date.now()-rollbackStart},null,2));
     break acceptance;
   }
   failCandidateGate=true;
