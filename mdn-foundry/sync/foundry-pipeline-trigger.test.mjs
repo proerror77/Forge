@@ -20,7 +20,9 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  comparePipelineVersions,
   ingestFoundryTimeSeries,
+  MAX_POINTS_PER_INGEST_BATCH,
   resolveGatewayOperatorToken,
   sanitizeSecret,
   triggerFoundryPipelines,
@@ -30,6 +32,7 @@ import {
 import { extractPipelineInputs, parseArgs } from './extract-pipeline-inputs.mjs';
 import {
   extractAuxPipelineInputs,
+  extractBoundFeishuCompletions,
   extractMeetingMinutesOnly,
   parseAuxArgs,
 } from './extract-aux-pipeline-inputs.mjs';
@@ -283,6 +286,109 @@ test('resolveGatewayOperatorToken respects precedence and sanitizeSecret redacts
   assert.ok(sanitized.includes('[REDACTED]'));
 });
 
+test('P1-3: resolveGatewayOperatorToken env parser handles export prefix, whitespace, inline comments, CRLF, mismatched quotes, and exact precedence', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-tok-env-prec-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // EIGOS_DEV_TOKEN appears BEFORE FOUNDRY_DEV_TOKEN and MDN_OPERATOR_TOKEN -> MUST resolve MDN_OPERATOR_TOKEN!
+  writeFileSync(
+    join(dir, 'env'),
+    [
+      '  # leading whitespace comment',
+      '  EIGOS_DEV_TOKEN=eigos_first_line_tok # inline comment',
+      '  export   FOUNDRY_DEV_TOKEN = \'foundry_second_tok\' # quoted with comment',
+      'export MDN_OPERATOR_TOKEN="operator_highest_prec_tok" # wins over earlier lines',
+    ].join('\r\n') + '\r\n',
+    'utf8',
+  );
+  assert.equal(resolveGatewayOperatorToken({ homeDir: dir, env: {} }), 'operator_highest_prec_tok');
+
+  // When MDN_OPERATOR_TOKEN is absent, FOUNDRY_DEV_TOKEN wins over earlier EIGOS_DEV_TOKEN
+  writeFileSync(
+    join(dir, 'env'),
+    [
+      'EIGOS_DEV_TOKEN=eigos_lower_tok',
+      '  export FOUNDRY_DEV_TOKEN=foundry_mid_tok   # trailing comment',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  assert.equal(resolveGatewayOperatorToken({ homeDir: dir, env: {} }), 'foundry_mid_tok');
+
+  // Mismatched quotes are NOT stripped into corrupted tokens
+  writeFileSync(join(dir, 'env'), 'FOUNDRY_DEV_TOKEN="mismatched_quote_val\'\n', 'utf8');
+  assert.equal(resolveGatewayOperatorToken({ homeDir: dir, env: {} }), '"mismatched_quote_val\'');
+
+  // tokens.json ALWAYS takes precedence over env file
+  writeFileSync(
+    join(dir, 'tokens.json'),
+    JSON.stringify({ tokens: { operator: { token: 'rotated_tokens_json_secret_99999' } } }),
+    'utf8',
+  );
+  assert.equal(resolveGatewayOperatorToken({ homeDir: dir, env: {} }), 'rotated_tokens_json_secret_99999');
+});
+
+test('P2-5: comparePipelineVersions ranks stable 1.0.0 above prerelease 1.0.0-rc.1 and triggerFoundryPipelines picks stable', async (t) => {
+  assert.ok(comparePipelineVersions('1.0.0', '1.0.0-rc.1') > 0);
+  assert.ok(comparePipelineVersions('1.0.0-rc.1', '1.0.0') < 0);
+  assert.ok(comparePipelineVersions('1.0.0-rc.2', '1.0.0-rc.1') > 0);
+  assert.ok(comparePipelineVersions('1.0.0-beta.1', '1.0.0-alpha.9') > 0);
+  assert.ok(comparePipelineVersions('1.0.1', '1.0.0') > 0);
+  assert.equal(comparePipelineVersions('1.0.0+build.1', '1.0.0+build.2'), 0);
+
+  const gw = await startMockFoundryGateway(t, {
+    pipelines: [
+      {
+        id: '99999999-9999-4999-8999-999999999901',
+        name: 'semver-test-pipeline',
+        version: '1.0.0-rc.1',
+        definition: { primaryInput: 'data', inputs: [{ alias: 'data', connectionName: 'semver-csv' }] },
+      },
+      {
+        id: '99999999-9999-4999-8999-999999999902',
+        name: 'semver-test-pipeline',
+        version: '1.0.0',
+        definition: { primaryInput: 'data', inputs: [{ alias: 'data', connectionName: 'semver-csv' }] },
+      },
+    ],
+  });
+  const res = await triggerFoundryPipelines({
+    gatewayUrl: gw.url,
+    token: gw.token,
+    pipelineNames: ['semver-test-pipeline'],
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.triggered[0].pipelineId, '99999999-9999-4999-8999-999999999902');
+  assert.equal(res.triggered[0].version, '1.0.0');
+});
+
+test('P2-5: ingestFoundryTimeSeries chunks >10,000 points to stay within Foundry max(10_000) schema bound', async (t) => {
+  const gw = await startMockFoundryGateway(t);
+  const totalPoints = MAX_POINTS_PER_INGEST_BATCH + 5;
+  const baseMs = Date.parse('2026-12-01T00:00:00Z');
+  const points = Array.from({ length: totalPoints }, (_, i) => ({
+    ts: new Date(baseMs + i * 1000).toISOString(),
+    value: i,
+  }));
+  const res = await ingestFoundryTimeSeries({
+    gatewayUrl: gw.url,
+    token: gw.token,
+    seriesEntries: [
+      {
+        sync: 'mdn-site-crawl',
+        datasource: 'WebPageSiteCrawlSource',
+        seriesId: 'page-en-home:http_latency_ms',
+        points,
+      },
+    ],
+  });
+  assert.equal(res.status, 'ok');
+  assert.equal(res.seriesSucceeded, 1);
+  assert.equal(res.pointsIngested, totalPoints);
+  assert.equal(gw.requests.length, 2);
+  assert.equal(gw.requests[0].body.points.length, MAX_POINTS_PER_INGEST_BATCH);
+  assert.equal(gw.requests[1].body.points.length, 5);
+});
+
 // ---------------------------------------------------------------------------
 // 2. Real loopback HTTP E2E: triggerFoundryPipelines & ingestFoundryTimeSeries
 // ---------------------------------------------------------------------------
@@ -438,12 +544,13 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
   };
   const gw = await startMockFoundryGateway(t, { objects });
 
-  assert.deepEqual(parseArgs(['--no-trigger', '--force-trigger', '--crm-only']), {
+  assert.deepEqual(parseArgs(['--no-trigger', '--force-trigger', '--crm-only', '--dry-run']), {
     windowHours: 72,
     crmOnly: true,
     channels: ['wechat', 'feishu_im', 'feishu_mail', 'gmail'],
     triggerPipelines: false,
     forceTrigger: true,
+    dryRun: true,
   });
 
   // Run 1: Brand new directory -> all 3 CSVs written & all 3 pipelines triggered in dependency order
@@ -491,36 +598,36 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
   const runCallsR2 = gw.requests.filter((r) => r.url.includes('/ontology/services/'));
   assert.equal(runCallsR2.length, 0, 'Zero Foundry service calls on unchanged CSVs');
 
-  // Run 3: Only comm_intake has a new item -> ONLY comm_intake.csv rewritten & ONLY comm-intake-pipeline triggered!
+  // Run 3: Only comm_intake has a new item (including missing occurredAt -> deterministic '', no volatile Date.now)
   gw.clearRequests();
+  const makeCapture = async () => ({
+    status: 'dry-run',
+    collectedCountsByChannel: { wechat: 1 },
+    plannedCount: 1,
+    channelErrors: [],
+    plannedPayloads: [
+      {
+        input: {
+          name: 'New Client Inquiry',
+          channel: 'wechat',
+          sourceId: 'wx-msg-999',
+          projectKey: 'wechat_direct',
+          peerLabel: 'Acme CTO',
+          topicSummary: 'Need AI pilot proposal',
+          confidence: 85,
+          actionableSales: true,
+          sellerSide: true,
+          relationshipClass: 'existing_client',
+        },
+      },
+    ],
+  });
   const r3 = await extractPipelineInputs({
     outputDir: dir,
     gatewayUrl: gw.url,
     token: gw.token,
     crmOnly: false,
-    collectAndIngestFn: async () => ({
-      status: 'dry-run',
-      collectedCountsByChannel: { wechat: 1 },
-      plannedCount: 1,
-      channelErrors: [],
-      plannedPayloads: [
-        {
-          input: {
-            name: 'New Client Inquiry',
-            channel: 'wechat',
-            sourceId: 'wx-msg-999',
-            projectKey: 'wechat_direct',
-            peerLabel: 'Acme CTO',
-            topicSummary: 'Need AI pilot proposal',
-            occurredAt: '2026-12-10T01:00:00Z',
-            confidence: 85,
-            actionableSales: true,
-            sellerSide: true,
-            relationshipClass: 'existing_client',
-          },
-        },
-      ],
-    }),
+    collectAndIngestFn: makeCapture,
   });
   assert.equal(r3.csvChanges.crm_organizations.changed, false);
   assert.equal(r3.csvChanges.crm_persons.changed, false);
@@ -529,6 +636,20 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
   assert.equal(statSync(join(dir, 'crm_persons.csv')).mtimeMs, mtimesBefore['crm_persons.csv']);
   assert.equal(r3.pipelineTrigger.status, 'ok');
   assert.deepEqual(r3.pipelineTrigger.triggered.map((x) => x.name), ['comm-intake-pipeline']);
+
+  // Run 3b (P2-1): Re-running with same undated capture later produces identical CSV (changed === false, 0 triggers)
+  gw.clearRequests();
+  await new Promise((r) => setTimeout(r, 15));
+  const r3b = await extractPipelineInputs({
+    outputDir: dir,
+    gatewayUrl: gw.url,
+    token: gw.token,
+    crmOnly: false,
+    collectAndIngestFn: makeCapture,
+  });
+  assert.equal(r3b.csvChanges.comm_intake.changed, false);
+  assert.equal(r3b.pipelineTrigger.status, 'no_change');
+  assert.equal(gw.requests.filter((r) => r.url.includes('/ontology/services/')).length, 0);
 
   // Run 4: --force-trigger on unchanged data triggers all 3 in order without rewriting CSVs
   gw.clearRequests();
@@ -671,23 +792,16 @@ if (args[0] === 'minutes' && args[1] === '+search') {
   assert.equal(statSync(assetPath).mtimeMs, pinned.getTime());
   assert.equal(existsSync(join(outDir, 'feishu_task_completion_signals.csv')), false);
 
-  // Parse the emitted meeting_minutes.csv row and seed it into mock Foundry Evidence to verify idempotent second run
+  // Parse the emitted meeting_minutes.csv row and verify advancing-clock idempotency (P1-2!)
   const minCsv = readFileSync(join(outDir, 'meeting_minutes.csv'), 'utf8');
   assert.match(minCsv, /feishu-minute:min_tok_001/);
   const evIdMatch = minCsv.match(/(ev-min-[0-9a-f]{20})/);
   assert.ok(evIdMatch);
   const fixedNow = new Date('2026-12-10T02:00:00.000Z');
-  const rFixed1 = await extractMeetingMinutesOnly({
-    homeDir: dir,
-    outputDir: outDir,
-    gatewayUrl: gw.url,
-    token: gw.token,
-    larkCli: larkStub,
-    now: fixedNow,
-  });
-  assert.equal(rFixed1.csvChanges.meeting_minutes.changed, true);
   utimesSync(join(outDir, 'meeting_minutes.csv'), pinned, pinned);
 
+  // Run 2 with ADVANCING clock (+60s): deterministic recordedAt === occurredAt (from create_time)
+  // MUST produce identical bytes -> changed === false, mtime preserved, 0 service calls!
   gw.clearRequests();
   const rFixed2 = await extractMeetingMinutesOnly({
     homeDir: dir,
@@ -695,12 +809,165 @@ if (args[0] === 'minutes' && args[1] === '+search') {
     gatewayUrl: gw.url,
     token: gw.token,
     larkCli: larkStub,
-    now: fixedNow,
+    now: new Date(fixedNow.getTime() + 60_000),
   });
   assert.equal(rFixed2.csvChanges.meeting_minutes.changed, false);
-  assert.equal(statSync(join(outDir, 'meeting_minutes.csv')).mtimeMs, pinned.getTime(), 'Unchanged meeting_minutes.csv MUST preserve mtime');
+  assert.equal(statSync(join(outDir, 'meeting_minutes.csv')).mtimeMs, pinned.getTime(), 'Unchanged meeting_minutes.csv MUST preserve mtime on advancing clock');
   assert.equal(rFixed2.pipelineTrigger.status, 'no_change');
   assert.equal(gw.requests.filter((r) => r.url.includes('/ontology/services/')).length, 0);
+});
+
+test('P1-2 & P2-3: completed schedule evidence uses deterministic recordedAt across advancing clocks AND --minutes-only matches full-mode duplicate_schedule_evidence filtering', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-aux-dup-sched-e2e-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outDir = join(dir, 'pipeline-inputs');
+  const salesDir = join(dir, 'sales');
+  mkdirSync(salesDir, { recursive: true });
+
+  const objects = {
+    Organization: [
+      { ref: { type: 'Organization', id: 'org-acc_meishe' }, properties: { id: 'org-acc_meishe', name: '美设国际物流' } },
+    ],
+    Opportunity: [],
+    ScheduleEvent: [
+      {
+        ref: { type: 'ScheduleEvent', id: 'sched-completed-1' },
+        properties: {
+          id: 'sched-completed-1',
+          name: '美设方案复盘',
+          eventKind: 'client_meeting',
+          status: 'completed',
+          startAt: '2026-12-09T02:00:00.000Z',
+          endAt: '2026-12-09T03:00:00.000Z',
+          matchedOrganizationId: 'org-acc_meishe',
+          sourceVersion: 'fcal:abc123',
+        },
+      },
+    ],
+    Evidence: [
+      // Duplicate schedule completion evidences for the same scheduleId -> MUST be filtered in BOTH full & --minutes-only!
+      {
+        ref: { type: 'Evidence', id: 'ev-cal-dup-a' },
+        properties: {
+          name: 'Dup A',
+          kind: 'outreach_activity',
+          sourceSystem: 'mdn_schedule_completion',
+          sourceRef: 'schedule:sched-dup',
+          sourceId: 'sched-dup',
+          occurredAt: '2026-12-08T01:00:00.000Z',
+          recordedAt: '2026-12-08T01:00:00.000Z',
+        },
+      },
+      {
+        ref: { type: 'Evidence', id: 'ev-cal-dup-b' },
+        properties: {
+          name: 'Dup B',
+          kind: 'outreach_activity',
+          sourceSystem: 'mdn_schedule_completion',
+          sourceRef: 'schedule:sched-dup',
+          sourceId: 'sched-dup',
+          occurredAt: '2026-12-08T01:00:00.000Z',
+          recordedAt: '2026-12-08T01:00:00.000Z',
+        },
+      },
+    ],
+    WorkItem: [],
+  };
+  const gw = await startMockFoundryGateway(t, { objects });
+  const emptyRunner = async () => ({ ok: true, stderr: '', stdout: JSON.stringify({ ok: true, data: { items: [] } }) });
+
+  const t1 = new Date('2026-12-10T03:00:00.000Z');
+  const full1 = await extractAuxPipelineInputs({
+    homeDir: dir,
+    outputDir: outDir,
+    salesDir,
+    gatewayUrl: gw.url,
+    token: gw.token,
+    runCommand: emptyRunner,
+    inboundConfig: { mode: 'disabled', workItems: [], source: 'test' },
+    now: t1,
+  });
+  assert.equal(full1.files.meeting_minutes.rows, 1, 'Duplicate ev-cal-dup-* excluded; 1 completed schedule evidence kept');
+  const csvAfterFull1 = readFileSync(join(outDir, 'meeting_minutes.csv'), 'utf8');
+  assert.doesNotMatch(csvAfterFull1, /ev-cal-dup-/);
+  assert.match(csvAfterFull1, /2026-12-09T03:00:00\.000Z,2026-12-09T03:00:00\.000Z/, 'recordedAt MUST equal occurredAt (endMs)');
+
+  // Run 2 (full mode, advancing clock +60s): unchanged!
+  gw.clearRequests();
+  const full2 = await extractAuxPipelineInputs({
+    homeDir: dir,
+    outputDir: outDir,
+    salesDir,
+    gatewayUrl: gw.url,
+    token: gw.token,
+    runCommand: emptyRunner,
+    inboundConfig: { mode: 'disabled', workItems: [], source: 'test' },
+    now: new Date(t1.getTime() + 60_000),
+  });
+  assert.equal(full2.csvChanges.meeting_minutes.changed, false);
+  assert.equal(full2.pipelineTrigger.status, 'no_change');
+  assert.equal(gw.requests.filter((r) => r.url.includes('/ontology/services/')).length, 0);
+
+  // Run 3 (--minutes-only): ALSO excludes ev-cal-dup-* so duplicate schedule evidence never reappears!
+  const minOnly = await extractMeetingMinutesOnly({
+    homeDir: dir,
+    outputDir: outDir,
+    gatewayUrl: gw.url,
+    token: gw.token,
+    runCommand: emptyRunner,
+    now: new Date(t1.getTime() + 120_000),
+  });
+  const csvAfterMinOnly = readFileSync(join(outDir, 'meeting_minutes.csv'), 'utf8');
+  assert.doesNotMatch(csvAfterMinOnly, /ev-cal-dup-/, '--minutes-only MUST filter duplicate_schedule_evidence identically to full mode');
+  assert.equal(minOnly.files.meeting_minutes.rows, 0);
+});
+
+test('P2-1: extractBoundFeishuCompletions sorts candidates before maxTasks cap and sorts CSV rows by id', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-ftask-sort-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const gA = '33333333-4444-4555-8666-0000000000aa';
+  const gB = '33333333-4444-4555-8666-0000000000bb';
+  const gC = '33333333-4444-4555-8666-0000000000cc';
+  const itemsOrder1 = [
+    { ref: { type: 'WorkItem', id: 'wi-c' }, properties: { status: 'todo', sourceSystem: 'feishu_task', sourceId: gC } },
+    { ref: { type: 'WorkItem', id: 'wi-a' }, properties: { status: 'todo', sourceSystem: 'feishu_task', sourceId: gA } },
+    { ref: { type: 'WorkItem', id: 'wi-b' }, properties: { status: 'todo', sourceSystem: 'feishu_task', sourceId: gB } },
+  ];
+  const itemsOrder2 = [itemsOrder1[1], itemsOrder1[2], itemsOrder1[0]];
+
+  const runCmd = async (_cmd, args) => {
+    const params = JSON.parse(args[args.indexOf('--params') + 1]);
+    return {
+      ok: true,
+      stderr: '',
+      stdout: JSON.stringify({ ok: true, data: { task: { guid: params.task_guid, status: 'done', completed_at: '1796812345000' } } }),
+    };
+  };
+
+  const r1 = await extractBoundFeishuCompletions('tok', {
+    mode: 'all_linked',
+    maxTasks: 2,
+    outputDir: dir,
+    gatewayUrl: 'http://127.0.0.1:4780',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ items: itemsOrder1 }) }),
+    runCommand: runCmd,
+  });
+  assert.equal(r1.scopedWorkItems, 2);
+  assert.equal(r1.csvChange.changed, true);
+
+  // Shuffled gateway order with same maxTasks=2 selects the EXACT same sorted candidates (wi-a, wi-b) and writes identical bytes!
+  const r2 = await extractBoundFeishuCompletions('tok', {
+    mode: 'all_linked',
+    maxTasks: 2,
+    outputDir: dir,
+    gatewayUrl: 'http://127.0.0.1:4780',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ items: itemsOrder2 }) }),
+    runCommand: runCmd,
+  });
+  assert.equal(r2.csvChange.changed, false);
+  assert.deepEqual(r2.completedWorkItems, r1.completedWorkItems);
+  assert.ok(!r2.completedWorkItems.includes('wi-c'), 'Sorted cap maxTasks=2 keeps wi-a and wi-b deterministically');
 });
 
 test('extractAuxPipelineInputs full mode triggers changed aux pipelines in exact order and skips unchanged runs (including sales_assets.csv)', async (t) => {
@@ -882,4 +1149,97 @@ test('run-seo-geo-extract.sh resolves token from $MDN_COMPANY_HOME/env silently 
   assert.equal(parsed.hasToken, true, 'Runner must export token from $MDN_COMPANY_HOME/env');
   assert.ok(parsed.argv.includes('--no-trigger'));
   assert.ok(parsed.argv.includes('--no-tsp-ingest'));
+});
+
+test('P1-3 & P2-4: run-seo-geo-extract.sh enforces env precedence, export/comments/mismatched quotes, never shadows tokens.json, and handles PATH="" under Bash 3.2 set -u', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-seo-runner-hardening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const runnerPath = resolve(import.meta.dirname, '..', 'deploy', 'run-seo-geo-extract.sh');
+  const stubScript = join(dir, 'stub-extractor.mjs');
+  writeFileSync(
+    stubScript,
+    `console.log(JSON.stringify({
+      op: process.env.MDN_OPERATOR_TOKEN ?? null,
+      foundry: process.env.FOUNDRY_DEV_TOKEN ?? null,
+      eigos: process.env.EIGOS_DEV_TOKEN ?? null,
+    }));\n`,
+    'utf8',
+  );
+
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.MDN_OPERATOR_TOKEN;
+  delete cleanEnv.FOUNDRY_DEV_TOKEN;
+  delete cleanEnv.EIGOS_DEV_TOKEN;
+
+  // 1. EIGOS_DEV_TOKEN before MDN_OPERATOR_TOKEN, export prefix, leading whitespace, inline comments, CRLF, AND PATH=""
+  const opSecret = 'tok_op_precedence_wins_8888';
+  const eigosSecret = 'tok_eigos_lower_prec_1111';
+  writeFileSync(
+    join(dir, 'env'),
+    [
+      '  EIGOS_DEV_TOKEN=' + eigosSecret + ' # earlier lower-priority line',
+      '  export  MDN_OPERATOR_TOKEN="' + opSecret + '" # highest priority',
+    ].join('\r\n') + '\r\n',
+    'utf8',
+  );
+  const { stdout: out1, stderr: err1 } = await execFileAsync('/bin/bash', [runnerPath], {
+    timeout: 10_000,
+    env: {
+      ...cleanEnv,
+      PATH: '', // P2-4: empty PATH under macOS Bash 3.2 set -u MUST NOT throw unbound variable!
+      MDN_COMPANY_HOME: dir,
+      MDN_SEO_GEO_EXTRACTOR_SCRIPT: stubScript,
+      NODE_BIN: process.execPath,
+    },
+  });
+  assert.equal(err1, '');
+  const p1 = JSON.parse(out1);
+  assert.equal(p1.op, opSecret, 'MDN_OPERATOR_TOKEN MUST win over earlier EIGOS_DEV_TOKEN');
+  assert.equal(p1.eigos, null);
+
+  // 2. Mismatched quotes preserved verbatim (never strip mismatched " + ')
+  writeFileSync(join(dir, 'env'), 'export FOUNDRY_DEV_TOKEN="mismatched_tok\'\n', 'utf8');
+  const { stdout: out2 } = await execFileAsync('/bin/bash', [runnerPath], {
+    timeout: 10_000,
+    env: {
+      ...cleanEnv,
+      MDN_COMPANY_HOME: dir,
+      MDN_SEO_GEO_EXTRACTOR_SCRIPT: stubScript,
+      NODE_BIN: process.execPath,
+    },
+  });
+  assert.equal(JSON.parse(out2).foundry, '"mismatched_tok\'');
+
+  // 3. When tokens.json exists alongside env, runner MUST NOT pre-export env so tokens.json rotation wins
+  const rotatedSecret = 'tok_rotated_tokens_json_abc123456';
+  writeFileSync(
+    join(dir, 'tokens.json'),
+    JSON.stringify({ tokens: { operator: { token: rotatedSecret } } }),
+    'utf8',
+  );
+  const resolveStub = join(dir, 'stub-resolve.mjs');
+  const helperHref = new URL('./foundry-pipeline-trigger.mjs', import.meta.url).href;
+  writeFileSync(
+    resolveStub,
+    `import { resolveGatewayOperatorToken } from ${JSON.stringify(helperHref)};
+console.log(JSON.stringify({
+  envPreExported: Boolean(process.env.MDN_OPERATOR_TOKEN || process.env.FOUNDRY_DEV_TOKEN || process.env.EIGOS_DEV_TOKEN),
+  resolvedMatchesRotated: resolveGatewayOperatorToken({ homeDir: process.env.MDN_COMPANY_HOME }) === ${JSON.stringify(rotatedSecret)},
+}));\n`,
+    'utf8',
+  );
+  const { stdout: out3 } = await execFileAsync('/bin/bash', [runnerPath], {
+    timeout: 10_000,
+    env: {
+      ...cleanEnv,
+      MDN_COMPANY_HOME: dir,
+      MDN_SEO_GEO_EXTRACTOR_SCRIPT: resolveStub,
+      NODE_BIN: process.execPath,
+    },
+  });
+  assert.ok(!out3.includes(rotatedSecret));
+  const p3 = JSON.parse(out3);
+  assert.equal(p3.envPreExported, false, 'Runner MUST NOT shadow tokens.json by pre-exporting env');
+  assert.equal(p3.resolvedMatchesRotated, true, 'resolveGatewayOperatorToken MUST pick rotated tokens.json over env');
 });

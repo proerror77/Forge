@@ -99,6 +99,7 @@ export function installSeoGeoExtractLaunchd({
       label: SEO_GEO_EXTRACT_LABEL,
       runnerDst,
       extractorDst,
+      triggerHelperDst,
       plistPath,
       plistXml,
     };
@@ -132,6 +133,7 @@ export function installSeoGeoExtractLaunchd({
     label: SEO_GEO_EXTRACT_LABEL,
     runnerDst,
     extractorDst,
+    triggerHelperDst,
     plistPath,
     bootstrapped,
   };

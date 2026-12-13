@@ -1188,22 +1188,65 @@ test('Deliverable 1: extractCrmFunnelLinks handles 0-row and real attributed CRM
     existingWebPages: [{ properties: { path: '/guides/business-ontology-vs-rag/' } }],
     existingOpportunities: [
       {
+        ref: { id: 'opp-web-002' },
+        properties: {
+          name: 'Second Inquiry',
+          sourceId: 'inq_20261209_002',
+          stage: 'qualified',
+          occurredAt: '2026-12-09T09:00:00Z',
+          notes: 'Landing page /guides/business-ontology-vs-rag/',
+        },
+      },
+      {
         ref: { id: 'opp-web-001' },
         properties: {
           name: 'APAC Enterprise Pilot Inquiry',
           sourceId: 'inq_20261209_001',
           stage: 'qualified',
+          occurredAt: '2026-12-09T08:00:00Z',
           notes: 'Landing page /guides/business-ontology-vs-rag/',
         },
       },
     ],
     existingEvidences: [],
+    now: new Date('2026-12-10T00:40:00Z'),
   });
-  assert.equal(matched.rows.length, 1);
-  assert.equal(matched.rows[0].matchedOpportunityId, 'opp-web-001');
-  assert.equal(matched.rows[0].inquiryId, 'inq_20261209_001');
-  assert.equal(matched.rows[0].landingPageRegistered, true);
-  assert.equal(matched.rows[0].isTest, false);
+  const matchedLater = extractCrmFunnelLinks({
+    existingWebPages: [{ properties: { path: '/guides/business-ontology-vs-rag/' } }],
+    existingOpportunities: [
+      {
+        ref: { id: 'opp-web-001' },
+        properties: {
+          name: 'APAC Enterprise Pilot Inquiry',
+          sourceId: 'inq_20261209_001',
+          stage: 'qualified',
+          occurredAt: '2026-12-09T08:00:00Z',
+          notes: 'Landing page /guides/business-ontology-vs-rag/',
+        },
+      },
+      {
+        ref: { id: 'opp-web-002' },
+        properties: {
+          name: 'Second Inquiry',
+          sourceId: 'inq_20261209_002',
+          stage: 'qualified',
+          occurredAt: '2026-12-09T09:00:00Z',
+          notes: 'Landing page /guides/business-ontology-vs-rag/',
+        },
+      },
+    ],
+    existingEvidences: [],
+    now: new Date('2026-12-12T15:30:00Z'),
+  });
+  assert.equal(matched.rows.length, 2);
+  // Deterministic content-hash sourceVersion, stable recordedAt (no volatile now fallback), and sorted by id
+  assert.deepEqual(matched.rows, matchedLater.rows);
+  assert.ok(matched.rows[0].id.localeCompare(matched.rows[1].id) < 0);
+  const firstOpp = matched.rows.find((r) => r.matchedOpportunityId === 'opp-web-001');
+  assert.equal(firstOpp.inquiryId, 'inq_20261209_001');
+  assert.equal(firstOpp.recordedAt, '2026-12-09T08:00:00Z');
+  assert.equal(firstOpp.landingPageRegistered, true);
+  assert.equal(firstOpp.isTest, false);
 });
 
 test('Deliverable 1: launchd plist template renders cleanly without worktree references', () => {
@@ -1224,6 +1267,7 @@ test('Deliverable 1: launchd plist template renders cleanly without worktree ref
   });
   assert.equal(dry.mode, 'dry-run');
   assert.equal(dry.label, SEO_GEO_EXTRACT_LABEL);
+  assert.equal(dry.triggerHelperDst, '/Users/example/.mdn-company/runtime/sync/foundry-pipeline-trigger.mjs');
 });
 
 // ---------------------------------------------------------------------------
@@ -1356,6 +1400,19 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       },
     },
   ];
+  const existingOpportunities = [
+    {
+      ref: { type: 'Opportunity', id: 'opp-web-e2e-1' },
+      properties: {
+        name: 'Website Pilot Inquiry',
+        sourceId: 'inq_20261209_e2e1',
+        stage: 'qualified',
+        occurredAt: '2026-12-09T10:00:00Z',
+        notes: 'Landing page /about/',
+      },
+    },
+  ];
+  let aboutCanonicalOk = true;
 
   let snapSeq = 0;
   let buildSeq = 0;
@@ -1366,7 +1423,11 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     assert.equal(req.headers.authorization, `Bearer ${secretToken}`);
 
     if (req.url === '/ontology/query') {
-      const items = body.query?.type === 'WebPage' ? existingWebPages : [];
+      const items = body.query?.type === 'WebPage'
+        ? existingWebPages
+        : body.query?.type === 'Opportunity'
+          ? existingOpportunities
+          : [];
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ items }));
       return;
@@ -1441,7 +1502,8 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       return new Response(`<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
     }
     if (s === pageAbout) {
-      return new Response(`<html><head><title>About</title><link rel="canonical" href="${pageAbout}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
+      const canonHref = aboutCanonicalOk ? pageAbout : 'https://www.mandonothing.com/wrong-canonical/';
+      return new Response(`<html><head><title>About</title><link rel="canonical" href="${canonHref}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
     }
     if (s.includes('/searchAnalytics/query')) {
       // ONLY pageHome observed in GSC (pageAbout unobserved -> MUST NOT fabricate 0s; pageHyper leaked -> MUST NOT emit TSP)
@@ -1510,11 +1572,14 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   ]);
   assert.ok(!readFileSync(statusFile, 'utf8').includes(secretToken), 'Operator token MUST NEVER appear in status file');
 
-  // Run 2: Identical fixedNow & data -> CSVs NOT rewritten (mtime preserved) and run_pipeline NOT called!
+  // Run 2 (P1-1 advancing clock: +60s!): semantic crawl, finalized GSC & funnel data unchanged
+  // -> CSVs NOT rewritten (mtime preserved) and run_pipeline NOT called, while fresh TSP points still carry the new observedAt!
   const pinned = new Date('2025-04-04T00:00:00.000Z');
   for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
     utimesSync(join(outDir, f), pinned, pinned);
   }
+  const advancingNow = new Date(fixedNow.getTime() + 60_000);
+  tspIngestedCalls.length = 0;
   pipelineRunCalls.length = 0;
   snapshotCalls.length = 0;
   const r2 = await extractSeoGeoInputs({
@@ -1525,16 +1590,66 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
-    now: fixedNow,
+    now: advancingNow,
   });
   assert.equal(r2.csvChanges.siteCrawl.changed, false);
   assert.equal(r2.csvChanges.gscSync.changed, false);
   assert.equal(r2.csvChanges.crmFunnelLink.changed, false);
   for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
-    assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime(), `${f} mtime MUST be preserved when unchanged`);
+    assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime(), `${f} mtime MUST be preserved on advancing clock when unchanged`);
   }
   assert.equal(r2.pipelineTrigger.status, 'no_change');
   assert.equal(pipelineRunCalls.length, 0);
+  // TSP points still record the real advancing observation timestamp!
+  assert.equal(r2.tspIngest.status, 'ok');
+  assert.equal(tspIngestedCalls.length, 6);
+  assert.ok(tspIngestedCalls.every((c) => c.points[0].ts === advancingNow.toISOString()));
+
+  // Run 2b (P2-2): --skip-crawl / --skip-gsc / --skip-funnel MUST NOT overwrite existing CSVs or trigger skipped pipelines
+  pipelineRunCalls.length = 0;
+  const beforeSkipContents = Object.fromEntries(
+    ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv'].map((f) => [f, readFileSync(join(outDir, f), 'utf8')]),
+  );
+  const rSkipped = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    skipCrawl: true,
+    skipGsc: true,
+    skipFunnel: true,
+    forceTrigger: true,
+    fetcher: hybridFetcher,
+    now: new Date(fixedNow.getTime() + 120_000),
+  });
+  assert.equal(rSkipped.csvChanges.siteCrawl.skipped, true);
+  assert.equal(rSkipped.csvChanges.gscSync.skipped, true);
+  assert.equal(rSkipped.csvChanges.crmFunnelLink.skipped, true);
+  assert.equal(rSkipped.pipelineTrigger.status, 'no_change');
+  assert.equal(pipelineRunCalls.length, 0, 'Skipped pipelines MUST NOT trigger even with forceTrigger');
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+    assert.equal(readFileSync(join(outDir, f), 'utf8'), beforeSkipContents[f], `${f} MUST NOT be overwritten when skipped`);
+    assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime());
+  }
+
+  // Run 2c: Genuine crawl semantic change (canonicalOk flips to false) -> ONLY mdn_site_crawl.csv updates & triggers pipe-mdn-site-crawl
+  aboutCanonicalOk = false;
+  pipelineRunCalls.length = 0;
+  const r2c = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: secretToken,
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    now: new Date(fixedNow.getTime() + 180_000),
+  });
+  assert.equal(r2c.csvChanges.siteCrawl.changed, true);
+  assert.equal(r2c.csvChanges.gscSync.changed, false);
+  assert.equal(r2c.csvChanges.crmFunnelLink.changed, false);
+  assert.deepEqual(r2c.pipelineTrigger.triggered.map((x) => x.name), ['pipe-mdn-site-crawl']);
+  aboutCanonicalOk = true;
 
   // Run 3: GSC OAuth failure -> ZERO GSC TSP points posted (only real crawl http_latency_ms!)
   tspIngestedCalls.length = 0;

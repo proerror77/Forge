@@ -182,6 +182,7 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       if (matches.length !== 1 || matches[0].ref?.id !== id) continue;
       candidates.push({ id, guid });
     }
+    candidates.sort((a, b) => a.id.localeCompare(b.id));
   } else {
     const allLinked = await query({ sourceSystem: 'feishu_task' }, 100);
     const countByGuid = new Map();
@@ -190,8 +191,8 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       if (!FEISHU_TASK_GUID_RE.test(guid)) continue;
       countByGuid.set(guid, (countByGuid.get(guid) ?? 0) + 1);
     }
+    const eligible = [];
     for (const row of allLinked) {
-      if (candidates.length >= maxTasks) break;
       const id = String(row?.ref?.id ?? '').trim();
       const guid = String(row?.properties?.sourceId || '').trim().toLowerCase();
       if (
@@ -203,8 +204,10 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
         continue;
       }
       if (countByGuid.get(guid) !== 1) continue;
-      candidates.push({ id, guid });
+      eligible.push({ id, guid });
     }
+    eligible.sort((a, b) => a.id.localeCompare(b.id));
+    candidates.push(...eligible.slice(0, maxTasks));
   }
 
   const records = [];
@@ -248,6 +251,8 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       eventDigest,
     });
   }
+
+  records.sort((a, b) => a.id.localeCompare(b.id));
 
   let csvChange = null;
   if (!dryRun) {
@@ -515,7 +520,7 @@ async function fetchFeishuMinutesIntoMap({
       }
       const occurredAt = m.create_time
         ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
-        : now.toISOString();
+        : '';
       const notes = desensitizeIntakeText(
         `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
         1800,
@@ -529,7 +534,7 @@ async function fetchFeishuMinutesIntoMap({
         sourceRef: `feishu-minute:${tokenKey}`,
         sourceVersion: `min:${createHash('sha256').update(notes).digest('hex').slice(0, 12)}`,
         occurredAt,
-        recordedAt: now.toISOString(),
+        recordedAt: occurredAt,
         sourceSystem: 'feishu_minutes',
         sourceId: tokenKey,
         confirmationState: 'confirmed',
@@ -544,6 +549,27 @@ async function fetchFeishuMinutesIntoMap({
     warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
   }
   return newMinutesCount;
+}
+
+function collectDuplicateScheduleEvidence(minutesById, blockedSchedules = new Set()) {
+  const priorScheduleEvidence = new Map();
+  const blockedEvidence = new Set();
+  const duplicateIssues = [];
+  for (const ev of minutesById.values()) {
+    if (ev.sourceSystem !== 'mdn_schedule_completion') continue;
+    const scheduleId = ev.sourceRef.startsWith('schedule:') ? ev.sourceRef.slice('schedule:'.length) : ev.sourceId;
+    const ids = priorScheduleEvidence.get(scheduleId) ?? [];
+    priorScheduleEvidence.set(scheduleId, [...ids, ev.id]);
+  }
+  for (const [scheduleId, ids] of priorScheduleEvidence) {
+    if (ids.length > 1) {
+      duplicateIssues.push({ reason: 'duplicate_schedule_evidence', scheduleId, evidenceIds: [...ids].sort() });
+    }
+    if (ids.length > 1 || blockedSchedules.has(scheduleId)) {
+      ids.forEach(id => blockedEvidence.add(id));
+    }
+  }
+  return { priorScheduleEvidence, blockedEvidence, duplicateIssues };
 }
 
 export function parseAuxArgs(argv = []) {
@@ -610,7 +636,10 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     now,
   });
 
-  const minutesRows = [...minutesById.values()].sort((a, b) => a.id.localeCompare(b.id));
+  const { blockedEvidence } = collectDuplicateScheduleEvidence(minutesById);
+  const minutesRows = [...minutesById.values()]
+    .filter(row => !blockedEvidence.has(row.id))
+    .sort((a, b) => a.id.localeCompare(b.id));
   const minutesCsvPath = join(outputDir, 'meeting_minutes.csv');
   const minutesWrite = dryRun
     ? { path: minutesCsvPath, changed: false, skipped: true, rows: minutesRows.length }
@@ -925,18 +954,12 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // Also emit recently completed external client schedules as outreach_activity Evidence
   const nowMs = now.getTime();
   let completedSchedEvCount = 0;
-  const priorScheduleEvidence = new Map();
-  const blockedEvidence = new Set();
-  for (const ev of minutesById.values()) {
-    if (ev.sourceSystem !== 'mdn_schedule_completion') continue;
-    const scheduleId = ev.sourceRef.startsWith('schedule:') ? ev.sourceRef.slice('schedule:'.length) : ev.sourceId;
-    const ids = priorScheduleEvidence.get(scheduleId) ?? [];
-    priorScheduleEvidence.set(scheduleId, [...ids, ev.id]);
-  }
-  for (const [scheduleId, ids] of priorScheduleEvidence) {
-    if (ids.length > 1) identityIssues.push({ reason: 'duplicate_schedule_evidence', scheduleId, evidenceIds: ids.sort() });
-    if (ids.length > 1 || blockedSchedules.has(scheduleId)) ids.forEach(id => blockedEvidence.add(id));
-  }
+  const {
+    priorScheduleEvidence,
+    blockedEvidence,
+    duplicateIssues,
+  } = collectDuplicateScheduleEvidence(minutesById, blockedSchedules);
+  identityIssues.push(...duplicateIssues);
   for (const sc of scheduleRows) {
     if (!['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
     if (sc.status === 'cancelled' || !sc.matchedOrganizationId) continue;
@@ -944,6 +967,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     if (!Number.isFinite(endMs) || endMs > nowMs || nowMs - endMs > 14 * 86400_000) continue;
     const evId = `ev-cal-${createHash('sha256').update(sc.id).digest('hex').slice(0, 20)}`;
     if (minutesById.has(evId) || priorScheduleEvidence.has(sc.id)) continue;
+    const endedIso = new Date(endMs).toISOString();
     minutesById.set(evId, {
       id: evId,
       name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
@@ -951,8 +975,8 @@ export async function extractAuxPipelineInputs(opts = {}) {
       meetingFollowThroughStatus: '',
       sourceRef: `schedule:${sc.id}`,
       sourceVersion: `sched:${sc.sourceVersion}`,
-      occurredAt: new Date(endMs).toISOString(),
-      recordedAt: now.toISOString(),
+      occurredAt: endedIso,
+      recordedAt: endedIso,
       sourceSystem: 'mdn_schedule_completion',
       sourceId: sc.id,
       confirmationState: 'confirmed',

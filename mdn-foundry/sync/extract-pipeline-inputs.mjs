@@ -87,6 +87,7 @@ export function parseArgs(argv) {
   let channels = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'];
   let triggerPipelines = true;
   let forceTrigger = false;
+  let dryRun = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--window-hours') windowHours = Number(argv[++i] || 72);
@@ -102,9 +103,11 @@ export function parseArgs(argv) {
       triggerPipelines = false;
     } else if (a === '--force-trigger') {
       forceTrigger = true;
+    } else if (a === '--dry-run') {
+      dryRun = true;
     }
   }
-  return { windowHours, crmOnly, channels, triggerPipelines, forceTrigger };
+  return { windowHours, crmOnly, channels, triggerPipelines, forceTrigger, dryRun };
 }
 
 /** CRM 对象的 ID 前缀，与 implementation.mjs 字段权威规则的来源对象判定一致（运行目录里的副本不能引入 implementation.mjs）。 */
@@ -330,7 +333,7 @@ export async function extractPipelineInputs(opts = {}) {
       sourceSystem: inp.channel,
       sourceId: inp.sourceId,
       sourceVersion: version,
-      occurredAt: inp.occurredAt ?? new Date().toISOString(),
+      occurredAt: inp.occurredAt ?? '',
       confirmationState: 'provisional',
     });
     newlyExtractedCount += 1;

@@ -23,42 +23,108 @@ export MDN_COMPANY_PIPELINE_INPUTS_DIR="${MDN_COMPANY_PIPELINE_INPUTS_DIR:-$MDN_
 export MDN_SITE_URL="${MDN_SITE_URL:-https://www.mandonothing.com/}"
 export MDN_WEBSITE_REPO_DIR="${MDN_WEBSITE_REPO_DIR:-$HOME/Documents/mandonothingpage}"
 
-# Safely resolve operator token from $MDN_COMPANY_HOME/env (Bash 3.2 safe, never echoes secrets)
-if [[ -z "${MDN_OPERATOR_TOKEN:-}" && -z "${FOUNDRY_DEV_TOKEN:-}" && -z "${EIGOS_DEV_TOKEN:-}" && -r "$MDN_COMPANY_HOME/env" ]]; then
+# Safely resolve operator token from $MDN_COMPANY_HOME/env ONLY when no env token is set
+# and $MDN_COMPANY_HOME/tokens.json is absent (never shadow tokens.json rotation, never echo secrets).
+# Exact precedence across full file: MDN_OPERATOR_TOKEN > FOUNDRY_DEV_TOKEN > EIGOS_DEV_TOKEN.
+_parse_env_val() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  if [[ -z "$v" ]]; then
+    printf ''
+    return 0
+  fi
+  local first="${v:0:1}"
+  if [[ "$first" == '"' ]]; then
+    local rest="${v#\"}"
+    if [[ "$rest" == *'"'* ]]; then
+      local inner="${rest%%\"*}"
+      local after="${rest#*\"}"
+      after="${after#"${after%%[![:space:]]*}"}"
+      if [[ -z "$after" || "${after:0:1}" == "#" ]]; then
+        inner="${inner#"${inner%%[![:space:]]*}"}"
+        inner="${inner%"${inner##*[![:space:]]}"}"
+        printf '%s' "$inner"
+        return 0
+      fi
+    fi
+    printf '%s' "$v"
+    return 0
+  elif [[ "$first" == "'" ]]; then
+    local rest="${v#\'}"
+    if [[ "$rest" == *"'"* ]]; then
+      local inner="${rest%%\'*}"
+      local after="${rest#*\'}"
+      after="${after#"${after%%[![:space:]]*}"}"
+      if [[ -z "$after" || "${after:0:1}" == "#" ]]; then
+        inner="${inner#"${inner%%[![:space:]]*}"}"
+        inner="${inner%"${inner##*[![:space:]]}"}"
+        printf '%s' "$inner"
+        return 0
+      fi
+    fi
+    printf '%s' "$v"
+    return 0
+  fi
+  if [[ "${v:0:1}" == "#" ]]; then
+    printf ''
+    return 0
+  fi
+  local out="$v"
+  while [[ "$out" == *[[:space:]]'#'* ]]; do
+    out="${out%[[:space:]]#*}"
+  done
+  out="${out%"${out##*[![:space:]]}"}"
+  printf '%s' "$out"
+}
+
+if [[ -z "${MDN_OPERATOR_TOKEN:-}" && -z "${FOUNDRY_DEV_TOKEN:-}" && -z "${EIGOS_DEV_TOKEN:-}" && ! -r "$MDN_COMPANY_HOME/tokens.json" && -r "$MDN_COMPANY_HOME/env" ]]; then
+  _op_tok=""
+  _foundry_tok=""
+  _eigos_tok=""
   while IFS= read -r _env_line || [[ -n "$_env_line" ]]; do
     _env_line="${_env_line%$'\r'}"
+    _env_line="${_env_line#"${_env_line%%[![:space:]]*}"}"
+    if [[ -z "$_env_line" || "${_env_line:0:1}" == "#" ]]; then
+      continue
+    fi
     case "$_env_line" in
-      MDN_OPERATOR_TOKEN=*)
-        _tok="${_env_line#MDN_OPERATOR_TOKEN=}"
-        _tok="${_tok%\"}"; _tok="${_tok#\"}"
-        _tok="${_tok%\'}"; _tok="${_tok#\'}"
-        if [[ -n "$_tok" ]]; then
-          export MDN_OPERATOR_TOKEN="$_tok"
-          break
-        fi
+      export[[:space:]]*)
+        _env_line="${_env_line#export}"
+        _env_line="${_env_line#"${_env_line%%[![:space:]]*}"}"
         ;;
-      FOUNDRY_DEV_TOKEN=*)
-        _tok="${_env_line#FOUNDRY_DEV_TOKEN=}"
-        _tok="${_tok%\"}"; _tok="${_tok#\"}"
-        _tok="${_tok%\'}"; _tok="${_tok#\'}"
-        if [[ -n "$_tok" ]]; then
-          export FOUNDRY_DEV_TOKEN="$_tok"
-          break
-        fi
+    esac
+    if [[ "$_env_line" != *=* ]]; then
+      continue
+    fi
+    _key="${_env_line%%=*}"
+    _key="${_key%"${_key##*[![:space:]]}"}"
+    _raw="${_env_line#*=}"
+    case "$_key" in
+      MDN_OPERATOR_TOKEN)
+        _val="$(_parse_env_val "$_raw")"
+        if [[ -n "$_val" ]]; then _op_tok="$_val"; fi
         ;;
-      EIGOS_DEV_TOKEN=*)
-        _tok="${_env_line#EIGOS_DEV_TOKEN=}"
-        _tok="${_tok%\"}"; _tok="${_tok#\"}"
-        _tok="${_tok%\'}"; _tok="${_tok#\'}"
-        if [[ -n "$_tok" ]]; then
-          export EIGOS_DEV_TOKEN="$_tok"
-          break
-        fi
+      FOUNDRY_DEV_TOKEN)
+        _val="$(_parse_env_val "$_raw")"
+        if [[ -n "$_val" ]]; then _foundry_tok="$_val"; fi
+        ;;
+      EIGOS_DEV_TOKEN)
+        _val="$(_parse_env_val "$_raw")"
+        if [[ -n "$_val" ]]; then _eigos_tok="$_val"; fi
         ;;
     esac
   done < "$MDN_COMPANY_HOME/env"
-  unset _env_line _tok
+  if [[ -n "$_op_tok" ]]; then
+    export MDN_OPERATOR_TOKEN="$_op_tok"
+  elif [[ -n "$_foundry_tok" ]]; then
+    export FOUNDRY_DEV_TOKEN="$_foundry_tok"
+  elif [[ -n "$_eigos_tok" ]]; then
+    export EIGOS_DEV_TOKEN="$_eigos_tok"
+  fi
+  unset _env_line _key _raw _val _op_tok _foundry_tok _eigos_tok
 fi
+unset -f _parse_env_val
 
 EXTRA_PATHS=(
   "$HOME/.hermes/node/bin"
@@ -74,12 +140,14 @@ for p in "${EXTRA_PATHS[@]}"; do
     NEW_PATH="${NEW_PATH:+${NEW_PATH}:}$p"
   fi
 done
-IFS=':' read -r -a EXISTING_PATHS <<< "${PATH:-}"
-for p in "${EXISTING_PATHS[@]}"; do
-  if [[ -n "$p" && ":${NEW_PATH}:" != *":$p:"* ]]; then
-    NEW_PATH="${NEW_PATH:+${NEW_PATH}:}$p"
-  fi
-done
+if [[ -n "${PATH:-}" ]]; then
+  IFS=':' read -r -a EXISTING_PATHS <<< "$PATH"
+  for p in "${EXISTING_PATHS[@]+"${EXISTING_PATHS[@]}"}"; do
+    if [[ -n "$p" && ":${NEW_PATH}:" != *":$p:"* ]]; then
+      NEW_PATH="${NEW_PATH:+${NEW_PATH}:}$p"
+    fi
+  done
+fi
 PATH="$NEW_PATH"
 export PATH
 

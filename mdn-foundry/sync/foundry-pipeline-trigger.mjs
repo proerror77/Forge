@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 const DEFAULT_PIPELINE_TIMEOUT_MS = 30_000;
 const DEFAULT_TSP_TIMEOUT_MS = 15_000;
 const DEFAULT_TSP_CONCURRENCY = 4;
+export const MAX_POINTS_PER_INGEST_BATCH = 10_000;
 const ISO_DATETIME_WITH_OFFSET_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
 
@@ -108,20 +109,30 @@ export function writeCsvIfChanged(filePath, headers, rows, options = {}) {
   };
 }
 
-function stripQuotes(val) {
-  const trimmed = String(val ?? '').trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
+function parseEnvValue(rawVal) {
+  const trimmed = String(rawVal ?? '').trim();
+  if (!trimmed) return '';
+  const first = trimmed[0];
+  if (first === '"' || first === "'") {
+    const closeIdx = trimmed.indexOf(first, 1);
+    if (closeIdx > 0) {
+      const trailing = trimmed.slice(closeIdx + 1).trim();
+      if (trailing === '' || trailing.startsWith('#')) {
+        return trimmed.slice(1, closeIdx).trim();
+      }
+    }
+    // Mismatched or unclosed quote: preserve verbatim rather than stripping mismatched quotes
+    return trimmed;
   }
-  return trimmed;
+  // Unquoted value: strip inline `# comment` when preceded by whitespace (or leading `#`)
+  const withoutComment = trimmed.replace(/(?:^|\s+)#.*$/, '').trim();
+  return withoutComment;
 }
 
 /**
  * Resolves the Foundry gateway operator token from explicit arg, env vars,
  * `$MDN_COMPANY_HOME/tokens.json`, or `$MDN_COMPANY_HOME/env`.
+ * Exact env precedence: MDN_OPERATOR_TOKEN > FOUNDRY_DEV_TOKEN > EIGOS_DEV_TOKEN.
  * NEVER logs or echoes the token.
  */
 export function resolveGatewayOperatorToken({ token, homeDir, env = process.env } = {}) {
@@ -157,17 +168,23 @@ export function resolveGatewayOperatorToken({ token, homeDir, env = process.env 
   if (existsSync(envPath)) {
     try {
       const raw = readFileSync(envPath, 'utf8');
+      const found = {
+        MDN_OPERATOR_TOKEN: null,
+        FOUNDRY_DEV_TOKEN: null,
+        EIGOS_DEV_TOKEN: null,
+      };
       for (const rawLine of raw.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line || line.startsWith('#')) continue;
-        const match = /^(?:export\s+)?(MDN_OPERATOR_TOKEN|FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)=(.+)$/.exec(
+        const match = /^(?:export\s+)?(MDN_OPERATOR_TOKEN|FOUNDRY_DEV_TOKEN|EIGOS_DEV_TOKEN)\s*=(.*)$/.exec(
           line,
         );
-        if (match?.[2]) {
-          const val = stripQuotes(match[2]);
-          if (val) return val;
+        if (match) {
+          const val = parseEnvValue(match[2]);
+          if (val) found[match[1]] = val;
         }
       }
+      return found.MDN_OPERATOR_TOKEN || found.FOUNDRY_DEV_TOKEN || found.EIGOS_DEV_TOKEN || null;
     } catch {
       return null;
     }
@@ -190,20 +207,44 @@ export function sanitizeSecret(errOrText, secretToken = '') {
   return msg.replace(/\s+/g, ' ').trim().slice(0, 300) || 'unknown error';
 }
 
+function parseSemverParts(raw) {
+  const withoutBuild = String(raw ?? '').trim().split('+', 1)[0];
+  const dashIdx = withoutBuild.indexOf('-');
+  const coreStr = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
+  const preStr = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : '';
+  const core = coreStr.split('.').map((n) => (/^\d+$/.test(n) ? Number.parseInt(n, 10) : Number.NaN));
+  const pre = preStr ? preStr.split('.') : [];
+  return { core, pre };
+}
+
 export function comparePipelineVersions(a, b) {
-  const pa = String(a ?? '')
-    .split('.')
-    .map((n) => Number.parseInt(n, 10));
-  const pb = String(b ?? '')
-    .split('.')
-    .map((n) => Number.parseInt(n, 10));
-  const len = Math.max(pa.length, pb.length);
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  const len = Math.max(pa.core.length, pb.core.length);
   for (let i = 0; i < len; i += 1) {
-    const va = Number.isFinite(pa[i]) ? pa[i] : 0;
-    const vb = Number.isFinite(pb[i]) ? pb[i] : 0;
+    const va = Number.isFinite(pa.core[i]) ? pa.core[i] : 0;
+    const vb = Number.isFinite(pb.core[i]) ? pb.core[i] : 0;
     if (va !== vb) return va - vb;
   }
-  return String(a ?? '').localeCompare(String(b ?? ''), 'en', { numeric: true });
+  // SemVer 2.0.0: stable release (no prerelease) ALWAYS ranks higher than prerelease
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
+  if (pa.pre.length === 0) return 1;
+  if (pb.pre.length === 0) return -1;
+  const preLen = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < preLen; i += 1) {
+    if (i >= pa.pre.length) return -1;
+    if (i >= pb.pre.length) return 1;
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) return Number.parseInt(ia, 10) - Number.parseInt(ib, 10);
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ia < ib ? -1 : 1;
+  }
+  return 0;
 }
 
 function selectLatestPipeline(items, name) {
@@ -665,28 +706,42 @@ export async function ingestFoundryTimeSeries({
   let pointsIngested = 0;
 
   await mapWithConcurrency(validPayloads, effectiveConcurrency, async (payload) => {
-    try {
-      const resp = await postFoundryService({
-        gatewayUrl,
-        token,
-        serviceName: 'ingest_time_series',
-        body: payload,
-        fetcher,
-        timeoutMs,
-      });
-      seriesSucceeded += 1;
-      pointsIngested +=
-        typeof resp?.written === 'number' && Number.isFinite(resp.written)
-          ? resp.written
-          : payload.points.length;
-    } catch (err) {
+    // Respect Foundry ingestTimeSeriesSchema max(10_000) points per HTTP request by chunking cleanly
+    let seriesHadError = false;
+    for (let offset = 0; offset < payload.points.length; offset += MAX_POINTS_PER_INGEST_BATCH) {
+      const chunkPoints = payload.points.slice(offset, offset + MAX_POINTS_PER_INGEST_BATCH);
+      try {
+        const resp = await postFoundryService({
+          gatewayUrl,
+          token,
+          serviceName: 'ingest_time_series',
+          body: {
+            sync: payload.sync,
+            datasource: payload.datasource,
+            seriesId: payload.seriesId,
+            points: chunkPoints,
+          },
+          fetcher,
+          timeoutMs,
+        });
+        pointsIngested +=
+          typeof resp?.written === 'number' && Number.isFinite(resp.written)
+            ? resp.written
+            : chunkPoints.length;
+      } catch (err) {
+        seriesHadError = true;
+        errors.push({
+          sync: payload.sync,
+          seriesId: payload.seriesId,
+          stage: 'ingest_time_series',
+          message: sanitizeSecret(err, token),
+        });
+      }
+    }
+    if (seriesHadError) {
       seriesFailed += 1;
-      errors.push({
-        sync: payload.sync,
-        seriesId: payload.seriesId,
-        stage: 'ingest_time_series',
-        message: sanitizeSecret(err, token),
-      });
+    } else {
+      seriesSucceeded += 1;
     }
   });
 
