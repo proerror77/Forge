@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, createReadStream, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -13,9 +13,13 @@ const hex = /^[a-f0-9]{64}$/u;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const phase = process.argv[2];
 const prepareOperations = new Set(['prepare_solution_upgrade', 'prepare_solution_rollback']);
+const stagedOperations = new Set(['activate_solution_upgrade', 'activate_prepared_solution_recovery', 'evaluate_bundle_gate']);
 let input;
 let observed;
 let conflict;
+let queueState;
+let loadedConfig;
+let loadedMode;
 
 function requireCondition(condition, reason) {
   if (!condition) throw new Error(reason);
@@ -155,7 +159,13 @@ function api(config, identity) {
     const service = async (name, values = {}) => {
       const args = {...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId })};
       const route = '/ontology/services/' + name;
-      if (!prepareOperations.has(name)) return request(base, route, bearer, args);
+      if (!prepareOperations.has(name)) {
+        if (!stagedOperations.has(name)) return request(base, route, bearer, args);
+        return request(base, route, bearer, args).catch(cause => {
+          if (!cause.failedStage) cause.failedStage = name;
+          throw cause;
+        });
+      }
       try {
         const receipt = await request(base, route, bearer, args, 30_000);
         if (![receipt?.installation?.id, receipt?.preparedRelease, receipt?.bundleDigest].every(value =>
@@ -172,9 +182,13 @@ function api(config, identity) {
       }
     };
     service.catalog = () => request(base, '/forge-rollout/catalog-access', bearer);
-    service.evaluation = target => target
+    service.evaluation = target => (target
       ? request(base, '/forge-rollout/release-evaluation/' + target.release + '/' + target.bundle, bearer, {}, 45_000)
-      : request(base, '/forge-rollout/release-evaluation/ready/ready', bearer);
+      : request(base, '/forge-rollout/release-evaluation/ready/ready', bearer)
+    ).catch(cause => {
+      if (!cause.failedStage) cause.failedStage = 'release_evaluation';
+      throw cause;
+    });
     return service;
   }
   const previous = maintenance(config.previousMaintenanceOrigin);
@@ -317,7 +331,7 @@ function stageSlot(root, files) {
   return slot;
 }
 
-function validateRuntimeConfig(config) {
+function validateRuntimeConfig(config, mode, { checkAuditLog = true } = {}) {
   const pointer = absolute(config.activeSlot);
   const state = absolute(config.stateDirectory);
   requireCondition(lstatSync(pointer).isSymbolicLink() && realpathSync(state) === state &&
@@ -325,11 +339,80 @@ function validateRuntimeConfig(config) {
   const restart = realpathSync(absolute(config.restartCommand));
   requireCondition(!restart.startsWith(state + '/') && !restart.startsWith(realpathSync(config.previousSlot) + '/') &&
     lstatSync(restart).isFile() && (lstatSync(restart).mode & 0o100) !== 0, 'UNTRUSTED_RESTART_COMMAND');
+  if (checkAuditLog && config.auditLogPath !== undefined) {
+    const auditPath = absolute(config.auditLogPath);
+    const auditDir = dirname(auditPath);
+    requireCondition(existsSync(auditDir), 'INVALID_AUDIT_LOG_PATH');
+    const resolvedDir = realpathSync(auditDir);
+    requireCondition(resolvedDir !== state && !resolvedDir.startsWith(state + '/'), 'INVALID_AUDIT_LOG_PATH');
+    if (mode === 'production') {
+      requirePrivatePath(auditDir, true);
+      if (existsSync(auditPath)) requirePrivatePath(auditPath);
+    } else if (existsSync(auditPath)) {
+      requireCondition(lstatSync(auditPath).isFile(), 'INVALID_AUDIT_LOG_PATH');
+    }
+  }
   return restart;
 }
 
+function sanitizeAuditErrorCode(cause) {
+  const code = cause?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]{1,64}$/u.test(code)) return code;
+  const message = cause?.message;
+  if (typeof message === 'string' && /^[A-Z0-9_]{1,64}$/u.test(message)) return message;
+  return 'AUDIT_WRITE_ERROR';
+}
+
+function appendAuditEntry(config, mode, record) {
+  if (typeof config?.auditLogPath !== 'string') return {};
+  try {
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(config.auditLogPath, flags, 0o600);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || (mode === 'production' && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
+        throw new Error('AUDIT_LOG_UNSAFE_FILE');
+      }
+      const entry = {
+        recordedAt: new Date().toISOString(),
+        protocol: record.protocol,
+        phase: record.phase,
+        target: record.target,
+        digest: record.digest,
+        identity: record.identity,
+        status: record.status,
+        ...(record.reason !== undefined && { reason: record.reason }),
+        ...(record.failedStage !== undefined && { failedStage: record.failedStage }),
+        ...(record.foundryStatus !== undefined && { foundryStatus: record.foundryStatus }),
+        ...(record.runtimeQueue !== undefined && { runtimeQueue: record.runtimeQueue }),
+        ...(record.recovery !== undefined && { recovery: record.recovery }),
+        ...(record.supersedePrepared !== undefined && { supersedePrepared: record.supersedePrepared }),
+        ...(record.installationId !== undefined && { installationId: record.installationId }),
+        ...(record.release !== undefined && { release: record.release }),
+        ...(record.bundleDigest !== undefined && { bundleDigest: record.bundleDigest }),
+      };
+      writeSync(fd, JSON.stringify(entry) + '\n', undefined, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    return {};
+  } catch (cause) {
+    const auditErrorCode = sanitizeAuditErrorCode(cause);
+    try {
+      process.stderr.write(JSON.stringify({
+        warning: 'AUDIT_LOG_WRITE_FAILED',
+        phase: record.phase,
+        status: record.status,
+        auditErrorCode,
+      }) + '\n');
+    } catch { /* Never let stderr failure discard primary stdout receipt. */ }
+    return { auditWriteFailed: true, auditErrorCode };
+  }
+}
+
 async function switchRuntime(config, from, to) {
-  const restartCommand = validateRuntimeConfig(config);
+  const restartCommand = validateRuntimeConfig(config, config.mode === 'production' ? 'production' : 'isolated', { checkAuditLog: false });
   const pointer = absolute(config.activeSlot);
   const active = realpathSync(pointer);
   requireCondition(active === from || active === to, 'RUNTIME_POINTER_CHANGED');
@@ -397,7 +480,7 @@ async function requireNativeEvaluation(service, activeRelease, runtimeId, actor)
   'NATIVE_ACTIVATION_EVIDENCE_UNAVAILABLE');
 }
 
-async function requireNativePreparedRecovery(client, activeRelease, approval) {
+async function requireNativePreparedRecovery(client, activeRelease, approval, { requireSupersede = false } = {}) {
   const actor = approval.evaluationActor ?? input.identity.owner;
   await Promise.all([
     [client.previous, input.alignmentProof.rollbackRuntimeId],
@@ -415,7 +498,41 @@ async function requireNativePreparedRecovery(client, activeRelease, approval) {
       capability.actor === actor && capability.release === activeRelease &&
       capability.runtimeId === runtimeId && capability.engineCoreDigest === approval.recoveryEngineCoreDigest,
     'NATIVE_PREPARED_RECOVERY_UNAVAILABLE');
+    if (requireSupersede) {
+      requireCondition(capability.supportsSupersedePrepared === true &&
+        Array.isArray(capability.operations) &&
+        capability.operations.includes('supersede_prepared_solution_upgrade'),
+      'NATIVE_PREPARED_SUPERSEDE_UNAVAILABLE');
+    }
   }));
+}
+
+function validRuntimeQueue(queue) {
+  return Boolean(queue && typeof queue === 'object' && !Array.isArray(queue) &&
+    ['blockers', 'tasks', 'indexTransactions', 'workflowRuns', 'actionEffects'].every(key =>
+      Number.isSafeInteger(queue[key]) && queue[key] >= 0) &&
+    queue.blockers === queue.tasks + queue.indexTransactions + queue.workflowRuns + queue.actionEffects);
+}
+
+function assertEmptyRuntimeQueue(catalog) {
+  if (!validRuntimeQueue(catalog?.runtimeQueue)) {
+    throw Object.assign(new Error('MAINTENANCE_RUNTIME_QUEUE_UNAVAILABLE'), { failedStage: 'runtime_queue_guard' });
+  }
+  if (catalog.runtimeQueue.blockers > 0) {
+    queueState = catalog.runtimeQueue;
+    throw Object.assign(new Error('RUNTIME_QUEUE_NOT_EMPTY'), { failedStage: 'runtime_queue_guard' });
+  }
+}
+
+async function requireEmptyRuntimeQueue(client, activeRelease, expectedStorageId) {
+  for (const service of [client.previous, client.candidate]) {
+    const catalog = await service.catalog();
+    requireCondition(catalog.protocol === 'mdn-company-catalog-access-v1' && catalog.ontology === ontology &&
+      catalog.release === activeRelease && catalog.authorized === true &&
+      (expectedStorageId === undefined || catalog.storageId === expectedStorageId),
+    'MAINTENANCE_CATALOG_PERMISSION_DENIED');
+    assertEmptyRuntimeQueue(catalog);
+  }
 }
 
 async function evaluatePolicyMode(service, approvedPlanDigest, activeRelease, catalog) {
@@ -440,7 +557,7 @@ async function evaluatePolicyMode(service, approvedPlanDigest, activeRelease, ca
   return needsEvaluation ? canonicalPolicyDigest(policy) : null;
 }
 
-async function checkPublishers(client, activeRelease, approval, evaluationBaseline) {
+async function checkPublishers(client, activeRelease, approval, evaluationBaseline, { checkQueue = true } = {}) {
   let evaluation;
   for (const [service, expected] of [
     [client.previous, { runtimeId: input.alignmentProof?.rollbackRuntimeId,
@@ -471,6 +588,7 @@ async function checkPublishers(client, activeRelease, approval, evaluationBaseli
       requireCondition(!evaluation || isDeepStrictEqual(prepared, evaluation), 'MAINTENANCE_EVALUATION_UNAVAILABLE');
       evaluation = prepared;
     }
+    if (checkQueue) assertEmptyRuntimeQueue(catalog);
   }
   return evaluation;
 }
@@ -651,6 +769,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
         state.evaluation = {evaluationPlanDigest:candidate.planDigest, evaluationPolicyDigest:policyDigest,
           evaluationSuites:candidate.evaluationSuites};
       }
+      await requireEmptyRuntimeQueue(client, observed.resident.release);
     }
     state.baseline = observed;
     state.previousSlot = slot;
@@ -693,6 +812,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
         hex.test(alignment.bundleDigest), 'ALIGNMENT_READBACK_MISMATCH');
     }
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
+    await requireEmptyRuntimeQueue(client, base.resident.release, config.production?.backupStorageId);
     const prepared = await client.candidate('prepare_solution_upgrade', { package: pkg, overlay, ...state.evaluation });
     requireCondition(prepared.installation.details?.baseInstallationId === base.workshop.id &&
       (alignment === undefined || prepared.installation.details.alignmentBundleDigest === alignment.bundleDigest) &&
@@ -709,6 +829,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
     const evaluationEvidenceIds = await expectGate(client.candidate, expected, input.expected, base.resident.release,
       config.production, state.evaluation);
     await assertPhaseState(client, config, base.workshop, base.resident.release, [state.previousSlot]);
+    await requireEmptyRuntimeQueue(client, base.resident.release, config.production?.backupStorageId);
     if (input.recovery) {
       const activated = await client.candidate('activate_prepared_solution_recovery', {
         ...input.recovery, evaluationEvidenceIds,
@@ -799,6 +920,112 @@ async function checkPreactivationRecovery(client, config, resolved, overlay, fil
   return { target, alignment };
 }
 
+async function supersedePrepared(client, config, resolved, overlay, state) {
+  const {
+    installationId: id,
+    release,
+    bundleDigest: bundle,
+    expectedEvaluationPlanDigest,
+    reason,
+    approvedBy,
+  } = input.supersedePrepared;
+  const target = { id, release, bundle };
+  requireCondition(state?.baseline && state.previousSlot && state.previousFiles && state.evaluation &&
+    state.recovery === undefined && state.runtimeVerified === undefined && state.rollbackVerified === undefined &&
+    state.protectedConflict === undefined &&
+    state.evaluation.evaluationPlanDigest === expectedEvaluationPlanDigest &&
+    (state.candidate === undefined || isDeepStrictEqual(state.candidate, target)),
+  'PREPARED_SUPERSEDE_JOURNAL_NOT_PREACTIVATION');
+  observed = await client.readback();
+  assertBaseline(observed);
+  requireCondition(isDeepStrictEqual(observed, state.baseline), 'PREPARED_SUPERSEDE_BASELINE_CHANGED');
+  requireCondition(id !== observed.workshop.id && release !== observed.resident.release && release !== observed.workshop.release,
+    'PREPARED_SUPERSEDE_TARGET_ACTIVE');
+  const { slot, proof } = checkPriorFiles(config, observed);
+  requireCondition(slot === state.previousSlot && realpathSync(config.activeSlot) === slot &&
+    isDeepStrictEqual(previousSlotDigests(config, slot), state.previousFiles), 'PREPARED_SUPERSEDE_PREVIOUS_SLOT_CHANGED');
+  const alignment = await checkMaintenance(client, observed, proof, overlay);
+  requireCondition((observed.workshop.release === observed.resident.release || alignment) &&
+    (state.alignment === undefined || isDeepStrictEqual(state.alignment, alignment)), 'PREPARED_SUPERSEDE_ALIGNMENT_MISMATCH');
+  await checkPublishers(client, observed.resident.release, config.production, null, { checkQueue: false });
+  await requireNativePreparedRecovery(client, observed.resident.release, config.production, { requireSupersede: true });
+
+  const filter = { solutionId: solution, customerId: input.identity.customerId };
+  const listed = await client.reader('list_solution_installations', filter);
+  requireCondition(Array.isArray(listed.items) && listed.items.length < 100 && !listed.hasMore && !listed.nextCursor,
+    'PREPARED_SUPERSEDE_INSTALLATION_LIST_INCOMPLETE');
+  const [receipt, publisherReceipt, candidateBundle] = await Promise.all([
+    client.reader('get_solution_installation', { installationId: id }),
+    client.candidate('get_solution_installation', { installationId: id }),
+    client.reader('get_candidate_bundle', { bundleDigest: bundle }),
+  ]);
+  const actor = config.production.evaluationActor ?? input.identity.owner;
+  requireCondition(isDeepStrictEqual(receipt, publisherReceipt) &&
+    receiptContains(receipt, id, release, bundle) && receipt.installedBy === actor &&
+    receipt.owner === input.identity.owner && receipt.ontology === ontology &&
+    receipt.solutionId === solution && receipt.customerId === input.identity.customerId &&
+    receipt.solutionVersion === input.expected.version && receipt.packageDigest === input.expected.packageDigest &&
+    receipt.overlayDigest === resolved.overlayDigest && receipt.solutionConfigDigest === resolved.solutionConfigDigest &&
+    receipt.details?.baseInstallationId === observed.workshop.id && !receipt.details.rollback &&
+    !receipt.details.evaluationActivation &&
+    (receipt.details.alignmentBundleDigest ?? null) === (alignment?.bundleDigest ?? null) &&
+    receipt.details?.evaluationGuard?.evaluationPlanDigest === expectedEvaluationPlanDigest,
+  'PREPARED_SUPERSEDE_INSTALLATION_MISMATCH');
+  const preparedRows = listed.items.filter(row => row.state === 'upgrade_prepared');
+  if (receipt.state === 'upgrade_prepared') {
+    requireCondition(preparedRows.length === 1 && receiptContains(preparedRows[0], id, release, bundle),
+      'PREPARED_SUPERSEDE_NOT_UNIQUE');
+    requireCondition(candidateBundle.bundleDigest === bundle && candidateBundle.ontologyRelease === release &&
+      candidateBundle.owner === input.identity.owner && candidateBundle.ontology === ontology &&
+      ['draft', 'evaluated', 'approved', 'superseded'].includes(candidateBundle.state) &&
+      candidateBundle.baseBundleDigest === (alignment?.bundleDigest ?? observed.workshop.bundleDigest),
+    'PREPARED_SUPERSEDE_BUNDLE_MISMATCH');
+  } else {
+    requireCondition(receipt.state === 'superseded' && preparedRows.length === 0 &&
+      candidateBundle.state === 'superseded' &&
+      receipt.details?.supersededPrepared && typeof receipt.details.supersededPrepared === 'object',
+    'PREPARED_SUPERSEDE_INSTALLATION_MISMATCH');
+  }
+  await assertPhaseState(client, config, observed.workshop, observed.resident.release, [slot]);
+
+  const superseded = await client.candidate('supersede_prepared_solution_upgrade', {
+    installationId: id,
+    release,
+    bundleDigest: bundle,
+    expectedEvaluationPlanDigest,
+    reason,
+    ...(approvedBy !== undefined && { approvedBy }),
+  });
+  requireCondition(superseded?.superseded === true && typeof superseded.idempotent === 'boolean' &&
+    superseded.installationId === id && superseded.release === release &&
+    superseded.bundleDigest === bundle && superseded.expectedEvaluationPlanDigest === expectedEvaluationPlanDigest &&
+    superseded.installation?.id === id && superseded.installation.state === 'superseded' &&
+    receiptContains(superseded.installation, id, release, bundle) &&
+    superseded.installation.details?.evaluationGuard?.evaluationPlanDigest === expectedEvaluationPlanDigest &&
+    isDeepStrictEqual(superseded.supersededPrepared, superseded.installation.details?.supersededPrepared) &&
+    superseded.supersededPrepared?.previousState === 'upgrade_prepared' &&
+    superseded.supersededPrepared?.expectedEvaluationPlanDigest === expectedEvaluationPlanDigest,
+  'PREPARED_SUPERSEDE_RECEIPT_MISMATCH');
+  const [afterReceipt, afterBundle, afterList] = await Promise.all([
+    client.reader('get_solution_installation', { installationId: id }),
+    client.reader('get_candidate_bundle', { bundleDigest: bundle }),
+    client.reader('list_solution_installations', filter),
+  ]);
+  requireCondition(isDeepStrictEqual(afterReceipt, superseded.installation) &&
+    afterBundle.state === 'superseded' &&
+    afterList.items.filter(row => row.state === 'upgrade_prepared').length === 0,
+  'PREPARED_SUPERSEDE_READBACK_MISMATCH');
+  await assertPhaseState(client, config, observed.workshop, observed.resident.release, [slot]);
+  return {
+    status: 'superseded',
+    supersedePrepared: input.supersedePrepared,
+    installationId: afterReceipt.id,
+    release: afterReceipt.ontologyRelease,
+    bundleDigest: afterReceipt.bundleDigest,
+    supersededPrepared: afterReceipt.details.supersededPrepared,
+  };
+}
+
 async function restore(client, config, state, persist) {
   requireCondition(state.baseline && state.candidate, 'NO_OWNED_ACTIVATION');
   const expected = state.candidate;
@@ -816,6 +1043,7 @@ async function restore(client, config, state, persist) {
   if (!state.recovery) {
     requireCondition(receiptContains(installed, expected.id, expected.release, expected.bundle), 'FOUNDRY_INSTALLATION_CHANGED');
     checkPriorFiles(config, state.baseline);
+    await requireEmptyRuntimeQueue(client, expected.release, config.production?.backupStorageId);
     let preparation;
     try {
       preparation = await client.previous('prepare_solution_rollback', {
@@ -844,6 +1072,7 @@ async function restore(client, config, state, persist) {
       definitionDigest: state.baseline.resident.definitionDigest,
     }, expected.release, config.production, state.evaluation);
     await assertPhaseState(client, config, expected, expected.release, slots);
+    await requireEmptyRuntimeQueue(client, expected.release, config.production?.backupStorageId);
     try {
       await client.previous('activate_solution_upgrade', { installationId: recovered.id,
         ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
@@ -891,16 +1120,41 @@ async function protectCandidate(client, expected) {
   throw new Error('FOUNDRY_ROLLBACK_CONFLICT');
 }
 
-function validateJournal(saved, mode, config) {
+function validateJournal(saved, mode, config, expectedPlanDigest = config.production?.evaluationPlanDigest ?? null) {
   requireCondition(saved?.target === input.target && isDeepStrictEqual(saved.identity, input.identity) &&
     isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
     Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value) &&
-    (!input.recovery || ['sha256', 'packageDigest', 'rollbackRuntimeId', 'implementationDigest'].every(key =>
+    ((!input.recovery && !input.supersedePrepared) || ['sha256', 'packageDigest', 'rollbackRuntimeId', 'implementationDigest'].every(key =>
       saved.alignmentProof[key] === input.alignmentProof?.[key])), 'JOURNAL_IDENTITY_MISMATCH');
   requireCondition((saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
-  requireCondition((saved.evaluationPlanDigest ?? null) === (config.production?.evaluationPlanDigest ?? null),
+  requireCondition((saved.evaluationPlanDigest ?? null) === expectedPlanDigest,
     'JOURNAL_EVALUATION_PLAN_MISMATCH');
   if (mode === 'production') checkProductionBaseline(config, saved.baseline ?? input.baseline);
+}
+
+async function withSupersedeJournal(config, mode, installationId, expectedPlanDigest, execute) {
+  const path = absolute(config.stateDirectory);
+  requireCondition(realpathSync(path) === path, 'INVALID_STATE_DIRECTORY');
+  const { DatabaseSync } = await import('node:sqlite');
+  const lock = new DatabaseSync(join(path, 'rollout-lock.sqlite'));
+  try {
+    try { lock.exec('BEGIN IMMEDIATE'); } catch { throw new Error('ROLLOUT_LOCK_BUSY'); }
+    const journalPath = join(path, input.digest + '.json');
+    const archivedPath = join(path, input.digest + '.superseded-' + installationId + '.json');
+    const hasJournal = existsSync(journalPath);
+    const hasArchive = existsSync(archivedPath);
+    requireCondition(hasJournal || hasArchive, 'PREPARED_SUPERSEDE_JOURNAL_REQUIRED');
+    if (hasJournal) requirePrivatePath(journalPath);
+    if (hasArchive) requirePrivatePath(archivedPath);
+    if (hasJournal && hasArchive) {
+      requireCondition(read(journalPath).equals(read(archivedPath)), 'PREPARED_SUPERSEDE_ARCHIVE_CONFLICT');
+    }
+    const saved = json(hasJournal ? journalPath : archivedPath);
+    validateJournal(saved, mode, config, expectedPlanDigest);
+    const result = await execute(saved);
+    if (hasJournal) durableRename(journalPath, archivedPath);
+    return { ...result, archivedJournalPath: archivedPath };
+  } finally { lock.close(); }
 }
 
 async function withJournal(config, mode, execute) {
@@ -944,7 +1198,7 @@ async function run() {
     isDeepStrictEqual(config.identity, input.identity), 'CONFIGURED_ISOLATION_OR_IDENTITY_MISMATCH');
   const mode = await checkDeploymentMode(config, configPath);
 
-  requireCondition(['preflight', 'verify', 'apply', 'restore'].includes(phase), 'INVALID_ROLLOUT_PHASE');
+  requireCondition(['preflight', 'verify', 'apply', 'restore', 'supersede-prepared'].includes(phase), 'INVALID_ROLLOUT_PHASE');
   requireCondition(phase !== 'apply' || !input.rollback, 'USE_GUARDED_RESTORE');
   if (Object.hasOwn(input, 'recovery')) {
     const recovery = input.recovery;
@@ -957,11 +1211,41 @@ async function run() {
     const coreDigest = config.production.recoveryEngineCoreDigest;
     requireCondition(typeof coreDigest === 'string' && hex.test(coreDigest), 'PREPARED_RECOVERY_ENGINE_NOT_APPROVED');
   }
-  validateRuntimeConfig(config);
+  if (Object.hasOwn(input, 'supersedePrepared')) {
+    const supersede = input.supersedePrepared;
+    requireCondition(phase === 'supersede-prepared' && mode === 'production' &&
+      hex.test(config.production.evaluationPlanDigest) && !input.rollback && !Object.hasOwn(input, 'recovery') &&
+      supersede && typeof supersede === 'object' && !Array.isArray(supersede) &&
+      Object.keys(supersede).every(key => [
+        'installationId', 'release', 'bundleDigest', 'expectedEvaluationPlanDigest', 'reason', 'approvedBy',
+      ].includes(key)) &&
+      uuid.test(supersede.installationId) && hex.test(supersede.release) && hex.test(supersede.bundleDigest) &&
+      hex.test(supersede.expectedEvaluationPlanDigest) &&
+      typeof supersede.reason === 'string' && supersede.reason.trim().length > 0 && supersede.reason.length <= 1000 &&
+      !supersede.reason.includes('\0') &&
+      (supersede.approvedBy === undefined || (typeof supersede.approvedBy === 'string' &&
+        supersede.approvedBy.trim().length > 0 && supersede.approvedBy.length <= 200 &&
+        !supersede.approvedBy.includes('\0') && supersede.approvedBy.trim() !== 'default-admin')),
+    'INVALID_PREPARED_SUPERSEDE');
+    const coreDigest = config.production.recoveryEngineCoreDigest;
+    requireCondition(typeof coreDigest === 'string' && hex.test(coreDigest), 'PREPARED_RECOVERY_ENGINE_NOT_APPROVED');
+  } else if (phase === 'supersede-prepared') {
+    throw new Error('INVALID_PREPARED_SUPERSEDE');
+  }
+  validateRuntimeConfig(config, mode);
+  loadedConfig = config;
+  loadedMode = mode;
   const { pkg, overlay } = checkCandidate(input);
   const payload = runtimePayload(config, pkg);
   const journalPath = join(config.stateDirectory, input.digest + '.json');
   const client = api(config, input.identity);
+  if (phase === 'supersede-prepared') {
+    const { installationId, expectedEvaluationPlanDigest } = input.supersedePrepared;
+    return withSupersedeJournal(config, mode, installationId, expectedEvaluationPlanDigest, async state => {
+      const resolved = await resolveCandidate(client, pkg, overlay);
+      return supersedePrepared(client, config, resolved, overlay, state);
+    });
+  }
   if (input.recovery) {
     requireCondition(existsSync(journalPath), 'RECOVERY_JOURNAL_REQUIRED');
     requirePrivatePath(journalPath);
@@ -1003,6 +1287,7 @@ async function run() {
     requireCondition(realpathSync(absolute(config.activeSlot)) === slot, 'RUNTIME_POINTER_CHANGED');
     await checkMaintenance(client, observed, proof, overlay);
     if (mode === 'production') await checkPublishers(client, observed.resident.release, config.production, observed);
+    else await requireEmptyRuntimeQueue(client, observed.resident.release);
     return { status: 'ready', maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
   }
   if (mode === 'production') {
@@ -1019,13 +1304,30 @@ const envelope = () => ({
   protocol, phase, target: input?.target ?? null, digest: input?.digest ?? null, identity: input?.identity ?? null,
 });
 run().then(
-  result => process.stdout.write(JSON.stringify({ ...envelope(), ...result }) + '\n'),
+  result => {
+    const record = { ...envelope(), ...result };
+    const audit = appendAuditEntry(loadedConfig, loadedMode, record);
+    process.stdout.write(JSON.stringify(audit.auditWriteFailed ? { ...record, ...audit } : record) + '\n');
+  },
   error => {
     const reason = /^[A-Z_0-9]+$/u.test(error.message) ? error.message : 'INVALID_INPUT_OR_READBACK';
-    process.stdout.write(JSON.stringify({ ...envelope(), status: 'blocked', reason,
-      ...(error.failedStage && { failedStage: error.failedStage }), ...(observed && { observed }),
-      ...(error.status === 409 && error.code === 'SOLUTION_PREPARED_RECOVERY_CONFLICT' && { foundryStatus: 409 }),
-      ...conflict }) + '\n');
+    const record = {
+      ...envelope(),
+      status: 'blocked',
+      reason,
+      ...(error.failedStage && { failedStage: error.failedStage }),
+      ...(observed && { observed }),
+      ...(queueState && { runtimeQueue: queueState }),
+      ...(error.status === 409 && [
+        'SOLUTION_PREPARED_RECOVERY_CONFLICT',
+        'SOLUTION_PREPARED_SUPERSEDE_CONFLICT',
+        'SOLUTION_EVALUATION_STALE',
+        'STALE_CASE_EVIDENCE',
+      ].includes(error.code) && { foundryStatus: 409 }),
+      ...conflict,
+    };
+    const audit = appendAuditEntry(loadedConfig, loadedMode, record);
+    process.stdout.write(JSON.stringify(audit.auditWriteFailed ? { ...record, ...audit } : record) + '\n');
     process.exitCode = 2;
   },
 );

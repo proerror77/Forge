@@ -23,7 +23,11 @@
 
 每份请求包含 `protocol`、`target`、`digest`、`identity`、`expected`、`packagePath`、`implementationPath`、`runtimePath`、`overlayPath`、`baseline`、`alignmentProof`、`maintenance:{origin}` 和 `rollback`。identity 固定原 Workshop `installationId` 与客户、owner、Ontology、Solution。baseline 保留 Workshop、resident、OMCP、effective 和原生 alignment。expected 包含候选版本、packageDigest、definitionDigest、实现文件 implementationDigest、Foundry runtimeId 和 runtimeSha256。
 
-生产维护宿主需用自己的实际数据库池挂载 `mountCompanyCatalogProbe`（`mdn-company-catalog-probe.mjs`），使用相同维护 Bearer 和实际 catalog role。探针在只读事务检查角色切换、catalog 权限、RLS 和实际数据库身份。runner 还在两个绑定上分别读取 `workbench_access`，要求同时具备 edit/manage 和写 scope。缺探针或任一权限未验证则生产不进入 ready。
+生产维护宿主需用自己的实际数据库池挂载 `mountCompanyCatalogProbe`（`mdn-company-catalog-probe.mjs`），使用相同维护 Bearer 和实际 catalog role。探针在只读事务检查角色切换、catalog 权限（含 `tasks`、`index_transactions`、`workflow_runs`、`action_effects`）、RLS、实际数据库身份，并返回与 `restart-runtime.mjs` 同口径的 `runtimeQueue` 阻塞计数。runner 还在两个绑定上分别读取 `workbench_access`，要求同时具备 edit/manage 和写 scope。缺探针、缺队列可见性、任一权限未验证或存在未排空队列阻塞项（`RUNTIME_QUEUE_NOT_EMPTY`）时，`preflight`、`apply` 与 `restore` 在调用 Foundry 准备与激活之前即失败关闭，绝不取消任何未执行 `workflow_runs`。
+
+> **存量生产库上线前置条件**：若现网数据库的 `FOUNDRY_CATALOG_ROLE` 是在引入 `action_effects` 队列检查之前（Forge #51 之前）预置的，部署新版探针与运行器前必须先对该角色执行 `GRANT SELECT ON <schema>.action_effects TO <FOUNDRY_CATALOG_ROLE>;`（例如 `eigos_v030.action_effects`）；否则 `preflight`、`apply` 与 `restore`（回滚）均会安全失败关闭并返回 `MAINTENANCE_CATALOG_PERMISSION_DENIED`。
+
+可选在私有配置中设置 `auditLogPath`（须位于 `stateDirectory` 之外的绝对路径，生产模式下目录与文件均为当前账户 `0700`/`0600` 独占），每次阶段执行与拒绝（含 `STALE_CASE_EVIDENCE`、`RECOVERY_EVALUATION_GUARD_MISMATCH`、`SOLUTION_EVALUATION_STALE`、`RUNTIME_QUEUE_NOT_EMPTY` 等机器原因及 `foundryStatus`）会以 `O_APPEND | O_NOFOLLOW` 写入脱敏 NDJSON 审计记录，原日志与失败收据字节不变。若审计文件写入失败（如 `EACCES`、`ENOSPC`、`ELOOP` 或权限中途变化），运行器不会吞掉已提交回执或真实阻断原因，仍按原退出码（`0`/`2`）完整输出主 JSON 回执并附加脱敏的 `auditWriteFailed:true` 与 `auditErrorCode`，同时向 `stderr` 输出不含路径与密钥的脱敏告警。
 
 ### 发布评估
 
@@ -60,6 +64,14 @@ Apollo 的受权恢复请求可在原 `mdn-company-rollout-v1` 请求中增加 `
 部署者在两个维护宿主上加载 Foundry 单独校验的 `prepared-solution-recovery.mjs` 扩展，并在运行器私有配置固定 `production.recoveryEngineCoreDigest`。两宿主都须通过原生 `prepared_solution_recovery_capability` 回读合同、作用域、操作者、原活跃发布、各自 runtime ID 和同一份 Engine 摘要，缺扩展或绑定不符时拒绝。获批恢复只调用 `activate_prepared_solution_recovery`，由 Foundry 在原生发布事务锁内再次校验准备收据唯一性并执行原生评估与门禁验证。原生 `SOLUTION_PREPARED_RECOVERY_CONFLICT` 原样作为 409 阻断回执。
 
 两类原生 prepare 调用各有 30 秒 HTTP 预算。常规读回仍为 5 秒，评估及重启仍为 45 秒。prepare 请求失败回执带 `failedStage`，并使用去敏的原生机器原因或请求错误分类。操作员根据独立读回的收据和原暂停记录决定是否走受权恢复。
+
+### 失效准备收据的受控替代（`supersede-prepared`）
+
+当唯一 `upgrade_prepared` 收据因正常业务写入导致已钉死的评估套件证据陈旧（`409 STALE_CASE_EVIDENCE` / `RECOVERY_EVALUATION_GUARD_MISMATCH` / `409 SOLUTION_EVALUATION_STALE`）而永久无法合法激活时，不可修改原失败收据或绕过评估守卫。操作员经独立审批后，可调用 `supersede-prepared` 阶段并传入 `supersedePrepared:{installationId,release,bundleDigest,expectedEvaluationPlanDigest,reason,approvedBy?}`：
+
+- 要求生产模式、未激活原日志与双维护宿主 `prepared_solution_recovery_capability` 同时返回 `supportsSupersedePrepared:true`（否则阻断返回 `NATIVE_PREPARED_SUPERSEDE_UNAVAILABLE`）。
+- 持同一 `rollout-lock.sqlite` 锁复核原基线、未激活状态、唯一 `upgrade_prepared` 收据及精确 `expectedEvaluationPlanDigest`，调用 Foundry 原生 `supersede_prepared_solution_upgrade`，随后独立回读确认原收据与绑定 bundle 均进入 `superseded`（原 ID、release、bundleDigest 与 `evaluationGuard` 完整保留并附带 `supersededPrepared` 审计信息，且 `upgrade_prepared` 数量归零、活跃发布未变）。
+- 将原预激活日志按字节原子归档至 `<stateDirectory>/<digest>.superseded-<installationId>.json`（零删除、支持幂等重试），释放 `<digest>.json` 槽位；操作员随后保存新评估套件修订、更新私有 `evaluationPlanDigest`，即可使用**同一份签名归档**重新执行正常 `preflight` / `apply` / `verify`。
 
 ## 隔离重现
 

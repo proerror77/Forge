@@ -510,7 +510,7 @@ acceptance: try {
     GRANT USAGE ON SCHEMA ${db.schema} TO ${queueCatalog}`);
   await grantCatalog(queueCatalog);
   const queueCatalogCases=[];
-  for (const table of ['tasks','index_transactions','workflow_runs']) {
+  for (const table of ['tasks','index_transactions','workflow_runs','action_effects']) {
     await baseDb.query(`REVOKE SELECT ON ${db.schema}.${table} FROM ${queueCatalog}`);
     try {
       const {role,actual}=await db.transaction(async tx=>{
