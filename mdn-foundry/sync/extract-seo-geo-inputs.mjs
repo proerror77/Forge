@@ -24,15 +24,18 @@
  *        corrupting or fabricating `lastCrawlAt`) and records structured counters + warnings.
  *     3. `/hyperframes/*` and unregistered leaked URLs remain strictly isolated (`inSitemap=false`,
  *        excluded from URL Inspection, never promoted to `indexed`, zero TSP refs).
- *   - Extracts website-inquiry CRM funnel attribution links from read-only Opportunity /
- *     Evidence records, writing header-only 0-row mdn_crm_funnel_link.csv cleanly when none exist.
+ *   - Extracts website-inquiry CRM funnel attribution links from read-only Feishu Bitable
+ *     table 「网站询盘 Website Inquiries」 (`tblr1YajEUwf6sRA`, projecting strictly non-PII
+ *     attribution fields only and degrading gracefully if credentials/CLI/API are unavailable)
+ *     plus read-only Gateway Opportunity / Evidence / GrowthHypothesis snapshots, writing
+ *     deterministic 17-column `mdn_crm_funnel_link.csv` (or header-only 0-row CSV when none exist).
  *   - Writes all 3 CSVs and sidecar status JSON atomically (temp file + rename) into
  *     $MDN_COMPANY_PIPELINE_INPUTS_DIR (default ~/.mdn-company/pipeline-inputs/).
  */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -47,6 +50,8 @@ const GSC_API_BASE = 'https://www.googleapis.com/webmasters/v3';
 const GSC_URL_INSPECTION_ENDPOINT = 'https://searchconsole.googleapis.com/v1/urlInspection/index:inspect';
 const DEFAULT_SITE_URL = 'https://www.mandonothing.com/';
 const DEFAULT_WEBSITE_REPO_DIR = join(homedir(), 'Documents', 'mandonothingpage');
+const DEFAULT_SEO_CRM_CONFIG_PATH = join(homedir(), '.config', 'mandonothing', 'seo-crm.json');
+const DEFAULT_FEISHU_OPENAPI_BASE = 'https://open.feishu.cn/open-apis';
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_URL_INSPECTION_CONCURRENCY = 4;
@@ -56,6 +61,41 @@ const DEFAULT_URL_INSPECTION_RETRY_BASE_MS = 1_000;
 const DEFAULT_URL_INSPECTION_RETRY_MAX_MS = 5_000;
 const DEFAULT_URL_INSPECTION_BUDGET_MS = 240_000;
 const MAX_URL_INSPECTION_WARNINGS = 10;
+
+export const DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID = 'tblr1YajEUwf6sRA';
+
+export const FEISHU_WEBSITE_INQUIRY_FIELDS = Object.freeze({
+  inquiryId: Object.freeze({ fieldId: 'fldlvMldZR', names: Object.freeze(['咨询编号', 'inquiryId']) }),
+  receivedAt: Object.freeze({ fieldId: 'fld5reTCuW', names: Object.freeze(['接收时间', 'receivedAt', 'submittedAt']) }),
+  landingPagePath: Object.freeze({ fieldId: 'fldYd1Rrqb', names: Object.freeze(['首次着陆页', 'landingPagePath', 'landingPath']) }),
+  opportunity: Object.freeze({ fieldId: 'fldLcf3KIi', names: Object.freeze(['关联机会', 'opportunity', 'matchedOpportunity']) }),
+  isTest: Object.freeze({ fieldId: 'fldKy6Nu4F', names: Object.freeze(['测试记录', 'isTest', 'test']) }),
+  utmSource: Object.freeze({ fieldId: 'fld2TR8dp3', names: Object.freeze(['UTM Source', 'utmSource']) }),
+  utmMedium: Object.freeze({ fieldId: 'fld0w9fahC', names: Object.freeze(['UTM Medium', 'utmMedium']) }),
+  utmCampaign: Object.freeze({ fieldId: 'fldU73dooH', names: Object.freeze(['UTM Campaign', 'utmCampaign']) }),
+  submitPagePath: Object.freeze({ fieldId: 'fldfexmWLy', names: Object.freeze(['提交页面', 'submitPagePath']) }),
+  attributionScope: Object.freeze({ fieldId: 'fldK6mDciS', names: Object.freeze(['归因范围', 'attributionScope', 'scope']) }),
+  channel: Object.freeze({ fieldId: 'fldQHLtIYk', names: Object.freeze(['渠道', 'channel']) }),
+  source: Object.freeze({ fieldId: 'fldIzE6Yr7', names: Object.freeze(['来源', 'source']) }),
+  referrerDomain: Object.freeze({ fieldId: 'fldlkLryyX', names: Object.freeze(['来源域名', 'referrerDomain']) }),
+  locale: Object.freeze({ fieldId: 'fld1GEpyEl', names: Object.freeze(['语言', 'locale']) }),
+});
+
+// Strictly non-PII attribution allowlist — NEVER project email/phone/name/company/requirement fields.
+export const FEISHU_WEBSITE_INQUIRY_SAFE_FIELD_IDS = Object.freeze(
+  Object.values(FEISHU_WEBSITE_INQUIRY_FIELDS).map(f => f.fieldId),
+);
+
+export const ACTIVE_GROWTH_HYPOTHESIS_STAGES = Object.freeze([
+  'identified',
+  'evidence_ready',
+  'pr_opened',
+  'pr_merged',
+  'deployed',
+  'recrawled',
+  'observing',
+]);
+const ACTIVE_GROWTH_HYPOTHESIS_STAGE_SET = new Set(ACTIVE_GROWTH_HYPOTHESIS_STAGES);
 
 export const VALID_WEBPAGE_INDEX_STATUSES = Object.freeze([
   'indexed',
@@ -1524,13 +1564,981 @@ export async function extractGscSync({
   };
 }
 
+const PII_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const PII_CN_MOBILE_RE = /(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])/g;
+const PII_INTL_PHONE_RE = /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9-])/g;
+const PII_IM_ID_RE = /\b(?:wxid_[A-Za-z0-9_-]+|ou_[A-Za-z0-9_-]+|oc_[A-Za-z0-9_-]+)\b/g;
+const TEST_INQUIRY_PATTERN = /\btest\b|测试单|inq_test/i;
+
+function scrubPiiText(raw, maxLen = 200) {
+  if (raw === null || raw === undefined) return '';
+  let text = String(raw);
+  text = text.replace(PII_EMAIL_RE, '[REDACTED]');
+  text = text.replace(PII_CN_MOBILE_RE, '[REDACTED]');
+  text = text.replace(PII_INTL_PHONE_RE, '[REDACTED]');
+  text = text.replace(PII_IM_ID_RE, '[REDACTED]');
+  text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return maxLen > 0 ? text.slice(0, maxLen) : text;
+}
+
+function extractBitableText(raw, { preferLink = false } = {}) {
+  if (raw === null || raw === undefined) return '';
+  if (typeof raw === 'string') return raw.trim();
+  if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw).trim();
+  if (Array.isArray(raw)) {
+    const parts = [];
+    for (const item of raw) {
+      if (item === null || item === undefined) continue;
+      if (typeof item === 'string') {
+        parts.push(item);
+      } else if (typeof item === 'number' || typeof item === 'boolean') {
+        parts.push(String(item));
+      } else if (typeof item === 'object') {
+        const piece = preferLink
+          ? (item.link ?? item.url ?? item.text ?? item.value ?? '')
+          : (item.text ?? item.value ?? item.name ?? item.link ?? '');
+        if (piece !== null && piece !== undefined && String(piece).length > 0) {
+          parts.push(String(piece));
+        }
+      }
+    }
+    return parts.join('').trim();
+  }
+  if (typeof raw === 'object') {
+    const val = preferLink
+      ? (raw.link ?? raw.url ?? raw.text ?? raw.value ?? '')
+      : (raw.text ?? raw.value ?? raw.name ?? raw.link ?? '');
+    return val === null || val === undefined ? '' : String(val).trim();
+  }
+  return '';
+}
+
+function extractBitableBoolean(raw) {
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true;
+    if (lower === 'false' || lower === '0' || lower === 'no' || lower === '') return false;
+  }
+  return false;
+}
+
+function extractBitableLinkedRecordIds(raw) {
+  const out = [];
+  const pushId = candidate => {
+    if (typeof candidate !== 'string') return;
+    const trimmed = candidate.trim();
+    if (/^(?:rec[A-Za-z0-9]+|opp-[A-Za-z0-9._-]+)$/.test(trimmed)) {
+      out.push(trimmed);
+    }
+  };
+  const visit = val => {
+    if (val === null || val === undefined) return;
+    if (typeof val === 'string') {
+      pushId(val);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (const item of val) visit(item);
+      return;
+    }
+    if (typeof val === 'object') {
+      if (typeof val.id === 'string') pushId(val.id);
+      if (typeof val.record_id === 'string') pushId(val.record_id);
+      if (Array.isArray(val.record_ids)) {
+        for (const id of val.record_ids) pushId(id);
+      }
+      if (Array.isArray(val.link_record_ids)) {
+        for (const id of val.link_record_ids) pushId(id);
+      }
+    }
+  };
+  visit(raw);
+  return [...new Set(out)];
+}
+
+function normalizeFeishuTimestampUtc(raw) {
+  if (raw === null || raw === undefined || raw === '') return '';
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e11 ? raw * 1000 : raw;
+    const dt = new Date(ms);
+    return Number.isFinite(dt.getTime()) ? dt.toISOString() : '';
+  }
+  const str = extractBitableText(raw);
+  if (!str) return '';
+  if (/^\d{10,13}$/.test(str)) {
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const ms = str.length === 10 ? num * 1000 : num;
+    const dt = new Date(ms);
+    return Number.isFinite(dt.getTime()) ? dt.toISOString() : '';
+  }
+  const iso = parseValidIsoTimestamp(str);
+  if (iso) {
+    const dt = new Date(iso);
+    return Number.isFinite(dt.getTime()) ? dt.toISOString() : '';
+  }
+  return '';
+}
+
+function normalizePagePath(raw, { defaultPath = '/', registeredPaths = null } = {}) {
+  const extracted = extractBitableText(raw, { preferLink: true });
+  if (!extracted) return defaultPath;
+  let pathname = extracted;
+  if (/^https?:\/\//i.test(extracted)) {
+    try {
+      pathname = new URL(extracted).pathname || '/';
+    } catch {
+      pathname = extracted;
+    }
+  } else {
+    pathname = extracted.split(/[?#]/)[0];
+  }
+  pathname = scrubPiiText(pathname, 300);
+  if (!pathname) return defaultPath;
+  if (!pathname.startsWith('/')) pathname = `/${pathname}`;
+  pathname = pathname.replace(/\/{2,}/g, '/');
+  if (registeredPaths instanceof Set) {
+    if (registeredPaths.has(pathname)) return pathname;
+    if (pathname !== '/' && !pathname.endsWith('/') && registeredPaths.has(`${pathname}/`)) {
+      return `${pathname}/`;
+    }
+    if (pathname !== '/' && pathname.endsWith('/') && registeredPaths.has(pathname.slice(0, -1))) {
+      return pathname.slice(0, -1);
+    }
+  }
+  return pathname;
+}
+
+function normalizeReferrerDomain(raw) {
+  const extracted = extractBitableText(raw, { preferLink: true });
+  if (!extracted) return null;
+  if (/^https?:\/\//i.test(extracted)) {
+    try {
+      const host = new URL(extracted).hostname.toLowerCase().trim();
+      return host ? scrubPiiText(host, 160) : null;
+    } catch {
+      // fall through
+    }
+  }
+  const stripped = extracted.split(/[/?#]/)[0].trim().toLowerCase();
+  const scrubbed = scrubPiiText(stripped, 160);
+  return scrubbed || null;
+}
+
+function sanitizeAttributionValue(raw, maxLen = 160) {
+  const text = scrubPiiText(extractBitableText(raw), maxLen);
+  return text || null;
+}
+
+function readBitableField(fieldsObj, fieldKey, customFieldIds = null) {
+  if (!fieldsObj || typeof fieldsObj !== 'object') return undefined;
+  const spec = FEISHU_WEBSITE_INQUIRY_FIELDS[fieldKey];
+  if (!spec) return undefined;
+  const customId = customFieldIds?.[fieldKey];
+  const candidateKeys = [
+    ...(customId ? [customId] : []),
+    spec.fieldId,
+    ...spec.names,
+  ];
+  for (const key of candidateKeys) {
+    if (Object.hasOwn(fieldsObj, key) && fieldsObj[key] !== undefined) {
+      return fieldsObj[key];
+    }
+  }
+  return undefined;
+}
+
+function projectSafeFeishuFields(rawFields, fieldIds) {
+  const projected = {};
+  if (!rawFields || typeof rawFields !== 'object') return projected;
+  for (const key of Object.keys(FEISHU_WEBSITE_INQUIRY_FIELDS)) {
+    const val = readBitableField(rawFields, key, fieldIds);
+    if (val !== undefined) {
+      const targetId = fieldIds?.[key] || FEISHU_WEBSITE_INQUIRY_FIELDS[key].fieldId;
+      projected[targetId] = val;
+    }
+  }
+  return projected;
+}
+
+function buildEffectiveFieldIds(seoCrmFields = null, overrideFieldIds = null) {
+  const mapping = Object.fromEntries(
+    Object.entries(FEISHU_WEBSITE_INQUIRY_FIELDS).map(([k, v]) => [k, v.fieldId]),
+  );
+  const seoCrmKeyMap = {
+    id: 'inquiryId',
+    receivedAt: 'receivedAt',
+    landingPath: 'landingPagePath',
+    opportunity: 'opportunity',
+    test: 'isTest',
+    channel: 'channel',
+    source: 'source',
+    scope: 'attributionScope',
+    utmSource: 'utmSource',
+    utmMedium: 'utmMedium',
+    utmCampaign: 'utmCampaign',
+    submitPagePath: 'submitPagePath',
+    referrerDomain: 'referrerDomain',
+    locale: 'locale',
+  };
+  if (seoCrmFields && typeof seoCrmFields === 'object') {
+    for (const [crmKey, fieldSpec] of Object.entries(seoCrmFields)) {
+      const targetKey = seoCrmKeyMap[crmKey];
+      const fldId = typeof fieldSpec === 'string' ? fieldSpec : fieldSpec?.id;
+      if (targetKey && typeof fldId === 'string' && /^fld\w+$/.test(fldId)) {
+        mapping[targetKey] = fldId;
+      }
+    }
+  }
+  if (overrideFieldIds && typeof overrideFieldIds === 'object') {
+    for (const [k, fldId] of Object.entries(overrideFieldIds)) {
+      if (Object.hasOwn(mapping, k) && typeof fldId === 'string' && /^fld\w+$/.test(fldId)) {
+        mapping[k] = fldId;
+      }
+    }
+  }
+  return mapping;
+}
+
+export function loadFeishuWebsiteInquiriesConfig({
+  websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
+  seoCrmConfigPath = undefined,
+  feishuConfigOverride = undefined,
+  env = process.env,
+} = {}) {
+  if (feishuConfigOverride === null) {
+    return {
+      configured: false,
+      reason: 'disabled_by_override',
+      warning: null,
+      tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+      configPath: null,
+    };
+  }
+
+  let resolvedConfigPath = null;
+  if (seoCrmConfigPath === null) {
+    resolvedConfigPath = null;
+  } else if (typeof seoCrmConfigPath === 'string' && seoCrmConfigPath.trim()) {
+    resolvedConfigPath = resolve(seoCrmConfigPath.trim());
+  } else if (typeof env?.MDN_SEO_CRM_CONFIG_PATH === 'string' && env.MDN_SEO_CRM_CONFIG_PATH.trim()) {
+    resolvedConfigPath = resolve(env.MDN_SEO_CRM_CONFIG_PATH.trim());
+  } else {
+    const watchwordsPath = join(websiteRepoDir, 'data', 'seo', 'watchwords.json');
+    if (existsSync(watchwordsPath)) {
+      try {
+        const ww = JSON.parse(readFileSync(watchwordsPath, 'utf8'));
+        if (typeof ww?.businessReporting?.configFile === 'string' && ww.businessReporting.configFile.trim()) {
+          resolvedConfigPath = resolve(ww.businessReporting.configFile.trim());
+        }
+      } catch {
+        // Ignore unreadable watchwords.json; fall back to default config path
+      }
+    }
+    if (!resolvedConfigPath) {
+      resolvedConfigPath = DEFAULT_SEO_CRM_CONFIG_PATH;
+    }
+  }
+
+  let fileCfg = {};
+  let configWarning = null;
+  if (resolvedConfigPath && existsSync(resolvedConfigPath)) {
+    try {
+      fileCfg = JSON.parse(readFileSync(resolvedConfigPath, 'utf8')) ?? {};
+    } catch (err) {
+      configWarning = `Invalid seo-crm.json (${sanitizeErrorMessage(err)})`;
+      fileCfg = {};
+    }
+  }
+
+  const override = feishuConfigOverride && typeof feishuConfigOverride === 'object' ? feishuConfigOverride : {};
+  const appToken = String(
+    override.appToken
+      ?? override.baseToken
+      ?? env?.FEISHU_WEBSITE_INQUIRIES_APP_TOKEN
+      ?? env?.FEISHU_BITABLE_APP_TOKEN
+      ?? fileCfg.baseToken
+      ?? '',
+  ).trim();
+  const tableId = String(
+    override.tableId
+      ?? env?.FEISHU_WEBSITE_INQUIRIES_TABLE_ID
+      ?? fileCfg?.inquiries?.tableId
+      ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+  ).trim() || DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID;
+  const appId = String(override.appId ?? env?.FEISHU_APP_ID ?? '').trim();
+  const appSecret = String(override.appSecret ?? env?.FEISHU_APP_SECRET ?? '').trim();
+  const accessToken = String(override.accessToken ?? env?.FEISHU_TENANT_ACCESS_TOKEN ?? '').trim();
+  const openApiBase = String(
+    override.openApiBase ?? env?.FEISHU_OPENAPI_BASE ?? DEFAULT_FEISHU_OPENAPI_BASE,
+  ).trim().replace(/\/+$/, '');
+  const larkCliPath = String(override.larkCliPath ?? env?.MDN_LARK_CLI_PATH ?? 'lark-cli').trim() || 'lark-cli';
+  const transport = override.transport ?? null;
+  const fieldIds = buildEffectiveFieldIds(fileCfg?.inquiries?.fields, override.fieldIds);
+  const safeFieldIds = [...new Set(Object.values(fieldIds))];
+
+  if (!appToken) {
+    return {
+      configured: false,
+      reason: configWarning ? 'config_invalid' : 'not_configured',
+      warning: configWarning,
+      tableId,
+      fieldIds,
+      safeFieldIds,
+      configPath: resolvedConfigPath,
+    };
+  }
+
+  return {
+    configured: true,
+    appToken,
+    tableId,
+    appId,
+    appSecret,
+    accessToken,
+    openApiBase,
+    larkCliPath,
+    transport,
+    fieldIds,
+    safeFieldIds,
+    configPath: resolvedConfigPath,
+  };
+}
+
+function defaultLarkCliRunner(larkCliPath, args, cwd, timeoutMs) {
+  const res = spawnSync(larkCliPath, args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: Math.max(5_000, timeoutMs),
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  if (res.error) {
+    const code = res.error.code || 'SPAWN_ERROR';
+    throw new Error(`lark-cli unavailable (${code})`);
+  }
+  if (res.status !== 0) {
+    // CLI stderr/stdout may contain sensitive context; never echo raw output.
+    throw new Error(`lark-cli base +record-list exited with code ${res.status}`);
+  }
+  return { ok: true };
+}
+
+function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
+  larkCliRunner = null,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+} = {}) {
+  const scratchDir = mkdtempSync(join(tmpdir(), 'mdn-feishu-inquiries-'));
+  try {
+    chmodSync(scratchDir, 0o700);
+    const runner = larkCliRunner
+      ?? ((args, cwd) => defaultLarkCliRunner(config.larkCliPath, args, cwd, Math.max(timeoutMs, 30_000)));
+    const safeIdSet = new Set(config.safeFieldIds);
+    const records = [];
+    let offset = 0;
+    let firstRev = null;
+    let pagesFetched = 0;
+
+    for (let page = 0; page < 50; page += 1) {
+      const filename = `inquiries-${page}.ndjson`;
+      const args = [
+        'base', '+record-list',
+        '--base-token', config.appToken,
+        '--table-id', config.tableId,
+        '--format', 'ndjson',
+        '--output', filename,
+        '--offset', String(offset),
+        '--limit', '2000',
+        '--as', 'user',
+        ...config.safeFieldIds.flatMap(id => ['--field-id', id]),
+      ];
+      runner(args, scratchDir);
+
+      const manifestPath = join(scratchDir, filename.replace(/\.ndjson$/, '.manifest.json'));
+      const dataPath = join(scratchDir, filename);
+      if (!existsSync(manifestPath) || !existsSync(dataPath)) {
+        throw new Error('lark-cli NDJSON export manifest or data file missing');
+      }
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (
+        manifest.base_token !== config.appToken ||
+        manifest.table_id !== config.tableId ||
+        typeof manifest.has_more !== 'boolean'
+      ) {
+        throw new Error('Feishu Bitable export manifest metadata mismatch');
+      }
+      if (firstRev === null && manifest.rev !== undefined) {
+        firstRev = manifest.rev;
+      } else if (firstRev !== null && manifest.rev !== undefined && manifest.rev !== firstRev) {
+        throw new Error('Feishu Bitable snapshot revision changed during pagination');
+      }
+
+      const rawLines = readFileSync(dataPath, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map(line => JSON.parse(line));
+      if (Number.isInteger(manifest.records_count) && manifest.records_count !== rawLines.length) {
+        throw new Error('Feishu Bitable export row count mismatch');
+      }
+
+      const colNameToSafeFieldId = new Map();
+      for (const [colName, colMeta] of Object.entries(manifest.columns ?? {})) {
+        const fid = colMeta?.field_id;
+        if (typeof fid === 'string' && safeIdSet.has(fid)) {
+          colNameToSafeFieldId.set(colName, fid);
+        }
+      }
+
+      for (const rawRow of rawLines) {
+        const recordId = typeof rawRow?.record_id === 'string' ? rawRow.record_id : '';
+        const fields = {};
+        for (const [colName, fieldId] of colNameToSafeFieldId.entries()) {
+          if (Object.hasOwn(rawRow, colName)) {
+            fields[fieldId] = rawRow[colName];
+          }
+        }
+        // Fallback when manifest.columns is minimal (e.g. unit tests passing direct field IDs or Chinese names)
+        if (colNameToSafeFieldId.size === 0) {
+          Object.assign(fields, projectSafeFeishuFields(rawRow, config.fieldIds));
+        }
+        records.push({
+          record_id: recordId,
+          fields,
+        });
+      }
+
+      pagesFetched += 1;
+      if (manifest.has_more === false) break;
+      if (!Number.isInteger(manifest.next_offset) || manifest.next_offset <= offset) {
+        throw new Error('Feishu Bitable pagination incomplete (invalid next_offset)');
+      }
+      offset = manifest.next_offset;
+    }
+
+    return {
+      status: 'measured',
+      transport: 'lark_cli',
+      tableId: config.tableId,
+      fieldIds: config.fieldIds,
+      warning: null,
+      records,
+      stats: {
+        recordsFetched: records.length,
+        pagesFetched,
+      },
+    };
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+}
+
+async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+} = {}) {
+  let token = config.accessToken;
+  const secretsToScrub = [config.appSecret, config.accessToken].filter(Boolean);
+  const scrub = err => {
+    let msg = err instanceof Error ? err.message : String(err ?? 'unknown error');
+    for (const secret of secretsToScrub) {
+      msg = sanitizeSecret(msg, secret);
+    }
+    return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'Feishu OpenAPI request failed';
+  };
+
+  try {
+    if (!token) {
+      if (!config.appId || !config.appSecret) {
+        return {
+          status: 'unavailable',
+          transport: 'openapi',
+          tableId: config.tableId,
+          warning: 'Feishu OpenAPI credentials unavailable (missing FEISHU_APP_ID/FEISHU_APP_SECRET)',
+          records: [],
+          stats: { recordsFetched: 0, pagesFetched: 0 },
+        };
+      }
+      const authRes = await fetcher(`${config.openApiBase}/auth/v3/tenant_access_token/internal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ app_id: config.appId, app_secret: config.appSecret }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const authText = await authRes.text();
+      let authJson = {};
+      try {
+        authJson = authText ? JSON.parse(authText) : {};
+      } catch {
+        authJson = {};
+      }
+      if (!authRes.ok || authJson.code !== 0 || !authJson.tenant_access_token) {
+        throw new Error(`Feishu auth failed (HTTP ${authRes.status}, code ${authJson.code ?? 'unknown'})`);
+      }
+      token = String(authJson.tenant_access_token).trim();
+      secretsToScrub.push(token);
+    }
+
+    const records = [];
+    let pageToken = '';
+    let pagesFetched = 0;
+    for (let page = 0; page < 50; page += 1) {
+      const qs = new URLSearchParams({
+        page_size: '500',
+        automatic_fields: 'true',
+      });
+      if (pageToken) qs.set('page_token', pageToken);
+      const url = `${config.openApiBase}/bitable/v1/apps/${encodeURIComponent(config.appToken)}/tables/${encodeURIComponent(config.tableId)}/records?${qs.toString()}`;
+      const res = await fetcher(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await res.text();
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = {};
+      }
+      if (!res.ok || (data.code !== undefined && data.code !== 0)) {
+        throw new Error(`Feishu Bitable records read failed (HTTP ${res.status}, code ${data.code ?? 'unknown'})`);
+      }
+      const items = Array.isArray(data?.data?.items) ? data.data.items : [];
+      for (const item of items) {
+        records.push({
+          record_id: typeof item?.record_id === 'string' ? item.record_id : '',
+          created_time: item?.created_time ?? null,
+          last_modified_time: item?.last_modified_time ?? null,
+          // Strictly strip all non-allowlisted / PII columns immediately upon receipt
+          fields: projectSafeFeishuFields(item?.fields ?? {}, config.fieldIds),
+        });
+      }
+      pagesFetched += 1;
+      if (!data?.data?.has_more || !data?.data?.page_token) break;
+      pageToken = String(data.data.page_token);
+    }
+
+    return {
+      status: 'measured',
+      transport: 'openapi',
+      tableId: config.tableId,
+      fieldIds: config.fieldIds,
+      warning: null,
+      records,
+      stats: {
+        recordsFetched: records.length,
+        pagesFetched,
+      },
+    };
+  } catch (err) {
+    return {
+      status: 'unavailable',
+      transport: 'openapi',
+      tableId: config.tableId,
+      fieldIds: config.fieldIds,
+      warning: scrub(err),
+      records: [],
+      stats: { recordsFetched: 0, pagesFetched: 0 },
+    };
+  }
+}
+
+export async function fetchFeishuWebsiteInquiries({
+  websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
+  seoCrmConfigPath = undefined,
+  feishuConfigOverride = undefined,
+  skipFeishuInquiries = false,
+  feishuInquiriesFetcher = null,
+  larkCliRunner = null,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  env = process.env,
+} = {}) {
+  if (skipFeishuInquiries) {
+    return {
+      status: 'skipped',
+      transport: null,
+      tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+      warning: 'Skipped via --skip-feishu-inquiries',
+      records: [],
+      stats: { recordsFetched: 0, pagesFetched: 0 },
+    };
+  }
+
+  const config = loadFeishuWebsiteInquiriesConfig({
+    websiteRepoDir,
+    seoCrmConfigPath,
+    feishuConfigOverride,
+    env,
+  });
+
+  if (typeof feishuInquiriesFetcher === 'function') {
+    try {
+      const injected = await feishuInquiriesFetcher(config);
+      if (Array.isArray(injected)) {
+        return {
+          status: 'measured',
+          transport: 'injected',
+          tableId: config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+          fieldIds: config.fieldIds,
+          warning: null,
+          records: injected,
+          stats: { recordsFetched: injected.length, pagesFetched: 1 },
+        };
+      }
+      const recs = Array.isArray(injected?.records) ? injected.records : [];
+      return {
+        status: injected?.status ?? 'measured',
+        transport: injected?.transport ?? 'injected',
+        tableId: injected?.tableId ?? config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+        fieldIds: injected?.fieldIds ?? config.fieldIds,
+        warning: injected?.warning ?? null,
+        records: recs,
+        stats: {
+          recordsFetched: injected?.stats?.recordsFetched ?? recs.length,
+          pagesFetched: injected?.stats?.pagesFetched ?? 1,
+        },
+      };
+    } catch (err) {
+      return {
+        status: 'error',
+        transport: 'injected',
+        tableId: config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+        fieldIds: config.fieldIds,
+        warning: sanitizeSecret(err, config.appSecret || config.accessToken || ''),
+        records: [],
+        stats: { recordsFetched: 0, pagesFetched: 0 },
+      };
+    }
+  }
+
+  if (!config.configured) {
+    return {
+      status: config.warning ? 'error' : 'not_configured',
+      transport: null,
+      tableId: config.tableId,
+      fieldIds: config.fieldIds,
+      warning: config.warning,
+      records: [],
+      stats: { recordsFetched: 0, pagesFetched: 0 },
+    };
+  }
+
+  const useOpenApi =
+    config.transport === 'openapi' ||
+    (!config.transport && Boolean(config.accessToken || (config.appId && config.appSecret)));
+
+  if (useOpenApi) {
+    return fetchFeishuWebsiteInquiriesViaOpenApi(config, { fetcher, timeoutMs });
+  }
+
+  try {
+    return fetchFeishuWebsiteInquiriesViaLarkCli(config, { larkCliRunner, timeoutMs });
+  } catch (err) {
+    return {
+      status: 'unavailable',
+      transport: 'lark_cli',
+      tableId: config.tableId,
+      fieldIds: config.fieldIds,
+      warning: sanitizeErrorMessage(err),
+      records: [],
+      stats: { recordsFetched: 0, pagesFetched: 0 },
+    };
+  }
+}
+
+function buildOpportunityLookup(existingOpportunities = []) {
+  const oppById = new Map();
+  const oppByRecordId = new Map();
+  for (const oppRow of existingOpportunities) {
+    const p = oppRow?.properties ?? oppRow;
+    const oppId = String(oppRow?.ref?.id ?? p?.id ?? '').trim();
+    if (!oppId) continue;
+    oppById.set(oppId, p);
+
+    const idCanonMatch = /^opp-opp_(rec[A-Za-z0-9]+)$/.exec(oppId);
+    if (idCanonMatch) {
+      oppByRecordId.set(idCanonMatch[1], oppId);
+    }
+    const idDirectMatch = /^opp-(rec[A-Za-z0-9]+)$/.exec(oppId);
+    if (idDirectMatch && !oppByRecordId.has(idDirectMatch[1])) {
+      oppByRecordId.set(idDirectMatch[1], oppId);
+    }
+    const srcId = String(p?.sourceId ?? '').trim();
+    const srcCanonMatch = /^opp_(rec[A-Za-z0-9]+)$/.exec(srcId);
+    if (srcCanonMatch && !oppByRecordId.has(srcCanonMatch[1])) {
+      oppByRecordId.set(srcCanonMatch[1], oppId);
+    }
+    if (/^rec[A-Za-z0-9]+$/.test(srcId) && !oppByRecordId.has(srcId)) {
+      oppByRecordId.set(srcId, oppId);
+    }
+    const feishuRecId = String(p?.feishuRecordId ?? '').trim();
+    if (/^rec[A-Za-z0-9]+$/.test(feishuRecId) && !oppByRecordId.has(feishuRecId)) {
+      oppByRecordId.set(feishuRecId, oppId);
+    }
+  }
+  return { oppById, oppByRecordId };
+}
+
+function resolveLinkedOpportunityId(rawOpportunity, oppLookup) {
+  const linkedIds = extractBitableLinkedRecordIds(rawOpportunity);
+  if (linkedIds.length === 0) return '';
+  const sorted = [...linkedIds].sort((a, b) => a.localeCompare(b));
+  // Prefer an exact match against existingOpportunities (opp-opp_<rec>, opp-<rec>, or sourceId/feishuRecordId)
+  for (const recId of sorted) {
+    if (recId.startsWith('opp-') && oppLookup.oppById.has(recId)) return recId;
+    if (oppLookup.oppById.has(`opp-opp_${recId}`)) return `opp-opp_${recId}`;
+    if (oppLookup.oppById.has(`opp-${recId}`)) return `opp-${recId}`;
+    if (oppLookup.oppByRecordId.has(recId)) return oppLookup.oppByRecordId.get(recId);
+  }
+  const primary = sorted[0];
+  if (primary.startsWith('opp-')) return primary;
+  // Canonical MDNCompany CRM Opportunity ID format (sync-crm-state.mjs:481, CRM-MAPPING-SPEC.md:70)
+  return `opp-opp_${primary}`;
+}
+
+function buildActiveHypothesesByPath({
+  existingWebPages = [],
+  existingHypotheses = [],
+  hypothesisTargetPathsById = null,
+} = {}) {
+  const pagePathById = new Map();
+  for (const row of existingWebPages) {
+    const p = row?.properties ?? row;
+    const id = String(row?.ref?.id ?? p?.id ?? '').trim();
+    const path = String(p?.path ?? '').trim();
+    if (id && path) pagePathById.set(id, path);
+  }
+
+  const targetPathsLookup = new Map();
+  if (hypothesisTargetPathsById instanceof Map) {
+    for (const [k, v] of hypothesisTargetPathsById.entries()) {
+      targetPathsLookup.set(k, Array.isArray(v) ? v : [v]);
+    }
+  } else if (hypothesisTargetPathsById && typeof hypothesisTargetPathsById === 'object') {
+    for (const [k, v] of Object.entries(hypothesisTargetPathsById)) {
+      targetPathsLookup.set(k, Array.isArray(v) ? v : [v]);
+    }
+  }
+
+  const byPath = new Map();
+  for (const hyp of existingHypotheses) {
+    const p = hyp?.properties ?? hyp;
+    const hypId = String(hyp?.ref?.id ?? p?.id ?? '').trim();
+    if (!hypId) continue;
+    const stage = String(p?.stage ?? '').trim().toLowerCase();
+    if (stage && !ACTIVE_GROWTH_HYPOTHESIS_STAGE_SET.has(stage)) continue;
+
+    const candidatePaths = new Set();
+    for (const mapped of targetPathsLookup.get(hypId) ?? []) {
+      if (typeof mapped === 'string' && mapped.trim()) candidatePaths.add(mapped.trim());
+    }
+    for (const inlinePath of [hyp?.targetPagePath, p?.targetPagePath, hyp?.landingPagePath, p?.landingPagePath]) {
+      if (typeof inlinePath === 'string' && inlinePath.trim()) candidatePaths.add(inlinePath.trim());
+    }
+    for (const targetPageId of [hyp?.targetPageId, p?.targetPageId, hyp?.targetPage?.id, p?.targetPage?.id]) {
+      const resolvedPath = targetPageId ? pagePathById.get(String(targetPageId).trim()) : null;
+      if (resolvedPath) candidatePaths.add(resolvedPath);
+    }
+
+    for (const path of candidatePaths) {
+      if (!byPath.has(path)) byPath.set(path, []);
+      byPath.get(path).push(hypId);
+    }
+  }
+
+  for (const [path, ids] of byPath.entries()) {
+    byPath.set(path, [...new Set(ids)].sort((a, b) => a.localeCompare(b)));
+  }
+  return byPath;
+}
+
+async function resolveActiveHypothesisTargetPaths({
+  gatewayUrl,
+  token,
+  existingWebPages = [],
+  existingHypotheses = [],
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  concurrency = 4,
+} = {}) {
+  const result = new Map();
+  if (!gatewayUrl || !token || !Array.isArray(existingHypotheses) || existingHypotheses.length === 0) {
+    return result;
+  }
+  const pagePathById = new Map();
+  for (const row of existingWebPages) {
+    const p = row?.properties ?? row;
+    const id = String(row?.ref?.id ?? p?.id ?? '').trim();
+    const path = String(p?.path ?? '').trim();
+    if (id && path) pagePathById.set(id, path);
+  }
+  const activeHypIds = existingHypotheses
+    .map(h => ({ id: String(h?.ref?.id ?? h?.properties?.id ?? h?.id ?? '').trim(), stage: String(h?.properties?.stage ?? h?.stage ?? '').trim().toLowerCase() }))
+    .filter(h => h.id && (!h.stage || ACTIVE_GROWTH_HYPOTHESIS_STAGE_SET.has(h.stage)))
+    .map(h => h.id);
+  if (activeHypIds.length === 0) return result;
+
+  const base = gatewayUrl.replace(/\/+$/, '');
+  await mapWithConcurrency(activeHypIds, concurrency, async hypId => {
+    try {
+      const res = await fetcher(`${base}/ontology/services/follow_links`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          object: { type: 'GrowthHypothesis', id: hypId },
+          link: 'targetPage',
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const targets = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+      const paths = [];
+      for (const item of targets) {
+        const p = item?.properties ?? item;
+        const pageId = String(item?.ref?.id ?? p?.id ?? '').trim();
+        const resolvedPath = String(p?.path ?? pagePathById.get(pageId) ?? '').trim();
+        if (resolvedPath) paths.push(resolvedPath);
+      }
+      if (paths.length > 0) {
+        result.set(hypId, [...new Set(paths)].sort((a, b) => a.localeCompare(b)));
+      }
+    } catch {
+      // Non-fatal: follow_links is optional enrichment for hypothesisId attribution
+    }
+  });
+
+  return result;
+}
+
+export function mapFeishuWebsiteInquiryRecord(
+  record,
+  {
+    registeredPaths = new Set(),
+    oppLookup = { oppById: new Map(), oppByRecordId: new Map() },
+    activeHypothesesByPath = new Map(),
+    fieldIds = null,
+  } = {},
+) {
+  if (!record || typeof record !== 'object') return null;
+  const fieldsObj = record.fields && typeof record.fields === 'object' ? record.fields : record;
+  const recordId = String(record.record_id ?? record.recordId ?? '').trim();
+
+  const inquiryId = scrubPiiText(extractBitableText(readBitableField(fieldsObj, 'inquiryId', fieldIds)), 120);
+  const rawLanding = readBitableField(fieldsObj, 'landingPagePath', fieldIds);
+  const landingPagePath = normalizePagePath(rawLanding, { defaultPath: '/', registeredPaths });
+  const landingPageRegistered = Boolean(landingPagePath && registeredPaths.has(landingPagePath));
+
+  const occurredAt =
+    normalizeFeishuTimestampUtc(readBitableField(fieldsObj, 'receivedAt', fieldIds)) ||
+    normalizeFeishuTimestampUtc(record.created_time ?? record.createdTime);
+  const recordedAt =
+    normalizeFeishuTimestampUtc(record.last_modified_time ?? record.lastModifiedTime) ||
+    occurredAt;
+
+  const rawOpp = readBitableField(fieldsObj, 'opportunity', fieldIds);
+  const matchedOpportunityId = resolveLinkedOpportunityId(rawOpp, oppLookup);
+  const confirmationState = matchedOpportunityId ? 'confirmed' : 'provisional';
+
+  const rawIsTest = readBitableField(fieldsObj, 'isTest', fieldIds);
+  const isTest = extractBitableBoolean(rawIsTest) || TEST_INQUIRY_PATTERN.test(inquiryId);
+
+  const rawSubmitPage = readBitableField(fieldsObj, 'submitPagePath', fieldIds);
+  const submitPagePath = extractBitableText(rawSubmitPage, { preferLink: true })
+    ? normalizePagePath(rawSubmitPage, { defaultPath: '', registeredPaths })
+    : null;
+
+  const notesPayload = {
+    utmSource: sanitizeAttributionValue(readBitableField(fieldsObj, 'utmSource', fieldIds)),
+    utmMedium: sanitizeAttributionValue(readBitableField(fieldsObj, 'utmMedium', fieldIds)),
+    utmCampaign: sanitizeAttributionValue(readBitableField(fieldsObj, 'utmCampaign', fieldIds)),
+    submitPagePath: submitPagePath || null,
+    attributionScope: sanitizeAttributionValue(readBitableField(fieldsObj, 'attributionScope', fieldIds)),
+    channel: sanitizeAttributionValue(readBitableField(fieldsObj, 'channel', fieldIds)),
+    source: sanitizeAttributionValue(readBitableField(fieldsObj, 'source', fieldIds)),
+    referrerDomain: normalizeReferrerDomain(readBitableField(fieldsObj, 'referrerDomain', fieldIds)),
+    locale: sanitizeAttributionValue(readBitableField(fieldsObj, 'locale', fieldIds), 32),
+  };
+  const notes = JSON.stringify(notesPayload);
+
+  const hypothesisId = activeHypothesesByPath.get(landingPagePath)?.[0] ?? '';
+
+  const fallbackDigest = createHash('sha256')
+    .update(JSON.stringify([recordId, occurredAt, landingPagePath, notes]))
+    .digest('hex')
+    .slice(0, 12);
+  const safeIdSuffix = (inquiryId || recordId || fallbackDigest)
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || fallbackDigest;
+  // Prefix 'ev-funnel-' satisfies FIELD_AUTHORITY.Evidence writerByPrefix (GrowthFunnelAttributionSource)
+  // so ReconcileSourceLinks auto-reconciles EvidenceOpportunity natively.
+  const id = `ev-funnel-inq-${safeIdSuffix}`.slice(0, 200);
+  const name = `Website Inquiry Attribution: ${landingPagePath} (${inquiryId || recordId || fallbackDigest})`.slice(0, 500);
+  // 'outreach_activity' satisfies strict Evidence.kind enum in crm-and-outreach.mjs & Foundry model.parseObject.
+  const kind = 'outreach_activity';
+  const sourceRef = landingPagePath;
+  const sourceSystem = 'website_inquiry';
+  const sourceId = inquiryId;
+
+  const contentHash = createHash('sha256')
+    .update(JSON.stringify([
+      id,
+      name,
+      kind,
+      sourceRef,
+      occurredAt,
+      recordedAt,
+      sourceSystem,
+      sourceId,
+      confirmationState,
+      notes,
+      matchedOpportunityId,
+      inquiryId,
+      hypothesisId,
+      landingPagePath,
+      isTest,
+      landingPageRegistered,
+    ]))
+    .digest('hex')
+    .slice(0, 12);
+  const sourceVersion = `feishu-website-inquiries:${contentHash}`;
+
+  return {
+    row: {
+      id,
+      name,
+      kind,
+      sourceRef,
+      sourceVersion,
+      occurredAt,
+      recordedAt,
+      sourceSystem,
+      sourceId,
+      confirmationState,
+      notes,
+      matchedOpportunityId,
+      inquiryId,
+      hypothesisId,
+      landingPagePath,
+      isTest,
+      landingPageRegistered,
+    },
+    recordId,
+  };
+}
+
 function parseFunnelAttributionFromEvidence(ev) {
   const p = ev?.properties ?? ev;
   if (!p) return null;
   const sourceRef = String(p.sourceRef ?? '');
   const sourceSystem = String(p.sourceSystem ?? '');
   const isFunnelRef = sourceRef.startsWith('growth-funnel:') || sourceRef.startsWith('website-inquiry:');
-  const isFunnelSystem = ['pipe-mdn-crm-funnel-link', 'website_inquiry_crm', 'mandonothing_website'].includes(sourceSystem);
+  const isFunnelSystem = ['pipe-mdn-crm-funnel-link', 'website_inquiry', 'website_inquiry_crm', 'mandonothing_website'].includes(sourceSystem);
   if (!isFunnelRef && !isFunnelSystem) return null;
 
   let hypothesisId = '';
@@ -1539,6 +2547,8 @@ function parseFunnelAttributionFromEvidence(ev) {
   if (match) {
     hypothesisId = match[1];
     landingPagePath = match[2];
+  } else if (sourceSystem === 'website_inquiry' && sourceRef.startsWith('/')) {
+    landingPagePath = sourceRef.split(/[?#]/)[0];
   } else {
     const pathMatch = /(\/(?:zh\/)?(?:guides|services|ontology|practice|about|contact)\/[^\s,;)"]*)/.exec(String(p.notes ?? '') + ' ' + sourceRef);
     if (pathMatch) landingPagePath = pathMatch[1];
@@ -1552,7 +2562,7 @@ function parseFunnelAttributionFromEvidence(ev) {
     sourceVersion: p.sourceVersion ?? 'v1',
     occurredAt: p.occurredAt ?? p.recordedAt ?? '',
     recordedAt: p.recordedAt ?? p.occurredAt ?? '',
-    sourceSystem: 'pipe-mdn-crm-funnel-link',
+    sourceSystem: sourceSystem === 'website_inquiry' ? 'website_inquiry' : 'pipe-mdn-crm-funnel-link',
     sourceId: inquiryId || p.id,
     confirmationState: p.confirmationState ?? 'provisional',
     notes: p.notes ?? '',
@@ -1560,7 +2570,9 @@ function parseFunnelAttributionFromEvidence(ev) {
     inquiryId,
     hypothesisId,
     landingPagePath,
-    isTest: /\btest\b|测试单|inq_test/i.test(`${p.name ?? ''} ${inquiryId} ${p.notes ?? ''}`),
+    isTest: sourceSystem === 'website_inquiry'
+      ? TEST_INQUIRY_PATTERN.test(inquiryId)
+      : TEST_INQUIRY_PATTERN.test(`${p.name ?? ''} ${inquiryId} ${p.notes ?? ''}`),
   };
 }
 
@@ -1569,28 +2581,80 @@ export function extractCrmFunnelLinks({
   existingOpportunities = [],
   existingEvidences = [],
   existingHypotheses = [],
+  hypothesisTargetPathsById = null,
+  feishuInquiryRecords = [],
+  feishuFieldIds = null,
   now = new Date(),
 } = {}) {
   const registeredPaths = new Set(
     existingWebPages.map(r => (r?.properties ?? r)?.path).filter(Boolean),
   );
-  const oppById = new Map(
-    existingOpportunities.map(o => [o?.ref?.id ?? o?.properties?.id ?? o?.id, o?.properties ?? o]),
-  );
+  const oppLookup = buildOpportunityLookup(existingOpportunities);
+  const { oppById } = oppLookup;
+  const activeHypothesesByPath = buildActiveHypothesesByPath({
+    existingWebPages,
+    existingHypotheses,
+    hypothesisTargetPathsById,
+  });
   const activeHypIds = new Set(
     existingHypotheses.map(h => h?.ref?.id ?? h?.properties?.id ?? h?.id).filter(Boolean),
   );
 
   const rows = [];
   const seenInquiryIds = new Set();
+  const seenRowIds = new Set();
+  let feishuRowsEmitted = 0;
+  let feishuTestRowsEmitted = 0;
+  let feishuRealMatchedRowsEmitted = 0;
+  let feishuRealUnmatchedRowsEmitted = 0;
+  let feishuUnregisteredLandingRowsEmitted = 0;
 
-  // 1. Existing funnel/website-inquiry Evidence records with matchedOpportunityId
+  // 1. Upstream Feishu Website Inquiries (`tblr1YajEUwf6sRA`, highest precedence for full attribution)
+  const mappedFeishu = [];
+  for (const rec of Array.isArray(feishuInquiryRecords) ? feishuInquiryRecords : []) {
+    const mapped = mapFeishuWebsiteInquiryRecord(rec, {
+      registeredPaths,
+      oppLookup,
+      activeHypothesesByPath,
+      fieldIds: feishuFieldIds,
+    });
+    if (mapped) mappedFeishu.push(mapped);
+  }
+  // Deterministic deduplication ordering: newest occurredAt/recordedAt wins per inquiryId
+  mappedFeishu.sort((a, b) =>
+    String(b.row.occurredAt).localeCompare(String(a.row.occurredAt)) ||
+    String(b.row.recordedAt).localeCompare(String(a.row.recordedAt)) ||
+    String(a.row.id).localeCompare(String(b.row.id)) ||
+    String(a.recordId).localeCompare(String(b.recordId)),
+  );
+  for (const { row } of mappedFeishu) {
+    if (row.inquiryId && seenInquiryIds.has(row.inquiryId)) continue;
+    if (seenRowIds.has(row.id)) continue;
+    if (row.inquiryId) seenInquiryIds.add(row.inquiryId);
+    seenRowIds.add(row.id);
+    rows.push(row);
+    feishuRowsEmitted += 1;
+    if (row.isTest) {
+      feishuTestRowsEmitted += 1;
+    } else if (row.matchedOpportunityId) {
+      feishuRealMatchedRowsEmitted += 1;
+    } else {
+      feishuRealUnmatchedRowsEmitted += 1;
+    }
+    if (!row.isTest && !row.landingPageRegistered) {
+      feishuUnregisteredLandingRowsEmitted += 1;
+    }
+  }
+
+  // 2. Existing funnel/website-inquiry Evidence records with matchedOpportunityId
   for (const ev of existingEvidences) {
     const parsed = parseFunnelAttributionFromEvidence(ev);
     if (!parsed) continue;
     if (!parsed.matchedOpportunityId || !oppById.has(parsed.matchedOpportunityId)) continue;
     if (parsed.inquiryId && seenInquiryIds.has(parsed.inquiryId)) continue;
+    if (parsed.id && seenRowIds.has(parsed.id)) continue;
     if (parsed.inquiryId) seenInquiryIds.add(parsed.inquiryId);
+    if (parsed.id) seenRowIds.add(parsed.id);
     rows.push({
       ...parsed,
       hypothesisId: parsed.hypothesisId && activeHypIds.has(parsed.hypothesisId) ? parsed.hypothesisId : parsed.hypothesisId,
@@ -1598,7 +2662,7 @@ export function extractCrmFunnelLinks({
     });
   }
 
-  // 2. Opportunities directly sourced from website inquiry CRM (`inq_*` sourceId)
+  // 3. Opportunities directly sourced from website inquiry CRM (`inq_*` sourceId)
   for (const oppRow of existingOpportunities) {
     const p = oppRow?.properties ?? oppRow;
     const oppId = oppRow?.ref?.id ?? p?.id;
@@ -1610,8 +2674,11 @@ export function extractCrmFunnelLinks({
     const notesText = `${p?.notes ?? ''} ${p?.nextAction ?? ''}`;
     const pathMatch = /(\/(?:zh\/)?(?:guides|services|ontology|practice|about|contact)\/[^\s,;)"]*)/.exec(notesText);
     const landingPagePath = pathMatch ? pathMatch[1] : '/';
-    const isTest = /\btest\b|测试单|inq_test/i.test(`${p?.name ?? ''} ${sourceId} ${notesText}`);
+    const isTest = TEST_INQUIRY_PATTERN.test(`${p?.name ?? ''} ${sourceId} ${notesText}`);
     const digest = createHash('sha256').update(`${oppId}:${sourceId}`).digest('hex').slice(0, 12);
+    const rowId = `ev-funnel-${digest}`;
+    if (seenRowIds.has(rowId)) continue;
+    seenRowIds.add(rowId);
     const landingPageRegistered = registeredPaths.has(landingPagePath);
     const rowName = `官网询盘归因 ${sourceId} -> ${p?.name ?? oppId}`.slice(0, 500);
     const rowNotes = `Matched read-only CRM opportunity ${oppId} (${p?.stage ?? 'unknown'})`;
@@ -1621,7 +2688,7 @@ export function extractCrmFunnelLinks({
       .digest('hex')
       .slice(0, 12);
     rows.push({
-      id: `ev-funnel-${digest}`,
+      id: rowId,
       name: rowName,
       kind: 'outreach_activity',
       sourceRef: `growth-funnel:organic:${landingPagePath}`,
@@ -1634,7 +2701,7 @@ export function extractCrmFunnelLinks({
       notes: rowNotes,
       matchedOpportunityId: oppId,
       inquiryId: sourceId,
-      hypothesisId: '',
+      hypothesisId: activeHypothesesByPath.get(landingPagePath)?.[0] ?? '',
       landingPagePath,
       isTest,
       landingPageRegistered,
@@ -1650,6 +2717,12 @@ export function extractCrmFunnelLinks({
       registeredWebPagesChecked: registeredPaths.size,
       opportunitiesScanned: existingOpportunities.length,
       evidencesScanned: existingEvidences.length,
+      feishuRecordsScanned: Array.isArray(feishuInquiryRecords) ? feishuInquiryRecords.length : 0,
+      feishuRowsEmitted,
+      feishuTestRowsEmitted,
+      feishuRealMatchedRowsEmitted,
+      feishuRealUnmatchedRowsEmitted,
+      feishuUnregisteredLandingRowsEmitted,
     },
   };
 }
@@ -1763,13 +2836,66 @@ export async function extractSeoGeoInputs(options = {}) {
 
   // 3. mdn_crm_funnel_link.csv
   const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
+  const feishuResult = options.skipFunnel
+    ? {
+        status: 'skipped',
+        transport: null,
+        tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+        fieldIds: null,
+        warning: 'Skipped via --skip-funnel',
+        records: [],
+        stats: { recordsFetched: 0, pagesFetched: 0 },
+      }
+    : await fetchFeishuWebsiteInquiries({
+        websiteRepoDir,
+        seoCrmConfigPath: options.seoCrmConfigPath,
+        feishuConfigOverride: options.feishuConfigOverride,
+        skipFeishuInquiries: Boolean(options.skipFeishuInquiries),
+        feishuInquiriesFetcher: options.feishuInquiriesFetcher,
+        larkCliRunner: options.larkCliRunner,
+        fetcher,
+        timeoutMs,
+        env: options.env ?? process.env,
+      });
+
+  const hypothesisTargetPathsById = options.skipFunnel
+    ? new Map()
+    : (options.hypothesisTargetPathsById
+        ?? (!options.skipGateway && token && gatewayReadStatus === 'ok' && existingHypotheses.length > 0
+          ? await resolveActiveHypothesisTargetPaths({
+              gatewayUrl,
+              token,
+              existingWebPages,
+              existingHypotheses,
+              fetcher,
+              timeoutMs,
+            })
+          : new Map()));
+
   const funnelResult = options.skipFunnel
-    ? { rows: [], stats: { rowsEmitted: 0, registeredWebPagesChecked: existingWebPages.length, opportunitiesScanned: 0, evidencesScanned: 0 } }
+    ? {
+        rows: [],
+        stats: {
+          rowsEmitted: 0,
+          registeredWebPagesChecked: existingWebPages.length,
+          opportunitiesScanned: 0,
+          evidencesScanned: 0,
+          feishuRecordsScanned: 0,
+          feishuRowsEmitted: 0,
+          feishuTestRowsEmitted: 0,
+          feishuRealMatchedRowsEmitted: 0,
+          feishuRealUnmatchedRowsEmitted: 0,
+          feishuUnregisteredLandingRowsEmitted: 0,
+        },
+      }
     : extractCrmFunnelLinks({
         existingWebPages,
         existingOpportunities,
         existingEvidences,
         existingHypotheses,
+        hypothesisTargetPathsById,
+        feishuInquiryRecords: feishuResult.records,
+        feishuFieldIds: feishuResult.fieldIds ?? null,
         now,
       });
 
@@ -1862,6 +2988,8 @@ export async function extractSeoGeoInputs(options = {}) {
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
+  const feishuInquiriesDegraded =
+    feishuResult.status === 'unavailable' || feishuResult.status === 'error';
   const tspIngestDegraded =
     tspIngest.status === 'partial' || tspIngest.status === 'error';
   const pipelineTriggerDegraded =
@@ -1871,6 +2999,7 @@ export async function extractSeoGeoInputs(options = {}) {
     gscResult.status === 'auth_unavailable' ||
     gscResult.status === 'api_error' ||
     urlInspectionDegraded ||
+    feishuInquiriesDegraded ||
     tspIngestDegraded ||
     pipelineTriggerDegraded ||
     gatewayReadStatus !== 'ok'
@@ -1924,6 +3053,19 @@ export async function extractSeoGeoInputs(options = {}) {
     },
     crmFunnel: {
       ...funnelResult.stats,
+      feishuInquiries: {
+        status: feishuResult.status,
+        transport: feishuResult.transport ?? null,
+        tableId: feishuResult.tableId ?? null,
+        warning: feishuResult.warning ?? null,
+        recordsFetched: feishuResult.stats?.recordsFetched ?? 0,
+        pagesFetched: feishuResult.stats?.pagesFetched ?? 0,
+        rowsEmitted: funnelResult.stats.feishuRowsEmitted ?? 0,
+        testRowsEmitted: funnelResult.stats.feishuTestRowsEmitted ?? 0,
+        realMatchedRowsEmitted: funnelResult.stats.feishuRealMatchedRowsEmitted ?? 0,
+        realUnmatchedRowsEmitted: funnelResult.stats.feishuRealUnmatchedRowsEmitted ?? 0,
+        unregisteredLandingRowsEmitted: funnelResult.stats.feishuUnregisteredLandingRowsEmitted ?? 0,
+      },
     },
     tspIngest,
     pipelineTrigger,
@@ -1948,6 +3090,7 @@ export function parseCliArgs(argv) {
     else if (a === '--gateway-url') opts.gatewayUrl = argv[++i];
     else if (a === '--site-url') opts.siteUrl = argv[++i];
     else if (a === '--website-repo') opts.websiteRepoDir = argv[++i];
+    else if (a === '--seo-crm-config') opts.seoCrmConfigPath = argv[++i];
     else if (a === '--token') opts.token = argv[++i];
     else if (a === '--concurrency') opts.concurrency = Number(argv[++i]);
     else if (a === '--timeout-ms') opts.timeoutMs = Number(argv[++i]);
@@ -1960,6 +3103,7 @@ export function parseCliArgs(argv) {
     else if (a === '--skip-gsc') opts.skipGsc = true;
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
+    else if (a === '--skip-feishu-inquiries') opts.skipFeishuInquiries = true;
     else if (a === '--skip-gateway') opts.skipGateway = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--no-tsp-ingest') opts.ingestTsp = false;
@@ -1975,6 +3119,7 @@ export function parseCliArgs(argv) {
         '  --gateway-url <url>                 MDNCompany Gateway URL (default http://127.0.0.1:4780)',
         '  --site-url <url>                    Target website origin (default https://www.mandonothing.com/)',
         '  --website-repo <dir>                Local mandonothingpage repo dir for watchwords.json GSC config',
+        '  --seo-crm-config <path>             Explicit seo-crm.json path for Feishu Website Inquiries Bitable config',
         '  --concurrency <n>                   Bounded crawl concurrency (default 6)',
         '  --timeout-ms <ms>                   Per-request timeout in ms for crawl/gateway/analytics (default 12000)',
         '  --tsp-concurrency <n>               Bounded concurrency for native ingest_time_series calls (default 4)',
@@ -1986,6 +3131,7 @@ export function parseCliArgs(argv) {
         '  --skip-gsc                          Skip GSC query (leaves existing mdn_gsc_sync.csv untouched)',
         '  --skip-crawl                        Skip live HTTP crawl',
         '  --skip-funnel                       Skip CRM funnel link extraction',
+        '  --skip-feishu-inquiries             Skip read-only Feishu Website Inquiries (tblr1YajEUwf6sRA) fetch',
         '  --dry-run                           Skip native ingest_time_series and run_pipeline calls',
         '  --no-tsp-ingest                     Disable native ingest_time_series calls',
         '  --trigger-pipelines                 Trigger changed D1 pipelines immediately (default: enabled)',
