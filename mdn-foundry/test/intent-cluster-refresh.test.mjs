@@ -1426,4 +1426,38 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
   assert.equal(failSigRes.status, 'error', 'Terminal failed index transaction MUST propagate as status=error');
   assert.equal(failSigRes.sourceRowsSubmitted, 0);
   assert.match(failSigRes.warning, /schema constraint rejected/i);
+
+  // 11. [4905993750 P1] Required refresh-context Ontology query failures (Organization/Person/Project) MUST fail closed!
+  for (const failingType of ['Organization', 'Person', 'Project']) {
+    const failingGraph = {
+      async queryAll(query) {
+        if (query?.type === failingType) {
+          throw new Error(`Simulated ${failingType} query permission/DB failure`);
+        }
+        return [];
+      },
+      async follow() { return []; },
+      async linkedTargets() { return new Map(); },
+    };
+    await assert.rejects(
+      () => synthesizeIntentClusterPainSignals({ minPainFrequency: 2 }, { objects: failingGraph }),
+      new RegExp(`Simulated ${failingType} query permission/DB failure`),
+      `SynthesizeIntentClusterPainSignals MUST fail closed when ${failingType} query fails`,
+    );
+    await assert.rejects(
+      () => resolveIntentClusterRefreshRow({
+        query: 'enterprise ontology governance',
+        normalizedQuery: 'enterprise ontology governance',
+        locale: 'en',
+        path: '/guides/ontology/',
+        windowKind: '28d',
+        impressions: 10,
+        clicks: 2,
+        ctr: 0.2,
+        position: 4.0,
+      }, { objects: failingGraph }),
+      new RegExp(`Simulated ${failingType} query permission/DB failure`),
+      `ResolveIntentClusterRefreshRow MUST fail closed when ${failingType} query fails`,
+    );
+  }
 });

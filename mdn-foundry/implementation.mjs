@@ -9560,24 +9560,21 @@ function addObservationToAccumulator(acc, { windowKind, query, normalizedQuery, 
   if (crmPainSignalCount > acc.crmPainMatchCount) acc.crmPainMatchCount = crmPainSignalCount;
 }
 
-async function safeQueryAll(objects, query) {
-  try {
-    return await objects.queryAll(query);
-  } catch {
-    return [];
-  }
-}
-
 async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INTENT_DEFAULT_MIN_PAIN_FREQUENCY } = {}) {
+  if (!objects || typeof objects.queryAll !== 'function') {
+    throw new Error('Intent cluster refresh requires a valid Foundry Ontology objects graph');
+  }
+  // Fail closed on any Ontology read failure: Organization, Person, and Project queries supply
+  // identity-redaction and confidential-scope safety boundaries, so errors MUST abort refresh.
   const [clusters, webPages, geoRuns, opportunities, commIntakes, organizations, persons, projects] = await allOrSerial([
-    () => safeQueryAll(objects, { type: 'BuyerIntentCluster' }),
-    () => safeQueryAll(objects, { type: 'WebPage' }),
-    () => safeQueryAll(objects, { type: 'GeoCitationRun' }),
-    () => safeQueryAll(objects, { type: 'Opportunity' }),
-    () => safeQueryAll(objects, { type: 'CommunicationIntake' }),
-    () => safeQueryAll(objects, { type: 'Organization' }),
-    () => safeQueryAll(objects, { type: 'Person' }),
-    () => safeQueryAll(objects, { type: 'Project' }),
+    () => objects.queryAll({ type: 'BuyerIntentCluster' }),
+    () => objects.queryAll({ type: 'WebPage' }),
+    () => objects.queryAll({ type: 'GeoCitationRun' }),
+    () => objects.queryAll({ type: 'Opportunity' }),
+    () => objects.queryAll({ type: 'CommunicationIntake' }),
+    () => objects.queryAll({ type: 'Organization' }),
+    () => objects.queryAll({ type: 'Person' }),
+    () => objects.queryAll({ type: 'Project' }),
   ]);
 
   const redactTermsSet = new Set();
@@ -9786,8 +9783,8 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
 
 async function getIntentClusterRefreshState(context) {
   const objects = context?.objects;
-  if (!objects || typeof objects !== 'object') {
-    return loadIntentClusterRefreshContext({ queryAll: async () => [], follow: async () => [] });
+  if (!objects || typeof objects.queryAll !== 'function') {
+    throw new Error('Intent cluster refresh requires a valid Foundry Ontology objects graph');
   }
   // Foundry `wasm_row_transform` creates ONE `fnSignal` per step execution while wrapping
   // `context.objects` in a fresh bounded-read Proxy on every row invocation. Keying the
@@ -9796,7 +9793,10 @@ async function getIntentClusterRefreshState(context) {
   const cacheKey = context?.signal && typeof context.signal === 'object' ? context.signal : objects;
   let cached = INTENT_CACHE_BY_GRAPH.get(cacheKey);
   if (!cached) {
-    cached = loadIntentClusterRefreshContext(objects);
+    cached = loadIntentClusterRefreshContext(objects).catch(err => {
+      INTENT_CACHE_BY_GRAPH.delete(cacheKey);
+      throw err;
+    });
     INTENT_CACHE_BY_GRAPH.set(cacheKey, cached);
   }
   return cached;
