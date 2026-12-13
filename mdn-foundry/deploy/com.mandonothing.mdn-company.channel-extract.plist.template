@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>FORGE_SALES_DIR</key>
+		<string>__FORGE_SALES_DIR__</string>
+		<key>HOME</key>
+		<string>__HOME__</string>
+		<key>MDN_COMPANY_HOME</key>
+		<string>__MDN_COMPANY_HOME__</string>
+__OPTIONAL_ENV_ENTRIES__		<key>MDN_GATEWAY_URL</key>
+		<string>__MDN_GATEWAY_URL__</string>
+		<key>PATH</key>
+		<string>__PATH__</string>
+	</dict>
+	<key>KeepAlive</key>
+	<false/>
+	<key>Label</key>
+	<string>com.mandonothing.mdn-company.channel-extract</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>__RUNNER_PATH__</string>
+		<string>--channels</string>
+		<string>__CHANNELS__</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>__LOG_PATH__</string>
+	<key>StandardOutPath</key>
+	<string>__LOG_PATH__</string>
+	<key>StartInterval</key>
+	<integer>__START_INTERVAL__</integer>
+	<key>WorkingDirectory</key>
+	<string>__MDN_COMPANY_HOME__</string>
+</dict>
+</plist>

@@ -6,10 +6,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  computeWechatContentHash,
   createWechatFtsFallback,
   deriveSelfBaseUsername,
   discoverWechatFtsStorage,
+  extractUnknownShardsFromStderr,
+  extractWechatMessageStableId,
   isSessionStaleAfterMerge,
+  loadWechatOfficialAccountUsernames,
   mergeWechatHistoryWithFts,
   refreshWechatFtsCache,
   shouldTriggerWechatFtsFallback,
@@ -622,6 +626,63 @@ test('graceful degradation when wx-cli is absent and message_fts.db is missing o
     assert.equal(corruptRes.stale, true);
     assert.equal(corruptRes.staleChats.length, 1);
     assert.equal(corruptRes.threads.length, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('extractUnknownShardsFromStderr, stable ID extraction, official-account lookup, and deterministic merge tie-breaking', async () => {
+  assert.deepEqual(
+    extractUnknownShardsFromStderr(
+      "Auto-detected account: sonic0923_aa22\n  decrypt err message/message_1.db: no matching enc_key found\n  decrypt err chatbot/chatbot_message.db: ignored\n[wx] 警告：磁盘上发现 daemon 不认识的分片 message/message_2.db",
+    ),
+    ['message/message_1.db', 'message/message_2.db'],
+  );
+  assert.equal(
+    shouldTriggerWechatFtsFallback({
+      unknownShards: [],
+      stderr: 'decrypt err message/message_1.db: no matching enc_key found for this DB salt',
+      sessionTs: 1797160000,
+      latestHistoryTs: 1797160000,
+      historyMessageCount: 5,
+    }),
+    true,
+  );
+  assert.equal(extractWechatMessageStableId({ server_id: '7589123' }), 'wx-srv:7589123');
+  assert.equal(extractWechatMessageStableId({ local_id: 9, timestamp: 1797160000 }), 'wx-local:9:1797160000');
+  assert.equal(computeWechatContentHash('  hello   world '), computeWechatContentHash('hello world'));
+
+  // Same-second ties sort deterministically regardless of input order
+  const ts = 1797160000;
+  const r1 = mergeWechatHistoryWithFts(
+    [
+      { content: 'beta', timestamp: ts },
+      { content: 'alpha', timestamp: ts },
+      { content: 'alpha', timestamp: ts },
+    ],
+    [{ id: 'fts:1:0', content: 'gamma', timestamp: ts, source: 'message_fts' }],
+    { limit: 10 },
+  );
+  const r2 = mergeWechatHistoryWithFts(
+    [
+      { content: 'alpha', timestamp: ts },
+      { content: 'beta', timestamp: ts },
+    ],
+    [{ id: 'fts:1:0', content: 'gamma', timestamp: ts, source: 'message_fts' }],
+    { limit: 10 },
+  );
+  assert.deepEqual(r1.messages.map(m => m.content), r2.messages.map(m => m.content));
+  assert.equal(r1.messages.length, 3);
+
+  // loadWechatOfficialAccountUsernames degrades cleanly when contact.db lacks verify_flag column
+  const tmp = mkdtempSync(join(tmpdir(), 'wx-fts-oa-compat-'));
+  try {
+    createSyntheticWechatStorage(tmp, 'sonic0923_aa22', {
+      name2id: ['sonic0923'],
+      contacts: [{ username: 'wxid_friend', remark: 'Friend', nick_name: 'F' }],
+    });
+    const emptySet = await loadWechatOfficialAccountUsernames({ cacheDir: tmp });
+    assert.equal(emptySet.size, 0);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -23,6 +23,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -38,6 +39,17 @@ export const STALE_LAG_THRESHOLD_SEC = 120;
 
 const FTS_CONTENT_TABLE_RE = /^message_fts_v4_[A-Za-z0-9_]+_content$/;
 const TAG_PREFIX_RE = /^\[[^\]]{1,16}\]\s*/;
+const UNKNOWN_SHARD_STDERR_PATTERNS = [
+  /decrypt\s+err\s+(message\/message_\d+\.db)/gi,
+  /不认识的分片\s+(message\/message_\d+\.db)/gi,
+  /unknown[_ ]shard[s]?\s*[:=\[]?\s*["']?(message\/message_\d+\.db)/gi,
+];
+
+function compareStrings(a, b) {
+  const sa = String(a ?? '');
+  const sb = String(b ?? '');
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
 
 const FTS_LOCAL_TYPE_LABELS = new Map([
   [1, '文本'],
@@ -130,6 +142,64 @@ export function normalizeMessageTextForDedupe(raw) {
 }
 
 /**
+ * Deterministic short content digest for WeChat dedupe and tie-breaking.
+ */
+export function computeWechatContentHash(rawText) {
+  const norm = normalizeMessageTextForDedupe(rawText);
+  return createHash('sha256').update(norm).digest('hex').slice(0, 16);
+}
+
+/**
+ * Extract a deterministic message identifier across wx-cli (`server_id`),
+ * wx-legacy (`local_id`), FTS (`id: fts:...`), and fixture (`id`/`message_id`) shapes.
+ */
+export function extractWechatMessageStableId(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  for (const key of ['id', 'message_id']) {
+    const val = msg[key];
+    if (typeof val === 'string' || typeof val === 'number') {
+      const clean = String(val).trim();
+      if (clean) return clean;
+    }
+  }
+  const srv = msg.server_id;
+  if (srv !== undefined && srv !== null) {
+    const cleanSrv = String(srv).trim();
+    if (cleanSrv && cleanSrv !== '0') {
+      return `wx-srv:${cleanSrv}`;
+    }
+  }
+  const loc = msg.local_id;
+  if (loc !== undefined && loc !== null) {
+    const cleanLoc = String(loc).trim();
+    if (cleanLoc && cleanLoc !== '0') {
+      const ts = extractMessageUnixTs(msg) ?? 0;
+      return `wx-local:${cleanLoc}:${ts}`;
+    }
+  }
+  return '';
+}
+
+/**
+ * Extract encrypted/unknown message shard names (e.g. `message/message_1.db`)
+ * emitted on stderr by `wx-cli` (`decrypt err message/message_1.db: ...`) or `wx-legacy`.
+ */
+export function extractUnknownShardsFromStderr(stderr) {
+  if (!stderr) return [];
+  const text = String(stderr);
+  const found = new Set();
+  for (const re of UNKNOWN_SHARD_STDERR_PATTERNS) {
+    re.lastIndex = 0;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      const shard = String(match[1] ?? '').trim();
+      if (shard) found.add(shard);
+    }
+  }
+  return [...found].sort();
+}
+
+/**
  * Map WeChat FTS `local_type` (`c3`) to a human-readable type label.
  */
 export function mapFtsLocalType(localType) {
@@ -160,6 +230,7 @@ export function deriveSelfBaseUsername(accountDirName) {
  */
 export function shouldTriggerWechatFtsFallback({
   unknownShards = [],
+  stderr = '',
   sessionTs = 0,
   latestHistoryTs = 0,
   historyMessageCount = 0,
@@ -167,6 +238,9 @@ export function shouldTriggerWechatFtsFallback({
   staleLagSec = STALE_LAG_THRESHOLD_SEC,
 } = {}) {
   if (Array.isArray(unknownShards) && unknownShards.length > 0) {
+    return true;
+  }
+  if (stderr && extractUnknownShardsFromStderr(stderr).length > 0) {
     return true;
   }
   const sTs = Number(sessionTs) || 0;
@@ -361,7 +435,8 @@ export function discoverWechatFtsStorage(options = {}) {
  * Strictly non-fatal and bounded in duration.
  */
 export async function refreshWechatFtsCache(options = {}) {
-  const wxCliBin = options.wxCliBin ?? process.env.WX_CLI_BIN ?? DEFAULT_WX_CLI_BIN;
+  const explicitBin = options.wxCliBin ?? process.env.WX_CLI_BIN ?? null;
+  const wxCliBin = explicitBin ?? (existsSync(DEFAULT_WX_CLI_BIN) ? DEFAULT_WX_CLI_BIN : 'wx-cli');
   const timeoutMs = Number(options.timeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS);
   const args = ['decrypt', '--incremental'];
 
@@ -490,9 +565,40 @@ export async function querySqliteReadOnly(dbPath, sql, params = [], options = {}
 }
 
 /**
+ * Strictly read-only, non-fatal lookup of WeChat official/service account usernames
+ * (`(verify_flag & 8) != 0` in decrypted `contact.db`). Never invokes `wx-cli decrypt`.
+ * Used when `wx sessions --json` omits `chat_type: "official_account"`.
+ */
+export async function loadWechatOfficialAccountUsernames(options = {}) {
+  const official = new Set();
+  const storage = discoverWechatFtsStorage(options);
+  const contactDbPath = options.contactDbPath ?? storage?.contactDbPath ?? null;
+  if (!contactDbPath || !existsSync(contactDbPath)) {
+    return official;
+  }
+  try {
+    const rows = await querySqliteReadOnly(
+      contactDbPath,
+      "SELECT username FROM contact WHERE username IS NOT NULL AND username != '' AND (COALESCE(verify_flag, 0) & 8) != 0",
+      [],
+      options,
+    );
+    for (const row of rows) {
+      const uname = String(row?.username ?? '').trim();
+      if (uname) official.add(uname);
+    }
+  } catch {
+    // Missing verify_flag column (e.g. minimal test DB) or locked DB is strictly non-fatal
+  }
+  return official;
+}
+
+/**
  * Merge messages returned by `wx history` with recovered messages from `message_fts.db`.
- * Deduplicates by exact `(timestamp, content)` or same timestamp within ±2s + normalized text,
- * sorts chronologically, and caps to the newest `limit` messages.
+ * Strictly deduplicates both intra-source and cross-source duplicates (by stableId or exact
+ * `(timestamp, content)` or same timestamp within ±2s + normalized text), deterministically
+ * sorts chronologically by ascending `(timestamp, sort_seq, stableId, contentHash, normText)`,
+ * and caps to the newest `limit` messages.
  */
 export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], options = {}) {
   const limit = Number.isFinite(Number(options.limit)) && Number(options.limit) > 0
@@ -504,44 +610,64 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
 
   const accepted = [];
   const fingerprints = [];
+  const seenStableIds = new Set();
 
-  const registerAccepted = (msg, source, orderIdx) => {
+  const decorate = (msg, source) => {
     const rawText = String(msg?.content ?? msg?.text ?? '');
     const normText = normalizeMessageTextForDedupe(rawText);
     const strippedTagNorm = normText.replace(TAG_PREFIX_RE, '').trim();
     const ts = extractMessageUnixTs(msg);
     const minuteOnly = hasMinuteOnlyTimestamp(msg);
     const sortSeq = Number(msg?.sort_seq ?? 0) || 0;
-    accepted.push({ msg, source, ts, sortSeq, orderIdx });
-    fingerprints.push({ rawText, normText, strippedTagNorm, ts, minuteOnly });
+    const stableId = extractWechatMessageStableId(msg);
+    const contentHash = computeWechatContentHash(rawText);
+    return { msg, source, rawText, normText, strippedTagNorm, ts, minuteOnly, sortSeq, stableId, contentHash };
   };
 
-  let idx = 0;
-  for (const m of Array.isArray(wxMessages) ? wxMessages : []) {
-    if (!m || typeof m !== 'object') continue;
-    registerAccepted(m, 'wx', idx++);
-  }
+  const compareDecorated = (a, b) => {
+    const ta = a.ts ?? 0;
+    const tb = b.ts ?? 0;
+    if (ta !== tb) return ta - tb;
+    if (a.sortSeq && b.sortSeq && a.sortSeq !== b.sortSeq) {
+      return a.sortSeq - b.sortSeq;
+    }
+    const idCmp = compareStrings(a.stableId, b.stableId);
+    if (idCmp !== 0) return idCmp;
+    const hashCmp = compareStrings(a.contentHash, b.contentHash);
+    if (hashCmp !== 0) return hashCmp;
+    return compareStrings(a.normText, b.normText);
+  };
 
-  const isDuplicate = candidate => {
-    const candRaw = String(candidate?.content ?? candidate?.text ?? '');
-    const candNorm = normalizeMessageTextForDedupe(candRaw);
-    const candTs = extractMessageUnixTs(candidate);
-    if (!candNorm) return true;
+  const registerAccepted = entry => {
+    if (entry.stableId) seenStableIds.add(entry.stableId);
+    accepted.push(entry);
+    fingerprints.push(entry);
+  };
+
+  const isDuplicate = (entry, { allowEmptyText = false, strictExactForWx = false } = {}) => {
+    if (!allowEmptyText && !entry.normText) return true;
+    if (entry.stableId && seenStableIds.has(entry.stableId)) return true;
 
     for (const fp of fingerprints) {
-      if (candTs !== null && fp.ts !== null) {
-        if (candTs === fp.ts && candRaw === fp.rawText) {
+      if (entry.ts !== null && fp.ts !== null) {
+        if (entry.ts === fp.ts && entry.rawText === fp.rawText) {
           return true;
         }
-        if (Math.abs(candTs - fp.ts) <= 2) {
-          if (candNorm === fp.normText) {
+        if (strictExactForWx) {
+          if (entry.ts === fp.ts && entry.normText && entry.normText === fp.normText) {
             return true;
           }
-          if (fp.strippedTagNorm && fp.strippedTagNorm !== fp.normText && candNorm === fp.strippedTagNorm) {
+          continue;
+        }
+        if (Math.abs(entry.ts - fp.ts) <= 2) {
+          if (entry.normText === fp.normText) {
+            return true;
+          }
+          if (fp.strippedTagNorm && fp.strippedTagNorm !== fp.normText && entry.normText === fp.strippedTagNorm) {
             return true;
           }
         }
-        if (fp.minuteOnly && Math.floor(candTs / 60) === Math.floor(fp.ts / 60) && candNorm === fp.normText) {
+        if (fp.minuteOnly && Math.floor(entry.ts / 60) === Math.floor(fp.ts / 60) && entry.normText === fp.normText) {
           return true;
         }
       }
@@ -549,23 +675,28 @@ export function mergeWechatHistoryWithFts(wxMessages = [], ftsMessages = [], opt
     return false;
   };
 
-  for (const fm of Array.isArray(ftsMessages) ? ftsMessages : []) {
-    if (!fm || typeof fm !== 'object') continue;
-    const fmTs = extractMessageUnixTs(fm);
-    if (cutoffTs > 0 && fmTs !== null && fmTs < cutoffTs) continue;
-    if (isDuplicate(fm)) continue;
-    registerAccepted(fm, 'message_fts', idx++);
+  const decoratedWx = (Array.isArray(wxMessages) ? wxMessages : [])
+    .filter(m => m && typeof m === 'object')
+    .map(m => decorate(m, 'wx'))
+    .sort(compareDecorated);
+
+  for (const entry of decoratedWx) {
+    if (isDuplicate(entry, { allowEmptyText: true, strictExactForWx: true })) continue;
+    registerAccepted(entry);
   }
 
-  accepted.sort((a, b) => {
-    const ta = a.ts ?? 0;
-    const tb = b.ts ?? 0;
-    if (ta !== tb) return ta - tb;
-    if (a.sortSeq && b.sortSeq && a.sortSeq !== b.sortSeq) {
-      return a.sortSeq - b.sortSeq;
-    }
-    return a.orderIdx - b.orderIdx;
-  });
+  const decoratedFts = (Array.isArray(ftsMessages) ? ftsMessages : [])
+    .filter(fm => fm && typeof fm === 'object')
+    .map(fm => decorate(fm, 'message_fts'))
+    .sort(compareDecorated);
+
+  for (const entry of decoratedFts) {
+    if (cutoffTs > 0 && entry.ts !== null && entry.ts < cutoffTs) continue;
+    if (isDuplicate(entry, { allowEmptyText: false, strictExactForWx: false })) continue;
+    registerAccepted(entry);
+  }
+
+  accepted.sort(compareDecorated);
 
   const capped = limit > 0 && accepted.length > limit ? accepted.slice(-limit) : accepted;
   let ftsRecoveredCount = 0;
@@ -769,7 +900,7 @@ export function createWechatFtsFallback(options = {}) {
             `SELECT c0, c1, c2, c3, c4, c5, c6 FROM "${tbl}" WHERE c4 = ? AND c6 >= ? AND c0 IS NOT NULL AND length(c0) > 0`,
         )
         .join(' UNION ALL ');
-      const sql = `SELECT c0, c1, c2, c3, c4, c5, c6 FROM (${unions}) ORDER BY c6 DESC, c2 DESC, c1 DESC LIMIT ?`;
+      const sql = `SELECT c0, c1, c2, c3, c4, c5, c6 FROM (${unions}) ORDER BY c6 DESC, c2 DESC, c1 DESC, c0 DESC LIMIT ?`;
       const params = [];
       for (let i = 0; i < state.ftsTables.length; i += 1) {
         params.push(sessionId, safeCutoff);
@@ -843,11 +974,12 @@ export function createWechatFtsFallback(options = {}) {
         });
       }
 
-      // Return chronological order (ascending by create_time, sort_seq, local_id)
+      // Return chronological order (ascending by create_time, sort_seq, local_id, content, id)
       messages.sort((a, b) => {
         if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
         if (a.sort_seq !== b.sort_seq) return a.sort_seq - b.sort_seq;
-        return a.local_id - b.local_id;
+        if (a.local_id !== b.local_id) return a.local_id - b.local_id;
+        return compareStrings(a.content, b.content) || compareStrings(a.id, b.id);
       });
 
       return {

@@ -4,10 +4,23 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import {
+  buildIntakePayload,
+  buildIntakePlan,
+  classifyConversationRules,
   collectAndIngest,
   collectWechatChannel,
+  evaluateLayer1PreFilter,
+  isWechatSystemOrServiceAccount,
 } from './collect-comm-intake.mjs';
+import {
+  extractUnknownShardsFromStderr,
+  extractWechatMessageStableId,
+  loadWechatOfficialAccountUsernames,
+  mergeWechatHistoryWithFts,
+  shouldTriggerWechatFtsFallback,
+} from './wechat-fts-fallback.mjs';
 import { readFreshUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import {
   buildPersonalWechatSyncReceipt,
@@ -46,10 +59,10 @@ function createSyntheticWechatStorage(rootDir, accountDir = 'sonic0923_aa22', { 
   execFileSync('sqlite3', [ftsDbPath], { input: ftsSql.join('\n') + '\n', encoding: 'utf8' });
 
   const contactSql = [
-    'CREATE TABLE contact(id INTEGER PRIMARY KEY, username TEXT, remark TEXT, nick_name TEXT);',
+    'CREATE TABLE contact(id INTEGER PRIMARY KEY, username TEXT, remark TEXT, nick_name TEXT, verify_flag INTEGER DEFAULT 0);',
     ...contacts.map(
       c =>
-        `INSERT INTO contact(username, remark, nick_name) VALUES (${sqlEscape(c.username)}, ${sqlEscape(c.remark ?? '')}, ${sqlEscape(c.nick_name ?? '')});`,
+        `INSERT INTO contact(username, remark, nick_name, verify_flag) VALUES (${sqlEscape(c.username)}, ${sqlEscape(c.remark ?? '')}, ${sqlEscape(c.nick_name ?? '')}, ${Number(c.verify_flag ?? 0)});`,
     ),
   ];
   execFileSync('sqlite3', [contactDbPath], { input: contactSql.join('\n') + '\n', encoding: 'utf8' });
@@ -445,6 +458,484 @@ test('mdn-foundry collectWechatChannel degrades gracefully when wx-cli is absent
     assert.equal(res.meta.ftsRecoveredMessages, 0);
     assert.equal(res.meta.stale, true);
     assert.equal(res.meta.staleChats.length, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mdn-foundry collectWechatChannel handles wx Chinese unsupported --with-meta, stderr decrypt err message_1.db trigger, and contact.db verify_flag official-account filtering', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mdn-wx-stderr-trigger-'));
+  try {
+    const nowIso = '2026-12-13T12:30:00.000Z';
+    const startMs = Date.parse(nowIso) - 72 * 3600_000;
+    const tOld = Math.floor(Date.parse('2026-12-08T09:00:00.000Z') / 1000);
+    const tFresh = Math.floor(Date.parse('2026-12-13T12:20:00.000Z') / 1000);
+
+    // name2id: 1=sonic0923, 2=wxid_b2b_client, 3=wxid_openim_buyer@openim, 4=wxid_official_biz
+    createSyntheticWechatStorage(tmp, 'sonic0923_aa22', {
+      name2id: ['sonic0923', 'wxid_b2b_client', 'wxid_openim_buyer@openim', 'wxid_official_biz'],
+      contacts: [
+        { username: 'sonic0923', remark: '', nick_name: 'sonic shih', verify_flag: 0 },
+        { username: 'wxid_b2b_client', remark: 'Acme VP', nick_name: 'Acme', verify_flag: 0 },
+        { username: 'wxid_openim_buyer@openim', remark: 'WeCom Client', nick_name: 'WeCom', verify_flag: 0 },
+        { username: 'wxid_official_biz', remark: '', nick_name: 'Non-gh Service Account', verify_flag: 24 },
+      ],
+      shards: {
+        message_fts_v4_0_content: [
+          { c0: '请发一下新版 AI 转型试点方案和报价单', c1: 101, c2: tFresh * 1000, c3: 1, c4: 2, c5: 2, c6: tFresh },
+        ],
+        message_fts_v4_1_content: [
+          { c0: '已发，我们明天确认 SOW 排期', c1: 102, c2: (tFresh + 15) * 1000, c3: 1, c4: 2, c5: 1, c6: tFresh + 15 },
+          { c0: '企业微信这边也想约下周方案演示', c1: 103, c2: tFresh * 1000, c3: 1, c4: 3, c5: 3, c6: tFresh },
+        ],
+      },
+    });
+
+    const queriedTargets = [];
+    const res = await collectWechatChannel({
+      startMs,
+      nowIso,
+      ftsOptions: { cacheDir: tmp, autoRefresh: false },
+      execWithStderr: async (_cmd, args) => {
+        if (args[0] === '--with-meta') {
+          const err = new Error('wx --with-meta failed: wx: 未支持的命令 --with-meta（也无 wx-legacy 可回落）');
+          err.stderr = 'wx: 未支持的命令 --with-meta（也无 wx-legacy 可回落）\n';
+          throw err;
+        }
+        if (args[0] === 'sessions') {
+          return {
+            stderr: '',
+            parsed: {
+              sessions: [
+                // System / service / official accounts that plain `wx` labels as `private`
+                { username: 'brandsessionholder', chat: '订阅号', chat_type: 'private', timestamp: tFresh },
+                { username: 'weixin', chat: 'WeChat Team', chat_type: 'private', timestamp: tFresh },
+                { username: 'filehelper', chat: 'File Transfer', chat_type: 'private', timestamp: tFresh },
+                { username: 'gh_1234567890', chat: 'Some Official Acct', chat_type: 'private', timestamp: tFresh },
+                { username: 'fmessage', chat: 'Friend Recs', chat_type: 'private', timestamp: tFresh },
+                { username: 'newsapp', chat: 'News', chat_type: 'private', timestamp: tFresh },
+                { username: 'mphelper', chat: 'MP Helper', chat_type: 'private', timestamp: tFresh },
+                { username: '@placeholder_foldgroup', chat: 'Folded', chat_type: 'private', timestamp: tFresh },
+                { username: 'wxid_official_biz', chat: 'Non-gh Service Account', chat_type: 'private', timestamp: tFresh },
+                // Genuine B2B private contact whose session_ts is within 120s of a dummy wx msg,
+                // proving `decrypt err message/message_1.db` on stderr triggers FTS by itself!
+                { username: 'wxid_b2b_client', chat: 'Acme VP', chat_type: 'private', timestamp: tFresh + 20 },
+                // WeCom @openim B2B contact where wx history fails with stderr decrypt err
+                { username: 'wxid_openim_buyer@openim', chat: 'WeCom Client', chat_type: 'private', timestamp: tFresh + 5 },
+              ],
+            },
+          };
+        }
+        const target = args[1];
+        queriedTargets.push(target);
+        if (target === 'wxid_b2b_client') {
+          return {
+            stderr: "  decrypt err message/message_1.db: no matching enc_key found for this DB's salt\n",
+            parsed: {
+              messages: [
+                // Old message from message_0.db + timestamp intentionally near tFresh to verify stderr trigger
+                { sender: 'Acme VP', content: '前期沟通记录', timestamp: tFresh + 10, server_id: '758900000000000001', type: '文本' },
+              ],
+            },
+          };
+        }
+        const err = new Error('wx history failed');
+        err.stderr = "  decrypt err message/message_1.db: no matching enc_key found for this DB's salt\nerror: contact not found\n";
+        throw err;
+      },
+    });
+
+    // All 9 system/official/placeholder accounts MUST have been filtered before calling wx history
+    assert.deepEqual(
+      queriedTargets,
+      ['wxid_b2b_client', 'wxid_openim_buyer@openim', 'WeCom Client'],
+      'System/official/verify_flag accounts must be skipped while WeCom @openim and B2B contacts are queried',
+    );
+    assert.deepEqual(res.meta.unknownShards, ['message/message_1.db']);
+    assert.equal(res.meta.ftsFallbackUsed, true);
+    assert.equal(res.meta.ftsRecoveredThreads, 2);
+    assert.equal(res.meta.ftsRecoveredMessages, 3);
+    assert.equal(res.meta.ftsLatestTs, tFresh + 15);
+    assert.equal(res.items.length, 2);
+
+    const acme = res.items.find(c => c.rawSourceRef === 'wxid_b2b_client');
+    assert.ok(acme);
+    assert.equal(acme.messages.some(m => m.text.includes('AI 转型试点方案和报价单')), true);
+    assert.equal(acme.messages.some(m => m.id === 'wx-srv:758900000000000001'), true);
+    assert.equal(acme.messages.at(-1).direction, 'outbound');
+    assert.equal(acme.messages.at(-1).occurredAt, new Date((tFresh + 15) * 1000).toISOString());
+
+    const wecom = res.items.find(c => c.rawSourceRef === 'wxid_openim_buyer@openim');
+    assert.ok(wecom);
+    assert.equal(wecom.messages.length, 1);
+    assert.match(wecom.messages[0].text, /方案演示/);
+
+    // Verify helper exports directly
+    assert.deepEqual(
+      extractUnknownShardsFromStderr("decrypt err message/message_1.db: no matching enc_key\ndecrypt err message/message_2.db: salt"),
+      ['message/message_1.db', 'message/message_2.db'],
+    );
+    assert.equal(
+      shouldTriggerWechatFtsFallback({
+        unknownShards: [],
+        stderr: 'decrypt err message/message_1.db: no matching enc_key found',
+        sessionTs: tFresh,
+        latestHistoryTs: tFresh,
+        historyMessageCount: 5,
+      }),
+      true,
+    );
+    const officials = await loadWechatOfficialAccountUsernames({ cacheDir: tmp });
+    assert.equal(officials.has('wxid_official_biz'), true);
+    assert.equal(officials.has('wxid_b2b_client'), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mdn-foundry WeChat merge + payload building is 100% deterministic (duplicate-storm immune) across scrambled repeated runs', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mdn-wx-determinism-'));
+  try {
+    const nowIso = '2026-12-13T12:30:00.000Z';
+    const startMs = Date.parse(nowIso) - 72 * 3600_000;
+    const t0 = Math.floor(Date.parse('2026-12-08T08:00:00.000Z') / 1000);
+    const tTie = Math.floor(Date.parse('2026-12-12T10:00:00.000Z') / 1000);
+
+    createSyntheticWechatStorage(tmp, 'sonic0923_aa22', {
+      name2id: ['sonic0923', 'wxid_client_det'],
+      contacts: [
+        { username: 'sonic0923', remark: '', nick_name: 'sonic shih', verify_flag: 0 },
+        { username: 'wxid_client_det', remark: 'Client Det', nick_name: 'Det', verify_flag: 0 },
+      ],
+      shards: {
+        message_fts_v4_0_content: [
+          { c0: '历史消息 A', c1: 1, c2: t0 * 1000, c3: 1, c4: 2, c5: 2, c6: t0 },
+          // Same timestamp & sort_seq across two FTS shards -> must tie-break deterministically
+          { c0: '请发一下报价单和试点方案', c1: 50, c2: tTie * 1000, c3: 1, c4: 2, c5: 2, c6: tTie },
+        ],
+        message_fts_v4_1_content: [
+          { c0: '预算审批已经通过了', c1: 50, c2: tTie * 1000, c3: 1, c4: 2, c5: 2, c6: tTie },
+        ],
+      },
+    });
+
+    const wxBatchOrderA = [
+      { sender: 'Client Det', content: '历史消息 A', timestamp: t0, server_id: '9001' },
+      { sender: '我', content: '同秒消息乙', timestamp: t0 + 10, server_id: '9003' },
+      { sender: 'Client Det', content: '同秒消息甲', timestamp: t0 + 10, server_id: '9002' },
+      // Duplicate server_id injected
+      { sender: 'Client Det', content: '同秒消息甲', timestamp: t0 + 10, server_id: '9002' },
+    ];
+    const wxBatchOrderB = [wxBatchOrderA[2], wxBatchOrderA[1], wxBatchOrderA[0], wxBatchOrderA[1]];
+
+    const runOnce = async wxMsgs => {
+      const res = await collectWechatChannel({
+        startMs,
+        nowIso,
+        ftsOptions: { cacheDir: tmp, autoRefresh: false },
+        execJson: async (_cmd, args) => {
+          if (args.includes('sessions')) {
+            return {
+              meta: { status: 'possibly_stale_unknown_shards', unknown_shards: ['message/message_1.db'] },
+              sessions: [{ username: 'wxid_client_det', chat: 'Client Det', chat_type: 'private', timestamp: tTie + 5 }],
+            };
+          }
+          return {
+            meta: { status: 'possibly_stale_unknown_shards', unknown_shards: ['message/message_1.db'] },
+            messages: wxMsgs,
+          };
+        },
+      });
+      assert.equal(res.items.length, 1);
+      const conv = res.items[0];
+      const built = buildIntakePayload(conv, {}, classifyConversationRules(conv, {}));
+      const inp = built.input;
+      const sourceVersion = createHash('sha256')
+        .update(JSON.stringify([inp.name, inp.occurredAt, inp.peerLabel, inp.peerFingerprint, inp.topicSummary, inp.relationshipClass, inp.sellerSide, inp.actionableSales]))
+        .digest('hex');
+      return { conv, built, sourceVersion };
+    };
+
+    const run1 = await runOnce(wxBatchOrderA);
+    const run2 = await runOnce(wxBatchOrderB);
+
+    assert.deepEqual(run1.conv.messages, run2.conv.messages, 'Repeated runs must produce identical sorted & deduped messages');
+    assert.equal(run1.built.input.sourceId, run2.built.input.sourceId);
+    assert.equal(run1.built.requestId, run2.built.requestId);
+    assert.equal(run1.built.digest, run2.built.digest);
+    assert.equal(run1.sourceVersion, run2.sourceVersion);
+    assert.equal(extractWechatMessageStableId({ server_id: '9002' }), 'wx-srv:9002');
+    assert.equal(extractWechatMessageStableId({ local_id: 7, timestamp: t0 }), `wx-local:7:${t0}`);
+
+    // Direct mergeWechatHistoryWithFts order-invariance on same-second messages without sort_seq
+    const mA = mergeWechatHistoryWithFts(
+      [
+        { content: '第二条', timestamp: tTie },
+        { content: '第一条', timestamp: tTie },
+        { content: '第一条', timestamp: tTie },
+      ],
+      [
+        { id: 'fts:1:0', content: '第三条', timestamp: tTie, source: 'message_fts' },
+      ],
+      { limit: 10 },
+    );
+    const mB = mergeWechatHistoryWithFts(
+      [
+        { content: '第一条', timestamp: tTie },
+        { content: '第二条', timestamp: tTie },
+      ],
+      [
+        { id: 'fts:1:0', content: '第三条', timestamp: tTie, source: 'message_fts' },
+      ],
+      { limit: 10 },
+    );
+    assert.deepEqual(mA.messages.map(m => m.content), mB.messages.map(m => m.content));
+    assert.equal(mA.messages.length, 3);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('mdn-foundry suppresses system/service accounts, family/leisure groups (even with org mention), and direct family 1:1 while preserving B2B/CRM WeChat leads and PersonalLife isolation', async () => {
+  const crmGraph = {
+    organizations: [
+      {
+        ref: { type: 'Organization', id: 'org-didi' },
+        revision: 1,
+        properties: { id: 'org-didi', name: '滴滴出行', aliases: ['滴滴'], orgRole: 'prospect', customerStatus: 'prospect' },
+      },
+      {
+        ref: { type: 'Organization', id: 'org-acme' },
+        revision: 1,
+        properties: { id: 'org-acme', name: 'Acme Logistics', aliases: ['Acme'], orgRole: 'client', customerStatus: 'signed' },
+      },
+    ],
+    persons: [
+      {
+        ref: { type: 'Person', id: 'person-acme-vp' },
+        revision: 1,
+        properties: { id: 'person-acme-vp', name: 'Alex Chen' },
+      },
+    ],
+    opportunities: [
+      {
+        ref: { type: 'Opportunity', id: 'opp-acme-pilot' },
+        revision: 3,
+        properties: { id: 'opp-acme-pilot', name: 'Acme Agent OS 试点', stage: 'proposal' },
+      },
+    ],
+    personOrgIds: new Map([['person-acme-vp', ['org-acme']]]),
+    opportunityOrgIds: new Map([['opp-acme-pilot', 'org-acme']]),
+  };
+
+  const noiseConvs = [
+    {
+      channel: 'wechat',
+      rawKey: 'wx:brandsessionholder',
+      rawSourceRef: 'brandsessionholder',
+      peerName: '订阅号消息',
+      peerIds: ['brandsessionholder'],
+      isGroup: false,
+      occurredAt: '2026-12-12T10:00:00.000Z',
+      messages: [{ id: 's1', direction: 'inbound', text: '品牌推送报价和方案活动', occurredAt: '2026-12-12T10:00:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:gh_99887766',
+      rawSourceRef: 'gh_99887766',
+      peerName: '行业公众号',
+      peerIds: ['gh_99887766'],
+      isGroup: false,
+      occurredAt: '2026-12-12T10:01:00.000Z',
+      messages: [{ id: 's2', direction: 'inbound', text: '深度解析企业 AI 转型方案', occurredAt: '2026-12-12T10:01:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:filehelper',
+      rawSourceRef: 'filehelper',
+      peerName: '文件传输助手',
+      peerIds: ['filehelper'],
+      isGroup: false,
+      occurredAt: '2026-12-12T10:02:00.000Z',
+      messages: [{ id: 's3', direction: 'outbound', text: '草稿 SOW 报价单', occurredAt: '2026-12-12T10:02:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:family_group@chatroom',
+      rawSourceRef: 'family_group@chatroom',
+      peerName: '相亲相爱一家人家庭群',
+      subject: '相亲相爱一家人家庭群',
+      peerIds: ['family_group@chatroom'],
+      isGroup: true,
+      occurredAt: '2026-12-12T10:03:00.000Z',
+      messages: [{ id: 'f1', direction: 'inbound', text: '明天去机场打个滴滴，顺便确认一下装修报价', occurredAt: '2026-12-12T10:03:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:camping_group@chatroom',
+      rawSourceRef: 'camping_group@chatroom',
+      peerName: '周末露营野地解锁群',
+      subject: '周末露营野地解锁群',
+      peerIds: ['camping_group@chatroom'],
+      isGroup: true,
+      occurredAt: '2026-12-12T10:04:00.000Z',
+      messages: [{ id: 'l1', direction: 'inbound', text: '滴滴拼车去安吉露营，场地合同签好了', occurredAt: '2026-12-12T10:04:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:wxid_dad',
+      rawSourceRef: 'wxid_dad',
+      peerName: '爸爸',
+      subject: '爸爸',
+      peerIds: ['wxid_dad'],
+      isGroup: false,
+      occurredAt: '2026-12-12T10:05:00.000Z',
+      messages: [{ id: 'd1', direction: 'inbound', text: '这周日晚上回家吃饭吗，买了你爱吃的菜', occurredAt: '2026-12-12T10:05:00.000Z' }],
+    },
+  ];
+
+  const businessConvs = [
+    {
+      channel: 'wechat',
+      rawKey: 'wx:wxid_acme_vp',
+      rawSourceRef: 'wxid_acme_vp',
+      peerName: 'Alex Chen',
+      subject: 'Alex Chen',
+      peerIds: ['wxid_acme_vp'],
+      isGroup: false,
+      occurredAt: '2026-12-13T11:00:00.000Z',
+      messages: [{ id: 'fts:201:1797160000000', direction: 'inbound', text: 'Acme 试点方案和 SOW 报价单已经内部通过，下周签约', occurredAt: '2026-12-13T11:00:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:didi_work@chatroom',
+      rawSourceRef: 'didi_work@chatroom',
+      peerName: '滴滴对接群',
+      subject: '滴滴对接群',
+      peerIds: ['didi_work@chatroom'],
+      isGroup: true,
+      occurredAt: '2026-12-13T11:10:00.000Z',
+      messages: [{ id: 'fts:202:1797160600000', direction: 'inbound', text: '滴滴这边安排周三做 Agent 工作坊演示和报价评审', occurredAt: '2026-12-13T11:10:00.000Z' }],
+    },
+    {
+      channel: 'wechat',
+      rawKey: 'wx:wxid_new_prospect',
+      rawSourceRef: 'wxid_new_prospect',
+      peerName: 'Morgan Li',
+      subject: 'Morgan Li',
+      peerIds: ['wxid_new_prospect'],
+      isGroup: false,
+      occurredAt: '2026-12-13T11:20:00.000Z',
+      messages: [{ id: 'fts:203:1797161200000', direction: 'inbound', text: '想了解 ManDoNothing 的 AI 转型试点方案和报价', occurredAt: '2026-12-13T11:20:00.000Z' }],
+    },
+  ];
+
+  assert.equal(isWechatSystemOrServiceAccount({ username: 'fmessage' }), true);
+  assert.equal(isWechatSystemOrServiceAccount({ username: 'newsapp' }), true);
+  assert.equal(isWechatSystemOrServiceAccount({ username: 'mphelper' }), true);
+  assert.equal(isWechatSystemOrServiceAccount({ username: 'wxid_acme_vp' }), false);
+
+  for (const nc of noiseConvs) {
+    const l1 = evaluateLayer1PreFilter(nc);
+    assert.equal(l1.matched, true, `Expected Layer 1 filter to catch ${nc.peerName}`);
+    assert.equal(l1.skipByDefault, true);
+  }
+
+  const plan = await buildIntakePlan({
+    conversations: [...noiseConvs, ...businessConvs],
+    graph: crmGraph,
+    includeNoise: false,
+    classifier: 'rules',
+  });
+
+  assert.equal(plan.skippedPreFilter.length, noiseConvs.length);
+  assert.equal(plan.planned.length, 3);
+  assert.equal(plan.planned.every(p => p.input.actionableSales === true), true);
+  assert.equal(plan.planned.every(p => p.input.occurredAt >= '2026-12-13T00:00:00.000Z'), true);
+
+  const acmePlan = plan.planned.find(p => p.input.matchedOrganization?.id === 'org-acme');
+  assert.ok(acmePlan);
+  assert.equal(acmePlan.input.matchedOpportunity?.id, 'opp-acme-pilot');
+  assert.equal(acmePlan.input.targetOpportunityRevision, 3);
+  assert.equal(acmePlan.input.relationshipClass, 'existing_client');
+
+  const didiPlan = plan.planned.find(p => p.input.matchedOrganization?.id === 'org-didi');
+  assert.ok(didiPlan);
+  assert.equal(didiPlan.input.relationshipClass, 'lead');
+});
+
+test('mdn-foundry collectAndIngest keys companyRoutedRawKeys by conv.rawKey so PersonalLife excludes company sales leads while preserving personal threads', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mdn-unified-routing-'));
+  try {
+    const nowIso = '2026-12-13T12:30:00.000Z';
+    const tFresh = Math.floor(Date.parse('2026-12-13T12:10:00.000Z') / 1000);
+    const cachePath = join(tmp, 'unified-channel-cache.json');
+    const lockPath = join(tmp, 'comm-channel-bus.lock');
+    const emptyJson = join(tmp, 'empty.json');
+    writeFileSync(emptyJson, '{}', 'utf8');
+
+    const report = await collectAndIngest({
+      mode: 'dry-run',
+      channels: ['wechat'],
+      classifier: 'rules',
+      windowHours: 72,
+      now: new Date(nowIso),
+      token: '',
+      gatewayUrl: 'http://127.0.0.1:1',
+      overridesPath: emptyJson,
+      knownContactsPath: emptyJson,
+      unifiedCachePath: cachePath,
+      busLockPath: lockPath,
+      wechatCollectorOptions: {
+        ftsFallback: { async querySessionMessages() { return { ok: true, used: false, messages: [] }; } },
+        execJson: async (_cmd, args) => {
+          if (args.includes('sessions')) {
+            return {
+              meta: { status: 'ok', unknown_shards: [] },
+              sessions: [
+                { username: 'wxid_sales_lead_x', chat: 'Prospect X', chat_type: 'private', timestamp: tFresh },
+                { username: 'wxid_personal_friend_y', chat: '好友 Y', chat_type: 'private', timestamp: tFresh },
+              ],
+            };
+          }
+          const target = args[2];
+          if (target === 'wxid_sales_lead_x') {
+            return {
+              meta: { status: 'ok', unknown_shards: [], chat_latest_timestamp: tFresh, session_last_timestamp: tFresh },
+              messages: [{ id: 'm-lead-1', sender: 'Prospect X', content: '请发一下 AI 转型试点方案和 SOW 报价单', timestamp: tFresh }],
+            };
+          }
+          return {
+            meta: { status: 'ok', unknown_shards: [], chat_latest_timestamp: tFresh, session_last_timestamp: tFresh },
+            messages: [{ id: 'm-friend-1', sender: '好友 Y', content: '周末吃饭一起去静安寺喝咖啡呀', timestamp: tFresh }],
+          };
+        },
+      },
+    });
+
+    assert.equal(report.status, 'ok');
+    assert.equal(report.plannedCount, 2);
+    const actionableLeads = report.plannedPayloads.filter(p => p.input.actionableSales === true);
+    const personalNonSales = report.plannedPayloads.filter(p => p.input.relationshipClass === 'personal' && p.input.actionableSales === false);
+    assert.equal(actionableLeads.length, 1);
+    assert.equal(personalNonSales.length, 1);
+
+    const rawCache = JSON.parse(readFileSync(cachePath, 'utf8'));
+    assert.equal(rawCache.channels.wechat.length, 2, 'Unified cache retains raw human chats for PersonalLife');
+    assert.equal(rawCache.companyRoutedRawKeys['wx:wxid_sales_lead_x']?.relationshipClass, 'sales_lead');
+    assert.equal(rawCache.companyRoutedRawKeys['wx:wxid_personal_friend_y'], undefined);
+
+    // PersonalLife cache-hit excludes company sales lead and keeps personal friend chat!
+    const personalRes = await collectPersonalWeChatChannel(7, 10, 18, {
+      nowMs: Date.parse(nowIso),
+      readSnapshot: opts => readFreshUnifiedChannelSnapshot({ ...opts, cachePath }),
+      withLock: async (_label, fn) => fn(),
+      runCommand: async () => {
+        throw new Error('wx MUST NOT be called on unified cache hit');
+      },
+    });
+    assert.equal(personalRes.cacheHit, true);
+    assert.deepEqual(personalRes.threads.map(t => t.sessionKey), ['wxid_personal_friend_y']);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
