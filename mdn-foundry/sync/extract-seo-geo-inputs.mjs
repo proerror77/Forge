@@ -52,6 +52,8 @@ const DEFAULT_SITE_URL = 'https://www.mandonothing.com/';
 const DEFAULT_WEBSITE_REPO_DIR = join(homedir(), 'Documents', 'mandonothingpage');
 const DEFAULT_SEO_CRM_CONFIG_PATH = join(homedir(), '.config', 'mandonothing', 'seo-crm.json');
 const DEFAULT_FEISHU_OPENAPI_BASE = 'https://open.feishu.cn/open-apis';
+const DEFAULT_FEISHU_MAX_PAGES = 50;
+const MAX_EVIDENCE_NOTES_CHARS = 2000;
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_TIMEOUT_MS = 12_000;
 const DEFAULT_URL_INSPECTION_CONCURRENCY = 4;
@@ -1802,6 +1804,58 @@ function buildEffectiveFieldIds(seoCrmFields = null, overrideFieldIds = null) {
   return mapping;
 }
 
+function resolveUserPath(rawPath, baseDir = null) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return join(homedir(), trimmed.slice(2));
+  }
+  return baseDir ? resolve(baseDir, trimmed) : resolve(trimmed);
+}
+
+function scrubFeishuError(err, secrets = []) {
+  let msg = sanitizeSecret(err, '');
+  for (const secret of secrets) {
+    if (secret) msg = sanitizeSecret(msg, secret);
+  }
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'Feishu request failed';
+}
+
+function makeIncompletePaginationError(message) {
+  const err = new Error(message);
+  err.incompletePagination = true;
+  return err;
+}
+
+function serializeBoundedAttributionNotes(notesPayload, maxChars = MAX_EVIDENCE_NOTES_CHARS) {
+  const direct = JSON.stringify(notesPayload);
+  if (direct.length <= maxChars) return direct;
+
+  const bounded = { ...notesPayload };
+  const keys = Object.keys(bounded);
+  for (let round = 0; round < 64; round += 1) {
+    const serialized = JSON.stringify(bounded);
+    if (serialized.length <= maxChars) return serialized;
+    const overflow = serialized.length - maxChars;
+    let longestKey = null;
+    let longestLen = 0;
+    for (const k of keys) {
+      if (typeof bounded[k] === 'string' && bounded[k].length > longestLen) {
+        longestKey = k;
+        longestLen = bounded[k].length;
+      }
+    }
+    if (!longestKey || longestLen === 0) break;
+    const cut = Math.max(1, Math.min(longestLen, Math.ceil(overflow / 2)));
+    const nextVal = bounded[longestKey].slice(0, Math.max(0, longestLen - cut)).replace(/[\uD800-\uDBFF]$/, '');
+    bounded[longestKey] = nextVal || null;
+  }
+  const finalJson = JSON.stringify(bounded);
+  if (finalJson.length <= maxChars) return finalJson;
+  return JSON.stringify(Object.fromEntries(keys.map(k => [k, null])));
+}
+
 export function loadFeishuWebsiteInquiriesConfig({
   websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
   seoCrmConfigPath = undefined,
@@ -1822,16 +1876,16 @@ export function loadFeishuWebsiteInquiriesConfig({
   if (seoCrmConfigPath === null) {
     resolvedConfigPath = null;
   } else if (typeof seoCrmConfigPath === 'string' && seoCrmConfigPath.trim()) {
-    resolvedConfigPath = resolve(seoCrmConfigPath.trim());
+    resolvedConfigPath = resolveUserPath(seoCrmConfigPath);
   } else if (typeof env?.MDN_SEO_CRM_CONFIG_PATH === 'string' && env.MDN_SEO_CRM_CONFIG_PATH.trim()) {
-    resolvedConfigPath = resolve(env.MDN_SEO_CRM_CONFIG_PATH.trim());
+    resolvedConfigPath = resolveUserPath(env.MDN_SEO_CRM_CONFIG_PATH);
   } else {
     const watchwordsPath = join(websiteRepoDir, 'data', 'seo', 'watchwords.json');
     if (existsSync(watchwordsPath)) {
       try {
         const ww = JSON.parse(readFileSync(watchwordsPath, 'utf8'));
         if (typeof ww?.businessReporting?.configFile === 'string' && ww.businessReporting.configFile.trim()) {
-          resolvedConfigPath = resolve(ww.businessReporting.configFile.trim());
+          resolvedConfigPath = resolveUserPath(ww.businessReporting.configFile, websiteRepoDir);
         }
       } catch {
         // Ignore unreadable watchwords.json; fall back to default config path
@@ -1848,7 +1902,7 @@ export function loadFeishuWebsiteInquiriesConfig({
     try {
       fileCfg = JSON.parse(readFileSync(resolvedConfigPath, 'utf8')) ?? {};
     } catch (err) {
-      configWarning = `Invalid seo-crm.json (${sanitizeErrorMessage(err)})`;
+      configWarning = `Invalid seo-crm.json (${scrubFeishuError(err)})`;
       fileCfg = {};
     }
   }
@@ -1928,6 +1982,7 @@ function defaultLarkCliRunner(larkCliPath, args, cwd, timeoutMs) {
 function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
   larkCliRunner = null,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxPages = DEFAULT_FEISHU_MAX_PAGES,
 } = {}) {
   const scratchDir = mkdtempSync(join(tmpdir(), 'mdn-feishu-inquiries-'));
   try {
@@ -1935,12 +1990,15 @@ function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
     const runner = larkCliRunner
       ?? ((args, cwd) => defaultLarkCliRunner(config.larkCliPath, args, cwd, Math.max(timeoutMs, 30_000)));
     const safeIdSet = new Set(config.safeFieldIds);
+    const effectiveMaxPages = Math.max(1, Number.isInteger(maxPages) ? maxPages : DEFAULT_FEISHU_MAX_PAGES);
     const records = [];
     let offset = 0;
+    const seenOffsets = new Set([0]);
     let firstRev = null;
     let pagesFetched = 0;
+    let completed = false;
 
-    for (let page = 0; page < 50; page += 1) {
+    for (let page = 0; page < effectiveMaxPages; page += 1) {
       const filename = `inquiries-${page}.ndjson`;
       const args = [
         'base', '+record-list',
@@ -2009,11 +2067,21 @@ function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
       }
 
       pagesFetched += 1;
-      if (manifest.has_more === false) break;
-      if (!Number.isInteger(manifest.next_offset) || manifest.next_offset <= offset) {
-        throw new Error('Feishu Bitable pagination incomplete (invalid next_offset)');
+      if (manifest.has_more === false) {
+        completed = true;
+        break;
       }
+      if (!Number.isInteger(manifest.next_offset) || manifest.next_offset <= offset || seenOffsets.has(manifest.next_offset)) {
+        throw makeIncompletePaginationError('Feishu Bitable pagination incomplete (stalled or invalid next_offset)');
+      }
+      seenOffsets.add(manifest.next_offset);
       offset = manifest.next_offset;
+    }
+
+    if (!completed) {
+      throw makeIncompletePaginationError(
+        `Feishu Bitable pagination incomplete (reached ${effectiveMaxPages}-page cap with has_more=true)`,
+      );
     }
 
     return {
@@ -2021,6 +2089,7 @@ function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
       transport: 'lark_cli',
       tableId: config.tableId,
       fieldIds: config.fieldIds,
+      incompletePagination: false,
       warning: null,
       records,
       stats: {
@@ -2036,16 +2105,12 @@ function fetchFeishuWebsiteInquiriesViaLarkCli(config, {
 async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
   fetcher = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxPages = DEFAULT_FEISHU_MAX_PAGES,
 } = {}) {
   let token = config.accessToken;
   const secretsToScrub = [config.appSecret, config.accessToken].filter(Boolean);
-  const scrub = err => {
-    let msg = err instanceof Error ? err.message : String(err ?? 'unknown error');
-    for (const secret of secretsToScrub) {
-      msg = sanitizeSecret(msg, secret);
-    }
-    return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'Feishu OpenAPI request failed';
-  };
+  const scrub = err => scrubFeishuError(err, secretsToScrub);
+  const effectiveMaxPages = Math.max(1, Number.isInteger(maxPages) ? maxPages : DEFAULT_FEISHU_MAX_PAGES);
 
   try {
     if (!token) {
@@ -2054,6 +2119,8 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
           status: 'unavailable',
           transport: 'openapi',
           tableId: config.tableId,
+          fieldIds: config.fieldIds,
+          incompletePagination: false,
           warning: 'Feishu OpenAPI credentials unavailable (missing FEISHU_APP_ID/FEISHU_APP_SECRET)',
           records: [],
           stats: { recordsFetched: 0, pagesFetched: 0 },
@@ -2079,19 +2146,93 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
       secretsToScrub.push(token);
     }
 
-    const records = [];
-    let pageToken = '';
-    let pagesFetched = 0;
-    for (let page = 0; page < 50; page += 1) {
-      const qs = new URLSearchParams({
-        page_size: '500',
-        automatic_fields: 'true',
-      });
-      if (pageToken) qs.set('page_token', pageToken);
-      const url = `${config.openApiBase}/bitable/v1/apps/${encodeURIComponent(config.appToken)}/tables/${encodeURIComponent(config.tableId)}/records?${qs.toString()}`;
-      const res = await fetcher(url, {
+    // Step 1: Fetch table field schema metadata only (zero records, zero PII)
+    // to resolve allowlisted safeFieldIds -> current field_name for server-side projection.
+    const safeIdSet = new Set(config.safeFieldIds);
+    const safeFieldNameToId = new Map();
+    const matchedSafeFieldIds = new Set();
+    let fieldsPageToken = '';
+    const seenFieldsPageTokens = new Set();
+    let fieldsCompleted = false;
+
+    for (let page = 0; page < effectiveMaxPages; page += 1) {
+      const fqs = new URLSearchParams({ page_size: '100' });
+      if (fieldsPageToken) fqs.set('page_token', fieldsPageToken);
+      const fieldsUrl = `${config.openApiBase}/bitable/v1/apps/${encodeURIComponent(config.appToken)}/tables/${encodeURIComponent(config.tableId)}/fields?${fqs.toString()}`;
+      const fRes = await fetcher(fieldsUrl, {
         method: 'GET',
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const fText = await fRes.text();
+      let fData = {};
+      try {
+        fData = fText ? JSON.parse(fText) : {};
+      } catch {
+        fData = {};
+      }
+      if (!fRes.ok || (fData.code !== undefined && fData.code !== 0)) {
+        throw new Error(`Feishu Bitable fields metadata read failed (HTTP ${fRes.status}, code ${fData.code ?? 'unknown'})`);
+      }
+      const fieldItems = Array.isArray(fData?.data?.items) ? fData.data.items : [];
+      for (const field of fieldItems) {
+        const fid = String(field?.field_id ?? field?.id ?? '').trim();
+        const fname = String(field?.field_name ?? field?.name ?? '').trim();
+        if (fid && fname && safeIdSet.has(fid)) {
+          safeFieldNameToId.set(fname, fid);
+          matchedSafeFieldIds.add(fid);
+        }
+      }
+      const hasMore = fData?.data?.has_more;
+      if (hasMore === false) {
+        fieldsCompleted = true;
+        break;
+      }
+      if (hasMore !== true) {
+        throw makeIncompletePaginationError('Feishu Bitable fields pagination incomplete (missing boolean has_more)');
+      }
+      const nextToken = typeof fData?.data?.page_token === 'string' ? fData.data.page_token.trim() : '';
+      if (!nextToken || seenFieldsPageTokens.has(nextToken)) {
+        throw makeIncompletePaginationError('Feishu Bitable fields pagination incomplete (missing or repeated page_token)');
+      }
+      seenFieldsPageTokens.add(nextToken);
+      fieldsPageToken = nextToken;
+    }
+
+    if (!fieldsCompleted) {
+      throw makeIncompletePaginationError(
+        `Feishu Bitable fields pagination incomplete (reached ${effectiveMaxPages}-page cap with has_more=true)`,
+      );
+    }
+
+    if (safeFieldNameToId.size === 0 || !matchedSafeFieldIds.has(config.fieldIds.inquiryId)) {
+      throw new Error('Feishu Bitable table schema missing required safe inquiry fields; failing closed');
+    }
+
+    const resolvedSafeFieldNames = [...safeFieldNameToId.keys()].sort((a, b) => a.localeCompare(b));
+
+    // Step 2: Server-side projected search (`POST .../records/search`) passing ONLY allowlisted field_names
+    // so non-allowlisted PII columns NEVER leave Feishu over HTTP.
+    const records = [];
+    let pageToken = '';
+    const seenPageTokens = new Set();
+    let pagesFetched = 0;
+    let completed = false;
+
+    for (let page = 0; page < effectiveMaxPages; page += 1) {
+      const qs = new URLSearchParams({ page_size: '500' });
+      if (pageToken) qs.set('page_token', pageToken);
+      const url = `${config.openApiBase}/bitable/v1/apps/${encodeURIComponent(config.appToken)}/tables/${encodeURIComponent(config.tableId)}/records/search?${qs.toString()}`;
+      const res = await fetcher(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          field_names: resolvedSafeFieldNames,
+          automatic_fields: true,
+        }),
         signal: AbortSignal.timeout(timeoutMs),
       });
       const text = await res.text();
@@ -2102,21 +2243,47 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
         data = {};
       }
       if (!res.ok || (data.code !== undefined && data.code !== 0)) {
-        throw new Error(`Feishu Bitable records read failed (HTTP ${res.status}, code ${data.code ?? 'unknown'})`);
+        throw new Error(`Feishu Bitable records search failed (HTTP ${res.status}, code ${data.code ?? 'unknown'})`);
       }
       const items = Array.isArray(data?.data?.items) ? data.data.items : [];
       for (const item of items) {
+        const rawFields = item?.fields && typeof item.fields === 'object' ? item.fields : {};
+        const projectedFields = {};
+        for (const [colName, fieldId] of safeFieldNameToId.entries()) {
+          if (Object.hasOwn(rawFields, colName) && rawFields[colName] !== undefined) {
+            projectedFields[fieldId] = rawFields[colName];
+          }
+        }
         records.push({
           record_id: typeof item?.record_id === 'string' ? item.record_id : '',
           created_time: item?.created_time ?? null,
-          last_modified_time: item?.last_modified_time ?? null,
-          // Strictly strip all non-allowlisted / PII columns immediately upon receipt
-          fields: projectSafeFeishuFields(item?.fields ?? {}, config.fieldIds),
+          fields: projectedFields,
         });
       }
       pagesFetched += 1;
-      if (!data?.data?.has_more || !data?.data?.page_token) break;
-      pageToken = String(data.data.page_token);
+      const hasMore = data?.data?.has_more;
+      if (hasMore === false) {
+        completed = true;
+        break;
+      }
+      if (hasMore !== true) {
+        throw makeIncompletePaginationError('Feishu Bitable pagination incomplete (missing boolean has_more)');
+      }
+      const nextToken = typeof data?.data?.page_token === 'string' ? data.data.page_token.trim() : '';
+      if (!nextToken) {
+        throw makeIncompletePaginationError('Feishu Bitable pagination incomplete (has_more=true with empty page_token)');
+      }
+      if (seenPageTokens.has(nextToken)) {
+        throw makeIncompletePaginationError('Feishu Bitable pagination incomplete (repeated/stalled page_token)');
+      }
+      seenPageTokens.add(nextToken);
+      pageToken = nextToken;
+    }
+
+    if (!completed) {
+      throw makeIncompletePaginationError(
+        `Feishu Bitable pagination incomplete (reached ${effectiveMaxPages}-page cap with has_more=true)`,
+      );
     }
 
     return {
@@ -2124,6 +2291,7 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
       transport: 'openapi',
       tableId: config.tableId,
       fieldIds: config.fieldIds,
+      incompletePagination: false,
       warning: null,
       records,
       stats: {
@@ -2137,6 +2305,7 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
       transport: 'openapi',
       tableId: config.tableId,
       fieldIds: config.fieldIds,
+      incompletePagination: Boolean(err?.incompletePagination),
       warning: scrub(err),
       records: [],
       stats: { recordsFetched: 0, pagesFetched: 0 },
@@ -2153,6 +2322,7 @@ export async function fetchFeishuWebsiteInquiries({
   larkCliRunner = null,
   fetcher = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxPages = DEFAULT_FEISHU_MAX_PAGES,
   env = process.env,
 } = {}) {
   if (skipFeishuInquiries) {
@@ -2160,6 +2330,7 @@ export async function fetchFeishuWebsiteInquiries({
       status: 'skipped',
       transport: null,
       tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+      incompletePagination: false,
       warning: 'Skipped via --skip-feishu-inquiries',
       records: [],
       stats: { recordsFetched: 0, pagesFetched: 0 },
@@ -2182,6 +2353,7 @@ export async function fetchFeishuWebsiteInquiries({
           transport: 'injected',
           tableId: config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
           fieldIds: config.fieldIds,
+          incompletePagination: false,
           warning: null,
           records: injected,
           stats: { recordsFetched: injected.length, pagesFetched: 1 },
@@ -2193,6 +2365,7 @@ export async function fetchFeishuWebsiteInquiries({
         transport: injected?.transport ?? 'injected',
         tableId: injected?.tableId ?? config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
         fieldIds: injected?.fieldIds ?? config.fieldIds,
+        incompletePagination: Boolean(injected?.incompletePagination),
         warning: injected?.warning ?? null,
         records: recs,
         stats: {
@@ -2206,7 +2379,8 @@ export async function fetchFeishuWebsiteInquiries({
         transport: 'injected',
         tableId: config.tableId ?? DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
         fieldIds: config.fieldIds,
-        warning: sanitizeSecret(err, config.appSecret || config.accessToken || ''),
+        incompletePagination: Boolean(err?.incompletePagination),
+        warning: scrubFeishuError(err, [config.appSecret, config.accessToken]),
         records: [],
         stats: { recordsFetched: 0, pagesFetched: 0 },
       };
@@ -2219,6 +2393,7 @@ export async function fetchFeishuWebsiteInquiries({
       transport: null,
       tableId: config.tableId,
       fieldIds: config.fieldIds,
+      incompletePagination: false,
       warning: config.warning,
       records: [],
       stats: { recordsFetched: 0, pagesFetched: 0 },
@@ -2230,18 +2405,19 @@ export async function fetchFeishuWebsiteInquiries({
     (!config.transport && Boolean(config.accessToken || (config.appId && config.appSecret)));
 
   if (useOpenApi) {
-    return fetchFeishuWebsiteInquiriesViaOpenApi(config, { fetcher, timeoutMs });
+    return fetchFeishuWebsiteInquiriesViaOpenApi(config, { fetcher, timeoutMs, maxPages });
   }
 
   try {
-    return fetchFeishuWebsiteInquiriesViaLarkCli(config, { larkCliRunner, timeoutMs });
+    return fetchFeishuWebsiteInquiriesViaLarkCli(config, { larkCliRunner, timeoutMs, maxPages });
   } catch (err) {
     return {
       status: 'unavailable',
       transport: 'lark_cli',
       tableId: config.tableId,
       fieldIds: config.fieldIds,
-      warning: sanitizeErrorMessage(err),
+      incompletePagination: Boolean(err?.incompletePagination),
+      warning: scrubFeishuError(err, [config.appSecret, config.accessToken]),
       records: [],
       stats: { recordsFetched: 0, pagesFetched: 0 },
     };
@@ -2422,6 +2598,7 @@ export function mapFeishuWebsiteInquiryRecord(
     registeredPaths = new Set(),
     oppLookup = { oppById: new Map(), oppByRecordId: new Map() },
     activeHypothesesByPath = new Map(),
+    existingEvidenceIdByInquiryId = null,
     fieldIds = null,
   } = {},
 ) {
@@ -2437,8 +2614,10 @@ export function mapFeishuWebsiteInquiryRecord(
   const occurredAt =
     normalizeFeishuTimestampUtc(readBitableField(fieldsObj, 'receivedAt', fieldIds)) ||
     normalizeFeishuTimestampUtc(record.created_time ?? record.createdTime);
+  // Immutable first-recorded timestamp (Evidence.recordedAt semantics in foundation.mjs:162).
+  // Never derive from last_modified_time (diverges across lark-cli vs OpenAPI and causes churn on unprojected edits).
   const recordedAt =
-    normalizeFeishuTimestampUtc(record.last_modified_time ?? record.lastModifiedTime) ||
+    normalizeFeishuTimestampUtc(record.created_time ?? record.createdTime) ||
     occurredAt;
 
   const rawOpp = readBitableField(fieldsObj, 'opportunity', fieldIds);
@@ -2464,7 +2643,7 @@ export function mapFeishuWebsiteInquiryRecord(
     referrerDomain: normalizeReferrerDomain(readBitableField(fieldsObj, 'referrerDomain', fieldIds)),
     locale: sanitizeAttributionValue(readBitableField(fieldsObj, 'locale', fieldIds), 32),
   };
-  const notes = JSON.stringify(notesPayload);
+  const notes = serializeBoundedAttributionNotes(notesPayload, MAX_EVIDENCE_NOTES_CHARS);
 
   const hypothesisId = activeHypothesesByPath.get(landingPagePath)?.[0] ?? '';
 
@@ -2475,9 +2654,13 @@ export function mapFeishuWebsiteInquiryRecord(
   const safeIdSuffix = (inquiryId || recordId || fallbackDigest)
     .replace(/[^A-Za-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '') || fallbackDigest;
-  // Prefix 'ev-funnel-' satisfies FIELD_AUTHORITY.Evidence writerByPrefix (GrowthFunnelAttributionSource)
-  // so ReconcileSourceLinks auto-reconciles EvidenceOpportunity natively.
-  const id = `ev-funnel-inq-${safeIdSuffix}`.slice(0, 200);
+  // Preserve existing Gateway funnel Evidence.id for the same inquiryId (e.g. legacy ev-funnel-<digest>)
+  // so fullSyncBehavior:'upsert' updates in-place without leaving duplicate stale Evidence objects.
+  // For new inquiries, emit canonical ev-funnel-inq-<inquiryId> (matching FIELD_AUTHORITY.Evidence writerByPrefix).
+  const preservedExistingId = inquiryId && existingEvidenceIdByInquiryId instanceof Map
+    ? String(existingEvidenceIdByInquiryId.get(inquiryId) ?? '').trim()
+    : '';
+  const id = (preservedExistingId || `ev-funnel-inq-${safeIdSuffix}`).slice(0, 200);
   const name = `Website Inquiry Attribution: ${landingPagePath} (${inquiryId || recordId || fallbackDigest})`.slice(0, 500);
   // 'outreach_activity' satisfies strict Evidence.kind enum in crm-and-outreach.mjs & Foundry model.parseObject.
   const kind = 'outreach_activity';
@@ -2554,16 +2737,17 @@ function parseFunnelAttributionFromEvidence(ev) {
     if (pathMatch) landingPagePath = pathMatch[1];
   }
   const inquiryId = String(p.sourceId ?? '').trim();
+  const evId = String(ev?.ref?.id ?? p.id ?? '').trim();
   return {
-    id: p.id,
-    name: p.name ?? `官网询盘归因 ${inquiryId || p.id}`,
+    id: evId,
+    name: p.name ?? `官网询盘归因 ${inquiryId || evId}`,
     kind: p.kind ?? 'outreach_activity',
     sourceRef: sourceRef || `growth-funnel:${hypothesisId || 'organic'}:${landingPagePath || '/'}`,
     sourceVersion: p.sourceVersion ?? 'v1',
     occurredAt: p.occurredAt ?? p.recordedAt ?? '',
     recordedAt: p.recordedAt ?? p.occurredAt ?? '',
     sourceSystem: sourceSystem === 'website_inquiry' ? 'website_inquiry' : 'pipe-mdn-crm-funnel-link',
-    sourceId: inquiryId || p.id,
+    sourceId: inquiryId || evId,
     confirmationState: p.confirmationState ?? 'provisional',
     notes: p.notes ?? '',
     matchedOpportunityId: String(p.matchedOpportunityId ?? '').trim(),
@@ -2609,6 +2793,28 @@ export function extractCrmFunnelLinks({
   let feishuRealUnmatchedRowsEmitted = 0;
   let feishuUnregisteredLandingRowsEmitted = 0;
 
+  // Index existing Gateway funnel Evidence.id by inquiryId so migrating legacy ev-funnel-<digest>
+  // records updates in-place under fullSyncBehavior:'upsert' instead of leaving duplicate Evidence objects.
+  const existingEvidenceCandidatesByInquiryId = new Map();
+  for (const ev of existingEvidences) {
+    const parsed = parseFunnelAttributionFromEvidence(ev);
+    if (!parsed?.id || !parsed?.inquiryId) continue;
+    if (!existingEvidenceCandidatesByInquiryId.has(parsed.inquiryId)) {
+      existingEvidenceCandidatesByInquiryId.set(parsed.inquiryId, []);
+    }
+    existingEvidenceCandidatesByInquiryId.get(parsed.inquiryId).push(parsed.id);
+  }
+  const existingEvidenceIdByInquiryId = new Map();
+  for (const [inqId, candidateIds] of existingEvidenceCandidatesByInquiryId.entries()) {
+    const uniqueSorted = [...new Set(candidateIds)].sort((a, b) => {
+      const aFunnel = a.startsWith('ev-funnel-') ? 0 : 1;
+      const bFunnel = b.startsWith('ev-funnel-') ? 0 : 1;
+      if (aFunnel !== bFunnel) return aFunnel - bFunnel;
+      return a.localeCompare(b);
+    });
+    existingEvidenceIdByInquiryId.set(inqId, uniqueSorted[0]);
+  }
+
   // 1. Upstream Feishu Website Inquiries (`tblr1YajEUwf6sRA`, highest precedence for full attribution)
   const mappedFeishu = [];
   for (const rec of Array.isArray(feishuInquiryRecords) ? feishuInquiryRecords : []) {
@@ -2616,6 +2822,7 @@ export function extractCrmFunnelLinks({
       registeredPaths,
       oppLookup,
       activeHypothesesByPath,
+      existingEvidenceIdByInquiryId,
       fieldIds: feishuFieldIds,
     });
     if (mapped) mappedFeishu.push(mapped);
@@ -2842,6 +3049,7 @@ export async function extractSeoGeoInputs(options = {}) {
         transport: null,
         tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
         fieldIds: null,
+        incompletePagination: false,
         warning: 'Skipped via --skip-funnel',
         records: [],
         stats: { recordsFetched: 0, pagesFetched: 0 },
@@ -2855,8 +3063,13 @@ export async function extractSeoGeoInputs(options = {}) {
         larkCliRunner: options.larkCliRunner,
         fetcher,
         timeoutMs,
+        maxPages: options.feishuMaxPages,
         env: options.env ?? process.env,
       });
+
+  const feishuIncompletePagination = Boolean(feishuResult.incompletePagination);
+  const feishuInquiriesDegraded =
+    feishuResult.status === 'unavailable' || feishuResult.status === 'error';
 
   const hypothesisTargetPathsById = options.skipFunnel
     ? new Map()
@@ -2899,9 +3112,29 @@ export async function extractSeoGeoInputs(options = {}) {
         now,
       });
 
+  // Fail closed on incomplete Feishu pagination: NEVER write or overwrite mdn_crm_funnel_link.csv
+  // with a truncated snapshot. Also preserve an existing on-disk CSV if Feishu is transiently unavailable.
+  const preserveExistingFunnelOnDegraded = feishuInquiriesDegraded && existsSync(funnelPath);
   const funnelWrite = options.skipFunnel
     ? { path: funnelPath, changed: false, skipped: true, rows: 0 }
-    : writeCsvIfChanged(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
+    : feishuIncompletePagination
+      ? {
+          path: funnelPath,
+          changed: false,
+          skipped: true,
+          preserved: existsSync(funnelPath),
+          reason: 'feishu_incomplete_pagination',
+          rows: 0,
+        }
+      : preserveExistingFunnelOnDegraded
+        ? {
+            path: funnelPath,
+            changed: false,
+            preserved: true,
+            reason: 'feishu_inquiries_unavailable',
+            rows: funnelResult.rows.length,
+          }
+        : writeCsvIfChanged(funnelPath, CRM_FUNNEL_HEADERS, funnelResult.rows);
 
   // 4. Native Foundry TimeSeries ingestion (`POST /ontology/services/ingest_time_series`)
   //    CRITICAL INVARIANT: ONLY ingest real observed points; NEVER zero-fill unmeasured pages
@@ -2952,7 +3185,7 @@ export async function extractSeoGeoInputs(options = {}) {
   if (!options.skipGsc && (gscSyncWrite.changed || forceTrigger)) {
     pipelinesToTrigger.push('pipe-mdn-gsc-sync');
   }
-  if (!options.skipFunnel && (funnelWrite.changed || forceTrigger)) {
+  if (!options.skipFunnel && !feishuIncompletePagination && (funnelWrite.changed || (forceTrigger && !preserveExistingFunnelOnDegraded))) {
     pipelinesToTrigger.push('pipe-mdn-crm-funnel-link');
   }
 
@@ -2988,8 +3221,6 @@ export async function extractSeoGeoInputs(options = {}) {
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
-  const feishuInquiriesDegraded =
-    feishuResult.status === 'unavailable' || feishuResult.status === 'error';
   const tspIngestDegraded =
     tspIngest.status === 'partial' || tspIngest.status === 'error';
   const pipelineTriggerDegraded =
@@ -3057,6 +3288,7 @@ export async function extractSeoGeoInputs(options = {}) {
         status: feishuResult.status,
         transport: feishuResult.transport ?? null,
         tableId: feishuResult.tableId ?? null,
+        incompletePagination: feishuIncompletePagination,
         warning: feishuResult.warning ?? null,
         recordsFetched: feishuResult.stats?.recordsFetched ?? 0,
         pagesFetched: feishuResult.stats?.pagesFetched ?? 0,
