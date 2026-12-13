@@ -1,0 +1,1035 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  buildSeoGeoDataConnections,
+  ensureSeoGeoObjectSets,
+  SEO_GEO_OBJECT_SETS,
+  SEO_GEO_PIPELINES,
+  SEO_GEO_SEMANTIC_INDEXES,
+} from '../deploy/activate-v080-seo-geo.mjs';
+import {
+  buildIntentCandidateCluster,
+  cosineSimilarity,
+  deriveEditPolicies,
+  embedTextLocal,
+  extractSanitizedPainThemes,
+  FIELD_AUTHORITY,
+  matchQueryToIntentCluster,
+  mergeFanOutQueries,
+  normalizeIntentQuery,
+  resolveIntentClusterRefreshRow,
+  sanitizeIntentSignalText,
+  synthesizeIntentClusterPainSignals,
+} from '../implementation.mjs';
+import {
+  buildGscQueryId,
+  classifyBrandNavQuery,
+  deriveGscQueryLocale,
+  extractGscQueries,
+  extractSeoGeoInputs,
+  GSC_QUERIES_HEADERS,
+  normalizeGscQueryText,
+} from '../sync/extract-seo-geo-inputs.mjs';
+
+function parseCsvLine(line) {
+  const cols = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"' && line[i + 1] === '"') {
+        cur += '"';
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      cols.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur);
+  return cols;
+}
+
+function parseCsvRows(csvText) {
+  const lines = csvText.trim().split('\n');
+  const headers = parseCsvLine(lines[0]);
+  return lines.slice(1).map((line) => {
+    const values = parseCsvLine(line);
+    return Object.fromEntries(headers.map((h, i) => [h, values[i] ?? '']));
+  });
+}
+
+function createMockObjectsGraph({
+  objectsByType = {},
+  links = {},
+} = {}) {
+  const byType = new Map(Object.entries(objectsByType));
+  return {
+    async queryAll(query) {
+      return [...(byType.get(query?.type) ?? [])];
+    },
+    async follow(ref, linkName) {
+      const key = `${ref.type}:${ref.id}:${linkName}`;
+      return [...(links[key] ?? [])];
+    },
+    async linkedTargets(refs, linkName) {
+      const result = new Map();
+      for (const ref of refs) {
+        const key = `${ref.type}:${ref.id}:${linkName}`;
+        result.set(`${ref.type}:${ref.id}`, [...(links[key] ?? [])]);
+      }
+      return result;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Contract A: mdn-gsc-queries-csv extraction, deterministic IDs & fail-closed
+// ---------------------------------------------------------------------------
+
+test('Contract A: deterministic IDs, locale derivation, brand-nav classification, and 15-column mdn_gsc_queries.csv extraction', async () => {
+  assert.deepEqual(GSC_QUERIES_HEADERS, [
+    'id', 'query', 'normalizedQuery', 'locale', 'url', 'path', 'windowKind',
+    'impressions', 'clicks', 'ctr', 'position', 'isBrandNav',
+    'sourceSystem', 'sourceVersion', 'occurredAt',
+  ]);
+  assert.equal(GSC_QUERIES_HEADERS.length, 15);
+
+  // Deterministic ID formula: gscq:<window>:<sha256(locale|norm_query|norm_path)[0:16]>
+  const normObj = normalizeGscQueryText('  Enterprise  Ontology  VS  RAG  ');
+  assert.equal(normObj.normalizedQuery, 'enterprise ontology vs rag');
+  const normQ = normObj.normalizedQuery;
+  const expectedHash = createHash('sha256').update('en|enterprise ontology vs rag|/guides/business-ontology-vs-rag/').digest('hex').slice(0, 16);
+  assert.equal(
+    buildGscQueryId('28d', 'en', normQ, '/guides/business-ontology-vs-rag/'),
+    `gscq:28d:${expectedHash}`,
+  );
+  assert.equal(
+    buildGscQueryId('7d', 'zh', '企业级业务本体 选型', '/zh/guides/ontology/'),
+    buildGscQueryId('7d', 'zh', '企业级业务本体 选型', '/zh/guides/ontology/'),
+  );
+
+  // Locale derivation
+  assert.equal(deriveGscQueryLocale('/zh/'), 'zh');
+  assert.equal(deriveGscQueryLocale('/zh/guides/business-ontology-vs-rag/'), 'zh');
+  assert.equal(deriveGscQueryLocale('/'), 'en');
+  assert.equal(deriveGscQueryLocale('/guides/business-ontology-vs-rag/'), 'en');
+
+  // isBrandNav classification
+  assert.equal(classifyBrandNavQuery('mandonothing'), true);
+  assert.equal(classifyBrandNavQuery('Man Do Nothing'), true);
+  assert.equal(classifyBrandNavQuery('mandonothing.com'), true);
+  assert.equal(classifyBrandNavQuery('mandonothing website'), true);
+  assert.equal(classifyBrandNavQuery('mandonothing 官网'), true);
+  assert.equal(classifyBrandNavQuery('mandonothing pricing'), false, 'Brand + pricing is commercial buyer intent, not pure nav');
+  assert.equal(classifyBrandNavQuery('mandonothing vs palantir'), false, 'Comparison query is commercial intent, not pure brand nav');
+  assert.equal(classifyBrandNavQuery('enterprise business ontology vs rag'), false);
+  assert.equal(classifyBrandNavQuery('mdn web docs'), false, 'Bare "mdn" MUST NOT trigger false-positive brand nav');
+  assert.equal(classifyBrandNavQuery('ai native software delivery transformation'), false);
+
+  // Real Search Analytics extraction with dimensions: ['query', 'page'] for 7d + 28d
+  const requests = [];
+  const res = await extractGscQueries({
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'GSC_QUERY_SECRET', source: 'env' }),
+    now: new Date('2026-12-14T01:10:00Z'),
+    fetcher: async (url, init) => {
+      assert.ok(String(url).includes('/searchAnalytics/query'));
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      assert.deepEqual(body.dimensions, ['query', 'page']);
+      assert.equal(body.startRow ?? 0, 0);
+      const is7d = body.startDate === '2026-12-05';
+      if (is7d) {
+        return Response.json({
+          rows: [
+            // Variant URLs (apex + ?utm) MUST aggregate onto canonical path with weighted position & recomputed ctr
+            { keys: ['Enterprise  Ontology  vs RAG', 'https://mandonothing.com/guides/business-ontology-vs-rag?utm=1'], impressions: 10, clicks: 2, position: 4.0 },
+            { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 20, clicks: 4, position: 7.0 },
+            { keys: ['mandonothing', 'https://www.mandonothing.com/'], impressions: 15, clicks: 10, position: 1.2 },
+          ],
+        });
+      }
+      return Response.json({
+        rows: [
+          { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 80, clicks: 12, position: 5.5 },
+          { keys: ['企业级 业务本体 与 rag 区别', 'https://www.mandonothing.com/zh/guides/business-ontology-vs-rag/'], impressions: 18, clicks: 3, position: 6.2 },
+          // Leaked /hyperframes/ path MUST remain in CSV so native Foundry Quarantine catches it!
+          { keys: ['leaked hyperframes demo', 'https://www.mandonothing.com/hyperframes/enterprise-ontology/'], impressions: 9, clicks: 0, position: 19.0 },
+        ],
+      });
+    },
+  });
+
+  assert.equal(res.status, 'measured');
+  assert.equal(res.incompletePagination, false);
+  assert.equal(requests.length, 2, 'MUST query both 7d and 28d windows');
+  assert.equal(res.stats.rows7d, 2);
+  assert.equal(res.stats.rows28d, 3);
+  assert.equal(res.rows.length, 5);
+  assert.equal(res.stats.brandNavRows, 1);
+  assert.equal(res.stats.hyperframesLeakRows, 1);
+
+  const agg7d = res.rows.find((r) => r.windowKind === '7d' && r.normalizedQuery === 'enterprise ontology vs rag');
+  assert.ok(agg7d);
+  assert.equal(agg7d.impressions, 30);
+  assert.equal(agg7d.clicks, 6);
+  assert.equal(agg7d.ctr, 0.2);
+  assert.equal(agg7d.position, 6, 'Weighted avg position (10*4 + 20*7) / 30 = 6');
+  assert.equal(agg7d.locale, 'en');
+  assert.equal(agg7d.path, '/guides/business-ontology-vs-rag/');
+  assert.equal(agg7d.url, 'https://www.mandonothing.com/guides/business-ontology-vs-rag/');
+  assert.equal(agg7d.isBrandNav, false);
+  assert.equal(agg7d.sourceSystem, 'pipe-mdn-gsc-queries');
+
+  const zhRow = res.rows.find((r) => r.locale === 'zh');
+  assert.ok(zhRow);
+  assert.equal(zhRow.windowKind, '28d');
+  assert.equal(zhRow.path, '/zh/guides/business-ontology-vs-rag/');
+
+  const brandRow = res.rows.find((r) => r.isBrandNav === true);
+  assert.ok(brandRow);
+  assert.equal(brandRow.normalizedQuery, 'mandonothing');
+
+  const hyperRow = res.rows.find((r) => r.path.startsWith('/hyperframes/'));
+  assert.ok(hyperRow, 'Leaked /hyperframes/* row MUST pass to CSV for native Foundry Quarantine');
+});
+
+test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow preserves prior CSV with zero fake 0s & triggers no pipeline', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-gsc-queries-failclosed-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const outDir = join(tmpDir, 'inputs');
+  const statusFile = join(tmpDir, 'status.json');
+  const secretTok = 'GSC_SUPER_SECRET_TOKEN_XYZ';
+
+  let gscQueryFail500 = false;
+  let gscQueryOverflow = false;
+  let gscQueryClicks = 5;
+  const triggeredPipelines = [];
+
+  const gw = createServer(async (req, res) => {
+    res.setHeader('Connection', 'close');
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/query') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ items: [] }));
+      return;
+    }
+    if (req.url === '/ontology/services/ingest_time_series') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, written: 1 }));
+      return;
+    }
+    if (req.url === '/ontology/services/list_pipelines') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        items: [
+          { id: '11111111-1111-4111-8111-111111111101', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
+          { id: '11111111-1111-4111-8111-111111111102', name: 'pipe-mdn-intent-cluster-refresh', version: '1.0.0', definition: { inputs: [{ alias: 'gscQueries', connectionName: 'mdn-gsc-queries-csv' }] } },
+        ],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/capture_input_snapshot') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: '22222222-2222-4222-8222-222222222201' }));
+      return;
+    }
+    if (req.url === '/ontology/services/run_pipeline') {
+      triggeredPipelines.push(body.pipelineId);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: '33333333-3333-4333-8333-333333333301', pipelineId: body.pipelineId, state: 'succeeded' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  gw.listen(0, '127.0.0.1');
+  await once(gw, 'listening');
+  t.after(() => new Promise((r) => gw.close(r)));
+  const gatewayUrl = `http://127.0.0.1:${gw.address().port}`;
+
+  const fetcher = async (url, init) => {
+    const s = String(url);
+    if (s.startsWith(gatewayUrl)) return fetch(url, init);
+    if (s.includes('/searchAnalytics/query')) {
+      const body = JSON.parse(init.body);
+      if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
+        if (gscQueryFail500) {
+          return new Response(JSON.stringify({ error: { message: `GSC 500 with ${secretTok}` } }), { status: 500 });
+        }
+        if (gscQueryOverflow) {
+          // Return full page of 2 rows when rowLimit is 2 so maxPages=1 triggers pagination fail-closed
+          return Response.json({
+            rows: [
+              { keys: ['q1', 'https://www.mandonothing.com/ontology/'], impressions: 5, clicks: 1, position: 4 },
+              { keys: ['q2', 'https://www.mandonothing.com/ontology/'], impressions: 6, clicks: 1, position: 5 },
+            ],
+          });
+        }
+        return Response.json({
+          rows: [
+            { keys: ['enterprise business ontology', 'https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, position: 4.5 },
+          ],
+        });
+      }
+      return Response.json({ rows: [{ keys: ['https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, position: 4.5 }] });
+    }
+    return Response.json({
+      inspectionResult: { indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-13T08:00:00Z' } },
+    });
+  };
+
+  const baseOpts = {
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: 'operator-secret',
+    skipCrawl: true,
+    skipFunnel: true,
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: secretTok, source: 'env' }),
+    fetcher,
+  };
+
+  // 1. Healthy run writes 15-column mdn_gsc_queries.csv & triggers pipe-mdn-intent-cluster-refresh
+  const t0 = new Date('2026-12-14T01:10:00Z');
+  const r1 = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+  assert.equal(r1.status, 'ok');
+  assert.equal(r1.gscQueries.status, 'measured');
+  assert.equal(r1.csvChanges.gscQueries.changed, true);
+  const queriesPath = join(outDir, 'mdn_gsc_queries.csv');
+  assert.ok(existsSync(queriesPath));
+  const csv1 = readFileSync(queriesPath, 'utf8');
+  const parsed1 = parseCsvRows(csv1);
+  assert.equal(parsed1.length, 2, '7d + 28d rows');
+  assert.deepEqual(Object.keys(parsed1[0]), GSC_QUERIES_HEADERS);
+  assert.ok(triggeredPipelines.includes('11111111-1111-4111-8111-111111111102'));
+
+  // 2. Unchanged snapshot (+60s advancing clock) -> no_change, mtime preserved, 0 pipeline triggers
+  const pinned = new Date('2025-06-06T00:00:00.000Z');
+  utimesSync(queriesPath, pinned, pinned);
+  triggeredPipelines.length = 0;
+  const r2 = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 60_000) });
+  assert.equal(r2.csvChanges.gscQueries.changed, false);
+  assert.equal(r2.pipelineTrigger.status, 'no_change');
+  assert.equal(triggeredPipelines.length, 0);
+  assert.equal(statSync(queriesPath).mtimeMs, pinned.getTime());
+
+  // 3. GSC Search Analytics HTTP 500 -> fail-closed: preserves prior CSV byte-for-byte, zero fake 0s, scrubs secret, no pipeline trigger!
+  gscQueryFail500 = true;
+  triggeredPipelines.length = 0;
+  const r500 = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 120_000) });
+  assert.equal(r500.status, 'ok_with_warnings');
+  assert.equal(r500.gscQueries.status, 'api_error');
+  assert.equal(r500.csvChanges.gscQueries.changed, false);
+  assert.equal(r500.csvChanges.gscQueries.preserved, true);
+  assert.equal(readFileSync(queriesPath, 'utf8'), csv1, 'Prior valid CSV MUST be preserved untouched on GSC API error');
+  assert.equal(statSync(queriesPath).mtimeMs, pinned.getTime());
+  assert.ok(!triggeredPipelines.includes('11111111-1111-4111-8111-111111111102'));
+  assert.ok(!JSON.stringify(r500).includes(secretTok), 'GSC secret token MUST be scrubbed from error telemetry');
+  assert.ok(!readFileSync(statusFile, 'utf8').includes(secretTok));
+  gscQueryFail500 = false;
+
+  // 4. Pagination cap overflow -> fail-closed via extractGscQueries directly
+  gscQueryOverflow = true;
+  const overflowRes = await extractGscQueries({
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: secretTok, source: 'env' }),
+    rowLimit: 2,
+    maxPages: 1,
+    fetcher,
+    now: t0,
+  });
+  assert.equal(overflowRes.status, 'api_error');
+  assert.equal(overflowRes.incompletePagination, true);
+  assert.deepEqual(overflowRes.rows, []);
+  assert.match(overflowRes.warning, /pagination truncated/i);
+  gscQueryOverflow = false;
+
+  // 5. Real metric delta -> atomically updates mdn_gsc_queries.csv and triggers pipe-mdn-intent-cluster-refresh
+  gscQueryClicks = 9;
+  triggeredPipelines.length = 0;
+  const rChanged = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 180_000) });
+  assert.equal(rChanged.status, 'ok', `Unexpected status on rChanged: ${JSON.stringify(rChanged)}`);
+  assert.equal(rChanged.csvChanges.gscQueries.changed, true);
+  assert.ok(triggeredPipelines.includes('11111111-1111-4111-8111-111111111102'));
+});
+
+// ---------------------------------------------------------------------------
+// Contract B: 3-tier deterministic merge, Field Authority, candidate & PII guards
+// ---------------------------------------------------------------------------
+
+test('Contract B: 3-tier deterministic merge (exact fanOut -> PrimaryPage path -> same-locale semantic >=0.86), multi-window accumulation & Field Authority', async () => {
+  const cluster1 = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-01' },
+    properties: {
+      id: 'intent-en-01',
+      clusterCode: 'B01',
+      name: 'Business Ontology vs RAG',
+      buyerQuestion: 'How does an enterprise business ontology differ from RAG for AI decision systems?',
+      locale: 'en',
+      intentType: 'architecture_governance',
+      priority: 'P1',
+      fanOutQueries: ['enterprise business ontology vs rag', 'business ontology vs vector rag'],
+      evidenceOrigin: 'crm_opportunity',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  const cluster2 = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-02' },
+    properties: {
+      id: 'intent-en-02',
+      clusterCode: 'B02',
+      name: 'AI-Native Delivery Transformation',
+      buyerQuestion: 'How do software teams run an AI-native delivery transformation with SDD and TDD governance?',
+      locale: 'en',
+      intentType: 'system_workflow',
+      priority: 'P1',
+      fanOutQueries: ['ai native software delivery transformation', 'sdd tdd engineering governance'],
+      evidenceOrigin: 'buyer_interview',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  const clusterZh = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-zh-01' },
+    properties: {
+      id: 'intent-zh-01',
+      clusterCode: 'Z01',
+      name: '企业级研发组织 AI 转型',
+      buyerQuestion: '软件企业如何推进 AI 原生研发组织改造与可控交付治理？',
+      locale: 'zh',
+      intentType: 'system_workflow',
+      priority: 'P1',
+      fanOutQueries: ['ai原生研发组织改造', '企业软件ai交付治理'],
+      evidenceOrigin: 'crm_opportunity',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  const pageOnt = {
+    ref: { type: 'WebPage', id: 'page-en-ont-vs-rag' },
+    properties: { id: 'page-en-ont-vs-rag', path: '/guides/business-ontology-vs-rag/', pageRole: 'decision_guide', locale: 'en' },
+  };
+  const pageDelivery = {
+    ref: { type: 'WebPage', id: 'page-en-delivery' },
+    properties: { id: 'page-en-delivery', path: '/services/ai-native-delivery/', pageRole: 'p1_commercial', locale: 'en' },
+  };
+  const geoRunMeasured = {
+    ref: { type: 'GeoCitationRun', id: 'georun-m1' },
+    properties: {
+      id: 'georun-m1',
+      platform: 'chatgpt_search',
+      measurementStatus: 'measured',
+      brandMentioned: false,
+      citedUrls: [],
+      competitorsMentioned: ['Palantir'],
+      recordedAt: '2026-12-12T10:00:00Z',
+    },
+  };
+  const geoRunUnmeasured = {
+    ref: { type: 'GeoCitationRun', id: 'georun-u1' },
+    properties: {
+      id: 'georun-u1',
+      platform: 'perplexity',
+      measurementStatus: 'unmeasured_auth_blocked',
+      recordedAt: '2026-12-13T10:00:00Z',
+    },
+  };
+
+  const graph = createMockObjectsGraph({
+    objectsByType: {
+      BuyerIntentCluster: [cluster1, cluster2, clusterZh],
+      WebPage: [pageOnt, pageDelivery],
+      GeoCitationRun: [geoRunMeasured, geoRunUnmeasured],
+      Opportunity: [],
+      CommunicationIntake: [],
+      Organization: [],
+      Person: [],
+      Project: [],
+    },
+    links: {
+      'BuyerIntentCluster:intent-en-01:primaryPage': [pageOnt],
+      'BuyerIntentCluster:intent-en-02:primaryPage': [pageDelivery],
+      'GeoCitationRun:georun-m1:cluster': [cluster1],
+      'GeoCitationRun:georun-u1:cluster': [cluster1],
+    },
+  });
+
+  // Tier 1: exact fanOut match on 7d then 28d -> merges metrics monotonically & preserves Action-owned fields
+  const r7 = await resolveIntentClusterRefreshRow({
+    query: 'Enterprise Business Ontology vs RAG',
+    normalizedQuery: 'enterprise business ontology vs rag',
+    locale: 'en',
+    path: '/other-landing/',
+    windowKind: '7d',
+    impressions: 12,
+    clicks: 2,
+    ctr: 0.1667,
+    position: 4.5,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(r7.id, 'intent-en-01');
+  assert.equal(r7.clusterEligible, true);
+  assert.equal(r7._mergeSeq, 1);
+  assert.equal(r7.searchVolumeStatus, 'measured');
+  assert.equal(r7.clusterCode, 'B01');
+  assert.equal(r7.priority, 'P1');
+  assert.equal(r7.intentType, 'architecture_governance');
+  assert.equal(r7.buyerQuestion, cluster1.properties.buyerQuestion, 'buyerQuestion MUST NEVER be mutated on existing confirmed cluster');
+  assert.equal(r7.confirmationState, 'confirmed', 'confirmed state MUST NEVER be downgraded');
+  assert.ok(r7.latestGeoCitationGapSummary.includes('chatgpt_search') && r7.latestGeoCitationGapSummary.includes('brand_missing'));
+  assert.ok(!r7.latestGeoCitationGapSummary.includes('perplexity'), 'Unmeasured GeoCitationRun MUST be ignored');
+
+  // Tier 2: path reverse-lookup via BuyerIntentClusterPrimaryPage (different query landing on cluster1 primaryPage)
+  const r28 = await resolveIntentClusterRefreshRow({
+    query: 'enterprise knowledge graph operational layer',
+    normalizedQuery: 'enterprise knowledge graph operational layer',
+    locale: 'en',
+    path: '/guides/business-ontology-vs-rag/',
+    windowKind: '28d',
+    impressions: 38,
+    clicks: 6,
+    ctr: 0.1579,
+    position: 5.2,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(r28.id, 'intent-en-01');
+  assert.equal(r28._mergeSeq, 2);
+  assert.ok(r28.fanOutQueries.includes('enterprise knowledge graph operational layer'), 'New query MUST append to fanOutQueries');
+  assert.ok(r28.fanOutQueries.includes('enterprise business ontology vs rag'), 'Existing fanOutQueries MUST be preserved');
+  const summary = JSON.parse(r28.gscMetricsSummary);
+  assert.equal(summary.window7d.impressions, 12);
+  assert.equal(summary.window28d.impressions, 38);
+  assert.deepEqual(summary.matchTiers, ['exact_fanout', 'primary_page_path']);
+  assert.equal(r28.cluster_gsc_impressions_7d.seriesId, 'intent-en-01:cluster_gsc_impressions_7d');
+  assert.equal(r28.cluster_gsc_impressions_28d.seriesId, 'intent-en-01:cluster_gsc_impressions_28d');
+
+  // Tier 3: same-locale semantic similarity >= 0.86 single merge (no primary page match)
+  const nearSyn = 'ai native software delivery transformation framework';
+  const sim = cosineSimilarity(
+    embedTextLocal({ text: normalizeIntentQuery(nearSyn) }),
+    embedTextLocal({ text: normalizeIntentQuery('ai native software delivery transformation') }),
+  );
+  assert.ok(sim >= 0.86, `Expected near-synonym similarity >= 0.86, got ${sim}`);
+  const rSem = await resolveIntentClusterRefreshRow({
+    query: nearSyn,
+    normalizedQuery: nearSyn,
+    locale: 'en',
+    path: '/blog/new-post/',
+    windowKind: '28d',
+    impressions: 9,
+    clicks: 1,
+    ctr: 0.1111,
+    position: 7.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(rSem.id, 'intent-en-02');
+  assert.equal(rSem.buyerQuestion, cluster2.properties.buyerQuestion);
+  assert.ok(rSem.fanOutQueries.includes(nearSyn));
+
+  // Unmatched high-signal query (28d impressions >= 3, split across 7d + two 28d pages: 2 + 2 = 4 >= 3)
+  const lowFirst = await resolveIntentClusterRefreshRow({
+    query: 'foundry style agent os pricing model',
+    normalizedQuery: 'foundry style agent os pricing model',
+    locale: 'en',
+    path: '/pricing/',
+    windowKind: '28d',
+    impressions: 2,
+    clicks: 0,
+    ctr: 0,
+    position: 11.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(lowFirst.clusterEligible, false, '28d impressions 2 < 3 MUST NOT emit candidate yet');
+
+  const highSecond = await resolveIntentClusterRefreshRow({
+    query: 'foundry style agent os pricing model',
+    normalizedQuery: 'foundry style agent os pricing model',
+    locale: 'en',
+    path: '/pilot/',
+    windowKind: '28d',
+    impressions: 2,
+    clicks: 1,
+    ctr: 0.5,
+    position: 8.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(highSecond.clusterEligible, true, 'Cumulative 28d impressions 4 >= 3 MUST emit provisional candidate');
+  assert.match(highSecond.id, /^intent-cand-en-[0-9a-f]{8}$/);
+  assert.equal(highSecond.confirmationState, 'provisional');
+  assert.equal(highSecond.priority, 'backlog');
+  assert.equal(highSecond.searchVolumeStatus, 'measured');
+  assert.equal(highSecond.dataScope, 'company_internal');
+  assert.equal(JSON.parse(highSecond.gscMetricsSummary).window28d.impressions, 4);
+
+  // Unmatched low-signal query (28d impressions = 1) -> dropped
+  const dropped = await resolveIntentClusterRefreshRow({
+    query: 'random one off search phrase',
+    normalizedQuery: 'random one off search phrase',
+    locale: 'en',
+    path: '/',
+    windowKind: '28d',
+    impressions: 1,
+    clicks: 0,
+    ctr: 0,
+    position: 42.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(dropped.clusterEligible, false);
+
+  // Cross-locale guard: zh query MUST NOT merge into en cluster
+  const zhCand = await resolveIntentClusterRefreshRow({
+    query: 'agent os 审批流 合规审计 架构',
+    normalizedQuery: 'agent os 审批流 合规审计 架构',
+    locale: 'zh',
+    path: '/zh/guides/agent-os/',
+    windowKind: '28d',
+    impressions: 7,
+    clicks: 1,
+    ctr: 0.1429,
+    position: 9.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(zhCand.clusterEligible, true);
+  assert.match(zhCand.id, /^intent-cand-zh-[0-9a-f]{8}$/);
+  assert.equal(zhCand.locale, 'zh');
+  assert.equal(zhCand.confirmationState, 'provisional');
+});
+
+test('Contract B: SynthesizeIntentClusterPainSignals enforces zero PII/confidential/noise leakage and never fabricates 0 search volume', async () => {
+  const clientOrg = {
+    ref: { type: 'Organization', id: 'org-acme-secret' },
+    properties: { id: 'org-acme-secret', name: 'Acme Fintech Holdings', legalName: 'Acme Fintech Ltd', aliases: ['AcmeFin'], orgRole: 'customer' },
+  };
+  const contactPerson = {
+    ref: { type: 'Person', id: 'person-alice' },
+    properties: { id: 'person-alice', name: 'Alice Zhang' },
+  };
+  const confidentialProject = {
+    ref: { type: 'Project', id: 'proj-secret-client' },
+    properties: { id: 'proj-secret-client', name: 'Secret Project', dataScope: 'client_confidential' },
+  };
+  const activeSafeOpp = {
+    ref: { type: 'Opportunity', id: 'opp-safe-1' },
+    properties: { id: 'opp-safe-1', stage: 'qualified', confirmationState: 'confirmed' },
+  };
+  const activeSecretOpp = {
+    ref: { type: 'Opportunity', id: 'opp-secret-1' },
+    properties: { id: 'opp-secret-1', stage: 'negotiation', confirmationState: 'confirmed' },
+  };
+
+  // Two valid non-confidential CRM signals about "governance approval workflow audit" (containing client name & PII that MUST be redacted!)
+  const safeEvidence = {
+    ref: { type: 'Evidence', id: 'ev-min-safe-1' },
+    properties: {
+      id: 'ev-min-safe-1',
+      kind: 'meeting_minutes',
+      sourceSystem: 'feishu_minutes',
+      notes: 'Alice Zhang at Acme Fintech Holdings (alice@acmefin.io, +86 13800138000) asked about enterprise agent approval workflow governance audit trail',
+      occurredAt: '2026-12-12T08:00:00Z',
+    },
+  };
+  const safeIntake = {
+    ref: { type: 'CommunicationIntake', id: 'ci-safe-1' },
+    properties: {
+      id: 'ci-safe-1',
+      triageState: 'signal_submitted',
+      sourceSystem: 'feishu_im',
+      dataScope: 'company_internal',
+      topicSummary: 'AcmeFin team needs enterprise agent approval workflow governance audit trail for production deployments',
+      occurredAt: '2026-12-13T08:00:00Z',
+    },
+  };
+
+  // Disallowed signals that MUST NEVER enter pain themes!
+  const jobLeadEvidence = {
+    ref: { type: 'Evidence', id: 'ev-job-1' },
+    properties: { id: 'ev-job-1', kind: 'outreach_activity', sourceSystem: 'social_job_leads', notes: 'hiring react frontend developer job posting urgent' },
+  };
+  const secretOppEvidence = {
+    ref: { type: 'Evidence', id: 'ev-secret-opp-1' },
+    properties: { id: 'ev-secret-opp-1', kind: 'meeting_minutes', sourceSystem: 'feishu_minutes', notes: 'TOP_SECRET_CONFIDENTIAL_TOKEN_ALPHA proprietary pricing formula' },
+  };
+  const noiseIntake = {
+    ref: { type: 'CommunicationIntake', id: 'ci-noise-1' },
+    properties: { id: 'ci-noise-1', triageState: 'archived_noise', sourceSystem: 'gmail', dataScope: 'company_internal', topicSummary: 'NOISE_SPAM_NEWSLETTER_TOKEN unsubscribe promo' },
+  };
+  const confidentialIntake = {
+    ref: { type: 'CommunicationIntake', id: 'ci-conf-1' },
+    properties: { id: 'ci-conf-1', triageState: 'decision_escalated', sourceSystem: 'feishu_im', dataScope: 'client_confidential', topicSummary: 'CONFIDENTIAL_NDA_SECRET_BETA board litigation' },
+  };
+  const confidentialIntake2 = {
+    ref: { type: 'CommunicationIntake', id: 'ci-conf-2' },
+    properties: { id: 'ci-conf-2', triageState: 'signal_submitted', sourceSystem: 'feishu_im', dataScope: 'client_confidential', topicSummary: 'CONFIDENTIAL_NDA_SECRET_BETA board litigation review' },
+  };
+  const secretEvidenceFromIntake = {
+    ref: { type: 'Evidence', id: 'ev-from-conf-intake' },
+    properties: { id: 'ev-from-conf-intake', kind: 'confirmed_scope', sourceSystem: 'feishu_im', notes: 'SECRET_EMITTED_FROM_CONFIDENTIAL_INTAKE_GAMMA' },
+  };
+
+  const graph = createMockObjectsGraph({
+    objectsByType: {
+      BuyerIntentCluster: [],
+      WebPage: [],
+      GeoCitationRun: [],
+      Opportunity: [activeSafeOpp, activeSecretOpp],
+      CommunicationIntake: [safeIntake, noiseIntake, confidentialIntake, confidentialIntake2],
+      Organization: [clientOrg],
+      Person: [contactPerson],
+      Project: [confidentialProject],
+    },
+    links: {
+      'Project:proj-secret-client:originOpportunity': [activeSecretOpp],
+      'Opportunity:opp-safe-1:evidences': [safeEvidence, jobLeadEvidence, secretEvidenceFromIntake],
+      'Opportunity:opp-secret-1:evidences': [secretOppEvidence],
+      'Evidence:ev-from-conf-intake:sourceIntake': [confidentialIntake],
+    },
+  });
+
+  const synth = await synthesizeIntentClusterPainSignals(
+    { minPainFrequency: 2, referenceTime: '2026-12-14T01:15:00Z' },
+    { objects: graph },
+  );
+
+  assert.equal(synth.scannedPainSignals, 2, 'ONLY the 2 sanitized non-confidential non-noise non-job-leads signals should enter');
+  assert.equal(synth.provisionalCandidates.length, 1);
+  const cand = synth.provisionalCandidates[0];
+  assert.match(cand.id, /^intent-cand-en-[0-9a-f]{8}$/);
+  assert.equal(cand.confirmationState, 'provisional');
+  assert.equal(cand.searchVolumeStatus, 'unmeasured', 'CRM-only candidate MUST keep searchVolumeStatus=unmeasured (never fake 0)');
+  const candSourceRow = synth.sourceRows.find((r) => r.id === cand.id);
+  assert.ok(candSourceRow);
+  assert.equal(candSourceRow.priority, 'backlog');
+  assert.equal(candSourceRow.evidenceOrigin, 'crm_opportunity');
+  assert.equal(candSourceRow.searchVolumeStatus, 'unmeasured');
+  assert.equal(candSourceRow.gscMetricsSummary, undefined, 'CRM-only candidate MUST NOT fabricate 0 GSC metrics');
+  assert.equal(candSourceRow.dataScope, 'company_internal');
+
+  // Strict zero PII / zero client real name / zero confidential text leakage audit
+  const serialized = JSON.stringify(synth);
+  for (const forbidden of [
+    'Acme Fintech Holdings',
+    'AcmeFin',
+    'Alice Zhang',
+    'alice@acmefin.io',
+    '13800138000',
+    'TOP_SECRET_CONFIDENTIAL_TOKEN_ALPHA',
+    'NOISE_SPAM_NEWSLETTER_TOKEN',
+    'CONFIDENTIAL_NDA_SECRET_BETA',
+    'SECRET_EMITTED_FROM_CONFIDENTIAL_INTAKE_GAMMA',
+    'hiring react frontend developer',
+  ]) {
+    assert.ok(!serialized.includes(forbidden), `Forbidden PII/confidential/noise string leaked: ${forbidden}`);
+  }
+});
+
+test('Contract B & C: pipeline spec, ConfirmedBuyerPainSignals Object Set idempotency, Field Authority & Semantic Auto-Index preservation', async () => {
+  // 1. DataConnection & Pipeline registration specs
+  const conns = buildSeoGeoDataConnections('/tmp/inputs');
+  const gscQueriesConn = conns.find((c) => c.name === 'mdn-gsc-queries-csv');
+  assert.ok(gscQueriesConn);
+  assert.equal(gscQueriesConn.datasource, 'BuyerIntentClusterRefreshSource');
+  assert.equal(gscQueriesConn.config.path, '/tmp/inputs/mdn_gsc_queries.csv');
+
+  const pipe = SEO_GEO_PIPELINES.find((p) => p.name === 'pipe-mdn-intent-cluster-refresh');
+  assert.ok(pipe);
+  assert.equal(pipe.targetDatasource, 'BuyerIntentClusterRefreshSource');
+  assert.equal(pipe.definition.fullSyncBehavior, 'upsert');
+  assert.ok(pipe.definition.steps.some((s) => s.id === 'quarantine_hyperframes_path' && s.onFalse === 'quarantine'));
+  assert.ok(pipe.definition.steps.some((s) => s.id === 'drop_brand_nav_queries' && s.onFalse === 'drop'));
+  assert.ok(pipe.definition.steps.some((s) => s.id === 'resolve_intent_cluster' && s.functionName === 'ResolveIntentClusterRefreshRow'));
+  assert.ok(pipe.definition.steps.some((s) => s.id === 'dedup_intent_cluster_id' && s.orderBy?.field === '_mergeSeq'));
+  assert.ok(pipe.definition.expectations.some((e) => e.name === 'cluster_no_hyperframes_leak'));
+
+  // 2. ConfirmedBuyerPainSignals dynamic Object Set + idempotent second ensureSeoGeoObjectSets call
+  const painSetSpec = SEO_GEO_OBJECT_SETS.find((s) => s.name === 'ConfirmedBuyerPainSignals');
+  assert.ok(painSetSpec);
+  assert.equal(painSetSpec.mode, 'dynamic');
+  assert.equal(painSetSpec.set.op, 'union');
+
+  // Simulate Foundry adding `where: {}` on every nested query node when storing the set
+  function addDefaultWhere(node) {
+    if (!node || typeof node !== 'object') return node;
+    if (node.op === 'query') return { ...node, query: { where: {}, ...node.query } };
+    if (node.op === 'union' || node.op === 'intersection') return { ...node, sets: node.sets.map(addDefaultWhere) };
+    if (node.op === 'difference') return { ...node, left: addDefaultWhere(node.left), right: addDefaultWhere(node.right) };
+    if (node.op === 'traverse') return { ...node, set: addDefaultWhere(node.set) };
+    return node;
+  }
+
+  const storedSets = [];
+  let seq = 0;
+  const mockSvc = async (op, body) => {
+    if (op === 'list_sets') return { items: storedSets };
+    if (op === 'save_set') {
+      seq += 1;
+      const saved = { id: `set-${seq}`, name: body.name, mode: body.mode, revision: 1, set: addDefaultWhere(body.set) };
+      storedSets.push(saved);
+      return saved;
+    }
+    if (op === 'evaluate_set') return { total: 0, items: [] };
+    throw new Error(`Unexpected op: ${op}`);
+  };
+  const firstRun = await ensureSeoGeoObjectSets(mockSvc);
+  assert.ok(firstRun.every((r) => r.action === 'created'));
+  assert.ok(firstRun.some((r) => r.name === 'ConfirmedBuyerPainSignals'));
+
+  const secondRun = await ensureSeoGeoObjectSets(mockSvc);
+  assert.ok(secondRun.every((r) => r.action === 'unchanged'), 'Nested ConfirmedBuyerPainSignals Object Set MUST be idempotent on 2nd run');
+
+  // 3. Field Authority + Semantic Auto-Index preservation (Contract C)
+  const policies = deriveEditPolicies();
+  const bicPolicy = policies.find((p) => p.type === 'BuyerIntentCluster');
+  assert.ok(bicPolicy);
+  assert.equal(bicPolicy.policy, 'latest_value');
+  assert.equal(bicPolicy.propertyPolicies.buyerQuestion, 'user_wins');
+  assert.equal(bicPolicy.propertyPolicies.confirmationState, 'user_wins');
+  assert.equal(bicPolicy.propertyPolicies.priority, 'user_wins');
+  assert.equal(bicPolicy.propertyPolicies.clusterCode, 'user_wins');
+  assert.equal(bicPolicy.propertyPolicies.searchVolumeStatus, undefined);
+  assert.equal(bicPolicy.propertyPolicies.fanOutQueries, undefined);
+  assert.ok(FIELD_AUTHORITY.BuyerIntentCluster);
+
+  const semanticIdx = SEO_GEO_SEMANTIC_INDEXES.find((idx) => idx.name === 'BuyerIntentQuestionEmbedding');
+  assert.ok(semanticIdx);
+  assert.equal(semanticIdx.type, 'BuyerIntentCluster');
+  assert.equal(semanticIdx.property, 'buyerQuestion');
+
+  // Helper sanity: sanitizeIntentSignalText & mergeFanOutQueries & buildIntentCandidateCluster
+  assert.equal(sanitizeIntentSignalText('Contact bob@corp.com +1-555-123-4567 https://secret.co/x', { redactTerms: ['CorpName'] }), 'Contact');
+  assert.deepEqual(mergeFanOutQueries(['A query', 'B query'], ['a   query', 'C query']), ['A query', 'B query', 'C query']);
+  const candObj = buildIntentCandidateCluster({
+    locale: 'en',
+    query: 'business ontology vs rag architecture',
+    normalizedQuery: 'business ontology vs rag architecture',
+    evidenceOrigin: 'gsc_query',
+    searchVolumeStatus: 'measured',
+  });
+  assert.equal(candObj.intentType, 'alternative_comparison');
+  assert.equal(candObj.confirmationState, 'provisional');
+});
+
+test('Contract B: promoted candidate preservation, homepage/multi-cluster path ambiguity guard, and OAuth-unavailable fail-closed', async (t) => {
+  // 1. Existing promoted candidate (intent-cand-en-<hash8> already confirmed by human) MUST NEVER be downgraded to provisional
+  const promotedQuery = 'palantir foundry alternative for midmarket';
+  const promotedHash8 = createHash('sha256').update(`en|${promotedQuery}`).digest('hex').slice(0, 8);
+  const promotedId = `intent-cand-en-${promotedHash8}`;
+  const promotedCluster = {
+    ref: { type: 'BuyerIntentCluster', id: promotedId },
+    properties: {
+      id: promotedId,
+      clusterCode: 'B85',
+      name: 'Human-Curated Foundry Alternative Cluster',
+      buyerQuestion: 'What is the best Foundry-grade operational ontology platform for mid-market teams?',
+      locale: 'en',
+      intentType: 'alternative_comparison',
+      priority: 'P1',
+      fanOutQueries: ['foundry operational ontology midmarket'],
+      evidenceOrigin: 'gsc_query',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  // 2. Homepage `/` bound to a cluster MUST NOT absorb unrelated queries via Tier-2 path reverse-lookup
+  const homePage = {
+    ref: { type: 'WebPage', id: 'page-en-home' },
+    properties: { id: 'page-en-home', path: '/', pageRole: 'homepage', locale: 'en' },
+  };
+  const homeCluster = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-home' },
+    properties: {
+      id: 'intent-en-home',
+      clusterCode: 'B00',
+      name: 'Homepage Overview Cluster',
+      buyerQuestion: 'What is ManDoNothing Operation Front?',
+      locale: 'en',
+      intentType: 'architecture_governance',
+      priority: 'P1',
+      fanOutQueries: ['operation front platform overview'],
+      evidenceOrigin: 'market_research',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  // 3. Multi-cluster non-homepage path MUST NOT blindly pick an unrelated cluster via Tier-2
+  const sharedPage = {
+    ref: { type: 'WebPage', id: 'page-en-shared' },
+    properties: { id: 'page-en-shared', path: '/services/', pageRole: 'p1_commercial', locale: 'en' },
+  };
+  const sharedA = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-shared-a' },
+    properties: {
+      id: 'intent-en-shared-a',
+      clusterCode: 'B90',
+      name: 'Shared A',
+      buyerQuestion: 'How do freight forwarders automate customs clearance?',
+      locale: 'en',
+      intentType: 'vertical_pain',
+      priority: 'P2',
+      fanOutQueries: ['freight customs clearance automation'],
+      evidenceOrigin: 'crm_opportunity',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+  const sharedB = {
+    ref: { type: 'BuyerIntentCluster', id: 'intent-en-shared-b' },
+    properties: {
+      id: 'intent-en-shared-b',
+      clusterCode: 'B91',
+      name: 'Shared B',
+      buyerQuestion: 'How do insurers govern claims adjudication?',
+      locale: 'en',
+      intentType: 'vertical_pain',
+      priority: 'P2',
+      fanOutQueries: ['insurance claims adjudication governance'],
+      evidenceOrigin: 'crm_opportunity',
+      searchVolumeStatus: 'unmeasured',
+      dataScope: 'company_internal',
+      confirmationState: 'confirmed',
+    },
+  };
+
+  const graph = createMockObjectsGraph({
+    objectsByType: {
+      BuyerIntentCluster: [promotedCluster, homeCluster, sharedA, sharedB],
+      WebPage: [homePage, sharedPage],
+      GeoCitationRun: [],
+      Opportunity: [],
+      CommunicationIntake: [],
+      Organization: [],
+      Person: [],
+      Project: [],
+    },
+    links: {
+      'BuyerIntentCluster:intent-en-home:primaryPage': [homePage],
+      'BuyerIntentCluster:intent-en-shared-a:primaryPage': [sharedPage],
+      'BuyerIntentCluster:intent-en-shared-b:primaryPage': [sharedPage],
+    },
+  });
+
+  // Promoted candidate MUST keep confirmed state, P1 priority, B85 clusterCode, and curated buyerQuestion
+  const rPromoted = await resolveIntentClusterRefreshRow({
+    query: promotedQuery,
+    normalizedQuery: promotedQuery,
+    locale: 'en',
+    path: '/alternatives/',
+    windowKind: '28d',
+    impressions: 11,
+    clicks: 2,
+    ctr: 0.1818,
+    position: 4.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.equal(rPromoted.id, promotedId);
+  assert.equal(rPromoted.confirmationState, 'confirmed', 'Previously promoted candidate MUST NEVER downgrade to provisional');
+  assert.equal(rPromoted.clusterCode, 'B85');
+  assert.equal(rPromoted.priority, 'P1');
+  assert.equal(rPromoted.buyerQuestion, promotedCluster.properties.buyerQuestion);
+  assert.equal(rPromoted.searchVolumeStatus, 'measured');
+  assert.ok(rPromoted.fanOutQueries.includes(promotedQuery));
+
+  // Unrelated query landing on homepage `/` MUST NOT hijack homeCluster; it should form its own provisional candidate
+  const rHomeUnrelated = await resolveIntentClusterRefreshRow({
+    query: 'enterprise compliance audit log software',
+    normalizedQuery: 'enterprise compliance audit log software',
+    locale: 'en',
+    path: '/',
+    windowKind: '28d',
+    impressions: 6,
+    clicks: 1,
+    ctr: 0.1667,
+    position: 8.5,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.notEqual(rHomeUnrelated.id, 'intent-en-home', 'Homepage path MUST NOT absorb unrelated query via Tier-2');
+  assert.match(rHomeUnrelated.id, /^intent-cand-en-[0-9a-f]{8}$/);
+
+  // Unrelated query landing on shared multi-cluster `/services/` MUST NOT pick arbitrarily
+  const rSharedUnrelated = await resolveIntentClusterRefreshRow({
+    query: 'kubernetes gpu cluster observability pricing',
+    normalizedQuery: 'kubernetes gpu cluster observability pricing',
+    locale: 'en',
+    path: '/services/',
+    windowKind: '28d',
+    impressions: 5,
+    clicks: 0,
+    ctr: 0,
+    position: 14.0,
+    sourceVersion: 'gsc-queries:2026-12-14',
+    occurredAt: '2026-12-14T01:10:00Z',
+  }, { objects: graph });
+  assert.notEqual(rSharedUnrelated.id, 'intent-en-shared-a');
+  assert.notEqual(rSharedUnrelated.id, 'intent-en-shared-b');
+  assert.match(rSharedUnrelated.id, /^intent-cand-en-[0-9a-f]{8}$/);
+
+  // 4. OAuth auth_unavailable fail-closed preserves existing mdn_gsc_queries.csv untouched
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-gsc-auth-fail-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const outDir = join(tmpDir, 'inputs');
+  const existingCsvPath = join(outDir, 'mdn_gsc_queries.csv');
+  const priorCsv = `${GSC_QUERIES_HEADERS.join(',')}\ngscq:28d:0123456789abcdef,test,test,en,https://www.mandonothing.com/,/,28d,10,1,0.1,5,false,pipe-mdn-gsc-queries,gsc-queries:2026-12-13,2026-12-13T23:59:59Z\n`;
+  writeFileSync(join(tmpDir, 'placeholder'), '');
+  const rFirst = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile: join(tmpDir, 'status.json'),
+    skipCrawl: true,
+    skipFunnel: true,
+    skipGateway: true,
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: false, error: 'OAuth token expired' }),
+    now: new Date('2026-12-14T01:10:00Z'),
+  });
+  assert.equal(rFirst.gscQueries.status, 'auth_unavailable');
+  assert.equal(existsSync(existingCsvPath), false, 'MUST NOT create fake 0-row CSV when OAuth is unavailable on fresh dir');
+
+  // Seed prior valid CSV and verify OAuth failure preserves it verbatim
+  writeFileSync(existingCsvPath, priorCsv, 'utf8');
+  const rSecond = await extractSeoGeoInputs({
+    outputDir: outDir,
+    statusFile: join(tmpDir, 'status.json'),
+    skipCrawl: true,
+    skipFunnel: true,
+    skipGateway: true,
+    gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: false, error: 'OAuth token expired' }),
+    now: new Date('2026-12-14T01:15:00Z'),
+  });
+  assert.equal(rSecond.gscQueries.status, 'auth_unavailable');
+  assert.equal(rSecond.csvChanges.gscQueries.preserved, true);
+  assert.equal(readFileSync(existingCsvPath, 'utf8'), priorCsv, 'Prior valid mdn_gsc_queries.csv MUST be preserved verbatim on OAuth failure');
+});

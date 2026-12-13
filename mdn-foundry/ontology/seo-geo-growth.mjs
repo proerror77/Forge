@@ -367,11 +367,28 @@ export const seoGeoObjectTypes = [
         renderHints: { badge: true, group: 'provenance' },
       },
       searchVolumeStatus: {
-        description: '搜索量测量口径（未接入实测数据源前必须为 unmeasured）',
-        schema: { type: 'string', enum: ['unmeasured', 'gsc_observed', 'ads_observed'] },
+        description: '搜索量测量口径（仅真实 GSC 观测切 measured，未接入实测数据源前必须保持 unmeasured 绝不填假 0）',
+        schema: { type: 'string', enum: ['unmeasured', 'measured', 'gsc_observed', 'ads_observed'] },
         required: true,
         renderHints: { badge: true, group: 'telemetry' },
       },
+      latestGeoCitationGapSummary: {
+        description: '最近一次真实 GEO 引用观测缺口摘要（Pipeline 维护，取自 GeoCitationRun，严禁含客户机密或 PII）',
+        schema: { type: 'string', minLength: 1, maxLength: 4000 },
+        required: false,
+        renderHints: { group: 'geo' },
+      },
+      gscMetricsSummary: {
+        description: '词簇真实 GSC 7d/28d 观测指标聚合摘要（Pipeline 维护；无观测时省略，绝不填假 0）',
+        schema: { type: 'string', minLength: 1, maxLength: 2000 },
+        required: false,
+        renderHints: { group: 'telemetry' },
+      },
+      gscImpressions7d: tspProp('词簇 GSC 7 日汇总曝光时序指标（TSP: cluster_gsc_impressions_7d）', 'cluster_gsc_impressions_7d', 'impressions'),
+      gscClicks7d: tspProp('词簇 GSC 7 日汇总点击时序指标（TSP: cluster_gsc_clicks_7d）', 'cluster_gsc_clicks_7d', 'clicks'),
+      gscImpressions28d: tspProp('词簇 GSC 28 日汇总曝光时序指标（TSP: cluster_gsc_impressions_28d）', 'cluster_gsc_impressions_28d', 'impressions'),
+      gscClicks28d: tspProp('词簇 GSC 28 日汇总点击时序指标（TSP: cluster_gsc_clicks_28d）', 'cluster_gsc_clicks_28d', 'clicks'),
+      gscAvgPosition28d: tspProp('词簇 GSC 28 日平均排名时序指标（TSP: cluster_gsc_avg_position_28d）', 'cluster_gsc_avg_position_28d', 'position'),
       dataScope: {
         description: '数据披露边界（默认 company_internal）',
         schema: { type: 'string', enum: DATA_SCOPE_ENUM },
@@ -382,6 +399,7 @@ export const seoGeoObjectTypes = [
     },
     typeClasses: [
       { kind: 'domain', name: 'seo-geo' },
+      { kind: 'ingestion', name: 'datasource-backed' },
       { kind: 'role', name: 'intent-taxonomy' },
     ],
     renderHints: { prominent: true, group: 'seo-geo', icon: 'target' },
@@ -1069,6 +1087,36 @@ export const seoGeoDataSources = [
       matchedOpportunityId: 'matchedOpportunityId',
     },
   },
+  {
+    apiName: 'BuyerIntentClusterRefreshSource',
+    objectType: 'BuyerIntentCluster',
+    function: 'ReadBuyerIntentClusterRefreshSnapshot',
+    properties: {
+      id: 'id',
+      clusterCode: 'clusterCode',
+      name: 'name',
+      buyerQuestion: 'buyerQuestion',
+      locale: 'locale',
+      intentType: 'intentType',
+      priority: 'priority',
+      fanOutQueries: 'fanOutQueries',
+      evidenceOrigin: 'evidenceOrigin',
+      searchVolumeStatus: 'searchVolumeStatus',
+      latestGeoCitationGapSummary: 'latestGeoCitationGapSummary',
+      gscMetricsSummary: 'gscMetricsSummary',
+      gscImpressions7d: 'cluster_gsc_impressions_7d',
+      gscClicks7d: 'cluster_gsc_clicks_7d',
+      gscImpressions28d: 'cluster_gsc_impressions_28d',
+      gscClicks28d: 'cluster_gsc_clicks_28d',
+      gscAvgPosition28d: 'cluster_gsc_avg_position_28d',
+      dataScope: 'dataScope',
+      sourceSystem: 'sourceSystem',
+      sourceId: 'sourceId',
+      sourceVersion: 'sourceVersion',
+      occurredAt: 'occurredAt',
+      confirmationState: 'confirmationState',
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1124,7 +1172,7 @@ const registerBuyerIntentClusterParams = {
     priority: { type: 'string', enum: ['P1', 'P2', 'backlog', 'retired'] },
     fanOutQueries: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 500 }, minItems: 1, maxItems: 24 },
     evidenceOrigin: { type: 'string', enum: ['crm_opportunity', 'gsc_query', 'buyer_interview', 'market_research'] },
-    searchVolumeStatus: { type: 'string', enum: ['unmeasured', 'gsc_observed', 'ads_observed'] },
+    searchVolumeStatus: { type: 'string', enum: ['unmeasured', 'measured', 'gsc_observed', 'ads_observed'] },
     dataScope: { type: 'string', enum: DATA_SCOPE_ENUM },
     primaryPage: refParam('WebPage'),
     supportingPages: { type: 'array', items: refParam('WebPage'), maxItems: 20 },
@@ -1753,12 +1801,28 @@ export const seoGeoFunctionTypes = [
     targetPage: refParam('WebPage'),
   }),
 
-  // Pipeline Snapshot Readers (3)
+  // Pipeline Snapshot Readers (4)
   readerFn('ReadWebPageSiteCrawlSnapshot', 'D1 Pipeline Backing DataSource 读取器：用于 pipe-mdn-site-crawl 官网巡检快照摄入'),
   readerFn('ReadWebPageGscSyncSnapshot', 'D1 Pipeline Backing DataSource 读取器：用于 pipe-mdn-gsc-sync GSC 索引与时序快照摄入'),
   readerFn('ReadGrowthFunnelAttributionSnapshot', 'D1 Pipeline Backing DataSource 读取器：用于 pipe-mdn-crm-funnel-link 商机归因摄入'),
+  readerFn('ReadBuyerIntentClusterRefreshSnapshot', 'D1 Pipeline Backing DataSource 读取器：用于 pipe-mdn-intent-cluster-refresh 买家意图词簇增量刷新'),
 
-  // Read-Only Workshop & GEO Ops Queries (7)
+  // Pipeline Row Transform for pipe-mdn-intent-cluster-refresh
+  {
+    apiName: 'ResolveIntentClusterRefreshRow',
+    description: 'D1 Pipeline 确定性三源买家意图词簇归并变换：按精确 fanOutQueries → BuyerIntentClusterPrimaryPage 路径反查 → 同语种语义相似度 >= 0.86 单一归并至既有词簇，未归并高信号词或 CRM 高频脱敏痛点生成 provisional 候选簇，严格执行 Field Authority 与零 PII/机密泄露',
+    parameters: { type: 'object', additionalProperties: true },
+    returns: { type: 'object', additionalProperties: true },
+    typeClasses: [{ kind: 'function-kind', name: 'pipeline-transform' }, { kind: 'domain', name: 'seo-geo' }],
+    renderHints: { category: 'ingestion' },
+    edits: false,
+  },
+
+  // Read-Only Workshop & GEO Ops Queries (8)
+  queryFn('SynthesizeIntentClusterPainSignals', '只读汇总 ConfirmedBuyerPainSignals（活跃商机 Evidence + 高信号非噪声 CommunicationIntake 脱敏痛点）与 GeoCitationRun 引用缺口，生成零 PII、零 client_confidential 泄露的候选词簇与缺口摘要', {
+    minPainFrequency: { type: 'integer', minimum: 1, maximum: 50 },
+    referenceTime: { type: 'string', format: 'date-time' },
+  }),
   queryFn('GetSeoGeoOpsOverview', '读取 MDN Search & GEO Ops 驾驶舱汇总（已索引规范页数、活跃增长假设、商机归因数、GEO 实测率不含缺测、待审站外资产与合规漂移告警）', {
     referenceTime: { type: 'string', format: 'date-time' },
   }),

@@ -62,7 +62,7 @@ test('字段权威策略逐类型下发完整映射', async () => {
   const calls = [];
   const model = ontologyModel();
   const applied = await applyEditPolicies(DB, ACCESS, model, recordingSetConflictPolicy(calls), { fieldAuthority: true });
-  assert.equal(calls.length, 8);
+  assert.equal(calls.length, 9);
   for (const call of calls) {
     assert.equal(call[0], DB);
     assert.equal(call[1], ACCESS);
@@ -73,7 +73,7 @@ test('字段权威策略逐类型下发完整映射', async () => {
     calls.map(([, , , type, policy, options]) => ({ type, policy, ...options })),
     deriveEditPolicies(),
   );
-  assert.equal(applied.length, 8);
+  assert.equal(applied.length, 9);
 });
 
 test('模型缺类型时报错', async () => {

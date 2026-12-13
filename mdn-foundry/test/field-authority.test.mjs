@@ -14,7 +14,7 @@ const {
 
 const AUTHORITY_TYPES = [
   'Organization', 'Person', 'Asset', 'Opportunity', 'CommunicationIntake',
-  'Evidence', 'ScheduleEvent', 'WebPage', 'FeishuTaskCompletionSignal',
+  'Evidence', 'ScheduleEvent', 'WebPage', 'BuyerIntentCluster', 'FeishuTaskCompletionSignal',
 ];
 const objectType = type => ontology.objectTypes.find(item => item.apiName === type);
 const mappedFields = ds => Object.keys(ds.properties ?? {}).filter(field => field !== 'id');
@@ -94,7 +94,7 @@ test('推导出的策略与规则一致', () => {
   const policies = deriveEditPolicies();
   const dataSourceTypes = [...new Set(ontology.dataSources.map(ds => ds.objectType))].sort();
   assert.deepEqual(policies.map(item => item.type).sort(), dataSourceTypes);
-  assert.equal(dataSourceTypes.length, 8);
+  assert.equal(dataSourceTypes.length, 9);
   assert.ok(!policies.some(item => item.type === 'Opportunity'));
   const byType = Object.fromEntries(policies.map(item => [item.type, item]));
   for (const item of policies) {
@@ -110,6 +110,13 @@ test('推导出的策略与规则一致', () => {
   }
   assert.equal(byType.Asset.propertyPolicies.confirmationState, 'user_wins');
   assert.deepEqual(byType.WebPage.sourcePriorities.indexStatus, ['WebPageGscSyncSource', 'WebPageSiteCrawlSource']);
+  assert.equal(byType.BuyerIntentCluster.policy, 'latest_value');
+  for (const actionOwned of ['clusterCode', 'name', 'buyerQuestion', 'locale', 'intentType', 'priority', 'evidenceOrigin', 'dataScope', 'confirmationState']) {
+    assert.equal(byType.BuyerIntentCluster.propertyPolicies[actionOwned], 'user_wins', `BuyerIntentCluster.${actionOwned} 必须 user_wins`);
+  }
+  for (const pipelineOwned of ['searchVolumeStatus', 'fanOutQueries', 'latestGeoCitationGapSummary', 'gscMetricsSummary', 'sourceSystem', 'sourceVersion', 'occurredAt']) {
+    assert.equal(byType.BuyerIntentCluster.propertyPolicies[pipelineOwned], undefined, `BuyerIntentCluster.${pipelineOwned} 必须由流水线 latest_value 更新`);
+  }
 });
 
 test('来源对象判定', () => {
@@ -127,6 +134,7 @@ test('来源对象判定', () => {
   assert.equal(isSourceObject('Evidence', 'ev-deploy-abc', {}), false);
   assert.equal(isSourceObject('ScheduleEvent', 'x', {}), true);
   assert.equal(isSourceObject('WebPage', 'page-en-home', {}), true);
+  assert.equal(isSourceObject('BuyerIntentCluster', 'intent-B01', {}), true);
   assert.equal(isSourceObject('Decision', 'd', {}), false);
 });
 
