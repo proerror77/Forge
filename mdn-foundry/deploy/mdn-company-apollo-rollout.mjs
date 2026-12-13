@@ -331,7 +331,7 @@ function stageSlot(root, files) {
   return slot;
 }
 
-function validateRuntimeConfig(config, mode) {
+function validateRuntimeConfig(config, mode, { checkAuditLog = true } = {}) {
   const pointer = absolute(config.activeSlot);
   const state = absolute(config.stateDirectory);
   requireCondition(lstatSync(pointer).isSymbolicLink() && realpathSync(state) === state &&
@@ -339,7 +339,7 @@ function validateRuntimeConfig(config, mode) {
   const restart = realpathSync(absolute(config.restartCommand));
   requireCondition(!restart.startsWith(state + '/') && !restart.startsWith(realpathSync(config.previousSlot) + '/') &&
     lstatSync(restart).isFile() && (lstatSync(restart).mode & 0o100) !== 0, 'UNTRUSTED_RESTART_COMMAND');
-  if (config.auditLogPath !== undefined) {
+  if (checkAuditLog && config.auditLogPath !== undefined) {
     const auditPath = absolute(config.auditLogPath);
     const auditDir = dirname(auditPath);
     requireCondition(existsSync(auditDir), 'INVALID_AUDIT_LOG_PATH');
@@ -355,42 +355,64 @@ function validateRuntimeConfig(config, mode) {
   return restart;
 }
 
+function sanitizeAuditErrorCode(cause) {
+  const code = cause?.code;
+  if (typeof code === 'string' && /^[A-Z0-9_]{1,64}$/u.test(code)) return code;
+  const message = cause?.message;
+  if (typeof message === 'string' && /^[A-Z0-9_]{1,64}$/u.test(message)) return message;
+  return 'AUDIT_WRITE_ERROR';
+}
+
 function appendAuditEntry(config, mode, record) {
-  if (typeof config?.auditLogPath !== 'string') return;
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0);
-  const fd = openSync(config.auditLogPath, flags, 0o600);
+  if (typeof config?.auditLogPath !== 'string') return {};
   try {
-    const info = fstatSync(fd);
-    if (!info.isFile() || (mode === 'production' && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
-      return;
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | (fsConstants.O_NOFOLLOW ?? 0);
+    const fd = openSync(config.auditLogPath, flags, 0o600);
+    try {
+      const info = fstatSync(fd);
+      if (!info.isFile() || (mode === 'production' && (info.uid !== process.getuid() || (info.mode & 0o077) !== 0))) {
+        throw new Error('AUDIT_LOG_UNSAFE_FILE');
+      }
+      const entry = {
+        recordedAt: new Date().toISOString(),
+        protocol: record.protocol,
+        phase: record.phase,
+        target: record.target,
+        digest: record.digest,
+        identity: record.identity,
+        status: record.status,
+        ...(record.reason !== undefined && { reason: record.reason }),
+        ...(record.failedStage !== undefined && { failedStage: record.failedStage }),
+        ...(record.foundryStatus !== undefined && { foundryStatus: record.foundryStatus }),
+        ...(record.runtimeQueue !== undefined && { runtimeQueue: record.runtimeQueue }),
+        ...(record.recovery !== undefined && { recovery: record.recovery }),
+        ...(record.supersedePrepared !== undefined && { supersedePrepared: record.supersedePrepared }),
+        ...(record.installationId !== undefined && { installationId: record.installationId }),
+        ...(record.release !== undefined && { release: record.release }),
+        ...(record.bundleDigest !== undefined && { bundleDigest: record.bundleDigest }),
+      };
+      writeSync(fd, JSON.stringify(entry) + '\n', undefined, 'utf8');
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
-    const entry = {
-      recordedAt: new Date().toISOString(),
-      protocol: record.protocol,
-      phase: record.phase,
-      target: record.target,
-      digest: record.digest,
-      identity: record.identity,
-      status: record.status,
-      ...(record.reason !== undefined && { reason: record.reason }),
-      ...(record.failedStage !== undefined && { failedStage: record.failedStage }),
-      ...(record.foundryStatus !== undefined && { foundryStatus: record.foundryStatus }),
-      ...(record.runtimeQueue !== undefined && { runtimeQueue: record.runtimeQueue }),
-      ...(record.recovery !== undefined && { recovery: record.recovery }),
-      ...(record.supersedePrepared !== undefined && { supersedePrepared: record.supersedePrepared }),
-      ...(record.installationId !== undefined && { installationId: record.installationId }),
-      ...(record.release !== undefined && { release: record.release }),
-      ...(record.bundleDigest !== undefined && { bundleDigest: record.bundleDigest }),
-    };
-    writeSync(fd, JSON.stringify(entry) + '\n', undefined, 'utf8');
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    return {};
+  } catch (cause) {
+    const auditErrorCode = sanitizeAuditErrorCode(cause);
+    try {
+      process.stderr.write(JSON.stringify({
+        warning: 'AUDIT_LOG_WRITE_FAILED',
+        phase: record.phase,
+        status: record.status,
+        auditErrorCode,
+      }) + '\n');
+    } catch { /* Never let stderr failure discard primary stdout receipt. */ }
+    return { auditWriteFailed: true, auditErrorCode };
   }
 }
 
 async function switchRuntime(config, from, to) {
-  const restartCommand = validateRuntimeConfig(config, config.mode === 'production' ? 'production' : 'isolated');
+  const restartCommand = validateRuntimeConfig(config, config.mode === 'production' ? 'production' : 'isolated', { checkAuditLog: false });
   const pointer = absolute(config.activeSlot);
   const active = realpathSync(pointer);
   requireCondition(active === from || active === to, 'RUNTIME_POINTER_CHANGED');
@@ -1284,8 +1306,8 @@ const envelope = () => ({
 run().then(
   result => {
     const record = { ...envelope(), ...result };
-    appendAuditEntry(loadedConfig, loadedMode, record);
-    process.stdout.write(JSON.stringify(record) + '\n');
+    const audit = appendAuditEntry(loadedConfig, loadedMode, record);
+    process.stdout.write(JSON.stringify(audit.auditWriteFailed ? { ...record, ...audit } : record) + '\n');
   },
   error => {
     const reason = /^[A-Z_0-9]+$/u.test(error.message) ? error.message : 'INVALID_INPUT_OR_READBACK';
@@ -1304,8 +1326,8 @@ run().then(
       ].includes(error.code) && { foundryStatus: 409 }),
       ...conflict,
     };
-    appendAuditEntry(loadedConfig, loadedMode, record);
-    process.stdout.write(JSON.stringify(record) + '\n');
+    const audit = appendAuditEntry(loadedConfig, loadedMode, record);
+    process.stdout.write(JSON.stringify(audit.auditWriteFailed ? { ...record, ...audit } : record) + '\n');
     process.exitCode = 2;
   },
 );

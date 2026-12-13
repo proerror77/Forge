@@ -25,7 +25,9 @@
 
 生产维护宿主需用自己的实际数据库池挂载 `mountCompanyCatalogProbe`（`mdn-company-catalog-probe.mjs`），使用相同维护 Bearer 和实际 catalog role。探针在只读事务检查角色切换、catalog 权限（含 `tasks`、`index_transactions`、`workflow_runs`、`action_effects`）、RLS、实际数据库身份，并返回与 `restart-runtime.mjs` 同口径的 `runtimeQueue` 阻塞计数。runner 还在两个绑定上分别读取 `workbench_access`，要求同时具备 edit/manage 和写 scope。缺探针、缺队列可见性、任一权限未验证或存在未排空队列阻塞项（`RUNTIME_QUEUE_NOT_EMPTY`）时，`preflight`、`apply` 与 `restore` 在调用 Foundry 准备与激活之前即失败关闭，绝不取消任何未执行 `workflow_runs`。
 
-可选在私有配置中设置 `auditLogPath`（须位于 `stateDirectory` 之外的绝对路径，生产模式下目录与文件均为当前账户 `0700`/`0600` 独占），每次阶段执行与拒绝（含 `STALE_CASE_EVIDENCE`、`RECOVERY_EVALUATION_GUARD_MISMATCH`、`SOLUTION_EVALUATION_STALE`、`RUNTIME_QUEUE_NOT_EMPTY` 等机器原因及 `foundryStatus`）会以 `O_APPEND | O_NOFOLLOW` 写入脱敏 NDJSON 审计记录，原日志与失败收据字节不变。
+> **存量生产库上线前置条件**：若现网数据库的 `FOUNDRY_CATALOG_ROLE` 是在引入 `action_effects` 队列检查之前（Forge #51 之前）预置的，部署新版探针与运行器前必须先对该角色执行 `GRANT SELECT ON <schema>.action_effects TO <FOUNDRY_CATALOG_ROLE>;`（例如 `eigos_v030.action_effects`）；否则 `preflight`、`apply` 与 `restore`（回滚）均会安全失败关闭并返回 `MAINTENANCE_CATALOG_PERMISSION_DENIED`。
+
+可选在私有配置中设置 `auditLogPath`（须位于 `stateDirectory` 之外的绝对路径，生产模式下目录与文件均为当前账户 `0700`/`0600` 独占），每次阶段执行与拒绝（含 `STALE_CASE_EVIDENCE`、`RECOVERY_EVALUATION_GUARD_MISMATCH`、`SOLUTION_EVALUATION_STALE`、`RUNTIME_QUEUE_NOT_EMPTY` 等机器原因及 `foundryStatus`）会以 `O_APPEND | O_NOFOLLOW` 写入脱敏 NDJSON 审计记录，原日志与失败收据字节不变。若审计文件写入失败（如 `EACCES`、`ENOSPC`、`ELOOP` 或权限中途变化），运行器不会吞掉已提交回执或真实阻断原因，仍按原退出码（`0`/`2`）完整输出主 JSON 回执并附加脱敏的 `auditWriteFailed:true` 与 `auditErrorCode`，同时向 `stderr` 输出不含路径与密钥的脱敏告警。
 
 ### 发布评估
 

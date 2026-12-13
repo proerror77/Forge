@@ -1127,3 +1127,177 @@ test('auditLogPath rejects paths inside stateDirectory or non-private permission
   assert.equal(nonPrivate.code, 2);
   assert.equal(nonPrivate.reason, 'PRODUCTION_CONFIG_NOT_PRIVATE');
 });
+
+test('unwritable auditLogPath preserves committed receipts and blocked rejection reasons without crashing', async t => {
+  const h = await setupRolloutHarness(t);
+  const readonlyAuditDir = join(h.root, 'readonly-audit');
+  const readonlyAuditLog = join(readonlyAuditDir, 'new-audit.ndjson');
+  await mkdir(readonlyAuditDir, { mode: 0o500 });
+  await chmod(readonlyAuditDir, 0o500);
+  t.after(() => chmod(readonlyAuditDir, 0o700).catch(() => {}));
+
+  const parseAuditWarning = stderr => {
+    const lines = stderr.trim().split('\n').filter(Boolean);
+    const parsed = lines.map(line => {
+      try { return JSON.parse(line); } catch { return null; }
+    }).filter(item => item?.warning === 'AUDIT_LOG_WRITE_FAILED');
+    assert.equal(parsed.length, 1, `Expected sanitized AUDIT_LOG_WRITE_FAILED warning in stderr: ${stderr}`);
+    assert.ok(!stderr.includes(readonlyAuditDir), 'stderr must not leak audit directory path');
+    assert.ok(!stderr.includes(readonlyAuditLog), 'stderr must not leak audit file path');
+    return parsed[0];
+  };
+
+  // (a) Blocked rejection: Blocker 3 RUNTIME_QUEUE_NOT_EMPTY with 0500 audit directory
+  await h.writeConfig(h.plans.planDigestR3, { auditLogPath: readonlyAuditLog });
+  h.state.runtimeQueue = { blockers: 4, tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0 };
+  const blockedQueue = await h.runPhase('preflight');
+  assert.equal(blockedQueue.code, 2);
+  assert.equal(blockedQueue.status, 'blocked');
+  assert.equal(blockedQueue.reason, 'RUNTIME_QUEUE_NOT_EMPTY');
+  assert.equal(blockedQueue.failedStage, 'runtime_queue_guard');
+  assert.deepEqual(blockedQueue.runtimeQueue, { blockers: 4, tasks: 0, indexTransactions: 0, workflowRuns: 4, actionEffects: 0 });
+  assert.equal(blockedQueue.auditWriteFailed, true);
+  assert.equal(blockedQueue.auditErrorCode, 'EACCES');
+  assert.deepEqual(parseAuditWarning(blockedQueue.stderr), {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'preflight',
+    status: 'blocked',
+    auditErrorCode: 'EACCES',
+  });
+
+  // (b) Blocked rejection: Blocker 2 409 STALE_CASE_EVIDENCE with 0500 audit directory
+  h.addPrepared(h.ids.preparedIdR3, h.ids.preparedReleaseR3, h.ids.preparedBundleR3, h.plans.evalGuardR3);
+  const { journalPath, bytes: originalJournalBytes } = await h.seedStaleJournalAndSlot(h.plans.evalGuardR3);
+  h.state.evalReadyError = { status: 409, reason: 'STALE_CASE_EVIDENCE' };
+  const recovery = {
+    installationId: h.ids.preparedIdR3,
+    release: h.ids.preparedReleaseR3,
+    bundleDigest: h.ids.preparedBundleR3,
+  };
+  const blockedStale = await h.runPhase('preflight', { ...h.baseInput, recovery });
+  assert.equal(blockedStale.code, 2);
+  assert.equal(blockedStale.status, 'blocked');
+  assert.equal(blockedStale.reason, 'STALE_CASE_EVIDENCE');
+  assert.equal(blockedStale.failedStage, 'release_evaluation');
+  assert.equal(blockedStale.foundryStatus, 409);
+  assert.equal(blockedStale.auditWriteFailed, true);
+  assert.equal(blockedStale.auditErrorCode, 'EACCES');
+  assert.equal(await readFile(journalPath, 'utf8'), originalJournalBytes);
+  assert.deepEqual(parseAuditWarning(blockedStale.stderr), {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'preflight',
+    status: 'blocked',
+    auditErrorCode: 'EACCES',
+  });
+
+  // (c) Committed operation: governed supersede-prepared with 0500 audit directory
+  h.state.evalReadyError = null;
+  h.state.activeEvalPlan = h.plans.evalGuardR4;
+  await h.writeConfig(h.plans.planDigestR4, { auditLogPath: readonlyAuditLog });
+  const supersedePayload = {
+    installationId: h.ids.preparedIdR3,
+    release: h.ids.preparedReleaseR3,
+    bundleDigest: h.ids.preparedBundleR3,
+    expectedEvaluationPlanDigest: h.plans.planDigestR3,
+    reason: 'STALE_CASE_EVIDENCE',
+    approvedBy: 'independent-approver-1',
+  };
+  const superseded = await h.runPhase('supersede-prepared', { ...h.baseInput, supersedePrepared: supersedePayload });
+  assert.equal(superseded.code, 0);
+  assert.equal(superseded.status, 'superseded');
+  assert.equal(superseded.installationId, h.ids.preparedIdR3);
+  assert.equal(superseded.supersededPrepared.reason, 'STALE_CASE_EVIDENCE');
+  assert.equal(superseded.auditWriteFailed, true);
+  assert.equal(superseded.auditErrorCode, 'EACCES');
+  const archivedPath = join(h.stateDir, `${h.baseInput.digest}.superseded-${h.ids.preparedIdR3}.json`);
+  assert.equal(await readFile(archivedPath, 'utf8'), originalJournalBytes);
+  assert.deepEqual(parseAuditWarning(superseded.stderr), {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'supersede-prepared',
+    status: 'superseded',
+    auditErrorCode: 'EACCES',
+  });
+
+  // (d) Committed operation: apply with 0500 audit directory
+  h.state.runtimeQueue = { blockers: 0, tasks: 0, indexTransactions: 0, workflowRuns: 0, actionEffects: 0 };
+  const applied = await h.runPhase('apply');
+  assert.equal(applied.code, 0);
+  assert.equal(applied.status, 'applied');
+  assert.equal(applied.installationId, h.ids.preparedIdR4);
+  assert.equal(applied.release, h.ids.preparedReleaseR4);
+  assert.equal(applied.bundleDigest, h.ids.preparedBundleR4);
+  assert.equal(h.state.counters.activations, 1);
+  assert.equal(applied.auditWriteFailed, true);
+  assert.equal(applied.auditErrorCode, 'EACCES');
+  assert.deepEqual(parseAuditWarning(applied.stderr), {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'apply',
+    status: 'applied',
+    auditErrorCode: 'EACCES',
+  });
+
+  // (e) Committed verify with 0500 audit directory also preserves stdout receipt
+  const verified = await h.runPhase('verify');
+  assert.equal(verified.code, 0);
+  assert.equal(verified.status, 'verified');
+  assert.equal(verified.installationId, h.ids.preparedIdR4);
+  assert.equal(verified.auditWriteFailed, true);
+  assert.equal(verified.auditErrorCode, 'EACCES');
+  assert.deepEqual(parseAuditWarning(verified.stderr), {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'verify',
+    status: 'verified',
+    auditErrorCode: 'EACCES',
+  });
+
+  // (f) Mid-run symlink replacement (O_NOFOLLOW -> ELOOP) during committed apply preserves receipt & never follows symlink
+  const h2 = await setupRolloutHarness(t);
+  const toctouDir = join(h2.root, 'toctou-audit');
+  const toctouLog = join(toctouDir, 'audit.ndjson');
+  const symlinkTarget = join(h2.root, 'outside-target.txt');
+  await mkdir(toctouDir, { mode: 0o700 });
+  await chmod(toctouDir, 0o700);
+  await writeFile(symlinkTarget, 'do-not-write\n', { mode: 0o600 });
+  await h2.writeConfig(h2.plans.planDigestR3, { auditLogPath: toctouLog });
+  h2.state.beforeActivateHook = async () => {
+    await symlink(symlinkTarget, toctouLog);
+  };
+  const appliedWithEloop = await h2.runPhase('apply');
+  assert.equal(appliedWithEloop.code, 0);
+  assert.equal(appliedWithEloop.status, 'applied');
+  assert.equal(appliedWithEloop.installationId, h2.ids.preparedIdR4);
+  assert.equal(h2.state.counters.activations, 1);
+  assert.equal(appliedWithEloop.auditWriteFailed, true);
+  assert.equal(appliedWithEloop.auditErrorCode, 'ELOOP');
+  assert.equal(await readFile(symlinkTarget, 'utf8'), 'do-not-write\n');
+  assert.ok(!appliedWithEloop.stderr.includes(toctouDir), 'stderr must not leak toctou directory path');
+  assert.ok(!appliedWithEloop.stderr.includes(symlinkTarget), 'stderr must not leak symlink target path');
+  const eloopWarn = appliedWithEloop.stderr.trim().split('\n').filter(Boolean)
+    .map(line => { try { return JSON.parse(line); } catch { return null; } })
+    .find(item => item?.warning === 'AUDIT_LOG_WRITE_FAILED');
+  assert.deepEqual(eloopWarn, {
+    warning: 'AUDIT_LOG_WRITE_FAILED',
+    phase: 'apply',
+    status: 'applied',
+    auditErrorCode: 'ELOOP',
+  });
+
+  // (g) Mid-run permission widening (0644 in production) triggers AUDIT_LOG_UNSAFE_FILE without losing receipt or writing
+  const h3 = await setupRolloutHarness(t);
+  const widenedLog = join(h3.residentRoot, 'widened-audit.ndjson');
+  await writeFile(widenedLog, '', { mode: 0o600 });
+  await chmod(widenedLog, 0o600);
+  await h3.writeConfig(h3.plans.planDigestR3, { auditLogPath: widenedLog });
+  h3.state.beforeActivateHook = async () => {
+    await chmod(widenedLog, 0o644);
+  };
+  const appliedWithWidened = await h3.runPhase('apply');
+  assert.equal(appliedWithWidened.code, 0);
+  assert.equal(appliedWithWidened.status, 'applied');
+  assert.equal(appliedWithWidened.installationId, h3.ids.preparedIdR4);
+  assert.equal(h3.state.counters.activations, 1);
+  assert.equal(appliedWithWidened.auditWriteFailed, true);
+  assert.equal(appliedWithWidened.auditErrorCode, 'AUDIT_LOG_UNSAFE_FILE');
+  assert.equal(await readFile(widenedLog, 'utf8'), '');
+  assert.ok(!appliedWithWidened.stderr.includes(widenedLog), 'stderr must not leak widened audit log path');
+});
