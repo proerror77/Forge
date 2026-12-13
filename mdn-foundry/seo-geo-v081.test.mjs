@@ -1,16 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   checkGrowthMachineryCompliance,
   evaluateGrowthReleaseDrift,
+  isSourceObject,
   resolveAttestedDeployReceipt,
   shaPrefixMatches,
 } from './implementation.mjs';
+import { crmObjectTypes } from './ontology/crm-and-outreach.mjs';
 import {
   buildSeoGeoEvaluationTrial,
   ensureSeoGeoChangeSubscription,
@@ -28,12 +30,17 @@ import {
   SEO_GEO_EXTRACT_LABEL,
 } from './deploy/install-seo-geo-extract-launchd.mjs';
 import {
+  CRM_FUNNEL_HEADERS,
+  DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
   evaluateHreflangReciprocity,
   extractCrmFunnelLinks,
   extractGscSync,
   extractSeoGeoInputs,
+  FEISHU_WEBSITE_INQUIRY_SAFE_FIELD_IDS,
+  fetchFeishuWebsiteInquiries,
   gscPropertyCoversUrl,
   inspectGscUrls,
+  loadFeishuWebsiteInquiriesConfig,
   mapGscUrlInspectionToIndexStatus,
   parseHtmlSeoSignals,
   parseSitemapUrls,
@@ -1532,6 +1539,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
@@ -1587,6 +1595,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
@@ -1640,6 +1649,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
@@ -1658,6 +1668,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: false, error: 'GSC OAuth expired' }),
     fetcher: hybridFetcher,
@@ -1680,6 +1691,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
@@ -1699,6 +1711,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     statusFile,
     gatewayUrl,
     token: secretToken,
+    skipFeishuInquiries: true,
     gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: true, token: 'GSC_SECRET_TOKEN', source: 'env' }),
     fetcher: hybridFetcher,
@@ -1710,4 +1723,668 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   assert.equal(r500.pipelineTrigger.status, 'error');
   assert.ok(!JSON.stringify(r500).includes(secretToken), 'Token MUST NEVER leak on gateway HTTP 500');
   assert.ok(!readFileSync(statusFile, 'utf8').includes(secretToken));
+});
+
+// ---------------------------------------------------------------------------
+// Item #176 Phase 1: Feishu Website Inquiries (tblr1YajEUwf6sRA) Funnel Extract
+// ---------------------------------------------------------------------------
+
+test('Item #176 Phase 1: maps Feishu Website Inquiries (tblr1YajEUwf6sRA) across all 17 columns, rich-text/link shapes, zero PII, FIELD_AUTHORITY prefix, hypothesis tie-break, and deduplication', () => {
+  const existingWebPages = [
+    { ref: { type: 'WebPage', id: 'page-en-home' }, properties: { id: 'page-en-home', path: '/' } },
+    { ref: { type: 'WebPage', id: 'page-en-ontology' }, properties: { id: 'page-en-ontology', path: '/ontology/' } },
+    { ref: { type: 'WebPage', id: 'page-en-contact' }, properties: { id: 'page-en-contact', path: '/contact/' } },
+    { ref: { type: 'WebPage', id: 'page-zh-guide' }, properties: { id: 'page-zh-guide', path: '/zh/guides/business-ontology-vs-rag/' } },
+  ];
+  const existingOpportunities = [
+    {
+      ref: { type: 'Opportunity', id: 'opp-opp_recMatchedCanon' },
+      properties: {
+        id: 'opp-opp_recMatchedCanon',
+        name: 'Enterprise Ontology Inquiry',
+        sourceId: 'opp_recMatchedCanon',
+        stage: 'qualified',
+      },
+    },
+    {
+      ref: { type: 'Opportunity', id: 'opp-recLegacyDirect' },
+      properties: {
+        id: 'opp-recLegacyDirect',
+        name: 'Legacy Direct Opportunity',
+        sourceId: 'recLegacyDirect',
+        stage: 'lead',
+      },
+    },
+    {
+      // Same inquiryId as Feishu record #1 -> Feishu record MUST win without duplicate row
+      ref: { type: 'Opportunity', id: 'opp-dup-gateway' },
+      properties: {
+        id: 'opp-dup-gateway',
+        name: 'Duplicate Gateway Opp',
+        sourceId: 'inq_20261213_canon',
+        stage: 'qualified',
+        occurredAt: '2026-12-13T01:00:00Z',
+        notes: 'Landing page /ontology/',
+      },
+    },
+  ];
+  const existingHypotheses = [
+    { ref: { type: 'GrowthHypothesis', id: 'hyp-202612-closed' }, properties: { id: 'hyp-202612-closed', stage: 'closed_won' } },
+    { ref: { type: 'GrowthHypothesis', id: 'hyp-202612-b-ont' }, properties: { id: 'hyp-202612-b-ont', stage: 'observing' } },
+    { ref: { type: 'GrowthHypothesis', id: 'hyp-202612-a-ont' }, properties: { id: 'hyp-202612-a-ont', stage: 'deployed' } },
+    { ref: { type: 'GrowthHypothesis', id: 'hyp-202612-cancel' }, properties: { id: 'hyp-202612-cancel', stage: 'cancelled' } },
+  ];
+  const hypothesisTargetPathsById = new Map([
+    ['hyp-202612-closed', ['/ontology/']],
+    ['hyp-202612-b-ont', ['/ontology/']],
+    ['hyp-202612-a-ont', ['/ontology/']],
+    ['hyp-202612-cancel', ['/zh/guides/business-ontology-vs-rag/']],
+  ]);
+
+  const feishuInquiryRecords = [
+    // 1. Real matched inquiry (field IDs + rich text + link object + PII fields that MUST be ignored/scrubbed)
+    {
+      record_id: 'recInq001',
+      created_time: 1797123600000,
+      last_modified_time: 1797127200000,
+      fields: {
+        fldlvMldZR: [{ type: 'text', text: 'inq_20261213_canon' }],
+        fld5reTCuW: '2026-12-13T10:00:00.000+08:00',
+        fldYd1Rrqb: { link: 'https://www.mandonothing.com/ontology?utm_source=google&email=ceo@secret.example#hero', text: 'Ontology' },
+        fldLcf3KIi: [{ id: 'recMatchedCanon', text: 'Enterprise Ontology Inquiry' }],
+        fldKy6Nu4F: false,
+        fld2TR8dp3: [{ type: 'text', text: 'google' }],
+        fld0w9fahC: 'organic',
+        fldU73dooH: 'q4-ontology-alice@secret.example-13800138000',
+        fldfexmWLy: 'https://www.mandonothing.com/contact/?phone=13800138000',
+        fldK6mDciS: 'tab_first_touch',
+        fldQHLtIYk: 'organic_search',
+        fldIzE6Yr7: 'google',
+        fldlkLryyX: 'https://www.google.com/search?q=ceo@secret.example',
+        fld1GEpyEl: 'en',
+        // Explicit PII fields injected into raw fixture to guarantee zero-PII enforcement
+        fld63oM2cg: 'ceo@secret.example',
+        fldGuxwCfS: '13800138000',
+        fldttHPi2i: 'Zhang San',
+        邮箱: 'ceo@secret.example',
+        联系方式: '+86 138-0013-8000',
+        姓名: 'Zhang San',
+      },
+    },
+    // 1b. Older duplicate of same inquiryId -> MUST be deduplicated cleanly (newer record wins)
+    {
+      record_id: 'recInq001Old',
+      fields: {
+        fldlvMldZR: 'inq_20261213_canon',
+        fld5reTCuW: '2026-12-12T10:00:00.000+08:00',
+        fldYd1Rrqb: '/',
+        fldKy6Nu4F: false,
+      },
+    },
+    // 2. Real inquiry linked to OpenAPI record_ids shape NOT yet in existingOpportunities -> canonical fallback opp-opp_<rec>
+    {
+      record_id: 'recInq002',
+      fields: {
+        咨询编号: '550e8400-e29b-41d4-a716-446655440000',
+        接收时间: 1797130800000,
+        首次着陆页: '/zh/guides/business-ontology-vs-rag/',
+        关联机会: [{ record_ids: ['recUnseenOpp99'], table_id: 'tbl3jEDpS7YNphIJ', text: 'Pending Sync Opp' }],
+        测试记录: false,
+        'UTM Source': 'linkedin',
+        'UTM Medium': 'social',
+        'UTM Campaign': 'apac-launch',
+        提交页面: '/zh/contact/',
+        归因范围: 'tab_first_touch',
+        渠道: 'social',
+        来源: 'linkedin',
+        来源域名: 'linkedin.com',
+        语言: 'zh',
+      },
+    },
+    // 3. Real UNLINKED inquiry on UNREGISTERED landing page -> matchedOpportunityId='', confirmationState='provisional', landingPageRegistered=false
+    {
+      record_id: 'recInq003',
+      fields: {
+        fldlvMldZR: 'inq_20261213_unlinked',
+        fld5reTCuW: '2026-12-13T12:00:00+08:00',
+        fldYd1Rrqb: '/promo/unregistered-lp/',
+        fldLcf3KIi: [],
+        fldKy6Nu4F: false,
+        fldQHLtIYk: 'direct',
+        fldIzE6Yr7: 'direct',
+        fld1GEpyEl: 'en',
+      },
+    },
+    // 4. Test inquiry with empty landingPage -> defaults to '/', isTest=true (for Foundry native drop_test_inquiries)
+    {
+      record_id: 'recInq004',
+      fields: {
+        fldlvMldZR: 'inq_20261213_smoke',
+        fld5reTCuW: '2026-09-26T15:08:54.323+08:00',
+        fldYd1Rrqb: '',
+        fldLcf3KIi: { link_record_ids: ['recLegacyDirect'] },
+        fldKy6Nu4F: true,
+        fldQHLtIYk: 'direct',
+        fldIzE6Yr7: 'direct',
+      },
+    },
+  ];
+
+  const runA = extractCrmFunnelLinks({
+    existingWebPages,
+    existingOpportunities,
+    existingEvidences: [],
+    existingHypotheses,
+    hypothesisTargetPathsById,
+    feishuInquiryRecords,
+    now: new Date('2026-12-13T10:00:00Z'),
+  });
+  const runB = extractCrmFunnelLinks({
+    existingWebPages,
+    existingOpportunities,
+    existingEvidences: [],
+    existingHypotheses,
+    hypothesisTargetPathsById,
+    feishuInquiryRecords: [...feishuInquiryRecords].reverse(),
+    now: new Date('2026-12-15T22:45:00Z'),
+  });
+
+  // Strict advancing-clock + input-order determinism
+  assert.deepEqual(runA.rows, runB.rows);
+  assert.equal(runA.rows.length, 4, 'Duplicate Feishu row and duplicate Gateway Opp MUST deduplicate to 4 unique rows');
+  assert.equal(runA.stats.feishuRecordsScanned, 5);
+  assert.equal(runA.stats.feishuRowsEmitted, 4);
+  assert.equal(runA.stats.feishuTestRowsEmitted, 1);
+  assert.equal(runA.stats.feishuRealMatchedRowsEmitted, 2);
+  assert.equal(runA.stats.feishuRealUnmatchedRowsEmitted, 1);
+  assert.equal(runA.stats.feishuUnregisteredLandingRowsEmitted, 1);
+
+  // Sorted ascending by id; all 17 exact CRM_FUNNEL_HEADERS keys present; zero PII leaked
+  for (let i = 1; i < runA.rows.length; i += 1) {
+    assert.ok(runA.rows[i - 1].id.localeCompare(runA.rows[i].id) < 0, 'Rows MUST be sorted ascending by id');
+  }
+  const serialized = JSON.stringify(runA.rows);
+  for (const pii of ['ceo@secret.example', 'alice@secret.example', '13800138000', 'Zhang San']) {
+    assert.ok(!serialized.includes(pii), `PII "${pii}" MUST NEVER appear in emitted funnel rows`);
+  }
+
+  const evidenceKindEnum = new Set(
+    crmObjectTypes.find(t => t.apiName === 'Evidence').properties.kind.schema.enum,
+  );
+  for (const row of runA.rows) {
+    assert.deepEqual(Object.keys(row), [...CRM_FUNNEL_HEADERS]);
+    assert.equal(row.kind, 'outreach_activity', 'Must satisfy strict Evidence.kind enum');
+    assert.ok(evidenceKindEnum.has(row.kind), `row.kind "${row.kind}" MUST be in live Evidence.properties.kind.schema.enum`);
+    assert.equal(row.sourceSystem, 'website_inquiry');
+    assert.match(row.id, /^ev-funnel-inq-/);
+    assert.ok(row.id.length >= 1 && row.id.length <= 200);
+    assert.ok(row.name.length >= 1 && row.name.length <= 2000);
+    assert.ok(row.notes.length >= 1 && row.notes.length <= 2000);
+    assert.equal(isSourceObject('Evidence', row.id, row), true, 'id prefix ev-funnel- MUST satisfy FIELD_AUTHORITY.Evidence');
+    assert.match(row.sourceVersion, /^feishu-website-inquiries:[0-9a-f]{12}$/);
+    const parsedNotes = JSON.parse(row.notes);
+    assert.deepEqual(Object.keys(parsedNotes), [
+      'utmSource', 'utmMedium', 'utmCampaign', 'submitPagePath',
+      'attributionScope', 'channel', 'source', 'referrerDomain', 'locale',
+    ]);
+  }
+
+  const byInq = new Map(runA.rows.map(r => [r.inquiryId, r]));
+
+  // Row 1: matched canon opp + active hypothesis deterministic tie-break ('hyp-202612-a-ont' < 'hyp-202612-b-ont', closed_won ignored)
+  const rCanon = byInq.get('inq_20261213_canon');
+  assert.equal(rCanon.id, 'ev-funnel-inq-inq_20261213_canon');
+  assert.equal(rCanon.name, 'Website Inquiry Attribution: /ontology/ (inq_20261213_canon)');
+  assert.equal(rCanon.sourceRef, '/ontology/');
+  assert.equal(rCanon.landingPagePath, '/ontology/');
+  assert.equal(rCanon.landingPageRegistered, true);
+  assert.equal(rCanon.isTest, false);
+  assert.equal(rCanon.occurredAt, '2026-12-13T02:00:00.000Z');
+  assert.equal(rCanon.recordedAt, new Date(1797127200000).toISOString());
+  assert.equal(rCanon.matchedOpportunityId, 'opp-opp_recMatchedCanon');
+  assert.equal(rCanon.confirmationState, 'confirmed');
+  assert.equal(rCanon.hypothesisId, 'hyp-202612-a-ont');
+  const rCanonNotes = JSON.parse(rCanon.notes);
+  assert.equal(rCanonNotes.utmSource, 'google');
+  assert.equal(rCanonNotes.utmMedium, 'organic');
+  assert.equal(rCanonNotes.submitPagePath, '/contact/');
+  assert.equal(rCanonNotes.referrerDomain, 'www.google.com');
+  assert.equal(rCanonNotes.attributionScope, 'tab_first_touch');
+  assert.equal(rCanonNotes.locale, 'en');
+
+  // Row 2: UUID inquiryId intact, OpenAPI record_ids fallback to canonical opp-opp_<rec>, cancelled hypothesis ignored
+  const rUuid = byInq.get('550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(rUuid.id, 'ev-funnel-inq-550e8400-e29b-41d4-a716-446655440000');
+  assert.equal(rUuid.matchedOpportunityId, 'opp-opp_recUnseenOpp99');
+  assert.equal(rUuid.confirmationState, 'confirmed');
+  assert.equal(rUuid.hypothesisId, '');
+  assert.equal(rUuid.landingPageRegistered, true);
+  assert.equal(rUuid.isTest, false);
+
+  // Row 3: unlinked real inquiry + unregistered landing page -> provisional + empty matchedOpportunityId + landingPageRegistered=false
+  const rUnlinked = byInq.get('inq_20261213_unlinked');
+  assert.equal(rUnlinked.matchedOpportunityId, '');
+  assert.equal(rUnlinked.confirmationState, 'provisional');
+  assert.equal(rUnlinked.landingPagePath, '/promo/unregistered-lp/');
+  assert.equal(rUnlinked.landingPageRegistered, false);
+  assert.equal(rUnlinked.isTest, false);
+
+  // Row 4: test record + empty landing page defaults to '/' + link_record_ids matched legacy opp-recLegacyDirect
+  const rTest = byInq.get('inq_20261213_smoke');
+  assert.equal(rTest.landingPagePath, '/');
+  assert.equal(rTest.sourceRef, '/');
+  assert.equal(rTest.landingPageRegistered, true);
+  assert.equal(rTest.isTest, true);
+  assert.equal(rTest.matchedOpportunityId, 'opp-recLegacyDirect');
+  assert.equal(rTest.occurredAt, '2026-09-26T07:08:54.323Z');
+  assert.equal(rTest.recordedAt, '2026-09-26T07:08:54.323Z');
+});
+
+test('Item #176 Phase 1: fetchFeishuWebsiteInquiries projects strictly non-PII field IDs via lark-cli NDJSON pagination, cleans scratch dir, and degrades non-fatally on CLI failure', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-feishu-larkcli-test-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const seoCrmPath = join(tmpDir, 'seo-crm.json');
+  writeFileSync(seoCrmPath, JSON.stringify({
+    version: 1,
+    baseToken: 'XVInbfyvlaQpVRsp1A4cKI3vnXb',
+    inquiries: {
+      tableId: DEFAULT_FEISHU_WEBSITE_INQUIRIES_TABLE_ID,
+      fields: {
+        id: { id: 'fldlvMldZR', type: 'text' },
+        receivedAt: { id: 'fld5reTCuW', type: 'datetime' },
+        landingPath: { id: 'fldYd1Rrqb', type: 'text' },
+        opportunity: { id: 'fldLcf3KIi', type: 'link' },
+        test: { id: 'fldKy6Nu4F', type: 'checkbox' },
+      },
+    },
+  }));
+
+  const cfg = loadFeishuWebsiteInquiriesConfig({ seoCrmConfigPath: seoCrmPath, env: {} });
+  assert.equal(cfg.configured, true);
+  assert.equal(cfg.appToken, 'XVInbfyvlaQpVRsp1A4cKI3vnXb');
+  assert.equal(cfg.tableId, 'tblr1YajEUwf6sRA');
+  assert.equal(cfg.safeFieldIds.length, 14);
+  for (const piiFieldId of ['fld63oM2cg', 'fldGuxwCfS', 'fldttHPi2i', 'fld8pDSrfM', 'fldP74DqIB']) {
+    assert.ok(!cfg.safeFieldIds.includes(piiFieldId), `PII field ${piiFieldId} MUST NEVER be projected`);
+  }
+
+  const cliCalls = [];
+  let observedScratchDir = null;
+  const okRes = await fetchFeishuWebsiteInquiries({
+    seoCrmConfigPath: seoCrmPath,
+    env: {},
+    larkCliRunner: (args, cwd) => {
+      cliCalls.push(args);
+      observedScratchDir = cwd;
+      // Verify ONLY the 14 safe --field-id flags are requested
+      const requestedFieldIds = [];
+      for (let i = 0; i < args.length; i += 1) {
+        if (args[i] === '--field-id') requestedFieldIds.push(args[i + 1]);
+      }
+      assert.deepEqual([...requestedFieldIds].sort(), [...FEISHU_WEBSITE_INQUIRY_SAFE_FIELD_IDS].sort());
+
+      const outName = args[args.indexOf('--output') + 1];
+      const offset = Number(args[args.indexOf('--offset') + 1]);
+      const isPage0 = offset === 0;
+      const rows = isPage0
+        ? [{
+            record_id: 'recPage0',
+            'Renamed Inquiry ID': 'inq_page_0',
+            '首次着陆页': '/ontology/',
+            '接收时间': '2026-12-13T10:00:00+08:00',
+            '测试记录': false,
+            '关联机会': [{ id: 'recOppPage0' }],
+            'Unexpected Email Leak': 'leak@example.com',
+          }]
+        : [{
+            record_id: 'recPage1',
+            'Renamed Inquiry ID': 'inq_page_1',
+            '首次着陆页': '/',
+            '接收时间': '2026-12-13T11:00:00+08:00',
+            '测试记录': true,
+            '关联机会': [],
+          }];
+      const manifest = {
+        base_token: 'XVInbfyvlaQpVRsp1A4cKI3vnXb',
+        table_id: 'tblr1YajEUwf6sRA',
+        rev: 7,
+        records_count: rows.length,
+        has_more: isPage0,
+        ...(isPage0 ? { next_offset: 1 } : {}),
+        columns: {
+          'Renamed Inquiry ID': { field_id: 'fldlvMldZR', field_type: 'text' },
+          '首次着陆页': { field_id: 'fldYd1Rrqb', field_type: 'text' },
+          '接收时间': { field_id: 'fld5reTCuW', field_type: 'datetime' },
+          '测试记录': { field_id: 'fldKy6Nu4F', field_type: 'checkbox' },
+          '关联机会': { field_id: 'fldLcf3KIi', field_type: 'link' },
+          'Unexpected Email Leak': { field_id: 'fld63oM2cg', field_type: 'text' },
+        },
+      };
+      writeFileSync(join(cwd, outName), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+      writeFileSync(join(cwd, outName.replace(/\.ndjson$/, '.manifest.json')), JSON.stringify(manifest));
+      return { ok: true };
+    },
+  });
+
+  assert.equal(okRes.status, 'measured');
+  assert.equal(okRes.transport, 'lark_cli');
+  assert.equal(okRes.stats.pagesFetched, 2);
+  assert.equal(okRes.stats.recordsFetched, 2);
+  assert.equal(cliCalls.length, 2);
+  assert.ok(observedScratchDir && !existsSync(observedScratchDir), 'Temp scratch export dir MUST be cleaned up');
+  assert.equal(okRes.records[0].fields.fldlvMldZR, 'inq_page_0');
+  assert.equal(Object.hasOwn(okRes.records[0].fields, 'fld63oM2cg'), false, 'Non-allowlisted PII field MUST be dropped');
+  assert.ok(!JSON.stringify(okRes).includes('leak@example.com'));
+
+  // Graceful non-fatal degradation on lark-cli failure
+  const failedRes = await fetchFeishuWebsiteInquiries({
+    seoCrmConfigPath: seoCrmPath,
+    env: {},
+    larkCliRunner: () => {
+      throw new Error('lark-cli unavailable (ENOENT)');
+    },
+  });
+  assert.equal(failedRes.status, 'unavailable');
+  assert.equal(failedRes.transport, 'lark_cli');
+  assert.deepEqual(failedRes.records, []);
+  assert.match(failedRes.warning, /ENOENT/);
+});
+
+test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) verifies 17-col CSV, hypothesis follow_links, +60s advancing-clock idempotency, real-change run_pipeline trigger, and non-fatal Feishu API degradation', async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-feishu-funnel-e2e-'));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const outDir = join(tmpDir, 'pipeline-inputs');
+  const statusFile = join(tmpDir, 'seo-geo-status.json');
+  const gatewaySecret = 'tok-gw-e2e-never-leak-999';
+  const feishuAppSecret = 'sec-feishu-e2e-never-leak-888';
+  const feishuTenantToken = 't-feishu-tenant-never-leak-777';
+
+  const pageHome = 'https://www.mandonothing.com/';
+  const pageOnt = 'https://www.mandonothing.com/ontology/';
+  const existingWebPages = [
+    { ref: { type: 'WebPage', id: 'page-en-home' }, properties: { id: 'page-en-home', name: 'Home', url: pageHome, path: '/', locale: 'en', pageRole: 'homepage', contentIdentity: 'brand_overview', indexStatus: 'indexed' } },
+    { ref: { type: 'WebPage', id: 'page-en-ontology' }, properties: { id: 'page-en-ontology', name: 'Ontology', url: pageOnt, path: '/ontology/', locale: 'en', pageRole: 'p1_commercial', contentIdentity: 'self_used_prod', indexStatus: 'indexed' } },
+  ];
+  const existingOpportunities = [
+    { ref: { type: 'Opportunity', id: 'opp-opp_recFeishuOpp1' }, properties: { id: 'opp-opp_recFeishuOpp1', name: 'Ontology Pilot Opp', sourceId: 'opp_recFeishuOpp1', stage: 'qualified' } },
+    { ref: { type: 'Opportunity', id: 'opp-gw-fallback' }, properties: { id: 'opp-gw-fallback', name: 'Gateway Native Inquiry Opp', sourceId: 'inq_20261210_gw1', stage: 'qualified', occurredAt: '2026-12-10T05:00:00Z', notes: 'Landing page /ontology/' } },
+  ];
+  const existingHypotheses = [
+    { ref: { type: 'GrowthHypothesis', id: 'hyp-202612-ont-01' }, properties: { id: 'hyp-202612-ont-01', name: 'Ontology Answer-First', stage: 'observing' } },
+  ];
+
+  // Mutable live Feishu table state for Run 1 -> Run 2 (idempotent) -> Run 3 (real change) -> Run 4 (HTTP 500)
+  let feishuFail500 = false;
+  let feishuRecords = [
+    {
+      record_id: 'recTest1',
+      created_time: 1790406534323,
+      fields: {
+        咨询编号: 'inq_test_20260926_1',
+        接收时间: 1790406534323,
+        首次着陆页: '/',
+        关联机会: [],
+        测试记录: true,
+        渠道: 'direct',
+        来源: 'direct',
+        邮箱: 'test-pii@secret.example',
+        姓名: 'Private Tester',
+      },
+    },
+    {
+      record_id: 'recRealUnlinked',
+      created_time: 1797123600000,
+      fields: {
+        咨询编号: '8f3c1111-2222-4333-8444-555555555555',
+        接收时间: 1797123600000,
+        首次着陆页: '/ontology/',
+        关联机会: [],
+        测试记录: false,
+        'UTM Source': 'google',
+        'UTM Medium': 'organic',
+        'UTM Campaign': 'ontology-apac',
+        提交页面: '/contact/',
+        归因范围: 'tab_first_touch',
+        渠道: 'organic_search',
+        来源: 'google',
+        来源域名: 'google.com',
+        语言: 'en',
+        联系方式: '13900139000',
+        邮箱: 'buyer@client.example',
+      },
+    },
+  ];
+
+  // Loopback server 1: Mock Feishu OpenAPI
+  const feishuServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    if (feishuFail500) {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 99999, msg: `Feishu internal outage ${feishuAppSecret} ${feishuTenantToken}` }));
+      return;
+    }
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+      const body = JSON.parse(raw || '{}');
+      assert.equal(body.app_id, 'cli_test_app');
+      assert.equal(body.app_secret, feishuAppSecret);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, tenant_access_token: feishuTenantToken, expire: 7200 }));
+      return;
+    }
+    if (req.url.startsWith('/open-apis/bitable/v1/apps/appTestBase/tables/tblr1YajEUwf6sRA/records')) {
+      assert.equal(req.headers.authorization, `Bearer ${feishuTenantToken}`);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        code: 0,
+        data: {
+          has_more: false,
+          items: feishuRecords,
+        },
+      }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  feishuServer.listen(0, '127.0.0.1');
+  await once(feishuServer, 'listening');
+  t.after(() => new Promise(r => feishuServer.close(r)));
+  const feishuOpenApiBase = `http://127.0.0.1:${feishuServer.address().port}/open-apis`;
+
+  // Loopback server 2: Mock Foundry Gateway
+  const pipelineRunCalls = [];
+  const followLinksCalls = [];
+  let snapSeq = 0;
+  let buildSeq = 0;
+  const gatewayServer = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    assert.equal(req.headers.authorization, `Bearer ${gatewaySecret}`);
+
+    if (req.url === '/ontology/query') {
+      const type = body.query?.type;
+      const items = type === 'WebPage'
+        ? existingWebPages
+        : type === 'Opportunity'
+          ? existingOpportunities
+          : type === 'GrowthHypothesis'
+            ? existingHypotheses
+            : [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ items }));
+      return;
+    }
+    if (req.url === '/ontology/services/follow_links') {
+      followLinksCalls.push(body);
+      const targets = body.object?.id === 'hyp-202612-ont-01' && body.link === 'targetPage'
+        ? [existingWebPages[1]]
+        : [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(targets));
+      return;
+    }
+    if (req.url === '/ontology/services/ingest_time_series') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ sync: body.sync, seriesId: body.seriesId, written: body.points.length }));
+      return;
+    }
+    if (req.url === '/ontology/services/list_pipelines') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        items: [
+          { id: '99999999-9999-4999-8999-999999999901', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { primaryInput: 'crawl', inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
+          { id: '99999999-9999-4999-8999-999999999902', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { primaryInput: 'gsc', inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
+          { id: '99999999-9999-4999-8999-999999999903', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { primaryInput: 'funnel', inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+        ],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/capture_input_snapshot') {
+      snapSeq += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(snapSeq).padStart(12, '0')}` }));
+      return;
+    }
+    if (req.url === '/ontology/services/run_pipeline') {
+      buildSeq += 1;
+      pipelineRunCalls.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `bbbbbbbb-bbbb-4bbb-8bbb-${String(buildSeq).padStart(12, '0')}`, pipelineId: body.pipelineId, state: 'succeeded' }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  gatewayServer.listen(0, '127.0.0.1');
+  await once(gatewayServer, 'listening');
+  t.after(() => new Promise(r => gatewayServer.close(r)));
+  const gatewayUrl = `http://127.0.0.1:${gatewayServer.address().port}`;
+
+  const hybridFetcher = async (url, init) => {
+    const s = String(url);
+    if (s.startsWith(gatewayUrl) || s.startsWith(feishuOpenApiBase)) {
+      return fetch(url, init);
+    }
+    if (s === 'https://www.mandonothing.com/sitemap.xml') {
+      return new Response(`<urlset><url><loc>${pageHome}</loc></url><url><loc>${pageOnt}</loc></url></urlset>`);
+    }
+    if (s === pageHome) {
+      return new Response(`<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
+    }
+    if (s === pageOnt) {
+      return new Response(`<html><head><title>Ontology</title><link rel="canonical" href="${pageOnt}"/><link rel="alternate" hreflang="en" href="${pageOnt}"/></head></html>`);
+    }
+    if (s.includes('/searchAnalytics/query')) {
+      return Response.json({ rows: [{ keys: [pageOnt], impressions: 20, clicks: 3, position: 4.2 }] });
+    }
+    if (s.includes('/urlInspection/index:inspect')) {
+      return Response.json({
+        inspectionResult: {
+          indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-12T08:00:00Z' },
+        },
+      });
+    }
+    throw new Error(`Unexpected external fetch: ${s}`);
+  };
+
+  const baseOpts = {
+    outputDir: outDir,
+    statusFile,
+    gatewayUrl,
+    token: gatewaySecret,
+    seoCrmConfigPath: null,
+    feishuConfigOverride: {
+      appToken: 'appTestBase',
+      tableId: 'tblr1YajEUwf6sRA',
+      appId: 'cli_test_app',
+      appSecret: feishuAppSecret,
+      openApiBase: feishuOpenApiBase,
+    },
+    gscConfigOverride: { siteUrl: pageHome, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'GSC_E2E_TOKEN', source: 'env' }),
+    fetcher: hybridFetcher,
+    env: {},
+  };
+
+  const t0 = new Date('2026-12-13T10:00:00Z');
+
+  // Run 1: Initial extraction populates mdn_crm_funnel_link.csv with 2 Feishu rows + 1 Gateway opp row, resolves hypothesisId via follow_links, zero PII & zero secrets
+  const r1 = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+  assert.equal(r1.status, 'ok');
+  assert.equal(r1.crmFunnel.feishuInquiries.status, 'measured');
+  assert.equal(r1.crmFunnel.feishuInquiries.transport, 'openapi');
+  assert.equal(r1.crmFunnel.feishuInquiries.recordsFetched, 2);
+  assert.equal(r1.crmFunnel.feishuInquiries.testRowsEmitted, 1);
+  assert.equal(r1.crmFunnel.feishuInquiries.realUnmatchedRowsEmitted, 1);
+  assert.equal(r1.crmFunnel.rowsEmitted, 3);
+  assert.equal(followLinksCalls.length, 1);
+  assert.deepEqual(r1.pipelineTrigger.triggered.map(x => x.name), [
+    'pipe-mdn-site-crawl',
+    'pipe-mdn-gsc-sync',
+    'pipe-mdn-crm-funnel-link',
+  ]);
+
+  const funnelCsv1 = readFileSync(join(outDir, 'mdn_crm_funnel_link.csv'), 'utf8');
+  const statusJson1 = readFileSync(statusFile, 'utf8');
+  assert.ok(funnelCsv1.startsWith(CRM_FUNNEL_HEADERS.join(',') + '\n'));
+  assert.ok(funnelCsv1.includes('ev-funnel-inq-8f3c1111-2222-4333-8444-555555555555'));
+  assert.ok(funnelCsv1.includes('hyp-202612-ont-01'), 'Active GrowthHypothesis linked via follow_links MUST populate hypothesisId');
+  for (const sensitive of ['test-pii@secret.example', 'Private Tester', '13900139000', 'buyer@client.example', feishuAppSecret, feishuTenantToken, gatewaySecret]) {
+    assert.ok(!funnelCsv1.includes(sensitive), `Sensitive token/PII "${sensitive}" MUST NOT appear in mdn_crm_funnel_link.csv`);
+    assert.ok(!statusJson1.includes(sensitive), `Sensitive token/PII "${sensitive}" MUST NOT appear in status receipt`);
+  }
+
+  // Run 2 (+60s advancing clock!): identical Feishu records -> byte-identical CSV, changed=false, mtime preserved, 0 run_pipeline calls
+  const pinned = new Date('2025-05-05T00:00:00.000Z');
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+    utimesSync(join(outDir, f), pinned, pinned);
+  }
+  pipelineRunCalls.length = 0;
+  const r2 = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 60_000) });
+  assert.equal(r2.status, 'ok');
+  assert.equal(r2.csvChanges.siteCrawl.changed, false);
+  assert.equal(r2.csvChanges.gscSync.changed, false);
+  assert.equal(r2.csvChanges.crmFunnelLink.changed, false);
+  assert.equal(readFileSync(join(outDir, 'mdn_crm_funnel_link.csv'), 'utf8'), funnelCsv1);
+  assert.equal(statSync(join(outDir, 'mdn_crm_funnel_link.csv')).mtimeMs, pinned.getTime());
+  assert.equal(r2.pipelineTrigger.status, 'no_change');
+  assert.equal(pipelineRunCalls.length, 0);
+
+  // Run 3 (Real Feishu change: CRM links recFeishuOpp1 to the real inquiry!) -> ONLY mdn_crm_funnel_link.csv changes & immediately triggers pipe-mdn-crm-funnel-link
+  feishuRecords = [
+    feishuRecords[0],
+    {
+      ...feishuRecords[1],
+      last_modified_time: 1797129900000,
+      fields: {
+        ...feishuRecords[1].fields,
+        关联机会: [{ record_ids: ['recFeishuOpp1'], table_id: 'tbl3jEDpS7YNphIJ' }],
+      },
+    },
+  ];
+  pipelineRunCalls.length = 0;
+  const r3 = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 120_000) });
+  assert.equal(r3.status, 'ok');
+  assert.equal(r3.csvChanges.siteCrawl.changed, false);
+  assert.equal(r3.csvChanges.gscSync.changed, false);
+  assert.equal(r3.csvChanges.crmFunnelLink.changed, true);
+  assert.equal(r3.crmFunnel.feishuInquiries.realMatchedRowsEmitted, 1);
+  assert.equal(r3.crmFunnel.feishuInquiries.realUnmatchedRowsEmitted, 0);
+  assert.deepEqual(r3.pipelineTrigger.triggered.map(x => x.name), ['pipe-mdn-crm-funnel-link']);
+  assert.deepEqual(pipelineRunCalls.map(c => c.pipelineId), ['99999999-9999-4999-8999-999999999903']);
+  const funnelCsv3 = readFileSync(join(outDir, 'mdn_crm_funnel_link.csv'), 'utf8');
+  assert.ok(funnelCsv3.includes(',confirmed,') && funnelCsv3.includes(',opp-opp_recFeishuOpp1,'));
+
+  // Run 4 (Feishu OpenAPI HTTP 500 failure) -> graceful non-fatal degradation without breaking site crawl, GSC, or Gateway funnel extraction!
+  feishuFail500 = true;
+  const r4 = await extractSeoGeoInputs({ ...baseOpts, now: new Date(t0.getTime() + 180_000) });
+  assert.equal(r4.status, 'ok_with_warnings');
+  assert.equal(r4.crmFunnel.feishuInquiries.status, 'unavailable');
+  assert.equal(r4.siteCrawl.http200Count, 2, 'Site crawl MUST still succeed when Feishu fails');
+  assert.equal(r4.gsc.status, 'measured', 'GSC sync MUST still succeed when Feishu fails');
+  assert.equal(r4.crmFunnel.rowsEmitted, 1, 'Existing Gateway Opportunity funnel extraction MUST still succeed when Feishu fails');
+  assert.ok(!JSON.stringify(r4).includes(feishuAppSecret), 'Feishu appSecret MUST NEVER leak on HTTP 500');
+  assert.ok(!JSON.stringify(r4).includes(feishuTenantToken), 'Feishu tenant token MUST NEVER leak on HTTP 500');
+  assert.ok(!readFileSync(statusFile, 'utf8').includes(feishuAppSecret));
 });
