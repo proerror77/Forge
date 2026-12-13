@@ -724,7 +724,7 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
                         op: 'query',
                         query: {
                           type: 'Project',
-                          filter: { op: 'in', property: 'dataScope', values: ['client_confidential'] },
+                          filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
                         },
                       },
                       path: [{ link: 'originOpportunity' }],
@@ -753,7 +753,7 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
                 op: 'query',
                 query: {
                   type: 'CommunicationIntake',
-                  filter: { op: 'in', property: 'dataScope', values: ['client_confidential'] },
+                  filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
                 },
               },
               path: [{ link: 'emittedEvidence' }],
@@ -765,7 +765,7 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
               op: 'query',
               query: {
                 type: 'Project',
-                filter: { op: 'in', property: 'dataScope', values: ['client_confidential'] },
+                filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
               },
             },
             path: [{ link: 'commitments' }, { link: 'scopeEvidence' }],
@@ -796,7 +796,7 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
               op: 'query',
               query: {
                 type: 'Project',
-                filter: { op: 'in', property: 'dataScope', values: ['client_confidential'] },
+                filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
               },
             },
             path: [{ link: 'originOpportunity' }, { link: 'communicationIntakes' }],

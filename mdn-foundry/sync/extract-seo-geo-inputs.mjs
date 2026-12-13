@@ -2114,8 +2114,9 @@ export async function ingestIntentClusterTspSeries({
       }
       const data = await res.json();
       clusters.push(...(data.items ?? []));
-      if (!data.cursor) break;
-      cursor = data.cursor;
+      const nextCursor = data.nextCursor ?? data.cursor;
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
     }
   } catch (err) {
     return {

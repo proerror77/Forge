@@ -9836,8 +9836,8 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
   const occurredAt = typeof row.occurredAt === 'string' && row.occurredAt.trim() ? row.occurredAt.trim() : undefined;
 
   const sanitizedQuery = sanitizeIntentSignalText(rawQuery, { redactTerms: state.redactTerms, maxLen: 200 });
-  const sanitizedNormQuery = normalizeIntentQuery(sanitizedQuery || normalizedQuery);
-  if (!sanitizedNormQuery) {
+  const sanitizedNormQuery = normalizeIntentQuery(sanitizedQuery);
+  if (!sanitizedQuery || !sanitizedNormQuery) {
     return {
       clusterEligible: false,
       sourcePath,

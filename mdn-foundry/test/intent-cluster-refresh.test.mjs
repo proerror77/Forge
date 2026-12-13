@@ -1238,4 +1238,85 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
   assert.equal(submitIndexPosts.length, 1);
   assert.equal(submitIndexPosts[0].source, 'BuyerIntentClusterRefreshSource');
   assert.equal(submitIndexPosts[0].stream, 'mdn-intent-cluster-signals');
+
+  // 6. [4905934471] Query consisting solely of registered identity / email / URL MUST be dropped (never emit empty fanOutQueries!)
+  for (const identityOnly of ['IBM', 'alice@secret.io', 'https://internal.client.com/doc']) {
+    const resDrop = await resolveIntentClusterRefreshRow({
+      query: identityOnly,
+      normalizedQuery: identityOnly.toLowerCase(),
+      locale: 'en',
+      path: '/guides/test/',
+      windowKind: '28d',
+      impressions: 10,
+      clicks: 2,
+      ctr: 0.2,
+      position: 3.0,
+      sourceVersion: 'gsc-queries:2026-12-14',
+      occurredAt: '2026-12-14T01:10:00Z',
+    }, { objects: dedupeGraph });
+    assert.equal(resDrop.clusterEligible, false, `Identity/PII-only query "${identityOnly}" MUST be dropped after sanitization`);
+  }
+
+  // 7. [4905934464] ConfirmedBuyerPainSignals Object Set excludes BOTH client_confidential AND executive_only across ALL branches
+  const painSetJson = JSON.stringify(SEO_GEO_OBJECT_SETS.find((s) => s.name === 'ConfirmedBuyerPainSignals'));
+  assert.ok(!painSetJson.includes('["client_confidential"]'), 'Every confidential subtraction in ConfirmedBuyerPainSignals MUST include executive_only too');
+
+  // 8. [4905934480] ingestIntentClusterTspSeries follows legacy `nextCursor` across pages!
+  const pagedTspPosts = [];
+  let pageCalls = 0;
+  const pagedGw = createServer(async (req, res) => {
+    res.setHeader('Connection', 'close');
+    const chunks = [];
+    for await (const ch of req) chunks.push(ch);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/query') {
+      pageCalls += 1;
+      if (!body.query?.cursor) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          items: [{ ref: { type: 'BuyerIntentCluster', id: 'intent-p1' }, properties: { id: 'intent-p1', searchVolumeStatus: 'unmeasured' } }],
+          nextCursor: 'page-2-token',
+        }));
+        return;
+      }
+      assert.equal(body.query.cursor, 'page-2-token');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        items: [{
+          ref: { type: 'BuyerIntentCluster', id: 'intent-p2-measured' },
+          properties: {
+            id: 'intent-p2-measured',
+            searchVolumeStatus: 'measured',
+            gscMetricsSummary: JSON.stringify({
+              sourceVersion: 'gsc-queries:2026-12-11',
+              window28d: { impressions: 33, clicks: 4, ctr: 0.1212, avgPosition: 6.1, queryCount: 2 },
+            }),
+            gscImpressions28d: { sync: 'mdn-intent-cluster-refresh', seriesId: 'intent-p2-measured:cluster_gsc_impressions_28d', valueKind: 'numeric', unit: 'impressions' },
+          },
+        }],
+      }));
+      return;
+    }
+    if (req.url === '/ontology/services/ingest_time_series') {
+      pagedTspPosts.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ sync: body.sync, seriesId: body.seriesId, written: body.points.length }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  pagedGw.listen(0, '127.0.0.1');
+  await once(pagedGw, 'listening');
+  t.after(() => new Promise((r) => pagedGw.close(r)));
+  const pagedRes = await ingestIntentClusterTspSeries({
+    gatewayUrl: `http://127.0.0.1:${pagedGw.address().port}`,
+    token: 'tok-paged',
+    observedAt: '2026-12-14T01:10:00Z',
+    expectedSourceVersion: 'gsc-queries:2026-12-11',
+  });
+  assert.equal(pageCalls, 2, 'MUST follow nextCursor to second page');
+  assert.equal(pagedRes.status, 'ok');
+  assert.equal(pagedRes.clustersScanned, 2);
+  assert.equal(pagedRes.seriesSucceeded, 1);
+  assert.equal(pagedTspPosts[0].points[0].value, 33);
 });
