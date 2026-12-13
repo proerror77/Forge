@@ -12,6 +12,7 @@ const solution = 'mdn-company-workshop';
 const hex = /^[a-f0-9]{64}$/u;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const phase = process.argv[2];
+const prepareOperations = new Set(['prepare_solution_upgrade', 'prepare_solution_rollback']);
 let input;
 let observed;
 let conflict;
@@ -151,9 +152,25 @@ function api(config, identity) {
   function maintenance(path, bearer = residentToken) {
     const base = origin(path);
     requireCondition(base !== resident && base !== omcp, 'MAINTENANCE_ORIGIN_MUST_BE_INDEPENDENT');
-    const service = (name, values = {}) => request(base, '/ontology/services/' + name, bearer, {
-      ...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId }),
-    });
+    const service = async (name, values = {}) => {
+      const args = {...values, _ontology: ontology, ...(identity.organizationId && { _organization: identity.organizationId })};
+      const route = '/ontology/services/' + name;
+      if (!prepareOperations.has(name)) return request(base, route, bearer, args);
+      try {
+        const receipt = await request(base, route, bearer, args, 30_000);
+        if (![receipt?.installation?.id, receipt?.preparedRelease, receipt?.bundleDigest].every(value =>
+          typeof value === 'string') || !uuid.test(receipt.installation.id) ||
+          !hex.test(receipt.preparedRelease) || !hex.test(receipt.bundleDigest)) {
+          throw new SyntaxError('Invalid native prepare receipt');
+        }
+        return receipt;
+      } catch (cause) {
+        const reason = cause.status ? cause.message : cause.name === 'TimeoutError' ? 'FOUNDRY_PREPARE_TIMEOUT'
+          : cause instanceof SyntaxError ? 'FOUNDRY_PREPARE_RESPONSE_INVALID' : 'FOUNDRY_PREPARE_TRANSPORT_ERROR';
+        throw Object.assign(new Error(reason), { status: cause.status, code: cause.code,
+          nativeMessage: cause.nativeMessage, failedStage: name });
+      }
+    };
     service.catalog = () => request(base, '/forge-rollout/catalog-access', bearer);
     service.evaluation = target => target
       ? request(base, '/forge-rollout/release-evaluation/' + target.release + '/' + target.bundle, bearer, {}, 45_000)
@@ -530,6 +547,7 @@ async function checkMaintenance(client, baseline, proof, overlay) {
       actual.runtimeId === baseline.resident.runtimeId && actual.definitionDigest === baseline.resident.definitionDigest &&
       actual.packageDigest === resolvedProof.packageDigest, 'MAINTENANCE_ALIGNMENT_CHANGED');
   }
+  return actual;
 }
 
 function checkPriorFiles(config, live) {
@@ -623,6 +641,7 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   const staged = candidateSlot(config);
   let installed = await client.installed();
   const activeCandidate = state.candidate && receiptContains(installed, state.candidate.id, state.candidate.release, state.candidate.bundle);
+  if (input.recovery) requireCondition(!activeCandidate, 'RECOVERY_ALREADY_ACTIVATED');
   if (activeCandidate) requireCondition(isDeepStrictEqual(installed.details?.evaluationGuard, state.evaluation),
     'INSTALLED_EVALUATION_GUARD_MISMATCH');
   const required = activeCandidate ? state.candidate : base.workshop;
@@ -687,6 +706,65 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
   state.runtimeVerified = true;
   persist();
   return { status: 'applied', ...found, alignment: state.alignment };
+}
+
+async function checkPreactivationRecovery(client, config, resolved, overlay, files, state) {
+  requireCondition(state?.baseline && state.previousSlot && state.previousFiles && state.evaluation &&
+    state.recovery === undefined && state.runtimeVerified === undefined && state.rollbackVerified === undefined &&
+    state.protectedConflict === undefined,
+  'RECOVERY_JOURNAL_NOT_PREACTIVATION');
+  observed = await client.readback();
+  assertBaseline(observed);
+  requireCondition(isDeepStrictEqual(observed, state.baseline), 'RECOVERY_BASELINE_CHANGED');
+  const { slot, proof } = checkPriorFiles(config, observed);
+  requireCondition(slot === state.previousSlot && realpathSync(config.activeSlot) === slot &&
+    isDeepStrictEqual(previousSlotDigests(config, slot), state.previousFiles), 'RECOVERY_PREVIOUS_SLOT_CHANGED');
+  assertSlot(candidateSlot(config), files);
+  const alignment = await checkMaintenance(client, observed, proof, overlay);
+  requireCondition((observed.workshop.release === observed.resident.release || alignment) &&
+    (state.alignment === undefined || isDeepStrictEqual(state.alignment, alignment)), 'RECOVERY_ALIGNMENT_MISMATCH');
+  const evaluation = await checkPublishers(client, observed.resident.release, config.production, observed);
+  requireCondition(isDeepStrictEqual(evaluation, state.evaluation), 'RECOVERY_EVALUATION_GUARD_MISMATCH');
+
+  const { installationId: id, release, bundleDigest: bundle } = input.recovery;
+  const target = { id, release, bundle };
+  requireCondition((state.candidate === undefined || isDeepStrictEqual(state.candidate, target)) &&
+    release !== observed.resident.release && release !== observed.workshop.release, 'RECOVERY_JOURNAL_CANDIDATE_MISMATCH');
+  const filter = { solutionId: solution, customerId: input.identity.customerId };
+  const listed = await client.reader('list_solution_installations', filter);
+  requireCondition(Array.isArray(listed.items) && listed.items.length < 100 && !listed.hasMore && !listed.nextCursor,
+    'RECOVERY_INSTALLATION_LIST_INCOMPLETE');
+  const prepared = listed.items.filter(row => row.state === 'upgrade_prepared');
+  requireCondition(prepared.length === 1 && receiptContains(prepared[0], id, release, bundle),
+    'RECOVERY_PREPARED_INSTALLATION_NOT_UNIQUE');
+  const [receipt, publisherReceipt, candidateBundle] = await Promise.all([
+    client.reader('get_solution_installation', { installationId: id }),
+    client.candidate('get_solution_installation', { installationId: id }),
+    client.reader('get_candidate_bundle', { bundleDigest: bundle }),
+  ]);
+  const actor = config.production.evaluationActor ?? input.identity.owner;
+  requireCondition(isDeepStrictEqual(receipt, prepared[0]) && isDeepStrictEqual(receipt, publisherReceipt) &&
+    receiptContains(receipt, id, release, bundle) && receipt.installedBy === actor &&
+    receipt.state === 'upgrade_prepared' && receipt.owner === input.identity.owner && receipt.ontology === ontology &&
+    receipt.solutionId === solution && receipt.customerId === input.identity.customerId &&
+    receipt.solutionVersion === input.expected.version && receipt.packageDigest === input.expected.packageDigest &&
+    receipt.overlayDigest === resolved.overlayDigest && receipt.solutionConfigDigest === resolved.solutionConfigDigest &&
+    receipt.details?.baseInstallationId === observed.workshop.id && !receipt.details.rollback &&
+    !receipt.details.evaluationActivation &&
+    (receipt.details.alignmentBundleDigest ?? null) === (alignment?.bundleDigest ?? null),
+  'RECOVERY_PREPARED_INSTALLATION_MISMATCH');
+  requireCondition(isDeepStrictEqual(receipt.details.evaluationGuard, evaluation), 'RECOVERY_EVALUATION_GUARD_MISMATCH');
+  requireCondition(candidateBundle.bundleDigest === bundle && candidateBundle.ontologyRelease === release &&
+    candidateBundle.owner === input.identity.owner && candidateBundle.ontology === ontology &&
+    ['draft', 'evaluated', 'approved'].includes(candidateBundle.state) &&
+    candidateBundle.baseBundleDigest === (alignment?.bundleDigest ?? observed.workshop.bundleDigest) &&
+    candidateBundle.manifest?.owner === candidateBundle.owner && candidateBundle.manifest.ontology === ontology &&
+    candidateBundle.manifest.ontologyRelease === release &&
+    candidateBundle.manifest.projectionFingerprint === candidateBundle.projectionFingerprint &&
+    candidateBundle.manifest.solutionConfigDigest === resolved.solutionConfigDigest,
+  'RECOVERY_PREPARED_BUNDLE_MISMATCH');
+  await assertPhaseState(client, config, observed.workshop, observed.resident.release, [slot]);
+  return { target, alignment };
 }
 
 async function restore(client, config, state, persist) {
@@ -781,6 +859,18 @@ async function protectCandidate(client, expected) {
   throw new Error('FOUNDRY_ROLLBACK_CONFLICT');
 }
 
+function validateJournal(saved, mode, config) {
+  requireCondition(saved?.target === input.target && isDeepStrictEqual(saved.identity, input.identity) &&
+    isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
+    Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value) &&
+    (!input.recovery || ['sha256', 'packageDigest', 'rollbackRuntimeId', 'implementationDigest'].every(key =>
+      saved.alignmentProof[key] === input.alignmentProof?.[key])), 'JOURNAL_IDENTITY_MISMATCH');
+  requireCondition((saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
+  requireCondition((saved.evaluationPlanDigest ?? null) === (config.production?.evaluationPlanDigest ?? null),
+    'JOURNAL_EVALUATION_PLAN_MISMATCH');
+  if (mode === 'production') checkProductionBaseline(config, saved.baseline ?? input.baseline);
+}
+
 async function withJournal(config, mode, execute) {
   const path = absolute(config.stateDirectory);
   requireCondition(realpathSync(path) === path, 'INVALID_STATE_DIRECTORY');
@@ -790,19 +880,25 @@ async function withJournal(config, mode, execute) {
     try { lock.exec('BEGIN IMMEDIATE'); } catch { throw new Error('ROLLOUT_LOCK_BUSY'); }
     const journalPath = join(path, input.digest + '.json');
     const evaluationPlanDigest = config.production?.evaluationPlanDigest ?? null;
+    if (input.recovery) requirePrivatePath(journalPath);
     const saved = existsSync(journalPath) ? json(journalPath) : { mode, identity: input.identity,
       target: input.target, expected: input.expected, evaluationPlanDigest, alignmentProof: input.alignmentProof && {
       sha256: input.alignmentProof.sha256, packageDigest: input.alignmentProof.packageDigest,
       rollbackRuntimeId: input.alignmentProof.rollbackRuntimeId, implementationDigest: input.alignmentProof.implementationDigest,
     } };
-    requireCondition(saved.target === input.target && isDeepStrictEqual(saved.identity, input.identity) &&
-      isDeepStrictEqual(saved.expected, input.expected) && saved.alignmentProof &&
-      Object.entries(saved.alignmentProof).every(([key, value]) => input.alignmentProof?.[key] === value), 'JOURNAL_IDENTITY_MISMATCH');
-    requireCondition((saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
-    requireCondition((saved.evaluationPlanDigest ?? null) === evaluationPlanDigest, 'JOURNAL_EVALUATION_PLAN_MISMATCH');
-    if (mode === 'production') checkProductionBaseline(config, saved.baseline ?? input.baseline);
+    validateJournal(saved, mode, config);
     return await execute(saved, () => writeJournal(journalPath, saved));
   } finally { lock.close(); }
+}
+
+async function resolveCandidate(client, pkg, overlay) {
+  const resolved = await client.resolvePackage(pkg, overlay);
+  requireCondition(resolved.solutionId === solution && resolved.customerId === input.identity.customerId &&
+    (resolved.organizationId ?? null) === (input.identity.organizationId ?? null) &&
+    resolved.resolvedDocument?.id === ontology && resolved.solutionVersion === input.expected.version &&
+    resolved.resolvedOntologyDigest === input.expected.definitionDigest && resolved.packageDigest === input.expected.packageDigest,
+  'FOUNDRY_SOLUTION_RESOLUTION_MISMATCH');
+  return resolved;
 }
 
 async function run() {
@@ -818,10 +914,39 @@ async function run() {
 
   requireCondition(['preflight', 'verify', 'apply', 'restore'].includes(phase), 'INVALID_ROLLOUT_PHASE');
   requireCondition(phase !== 'apply' || !input.rollback, 'USE_GUARDED_RESTORE');
+  if (Object.hasOwn(input, 'recovery')) {
+    const recovery = input.recovery;
+    requireCondition(mode === 'production' && hex.test(config.production.evaluationPlanDigest) &&
+      !input.rollback && ['preflight', 'apply'].includes(phase) && recovery && typeof recovery === 'object' &&
+      Object.keys(recovery).sort().join(',') === 'bundleDigest,installationId,release' &&
+      Object.values(recovery).every(value => typeof value === 'string') &&
+      uuid.test(recovery.installationId) && hex.test(recovery.release) && hex.test(recovery.bundleDigest),
+    'INVALID_PREACTIVATION_RECOVERY');
+  }
   validateRuntimeConfig(config);
   const { pkg, overlay } = checkCandidate(input);
   const payload = runtimePayload(config, pkg);
   const journalPath = join(config.stateDirectory, input.digest + '.json');
+  const client = api(config, input.identity);
+  if (input.recovery) {
+    requireCondition(existsSync(journalPath), 'RECOVERY_JOURNAL_REQUIRED');
+    requirePrivatePath(journalPath);
+    if (phase === 'preflight') {
+      const state = json(journalPath);
+      validateJournal(state, mode, config);
+      const resolved = await resolveCandidate(client, pkg, overlay);
+      await checkPreactivationRecovery(client, config, resolved, overlay, payload.files, state);
+      return { status: 'ready', recovery: input.recovery, maintenance: { origin: config.maintenanceOrigin, storageMigrationApplied: true } };
+    }
+    return withJournal(config, mode, async (state, persist) => {
+      const resolved = await resolveCandidate(client, pkg, overlay);
+      const { target, alignment } = await checkPreactivationRecovery(client, config, resolved, overlay, payload.files, state);
+      state.candidate = target;
+      state.alignment = alignment;
+      persist();
+      return { ...await apply(client, config, resolved, pkg, overlay, payload, state, persist), recovery: input.recovery };
+    });
+  }
   const saved = existsSync(journalPath) ? json(journalPath) : undefined;
   requireCondition(!saved || (saved.mode ?? 'isolated') === mode, 'JOURNAL_DEPLOYMENT_MODE_MISMATCH');
   const savedBaseline = (phase === 'apply' || phase === 'restore') ? saved?.baseline : undefined;
@@ -834,13 +959,7 @@ async function run() {
   const prior = phase === 'preflight' || phase === 'apply' || savedBaseline
     ? checkPriorFiles(config, savedBaseline ?? input.baseline)
     : undefined;
-  const client = api(config, input.identity);
-  const resolved = await client.resolvePackage(pkg, overlay);
-  requireCondition(resolved.solutionId === solution && resolved.customerId === input.identity.customerId &&
-    (resolved.organizationId ?? null) === (input.identity.organizationId ?? null) &&
-    resolved.resolvedDocument?.id === ontology && resolved.solutionVersion === input.expected.version &&
-    resolved.resolvedOntologyDigest === input.expected.definitionDigest && resolved.packageDigest === input.expected.packageDigest,
-  'FOUNDRY_SOLUTION_RESOLUTION_MISMATCH');
+  const resolved = await resolveCandidate(client, pkg, overlay);
 
   if (phase === 'verify') return { status: 'verified', ...await verify(client, config, resolved, payload.files) };
   if (phase === 'preflight') {
@@ -869,7 +988,8 @@ run().then(
   result => process.stdout.write(JSON.stringify({ ...envelope(), ...result }) + '\n'),
   error => {
     const reason = /^[A-Z_0-9]+$/u.test(error.message) ? error.message : 'INVALID_INPUT_OR_READBACK';
-    process.stdout.write(JSON.stringify({ ...envelope(), status: 'blocked', reason, ...(observed && { observed }), ...conflict }) + '\n');
+    process.stdout.write(JSON.stringify({ ...envelope(), status: 'blocked', reason,
+      ...(error.failedStage && { failedStage: error.failedStage }), ...(observed && { observed }), ...conflict }) + '\n');
     process.exitCode = 2;
   },
 );

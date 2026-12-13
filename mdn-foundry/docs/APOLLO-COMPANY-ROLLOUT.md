@@ -51,6 +51,14 @@ node mdn-foundry/deploy/verify-mdn-company-backup.mjs manifest.json eigos_v030.p
 - `restore` 用本 digest 日志中确切的候选安装、release 和 bundle 调用 `prepare_solution_rollback`，经门禁后激活并验证同家谱后继收据。响应 `restored` 带后继安装、release、bundleDigest、实现 SHA、targetRelease、alignment 和 Foundry 原生 rollback。
 - 回补受到 Foundry 409 保护时，从独立维护宿主确认候选仍活跃，保持候选和数据，返回 exit 2、`status:blocked`、`reason:FOUNDRY_ROLLBACK_CONFLICT`、`foundryStatus:409`、`source:{installationId,release,bundleDigest}`。再次调用同 digest 只读回该状态。未知漂移走失败回执。
 
+### 准备响应丢失后的受权恢复
+
+Apollo 的受权恢复请求可在原 `mdn-company-rollout-v1` 请求中增加 `recovery:{installationId,release,bundleDigest}`。三个值来自独立读回的唯一原生 `upgrade_prepared` 收据。仅在采用已批准评估计划的生产模式下接受。原签名归档、目标、摘要、身份、已批准原基线和评估计划沿用首次发布，`baseline` 带最新独立读回的 `alignment` 与 `effective`。部署者更新受信的主机运行器，归档和签名保持原样。
+
+恢复 `preflight` 零写核对旧活跃槽、原安装锚、维护宿主权限、原生准备收据及 bundle、评估 guard 与已有日志。返回 `ready` 时原样回显 `recovery`。恢复 `apply` 持同一日志锁完成复核并保存读回的准备收据，然后对这份收据运行原生评估、门禁和激活。成功返回 `applied` 并原样回显 `recovery`。无唯一可信准备收据、曾激活、槽位发生变化或受保护冲突时阻断。Apollo 在回显后独立验证实际状态。
+
+两类原生 prepare 调用各有 30 秒 HTTP 预算。常规读回仍为 5 秒，评估及重启仍为 45 秒。prepare 请求失败回执带 `failedStage`，并使用去敏的原生机器原因或请求错误分类。操作员根据独立读回的收据和原暂停记录决定是否走受权恢复。
+
 ## 隔离重现
 
 `test/verify-mdn-company-apollo-rollout.mjs` 需要 0.20.2 与 #108 的编译产物、旧 0.7.2 Workshop 包、0.8.1 resident 文件、已验 0.8.3 候选以及原 overlay。使用临时 PostgreSQL 和回环端口。运行时角色 NOBYPASSRLS，catalog 通过独立角色授权。入口由测试作为子进程调用，找到真实新版本文件后，通过保留启动校验的进程加载实际 resident 和 OMCP 代码。

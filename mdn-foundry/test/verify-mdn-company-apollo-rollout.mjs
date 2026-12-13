@@ -36,6 +36,7 @@ const residentProof = head.packageSolution({solutionId:oldPkg.solutionId,version
 const id = 'MDNCompany';
 const missingNativeEvidence = process.env.MDN_TEST_RELEASE_EVIDENCE_MISSING === '1';
 const guardedEvaluation = process.env.MDN_TEST_RELEASE_POLICY === '1';
+const recoveryMode = process.env.MDN_TEST_PREACTIVATION_RECOVERY;
 const driftCase = process.env.MDN_TEST_RELEASE_EVIDENCE_DRIFT;
 const principal = {owner:'isolated-alignment-owner',scopes:['ontology:read','ontology:write']};
 const token = 'synthetic-alignment-worker-token';
@@ -57,6 +58,9 @@ const servers = [], gateways = [], pools = [baseDb];
 let failCandidateGate = false;
 let failPreviousGate = false;
 let failUnknownRollback = false;
+let losePrepareResponse = false;
+let upgradePrepares = 0;
+let rollbackPrepares = 0;
 const beforeActivation = {candidate:null, previous:null};
 const http = async (api, db, installation, {readOnly=false, catalog=process.env.FOUNDRY_CATALOG_ROLE??null, candidate=false, plan, manifestPath}={}) => {
   const config = api.readConfig({DATABASE_URL:url,EIGOS_AUTH_MODE:'development',EIGOS_DEV_TOKEN:token,PUBLIC_URL:'http://127.0.0.1'});
@@ -73,6 +77,26 @@ const http = async (api, db, installation, {readOnly=false, catalog=process.env.
   if (plan) mountCompanyReleaseEvaluation(app,{db,host,evidence,verifyToken,token,runtimeId:installation.runtimeId(newCore),
     plan,nativeService:(name,input)=>sdk.service(name,input),...head,...evaluationModules});
   const server = createServer((req,res)=>{
+    if (recoveryMode && req.url === '/ontology/services/prepare_solution_upgrade') {
+      upgradePrepares++;
+      if (losePrepareResponse) {
+        const end = res.end.bind(res);
+        res.end = (...args) => {
+          if (res.statusCode >= 400) return end(...args);
+          if (recoveryMode === 'timeout') return res;
+          res.destroy();
+          return res;
+        };
+      }
+    }
+    if (recoveryMode && req.url === '/ontology/services/prepare_solution_rollback') {
+      rollbackPrepares++;
+      const end = res.end.bind(res);
+      res.end = (...args) => {
+        setTimeout(() => end(...args), 5500);
+        return res;
+      };
+    }
     if((candidate ? failCandidateGate : failPreviousGate) && req.url==='/ontology/services/evaluate_bundle_gate'){
       if (candidate) failCandidateGate=false;
       else failPreviousGate=false;
@@ -586,6 +610,93 @@ acceptance: try {
     await writeJson(config,{...oldConfig,production:{...oldConfig.production,evaluationPlanDigest:hash('unapproved plan')}});
     requireResult(await run('preflight',release),2,'blocked','MAINTENANCE_EVALUATION_UNAVAILABLE');
     await writeJson(config,oldConfig);
+  }
+  if (recoveryMode) {
+    assert.ok(plan);
+    const filter = {solutionId:oldPkg.solutionId,customerId:overlay.customerId};
+    const listInstallations = () => reader.service('list_solution_installations',filter);
+    const journal = join(state,release.digest+'.json');
+    const missingJournal = {...release,recovery:{installationId:randomUUID(),release:hash('absent release'),
+      bundleDigest:hash('absent bundle')}};
+    for (const phase of ['preflight','apply']) requireResult(await run(phase,missingJournal),2,'blocked','RECOVERY_JOURNAL_REQUIRED');
+    assert.deepEqual(await readdir(state),[]);
+    upgradePrepares = 0;
+    rollbackPrepares = 0;
+    losePrepareResponse = true;
+    const started = Date.now();
+    const lost = requireResult(await run('apply',release),2,'blocked',
+      recoveryMode === 'timeout' ? 'FOUNDRY_PREPARE_TIMEOUT' : 'FOUNDRY_PREPARE_TRANSPORT_ERROR');
+    const elapsedMs = Date.now() - started;
+    if (recoveryMode === 'timeout') assert.ok(elapsedMs >= 30_000);
+    assert.equal(lost.failedStage,'prepare_solution_upgrade');
+    assert.equal(upgradePrepares,1);
+    const installs = await listInstallations();
+    const prepared = installs.items.filter(item => item.state === 'upgrade_prepared');
+    assert.equal(prepared.length,1);
+    const [receipt] = prepared;
+    const recovery = {installationId:receipt.id,release:receipt.ontologyRelease,bundleDigest:receipt.bundleDigest};
+    const request = {...release,baseline:await currentBaseline(),recovery};
+    const bytes = await readFile(journal,'utf8');
+    assert.equal(JSON.parse(bytes).candidate,undefined);
+    const beforeFiles = (await readdir(state)).sort();
+    const ready = requireResult(await run('preflight',request),0,'ready');
+    assert.deepEqual(ready.recovery,recovery);
+    const rejections = [];
+    async function rejectBoth(input,reason) {
+      for (const phase of ['preflight','apply']) {
+        const result = requireResult(await run(phase,input),2,'blocked',reason);
+        assert.equal(result.recovery,undefined);
+        rejections.push({phase,reason:result.reason});
+      }
+    }
+    await rejectBoth({...request,recovery:{...recovery,bundleDigest:[recovery.bundleDigest]}},'INVALID_PREACTIVATION_RECOVERY');
+    await rejectBoth({...request,recovery:{...recovery,installationId:randomUUID()}},'RECOVERY_PREPARED_INSTALLATION_NOT_UNIQUE');
+    const duplicate = randomUUID();
+    await baseDb.query(`INSERT INTO ${db.schema}.solution_installations
+      (id,owner,customer_id,ontology,solution_id,solution_version,package_digest,overlay_digest,
+       solution_config_digest,ontology_release,bundle_digest,state,details,installed_by)
+      SELECT $1,owner,customer_id,ontology,solution_id,solution_version,package_digest,overlay_digest,
+       solution_config_digest,ontology_release,bundle_digest,state,details,installed_by
+      FROM ${db.schema}.solution_installations WHERE id=$2`,[duplicate,receipt.id]);
+    await rejectBoth(request,'RECOVERY_PREPARED_INSTALLATION_NOT_UNIQUE');
+    await baseDb.query(`DELETE FROM ${db.schema}.solution_installations WHERE id=$1`,[duplicate]);
+    const accessOnly = await http(head,db,headLive,{readOnly:true,plan,manifestPath:liveManifest});
+    await writeJson(config,{...oldConfig,previousMaintenanceOrigin:accessOnly.testUrl});
+    await rejectBoth(request,'MAINTENANCE_PUBLISH_PERMISSION_DENIED');
+    await writeJson(config,oldConfig);
+    await baseDb.query(`UPDATE ${db.schema}.solution_installations
+      SET details=details - 'evaluationGuard' WHERE id=$1`,[receipt.id]);
+    await rejectBoth(request,'RECOVERY_EVALUATION_GUARD_MISMATCH');
+    await baseDb.query(`UPDATE ${db.schema}.solution_installations SET details=$2 WHERE id=$1`,[receipt.id,receipt.details]);
+    const { DatabaseSync } = await import('node:sqlite');
+    const lock = new DatabaseSync(join(state,'rollout-lock.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      assert.deepEqual(requireResult(await run('preflight',request),0,'ready').recovery,recovery);
+      requireResult(await run('apply',request),2,'blocked','ROLLOUT_LOCK_BUSY');
+    } finally { lock.close(); }
+    assert.equal(await readFile(journal,'utf8'),bytes);
+    assert.deepEqual((await readdir(state)).sort(),beforeFiles);
+    assert.deepEqual(await listInstallations(),installs);
+    assert.equal((await independent.active()).release,actual.release);
+    assert.equal(restartCount,0);
+    failRestart = false;
+    const applied = requireResult(await run('apply',request),0,'applied');
+    assert.deepEqual(applied.recovery,recovery);
+    assert.equal(applied.installationId,recovery.installationId);
+    assert.equal(upgradePrepares,1);
+    assert.equal((await independent.active()).release,recovery.release);
+    await rejectBoth(request,'RECOVERY_JOURNAL_NOT_PREACTIVATION');
+    const verified = requireResult(await run('verify',{...release,baseline:await currentBaseline()}),0,'verified');
+    assert.equal(verified.installationId,recovery.installationId);
+    const rollbackStart = Date.now();
+    const restored = requireResult(await run('restore',{...release,rollback:true}),0,'restored');
+    assert.equal(restored.targetRelease,actual.release);
+    assert.equal(rollbackPrepares,1);
+    assert.equal(await readAssetDate(),date);
+    console.log(JSON.stringify({lost,elapsedMs,recovery,ready,rejections,applied,verified,restored,
+      upgradePrepares,rollbackPrepares,rollbackElapsedMs:Date.now()-rollbackStart},null,2));
+    break acceptance;
   }
   failCandidateGate=true;
   requireResult(await run('apply',release),2,'blocked','FOUNDRY_HTTP_503');
