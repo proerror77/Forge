@@ -16,9 +16,13 @@ import {
 import { recognizePrivateImages, routePersonalFacts, deliverPersonalFacts, makeProductionPersonalClient, removePrivateScheduleFragments } from './personal-intake-action.mjs';
 import { withChannelBusLock, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import {
+  computeWechatContentHash,
   createWechatFtsFallback,
+  extractUnknownShardsFromStderr,
+  extractWechatMessageStableId,
   getLatestMessageUnixTs,
   isSessionStaleAfterMerge,
+  loadWechatOfficialAccountUsernames,
   mergeWechatHistoryWithFts,
   shouldTriggerWechatFtsFallback,
   toUnixSeconds,
@@ -113,7 +117,107 @@ const WECHAT_SYSTEM_NAMES = [
   '腾讯新闻',
   '折叠',
   '微信运动',
+  '朋友推荐消息',
+  '新的朋友',
+  '群聊助手',
+  '腾讯客服',
+  '微信收款助手',
+  '微信安全中心',
+  '折叠的群聊',
+  '折叠置顶聊天',
 ];
+
+export const WECHAT_SYSTEM_USERNAMES = Object.freeze(
+  new Set([
+    'weixin',
+    'filehelper',
+    'notifymessage',
+    'fmessage',
+    'newsapp',
+    'mphelper',
+    'qqmail',
+    'tmessage',
+    'qmessage',
+    'medianote',
+    'floatbottle',
+    'shakeapp',
+    'lbsapp',
+    'voipapp',
+    'voicevoipapp',
+    'officialaccounts',
+    'notification_messages',
+    'weixinguanhaozhushou',
+    'weixinteam',
+    'wxpay',
+    'brandsessionholder',
+    'brandservicesessionholder',
+    'chatroom_session_box',
+    'talkroom',
+    'qcontact',
+    'weibo',
+    'qqsync',
+    'masssendapp',
+    'readerapp',
+    'blogapp',
+    'feedsapp',
+    'facebookapp',
+    'linkedinplugin',
+    'voiceinputapp',
+    'exmail_tool',
+    'miniapp',
+  ]),
+);
+
+export const WECHAT_SYSTEM_USERNAME_PREFIXES = Object.freeze([
+  'gh_',
+  'brand',
+  '@placeholder',
+  'appbrand',
+]);
+
+const WECHAT_NON_CONVERSATION_CHAT_TYPES = new Set([
+  'official_account',
+  'folded',
+  'system',
+  'service_account',
+  'brand',
+]);
+
+export function isWechatSystemOrServiceAccount(sessionOrConv, { officialAccountUsernames = null } = {}) {
+  if (!sessionOrConv || typeof sessionOrConv !== 'object') return false;
+  const chatType = String(sessionOrConv.chat_type ?? '').trim().toLowerCase();
+  if (WECHAT_NON_CONVERSATION_CHAT_TYPES.has(chatType)) return true;
+
+  const candidateUsernames = [];
+  if (sessionOrConv.username) candidateUsernames.push(String(sessionOrConv.username));
+  if (sessionOrConv.rawSourceRef) candidateUsernames.push(String(sessionOrConv.rawSourceRef));
+  if (typeof sessionOrConv.rawKey === 'string' && sessionOrConv.rawKey.startsWith('wx:')) {
+    candidateUsernames.push(sessionOrConv.rawKey.slice(3));
+  }
+  if (Array.isArray(sessionOrConv.peerIds)) {
+    for (const pid of sessionOrConv.peerIds) {
+      if (pid) candidateUsernames.push(String(pid));
+    }
+  }
+
+  for (const rawUser of candidateUsernames) {
+    const trimmed = rawUser.trim();
+    if (!trimmed) continue;
+    const lower = trimmed.toLowerCase();
+    if (WECHAT_SYSTEM_USERNAMES.has(lower)) return true;
+    if (WECHAT_SYSTEM_USERNAME_PREFIXES.some(prefix => lower.startsWith(prefix))) return true;
+    if (officialAccountUsernames instanceof Set && officialAccountUsernames.has(trimmed)) return true;
+  }
+
+  const displayNames = [sessionOrConv.chat, sessionOrConv.peerName]
+    .map(v => String(v ?? '').trim())
+    .filter(Boolean);
+  for (const name of displayNames) {
+    if (WECHAT_SYSTEM_NAMES.some(sys => name.includes(sys))) return true;
+  }
+
+  return false;
+}
 
 const INTERNAL_COLLEAGUE_EXACT_NAMES = new Set(['qi', 'qy', 'sheng']);
 const EXCLUDED_CONTACT_NAMES = new Set(['魏蕙玲']);
@@ -187,14 +291,21 @@ const PERSONAL_CASUAL_RE =
 const VENDOR_PURCHASE_RE =
   /我方采购|采购单|供应商报价|发票已开|请安排付款|报销单|渠道分成结算/i;
 
-const COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE =
-  /交流群|互助群|(?:创作者|项目管理|开发者|技术|用户|产品|开源|行业)社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转|泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+const NON_LIFESTYLE_COMMUNITY_GROUP_TITLE_RE =
+  /交流群|互助群|(?:创作者|项目管理|开发者|技术|用户|产品|开源|行业)社区|实践交流|开发者.*群|技术交流|插件.*群|用户群|粉丝群|客服|孵化器|API\s*[|｜]|直连\s*[|｜]\s*API|中转/i;
 
 const HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE =
   /(?:创作者社区|项目管理社区|开发者互助交流群|开发者交流群|技术交流群|实践交流群|用户交流群|粉丝群|行业交流群)/i;
 
 const LIFESTYLE_GROUP_TITLE_RE =
-  /泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购/i;
+  /泰拳|Muay\s*Thai|露营|滑雪|陆冲|野餐|美食|门店群|福利群|团购|家人群|家庭群|一家人|家族群|亲戚群|老家群|爸妈群|羽毛球|篮球群?|足球群?|网球群?|高尔夫|跑步群?|跑团|骑行群?|徒步群?|登山群?|潜水群?|冲浪群?|健身群?|瑜伽群?|约饭|干饭|聚餐群?|吃喝玩乐|剧本杀|麻将群?|桌游群?|宠物群?|猫奴|遛狗|同学群|校友群|老乡群|业主群|物业群|小区群|邻居群|家长群|班群|宝妈群|拼车群|拼单群|代购群|二手闲置/i;
+
+const FAMILY_OR_LEISURE_GROUP_TITLE_RE = LIFESTYLE_GROUP_TITLE_RE;
+
+const WORK_OR_CLIENT_GROUP_OVERRIDE_RE = /(?:对接群|交付群|项目群|商务群|客户群|试点群|合作群|实施群)/u;
+
+const DIRECT_FAMILY_PEER_RE =
+  /^(?:爸(?: Father)?|爸爸|老爸|父親|父亲|媽(?: Mother)?|妈妈|老妈|老媽|母親|母亲|老婆|老公|媳妇|媳婦|爷爷|爺爺|奶奶|外公|外婆|姥姥|姥爷|姥爺)$/iu;
 
 const STRONG_WECHAT_GROUP_SALES_RE =
   /报价单?|(?<![A-Za-z])SOW(?![A-Za-z])|合同|立项|采购|签约|商务合作|试点方案|statement\s*of\s*work/i;
@@ -251,9 +362,17 @@ function extractRawContentComparable(rawContent) {
 function extractMessageId(m) {
   const primary = typeof m?.id === 'string' || typeof m?.id === 'number' ? String(m.id).trim() : '';
   if (primary) return primary;
-  return typeof m?.message_id === 'string' || typeof m?.message_id === 'number'
-    ? String(m.message_id).trim()
-    : '';
+  const msgId =
+    typeof m?.message_id === 'string' || typeof m?.message_id === 'number'
+      ? String(m.message_id).trim()
+      : '';
+  if (msgId) return msgId;
+  const srvId =
+    typeof m?.server_id === 'string' || typeof m?.server_id === 'number'
+      ? String(m.server_id).trim()
+      : '';
+  if (srvId && srvId !== '0') return `wx-srv:${srvId}`;
+  return '';
 }
 
 export function sortConversationMessages(messages, fallbackIso = '') {
@@ -569,11 +688,11 @@ export function buildAugmentedEnv(baseEnv = process.env) {
   };
 }
 
-async function execCommandJson(cmd, args, { env, timeoutMs = 90_000, retries = 1 } = {}) {
+async function execCommandJsonWithStderr(cmd, args, { env, timeoutMs = 90_000, retries = 1 } = {}) {
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      const { stdout } = await execFileAsync(cmd, args, {
+      const { stdout, stderr } = await execFileAsync(cmd, args, {
         encoding: 'utf8',
         maxBuffer: 25 * 1024 * 1024,
         timeout: timeoutMs,
@@ -581,18 +700,34 @@ async function execCommandJson(cmd, args, { env, timeoutMs = 90_000, retries = 1
       });
       const text = String(stdout ?? '').trim();
       if (!text) throw new Error(`${cmd} returned empty output`);
-      return JSON.parse(text);
+      return { parsed: JSON.parse(text), stderr: String(stderr ?? '') };
     } catch (error) {
       lastError = error;
+      const rawErr = `${String(error?.stderr ?? '')}\n${String(error?.message ?? error)}`;
+      const isNonRetryableCliUsage =
+        error?.code === 'ENOENT' ||
+        /unknown (?:option|flag|argument)|unrecognized|invalid option|未支持的命令|unsupported command/i.test(rawErr);
+      if (isNonRetryableCliUsage) {
+        break;
+      }
       if (attempt < retries) {
         await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
       }
     }
   }
-  const stderrSnippet = lastError?.stderr ? String(lastError.stderr).trim().slice(0, 180) : '';
+  const rawStderr = lastError?.stderr ? String(lastError.stderr) : '';
+  const stderrSnippet = rawStderr.trim().slice(0, 180);
   const msg = lastError instanceof Error ? lastError.message : String(lastError);
   const detail = stderrSnippet ? `${stderrSnippet} (${msg})` : msg;
-  throw new Error(`${cmd} ${args.slice(0, 2).join(' ')} failed: ${desensitizeIntakeText(detail, 220) ?? 'error'}`);
+  const err = new Error(`${cmd} ${args.slice(0, 2).join(' ')} failed: ${desensitizeIntakeText(detail, 220) ?? 'error'}`);
+  err.stderr = rawStderr;
+  if (lastError?.code !== undefined) err.code = lastError.code;
+  throw err;
+}
+
+async function execCommandJson(cmd, args, opts = {}) {
+  const { parsed } = await execCommandJsonWithStderr(cmd, args, opts);
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -734,6 +869,12 @@ function recordWxUnknownShards(meta, unknownShardSet) {
   }
 }
 
+function recordWxUnknownShardsFromStderr(stderrText, unknownShardSet) {
+  for (const shard of extractUnknownShardsFromStderr(stderrText)) {
+    unknownShardSet.add(shard);
+  }
+}
+
 export async function collectWechatChannel({
   startMs,
   nowIso,
@@ -741,6 +882,7 @@ export async function collectWechatChannel({
   personalFrom,
   wxBin: explicitWxBin,
   execJson,
+  execWithStderr,
   ftsOptions,
   ftsFallback: explicitFtsFallback,
   recognizeImages = recognizePrivateImages,
@@ -749,38 +891,64 @@ export async function collectWechatChannel({
   const localImages=[]; let pendingImages=0; const imageBudget={count:0};
   const warnings = [];
   const wxBin = explicitWxBin || process.env.MDN_WX_BIN || 'wx';
-  const runJson = execJson ?? ((cmd, args, opts) => execCommandJson(cmd, args, opts));
+  const hasCustomExec = typeof execWithStderr === 'function' || typeof execJson === 'function';
+  const runWxJson = async (cmd, args, opts) => {
+    if (typeof execWithStderr === 'function') {
+      const res = await execWithStderr(cmd, args, opts);
+      if (res && typeof res === 'object' && ('parsed' in res || 'data' in res)) {
+        return { parsed: res.parsed ?? res.data, stderr: String(res.stderr ?? '') };
+      }
+      return { parsed: res, stderr: '' };
+    }
+    if (typeof execJson === 'function') {
+      const parsed = await execJson(cmd, args, opts);
+      const stderr = parsed && typeof parsed === 'object' && typeof parsed.__stderr === 'string' ? parsed.__stderr : '';
+      return { parsed, stderr };
+    }
+    return execCommandJsonWithStderr(cmd, args, opts);
+  };
 
+  const unknownShardSet = new Set();
   let useWithMeta = true;
   let parsed;
+  let sessionsStderr = '';
   try {
-    parsed = await runJson(wxBin, ['--with-meta', 'sessions', '-n', '200', '--json'], {
+    const sessRes = await runWxJson(wxBin, ['--with-meta', 'sessions', '-n', '200', '--json'], {
       env,
       timeoutMs: 90_000,
-      retries: 2,
+      retries: 0,
     });
+    parsed = sessRes.parsed;
+    sessionsStderr = sessRes.stderr;
   } catch (metaErr) {
-    if (/unknown (?:option|flag|argument)|unrecognized|invalid option|--with-meta/i.test(String(metaErr?.message ?? metaErr))) {
+    const errText = `${String(metaErr?.stderr ?? '')}\n${String(metaErr?.message ?? metaErr)}`;
+    recordWxUnknownShardsFromStderr(errText, unknownShardSet);
+    if (
+      metaErr?.code !== 'ENOENT' &&
+      /unknown (?:option|flag|argument)|unrecognized|invalid option|未支持的命令|unsupported|--with-meta/i.test(errText)
+    ) {
       useWithMeta = false;
-      parsed = await runJson(wxBin, ['sessions', '--json', '-n', '200'], {
+      const fallbackRes = await runWxJson(wxBin, ['sessions', '--json', '-n', '200'], {
         env,
         timeoutMs: 90_000,
         retries: 2,
       });
+      parsed = fallbackRes.parsed;
+      sessionsStderr = fallbackRes.stderr;
     } else {
       throw metaErr;
     }
   }
 
-  const unknownShardSet = new Set();
   recordWxUnknownShards(parsed?.meta, unknownShardSet);
+  recordWxUnknownShardsFromStderr(sessionsStderr, unknownShardSet);
   const sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sessions) ? parsed.sessions : null;
   if (!sessions) {
     throw new Error('wx sessions returned unexpected JSON shape');
   }
 
   const allowHostDefaultFts =
-    !execJson || Boolean(process.env.WX_CLI_CACHE_DIR || process.env.WX_FTS_DB_PATH);
+    !hasCustomExec || Boolean(process.env.WX_CLI_CACHE_DIR || process.env.WX_FTS_DB_PATH);
   const activeFts =
     explicitFtsFallback ??
     (ftsOptions
@@ -788,6 +956,14 @@ export async function collectWechatChannel({
       : allowHostDefaultFts
         ? createWechatFtsFallback()
         : null);
+
+  // When `wx` falls back to plain `sessions --json` (without `--with-meta`), `wx` omits
+  // `chat_type: "official_account"`. Read-only lookup of `(verify_flag & 8) != 0` in `contact.db`
+  // prevents non-`gh_` official/service accounts from leaking as private chats without calling wx-cli decrypt.
+  const officialAccountUsernames =
+    !useWithMeta && (ftsOptions || allowHostDefaultFts)
+      ? await loadWechatOfficialAccountUsernames(ftsOptions ?? {})
+      : null;
 
   const cutoffTs = Math.max(0, Math.floor(Number(startMs || 0) / 1000));
   const staleChats = [];
@@ -799,12 +975,10 @@ export async function collectWechatChannel({
   const conversations = [];
   for (const s of sessions) {
     if (!s || typeof s !== 'object') continue;
-    const chatType = String(s.chat_type ?? '').toLowerCase();
-    if (chatType === 'official_account' || chatType === 'folded' || chatType === 'system') continue;
+    if (isWechatSystemOrServiceAccount(s, { officialAccountUsernames })) continue;
     const chatName = String(s.chat ?? '');
-    if (WECHAT_SYSTEM_NAMES.some(sys => chatName.includes(sys))) continue;
     const user = String(s.username || s.chat || '').trim();
-    if (!user || user.startsWith('brand') || user.startsWith('gh_')) continue;
+    if (!user) continue;
 
     const sessionTsIso = s.timestamp ? normalizeIsoTimestamp(s.timestamp, nowIso) : nowIso;
     const sessionMs = Date.parse(sessionTsIso);
@@ -814,23 +988,27 @@ export async function collectWechatChannel({
     const msgs = [];
     let captured = [];
     let hMeta = null;
+    let histStderr = '';
     let historyFailed = false;
 
     try {
-      let historyJson;
+      let historyRes;
       const buildHistoryArgs = target =>
         useWithMeta
           ? ['--with-meta', 'history', target, '-n', String(maxMsgsPerChat), '--json']
           : ['history', target, '--json', '-n', String(maxMsgsPerChat)];
       try {
-        historyJson = await runJson(wxBin, buildHistoryArgs(user), {
+        historyRes = await runWxJson(wxBin, buildHistoryArgs(user), {
           env,
           timeoutMs: 45_000,
           retries: 0,
         });
       } catch (primaryErr) {
+        const primaryErrText = `${String(primaryErr?.stderr ?? '')}\n${String(primaryErr?.message ?? primaryErr)}`;
+        recordWxUnknownShardsFromStderr(primaryErrText, unknownShardSet);
+        if (primaryErrText) histStderr = primaryErrText;
         if (chatName.trim() && chatName !== user) {
-          historyJson = await runJson(wxBin, buildHistoryArgs(chatName), {
+          historyRes = await runWxJson(wxBin, buildHistoryArgs(chatName), {
             env,
             timeoutMs: 45_000,
             retries: 0,
@@ -839,8 +1017,11 @@ export async function collectWechatChannel({
           throw primaryErr;
         }
       }
+      const historyJson = historyRes.parsed;
+      histStderr = historyRes.stderr || histStderr;
       hMeta = historyJson?.meta ?? null;
       recordWxUnknownShards(hMeta, unknownShardSet);
+      recordWxUnknownShardsFromStderr(histStderr, unknownShardSet);
       let arr = historyJson?.messages ?? historyJson?.history ?? [];
       if ((!Array.isArray(arr) || arr.length === 0) && historyJson && typeof historyJson === 'object') {
         for (const val of Object.values(historyJson)) {
@@ -852,24 +1033,42 @@ export async function collectWechatChannel({
       }
       const rawArr = Array.isArray(arr) ? arr.filter(m => m && typeof m === 'object') : [];
       const sortedRawWechat = rawArr
-        .map(m => ({
-          m,
-          ts: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
-          id: String(m.id ?? m.message_id ?? '').trim(),
-          text: String(m.content ?? m.text ?? ''),
-        }))
+        .map(m => {
+          const text = String(m.content ?? m.text ?? '');
+          const senderStr = String(m.sender ?? m.from ?? '');
+          const senderKey = String(m.sender_id ?? m.from_id ?? senderStr).trim().toLowerCase();
+          const direction =
+            m.is_self || m.direction === 'outbound' || senderStr.trim() === '我' ? 'outbound' : 'inbound';
+          return {
+            m,
+            ts: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
+            id: extractWechatMessageStableId(m),
+            contentHash: computeWechatContentHash(text),
+            direction,
+            senderKey,
+            text,
+          };
+        })
         .sort(
           (a, b) =>
             compareIsoTimestampsAsc(a.ts, b.ts) ||
             compareStrings(a.id, b.id) ||
+            compareStrings(a.direction, b.direction) ||
+            compareStrings(a.senderKey, b.senderKey) ||
+            compareStrings(a.contentHash, b.contentHash) ||
             compareStrings(a.text, b.text),
         );
       const seenWechatRawIds = new Set();
+      const seenWechatRawContentKeys = new Set();
       const dedupedRawWechat = [];
       for (const entry of sortedRawWechat) {
         if (entry.id) {
           if (seenWechatRawIds.has(entry.id)) continue;
           seenWechatRawIds.add(entry.id);
+        } else if (entry.text.trim()) {
+          const contentKey = `${entry.ts}\0${entry.direction}\0${entry.senderKey}\0${entry.contentHash}`;
+          if (seenWechatRawContentKeys.has(contentKey)) continue;
+          seenWechatRawContentKeys.add(contentKey);
         }
         dedupedRawWechat.push(entry.m);
       }
@@ -881,7 +1080,10 @@ export async function collectWechatChannel({
           pendingImages+=pictures.pending;
         } catch { pendingImages++; }
       }
-    } catch {
+    } catch (histErr) {
+      const errText = `${String(histErr?.stderr ?? '')}\n${String(histErr?.message ?? histErr)}`;
+      recordWxUnknownShardsFromStderr(errText, unknownShardSet);
+      if (errText) histStderr = `${histStderr}\n${errText}`.trim();
       historyFailed = true;
     }
 
@@ -892,6 +1094,7 @@ export async function collectWechatChannel({
     let threadRecoveredByFts = 0;
     const triggerFts = shouldTriggerWechatFtsFallback({
       unknownShards: [...unknownShardSet],
+      stderr: histStderr,
       sessionTs,
       latestHistoryTs,
       historyMessageCount: captured.length,
@@ -950,22 +1153,38 @@ export async function collectWechatChannel({
     }
 
     const seenWechatFinalIds = new Set();
+    const seenWechatFinalContentKeys = new Set();
     for (const m of finalCaptured) {
       if (!m || typeof m !== 'object') continue;
-      const explicitId = String(m.id ?? m.message_id ?? '').trim();
-      if (explicitId) {
-        if (seenWechatFinalIds.has(explicitId)) continue;
-        seenWechatFinalIds.add(explicitId);
-      }
       const text = String(m?.content ?? m?.text ?? '').trim();
       if (!text) continue;
+      const occurredAt = normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso);
+      const contentHash = computeWechatContentHash(text);
+      const stableId = extractWechatMessageStableId(m);
+      const tsSec = toUnixSeconds(m.timestamp ?? m.create_time);
+      const senderStr = String(m.sender ?? m.from ?? '');
+      const senderIdStr = String(m.sender_id ?? m.from_id ?? '');
+      const isOutbound = Boolean(
+        m.is_self || m.direction === 'outbound' || senderStr.trim() === '我',
+      );
+      const direction = isOutbound ? 'outbound' : 'inbound';
+      const senderKey = (senderIdStr || senderStr).trim().toLowerCase();
+      const finalId =
+        stableId || `wx:${tsSec ?? 0}:${computeWechatContentHash(`${direction}\0${senderKey}\0${text}`)}`;
+      if (seenWechatFinalIds.has(finalId)) continue;
+      seenWechatFinalIds.add(finalId);
+      if (!stableId) {
+        const contentKey = `${occurredAt}\0${direction}\0${senderStr.trim()}\0${contentHash}`;
+        if (seenWechatFinalContentKeys.has(contentKey)) continue;
+        seenWechatFinalContentKeys.add(contentKey);
+      }
       msgs.push({
-        id: explicitId || String(m.timestamp ?? ''),
-        sender: String(m.sender ?? m.from ?? ''),
-        senderId: String(m.sender_id ?? m.from_id ?? ''),
+        id: finalId,
+        sender: senderStr,
+        senderId: senderIdStr,
         text,
-        occurredAt: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
-        direction: m.is_self || m.direction === 'outbound' ? 'outbound' : 'inbound',
+        occurredAt,
+        direction,
       });
     }
     msgs.sort(
@@ -1831,7 +2050,51 @@ export function evaluatePreEscalationNoiseGuard(
     };
   }
 
+  if (
+    isGroupOrCommunityChat &&
+    FAMILY_OR_LEISURE_GROUP_TITLE_RE.test(groupTitleText) &&
+    !WORK_OR_CLIENT_GROUP_OVERRIDE_RE.test(groupTitleText)
+  ) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'unmatched_community_or_lifestyle_group',
+      classification: {
+        relationshipClass: 'personal',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：家庭/亲友/运动休闲/生活社区群，直接归档为 archived_noise',
+      },
+    };
+  }
+
   const hasCommercialKeyword = SALES_INTENT_RE.test(allText) || DELIVERY_FAULT_RE.test(allText);
+  if (
+    conv?.channel === 'wechat' &&
+    conv?.isGroup !== true &&
+    DIRECT_FAMILY_PEER_RE.test(peerName) &&
+    !hasCommercialKeyword
+  ) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'personal_family_contact_noise',
+      classification: {
+        relationshipClass: 'personal',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：直系亲属私人微信对话，非公司商务线索',
+      },
+    };
+  }
   if (!hasCommercialKeyword && !proposedNextAction) {
     const distinctSubject =
       subject &&
@@ -1931,6 +2194,25 @@ export function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = 
         },
       };
     }
+  }
+
+  // 1b) Hard-excluded WeChat system / official / service / folded accounts (defense-in-depth)
+  if (conv.channel === 'wechat' && isWechatSystemOrServiceAccount(conv)) {
+    return {
+      matched: true,
+      skipByDefault: true,
+      reasonCode: 'wechat_system_or_service_account',
+      classification: {
+        relationshipClass: 'service',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 95,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '硬规则过滤：微信系统号/服务号/公众号/折叠会话，非商务线索',
+      },
+    };
   }
 
   // 2) Check frozen known-contacts archive (by_wxid)
@@ -2054,7 +2336,14 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
   const titleText = [conv.subject, rawPeerTitle].filter(Boolean).join(' ');
   const combinedText = `${titleText} ${(conv.messages ?? []).map(m => m.text).join(' ')}`;
 
-  const matchesCommunityOrLifestyleTitle = COMMUNITY_OR_LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const isHardPublicCommunity = HARD_PUBLIC_COMMUNITY_GROUP_TITLE_RE.test(titleText);
+  const matchesCommunityTitle = NON_LIFESTYLE_COMMUNITY_GROUP_TITLE_RE.test(titleText);
+  const matchesLifestyleTitle = LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const hasWorkGroupOverride = WORK_OR_CLIENT_GROUP_OVERRIDE_RE.test(titleText);
+  const matchesCommunityOrLifestyleTitle =
+    isHardPublicCommunity ||
+    matchesCommunityTitle ||
+    (matchesLifestyleTitle && !hasWorkGroupOverride);
   if (!conv?.isGroup && !matchesCommunityOrLifestyleTitle) {
     return { matched: false, skipByDefault: false };
   }
@@ -2065,7 +2354,7 @@ export function evaluateUnmatchedGroupPreFilter(conv, match = {}) {
     return { matched: false, skipByDefault: false };
   }
 
-  const isLifestyle = LIFESTYLE_GROUP_TITLE_RE.test(titleText);
+  const isLifestyle = matchesLifestyleTitle && !matchesCommunityTitle && !isHardPublicCommunity;
   return {
     matched: true,
     skipByDefault: true,
@@ -3055,12 +3344,14 @@ export async function buildIntakePlan({
   const classifierWarnings = [];
   const watermarkUpdatesByChannel = {};
 
-  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt) => {
+  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt, meta = null) => {
     if (!watermarkUpdatesByChannel[channel]) watermarkUpdatesByChannel[channel] = {};
     watermarkUpdatesByChannel[channel][peerFingerprint] = {
       digest,
       sourceId,
       occurredAt,
+      ...(meta?.relationshipClass ? { relationshipClass: meta.relationshipClass } : {}),
+      ...(typeof meta?.actionableSales === 'boolean' ? { actionableSales: meta.actionableSales } : {}),
       updatedAt: new Date().toISOString(),
     };
   };
@@ -3076,7 +3367,9 @@ export async function buildIntakePlan({
       skippedCheckpoint.push({
         channel: conv.channel,
         peerFingerprint,
-        ...(prevFp.sourceId ? { sourceId: prevFp.sourceId } : {}),
+        sourceId: prevFp.sourceId || sourceId,
+        ...(prevFp.relationshipClass ? { relationshipClass: prevFp.relationshipClass } : {}),
+        ...(typeof prevFp.actionableSales === 'boolean' ? { actionableSales: prevFp.actionableSales } : {}),
         reason: prevFp.digest === digest ? 'unchanged_digest' : 'unchanged_latest_ref',
       });
       continue;
@@ -3176,13 +3469,19 @@ export async function buildIntakePlan({
   for (const item of preEvaluated) {
     const built = buildIntakePayload(item.conv, item.match, item.classification, { ownerPersonId });
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+      relationshipClass: built.input.relationshipClass,
+      actionableSales: Boolean(built.input.actionableSales),
+    });
   }
   for (const item of needsClassifier) {
     const classification = jevResults.get(item.conv.rawKey) ?? classifyConversationRules(item.conv, item.match);
     const built = buildIntakePayload(item.conv, item.match, classification, { ownerPersonId });
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt);
+    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+      relationshipClass: built.input.relationshipClass,
+      actionableSales: Boolean(built.input.actionableSales),
+    });
   }
 
   // Deterministic ordering by channel -> occurredAt -> sourceId
@@ -3363,11 +3662,19 @@ async function loadFoundryGraphFromGateway(client) {
   ]);
 
   const existingIntakeSourceIds = new Set();
+  const existingIntakeMetaBySourceId = new Map();
   for (const intake of existingIntakes) {
-    const ch = intake?.properties?.channel;
-    const sid = intake?.properties?.sourceId;
+    const p = intake?.properties ?? {};
+    const ch = p.channel;
+    const sid = p.sourceId;
     if (typeof ch === 'string' && typeof sid === 'string' && ch && sid) {
-      existingIntakeSourceIds.add(`${ch}:${sid}`);
+      const key = `${ch}:${sid}`;
+      existingIntakeSourceIds.add(key);
+      existingIntakeMetaBySourceId.set(key, {
+        relationshipClass: typeof p.relationshipClass === 'string' ? p.relationshipClass : 'unknown',
+        actionableSales: p.actionableSales === true,
+        triageState: typeof p.triageState === 'string' ? p.triageState : '',
+      });
     }
   }
 
@@ -3397,7 +3704,15 @@ async function loadFoundryGraphFromGateway(client) {
     }
   });
 
-  return { organizations, persons, opportunities, personOrgIds, opportunityOrgIds, existingIntakeSourceIds };
+  return {
+    organizations,
+    persons,
+    opportunities,
+    personOrgIds,
+    opportunityOrgIds,
+    existingIntakeSourceIds,
+    existingIntakeMetaBySourceId,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -3667,22 +3982,114 @@ export async function collectAndIngest(options = {}) {
         'vendor_partner',
         'ambiguous',
       ]);
-      for (const item of plan.planned) {
-        if (COMPANY_CLAIMED.has(item.input.relationshipClass)) {
-          const rawKey =
-            item.channel === 'wechat'
-              ? `wx:${item.input.sourceId.replace(/^wechat-/, '')}`
-              : item.input.sourceId;
-          companyRoutedRawKeys[item.peerFingerprint] = {
-            channel: item.channel,
-            rawKey,
-            relationshipClass: item.input.relationshipClass,
-            actionableSales: Boolean(item.input.actionableSales),
-          };
-        }
-      }
+      const PERSONAL_SKIP_REASONS = new Set([
+        'unmatched_community_or_lifestyle_group',
+        'personal_family_contact_noise',
+        'known_contacts_archived',
+      ]);
+      const rawKeyByPeerFp = new Map();
       for (const conv of allConversations) {
         if (!['wechat', 'gmail'].includes(conv.channel)) continue;
+        const fp = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+        if (conv.rawKey && !rawKeyByPeerFp.has(`${conv.channel}:${fp}`)) {
+          rawKeyByPeerFp.set(`${conv.channel}:${fp}`, conv.rawKey);
+        }
+      }
+
+      const skippedPersonalFingerprints = new Set();
+      for (const skipped of plan.skippedPreFilter ?? []) {
+        if (!['wechat', 'gmail'].includes(skipped.channel)) continue;
+        const fpKey = `${skipped.channel}:${skipped.peerFingerprint}`;
+        if (skipped.relationshipClass === 'internal') {
+          const actualRawKey = rawKeyByPeerFp.get(fpKey) ?? null;
+          companyRoutedRawKeys[skipped.peerFingerprint] = {
+            channel: skipped.channel,
+            rawKey: actualRawKey || skipped.peerFingerprint,
+            relationshipClass: 'internal',
+            actionableSales: false,
+          };
+          if (actualRawKey) {
+            companyRoutedRawKeys[actualRawKey] = {
+              channel: skipped.channel,
+              rawKey: actualRawKey,
+              relationshipClass: 'internal',
+              actionableSales: false,
+            };
+          }
+          continue;
+        }
+        if (skipped.relationshipClass === 'personal' || PERSONAL_SKIP_REASONS.has(skipped.reason)) {
+          skippedPersonalFingerprints.add(fpKey);
+        }
+      }
+
+      const recordCompanyClaim = (channel, peerFingerprint, sourceId, relClass, actionableSales) => {
+        const actualRawKey = rawKeyByPeerFp.get(`${channel}:${peerFingerprint}`) ?? null;
+        const fallbackRawKey =
+          channel === 'wechat' && sourceId
+            ? `wx:${sourceId.replace(/^wechat-/, '')}`
+            : sourceId || peerFingerprint;
+        const routedRelClass = relClass === 'lead' && actionableSales ? 'sales_lead' : relClass;
+        companyRoutedRawKeys[peerFingerprint] = {
+          channel,
+          rawKey: actualRawKey || fallbackRawKey,
+          relationshipClass: relClass,
+          actionableSales: Boolean(actionableSales),
+        };
+        if (actualRawKey) {
+          companyRoutedRawKeys[actualRawKey] = {
+            channel,
+            rawKey: actualRawKey,
+            relationshipClass: routedRelClass,
+            actionableSales: Boolean(actionableSales),
+          };
+        }
+      };
+
+      for (const item of plan.planned) {
+        if (COMPANY_CLAIMED.has(item.input.relationshipClass)) {
+          recordCompanyClaim(
+            item.channel,
+            item.peerFingerprint,
+            item.input.sourceId,
+            item.input.relationshipClass,
+            Boolean(item.input.actionableSales),
+          );
+        }
+      }
+
+      const existingMetaMap = graph?.existingIntakeMetaBySourceId;
+      const getExistingMeta = (ch, sid) => {
+        if (!sid || !existingMetaMap) return null;
+        const key = `${ch}:${sid}`;
+        return existingMetaMap instanceof Map ? (existingMetaMap.get(key) ?? null) : (existingMetaMap[key] ?? null);
+      };
+      for (const skipped of plan.skippedCheckpoint ?? []) {
+        if (!['wechat', 'gmail'].includes(skipped.channel)) continue;
+        const fpKey = `${skipped.channel}:${skipped.peerFingerprint}`;
+        if (skippedPersonalFingerprints.has(fpKey)) continue;
+        const existingMeta = getExistingMeta(skipped.channel, skipped.sourceId);
+        const prevCheckpointFp = checkpoint?.channels?.[skipped.channel]?.fingerprints?.[skipped.peerFingerprint];
+        const relClass =
+          existingMeta?.relationshipClass ?? skipped.relationshipClass ?? prevCheckpointFp?.relationshipClass ?? null;
+        const actionableSales = Boolean(
+          existingMeta?.actionableSales ?? skipped.actionableSales ?? prevCheckpointFp?.actionableSales ?? false,
+        );
+        if (relClass && COMPANY_CLAIMED.has(relClass)) {
+          recordCompanyClaim(
+            skipped.channel,
+            skipped.peerFingerprint,
+            skipped.sourceId ?? prevCheckpointFp?.sourceId ?? null,
+            relClass,
+            actionableSales,
+          );
+        }
+      }
+
+      for (const conv of allConversations) {
+        if (!['wechat', 'gmail'].includes(conv.channel)) continue;
+        const fp = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+        if (skippedPersonalFingerprints.has(`${conv.channel}:${fp}`)) continue;
         const m = matchFoundryEntity(conv, graph);
         const orgRole = m?.matchedOrganization
           ? (m.matchedOrganization.properties ?? m.matchedOrganization).orgRole
