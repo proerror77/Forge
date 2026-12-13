@@ -613,6 +613,7 @@ acceptance: try {
   }
   if (recoveryMode) {
     assert.ok(plan);
+    const priorAssetDate = await readAssetDate();
     const filter = {solutionId:oldPkg.solutionId,customerId:overlay.customerId};
     const listInstallations = () => reader.service('list_solution_installations',filter);
     const journal = join(state,release.digest+'.json');
@@ -693,7 +694,7 @@ acceptance: try {
     const restored = requireResult(await run('restore',{...release,rollback:true}),0,'restored');
     assert.equal(restored.targetRelease,actual.release);
     assert.equal(rollbackPrepares,1);
-    assert.equal(await readAssetDate(),date);
+    assert.equal(await readAssetDate(),priorAssetDate);
     console.log(JSON.stringify({lost,elapsedMs,recovery,ready,rejections,applied,verified,restored,
       upgradePrepares,rollbackPrepares,rollbackElapsedMs:Date.now()-rollbackStart},null,2));
     break acceptance;
