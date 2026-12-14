@@ -1806,6 +1806,11 @@ export async function extractGscQueries({
   function ingestWindowRows(windowKind, range, rawRows) {
     const occurredAt = `${range.endDate}T23:59:59Z`;
     for (const r of rawRows) {
+      const { impressions, clicks, position, ctr: rawCtr } = r ?? {};
+      if (![impressions, clicks, position, rawCtr].every(Number.isFinite) ||
+          impressions < 0 || clicks < 0 || position < 1 || rawCtr < 0 || rawCtr > 1) {
+        throw new Error(`GSC searchAnalytics (${windowKind}) returned invalid query metrics`);
+      }
       if (!Array.isArray(r?.keys) || r.keys.length < 2) continue;
       const { query, normalizedQuery } = normalizeGscQueryText(r.keys[0]);
       const rawPage = String(r.keys[1] ?? '').trim();
@@ -1817,30 +1822,19 @@ export async function extractGscQueries({
       } catch {
         continue;
       }
-      let cleanUrl = normalizeCanonicalUrl(rawPage);
+      let cleanUrl = rawPage;
       let normPath = (parsed.pathname || '/').replace(/\/{2,}/g, '/');
       if (normPath !== '/' && !normPath.endsWith('/') && !/\.[a-z0-9]{1,8}$/i.test(normPath)) {
         normPath = `${normPath}/`;
       }
       const isCanonicalHost =
         parsed.protocol === 'https:' &&
-        (parsed.hostname === 'mandonothing.com' || parsed.hostname === 'www.mandonothing.com');
+        parsed.host === 'www.mandonothing.com' && !parsed.port && !parsed.username && !parsed.password &&
+        !parsed.search && !parsed.hash && /^https:\/\/www\.mandonothing\.com\/[^\s?#\\]*$/.test(rawPage);
       if (isCanonicalHost) {
         cleanUrl = `https://www.mandonothing.com${normPath}`;
       }
       const locale = deriveGscQueryLocale(normPath);
-
-      const impressions = Number(r.impressions);
-      const clicks = Number(r.clicks);
-      const position = Number(r.position);
-      if (!Number.isFinite(impressions) || impressions < 0 || !Number.isFinite(clicks) || clicks < 0) {
-        throw new Error(`GSC searchAnalytics (${windowKind}) returned invalid negative/NaN impressions or clicks`);
-      }
-      if (!Number.isFinite(position) || position <= 0) {
-        throw new Error(`GSC searchAnalytics (${windowKind}) returned invalid position`);
-      }
-      const safePos = Math.max(1, position);
-      const rawCtr = Number(r.ctr);
 
       // Isolate non-canonical hosts (e.g. staging.mandonothing.com) by origin BEFORE aggregation
       // so subdomain/http traffic NEVER merges into canonical mandonothing.com metrics and always
@@ -1850,7 +1844,7 @@ export async function extractGscQueries({
         locale,
         normalizedQuery,
         normPath,
-        isCanonicalHost ? null : parsed.origin.toLowerCase(),
+        isCanonicalHost ? null : rawPage,
       );
       const prev = aggregated.get(id);
       if (!prev) {
@@ -1866,11 +1860,11 @@ export async function extractGscQueries({
           windowKind,
           impressions,
           clicks,
-          rawCtr: Number.isFinite(rawCtr) && rawCtr >= 0 && rawCtr <= 1 ? rawCtr : null,
+          rawCtr,
           variantCount: 1,
-          posWeightedSum: safePos * impressions,
+          posWeightedSum: position * impressions,
           posWeight: impressions,
-          posFallbackSum: safePos,
+          posFallbackSum: position,
           isBrandNav: classifyBrandNavQuery(normalizedQuery),
           sourceSystem: 'pipe-mdn-gsc-queries',
           sourceVersion,
@@ -1881,18 +1875,12 @@ export async function extractGscQueries({
         prev.clicks += clicks;
         prev.variantCount += 1;
         prev.rawCtr = null; // Recompute exact aggregate CTR across merged URL/case variants
-        prev.posWeightedSum += safePos * impressions;
+        prev.posWeightedSum += position * impressions;
         prev.posWeight += impressions;
-        prev.posFallbackSum += safePos;
+        prev.posFallbackSum += position;
         if (impressions > prev.bestQueryImpressions || (impressions === prev.bestQueryImpressions && query.localeCompare(prev.query) < 0)) {
           prev.query = query;
           prev.bestQueryImpressions = impressions;
-        }
-        // Prefer canonical https://www.mandonothing.com over bare domain on URL variant collisions
-        const prevWww = prev.url.startsWith('https://www.mandonothing.com/');
-        const currWww = cleanUrl.startsWith('https://www.mandonothing.com/');
-        if ((!prevWww && currWww) || (prevWww === currWww && cleanUrl.localeCompare(prev.url) < 0)) {
-          prev.url = cleanUrl;
         }
       }
     }
@@ -1939,7 +1927,7 @@ export async function extractGscQueries({
     const avgPos = item.posWeight > 0
       ? item.posWeightedSum / item.posWeight
       : item.posFallbackSum / item.variantCount;
-    const position = Number(Math.max(1, avgPos).toFixed(2));
+    const position = Number(avgPos.toFixed(2));
 
     if (item.windowKind === '7d') rows7d += 1;
     else rows28d += 1;
@@ -2006,7 +1994,7 @@ async function waitForFoundryIndexTransactions({
 }) {
   const pending = new Set((Array.isArray(txIds) ? txIds : []).filter(Boolean));
   const failedTxs = [];
-  if (pending.size === 0) return { settled: true, remaining: 0, failedTxs };
+  if (!pending.size) return { settled: false, remaining: 0, failedTxs };
   const base = gatewayUrl.replace(/\/+$/, '');
   const deadline = Date.now() + Math.max(200, maxWaitMs);
   while (pending.size > 0 && Date.now() < deadline) {
@@ -2042,6 +2030,27 @@ async function waitForFoundryIndexTransactions({
   return { settled: pending.size === 0 && failedTxs.length === 0, remaining: pending.size, failedTxs };
 }
 
+async function confirmIntentIndex({ txIds, ...options }) {
+  const ids = Array.isArray(txIds) ? txIds.filter(id => typeof id === 'string' && id.trim() && !/\s/.test(id)) : [];
+  const receipt = { txIds: ids, txId: ids[0] ?? null };
+  if (!ids.length || ids.length !== txIds.length) {
+    return { ...receipt, status: 'unconfirmed', warning: 'Missing or invalid index transaction ID' };
+  }
+  const result = await waitForFoundryIndexTransactions({ ...options, txIds: ids });
+  const failure = result.failedTxs[0];
+  if (failure) return {
+    ...receipt, status: 'error', txId: failure.id,
+    warning: sanitizeErrorMessage(`Index transaction ${failure.id} ${failure.state}: ${failure.error}`, options.token),
+  };
+  if (!result.settled) return { ...receipt, status: 'unconfirmed', warning: 'Index application not confirmed' };
+  return { ...receipt, status: 'ok', warning: null };
+}
+
+function noClusterPoints(receipt) {
+  return { ...receipt, clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0,
+    seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: receipt.warning ? [receipt.warning] : [] };
+}
+
 /**
  * Ingest accumulated cluster-level GSC 7d/28d metrics into Foundry native TimeSeries
  * (`cluster_gsc_*` on `BuyerIntentClusterRefreshSource`) so every published cluster TSP ref
@@ -2051,6 +2060,7 @@ export async function ingestIntentClusterTspSeries({
   gatewayUrl = DEFAULT_GATEWAY_URL,
   token = '',
   buildId = null,
+  confirmOnly = false,
   observedAt = new Date().toISOString(),
   expectedSourceVersion = null,
   fetcher = fetch,
@@ -2068,7 +2078,7 @@ export async function ingestIntentClusterTspSeries({
 
   const base = gatewayUrl.replace(/\/+$/, '');
 
-  // If a fresh pipe-mdn-intent-cluster-refresh build ran, wait briefly for its index tx(s) to apply
+  let txIds;
   if (buildId) {
     try {
       const buildRes = await fetcher(`${base}/ontology/services/get_pipeline_build`, {
@@ -2077,24 +2087,16 @@ export async function ingestIntentClusterTspSeries({
         body: JSON.stringify({ buildId }),
         signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
       });
-      if (buildRes.ok) {
-        const buildData = await buildRes.json();
-        const txIds = buildData?.indexTxIds ?? [];
-        if (txIds.length > 0) {
-          await waitForFoundryIndexTransactions({
-            gatewayUrl: base,
-            token,
-            txIds,
-            fetcher,
-            timeoutMs,
-            maxWaitMs: indexApplyTimeoutMs,
-          });
-        }
-      }
+      if (buildRes.ok) txIds = (await buildRes.json())?.indexTxIds;
     } catch {
-      // Non-fatal: proceed to query current BuyerIntentCluster state
+      // 没有可核验的事务，禁止读取旧簇并写入时间序列。
     }
   }
+  const receipt = await confirmIntentIndex({
+    gatewayUrl: base, token, txIds, fetcher, timeoutMs, maxWaitMs: indexApplyTimeoutMs,
+  });
+  if (receipt.status !== 'ok') return noClusterPoints(receipt);
+  if (confirmOnly) return noClusterPoints({ ...receipt, status: 'skipped', reason: 'tsp_ingest_disabled' });
 
   // Paginate all BuyerIntentClusters from Gateway
   const clusters = [];
@@ -2158,6 +2160,13 @@ export async function ingestIntentClusterTspSeries({
       continue;
     }
 
+    for (const window of [summary.window7d, summary.window28d]) {
+      if (window === undefined) continue;
+      if (!window || ![window.impressions, window.clicks, window.ctr, window.avgPosition].every(Number.isFinite) ||
+          window.impressions < 0 || window.clicks < 0 || window.ctr < 0 || window.ctr > 1 || window.avgPosition < 1) {
+        return noClusterPoints({ status: 'error', warning: 'Invalid GSC cluster metrics' });
+      }
+    }
     let addedForCluster = false;
     const pushIfValid = (tspRef, value) => {
       if (!tspRef || typeof tspRef !== 'object' || !tspRef.sync || !tspRef.seriesId) return;
@@ -2309,41 +2318,16 @@ export async function syncIntentClusterSignals({
       };
     }
     const tx = text ? JSON.parse(text) : {};
-    if (tx?.id) {
-      const waitRes = await waitForFoundryIndexTransactions({
-        gatewayUrl: base,
-        token,
-        txIds: [tx.id],
-        fetcher,
-        timeoutMs,
-        maxWaitMs: indexApplyTimeoutMs,
-      });
-      if (waitRes.failedTxs.length > 0) {
-        const firstFail = waitRes.failedTxs[0];
-        return {
-          status: 'error',
-          txId: tx.id,
-          scannedPainSignals: synth?.scannedPainSignals ?? 0,
-          sourceRowsSubmitted: 0,
-          provisionalCandidates,
-          geoGapUpdates,
-          crmMatchedUpdates,
-          warning: sanitizeErrorMessage(
-            `BuyerIntentClusterRefreshSource index transaction ${tx.id} ${firstFail.state}: ${firstFail.error}`,
-            token,
-          ),
-        };
-      }
-    }
+    const receipt = await confirmIntentIndex({
+      gatewayUrl: base, token, txIds: [tx?.id], fetcher, timeoutMs, maxWaitMs: indexApplyTimeoutMs,
+    });
     return {
-      status: 'ok',
-      txId: tx?.id ?? null,
+      ...receipt,
       scannedPainSignals: synth?.scannedPainSignals ?? 0,
-      sourceRowsSubmitted: sourceRows.length,
+      sourceRowsSubmitted: receipt.status === 'ok' ? sourceRows.length : 0,
       provisionalCandidates,
       geoGapUpdates,
       crmMatchedUpdates,
-      warning: null,
     };
   } catch (err) {
     return {
@@ -4074,8 +4058,8 @@ export async function extractSeoGeoInputs(options = {}) {
   let clusterTspIngest;
   if (options.skipGateway) {
     clusterTspIngest = { status: 'skipped', reason: 'skip_gateway', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
-  } else if (!ingestTsp) {
-    clusterTspIngest = { status: 'skipped', reason: 'tsp_ingest_disabled', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else if (!triggerPipelines || !pipelinesToTrigger.includes('pipe-mdn-intent-cluster-refresh')) {
+    clusterTspIngest = noClusterPoints({ status: 'skipped', reason: gscQueriesFailed ? 'gsc_queries_failed' : 'no_new_build' });
   } else if (skipGscQueriesEffective || gscQueriesFailed || gscQueriesResult.status !== 'measured') {
     clusterTspIngest = { status: 'skipped', reason: gscQueriesFailed ? 'gsc_queries_failed' : 'gsc_queries_not_measured', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
   } else {
@@ -4083,6 +4067,7 @@ export async function extractSeoGeoInputs(options = {}) {
       gatewayUrl,
       token,
       buildId: triggeredIntentBuild?.buildId ?? null,
+      confirmOnly: !ingestTsp,
       observedAt: now.toISOString(),
       expectedSourceVersion: gscQueriesResult.sourceVersion ?? null,
       fetcher,
@@ -4097,6 +4082,8 @@ export async function extractSeoGeoInputs(options = {}) {
   let intentSignalSync;
   if (options.skipGateway) {
     intentSignalSync = { status: 'skipped', reason: 'skip_gateway', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  } else if (['error', 'unconfirmed'].includes(clusterTspIngest.status)) {
+    intentSignalSync = { status: 'skipped', reason: 'cluster_index_unavailable', sourceRowsSubmitted: 0, warning: clusterTspIngest.warning };
   } else if (options.skipIntentSignalSync || !triggerPipelines) {
     intentSignalSync = { status: 'skipped', reason: options.skipIntentSignalSync ? 'skip_intent_signals' : 'trigger_disabled', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
   } else {
@@ -4117,10 +4104,10 @@ export async function extractSeoGeoInputs(options = {}) {
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
   const tspIngestDegraded =
     tspIngest.status === 'partial' || tspIngest.status === 'error' ||
-    clusterTspIngest.status === 'partial' || clusterTspIngest.status === 'error';
+    clusterTspIngest.status === 'partial' || ['error', 'unconfirmed'].includes(clusterTspIngest.status);
   const pipelineTriggerDegraded =
     pipelineTrigger.status === 'partial' || pipelineTrigger.status === 'error';
-  const intentSignalSyncDegraded = intentSignalSync.status === 'error';
+  const intentSignalSyncDegraded = ['error', 'unconfirmed'].includes(intentSignalSync.status);
 
   const overallStatus =
     gscResult.status === 'auth_unavailable' ||

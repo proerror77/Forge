@@ -160,19 +160,19 @@ test('Contract A: deterministic IDs, locale derivation, brand-nav classification
       if (is7d) {
         return Response.json({
           rows: [
-            // Variant URLs (apex + ?utm) MUST aggregate onto canonical path with weighted position & recomputed ctr
-            { keys: ['Enterprise  Ontology  vs RAG', 'https://mandonothing.com/guides/business-ontology-vs-rag?utm=1'], impressions: 10, clicks: 2, position: 4.0 },
-            { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 20, clicks: 4, position: 7.0 },
-            { keys: ['mandonothing', 'https://www.mandonothing.com/'], impressions: 15, clicks: 10, position: 1.2 },
+            // Variant URLs (trailing slash) MUST aggregate onto canonical path with weighted position & recomputed ctr
+            { keys: ['Enterprise  Ontology  vs RAG', 'https://www.mandonothing.com/guides/business-ontology-vs-rag'], impressions: 10, clicks: 2, ctr: 2 / 10, position: 4.0 },
+            { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 20, clicks: 4, ctr: 4 / 20, position: 7.0 },
+            { keys: ['mandonothing', 'https://www.mandonothing.com/'], impressions: 15, clicks: 10, ctr: 10 / 15, position: 1.2 },
           ],
         });
       }
       return Response.json({
         rows: [
-          { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 80, clicks: 12, position: 5.5 },
-          { keys: ['企业级 业务本体 与 rag 区别', 'https://www.mandonothing.com/zh/guides/business-ontology-vs-rag/'], impressions: 18, clicks: 3, position: 6.2 },
+          { keys: ['enterprise ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 80, clicks: 12, ctr: 12 / 80, position: 5.5 },
+          { keys: ['企业级 业务本体 与 rag 区别', 'https://www.mandonothing.com/zh/guides/business-ontology-vs-rag/'], impressions: 18, clicks: 3, ctr: 3 / 18, position: 6.2 },
           // Leaked /hyperframes/ path MUST remain in CSV so native Foundry Quarantine catches it!
-          { keys: ['leaked hyperframes demo', 'https://www.mandonothing.com/hyperframes/enterprise-ontology/'], impressions: 9, clicks: 0, position: 19.0 },
+          { keys: ['leaked hyperframes demo', 'https://www.mandonothing.com/hyperframes/enterprise-ontology/'], impressions: 9, clicks: 0, ctr: 0 / 9, position: 19.0 },
         ],
       });
     },
@@ -222,6 +222,13 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
   let gscQueryFail500 = false;
   let gscQueryOverflow = false;
   let gscQueryClicks = 5;
+  let override = {};
+  let unconfirmedBranch;
+  const clusterPoints = [];
+  const existing = fixtureObject('BuyerIntentCluster', 'existing', {
+    locale: 'en', fanOutQueries: ['enterprise business ontology'], confirmationState: 'confirmed',
+  });
+  const objects = createMockObjectsGraph({ objectsByType: { BuyerIntentCluster: [existing] } });
   const triggeredPipelines = [];
 
   const gw = createServer(async (req, res) => {
@@ -229,12 +236,28 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
     const chunks = [];
     for await (const ch of req) chunks.push(ch);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-1'] }));
+    if (req.url === '/ontology/services/index_status') {
+      if (body.id === unconfirmedBranch) return res.writeHead(404).end();
+      return res.end(JSON.stringify({ state: 'applied' }));
+    }
+    if (req.url === '/ontology/functions' && unconfirmedBranch === 'signal') {
+      return res.end(JSON.stringify({ sourceRows: [{ id: 'signal-row' }] }));
+    }
+    if (req.url === '/ontology/services/submit_stream_batch') return res.end(JSON.stringify({ id: 'signal' }));
+    if (req.url === '/ontology/query' && body.query.type === 'BuyerIntentCluster' && override.impressions === 0) {
+      const row = await resolveIntentClusterRefreshRow({ ...zeroObservation, query: 'enterprise business ontology', ...override }, { objects });
+      return res.end(JSON.stringify({ items: [{ ref: existing.ref, properties: {
+        ...row, gscImpressions28d: row.cluster_gsc_impressions_28d, gscClicks28d: row.cluster_gsc_clicks_28d,
+      } }] }));
+    }
     if (req.url === '/ontology/query') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ items: [] }));
       return;
     }
     if (req.url === '/ontology/services/ingest_time_series') {
+      if (body.seriesId.includes('cluster_gsc')) clusterPoints.push(body.points[0].value);
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ok: true, written: 1 }));
       return;
@@ -280,18 +303,18 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
           // Return full page of 2 rows when rowLimit is 2 so maxPages=1 triggers pagination fail-closed
           return Response.json({
             rows: [
-              { keys: ['q1', 'https://www.mandonothing.com/ontology/'], impressions: 5, clicks: 1, position: 4 },
-              { keys: ['q2', 'https://www.mandonothing.com/ontology/'], impressions: 6, clicks: 1, position: 5 },
+              { keys: ['q1', 'https://www.mandonothing.com/ontology/'], impressions: 5, clicks: 1, ctr: 1 / 5, position: 4 },
+              { keys: ['q2', 'https://www.mandonothing.com/ontology/'], impressions: 6, clicks: 1, ctr: 1 / 6, position: 5 },
             ],
           });
         }
         return Response.json({
           rows: [
-            { keys: ['enterprise business ontology', 'https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, position: 4.5 },
+            { keys: ['enterprise business ontology', 'https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, ctr: gscQueryClicks / 25, position: 4.5, ...override },
           ],
         });
       }
-      return Response.json({ rows: [{ keys: ['https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, position: 4.5 }] });
+      return Response.json({ rows: [{ keys: ['https://www.mandonothing.com/ontology/'], impressions: 25, clicks: gscQueryClicks, ctr: gscQueryClicks / 25, position: 4.5 }] });
     }
     return Response.json({
       inspectionResult: { indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-13T08:00:00Z' } },
@@ -334,6 +357,22 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
   assert.equal(triggeredPipelines.length, 0);
   assert.equal(statSync(queriesPath).mtimeMs, pinned.getTime());
 
+  // 无效原始观测使整个查询批次失败。此前的 CSV 和现有簇均保持不变。
+  for (override of [{ impressions: null, clicks: null, ctr: null }, { clicks: null }, { ctr: undefined },
+    { impressions: '' }, { clicks: false }, { position: 0.5 }, { clicks: -1 }, { ctr: 1.1 }, { ctr: NaN }, { ctr: '0' }]) {
+    const bad = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+    assert.equal(bad.gscQueries.status, 'api_error');
+    assert.equal(bad.clusterTspIngest.pointsIngested, 0);
+    assert.equal(readFileSync(queriesPath, 'utf8'), csv1);
+    assert.equal(statSync(queriesPath).mtimeMs, pinned.getTime());
+    assert.deepEqual(triggeredPipelines, []);
+    assert.deepEqual(clusterPoints, []);
+    await assert.rejects(resolveIntentClusterRefreshRow({
+      ...zeroObservation, query: 'enterprise business ontology', ...override,
+    }, { objects }), /Invalid GSC/);
+  }
+  override = {};
+
   // 3. GSC Search Analytics HTTP 500 -> fail-closed: preserves prior CSV byte-for-byte, zero fake 0s, scrubs secret, no pipeline trigger!
   gscQueryFail500 = true;
   triggeredPipelines.length = 0;
@@ -372,6 +411,22 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
   assert.equal(rChanged.status, 'ok', `Unexpected status on rChanged: ${JSON.stringify(rChanged)}`);
   assert.equal(rChanged.csvChanges.gscQueries.changed, true);
   assert.ok(triggeredPipelines.includes('11111111-1111-4111-8111-111111111102'));
+
+  override = { impressions: 0, clicks: 0, ctr: 0, position: 2, sourceVersion: parsed1[0].sourceVersion };
+  const zero = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+  assert.equal(zero.gscQueries.status, 'measured');
+  assert.equal(zero.clusterTspIngest.status, 'ok', JSON.stringify(zero.clusterTspIngest));
+  assert.deepEqual(clusterPoints, [0, 0]);
+  for (unconfirmedBranch of ['tx-1', 'signal']) {
+    override = { impressions: unconfirmedBranch === 'tx-1' ? 1 : 2 };
+    const receipt = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+    assert.equal(receipt.status, 'ok_with_warnings');
+    const index = unconfirmedBranch === 'signal' ? receipt.intentSignalSync : receipt.clusterTspIngest;
+    assert.equal(index.status, 'unconfirmed');
+    assert.equal(index.txId, unconfirmedBranch);
+    assert.ok(index.warning);
+    assert.deepEqual(clusterPoints, [0, 0]);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -656,7 +711,7 @@ test('Contract B: SynthesizeIntentClusterPainSignals enforces zero PII/confident
       id: 'ev-min-safe-1',
       kind: 'meeting_minutes',
       sourceSystem: 'feishu_minutes',
-      notes: 'Alice Zhang at Acme Fintech Holdings (alice@acmefin.io, +86 13800138000) asked about enterprise agent approval workflow governance audit trail',
+      notes: 'Alice Zhang at Acme Fintech Holdings (alice@example.com, +86 13800138000) asked about enterprise agent approval workflow governance audit trail',
       occurredAt: '2026-12-12T08:00:00Z',
     },
   };
@@ -742,7 +797,7 @@ test('Contract B: SynthesizeIntentClusterPainSignals enforces zero PII/confident
     'Acme Fintech Holdings',
     'AcmeFin',
     'Alice Zhang',
-    'alice@acmefin.io',
+    'alice@example.com',
     '13800138000',
     'TOP_SECRET_CONFIDENTIAL_TOKEN_ALPHA',
     'NOISE_SPAM_NEWSLETTER_TOKEN',
@@ -827,7 +882,7 @@ test('Contract B & C: pipeline spec, ConfirmedBuyerPainSignals Object Set idempo
   assert.equal(semanticIdx.property, 'buyerQuestion');
 
   // Helper sanity: sanitizeIntentSignalText & mergeFanOutQueries & buildIntentCandidateCluster
-  assert.equal(sanitizeIntentSignalText('Contact bob@corp.com +1-555-123-4567 https://secret.co/x', { redactTerms: ['CorpName'] }), 'Contact');
+  assert.equal(sanitizeIntentSignalText('Contact bob@example.com +1-555-123-4567 https://secret.co/x', { redactTerms: ['CorpName'] }), 'Contact');
   assert.deepEqual(mergeFanOutQueries(['A query', 'B query'], ['a   query', 'C query']), ['A query', 'B query', 'C query']);
   const candObj = buildIntentCandidateCluster({
     locale: 'en',
@@ -1047,8 +1102,8 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
       if (body.startDate === '2026-12-05') return Response.json({ rows: [] });
       return Response.json({
         rows: [
-          { keys: ['enterprise ontology guide', 'https://www.mandonothing.com/guides/ontology/'], impressions: 1, clicks: 0, position: 8.0 },
-          { keys: ['enterprise ontology guide', 'https://staging.mandonothing.com/guides/ontology/'], impressions: 100, clicks: 10, position: 2.0 },
+          { keys: ['enterprise ontology guide', 'https://www.mandonothing.com/guides/ontology/'], impressions: 1, clicks: 0, ctr: 0 / 1, position: 8.0 },
+          { keys: ['enterprise ontology guide', 'https://staging.mandonothing.com/guides/ontology/'], impressions: 100, clicks: 10, ctr: 10 / 100, position: 2.0 },
         ],
       });
     },
@@ -1240,7 +1295,7 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
   assert.equal(submitIndexPosts[0].stream, 'mdn-intent-cluster-signals');
 
   // 6. [4905934471] Query consisting solely of registered identity / email / URL MUST be dropped (never emit empty fanOutQueries!)
-  for (const identityOnly of ['IBM', 'alice@secret.io', 'https://internal.client.com/doc']) {
+  for (const identityOnly of ['IBM', 'alice@example.com', 'https://internal.client.com/doc']) {
     const resDrop = await resolveIntentClusterRefreshRow({
       query: identityOnly,
       normalizedQuery: identityOnly.toLowerCase(),
@@ -1269,6 +1324,8 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
     const chunks = [];
     for await (const ch of req) chunks.push(ch);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-1'] }));
+    if (req.url === '/ontology/services/index_status') return res.end(JSON.stringify({ state: 'applied' }));
     if (req.url === '/ontology/query') {
       pageCalls += 1;
       if (!body.query?.cursor) {
@@ -1311,6 +1368,7 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
   const pagedRes = await ingestIntentClusterTspSeries({
     gatewayUrl: `http://127.0.0.1:${pagedGw.address().port}`,
     token: 'tok-paged',
+    buildId: 'build-paged',
     observedAt: '2026-12-14T01:10:00Z',
     expectedSourceVersion: 'gsc-queries:2026-12-11',
   });
@@ -1459,5 +1517,151 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
       new RegExp(`Simulated ${failingType} query permission/DB failure`),
       `ResolveIntentClusterRefreshRow MUST fail closed when ${failingType} query fails`,
     );
+  }
+});
+
+const fixtureObject = (type, id, properties = {}) => ({ ref: { type, id }, properties: { id, ...properties } });
+const zeroObservation = { impressions: 0, clicks: 0, ctr: 0, position: 2, windowKind: '28d', locale: 'en' };
+
+test('受限承诺同时排除证据和原始通信，无商机也不能为低曝光查询佐证', async () => {
+  const set = SEO_GEO_OBJECT_SETS.find(s => s.name === 'ConfirmedBuyerPainSignals').set;
+  const intakeBranch = set.sets.find(s => s.left.query?.type === 'CommunicationIntake');
+  assert.equal(intakeBranch.op, 'difference');
+  assert.equal(intakeBranch.right.op, 'union');
+  const exclusion = intakeBranch.right.sets.find(s => s.path[0].link === 'commitments');
+  assert.deepEqual(exclusion.path.map(p => p.link), ['commitments', 'scopeEvidence', 'sourceIntake']);
+  assert.equal(exclusion.set.query.type, 'Project');
+  assert.equal(exclusion.set.query.filter.property, 'dataScope');
+  const query = 'synthetic quartz delivery arbitration';
+  for (const dataScope of ['client_confidential', 'executive_only']) {
+    assert.ok(exclusion.set.query.filter.values.includes(dataScope));
+    for (const qualified of [true, false]) {
+      const project = fixtureObject('Project', 'restricted', { dataScope });
+      const opp = fixtureObject('Opportunity', 'unrelated', { stage: 'qualified' });
+      const intakes = [1, 2].map(n => fixtureObject('CommunicationIntake', 'ci' + n, {
+        dataScope: 'project_restricted', triageState: 'signal_submitted', topicSummary: query,
+      }));
+      const evidence = intakes.map(ci => fixtureObject('Evidence', 'ev' + ci.ref.id, { kind: 'outreach_activity', notes: query }));
+      const commitments = intakes.map(ci => fixtureObject('Commitment', 'c' + ci.ref.id));
+      const links = { 'Project:restricted:commitments': commitments, 'Opportunity:unrelated:evidences': evidence };
+      intakes.forEach((ci, i) => {
+        links['CommunicationIntake:' + ci.ref.id + ':emittedEvidence'] = [evidence[i]];
+        links['Evidence:' + evidence[i].ref.id + ':confirmedCommitment'] = [commitments[i]];
+        links['Commitment:' + commitments[i].ref.id + ':project'] = [project];
+        links['Commitment:' + commitments[i].ref.id + ':scopeEvidence'] = [evidence[i]];
+        links['Evidence:' + evidence[i].ref.id + ':sourceIntake'] = [ci];
+      });
+      const objects = createMockObjectsGraph({ objectsByType: {
+        Project: [project], Opportunity: qualified ? [opp] : [], CommunicationIntake: intakes,
+      }, links });
+      let removed = [project];
+      for (const { link } of exclusion.path) removed = (await Promise.all(removed.map(o => objects.follow(o.ref, link)))).flat();
+      assert.deepEqual(removed, intakes);
+      const synth = await synthesizeIntentClusterPainSignals({}, { objects });
+      assert.equal(synth.scannedPainSignals, 0);
+      assert.deepEqual(synth.sourceRows, []);
+      assert.doesNotMatch(JSON.stringify(synth), /quartz/);
+      const row = await resolveIntentClusterRefreshRow({ ...zeroObservation, query, impressions: 1 }, { objects });
+      assert.equal(row.clusterEligible, false);
+      for (const link of ['commitments', 'scopeEvidence', 'sourceIntake', 'emittedEvidence', 'confirmedCommitment', 'project', 'originOpportunity']) {
+        const broken = { ...objects, linkedTargets(refs, name) {
+          if (name === link) throw new Error('read failure ' + name);
+          return objects.linkedTargets(refs, name);
+        } };
+        await assert.rejects(synthesizeIntentClusterPainSignals({}, { objects: broken }), /read failure/);
+      }
+      const incomplete = { ...objects, linkedTargets(refs, name) {
+        return name === 'emittedEvidence' ? new Map() : objects.linkedTargets(refs, name);
+      } };
+      await assert.rejects(synthesizeIntentClusterPainSignals({}, { objects: incomplete }), /Incomplete Ontology/);
+      // 单向读取也应足以触发排除。
+      for (const missing of ['commitments', 'emittedEvidence']) {
+        const partial = { ...objects, linkedTargets(refs, name) {
+          return name === missing ? new Map(refs.map(r => [r.id, []])) : objects.linkedTargets(refs, name);
+        } };
+        assert.equal((await synthesizeIntentClusterPainSignals({}, { objects: partial })).scannedPainSignals, 0);
+      }
+    }
+  }
+});
+
+test('国际号码、混合文字实名和别名不能进入候选或 GEO 摘要', async () => {
+  const text = '星云ABC 星云Ａｂｃ 远山 Ltd Amy IBM +442079460123 00442079460123 +44 (20) 7946-0123 alice@example.com enterprise approval governance workflow';
+  const cluster = fixtureObject('BuyerIntentCluster', 'existing', { locale: 'en', buyerQuestion: 'How to compare data lakes?' });
+  const objects = createMockObjectsGraph({ objectsByType: {
+    Organization: [fixtureObject('Organization', 'org', { name: '星云Abc', aliases: ['IBM'] })],
+    Project: [fixtureObject('Project', 'pr', { name: '远山Ltd' })],
+    Person: [fixtureObject('Person', 'person', { name: 'Amy' })],
+    CommunicationIntake: [1, 2].map(n => fixtureObject('CommunicationIntake', 'ci' + n, { triageState: 'signal_submitted', topicSummary: text })),
+    GeoCitationRun: [fixtureObject('GeoCitationRun', 'gap', { measurementStatus: 'measured', entityGapSummary: text })],
+    BuyerIntentCluster: [cluster],
+  }, links: { 'GeoCitationRun:gap:cluster': [cluster] } });
+  const synth = await synthesizeIntentClusterPainSignals({}, { objects });
+  const crm = synth.sourceRows.find(row => row.confirmationState === 'provisional');
+  const gsc = await resolveIntentClusterRefreshRow({ ...zeroObservation, query: text, impressions: 10 }, { objects });
+  for (const field of [crm.name, crm.buyerQuestion, ...crm.fanOutQueries, gsc.name, gsc.buyerQuestion,
+    ...gsc.fanOutQueries, synth.geoCitationGapUpdates[0].latestGeoCitationGapSummary]) {
+    assert.match(field, /governance/);
+    assert.doesNotMatch(field, /星云|远山|IBM|Amy|4420|7946|0123|alice|@/i);
+  }
+  for (const query of ['+442079460123', 'alice@example.com', 'identity@unknown', 'phone: unresolved', '星云ABC']) {
+    assert.equal(buildIntentCandidateCluster({ query, redactTerms: ['星云Abc'] }), null);
+  }
+});
+
+test('非主站来源分桶后保留原网址并命中隔离条件', async () => {
+  const canonical = 'https://www.mandonothing.com/a/';
+  const invalid = ['https://www.mandonothing.com:8443/a/', 'https://user@www.mandonothing.com/a/',
+    canonical + '?q=x', canonical + '#x', 'https://staging.mandonothing.com/a/', 'https://mandonothing.com/a/', 'http://www.mandonothing.com/a/'];
+  const result = await extractGscQueries({
+    gscConfigOverride: { siteUrl: canonical, gscProperty: 'sc-domain:mandonothing.com' },
+    tokenResolver: () => ({ ok: true, token: 'fixture' }),
+    fetcher: async () => Response.json({ rows: [canonical, ...invalid].map(url => ({
+      keys: ['query', url], impressions: url === canonical ? 1 : 100, clicks: 0, ctr: 0, position: 2,
+    })) }),
+  });
+  const step = SEO_GEO_PIPELINES.find(p => p.name === 'pipe-mdn-intent-cluster-refresh').definition.steps.find(s => s.id === 'quarantine_non_canonical_url');
+  assert.equal(step.onFalse, 'quarantine');
+  const accepted = new RegExp(step.predicate.pattern);
+  assert.equal(result.stats.highSignalQueries28d, 0);
+  for (const windowKind of ['7d', '28d']) {
+    const rows = result.rows.filter(r => r.windowKind === windowKind);
+    assert.deepEqual(rows.filter(r => accepted.test(r.url)).map(r => [r.url, r.impressions]), [[canonical, 1]]);
+    assert.deepEqual(rows.filter(r => !accepted.test(r.url)).map(r => r.url).sort(), [...invalid].sort());
+  }
+});
+
+test('两条索引路径只接受有效事务的 applied 状态，未确认不读旧簇、不写点', async () => {
+  for (const state of ['failed', 'cancelled', '404', 'pending', 'network', 'missing', 'blank', 'applied']) {
+    const id = state === 'missing' ? undefined : state === 'blank' ? ' ' : 'tx-check';
+    let queries = 0;
+    const fetcher = async url => {
+      if (url.endsWith('/get_pipeline_build')) return Response.json({ indexTxIds: id ? [id] : [] });
+      if (url.endsWith('/functions')) return Response.json({ sourceRows: [{ id: 'row' }] });
+      if (url.endsWith('/submit_stream_batch')) return Response.json({ id });
+      if (url.endsWith('/index_status')) {
+        if (state === 'network') throw new Error('offline');
+        if (state === '404') return new Response('', { status: 404 });
+        return Response.json({ id, state });
+      }
+      if (url.endsWith('/query')) { queries++; return Response.json({ items: [] }); }
+      throw new Error('unexpected write');
+    };
+    const opts = { gatewayUrl: 'http://fixture.invalid', token: 'fixture', fetcher, indexApplyTimeoutMs: 5 };
+    const gsc = await ingestIntentClusterTspSeries({ ...opts, buildId: 'build' });
+    const signal = await syncIntentClusterSignals(opts);
+    assert.equal(queries, state === 'applied' ? 1 : 0);
+    if (state === 'applied') {
+      assert.equal(gsc.status, 'no_points');
+      assert.equal(signal.status, 'ok');
+    } else {
+      for (const receipt of [gsc, signal]) {
+        assert.equal(receipt.status, ['failed', 'cancelled'].includes(state) ? 'error' : 'unconfirmed');
+        assert.ok(receipt.warning);
+        assert.equal(receipt.txId, id?.trim() || null);
+      }
+      assert.equal(gsc.pointsIngested, 0);
+      assert.ok(gsc.errors.length);
+    }
   }
 });

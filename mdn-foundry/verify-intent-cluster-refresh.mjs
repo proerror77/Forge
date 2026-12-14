@@ -319,7 +319,7 @@ try {
     id: 'org-mandonothing', name: 'ManDoNothing', orgRole: 'internal',
   });
   await act('RegisterOrganization', {
-    id: 'org-acme-secret', name: 'Acme Fintech Holdings', legalName: 'Acme Fintech Ltd', aliases: ['AcmeFin'], orgRole: 'client',
+    id: 'org-acme-secret', name: 'Acme Fintech Holdings', legalName: 'Acme Fintech Ltd', aliases: ['AcmeFin', '星云Abc'], orgRole: 'client',
   });
   await act('RegisterOrganization', {
     id: 'org-ibm-short', name: 'IBM', orgRole: 'client',
@@ -509,7 +509,7 @@ try {
     brandMentioned: false,
     websiteCited: false,
     citedUrls: [],
-    entityGapSummary: 'Amy at IBM noticed ChatGPT omitted mandonothing.com for topic B04 governance',
+    entityGapSummary: 'Amy at IBM 星云ABC +442079460123 alice@example.com noticed ChatGPT omitted mandonothing.com for topic B04 governance',
     rawAnswerRef: 'e2e://geo/measured-b04.txt',
     dedupeKey: 'e2e-measured-b04',
     cluster: ref('BuyerIntentCluster', 'intent-en-04'),
@@ -526,7 +526,7 @@ try {
     sourceId: 'min-safe-1',
     sourceVersion: 'v1',
     occurredAt: '2026-12-12T09:00:00Z',
-    notes: 'Alice Zhang from Acme Fintech Holdings (alice@acmefin.io, +86 13800138000, https://internal.acmefin.io/spec) needs enterprise agent approval workflow governance audit trail',
+    notes: 'Alice Zhang from Acme Fintech Holdings (alice@example.com, +86 13800138000, https://internal.acmefin.io/spec) needs enterprise agent approval workflow governance audit trail',
     opportunity: oppSafeRef,
   });
   await act('RecordEvidence', {
@@ -575,7 +575,7 @@ try {
         peerLabel: 'Alice Zhang',
         peerFingerprint: 'fp-alice-safe-1',
         classifierMode: 'deterministic_rule',
-        topicSummary: 'AcmeFin engineering team requires enterprise agent approval workflow governance audit trail before production rollout',
+        topicSummary: 'AcmeFin 星云ABC +442079460123 engineering team requires enterprise agent approval workflow governance audit trail before production rollout',
         dataScope: 'company_internal',
         sourceSystem: 'feishu_im',
         sourceId: 'im-safe-1',
@@ -686,34 +686,38 @@ try {
           return Response.json({
             rows: [
               // Tier 1 exact fanOut match (7d)
-              { keys: ['Enterprise Business Ontology vs RAG', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 15, clicks: 3, position: 4.2 },
+              { keys: ['Enterprise Business Ontology vs RAG', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 15, clicks: 3, ctr: 3 / 15, position: 4.2 },
               // Pure brand nav -> dropped by pipeline
-              { keys: ['mandonothing', 'https://www.mandonothing.com/'], impressions: 25, clicks: 18, position: 1.1 },
+              { keys: ['mandonothing', 'https://www.mandonothing.com/'], impressions: 25, clicks: 18, ctr: 18 / 25, position: 1.1 },
             ],
           });
         }
         return Response.json({
           rows: [
             // Tier 1 exact fanOut match (28d)
-            { keys: ['enterprise business ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 45, clicks: 8, position: 4.8 },
+            { keys: ['enterprise business ontology vs rag', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 45, clicks: 8, ctr: 8 / 45, position: 4.8 },
             // Tier 2 PrimaryPage path reverse-lookup on cluster1
-            { keys: ['enterprise knowledge graph operational layer', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 14, clicks: 2, position: 6.5 },
+            { keys: ['enterprise knowledge graph operational layer', 'https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 14, clicks: 2, ctr: 2 / 14, position: 6.5 },
             // Tier 3 same-locale semantic >= 0.86 match on cluster2 (on unrelated blog path!)
-            { keys: [nearSynQuery, 'https://www.mandonothing.com/blog/engineering-governance/'], impressions: 10, clicks: 2, position: 5.5 },
+            { keys: [nearSynQuery, 'https://www.mandonothing.com/blog/engineering-governance/'], impressions: 10, clicks: 2, ctr: 2 / 10, position: 5.5 },
             // Leaked /hyperframes/ path -> MUST enter native Foundry Quarantine!
-            { keys: ['hyperframes enterprise demo leak', 'https://www.mandonothing.com/hyperframes/enterprise-ontology/'], impressions: 12, clicks: 0, position: 18.0 },
+            { keys: ['hyperframes enterprise demo leak', 'https://www.mandonothing.com/hyperframes/enterprise-ontology/'], impressions: 12, clicks: 0, ctr: 0 / 12, position: 18.0 },
             // Unmatched high-signal EN query (28d impressions = 6 >= 3) -> provisional candidate
-            { keys: ['foundry style agent os pricing model', 'https://www.mandonothing.com/pricing/'], impressions: 6, clicks: 1, position: 9.2 },
+            { keys: ['foundry style agent os pricing model', 'https://www.mandonothing.com/pricing/'], impressions: 6, clicks: 1, ctr: 1 / 6, position: 9.2 },
             // Unmatched high-signal ZH query (28d impressions = 5 >= 3) -> provisional candidate
-            { keys: ['企业级 agent os 审批流 治理方案', 'https://www.mandonothing.com/zh/guides/agent-os/'], impressions: 5, clicks: 1, position: 8.0 },
+            { keys: ['企业级 agent os 审批流 治理方案', 'https://www.mandonothing.com/zh/guides/agent-os/'], impressions: 5, clicks: 1, ctr: 1 / 5, position: 8.0 },
             // Unmatched low-signal canonical query (impressions = 1) colliding with staging subdomain (impressions = 100)!
             // Staging MUST be quarantined and MUST NOT contaminate canonical query or promote it!
-            { keys: ['one off random search string', 'https://www.mandonothing.com/guides/staging-test/'], impressions: 1, clicks: 0, position: 45.0 },
-            { keys: ['one off random search string', 'https://staging.mandonothing.com/guides/staging-test/'], impressions: 100, clicks: 10, position: 2.0 },
+            { keys: ['one off random search string', 'https://www.mandonothing.com/guides/staging-test/'], impressions: 1, clicks: 0, ctr: 0 / 1, position: 45.0 },
+            ...['https://www.mandonothing.com:8443', 'https://user@www.mandonothing.com',
+              'https://www.mandonothing.com/guides/staging-test/?q=x', 'https://www.mandonothing.com/guides/staging-test/#x']
+              .map(url => ({ keys: ['one off random search string', url.includes('/guides/') ? url : url + '/guides/staging-test/'],
+                impressions: 100, clicks: 10, ctr: 0.1, position: 2 })),
+            { keys: ['one off random search string', 'https://staging.mandonothing.com/guides/staging-test/'], impressions: 100, clicks: 10, ctr: 10 / 100, position: 2.0 },
           ],
         });
       }
-      return Response.json({ rows: [{ keys: ['https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 45, clicks: 8, position: 4.8 }] });
+      return Response.json({ rows: [{ keys: ['https://www.mandonothing.com/guides/business-ontology-vs-rag/'], impressions: 45, clicks: 8, ctr: 8 / 45, position: 4.8 }] });
     }
     return Response.json({
       inspectionResult: { indexStatusResult: { verdict: 'PASS', coverageState: 'Submitted and indexed', lastCrawlTime: '2026-12-13T08:00:00Z' } },
@@ -739,7 +743,7 @@ try {
 
   assert.equal(extract1.gscQueries.status, 'measured');
   assert.equal(extract1.csvChanges.gscQueries.changed, true);
-  assert.equal(extract1.gscQueries.nonCanonicalHostRows, 1);
+  assert.equal(extract1.gscQueries.nonCanonicalHostRows, 5);
   const queriesCsvPath = join(csvDir, 'mdn_gsc_queries.csv');
   const queriesCsvText = readFileSync(queriesCsvPath, 'utf8');
   assert.equal(queriesCsvText.split('\n')[0], GSC_QUERIES_HEADERS.join(','));
@@ -757,7 +761,7 @@ try {
   // Verify native Quarantine caught BOTH /hyperframes/ AND staging.mandonothing.com!
   const quarantined = await svc('list_quarantined_rows', { buildId: triggeredIntent.buildId });
   const qItems = quarantined.items ?? [];
-  assert.equal(qItems.length, 2, `Expected 2 quarantined rows (/hyperframes/ + staging subdomain), got: ${JSON.stringify(qItems)}`);
+  assert.equal(qItems.length, 6, `Expected 6 quarantined rows (/hyperframes/ + noncanonical URLs), got: ${JSON.stringify(qItems)}`);
   assert.ok(qItems.every(q => q.reasonCode === 'quarantine_unknown_source'));
   assert.ok(qItems.some(q => JSON.stringify(q.rawRow).includes('/hyperframes/enterprise-ontology/')));
   assert.ok(qItems.some(q => JSON.stringify(q.rawRow).includes('staging.mandonothing.com')));
@@ -847,7 +851,9 @@ try {
     'Alice Zhang',
     'IBM',
     'Amy',
-    'alice@acmefin.io',
+    '星云',
+    '442079460123',
+    'alice@example.com',
     '13800138000',
     'internal.acmefin.io',
     'SOCIAL_JOB_LEADS_SECRET_MARKER',

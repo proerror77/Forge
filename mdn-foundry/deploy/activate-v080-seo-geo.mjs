@@ -329,7 +329,7 @@ export const SEO_GEO_PIPELINES = [
         {
           id: 'quarantine_non_canonical_url',
           kind: 'split',
-          predicate: { op: 'regex', field: 'url', pattern: '^https://(www\\.)?mandonothing\\.com/[^\\s?#]*$' },
+          predicate: { op: 'regex', field: 'url', pattern: '^https://www\\.mandonothing\\.com/[^\\s?#\\\\]*$' },
           onFalse: 'quarantine',
           reasonCode: 'quarantine_unknown_source',
           reasonDetail: 'GSC query URL is outside canonical mandonothing.com host or contains query/fragment noise',
@@ -791,15 +791,31 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
             },
           },
           right: {
-            op: 'traverse',
-            set: {
-              op: 'query',
-              query: {
-                type: 'Project',
-                filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+            op: 'union',
+            sets: [
+              {
+                op: 'traverse',
+                set: {
+                  op: 'query',
+                  query: {
+                    type: 'Project',
+                    filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+                  },
+                },
+                path: [{ link: 'originOpportunity' }, { link: 'communicationIntakes' }],
               },
-            },
-            path: [{ link: 'originOpportunity' }, { link: 'communicationIntakes' }],
+              {
+                op: 'traverse',
+                set: {
+                  op: 'query',
+                  query: {
+                    type: 'Project',
+                    filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+                  },
+                },
+                path: [{ link: 'commitments' }, { link: 'scopeEvidence' }, { link: 'sourceIntake' }],
+              },
+            ],
           },
         },
       ],

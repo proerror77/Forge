@@ -1138,7 +1138,7 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
         if (endpoint.includes('/searchAnalytics/query')) {
           const body = JSON.parse(init.body);
           if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
-            return Response.json({ rows: [{ keys: ['enterprise ontology platform', stagingUrl], impressions: 3, clicks: 0, position: 7 }] });
+            return Response.json({ rows: [{ keys: ['enterprise ontology platform', stagingUrl], impressions: 3, clicks: 0, ctr: 0 / 3, position: 7 }] });
           }
           return Response.json({ rows: [{ keys: [stagingUrl], impressions: 3, clicks: 0, position: 7 }] });
         }
@@ -1172,8 +1172,9 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
           const body = JSON.parse(init.body);
           return Response.json({ id: '55555555-5555-4555-8555-555555555501', pipelineId: body.pipelineId, state: 'succeeded' });
         }
+        if (endpoint.includes('/ontology/services/index_status')) return Response.json({ state: 'applied' });
         if (endpoint.includes('/ontology/services/get_pipeline_build')) {
-          return Response.json({ id: '55555555-5555-4555-8555-555555555501', indexTxIds: [] });
+          return Response.json({ id: '55555555-5555-4555-8555-555555555501', indexTxIds: ['tx-intent'] });
         }
         if (endpoint.includes('/ontology/functions')) {
           return Response.json({ scannedPainSignals: 0, provisionalCandidates: [], geoCitationGapUpdates: [], crmMatchedClusterUpdates: [], sourceRows: [] });
@@ -1485,6 +1486,8 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       return;
     }
 
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-intent'] }));
+    if (req.url === '/ontology/services/index_status') return res.end(JSON.stringify({ state: 'applied' }));
     if (req.url === '/ontology/services/run_pipeline') {
       buildSeq += 1;
       pipelineRunCalls.push(body);
@@ -1529,8 +1532,8 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
         return Response.json({
           rows: [
-            { keys: ['enterprise business ontology vs rag', pageHome], impressions: 42, clicks: 5, position: 3.5 },
-            { keys: ['leaked hyperframes query', pageHyper], impressions: 9, clicks: 0, position: 15.0 },
+            { keys: ['enterprise business ontology vs rag', pageHome], impressions: 42, clicks: 5, ctr: 5 / 42, position: 3.5 },
+            { keys: ['leaked hyperframes query', pageHyper], impressions: 9, clicks: 0, ctr: 0 / 9, position: 15.0 },
           ],
         });
       }
@@ -2333,6 +2336,8 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
       res.end(JSON.stringify({ id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(snapSeq).padStart(12, '0')}` }));
       return;
     }
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-intent'] }));
+    if (req.url === '/ontology/services/index_status') return res.end(JSON.stringify({ state: 'applied' }));
     if (req.url === '/ontology/services/run_pipeline') {
       buildSeq += 1;
       pipelineRunCalls.push(body);
@@ -2364,7 +2369,7 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
     if (s.includes('/searchAnalytics/query')) {
       const body = JSON.parse(init.body);
       if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
-        return Response.json({ rows: [{ keys: ['enterprise ontology platform', pageOnt], impressions: 20, clicks: 3, position: 4.2 }] });
+        return Response.json({ rows: [{ keys: ['enterprise ontology platform', pageOnt], impressions: 20, clicks: 3, ctr: 3 / 20, position: 4.2 }] });
       }
       return Response.json({ rows: [{ keys: [pageOnt], impressions: 20, clicks: 3, position: 4.2 }] });
     }

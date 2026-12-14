@@ -670,7 +670,13 @@ async function addEvidence(graph, id, name, kind, source) {
   return item.ref;
 }
 
-async function batchFollow(objects, items, linkName) {
+async function batchFollow(objects, items, linkName, strict = false) {
+  function checkedRows(rows) {
+    if (strict && (!Array.isArray(rows) || rows.some(item => !item?.ref?.id || !item.properties))) {
+      throw new Error(`Incomplete Ontology link read: ${linkName}`);
+    }
+    return rows ?? [];
+  }
   const result = new Map();
   if (!items.length) return result;
   const unique = dedupeRefs(items.map(item => item.ref ?? item));
@@ -679,14 +685,14 @@ async function batchFollow(objects, items, linkName) {
     if (map) {
       const values = [...map.values()];
       for (let i = 0; i < unique.length; i += 1) {
-        result.set(unique[i].id, values[i] ?? []);
+        result.set(unique[i].id, checkedRows(values[i]));
       }
       return result;
     }
   }
   const followed = await allOrSerial(unique.map(r => () => objects.follow(r, linkName)));
   for (let i = 0; i < unique.length; i += 1) {
-    result.set(unique[i].id, followed[i] ?? []);
+    result.set(unique[i].id, checkedRows(followed[i]));
   }
   return result;
 }
@@ -8986,6 +8992,7 @@ function makeSeoGeoSourceProjection(objectType, fieldMapping) {
 const INTENT_PII_PATTERNS = Object.freeze([
   /https?:\/\/\S+/gi,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  /(?:\+|\b00)\d(?:[\s().-]*\d){7,17}(?!\d)/g,
   /(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])/g,
   /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9-])/g,
   /\b(?:wxid_[A-Za-z0-9_-]+|ou_[A-Za-z0-9_-]+|oc_[A-Za-z0-9_-]+)\b/g,
@@ -9073,7 +9080,7 @@ export function cosineSimilarity(vecA, vecB) {
 
 export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 } = {}) {
   if (raw === null || raw === undefined) return '';
-  let text = String(raw).normalize('NFC');
+  let text = String(raw).normalize('NFKC').replace(/\s+/g, ' ');
   for (const re of INTENT_PII_PATTERNS) {
     text = text.replace(re, ' ');
   }
@@ -9084,22 +9091,19 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 }
   if (Array.isArray(redactTerms) && redactTerms.length > 0) {
     for (const term of redactTerms) {
       if (!term || typeof term !== 'string') continue;
-      const trimmed = term.normalize('NFC').trim();
-      if (!trimmed) continue;
-      const hasCjk = /[\u4e00-\u9fff]/.test(trimmed);
-      if (hasCjk) {
-        if (trimmed.length < 2 || INTENT_SAFE_CJK_DOMAIN_TERMS.has(trimmed)) continue;
-        text = text.split(trimmed).join(' ');
-      } else {
-        const lower = trimmed.toLowerCase();
-        if (trimmed.length < 2 || INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower)) continue;
-        const re = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(trimmed)}(?![A-Za-z0-9])`, 'gi');
-        text = text.replace(re, ' ');
-      }
+      const lower = term.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (lower.length < 2 || INTENT_SAFE_CJK_DOMAIN_TERMS.has(lower) ||
+          INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower)) continue;
+      const mixed = /\p{Script=Han}/u.test(lower);
+      const pattern = mixed ? [...lower.replace(/ /g, '')].map(escapeRegExp).join('\\s*')
+        : `(?<![A-Za-z0-9])${escapeRegExp(lower)}(?![A-Za-z0-9])`;
+      text = text.replace(new RegExp(pattern, 'giu'), ' ');
     }
   }
 
   text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // 无法确认已完整移除的联系方式或身份标识不能进入语义索引。
+  if (/@|\+\s*\d|(?:\d[\s().-]*){7}|\b(?:wxid|ou|oc)_|(?:微信|邮箱|电话|email|phone)\s*[:：]\s*\S/i.test(text)) return '';
   return maxLen > 0 ? text.slice(0, maxLen).trim() : text;
 }
 
@@ -9421,7 +9425,6 @@ export function matchQueryToIntentCluster({ query, normalizedQuery, locale, path
 export function buildIntentCandidateCluster({
   locale,
   query,
-  normalizedQuery,
   path = '',
   evidenceOrigin = 'gsc_query',
   searchVolumeStatus = 'unmeasured',
@@ -9432,8 +9435,9 @@ export function buildIntentCandidateCluster({
   redactTerms = [],
 }) {
   const normLocale = locale === 'zh' ? 'zh' : 'en';
-  const sanitizedLabel = sanitizeIntentSignalText(query, { redactTerms, maxLen: 200 }) || normalizeIntentQuery(query);
-  const normQ = normalizedQuery || normalizeIntentQuery(sanitizedLabel);
+  const sanitizedLabel = sanitizeIntentSignalText(query, { redactTerms, maxLen: 200 });
+  if (!sanitizedLabel) return null;
+  const normQ = normalizeIntentQuery(sanitizedLabel);
   const hash8 = createHash('sha256').update(`${normLocale}|${normQ}`).digest('hex').slice(0, 8);
   const id = `intent-cand-${normLocale}-${hash8}`;
   const clusterCode = `CAND-${normLocale.toUpperCase()}-${hash8.toUpperCase()}`;
@@ -9545,15 +9549,12 @@ function createEmptyMetricAccumulator() {
 function addObservationToAccumulator(acc, { windowKind, query, normalizedQuery, impressions, clicks, position, matchTier, crmPainSignalCount = 0 }) {
   acc.seq += 1;
   const bucket = windowKind === '7d' ? acc.w7 : acc.w28;
-  const impr = Number.isFinite(impressions) && impressions >= 0 ? impressions : 0;
-  const clk = Number.isFinite(clicks) && clicks >= 0 ? clicks : 0;
-  const pos = Number.isFinite(position) && position >= 1 ? position : 1;
   bucket.rows += 1;
-  bucket.impressions += impr;
-  bucket.clicks += clk;
-  bucket.posSum += pos * impr;
-  bucket.posWeight += impr;
-  bucket.posFallbackSum += pos;
+  bucket.impressions += impressions;
+  bucket.clicks += clicks;
+  bucket.posSum += position * impressions;
+  bucket.posWeight += impressions;
+  bucket.posFallbackSum += position;
   if (normalizedQuery) bucket.queries.add(normalizedQuery);
   if (query) acc.queriesToAppend.push(query);
   if (matchTier) acc.matchTiers.add(matchTier);
@@ -9577,18 +9578,14 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     () => objects.queryAll({ type: 'Project' }),
   ]);
 
+  const readLinks = (items, link) => batchFollow(objects, items, link, true);
   const redactTermsSet = new Set();
-  for (const org of organizations) {
-    const p = org?.properties ?? {};
-    if (org?.ref?.id === 'org-mandonothing' || p.orgRole === 'internal') continue;
+  for (const entity of [...organizations, ...persons, ...projects]) {
+    const p = entity.properties;
+    if (entity.ref.id === 'org-mandonothing' || entity.ref.id === 'person-sonic' || p.orgRole === 'internal') continue;
     for (const candidate of [p.name, p.legalName, ...(Array.isArray(p.aliases) ? p.aliases : []), ...(Array.isArray(p.mergedAliases) ? p.mergedAliases : [])]) {
       if (typeof candidate === 'string' && candidate.trim()) redactTermsSet.add(candidate.trim());
     }
-  }
-  for (const person of persons) {
-    const p = person?.properties ?? {};
-    if (person?.ref?.id === 'person-sonic') continue;
-    if (typeof p.name === 'string' && p.name.trim()) redactTermsSet.add(p.name.trim());
   }
   // Redact longest terms first so full company names are stripped before substrings
   const redactTerms = [...redactTermsSet].sort((a, b) => b.length - a.length || a.localeCompare(b));
@@ -9602,10 +9599,10 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   );
 
   const [primaryPageByClusterId, clusterByGeoRunId, evidencesByActiveOppId, originOppsByConfidentialProjectId] = await allOrSerial([
-    () => batchFollow(objects, clusters, 'primaryPage'),
-    () => batchFollow(objects, geoRuns, 'cluster'),
-    () => batchFollow(objects, activeOpportunities, 'evidences'),
-    () => batchFollow(objects, confidentialProjects, 'originOpportunity'),
+    () => readLinks(clusters, 'primaryPage'),
+    () => readLinks(geoRuns, 'cluster'),
+    () => readLinks(activeOpportunities, 'evidences'),
+    () => readLinks(confidentialProjects, 'originOpportunity'),
   ]);
 
   const confidentialOppIds = new Set();
@@ -9631,43 +9628,47 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     }
   }
 
-  // Defense-in-depth: exclude any Evidence originating from a client_confidential/executive_only
-  // CommunicationIntake or backing a Commitment on a client_confidential/executive_only Project.
-  const [evidenceSourceIntakesMap, evidenceCommitmentsMap] = safeEvidenceList.length
-    ? await allOrSerial([
-        () => batchFollow(objects, safeEvidenceList, 'sourceIntake'),
-        () => batchFollow(objects, safeEvidenceList, 'confirmedCommitment'),
-      ])
-    : [new Map(), new Map()];
-
-  const linkedCommitments = [];
-  const seenCommitmentIds = new Set();
-  for (const cmts of evidenceCommitmentsMap.values()) {
-    for (const cmt of cmts ?? []) {
-      if (cmt?.ref?.id && !seenCommitmentIds.has(cmt.ref.id)) {
-        seenCommitmentIds.add(cmt.ref.id);
-        linkedCommitments.push(cmt);
-      }
+  // 保密判定独立于活跃商机，双向检查，避免被排除的证据从原始通信重新进入。
+  const targets = map => [...map.values()].flat();
+  const ids = items => new Set(items.map(item => item.ref.id));
+  const [emitted, restrictedCommitments, originIntakes, matched] = await allOrSerial([
+    () => readLinks(commIntakes, 'emittedEvidence'),
+    () => readLinks(confidentialProjects, 'commitments'),
+    () => readLinks(targets(originOppsByConfidentialProjectId), 'communicationIntakes'),
+    () => readLinks(commIntakes, 'matchedOpportunity'),
+  ]);
+  const restrictedEvidence = await readLinks(targets(restrictedCommitments), 'scopeEvidence');
+  const allEvidence = [...safeEvidenceList, ...targets(emitted), ...targets(restrictedEvidence)];
+  const [evidenceSourceIntakesMap, evidenceCommitmentsMap] = await allOrSerial([
+    () => readLinks(allEvidence, 'sourceIntake'),
+    () => readLinks(allEvidence, 'confirmedCommitment'),
+  ]);
+  const projectsByCommitment = await readLinks(targets(evidenceCommitmentsMap), 'project');
+  const excludedEvidenceIds = ids(targets(restrictedEvidence));
+  const excludedIntakeIds = ids(targets(originIntakes));
+  for (const [id, commitments] of evidenceCommitmentsMap) {
+    if (commitments.some(c => projectsByCommitment.get(c.ref.id).some(pr =>
+      confidentialProjectIds.has(pr.ref.id) || INTENT_CONFIDENTIAL_SCOPES.has(pr.properties.dataScope)))) {
+      excludedEvidenceIds.add(id);
     }
   }
-  const commitmentProjectsMap = linkedCommitments.length
-    ? await batchFollow(objects, linkedCommitments, 'project')
-    : new Map();
-  const confidentialCommitmentIds = new Set();
-  for (const cmt of linkedCommitments) {
-    const projs = commitmentProjectsMap.get(cmt.ref.id) ?? [];
-    if (projs.some(pr => confidentialProjectIds.has(pr.ref.id))) {
-      confidentialCommitmentIds.add(cmt.ref.id);
-    }
+  for (const id of excludedEvidenceIds) {
+    for (const ci of evidenceSourceIntakesMap.get(id)) excludedIntakeIds.add(ci.ref.id);
+  }
+  for (const ci of commIntakes) {
+    const id = ci.ref.id;
+    if (INTENT_CONFIDENTIAL_SCOPES.has(ci.properties.dataScope) ||
+        confidentialOppIds.has(ci.properties.matchedOpportunityId) ||
+        matched.get(id).some(opp => confidentialOppIds.has(opp.ref.id)) ||
+        emitted.get(id).some(ev => excludedEvidenceIds.has(ev.ref.id))) excludedIntakeIds.add(id);
   }
 
   const rawPainSignals = [];
   const coveredIntakeIds = new Set();
   for (const ev of safeEvidenceList) {
     const linkedIntakes = evidenceSourceIntakesMap.get(ev.ref.id) ?? [];
-    if (linkedIntakes.some(ci => INTENT_CONFIDENTIAL_SCOPES.has(ci?.properties?.dataScope))) continue;
-    const linkedCmts = evidenceCommitmentsMap.get(ev.ref.id) ?? [];
-    if (linkedCmts.some(cmt => confidentialCommitmentIds.has(cmt.ref.id))) continue;
+    if (excludedEvidenceIds.has(ev.ref.id) || linkedIntakes.some(ci =>
+      excludedIntakeIds.has(ci.ref.id) || INTENT_CONFIDENTIAL_SCOPES.has(ci.properties.dataScope))) continue;
     const p = ev.properties ?? {};
     const text = String(p.notes ?? p.name ?? '').trim();
     if (!text) continue;
@@ -9688,20 +9689,15 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   const candidateIntakes = commIntakes.filter(intake => {
     const p = intake?.properties ?? {};
     return (
-      !coveredIntakeIds.has(intake?.ref?.id) &&
+      !excludedIntakeIds.has(intake.ref.id) && !coveredIntakeIds.has(intake.ref.id) &&
       INTENT_HIGH_SIGNAL_TRIAGE_STATES.has(p.triageState) &&
       p.sourceSystem !== 'social_job_leads' &&
       !INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope) &&
       !(p.matchedOpportunityId && confidentialOppIds.has(p.matchedOpportunityId))
     );
   });
-  const intakeOpportunitiesMap = candidateIntakes.length
-    ? await batchFollow(objects, candidateIntakes, 'matchedOpportunity')
-    : new Map();
 
   for (const intake of candidateIntakes) {
-    const linkedOpps = intakeOpportunitiesMap.get(intake.ref.id) ?? [];
-    if (linkedOpps.some(opp => confidentialOppIds.has(opp.ref.id))) continue;
     const p = intake?.properties ?? {};
     const text = String(p.topicSummary ?? '').trim();
     if (!text) continue;
@@ -9826,13 +9822,14 @@ function findMatchingCrmPainTheme(queryVec, queryTokens, locale, painThemes) {
 export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
   const state = await getIntentClusterRefreshState(context);
   const rawQuery = String(row.query ?? '').normalize('NFC').trim();
-  const normalizedQuery = normalizeIntentQuery(row.normalizedQuery ?? rawQuery);
   const locale = String(row.locale ?? '').trim().toLowerCase() === 'zh' ? 'zh' : 'en';
   const sourcePath = normalizeIntentPath(row.path ?? '/');
   const windowKind = String(row.windowKind ?? '28d').trim();
-  const impressions = Number(row.impressions);
-  const clicks = Number(row.clicks);
-  const position = Number(row.position);
+  const { impressions, clicks, position, ctr } = row;
+  if (![impressions, clicks, position, ctr].every(Number.isFinite) ||
+      impressions < 0 || clicks < 0 || position < 1 || ctr < 0 || ctr > 1) {
+    throw new Error('Invalid GSC query metrics');
+  }
   const sourceVersion = String(row.sourceVersion ?? 'gsc-queries:unknown').trim() || 'gsc-queries:unknown';
   const occurredAt = typeof row.occurredAt === 'string' && row.occurredAt.trim() ? row.occurredAt.trim() : undefined;
 
@@ -10010,6 +10007,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
     occurredAt,
     redactTerms: state.redactTerms,
   });
+  if (!candidate) return { clusterEligible: false, sourcePath, _mergeSeq: acc.seq };
   candidate.fanOutQueries = mergeFanOutQueries([], acc.queriesToAppend, INTENT_MAX_FAN_OUT_QUERIES);
 
   return {
@@ -10143,6 +10141,7 @@ export async function synthesizeIntentClusterPainSignals(
       occurredAt: theme.latestOccurredAt || effectiveNow,
       redactTerms: state.redactTerms,
     });
+    if (!cand) continue;
     const existingCand = state.clusterById.get(cand.id);
     if (existingCand) {
       // Never overwrite Action-owned fields or downgrade confirmed; emit only if fanOutQueries or GEO gap actually changed!
