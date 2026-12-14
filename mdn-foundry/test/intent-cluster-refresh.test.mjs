@@ -224,6 +224,7 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
   let gscQueryClicks = 5;
   let override = {};
   let unconfirmedBranch;
+  let build = { indexTxIds: ['tx-1'] };
   const clusterPoints = [];
   const existing = fixtureObject('BuyerIntentCluster', 'existing', {
     locale: 'en', fanOutQueries: ['enterprise business ontology'], confirmationState: 'confirmed',
@@ -236,12 +237,12 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
     const chunks = [];
     for await (const ch of req) chunks.push(ch);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-1'] }));
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify(build));
     if (req.url === '/ontology/services/index_status') {
       if (body.id === unconfirmedBranch) return res.writeHead(404).end();
       return res.end(JSON.stringify({ state: 'applied' }));
     }
-    if (req.url === '/ontology/functions' && unconfirmedBranch === 'signal') {
+    if (req.url === '/ontology/functions' && (unconfirmedBranch === 'signal' || build.emittedRows === 0)) {
       return res.end(JSON.stringify({ sourceRows: [{ id: 'signal-row' }] }));
     }
     if (req.url === '/ontology/services/submit_stream_batch') return res.end(JSON.stringify({ id: 'signal' }));
@@ -425,6 +426,18 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
     assert.equal(index.status, 'unconfirmed');
     assert.equal(index.txId, unconfirmedBranch);
     assert.ok(index.warning);
+    assert.deepEqual(clusterPoints, [0, 0]);
+  }
+
+  unconfirmedBranch = undefined;
+  for (const emittedRows of [0, 1]) {
+    build = { state: 'succeeded', emittedRows, indexTxIds: [] };
+    override = { impressions: 10 + emittedRows };
+    const receipt = await extractSeoGeoInputs({ ...baseOpts, now: t0 });
+    assert.equal(receipt.status, emittedRows ? 'ok_with_warnings' : 'ok');
+    assert.equal(receipt.clusterTspIngest.status, emittedRows ? 'unconfirmed' : 'no_points');
+    assert.equal(receipt.intentSignalSync.status, emittedRows ? 'skipped' : 'ok');
+    assert.equal(receipt.intentSignalSync.sourceRowsSubmitted, emittedRows ? 0 : 1);
     assert.deepEqual(clusterPoints, [0, 0]);
   }
 });
@@ -1664,4 +1677,158 @@ test('两条索引路径只接受有效事务的 applied 状态，未确认不�
       assert.ok(gsc.errors.length);
     }
   }
+});
+
+test('ApplyCrmSalesSignal 新建受限来源商机后，未匹配商机的通信也不能进入对象集或佐证查询', async () => {
+  const branches = SEO_GEO_OBJECT_SETS.find(s => s.name === 'ConfirmedBuyerPainSignals').set.sets;
+  const query = 'needs synthetic quartz customs arbitration workflow for bonded warehouse';
+  for (const dataScope of ['client_confidential', 'executive_only']) {
+    const opp = fixtureObject('Opportunity', 'opp-sales-x', { stage: 'won' });
+    const project = fixtureObject('Project', 'prj-x', { dataScope });
+    const intakes = [0, 1].map(i => fixtureObject('CommunicationIntake', 'ci-' + i, {
+      triageState: 'signal_submitted', dataScope: 'company_internal', topicSummary: query,
+    }));
+    const evidence = intakes.map((ci, i) => fixtureObject('Evidence', 'ev-sales-' + i, {
+      kind: 'outreach_activity', notes: query,
+    }));
+    const links = {
+      'Project:prj-x:originOpportunity': [opp],
+      'Opportunity:opp-sales-x:projects': [project],
+      'Opportunity:opp-sales-x:evidences': evidence,
+    };
+    intakes.forEach((ci, i) => {
+      links['CommunicationIntake:' + ci.ref.id + ':emittedEvidence'] = [evidence[i]];
+      links['Evidence:' + evidence[i].ref.id + ':sourceIntake'] = [ci];
+      links['Evidence:' + evidence[i].ref.id + ':opportunity'] = [opp];
+    });
+    const objects = createMockObjectsGraph({ objectsByType: {
+      Opportunity: [opp], Project: [project], CommunicationIntake: intakes, Evidence: evidence,
+    }, links });
+    const synth = await synthesizeIntentClusterPainSignals({}, { objects });
+    assert.equal(synth.scannedPainSignals, 0);
+    assert.deepEqual(synth.sourceRows, []);
+    const row = await resolveIntentClusterRefreshRow({ ...zeroObservation, query, impressions: 1 }, { objects });
+    assert.equal(row.clusterEligible, false);
+    const incomplete = { ...objects, linkedTargets(refs, name) {
+      return name === 'opportunity' ? new Map() : objects.linkedTargets(refs, name);
+    } };
+    await assert.rejects(synthesizeIntentClusterPainSignals({}, { objects: incomplete }), /Incomplete Ontology/);
+
+    // 直接沿对象集差集的路径求值，再验证通信匹配受限商机、证据另挂商机的反向情形。
+    async function excludedByOrigin(branch) {
+      assert.equal(branch.op, 'difference');
+      assert.equal(branch.right.op, 'union');
+      const removed = new Set();
+      for (const traversal of branch.right.sets) {
+        const { type, filter } = traversal.set.query;
+        assert.equal(type, 'Project');
+        assert.equal(filter.property, 'dataScope');
+        assert.ok(filter.values.includes(dataScope));
+        let targets = [project];
+        for (const { link } of traversal.path) targets = (await Promise.all(targets.map(o => objects.follow(o.ref, link)))).flat();
+        for (const item of targets) removed.add(item.ref.id);
+      }
+      return removed;
+    }
+    const intakeBranch = branches.find(s => s.left.query?.type === 'CommunicationIntake');
+    assert.deepEqual(await excludedByOrigin(intakeBranch), new Set(intakes.map(ci => ci.ref.id)));
+    links['Opportunity:opp-sales-x:communicationIntakes'] = intakes;
+    links['Opportunity:opp-sales-x:evidences'] = [];
+    assert.deepEqual(await excludedByOrigin(branches.find(s => s !== intakeBranch)), new Set(evidence.map(ev => ev.ref.id)));
+  }
+});
+
+test('分隔号码和即时通讯账号不能进入候选、搜索问句或 GEO 摘要', async () => {
+  for (const text of [
+    'call 020/7946/0123 about customs approval workflow',
+    'call 138–0013–8000 about customs approval workflow',
+    'call 138/0013/8000 about customs approval workflow',
+    'call 138_0013_8000 about customs approval workflow',
+    '微信号：zhang_san_88 想了解报关审批流程',
+    '微信号: zhang_san_88 想了解报关审批流程',
+    '加微信 zhang_san_88 了解报关审批流程',
+    'WeChat: zhang_san_88 wants customs approval workflow',
+    'VX：zhang_san_88 想了解报关审批流程',
+  ]) {
+    const cluster = fixtureObject('BuyerIntentCluster', 'existing', { locale: 'en', buyerQuestion: 'How to compare data lakes?' });
+    const objects = createMockObjectsGraph({ objectsByType: {
+      Opportunity: [fixtureObject('Opportunity', 'active', { stage: 'qualified' })],
+      GeoCitationRun: [fixtureObject('GeoCitationRun', 'gap', { measurementStatus: 'measured', entityGapSummary: text })],
+      BuyerIntentCluster: [cluster],
+    }, links: {
+      'GeoCitationRun:gap:cluster': [cluster],
+      'Opportunity:active:evidences': [1, 2].map(n => fixtureObject('Evidence', 'ev' + n, { kind: 'meeting_minutes', notes: text })),
+    } });
+    const synth = await synthesizeIntentClusterPainSignals({}, { objects });
+    const crm = synth.sourceRows.find(row => row.confirmationState === 'provisional');
+    const gsc = await resolveIntentClusterRefreshRow({ ...zeroObservation, query: text, impressions: 10 }, { objects });
+    for (const field of [sanitizeIntentSignalText(text), crm.name, crm.buyerQuestion, ...crm.fanOutQueries,
+      gsc.name, gsc.buyerQuestion, ...gsc.fanOutQueries, synth.geoCitationGapUpdates[0].latestGeoCitationGapSummary]) {
+      assert.doesNotMatch(field, /020|7946|0123|138|0013|8000|zhang_san_88/i, text);
+      assert.match(field, /approval|审批/);
+    }
+  }
+  for (const label of ['wx', 'WhatsApp', 'telegram id', 'LINE', '手机号', '电话号码', 'tel', 'mobile']) {
+    assert.equal(sanitizeIntentSignalText(label + ': zhang_san_88 报关审批'), '报关审批');
+  }
+  const normal = '2026-12-14 pipeline governance ISO 27001 GB/T 22239-2019';
+  assert.equal(sanitizeIntentSignalText(normal), normal);
+  assert.doesNotMatch(sanitizeIntentSignalText('call 2026-12-14 or 138．0013．8000'), /2026|0013/);
+});
+
+test('未登记的 peerLabel 只对本条通信及其发出的证据脱敏', async () => {
+  for (const label of ['外部联系人', '已过滤来源', '未知联系人', 'UNKNOWN', 'External Contact']) {
+    assert.equal(sanitizeIntentSignalText(label, { peerLabels: [label] }), label);
+  }
+  const text = 'Zhao Leiming asked for approval workflow governance in customs';
+  for (const useEvidence of [false, true]) {
+    const intakes = [0, 1].map(i => fixtureObject('CommunicationIntake', 'ci-peer-' + i, {
+      triageState: 'signal_submitted', dataScope: 'company_internal', peerLabel: 'Zhao Leiming', topicSummary: text,
+    }));
+    const links = {};
+    if (useEvidence) {
+      links['Opportunity:active:evidences'] = intakes.map((ci, i) => {
+        const ev = fixtureObject('Evidence', 'ev-peer-' + i, { kind: 'outreach_activity', notes: text });
+        links['Evidence:' + ev.ref.id + ':sourceIntake'] = [ci];
+        links['CommunicationIntake:' + ci.ref.id + ':emittedEvidence'] = [ev];
+        return ev;
+      });
+    }
+    const objects = createMockObjectsGraph({ objectsByType: {
+      CommunicationIntake: intakes, Opportunity: [fixtureObject('Opportunity', 'active', { stage: 'qualified' })],
+    }, links });
+    const synth = await synthesizeIntentClusterPainSignals({}, { objects });
+    assert.equal(synth.scannedPainSignals, 2);
+    assert.equal(synth.sourceRows.length, 1);
+    const [row] = synth.sourceRows;
+    for (const field of [row.name, row.buyerQuestion, ...row.fanOutQueries]) {
+      assert.doesNotMatch(field, /Zhao|Leiming/i);
+      assert.match(field, /approval workflow/);
+    }
+  }
+});
+
+test('仅已成功且明确零输出的构建可在无索引事务时正常结束', async () => {
+  for (const [build, expected] of [
+    [{ state: 'succeeded', emittedRows: 0, indexTxIds: [] }, 'no_points'],
+    [{ state: 'succeeded', emittedRows: 1, indexTxIds: [] }, 'unconfirmed'],
+    [{ state: 'failed', emittedRows: 0, indexTxIds: [] }, 'unconfirmed'],
+    [{ state: 'succeeded', emittedRows: 0 }, 'unconfirmed'],
+    [{ state: 'succeeded', emittedRows: 0, indexTxIds: [null] }, 'unconfirmed'],
+  ]) {
+    const calls = [];
+    const receipt = await ingestIntentClusterTspSeries({
+      gatewayUrl: 'http://fixture.invalid', token: 'fixture', buildId: 'build',
+      fetcher: async url => { calls.push(url); return Response.json(build); },
+    });
+    assert.deepEqual(calls, ['http://fixture.invalid/ontology/services/get_pipeline_build']);
+    assert.equal(receipt.status, expected);
+    assert.equal(receipt.errors.length, expected === 'no_points' ? 0 : 1);
+    assert.equal(receipt.pointsIngested, 0);
+  }
+});
+
+test('意图查询与扇出查询按 NFKC 去重', () => {
+  assert.equal(normalizeIntentQuery('ＩＢＭ  workﬂow'), 'ibm workflow');
+  assert.deepEqual(mergeFanOutQueries(['ＩＢＭ workﬂow'], ['ibm workflow', 'ＡＰＩ']), ['IBM workflow', 'API']);
 });

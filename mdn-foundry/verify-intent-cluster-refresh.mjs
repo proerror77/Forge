@@ -554,6 +554,30 @@ try {
     opportunity: oppSecretRef,
   });
 
+  const restrictedTopic = 'needs synthetic quartz customs arbitration workflow for bonded warehouse';
+  // Project 当前只接受 client_confidential，executive_only 由内存图回归覆盖。
+  const salesIntakes = [1, 2].map(i => ({
+    id: 'ci-sales-' + i,
+    name: 'Synthetic sales inquiry ' + i,
+    channel: 'feishu_im',
+    triageState: 'ingested',
+    relationshipClass: 'lead',
+    sellerSide: true,
+    actionableSales: true,
+    confidence: 95,
+    matchedOrganizationId: orgAcmeRef.id,
+    projectKey: 'synthetic-quartz',
+    peerLabel: 'External Contact',
+    peerFingerprint: 'fp-sales-' + i,
+    classifierMode: 'deterministic_rule',
+    topicSummary: restrictedTopic,
+    dataScope: 'company_internal',
+    sourceSystem: 'feishu_im',
+    sourceId: 'im-sales-' + i,
+    sourceVersion: 'v1',
+    occurredAt: '2026-12-13T08:12:00Z',
+  }));
+
   // Submit CommunicationIntakes via native CommIntakeSource index
   await svc('submit_index', {
     source: 'CommIntakeSource',
@@ -562,6 +586,7 @@ try {
     mode: 'batch',
     observedAt: '2026-12-13T08:15:00Z',
     rows: [
+      ...salesIntakes,
       {
         id: 'ci-safe-pain-1',
         name: 'Safe Signal Submitted Intake',
@@ -626,6 +651,52 @@ try {
     deleted: [],
   });
   await drainIndexing();
+
+  // 用真实动作形成仅经证据关联商机的通信，再由商机登记受限项目。
+  async function followRefs(object, link) {
+    const result = await svc('follow_links', { object, link });
+    return (Array.isArray(result) ? result : result.items).map(item => item.ref);
+  }
+  let originOpportunity;
+  for (const row of salesIntakes) {
+    const intake = ref('CommunicationIntake', row.id);
+    await act('TriageCommunicationIntake', { intake });
+    const emitted = await followRefs(intake, 'emittedEvidence');
+    assert.equal(emitted.length, 1);
+    const [evidence] = emitted;
+    assert.match(evidence.id, /^ev-sales-/);
+    await act('ApplyCrmSalesSignal', { evidence });
+    assert.equal((await readObj(intake.type, intake.id)).properties.triageState, 'signal_submitted');
+    assert.deepEqual(await followRefs(intake, 'matchedOpportunity'), []);
+    assert.deepEqual(await followRefs(evidence, 'sourceIntake'), [intake]);
+    const opportunities = await followRefs(evidence, 'opportunity');
+    assert.equal(opportunities.length, 1);
+    const [origin] = opportunities;
+    assert.match(origin.id, /^opp-sales-/);
+    if (originOpportunity) assert.deepEqual(origin, originOpportunity);
+    originOpportunity = origin;
+  }
+  const salesOpp = await readObj(originOpportunity.type, originOpportunity.id);
+  await act('AdvanceOpportunityStage', {
+    opportunity: originOpportunity, expectedRevision: salesOpp.revision, stage: 'won',
+  });
+  await act('RegisterProject', {
+    id: 'proj-sales-restricted', name: 'Restricted sales project', kind: 'client_delivery',
+    objective: 'Synthetic sales delivery', dataScope: 'client_confidential', businessOwnerOrg: orgAcmeRef,
+    primaryOwnerPerson: personSonicRef, originOpportunity,
+  });
+  assert.deepEqual(await followRefs(ref('Project', 'proj-sales-restricted'), 'originOpportunity'), [originOpportunity]);
+  const synth = await fnCall('SynthesizeIntentClusterPainSignals');
+  assert.equal(synth.scannedPainSignals, 2, '应只扫描两条安全信号');
+  assert.doesNotMatch(JSON.stringify(synth.sourceRows), /quartz/i);
+  const lowSignal = await fnCall('ResolveIntentClusterRefreshRow', {
+    query: restrictedTopic, locale: 'en', windowKind: '28d', impressions: 1, clicks: 0, ctr: 0, position: 2,
+  });
+  assert.equal(lowSignal.clusterEligible, false);
+  report.restrictedSalesSignals = {
+    scope: 'client_confidential', originOpportunity: originOpportunity.id, unmatchedIntakes: salesIntakes.length,
+    safeSignalsScanned: synth.scannedPainSignals, lowImpressionEligible: lowSignal.clusterEligible,
+  };
 
   // 5. Provision & verify ConfirmedBuyerPainSignals native dynamic Object Set (idempotent + exact membership!)
   const setsRun1 = await ensureSeoGeoObjectSets(svc);
@@ -860,6 +931,7 @@ try {
     'CONFIDENTIAL_NDA_PROJECT_SECRET_MARKER',
     'ARCHIVED_NOISE_SPAM_MARKER',
     'CLIENT_CONFIDENTIAL_INTAKE_MARKER',
+    'quartz',
     '/hyperframes/',
     'staging.mandonothing.com',
   ]) {

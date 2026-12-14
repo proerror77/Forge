@@ -640,6 +640,20 @@ export const SEO_GEO_CHANGE_SUBSCRIPTION = Object.freeze({
   types: Object.freeze(['DistributionAsset', 'GrowthHypothesis', 'WebPage']),
 });
 
+function restrictedProjectTraversal(...links) {
+  return {
+    op: 'traverse',
+    set: {
+      op: 'query',
+      query: {
+        type: 'Project',
+        filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+      },
+    },
+    path: links.map(link => ({ link })),
+  };
+}
+
 export const SEO_GEO_OBJECT_SETS = Object.freeze([
   {
     name: 'ActiveGrowthHypotheses',
@@ -718,17 +732,7 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
                         },
                       },
                     },
-                    right: {
-                      op: 'traverse',
-                      set: {
-                        op: 'query',
-                        query: {
-                          type: 'Project',
-                          filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
-                        },
-                      },
-                      path: [{ link: 'originOpportunity' }],
-                    },
+                    right: restrictedProjectTraversal('originOpportunity'),
                   },
                   path: [{ link: 'evidences' }],
                 },
@@ -760,15 +764,11 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
             },
           },
           right: {
-            op: 'traverse',
-            set: {
-              op: 'query',
-              query: {
-                type: 'Project',
-                filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
-              },
-            },
-            path: [{ link: 'commitments' }, { link: 'scopeEvidence' }],
+            op: 'union',
+            sets: [
+              restrictedProjectTraversal('commitments', 'scopeEvidence'),
+              restrictedProjectTraversal('originOpportunity', 'communicationIntakes', 'emittedEvidence'),
+            ],
           },
         },
         {
@@ -793,28 +793,9 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
           right: {
             op: 'union',
             sets: [
-              {
-                op: 'traverse',
-                set: {
-                  op: 'query',
-                  query: {
-                    type: 'Project',
-                    filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
-                  },
-                },
-                path: [{ link: 'originOpportunity' }, { link: 'communicationIntakes' }],
-              },
-              {
-                op: 'traverse',
-                set: {
-                  op: 'query',
-                  query: {
-                    type: 'Project',
-                    filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
-                  },
-                },
-                path: [{ link: 'commitments' }, { link: 'scopeEvidence' }, { link: 'sourceIntake' }],
-              },
+              restrictedProjectTraversal('originOpportunity', 'communicationIntakes'),
+              restrictedProjectTraversal('originOpportunity', 'evidences', 'sourceIntake'),
+              restrictedProjectTraversal('commitments', 'scopeEvidence', 'sourceIntake'),
             ],
           },
         },

@@ -2078,7 +2078,7 @@ export async function ingestIntentClusterTspSeries({
 
   const base = gatewayUrl.replace(/\/+$/, '');
 
-  let txIds;
+  let build;
   if (buildId) {
     try {
       const buildRes = await fetcher(`${base}/ontology/services/get_pipeline_build`, {
@@ -2087,10 +2087,15 @@ export async function ingestIntentClusterTspSeries({
         body: JSON.stringify({ buildId }),
         signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
       });
-      if (buildRes.ok) txIds = (await buildRes.json())?.indexTxIds;
+      if (buildRes.ok) build = await buildRes.json();
     } catch {
       // 没有可核验的事务，禁止读取旧簇并写入时间序列。
     }
+  }
+  const txIds = build?.indexTxIds;
+  // 成功且明确未输出行的构建无需索引，也不能回读旧簇写点。
+  if (build?.state === 'succeeded' && build.emittedRows === 0 && Array.isArray(txIds) && txIds.length === 0) {
+    return noClusterPoints({ status: 'no_points', txIds, txId: null, warning: null });
   }
   const receipt = await confirmIntentIndex({
     gatewayUrl: base, token, txIds, fetcher, timeoutMs, maxWaitMs: indexApplyTimeoutMs,

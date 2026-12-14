@@ -8989,12 +8989,20 @@ function makeSeoGeoSourceProjection(objectType, fieldMapping) {
 // Item #176 Phase 2: Native pipe-mdn-intent-cluster-refresh (Contracts B & C)
 // ---------------------------------------------------------------------------
 
+const INTENT_CONTACT = /(?:微信号?|加微信|手机号?|电话号码?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile))(?:\s*(?:号|id))?\s*[:：]?\s*[A-Za-z0-9_+-]{5,}/i;
+const INTENT_GENERIC_PEERS = new Set(['外部联系人', '已过滤来源', '未知联系人', 'unknown', 'external contact']);
+
+function normalizeIntentText(value) {
+  return String(value ?? '').normalize('NFKC').replace(/[\u2010-\u2015\u2212\uFF0D]/g, '-').replace(/\s+/g, ' ').trim();
+}
+
 const INTENT_PII_PATTERNS = Object.freeze([
   /https?:\/\/\S+/gi,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
-  /(?:\+|\b00)\d(?:[\s().-]*\d){7,17}(?!\d)/g,
+  /(?:\+|\b00)\d(?:[\s().\-/_．]*\d){7,17}(?!\d)/g,
   /(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])/g,
-  /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?)?\d{3,4}[\s.-]\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9-])/g,
+  /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s().\-/_．]?)?(?:\(\d{2,4}\)[\s().\-/_．]?)?\d{3,4}[\s().\-/_．]\d{3,4}[\s().\-/_．]\d{3,4}(?![A-Za-z0-9-])/g,
+  new RegExp(INTENT_CONTACT.source, 'gi'),
   /\b(?:wxid_[A-Za-z0-9_-]+|ou_[A-Za-z0-9_-]+|oc_[A-Za-z0-9_-]+)\b/g,
   /\b(?:sk-[A-Za-z0-9_-]{16,}|mdn_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
   /(?<![\d])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\d])/g,
@@ -9041,7 +9049,7 @@ const INTENT_SAFE_CJK_DOMAIN_TERMS = new Set([
 const INTENT_CACHE_BY_GRAPH = new WeakMap();
 
 export function normalizeIntentQuery(raw) {
-  return String(raw ?? '').normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
+  return String(raw ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 function normalizeIntentPath(raw) {
@@ -9078,9 +9086,9 @@ export function cosineSimilarity(vecA, vecB) {
   return dot / Math.sqrt(normA * normB);
 }
 
-export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 } = {}) {
+export function sanitizeIntentSignalText(raw, { redactTerms = [], peerLabels = [], maxLen = 400 } = {}) {
   if (raw === null || raw === undefined) return '';
-  let text = String(raw).normalize('NFKC').replace(/\s+/g, ' ');
+  let text = normalizeIntentText(raw);
   for (const re of INTENT_PII_PATTERNS) {
     text = text.replace(re, ' ');
   }
@@ -9088,12 +9096,18 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 }
   text = text.replace(/\b(?:client_confidential|executive_only)\b/gi, ' ');
   text = text.replace(/\[(?:AIP|会后跟进|机密|内部)[^\]]*\]/gi, ' ');
 
-  if (Array.isArray(redactTerms) && redactTerms.length > 0) {
-    for (const term of redactTerms) {
+  // 对端名称仅用于本条信号。先移除完整名称，避免登记别名先截断姓名。
+  const peers = new Set(peerLabels.filter(label => typeof label === 'string')
+    .map(label => normalizeIntentText(label).toLowerCase())
+    .filter(label => label && !INTENT_GENERIC_PEERS.has(label)));
+  const terms = Array.isArray(redactTerms) ? redactTerms : [];
+  const ordered = peers.size ? [...peers, ...terms].sort((a, b) => b?.length - a?.length) : terms;
+  if (ordered.length) {
+    for (const term of ordered) {
       if (!term || typeof term !== 'string') continue;
-      const lower = term.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
-      if (lower.length < 2 || INTENT_SAFE_CJK_DOMAIN_TERMS.has(lower) ||
-          INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower)) continue;
+      const lower = normalizeIntentText(term).toLowerCase();
+      if (!peers.has(lower) && (lower.length < 2 || INTENT_SAFE_CJK_DOMAIN_TERMS.has(lower) ||
+          INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower))) continue;
       const mixed = /\p{Script=Han}/u.test(lower);
       const pattern = mixed ? [...lower.replace(/ /g, '')].map(escapeRegExp).join('\\s*')
         : `(?<![A-Za-z0-9])${escapeRegExp(lower)}(?![A-Za-z0-9])`;
@@ -9103,7 +9117,12 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], maxLen = 400 }
 
   text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   // 无法确认已完整移除的联系方式或身份标识不能进入语义索引。
-  if (/@|\+\s*\d|(?:\d[\s().-]*){7}|\b(?:wxid|ou|oc)_|(?:微信|邮箱|电话|email|phone)\s*[:：]\s*\S/i.test(text)) return '';
+  if (INTENT_CONTACT.test(text) || /@|\+\s*\d|\b(?:wxid|ou|oc)_|(?:微信|邮箱|电话|email|phone)\s*[:：]\s*\S/i.test(text)) return '';
+  // 仅在号码检查中豁免独立日期和带前缀的标准号，联系方式上下文仍从严检查。
+  const numericCheck = /(?:\b(?:call|tel|mobile|phone|fax|whatsapp)\b|电话|手机|联系)/i.test(text) ? text :
+    text.replace(/\b(?:ISO(?:\/IEC)?|GB(?:\/T)?)\s+\d{3,6}[-:]\d{4}\b(?![\s().\-/_．]*\d)/gi, ' ')
+      .replace(/(?<!\d[\s().\-/_．]*)\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b(?![\s().\-/_．]*\d)/g, ' ');
+  if (/(?:\d[\s().\-/_．]*){7}/.test(numericCheck)) return '';
   return maxLen > 0 ? text.slice(0, maxLen).trim() : text;
 }
 
@@ -9167,7 +9186,7 @@ export function mergeFanOutQueries(existingQueries = [], additions = [], maxItem
   const result = [];
   const seen = new Set();
   for (const raw of existingQueries) {
-    const cleaned = String(raw ?? '').normalize('NFC').trim().slice(0, 500);
+    const cleaned = String(raw ?? '').normalize('NFKC').trim().slice(0, 500);
     if (!cleaned) continue;
     const key = normalizeIntentQuery(cleaned);
     if (seen.has(key)) continue;
@@ -9176,7 +9195,7 @@ export function mergeFanOutQueries(existingQueries = [], additions = [], maxItem
     if (result.length >= maxItems) return result;
   }
   for (const raw of additions) {
-    const cleaned = String(raw ?? '').normalize('NFC').trim().slice(0, 500);
+    const cleaned = String(raw ?? '').normalize('NFKC').trim().slice(0, 500);
     if (!cleaned) continue;
     const key = normalizeIntentQuery(cleaned);
     if (seen.has(key)) continue;
@@ -9212,7 +9231,7 @@ export function extractSanitizedPainThemes(
     if (INTENT_CONFIDENTIAL_SCOPES.has(sig.dataScope)) continue;
     const rawText = String(sig.text ?? '').trim();
     if (!rawText || isProbablyJsonBlob(rawText)) continue;
-    const sanitized = sanitizeIntentSignalText(rawText, { redactTerms, maxLen: 240 });
+    const sanitized = sanitizeIntentSignalText(rawText, { redactTerms, peerLabels: sig.peerLabels, maxLen: 240 });
     if (sanitized.length < 4) continue;
     const normalized = normalizeIntentQuery(sanitized);
     const tokens = extractTopicTokens(normalized);
@@ -9639,13 +9658,18 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   ]);
   const restrictedEvidence = await readLinks(targets(restrictedCommitments), 'scopeEvidence');
   const allEvidence = [...safeEvidenceList, ...targets(emitted), ...targets(restrictedEvidence)];
-  const [evidenceSourceIntakesMap, evidenceCommitmentsMap] = await allOrSerial([
+  const [evidenceSourceIntakesMap, evidenceCommitmentsMap, evidenceOpportunities] = await allOrSerial([
     () => readLinks(allEvidence, 'sourceIntake'),
     () => readLinks(allEvidence, 'confirmedCommitment'),
+    () => readLinks(allEvidence, 'opportunity'),
   ]);
   const projectsByCommitment = await readLinks(targets(evidenceCommitmentsMap), 'project');
   const excludedEvidenceIds = ids(targets(restrictedEvidence));
   const excludedIntakeIds = ids(targets(originIntakes));
+  // ApplyCrmSalesSignal 新建商机时只链接证据，不回填通信的 matchedOpportunity。
+  for (const [id, opps] of evidenceOpportunities) {
+    if (opps.some(opp => confidentialOppIds.has(opp.ref.id))) excludedEvidenceIds.add(id);
+  }
   for (const [id, commitments] of evidenceCommitmentsMap) {
     if (commitments.some(c => projectsByCommitment.get(c.ref.id).some(pr =>
       confidentialProjectIds.has(pr.ref.id) || INTENT_CONFIDENTIAL_SCOPES.has(pr.properties.dataScope)))) {
@@ -9679,6 +9703,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     rawPainSignals.push({
       signalId: ev.ref.id,
       signalType: 'evidence',
+      peerLabels: linkedIntakes.map(ci => ci.properties.peerLabel),
       text,
       sourceSystem: p.sourceSystem ?? '',
       dataScope: p.dataScope ?? 'company_internal',
@@ -9704,6 +9729,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     rawPainSignals.push({
       signalId: intake.ref.id,
       signalType: 'communication_intake',
+      peerLabels: [p.peerLabel],
       text,
       sourceSystem: p.sourceSystem ?? '',
       dataScope: p.dataScope ?? 'company_internal',
