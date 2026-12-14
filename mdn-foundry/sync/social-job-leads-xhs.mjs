@@ -21,6 +21,11 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
+function requestSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
 export const DEFAULT_XHS_BIN = process.env.XHS_BIN?.trim() || '/Users/proerror/.local/bin/xhs';
 export const DEFAULT_XHS_QUERIES = [
   'AI 创业 招聘',
@@ -32,6 +37,33 @@ export const DEFAULT_XHS_QUERIES = [
   'Forward Deployed Engineer 招聘',
   'AI 产品 早期 招聘',
 ];
+
+const shanghaiDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+export function xhsShanghaiDate(dateInput = new Date()) {
+  return shanghaiDate.format(new Date(dateInput));
+}
+
+export function selectXhsDailyRotationQueries(dateInput) {
+  const offset = Number(xhsShanghaiDate(dateInput).slice(-2)) % 2 ? 0 : 4;
+  const queries = DEFAULT_XHS_QUERIES.slice(offset, offset + 4);
+  if (queries.length !== 4) throw new Error('小红书轮换词配置错误');
+  return queries;
+}
+
+export function resolveXhsSourceAgentQueries({ dateInput, queries, maxQueries = 4 } = {}) {
+  const cap = Number.isInteger(maxQueries) ? Math.min(5, Math.max(1, maxQueries)) : 4;
+  return (queries ?? selectXhsDailyRotationQueries(dateInput)).slice(0, cap);
+}
+
+export function classifyFailClosedWireCode(reason) {
+  const text = String(reason ?? '');
+  if (/captcha|verification_required|verify.?slider|need.?verify|安全验证|人机验证|滑块|\b461\b/i.test(text)) return 'captcha_required';
+  if (/not_authenticated|session.?expired|no.?cookie|请先?登录|未登录|登录已过期/i.test(text)) return 'not_authenticated';
+  return 'rate_limited_risk';
+}
 
 export function resolveDefaultXhsQueries(envValue = process.env.MDN_XHS_QUERIES) {
   if (typeof envValue === 'string' && envValue.trim()) {
@@ -97,7 +129,7 @@ const FAIL_CLOSED_ERROR_CODES = new Set([
 ]);
 
 const FAIL_CLOSED_TEXT_RE =
-  /not_authenticated|verification_required|ip_blocked|session.?expired|no.?cookie|captcha|verify.?slider|need.?verify|rate.?limit|too many requests|\b429\b|\b461\b|\b471\b|访问受限|安全验证|人机验证|滑块|风控|频次过[高快]|操作(?:太|过于)频繁|请先?登录|未登录|登录已过期|异常访问/i;
+  /risk_control|signature_error|not_authenticated|verification_required|ip_blocked|session.?expired|no.?cookie|captcha|verify.?slider|need.?verify|rate.?limit|too many requests|\b429\b|\b461\b|\b471\b|访问受限|安全验证|人机验证|滑块|风控|频次过[高快]|操作(?:太|过于)频繁|请先?登录|未登录|登录已过期|异常访问/i;
 
 // Obvious spam, training bootcamps, paid courses, and clickbait pre-filters
 const SPAM_OR_BOOTCAMP_PATTERNS = [
@@ -310,7 +342,7 @@ export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stder
 
   const combined = `${errorCode ?? ''} ${errorMessage ?? ''} ${stderr ?? ''} ${stdout ?? ''}`;
   const match = combined.match(FAIL_CLOSED_TEXT_RE);
-  if (match && (ok === false || (exitCode !== undefined && exitCode !== 0) || !ok)) {
+  if (match && (!ok || (exitCode !== undefined && exitCode !== 0) || FAIL_CLOSED_TEXT_RE.test(errorMessage || stderr))) {
     return {
       failClosed: true,
       code: code || 'risk_or_rate_limit',
@@ -501,6 +533,8 @@ export async function prepareCarouselImagesForVision(
   {
     maxImages = MAX_IMAGES_PER_NOTE_DEFAULT,
     fetchImpl = fetch,
+    signal,
+    requireComplete = false,
     execFileImpl = execFileAsync,
     platform = process.platform,
     sipsBin = '/usr/bin/sips',
@@ -523,10 +557,11 @@ export async function prepareCarouselImagesForVision(
         const res = await fetchImpl(url, {
           method: 'GET',
           redirect: 'follow',
-          signal: AbortSignal.timeout(15_000),
+          signal: requestSignal(signal, 15_000),
           headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
         });
         if (!res.ok) {
+          if (requireComplete && [429, 461, 471].includes(res.status)) throw new Error('HTTP ' + res.status);
           warnings.push(`Image #${idx + 1} download HTTP ${res.status}`);
           continue;
         }
@@ -548,7 +583,7 @@ export async function prepareCarouselImagesForVision(
             await execFileImpl(
               sipsBin,
               ['-Z', '1400', '-s', 'format', 'jpeg', '-s', 'formatOptions', '80', inPath, '--out', outPath],
-              { timeout: 15_000 },
+              { timeout: 15_000, signal },
             );
             const converted = await readFile(outPath);
             if (converted.length > 0 && converted.length <= MAX_SINGLE_IMAGE_RAW_BYTES) {
@@ -556,6 +591,7 @@ export async function prepareCarouselImagesForVision(
               mime = 'image/jpeg';
             }
           } catch {
+            signal?.throwIfAborted();
             // Keep original bytes if sips cannot process this format
           }
         }
@@ -568,6 +604,8 @@ export async function prepareCarouselImagesForVision(
         totalBytes += buf.length;
         dataUrls.push(`data:${mime};base64,${buf.toString('base64')}`);
       } catch (err) {
+        signal?.throwIfAborted();
+        if (requireComplete && detectXhsFailClosed({ errorCode: err?.code, errorMessage: String(err) }).failClosed) throw err;
         warnings.push(`Image #${idx + 1} fetch error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -719,6 +757,7 @@ export async function extractXhsLeadWithVision({
   query = '',
   visionConfig = resolveVisionConfig(),
   fetchImpl = fetch,
+  signal,
   timeoutMs = 120_000,
 } = {}) {
   if (!visionConfig?.apiKey) {
@@ -742,7 +781,7 @@ export async function extractXhsLeadWithVision({
       'content-type': 'application/json',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: requestSignal(signal, timeoutMs),
   });
 
   const rawText = await res.text();
@@ -859,17 +898,23 @@ export function normalizeVisionExtraction(raw, { note = {}, topComments = [], qu
 /**
  * Default runner invoking local `xhs` CLI strictly for read-only subcommands.
  */
-async function defaultRunXhsCli(args, { xhsBin = DEFAULT_XHS_BIN, timeoutMs = 30_000 } = {}) {
+async function defaultRunXhsCli(args, { xhsBin = DEFAULT_XHS_BIN, timeoutMs = 30_000, signal } = {}) {
   const ALLOWED_SUBCOMMANDS = new Set(['search', 'read', 'comments', 'status']);
   if (!ALLOWED_SUBCOMMANDS.has(args[0])) {
     throw new Error(`Refused non-read-only xhs subcommand: ${args[0]}`);
   }
   try {
     const { stdout, stderr } = await execFileAsync(xhsBin, args, {
+      signal,
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
     });
-    const parsed = JSON.parse(String(stdout || '{}'));
+    let parsed;
+    try {
+      parsed = JSON.parse(stdout);
+    } catch {
+      return { ok: false, stdout, stderr, errorMessage: '小红书返回格式无效' };
+    }
     return {
       exitCode: 0,
       ok: parsed?.ok !== false,
@@ -985,7 +1030,28 @@ export async function collectXhsLeads({
   fetchImpl = fetch,
   sleepFn = delay,
   randomFn = Math.random,
+  signal,
+  deadlineAtMs,
+  requireComplete = false,
 } = {}) {
+  if (deadlineAtMs != null) {
+    const remaining = deadlineAtMs - Date.now();
+    if (remaining <= 0) throw new DOMException('采集超时', 'TimeoutError');
+    signal = requestSignal(signal, remaining);
+  }
+  signal?.throwIfAborted();
+
+  async function runReadOnly(args) {
+    signal?.throwIfAborted();
+    const result = await runXhsCli(args, { xhsBin, signal });
+    signal?.throwIfAborted();
+    if (requireComplete && !detectXhsFailClosed(result).failClosed &&
+        (!result.ok || (args[0] === 'search' && !Array.isArray(result.data?.items)))) {
+      throw new Error('小红书读取不完整');
+    }
+    return result;
+  }
+
   const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
   const cutoffMs = refDate.getTime() - Math.max(1, Number(windowDays) || DEFAULT_WINDOW_DAYS) * 86_400_000;
 
@@ -1035,7 +1101,7 @@ export async function collectXhsLeads({
       return;
     }
     const ms = computePoliteDelayMs(randomFn);
-    await sleepFn(ms);
+    await sleepFn(ms, undefined, { signal });
   }
 
   for (const query of boundedQueries) {
@@ -1043,7 +1109,7 @@ export async function collectXhsLeads({
 
     await politePause();
     queriesExecuted += 1;
-    const searchRes = await runXhsCli(['search', query, '--json'], { xhsBin });
+    const searchRes = await runReadOnly(['search', query, '--json']);
     const searchGuard = detectXhsFailClosed(searchRes);
     if (searchGuard.failClosed) {
       failClosed = true;
@@ -1075,7 +1141,7 @@ export async function collectXhsLeads({
       await politePause();
       const readArgs = ['read', item.noteId, '--json'];
       if (item.xsecToken) readArgs.splice(2, 0, '--xsec-token', item.xsecToken);
-      const readRes = await runXhsCli(readArgs, { xhsBin });
+      const readRes = await runReadOnly(readArgs);
       notesRead += 1;
       readForQuery += 1;
 
@@ -1092,6 +1158,7 @@ export async function collectXhsLeads({
       }
 
       const detail = unwrapNoteDetail(readRes.data);
+      if (!detail && requireComplete) throw new Error('笔记读取不完整');
       if (!detail) continue;
 
       const noteObj = {
@@ -1129,7 +1196,7 @@ export async function collectXhsLeads({
         await politePause();
         const commentArgs = ['comments', noteObj.noteId, '--json'];
         if (item.xsecToken) commentArgs.splice(2, 0, '--xsec-token', item.xsecToken);
-        const commentRes = await runXhsCli(commentArgs, { xhsBin });
+        const commentRes = await runReadOnly(commentArgs);
         commentsFetched += 1;
 
         const commentGuard = detectXhsFailClosed(commentRes);
@@ -1137,6 +1204,7 @@ export async function collectXhsLeads({
           failClosed = true;
           stoppedReason = commentGuard.reason;
           warnings.push(`XHS fail-closed stop during comments(${noteObj.noteId}): ${commentGuard.reason}`);
+          break;
         } else if (commentRes.ok) {
           topComments = unwrapTopComments(commentRes.data, 10);
         }
@@ -1161,7 +1229,7 @@ export async function collectXhsLeads({
         }
       } else if (!skipVision) {
         try {
-          const imgRes = await imageLoader(imageUrls, { maxImages: boundedMaxImages, fetchImpl });
+          const imgRes = await imageLoader(imageUrls, { maxImages: boundedMaxImages, fetchImpl, signal, requireComplete });
           for (const w of imgRes.warnings ?? []) warnings.push(`XHS img(${noteObj.noteId}): ${w}`);
           imagesSent = imgRes.dataUrls.length;
           visionImagesSent += imagesSent;
@@ -1173,10 +1241,13 @@ export async function collectXhsLeads({
             query,
             visionConfig,
             fetchImpl,
+            signal,
           });
           extracted = normalizeVisionExtraction(rawExtracted, { note: noteObj, topComments, query });
           usedVisionModel = visionConfig.model;
         } catch (err) {
+          signal?.throwIfAborted();
+          if (requireComplete && detectXhsFailClosed({ errorCode: err?.code, errorMessage: String(err) }).failClosed) throw err;
           warnings.push(
             `Vision(${noteObj.noteId}) failed (${visionConfig.model}): ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -1317,6 +1388,7 @@ export async function collectXhsLeads({
     }
   }
 
+  signal?.throwIfAborted();
   // Sort: AI-native startups & AI startups prioritized first (alongside B2B) -> email/WeChat -> company_b2b -> recency -> confidence
   const startupPriority = (l) => {
     if (l.companyCategory === 'ai_native_startup') return 3;
