@@ -8989,8 +8989,13 @@ function makeSeoGeoSourceProjection(objectType, fieldMapping) {
 // Item #176 Phase 2: Native pipe-mdn-intent-cluster-refresh (Contracts B & C)
 // ---------------------------------------------------------------------------
 
-const INTENT_CONTACT = /(?:微信号?|加微信|手机号?|电话号码?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile))(?:\s*(?:号|id))?\s*[:：]?\s*[A-Za-z0-9_+-]{5,}/i;
-const INTENT_GENERIC_PEERS = new Set(['外部联系人', '已过滤来源', '未知联系人', 'unknown', 'external contact']);
+// 无显式分隔符时，账号须含数字或下划线，避免误删 production line、mobile banking 等技术词。
+const INTENT_CONTACT = /(?:(?<!企业)微信|加微信|手机|电话(?:号码)?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile)(?![A-Za-z]))(?:\s*(?:号|id))?(?:\s*(?:[:：]|是|为|\bis\b)\s*[A-Za-z0-9_.+-]{5,}|\s+(?=[A-Za-z0-9_+-]*[\d_])[A-Za-z0-9_+-]{5,})/i;
+const INTENT_CONTACT_GLOBAL = new RegExp(INTENT_CONTACT.source, 'gi');
+const INTENT_GENERIC_PEERS = new Set([
+  '我', '未知', '飞书单聊', '飞书会话', '飞书邮件联系人', 'gmail联系人',
+  '外部联系人', '已过滤来源', '未知联系人', 'unknown', 'external contact',
+]);
 
 function normalizeIntentText(value) {
   return String(value ?? '').normalize('NFKC').replace(/[\u2010-\u2015\u2212\uFF0D]/g, '-').replace(/\s+/g, ' ').trim();
@@ -9002,7 +9007,6 @@ const INTENT_PII_PATTERNS = Object.freeze([
   /(?:\+|\b00)\d(?:[\s().\-/_．]*\d){7,17}(?!\d)/g,
   /(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])/g,
   /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s().\-/_．]?)?(?:\(\d{2,4}\)[\s().\-/_．]?)?\d{3,4}[\s().\-/_．]\d{3,4}[\s().\-/_．]\d{3,4}(?![A-Za-z0-9-])/g,
-  new RegExp(INTENT_CONTACT.source, 'gi'),
   /\b(?:wxid_[A-Za-z0-9_-]+|ou_[A-Za-z0-9_-]+|oc_[A-Za-z0-9_-]+)\b/g,
   /\b(?:sk-[A-Za-z0-9_-]{16,}|mdn_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
   /(?<![\d])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\d])/g,
@@ -9086,6 +9090,22 @@ export function cosineSimilarity(vecA, vecB) {
   return dot / Math.sqrt(normA * normB);
 }
 
+function extractPeerLabelRedactTerms(rawLabel) {
+  if (typeof rawLabel !== 'string') return [];
+  const label = normalizeIntentText(rawLabel).toLowerCase();
+  const name = label.replace(/^(?:飞书单聊|微信单聊|飞书群聊|微信群聊)[·:：\s-]+/, '');
+  const terms = [label, name];
+  // NFKC 已将全角括号和逗号转换为半角。
+  for (const [, members] of name.matchAll(/\(([^)]+)\)/g)) {
+    terms.push(...members.split(/[、,/]/));
+  }
+  return terms.flatMap(term => {
+    const trimmed = term.trim();
+    return /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)+$/.test(trimmed)
+      ? [trimmed, trimmed.replaceAll('.', ' ')] : [trimmed];
+  }).filter(term => term.length >= 2 && !INTENT_GENERIC_PEERS.has(term));
+}
+
 export function sanitizeIntentSignalText(raw, { redactTerms = [], peerLabels = [], maxLen = 400 } = {}) {
   if (raw === null || raw === undefined) return '';
   let text = normalizeIntentText(raw);
@@ -9097,9 +9117,7 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], peerLabels = [
   text = text.replace(/\[(?:AIP|会后跟进|机密|内部)[^\]]*\]/gi, ' ');
 
   // 对端名称仅用于本条信号。先移除完整名称，避免登记别名先截断姓名。
-  const peers = new Set(peerLabels.filter(label => typeof label === 'string')
-    .map(label => normalizeIntentText(label).toLowerCase())
-    .filter(label => label && !INTENT_GENERIC_PEERS.has(label)));
+  const peers = new Set((Array.isArray(peerLabels) ? peerLabels : []).flatMap(extractPeerLabelRedactTerms));
   const terms = Array.isArray(redactTerms) ? redactTerms : [];
   const ordered = peers.size ? [...peers, ...terms].sort((a, b) => b?.length - a?.length) : terms;
   if (ordered.length) {
@@ -9115,9 +9133,10 @@ export function sanitizeIntentSignalText(raw, { redactTerms = [], peerLabels = [
     }
   }
 
-  text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // 登记名和对端姓名可能带有 Line 等标签，必须先移除完整名称。
+  text = text.replace(INTENT_CONTACT_GLOBAL, ' ').replace(/\s+/g, ' ').trim();
   // 无法确认已完整移除的联系方式或身份标识不能进入语义索引。
-  if (INTENT_CONTACT.test(text) || /@|\+\s*\d|\b(?:wxid|ou|oc)_|(?:微信|邮箱|电话|email|phone)\s*[:：]\s*\S/i.test(text)) return '';
+  if (INTENT_CONTACT.test(text) || /@|\+\s*\d|\b(?:wxid|ou|oc)_|(?:(?<!企业)微信|邮箱|电话|(?<![A-Za-z0-9])(?:email|phone)(?![A-Za-z]))\s*[:：]\s*\S/i.test(text)) return '';
   // 仅在号码检查中豁免独立日期和带前缀的标准号，联系方式上下文仍从严检查。
   const numericCheck = /(?:\b(?:call|tel|mobile|phone|fax|whatsapp)\b|电话|手机|联系)/i.test(text) ? text :
     text.replace(/\b(?:ISO(?:\/IEC)?|GB(?:\/T)?)\s+\d{3,6}[-:]\d{4}\b(?![\s().\-/_．]*\d)/gi, ' ')

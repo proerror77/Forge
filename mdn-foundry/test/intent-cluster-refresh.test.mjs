@@ -1749,6 +1749,11 @@ test('分隔号码和即时通讯账号不能进入候选、搜索问句或 GEO 
     '加微信 zhang_san_88 了解报关审批流程',
     'WeChat: zhang_san_88 wants customs approval workflow',
     'VX：zhang_san_88 想了解报关审批流程',
+    '我微信是zhang_san_88 想了解报关审批流程',
+    '客户微信号为 zhang_san_88 关注报关审批流程',
+    'my WeChat is zhang_san_88 wants customs approval workflow',
+    'WeChat id is zhang_san_88 wants customs approval workflow',
+    'line: zhang.san wants customs approval workflow',
   ]) {
     const cluster = fixtureObject('BuyerIntentCluster', 'existing', { locale: 'en', buyerQuestion: 'How to compare data lakes?' });
     const objects = createMockObjectsGraph({ objectsByType: {
@@ -1764,7 +1769,7 @@ test('分隔号码和即时通讯账号不能进入候选、搜索问句或 GEO 
     const gsc = await resolveIntentClusterRefreshRow({ ...zeroObservation, query: text, impressions: 10 }, { objects });
     for (const field of [sanitizeIntentSignalText(text), crm.name, crm.buyerQuestion, ...crm.fanOutQueries,
       gsc.name, gsc.buyerQuestion, ...gsc.fanOutQueries, synth.geoCitationGapUpdates[0].latestGeoCitationGapSummary]) {
-      assert.doesNotMatch(field, /020|7946|0123|138|0013|8000|zhang_san_88/i, text);
+      assert.doesNotMatch(field, /020|7946|0123|138|0013|8000|zhang|[._]san/i, text);
       assert.match(field, /approval|审批/);
     }
   }
@@ -1776,10 +1781,84 @@ test('分隔号码和即时通讯账号不能进入候选、搜索问句或 GEO 
   assert.doesNotMatch(sanitizeIntentSignalText('call 2026-12-14 or 138．0013．8000'), /2026|0013/);
 });
 
-test('未登记的 peerLabel 只对本条通信及其发出的证据脱敏', async () => {
-  for (const label of ['外部联系人', '已过滤来源', '未知联系人', 'UNKNOWN', 'External Contact']) {
-    assert.equal(sanitizeIntentSignalText(label, { peerLabels: [label] }), label);
+test('登记客户名称先于联系方式完整脱敏，CRM 和 GSC 候选都不残留名称片段', async () => {
+  for (const [name, topic] of [
+    ['Bluewater Line', 'needs customs approval workflow automation'],
+    ['Bluewater Line', 'phase_2 tracking api integration'],
+    ['Zenith Mobile Banking Group', 'wants approval workflow governance'],
+    ['Global Telematics Systems', 'requested freight audit workflow'],
+  ]) {
+    const objects = createMockObjectsGraph({ objectsByType: {
+      Organization: [fixtureObject('Organization', 'org', { name, orgRole: 'client' })],
+      CommunicationIntake: [1, 2].map(n => fixtureObject('CommunicationIntake', 'ci' + n, {
+        triageState: 'signal_submitted', dataScope: 'company_internal', topicSummary: name + ' ' + topic,
+      })),
+    } });
+    const { sourceRows } = await synthesizeIntentClusterPainSignals({}, { objects });
+    assert.equal(sourceRows.length, 1);
+    const query = name.toLowerCase() + ' ' + topic;
+    const gsc = await resolveIntentClusterRefreshRow({ ...zeroObservation, query, impressions: 5 }, { objects });
+    for (const row of [sourceRows[0], gsc]) {
+      assert.equal(row.name, '[CAND] ' + topic);
+      assert.deepEqual(row.fanOutQueries, [topic]);
+      assert.doesNotMatch(row.buyerQuestion, /bluewater|line|zenith|mobile|banking|group|global|telematics|systems/i);
+      assert.ok(row.buyerQuestion.includes(topic));
+    }
   }
+});
+
+test('技术词、行业名和集成查询不会被当作联系方式', async () => {
+  const objects = createMockObjectsGraph();
+  for (const query of [
+    'fleet telematics data integration', 'telematics api for logistics', 'agent telemetry pipeline',
+    'telehealth workflow for hospital', 'telemedicine claims automation', 'telecommunications billing reconciliation',
+    'telephony integration for crm', 'production line optimization with ai', 'assembly line automation',
+    'line items reconciliation for erp', 'mobile banking compliance workflow', 'wechat integration for crm',
+    'whatsapp business api integration', 'telegram integration for alerts', '企业微信 webhook 集成', '企业微信 OAuth2 登录',
+    '企业微信: webhook 集成', 'smartphone: workflow integration',
+  ]) {
+    assert.equal(sanitizeIntentSignalText(query), query);
+    const row = await resolveIntentClusterRefreshRow({ ...zeroObservation, query, impressions: 5 }, { objects });
+    assert.deepEqual(row.fanOutQueries, [query]);
+  }
+});
+
+test('空值、单字和采集器占位符不会误删正文', () => {
+  for (const label of ['我', '未知', '飞书单聊', '飞书会话', '飞书邮件联系人', 'Gmail联系人', '外部联系人',
+    '已过滤来源', '未知联系人', 'UNKNOWN', 'External Contact', '李']) {
+    const text = label + ' 关注报关审批流程';
+    assert.equal(sanitizeIntentSignalText(text, { peerLabels: [label] }), text);
+  }
+  assert.equal(sanitizeIntentSignalText('报关审批流程', { peerLabels: null }), '报关审批流程');
+});
+
+test('采集器组合标签中的单聊姓名、群成员和邮箱用户名不会进入候选', async () => {
+  for (const [peerLabel, names] of [
+    ['飞书单聊·赵雷鸣', '赵雷鸣'], ['飞书单聊·Zhao Leiming', 'Zhao Leiming'],
+    ['ACME报关项目群（赵雷鸣、钱多多）', '赵雷鸣 钱多多'],
+    ['微信群聊: ACME (赵雷鸣,钱多多/Zhao Leiming)', '钱多多 Zhao Leiming 赵雷鸣'],
+    ['微信单聊-zhao.leiming', 'Zhao Leiming zhao.leiming'],
+    ['飞书群聊·Bluewater Line', 'Bluewater Line phase_2'],
+  ]) {
+    const objects = createMockObjectsGraph({ objectsByType: {
+      CommunicationIntake: [1, 2].map(n => fixtureObject('CommunicationIntake', 'ci' + n, {
+        triageState: 'signal_submitted', dataScope: 'company_internal', peerLabel,
+        topicSummary: names + ' 关注报关审批流程自动化方案',
+      })),
+    } });
+    const { sourceRows } = await synthesizeIntentClusterPainSignals({}, { objects });
+    assert.equal(sourceRows.length, 1, peerLabel);
+    const [row] = sourceRows;
+    assert.ok(row.fanOutQueries.length);
+    for (const field of [row.name, row.buyerQuestion, ...row.fanOutQueries]) {
+      assert.doesNotMatch(field, /赵雷鸣|钱多多|Zhao|Leiming|Bluewater/i, peerLabel);
+      assert.match(field, /关注报关审批流程自动化方案/);
+      if (names.includes('phase_2')) assert.match(field, /phase_2/);
+    }
+  }
+});
+
+test('未登记的 peerLabel 只对本条通信及其发出的证据脱敏', async () => {
   const text = 'Zhao Leiming asked for approval workflow governance in customs';
   for (const useEvidence of [false, true]) {
     const intakes = [0, 1].map(i => fixtureObject('CommunicationIntake', 'ci-peer-' + i, {

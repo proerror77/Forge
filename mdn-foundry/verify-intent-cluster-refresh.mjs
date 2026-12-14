@@ -322,6 +322,9 @@ try {
     id: 'org-acme-secret', name: 'Acme Fintech Holdings', legalName: 'Acme Fintech Ltd', aliases: ['AcmeFin', '星云Abc'], orgRole: 'client',
   });
   await act('RegisterOrganization', {
+    id: 'org-bluewater', name: 'Bluewater Line', orgRole: 'client',
+  });
+  await act('RegisterOrganization', {
     id: 'org-ibm-short', name: 'IBM', orgRole: 'client',
   });
   await act('RegisterPerson', {
@@ -526,7 +529,7 @@ try {
     sourceId: 'min-safe-1',
     sourceVersion: 'v1',
     occurredAt: '2026-12-12T09:00:00Z',
-    notes: 'Alice Zhang from Acme Fintech Holdings (alice@example.com, +86 13800138000, https://internal.acmefin.io/spec) needs enterprise agent approval workflow governance audit trail',
+    notes: 'Alice Zhang from Acme Fintech Holdings (alice@example.com, +86 13800138000, https://internal.acmefin.io/spec) Bluewater Line needs enterprise agent approval workflow governance audit trail',
     opportunity: oppSafeRef,
   });
   await act('RecordEvidence', {
@@ -597,10 +600,10 @@ try {
         actionableSales: true,
         confidence: 92,
         projectKey: 'default',
-        peerLabel: 'Alice Zhang',
+        peerLabel: '飞书单聊·Zhao Leiming',
         peerFingerprint: 'fp-alice-safe-1',
         classifierMode: 'deterministic_rule',
-        topicSummary: 'AcmeFin 星云ABC +442079460123 engineering team requires enterprise agent approval workflow governance audit trail before production rollout',
+        topicSummary: 'AcmeFin 星云ABC +442079460123 Zhao Leiming Bluewater Line engineering team requires enterprise agent approval workflow governance audit trail before production rollout',
         dataScope: 'company_internal',
         sourceSystem: 'feishu_im',
         sourceId: 'im-safe-1',
@@ -916,6 +919,7 @@ try {
 
   // Global PII / confidential / noise / short-name / leak sweep across ALL BuyerIntentClusters in PG17
   const serializedAll = JSON.stringify(allClustersFinal);
+  assert.doesNotMatch(serializedAll, /bluewater|zhao|leiming/i);
   for (const forbidden of [
     'Acme Fintech Holdings',
     'AcmeFin',
@@ -1024,6 +1028,7 @@ try {
     clusterTspSeriesIngested: extract1.clusterTspIngest.seriesSucceeded,
     confirmedFieldAuthorityIntact: true,
     zeroPiiAndConfidentialLeakage: true,
+    registeredLineAndCompositePeerRedacted: true,
   };
 
   console.log(JSON.stringify({ status: 'PASSED', ...report }, null, 2));
