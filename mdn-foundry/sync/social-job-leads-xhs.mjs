@@ -11,7 +11,7 @@
  *   - NEVER logs, prints, or exposes the Antigravity proxy API key.
  *   - Note: `xhs` CLI does not support web DM; all outreach stays in Tier-2 human-approved drafts.
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -20,6 +20,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+
+function requestSignal(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
 
 export const DEFAULT_XHS_BIN = process.env.XHS_BIN?.trim() || '/Users/proerror/.local/bin/xhs';
 export const DEFAULT_XHS_QUERIES = [
@@ -32,6 +37,48 @@ export const DEFAULT_XHS_QUERIES = [
   'Forward Deployed Engineer 招聘',
   'AI 产品 早期 招聘',
 ];
+
+const shanghaiDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+
+export function xhsShanghaiDate(dateInput = new Date()) {
+  return shanghaiDate.format(new Date(dateInput));
+}
+
+export function selectXhsDailyRotationQueries(dateInput) {
+  const offset = Number(xhsShanghaiDate(dateInput).slice(-2)) % 2 ? 0 : 4;
+  const queries = DEFAULT_XHS_QUERIES.slice(offset, offset + 4);
+  if (queries.length !== 4) throw new Error('小红书轮换词配置错误');
+  return queries;
+}
+
+export function resolveXhsSourceAgentQueries({ dateInput, queries, maxQueries = 4 } = {}) {
+  const cap = Number.isInteger(maxQueries) ? Math.min(5, Math.max(1, maxQueries)) : 4;
+  return (queries ?? selectXhsDailyRotationQueries(dateInput)).slice(0, cap);
+}
+
+// xhs_cli 的 api_error 可能在外层 JSON 字符串内再嵌一层 ASCII 转义的 JSON。
+function decodeXhsError(value) {
+  return String(value ?? '').replace(/\\{1,2}u([a-f\d]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\"/g, '"');
+}
+
+const XHS_CODE_RE = /"code"\s*:\s*"?(-100|30001[1235])\b/;
+function xhsRiskCode(text) {
+  return XHS_CODE_RE.exec(text)?.[1] ?? /\b(30001[1235])\b/.exec(text)?.[1] ?? /^(-100)\b/.exec(text.trim())?.[1];
+}
+
+export function classifyFailClosedWireCode(reason) {
+  const text = decodeXhsError(reason);
+  const code = xhsRiskCode(text);
+  if (code === '-100') return 'not_authenticated';
+  if (code === '300015') return 'captcha_required';
+  if (code) return 'rate_limited_risk';
+  if (/captcha|verification_required|verify.?slider|need.?verify|安全验证|人机验证|滑块|\b461\b/i.test(text)) return 'captcha_required';
+  if (/not_authenticated|session.?expired|no.?cookie|请先?登录|未登录|登录已过期/i.test(text)) return 'not_authenticated';
+  return 'rate_limited_risk';
+}
 
 export function resolveDefaultXhsQueries(envValue = process.env.MDN_XHS_QUERIES) {
   if (typeof envValue === 'string' && envValue.trim()) {
@@ -97,7 +144,7 @@ const FAIL_CLOSED_ERROR_CODES = new Set([
 ]);
 
 const FAIL_CLOSED_TEXT_RE =
-  /not_authenticated|verification_required|ip_blocked|session.?expired|no.?cookie|captcha|verify.?slider|need.?verify|rate.?limit|too many requests|\b429\b|\b461\b|\b471\b|访问受限|安全验证|人机验证|滑块|风控|频次过[高快]|操作(?:太|过于)频繁|请先?登录|未登录|登录已过期|异常访问/i;
+  /risk_control|signature_error|not_authenticated|verification_required|ip_blocked|session.?expired|no.?cookie|captcha|verify.?slider|need.?verify|rate.?limit|too many requests|\b429\b|\b461\b|\b471\b|访问受限|安全验证|人机验证|滑块|风控|访问频次异常|账号异常|频次过[高快]|操作(?:太|过于)频繁|请先?登录|未登录|登录已过期|异常访问/i;
 
 // Obvious spam, training bootcamps, paid courses, and clickbait pre-filters
 const SPAM_OR_BOOTCAMP_PATTERNS = [
@@ -298,7 +345,8 @@ export function resolveVisionConfig({
 /**
  * Detect fail-closed auth / CAPTCHA / rate-limit / risk-control condition from xhs CLI output or error.
  */
-export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stderr, exitCode } = {}) {
+export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stderr, exitCode, errorSource } = {}) {
+  if (errorSource === 'vision') return { failClosed: false, code: null, reason: null };
   const code = String(errorCode ?? '').trim().toLowerCase();
   if (code && FAIL_CLOSED_ERROR_CODES.has(code)) {
     return {
@@ -308,13 +356,13 @@ export function detectXhsFailClosed({ ok, errorCode, errorMessage, stdout, stder
     };
   }
 
-  const combined = `${errorCode ?? ''} ${errorMessage ?? ''} ${stderr ?? ''} ${stdout ?? ''}`;
-  const match = combined.match(FAIL_CLOSED_TEXT_RE);
-  if (match && (ok === false || (exitCode !== undefined && exitCode !== 0) || !ok)) {
+  // 成功时 stdout 是用户内容，不从正文或评论推断风控。
+  const combined = [code, errorMessage, stderr, !ok || exitCode ? stdout : ''].map(decodeXhsError).join(' ');
+  if (xhsRiskCode(combined) || FAIL_CLOSED_TEXT_RE.test(combined)) {
     return {
       failClosed: true,
       code: code || 'risk_or_rate_limit',
-      reason: `Matched fail-closed signal (${match[0]}): ${String(errorMessage || stderr || stdout).slice(0, 200)}`,
+      reason: classifyFailClosedWireCode(combined),
     };
   }
 
@@ -501,6 +549,9 @@ export async function prepareCarouselImagesForVision(
   {
     maxImages = MAX_IMAGES_PER_NOTE_DEFAULT,
     fetchImpl = fetch,
+    signal,
+    requireComplete = false,
+    canEnrich = () => true,
     execFileImpl = execFileAsync,
     platform = process.platform,
     sipsBin = '/usr/bin/sips',
@@ -518,15 +569,19 @@ export async function prepareCarouselImagesForVision(
   try {
     const canSips = platform === 'darwin' && existsSync(sipsBin);
     for (let idx = 0; idx < urls.length; idx += 1) {
+      if (!canEnrich()) break;
       const url = urls[idx];
       try {
         const res = await fetchImpl(url, {
           method: 'GET',
           redirect: 'follow',
-          signal: AbortSignal.timeout(15_000),
+          signal: requestSignal(signal, 15_000),
           headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
         });
         if (!res.ok) {
+          if (requireComplete && [429, 461, 471].includes(res.status)) {
+            throw Object.assign(new Error('HTTP ' + res.status), { errorSource: 'xhs' });
+          }
           warnings.push(`Image #${idx + 1} download HTTP ${res.status}`);
           continue;
         }
@@ -548,7 +603,7 @@ export async function prepareCarouselImagesForVision(
             await execFileImpl(
               sipsBin,
               ['-Z', '1400', '-s', 'format', 'jpeg', '-s', 'formatOptions', '80', inPath, '--out', outPath],
-              { timeout: 15_000 },
+              { timeout: 15_000, signal },
             );
             const converted = await readFile(outPath);
             if (converted.length > 0 && converted.length <= MAX_SINGLE_IMAGE_RAW_BYTES) {
@@ -556,6 +611,7 @@ export async function prepareCarouselImagesForVision(
               mime = 'image/jpeg';
             }
           } catch {
+            signal?.throwIfAborted();
             // Keep original bytes if sips cannot process this format
           }
         }
@@ -568,6 +624,8 @@ export async function prepareCarouselImagesForVision(
         totalBytes += buf.length;
         dataUrls.push(`data:${mime};base64,${buf.toString('base64')}`);
       } catch (err) {
+        signal?.throwIfAborted();
+        if (requireComplete && detectXhsFailClosed({ errorCode: err?.code, errorMessage: String(err) }).failClosed) throw err;
         warnings.push(`Image #${idx + 1} fetch error: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
@@ -712,13 +770,22 @@ export function buildVisionChatRequest({
 /**
  * Call local Antigravity proxy (`http://127.0.0.1:8317/v1/chat/completions`) with `gemini-4-neon-xhigh`.
  */
-export async function extractXhsLeadWithVision({
+export async function extractXhsLeadWithVision(options) {
+  try {
+    return await requestVisionExtraction(options);
+  } catch (cause) {
+    throw Object.assign(new Error('视觉服务请求失败', { cause }), { errorSource: 'vision' });
+  }
+}
+
+async function requestVisionExtraction({
   note,
   topComments = [],
   imageDataUrls = [],
   query = '',
   visionConfig = resolveVisionConfig(),
   fetchImpl = fetch,
+  signal,
   timeoutMs = 120_000,
 } = {}) {
   if (!visionConfig?.apiKey) {
@@ -742,7 +809,7 @@ export async function extractXhsLeadWithVision({
       'content-type': 'application/json',
     },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: requestSignal(signal, timeoutMs),
   });
 
   const rawText = await res.text();
@@ -859,43 +926,64 @@ export function normalizeVisionExtraction(raw, { note = {}, topComments = [], qu
 /**
  * Default runner invoking local `xhs` CLI strictly for read-only subcommands.
  */
-async function defaultRunXhsCli(args, { xhsBin = DEFAULT_XHS_BIN, timeoutMs = 30_000 } = {}) {
-  const ALLOWED_SUBCOMMANDS = new Set(['search', 'read', 'comments', 'status']);
-  if (!ALLOWED_SUBCOMMANDS.has(args[0])) {
-    throw new Error(`Refused non-read-only xhs subcommand: ${args[0]}`);
+async function defaultRunXhsCli(args, {
+  xhsBin = DEFAULT_XHS_BIN, timeoutMs = 30_000, signal, killGraceMs = 1_000, onChildClosePending,
+} = {}) {
+  if (!['search', 'read', 'comments', 'status'].includes(args[0])) {
+    throw new Error('拒绝非只读命令');
   }
-  try {
-    const { stdout, stderr } = await execFileAsync(xhsBin, args, {
-      timeout: timeoutMs,
-      maxBuffer: 8 * 1024 * 1024,
+  signal?.throwIfAborted();
+  const child = spawn(xhsBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let failure;
+  let killTimer;
+  function terminate() {
+    if (killTimer || child.exitCode !== null || child.signalCode !== null) return;
+    failure = '小红书命令中止';
+    child.kill('SIGTERM');
+    const grace = Number.isInteger(killGraceMs) ? Math.max(0, Math.min(1_000, killGraceMs)) : 1_000;
+    killTimer = setTimeout(() => child.kill('SIGKILL'), grace);
+  }
+  function collect(stream) {
+    let bytes = 0;
+    const chunks = [];
+    stream.on('data', chunk => {
+      bytes += chunk.length;
+      if (bytes > 8 * 1024 * 1024) terminate();
+      else chunks.push(chunk);
     });
-    const parsed = JSON.parse(String(stdout || '{}'));
-    return {
-      exitCode: 0,
-      ok: parsed?.ok !== false,
-      data: parsed?.data ?? parsed,
-      errorCode: parsed?.error?.code ?? null,
-      errorMessage: parsed?.error?.message ?? null,
-      stdout: String(stdout || ''),
-      stderr: String(stderr || ''),
-    };
-  } catch (err) {
-    const stdout = String(err?.stdout || '');
-    const stderr = String(err?.stderr || err?.message || '');
-    let parsed = null;
-    try {
-      parsed = stdout ? JSON.parse(stdout) : null;
-    } catch {}
-    return {
-      exitCode: typeof err?.code === 'number' ? err.code : 1,
-      ok: false,
-      data: parsed?.data ?? null,
-      errorCode: parsed?.error?.code ?? null,
-      errorMessage: parsed?.error?.message ?? (err instanceof Error ? err.message : String(err)),
-      stdout,
-      stderr,
-    };
+    stream.on('error', terminate);
+    return () => Buffer.concat(chunks).toString('utf8');
   }
+  const stdoutText = collect(child.stdout);
+  const stderrText = collect(child.stderr);
+  // spawn 失败也会先发 error 再发 close，不能用遇到 error 就拒绝的 events.once。
+  child.on('error', () => { failure = '小红书命令执行失败'; });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  onChildClosePending?.(closed);
+  signal?.addEventListener('abort', terminate, { once: true });
+  const timer = setTimeout(terminate, timeoutMs);
+  const exitCode = await closed;
+  clearTimeout(timer);
+  clearTimeout(killTimer);
+  signal?.removeEventListener('abort', terminate);
+  signal?.throwIfAborted();
+
+  const stdout = stdoutText();
+  const stderr = stderrText();
+  let parsed;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    failure ??= '小红书返回格式无效';
+  }
+  return {
+    exitCode: exitCode ?? 1, errorSource: 'xhs',
+    ok: !failure && exitCode === 0 && parsed?.ok !== false,
+    data: parsed?.data ?? parsed,
+    errorCode: parsed?.error?.code ?? null,
+    errorMessage: parsed?.error?.message ?? failure ?? null,
+    stdout, stderr,
+  };
 }
 
 function unwrapSearchItems(data) {
@@ -918,22 +1006,25 @@ function unwrapSearchItems(data) {
   return out;
 }
 
-function unwrapNoteDetail(data) {
-  if (!data || typeof data !== 'object') return null;
-  const entry = Array.isArray(data.items) && data.items[0] ? data.items[0] : data;
-  const card = entry.note_card && typeof entry.note_card === 'object' ? entry.note_card : entry;
-  const noteId = String(entry.id || card.note_id || data.note_id || data.id || '').trim();
-  const timeVal = Number(card.time || card.last_update_time || data.time || 0) || null;
-  const publishedAt =
-    timeVal && Number.isFinite(timeVal)
-      ? new Date(timeVal > 1e12 ? timeVal : timeVal * 1000).toISOString()
-      : normalizeIsoOrNull(card.publishedAt || data.publishedAt);
+function unwrapNoteDetail(data, requestedId) {
+  const entry = Array.isArray(data?.items) ? data.items[0] : data;
+  if (!entry || typeof entry !== 'object') return null;
+  const card = 'note_card' in entry ? entry.note_card : entry;
+  if (!card || typeof card !== 'object') return null;
+  const ids = [entry.id, entry.note_id, entry.noteId, card.id, card.note_id, card.noteId]
+    .filter(id => id != null).map(id => String(id).trim());
+  if (!ids.length || ids.some(id => !id || id !== requestedId)) return null;
+  const noteId = ids[0];
+  const title = [card.title, card.display_title].find(value => typeof value === 'string' && value.trim())?.trim() ?? '';
+  const desc = typeof card.desc === 'string' ? card.desc.trim() : '';
+  if (!title && !desc && !extractNoteImageUrls(card, 1).length) return null;
+  const timeVal = Number(card.time || entry.time || 0);
+  const publishedAt = timeVal > 0
+    ? new Date(timeVal > 1e12 ? timeVal : timeVal * 1000).toJSON()
+    : normalizeIsoOrNull(card.publishedAt || entry.publishedAt);
 
   return {
-    noteId,
-    noteUrl: noteId ? `https://www.xiaohongshu.com/explore/${noteId}` : null,
-    title: String(card.title || card.display_title || '').trim(),
-    desc: String(card.desc || '').trim(),
+    noteId, noteUrl: `https://www.xiaohongshu.com/explore/${noteId}`, title, desc,
     author: String(card.user?.nickname || card.author || '').trim(),
     authorId: String(card.user?.user_id || '').trim(),
     ipLocation: String(card.ip_location || '').trim(),
@@ -980,13 +1071,38 @@ export async function collectXhsLeads({
   visionMockData = null,
   xhsBin = DEFAULT_XHS_BIN,
   runXhsCli = defaultRunXhsCli,
+  killGraceMs,
+  onChildClosePending,
+  onQueryStart,
   imageLoader = prepareCarouselImagesForVision,
   visionExtractor = extractXhsLeadWithVision,
   fetchImpl = fetch,
   sleepFn = delay,
   randomFn = Math.random,
+  signal,
+  deadlineAtMs,
+  requireComplete = false,
 } = {}) {
+  if (deadlineAtMs != null) {
+    const remaining = deadlineAtMs - Date.now();
+    if (remaining <= 0) throw new DOMException('采集超时', 'TimeoutError');
+    signal = requestSignal(signal, remaining);
+  }
+  signal?.throwIfAborted();
+
+  async function runReadOnly(args) {
+    signal?.throwIfAborted();
+    const result = await runXhsCli(args, { xhsBin, signal, killGraceMs, onChildClosePending });
+    signal?.throwIfAborted();
+    if (requireComplete && !detectXhsFailClosed(result).failClosed &&
+        (!result.ok || (args[0] === 'search' && !Array.isArray(result.data?.items)))) {
+      throw Object.assign(new Error('小红书读取不完整'), { reasonCode: 'xhs_incomplete', errorSource: 'xhs' });
+    }
+    return result;
+  }
+
   const refDate = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  if (requireComplete && !Number.isFinite(refDate.getTime())) throw new Error('采集参考日期无效');
   const cutoffMs = refDate.getTime() - Math.max(1, Number(windowDays) || DEFAULT_WINDOW_DAYS) * 86_400_000;
 
   const boundedQueries = (Array.isArray(queries) ? queries : resolveDefaultXhsQueries())
@@ -1023,11 +1139,22 @@ export async function collectXhsLeads({
   let queriesExecuted = 0;
   let notesScanned = 0;
   let notesRead = 0;
+  let skippedUnavailableNotes = 0;
   let commentsFetched = 0;
   let visionCalls = 0;
   let visionImagesSent = 0;
   let visionEmailHits = 0;
   let hasMadeRequest = false;
+
+  const remainingMs = () => deadlineAtMs == null ? Infinity : deadlineAtMs - Date.now();
+  let budgetExhausted = false;
+  function canEnrich() {
+    if (!budgetExhausted && remainingMs() < 25_000) {
+      budgetExhausted = true;
+      warnings.push('剩余时间不足，跳过评论和视觉识别，仅提取正文');
+    }
+    return !budgetExhausted;
+  }
 
   async function politePause() {
     if (!hasMadeRequest) {
@@ -1035,7 +1162,7 @@ export async function collectXhsLeads({
       return;
     }
     const ms = computePoliteDelayMs(randomFn);
-    await sleepFn(ms);
+    await sleepFn(ms, undefined, { signal });
   }
 
   for (const query of boundedQueries) {
@@ -1043,7 +1170,8 @@ export async function collectXhsLeads({
 
     await politePause();
     queriesExecuted += 1;
-    const searchRes = await runXhsCli(['search', query, '--json'], { xhsBin });
+    onQueryStart?.(queriesExecuted);
+    const searchRes = await runReadOnly(['search', query, '--json']);
     const searchGuard = detectXhsFailClosed(searchRes);
     if (searchGuard.failClosed) {
       failClosed = true;
@@ -1075,7 +1203,7 @@ export async function collectXhsLeads({
       await politePause();
       const readArgs = ['read', item.noteId, '--json'];
       if (item.xsecToken) readArgs.splice(2, 0, '--xsec-token', item.xsecToken);
-      const readRes = await runXhsCli(readArgs, { xhsBin });
+      const readRes = await runReadOnly(readArgs);
       notesRead += 1;
       readForQuery += 1;
 
@@ -1091,15 +1219,13 @@ export async function collectXhsLeads({
         continue;
       }
 
-      const detail = unwrapNoteDetail(readRes.data);
-      if (!detail) continue;
-
-      const noteObj = {
-        ...detail,
-        noteId: detail.noteId || item.noteId,
-        noteUrl: detail.noteUrl || `https://www.xiaohongshu.com/explore/${item.noteId}`,
-        title: detail.title || item.title,
-        author: detail.author || item.author,
+      const detail = unwrapNoteDetail(readRes.data, item.noteId);
+      if (!detail || (requireComplete && (!detail.publishedAt || Date.parse(detail.publishedAt) > refDate.getTime()))) {
+        skippedUnavailableNotes++;
+        continue;
+      }
+      const noteObj = requireComplete ? detail : {
+        ...detail, title: detail.title || item.title, author: detail.author || item.author,
       };
 
       // Early strict recency gate using xhs publish timestamp BEFORE spending Vision tokens or comments call!
@@ -1125,11 +1251,13 @@ export async function collectXhsLeads({
       // Fetch top comments when note has comments
       const commentCount = Number(noteObj.interactInfo?.comment_count || 0) || 0;
       let topComments = [];
-      if (commentCount > 0 && !failClosed) {
-        await politePause();
+      // 礼貌等待本身可能耗尽可选步骤的预算。
+      const fetchComments = commentCount > 0 && canEnrich();
+      if (fetchComments) await politePause();
+      if (fetchComments && canEnrich()) {
         const commentArgs = ['comments', noteObj.noteId, '--json'];
         if (item.xsecToken) commentArgs.splice(2, 0, '--xsec-token', item.xsecToken);
-        const commentRes = await runXhsCli(commentArgs, { xhsBin });
+        const commentRes = await runReadOnly(commentArgs);
         commentsFetched += 1;
 
         const commentGuard = detectXhsFailClosed(commentRes);
@@ -1137,6 +1265,7 @@ export async function collectXhsLeads({
           failClosed = true;
           stoppedReason = commentGuard.reason;
           warnings.push(`XHS fail-closed stop during comments(${noteObj.noteId}): ${commentGuard.reason}`);
+          break;
         } else if (commentRes.ok) {
           topComments = unwrapTopComments(commentRes.data, 10);
         }
@@ -1150,7 +1279,7 @@ export async function collectXhsLeads({
       let imagesSent = 0;
       let usedVisionModel = null;
 
-      if (visionMockData) {
+      if (visionMockData && canEnrich()) {
         const mockEntry = visionMockData[noteObj.noteId] ?? visionMockData.default ?? null;
         if (mockEntry) {
           extracted = normalizeVisionExtraction(mockEntry, { note: noteObj, topComments, query });
@@ -1159,27 +1288,34 @@ export async function collectXhsLeads({
           imagesSent = imageUrls.length;
           visionImagesSent += imagesSent;
         }
-      } else if (!skipVision) {
+      } else if (!skipVision && canEnrich()) {
+        let imgRes;
         try {
-          const imgRes = await imageLoader(imageUrls, { maxImages: boundedMaxImages, fetchImpl });
+          imgRes = await imageLoader(imageUrls, { maxImages: boundedMaxImages, fetchImpl, signal, requireComplete, canEnrich });
           for (const w of imgRes.warnings ?? []) warnings.push(`XHS img(${noteObj.noteId}): ${w}`);
+        } catch (err) {
+          signal?.throwIfAborted();
+          if (requireComplete && detectXhsFailClosed({ errorCode: err?.code, errorMessage: String(err) }).failClosed) {
+            throw Object.assign(new Error(String(err)), { errorSource: 'xhs', code: err?.code });
+          }
+          warnings.push('小红书图片读取失败，仅提取正文');
+        }
+        if (imgRes && canEnrich()) {
           imagesSent = imgRes.dataUrls.length;
           visionImagesSent += imagesSent;
           visionCalls += 1;
-          const rawExtracted = await visionExtractor({
-            note: noteObj,
-            topComments,
-            imageDataUrls: imgRes.dataUrls,
-            query,
-            visionConfig,
-            fetchImpl,
-          });
-          extracted = normalizeVisionExtraction(rawExtracted, { note: noteObj, topComments, query });
-          usedVisionModel = visionConfig.model;
-        } catch (err) {
-          warnings.push(
-            `Vision(${noteObj.noteId}) failed (${visionConfig.model}): ${err instanceof Error ? err.message : String(err)}`,
-          );
+          try {
+            const rawExtracted = await visionExtractor({
+              note: noteObj, topComments, imageDataUrls: imgRes.dataUrls, query, visionConfig, fetchImpl, signal,
+              timeoutMs: Math.min(45_000, Math.max(5_000, remainingMs() - 15_000)),
+            });
+            extracted = normalizeVisionExtraction(rawExtracted, { note: noteObj, topComments, query });
+            usedVisionModel = visionConfig.model;
+          } catch {
+            signal?.throwIfAborted();
+            // 视觉服务的 429/5xx 不代表小红书风控，降级时不记录响应原文。
+            warnings.push('视觉服务请求失败，仅提取正文');
+          }
         }
       }
 
@@ -1317,6 +1453,10 @@ export async function collectXhsLeads({
     }
   }
 
+  signal?.throwIfAborted();
+  if (requireComplete && !failClosed && notesRead > 0 && skippedUnavailableNotes === notesRead) {
+    throw Object.assign(new Error('笔记全部不可用'), { reasonCode: 'xhs_incomplete', errorSource: 'xhs' });
+  }
   // Sort: AI-native startups & AI startups prioritized first (alongside B2B) -> email/WeChat -> company_b2b -> recency -> confidence
   const startupPriority = (l) => {
     if (l.companyCategory === 'ai_native_startup') return 3;
@@ -1355,6 +1495,7 @@ export async function collectXhsLeads({
       queriesExecuted,
       notesScanned,
       notesRead,
+      skippedUnavailableNotes,
       commentsFetched,
       visionCalls,
       visionImagesSent,
