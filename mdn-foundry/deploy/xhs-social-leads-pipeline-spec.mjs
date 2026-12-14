@@ -19,7 +19,7 @@ export function buildXhsDataConnectionSpec({
     config: {
       url: url.origin + '/v1/xhs/leads', itemsPath: 'items',
       completeExport: { completePath: 'complete', totalRowsPath: 'totalRows' },
-      authHeader: 'Authorization', authPrefix: 'Bearer ', timeoutMs: 300_000,
+      authHeader: 'Authorization', authPrefix: 'Bearer ', timeoutMs: 480_000,
     },
   };
 }
@@ -55,22 +55,30 @@ export function buildXhsSocialLeadsPipelineSpec({ connectionName = CONNECTION, d
   };
 }
 
+function validatePipelineId(pipelineId) {
+  if (typeof pipelineId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(pipelineId)) {
+    throw new Error('pipelineId 必须是有效的 UUID');
+  }
+}
+
 export function buildXhsSyncScheduleSpec({ pipelineId } = {}) {
-  if (!pipelineId) throw new Error('缺少 pipelineId');
+  validatePipelineId(pipelineId);
   return {
     pipelineId, dailyAt: '09:20', timezone: 'Asia/Shanghai', mode: 'incremental', enabled: true,
     skipUnchanged: true, pauseOnFatalHttpStatuses: [423, 451], pauseOnFailClosedHeader: true,
   };
 }
 
-export function buildXhsDataHealthChecksSpec({ pipelineName = PIPELINE } = {}) {
-  const common = { target: { kind: 'pipeline', pipelineName }, cooldownSeconds: 3600, enabled: true };
+export function buildXhsDataHealthChecksSpec({ pipelineId, includeSchedulePausedCheck = true } = {}) {
+  validatePipelineId(pipelineId);
+  const common = { target: { kind: 'pipeline', pipelineId }, cooldownSeconds: 3600, enabled: true };
   return [
     { ...common, name: 'mdn-xhs-freshness', kind: 'freshness', config: {
       maxStalenessSeconds: 129600, warningStalenessSeconds: 100800,
-      maxConsecutiveFailures: 1, alertOnSchedulePaused: true,
+      maxConsecutiveFailures: 1, ...(includeSchedulePausedCheck ? { alertOnSchedulePaused: true } : {}),
     } },
-    { ...common, name: 'mdn-xhs-quarantine', kind: 'quarantine_spike', config: { maxOpenQuarantinedRows: 10 } },
+    { ...common, name: 'mdn-xhs-quarantine', kind: 'quarantine_spike', config: { criticalThreshold: 10, openOnly: true } },
   ];
 }
 
@@ -79,10 +87,12 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.error('仅支持 --dry-run');
     process.exitCode = 1;
   } else {
+    // 仅用于预览，注册时使用实际管道 UUID。
+    const pipelineId = '00000000-0000-4000-8000-000000000001';
     console.log(JSON.stringify({
       connection: buildXhsDataConnectionSpec(), pipeline: buildXhsSocialLeadsPipelineSpec(),
-      schedule: buildXhsSyncScheduleSpec({ pipelineId: '__PIPELINE_ID__' }),
-      healthChecks: buildXhsDataHealthChecksSpec(),
+      schedule: buildXhsSyncScheduleSpec({ pipelineId }),
+      healthChecks: buildXhsDataHealthChecksSpec({ pipelineId }),
     }, null, 2));
   }
 }

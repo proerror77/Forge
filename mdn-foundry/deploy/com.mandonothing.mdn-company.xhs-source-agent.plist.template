@@ -19,9 +19,17 @@
   <dict>
     <key>HOME</key>
     <string>__HOME__</string>
+    <key>PATH</key>
+    <string>__PATH__</string>
     <key>XHS_BIN</key>
     <string>__XHS_BIN__</string>
   </dict>
+  <key>WorkingDirectory</key>
+  <string>__HOME__/.mdn-company</string>
+  <key>StandardOutPath</key>
+  <string>__LOG_PATH__</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_PATH__</string>
   <key>KeepAlive</key>
   <true/>
   <key>RunAtLoad</key>

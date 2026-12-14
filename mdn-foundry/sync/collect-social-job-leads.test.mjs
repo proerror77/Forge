@@ -1715,3 +1715,42 @@ test('Item #96 regression: repeat --apply idempotency prevents duplicate Scenari
     assert.equal(executed[0].autoSent, false);
   }
 });
+
+test('XHS CLI K1 评论触发验证后停止，不再调用视觉服务或导出当前笔记', async () => {
+  const calls = [];
+  const result = await collectXhsLeads({
+    queries: ['AI 招聘', '下一条'], proxyConfigPath: null, sleepFn: async () => {},
+    runXhsCli: async ([cmd]) => {
+      calls.push(cmd);
+      if (cmd === 'search') return { ok: true, data: { items: [{ id: 'a' }] } };
+      if (cmd === 'read') return { ok: true, data: {
+        id: 'a', title: 'AI 初创团队招聘工程师', interact_info: { comment_count: 1 },
+      } };
+      return { ok: false, errorCode: 'verification_required' };
+    },
+    visionExtractor: async () => { calls.push('vision'); },
+  });
+  assert.deepEqual(calls, ['search', 'read', 'comments']);
+  assert.equal(result.failClosed, true);
+  assert.deepEqual(result.leads, []);
+});
+
+for (const [name, script, failClosed] of [
+  ['K2 空 stdout 记录格式错误', 'exit 0', false],
+  ['K3 成功结果伴随 stderr 限流信号时立即停止',
+    'echo \'{"ok":true,"data":{"items":[]}}\'; echo "HTTP 429 ... retrying" >&2', true],
+]) {
+  test('XHS CLI ' + name, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'xhs-legacy-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const xhsBin = join(dir, 'xhs');
+    await writeFile(xhsBin, '#!/bin/sh\n' + script + '\n', { mode: 0o700 });
+    const result = await collectXhsLeads({
+      queries: ['AI 招聘', '下一条'], proxyConfigPath: null, sleepFn: async () => {}, xhsBin,
+    });
+    assert.equal(result.failClosed, failClosed);
+    assert.equal(result.counts.queriesExecuted, failClosed ? 1 : 2);
+    assert.deepEqual(result.leads, []);
+    assert.match(result.warnings[0], failClosed ? /rate_limited_risk/ : /小红书返回格式无效/);
+  });
+}
