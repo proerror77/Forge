@@ -1536,6 +1536,63 @@ test('Codex review regressions: non-canonical host isolation, short-name redacti
 const fixtureObject = (type, id, properties = {}) => ({ ref: { type, id }, properties: { id, ...properties } });
 const zeroObservation = { impressions: 0, clicks: 0, ctr: 0, position: 2, windowKind: '28d', locale: 'en' };
 
+const oldGap = { platform: 'chatgpt', locale: 'en', measurementStatus: 'measured',
+  occurredAt: '2026-12-01T00:00:00Z', brandMentioned: false, websiteCited: false, entityGapSummary: 'old gap' };
+const recovered = { ...oldGap, occurredAt: '2026-12-14T00:00:00Z',
+  brandMentioned: true, websiteCited: true, entityGapSummary: '' };
+
+async function refreshGeo(runs, previous = '[chatgpt/en brand_missing,site_uncited] old gap') {
+  const query = 'enterprise governance workflow';
+  const cluster = fixtureObject('BuyerIntentCluster', 'geo-test', {
+    locale: 'en', fanOutQueries: [query], latestGeoCitationGapSummary: previous,
+    confirmationState: 'confirmed', searchVolumeStatus: 'unmeasured',
+  });
+  const observations = Object.entries(runs).map(([id, props]) => fixtureObject('GeoCitationRun', id, props));
+  const objects = createMockObjectsGraph({
+    objectsByType: { BuyerIntentCluster: [cluster], GeoCitationRun: observations },
+    links: Object.fromEntries(observations.map(run => [`GeoCitationRun:${run.ref.id}:cluster`, [cluster]])),
+  });
+  const gsc = await resolveIntentClusterRefreshRow({ ...zeroObservation, query }, { objects });
+  assert.equal(gsc.id, cluster.ref.id);
+  return { gsc, ...await synthesizeIntentClusterPainSignals({}, { objects }) };
+}
+
+test('同平台同语言最新实测恢复后，GSC 和无流量的 GEO 更新都清除旧摘要', async () => {
+  const { gsc, sourceRows, geoCitationGapUpdates } = await refreshGeo({ recovered, oldGap });
+  assert.equal(sourceRows.length, 1);
+  assert.equal(sourceRows[0].id, 'geo-test');
+  assert.equal(sourceRows[0].searchVolumeStatus, 'unmeasured');
+  assert.equal(sourceRows[0].confirmationState, 'confirmed');
+  assert.equal(geoCitationGapUpdates.length, 1);
+  for (const row of [gsc, sourceRows[0], geoCitationGapUpdates[0]]) {
+    assert.equal(row.latestGeoCitationGapSummary, undefined);
+  }
+  assert.deepEqual((await refreshGeo({ recovered }, null)).sourceRows, []);
+});
+
+test('部分恢复只保留其余平台或语言的最新缺口，按 recordedAt 和 ID 稳定排序', async () => {
+  for (const [platform, locale] of [['perplexity', 'en'], ['chatgpt', 'zh']]) {
+    const remaining = { ...oldGap, platform, locale, entityGapSummary: 'remaining gap' };
+    const expected = `[${platform}/${locale} brand_missing,site_uncited] remaining gap`;
+    const success = { ...recovered, occurredAt: undefined, recordedAt: '2026-12-13T19:00:00-05:00' };
+    const tiedGap = { ...oldGap, occurredAt: recovered.occurredAt };
+    for (const runs of [{ oldGap, z: tiedGap, a: success, remaining }, { remaining, a: success, z: tiedGap, oldGap }]) {
+      const { gsc, sourceRows } = await refreshGeo(runs);
+      assert.equal(gsc.latestGeoCitationGapSummary, expected);
+      assert.equal(sourceRows[0].latestGeoCitationGapSummary, expected);
+    }
+  }
+});
+
+test('缺测和保密记录不能清除已有 GEO 摘要', async () => {
+  const { gsc, sourceRows } = await refreshGeo({
+    blocked: { ...recovered, measurementStatus: 'unmeasured_auth_blocked' },
+    restricted: { ...recovered, dataScope: 'client_confidential' },
+  }, 'existing summary');
+  assert.equal(gsc.latestGeoCitationGapSummary, 'existing summary');
+  assert.deepEqual(sourceRows, []);
+});
+
 test('受限承诺同时排除证据和原始通信，无商机也不能为低曝光查询佐证', async () => {
   const set = SEO_GEO_OBJECT_SETS.find(s => s.name === 'ConfirmedBuyerPainSignals').set;
   const intakeBranch = set.sets.find(s => s.left.query?.type === 'CommunicationIntake');
@@ -1747,6 +1804,9 @@ test('分隔号码和即时通讯账号不能进入候选、搜索问句或 GEO 
     '微信号：zhang_san_88 想了解报关审批流程',
     '微信号: zhang_san_88 想了解报关审批流程',
     '加微信 zhang_san_88 了解报关审批流程',
+    '加微信zhang_san_88 了解报关审批流程',
+    '微信号zhang_san_88 想了解报关审批流程',
+    'WeChat zhang.san88 wants customs approval workflow',
     'WeChat: zhang_san_88 wants customs approval workflow',
     'VX：zhang_san_88 想了解报关审批流程',
     '我微信是zhang_san_88 想了解报关审批流程',
@@ -1815,7 +1875,7 @@ test('技术词、行业名和集成查询不会被当作联系方式', async ()
     'telephony integration for crm', 'production line optimization with ai', 'assembly line automation',
     'line items reconciliation for erp', 'mobile banking compliance workflow', 'wechat integration for crm',
     'whatsapp business api integration', 'telegram integration for alerts', '企业微信 webhook 集成', '企业微信 OAuth2 登录',
-    '企业微信: webhook 集成', 'smartphone: workflow integration',
+    '企业微信: webhook 集成', 'smartphone: workflow integration', 'Bluewater Line', 'wechat2cloud integration',
   ]) {
     assert.equal(sanitizeIntentSignalText(query), query);
     const row = await resolveIntentClusterRefreshRow({ ...zeroObservation, query, impressions: 5 }, { objects });

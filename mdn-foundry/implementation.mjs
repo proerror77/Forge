@@ -8990,7 +8990,7 @@ function makeSeoGeoSourceProjection(objectType, fieldMapping) {
 // ---------------------------------------------------------------------------
 
 // 无显式分隔符时，账号须含数字或下划线，避免误删 production line、mobile banking 等技术词。
-const INTENT_CONTACT = /(?:(?<!企业)微信|加微信|手机|电话(?:号码)?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile)(?![A-Za-z]))(?:\s*(?:号|id))?(?:\s*(?:[:：]|是|为|\bis\b)\s*[A-Za-z0-9_.+-]{5,}|\s+(?=[A-Za-z0-9_+-]*[\d_])[A-Za-z0-9_+-]{5,})/i;
+const INTENT_CONTACT = /(?:(?<!企业)微信|加微信|手机|电话(?:号码?)?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile)(?![A-Za-z]))(?:\s*(?:号|id))?(?:\s*(?:[:：]|是|为|\bis\b)\s*[A-Za-z0-9_.+-]{5,}|(?:\s+|(?<=微信号?|手机号?|电话(?:号码?)?))(?=[A-Za-z0-9_.+-]*[\d_])[A-Za-z0-9_.+-]{5,})/i;
 const INTENT_CONTACT_GLOBAL = new RegExp(INTENT_CONTACT.source, 'gi');
 const INTENT_GENERIC_PEERS = new Set([
   '我', '未知', '飞书单聊', '飞书会话', '飞书邮件联系人', 'gmail联系人',
@@ -9340,44 +9340,49 @@ function buildGeoCitationGapSummariesByCluster(geoRuns, clusterByRunId, redactTe
     const p = run?.properties ?? {};
     if (p.measurementStatus !== 'measured') continue;
     if (INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope)) continue;
-    const isGap = p.brandMentioned === false || p.websiteCited === false || Boolean(String(p.entityGapSummary ?? '').trim());
-    if (!isGap) continue;
     const linked = clusterByRunId.get(run.ref.id) ?? [];
+    const time = Date.parse(p.occurredAt ?? p.recordedAt ?? '');
+    const observation = { id: run.ref.id, properties: p, time: Number.isFinite(time) ? time : -Infinity };
     for (const cl of linked) {
       const cid = cl?.ref?.id;
       if (!cid) continue;
       if (!runsByCluster.has(cid)) runsByCluster.set(cid, []);
-      runsByCluster.get(cid).push(run);
+      runsByCluster.get(cid).push(observation);
     }
   }
 
-  const summaryByClusterId = new Map();
+  const geoGapByClusterId = new Map();
   for (const [cid, list] of runsByCluster.entries()) {
-    const sorted = [...list].sort((a, b) => {
-      const ta = String(a.properties?.occurredAt ?? a.properties?.recordedAt ?? '');
-      const tb = String(b.properties?.occurredAt ?? b.properties?.recordedAt ?? '');
-      return tb.localeCompare(ta) || a.ref.id.localeCompare(b.ref.id);
-    });
+    list.sort((a, b) => b.time - a.time || a.id.localeCompare(b.id));
     const parts = [];
-    const seenParts = new Set();
-    for (const run of sorted.slice(0, 3)) {
-      const p = run.properties ?? {};
+    const seenDimensions = new Set();
+    for (const { properties: p } of list) {
+      const dimension = JSON.stringify([p.platform ?? 'geo', p.locale ?? 'en']);
+      if (seenDimensions.has(dimension)) continue;
+      // 成功实测也占用该维度，避免旧缺口在后续刷新中重新出现。
+      seenDimensions.add(dimension);
+      const isGap = p.brandMentioned === false || p.websiteCited === false || Boolean(String(p.entityGapSummary ?? '').trim());
+      if (!isGap) continue;
       const flags = [];
       if (p.brandMentioned === false) flags.push('brand_missing');
       if (p.websiteCited === false) flags.push('site_uncited');
       const gapText = sanitizeIntentSignalText(p.entityGapSummary ?? '', { redactTerms, maxLen: 260 });
       const tag = `[${p.platform ?? 'geo'}/${p.locale ?? 'en'}${flags.length ? ` ${flags.join(',')}` : ''}]`;
       const entry = gapText ? `${tag} ${gapText}` : `${tag} AI citation gap observed`;
-      if (!seenParts.has(entry)) {
-        seenParts.add(entry);
-        parts.push(entry);
-      }
+      parts.push(entry);
+      if (parts.length === 3) break;
     }
     if (parts.length > 0) {
-      summaryByClusterId.set(cid, parts.join(' | ').slice(0, 1200));
+      geoGapByClusterId.set(cid, parts.join(' | ').slice(0, 1200));
     }
   }
-  return summaryByClusterId;
+  return { geoGapByClusterId, measuredGeoClusterIds: new Set(runsByCluster.keys()) };
+}
+
+function latestGeoGapForCluster(state, cluster) {
+  return state.measuredGeoClusterIds.has(cluster.id)
+    ? state.geoGapByClusterId.get(cluster.id)
+    : cluster.properties.latestGeoCitationGapSummary ?? undefined;
 }
 
 export function matchQueryToIntentCluster({ query, normalizedQuery, locale, path }, index) {
@@ -9757,7 +9762,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
   }
 
   const painThemes = extractSanitizedPainThemes(rawPainSignals, { redactTerms, minFrequency: minPainFrequency });
-  const geoGapByClusterId = buildGeoCitationGapSummariesByCluster(geoRuns, clusterByGeoRunId, redactTerms);
+  const { geoGapByClusterId, measuredGeoClusterIds } = buildGeoCitationGapSummariesByCluster(geoRuns, clusterByGeoRunId, redactTerms);
 
   const webPageById = new Map(webPages.map(wp => [wp.ref.id, wp.properties ?? {}]));
   const clusterById = new Map();
@@ -9815,6 +9820,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     clustersByFanOut,
     clustersByPrimaryPath,
     geoGapByClusterId,
+    measuredGeoClusterIds,
     painThemes,
     rawPainSignalCount: rawPainSignals.length,
     accumulatorsByClusterId: new Map(),
@@ -9924,8 +9930,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
       acc.queriesToAppend,
       INTENT_MAX_FAN_OUT_QUERIES,
     );
-    const latestGeoCitationGapSummary =
-      state.geoGapByClusterId.get(existing.id) ?? existingProps.latestGeoCitationGapSummary ?? undefined;
+    const latestGeoCitationGapSummary = latestGeoGapForCluster(state, existing);
     const gscMetricsSummary = summarizeClusterWindowMetrics(acc, sourceVersion);
     const tspRefs = buildClusterTspRefsForAcc(existing.id, acc, existingProps);
 
@@ -9995,8 +10000,7 @@ export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
       fanOutQueries,
       evidenceOrigin: existingProps.evidenceOrigin,
       searchVolumeStatus: 'measured',
-      latestGeoCitationGapSummary:
-        state.geoGapByClusterId.get(candId) ?? existingProps.latestGeoCitationGapSummary ?? undefined,
+      latestGeoCitationGapSummary: latestGeoGapForCluster(state, existingCand),
       gscMetricsSummary: summarizeClusterWindowMetrics(acc, sourceVersion),
       ...buildClusterTspRefsForAcc(candId, acc, existingProps),
       dataScope: existingProps.dataScope ?? 'company_internal',
@@ -10077,11 +10081,13 @@ export async function synthesizeIntentClusterPainSignals(
   const sourceRows = [];
   const emittedClusterIds = new Set();
 
-  // 1. Existing clusters with measured GeoCitationRun citation gaps (preserving unmeasured searchVolumeStatus!)
-  for (const [clusterId, gapSummary] of state.geoGapByClusterId.entries()) {
+  // 1. 实测缺口或已恢复的旧缺口，即使没有 GSC 流量也要同步。
+  for (const clusterId of state.measuredGeoClusterIds) {
     const existing = state.clusterById.get(clusterId);
     if (!existing) continue;
     const p = existing.properties;
+    const gapSummary = latestGeoGapForCluster(state, existing);
+    if (!gapSummary && !p.latestGeoCitationGapSummary) continue;
     geoCitationGapUpdates.push({
       clusterId,
       clusterCode: p.clusterCode,
@@ -10157,7 +10163,7 @@ export async function synthesizeIntentClusterPainSignals(
           fanOutQueries: mergedFanOut,
           evidenceOrigin: p.evidenceOrigin,
           searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
-          latestGeoCitationGapSummary: state.geoGapByClusterId.get(existing.id) ?? p.latestGeoCitationGapSummary,
+          latestGeoCitationGapSummary: latestGeoGapForCluster(state, existing),
           gscMetricsSummary: p.gscMetricsSummary,
           cluster_gsc_impressions_7d: p.gscImpressions7d,
           cluster_gsc_clicks_7d: p.gscClicks7d,
@@ -10193,7 +10199,7 @@ export async function synthesizeIntentClusterPainSignals(
       const p = existingCand.properties;
       const prevFanOut = Array.isArray(p.fanOutQueries) ? p.fanOutQueries : [];
       const mergedFanOut = mergeFanOutQueries(prevFanOut, [theme.canonicalLabel], INTENT_MAX_FAN_OUT_QUERIES);
-      const nextGap = state.geoGapByClusterId.get(cand.id) ?? p.latestGeoCitationGapSummary;
+      const nextGap = latestGeoGapForCluster(state, existingCand);
       const hasChange = mergedFanOut.length > prevFanOut.length || nextGap !== p.latestGeoCitationGapSummary;
       if (hasChange && !emittedClusterIds.has(cand.id)) {
         emittedClusterIds.add(cand.id);

@@ -37,7 +37,7 @@ import {
   SEO_GEO_PIPELINES,
 } from './deploy/activate-v080-seo-geo.mjs';
 import { applyEditPolicies } from './deploy/edit-policies.mjs';
-import { extractSeoGeoInputs, GSC_QUERIES_HEADERS } from './sync/extract-seo-geo-inputs.mjs';
+import { extractSeoGeoInputs, GSC_QUERIES_HEADERS, syncIntentClusterSignals } from './sync/extract-seo-geo-inputs.mjs';
 import { resolveDefaultFoundryEngineDir } from './workshop/solution-package.mjs';
 
 const engineDirectory = process.argv[2] || resolveDefaultFoundryEngineDir();
@@ -498,7 +498,7 @@ try {
     ownerPerson: personSonicRef,
   });
   // GEO-only measured gap on cluster4 (ZERO GSC rows -> proves scheduled refresh applies GEO-only updates!)
-  await act('RecordGeoCitationRun', {
+  const b04Run = {
     id: 'georun-20261213-chatgpt_search-B04-03',
     name: 'GEO-Only Measured Gap B04',
     platform: 'chatgpt_search',
@@ -517,7 +517,8 @@ try {
     dedupeKey: 'e2e-measured-b04',
     cluster: ref('BuyerIntentCluster', 'intent-en-04'),
     ownerPerson: personSonicRef,
-  });
+  };
+  await act('RecordGeoCitationRun', b04Run);
 
   // Seed CRM Evidence & CommunicationIntake (mix of safe signals + noise + job leads + confidential!)
   await act('RecordEvidence', {
@@ -802,7 +803,10 @@ try {
   // cluster_gsc_* TSP ingest, AND SynthesizeIntentClusterPainSignals + submit_index automatically!
   embedInvocations.length = 0;
   const t0 = new Date('2026-12-14T01:10:00Z');
+  // 隔离容器在并发负载下写入可能超过 5 秒，仍须确认同一笔索引事务已应用。
+  const indexApplyTimeoutMs = 30_000;
   const extract1 = await extractSeoGeoInputs({
+    indexApplyTimeoutMs,
     outputDir: csvDir,
     statusFile,
     gatewayUrl: base,
@@ -1008,6 +1012,27 @@ try {
   assert.equal(readFileSync(queriesCsvPath, 'utf8'), queriesCsvText);
   assert.equal(statSync(queriesCsvPath).mtimeMs, pinned.getTime());
 
+  // 同维度恢复后，走真实索引写入并重新读取无 GSC 流量的簇，验证旧摘要消失。
+  await act('RecordGeoCitationRun', {
+    ...b04Run,
+    id: 'georun-20261214-chatgpt_search-B04-04',
+    name: 'GEO-Only Measured Recovery B04',
+    brandMentioned: true, websiteCited: true, citedUrls: ['https://www.mandonothing.com/'],
+    entityGapSummary: undefined,
+    rawAnswerRef: 'e2e://geo/recovered-b04.txt',
+    dedupeKey: 'e2e-recovered-b04',
+  });
+  const syncOptions = { gatewayUrl: base, token: 'operator', indexApplyTimeoutMs,
+    referenceTime: new Date(t0.getTime() + 180_000).toISOString() };
+  const recovery = await syncIntentClusterSignals(syncOptions);
+  assert.equal(recovery.status, 'ok', JSON.stringify(recovery));
+  assert.equal(recovery.sourceRowsSubmitted, 1);
+  const c4Recovered = await readObj('BuyerIntentCluster', 'intent-en-04');
+  assert.equal(c4Recovered.properties.latestGeoCitationGapSummary, undefined);
+  assert.equal(c4Recovered.properties.confirmationState, 'confirmed');
+  assert.equal(c4Recovered.properties.searchVolumeStatus, 'unmeasured');
+  assert.equal((await syncIntentClusterSignals(syncOptions)).status, 'no_change');
+
   report.contractA = {
     columns: GSC_QUERIES_HEADERS.length,
     initialRowsEmitted: extract1.gscQueries.rowsEmitted,
@@ -1025,6 +1050,7 @@ try {
     gscProvisionalCreated: 2,
     crmProvisionalCreated: 1,
     geoOnlyClusterUpdated: true,
+    geoOnlyGapClearedAfterRecovery: true,
     clusterTspSeriesIngested: extract1.clusterTspIngest.seriesSucceeded,
     confirmedFieldAuthorityIntact: true,
     zeroPiiAndConfidentialLeakage: true,
