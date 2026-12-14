@@ -99,6 +99,7 @@ export const FIELD_AUTHORITY_WRITERS = Object.freeze({
   WebPageSiteCrawlSource: { label: '站点巡检', changeVia: '请修改并部署站点，下一次巡检后生效。' },
   WebPageGscSyncSource: { label: 'Google Search Console', changeVia: '该值来自 Google Search Console，不能在 MDN 中修改。' },
   GrowthFunnelAttributionSource: { label: '增长归因采集', changeVia: '这是采集到的归因记录，不能在 MDN 中修改。' },
+  BuyerIntentClusterRefreshSource: { label: '意图词簇三源刷新管道', changeVia: '该值由 pipe-mdn-intent-cluster-refresh 管道自动观测维护，人工仅维护词簇定位、优先级与买家核心问题。' },
   FeishuTaskCompletionSource: { label: '飞书任务', changeVia: '请在飞书任务中修改。' },
 });
 
@@ -251,6 +252,23 @@ export const FIELD_AUTHORITY = Object.freeze({
       ]),
     },
   },
+  BuyerIntentCluster: {
+    represents: '一个买家意图与 Query Fan-Out 词簇。',
+    identity: '既有 84 词簇由 RegisterBuyerIntentCluster 登记（intent-A01..D20），候选簇由三源刷新管道生成（intent-cand-<locale>-<hash8>）。',
+    sourceObject: { always: true },
+    fields: {
+      ...owned(fromSource('BuyerIntentClusterRefreshSource'), [
+        'searchVolumeStatus', 'fanOutQueries', 'latestGeoCitationGapSummary', 'gscMetricsSummary',
+        'gscImpressions7d', 'gscClicks7d', 'gscImpressions28d', 'gscClicks28d', 'gscAvgPosition28d',
+        'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+      ]),
+      ...owned(initialFrom('BuyerIntentClusterRefreshSource'), [
+        'clusterCode', 'name', 'buyerQuestion', 'locale', 'intentType', 'priority',
+        'evidenceOrigin', 'dataScope', 'confirmationState',
+      ]),
+      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt']),
+    },
+  },
   FeishuTaskCompletionSignal: {
     represents: '飞书任务完成的回执信号。',
     identity: '由飞书任务管道按事件摘要写入，全部是来源对象。',
@@ -393,7 +411,7 @@ async function checkFieldAuthorityEdit(graph, objectRef, patch, { crmSync }) {
 function checkFieldAuthorityCreate(objectRef, properties, { crmSync }) {
   const { type, id } = objectRef ?? {};
   if (!Object.hasOwn(FIELD_AUTHORITY, type) || !isSourceObject(type, id, properties)) return;
-  if (type === 'WebPage') return; // 站点页面允许 MDN 登记
+  if (type === 'WebPage' || type === 'BuyerIntentCluster') return; // 站点页面与买家意图词簇允许 MDN 登记
   if (type === 'Opportunity' && crmSync) return; // CRM 商机由 CRM 同步创建
   throw sourceCreateError(type, id);
 }
@@ -652,7 +670,13 @@ async function addEvidence(graph, id, name, kind, source) {
   return item.ref;
 }
 
-async function batchFollow(objects, items, linkName) {
+async function batchFollow(objects, items, linkName, strict = false) {
+  function checkedRows(rows) {
+    if (strict && (!Array.isArray(rows) || rows.some(item => !item?.ref?.id || !item.properties))) {
+      throw new Error(`Incomplete Ontology link read: ${linkName}`);
+    }
+    return rows ?? [];
+  }
   const result = new Map();
   if (!items.length) return result;
   const unique = dedupeRefs(items.map(item => item.ref ?? item));
@@ -661,14 +685,14 @@ async function batchFollow(objects, items, linkName) {
     if (map) {
       const values = [...map.values()];
       for (let i = 0; i < unique.length; i += 1) {
-        result.set(unique[i].id, values[i] ?? []);
+        result.set(unique[i].id, checkedRows(values[i]));
       }
       return result;
     }
   }
   const followed = await allOrSerial(unique.map(r => () => objects.follow(r, linkName)));
   for (let i = 0; i < unique.length; i += 1) {
-    result.set(unique[i].id, followed[i] ?? []);
+    result.set(unique[i].id, checkedRows(followed[i]));
   }
   return result;
 }
@@ -8962,6 +8986,1281 @@ function makeSeoGeoSourceProjection(objectType, fieldMapping) {
 }
 
 // ---------------------------------------------------------------------------
+// Item #176 Phase 2: Native pipe-mdn-intent-cluster-refresh (Contracts B & C)
+// ---------------------------------------------------------------------------
+
+// 无显式分隔符时，账号须含数字或下划线，避免误删 production line、mobile banking 等技术词。
+const INTENT_CONTACT = /(?:(?<!企业)微信|加微信|手机|电话(?:号码?)?|(?<![A-Za-z0-9])(?:vx|wx|wechat|whatsapp|telegram|line|tel|mobile)(?![A-Za-z]))(?:\s*(?:号|id))?(?:\s*(?:[:：]|是|为|\bis\b)\s*[A-Za-z0-9_.+-]{5,}|(?:\s+|(?<=微信号?|手机号?|电话(?:号码?)?))(?=[A-Za-z0-9_.+-]*[\d_])[A-Za-z0-9_.+-]{5,})/i;
+const INTENT_CONTACT_GLOBAL = new RegExp(INTENT_CONTACT.source, 'gi');
+const INTENT_GENERIC_PEERS = new Set([
+  '我', '未知', '飞书单聊', '飞书会话', '飞书邮件联系人', 'gmail联系人',
+  '外部联系人', '已过滤来源', '未知联系人', 'unknown', 'external contact',
+]);
+
+function normalizeIntentText(value) {
+  return String(value ?? '').normalize('NFKC').replace(/[\u2010-\u2015\u2212\uFF0D]/g, '-').replace(/\s+/g, ' ').trim();
+}
+
+const INTENT_PII_PATTERNS = Object.freeze([
+  /https?:\/\/\S+/gi,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  /(?:\+|\b00)\d(?:[\s().\-/_．]*\d){7,17}(?!\d)/g,
+  /(?<![A-Za-z0-9])1[3-9]\d{9}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9-])(?:\+\d{1,3}[\s().\-/_．]?)?(?:\(\d{2,4}\)[\s().\-/_．]?)?\d{3,4}[\s().\-/_．]\d{3,4}[\s().\-/_．]\d{3,4}(?![A-Za-z0-9-])/g,
+  /\b(?:wxid_[A-Za-z0-9_-]+|ou_[A-Za-z0-9_-]+|oc_[A-Za-z0-9_-]+)\b/g,
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|mdn_[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+  /(?<![\d])[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\d])/g,
+  /(?<![\d])62\d{14,17}(?![\d])/g,
+]);
+
+const INTENT_CONFIDENTIAL_SCOPES = new Set(['client_confidential', 'executive_only']);
+const INTENT_CONFIRMED_EVIDENCE_KINDS = new Set(['meeting_minutes', 'outreach_activity', 'confirmed_scope']);
+const INTENT_HIGH_SIGNAL_TRIAGE_STATES = new Set(['signal_submitted', 'decision_escalated']);
+const INTENT_ACTIVE_OPP_STAGES = new Set(OPPORTUNITY_ACTIVE_STAGES);
+const INTENT_SEMANTIC_MERGE_THRESHOLD = 0.86;
+const INTENT_SEMANTIC_AMBIGUITY_MARGIN = 0.02;
+const INTENT_MIN_28D_IMPRESSIONS = 3;
+const INTENT_DEFAULT_MIN_PAIN_FREQUENCY = 2;
+const INTENT_MAX_FAN_OUT_QUERIES = 24;
+
+const INTENT_STOPWORDS_EN = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'how', 'when', 'where', 'which', 'why',
+  'into', 'onto', 'over', 'under', 'about', 'after', 'before', 'between', 'through', 'during',
+  'our', 'your', 'their', 'they', 'them', 'are', 'was', 'were', 'been', 'have', 'has', 'had', 'will',
+  'can', 'could', 'should', 'would', 'need', 'needs', 'want', 'wants', 'using', 'used', 'use',
+  'team', 'teams', 'company', 'client', 'customer', 'buyer', 'buyers', 'meeting', 'notes', 'call',
+  'summary', 'follow', 'followup', 'discussion', 'discussed', 'asked', 'issue', 'issues', 'problem',
+]);
+
+const INTENT_SAFE_LATIN_DOMAIN_TERMS = new Set([
+  'enterprise', 'logistics', 'freight', 'insurance', 'foundry', 'palantir', 'feishu', 'lark',
+  'mandonothing', 'mandoforge', 'ontology', 'agent', 'agents', 'workflow', 'workflows', 'writeback',
+  'governance', 'pilot', 'claims', 'ocean', 'shipping', 'transshipment', 'replanning', 'retail',
+  'supply', 'credit', 'hospital', 'apac', 'singapore', 'china', 'integration', 'alternative',
+  'audit', 'approval', 'erp', 'crm', 'mes', 'rag', 'seo', 'geo', 'b2b', 'fde',
+  'ai', 'bi', 'it', 'os', 'ml', 'qa', 'ui', 'ux', 'pr', 'ci', 'cd', 'sdd', 'tdd',
+  'kpi', 'roi', 'sla', 'api', 'sdk', 'sql', 'csv', 'gsc', 'tsp', 'mcp', 'llm', 'p1', 'p2', 'en', 'zh',
+  // Common 2-letter English function words so short registered names never corrupt grammar
+  'an', 'as', 'at', 'be', 'by', 'do', 'go', 'if', 'in', 'is', 'no', 'of', 'on', 'or', 'so', 'to', 'up', 'us', 'we',
+]);
+
+const INTENT_SAFE_CJK_DOMAIN_TERMS = new Set([
+  '企业', '物流', '货代', '海运', '保险', '理赔', '科技', '信息', '软件', '系统', '智能', '数据',
+  '服务', '中国', '亚太', '官网', '飞书', '本体', '架构', '方案', '试点', '治理', '风控', '财务',
+  '审批', '对账', '写回', '集成', '替代', '报价', '询盘', '工作流', '智能体',
+]);
+
+const INTENT_CACHE_BY_GRAPH = new WeakMap();
+
+export function normalizeIntentQuery(raw) {
+  return String(raw ?? '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizeIntentPath(raw) {
+  const s = String(raw ?? '').trim().split(/[?#]/)[0];
+  if (!s) return '/';
+  const withSlash = s.startsWith('/') ? s : `/${s}`;
+  return withSlash.replace(/\/{2,}/g, '/');
+}
+
+function canonicalPathKey(raw) {
+  const norm = normalizeIntentPath(raw);
+  return norm === '/' ? '/' : norm.replace(/\/+$/, '');
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function cosineSimilarity(vecA, vecB) {
+  if (!Array.isArray(vecA) || !Array.isArray(vecB) || vecA.length === 0 || vecA.length !== vecB.length) {
+    return 0;
+  }
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i += 1) {
+    const a = vecA[i];
+    const b = vecB[i];
+    dot += a * b;
+    normA += a * a;
+    normB += b * b;
+  }
+  if (normA <= 0 || normB <= 0) return 0;
+  return dot / Math.sqrt(normA * normB);
+}
+
+function extractPeerLabelRedactTerms(rawLabel) {
+  if (typeof rawLabel !== 'string') return [];
+  const label = normalizeIntentText(rawLabel).toLowerCase();
+  const name = label.replace(/^(?:飞书单聊|微信单聊|飞书群聊|微信群聊)[·:：\s-]+/, '');
+  const terms = [label, name];
+  // NFKC 已将全角括号和逗号转换为半角。
+  for (const [, members] of name.matchAll(/\(([^)]+)\)/g)) {
+    terms.push(...members.split(/[、,/]/));
+  }
+  return terms.flatMap(term => {
+    const trimmed = term.trim();
+    return /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)+$/.test(trimmed)
+      ? [trimmed, trimmed.replaceAll('.', ' ')] : [trimmed];
+  }).filter(term => term.length >= 2 && !INTENT_GENERIC_PEERS.has(term));
+}
+
+export function sanitizeIntentSignalText(raw, { redactTerms = [], peerLabels = [], maxLen = 400 } = {}) {
+  if (raw === null || raw === undefined) return '';
+  let text = normalizeIntentText(raw);
+  for (const re of INTENT_PII_PATTERNS) {
+    text = text.replace(re, ' ');
+  }
+  // Remove explicit confidential tags or boilerplate prefixes
+  text = text.replace(/\b(?:client_confidential|executive_only)\b/gi, ' ');
+  text = text.replace(/\[(?:AIP|会后跟进|机密|内部)[^\]]*\]/gi, ' ');
+
+  // 对端名称仅用于本条信号。先移除完整名称，避免登记别名先截断姓名。
+  const peers = new Set((Array.isArray(peerLabels) ? peerLabels : []).flatMap(extractPeerLabelRedactTerms));
+  const terms = Array.isArray(redactTerms) ? redactTerms : [];
+  const ordered = peers.size ? [...peers, ...terms].sort((a, b) => b?.length - a?.length) : terms;
+  if (ordered.length) {
+    for (const term of ordered) {
+      if (!term || typeof term !== 'string') continue;
+      const lower = normalizeIntentText(term).toLowerCase();
+      if (!peers.has(lower) && (lower.length < 2 || INTENT_SAFE_CJK_DOMAIN_TERMS.has(lower) ||
+          INTENT_SAFE_LATIN_DOMAIN_TERMS.has(lower) || INTENT_STOPWORDS_EN.has(lower))) continue;
+      const mixed = /\p{Script=Han}/u.test(lower);
+      const pattern = mixed ? [...lower.replace(/ /g, '')].map(escapeRegExp).join('\\s*')
+        : `(?<![A-Za-z0-9])${escapeRegExp(lower)}(?![A-Za-z0-9])`;
+      text = text.replace(new RegExp(pattern, 'giu'), ' ');
+    }
+  }
+
+  // 登记名和对端姓名可能带有 Line 等标签，必须先移除完整名称。
+  text = text.replace(INTENT_CONTACT_GLOBAL, ' ').replace(/\s+/g, ' ').trim();
+  // 无法确认已完整移除的联系方式或身份标识不能进入语义索引。
+  if (INTENT_CONTACT.test(text) || /@|\+\s*\d|\b(?:wxid|ou|oc)_|(?:(?<!企业)微信|邮箱|电话|(?<![A-Za-z0-9])(?:email|phone)(?![A-Za-z]))\s*[:：]\s*\S/i.test(text)) return '';
+  // 仅在号码检查中豁免独立日期和带前缀的标准号，联系方式上下文仍从严检查。
+  const numericCheck = /(?:\b(?:call|tel|mobile|phone|fax|whatsapp)\b|电话|手机|联系)/i.test(text) ? text :
+    text.replace(/\b(?:ISO(?:\/IEC)?|GB(?:\/T)?)\s+\d{3,6}[-:]\d{4}\b(?![\s().\-/_．]*\d)/gi, ' ')
+      .replace(/(?<!\d[\s().\-/_．]*)\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b(?![\s().\-/_．]*\d)/g, ' ');
+  if (/(?:\d[\s().\-/_．]*){7}/.test(numericCheck)) return '';
+  return maxLen > 0 ? text.slice(0, maxLen).trim() : text;
+}
+
+function detectTextLocale(text) {
+  const s = String(text ?? '');
+  const cjkChars = (s.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinChars = (s.match(/[A-Za-z]/g) ?? []).length;
+  if (cjkChars >= 2 && (latinChars === 0 || cjkChars / (cjkChars + latinChars) >= 0.15)) {
+    return 'zh';
+  }
+  return 'en';
+}
+
+function extractTopicTokens(text) {
+  const norm = normalizeIntentQuery(text);
+  const tokens = new Set();
+  for (const w of norm.match(/[a-z0-9][a-z0-9_-]{1,}/g) ?? []) {
+    if (!INTENT_STOPWORDS_EN.has(w)) tokens.add(w);
+  }
+  const cjkRuns = norm.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    if (run.length <= 4) {
+      tokens.add(run);
+    } else {
+      for (let i = 0; i <= run.length - 2; i += 1) {
+        tokens.add(run.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+function tokenJaccard(setA, setB) {
+  if (!setA?.size || !setB?.size) return 0;
+  let inter = 0;
+  for (const t of setA) {
+    if (setB.has(t)) inter += 1;
+  }
+  const union = setA.size + setB.size - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+export function inferIntentType(text, path = '') {
+  const combined = `${normalizeIntentQuery(text)} ${normalizeIntentPath(path).toLowerCase()}`;
+  if (/\b(?:alternative|vs|versus|compare|comparison|palantir|foundry|replace)\b|替代|对比|比较|差异/.test(combined)) {
+    return 'alternative_comparison';
+  }
+  if (/\b(?:pilot|poc|acceptance|scoping|timeline|cost|pricing|budget|4-week|4 week|roi)\b|试点|验收|周期|预算|报价|排期/.test(combined)) {
+    return 'pilot_scoping';
+  }
+  if (/\b(?:freight|ocean|shipping|transshipment|claims|insurance|mes|manufacturing|factory|hospital|retail|supply|cargo|customs)\b|货代|海运|甩柜|理赔|保险|工厂|排产|停机|供应链|医院|零售/.test(combined)) {
+    return 'vertical_pain';
+  }
+  if (/\b(?:feishu|lark|inquiry|crm|bitable|idempotent|webhook|sync|workflow|intake|dedup|dedupe|dispatch)\b|飞书|询盘|多维表格|幂等|防重|工作流|同步|跟进/.test(combined)) {
+    return 'system_workflow';
+  }
+  return 'architecture_governance';
+}
+
+export function mergeFanOutQueries(existingQueries = [], additions = [], maxItems = INTENT_MAX_FAN_OUT_QUERIES) {
+  const result = [];
+  const seen = new Set();
+  for (const raw of existingQueries) {
+    const cleaned = String(raw ?? '').normalize('NFKC').trim().slice(0, 500);
+    if (!cleaned) continue;
+    const key = normalizeIntentQuery(cleaned);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+    if (result.length >= maxItems) return result;
+  }
+  for (const raw of additions) {
+    const cleaned = String(raw ?? '').normalize('NFKC').trim().slice(0, 500);
+    if (!cleaned) continue;
+    const key = normalizeIntentQuery(cleaned);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(cleaned);
+    if (result.length >= maxItems) return result;
+  }
+  return result;
+}
+
+export function buildClusterTspRef(clusterId, metricKey, unit) {
+  return {
+    sync: 'mdn-intent-cluster-refresh',
+    seriesId: `${clusterId}:${metricKey}`,
+    valueKind: 'numeric',
+    unit,
+  };
+}
+
+function isProbablyJsonBlob(text) {
+  const trimmed = String(text ?? '').trim();
+  return (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'));
+}
+
+export function extractSanitizedPainThemes(
+  rawSignals = [],
+  { redactTerms = [], minFrequency = INTENT_DEFAULT_MIN_PAIN_FREQUENCY } = {},
+) {
+  const prepared = [];
+  for (const sig of Array.isArray(rawSignals) ? rawSignals : []) {
+    if (!sig || typeof sig !== 'object') continue;
+    if (sig.sourceSystem === 'social_job_leads') continue;
+    if (INTENT_CONFIDENTIAL_SCOPES.has(sig.dataScope)) continue;
+    const rawText = String(sig.text ?? '').trim();
+    if (!rawText || isProbablyJsonBlob(rawText)) continue;
+    const sanitized = sanitizeIntentSignalText(rawText, { redactTerms, peerLabels: sig.peerLabels, maxLen: 240 });
+    if (sanitized.length < 4) continue;
+    const normalized = normalizeIntentQuery(sanitized);
+    const tokens = extractTopicTokens(normalized);
+    if (tokens.size === 0) continue;
+    const locale = sig.locale === 'zh' || sig.locale === 'en' ? sig.locale : detectTextLocale(sanitized);
+    const vector = embedTextLocal({ text: normalized });
+    prepared.push({
+      signalId: String(sig.signalId ?? ''),
+      signalType: String(sig.signalType ?? 'crm'),
+      sanitized,
+      normalized,
+      locale,
+      tokens,
+      vector,
+      occurredAt: String(sig.occurredAt ?? ''),
+    });
+  }
+
+  // Deterministic ordering before greedy clustering so output never depends on DB scan order
+  prepared.sort((a, b) =>
+    a.locale.localeCompare(b.locale) ||
+    a.normalized.localeCompare(b.normalized) ||
+    a.signalId.localeCompare(b.signalId));
+
+  const groups = [];
+  for (const item of prepared) {
+    let bestGroup = null;
+    let bestScore = -1;
+    for (const grp of groups) {
+      if (grp.locale !== item.locale) continue;
+      const jac = tokenJaccard(item.tokens, grp.tokens);
+      const cos = cosineSimilarity(item.vector, grp.vector);
+      if (jac >= 0.5 || cos >= 0.80) {
+        const score = Math.max(jac, cos);
+        if (score > bestScore) {
+          bestScore = score;
+          bestGroup = grp;
+        }
+      }
+    }
+    if (bestGroup) {
+      bestGroup.signals.push(item);
+      for (const t of item.tokens) bestGroup.tokens.add(t);
+      if (item.occurredAt && item.occurredAt > bestGroup.latestOccurredAt) {
+        bestGroup.latestOccurredAt = item.occurredAt;
+      }
+    } else {
+      groups.push({
+        locale: item.locale,
+        canonicalLabel: item.sanitized,
+        normalizedLabel: item.normalized,
+        tokens: new Set(item.tokens),
+        vector: item.vector,
+        signals: [item],
+        latestOccurredAt: item.occurredAt,
+      });
+    }
+  }
+
+  const effectiveMin = Math.max(1, Number.isInteger(minFrequency) ? minFrequency : INTENT_DEFAULT_MIN_PAIN_FREQUENCY);
+  return groups
+    .filter(grp => grp.signals.length >= effectiveMin)
+    .map(grp => {
+      // Canonical label = shortest clean representative phrase (tie-break lexicographically)
+      const reps = [...grp.signals].sort((a, b) => a.sanitized.length - b.sanitized.length || a.normalized.localeCompare(b.normalized));
+      const canonicalLabel = reps[0].sanitized;
+      const normalizedLabel = reps[0].normalized;
+      const hash8 = createHash('sha256').update(`${grp.locale}|${normalizedLabel}`).digest('hex').slice(0, 8);
+      return {
+        themeKey: `${grp.locale}:${hash8}`,
+        hash8,
+        locale: grp.locale,
+        canonicalLabel,
+        normalizedLabel,
+        signalCount: grp.signals.length,
+        latestOccurredAt: grp.latestOccurredAt || null,
+        tokens: grp.tokens,
+        vector: embedTextLocal({ text: normalizedLabel }),
+      };
+    })
+    .sort((a, b) => b.signalCount - a.signalCount || a.themeKey.localeCompare(b.themeKey));
+}
+
+function buildGeoCitationGapSummariesByCluster(geoRuns, clusterByRunId, redactTerms) {
+  const runsByCluster = new Map();
+  for (const run of geoRuns) {
+    const p = run?.properties ?? {};
+    if (p.measurementStatus !== 'measured') continue;
+    if (INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope)) continue;
+    const linked = clusterByRunId.get(run.ref.id) ?? [];
+    const time = Date.parse(p.occurredAt ?? p.recordedAt ?? '');
+    const observation = { id: run.ref.id, properties: p, time: Number.isFinite(time) ? time : -Infinity };
+    for (const cl of linked) {
+      const cid = cl?.ref?.id;
+      if (!cid) continue;
+      if (!runsByCluster.has(cid)) runsByCluster.set(cid, []);
+      runsByCluster.get(cid).push(observation);
+    }
+  }
+
+  const geoGapByClusterId = new Map();
+  for (const [cid, list] of runsByCluster.entries()) {
+    list.sort((a, b) => b.time - a.time || a.id.localeCompare(b.id));
+    const parts = [];
+    const seenDimensions = new Set();
+    for (const { properties: p } of list) {
+      const dimension = JSON.stringify([p.platform ?? 'geo', p.locale ?? 'en']);
+      if (seenDimensions.has(dimension)) continue;
+      // 成功实测也占用该维度，避免旧缺口在后续刷新中重新出现。
+      seenDimensions.add(dimension);
+      const isGap = p.brandMentioned === false || p.websiteCited === false || Boolean(String(p.entityGapSummary ?? '').trim());
+      if (!isGap) continue;
+      const flags = [];
+      if (p.brandMentioned === false) flags.push('brand_missing');
+      if (p.websiteCited === false) flags.push('site_uncited');
+      const gapText = sanitizeIntentSignalText(p.entityGapSummary ?? '', { redactTerms, maxLen: 260 });
+      const tag = `[${p.platform ?? 'geo'}/${p.locale ?? 'en'}${flags.length ? ` ${flags.join(',')}` : ''}]`;
+      const entry = gapText ? `${tag} ${gapText}` : `${tag} AI citation gap observed`;
+      parts.push(entry);
+      if (parts.length === 3) break;
+    }
+    if (parts.length > 0) {
+      geoGapByClusterId.set(cid, parts.join(' | ').slice(0, 1200));
+    }
+  }
+  return { geoGapByClusterId, measuredGeoClusterIds: new Set(runsByCluster.keys()) };
+}
+
+function latestGeoGapForCluster(state, cluster) {
+  return state.measuredGeoClusterIds.has(cluster.id)
+    ? state.geoGapByClusterId.get(cluster.id)
+    : cluster.properties.latestGeoCitationGapSummary ?? undefined;
+}
+
+export function matchQueryToIntentCluster({ query, normalizedQuery, locale, path }, index) {
+  const normQ = normalizedQuery || normalizeIntentQuery(query);
+  const normLocale = locale === 'zh' ? 'zh' : 'en';
+  const hasPath = typeof path === 'string' && path.trim().length > 0;
+  const pathKey = hasPath ? canonicalPathKey(path) : null;
+  const queryVec = embedTextLocal({ text: normQ });
+  const queryTokens = extractTopicTokens(normQ);
+
+  // Tier 1: Exact match against existing fanOutQueries (prefer exact locale over bilingual)
+  const exactCandidates = (index.clustersByFanOut.get(normQ) ?? [])
+    .filter(c => c.locale === normLocale || c.locale === 'bilingual');
+  if (exactCandidates.length > 0) {
+    const sorted = [...exactCandidates].sort((a, b) => {
+      const aExact = a.locale === normLocale ? 0 : 1;
+      const bExact = b.locale === normLocale ? 0 : 1;
+      return aExact - bExact || a.id.localeCompare(b.id);
+    });
+    return { matched: sorted[0], matchTier: 'exact_fanout', similarity: 1.0 };
+  }
+
+  // Tier 2: Path reverse-lookup via BuyerIntentClusterPrimaryPage (only when an actual source landing path exists)
+  const pageEntry = pathKey ? index.clustersByPrimaryPath.get(pathKey) : null;
+  if (pageEntry) {
+    const localeMatches = pageEntry.clusters.filter(c => c.locale === normLocale || c.locale === 'bilingual');
+    if (localeMatches.length === 1) {
+      const only = localeMatches[0];
+      const isGenericPage = pageEntry.pageRole === 'homepage' || pageEntry.pageRole === 'about_legal';
+      const sim = Math.max(
+        cosineSimilarity(queryVec, only.questionVec),
+        ...only.fanOutVecs.map(v => cosineSimilarity(queryVec, v)),
+      );
+      const jac = tokenJaccard(queryTokens, only.tokens);
+      if (!isGenericPage || sim >= 0.25 || jac >= 0.15) {
+        return { matched: only, matchTier: 'primary_page_path', similarity: Number(sim.toFixed(4)) };
+      }
+    } else if (localeMatches.length > 1) {
+      const isGenericPage = pageEntry.pageRole === 'homepage' || pageEntry.pageRole === 'about_legal';
+      const scored = localeMatches.map(c => {
+        const cos = Math.max(
+          cosineSimilarity(queryVec, c.questionVec),
+          ...c.fanOutVecs.map(v => cosineSimilarity(queryVec, v)),
+        );
+        const jac = tokenJaccard(queryTokens, c.tokens);
+        return { cluster: c, score: 0.7 * cos + 0.3 * jac, cos, jac };
+      }).sort((a, b) => b.score - a.score || a.cluster.id.localeCompare(b.cluster.id));
+      if (scored[0].score >= 0.25 && (scored[0].score - scored[1].score) >= 0.05) {
+        return { matched: scored[0].cluster, matchTier: 'primary_page_path', similarity: Number(scored[0].cos.toFixed(4)) };
+      }
+    }
+  }
+
+  // Tier 3: Same-locale semantic similarity >= 0.86 unambiguous single merge
+  const semanticHits = [];
+  for (const c of index.allClusters) {
+    if (c.locale !== normLocale && c.locale !== 'bilingual') continue;
+    const sim = Math.max(
+      cosineSimilarity(queryVec, c.questionVec),
+      ...c.fanOutVecs.map(v => cosineSimilarity(queryVec, v)),
+    );
+    if (sim >= INTENT_SEMANTIC_MERGE_THRESHOLD) {
+      semanticHits.push({ cluster: c, sim });
+    }
+  }
+  if (semanticHits.length > 0) {
+    semanticHits.sort((a, b) => b.sim - a.sim || a.cluster.id.localeCompare(b.cluster.id));
+    if (
+      semanticHits.length === 1 ||
+      (semanticHits[0].sim - semanticHits[1].sim) >= INTENT_SEMANTIC_AMBIGUITY_MARGIN
+    ) {
+      return {
+        matched: semanticHits[0].cluster,
+        matchTier: 'semantic_same_locale',
+        similarity: Number(semanticHits[0].sim.toFixed(4)),
+      };
+    }
+  }
+
+  return { matched: null, matchTier: 'unmatched', similarity: 0, queryVec, queryTokens };
+}
+
+export function buildIntentCandidateCluster({
+  locale,
+  query,
+  path = '',
+  evidenceOrigin = 'gsc_query',
+  searchVolumeStatus = 'unmeasured',
+  gscMetricsSummary = undefined,
+  tspRefs = {},
+  sourceVersion = 'intent-refresh:v1',
+  occurredAt = undefined,
+  redactTerms = [],
+}) {
+  const normLocale = locale === 'zh' ? 'zh' : 'en';
+  const sanitizedLabel = sanitizeIntentSignalText(query, { redactTerms, maxLen: 200 });
+  if (!sanitizedLabel) return null;
+  const normQ = normalizeIntentQuery(sanitizedLabel);
+  const hash8 = createHash('sha256').update(`${normLocale}|${normQ}`).digest('hex').slice(0, 8);
+  const id = `intent-cand-${normLocale}-${hash8}`;
+  const clusterCode = `CAND-${normLocale.toUpperCase()}-${hash8.toUpperCase()}`;
+  const hasQuestionMark = /[?？]$/.test(sanitizedLabel);
+  const buyerQuestion = hasQuestionMark
+    ? sanitizedLabel
+    : (normLocale === 'zh'
+        ? `企业如何评估与解决「${sanitizedLabel}」？`
+        : `How should B2B teams evaluate and solve "${sanitizedLabel}"?`);
+  return {
+    id,
+    clusterCode,
+    name: `[CAND] ${sanitizedLabel}`.slice(0, 500),
+    buyerQuestion: buyerQuestion.slice(0, 2000),
+    locale: normLocale,
+    intentType: inferIntentType(sanitizedLabel, path),
+    priority: 'backlog',
+    fanOutQueries: [sanitizedLabel.slice(0, 500)],
+    evidenceOrigin,
+    searchVolumeStatus,
+    latestGeoCitationGapSummary: undefined,
+    gscMetricsSummary,
+    ...tspRefs,
+    dataScope: 'company_internal',
+    sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+    sourceId: `${evidenceOrigin}:${normLocale}:${hash8}`,
+    sourceVersion,
+    occurredAt,
+    confirmationState: 'provisional',
+  };
+}
+
+function summarizeClusterWindowMetrics(acc, sourceVersion = null) {
+  const payload = {};
+  if (acc.w28.rows > 0) {
+    const impr = acc.w28.impressions;
+    const clicks = acc.w28.clicks;
+    const ctr = impr > 0 ? Number(Math.min(1, Math.max(0, clicks / impr)).toFixed(6)) : 0;
+    const avgPosition = acc.w28.posWeight > 0
+      ? Number(Math.max(1, acc.w28.posSum / acc.w28.posWeight).toFixed(2))
+      : Number(Math.max(1, acc.w28.posFallbackSum / acc.w28.rows).toFixed(2));
+    payload.window28d = {
+      impressions: impr,
+      clicks,
+      ctr,
+      avgPosition,
+      queryCount: acc.w28.queries.size,
+    };
+  }
+  if (acc.w7.rows > 0) {
+    const impr = acc.w7.impressions;
+    const clicks = acc.w7.clicks;
+    const ctr = impr > 0 ? Number(Math.min(1, Math.max(0, clicks / impr)).toFixed(6)) : 0;
+    const avgPosition = acc.w7.posWeight > 0
+      ? Number(Math.max(1, acc.w7.posSum / acc.w7.posWeight).toFixed(2))
+      : Number(Math.max(1, acc.w7.posFallbackSum / acc.w7.rows).toFixed(2));
+    payload.window7d = {
+      impressions: impr,
+      clicks,
+      ctr,
+      avgPosition,
+      queryCount: acc.w7.queries.size,
+    };
+  }
+  if (acc.matchTiers.size > 0) {
+    payload.matchTiers = [...acc.matchTiers].sort();
+  }
+  if (acc.crmPainMatchCount > 0) {
+    payload.crmPainSignalCount = acc.crmPainMatchCount;
+  }
+  if (sourceVersion && Object.keys(payload).length > 0) {
+    payload.sourceVersion = sourceVersion;
+  }
+  return Object.keys(payload).length > 0 ? JSON.stringify(payload).slice(0, 2000) : undefined;
+}
+
+function buildClusterTspRefsForAcc(clusterId, acc, existingProps = null) {
+  const refs = {};
+  if (acc.w7.rows > 0) {
+    refs.cluster_gsc_impressions_7d = buildClusterTspRef(clusterId, 'cluster_gsc_impressions_7d', 'impressions');
+    refs.cluster_gsc_clicks_7d = buildClusterTspRef(clusterId, 'cluster_gsc_clicks_7d', 'clicks');
+  } else if (existingProps) {
+    if (existingProps.gscImpressions7d) refs.cluster_gsc_impressions_7d = existingProps.gscImpressions7d;
+    if (existingProps.gscClicks7d) refs.cluster_gsc_clicks_7d = existingProps.gscClicks7d;
+  }
+  if (acc.w28.rows > 0) {
+    refs.cluster_gsc_impressions_28d = buildClusterTspRef(clusterId, 'cluster_gsc_impressions_28d', 'impressions');
+    refs.cluster_gsc_clicks_28d = buildClusterTspRef(clusterId, 'cluster_gsc_clicks_28d', 'clicks');
+    refs.cluster_gsc_avg_position_28d = buildClusterTspRef(clusterId, 'cluster_gsc_avg_position_28d', 'position');
+  } else if (existingProps) {
+    if (existingProps.gscImpressions28d) refs.cluster_gsc_impressions_28d = existingProps.gscImpressions28d;
+    if (existingProps.gscClicks28d) refs.cluster_gsc_clicks_28d = existingProps.gscClicks28d;
+    if (existingProps.gscAvgPosition28d) refs.cluster_gsc_avg_position_28d = existingProps.gscAvgPosition28d;
+  }
+  return refs;
+}
+
+function createEmptyMetricAccumulator() {
+  return {
+    seq: 0,
+    w7: { rows: 0, impressions: 0, clicks: 0, posSum: 0, posWeight: 0, posFallbackSum: 0, queries: new Set() },
+    w28: { rows: 0, impressions: 0, clicks: 0, posSum: 0, posWeight: 0, posFallbackSum: 0, queries: new Set() },
+    queriesToAppend: [],
+    matchTiers: new Set(),
+    crmPainMatchCount: 0,
+  };
+}
+
+function addObservationToAccumulator(acc, { windowKind, query, normalizedQuery, impressions, clicks, position, matchTier, crmPainSignalCount = 0 }) {
+  acc.seq += 1;
+  const bucket = windowKind === '7d' ? acc.w7 : acc.w28;
+  bucket.rows += 1;
+  bucket.impressions += impressions;
+  bucket.clicks += clicks;
+  bucket.posSum += position * impressions;
+  bucket.posWeight += impressions;
+  bucket.posFallbackSum += position;
+  if (normalizedQuery) bucket.queries.add(normalizedQuery);
+  if (query) acc.queriesToAppend.push(query);
+  if (matchTier) acc.matchTiers.add(matchTier);
+  if (crmPainSignalCount > acc.crmPainMatchCount) acc.crmPainMatchCount = crmPainSignalCount;
+}
+
+async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INTENT_DEFAULT_MIN_PAIN_FREQUENCY } = {}) {
+  if (!objects || typeof objects.queryAll !== 'function') {
+    throw new Error('Intent cluster refresh requires a valid Foundry Ontology objects graph');
+  }
+  // Fail closed on any Ontology read failure: Organization, Person, and Project queries supply
+  // identity-redaction and confidential-scope safety boundaries, so errors MUST abort refresh.
+  const [clusters, webPages, geoRuns, opportunities, commIntakes, organizations, persons, projects] = await allOrSerial([
+    () => objects.queryAll({ type: 'BuyerIntentCluster' }),
+    () => objects.queryAll({ type: 'WebPage' }),
+    () => objects.queryAll({ type: 'GeoCitationRun' }),
+    () => objects.queryAll({ type: 'Opportunity' }),
+    () => objects.queryAll({ type: 'CommunicationIntake' }),
+    () => objects.queryAll({ type: 'Organization' }),
+    () => objects.queryAll({ type: 'Person' }),
+    () => objects.queryAll({ type: 'Project' }),
+  ]);
+
+  const readLinks = (items, link) => batchFollow(objects, items, link, true);
+  const redactTermsSet = new Set();
+  for (const entity of [...organizations, ...persons, ...projects]) {
+    const p = entity.properties;
+    if (entity.ref.id === 'org-mandonothing' || entity.ref.id === 'person-sonic' || p.orgRole === 'internal') continue;
+    for (const candidate of [p.name, p.legalName, ...(Array.isArray(p.aliases) ? p.aliases : []), ...(Array.isArray(p.mergedAliases) ? p.mergedAliases : [])]) {
+      if (typeof candidate === 'string' && candidate.trim()) redactTermsSet.add(candidate.trim());
+    }
+  }
+  // Redact longest terms first so full company names are stripped before substrings
+  const redactTerms = [...redactTermsSet].sort((a, b) => b.length - a.length || a.localeCompare(b));
+
+  const confidentialProjects = projects.filter(pr => INTENT_CONFIDENTIAL_SCOPES.has(pr?.properties?.dataScope));
+  const confidentialProjectIds = new Set(confidentialProjects.map(pr => pr.ref.id));
+
+  const activeOpportunities = opportunities.filter(opp =>
+    INTENT_ACTIVE_OPP_STAGES.has(opp?.properties?.stage) &&
+    opp?.properties?.confirmationState !== 'revoked',
+  );
+
+  const [primaryPageByClusterId, clusterByGeoRunId, evidencesByActiveOppId, originOppsByConfidentialProjectId] = await allOrSerial([
+    () => readLinks(clusters, 'primaryPage'),
+    () => readLinks(geoRuns, 'cluster'),
+    () => readLinks(activeOpportunities, 'evidences'),
+    () => readLinks(confidentialProjects, 'originOpportunity'),
+  ]);
+
+  const confidentialOppIds = new Set();
+  for (const pr of confidentialProjects) {
+    for (const opp of originOppsByConfidentialProjectId.get(pr.ref.id) ?? []) {
+      if (opp?.ref?.id) confidentialOppIds.add(opp.ref.id);
+    }
+  }
+
+  // Collect CRM buyer pain signals strictly matching ConfirmedBuyerPainSignals scope
+  const seenEvidenceIds = new Set();
+  const safeEvidenceList = [];
+  for (const opp of activeOpportunities) {
+    if (confidentialOppIds.has(opp.ref.id)) continue;
+    for (const ev of evidencesByActiveOppId.get(opp.ref.id) ?? []) {
+      if (!ev?.ref?.id || seenEvidenceIds.has(ev.ref.id)) continue;
+      const p = ev.properties ?? {};
+      if (!INTENT_CONFIRMED_EVIDENCE_KINDS.has(p.kind)) continue;
+      if (p.sourceSystem === 'social_job_leads') continue;
+      if (INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope)) continue;
+      seenEvidenceIds.add(ev.ref.id);
+      safeEvidenceList.push(ev);
+    }
+  }
+
+  // 保密判定独立于活跃商机，双向检查，避免被排除的证据从原始通信重新进入。
+  const targets = map => [...map.values()].flat();
+  const ids = items => new Set(items.map(item => item.ref.id));
+  const [emitted, restrictedCommitments, originIntakes, matched] = await allOrSerial([
+    () => readLinks(commIntakes, 'emittedEvidence'),
+    () => readLinks(confidentialProjects, 'commitments'),
+    () => readLinks(targets(originOppsByConfidentialProjectId), 'communicationIntakes'),
+    () => readLinks(commIntakes, 'matchedOpportunity'),
+  ]);
+  const restrictedEvidence = await readLinks(targets(restrictedCommitments), 'scopeEvidence');
+  const allEvidence = [...safeEvidenceList, ...targets(emitted), ...targets(restrictedEvidence)];
+  const [evidenceSourceIntakesMap, evidenceCommitmentsMap, evidenceOpportunities] = await allOrSerial([
+    () => readLinks(allEvidence, 'sourceIntake'),
+    () => readLinks(allEvidence, 'confirmedCommitment'),
+    () => readLinks(allEvidence, 'opportunity'),
+  ]);
+  const projectsByCommitment = await readLinks(targets(evidenceCommitmentsMap), 'project');
+  const excludedEvidenceIds = ids(targets(restrictedEvidence));
+  const excludedIntakeIds = ids(targets(originIntakes));
+  // ApplyCrmSalesSignal 新建商机时只链接证据，不回填通信的 matchedOpportunity。
+  for (const [id, opps] of evidenceOpportunities) {
+    if (opps.some(opp => confidentialOppIds.has(opp.ref.id))) excludedEvidenceIds.add(id);
+  }
+  for (const [id, commitments] of evidenceCommitmentsMap) {
+    if (commitments.some(c => projectsByCommitment.get(c.ref.id).some(pr =>
+      confidentialProjectIds.has(pr.ref.id) || INTENT_CONFIDENTIAL_SCOPES.has(pr.properties.dataScope)))) {
+      excludedEvidenceIds.add(id);
+    }
+  }
+  for (const id of excludedEvidenceIds) {
+    for (const ci of evidenceSourceIntakesMap.get(id)) excludedIntakeIds.add(ci.ref.id);
+  }
+  for (const ci of commIntakes) {
+    const id = ci.ref.id;
+    if (INTENT_CONFIDENTIAL_SCOPES.has(ci.properties.dataScope) ||
+        confidentialOppIds.has(ci.properties.matchedOpportunityId) ||
+        matched.get(id).some(opp => confidentialOppIds.has(opp.ref.id)) ||
+        emitted.get(id).some(ev => excludedEvidenceIds.has(ev.ref.id))) excludedIntakeIds.add(id);
+  }
+
+  const rawPainSignals = [];
+  const coveredIntakeIds = new Set();
+  for (const ev of safeEvidenceList) {
+    const linkedIntakes = evidenceSourceIntakesMap.get(ev.ref.id) ?? [];
+    if (excludedEvidenceIds.has(ev.ref.id) || linkedIntakes.some(ci =>
+      excludedIntakeIds.has(ci.ref.id) || INTENT_CONFIDENTIAL_SCOPES.has(ci.properties.dataScope))) continue;
+    const p = ev.properties ?? {};
+    const text = String(p.notes ?? p.name ?? '').trim();
+    if (!text) continue;
+    // Deduplicate against originating CommunicationIntake so one triaged message + its emitted Evidence counts once.
+    for (const ci of linkedIntakes) {
+      if (ci?.ref?.id) coveredIntakeIds.add(ci.ref.id);
+    }
+    rawPainSignals.push({
+      signalId: ev.ref.id,
+      signalType: 'evidence',
+      peerLabels: linkedIntakes.map(ci => ci.properties.peerLabel),
+      text,
+      sourceSystem: p.sourceSystem ?? '',
+      dataScope: p.dataScope ?? 'company_internal',
+      occurredAt: p.occurredAt ?? p.recordedAt ?? '',
+    });
+  }
+
+  const candidateIntakes = commIntakes.filter(intake => {
+    const p = intake?.properties ?? {};
+    return (
+      !excludedIntakeIds.has(intake.ref.id) && !coveredIntakeIds.has(intake.ref.id) &&
+      INTENT_HIGH_SIGNAL_TRIAGE_STATES.has(p.triageState) &&
+      p.sourceSystem !== 'social_job_leads' &&
+      !INTENT_CONFIDENTIAL_SCOPES.has(p.dataScope) &&
+      !(p.matchedOpportunityId && confidentialOppIds.has(p.matchedOpportunityId))
+    );
+  });
+
+  for (const intake of candidateIntakes) {
+    const p = intake?.properties ?? {};
+    const text = String(p.topicSummary ?? '').trim();
+    if (!text) continue;
+    rawPainSignals.push({
+      signalId: intake.ref.id,
+      signalType: 'communication_intake',
+      peerLabels: [p.peerLabel],
+      text,
+      sourceSystem: p.sourceSystem ?? '',
+      dataScope: p.dataScope ?? 'company_internal',
+      occurredAt: p.occurredAt ?? p.recordedAt ?? '',
+    });
+  }
+
+  const painThemes = extractSanitizedPainThemes(rawPainSignals, { redactTerms, minFrequency: minPainFrequency });
+  const { geoGapByClusterId, measuredGeoClusterIds } = buildGeoCitationGapSummariesByCluster(geoRuns, clusterByGeoRunId, redactTerms);
+
+  const webPageById = new Map(webPages.map(wp => [wp.ref.id, wp.properties ?? {}]));
+  const clusterById = new Map();
+  const clustersByFanOut = new Map();
+  const clustersByPrimaryPath = new Map();
+  const allClusters = [];
+
+  for (const row of clusters) {
+    const p = row?.properties ?? {};
+    const id = row?.ref?.id ?? p.id;
+    if (!id) continue;
+    const fanOut = Array.isArray(p.fanOutQueries) ? p.fanOutQueries : [];
+    const primaryPageObj = primaryPageByClusterId.get(id)?.[0] ?? null;
+    const primaryPageProps = primaryPageObj
+      ? (primaryPageObj.properties ?? webPageById.get(primaryPageObj.ref.id) ?? {})
+      : null;
+    const primaryPath = primaryPageProps?.path ? canonicalPathKey(primaryPageProps.path) : null;
+    const entry = {
+      id,
+      raw: row,
+      properties: p,
+      locale: p.locale ?? 'en',
+      primaryPath,
+      questionVec: embedTextLocal({ text: normalizeIntentQuery(p.buyerQuestion ?? '') }),
+      fanOutVecs: fanOut.map(q => embedTextLocal({ text: normalizeIntentQuery(q) })),
+      tokens: extractTopicTokens(`${p.buyerQuestion ?? ''} ${fanOut.join(' ')}`),
+    };
+    clusterById.set(id, entry);
+    allClusters.push(entry);
+
+    for (const q of fanOut) {
+      const nq = normalizeIntentQuery(q);
+      if (!nq) continue;
+      if (!clustersByFanOut.has(nq)) clustersByFanOut.set(nq, []);
+      clustersByFanOut.get(nq).push(entry);
+    }
+
+    if (primaryPath) {
+      if (!clustersByPrimaryPath.has(primaryPath)) {
+        clustersByPrimaryPath.set(primaryPath, {
+          pageRole: primaryPageProps?.pageRole ?? 'p2_vertical',
+          clusters: [],
+        });
+      }
+      clustersByPrimaryPath.get(primaryPath).clusters.push(entry);
+    }
+  }
+
+  allClusters.sort((a, b) => a.id.localeCompare(b.id));
+
+  return {
+    redactTerms,
+    clusterById,
+    allClusters,
+    clustersByFanOut,
+    clustersByPrimaryPath,
+    geoGapByClusterId,
+    measuredGeoClusterIds,
+    painThemes,
+    rawPainSignalCount: rawPainSignals.length,
+    accumulatorsByClusterId: new Map(),
+    accumulatorsByCandidateKey: new Map(),
+  };
+}
+
+async function getIntentClusterRefreshState(context) {
+  const objects = context?.objects;
+  if (!objects || typeof objects.queryAll !== 'function') {
+    throw new Error('Intent cluster refresh requires a valid Foundry Ontology objects graph');
+  }
+  // Foundry `wasm_row_transform` creates ONE `fnSignal` per step execution while wrapping
+  // `context.objects` in a fresh bounded-read Proxy on every row invocation. Keying the
+  // WeakMap by `context.signal` (falling back to `context.objects` in direct unit tests)
+  // scopes ontology-load caching and multi-row 7d/28d accumulation cleanly to one build.
+  const cacheKey = context?.signal && typeof context.signal === 'object' ? context.signal : objects;
+  let cached = INTENT_CACHE_BY_GRAPH.get(cacheKey);
+  if (!cached) {
+    cached = loadIntentClusterRefreshContext(objects).catch(err => {
+      INTENT_CACHE_BY_GRAPH.delete(cacheKey);
+      throw err;
+    });
+    INTENT_CACHE_BY_GRAPH.set(cacheKey, cached);
+  }
+  return cached;
+}
+
+function findMatchingCrmPainTheme(queryVec, queryTokens, locale, painThemes) {
+  let best = null;
+  let bestScore = -1;
+  for (const theme of painThemes) {
+    if (theme.locale !== locale) continue;
+    const cos = cosineSimilarity(queryVec, theme.vector);
+    let overlap = 0;
+    for (const t of queryTokens) {
+      if (theme.tokens.has(t)) overlap += 1;
+    }
+    if (cos >= 0.72 || overlap >= 2) {
+      const score = cos + overlap * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        best = theme;
+      }
+    }
+  }
+  return best;
+}
+
+export async function resolveIntentClusterRefreshRow(row = {}, context = {}) {
+  const state = await getIntentClusterRefreshState(context);
+  const rawQuery = String(row.query ?? '').normalize('NFC').trim();
+  const locale = String(row.locale ?? '').trim().toLowerCase() === 'zh' ? 'zh' : 'en';
+  const sourcePath = normalizeIntentPath(row.path ?? '/');
+  const windowKind = String(row.windowKind ?? '28d').trim();
+  const { impressions, clicks, position, ctr } = row;
+  if (![impressions, clicks, position, ctr].every(Number.isFinite) ||
+      impressions < 0 || clicks < 0 || position < 1 || ctr < 0 || ctr > 1) {
+    throw new Error('Invalid GSC query metrics');
+  }
+  const sourceVersion = String(row.sourceVersion ?? 'gsc-queries:unknown').trim() || 'gsc-queries:unknown';
+  const occurredAt = typeof row.occurredAt === 'string' && row.occurredAt.trim() ? row.occurredAt.trim() : undefined;
+
+  const sanitizedQuery = sanitizeIntentSignalText(rawQuery, { redactTerms: state.redactTerms, maxLen: 200 });
+  const sanitizedNormQuery = normalizeIntentQuery(sanitizedQuery);
+  if (!sanitizedQuery || !sanitizedNormQuery) {
+    return {
+      clusterEligible: false,
+      sourcePath,
+      _mergeSeq: 0,
+    };
+  }
+
+  const match = matchQueryToIntentCluster(
+    { query: sanitizedQuery, normalizedQuery: sanitizedNormQuery, locale, path: sourcePath },
+    state,
+  );
+
+  // Case 1: Matched an existing BuyerIntentCluster -> enforce strict Palantir Field Authority!
+  if (match.matched) {
+    const existing = match.matched;
+    const existingProps = existing.properties;
+    let acc = state.accumulatorsByClusterId.get(existing.id);
+    if (!acc) {
+      acc = createEmptyMetricAccumulator();
+      state.accumulatorsByClusterId.set(existing.id, acc);
+    }
+    const matchingPain = findMatchingCrmPainTheme(
+      embedTextLocal({ text: sanitizedNormQuery }),
+      extractTopicTokens(sanitizedNormQuery),
+      locale,
+      state.painThemes,
+    );
+    addObservationToAccumulator(acc, {
+      windowKind,
+      query: sanitizedQuery,
+      normalizedQuery: sanitizedNormQuery,
+      impressions,
+      clicks,
+      position,
+      matchTier: match.matchTier,
+      crmPainSignalCount: matchingPain?.signalCount ?? 0,
+    });
+
+    const fanOutQueries = mergeFanOutQueries(
+      Array.isArray(existingProps.fanOutQueries) ? existingProps.fanOutQueries : [],
+      acc.queriesToAppend,
+      INTENT_MAX_FAN_OUT_QUERIES,
+    );
+    const latestGeoCitationGapSummary = latestGeoGapForCluster(state, existing);
+    const gscMetricsSummary = summarizeClusterWindowMetrics(acc, sourceVersion);
+    const tspRefs = buildClusterTspRefsForAcc(existing.id, acc, existingProps);
+
+    // CRITICAL FIELD AUTHORITY INVARIANT:
+    // Action-owned / Human-owned fields are copied VERBATIM from existing object (NEVER overwritten, NEVER downgrading 'confirmed').
+    return {
+      id: existing.id,
+      clusterCode: existingProps.clusterCode,
+      name: existingProps.name,
+      buyerQuestion: existingProps.buyerQuestion,
+      locale: existingProps.locale,
+      intentType: existingProps.intentType,
+      priority: existingProps.priority,
+      fanOutQueries,
+      evidenceOrigin: existingProps.evidenceOrigin,
+      searchVolumeStatus: 'measured',
+      latestGeoCitationGapSummary,
+      gscMetricsSummary,
+      ...tspRefs,
+      dataScope: existingProps.dataScope ?? 'company_internal',
+      sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+      sourceId: existingProps.sourceId || existing.id,
+      sourceVersion,
+      occurredAt,
+      confirmationState: existingProps.confirmationState,
+      sourcePath,
+      clusterEligible: true,
+      _mergeSeq: acc.seq,
+    };
+  }
+
+  // Case 2: Unmatched query -> check candidate threshold (28d impressions >= 3 OR frequent sanitized CRM pain theme)
+  const candHash8 = createHash('sha256').update(`${locale}|${sanitizedNormQuery}`).digest('hex').slice(0, 8);
+  const candId = `intent-cand-${locale}-${candHash8}`;
+
+  // If this candidate ID already exists in Ontology (including previously promoted 'confirmed' cluster!), treat as existing!
+  const existingCand = state.clusterById.get(candId);
+  if (existingCand) {
+    const existingProps = existingCand.properties;
+    let acc = state.accumulatorsByClusterId.get(candId);
+    if (!acc) {
+      acc = createEmptyMetricAccumulator();
+      state.accumulatorsByClusterId.set(candId, acc);
+    }
+    addObservationToAccumulator(acc, {
+      windowKind,
+      query: sanitizedQuery,
+      normalizedQuery: sanitizedNormQuery,
+      impressions,
+      clicks,
+      position,
+      matchTier: 'existing_candidate',
+    });
+    const fanOutQueries = mergeFanOutQueries(
+      Array.isArray(existingProps.fanOutQueries) ? existingProps.fanOutQueries : [],
+      acc.queriesToAppend,
+      INTENT_MAX_FAN_OUT_QUERIES,
+    );
+    return {
+      id: candId,
+      clusterCode: existingProps.clusterCode,
+      name: existingProps.name,
+      buyerQuestion: existingProps.buyerQuestion,
+      locale: existingProps.locale,
+      intentType: existingProps.intentType,
+      priority: existingProps.priority,
+      fanOutQueries,
+      evidenceOrigin: existingProps.evidenceOrigin,
+      searchVolumeStatus: 'measured',
+      latestGeoCitationGapSummary: latestGeoGapForCluster(state, existingCand),
+      gscMetricsSummary: summarizeClusterWindowMetrics(acc, sourceVersion),
+      ...buildClusterTspRefsForAcc(candId, acc, existingProps),
+      dataScope: existingProps.dataScope ?? 'company_internal',
+      sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+      sourceId: existingProps.sourceId || candId,
+      sourceVersion,
+      occurredAt,
+      confirmationState: existingProps.confirmationState,
+      sourcePath,
+      clusterEligible: true,
+      _mergeSeq: acc.seq,
+    };
+  }
+
+  const candKey = `${locale}|${sanitizedNormQuery}`;
+  let acc = state.accumulatorsByCandidateKey.get(candKey);
+  if (!acc) {
+    acc = createEmptyMetricAccumulator();
+    state.accumulatorsByCandidateKey.set(candKey, acc);
+  }
+  const matchingPain = findMatchingCrmPainTheme(match.queryVec, match.queryTokens, locale, state.painThemes);
+  addObservationToAccumulator(acc, {
+    windowKind,
+    query: sanitizedQuery,
+    normalizedQuery: sanitizedNormQuery,
+    impressions,
+    clicks,
+    position,
+    matchTier: matchingPain ? 'crm_pain_corroborated' : 'gsc_unmatched_candidate',
+    crmPainSignalCount: matchingPain?.signalCount ?? 0,
+  });
+
+  const meets28dThreshold = acc.w28.rows > 0 && acc.w28.impressions >= INTENT_MIN_28D_IMPRESSIONS;
+  const meetsCrmPainThreshold = Boolean(matchingPain && matchingPain.signalCount >= INTENT_DEFAULT_MIN_PAIN_FREQUENCY);
+  if (!meets28dThreshold && !meetsCrmPainThreshold) {
+    return {
+      clusterEligible: false,
+      sourcePath,
+      _mergeSeq: acc.seq,
+    };
+  }
+
+  const candidate = buildIntentCandidateCluster({
+    locale,
+    query: sanitizedQuery,
+    normalizedQuery: sanitizedNormQuery,
+    path: sourcePath,
+    evidenceOrigin: meetsCrmPainThreshold && !meets28dThreshold ? 'crm_opportunity' : 'gsc_query',
+    searchVolumeStatus: 'measured',
+    gscMetricsSummary: summarizeClusterWindowMetrics(acc, sourceVersion),
+    tspRefs: buildClusterTspRefsForAcc(candId, acc),
+    sourceVersion,
+    occurredAt,
+    redactTerms: state.redactTerms,
+  });
+  if (!candidate) return { clusterEligible: false, sourcePath, _mergeSeq: acc.seq };
+  candidate.fanOutQueries = mergeFanOutQueries([], acc.queriesToAppend, INTENT_MAX_FAN_OUT_QUERIES);
+
+  return {
+    ...candidate,
+    sourcePath,
+    clusterEligible: true,
+    _mergeSeq: acc.seq,
+  };
+}
+
+export async function synthesizeIntentClusterPainSignals(
+  { minPainFrequency = INTENT_DEFAULT_MIN_PAIN_FREQUENCY, referenceTime } = {},
+  context = {},
+) {
+  const effectiveNow = referenceTime || nowIso(context);
+  const state = await loadIntentClusterRefreshContext(context?.objects, { minPainFrequency });
+  const sourceVersion = `ontology-signals:${String(effectiveNow).slice(0, 10)}`;
+
+  const geoCitationGapUpdates = [];
+  const crmMatchedClusterUpdates = [];
+  const provisionalCandidates = [];
+  const sourceRows = [];
+  const emittedClusterIds = new Set();
+
+  // 1. 实测缺口或已恢复的旧缺口，即使没有 GSC 流量也要同步。
+  for (const clusterId of state.measuredGeoClusterIds) {
+    const existing = state.clusterById.get(clusterId);
+    if (!existing) continue;
+    const p = existing.properties;
+    const gapSummary = latestGeoGapForCluster(state, existing);
+    if (!gapSummary && !p.latestGeoCitationGapSummary) continue;
+    geoCitationGapUpdates.push({
+      clusterId,
+      clusterCode: p.clusterCode,
+      latestGeoCitationGapSummary: gapSummary,
+      searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
+    });
+    if (p.latestGeoCitationGapSummary !== gapSummary) {
+      emittedClusterIds.add(clusterId);
+      sourceRows.push({
+        id: clusterId,
+        clusterCode: p.clusterCode,
+        name: p.name,
+        buyerQuestion: p.buyerQuestion,
+        locale: p.locale,
+        intentType: p.intentType,
+        priority: p.priority,
+        fanOutQueries: Array.isArray(p.fanOutQueries) ? [...p.fanOutQueries] : [],
+        evidenceOrigin: p.evidenceOrigin,
+        // NEVER fabricate 'measured' or fake 0 when no GSC observation exists!
+        searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
+        latestGeoCitationGapSummary: gapSummary,
+        gscMetricsSummary: p.gscMetricsSummary,
+        cluster_gsc_impressions_7d: p.gscImpressions7d,
+        cluster_gsc_clicks_7d: p.gscClicks7d,
+        cluster_gsc_impressions_28d: p.gscImpressions28d,
+        cluster_gsc_clicks_28d: p.gscClicks28d,
+        cluster_gsc_avg_position_28d: p.gscAvgPosition28d,
+        dataScope: p.dataScope ?? 'company_internal',
+        sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+        sourceId: p.sourceId || clusterId,
+        sourceVersion,
+        occurredAt: effectiveNow,
+        confirmationState: p.confirmationState,
+      });
+    }
+  }
+
+  // 2. Frequent sanitized CRM buyer pain themes (ConfirmedBuyerPainSignals)
+  for (const theme of state.painThemes) {
+    const match = matchQueryToIntentCluster(
+      { query: theme.canonicalLabel, normalizedQuery: theme.normalizedLabel, locale: theme.locale, path: '' },
+      state,
+    );
+    if (match.matched) {
+      const existing = match.matched;
+      const p = existing.properties;
+      crmMatchedClusterUpdates.push({
+        clusterId: existing.id,
+        matchTier: match.matchTier,
+        themeLabel: theme.canonicalLabel,
+        signalCount: theme.signalCount,
+      });
+      const mergedFanOut = mergeFanOutQueries(
+        Array.isArray(p.fanOutQueries) ? p.fanOutQueries : [],
+        [theme.canonicalLabel],
+        INTENT_MAX_FAN_OUT_QUERIES,
+      );
+      if (emittedClusterIds.has(existing.id)) {
+        const existingRow = sourceRows.find(r => r.id === existing.id);
+        if (existingRow) {
+          existingRow.fanOutQueries = mergeFanOutQueries(existingRow.fanOutQueries, [theme.canonicalLabel], INTENT_MAX_FAN_OUT_QUERIES);
+        }
+      } else if (mergedFanOut.length > (Array.isArray(p.fanOutQueries) ? p.fanOutQueries.length : 0)) {
+        emittedClusterIds.add(existing.id);
+        sourceRows.push({
+          id: existing.id,
+          clusterCode: p.clusterCode,
+          name: p.name,
+          buyerQuestion: p.buyerQuestion,
+          locale: p.locale,
+          intentType: p.intentType,
+          priority: p.priority,
+          fanOutQueries: mergedFanOut,
+          evidenceOrigin: p.evidenceOrigin,
+          searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
+          latestGeoCitationGapSummary: latestGeoGapForCluster(state, existing),
+          gscMetricsSummary: p.gscMetricsSummary,
+          cluster_gsc_impressions_7d: p.gscImpressions7d,
+          cluster_gsc_clicks_7d: p.gscClicks7d,
+          cluster_gsc_impressions_28d: p.gscImpressions28d,
+          cluster_gsc_clicks_28d: p.gscClicks28d,
+          cluster_gsc_avg_position_28d: p.gscAvgPosition28d,
+          dataScope: p.dataScope ?? 'company_internal',
+          sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+          sourceId: p.sourceId || existing.id,
+          sourceVersion,
+          occurredAt: theme.latestOccurredAt || effectiveNow,
+          confirmationState: p.confirmationState,
+        });
+      }
+      continue;
+    }
+
+    const cand = buildIntentCandidateCluster({
+      locale: theme.locale,
+      query: theme.canonicalLabel,
+      normalizedQuery: theme.normalizedLabel,
+      evidenceOrigin: 'crm_opportunity',
+      // Unmeasured until real GSC observation arrives — NEVER fake 0!
+      searchVolumeStatus: 'unmeasured',
+      sourceVersion,
+      occurredAt: theme.latestOccurredAt || effectiveNow,
+      redactTerms: state.redactTerms,
+    });
+    if (!cand) continue;
+    const existingCand = state.clusterById.get(cand.id);
+    if (existingCand) {
+      // Never overwrite Action-owned fields or downgrade confirmed; emit only if fanOutQueries or GEO gap actually changed!
+      const p = existingCand.properties;
+      const prevFanOut = Array.isArray(p.fanOutQueries) ? p.fanOutQueries : [];
+      const mergedFanOut = mergeFanOutQueries(prevFanOut, [theme.canonicalLabel], INTENT_MAX_FAN_OUT_QUERIES);
+      const nextGap = latestGeoGapForCluster(state, existingCand);
+      const hasChange = mergedFanOut.length > prevFanOut.length || nextGap !== p.latestGeoCitationGapSummary;
+      if (hasChange && !emittedClusterIds.has(cand.id)) {
+        emittedClusterIds.add(cand.id);
+        sourceRows.push({
+          id: cand.id,
+          clusterCode: p.clusterCode,
+          name: p.name,
+          buyerQuestion: p.buyerQuestion,
+          locale: p.locale,
+          intentType: p.intentType,
+          priority: p.priority,
+          fanOutQueries: mergedFanOut,
+          evidenceOrigin: p.evidenceOrigin,
+          searchVolumeStatus: p.searchVolumeStatus ?? 'unmeasured',
+          latestGeoCitationGapSummary: nextGap,
+          gscMetricsSummary: p.gscMetricsSummary,
+          cluster_gsc_impressions_7d: p.gscImpressions7d,
+          cluster_gsc_clicks_7d: p.gscClicks7d,
+          cluster_gsc_impressions_28d: p.gscImpressions28d,
+          cluster_gsc_clicks_28d: p.gscClicks28d,
+          cluster_gsc_avg_position_28d: p.gscAvgPosition28d,
+          dataScope: p.dataScope ?? 'company_internal',
+          sourceSystem: 'pipe-mdn-intent-cluster-refresh',
+          sourceId: p.sourceId || cand.id,
+          sourceVersion,
+          occurredAt: theme.latestOccurredAt || effectiveNow,
+          confirmationState: p.confirmationState,
+        });
+      }
+    } else if (!emittedClusterIds.has(cand.id)) {
+      emittedClusterIds.add(cand.id);
+      provisionalCandidates.push({
+        id: cand.id,
+        clusterCode: cand.clusterCode,
+        locale: cand.locale,
+        buyerQuestion: cand.buyerQuestion,
+        intentType: cand.intentType,
+        signalCount: theme.signalCount,
+        confirmationState: 'provisional',
+        searchVolumeStatus: 'unmeasured',
+      });
+      sourceRows.push(cand);
+    }
+  }
+
+  return {
+    scannedPainSignals: state.rawPainSignalCount,
+    frequentPainThemes: state.painThemes.map(t => ({
+      themeKey: t.themeKey,
+      locale: t.locale,
+      canonicalLabel: t.canonicalLabel,
+      signalCount: t.signalCount,
+    })),
+    geoCitationGapUpdates,
+    crmMatchedClusterUpdates,
+    provisionalCandidates,
+    sourceRows,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Module Registration
 // ---------------------------------------------------------------------------
 
@@ -9675,6 +10974,8 @@ export function register() {
     ['ListDistributionAssets', listDistributionAssets],
     ['ListGrowthHypotheses', listGrowthHypotheses],
     ['CheckGrowthMachineryCompliance', checkGrowthMachineryCompliance],
+    ['ResolveIntentClusterRefreshRow', resolveIntentClusterRefreshRow],
+    ['SynthesizeIntentClusterPainSignals', synthesizeIntentClusterPainSignals],
 
     // Dual-track ML priority scoring via Foundry ctx.compute.invoke()
     ['ScoreCommunicationIntakePriority', scoreCommunicationIntakePriority],
@@ -9723,6 +11024,7 @@ export function register() {
       ['ReadWebPageSiteCrawlSnapshot', makeCrmSnapshotReader()],
       ['ReadWebPageGscSyncSnapshot', makeCrmSnapshotReader()],
       ['ReadGrowthFunnelAttributionSnapshot', makeCrmSnapshotReader()],
+      ['ReadBuyerIntentClusterRefreshSnapshot', makeCrmSnapshotReader()],
     ]),
     functions: [
       {
@@ -9796,6 +11098,17 @@ export function register() {
         'id', 'name', 'kind', 'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
         'sourceSystem', 'sourceId', 'confirmationState', 'notes', 'matchedOpportunityId',
       ])],
+      ['BuyerIntentClusterRefreshSource', makeSeoGeoSourceProjection('BuyerIntentCluster', {
+        id: 'id', clusterCode: 'clusterCode', name: 'name', buyerQuestion: 'buyerQuestion',
+        locale: 'locale', intentType: 'intentType', priority: 'priority', fanOutQueries: 'fanOutQueries',
+        evidenceOrigin: 'evidenceOrigin', searchVolumeStatus: 'searchVolumeStatus',
+        latestGeoCitationGapSummary: 'latestGeoCitationGapSummary', gscMetricsSummary: 'gscMetricsSummary',
+        gscImpressions7d: 'cluster_gsc_impressions_7d', gscClicks7d: 'cluster_gsc_clicks_7d',
+        gscImpressions28d: 'cluster_gsc_impressions_28d', gscClicks28d: 'cluster_gsc_clicks_28d',
+        gscAvgPosition28d: 'cluster_gsc_avg_position_28d', dataScope: 'dataScope',
+        sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion',
+        occurredAt: 'occurredAt', confirmationState: 'confirmationState',
+      })],
     ]),
   };
 }
@@ -9929,10 +11242,13 @@ export function embedTextLocal({ text }) {
 // ---------------------------------------------------------------------------
 function normalizePipelineRow(row) {
   const out = {};
-  const boolFields = new Set(['sellerSide', 'actionableSales', 'canonicalOk', 'hreflangOk', 'inSitemap', 'isTest', 'landingPageRegistered']);
-  const numFields = new Set(['confidence']);
+  const boolFields = new Set(['sellerSide', 'actionableSales', 'canonicalOk', 'hreflangOk', 'inSitemap', 'isTest', 'landingPageRegistered', 'isBrandNav', 'clusterEligible']);
+  const numFields = new Set(['confidence', 'impressions', 'clicks', 'ctr', 'position', '_mergeSeq']);
   const intFields = new Set(['targetOpportunityRevision', 'httpStatus']);
-  const jsonObjFields = new Set(['gsc_impressions_7d', 'gsc_clicks_7d', 'gsc_avg_position_7d', 'gsc_impressions_28d', 'http_latency_ms']);
+  const jsonObjFields = new Set([
+    'gsc_impressions_7d', 'gsc_clicks_7d', 'gsc_avg_position_7d', 'gsc_impressions_28d', 'http_latency_ms',
+    'cluster_gsc_impressions_7d', 'cluster_gsc_clicks_7d', 'cluster_gsc_impressions_28d', 'cluster_gsc_clicks_28d', 'cluster_gsc_avg_position_28d',
+  ]);
   for (const [key, rawVal] of Object.entries(row ?? {})) {
     if (rawVal === null || rawVal === undefined) {
       out[key] = undefined;
@@ -9955,7 +11271,7 @@ function normalizePipelineRow(row) {
       }
       continue;
     }
-    if (key === 'aliases') {
+    if (key === 'aliases' || key === 'fanOutQueries') {
       if (Array.isArray(rawVal)) {
         const cleaned = rawVal.map(v => String(v).trim()).filter(Boolean);
         out[key] = cleaned.length ? cleaned : undefined;
@@ -10107,7 +11423,7 @@ export function evaluateMdnCompanyRelease(model, bindings) {
     const a = actionMap.get(name);
     return !a || !Array.isArray(a.submissionCriteria) || a.submissionCriteria.length === 0;
   });
-  const seoGeoSources = ['WebPageSiteCrawlSource', 'WebPageGscSyncSource', 'GrowthFunnelAttributionSource'];
+  const seoGeoSources = ['WebPageSiteCrawlSource', 'WebPageGscSyncSource', 'GrowthFunnelAttributionSource', 'BuyerIntentClusterRefreshSource'];
   const seoGeoSourcesBound = seoGeoSources.every(s => srcNames.has(s) && Boolean(described.sources?.[s]));
   const seoGeoMachineryOk = ['GrowthHypothesisStageLog', 'DistributionAssetStatusLog'].every(
     n => Boolean(objMap.get(n)?.machinery),

@@ -2,14 +2,14 @@
 # MDNCompany v0.8.1 Read-Only SEO / GEO Upstream Pipeline Extractor Runner
 #
 # LaunchAgent (`com.mandonothing.mdn-company.seo-geo-extract`, daily 08:40 CST — 10 min before
-# Foundry's native D1 PipelineSyncScheduler window: 08:50 site-crawl, 09:00 gsc-sync, 09:05 crm-funnel-link).
+# Foundry's native D1 PipelineSyncScheduler window: 08:50 site-crawl, 09:00 gsc-sync, 09:05 crm-funnel-link, 09:10 intent-cluster-refresh).
 #
 # Strictly read-only toward Ontology Actions (zero Action writes):
 #   - Queries live WebPage / Opportunity / Evidence / GrowthHypothesis via POST /ontology/query
 #   - Crawls https://www.mandonothing.com sitemap & canonical pages
-#   - Reads Google Search Console Search Analytics (7d & 28d) + URL Inspection (indexStatus & lastCrawlAt),
-#     preserving TSP with 0-row CSV on OAuth failure and degrading gracefully per-URL on URL Inspection failure
-#   - Writes mdn_site_crawl.csv, mdn_gsc_sync.csv, mdn_crm_funnel_link.csv incrementally & atomically into
+#   - Reads Google Search Console Search Analytics (7d & 28d by page AND by query+page) + URL Inspection (indexStatus & lastCrawlAt),
+#     failing closed without fabricating 0s on OAuth/API failure and degrading gracefully per-URL on URL Inspection failure
+#   - Writes mdn_site_crawl.csv, mdn_gsc_sync.csv, mdn_gsc_queries.csv, mdn_crm_funnel_link.csv incrementally & atomically into
 #     $MDN_COMPANY_PIPELINE_INPUTS_DIR (default ~/.mdn-company/pipeline-inputs/)
 #   - Ingests real observed TimeSeries points via native POST /ontology/services/ingest_time_series
 #   - Immediately triggers changed D1 pipelines via native POST /ontology/services/run_pipeline

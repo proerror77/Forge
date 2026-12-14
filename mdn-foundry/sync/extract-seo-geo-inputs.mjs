@@ -129,6 +129,12 @@ export const GSC_SYNC_HEADERS = Object.freeze([
   'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
 ]);
 
+export const GSC_QUERIES_HEADERS = Object.freeze([
+  'id', 'query', 'normalizedQuery', 'locale', 'url', 'path',
+  'windowKind', 'impressions', 'clicks', 'ctr', 'position',
+  'isBrandNav', 'sourceSystem', 'sourceVersion', 'occurredAt',
+]);
+
 export const CRM_FUNNEL_HEADERS = Object.freeze([
   'id', 'name', 'kind', 'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
   'sourceSystem', 'sourceId', 'confirmationState', 'notes', 'matchedOpportunityId',
@@ -1564,6 +1570,781 @@ export async function extractGscSync({
     },
     urlInspection: urlInspectionSummary,
   };
+}
+
+const DEFAULT_GSC_QUERIES_ROW_LIMIT = 25_000;
+const DEFAULT_GSC_QUERIES_MAX_PAGES = 10;
+
+const BRAND_NAV_PHRASES = Object.freeze([
+  'www.mandonothing.com',
+  'mandonothing.com',
+  'man do nothing',
+  'mando nothing',
+  'mandonothing',
+  'mando forge',
+  'mandoforge',
+  'mdn-foundry',
+  'mdn foundry',
+  'mdncompany',
+  'operation front',
+  'operation forge',
+]);
+
+const BRAND_NAV_MODIFIER_TOKENS = new Set([
+  'home', 'homepage', 'official', 'website', 'site', 'web', 'about', 'contact',
+  'privacy', 'terms', 'login', 'signin', 'company', 'com', 'www', 'io', 'app',
+  'github', 'linkedin', 'blog', 'page', 'pages', 'cn', 'en', 'zh',
+  '官网', '官方', '官方网站', '首页', '关于', '关于我们', '联系', '联系我们',
+  '网站', '主页', '简介', '介绍', '登录', '公司', '地址', '入口',
+]);
+
+export function normalizeGscQueryText(raw) {
+  const query = String(raw ?? '').normalize('NFC').trim();
+  const normalizedQuery = query.toLowerCase().replace(/\s+/g, ' ').trim();
+  return { query, normalizedQuery };
+}
+
+export function deriveGscQueryLocale(pathname) {
+  const norm = String(pathname ?? '/').trim();
+  return norm === '/zh' || norm.startsWith('/zh/') ? 'zh' : 'en';
+}
+
+export function buildGscQueryId(windowKind, locale, normalizedQuery, normalizedPath, nonCanonicalOrigin = null) {
+  const key = nonCanonicalOrigin
+    ? `${nonCanonicalOrigin}|${locale}|${normalizedQuery}|${normalizedPath}`
+    : `${locale}|${normalizedQuery}|${normalizedPath}`;
+  const hash16 = createHash('sha256')
+    .update(key)
+    .digest('hex')
+    .slice(0, 16);
+  return `gscq:${windowKind}:${hash16}`;
+}
+
+export function classifyBrandNavQuery(rawQuery) {
+  const { normalizedQuery } = normalizeGscQueryText(rawQuery);
+  if (!normalizedQuery) return false;
+  let remainder = normalizedQuery
+    .replace(/^https?:\/\//i, '')
+    .replace(/[/\\|,:;!?？，。、()[\]{}"'`~]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let matchedBrand = false;
+  for (const phrase of BRAND_NAV_PHRASES) {
+    if (remainder.includes(phrase)) {
+      matchedBrand = true;
+      remainder = remainder.split(phrase).join(' ');
+    }
+  }
+  if (!matchedBrand) return false;
+
+  const cleaned = remainder.replace(/[-._]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return true;
+
+  // Extract Latin tokens and CJK runs; every remaining token must be a pure navigational modifier.
+  const latinTokens = cleaned.match(/[a-z0-9]+/g) ?? [];
+  const cjkRuns = cleaned.match(/[\u4e00-\u9fff]+/g) ?? [];
+  for (const tok of latinTokens) {
+    if (!BRAND_NAV_MODIFIER_TOKENS.has(tok)) return false;
+  }
+  for (const run of cjkRuns) {
+    if (BRAND_NAV_MODIFIER_TOKENS.has(run)) continue;
+    // Allow concatenation of known 2-char nav modifiers (e.g. "官网首页", "官方网站")
+    let rest = run;
+    let progressed = true;
+    while (rest.length > 0 && progressed) {
+      progressed = false;
+      for (const mod of BRAND_NAV_MODIFIER_TOKENS) {
+        if (/^[\u4e00-\u9fff]+$/.test(mod) && rest.startsWith(mod)) {
+          rest = rest.slice(mod.length);
+          progressed = true;
+          break;
+        }
+      }
+    }
+    if (rest.length > 0) return false;
+  }
+  return true;
+}
+
+export async function extractGscQueries({
+  websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
+  siteUrl = null,
+  gscConfigOverride = null,
+  tokenResolver = resolveGscAccessToken,
+  resolvedToken = null,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  rowLimit = DEFAULT_GSC_QUERIES_ROW_LIMIT,
+  maxPages = DEFAULT_GSC_QUERIES_MAX_PAGES,
+  now = new Date(),
+} = {}) {
+  const gscConfig = {
+    ...loadGscConfig(websiteRepoDir),
+    ...(siteUrl ? { siteUrl } : {}),
+    ...(gscConfigOverride ?? {}),
+  };
+
+  const tokenRes = resolvedToken ?? tokenResolver(gscConfig);
+  if (!tokenRes?.ok || !tokenRes.token) {
+    return {
+      status: 'auth_unavailable',
+      warning: tokenRes?.error ?? 'GSC OAuth credentials unavailable',
+      dependencyId: 'dep-gsc-oauth',
+      incompletePagination: false,
+      rows: [],
+      stats: {
+        rowsEmitted: 0,
+        rows7d: 0,
+        rows28d: 0,
+        brandNavRows: 0,
+        nonBrandRows: 0,
+        hyperframesLeakRows: 0,
+        highSignalQueries28d: 0,
+        pagesFetched: 0,
+      },
+    };
+  }
+
+  const endpoint = `${GSC_API_BASE}/sites/${encodeURIComponent(gscConfig.gscProperty)}/searchAnalytics/query`;
+  const range7d = buildGscDateRange(7, now);
+  const range28d = buildGscDateRange(28, now);
+  const effectiveRowLimit = Math.max(1, Math.min(25_000, Number.isInteger(rowLimit) ? rowLimit : DEFAULT_GSC_QUERIES_ROW_LIMIT));
+  const effectiveMaxPages = Math.max(1, Number.isInteger(maxPages) ? maxPages : DEFAULT_GSC_QUERIES_MAX_PAGES);
+  let totalPagesFetched = 0;
+
+  async function queryWindow(windowKind, range) {
+    const collected = [];
+    let startRow = 0;
+    let completed = false;
+    for (let page = 0; page < effectiveMaxPages; page += 1) {
+      const res = await fetcher(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenRes.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          startDate: range.startDate,
+          endDate: range.endDate,
+          type: 'web',
+          dataState: 'final',
+          aggregationType: 'byPage',
+          dimensions: ['query', 'page'],
+          rowLimit: effectiveRowLimit,
+          ...(startRow > 0 ? { startRow } : {}),
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        const parseErr = new Error(`GSC searchAnalytics (${windowKind}) returned invalid JSON`);
+        parseErr.httpStatus = res.status;
+        throw parseErr;
+      }
+      if (!res.ok) {
+        const msg = data?.error?.message || `HTTP ${res.status}`;
+        const err = new Error(`GSC searchAnalytics query+page (${windowKind}) HTTP ${res.status}: ${sanitizeErrorMessage(msg, tokenRes.token)}`);
+        err.httpStatus = res.status;
+        throw err;
+      }
+      if (data.rows !== undefined && !Array.isArray(data.rows)) {
+        throw new Error(`GSC searchAnalytics (${windowKind}) returned malformed rows payload`);
+      }
+      const batch = Array.isArray(data.rows) ? data.rows : [];
+      totalPagesFetched += 1;
+      collected.push(...batch);
+      if (batch.length < effectiveRowLimit) {
+        completed = true;
+        break;
+      }
+      startRow += batch.length;
+    }
+    if (!completed) {
+      const err = new Error(`GSC searchAnalytics (${windowKind}) pagination truncated at ${effectiveMaxPages} pages (${collected.length} rows); failing closed`);
+      err.incompletePagination = true;
+      throw err;
+    }
+    return collected;
+  }
+
+  let raw7d;
+  let raw28d;
+  try {
+    [raw7d, raw28d] = await Promise.all([
+      queryWindow('7d', range7d),
+      queryWindow('28d', range28d),
+    ]);
+  } catch (err) {
+    // CRITICAL INVARIANT: Fail-closed on GSC API/auth/pagination error — NEVER fabricate fake 0 metrics!
+    const status = err?.httpStatus === 401 || err?.httpStatus === 403 ? 'auth_unavailable' : 'api_error';
+    return {
+      status,
+      warning: sanitizeErrorMessage(err, tokenRes.token),
+      dependencyId: 'dep-gsc-oauth',
+      incompletePagination: Boolean(err?.incompletePagination),
+      rows: [],
+      stats: {
+        rowsEmitted: 0,
+        rows7d: 0,
+        rows28d: 0,
+        brandNavRows: 0,
+        nonBrandRows: 0,
+        hyperframesLeakRows: 0,
+        highSignalQueries28d: 0,
+        pagesFetched: totalPagesFetched,
+      },
+    };
+  }
+
+  const sourceVersion = `gsc-queries:${range28d.endDate}`;
+  const aggregated = new Map();
+
+  function ingestWindowRows(windowKind, range, rawRows) {
+    const occurredAt = `${range.endDate}T23:59:59Z`;
+    for (const r of rawRows) {
+      const { impressions, clicks, position, ctr: rawCtr } = r ?? {};
+      if (![impressions, clicks, position, rawCtr].every(Number.isFinite) ||
+          impressions < 0 || clicks < 0 || position < 1 || rawCtr < 0 || rawCtr > 1) {
+        throw new Error(`GSC searchAnalytics (${windowKind}) returned invalid query metrics`);
+      }
+      if (!Array.isArray(r?.keys) || r.keys.length < 2) continue;
+      const { query, normalizedQuery } = normalizeGscQueryText(r.keys[0]);
+      const rawPage = String(r.keys[1] ?? '').trim();
+      if (!query || !normalizedQuery || !rawPage) continue;
+
+      let parsed;
+      try {
+        parsed = new URL(rawPage);
+      } catch {
+        continue;
+      }
+      let cleanUrl = rawPage;
+      let normPath = (parsed.pathname || '/').replace(/\/{2,}/g, '/');
+      if (normPath !== '/' && !normPath.endsWith('/') && !/\.[a-z0-9]{1,8}$/i.test(normPath)) {
+        normPath = `${normPath}/`;
+      }
+      const isCanonicalHost =
+        parsed.protocol === 'https:' &&
+        parsed.host === 'www.mandonothing.com' && !parsed.port && !parsed.username && !parsed.password &&
+        !parsed.search && !parsed.hash && /^https:\/\/www\.mandonothing\.com\/[^\s?#\\]*$/.test(rawPage);
+      if (isCanonicalHost) {
+        cleanUrl = `https://www.mandonothing.com${normPath}`;
+      }
+      const locale = deriveGscQueryLocale(normPath);
+
+      // Isolate non-canonical hosts (e.g. staging.mandonothing.com) by origin BEFORE aggregation
+      // so subdomain/http traffic NEVER merges into canonical mandonothing.com metrics and always
+      // reaches pipe-mdn-intent-cluster-refresh's `quarantine_non_canonical_url` expectation intact.
+      const id = buildGscQueryId(
+        windowKind,
+        locale,
+        normalizedQuery,
+        normPath,
+        isCanonicalHost ? null : rawPage,
+      );
+      const prev = aggregated.get(id);
+      if (!prev) {
+        aggregated.set(id, {
+          id,
+          query,
+          bestQueryImpressions: impressions,
+          normalizedQuery,
+          locale,
+          url: cleanUrl,
+          path: normPath,
+          isCanonicalHost,
+          windowKind,
+          impressions,
+          clicks,
+          rawCtr,
+          variantCount: 1,
+          posWeightedSum: position * impressions,
+          posWeight: impressions,
+          posFallbackSum: position,
+          isBrandNav: classifyBrandNavQuery(normalizedQuery),
+          sourceSystem: 'pipe-mdn-gsc-queries',
+          sourceVersion,
+          occurredAt,
+        });
+      } else {
+        prev.impressions += impressions;
+        prev.clicks += clicks;
+        prev.variantCount += 1;
+        prev.rawCtr = null; // Recompute exact aggregate CTR across merged URL/case variants
+        prev.posWeightedSum += position * impressions;
+        prev.posWeight += impressions;
+        prev.posFallbackSum += position;
+        if (impressions > prev.bestQueryImpressions || (impressions === prev.bestQueryImpressions && query.localeCompare(prev.query) < 0)) {
+          prev.query = query;
+          prev.bestQueryImpressions = impressions;
+        }
+      }
+    }
+  }
+
+  try {
+    ingestWindowRows('28d', range28d, raw28d);
+    ingestWindowRows('7d', range7d, raw7d);
+  } catch (err) {
+    return {
+      status: 'api_error',
+      warning: sanitizeErrorMessage(err, tokenRes.token),
+      dependencyId: 'dep-gsc-oauth',
+      incompletePagination: false,
+      rows: [],
+      stats: {
+        rowsEmitted: 0,
+        rows7d: 0,
+        rows28d: 0,
+        brandNavRows: 0,
+        nonBrandRows: 0,
+        hyperframesLeakRows: 0,
+        highSignalQueries28d: 0,
+        pagesFetched: totalPagesFetched,
+      },
+    };
+  }
+
+  const rows = [];
+  let rows7d = 0;
+  let rows28d = 0;
+  let brandNavRows = 0;
+  let nonBrandRows = 0;
+  let hyperframesLeakRows = 0;
+  let nonCanonicalHostRows = 0;
+  const highSignal28dKeys = new Set();
+
+  for (const item of aggregated.values()) {
+    const impressions = Math.round(item.impressions);
+    const clicks = Math.round(item.clicks);
+    const ctr = item.rawCtr !== null
+      ? Number(item.rawCtr.toFixed(6))
+      : (impressions > 0 ? Number(Math.min(1, Math.max(0, clicks / impressions)).toFixed(6)) : 0);
+    const avgPos = item.posWeight > 0
+      ? item.posWeightedSum / item.posWeight
+      : item.posFallbackSum / item.variantCount;
+    const position = Number(avgPos.toFixed(2));
+
+    if (item.windowKind === '7d') rows7d += 1;
+    else rows28d += 1;
+    if (item.isBrandNav) brandNavRows += 1;
+    else nonBrandRows += 1;
+    if (!item.isCanonicalHost) nonCanonicalHostRows += 1;
+    if (isHyperframesPath(item.path)) hyperframesLeakRows += 1;
+    if (item.isCanonicalHost && item.windowKind === '28d' && !item.isBrandNav && !isHyperframesPath(item.path) && impressions >= 3) {
+      highSignal28dKeys.add(`${item.locale}|${item.normalizedQuery}`);
+    }
+
+    rows.push({
+      id: item.id,
+      query: item.query,
+      normalizedQuery: item.normalizedQuery,
+      locale: item.locale,
+      url: item.url,
+      path: item.path,
+      windowKind: item.windowKind,
+      impressions,
+      clicks,
+      ctr,
+      position,
+      isBrandNav: item.isBrandNav,
+      sourceSystem: item.sourceSystem,
+      sourceVersion: item.sourceVersion,
+      occurredAt: item.occurredAt,
+    });
+  }
+
+  rows.sort((a, b) => a.id.localeCompare(b.id));
+
+  return {
+    status: 'measured',
+    warning: null,
+    dependencyId: 'dep-gsc-oauth',
+    property: gscConfig.gscProperty,
+    sourceVersion,
+    window7d: range7d,
+    window28d: range28d,
+    incompletePagination: false,
+    rows,
+    stats: {
+      rowsEmitted: rows.length,
+      rows7d,
+      rows28d,
+      brandNavRows,
+      nonBrandRows,
+      hyperframesLeakRows,
+      nonCanonicalHostRows,
+      highSignalQueries28d: highSignal28dKeys.size,
+      pagesFetched: totalPagesFetched,
+    },
+  };
+}
+
+async function waitForFoundryIndexTransactions({
+  gatewayUrl,
+  token,
+  txIds = [],
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxWaitMs = 5_000,
+}) {
+  const pending = new Set((Array.isArray(txIds) ? txIds : []).filter(Boolean));
+  const failedTxs = [];
+  if (!pending.size) return { settled: false, remaining: 0, failedTxs };
+  const base = gatewayUrl.replace(/\/+$/, '');
+  const deadline = Date.now() + Math.max(200, maxWaitMs);
+  while (pending.size > 0 && Date.now() < deadline) {
+    for (const id of [...pending]) {
+      try {
+        const res = await fetcher(`${base}/ontology/services/index_status`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+        });
+        if (res.status === 404) return { settled: false, remaining: pending.size, failedTxs, unsupported: true };
+        if (!res.ok) break;
+        const data = await res.json();
+        if (data?.state === 'applied') {
+          pending.delete(id);
+        } else if (data?.state === 'failed' || data?.state === 'canceled' || data?.state === 'cancelled') {
+          pending.delete(id);
+          failedTxs.push({
+            id,
+            state: data.state,
+            error: data?.error ? sanitizeErrorMessage(data.error, token) : `index transaction ${data.state}`,
+          });
+        }
+      } catch {
+        return { settled: false, remaining: pending.size, failedTxs };
+      }
+    }
+    if (pending.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  return { settled: pending.size === 0 && failedTxs.length === 0, remaining: pending.size, failedTxs };
+}
+
+async function confirmIntentIndex({ txIds, ...options }) {
+  const ids = Array.isArray(txIds) ? txIds.filter(id => typeof id === 'string' && id.trim() && !/\s/.test(id)) : [];
+  const receipt = { txIds: ids, txId: ids[0] ?? null };
+  if (!ids.length || ids.length !== txIds.length) {
+    return { ...receipt, status: 'unconfirmed', warning: 'Missing or invalid index transaction ID' };
+  }
+  const result = await waitForFoundryIndexTransactions({ ...options, txIds: ids });
+  const failure = result.failedTxs[0];
+  if (failure) return {
+    ...receipt, status: 'error', txId: failure.id,
+    warning: sanitizeErrorMessage(`Index transaction ${failure.id} ${failure.state}: ${failure.error}`, options.token),
+  };
+  if (!result.settled) return { ...receipt, status: 'unconfirmed', warning: 'Index application not confirmed' };
+  return { ...receipt, status: 'ok', warning: null };
+}
+
+function noClusterPoints(receipt) {
+  return { ...receipt, clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0,
+    seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: receipt.warning ? [receipt.warning] : [] };
+}
+
+/**
+ * Ingest accumulated cluster-level GSC 7d/28d metrics into Foundry native TimeSeries
+ * (`cluster_gsc_*` on `BuyerIntentClusterRefreshSource`) so every published cluster TSP ref
+ * resolves to real measured observations (never fabricated zeros).
+ */
+export async function ingestIntentClusterTspSeries({
+  gatewayUrl = DEFAULT_GATEWAY_URL,
+  token = '',
+  buildId = null,
+  confirmOnly = false,
+  observedAt = new Date().toISOString(),
+  expectedSourceVersion = null,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  concurrency = 4,
+  indexApplyTimeoutMs = 5_000,
+  dryRun = false,
+} = {}) {
+  if (dryRun) {
+    return { status: 'skipped', reason: 'dry_run', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  }
+  if (!token) {
+    return { status: 'skipped', reason: 'missing_token', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  }
+
+  const base = gatewayUrl.replace(/\/+$/, '');
+
+  let build;
+  if (buildId) {
+    try {
+      const buildRes = await fetcher(`${base}/ontology/services/get_pipeline_build`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ buildId }),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 5_000)),
+      });
+      if (buildRes.ok) build = await buildRes.json();
+    } catch {
+      // 没有可核验的事务，禁止读取旧簇并写入时间序列。
+    }
+  }
+  const txIds = build?.indexTxIds;
+  // 成功且明确未输出行的构建无需索引，也不能回读旧簇写点。
+  if (build?.state === 'succeeded' && build.emittedRows === 0 && Array.isArray(txIds) && txIds.length === 0) {
+    return noClusterPoints({ status: 'no_points', txIds, txId: null, warning: null });
+  }
+  const receipt = await confirmIntentIndex({
+    gatewayUrl: base, token, txIds, fetcher, timeoutMs, maxWaitMs: indexApplyTimeoutMs,
+  });
+  if (receipt.status !== 'ok') return noClusterPoints(receipt);
+  if (confirmOnly) return noClusterPoints({ ...receipt, status: 'skipped', reason: 'tsp_ingest_disabled' });
+
+  // Paginate all BuyerIntentClusters from Gateway
+  const clusters = [];
+  let cursor;
+  try {
+    for (let page = 0; page < 25; page += 1) {
+      const res = await fetcher(`${base}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: { type: 'BuyerIntentCluster', limit: 100, ...(cursor ? { cursor } : {}) } }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        return {
+          status: 'error',
+          clustersScanned: clusters.length,
+          clustersWithMetrics: 0,
+          seriesAttempted: 0,
+          seriesSucceeded: 0,
+          seriesFailed: 0,
+          pointsIngested: 0,
+          errors: [sanitizeErrorMessage(`query BuyerIntentCluster HTTP ${res.status}: ${text}`, token)],
+        };
+      }
+      const data = await res.json();
+      clusters.push(...(data.items ?? []));
+      const nextCursor = data.nextCursor ?? data.cursor;
+      if (!nextCursor || nextCursor === cursor) break;
+      cursor = nextCursor;
+    }
+  } catch (err) {
+    return {
+      status: 'error',
+      clustersScanned: clusters.length,
+      clustersWithMetrics: 0,
+      seriesAttempted: 0,
+      seriesSucceeded: 0,
+      seriesFailed: 0,
+      pointsIngested: 0,
+      errors: [sanitizeErrorMessage(err, token)],
+    };
+  }
+
+  const seriesEntries = [];
+  let clustersWithMetrics = 0;
+
+  for (const item of clusters) {
+    const p = item?.properties ?? {};
+    if (p.searchVolumeStatus !== 'measured' || typeof p.gscMetricsSummary !== 'string' || !p.gscMetricsSummary.trim()) {
+      continue;
+    }
+    let summary;
+    try {
+      summary = JSON.parse(p.gscMetricsSummary);
+    } catch {
+      continue;
+    }
+    if (!summary || typeof summary !== 'object') continue;
+    if (expectedSourceVersion && summary.sourceVersion && summary.sourceVersion !== expectedSourceVersion) {
+      continue;
+    }
+
+    for (const window of [summary.window7d, summary.window28d]) {
+      if (window === undefined) continue;
+      if (!window || ![window.impressions, window.clicks, window.ctr, window.avgPosition].every(Number.isFinite) ||
+          window.impressions < 0 || window.clicks < 0 || window.ctr < 0 || window.ctr > 1 || window.avgPosition < 1) {
+        return noClusterPoints({ status: 'error', warning: 'Invalid GSC cluster metrics' });
+      }
+    }
+    let addedForCluster = false;
+    const pushIfValid = (tspRef, value) => {
+      if (!tspRef || typeof tspRef !== 'object' || !tspRef.sync || !tspRef.seriesId) return;
+      if (typeof value !== 'number' || !Number.isFinite(value)) return;
+      seriesEntries.push({
+        sync: tspRef.sync,
+        datasource: 'BuyerIntentClusterRefreshSource',
+        seriesId: tspRef.seriesId,
+        points: [{ ts: observedAt, value }],
+      });
+      addedForCluster = true;
+    };
+
+    if (summary.window7d && typeof summary.window7d === 'object') {
+      pushIfValid(p.gscImpressions7d, summary.window7d.impressions);
+      pushIfValid(p.gscClicks7d, summary.window7d.clicks);
+    }
+    if (summary.window28d && typeof summary.window28d === 'object') {
+      pushIfValid(p.gscImpressions28d, summary.window28d.impressions);
+      pushIfValid(p.gscClicks28d, summary.window28d.clicks);
+      pushIfValid(p.gscAvgPosition28d, summary.window28d.avgPosition);
+    }
+    if (addedForCluster) clustersWithMetrics += 1;
+  }
+
+  const ingestRes = await ingestFoundryTimeSeries({
+    gatewayUrl: base,
+    token,
+    seriesEntries,
+    fetcher,
+    concurrency,
+    timeoutMs,
+    dryRun,
+  });
+
+  return {
+    ...ingestRes,
+    clustersScanned: clusters.length,
+    clustersWithMetrics,
+  };
+}
+
+/**
+ * Operational hook for CRM-only pain candidates & GEO-only citation gap updates:
+ * invokes Foundry `SynthesizeIntentClusterPainSignals` and submits non-empty `sourceRows`
+ * via native `submit_index` (`BuyerIntentClusterRefreshSource`) with zero sidecar services.
+ */
+export async function syncIntentClusterSignals({
+  gatewayUrl = DEFAULT_GATEWAY_URL,
+  token = '',
+  referenceTime = new Date().toISOString(),
+  minPainFrequency = 2,
+  fetcher = fetch,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  indexApplyTimeoutMs = 5_000,
+  dryRun = false,
+} = {}) {
+  if (dryRun) {
+    return { status: 'skipped', reason: 'dry_run', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  }
+  if (!token) {
+    return { status: 'skipped', reason: 'missing_token', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  }
+
+  const base = gatewayUrl.replace(/\/+$/, '');
+  let synth;
+  try {
+    const res = await fetcher(`${base}/ontology/functions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        function: 'SynthesizeIntentClusterPainSignals',
+        input: { minPainFrequency, referenceTime },
+      }),
+      signal: AbortSignal.timeout(Math.max(timeoutMs, 20_000)),
+    });
+    if (res.status === 404) {
+      return { status: 'unsupported', reason: 'function_not_available', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      return {
+        status: 'error',
+        sourceRowsSubmitted: 0,
+        provisionalCandidates: 0,
+        geoGapUpdates: 0,
+        crmMatchedUpdates: 0,
+        warning: sanitizeErrorMessage(`SynthesizeIntentClusterPainSignals HTTP ${res.status}: ${text}`, token),
+      };
+    }
+    synth = text ? JSON.parse(text) : {};
+  } catch (err) {
+    return {
+      status: 'error',
+      sourceRowsSubmitted: 0,
+      provisionalCandidates: 0,
+      geoGapUpdates: 0,
+      crmMatchedUpdates: 0,
+      warning: sanitizeErrorMessage(err, token),
+    };
+  }
+
+  const sourceRows = Array.isArray(synth?.sourceRows) ? synth.sourceRows : [];
+  const geoGapUpdates = Array.isArray(synth?.geoCitationGapUpdates) ? synth.geoCitationGapUpdates.length : 0;
+  const crmMatchedUpdates = Array.isArray(synth?.crmMatchedClusterUpdates) ? synth.crmMatchedClusterUpdates.length : 0;
+  const provisionalCandidates = Array.isArray(synth?.provisionalCandidates) ? synth.provisionalCandidates.length : 0;
+
+  if (sourceRows.length === 0) {
+    return {
+      status: 'no_change',
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: 0,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+      warning: null,
+    };
+  }
+
+  const batchPayload = {
+    source: 'BuyerIntentClusterRefreshSource',
+    stream: 'mdn-intent-cluster-signals',
+    mode: 'batch',
+    observedAt: referenceTime,
+    rows: sourceRows,
+    deleted: [],
+  };
+  const batchId = `intent-signals-${createHash('sha256').update(JSON.stringify(batchPayload)).digest('hex').slice(0, 24)}`;
+  try {
+    const idxRes = await fetcher(`${base}/ontology/services/submit_stream_batch`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        batchId,
+        ...batchPayload,
+      }),
+      signal: AbortSignal.timeout(Math.max(timeoutMs, 20_000)),
+    });
+    const text = await idxRes.text();
+    if (!idxRes.ok) {
+      return {
+        status: 'error',
+        scannedPainSignals: synth?.scannedPainSignals ?? 0,
+        sourceRowsSubmitted: 0,
+        provisionalCandidates,
+        geoGapUpdates,
+        crmMatchedUpdates,
+        warning: sanitizeErrorMessage(`submit_stream_batch BuyerIntentClusterRefreshSource HTTP ${idxRes.status}: ${text}`, token),
+      };
+    }
+    const tx = text ? JSON.parse(text) : {};
+    const receipt = await confirmIntentIndex({
+      gatewayUrl: base, token, txIds: [tx?.id], fetcher, timeoutMs, maxWaitMs: indexApplyTimeoutMs,
+    });
+    return {
+      ...receipt,
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: receipt.status === 'ok' ? sourceRows.length : 0,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+    };
+  } catch (err) {
+    return {
+      status: 'error',
+      scannedPainSignals: synth?.scannedPainSignals ?? 0,
+      sourceRowsSubmitted: 0,
+      provisionalCandidates,
+      geoGapUpdates,
+      crmMatchedUpdates,
+      warning: sanitizeErrorMessage(err, token),
+    };
+  }
 }
 
 const PII_EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -3003,8 +3784,16 @@ export async function extractSeoGeoInputs(options = {}) {
     ? { path: siteCrawlPath, changed: false, skipped: true, rows: 0 }
     : writeCsvIfChanged(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
 
-  // 2. mdn_gsc_sync.csv
+  // 2. mdn_gsc_sync.csv & 2b. mdn_gsc_queries.csv (sharing one OAuth token resolution per sync window)
   const gscSyncPath = join(outputDir, 'mdn_gsc_sync.csv');
+  const gscQueriesPath = join(outputDir, 'mdn_gsc_queries.csv');
+  const rawGscTokenResolver = options.gscTokenResolver ?? resolveGscAccessToken;
+  let cachedGscTokenRes = null;
+  const cachedGscTokenResolver = gscCfg => {
+    if (!cachedGscTokenRes) cachedGscTokenRes = rawGscTokenResolver(gscCfg);
+    return cachedGscTokenRes;
+  };
+
   const gscResult = options.skipGsc
     ? {
         status: 'skipped',
@@ -3022,7 +3811,7 @@ export async function extractSeoGeoInputs(options = {}) {
         existingWebPages,
         sitemapUrls: crawlResult.sitemapUrls,
         gscConfigOverride: options.gscConfigOverride,
-        tokenResolver: options.gscTokenResolver ?? resolveGscAccessToken,
+        tokenResolver: cachedGscTokenResolver,
         fetcher,
         timeoutMs,
         skipUrlInspection: Boolean(options.skipUrlInspection),
@@ -3040,6 +3829,53 @@ export async function extractSeoGeoInputs(options = {}) {
   const gscSyncWrite = options.skipGsc
     ? { path: gscSyncPath, changed: false, skipped: true, rows: 0 }
     : writeCsvIfChanged(gscSyncPath, GSC_SYNC_HEADERS, gscResult.rows);
+
+  const skipGscQueriesEffective = Boolean(options.skipGsc || options.skipGscQueries);
+  const gscQueriesResult = skipGscQueriesEffective
+    ? {
+        status: 'skipped',
+        warning: options.skipGsc ? 'Skipped via --skip-gsc' : 'Skipped via --skip-gsc-queries',
+        dependencyId: 'dep-gsc-oauth',
+        incompletePagination: false,
+        rows: [],
+        stats: {
+          rowsEmitted: 0,
+          rows7d: 0,
+          rows28d: 0,
+          brandNavRows: 0,
+          nonBrandRows: 0,
+          hyperframesLeakRows: 0,
+          highSignalQueries28d: 0,
+          pagesFetched: 0,
+        },
+      }
+    : await extractGscQueries({
+        websiteRepoDir,
+        siteUrl: options.siteUrl,
+        gscConfigOverride: options.gscConfigOverride,
+        tokenResolver: cachedGscTokenResolver,
+        fetcher,
+        timeoutMs,
+        rowLimit: options.gscQueriesRowLimit,
+        maxPages: options.gscQueriesMaxPages,
+        now,
+      });
+
+  // Fail closed on GSC queries failure: NEVER fabricate fake 0s or overwrite a valid on-disk snapshot.
+  const gscQueriesFailed =
+    gscQueriesResult.status === 'auth_unavailable' || gscQueriesResult.status === 'api_error';
+  const gscQueriesWrite = skipGscQueriesEffective
+    ? { path: gscQueriesPath, changed: false, skipped: true, rows: 0 }
+    : gscQueriesFailed
+      ? {
+          path: gscQueriesPath,
+          changed: false,
+          skipped: true,
+          preserved: existsSync(gscQueriesPath),
+          reason: gscQueriesResult.status,
+          rows: 0,
+        }
+      : writeCsvIfChanged(gscQueriesPath, GSC_QUERIES_HEADERS, gscQueriesResult.rows);
 
   // 3. mdn_crm_funnel_link.csv
   const funnelPath = join(outputDir, 'mdn_crm_funnel_link.csv');
@@ -3188,6 +4024,9 @@ export async function extractSeoGeoInputs(options = {}) {
   if (!options.skipFunnel && !feishuIncompletePagination && (funnelWrite.changed || (forceTrigger && !preserveExistingFunnelOnDegraded))) {
     pipelinesToTrigger.push('pipe-mdn-crm-funnel-link');
   }
+  if (!skipGscQueriesEffective && !gscQueriesFailed && (gscQueriesWrite.changed || forceTrigger)) {
+    pipelinesToTrigger.push('pipe-mdn-intent-cluster-refresh');
+  }
 
   let pipelineTrigger;
   if (options.skipGateway) {
@@ -3217,22 +4056,73 @@ export async function extractSeoGeoInputs(options = {}) {
     });
   }
 
+  // 5b. Ingest cluster-level GSC 7d/28d TSP observations into Foundry native TimeSeries
+  const triggeredIntentBuild = (pipelineTrigger.triggered ?? []).find(
+    (entry) => entry.name === 'pipe-mdn-intent-cluster-refresh',
+  );
+  let clusterTspIngest;
+  if (options.skipGateway) {
+    clusterTspIngest = { status: 'skipped', reason: 'skip_gateway', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else if (!triggerPipelines || !pipelinesToTrigger.includes('pipe-mdn-intent-cluster-refresh')) {
+    clusterTspIngest = noClusterPoints({ status: 'skipped', reason: gscQueriesFailed ? 'gsc_queries_failed' : 'no_new_build' });
+  } else if (skipGscQueriesEffective || gscQueriesFailed || gscQueriesResult.status !== 'measured') {
+    clusterTspIngest = { status: 'skipped', reason: gscQueriesFailed ? 'gsc_queries_failed' : 'gsc_queries_not_measured', clustersScanned: 0, clustersWithMetrics: 0, seriesAttempted: 0, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [] };
+  } else {
+    clusterTspIngest = await ingestIntentClusterTspSeries({
+      gatewayUrl,
+      token,
+      buildId: triggeredIntentBuild?.buildId ?? null,
+      confirmOnly: !ingestTsp,
+      observedAt: now.toISOString(),
+      expectedSourceVersion: gscQueriesResult.sourceVersion ?? null,
+      fetcher,
+      concurrency: options.tspConcurrency ?? 4,
+      timeoutMs: options.tspTimeoutMs ?? timeoutMs,
+      indexApplyTimeoutMs: options.indexApplyTimeoutMs ?? 5_000,
+      dryRun,
+    });
+  }
+
+  // 5c. Operational refresh for CRM-only pain candidates & GEO-only citation gap updates
+  let intentSignalSync;
+  if (options.skipGateway) {
+    intentSignalSync = { status: 'skipped', reason: 'skip_gateway', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  } else if (['error', 'unconfirmed'].includes(clusterTspIngest.status)) {
+    intentSignalSync = { status: 'skipped', reason: 'cluster_index_unavailable', sourceRowsSubmitted: 0, warning: clusterTspIngest.warning };
+  } else if (options.skipIntentSignalSync || !triggerPipelines) {
+    intentSignalSync = { status: 'skipped', reason: options.skipIntentSignalSync ? 'skip_intent_signals' : 'trigger_disabled', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
+  } else {
+    intentSignalSync = await syncIntentClusterSignals({
+      gatewayUrl,
+      token,
+      referenceTime: now.toISOString(),
+      fetcher,
+      timeoutMs: options.pipelineTimeoutMs ?? Math.max(timeoutMs, 20_000),
+      indexApplyTimeoutMs: options.indexApplyTimeoutMs ?? 5_000,
+      dryRun,
+    });
+  }
+
   const urlInspectionDegraded =
     gscResult.urlInspection?.status === 'partial' ||
     gscResult.urlInspection?.status === 'unavailable' ||
     (gscResult.urlInspection?.invalidLastCrawlTime ?? 0) > 0;
   const tspIngestDegraded =
-    tspIngest.status === 'partial' || tspIngest.status === 'error';
+    tspIngest.status === 'partial' || tspIngest.status === 'error' ||
+    clusterTspIngest.status === 'partial' || ['error', 'unconfirmed'].includes(clusterTspIngest.status);
   const pipelineTriggerDegraded =
     pipelineTrigger.status === 'partial' || pipelineTrigger.status === 'error';
+  const intentSignalSyncDegraded = ['error', 'unconfirmed'].includes(intentSignalSync.status);
 
   const overallStatus =
     gscResult.status === 'auth_unavailable' ||
     gscResult.status === 'api_error' ||
+    gscQueriesFailed ||
     urlInspectionDegraded ||
     feishuInquiriesDegraded ||
     tspIngestDegraded ||
     pipelineTriggerDegraded ||
+    intentSignalSyncDegraded ||
     gatewayReadStatus !== 'ok'
       ? 'ok_with_warnings'
       : 'ok';
@@ -3240,7 +4130,7 @@ export async function extractSeoGeoInputs(options = {}) {
   const receipt = {
     schemaVersion: '1.0.0',
     extractor: 'mdn-seo-geo-extract',
-    ontologyVersion: '0.8.1',
+    ontologyVersion: '0.8.3',
     readOnly: true,
     status: overallStatus,
     extractedAt: now.toISOString(),
@@ -3248,11 +4138,13 @@ export async function extractSeoGeoInputs(options = {}) {
     files: {
       siteCrawl: siteCrawlPath,
       gscSync: gscSyncPath,
+      gscQueries: gscQueriesPath,
       crmFunnelLink: funnelPath,
     },
     csvChanges: {
       siteCrawl: siteCrawlWrite,
       gscSync: gscSyncWrite,
+      gscQueries: gscQueriesWrite,
       crmFunnelLink: funnelWrite,
     },
     gateway: {
@@ -3282,6 +4174,17 @@ export async function extractSeoGeoInputs(options = {}) {
       tspPointCount: gscResult.tspPoints.length,
       urlInspection: gscResult.urlInspection ?? buildSkippedUrlInspectionSummary(),
     },
+    gscQueries: {
+      status: gscQueriesResult.status,
+      warning: gscQueriesResult.warning ?? null,
+      dependencyId: gscQueriesResult.dependencyId ?? 'dep-gsc-oauth',
+      property: gscQueriesResult.property ?? null,
+      window7d: gscQueriesResult.window7d ?? null,
+      window28d: gscQueriesResult.window28d ?? null,
+      incompletePagination: Boolean(gscQueriesResult.incompletePagination),
+      preserved: Boolean(gscQueriesWrite.preserved),
+      ...gscQueriesResult.stats,
+    },
     crmFunnel: {
       ...funnelResult.stats,
       feishuInquiries: {
@@ -3300,7 +4203,9 @@ export async function extractSeoGeoInputs(options = {}) {
       },
     },
     tspIngest,
+    clusterTspIngest,
     pipelineTrigger,
+    intentSignalSync,
     tspPoints: {
       httpLatencyMs: crawlResult.tspPoints,
       gsc: gscResult.tspPoints,
@@ -3333,6 +4238,8 @@ export function parseCliArgs(argv) {
     else if (a === '--url-inspection-budget-ms') opts.urlInspectionBudgetMs = Number(argv[++i]);
     else if (a === '--skip-url-inspection') opts.skipUrlInspection = true;
     else if (a === '--skip-gsc') opts.skipGsc = true;
+    else if (a === '--skip-gsc-queries') opts.skipGscQueries = true;
+    else if (a === '--skip-intent-signals') opts.skipIntentSignalSync = true;
     else if (a === '--skip-crawl') opts.skipCrawl = true;
     else if (a === '--skip-funnel') opts.skipFunnel = true;
     else if (a === '--skip-feishu-inquiries') opts.skipFeishuInquiries = true;
@@ -3360,7 +4267,9 @@ export function parseCliArgs(argv) {
         '  --url-inspection-max-retries <n>    Max retries per URL on HTTP 429/5xx/network error (default 2)',
         '  --url-inspection-budget-ms <ms>     Total wall-clock budget for URL Inspection in ms (default 240000)',
         '  --skip-url-inspection               Skip GSC URL Inspection (Search Analytics only)',
-        '  --skip-gsc                          Skip GSC query (leaves existing mdn_gsc_sync.csv untouched)',
+        '  --skip-gsc                          Skip GSC query (leaves existing mdn_gsc_sync.csv & mdn_gsc_queries.csv untouched)',
+        '  --skip-gsc-queries                  Skip GSC query+page snapshot extraction (leaves mdn_gsc_queries.csv untouched)',
+        '  --skip-intent-signals               Skip CRM-only / GEO-only BuyerIntentCluster signal synthesis sync',
         '  --skip-crawl                        Skip live HTTP crawl',
         '  --skip-funnel                       Skip CRM funnel link extraction',
         '  --skip-feishu-inquiries             Skip read-only Feishu Website Inquiries (tblr1YajEUwf6sRA) fetch',
@@ -3368,7 +4277,7 @@ export function parseCliArgs(argv) {
         '  --no-tsp-ingest                     Disable native ingest_time_series calls',
         '  --trigger-pipelines                 Trigger changed D1 pipelines immediately (default: enabled)',
         '  --no-trigger                        Disable immediate D1 run_pipeline triggers',
-        '  --force-trigger                     Trigger all 3 SEO/GEO D1 pipelines even when CSVs are unchanged',
+        '  --force-trigger                     Trigger all 4 SEO/GEO D1 pipelines even when CSVs are unchanged',
       ].join('\n'));
       process.exit(0);
     } else {

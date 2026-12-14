@@ -9,16 +9,17 @@
  * NEVER run this directly against production :4780 until Sonic approves Stage 2 cutover!
  *
  * Covers:
- *   - 3 Upstream Data Connections & Pipelines with Quarantine & Lineage:
- *       1. pipe-mdn-site-crawl      (daily 08:50 CST) -> WebPageSiteCrawlSource
- *       2. pipe-mdn-gsc-sync        (daily 09:00 CST) -> WebPageGscSyncSource
- *       3. pipe-mdn-crm-funnel-link (daily 09:05 CST) -> GrowthFunnelAttributionSource
+ *   - 4 Upstream Data Connections & Pipelines with Quarantine & Lineage:
+ *       1. pipe-mdn-site-crawl            (daily 08:50 CST) -> WebPageSiteCrawlSource
+ *       2. pipe-mdn-gsc-sync              (daily 09:00 CST) -> WebPageGscSyncSource
+ *       3. pipe-mdn-crm-funnel-link       (daily 09:05 CST) -> GrowthFunnelAttributionSource
+ *       4. pipe-mdn-intent-cluster-refresh (daily 09:10 CST) -> BuyerIntentClusterRefreshSource
  *   - 5 Event/Dwell Automate Rules + External Distribution Proposal Workflow
  *   - 2 Semantic Search Indexes (+ local zero-egress mirrors)
  *   - 2 Machinery Process Reviews (MDN_Growth_Closed_Loop + DistributionAsset)
  *   - Change Subscription (`mdncompany-seo-geo-machinery-wake-v1` on `mdncompany-machinery-exceptions`,
  *     disjoint footprint: WebPage, GrowthHypothesis, DistributionAsset — zero duplicate wakes)
- *   - 3 Dynamic Object Sets (`ActiveGrowthHypotheses`, `UnindexedCoreWebPages`, `PendingDistributionAssets`)
+ *   - 4 Dynamic Object Sets (`ActiveGrowthHypotheses`, `UnindexedCoreWebPages`, `PendingDistributionAssets`, `ConfirmedBuyerPainSignals`)
  *   - `MDN_SEO_GEO_Evaluation_Suite` (bound to `ActiveGrowthHypotheses`, 3 variants regress-testing
  *     unmeasured GEO protection, 28d observation window, batched-deploy compliance + negative drift,
  *     and Dynamic Security isolation)
@@ -51,6 +52,13 @@ export function buildSeoGeoDataConnections(inputDir) {
       kind: 'file_csv',
       datasource: 'GrowthFunnelAttributionSource',
       config: { path: join(inputDir, 'mdn_crm_funnel_link.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+      syncMode: 'snapshot',
+    },
+    {
+      name: 'mdn-gsc-queries-csv',
+      kind: 'file_csv',
+      datasource: 'BuyerIntentClusterRefreshSource',
+      config: { path: join(inputDir, 'mdn_gsc_queries.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
       syncMode: 'snapshot',
     },
   ];
@@ -286,6 +294,188 @@ export const SEO_GEO_PIPELINES = [
       ],
     },
   },
+  {
+    name: 'pipe-mdn-intent-cluster-refresh',
+    version: '1.0.0',
+    targetDatasource: 'BuyerIntentClusterRefreshSource',
+    scheduleCronCst: '10 9 * * * Asia/Shanghai',
+    scheduleIntervalSeconds: 86400,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'gscQueries',
+      inputs: [{ alias: 'gscQueries', connectionName: 'mdn-gsc-queries-csv' }],
+      steps: [
+        {
+          id: 'norm_gsc_queries',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'query', trim: true, unicodeNfc: true },
+            { field: 'normalizedQuery', trim: true, lowercase: true, unicodeNfc: true },
+            { field: 'locale', trim: true, lowercase: true },
+            { field: 'url', trim: true },
+            { field: 'path', trim: true },
+            { field: 'windowKind', trim: true, lowercase: true },
+            { field: 'impressions', parseNumber: true },
+            { field: 'clicks', parseNumber: true },
+            { field: 'ctr', parseNumber: true },
+            { field: 'position', parseNumber: true },
+            { field: 'isBrandNav', parseBoolean: true },
+            { field: 'sourceSystem', trim: true },
+            { field: 'sourceVersion', trim: true },
+            { field: 'occurredAt', trim: true },
+          ],
+        },
+        {
+          id: 'quarantine_non_canonical_url',
+          kind: 'split',
+          predicate: { op: 'regex', field: 'url', pattern: '^https://www\\.mandonothing\\.com/[^\\s?#\\\\]*$' },
+          onFalse: 'quarantine',
+          reasonCode: 'quarantine_unknown_source',
+          reasonDetail: 'GSC query URL is outside canonical mandonothing.com host or contains query/fragment noise',
+        },
+        {
+          id: 'quarantine_hyperframes_path',
+          kind: 'split',
+          predicate: { op: 'regex', field: 'path', pattern: '^/(?!hyperframes(?:/|$)).*$' },
+          onFalse: 'quarantine',
+          reasonCode: 'quarantine_unknown_source',
+          reasonDetail: 'Leaked /hyperframes/* path rejected into native Quarantine (never enters BuyerIntentCluster)',
+        },
+        {
+          id: 'quarantine_invalid_locale',
+          kind: 'split',
+          predicate: { op: 'in', field: 'locale', values: ['en', 'zh'] },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_locale',
+          reasonDetail: 'GSC query row locale must be en or zh',
+        },
+        {
+          id: 'quarantine_invalid_window',
+          kind: 'split',
+          predicate: { op: 'in', field: 'windowKind', values: ['7d', '28d'] },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_window_kind',
+          reasonDetail: 'GSC query row windowKind must be 7d or 28d',
+        },
+        {
+          id: 'quarantine_invalid_impressions',
+          kind: 'split',
+          predicate: { op: 'gte', field: 'impressions', value: 0 },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_gsc_metrics',
+          reasonDetail: 'GSC impressions must be a non-negative number',
+        },
+        {
+          id: 'quarantine_invalid_clicks',
+          kind: 'split',
+          predicate: { op: 'gte', field: 'clicks', value: 0 },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_gsc_metrics',
+          reasonDetail: 'GSC clicks must be a non-negative number',
+        },
+        {
+          id: 'quarantine_invalid_ctr_min',
+          kind: 'split',
+          predicate: { op: 'gte', field: 'ctr', value: 0 },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_gsc_metrics',
+          reasonDetail: 'GSC ctr must be >= 0',
+        },
+        {
+          id: 'quarantine_invalid_ctr_max',
+          kind: 'split',
+          predicate: { op: 'lte', field: 'ctr', value: 1 },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_gsc_metrics',
+          reasonDetail: 'GSC ctr must be <= 1',
+        },
+        {
+          id: 'quarantine_invalid_position',
+          kind: 'split',
+          predicate: { op: 'gte', field: 'position', value: 1 },
+          onFalse: 'quarantine',
+          reasonCode: 'invalid_gsc_metrics',
+          reasonDetail: 'GSC average position must be >= 1',
+        },
+        {
+          id: 'drop_brand_nav_queries',
+          kind: 'split',
+          predicate: { op: 'eq', field: 'isBrandNav', value: false },
+          onFalse: 'drop',
+          reasonCode: 'brand_nav_excluded',
+          reasonDetail: 'Pure brand-navigational query excluded from BuyerIntentCluster refresh',
+        },
+        {
+          id: 'resolve_intent_cluster',
+          kind: 'wasm_row_transform',
+          functionName: 'ResolveIntentClusterRefreshRow',
+          outputFields: [
+            'id', 'clusterCode', 'name', 'buyerQuestion', 'locale', 'intentType', 'priority',
+            'fanOutQueries', 'evidenceOrigin', 'searchVolumeStatus', 'latestGeoCitationGapSummary',
+            'gscMetricsSummary', 'cluster_gsc_impressions_7d', 'cluster_gsc_clicks_7d',
+            'cluster_gsc_impressions_28d', 'cluster_gsc_clicks_28d', 'cluster_gsc_avg_position_28d',
+            'dataScope', 'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+            'sourcePath', 'clusterEligible', '_mergeSeq',
+          ],
+        },
+        {
+          id: 'drop_below_threshold_queries',
+          kind: 'split',
+          predicate: { op: 'eq', field: 'clusterEligible', value: true },
+          onFalse: 'drop',
+          reasonCode: 'below_intent_threshold',
+          reasonDetail: 'Unmatched query below 28d impressions >= 3 and uncorroborated by confirmed CRM pain signals',
+        },
+        {
+          id: 'dedup_intent_cluster_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: '_mergeSeq', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'merged_into_buyer_intent_cluster',
+        },
+        {
+          id: 'clean_intent_cluster_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'clusterCode', 'name', 'buyerQuestion', 'locale', 'intentType', 'priority',
+            'fanOutQueries', 'evidenceOrigin', 'searchVolumeStatus', 'latestGeoCitationGapSummary',
+            'gscMetricsSummary', 'cluster_gsc_impressions_7d', 'cluster_gsc_clicks_7d',
+            'cluster_gsc_impressions_28d', 'cluster_gsc_clicks_28d', 'cluster_gsc_avg_position_28d',
+            'dataScope', 'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+            'sourcePath',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'cluster_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        {
+          name: 'cluster_no_hyperframes_leak',
+          kind: 'regex',
+          field: 'sourcePath',
+          pattern: '^/(?!hyperframes(?:/|$)).*$',
+          onFailure: 'quarantine_row',
+        },
+        {
+          name: 'cluster_search_volume_valid',
+          kind: 'enum_in',
+          field: 'searchVolumeStatus',
+          values: ['unmeasured', 'measured', 'gsc_observed', 'ads_observed'],
+          onFailure: 'quarantine_row',
+        },
+        {
+          name: 'cluster_data_scope_safe',
+          kind: 'enum_in',
+          field: 'dataScope',
+          values: ['public_safe', 'company_internal', 'project_restricted'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'cluster_refresh_batch_bounds', kind: 'row_count_bounds', minRows: 0, maxQuarantineRatio: 0.6, onFailure: 'abort_build' },
+      ],
+    },
+  },
 ];
 
 export const SEO_GEO_SEMANTIC_INDEXES = [
@@ -450,6 +640,20 @@ export const SEO_GEO_CHANGE_SUBSCRIPTION = Object.freeze({
   types: Object.freeze(['DistributionAsset', 'GrowthHypothesis', 'WebPage']),
 });
 
+function restrictedProjectTraversal(...links) {
+  return {
+    op: 'traverse',
+    set: {
+      op: 'query',
+      query: {
+        type: 'Project',
+        filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+      },
+    },
+    path: links.map(link => ({ link })),
+  };
+}
+
 export const SEO_GEO_OBJECT_SETS = Object.freeze([
   {
     name: 'ActiveGrowthHypotheses',
@@ -497,6 +701,107 @@ export const SEO_GEO_OBJECT_SETS = Object.freeze([
       },
     },
   },
+  {
+    name: 'ConfirmedBuyerPainSignals',
+    requestId: 'mdn-seo-geo-set-confirmed-buyer-pain-signals-v1',
+    mode: 'dynamic',
+    set: {
+      op: 'union',
+      sets: [
+        {
+          op: 'difference',
+          left: {
+            op: 'difference',
+            left: {
+              op: 'intersection',
+              sets: [
+                {
+                  op: 'traverse',
+                  set: {
+                    op: 'difference',
+                    left: {
+                      op: 'query',
+                      query: {
+                        type: 'Opportunity',
+                        filter: {
+                          op: 'all',
+                          predicates: [
+                            { op: 'in', property: 'stage', values: ['research', 'lead', 'qualified', 'proposal', 'negotiation', 'won'] },
+                            { op: 'ne', property: 'confirmationState', value: 'revoked' },
+                          ],
+                        },
+                      },
+                    },
+                    right: restrictedProjectTraversal('originOpportunity'),
+                  },
+                  path: [{ link: 'evidences' }],
+                },
+                {
+                  op: 'query',
+                  query: {
+                    type: 'Evidence',
+                    filter: {
+                      op: 'all',
+                      predicates: [
+                        { op: 'in', property: 'kind', values: ['meeting_minutes', 'outreach_activity', 'confirmed_scope'] },
+                        { op: 'ne', property: 'sourceSystem', value: 'social_job_leads' },
+                      ],
+                    },
+                  },
+                },
+              ],
+            },
+            right: {
+              op: 'traverse',
+              set: {
+                op: 'query',
+                query: {
+                  type: 'CommunicationIntake',
+                  filter: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+                },
+              },
+              path: [{ link: 'emittedEvidence' }],
+            },
+          },
+          right: {
+            op: 'union',
+            sets: [
+              restrictedProjectTraversal('commitments', 'scopeEvidence'),
+              restrictedProjectTraversal('originOpportunity', 'communicationIntakes', 'emittedEvidence'),
+            ],
+          },
+        },
+        {
+          op: 'difference',
+          left: {
+            op: 'query',
+            query: {
+              type: 'CommunicationIntake',
+              filter: {
+                op: 'all',
+                predicates: [
+                  { op: 'in', property: 'triageState', values: ['signal_submitted', 'decision_escalated'] },
+                  { op: 'ne', property: 'sourceSystem', value: 'social_job_leads' },
+                  {
+                    op: 'not',
+                    predicate: { op: 'in', property: 'dataScope', values: ['client_confidential', 'executive_only'] },
+                  },
+                ],
+              },
+            },
+          },
+          right: {
+            op: 'union',
+            sets: [
+              restrictedProjectTraversal('originOpportunity', 'communicationIntakes'),
+              restrictedProjectTraversal('originOpportunity', 'evidences', 'sourceIntake'),
+              restrictedProjectTraversal('commitments', 'scopeEvidence', 'sourceIntake'),
+            ],
+          },
+        },
+      ],
+    },
+  },
 ]);
 
 export const SEO_GEO_EVALUATION_SUITE_SPEC = Object.freeze({
@@ -521,6 +826,15 @@ function normalizeSetExpr(expr) {
   if (!expr || typeof expr !== 'object') return expr;
   if (expr.op === 'query' && expr.query) {
     return { ...expr, query: { where: {}, ...expr.query } };
+  }
+  if ((expr.op === 'union' || expr.op === 'intersection') && Array.isArray(expr.sets)) {
+    return { ...expr, sets: expr.sets.map(normalizeSetExpr) };
+  }
+  if (expr.op === 'difference') {
+    return { ...expr, left: normalizeSetExpr(expr.left), right: normalizeSetExpr(expr.right) };
+  }
+  if (expr.op === 'traverse' && expr.set) {
+    return { ...expr, set: normalizeSetExpr(expr.set) };
   }
   return expr;
 }

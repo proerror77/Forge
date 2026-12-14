@@ -1136,6 +1136,10 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
           });
         }
         if (endpoint.includes('/searchAnalytics/query')) {
+          const body = JSON.parse(init.body);
+          if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
+            return Response.json({ rows: [{ keys: ['enterprise ontology platform', stagingUrl], impressions: 3, clicks: 0, ctr: 0 / 3, position: 7 }] });
+          }
           return Response.json({ rows: [{ keys: [stagingUrl], impressions: 3, clicks: 0, position: 7 }] });
         }
         if (endpoint.includes('/urlInspection/index:inspect')) {
@@ -1157,6 +1161,7 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
               { id: '33333333-3333-4333-8333-333333333301', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
               { id: '33333333-3333-4333-8333-333333333302', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
               { id: '33333333-3333-4333-8333-333333333303', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+              { id: '33333333-3333-4333-8333-333333333304', name: 'pipe-mdn-intent-cluster-refresh', version: '1.0.0', definition: { inputs: [{ alias: 'gscQueries', connectionName: 'mdn-gsc-queries-csv' }] } },
             ],
           });
         }
@@ -1166,6 +1171,13 @@ test('GSC URL Inspection regression [P2 #5]: Retry-After HTTP-date uses nowMsFn 
         if (endpoint.includes('/ontology/services/run_pipeline')) {
           const body = JSON.parse(init.body);
           return Response.json({ id: '55555555-5555-4555-8555-555555555501', pipelineId: body.pipelineId, state: 'succeeded' });
+        }
+        if (endpoint.includes('/ontology/services/index_status')) return Response.json({ state: 'applied' });
+        if (endpoint.includes('/ontology/services/get_pipeline_build')) {
+          return Response.json({ id: '55555555-5555-4555-8555-555555555501', indexTxIds: ['tx-intent'] });
+        }
+        if (endpoint.includes('/ontology/functions')) {
+          return Response.json({ scannedPainSignals: 0, provisionalCandidates: [], geoCitationGapUpdates: [], crmMatchedClusterUpdates: [], sourceRows: [] });
         }
         throw new Error(`Unexpected endpoint: ${endpoint}`);
       },
@@ -1317,7 +1329,7 @@ test('Deliverable 3: SEO/GEO Change Subscription is strictly disjoint from legac
 test('Deliverable 4: Dynamic Object Sets, MDN_SEO_GEO_Evaluation_Suite spec, and v0.8.1 Candidate Bundle gate checks', () => {
   assert.deepEqual(
     SEO_GEO_OBJECT_SETS.map(s => s.name),
-    ['ActiveGrowthHypotheses', 'UnindexedCoreWebPages', 'PendingDistributionAssets'],
+    ['ActiveGrowthHypotheses', 'UnindexedCoreWebPages', 'PendingDistributionAssets', 'ConfirmedBuyerPainSignals'],
   );
   for (const s of SEO_GEO_OBJECT_SETS) {
     assert.equal(s.mode, 'dynamic');
@@ -1460,6 +1472,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
           { id: '66666666-6666-4666-8666-666666666601', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { primaryInput: 'crawl', inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
           { id: '66666666-6666-4666-8666-666666666602', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { primaryInput: 'gsc', inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
           { id: '66666666-6666-4666-8666-666666666603', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { primaryInput: 'funnel', inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+          { id: '66666666-6666-4666-8666-666666666604', name: 'pipe-mdn-intent-cluster-refresh', version: '1.0.0', definition: { primaryInput: 'gscQueries', inputs: [{ alias: 'gscQueries', connectionName: 'mdn-gsc-queries-csv' }] } },
         ],
       }));
       return;
@@ -1473,6 +1486,8 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       return;
     }
 
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-intent'] }));
+    if (req.url === '/ontology/services/index_status') return res.end(JSON.stringify({ state: 'applied' }));
     if (req.url === '/ontology/services/run_pipeline') {
       buildSeq += 1;
       pipelineRunCalls.push(body);
@@ -1513,6 +1528,15 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       return new Response(`<html><head><title>About</title><link rel="canonical" href="${canonHref}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
     }
     if (s.includes('/searchAnalytics/query')) {
+      const body = JSON.parse(init.body);
+      if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
+        return Response.json({
+          rows: [
+            { keys: ['enterprise business ontology vs rag', pageHome], impressions: 42, clicks: 5, ctr: 5 / 42, position: 3.5 },
+            { keys: ['leaked hyperframes query', pageHyper], impressions: 9, clicks: 0, ctr: 0 / 9, position: 15.0 },
+          ],
+        });
+      }
       // ONLY pageHome observed in GSC (pageAbout unobserved -> MUST NOT fabricate 0s; pageHyper leaked -> MUST NOT emit TSP)
       return Response.json({
         rows: [
@@ -1566,24 +1590,26 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   assert.ok(!readFileSync(join(outDir, 'mdn_site_crawl.csv'), 'utf8').includes('deployedSha'));
   assert.ok(!readFileSync(join(outDir, 'mdn_gsc_sync.csv'), 'utf8').includes('deployedSha'));
 
-  // Verify exact dependency order: pipe-mdn-site-crawl -> pipe-mdn-gsc-sync -> pipe-mdn-crm-funnel-link
+  // Verify exact dependency order: pipe-mdn-site-crawl -> pipe-mdn-gsc-sync -> pipe-mdn-crm-funnel-link -> pipe-mdn-intent-cluster-refresh
   assert.equal(r1.pipelineTrigger.status, 'ok');
   assert.deepEqual(r1.pipelineTrigger.triggered.map((x) => x.name), [
     'pipe-mdn-site-crawl',
     'pipe-mdn-gsc-sync',
     'pipe-mdn-crm-funnel-link',
+    'pipe-mdn-intent-cluster-refresh',
   ]);
   assert.deepEqual(pipelineRunCalls.map((c) => c.pipelineId), [
     '66666666-6666-4666-8666-666666666601',
     '66666666-6666-4666-8666-666666666602',
     '66666666-6666-4666-8666-666666666603',
+    '66666666-6666-4666-8666-666666666604',
   ]);
   assert.ok(!readFileSync(statusFile, 'utf8').includes(secretToken), 'Operator token MUST NEVER appear in status file');
 
   // Run 2 (P1-1 advancing clock: +60s!): semantic crawl, finalized GSC & funnel data unchanged
   // -> CSVs NOT rewritten (mtime preserved) and run_pipeline NOT called, while fresh TSP points still carry the new observedAt!
   const pinned = new Date('2025-04-04T00:00:00.000Z');
-  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv', 'mdn_gsc_queries.csv']) {
     utimesSync(join(outDir, f), pinned, pinned);
   }
   const advancingNow = new Date(fixedNow.getTime() + 60_000);
@@ -1604,7 +1630,8 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   assert.equal(r2.csvChanges.siteCrawl.changed, false);
   assert.equal(r2.csvChanges.gscSync.changed, false);
   assert.equal(r2.csvChanges.crmFunnelLink.changed, false);
-  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+  assert.equal(r2.csvChanges.gscQueries.changed, false);
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv', 'mdn_gsc_queries.csv']) {
     assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime(), `${f} mtime MUST be preserved on advancing clock when unchanged`);
   }
   assert.equal(r2.pipelineTrigger.status, 'no_change');
@@ -1617,7 +1644,7 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   // Run 2b (P2-2): --skip-crawl / --skip-gsc / --skip-funnel MUST NOT overwrite existing CSVs or trigger skipped pipelines
   pipelineRunCalls.length = 0;
   const beforeSkipContents = Object.fromEntries(
-    ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv'].map((f) => [f, readFileSync(join(outDir, f), 'utf8')]),
+    ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv', 'mdn_gsc_queries.csv'].map((f) => [f, readFileSync(join(outDir, f), 'utf8')]),
   );
   const rSkipped = await extractSeoGeoInputs({
     outputDir: outDir,
@@ -1634,9 +1661,10 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
   assert.equal(rSkipped.csvChanges.siteCrawl.skipped, true);
   assert.equal(rSkipped.csvChanges.gscSync.skipped, true);
   assert.equal(rSkipped.csvChanges.crmFunnelLink.skipped, true);
+  assert.equal(rSkipped.csvChanges.gscQueries.skipped, true);
   assert.equal(rSkipped.pipelineTrigger.status, 'no_change');
   assert.equal(pipelineRunCalls.length, 0, 'Skipped pipelines MUST NOT trigger even with forceTrigger');
-  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv', 'mdn_gsc_queries.csv']) {
     assert.equal(readFileSync(join(outDir, f), 'utf8'), beforeSkipContents[f], `${f} MUST NOT be overwritten when skipped`);
     assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime());
   }
@@ -2297,6 +2325,7 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
           { id: '99999999-9999-4999-8999-999999999901', name: 'pipe-mdn-site-crawl', version: '1.0.0', definition: { primaryInput: 'crawl', inputs: [{ alias: 'crawl', connectionName: 'mdn-site-crawl-csv' }] } },
           { id: '99999999-9999-4999-8999-999999999902', name: 'pipe-mdn-gsc-sync', version: '1.0.0', definition: { primaryInput: 'gsc', inputs: [{ alias: 'gsc', connectionName: 'mdn-gsc-sync-csv' }] } },
           { id: '99999999-9999-4999-8999-999999999903', name: 'pipe-mdn-crm-funnel-link', version: '1.0.0', definition: { primaryInput: 'funnel', inputs: [{ alias: 'funnel', connectionName: 'mdn-crm-funnel-link-csv' }] } },
+          { id: '99999999-9999-4999-8999-999999999904', name: 'pipe-mdn-intent-cluster-refresh', version: '1.0.0', definition: { primaryInput: 'gscQueries', inputs: [{ alias: 'gscQueries', connectionName: 'mdn-gsc-queries-csv' }] } },
         ],
       }));
       return;
@@ -2307,6 +2336,8 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
       res.end(JSON.stringify({ id: `aaaaaaaa-aaaa-4aaa-8aaa-${String(snapSeq).padStart(12, '0')}` }));
       return;
     }
+    if (req.url === '/ontology/services/get_pipeline_build') return res.end(JSON.stringify({ indexTxIds: ['tx-intent'] }));
+    if (req.url === '/ontology/services/index_status') return res.end(JSON.stringify({ state: 'applied' }));
     if (req.url === '/ontology/services/run_pipeline') {
       buildSeq += 1;
       pipelineRunCalls.push(body);
@@ -2336,6 +2367,10 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
       return new Response(`<html><head><title>Ontology</title><link rel="canonical" href="${pageOnt}"/><link rel="alternate" hreflang="en" href="${pageOnt}"/></head></html>`);
     }
     if (s.includes('/searchAnalytics/query')) {
+      const body = JSON.parse(init.body);
+      if (Array.isArray(body.dimensions) && body.dimensions.includes('query')) {
+        return Response.json({ rows: [{ keys: ['enterprise ontology platform', pageOnt], impressions: 20, clicks: 3, ctr: 3 / 20, position: 4.2 }] });
+      }
       return Response.json({ rows: [{ keys: [pageOnt], impressions: 20, clicks: 3, position: 4.2 }] });
     }
     if (s.includes('/urlInspection/index:inspect')) {
@@ -2385,6 +2420,7 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
     'pipe-mdn-site-crawl',
     'pipe-mdn-gsc-sync',
     'pipe-mdn-crm-funnel-link',
+    'pipe-mdn-intent-cluster-refresh',
   ]);
 
   const funnelCsv1 = readFileSync(join(outDir, 'mdn_crm_funnel_link.csv'), 'utf8');
@@ -2407,7 +2443,7 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
     },
   ];
   const pinned = new Date('2025-05-05T00:00:00.000Z');
-  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv']) {
+  for (const f of ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv', 'mdn_crm_funnel_link.csv', 'mdn_gsc_queries.csv']) {
     utimesSync(join(outDir, f), pinned, pinned);
   }
   pipelineRunCalls.length = 0;
@@ -2416,6 +2452,7 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
   assert.equal(r2.csvChanges.siteCrawl.changed, false);
   assert.equal(r2.csvChanges.gscSync.changed, false);
   assert.equal(r2.csvChanges.crmFunnelLink.changed, false);
+  assert.equal(r2.csvChanges.gscQueries.changed, false);
   assert.equal(readFileSync(join(outDir, 'mdn_crm_funnel_link.csv'), 'utf8'), funnelCsv1);
   assert.equal(statSync(join(outDir, 'mdn_crm_funnel_link.csv')).mtimeMs, pinned.getTime());
   assert.equal(r2.pipelineTrigger.status, 'no_change');

@@ -77,6 +77,7 @@ const EXPECTED_V080_NEW_DATASOURCES = [
   'WebPageSiteCrawlSource',
   'WebPageGscSyncSource',
   'GrowthFunnelAttributionSource',
+  'BuyerIntentClusterRefreshSource',
 ];
 
 const EXPECTED_CLASSIFIED_TARGETS = [
@@ -105,8 +106,8 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
-  assert.equal(doc.functionTypes.length, 155, 'Expected 113 v0.7.2 + 33 SEO/GEO + 4 ML Scoring + 5 release Functions = 155');
-  assert.equal(doc.dataSources.length, 10, 'Expected 7 v0.7.2 + 3 SEO/GEO DataSources = 10');
+  assert.equal(doc.functionTypes.length, 158, 'Expected 113 v0.7.2 + 36 SEO/GEO + 4 ML Scoring + 5 release Functions = 158');
+  assert.equal(doc.dataSources.length, 11, 'Expected 7 v0.7.2 + 4 SEO/GEO DataSources = 11');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
   assert.equal(doc.typeGroups.length, 6, 'Expected 5 v0.7.2 + 1 SeoGeoGrowth = 6 TypeGroups');
@@ -385,7 +386,7 @@ test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
   assert.equal(ontology.version, '0.8.3');
   assert.equal(ontology.objectTypes.length, 26);
-  assert.equal(ontology.dataSources.length, 10);
+  assert.equal(ontology.dataSources.length, 11);
 });
 
 test('DecisionStatusLog Machinery permits DismissCommunicationIntake on pending and already-decided Decisions', async () => {
