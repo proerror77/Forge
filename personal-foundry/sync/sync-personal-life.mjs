@@ -1553,9 +1553,14 @@ function resolveToken(homeDir, explicit, envKey) {
   return null;
 }
 
+const SYNC_READ_FUNCTIONS = new Set([
+  'ListEvents', 'ListTasks', 'ListExternalSyncRecords', 'ListPeopleAndRelationships',
+  'GetActiveMattersPortfolio', 'GetPersonContext', 'MatchActiveEventsAndCommitments',
+]);
+
 export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'PersonalLife') {
   const base = gatewayUrl.replace(/\/+$/, '');
-  async function call(path, body) {
+  async function request(path, body, signal) {
     const res = await fetch(base + path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
@@ -1563,7 +1568,7 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
         ...(body === undefined ? {} : { 'content-type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal,
     });
     const text = await res.text();
     let data = null;
@@ -1573,6 +1578,22 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       data = text;
     }
     return { status: res.status, data };
+  }
+
+  // Only the explicit read operations used by sync can be replayed.
+  async function call(path, body) {
+    const read = path === '/ontology/query' ||
+      (path === '/ontology/functions' && SYNC_READ_FUNCTIONS.has(body?.function));
+    if (!read) return request(path, body, AbortSignal.timeout(30_000));
+    const signal = AbortSignal.timeout(120_000);
+    try {
+      const result = await request(path, body, signal);
+      if (![408, 429, 500, 502, 503, 504].includes(result.status)) return result;
+    } catch (error) {
+      if (error?.name !== 'TimeoutError' && signal.reason?.name !== 'TimeoutError') throw error;
+    }
+    await delay(400);
+    return request(path, body, AbortSignal.timeout(120_000));
   }
 
   let releaseTagPromise = null;
