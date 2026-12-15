@@ -25,10 +25,6 @@ const VALID_JOBS = new Set([
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
-  'media-fullrun',
-  'media-hunt',
-  'media-nightly',
-  'pansou-audit',
 ]);
 
 function sha256Hex(val) {
@@ -527,9 +523,9 @@ function buildExecEnv() {
   };
 }
 
-async function runCmd(cmd, args, timeoutMs = 120_000, execute = execFileAsync) {
+async function runCmd(cmd, args, timeoutMs = 120_000) {
   try {
-    const { stdout, stderr } = await execute(cmd, args, {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: buildExecEnv(),
@@ -539,7 +535,6 @@ async function runCmd(cmd, args, timeoutMs = 120_000, execute = execFileAsync) {
     return {
       ok: false,
       code: typeof err?.code === 'number' ? err.code : 1,
-      timedOut: err?.killed === true && err.signal === 'SIGTERM' && err.code == null,
       stdout: err?.stdout ?? '',
       stderr: err?.stderr ?? (err instanceof Error ? err.message : String(err)),
     };
@@ -1263,87 +1258,6 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
   return { status: 'ok', job: 'morning-brief', silent: false, delivery };
 }
 
-// ---------------------------------------------------------------------------
-// Jobs 4-7: Standalone Quark Tracker & Media Maintenance Tasks
-//           (Completely decoupled from PersonalLife Social CRM!)
-// ---------------------------------------------------------------------------
-
-async function runMediaScriptJob(job, opts, personalClient, nowDate) {
-  const home = homedir();
-  const today = formatBeijingIso(nowDate).slice(0, 10);
-  let cmd;
-  let args;
-  let title;
-
-  if (job === 'media-fullrun') {
-    cmd = 'bash';
-    args = [join(home, '.hermes', 'scripts', 'tracker-full-run.sh')];
-    title = `夸克追剧全量巡检（${today}）`;
-  } else if (job === 'media-hunt') {
-    cmd = 'python3';
-    args = [join(home, '.hermes', 'scripts', 'quark-tracker-watch.py')];
-    title = `夸克追剧缺集监测（${today}）`;
-  } else if (job === 'media-nightly') {
-    cmd = 'bash';
-    args = [join(home, '.hermes', 'scripts', 'nightly-maintenance.sh')];
-    title = `夜间影音维护汇总（${today}）`;
-  } else {
-    cmd = 'python3';
-    args = [join(home, '.hermes', 'scripts', 'pansou-plugin-audit.py')];
-    title = `PanSou 插件周审计（${today}）`;
-  }
-
-  let output = '';
-  let stderrText = '';
-  let exitCode = 0;
-  // 周审计会对每个插件执行两轮查询，其他媒体任务仍保留五分钟限制。
-  const timeoutMs = job === 'pansou-audit' ? 30 * 60_000 : 300_000;
-  let auditTimedOut = false;
-  if (opts.injectedScriptOutput !== undefined || opts.injectedExitCode !== undefined) {
-    output = opts.injectedScriptOutput !== undefined ? String(opts.injectedScriptOutput) : '';
-    exitCode =
-      opts.injectedExitCode !== undefined
-        ? Number.isInteger(opts.injectedExitCode)
-          ? opts.injectedExitCode
-          : 1
-        : 0;
-  } else {
-    const res = await runCmd(cmd, args, timeoutMs, opts.execMediaFile);
-    auditTimedOut = job === 'pansou-audit' && res.timedOut;
-    exitCode = auditTimedOut ? 124 : res.code;
-    output = String(res.stdout ?? '').trim();
-    stderrText = String(res.stderr ?? '').trim();
-  }
-
-  const succeeded = exitCode === 0;
-  const status = succeeded ? 'ok' : 'error';
-  let trimmed = auditTimedOut ? `❌ PanSou 插件周审计超时（${timeoutMs / 60_000} 分钟），未完成审计。` : output.trim();
-  if (!trimmed || trimmed === '[SILENT]') {
-    if (succeeded) {
-      return { status: 'ok', job, exitCode, silent: true };
-    }
-    trimmed = stderrText
-      ? `❌ ${job} 执行失败（exit=${exitCode}）：${stderrText.slice(0, 400)}`
-      : `❌ ${job} 执行失败（exit=${exitCode}）`;
-  }
-
-  const dk = `${job.slice(0, 12)}-${today}-${sha256Hex(trimmed).slice(0, 12)}`;
-  const delivery = await dispatchSelfNotification(personalClient, {
-    dedupeKey: dk,
-    title,
-    markdown: `🎬 **${title}**\n\n${trimmed.slice(0, 6500)}`,
-    dryRun: opts.mode === 'dry-run',
-  });
-  return {
-    status,
-    job,
-    exitCode,
-    silent: false,
-    ...(succeeded ? {} : { error: auditTimedOut ? `${job} timed out after ${timeoutMs}ms` : `${job} exited with code ${exitCode}` }),
-    delivery,
-  };
-}
-
 function parseArgs(argv) {
   const home = homedir();
   const opts = {
@@ -1378,13 +1292,13 @@ function parseArgs(argv) {
     else if (!a.startsWith('--') && !opts.job) opts.job = a;
     else throw new Error(`未知参数: ${a}`);
   }
-  if (!opts.job || !VALID_JOBS.has(opts.job)) {
-    throw new Error(`必须指定合法 job（${[...VALID_JOBS].join(' | ')}），收到: ${opts.job}`);
-  }
   return opts;
 }
 
 export async function runLifeAutomation(opts) {
+  if (!opts.job || !VALID_JOBS.has(opts.job)) {
+    throw new Error(`必须指定合法 job（${[...VALID_JOBS].join(' | ')}），收到: ${opts.job}`);
+  }
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
   if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
@@ -1399,7 +1313,7 @@ export async function runLifeAutomation(opts) {
   if (opts.job === 'meeting-reminder') return runMeetingReminder(opts, personalClient, nowDate);
   if (opts.job === 'subs-alert') return runSubsAlert(opts, personalClient, nowDate);
   if (opts.job === 'morning-brief') return runMorningBrief(opts, personalClient, companyClient, nowDate);
-  return runMediaScriptJob(opts.job, opts, personalClient, nowDate);
+  throw new Error(`未实现的生活任务: ${opts.job}`);
 }
 
 export function resolveCliExitCode(result) {
