@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildIntakePlan, collectAndIngest, collectWechatChannel } from './collect-comm-intake.mjs';
+import { buildIntakePlan, collectAndIngest, collectWechatChannel, makePeerFingerprint } from './collect-comm-intake.mjs';
 import { readFreshUnifiedChannelSnapshot, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import { extractPipelineInputs } from './extract-pipeline-inputs.mjs';
 
@@ -63,6 +63,14 @@ test('微信覆盖统计按实际检查会话计数，样本脱敏且不超过 2
   }
   for (const stats of [report.channelMeta.wechat, cache.channelMeta.wechat]) {
     assert.equal(stats.staleChats.length, 20);
+    assert.equal(stats.lagDiagnostics.length, stats.staleChatCount);
+    assert.deepEqual(stats.lagDiagnostics.map(d => d.peerFingerprint),
+      sessions.slice(0, 25).map(s => makePeerFingerprint('wechat', 'wx:' + s.username)));
+    assert.deepEqual(stats.staleChats.map(c => c.peerFingerprint),
+      stats.lagDiagnostics.slice(0, 20).map(d => d.peerFingerprint));
+    assert.equal(stats.lagDiagnostics.filter(d => d.ftsFailed).length, 3);
+    assert.ok(stats.lagDiagnostics.every(d => d.lagSeconds === 700 && d.ftsAttempted));
+    assert.doesNotMatch(JSON.stringify(stats.lagDiagnostics), /合成|13812345678|wxid_sample_|"username"/);
     assert.doesNotMatch(JSON.stringify(stats.staleChats), /13812345678|wxid_sample_|"username"/);
   }
   assert.match(report.channelWarnings.wechat.join(' '), /25 stale/);
@@ -105,6 +113,12 @@ test('无时间的会话预览和历史读取失败均降级，预览不进入�
   });
   assert.equal(raw.meta.stale, true);
   assert.equal(raw.meta.staleChatCount, 3);
+  assert.deepEqual(raw.meta.lagDiagnostics.map(d => [d.historyFailed, d.previewOnly, d.lagSeconds, d.status]), [
+    [true, true, null, 'history_unavailable'],
+    [true, false, null, 'history_unavailable'],
+    [false, true, null, 'preview_only'],
+  ]);
+  assert.doesNotMatch(JSON.stringify(raw.meta.lagDiagnostics), /synthetic|wxid_/);
   assert.deepEqual(raw.meta.unknownShards, []);
   assert.equal(raw.items.length, 2);
   assert.ok(raw.items.every(c => c.messages[0].fromSessionSummary));
@@ -156,4 +170,27 @@ test('历史数组和三种包装格式均可读，错误对象不得当作空�
     assert.equal(raw.items.length, history.error ? 0 : 1);
     assert.equal(raw.meta.staleChatCount, history.error ? 1 : 0);
   }
+});
+
+test('补读仅部分追平时，诊断分列原始和合并时间，不透传读取器状态文本', async () => {
+  const ts = 1790000000;
+  const iso = seconds => new Date(seconds * 1000).toISOString();
+  const result = await collectWechatChannel({
+    nowIso: iso(ts), startMs: (ts - 86400) * 1000,
+    execJson: async (_, args) => args.includes('sessions')
+      ? { sessions: [{ username: 'wxid_sample', chat: '私密昵称', chat_type: 'private', timestamp: ts }] }
+      : { messages: [{ timestamp: ts - 900, content: '私密旧正文', local_id: 1 }],
+        meta: { status: 'possibly_stale_unknown_shards /private/path secret' } },
+    ftsFallback: { querySessionBatch: async () => [
+      { ok: true, used: true, messages: [{ timestamp: ts - 300, content: '私密新正文', local_id: 2 }] },
+    ] },
+  });
+  assert.deepEqual(result.meta.lagDiagnostics, [{
+    peerFingerprint: makePeerFingerprint('wechat', result.items[0].rawKey),
+    status: 'possibly_stale_unknown_shards', sessionLastAt: iso(ts), historyLatestAt: iso(ts - 900),
+    chatLatestAt: iso(ts - 300), lagSeconds: 300, historyFailed: false,
+    ftsAttempted: true, ftsFailed: false, ftsRecoveredMessages: 1, previewOnly: false,
+  }]);
+  assert.equal(result.meta.staleChatCount, 1);
+  assert.equal(result.meta.stale, true);
 });

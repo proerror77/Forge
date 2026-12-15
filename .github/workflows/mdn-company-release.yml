@@ -64,7 +64,7 @@ jobs:
           for file in mdn-mcp/*.test.mjs; do
             if [[ "$file" != mdn-mcp/gateway.perf.test.mjs ]]; then mcp_tests+=("$file"); fi
           done
-          node --test mdn-foundry/ontology-parity.test.mjs mdn-foundry/deploy/*.test.mjs mdn-foundry/test/field-authority*.test.mjs mdn-foundry/sync/{sync-crm-state,feishu-task-bidirectional,extract-pipeline-inputs}.test.mjs mdn-foundry/sync/xhs-source-agent.test.mjs mdn-foundry/sync/collect-social-job-leads.test.mjs mdn-foundry/sync/wechat-*.test.mjs "${mcp_tests[@]}"
+          node --test mdn-foundry/ontology-parity.test.mjs mdn-foundry/deploy/*.test.mjs mdn-foundry/test/field-authority*.test.mjs mdn-foundry/sync/{sync-crm-state,feishu-task-bidirectional,extract-pipeline-inputs,bridge-personal-business-commitments}.test.mjs mdn-foundry/sync/xhs-source-agent.test.mjs mdn-foundry/sync/collect-social-job-leads.test.mjs mdn-foundry/sync/wechat-*.test.mjs "${mcp_tests[@]}"
           node mdn-foundry/verify-installation.mjs "$MDN_FOUNDRY_ENGINE_DIR" --schedule-contract-only
           node mdn-foundry/verify-field-authority-links.mjs "$MDN_FOUNDRY_ENGINE_DIR"
           node mdn-foundry/sync/verify-crm-sync.mjs "$MDN_FOUNDRY_ENGINE_DIR" --source-identity-only

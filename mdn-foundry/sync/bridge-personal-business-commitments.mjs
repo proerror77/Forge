@@ -2,7 +2,7 @@
 /**
  * Cross-Ontology Business Commitment Bridge (PersonalLife -> MDNCompany)
  *
- * Reads active WORK-scoped or company-deliverable commitments captured inside
+ * Reads only active WORK-scoped commitments captured inside
  * PersonalLife (127.0.0.1:4781, e.g. from personal WeChat chats where a friend
  * or prospect asks for a ManDoNothing company intro / Pitch Deck) and bridges
  * them idempotently into MDNCompany (127.0.0.1:4780):
@@ -26,13 +26,8 @@ const COMPANY_GATEWAY = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780')
 const PERSONAL_GATEWAY = (process.env.MDN_PERSONAL_GATEWAY_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
 const DEFAULT_OWNER_PERSON_ID = process.env.MDN_OWNER_PERSON_ID || 'person-sonic';
 
-const BUSINESS_SIGNAL_RE =
-  /公司介绍|产品介绍|能力介绍|案例介绍|企业介绍|业务介绍|Pitch\s*Deck|pitch|deck|BP|PPT|能力单页|试点方案|报价方案|合作方案|ManDoNothing|Operation\s*Front|SOW|商机|客户提案/i;
 const COLLATERAL_SIGNAL_RE =
   /公司介绍|产品介绍|能力介绍|案例介绍|企业介绍|介绍材料|介绍文档|Pitch\s*Deck|pitch|deck|BP|PPT|能力单页|试点方案|方案单页|简报|company\s*intro|capability\s*sheet/i;
-const PERSONAL_EXCLUSION_RE =
-  /给狗|宠物|保健品|买会员|Google\s*AI\s*Pro|家庭号|体检|看病|理发|家政|聚餐|旅游|机票|酒店/i;
-
 function loadOperatorToken(homeDir) {
   const doc = JSON.parse(readFileSync(join(homeDir, 'tokens.json'), 'utf8'));
   const tok = doc?.tokens?.operator?.token;
@@ -40,33 +35,80 @@ function loadOperatorToken(homeDir) {
   return tok;
 }
 
-async function queryObjects(gateway, token, type) {
-  const res = await fetch(`${gateway}/ontology/query`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: { type } }),
-    signal: AbortSignal.timeout(20_000),
-  });
-  if (!res.ok) throw new Error(`${gateway} query(${type}) HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = await res.json();
-  return data.items ?? [];
-}
+class BridgeError extends Error {}
 
-async function applyAction(gateway, token, actionName, requestId, input) {
-  const res = await fetch(`${gateway}/ontology/actions`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action: actionName, requestId, input }),
-    signal: AbortSignal.timeout(30_000),
-  });
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    data = { raw: text };
+function gatewayClient(url, home, fetcher, tokenFor, budget, metrics) {
+  let token;
+  async function send(path, body, timeout) {
+    if (budget.aborted) throw new BridgeError('bridge_budget_exhausted');
+    try { token ??= tokenFor(home); } catch { throw new BridgeError('bridge_auth_unavailable'); }
+    return fetcher(url + path, {
+      method: 'POST', redirect: 'error',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.any([budget, AbortSignal.timeout(timeout)]),
+    });
   }
-  return { ok: res.ok, status: res.status, data };
+
+  async function page(query) {
+    const { type } = query;
+    for (let attempt = 0; ; attempt++) {
+      const started = Date.now();
+      let reason;
+      try {
+        metrics.requests++;
+        const res = await send('/ontology/query', { query }, 45_000);
+        if (res.ok) {
+          const data = await res.json();
+          if (!Array.isArray(data?.items) || data.items.some(r => !r?.ref?.id || !r.properties))
+            throw new BridgeError(`query_${type}_invalid_response`);
+          return data;
+        }
+        await res.body?.cancel().catch(() => {});
+        reason = 'http_' + res.status;
+        if (![408, 429, 500, 502, 503, 504].includes(res.status)) throw new BridgeError(`query_${type}_${reason}`);
+      } catch (error) {
+        if (error instanceof BridgeError) throw error;
+        reason = error.name === 'TimeoutError' ? 'timeout' : 'read_failed';
+      } finally {
+        metrics.elapsedMs[type] = (metrics.elapsedMs[type] ?? 0) + Date.now() - started;
+      }
+      if (attempt || budget.aborted) throw new BridgeError(`query_${type}_${reason}`);
+      metrics.retries++;
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  }
+
+  async function query(type, where) {
+    const items = [], cursors = new Set(), ids = new Set();
+    let cursor;
+    do {
+      const data = await page({ type, where, limit: 100, cursor });
+      for (const row of data.items) {
+        if (ids.has(row.ref.id)) throw new BridgeError(`query_${type}_duplicate_row`);
+        ids.add(row.ref.id);
+        items.push(row);
+      }
+      cursor = data.nextCursor ?? data.cursor;
+      if (cursor && (typeof cursor !== 'string' || !data.items.length || cursors.has(cursor) || cursors.size >= 999))
+        throw new BridgeError(`query_${type}_bad_pagination`);
+      cursors.add(cursor);
+    } while (cursor);
+    return items;
+  }
+
+  async function write(action, requestId, input) {
+    // Never replay an action on timeout. The deterministic object is read back separately.
+    try {
+      const res = await send('/ontology/actions', { action, requestId, input }, 45_000);
+      await res.body?.cancel().catch(() => {});
+      return { ok: res.ok, status: res.status };
+    } catch (err) {
+      if (err instanceof BridgeError) throw err;
+      return { ok: false, status: 0 };
+    }
+  }
+  return { query, write };
 }
 
 function classifyCollateralKind(text) {
@@ -138,32 +180,33 @@ function pickTemplateAsset(assets, collateralKind) {
   return assets.find(a => a.properties?.assetKind === 'pitch_deck_template') || null;
 }
 
-export async function runBridge({ apply = false } = {}) {
-  const companyToken = loadOperatorToken(COMPANY_HOME);
-  const personalToken = loadOperatorToken(PERSONAL_HOME);
-
-  const [commitments, existingColReqs, existingEvidence, orgs, opps, assets] = await Promise.all([
-    queryObjects(PERSONAL_GATEWAY, personalToken, 'Commitment'),
-    queryObjects(COMPANY_GATEWAY, companyToken, 'SalesCollateralRequest'),
-    queryObjects(COMPANY_GATEWAY, companyToken, 'Evidence'),
-    queryObjects(COMPANY_GATEWAY, companyToken, 'Organization'),
-    queryObjects(COMPANY_GATEWAY, companyToken, 'Opportunity'),
-    queryObjects(COMPANY_GATEWAY, companyToken, 'Asset'),
-  ]);
+export async function runBridge({ apply = false, fetcher = fetch, tokenFor = loadOperatorToken } = {}) {
+  const metrics = { requests: 0, retries: 0, elapsedMs: {} };
+  const budget = AbortSignal.timeout(240_000);
+  const company = gatewayClient(COMPANY_GATEWAY, COMPANY_HOME, fetcher, tokenFor, budget, metrics);
+  const personal = gatewayClient(PERSONAL_GATEWAY, PERSONAL_HOME, fetcher, tokenFor, budget, metrics);
+  const commitments = await personal.query('Commitment', { isOpen: true, status: 'active', accessScope: 'WORK' });
 
   const activeWorkCommitments = commitments.filter(c => {
     const p = c.properties ?? {};
-    if (!p.isOpen || p.status !== 'active') return false;
-    const text = `${p.title ?? ''} ${p.deliverable ?? ''} ${p.fulfillmentCriteria ?? ''}`;
-    if (PERSONAL_EXCLUSION_RE.test(text) && p.accessScope !== 'WORK') return false;
-    return p.accessScope === 'WORK' || BUSINESS_SIGNAL_RE.test(text);
+    // A keyword is not authorization to export a personal record.
+    return p.isOpen === true && p.status === 'active' && p.accessScope === 'WORK';
   });
 
-  const existingColKeys = new Set([
-    ...existingColReqs.map(r => r.properties?.requestKey).filter(Boolean),
-    ...existingColReqs.map(r => r.ref?.id).filter(Boolean),
-  ]);
-  const existingEvTitles = new Set(existingEvidence.map(e => String(e.properties?.summary ?? '')).filter(Boolean));
+  // Fetch each index at most once and only for the relevant branch. Older
+  // evidence uses the bridge tag in summary instead of a deterministic ID.
+  let existingColReqs, existingEvidence, orgs, opps, assets;
+  async function match(text) {
+    orgs ??= await company.query('Organization');
+    const first = matchOrganizationAndOpportunity(text, orgs, []);
+    if (!first.matchedOrg) return first;
+    opps ??= await company.query('Opportunity');
+    return matchOrganizationAndOpportunity(text, orgs, opps);
+  }
+  const evidenceMatches = (e, tag) => e.properties.sourceSystem === 'personal_life_bridge' &&
+    (e.properties.sourceRef ? e.properties.sourceRef === tag :
+      String(e.properties.summary ?? '').includes(`（${tag}）`) ||
+      String(e.properties.summary ?? '').includes(`（${tag}，`));
 
   const planned = [];
   const skipped = [];
@@ -177,14 +220,24 @@ export async function runBridge({ apply = false } = {}) {
     const bridgeTag = `personal-bridge:${cid}`;
     const text = `${p.title ?? ''} ${p.deliverable ?? ''} ${p.fulfillmentCriteria ?? ''}`;
     const isCollateral = COLLATERAL_SIGNAL_RE.test(text);
-    const { matchedOrg, matchedOpp } = matchOrganizationAndOpportunity(text, orgs, opps);
+
 
     if (isCollateral) {
       const requestKey = `bridge-${shortHash}`;
-      if (existingColKeys.has(requestKey) || existingColKeys.has(`colreq-${requestKey}`)) {
+      existingColReqs ??= await company.query('SalesCollateralRequest');
+      const colId = `colreq-${requestKey}`;
+      const prior = existingColReqs.filter(r =>
+        [r.ref.id, r.properties.requestKey].some(k => k === requestKey || k === colId));
+      if (prior.length) {
+        if (prior.length !== 1 || !prior[0].properties.painPointsSummary?.includes(`（${bridgeTag}）`)) {
+          errors.push({ commitmentId: cid, action: 'RequestSalesCollateral', reason: 'source_conflict' });
+          continue;
+        }
         skipped.push({ commitmentId: cid, title: p.title, reason: 'already_bridged_collateral', requestKey });
         continue;
       }
+      const { matchedOrg, matchedOpp } = await match(text);
+      assets ??= await company.query('Asset');
       const collateralKind = classifyCollateralKind(text);
       const language = detectLanguage(text);
       const templateAsset = pickTemplateAsset(assets, collateralKind);
@@ -222,64 +275,73 @@ export async function runBridge({ apply = false } = {}) {
         title: p.title,
       });
       if (apply) {
-        const res = await applyAction(
-          COMPANY_GATEWAY,
-          companyToken,
-          'RequestSalesCollateral',
-          `bridge-colreq-${shortHash}`,
-          payload,
-        );
-        if (res.ok) {
-          applied.push({ commitmentId: cid, action: 'RequestSalesCollateral', requestKey, result: res.data });
-        } else if (res.status === 409) {
-          skipped.push({ commitmentId: cid, title: p.title, reason: 'already_bridged_409', requestKey });
-        } else {
-          errors.push({ commitmentId: cid, action: 'RequestSalesCollateral', status: res.status, data: res.data });
-        }
+        await record('RequestSalesCollateral', `bridge-colreq-${shortHash}`, payload,
+          'SalesCollateralRequest', colId, { commitmentId: cid, requestKey });
       }
     } else {
-      const alreadyExists = [...existingEvTitles].some(s => s.includes(bridgeTag));
-      if (alreadyExists) {
+      const evidenceId = `bridge-ev-${shortHash}`;
+      existingEvidence ??= await company.query('Evidence', { sourceSystem: 'personal_life_bridge' });
+      const prior = existingEvidence.filter(e => e.ref.id === evidenceId || evidenceMatches(e, bridgeTag));
+      if (prior.length) {
+        if (prior.length !== 1 || !evidenceMatches(prior[0], bridgeTag)) {
+          errors.push({ commitmentId: cid, action: 'RecordEvidence', reason: 'source_conflict' });
+          continue;
+        }
         skipped.push({ commitmentId: cid, title: p.title, reason: 'already_bridged_evidence' });
         continue;
       }
+      const { matchedOrg, matchedOpp } = await match(text);
       planned.push({
         commitmentId: cid,
         action: 'RecordEvidence',
         title: p.title,
         matchedOrg: matchedOrg?.properties?.name ?? null,
       });
+      const sourceAt = [p.recordedAt, p.updatedAt].find(value =>
+        typeof value === 'string' && Number.isFinite(Date.parse(value)),
+      );
+      if (!sourceAt) {
+        errors.push({ commitmentId: cid, action: 'RecordEvidence', reason: 'missing_source_timestamp' });
+        continue;
+      }
       if (apply) {
+        const occurredAt = new Date(sourceAt).toISOString();
         const evPayload = {
-          kind: 'note',
-          title: `[跨本体工作承诺] ${String(p.title ?? '工作承诺').slice(0, 160)}`,
-          summary: `${p.deliverable ?? p.title ?? ''}（${bridgeTag}${p.dueAt ? `，截止 ${p.dueAt}` : ''}）`,
-          occurredAt: p.recordedAt || new Date().toISOString(),
+          id: evidenceId,
+          name: `[跨本体工作承诺] ${String(p.title || '工作承诺').slice(0, 160)}`,
+          kind: 'internal_verification',
+          occurredAt,
           sourceSystem: 'personal_life_bridge',
           sourceRef: bridgeTag,
-          dataScope: 'company_internal',
+          sourceVersion: `personal-commitment-v1:${shortHash}:${occurredAt}`,
+          confirmationState: 'provisional',
           ...(matchedOrg ? { organization: matchedOrg.ref } : {}),
           ...(matchedOpp ? { opportunity: matchedOpp.ref } : {}),
         };
-        const res = await applyAction(
-          COMPANY_GATEWAY,
-          companyToken,
-          'RecordEvidence',
-          `bridge-ev-${shortHash}`,
-          evPayload,
-        );
-        if (res.ok) {
-          applied.push({ commitmentId: cid, action: 'RecordEvidence', result: res.data });
-        } else if (res.status === 409) {
-          skipped.push({ commitmentId: cid, title: p.title, reason: 'already_bridged_409' });
-        } else {
-          errors.push({ commitmentId: cid, action: 'RecordEvidence', status: res.status, data: res.data });
-        }
+        await record('RecordEvidence', evidenceId, evPayload, 'Evidence', evidenceId, { commitmentId: cid });
       }
     }
   }
 
+  async function record(action, requestId, input, type, id, meta) {
+    const { ok, status } = await company.write(action, requestId, input);
+    const result = { ...meta, action, status };
+    if (!ok && status !== 409 && status !== 0) {
+      errors.push({ ...result, reason: 'action_rejected' });
+      return;
+    }
+    const rows = await company.query(type, { id });
+    const row = rows[0];
+    const matches = rows.length === 1 && row.ref.id === id && (type === 'Evidence'
+      ? row.properties.sourceSystem === input.sourceSystem && row.properties.sourceRef === input.sourceRef
+      : row.properties.painPointsSummary?.includes(`（personal-bridge:${meta.commitmentId}）`));
+    if (!matches) errors.push({ ...result, reason: 'readback_unverified' });
+    else if (status === 409) skipped.push({ ...result, reason: 'already_bridged_409_verified' });
+    else applied.push({ ...result, verified: true });
+  }
+
   return {
+    metrics,
     status: errors.length === 0 ? 'ok' : 'partial',
     mode: apply ? 'apply' : 'dry-run',
     scannedCommitments: commitments.length,
@@ -299,11 +361,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const apply = process.argv.includes('--apply');
   runBridge({ apply })
     .then(res => {
-      console.log(JSON.stringify(res, null, 2));
+      const { planned, applied, skipped, errors, ...summary } = res;
+      console.log(JSON.stringify({ ...summary, failures: errors.map(({ action, reason, status }) =>
+        ({ action, reason, status })) }, null, 2));
       if (res.errorCount > 0) process.exitCode = 1;
     })
     .catch(err => {
-      console.error(JSON.stringify({ status: 'error', message: err instanceof Error ? err.message : String(err) }, null, 2));
+      console.error(JSON.stringify({ status: 'error', message: err instanceof BridgeError ? err.message : 'bridge_failed' }, null, 2));
       process.exitCode = 1;
     });
 }

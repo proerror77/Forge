@@ -969,7 +969,7 @@ export async function collectWechatChannel({
 
   const cutoffTs = Math.max(0, Math.floor(Number(startMs || 0) / 1000));
   const staleChats = [];
-  let staleChatCount = 0;
+  const lagDiagnostics = [];
   let ftsFallbackUsed = false;
   let ftsRecoveredThreads = 0;
   let ftsRecoveredMessages = 0;
@@ -1116,13 +1116,15 @@ export async function collectWechatChannel({
     const msgs = [];
     let finalCaptured = captured;
     let threadRecoveredByFts = 0;
+    let ftsFailed = false;
     if (triggerFts && activeFts) {
       const ftsRes = activeFts.querySessionBatch
         ? history.ftsResult
         : await activeFts.querySessionMessages(user, {
             cutoffTs, limit: maxMsgsPerChat, chatTitle: chatName || user, wxMessages: captured,
           });
-      if (!ftsRes?.ok) ftsFailures++;
+      ftsFailed = !ftsRes?.ok;
+      if (ftsFailed) ftsFailures++;
       if (ftsRes?.used) {
         ftsFallbackUsed = true;
       }
@@ -1199,18 +1201,34 @@ export async function collectWechatChannel({
       messageCount: finalCaptured.length,
       cutoffTs,
     });
-    // 计数覆盖本轮全部检查的会话，明细只保留前 20 个样本。
-    if (stillStale) staleChatCount++;
-    if (stillStale && staleChats.length < 20) {
-      staleChats.push(
-        compact({
+    // 逐会话核对只保留指纹和采集指标。读取器原始状态可能包含私密信息。
+    if (stillStale) {
+      const status = historyFailed ? 'history_unavailable'
+        : previewOnly ? 'preview_only'
+        : /unknown_shard/i.test(metaStatus) ? 'possibly_stale_unknown_shards'
+        : 'possibly_stale';
+      lagDiagnostics.push({
+        peerFingerprint: makePeerFingerprint('wechat', `wx:${user}`),
+        status,
+        sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, null) : null,
+        historyLatestAt: latestHistoryTs > 0 ? normalizeIsoTimestamp(latestHistoryTs, null) : null,
+        chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, null) : null,
+        lagSeconds: sessionTs > 0 && effectiveLatestTs > 0 ? Math.max(0, sessionTs - effectiveLatestTs) : null,
+        historyFailed,
+        ftsAttempted: Boolean(triggerFts && activeFts),
+        ftsFailed,
+        ftsRecoveredMessages: threadRecoveredByFts,
+        previewOnly,
+      });
+      if (staleChats.length < 20) {
+        staleChats.push(compact({
           chat: chatName || user,
           username: user,
-          status: metaStatus || (historyFailed ? 'history_unavailable' : previewOnly ? 'preview_only' : 'possibly_stale'),
-          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, undefined) : undefined,
-          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, undefined) : undefined,
-        }),
-      );
+          status,
+          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, null) : undefined,
+          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, null) : undefined,
+        }));
+      }
     }
 
     if (previewOnly) {
@@ -1255,6 +1273,7 @@ export async function collectWechatChannel({
       );
     }
   }
+  const staleChatCount = lagDiagnostics.length;
   if (staleChatCount > 0) {
     warnings.push(`wx reported ${staleChatCount} stale chat(s) behind session.db after FTS merge`);
   }
@@ -1267,6 +1286,7 @@ export async function collectWechatChannel({
     checkedChatCount: histories.length,
     staleChatCount,
     staleChats,
+    lagDiagnostics,
     ftsFailureCount: ftsFailures,
     ftsFallbackUsed,
     ftsRecoveredThreads,
@@ -3887,7 +3907,7 @@ export async function collectAndIngest(options = {}) {
                 ...result.meta,
                 staleChats: (result.meta.staleChats ?? []).map(sc => ({
                   chat: desensitizeIntakeText(sc.chat, 60) ?? 'session',
-                  peerFingerprint: makePeerFingerprint('wechat', sc.username || sc.chat),
+                  peerFingerprint: makePeerFingerprint('wechat', `wx:${sc.username || sc.chat}`),
                   status: sc.status ?? 'possibly_stale',
                   chatLatestAt: sc.chatLatestAt ?? null,
                   sessionLastAt: sc.sessionLastAt ?? null,
@@ -4397,6 +4417,7 @@ export async function collectAndIngest(options = {}) {
               checkedChatCount: wechatMeta.checkedChatCount,
               staleChatCount: wechatMeta.staleChatCount,
               staleChats: wechatMeta.staleChats,
+              lagDiagnostics: wechatMeta.lagDiagnostics,
               ftsFailureCount: wechatMeta.ftsFailureCount,
               ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
               ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
