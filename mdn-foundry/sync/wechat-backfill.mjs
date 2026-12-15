@@ -59,7 +59,7 @@ function* entries(file) {
 function normalize(m) {
   const id = typeof m?.id === 'string' ? m.id.trim() : Number.isSafeInteger(m?.id) ? String(m.id) : '';
   const ms = timestamp(m?.occurredAt);
-  if (!id || /^(0+|summary|undefined|null)$/i.test(id) || m.fromSessionSummary ||
+  if (!id || /^(0+|summary|undefined|null)$/i.test(id) || m.fromSessionSummary || m.preview || m.isPreview ||
       !Number.isFinite(ms) || !['inbound', 'outbound'].includes(m.direction) ||
       typeof m.text !== 'string' || !m.text.trim()) return null;
   const clean = s => typeof s === 'string' ? s.trim() : '';

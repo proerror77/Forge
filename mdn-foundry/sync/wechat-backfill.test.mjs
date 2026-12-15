@@ -84,12 +84,12 @@ test('offline staging deduplicates against snapshot, multiple sources and previo
 test('invalid, preview, conflicting ID, unknown and out-of-window messages cannot be staged', t => {
   const { write, run, output } = setup(t);
   const file = write('source.json', { channels: { wechat: [chat([
-    msg('0'), msg('summary'), msg('x', { fromSessionSummary: true }), msg('missing', { occurredAt: null }),
+    msg('p', { preview: true }), msg('q', { isPreview: true }), msg('0'), msg('summary'), msg('x', { fromSessionSummary: true }), msg('missing', { occurredAt: null }),
     msg('empty', { text: ' ' }), msg('invalid', { direction: 'other' }), msg('d'), msg('d', { text: 'conflict' }),
     msg('past', { occurredAt: '2026-12-01T00:00:00Z' }), msg('future', { occurredAt: '2026-12-16T00:00:00Z' }),
   ])] } });
   const result = run('--source', file, '--stage');
-  assert.equal(result.invalid, 6);
+  assert.equal(result.invalid, 8);
   assert.equal(result.conflicts, 1);
   assert.equal(result.outsideWindow, 2);
   assert.equal(result.staged, 0);
