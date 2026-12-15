@@ -58,8 +58,10 @@ function salesKey(parts) {
 
 // Each scan gets a shared deadline across pages, including its one read-only 5xx retry.
 const QUERY_MAX_PAGES = 50;
-const QUERY_PAGE_TIMEOUT_MS = 30_000;
-const QUERY_SCAN_TIMEOUT_MS = 120_000;
+// The same resident Gateway serves the commitment bridge. Permit one
+// observed 87s event-loop stall without immediately duplicating the request.
+const QUERY_PAGE_TIMEOUT_MS = 120_000;
+const QUERY_SCAN_TIMEOUT_MS = 270_000;
 // 通讯全量构建可能超过 90 秒。仅延长包含通讯构建的批次，避免重放已提交的写入。
 const CRM_PIPELINE_TIMEOUT_MS = 90_000;
 const INTAKE_PIPELINE_TIMEOUT_MS = 240_000;

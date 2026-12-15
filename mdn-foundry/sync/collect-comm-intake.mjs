@@ -3623,25 +3623,67 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
 
   const health = () => readIntakeHealth(requestJson);
 
+  // Retries are confined to graph reads. Never retry an action on an ambiguous timeout.
+  async function readGraph(path, body) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await requestJson(path, body, 120_000);
+        if (attempt || ![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
+      } catch (error) {
+        if (attempt || error?.name !== 'TimeoutError') throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  }
+
   async function queryAll(querySpec) {
-    const items = [];
+    const items = [], cursors = new Set(), ids = new Set();
     let cursor;
     for (let page = 0; page < MAX_QUERY_PAGES; page += 1) {
-      const { status, data } = await requestJson('/ontology/query', {
-        query: cursor ? { ...querySpec, cursor } : querySpec,
+      const { status, data } = await readGraph('/ontology/query', {
+        query: { ...querySpec, limit: 100, cursor },
       });
       if (status !== 200) {
         const err = new Error(`Gateway query ${querySpec.type} HTTP ${status}`);
         err.httpStatus = status;
-        err.responseData = data;
         throw err;
       }
-      if (Array.isArray(data?.items)) items.push(...data.items);
-      const next = data?.nextCursor ?? data?.cursor;
-      if (!next || next === cursor) break;
+      if (!Array.isArray(data?.items) || data.truncated === true) {
+        throw new Error(`Invalid Gateway page for ${querySpec.type}`);
+      }
+      for (const row of data.items) {
+        const id = row?.ref?.id;
+        if (typeof id !== 'string' || !id || ids.has(id) || !row.properties ||
+            (row.ref.type && row.ref.type !== querySpec.type)) {
+          throw new Error(`Invalid Gateway row for ${querySpec.type}`);
+        }
+        ids.add(id);
+        items.push(row);
+      }
+      const next = data.nextCursor ?? data.cursor;
+      if (next == null) return items;
+      if (typeof next !== 'string' || !next || !data.items.length || cursors.has(next)) {
+        throw new Error(`Incomplete Gateway pagination for ${querySpec.type}`);
+      }
+      cursors.add(next);
       cursor = next;
     }
-    return items;
+    throw new Error(`Exceeded Gateway page limit for ${querySpec.type}`);
+  }
+
+  async function readLinks() {
+    const { status, data } = await readGraph('/api/v2/ontologies/MDNCompany/sql/query', {
+      query: `SELECT 'person' AS kind, from_id, to_id FROM "links"."PersonOrganization"
+              UNION ALL SELECT 'opportunity' AS kind, from_id, to_id FROM "links"."OpportunityOrganization"`,
+      timeoutMs: 30_000, maxRows: 10_000,
+    });
+    // Only an unsupported endpoint permits the older per-object traversal.
+    if (status === 404 || status === 405 || status === 501) return null;
+    if (status !== 200) throw new Error(`Gateway link query HTTP ${status}`);
+    if (!Array.isArray(data?.rows) || data.truncated !== false || data.rowCount !== data.rows.length) {
+      throw new Error('Incomplete Gateway link result');
+    }
+    return data.rows;
   }
 
   async function invokeIngestAction(requestId, input) {
@@ -3696,7 +3738,7 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
     }
   }
 
-  return { health, queryAll, invokeIngestAction, invokeUpsertOutreachThread, lookupEntity };
+  return { health, queryAll, readLinks, invokeIngestAction, invokeUpsertOutreachThread, lookupEntity };
 }
 
 async function mapInBatches(items, batchSize, fn) {
@@ -3708,12 +3750,9 @@ async function mapInBatches(items, batchSize, fn) {
 }
 
 async function loadFoundryGraphFromGateway(client) {
-  const [organizations, persons, opportunities, existingIntakes] = await Promise.all([
-    client.queryAll({ type: 'Organization' }),
-    client.queryAll({ type: 'Person' }),
-    client.queryAll({ type: 'Opportunity' }),
-    client.queryAll({ type: 'CommunicationIntake' }).catch(() => []),
-  ]);
+  const [organizations, persons, opportunities, existingIntakes] = await mapInBatches(
+    ['Organization', 'Person', 'Opportunity', 'CommunicationIntake'], 2, type => client.queryAll({ type }),
+  );
 
   const existingIntakeSourceIds = new Set();
   const existingIntakeMetaBySourceId = new Map();
@@ -3732,31 +3771,36 @@ async function loadFoundryGraphFromGateway(client) {
     }
   }
 
-  const personOrgIds = new Map();
-  await mapInBatches(organizations, 10, async org => {
-    const people = await client.queryAll({
-      type: 'Person',
-      from: { object: org.ref, link: 'people' },
-    });
-    for (const person of people) {
-      const pid = person.ref?.id;
-      if (!pid) continue;
-      if (!personOrgIds.has(pid)) personOrgIds.set(pid, []);
-      const list = personOrgIds.get(pid);
-      if (!list.includes(org.ref.id)) list.push(org.ref.id);
+  const personOrgIds = new Map(), opportunityOrgIds = new Map();
+  const links = organizations.length || opportunities.length ? await client.readLinks() : [];
+  const orgIds = new Set(organizations.map(row => row.ref.id));
+  const personIds = new Set(persons.map(row => row.ref.id));
+  const oppIds = new Set(opportunities.map(row => row.ref.id));
+  function addLink(kind, from, to) {
+    if (!orgIds.has(to) || !(kind === 'person' ? personIds.has(from) :
+        kind === 'opportunity' && oppIds.has(from))) throw new Error('Invalid Gateway link endpoints');
+    if (kind === 'person') {
+      const list = personOrgIds.get(from) ?? [];
+      if (!list.includes(to)) list.push(to);
+      personOrgIds.set(from, list);
+    } else {
+      if (opportunityOrgIds.has(from) && opportunityOrgIds.get(from) !== to)
+        throw new Error('Conflicting Gateway opportunity links');
+      opportunityOrgIds.set(from, to);
     }
-  });
-
-  const opportunityOrgIds = new Map();
-  await mapInBatches(opportunities, 10, async opp => {
-    const orgs = await client.queryAll({
-      type: 'Organization',
-      from: { object: opp.ref, link: 'organization' },
+  }
+  if (links === null) {
+    await mapInBatches(organizations, 2, async org => {
+      const people = await client.queryAll({ type: 'Person', from: { object: org.ref, link: 'people' } });
+      for (const person of people) addLink('person', person.ref.id, org.ref.id);
     });
-    if (orgs[0]?.ref?.id) {
-      opportunityOrgIds.set(opp.ref.id, orgs[0].ref.id);
-    }
-  });
+    await mapInBatches(opportunities, 2, async opp => {
+      const orgs = await client.queryAll({ type: 'Organization', from: { object: opp.ref, link: 'organization' } });
+      for (const org of orgs) addLink('opportunity', opp.ref.id, org.ref.id);
+    });
+  } else {
+    for (const row of links) addLink(row?.kind, row?.from_id, row?.to_id);
+  }
 
   return {
     organizations,
@@ -4003,7 +4047,7 @@ export async function collectAndIngest(options = {}) {
           }
         }
         const entityBindings = new Map();
-        await mapInBatches([...probeKeys.entries()], 12, async ([cacheKey, [src, extId]]) => {
+        await mapInBatches([...probeKeys.entries()], 2, async ([cacheKey, [src, extId]]) => {
           const hit = await client.lookupEntity(src, extId);
           if (hit?.bound && hit.ref) entityBindings.set(cacheKey, hit.ref);
         });

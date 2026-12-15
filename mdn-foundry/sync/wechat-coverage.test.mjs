@@ -194,3 +194,106 @@ test('补读仅部分追平时，诊断分列原始和合并时间，不透传�
   assert.equal(result.meta.staleChatCount, 1);
   assert.equal(result.meta.stale, true);
 });
+
+function mockGraphReads(t) {
+  const row = (type, id, name) => ({ ref: { type, id }, properties: { id, name } });
+  const objects = {
+    Organization: [row('Organization', 'org-1', 'Example Labs')],
+    Person: [row('Person', 'person-1', 'Alex Chen')],
+    Opportunity: [row('Opportunity', 'opp-1', 'AI 试点')],
+    CommunicationIntake: [],
+  };
+  const rows = [
+    { kind: 'person', from_id: 'person-1', to_id: 'org-1' },
+    { kind: 'opportunity', from_id: 'opp-1', to_id: 'org-1' },
+  ];
+  const state = {
+    objects, rows, requests: [], active: 0, peak: 0, sql: () => Response.json({ rows, rowCount: 2, truncated: false }),
+    page: q => Response.json({ items: objects[q.type] }),
+  };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(options.headers.authorization, 'Bearer synthetic');
+    const path = new URL(url).pathname;
+    const body = JSON.parse(options.body ?? '{}');
+    state.requests.push({ path, body });
+    state.peak = Math.max(state.peak, ++state.active);
+    try {
+      await Promise.resolve();
+      if (path === '/health') return Response.json({ status: 'ok' });
+      if (path === '/ontology/query') {
+        assert.equal(body.query.limit, 100);
+        return state.page(body.query);
+      }
+      if (path === '/ontology/services/lookup_entity') return Response.json({ bound: false });
+      assert.equal(path, '/api/v2/ontologies/MDNCompany/sql/query');
+      assert.match(body.query, /PersonOrganization.*UNION ALL.*OpportunityOrganization/s);
+      assert.equal(body.maxRows, 10000);
+      return state.sql();
+    } finally { state.active--; }
+  });
+  const occurredAt = '2026-12-13T11:00:00.000Z';
+  state.run = (withMessage = false) => collectAndIngest({
+    mode: 'dry-run', gatewayExplicit: true, token: 'synthetic', channels: ['wechat'], classifier: 'rules',
+    overridesPath: null, knownContactsPath: null, now: new Date(occurredAt),
+    fixtureData: { channels: { wechat: withMessage ? [{
+      channel: 'wechat', rawKey: 'wx:mock', peerName: 'Alex Chen', peerIds: ['mock'], occurredAt,
+      messages: [{ id: '1', occurredAt, text: '周三做 Agent 工作坊演示和报价评审', direction: 'inbound' }],
+    }] : [] } },
+  });
+  return state;
+}
+
+test('one authorized bulk link read replaces per-object requests and preserves matching', async t => {
+  const f = mockGraphReads(t);
+  const result = await f.run(true);
+  assert.equal(result.plannedPayloads[0].input.matchedOrganization.id, 'org-1');
+  assert.equal(f.requests.filter(r => r.path.endsWith('/sql/query')).length, 1);
+  assert.ok(!f.requests.some(r => r.body.query?.from));
+  assert.equal(f.peak, 2);
+  f.sql = () => new Response('', { status: 404 });
+  const legacy = await f.run(true);
+  assert.deepEqual(legacy.plannedPayloads, result.plannedPayloads);
+  assert.equal(f.requests.filter(r => r.body.query?.from).length, 2);
+});
+
+test('truncated, malformed, unauthorized and inconsistent links never fall back to partial results', async t => {
+  const f = mockGraphReads(t);
+  for (const response of [
+    { rows: f.rows, rowCount: 2, truncated: true },
+    { rows: f.rows, rowCount: 3, truncated: false },
+    { rows: [{ ...f.rows[0], to_id: 'missing' }], rowCount: 1, truncated: false },
+  ]) {
+    f.sql = () => Response.json(response);
+    await assert.rejects(f.run(), /Gateway link/);
+  }
+  f.sql = () => new Response('', { status: 403 });
+  await assert.rejects(f.run(), /HTTP 403/);
+  assert.ok(!f.requests.some(r => r.body.query?.from));
+});
+
+test('bounded read retries, pagination and fail-closed intake dedupe', async t => {
+  const f = mockGraphReads(t);
+  let requests = 0;
+  f.page = q => {
+    if (q.type === 'Person') {
+      if (++requests === 1) throw new DOMException('timeout', 'TimeoutError');
+      return Response.json(q.cursor ? { items: [] } : { items: f.objects.Person, nextCursor: 'second' });
+    }
+    return Response.json({ items: [] });
+  };
+  await f.run();
+  assert.equal(requests, 3);
+  assert.ok(!f.requests.some(r => r.path.endsWith('/sql/query')));
+  for (const invalid of [{}, { items: [], nextCursor: 'stuck' }, { items: [null] }]) {
+    f.page = q => Response.json(q.type === 'CommunicationIntake' ? invalid : { items: [] });
+    await assert.rejects(f.run(), /CommunicationIntake/);
+  }
+  let attempts = 0;
+  f.page = q => {
+    if (q.type !== 'CommunicationIntake') return Response.json({ items: [] });
+    attempts++;
+    return new Response('', { status: 503 });
+  };
+  await assert.rejects(f.run(), /CommunicationIntake HTTP 503/);
+  assert.equal(attempts, 2);
+});
