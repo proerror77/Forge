@@ -543,7 +543,8 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     const stateDir = join(homeDir, 'state');
     const card = JSON.parse(readFileSync(join(stateDir, 'feishu-review-cards.json'), 'utf8'))
       .pushed?.[id + ':rev' + revision];
-    if (!card || card.scenarioId !== id || card.revision !== revision || card.snapshot !== snapshot ||
+    if (!card || card.mode !== 'merge_only' || card.dispatchId != null ||
+        card.scenarioId !== id || card.revision !== revision || card.snapshot !== snapshot ||
         card.messageId !== messageId || card.recipientOpenId !== operatorId ||
         card.expectedWorkItemId !== workId || (card.outcome && card.outcome !== 'approved')) {
       return res.status(403).json({ error: 'Internal card binding mismatch' });
