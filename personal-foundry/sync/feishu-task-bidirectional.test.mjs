@@ -644,7 +644,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
       accessScope: 'PRIVATE',
       externalTaskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
     },
-    // 8. Closed (dropped) personal task with guid= anchor STILL OPEN in Feishu -> task_complete
+    // 8. Closed (dropped) personal task with guid= anchor STILL OPEN in Feishu -> leave untouched
     {
       id: 'task-dropped-desc',
       revision: 2,
@@ -723,7 +723,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
   );
   assert.deepEqual(
     dryPlan.completes.map(c => c.taskId),
-    ['task-done-linked', 'task-dropped-desc'],
+    ['task-done-linked'],
   );
 
   // Verify task_create payload targets 个人 tasklist and links task ref
@@ -736,9 +736,14 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
   assert.deepEqual(JSON.parse(dryPlan.completes[0].req.input.payloadJson), {
     taskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
   });
-  assert.deepEqual(JSON.parse(dryPlan.completes[1].req.input.payloadJson), {
-    taskId: GUID_DROPPED_DESC_ANCHOR,
-  });
+  assert.ok(dryPlan.skipped.some(s => s.taskId === 'task-dropped-desc' && s.reason === 'not_completed'));
+  for (const [status, isOpen] of [['dropped', false], ['cancelled', false], ['todo', false], ['done', true]]) {
+    const task = { ...tasks[6], status, isOpen };
+    assert.throws(() => buildFeishuTaskSyncRequest(task, 'task_complete'), /completed personal task/);
+    const plan = planPersonalTaskOutboundSync({ tasks: [task], feishu });
+    assert.deepEqual(plan.completes, []);
+    assert.deepEqual(plan.creates, []);
+  }
   const rev3Id = dryPlan.completes[0].req.input.syncRecordId;
   const rev4Id = buildFeishuTaskSyncRequest(
     { ...tasks[6], revision: 4 },
@@ -779,8 +784,8 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
     stats,
   });
   assert.equal(run1.createsQueued, 2);
-  assert.equal(run1.completesQueued, 2);
-  assert.equal(dispatchedCalls.length, 4);
+  assert.equal(run1.completesQueued, 1);
+  assert.equal(dispatchedCalls.length, 3);
 
   // Second pass with same state must be a 100% no-op (idempotent!)
   const run2 = await reconcilePersonalTasksToFeishu({
@@ -794,7 +799,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
   });
   assert.equal(run2.createsQueued, 0);
   assert.equal(run2.completesQueued, 0);
-  assert.equal(dispatchedCalls.length, 4);
+  assert.equal(dispatchedCalls.length, 3);
 });
 
 test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assignee + 个人 tasklist and writes externalTaskId via RecordExternalSyncReceiptImpl', async () => {

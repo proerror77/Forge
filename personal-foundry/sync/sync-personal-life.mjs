@@ -500,6 +500,9 @@ export function buildFeishuTaskSyncRequest(
   }
 
   if (operation === 'task_complete') {
+    if (task?.status !== 'done' || task.isOpen === true) {
+      throw new Error('task_complete requires a completed personal task');
+    }
     const externalGuid = extractFeishuTaskGuid(task) || String(task?.externalTaskId ?? '').trim();
     if (!externalGuid) {
       throw new Error(`task_complete requires externalTaskId or Feishu GUID anchor on task ${taskId}`);
@@ -881,6 +884,11 @@ export function planPersonalTaskOutboundSync({
       creates.push({ taskId, title, req });
     } else {
       if (!anchoredGuid) continue;
+      // A terminal task may have been dropped or cancelled without being fulfilled.
+      if (props.status !== 'done' || props.isOpen === true) {
+        skipped.push({ taskId, action: 'task_complete', reason: 'not_completed' });
+        continue;
+      }
       if (accessScope === 'WORK') {
         skipped.push({ taskId, action: 'task_complete', reason: 'work_scope_excluded' });
         continue;
@@ -4322,7 +4330,7 @@ async function main() {
   }
 
   // B6. Outbound Feishu Task Sync: open non-feishu_task personal Tasks -> task_create (to 个人 tasklist),
-  //     and closed (done/dropped) Feishu-linked personal Tasks still open in Feishu -> task_complete
+  //     and completed (done) Feishu-linked personal Tasks still open in Feishu -> task_complete
   await reconcilePersonalTasksToFeishu({
     client,
     feishu,
