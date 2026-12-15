@@ -75,3 +75,45 @@ test('Evidence HTTP 500 or incomplete page registry cannot replace an existing s
     assert.equal(readFileSync(file, 'utf8'), 'prior');
   }
 });
+
+test('Production crawl and GSC hold new sitemap pages until registration, then use the assigned ID', async t => {
+  const outputDir = mkdtempSync(join(tmpdir(), 'seo-registration-'));
+  t.after(() => rmSync(outputDir, { recursive: true, force: true }));
+  const next = siteUrl + 'guides/new/';
+  const registry = [primary];
+  const run = () => extractSeoGeoInputs({
+    outputDir, statusFile: join(outputDir, 'status.json'), siteUrl, token: 'fixture',
+    skipGscQueries: true, skipFunnel: true, skipFeishuInquiries: true,
+    skipUrlInspection: true, ingestTsp: false, triggerPipelines: false,
+    gscConfigOverride: { siteUrl, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'fixture' }),
+    fetcher: async (u, init) => {
+      if (u.endsWith('/ontology/query')) return Response.json({
+        items: JSON.parse(init.body).query.type === 'WebPage' ? registry : [],
+      });
+      if (u.endsWith('sitemap.xml')) return new Response('<urlset><url><loc>' + url +
+        '</loc></url><url><loc>' + next + '</loc></url></urlset>');
+      if (u.includes('/searchAnalytics/query')) return Response.json({
+        rows: [url, next].map(key => ({ keys: [key], impressions: 3, clicks: 1, position: 3 })),
+      });
+      return new Response('<link rel="canonical" href="' + u + '">');
+    },
+  });
+  const held = await run();
+  for (const info of [held.siteCrawl, held.gsc]) {
+    assert.deepEqual(info.pendingRegistration, ['/guides/new/']);
+    assert.equal(info.rowsEmitted, 1);
+  }
+  assert.equal(held.siteCrawl.tspPointCount, 1);
+  assert.equal(held.gsc.tspPointCount, 4);
+  const snapshots = ['mdn_site_crawl.csv', 'mdn_gsc_sync.csv'].map(file => join(outputDir, file));
+  for (const f of snapshots) assert.ok(!readFileSync(f, 'utf8').includes(next));
+  const newPage = page('custom-new', { url: next, path: '/guides/new/', recordedAt: '2026-12-15T00:00:00Z' });
+  registry.push(newPage);
+  const accepted = await run();
+  for (const info of [accepted.siteCrawl, accepted.gsc]) {
+    assert.deepEqual(info.pendingRegistration, []);
+    assert.equal(info.rowsEmitted, 2);
+  }
+  for (const f of snapshots) assert.match(readFileSync(f, 'utf8'), /^custom-new,/m);
+});

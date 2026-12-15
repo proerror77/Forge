@@ -514,6 +514,7 @@ export function siteCrawlIndexStatus(res) {
 export async function crawlSiteInventory({
   siteUrl = DEFAULT_SITE_URL,
   existingWebPages = [],
+  registeredOnly = false,
   previousRowsById = null,
   previousCsvPath = null,
   concurrency = DEFAULT_CONCURRENCY,
@@ -608,9 +609,16 @@ export async function crawlSiteInventory({
   let canonicalOkCount = 0;
   let hreflangOkCount = 0;
   let errorCount = 0;
+  const pendingRegistration = [];
 
   for (const res of crawledResults) {
     const parsed = new URL(res.url);
+    // Discovery is not registration. Hold new sitemap pages outside both the
+    // snapshot and the time series until RegisterWebPage has assigned their ID.
+    if (registeredOnly && !pageByUrl.has(res.url)) {
+      pendingRegistration.push(parsed.pathname);
+      continue;
+    }
     const existing = pageByUrl.get(res.url) ?? pageByPath.get(parsed.pathname);
     const meta = existing ?? deriveFallbackPageMeta(res.url);
     const hreflangOk = hreflangOkByUrl.get(res.url) ?? false;
@@ -688,6 +696,7 @@ export async function crawlSiteInventory({
     tspPoints,
     stats: {
       totalUrls: targetUrls.length,
+      pendingRegistration,
       sitemapCount: sitemapUrls.length,
       http200Count,
       canonicalOkCount,
@@ -1218,6 +1227,7 @@ export async function extractGscSync({
   websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
   siteUrl = null,
   existingWebPages = [],
+  registeredOnly = false,
   sitemapUrls = [],
   gscConfigOverride = null,
   tokenResolver = resolveGscAccessToken,
@@ -1381,11 +1391,18 @@ export async function extractGscSync({
   const inspectionTargetUrls = [];
   const rowDescriptors = [];
   const canonicalReservedIds = new Set();
+  const pendingRegistration = [];
+  let unregisteredLeakedUrls = 0;
 
   for (const cleanUrl of sortedCleanUrls) {
     const { parsed, rawUrls } = cleanUrlMap.get(cleanUrl);
     const sameOrigin = parsed.origin === siteOrigin;
     const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    if (registeredOnly && (!sameOrigin || !pageByUrl.has(cleanUrl))) {
+      if (inSitemap) pendingRegistration.push(parsed.pathname);
+      else unregisteredLeakedUrls += 1;
+      continue;
+    }
     const existing = sameOrigin ? (pageByUrl.get(cleanUrl) ?? pageByPath.get(parsed.pathname)) : null;
     const baseMeta = existing ?? deriveFallbackPageMeta(cleanUrl);
     const meta = sameOrigin
@@ -1433,7 +1450,6 @@ export async function extractGscSync({
   const tspPoints = [];
   const emittedIds = new Set();
   const nonCanonicalTakenIds = new Set(canonicalReservedIds);
-  let unregisteredLeakedUrls = 0;
   let inspectedIndexedCount = 0;
   let inspectedNonIndexedCount = 0;
   let withLastCrawlAtCount = 0;
@@ -1595,6 +1611,7 @@ export async function extractGscSync({
       measuredPages7d: metrics7dByUrl.size,
       measuredPages28d: metrics28dByUrl.size,
       unregisteredLeakedUrls,
+      pendingRegistration,
     },
     urlInspection: urlInspectionSummary,
   };
@@ -3806,6 +3823,7 @@ export async function extractSeoGeoInputs(options = {}) {
     : await crawlSiteInventory({
         siteUrl,
         existingWebPages,
+        registeredOnly: true,
         previousCsvPath: siteCrawlPath,
         concurrency,
         timeoutMs,
@@ -3842,6 +3860,7 @@ export async function extractSeoGeoInputs(options = {}) {
         websiteRepoDir,
         siteUrl: options.siteUrl,
         existingWebPages,
+        registeredOnly: true,
         sitemapUrls: crawlResult.sitemapUrls,
         gscConfigOverride: options.gscConfigOverride,
         tokenResolver: cachedGscTokenResolver,

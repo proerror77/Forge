@@ -22,7 +22,7 @@ shasum -a 256 -c <<'CHECK'
 5d98553b2f1a0588dbe8049eb6a54434a16fe9d0b777f217d274fc574267c614  mdn-foundry/implementation.mjs
 b2f6c2b8d92b279c71fab9a8837a7292054c426641a9ced4ff36618e40ef808b  mdn-foundry/sync/extract-seo-geo-inputs.mjs
 CHECK
-git -C "$root" diff -U2 "$commit^" "$commit" -- mdn-foundry/implementation.mjs mdn-foundry/sync/extract-seo-geo-inputs.mjs > identity.patch
+git -C "$root" diff -U2 f2b3acf0ff9788195d9a15d7e62a52290b379b28 "$commit" -- mdn-foundry/implementation.mjs mdn-foundry/sync/extract-seo-geo-inputs.mjs > identity.patch
 git apply --whitespace=error identity.patch
 mv mdn-foundry/implementation.mjs installation/
 mv mdn-foundry/sync/extract-seo-geo-inputs.mjs .
