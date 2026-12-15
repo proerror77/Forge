@@ -379,6 +379,30 @@ export function evaluateHreflangReciprocity(crawlResultsByUrl) {
   return reciprocityByUrl;
 }
 
+// Both artifacts are deployed standalone. Keep the WebPage identity rule identical
+// in the extractor and the installation (covered by a cross-artifact regression).
+// Registration stamps recordedAt. A crawler fallback must never displace a registered
+// page, even if the fallback has fresher observations. Keep historical refs intact.
+export function canonicalWebPages(rows) {
+  const winners = new Map();
+  const key = row => {
+    const p = row.properties ?? row;
+    const raw = p.url;
+    if (!raw) return row;
+    try { return new URL(raw).href; } catch { return row; }
+  };
+  const rank = row => {
+    const p = row.properties ?? row;
+    return [p.recordedAt || '~', row.ref?.id ?? p.id].join('|');
+  };
+  for (const row of rows) {
+    const url = key(row);
+    const prior = winners.get(url);
+    if (!prior || rank(row) < rank(prior)) winners.set(url, row);
+  }
+  return [...winners.values()];
+}
+
 export function deriveFallbackPageMeta(urlStr) {
   const parsed = new URL(urlStr);
   const path = parsed.pathname || '/';
@@ -388,7 +412,10 @@ export function deriveFallbackPageMeta(urlStr) {
   const slug = cleanPath === '/'
     ? 'home'
     : cleanPath.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase();
-  const id = `page-${locale}-${slug}`;
+  // Match the established registration IDs for the guides and practice index.
+  const registeredSlug = /^\/practice\/?$/.test(cleanPath) ? 'practice-index'
+    : cleanPath.startsWith('/guides/') ? slug.replace(/^guides-/, 'guide-') : slug;
+  const id = `page-${locale}-${registeredSlug}`;
   let pageRole = 'p2_vertical';
   let contentIdentity = 'architecture_guide';
   if (cleanPath === '/') {
@@ -451,13 +478,14 @@ async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeou
       throw new Error(`Read-only query ${type} failed: HTTP ${res.status}`);
     }
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
-    items.push(...batch);
+    if (!Array.isArray(data.items)) throw new Error(`Malformed ${type} snapshot`);
+    items.push(...data.items);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (!next) return items;
+    if (next === cursor || !data.items.length) throw new Error(`Incomplete ${type} snapshot`);
     cursor = next;
   }
-  return items;
+  throw new Error(`Pagination limit reached for ${type}`);
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
@@ -514,7 +542,7 @@ export async function crawlSiteInventory({
 
   const pageByUrl = new Map();
   const pageByPath = new Map();
-  for (const row of existingWebPages) {
+  for (const row of canonicalWebPages(existingWebPages)) {
     const p = row?.properties ?? row;
     if (!p?.url) continue;
     pageByUrl.set(p.url, p);
@@ -1317,7 +1345,7 @@ export async function extractGscSync({
   const siteOrigin = new URL(gscConfig.siteUrl).origin;
   const pageByUrl = new Map();
   const pageByPath = new Map();
-  for (const row of existingWebPages) {
+  for (const row of canonicalWebPages(existingWebPages)) {
     const p = row?.properties ?? row;
     if (!p?.url) continue;
     pageByUrl.set(p.url, p);
@@ -3755,9 +3783,14 @@ export async function extractSeoGeoInputs(options = {}) {
     }
   } else if (!options.skipGateway) {
     gatewayReadStatus = 'no_token';
-    gatewayWarning = 'No operator token resolved; proceeding with sitemap-only extraction';
+    gatewayWarning = 'No operator token resolved';
   }
 
+  // A failed parallel read (even Evidence) discards the entire snapshot. Never
+  // replace valid CSVs or trigger scheduled ingestion with invented fallback IDs.
+  if (!options.skipGateway && (gatewayReadStatus !== 'ok' || !existingWebPages.length)) {
+    throw new Error(`SEO extraction requires a complete WebPage registry: ${gatewayWarning ?? 'empty registry'}`);
+  }
   const dryRun = Boolean(options.dryRun);
   const ingestTsp = options.ingestTsp !== false;
   const triggerPipelines = options.triggerPipelines !== false;

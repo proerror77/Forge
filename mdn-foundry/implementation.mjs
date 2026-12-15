@@ -7916,8 +7916,34 @@ async function hasConfirmedEvidence(objects, evidenceRefs = []) {
   return false;
 }
 
+// Both artifacts are deployed standalone. Keep the WebPage identity rule identical
+// in the extractor and the installation (covered by a cross-artifact regression).
+// Registration stamps recordedAt. A crawler fallback must never displace a registered
+// page, even if the fallback has fresher observations. Keep historical refs intact.
+export function canonicalWebPages(rows) {
+  const winners = new Map();
+  const key = row => {
+    const p = row.properties ?? row;
+    const raw = p.url;
+    if (!raw) return row;
+    try { return new URL(raw).href; } catch { return row; }
+  };
+  const rank = row => {
+    const p = row.properties ?? row;
+    return [p.recordedAt || '~', row.ref?.id ?? p.id].join('|');
+  };
+  for (const row of rows) {
+    const url = key(row);
+    const prior = winners.get(url);
+    if (!prior || rank(row) < rank(prior)) winners.set(url, row);
+  }
+  return [...winners.values()];
+}
+
 async function canRegisterWebPage({ url, path, contentIdentity, evidences, dataScope }, { objects, principal }) {
   if (!isCanonicalHttpsUrl(url, path)) return false;
+  const existing = await objects.queryAll({ type: 'WebPage' });
+  if (existing.some(row => row.properties?.url && new URL(row.properties.url).href === new URL(url).href)) return false;
   if (!contentIdentity) return false;
   if (dataScope && FORBIDDEN_PUBLIC_SCOPES.has(dataScope)) return false;
   if (contentIdentity === 'approved_client_case') {
@@ -8700,7 +8726,9 @@ function handleSeoPipelineAuthStale({ dependencyId, pipelineName, reason, projec
 
 async function listWebPages({ locale, pageRole, indexStatus } = {}, { objects }) {
   const where = compact({ locale, pageRole, indexStatus });
-  const rows = await objects.queryAll({ type: 'WebPage', ...(Object.keys(where).length ? { where } : {}) });
+  // Choose the owner before filtering so a stale alias cannot reappear.
+  const rows = canonicalWebPages(await objects.queryAll({ type: 'WebPage' }))
+    .filter(row => Object.entries(where).every(([field, value]) => row.properties[field] === value));
   return {
     total: rows.length,
     items: rows.map(r => ({ ref: r.ref, revision: r.revision, ...r.properties })),
@@ -9052,7 +9080,7 @@ export async function checkGrowthMachineryCompliance({ referenceTime } = {}, con
 async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
   const { objects } = context;
   const now = referenceTime ?? nowIso(context);
-  const [pages, clusters, hypotheses, distAssets, geoRuns, compliance] = await allOrSerial([
+  const [pageRows, clusters, hypotheses, distAssets, geoRuns, compliance] = await allOrSerial([
     () => objects.queryAll({ type: 'WebPage' }),
     () => objects.queryAll({ type: 'BuyerIntentCluster' }),
     () => objects.queryAll({ type: 'GrowthHypothesis' }),
@@ -9060,6 +9088,7 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
     () => objects.queryAll({ type: 'GeoCitationRun' }),
     () => checkGrowthMachineryCompliance({ referenceTime: now }, context),
   ]);
+  const pages = canonicalWebPages(pageRows);
   const oppMap = await batchFollow(objects, hypotheses, 'attributedOpportunities');
   const attributedOppIds = new Set();
   for (const opps of oppMap.values()) {
