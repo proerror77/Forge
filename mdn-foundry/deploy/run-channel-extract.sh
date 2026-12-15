@@ -107,7 +107,7 @@ fi
 extract_inputs() {
   local adapter="$MDN_COMPANY_HOME/runtime/wx-collector-daemon-only"
   if [[ -x "$adapter" ]]; then
-    local -x MDN_WECHAT_FTS_CACHE_ONLY=1 MDN_WX_BIN="$adapter"
+    local -x MDN_WECHAT_FTS_CACHE_ONLY=1 MDN_WECHAT_DAEMON_SEARCH=1 MDN_WX_BIN="$adapter"
   fi
   "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-pipeline-inputs.mjs" --window-hours 72 "$@"
 }

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -14,10 +14,12 @@ import {
   scanSensitiveLeakage,
 } from './pii-sanitizer.mjs';
 import { recognizePrivateImages, routePersonalFacts, deliverPersonalFacts, makeProductionPersonalClient, removePrivateScheduleFragments } from './personal-intake-action.mjs';
-import { withChannelBusLock, withoutWechatPreviews, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
+import { readFreshUnifiedChannelSnapshot, withChannelBusLock, withoutWechatPreviews, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import {
   computeWechatContentHash,
   createWechatFtsFallback,
+  discoverWechatFtsStorage,
+  querySqliteReadOnly,
   extractUnknownShardsFromStderr,
   extractWechatMessageStableId,
   getLatestMessageUnixTs,
@@ -875,11 +877,117 @@ function recordWxUnknownShardsFromStderr(stderrText, unknownShardSet) {
   }
 }
 
+// Search returns display names, not sender ids. Resolve self once from the same
+// read-only contact cache. Never infer outbound from an unfamiliar peer name.
+async function loadDaemonSearchOwner(options = {}) {
+  const storage = discoverWechatFtsStorage(options);
+  const { selfBaseUsername: username, contactDbPath, ftsDbPath } = storage;
+  if (!username || !contactDbPath || !ftsDbPath ||
+      resolve(contactDbPath) !== resolve(dirname(ftsDbPath), '../contact/contact.db')) return null;
+  if (!options.ftsDbPath && (options.cacheDir || !process.env.WX_FTS_DB_PATH)) {
+    const root = resolve(dirname(ftsDbPath), '../../..');
+    const accounts = readdirSync(root).filter(name => !name.startsWith('.') &&
+      existsSync(join(root, name, 'db_storage', 'message', 'message_fts.db')));
+    if (accounts.length !== 1) return null;
+  }
+  const contacts = await querySqliteReadOnly(contactDbPath,
+    'SELECT username, remark, nick_name FROM contact', [], options);
+  const names = row => [row.remark, row.nick_name].map(n => String(n ?? '').trim()).filter(Boolean);
+  const owner = contacts.find(row => row.username === username);
+  if (!owner) return null;
+  const aliases = new Set(names(owner));
+  const ambiguous = new Set();
+  for (const row of contacts) {
+    if (row.username === username) continue;
+    for (const name of names(row)) if (aliases.has(name)) ambiguous.add(name);
+  }
+  return aliases.size ? { username, aliases, ambiguous } : null;
+}
+
+function isDaemonReadableText(row) {
+  if (typeof row.content !== 'string' || !row.content.trim()) return false;
+  if (row.type_code === 1) return true;
+  // Only the index's readable title/link, never serialized app-message payloads.
+  if (row.type_code !== 49 || row.type_id !== 'appmsg') return false;
+  const value = row.content.trim();
+  return !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]|<[^>]*>|&lt;|^\{|^\[\s*[{"\[]|^data:|[a-z0-9+/]{160,}={0,2}/i.test(value);
+}
+
+function daemonTextMessages(rows, { user, isGroup, cutoffTs, endTs, owner, stats }) {
+  const messages = [];
+  for (const row of rows) {
+    if (row?.username !== user || row.source !== 'message_fts' || row.fromSessionSummary ||
+        row.previewOnly || !isDaemonReadableText(row) || !Number.isSafeInteger(row.timestamp) ||
+        row.timestamp < cutoffTs || row.timestamp > endTs) continue;
+    const sender = typeof row.sender === 'string' ? row.sender.trim() : '';
+    const peer = !isGroup && sender === String(row.chat ?? '').trim();
+    const self = owner.aliases.has(sender);
+    if (!sender || sender === '我' || owner.ambiguous.has(sender) ||
+        (isGroup ? self : peer === self)) {
+      stats.ambiguousSenders++;
+      continue;
+    }
+    // A group display name is not a stable member identifier.
+    const senderId = self ? owner.username : isGroup ? '' : user;
+    const fingerprint = JSON.stringify([user, row.timestamp, self, senderId || sender, row.content]);
+    messages.push({
+      id: 'wx-search:' + computeWechatContentHash(fingerprint),
+      timestamp: row.timestamp, content: row.content, sender, sender_id: senderId, is_self: self,
+    });
+  }
+  return messages;
+}
+
+// The generic FTS overlap matcher tolerates small time and formatting differences.
+// Apply it only to plausible senders so a second person's "OK" survives.
+function mergeDaemonText(existing, additions, limit) {
+  const novel = additions.filter(candidate => {
+    const possibleMatches = existing.filter(message => {
+      const name = String(message.sender ?? message.sender_name ?? message.from ?? '').trim();
+      const id = String(message.sender_id ?? message.from_id ?? '').trim();
+      const outbound = message.is_self || message.direction === 'outbound' || name === '我';
+      if (outbound) return candidate.is_self;
+      if (candidate.is_self && (message.direction === 'inbound' || message.is_self === false)) return false;
+      if (id && candidate.sender_id) return id === candidate.sender_id;
+      return !name || name === candidate.sender;
+    });
+    return mergeWechatHistoryWithFts(possibleMatches, [candidate]).ftsRecoveredCount > 0;
+  });
+  const { messages } = mergeWechatHistoryWithFts([...existing, ...novel], [], { limit });
+  return { messages, ftsRecoveredCount: messages.filter(row => novel.includes(row)).length };
+}
+
+// Reuse only an unambiguous direct-message search ID from this account's last
+// shared snapshot. No display-name-only match, historical import or body replay.
+function retainDaemonSearchIds(conversations, cachePath, ownerFingerprint) {
+  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath, minWindowHours: 0 });
+  if (snapshot?.source !== 'mdn-company-comm-intake' || snapshot.channelStatus?.wechat !== 'ok' ||
+      snapshot.channelMeta?.wechat?.daemonSearch?.ownerFingerprint !== ownerFingerprint ||
+      !Array.isArray(snapshot.channels?.wechat)) return;
+  for (const conv of conversations) {
+    if (conv.isGroup) continue;
+    const peers = snapshot.channels.wechat.filter(prev => prev?.channel === 'wechat' &&
+      !prev.isGroup && prev.rawKey === conv.rawKey && prev.rawSourceRef === conv.rawSourceRef);
+    if (peers.length !== 1 || !Array.isArray(peers[0].messages)) continue;
+    const previous = peers[0].messages;
+    for (const msg of conv.messages) {
+      if (!msg.senderId || msg.fromSessionSummary || msg.id.startsWith('wx-search:')) continue;
+      const same = other => other?.senderId === msg.senderId && other.direction === msg.direction &&
+        other.occurredAt === msg.occurredAt && other.text === msg.text;
+      const matches = previous.filter(same);
+      if (matches.length !== 1 || !/^wx-search:[a-f0-9]{16}$/.test(matches[0].id) ||
+          conv.messages.filter(same).length !== 1 || conv.messages.some(m => m.id === matches[0].id)) continue;
+      msg.id = matches[0].id;
+    }
+  }
+}
+
 export async function collectWechatChannel({
   startMs,
   nowIso,
   env,
   personalFrom,
+  unifiedCachePath,
   wxBin: explicitWxBin,
   execJson,
   execWithStderr,
@@ -890,7 +998,12 @@ export async function collectWechatChannel({
 } = {}) {
   const localImages=[]; let pendingImages=0; const imageBudget={count:0};
   const warnings = [];
-  const wxBin = explicitWxBin || process.env.MDN_WX_BIN || 'wx';
+  const runtimeEnv = env ?? process.env;
+  const wxBin = explicitWxBin || runtimeEnv.MDN_WX_BIN || process.env.MDN_WX_BIN || 'wx';
+  const cacheOnly = runtimeEnv.MDN_WECHAT_FTS_CACHE_ONLY === '1' || process.env.MDN_WECHAT_FTS_CACHE_ONLY === '1';
+  const daemonSearch = cacheOnly && runtimeEnv.MDN_WECHAT_DAEMON_SEARCH === '1' &&
+    basename(wxBin) === 'wx-collector-daemon-only'
+    ? { attempted: 0, failed: 0, recoveredThreads: 0, recoveredMessages: 0, ambiguousSenders: 0 } : null;
   const hasCustomExec = typeof execWithStderr === 'function' || typeof execJson === 'function';
   const runWxJson = async (cmd, args, opts) => {
     if (typeof execWithStderr === 'function') {
@@ -951,13 +1064,9 @@ export async function collectWechatChannel({
     !hasCustomExec || Boolean(process.env.WX_CLI_CACHE_DIR || process.env.WX_FTS_DB_PATH);
   const activeFts =
     explicitFtsFallback ??
-    (ftsOptions
-      ? createWechatFtsFallback(ftsOptions)
-      : allowHostDefaultFts
-        ? createWechatFtsFallback({
-            ...(process.env.MDN_WECHAT_FTS_CACHE_ONLY === '1' ? { autoRefresh: false } : {}),
-          })
-        : null);
+    (ftsOptions || allowHostDefaultFts
+      ? createWechatFtsFallback({ ...ftsOptions, ...(cacheOnly ? { autoRefresh: false } : {}) })
+      : null);
 
   // When `wx` falls back to plain `sessions --json` (without `--with-meta`), `wx` omits
   // `chat_type: "official_account"`. Read-only lookup of `(verify_flag & 8) != 0` in `contact.db`
@@ -1111,11 +1220,13 @@ export async function collectWechatChannel({
 
   const conversations = [];
   let ftsFailures = 0;
+  const daemonOwner = daemonSearch && histories.length && (ftsOptions || allowHostDefaultFts)
+    ? await loadDaemonSearchOwner(ftsOptions).catch(() => null) : null;
+  if (daemonOwner) daemonSearch.ownerFingerprint = makePeerFingerprint('wechat-owner', daemonOwner.username);
   for (const history of histories) {
     const { s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts } = history;
     const msgs = [];
     let finalCaptured = captured;
-    let threadRecoveredByFts = 0;
     let ftsFailed = false;
     if (triggerFts && activeFts) {
       const ftsRes = activeFts.querySessionBatch
@@ -1134,15 +1245,49 @@ export async function collectWechatChannel({
           cutoffTs,
         });
         finalCaptured = merged.messages;
-        threadRecoveredByFts = merged.ftsRecoveredCount;
-        if (merged.ftsRecoveredCount > 0) {
-          ftsRecoveredThreads += 1;
-          ftsRecoveredMessages += merged.ftsRecoveredCount;
-          if (merged.latestFtsTs && (!ftsLatestTs || merged.latestFtsTs > ftsLatestTs)) {
-            ftsLatestTs = merged.latestFtsTs;
-          }
-        }
       }
+    }
+
+    // Request bounded, exact-chat text only when the local merge still trails
+    // session.db. Keep native history and cache ids on overlapping messages.
+    if (daemonSearch && s.username === user && sessionTs >= cutoffTs &&
+        sessionTs > getLatestMessageUnixTs(finalCaptured)) {
+      const limit = Math.min(WECHAT_TOP_N_MSG, maxMsgsPerChat);
+      const endTs = Math.floor(Date.parse(nowIso) / 1000);
+      try {
+        if (!daemonOwner || !Number.isFinite(endTs) || cutoffTs <= 0) throw new Error('No verified search context');
+        daemonSearch.attempted++;
+        const since = formatOffsetIso(new Date(cutoffTs * 1000)).slice(0, 10);
+        const { parsed: result, stderr } = await runWxJson(wxBin,
+          ['--with-meta', 'search', '', '--in', user, '--since', since, '-n', String(limit), '--json'],
+          { env, timeoutMs: 10_000, retries: 0 });
+        recordWxUnknownShards(result?.meta, unknownShardSet);
+        recordWxUnknownShardsFromStderr(stderr, unknownShardSet);
+        if (result?.error || result?.meta?.source !== 'message_fts' || !Array.isArray(result.results)) {
+          throw new Error('Invalid WeChat daemon search response');
+        }
+        const additions = daemonTextMessages(result.results.slice(0, limit), {
+          user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs, endTs,
+          owner: daemonOwner, stats: daemonSearch,
+        });
+        const merged = mergeDaemonText(finalCaptured, additions, maxMsgsPerChat);
+        finalCaptured = merged.messages;
+        if (merged.ftsRecoveredCount) {
+          daemonSearch.recoveredThreads++;
+          daemonSearch.recoveredMessages += merged.ftsRecoveredCount;
+        }
+        ftsFallbackUsed = true;
+      } catch (err) {
+        recordWxUnknownShardsFromStderr(String(err?.stderr ?? ''), unknownShardSet);
+        daemonSearch.failed++;
+      }
+    }
+    const recovered = finalCaptured.filter(row => !captured.includes(row));
+    const threadRecoveredByFts = recovered.length;
+    if (threadRecoveredByFts) {
+      ftsRecoveredThreads++;
+      ftsRecoveredMessages += threadRecoveredByFts;
+      ftsLatestTs = getLatestMessageUnixTs(recovered, ftsLatestTs) || ftsLatestTs;
     }
 
     if (historyFailed && threadRecoveredByFts === 0) {
@@ -1261,6 +1406,9 @@ export async function collectWechatChannel({
     });
   }
 
+  if (daemonOwner && unifiedCachePath !== undefined) {
+    retainDaemonSearchIds(conversations, unifiedCachePath, daemonSearch.ownerFingerprint);
+  }
   const unknownShards = [...unknownShardSet].sort();
   if (unknownShards.length > 0) {
     if (ftsFallbackUsed && ftsRecoveredMessages > 0) {
@@ -1279,7 +1427,10 @@ export async function collectWechatChannel({
   }
 
   if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
-  const stale = staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0;
+  if (daemonSearch?.failed) warnings.push(`WeChat daemon search unavailable for ${daemonSearch.failed} session(s)`);
+  if (daemonSearch?.ambiguousSenders) warnings.push(`Skipped ${daemonSearch.ambiguousSenders} ambiguous WeChat sender(s)`);
+  const stale = staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0 ||
+    Boolean(daemonSearch?.failed || daemonSearch?.ambiguousSenders);
   const meta = {
     stale,
     unknownShards,
@@ -1287,6 +1438,7 @@ export async function collectWechatChannel({
     staleChatCount,
     staleChats,
     lagDiagnostics,
+    ...(daemonSearch ? { daemonSearch } : {}),
     ftsFailureCount: ftsFailures,
     ftsFallbackUsed,
     ftsRecoveredThreads,
@@ -3940,6 +4092,7 @@ export async function collectAndIngest(options = {}) {
           nowIso,
           env,
           personalFrom,
+          unifiedCachePath,
           ...(wechatCollectorOptions ?? {}),
         }),
       feishu_im: () => collectFeishuImChannel({ startDate, endDate: nowDate, nowIso, env }),
@@ -4472,6 +4625,7 @@ export async function collectAndIngest(options = {}) {
               staleChatCount: wechatMeta.staleChatCount,
               staleChats: wechatMeta.staleChats,
               lagDiagnostics: wechatMeta.lagDiagnostics,
+              ...(wechatMeta.daemonSearch ? { daemonSearch: wechatMeta.daemonSearch } : {}),
               ftsFailureCount: wechatMeta.ftsFailureCount,
               ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
               ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
