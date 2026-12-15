@@ -58,7 +58,19 @@ function saveState(st) {
   renameSync(temp, STATE_PATH);
 }
 
+function internalTestId(review) {
+  const item = review.objects?.find(o => o.type === 'WorkItem' && o.id?.startsWith('wi-crm-acceptance-'));
+  if (!item) return;
+  const p = item.properties;
+  if (review.objects.length !== 1 || review.stagedDispatch || review.conflicts || !review.snapshot ||
+      p?.sourceSystem !== 'internal_test' || p.sourceId !== review.id || p.status !== 'done') {
+    throw new Error('Unsafe internal review');
+  }
+  return item.id;
+}
+
 export function buildApprovalCard20(review, statusOverride = null) {
+  const expectedWorkItemId = internalTestId(review);
   const disp = review.stagedDispatch;
   const deck = review.stagedDeck;
   const payload = disp?.parsedPayload || {};
@@ -87,7 +99,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
           elements: [
             {
               tag: 'markdown',
-              content: `**提案类型**：${review.name}\n**收件对象**：${toStr}\n**邮件主题**：${subjectText}${deckUrl ? `\n**定制 Deck**：[点击预览](${deckUrl})` : ''}`,
+              content: expectedWorkItemId ? `**内部测试**　只登记一条已完成的工作项，绝不联系客户。\n**工作项**　${expectedWorkItemId}` : `**提案类型**：${review.name}\n**收件对象**：${toStr}\n**邮件主题**：${subjectText}${deckUrl ? `\n**定制 Deck**：[点击预览](${deckUrl})` : ''}`,
             },
           ],
         },
@@ -95,7 +107,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     },
     {
       tag: 'markdown',
-      content: `**内容预览**\n${bodyExcerpt}`,
+      content: expectedWorkItemId ? '点「批准合入账本」并确认后，系统将自动核验落账结果并更新本卡。' : `**内容预览**\n${bodyExcerpt}`,
     },
   ];
 
@@ -103,6 +115,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     const approveAction = disp ? 'approve_send' : 'approve_merge';
     const callbackBase = {
       scenarioId: String(review.id),
+      ...(expectedWorkItemId ? { expectedWorkItemId } : {}),
       revision: String(review.revision),
       ...(review.snapshot ? { snapshot: String(review.snapshot) } : {}),
       ...(disp?.id ? { dispatchId: String(disp.id) } : {}),
@@ -180,7 +193,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     header: {
       template: headerTemplate,
       title: { tag: 'plain_text', content: `MDNCompany 审阅｜${titleText.slice(0, 42)}` },
-      subtitle: { tag: 'plain_text', content: `Scenario ${review.id.slice(0, 8)} · rev ${review.revision} · 一步批准即发` },
+      subtitle: { tag: 'plain_text', content: `Scenario ${review.id.slice(0, 8)} · rev ${review.revision} · ${disp ? '一步批准即发' : '仅合入账本'}` },
       text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: tagText }, color: tagColor }],
     },
     body: {
@@ -485,10 +498,14 @@ export async function pushScenarioCards(reviews, state, dryRun, { send = sendApp
       }
       if (send === sendApprovalCard && !SELF_FEISHU_USER_ID) throw new Error('Missing approved Feishu recipient');
       // 获取回执前先写入占位。网络状态不明时转本机复核，禁止盲重发。
-      state.pushed[key] = { scenarioId: rv.id, attemptedAt: new Date().toISOString() };
+      state.pushed[key] = {
+        scenarioId: rv.id, revision: rv.revision, attemptedAt: new Date().toISOString(), snapshot: rv.snapshot,
+        recipientOpenId: SELF_FEISHU_USER_ID, mode: rv.stagedDispatch ? 'send' : 'merge_only',
+        dispatchId: rv.stagedDispatch?.id, expectedWorkItemId: internalTestId(rv),
+      };
       persist(state);
       const messageId = confirmedMessageId(await send(card));
-      state.pushed[key] = { pushedAt: new Date().toISOString(), scenarioId: rv.id, messageId };
+      state.pushed[key] = { ...state.pushed[key], pushedAt: new Date().toISOString(), messageId };
       persist(state);
       sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
     } catch {

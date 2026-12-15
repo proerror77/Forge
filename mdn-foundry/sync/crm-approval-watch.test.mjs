@@ -88,3 +88,22 @@ test('单条卡片超时不影响后续发送，缺回执保留人工核验，�
   assert.equal(next.skipped[0].id, 'second');
   assert.deepEqual(next.errors, first.errors);
 });
+
+test('internal approval pins only the reviewed WorkItem and cannot include a dispatch', async () => {
+  const review = { id: 'test', name: '内部', snapshot: 'snapshot', revision: 6, objects: [
+    {type:'WorkItem', id:'wi-crm-acceptance-example', properties:{sourceSystem:'internal_test',sourceId:'test',status:'done'}},
+  ] };
+  const state = {pushed:{}};
+  const sent = [];
+  const send = async card => { sent.push(JSON.stringify(card)); return '{"ok":true,"data":{"message_id":"om_test"}}'; };
+  await pushScenarioCards([review],state,false,{send,persist:()=>{}});
+  const entry = state.pushed['test:rev6'];
+  assert.equal(entry.mode,'merge_only');
+  assert.equal(entry.expectedWorkItemId,review.objects[0].id);
+  assert.equal(entry.snapshot,review.snapshot);
+  assert.match(sent[0],/approve_merge/);
+  assert.doesNotMatch(sent[0],/approve_send|一步批准即发/);
+  const unsafe = await pushScenarioCards([{...review,stagedDispatch:{id:'blocked'}}],{pushed:{}},false,{send,persist:()=>{}});
+  assert.equal(unsafe.errors.length,1);
+  assert.equal(sent.length,1);
+});
