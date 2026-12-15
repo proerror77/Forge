@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { buildIntakePlan, collectAndIngest, collectWechatChannel } from './collect-comm-intake.mjs';
+import { readFreshUnifiedChannelSnapshot, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
+import { extractPipelineInputs } from './extract-pipeline-inputs.mjs';
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'wx-coverage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function mockGateway(t) {
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/health')) return Response.json({ status: 'ok', ontologyRelease: 'test' });
+    if (url.endsWith('/ontology/query')) return Response.json({ items: [] });
+    throw new Error('Unexpected test request');
+  });
+}
+
+const extract = (dir, report) => extractPipelineInputs({
+  homeDir: dir, token: 'synthetic', dryRun: true, triggerPipelines: false,
+  fetcher: async () => Response.json({ items: [] }),
+  collectAndIngestFn: async () => report,
+});
+
+test('微信覆盖统计按实际检查会话计数，样本脱敏且不超过 20 条', async t => {
+  const dir = temp(t);
+  const cachePath = join(dir, 'cache.json');
+  const ts = 1790000000;
+  const sessions = Array.from({ length: 26 }, (_, i) => ({
+    chat_type: 'private', username: 'wxid_sample_' + i, timestamp: ts, chat: '合成 13812345678',
+  }));
+  sessions.push({ chat_type: 'official_account', username: 'gh_test', timestamp: ts });
+  sessions.push({ chat_type: 'private', username: 'old', timestamp: ts - 864000 });
+  mockGateway(t);
+  const report = await collectAndIngest({
+    token: 'synthetic',
+    channels: ['wechat'], mode: 'dry-run', classifier: 'rules', now: new Date(ts * 1000),
+    unifiedCachePath: cachePath, busLockPath: join(dir, 'lock'), overridesPath: null, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_cmd, args) => args.includes('sessions')
+        ? { sessions, meta: { unknown_shards: ['message/message_1.db'] } }
+        : { messages: [], meta: { chat_latest_timestamp: args[2] === 'wxid_sample_25' ? ts : ts - 700 } },
+      ftsFallback: {
+        querySessionBatch: async requests => requests.map((_, i) => ({ ok: i >= 3, used: true, messages: [] })),
+      },
+    },
+  });
+  const cache = readFreshUnifiedChannelSnapshot({ cachePath });
+  const summary = (await extract(dir, report)).channelCapture;
+  assert.equal(summary.status, 'partial_coverage');
+  assert.equal(summary.wechatCoverage.status, 'partial');
+  assert.equal(summary.wechatCoverage.unknownShardCount, 1);
+  for (const stats of [report.channelMeta.wechat, report.unifiedBusSnapshot.wechatTelemetry,
+    cache.channelMeta.wechat, summary.wechatCoverage]) {
+    assert.equal(stats.checkedChatCount, 26);
+    assert.equal(stats.staleChatCount, 25);
+    assert.equal(stats.ftsFailureCount, 3);
+  }
+  for (const stats of [report.channelMeta.wechat, cache.channelMeta.wechat]) {
+    assert.equal(stats.staleChats.length, 20);
+    assert.doesNotMatch(JSON.stringify(stats.staleChats), /13812345678|wxid_sample_|"username"/);
+  }
+  assert.match(report.channelWarnings.wechat.join(' '), /25 stale/);
+  assert.doesNotMatch(report.channelWarnings.wechat.join(' '), /wx init/);
+});
+
+test('旧版状态字段为正常时，未知分片和补读失败仍判定为部分覆盖', async t => {
+  const dir = temp(t);
+  for (const [extra, expected] of [
+    [{ unknownShards: ['message/message_1.db'] }, 'partial'],
+    [{ ftsFailureCount: 1 }, 'partial'],
+    [{ staleChatCount: 25 }, 'partial'],
+    [{}, 'complete'],
+  ]) {
+    const wechat = { stale: false, staleChats: [], ...extra };
+    const result = await extract(dir, { status: 'ok', channelMeta: { wechat } });
+    assert.equal(result.channelCapture.wechatCoverage.status, expected);
+  }
+});
+
+test('无时间的会话预览和历史读取失败均降级，预览不进入计划、检查点或共享缓存', async t => {
+  const dir = temp(t);
+  const cachePath = join(dir, 'cache.json');
+  const now = new Date('2026-12-15T03:00:00Z');
+  const wechatCollectorOptions = {
+    execJson: async (_cmd, args) => {
+      if (args.includes('sessions')) return { sessions: [
+        { username: 'wxid_failed_preview', chat_type: 'private', summary: 'synthetic preview' },
+        { username: 'wxid_failed', chat_type: 'private' },
+        { username: 'wxid_empty', chat_type: 'private', summary: 'synthetic preview' },
+      ] };
+      if (args[2] === 'wxid_empty') return { messages: [] };
+      throw new Error('synthetic history failure');
+    },
+    ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+  };
+  mockGateway(t);
+  const raw = await collectWechatChannel({
+    nowIso: now.toISOString(), startMs: now.getTime() - 86400000, ...wechatCollectorOptions,
+  });
+  assert.equal(raw.meta.stale, true);
+  assert.equal(raw.meta.staleChatCount, 3);
+  assert.deepEqual(raw.meta.unknownShards, []);
+  assert.equal(raw.items.length, 2);
+  assert.ok(raw.items.every(c => c.messages[0].fromSessionSummary));
+  const plan = await buildIntakePlan({ conversations: raw.items, classifier: 'rules', includeNoise: true });
+  assert.deepEqual(plan.planned, []);
+  assert.deepEqual(plan.watermarkUpdatesByChannel, {});
+  const report = await collectAndIngest({
+    token: 'synthetic', channels: ['wechat'], mode: 'dry-run', classifier: 'rules', now,
+    unifiedCachePath: cachePath, busLockPath: join(dir, 'lock'), overridesPath: null, knownContactsPath: null,
+    wechatCollectorOptions,
+  });
+  assert.equal(report.collectedCountsByChannel.wechat, 0);
+  assert.equal((await extract(dir, report)).channelCapture.status, 'partial_coverage');
+  assert.deepEqual(readFreshUnifiedChannelSnapshot({ cachePath }).channels.wechat, []);
+  assert.doesNotMatch(readFileSync(cachePath, 'utf8'), /synthetic preview/);
+});
+
+test('旧版样本不能推断滞后会话总数，读写快照均排除预览并保留真实消息', async t => {
+  const dir = temp(t);
+  const cachePath = join(dir, 'cache.json');
+  const wechat = { stale: false, staleChats: [{ status: 'possibly_stale' }] };
+  const result = await extract(dir, { status: 'ok', channelMeta: { wechat } });
+  assert.equal(result.channelCapture.wechatCoverage.status, 'partial');
+  assert.equal(result.channelCapture.wechatCoverage.staleChatCount, null);
+  const preview = { fromSessionSummary: true, text: 'preview' };
+  const message = { id: 'real', text: 'synthetic', direction: 'outbound', occurredAt: '2026-12-15T03:00:00Z' };
+  const channels = { wechat: [{ messages: [preview] }, { messages: [message, preview] }] };
+  const summary = writeUnifiedChannelSnapshot({ channelMeta: { wechat }, channels }, { cachePath });
+  assert.equal(summary.wechatTelemetry.stale, true);
+  assert.equal(summary.wechatTelemetry.staleChatCount, null);
+  const snapshot = JSON.parse(readFileSync(cachePath, 'utf8'));
+  const expected = [{ messages: [message], direction: 'outbound', occurredAt: message.occurredAt }];
+  assert.deepEqual(snapshot.channels.wechat, expected);
+  writeFileSync(cachePath, JSON.stringify({ ...snapshot, channels }));
+  assert.deepEqual(readFreshUnifiedChannelSnapshot({ cachePath }).channels.wechat, expected);
+});
+
+test('历史数组和三种包装格式均可读，错误对象不得当作空历史', async () => {
+  const nowIso = '2026-12-15T03:00:00Z';
+  const messages = [{ content: 'synthetic', timestamp: Date.parse(nowIso) / 1000, local_id: 1 }];
+  for (const history of [messages, { messages }, { history: messages }, { data: messages },
+    { error: 'unavailable', warnings: messages }, { error: 'unavailable', messages: [] }]) {
+    const raw = await collectWechatChannel({
+      nowIso, startMs: Date.parse(nowIso) - 86400000,
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions: [{ username: 'wxid_synthetic', chat_type: 'private' }] } : history,
+      ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+    });
+    assert.equal(raw.items.length, history.error ? 0 : 1);
+    assert.equal(raw.meta.staleChatCount, history.error ? 1 : 0);
+  }
+});

@@ -25,6 +25,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collectAndIngest } from './collect-comm-intake.mjs';
+import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
   triggerFoundryPipelines,
@@ -387,6 +388,8 @@ export async function extractPipelineInputs(opts = {}) {
         errors: [],
       };
 
+  const wechat = captureReport?.channelMeta?.wechat;
+  const wechatCoverage = wechat && summarizeWechatCoverage(wechat);
   return {
     status: 'extracted',
     readOnlyOntologyMode: !captureReport?.personalRoute,
@@ -404,15 +407,9 @@ export async function extractPipelineInputs(opts = {}) {
     pipelineTrigger,
     channelCapture: captureReport
       ? {
-          status: captureReport.status === 'ok' && captureReport.channelMeta?.wechat?.stale
+          status: captureReport.status === 'ok' && wechatCoverage?.status === 'partial'
             ? 'partial_coverage' : captureReport.status,
-          ...(captureReport.channelMeta?.wechat ? {
-            wechatCoverage: {
-              status: captureReport.channelMeta.wechat.stale ? 'partial' : 'complete',
-              unknownShardCount: captureReport.channelMeta.wechat.unknownShards?.length ?? 0,
-              staleChatCount: captureReport.channelMeta.wechat.staleChats?.length ?? 0,
-            },
-          } : {}),
+          ...(wechatCoverage ? { wechatCoverage } : {}),
           collectedCountsByChannel: captureReport.collectedCountsByChannel,
           plannedCount: captureReport.plannedCount,
           channelErrors: captureReport.channelErrors,

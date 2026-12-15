@@ -14,7 +14,7 @@ import {
   scanSensitiveLeakage,
 } from './pii-sanitizer.mjs';
 import { recognizePrivateImages, routePersonalFacts, deliverPersonalFacts, makeProductionPersonalClient, removePrivateScheduleFragments } from './personal-intake-action.mjs';
-import { withChannelBusLock, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
+import { withChannelBusLock, withoutWechatPreviews, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import {
   computeWechatContentHash,
   createWechatFtsFallback,
@@ -969,6 +969,7 @@ export async function collectWechatChannel({
 
   const cutoffTs = Math.max(0, Math.floor(Number(startMs || 0) / 1000));
   const staleChats = [];
+  let staleChatCount = 0;
   let ftsFallbackUsed = false;
   let ftsRecoveredThreads = 0;
   let ftsRecoveredMessages = 0;
@@ -1023,16 +1024,11 @@ export async function collectWechatChannel({
       hMeta = historyJson?.meta ?? null;
       recordWxUnknownShards(hMeta, unknownShardSet);
       recordWxUnknownShardsFromStderr(histStderr, unknownShardSet);
-      let arr = historyJson?.messages ?? historyJson?.history ?? [];
-      if ((!Array.isArray(arr) || arr.length === 0) && historyJson && typeof historyJson === 'object') {
-        for (const val of Object.values(historyJson)) {
-          if (Array.isArray(val)) {
-            arr = val;
-            break;
-          }
-        }
-      }
-      const rawArr = Array.isArray(arr) ? arr.filter(m => m && typeof m === 'object') : [];
+      const arr = Array.isArray(historyJson)
+        ? historyJson
+        : historyJson?.messages ?? historyJson?.history ?? historyJson?.data;
+      if (!Array.isArray(arr) || historyJson?.error) throw new Error('Invalid WeChat history response');
+      const rawArr = arr.filter(m => m && typeof m === 'object');
       const sortedRawWechat = rawArr
         .map(m => {
           const text = String(m.content ?? m.text ?? '');
@@ -1151,27 +1147,6 @@ export async function collectWechatChannel({
       warnings.push(`wechat history unavailable for ${desensitizeIntakeText(chatName || 'session', 40)}`);
     }
 
-    const effectiveLatestTs = getLatestMessageUnixTs(finalCaptured, latestHistoryTs);
-    const metaStatus = String(hMeta?.status ?? '').trim();
-    const stillStale = isSessionStaleAfterMerge({
-      sessionTs,
-      effectiveLatestTs,
-      metaStatus,
-      messageCount: finalCaptured.length,
-      cutoffTs,
-    });
-    if (stillStale && staleChats.length < 20) {
-      staleChats.push(
-        compact({
-          chat: chatName || user,
-          username: user,
-          status: metaStatus || (historyFailed ? 'history_unavailable' : 'possibly_stale'),
-          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, undefined) : undefined,
-          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, undefined) : undefined,
-        }),
-      );
-    }
-
     const seenWechatFinalIds = new Set();
     const seenWechatFinalContentKeys = new Set();
     for (const m of finalCaptured) {
@@ -1214,7 +1189,31 @@ export async function collectWechatChannel({
         compareStrings(a.text, b.text),
     );
 
-    if (msgs.length === 0 && s.summary) {
+    const effectiveLatestTs = getLatestMessageUnixTs(finalCaptured, latestHistoryTs);
+    const metaStatus = String(hMeta?.status ?? '').trim();
+    const previewOnly = msgs.length === 0 && Boolean(s.summary);
+    const stillStale = previewOnly || (historyFailed && threadRecoveredByFts === 0) || isSessionStaleAfterMerge({
+      sessionTs,
+      effectiveLatestTs,
+      metaStatus,
+      messageCount: finalCaptured.length,
+      cutoffTs,
+    });
+    // 计数覆盖本轮全部检查的会话，明细只保留前 20 个样本。
+    if (stillStale) staleChatCount++;
+    if (stillStale && staleChats.length < 20) {
+      staleChats.push(
+        compact({
+          chat: chatName || user,
+          username: user,
+          status: metaStatus || (historyFailed ? 'history_unavailable' : previewOnly ? 'preview_only' : 'possibly_stale'),
+          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, undefined) : undefined,
+          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, undefined) : undefined,
+        }),
+      );
+    }
+
+    if (previewOnly) {
       msgs.push({
         id: String(s.timestamp ?? 'summary'),
         sender: chatName,
@@ -1248,24 +1247,27 @@ export async function collectWechatChannel({
   if (unknownShards.length > 0) {
     if (ftsFallbackUsed && ftsRecoveredMessages > 0) {
       warnings.push(
-        `wx reported unknown_shards [${unknownShards.join(', ')}]; recovered ${ftsRecoveredMessages} message(s) across ${ftsRecoveredThreads} thread(s) via read-only message_fts.db fallback (raw media/XML still requires 'wx init --force')`,
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; recovered ${ftsRecoveredMessages} message(s) across ${ftsRecoveredThreads} thread(s) via read-only message_fts.db fallback, coverage remains partial`,
       );
     } else {
       warnings.push(
-        `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history may be stale until 'wx init --force' is run`,
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history coverage remains partial`,
       );
     }
   }
-  if (staleChats.length > 0) {
-    warnings.push(`wx reported ${staleChats.length} stale chat(s) behind session.db after FTS merge`);
+  if (staleChatCount > 0) {
+    warnings.push(`wx reported ${staleChatCount} stale chat(s) behind session.db after FTS merge`);
   }
 
   if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
-  const stale = staleChats.length > 0 || unknownShards.length > 0 || ftsFailures > 0;
+  const stale = staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0;
   const meta = {
     stale,
     unknownShards,
+    checkedChatCount: histories.length,
+    staleChatCount,
     staleChats,
+    ftsFailureCount: ftsFailures,
     ftsFallbackUsed,
     ftsRecoveredThreads,
     ftsRecoveredMessages,
@@ -1853,6 +1855,7 @@ function normalizeFixtureConversation(raw, fallbackChannel, nowIso) {
           direction: raw.direction ?? 'inbound',
         }
       : {
+          ...(m.fromSessionSummary ? { fromSessionSummary: true } : {}),
           id: String(m.id ?? m.message_id ?? `m${idx + 1}`),
           sender: String(m.sender ?? m.from ?? raw.peerName ?? ''),
           senderId: String(m.senderId ?? m.sender_id ?? ''),
@@ -3377,7 +3380,9 @@ export async function buildIntakePlan({
     };
   };
 
-  for (const conv of conversations) {
+  for (const raw of conversations) {
+    const conv = raw.channel === 'wechat' ? withoutWechatPreviews(raw) : raw;
+    if (!conv) continue;
     const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
     const digest = computeConversationDigest(conv);
     const latestRef = computeStableLatestRef(conv);
@@ -3878,7 +3883,16 @@ export async function collectAndIngest(options = {}) {
             if (ch === 'wechat') {
               localImages = result.localImages ?? [];
               pendingImages = result.pendingImages ?? 0;
-              wechatMeta = result.meta ?? null;
+              wechatMeta = result.meta ? {
+                ...result.meta,
+                staleChats: (result.meta.staleChats ?? []).map(sc => ({
+                  chat: desensitizeIntakeText(sc.chat, 60) ?? 'session',
+                  peerFingerprint: makePeerFingerprint('wechat', sc.username || sc.chat),
+                  status: sc.status ?? 'possibly_stale',
+                  chatLatestAt: sc.chatLatestAt ?? null,
+                  sessionLastAt: sc.sessionLastAt ?? null,
+                })),
+              } : null;
             }
             if (result.warnings?.length) {
               channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
@@ -3896,6 +3910,9 @@ export async function collectAndIngest(options = {}) {
     }, lockOpts);
   }
 
+  if (collectedByChannel.wechat) {
+    collectedByChannel.wechat = collectedByChannel.wechat.map(withoutWechatPreviews).filter(Boolean);
+  }
   const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
   // Fan out before company matching/classification. No private payload in report.
   let personalRoute = null;
@@ -4377,13 +4394,10 @@ export async function collectAndIngest(options = {}) {
             wechat: {
               stale: Boolean(wechatMeta.stale),
               unknownShards: wechatMeta.unknownShards ?? [],
-              staleChats: (wechatMeta.staleChats ?? []).map(sc => ({
-                chat: desensitizeIntakeText(sc.chat, 60) ?? 'session',
-                peerFingerprint: makePeerFingerprint('wechat', sc.username || sc.chat),
-                status: sc.status ?? 'possibly_stale',
-                chatLatestAt: sc.chatLatestAt ?? null,
-                sessionLastAt: sc.sessionLastAt ?? null,
-              })),
+              checkedChatCount: wechatMeta.checkedChatCount,
+              staleChatCount: wechatMeta.staleChatCount,
+              staleChats: wechatMeta.staleChats,
+              ftsFailureCount: wechatMeta.ftsFailureCount,
               ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
               ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
               ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),
