@@ -141,3 +141,23 @@ test('读取遇到 5xx 允许一次重试，分页循环时保留上次快照', 
   assert.equal(calls, 3);
   await assert.rejects(readFile(join(outputDir, 'crm_organizations.csv')), { code: 'ENOENT' });
 });
+
+test('通讯记录读取超时只重试一次，后续 503 不再重放', async t => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'mdn-intake-timeout-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const opts = { token: 'synthetic', outputDir, crmOnly: true, triggerPipelines: false };
+  for (const status of [503, 200]) {
+    const calls = [];
+    const fetcher = async (_url, { body }) => {
+      if (JSON.parse(body).query.type !== 'CommunicationIntake') return Response.json({ items: [] });
+      calls.push(body);
+      if (calls.length === 1) throw new DOMException('timeout', 'TimeoutError');
+      return Response.json({ items: [] }, { status });
+    };
+    const result = extractor.extractPipelineInputs({ ...opts, fetcher });
+    if (status === 503) await assert.rejects(result, /HTTP 503/);
+    else await result;
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], calls[1]);
+  }
+});

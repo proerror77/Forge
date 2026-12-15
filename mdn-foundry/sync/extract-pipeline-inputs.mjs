@@ -78,9 +78,15 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
       body,
       signal: AbortSignal.any([budget, AbortSignal.timeout(QUERY_PAGE_TIMEOUT_MS)]),
     });
-    let res = await request();
-    if (QUERY_RETRYABLE.has(res.status) && !budget.aborted) {
-      await res.body?.cancel().catch(() => {});
+    // A timed-out read and a 5xx share one retry, never replay a pipeline write.
+    let res;
+    try {
+      res = await request();
+    } catch (error) {
+      if (error?.name !== 'TimeoutError' || budget.aborted) throw error;
+    }
+    if (!res || (QUERY_RETRYABLE.has(res.status) && !budget.aborted)) {
+      await res?.body?.cancel().catch(() => {});
       await new Promise(resolveRetry => setTimeout(resolveRetry, 400));
       budget.throwIfAborted();
       res = await request();
