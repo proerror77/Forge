@@ -18,6 +18,7 @@ import {
   resolveCompanyFeishuTasklists,
   resolveTargetProjectForTasklist,
   runMdnFeishuTaskSync,
+  writebackExclusion,
 } from './sync-feishu-tasks.mjs';
 
 const PERSONAL_LIST_GUID = 'aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001';
@@ -287,7 +288,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
         sourceId: GUID_CLOSED_WI_OPEN_FEISHU,
       },
     },
-    // Cancelled WorkItem whose Feishu task is STILL OPEN -> governed RequestSelfExternalAction(task_complete)
+    // Cancelled WorkItem must leave the original Feishu task open
     {
       ref: { type: 'WorkItem', id: 'wi-cancelled-local' },
       revision: 2,
@@ -375,6 +376,9 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
 
   const mockRunCommand = async (cmd, args) => {
     cliCalls.push([cmd, args]);
+    if (args[0] === 'auth' && args[1] === 'status') {
+      return { ok: true, stdout: JSON.stringify({ identities: { user: { openId: 'ou_self' } } }) };
+    }
     // Verify sync helper NEVER executes mutating lark-cli commands directly!
     assert.equal(args.includes('+complete'), false, 'Sync helper must never bypass governance to call task +complete directly');
     assert.equal(args.includes('+create'), false, 'Sync helper must never call task +create directly');
@@ -453,7 +457,10 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
       return {
         ok: true,
         stderr: '',
-        stdout: JSON.stringify({ ok: true, data: { task: { guid: params.task_guid, status: 'todo', completed_at: '0' } } }),
+        stdout: JSON.stringify({ ok: true, data: { task: {
+          guid: params.task_guid, status: 'todo', completed_at: '0',
+          creator: { id: 'ou_self' }, tasklists: [{ tasklist_guid: CRM_LIST_GUID }],
+        } } }),
       };
     }
 
@@ -488,7 +495,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   );
   assert.deepEqual(
     dryRes.outboundCompletions.planned.map(x => x.workItemId),
-    ['wi-done-local', 'wi-cancelled-local'],
+    ['wi-done-local'],
   );
 
   // 2. Apply: invokes ApplyFeishuTaskCompletion, RecordWorkItem, and governed RequestSelfExternalAction
@@ -510,8 +517,8 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   assert.equal(applyRes.status, 'ok');
   assert.equal(applyRes.inboundCompletions.applied.length, 1);
   assert.equal(applyRes.inboundTasklistIngest.applied.length, 2);
-  assert.equal(applyRes.outboundCompletions.applied.length, 2);
-  assert.equal(appliedActions.length, 5);
+  assert.equal(applyRes.outboundCompletions.applied.length, 1);
+  assert.equal(appliedActions.length, 4);
 
   const inboundAct = appliedActions.find(a => a.action === 'ApplyFeishuTaskCompletion');
   assert.deepEqual(inboundAct.input, {
@@ -529,7 +536,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   assert.equal(recordActs[1].input.sourceVersion, 'feishu-tasklist:ops');
 
   const outboundActs = appliedActions.filter(a => a.action === 'RequestSelfExternalAction');
-  assert.equal(outboundActs.length, 2);
+  assert.equal(outboundActs.length, 1);
   for (const act of outboundActs) {
     assert.equal(act.input.connector, 'feishu_task');
     assert.equal(act.input.operation, 'task_complete');
@@ -537,8 +544,58 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   }
   assert.deepEqual(
     outboundActs.map(a => JSON.parse(a.input.payloadJson).taskId),
-    [GUID_CLOSED_WI_OPEN_FEISHU, GUID_CANCELLED_WI_OPEN_FEISHU],
+    [GUID_CLOSED_WI_OPEN_FEISHU],
   );
+  appliedActions.length = 0;
+  const scoped = {
+    token: 'test-op-token', crmTasklistGuid: CRM_LIST_GUID, opsTasklistGuid: OPS_LIST_GUID,
+    personalTasklistGuid: PERSONAL_LIST_GUID, allowlistPath: null, env: {},
+    fetchImpl: mockFetch, runCommand: mockRunCommand,
+  };
+  const audit = await runMdnFeishuTaskSync({ ...scoped, auditBindings: true });
+  assert.deepEqual(audit.writebackBindings.eligible, [{ workItemId: 'wi-still-open', taskGuid: GUID_LINKED_STILL_OPEN }]);
+  assert.ok(audit.writebackBindings.skipped.some(s => s.reason === 'non_unique_binding'));
+  await assert.rejects(runMdnFeishuTaskSync({ ...scoped, auditBindings: true, apply: true }), /read-only/);
+  await assert.rejects(runMdnFeishuTaskSync({ ...scoped, outboundOnly: '', apply: true }), /one WorkItem/);
+  const conflict = await runMdnFeishuTaskSync({
+    ...scoped, outboundOnly: 'wi-done-local', apply: true,
+    env: { MDN_FEISHU_TASK_WRITEBACK_BINDINGS: JSON.stringify({ stale: GUID_CLOSED_WI_OPEN_FEISHU }) },
+  });
+  assert.equal(conflict.outboundCompletions.skipped[0].reason, 'conflicting_approval');
+  await runMdnFeishuTaskSync({ ...scoped, outboundOnly: 'wi-cancelled-local', apply: true });
+  assert.equal(appliedActions.length, 0);
+  await runMdnFeishuTaskSync({ ...scoped, outboundOnly: 'wi-done-local', apply: true });
+  assert.deepEqual(appliedActions.map(a => a.action), ['RequestSelfExternalAction']);
+  assert.equal(JSON.parse(appliedActions[0].input.payloadJson).taskId, GUID_CLOSED_WI_OPEN_FEISHU);
+});
+
+test('writeback needs current positive identity, exact open task, company list and sole responsibility', () => {
+  const config = { personalGuid: PERSONAL_LIST_GUID, tasklists: [{ guid: CRM_LIST_GUID }] };
+  const guid = GUID_LINKED_STILL_OPEN;
+  const base = { guid, creator: { id: 'self' }, status: 'todo', completed_at: '0', tasklists: [{ tasklist_guid: CRM_LIST_GUID }] };
+  const self = { role: 'assignee', id: 'self' };
+  const other = { role: 'assignee', id: 'other' };
+  const check = overrides => writebackExclusion({ ...base, ...overrides }, guid, 'self', config);
+  assert.equal(check({}), null);
+  assert.equal(check({ creator: { id: 'other' }, members: [self] }), null);
+  assert.equal(check({ members: [other] }), 'other_assignee');
+  assert.equal(check({ members: [other, self] }), 'other_assignee');
+  assert.equal(check({ creator: { id: 'other' } }), 'not_self_created');
+  assert.equal(check({ members: [{}] }), 'invalid_members');
+  assert.equal(check({ guid: GUID_DUPLICATE_BINDING }), 'not_verified_open');
+  assert.equal(check({ status: 'done' }), 'not_verified_open');
+  assert.equal(check({ completed_at: undefined }), 'not_verified_open');
+  assert.equal(check({ summary: '[私人] test' }), 'private_prefix_excluded');
+  assert.equal(check({ tasklists: [] }), 'outside_company_lists');
+  assert.equal(check({ tasklists: [...base.tasklists, { tasklist_guid: PERSONAL_LIST_GUID }] }), 'outside_company_lists');
+  assert.equal(writebackExclusion(base, guid, null, config), 'identity_unavailable');
+  const dual = { ...base, tasklists: [...base.tasklists, { tasklist_guid: OPS_LIST_GUID }] };
+  assert.equal(check(dual), 'outside_company_lists');
+  assert.equal(writebackExclusion(dual, guid, 'self', config, true), null);
+  assert.equal(writebackExclusion({ ...dual, members: [other] }, guid, 'self', config, true), 'other_assignee');
+  assert.equal(writebackExclusion({ ...dual, tasklists: [{ tasklist_guid: OPS_LIST_GUID }] }, guid, 'self', config, true), 'outside_company_lists');
+  assert.equal(writebackExclusion({ ...dual, tasklists: [...dual.tasklists, { tasklist_guid: PERSONAL_LIST_GUID }] },
+    guid, 'self', config, true), 'outside_company_lists');
 });
 
 test('run-channel-extract.sh runs dynamic Feishu task completion step without allowlist and runs sync-feishu-tasks.mjs --apply', () => {
