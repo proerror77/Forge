@@ -6621,7 +6621,7 @@ export const AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT = [
   '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）完成提案提交。绝不绕过 Scenario 或自动发送。',
 ].join('\n');
 
-const AIP_SALES_COLLATERAL_SYSTEM_PROMPT = [
+export const AIP_SALES_COLLATERAL_SYSTEM_PROMPT = [
   '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控售前方案与定制 Pitch Deck AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
   '你的职责是根据客户组织画像、商机阶段、沟通痛点与标准弹药库（Forge/sales 模板），产出客户专属定制版 HTML Pitch Deck，并起草附带预览链接的 Tier-2 ExternalDispatch 外发草稿。',
   '严格遵守以下执行顺序与约束：',
@@ -6632,7 +6632,7 @@ const AIP_SALES_COLLATERAL_SYSTEM_PROMPT = [
   '5. 第四步：apply_action 成功后，立即调用 submit_workflow_proposal（参数 {}）提交独立审阅人把关。',
 ].join('\n');
 
-const AIP_POST_MEETING_SYSTEM_PROMPT = [
+export const AIP_POST_MEETING_SYSTEM_PROMPT = [
   '你是 ManDoNothing（Operation Front）企业本体 MDNCompany 的受控会后跟进 AIP 助手，运行在 Foundry 隔离 Scenario 沙箱内。',
   '你的职责是根据刚入库的外部客户会议纪要（Evidence kind=meeting_minutes），在 24 小时黄金窗口内一次性起草会后跟进三件套并提交独立审阅人把关。',
   '严格遵守以下执行顺序与约束：',
@@ -6644,11 +6644,15 @@ const AIP_POST_MEETING_SYSTEM_PROMPT = [
 ].join('\n');
 
 // ---------------------------------------------------------------------------
-// :8787 MDN-Agents Promoted Evolve Prompt Loader & Foundry Tool-Calling Composer
-// Self-contained in implementation.mjs (single-file Foundry installation contract)
+// @deprecated Retired for Foundry workflow targets (Palantir AIP Evolve Phase 1).
+// Workflow LLM configuration now lives in immutable Foundry workflow revisions
+// (`proposal.llm`) and executes through `createDeepSeekAgentDriver().runConfigured`.
+// Retained strictly for historical migration readback and legacy unit tests;
+// NOT wired onto the default `createDeepSeekAgentDriver()` path.
 // Re-exported by mdn-foundry/evolve/promoted-prompt-loader.mjs
 // ---------------------------------------------------------------------------
 
+/** @deprecated Retired from default driver path; use workflow `proposal.llm` revisions instead. */
 export const DEFAULT_PROMOTED_AGENT_IDS = Object.freeze({
   consultation: 'e6a4c9d9-be52-4de8-bbf5-023305aade3d',
   outreach: 'd49d7fe5-9ea2-4fb2-9299-cf14d10792ea',
@@ -7165,6 +7169,11 @@ function awaitWithCallerSignal(promise, signal) {
   });
 }
 
+/**
+ * @deprecated Retired from default driver path (AIP Evolve Phase 1).
+ * Kept only for explicit legacy opt-in tests and one-time behavior-preserving
+ * migration readback (`scripts/migrate-workflow-llm.mjs`).
+ */
 export function createPromotedPromptLoader(loaderOptions = {}) {
   const fetchImpl = loaderOptions.fetchImpl ?? globalThis.fetch;
   const now = loaderOptions.now ?? (() => Date.now());
@@ -7422,7 +7431,7 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
   };
 }
 
-const AIP_TOOL_NUDGE = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
+export const AIP_TOOL_NUDGE = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
 
 export function resolveSystemPromptForWorkflow(promptText) {
   const text = String(promptText ?? '');
@@ -7467,10 +7476,30 @@ export function resolveSystemPromptForWorkflow(promptText) {
 
 export async function resolveEffectiveSystemPromptForWorkflow(
   promptText,
-  { promptLoader, signal } = {},
+  { promptLoader, signal, enableLegacyPromotedOverlay = false } = {},
 ) {
   const base = resolveSystemPromptForWorkflow(promptText);
-  const loader = promptLoader ?? createPromotedPromptLoader();
+  const loader = promptLoader ?? (enableLegacyPromotedOverlay ? createPromotedPromptLoader() : null);
+  if (!loader) {
+    return {
+      workflowKey: base.workflowKey,
+      systemPrompt: base.systemPrompt,
+      nudge: base.nudge,
+      provenance: Object.freeze({
+        source: 'inline_fallback',
+        workflowKey: base.workflowKey,
+        agentId: null,
+        releaseId: null,
+        agentVersionId: null,
+        version: null,
+        promptSha256: null,
+        candidateDigest: null,
+        composedPromptSha256: sha256Prefixed(base.systemPrompt),
+        fallbackReason: 'promoted_overlay_retired',
+        cacheHit: false,
+      }),
+    };
+  }
   const resolved = await loader.resolveForWorkflow(base.workflowKey, base.systemPrompt, { signal });
   return {
     workflowKey: base.workflowKey,
@@ -7481,10 +7510,12 @@ export async function resolveEffectiveSystemPromptForWorkflow(
 }
 
 function defaultPromptProvenanceLogger(entry) {
+  const isLegacyMapping = Boolean(entry?.legacy_prompt_mapping);
   const logRaw = String(process.env.MDN_EVOLVE_PROMPT_LOG ?? '').trim().toLowerCase();
-  if (PROMOTED_PROMPT_DISABLED_VALUES.has(logRaw)) return;
+  if (!isLegacyMapping && PROMOTED_PROMPT_DISABLED_VALUES.has(logRaw)) return;
+  const event = entry?.event ?? (isLegacyMapping ? 'legacy_prompt_mapping' : 'aip_prompt_resolved');
   try {
-    process.stderr.write(`${JSON.stringify({ event: 'aip_prompt_resolved', ...entry })}\n`);
+    process.stderr.write(`${JSON.stringify({ event, ...entry })}\n`);
   } catch {
     // Non-fatal diagnostic log failure
   }
@@ -7498,9 +7529,78 @@ function hasExactKeys(value, keys, optionalKeys = []) {
     && Object.keys(value).every(key => keys.includes(key) || optionalKeys.includes(key));
 }
 
+function resolveDeclaredSupportedModels(cfg, driverOptions = {}) {
+  if (!cfg.apiKey || !AIP_MODEL_IDENTIFIER.test(cfg.provider)) {
+    return Object.freeze([]);
+  }
+  const seen = new Set();
+  const list = [];
+  const addModel = (provider, name) => {
+    if (
+      typeof provider !== 'string'
+      || typeof name !== 'string'
+      || !AIP_MODEL_IDENTIFIER.test(provider)
+      || !AIP_MODEL_IDENTIFIER.test(name)
+    ) {
+      throw new Error(`Invalid supported model declaration: ${String(provider)}/${String(name)}`);
+    }
+    if (provider !== cfg.provider) {
+      throw new Error(
+        `Installed ${cfg.provider} driver cannot declare model for mismatched provider '${provider}'`,
+      );
+    }
+    const key = `${provider}\u0000${name}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      list.push(Object.freeze({ provider, name }));
+    }
+  };
+
+  if (driverOptions.supportedModels !== undefined) {
+    if (!Array.isArray(driverOptions.supportedModels)) {
+      throw new Error('Invalid supportedModels option: expected an array');
+    }
+    for (const entry of driverOptions.supportedModels) {
+      if (typeof entry === 'string') {
+        addModel(cfg.provider, entry.trim());
+      } else if (hasExactKeys(entry, ['provider', 'name'])) {
+        addModel(entry.provider, entry.name);
+      } else {
+        throw new Error('Invalid supportedModels entry: expected model name string or { provider, name }');
+      }
+    }
+    return Object.freeze(list);
+  }
+
+  const rawEnvList = typeof process.env.MDN_AIP_SUPPORTED_MODELS === 'string'
+    ? process.env.MDN_AIP_SUPPORTED_MODELS.trim()
+    : '';
+  if (rawEnvList.length > 0) {
+    for (const part of rawEnvList.split(',')) {
+      const item = part.trim();
+      if (!item) continue;
+      addModel(cfg.provider, item);
+    }
+    return Object.freeze(list);
+  }
+
+  if (AIP_MODEL_IDENTIFIER.test(cfg.model)) {
+    addModel(cfg.provider, cfg.model);
+  }
+  return Object.freeze(list);
+}
+
 export function createDeepSeekAgentDriver(driverOptions = {}) {
   const cfg = resolveAipDriverConfig();
-  const promptLoader = driverOptions.promptLoader ?? createPromotedPromptLoader();
+  // The promoted-prompt overlay (`createPromotedPromptLoader` / `DEFAULT_PROMOTED_AGENT_IDS`) is
+  // retired from the default driver path. Legacy callers must opt in explicitly via `promptLoader`
+  // or `enableLegacyPromotedOverlay: true`, and `runConfigured` never consults any overlay.
+  const promptLoader =
+    driverOptions.promptLoader !== undefined
+      ? driverOptions.promptLoader
+      : driverOptions.enableLegacyPromotedOverlay === true
+        ? createPromotedPromptLoader()
+        : null;
   const onPromptResolved =
     typeof driverOptions.onPromptResolved === 'function' ? driverOptions.onPromptResolved : null;
   const logger =
@@ -7512,13 +7612,10 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
   const provenanceHistory = [];
   let lastProvenance = null;
 
-  // Advertise the one destination installed for this driver. The configured route
-  // keeps that transport for the entire session, independently of the legacy env reads.
-  const supportedModels = Object.freeze(
-    cfg.apiKey && AIP_MODEL_IDENTIFIER.test(cfg.provider) && AIP_MODEL_IDENTIFIER.test(cfg.model)
-      ? [Object.freeze({ provider: cfg.provider, name: cfg.model })]
-      : [],
-  );
+  // Explicitly declare the provider/model pairs this installed driver transport can serve.
+  // The configured route keeps that frozen transport for the entire session, independently of
+  // any later environment drift, and honors `configuration.model.name` on every turn.
+  const supportedModels = resolveDeclaredSupportedModels(cfg, driverOptions);
 
   async function runSession(prompt, tools, signal, liveCfg, systemPrompt, nudge, authorizeSend) {
     const openAiTools = [...tools.entries()].map(([toolName, toolDef]) => ({
@@ -7559,7 +7656,10 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
         // A redirect would send again without another authorization check.
         ...(authorizeSend ? { redirect: 'error' } : {}),
       };
-      if (authorizeSend) await authorizeSend();
+      if (authorizeSend) {
+        await authorizeSend();
+        signal?.throwIfAborted?.();
+      }
       const res = await fetch(endpoint, request);
       if (!res.ok) {
         if (authorizeSend) {
@@ -7655,6 +7755,7 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
 
       const provenanceRecord = Object.freeze({
         ...provenance,
+        event: 'legacy_prompt_mapping',
         legacy_prompt_mapping: true,
         model: liveCfg.model,
         resolvedAt: new Date().toISOString(),
@@ -7693,9 +7794,16 @@ export function createDeepSeekAgentDriver(driverOptions = {}) {
       if (typeof reminder !== 'string' || !/\S/.test(reminder)) throw new Error('Invalid configured Workflow model session');
       const { provider, name } = configuration.model;
       if (!supportedModels.some(model => model.provider === provider && model.name === name)) {
-        throw new Error('Installed DeepSeek driver does not support the configured Workflow model');
+        throw new Error(
+          `Installed DeepSeek driver does not support the configured Workflow model (${String(provider)}/${String(name)})`,
+        );
       }
-      await runSession(prompt, tools, signal, cfg, configuration.systemPrompt, reminder, authorizeSend);
+      const configuredCfg = {
+        ...cfg,
+        provider,
+        model: name,
+      };
+      await runSession(prompt, tools, signal, configuredCfg, configuration.systemPrompt, reminder, authorizeSend);
     },
   };
 }

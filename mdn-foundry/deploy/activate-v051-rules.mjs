@@ -12,6 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { mergeProposalPreservingPublishedConfig } from '../capabilities/provision-advanced-capabilities.mjs';
 
 const HOME = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
 const GATEWAY = (process.env.MDN_GATEWAY_URL || 'http://127.0.0.1:4780').replace(/\/+$/, '');
@@ -40,8 +41,18 @@ async function upsertRule(def) {
 
 async function upsertWorkflow(def) {
   const found = existingWfs.find((w) => w.name === def.name);
-  const payload = found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 };
-  return callService('save_workflow', payload);
+  if (!found) {
+    return callService('save_workflow', { ...def, revision: 0 });
+  }
+  const mergedProposal = def.proposal
+    ? mergeProposalPreservingPublishedConfig(def.proposal, found.proposal)
+    : undefined;
+  return callService('save_workflow', {
+    ...def,
+    ...(mergedProposal ? { proposal: mergedProposal } : {}),
+    id: found.id,
+    revision: found.revision,
+  });
 }
 
 const d1Rule = await upsertRule({

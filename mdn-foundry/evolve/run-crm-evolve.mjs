@@ -1,19 +1,19 @@
 #!/usr/bin/env node
 /**
- * Reproducible Autonomous Multi-Round CRM Agents Evolve Runner (Live :8787).
+ * @deprecated RETIRED / SUPERSEDED BY PALANTIR-ALIGNED AIP EVOLVE (Phase 1 Completion).
  *
- * Orchestrates:
- *   1. Pre-run :4780 workflow immutability snapshot (strictly read-only loopback).
- *   2. Real MDNCompany data extraction + peerFingerprint-grouped train/holdout split
- *      with mathematical 0-overlap proof and zero post-hoc label leakage.
- *   3. Private runtime artifact archival under ~/.mdn-company/runtime/evolve-runs/<runTag>/
- *      (NEVER inside the Git workspace).
- *   4. Draft-only target agent + primary/holdout EvalDataset upload to local :8787.
- *   5. Live multi-round autonomous Evolve execution (`POST /api/evolve/jobs` ->
- *      `POST /api/evolve/jobs/{id}/run` round-by-round -> `GET /api/evolve/jobs/{id}`).
- *   6. Independent Gate 1 + Gate 4 readback verification proving real provider execution,
- *      locked holdout pass, canonical candidate_digest, and strictly UNACTIVATED state.
- *      Exits non-zero if ANY phase fails readback verification!
+ * This legacy shadow-agent CLI runner (`POST /api/evolve/jobs` against `:8787` shadow agents
+ * with zero-tool `live_replay` on `deepseek-chat`) is RETIRED for Foundry workflow targets.
+ *
+ * Superseded by:
+ *   1. Workflow-owned `proposal.llm` revisions in MDN Foundry (`runConfigured` + `ModelEgress`),
+ *      migrated via `mdn-foundry/scripts/migrate-workflow-llm.mjs` (`--dry-run` default).
+ *   2. Production-faithful Foundry Scenario trials (`trial_workflow_step`) executing real
+ *      workflow steps, tools, and validators on `deepseek-flash`.
+ *   3. Foundry Workbench AIP Evolve (`apps/ontology-workbench/aip-evolve.js`) launching MDN
+ *      Agents AI FDE (`mode=evolve`) with four-eyes `workflow_revision` approval & apply.
+ *
+ * Direct CLI execution fails closed (exit 2) unless `--legacy-retired-override` is passed.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -35,6 +35,10 @@ import {
 } from './prompts.mjs';
 import { DEFAULT_SPLIT_SEED } from './splitter.mjs';
 import { verifyEvolveJobReadback } from './verify-readback.mjs';
+
+export const RETIRED_FOR_FOUNDRY_WORKFLOWS = true;
+export const RETIREMENT_NOTICE =
+  'mdn-foundry/evolve/run-crm-evolve.mjs is RETIRED for Foundry workflow targets and superseded by Palantir-aligned AIP Evolve (workflow-owned proposal.llm + Foundry trial_workflow_step + Workbench AIP Evolve). Use mdn-foundry/scripts/migrate-workflow-llm.mjs for Phase 1 migration, or pass --legacy-retired-override only for historical diagnostics.';
 
 const VALID_OBJECTIVES = new Set([
   'minimize_cost',
@@ -78,6 +82,7 @@ export function parseCliArgs(argv) {
     maxHoldoutCases: undefined,
     seed: DEFAULT_SPLIT_SEED,
     outputJson: null,
+    legacyRetiredOverride: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -114,6 +119,8 @@ export function parseCliArgs(argv) {
       if (!next || !next.trim()) throw new Error('--output-json requires a path');
       opts.outputJson = next;
       i += 1;
+    } else if (arg === '--legacy-retired-override') {
+      opts.legacyRetiredOverride = true;
     } else {
       throw new Error(`Unknown CLI argument: ${arg}`);
     }
@@ -301,6 +308,10 @@ export async function runPhaseEvolve({
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
+  if (!opts.legacyRetiredOverride) {
+    console.error(`[evolve:retired] ${RETIREMENT_NOTICE}`);
+    process.exit(2);
+  }
   const runTag = makeRunTag();
   const runtimeDir = defaultRuntimeDir(runTag);
   const foundryClient = createReadOnlyFoundryClient();

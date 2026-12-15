@@ -212,3 +212,158 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   assert.deepEqual(provenance, []);
   assert.deepEqual(driver.getPromptProvenanceHistory(), []);
 });
+
+test('configured driver honors multi-model supportedModels, fails closed on unsupported models, and retires default overlay with legacy_prompt_mapping logs', async t => {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ url: req.url, authorization: req.headers.authorization, body });
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(completion('submit_workflow_proposal', {})));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+
+  // Stand up a canary :8787-like agents server; default driver MUST NEVER touch it!
+  let agentsHits = 0;
+  const agentsCanary = createServer((_req, res) => {
+    agentsHits += 1;
+    res.writeHead(500).end();
+  });
+  agentsCanary.listen(0, '127.0.0.1');
+  await once(agentsCanary, 'listening');
+  t.after(() => new Promise(resolve => agentsCanary.close(resolve)));
+
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const canaryUrl = `http://127.0.0.1:${agentsCanary.address().port}`;
+  const envPatch = {
+    MDN_AIP_PROVIDER: 'deepseek',
+    MDN_AIP_MODEL: 'deepseek-flash',
+    MDN_AIP_SUPPORTED_MODELS: 'deepseek-flash, deepseek-chat',
+    MDN_AIP_BASE_URL: endpoint + '/v1',
+    MDN_AIP_API_KEY: token,
+    MDN_AGENTS_API_URL: canaryUrl,
+    MDN_AGENTS_READ_TOKEN: 'synthetic-unused-read-token',
+    MDN_EVOLVE_PROMPT_LOG: '0',
+  };
+  const previous = Object.fromEntries(Object.keys(envPatch).map(key => [key, process.env[key]]));
+  Object.assign(process.env, envPatch);
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  // 1. Default driver retires promoted overlay (promptLoader === null) and declares explicit multi-model support
+  const driver = createDeepSeekAgentDriver();
+  assert.equal(driver.promptLoader, null);
+  assert.deepEqual(driver.supportedModels, [
+    { provider: 'deepseek', name: 'deepseek-flash' },
+    { provider: 'deepseek', name: 'deepseek-chat' },
+  ]);
+  assert.ok(Object.isFrozen(driver.supportedModels));
+  assert.ok(Object.isFrozen(driver.supportedModels[0]));
+  assert.ok(Object.isFrozen(driver.supportedModels[1]));
+
+  // 2. Invalid supportedModels declarations fail visibly on construction
+  assert.throws(
+    () => createDeepSeekAgentDriver({ supportedModels: [{ provider: 'openai', name: 'gpt-4o' }] }),
+    /mismatched provider/,
+  );
+  assert.throws(
+    () => createDeepSeekAgentDriver({ supportedModels: ['bad model name!'] }),
+    /Invalid supported model declaration/,
+  );
+  assert.throws(
+    () => createDeepSeekAgentDriver({ supportedModels: 'deepseek-flash' }),
+    /expected an array/,
+  );
+
+  // 3. runConfigured honors configuration.model.name ('deepseek-chat' != default 'deepseek-flash')
+  //    and invokes authorizeSend before every send, with ZERO env fallback and ZERO overlay reads.
+  const tools = new Map([
+    ['submit_workflow_proposal', { description: 'submit', async invoke() { return { completed: true }; } }],
+  ]);
+  const signal = AbortSignal.timeout(5000);
+  let authCalls = 0;
+  const authorizeSend = async () => { authCalls += 1; };
+
+  process.env.MDN_AIP_MODEL = 'should-never-be-read';
+  await driver.runConfigured(
+    prompt,
+    tools,
+    signal,
+    {
+      model: { provider: 'deepseek', name: 'deepseek-chat' },
+      systemPrompt: 'Explicit configured chat model prompt.',
+      workflow: { id: 'wf-model-swap', revision: 4, step: 'AipCommunicationIntakeConsultation' },
+    },
+    authorizeSend,
+  );
+  assert.equal(authCalls, 1);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.model, 'deepseek-chat');
+  assert.equal(requests[0].body.messages[0].content, 'Explicit configured chat model prompt.');
+  assert.deepEqual(driver.getPromptProvenanceHistory(), []);
+
+  // 4. Fail-closed on unsupported model or provider (throws visibly, ZERO HTTP calls, ZERO fallback)
+  for (const badModel of [
+    { provider: 'deepseek', name: 'deepseek-reasoner' },
+    { provider: 'openai', name: 'gpt-4o-mini' },
+  ]) {
+    await assert.rejects(
+      driver.runConfigured(
+        prompt,
+        tools,
+        signal,
+        {
+          model: badModel,
+          systemPrompt: 'Must fail closed.',
+          workflow: { id: 'wf-bad', revision: 1, step: 'StepA' },
+        },
+        authorizeSend,
+      ),
+      /does not support the configured Workflow model/,
+    );
+  }
+  assert.equal(requests.length, 1);
+  assert.equal(authCalls, 1);
+
+  // 5. Default legacy run() NEVER calls :8787 overlay and ALWAYS emits structured legacy_prompt_mapping log
+  process.env.MDN_AIP_MODEL = 'deepseek-flash';
+  const stderrLines = [];
+  const origWrite = process.stderr.write;
+  process.stderr.write = (chunk, ...rest) => {
+    stderrLines.push(String(chunk));
+    return true;
+  };
+  try {
+    await driver.run(prompt, tools, signal);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+
+  assert.equal(agentsHits, 0, 'Default driver MUST NEVER call retired :8787 promoted overlay');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.model, 'deepseek-flash');
+  assert.equal(driver.lastPromptProvenance.event, 'legacy_prompt_mapping');
+  assert.equal(driver.lastPromptProvenance.legacy_prompt_mapping, true);
+  assert.equal(driver.lastPromptProvenance.source, 'inline_fallback');
+  assert.equal(driver.lastPromptProvenance.fallbackReason, 'promoted_overlay_retired');
+
+  const parsedLogs = stderrLines
+    .join('')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map(line => JSON.parse(line));
+  assert.equal(parsedLogs.length, 1);
+  assert.equal(parsedLogs[0].event, 'legacy_prompt_mapping');
+  assert.equal(parsedLogs[0].legacy_prompt_mapping, true);
+  assert.equal(parsedLogs[0].workflowKey, 'consultation');
+  assert.equal(parsedLogs[0].fallbackReason, 'promoted_overlay_retired');
+});

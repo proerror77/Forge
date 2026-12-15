@@ -30,6 +30,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { MDN_SEARCH_GEO_OPS_WORKSHOP_VIEW } from '../workshop/solution-package.mjs';
+import { mergeProposalPreservingPublishedConfig } from '../capabilities/provision-advanced-capabilities.mjs';
 
 export function buildSeoGeoDataConnections(inputDir) {
   return [
@@ -1508,7 +1509,21 @@ export async function activateSeoGeoOnGateway({
   const workflowIdByName = new Map();
   for (const def of SEO_GEO_WORKFLOWS) {
     const found = existingWfs.find(w => w.name === def.name);
-    const saved = await svc('save_workflow', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
+    let payload;
+    if (!found) {
+      payload = { ...def, revision: 0 };
+    } else {
+      const mergedProposal = def.proposal
+        ? mergeProposalPreservingPublishedConfig(def.proposal, found.proposal)
+        : undefined;
+      payload = {
+        ...def,
+        ...(mergedProposal ? { proposal: mergedProposal } : {}),
+        id: found.id,
+        revision: found.revision,
+      };
+    }
+    const saved = await svc('save_workflow', payload);
     workflows.push({ id: saved.id, name: saved.name });
     workflowIdByName.set(saved.name, saved.id);
   }

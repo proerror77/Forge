@@ -1,6 +1,11 @@
-# MDNCompany CRM Agents Live `:8787` 多轮自治 Evolve 实证报告
+# MDNCompany CRM Agents Live `:8787` 多轮自治 Evolve 实证报告（历史记录 / 已纠偏）
 
-> **安全声明（Gate 4 & Zero PII & Zero Leakage）**：本报告仅包含聚合统计、UUID、SHA-256 摘要与性能/质量指标，不含任何客户原始聊天内容、个人邮箱、手机号/座机/国际电话、微信号或访问令牌。全部候选提案均严格保持 **UNACTIVATED（未激活）**，等待 Sonic 人工审批决策。本轮实证运行基于去后置标签泄漏（剥离 `proposedNextAction`、`escalatedDecision.status`、已裁决记录后置关联及隐匿 `case-<hash>` 标签）与 1:1 对齐真实 `:4780` Ontology Schema（`ProposeCommunicationIntakeConsultation` / `ProposeOutreachFollowUp`）的加固套件完成。
+> **时效与架构纠偏声明（2026-12-10 & AIP Evolve Phase 1 完成）**：
+> 1. **“全量保持 UNACTIVATED”陈述已过时**：本报告记录的是 2026-12-09 首次 `:8787` 运行结束时的未激活快照；随后于 2026-12-10，两条优胜提示词（线索会诊 release `1bab2970`，沉默外联 release `4706cce1`）已通过临时 Solution 覆盖层（`createPromotedPromptLoader`）接入生产环境。
+> 2. **已识别并关闭的 `deepseek-chat` vs `deepseek-flash` 及零工具验证缺口**：本报告中的历史 `:8787` `live_replay` 运行存在两项关键偏差——(a) 仅在 `deepseek-chat` 上运行，而生产 MDNCompany 实际运行 **`deepseek-flash`**；(b) 执行了 **0 次真实 Foundry 工具调用**（仅对文本计划做 LLM 评审，未在隔离 Scenario 中运行 `evaluate_function` / `apply_action` / `submit_workflow_proposal` 与已发布校验函数）。因此，两条曾被提升的提示词在旧流程下从未在真实生产模型 `deepseek-flash` 上验证。该验证缺口现已由新的 **Palantir 对齐 Foundry 工作流试跑路径（`trial_workflow_step`）**关闭：试跑在隔离 Scenario 内通过与生产一致的 `AgentRuntime`、工具集、已安装 `runConfigured` 驱动与 `ModelEgress` 在 `deepseek-flash` 上实测基线与候选修订。
+> 3. **退役与迁移路径**：`createPromotedPromptLoader` / `DEFAULT_PROMOTED_AGENT_IDS` 已从默认驱动路径移除，`run-crm-evolve.mjs` 已正式退役；生产工作流通过 `mdn-foundry/scripts/migrate-workflow-llm.mjs`（默认 `--dry-run`）保行为迁移为工作流自持的不可变 `proposal.llm` 修订，随后由新 AIP Evolve 首轮试跑在 `deepseek-flash` 上重新验证。
+
+> **原始历史安全声明（2026-12-09 运行时快照，Gate 4 & Zero PII & Zero Leakage）**：本报告仅包含聚合统计、UUID、SHA-256 摘要与性能/质量指标，不含任何客户原始聊天内容、个人邮箱、手机号/座机/国际电话、微信号或访问令牌。以下章节为 2026-12-09 原始运行快照归档（当时全部候选提案处于未激活状态；现已被上述纠偏声明取代）。本轮实证运行基于去后置标签泄漏（剥离 `proposedNextAction`、`escalatedDecision.status`、已裁决记录后置关联及隐匿 `case-<hash>` 标签）与 1:1 对齐真实 `:4780` Ontology Schema（`ProposeCommunicationIntakeConsultation` / `ProposeOutreachFollowUp`）的加固套件完成。
 
 ## 运行环境快照（Run Tag: `20261209T113841Z`）
 
