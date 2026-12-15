@@ -159,7 +159,7 @@ export function extractWechatMessageStableId(msg) {
     const val = msg[key];
     if (typeof val === 'string' || typeof val === 'number') {
       const clean = String(val).trim();
-      if (clean) return clean;
+      if (clean && clean !== '0') return clean;
     }
   }
   const srv = msg.server_id;

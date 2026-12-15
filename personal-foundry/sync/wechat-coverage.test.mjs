@@ -84,7 +84,7 @@ test('direct history deduplicates repeated IDs but keeps distinct same-second re
       ok: true,
       stdout: JSON.stringify(args.includes('sessions')
         ? { sessions: [{ username: 'wxid_example', chat: 'Example', timestamp }] }
-        : { history: [1, 1, 2].map(local_id => ({ local_id, timestamp, content: 'synthetic' })) }),
+        : { history: [1, 1, 2].map(local_id => ({ id: 0, message_id: '0', local_id, timestamp, content: 'synthetic' })) }),
     }),
     ftsFallback: { querySessionMessages: async () => ({ ok: true, messages: [] }) },
   });
