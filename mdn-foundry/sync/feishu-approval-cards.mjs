@@ -49,7 +49,7 @@ function loadCrmAuthHeaders({ includeReviewer = false } = {}) {
 
 function loadState() {
   if (!existsSync(STATE_PATH)) return { pushed: {} };
-  try { return JSON.parse(readFileSync(STATE_PATH, 'utf8')); } catch { return { pushed: {} }; }
+  return JSON.parse(readFileSync(STATE_PATH, 'utf8'));
 }
 function saveState(st) {
   mkdirSync(dirname(STATE_PATH), { recursive: true });
@@ -432,6 +432,13 @@ export async function pushEligibleDecisions(state, dryRun, deps = {}) {
   return results;
 }
 
+export function confirmedMessageId(stdout) {
+  const response = JSON.parse(stdout);
+  const id = response?.data?.message_id;
+  if (response?.ok !== true || typeof id !== 'string' || !id.trim()) throw new Error('Unconfirmed Feishu approval card');
+  return id;
+}
+
 async function runPush(dryRun = false) {
   const res = await fetch(`${GATEWAY}/api/crm/dashboard`, {
     headers: loadCrmAuthHeaders({ includeReviewer: true }),
@@ -447,7 +454,7 @@ async function runPush(dryRun = false) {
   for (const rv of reviews) {
     const key = `${rv.id}:rev${rv.revision}`;
     if (state.pushed[key]) {
-      skipped.push({ id: rv.id, reason: 'already_pushed' });
+      skipped.push({ id: rv.id, reason: state.pushed[key].messageId ? 'already_pushed' : 'unconfirmed_check_manually' });
       continue;
     }
     const card = buildApprovalCard20(rv);
@@ -455,6 +462,10 @@ async function runPush(dryRun = false) {
       sent.push({ id: rv.id, mode: 'dry-run', cardHeader: card.header.title.content });
       continue;
     }
+    if (!SELF_FEISHU_USER_ID) throw new Error('Missing approved Feishu recipient');
+    // 获取回执前先写入占位。网络状态不明时转本机复核，禁止盲重发。
+    state.pushed[key] = { scenarioId: rv.id, attemptedAt: new Date().toISOString() };
+    saveState(state);
     const { stdout } = await execFileAsync(
       'lark-cli',
       [
@@ -467,14 +478,13 @@ async function runPush(dryRun = false) {
       ],
       { timeout: 30_000 },
     );
-    let messageId = null;
-    try { messageId = JSON.parse(stdout)?.data?.message_id ?? null; } catch {}
+    const messageId = confirmedMessageId(stdout);
     state.pushed[key] = {
       pushedAt: new Date().toISOString(),
       scenarioId: rv.id,
-      ...(messageId ? { messageId } : {}),
-      raw: stdout.slice(0, 200),
+      messageId,
     };
+    saveState(state);
     sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
   }
 
@@ -532,7 +542,7 @@ async function runRetireCard(messageId, reason, title, subtitle, dryRun = false)
 
 async function handleCardCallbackEvent(ev) {
   if (ev?.type !== 'card.action.trigger') return;
-  if (ev.operator_id && ev.operator_id !== SELF_FEISHU_USER_ID) {
+  if (!SELF_FEISHU_USER_ID || ev.operator_id !== SELF_FEISHU_USER_ID) {
     console.error(`[card-listener] Ignored unauthorized operator ${ev.operator_id}`);
     return;
   }

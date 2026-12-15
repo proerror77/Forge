@@ -69,6 +69,12 @@ run_step() {
   fi
 }
 
+# 审批监测独立于采集结果。采用安装的只读查询，不向客户发送消息。
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/crm-approval-watch.mjs" ]]; then
+  run_step "crm_approval_watch" \
+    "$NODE_BIN" --env-file="$MDN_COMPANY_HOME/env" "$MDN_COMPANY_HOME/runtime/sync/crm-approval-watch.mjs" --apply || true
+fi
+
 # 0. Dynamic Feishu task completion check (defaults to all_linked open feishu_task WorkItems;
 #    honors optional feishu-task-inbound-allowlist.json mode/disabled); Foundry D1 owns schedule & Action.
 if [[ -f "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" ]]; then

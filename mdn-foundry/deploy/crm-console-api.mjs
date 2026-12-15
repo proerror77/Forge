@@ -299,6 +299,28 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
   });
 
+  async function pendingScenariosFor(reviewerToken) {
+    const reviews = new Map();
+    for (let page = 1; ; page++) {
+      const result = await gw('/ontology/services/pending_scenario_reviews', { page }, reviewerToken);
+      if (!Array.isArray(result?.items)) throw new Error('Invalid pending reviews response');
+      for (const review of result.items) reviews.set(review.id, review);
+      if (result.nextPage == null) return { items: [...reviews.values()] };
+      if (result.nextPage !== page + 1 || page >= 1000) throw new Error('Invalid pending reviews cursor');
+    }
+  }
+
+  function approvalWatch() {
+    const path = join(homeDir, 'state', 'crm-approval-watch.json');
+    if (!existsSync(path)) return null;
+    const watch = JSON.parse(readFileSync(path, 'utf8'));
+    const items = Object.values(watch.records).filter(item => item.reason && (
+      item.state !== 'expired' || Date.parse(item.updated) >= Date.now() - 7 * 86400000
+    )).map(({ id, workflow, assignedTo, reason, deadline, hasCard }) =>
+      ({ id, workflow, assignedTo, reason, deadline, hasCard }));
+    return { checkedAt: watch.checkedAt, items, counts: watch.counts };
+  }
+
   app.get('/api/crm/dashboard', async (req, res) => {
     const verifiedOpToken = requireOperatorAuth(req, res);
     if (!verifiedOpToken) return;
@@ -319,7 +341,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         notifsRes,
       ] = await Promise.all([
         reviewerAuth.token
-          ? gw('/ontology/services/pending_scenario_reviews', { page: 1 }, reviewerAuth.token).catch(() => ({ items: [] }))
+          ? pendingScenariosFor(reviewerAuth.token)
           : Promise.resolve({ items: [] }),
         gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
@@ -339,11 +361,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       const enrichedReviews = [];
       if (reviewerAuth.token) {
         for (const sc of pendingScenarios.items ?? []) {
-          let diff = null;
-          try {
-            diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token);
-          } catch {
-            diff = null;
+          const diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token);
+          if (!diff || diff.id !== sc.id || !Array.isArray(diff.objects)) {
+            throw new Error('Incomplete scenario review');
           }
           const stagedObjects = (diff?.objects ?? []).map(o => {
             const objType = o.ref?.type ?? o.type;
@@ -460,6 +480,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           machineryReviews: (reviewsRes.items ?? []).length,
           unreadNotifications: (notifsRes.items ?? []).length,
         },
+        approvalWatch: reviewerAuth.token ? approvalWatch() : null,
         pendingReviews: enrichedReviews,
         pendingDispatches,
         recentDispatches,

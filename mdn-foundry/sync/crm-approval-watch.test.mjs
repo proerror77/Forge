@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { monitor, reconcile } from './crm-approval-watch.mjs';
+import { confirmedMessageId } from './feishu-approval-cards.mjs';
+
+const now = Date.parse('2026-12-15T00:00:00Z');
+const hour = 3600000;
+const context = { owner: 'owner', reviewer: 'reviewer' };
+const row = { id: 'run', scenario: 'review', owner: 'owner', reviewers: ['reviewer'],
+  state: 'waiting-approval', updated: new Date(now), deadline: new Date(now + 24 * hour) };
+
+test('首次缺回执、8 小时提醒、2 小时升级、过期复核，逐次幂等且已完成不再提醒', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const live = { ...row };
+  const run = (hours, apply = true) => monitor({
+    source: async () => ({ ...context, rows: [live] }), env: { MDN_COMPANY_HOME: dir },
+    now: now + hours * hour, apply, sendLocal: due => calls.push([due[0].reason, due[0].assignedTo]),
+  });
+  assert.equal((await run(0, false)).newlyDue, 1);
+  assert.deepEqual(calls, []);
+  for (const n of [0, 16, 22]) {
+    assert.equal((await run(n)).submitted, 1);
+    assert.equal((await run(n)).submitted, 0);
+  }
+  live.state = 'expired';
+  assert.equal((await run(24)).submitted, 1);
+  assert.equal((await run(24)).submitted, 0);
+  assert.deepEqual(calls, [['missing_card', 'reviewer'], ['remind_reviewer', 'reviewer'],
+    ['escalate_owner', 'owner'], ['expired_review', 'owner']]);
+  const file = join(dir, 'state/crm-approval-watch.json');
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  live.state = 'completed';
+  assert.equal((await run(25)).submitted, 0);
+  const saved = JSON.parse(readFileSync(file, 'utf8')).records.run;
+  assert.equal(saved.state, 'completed');
+  assert.equal(Object.keys(saved.notices).length, 4);
+});
+
+test('批量、路由不匹配、无回执与已取消分开处理', () => {
+  const rows = Array.from({ length: 48 }, (_, i) => ({ ...row, id: String(i), scenario: String(i), state: 'expired' }));
+  const pushed = rows.map((r, i) => ({ scenarioId: r.scenario, messageId: i < 8 ? 'receipt' : null }));
+  rows.push({ ...row, reviewers: ['other'] }, { ...row, id: 'discard', state: 'canceled' });
+  const { snapshot, due } = reconcile({ ...context, rows }, { pushed }, { records: {} }, now);
+  assert.deepEqual(snapshot.counts, { waiting: 1, expired7d: 48, expiredWithCard7d: 8, unmapped: 1, newlyDue: 48 });
+  assert.ok(due.every(r => r.reason === 'expired_review'));
+});
+
+test('通知失败不标记成功，下次补发。损坏的源状态不能当作空队列', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-watch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const opts = { source: () => ({ ...context, rows: [row] }), env: { MDN_COMPANY_HOME: dir }, now, apply: true };
+  await assert.rejects(monitor({ ...opts, sendLocal: () => { throw new Error('failed'); } }), /failed/);
+  assert.equal((await monitor({ ...opts, sendLocal: () => {} })).submitted, 1);
+  writeFileSync(join(dir, 'state/crm-approval-watch.json'), 'bad');
+  await assert.rejects(monitor({ ...opts, sendLocal: () => {} }), SyntaxError);
+});
+
+test('卡片回执必须有成功状态和飞书原始 message_id', () => {
+  assert.equal(confirmedMessageId('{"ok":true,"data":{"message_id":"m"}}'), 'm');
+  for (const value of ['{}', '{"ok":false,"data":{"message_id":"m"}}', '{"ok":true,"data":{}}']) {
+    assert.throws(() => confirmedMessageId(value));
+  }
+});

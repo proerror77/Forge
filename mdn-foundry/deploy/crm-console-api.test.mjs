@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -21,7 +21,7 @@ function loadExpress() {
 const OP_TOKEN = 'test_operator_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const REV_TOKEN = 'test_reviewer_token_bbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } = {}) {
+async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pageResponse } = {}) {
   const express = loadExpress();
   const homeDir = mkdtempSync(join(tmpdir(), 'mdn-crm-api-test-'));
   const gatewayCalls = [];
@@ -34,10 +34,10 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } =
 
     let responseData = { items: [] };
     if (parsed.pathname === '/ontology/services/pending_scenario_reviews') {
-      responseData = { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
+      responseData = pageResponse ? pageResponse(body.page) : { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
     } else if (parsed.pathname === '/ontology/services/inspect_scenario_review') {
       responseData = {
-        id: 'sc-1',
+        id: body.id,
         name: 'Test Proposal',
         revision: 1,
         snapshot: 'snap-1',
@@ -90,7 +90,7 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } =
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
-    gatewayCalls,
+    gatewayCalls, homeDir,
     async close() {
       server.closeAllConnections?.();
       await new Promise(r => server.close(r));
@@ -295,4 +295,33 @@ test('Fail-closed misconfiguration: identical operator and reviewer tokens refus
     body: JSON.stringify({ scenarioId: 'sc-1', mode: 'merge_only' }),
   });
   assert.equal(res.status, 403);
+});
+
+test('审批台读取后续页，按提议去重，仅双身份展示审批值班', async t => {
+  const h = await startCrmTestServer({ pageResponse: page => page === 1 ?
+    { items: [{ id: 'one' }], nextPage: 2 } : { items: [{ id: 'one' }, { id: 'two' }] } });
+  t.after(() => h.close());
+  mkdirSync(join(h.homeDir, 'state'), { recursive: true });
+  writeFileSync(join(h.homeDir, 'state/crm-approval-watch.json'), JSON.stringify({
+    checkedAt: new Date(), counts: { expired7d: 1 }, records: {
+      run: { id: 'run', state: 'expired', updated: new Date(), reason: 'expired_review', privateData: 'secret' },
+    },
+  }));
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN };
+  const load = () => fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+  assert.equal((await load()).approvalWatch, null);
+  headers['X-Reviewer-Authorization'] = 'Bearer ' + REV_TOKEN;
+  const data = await load();
+  assert.deepEqual(data.pendingReviews.map(x => x.id), ['one', 'two']);
+  assert.equal(data.approvalWatch.items.length, 1);
+  assert.equal(data.approvalWatch.items[0].privateData, undefined);
+});
+
+test('分页游标异常不伪装成零个待审批', async t => {
+  const h = await startCrmTestServer({ pageResponse: () => ({ items: [], nextPage: 1 }) });
+  t.after(() => h.close());
+  const r = await fetch(h.baseUrl + '/api/crm/dashboard', { headers: {
+    Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
+  } });
+  assert.equal(r.status, 500);
 });
