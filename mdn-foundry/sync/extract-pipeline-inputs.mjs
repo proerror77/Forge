@@ -24,7 +24,7 @@ import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { collectAndIngest } from './collect-comm-intake.mjs';
+import { collectAndIngest, readIntakePage } from './collect-comm-intake.mjs';
 import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
@@ -56,16 +56,12 @@ function salesKey(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-// Each scan gets a shared deadline across pages, including its one read-only 5xx retry.
+// Each scan gets a shared deadline across all pages and retries.
 const QUERY_MAX_PAGES = 50;
-// The same resident Gateway serves the commitment bridge. Permit one
-// observed 87s event-loop stall without immediately duplicating the request.
-const QUERY_PAGE_TIMEOUT_MS = 120_000;
 const QUERY_SCAN_TIMEOUT_MS = 270_000;
 // 通讯全量构建可能超过 90 秒。仅延长包含通讯构建的批次，避免重放已提交的写入。
 const CRM_PIPELINE_TIMEOUT_MS = 90_000;
 const INTAKE_PIPELINE_TIMEOUT_MS = 240_000;
-const QUERY_RETRYABLE = new Set([500, 502, 503, 504]);
 
 async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   const items = [];
@@ -74,27 +70,19 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   let cursor;
   for (let page = 0; page < QUERY_MAX_PAGES; page++) {
     const body = JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } });
-    const request = () => fetcher(`${gatewayUrl}/ontology/query`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body,
-      signal: AbortSignal.any([budget, AbortSignal.timeout(QUERY_PAGE_TIMEOUT_MS)]),
-    });
-    // A timed-out read and a 5xx share one retry, never replay a pipeline write.
-    let res;
-    try {
-      res = await request();
-    } catch (error) {
-      if (error?.name !== 'TimeoutError' || budget.aborted) throw error;
-    }
-    if (!res || (QUERY_RETRYABLE.has(res.status) && !budget.aborted)) {
-      await res?.body?.cancel().catch(() => {});
-      await new Promise(resolveRetry => setTimeout(resolveRetry, 400));
-      budget.throwIfAborted();
-      res = await request();
-    }
-    if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
-    const data = await res.json();
+    const { status, data } = await readIntakePage(async signal => {
+      const res = await fetcher(`${gatewayUrl}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body, signal,
+      });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return { status: res.status };
+      }
+      return { status: res.status, data: await res.json() };
+    }, budget);
+    if (status !== 200) throw new Error(`Query ${type} failed: HTTP ${status}`);
     if (!Array.isArray(data.items)) throw new Error(`Query ${type} returned no items array`);
     const batch = data.items;
     items.push(...batch);
@@ -225,11 +213,12 @@ export async function extractPipelineInputs(opts = {}) {
   mkdirSync(outputDir, { recursive: true });
 
   // 1. Export CRM Organizations & Persons for the D1 writeback (strictly read-only query; CRM objects only)
-  const [orgs, persons, existingIntakes] = await Promise.all([
+  // Avoid scheduling the large intake scan alongside two CRM scans on the same gateway.
+  const [orgs, persons] = await Promise.all([
     queryAllObjects(gatewayUrl, token, 'Organization', fetcher),
     queryAllObjects(gatewayUrl, token, 'Person', fetcher),
-    queryAllObjects(gatewayUrl, token, 'CommunicationIntake', fetcher),
   ]);
+  const existingIntakes = await queryAllObjects(gatewayUrl, token, 'CommunicationIntake', fetcher);
 
   const orgRows = crmOrganizationRows(orgs).sort((a, b) => a.id.localeCompare(b.id));
   const orgCsvPath = join(outputDir, 'crm_organizations.csv');

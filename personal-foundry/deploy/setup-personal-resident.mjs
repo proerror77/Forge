@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -28,7 +28,7 @@ const LAUNCHD_LABELS = {
   indexer: 'com.mandonothing.personal-life.indexer',
 };
 
-const PERSONAL_SCHEDULED_JOBS = [
+export const PERSONAL_SCHEDULED_JOBS = [
   {
     key: 'lifeSync',
     label: 'com.mandonothing.personal-life.life-sync',
@@ -76,38 +76,6 @@ const PERSONAL_SCHEDULED_JOBS = [
     args: ['--job', 'subs-alert', '--apply'],
     intervals: [{ hour: 9, minute: 30 }],
     logFile: 'subs-alert.log',
-  },
-  {
-    key: 'mediaFullrun',
-    label: 'com.mandonothing.personal-life.media-fullrun',
-    runner: 'life-automation',
-    args: ['--job', 'media-fullrun', '--apply'],
-    intervals: [{ hour: 9, minute: 5 }],
-    logFile: 'media-fullrun.log',
-  },
-  {
-    key: 'mediaHunt',
-    label: 'com.mandonothing.personal-life.media-hunt',
-    runner: 'life-automation',
-    args: ['--job', 'media-hunt', '--apply'],
-    intervals: [{ hour: 21, minute: 20 }],
-    logFile: 'media-hunt.log',
-  },
-  {
-    key: 'mediaNightly',
-    label: 'com.mandonothing.personal-life.media-nightly',
-    runner: 'life-automation',
-    args: ['--job', 'media-nightly', '--apply'],
-    intervals: [{ hour: 22, minute: 40 }],
-    logFile: 'media-nightly.log',
-  },
-  {
-    key: 'pansouAudit',
-    label: 'com.mandonothing.personal-life.pansou-audit',
-    runner: 'life-automation',
-    args: ['--job', 'pansou-audit', '--apply'],
-    intervals: [{ weekday: 1, hour: 9, minute: 23 }],
-    logFile: 'pansou-audit.log',
   },
 ];
 
@@ -908,7 +876,7 @@ async function main() {
       automate = { warning: e instanceof Error ? e.message : String(e) };
     }
 
-    // Install & load all 8 PersonalLife scheduled LaunchAgents (replaces all remaining Hermes life crons!)
+    // 影音任务由 Hermes 独立调度，重装 PersonalLife 时只注册生活任务。
     for (const job of PERSONAL_SCHEDULED_JOBS) {
       const plistPath = join(launchAgentsDir, `${job.label}.plist`);
       const runnerPath = job.runner === 'life-sync' ? lifeSyncRunnerPath : lifeAutoRunnerPath;
@@ -968,7 +936,9 @@ async function main() {
   console.log(JSON.stringify(receipt, null, 2));
 }
 
-main().catch(err => {
-  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}
