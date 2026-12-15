@@ -223,7 +223,7 @@ export HOME="\${HOME:-${home}}"
 export MDN_PERSONAL_HOME="\${MDN_PERSONAL_HOME:-${homeDir}}"
 export PERSONAL_GATEWAY_URL="\${PERSONAL_GATEWAY_URL:-${publicUrl}}"
 export MDN_COMPANY_HOME="\${MDN_COMPANY_HOME:-$HOME/.mdn-company}"
-export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-http://127.0.0.1:4780}"
+${scriptRelPath === 'sync/sync-personal-life.mjs' ? 'export MDN_WECHAT_SHARED_ONLY=1\n' : ''}export MDN_GATEWAY_URL="\${MDN_GATEWAY_URL:-http://127.0.0.1:4780}"
 export GOOGLE_WORKSPACE_CLI_KEYRING_BACKEND=file
 export LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1
 export LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1

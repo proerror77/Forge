@@ -147,6 +147,7 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup 
     assert.equal(existsSync(applied.runnerDst), true);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'collect-comm-intake.mjs')), true);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-fts-fallback.mjs')), true);
+    assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-backfill.mjs')), true);
 
     // P1-4: Verify backup dir is 0o700, backup file is 0o600 and matches prior plist verbatim
     assert.ok(applied.backupPath, 'Expected backupPath to be returned when overwriting existing plist');

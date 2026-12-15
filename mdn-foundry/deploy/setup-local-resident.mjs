@@ -1412,6 +1412,7 @@ async function main() {
   const runtimeCommIntakeDst = join(runtimeSyncDir, 'collect-comm-intake.mjs');
   const runtimeUnifiedBusDst = join(runtimeSyncDir, 'unified-channel-bus.mjs');
   const runtimeWechatFtsDst = join(runtimeSyncDir, 'wechat-fts-fallback.mjs');
+  const runtimeWechatBackfillDst = join(runtimeSyncDir, 'wechat-backfill.mjs');
   const runtimeScheduleSyncDst = join(runtimeSyncDir, 'sync-schedules.mjs');
   const runtimeOrganizationNamesDst = join(runtimeSyncDir, 'organization-names.mjs');
   const runtimeCommIntakeRunnerDst = join(runtimeDir, 'run-comm-intake.sh');
@@ -1433,6 +1434,7 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'unified-channel-bus.mjs'), runtimeUnifiedBusDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'wechat-backfill.mjs'), runtimeWechatBackfillDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-schedules.mjs'), runtimeScheduleSyncDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'schedule-identity.mjs'), join(runtimeSyncDir, 'schedule-identity.mjs'));
@@ -1454,6 +1456,7 @@ async function main() {
   await chmod(runtimeCommIntakeDst, 0o700);
   await chmod(runtimeUnifiedBusDst, 0o644);
   await chmod(runtimeWechatFtsDst, 0o644);
+  await chmod(runtimeWechatBackfillDst, 0o700);
   await chmod(runtimeScheduleSyncDst, 0o700);
   await chmod(runtimeOrganizationNamesDst, 0o644);
 
@@ -1493,6 +1496,7 @@ async function main() {
   assertNoTempWorktreeRef('runtime/sync/collect-comm-intake.mjs', await readFile(runtimeCommIntakeDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/unified-channel-bus.mjs', await readFile(runtimeUnifiedBusDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/wechat-fts-fallback.mjs', await readFile(runtimeWechatFtsDst, 'utf8'));
+  assertNoTempWorktreeRef('runtime/sync/wechat-backfill.mjs', await readFile(runtimeWechatBackfillDst, 'utf8'));
   assertNoTempWorktreeRef('runtime/sync/sync-schedules.mjs', await readFile(runtimeScheduleSyncDst, 'utf8'));
 
   // 5. Load Foundry 0.10.0 engine helpers and start/reuse persistent PostgreSQL 17 container

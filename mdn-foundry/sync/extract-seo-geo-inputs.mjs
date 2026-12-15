@@ -379,6 +379,30 @@ export function evaluateHreflangReciprocity(crawlResultsByUrl) {
   return reciprocityByUrl;
 }
 
+// Both artifacts are deployed standalone. Keep the WebPage identity rule identical
+// in the extractor and the installation (covered by a cross-artifact regression).
+// Registration stamps recordedAt. A crawler fallback must never displace a registered
+// page, even if the fallback has fresher observations. Keep historical refs intact.
+export function canonicalWebPages(rows) {
+  const winners = new Map();
+  const key = row => {
+    const p = row.properties ?? row;
+    const raw = p.url;
+    if (!raw) return row;
+    try { return new URL(raw).href; } catch { return row; }
+  };
+  const rank = row => {
+    const p = row.properties ?? row;
+    return [p.recordedAt || '~', row.ref?.id ?? p.id].join('|');
+  };
+  for (const row of rows) {
+    const url = key(row);
+    const prior = winners.get(url);
+    if (!prior || rank(row) < rank(prior)) winners.set(url, row);
+  }
+  return [...winners.values()];
+}
+
 export function deriveFallbackPageMeta(urlStr) {
   const parsed = new URL(urlStr);
   const path = parsed.pathname || '/';
@@ -388,7 +412,10 @@ export function deriveFallbackPageMeta(urlStr) {
   const slug = cleanPath === '/'
     ? 'home'
     : cleanPath.replace(/^\/+|\/+$/g, '').replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase();
-  const id = `page-${locale}-${slug}`;
+  // Match the established registration IDs for the guides and practice index.
+  const registeredSlug = /^\/practice\/?$/.test(cleanPath) ? 'practice-index'
+    : cleanPath.startsWith('/guides/') ? slug.replace(/^guides-/, 'guide-') : slug;
+  const id = `page-${locale}-${registeredSlug}`;
   let pageRole = 'p2_vertical';
   let contentIdentity = 'architecture_guide';
   if (cleanPath === '/') {
@@ -451,13 +478,14 @@ async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeou
       throw new Error(`Read-only query ${type} failed: HTTP ${res.status}`);
     }
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
-    items.push(...batch);
+    if (!Array.isArray(data.items)) throw new Error(`Malformed ${type} snapshot`);
+    items.push(...data.items);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (!next) return items;
+    if (next === cursor || !data.items.length) throw new Error(`Incomplete ${type} snapshot`);
     cursor = next;
   }
-  return items;
+  throw new Error(`Pagination limit reached for ${type}`);
 }
 
 async function mapWithConcurrency(items, concurrency, fn) {
@@ -486,6 +514,7 @@ export function siteCrawlIndexStatus(res) {
 export async function crawlSiteInventory({
   siteUrl = DEFAULT_SITE_URL,
   existingWebPages = [],
+  registeredOnly = false,
   previousRowsById = null,
   previousCsvPath = null,
   concurrency = DEFAULT_CONCURRENCY,
@@ -514,7 +543,7 @@ export async function crawlSiteInventory({
 
   const pageByUrl = new Map();
   const pageByPath = new Map();
-  for (const row of existingWebPages) {
+  for (const row of canonicalWebPages(existingWebPages)) {
     const p = row?.properties ?? row;
     if (!p?.url) continue;
     pageByUrl.set(p.url, p);
@@ -580,9 +609,16 @@ export async function crawlSiteInventory({
   let canonicalOkCount = 0;
   let hreflangOkCount = 0;
   let errorCount = 0;
+  const pendingRegistration = [];
 
   for (const res of crawledResults) {
     const parsed = new URL(res.url);
+    // Discovery is not registration. Hold new sitemap pages outside both the
+    // snapshot and the time series until RegisterWebPage has assigned their ID.
+    if (registeredOnly && !pageByUrl.has(res.url)) {
+      pendingRegistration.push(parsed.pathname);
+      continue;
+    }
     const existing = pageByUrl.get(res.url) ?? pageByPath.get(parsed.pathname);
     const meta = existing ?? deriveFallbackPageMeta(res.url);
     const hreflangOk = hreflangOkByUrl.get(res.url) ?? false;
@@ -660,6 +696,7 @@ export async function crawlSiteInventory({
     tspPoints,
     stats: {
       totalUrls: targetUrls.length,
+      pendingRegistration,
       sitemapCount: sitemapUrls.length,
       http200Count,
       canonicalOkCount,
@@ -1190,6 +1227,7 @@ export async function extractGscSync({
   websiteRepoDir = DEFAULT_WEBSITE_REPO_DIR,
   siteUrl = null,
   existingWebPages = [],
+  registeredOnly = false,
   sitemapUrls = [],
   gscConfigOverride = null,
   tokenResolver = resolveGscAccessToken,
@@ -1317,7 +1355,7 @@ export async function extractGscSync({
   const siteOrigin = new URL(gscConfig.siteUrl).origin;
   const pageByUrl = new Map();
   const pageByPath = new Map();
-  for (const row of existingWebPages) {
+  for (const row of canonicalWebPages(existingWebPages)) {
     const p = row?.properties ?? row;
     if (!p?.url) continue;
     pageByUrl.set(p.url, p);
@@ -1353,11 +1391,18 @@ export async function extractGscSync({
   const inspectionTargetUrls = [];
   const rowDescriptors = [];
   const canonicalReservedIds = new Set();
+  const pendingRegistration = [];
+  let unregisteredLeakedUrls = 0;
 
   for (const cleanUrl of sortedCleanUrls) {
     const { parsed, rawUrls } = cleanUrlMap.get(cleanUrl);
     const sameOrigin = parsed.origin === siteOrigin;
     const inSitemap = sameOrigin && !isHyperframesPath(parsed.pathname) && (sitemapSet.size > 0 ? sitemapSet.has(cleanUrl) : pageByUrl.has(cleanUrl));
+    if (registeredOnly && (!sameOrigin || !pageByUrl.has(cleanUrl))) {
+      if (inSitemap) pendingRegistration.push(parsed.pathname);
+      else unregisteredLeakedUrls += 1;
+      continue;
+    }
     const existing = sameOrigin ? (pageByUrl.get(cleanUrl) ?? pageByPath.get(parsed.pathname)) : null;
     const baseMeta = existing ?? deriveFallbackPageMeta(cleanUrl);
     const meta = sameOrigin
@@ -1405,7 +1450,6 @@ export async function extractGscSync({
   const tspPoints = [];
   const emittedIds = new Set();
   const nonCanonicalTakenIds = new Set(canonicalReservedIds);
-  let unregisteredLeakedUrls = 0;
   let inspectedIndexedCount = 0;
   let inspectedNonIndexedCount = 0;
   let withLastCrawlAtCount = 0;
@@ -1567,6 +1611,7 @@ export async function extractGscSync({
       measuredPages7d: metrics7dByUrl.size,
       measuredPages28d: metrics28dByUrl.size,
       unregisteredLeakedUrls,
+      pendingRegistration,
     },
     urlInspection: urlInspectionSummary,
   };
@@ -3755,9 +3800,15 @@ export async function extractSeoGeoInputs(options = {}) {
     }
   } else if (!options.skipGateway) {
     gatewayReadStatus = 'no_token';
-    gatewayWarning = 'No operator token resolved; proceeding with sitemap-only extraction';
+    gatewayWarning = 'No operator token resolved';
   }
 
+  // A failed parallel read (even Evidence) discards the entire snapshot. Never
+  // replace valid CSVs or trigger scheduled ingestion with invented fallback IDs.
+  const writingPageSnapshots = !options.skipCrawl || !options.skipGsc;
+  if (writingPageSnapshots && (gatewayReadStatus !== 'ok' || !existingWebPages.length)) {
+    throw new Error(`SEO extraction requires a complete WebPage registry: ${gatewayWarning ?? 'empty registry'}`);
+  }
   const dryRun = Boolean(options.dryRun);
   const ingestTsp = options.ingestTsp !== false;
   const triggerPipelines = options.triggerPipelines !== false;
@@ -3773,6 +3824,7 @@ export async function extractSeoGeoInputs(options = {}) {
     : await crawlSiteInventory({
         siteUrl,
         existingWebPages,
+        registeredOnly: true,
         previousCsvPath: siteCrawlPath,
         concurrency,
         timeoutMs,
@@ -3809,6 +3861,7 @@ export async function extractSeoGeoInputs(options = {}) {
         websiteRepoDir,
         siteUrl: options.siteUrl,
         existingWebPages,
+        registeredOnly: true,
         sitemapUrls: crawlResult.sitemapUrls,
         gscConfigOverride: options.gscConfigOverride,
         tokenResolver: cachedGscTokenResolver,

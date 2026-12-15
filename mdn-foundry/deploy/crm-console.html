@@ -365,8 +365,23 @@ function renderApprovals() {
 
   if (!STATE.reviewerAuthenticated) {
     html += `<div class="card"><div class="empty">当前仅以 Operator 身份登录，未加载待审阅 Scenario 列表。如需审阅或批准 Scenario，请点击上方「配置凭证」补充 Reviewer Token。</div></div>`;
+  } else if (STATE.unavailableReviewIds?.length) {
+    html += `<div class="card"><div class="pill pill-amber">以下提议详情暂不可用，已暂停处理，请稍后刷新</div>
+      <p>${STATE.unavailableReviewIds.map(id => esc(id)).join('、')}</p></div>`;
   } else if (reviews.length === 0 && dispatches.length === 0) {
     html += `<div class="card"><div class="empty">当前待审阅 Scenario 与待发邮件队列已清空，Machinery 正在后台持续监控外联与商机节奏。</div></div>`;
+  }
+
+  const watch = STATE.approvalWatch;
+  if (STATE.reviewerAuthenticated && watch) {
+    const labels = { missing_card: '缺卡片回执', remind_reviewer: '距截止不足 8 小时',
+      escalate_owner: '负责人升级，剩余不足 2 小时', past_deadline: '已超时待核',
+      proposal_stalled: '提议生成延迟', expired_review: '已过期，仅供复核' };
+    const stale = Date.now() - Date.parse(watch.checkedAt) > 30 * 60000;
+    html += `<div class="card"><details><summary>审批值班 · 近七天过期 ${esc(String(watch.counts.expired7d))} 条 · 其中卡片有回执 ${esc(String(watch.counts.expiredWithCard7d))} 条 · ${stale ? '监测已滞后' : esc(new Date(watch.checkedAt).toLocaleString('zh-CN'))}</summary>
+      <p>过期记录不自动重发。需要继续跟进时先核对最新业务状态，再提交新提议供人工审批。</p>
+      ${watch.items.map(item => `<p>${esc(labels[item.reason] || item.reason)} · ${esc(item.assignedTo)} · ${esc(item.workflow)} · ${esc(new Date(item.deadline).toLocaleString('zh-CN'))} · ${item.hasCard ? '卡片有回执' : '卡片未确认'} · ${esc(item.id)}</p>`).join('')}
+    </details></div>`;
   }
 
   reviews.forEach((rv, i) => {

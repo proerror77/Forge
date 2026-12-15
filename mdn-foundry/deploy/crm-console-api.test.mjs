@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -21,7 +21,7 @@ function loadExpress() {
 const OP_TOKEN = 'test_operator_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const REV_TOKEN = 'test_reviewer_token_bbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } = {}) {
+async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pageResponse, unavailableId, gatewayResponse } = {}) {
   const express = loadExpress();
   const homeDir = mkdtempSync(join(tmpdir(), 'mdn-crm-api-test-'));
   const gatewayCalls = [];
@@ -32,12 +32,17 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } =
     const body = init.body ? JSON.parse(init.body) : undefined;
     gatewayCalls.push({ path: parsed.pathname, authHeader, body });
 
+    if (gatewayResponse) {
+      const reply = await gatewayResponse(parsed.pathname, body, authHeader);
+      return Response.json(reply);
+    }
     let responseData = { items: [] };
     if (parsed.pathname === '/ontology/services/pending_scenario_reviews') {
-      responseData = { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
+      responseData = pageResponse ? pageResponse(body.page) : { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
     } else if (parsed.pathname === '/ontology/services/inspect_scenario_review') {
+      if (unavailableId === body.id) throw new Error("unavailable");
       responseData = {
-        id: 'sc-1',
+        id: body.id,
         name: 'Test Proposal',
         revision: 1,
         snapshot: 'snap-1',
@@ -90,7 +95,7 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN } =
   return {
     port,
     baseUrl: `http://127.0.0.1:${port}`,
-    gatewayCalls,
+    gatewayCalls, homeDir,
     async close() {
       server.closeAllConnections?.();
       await new Promise(r => server.close(r));
@@ -295,4 +300,140 @@ test('Fail-closed misconfiguration: identical operator and reviewer tokens refus
     body: JSON.stringify({ scenarioId: 'sc-1', mode: 'merge_only' }),
   });
   assert.equal(res.status, 403);
+});
+
+test('审批台读取后续页，按提议去重，仅双身份展示审批值班', async t => {
+  const h = await startCrmTestServer({ pageResponse: page => page === 1 ?
+    { items: [{ id: 'one' }], nextPage: 2 } : { items: [{ id: 'one' }, { id: 'two' }] } });
+  t.after(() => h.close());
+  mkdirSync(join(h.homeDir, 'state'), { recursive: true });
+  writeFileSync(join(h.homeDir, 'state/crm-approval-watch.json'), JSON.stringify({
+    checkedAt: new Date(), counts: { expired7d: 1 }, records: {
+      run: { id: 'run', state: 'expired', updated: new Date(), reason: 'expired_review', privateData: 'secret' },
+    },
+  }));
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN };
+  const load = () => fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+  assert.equal((await load()).approvalWatch, null);
+  headers['X-Reviewer-Authorization'] = 'Bearer ' + REV_TOKEN;
+  const data = await load();
+  assert.deepEqual(data.pendingReviews.map(x => x.id), ['one', 'two']);
+  assert.equal(data.approvalWatch.items.length, 1);
+  assert.equal(data.approvalWatch.items[0].privateData, undefined);
+});
+
+test('分页游标异常不伪装成零个待审批', async t => {
+  const h = await startCrmTestServer({ pageResponse: () => ({ items: [], nextPage: 1 }) });
+  t.after(() => h.close());
+  const r = await fetch(h.baseUrl + '/api/crm/dashboard', { headers: {
+    Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
+  } });
+  assert.equal(r.status, 500);
+});
+
+test('单条提议详情不可用时仅展示其 ID，不提供操作，其他审批仍可用', async t => {
+  const h = await startCrmTestServer({ pageResponse: () => ({ items: [{ id: 'missing' }, { id: 'ok' }] }),
+    unavailableId: 'missing' });
+  t.after(() => h.close());
+  const res = await fetch(h.baseUrl + '/api/crm/dashboard', { headers: {
+    Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
+  } });
+  const data = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(data.summary.pendingReviews, 2);
+  assert.deepEqual(data.unavailableReviewIds, ['missing']);
+  assert.deepEqual(data.pendingReviews.map(x => x.id), ['ok']);
+});
+
+const acceptance = {
+  scenarioId: 'sc-acceptance', revision: 6, snapshot: 'e'.repeat(64), messageId: 'om_acceptance',
+  expectedWorkItemId: 'wi-crm-acceptance-1215', operatorId: 'ou_test_owner', mode: 'merge_only',
+};
+function internalReview() {
+  const { scenarioId: id, expectedWorkItemId: workId, snapshot, revision } = acceptance;
+  const work = { type: 'WorkItem', id: workId };
+  const after = { id: workId, sourceId: id, sourceSystem: 'internal_test', status: 'done' };
+  const link = (type, target, key) => ({
+    type, from: work, to: { type: target, id: key }, removed: false, conflict: false,
+  });
+  return { id, revision, snapshot, conflicts: false,
+    objects: [{ ref: work, before: null, after, conflict: false }],
+    links: [link('WorkItemProject', 'Project', 'proj-foundry-integration-acceptance'),
+      link('WorkItemOwnerPerson', 'Person', 'person-sonic')] };
+}
+
+async function internalServer(t, gatewayResponse) {
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  const { operatorId, ...rest } = acceptance;
+  mkdirSync(join(h.homeDir, 'state'), { recursive: true });
+  writeFileSync(join(h.homeDir, 'state', 'feishu-review-cards.json'), JSON.stringify({
+    pushed: { 'sc-acceptance:rev6': { ...rest, recipientOpenId: operatorId } },
+  }));
+  const post = (overrides = {}, headers = {}) => fetch(h.baseUrl + '/api/crm/approve-and-send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + OP_TOKEN,
+      'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN, ...headers },
+    body: JSON.stringify({ ...acceptance, ...overrides }),
+  });
+  return { ...h, post };
+}
+
+test('Internal merge validates pinned graph, retries a lost response with one receipt and verifies the operator readback', async t => {
+  const diff = internalReview();
+  let lost = true;
+  let wrong = true;
+  const h = await internalServer(t, (path, body) => {
+    if (path.endsWith('inspect_scenario_review')) return diff;
+    if (path === '/ontology/actions') {
+      if (lost) { lost = false; throw new Error('response lost'); }
+      return { type: 'OntologyScenario', id: diff.id };
+    }
+    if (path.endsWith('read_object')) {
+      const row = diff.objects[0];
+      const properties = wrong ? { ...row.after, sourceId: 'unrelated' } : row.after;
+      wrong = false;
+      return { ref: row.ref, properties };
+    }
+    throw new Error('unexpected path');
+  });
+  assert.equal((await h.post()).status, 500);
+  assert.equal((await h.post()).status, 502);
+  const result = await (await h.post()).json();
+  assert.equal(result.status, 'ok');
+  assert.equal(result.verifiedWorkItemId, acceptance.expectedWorkItemId);
+  assert.equal(h.gatewayCalls.filter(c => c.path.endsWith('inspect_scenario_review')).length, 1);
+  for (const c of h.gatewayCalls) {
+    assert.equal(c.authHeader, 'Bearer ' + (c.path.endsWith('read_object') ? OP_TOKEN : REV_TOKEN));
+    if (c.path === '/ontology/actions') {
+      assert.equal(c.body.action, 'ApproveAndMergeScenarioReview');
+      assert.equal(c.body.requestId, result.requestId);
+      assert.deepEqual(c.body.input, { id: diff.id, snapshot: diff.snapshot, revision: diff.revision });
+    }
+  }
+});
+
+test('Internal approval rejects wrong identity, message, revision, scope and missing IDs before dispatch', async t => {
+  let diff;
+  const h = await internalServer(t, () => diff);
+  assert.equal((await h.post({}, { Authorization: 'Bearer ' + REV_TOKEN })).status, 403);
+  for (const bad of [{ mode: 'send' }, { dispatchId: 'x' }, { editedPayload: {} }, { expectedWorkItemId: 'bad' },
+    { snapshot: 'f'.repeat(64) }, { revision: 7 }, { operatorId: 'ou_other' }, { messageId: 'om_other' }]) {
+    assert.ok((await h.post(bad)).status >= 400);
+  }
+  assert.equal(h.gatewayCalls.length, 0);
+  diff = internalReview();
+  assert.equal((await h.post({ expectedWorkItemId: undefined, mode: 'send', dispatchId: 'disp' })).status, 409);
+  for (const mutate of [
+    d => d.objects.push({ ref: { type: 'ExternalDispatch' } }),
+    d => d.links[0].to.id = 'other-project', d => d.links[1].to.id = 'other-owner',
+    d => d.links[1].removed = true, d => d.objects[0].after.sourceSystem = 'feishu_task',
+    d => d.objects[0].after.sourceId = 'other', d => d.conflicts = true,
+    d => d.snapshot = 'b'.repeat(64), d => d.revision++,
+  ]) {
+    diff = internalReview();
+    mutate(diff);
+    assert.equal((await h.post()).status, 409);
+  }
+  assert.ok(h.gatewayCalls.every(c => c.path.endsWith('inspect_scenario_review')));
 });

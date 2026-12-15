@@ -53,6 +53,16 @@ STEP_FAILURES=()
 STEP_STATUS_LOG="$MDN_COMPANY_HOME/state/channel-extract-last-run.json"
 mkdir -p "$MDN_COMPANY_HOME/state"
 
+write_failure_summary() {
+  local FINISHED_AT FAILED_CSV
+  FINISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  FAILED_CSV="$(IFS=,; echo "${STEP_FAILURES[*]}")"
+  printf '{"status":"partial_failure","finishedAt":"%s","failedSteps":"%s"}\n' \
+    "$FINISHED_AT" "$FAILED_CSV" > "$STEP_STATUS_LOG"
+  printf '{"event":"channel_extract_completed_with_failures","finishedAt":"%s","failedSteps":"%s"}\n' \
+    "$FINISHED_AT" "$FAILED_CSV" >&2
+}
+
 run_step() {
   local step_name="$1"
   shift
@@ -68,6 +78,12 @@ run_step() {
     return "$rc"
   fi
 }
+
+# 审批监测独立于采集结果。采用安装的只读查询，不向客户发送消息。
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/crm-approval-watch.mjs" ]]; then
+  run_step "crm_approval_watch" \
+    "$NODE_BIN" --env-file="$MDN_COMPANY_HOME/env" "$MDN_COMPANY_HOME/runtime/sync/crm-approval-watch.mjs" --apply || true
+fi
 
 # 0. Dynamic Feishu task completion check (defaults to all_linked open feishu_task WorkItems;
 #    honors optional feishu-task-inbound-allowlist.json mode/disabled); Foundry D1 owns schedule & Action.
@@ -87,8 +103,19 @@ if [[ -r "$CALENDAR_MARKER" ]]; then
   IFS= read -r MDN_PERSONAL_CALENDAR_SINCE < "$CALENDAR_MARKER"
   export MDN_PERSONAL_CALENDAR_SINCE
 fi
-run_step "extract_pipeline_inputs" \
+# Only hosts with the local daemon adapter restrict WeChat to its existing cache.
+extract_inputs() {
+  local adapter="$MDN_COMPANY_HOME/runtime/wx-collector-daemon-only"
+  if [[ -x "$adapter" ]]; then
+    local -x MDN_WECHAT_FTS_CACHE_ONLY=1 MDN_WX_BIN="$adapter"
+  fi
   "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-pipeline-inputs.mjs" --window-hours 72 "$@"
+}
+run_step "extract_pipeline_inputs" extract_inputs "$@" || {
+  rc=$?
+  write_failure_summary
+  exit "$rc"
+}
 
 # 2. Cross-Ontology Business Commitment Bridge (PersonalLife WORK/collateral promises -> MDNCompany)
 if [[ -f "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" ]]; then
@@ -146,15 +173,9 @@ if (( NOW_EPOCH - LAST_EPOCH >= 10800 )); then
   fi
 fi
 
-# Record structured run summary and surface non-zero exit if any non-fatal sub-step failed
-FINISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 if (( ${#STEP_FAILURES[@]} > 0 )); then
-  FAILED_CSV="$(IFS=,; echo "${STEP_FAILURES[*]}")"
-  printf '{"status":"partial_failure","finishedAt":"%s","failedSteps":"%s"}\n' \
-    "$FINISHED_AT" "$FAILED_CSV" > "$STEP_STATUS_LOG"
-  printf '{"event":"channel_extract_completed_with_failures","finishedAt":"%s","failedSteps":"%s"}\n' \
-    "$FINISHED_AT" "$FAILED_CSV" >&2
+  write_failure_summary
   exit 1
-else
-  printf '{"status":"ok","finishedAt":"%s","failedSteps":""}\n' "$FINISHED_AT" > "$STEP_STATUS_LOG"
 fi
+FINISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+printf '{"status":"ok","finishedAt":"%s","failedSteps":""}\n' "$FINISHED_AT" > "$STEP_STATUS_LOG"

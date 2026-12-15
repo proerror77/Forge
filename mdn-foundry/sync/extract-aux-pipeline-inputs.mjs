@@ -141,25 +141,40 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   });
   const dryRun = Boolean(opts.dryRun);
 
+  // Share one budget across pagination and all allowlist identity checks.
+  const workItemBudget = AbortSignal.timeout(120_000);
   const query = async (where, limit = 100) => {
     const items = [];
+    const seen = new Set();
     let cursor;
     for (let page = 0; page < 20; page += 1) {
+      workItemBudget.throwIfAborted();
+      const signal = AbortSignal.any([workItemBudget, AbortSignal.timeout(35_000)]);
       const r = await fetchImpl(`${gatewayUrl}/ontology/query`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: { type: 'WorkItem', where, limit, ...(cursor ? { cursor } : {}) } }),
-        signal: AbortSignal.timeout(8000),
+        signal,
       });
       if (!r.ok) throw new Error('Foundry WorkItem read failed');
       const data = await r.json();
-      const batch = Array.isArray(data.items) ? data.items : [];
+      signal.throwIfAborted();
+      if (!Array.isArray(data?.items)) throw new Error('Foundry WorkItem read missing items');
+      const batch = data.items;
       items.push(...batch);
       const next = data.nextCursor ?? data.cursor;
-      if (!next || next === cursor || batch.length < limit) break;
+      // A short page can still have a duplicate binding on the next page.
+      if (next == null || next === '') {
+        if (data.hasMore || data.has_more) throw new Error('Foundry WorkItem read missing cursor');
+        return items;
+      }
+      if (typeof next !== 'string' || !next.trim() || !batch.length || seen.has(next)) {
+        throw new Error('Foundry WorkItem read incomplete pagination');
+      }
+      seen.add(next);
       cursor = next;
     }
-    return items;
+    throw new Error('Foundry WorkItem read exceeded pagination limit');
   };
 
   const candidates = [];

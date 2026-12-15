@@ -44,6 +44,7 @@ const RUNTIME_SYNC_FILES = Object.freeze([
   { name: 'extract-pipeline-inputs.mjs', mode: 0o600 },
   { name: 'collect-comm-intake.mjs', mode: 0o700 },
   { name: 'wechat-fts-fallback.mjs', mode: 0o644 },
+  { name: 'wechat-backfill.mjs', mode: 0o700 },
   { name: 'unified-channel-bus.mjs', mode: 0o644 },
   { name: 'organization-names.mjs', mode: 0o644 },
   { name: 'pii-sanitizer.mjs', mode: 0o644 },

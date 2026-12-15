@@ -8,7 +8,7 @@
  *   - Zero dual-identity collapse: operator and reviewer credentials are strictly separated;
  *     the API never injects revToken on behalf of an unauthenticated or operator-only caller.
  */
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -224,7 +224,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return { verifiedOpToken, verifiedRevToken };
   }
 
-  async function gw(path, body, callerToken) {
+  async function gw(path, body, callerToken, timeout = 30_000) {
     if (!callerToken) {
       const err = new Error('Missing verified caller token for gateway call');
       err.httpStatus = 401;
@@ -237,7 +237,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeout),
     });
     const text = await res.text();
     let data = null;
@@ -299,6 +299,28 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
   });
 
+  async function pendingScenariosFor(reviewerToken) {
+    const reviews = new Map();
+    for (let page = 1; ; page++) {
+      const result = await gw('/ontology/services/pending_scenario_reviews', { page }, reviewerToken);
+      if (!Array.isArray(result?.items)) throw new Error('Invalid pending reviews response');
+      for (const review of result.items) reviews.set(review.id, review);
+      if (result.nextPage == null) return { items: [...reviews.values()] };
+      if (result.nextPage !== page + 1 || page >= 1000) throw new Error('Invalid pending reviews cursor');
+    }
+  }
+
+  function approvalWatch() {
+    const path = join(homeDir, 'state', 'crm-approval-watch.json');
+    if (!existsSync(path)) return null;
+    const watch = JSON.parse(readFileSync(path, 'utf8'));
+    const items = Object.values(watch.records).filter(item => item.reason && (
+      item.state !== 'expired' || Date.parse(item.updated) >= Date.now() - 7 * 86400000
+    )).map(({ id, workflow, assignedTo, reason, deadline, hasCard }) =>
+      ({ id, workflow, assignedTo, reason, deadline, hasCard }));
+    return { checkedAt: watch.checkedAt, items, counts: watch.counts };
+  }
+
   app.get('/api/crm/dashboard', async (req, res) => {
     const verifiedOpToken = requireOperatorAuth(req, res);
     if (!verifiedOpToken) return;
@@ -319,7 +341,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         notifsRes,
       ] = await Promise.all([
         reviewerAuth.token
-          ? gw('/ontology/services/pending_scenario_reviews', { page: 1 }, reviewerAuth.token).catch(() => ({ items: [] }))
+          ? pendingScenariosFor(reviewerAuth.token)
           : Promise.resolve({ items: [] }),
         gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
@@ -337,13 +359,14 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
 
       // Enrich pending Scenarios ONLY when caller explicitly supplied a verified reviewer credential
       const enrichedReviews = [];
+      const unavailableReviewIds = [];
       if (reviewerAuth.token) {
         for (const sc of pendingScenarios.items ?? []) {
-          let diff = null;
-          try {
-            diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token);
-          } catch {
-            diff = null;
+          const diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token)
+            .catch(() => null);
+          if (!diff || diff.id !== sc.id || !Array.isArray(diff.objects) || !diff.snapshot || !diff.revision) {
+            unavailableReviewIds.push(sc.id);
+            continue;
           }
           const stagedObjects = (diff?.objects ?? []).map(o => {
             const objType = o.ref?.type ?? o.type;
@@ -449,7 +472,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         generatedAt: new Date().toISOString(),
         reviewerAuthenticated: Boolean(reviewerAuth.token),
         summary: {
-          pendingReviews: enrichedReviews.length,
+          pendingReviews: enrichedReviews.length + unavailableReviewIds.length,
           pendingDispatches: pendingDispatches.length,
           activeClientSalesOpps: opportunitiesByTrack.client_sales.length,
           activePartnerOpps: opportunitiesByTrack.partner_ecosystem.length,
@@ -460,7 +483,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           machineryReviews: (reviewsRes.items ?? []).length,
           unreadNotifications: (notifsRes.items ?? []).length,
         },
+        approvalWatch: reviewerAuth.token ? approvalWatch() : null,
         pendingReviews: enrichedReviews,
+        unavailableReviewIds,
         pendingDispatches,
         recentDispatches,
         opportunitiesByTrack,
@@ -502,6 +527,66 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
   });
 
+  // Only a pre-bound internal card may use this path. The review action atomically
+  // checks the snapshot and the author's persisted, effect-free merge grant.
+  async function mergeInternalCard(body, auth, res) {
+    const { scenarioId: id, revision, snapshot, expectedWorkItemId: workId, messageId, operatorId } = body;
+    if (body.mode !== 'merge_only' || body.dispatchId != null || body.editedOperation != null ||
+        body.editedConnector != null || body.editedPayload != null ||
+        typeof id !== 'string' || !id || !Number.isSafeInteger(revision) || revision < 1 ||
+        typeof snapshot !== 'string' || !/^[a-f0-9]{64}$/.test(snapshot) ||
+        typeof workId !== 'string' || !/^wi-crm-acceptance-[a-z0-9-]+$/i.test(workId) ||
+        typeof messageId !== 'string' || !/^om_[A-Za-z0-9]+$/.test(messageId) ||
+        typeof operatorId !== 'string' || !operatorId || (owner && owner !== operatorId)) {
+      return res.status(400).json({ error: 'Invalid internal approval' });
+    }
+    const stateDir = join(homeDir, 'state');
+    const card = JSON.parse(readFileSync(join(stateDir, 'feishu-review-cards.json'), 'utf8'))
+      .pushed?.[id + ':rev' + revision];
+    if (!card || card.mode !== 'merge_only' || card.dispatchId != null ||
+        card.scenarioId !== id || card.revision !== revision || card.snapshot !== snapshot ||
+        card.messageId !== messageId || card.recipientOpenId !== operatorId ||
+        card.expectedWorkItemId !== workId || (card.outcome && card.outcome !== 'approved')) {
+      return res.status(403).json({ error: 'Internal card binding mismatch' });
+    }
+    const requestId = 'crm-merge-' + createHash('sha256')
+      .update(JSON.stringify([id, revision, snapshot, workId, messageId, operatorId])).digest('hex');
+    const input = { id, revision, snapshot };
+    const workItem = { type: 'WorkItem', id: workId };
+    const matches = p => p?.id === workId && p.status === 'done' && p.sourceSystem === 'internal_test' && p.sourceId === id;
+    // Inspect is only available while open. Persist the exact validated intent
+    // BEFORE the call so a lost response can replay the same Foundry receipt.
+    const intent = join(stateDir, requestId + '.intent');
+    if (!existsSync(intent)) {
+      const diff = await gw('/ontology/services/inspect_scenario_review', { id }, auth.verifiedRevToken, 60_000);
+      const row = diff?.objects?.[0];
+      const hasLink = (type, target, key) => diff.links.some(l =>
+        l.type === type && l.from?.id === workId && l.from.type === 'WorkItem' &&
+        l.to?.type === target && l.to.id === key && l.removed === false && l.conflict === false);
+      if (diff?.id !== id || diff.revision !== revision || diff.snapshot !== snapshot ||
+          diff.conflicts !== false || diff.evidenceChanged || !Array.isArray(diff.objects) || diff.objects.length !== 1 ||
+          row?.ref?.type !== 'WorkItem' || row.ref.id !== workId || row.before !== null || row.conflict !== false ||
+          !matches(row.after) || !Array.isArray(diff.links) || diff.links.length !== 2 ||
+          !hasLink('WorkItemOwnerPerson', 'Person', 'person-sonic') ||
+          !hasLink('WorkItemProject', 'Project', 'proj-foundry-integration-acceptance')) {
+        return res.status(409).json({ error: 'Internal review changed or out of scope' });
+      }
+      writeFileSync(intent, requestId, { mode: 0o600 });
+    }
+    if (readFileSync(intent, 'utf8') !== requestId) throw new Error('Internal review intent unavailable');
+    const result = await gw('/ontology/actions', {
+      action: 'ApproveAndMergeScenarioReview', input, requestId,
+    }, auth.verifiedRevToken, 60_000);
+    if (result?.type !== 'OntologyScenario' || result.id !== id) {
+      return res.status(502).json({ error: 'Merge receipt unconfirmed' });
+    }
+    const live = await gw('/ontology/services/read_object', { object: workItem }, auth.verifiedOpToken, 60_000);
+    if (live?.ref?.type !== 'WorkItem' || live.ref.id !== workId || !matches(live.properties)) {
+      return res.status(502).json({ error: 'Merged work item unconfirmed' });
+    }
+    return res.json({ status: 'ok', mode: 'merge_only', verifiedWorkItemId: workId, requestId });
+  }
+
   app.post('/api/crm/approve-and-send', async (req, res) => {
     const {
       scenarioId,
@@ -515,8 +600,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       note = 'Approved via Unified CRM Console',
     } = req.body ?? {};
 
-    const needReviewer = Boolean(scenarioId) || !dispatchId;
-    const needOperator = Boolean(dispatchId) || mode !== 'merge_only';
+    const internal = Object.hasOwn(req.body ?? {}, 'expectedWorkItemId');
+    const needReviewer = internal || Boolean(scenarioId) || !dispatchId;
+    const needOperator = internal || Boolean(dispatchId) || mode !== 'merge_only';
     const auth = resolveDualOrSingleAuth(req, res, { needOperator, needReviewer });
     if (!auth) return;
 
@@ -525,11 +611,16 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
 
     try {
+      if (internal) return await mergeInternalCard(req.body, auth, res);
       const steps = [];
       let targetDispatchId = dispatchId || null;
 
       if (scenarioId) {
         const diff = await gw('/ontology/services/inspect_scenario_review', { id: scenarioId }, auth.verifiedRevToken);
+        if (diff.objects?.some(o => o.ref?.type === 'WorkItem' &&
+            (o.ref.id?.startsWith('wi-crm-acceptance-') || o.after?.sourceSystem === 'internal_test'))) {
+          return res.status(409).json({ error: 'Internal test requires bound approval card' });
+        }
         const rev = Number(revision || diff.revision);
         const snap = String(snapshot || diff.snapshot);
         if (!targetDispatchId) {
