@@ -891,62 +891,59 @@ export function createWechatFtsFallback(options = {}) {
     }
   }
 
-  return {
-    getStatus() {
-      return loadState;
-    },
-    async querySessionMessages(
-      sessionUsername,
-      { cutoffTs = 0, limit = 20, chatTitle = '', wxMessages = [] } = {},
-    ) {
-      const state = await ensureLoaded();
-      if (!state?.ok) {
-        return {
-          ok: false,
-          used: false,
-          messages: [],
-          reason: state?.reason ?? 'unavailable',
-          error: state?.error ?? null,
-        };
-      }
+  async function querySessionBatch(requests, { cutoffTs = 0, limit = 20 } = {}) {
+    if (!requests.length) return [];
+    const state = await ensureLoaded();
+    if (!state?.ok) {
+      return requests.map(() => ({
+        ok: false, used: false, messages: [],
+        reason: state?.reason ?? 'unavailable', error: state?.error ?? null,
+      }));
+    }
 
-      const uname = String(sessionUsername ?? '').trim();
-      const sessionId = state.usernameToRowId.get(uname);
-      if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
-        return { ok: true, used: true, messages: [], reason: 'session_not_indexed' };
-      }
+    const safeCutoff = Math.max(0, Math.floor(Number(cutoffTs) || 0));
+    const requestedLimit = Math.max(1, Math.floor(Number(limit) || 20));
+    const fetchLimit = Math.max(requestedLimit * 4, 60);
+    const ids = requests.map(r => state.usernameToRowId.get(String(r.sessionUsername ?? '').trim()));
+    const bySession = new Map();
+    for (const id of ids) {
+      if (Number.isSafeInteger(id) && id > 0) bySession.set(id, []);
+    }
 
-      const safeCutoff = Math.max(0, Math.floor(Number(cutoffTs) || 0));
-      const requestedLimit = Math.max(1, Math.floor(Number(limit) || 20));
-      const fetchLimit = Math.max(requestedLimit * 4, 60);
-
-      const unions = state.ftsTables
-        .map(tbl => {
-          const shardKey = tbl.slice('message_fts_v4_'.length, -'_content'.length);
-          if (!/^[A-Za-z0-9_]+$/.test(shardKey)) {
-            throw new Error(`Invalid FTS shard key: ${shardKey}`);
-          }
-          return `SELECT '${shardKey}' AS fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM "${tbl}" WHERE c4 = ? AND c6 >= ? AND c0 IS NOT NULL AND length(c0) > 0`;
-        })
-        .join(' UNION ALL ');
-      const sql = `SELECT fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM (${unions}) ORDER BY c6 DESC, c2 DESC, c1 DESC, fts_shard DESC, c5 DESC, c0 DESC LIMIT ?`;
-      const params = [];
-      for (let i = 0; i < state.ftsTables.length; i += 1) {
-        params.push(sessionId, safeCutoff);
-      }
-      params.push(fetchLimit);
-
-      let rows;
+    let failure = null;
+    if (bySession.size) {
+      // Only scan the selected sessions. Rank across shards before applying each
+      // session's original fetch cap, including its deterministic tie-breakers.
+      const unions = state.ftsTables.map(tbl => {
+        const shard = tbl.slice('message_fts_v4_'.length, -'_content'.length);
+        if (!/^[A-Za-z0-9_]+$/.test(shard)) throw new Error('Invalid FTS shard key');
+        return `SELECT '${shard}' AS fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM "${tbl}"
+          WHERE c4 IN (SELECT id FROM selected) AND c6 >= ? AND c0 IS NOT NULL AND length(c0) > 0`;
+      }).join(' UNION ALL ');
+      const sql = `WITH selected(id) AS (VALUES ${Array(bySession.size).fill('(?)').join(',')}),
+        ranked AS (
+          SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY c4 ORDER BY c6 DESC, c2 DESC, c1 DESC, fts_shard DESC, c5 DESC, c0 DESC
+          ) AS rn FROM (${unions})
+        )
+        SELECT fts_shard, c0, c1, c2, c3, c4, c5, c6 FROM ranked WHERE rn <= ? ORDER BY c4, rn`;
+      const params = [...bySession.keys(), ...state.ftsTables.map(() => safeCutoff), fetchLimit];
       try {
-        rows = await querySqliteReadOnly(state.storage.ftsDbPath, sql, params, options);
+        const rows = await querySqliteReadOnly(state.storage.ftsDbPath, sql, params, {
+          ...options,
+          sqliteTimeoutMs: options.sqliteTimeoutMs ?? (bySession.size > 1 ? 60_000 : DEFAULT_SQLITE_TIMEOUT_MS),
+        });
+        for (const row of rows) bySession.get(Number(row.c4))?.push(row);
       } catch (err) {
-        return {
-          ok: false,
-          used: false,
-          messages: [],
-          reason: 'fts_session_query_failed',
-          error: String(err instanceof Error ? err.message : err).slice(0, 200),
-        };
+        failure = String(err instanceof Error ? err.message : err).slice(0, 200);
+      }
+    }
+
+    return requests.map(({ chatTitle = '', wxMessages = [] }, index) => {
+      const rows = bySession.get(ids[index]);
+      if (!rows) return { ok: true, used: true, messages: [], reason: 'session_not_indexed' };
+      if (failure !== null) {
+        return { ok: false, used: false, messages: [], reason: 'fts_session_query_failed', error: failure };
       }
 
       // Derive any additional wx self display names observed in wxMessages (`is_self: true`)
@@ -1023,6 +1020,17 @@ export function createWechatFtsFallback(options = {}) {
         used: true,
         messages,
       };
+    });
+  }
+
+  return {
+    getStatus() {
+      return loadState;
+    },
+    querySessionBatch,
+    async querySessionMessages(sessionUsername, { cutoffTs, limit, chatTitle, wxMessages } = {}) {
+      const [result] = await querySessionBatch([{ sessionUsername, chatTitle, wxMessages }], { cutoffTs, limit });
+      return result;
     },
   };
 }

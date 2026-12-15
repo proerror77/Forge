@@ -954,7 +954,9 @@ export async function collectWechatChannel({
     (ftsOptions
       ? createWechatFtsFallback(ftsOptions)
       : allowHostDefaultFts
-        ? createWechatFtsFallback()
+        ? createWechatFtsFallback({
+            ...(process.env.MDN_WECHAT_FTS_CACHE_ONLY === '1' ? { autoRefresh: false } : {}),
+          })
         : null);
 
   // When `wx` falls back to plain `sessions --json` (without `--with-meta`), `wx` omits
@@ -972,7 +974,7 @@ export async function collectWechatChannel({
   let ftsRecoveredMessages = 0;
   let ftsLatestTs = null;
 
-  const conversations = [];
+  const histories = [];
   for (const s of sessions) {
     if (!s || typeof s !== 'object') continue;
     if (isWechatSystemOrServiceAccount(s, { officialAccountUsernames })) continue;
@@ -985,7 +987,6 @@ export async function collectWechatChannel({
     if (s.timestamp && Number.isFinite(sessionMs) && sessionMs < startMs) continue;
 
     const sessionTsFromList = toUnixSeconds(s.timestamp) ?? 0;
-    const msgs = [];
     let captured = [];
     let hMeta = null;
     let histStderr = '';
@@ -1090,8 +1091,6 @@ export async function collectWechatChannel({
     const sessionTs = Math.max(sessionTsFromList, toUnixSeconds(hMeta?.session_last_timestamp) ?? 0);
     const latestHistoryTs = getLatestMessageUnixTs(captured, toUnixSeconds(hMeta?.chat_latest_timestamp) ?? 0);
 
-    let finalCaptured = captured;
-    let threadRecoveredByFts = 0;
     const triggerFts = shouldTriggerWechatFtsFallback({
       unknownShards: [...unknownShardSet],
       stderr: histStderr,
@@ -1100,13 +1099,34 @@ export async function collectWechatChannel({
       historyMessageCount: captured.length,
       cutoffTs,
     });
+    histories.push({
+      s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts,
+    });
+  }
+
+  const batch = histories.filter(h => h.triggerFts);
+  if (batch.length && activeFts?.querySessionBatch) {
+    const results = await activeFts.querySessionBatch(
+      batch.map(h => ({ sessionUsername: h.user, chatTitle: h.chatName || h.user, wxMessages: h.captured })),
+      { cutoffTs, limit: maxMsgsPerChat },
+    );
+    for (const [i, history] of batch.entries()) history.ftsResult = results[i];
+  }
+
+  const conversations = [];
+  let ftsFailures = 0;
+  for (const history of histories) {
+    const { s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts } = history;
+    const msgs = [];
+    let finalCaptured = captured;
+    let threadRecoveredByFts = 0;
     if (triggerFts && activeFts) {
-      const ftsRes = await activeFts.querySessionMessages(user, {
-        cutoffTs,
-        limit: maxMsgsPerChat,
-        chatTitle: chatName || user,
-        wxMessages: captured,
-      });
+      const ftsRes = activeFts.querySessionBatch
+        ? history.ftsResult
+        : await activeFts.querySessionMessages(user, {
+            cutoffTs, limit: maxMsgsPerChat, chatTitle: chatName || user, wxMessages: captured,
+          });
+      if (!ftsRes?.ok) ftsFailures++;
       if (ftsRes?.used) {
         ftsFallbackUsed = true;
       }
@@ -1240,7 +1260,8 @@ export async function collectWechatChannel({
     warnings.push(`wx reported ${staleChats.length} stale chat(s) behind session.db after FTS merge`);
   }
 
-  const stale = staleChats.length > 0 || (unknownShards.length > 0 && !ftsFallbackUsed);
+  if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
+  const stale = staleChats.length > 0 || unknownShards.length > 0 || ftsFailures > 0;
   const meta = {
     stale,
     unknownShards,
@@ -3564,7 +3585,7 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
   }
 
   async function health() {
-    const { status, data } = await requestJson('/health', undefined, 5000);
+    const { status, data } = await requestJson('/health', undefined, 35_000);
     if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
     return data;
   }

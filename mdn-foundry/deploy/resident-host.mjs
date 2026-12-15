@@ -3108,9 +3108,11 @@ export function configureResidentPrimaryPool(db, role) {
   if (!options || !Number.isInteger(options.max) || options.max < 1) {
     throw new Error('Expected a bounded Foundry primary pool');
   }
-  const floor = role === 'gateway' ? 4 : 2;
+  // Eight automation scans share the indexer. Keep their established connections
+  // through gaps between scans without reserving extra slots at startup.
+  const floor = role === 'indexer' ? 8 : role === 'gateway' ? 4 : 2;
   options.min = Math.min(options.max, Math.max(options.min ?? 0, floor));
-  options.idleTimeoutMillis = 90_000;
+  options.idleTimeoutMillis = role === 'indexer' ? 240_000 : 90_000;
   options.connectionTimeoutMillis = 20_000;
   options.keepAlive = true;
   options.keepAliveInitialDelayMillis = 30_000;
