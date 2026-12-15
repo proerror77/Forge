@@ -3560,6 +3560,18 @@ async function resolveCrmSyncToken(explicitToken) {
   return null;
 }
 
+// A slow metadata read should not discard the preceding channel capture.
+// Only retry this GET once. All mutation paths keep their original semantics.
+export async function readIntakeHealth(requestJson) {
+  const read = () => requestJson('/health', undefined, 35_000);
+  const { status, data } = await read().catch(error => {
+    if (error?.name !== 'TimeoutError') throw error;
+    return read();
+  });
+  if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
+  return data;
+}
+
 function createLoopbackGatewayClient(gatewayOrigin, token) {
   const headers = {
     authorization: `Bearer ${token}`,
@@ -3584,11 +3596,7 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
     return { status: res.status, data };
   }
 
-  async function health() {
-    const { status, data } = await requestJson('/health', undefined, 35_000);
-    if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
-    return data;
-  }
+  const health = () => readIntakeHealth(requestJson);
 
   async function queryAll(querySpec) {
     const items = [];
