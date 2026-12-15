@@ -3101,6 +3101,25 @@ export async function loadInstallationWithExtras(manifestPath, loadInstallation,
   };
 }
 
+// Foundry 0.20.2 constructs its own pg.Pool. Configure future checkouts on the
+// resident primary only. Never replay a query or extend lock/statement budgets.
+export function configureResidentPrimaryPool(db, role) {
+  const options = db.pool?.options;
+  if (!options || !Number.isInteger(options.max) || options.max < 1) {
+    throw new Error('Expected a bounded Foundry primary pool');
+  }
+  const floor = role === 'gateway' ? 4 : 2;
+  options.min = Math.min(options.max, Math.max(options.min ?? 0, floor));
+  options.idleTimeoutMillis = 90_000;
+  options.connectionTimeoutMillis = 20_000;
+  options.keepAlive = true;
+  options.keepAliveInitialDelayMillis = 30_000;
+  console.log(JSON.stringify({
+    event: 'resident_primary_pool', role, min: options.min, max: options.max,
+    connectMs: options.connectionTimeoutMillis, idleMs: options.idleTimeoutMillis,
+  }));
+}
+
 async function main() {
   installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
@@ -3189,6 +3208,7 @@ async function main() {
     let extraParity = { ok: true, count: 0, driftedCount: 0, driftedOntologies: [], entries: [] };
     if (Array.isArray(installation.extraSolutionDetails) && installation.extraSolutionDetails.length > 0) {
       const { db, metadata } = openInstallation(installation, openOpts);
+      configureResidentPrimaryPool(db, mode + '-preflight');
       try {
         applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
         const capabilities = installation.assemble(db);
@@ -3231,6 +3251,7 @@ async function main() {
     const roleInstallation = {
       ...installation,
       assemble(runtimeDb) {
+        configureResidentPrimaryPool(runtimeDb, mode);
         if (applyPerOntologyRuntimeIds(runtimeDb, installation, coreDigest, computeOntologyRuntimeId)) {
           console.log(JSON.stringify({
             event: 'resident_runtime_bindings',
@@ -3279,6 +3300,7 @@ async function main() {
   const verifyToken = createTokenVerifier(tokensDoc);
 
   const { db } = openInstallation(installation, openOpts);
+  configureResidentPrimaryPool(db, mode);
   applyPerOntologyRuntimeIds(db, installation, coreDigest, computeOntologyRuntimeId);
   await assertOwnerIsolation(db);
 
