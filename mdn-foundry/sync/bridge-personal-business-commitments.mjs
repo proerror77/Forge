@@ -57,7 +57,9 @@ function gatewayClient(url, home, fetcher, tokenFor, budget, metrics) {
       let reason;
       try {
         metrics.requests++;
-        const res = await send('/ontology/query', { query }, 45_000);
+        // The resident Gateway has stalled for 87 s under host load. Keep
+        // the first request alive through that stall instead of stacking reads.
+        const res = await send('/ontology/query', { query }, 120_000);
         if (res.ok) {
           const data = await res.json();
           if (!Array.isArray(data?.items) || data.items.some(r => !r?.ref?.id || !r.properties))
@@ -182,7 +184,7 @@ function pickTemplateAsset(assets, collateralKind) {
 
 export async function runBridge({ apply = false, fetcher = fetch, tokenFor = loadOperatorToken } = {}) {
   const metrics = { requests: 0, retries: 0, elapsedMs: {} };
-  const budget = AbortSignal.timeout(240_000);
+  const budget = AbortSignal.timeout(480_000);
   const company = gatewayClient(COMPANY_GATEWAY, COMPANY_HOME, fetcher, tokenFor, budget, metrics);
   const personal = gatewayClient(PERSONAL_GATEWAY, PERSONAL_HOME, fetcher, tokenFor, budget, metrics);
   const commitments = await personal.query('Commitment', { isOpen: true, status: 'active', accessScope: 'WORK' });

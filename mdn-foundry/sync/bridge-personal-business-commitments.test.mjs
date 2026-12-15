@@ -124,3 +124,11 @@ test('matching ID with a different source blocks both actions', async () => {
   assert.deepEqual(result.errors.map(e => e.reason), ['source_conflict', 'source_conflict']);
   assert.deepEqual(f.types(), ['Commitment', 'Evidence', 'SalesCollateralRequest']);
 });
+
+test('read budget tolerates observed 87s stalls and remains within a ten-minute tick', async t => {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const limits = [];
+  t.mock.method(AbortSignal, 'timeout', ms => { limits.push(ms); return timeout(ms); });
+  await fixture(() => ok([])).run();
+  assert.deepEqual(limits, [480000, 120000]);
+});
