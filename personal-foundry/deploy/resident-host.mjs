@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installProcessDiagnostics } from './process-diagnostics.mjs';
 
 function parseEnvFile(content) {
@@ -56,6 +56,31 @@ function createTokenVerifier(tokensFile) {
   };
 }
 
+// Foundry 0.19 在各进程内部创建连接池。三个角色都通过 assemble 接收自己的 db。
+// 仅调整主池后续借用和空闲回收策略，保留现有容量、SQL 超时和只读副本设置。
+export function withResidentPrimaryPool(installation, role) {
+  return {
+    ...installation,
+    assemble(db) {
+      const options = db.pool?.options;
+      if (!options || !Number.isInteger(options.max) || options.max < 1) {
+        throw new Error('Expected a bounded Foundry primary pool');
+      }
+      const floor = role === 'gateway' ? 4 : 2;
+      options.min = Math.min(options.max, Math.max(options.min ?? 0, floor));
+      options.idleTimeoutMillis = 90_000;
+      options.connectionTimeoutMillis = 20_000;
+      options.keepAlive = true;
+      options.keepAliveInitialDelayMillis = 30_000;
+      console.log(JSON.stringify({
+        event: 'resident_primary_pool', role, min: options.min, max: options.max,
+        connectMs: options.connectionTimeoutMillis, idleMs: options.idleTimeoutMillis,
+      }));
+      return installation.assemble(db);
+    },
+  };
+}
+
 async function main() {
   installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
@@ -71,7 +96,7 @@ async function main() {
   const [{ loadInstallation }] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
   ]);
-  const installation = await loadInstallation(paths.manifestPath);
+  const installation = withResidentPrimaryPool(await loadInstallation(paths.manifestPath), mode);
 
   if (mode === 'worker') {
     const { startWorker } = await fromEngine('apps/worker/start.js');
@@ -157,7 +182,9 @@ async function main() {
   process.on('SIGINT', () => { void shutdown(); });
 }
 
-main().catch(err => {
-  console.error(err instanceof Error ? err.stack ?? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(err => {
+    console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+    process.exit(1);
+  });
+}

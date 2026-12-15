@@ -55,30 +55,49 @@ function salesKey(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+// Each scan gets a shared deadline across pages, including its one read-only 5xx retry.
+const QUERY_MAX_PAGES = 50;
+const QUERY_PAGE_TIMEOUT_MS = 30_000;
+const QUERY_SCAN_TIMEOUT_MS = 120_000;
+// A full intake build can commit after the shared 30s client timeout. Wait longer
+// for the first response here without repeating a potentially committed write.
+const INTAKE_PIPELINE_TIMEOUT_MS = 90_000;
+const QUERY_RETRYABLE = new Set([500, 502, 503, 504]);
+
 async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   const items = [];
+  const seenCursors = new Set();
+  const budget = AbortSignal.timeout(QUERY_SCAN_TIMEOUT_MS);
   let cursor;
-  for (let page = 0; page < 50; page++) {
-    const body = { query: { type, limit: 100, ...(cursor ? { cursor } : {}) } };
-    const res = await fetcher(`${gatewayUrl}/ontology/query`, {
+  for (let page = 0; page < QUERY_MAX_PAGES; page++) {
+    const body = JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } });
+    const request = () => fetcher(`${gatewayUrl}/ontology/query`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body,
+      signal: AbortSignal.any([budget, AbortSignal.timeout(QUERY_PAGE_TIMEOUT_MS)]),
     });
-    if (!res.ok) {
-      throw new Error(`Query ${type} failed: HTTP ${res.status}`);
+    let res = await request();
+    if (QUERY_RETRYABLE.has(res.status) && !budget.aborted) {
+      await res.body?.cancel().catch(() => {});
+      await new Promise(resolveRetry => setTimeout(resolveRetry, 400));
+      budget.throwIfAborted();
+      res = await request();
     }
+    if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
+    if (!Array.isArray(data.items)) throw new Error(`Query ${type} returned no items array`);
+    const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (!next) return items;
+    if (batch.length === 0 || seenCursors.has(next)) {
+      throw new Error(`Query ${type} returned incomplete pagination`);
+    }
+    seenCursors.add(next);
     cursor = next;
   }
-  return items;
+  throw new Error(`Query ${type} exceeded ${QUERY_MAX_PAGES} pages; keeping previous snapshot`);
 }
 
 export function parseArgs(argv) {
@@ -187,7 +206,7 @@ export async function extractPipelineInputs(opts = {}) {
     forceTrigger = false,
     dryRun = false,
     fetcher = fetch,
-    pipelineTimeoutMs,
+    pipelineTimeoutMs = INTAKE_PIPELINE_TIMEOUT_MS,
     collectAndIngestFn = collectAndIngest,
   } = opts;
   const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
@@ -385,7 +404,15 @@ export async function extractPipelineInputs(opts = {}) {
     pipelineTrigger,
     channelCapture: captureReport
       ? {
-          status: captureReport.status,
+          status: captureReport.status === 'ok' && captureReport.channelMeta?.wechat?.stale
+            ? 'partial_coverage' : captureReport.status,
+          ...(captureReport.channelMeta?.wechat ? {
+            wechatCoverage: {
+              status: captureReport.channelMeta.wechat.stale ? 'partial' : 'complete',
+              unknownShardCount: captureReport.channelMeta.wechat.unknownShards?.length ?? 0,
+              staleChatCount: captureReport.channelMeta.wechat.staleChats?.length ?? 0,
+            },
+          } : {}),
           collectedCountsByChannel: captureReport.collectedCountsByChannel,
           plannedCount: captureReport.plannedCount,
           channelErrors: captureReport.channelErrors,
@@ -400,4 +427,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = parseArgs(process.argv.slice(2));
   const summary = await extractPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));
+  if (summary.pipelineTrigger.errors.length > 0) process.exitCode = 1;
 }
