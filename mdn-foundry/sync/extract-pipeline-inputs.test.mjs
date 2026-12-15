@@ -77,11 +77,12 @@ test('CRM 抽取命令成功退出，摘要与回写文件行数一致', async (
   }
 });
 
-test('采集命令保留部分失败回执，非零退出且不重放写入', async (t) => {
+test('采集命令遇到 504 或构建成功但隔离数据时保留回执，非零退出且不重放写入', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'mdn-crm-trigger-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const names = ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline'];
   const writes = [];
+  let intakeResult;
   const gateway = createServer(async (request, response) => {
     let body = '';
     for await (const chunk of request) body += chunk;
@@ -94,6 +95,7 @@ test('采集命令保留部分失败回执，非零退出且不重放写入', as
       const { pipelineId } = JSON.parse(body);
       writes.push(pipelineId);
       if (pipelineId === 'comm-intake-pipeline') {
+        if (intakeResult) return response.end(JSON.stringify(intakeResult));
         response.writeHead(504).end('{"error":"gateway timeout"}');
         return;
       }
@@ -105,14 +107,15 @@ test('采集命令保留部分失败回执，非零退出且不重放写入', as
   await once(gateway, 'listening');
   t.after(() => new Promise(resolve => gateway.close(resolve)));
   const script = fileURLToPath(new URL('./extract-pipeline-inputs.mjs', import.meta.url));
-  await assert.rejects(promisify(execFile)(process.execPath, [script, '--crm-only'], {
+  const run = () => promisify(execFile)(process.execPath, [script, '--crm-only', '--force-trigger'], {
     timeout: 15_000,
     env: {
       MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
       MDN_PIPELINE_INPUT_DIR: directory,
       FOUNDRY_DEV_TOKEN: 'synthetic-extractor-token',
     },
-  }), error => {
+  });
+  await assert.rejects(run(), error => {
     assert.equal(error.code, 1);
     const { pipelineTrigger } = JSON.parse(error.stdout);
     assert.equal(pipelineTrigger.status, 'partial');
@@ -120,6 +123,27 @@ test('采集命令保留部分失败回执，非零退出且不重放写入', as
     assert.match(pipelineTrigger.errors[0].message, /504/);
     return true;
   });
+  assert.deepEqual(writes.splice(0), names);
+
+  intakeResult = { id: 'build-quarantined', state: 'succeeded', inputRows: 1801, emittedRows: 1408, quarantinedRows: 393 };
+  await assert.rejects(run(), error => {
+    assert.equal(error.code, 1);
+    const { pipelineTrigger } = JSON.parse(error.stdout);
+    assert.equal(pipelineTrigger.status, 'partial');
+    assert.equal(pipelineTrigger.errors.length, 1);
+    const [issue] = pipelineTrigger.errors;
+    assert.equal(issue.pipeline, 'comm-intake-pipeline');
+    assert.equal(issue.buildId, intakeResult.id);
+    assert.equal(issue.quarantinedRows, 393);
+    assert.equal(pipelineTrigger.triggered.at(-1).buildStatus, 'succeeded');
+    assert.equal(pipelineTrigger.triggered.at(-1).emittedRows, 1408);
+    return true;
+  });
+  assert.deepEqual(writes.splice(0), names);
+
+  intakeResult = { id: 'build-ok', state: 'succeeded', quarantinedRows: 0 };
+  const { stdout } = await run();
+  assert.equal(JSON.parse(stdout).pipelineTrigger.status, 'ok');
   assert.deepEqual(writes, names);
 });
 

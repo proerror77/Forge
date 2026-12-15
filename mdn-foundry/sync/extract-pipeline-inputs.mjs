@@ -60,9 +60,9 @@ function salesKey(parts) {
 const QUERY_MAX_PAGES = 50;
 const QUERY_PAGE_TIMEOUT_MS = 30_000;
 const QUERY_SCAN_TIMEOUT_MS = 120_000;
-// A full intake build can commit after the shared 30s client timeout. Wait longer
-// for the first response here without repeating a potentially committed write.
-const INTAKE_PIPELINE_TIMEOUT_MS = 90_000;
+// 通讯全量构建可能超过 90 秒。仅延长包含通讯构建的批次，避免重放已提交的写入。
+const CRM_PIPELINE_TIMEOUT_MS = 90_000;
+const INTAKE_PIPELINE_TIMEOUT_MS = 240_000;
 const QUERY_RETRYABLE = new Set([500, 502, 503, 504]);
 
 async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
@@ -213,7 +213,7 @@ export async function extractPipelineInputs(opts = {}) {
     forceTrigger = false,
     dryRun = false,
     fetcher = fetch,
-    pipelineTimeoutMs = INTAKE_PIPELINE_TIMEOUT_MS,
+    pipelineTimeoutMs,
     collectAndIngestFn = collectAndIngest,
   } = opts;
   const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
@@ -383,7 +383,8 @@ export async function extractPipelineInputs(opts = {}) {
         token,
         pipelineNames: pipelinesToTrigger,
         fetcher,
-        timeoutMs: pipelineTimeoutMs,
+        timeoutMs: pipelineTimeoutMs ?? (pipelinesToTrigger.includes('comm-intake-pipeline')
+          ? INTAKE_PIPELINE_TIMEOUT_MS : CRM_PIPELINE_TIMEOUT_MS),
         dryRun,
       })
     : {
@@ -393,6 +394,21 @@ export async function extractPipelineInputs(opts = {}) {
         skipped: pipelinesToTrigger,
         errors: [],
       };
+
+  // Foundry 允许部分行被隔离的构建成功。保留原始构建回执，同时让定时采集报告失败。
+  const intake = pipelineTrigger.triggered.find(entry => entry.name === 'comm-intake-pipeline');
+  if (intake?.quarantinedRows > 0 && !pipelineTrigger.errors.some(error => error.pipeline === intake.name)) {
+    pipelineTrigger.errors.push({
+      pipeline: intake.name,
+      pipelineId: intake.pipelineId,
+      buildId: intake.buildId,
+      stage: 'run_pipeline',
+      quarantinedRows: intake.quarantinedRows,
+      message: `通讯构建有 ${intake.quarantinedRows} 行被隔离，请核查原构建回执`,
+    });
+    pipelineTrigger.status = pipelineTrigger.triggered.some(entry =>
+      !pipelineTrigger.errors.some(error => error.pipeline === entry.name)) ? 'partial' : 'error';
+  }
 
   const wechat = captureReport?.channelMeta?.wechat;
   const wechatCoverage = wechat && summarizeWechatCoverage(wechat);

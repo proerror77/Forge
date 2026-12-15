@@ -2503,6 +2503,10 @@ function isComputeAllowLocalHttpEnabled(env = process.env) {
   return normalized === '1' || normalized === 'true';
 }
 
+// Foundry 0.20.2 shares the transform deadline across all chunks of a step.
+// Allow the full company intake to finish within the 240s client request budget.
+const COMPANY_TRANSFORM_TIMEOUT_MS = 180_000;
+
 /**
  * Build HostAppOptions passed to Foundry's `createHostApp(...)`.
  *
@@ -2514,6 +2518,7 @@ function isComputeAllowLocalHttpEnabled(env = process.env) {
  * `allowLocalHttp: true`.
  */
 export function buildGatewayHostAppOptions({
+  ontologyId = null,
   hostOntologyRuntimeIds = null,
   db = null,
   env = process.env,
@@ -2525,7 +2530,9 @@ export function buildGatewayHostAppOptions({
     options.ontologyRuntimeIds = hostOntologyRuntimeIds;
   }
 
-  if (isComputeAllowLocalHttpEnabled(env)) {
+  const allowLocalHttp = isComputeAllowLocalHttpEnabled(env);
+  const companyPipeline = ontologyId === 'MDNCompany' && config?.EIGOS_PIPELINE_SNAPSHOT_DIR;
+  if (allowLocalHttp || companyPipeline) {
     const effectiveEnv = env ?? {};
     const effectiveConfig = config ?? {};
     const snapshotDir = effectiveConfig.EIGOS_PIPELINE_SNAPSHOT_DIR;
@@ -2552,10 +2559,11 @@ export function buildGatewayHostAppOptions({
             EIGOS_COMPONENT_SOURCE_SECRETS_KEY_FILE: secretsKeyFile,
           })
         : undefined;
-    options.dataConnections = {
-      ...(baseConn && typeof baseConn === 'object' ? baseConn : {}),
-      allowLocalHttp: true,
-    };
+    if (companyPipeline && baseConn?.snapshotStorageRoot) {
+      options.dataConnections = { ...baseConn, wasmRowTransformTimeoutMs: COMPANY_TRANSFORM_TIMEOUT_MS, allowLocalHttp };
+    } else if (allowLocalHttp) {
+      options.dataConnections = { ...baseConn, allowLocalHttp: true };
+    }
   }
 
   return Object.keys(options).length > 0 ? options : undefined;
@@ -3122,6 +3130,38 @@ export function configureResidentPrimaryPool(db, role) {
   }));
 }
 
+// startWorker does not forward dataConnections. Use the engine's worker factory
+// and the same isolation, installation checks and shutdown path as startWorker.
+export async function runResidentWorker(installation, {
+  startWorker, createWorker, configuredDataConnectionOptions, openInstallation,
+  assertOwnerIsolation, checkInstallation, env = process.env, signals = process,
+}) {
+  const baseConn = installation.model.document.id === 'MDNCompany' && typeof createWorker === 'function'
+    ? configuredDataConnectionOptions?.(env) : undefined;
+  if (!baseConn?.snapshotStorageRoot) return startWorker(installation);
+
+  const { db, metadata } = openInstallation(installation);
+  try {
+    await assertOwnerIsolation(db);
+    const capabilities = installation.assemble(db);
+    await checkInstallation(installation, metadata, capabilities);
+    const worker = createWorker(db, metadata, capabilities, installation.driver(), env, {
+      dataConnections: { ...baseConn, wasmRowTransformTimeoutMs: COMPANY_TRANSFORM_TIMEOUT_MS },
+    });
+    const stop = () => { void worker.stop(); };
+    signals.on('SIGTERM', stop);
+    signals.on('SIGINT', stop);
+    try {
+      await worker.run();
+    } finally {
+      signals.off('SIGTERM', stop);
+      signals.off('SIGINT', stop);
+    }
+  } finally {
+    await db.close();
+  }
+}
+
 async function main() {
   installProcessDiagnostics(process.argv[2] ?? 'resident');
   const mode = process.argv[2];
@@ -3268,8 +3308,13 @@ async function main() {
       },
     };
     if (mode === 'worker') {
-      const { startWorker } = await fromEngine('apps/worker/start.js');
-      await startWorker(roleInstallation);
+      const { startWorker, createWorker } = await fromEngine('apps/worker/start.js');
+      const { configuredDataConnectionOptions } = await fromEngine('packages/runtime/data-connections.js').catch(() => ({}));
+      const { assertOwnerIsolation } = await fromEngine('packages/runtime/owner-isolation.js');
+      await runResidentWorker(roleInstallation, {
+        startWorker, createWorker, configuredDataConnectionOptions,
+        openInstallation, assertOwnerIsolation, checkInstallation,
+      });
       return;
     }
     const { startIndexer } = await fromEngine('apps/indexer/start.js');
@@ -3310,6 +3355,7 @@ async function main() {
   const ontologyId = installation.model.document.id;
   const ontologyVersion = installation.model.document.version;
   const hostAppOptions = buildGatewayHostAppOptions({
+    ontologyId,
     hostOntologyRuntimeIds,
     db,
     env: process.env,
