@@ -58,6 +58,9 @@ test('Evidence HTTP 500 or incomplete page registry cannot replace an existing s
   t.after(() => rmSync(outputDir, { recursive: true, force: true }));
   const file = join(outputDir, 'mdn_site_crawl.csv');
   writeFileSync(file, 'prior');
+  await assert.rejects(extractSeoGeoInputs({ outputDir, dryRun: true, skipGateway: true }),
+    /requires a complete WebPage registry/);
+  assert.equal(readFileSync(file, 'utf8'), 'prior');
   for (const failure of ['Evidence', 'malformed', 'empty', 'stalled']) {
     const calls = [];
     await assert.rejects(extractSeoGeoInputs({

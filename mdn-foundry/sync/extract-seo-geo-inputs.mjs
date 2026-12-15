@@ -3805,7 +3805,8 @@ export async function extractSeoGeoInputs(options = {}) {
 
   // A failed parallel read (even Evidence) discards the entire snapshot. Never
   // replace valid CSVs or trigger scheduled ingestion with invented fallback IDs.
-  if (!options.skipGateway && (gatewayReadStatus !== 'ok' || !existingWebPages.length)) {
+  const writingPageSnapshots = !options.skipCrawl || !options.skipGsc;
+  if (writingPageSnapshots && (gatewayReadStatus !== 'ok' || !existingWebPages.length)) {
     throw new Error(`SEO extraction requires a complete WebPage registry: ${gatewayWarning ?? 'empty registry'}`);
   }
   const dryRun = Boolean(options.dryRun);
