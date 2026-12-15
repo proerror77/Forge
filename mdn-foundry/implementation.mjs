@@ -4366,38 +4366,68 @@ async function executeBoundFeishuWorkItemCompletion({ workItem, guid }, { signal
       gateway.username || gateway.password) throw new Error('飞书回写只允许核验本机 Foundry');
   const token = resolveCallbackOperatorToken(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   if (!token) throw new Error('飞书回写缺少工作项回读凭证');
-  const isCurrentBinding = async () => {
+  const queryUnique = async query => {
     const response = await fetch(new URL('/ontology/query', gateway), {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ query: { type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: guid }, limit: 2 } }),
+      body: JSON.stringify({ query: { ...query, limit: 2 } }),
       redirect: 'error',
       signal,
     });
-    if (!response.ok) throw new Error('飞书回写无法核验工作项');
-    const { items } = await response.json();
+    if (!response.ok) throw new Error('飞书回写无法核验工作项或负责人');
+    const { items, cursor, nextCursor } = await response.json();
     if (!Array.isArray(items)) throw new Error('工作项回读格式无效');
-    return items.length === 1 && items[0].ref?.type === workItem.type && items[0].ref?.id === workItem.id &&
-      items[0].properties?.sourceSystem === 'feishu_task' && items[0].properties?.sourceId === guid &&
-      items[0].properties?.status === 'done';
+    return items.length === 1 && !cursor && !nextCursor ? items[0] : null;
   };
-
-  const runFeishu = async args => parseJsonBestEffort((await execFileAsync('lark-cli', [
-    'task', ...args, '--as', 'user', '--format', 'json',
-  ], { env: buildConnectorExecEnv(), timeout: 9000, signal })).stdout);
-  const readCompletion = async () => {
+  const privatePrefix = /^\s*\[(?:私人|个人|private)\]/i;
+  const isCurrentBinding = async () => {
+    const row = await queryUnique({ type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: guid } });
+    return row?.ref?.type === workItem.type && row.ref.id === workItem.id &&
+      row.properties?.sourceSystem === 'feishu_task' && row.properties?.sourceId === guid &&
+      row.properties?.status === 'done' && !privatePrefix.test(row.properties.name);
+  };
+  const runLark = async args => parseJsonBestEffort((await execFileAsync('lark-cli', args,
+    { env: buildConnectorExecEnv(), timeout: 9000, signal })).stdout);
+  const runFeishu = args => runLark(['task', ...args, '--as', 'user', '--format', 'json']);
+  const readTask = async () => {
     const result = await runFeishu(['tasks', 'get', '--params', JSON.stringify({ task_guid: guid })]);
     const task = result?.data?.task;
     const completion = String(task?.completed_at ?? '');
-    if (result?.ok !== true || task?.guid?.toLowerCase() !== guid || !/^(0|[1-9][0-9]*)$/.test(completion)) {
+    if (result?.ok !== true || task?.guid !== guid || !/^(0|[1-9][0-9]*)$/.test(completion)) {
       throw new Error('飞书未返回原任务的有效完成状态');
     }
-    return completion !== '0';
+    return task;
   };
+  const readCompletion = async () => String((await readTask()).completed_at) !== '0';
 
   if (!await isCurrentBinding()) return 'canceled';
   if (await readCompletion()) return;
+  // The allowlist grants an exact binding only. Recheck both owners and list membership
+  // immediately before the write because responsibility can change while an effect waits.
+  const auth = await runLark(['auth', 'status']);
+  const self = auth?.identities?.user?.openId;
+  if (!self || typeof self !== 'string') throw new Error('无法核验当前飞书用户');
+  const owner = await queryUnique({ type: 'Person', from: { object: workItem, link: 'ownerPerson' } });
+  if (owner?.ref?.type !== 'Person' || owner.ref.id !== (process.env.MDN_OWNER_PERSON_ID ?? 'person-sonic')) {
+    return 'canceled';
+  }
   if (guid !== approvedFeishuTaskGuid(workItem.id) || !await isCurrentBinding()) return 'canceled';
+  const task = await readTask();
+  if (String(task.completed_at) !== '0') return;
+  const personal = process.env.MDN_PERSONAL_FEISHU_TASKLIST_GUID?.trim().toLowerCase();
+  const company = [process.env.MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID, process.env.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID]
+    .map(value => value?.trim().toLowerCase()).filter(value => FEISHU_TASK_GUID.test(value));
+  if (task.status !== 'todo' || privatePrefix.test(task.summary) || !FEISHU_TASK_GUID.test(personal) ||
+      !Array.isArray(task.tasklists) || !task.tasklists.some(list => company.includes(list?.tasklist_guid)) ||
+      task.tasklists.some(list => !FEISHU_TASK_GUID.test(list?.tasklist_guid) || list.tasklist_guid === personal)) {
+    return 'canceled';
+  }
+  const members = task.members === undefined ? [] : task.members;
+  if (!Array.isArray(members) || members.some(m => !m?.id || !m.role)) return 'canceled';
+  const assignees = members.filter(m => m.role === 'assignee');
+  if (assignees.length === 0 ? task.creator?.id !== self : assignees.length !== 1 || assignees[0].id !== self) {
+    return 'canceled';
+  }
   // Confirm through the original task even if the command lost its response.
   try {
     await runFeishu(['+complete', '--task-id', guid]);

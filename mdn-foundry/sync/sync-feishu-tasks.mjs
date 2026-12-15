@@ -380,7 +380,8 @@ function createCompanyGatewayClient(gatewayUrl, token, fetchImpl = fetch) {
         if (!res.ok) {
           throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
         }
-        const batch = Array.isArray(res.data?.items) ? res.data.items : [];
+        if (!Array.isArray(res.data?.items)) throw new Error('Invalid ' + type + ' query response');
+        const batch = res.data.items;
         items.push(...batch);
         const next = res.data?.nextCursor ?? res.data?.cursor;
         if (!next) break;
@@ -444,8 +445,8 @@ export async function runMdnFeishuTaskSync(options = {}) {
   const [workItems, projects, dispatches, existingSignals] = await Promise.all([
     client.queryAll('WorkItem'),
     client.queryAll('Project'),
-    client.queryAll('ExternalDispatch').catch(() => []),
-    client.queryAll('FeishuTaskCompletionSignal').catch(() => []),
+    client.queryAll('ExternalDispatch'),
+    client.queryAll('FeishuTaskCompletionSignal'),
   ]);
 
   // 2. Read configured CRM / 业务运营 tasklists (bounded strictly to configured company tasklists!)
