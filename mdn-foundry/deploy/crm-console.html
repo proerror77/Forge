@@ -365,6 +365,9 @@ function renderApprovals() {
 
   if (!STATE.reviewerAuthenticated) {
     html += `<div class="card"><div class="empty">当前仅以 Operator 身份登录，未加载待审阅 Scenario 列表。如需审阅或批准 Scenario，请点击上方「配置凭证」补充 Reviewer Token。</div></div>`;
+  } else if (STATE.unavailableReviewIds?.length) {
+    html += `<div class="card"><div class="pill pill-amber">以下提议详情暂不可用，已暂停处理，请稍后刷新</div>
+      <p>${STATE.unavailableReviewIds.map(id => esc(id)).join('、')}</p></div>`;
   } else if (reviews.length === 0 && dispatches.length === 0) {
     html += `<div class="card"><div class="empty">当前待审阅 Scenario 与待发邮件队列已清空，Machinery 正在后台持续监控外联与商机节奏。</div></div>`;
   }

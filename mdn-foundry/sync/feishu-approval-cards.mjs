@@ -448,49 +448,54 @@ async function runPush(dryRun = false) {
   const dash = await res.json();
   const reviews = dash.pendingReviews ?? [];
   const state = loadState();
-  const sent = [];
-  const skipped = [];
+  const result = await pushScenarioCards(reviews, state, dryRun);
+  for (const id of dash.unavailableReviewIds ?? []) result.errors.push({ id, reason: 'inspection_unavailable' });
+  const decisions = await pushEligibleDecisions(state, dryRun);
+  const partial = result.errors.length > 0 || decisions.some(d => d.mode === 'error');
+  console.log(JSON.stringify({ status: partial ? 'partial_failure' : 'ok', mode: dryRun ? 'dry-run' : 'push',
+    pendingCount: reviews.length, ...result, decisions }, null, 2));
+  if (partial) process.exitCode = 1;
+}
 
+async function sendApprovalCard(card) {
+  const { stdout } = await execFileAsync('lark-cli', [
+    'im', '+messages-send', '--as', 'bot', '--user-id', SELF_FEISHU_USER_ID,
+    '--msg-type', 'interactive', '--content', JSON.stringify(card), '--format', 'json',
+  ], { timeout: 30_000 });
+  return stdout;
+}
+
+export async function pushScenarioCards(reviews, state, dryRun, { send = sendApprovalCard, persist = saveState } = {}) {
+  const sent = [], skipped = [], errors = [];
   for (const rv of reviews) {
     const key = `${rv.id}:rev${rv.revision}`;
+    if (state.pushed[key]?.messageId) {
+      skipped.push({ id: rv.id, reason: 'already_pushed' });
+      continue;
+    }
     if (state.pushed[key]) {
-      skipped.push({ id: rv.id, reason: state.pushed[key].messageId ? 'already_pushed' : 'unconfirmed_check_manually' });
+      errors.push({ id: rv.id, reason: 'unconfirmed_check_manually' });
       continue;
     }
-    const card = buildApprovalCard20(rv);
-    if (dryRun) {
-      sent.push({ id: rv.id, mode: 'dry-run', cardHeader: card.header.title.content });
-      continue;
+    try {
+      const card = buildApprovalCard20(rv);
+      if (dryRun) {
+        sent.push({ id: rv.id, mode: 'dry-run', cardHeader: card.header.title.content });
+        continue;
+      }
+      if (send === sendApprovalCard && !SELF_FEISHU_USER_ID) throw new Error('Missing approved Feishu recipient');
+      // 获取回执前先写入占位。网络状态不明时转本机复核，禁止盲重发。
+      state.pushed[key] = { scenarioId: rv.id, attemptedAt: new Date().toISOString() };
+      persist(state);
+      const messageId = confirmedMessageId(await send(card));
+      state.pushed[key] = { pushedAt: new Date().toISOString(), scenarioId: rv.id, messageId };
+      persist(state);
+      sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
+    } catch {
+      errors.push({ id: rv.id, reason: state.pushed[key] ? 'unconfirmed_check_manually' : 'card_not_sent' });
     }
-    if (!SELF_FEISHU_USER_ID) throw new Error('Missing approved Feishu recipient');
-    // 获取回执前先写入占位。网络状态不明时转本机复核，禁止盲重发。
-    state.pushed[key] = { scenarioId: rv.id, attemptedAt: new Date().toISOString() };
-    saveState(state);
-    const { stdout } = await execFileAsync(
-      'lark-cli',
-      [
-        'im', '+messages-send',
-        '--as', 'bot',
-        '--user-id', SELF_FEISHU_USER_ID,
-        '--msg-type', 'interactive',
-        '--content', JSON.stringify(card),
-        '--format', 'json',
-      ],
-      { timeout: 30_000 },
-    );
-    const messageId = confirmedMessageId(stdout);
-    state.pushed[key] = {
-      pushedAt: new Date().toISOString(),
-      scenarioId: rv.id,
-      messageId,
-    };
-    saveState(state);
-    sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
   }
-
-  if (!dryRun) saveState(state);
-  const decisions = await pushEligibleDecisions(state, dryRun);
-  console.log(JSON.stringify({ status: 'ok', mode: dryRun ? 'dry-run' : 'push', pendingCount: reviews.length, sent, skipped, decisions }, null, 2));
+  return { sent, skipped, errors };
 }
 
 async function runTestCard(dryRun = false) {

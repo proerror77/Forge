@@ -21,7 +21,7 @@ function loadExpress() {
 const OP_TOKEN = 'test_operator_token_aaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const REV_TOKEN = 'test_reviewer_token_bbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pageResponse } = {}) {
+async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pageResponse, unavailableId } = {}) {
   const express = loadExpress();
   const homeDir = mkdtempSync(join(tmpdir(), 'mdn-crm-api-test-'));
   const gatewayCalls = [];
@@ -36,6 +36,7 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pa
     if (parsed.pathname === '/ontology/services/pending_scenario_reviews') {
       responseData = pageResponse ? pageResponse(body.page) : { items: [{ id: 'sc-1', name: 'Test Proposal', revision: 1, snapshot: 'snap-1' }] };
     } else if (parsed.pathname === '/ontology/services/inspect_scenario_review') {
+      if (unavailableId === body.id) throw new Error("unavailable");
       responseData = {
         id: body.id,
         name: 'Test Proposal',
@@ -324,4 +325,18 @@ test('分页游标异常不伪装成零个待审批', async t => {
     Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
   } });
   assert.equal(r.status, 500);
+});
+
+test('单条提议详情不可用时仅展示其 ID，不提供操作，其他审批仍可用', async t => {
+  const h = await startCrmTestServer({ pageResponse: () => ({ items: [{ id: 'missing' }, { id: 'ok' }] }),
+    unavailableId: 'missing' });
+  t.after(() => h.close());
+  const res = await fetch(h.baseUrl + '/api/crm/dashboard', { headers: {
+    Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
+  } });
+  const data = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(data.summary.pendingReviews, 2);
+  assert.deepEqual(data.unavailableReviewIds, ['missing']);
+  assert.deepEqual(data.pendingReviews.map(x => x.id), ['ok']);
 });

@@ -359,11 +359,14 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
 
       // Enrich pending Scenarios ONLY when caller explicitly supplied a verified reviewer credential
       const enrichedReviews = [];
+      const unavailableReviewIds = [];
       if (reviewerAuth.token) {
         for (const sc of pendingScenarios.items ?? []) {
-          const diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token);
-          if (!diff || diff.id !== sc.id || !Array.isArray(diff.objects)) {
-            throw new Error('Incomplete scenario review');
+          const diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token)
+            .catch(() => null);
+          if (!diff || diff.id !== sc.id || !Array.isArray(diff.objects) || !diff.snapshot || !diff.revision) {
+            unavailableReviewIds.push(sc.id);
+            continue;
           }
           const stagedObjects = (diff?.objects ?? []).map(o => {
             const objType = o.ref?.type ?? o.type;
@@ -469,7 +472,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         generatedAt: new Date().toISOString(),
         reviewerAuthenticated: Boolean(reviewerAuth.token),
         summary: {
-          pendingReviews: enrichedReviews.length,
+          pendingReviews: enrichedReviews.length + unavailableReviewIds.length,
           pendingDispatches: pendingDispatches.length,
           activeClientSalesOpps: opportunitiesByTrack.client_sales.length,
           activePartnerOpps: opportunitiesByTrack.partner_ecosystem.length,
@@ -482,6 +485,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         },
         approvalWatch: reviewerAuth.token ? approvalWatch() : null,
         pendingReviews: enrichedReviews,
+        unavailableReviewIds,
         pendingDispatches,
         recentDispatches,
         opportunitiesByTrack,

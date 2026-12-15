@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { monitor, reconcile } from './crm-approval-watch.mjs';
-import { confirmedMessageId } from './feishu-approval-cards.mjs';
+import { confirmedMessageId, pushScenarioCards } from './feishu-approval-cards.mjs';
 
 const now = Date.parse('2026-12-15T00:00:00Z');
 const hour = 3600000;
@@ -65,4 +65,26 @@ test('卡片回执必须有成功状态和飞书原始 message_id', () => {
   for (const value of ['{}', '{"ok":false,"data":{"message_id":"m"}}', '{"ok":true,"data":{}}']) {
     assert.throws(() => confirmedMessageId(value));
   }
+});
+
+test('单条卡片超时不影响后续发送，缺回执保留人工核验，不盲重发', async () => {
+  const reviews = ['first', 'second'].map(id => ({ id, name: id, revision: 1 }));
+  let calls = 0;
+  let persisted;
+  const deps = {
+    persist: state => { persisted = structuredClone(state); },
+    send: async () => {
+      if (!calls++) throw new Error('timeout');
+      return '{"ok":true,"data":{"message_id":"sent"}}';
+    },
+  };
+  const first = await pushScenarioCards(reviews, { pushed: {} }, false, deps);
+  assert.deepEqual(first.errors, [{ id: 'first', reason: 'unconfirmed_check_manually' }]);
+  assert.equal(first.sent[0].id, 'second');
+  assert.ok(persisted.pushed['first:rev1'].attemptedAt);
+  assert.equal(persisted.pushed['second:rev1'].messageId, 'sent');
+  const next = await pushScenarioCards(reviews, persisted, false, deps);
+  assert.equal(calls, 2);
+  assert.equal(next.skipped[0].id, 'second');
+  assert.deepEqual(next.errors, first.errors);
 });
