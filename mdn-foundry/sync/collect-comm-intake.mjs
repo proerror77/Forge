@@ -895,13 +895,13 @@ async function loadDaemonSearchOwner(options = {}) {
   const names = row => [row.remark, row.nick_name].map(n => String(n ?? '').trim()).filter(Boolean);
   const owner = contacts.find(row => row.username === username);
   if (!owner) return null;
-  const aliases = new Set(names(owner));
+  const ownerNames = new Set(names(owner));
   const ambiguous = new Set();
   for (const row of contacts) {
     if (row.username === username) continue;
-    for (const name of names(row)) if (aliases.has(name)) ambiguous.add(name);
+    for (const name of names(row)) if (ownerNames.has(name)) ambiguous.add(name);
   }
-  return aliases.size ? { username, aliases, ambiguous } : null;
+  return ownerNames.size ? { username, ownerNames, ambiguous } : null;
 }
 
 function isDaemonReadableText(row) {
@@ -921,7 +921,7 @@ function daemonTextMessages(rows, { user, isGroup, cutoffTs, endTs, owner, stats
         row.timestamp < cutoffTs || row.timestamp > endTs) continue;
     const sender = typeof row.sender === 'string' ? row.sender.trim() : '';
     const peer = !isGroup && sender === String(row.chat ?? '').trim();
-    const self = owner.aliases.has(sender);
+    const self = owner.ownerNames.has(sender);
     if (!sender || sender === '我' || owner.ambiguous.has(sender) ||
         (isGroup ? self : peer === self)) {
       stats.ambiguousSenders++;
