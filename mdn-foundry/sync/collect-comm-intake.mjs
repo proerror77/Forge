@@ -994,6 +994,7 @@ export async function collectWechatChannel({
   ftsOptions,
   ftsFallback: explicitFtsFallback,
   recognizeImages = recognizePrivateImages,
+  overrides = {},
   maxMsgsPerChat = WECHAT_TOP_N_MSG,
 } = {}) {
   const localImages=[]; let pendingImages=0; const imageBudget={count:0};
@@ -1084,11 +1085,20 @@ export async function collectWechatChannel({
   let ftsRecoveredMessages = 0;
   let ftsLatestTs = null;
 
+  const scoped = Object.values(overrides).some(rule => rule?.wechatScope);
+  let identityHolds = 0;
+  const wrongThread = (row, user) => scoped && [row?.username, row?.chat_username, row?.session_username]
+    .some(value => value !== undefined && value !== user);
   const histories = [];
   for (const s of sessions) {
     if (!s || typeof s !== 'object') continue;
     if (isWechatSystemOrServiceAccount(s, { officialAccountUsernames })) continue;
     const chatName = String(s.chat ?? '');
+    // A display name can resolve to another account or to a private group.
+    if (scoped && (typeof s.username !== 'string' || !/^\S+$/u.test(s.username))) {
+      identityHolds++;
+      continue;
+    }
     const user = String(s.username || s.chat || '').trim();
     if (!user) continue;
 
@@ -1118,7 +1128,7 @@ export async function collectWechatChannel({
         const primaryErrText = `${String(primaryErr?.stderr ?? '')}\n${String(primaryErr?.message ?? primaryErr)}`;
         recordWxUnknownShardsFromStderr(primaryErrText, unknownShardSet);
         if (primaryErrText) histStderr = primaryErrText;
-        if (chatName.trim() && chatName !== user) {
+        if (!scoped && chatName.trim() && chatName !== user) {
           historyRes = await runWxJson(wxBin, buildHistoryArgs(chatName), {
             env,
             timeoutMs: 45_000,
@@ -1138,6 +1148,10 @@ export async function collectWechatChannel({
         : historyJson?.messages ?? historyJson?.history ?? historyJson?.data;
       if (!Array.isArray(arr) || historyJson?.error) throw new Error('Invalid WeChat history response');
       const rawArr = arr.filter(m => m && typeof m === 'object');
+      if (wrongThread(historyJson, user) || wrongThread(hMeta, user) || rawArr.some(m => wrongThread(m, user))) {
+        identityHolds++;
+        continue;
+      }
       const sortedRawWechat = rawArr
         .map(m => {
           const text = String(m.content ?? m.text ?? '');
@@ -1179,7 +1193,7 @@ export async function collectWechatChannel({
         dedupedRawWechat.push(entry.m);
       }
       captured = dedupedRawWechat.slice(-maxMsgsPerChat);
-      if(Number.isFinite(personalFrom)) {
+      if (Number.isFinite(personalFrom) && overrides['wx:' + user]?.wechatScope !== 'mixed') {
         try {
           const pictures=await recognizeImages({username:user,name:chatName||user},captured,imageBudget,personalFrom,Date.parse(nowIso),wxBin);
           localImages.push(...pictures.events);
@@ -1234,6 +1248,10 @@ export async function collectWechatChannel({
         : await activeFts.querySessionMessages(user, {
             cutoffTs, limit: maxMsgsPerChat, chatTitle: chatName || user, wxMessages: captured,
           });
+      if (wrongThread(ftsRes, user) || (Array.isArray(ftsRes?.messages) && ftsRes.messages.some(m => wrongThread(m, user)))) {
+        identityHolds++;
+        continue;
+      }
       ftsFailed = !ftsRes?.ok;
       if (ftsFailed) ftsFailures++;
       if (ftsRes?.used) {
@@ -1426,15 +1444,17 @@ export async function collectWechatChannel({
     warnings.push(`wx reported ${staleChatCount} stale chat(s) behind session.db after FTS merge`);
   }
 
+  if (identityHolds) warnings.push(`WeChat thread identity unavailable or mismatched for ${identityHolds} session(s)`);
   if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
   if (daemonSearch?.failed) warnings.push(`WeChat daemon search unavailable for ${daemonSearch.failed} session(s)`);
   if (daemonSearch?.ambiguousSenders) warnings.push(`Skipped ${daemonSearch.ambiguousSenders} ambiguous WeChat sender(s)`);
-  const stale = staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0 ||
+  const stale = identityHolds > 0 || staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0 ||
     Boolean(daemonSearch?.failed || daemonSearch?.ambiguousSenders);
   const meta = {
     stale,
     unknownShards,
     checkedChatCount: histories.length,
+    ...(identityHolds ? { identityHolds } : {}),
     staleChatCount,
     staleChats,
     lagDiagnostics,
@@ -2118,6 +2138,38 @@ async function loadOptionalJson(filePath) {
     if (error && error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+// A damaged ownership file must not turn a private conversation back into a lead.
+export async function loadTriageOverrides(filePath = DEFAULT_OVERRIDES_PATH) {
+  if (filePath === null) return {};
+  let entries;
+  try {
+    entries = JSON.parse(await readFile(filePath, 'utf8'));
+  } catch (error) {
+    // A fresh installation has neither file. Once configured, the local .required
+    // marker prevents a missing policy from silently restoring automatic routing.
+    if (error.code === 'ENOENT' && filePath === DEFAULT_OVERRIDES_PATH) {
+      try {
+        statSync(filePath + '.required');
+      } catch (markerError) {
+        if (markerError.code === 'ENOENT') return {};
+      }
+    }
+    throw new Error('unreadable_triage_overrides');
+  }
+  if (!entries || Array.isArray(entries) || typeof entries !== 'object') throw new Error('invalid_triage_overrides');
+  for (const [key, rule] of Object.entries(entries)) {
+    if (!key.startsWith('wx:')) continue;
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) throw new Error('invalid_wechat_override');
+    if (!('wechatScope' in rule) && !('personalMessageHashes' in rule)) continue;
+    if (!/^wx:[^\s]+$/u.test(key) || !['personal', 'mixed'].includes(rule.wechatScope)
+      || ('personalMessageHashes' in rule && (!Array.isArray(rule.personalMessageHashes)
+        || rule.personalMessageHashes.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id))))) {
+      throw new Error('invalid_wechat_override');
+    }
+  }
+  return entries;
 }
 
 function normalizeNameForMatch(value) {
@@ -3556,6 +3608,12 @@ export async function buildIntakePlan({
     const conv = raw.channel === 'wechat' ? withoutWechatPreviews(raw) : raw;
     if (!conv) continue;
     const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
+    if (conv.channel === 'wechat' && overrides?.[conv.rawKey]?.wechatScope) {
+      skippedPreFilter.push({
+        channel: conv.channel, peerFingerprint, relationshipClass: 'personal', reason: 'wechat_owner_excluded',
+      });
+      continue;
+    }
     const digest = computeConversationDigest(conv);
     const latestRef = computeStableLatestRef(conv);
     const sourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, latestRef);
@@ -4038,7 +4096,7 @@ export async function collectAndIngest(options = {}) {
 
   const [checkpoint, overrides, knownContacts] = await Promise.all([
     loadCheckpoint(checkpointPath),
-    loadOptionalJson(overridesPath),
+    channels.includes('wechat') ? loadTriageOverrides(overridesPath) : loadOptionalJson(overridesPath),
     loadOptionalJson(knownContactsPath),
   ]);
 
@@ -4094,6 +4152,7 @@ export async function collectAndIngest(options = {}) {
           personalFrom,
           unifiedCachePath,
           ...(wechatCollectorOptions ?? {}),
+          overrides,
         }),
       feishu_im: () => collectFeishuImChannel({ startDate, endDate: nowDate, nowIso, env }),
       feishu_mail: () => collectFeishuMailChannel({ startDate, endDate: nowDate, startMs, endMs, nowIso, env }),
@@ -4138,7 +4197,9 @@ export async function collectAndIngest(options = {}) {
   }
 
   if (collectedByChannel.wechat) {
-    collectedByChannel.wechat = collectedByChannel.wechat.map(withoutWechatPreviews).filter(Boolean);
+    // Mixed conversations need message-level review before either automatic fan-out.
+    collectedByChannel.wechat = collectedByChannel.wechat.map(withoutWechatPreviews)
+      .filter(conv => conv && overrides[conv.rawKey]?.wechatScope !== 'mixed');
   }
   const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
   // Fan out before company matching/classification. No private payload in report.
@@ -4151,7 +4212,10 @@ export async function collectAndIngest(options = {}) {
       personalRoute={...counts,pendingImages,status:counts.failed?'partial_error':'ok'};
     } catch { personalRoute={status:'personal_action_unavailable',failed:routed.personalEvents.length,pending:routed.reschedules.length,pendingImages}; }
   }
-  const allConversations=personalEnabled?removePrivateScheduleFragments(capturedConversations):capturedConversations;
+  // Filter before entity lookups, classifier, checkpoint claims and the independent OutreachThread writer.
+  const companyCandidates = capturedConversations.filter(conv =>
+    conv.channel !== 'wechat' || !overrides[conv.rawKey]?.wechatScope);
+  const allConversations = personalEnabled ? removePrivateScheduleFragments(companyCandidates) : companyCandidates;
 
   // Step 2: Resolve token & connect to live loopback Foundry Gateway for Layer 2 graph matching (and --apply writes)
   const resolvedToken = await resolveCrmSyncToken(explicitToken);
@@ -4622,6 +4686,7 @@ export async function collectAndIngest(options = {}) {
               stale: Boolean(wechatMeta.stale),
               unknownShards: wechatMeta.unknownShards ?? [],
               checkedChatCount: wechatMeta.checkedChatCount,
+              ...(wechatMeta.identityHolds ? { identityHolds: wechatMeta.identityHolds } : {}),
               staleChatCount: wechatMeta.staleChatCount,
               staleChats: wechatMeta.staleChats,
               lagDiagnostics: wechatMeta.lagDiagnostics,

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -40,8 +41,10 @@ async function fixture(t, chats, claims = {}, snapshot = []) {
     };
   }
   const client = { company: mock(false), personal: mock(true) };
-  const run = options => reconcileMessages({ queuePath, snapshotPath, now, days: 3, client, ...options });
-  return { client, db, writes, run };
+  const overridesPath = join(dir, 'overrides.json');
+  await writeFile(overridesPath, '{}');
+  const run = options => reconcileMessages({ queuePath, snapshotPath, overridesPath, now, days: 3, client, ...options });
+  return { client, db, writes, run, overridesPath };
 }
 
 test('conservative routing, redaction, dry run, idempotent readback and no overwrites', async t => {
@@ -122,4 +125,47 @@ test('missing queue is a no-op and window validation happens before any access',
   const r = await reconcileMessages({ queuePath: absent, now, days: 30 });
   assert.equal(r.total, 0);
   await assert.rejects(reconcileMessages({ queuePath: absent, now, days: 365 }), /window/);
+});
+
+test('owner scope supersedes stale claims, mixed chats only accept reviewed IDs with the right peer', async t => {
+  const { run, db, writes, overridesPath } = await fixture(t, [
+    chat('group@chatroom', msg('1')), chat('both', msg('1'), msg('2', '未审消息')), chat('other', msg('1')),
+  ], { 'wx:group@chatroom': claim, 'wx:both': claim, 'wx:other': claim });
+  db.CommunicationIntake.push(intake('group@chatroom'), intake('both'));
+  const personalMessageHashes = [createHash('sha256').update(JSON.stringify(['wx:both', '1'])).digest('hex')];
+  await writeFile(overridesPath, JSON.stringify({
+    'wx:group@chatroom': { wechatScope: 'personal' },
+    'wx:both': { wechatScope: 'mixed', personalMessageHashes },
+    'wx:other': { wechatScope: 'mixed', personalMessageHashes },
+  }));
+  const result = await run({ apply: true });
+  assert.deepEqual([result.personal, result.company, result.unknown, result.created], [2, 0, 2, 2]);
+  assert.ok(writes.every(w => w.action === 'RecordInteraction' && w.input.accessScope === 'PRIVATE'));
+  assert.equal((await run({ apply: true })).created, 0);
+  assert.equal(writes.length, 2);
+});
+
+test('owner scope cannot duplicate company evidence, intake or an existing personal aggregate', async t => {
+  const { run, db, writes, overridesPath } = await fixture(t, [
+    chat('biz', msg('1')), chat('alias', msg('2')), chat('friend', msg('3')),
+  ], { 'wx:biz': claim });
+  assert.equal((await run({ apply: true })).company, 1);
+  db.CommunicationIntake.push(intake('alias', { occurredAt: at, topicSummary: '旧内容；测试消息' }));
+  db.Interaction.push(interaction('friend', { summary: '[' + at + '] 朋友：测试消息' }));
+  await writeFile(overridesPath, JSON.stringify(Object.fromEntries(
+    ['biz', 'alias', 'friend'].map(name => ['wx:' + name, { wechatScope: 'personal' }]))));
+  const result = await run({ apply: true });
+  assert.deepEqual([result.conflicts, result.personal, result.created, writes.length], [2, 1, 0, 1]);
+});
+
+test('an unreadable or malformed policy cannot fall back to a company claim', async t => {
+  const { run, writes, overridesPath } = await fixture(t, [chat('biz', msg('1'))], { 'wx:biz': claim });
+  for (const invalid of ['{', 'null', '[]', '{"wx:biz":{"wechatScope":"mixe"}}',
+    '{"wx:biz":{"wechatScope":"mixed","personalMessageHashes":["*"]}}']) {
+    await writeFile(overridesPath, invalid);
+    await assert.rejects(run({ apply: true }), /override/);
+  }
+  await rm(overridesPath);
+  await assert.rejects(run({ apply: true }), /override/);
+  assert.equal(writes.length, 0);
 });
