@@ -4006,6 +4006,8 @@ async function main() {
     }
 
     // 4. Adopted Decisions (resolves existing or cross-chunk Matters!)
+    const decisionKeyToRef = new Map();
+    const decisionByEvidenceAndMatter = new Map();
     for (const dec of batch.decisions ?? []) {
       const mRef = resolveMatterRef(dec.matterKey);
       if (!mRef || !dec.evidenceId || !validEvidenceIds.has(dec.evidenceId)) continue;
@@ -4013,7 +4015,7 @@ async function main() {
       const dStmt = desensitize(dec.decisionStatement, 800);
       if (!dTitle || !dStmt) continue;
       const dDedupe = makeSlugKey('dec', `${mRef.id}|${normalizeTitleFingerprint(dTitle)}`);
-      await client.applyAction(
+      const dRef = await client.applyAction(
         'RecordDecision',
         `dec-${dDedupe}`,
         compact({
@@ -4030,6 +4032,10 @@ async function main() {
           evidenceRefs: [{ type: 'Evidence', id: dec.evidenceId }],
         }),
       );
+      if (dRef?.id) {
+        if (dec.key) decisionKeyToRef.set(String(dec.key), dRef);
+        decisionByEvidenceAndMatter.set(`${dec.evidenceId}|${mRef.id}`, dRef);
+      }
       stats.decisionsRecorded += 1;
     }
 
@@ -4077,6 +4083,9 @@ async function main() {
             personWorkOnly: isPersonWorkOnly(counterRef.id),
           }),
           matter: mRef,
+          originDecision:
+            (c.originDecisionKey ? decisionKeyToRef.get(String(c.originDecisionKey)) : undefined) ??
+            (c.evidenceId && mRef ? decisionByEvidenceAndMatter.get(`${c.evidenceId}|${mRef.id}`) : undefined),
           evidenceRefs: [{ type: 'Evidence', id: c.evidenceId }],
         }),
       );
@@ -4192,6 +4201,9 @@ async function main() {
           notes: desensitize(ev.notes, 400),
           accessScope: evScope,
           matter: mRef,
+          originDecision:
+            (ev.originDecisionKey ? decisionKeyToRef.get(String(ev.originDecisionKey)) : undefined) ??
+            (ev.evidenceId && mRef ? decisionByEvidenceAndMatter.get(`${ev.evidenceId}|${mRef.id}`) : undefined),
           participants: partList,
           evidenceRefs: evRefs,
         }),
@@ -4246,6 +4258,9 @@ async function main() {
             matterScope: mRef ? matterScopeById.get(mRef.id) : undefined,
           }),
           matter: mRef,
+          originDecision:
+            (t.originDecisionKey ? decisionKeyToRef.get(String(t.originDecisionKey)) : undefined) ??
+            (t.evidenceId && mRef ? decisionByEvidenceAndMatter.get(`${t.evidenceId}|${mRef.id}`) : undefined),
           preparedEvent: prepRef,
           supportedCommitments: commRef ? [{ commitment: commRef }] : undefined,
         }),

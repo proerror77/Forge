@@ -6423,3 +6423,77 @@ export const commitmentMachinery = {
     }
   }
 };
+
+const PROJECT_ACTIVE_STAGES = ['not_started', 'in_progress', 'waiting_client', 'blocked', 'handover', 'paused'];
+const PROJECT_ALL_STAGES = [...PROJECT_ACTIVE_STAGES, 'delivered', 'cancelled'];
+
+export const projectDeliveryStageMachinery = {
+  "states": [
+    { "name": "not_started", "dwellSeconds": 1209600 },
+    { "name": "in_progress", "dwellSeconds": 2592000 },
+    { "name": "waiting_client", "dwellSeconds": 604800 },
+    { "name": "blocked", "dwellSeconds": 259200 },
+    { "name": "handover", "dwellSeconds": 604800 },
+    { "name": "paused", "dwellSeconds": 2592000 },
+    { "name": "delivered", "terminal": true },
+    { "name": "cancelled", "terminal": true }
+  ],
+  "transitions": [
+    ...PROJECT_ACTIVE_STAGES.map(to => ({ from: null, to, action: "RegisterProject" })),
+    ...PROJECT_ACTIVE_STAGES.flatMap(from =>
+      PROJECT_ALL_STAGES.map(to => ({
+        from,
+        to,
+        action: "UpdateProjectDimensions",
+        execution: { subject: "project" },
+      })),
+    ),
+  ],
+  "metrics": {
+    "node": {
+      "label": "项目交付阶段数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "个",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
+    },
+    "edge": {
+      "label": "项目阶段流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
+    }
+  }
+};
+
+export const projectSummaryMachinery = {
+  "states": [
+    { "name": "active", "dwellSeconds": 2592000 },
+    { "name": "stale", "dwellSeconds": 604800 },
+    { "name": "revoked", "terminal": true }
+  ],
+  "transitions": [
+    { "from": null, "to": "active", "action": "PublishProjectSummary" },
+    { "from": "active", "to": "stale", "action": "MarkProjectSummaryStale", "execution": { "subject": "summary" } },
+    { "from": "stale", "to": "active", "action": "PublishProjectSummary" },
+    { "from": "active", "to": "revoked", "action": "RevokeProjectSummary", "execution": { "subject": "summary" } },
+    { "from": "stale", "to": "revoked", "action": "RevokeProjectSummary", "execution": { "subject": "summary" } }
+  ],
+  "metrics": {
+    "node": {
+      "label": "项目摘要数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "份",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
+    },
+    "edge": {
+      "label": "摘要状态流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 3, "color": "amber" }, { "min": 10, "color": "red" }]
+    }
+  }
+};

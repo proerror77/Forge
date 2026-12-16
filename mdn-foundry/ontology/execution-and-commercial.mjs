@@ -11748,6 +11748,11 @@ export const externalDispatchMachinery = {
   "transitions": [
     {
       "from": null,
+      "to": "draft",
+      "action": "StageExternalDispatch"
+    },
+    {
+      "from": null,
       "to": "queued",
       "action": "RequestSelfExternalAction"
     },
@@ -11755,6 +11760,38 @@ export const externalDispatchMachinery = {
       "from": null,
       "to": "pending_approval",
       "action": "StageExternalDispatch"
+    },
+    {
+      "from": "draft",
+      "to": "draft",
+      "action": "UpdateExternalDispatchDraft",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
+      "from": "draft",
+      "to": "pending_approval",
+      "action": "UpdateExternalDispatchDraft",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
+      "from": "pending_approval",
+      "to": "pending_approval",
+      "action": "UpdateExternalDispatchDraft",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
+      "from": "draft",
+      "to": "cancelled",
+      "action": "RejectExternalDispatch",
+      "execution": {
+        "subject": "dispatch"
+      }
     },
     {
       "from": "pending_approval",
@@ -11767,6 +11804,14 @@ export const externalDispatchMachinery = {
     {
       "from": "pending_approval",
       "to": "rejected",
+      "action": "RejectExternalDispatch",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
+      "from": "pending_approval",
+      "to": "cancelled",
       "action": "RejectExternalDispatch",
       "execution": {
         "subject": "dispatch"
@@ -11789,6 +11834,14 @@ export const externalDispatchMachinery = {
       }
     },
     {
+      "from": "approved",
+      "to": "cancelled",
+      "action": "RejectExternalDispatch",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
       "from": "queued",
       "to": "dispatched",
       "action": "RecordExternalDispatchReceipt",
@@ -11799,6 +11852,14 @@ export const externalDispatchMachinery = {
     {
       "from": "queued",
       "to": "failed",
+      "action": "RecordExternalDispatchReceipt",
+      "execution": {
+        "subject": "dispatch"
+      }
+    },
+    {
+      "from": "queued",
+      "to": "cancelled",
       "action": "RecordExternalDispatchReceipt",
       "execution": {
         "subject": "dispatch"
@@ -12078,6 +12139,122 @@ export const commercialMilestoneMachinery = {
           "color": "red"
         }
       ]
+    }
+  }
+};
+
+const WORK_ITEM_OPEN_STATUSES = ['todo', 'in_progress', 'blocked'];
+const WORK_ITEM_ALL_STATUSES = [...WORK_ITEM_OPEN_STATUSES, 'done', 'cancelled'];
+
+export const workItemMachinery = {
+  "states": [
+    { "name": "todo", "dwellSeconds": 259200 },
+    { "name": "in_progress", "dwellSeconds": 432000 },
+    { "name": "blocked", "dwellSeconds": 172800 },
+    { "name": "done", "terminal": true },
+    { "name": "cancelled", "terminal": true }
+  ],
+  "transitions": [
+    ...WORK_ITEM_OPEN_STATUSES.map(to => ({ from: null, to, action: "RecordWorkItem" })),
+    { from: null, to: "done", action: "RecordWorkItem" },
+    ...WORK_ITEM_OPEN_STATUSES.flatMap(from =>
+      WORK_ITEM_ALL_STATUSES.map(to => ({
+        from,
+        to,
+        action: "UpdateWorkItemStatus",
+        execution: { subject: "workItem" },
+      })),
+    ),
+    ...WORK_ITEM_OPEN_STATUSES.map(from => ({
+      from,
+      to: "done",
+      action: "ApplyFeishuTaskCompletion",
+      execution: { subject: "workItem" },
+    })),
+  ],
+  "metrics": {
+    "node": {
+      "label": "工作项数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "项",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 10, "color": "amber" }, { "min": 30, "color": "red" }]
+    },
+    "edge": {
+      "label": "工作项流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 10, "color": "amber" }, { "min": 30, "color": "red" }]
+    }
+  }
+};
+
+export const dependencyMachinery = {
+  "states": [
+    { "name": "active", "dwellSeconds": 259200 },
+    { "name": "resolved", "terminal": true },
+    { "name": "waived", "terminal": true }
+  ],
+  "transitions": [
+    { "from": null, "to": "active", "action": "RecordDependency" },
+    { "from": "active", "to": "resolved", "action": "ResolveDependency", "execution": { "subject": "dependency" } },
+    { "from": "active", "to": "waived", "action": "ResolveDependency", "execution": { "subject": "dependency" } }
+  ],
+  "metrics": {
+    "node": {
+      "label": "外部依赖数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "项",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
+    },
+    "edge": {
+      "label": "依赖解除次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
+    }
+  }
+};
+
+const ASSET_ACTIVE_STATUSES = ['active', 'beta', 'deprecated'];
+const ASSET_ALL_STATUSES = [...ASSET_ACTIVE_STATUSES, 'archived'];
+
+export const assetMachinery = {
+  "states": [
+    { "name": "active", "dwellSeconds": 7776000 },
+    { "name": "beta", "dwellSeconds": 2592000 },
+    { "name": "deprecated", "dwellSeconds": 2592000 },
+    { "name": "archived", "terminal": true }
+  ],
+  "transitions": [
+    ...ASSET_ALL_STATUSES.map(to => ({ from: null, to })),
+    ...ASSET_ACTIVE_STATUSES.map(to => ({ from: null, to, action: "RegisterAsset" })),
+    ...ASSET_ACTIVE_STATUSES.flatMap(from =>
+      ASSET_ALL_STATUSES.map(to => ({
+        from,
+        to,
+        action: "UpdateAsset",
+        execution: { subject: "asset" },
+      })),
+    ),
+  ],
+  "metrics": {
+    "node": {
+      "label": "自研与交付资产数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "项",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 15, "color": "amber" }, { "min": 40, "color": "red" }]
+    },
+    "edge": {
+      "label": "资产状态流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 20, "color": "red" }]
     }
   }
 };

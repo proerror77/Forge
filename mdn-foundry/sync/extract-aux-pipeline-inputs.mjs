@@ -302,7 +302,55 @@ async function queryLink(gatewayUrl, token, targetType, fromRef, linkName, fetch
   return Array.isArray(data.items) ? data.items : [];
 }
 
-const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人/i;
+const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人|^\s*\[(?:私人|个人|private)\]|PersonalLife\s+ID|(?:^|[\s·•\-（(])(?:爸|妈|爸爸|妈妈|父亲|母亲|父母|爷爷|奶奶|外公|外婆|老婆|媳妇|老公|儿子|女儿|孩子|亲戚|家姐|姐夫|表哥|表姐|表弟|表妹)|接机|送机|桃园|返台|回台北|回台湾/i;
+const PERSONAL_NON_BUSINESS_EVENT_KINDS = new Set([
+  'personal_booking',
+  'personal_appointment',
+  'personal_travel',
+  'personal_activity',
+  'family_event',
+  'social_gathering',
+  'health_fitness',
+]);
+
+async function loadPersonalCalendarDenyIds(fetchImpl = fetch) {
+  const denyIds = new Set();
+  try {
+    const personalHome = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
+    const tokensPath = join(personalHome, 'tokens.json');
+    if (!existsSync(tokensPath)) return denyIds;
+    const token = JSON.parse(readFileSync(tokensPath, 'utf8'))?.tokens?.operator?.token;
+    if (typeof token !== 'string' || token.length < 16) return denyIds;
+    const personalUrl = (process.env.PERSONAL_GATEWAY_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
+    const res = await fetchImpl(`${personalUrl}/ontology/query`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: { type: 'Event', limit: 200, select: ['eventKind', 'externalCalendarEventId'] } }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) return denyIds;
+    const data = await res.json();
+    for (const item of data?.items ?? []) {
+      const p = item?.properties ?? {};
+      const calId = typeof p.externalCalendarEventId === 'string' ? p.externalCalendarEventId.trim() : '';
+      if (!calId) continue;
+      if (PERSONAL_NON_BUSINESS_EVENT_KINDS.has(p.eventKind)) {
+        denyIds.add(calId);
+      }
+    }
+  } catch {
+    // Fail-soft: deterministic PERSONAL_CALENDAR_RE always applies even if PersonalLife is unreachable.
+  }
+  return denyIds;
+}
+
+export function isPersonalCalendarEvent(summary, desc, externalCalendarEventId, personalDenyIds = null) {
+  const calId = typeof externalCalendarEventId === 'string' ? externalCalendarEventId.trim() : '';
+  if (calId && personalDenyIds?.has(calId)) return true;
+  const combined = `${String(summary ?? '').trim()} ${String(desc ?? '').trim()}`.trim();
+  if (!combined) return false;
+  return PERSONAL_CALENDAR_RE.test(combined);
+}
 const SALES_ASSET_CATALOG = [
   {
     id: 'asset-sales-pitch-deck-v12',
@@ -795,10 +843,15 @@ export async function extractAuxPipelineInputs(opts = {}) {
   const scheduleById = new Map();
   const identityIssues = [];
   const blockedSchedules = new Set();
+  const personalDenyIds = await loadPersonalCalendarDenyIds(fetchImpl);
   for (const sc of existingSchedules) {
     const p = sc.properties ?? {};
     const id = sc.ref?.id;
     if (!id) continue;
+    if (isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, personalDenyIds)) {
+      blockedSchedules.add(id);
+      continue;
+    }
     scheduleById.set(id, {
       id,
       name: p.name ?? '',
@@ -857,7 +910,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     for (const { ev, identity, conflict } of observations.values()) {
       const summary = String(ev.summary || ev.title || '').trim();
       const desc = String(ev.description || '').trim();
-      if (!summary || PERSONAL_CALENDAR_RE.test(`${summary} ${desc}`)) continue;
+      if (!summary || isPersonalCalendarEvent(summary, desc, identity.eventId, personalDenyIds)) continue;
       if (String(ev.status || '').toLowerCase() === 'cancelled') continue;
 
       const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);

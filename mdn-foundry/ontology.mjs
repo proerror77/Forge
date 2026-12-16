@@ -1,5 +1,5 @@
 // ===========================================================================
-// MDNCompany (v0.8.3) — Root Ontology Composition
+// MDNCompany (v0.8.5) — Root Ontology Composition
 // Grounded in Palantir Official Modeling Principles & MDN Foundry 0.18.0:
 // - 5 Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, TypeGroups, Interfaces,
@@ -36,7 +36,9 @@ import {
   crmFunctionTypes,
   crmLinkTypes,
   crmObjectTypes,
+  evidenceMeetingFollowThroughMachinery,
   opportunityMachinery,
+  organizationCustomerMachinery,
   outreachThreadMachinery,
   salesCollateralMachinery,
 } from './ontology/crm-and-outreach.mjs';
@@ -46,10 +48,14 @@ import {
   deliveryFunctionTypes,
   deliveryLinkTypes,
   deliveryObjectTypes,
+  projectDeliveryStageMachinery,
+  projectSummaryMachinery,
 } from './ontology/delivery-governance.mjs';
 import {
+  assetMachinery,
   commercialMilestoneMachinery,
   decisionMachinery,
+  dependencyMachinery,
   executionActionTypes,
   executionDataSources,
   executionFunctionTypes,
@@ -57,6 +63,7 @@ import {
   executionObjectTypes,
   externalDispatchMachinery,
   scheduleEventMachinery,
+  workItemMachinery,
 } from './ontology/execution-and-commercial.mjs';
 import {
   distributionAssetMachinery,
@@ -66,6 +73,7 @@ import {
   seoGeoFunctionTypes,
   seoGeoLinkTypes,
   seoGeoObjectTypes,
+  webPageIndexStatusMachinery,
 } from './ontology/seo-geo-growth.mjs';
 import {
   MDN_CLASSIFICATIONS,
@@ -93,22 +101,30 @@ export {
   OPPORTUNITY_TERMINAL_STAGES,
   SCHEDULE_EVENT_LEGAL_TRANSITIONS,
   SCHEDULE_EVENT_TERMINAL_STATUSES,
+  assetMachinery,
   commercialMilestoneMachinery,
   commitmentMachinery,
   communicationIntakeMachinery,
   communicationIntakeMergeAction,
   decisionMachinery,
+  dependencyMachinery,
   distributionAssetMachinery,
+  evidenceMeetingFollowThroughMachinery,
   externalDispatchMachinery,
   growthHypothesisMachinery,
   interfaceTypes,
   opportunityMachinery,
+  organizationCustomerMachinery,
   outreachThreadMachinery,
+  projectDeliveryStageMachinery,
+  projectSummaryMachinery,
   salesCollateralMachinery,
   scenarioMergeAction,
   scheduleEventMachinery,
   sharedProperties,
   typeGroups,
+  webPageIndexStatusMachinery,
+  workItemMachinery,
 };
 
 const objectTypes = [
@@ -200,7 +216,7 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     }
   }
 
-  // Attach 10 standard Foundry Machinery ProcessLogs via addProcessLogs
+  // Attach 18 standard Foundry Machinery ProcessLogs via addProcessLogs
   addProcessLogs(definition, [
     { type: 'Commitment', property: 'state' },
     { type: 'Decision', property: 'status' },
@@ -212,6 +228,14 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     { type: 'SalesCollateralRequest', property: 'status' },
     { type: 'GrowthHypothesis', property: 'stage' },
     { type: 'DistributionAsset', property: 'status' },
+    { type: 'Project', property: 'deliveryStage' },
+    { type: 'WorkItem', property: 'status' },
+    { type: 'Dependency', property: 'status' },
+    { type: 'WebPage', property: 'indexStatus' },
+    { type: 'Asset', property: 'status' },
+    { type: 'ProjectSummary', property: 'status' },
+    { type: 'Organization', property: 'customerStatus' },
+    { type: 'Evidence', property: 'meetingFollowThroughStatus' },
   ]);
 
   // Attach OutreachThreadStateLog preserving canonical apiName used by live dwell rules
@@ -222,7 +246,7 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     definition.linkTypes.push(structuredClone(outreachThreadStateLogLinkType));
   }
 
-  // Attach all 11 Machinery process models
+  // Attach all 19 Machinery process models (100% of stateful business objects)
   const machineryByLogName = {
     CommitmentStateLog: commitmentMachinery,
     DecisionStatusLog: decisionMachinery,
@@ -235,6 +259,14 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     SalesCollateralRequestStatusLog: salesCollateralMachinery,
     GrowthHypothesisStageLog: growthHypothesisMachinery,
     DistributionAssetStatusLog: distributionAssetMachinery,
+    ProjectDeliveryStageLog: projectDeliveryStageMachinery,
+    WorkItemStatusLog: workItemMachinery,
+    DependencyStatusLog: dependencyMachinery,
+    WebPageIndexStatusLog: webPageIndexStatusMachinery,
+    AssetStatusLog: assetMachinery,
+    ProjectSummaryStatusLog: projectSummaryMachinery,
+    OrganizationCustomerStatusLog: organizationCustomerMachinery,
+    EvidenceMeetingFollowThroughStatusLog: evidenceMeetingFollowThroughMachinery,
   };
   for (const [logName, machinery] of Object.entries(machineryByLogName)) {
     const obj = definition.objectTypes.find(type => type.apiName === logName);

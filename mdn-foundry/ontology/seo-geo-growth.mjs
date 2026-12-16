@@ -983,10 +983,16 @@ export const distributionAssetMachinery = {
     { name: 'retired', terminal: true },
   ],
   transitions: [
+    { from: null, to: 'draft', action: 'ProposeExternalDistribution' },
     { from: null, to: 'pending_approval', action: 'ProposeExternalDistribution' },
+    { from: 'draft', to: 'pending_approval', action: 'MergeExternalDistributionProposal' },
+    { from: 'draft', to: 'retired', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
     { from: 'pending_approval', to: 'published', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
+    { from: 'published', to: 'published', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
     { from: 'pending_approval', to: 'verified', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
+    { from: 'pending_approval', to: 'retired', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
     { from: 'published', to: 'verified', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
+    { from: 'published', to: 'retired', action: 'VerifyExternalDistribution', execution: { subject: 'distributionAsset' } },
   ],
   metrics: {
     node: {
@@ -1009,6 +1015,58 @@ export const distributionAssetMachinery = {
         { min: 0, color: 'green' },
         { min: 4, color: 'amber' },
         { min: 12, color: 'red' },
+      ],
+    },
+  },
+};
+
+const WEBPAGE_ACTIVE_STATUSES = ['indexed', 'discovered_not_indexed', 'crawled_not_indexed', 'unknown', 'unmeasured'];
+const WEBPAGE_ALL_STATUSES = [...WEBPAGE_ACTIVE_STATUSES, 'noindex_intended'];
+
+export const webPageIndexStatusMachinery = {
+  states: [
+    { name: 'unknown', dwellSeconds: 604800 },
+    { name: 'unmeasured', dwellSeconds: 604800 },
+    { name: 'discovered_not_indexed', dwellSeconds: 1209600 },
+    { name: 'crawled_not_indexed', dwellSeconds: 1209600 },
+    { name: 'indexed', dwellSeconds: 7776000 },
+    { name: 'noindex_intended', terminal: true },
+  ],
+  transitions: [
+    ...WEBPAGE_ALL_STATUSES.map(to => ({ from: null, to })),
+    ...WEBPAGE_ALL_STATUSES.map(to => ({ from: null, to, action: 'RegisterWebPage' })),
+    ...WEBPAGE_ACTIVE_STATUSES.flatMap(from =>
+      WEBPAGE_ALL_STATUSES.filter(to => to !== from).map(to => ({ from, to })),
+    ),
+    ...WEBPAGE_ACTIVE_STATUSES.map(s => ({ from: s, to: s, action: 'HandleSeoIndexRegression', execution: { subject: 'webPage' } })),
+    { from: 'indexed', to: 'discovered_not_indexed', action: 'HandleSeoIndexRegression', execution: { subject: 'webPage' } },
+    { from: 'indexed', to: 'crawled_not_indexed', action: 'HandleSeoIndexRegression', execution: { subject: 'webPage' } },
+    { from: 'discovered_not_indexed', to: 'indexed', action: 'VerifySearchRecrawl' },
+    { from: 'crawled_not_indexed', to: 'indexed', action: 'VerifySearchRecrawl' },
+    { from: 'unknown', to: 'indexed', action: 'VerifySearchRecrawl' },
+    { from: 'unmeasured', to: 'indexed', action: 'VerifySearchRecrawl' },
+  ],
+  metrics: {
+    node: {
+      label: '官网页面收录态数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '页',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 25, color: 'amber' },
+        { min: 60, color: 'red' },
+      ],
+    },
+    edge: {
+      label: '收录状态流转次数',
+      aggregation: { op: 'count' },
+      decimals: 0,
+      unit: '次',
+      colors: [
+        { min: 0, color: 'green' },
+        { min: 10, color: 'amber' },
+        { min: 30, color: 'red' },
       ],
     },
   },

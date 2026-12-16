@@ -1391,7 +1391,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
 }
 
 async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }) {
-  const allMatters = await objects.queryAll({ type: 'Matter' });
+  const allMatters = await objects.queryAll(
+    includeClosed ? { type: 'Matter' } : { type: 'Matter', where: { isOpen: true } },
+  );
   const selected = includeClosed
     ? allMatters
     : allMatters.filter(m => Boolean(m.properties.isOpen) && !MATTER_TERMINAL.has(m.properties.status));
@@ -2745,7 +2747,11 @@ async function analyzeEventContextAndImpact({ eventId }, { objects }) {
 
 async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = false } = {}, { objects }) {
   const refMs = Date.parse(asOfTime ?? new Date().toISOString());
-  const all = await objects.queryAll({ type: 'Commitment' });
+  const all = await objects.queryAll(
+    includeClosed
+      ? { type: 'Commitment', ...(direction ? { where: { direction } } : {}) }
+      : { type: 'Commitment', where: { isOpen: true, ...(direction ? { direction } : {}) } },
+  );
   const filtered = all.filter(c => {
     if (!includeClosed && (!c.properties.isOpen || COMMITMENT_TERMINAL.has(c.properties.status))) return false;
     if (direction && c.properties.direction !== direction) return false;
@@ -2833,7 +2839,9 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
 }
 
 async function listTasks({ includeClosed = false } = {}, { objects }) {
-  const rows = await objects.queryAll({ type: 'Task' });
+  const rows = await objects.queryAll(
+    includeClosed ? { type: 'Task' } : { type: 'Task', where: { isOpen: true } },
+  );
   const filtered = includeClosed
     ? rows
     : rows.filter(r => Boolean(r.properties.isOpen) && !TASK_TERMINAL.has(r.properties.status));
@@ -2879,8 +2887,8 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }),
     listTasks({ includeClosed: false }, { objects }),
     getActiveMattersPortfolio({ includeClosed: false }, { objects }),
-    objects.queryAll({ type: 'Preference' }),
-    objects.queryAll({ type: 'Relationship' }),
+    objects.queryAll({ type: 'Preference', where: { status: 'candidate' }, select: ['id', 'status'] }),
+    objects.queryAll({ type: 'Relationship', where: { status: 'candidate' }, select: ['id', 'status'] }),
     listSubscriptions({ includeMuted: true }, { objects }),
     listMediaWatchItems({ trackingOnly: true }, { objects }),
   ]);
