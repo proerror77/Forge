@@ -1,0 +1,33 @@
+#!/bin/sh
+# Use the existing per-user Unix socket. Do not fall back to wx-cli direct reads.
+set -eu
+cli="$HOME/.mdn-company/runtime/wx-reader-0.6.4"
+socket="$HOME/.wx-cli/daemon.sock"
+if [ ! -x "$cli" ] || [ ! -S "$socket" ]; then
+  printf '%s\n' 'WeChat collection unavailable: existing wx daemon socket is missing.' >&2
+  exit 69
+fi
+daemon_state="$(LC_ALL=C "$cli" daemon status 2>/dev/null)" || exit 69
+case "$daemon_state" in
+  *'运行中 (PID '*')'*) ;;
+  *) printf '%s\n' 'WeChat collection unavailable: existing wx daemon is not running.' >&2; exit 69 ;;
+esac
+case "${1:-}" in
+  --with-meta)
+    shift
+    case "${1:-}" in
+      sessions|history) exec "$cli" --with-meta "$@" ;;
+      search)
+        # Only allow an exact scoped, dated search with a bounded result count.
+        [ "$#" = 9 ] && [ -z "$2" ] && [ "$3" = --in ] &&
+          [ "$5" = --since ] && [ "$7" = -n ] && [ "$9" = --json ] || exit 64
+        case "$4" in ''|-*|*[!a-zA-Z0-9_@.-]*) exit 64 ;; esac
+        case "$6" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) exit 64 ;; esac
+        case "$8" in [1-9]|[1-9][0-9]|100) ;; *) exit 64 ;; esac
+        exec "$cli" --with-meta "$@"
+        ;;
+    esac ;;
+  sessions|history|attachments|extract) exec "$cli" "$@" ;;
+esac
+printf '%s\n' 'Unsupported WeChat collector operation.' >&2
+exit 64

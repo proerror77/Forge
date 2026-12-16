@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -296,4 +297,106 @@ test('bounded read retries, pagination and fail-closed intake dedupe', async t =
   };
   await assert.rejects(f.run(), /CommunicationIntake HTTP 503/);
   assert.equal(attempts, 2);
+});
+
+test('微信归属裁决先于检查点和噪音开关，混合会话不进入共享快照或日程识别', async t => {
+  const dir = temp(t);
+  const now = new Date('2026-12-15T03:00:00Z');
+  const timestamp = now.getTime() / 1000;
+  const overrides = { 'wx:group@chatroom': { wechatScope: 'personal' }, 'wx:both': { wechatScope: 'mixed' } };
+  const conversations = Object.keys(overrides).map(rawKey => ({
+    channel: 'wechat', rawKey, rawSourceRef: rawKey.slice(3), peerName: '客户', occurredAt: now.toISOString(),
+    messages: [{ id: '1', direction: 'inbound', text: '请发方案和报价', occurredAt: now.toISOString() }],
+  }));
+  const prior = await buildIntakePlan({ conversations, classifier: 'rules', includeNoise: true });
+  assert.equal(prior.planned.length, 2);
+  const checkpoint = { channels: { wechat: { fingerprints: Object.fromEntries(prior.planned.map(row =>
+    [row.peerFingerprint, { digest: row.digest, relationshipClass: 'existing_client' }])) } } };
+  const plan = await buildIntakePlan({ conversations, checkpoint, overrides, classifier: 'rules', includeNoise: true });
+  assert.deepEqual([plan.planned.length, plan.skippedCheckpoint.length, plan.skippedPreFilter.length], [0, 0, 2]);
+
+  const cachePath = join(dir, 'cache.json'), overridesPath = join(dir, 'overrides.json');
+  writeFileSync(overridesPath, JSON.stringify(overrides));
+  const recognized = [];
+  const report = await collectAndIngest({
+    mode: 'dry-run', channels: ['wechat'], classifier: 'rules', includeNoise: true, now,
+    token: '', gatewayUrl: 'http://127.0.0.1:1', knownContactsPath: null, overridesPath,
+    personalRouteSince: new Date(now.getTime() - 60000).toISOString(),
+    unifiedCachePath: cachePath, busLockPath: join(dir, 'lock'),
+    wechatCollectorOptions: {
+      recognizeImages: async ({ username }) => { recognized.push(username); return { events: [], pending: 0 }; },
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions: conversations.map(({ rawSourceRef: username }) => ({ username, chat: username, timestamp })) }
+        : { messages: [{ id: '1', content: '请发方案和报价', sender: '客户', timestamp }] },
+      ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+    },
+  });
+  assert.equal(report.plannedCount, 0);
+  assert.deepEqual(recognized, ['group@chatroom']);
+  const snapshot = JSON.parse(readFileSync(cachePath, 'utf8'));
+  assert.deepEqual(snapshot.companyRoutedRawKeys, {});
+  assert.deepEqual(snapshot.channels.wechat.map(c => c.rawKey), ['wx:group@chatroom']);
+});
+
+test('首次安装允许缺省规则，启用 .required 后微信规则丢失即停，其他渠道不受影响', t => {
+  const home = temp(t);
+  const moduleUrl = new URL('./collect-comm-intake.mjs', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { mkdirSync, writeFileSync } from 'node:fs';
+    import { dirname } from 'node:path';
+    import { DEFAULT_OVERRIDES_PATH as path, loadTriageOverrides, collectAndIngest } from ${JSON.stringify(moduleUrl)};
+    assert.ok(path.startsWith(process.env.HOME + '/'));
+    assert.deepEqual(await loadTriageOverrides(), {});
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path + '.required', '', { mode: 0o600 });
+    await assert.rejects(loadTriageOverrides(), /unreadable_triage_overrides/);
+    const run = channel => collectAndIngest({
+      channels: [channel], mode: 'dry-run', token: '', fixtureData: { channels: {} },
+    });
+    await assert.rejects(run('wechat'), /unreadable_triage_overrides/);
+    assert.equal((await run('gmail')).status, 'ok');
+    writeFileSync(path, '{"wx:private":{"wechatScope":"personal"}}');
+    assert.equal((await loadTriageOverrides())['wx:private'].wechatScope, 'personal');
+  `], { env: { HOME: home } });
+});
+
+test('启用归属规则后拒绝昵称回退和错配历史，不将群聊重命名为销售线索', async t => {
+  const dir = temp(t);
+  const now = new Date('2026-12-15T03:00:00Z');
+  const timestamp = now.getTime() / 1000;
+  const overridesPath = join(dir, 'overrides.json'), cachePath = join(dir, 'cache.json');
+  const overrides = { 'wx:group@chatroom': { wechatScope: 'personal' }, 'wx:both': { wechatScope: 'mixed' } };
+  writeFileSync(overridesPath, JSON.stringify(overrides));
+  const calls = [];
+  const options = {
+    ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+    execJson: async (_, args) => {
+      if (args.includes('sessions')) return { sessions: [
+        { chat: 'group-name', timestamp },
+        ...['alias', 'unreachable', 'bad-row', 'both'].map(username => ({ username, chat: 'group-name', timestamp })),
+      ] };
+      const name = args[args.indexOf('history') + 1];
+      calls.push(name);
+      if (name === 'unreachable') throw new Error('unavailable');
+      return {
+        username: name === 'alias' ? 'group@chatroom' : name,
+        messages: [{ id: '1', sender: '客户', content: '请发方案和报价', timestamp,
+          ...(name === 'bad-row' ? { username: 'group@chatroom' } : {}) }],
+      };
+    },
+  };
+  const report = await collectAndIngest({
+    mode: 'dry-run', channels: ['wechat'], classifier: 'rules', includeNoise: true, now,
+    token: '', gatewayUrl: 'http://127.0.0.1:1', knownContactsPath: null, overridesPath,
+    unifiedCachePath: cachePath, busLockPath: join(dir, 'lock'), wechatCollectorOptions: options,
+  });
+  assert.equal(report.plannedCount, 0);
+  assert.ok(!calls.includes('group-name'));
+  assert.equal(report.channelMeta.wechat.identityHolds, 3);
+  assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).channels.wechat, []);
+  const local = await collectWechatChannel({
+    ...options, overrides, startMs: now.getTime() - 60000, nowIso: now.toISOString(),
+  });
+  assert.deepEqual(local.items.map(conv => conv.rawKey), ['wx:both']);
 });

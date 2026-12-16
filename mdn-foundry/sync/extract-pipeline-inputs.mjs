@@ -24,7 +24,7 @@ import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { collectAndIngest, readIntakePage } from './collect-comm-intake.mjs';
+import { collectAndIngest, loadTriageOverrides, makePeerFingerprint, readIntakePage } from './collect-comm-intake.mjs';
 import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
@@ -194,6 +194,24 @@ export function crmPersonRows(persons) {
   }).filter(row => hasPrefix(CRM_PERSON_ID_PREFIXES, row.id));
 }
 
+// The canonical snapshot may still expose user-owned text after CSV correction.
+// Only the owner's enumerated archived rows are masked; keep all identifiers and links.
+function archivedWechatRedactions(overrides) {
+  const byPeer = new Map();
+  for (const [key, rule] of Object.entries(overrides)) {
+    if (!key.startsWith('wx:') || rule?.wechatScope !== 'personal' || rule.redactIntakeIds === undefined) continue;
+    if (!Array.isArray(rule.redactIntakeIds)
+      || rule.redactIntakeIds.some(id => typeof id !== 'string' || !/^\S+$/u.test(id))) {
+      throw new Error('invalid_wechat_redaction_ids');
+    }
+    const peer = makePeerFingerprint('wechat', key);
+    const ids = byPeer.get(peer) ?? new Set();
+    for (const id of rule.redactIntakeIds) ids.add(id);
+    byPeer.set(peer, ids);
+  }
+  return byPeer;
+}
+
 export async function extractPipelineInputs(opts = {}) {
   const {
     windowHours = 72,
@@ -240,6 +258,7 @@ export async function extractPipelineInputs(opts = {}) {
       channels,
       classifier: 'auto',
       includeNoise: false,
+      overridesPath: opts.overridesPath,
       personalRouteSince: process.env.MDN_PERSONAL_ROUTE_SINCE || null,
     });
   }
@@ -257,6 +276,8 @@ export async function extractPipelineInputs(opts = {}) {
   ];
 
   const byId = new Map();
+  // Even --crm-only and captures limited to other channels re-export existing WeChat rows.
+  const redactions = archivedWechatRedactions(await loadTriageOverrides(opts.overridesPath));
   for (const obj of existingIntakes) {
     const p = obj.properties ?? {};
     const id = String(p.id || obj.ref?.id || '').trim();
@@ -294,6 +315,15 @@ export async function extractPipelineInputs(opts = {}) {
       occurredAt: p.occurredAt ?? p.recordedAt ?? '',
       confirmationState: p.confirmationState ?? 'provisional',
     });
+    if (p.channel === 'wechat' && p.sourceSystem === 'wechat' && p.triageState === 'archived_noise'
+      && p.id === id && (!obj.ref || obj.ref.id === id) && redactions.get(p.peerFingerprint)?.has(id)) {
+      Object.assign(byId.get(id), {
+        name: '微信私人群聊（已遮盖）',
+        peerLabel: '私人群聊',
+        topicSummary: '【个人群聊，已按本人要求遮盖正文】',
+        triageReason: '本人确认属于个人群聊，不纳入公司业务',
+      });
+    }
   }
 
   let newlyExtractedCount = 0;

@@ -3412,6 +3412,38 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
+// Phase A persists source evidence independently of semantic recall. A failed
+// recall still stops extraction and every operational action in Phase B.
+export async function preparePersonalSync({ client, opts, companyCtx, pipelineRows, ingest = ingestViaPipeline }) {
+  let pipelineIngestion;
+  if (opts.apply) {
+    const pipelineService = (name, input) => client.service(name, input);
+    const pipelineOptions = {
+      inputDir: join(opts.personalHomeDir, 'pipeline-inputs'),
+      companyOrgNames: companyCtx.orgNames,
+    };
+    const [contactIdentities, interactions, evidences] = await Promise.all([
+      ingest(pipelineService, 'contactIdentities', pipelineRows.contactIdentities, pipelineOptions),
+      ingest(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
+      ingest(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
+    ]);
+    pipelineIngestion = { contactIdentities, interactions, evidences };
+    // Excluded and quarantined rows must never participate in later bindings.
+    filterPersistedPipelineRows(pipelineRows, Object.values(pipelineIngestion));
+  }
+
+  // The portfolio scan competes with the other reads for the same gateway.
+  // Do not treat a failed scan as an empty list of closed or archived items.
+  const existingMattersRes = await client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false });
+  const [activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters] = await Promise.all([
+    client.evaluateFunction('MatchActiveEventsAndCommitments', {}),
+    client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: true }),
+    client.queryAll('Task'),
+    client.queryAll('Matter'),
+  ]);
+  return { pipelineIngestion, existingMattersRes, activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters };
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const nowDate = new Date();
@@ -3457,15 +3489,9 @@ async function main() {
 
   const pipelineRows = buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt });
 
-  // 2. Recall active ontology context + closed Tasks/Matters BEFORE semantic extraction
-  //    (prevents duplicate Events/Matters and guarantees dropped/done Tasks & archived Matters NEVER resurrect!)
-  const [activeRecall, existingMattersRes, existingPeopleRes, allExistingTasks, allExistingMatters] = await Promise.all([
-    client.evaluateFunction('MatchActiveEventsAndCommitments', {}),
-    client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false }),
-    client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: true }),
-    client.queryAll('Task').catch(() => []),
-    client.queryAll('Matter').catch(() => []),
-  ]);
+  const {
+    pipelineIngestion, existingMattersRes, activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters,
+  } = await preparePersonalSync({ client, opts, companyCtx, pipelineRows });
   const closedTaskIndex = buildClosedTaskIndex(allExistingTasks);
   const archivedMatterDedupeKeys = new Set();
   const archivedMatterTitleFps = new Set();
@@ -3673,22 +3699,6 @@ async function main() {
     );
     return;
   }
-
-  // =========================================================================
-  // Phase A: Foundry D1 Pipelines (CSV snapshot -> expectations/quarantine -> Indexing -> lineage)
-  // =========================================================================
-  const pipelineService = (name, input) => client.service(name, input);
-  const pipelineOptions = {
-    inputDir: join(opts.personalHomeDir, 'pipeline-inputs'),
-    companyOrgNames: companyCtx.orgNames,
-  };
-  const [cidIngest, interIngest, evIngest] = await Promise.all([
-    ingestViaPipeline(pipelineService, 'contactIdentities', pipelineRows.contactIdentities, pipelineOptions),
-    ingestViaPipeline(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
-    ingestViaPipeline(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
-  ]);
-  // Quarantined and boundary-excluded rows never reached the Ontology: leave them out of every later binding.
-  filterPersistedPipelineRows(pipelineRows, [cidIngest, interIngest, evIngest]);
 
   const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
   const evidenceIdToChannel = new Map(
@@ -4428,11 +4438,7 @@ async function main() {
       gmail: { status: gmail.status, cacheHit: Boolean(gmail.cacheHit), threads: gmail.threads.length },
       aiSessions: { status: aiSessions.status, sessions: aiSessions.sessions.length },
     },
-    pipelineIngestion: {
-      contactIdentities: cidIngest,
-      interactions: interIngest,
-      evidences: evIngest,
-    },
+    pipelineIngestion,
     actionUpdates: stats,
   };
 
