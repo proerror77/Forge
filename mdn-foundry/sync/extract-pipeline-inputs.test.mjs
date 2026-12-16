@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { FIELD_AUTHORITY } from '../implementation.mjs';
+import { makePeerFingerprint } from './collect-comm-intake.mjs';
 import * as extractor from './extract-pipeline-inputs.mjs';
 
 const live = (type, id, properties = {}) => ({ ref: { type, id }, revision: 2, properties: { id, name: id, ...properties } });
@@ -215,4 +216,49 @@ test('分页响应体超时只重读当前页，通讯扫描与 CRM 扫描分开
   });
   assert.deepEqual(attempts, [undefined, 'c', 'c']);
   assert.equal(report.files.crm_organizations.rows, 2);
+});
+
+test('重复抽取旧快照只遮盖本人指定的私人微信归档记录四个字段', async t => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'wechat-redact-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const overridesPath = join(outputDir, 'rules.json');
+  const peer = 'wx:group@chatroom';
+  const raw = {
+    channel: 'wechat', sourceSystem: 'wechat', triageState: 'archived_noise',
+    peerFingerprint: makePeerFingerprint('wechat', peer),
+    name: '旧标题', peerLabel: '旧群名', topicSummary: '旧正文', triageReason: '旧原因',
+    sourceId: 'stable-id', sourceVersion: 'stable-version', matchedOrganizationId: 'org-1',
+  };
+  const items = [
+    {}, { channel: 'gmail' }, { sourceSystem: 'other' }, { sourceSystem: undefined },
+    { triageState: 'ingested' }, { peerFingerprint: makePeerFingerprint('wechat', 'wx:other') },
+    { peerFingerprint: makePeerFingerprint('wechat', 'wx:mixed') }, {},
+  ].map((props, i) => live('CommunicationIntake', 'comm-in-' + i, { ...raw, ...props }));
+  const csvPath = join(outputDir, 'comm_intake.csv');
+  const opts = {
+    outputDir, overridesPath, token: 'synthetic', triggerPipelines: false, crmOnly: true,
+    fetcher: async (_url, { body }) => Response.json({
+      items: JSON.parse(body).query.type === 'CommunicationIntake' ? items : [],
+    }),
+  };
+  await writeFile(overridesPath, '{}');
+  await extractor.extractPipelineInputs(opts);
+  const original = await readFile(csvPath, 'utf8');
+  const [header, first, ...rest] = original.split('\n');
+  const expected = [header, first.replace('旧标题', '微信私人群聊（已遮盖）')
+    .replace('旧群名', '私人群聊').replace('旧正文', '【个人群聊，已按本人要求遮盖正文】')
+    .replace('旧原因', '本人确认属于个人群聊，不纳入公司业务'), ...rest].join('\n');
+  const redactIntakeIds = items.slice(0, -1).map(row => row.ref.id);
+  await writeFile(overridesPath, JSON.stringify({
+    [peer]: { wechatScope: 'personal', redactIntakeIds },
+    'wx:mixed': { wechatScope: 'mixed', redactIntakeIds },
+  }));
+  for (const crmOnly of [true, false]) {
+    await extractor.extractPipelineInputs({ ...opts, crmOnly, channels: ['gmail'],
+      collectAndIngestFn: async () => ({ plannedPayloads: [] }) });
+    assert.equal(await readFile(csvPath, 'utf8'), expected);
+  }
+  await writeFile(overridesPath, JSON.stringify({ [peer]: { wechatScope: 'personal', redactIntakeIds: 'all' } }));
+  await assert.rejects(extractor.extractPipelineInputs(opts), /invalid_wechat_redaction_ids/);
+  assert.equal(await readFile(csvPath, 'utf8'), expected);
 });
