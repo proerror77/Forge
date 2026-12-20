@@ -177,6 +177,18 @@ function eligibleForSweep(row) {
     !/合同|工作|同事|公司|[项項]目|[报報]价|如果|假如|要是|[没沒]有|[别別]人|[转轉]告|[说說]过|完成|[办辦]妥|[发發]完|不行|上次/u.test(row.text);
 }
 
+// 限于个人服务和日常协助。问候、建议、孤立时间或答复不能独立立项。
+const AVAILABILITY = /(?:今天|明天|今晚|明[早晚]|早上|[上下]午|晚上|中午|稍[后後]|等[等下]|一[会會][儿兒]?|待[会會]|[周週][一二三四五六日天]|[几幾][点點])/u;
+const SERVICE = /(?:剪[发發髮]|剪[头頭][发發髮]|理[发發髮]|洗[牙车車]|看牙|做指甲|按摩|修[车車]|配眼[镜鏡]|体[检檢]|體檢|打疫苗)/u;
+const SERVICE_TIME = /^(?:那|我)?(?:估[计計]|大概|差不多|可能|预计|預計)?(?:早上|[上下]午|晚上|中午)?(?:[一二三四五六七八九十两兩]{1,2}[点點]半?|(?:[01]?\d|2[0-3])(?:[点點]半?|:[0-5]\d))(?:左右|[过過][来來]|到)?[吧哦啊。!\s]*$/u;
+const VISIT_QUERY = /^(?:你|您)?(?:等[等下]|一[会會][儿兒]?|待[会會]|稍[后後]|今天|今晚|明天|[上下]午|晚上)?(?:你|您)?(?:在不在家|在家[不吗嗎么麼]?)[?？]/u;
+const VISIT_PURPOSE = /(?:去|[来來]|就|想|[顺順]便|打算|准[备備])(?:去|[来來])?(?:看看|看望|探望|拜[访訪]|找|探[视視])(?:你|您)/u;
+const DEFERRED_SETUP = /^(?:那|我|我[们們]|咱[们們])?(?:找|挑|[约約]|改)(?:[个個]?[时時][間间]|一?天|[个個]日子)(?:再|去|[来來]|一起|[帮幫]你|[过過][去来來]){0,3}\s*(?:set\s*up|安装|安裝|配置|[调調][试試]|[设設]置)(?:一下|好)?(?:路由器|[电電][脑腦]|[电電][视視]|打印[机機]|[设設][备備])?[。!吧\s]*$/iu;
+function personalCue(row) {
+  return eligibleForSweep(row) &&
+    !/代[为為]|[转轉][发發述]|[转轉][给給]|[转轉][账賬]|[汇匯]款|付款|取款|[收汇匯]款|[银銀]行|[转轉]交|[报報]表|出差|[办辦]公|[领領][导導]|同[学學][说說]|[说說][:：]|[说說]要|[别別]来|不用|不用了|不在家|不了|不方便|[没沒]空|不想|不可以|不帮|不幫|做完|[弄剪修]好[了啦]|[弄剪修]完|刚才|剛才|已[经經]/u.test(row.text);
+}
+
 function reviewOmissions(rows, obs, leads) {
   const evidenceId = obs._evidenceId;
   if (obs.isGroup !== false || !obs.title || SELF.test(obs.title) ||
@@ -193,6 +205,33 @@ function reviewOmissions(rows, obs, leads) {
       leads.push({ kind, reason, evidenceId, sourceNos });
       for (const n of sourceNos) covered.add(n);
     };
+    if (personalCue(row)) {
+      const adjacent = personalCue(next) && close(row, next);
+      if (!row.self && VISIT_QUERY.test(row.text) && AVAILABILITY.test(row.text) &&
+          adjacent && next.speaker === row.speaker && VISIT_PURPOSE.test(next.text)) {
+        add('events', 'visit_proposal');
+        continue;
+      }
+      if (!row.self && AVAILABILITY.test(row.text) && /(?:有空|方便|可(?:以|否)|能否|能不能|可不可以)[帮幫]我/u.test(row.text) &&
+          (SERVICE.test(row.text) || /[帮幫]我(?:取|寄|拿|搬|修|照[顾顧]|接送|[带帶])[^?？]{1,15}[?？吗嗎]/u.test(row.text))) {
+        add('tasks', 'unaccepted_request');
+        continue;
+      }
+      if (row.self && adjacent && !next.self) {
+        if (DEFERRED_SETUP.test(row.text) && /^(?:好(?:的)?|行|可以|没问题|沒問題|ok)(?:[,。!\s]+(?:好的?|行|可以|ok))?[。!\s]*$/iu.test(next.text)) {
+          add('tasks', 'setup_unscheduled');
+          continue;
+        }
+        // 本人询问服务，对方询问时间，本人给出估计时段。只标两个实质行。
+        const slot = rows[i + 2];
+        if (AVAILABILITY.test(row.text) && SERVICE.test(row.text) && /(?:能|可[以否]|方便|有空).{1,16}[?？吗嗎]/u.test(row.text) &&
+            /[几幾][点點]|什[么麼][时時]候/u.test(next.text) && personalCue(slot) && slot.self &&
+            close(row, slot) && close(next, slot) && SERVICE_TIME.test(slot.text)) {
+          add('events', 'proposed_slot', [row.n, slot.n]);
+          continue;
+        }
+      }
+    }
     if (!row.self) {
       if (REMINDER_REQUEST.test(row.text)) add('tasks', 'unaccepted_request');
       else if (contactAccepted(rows, i)) add('tasks', 'contact_request_acknowledged');
@@ -411,10 +450,10 @@ export function appendWechatReview(extraction, chunk, review) {
 // Immutable local receipts. A separate resolution marker survives replays of
 // an old Evidence. No model text or user-entered notes belong in this store.
 const SOURCE_REASONS = new Map([
-  ['tasks', new Set(['contact_request_acknowledged', 'unbound_action', 'discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
+  ['tasks', new Set(['setup_unscheduled', 'contact_request_acknowledged', 'unbound_action', 'discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
   ['decisions', new Set(['unbound_action', 'unresolved_matter', 'tentative_selection'])],
   ['commitments', new Set(['unbound_action', 'promised_followup', 'unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
-  ['events', new Set(['accompaniment_requested', 'unbound_action', 'tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
+  ['events', new Set(['visit_proposal', 'accompaniment_requested', 'unbound_action', 'tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
     'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
     'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal', 'proposed_slot',
     'absence_time_unclear', 'peer_attendance_unclear'])],

@@ -4363,7 +4363,7 @@ function sourceReport(message, checked) {
   if (REPORT_PROGRESS.test(text) || REPORT_STATE.test(text) || DOCUMENTED_MEASURE.test(text)) return ['事实', 'source_report'];
   if (cue) return cue;
   if (/^(?:我|他|她|[还還]有|[这這那]个|[这這那]個|(?:情[况況]|[状狀][态態])(?:越[来來]越.+|.+不明)?|\d+[\s-]*\w*)$/u.test(text) ||
-      WHEN.test(text) || LOGISTICS.test(text)) return ['不确定', 'missing_context'];
+      /^(?:今天|明天|今晚|明[早晚]|[上下]午|[周週][一二三四五六日天]|[机機][场場]|[车車]站|地址|[时時][间間]|[点點]数|\d{1,2}[:点點]\d{0,2})[。!]*$/u.test(text)) return ['不确定', 'missing_context'];
   if (!REQUEST.test(text) && !/交付|[发發][给給]|[带帶][给給]|寄[给給]|提醒|[负負][责責]/u.test(text) &&
       (RESPONSE_ONLY.test(text.replace(/^\[[^\]]+\]\s*/u, '')) || EVALUATION.test(text) ||
        INTERPERSONAL.test(text)))
