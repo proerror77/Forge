@@ -37,7 +37,8 @@ async function hub(path = '', body) {
   const token = readFileSync(join(root, 'secrets/operator-token'), 'utf8').trim();
   const response = await fetch('http://127.0.0.1:8090/api/v1/platform/baselines' + path, {
     method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15000),
-    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    // Synchronous backups and resident restarts may outlive idle HTTP connections.
+    headers: { connection: 'close', authorization: 'Bearer ' + token, 'content-type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
   });
   assert(response.ok, 'Apollo Hub ' + path + ' HTTP ' + response.status);
