@@ -18,7 +18,7 @@ function parse(line, n) {
   const ms = Date.parse(parts[1]);
   if (!Number.isFinite(ms)) return null;
   const text = parts[3].normalize('NFKC').replace(/\u0008+$/u, '').trim();
-  if (!text || /[\u0008]|https?:\/\/|^>/.test(text)) return null;
+  if (!text || !parts[2].trim()) return null;
   return { n, ms, local: new Date(ms + 28800000).toISOString(), text, speaker: parts[2], self: SELF.test(parts[2]) };
 }
 
@@ -273,21 +273,30 @@ function sweepOmissions(rows, evidenceId, leads) {
 
 // 所有待核路径共用同一段的身份和撤回校验。保留空位，避免改变后段的引用编号。
 export function reviewRows(obs, offset) {
+  return reviewEligibility(obs, offset).rows;
+}
+
+// 无法解析的单聊必须重试。仅明确的范围排除、分享内容和已撤回请求可跳过二审。
+export function reviewEligibility(obs, offset) {
   const lines = (obs.transcript ?? '').split('\n');
   if (obs.kind !== 'wechat_thread' || obs.isGroup !== false || !obs._evidenceId ||
       /@chatroom|@openim/i.test(obs.sessionKey ?? ''))
-    return lines.fill(null);
+    return { rows: lines.fill(null), invalid: typeof obs.isGroup !== 'boolean' };
   const rows = lines.map((line, i) => parse(line, offset + i + 1));
   const title = typeof obs.title === 'string' ? obs.title.trim() : '';
   if (obs.title != null && (!title || SELF.test(title) ||
-      rows.some(r => r && !r.self && r.speaker !== title))) return rows.fill(null);
+      rows.some(r => r && !r.self && r.speaker !== title))) return { rows: rows.fill(null), invalid: true };
+  const invalid = !title || rows.some(r => !r);
+  for (const [i, row] of rows.entries()) {
+    if (row && /[\u0008]|https?:\/\/|^>/.test(row.text)) rows[i] = null;
+  }
   for (let i = 1; i < rows.length; i++) {
     const prev = rows[i - 1], next = rows[i];
     if (prev && !prev.self && next && next.speaker === prev.speaker && close(prev, next) &&
         /^(?:算了|不用了|不必了|不要了|不用麻烦了|不用麻煩了|never mind)[。.!！\s]*$/iu.test(next.text))
       rows[i - 1] = null;
   }
-  return rows;
+  return { rows, invalid };
 }
 
 export function reviewWechatActions(observations) {

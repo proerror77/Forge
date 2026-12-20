@@ -14,7 +14,7 @@ const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
 import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
-import { appendWechatReview, collectWechatReview, persistWechatReviewQueue, reviewRows } from './wechat-action-review.mjs';
+import { appendWechatReview, collectWechatReview, persistWechatReviewQueue, reviewRows, reviewEligibility } from './wechat-action-review.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -4490,13 +4490,16 @@ function omissionReason(row, cue, neighbours) {
   }
 }
 
-async function checkWechatOmissions(chunk, checked, review, reviewer, config, firstId) {
+async function checkWechatOmissions(chunk, checked, review, reviewer, config, firstId, coverage) {
   const sources = new Map(), segments = [];
   let offset = 0;
   for (const obs of chunk) {
-    const rows = reviewRows(obs, offset);
+    const { rows, invalid } = reviewEligibility(obs, offset);
     offset += rows.length;
-    if (typeof obs.title !== 'string' || !obs.title.trim() || !rows.some(Boolean)) continue;
+    if (invalid) return 'invalid_omission_input';
+    const examined = rows.filter(Boolean).length;
+    coverage.set(obs._evidenceId, { examined, excluded: rows.length - examined });
+    if (!examined) continue;
     sources.set(obs._evidenceId, rows);
     segments.push({ evidenceId: obs._evidenceId, lines: rows.flatMap((r, i) =>
       r ? [{ n: i + 1, speaker: r.self ? 'self' : 'peer', text: r.text }] : []) });
@@ -4561,8 +4564,9 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
   }
   const review = checked.ok ? reconcileWechatReview(chunk, checked, result.review) : [];
   const before = review.length;
+  const coverage = new Map();
   if (checked.ok && reviewer) {
-    const reason = await checkWechatOmissions(chunk, checked, review, reviewer, config, receipt.id);
+    const reason = await checkWechatOmissions(chunk, checked, review, reviewer, config, receipt.id, coverage);
     if (reason) return {
       ok: false, batch: null, confirmed: [], review, retryReview: true,
       held: [...checked.held, { kind: 'batch', reason }], auditRows: checked.auditRows,
@@ -4572,6 +4576,7 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
     ...checked,
     ...(checked.ok && { auditRows: reportWechatRows(chunk, checked.auditRows) }),
     review, omissionReview: review.length - before,
+    ...(coverage.size && checked.ok ? { omissionCoverage: Object.fromEntries(coverage) } : {}),
     // Reserve even withheld aliases so a rejected model key cannot resolve to
     // an unrelated recalled person, matter or previously active commitment.
     declarations: checked.ok ? result : undefined,
@@ -4709,7 +4714,8 @@ export function summarizeWechatEvidence(chunk, result) {
     const incoming = anchors.get(evidenceId) ?? [];
     if (incoming.some(n => !Number.isSafeInteger(n) || n < 1 || n > rows.length))
       throw new Error('Invalid WeChat participant row');
-    return { evidenceId, rows, incoming: [...incoming] };
+    const coverage = result.omissionCoverage?.[evidenceId];
+    return { evidenceId, rows, incoming: [...incoming], ...(coverage && { omissionCoverage: coverage }) };
   });
   if (offset !== result.auditRows.length) throw new Error('WeChat audit count mismatch');
   return summaries;
