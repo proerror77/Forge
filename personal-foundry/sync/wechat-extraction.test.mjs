@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   chunkPersonalObservations, buildWechatExtractionPayload, validateWechatExtraction,
-  extractPersonalChunk, createBatchReferences,
+  extractPersonalChunk, createBatchReferences, bindPersistedInteractionContexts,
 } from './sync-personal-life.mjs';
 import { confirmedWindow } from './wechat-window.mjs';
 
@@ -142,7 +142,14 @@ function verifyOne(kind, text, speaker, overrides = {}) {
   const label = { events: '活动', decisions: '决定', tasks: '待办', commitments: '承诺' }[kind];
   const proposed = { ...cited, ...(kind === 'tasks' ? { actionQuote: text, sourceTimestamp: at } : {}), ...overrides };
   const r = { ...good(), tasks: [], events: [], audit: [[1, label, '摘要']], [kind]: [proposed] };
-  return validateWechatExtraction(r, [{ ...first, transcript: `[${at}] ${speaker}: ${text}` }], {
+  let transcript = `[${at}] ${speaker}: ${text}`;
+  if (kind === 'commitments') {
+    proposed.counterpartyPersonKey = 'peer';
+    transcript += `\n[${at}] 甲: 文件清单在这里`;
+    r.audit.push([2, '事实', '清单']);
+    r.people.push({ key: 'peer', contactIdentityId: 'c', sourceNos: [2] });
+  }
+  return validateWechatExtraction(r, [{ ...first, transcript }], {
     existingActiveEvents: [{ id: 'evt1' }, { id: 'evt2' }],
   });
 }
@@ -278,5 +285,66 @@ test('explicit request, unresolved intent and third-party wish do not change wit
       assert.equal(r.auditRows[0].category, expected, body);
       assert.equal(r.auditRows[0].rawCategory, rawCategory);
     }
+  }
+});
+
+test('WeChat action aliases require a unique validated declaration from the same DM, across segments', () => {
+  const from = { ...first, transcript: `[${at}] 甲: I will send you the form tomorrow.\n[${at}] 我: 已定明天跑步` };
+  const other = { ...second, transcript: `[${at}] 乙: 文件清单在这里` };
+  const person = { key: 'peer', contactIdentityId: 'c', sourceNos: [3], evidenceId: 'e2', name: '乙' };
+  const promise = { ...cited, direction: 'to_self', counterpartyPersonKey: 'peer' };
+  const plan = { ...cited, sourceNos: [2], participantPersonKeys: ['peer'] };
+  const data = { ...good(), tasks: [], audit: [[1, '承诺', '发送'], [2, '活动', '跑步'], [3, '事实', '清单']],
+    people: [person], commitments: [promise], events: [plan] };
+  const check = (patch, a = from, b = other) => validateWechatExtraction({ ...data, ...patch }, [a, b],
+    { existingPeople: [{ id: 'known', name: '乙' }] });
+  const ok = check({});
+  assert.deepEqual(ok.batch.commitments, [promise]);
+  assert.deepEqual(ok.batch.events, [plan]);
+  assert.equal(ok.held.length, 0);
+  const reject = result => {
+    assert.deepEqual(result.batch.commitments, []);
+    assert.deepEqual(result.batch.events, []);
+    assert.equal(result.held.filter(h => h.reason === 'wrong_action_contact').length, 2);
+    assert.ok(result.auditRows.slice(0, 2).every(a => a.reason !== 'grounded_action'));
+  };
+  reject(check({}, { ...from, _contactIdentityId: 'different' }));
+  reject(check({}, { ...from, isGroup: true }));
+  reject(check({}, { ...from, _contactIdentityId: null }));
+  reject(check({}, from, { ...other, isGroup: true }));
+  reject(check({}, from, { ...other, _contactIdentityId: 'different' }));
+  reject(check({ people: [person, { ...person, key: ' peer ', contactIdentityId: 'different' }] }));
+  reject(check({ people: [{ ...person, evidenceId: 'e1' }] }));
+  for (const key of [undefined, '', 'unknown', 'known', '乙', ['peer']]) {
+    reject(check({ commitments: [{ ...promise, counterpartyPersonKey: key }],
+      events: [{ ...plan, participantPersonKeys: ['peer', key] }] }));
+  }
+  assert.equal(check({ events: [{ ...plan, participantPersonKeys: 'peer' }] }).batch.events.length, 0);
+  // Removing a bad commitment also withdraws its authority as the sole
+  // source of the participant used by the other, otherwise valid action.
+  reject(check({ commitments: [{ ...promise, counterpartyPersonKey: 'other' }],
+    people: [{ ...person, ...cited }] }));
+});
+
+test('only successfully bound, unique WeChat Evidence can authorize the resolved action peer', async () => {
+  const boundWechatPeers = new Map();
+  const peer = { type: 'Person', id: 'peer' };
+  await bindPersistedInteractionContexts({
+    client: { applyAction: async () => {} }, selfRef: { id: 'self' }, resolveParticipant: () => peer,
+    validCidIds: new Set(['c']), validInteractionIds: new Set(['i']), validEvidenceIds: new Set(['e1', 'e2', 'e3']),
+    wechat: { threads: [first, second, second, { ...first, _evidenceId: 'e3', _contactIdentityId: 'excluded' },
+      { ...first, _evidenceId: 'excluded' }] }, boundWechatPeers,
+  });
+  assert.deepEqual([...boundWechatPeers], [['e1', peer], ['e2', null], ['e3', null]]);
+  const refs = createBatchReferences({ people: [{ key: 'alias' }, { key: 'unbound' }] },
+    { people: new Map([['known', peer], ['unbound', peer]]) });
+  refs.people.bind('alias', peer, '甲');
+  assert.equal(refs.resolveWechatPeer('alias', boundWechatPeers.get('e1')), peer);
+  for (const id of ['e2', 'e3', 'excluded']) {
+    assert.equal(refs.resolveWechatPeer('alias', boundWechatPeers.get(id)), undefined);
+  }
+  assert.equal(refs.resolveWechatPeer('alias', { id: 'foreign' }), undefined);
+  for (const key of ['known', 'unbound', '甲', ['alias']]) {
+    assert.equal(refs.resolveWechatPeer(key, peer), undefined);
   }
 });

@@ -3271,6 +3271,7 @@ export async function bindPersistedInteractionContexts({
   validEvidenceIds,
   validCidIds,
   resolveParticipant,
+  boundWechatPeers,
 }) {
   const hourTag = String(observedAt ?? '').slice(0, 13);
   const bindings = [
@@ -3296,6 +3297,10 @@ export async function bindPersistedInteractionContexts({
         evidenceRefs: [{ type: 'Evidence', id: item._evidenceId }],
       },
     );
+    if (prefix === 'bind-wx' && boundWechatPeers) {
+      // Ambiguous Evidence must not authorize either peer.
+      boundWechatPeers.set(item._evidenceId, boundWechatPeers.has(item._evidenceId) ? null : peer || null);
+    }
     bound += 1;
   }
   return bound;
@@ -3599,6 +3604,9 @@ function batchIndex(rows = [], stable, recalledLabels) {
       if (aliases.has(key) && !duplicates.has(key)) aliases.set(key, ref);
       if (label) indexUniqueLabel(labels, label, ref);
     },
+    resolveDeclared(rawKey) {
+      if (typeof rawKey === 'string') return aliases.get(rawKey.trim());
+    },
     resolve(rawKey) {
       const key = String(rawKey ?? '').trim();
       if (!key) return undefined;
@@ -3611,8 +3619,13 @@ function batchIndex(rows = [], stable, recalledLabels) {
 }
 
 export function createBatchReferences(batch, recall = {}) {
+  const people = batchIndex(batch.people, recall.people, recall.personNames);
   return {
-    people: batchIndex(batch.people, recall.people, recall.personNames),
+    people,
+    resolveWechatPeer(key, boundPeer) {
+      const person = people.resolveDeclared(key);
+      return person?.id && person.id === boundPeer?.id ? person : undefined;
+    },
     matters: batchIndex(batch.matters, recall.matters, recall.matterTitles),
     commitments: batchIndex(batch.commitments, recall.commitments),
     events: batchIndex(batch.events),
@@ -3909,11 +3922,11 @@ export function validateWechatExtraction(result, observations, context = {}) {
       result[k].some(row => !row || typeof row !== 'object' || Array.isArray(row)))) return reject('invalid_schema');
 
   const held = [];
-  const anchors = new Set();
+  const anchors = new Map();
   let auditRows;
   function accept(row, kind, index, personSource) {
     function hold(reason) {
-      held.push({ kind, index, reason });
+      if (index !== undefined) held.push({ kind, index, reason });
       return false;
     }
     const ns = row?.sourceNos;
@@ -3956,7 +3969,7 @@ export function validateWechatExtraction(result, observations, context = {}) {
       if (kind === 'tasks' && !candidates.length) return hold('wrong_task_line');
       const grounded = candidates.filter(n => wechatActionAnchor(kind, row, lines[n - 1].message));
       if (!grounded.length) return hold('ungrounded_action');
-      for (const n of grounded) anchors.add(n);
+      anchors.set(row, grounded);
     }
     return true;
   }
@@ -3965,7 +3978,34 @@ export function validateWechatExtraction(result, observations, context = {}) {
   for (const kind of Object.keys(WECHAT_ACTION_CLASSES)) {
     batch[kind] = result[kind].filter((row, index) => accept(row, kind, index));
   }
-  auditRows = effectiveWechatAudit(audit, lines, anchors);
+  // Only an exact, unique declaration can identify the peer. Reserve even
+  // rejected keys, and never fall back to a name or an ID from recall.
+  // Revoking an action may weaken another alias's source. Re-evaluate until
+  // no further action loses its peer, then record final people holds once.
+  let previousSize;
+  do {
+    previousSize = anchors.size;
+    auditRows = effectiveWechatAudit(audit, lines, new Set([...anchors.values()].flat()));
+    const peers = batchIndex(result.people);
+    for (const person of result.people) {
+      if (typeof person.key === 'string' && accept(person, 'people')) {
+        peers.bind(person.key, person.contactIdentityId);
+      }
+    }
+    for (const kind of ['commitments', 'events']) {
+      batch[kind] = result[kind].filter((row, index) => {
+        if (!anchors.has(row)) return false;
+        const keys = kind === 'commitments' ? [row.counterpartyPersonKey] : row.participantPersonKeys ?? [];
+        const source = lines[row.sourceNos[0] - 1].o;
+        if (Array.isArray(keys) && keys.every(key =>
+          !source.isGroup && typeof source._contactIdentityId === 'string' && source._contactIdentityId.trim() &&
+          peers.resolveDeclared(key) === source._contactIdentityId)) return true;
+        anchors.delete(row);
+        held.push({ kind, index, reason: 'wrong_action_contact' });
+        return false;
+      });
+    }
+  } while (anchors.size < previousSize);
   for (const kind of ['people', 'preferences', 'matters']) {
     result[kind].forEach((row, index) => {
       if (!accept(row, kind, index)) return;
@@ -4736,8 +4776,10 @@ async function main() {
 
   await loadIdentityContexts(client, changedPeople.values(), identityContexts);
   // Bind AI Session, WeChat & Personal Gmail Interactions to their Evidence (skipping quarantined/excluded rows)
+  const boundWechatPeers = new Map();
   await bindPersistedInteractionContexts({
     client,
+    boundWechatPeers,
     selfRef,
     observedAt,
     aiSessions,
@@ -4754,7 +4796,10 @@ async function main() {
   // =========================================================================
   for (const batch of extractedBatches) {
     const refs = refsByBatch.get(batch);
-    const resolvePersonRef = refs.people.resolve;
+    const isWechat = declarations.has(batch);
+    const resolvePersonRef = isWechat
+      ? (key, evidenceId) => refs.resolveWechatPeer(key, boundWechatPeers.get(evidenceId))
+      : refs.people.resolve;
     const resolveMatterRef = refs.matters.resolve;
     // 2. Preferences (stated -> active, inferred -> candidate)
     for (const pref of batch.preferences ?? []) {
@@ -4835,7 +4880,7 @@ async function main() {
     // 5. Bidirectional Commitments (cross-chunk person/matter resolution + graph-aware accessScope)
     for (const c of batch.commitments ?? []) {
       if (!observations?.has(c.evidenceId) || !validEvidenceIds.has(c.evidenceId)) continue;
-      const counterRef = resolvePersonRef(c.counterpartyPersonKey);
+      const counterRef = resolvePersonRef(c.counterpartyPersonKey, c.evidenceId);
       if (!counterRef || counterRef.id === selfRef.id) continue;
       const cTitle = desensitize(c.title, 160);
       const deliverable = desensitize(c.deliverable, 600);
@@ -4891,6 +4936,8 @@ async function main() {
     // 6. Events (Schedule / Reschedule / Cancel with accurate sourceChannel, basisKind & graph-aware scope)
     for (const ev of batch.events ?? []) {
       if (ev.evidenceId && (!observations?.has(ev.evidenceId) || !validEvidenceIds.has(ev.evidenceId))) continue;
+      const participantKeys = ev.participantPersonKeys ?? [];
+      if (isWechat && participantKeys.some(key => !resolvePersonRef(key, ev.evidenceId))) continue;
       const evTitle = desensitize(ev.title, 160);
       if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
       if (
@@ -4958,9 +5005,9 @@ async function main() {
       const eDedupe = makeSlugKey('evt', `${evTitle}|${startIso.slice(0, 10)}`);
       const partList = [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }];
       const nonSelfParticipantIds = [];
-      for (const pk of ev.participantPersonKeys ?? []) {
-        const pr = resolvePersonRef(pk);
-        if (pr && pr.id !== selfRef.id) {
+      for (const pk of participantKeys) {
+        const pr = resolvePersonRef(pk, ev.evidenceId);
+        if (pr && pr.id !== selfRef.id && !nonSelfParticipantIds.includes(pr.id)) {
           partList.push({ person: pr, attendanceStatus: 'confirmed', role: 'companion' });
           nonSelfParticipantIds.push(pr.id);
         }
