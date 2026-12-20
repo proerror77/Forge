@@ -69,7 +69,7 @@ test('命令行保持有效的退出码，异常值统一为 1', () => {
   assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 256 }), 1);
 });
 
-test('日程补偿默认只读，本机实写禁止指定时钟或自定义端点', async t => {
+test('旧补偿命令对本机、指定时钟和自定义端点均只读', async t => {
   const calls = [];
   const server = createServer((req, res) => {
     calls.push(req.url);
@@ -84,8 +84,9 @@ test('日程补偿默认只读，本机实写禁止指定时钟或自定义端�
   const plan = await runLifeAutomation({ ...opts, mode: 'dry-run' });
   assert.equal(plan.completed, 0);
   assert.deepEqual(calls, ['/health', '/ontology/query', '/health']);
-  await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply' }), /本机/);
+  await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply' }), /仅可预览/);
+  await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply', personalGatewayUrl: 'http://127.0.0.1:4781' }), /仅可预览/);
   await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply', personalGatewayUrl: 'http://127.0.0.1:4781',
-    nowIso: '2099-01-01T00:00:00Z' }), /实时时钟/);
+    nowIso: '2099-01-01T00:00:00Z' }), /仅可预览/);
   assert.equal(calls.length, 3);
 });

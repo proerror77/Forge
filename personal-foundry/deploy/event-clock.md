@@ -1,17 +1,22 @@
-# PersonalLife 日程补偿与旧触发冻结
+# PersonalLife 日程到期与降级
 
-旧规则把确认时间加一小时当成日程完结时机。现在只按 Event.window.endAt 加 30 分钟判断。完成只表示日程结束，不证明参加。正式工作流保留，安装器不再创建旧规则。日历同步与晨报不再自动完结日程，lifecycle-sweep 仅对日程做预览，原有其他职责保持不变。
+原触发器按确认后停留一小时判断，可能提前或永远错过日程结束。启用新版 Foundry 后，唯一自动写入路径是 `ConfirmedEventEndAtRule` 调用原 `AutoCompletePastConfirmedEventWorkflow`。只扫描 `status=confirmed` 的 Event，按 `window.endAt` 加 1800 秒到期。动作固定以当前对象、`$revision` 和 30 分钟宽限执行。完结仅表示活动已结束，不证明参加。
 
-## 安装交接
+旧引擎可运行 `run-life-automation.sh --job event-clock --dry-run` 查看候选、下次到期时间和过期提议的复核摘要。旧补偿的 `--apply` 会被拒绝，安装器不注册补偿作业。生命周期扫描、日历同步和晨报不自动完结日程。原始微信采集与本迁移无关。
 
-1. 发布控制器先取得平台和个人安装维护锁，验证签名、安装和网关，停止本任务相关调度并排空。核对并备份旧脚本、作业、原发布和规则。原地安装需要同时部署 sync/event-clock.mjs、sync/run-life-automation.mjs 与 sync/sync-personal-life.mjs 的日程改动。按当前实装逐项合并，不要覆盖同期采集、账单和提醒改动。不要为迁移运行完整安装器。
-2. 仅对已有旧规则的安装，导入 deploy/event-clock-migration.mjs，传入同一已认证 PersonalLife 原生运行时的 db、Access、principal、metadata、release。调用 previewEventFreeze(context) 取只读快照。比对批准计划的规则、工作流、版本、发布和指纹，确认旧工作流无在途运行。旧规则已禁用时只读核验。没有旧规则的新安装仅可预览，不能启用依赖旧冻结凭据的补偿作业。
-3. 在恢复副本上调用 freezeEventRule(context, expected, archive) 并复核。archive(kind, value) 由控制器在受限目录独占写入 intent、confirmed，分别刷盘并保留。正式操作须先通过副本和独立复审，让控制器在持锁期间执行同一调用。它只按原 revision 修改 enabled，保持原游标和审核历史。网络断开、提交状态不明、写后回读失败时维持暂停，按原事务号和独立预检查证，禁止自动重发或重放历史。
-4. 本机执行 run-life-automation.sh --job event-clock --dry-run。只读核查过期 proposed 的复核摘要、已到期数量、下个时间点。启用前确认没有旧任务、并行日程驱动、取消历史歧义或越权候选。eventClockPlist(homeDir, nodeBin, approvedFreeze) 只生成本机 300 秒周期配置，默认不注册。第三个参数必须使用已按批准计划独立读回的冻结终态，固定 release、规则 ID、revision 与工作流 ID。配置文件用 0600 权限交由控制器保管，禁止运行时从网关重建审批配置。由获准发布控制器管理安装、启动和回退。若已有主调度器，须避免重复执行。
-5. 在下一次运行中，核对 release、verified 中的 requestId、实际 Event 状态及修订变化。候选已改期或取消会计入 invalidated。重复请求按发布、对象、修订和结束时间去重；出现空操作或写后核验失败时报告错误，先核查原请求回执。该扫描依赖机器在线，常规延迟可达一个周期，离线恢复后重扫。
-6. 回退先停本作业、排空并核对所有已完结的真实对象。恢复已验证脚本前像，保留旧规则冻结、原业务结果及审计。重新允许旧驱动前必须另行核对语义和游标，不通过 save_rule 重建旧规则。
+## 交接和开通
 
+1. 新装调用 `prepareEventClock(call)`。只有工作流、发布和相关规则均不存在时，才创建并发布工作流。重装只读核对，不重发已有草稿、替换规则或重置游标。改名、额外步骤、参数歧义、缺失发布和列表截断均中止。安装交接的 `automate.eventClock` 仅表示观察到的绑定，不构成授权。原位迁移不重跑完整安装器。
+2. 发布控制器先在副本演练。取得平台和个人安装维护锁，固定安装、签名、现役发布、工作流 ID、修订、发布代次以及新旧规则 ID。备份旧脚本、作业、游标、审批、规则、匹配记录和执行回执。停止外部写入与本地补偿，先用原索引器排空所有属主的任务，包括失败和等待审批的任务，再停索引器并复查。不得取消或重放历史。部署只读预览代码时保留同期采集等其他改动。
+3. 给迁移模块传入同一已认证 PersonalLife 运行时的 `db, metadata, Access, Objects, principal, release, automation`。从批准清单提供 `binding = {workflowId, revision, generation, legacyId, nativeId}`，代次为十进制字符串。只有已确认不存在的规则才可传 null。任何预检都不能替代安装清单。控制器的 `requireDrain()` 必须依据实时检查返回 `{maintenanceLocked:true, compensationStopped:true, indexersStopped:true, inFlight:0, dueAtSupported:true}`。在写事务中复核，不得硬编码成功。迁移模块不会自行获取机器锁或停进程。
+4. 有旧规则时先 `previewEventFreeze(context)`，核对原审批和发布。仅对启用的原规则执行 `freezeEventRule(context, expected, archive)`。它只改 enabled，完整核对游标、提交水位、修订和其他字段指纹。已冻结则比对原终态。全新安装可跳过此步。
+5. `previewNativeEventClock(context)` 在事务中核对原发布、唯一绑定、冻结和无在途，固定候选 ID、版本与结束时间的摘要。单次上限是全部可见 confirmed 日程 100 条，包含尚未到期的活动。核查过期候选和取消历史，任何歧义均暂停。用获准计划执行 `setNativeEventClock(context, expected, true, archive)`。新增通过同一事务内的 Foundry 原生规则服务完成。把独立读回的 `current.id` 记入新清单的 `nativeId`，保留原清单。再次提交准确的已启用状态不会改写规则。
+6. 每次变更的 `archive(kind, value)` 要独占创建受限文件并刷盘，分别保留 intent 的事务号和前像、confirmed 的独立读回。提交结果未知时保持暂停，按事务号、原回执和状态核对，禁止自动重发。恢复兼容索引器后，查 `inspect_workflow_evidence` 的 `effect=verified` 及对象状态和修订，核对改期、取消和未来活动没有写入，再恢复上游。
 
-## 切版和解冻互斥
+## 降级
 
-每次切版、回退、修改规则或解除冻结前，先持平台和个人安装维护锁，停止 event-clock 调度，确认进程退出并排空已发出的请求。若提交状态未知，先按原请求核对执行和对象回执。每次发布改变后必须重新核准并生成本机配置，再按新的冻结终态独立预检。解冻后补偿作业保持停用。扫描在启动、每次提交前、每次写后及结束时重新验证现役发布和唯一冻结绑定。客户端检查与服务端动作分属不同请求，禁止在维护窗口并行启动其他写入。只读预览不需要冻结凭据。
+沿用双锁和排空顺序，保持原生规则启用直至原索引器排空，停索引器并重新预检。执行 `setNativeEventClock(context, expected, false, archive)`，只关闭已核准的原生规则，保持匹配集、发布、旧规则冻结、原审批和业务结果。确认独立读回后才能启动不支持 dueAt 的旧引擎。旧引擎仅预览。重新升级不得自动清空或重建冻结的规则，需另行复核原生匹配和取消历史。
+
+## 隔离验证
+
+运行 `node --test personal-foundry/deploy/event-clock-migration.test.mjs personal-foundry/sync/{event-clock,run-life-automation}.test.mjs`。另将 `PERSONAL_CLOCK_TEST_ENGINE` 指向编译好的 Foundry dist/engine、`PERSONAL_CLOCK_TEST_HOST` 指向本地 function-host 可执行文件、`PERSONAL_CLOCK_TEST_WASM` 指向本体已绑定的 ParsePersonalPipelineRow 组件，再运行 `node --test personal-foundry/deploy/event-clock-pg.test.mjs`。测试自行创建临时 PG17 容器和回环函数宿主，打包仓库内的 PersonalLife，使用合成日程，无需现网凭据。

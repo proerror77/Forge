@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { prepareEventClock } from './event-clock-migration.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const personalFoundryDir = resolve(scriptDir, '..');
@@ -328,6 +329,16 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     return data;
   };
 
+  // 日程绑定冲突必须中止安装。其他自动化保留已有的告警交接。
+  const eventClock = await prepareEventClock(call);
+  try {
+    return { eventClock, ...await provisionOtherAutomate(call) };
+  } catch (error) {
+    return { eventClock, warning: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function provisionOtherAutomate(call) {
   const ensureWorkflow = async ({ name, description, targetType, steps }) => {
     const existingWfs = await call('/ontology/services/workflows', {});
     let wf = (existingWfs.items ?? []).find(w => w.name === name);
@@ -496,23 +507,6 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     },
   });
 
-  // 保留工作流供复核。现有停留规则须由独立冻结事务退役，不在安装时改写游标。
-  await ensureWorkflow({
-    name: 'AutoCompletePastConfirmedEventWorkflow',
-    description: '当 confirmed 活动超过结束时间（含宽限期）时自动转为 completed，不修改未来或进行中活动',
-    targetType: 'Event',
-    steps: [
-      {
-        name: 'CompleteEventIfPastStep',
-        action: 'CompleteEventIfPast',
-        input: {
-          event: { object: true },
-          expectedRevision: { property: '$revision' },
-          graceMinutes: { literal: 30 },
-        },
-      },
-    ],
-  });
   // Rule 9: Stale todo Task dwell (14d) -> native Machinery backlog decay notification
   const staleTaskReviewRule = await ensureRule({
     name: 'TaskTodoStaleReviewNotifyRule',
@@ -858,11 +852,7 @@ async function main() {
     }
 
     health = await waitForHealth(PUBLIC_URL, model.digest);
-    try {
-      automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
-    } catch (e) {
-      automate = { warning: e instanceof Error ? e.message : String(e) };
-    }
+    automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
 
     // 影音任务由 Hermes 独立调度，重装 PersonalLife 时只注册生活任务。
     for (const job of PERSONAL_SCHEDULED_JOBS) {

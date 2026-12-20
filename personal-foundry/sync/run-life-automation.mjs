@@ -1247,7 +1247,6 @@ function parseArgs(argv) {
     if (a === '--job') opts.job = String(argv[++i] ?? '').trim();
     else if (a === '--dry-run') opts.mode = 'dry-run';
     else if (a === '--apply') opts.mode = 'apply';
-    else if (a === '--event-clock-binding') opts.eventClockBinding = JSON.parse(argv[++i] ?? 'null');
     else if (a === '--personal-home') opts.personalHomeDir = resolve(argv[++i] ?? '');
     else if (a === '--personal-gateway-url') opts.personalGatewayUrl = String(argv[++i] ?? DEFAULT_PERSONAL_GATEWAY_URL).trim();
     else if (a === '--personal-token') opts.personalToken = String(argv[++i] ?? '').trim();
@@ -1273,10 +1272,7 @@ export async function runLifeAutomation(opts) {
   if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
   const personalClient = createClient(opts.personalGatewayUrl, personalToken, { eventClock: opts.job === 'event-clock' });
   if (opts.job === 'event-clock') {
-    if (opts.mode === 'apply' && (opts.nowIso || opts.personalGatewayUrl !== DEFAULT_PERSONAL_GATEWAY_URL)) {
-      throw new Error('日程写入只允许本机现役网关和实时时钟');
-    }
-    const report = await scanEventClock(personalClient, { apply: opts.mode === 'apply', now: nowDate.getTime(), binding: opts.eventClockBinding });
+    const report = await scanEventClock(personalClient, { apply: opts.mode === 'apply', now: nowDate.getTime() });
     return { status: 'ok', job: opts.job, mode: opts.mode, ...report };
   }
 

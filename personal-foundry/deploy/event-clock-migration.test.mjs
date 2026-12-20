@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { eventClockPlist, freezeEventRule, previewEventFreeze } from './event-clock-migration.mjs';
+import { prepareEventClock, previewNativeEventClock, setNativeEventClock, freezeEventRule, previewEventFreeze } from './event-clock-migration.mjs';
 
 const release = 'a'.repeat(64);
 const owner = 'sonic-personal';
@@ -8,11 +8,14 @@ function fixture() {
   const row = {
     name: 'ConfirmedEventAutoCompleteRule', workflowName: 'AutoCompletePastConfirmedEventWorkflow',
     process: { type: 'EventStatusLog', to: 'confirmed', dwellSeconds: 3600 },
-    id: 'rule-1', enabled: true, revision: 1, published: release, cursor: '5599', commit: '43',
+    id: 'rule-1', workflow: 'wf', workflowRevision: 1, generation: '3', enabled: true, revision: 1, published: release, cursor: '5599', commit: '43',
     fingerprint: 'a'.repeat(64), match: true, hasMatches: false, busy: false, hasTriggers: false,
   };
   const statements = [], archive = [];
   const context = {
+    binding: { workflowId: 'wf', generation: '3', revision: 1, legacyId: row.id, nativeId: null },
+    requireDrain: async () => ({ maintenanceLocked: true, compensationStopped: true,
+      indexersStopped: true, inFlight: 0, dueAtSupported: true }),
     principal: { owner, clientId: 'personal-operator', scopes: ['ontology:read', 'ontology:write'] }, release,
     db: {
       schema: 'eigos_personal_v100',
@@ -39,19 +42,6 @@ function fixture() {
   return { row, context, statements, archive, save: async (...args) => archive.push(args) };
 }
 
-test('仅生成本机独立作业配置，不启动排程', () => {
-  const approved = { release, enabled: false, name: 'ConfirmedEventAutoCompleteRule',
-    id: '11223344-1234-4567-8989-123456789000', revision: 3, workflow: '88888888-2222-3333-4444-555555555555' };
-  assert.throws(() => eventClockPlist('/tmp/personal', '/tmp/node'));
-  assert.throws(() => eventClockPlist('/tmp/personal', '/tmp/node', { ...approved, enabled: true }));
-  const spec = eventClockPlist('/tmp/personal', '/tmp/node', approved);
-  assert(spec.includes(approved.id) && spec.includes(release) && spec.includes(approved.workflow));
-  assert.match(spec, /&quot;revision&quot;:3/);
-  assert.match(spec, /event-clock<\/string>/);
-  assert.match(spec, /<integer>300<\/integer>/);
-  assert.doesNotMatch(spec, /meeting-reminder|morning-brief|process-alerts|life-sync/);
-});
-
 test('预检只读，事务先记录意图，只冻结唯一旧规则，并独立读回原游标', async () => {
   const f = fixture();
   const before = await previewEventFreeze(f.context);
@@ -68,6 +58,8 @@ test('拒绝非原角色、在途任务、游标或发布漂移、未知规则�
   for (const mutate of [
     f => f.context.principal.owner = 'other',
     f => f.row.busy = true,
+    f => f.context.binding.legacyId = null,
+    f => f.context.requireDrain = async () => ({ inFlight: 1 }),
     f => f.row.cursor = '5600',
     f => f.row.published = 'other',
     f => f.row.process.dwellSeconds = 600,
@@ -81,5 +73,120 @@ test('拒绝非原角色、在途任务、游标或发布漂移、未知规则�
     await assert.rejects(freezeEventRule(f.context, plan, f.save));
     assert.equal(f.row.enabled, true);
     assert(!f.statements.some(sql => sql.startsWith('UPDATE')));
+  }
+});
+
+function installer() {
+  const writes = [];
+  const pages = { workflows: [], published_workflows: [], rules: [] };
+  const call = async (path, body) => {
+    const service = path.split('/').pop();
+    if (service in pages) return { items: structuredClone(pages[service]), hasMore: false };
+    writes.push(service);
+    if (service === 'save_workflow') {
+      const draft = { ...body, id: 'wf', revision: 1, publicationGeneration: '1' };
+      pages.workflows.push(draft);
+      return draft;
+    }
+    assert.equal(service, 'publish_workflow');
+    pages.published_workflows.push({ ...body, name: pages.workflows[0].name });
+  };
+  return { pages, call, writes };
+}
+
+test('安装器只发布新工作流，重装核对固定参数，从不通过 save_rule 改写原游标', async () => {
+  const { pages, call, writes } = installer();
+  const binding = await prepareEventClock(call);
+  assert.deepEqual(binding, { workflowId: 'wf', revision: 1, generation: '1', legacyId: null,
+    nativeId: null, mode: 'preview', requiresFreeze: false });
+  assert.deepEqual(await prepareEventClock(call), binding);
+  const rule = { id: 'old', name: 'ConfirmedEventAutoCompleteRule', enabled: true, workflow: 'wf',
+    process: { type: 'EventStatusLog', to: 'confirmed', dwellSeconds: 3600 } };
+  pages.rules.push(rule);
+  assert.equal((await prepareEventClock(call)).requiresFreeze, true);
+  pages.rules.push({ id: 'new', name: 'ConfirmedEventEndAtRule', workflow: 'wf', enabled: true,
+    query: { type: 'Event', where: { status: 'confirmed' } }, dueAt: { property: 'window.endAt', graceSeconds: 1800 } });
+  await assert.rejects(prepareEventClock(call), /尚未冻结/);
+  rule.enabled = false;
+  assert.equal((await prepareEventClock(call)).mode, 'native');
+  pages.rules[1].dueAt.graceSeconds = 3600;
+  await assert.rejects(prepareEventClock(call));
+  assert.deepEqual(writes, ['save_workflow', 'publish_workflow']);
+});
+
+test('改名、缺发布、参数变化、额外动作、错绑、重名和截断均禁止安装补全', async () => {
+  for (const mutate of [
+    p => { p.workflows[0].name = p.published_workflows[0].name = 'renamed'; },
+    p => p.workflows.pop(),
+    p => p.published_workflows.pop(),
+    p => p.published_workflows[0].revision++,
+    p => p.published_workflows[0].targetType = 'Task',
+    p => p.workflows[0].steps[0].input.graceMinutes.literal++,
+    p => p.workflows[0].steps[0].input.expectedRevision = { literal: 1 },
+    p => p.workflows[0].steps.push({ action: 'Other' }),
+    p => p.rules.push({ name: 'renamed', workflow: 'wf' }),
+    p => p.rules.push({ name: 'ConfirmedEventAutoCompleteRule', workflow: 'other' }),
+    p => p.workflows.push(structuredClone(p.workflows[0])),
+  ]) {
+    const { pages, call, writes } = installer();
+    await prepareEventClock(call);
+    mutate(pages);
+    await assert.rejects(prepareEventClock(call));
+    assert.deepEqual(writes, ['save_workflow', 'publish_workflow']);
+  }
+  await assert.rejects(prepareEventClock(async () => ({ items: [], hasMore: true })), /列表不完整/);
+});
+
+function nativeFixture() {
+  const f = fixture();
+  const { context, row } = f;
+  row.enabled = false;
+  f.head = { id: 'wf', name: row.workflowName, revision: 1, generation: '3', published: release, target: 'Event',
+    exact: true, busy: false, hasTriggers: false };
+  f.rules = [{ id: row.id, name: row.name, actor: owner, body: { workflow: 'wf' } }];
+  const original = context.db.query;
+  context.db.query = async (sql, args, tx) => {
+    if (sql.includes(' AS exact')) return { rows: [structuredClone(f.head)] };
+    if (sql.includes(' AS digest')) return { rows: structuredClone(f.rules) };
+    return original(sql, args, tx);
+  };
+  f.page = { items: [{ ref: { type: 'Event', id: 'event' }, revision: 7,
+    properties: { status: 'confirmed', window: { endAt: '2026-01-01T11:00:00Z' } } }] };
+  context.Objects = class {
+    async query(input) {
+      assert.deepEqual(input, { type: 'Event', where: { status: 'confirmed' }, select: ['status', 'window'], limit: 100 });
+      return f.page;
+    }
+  };
+  f.writes = 0;
+  context.automation = { rule: async () => { f.writes++; throw Error('unexpected save'); } };
+  return f;
+}
+
+test('排空凭证、审批绑定、候选版本或冻结证据不匹配，均不迁移', async () => {
+  for (const mutate of [
+    f => f.context.binding.generation = '4',
+    f => f.context.binding.legacyId = null,
+    f => f.context.binding.nativeId = 'missing',
+    f => f.head.busy = true,
+    f => f.head.exact = false,
+    f => f.head.published = 'other',
+    f => f.row.enabled = true,
+    f => f.row.cursor = 'new',
+    f => f.rules.push({ name: 'renamed', actor: owner, body: { workflow: 'wf' } }),
+    f => f.page.cursor = 'next',
+    f => f.page.items[0].revision++,
+    f => f.page.items[0].properties.window.endAt = 'invalid',
+    f => f.context.requireDrain = async () => ({ compensationStopped: false }),
+    f => f.context.requireDrain = async () => ({ maintenanceLocked: true, compensationStopped: true,
+      indexersStopped: true, inFlight: 1, dueAtSupported: true }),
+    f => f.save = async () => { throw Error('archive'); },
+  ]) {
+    const f = nativeFixture();
+    const plan = await previewNativeEventClock(f.context);
+    mutate(f);
+    await assert.rejects(setNativeEventClock(f.context, plan, true, f.save));
+    assert.equal(f.writes, 0);
+    assert.deepEqual(f.archive, []);
   }
 });
