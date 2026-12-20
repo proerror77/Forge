@@ -328,3 +328,29 @@ test('重复安装复用发布和绑定，同名人工定义拒绝接管', async
   await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /同名工作流的定义不同/);
   assert.deepEqual(log, []);
 });
+
+test('旧来源规则按确切定义迁移，冻结和未知定义不接管', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log);
+  await saveFieldAuthorityAutomation(gateway.svc);
+  log.length = 0;
+  const evidence = gateway.saved.rules.find(rule => rule.query.type === 'Evidence');
+  delete evidence.query.filter;
+  evidence.enabled = false;
+  await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /冻结/);
+  evidence.enabled = true;
+  evidence.query.where = { status: 'manual' };
+  await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /同名规则/);
+  assert.deepEqual(log, []);
+  evidence.query.where = {};
+  const svc = async (op, input) => {
+    if (op !== 'save_rule') return gateway.svc(op, input);
+    assert.equal(input.id, evidence.id);
+    assert.equal(input.revision, evidence.revision);
+    Object.assign(evidence, input, { revision: input.revision + 1, query: { where: {}, ...input.query } });
+    return evidence;
+  };
+  await saveFieldAuthorityAutomation(svc);
+  assert.equal(evidence.query.filter.property, 'id');
+  assert.equal(evidence.revision, 2);
+});

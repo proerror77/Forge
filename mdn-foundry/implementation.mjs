@@ -8633,26 +8633,41 @@ function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason
   return context.edit(depRef, async graph => {
     const pageRow = await graph.read(webPage);
     const p = pageRow.properties;
+    // Use the same visible URL owner as ListWebPages, including legacy aliases.
+    // Never redirect an alias event to a different object or close its historical case.
+    if (!p.url) throw new Error('SEO 页面缺少规范 URL');
+    new URL(p.url);
+    const pages = await graph.queryAll({ type: 'WebPage' });
+    if (!pages.some(row => row.ref.id === webPage.id && row.properties.url === p.url &&
+        row.revision === pageRow.revision)) throw new Error('无法核实 SEO 页面归属');
+    if (!canonicalWebPages(pages).some(row => row.ref.id === webPage.id)) return;
     const isCore = CORE_SEO_PAGE_ROLES.has(p.pageRole);
     const hasRegression = p.indexStatus !== 'indexed' || p.canonicalOk === false;
     const existing = await readIfExists(graph, depRef);
+    if (existing && (existing.properties.sourceSystem !== 'automate:rule-seo-index-regression' ||
+        existing.properties.sourceId !== webPage.id)) throw new Error('SEO 依赖归属不一致');
     const ts = nowIso(context);
     if (!isCore || !hasRegression) {
       if (existing && existing.properties.status === 'active') {
         await graph.edit(depRef, existing.revision, withUpdatedAt({
           status: 'resolved',
           resolvedAt: ts,
-          resolutionNote: '页面已恢复 indexed 且 canonicalOk 正常',
+          resolutionNote: !isCore
+            ? '页面已退出核心页监测范围，未认定索引恢复'
+            : '页面已恢复 indexed，未检测到 canonical 异常',
         }));
       }
       return;
     }
     const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${p.canonicalOk ?? 'unmeasured'}`;
     if (existing) {
-      await graph.edit(depRef, existing.revision, withUpdatedAt({
-        status: 'active',
-        reason: detail.slice(0, 2000),
-      }));
+      if (existing.properties.status === 'active' && existing.properties.reason === detail.slice(0, 2000)) return;
+      await graph.edit(depRef, existing.revision, {
+        ...withUpdatedAt({ status: 'active', reason: detail.slice(0, 2000) }),
+        // withUpdatedAt compacts absent fields. Clear previous optional resolution fields explicitly.
+        resolvedAt: undefined,
+        resolutionNote: undefined,
+      });
     } else {
       await graph.create(depRef, withCreateTimestamps({
         id: depId,

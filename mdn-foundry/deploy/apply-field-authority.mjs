@@ -20,7 +20,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, inspectSourceLinksInGraph, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW, PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW, PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -207,8 +207,8 @@ function matchesRule(found, def) {
 
 async function automationList(svc, operation) {
   const { items, hasMore } = await svc(operation, {});
-  if (hasMore) throw new Error(`${operation} 返回的定义不完整，无法安全安装对账规则`);
-  return items ?? [];
+  if (hasMore || !Array.isArray(items)) throw new Error(`${operation} 返回的定义不完整，无法安全安装对账规则`);
+  return items;
 }
 
 async function prepareFieldAuthorityAutomation(svc) {
@@ -234,10 +234,13 @@ async function prepareFieldAuthorityAutomation(svc) {
     const found = namedDefinition(existingRules, def.name);
     if (found) {
       const legacy = def.onModified && namedDefinition(existingWorkflows, LEGACY_SOURCE_LINK_WORKFLOW.name);
-      const ownsBinding = found.workflow === plan.found?.id ||
-        (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW));
-      const prior = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.find(rule => rule.name === def.name);
-      if ((!matchesRule(found, def) && !matchesRule(found, prior)) || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
+      const ownsBinding = found.workflow && (found.workflow === plan.found?.id ||
+        (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW)));
+      // A maintenance freeze is not permission to reinstall a rule or reset its cursor.
+      if (found.enabled !== true) throw new Error(`对账规则冻结或启用状态未知：${def.name}`);
+      const compatible = [def, ...PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES, ...UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES]
+        .some(rule => rule.name === def.name && matchesRule(found, rule));
+      if (!compatible || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
     }
     return { def, workflowName, found };
   });

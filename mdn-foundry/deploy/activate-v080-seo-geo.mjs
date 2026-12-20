@@ -29,6 +29,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { MDN_SEARCH_GEO_OPS_WORKSHOP_VIEW } from '../workshop/solution-package.mjs';
 import { mergeProposalPreservingPublishedConfig } from '../capabilities/provision-advanced-capabilities.mjs';
 
@@ -569,7 +570,7 @@ export const SEO_GEO_AUTOMATE_RULES = [
     workflowName: 'SeoIndexRegressionWorkflow',
     query: { type: 'WebPage' },
     onModified: {
-      watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }],
+      watch: [{ path: [], properties: ['indexStatus', 'canonicalOk', 'pageRole'] }],
       includeAdded: false,
     },
   },
@@ -1503,8 +1504,33 @@ export async function activateSeoGeoOnGateway({
   // 编辑冲突策略不在这里设置：HTTP edit_policy 只接受总策略，会清空字段策略与来源优先级。
   // 字段权威策略统一由 deploy/apply-field-authority.mjs 写入。
 
+  // Refuse before the first workflow write. Frozen rules use a separate migration review.
+  const ruleList = await svc('rules', {});
+  if (ruleList.hasMore || !Array.isArray(ruleList.items)) throw new Error('SEO 规则清单不完整');
+  const existingRules = ruleList.items;
+  for (const { name } of SEO_GEO_AUTOMATE_RULES) {
+    const matches = existingRules.filter(rule => rule.name === name);
+    if (matches.length > 1 || (matches.length && matches[0].enabled !== true)) {
+      throw new Error(`SEO 规则冻结或状态不明确：${name}`);
+    }
+  }
+
   // 1. Workflows (saved first so object-set rules can bind workflow UUID)
-  const existingWfs = (await svc('workflows', {})).items ?? [];
+  const wfList = await svc('workflows', {});
+  if (wfList.hasMore || !Array.isArray(wfList.items)) throw new Error('SEO 工作流清单不完整');
+  const existingWfs = wfList.items;
+  const indexRule = SEO_GEO_AUTOMATE_RULES.find(rule => rule.name === 'rule-seo-index-regression');
+  const prior = existingRules.find(rule => rule.name === indexRule.name);
+  if (prior) {
+    const bindings = existingWfs.filter(w => w.name === indexRule.workflowName);
+    const previousWatch = { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false };
+    if (bindings.length !== 1 || !prior.workflow || prior.workflow !== bindings[0].id ||
+        prior.process || prior.effect || prior.notify || prior.onRemoved ||
+        !isDeepStrictEqual(prior.query, { type: 'WebPage', where: {} }) ||
+        ![previousWatch, indexRule.onModified].some(watch => isDeepStrictEqual(prior.onModified, watch))) {
+      throw new Error('SEO 索引规则或绑定与已知定义不一致');
+    }
+  }
   const workflows = [];
   const workflowIdByName = new Map();
   for (const def of SEO_GEO_WORKFLOWS) {
@@ -1529,7 +1555,6 @@ export async function activateSeoGeoOnGateway({
   }
 
   // 2. Automate Rules
-  const existingRules = (await svc('rules', {})).items ?? [];
   const rules = [];
   for (const rawDef of SEO_GEO_AUTOMATE_RULES) {
     const { workflowName, ...rest } = rawDef;
