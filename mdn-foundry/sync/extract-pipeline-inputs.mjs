@@ -29,7 +29,7 @@ import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
   triggerFoundryPipelines,
-  writeCsvIfChanged,
+  writeCsvIfChanged, formatCsv,
 } from './foundry-pipeline-trigger.mjs';
 
 function resolveDefaultHome() {
@@ -87,7 +87,11 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
     const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next) return items;
+    if (next == null || next === '') {
+      if (data.hasMore || data.has_more) throw new Error(`Query ${type} missing cursor`);
+      return items;
+    }
+    if (typeof next !== 'string' || !next.trim()) throw new Error('Invalid query cursor');
     if (batch.length === 0 || seenCursors.has(next)) {
       throw new Error(`Query ${type} returned incomplete pagination`);
     }
@@ -210,6 +214,19 @@ function archivedWechatRedactions(overrides) {
     byPeer.set(peer, ids);
   }
   return byPeer;
+}
+
+// 独立全量读取，绝不调用渠道采集或写入管道。
+export async function verifyCrmSnapshot(source, gateway, token, fetcher = fetch) {
+  const org = source === 'organizations';
+  const type = org ? 'Organization' : 'Person';
+  const items = await queryAllObjects(gateway, token, type, fetcher);
+  if (!['organizations','persons'].includes(source) ||
+      items.some(o => !o.ref?.id || o.ref.type !== type || o.properties?.id !== o.ref.id) ||
+      new Set(items.map(o => o.ref.id)).size !== items.length) throw new Error('CRM 对象身份缺失或重复');
+  const rows = (org ? crmOrganizationRows(items) : crmPersonRows(items)).sort((a,b) => a.id.localeCompare(b.id));
+  return { complete: true, confirmedEmpty: rows.length === 0, rows: rows.length,
+    csv: formatCsv(org ? orgHeaders : personHeaders, rows) };
 }
 
 export async function extractPipelineInputs(opts = {}) {

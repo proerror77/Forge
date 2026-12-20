@@ -626,8 +626,9 @@ function createClient(url, token) {
       const result = await ingestViaPipeline((name, input) => this.service(name, input), 'subsBillingEvidence', rows, {
         inputDir: join(personalHome, 'pipeline-inputs'),
       });
-      if (result.quarantinedIds?.length) {
-        throw new Error(`Evidence quarantined by ${result.pipeline}: ${result.quarantinedIds.join(', ')}`);
+      if (result.state !== 'applied' || result.submitted !== rows.length || result.inputRows !== rows.length ||
+          result.quarantined !== 0 || result.dropped !== 0 || result.quarantinedIds?.length) {
+        throw new Error('账单证据未确认完成');
       }
       return result;
     },
@@ -774,6 +775,75 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 // Job 2: subs-alert (Ontology-Backed Subscription Alert Task -> self_notify)
 // ---------------------------------------------------------------------------
 
+const BILLING_QUERY = '(subject:(Payment Failed OR declined OR 扣款失败 OR 欠费 OR 账单 OR 賬單) OR "payment failed" OR "unsuccessful")';
+
+export function billingFailure({ subject, from }) {
+  return /(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subject) &&
+    /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai)/i.test(from + ' ' + subject);
+}
+
+export function billingBridgePath() {
+  return process.env.MDN_GWS_BRIDGE_PATH ||
+    join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
+}
+
+// 先读完所有列表及详情，再进入写回循环。日志只带页号、阶段及邮件标识的摘要。
+export async function readBillingMessages({ bridgePath = billingBridgePath(), runCommand = runCmd, fullScan = false } = {}) {
+  const startedAt = new Date().toISOString();
+  const messages = [], ids = new Set(), pages = new Set();
+  let pageToken, page = 0;
+  const read = async (operation, params) => {
+    const result = await runCommand('python3', [bridgePath, 'gmail', 'users', 'messages', operation,
+      '--params', JSON.stringify({ userId: 'me', ...params })], operation === 'list' ? 45000 : 30000);
+    const data = result?.ok === true && parseJsonTail(result.stdout);
+    if (!data || data.error || data.ok === false) throw new Error('Gmail 调用失败');
+    return data;
+  };
+  do {
+    if (++page > 100) throw new Error('Gmail 分页超限');
+    let data;
+    try {
+      data = await read('list', { q: (fullScan ? '' : 'newer_than:1d ') + BILLING_QUERY,
+        maxResults: 100, ...(pageToken ? { pageToken } : {}) });
+    } catch {
+      throw new Error('Gmail 列表失败，页 ' + page);
+    }
+    const batch = data.messages === undefined && data.resultSizeEstimate === 0 ? [] : data.messages;
+    if (!Array.isArray(batch) || (!batch.length && (data.resultSizeEstimate !== 0 || page > 1)) ||
+        (batch.length && data.resultSizeEstimate === 0)) throw new Error('Gmail 列表不完整，页 ' + page);
+    for (const { id } of batch) {
+      if (typeof id !== 'string' || !id.trim() || ids.has(id)) throw new Error('Gmail 标识缺失或重复，页 ' + page);
+      ids.add(id);
+    }
+    pageToken = data.nextPageToken;
+    if (pageToken === undefined) {
+      if (data.hasMore || data.has_more) throw new Error('缺少 Gmail 下一页');
+      break;
+    }
+    if (typeof pageToken !== 'string' || !pageToken.trim() || !batch.length || pages.has(pageToken))
+      throw new Error('Gmail 翻页凭证无效，页 ' + page);
+    pages.add(pageToken);
+  } while (pageToken);
+  const failures = [];
+  for (const id of ids) {
+    try {
+      const meta = await read('get', { id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'Date'] });
+      if (meta.id !== id || !Array.isArray(meta.payload?.headers)) throw new Error('未核实元数据');
+      const header = name => {
+        const fields = meta.payload.headers.filter(h => h.name?.toLowerCase() === name);
+        if (fields.length !== 1 || !fields[0].value?.trim()) throw new Error('缺少邮件头');
+        return fields[0].value;
+      };
+      messages.push({ id, subject: header('subject'), from: header('from'), date: header('date') });
+    } catch {
+      failures.push(sha256Hex(id).slice(0, 14));
+    }
+  }
+  if (failures.length) throw new Error('Gmail 元数据读取失败 ' + failures.join(','));
+  return { messages, coverage: { startedAt, finishedAt: new Date().toISOString(), fullScan,
+    pages: page, messages: messages.length, idDigest: sha256Hex(JSON.stringify([...ids].sort())) } };
+}
+
 async function runSubsAlert(opts, personalClient, nowDate) {
   let items = [];
   let sourceMode = 'ontology';
@@ -856,8 +926,10 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     }
   }
 
-  const bridgePath = process.env.MDN_GWS_BRIDGE_PATH ||
-    join(homedir(), '.hermes', 'skills', 'productivity', 'google-workspace', 'scripts', 'gws_bridge.py');
+  const bridgePath = billingBridgePath();
+  const billingWriteFailures = [];
+  let billingCoverage = null;
+  let billingReadFailure = null;
   const failHits = [];
   const flaggedSubscriptionIds = [];
   const observedIso = formatBeijingIso(nowDate);
@@ -874,75 +946,67 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     }
     return null;
   };
-  if (!opts.skipGmail && existsSync(bridgePath)) {
-    const q = 'newer_than:1d (subject:(Payment Failed OR declined OR 扣款失败 OR 欠费 OR 账单 OR 賬單) OR "payment failed" OR "unsuccessful")';
-    const listRes = await runCmd('python3', [
-      bridgePath, 'gmail', 'users', 'messages', 'list',
-      '--params', JSON.stringify({ userId: 'me', q, maxResults: 8 }),
-    ], 45_000);
-    if (listRes.ok) {
-      const msgs = parseJsonTail(listRes.stdout)?.messages ?? [];
-      for (const m of msgs.slice(0, 8)) {
-        if (!m?.id) continue;
-        const metaRes = await runCmd('python3', [
-          bridgePath, 'gmail', 'users', 'messages', 'get',
-          '--params', JSON.stringify({ userId: 'me', id: m.id, format: 'metadata', metadataHeaders: ['Subject', 'From', 'Date'] }),
-        ], 30_000);
-        if (!metaRes.ok) continue;
-        const headers = parseJsonTail(metaRes.stdout)?.payload?.headers ?? [];
-        const getH = name => headers.find(h => h.name === name)?.value ?? '';
-        const subj = getH('Subject');
-        const frm = getH('From');
-        const combined = `${frm} ${subj}`;
-        if (muteRegexes.some(re => re.test(combined))) continue;
-        if (/(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subj) &&
-            /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai)/i.test(combined)) {
-          failHits.push(`- [${getH('Date').slice(0, 16)}] ${frm.slice(0, 40)}｜${subj}`);
-          const matchedSub = matchOntologySub(combined);
-          if (opts.mode === 'apply' && matchedSub && matchedSub.status !== 'payment_failed') {
-            try {
-              const evId = `ev-subfail-${sha256Hex(String(m.id)).slice(0, 14)}`;
-              const excerpt = cleanText(`[Gmail 扣费告警] ${frm}｜${subj}`, 900) ?? subj;
-              await personalClient.ingestEvidence(
-                [
-                  {
-                    id: evId,
-                    title: `邮件扣费告警：${subj.slice(0, 120)}`,
-                    dedupeKey: evId,
-                    sourceRef: {
-                      sourceSystem: 'gmail',
-                      externalId: String(m.id),
-                      locator: `gmail://messages/${m.id}`,
-                      capturedAt: observedIso,
-                    },
-                    excerpt,
-                    excerptHash: sha256Hex(excerpt),
-                    observedAt: observedIso,
-                    status: 'active',
-                    accessScope: 'PRIVATE',
-                    recordedAt: observedIso,
-                    updatedAt: observedIso,
-                  },
-                ],
-                observedIso,
-              );
-              await personalClient.action(
-                'FlagSubscriptionPaymentFailure',
-                `subfail-${matchedSub.id}-${sha256Hex(String(m.id)).slice(0, 10)}`,
+  if (!opts.skipGmail) {
+    let messages = [];
+    try {
+      if (!existsSync(bridgePath)) throw new Error('Gmail 采集桥接缺失');
+      const result = await readBillingMessages({ bridgePath });
+      messages = result.messages;
+      billingCoverage = result.coverage;
+    } catch (err) {
+      // 保留原有独立到期提醒，采集失败仍由真实退出码上报。
+      billingReadFailure = err.message?.startsWith('Gmail ') ? err.message : 'Gmail 采集异常';
+    }
+    for (const m of messages) {
+      const { subject: subj, from: frm } = m;
+      const combined = frm + ' ' + subj;
+      if (muteRegexes.some(re => re.test(combined))) continue;
+      if (billingFailure(m)) {
+        failHits.push(`- [${m.date.slice(0, 16)}] ${frm.slice(0, 40)}｜${subj}`);
+        const matchedSub = matchOntologySub(combined);
+        if (opts.mode === 'apply' && matchedSub && matchedSub.status !== 'payment_failed') {
+          try {
+            const evId = `ev-subfail-${sha256Hex(String(m.id)).slice(0, 14)}`;
+            const excerpt = cleanText(`[Gmail 扣费告警] ${frm}｜${subj}`, 900) ?? subj;
+            await personalClient.ingestEvidence(
+              [
                 {
-                  subscription: { type: 'Subscription', id: matchedSub.id },
-                  expectedRevision: matchedSub.revision,
-                  failureDetail: `${frm.slice(0, 60)}｜${subj.slice(0, 180)}`,
-                  priority: 'P0',
-                  evidenceRefs: [{ type: 'Evidence', id: evId }],
+                  id: evId,
+                  title: `邮件扣费告警：${subj.slice(0, 120)}`,
+                  dedupeKey: evId,
+                  sourceRef: {
+                    sourceSystem: 'gmail',
+                    externalId: String(m.id),
+                    locator: `gmail://messages/${m.id}`,
+                    capturedAt: observedIso,
+                  },
+                  excerpt,
+                  excerptHash: sha256Hex(excerpt),
+                  observedAt: observedIso,
+                  status: 'active',
+                  accessScope: 'PRIVATE',
+                  recordedAt: observedIso,
+                  updatedAt: observedIso,
                 },
-              );
-              matchedSub.status = 'payment_failed';
-              matchedSub.revision += 1;
-              flaggedSubscriptionIds.push(matchedSub.id);
-            } catch {
-              // Non-fatal writeback error; still alert user via Feishu
-            }
+              ],
+              observedIso,
+            );
+            await personalClient.action(
+              'FlagSubscriptionPaymentFailure',
+              `subfail-${matchedSub.id}-${sha256Hex(String(m.id)).slice(0, 10)}`,
+              {
+                subscription: { type: 'Subscription', id: matchedSub.id },
+                expectedRevision: matchedSub.revision,
+                failureDetail: `${frm.slice(0, 60)}｜${subj.slice(0, 180)}`,
+                priority: 'P0',
+                evidenceRefs: [{ type: 'Evidence', id: evId }],
+              },
+            );
+            matchedSub.status = 'payment_failed';
+            matchedSub.revision += 1;
+            flaggedSubscriptionIds.push(matchedSub.id);
+          } catch {
+            billingWriteFailures.push(sha256Hex(m.id).slice(0, 14));
           }
         }
       }
@@ -954,9 +1018,10 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
-  if (lines.length === 0) {
-    return { status: 'ok', job: 'subs-alert', sourceMode, silent: true, subscriptionsChecked: items.length, flaggedSubscriptionIds };
-  }
+  const summary = { status: billingReadFailure || billingWriteFailures.length ? 'error' : 'ok',
+    job: 'subs-alert', sourceMode, billingCoverage, billingReadFailure, billingWriteFailures,
+    subscriptionsChecked: items.length, flaggedSubscriptionIds };
+  if (lines.length === 0) return { ...summary, silent: true };
 
   const dk = `subs-${today}-${sha256Hex(lines.join('\n')).slice(0, 10)}`;
   const delivery = await dispatchSelfNotification(personalClient, {
@@ -965,7 +1030,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     markdown: lines.join('\n'),
     dryRun: opts.mode === 'dry-run',
   });
-  return { status: 'ok', job: 'subs-alert', sourceMode, silent: false, subscriptionsChecked: items.length, flaggedSubscriptionIds, delivery };
+  return { ...summary, silent: false, delivery };
 }
 
 // ---------------------------------------------------------------------------

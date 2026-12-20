@@ -1,0 +1,102 @@
+// 仅供单域采集进程使用。绑定来自经核验的安装清单，不从 CSV、日志或任务输入推断。
+import { createHash, createPrivateKey, randomUUID, sign, verify } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+
+const sources = {
+  organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
+  persons: ['crm-persons-pipeline', 'crm-person-csv', 'crm_persons.csv'],
+  tasks: ['feishu-bound-task-completion-pipeline', 'feishu-task-signals-csv', 'feishu_task_completion_signals.csv'],
+  minutes: ['meeting-minutes-pipeline', 'meeting-minutes-csv', 'meeting_minutes.csv'],
+  assets: ['sales-assets-pipeline', 'sales-assets-csv', 'sales_assets.csv'],
+  crawl: ['pipe-mdn-site-crawl', 'mdn-site-crawl-csv', 'mdn_site_crawl.csv'],
+  funnel: ['pipe-mdn-crm-funnel-link', 'mdn-crm-funnel-link-csv', 'mdn_crm_funnel_link.csv'],
+  billing: ['personal-subs-billing-evidence-pipeline', 'personal-subs-billing-evidence-csv', 'subs_billing_evidence.csv'],
+};
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const digest = /^[0-9a-f]{64}$/;
+const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+const check = (ok, message) => { if (!ok) throw new Error(message); };
+
+function checked(path, directory = false, secret = false) {
+  const st = lstatSync(path);
+  check(realpathSync(path) === path && (directory ? st.isDirectory() : st.isFile() && st.nlink === 1) &&
+    st.uid === process.getuid() && !(st.mode & (secret ? 0o077 : 0o022)), '无法核实采集目录或文件');
+  return path;
+}
+
+// 固定字段集只含字符串、布尔值、非负安全整数和数组。按 UTF-16 排序，与 Foundry JCS 一致。
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])]));
+  }
+  return value;
+}
+
+export async function collectVerifiedInput(home, source, collect, { publish = false } = {}) {
+  check(Object.hasOwn(sources, source), '未知采集类型');
+  const [pipeline, connection, file] = sources[source];
+  const ontology = source === 'billing' ? 'PersonalLife' : 'MDNCompany';
+  const dir = resolve(home, 'pipeline-receipts');
+  checked(dir, true);
+  const signer = checked(join(dir, 'signer'), true, true);
+  const output = checked(join(dir, 'verified'), true, true);
+  const manifest = checked(join(signer, 'bindings.json'), false, true);
+  const raw = readFileSync(manifest, 'utf8');
+  const { owner, actor, release, bindings, ontology: domain } = JSON.parse(raw);
+  check(domain === ontology && [owner, actor].every(v => typeof v === 'string' && v.trim()) &&
+    digest.test(release) && Array.isArray(bindings), '采集域或发布不符');
+  const matches = bindings.filter(b => b.pipeline === pipeline);
+  check(matches.length === 1, '采集绑定缺失或重复');
+  const { pipelineId, scheduleId, connectionId, definitionDigest, inputPath, connection: name } = matches[0];
+  check(name === connection && [pipelineId, scheduleId, connectionId].every(v => uuid.test(v)) &&
+    digest.test(definitionDigest) && inputPath === resolve(home, 'pipeline-inputs', file) &&
+    bindings.filter(b => b.scheduleId === scheduleId || b.pipelineId === pipelineId ||
+      b.connectionId === connectionId || b.inputPath === inputPath).length === 1, '采集输入绑定不符');
+  const collectedAt = new Date().toISOString(); // 最保守地使用真实读取开始时间
+  const snapshot = await collect({ inputPath, release });
+  check(snapshot?.complete === true && typeof snapshot.csv === 'string' && snapshot.csv.length > 0 &&
+    Number.isSafeInteger(snapshot.rows) && snapshot.rows >= 0 &&
+    (snapshot.rows > 0 || snapshot.confirmedEmpty === true), '缺少完整上游采集证据');
+  const contentSha256 = hash(snapshot.csv);
+  function compare() {
+    check(readFileSync(checked(manifest, false, true), 'utf8') === raw &&
+      hash(readFileSync(checked(inputPath))) === contentSha256, '实际文件与采集结果或绑定不一致');
+  }
+  compare();
+  const payload = { version: 1, owner, ontology, release, pipelineId, definitionDigest, scheduleId, actor,
+    inputs: [{ connectionId, contentSha256, rows: snapshot.rows, collectedAt, complete: true }] };
+  const summary = { source, pipeline, collectedAt, rows: snapshot.rows, contentSha256, publish };
+  if (snapshot.coverage) summary.coverage = snapshot.coverage;
+  if (!publish) return summary;
+  const pem = readFileSync(checked(join(dir, 'collector-public.pem')));
+  const key = createPrivateKey(readFileSync(checked(join(signer, 'collector.pem'), false, true)));
+  check(key.asymmetricKeyType === 'ed25519', '采集密钥类型不符');
+  const bytes = Buffer.from(JSON.stringify(canonical(payload)));
+  const signature = sign(null, bytes, key);
+  check(verify(null, bytes, pem, signature), '签名与部署公钥不符');
+  const path = join(output, scheduleId + '.json');
+  const temp = path + '.' + randomUUID();
+  try {
+    writeFileSync(temp, JSON.stringify({ payload, signature: signature.toString('base64') }),
+      { flag: 'wx', mode: 0o600, flush: true });
+    compare();
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return summary;
+}
+
+export async function withPinnedRelease(gateway, release, collect, fetcher = fetch) {
+  const probe = async () => {
+    const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal: AbortSignal.timeout(10000) });
+    const data = res.ok && await res.json();
+    check(data?.status === 'ok' && data.ontologyRelease === release, '采集期间发布版本未通过核验');
+  };
+  await probe();
+  const snapshot = await collect();
+  await probe();
+  return snapshot;
+}
