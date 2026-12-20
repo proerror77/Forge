@@ -13,6 +13,7 @@ const repositoryBus = new URL('../../mdn-foundry/sync/unified-channel-bus.mjs', 
 const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
+import { actionWindow, confirmedWindow, extendWechatWindow, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -418,7 +419,7 @@ function parseEnvFile(path) {
   return out;
 }
 
-function resolveLlmConfig(companyHomeDir) {
+export function resolveLlmConfig(companyHomeDir) {
   const compEnv = parseEnvFile(join(companyHomeDir, 'env'));
   const hermesEnv = parseEnvFile(join(homedir(), '.hermes', '.env'));
   const model = (process.env.MDN_AIP_MODEL || compEnv.MDN_AIP_MODEL || 'deepseek-chat').trim();
@@ -1882,6 +1883,7 @@ function recordWxUnknownShards(meta, unknownShardSet) {
 export function buildPersonalWechatSyncReceipt(wechat) {
   return {
     status: wechat.status,
+    ...(wechat.window ? { window: wechat.window } : {}),
     checkedChatCount: wechat.checkedChatCount ?? null,
     staleChatCount: wechat.staleChatCount ?? null,
     ftsFailureCount: wechat.ftsFailureCount ?? null,
@@ -1932,17 +1934,24 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   // 1. Check unified 4-channel bus snapshot first to avoid redundant wx subprocess calls
   //    Scheduled sync uses the shared bus only; a missing source does not imply no messages.
   const sharedOnly = deps.sharedOnly ?? process.env.MDN_WECHAT_SHARED_ONLY === '1';
-  const unified = readSnapshot({
+  const readFresh = () => readSnapshot({
     maxAgeMs: 30 * 60_000,
     minWindowHours: Math.min(days * 24, 72),
   });
+  // A scheduled reader may wait for an in-flight bus refresh. An expired
+  // or absent route never authorizes an independent all-account scan.
+  const supplement = sharedOnly && (!deps.readSnapshot || deps.readWindow);
+  if (supplement && !deps.windowLocked) {
+    return withLock('personal-life-wechat-window',
+      () => collectWeChatChannel(days, maxChats, msgsPerChat, { ...deps, windowLocked: true }));
+  }
+  const unified = readFresh();
   const wechatTransport = unified?.channelStatus?.wechat;
   if ((wechatTransport === 'ok' || (sharedOnly && wechatTransport === 'partial')) && Array.isArray(unified.channels?.wechat)) {
     const companyOnly = unified.companyRoutedRawKeys ?? {};
     const EXCLUDED_COMPANY_CLASSES = EXCLUDED_COMPANY_UNIFIED_CLASSES;
-    const threads = [];
+    const peers = [];
     for (const conv of unified.channels.wechat) {
-      if (threads.length >= maxChats) break;
       const username = String(conv.rawSourceRef ?? '').trim();
       const chatTitle = String(conv.peerName ?? username).trim();
       if (!username || !chatTitle) continue;
@@ -1962,45 +1971,73 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       const routed = companyOnly[conv.rawKey];
       if (routed && EXCLUDED_COMPANY_CLASSES.has(routed.relationshipClass)) continue;
 
-      const cleanLines = [];
-      let earliestIso = null;
-      let latestIso = null;
+      if (supplement && (conv.rawKey !== 'wx:' + username || !/^[a-zA-Z0-9_@.][a-zA-Z0-9_@.-]*$/.test(username))) continue;
+      peers.push(conv);
+    }
+    const owner = unified.channelMeta?.wechat?.daemonSearch?.ownerFingerprint;
+    const selection = supplement && deps.incremental
+      ? selectWechatPeers(peers, maxChats, owner, deps.prior)
+      : { peers: peers.slice(0, maxChats) };
+    const expanded = supplement
+      ? await extendWechatWindow(unified, selection.peers, cutoffMs, nowMs, deps.readWindow)
+      : selection;
+    const window = expanded.stats;
+    const checkpoint = supplement && deps.incremental
+      ? actionWindow(window.unavailable || window.ownerMismatch ? null : owner, deps.prior, nowMs, cutoffMs)
+      : undefined;
+    if (checkpoint && !window.unavailable && !window.ownerMismatch && selection.pending.length) {
+      checkpoint.pendingPeers = selection.pending;
+    }
+    if (window) {
+      window.skippedChats = selection.pending?.length ?? Math.max(0, peers.length - maxChats);
+      window.received = 0;
+    }
+    const threads = [];
+    for (const conv of expanded.peers) {
+      const sessionKey = conv.rawSourceRef.trim();
+      const title = String(conv.peerName ?? sessionKey).trim();
+      const lines = [];
       for (const m of conv.messages ?? []) {
-        if (m.fromSessionSummary) continue;
-        const tIso = normalizeIso(m.occurredAt ?? m.timestamp ?? m.time);
-        if (tIso && Date.parse(tIso) < cutoffMs) continue;
-        if (tIso && (!earliestIso || tIso < earliestIso)) earliestIso = tIso;
-        if (tIso && (!latestIso || tIso > latestIso)) latestIso = tIso;
-        const txt = String(m.text ?? m.content ?? '').replace(/\s+/g, ' ').trim();
-        if (
-          !txt ||
-          XML_SNIPPET_RE.test(txt) ||
-          txt.startsWith('[图片]') ||
-          txt.startsWith('[表情]') ||
-          txt.startsWith('[视频]')
-        ) {
+        if (m.fromSessionSummary || m.previewOnly) continue;
+        const at = normalizeIso(m.occurredAt ?? m.timestamp ?? m.time);
+        if (!at || Date.parse(at) < cutoffMs || Date.parse(at) > nowMs) {
+          if (window) window.invalid++;
           continue;
         }
-        const sender = desensitize(m.sender_name || m.sender || (m.direction === 'outbound' ? '我' : chatTitle), 100);
-        cleanLines.push(`[${tIso || ''}] ${sender}: ${desensitize(txt, 220)}`);
+        const txt = String(m.text ?? m.content ?? '').replace(/\s+/g, ' ').trim();
+        if (!txt || XML_SNIPPET_RE.test(txt) || /^\[(图片|表情|视频)\]/.test(txt)) continue;
+        const sender = m.direction === 'outbound' ? '我'
+          : desensitize(m.sender_name || m.sender || title, 100);
+        const text = desensitize(txt, window ? Infinity : 220);
+        lines.push({ at, key: m.messageKey, line: `[${at}] ${sender}: ${text}` });
       }
-      if (cleanLines.length === 0) continue;
-      const nowFallback = formatBeijingIso(nowMs);
-      const startAt = earliestIso ?? latestIso ?? nowFallback;
-      const endAt =
-        latestIso && Date.parse(latestIso) > Date.parse(startAt)
-          ? latestIso
-          : addMinutesIso(startAt, 15);
-      threads.push({
-        sourceSystem: 'wechat',
-        channel: 'wechat',
-        sessionKey: username,
-        title: chatTitle,
-        isGroup: Boolean(conv.isGroup || username.endsWith('@chatroom')),
-        startAt,
-        endAt,
-        transcript: recentWechatTranscript(cleanLines, msgsPerChat),
-      });
+      if (!lines.length) continue;
+      lines.sort((a, b) => a.at.localeCompare(b.at));
+      const base = { sourceSystem: 'wechat', channel: 'wechat', sessionKey, title,
+        isGroup: Boolean(conv.isGroup || sessionKey.endsWith('@chatroom')) };
+      if (window) {
+        window.received += lines.length;
+        const segments = segmentWechat(base, lines, msgsPerChat, window, checkpoint);
+        // Older deferred chunks must not replace a more recent daily summary.
+        const latestByDay = new Map();
+        for (const latest of segmentWechat(base, lines, msgsPerChat, { oversized: 0 })) {
+          latestByDay.set(latest.endAt.slice(0, 10), latest);
+        }
+        for (const chunk of segments) {
+          chunk.dailyLatest = latestByDay.get(chunk.endAt.slice(0, 10));
+          threads.push(chunk);
+        }
+      } else {
+        const startAt = lines[0].at;
+        const endAt = lines.at(-1).at;
+        threads.push({ ...base, startAt, endAt: endAt === startAt ? addMinutesIso(startAt, 15) : endAt,
+          transcript: recentWechatTranscript(lines.map(row => row.line), msgsPerChat) });
+      }
+    }
+    // Prefer recent chunks. Keep deferred messages eligible on the next run.
+    if (window) {
+      threads.sort((a, b) => b.endAt.localeCompare(a.endAt));
+      if (checkpoint && threads.length > 48) window.deferred = threads.splice(48).length;
     }
     const cachedMeta = unified.channelMeta?.wechat ?? {};
     const cachedUnknownShards = Array.isArray(cachedMeta.unknownShards) ? cachedMeta.unknownShards : [];
@@ -2017,12 +2054,15 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
     const checkedChatCount = cachedMeta.checkedChatCount ?? null;
     const staleChatCount = cachedMeta.staleChatCount ?? null;
     const ftsFailureCount = cachedMeta.ftsFailureCount ?? null;
-    const cachedStale = Boolean(cachedMeta.stale) || staleChatCount > 0 || ftsFailureCount > 0 || cachedStaleChats.length > 0 ||
+    const windowIncomplete = window && (window.unavailable || window.held || window.limited || window.deferred ||
+      window.oversized || window.invalid || window.partial || window.capped || window.skippedChats);
+    const cachedStale = Boolean(windowIncomplete || cachedMeta.stale) || staleChatCount > 0 || ftsFailureCount > 0 || cachedStaleChats.length > 0 ||
       cachedUnknownShards.length > 0 || wechatTransport === 'partial';
     return {
       status: cachedStale ? 'partial' : 'ok',
       cacheHit: true,
       cacheAgeMs: unified.ageMs,
+      ...(window ? { window, checkpoint } : {}),
       stale: cachedStale,
       unknownShards: cachedUnknownShards,
       checkedChatCount,
@@ -2041,6 +2081,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   if (sharedOnly) {
     return {
       status: 'unavailable', cacheHit: false, stale: true, unknownShards: [],
+      ...(deps.incremental ? { checkpoint: actionWindow(null, deps.prior, nowMs, cutoffMs) } : {}),
       checkedChatCount: null, staleChatCount: null, ftsFailureCount: null,
       staleChats: [], ftsFallbackUsed: false, ftsRecoveredThreads: 0,
       ftsRecoveredMessages: 0, ftsLatestTs: null,
@@ -3225,8 +3266,8 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
 
   // 1) WeChat Threads -> ContactIdentity + Interaction + Evidence
   for (const th of wechat.threads ?? []) {
-    if (!th.isGroup) {
-      const cidDedupe = makeSlugKey('cid-wx', th.sessionKey);
+    const cidDedupe = makeSlugKey('cid-wx', th.sessionKey);
+    if (!th.isGroup && !contactIdentities.some(row => row.id === cidDedupe)) {
       contactIdentities.push({
         id: cidDedupe,
         title: `wechat:${th.title}`.slice(0, 200),
@@ -3247,7 +3288,8 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
     const interId = makeSlugKey('inter-wx', `${th.sessionKey}|${dayBucket}`);
     const recentExcerpt = desensitize(recentWechatTranscript(th.transcript.split('\n'), Infinity, 1800), 1800) ?? th.title;
     const evHash = sha256Hex(th.transcript).slice(0, 24);
-    const evId = makeSlugKey('ev-wx', `${th.sessionKey}|${evHash}`);
+    const identity = th.messageKeys?.length ? sha256Hex(JSON.stringify(th.messageKeys)).slice(0, 24) : evHash;
+    const evId = makeSlugKey('ev-wx', `${th.sessionKey}|${identity}`);
     const srcRef = {
       sourceSystem: 'wechat',
       externalId: th.sessionKey.slice(0, 180),
@@ -3255,20 +3297,21 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
       capturedAt: observedAt,
     };
 
-    interactions.push({
+    const latest = th.dailyLatest ?? th;
+    if (!interactions.some(row => row.id === interId)) interactions.push({
       id: interId,
       title: `微信对话：${th.title}`.slice(0, 200),
       dedupeKey: interId,
       channel: 'wechat',
       sessionKey: th.sessionKey.slice(0, 180),
       occurredWindow: {
-        startAt: th.startAt,
-        endAt: th.endAt,
+        startAt: latest.startAt,
+        endAt: latest.endAt === latest.startAt ? addMinutesIso(latest.startAt, 1) : latest.endAt,
         timezone: 'Asia/Shanghai',
       },
       sourceRef: srcRef,
       participantSummary: th.isGroup ? `微信群：${th.title}` : `本人 ↔ ${th.title}`,
-      summary: recentExcerpt,
+      summary: th.dailyLatest ? desensitize(latest.transcript, 1800) : recentExcerpt,
       topicTags: [th.isGroup ? 'wechat_group' : 'wechat_dm'],
       accessScope: 'PRIVATE',
       recordedAt: observedAt,
@@ -3654,7 +3697,8 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '只输出合法 JSON 对象，不含 Markdown 代码块。',
 ].join('\n');
 
-async function callLlmExtractor(payload, llmConfig) {
+export async function callLlmExtractor(payload, llmConfig, onUsage) {
+  let data;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
       const res = await fetch(`${llmConfig.baseUrl}/chat/completions`, {
@@ -3677,13 +3721,15 @@ async function callLlmExtractor(payload, llmConfig) {
       if (!res.ok) {
         throw new Error(`LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
       }
-      const data = await res.json();
-      return parseJsonBestEffort(data?.choices?.[0]?.message?.content ?? '{}') ?? {};
+      data = await res.json();
+      break;
     } catch (err) {
       if (attempt === 2) throw err;
     }
   }
-  return {};
+  // A failed receipt must not cause a second paid extraction.
+  if (onUsage) await onUsage({ model: data.model, id: data.id, usage: data.usage });
+  return parseJsonBestEffort(data?.choices?.[0]?.message?.content ?? '{}') ?? {};
 }
 
 function buildDeterministicFallbackExtraction() {
@@ -3786,10 +3832,12 @@ async function main() {
     companyHomeDir: opts.companyHomeDir,
   });
 
+  const previousSync = join(opts.personalHomeDir, 'state', 'last-sync.json');
+  const prior = existsSync(previousSync) ? JSON.parse(readFileSync(previousSync, 'utf8')) : null;
   // 1. Collect from all 4 channels (WeChat + Feishu Calendar/Task + Personal Gmail + Local AI Sessions)
   const [companyCtx, wechat, feishu, gmail, aiSessions] = await Promise.all([
     loadCompanyContextSummary(opts.companyGatewayUrl, companyToken),
-    collectWeChatChannel(opts.days, opts.wechatLimit, 18),
+    collectWeChatChannel(opts.days, opts.wechatLimit, 18, { incremental: true, prior }),
     collectFeishuCalendarAndTasksChannel(nowDate, {
       personalCalendarId,
       personalTasklistGuid,
@@ -3825,11 +3873,14 @@ async function main() {
   // 3. Semantic extraction (chunked LLM with deterministic fallback; ai_session NEVER sent for Task/Matter extraction)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const extractedBatches = [];
+  const extractedIds = new Set();
   const taskObservations = new Map();
   const batchContacts = new Map();
   if (opts.classifier === 'llm' && llmConfig.apiKey) {
     const sourceUnits = [
-      ...(wechat.threads ?? []).map(t => ({
+      ...(wechat.threads ?? []).filter(t =>
+        pipelineRows.evidences.some(e => e.id === t._evidenceId) &&
+        pipelineRows.interactions.some(i => i.id === t._interactionId)).map(t => ({
         kind: 'wechat_thread',
         title: t.title,
         isGroup: t.isGroup,
@@ -3892,6 +3943,9 @@ async function main() {
       );
       for (const [index, r] of results.entries()) {
         if (!r) continue;
+        if (Array.isArray(r.tasks)) {
+          for (const o of pair[index]) if (o.kind === 'wechat_thread') extractedIds.add(o._evidenceId);
+        }
         extractedBatches.push(r);
         taskObservations.set(r, new Map(pair[index].map(o => [o._evidenceId, o.transcript])));
         batchContacts.set(r, new Set(pair[index].filter(o => o._contactIdentityId &&
@@ -4788,7 +4842,11 @@ async function main() {
   await mkdir(receiptDir, { recursive: true, mode: 0o700 });
   const tmpFile = join(receiptDir, `last-sync.json.tmp.${process.pid}`);
   const finalFile = join(receiptDir, 'last-sync.json');
-  await writeFile(tmpFile, JSON.stringify(syncReceipt, null, 2) + '\n', { mode: 0o600 });
+  const checkpoint = confirmedWindow(wechat, extractedIds, validEvidenceIds, validInteractionIds)
+    ?? prior?.channels?.wechat?.checkpoint;
+  const diskReceipt = structuredClone(syncReceipt);
+  if (checkpoint) diskReceipt.channels.wechat.checkpoint = checkpoint;
+  await writeFile(tmpFile, JSON.stringify(diskReceipt, null, 2) + '\n', { mode: 0o600 });
   await chmod(tmpFile, 0o600);
   await rename(tmpFile, finalFile);
 

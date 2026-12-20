@@ -4,7 +4,8 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { amendedGrants, blockers, checkResidentConnections, inspectService, makeTarget,
+import { backupFile, installFile, personalProjection, planFile, probeTasks, requireUnusedId, scriptFiles, validateUpgrade,
+  amendedGrants, blockers, checkResidentConnections, inspectService, makeTarget,
   inspectRecoveringService, lockPublication, ownsPublication, recoverBaseline, recoverPublication, restoreFiles, validatePlan, withApplyLock } from './upgrade-personal-links.mjs';
 
 const personal = 'PersonalLife';
@@ -19,8 +20,8 @@ const current = { baselineDigest: 'current', solutions: [
 ], workflows: [{ ontology: 'MDNCompany', publishedRelease: 'stable' }, ...workflows], schedules: [{ id: 'unchanged' }] };
 const next = { version: '1.6.0', ontologyRelease: '1234567890abcdef' };
 test('only PersonalLife and its published heads advance', () => {
-  const target = makeTarget(current, next, heads, 'sync-sha', 'personal-reconcile-sha');
-  assert.match(target.notes, /sync-sha.*personal-reconcile-sha/);
+  const target = makeTarget(current, next, heads, 'sync-sha', 'window-sha', 'personal-reconcile-sha');
+  assert.match(target.notes, /sync-sha.*window-sha.*personal-reconcile-sha/);
   assert.equal(target.baselineDigest, undefined);
   assert.deepEqual(target.schedules, current.schedules);
   assert.deepEqual(target.solutions[0], current.solutions[0]);
@@ -32,18 +33,27 @@ test('only PersonalLife and its published heads advance', () => {
   assert.equal(current.workflows[1].generation, '9');
   assert.equal(current.solutions[1].version, '1.5.0');
 });
+test('1.5 to 1.6 installs the imported module first and binds all three script hashes', () => {
+  const scripts = scriptFiles(validateUpgrade(current.solutions[1], next));
+  assert.deepEqual(scripts.map(s => s.name), ['wechat-window.mjs', 'sync-personal-life.mjs', 'wechat-reconcile.mjs']);
+  assert.equal(scripts[0].allowNew, true);
+  assert.equal(scripts[0].to, join(homedir(), '.mdn-personal/runtime/sync/wechat-window.mjs'));
+  assert.throws(() => makeTarget(current, next, heads, 'sync', null, 'writer'), /digest/);
+  assert.throws(() => makeTarget(current, next, heads, 'sync', 'window'), /digest/);
+});
+
 test('unpublished changes, partial workflow sets, stale pins and managed archives block publication', () => {
   for (const drift of [{ revision: 2 }, { same_body: false }, { published_release: 'other' },
     { publication_generation: '42' }, { id: 'unknown' }]) {
-    assert.throws(() => makeTarget(current, next, [{ ...heads[0], ...drift }, ...heads.slice(1)], 'sync'));
+    assert.throws(() => makeTarget(current, next, [{ ...heads[0], ...drift }, ...heads.slice(1)], 'sync', 'window', 'writer'));
   }
-  assert.throws(() => makeTarget(current, next, heads.slice(1), 'sync'));
+  assert.throws(() => makeTarget(current, next, heads.slice(1), 'sync', 'window', 'writer'));
   const managed = structuredClone(current);
   managed.solutions[1].installationId = 'managed';
-  assert.throws(() => makeTarget(managed, next, heads, 'sync'));
+  assert.throws(() => makeTarget(managed, next, heads, 'sync', 'window', 'writer'));
 });
 test('Apollo plan must be ready, digest-bound, and contain exactly the scoped phases', () => {
-  const target = { ...makeTarget(current, next, heads, 'sync'), baselineDigest: 'new' };
+  const target = { ...makeTarget(current, next, heads, 'sync', 'window', 'writer'), baselineDigest: 'new' };
   const phases = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
     'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
   phases[1].actions = ['align_and_activate:PersonalLife@1.6.0:release=1234567890ab'];
@@ -223,4 +233,96 @@ test('aborted P4 restores only its own file swaps even if the Hub is unavailable
   writeFileSync(backup, 'tampered');
   await assert.rejects(recover(null, 'base'), /Backup changed/);
   assert.equal(readFileSync(to, 'utf8'), 'new');
+});
+
+test('patch release preserves its contract and scopes the Apollo plan to the three personal workflows', () => {
+  const previous = { id: personal, version: '1.6.0', links: ['TaskSupportedByEvidence'] };
+  const candidate = { ...previous, version: '1.6.1' };
+  const upgrade = validateUpgrade(previous, candidate);
+  assert.equal(upgrade.tag, '161');
+  assert.throws(() => validateUpgrade(previous, { ...candidate, links: [] }), /schema/);
+  assert.throws(() => validateUpgrade(previous, previous), /Unsupported/);
+  assert.throws(() => validateUpgrade(candidate, previous), /Unsupported/);
+  const scripts = scriptFiles(upgrade);
+  assert.deepEqual(scripts.map(s => s.name), ['wechat-window.mjs', 'sync-personal-life.mjs']);
+  assert(scripts.every(s => s.to === join(homedir(), '.mdn-personal/runtime/sync', s.name)));
+  assert.equal(scripts[0].allowNew, true);
+
+  const source = structuredClone(current);
+  source.solutions[1].version = previous.version;
+  source.solutions.push({ ontology: 'retired' });
+  source.agents = { installationId: 'untouched' };
+  source.schedules = [{ ontology: personal, id: 'personal-schedule' }, { ontology: 'MDNCompany', id: 'other' }];
+  const control = { version: 'new-hub' };
+  const scoped = { ...personalProjection(source, control), baselineDigest: 'scoped' };
+  assert.equal(scoped.agents, null);
+  assert.deepEqual(scoped.apollo, control);
+  assert.equal(scoped.solutions.length, 1);
+  assert.equal(scoped.workflows.length, 3);
+  assert.deepEqual(scoped.schedules, [source.schedules[0]]);
+  const target = { ...makeTarget(scoped, { ...next, version: candidate.version }, heads, 'sync', 'window'),
+    baselineDigest: 'target' };
+  assert.match(target.notes, /sync.*window/);
+  assert.match(target.baselineId, /^mdn-prod-personal-161-/);
+  assert.equal(target.workflows.filter(w => w.publishedRelease === next.ontologyRelease).length, 3);
+  assert.equal(source.workflows[1].publishedRelease, 'old');
+  const phases = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
+    'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
+  phases[1].actions = ['align_and_activate:PersonalLife@1.6.1:release=1234567890ab'];
+  const plan = { readyToExecute: true, currentBaselineDigest: 'scoped', targetBaselineDigest: 'target', phases };
+  validatePlan(plan, scoped, target);
+  assert.throws(() => validatePlan(plan, source, target));
+  assert.throws(() => requireUnusedId([target], target.baselineId), /already registered/);
+  assert.throws(() => requireUnusedId(Array(200).fill(source), target.baselineId), /incomplete/);
+  source.schedules[0].pinnedRelease = 'old';
+  assert.throws(() => personalProjection(source, control), /explicit migration/);
+});
+
+test('first installation and replacement of the WeChat dependency roll back without touching other files', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-personal-scripts-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = { name: 'backup', from: join(dir, 'source'), to: join(dir, 'dest'), allowNew: true };
+  writeFileSync(file.from, 'new');
+  assert.throws(() => planFile({ ...file, allowNew: false }), { code: 'ENOENT' });
+  const create = planFile(file);
+  backupFile(dir, create);
+  const changes = [];
+  installFile(create, changes);
+  assert.equal(readFileSync(file.to, 'utf8'), 'new');
+  assert.throws(() => installFile(create, changes), { code: 'EEXIST' });
+  assert.throws(() => backupFile(dir, create), /Concurrent creation/);
+  writeFileSync(file.to, 'concurrent');
+  assert.throws(() => restoreFiles(dir, changes), /Concurrent edit/);
+  writeFileSync(file.to, 'new');
+  restoreFiles(dir, changes);
+  assert.throws(() => readFileSync(file.to), { code: 'ENOENT' });
+  writeFileSync(file.to, 'prior');
+  const update = planFile(file);
+  backupFile(dir, update);
+  const updated = [];
+  installFile(update, updated);
+  assert.equal(readFileSync(file.to, 'utf8'), 'new');
+  restoreFiles(dir, updated);
+  assert.equal(readFileSync(file.to, 'utf8'), 'prior');
+});
+
+test('full ListTasks probe verifies every task against authorized paged queries', async () => {
+  const items = Array.from({ length: 132 }, (_, n) => ({ id: String(n) }));
+  const query = (replacement, repeat = false) => async (path, body) => {
+    if (path === 'functions') {
+      assert.deepEqual(body, { function: 'ListTasks', input: { includeClosed: true } });
+      return { count: replacement.length, items: replacement };
+    }
+    assert.equal(path, 'query');
+    const rows = body.query.cursor ? items.slice(100) : items.slice(0, 100);
+    return { items: rows.map(t => ({ ref: { type: 'Task', id: t.id } })),
+      cursor: !body.query.cursor || repeat ? 'more' : null };
+  };
+  assert.equal((await probeTasks(query(items), true)).count, 132);
+  const stalledClock = [1, 30_002];
+  await assert.rejects(probeTasks(query(items), true, () => stalledClock.shift()), /gateway budget/);
+  await assert.rejects(probeTasks(query(items.slice(0, 100)), true), /missed/);
+  await assert.rejects(probeTasks(query([...items, items[0]]), true), /duplicate/);
+  await assert.rejects(probeTasks(query(items, true), true), /stalled/);
+  await assert.rejects(probeTasks(query([...items, { id: 'other' }]), true), /unexpected/);
 });

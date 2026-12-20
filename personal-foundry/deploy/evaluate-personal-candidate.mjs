@@ -41,7 +41,13 @@ export function trialEvidence(report, release) {
   }));
 }
 
-export async function evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine }) {
+export function supportedUpgrade(previous, version) {
+  assert((previous === '1.5.0' && version === '1.6.0') ||
+    (previous === '1.6.0' && version === '1.6.1'), 'Unsupported PersonalLife upgrade');
+  return { previous, version, patch: version === '1.6.1', tag: version.replaceAll('.', '') };
+}
+
+export async function evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine, upgrade }) {
   const { CandidateBundles } = await engine('runtime/candidate-bundles');
   const { ScenarioEvaluations } = await engine('runtime/scenario-evaluation');
   const { lockEdits } = await engine('runtime/scenario-store');
@@ -50,7 +56,8 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
   const { schema } = pool;
   const { release, document } = prepared;
   assert.equal(document.id, 'PersonalLife');
-  assert.equal(document.version, reverse ? '1.5.0' : '1.6.0');
+  const { patch } = supportedUpgrade(upgrade.previous, upgrade.version);
+  assert.equal(document.version, reverse ? upgrade.previous : upgrade.version);
   const scope = [access.principal.owner, document.id];
   const bundles = new CandidateBundles(pool);
   const policies = await bundles.getPolicy(access, prepared, tx);
@@ -78,6 +85,11 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
   // The prepared release exists only in Apollo's SERIALIZABLE publication transaction.
   // Keep that transaction and its publication lock. The engine still runs every
   // variant under a rolled-back savepoint and checks the candidate against its base.
+  // Unlike a single gateway call, the publication runs four complete, serial
+  // savepoint variants. Allow the patch one gateway-sized budget per variant,
+  // in aggregate, including during recovery. Keep PostgreSQL limits independent.
+  const trialBudgetMs = patch ? Object.keys(metrics).length * 30_000 : 15_000;
+  let trialElapsedMs;
   class PublicationTrials extends ScenarioEvaluations {
     async trialSnapshot(actor, model, evaluate, candidateBase) {
       actor.require(document.id, 'view_definition', document.id);
@@ -85,9 +97,12 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
       await lockEdits(pool, scoped, actor.principal.owner, tx);
       await actor.refresh(tx);
       const [{ at }] = await query('SELECT clock_timestamp() AS at', []);
-      const signal = AbortSignal.timeout(15000);
+      const started = performance.now();
+      const signal = AbortSignal.timeout(trialBudgetMs);
       const report = await evaluate(tx, at, signal, scoped);
       signal.throwIfAborted();
+      trialElapsedMs = Math.ceil(performance.now() - started);
+      assert(trialElapsedMs <= trialBudgetMs, 'Candidate evaluation exceeded the trial budget');
       await actor.refresh(tx);
       return report;
     }
@@ -133,7 +148,7 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
   await bundles.recordEvaluation(access, prepared, {
     bundleDigest, policy: trialPolicy, evaluatorKind: 'agent_eval', checks: variants,
     passed: variants.every(v => v.passed), evalSuiteDigest: report.experimentDigest,
-    summary: { release, suiteName, suiteId: suite.id, suiteRevision: suite.revision, evaluatedAt: report.evaluatedAt,
+    summary: { release, suiteName, trialBudgetMs, trialElapsedMs, suiteId: suite.id, suiteRevision: suite.revision, evaluatedAt: report.evaluatedAt,
       reportDigest: digest(report), inputDigest: report.cases[0].inputDigest },
   }, tx);
   const gate = await bundles.evaluateGate(access, prepared, bundleDigest, undefined, tx);

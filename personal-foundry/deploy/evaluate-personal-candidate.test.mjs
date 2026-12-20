@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateCandidate, scheduleEvidence, trialEvidence } from './evaluate-personal-candidate.mjs';
+import { evaluateCandidate, scheduleEvidence, supportedUpgrade, trialEvidence } from './evaluate-personal-candidate.mjs';
 
 const rows = ['contact-identities', 'interactions', 'evidence', 'subs-billing-evidence'].map((name, i) => ({
   id: String(i), name: 'personal-' + name + '-pipeline', version: '1.1.0', definition_digest: 'sha' + i,
@@ -47,7 +47,7 @@ test('trial results must cover all four distinct variants and verify their actua
   }
 });
 
-function fixture(reverse, passed, failTelemetry = false) {
+function fixture(reverse, passed, failTelemetry = false, upgrade = supportedUpgrade('1.5.0', '1.6.0')) {
   const tx = {}, records = [];
   let inVariant = false;
   const pool = {
@@ -68,7 +68,7 @@ function fixture(reverse, passed, failTelemetry = false) {
     },
   };
   const prepared = {
-    release: 'target', document: { id: 'PersonalLife', version: reverse ? '1.5.0' : '1.6.0' },
+    release: 'target', document: { id: 'PersonalLife', version: reverse ? upgrade.previous : upgrade.version },
     scoped: (_, scope) => scope,
   };
   const access = { principal: { owner: 'operator' }, require() {}, refresh(client) { assert.equal(client, tx); } };
@@ -123,7 +123,7 @@ function fixture(reverse, passed, failTelemetry = false) {
       assert.deepEqual(scope, { base: 'live', client: tx });
     },
   });
-  return { evaluate: () => evaluateCandidate({ tx, pool, access, prepared, reverse, engine, capabilities: { actions: {}, functions: {} } }), records };
+  return { evaluate: () => evaluateCandidate({ tx, pool, access, prepared, reverse, engine, upgrade, capabilities: { actions: {}, functions: {} } }), records };
 }
 
 test('both upgrade and recovery pin the evaluated bundle in the publication transaction', async () => {
@@ -132,8 +132,22 @@ test('both upgrade and recovery pin the evaluated bundle in the publication tran
     assert.equal(await evaluate(), 'candidate');
     assert.deepEqual(records.map(r => r.checks.length), [2, 4]);
     assert.equal(records[1].summary.suiteRevision, 6);
+    assert.equal(records[1].summary.trialBudgetMs, 15_000);
     assert.equal(records[1].evalSuiteDigest, 'trial');
     await assert.rejects(fixture(reverse, true, true).evaluate(), /telemetry write failed/);
     await assert.rejects(fixture(reverse, false).evaluate(), /bundle gate failed/);
+  }
+});
+
+test('patch requires the same static and trial gates for 1.6.1 and recovery to 1.6.0', async () => {
+  const patch = supportedUpgrade('1.6.0', '1.6.1');
+  for (const reverse of [false, true]) {
+    const { evaluate, records } = fixture(reverse, true, false, patch);
+    assert.equal(await evaluate(), 'candidate');
+    assert.deepEqual(records.map(r => r.checks.length), [2, 4]);
+    assert.equal(records[1].summary.trialBudgetMs, 120_000);
+    assert(Number.isFinite(records[1].summary.trialElapsedMs));
+    await assert.rejects(fixture(reverse, false, false, patch).evaluate(), /bundle gate failed/);
+    await assert.rejects(fixture(reverse, true, false, { previous: '1.5.0', version: '1.6.1' }).evaluate(), /Unsupported/);
   }
 });

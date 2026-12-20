@@ -218,3 +218,22 @@ test('a sessions error with an empty list is never a successful empty channel', 
   await assert.rejects(run({ execJson: async () => ({ sessions: [], error: 'unavailable' }) }),
     /wx sessions/);
 });
+
+test('a transient whole-batch cache failure gets one read-only retry with the same unique owner', async t => {
+  const { run, calls } = fixture(t);
+  for (const recover of [true, false]) {
+    let reads = 0;
+    const result = await run({
+      ftsFallback: {
+        querySessionBatch: async () => ++reads === 2 && recover
+          ? [{ ok: true, used: true, messages: [row] }]
+          : [{ ok: false, reason: 'fts_session_query_failed', error: 'private diagnostic' }],
+      },
+    });
+    assert.equal(reads, 2);
+    assert.equal(result.meta.retriedCache, true);
+    assert.equal(result.meta.ftsFailureCount, recover ? 0 : 1);
+    assert.equal(calls.length, recover ? 0 : 1);
+    assert.doesNotMatch(JSON.stringify(result.meta), /private diagnostic/);
+  }
+});

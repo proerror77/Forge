@@ -1,10 +1,10 @@
-// PersonalLife 1.5 → 1.6. Only the Apollo executor may enter the mutation hooks.
+// PersonalLife 1.5 → 1.6 → 1.6.1. Only the Apollo executor may enter the mutation hooks.
 // Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
 import assert from 'node:assert/strict';
-import { evaluateCandidate } from './evaluate-personal-candidate.mjs';
+import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, statSync, renameSync, mkdirSync, mkdtempSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { linkSync, readFileSync, writeFileSync, statSync, renameSync, mkdirSync, mkdtempSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 
 const home = join(homedir(), '.mdn-personal');
 const root = join(homedir(), '.local/share/mdn-apollo-local');
-const apolloDir = join(root, 'release/hub-c2f178a-5c9ccc53');
+const patchHub = join(root, 'release/hub-eac207b-2adef970');
+const patchCommit = 'eac207bf0575d4da97b4e4e4539347d65f624789';
 const installed = join(home, 'installation');
 const syncFile = join(home, 'runtime/sync/sync-personal-life.mjs');
 const syncSource = fileURLToPath(new URL('../sync/sync-personal-life.mjs', import.meta.url));
@@ -43,10 +44,96 @@ async function hub(path = '', body) {
   return response.json();
 }
 
-export function makeTarget(current, next, heads, syncHash, reconcileHash) {
+function patchControlPlane() {
+  for (const role of ['hub', 'spoke']) {
+    const label = 'gui/' + process.getuid() + '/com.mandonothing.mdn-apollo-local.' + role;
+    const status = exec('launchctl', ['print', label]);
+    assert(/^\s*state = running\s*$/m.test(status) &&
+      status.split('\n').some(line => line.trim() === join(patchHub, role + '.mjs')),
+    'Apollo control plane changed: ' + role);
+  }
+  const { version } = readJson(join(patchHub, 'package.json'));
+  assert.equal(version, '0.10.0');
+  return { version: version + '+git.' + patchCommit.slice(0, 7), commitSha: patchCommit,
+    hubDigest: checksum(join(patchHub, 'hub.mjs')), spokeDigest: checksum(join(patchHub, 'spoke.mjs')) };
+}
+
+// The production registry head remains the concurrency guard. Only the scoped
+// projection participates in planning and registration, including on rollback.
+export function personalProjection(source, controlPlane) {
+  const solutions = source.solutions.filter(s => s.ontology === ontology);
+  const workflows = source.workflows.filter(w => w.ontology === ontology);
+  const schedules = source.schedules.filter(s => s.ontology === ontology);
+  assert.equal(solutions.length, 1);
+  assert.equal(workflows.length, 3);
+  assert.deepEqual(new Set(workflows.map(w => w.name)), flowNames);
+  assert.equal(new Set(workflows.map(w => w.workflowId)).size, 3);
+  assert(!schedules.some(s => s.pinnedRelease), 'Pinned personal schedules need explicit migration');
+  return structuredClone({
+    format: source.format, stage: source.stage, channel: source.channel,
+    baselineId: 'mdn-prod-personal-160-source-' + solutions[0].ontologyRelease.slice(0, 16),
+    name: 'PersonalLife 1.6.0 · scoped source', apollo: controlPlane, foundry: source.foundry,
+    solutions, workflows, schedules, agents: null,
+  });
+}
+
+export function requireUnusedId(entries, id) {
+  assert(entries.length < 200, 'Apollo baseline listing is incomplete');
+  assert(!entries.some(b => b.baselineId === id), 'Target baseline already registered');
+}
+
+export async function probeTasks(post, includeClosed, clock = () => performance.now()) {
+  const started = clock();
+  const result = await post('functions', { function: 'ListTasks', input: { includeClosed } });
+  const elapsedMs = Math.ceil(clock() - started);
+  assert(elapsedMs <= 30_000, 'ListTasks exceeded the gateway budget');
+  assert(Array.isArray(result.items) && result.count === result.items.length, 'ListTasks readback failed');
+  if (includeClosed) {
+    const ids = new Set(result.items.map(t => t.id));
+    assert(ids.size === result.count, 'ListTasks duplicate task');
+    const seen = new Set();
+    let cursor;
+    do {
+      const page = await post('query', { query: { type: 'Task', limit: 100, ...(cursor ? { cursor } : {}) } });
+      assert(Array.isArray(page.items), 'Task query unavailable');
+      for (const row of page.items) {
+        assert(row.ref.type === 'Task' && row.ref.id && ids.delete(row.ref.id), 'ListTasks missed a Task');
+      }
+      cursor = page.cursor ?? page.nextCursor;
+      if (cursor) {
+        assert(page.items.length && !seen.has(cursor), 'Task pagination stalled');
+        seen.add(cursor);
+      }
+    } while (cursor);
+    assert(!ids.size, 'ListTasks returned unexpected tasks');
+  }
+  return { includeClosed, count: result.count, elapsedMs };
+}
+
+export function validateUpgrade(previous, candidate) {
+  const upgrade = supportedUpgrade(previous.version, candidate.version);
+  if (upgrade.patch) {
+    assert.deepEqual({ ...candidate, version: previous.version }, previous,
+      'PersonalLife patch must preserve the full ontology schema');
+  }
+  return upgrade;
+}
+
+export function scriptFiles(upgrade) {
+  const name = 'wechat-window.mjs';
+  const scripts = [
+    { name, from: fileURLToPath(new URL('../sync/' + name, import.meta.url)), to: join(home, 'runtime/sync', name),
+      allowNew: true },
+    { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
+  ];
+  if (!upgrade.patch) scripts.push({ name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile });
+  return scripts;
+}
+
+export function makeTarget(current, next, heads, syncHash, windowHash, reconcileHash) {
   const out = structuredClone(current);
   const sol = out.solutions.find(s => s.ontology === ontology);
-  assert.equal(sol.version, '1.5.0');
+  const upgrade = supportedUpgrade(sol.version, next.version);
   assert(!sol.installationId && !sol.apolloInstallationId && !sol.archiveDigest, 'Managed archive requires its own adapter');
   assert.equal(heads.length, 3);
   const flows = out.workflows.filter(w => w.ontology === ontology);
@@ -63,10 +150,13 @@ export function makeTarget(current, next, heads, syncHash, reconcileHash) {
     w.generation = String(BigInt(w.generation) + 1n);
   }
   Object.assign(sol, next);
-  out.baselineId = 'mdn-prod-personal-160-' + next.ontologyRelease.slice(0, 16);
-  out.name = 'PersonalLife 1.6 · execution evidence and participants';
-  out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash +
-    '. WeChat personal writer SHA256 ' + reconcileHash + '. Business acceptance recorded separately.';
+  out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
+  out.name = upgrade.patch ? 'PersonalLife 1.6.1 · task queries and WeChat coverage' :
+    'PersonalLife 1.6 · execution evidence and participants';
+  assert(syncHash && windowHash && (upgrade.patch || reconcileHash), 'Missing sync script digest');
+  out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash + '. WeChat window SHA256 ' + windowHash +
+    (upgrade.patch ? '' : '. WeChat personal writer SHA256 ' + reconcileHash) +
+    '. Business acceptance recorded separately.';
   delete out.baselineDigest;
   return out;
 }
@@ -78,8 +168,10 @@ export function validatePlan(plan, current, target) {
   assert.deepEqual(plan.phases.map(p => p.id), [
     'P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN', 'P6_SCHEDULES_AND_ACCEPTANCE',
   ]);
-  assert.deepEqual(plan.phases[1].actions, ['align_and_activate:PersonalLife@1.6.0:release=' +
-    target.solutions.find(s => s.ontology === ontology).ontologyRelease.slice(0, 12)]);
+  const sol = target.solutions.find(s => s.ontology === ontology);
+  supportedUpgrade(current.solutions.find(s => s.ontology === ontology).version, sol.version);
+  assert.deepEqual(plan.phases[1].actions, ['align_and_activate:PersonalLife@' + sol.version +
+    ':release=' + sol.ontologyRelease.slice(0, 12)]);
 }
 
 const grantDelta = [
@@ -93,6 +185,45 @@ export function amendedGrants(prior, remove = []) {
     return prior.filter(g => !remove.some(item => matches(g, item)));
   }
   return [...prior, ...grantDelta.filter(item => !prior.some(g => matches(g, item)))];
+}
+
+export function planFile(item) {
+  let before;
+  try { before = checksum(item.to); }
+  catch (e) {
+    if (!item.allowNew || e.code !== 'ENOENT') throw e;
+    before = null;
+  }
+  return { ...item, before, after: checksum(item.from) };
+}
+
+export function backupFile(dir, c) {
+  if (c.before === null) {
+    assert.equal(planFile(c).before, null, 'Concurrent creation of ' + c.to);
+    return;
+  }
+  const bytes = readFileSync(c.to);
+  assert.equal(hash(bytes), c.before);
+  writeFileSync(join(dir, c.name), bytes, { mode: 0o600 });
+}
+
+export function installFile(c, changed) {
+  const bytes = readFileSync(c.from);
+  assert.equal(hash(bytes), c.after);
+  if (c.before === null) {
+    // A first installation must never replace a file created since the preview.
+    const tmp = c.to + '.' + randomUUID();
+    writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' });
+    try {
+      linkSync(tmp, c.to);
+      changed.push(c);
+    } finally { unlinkSync(tmp); }
+  } else if (c.before !== c.after) {
+    replace(c.to, bytes, c.before);
+    changed.push(c);
+  } else {
+    assert.equal(checksum(c.to), c.before, 'Concurrent edit of ' + c.to);
+  }
 }
 
 function replace(path, bytes, expected) {
@@ -301,12 +432,20 @@ export function ownsPublication(committedRelease, liveRelease, original, target)
 // ownership against PostgreSQL before touching them, independently of the Hub.
 export function restoreFiles(dir, changed) {
   const backups = changed.map(c => {
+    assert.equal(checksum(c.to), c.after, 'Concurrent edit of ' + c.to);
+    if (c.before === null) return null;
     const bytes = readFileSync(join(dir, c.name));
     assert.equal(hash(bytes), c.before, 'Backup changed: ' + c.name);
-    assert.equal(checksum(c.to), c.after, 'Concurrent edit of ' + c.to);
     return bytes;
   });
-  changed.forEach((c, i) => replace(c.to, backups[i], c.after));
+  // Restore the importing script before removing a newly installed dependency.
+  for (let i = changed.length - 1; i >= 0; i--) {
+    const c = changed[i];
+    if (c.before === null) {
+      assert.equal(checksum(c.to), c.after, 'Concurrent edit of ' + c.to);
+      unlinkSync(c.to);
+    } else replace(c.to, backups[i], c.after);
+  }
 }
 
 export async function recoverPublication(committedRelease, liveRelease, original, target, files, recover) {
@@ -352,18 +491,27 @@ async function run(args) {
   assert.equal(cfg.MDN_FOUNDRY_ENGINE_DIR, join(homedir(), '.mdn-engines/foundry-0.20.2-6d3fcd7-0f464f4a/dist/engine'));
   Object.assign(process.env, cfg, { FOUNDRY_PG_SCHEMA: schema });
   const engine = path => import(join(cfg.MDN_FOUNDRY_ENGINE_DIR, 'packages', path + '.js'));
-  const apollo = await import(join(apolloDir, 'platform-baseline.mjs'));
+
   const { loadInstallation } = await engine('runtime/installation');
   const { openInstallation } = await engine('runtime/open-installation');
   const { canReuseProjectionInPlace } = await engine('runtime/metadata');
   const { digest } = await engine('core/identity');
   const { Access, setGrants } = await engine('runtime/access');
   const { Automation } = await engine('runtime/automation');
-  const baseline = async () => (await hub('?stage=production'))[0].manifest;
-  const current = await baseline();
-  const original = current.solutions.find(s => s.ontology === ontology);
   const old = await loadInstallation(join(installed, manifest));
   const next = await loadInstallation(join(candidate, manifest));
+  const upgrade = validateUpgrade(old.model.document, next.model.document);
+  const apolloDir = upgrade.patch ? patchHub : join(root, 'release/hub-c2f178a-5c9ccc53');
+  const controlPlane = upgrade.patch ? patchControlPlane() : null;
+  const apollo = await import(join(apolloDir, 'platform-baseline.mjs'));
+  const baseline = async () => {
+    if (upgrade.patch) assert.deepEqual(patchControlPlane(), controlPlane);
+    return (await hub('?stage=production'))[0].manifest;
+  };
+  const head = await baseline();
+  const current = upgrade.patch ? apollo.validatePlatformBaseline(personalProjection(head, controlPlane)) : head;
+  const unused = async id => requireUnusedId(await hub('?limit=200'), id);
+  const original = current.solutions.find(s => s.ontology === ontology);
   const { owner: subject, scopes, clientId } = readJson(join(home, 'tokens.json')).tokens.operator;
   assert.equal(subject, owner);
   assert(scopes.includes('ontology:write'));
@@ -373,12 +521,12 @@ async function run(args) {
   const { db, metadata } = updated;
   try {
     assert.equal(db.rawSchema, schema);
-    for (const [dir, pkg, version] of [[installed, old, '1.5.0'], [candidate, next, '1.6.0']]) {
+    assert.equal(original.version, upgrade.previous);
+    for (const [dir, pkg] of [[installed, old], [candidate, next]]) {
       const doc = readJson(join(dir, manifest));
       assert.equal(doc.definition, files[0]);
       assert.equal(doc.implementation.file, files[1]);
       assert.equal(pkg.model.document.id, ontology);
-      assert.equal(pkg.model.document.version, version);
     }
     const active = await prior.metadata.active();
     prior.metadata.checkBindings(active, old.assemble(prior.db));
@@ -401,45 +549,40 @@ async function run(args) {
     const release = digest({ definition: next.model.digest, runtime: db.runtimeId, manifest: bindings,
       projection: active.projection, preparedFrom: active.release });
     const nextSol = {
-      version: '1.6.0', ontologyRelease: release, runtimeId: db.runtimeId, definitionDigest: next.model.digest,
+      version: upgrade.version, ontologyRelease: release, runtimeId: db.runtimeId, definitionDigest: next.model.digest,
       implementationSha256: checksum(join(candidate, files[1])),
     };
     const changes = [...files.map(name => ({ name, from: join(candidate, name), to: join(installed, name) })),
-      { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
-      { name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile }].map(item => ({
-      ...item, before: checksum(item.to), after: checksum(item.from),
-    }));
+      ...scriptFiles(upgrade)].map(planFile);
     const scripts = changes.slice(files.length);
-    const [sync, reconcile] = scripts.map(c => c.after);
+    const sync = scripts.find(c => c.to === syncFile).after;
+    const wechatWindow = scripts.find(c => c.name === 'wechat-window.mjs').after;
+    const hashes = { sync, wechatWindow };
+    if (!upgrade.patch) hashes.reconcile = scripts.find(c => c.to === reconcileFile).after;
     for (const c of scripts) exec(process.execPath, ['--check', c.from]);
     const flows = await heads(db);
     await blockers(db);
-    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, reconcile));
+    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, wechatWindow, hashes.reconcile));
     const check = await hub('/check', { baseline: target });
     assert(check.ok, 'Hub check: ' + check.findings.map(f => f.code).join(','));
     const plan = await hub('/plan', { currentBaseline: current, targetBaseline: target });
     validatePlan(plan, current, target);
-    assert.equal((await hub('?stage=production')).some(b => b.baselineId === target.baselineId), false, 'Target baseline already registered');
-    const previewDigest = hash(JSON.stringify([plan.planDigest, changes.map(c => [c.before, c.after])]));
+    await unused(target.baselineId);
+    const previewDigest = hash(JSON.stringify([head.baselineDigest, plan.planDigest, changes.map(c => [c.name, c.before, c.after])]));
     console.log(JSON.stringify({ previewDigest, planDigest: plan.planDigest, previous: active.release,
-      target: release, workflowCount: flows.length, sync, reconcile, baselineId: target.baselineId }));
+      target: release, workflowCount: flows.length, ...hashes, baselineId: target.baselineId }));
     if (args.length === 1) return;
     assert.equal(args[2], previewDigest, 'Preview changed. Check deployment inputs again.');
     const backupRoot = join(home, 'backups');
     mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
-    const dir = mkdtempSync(join(backupRoot, 'apollo-160-'));
+    const dir = mkdtempSync(join(backupRoot, 'apollo-' + upgrade.tag + '-'));
     console.log(JSON.stringify({ backup: dir }));
     const grantsAdded = [];
     const changed = [];
     let committedRelease = null;
     let pids;
     let registered = false;
-    const install = c => {
-      const bytes = readFileSync(c.from);
-      assert.equal(hash(bytes), c.after);
-      replace(c.to, bytes, c.before);
-      changed.push(c);
-    };
+    const install = c => installFile(c, changed);
 
     async function publish(reverse = false) {
       const conn = reverse ? prior : updated;
@@ -465,12 +608,12 @@ async function run(args) {
           assert.equal(prepared.release, release);
           assert.equal(prepared.projection, active.projection);
         }
-        const expectedBundleDigest = await evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine });
+        const expectedBundleDigest = await evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine, upgrade });
         assert.match(expectedBundleDigest, /^[a-f0-9]{64}$/);
         const published = await catalog.activate(prepared.release, capabilities, access, tx, { expectedBundleDigest });
-        await query(`LOCK TABLE ${pool.schema}.resource_grants IN SHARE ROW EXCLUSIVE MODE`);
-        const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [owner])).rows;
-        if (!reverse || grantsAdded.length) {
+        if (!upgrade.patch && (!reverse || grantsAdded.length)) {
+          await query(`LOCK TABLE ${pool.schema}.resource_grants IN SHARE ROW EXCLUSIVE MODE`);
+          const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [owner])).rows;
           const amended = amendedGrants(grants, reverse ? grantsAdded : []);
           if (!reverse) grantsAdded.push(...amended.slice(grants.length));
           if (amended.length !== grants.length) await setGrants(pool, owner, amended, tx);
@@ -504,7 +647,7 @@ async function run(args) {
       const live = await metadata.active();
       const restore = { ...original };
       const files = () => restoreFiles(dir, changed);
-      const recover = () => recoverBaseline(current, baseline, async () => {
+      const recover = () => recoverBaseline(head, baseline, async () => {
         restore.ontologyRelease = await publish(true);
         files();
         await roll(restore, prior.db, true);
@@ -518,7 +661,11 @@ async function run(args) {
         const recovery = apollo.validatePlatformBaseline(reverted);
         assert((await hub('/check', { baseline: recovery })).ok);
         return recovery;
-      }, recovery => hub('', recovery));
+      }, async recovery => {
+        await unused(recovery.baselineId);
+        requireBaseline(await baseline(), head);
+        return hub('', recovery);
+      });
       await recoverPublication(committedRelease, live.release, active.release, release, files, recover);
       return { restored: restore.ontologyRelease };
     }
@@ -528,22 +675,20 @@ async function run(args) {
     // P6 is operational readback only. Do not submit a business acceptance receipt.
     const steps = {
       P0_PREFLIGHT_AND_BACKUP: { apply: async () => {
-        requireBaseline(await baseline(), current);
+        requireBaseline(await baseline(), head);
         await blockers(db);
-        for (const c of changes) {
-          const bytes = readFileSync(c.to);
-          assert.equal(hash(bytes), c.before);
-          writeFileSync(join(dir, c.name), bytes, { mode: 0o600 });
-        }
-        save(join(dir, 'plan.json'), { current, target, plan, changes });
+        for (const c of changes) backupFile(dir, c);
+        save(join(dir, 'plan.json'), { headDigest: head.baselineDigest, current, target, plan, changes });
         return backup(dir);
       } },
       P3_SOLUTIONS_AND_ALIGNMENTS: { apply: async () => {
-        requireBaseline(await baseline(), current);
+        requireBaseline(await baseline(), head);
         assert.equal((await metadata.active()).release, active.release);
         roles.forEach(service);
         const warm = await loadInstallation(join(candidate, manifest));
         const runtime = warm.assemble(db);
+        assert.equal(warm.model.digest, next.model.digest);
+        for (const c of changes) assert.equal(checksum(c.from), c.after);
         assert.deepEqual(runtime.describe(warm.model), bindings);
         await runtime.checkRelease?.(warm.model);
         await health(original);
@@ -551,6 +696,7 @@ async function run(args) {
       } },
       P4_WORKFLOW_REPIN: {
         apply: async () => {
+          requireBaseline(await baseline(), head);
           committedRelease = await publish();
           pids = await roll(nextSol, db);
           return { release, workflows: 3, pids, grantsAdded };
@@ -570,16 +716,20 @@ async function run(args) {
         assert.equal(visible.version, nextSol.version);
         assert(visible.actionTypes.some(t => t.apiName === 'BindExecutionContext'));
         assert(visible.linkTypes.some(t => t.apiName === 'TaskSupportedByEvidence'));
-        const probe = await fetch('http://127.0.0.1:4781/ontology/functions', { method: 'POST', redirect: 'error',
-          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-          body: JSON.stringify({ function: 'ListTasks', input: { includeClosed: false } }), signal: AbortSignal.timeout(30000) });
-        assert(probe.ok && Array.isArray((await probe.json()).items), 'ListTasks readback failed');
+        const tasks = await probeTasks(async (path, body) => {
+          const response = await fetch('http://127.0.0.1:4781/ontology/' + path, { method: 'POST', redirect: 'error',
+            headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+            body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+          assert(response.ok, 'Task readback failed: ' + response.status);
+          return response.json();
+        }, upgrade.patch);
         await settleResidents(nextSol, pids);
         for (const c of scripts) {
           install(c);
           assert.equal(checksum(c.to), c.after);
         }
-        requireBaseline(await baseline(), current);
+        await unused(target.baselineId);
+        requireBaseline(await baseline(), head);
         try {
           const receipt = await hub('', target);
           registered = true;
@@ -588,11 +738,11 @@ async function run(args) {
           // An indeterminate network result must not trigger a blind release rollback.
           registered = true;
           const observed = await baseline();
-          if (observed.baselineDigest === current.baselineDigest) registered = false;
+          if (observed.baselineDigest === head.baselineDigest) registered = false;
           if (observed.baselineDigest !== target.baselineDigest) throw e;
         }
         requireBaseline(await baseline(), target);
-        return { baselineId: target.baselineId, sync, reconcile, businessAcceptance: 'pending' };
+        return { baselineId: target.baselineId, ...hashes, tasks, businessAcceptance: 'pending' };
       } },
     };
     const result = await apollo.executePlatformHotCutover({ plan, steps,

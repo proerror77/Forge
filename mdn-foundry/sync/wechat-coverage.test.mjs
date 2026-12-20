@@ -441,3 +441,119 @@ test('共享快照只保留窗口内的独立正文，补读中断仍明确报�
   assert.equal(snapshot.channels.wechat[0].messages.length, 12);
   assert.doesNotMatch(readFileSync(cachePath, 'utf8'), /expired/);
 });
+
+const windowEnd = 1790000000;
+const windowOptions = {
+  nowIso: new Date(windowEnd * 1000).toISOString(),
+  startMs: (windowEnd - 3600) * 1000,
+};
+const samplePeer = { username: 'synthetic-peer', timestamp: windowEnd };
+const busyRows = n => Array.from({ length: n }, (_, index) => ({
+  timestamp: windowEnd - Math.floor(index / 3), local_id: index + 1, content: 'body-' + index,
+}));
+const pageSize = args => Number(args[args.indexOf('-n') + 1]);
+
+test('窗口内跨 100 条与同秒边界的历史完整保留，补页移动时按 ID 去重', async () => {
+  const rows = busyRows(1680);
+  const calls = [];
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => {
+      if (args.includes('sessions')) return { sessions: [samplePeer] };
+      const n = pageSize(args);
+      calls.push(n);
+      const shifted = [{ timestamp: windowEnd + 1, content: 'after capture' }, ...rows];
+      return { username: samplePeer.username, messages: (n === 100 ? rows : shifted).slice(0, n) };
+    },
+  });
+  assert.deepEqual(calls, [100, 400, 1600, 2000]);
+  assert.equal(result.items[0].messages.length, rows.length);
+  assert.equal(new Set(result.items[0].messages.map(m => m.id)).size, rows.length);
+  assert.equal(result.meta.stale, false);
+});
+
+test('补页失败、读取器忽略上限或返回其他会话时保留首批并标记缺口', async () => {
+  for (const readNext of [
+    () => { throw new Error('private failure'); },
+    () => ({ messages: busyRows(100) }),
+    () => ({ username: 'other', messages: busyRows(101) }),
+  ]) {
+    const result = await collectWechatChannel({
+      ...windowOptions,
+      execJson: async (_, args) => args.includes('sessions') ? { sessions: [samplePeer] }
+        : pageSize(args) === 100 ? { messages: busyRows(100) } : readNext(),
+    });
+    assert.equal(result.items[0].messages.length, 100);
+    assert.equal(result.meta.staleChatCount, 0);
+    assert.equal(result.meta.limitedChatCount, 1);
+    assert.equal(result.meta.limitDiagnostics[0].history, true);
+    assert.equal(result.meta.stale, true);
+    assert.doesNotMatch(JSON.stringify(result.meta), /synthetic-peer|private failure/);
+  }
+});
+
+test('批量补读超过旧版 400 条仍可进窗口，禁止把预览和窗口外消息当正文', async () => {
+  const rows = [...busyRows(559), { content: 'private', timestamp: windowEnd, previewOnly: true },
+    { content: 'private', timestamp: windowEnd - 3601 }];
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => args.includes('sessions') ? { sessions: [samplePeer] } : { messages: [] },
+    ftsFallback: {
+      querySessionBatch: async (_, { limit }) => [{ ok: true, used: true, messages: rows.slice(0, 4 * limit) }],
+    },
+  });
+  assert.equal(result.items[0].messages.length, 559);
+  assert.equal(result.meta.limitedChatCount, undefined);
+  assert.equal(result.meta.ignoredPreviews, 1);
+  assert.equal(result.meta.stale, true);
+});
+
+test('会话列表达到 200 条且未到窗口起点时继续读，无法扩展时保留不完整状态', async () => {
+  const page = Array.from({ length: 200 }, (_, j) =>
+    ({ username: 'gh_' + j, timestamp: windowEnd, chat_type: 'official_account' }));
+  for (const saturated of [true, false]) {
+    const result = await collectWechatChannel({
+      ...windowOptions,
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions: pageSize(args) === 200 || saturated ? page : [...page, samplePeer] }
+        : { messages: busyRows(1) },
+    });
+    assert.equal(result.items.length, saturated ? 0 : 1);
+    assert.equal(result.meta.stale, saturated);
+    assert.equal(Boolean(result.meta.sessionsLimited), saturated);
+  }
+});
+
+test('独立记录媒体、系统、最新文本缺口及底层读取异常，窗口外更新不造成假滞后', async () => {
+  const sessions = ['系统', '图片', '文本', '文本'].map((last_msg_type, j) =>
+    ({ username: 'synthetic-' + j, timestamp: windowEnd + Number(j === 3), last_msg_type }));
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => args.includes('sessions') ? { sessions, meta: { source_errors: 1 } }
+      : { messages: [{ timestamp: windowEnd - 2, content: 'text' }] },
+  });
+  assert.deepEqual(result.meta.lagDiagnostics.map(d => d.tailKind), ['system', 'media', 'text']);
+  assert.equal(result.meta.newerSessionCount, 1);
+  assert.equal(result.meta.sourceErrors, 1);
+  assert.equal(result.meta.stale, true);
+});
+
+test('定时读取无法确认唯一缓存归属时不读补充正文，不能以昵称重试', async t => {
+  const calls = [];
+  let queried = false;
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    env: { MDN_WX_BIN: '/runtime/wx-collector-daemon-only', MDN_WECHAT_FTS_CACHE_ONLY: '1', MDN_WECHAT_DAEMON_SEARCH: '1' },
+    ftsOptions: { cacheDir: temp(t) },
+    execJson: async (_, args) => {
+      if (args.includes('sessions')) return { sessions: [{ ...samplePeer, chat: 'alias' }] };
+      calls.push(args[2]);
+      throw new Error('unavailable');
+    },
+    ftsFallback: { querySessionBatch: async () => { queried = true; return [{ ok: true, messages: busyRows(1) }]; } },
+  });
+  assert.deepEqual(calls, [samplePeer.username]);
+  assert.equal(queried, false);
+  assert.equal(result.meta.ftsFailureCount, 1);
+  assert.deepEqual(result.items, []);
+});
