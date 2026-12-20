@@ -4070,6 +4070,19 @@ export function validateWechatExtraction(result, observations, context = {}) {
   if (Object.keys(batch).some(k => !Array.isArray(result[k]) ||
       result[k].some(row => !row || typeof row !== 'object' || Array.isArray(row)))) return reject('invalid_schema');
 
+  // Missing row numbers can be reconstructed only from a unique literal
+  // match. Never repair a supplied (possibly conflicting) number or ID.
+  result = { ...result, tasks: result.tasks.map(task => {
+    if (Object.hasOwn(task, 'sourceNos') || typeof task.actionQuote !== 'string' ||
+        !hasWechatActionQuote(task.actionQuote)) return task;
+    const matches = [];
+    lines.forEach(({ o, message }, i) => {
+      if (o._evidenceId === task.evidenceId && message?.self && message.at === task.sourceTimestamp &&
+          message.body.includes(task.actionQuote.trim())) matches.push(i + 1);
+    });
+    if (matches.length !== 1 || audit[matches[0] - 1][1] !== '待办') return task;
+    return { ...task, sourceNos: matches };
+  }) };
   const held = [];
   const anchors = new Map();
   let auditRows;

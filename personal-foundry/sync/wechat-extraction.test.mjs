@@ -373,3 +373,16 @@ test('a valid event ID cannot redirect a cancellation to another title or time',
     assert.equal(result.held[0].reason, 'unverified_event_target');
   }
 });
+
+test('only a missing Task line with a unique literal speaker, time, Evidence and label can be recovered', () => {
+  const { sourceNos, ...missing } = task;
+  const check = (changes, obs = observations) => validateWechatExtraction(
+    { ...good(), tasks: [{ ...missing, ...changes }] }, obs);
+  assert.deepEqual(check({}).batch.tasks, [task]);
+  assert.equal(Object.hasOwn(missing, 'sourceNos'), false);
+  for (const change of [{ evidenceId: 'e2' }, { sourceNos: [] }, { sourceNos: [4] },
+    { actionQuote: '书' }, { sourceTimestamp: 'yesterday' }]) assert.deepEqual(check(change).batch.tasks, []);
+  const ambiguous = first.transcript.replace('甲: 好的', '我: 送回书本');
+  assert.deepEqual(check({}, [{ ...first, transcript: ambiguous }, second]).batch.tasks, []);
+  assert.deepEqual(check({}, [{ ...first, transcript: first.transcript.replace('我:', '乙:') }, second]).batch.tasks, []);
+});
