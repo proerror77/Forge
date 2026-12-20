@@ -63,3 +63,18 @@ test('a passing intention cannot establish even an inferred preference', () => {
   assert.deepEqual(run('我今天想去游泳'), []);
   assert.deepEqual(run('我一直喜欢游泳'), [pref]);
 });
+
+test('missing or unbound decision matter remains traceable even after a skipped upsert', async () => {
+  const { decisionMatterOrReview } = await import('./sync-personal-life.mjs');
+  const transcripts = new Map([['a', 'one\ntwo'], ['b', 'three']]);
+  for (const matterKey of [null, '', 'legacy', 'foreign', 'duplicated']) {
+    const extraction = { review: [] };
+    const decision = { matterKey, evidenceId: 'b', sourceNos: [3] };
+    assert.equal(decisionMatterOrReview(decision, () => undefined, transcripts, extraction), undefined);
+    assert.deepEqual(extraction.review, [{ kind: 'decisions', reason: 'unresolved_matter',
+      origin: 'source', evidenceId: 'b', sourceNos: [1] }]);
+    const resolved = { id: 'm1' };
+    assert.equal(decisionMatterOrReview(decision, () => resolved, transcripts, extraction), resolved);
+    assert.equal(extraction.review.length, 1);
+  }
+});

@@ -3627,6 +3627,19 @@ function batchIndex(rows = [], stable, recalledLabels) {
   };
 }
 
+// A grounded decision still needs a resolved matter at write time. Keep a
+// review pointer even if its local declaration was skipped during Pass 1.
+export function decisionMatterOrReview(decision, resolve, observations, extraction) {
+  const matter = resolve(decision.matterKey, decision.evidenceId);
+  if (matter || !extraction) return matter;
+  const chunk = Array.from(observations, ([_evidenceId, transcript]) => ({ _evidenceId, transcript }));
+  appendWechatReview(extraction, chunk, [{
+    kind: 'decisions', reason: 'unresolved_matter', origin: 'source',
+    evidenceId: decision.evidenceId, sourceNos: decision.sourceNos,
+  }]);
+  return undefined;
+}
+
 export function createBatchReferences(batch, recall = {}) {
   const people = batchIndex(batch.people, recall.people, recall.personNames);
   return {
@@ -4984,12 +4997,13 @@ async function main() {
       }
     }
 
-    // 4. Adopted Decisions (resolves existing or cross-chunk Matters!)
+    // 4. Adopted decisions require a resolved matter.
     const observations = taskObservations.get(batch);
     const origins = createDecisionOriginIndex((declarations.get(batch) ?? batch).decisions ?? [], observations);
     for (const dec of batch.decisions ?? []) {
-      const mRef = resolveMatterRef(dec.matterKey, dec.evidenceId);
-      if (!mRef || !observations?.has(dec.evidenceId) || !validEvidenceIds.has(dec.evidenceId)) continue;
+      if (!observations?.has(dec.evidenceId) || !validEvidenceIds.has(dec.evidenceId)) continue;
+      const mRef = decisionMatterOrReview(dec, resolveMatterRef, observations, isWechat ? extraction : null);
+      if (!mRef) continue;
       const dTitle = desensitize(dec.title, 160);
       const dStmt = desensitize(dec.decisionStatement, 800);
       if (!dTitle || !dStmt) continue;
