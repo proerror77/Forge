@@ -3786,6 +3786,9 @@ const WECHAT_AUDIT_RULES = [
   '每个对象（包括 people、matters 和每个 relationship）另加非空 sourceNos 整数数组，限直接支持该对象的同一段原文。',
   '不要引用闲聊或不确定行。决定、承诺、活动、待办至少有一行类别对应，待办原文引文和时间须在该待办行。',
   '证据标识必须与引用行所在段一致。人物必须绑定本段直接联系人的 contactIdentityId，事项只列本段 interactionIds。',
+  '逐段复查行动遗漏。另加顶层 review 数组（无则 []），每项仅含 kind（events/commitments/decisions/tasks）、evidenceId、sourceNos、reason（tentative_time/missing_time/unclear_delivery/accepted_boundary/pending_request/unconfirmed_choice/past_activity）。仅记录需核实的本人行动，不属于七个可写数组。每项引用本段足以解释的最少原文行，必须含直接依据。',
+  '例如本人给出可能的课程时段、已经发生的个人活动、时间未定的共同预订、交付不明的帮助承诺、对方提出具体请求尚未接受、本人短答明确接受对方持续行为边界，放入 review。需上下文时同时引用请求与接受。其他人的单独安排、工作事务、闲聊不要列入。',
+  '关系只引用直接说明双方关系的行，不能从普通聊天推断关系类型。事项须有本人持续推进的具体目标与本人角色，不能把一次性状态或泛泛讨论建成事项。每个关系独立引用，不要附带无关寒暄。不要从单次意向推断长期偏好。',
 ].join('\n');
 
 export function buildWechatExtractionPayload(context, observations) {
