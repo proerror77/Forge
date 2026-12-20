@@ -20,7 +20,8 @@ try {
   const doc = installation.model.document, spec = registeredCrawlPipeline();
   await setGrants(db,principal.owner,[...businessGrants(installation.model),
     {resource:doc.id,permission:'manage_definition'},{resource:doc.id,permission:'edit_definition'},
-    {resource:resource(doc.id,'datasource',spec.targetDatasource), permission:'ingest_source'}]);
+    {resource:resource(doc.id,'datasource',spec.targetDatasource), permission:'ingest_source'},
+    {resource:resource(doc.id,'datasource','WebPageGscSyncSource'), permission:'ingest_source'}]);
   const capabilities = installation.assemble(db), meta = new Metadata(db,doc.id);
   await meta.publish(doc,capabilities,await Access.load(db,principal));
   const model = await meta.active(doc.id), access = await Access.load(db,principal);
@@ -47,7 +48,7 @@ try {
   await new DataConnections(db,options).register(access,model,connection);
   const pipelines = new Pipelines(db,options), snapshots = new InputSnapshots(db,options), index = new Indexing(db);
   const pipe = await pipelines.register(access,model,spec);
-  const observe = async (status, day, overrides = {}, reject = false) => {
+  const observe = async (status, day, overrides = {}, reject = false, expectedIndexStatus = 'indexed') => {
     const at = '2026-01-0'+day+'T00:00:00.000Z';
     const row = {...base,indexStatus:'unknown',httpStatus:status,httpObservedAt:at,occurredAt:at,
       sourceSystem:'pipe-mdn-site-crawl',sourceId:base.path,sourceVersion:'crawl:'+at.slice(0,10),
@@ -65,7 +66,7 @@ try {
     const result = await pipelines.getBuild(access,model,build.id);
     assert.equal(result.visibility.state,'applied',JSON.stringify(result));
     const page = await graph.read(ref), p = page.properties;
-    assert.equal(p.indexStatus,'indexed');
+    assert.equal(p.indexStatus,expectedIndexStatus);
     assert.equal(p.httpStatus,status);
     assert.equal(p.httpObservedAt,at);
     assert.equal(p.htmlSignalsMeasured,status===200);
@@ -89,5 +90,23 @@ try {
   await observe(503,4,{},true);
   assert.equal((await graph.read(ref)).revision,first.revision);
   await observe(200,5);
+  await observe(200,6,{indexStatus:'noindex_intended'},false,'noindex_intended');
+  await observe(200,7,{},false,'unknown');
+  await graph.ingestBatch([{ref,properties:{...base,indexStatus:'indexed',sourceId:base.path,
+    sourceSystem:'pipe-mdn-gsc-sync',occurredAt:ts,sourceVersion:'gsc:2026-01-01',lastCrawlAt:ts}}],
+    'WebPageGscSyncSource');
+  const indexed = await observe(200,8,{indexStatus:'noindex_intended'});
+  const sources = await db.transaction(async client => {
+    await db.setOwner(client,principal.owner);
+    return (await db.query(`SELECT source, properties->>'indexStatus' AS status FROM ${db.schema}.source_values
+      WHERE projection=$1 AND owner=$2 AND type='WebPage' AND id=$3
+      AND source IN ('WebPageGscSyncSource','WebPageSiteCrawlSource') ORDER BY source`,
+      [model.projection,principal.owner,base.id],client)).rows;
+  });
+  assert.deepEqual(sources,[
+    {source:'WebPageGscSyncSource',status:'indexed'},
+    {source:'WebPageSiteCrawlSource',status:'noindex_intended'},
+  ]);
+  console.log('Index evidence', JSON.stringify(sources), 'visible', indexed.properties.indexStatus);
   console.log('PG17 HTTP observation passed');
 } finally { await db.close(); }

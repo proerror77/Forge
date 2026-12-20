@@ -31,7 +31,7 @@ test('source candidates use precisely the implementation prefixes, regardless of
 
 test('SEO rule watches pageRole and refuses to provision while a rule is frozen', async t => {
   const seo = SEO_GEO_AUTOMATE_RULES.find(r => r.name === seoRule);
-  assert.deepEqual(seo.onModified.watch[0].properties, ['indexStatus', 'canonicalOk', 'pageRole']);
+  assert.deepEqual(seo.onModified.watch[0].properties, ['indexStatus', 'canonicalOk', 'pageRole', 'httpStatus', 'htmlSignalsMeasured']);
   const calls = [];
   t.mock.method(globalThis, 'fetch', async url => {
     calls.push(url);
@@ -77,6 +77,21 @@ async function run(row, { pages = [row], existing = {}, reason } = {}) {
   await action({ webPage: row.ref, reason }, { edit: async (_, cb) => cb(graph) });
   return events;
 }
+
+test('GSC indexed during 404 waits for measured HTTP recovery before resolving the dependency', async () => {
+  const watched = SEO_GEO_AUTOMATE_RULES.find(r => r.name === seoRule).onModified.watch[0].properties;
+  const missing = page('p', { canonicalOk: true, httpStatus: 404, htmlSignalsMeasured: false });
+  const indexed = page('p', { ...missing.properties, indexStatus: 'indexed' });
+  const recovered = page('p', { ...indexed.properties, httpStatus: 200, htmlSignalsMeasured: true });
+  const [existing] = await run(missing, { existing: null });
+  assert.equal(existing.status, 'active');
+  assert.deepEqual(await run(indexed, { existing }), []);
+  assert.deepEqual(watched.filter(k => indexed.properties[k] !== recovered.properties[k]),
+    ['httpStatus', 'htmlSignalsMeasured']);
+  const [resolved] = await run(recovered, { existing });
+  assert.equal(resolved.status, 'resolved');
+  assert.deepEqual(await run(recovered, { existing: { ...existing, ...resolved } }), []);
+});
 
 test('SEO alias never acts on a primary or historical alias dependency', async () => {
   const alias = page('alias', { recordedAt: '2026-01-02T00:00:00Z', url: 'https://example.org' });
@@ -233,7 +248,7 @@ test('SEO fresh installation still creates workflows and binds rules to returned
 });
 
 test('offline review accepts only two frozen changes and refuses rollback after cursor, binding or match drift', () => {
-  for (const name of [evidenceRule, seoRule]) {
+  for (const [name, extra] of [[evidenceRule], [seoRule, []], [seoRule, ['pageRole']]]) {
     const release = 'a'.repeat(64);
     const common = { owner: 'operator', ontology: 'MDNCompany' };
     const { targetType, ...spec } = name === evidenceRule
@@ -241,7 +256,7 @@ test('offline review accepts only two frozen changes and refuses rollback after 
     const workflow = { ...common, id: 'wf', name: spec.name, body: spec, published_body: spec,
       published_target: targetType ?? 'WebPage', published_release: release, revision: 3, published_revision: 3 };
     const body = name === evidenceRule ? frozen().body : { name, workflow: 'wf', query: { type: 'WebPage', where: {} },
-      onModified: { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false } };
+      onModified: { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk', ...extra] }], includeAdded: false } };
     const rule = { ...common, name, id: 'r', revision: 5, enabled: false, body: { ...body, enabled: true },
       process_cursor: '23', match_commit: '123', match_release: release, match_visibility: 'vis' };
     const snapshot = { owner: common.owner, release, rule, workflow, matchesDigest: 'b'.repeat(64) };
@@ -253,6 +268,19 @@ test('offline review accepts only two frozen changes and refuses rollback after 
     updated.rule.revision++;
     updated.rule.body[plan.field] = plan.after;
     assert.equal(reviewFrozenMigration(updated, plan).direction, 'rollback');
+    if (name === seoRule) {
+      assert.deepEqual(plan.before, body.onModified);
+      assert.deepEqual(plan.after, candidateFor(rule).onModified);
+      assert.deepEqual(plan.after.watch[0].properties,
+        ['indexStatus', 'canonicalOk', 'pageRole', 'httpStatus', 'htmlSignalsMeasured']);
+      const swapped = structuredClone(plan);
+      swapped.before.watch[0].properties = ['indexStatus', 'canonicalOk', ...(extra.length ? [] : ['pageRole'])];
+      assert.throws(() => reviewFrozenMigration(updated, swapped), /rollback preimage changed/);
+      const invalid = structuredClone(snapshot);
+      invalid.rule.body.onModified.watch[0].properties[1] = 'hreflangOk';
+      assert.throws(() => candidateFor(invalid.rule));
+      assert.throws(() => reviewFrozenMigration(invalid));
+    }
     for (const drift of [
       s => { s.rule.process_cursor = '24'; },
       s => { s.rule.match_commit = null; },

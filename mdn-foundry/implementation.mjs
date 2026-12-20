@@ -9184,9 +9184,12 @@ export async function verifyRegisteredWebPageCrawl(input, { objects }) {
   if (status === 404 && (row.canonicalOk !== undefined || row.hreflangOk !== undefined ||
       row.indexStatus !== 'unknown')) fail('NO_HTML_EXPECTED');
   if (!['noindex_intended', 'unknown'].includes(row.indexStatus)) fail('GSC_OWNED');
-  // Preserve the independently measured search status. HTTP does not prove indexing.
+  // A direct robots directive is crawl evidence. Removing it only establishes
+  // unknown, never indexed. GSC remains first in the WebPage source policy.
+  const indexStatus = status === 200 && (row.indexStatus === 'noindex_intended' || old.indexStatus === 'noindex_intended')
+    ? row.indexStatus : old.indexStatus;
   return {
-    ...row, indexStatus: old.indexStatus, htmlSignalsMeasured: status === 200,
+    ...row, indexStatus, htmlSignalsMeasured: status === 200,
     canonicalOk: status === 404 ? null : true, hreflangOk: status === 404 ? null : true,
     http_latency_ms: buildDefaultWebPageTspRefs(row.id).httpLatencyMs,
   };

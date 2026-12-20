@@ -594,7 +594,7 @@ export const SEO_GEO_AUTOMATE_RULES = [
     workflowName: 'SeoIndexRegressionWorkflow',
     query: { type: 'WebPage' },
     onModified: {
-      watch: [{ path: [], properties: ['indexStatus', 'canonicalOk', 'pageRole'] }],
+      watch: [{ path: [], properties: ['indexStatus', 'canonicalOk', 'pageRole', 'httpStatus', 'htmlSignalsMeasured'] }],
       includeAdded: false,
     },
   },

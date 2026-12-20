@@ -58,6 +58,18 @@ test('不在站点地图的登记页仍核验直接响应，重复观测去重�
   ]}}),/STALE_RESPONSE/);
 });
 
+test('直接观测的 noindex 进入巡检源，去除指令不表示已收录', async () => {
+  const noindex = await collect(200, {text:async () => '<meta name="robots" content="noindex">' +
+    '<link rel="canonical" href="'+url+'"><link rel="alternate" hreflang="en" href="'+url+'">'});
+  const observed = await verified(noindex);
+  assert.equal(observed.indexStatus, 'noindex_intended');
+  const prior = {objects:{queryAll:async () => [{...page, properties:{...page.properties,...observed}}]}};
+  const missing = await collect(404, {}, noindex, 3);
+  assert.equal((await verifyRegisteredWebPageCrawl(missing, prior)).indexStatus, 'noindex_intended');
+  const restored = await collect(200, {}, missing, 4);
+  assert.equal((await verifyRegisteredWebPageCrawl(restored, prior)).indexStatus, 'unknown');
+});
+
 test('旧快照、跳转、网络失败、未测、空响应及标签异常一律不得代替真实观测', async () => {
   for (const row of [await collect(0), await collect(503), await collect(404,{redirected:true}),
     await collect(404,{url:'https://other.invalid/'}),await collect(200,{text:async()=>''}),
