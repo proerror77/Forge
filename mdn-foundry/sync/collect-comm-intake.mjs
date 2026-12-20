@@ -1099,9 +1099,10 @@ export async function collectWechatChannel({
   // work for the entire capture, even when many readers ignore -n.
   let extraCalls = 0;
   const expansionDeadline = Date.now() + 90_000;
+  const canExpand = (delay = 0) => extraCalls < 16 && expansionDeadline - Date.now() >= 1000 + delay;
   async function expand(args) {
     const remaining = expansionDeadline - Date.now();
-    if (remaining < 1000 || extraCalls >= 16) throw new Error('WeChat page budget exhausted');
+    if (!canExpand()) throw new Error('WeChat page budget exhausted');
     extraCalls++;
     return runWxJson(wxBin, args, { env, timeoutMs: Math.min(15000, remaining), retries: 0 });
   }
@@ -1509,39 +1510,65 @@ export async function collectWechatChannel({
     const behind = history.newerSession || (sessionTs >= cutoffTs && sessionTs > getLatestMessageUnixTs(finalCaptured));
     if (daemonSearch && s.username === user && (behind || history.checkWindow)) {
       const limit = Math.min(WECHAT_TOP_N_MSG, maxMsgsPerChat);
+      const beforeSearch = new Set(finalCaptured);
       try {
         if (!daemonOwner || !Number.isFinite(endTs) || cutoffTs <= 0) throw new Error('No verified search context');
         daemonSearch.attempted++;
         const since = formatOffsetIso(new Date(cutoffTs * 1000)).slice(0, 10);
         const args = ['--with-meta', 'search', '', '--in', user, '--since', since, '-n', String(limit), '--json'];
-        const { parsed: result, stderr } = behind
-          ? await runWxJson(wxBin, args, { env, timeoutMs: 10_000, retries: 0 })
-          : await expand(args);
-        countSourceErrors(result?.meta);
-        recordWxUnknownShards(result?.meta, unknownShardSet);
-        recordWxUnknownShardsFromStderr(stderr, unknownShardSet);
-        if (result?.error || result?.meta?.source !== 'message_fts' || !Array.isArray(result.results)) {
-          throw new Error('Invalid WeChat daemon search response');
+        const searchPage = async (owner, retry) => {
+          const { parsed: result, stderr } = behind && !retry
+            ? await runWxJson(wxBin, args, { env, timeoutMs: 10_000, retries: 0 })
+            : await expand(args);
+          countSourceErrors(result?.meta);
+          recordWxUnknownShards(result?.meta, unknownShardSet);
+          recordWxUnknownShardsFromStderr(stderr, unknownShardSet);
+          if (result?.error || result?.meta?.source !== 'message_fts' || !Array.isArray(result.results) || wrongThread(result, user)) {
+            throw new Error('Invalid WeChat daemon search response');
+          }
+          searchAtLimit ||= result.results.length >= limit;
+          const rows = result.results.slice(0, limit).filter(row => row && !wrongThread(row, user));
+          trace?.(retry ? 'searchRetry' : 'search', rows);
+          const additions = daemonTextMessages(rows, {
+            user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs: Math.ceil(startMs / 1000), endTs,
+            owner, stats: daemonSearch, personalDm: history.checkWindow,
+          });
+          trace?.(retry ? 'searchRetryAccepted' : 'searchAccepted', additions);
+          const merge = history.checkWindow ? mergePersonalWindow : mergeDaemonText;
+          finalCaptured = merge(finalCaptured, additions, maxMsgsPerChat).messages;
+          ftsFallbackUsed = true;
+          return result.meta.status !== 'partial' && !(Number(result.meta.source_errors) > 0);
+        };
+        const complete = await searchPage(daemonOwner, false);
+        // A session update may precede its searchable body. Recheck once,
+        // using the same bounded query and retaining a successful first page.
+        const delay = 350;
+        if (complete && history.checkWindow && !history.newerSession &&
+            /^(文本|文字|text)$/i.test(s.last_msg_type) && toUnixSeconds(s.timestamp) === sessionTs &&
+            sessionTs >= Math.ceil(startMs / 1000) && sessionTs > getLatestMessageUnixTs(finalCaptured) &&
+            canExpand(delay)) {
+          await new Promise(resolve => setTimeout(resolve, delay));
+          const owner = await loadDaemonSearchOwner(ftsOptions);
+          if (owner?.username !== daemonOwner.username || owner.ftsDbPath !== daemonOwner.ftsDbPath ||
+              owner.contactDbPath !== daemonOwner.contactDbPath) {
+            throw new Error('WeChat cache owner changed before retry');
+          }
+          if (canExpand()) {
+            daemonSearch.tailRetries = (daemonSearch.tailRetries ?? 0) + 1;
+            await searchPage(owner, true);
+            if (getLatestMessageUnixTs(finalCaptured) >= sessionTs) {
+              daemonSearch.tailCaughtUp = (daemonSearch.tailCaughtUp ?? 0) + 1;
+            }
+          }
         }
-        searchAtLimit = result.results.length >= limit;
-        const rows = result.results.slice(0, limit);
-        trace?.('search', rows);
-        const additions = daemonTextMessages(rows, {
-          user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs: Math.ceil(startMs / 1000), endTs,
-          owner: daemonOwner, stats: daemonSearch, personalDm: history.checkWindow,
-        });
-        trace?.('searchAccepted', additions);
-        const merge = history.checkWindow ? mergePersonalWindow : mergeDaemonText;
-        const merged = merge(finalCaptured, additions, maxMsgsPerChat);
-        finalCaptured = merged.messages;
-        if (merged.ftsRecoveredCount) {
-          daemonSearch.recoveredThreads++;
-          daemonSearch.recoveredMessages += merged.ftsRecoveredCount;
-        }
-        ftsFallbackUsed = true;
       } catch (err) {
         recordWxUnknownShardsFromStderr(String(err?.stderr ?? ''), unknownShardSet);
         daemonSearch.failed++;
+      }
+      const recoveredCount = finalCaptured.filter(row => !beforeSearch.has(row)).length;
+      if (recoveredCount) {
+        daemonSearch.recoveredThreads++;
+        daemonSearch.recoveredMessages += recoveredCount;
       }
     }
     if (history.historyLimited || cacheAtLimit || searchAtLimit || finalCaptured.length >= maxMsgsPerChat) {
