@@ -4308,6 +4308,61 @@ export function chunkPersonalObservations(units) {
   return chunks;
 }
 
+// Reporting comes after graph validation. Resolve non-action labels from
+// the utterance alone so a different prompt batch cannot change the verdict.
+// Retain the earlier label separately for diagnosing disagreement.
+const LOGISTICS = /[机機][场場票]|[车車]站|接送|接[你您他她]|[班车車]次|[编編单單航班][号號]|[几幾][点點]|[时時][间間]|什[么麼][时時]候|何[时時]|地址|地[点點]|[预預][约約]|[签簽]署|\b(?:flight|station|pickup|address|appointment)\b/iu;
+const PLAN_CUE = /(?:要|得|先|[还還]是)(?:[签簽]|[订訂]|[约約]|[买買]|[办辦]|[选選]|去接|[领領]取|送去)|^(?:那|就)?不(?:去了?|[来來]了?|[参參]加了?)$|(?:那就|不如).{1,15}吧$/u;
+const REPORT_PROGRESS = /(?:我|他|她)(?:也|[还還]|正|已[经經]|[刚剛]{1,2})?(?:在.+|[从從]|到[了家]|[买買]了|去[过過]|[发發][给給]|[刚剛]|正[在於]|[现現]在)|(?:最近|昨[天晚]|[现現]在|前[阵陣]子|刚才|剛才|早上|晚上).{1,24}(?:了|不好|不到|不[太怎]|睡眠|天[气氣])|(?:回[家來来]|去|抵[达達]|[发發]送|收到|[结結]束|[见見]到|[开開]始|[买買]|[卖賣]|[挂掛]|到.{1,10}(?:室|站|店|院|家|校|[场場]))了|\b(?:i|we|they|he|she) (?:am|was|are|were|have|had|went|got)\b|\b(?:landed|arrived|departed)\b/iu;
+const DOCUMENTED_MEASURE = /(?:达到|達到|共计|共計|共|约|約|有|花了|用时|用時|用了|等了|花费|花費)\s*\d+(?:\.\d+)?\s*(?:元|[块塊]|[点點]|小[时時]|分[钟鐘]|美元|港[币幣]|公里|千米|kg|km|miles?|hours?)|\d{1,2}:\d{2}.{0,8}(?:到|出[发發]|[开開]始|[结結]束)/iu;
+const REPORT_STATE = /[没沒][办辦]法|无法|無法|[没沒]有(?:消息|回[复覆]|[发發]|[带帶]|[买買]|[卖賣]|打包)|外面.{0,8}[冷热熱]|(?:一直|不停|直|[风風]在)(?:吹|下雨|漏水|震[动動])|已[经經]|[还還][没沒].{1,12}完|[刚剛].{1,12}[了着]|(?:我|他|她).{0,8}(?:[痛病醉]|醒了|走了|回家|跑[到去]|休息了)|(?:心[脏臟]|胸口|肚子|[头頭]|[脑腦]袋).{0,12}(?:痛|疼|糊|晕|暈|[胀脹])|喘不[过過]|不舒服|^.{0,2}[醉忙]$|\bdrunk\b/iu;
+const SOCIAL_STANCE = /[觉覺]得|感[觉覺]|[担擔]心|[紧緊][张張]|[开開]心|害怕|[爱愛]你|想你|[宝寶][贝貝]|可[爱愛]|[难難]怪|多[么麼]|[没沒]事|[开開]玩笑|笑死|^你.*(?:[吗嗎呢吧啊]|[?？])$|^你(?:有[没沒]有|是不是|知不知道)|\b(?:you|love|wow|seriously)\b/iu;
+
+function sourceReport(message) {
+  if (!message) return ['不确定', 'unparsed_source'];
+  const text = message.text.replace(/[\u0008\s]+$/u, '');
+  if (/^\[(?:已遮盖|已遮蓋|已脱敏)\]$/u.test(text)) return ['不确定', 'masked_content'];
+  const literal = wechatLiteral(message);
+  if (literal?.[1] === 'question') {
+    if (SOCIAL_QUESTION.test(text)) return ['闲聊', 'social_question'];
+    if (WHEN.test(text) || LOGISTICS.test(text) || REQUEST.test(text) || CANCEL.test(text) ||
+        MOVE.test(text) || /\d|[哪几幾]|是否|能不能|可否|可以|\b(?:could|can|where|when|would)\b/iu.test(text)) return literal;
+    return ['闲聊', 'social_question'];
+  }
+  if (literal?.[1] === 'shared_content') return literal;
+  if (literal?.[1] === 'reported_state') {
+    if (/^(?:太|真)好了[！!。]*$/u.test(text)) return ['闲聊', 'social_response'];
+    return literal;
+  }
+  if (PLAN_CUE.test(text) || (REQUEST.test(text) && (LOGISTICS.test(text) || /[号號]$/u.test(text))))
+    return ['不确定', 'pending_arrangement'];
+  if (literal?.[1] === 'unsettled' && SOCIAL_STANCE.test(text) &&
+      !WHEN.test(text) && !LOGISTICS.test(text)) return ['闲聊', 'comment_or_reaction'];
+  if (literal) return literal;
+  if (DECIDED.test(text) || PROMISED.test(text) || OBLIGATION.test(text) || CANCEL.test(text) || MOVE.test(text))
+    return ['不确定', 'unverified_action'];
+  if (/^(?:其实|其實)?我更喜[欢歡].{2,}/u.test(text)) return ['偏好', 'explicit_preference'];
+  const cue = describeWechatUtterance(message);
+  if (cue && cue[1] !== 'comment_or_reaction') return cue;
+  if (SOCIAL_STANCE.test(text)) return ['闲聊', 'comment_or_reaction'];
+  if (REPORT_PROGRESS.test(text) || REPORT_STATE.test(text) || DOCUMENTED_MEASURE.test(text)) return ['事实', 'source_report'];
+  if (cue) return cue;
+  if (/^(?:我|他|她|[还還]有|[这這那]个|[这這那]個|(?:情[况況]|[状狀][态態])(?:越[来來]越.+|.+不明)?|\d+[\s-]*\w*)$/u.test(text) ||
+      WHEN.test(text) || LOGISTICS.test(text)) return ['不确定', 'missing_context'];
+  // No independent proposition, preference or unresolved plan was found.
+  // Preserve the model's proposal and the earlier checks for later review.
+  return ['闲聊', 'conversation_only'];
+}
+
+function reportWechatRows(chunk, rows) {
+  const lines = chunk.flatMap(o => o.transcript.split('\n'));
+  return rows.map(row => {
+    if (row.reason === 'grounded_action') return row;
+    const [category, reason] = sourceReport(wechatSource(lines[row.n - 1]));
+    return { ...row, checkedCategory: row.category, checkedReason: row.reason, category, reason };
+  });
+}
+
 export async function extractPersonalChunk(context, chunk, config, extract = callLlmExtractor) {
   if (!chunk.length || chunk.some(o => o.kind !== chunk[0].kind)) throw new Error('Invalid extraction scope');
   const wechat = chunk[0].kind === 'wechat_thread';
@@ -4337,6 +4392,7 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
   }
   return {
     ...checked,
+    ...(checked.ok && { auditRows: reportWechatRows(chunk, checked.auditRows) }),
     review: checked.ok ? collectWechatReview(chunk, result.review) : [],
     // Reserve even withheld aliases so a rejected model key cannot resolve to
     // an unrelated recalled person, matter or previously active commitment.
@@ -4465,7 +4521,12 @@ export function summarizeWechatEvidence(chunk, result) {
       const row = result.auditRows[offset++];
       if (row?.n !== offset || !WECHAT_AUDIT_CLASSES.has(row.category) ||
           !WECHAT_AUDIT_CLASSES.has(row.rawCategory)) throw new Error('Invalid WeChat audit row');
-      return { n: i + 1, rawCategory: row.rawCategory, category: row.category };
+      const report = { n: i + 1, rawCategory: row.rawCategory, category: row.category };
+      if (row.checkedCategory !== undefined) {
+        if (!WECHAT_AUDIT_CLASSES.has(row.checkedCategory)) throw new Error('Invalid WeChat checked category');
+        report.checkedCategory = row.checkedCategory;
+      }
+      return report;
     });
     const incoming = anchors.get(evidenceId) ?? [];
     if (incoming.some(n => !Number.isSafeInteger(n) || n < 1 || n > rows.length))
