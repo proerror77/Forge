@@ -46,6 +46,36 @@ const WEEKDAY = /(?:周|週|星期|礼拜|禮拜)([一二三四五六日天])/u;
 const CLOCK = /(?:^|\s)((?:[01]\d|2[0-3])[0-5]\d)$/;
 const REPORTED = /如果|假如|想要|可能|打算|还没|還沒|没有|沒有|取消失败|取消失敗|别|別|不再|不用|不要|[?？]|\b(?:if|not|never)\b/i;
 
+const RIDE_PLAN = /我(?:[还還]是|打算|想|准备|準備|要|会|會|得|[来來])?(?:开车|開車)?去?(?:接送|接|送)(?!电[话話]|電話|到|受|单|單|待|口|着|著)(?:一下)?(?:我?[爸妈媽哥姐弟妹家]|他|她|你|孩子|小孩|同[学學]|朋友|人|机|機)/u;
+const TRAVEL_DAY = /今天|今晚|明天|明早|明晚|后天|後天|[周週][一二三四五六日天]|星期[一二三四五六日天]/u;
+const RIDE_DETAIL = /(?:[机機][场場]|[车車]站|高[铁鐵]站|[码碼][头頭]|[开開]车|租[车車]|[车車]子租|[来來]回.{0,6}小[时時])/u;
+const LEAVE = /[请請](?:[个個])?假/u;
+const DECLINE = /^(?:那|那就)?(?:我|我就)?不(?:去|[来來]|[参參]加)了?[。!！\s]*$/u;
+
+function travelCues(row, history, lead) {
+  const { self, text, n } = row;
+  const prev = history.at(-1);
+  if (!self) {
+    // 两次简短推辞只表示参加意向可能有变，不推断取消对象。
+    const peer = history.findLast(x => !x.self);
+    if (peer && peer.speaker === row.speaker && DECLINE.test(peer.text) && DECLINE.test(text))
+      lead('events', 'peer_attendance_unclear', [peer.n, n]);
+    return;
+  }
+  if (INDIRECT.test(text) || WORK.test(text)) return;
+  if (prev?.self && !INDIRECT.test(prev.text) && !WORK.test(prev.text) &&
+      !/如果|假如|要是|不去|不用|不要|取消|没去|沒去|已经|已經|别人|別人/.test(prev.text + text) &&
+      TRAVEL_DAY.test(prev.text) && RIDE_PLAN.test(prev.text) && RIDE_DETAIL.test(text))
+    lead('events', 'transport_plan_unconfirmed', [prev.n, n]);
+
+  // 独立分段中可能只有请假和含混时段。保留原行，绝不拼接相邻证据或猜测时间。
+  if (LEAVE.test(text) && !/如果|假如|要是|取消|不用|已经|已經/.test(text) && /大概|大[约約]|差不多|左右|估[计計]/u.test(text) &&
+      (text.match(/\d{1,2}(?::\d{2}|[点點])/g) ?? []).length >= 2) {
+    const related = prev?.self && LEAVE.test(prev.text) && !INDIRECT.test(prev.text) && !WORK.test(prev.text);
+    lead('events', 'absence_time_unclear', related ? [prev.n, n] : [n]);
+  }
+}
+
 // These conversational cues need human interpretation. Keep the two sides of
 // each exchange together, without inventing an owner, target or calendar slot.
 function conversationCues(row, history, lead) {
@@ -114,6 +144,7 @@ export function reviewWechatActions(observations) {
         leads.push({ kind, evidenceId, sourceNos, reason, ...details });
       while (history.length && !close(history[0], row)) history.shift();
       if (!self && history.some(x => !x.self && x.speaker !== speaker)) history.length = 0;
+      travelCues(row, history, lead);
       conversationCues(row, history, lead);
       history.push(row);
       if (boundary && close(boundary, row) && self && ACK.test(text)) {
@@ -220,7 +251,8 @@ const SOURCE_REASONS = new Map([
   ['decisions', new Set(['unresolved_matter'])],
   ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
   ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
-    'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer'])],
+    'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
+    'transport_plan_unconfirmed', 'absence_time_unclear', 'peer_attendance_unclear'])],
 ]);
 const ID = /^[a-f0-9]{64}$/;
 const QUEUE = 'wechat-review-queue';

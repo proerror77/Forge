@@ -121,3 +121,37 @@ test('对方取消或预订仅留线索，不推断本人责任、具体目标�
     '我: Call at 1300', '甲: I have dinner at 8pm', '我: Okay 1400',
     '甲: 期待星期三', '我: Me too', '我: 周四有空')]), []);
 });
+
+test('接送和时间变动仅在各自证据内合并，重复推辞不等于取消', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { persistWechatReviewQueue, listPendingWechatReviews } = await import('./wechat-action-review.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'wx-review-travel-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const chunk = [
+    segment('a', '我: 周六我打算去接一下同学', '我: 我去车站，来回需要一小时'),
+    segment('b', '我: 能请个假吗？', '我: 大概13:00到14:30，我得请假', '甲: 我不去了', '我: 好', '甲: 不去'),
+  ];
+  const out = { review: [] };
+  appendWechatReview(out, chunk, collectWechatReview(chunk, []));
+  assert.deepEqual(out.review.map(r => [r.evidenceId, r.reason, r.sourceNos]), [
+    ['a', 'transport_plan_unconfirmed', [1, 2]], ['b', 'absence_time_unclear', [1, 2]],
+    ['b', 'peer_attendance_unclear', [3, 5]],
+  ]);
+  assert.ok(out.review.every(r => r.kind === 'events' && !r.startAt && !r.endAt));
+  await persistWechatReviewQueue(dir, out.review);
+  await persistWechatReviewQueue(dir, out.review);
+  assert.equal((await listPendingWechatReviews(dir)).length, 3);
+});
+
+test('不把单次拒绝、其他人、转述、工作、跨段和假设当作本人行程', () => {
+  for (const lines of [
+    ['甲: 我不去了'], ['甲: 我不去了', '乙: 不去'], ['我: 不去', '我: 不去了'],
+    ['我: 如果明天我去接人', '我: 我去车站'], ['我: 明天我去接客户', '我: 公司安排车站接送'],
+    ['甲: 明天我去接朋友', '甲: 我去车站'], ['我: 明天我去接电话', '我: 车站'],
+    ['我: 她说明天我去接她', '我: 我去机场'], ['我: 大概五点开会，我先请假'],
+    ['我: 如果大概七点到，13:00到15:00不用请假'],
+  ]) assert.deepEqual(reviewWechatActions([segment('x', ...lines)]), []);
+  assert.deepEqual(reviewWechatActions([segment('a', '甲: 不去了'), segment('b', '甲: 不去')]), []);
+});
