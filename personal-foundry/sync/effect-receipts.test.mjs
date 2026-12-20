@@ -39,7 +39,7 @@ else console.log(process.env.OUTPUT);
   const client = {
     payload, record, dir, writes: [], calls: () => existsSync(log) ? readFileSync(log, 'utf8').length : 0,
     run: (signal, idempotencyKey = 'effect-1') => register().effects
-      .get(gws ? 'GwsConnectorEffect' : 'FeishuConnectorEffect')(payload, { signal, idempotencyKey }),
+      .get(gws ? 'GwsConnectorEffectV2' : 'FeishuConnectorEffectV2')(payload, { signal, idempotencyKey }),
   };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url.origin, 'http://127.0.0.1:4781');
@@ -92,6 +92,11 @@ for (const gws of [false, true]) {
     c.offline = true;
     await assert.rejects(c.run(), { retryable: true });
     assert.equal(c.record.properties.status, 'queued');
+    // Foundry dispatches by the stored name. A pre-v2 worker has no matching handler.
+    const legacy = gws ? 'GwsConnectorEffect' : 'FeishuConnectorEffect';
+    const registry = register().effects;
+    assert.equal(registry.has(legacy), false);
+    assert.equal(registry.has(legacy + 'V2'), true);
     c.offline = false;
     assert.equal(await c.run(), 'completed');
     assert.equal(await c.run(), 'completed');
@@ -199,7 +204,8 @@ function boundQueue(t, source) {
     read: async ref => ref.type === source.ref.type ? source : records.find(r => r.ref.id === ref.id),
     follow: async (ref, link) => link === 'externalSyncRecords' ? records :
       (link === source.ref.type.toLowerCase() ? [source] : []),
-    queryAll: async ({ where }) => records.filter(r => r.ref.id === where.id),
+    queryAll: async ({ type, where }) => type === 'Event'
+      ? [source, ...(c.otherOwners ?? [])] : records.filter(r => r.ref.id === where.id),
     create: async (ref, properties) => {
       Object.assign(c.record, { ref, properties });
       records.push(c.record);
@@ -210,7 +216,9 @@ function boundQueue(t, source) {
   };
   const context = {
     edit: (_, apply) => apply(graph),
-    deferEffect: ({ payload }) => {
+    deferEffect: ({ payload, handler }) => {
+      c.handler = handler;
+      assert.equal(handler, 'FeishuConnectorEffectV2');
       payload.callback.homeDir = c.dir;
       payload.callback.gatewayUrl = 'http://127.0.0.1:4781';
       Object.assign(c.payload, payload);
@@ -338,4 +346,131 @@ test('任务重新打开后不得用旧 task_complete 回执写成 done', async 
   assert.equal(c.changes.length, 0);
   assert.equal(c.calls(), 1);
   assert.equal(c.source.properties.status, 'todo');
+});
+
+function plannedCalendar(t, operation) {
+  const c = personalCalendar(t);
+  Object.assign(c.source.properties, {
+    status: operation === 'calendar_delete' ? 'cancelled' : 'confirmed',
+    calendarProvider: 'feishu_primary', externalCalendarEventId: 'calendar-original',
+    window: { startAt: '2099-10-02T08:00:00Z', endAt: '2099-10-02T09:00:00Z' },
+  });
+  const plan = planPersonalCalendarOutboundSync({ events: [c.source] });
+  c.request = (operation === 'calendar_delete' ? plan.deletes : plan.updates)[0].req;
+  return c;
+}
+
+for (const operation of ['calendar_update', 'calendar_delete']) {
+  test(`${operation} 规划后换绑、改期、状态变化或修订漂移均不得入队`, async t => {
+    const c = plannedCalendar(t, operation);
+    const p = c.source.properties;
+    const original = structuredClone(p);
+    c.source.revision++;
+    await assert.rejects(c.queue(c.request), /Personal source changed/);
+    c.source.revision--;
+    for (const change of [
+      { status: operation === 'calendar_delete' ? 'confirmed' : 'cancelled' },
+      { externalCalendarEventId: 'another' }, { calendarProvider: 'google_primary' },
+      { calendarSyncState: 'synced' }, { accessScope: 'WORK' },
+      { window: { ...p.window, startAt: '2099-10-02T08:30:00Z' } },
+      ...(operation === 'calendar_update' ? [{ timeStatus: 'tentative' }, { title: '新标题' }] : []),
+    ]) {
+      Object.assign(p, original, change);
+      await assert.rejects(c.queue(c.request), /Personal source changed/);
+    }
+    Object.assign(p, original);
+    for (const change of [{ _personalPlan: undefined }, { calendarId: 'changed' }, { eventId: 'changed' }]) {
+      const input = structuredClone(c.request.input);
+      input.payloadJson = JSON.stringify({ ...JSON.parse(input.payloadJson), ...change });
+      await assert.rejects(c.queue({ input }), /Personal source changed/);
+    }
+    if (operation === 'calendar_delete') {
+      c.otherOwners = [{ properties: { status: 'confirmed', externalCalendarEventId: 'calendar-original' } }];
+      await assert.rejects(c.queue(c.request), /Personal source changed/);
+      c.otherOwners = [];
+    }
+    assert.equal(c.records.length, 0);
+    assert.equal(c.handler, undefined);
+    assert.equal(c.calls(), 0);
+    await c.queue(c.request);
+    assert.equal(c.payload.args._personalPlan, undefined);
+    const receipt = { syncRecord: c.record.ref, expectedRevision: 1, outcome: 'dispatched',
+      externalResourceId: 'calendar-original' };
+    await assert.rejects(c.commit({ ...receipt, externalResourceId: 'different' }), /Personal source changed/);
+    Object.assign(p, { status: operation === 'calendar_delete' ? 'confirmed' : 'cancelled' });
+    await assert.rejects(c.commit(receipt), /Personal source changed/);
+    assert.equal(c.changes.length, 0);
+    Object.assign(p, original);
+    await c.commit(receipt);
+    assert.equal(c.changes[1].patch.calendarSyncState, operation === 'calendar_delete' ? 'cancelled' : 'synced');
+  });
+}
+
+test('旧任务计划不能重新创建已绑定、已结束、来源变化或被改派的任务', async t => {
+  const c = boundQueue(t, {
+    ref: { type: 'Task', id: 'task-new' }, revision: 4,
+    properties: { title: '任务', status: 'todo', isOpen: true, sourceChannel: 'manual', accessScope: 'PRIVATE' },
+  });
+  const request = buildFeishuTaskSyncRequest({ ...c.source.properties, id: c.source.ref.id, revision: 4 },
+    'task_create', { personalTasklistGuid: 'my-list' });
+  const original = structuredClone(c.source.properties);
+  c.source.revision++;
+  await assert.rejects(c.queue(request), /Personal source changed/);
+  c.source.revision--;
+  for (const change of [
+    { isOpen: false }, { status: 'dropped' }, { status: 'done' }, { sourceChannel: 'feishu_task' },
+    { externalTaskId: 'already-linked' }, { accessScope: 'WORK' }, { title: '变更' },
+  ]) {
+    c.source.properties = { ...original, ...change };
+    await assert.rejects(c.queue(request), /Personal source changed/);
+  }
+  c.source.properties = original;
+  const input = structuredClone(request.input);
+  input.payloadJson = JSON.stringify({ ...JSON.parse(input.payloadJson), tasklistId: 'other-list' });
+  await assert.rejects(c.queue({ input }), /Personal source changed/);
+  assert.equal(c.records.length, 0);
+  assert.equal(c.handler, undefined);
+  await c.queue(request);
+  c.source.properties.externalTaskId = 'already-linked';
+  await assert.rejects(c.run(), /Personal source changed/);
+  await assert.rejects(c.commit({ syncRecord: c.record.ref, expectedRevision: 1, outcome: 'dispatched',
+    externalResourceId: 'replacement' }), /Personal source changed/);
+  assert.equal(c.calls(), 0);
+  assert.equal(c.changes.length, 0);
+});
+
+test('guarded 日历取消保留独立的原窗口校验与活动日程语义', async t => {
+  const c = plannedCalendar(t, 'calendar_update');
+  const input = { ...c.request.input, operation: 'calendar_delete' };
+  const payload = { guard: 'shared-private-calendar-v1', eventId: 'calendar-original',
+    expectedStartAt: c.source.properties.window.startAt, expectedEndAt: c.source.properties.window.endAt };
+  input.payloadJson = JSON.stringify({ ...payload, expectedStartAt: '2099-10-02T07:00:00Z' });
+  await assert.rejects(c.queue({ input }), /original event mismatch/);
+  input.payloadJson = JSON.stringify(payload);
+  await c.queue({ input });
+  await c.commit({ syncRecord: c.record.ref, expectedRevision: 1, outcome: 'dispatched',
+    externalResourceId: 'calendar-original' });
+  assert.equal(c.changes[1].patch.status, 'cancelled');
+});
+
+test('提供方确认其他日程时保留未知结果且不再派发', async t => {
+  const c = plannedCalendar(t, 'calendar_update');
+  await c.queue(c.request);
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { event_id: 'different' } });
+  await assert.rejects(c.run(), /DELIVERY_UNKNOWN/);
+  await assert.rejects(c.run(), /DELIVERY_UNKNOWN/);
+  assert.equal(c.calls(), 1);
+  assert.equal(c.writes.length, 1);
+  assert.equal(c.writes[0].input.outcome, 'failed');
+  assert.equal(c.source.properties.externalCalendarEventId, 'calendar-original');
+});
+
+test('旧版若错误固定了恢复后的日程，普通取消回执仍不可写回', async t => {
+  const c = plannedCalendar(t, 'calendar_update');
+  await c.queue(c.request);
+  // Reproduce an older enqueue that captured a valid pin on an already restored Event.
+  c.record.properties.operation = 'calendar_delete';
+  await assert.rejects(c.commit({ syncRecord: c.record.ref, expectedRevision: 1,
+    outcome: 'dispatched', externalResourceId: 'calendar-original' }), /Personal source changed/);
+  assert.equal(c.changes.length, 0);
 });

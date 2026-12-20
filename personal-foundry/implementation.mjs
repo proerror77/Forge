@@ -344,8 +344,10 @@ function parseAndValidateExternalPayload(
   return parsed;
 }
 
+// A rollback worker must never execute a v2 delivery as a legacy connector call.
+// Foundry checks the stored handler name before invoking any provider.
 function resolveEffectHandlerName(connector) {
-  return String(connector).startsWith('gws_') ? 'GwsConnectorEffect' : 'FeishuConnectorEffect';
+  return String(connector).startsWith('gws_') ? 'GwsConnectorEffectV2' : 'FeishuConnectorEffectV2';
 }
 
 function buildPersonalCallbackMeta(syncRecordId) {
@@ -1442,7 +1444,7 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     if (typeof context.deferEffect === 'function' && !context.scenarioEvaluation) {
       context.deferEffect({
         name: `psync_${recId}`.replace(/[^A-Za-z0-9_]/g, '_').slice(0, 64),
-        handler: 'FeishuConnectorEffect',
+        handler: 'FeishuConnectorEffectV2',
         payload: {
           syncRecordId: recId,
           connector: 'feishu_im',
@@ -2359,6 +2361,77 @@ function sourcePin(row) {
   return { type: ref.type, id: ref.id, revision, digest };
 }
 
+// A receipt can arrive from a prior deployment. A revision pin alone is not
+// proof that the original operation was valid against that revision.
+function verifyProjectionTarget(operation, args, event, task, connector) {
+  if (args.guard === 'shared-private-calendar-v1') return;
+  if (operation === 'calendar_update' || operation === 'calendar_delete') {
+    const p = event?.properties;
+    const provider = connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
+    if (!p || p.calendarSyncState !== 'pending' || !args.eventId || !args.calendarId ||
+        (p.calendarProvider && p.calendarProvider !== provider) ||
+        String(p.externalCalendarEventId ?? '').trim() !== args.eventId) throw new PersonalSourceDrift();
+    if (operation === 'calendar_delete') {
+      if (p.status !== 'cancelled') throw new PersonalSourceDrift();
+    } else if (p.status !== 'confirmed' || p.timeStatus !== 'confirmed' || p.title !== args.summary ||
+               p.window?.startAt !== args.startAt || p.window?.endAt !== args.endAt ||
+               (p.notes?.trim() ? p.notes : undefined) !== args.description) throw new PersonalSourceDrift();
+  }
+  if (operation === 'task_create') {
+    const p = task?.properties;
+    // Match the task planner's Feishu anchors, including imported links.
+    const embedded = /(?:feishu:\/\/task\/|\bguid=)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i;
+    if (!p || p.isOpen !== true || !['todo', 'in_progress'].includes(p.status) || p.externalTaskId ||
+        p.completedAt || p.sourceChannel === 'feishu_task' || embedded.test(p.description ?? '')) {
+      throw new PersonalSourceDrift();
+    }
+  }
+}
+
+// Compare the planner's observation before creating the durable source pins.
+// A fresh pin alone could bless an old request against a different current row.
+async function verifyPersonalPlan(operation, args, event, task, connector, scope, graph, now) {
+  const plan = args._personalPlan;
+  const calendar = operation === 'calendar_update' || operation === 'calendar_delete';
+  const createTask = operation === 'task_create';
+  if (args.guard === 'shared-private-calendar-v1' || (!calendar && !createTask)) {
+    if (plan !== undefined) throw new PersonalSourceDrift();
+    return;
+  }
+  const row = calendar ? event : task;
+  const p = row?.properties;
+  if (!p || !plan || row.ref?.type !== (calendar ? 'Event' : 'Task') ||
+      plan.id !== row.ref.id || !Number.isSafeInteger(plan.revision) || plan.revision !== row.revision ||
+      scope !== (p.accessScope ?? 'PRIVATE') || scope === 'WORK') throw new PersonalSourceDrift();
+  verifyProjectionTarget(operation, args, event, task, connector);
+  if (calendar) {
+    if (plan.provider !== (p.calendarProvider ?? null) || plan.calendarId !== args.calendarId ||
+        plan.eventId !== args.eventId || plan.startAt !== p.window?.startAt || plan.endAt !== p.window?.endAt ||
+        !(Date.parse(plan.endAt) > Date.parse(plan.startAt))) throw new PersonalSourceDrift();
+    if (operation === 'calendar_delete') {
+      if (Date.parse(plan.endAt) <= Date.parse(now) - 2 * 3600_000) throw new PersonalSourceDrift();
+      // Another Event can acquire the target without changing the cancelled Event.
+      const owners = [...await graph.queryAll({ type: 'Event', where: { externalCalendarEventId: args.eventId } })];
+      const records = await graph.queryAll({ type: 'ExternalSyncRecord', where: { externalResourceId: args.eventId } });
+      for (const record of records) {
+        const r = record.properties;
+        if (r.connector === connector && r.status === 'dispatched' && r.operation !== 'calendar_delete') {
+          owners.push(...await graph.follow(record.ref, 'event'));
+        }
+      }
+      if (owners.some(owner => owner.properties.status !== 'cancelled')) throw new PersonalSourceDrift();
+    }
+  } else {
+    const description = p.description?.slice(0, 1500);
+    if (p.status !== plan.status || (p.sourceChannel ?? null) !== plan.sourceChannel ||
+        plan.tasklistId !== (args.tasklistId ?? null) || plan.assignee !== (args.assignee ?? null) ||
+        !p.title?.trim() || p.title.trim().slice(0, 200) !== args.summary ||
+        (description?.trim() ? description : undefined) !== args.description ||
+        (p.dueAt || undefined) !== args.dueAt) throw new PersonalSourceDrift();
+  }
+  delete args._personalPlan;
+}
+
 function protectSourcePins(operation, args, event, task) {
   if (event && (operation === 'calendar_create' || operation === 'calendar_invite')) {
     const p = event.properties;
@@ -2452,6 +2525,7 @@ function requestSelfSyncImpl(
     for (const linkedRef of [event, task].filter(Boolean)) {
       await rejectUnresolvedCreates(graph, linkedRef, connector, operation, parsedPayload.guard === 'shared-private-calendar-v1');
     }
+    await verifyPersonalPlan(operation, parsedPayload, linked, linkedTask, connector, accessScope, graph, nowIso(context));
     protectSourcePins(operation, parsedPayload, linked, linkedTask);
 
     await graph.create(
@@ -2660,6 +2734,12 @@ function recordExternalSyncReceiptImpl(
     if (row.properties.status !== 'queued' && !(syncPayload.guard==='shared-private-calendar-v1'&&
       row.properties.status==='failed'&&outcome==='dispatched')) return syncRecord;
     const [linkedEvent, linkedTask] = await verifySourceLinks(syncPayload, link => graph.follow(syncRecord, link));
+    if (outcome === 'dispatched') {
+      const { operation, connector } = row.properties;
+      verifyProjectionTarget(operation, syncPayload, linkedEvent, linkedTask, connector);
+      if (['calendar_update', 'calendar_delete'].includes(operation) &&
+          (!externalResourceId || externalResourceId !== syncPayload.eventId)) throw new PersonalSourceDrift();
+    }
     const ts = nowIso(context);
     await graph.edit(
       syncRecord,
@@ -3897,6 +3977,9 @@ async function deliverOnce(payload, key, signal, send) {
       if (typeof resourceId !== 'string' || !resourceId.trim() || resourceId.length > 180) {
         throw new Error('Missing provider result');
       }
+      if (['calendar_update', 'calendar_delete'].includes(payload.operation) && resourceId !== payload.args.eventId) {
+        throw new Error('Provider acknowledged a different event');
+      }
       receipt = compact({ outcome: 'dispatched', externalResourceId: resourceId, externalUrl: url?.slice(0, 500) });
     } catch {
       // failed 描述本次执行。没有可验证的远端结果时，不声称对端未收到。
@@ -4640,8 +4723,8 @@ export function register() {
       ['EvidenceStreamSource', makeStreamSourceProjection('Evidence')],
     ]),
     effects: new Map([
-      ['FeishuConnectorEffect', executeFeishuConnectorEffect],
-      ['GwsConnectorEffect', executeGwsConnectorEffect],
+      ['FeishuConnectorEffectV2', executeFeishuConnectorEffect],
+      ['GwsConnectorEffectV2', executeGwsConnectorEffect],
     ]),
     handlers: new Map(evalEntries),
   };

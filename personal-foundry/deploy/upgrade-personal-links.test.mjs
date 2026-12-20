@@ -121,7 +121,7 @@ test('a start log cannot mask a restarted resident or an indexer without Postgre
     /PostgreSQL unavailable: indexer/);
 });
 
-test('activation and rollback pin source cursors at the first snapshot before taking publication locks', async () => {
+test('activation and rollback freeze dispatch before snapshot, then pin cursors before publication', async () => {
   for (const source of ['old', 'new']) {
     const tx = {};
     const calls = [];
@@ -132,16 +132,18 @@ test('activation and rollback pin source cursors at the first snapshot before ta
     } };
     const catalog = { async lockSolutionPublication(client) {
       assert.equal(client, tx);
-      assert.equal(calls.length, 4);
+      assert.equal(calls.length, 5);
       return { release: source };
     } };
     assert.deepEqual(await lockPublication(db, catalog, tx, source), { release: source });
     assert.match(calls[0][0], /^SET TRANSACTION ISOLATION LEVEL SERIALIZABLE$/);
     assert.match(calls[1][0], /^SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'$/);
-    assert.match(calls[2][0], /^SELECT 1 FROM "test"\.semantic_index_cursors\s+WHERE ontology=\$1 AND release=\$2 ORDER BY owner, name FOR UPDATE NOWAIT$/);
-    assert.deepEqual(calls[2][1], [personal, source]);
-    assert.match(calls[3][0], /^SELECT pg_try_advisory_xact_lock/);
-    assert.deepEqual(calls[3][1], ['publication/PersonalLife']);
+    assert.match(calls[2][0], /LOCK TABLE "test"\.action_effects IN EXCLUSIVE MODE NOWAIT;/);
+    assert.match(calls[2][0], /WHERE ontology = 'PersonalLife' AND state IN \('pending', 'working'\)/);
+    assert.match(calls[3][0], /^SELECT 1 FROM "test"\.semantic_index_cursors\s+WHERE ontology=\$1 AND release=\$2 ORDER BY owner, name FOR UPDATE NOWAIT$/);
+    assert.deepEqual(calls[3][1], [personal, source]);
+    assert.match(calls[4][0], /^SELECT pg_try_advisory_xact_lock/);
+    assert.deepEqual(calls[4][1], ['publication/PersonalLife']);
   }
 });
 
@@ -394,3 +396,17 @@ test('installed Apollo executor verifies all callbacks and compensates once even
       }
     }
   });
+
+test('neither direction can enter publication without the dispatch fence and an empty queue', async () => {
+  for (const source of ['old', 'new']) {
+    for (const reason of ['claim in progress', 'pending retry', 'expired lease']) {
+      const db = { schema: '"test"', async query(sql) {
+        if (sql.startsWith('SET ')) return;
+        assert.match(sql, /LOCK TABLE "test"\.action_effects IN EXCLUSIVE MODE NOWAIT/);
+        throw new Error(reason);
+      } };
+      const catalog = { lockSolutionPublication() { assert.fail('unexpected catalog lock'); } };
+      await assert.rejects(lockPublication(db, catalog, {}, source), { message: reason });
+    }
+  }
+});

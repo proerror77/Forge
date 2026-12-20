@@ -23,10 +23,11 @@ WITH active AS (
   WHERE o.type = 'ExternalSyncRecord'
 ), effects AS (
   SELECT e.id, e.owner, e.payload->>'syncRecordId' AS record_id, e.payload->>'operation' AS operation,
-         e.payload->>'connector' AS connector, e.state, e.attempts,
+         e.payload->>'connector' AS connector, e.state, e.attempts, e.lease_until,
          count(*) OVER (PARTITION BY e.owner, e.payload->>'syncRecordId') AS copies
   FROM action_effects e
-  WHERE e.ontology = 'PersonalLife' AND e.handler IN ('FeishuConnectorEffect', 'GwsConnectorEffect')
+  WHERE e.ontology = 'PersonalLife' AND e.handler IN (
+    'FeishuConnectorEffect', 'GwsConnectorEffect', 'FeishuConnectorEffectV2', 'GwsConnectorEffectV2')
 ), checks AS (
   SELECT e.id AS effect_id, e.attempts, e.state AS effect_state, r.status AS record_state,
          CASE
@@ -39,7 +40,9 @@ WITH active AS (
            WHEN e.state = 'completed' AND r.status <> 'dispatched' THEN 'missing_success_receipt'
            WHEN e.state IN ('failed', 'canceled') AND r.status = 'dispatched' THEN 'check_external_success'
            WHEN e.state = 'canceled' AND r.status = 'queued' THEN 'canceled_still_queued'
-           WHEN e.state IN ('pending', 'working') AND r.status IN ('failed', 'dispatched') THEN 'pending_finalization'
+           WHEN e.state = 'working' AND e.lease_until < now() THEN 'lease_expired'
+           WHEN e.state IN ('pending', 'working') AND r.status = 'queued' THEN 'pending_delivery_or_receipt'
+           WHEN e.state IN ('pending', 'working') THEN 'pending_finalization'
          END AS issue
   FROM effects e FULL JOIN records r ON r.owner = e.owner AND r.id = e.record_id
 )

@@ -872,7 +872,7 @@ if (args[0] === 'task' && args[1] === '+create') {
     process.env.MDN_PERSONAL_FEISHU_TASKLIST_GUID = PERSONAL_LIST_GUID;
 
     const reg = personalImpl.register();
-    const effectHandler = reg.effects.get('FeishuConnectorEffect');
+    const effectHandler = reg.effects.get('FeishuConnectorEffectV2');
     const receiptImpl = reg.handlers.get('RecordExternalSyncReceiptImpl');
     assert.equal(typeof effectHandler, 'function');
     assert.equal(typeof receiptImpl, 'function');
@@ -927,13 +927,13 @@ if (args[0] === 'task' && args[1] === '+create') {
     const taskRow = {
       ref: { type: 'Task', id: 'task-wechat-lawyer' },
       revision: 1,
-      properties: { id: 'task-wechat-lawyer', title: '再次联系律师确认进展', status: 'todo', isOpen: true },
+      properties: { id: 'task-wechat-lawyer', title: '再次联系律师确认进展', description: '确认进度', status: 'todo', isOpen: true },
     };
     let syncCreateRow;
     await reg.handlers.get('RequestSelfSyncImpl')({
       syncRecordId: 'psync-tsknew-1', connector: 'feishu_task', operation: 'task_create',
       title: '测试个人任务', targetSummary: '测试', task: taskRow.ref,
-      payloadJson: records.get('psync-tsknew-1').payloadJson,
+      payloadJson: buildFeishuTaskSyncRequest({ ...taskRow.properties, revision: taskRow.revision }, 'task_create').input.payloadJson,
     }, {
       edit: (_, apply) => apply({
         read: async ref => ref.type === 'Task' ? taskRow : syncCreateRow,

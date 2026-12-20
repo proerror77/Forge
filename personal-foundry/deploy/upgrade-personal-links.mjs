@@ -384,7 +384,11 @@ export async function lockPublication(db, catalog, tx, expectedRelease) {
   const query = (sql, values = []) => db.query(sql, values, tx);
   await query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
   await query("SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'");
-  // Take the first snapshot while locking exactly the rows activation will move.
+  // Fence both forward and reverse publications before taking a queue snapshot.
+  // The EXCLUSIVE table lock blocks claims (FOR UPDATE), enqueues and retries.
+  const gate = readFileSync(new URL('./effect-dispatch-preflight.sql', import.meta.url), 'utf8');
+  await query(gate.replaceAll('eigos_personal_v100.', db.schema + '.'));
+  // Pin the exact cursors activation will move in the same serializable snapshot.
   // New indexer claims use SKIP LOCKED. Never wait here for another publisher
   // that already holds the advisory lock and may itself need these cursors.
   await query(`SELECT 1 FROM ${db.schema}.semantic_index_cursors
