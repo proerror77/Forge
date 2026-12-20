@@ -3811,9 +3811,18 @@ const WHEN = /今天|今晚|明天|明早|明晚|后天|後天|(?:周|週|星期
 const AGREED = /已定|定好|定了|订好|訂好|约好|約好|约定|約定|确认|確認|敲定|我们.{0,16}(?:一起|见|見)|\b(?:confirmed|booked|scheduled|agreed|see you|we meet)\b/i;
 const CANCEL = /取消|\bcancel(?:led|ed)?\b/i;
 const MOVE = /改期|改到|改为|改為|推迟到|\breschedul(?:e|ed|ing)\b/i;
+// A change verb alone can describe an application, failed attempt or proposal.
+// Keep direct declarations ("我取消明天的课", "我们改到明天七点见")
+// alongside completed changes; forbid tentative or negated modifiers first.
+const EVENT_DOUBT = /禁止|不|没|沒|未|无法|無法|失败|失敗|打算|考虑|考慮|计划|計劃|准备|準備|拟|擬|想|尝试|嘗試|试着|試著|申请|申請|正在|是否|待定|待确认|待確認|待批准|吧[。!！\s]*$|\b(?:cannot|\w+n['’]t|unable|fail(?:ed|s|ure)?|forbidden|prohibited|pending|unconfirmed|tentative(?:ly)?|almost|tried|trying|attempted|considering|yet to|to be|should|may|will)\b/i;
+const CANCELLED = /已(?:经|經)?取消|取消(?:了|成功|完毕|完畢)|\bcancell?ed\b/i;
+const MOVED = /(?:已(?:经|經)?|确认|確認)(?:改期|改到|改为|改為|推迟到)|改期了|^(?:我|我们|我們|咱们|咱們)(?:改到|改为|改為|推迟到)|\brescheduled\b/i;
+const MEET = /^(?:今天|今晚|明天|明早|明晚|后天|後天|(?:周|週|星期)[一二三四五六日天])(?:上午|下午|晚上|早上)?(?:[一二三四五六七八九十两兩\d]+[点點]半?|\d{1,2}:\d\d)[\p{L}\d]{1,16}(?:碰头|碰頭|见面|見面)[。!！\s]*$/u;
+const DIRECT_BENEFICIARY = /(?:给|給|帮|幫|替|为|為|向|答应|答應)(?:你|您)(?!的|们|們|家|爸|妈|媽|哥|姐|弟|妹|朋友|同事|同学|同學|孩子|儿子|兒子|女儿|女兒|老公|老婆)|\b(?:promise|help|send|give|call|bring|meet|tell|show|pay|take|to|for) you\b/i;
+const REMINDER_ASIDE = /[,。]\s*(?:记得|記得)提醒我[。!！\s]*$/u;
 const DECIDED = /^(?:我|我们|我們)?(?:已经|已經|最终|最終)?(?:决定|決定|选定|選定|确定采用|確定採用|拍板|就选|就選)(?:了)?[^了。，\s].+|^(?:i|we)(?: have|['’]ve)? (?:decided|chose|selected|settled on)\b.+/i;
 const PROMISED = /(?:^|[，。 ,])我(?:答应|答應|承诺|承諾|保证|保證|负责|負責).{2,}|我.{0,10}(?:会|會|一定).{0,15}(?:给你|給你|帮你|幫你)|^i (?:promise|commit|guarantee)\b.+|^i(?: will|['’]ll)\b.{1,45}\byou\b/i;
-const OBLIGATION = /^(?:我(?:今[天晚]|明[天早晚]|后天|後天)?(?:得|必须|必須|需要|负责|負責|来|來)|记得|記得|要记得|待办|待辦|提醒我|送回|归还|歸還|提交|寄出|缴纳|繳納|领取|領取|取回|预约|預約).{2,}|^i (?:must|need to|have to|am responsible for)\b.+/i;
+const OBLIGATION = /^(?:我(?:今[天晚]|明[天早晚]|后天|後天)?(?:得|必须|必須|需要|负责|負責|来|來|要去)|记得|記得|要记得|待办|待辦|提醒我|送回|归还|歸還|提交|寄出|缴纳|繳納|领取|領取|取回|预约|預約).{2,}|^i (?:must|need to|have to|am responsible for)\b.+/i;
 const BRIEF_REPLY = /^(?:嗯+|哦+|好[的呀啊]?|是的|知道了?|收到|明白|没问题|沒問題|谢谢|謝謝|抱歉|对不起|對不起|早安|晚安|亲爱的|寶貝|宝贝|老公|老婆|爱你|愛你|(?:我)?(?:也|很|好|很想)?想你(?:哦)?|ok(?:ay)?|yes|no|me too|thanks|love|sorry)[\s\p{P}\p{S}\uFE0F]*$/iu;
 const PREFERENCE = /^(?:我(?:也|更|很|真|最|不|一直|特别|特別|非常)?(?:喜欢|喜歡|偏好|讨厌|討厭|爱|愛)|i (?:really |also )?(?:like|prefer|dislike|hate)\b)\s*[\p{L}\p{N}]{2,}/iu;
 const VAGUE_INTENT = /(?:稍后|稍後|等下|回头|回頭|晚点|晚點|有空)(?:再)?(?:看一下|看看|看下|处理|處理|再说|再說|弄一下)[。!！\s]*$|^(?:下(?:周|週|星期|个月|個月)|明天|后天|過兩天|过两天)(?:就|要|会|會)?(?:来|來|到|回去|见到|見到|见|見)(?:了|啦|哦)?[。!！\s]*$/u;
@@ -3837,7 +3846,12 @@ function wechatSource(line) {
 
 function wechatActionAnchor(kind, row, message) {
   if (!message) return false;
-  const { self, text } = message;
+  const { self } = message;
+  const text = kind === 'tasks' ? message.text.replace(REMINDER_ASIDE, '') : message.text;
+  if (text !== message.text) {
+    const quote = row.actionQuote.normalize('NFKC').trim();
+    if (quote !== message.text && !text.includes(quote)) return false;
+  }
   if (/\u0008/.test(text) || SHARED.test(text) || QUESTION.test(text) ||
       UNSETTLED.test(text) || BRIEF_REPLY.test(text) || REQUEST.test(text) || THIRD_PARTY.test(text)) return false;
   if (kind === 'decisions') {
@@ -3848,19 +3862,24 @@ function wechatActionAnchor(kind, row, message) {
   }
   if (NEGATED.test(text)) return false;
   if (kind === 'events') {
+    if (EVENT_DOUBT.test(text)) return false;
     // An incoming account of someone's own schedule does not involve us.
     if (!self && !/(?:我们|我們|咱们|咱們|与你|和你|给你|為你|\b(?:we|us|our|you)\b)/i.test(text)) return false;
-    if (row.operation === 'cancel') return Boolean(row.matchedExistingEventId) && CANCEL.test(text);
+    if (row.operation === 'cancel') {
+      return Boolean(row.matchedExistingEventId) && !MOVE.test(text) &&
+        (CANCELLED.test(text) || (/^我取消/.test(text) && WHEN.test(text)));
+    }
     if (CANCEL.test(text) || !WHEN.test(text)) return false;
-    if (row.operation === 'reschedule') return Boolean(row.matchedExistingEventId) && MOVE.test(text);
+    if (row.operation === 'reschedule') return Boolean(row.matchedExistingEventId) && MOVED.test(text);
     // "已订好了明天的课" describes the booking, not a completed class.
     return (!row.operation || row.operation === 'schedule') && !MOVE.test(text) &&
-      !/昨天|结束了|結束了|\b(?:finished|completed|yesterday)\b/i.test(text) && AGREED.test(text);
+      !/昨天|结束了|結束了|\b(?:finished|completed|yesterday)\b/i.test(text) && (AGREED.test(text) || MEET.test(text));
   }
   if (CANCEL.test(text)) return false;
   if (FINISHED.test(text) || /(?:搞定|弄好|处理|處理|看看|看一下|do it|take care of it)[。.!！\s]*$/i.test(text)) return false;
   if (kind === 'commitments') {
-    return row.direction === (self ? 'by_self' : 'to_self') && PROMISED.test(text);
+    return row.direction === (self ? 'by_self' : 'to_self') && PROMISED.test(text) &&
+      (self || DIRECT_BENEFICIARY.test(text));
   }
   return self && OBLIGATION.test(text);
 }
