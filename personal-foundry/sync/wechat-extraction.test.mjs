@@ -137,3 +137,146 @@ test('a Gmail batch cannot reuse an out-of-scope WeChat source or bypass numberi
   const local = await extractPersonalChunk({}, [mail], {}, async () => original);
   assert.deepEqual(local.batch, original);
 });
+
+function verifyOne(kind, text, speaker, overrides = {}) {
+  const label = { events: '活动', decisions: '决定', tasks: '待办', commitments: '承诺' }[kind];
+  const proposed = { ...cited, ...(kind === 'tasks' ? { actionQuote: text, sourceTimestamp: at } : {}), ...overrides };
+  const r = { ...good(), tasks: [], events: [], audit: [[1, label, '摘要']], [kind]: [proposed] };
+  return validateWechatExtraction(r, [{ ...first, transcript: `[${at}] ${speaker}: ${text}` }], {
+    existingActiveEvents: [{ id: 'evt1' }, { id: 'evt2' }],
+  });
+}
+
+test('prompt and row attribution keep each segment independent across six observations', () => {
+  const six = Array.from({ length: 6 }, (_, i) => ({ ...first, _evidenceId: 'ev' + i }));
+  const input = buildWechatExtractionPayload({}, six);
+  assert.equal(input.context.auditCount, 18);
+  assert.deepEqual(input.observations.map(o => o.sourceRange), [[1,3], [4,6], [7,9], [10,12], [13,15], [16,18]]);
+  const raw = six.flatMap((_, i) => [[3*i+1, '待办', '还书'], [3*i+2, '承诺', '收到'], [3*i+3, '活动', '未定']]);
+  const full = validateWechatExtraction({ ...good(), events: [], audit: raw, tasks: six.map((o, i) =>
+    ({ ...task, evidenceId: o._evidenceId, sourceNos: [3*i+1] })) }, six);
+  assert.equal(full.batch.tasks.length, 6);
+  const single = validateWechatExtraction({ ...good(), events: [], audit: raw.slice(0, 3) }, [first]);
+  assert.deepEqual(single.auditRows.map(r => r.category), ['待办', '闲聊', '不确定']);
+  assert.deepEqual(full.auditRows.map(r => r.category), six.flatMap(() => single.auditRows.map(r => r.category)));
+  assert.deepEqual(full.auditRows.map(r => r.rawCategory), raw.map(r => r[1]));
+});
+
+test('action-specific evidence gates preserve explicit first-person obligations and confirmed plans', () => {
+  for (const [kind, text, speaker, props] of [
+    ['decisions', '已经决定了采用方案甲', '我'],
+    ['decisions', '我决定采用周六上午的小班游泳课，不再考虑其他课程。', '我'],
+    ['decisions', 'I decided to use the evening class.', 'Sonic'],
+    ['commitments', '我明天会把文件发给你', '我', { direction: 'by_self' }],
+    ['commitments', 'I will send you the form tomorrow.', '甲', { direction: 'to_self' }],
+    ['tasks', '我今天得去取药', '我'],
+    ['tasks', 'I need to pick up the prescription', 'Sonic'],
+    ['events', '已订好了明天的游泳课', '我'],
+    ['events', 'We booked dinner tomorrow at 7pm.', '甲'],
+    ['events', '我取消明天的课程', '我', { operation: 'cancel', matchedExistingEventId: 'evt1' }],
+    ['events', '我们改到明天七点见', '甲', { operation: 'reschedule', matchedExistingEventId: 'evt2' }],
+  ]) {
+    const checked = verifyOne(kind, text, speaker, props);
+    assert.equal(checked.batch[kind].length, 1, text);
+    assert.equal(checked.auditRows[0].reason, 'grounded_action');
+  }
+});
+
+test('requests, other speakers, completed work, tentative timing and unsupported decisions do not authorize actions', () => {
+  for (const [kind, text, speaker, props] of [
+    ['decisions', 'I decided to book a room', '甲'],
+    ['decisions', '我决定不去上课', '我'],
+    ['decisions', '我决定去上课，但后来取消了', '我'],
+    ['decisions', '我也在慢慢改变', '我'],
+    ['commitments', '你下次要提醒我', '我', { direction: 'by_self' }],
+    ['commitments', '我答应给你寄出证件', '甲', { direction: 'by_self' }],
+    ['commitments', '下次我会帮你弄好', '我', { direction: 'by_self' }],
+    ['tasks', 'I need to order more supplies', '甲'],
+    ['tasks', '我今天得去取药吗？', '我'],
+    ['tasks', '我等下再看看', '我'],
+    ['tasks', '我需要你把地址发给我', '我'],
+    ['tasks', '记得给我发详细地址', '我'],
+    ['tasks', 'I need you to send the address', '我'],
+    ['events', '你帮我确认明天的课', '我'],
+    ['events', '请确认明天上课的时间', '我'],
+    ['events', '请你取消明天的接机', '我', { operation: 'cancel', matchedExistingEventId: 'evt1' }],
+    ['tasks', 'I need to file it but I already finished it.', '我'],
+    ['events', 'I have dinner at 7pm', '甲'],
+    ['events', '已订好了明天的课.pdf', '我'],
+    ['events', '没有确认明天的课程', '我'],
+    ['events', '我今天想去训练', '我'],
+    ['events', '明天晚上应该约好七点上课', '我'],
+    ['events', '约好今晚看电影', '我', { operation: 'cancel', matchedExistingEventId: 'evt1' }],
+    ['events', '我取消明晚的课程', '我', { operation: 'cancel' }],
+  ]) {
+    const checked = verifyOne(kind, text, speaker, props);
+    assert.equal(checked.batch[kind].length, 0, text);
+    assert.equal(checked.held.length, 1);
+    assert.notEqual(checked.auditRows[0].category, checked.auditRows[0].rawCategory);
+  }
+});
+
+test('a model fact cannot use questions and ambiguous replies to authorize relationship or preference writes', () => {
+  for (const [line, category] of [
+    [`[${at}] 我: 可以吗？`, '不确定'], [`[${at}] 甲: 嗯`, '闲聊'],
+    [`[${at}] 我: 我还没决定`, '不确定'], ['unparseable', '不确定'],
+  ]) {
+    const observation = { ...first, transcript: line };
+    const checked = validateWechatExtraction({ ...good(), audit: [[1, '决定', '模型断言']],
+      tasks: [], events: [], preferences: [cited], people: [{ ...cited, contactIdentityId: 'c', relationships: [cited] }] }, [observation]);
+    assert.deepEqual(checked.batch.people, []);
+    assert.deepEqual(checked.batch.preferences, []);
+    assert.equal(checked.auditRows[0].category, category);
+  }
+  for (const [text, label] of [['boarding.pdf', '事实'], ['I finished training.', '事实'], ['我正在等车', '事实'], ['我喜欢红茶', '偏好']]) {
+    assert.equal(verifyOne('tasks', text, '我').auditRows[0].category, label);
+  }
+});
+
+test('event changes require an active target and cannot become schedules', async () => {
+  for (const [operation, text] of [['cancel', '我取消明天的接机'], ['reschedule', '我们改到明天七点见']]) {
+    const event = { ...cited, operation, matchedExistingEventId: 'unknown', startAt: at };
+    const result = { ...good(), audit: [[1, '活动', text]], tasks: [], events: [event] };
+    const obs = [{ ...first, transcript: `[${at}] 我: ${text}` }];
+    const checked = await extractPersonalChunk({ existingActiveEvents: [{ id: 'other' }] }, obs, {},
+      async (_, __, cb) => { cb({ id: 'provider' }); return result; });
+    assert.equal(checked.held[0].reason, 'missing_event_target');
+    assert.deepEqual(checked.batch.events, []);
+    assert.notEqual(checked.auditRows[0].category, '活动');
+  }
+});
+
+test('self preferences require an explicit subject and cannot be comments about a peer', () => {
+  for (const [speaker, text, subjectKey, count] of [
+    ['我', '她喜欢草莓蛋糕', 'cake', 0],
+    ['我', 'She likes strawberry cake', 'cake', 0],
+    ['甲', '我喜欢草莓蛋糕', 'cake', 0],
+    ['我', '我喜欢草莓蛋糕', '', 0],
+    ['我', '我喜欢草莓蛋糕', 'cake', 1],
+    ['Sonic', 'I prefer oat milk.', 'milk', 1],
+  ]) {
+    const pref = { ...cited, basisKind: 'stated', polarity: 'like', subjectKey };
+    const result = { ...good(), audit: [[1, '偏好', text]], tasks: [], events: [], preferences: [pref] };
+    const checked = validateWechatExtraction(result, [{ ...first, transcript: `[${at}] ${speaker}: ${text}` }]);
+    assert.equal(checked.batch.preferences.length, count, text);
+  }
+});
+
+test('explicit request, unresolved intent and third-party wish do not change with incidental labels', () => {
+  for (const [speaker, body, expected] of [
+    ['我', '下次见面，你要提醒我一下', '事实'],
+    ['我', '这件事我晚点再看看', '不确定'],
+    ['我', '下个月就到啦', '不确定'],
+    ['甲', '我只是想听你唱歌', '事实'],
+    ['甲', '请不要再评论我的衣服', '事实'],
+    ['我', '平安就好，别的无所谓', '偏好'],
+  ]) {
+    const input = [{ ...first, transcript: `[${at}] ${speaker}: ${body}` }];
+    for (const rawCategory of ['闲聊', '事实', '偏好', '待办']) {
+      const r = validateWechatExtraction({ ...good(), tasks: [], events: [],
+        audit: [[1, rawCategory, '释义']] }, input);
+      assert.equal(r.auditRows[0].category, expected, body);
+      assert.equal(r.auditRows[0].rawCategory, rawCategory);
+    }
+  }
+});
