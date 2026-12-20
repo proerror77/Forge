@@ -20,7 +20,7 @@ import { automationList, checkRule, checkWorkflow, matchesRule, matchesWorkflow,
 import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, inspectSourceLinksInGraph, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -188,6 +188,34 @@ export function planMergedAliasBackfill(merges) {
   return plan;
 }
 
+// 仅当整套对账定义不存在时才能创建。不能因规则改名、删除或冻结而绕过原游标。
+function checkInstallation(planned, bindings, workflows, rules, published) {
+  const actions = new Set(FIELD_AUTHORITY_WORKFLOWS.flatMap(w => w.steps.map(step => step.action)));
+  const named = new Set(planned.map(w => w.def.name));
+  for (const draft of workflows) {
+    if (named.has(draft.name)) continue;
+    // 旧安装器可能只创建了旧版草稿，随后首次绑定即遭引擎拒绝。保留无发布、无绑定的原样草稿。
+    if (matchesWorkflow(draft, LEGACY_SOURCE_LINK_WORKFLOW) && !draft.publication &&
+        !published.some(w => w.id === draft.id || w.name === draft.name) &&
+        !rules.some(r => r.workflow === draft.id)) continue;
+    if (draft.name === LEGACY_SOURCE_LINK_WORKFLOW.name || draft.steps?.some(step => actions.has(step.action)))
+      throw new Error('存在异名对账工作流，请先核实原安装和绑定');
+  }
+  const targets = new Set(planned.map(w => w.targetType));
+  for (const rule of rules) {
+    if (targets.has(rule.query?.type) && (!rule.workflow || !workflows.some(w => w.id === rule.workflow)))
+      throw new Error('对账目标存在无法核实的工作流绑定，不能按新装处理');
+  }
+  const existing = [...planned, ...bindings].filter(item => item.found);
+  if (!existing.length) return;
+  if (existing.length !== planned.length + bindings.length)
+    throw new Error('对账安装不完整，请单独核实原绑定并走保留游标的受控迁移');
+  for (const { found } of bindings) {
+    if (!found.workflow || rules.filter(r => r.workflow === found.workflow).length !== 1)
+      throw new Error('对账规则的工作流绑定缺失或被其他规则复用');
+  }
+}
+
 async function prepareFieldAuthorityAutomation(svc) {
   const [existingWorkflows, existingRules, published, access] = await Promise.all([
     automationList(svc, 'workflows'),
@@ -210,6 +238,7 @@ async function prepareFieldAuthorityAutomation(svc) {
     return { def, workflowName, found };
   });
 
+  checkInstallation(planned, bindings, existingWorkflows, existingRules, published);
   const workflows = [];
   for (const { targetType, def, found } of planned) {
     const { id, revision } = found ?? await svc('save_workflow', { ...def, revision: 0 });
@@ -229,6 +258,15 @@ async function prepareFieldAuthorityAutomation(svc) {
           draft?.id !== id || draft.revision !== revision || !matchesWorkflow(draft, plan.def)) {
         throw new Error(`无法确认对账工作流的确切发布定义：${name}@${revision}`);
       }
+    }
+    const currentRules = await automationList(svc, 'rules');
+    for (const { def, workflowName, found } of bindings) {
+      const workflow = workflows.find(item => item.name === workflowName).id;
+      const currentRule = namedDefinition(currentRules, def.name);
+      if (currentRule?.id !== found?.id || currentRule?.revision !== found?.revision ||
+          currentRules.some(r => r.workflow === workflow && r.id !== found?.id))
+        throw new Error(`对账绑定在安装期间已变化：${def.name}`);
+      checkRule(currentRule, { ...def, workflow });
     }
     const rules = [];
     for (const { def, workflowName, found } of bindings) {

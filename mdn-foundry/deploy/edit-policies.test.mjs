@@ -14,7 +14,7 @@ import {
   saveFieldAuthorityAutomation,
 } from './apply-field-authority.mjs';
 import { applyEditPolicies, LEGACY_EDIT_POLICIES } from './edit-policies.mjs';
-import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES, LEGACY_SOURCE_LINK_WORKFLOW } from './field-authority-automation.mjs';
 
 const DB = Object.freeze({ name: 'db' });
 const ACCESS = Object.freeze({ name: 'access' });
@@ -346,4 +346,86 @@ test('旧来源规则必须走保留游标的独立迁移，冻结和未知定�
   await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /保留游标/);
   assert.equal(evidence.revision, 1);
   assert.deepEqual(log, []);
+});
+
+test('对账绑定改名、残缺、复用或冲突时，在业务回填与第一笔定义写入前停止', async () => {
+  for (const mutate of [
+    ({ rules }) => { Object.assign(rules[1], { name: 'renamed-frozen', enabled: false }); },
+    ({ rules }) => { rules.splice(1, 1); },
+    ({ rules }) => { rules.length = 0; },
+    ({ rules, workflows }) => { rules.splice(1, 1); workflows.splice(1, 1); },
+    ({ rules }) => { delete rules[1].workflow; },
+    ({ rules, workflows }) => {
+      workflows.length = 0;
+      rules.splice(0, rules.length, { ...rules[1], name: 'renamed-frozen', enabled: false });
+    },
+    ({ rules }) => { rules.push({ ...rules[1], id: 'collision' }); },
+    ({ rules }) => { rules.push({ ...rules[1], name: 'other', id: 'other', enabled: false }); },
+    ({ rules }) => { rules[1].workflow = rules[0].workflow; },
+    ({ workflows }) => { workflows[1].name = 'renamed-workflow'; },
+    ({ rules, workflows }) => {
+      rules.forEach(r => { r.name += '-old'; });
+      workflows.forEach(w => { w.name += '-old'; });
+    },
+  ]) {
+    const log = [];
+    const gateway = fakeGateway(APPLY_DATA, log);
+    await saveFieldAuthorityAutomation(gateway.svc);
+    mutate(gateway.saved);
+    const before = structuredClone(gateway.saved);
+    log.length = 0;
+    await assert.rejects(applyFieldAuthority({
+      db: DB, access: ACCESS, model: ontologyModel(), setConflictPolicy: recordingSetConflictPolicy([], log), gateway,
+    }), /对账|绑定|同名/);
+    assert.deepEqual(log, []);
+    assert.deepEqual(gateway.saved, before);
+  }
+});
+
+test('相同对象类型的独立业务规则不阻挡全新安装或重复核验', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log);
+  gateway.saved.workflows.push({ name: 'Manual', revision: 1, id: 'manual',
+    steps: [{ action: 'Manual' }], publication: { revision: 1, targetType: 'Evidence' } });
+  gateway.saved.rules.push({ name: 'manual', query: { type: 'Evidence' }, enabled: false, workflow: 'manual', revision: 1, id: 'm' });
+  const first = await saveFieldAuthorityAutomation(gateway.svc);
+  assert.equal(first.rules.length, 5);
+  log.length = 0;
+  assert.deepEqual(await saveFieldAuthorityAutomation(gateway.svc), first);
+  assert.deepEqual(log, []);
+});
+
+test('旧版无绑定草稿不影响新装，已有发布或改名冻结绑定不得接管', async () => {
+  for (const mode of ['draft', 'published', 'frozen']) {
+    const log = [];
+    const gateway = fakeGateway(APPLY_DATA, log);
+    const legacy = { ...structuredClone(LEGACY_SOURCE_LINK_WORKFLOW), id: 'legacy', revision: 1 };
+    if (mode === 'published') legacy.publication = { revision: 1, targetType: 'Evidence' };
+    if (mode === 'frozen') gateway.saved.rules.push({ id: 'other', name: 'other', revision: 1,
+      enabled: false, workflow: legacy.id, query: { type: 'Evidence' } });
+    gateway.saved.workflows.push(legacy);
+    if (mode === 'draft') {
+      const installed = await saveFieldAuthorityAutomation(gateway.svc);
+      assert.equal(installed.rules.length, 5);
+      assert.ok(installed.rules.every(r => r.workflow !== legacy.id));
+      assert.equal(legacy.publication, undefined);
+    } else {
+      await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /异名对账/);
+      assert.deepEqual(log, []);
+    }
+  }
+});
+
+test('预检后出现异名冻结绑定时停止，首次规则写入前复查完整绑定', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log);
+  let reads = 0;
+  await assert.rejects(saveFieldAuthorityAutomation(async (op, input) => {
+    if (op === 'rules' && ++reads === 2) {
+      gateway.saved.rules.push({ id: 'other', name: 'other', revision: 1, enabled: false,
+        workflow: gateway.saved.workflows[1].id, query: { type: 'Evidence' } });
+    }
+    return gateway.svc(op, input);
+  }), /安装期间已变化/);
+  assert.equal(log.some(entry => entry.startsWith('svc:save_rule:')), false);
 });
