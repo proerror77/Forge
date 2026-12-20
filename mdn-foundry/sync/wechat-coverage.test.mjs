@@ -45,7 +45,7 @@ test('微信覆盖统计按实际检查会话计数，样本脱敏且不超过 2
     wechatCollectorOptions: {
       execJson: async (_cmd, args) => args.includes('sessions')
         ? { sessions, meta: { unknown_shards: ['message/message_1.db'] } }
-        : { messages: [], meta: { chat_latest_timestamp: args[2] === 'wxid_sample_25' ? ts : ts - 700 } },
+        : { messages: [{ timestamp: args[2] === 'wxid_sample_25' ? ts : ts - 700, content: 'synthetic' }] },
       ftsFallback: {
         querySessionBatch: async requests => requests.map((_, i) => ({ ok: i >= 3, used: true, messages: [] })),
       },
@@ -399,4 +399,45 @@ test('启用归属规则后拒绝昵称回退和错配历史，不将群聊重�
     ...options, overrides, startMs: now.getTime() - 60000, nowIso: now.toISOString(),
   });
   assert.deepEqual(local.items.map(conv => conv.rawKey), ['wx:both']);
+});
+
+test('仅有最新时间戳但没有可用正文时不能报告完整覆盖', async () => {
+  const ts = 1790000000;
+  const result = await collectWechatChannel({
+    startMs: (ts - 86400) * 1000, nowIso: new Date(ts * 1000).toISOString(),
+    execJson: async (_, args) => args.includes('sessions')
+      ? { sessions: [{ username: 'sample', timestamp: ts }] }
+      : { messages: [], meta: { chat_latest_timestamp: ts } },
+    ftsFallback: { querySessionBatch: async () => [{ ok: true, messages: [] }] },
+  });
+  assert.deepEqual(result.items, []);
+  assert.equal(result.meta.staleChatCount, 1);
+  assert.equal(result.meta.lagDiagnostics[0].chatLatestAt, null);
+});
+
+test('共享快照只保留窗口内的独立正文，补读中断仍明确报告部分覆盖', async t => {
+  const dir = temp(t);
+  const cachePath = join(dir, 'cache.json');
+  const now = new Date('2026-12-15T03:00:00Z');
+  const ts = now.getTime() / 1000;
+  const messages = Array.from({ length: 12 }, (_, i) => ({ timestamp: ts - i, content: 'synthetic-' + i }));
+  messages.push({ timestamp: ts - 86401, content: 'expired' });
+  mockGateway(t);
+  const report = await collectAndIngest({
+    token: 'synthetic', channels: ['wechat'], mode: 'dry-run', classifier: 'rules', now, windowHours: 24,
+    unifiedCachePath: cachePath, busLockPath: join(dir, 'lock'), overridesPath: null, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_, args) => {
+        if (args.includes('sessions')) return { sessions: [{ username: 'sample', timestamp: ts }] };
+        assert.equal(args[args.indexOf('-n') + 1], '100');
+        return { messages, meta: { unknown_shards: ['message/message_1.db'] } };
+      },
+      ftsFallback: { querySessionBatch: async () => { throw new Error('unavailable'); } },
+    },
+  });
+  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath });
+  assert.equal((await extract(dir, report)).channelCapture.status, 'partial_coverage');
+  assert.equal(snapshot.channelMeta.wechat.ftsFailureCount, 1);
+  assert.equal(snapshot.channels.wechat[0].messages.length, 12);
+  assert.doesNotMatch(readFileSync(cachePath, 'utf8'), /expired/);
 });

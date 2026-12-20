@@ -52,7 +52,7 @@ test('daemon text fills a lagging cache without duplicating or changing existing
     search: { meta, results: [row, reply, older, cached, row] },
   };
   const result = await run(options);
-  assert.deepEqual(calls, [['--with-meta', 'search', '', '--in', 'peer', '--since', '2026-12-16', '-n', '8', '--json']]);
+  assert.deepEqual(calls, [['--with-meta', 'search', '', '--in', 'peer', '--since', '2026-12-16', '-n', '100', '--json']]);
   const { messages } = result.items[0];
   assert.deepEqual(messages.map(m => m.text), ['native', 'offline', 'reply', 'latest']);
   assert.deepEqual(messages.slice(0, 2).map(m => m.id), ['wx-srv:41', 'fts:cached']);
@@ -150,7 +150,7 @@ test('fresh account-matched snapshot keeps a unique search source id on native r
   const source = conv => makeSafeSourceId('wechat', conv.rawSourceRef, computeStableLatestRef(conv));
   assert.equal(source(await recovered(native)), source(initial.items[0]));
   for (const change of [{ sender_id: 'other' }, { sender_id: '' }, { content: 'other' },
-    { direction: 'outbound' }, { timestamp: ts + 1 }]) {
+    { direction: 'outbound' }, { timestamp: ts - 1 }]) {
     assert.equal((await recovered({ ...native, ...change })).messages[0].id, 'wx-srv:123');
   }
   assert.deepEqual((await recovered(native, { ...native, server_id: 124 })).messages.map(m => m.id),
@@ -158,4 +158,63 @@ test('fresh account-matched snapshot keeps a unique search source id on native r
   initial.meta.daemonSearch.ownerFingerprint = 'other';
   save();
   assert.equal((await recovered(native)).messages[0].id, 'wx-srv:123');
+});
+
+test('a busy chat retains more than eight messages and reports a saturated search as partial', async t => {
+  const { run } = fixture(t);
+  const results = Array.from({ length: 100 }, (_, i) => ({ ...row, timestamp: ts - i, content: 'synthetic-' + i }));
+  const search = { meta: { source: 'message_fts' }, results };
+  const busy = await run({ search });
+  assert.equal(busy.items[0].messages.length, 100);
+  assert.equal(busy.items[0].messages.at(-1).text, 'synthetic-0');
+  assert.equal(busy.meta.staleChatCount, 0);
+  assert.equal(busy.meta.limitedChatCount, 1);
+  assert.equal(busy.meta.stale, true);
+  const complete = await run({ search: { ...search, results: results.slice(0, 39) } });
+  assert.equal(complete.items[0].messages.length, 39);
+  assert.equal(complete.meta.stale, false);
+});
+
+test('history and cache respect both window boundaries before dedupe and never mask newer daemon text', async t => {
+  const { run } = fixture(t);
+  const startMs = (ts - 3600) * 1000 + 250;
+  const history = [
+    { timestamp: startMs - 1, server_id: 1, content: 'expired' },
+    { timestamp: startMs, server_id: 1, content: 'boundary' },
+    { server_id: 2, content: 'undated' },
+    { timestamp: ts * 1000 + 1, server_id: 3, content: 'future' },
+  ];
+  const cache = [
+    { timestamp: ts - 3600, content: 'expired' },
+    { occurredAt: new Date((ts - 30) * 1000).toISOString(), content: 'cached' },
+    { timestamp: ts + 1, content: 'future' },
+  ];
+  const result = await run({ history, cache, startMs,
+    search: { meta, results: [row, { ...row, timestamp: ts - 3600, content: 'expired' }] },
+  });
+  const messages = result.items[0].messages;
+  assert.deepEqual(messages.map(m => m.text), ['boundary', 'cached', 'latest']);
+  assert.equal(messages[0].occurredAt, new Date(startMs).toISOString());
+  assert.equal(result.meta.undatedMessages, 1);
+});
+
+test('an optional FTS failure cannot discard independent history or prevent the bounded daemon fallback', async t => {
+  const { run } = fixture(t);
+  const history = [{ ...row, timestamp: ts - 400, content: 'native' }];
+  const fail = async () => { throw new Error('private diagnostic'); };
+  for (const ftsFallback of [{ querySessionBatch: fail }, { querySessionMessages: fail },
+    { querySessionBatch: async () => [{ ok: true, messages: [row] }, { ok: true, messages: [] }] }]) {
+    const result = await run({ history, ftsFallback });
+    assert.deepEqual(result.items[0].messages.map(m => m.text), ['native', 'latest']);
+    assert.equal(result.meta.ftsFailureCount, 1);
+    assert.equal(result.meta.daemonSearch.recoveredMessages, 1);
+    assert.equal(result.meta.stale, true);
+    assert.doesNotMatch(JSON.stringify(result.meta), /private diagnostic/);
+  }
+});
+
+test('a sessions error with an empty list is never a successful empty channel', async t => {
+  const { run } = fixture(t);
+  await assert.rejects(run({ execJson: async () => ({ sessions: [], error: 'unavailable' }) }),
+    /wx sessions/);
 });
