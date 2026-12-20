@@ -68,3 +68,24 @@ test('命令行保持有效的退出码，异常值统一为 1', () => {
   assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 3 }), 3);
   assert.equal(resolveCliExitCode({ status: 'ok', exitCode: 256 }), 1);
 });
+
+test('日程补偿默认只读，本机实写禁止指定时钟或自定义端点', async t => {
+  const calls = [];
+  const server = createServer((req, res) => {
+    calls.push(req.url);
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.url === '/health'
+      ? { status: 'ok', ontologyRelease: 'a'.repeat(64) } : { items: [] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const opts = { job: 'event-clock', personalToken: 'test', personalGatewayUrl: 'http://127.0.0.1:' + server.address().port };
+  const plan = await runLifeAutomation({ ...opts, mode: 'dry-run' });
+  assert.equal(plan.completed, 0);
+  assert.deepEqual(calls, ['/health', '/ontology/query', '/health']);
+  await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply' }), /本机/);
+  await assert.rejects(runLifeAutomation({ ...opts, mode: 'apply', personalGatewayUrl: 'http://127.0.0.1:4781',
+    nowIso: '2099-01-01T00:00:00Z' }), /实时时钟/);
+  assert.equal(calls.length, 3);
+});

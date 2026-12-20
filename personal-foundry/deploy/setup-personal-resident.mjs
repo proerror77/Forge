@@ -224,7 +224,7 @@ fi
 `;
 }
 
-function buildScheduledLaunchdPlist({ label, runnerPath, args, intervals, startIntervalSeconds, homeDir, logsDir, logFile, nodeBin }) {
+export function buildScheduledLaunchdPlist({ label, runnerPath, args, intervals, startIntervalSeconds, homeDir, logsDir, logFile, nodeBin }) {
   const home = homedir();
   const pathEnv = [
     dirname(nodeBin),
@@ -496,8 +496,8 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     },
   });
 
-  // Rule 8: Past confirmed Event -> AutoCompletePastConfirmedEventWorkflow
-  const autoCompleteEventWf = await ensureWorkflow({
+  // 保留工作流供复核。现有停留规则须由独立冻结事务退役，不在安装时改写游标。
+  await ensureWorkflow({
     name: 'AutoCompletePastConfirmedEventWorkflow',
     description: '当 confirmed 活动超过结束时间（含宽限期）时自动转为 completed，不修改未来或进行中活动',
     targetType: 'Event',
@@ -513,18 +513,6 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
       },
     ],
   });
-  const pastEventAutoCompleteRule = await ensureRule({
-    name: 'ConfirmedEventAutoCompleteRule',
-    spec: {
-      process: {
-        type: 'EventStatusLog',
-        to: 'confirmed',
-        dwellSeconds: 3600,
-      },
-      workflow: autoCompleteEventWf.id,
-    },
-  });
-
   // Rule 9: Stale todo Task dwell (14d) -> native Machinery backlog decay notification
   const staleTaskReviewRule = await ensureRule({
     name: 'TaskTodoStaleReviewNotifyRule',
@@ -566,7 +554,6 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
       { name: proposedEventDwellRule.name, id: proposedEventDwellRule.id, mode: 'notify' },
       { name: subPayFailDwellRule.name, id: subPayFailDwellRule.id, mode: 'notify' },
       { name: subCancelDwellRule.name, id: subCancelDwellRule.id, mode: 'notify' },
-      { name: pastEventAutoCompleteRule.name, id: pastEventAutoCompleteRule.id, workflowId: autoCompleteEventWf.id },
       { name: staleTaskReviewRule.name, id: staleTaskReviewRule.id, mode: 'notify' },
     ],
   };
@@ -721,6 +708,7 @@ async function main() {
   await copyFile(join(personalFoundryDir, 'sync', 'personal-pipeline-ingest.mjs'), join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), join(runtimeSyncDir, 'wechat-fts-fallback.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'event-clock.mjs'), join(runtimeSyncDir, 'event-clock.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
   await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
