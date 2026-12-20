@@ -909,20 +909,27 @@ async function loadDaemonSearchOwner(options = {}) {
   return ownerNames.size ? { username, ownerNames, ambiguous, ftsDbPath, contactDbPath } : null;
 }
 
-function isDaemonReadableText(row) {
+function isDaemonReadableText(row, personalDm) {
   if (typeof row.content !== 'string' || !row.content.trim()) return false;
   if (row.type_code === 1) return true;
   // Only the index's readable title/link, never serialized app-message payloads.
   if (row.type_code !== 49 || row.type_id !== 'appmsg') return false;
-  const value = row.content.trim();
-  return !/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]|<[^>]*>|&lt;|^\{|^\[\s*[{"\[]|^data:|[a-z0-9+/]{160,}={0,2}/i.test(value);
+  const unsafe = /[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]|<[^>]*>|&lt;|^\{|^\[\s*[{"\[]|^data:|[a-z0-9+/]{160,}={0,2}/i;
+  if (!personalDm || !row.content.includes('\u0008')) return !unsafe.test(row.content.trim());
+  // The search index can separate a title and optional detail with one U+0008.
+  // Validate the fields and the joined form, but retain the exact indexed text
+  // for identity and overlap with the local FTS result.
+  const fields = row.content.split('\u0008');
+  if (fields.length !== 2 || !fields[0].trim()) return false;
+  return [...fields, fields.join('')].every(field =>
+    !/[\x0b\x0c\x7f-\x9f]/.test(field) && !unsafe.test(field.trim()));
 }
 
-function daemonTextMessages(rows, { user, isGroup, cutoffTs, endTs, owner, stats }) {
+function daemonTextMessages(rows, { user, isGroup, personalDm, cutoffTs, endTs, owner, stats }) {
   const messages = [];
   for (const row of rows) {
     if (row?.username !== user || row.source !== 'message_fts' || row.fromSessionSummary ||
-        row.previewOnly || !isDaemonReadableText(row) || !Number.isSafeInteger(row.timestamp) ||
+        row.previewOnly || !isDaemonReadableText(row, personalDm && !isGroup) || !Number.isSafeInteger(row.timestamp) ||
         row.timestamp < cutoffTs || row.timestamp > endTs) continue;
     const sender = typeof row.sender === 'string' ? row.sender.trim() : '';
     const peer = !isGroup && sender === String(row.chat ?? '').trim();
@@ -1521,7 +1528,7 @@ export async function collectWechatChannel({
         trace?.('search', rows);
         const additions = daemonTextMessages(rows, {
           user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs: Math.ceil(startMs / 1000), endTs,
-          owner: daemonOwner, stats: daemonSearch,
+          owner: daemonOwner, stats: daemonSearch, personalDm: history.checkWindow,
         });
         trace?.('searchAccepted', additions);
         const merge = history.checkWindow ? mergePersonalWindow : mergeDaemonText;

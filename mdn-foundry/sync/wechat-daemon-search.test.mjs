@@ -307,3 +307,47 @@ test('no proactive search for mixed, group or unverifiable owner, no trace for m
   assert.equal(result.items[0].messages.length, 1);
   assert.equal(result.meta.stale, true);
 });
+
+test('personal search preserves one indexed app-message separator and deduplicates the cache', async t => {
+  const { run } = fixture(t);
+  const title = { ...row, type_code: 49, type_id: 'appmsg', content: '行程\u0008', timestamp: ts - 3 };
+  const detail = { ...title, content: '文档\u0008摘要\n第二行', timestamp: ts - 1, sender: 'Self' };
+  const options = { overrides: personal, history: [row], search: { meta, results: [detail, title] } };
+  const trace = [];
+  const recovered = await run({ ...options, onWechatTrace: e => trace.push(e) });
+  assert.deepEqual(recovered.items[0].messages.map(m => m.text), [title.content, detail.content, 'latest']);
+  assert.deepEqual(recovered.items[0].messages.map(m => m.direction), ['inbound', 'outbound', 'inbound']);
+  assert.equal(trace.filter(e => e.stage === 'searchAccepted').length, 2);
+  const cache = [{ ...title, id: 'fts:1', direction: 'inbound' }, { ...detail, id: 'fts:2', is_self: true }];
+  const both = await run({ ...options, cache });
+  assert.deepEqual(both.items[0].messages.map(m => m.text), [title.content, detail.content, 'latest']);
+  assert.deepEqual(both.items[0].messages.slice(0, 2).map(m => m.id), ['fts:1', 'fts:2']);
+  assert.equal(both.meta.daemonSearch.recoveredMessages, 0);
+});
+
+test('personal search rejects serialized app-message fields and payloads split across the separator', async t => {
+  const { run } = fixture(t);
+  const bad = [
+    '\u0008detail', '   \u0008detail', 'title\u0008\u0008', 'a\u0008b\u0008c',
+    'title\u0008<msg>bad</msg>', 'title\u0008 {"raw":1}', 'title\u0008 [{"raw":1}]',
+    'title\u0008data:text/plain,raw', 'title\u0008a\u0001b', 'title\u0008\ufffd', 'title\u0008\u000b',
+    'title\u0008a\u007fb', 'title\u0008&lt;msg&gt;', 'title\u0008' + 'a'.repeat(160),
+    'da\u0008ta:text/plain,raw', '&l\u0008t;msg&gt;', '<ms\u0008g>', 'a'.repeat(80) + '\u0008' + 'a'.repeat(80),
+  ];
+  const results = bad.map(content => ({ ...row, type_code: 49, type_id: 'appmsg', content }));
+  results.push({ ...row, type_code: 49, type_id: 'card', content: 'title\u0008detail' });
+  const result = await run({ overrides: personal, search: { meta, results: [...results, row] } });
+  assert.deepEqual(result.items[0].messages.map(m => m.text), ['latest']);
+});
+
+test('app-message separator stays rejected outside an explicitly personal direct chat', async t => {
+  const { run, calls } = fixture(t);
+  for (const [user, scope] of [['peer', 'mixed'], ['peer', null], ['room@chatroom', 'personal']]) {
+    const base = { ...row, username: user };
+    const results = [base, { ...base, type_code: 49, type_id: 'appmsg', content: 'title\u0008detail' }];
+    const overrides = scope ? { ['wx:' + user]: { wechatScope: scope } } : {};
+    const result = await run({ user, overrides, search: { meta, results } });
+    assert.deepEqual(result.items[0].messages.map(m => m.text), ['latest']);
+  }
+  assert.equal(calls.length, 3);
+});
