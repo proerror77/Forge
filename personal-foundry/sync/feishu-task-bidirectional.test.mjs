@@ -929,11 +929,18 @@ if (args[0] === 'task' && args[1] === '+create') {
       revision: 1,
       properties: { id: 'task-wechat-lawyer', title: '再次联系律师确认进展', status: 'todo', isOpen: true },
     };
-    const syncCreateRow = {
-      ref: { type: 'ExternalSyncRecord', id: 'psync-tsknew-1' },
-      revision: 1,
-      properties: { status: 'queued', connector: 'feishu_task', operation: 'task_create', payloadJson: '{}' },
-    };
+    let syncCreateRow;
+    await reg.handlers.get('RequestSelfSyncImpl')({
+      syncRecordId: 'psync-tsknew-1', connector: 'feishu_task', operation: 'task_create',
+      title: '测试个人任务', targetSummary: '测试', task: taskRow.ref,
+      payloadJson: records.get('psync-tsknew-1').payloadJson,
+    }, {
+      edit: (_, apply) => apply({
+        read: async ref => ref.type === 'Task' ? taskRow : syncCreateRow,
+        queryAll: async () => [], follow: async () => [], readLinks: async () => [], link: async () => {},
+        create: async (ref, properties) => { syncCreateRow = { ref, properties, revision: 1 }; },
+      }),
+    });
     const edits = [];
     await receiptImpl(receiptActions[0].input, {
       async edit(_ref, fn) {
@@ -958,7 +965,7 @@ if (args[0] === 'task' && args[1] === '+create') {
       properties: { status: 'queued', connector: 'feishu_task', operation: 'task_complete', payloadJson: '{}' },
     };
     const doneEdits = [];
-    await receiptImpl(receiptActions[1].input, {
+    await assert.rejects(receiptImpl(receiptActions[1].input, {
       async edit(_ref, fn) {
         return fn({
           async read() { return syncDoneRow; },
@@ -966,8 +973,8 @@ if (args[0] === 'task' && args[1] === '+create') {
           async edit(ref, _rev, patch) { doneEdits.push({ ref, patch }); },
         });
       },
-    });
-    assert.equal(doneEdits.some(e => e.ref.type === 'Task'), false, 'task_complete receipt must not overwrite dropped task status');
+    }), /Personal source changed/);
+    assert.equal(doneEdits.length, 0, 'task_complete receipt must not overwrite dropped task status');
     assert.equal(taskRow.properties.status, 'dropped');
   } finally {
     server.close();

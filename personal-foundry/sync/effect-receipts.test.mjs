@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
 import { register } from '../implementation.mjs';
+import { buildFeishuTaskSyncRequest, planPersonalCalendarOutboundSync } from './sync-personal-life.mjs';
 
 // 测试仅使用临时命令和内存网关，禁止真实消息、网络和主机身份。
 function fixture(t, gws = false) {
@@ -44,7 +45,13 @@ else console.log(process.env.OUTPUT);
     assert.equal(url.origin, 'http://127.0.0.1:4781');
     assert.equal(options.redirect, 'error');
     options.signal.throwIfAborted();
-    if (url.pathname === '/ontology/query') return Response.json({ items: [record] });
+    if (url.pathname === '/ontology/query') {
+      const { query } = JSON.parse(options.body);
+      if (!query.from) return Response.json({ items: [record] });
+      assert.deepEqual(query.from.object, record.ref);
+      assert.equal(query.from.link, query.type.toLowerCase());
+      return Response.json({ items: query.type === client.source.ref.type ? [client.source] : [] });
+    }
     assert.equal(url.pathname, '/ontology/actions');
     const action = JSON.parse(options.body);
     assert.equal(action.action, 'RecordExternalSyncReceipt');
@@ -180,4 +187,155 @@ test('个人日历保护拒绝无权访问的日历，保留原日历核验', as
   await assert.rejects(c.run(), /DELIVERY_UNKNOWN/);
   assert.equal(c.calls(), 1);
   assert.equal(c.record.properties.status, 'failed');
+});
+
+function boundQueue(t, source) {
+  const c = fixture(t);
+  c.source = source;
+  const { handlers } = register();
+  const records = [];
+  const changes = [];
+  const graph = {
+    read: async ref => ref.type === source.ref.type ? source : records.find(r => r.ref.id === ref.id),
+    follow: async (ref, link) => link === 'externalSyncRecords' ? records :
+      (link === source.ref.type.toLowerCase() ? [source] : []),
+    queryAll: async ({ where }) => records.filter(r => r.ref.id === where.id),
+    create: async (ref, properties) => {
+      Object.assign(c.record, { ref, properties });
+      records.push(c.record);
+    },
+    readLinks: async () => [],
+    link: async () => {},
+    edit: async (ref, revision, patch) => { changes.push({ ref, revision, patch }); },
+  };
+  const context = {
+    edit: (_, apply) => apply(graph),
+    deferEffect: ({ payload }) => {
+      payload.callback.homeDir = c.dir;
+      payload.callback.gatewayUrl = 'http://127.0.0.1:4781';
+      Object.assign(c.payload, payload);
+    },
+  };
+  return Object.assign(c, {
+    records, changes,
+    queue: req => handlers.get('RequestSelfSyncImpl')(req.input, context),
+    commit: input => handlers.get('RecordExternalSyncReceiptImpl')(input, context),
+  });
+}
+
+function personalCalendar(t) {
+  const c = boundQueue(t, {
+    ref: { type: 'Event', id: 'event-1' }, revision: 7,
+    properties: {
+      status: 'confirmed', title: '个人计划', accessScope: 'PRIVATE', timeStatus: 'confirmed',
+      calendarSyncState: 'pending', sourceChannel: 'manual',
+      window: { startAt: '2026-12-21T10:00:00Z', endAt: '2026-12-21T11:00:00Z' },
+    },
+  });
+  c.plan = () => planPersonalCalendarOutboundSync({
+    events: [c.source], nowDate: new Date('2026-12-19T01:00:00Z'),
+  }).creates[0].req;
+  c.move = () => {
+    c.source.revision++;
+    c.source.properties.window = { startAt: '2026-12-23T10:00:00Z', endAt: '2026-12-23T11:00:00Z' };
+  };
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { event_id: 'remote-calendar' } });
+  return c;
+}
+
+test('普通日历投影成功、回调 503、用户改期后新计划不能重发，旧回执不能写入', async t => {
+  const c = personalCalendar(t);
+  const original = c.plan();
+  await c.queue(original);
+  c.offline = true;
+  await assert.rejects(c.run(), { retryable: true });
+  const receipt = c.writes[0].input;
+  assert.equal(receipt.externalResourceId, 'remote-calendar');
+  c.move();
+  const next = c.plan();
+  assert.notEqual(next.input.syncRecordId, original.input.syncRecordId);
+  await assert.rejects(c.queue(next), /unresolved/);
+  c.offline = false;
+  await assert.rejects(c.run(), /Personal source changed/);
+  await assert.rejects(c.commit(receipt), /Personal source changed/);
+  assert.equal(c.record.properties.status, 'queued');
+  assert.equal(c.source.properties.calendarSyncState, 'pending');
+  assert.equal(c.calls(), 1);
+  assert.equal(c.writes.length, 1);
+  assert.equal(c.records.length, 1);
+  assert.equal(c.changes.length, 0);
+  const dir = join(c.dir, 'effect-receipts-v2');
+  const saved = readdirSync(dir).find(name => name.endsWith('.receipt'));
+  assert.equal(JSON.parse(readFileSync(join(dir, saved))).receipt.externalResourceId, 'remote-calendar');
+});
+
+test('缺少新协议的普通日历旧单在改期、崩溃或失败后不能重复创建', async t => {
+  const c = personalCalendar(t);
+  const original = c.plan();
+  c.move();
+  c.records.push({
+    ref: { type: 'ExternalSyncRecord', id: 'legacy' },
+    properties: { operation: 'calendar_create', connector: 'feishu_calendar', status: 'queued', payloadJson: original.input.payloadJson },
+  });
+  for (const status of ['queued', 'failed', 'pending_approval', 'approved']) {
+    c.records[0].properties.status = status;
+    await assert.rejects(c.queue(c.plan()), /unresolved/);
+  }
+  assert.equal(c.records.length, 1);
+  assert.equal(c.calls(), 0);
+});
+
+test('发送前复核日程链接、修订和时间窗，任何一项变化都阻止执行', async t => {
+  const c = personalCalendar(t);
+  await c.queue(c.plan());
+  c.source.revision++;
+  await assert.rejects(c.run(), /Personal source changed/);
+  c.source.revision--;
+  c.source.ref.id = 'different-id';
+  await assert.rejects(c.run(), /Personal source changed/);
+  c.source.ref.id = 'event-1';
+  c.source.properties.window.endAt = '2026-12-21T13:00:00Z';
+  await assert.rejects(c.run(), /Personal source changed/);
+  assert.equal(c.calls(), 0);
+  assert.equal(c.writes.length, 0);
+});
+
+test('关联未漂移的日程仅补交一次回执并使用原业务修订', async t => {
+  const c = personalCalendar(t);
+  await c.queue(c.plan());
+  c.offline = true;
+  await assert.rejects(c.run(), { retryable: true });
+  await c.commit(c.writes[0].input);
+  const event = c.changes.find(row => row.ref.type === 'Event');
+  assert.equal(event.revision, 7);
+  assert.equal(event.patch.externalCalendarEventId, 'remote-calendar');
+  assert.equal(event.patch.calendarSyncState, 'synced');
+  c.offline = false;
+  assert.equal(await c.run(), 'completed');
+  assert.equal(c.calls(), 1);
+});
+
+test('任务重新打开后不得用旧 task_complete 回执写成 done', async t => {
+  const c = boundQueue(t, {
+    ref: { type: 'Task', id: 'task-1' }, revision: 3,
+    properties: {
+      title: '个人任务', status: 'done', isOpen: false,
+      externalTaskId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    },
+  });
+  await c.queue(buildFeishuTaskSyncRequest({
+    ...c.source.properties, id: c.source.ref.id, revision: c.source.revision,
+  }, 'task_complete'));
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { status: 'done' } });
+  c.offline = true;
+  await assert.rejects(c.run(), { retryable: true });
+  c.source.revision++;
+  c.source.properties.isOpen = true;
+  c.source.properties.status = 'todo';
+  c.offline = false;
+  await assert.rejects(c.run(), /Personal source changed/);
+  await assert.rejects(c.commit(c.writes[0].input), /Personal source changed/);
+  assert.equal(c.changes.length, 0);
+  assert.equal(c.calls(), 1);
+  assert.equal(c.source.properties.status, 'todo');
 });

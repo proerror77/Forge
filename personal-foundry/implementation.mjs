@@ -297,6 +297,7 @@ function parseAndValidateExternalPayload(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('payloadJson 必须为 JSON 对象');
   }
+  if (Object.hasOwn(parsed, '_personalSources')) throw new Error('Reserved personal source metadata');
   const hasExternalAttendees =
     (Array.isArray(parsed.attendeeIds) && parsed.attendeeIds.length > 0) ||
     (Array.isArray(parsed.attendees) && parsed.attendees.length > 0);
@@ -2339,6 +2340,71 @@ function markEventExternalSyncedImpl(
 // 4. Supporting External Sync & Governance Actions (Foundry Outbox Effects)
 // ===========================================================================
 
+// 排单时固化原业务对象。快照仅在本体与执行器之间传递，不作为提供方参数。
+class PersonalSourceDrift extends Error {
+  constructor() {
+    super('Personal source changed. Reconcile without sending or applying the old receipt');
+    this.name = 'PersonalSourceDrift';
+  }
+}
+
+function sourcePin(row) {
+  const { ref, revision, properties: p } = row;
+  if (!ref?.id || !Number.isSafeInteger(revision) || revision < 1 ||
+      !['Event', 'Task'].includes(ref.type) || !p) throw new PersonalSourceDrift();
+  const fields = ref.type === 'Event'
+    ? [p.timeStatus, p.window?.startAt, p.window?.endAt, p.calendarProvider, p.externalCalendarEventId, p.calendarSyncState]
+    : [p.isOpen, p.externalTaskId, p.dueAt, p.completedAt];
+  const digest = sha256Short(JSON.stringify([p.status, p.accessScope, p.title, ...fields]), 64);
+  return { type: ref.type, id: ref.id, revision, digest };
+}
+
+function protectSourcePins(operation, args, event, task) {
+  if (event && (operation === 'calendar_create' || operation === 'calendar_invite')) {
+    const p = event.properties;
+    if (p.externalCalendarEventId || EVENT_TERMINAL.has(p.status) ||
+        Date.parse(p.window?.startAt) !== Date.parse(args.startAt ?? args.start) ||
+        Date.parse(p.window?.endAt) !== Date.parse(args.endAt ?? args.end)) throw new PersonalSourceDrift();
+  }
+  if (task && operation === 'task_complete' &&
+      (task.properties.status !== 'done' || task.properties.isOpen === true ||
+       (task.properties.externalTaskId && task.properties.externalTaskId !== args.taskId))) throw new PersonalSourceDrift();
+  const pins = [event, task].filter(Boolean).map(sourcePin);
+  if (pins.length) args._personalSources = pins;
+}
+
+async function verifySourceLinks(args, follow) {
+  const sources = [];
+  for (const [link, type] of [['event', 'Event'], ['task', 'Task']]) {
+    const rows = await follow(link, type);
+    if (!Array.isArray(rows) || rows.length > 1 || (rows.length && rows[0].ref?.type !== type)) {
+      throw new PersonalSourceDrift();
+    }
+    sources.push(rows[0]);
+  }
+  if (!isDeepStrictEqual(args._personalSources ?? [], sources.filter(Boolean).map(sourcePin))) {
+    throw new PersonalSourceDrift();
+  }
+  return sources;
+}
+
+async function rejectUnresolvedCreates(graph, linkedRef, connector, operation, guarded) {
+  const creates = ['calendar_create', 'calendar_invite', 'task_create'];
+  const syncs = await graph.follow(linkedRef, 'externalSyncRecords');
+  for (const { properties: p } of syncs) {
+    if (p.connector !== connector) continue;
+    if (p.status === 'failed' && p.errorMessage === unknownDelivery) {
+      throw new Error('Reconcile the previous unknown delivery before creating another');
+    }
+    // 改期会生成新的 syncRecordId。原单可能已经送达，只是未回执。
+    if ((creates.includes(operation) && creates.includes(p.operation) &&
+         ['queued', 'pending_approval', 'approved', 'failed'].includes(p.status)) ||
+        (guarded && p.status === 'queued')) {
+      throw new Error('Another create or guarded calendar action is unresolved');
+    }
+  }
+}
+
 function requestSelfSyncImpl(
   {
     syncRecordId,
@@ -2380,20 +2446,13 @@ function requestSelfSyncImpl(
         Date.parse(p.window?.startAt)!==Date.parse(parsedPayload.startAt)||
         Date.parse(p.window?.endAt)!==Date.parse(parsedPayload.endAt)))throw new Error('Guarded create differs from the personal Event');
     }
-    if (task) await graph.read(task);
+    const linkedTask = task ? await graph.read(task) : null;
     const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
     if (prior) return recRef;
     for (const linkedRef of [event, task].filter(Boolean)) {
-      const syncs = await graph.follow(linkedRef, 'externalSyncRecords');
-      if (syncs.some(({ properties: p }) => p.connector === connector && p.status === 'failed' &&
-          p.errorMessage === unknownDelivery)) {
-        throw new Error('Reconcile the previous unknown delivery before creating another');
-      }
-      if (parsedPayload.guard === 'shared-private-calendar-v1' &&
-          syncs.some(x => x.properties.connector === 'feishu_calendar' && x.properties.status === 'queued')) {
-        throw new Error('Another calendar action is already pending');
-      }
+      await rejectUnresolvedCreates(graph, linkedRef, connector, operation, parsedPayload.guard === 'shared-private-calendar-v1');
     }
+    protectSourcePins(operation, parsedPayload, linked, linkedTask);
 
     await graph.create(
       recRef,
@@ -2469,10 +2528,14 @@ function stageExternalSyncImpl(
   const recRef = ref('ExternalSyncRecord', recId);
 
   return context.edit(recRef, async graph => {
-    if (event) await graph.read(event);
-    if (task) await graph.read(task);
+    const linked = event ? await graph.read(event) : null;
+    const linkedTask = task ? await graph.read(task) : null;
     const [prior] = await graph.queryAll({ type: 'ExternalSyncRecord', where: { id: recId } });
     if (prior) return recRef;
+    for (const linkedRef of [event, task].filter(Boolean)) {
+      await rejectUnresolvedCreates(graph, linkedRef, connector, operation, false);
+    }
+    protectSourcePins(operation, parsedPayload, linked, linkedTask);
 
     await graph.create(
       recRef,
@@ -2564,6 +2627,7 @@ function executeApprovedExternalSyncImpl({ syncRecord, expectedRevision }, conte
       throw new Error('外部动作单尚未获批准（须为 approved 状态）');
     }
     const parsedPayload = JSON.parse(row.properties.payloadJson);
+    await verifySourceLinks(parsedPayload, link => graph.follow(syncRecord, link));
     const effectHandler = resolveEffectHandlerName(row.properties.connector);
 
     await graph.edit(syncRecord, expectedRevision, withUpdatedAt({ status: 'queued' }, context));
@@ -2595,6 +2659,7 @@ function recordExternalSyncReceiptImpl(
     const syncPayload=JSON.parse(row.properties.payloadJson || '{}');
     if (row.properties.status !== 'queued' && !(syncPayload.guard==='shared-private-calendar-v1'&&
       row.properties.status==='failed'&&outcome==='dispatched')) return syncRecord;
+    const [linkedEvent, linkedTask] = await verifySourceLinks(syncPayload, link => graph.follow(syncRecord, link));
     const ts = nowIso(context);
     await graph.edit(
       syncRecord,
@@ -2611,7 +2676,6 @@ function recordExternalSyncReceiptImpl(
       ),
     );
 
-    const [linkedEvent] = await graph.follow(syncRecord, 'event');
     if (linkedEvent && outcome === 'dispatched') {
       const op = row.properties.operation;
       const provider = row.properties.connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
@@ -2653,7 +2717,6 @@ function recordExternalSyncReceiptImpl(
       }
     }
 
-    const [linkedTask] = await graph.follow(syncRecord, 'task');
     if (linkedTask && outcome === 'dispatched') {
       const op = row.properties.operation;
       if (op === 'task_create' && externalResourceId) {
@@ -3746,11 +3809,21 @@ function receiptChannel(payload) {
         !Number.isSafeInteger(row.revision) || row.revision < 1 || !p ||
         p.operation !== operation || p.connector !== connector || p.governanceTier !== governanceTier ||
         !isDeepStrictEqual(JSON.parse(p.payloadJson), args)) throw new Error('External sync identity mismatch');
+    if (p.status === 'queued' && args._personalSources) {
+      await verifySourceLinks(args, async (link, type) => {
+        const page = await post('/ontology/query', {
+          query: { type, from: { object: row.ref, link }, limit: 2 },
+        }, signal);
+        if (page.cursor) throw new PersonalSourceDrift();
+        return page.items;
+      });
+    }
     return row;
   }
   async function settle(row, receipt) {
     // 传输取消不应阻止业务回执。仅对已经取得的结果补交，绝不重新请求提供方。
     const signal = AbortSignal.timeout(7000);
+    if (row.properties.status === 'queued' && args._personalSources) row = await read(signal);
     if (row.properties.status === 'queued') {
       const revision = row.revision;
       await post('/ontology/actions', {
@@ -3809,7 +3882,8 @@ async function deliverOnce(payload, key, signal, send) {
   let row;
   try {
     row = await channel.read(signal ? AbortSignal.any([deadline, signal]) : deadline);
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonalSourceDrift) throw error;
     signal?.throwIfAborted();
     throw Object.assign(new Error('Personal receipt preflight failed'), { retryable: true });
   }
@@ -3832,7 +3906,8 @@ async function deliverOnce(payload, key, signal, send) {
   }
   try {
     await channel.settle(row, receipt);
-  } catch {
+  } catch (error) {
+    if (error instanceof PersonalSourceDrift) throw error;
     // 只有回执可重试。持久占位确保租约回收或进程重启也不会再次发出命令。
     throw Object.assign(new Error('Personal receipt pending reconciliation'), { retryable: true });
   }
