@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { score } from './bridge.mjs';
+import { replayCorrection, verifyReconciliation } from './correction.mjs';
 import { fixture, prepare, save, sha, tracks, train } from './train.mjs';
 import { seed, transition } from './native-fixture.mjs';
 
@@ -250,7 +251,7 @@ try {
   while (await capabilities.effects.runOne()) effectsDrained++;
   assert.equal(effectsDrained, 3);
   const sync = await syncDownstreamOutcomes({ gatewayUrl: sandboxBase, token: sandboxToken });
-  assert.equal(sync.recordedCount, 0);
+  const reconciliation = verifyReconciliation(sync);
   const { items } = await gwOk('/ontology/services/list_compute_outcomes', { limit: 100 });
   assert.equal(items.length, 3);
   const outcomes = [];
@@ -287,11 +288,17 @@ try {
   const adapterDigest = save(candidateFile, candidate);
   assert.notEqual(adapterDigest, receipts[0].adapterDigest);
   assert.deepEqual(JSON.parse(readFileSync(candidateFile)), candidate);
+  const correctionCheck = replayCorrection({
+    fixtureDir, slot: configForScore.slot, original: receipts[0], adapterDigest, datasetDigest,
+    correction, holdout: data.holdout,
+  });
+  assert.equal(correctionCheck.decision, 'blocked_correction');
+  assert.deepEqual(correctionCheck.holdout, { correct: 4, total: 4 });
   assert.equal(foundry.resolveAdapter({ ...scope, task: 'intake' }).adapterDigest, receipts[0].adapterDigest);
   const result = {
-    candidate: { published: false, datasetDigest, adapterDigest, outcomeId: source.id, evaluation },
+    candidate: { published: false, correctionCheck, datasetDigest, adapterDigest, outcomeId: source.id, evaluation },
     synthetic: true, customerGrade: false, version: model.document.version, releaseDigest, engineDigest,
-    artifactId: artifact.id, receipts, effectsDrained, outcomes, duplicates: sync.recordedCount,
+    artifactId: artifact.id, receipts, effectsDrained, outcomes, reconciliation, duplicates: sync.recordedCount,
   };
   save(join(fixtureDir, 'result.json'), result);
   console.log(JSON.stringify({ version: result.version, labels, releaseDigest, effectsDrained }));
