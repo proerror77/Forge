@@ -21,9 +21,10 @@ function fixture(t, gws = false) {
     rmSync(dir, { recursive: true, force: true });
   });
   writeFileSync(join(dir, gws ? 'python3' : 'lark-cli'), `#!${process.execPath}
-require('node:fs').appendFileSync(${JSON.stringify(log)}, '1');
+const read = process.argv.slice(2, 5).join(' ') === 'task tasks get';
+require('node:fs').appendFileSync(${JSON.stringify(log)}, read ? 'R' : 'W');
 if (process.env.SLOW) setTimeout(() => {}, 10000);
-else console.log(process.env.OUTPUT);
+else console.log(read ? process.env.READBACK : process.env.OUTPUT);
 `, { mode: 0o700 });
   const operation = gws ? 'drive_create_folder' : 'self_notify';
   const connector = gws ? 'gws_drive' : 'feishu_im';
@@ -38,6 +39,7 @@ else console.log(process.env.OUTPUT);
   };
   const client = {
     payload, record, dir, writes: [], calls: () => existsSync(log) ? readFileSync(log, 'utf8').length : 0,
+    operations: () => readFileSync(log, 'utf8'),
     run: (signal, idempotencyKey = 'effect-1') => register().effects
       .get(gws ? 'GwsConnectorEffectV2' : 'FeishuConnectorEffectV2')(payload, { signal, idempotencyKey }),
   };
@@ -349,7 +351,7 @@ test('任务重新打开后不得用旧 task_complete 回执写成 done', async 
   await c.queue(buildFeishuTaskSyncRequest({
     ...c.source.properties, id: c.source.ref.id, revision: c.source.revision,
   }, 'task_complete'));
-  process.env.OUTPUT = JSON.stringify({ ok: true, data: { status: 'done' } });
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { guid: c.source.properties.externalTaskId, status: 'done' } });
   c.offline = true;
   await assert.rejects(c.run(), { retryable: true });
   c.source.revision++;
@@ -629,3 +631,112 @@ for (const descriptionOnly of [false, true]) {
     assert.equal(c.calls(), 0);
   });
 }
+
+const expectedTask = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeee0001';
+const otherTask = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeee0002';
+
+async function queuedTransition(t, operation) {
+  const complete = operation === 'task_complete';
+  const source = {
+    ref: { type: 'Task', id: 'local-task' }, revision: 7,
+    properties: { title: '个人任务', status: complete ? 'done' : 'todo', isOpen: !complete,
+      externalTaskId: expectedTask, accessScope: 'PRIVATE' },
+  };
+  const c = boundQueue(t, source);
+  const request = complete
+    ? buildFeishuTaskSyncRequest({ ...source.properties, id: source.ref.id, revision: source.revision }, operation)
+    : { input: { syncRecordId: 'reopen', title: '重新打开', connector: 'feishu_task', operation,
+      task: source.ref, targetSummary: '个人任务', payloadJson: JSON.stringify({ taskId: expectedTask }) } };
+  await c.queue(request);
+  return c;
+}
+
+for (const operation of ['task_complete', 'task_reopen']) {
+  const status = operation === 'task_complete' ? 'done' : 'todo';
+  const wrong = status === 'done' ? 'todo' : 'done';
+  test(`${operation} 回执只允许原 GUID，重复提交不写第二次`, async t => {
+    const c = await queuedTransition(t, operation);
+    const receipt = { syncRecord: c.record.ref, expectedRevision: 1, outcome: 'dispatched', externalResourceId: expectedTask };
+    for (const externalResourceId of [otherTask, undefined, '', 't104121']) {
+      await assert.rejects(c.commit({ ...receipt, externalResourceId }), /Personal source changed/);
+    }
+    assert.equal(c.changes.length, 0);
+    await c.commit(receipt);
+    assert.equal(c.changes.length, 1);
+    Object.assign(c.record.properties, c.changes[0].patch);
+    await c.commit(receipt);
+    await assert.rejects(c.commit({ ...receipt, externalResourceId: otherTask }), /Personal source changed/);
+    assert.equal(c.changes.length, 1);
+    assert.equal(c.record.properties.externalResourceId, expectedTask);
+  });
+
+  test(`${operation} 明确确认原 GUID 和状态，只重试提交回执`, async t => {
+    const c = await queuedTransition(t, operation);
+    process.env.OUTPUT = JSON.stringify({ ok: true, data: { task: { guid: expectedTask, status } } });
+    c.offline = true;
+    await assert.rejects(c.run(), { retryable: true });
+    c.offline = false;
+    assert.equal(await c.run(), 'completed');
+    assert.equal(await c.run(), 'completed');
+    assert.equal(c.operations(), 'W');
+    assert.equal(c.writes.length, 2);
+    assert.deepEqual(c.writes[0], c.writes[1]);
+    assert.equal(c.record.properties.externalResourceId, expectedTask);
+  });
+
+  test(`${operation} 快捷命令缺 GUID 时只读核实目标和状态`, async t => {
+    const c = await queuedTransition(t, operation);
+    process.env.OUTPUT = JSON.stringify({ ok: true, data: { status } });
+    process.env.READBACK = JSON.stringify({ ok: true, data: { task: { guid: expectedTask, status } } });
+    assert.equal(await c.run(), 'completed');
+    assert.equal(await c.run(), 'completed');
+    assert.equal(c.operations(), 'WR');
+    assert.equal(c.writes.length, 1);
+    assert.equal(c.record.properties.externalResourceId, expectedTask);
+  });
+
+  for (const [name, data, readback] of [
+    ['错误目标', { guid: otherTask, status }],
+    ['冲突目标', { guid: expectedTask, task: { guid: otherTask, status } }],
+    ['错误状态', { guid: expectedTask, status: wrong }],
+    ['状态与完成时间矛盾', { guid: expectedTask, status, completed_at: status === 'done' ? '0' : '123' }],
+    ['回读缺 GUID', { status }, { status }],
+    ['回读错误目标', { status }, { guid: otherTask, status }],
+    ['回读错误状态', { status }, { guid: expectedTask, status: wrong }],
+    ['回读缺状态', { guid: expectedTask }, { guid: expectedTask }],
+  ]) {
+    test(`${operation} ${name} 保持未知，重复领取不再次请求`, async t => {
+      const c = await queuedTransition(t, operation);
+      process.env.OUTPUT = JSON.stringify({ ok: true, data });
+      process.env.READBACK = JSON.stringify({ ok: true, data: { task: readback } });
+      await assert.rejects(c.run(), /DELIVERY_UNKNOWN/);
+      await assert.rejects(c.run(), /DELIVERY_UNKNOWN/);
+      assert.equal(c.operations(), readback ? 'WR' : 'W');
+      assert.equal(c.writes.length, 1);
+      assert.equal(c.record.properties.status, 'failed');
+      assert.equal(c.record.properties.externalResourceId, undefined);
+      assert.match(c.record.properties.errorMessage, /^DELIVERY_UNKNOWN/);
+    });
+  }
+}
+
+test('旧版可能仅回显请求的完成回执不可补交，不重发命令', async t => {
+  const c = await queuedTransition(t, 'task_complete');
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { guid: expectedTask, status: 'done' } });
+  c.offline = true;
+  await assert.rejects(c.run(), { retryable: true });
+  c.offline = false;
+  const dir = join(c.dir, 'effect-receipts-v2');
+  const file = join(dir, readdirSync(dir).find(name => name.endsWith('.receipt')));
+  const saved = JSON.parse(readFileSync(file, 'utf8'));
+  delete saved.taskConfirmed;
+  writeFileSync(file, JSON.stringify(saved));
+  await assert.rejects(c.run(), /Unverified task receipt/);
+  saved.taskConfirmed = true;
+  saved.receipt.externalResourceId = otherTask;
+  writeFileSync(file, JSON.stringify(saved));
+  await assert.rejects(c.run(), /Personal source changed/);
+  assert.equal(c.writes.length, 1);
+  assert.equal(c.record.properties.status, 'queued');
+  assert.equal(c.operations(), 'W');
+});

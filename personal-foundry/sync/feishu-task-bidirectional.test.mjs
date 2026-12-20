@@ -862,6 +862,8 @@ if (args[0] === 'task' && args[1] === '+create') {
   console.log(JSON.stringify({ ok: true, identity: 'user', data: { guid: '${GUID_OPEN_PERSONAL_1}', url: 'https://applink.feishu.cn/client/todo/detail?guid=${GUID_OPEN_PERSONAL_1}' } }));
 } else if (args[0] === 'task' && args[1] === '+complete') {
   console.log(JSON.stringify({ ok: true, identity: 'user', data: { status: 'done', completed_at: '1796830000000', already_completed: false } }));
+} else if (args[0] === 'task' && args[1] === 'tasks' && args[2] === 'get') {
+  console.log(JSON.stringify({ ok: true, data: { task: { guid: '${GUID_OPEN_PERSONAL_1}', status: 'done', completed_at: '1796830000000' } } }));
 } else {
   process.exit(1);
 }
@@ -916,7 +918,9 @@ if (args[0] === 'task' && args[1] === '+create') {
     assert.equal(completeStatus, 'completed');
 
     const calls = JSON.parse(readFileSync(callsPath, 'utf8'));
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls[2], ['task', 'tasks', 'get', '--as', 'user',
+      '--params', JSON.stringify({ task_guid: GUID_OPEN_PERSONAL_1 }), '--format', 'json']);
     assert.equal(calls[0][calls[0].indexOf('--assignee') + 1], personalImpl.SELF_FEISHU_USER_ID);
     assert.equal(calls[0][calls[0].indexOf('--tasklist-id') + 1], PERSONAL_LIST_GUID);
     assert.equal(calls[1][calls[1].indexOf('--task-id') + 1], GUID_OPEN_PERSONAL_1);

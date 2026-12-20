@@ -316,6 +316,7 @@ function parseAndValidateExternalPayload(
       throw new Error('self_notify 必须提供 text 或 markdown 内容');
     }
   }
+  if (isTaskTransition(operation)) requireTaskGuid(parsed.taskId);
   if (operation === 'task_create' && parsed.assignee) {
     const allowedUser = process.env.PERSONAL_SELF_FEISHU_USER_ID || SELF_FEISHU_USER_ID;
     if (String(parsed.assignee).trim() !== allowedUser) {
@@ -2363,15 +2364,30 @@ function sourcePin(row) {
   return { type: ref.type, id: ref.id, revision, digest };
 }
 
+const isTaskTransition = operation => operation === 'task_complete' || operation === 'task_reopen';
+const taskGuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function requireTaskGuid(value) {
+  if (typeof value !== 'string' || !taskGuidPattern.test(value)) throw new PersonalSourceDrift();
+  return value.toLowerCase();
+}
+
+function verifyReceiptTarget(operation, args, resourceId) {
+  if (isTaskTransition(operation) && requireTaskGuid(resourceId) !== requireTaskGuid(args.taskId)) {
+    throw new PersonalSourceDrift();
+  }
+  if (['calendar_update', 'calendar_delete'].includes(operation) &&
+      (!resourceId || resourceId !== args.eventId)) throw new PersonalSourceDrift();
+}
+
 // A description can contain several imported task links. No precedence
 // between conflicting GUIDs is safe for a completion.
 function taskCompletionAnchor(p) {
   const direct = String(p.externalTaskId ?? '').trim().toLowerCase();
-  const guid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
   const embedded = /(?:feishu:\/\/task\/|\bguid=)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-f-])/gi;
   const links = new Set(Array.from(String(p.description ?? '').matchAll(embedded), m => m[1].toLowerCase()));
   const descriptionGuid = links.values().next().value ?? null;
-  if ((direct && !guid.test(direct)) || links.size > 1 || (direct && descriptionGuid && direct !== descriptionGuid) ||
+  if ((direct && !taskGuidPattern.test(direct)) || links.size > 1 || (direct && descriptionGuid && direct !== descriptionGuid) ||
       (!direct && !descriptionGuid)) throw new PersonalSourceDrift();
   return { taskId: direct || descriptionGuid, descriptionGuid };
 }
@@ -2417,10 +2433,13 @@ async function verifyDeleteOwners(event, eventId, connector, query, follow) {
 // proof that the original operation was valid against that revision.
 function verifyProjectionTarget(operation, args, event, task, connector) {
   if (args.guard === 'shared-private-calendar-v1') return;
-  if (operation === 'task_complete') {
+  if (operation === 'task_complete' || (operation === 'task_reopen' && task)) {
     const p = task?.properties;
-    if (!p || p.status !== 'done' || p.isOpen !== false || p.accessScope === 'WORK' ||
-        taskCompletionAnchor(p).taskId !== args.taskId) throw new PersonalSourceDrift();
+    const expectedState = operation === 'task_complete'
+      ? p?.status === 'done' && p.isOpen === false
+      : ['todo', 'in_progress'].includes(p?.status) && p.isOpen === true;
+    if (!expectedState || p.accessScope === 'WORK' ||
+        taskCompletionAnchor(p).taskId !== requireTaskGuid(args.taskId)) throw new PersonalSourceDrift();
   }
   if (['calendar_create', 'calendar_update', 'calendar_delete'].includes(operation)) {
     const p = event?.properties;
@@ -2453,6 +2472,7 @@ function verifyProjectionTarget(operation, args, event, task, connector) {
 // A fresh pin alone could bless an old request against a different current row.
 async function verifyPersonalPlan(operation, args, event, task, connector, scope, graph, now) {
   const plan = args._personalPlan;
+  if (operation === 'task_reopen') verifyProjectionTarget(operation, args, event, task, connector);
   const calendar = ['calendar_create', 'calendar_update', 'calendar_delete'].includes(operation);
   if (args.guard === 'shared-private-calendar-v1' || (!calendar && !['task_create', 'task_complete'].includes(operation))) {
     if (plan !== undefined) throw new PersonalSourceDrift();
@@ -2788,14 +2808,18 @@ function recordExternalSyncReceiptImpl(
   return context.edit(syncRecord, async graph => {
     const row = await graph.read(syncRecord);
     const syncPayload=JSON.parse(row.properties.payloadJson || '{}');
+    const { operation, connector } = row.properties;
+    if (outcome === 'dispatched') {
+      verifyReceiptTarget(operation, syncPayload, externalResourceId);
+      if (isTaskTransition(operation) && row.properties.status === 'dispatched') {
+        verifyReceiptTarget(operation, syncPayload, row.properties.externalResourceId);
+      }
+    }
     if (row.properties.status !== 'queued' && !(syncPayload.guard==='shared-private-calendar-v1'&&
       row.properties.status==='failed'&&outcome==='dispatched')) return syncRecord;
     const [linkedEvent, linkedTask] = await verifySourceLinks(syncPayload, link => graph.follow(syncRecord, link));
     if (outcome === 'dispatched') {
-      const { operation, connector } = row.properties;
       verifyProjectionTarget(operation, syncPayload, linkedEvent, linkedTask, connector);
-      if (['calendar_update', 'calendar_delete'].includes(operation) &&
-          (!externalResourceId || externalResourceId !== syncPayload.eventId)) throw new PersonalSourceDrift();
     }
     const ts = nowIso(context);
     await graph.edit(
@@ -3961,6 +3985,7 @@ function receiptChannel(payload) {
     return row;
   }
   async function beforeSend(signal) {
+    if (isTaskTransition(operation)) requireTaskGuid(args.taskId);
     if (args.guard === 'shared-private-calendar-v1') return;
     if (operation === 'calendar_delete') {
       if (!linkedEvent) throw new PersonalSourceDrift();
@@ -4020,6 +4045,13 @@ async function reserveDelivery(payload, key, beforeSend) {
         (saved.receipt.outcome === 'failed' && saved.receipt.errorMessage !== unknownDelivery) ||
         (saved.receipt.outcome === 'dispatched' && (typeof saved.receipt.externalResourceId !== 'string' ||
           !saved.receipt.externalResourceId.trim()))) throw new Error('Delivery identity mismatch');
+    if (saved.receipt.outcome === 'dispatched') {
+      verifyReceiptTarget(payload.operation, payload.args, saved.receipt.externalResourceId);
+      // Legacy successes could have echoed the request GUID with no provider proof.
+      if (isTaskTransition(payload.operation) && saved.taskConfirmed !== true) {
+        throw new Error('Unverified task receipt. Reconcile without sending');
+      }
+    }
     return { receipt: saved.receipt };
   };
   // Reconciliation never sends again. Check current ownership only when there
@@ -4028,7 +4060,10 @@ async function reserveDelivery(payload, key, beforeSend) {
   await beforeSend();
   try {
     store(path, { binding });
-    return { save: receipt => store(path + '.receipt', { binding, receipt }) };
+    return { save: receipt => store(path + '.receipt', {
+      binding, receipt,
+      ...(isTaskTransition(payload.operation) && receipt.outcome === 'dispatched' ? { taskConfirmed: true } : {}),
+    }) };
   } catch (e) {
     if (e.code !== 'EEXIST') throw e;
     return previous();
@@ -4060,9 +4095,7 @@ async function deliverOnce(payload, key, signal, send) {
       if (typeof resourceId !== 'string' || !resourceId.trim() || resourceId.length > 180) {
         throw new Error('Missing provider result');
       }
-      if (['calendar_update', 'calendar_delete'].includes(payload.operation) && resourceId !== payload.args.eventId) {
-        throw new Error('Provider acknowledged a different event');
-      }
+      verifyReceiptTarget(payload.operation, payload.args, resourceId);
       receipt = compact({ outcome: 'dispatched', externalResourceId: resourceId, externalUrl: url?.slice(0, 500) });
     } catch {
       // failed 描述本次执行。没有可验证的远端结果时，不声称对端未收到。
@@ -4186,6 +4219,57 @@ export function buildPersonalFeishuTaskCliArgs(operation, args = {}, { idempoten
     return ['task', '+reopen', '--as', 'user', '--task-id', String(args.taskId ?? ''), '--format', 'json'];
   }
   throw new Error(`Unsupported personal Feishu task operation: ${operation}`);
+}
+
+// Shortcuts can return only status/completed_at. If either task identity or
+// state is absent, do one read-only lookup. Never infer identity from argv.
+function taskAcknowledgement(parsed, operation, expectedGuid) {
+  if (parsed?.ok !== true || parsed.error || (parsed.code != null && Number(parsed.code) !== 0)) {
+    throw new Error('Missing positive Feishu acknowledgement');
+  }
+  const done = operation === 'task_complete';
+  let guid;
+  let confirmed = false;
+  for (const item of [parsed.data, parsed.data?.task]) {
+    if (item === undefined) continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid task acknowledgement');
+    for (const field of ['guid', 'task_guid']) {
+      if (!Object.hasOwn(item, field)) continue;
+      guid = requireTaskGuid(item[field]);
+      if (guid !== expectedGuid) throw new Error('Feishu acknowledged another task');
+    }
+    if (Object.hasOwn(item, 'status')) {
+      if (done ? item.status !== 'done' : !['todo', 'open'].includes(item.status)) {
+        throw new Error('Feishu task state mismatch');
+      }
+      confirmed = true;
+    }
+    if (Object.hasOwn(item, 'completed_at')) {
+      if (typeof item.completed_at !== 'string' && !Number.isSafeInteger(item.completed_at)) {
+        throw new Error('Malformed Feishu completion time');
+      }
+      const value = String(item.completed_at);
+      if (done ? !/^[1-9]\d{0,15}$/.test(value) : value !== '0') throw new Error('Feishu completion time mismatch');
+      confirmed = true;
+    }
+  }
+  return { guid, confirmed };
+}
+
+async function confirmTaskTransition(parsed, operation, taskId, run) {
+  const expected = requireTaskGuid(taskId);
+  let proof = taskAcknowledgement(parsed, operation, expected);
+  if (!proof.guid || !proof.confirmed) {
+    const readback = await run(['task', 'tasks', 'get', '--as', 'user',
+      '--params', JSON.stringify({ task_guid: expected }), '--format', 'json']);
+    proof = taskAcknowledgement(readback, operation, expected);
+    const task = readback.data?.task;
+    if (requireTaskGuid(task?.guid) !== expected || !proof.confirmed ||
+        (!Object.hasOwn(task, 'status') && !Object.hasOwn(task, 'completed_at'))) {
+      throw new Error('Unconfirmed Feishu task transition');
+    }
+  }
+  return { resourceId: proof.guid };
 }
 
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
@@ -4344,6 +4428,7 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
     if (parsed?.ok !== true || parsed.error || (parsed.code != null && Number(parsed.code) !== 0)) {
       throw new Error('Missing positive Feishu acknowledgement');
     }
+    if (isTaskTransition(operation)) return confirmTaskTransition(parsed, operation, args.taskId, run);
     const createdTaskGuid = parsed?.data?.task?.guid ?? parsed?.data?.guid ?? null;
     if (operation === 'task_create' && !createdTaskGuid) {
       throw new Error('Feishu task_create returned no task guid');
@@ -4359,7 +4444,6 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       parsed?.data?.token ??
       parsed?.data?.file_token ??
       (['calendar_update', 'calendar_delete'].includes(operation) ? args.eventId : undefined) ??
-      (['task_complete', 'task_reopen'].includes(operation) ? args.taskId : undefined) ??
       (operation === 'drive_share' ? args.token : undefined);
     return { resourceId, url: parsed?.data?.url ?? parsed?.data?.document?.url };
   });
