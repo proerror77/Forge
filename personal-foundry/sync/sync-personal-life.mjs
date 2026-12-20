@@ -4363,6 +4363,36 @@ function reportWechatRows(chunk, rows) {
   });
 }
 
+// An audit label can outlive a missing/rejected object. Preserve a pointer
+// only when the same line independently supports that kind of private action.
+// Never reconstruct a writable object or borrow a quote from another line.
+function reconcileWechatReview(chunk, checked, proposals) {
+  const grounded = n => checked.auditRows[n - 1]?.reason === 'grounded_action';
+  const review = collectWechatReview(chunk, proposals).filter(r =>
+    !r.sourceNos.some(n => grounded(n) && checked.auditRows[n - 1].rawCategory === WECHAT_ACTION_CLASSES[r.kind]));
+  const covered = new Set(review.flatMap(r => r.sourceNos));
+  let n = 0;
+  for (const obs of chunk) {
+    const direct = obs.isGroup === false && !/@chatroom|@openim/i.test(obs.sessionKey ?? '') &&
+      !WECHAT_SELF.test(obs.title ?? '');
+    for (const line of obs.transcript.split('\n')) {
+      const { rawCategory } = checked.auditRows[n++];
+      if (!direct || !WECHAT_ACTION_LABELS.has(rawCategory) || grounded(n) || covered.has(n)) continue;
+      const message = wechatSource(line);
+      if (!message?.self || !/(?:Z|[+-]\d\d:\d\d)$/.test(message.at) ||
+          !Number.isFinite(Date.parse(message.at))) continue;
+      const { text } = message;
+      if (NEGATED.test(text) || FINISHED.test(text) || VAGUE_INTENT.test(text) ||
+          /[“”「」"]|转述|轉述|[说說][:：]|举例|舉例|[客用][户戶]|[项項]目|[业業][务務]|公司|[开開][会會]|[会會][议議]|同事|工作|撤回|放[弃棄]|取消|昨天|不[再去了用交付]|\b(?:business|meeting|client|work|example)\b/iu.test(text)) continue;
+      const kind = Object.keys(WECHAT_ACTION_CLASSES).find(k => WECHAT_ACTION_CLASSES[k] === rawCategory);
+      if (kind === 'tasks' && !/(?:交|[缴繳]|付|[拿取]|[买買]|[订訂]|[签簽]|[约約]|[发發]|寄|送|接|[还還]|[办辦]|[带帶]|[领領]|[续續]|[报報]名|[联聯][系絡]|[预預]定|\b(?:submit|send|pay|book|bring|collect|buy|return)\b)/iu.test(text)) continue;
+      if (!wechatActionAnchor(kind, { actionQuote: text, direction: 'by_self' }, message)) continue;
+      review.push({ kind, reason: 'unbound_action', evidenceId: obs._evidenceId, sourceNos: [n], origin: 'source' });
+    }
+  }
+  return review;
+}
+
 export async function extractPersonalChunk(context, chunk, config, extract = callLlmExtractor) {
   if (!chunk.length || chunk.some(o => o.kind !== chunk[0].kind)) throw new Error('Invalid extraction scope');
   const wechat = chunk[0].kind === 'wechat_thread';
@@ -4393,7 +4423,7 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
   return {
     ...checked,
     ...(checked.ok && { auditRows: reportWechatRows(chunk, checked.auditRows) }),
-    review: checked.ok ? collectWechatReview(chunk, result.review) : [],
+    review: checked.ok ? reconcileWechatReview(chunk, checked, result.review) : [],
     // Reserve even withheld aliases so a rejected model key cannot resolve to
     // an unrelated recalled person, matter or previously active commitment.
     declarations: checked.ok ? result : undefined,

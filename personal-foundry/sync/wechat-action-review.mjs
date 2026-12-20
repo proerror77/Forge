@@ -357,10 +357,10 @@ export function appendWechatReview(extraction, chunk, review) {
 // Immutable local receipts. A separate resolution marker survives replays of
 // an old Evidence. No model text or user-entered notes belong in this store.
 const SOURCE_REASONS = new Map([
-  ['tasks', new Set(['discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
-  ['decisions', new Set(['unresolved_matter', 'tentative_selection'])],
-  ['commitments', new Set(['promised_followup', 'unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
-  ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
+  ['tasks', new Set(['unbound_action', 'discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
+  ['decisions', new Set(['unbound_action', 'unresolved_matter', 'tentative_selection'])],
+  ['commitments', new Set(['unbound_action', 'promised_followup', 'unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
+  ['events', new Set(['unbound_action', 'tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
     'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
     'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal', 'proposed_slot',
     'absence_time_unclear', 'peer_attendance_unclear'])],
