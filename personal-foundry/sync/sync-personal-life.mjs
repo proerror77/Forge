@@ -630,7 +630,14 @@ export function buildFeishuTaskSyncRequest(
         connector: 'feishu_task',
         operation: 'task_complete',
         targetSummary: `完结飞书任务 ${externalGuid}（本体状态：${task?.status ?? 'done'}）`.slice(0, 200),
-        payloadJson: JSON.stringify({ taskId: externalGuid }),
+        payloadJson: JSON.stringify({
+          _personalPlan: {
+            id: taskId, revision: task.revision, accessScope, sourceChannel: task.sourceChannel ?? null,
+            externalTaskId: task.externalTaskId ?? null,
+            descriptionGuid: extractFeishuTaskGuid({ description: task.description }),
+          },
+          taskId: externalGuid,
+        }),
         rationale: `个人本体任务已结案（${task?.status ?? 'done'}），同步完结关联飞书任务`,
         accessScope,
         task: { type: 'Task', id: taskId },
@@ -961,7 +968,6 @@ export function planPersonalTaskOutboundSync({
     if (!props) continue;
     const taskId = String(raw?.ref?.id ?? props.id ?? '').trim();
     if (!taskId) continue;
-    const revision = Number(raw?.revision ?? props.revision ?? 1);
     const title = String(props.title ?? '').trim();
     const description = String(props.description ?? '').trim();
     const accessScope = String(props.accessScope ?? 'PRIVATE').trim();
@@ -1032,7 +1038,7 @@ export function planPersonalTaskOutboundSync({
         continue;
       }
       const req = buildFeishuTaskSyncRequest(
-        { ...props, id: taskId, revision, externalTaskId: anchoredGuid },
+        { ...props, id: taskId, revision: raw?.revision ?? props.revision },
         'task_complete',
         { personalTasklistGuid, assignee },
       );
@@ -1218,6 +1224,9 @@ export function buildFeishuCalendarSyncRequest(
         targetSummary: `创建本人${calLabel}事件：${ev.title}`.slice(0, 200),
         payloadJson: JSON.stringify(
           compact({
+            _personalPlan: {
+              ...calendarPlan, accessScope: ev.accessScope ?? 'PRIVATE', sourceChannel: ev.sourceChannel ?? null,
+            },
             calendarId: targetCalendarId,
             summary: ev.title,
             startAt: ev.window?.startAt,

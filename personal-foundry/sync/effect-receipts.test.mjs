@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
 import { register } from '../implementation.mjs';
-import { buildFeishuTaskSyncRequest, planPersonalCalendarOutboundSync } from './sync-personal-life.mjs';
+import { buildFeishuTaskSyncRequest, planPersonalCalendarOutboundSync, planPersonalTaskOutboundSync } from './sync-personal-life.mjs';
 
 // 测试仅使用临时命令和内存网关，禁止真实消息、网络和主机身份。
 function fixture(t, gws = false) {
@@ -47,6 +47,21 @@ else console.log(process.env.OUTPUT);
     options.signal.throwIfAborted();
     if (url.pathname === '/ontology/query') {
       const { query } = JSON.parse(options.body);
+      if (query.filter?.property === 'externalCalendarEventId') {
+        assert.equal(query.filter.op, 'contains');
+        assert.equal(query.filter.value, client.payload.args.eventId);
+        return Response.json(client.ownerPage ?? { items: [client.source, ...(client.otherOwners ?? [])] });
+      }
+      if (query.filter?.property === 'externalResourceId') {
+        assert.equal(query.filter.op, 'contains');
+        assert.equal(query.filter.value, client.payload.args.eventId);
+        assert.deepEqual(query.where, { connector: 'feishu_calendar', status: 'dispatched' });
+        return Response.json(client.claimPage ?? { items: [] });
+      }
+      if (query.from?.object.id === 'claim') {
+        assert.equal(query.from.link, 'event');
+        return Response.json(client.claimLinks);
+      }
       if (!query.from) return Response.json({ items: [record] });
       assert.deepEqual(query.from.object, record.ref);
       assert.equal(query.from.link, query.type.toLowerCase());
@@ -237,7 +252,7 @@ function personalCalendar(t) {
     properties: {
       status: 'confirmed', title: '个人计划', accessScope: 'PRIVATE', timeStatus: 'confirmed',
       calendarSyncState: 'pending', sourceChannel: 'manual',
-      window: { startAt: '2026-12-21T10:00:00Z', endAt: '2026-12-21T11:00:00Z' },
+      window: { startAt: '2099-12-21T10:00:00Z', endAt: '2099-12-21T11:00:00Z' },
     },
   });
   c.plan = () => planPersonalCalendarOutboundSync({
@@ -245,7 +260,7 @@ function personalCalendar(t) {
   }).creates[0].req;
   c.move = () => {
     c.source.revision++;
-    c.source.properties.window = { startAt: '2026-12-23T10:00:00Z', endAt: '2026-12-23T11:00:00Z' };
+    c.source.properties.window = { startAt: '2099-12-23T10:00:00Z', endAt: '2099-12-23T11:00:00Z' };
   };
   process.env.OUTPUT = JSON.stringify({ ok: true, data: { event_id: 'remote-calendar' } });
   return c;
@@ -302,7 +317,7 @@ test('发送前复核日程链接、修订和时间窗，任何一项变化都�
   c.source.ref.id = 'different-id';
   await assert.rejects(c.run(), /Personal source changed/);
   c.source.ref.id = 'event-1';
-  c.source.properties.window.endAt = '2026-12-21T13:00:00Z';
+  c.source.properties.window.endAt = '2099-12-21T13:00:00Z';
   await assert.rejects(c.run(), /Personal source changed/);
   assert.equal(c.calls(), 0);
   assert.equal(c.writes.length, 0);
@@ -385,7 +400,7 @@ for (const operation of ['calendar_update', 'calendar_delete']) {
       await assert.rejects(c.queue({ input }), /Personal source changed/);
     }
     if (operation === 'calendar_delete') {
-      c.otherOwners = [{ properties: { status: 'confirmed', externalCalendarEventId: 'calendar-original' } }];
+      c.otherOwners = [{ ref: { type: 'Event', id: 'other' }, properties: { status: 'confirmed', externalCalendarEventId: 'calendar-original' } }];
       await assert.rejects(c.queue(c.request), /Personal source changed/);
       c.otherOwners = [];
     }
@@ -474,3 +489,143 @@ test('旧版若错误固定了恢复后的日程，普通取消回执仍不可�
     outcome: 'dispatched', externalResourceId: 'calendar-original' }), /Personal source changed/);
   assert.equal(c.changes.length, 0);
 });
+
+function calendarClaim() {
+  return {
+    ref: { type: 'ExternalSyncRecord', id: 'claim' }, revision: 2,
+    properties: { status: 'dispatched', connector: 'feishu_calendar', operation: 'calendar_create',
+      externalResourceId: 'calendar-original' },
+  };
+}
+
+for (const viaReceipt of [false, true]) {
+  test(`排队后其他日程通过${viaReceipt ? '已派发同步单' : '外部 ID'}认领，删除前零外发`, async t => {
+    const c = plannedCalendar(t, 'calendar_delete');
+    await c.queue(c.request);
+    const newOwner = { ref: { type: 'Event', id: 'other' }, revision: 1, properties: {
+      status: 'confirmed', externalCalendarEventId: viaReceipt ? 'other' : ' calendar-original ',
+    } };
+    if (viaReceipt) {
+      c.claimPage = { items: [calendarClaim()] };
+      c.claimLinks = { items: [newOwner] };
+    } else c.otherOwners = [newOwner];
+    await assert.rejects(c.run(), /Personal source changed/);
+    assert.equal(c.calls(), 0);
+    assert.equal(c.writes.length, 0);
+    assert.equal(c.record.properties.status, 'queued');
+    assert.deepEqual(readdirSync(join(c.dir, 'effect-receipts-v2')), []);
+  });
+}
+
+test('删除预检拒绝分页截断、无主或多主认领和过期时间窗，已送达仅补回执', async t => {
+  const c = plannedCalendar(t, 'calendar_delete');
+  await c.queue(c.request);
+  const refused = async () => {
+    await assert.rejects(c.run(), /Personal source changed/);
+    assert.equal(c.calls(), 0);
+    assert.equal(c.writes.length, 0);
+  };
+  c.ownerPage = { items: [c.source], cursor: 'incomplete' };
+  await refused();
+  c.ownerPage = { items: [] };
+  await refused();
+  delete c.ownerPage;
+  c.claimPage = { items: [], cursor: 'incomplete' };
+  await refused();
+  c.claimPage = { items: [calendarClaim()] };
+  for (const links of [{ items: [] }, { items: [c.source, c.source] }, { items: [c.source], cursor: 'more' }]) {
+    c.claimLinks = links;
+    await refused();
+  }
+  c.claimLinks = { items: [c.source] };
+  const clock = t.mock.method(Date, 'now', () => Date.parse(c.source.properties.window.endAt) + 2 * 3600_000);
+  await refused();
+  clock.mock.restore();
+  process.env.OUTPUT = JSON.stringify({ ok: true, data: { event_id: 'calendar-original' } });
+  c.offline = true;
+  await assert.rejects(c.run(), { retryable: true });
+  assert.equal(c.calls(), 1);
+  c.offline = false;
+  c.claimLinks = { items: [{ ...c.source, properties: { status: 'confirmed' } }] };
+  assert.equal(await c.run(), 'completed');
+  assert.equal(c.calls(), 1);
+  assert.equal(c.record.properties.status, 'dispatched');
+});
+
+test('普通新建日程仅接纳原修订、已确认状态、时间窗、内容和来源范围', async t => {
+  const c = personalCalendar(t);
+  c.source.properties.notes = '原备注';
+  const req = c.plan();
+  const original = structuredClone(c.source.properties);
+  c.source.revision = 8;
+  await assert.rejects(c.queue(req), /Personal source changed/);
+  c.source.revision = 7;
+  for (const patch of [
+    { title: '新标题' }, { notes: '新备注' }, { timeStatus: 'tentative' }, { status: 'proposed' },
+    { sourceChannel: 'gmail' }, { sourceChannel: 'feishu_calendar' }, { accessScope: 'WORK' },
+    { calendarSyncState: 'synced' }, { externalCalendarEventId: 'already-created' },
+    { window: { ...original.window, endAt: '2099-12-21T13:00:00Z' } },
+  ]) {
+    c.source.properties = { ...original, ...patch };
+    await assert.rejects(c.queue(req), /Personal source changed/);
+  }
+  c.source.properties = original;
+  const noPlan = JSON.parse(req.input.payloadJson);
+  delete noPlan._personalPlan;
+  await assert.rejects(c.queue({ input: { ...req.input, payloadJson: JSON.stringify(noPlan) } }), /Personal source changed/);
+  assert.equal(c.records.length, 0);
+  assert.equal(c.handler, undefined);
+  await c.queue(req);
+  c.source.properties.notes = '已入队后变更';
+  await assert.rejects(c.run(), /Personal source changed/);
+  assert.equal(c.calls(), 0);
+});
+
+test('受保护创建仍按独立的私人日程校验，允许拟定状态', async t => {
+  const c = personalCalendar(t);
+  const input = c.plan().input;
+  c.source.properties.status = 'proposed';
+  const payload = JSON.parse(input.payloadJson);
+  delete payload._personalPlan;
+  payload.guard = 'shared-private-calendar-v1';
+  input.payloadJson = JSON.stringify(payload);
+  await c.queue({ input });
+  assert.equal(c.records.length, 1);
+  assert.equal(c.calls(), 0);
+});
+
+for (const descriptionOnly of [false, true]) {
+  test(`任务完成须保留原修订、范围和${descriptionOnly ? '描述链接' : '直接绑定'}，拒绝撤销、换绑和冲突`, async t => {
+    const guid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const other = 'ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const c = boundQueue(t, {
+      ref: { type: 'Task', id: 'task-1' }, revision: 7,
+      properties: { title: '已完成任务', status: 'done', isOpen: false, accessScope: 'PRIVATE', sourceChannel: 'manual',
+        ...(descriptionOnly ? { description: 'feishu://task/' + guid } : { externalTaskId: guid }) },
+    });
+    const req = planPersonalTaskOutboundSync({ tasks: [c.source], feishu: { openTaskIds: [guid] } }).completes[0].req;
+    const original = structuredClone(c.source.properties);
+    c.source.revision = 8;
+    await assert.rejects(c.queue(req), /Personal source changed/);
+    c.source.revision = 7;
+    for (const patch of [
+      { externalTaskId: null, description: '' }, { accessScope: 'WORK' }, { status: 'dropped' }, { isOpen: true },
+      { externalTaskId: other }, { externalTaskId: null, description: 'guid=' + other },
+      { externalTaskId: guid, description: 'guid=' + other },
+      { description: 'feishu://task/' + guid + ' guid=' + other },
+      descriptionOnly ? { externalTaskId: guid, description: '' } : { externalTaskId: null, description: 'guid=' + guid },
+    ]) {
+      c.source.properties = { ...original, ...patch };
+      await assert.rejects(c.queue(req), /Personal source changed/);
+    }
+    assert.equal(c.records.length, 0);
+    assert.equal(c.handler, undefined);
+    c.source.properties = original;
+    await c.queue(req);
+    assert.equal(c.payload.args.taskId, guid);
+    delete c.source.properties.description;
+    delete c.source.properties.externalTaskId;
+    await assert.rejects(c.run(), /Personal source changed/);
+    assert.equal(c.calls(), 0);
+  });
+}

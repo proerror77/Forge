@@ -734,6 +734,10 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
 
   // Verify task_complete payload targets exact GUID and is keyed by task.id + revision
   assert.deepEqual(JSON.parse(dryPlan.completes[0].req.input.payloadJson), {
+    _personalPlan: {
+      id: 'task-done-linked', revision: 3, sourceChannel: 'wechat', accessScope: 'PRIVATE',
+      externalTaskId: GUID_CLOSED_LOCAL_OPEN_REMOTE, descriptionGuid: null,
+    },
     taskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
   });
   assert.ok(dryPlan.skipped.some(s => s.taskId === 'task-dropped-desc' && s.reason === 'not_completed'));

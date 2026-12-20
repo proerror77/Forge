@@ -2357,20 +2357,81 @@ function sourcePin(row) {
   const fields = ref.type === 'Event'
     ? [p.timeStatus, p.window?.startAt, p.window?.endAt, p.calendarProvider, p.externalCalendarEventId, p.calendarSyncState]
     : [p.isOpen, p.externalTaskId, p.dueAt, p.completedAt];
-  const digest = sha256Short(JSON.stringify([p.status, p.accessScope, p.title, ...fields]), 64);
+  const digest = sha256Short(JSON.stringify([
+    p.status, p.accessScope, p.title, ...fields, p.sourceChannel, p.notes, p.description,
+  ]), 64);
   return { type: ref.type, id: ref.id, revision, digest };
+}
+
+// A description can contain several imported task links. No precedence
+// between conflicting GUIDs is safe for a completion.
+function taskCompletionAnchor(p) {
+  const direct = String(p.externalTaskId ?? '').trim().toLowerCase();
+  const guid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  const embedded = /(?:feishu:\/\/task\/|\bguid=)([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?![0-9a-f-])/gi;
+  const links = new Set(Array.from(String(p.description ?? '').matchAll(embedded), m => m[1].toLowerCase()));
+  const descriptionGuid = links.values().next().value ?? null;
+  if ((direct && !guid.test(direct)) || links.size > 1 || (direct && descriptionGuid && direct !== descriptionGuid) ||
+      (!direct && !descriptionGuid)) throw new PersonalSourceDrift();
+  return { taskId: direct || descriptionGuid, descriptionGuid };
+}
+
+function verifyCalendarWindow(p, now) {
+  const end = Date.parse(p?.window?.endAt);
+  if (!(end > Date.parse(p?.window?.startAt) && end > now - 2 * 3600_000)) throw new PersonalSourceDrift();
+}
+
+// Both the action transaction and the sending worker must see an unambiguous
+// cancelled owner, including claims made through a previously dispatched sync.
+async function verifyDeleteOwners(event, eventId, connector, query, follow) {
+  // The planner trims historical IDs. Select possible matches, then compare
+  // normalized IDs exactly so a padded owner cannot evade the same check.
+  async function claims(type, property, where) {
+    const rows = await query({ type, where, filter: { op: 'contains', property, value: eventId } });
+    const ids = new Set();
+    return rows.filter(row => {
+      const id = row.properties?.[property];
+      if (row.ref?.type !== type || !row.ref.id || ids.has(row.ref.id) ||
+          typeof id !== 'string' || !id.includes(eventId)) throw new PersonalSourceDrift();
+      ids.add(row.ref.id);
+      return id.trim() === eventId;
+    });
+  }
+  const owners = await claims('Event', 'externalCalendarEventId', {});
+  const source = owners.find(o => o.ref.id === event.ref.id);
+  if (source?.revision !== event.revision || owners.some(o => o.properties.status !== 'cancelled')) {
+    throw new PersonalSourceDrift();
+  }
+  const records = await claims('ExternalSyncRecord', 'externalResourceId', { connector, status: 'dispatched' });
+  for (const record of records) {
+    const r = record.properties;
+    if (r.connector !== connector || r.status !== 'dispatched' || !r.operation) throw new PersonalSourceDrift();
+    if (r.operation === 'calendar_delete') continue;
+    const linked = await follow(record.ref, 'event');
+    if (linked.length !== 1 || linked[0].ref?.type !== 'Event' || !linked[0].ref.id ||
+        linked[0].properties?.status !== 'cancelled') throw new PersonalSourceDrift();
+  }
 }
 
 // A receipt can arrive from a prior deployment. A revision pin alone is not
 // proof that the original operation was valid against that revision.
 function verifyProjectionTarget(operation, args, event, task, connector) {
   if (args.guard === 'shared-private-calendar-v1') return;
-  if (operation === 'calendar_update' || operation === 'calendar_delete') {
+  if (operation === 'task_complete') {
+    const p = task?.properties;
+    if (!p || p.status !== 'done' || p.isOpen !== false || p.accessScope === 'WORK' ||
+        taskCompletionAnchor(p).taskId !== args.taskId) throw new PersonalSourceDrift();
+  }
+  if (['calendar_create', 'calendar_update', 'calendar_delete'].includes(operation)) {
     const p = event?.properties;
     const provider = connector === 'gws_calendar' ? 'google_primary' : 'feishu_primary';
-    if (!p || p.calendarSyncState !== 'pending' || !args.eventId || !args.calendarId ||
-        (p.calendarProvider && p.calendarProvider !== provider) ||
-        String(p.externalCalendarEventId ?? '').trim() !== args.eventId) throw new PersonalSourceDrift();
+    if (!p || p.calendarSyncState !== 'pending' || p.accessScope === 'WORK' || !args.calendarId ||
+        (p.calendarProvider && p.calendarProvider !== provider)) throw new PersonalSourceDrift();
+    if (operation === 'calendar_create') {
+      if (p.externalCalendarEventId || args.eventId || p.sourceChannel === connector) throw new PersonalSourceDrift();
+    } else if (!args.eventId || String(p.externalCalendarEventId ?? '').trim() !== args.eventId) {
+      throw new PersonalSourceDrift();
+    }
     if (operation === 'calendar_delete') {
       if (p.status !== 'cancelled') throw new PersonalSourceDrift();
     } else if (p.status !== 'confirmed' || p.timeStatus !== 'confirmed' || p.title !== args.summary ||
@@ -2392,9 +2453,8 @@ function verifyProjectionTarget(operation, args, event, task, connector) {
 // A fresh pin alone could bless an old request against a different current row.
 async function verifyPersonalPlan(operation, args, event, task, connector, scope, graph, now) {
   const plan = args._personalPlan;
-  const calendar = operation === 'calendar_update' || operation === 'calendar_delete';
-  const createTask = operation === 'task_create';
-  if (args.guard === 'shared-private-calendar-v1' || (!calendar && !createTask)) {
+  const calendar = ['calendar_create', 'calendar_update', 'calendar_delete'].includes(operation);
+  if (args.guard === 'shared-private-calendar-v1' || (!calendar && !['task_create', 'task_complete'].includes(operation))) {
     if (plan !== undefined) throw new PersonalSourceDrift();
     return;
   }
@@ -2406,21 +2466,21 @@ async function verifyPersonalPlan(operation, args, event, task, connector, scope
   verifyProjectionTarget(operation, args, event, task, connector);
   if (calendar) {
     if (plan.provider !== (p.calendarProvider ?? null) || plan.calendarId !== args.calendarId ||
-        plan.eventId !== args.eventId || plan.startAt !== p.window?.startAt || plan.endAt !== p.window?.endAt ||
+        plan.eventId !== (args.eventId ?? '') || plan.startAt !== p.window?.startAt || plan.endAt !== p.window?.endAt ||
         !(Date.parse(plan.endAt) > Date.parse(plan.startAt))) throw new PersonalSourceDrift();
-    if (operation === 'calendar_delete') {
-      if (Date.parse(plan.endAt) <= Date.parse(now) - 2 * 3600_000) throw new PersonalSourceDrift();
-      // Another Event can acquire the target without changing the cancelled Event.
-      const owners = [...await graph.queryAll({ type: 'Event', where: { externalCalendarEventId: args.eventId } })];
-      const records = await graph.queryAll({ type: 'ExternalSyncRecord', where: { externalResourceId: args.eventId } });
-      for (const record of records) {
-        const r = record.properties;
-        if (r.connector === connector && r.status === 'dispatched' && r.operation !== 'calendar_delete') {
-          owners.push(...await graph.follow(record.ref, 'event'));
-        }
-      }
-      if (owners.some(owner => owner.properties.status !== 'cancelled')) throw new PersonalSourceDrift();
+    if (operation === 'calendar_create' || operation === 'calendar_delete') {
+      verifyCalendarWindow(p, Date.parse(now));
     }
+    if (operation === 'calendar_create' &&
+        (plan.accessScope !== scope || plan.sourceChannel !== (p.sourceChannel ?? null))) throw new PersonalSourceDrift();
+    if (operation === 'calendar_delete') {
+      await verifyDeleteOwners(row, args.eventId, connector, query => graph.queryAll(query),
+        (ref, link) => graph.follow(ref, link));
+    }
+  } else if (operation === 'task_complete') {
+    if (plan.accessScope !== scope || plan.sourceChannel !== (p.sourceChannel ?? null) ||
+        plan.externalTaskId !== (p.externalTaskId ?? null) ||
+        plan.descriptionGuid !== taskCompletionAnchor(p).descriptionGuid) throw new PersonalSourceDrift();
   } else {
     const description = p.description?.slice(0, 1500);
     if (p.status !== plan.status || (p.sourceChannel ?? null) !== plan.sourceChannel ||
@@ -2439,9 +2499,6 @@ function protectSourcePins(operation, args, event, task) {
         Date.parse(p.window?.startAt) !== Date.parse(args.startAt ?? args.start) ||
         Date.parse(p.window?.endAt) !== Date.parse(args.endAt ?? args.end)) throw new PersonalSourceDrift();
   }
-  if (task && operation === 'task_complete' &&
-      (task.properties.status !== 'done' || task.properties.isOpen === true ||
-       (task.properties.externalTaskId && task.properties.externalTaskId !== args.taskId))) throw new PersonalSourceDrift();
   const pins = [event, task].filter(Boolean).map(sourcePin);
   if (pins.length) args._personalSources = pins;
 }
@@ -3879,26 +3936,41 @@ function receiptChannel(payload) {
     if (!response.ok) throw new Error('Personal gateway did not accept receipt operation');
     return response.json();
   };
+  async function completePage(query, signal) {
+    const page = await post('/ontology/query', { query }, signal);
+    if (!Array.isArray(page?.items) || page.cursor != null || page.items.length > query.limit) {
+      throw new PersonalSourceDrift();
+    }
+    return page.items;
+  }
+  let linkedEvent;
   async function read(signal) {
-    const result = await post('/ontology/query', {
-      query: { type: 'ExternalSyncRecord', where: { id: syncRecordId } },
-    }, signal);
-    const row = result.items?.[0];
+    const items = await completePage({ type: 'ExternalSyncRecord', where: { id: syncRecordId }, limit: 2 }, signal);
+    const row = items[0];
     const p = row?.properties;
-    if (result.items?.length !== 1 || row.ref?.type !== 'ExternalSyncRecord' || row.ref.id !== syncRecordId ||
+    if (items.length !== 1 || row.ref?.type !== 'ExternalSyncRecord' || row.ref.id !== syncRecordId ||
         !Number.isSafeInteger(row.revision) || row.revision < 1 || !p ||
         p.operation !== operation || p.connector !== connector || p.governanceTier !== governanceTier ||
         !isDeepStrictEqual(JSON.parse(p.payloadJson), args)) throw new Error('External sync identity mismatch');
     if (p.status === 'queued' && args._personalSources) {
-      await verifySourceLinks(args, async (link, type) => {
-        const page = await post('/ontology/query', {
-          query: { type, from: { object: row.ref, link }, limit: 2 },
-        }, signal);
-        if (page.cursor) throw new PersonalSourceDrift();
-        return page.items;
-      });
+      const [event, task] = await verifySourceLinks(args, (link, type) =>
+        completePage({ type, from: { object: row.ref, link }, limit: 2 }, signal));
+      verifyProjectionTarget(operation, args, event, task, connector);
+      linkedEvent = event;
     }
     return row;
+  }
+  async function beforeSend(signal) {
+    if (args.guard === 'shared-private-calendar-v1') return;
+    if (operation === 'calendar_delete') {
+      if (!linkedEvent) throw new PersonalSourceDrift();
+      await verifyDeleteOwners(linkedEvent, args.eventId, connector,
+        query => completePage({ ...query, limit: 100 }, signal),
+        (object, link) => completePage({ type: 'Event', from: { object, link }, limit: 2 }, signal));
+    }
+    if (operation === 'calendar_delete' || operation === 'calendar_create') {
+      verifyCalendarWindow(linkedEvent?.properties, Date.now());
+    }
   }
   async function settle(row, receipt) {
     // 传输取消不应阻止业务回执。仅对已经取得的结果补交，绝不重新请求提供方。
@@ -3920,12 +3992,12 @@ function receiptChannel(payload) {
       throw new Error('External receipt not committed');
     }
   }
-  return { read, settle };
+  return { read, beforeSend, settle };
 }
 
 // 单机部署。跨进程重领同一单只能补交已知回执。占位后崩溃须由人工对账。
 // 文件仅含绑定摘要及规范化结果，不存发送内容、令牌或原始错误。
-function reserveDelivery(payload, key) {
+async function reserveDelivery(payload, key, beforeSend) {
   if (!key || typeof key !== 'string') throw new Error('Missing effect identity');
   const digest = value => createHash('sha256').update(value).digest('hex');
   const dir = join(payload.callback.homeDir, 'effect-receipts-v2');
@@ -3940,11 +4012,7 @@ function reserveDelivery(payload, key) {
     const folder = openSync(dir, 'r');
     try { fsyncSync(folder); } finally { closeSync(folder); }
   };
-  try {
-    store(path, { binding });
-    return { save: receipt => store(path + '.receipt', { binding, receipt }) };
-  } catch (e) {
-    if (e.code !== 'EEXIST') throw e;
+  const previous = () => {
     if (!existsSync(path + '.receipt')) throw new Error('Delivery in progress or unknown. Reconcile without sending');
     const saved = JSON.parse(readFileSync(path + '.receipt', 'utf8'));
     if (saved.binding !== binding || JSON.parse(readFileSync(path, 'utf8')).binding !== binding ||
@@ -3953,22 +4021,37 @@ function reserveDelivery(payload, key) {
         (saved.receipt.outcome === 'dispatched' && (typeof saved.receipt.externalResourceId !== 'string' ||
           !saved.receipt.externalResourceId.trim()))) throw new Error('Delivery identity mismatch');
     return { receipt: saved.receipt };
+  };
+  // Reconciliation never sends again. Check current ownership only when there
+  // is no marker, before creating one, and keep the exclusive create as arbiter.
+  if (existsSync(path) || existsSync(path + '.receipt')) return previous();
+  await beforeSend();
+  try {
+    store(path, { binding });
+    return { save: receipt => store(path + '.receipt', { binding, receipt }) };
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    return previous();
   }
 }
 
 async function deliverOnce(payload, key, signal, send) {
   const channel = receiptChannel(payload);
   const deadline = AbortSignal.timeout(5000);
-  let row;
-  try {
-    row = await channel.read(signal ? AbortSignal.any([deadline, signal]) : deadline);
-  } catch (error) {
-    if (error instanceof PersonalSourceDrift) throw error;
-    signal?.throwIfAborted();
-    throw Object.assign(new Error('Personal receipt preflight failed'), { retryable: true });
+  const check = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  async function preflight(fn) {
+    try {
+      const result = await fn(check);
+      check.throwIfAborted();
+      return result;
+    } catch (error) {
+      if (error instanceof PersonalSourceDrift) throw error;
+      signal?.throwIfAborted();
+      throw Object.assign(new Error('Personal receipt preflight failed'), { retryable: true });
+    }
   }
-  signal?.throwIfAborted();
-  const entry = reserveDelivery(payload, key);
+  const row = await preflight(channel.read);
+  const entry = await reserveDelivery(payload, key, () => preflight(channel.beforeSend));
   let receipt = entry.receipt;
   if (!receipt) {
     if (row.properties.status !== 'queued') throw new Error('Sync record not queued');
