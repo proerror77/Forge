@@ -807,6 +807,10 @@ test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assign
   const binDir = join(dir, 'bin');
   const callsPath = join(dir, 'lark-calls.json');
   const receiptActions = [];
+  const records = new Map([
+    ['psync-tsknew-1', { operation: 'task_create', payloadJson: JSON.stringify({ summary: '再次联系律师确认进展', description: '确认进度' }) }],
+    ['psync-tskdone-1', { operation: 'task_complete', payloadJson: JSON.stringify({ taskId: GUID_OPEN_PERSONAL_1 }) }],
+  ]);
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -814,11 +818,16 @@ test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assign
       const parsed = body ? JSON.parse(body) : {};
       if (req.url === '/ontology/query') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ items: [{ ref: { type: 'ExternalSyncRecord', id: parsed.query?.where?.id }, revision: 1 }] }));
+        const id = parsed.query.where.id;
+        const properties = { connector: 'feishu_task', governanceTier: 'tier1_auto', status: 'queued', ...records.get(id) };
+        res.end(JSON.stringify({ items: [{ ref: { type: 'ExternalSyncRecord', id }, properties, revision: properties.status === 'queued' ? 1 : 2 }] }));
         return;
       }
       if (req.url === '/ontology/actions') {
         receiptActions.push(parsed);
+        Object.assign(records.get(parsed.input.syncRecord.id), {
+          status: parsed.input.outcome, externalResourceId: parsed.input.externalResourceId,
+        });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -873,7 +882,9 @@ if (args[0] === 'task' && args[1] === '+create') {
       {
         operation: 'task_create',
         args: { summary: '再次联系律师确认进展', description: '确认进度' },
+        syncRecordId: 'psync-tsknew-1', connector: 'feishu_task', governanceTier: 'tier1_auto',
         callback: {
+          receiptProtocol: 2,
           syncRecordId: 'psync-tsknew-1',
           homeDir: dir,
           gatewayUrl: `http://127.0.0.1:${port}`,
@@ -888,7 +899,9 @@ if (args[0] === 'task' && args[1] === '+create') {
       {
         operation: 'task_complete',
         args: { taskId: GUID_OPEN_PERSONAL_1 },
+        syncRecordId: 'psync-tskdone-1', connector: 'feishu_task', governanceTier: 'tier1_auto',
         callback: {
+          receiptProtocol: 2,
           syncRecordId: 'psync-tskdone-1',
           homeDir: dir,
           gatewayUrl: `http://127.0.0.1:${port}`,
