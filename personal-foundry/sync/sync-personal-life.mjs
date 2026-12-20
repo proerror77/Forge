@@ -3654,6 +3654,23 @@ export function createBatchReferences(batch, recall = {}) {
   };
 }
 
+// A WeChat batch can contain several conversations. Optional task links must
+// name an accepted row in the same Evidence and a unique, successfully bound
+// alias. A recalled ID alone cannot supply that evidence.
+export function resolveTaskLinks(task, batch, refs, isWechat) {
+  function resolve(kind, key) {
+    if (!isWechat) return refs[kind].resolve(key);
+    if (typeof key !== 'string' || !key.trim() || !task.evidenceId) return undefined;
+    if (!batch[kind].some(row => typeof row.key === 'string' && row.key.trim() === key.trim() &&
+        row.evidenceId === task.evidenceId)) return undefined;
+    return refs[kind].resolveDeclared(key);
+  }
+  return {
+    prepRef: resolve('events', task.preparedEventKey),
+    commRef: resolve('commitments', task.supportedCommitmentKey),
+  };
+}
+
 // Chunk-local model keys are meaningful only after the corresponding
 // RecordDecision succeeded. A repeated key is ambiguous even if one row failed.
 export function createDecisionOriginIndex(decisions, observations) {
@@ -5243,8 +5260,7 @@ async function main() {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
       const mRef = resolveMatterRef(t.matterKey, t.evidenceId) ?? undefined;
-      const prepRef = refs.events.resolve(t.preparedEventKey);
-      const commRef = refs.commitments.resolve(t.supportedCommitmentKey);
+      const { prepRef, commRef } = resolveTaskLinks(t, batch, refs, isWechat);
       const plan = planTask(t, tTitle, mRef?.id, taskObservations.get(batch));
       if (plan.reason) {
         if (plan.reason === 'duplicate_task') stats.duplicateTasksSkipped += 1;
