@@ -563,8 +563,9 @@ async function fetchFeishuMinutesIntoMap({
           ], { env, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
           const parsed = JSON.parse(result.stdout);
           metadata = parsed?.data?.minute;
+          // 0 和 1 均有完整详情样本，不据状态推断完成度，后续仍核对身份、标题和内容。
           if (result.ok === false || parsed.ok === false || (parsed.code ?? 0) !== 0 ||
-              metadata?.token !== tokenKey || !metadata.title?.trim() || ![0, '0'].includes(metadata.status) ||
+              metadata?.token !== tokenKey || !metadata.title?.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
               !/^\d{13}$/.test(metadata.create_time) ||
               ((m.title || m.topic) && (m.title || m.topic) !== metadata.title) ||
               (m.create_time && String(m.create_time) !== String(metadata.create_time))) throw new Error();

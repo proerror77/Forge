@@ -342,7 +342,10 @@ test('妙记 1.0.96 精确串行核对 search、get 和 detail，展示时间不
   assert.equal(result.rows, 1);
   assert.ok(result.csv.includes(new Date(1760000000000).toISOString()));
   assert.match(result.csv, /例行检查/);
-  for (const meta of [{ status: 1 }, { token: 'wrong' }, { create_time: '昨天' }, { create_time: '1760000000' }])
+  assert.equal((await read({ status: 1 }, { artifacts: { summary: '合成科技议程', todos: [] } })).rows, 1);
+  await assert.rejects(read({ status: 1 }, { minute_token: 'other' }), /详情核对失败/);
+  await assert.rejects(read({ status: 1 }, { artifacts: { summary: 'missing todos' } }), /详情核对失败/);
+  for (const meta of [{ status: 2 }, { status: undefined }, { status: null }, { token: 'wrong' }, { create_time: '昨天' }, { create_time: '1760000000' }])
     await assert.rejects(read(meta), err => companyFailureCode(err) === 'MINUTES_METADATA_FAILED');
   for (const detail of [{ minute_token: 'wrong' }, { title: 'other' }, { artifacts: {} }])
     await assert.rejects(read({}, detail), err => companyFailureCode(err) === 'MINUTES_DETAIL_FAILED');
