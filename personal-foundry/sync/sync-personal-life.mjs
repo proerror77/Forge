@@ -103,16 +103,18 @@ export function buildExtractedTaskGuard(existingTasks, evidences) {
   const sources = new Map(evidences.map(e => [e.id, e.sourceRef]));
   const spans = new Map();
   const aliases = new Set();
+  const titleMessages = new Map();
   const legacy = [];
-  function record(message, start, end, alias) {
+  function record(message, start, end, alias, titleAlias) {
     if (!spans.has(message)) spans.set(message, []);
     spans.get(message).push([start, end]);
     if (alias) aliases.add(alias);
+    if (titleAlias) titleMessages.set(titleAlias, message);
   }
   for (const item of existingTasks) {
     const p = item.properties ?? item;
-    const match = /^tsk2-([a-f0-9]{24})-(\d+)-(\d+)(?:-([a-f0-9]{24}))?$/.exec(p.dedupeKey);
-    if (match) record(match[1], Number(match[2]), Number(match[3]), match[4]);
+    const match = /^tsk2-([a-f0-9]{24})-(\d+)-(\d+)(?:-([a-f0-9]{24})(?:-([a-f0-9]{24}))?)?$/.exec(p.dedupeKey);
+    if (match) record(match[1], Number(match[2]), Number(match[3]), match[4], match[5]);
     else if (p.title) legacy.push(p);
   }
 
@@ -140,16 +142,28 @@ export function buildExtractedTaskGuard(existingTasks, evidences) {
       return { reason: 'missing_evidence' };
     }
     const hash = values => sha256Hex(JSON.stringify(values)).slice(0, 24);
-    // Quote lengths vary across runs. A contained span points at the same
-    // action, whereas disjoint spans can describe two tasks in one message.
+    // Quote boundaries may shift across runs. Match contained spans or a
+    // substantial shared phrase, not punctuation or a single connector.
     const body = matches[0][2].normalize('NFKC');
     const start = body.indexOf(action);
     if (start < 0 || start !== body.lastIndexOf(action)) return { reason: 'missing_evidence' };
     const end = start + action.length;
     const message = hash([channel, source.externalId, time, body]);
-    const alias = matterId && hash([matterId, time.slice(0, 10), action]);
-    if (aliases.has(alias) || spans.get(message)?.some(([a, b]) =>
-      (a <= start && b >= end) || (start <= a && end >= b))) {
+    const day = time.slice(0, 10);
+    const scope = [channel, source.externalId, day, due];
+    const alias = matterId ? hash([matterId, day, action]) : hash([...scope, action]);
+    // A later confirmation may use different words. Only use a matching
+    // title within the same source, date and deadline, across messages.
+    const titleKey = normalizeTitleFingerprint(title);
+    const titleAlias = !matterId && titleKey && hash([...scope, titleKey]);
+    const priorMessage = titleMessages.get(titleAlias);
+    if (aliases.has(alias) || (priorMessage && priorMessage !== message) || spans.get(message)?.some(([a, b]) => {
+      if ((a <= start && b >= end) || (start <= a && end >= b)) return true;
+      const left = Math.max(a, start);
+      const right = Math.min(b, end);
+      return (right - left) * 2 >= Math.min(b - a, end - start) &&
+        (body.slice(left, right).match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 2;
+    })) {
       return { reason: 'duplicate_task' };
     }
     for (const prior of legacy) {
@@ -163,10 +177,10 @@ export function buildExtractedTaskGuard(existingTasks, evidences) {
       }
     }
     return {
-      dedupeKey: `tsk2-${message}-${start}-${end}` + (alias ? '-' + alias : ''),
+      dedupeKey: `tsk2-${message}-${start}-${end}-${alias}` + (titleAlias ? '-' + titleAlias : ''),
       channel,
       due,
-      record: () => record(message, start, end, alias),
+      record: () => record(message, start, end, alias, titleAlias),
     };
   };
 }

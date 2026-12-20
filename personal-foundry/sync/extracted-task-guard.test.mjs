@@ -107,3 +107,39 @@ test('pre-migration rewrites are flagged only for older evidence with corroborat
   assert.ok(plan(guard, { ...candidate, sourceTimestamp: later }, rewritten, 'm1',
     new Map([['e1', line.replace(ts, later)]])).dedupeKey);
 });
+
+test('shifted quotes overlap on the action across runs, including older keys without aliases', () => {
+  const transcript = new Map([['e1', `[${ts}] 我: 我会去预约牙医检查，并安排接送`]]);
+  const guard = buildExtractedTaskGuard([], [source]);
+  const first = plan(guard, { actionQuote: '去预约牙医' }, '预约牙医', null, transcript);
+  const oldKey = first.dedupeKey.split('-').slice(0, 4).join('-');
+  const replay = buildExtractedTaskGuard([{ dedupeKey: oldKey }], [source]);
+  assert.equal(plan(replay, { actionQuote: '预约牙医检查' }, '牙科预约', null, transcript).reason, 'duplicate_task');
+  assert.ok(plan(replay, { actionQuote: '安排接送' }, '安排接送', null, transcript).dedupeKey);
+});
+
+test('without a matter, a later confirmation uses the same chat, day and action or title plus deadline', () => {
+  const guard = buildExtractedTaskGuard([], [source]);
+  const dueAt = '2026-12-18T12:00:00+08:00';
+  const first = plan(guard, { dueAt }, title, null);
+  first.record();
+  assert.ok(first.dedupeKey.length <= 110);
+  const replay = buildExtractedTaskGuard([{ properties: { dedupeKey: first.dedupeKey } }], [source]);
+  const later = ts.replace('09:10', '09:15');
+  function repeat(check, time, actionQuote, name, due = dueAt) {
+    return plan(check, { sourceTimestamp: time, dueAt: due, actionQuote }, name, null,
+      new Map([['e1', `[${time}] 我: 好的，我确认会${actionQuote}`]]));
+  }
+  for (const check of [guard, replay]) {
+    assert.equal(repeat(check, later, '订机票', '买票').reason, 'duplicate_task');
+    assert.equal(repeat(check, later, '订好机票', title).reason, 'duplicate_task');
+    assert.ok(repeat(check, later, '订机票', title, '2026-12-22').dedupeKey);
+    assert.ok(repeat(check, later.replace('12-16', '12-17'), '订机票', title).dedupeKey);
+    assert.ok(repeat(check, later, '安排接送', '约接送').dedupeKey);
+    assert.ok(plan(check, { actionQuote: '预约接送', dueAt }, title, null).dedupeKey);
+  }
+  const other = buildExtractedTaskGuard([{ dedupeKey: first.dedupeKey }], [
+    { ...source, sourceRef: { ...source.sourceRef, externalId: 'chat2' } },
+  ]);
+  assert.ok(repeat(other, later, '订机票', title).dedupeKey);
+});
