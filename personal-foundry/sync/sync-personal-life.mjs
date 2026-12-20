@@ -3896,7 +3896,10 @@ function wechatLiteral(message) {
   if (!message) return ['不确定', 'unparsed_source'];
   const text = message.text.replace(/\u0008$/, '').trim();
   if (SHARED.test(text)) return ['事实', 'shared_content'];
-  if (QUESTION.test(text)) return ['不确定', 'question'];
+  if (QUESTION.test(text)) {
+    const rest = text.replace(/怎[么麼][^，。！？?!]{0,10}都(?:可以|行|好)/gu, '');
+    return ['不确定', QUESTION.test(rest) ? 'question' : 'open_options'];
+  }
   if (BRIEF_REPLY.test(text)) return ['闲聊', 'brief_reply'];
   if (VAGUE_INTENT.test(text)) return ['不确定', 'vague_intent'];
   if (REQUEST.test(text)) return ['事实', 'directed_request'];

@@ -235,6 +235,8 @@ test('a model fact cannot use questions and ambiguous replies to authorize relat
     assert.deepEqual(checked.batch.preferences, []);
     assert.equal(checked.auditRows[0].category, category);
   }
+  assert.equal(verifyOne('decisions', '之后怎么调整都可以', '我').auditRows[0].reason, 'open_options');
+  assert.equal(verifyOne('decisions', '怎么调整都可以吗？', '我').auditRows[0].reason, 'question');
   for (const [text, label] of [['[网址]', '事实'], ['boarding.pdf', '事实'], ['I finished training.', '事实'], ['我正在等车', '事实'], ['我喜欢红茶', '偏好']]) {
     assert.equal(verifyOne('tasks', text, '我').auditRows[0].category, label);
   }
