@@ -517,13 +517,14 @@ async function fetchFeishuMinutesIntoMap({
   let newMinutesCount = 0;
   try {
     const startDate = new Date(now.getTime() - 14 * 86400_000).toISOString().slice(0, 10);
+    const endDate = now.toISOString();
     const items = [];
     let pageToken;
     const pages = new Set();
     do {
       if (pages.size >= 100) throw new Error('妙记分页超限');
       const searchOut = await runCommand(larkCli, [
-        'minutes', '+search', '--as', 'user', ...(fullScan ? [] : ['--start', startDate]),
+        'minutes', '+search', '--as', 'user', ...(fullScan ? ['--end', endDate] : ['--start', startDate]),
         '--page-size', '20', '--format', 'json', ...(pageToken ? ['--page-token',pageToken] : []),
       ], { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
       if (searchOut?.ok === false) throw new Error('lark-cli minutes +search failed');
@@ -546,12 +547,43 @@ async function fetchFeishuMinutesIntoMap({
     const seen = new Set();
     for (const m of items) {
       const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
-      if (fullScan && (!tokenKey || seen.has(tokenKey) || !m.create_time || !(m.title || m.topic))) throw new Error('妙记 ID 缺失或重复');
+      if (fullScan && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
       seen.add(tokenKey);
       if (!tokenKey) continue;
       const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
       if (minutesById.has(evId)) continue;
 
+      // CLI 1.0.96 列表仅返回展示元数据。串行按 token 读取权威详情，不解析展示日期。
+      const needsMetadata = !m.create_time || !(m.title || m.topic);
+      let metadata = m;
+      if (needsMetadata) {
+        try {
+          const result = await runCommand(larkCli, [
+            'minutes', 'minutes', 'get', '--minute-token', tokenKey, '--as', 'user', '--format', 'json',
+          ], { env, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+          const parsed = JSON.parse(result.stdout);
+          metadata = parsed?.data?.minute;
+          if (result.ok === false || parsed.ok === false || (parsed.code ?? 0) !== 0 ||
+              metadata?.token !== tokenKey || !metadata.title?.trim() || ![0, '0'].includes(metadata.status) ||
+              !/^\d{13}$/.test(metadata.create_time) ||
+              ((m.title || m.topic) && (m.title || m.topic) !== metadata.title) ||
+              (m.create_time && String(m.create_time) !== String(metadata.create_time))) throw new Error();
+        } catch {
+          if (fullScan) throw new Error('妙记元数据核对失败');
+          warnings.push('妙记元数据核对失败');
+          continue;
+        }
+      }
+      const title = String(metadata.title || metadata.topic);
+      const timestamp = String(metadata.create_time ?? '');
+      const milliseconds = /^\d{13}$/.test(timestamp) ? Number(timestamp) :
+        /^\d{10}$/.test(timestamp) ? Number(timestamp) * 1000 : NaN;
+      if (!Number.isFinite(milliseconds) || milliseconds <= 0 || (fullScan && milliseconds > now.getTime())) {
+        if (fullScan) throw new Error('妙记时间不完整');
+        warnings.push('妙记时间不完整');
+        continue;
+      }
+      const occurredAt = new Date(milliseconds).toISOString();
       let summaryText = '';
       let todoText = '';
       try {
@@ -564,24 +596,31 @@ async function fetchFeishuMinutesIntoMap({
           throw new Error(detOut.stderr || 'lark-cli minutes +detail failed');
         }
         const det = JSON.parse(String(detOut?.stdout ?? '').trim());
-        const entry = Array.isArray(det?.data?.items) ? det.data.items[0] : (det?.data ?? det);
-        if (fullScan && (det.ok === false || (det.code ?? 0) !== 0 || entry?.summary == null ||
-            (entry.minute_token ?? entry.token ?? entry.id) !== tokenKey)) throw new Error('妙记详情核对失败');
-        summaryText = typeof entry?.summary === 'string' ? entry.summary : JSON.stringify(entry?.summary ?? '');
-        todoText = Array.isArray(entry?.todos) ? entry.todos.map((t) => t.content || t.title || '').filter(Boolean).join('；') : '';
+        const entries = det?.data?.minutes ?? det?.data?.items;
+        const entry = Array.isArray(entries) ? entries[0] : (det?.data ?? det);
+        const content = entry?.artifacts ?? entry;
+        if ((fullScan || needsMetadata) && (det.ok === false || (det.code ?? 0) !== 0 ||
+            (entries && entries.length !== 1) || content?.summary == null ||
+            (entry.minute_token ?? entry.token ?? entry.id) !== tokenKey ||
+            (entry.title != null && entry.title !== title) ||
+            (needsMetadata && (!entry.title || typeof content.summary !== 'string' ||
+              !Array.isArray(content.todos))))) throw new Error('妙记详情核对失败');
+        summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
+        todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
       } catch (err) {
+        if (fullScan) throw new Error('妙记详情核对失败');
+        if (needsMetadata) {
+          warnings.push('妙记详情核对失败');
+          continue;
+        }
         warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
       }
 
-      const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
       const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
       if (!match.organizationId) {
         if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
         continue;
       }
-      const occurredAt = m.create_time
-        ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
-        : '';
       const notes = desensitizeIntakeText(
         `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
         1800,
@@ -607,6 +646,10 @@ async function fetchFeishuMinutesIntoMap({
       newMinutesCount += 1;
     }
   } catch (err) {
+    if (fullScan) {
+      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复'].includes(err.message)) throw err;
+      throw new Error('妙记列表读取失败');
+    }
     warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
   }
   return newMinutesCount;
@@ -1171,7 +1214,7 @@ function readAssetCatalog(salesDir) {
   return { assetHeaders, assetRows };
 }
 
-export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(),
+export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(), now = new Date(),
   fetchImpl = fetch, runCommand = defaultExecRunner() }) {
   if (source === 'assets') {
     const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
@@ -1195,7 +1238,7 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
   const minutesById = new Map(), warnings = [], identityIssues = [];
   await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
-    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true });
+    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true, now });
   if (warnings.length || identityIssues.length) throw new Error('妙记采集不完整');
   // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
   for (const { properties: sc } of events) {
@@ -1205,7 +1248,7 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     const end = Date.parse(sc.endAt);
     if (!Number.isFinite(end) || !sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview)
       throw new Error('日程来源不完整');
-    if (end > Date.now()) continue;
+    if (end > now.getTime()) continue;
     const evId = 'ev-cal-' + createHash('sha256').update(sc.id).digest('hex').slice(0, 20);
     minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
   }

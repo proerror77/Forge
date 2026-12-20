@@ -563,7 +563,7 @@ function resolveToken(homeDir, explicit, envKey) {
   return null;
 }
 
-function createClient(url, token) {
+function createClient(url, token, personalHome = null) {
   const base = url.replace(/\/+$/, '');
   async function call(path, body) {
     let lastRes = null;
@@ -622,7 +622,7 @@ function createClient(url, token) {
     // Billing evidence enters PersonalLife only through its Foundry pipeline (personal-pipeline-ingest.mjs).
     // A quarantined row throws, so callers never cite evidence that did not reach the Ontology.
     async ingestEvidence(rows, _observedAt) {
-      const personalHome = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
+      if (!personalHome) throw new Error('缺少个人域输入目录');
       const result = await ingestViaPipeline((name, input) => this.service(name, input), 'subsBillingEvidence', rows, {
         inputDir: join(personalHome, 'pipeline-inputs'),
       });
@@ -788,9 +788,11 @@ export function billingBridgePath() {
 }
 
 // 先读完所有列表及详情，再进入写回循环。日志只带页号、阶段及邮件标识的摘要。
-export async function readBillingMessages({ bridgePath = billingBridgePath(), runCommand = runCmd, fullScan = false } = {}) {
+export async function readBillingMessages({ bridgePath = billingBridgePath(), runCommand = runCmd, fullScan = false, afterSeconds = null } = {}) {
+  if (afterSeconds !== null && (!fullScan || !Number.isSafeInteger(afterSeconds) || afterSeconds < 0))
+    throw new Error('Gmail 无效时间区间');
   const startedAt = new Date().toISOString();
-  const messages = [], ids = new Set(), pages = new Set();
+  const messages = [], ids = new Set(), pages = new Set(), originalBatch = new Set();
   let pageToken, page = 0;
   const read = async (operation, params) => {
     const result = await runCommand('python3', [bridgePath, 'gmail', 'users', 'messages', operation,
@@ -803,8 +805,9 @@ export async function readBillingMessages({ bridgePath = billingBridgePath(), ru
     if (++page > 100) throw new Error('Gmail 分页超限');
     let data;
     try {
-      data = await read('list', { q: (fullScan ? '' : 'newer_than:1d ') + BILLING_QUERY,
-        maxResults: 100, ...(pageToken ? { pageToken } : {}) });
+      const prefix = !fullScan ? 'newer_than:1d ' : afterSeconds === null ? '' : 'after:' + afterSeconds + ' ';
+      data = await read('list', { q: prefix + BILLING_QUERY,
+        maxResults: fullScan ? 100 : 8, ...(pageToken ? { pageToken } : {}) });
     } catch {
       throw new Error('Gmail 列表失败，页 ' + page);
     }
@@ -814,6 +817,7 @@ export async function readBillingMessages({ bridgePath = billingBridgePath(), ru
     for (const { id } of batch) {
       if (typeof id !== 'string' || !id.trim() || ids.has(id)) throw new Error('Gmail 标识缺失或重复，页 ' + page);
       ids.add(id);
+      if (!fullScan && page === 1 && originalBatch.size < 8) originalBatch.add(id);
     }
     pageToken = data.nextPageToken;
     if (pageToken === undefined) {
@@ -834,14 +838,33 @@ export async function readBillingMessages({ bridgePath = billingBridgePath(), ru
         if (fields.length !== 1 || !fields[0].value?.trim()) throw new Error('缺少邮件头');
         return fields[0].value;
       };
-      messages.push({ id, subject: header('subject'), from: header('from'), date: header('date') });
+      messages.push({ id, subject: header('subject'), from: header('from'), date: header('date'),
+        internalDate: meta.internalDate, originalBatch: originalBatch.has(id) });
     } catch {
       failures.push(sha256Hex(id).slice(0, 14));
     }
   }
   if (failures.length) throw new Error('Gmail 元数据读取失败 ' + failures.join(','));
-  return { messages, coverage: { startedAt, finishedAt: new Date().toISOString(), fullScan,
+  return { messages, coverage: { startedAt, finishedAt: new Date().toISOString(), fullScan: fullScan && afterSeconds === null, afterSeconds,
     pages: page, messages: messages.length, idDigest: sha256Hex(JSON.stringify([...ids].sort())) } };
+}
+
+// 只有原首批内的邮件，且主题可唯一确认一个完整产品名称，才有资格进入写回。
+// 供应商、发件人、部分关键词和 dedupeKey 都不能单独作为产品身份。
+export function billingWriteTarget(message, items) {
+  if (!message.originalBatch) return null;
+  const normalize = value => String(value ?? '').normalize('NFKC').toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const subject = ' ' + normalize(message.subject) + ' ';
+  const candidates = items.map(item => ({ item, name: normalize(item.name) }));
+  const matches = candidates.filter(({ name }) => name && subject.includes(' ' + name + ' '));
+  if (matches.length !== 1) return null;
+  const { item, name } = matches[0];
+  if (item.status !== 'active' || item.muted || !item.id || !Number.isSafeInteger(item.revision) || item.revision < 1) return null;
+  const generic = new Set(['payment', 'billing', 'subscription', 'invoice', 'failed', 'card', 'app', 'plus', 'pro', 'api']);
+  const distinct = name.split(' ').some(word => word.length >= 3 && !generic.has(word) &&
+    !candidates.some(other => other.item !== item && other.name.split(' ').includes(word)));
+  return distinct ? item : null;
 }
 
 async function runSubsAlert(opts, personalClient, nowDate) {
@@ -933,19 +956,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   const failHits = [];
   const flaggedSubscriptionIds = [];
   const observedIso = formatBeijingIso(nowDate);
-  const matchOntologySub = combinedText => {
-    if (sourceMode !== 'ontology') return null;
-    const lower = combinedText.toLowerCase();
-    for (const it of items) {
-      if (it.muted || it.status === 'cancelled' || it.status === 'resolved' || !it.revision) continue;
-      const tokens = String(`${it.name} ${it.dedupeKey ?? ''}`)
-        .toLowerCase()
-        .split(/[^a-z0-9\u4e00-\u9fa5]+/)
-        .filter(t => t.length >= 3 && !['sub', 'card', 'vps', 'app', 'pro', 'plus', 'com', 'api'].includes(t));
-      if (tokens.some(tok => lower.includes(tok))) return it;
-    }
-    return null;
-  };
+  const billingNeedsReview = [];
   if (!opts.skipGmail) {
     let messages = [];
     try {
@@ -962,9 +973,13 @@ async function runSubsAlert(opts, personalClient, nowDate) {
       const combined = frm + ' ' + subj;
       if (muteRegexes.some(re => re.test(combined))) continue;
       if (billingFailure(m)) {
+        const matchedSub = sourceMode === 'ontology' ? billingWriteTarget(m, items) : null;
+        if (!matchedSub) {
+          billingNeedsReview.push(sha256Hex(m.id).slice(0, 14));
+          continue;
+        }
         failHits.push(`- [${m.date.slice(0, 16)}] ${frm.slice(0, 40)}｜${subj}`);
-        const matchedSub = matchOntologySub(combined);
-        if (opts.mode === 'apply' && matchedSub && matchedSub.status !== 'payment_failed') {
+        if (opts.mode === 'apply') {
           try {
             const evId = `ev-subfail-${sha256Hex(String(m.id)).slice(0, 14)}`;
             const excerpt = cleanText(`[Gmail 扣费告警] ${frm}｜${subj}`, 900) ?? subj;
@@ -1019,7 +1034,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
   const summary = { status: billingReadFailure || billingWriteFailures.length ? 'error' : 'ok',
-    job: 'subs-alert', sourceMode, billingCoverage, billingReadFailure, billingWriteFailures,
+    job: 'subs-alert', sourceMode, billingCoverage, billingReadFailure, billingWriteFailures, billingNeedsReview,
     subscriptionsChecked: items.length, flaggedSubscriptionIds };
   if (lines.length === 0) return { ...summary, silent: true };
 
@@ -1344,7 +1359,11 @@ function parseArgs(argv) {
     if (a === '--job') opts.job = String(argv[++i] ?? '').trim();
     else if (a === '--dry-run') opts.mode = 'dry-run';
     else if (a === '--apply') opts.mode = 'apply';
-    else if (a === '--personal-home') opts.personalHomeDir = resolve(argv[++i] ?? '');
+    else if (a === '--personal-home') {
+      const root = argv[++i];
+      if (!root?.trim() || root.startsWith('--')) throw new Error('缺少个人域目录');
+      opts.personalHomeDir = resolve(root);
+    }
     else if (a === '--personal-gateway-url') opts.personalGatewayUrl = String(argv[++i] ?? DEFAULT_PERSONAL_GATEWAY_URL).trim();
     else if (a === '--personal-token') opts.personalToken = String(argv[++i] ?? '').trim();
     else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
@@ -1364,10 +1383,11 @@ export async function runLifeAutomation(opts) {
   if (!opts.job || !VALID_JOBS.has(opts.job)) {
     throw new Error(`必须指定合法 job（${[...VALID_JOBS].join(' | ')}），收到: ${opts.job}`);
   }
+  opts = { ...opts, personalHomeDir: resolve(opts.personalHomeDir ?? process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal')) };
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
   if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
-  const personalClient = createClient(opts.personalGatewayUrl, personalToken);
+  const personalClient = createClient(opts.personalGatewayUrl, personalToken, opts.personalHomeDir);
 
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
   const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;

@@ -187,3 +187,163 @@ test('空漏斗须确认 Bitable 完整分页，拒绝降级与关联读取失�
   await assert.rejects(read({ status: 'skipped' }), /询盘/);
   await assert.rejects(read({}, [row('GrowthHypothesis', 'hyp-a')]), /targetPage/);
 });
+
+test('待办实际连接名通过正式入口，旧名称不能签名', async t => {
+  const { verifyCompanyInput } = await import('./verify-company-input.mjs');
+  const f = fixture(t);
+  Object.assign(f.binding, { pipeline: 'feishu-bound-task-completion-pipeline',
+    connection: 'feishu-bound-task-signals-csv', inputPath: join(f.home, 'pipeline-inputs', 'feishu_task_completion_signals.csv') });
+  f.save();
+  f.install();
+  writeFileSync(f.binding.inputPath, 'id,name,taskGuid,workItemId,eventDigest\n');
+  const env = { MDN_COMPANY_HOME: f.home, MDN_OPERATOR_TOKEN: 'fixture', MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'all_linked' };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    if (url.endsWith('health?strict=1')) return Response.json({ status: 'ok', ontologyRelease: f.manifest.release });
+    calls.push(JSON.parse(opts.body).query.type);
+    return Response.json({ items: [] });
+  });
+  await verifyCompanyInput(['tasks', '--publish']);
+  assert.deepEqual(calls, ['WorkItem']);
+  assert.equal(JSON.parse(readFileSync(f.path)).payload.inputs[0].connectionId, f.binding.connectionId);
+  f.binding.connection = 'feishu-task-signals-csv';
+  f.save();
+  await assert.rejects(verifyCompanyInput(['tasks']), /绑定不符/);
+});
+
+test('漏斗凭证在历史去重前拒绝缺失、重复和归属冲突，不输出敏感错误', async () => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const opportunity = id => row('Opportunity', id);
+  const read = (fields, opportunities = [opportunity('opp-a'), opportunity('opp-b')], evidence = []) =>
+    verifySeoSnapshot('funnel', { siteUrl: page.properties.url, gatewayUrl, token: 'test',
+      readInquiries: async () => ({ status: 'measured', transport: 'openapi', incompletePagination: false,
+        records: fields.map((fields, i) => ({ record_id: 'rec' + i, fields })),
+        stats: { pagesFetched: 1, recordsFetched: fields.length } }),
+      fetcher: async (_, opts) => Response.json({ items: ({
+        WebPage: [page], Opportunity: opportunities, Evidence: evidence,
+      })[JSON.parse(opts.body).query.type] ?? [] }),
+    });
+  const inquiry = { inquiryId: 'inq_1', opportunity: 'opp-a' };
+  assert.equal((await read([inquiry])).rows, 1);
+  await assert.rejects(read([{ utmMedium: 'example' }]), err => companyFailureCode(err) === 'FUNNEL_INQUIRY_ID_INVALID');
+  await assert.rejects(read([inquiry, inquiry]), /身份重复/);
+  await assert.rejects(read([{ ...inquiry, opportunity: ['opp-a', 'opp-b'] }]), /归属冲突/);
+  await assert.rejects(read([{ ...inquiry, opportunity: 'opp-unknown' }]), /归属冲突/);
+  await assert.rejects(read([inquiry], undefined, [row('Evidence', 'ev-funnel-1',
+    { sourceId: 'inq_1', sourceSystem: 'website_inquiry', matchedOpportunityId: 'opp-b' })]), /归属冲突/);
+  await assert.rejects(read([inquiry], [row('Opportunity', 'opp-a', { sourceId: 'inq_1' }),
+    row('Opportunity', 'opp-b', { sourceId: 'inq_1' })]), /身份重复/);
+  assert.equal(companyFailureCode(new Error('sensitive detail')), 'COLLECTION_UNVERIFIED');
+  assert.equal(companyFailureCode(new Error('妙记采集不完整')), 'MINUTES_INCOMPLETE');
+  assert.equal(companyFailureCode(new Error('站点巡检不完整')), 'CRAWL_INCOMPLETE');
+});
+
+test('账单区间锚点必须来自同域同绑定的已验签空表，拒绝伪造时间', async t => {
+  const f = fixture(t);
+  f.manifest.ontology = 'PersonalLife';
+  Object.assign(f.binding, { pipeline: 'personal-subs-billing-evidence-pipeline',
+    connection: 'personal-subs-billing-evidence-csv', inputPath: join(f.home, 'pipeline-inputs', 'subs_billing_evidence.csv') });
+  f.save();
+  f.install();
+  const csv = 'id,dedupeKey,updatedAt,row_json\n';
+  writeFileSync(f.binding.inputPath, csv);
+  const seen = [];
+  const read = publish => collectVerifiedInput(f.home, 'billing', async ({ priorBilling }) => {
+    seen.push(priorBilling);
+    return { complete: true, confirmedEmpty: true, rows: 0, csv };
+  }, { publish });
+  const first = await read(true);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await read(false);
+  assert.deepEqual(seen, [null, first.collectedAt]);
+  const raw = JSON.parse(readFileSync(f.path));
+  raw.payload.inputs[0].collectedAt = '2025-01-01T00:00:00.000Z';
+  writeFileSync(f.path, JSON.stringify(raw));
+  await assert.rejects(read(true), /锚点无效/);
+  assert.equal(seen.length, 2);
+});
+
+test('妙记 1.0.96 全量查询固定 UTC 上界并跨页复用，不添加开始时间', async () => {
+  const now = new Date('2026-12-20T06:05:04.003Z');
+  const pages = [];
+  const runCommand = async (_, args) => {
+    if (args[1] === '+detail') {
+      const token = args[args.indexOf('--minute-tokens') + 1];
+      return { ok: true, stdout: JSON.stringify({ data: { minute_token: token, summary: 'fixture' } }) };
+    }
+    pages.push(args);
+    const next = args.includes('--page-token');
+    return { ok: true, stdout: JSON.stringify({ data: {
+      items: [{ minute_token: next ? 'b' : 'a', create_time: '1760000000', title: 'fixture' }],
+      has_more: !next, page_token: next ? '' : 'second',
+    } }) };
+  };
+  await verifyAuxSnapshot('minutes', { now, gatewayUrl, token: 'fixture', fetchImpl: mock([]), runCommand });
+  assert.equal(pages.length, 2);
+  for (const args of pages) {
+    assert.equal(args.includes('--start'), false);
+    assert.equal(args[args.indexOf('--end') + 1], now.toISOString());
+  }
+  assert.equal(pages[1][pages[1].indexOf('--page-token') + 1], 'second');
+});
+
+test('HTTP 404 保留真实状态和单独诊断，哪怕旧快照也是 404 仍然拒签', async t => {
+  const { crawlSiteInventory, formatCsv, SITE_CRAWL_HEADERS } = await import('./extract-seo-geo-inputs.mjs');
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const siteUrl = page.properties.url;
+  const fetcher = async url => url.startsWith(gatewayUrl) ? Response.json({ items: [page] }) :
+    url.endsWith('.xml') ? new Response('<urlset><url><loc>' + siteUrl + '</loc></url></urlset>') :
+      new Response('missing', { status: 404 });
+  const result = await crawlSiteInventory({ existingWebPages: [page], siteUrl, fetcher, verifySnapshot: true, registeredOnly: true });
+  assert.equal(result.rows[0].httpStatus, 404);
+  assert.equal(result.stats.errorCount, 0);
+  assert.equal(result.stats.http200Count, 0);
+  const inputPath = join(temp(t), 'crawl.csv');
+  const csv = formatCsv(SITE_CRAWL_HEADERS, result.rows);
+  writeFileSync(inputPath, csv);
+  await assert.rejects(verifySeoSnapshot('crawl', { inputPath, siteUrl, fetcher, gatewayUrl, token: 'fixture' }),
+    err => companyFailureCode(err) === 'CRAWL_HTTP_404');
+  assert.equal(readFileSync(inputPath, 'utf8'), csv);
+});
+
+test('妙记 1.0.96 精确串行核对 search、get 和 detail，展示时间不参与推断', async () => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const title = '合成科技客户会议';
+  const fetchImpl = async (_, opts) => Response.json({ items: JSON.parse(opts.body).query.type === 'Organization'
+    ? [row('Organization', 'org-acc_sample', { name: '合成科技' })] : [] });
+  const calls = [];
+  const read = (meta = {}, detail = {}) => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', fetchImpl, now: new Date('2026-12-01T01:02:03Z'),
+    runCommand: async (_, args) => {
+      calls.push(args[1]);
+      let data;
+      if (args[1] === '+search') data = { has_more: false, items: [
+        { token: 'fixture', display_info: { title: 'display', date: '昨天' }, meta_data: {} },
+      ] };
+      else if (args[1] === 'minutes') {
+        assert.equal(args[2], 'get');
+        assert.equal(args[args.indexOf('--minute-token') + 1], 'fixture');
+        data = { minute: { token: 'fixture', status: 0, title, create_time: '1760000000000', url: 'fixture', ...meta } };
+      } else {
+        assert.equal(args[args.indexOf('--minute-tokens') + 1], 'fixture');
+        data = { minutes: [{ minute_token: 'fixture', title, note_id: 'note-fixture',
+          artifacts: { summary: '合成科技议程', todos: [{ content: '例行检查' }] }, ...detail }] };
+      }
+      return { ok: true, stdout: JSON.stringify({ ok: true, data }) };
+    },
+  });
+  const result = await read();
+  assert.deepEqual(calls, ['+search', 'minutes', '+detail']);
+  assert.equal(result.rows, 1);
+  assert.ok(result.csv.includes(new Date(1760000000000).toISOString()));
+  assert.match(result.csv, /例行检查/);
+  for (const meta of [{ status: 1 }, { token: 'wrong' }, { create_time: '昨天' }, { create_time: '1760000000' }])
+    await assert.rejects(read(meta), err => companyFailureCode(err) === 'MINUTES_METADATA_FAILED');
+  for (const detail of [{ minute_token: 'wrong' }, { title: 'other' }, { artifacts: {} }])
+    await assert.rejects(read({}, detail), err => companyFailureCode(err) === 'MINUTES_DETAIL_FAILED');
+});

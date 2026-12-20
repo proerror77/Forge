@@ -90,3 +90,109 @@ test('Gmail 桥接缺失时保留独立提醒预览，失败退出且无外部�
   assert.equal(result.delivery.dispatched, false);
   assert.deepEqual(calls, [['http://mock.invalid/ontology/functions', 'ListSubscriptions']]);
 });
+
+test('全量读取与首批可写范围独立，拒绝共享词、歧义、多产品和非活动订阅', async () => {
+  const { billingWriteTarget } = await import('./run-life-automation.mjs');
+  const targets = ['Acme Cloud', 'Acme Studio'].map((name, i) => ({ name, id: 's' + i, status: 'active', revision: 1 }));
+  const match = (subject, items = targets) => billingWriteTarget({ originalBatch: true, subject }, items);
+  assert.equal(match('Payment Failed Acme'), null);
+  assert.equal(match('Payment Failed Acme Cloud'), targets[0]);
+  assert.equal(match('Payment Failed Acme Cloud + Acme Studio'), null);
+  assert.equal(match('Payment Failed Acme Cloud', [targets[0], { ...targets[0], id: 's2' }]), null);
+  for (const status of ['paused', 'cancel_pending', 'watch', 'cancelled', 'resolved', 'payment_failed', undefined])
+    assert.equal(match('Acme Cloud Payment Failed', [{ ...targets[0], status }]), null);
+  const opts = bridge(({ pageToken, maxResults }) => {
+    assert.equal(maxResults, 8);
+    return ok(pageToken ? { messages: [{ id: 'b' }] } : { messages: [{ id: 'a' }], nextPageToken: 'next' });
+  }, id => metadata(id, 'Acme Cloud Payment failed'));
+  const { messages } = await readBillingMessages(opts);
+  assert.equal(billingWriteTarget(messages[0], targets), targets[0]);
+  assert.equal(billingWriteTarget(messages[1], targets), null);
+});
+
+test('有历史候选时不能靠近一天空批次推进，核验重叠窗口并拒绝断档和未来水位', async () => {
+  const { billingFailureCode } = await import('./verify-billing-input.mjs');
+  const collectedAt = '2026-12-20T10:00:00.000Z';
+  const priorBilling = '2026-12-16T10:00:00.000Z';
+  const from = Date.parse(priorBilling) - 86400000;
+  const read = (prior, omitted = false, recentFailure = false) => verifyBillingSnapshot({
+    collectedAt, priorBilling: prior, ...bridge(({ q }) => {
+      if (q.startsWith('after:')) {
+        assert.ok(q.startsWith('after:' + (from / 1000 - 1) + ' '));
+        return ok(omitted ? { resultSizeEstimate: 0 } : { messages: [{ id: 'new' }] });
+      }
+      return ok({ messages: [{ id: 'old' }, { id: 'new' }] });
+    }, id => {
+      const data = JSON.parse(metadata(id, id === 'old' || recentFailure ? 'Payment Failed' : 'Receipt').stdout);
+      return ok({ ...data, internalDate: String(from + (id === 'old' ? -99999 : 99999)) });
+    }),
+  });
+  await assert.rejects(read(null), err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED' &&
+    err.coverage.historicalCandidates === 1 && !err.coverage.continuous);
+  const result = await read(priorBilling);
+  assert.ok(result.coverage.continuous);
+  assert.equal(result.coverage.historicalCandidates, 1);
+  assert.equal(result.coverage.periodCandidates, 0);
+  assert.equal(result.coverage.overlapMessages, 1);
+  await assert.rejects(read(priorBilling, true), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
+  await assert.rejects(read(priorBilling, false, true), err => billingFailureCode(err) === 'BILLING_CANDIDATE_PRESENT');
+  await assert.rejects(read(collectedAt), err => billingFailureCode(err) === 'BILLING_ANCHOR_INVALID');
+  assert.equal(billingFailureCode(new Error('sensitive detail')), 'BILLING_UNVERIFIED');
+});
+
+test('子进程 --personal-home 的账单写入、状态与默认目录隔离，只有唯一活动产品可执行', async t => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { createServer } = await import('node:http');
+  const home = mkdtempSync(join(tmpdir(), 'billing-cli-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const selected = join(home, 'explicit');
+  const fallback = join(home, 'default');
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const route = payload.action ?? payload.function ?? req.url.split('/').at(-1);
+    calls.push(route);
+    const responses = {
+      ListSubscriptions: { items: ['Acme Cloud', 'Acme Studio', 'Beta', 'Gamma'].map((serviceName, i) =>
+        ({ serviceName, id: 's' + i, revision: 1, status: i === 2 ? 'paused' : 'active' })) },
+      list_pipelines: { items: [{ id: 'billing-pipeline', name: 'personal-subs-billing-evidence-pipeline', version: '1.1.0' }] },
+      capture_input_snapshot: { id: 'snapshot' },
+      run_pipeline: { id: 'build', state: 'succeeded', inputRows: 1, emittedRows: 1, droppedRows: 0, quarantinedRows: 0 },
+      FlagSubscriptionPaymentFailure: { id: 's0' }, RequestSelfSync: { id: 'mock' },
+    };
+    res.writeHead(responses[route] ? 200 : 400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(responses[route] ?? {}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  // 只运行临时的本地桥接模拟，所有网关调用均指向临时回环服务。
+  writeFileSync(join(home, 'python3'), '#!' + process.execPath + '\n' + `
+    const {id, pageToken} = JSON.parse(process.argv.at(-1));
+    const products = {a:'Acme', b:'Acme Cloud Acme Studio', c:'Beta', d:'Acme Cloud', e:'Gamma'};
+    console.log(JSON.stringify(id ? {id, payload:{headers:[
+      {name:'From',value:'billing@example.invalid'}, {name:'Subject',value:products[id]+' payment failed'},
+      {name:'Date',value:'2026-12-20'}]}} : pageToken ? {messages:[{id:'e'}]} :
+      {messages:['a','b','c','d'].map(id=>({id})),nextPageToken:'next'}));
+  `, { mode: 0o700 });
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./run-life-automation.mjs', import.meta.url)),
+    '--job', 'subs-alert', '--apply', '--personal-token', 'fixture', '--personal-home', selected,
+    '--personal-gateway-url', 'http://127.0.0.1:' + server.address().port,
+  ], { env: { PATH: home, HOME: home, MDN_PERSONAL_HOME: fallback, MDN_GWS_BRIDGE_PATH: join(home, 'python3') } });
+  const result = JSON.parse(stdout);
+  assert.deepEqual(result.flaggedSubscriptionIds, ['s0']);
+  assert.equal(result.billingNeedsReview.length, 4);
+  assert.equal(result.billingCoverage.messages, 5);
+  assert.deepEqual(calls, ['ListSubscriptions', 'list_pipelines', 'capture_input_snapshot', 'run_pipeline',
+    'FlagSubscriptionPaymentFailure', 'RequestSelfSync']);
+  assert.equal(existsSync(fallback), false);
+  assert.ok(existsSync(join(selected, 'state', 'subs-alert-state.json')));
+  assert.match(readFileSync(join(selected, 'pipeline-inputs', 'subs_billing_evidence.csv'), 'utf8'), /messages\/d/);
+});

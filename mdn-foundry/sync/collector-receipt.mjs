@@ -1,12 +1,12 @@
 // 仅供单域采集进程使用。绑定来自经核验的安装清单，不从 CSV、日志或任务输入推断。
-import { createHash, createPrivateKey, randomUUID, sign, verify } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const sources = {
   organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
   persons: ['crm-persons-pipeline', 'crm-person-csv', 'crm_persons.csv'],
-  tasks: ['feishu-bound-task-completion-pipeline', 'feishu-task-signals-csv', 'feishu_task_completion_signals.csv'],
+  tasks: ['feishu-bound-task-completion-pipeline', 'feishu-bound-task-signals-csv', 'feishu_task_completion_signals.csv'],
   minutes: ['meeting-minutes-pipeline', 'meeting-minutes-csv', 'meeting_minutes.csv'],
   assets: ['sales-assets-pipeline', 'sales-assets-csv', 'sales_assets.csv'],
   crawl: ['pipe-mdn-site-crawl', 'mdn-site-crawl-csv', 'mdn_site_crawl.csv'],
@@ -55,7 +55,27 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
     bindings.filter(b => b.scheduleId === scheduleId || b.pipelineId === pipelineId ||
       b.connectionId === connectionId || b.inputPath === inputPath).length === 1, '采集输入绑定不符');
   const collectedAt = new Date().toISOString(); // 最保守地使用真实读取开始时间
-  const snapshot = await collect({ inputPath, release });
+  const path = join(output, scheduleId + '.json');
+  const scope = { version: 1, owner, ontology, release, pipelineId, definitionDigest, scheduleId, actor };
+  let priorBilling = null;
+  if (source === 'billing' && existsSync(path)) {
+    // 不能拿文件时间、健康检查或人工输入的时间当作连续采集锚点。
+    try {
+      const { payload, signature } = JSON.parse(readFileSync(checked(path), 'utf8'));
+      const [prior] = payload.inputs;
+      const publicKey = createPublicKey(readFileSync(checked(join(dir, 'collector-public.pem'))));
+      check(publicKey.asymmetricKeyType === 'ed25519' && Object.entries(scope).every(([k, v]) => payload[k] === v) && payload.inputs.length === 1 &&
+        prior.connectionId === connectionId && prior.complete === true && prior.rows === 0 &&
+        prior.contentSha256 === hash(readFileSync(checked(inputPath))) &&
+        new Date(prior.collectedAt).toISOString() === prior.collectedAt && prior.collectedAt < collectedAt &&
+        verify(null, Buffer.from(JSON.stringify(canonical(payload))), publicKey, Buffer.from(signature, 'base64')),
+        '账单连续采集锚点无效');
+      priorBilling = prior.collectedAt;
+    } catch {
+      throw new Error('账单连续采集锚点无效');
+    }
+  }
+  const snapshot = await collect({ inputPath, release, collectedAt, priorBilling });
   check(snapshot?.complete === true && typeof snapshot.csv === 'string' && snapshot.csv.length > 0 &&
     Number.isSafeInteger(snapshot.rows) && snapshot.rows >= 0 &&
     (snapshot.rows > 0 || snapshot.confirmedEmpty === true), '缺少完整上游采集证据');
@@ -65,7 +85,7 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
       hash(readFileSync(checked(inputPath))) === contentSha256, '实际文件与采集结果或绑定不一致');
   }
   compare();
-  const payload = { version: 1, owner, ontology, release, pipelineId, definitionDigest, scheduleId, actor,
+  const payload = { ...scope,
     inputs: [{ connectionId, contentSha256, rows: snapshot.rows, collectedAt, complete: true }] };
   const summary = { source, pipeline, collectedAt, rows: snapshot.rows, contentSha256, publish };
   if (snapshot.coverage) summary.coverage = snapshot.coverage;
@@ -76,7 +96,6 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
   const bytes = Buffer.from(JSON.stringify(canonical(payload)));
   const signature = sign(null, bytes, key);
   check(verify(null, bytes, pem, signature), '签名与部署公钥不符');
-  const path = join(output, scheduleId + '.json');
   const temp = path + '.' + randomUUID();
   try {
     writeFileSync(temp, JSON.stringify({ payload, signature: signature.toString('base64') }),
