@@ -337,6 +337,11 @@ function sha256Hex(val) {
   return createHash('sha256').update(String(val)).digest('hex');
 }
 
+// Source and object identifiers are case-sensitive, unlike human titles.
+function exactLinkKey(prefix, parts) {
+  return `${prefix}-${sha256Hex(JSON.stringify(parts)).slice(0, 24)}`;
+}
+
 function makeSlugKey(prefix, raw) {
   const hash = sha256Hex(String(raw ?? '').trim().toLowerCase()).slice(0, 18);
   return `${prefix}-${hash}`;
@@ -3292,7 +3297,9 @@ export async function bindPersistedInteractionContexts({
     });
     await client.applyAction(
       'BindInteractionContext',
-      `${prefix}-${item._interactionId}-${hourTag}`,
+      prefix === 'bind-wx'
+        ? exactLinkKey('bind-wx', [item._interactionId, item._evidenceId, hourTag])
+        : `${prefix}-${item._interactionId}-${hourTag}`,
       {
         interaction: { type: 'Interaction', id: item._interactionId },
         participantRefs: peer ? [selfRef, peer] : [selfRef],
@@ -3954,6 +3961,44 @@ function effectiveWechatAudit(audit, lines, anchors) {
   });
 }
 
+// An identity on a DM is not a claim about the relationship. Only direct
+// declarations establish a scope. Never persist a model-invented scope.
+const WECHAT_RELATIONS = new Map([
+  ['partner', /^(?:我们是(?:情侣|伴侣|恋人|夫妻)|你是我的?(?:男朋友|女朋友|伴侣|爱人)|we are (?:partners|a couple)|you are my (?:partner|boyfriend|girlfriend))$/iu],
+  ['family', /^(?:我们是一家人|你是我的?(?:爸爸|妈妈|哥哥|姐姐|弟弟|妹妹)|we are family)$/iu],
+  ['friend', /^(?:我们是朋友|你是我的?朋友|we are friends|you are my friend)$/iu],
+  ['close_friend', /^(?:我们是好朋友|你是我的?好朋友|we are close friends|you are my best friend)$/iu],
+  ['coach', /^(?:你是我的?教练|我是你的?教练|you are my coach|i am your coach)$/iu],
+  ['hobby_partner', /^(?:我们是(?:拳友|球友|跑友)|we are training partners)$/iu],
+]);
+
+function statedWechatRelationship(row, messages) {
+  const pattern = WECHAT_RELATIONS.get(row.relationshipType);
+  if (!pattern || row.basisKind !== 'stated' || !messages.length) return false;
+  return messages.every(m => m && pattern.test(m.text.replace(/[。.!！]+$/u, '').trim()));
+}
+
+function groundedWechatMatter(row, source, messages) {
+  const title = typeof row.title === 'string' && normalizeTitleFingerprint(row.title);
+  if (source.isGroup || !source._contactIdentityId || !title || title.length < 3 ||
+      !['personal_practice', 'social_arrangement', 'life_admin'].includes(row.matterKind) ||
+      row.projectRef || ![row.purpose, row.personalRole].every(v => typeof v === 'string' && v.trim())) return false;
+  return messages.some(m => m?.self && !QUESTION.test(m.text) && !NEGATED.test(m.text) &&
+    !UNSETTLED.test(m.text) && !FINISHED.test(m.text) && !SHARED.test(m.text) &&
+    /^(?:我(?:会|将|要)?(?:长期|持续|继续|每周|每月)(?:负责|跟进|推进|组织|筹备|管理)|i (?:will )?continue to (?:manage|organize|coordinate|oversee)\b)/i.test(m.text) &&
+    normalizeTitleFingerprint(m.text).includes(title));
+}
+
+export function wechatMatterKey(cid, title) {
+  return exactLinkKey('mat-wx', [cid, normalizeTitleFingerprint(title)]);
+}
+
+export function relationshipRequestKey(personId, rel, scope, hour, wechat) {
+  return wechat
+    ? exactLinkKey('rel-wx', [personId, rel.relationshipType, scope, rel.evidenceId, hour])
+    : `rel-${personId}-${rel.relationshipType}-${scope}-${hour}`;
+}
+
 // Numbering is request-local. Two chunks of the same conversation can share an
 // Interaction and contact, so neither is a safe substitute for the Evidence ID.
 export function validateWechatExtraction(result, observations, context = {}) {
@@ -3997,18 +4042,24 @@ export function validateWechatExtraction(result, observations, context = {}) {
     if (ns.some(n => weak(audit[n - 1][1]) || weak(lines[n - 1].literal?.[0]) ||
         weak(auditRows?.[n - 1].category))) return hold('weak_source');
     // PersonalLife preference writes bind the owner, never the speaker's peer.
-    if (kind === 'preferences' && row.polarity &&
+    if (kind === 'preferences' &&
         (typeof row.subjectKey !== 'string' || !row.subjectKey.trim())) return hold('missing_preference_subject');
     if (kind === 'preferences' && !ns.some(n => {
       const { message, literal } = lines[n - 1];
       return message?.self && !THIRD_PARTY.test(message.text) && !REQUEST.test(message.text) &&
-        literal?.[1] !== 'shared_content' && (row.basisKind !== 'stated' || literal?.[1] === 'explicit_preference');
+        literal?.[1] === 'explicit_preference' && !/今天|这次|這次|暂时|暫時|this time|today/i.test(message.text);
     })) return hold('wrong_preference_source');
+    if (kind === 'relationships' && !statedWechatRelationship(row, ns.map(n => lines[n - 1].message))) {
+      return hold('unverified_relationship');
+    }
     if (kind === 'people' && (source.isGroup || !source._contactIdentityId ||
         row.contactIdentityId !== source._contactIdentityId ||
         (row.relationships != null && !Array.isArray(row.relationships)))) return hold('wrong_contact');
     if (kind === 'matters' && (!Array.isArray(row.interactionIds) || row.interactionIds.length !== 1 ||
         row.interactionIds[0] !== source._interactionId)) return hold('wrong_interaction');
+    if (kind === 'matters' && !groundedWechatMatter(row, source, ns.map(n => lines[n - 1].message))) {
+      return hold('unverified_matter');
+    }
     if (kind === 'events' && (row.operation === 'cancel' || row.operation === 'reschedule') &&
         !context.existingActiveEvents?.some(ev => ev.id && ev.id === row.matchedExistingEventId)) {
       return hold('missing_event_target');
@@ -4069,11 +4120,16 @@ export function validateWechatExtraction(result, observations, context = {}) {
   for (const kind of ['people', 'preferences', 'matters']) {
     result[kind].forEach((row, index) => {
       if (!accept(row, kind, index)) return;
-      if (kind !== 'people') batch[kind].push(row);
+      if (kind === 'matters') {
+        const source = lines[row.sourceNos[0] - 1].o;
+        batch.matters.push({ ...row, evidenceId: source._evidenceId, contactIdentityId: source._contactIdentityId });
+      } else if (kind !== 'people') batch[kind].push(row);
       else {
         const source = lines[row.sourceNos[0] - 1].o;
         const relationships = (row.relationships ?? []).filter((rel, i) =>
-          accept(rel, 'relationships', [index, i], source));
+          accept(rel, 'relationships', [index, i], source)).map(rel => ({
+            ...rel, contextScope: 'personal_' + rel.relationshipType,
+          }));
         batch.people.push({ ...row, relationships });
       }
     });
@@ -4658,7 +4714,7 @@ async function main() {
     matterKeyToRef.set(em.id, mRef);
     if (em.dedupeKey) matterKeyToRef.set(em.dedupeKey, mRef);
     if (em.accessScope) matterScopeById.set(em.id, em.accessScope);
-    if (em.title) {
+    if (em.title && !em.dedupeKey?.startsWith('mat-wx-')) {
       const nf = normalizeTitleFingerprint(em.title);
       existingMatterByNormTitle.set(nf, em);
       indexUniqueLabel(matterTitles, em.title, mRef);
@@ -4672,6 +4728,7 @@ async function main() {
 
   // Pass 1 registers the model's aliases only in the batch that declared them.
   for (const batch of extractedBatches) {
+    const isWechat = declarations.has(batch);
     const refs = createBatchReferences(declarations.get(batch) ?? batch, recallRefs);
     refsByBatch.set(batch, refs);
     // 1. People & Multi-context Relationships (collision-safe: never blind-merge distinct ContactIdentities by name)
@@ -4723,7 +4780,8 @@ async function main() {
       stats.peopleResolved += 1;
 
       for (const rel of p.relationships ?? []) {
-        if (!VALID_RELATIONSHIP_TYPES.has(rel.relationshipType)) continue;
+        if (!VALID_RELATIONSHIP_TYPES.has(rel.relationshipType) ||
+            (isWechat && !validEvidenceIds.has(rel.evidenceId))) continue;
         const evRefs =
           rel.evidenceId && validEvidenceIds.has(rel.evidenceId)
             ? [{ type: 'Evidence', id: rel.evidenceId }]
@@ -4734,7 +4792,7 @@ async function main() {
         const relScope = WORK_REL_TYPES.has(rel.relationshipType) ? 'WORK' : 'PRIVATE';
         await client.applyAction(
           'EstablishRelationship',
-          `rel-${pRef.id}-${rel.relationshipType}-${ctxScope}-${observedAt.slice(0, 13)}`,
+          relationshipRequestKey(pRef.id, rel, ctxScope, observedAt.slice(0, 13), isWechat),
           compact({
             subject: selfRef,
             counterparty: pRef,
@@ -4760,8 +4818,14 @@ async function main() {
       if (!mTitle || /^\[(?:公司|company)\]/i.test(mTitle)) continue;
       const mKind = VALID_MATTER_KINDS.has(m.matterKind) ? m.matterKind : 'personal_practice';
       const normMatterTitle = normalizeTitleFingerprint(mTitle);
-      const matchedMatter = existingMatterByNormTitle.get(normMatterTitle) ?? null;
-      const mDedupe = matchedMatter?.dedupeKey ?? makeSlugKey('mat', normMatterTitle);
+      if (isWechat && (!validCidIds.has(m.contactIdentityId) || !validEvidenceIds.has(m.evidenceId) ||
+          !validInteractionIds.has(m.interactionIds[0]))) continue;
+      // Legacy title-only records cannot establish that this DM owns the matter.
+      // Hold ambiguous legacy matches rather than claiming or duplicating one.
+      const matchedMatter = existingMatterByNormTitle.get(normMatterTitle);
+      if (isWechat && matchedMatter) continue;
+      const mDedupe = isWechat ? wechatMatterKey(m.contactIdentityId, mTitle)
+        : matchedMatter?.dedupeKey ?? makeSlugKey('mat', normMatterTitle);
       const extProj =
         m.projectRef &&
         m.projectRef.ontologyOrSystem &&
@@ -4822,7 +4886,7 @@ async function main() {
           participants: [{ person: selfRef, role: 'owner', active: true }],
         }),
       );
-      if (!matchedMatter) {
+      if (!matchedMatter && !isWechat) {
         existingMatterByNormTitle.set(normMatterTitle, { id: mRef.id, dedupeKey: mDedupe, title: mTitle, accessScope: mScope });
       }
       matterScopeById.set(mRef.id, mScope);
@@ -4871,7 +4935,10 @@ async function main() {
     const resolvePersonRef = isWechat
       ? (key, evidenceId) => refs.resolveWechatPeer(key, boundWechatPeers.get(evidenceId))
       : refs.people.resolve;
-    const resolveMatterRef = refs.matters.resolve;
+    const resolveMatterRef = isWechat
+      ? (key, evidenceId) => batch.matters.some(m => m.key === key && m.evidenceId === evidenceId)
+        ? refs.matters.resolveDeclared(key) : undefined
+      : refs.matters.resolve;
     // 2. Preferences (stated -> active, inferred -> candidate)
     for (const pref of batch.preferences ?? []) {
       if (!VALID_PREF_POLARITIES.has(pref.polarity) || !VALID_PREF_KINDS.has(pref.subjectKind)) {
@@ -4921,7 +4988,7 @@ async function main() {
     const observations = taskObservations.get(batch);
     const origins = createDecisionOriginIndex((declarations.get(batch) ?? batch).decisions ?? [], observations);
     for (const dec of batch.decisions ?? []) {
-      const mRef = resolveMatterRef(dec.matterKey);
+      const mRef = resolveMatterRef(dec.matterKey, dec.evidenceId);
       if (!mRef || !observations?.has(dec.evidenceId) || !validEvidenceIds.has(dec.evidenceId)) continue;
       const dTitle = desensitize(dec.title, 160);
       const dStmt = desensitize(dec.decisionStatement, 800);
@@ -4972,7 +5039,7 @@ async function main() {
       );
       const promisedBy = c.direction === 'to_self' ? counterRef : selfRef;
       const promisedTo = c.direction === 'to_self' ? selfRef : counterRef;
-      const mRef = resolveMatterRef(c.matterKey) ?? undefined;
+      const mRef = resolveMatterRef(c.matterKey, c.evidenceId) ?? undefined;
 
       const cRef = await client.applyAction(
         'MakeCommitment',
@@ -5083,7 +5150,7 @@ async function main() {
           nonSelfParticipantIds.push(pr.id);
         }
       }
-      const mRef = resolveMatterRef(ev.matterKey) ?? undefined;
+      const mRef = resolveMatterRef(ev.matterKey, ev.evidenceId) ?? undefined;
       const evChannel = resolveSourceChannel(ev.evidenceId, evidenceIdToChannel, 'manual');
       const allWorkParticipants =
         nonSelfParticipantIds.length > 0 && nonSelfParticipantIds.every(pid => isPersonWorkOnly(pid));
@@ -5126,7 +5193,7 @@ async function main() {
     for (const t of batch.tasks ?? []) {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
-      const mRef = resolveMatterRef(t.matterKey) ?? undefined;
+      const mRef = resolveMatterRef(t.matterKey, t.evidenceId) ?? undefined;
       const prepRef = refs.events.resolve(t.preparedEventKey);
       const commRef = refs.commitments.resolve(t.supportedCommitmentKey);
       const plan = planTask(t, tTitle, mRef?.id, taskObservations.get(batch));

@@ -88,14 +88,14 @@ test('hold weak, missing and foreign sources across object types, including nest
   };
   const { batch, held } = validateWechatExtraction(data, observations);
   assert.equal(batch.people.length, 1);
-  assert.deepEqual(batch.people[0].relationships, [cited]);
+  assert.deepEqual(batch.people[0].relationships, []);
   assert.equal(data.people[0].relationships.length, 3);
-  assert.deepEqual(batch.preferences, [cited]);
-  assert.deepEqual(batch.matters, [data.matters[2]]);
+  assert.deepEqual(batch.preferences, []);
+  assert.deepEqual(batch.matters, []);
   assert.deepEqual(batch.events, [event]);
   assert.deepEqual(batch.decisions, []);
   assert.deepEqual(batch.commitments, []);
-  assert.equal(held.length, 11);
+  assert.equal(held.length, 14);
 });
 
 test('missing provider receipt or partial extraction cannot advance the message checkpoint', async () => {
