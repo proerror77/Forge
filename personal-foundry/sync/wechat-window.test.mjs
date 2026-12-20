@@ -230,3 +230,146 @@ test('rotate past 24 chats despite reordering, preserve the queue on read failur
   const next = await run(chats);
   assert(next.threads.some(t => t.sessionKey === 'friend0'));
 });
+
+test('history comparison is private and never replays pre-floor rows into daily summaries, evidence or checkpoints', async () => {
+  const older = [-90, -80, -70, -60].map(i => msg(i));
+  const prior = { syncedAt: iso(-30) };
+  const historyReadback = {
+    owner: 'me', complete: true,
+    evidences: [
+      { status: 'active', sourceRef: { sourceSystem: 'wechat', externalId: 'friend' },
+        excerpt: '[' + iso(-90) + '] 我: body--90' },
+      { status: 'active', sourceRef: { sourceSystem: 'wechat', externalId: 'other' },
+        excerpt: '[' + iso(-60) + '] 我: body--60' },
+      { status: 'retracted', sourceRef: { sourceSystem: 'wechat', externalId: 'friend' },
+        excerpt: '[' + iso(-60) + '] 我: body--60' },
+    ],
+    interactions: [
+      { properties: { channel: 'wechat', sessionKey: 'friend',
+        summary: '[' + iso(-90) + '] 我: body--90 [' + iso(-80) + '] 我: body--80' } },
+      { channel: 'wechat', sessionKey: 'friend', dedupeKey: 'wx-backfill-1',
+        occurredWindow: { startAt: iso(-70) }, summary: 'body--70' },
+      { channel: 'wechat', sessionKey: 'friend', summary: '[' + iso(-61) + '] 我: body--60' },
+    ],
+  };
+  const data = await scan(older, { incremental: true, prior, historyReadback });
+  assert.deepEqual(data.window.beforeFloor, { total: 4, covered: 3, pendingReview: 1, uncertain: 0, readback: 'complete' });
+  assert.deepEqual(data.beforeFloorReceipts.map(r => r.matches),
+    [['evidence', 'interaction'], ['interaction'], ['backfill'], []]);
+  assert(!/friend|body--|2026|wx-backfill/.test(JSON.stringify(data.beforeFloorReceipts)));
+  assert(!JSON.stringify(buildPersonalWechatSyncReceipt(data)).includes('fingerprint'));
+  assert(!JSON.stringify(buildPersonalWechatSyncReceipt(data)).includes('body--60'));
+  assert.equal(data.beforeFloorPreview.length, 1);
+  assert.match(data.beforeFloorPreview[0].transcript, /body--60$/);
+  assert.doesNotMatch(data.beforeFloorPreview[0].transcript, /body--[789]0/);
+  assert.deepEqual(data.checkpoint.seen, {});
+  assert.equal(data.window.received, 5);
+  const pipeline = rows(data);
+  assert.equal(pipeline.evidences.length, 1);
+  assert.equal(pipeline.interactions.length, 1);
+  assert.doesNotMatch(JSON.stringify(pipeline), /body--[6789]0/);
+  assert.equal(data.threads[0].messageKeys.length, 1);
+  const noQuery = await scan(older, { incremental: true, prior });
+  assert.equal(noQuery.window.beforeFloor.uncertain, 4);
+  assert.equal(noQuery.beforeFloorReceipts, undefined);
+  assert.equal(noQuery.beforeFloorPreview, undefined);
+  assert.deepEqual(noQuery.threads, (await scan([], { incremental: true, prior })).threads);
+});
+
+test('partial, missing or wrong-account history, duplicates and redactions are never marked covered', async () => {
+  const prior = { syncedAt: iso(-30) };
+  const readback = { owner: 'me', complete: true, evidences: [], interactions: [] };
+  const older = [msg(-31), msg(-31, { id: 'second' }), msg(-35, { text: '13800000000' }), msg(-40)];
+  const run = historyReadback => scan(older, { incremental: true, prior, historyReadback });
+  const seen = await run(readback);
+  assert.equal(new Set(seen.beforeFloorReceipts.map(r => r.fingerprint)).size, 4);
+  assert.deepEqual(seen.window.beforeFloor, { total: 4, covered: 0, pendingReview: 1, uncertain: 3, readback: 'complete' });
+  for (const input of [null, { ...readback, owner: 'other' }, { ...readback, complete: false },
+    { ...readback, evidences: null }]) {
+    const data = await run(input);
+    assert.equal(data.window.beforeFloor.readback, 'unavailable');
+    assert.equal(data.window.beforeFloor.uncertain, 4);
+    assert.deepEqual(data.beforeFloorPreview, []);
+    assert(data.beforeFloorReceipts.every(r => r.state === 'uncertain'));
+  }
+});
+
+test('650 earlier personal messages are reviewable, 94 mixed messages are held and no earlier task inputs escape', async () => {
+  const n = 650;
+  const makeRows = count => Array.from({ length: count }, (_, i) => msg(i - count - 100));
+  const raw = [conversation('friend1', makeRows(196)), conversation('friend2', makeRows(454)),
+    conversation('mixed', makeRows(94)), conversation('client', makeRows(25))];
+  const data = await scan([], {
+    incremental: true, prior: { syncedAt: iso(-30) },
+    readSnapshot: () => ({ ...snapshot(), channels: { wechat: raw } }),
+    readWindow: async ({ peers, limit }) => {
+      assert(!peers.includes('client'));
+      return { allowed: new Set(['friend1', 'friend2']),
+        items: raw.map(c => ({ ...c, messages: c.messages.slice(-limit) })),
+        meta: { daemonSearch: { ownerFingerprint: 'me' } } };
+    },
+    historyReadback: { owner: 'me', complete: true, interactions: [], evidences: [] },
+  });
+  assert.deepEqual(data.window.beforeFloor, { total: n, covered: 0, pendingReview: n, uncertain: 0, readback: 'complete' });
+  assert.equal(data.beforeFloorReceipts.length, n);
+  const preview = data.beforeFloorPreview;
+  assert.equal(new Set(preview.flatMap(t => t.messageKeys.map(([key]) => key))).size, n);
+  assert(preview.every(t => t.messageKeys.length <= 18 && t.transcript.length <= 1800));
+  assert(preview.every(t => t.previewOnly === true));
+  assert.throws(() => rows({ threads: preview }), /Cannot ingest a WeChat history preview/);
+  assert(preview.every(t => !t._interactionId && !t._evidenceId));
+  assert.equal(data.window.held, 1);
+  assert.deepEqual(data.threads, []);
+  assert.deepEqual(rows(data).interactions, []);
+  assert.deepEqual(rows(data).evidences, []);
+  assert.deepEqual(confirmedWindow(data, new Set(), new Set(), new Set()).seen, {});
+});
+
+test('scope offline previews by individual receipts before grouping, preserving all receipts and live summaries', async () => {
+  const run = previewFingerprints => scan([-90, -80, -70, -60].map(i => msg(i)), {
+    incremental: true, prior: { syncedAt: iso(-30) },
+    historyReadback: { owner: 'me', complete: true, interactions: [], previewFingerprints,
+      evidences: [{ status: 'active', sourceRef: { sourceSystem: 'wechat', externalId: 'friend' },
+        excerpt: '[' + iso(-90) + '] 我: body--90' }] },
+  });
+  const full = await run();
+  assert.equal(full.beforeFloorPreview.length, 1);
+  const keys = full.beforeFloorReceipts.map(r => r.fingerprint);
+  const scoped = await run(new Set([keys[0], keys[1], keys[3]]));
+  assert.deepEqual(scoped.beforeFloorReceipts, full.beforeFloorReceipts);
+  assert.deepEqual(scoped.window.beforeFloor, full.window.beforeFloor);
+  assert.equal(scoped.beforeFloorPreview.length, 1);
+  assert.equal(scoped.beforeFloorPreview[0].messageKeys.length, 2);
+  assert.match(scoped.beforeFloorPreview[0].transcript, /body--80\n.*body--60$/);
+  assert.doesNotMatch(scoped.beforeFloorPreview[0].transcript, /body--[79]0/);
+  const pipeline = rows(scoped);
+  assert.deepEqual(pipeline, rows(full));
+  assert.doesNotMatch(JSON.stringify(pipeline), /body--[6789]0/);
+  for (const empty of [new Set(), new Set([keys[0]]), new Set(['f'.repeat(64)])]) {
+    const result = await run(empty);
+    assert.deepEqual(result.beforeFloorPreview, []);
+    assert.deepEqual(result.beforeFloorReceipts, full.beforeFloorReceipts);
+    assert.deepEqual(result.window.beforeFloor, full.window.beforeFloor);
+  }
+  for (const invalid of [null, [], 'all', new Set(['bad']), new Set([keys[1], 12])]) {
+    await assert.rejects(run(invalid), /Invalid WeChat preview fingerprint/);
+  }
+});
+
+
+test('serialized history previews cannot enter ingestion either directly or as dailyLatest', async () => {
+  const data = await scan([msg(-60)], {
+    incremental: true, prior: { syncedAt: iso(-30) },
+    historyReadback: { owner: 'me', complete: true, interactions: [], evidences: [] },
+  });
+  const [preview] = JSON.parse(JSON.stringify(data.beforeFloorPreview));
+  const [current] = data.threads;
+  assert.equal(preview.previewOnly, true);
+  for (const threads of [[current, preview], [{ ...current, dailyLatest: preview }]]) {
+    assert.throws(() => rows({ threads }), /Cannot ingest a WeChat history preview/);
+    assert(threads.every(t => !t._interactionId && !t._evidenceId && !t._contactIdentityId));
+  }
+  const normal = rows(data);
+  assert.equal(normal.interactions.length, 1);
+  assert.doesNotMatch(normal.interactions[0].summary, /body--60/);
+});

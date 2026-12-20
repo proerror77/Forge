@@ -13,7 +13,7 @@ const repositoryBus = new URL('../../mdn-foundry/sync/unified-channel-bus.mjs', 
 const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
-import { actionWindow, confirmedWindow, extendWechatWindow, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
+import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -1993,6 +1993,9 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       window.received = 0;
     }
     const threads = [];
+    const historical = [];
+    let beforeFloorCount = 0;
+    const companyClaims = new Set(Object.values(companyOnly).map(claim => claim?.rawKey));
     for (const conv of expanded.peers) {
       const sessionKey = conv.rawSourceRef.trim();
       const title = String(conv.peerName ?? sessionKey).trim();
@@ -2009,6 +2012,19 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         const sender = m.direction === 'outbound' ? '我'
           : desensitize(m.sender_name || m.sender || title, 100);
         const text = desensitize(txt, window ? Infinity : 220);
+        // Keep earlier messages out of action batches AND dailyLatest. A
+        // current-day Interaction must never incidentally replay old content.
+        if (checkpoint && Date.parse(at) < checkpoint.floor) {
+          if (checkpoint.owner && !companyOnly[conv.rawKey] && !companyClaims.has(conv.rawKey)) {
+            beforeFloorCount++;
+            if (deps.historyReadback !== undefined) {
+              historical.push({ sessionKey, title, isGroup: Boolean(conv.isGroup || sessionKey.endsWith('@chatroom')),
+                at, ms: Date.parse(at), key: m.messageKey, line: `[${at}] ${sender}: ${text}`, text, redacted: text !== txt });
+            }
+          }
+          window.received++;
+          continue;
+        }
         lines.push({ at, key: m.messageKey, line: `[${at}] ${sender}: ${text}` });
       }
       if (!lines.length) continue;
@@ -2032,6 +2048,43 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         const endAt = lines.at(-1).at;
         threads.push({ ...base, startAt, endAt: endAt === startAt ? addMinutesIso(startAt, 15) : endAt,
           transcript: recentWechatTranscript(lines.map(row => row.line), msgsPerChat) });
+      }
+    }
+    // Offline callers can supply independent, complete readbacks. Scheduled
+    // sync reports the count only; it never scans production history here.
+    let beforeFloorReceipts, beforeFloorPreview;
+    if (checkpoint?.owner && !window.unavailable && !window.ownerMismatch) {
+      if (deps.historyReadback !== undefined) {
+        const review = reviewWechatBeforeFloor(checkpoint.owner, historical, deps.historyReadback);
+        window.beforeFloor = review.summary;
+        beforeFloorReceipts = review.receipts;
+        // Only explicitly supplied, verified offline readbacks can yield a
+        // preview. Never merge it into threads, checkpoints or the sync receipt.
+        beforeFloorPreview = [];
+        // Restrict by original per-message receipts *before* segmentation.
+        // Filtering already-built chunks would also select unrelated messages.
+        const selected = deps.historyReadback?.previewFingerprints;
+        if (selected !== undefined && (!(selected instanceof Set) ||
+            [...selected].some(k => typeof k !== 'string' || !/^[a-f0-9]{64}$/.test(k)))) {
+          throw new TypeError('Invalid WeChat preview fingerprint set');
+        }
+        const byPeer = new Map();
+        historical.forEach((row, i) => {
+          const receipt = review.receipts[i];
+          if (receipt.state !== 'pendingReview' || (selected && !selected.has(receipt.fingerprint))) return;
+          if (!byPeer.has(row.sessionKey)) byPeer.set(row.sessionKey, []);
+          byPeer.get(row.sessionKey).push(row);
+        });
+        const stats = { oversized: 0 };
+        for (const earlier of byPeer.values()) {
+          const { sessionKey, title, isGroup } = earlier[0];
+          const base = { sourceSystem: 'wechat', channel: 'wechat', sessionKey, title, isGroup, previewOnly: true };
+          beforeFloorPreview.push(...segmentWechat(base, earlier, msgsPerChat, stats));
+        }
+        if (stats.oversized) window.beforeFloor.oversized = stats.oversized;
+      } else {
+        window.beforeFloor = { total: beforeFloorCount, covered: 0, pendingReview: 0,
+          uncertain: beforeFloorCount, readback: 'unavailable' };
       }
     }
     // Prefer recent chunks. Keep deferred messages eligible on the next run.
@@ -2063,6 +2116,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       cacheHit: true,
       cacheAgeMs: unified.ageMs,
       ...(window ? { window, checkpoint } : {}),
+      ...(beforeFloorReceipts ? { beforeFloorReceipts, beforeFloorPreview } : {}),
       stale: cachedStale,
       unknownShards: cachedUnknownShards,
       checkedChatCount,
@@ -3246,6 +3300,11 @@ export async function bindPersistedInteractionContexts({
 }
 
 export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, observedAt }) {
+  // Reject the entire batch before assigning IDs. An older preview can otherwise
+  // share the current daily Interaction's ID and overwrite its latest summary.
+  if (wechat.threads?.some(t => t.previewOnly || t.dailyLatest?.previewOnly)) {
+    throw new Error('Cannot ingest a WeChat history preview');
+  }
   const contactIdentities = [
     {
       id: 'cid-feishu-self',

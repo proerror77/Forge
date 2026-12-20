@@ -177,6 +177,67 @@ export function selectWechatPeers(peers, maxChats, owner, prior) {
   };
 }
 
+// Read-only comparison for already routed personal rows. A body match is
+// evidence of storage only, never of LLM extraction or task completion.
+// Input rows and source identifiers must not reach sync logs or checkpoints.
+export function reviewWechatBeforeFloor(owner, candidates, readback) {
+  const indexed = new Map();
+  const sessions = new Set(candidates.map(r => r.sessionKey));
+  const normalized = s => s.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  const bodyKey = (peer, ms, body) => hash([peer, ms, normalized(body)]);
+  const index = (peer, content, source, directTime) => {
+    if (!sessions.has(peer) || typeof content !== 'string') return;
+    const add = (ms, body) => {
+      if (!Number.isFinite(ms) || !body.trim()) return;
+      const id = bodyKey(peer, ms, body);
+      if (!indexed.has(id)) indexed.set(id, new Set());
+      indexed.get(id).add(source);
+    };
+    // Daily summaries may be single-line, even when they cover several messages.
+    for (const line of content.split(/\s+(?=\[\d{4}-\d{2}-\d{2}T)/u)) {
+      const parts = /^\[([^\]]+(?:Z|[+-]\d\d:\d\d))\] [^:：]*[:：]\s*(.*)$/u.exec(line);
+      if (parts) add(Date.parse(parts[1]), parts[2]);
+    }
+    if (directTime) add(Date.parse(directTime), content);
+  };
+  const ready = Boolean(owner && readback?.owner === owner && readback.complete === true &&
+    Array.isArray(readback.evidences) && Array.isArray(readback.interactions));
+  if (ready) {
+    for (const row of readback.evidences) {
+      const p = row?.properties ?? row;
+      if (p?.sourceRef?.sourceSystem === 'wechat' && p.status === 'active') {
+        index(p.sourceRef.externalId, p.excerpt, 'evidence');
+      }
+    }
+    for (const row of readback.interactions) {
+      const p = row?.properties ?? row;
+      if (p?.channel !== 'wechat') continue;
+      const backfill = p.dedupeKey?.startsWith('wx-backfill-');
+      index(p.sessionKey, p.summary, backfill ? 'backfill' : 'interaction',
+        backfill ? p.occurredWindow?.startAt : undefined);
+    }
+  }
+  const summary = { total: candidates.length, covered: 0, pendingReview: 0, uncertain: 0,
+    readback: ready ? 'complete' : 'unavailable' };
+  // The saved transcript cannot distinguish same-body duplicates at the same
+  // second. Never use a single persisted line to confirm multiple messages.
+  const counts = new Map();
+  const keys = candidates.map(c => {
+    const id = bodyKey(c.sessionKey, c.ms, c.text);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    return id;
+  });
+  const receipts = candidates.map((c, i) => {
+    const id = keys[i];
+    const uncertain = !ready || c.redacted || counts.get(id) !== 1;
+    const matches = uncertain ? [] : [...(indexed.get(id) ?? [])];
+    const state = uncertain ? 'uncertain' : matches.length ? 'covered' : 'pendingReview';
+    summary[state]++;
+    return { fingerprint: hash([owner, c.key]), state, matches };
+  });
+  return { summary, receipts };
+}
+
 export function segmentWechat(thread, lines, maxLines, stats, checkpoint) {
   const parts = [];
   let part;

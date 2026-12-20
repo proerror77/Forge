@@ -1392,6 +1392,8 @@ export async function collectWechatChannel({
   let ftsFailures = 0;
   for (const history of histories) {
     const { s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts } = history;
+    const mixed = overrides['wx:' + user]?.wechatScope === 'mixed';
+    const diagnosticPeer = mixed ? {} : { peerFingerprint: makePeerFingerprint('wechat', 'wx:' + user) };
     const msgs = [];
     let finalCaptured = captured;
     let ftsFailed = false;
@@ -1468,7 +1470,7 @@ export async function collectWechatChannel({
     }
     if (history.historyLimited || cacheAtLimit || searchAtLimit || finalCaptured.length >= maxMsgsPerChat) {
       limitDiagnostics.push({
-        peerFingerprint: makePeerFingerprint('wechat', 'wx:' + user),
+        ...diagnosticPeer,
         history: history.historyLimited, cache: cacheAtLimit, search: searchAtLimit,
         merged: finalCaptured.length >= maxMsgsPerChat,
       });
@@ -1482,7 +1484,8 @@ export async function collectWechatChannel({
     }
 
     if (historyFailed && threadRecoveredByFts === 0) {
-      warnings.push(`wechat history unavailable for ${desensitizeIntakeText(chatName || 'session', 40)}`);
+      warnings.push(mixed ? 'wechat history unavailable for isolated conversation'
+        : `wechat history unavailable for ${desensitizeIntakeText(chatName || 'session', 40)}`);
     }
 
     const seenWechatFinalIds = new Set();
@@ -1553,7 +1556,7 @@ export async function collectWechatChannel({
         : /unknown_shard/i.test(metaStatus) ? 'possibly_stale_unknown_shards'
         : 'possibly_stale';
       lagDiagnostics.push({
-        peerFingerprint: makePeerFingerprint('wechat', `wx:${user}`),
+        ...diagnosticPeer,
         status,
         ...(tailKind ? { tailKind } : {}),
         sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, null) : null,
@@ -1566,7 +1569,7 @@ export async function collectWechatChannel({
         ftsRecoveredMessages: threadRecoveredByFts,
         previewOnly,
       });
-      if (staleChats.length < 20) {
+      if (!mixed && staleChats.length < 20) {
         staleChats.push(compact({
           chat: chatName || user,
           username: user,
@@ -4261,6 +4264,31 @@ export async function saveCheckpoint(checkpointPath, checkpointDoc) {
 // Top-Level Orchestrator: collectAndIngest
 // ---------------------------------------------------------------------------
 
+// Count rows after source merging and before the shared bus. The raw collector
+// may include session summaries as placeholders, never evidence of a message.
+function routeWechatMessages(items, overrides) {
+  const conversations = [];
+  const counts = { raw: 0, previews: 0, mixedHeld: 0, personalOnly: 0, other: 0, beyond100: 0 };
+  for (const item of items) {
+    const n = item.messages?.length ?? 0;
+    counts.raw += n;
+    const conv = withoutWechatPreviews(item);
+    const bodies = conv?.messages?.length ?? 0;
+    counts.previews += n - bodies;
+    if (!conv) continue;
+    const scope = overrides[conv.rawKey]?.wechatScope;
+    if (scope === 'mixed') {
+      counts.mixedHeld += bodies;
+      continue;
+    }
+    if (scope === 'personal') counts.personalOnly += bodies;
+    else counts.other += bodies;
+    counts.beyond100 += Math.max(0, bodies - 100);
+    conversations.push(conv);
+  }
+  return { conversations, counts };
+}
+
 export async function collectAndIngest(options = {}) {
   const {
     mode = 'dry-run',
@@ -4396,8 +4424,11 @@ export async function collectAndIngest(options = {}) {
 
   if (collectedByChannel.wechat) {
     // Mixed conversations need message-level review before either automatic fan-out.
-    collectedByChannel.wechat = collectedByChannel.wechat.map(withoutWechatPreviews)
-      .filter(conv => conv && overrides[conv.rawKey]?.wechatScope !== 'mixed');
+    const { conversations, counts } = routeWechatMessages(collectedByChannel.wechat, overrides);
+    collectedByChannel.wechat = conversations;
+    if (wechatMeta) {
+      wechatMeta.messageCounts = { ...counts, published: counts.personalOnly + counts.other };
+    }
   }
   const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
   // Fan out before company matching/classification. No private payload in report.
@@ -4882,6 +4913,10 @@ export async function collectAndIngest(options = {}) {
           channelMeta: {
             wechat: {
               stale: Boolean(wechatMeta.stale),
+              // The snapshot is atomic. If it failed to publish, keep the
+              // route counts but never claim the eligible bodies reached it.
+              messageCounts: unifiedBusSnapshot ? wechatMeta.messageCounts
+                : { ...wechatMeta.messageCounts, published: 0, beyond100: 0 },
               unknownShards: wechatMeta.unknownShards ?? [],
               checkedChatCount: wechatMeta.checkedChatCount,
               ...(wechatMeta.limitedChatCount ? { limitedChatCount: wechatMeta.limitedChatCount } : {}),
