@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { linkSync, readFileSync, writeFileSync, statSync, renameSync, mkdirSync, mkdtempSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { existsSync, linkSync, readFileSync, writeFileSync, statSync, renameSync, mkdirSync, mkdtempSync, openSync, closeSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseEnv } from 'node:util';
@@ -473,6 +473,33 @@ export async function recoverBaseline(current, read, restore, register) {
   requireBaseline(await read(), recovered);
 }
 
+// Apollo compensates every attempted phase in reverse order, including an
+// apply that threw before returning a receipt. P4 and P6 share one publication:
+// never attempt a second reversal after a partial or ambiguous compensation.
+export function cutoverSteps({ backup, prewarm, repin, register, restore, verifyOriginal }) {
+  let recovery;
+  const compensate = async () => {
+    recovery ??= Promise.resolve().then(restore);
+    return await recovery;
+  };
+  const readOnlyRollback = async () => recovery ? await recovery : verifyOriginal();
+  return {
+    P0_PREFLIGHT_AND_BACKUP: { ...backup, rollback: readOnlyRollback },
+    P3_SOLUTIONS_AND_ALIGNMENTS: { ...prewarm, rollback: readOnlyRollback },
+    P4_WORKFLOW_REPIN: { ...repin, rollback: compensate },
+    P6_SCHEDULES_AND_ACCEPTANCE: { ...register, rollback: compensate },
+  };
+}
+
+export function recoveryGuard(observed, head, target, registrationAttempted) {
+  if (registrationAttempted && observed.baselineId === target.baselineId) {
+    requireBaseline(observed, target);
+    return target;
+  }
+  requireBaseline(observed, head);
+  return head;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   assert(args.length === 1 || (args.length === 3 && args[1] === '--apply'), 'Expected candidate directory [--apply previewDigest]');
@@ -581,7 +608,7 @@ async function run(args) {
     const changed = [];
     let committedRelease = null;
     let pids;
-    let registered = false;
+    let registrationAttempted = false;
     const install = c => installFile(c, changed);
 
     async function publish(reverse = false) {
@@ -642,46 +669,81 @@ async function run(args) {
       }));
     }
 
+    async function verifyRelease(sol, conn, generation, expectedFiles) {
+      const observed = await conn.metadata.active();
+      assert.equal(observed.release, sol.ontologyRelease);
+      assert.equal(observed.digest, sol.definitionDigest);
+      assert.equal(observed.runtimeId, sol.runtimeId);
+      assert.deepEqual(await heads(conn.db), flows.map(h => ({ ...h, published_release: sol.ontologyRelease,
+        publication_generation: String(BigInt(h.publication_generation) + generation) })));
+      for (const c of expectedFiles) {
+        const expected = generation === 1n ? c.after : c.before;
+        if (expected === null) assert(!existsSync(c.to), 'Unexpected script remains: ' + c.name);
+        else assert.equal(checksum(c.to), expected, 'Installed file drift: ' + c.name);
+      }
+      await health(sol);
+      roles.forEach(service);
+    }
+
+    async function verifyOriginal() {
+      await verifyRelease(original, prior, 0n, changes);
+      requireBaseline(await baseline(), head);
+      return { restored: true, release: original.ontologyRelease };
+    }
+
     async function rollback() {
-      if (registered) throw new Error('Registry changed; keep consistent release for operator reconciliation');
       const live = await metadata.active();
       const restore = { ...original };
       const files = () => restoreFiles(dir, changed);
-      const recover = () => recoverBaseline(head, baseline, async () => {
-        restore.ontologyRelease = await publish(true);
-        files();
-        await roll(restore, prior.db, true);
-        const reverted = structuredClone(current);
-        reverted.baselineId += '-recovered-' + restore.ontologyRelease.slice(0, 10);
-        Object.assign(reverted.solutions.find(s => s.ontology === ontology), restore);
-        for (const w of reverted.workflows.filter(w => w.ontology === ontology)) {
-          w.publishedRelease = restore.ontologyRelease;
-          w.generation = String(BigInt(w.generation) + 2n);
-        }
-        const recovery = apollo.validatePlatformBaseline(reverted);
-        assert((await hub('/check', { baseline: recovery })).ok);
-        return recovery;
-      }, async recovery => {
-        await unused(recovery.baselineId);
-        requireBaseline(await baseline(), head);
-        return hub('', recovery);
-      });
+      const recover = async () => {
+        const guard = recoveryGuard(await baseline(), head, target, registrationAttempted);
+        await recoverBaseline(guard, baseline, async () => {
+          restore.ontologyRelease = await publish(true);
+          files();
+          await roll(restore, prior.db, true);
+          await verifyRelease(restore, prior, 2n, changes);
+          const reverted = structuredClone(current);
+          reverted.baselineId += '-recovered-' + restore.ontologyRelease.slice(0, 10);
+          Object.assign(reverted.solutions.find(s => s.ontology === ontology), restore);
+          for (const w of reverted.workflows.filter(w => w.ontology === ontology)) {
+            w.publishedRelease = restore.ontologyRelease;
+            w.generation = String(BigInt(w.generation) + 2n);
+          }
+          const recovery = apollo.validatePlatformBaseline(reverted);
+          assert((await hub('/check', { baseline: recovery })).ok);
+          return recovery;
+        }, async recovery => {
+          await unused(recovery.baselineId);
+          requireBaseline(await baseline(), guard);
+          return hub('', recovery);
+        });
+      };
       await recoverPublication(committedRelease, live.release, active.release, release, files, recover);
-      return { restored: restore.ontologyRelease };
+      if (!committedRelease) return verifyOriginal();
+      return { restored: true, release: restore.ontologyRelease };
     }
 
     // P3 prewarms the candidate without exposing an unpinned release. P4
     // commits activation, authorization and workflows under one publication lock.
     // P6 is operational readback only. Do not submit a business acceptance receipt.
-    const steps = {
-      P0_PREFLIGHT_AND_BACKUP: { apply: async () => {
+    const steps = cutoverSteps({
+      restore: rollback,
+      verifyOriginal,
+      backup: { apply: async () => {
         requireBaseline(await baseline(), head);
         await blockers(db);
         for (const c of changes) backupFile(dir, c);
         save(join(dir, 'plan.json'), { headDigest: head.baselineDigest, current, target, plan, changes });
         return backup(dir);
+      }, verify: async (_, receipt) => {
+        assert.equal(checksum(join(dir, 'personal.dump')), receipt.dump);
+        assert.equal(checksum(join(dir, 'fleet.sqlite')), receipt.fleet);
+        assert.equal(readJson(join(dir, 'plan.json')).plan.planDigest, plan.planDigest);
+        for (const c of changes) if (c.before !== null) assert.equal(checksum(join(dir, c.name)), c.before);
+        requireBaseline(await baseline(), head);
+        return { ok: true, backups: changes.filter(c => c.before !== null).length };
       } },
-      P3_SOLUTIONS_AND_ALIGNMENTS: { apply: async () => {
+      prewarm: { apply: async () => {
         requireBaseline(await baseline(), head);
         assert.equal((await metadata.active()).release, active.release);
         roles.forEach(service);
@@ -693,17 +755,29 @@ async function run(args) {
         await runtime.checkRelease?.(warm.model);
         await health(original);
         return { prewarmed: warm.model.digest, projection: active.projection };
+      }, verify: async (_, receipt) => {
+        assert.equal(receipt.prewarmed, next.model.digest);
+        assert.equal(receipt.projection, active.projection);
+        for (const c of changes) assert.equal(checksum(c.from), c.after);
+        await verifyOriginal();
+        return { ok: true, previousRelease: active.release };
       } },
-      P4_WORKFLOW_REPIN: {
+      repin: {
         apply: async () => {
           requireBaseline(await baseline(), head);
           committedRelease = await publish();
           pids = await roll(nextSol, db);
           return { release, workflows: 3, pids, grantsAdded };
         },
-        rollback,
+        verify: async (_, receipt) => {
+          assert.equal(receipt.release, release);
+          await verifyRelease(nextSol, updated, 1n, changes.slice(0, files.length));
+          checkResidentConnections(receipt.pids);
+          requireBaseline(await baseline(), head);
+          return { ok: true, release };
+        },
       },
-      P6_SCHEDULES_AND_ACCEPTANCE: { apply: async () => {
+      register: { apply: async () => {
         await health(nextSol);
         metadata.checkBindings(await metadata.active(), caps);
         assert.equal((await heads(db)).filter(h => h.published_release === release).length, 3);
@@ -730,21 +804,21 @@ async function run(args) {
         }
         await unused(target.baselineId);
         requireBaseline(await baseline(), head);
+        registrationAttempted = true;
         try {
-          const receipt = await hub('', target);
-          registered = true;
-          assert.equal(receipt.baselineDigest, target.baselineDigest);
+          requireBaseline(await hub('', target), target);
         } catch (e) {
-          // An indeterminate network result must not trigger a blind release rollback.
-          registered = true;
-          const observed = await baseline();
-          if (observed.baselineDigest === head.baselineDigest) registered = false;
-          if (observed.baselineDigest !== target.baselineDigest) throw e;
+          // A lost POST response can only be resolved by the exact target at the Hub.
+          requireBaseline(await baseline(), target);
         }
-        requireBaseline(await baseline(), target);
         return { baselineId: target.baselineId, ...hashes, tasks, businessAcceptance: 'pending' };
+      }, verify: async (_, receipt) => {
+        assert.equal(receipt.baselineId, target.baselineId);
+        await verifyRelease(nextSol, updated, 1n, changes);
+        requireBaseline(await baseline(), target);
+        return { ok: true, baselineDigest: target.baselineDigest };
       } },
-    };
+    });
     const result = await apollo.executePlatformHotCutover({ plan, steps,
       onPhase: rec => { console.log(JSON.stringify(rec)); } });
     save(join(dir, 'result.json'), result);

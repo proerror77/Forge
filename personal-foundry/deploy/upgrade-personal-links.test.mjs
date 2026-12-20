@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { backupFile, installFile, personalProjection, planFile, probeTasks, requireUnusedId, scriptFiles, validateUpgrade,
+import { cutoverSteps, recoveryGuard, backupFile, installFile, personalProjection, planFile, probeTasks, requireUnusedId, scriptFiles, validateUpgrade,
   amendedGrants, blockers, checkResidentConnections, inspectService, makeTarget,
   inspectRecoveringService, lockPublication, ownsPublication, recoverBaseline, recoverPublication, restoreFiles, validatePlan, withApplyLock } from './upgrade-personal-links.mjs';
 
@@ -326,3 +326,71 @@ test('full ListTasks probe verifies every task against authorized paged queries'
   await assert.rejects(probeTasks(query(items, true), true), /stalled/);
   await assert.rejects(probeTasks(query([...items, { id: 'other' }]), true), /unexpected/);
 });
+
+const executorPath = join(homedir(), '.local/share/mdn-apollo-local/release/hub-eac207b-2adef970/platform-baseline.mjs');
+test('installed Apollo executor verifies all callbacks and compensates once even after registration',
+  { skip: !existsSync(executorPath) && 'Local Apollo installation unavailable' }, async () => {
+    const { executePlatformHotCutover } = await import(executorPath);
+    const ids = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
+      'P6_SCHEDULES_AND_ACCEPTANCE'];
+    const plan = { readyToExecute: true, phases: ids.map(id => ({ id })) };
+    for (const fault of ['none', 'backup', 'prewarm', 'repin', 'register', 'post', 'receipt', 'drift']) {
+      const head = { baselineId: 'source', baselineDigest: 'source-hash' };
+      const target = { baselineId: 'target', baselineDigest: 'target-hash' };
+      const recovered = { baselineId: 'restored', baselineDigest: 'recovered-hash' };
+      let live = head, registrations = 0, restores = 0, attempted = false;
+      const seen = [];
+      const phase = key => ({
+        apply() {
+          if (key === 'register') {
+            attempted = true;
+            live = target;
+          }
+          if (fault === key) throw Error('apply failed');
+          return { key };
+        },
+        verify(stage, result) {
+          seen.push(stage.id);
+          assert.equal(result.key, key);
+          if (key === 'register' && fault === 'post') throw Error('readback failed');
+          return { ok: true };
+        },
+      });
+      const steps = cutoverSteps({
+        backup: phase('backup'), prewarm: phase('prewarm'), repin: phase('repin'), register: phase('register'),
+        verifyOriginal() { assert.equal(live, head); return { restored: true }; },
+        async restore() {
+          restores++;
+          const guard = recoveryGuard(live, head, target, attempted);
+          await recoverBaseline(guard, () => live, () => recovered, item => {
+            registrations++;
+            live = item;
+            return item;
+          });
+          return { restored: true, release: 'reverted' };
+        },
+      });
+      const result = await executePlatformHotCutover({ plan, steps, onPhase(receipt) {
+        if (receipt.phaseId !== ids[3]) return;
+        if (fault === 'drift') live = { baselineId: 'someone-else', baselineDigest: 'other' };
+        if (fault === 'receipt' || fault === 'drift') throw Error('receipt failed');
+      } });
+      if (fault === 'none') {
+        assert.equal(result.status, 'converged');
+        assert.deepEqual(seen, ids);
+        assert.equal(restores, 0);
+      } else if (fault === 'drift') {
+        assert.equal(result.status, 'rollback_incomplete');
+        assert.equal(restores, 1);
+        assert.equal(registrations, 0);
+        assert.equal(live.baselineId, 'someone-else');
+      } else {
+        assert.equal(result.status, 'rolled_back');
+        assert(result.rollbackReceipts.every(r => r.result.restored === true));
+        const count = ['backup', 'prewarm'].includes(fault) ? 0 : 1;
+        assert.equal(restores, count);
+        assert.equal(registrations, count);
+        assert.equal(live, count ? recovered : head);
+      }
+    }
+  });
