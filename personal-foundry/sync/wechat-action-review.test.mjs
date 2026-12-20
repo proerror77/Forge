@@ -4,7 +4,7 @@ import { extractPersonalChunk } from './sync-personal-life.mjs';
 import { reviewWechatActions, collectWechatReview, appendWechatReview } from './wechat-action-review.mjs';
 
 function segment(id, ...lines) {
-  return { kind: 'wechat_thread', _evidenceId: id, transcript: lines.map((line, i) =>
+  return { kind: 'wechat_thread', _evidenceId: id, isGroup: false, transcript: lines.map((line, i) =>
     '[2026-05-01T09:' + (30 + i) + ':00Z] ' + line).join('\n') };
 }
 

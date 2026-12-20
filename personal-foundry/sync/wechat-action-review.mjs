@@ -209,19 +209,33 @@ function sweepOmissions(rows, evidenceId, leads) {
   }
 }
 
+// 两条路径共用同一段的身份和撤回校验。保留空位，避免改变后段的引用编号。
+function reviewRows(obs, offset) {
+  const lines = (obs.transcript ?? '').split('\n');
+  if (obs.kind !== 'wechat_thread' || obs.isGroup !== false || !obs._evidenceId)
+    return lines.fill(null);
+  const rows = lines.map((line, i) => parse(line, offset + i + 1));
+  const title = typeof obs.title === 'string' ? obs.title.trim() : '';
+  if (obs.title != null && (!title || SELF.test(title) ||
+      rows.some(r => r && !r.self && r.speaker !== title))) return rows.fill(null);
+  for (let i = 1; i < rows.length; i++) {
+    const prev = rows[i - 1], next = rows[i];
+    if (prev && !prev.self && next && next.speaker === prev.speaker && close(prev, next) &&
+        /^(?:算了|不用了|不必了|不要了|不用麻烦了|不用麻煩了|never mind)[。.!！\s]*$/iu.test(next.text))
+      rows[i - 1] = null;
+  }
+  return rows;
+}
+
 export function reviewWechatActions(observations) {
   const leads = [];
   let n = 0;
   for (const obs of observations) {
-    const lines = (obs.transcript ?? '').split('\n');
+    const rows = reviewRows(obs, n);
+    n += rows.length;
     const evidenceId = obs._evidenceId;
-    if (obs.kind !== 'wechat_thread' || obs.isGroup || !evidenceId) {
-      n += lines.length;
-      continue;
-    }
     let plan, boundary;
     const history = [];
-    const rows = lines.map(line => parse(line, ++n));
     for (const row of rows) {
       if (!row) {
         plan = boundary = null;
@@ -289,9 +303,26 @@ const ACTIVITY = /(?:去了|去过|去過|[参參]加|上[课課]|[训訓][练�
 const DELIVER = /(?:我(?:下次|稍后|稍後|回头|回頭|明天|等下|会|會|来|來|再|可以|先|答应|答應)?(?:[帮幫]你|[发發][给給]你|[给給]你|[负負][责責]|去[办辦]|[处處]理|[联聯]系|安排|寄|交付|弄好|搞定)|我答[应應]你|我保[证證]|\bi(?:[’']ll| will| promise to)\b)/iu;
 const ASK = /(?:(?:^|[,。]\s*)[请請](?:你)?|[帮幫]我|麻[烦煩]|[记記]得|提醒我|能不能|可不可以|能否|[发發][给給]我|告[诉訴]我|\b(?:please|could you|can you)\b)/iu;
 
+const NEGATED_ACTIVITY = /[没沒](?:有)?(?:去|参加|參加|上|訓|训|游|跑|打|健|聚|見|见|旅|看|出|到|骑|騎|爬|徒)|不去|不[参參]加|未[参參]加|未去|取消|放[弃棄]|\b(?:not|never|cancelled|canceled|didn[’']t)\b/iu;
+const PAST_CUE = /昨[天晚]|之前|上[周週月次]|前天|刚|剛|[过過了]|已[经經]|\b(?:went|attended|visited|trained|played|ran|swam|hiked|met)\b/iu;
+const EVENT_TIME = /[明今后後][天早晚]|[周週星期][一二三四五六日天]|[上下]午|晚上|\d{1,2}[:点點时時]|\b(?:today|tomorrow|tonight)\b/iu;
+const ACTIVITY_PLAN = /(?:去|[约約]|一起|打算|想|要|准备|準備|[计計][划劃]|可能|可以|安排|[会會]|参加|參加)|\b(?:plan|going|want|may|might)\b/iu;
+const OPTION_CUE = /(?:[选選][择擇好哪]|[倾傾]向|[还還]是.{2,}|或者.{2,}|要不要|[没沒]想好|[没沒]定好)|\b(?:choose|decide|whether|either)\b/iu;
+
 function supportsReview(reason, rows) {
-  if (reason === 'past_activity') return rows.some(r => r.self && ACTIVITY.test(r.text) &&
-    !/[没沒]去|[没沒未][参參]加|如果|要是|假如|明天|下次|打算|[计計][划劃]|[?？]/u.test(r.text));
+  if (reason === 'past_activity') return rows.every(r => r.self && ACTIVITY.test(r.text) &&
+    PAST_CUE.test(r.text) && !NEGATED_ACTIVITY.test(r.text) &&
+    !/如果|要是|假如|明天|下次|打算|[计計][划劃]|[?？]/u.test(r.text));
+  if (reason === 'missing_time' || reason === 'tentative_time' || reason === 'unconfirmed_choice') {
+    const event = r => (ACTIVITY.test(r.text) && (ACTIVITY_PLAN.test(r.text) || EVENT_TIME.test(r.text))) ||
+      RIDE_OFFER.test(r.text) || SHARED_PLAN.test(r.text);
+    const choice = r => OPTION_CUE.test(r.text) && r.text.length >= 5;
+    return rows.every(r => unresolved(r.text) && !NEGATED_ACTIVITY.test(r.text) &&
+      (r === rows[0] || close(rows[0], r))) &&
+      (reason === 'unconfirmed_choice'
+        ? rows.every(r => r.self && (choice(r) || RIDE_OFFER.test(r.text) || SHARED_PLAN.test(r.text)))
+        : rows.some(r => r.self && event(r)) && rows.every(r => event(r) || EVENT_TIME.test(r.text)));
+  }
   if (reason !== 'pending_request' && reason !== 'unclear_delivery') return true;
   const direct = r => unresolved(r.text) && (r.self
     ? DELIVER.test(r.text) || DUTY.test(r.text) || (reason === 'pending_request' && ASK.test(r.text))
@@ -307,9 +338,8 @@ export function collectWechatReview(chunk, proposals) {
   if (!Array.isArray(proposals)) return review;
   const lines = [];
   for (const obs of chunk) {
-    for (const line of obs.transcript.split('\n')) {
-      const row = parse(line, lines.length + 1);
-      lines.push(row && !obs.isGroup ? { ...row, evidenceId: obs._evidenceId } : null);
+    for (const row of reviewRows(obs, lines.length)) {
+      lines.push(row ? { ...row, evidenceId: obs._evidenceId } : null);
     }
   }
   const seen = new Set();
