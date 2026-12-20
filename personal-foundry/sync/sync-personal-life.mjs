@@ -4029,8 +4029,45 @@ export function relationshipRequestKey(personId, rel, scope, hour, wechat) {
     : `rel-${personId}-${rel.relationshipType}-${scope}-${hour}`;
 }
 
-// Numbering is request-local. Two chunks of the same conversation can share an
-// Interaction and contact, so neither is a safe substitute for the Evidence ID.
+// These are segment-local speaker positions, not model claims about a
+// relationship or a verified Person. Never expose the speaker or body here.
+export function wechatPeerAnchors(observations) {
+  const byEvidence = new Map();
+  for (const obs of observations) {
+    const { _evidenceId: evidenceId, _interactionId: interactionId, _contactIdentityId: contactIdentityId } = obs;
+    if (byEvidence.has(evidenceId)) {
+      byEvidence.set(evidenceId, null);
+      continue;
+    }
+    byEvidence.set(evidenceId, null);
+    if (obs.kind !== 'wechat_thread' || obs.isGroup !== false || typeof obs.transcript !== 'string' ||
+        ![evidenceId, interactionId, contactIdentityId, obs.title].every(id => typeof id === 'string' && id.trim()) ||
+        /@chatroom|@openim/i.test(obs.sessionKey ?? '')) continue;
+    const title = obs.title.trim();
+    if (title !== desensitize(title, 100) || title.includes(': ') ||
+        /^(?:我|本人|对方|對方|sonic|me|self|unknown|微信用户|未知)$/iu.test(title.normalize('NFKC'))) continue;
+    const sourceNos = [];
+    const reliable = obs.transcript.split('\n').every((line, i) => {
+      const parts = /^\[([^\]]+)\] (.+?): (.+)$/.exec(line);
+      if (!parts || !Number.isFinite(Date.parse(parts[1])) || !parts[3].trim()) return false;
+      if (WECHAT_SELF.test(parts[2])) return true;
+      if (parts[2] !== title) return false;
+      sourceNos.push(i + 1);
+      return true;
+    });
+    if (reliable && sourceNos.length) byEvidence.set(evidenceId, { evidenceId, interactionId, contactIdentityId, sourceNos });
+  }
+  return [...byEvidence.values()].filter(Boolean);
+}
+
+// A previously verified identity can still receive an outbound-only action.
+// A model declaration alone cannot bootstrap a new Person from a self quote.
+export function planWechatPeerWrite(row, thread, known, identities, orgNames) {
+  const plan = planWechatPeer(row, thread, known, identities, orgNames);
+  if (!plan || known) return plan;
+  return wechatPeerAnchors([{ ...thread, kind: 'wechat_thread' }]).length === 1 ? plan : null;
+}
+
 export function planWechatPeer(row, thread, known, identities, orgNames = []) {
   if (!thread || thread.isGroup || !row.evidenceId || !row.interactionId || !row.contactIdentityId ||
       thread._evidenceId !== row.evidenceId || thread._interactionId !== row.interactionId ||
@@ -4196,7 +4233,7 @@ export function validateWechatExtraction(result, observations, context = {}) {
       }
     });
   }
-  return { ok: true, batch, held, auditRows };
+  return { ok: true, batch, held, auditRows, peerAnchors: wechatPeerAnchors(observations) };
 }
 
 export function chunkPersonalObservations(units) {
@@ -4801,7 +4838,7 @@ async function main() {
     // 1. People & Multi-context Relationships (collision-safe: never blind-merge distinct ContactIdentities by name)
     for (const p of batch.people ?? []) {
       const known = existingIdentityIdToPerson.get(p.contactIdentityId);
-      const peer = isWechat && planWechatPeer(p, wechatPeerSources.get(p.evidenceId), known,
+      const peer = isWechat && planWechatPeerWrite(p, wechatPeerSources.get(p.evidenceId), known,
         identityContexts.get(known?.id)?.identities, companyCtx.orgNames);
       if (isWechat && !peer) continue;
       const cleanName = isWechat ? peer.name : desensitize(p.name, 80);
