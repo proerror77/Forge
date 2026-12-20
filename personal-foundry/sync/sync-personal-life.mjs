@@ -4308,9 +4308,8 @@ export function chunkPersonalObservations(units) {
   return chunks;
 }
 
-// Reporting comes after graph validation. Resolve non-action labels from
-// the utterance alone so a different prompt batch cannot change the verdict.
-// Retain the earlier label separately for diagnosing disagreement.
+// Reporting comes after graph validation. Prefer clear source cues and
+// retain the checked reading where the line needs conversational context.
 const LOGISTICS = /[机機][场場票]|[车車]站|接送|接[你您他她]|[班车車]次|[编編单單航班][号號]|[几幾][点點]|[时時][间間]|什[么麼][时時]候|何[时時]|地址|地[点點]|[预預][约約]|[签簽]署|\b(?:flight|station|pickup|address|appointment)\b/iu;
 const PLAN_CUE = /(?:要|得|先|[还還]是)(?:[签簽]|[订訂]|[约約]|[买買]|[办辦]|[选選]|去接|[领領]取|送去)|^(?:那|就)?不(?:去了?|[来來]了?|[参參]加了?)$|(?:那就|不如).{1,15}吧$/u;
 const REPORT_PROGRESS = /(?:我|他|她)(?:也|[还還]|正|已[经經]|[刚剛]{1,2})?(?:在.+|[从從]|到[了家]|[买買]了|去[过過]|[发發][给給]|[刚剛]|正[在於]|[现現]在)|(?:最近|昨[天晚]|[现現]在|前[阵陣]子|刚才|剛才|早上|晚上).{1,24}(?:了|不好|不到|不[太怎]|睡眠|天[气氣])|(?:回[家來来]|去|抵[达達]|[发發]送|收到|[结結]束|[见見]到|[开開]始|[买買]|[卖賣]|[挂掛]|到.{1,10}(?:室|站|店|院|家|校|[场場]))了|\b(?:i|we|they|he|she) (?:am|was|are|were|have|had|went|got)\b|\b(?:landed|arrived|departed)\b/iu;
@@ -4318,11 +4317,26 @@ const DOCUMENTED_MEASURE = /(?:达到|達到|共计|共計|共|约|約|有|花�
 const REPORT_STATE = /[没沒][办辦]法|无法|無法|[没沒]有(?:消息|回[复覆]|[发發]|[带帶]|[买買]|[卖賣]|打包)|外面.{0,8}[冷热熱]|(?:一直|不停|直|[风風]在)(?:吹|下雨|漏水|震[动動])|已[经經]|[还還][没沒].{1,12}完|[刚剛].{1,12}[了着]|(?:我|他|她).{0,8}(?:[痛病醉]|醒了|走了|回家|跑[到去]|休息了)|(?:心[脏臟]|胸口|肚子|[头頭]|[脑腦]袋).{0,12}(?:痛|疼|糊|晕|暈|[胀脹])|喘不[过過]|不舒服|^.{0,2}[醉忙]$|\bdrunk\b/iu;
 const SOCIAL_STANCE = /[觉覺]得|感[觉覺]|[担擔]心|[紧緊][张張]|[开開]心|害怕|[爱愛]你|想你|[宝寶][贝貝]|可[爱愛]|[难難]怪|多[么麼]|[没沒]事|[开開]玩笑|笑死|^你.*(?:[吗嗎呢吧啊]|[?？])$|^你(?:有[没沒]有|是不是|知不知道)|\b(?:you|love|wow|seriously)\b/iu;
 
-function sourceReport(message) {
+// Personal reactions and conversational judgements don't establish a fact.
+// A pronoun, a short reply or a missing cue alone is not a reaction.
+const RESPONSE_ONLY = /^(?:不(?:是|算|[对對]|一定)|都不(?:是|算|行)|[还還]好|(?:多|[这這那]么|[這那]麼|很|真|太)?喜[欢歡]|好[冷热熱]|[无無]所[谓謂]|[真很]棒|[你妳](?:醒|打|睡|懂|笑|哭|累|饿|餓)了)[。!！]*$/u;
+const EVALUATION = /(?:非常|挺|真|太|很|[觉覺]得|[还還]是)(?:好|[赞讚]|不[错錯]|漂亮|舒服|[难難]受|可惜)|(?:容易|值得|可以|不妨)(?:再|去)?(?:[买買]|花|[试試][试試看]?|看看|玩玩)|有[点點些]不(?:好|[对對]|合[适適])|[无無]所[谓謂]|[老总總]是喜[欢歡]|(?:早就|就|早已)知道了$|^(?:super|so|very) [a-z]+[!.]*$/iu;
+const INTERPERSONAL = /(?:想|要|[爱愛]|喜[欢歡])(?:[贴貼]着|抱[着著]?|[亲親]|看[着著]|陪[着著]?)[你妳]|[牵牽]手|[你妳].{0,10}需要.{0,12}我.{0,5}(?:在|陪)|[你妳].{0,10}(?:[啊呀]|[真挺太]).{0,8}$|(?:下次|改天|以后|以後).{0,8}[你妳].{1,10}我.{1,8}[你妳]/u;
+// Distinguish a quoted/embedded question from a question addressed to
+// the recipient. Never let this cue change the underlying evidence gate.
+const EXPLANATION = /[?？][^?？]{6,}(?:是|指|包括|源[自于於])|(?:不|看你要|取[决決][于於]|在[于於])怎[么麼][^?？]{2,}|(?:由[来來]|起源|[说說]明|定[义義])[:：]|(?:据[说說]|[报報]道|[资資]料|[调調]查)(?:指出|[显顯]示)|[现現]在.{1,12}(?:是|有).{2,}/u;
+const REPORTED_CHANGE = /(?:我|他|她)(?:也|都|[还還]|[刚剛]|快)?(?:要|就要|快要)?(?:出[门門]|出[发發]|上[车車]|下[车車]|[离離][开開])了|(?:我|他|她)(?:也|都)?[没沒](?:有)?(?:[写寫]|[说說]|[提讲講]|[发發]|回[复覆])[^?？]+/u;
+
+function sourceReport(message, checked) {
   if (!message) return ['不确定', 'unparsed_source'];
   const text = message.text.replace(/[\u0008\s]+$/u, '');
   if (/^\[(?:已遮盖|已遮蓋|已脱敏)\]$/u.test(text)) return ['不确定', 'masked_content'];
+  if (!/[\p{L}\p{N}]/u.test(text)) return ['闲聊', 'nonverbal_response'];
   const literal = wechatLiteral(message);
+  if ((!literal || literal[1] === 'question') && !/[?？]$/u.test(text) &&
+      !REQUEST.test(text) && !UNSETTLED.test(text) && !OBLIGATION.test(text) &&
+      !DECIDED.test(text) && !PROMISED.test(text) && EXPLANATION.test(text))
+    return ['事实', 'explanatory_statement'];
   if (literal?.[1] === 'question') {
     if (SOCIAL_QUESTION.test(text)) return ['闲聊', 'social_question'];
     if (WHEN.test(text) || LOGISTICS.test(text) || REQUEST.test(text) || CANCEL.test(text) ||
@@ -4344,21 +4358,26 @@ function sourceReport(message) {
   if (/^(?:其实|其實)?我更喜[欢歡].{2,}/u.test(text)) return ['偏好', 'explicit_preference'];
   const cue = describeWechatUtterance(message);
   if (cue && cue[1] !== 'comment_or_reaction') return cue;
+  if (REPORTED_CHANGE.test(text)) return ['事实', 'reported_change'];
   if (SOCIAL_STANCE.test(text)) return ['闲聊', 'comment_or_reaction'];
   if (REPORT_PROGRESS.test(text) || REPORT_STATE.test(text) || DOCUMENTED_MEASURE.test(text)) return ['事实', 'source_report'];
   if (cue) return cue;
   if (/^(?:我|他|她|[还還]有|[这這那]个|[这這那]個|(?:情[况況]|[状狀][态態])(?:越[来來]越.+|.+不明)?|\d+[\s-]*\w*)$/u.test(text) ||
       WHEN.test(text) || LOGISTICS.test(text)) return ['不确定', 'missing_context'];
-  // No independent proposition, preference or unresolved plan was found.
-  // Preserve the model's proposal and the earlier checks for later review.
-  return ['闲聊', 'conversation_only'];
+  if (!REQUEST.test(text) && !/交付|[发發][给給]|[带帶][给給]|寄[给給]|提醒|[负負][责責]/u.test(text) &&
+      (RESPONSE_ONLY.test(text.replace(/^\[[^\]]+\]\s*/u, '')) || EVALUATION.test(text) ||
+       INTERPERSONAL.test(text)))
+    return ['闲聊', 'social_evaluation'];
+  // A language-specific recognizer cannot enumerate all factual predicates.
+  // Never fall back to a raw action label that failed the evidence checks.
+  return [checked.category, 'checked_fallback'];
 }
 
 function reportWechatRows(chunk, rows) {
   const lines = chunk.flatMap(o => o.transcript.split('\n'));
   return rows.map(row => {
     if (row.reason === 'grounded_action') return row;
-    const [category, reason] = sourceReport(wechatSource(lines[row.n - 1]));
+    const [category, reason] = sourceReport(wechatSource(lines[row.n - 1]), row);
     return { ...row, checkedCategory: row.category, checkedReason: row.reason, category, reason };
   });
 }

@@ -63,3 +63,18 @@ test('a validated action remains authoritative, a speculative action cannot borr
   assert.deepEqual(result.auditRows.map(r => r.category), ['待办', '不确定']);
   assert.equal(result.auditRows[0].reason, 'grounded_action');
 });
+
+test('unknown predicates retain checked context rather than becoming small talk', async () => {
+  const chunk = [segment('e', ['湖面结冰', '玻璃磨砂', '窗帘浅灰', '乐谱装订', '陌生符号'])];
+  const result = await replay(chunk, ['事实', '不确定', '偏好', '闲聊', '活动']);
+  assert.deepEqual(result.auditRows.map(r => r.category),
+    ['事实', '不确定', '偏好', '闲聊', '不确定']);
+  assert.ok(result.auditRows.every(r => r.reason === 'checked_fallback'));
+  assert.deepEqual(result.batch.events, []);
+});
+
+test('explanatory answers and reported changes survive reaction punctuation', async () => {
+  const chunk = [segment('e', ['什么是潮汐？海面周期性升降是潮汐现象。', '他已经出发了，哈哈', '挺漂亮', '你看哪种方便？'])];
+  const result = await replay(chunk, ['闲聊', '闲聊', '事实', '事实']);
+  assert.deepEqual(result.auditRows.map(r => r.category), ['事实', '事实', '闲聊', '不确定']);
+});
