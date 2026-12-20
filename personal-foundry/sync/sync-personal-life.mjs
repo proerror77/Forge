@@ -127,6 +127,7 @@ export function buildExtractedTaskGuard(existingTasks, evidences) {
     if (!['wechat', 'gmail'].includes(channel) || !source.externalId || !transcript ||
         !task.sourceTimestamp || !quote || /[\r\n]/.test(quote)) return { reason: 'missing_evidence' };
 
+    if (channel === 'wechat' && !hasWechatActionQuote(quote)) return { reason: 'missing_evidence' };
     // A quote must be from the message body of this batch, not a sender label,
     // another observation, a quarantined row or an unrelated evidence type.
     const matches = [];
@@ -3806,7 +3807,7 @@ const NEGATED = /不用|无需|無需|不要|不必|并未|还没|還沒|没有|
 const REQUEST = /(?:^|[，。,.\s])(?:请|請|麻烦|麻煩|拜托|拜託|劳驾|勞駕|记得|記得|帮我|幫我|(?:你|您|大家)(?:帮|幫|给|給|要|去|把|来|來|负责|負責|記得|记得)|please\b|kindly\b)|我(?:需要|希望|要求|想请|想請|得请|得請|要)(?:你|您|他|她|大家)|\bi (?:need|want|expect) you to\b|\b(?:can|could|would|will) you\b/i;
 const THIRD_PARTY = /^(?:他|她|它|对方|對方|别人|別人|(?:he|she|they|his|her|their)\b)|(?:他说|她说|他說|她說|转述|轉述|\b(?:says?|said)\b)/i;
 const FINISHED = /(?:刚刚?|剛剛?|已经|已經|之前|昨天).*(?:过|過|了|完|结束|結束)|(?:好了|完了|完成了|做完|搞定了|发过了|发了|送了|辦完|辦好了)|\b(?:finished|completed|yesterday|done|sent)\b/i;
-const SHARED = /https?:\/\/|\.(?:pdf|docx?|xlsx?|pptx?|zip)\b|^(?:转发|轉發|引用|forwarded|>)|\u0008\s*\S/i;
+const SHARED = /\[网址\]|https?:\/\/|\.(?:pdf|docx?|xlsx?|pptx?|zip)\b|^(?:转发|轉發|引用|forwarded|>)|\u0008\s*\S/i;
 const WHEN = /今天|今晚|明天|明早|明晚|后天|後天|(?:周|週|星期|礼拜|禮拜)[一二三四五六日天]|\d+(?::\d\d|月|日|号|號|点|點|\s*[ap]m\b)|\b(?:today|tomorrow|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i;
 const AGREED = /已定|定好|定了|订好|訂好|约好|約好|约定|約定|确认|確認|敲定|我们.{0,16}(?:一起|见|見)|\b(?:confirmed|booked|scheduled|agreed|see you|we meet)\b/i;
 const CANCEL = /取消|\bcancel(?:led|ed)?\b/i;
@@ -3844,10 +3845,16 @@ function wechatSource(line) {
   return { at, body, text, self: WECHAT_SELF.test(speaker) };
 }
 
+function hasWechatActionQuote(quote) {
+  const words = quote.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
+  return [...words].length >= 2 && !/^(?:我|我们|明天|今天|后天|必须|要|需要|会|提醒我|记得|i|we|will|must|need|to|tomorrow|today)+$/iu.test(words);
+}
+
 function wechatActionAnchor(kind, row, message) {
   if (!message) return false;
   const { self } = message;
   const text = kind === 'tasks' ? message.text.replace(REMINDER_ASIDE, '') : message.text;
+  if (kind === 'tasks' && !hasWechatActionQuote(row.actionQuote)) return false;
   if (text !== message.text) {
     const quote = row.actionQuote.normalize('NFKC').trim();
     if (quote !== message.text && !text.includes(quote)) return false;

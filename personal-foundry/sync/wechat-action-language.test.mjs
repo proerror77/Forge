@@ -7,11 +7,15 @@ function check(kind, text, expected, props = {}, speaker = '我') {
   const label = { events: '活动', commitments: '承诺', tasks: '待办' }[kind];
   const proposal = { sourceNos: [1], evidenceId: 'e',
     ...(kind === 'tasks' ? { actionQuote: text, sourceTimestamp: at } : {}), ...props };
+  const promise = kind === 'commitments';
+  if (promise) proposal.counterpartyPersonKey = 'peer';
   const result = validateWechatExtraction({
-    audit: [[1, label, '模型断言']], people: [], preferences: [], matters: [], decisions: [],
+    audit: [[1, label, '模型断言'], [2, '事实', '清单']],
+    people: promise ? [{ key: 'peer', contactIdentityId: 'c', sourceNos: [2] }] : [], preferences: [], matters: [], decisions: [],
     commitments: [], events: [], tasks: [], [kind]: [proposal],
   }, [{ kind: 'wechat_thread', _contactIdentityId: 'c', _evidenceId: 'e', _interactionId: 'i',
-    transcript: `[${at}] ${speaker}: ${text}` }], { existingActiveEvents: [{ id: 'evt' }] });
+    transcript: `[${at}] ${speaker}: ${text}\n[${at}] 甲: 文件清单在这里` }], { existingActiveEvents: [{ id: 'evt' }] });
+  if (promise && !expected) assert.equal(result.held[0].reason, 'ungrounded_action');
   assert.equal(result.batch[kind].length, Number(expected), text);
   assert.equal(result.auditRows[0].reason === 'grounded_action', expected, text);
 }
@@ -46,6 +50,8 @@ test('reschedules and appointments require confirmation and a time', () => {
 test('a reminder aside does not override a genuine obligation or become its own action', () => {
   for (const text of ['我明天要去换证', '我必须取药，记得提醒我', '我明天要去換證'])
     check('tasks', text, true);
+  for (const actionQuote of ['我', '我必须', '药。', '明天'])
+    check('tasks', '我明天必须取药。', false, { actionQuote });
   check('tasks', '我必须取药，记得提醒我', true, { actionQuote: '取药' });
   check('tasks', '我必须取药，记得提醒我', false, { actionQuote: '记得提醒我' });
   for (const text of ['记得提醒我', '我明天要你去换证', '我明天要去换证吗', '我明天要去换证，帮我预约'])
