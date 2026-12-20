@@ -4770,7 +4770,13 @@ async function main() {
   // returns above, and no checkpoint is advanced until both writes succeed.
   const receiptDir = join(opts.personalHomeDir, 'state');
   await mkdir(receiptDir, { recursive: true, mode: 0o700 });
-  const persistedReviewCount = await persistNewWechatReviews(receiptDir, extraction);
+  let persistedReviewCount = await persistNewWechatReviews(receiptDir, extraction);
+  // Flush a newly discovered hold before any later action can fail.
+  async function flushPendingReviews() {
+    if (persistedReviewCount < extraction.review.length) {
+      persistedReviewCount = await persistNewWechatReviews(receiptDir, extraction, persistedReviewCount);
+    }
+  }
 
   const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
   const evidenceIdToChannel = new Map(
@@ -5204,7 +5210,10 @@ async function main() {
     for (const dec of batch.decisions ?? []) {
       if (!observations?.has(dec.evidenceId) || !validEvidenceIds.has(dec.evidenceId)) continue;
       const mRef = decisionMatterOrReview(dec, resolveMatterRef, observations, isWechat ? extraction : null);
-      if (!mRef) continue;
+      if (!mRef) {
+        await flushPendingReviews();
+        continue;
+      }
       const dTitle = desensitize(dec.title, 160);
       const dStmt = desensitize(dec.decisionStatement, 800);
       if (!dTitle || !dStmt) continue;
@@ -5235,7 +5244,10 @@ async function main() {
       if (!observations?.has(c.evidenceId) || !validEvidenceIds.has(c.evidenceId)) continue;
       const counterRef = actionPeerOrReview('commitments', c, c.counterpartyPersonKey,
         resolvePersonRef, selfRef, observations, isWechat ? extraction : null);
-      if (!counterRef) continue;
+      if (!counterRef) {
+        await flushPendingReviews();
+        continue;
+      }
       const cTitle = desensitize(c.title, 160);
       const deliverable = desensitize(c.deliverable, 600);
       if (!cTitle || !deliverable || /^\[(?:公司|company)\]/i.test(cTitle)) continue;
@@ -5292,7 +5304,10 @@ async function main() {
       if (ev.evidenceId && (!observations?.has(ev.evidenceId) || !validEvidenceIds.has(ev.evidenceId))) continue;
       const participantKeys = ev.participantPersonKeys ?? [];
       if (isWechat && participantKeys.some(key =>
-        !actionPeerOrReview('events', ev, key, resolvePersonRef, selfRef, observations, extraction))) continue;
+        !actionPeerOrReview('events', ev, key, resolvePersonRef, selfRef, observations, extraction))) {
+        await flushPendingReviews();
+        continue;
+      }
       const evTitle = desensitize(ev.title, 160);
       if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
       if (
@@ -5570,7 +5585,7 @@ async function main() {
     actionUpdates: stats,
   };
 
-  await persistNewWechatReviews(receiptDir, extraction, persistedReviewCount);
+  await flushPendingReviews();
   const tmpFile = join(receiptDir, `last-sync.json.tmp.${process.pid}`);
   const finalFile = join(receiptDir, 'last-sync.json');
   const checkpoint = confirmedWindow(wechat, extractedIds, validEvidenceIds, validInteractionIds)
