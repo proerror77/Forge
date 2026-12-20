@@ -563,7 +563,7 @@ function resolveToken(homeDir, explicit, envKey) {
   return null;
 }
 
-function createClient(url, token, personalHome = null) {
+function createClient(url, token) {
   const base = url.replace(/\/+$/, '');
   async function call(path, body) {
     let lastRes = null;
@@ -621,7 +621,7 @@ function createClient(url, token, personalHome = null) {
     },
     // Billing evidence enters PersonalLife only through its Foundry pipeline (personal-pipeline-ingest.mjs).
     // A quarantined row throws, so callers never cite evidence that did not reach the Ontology.
-    async ingestEvidence(rows, _observedAt) {
+    async ingestEvidence(rows, _observedAt, personalHome) {
       if (!personalHome) throw new Error('缺少个人域输入目录');
       const result = await ingestViaPipeline((name, input) => this.service(name, input), 'subsBillingEvidence', rows, {
         inputDir: join(personalHome, 'pipeline-inputs'),
@@ -1005,6 +1005,7 @@ async function runSubsAlert(opts, personalClient, nowDate) {
                 },
               ],
               observedIso,
+              opts.personalHomeDir,
             );
             await personalClient.action(
               'FlagSubscriptionPaymentFailure',
@@ -1356,14 +1357,13 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    if (a === '--personal-home' && (!argv[i + 1]?.trim() || argv[i + 1].startsWith('--'))) {
+      throw new Error('缺少个人域目录');
+    }
     if (a === '--job') opts.job = String(argv[++i] ?? '').trim();
     else if (a === '--dry-run') opts.mode = 'dry-run';
     else if (a === '--apply') opts.mode = 'apply';
-    else if (a === '--personal-home') {
-      const root = argv[++i];
-      if (!root?.trim() || root.startsWith('--')) throw new Error('缺少个人域目录');
-      opts.personalHomeDir = resolve(root);
-    }
+    else if (a === '--personal-home') opts.personalHomeDir = resolve(argv[++i] ?? '');
     else if (a === '--personal-gateway-url') opts.personalGatewayUrl = String(argv[++i] ?? DEFAULT_PERSONAL_GATEWAY_URL).trim();
     else if (a === '--personal-token') opts.personalToken = String(argv[++i] ?? '').trim();
     else if (a === '--company-home') opts.companyHomeDir = resolve(argv[++i] ?? '');
@@ -1387,7 +1387,7 @@ export async function runLifeAutomation(opts) {
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
   if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
-  const personalClient = createClient(opts.personalGatewayUrl, personalToken, opts.personalHomeDir);
+  const personalClient = createClient(opts.personalGatewayUrl, personalToken);
 
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
   const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;
