@@ -3980,6 +3980,41 @@ function wechatLiteral(message) {
   return null;
 }
 
+// The model can read a conversational response as a factual assertion in
+// another batch. Classify only the current utterance, not the surrounding
+// discussion. These cues never confer the authority to create an action.
+const SOCIAL_RESPONSE = /^(?:哈+|呵+|嘿+|[会會行]啊|好呀|不[错錯]|[没沒]事|不用(?:担心|擔心)|lol|haha+|cool|nice)$/iu;
+const UNRESOLVED = /^(?:除非|要是|unless\b)|大概|大[约約]|似乎|(?:[没沒]|尚未|未)(?:有)?(?:决定|決定|确定|確定|定好)|^(?:ok(?:ay)?|好|行)[\p{S}\s]*\d+$/iu;
+const TOPICAL_TASTE = /^[\p{L}\p{N}]{2,12}我(?:一直|最|很)?(?:喜[欢歡]|偏[爱愛]|[讨討][厌厭])的?[。.!！]?$|我(?:一向|一直|很)(?:崇尚|推崇|偏[爱愛])\p{L}{2,}/u;
+const REPORT_TIME = /(?:今天|明天|今晚|昨晚|昨天|这周|這週|礼拜|禮拜|[周週][一二三四五六日天]|现在|現在|正在|每天|以前|之前|我前面).{2,}|^(?:[刚剛]|快).+[了来來]$/u;
+const EXPERIENCE = /(?:[还還]?[没沒].+[过過]|[还還]好[没沒]|[开開]始|[发發]生|[说說讲講]了|做[错錯]了|[开開][错錯]|[年岁歲].{0,3}比)|\b(?:i|we|they|she|he) (?:can|need|still|have|got|just)\b/iu;
+const ADVICE = /^(?:可以|不如|[别別]再|期待|反正|感[觉覺]|我[觉覺]得|我感[觉覺]|你只是|你是有|你[别別]|你看|一般|[没沒]事|那就是)|(?:你(?:又|[总總]是|竟然)|慢慢[来來]|我可以[听聽]|[你您]就是|[记記]得[照陪]|不能期望)/u;
+const SENTIMENT = /担心|擔心|怕你|压力|壓力|害怕|[烦煩]|[讨討][厌厭]|愧疚|支持你|[开開]心|心情|不想|[没沒]信心|意[义義]|[好很]笑|好看|有趣|[真很]像|不[错錯行]|[还還]可以|[好很]棒|[好很]累|漂亮|你太|只能|惹到|[错錯][觉覺]|[像似].{1,5}一[样樣]|印象|[啊呀吧嘛呢噢哈]|\b(?:good|nice|love|tough|great|awesome|impossible|no idea)\b/iu;
+const FRAGMENT = /^(?:[我他她你][们們]?(?:也|就)?有|[这這那]家\p{L}{1,4}|下次.{1,4}|(?:我)?自己[弄做]|[还還]有.{1,3}|(?:a lot|we in|oh)\b.*)$/iu;
+const STATEMENT = /^(?:[我他她你].{3,}|[已刚剛].{2,}|[有没沒][人事]|(?:i|we|you|he|she|they)\b.{2,})|(?:[在有是比]|[没沒]有|[过過]了|[确確][认認]|[变變]成|[发發][现現]).{2,}|[了过過]$/iu;
+
+function describeWechatUtterance(message) {
+  const text = message.text.replace(/[\u0008\s]+$/u, '').replace(/\[[^\]]{1,12}\]/gu, '').trim();
+  const words = text.replace(/[\p{P}\p{S}\s\uFE0F]/gu, '');
+  if (!words || SOCIAL_RESPONSE.test(words)) return ['闲聊', 'social_response'];
+  if (UNRESOLVED.test(text)) return ['不确定', 'qualified_or_ambiguous'];
+  if (TOPICAL_TASTE.test(text)) return ['偏好', 'reported_taste'];
+  if (/^(?:请|請|你)?[听聽读讀看]完.+(?:跟我[说說]|告[诉訴]我|回我)/u.test(text))
+    return ['事实', 'directed_request'];
+  if (FRAGMENT.test(text)) return ['不确定', 'missing_context'];
+  if (ADVICE.test(text)) return ['闲聊', 'comment_or_suggestion'];
+  if (REPORT_TIME.test(text) || EXPERIENCE.test(text)) return ['事实', 'time_or_state'];
+  if (SENTIMENT.test(text) || /\p{Extended_Pictographic}/u.test(text) ||
+      /(?:\[[^\]]{1,12}\]){2,}/u.test(message.text)) return ['闲聊', 'sentiment'];
+  if (STATEMENT.test(text)) return ['事实', 'declaration'];
+  if (/^[\p{L}\p{N}]{1,4}$/u.test(words) || /^[a-z]+$/iu.test(text)) return ['不确定', 'short_fragment'];
+  // Parallel phrases without a subject can be aphorisms or lists. A model
+  // category alone cannot turn them into a fact about either participant.
+  if (/^\p{Script=Han}{2,6}[ ,，、]+\p{Script=Han}{2,6}$/u.test(text))
+    return ['不确定', 'missing_context'];
+  return null;
+}
+
 function effectiveWechatAudit(audit, lines, anchors) {
   return audit.map(([n, rawCategory]) => {
     const tag = (category, reason) => ({ n, rawCategory, category, reason });
@@ -4233,7 +4268,15 @@ export function validateWechatExtraction(result, observations, context = {}) {
       }
     });
   }
-  return { ok: true, batch, held, auditRows, peerAnchors: wechatPeerAnchors(observations) };
+  // Keep the evidence gate above independent of display normalization in
+  // both directions. A conversational label does not revoke a valid binding,
+  // and a statement does not rescue an unsupported action or weak citation.
+  const displayRows = auditRows.map((row, index) => {
+    if (row.reason !== 'model' && row.reason !== 'unverified_action') return row;
+    const cue = describeWechatUtterance(lines[index].message);
+    return cue ? { ...row, category: cue[0], reason: cue[1], evidenceReason: row.reason } : row;
+  });
+  return { ok: true, batch, held, auditRows: displayRows, peerAnchors: wechatPeerAnchors(observations) };
 }
 
 export function chunkPersonalObservations(units) {
