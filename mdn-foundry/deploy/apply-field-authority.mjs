@@ -16,11 +16,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { automationList, checkRule, checkWorkflow, matchesRule, matchesWorkflow, namedDefinition } from './automation-install-guard.mjs';
 import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, inspectSourceLinksInGraph, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW, PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -188,29 +188,6 @@ export function planMergedAliasBackfill(merges) {
   return plan;
 }
 
-function namedDefinition(items, name) {
-  const matches = items.filter(item => item.name === name);
-  if (matches.length > 1) throw new Error(`有多个同名的对账定义：${name}`);
-  return matches[0];
-}
-
-function matchesWorkflow(found, def) {
-  return found?.description === def.description && !found.proposal && !found.kind &&
-    isDeepStrictEqual(found.steps, def.steps);
-}
-
-function matchesRule(found, def) {
-  return !found.process && !found.effect && !found.notify && !found.onRemoved &&
-    isDeepStrictEqual(found.query, { where: {}, ...def.query }) &&
-    isDeepStrictEqual(found.onModified, def.onModified);
-}
-
-async function automationList(svc, operation) {
-  const { items, hasMore } = await svc(operation, {});
-  if (hasMore || !Array.isArray(items)) throw new Error(`${operation} 返回的定义不完整，无法安全安装对账规则`);
-  return items;
-}
-
 async function prepareFieldAuthorityAutomation(svc) {
   const [existingWorkflows, existingRules, published, access] = await Promise.all([
     automationList(svc, 'workflows'),
@@ -220,28 +197,16 @@ async function prepareFieldAuthorityAutomation(svc) {
   ]);
   if (!access.canPublishWorkflows) throw new Error('当前操作身份没有发布对账工作流的权限');
 
-  // 先检查所有名称与绑定。只直接接管旧安装器保存的确切定义。
+  // 所有现存绑定必须在首次写入前一致。旧定义和冻结状态均留给独立迁移。
   const planned = FIELD_AUTHORITY_WORKFLOWS.map(({ targetType, ...def }) => {
     const found = namedDefinition(existingWorkflows, def.name);
-    if (found && !matchesWorkflow(found, def)) throw new Error(`同名工作流的定义不同：${def.name}`);
-    if (found?.publication && (found.publication.revision !== found.revision || found.publication.targetType !== targetType)) {
-      throw new Error(`对账工作流的草稿与发布指针不同，请先检查：${def.name}`);
-    }
+    checkWorkflow(found, def, targetType, published);
     return { targetType, def, found };
   });
   const bindings = FIELD_AUTHORITY_AUTOMATE_RULES.map(({ workflowName, ...def }) => {
     const plan = planned.find(item => item.def.name === workflowName);
     const found = namedDefinition(existingRules, def.name);
-    if (found) {
-      const legacy = def.onModified && namedDefinition(existingWorkflows, LEGACY_SOURCE_LINK_WORKFLOW.name);
-      const ownsBinding = found.workflow && (found.workflow === plan.found?.id ||
-        (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW)));
-      // A maintenance freeze is not permission to reinstall a rule or reset its cursor.
-      if (found.enabled !== true) throw new Error(`对账规则冻结或启用状态未知：${def.name}`);
-      const compatible = [def, ...PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES, ...UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES]
-        .some(rule => rule.name === def.name && matchesRule(found, rule));
-      if (!compatible || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
-    }
+    checkRule(found, { ...def, workflow: plan.found?.id });
     return { def, workflowName, found };
   });
 
@@ -268,16 +233,14 @@ async function prepareFieldAuthorityAutomation(svc) {
     const rules = [];
     for (const { def, workflowName, found } of bindings) {
       const workflow = workflows.find(item => item.name === workflowName).id;
-      const saved = found?.enabled && !found.error && found.workflow === workflow && matchesRule(found, def)
-        ? found
-        : await svc('save_rule', { ...def, workflow, ...(found ? { id: found.id, revision: found.revision } : { revision: 0 }) });
+      const saved = found ?? await svc('save_rule', { ...def, workflow, revision: 0 });
       rules.push({ id: saved.id, name: saved.name, revision: saved.revision, workflow });
     }
     const installed = await automationList(svc, 'rules');
     for (const rule of rules) {
       const found = namedDefinition(installed, rule.name);
       if (found?.id !== rule.id || found.revision !== rule.revision || found.workflow !== rule.workflow ||
-          !found.enabled || found.error || !matchesRule(found, bindings.find(item => item.def.name === rule.name).def)) {
+          !found.enabled || found.error || !matchesRule(found, { ...bindings.find(item => item.def.name === rule.name).def, workflow: rule.workflow })) {
         throw new Error(`无法确认已启用的对账规则：${rule.name}@${rule.revision}`);
       }
     }

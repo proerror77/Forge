@@ -2,8 +2,8 @@
 // graph and a REPEATABLE READ READ ONLY transaction. Never apply a plan from this report.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
-import { SEO_GEO_AUTOMATE_RULES } from './activate-v080-seo-geo.mjs';
+import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { SEO_GEO_WORKFLOWS, SEO_GEO_AUTOMATE_RULES } from './activate-v080-seo-geo.mjs';
 
 const actions = new Map([
   ['rule-reconcile-evidence-links', 'ReconcileSourceLinks'],
@@ -96,4 +96,49 @@ export async function inspectFrozenRule({ graph, automation, saveRuleSchema, nam
     bucket.sort((a, b) => a.requestId.localeCompare(b.requestId)), risk]);
   return { name, release, rulePin: rule.pin, tip: head.tip, planned: bucket.length, ...risk,
     digest, dispatchAllowed: false };
+}
+
+// 仅比较同一只读快照导出的原始行。matchesDigest 必须覆盖按 type,id 排序的所有匹配行。
+// 此处不生成 SQL、签名或执行许可。回退仅允许已冻结且恰好前进一个版本的同一规则。
+export function reviewFrozenMigration({ owner, release, rule, workflow, matchesDigest }, rollbackOf = null) {
+  const evidence = rule.name === 'rule-reconcile-evidence-links';
+  assert.ok(evidence || rule.name === 'rule-seo-index-regression');
+  const def = (evidence ? FIELD_AUTHORITY_AUTOMATE_RULES : SEO_GEO_AUTOMATE_RULES).find(r => r.name === rule.name);
+  const { targetType, ...spec } = (evidence ? FIELD_AUTHORITY_WORKFLOWS : SEO_GEO_WORKFLOWS)
+    .find(w => w.name === def.workflowName);
+  assert.ok(owner && [release, matchesDigest].every(v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v)));
+  for (const row of [rule, workflow]) {
+    assert.ok(row.id && row.owner === owner && row.ontology === 'MDNCompany');
+    assert.ok(Number.isSafeInteger(row.revision) && row.revision > 0);
+  }
+  assert.ok(rule.enabled === false && (!rule.actor_owner || rule.actor_owner === owner));
+  assert.ok(workflow.name === spec.name && workflow.published_release === release &&
+    workflow.published_target === (targetType ?? 'WebPage') && workflow.published_revision === workflow.revision,
+    'draft and publication must agree');
+  for (const raw of [workflow.body, workflow.published_body]) {
+    const { id, revision, ...body } = raw;
+    assert.ok(!id || id === workflow.id);
+    assert.deepEqual(body, spec);
+  }
+  const { body, revision, ...frozen } = rule;
+  const { id, revision: inputRevision, enabled, ...definition } = body;
+  assert.ok((!id || id === rule.id) && typeof enabled === 'boolean');
+  const { workflowName, enabled: defaultEnabled, query, ...target } = def;
+  const after = { ...target, workflow: workflow.id, query: { where: {}, ...query } };
+  const field = evidence ? 'query' : 'onModified';
+  const before = { ...after, [field]: evidence ? { type: 'Evidence', where: {} }
+    : { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false } };
+  assert.deepEqual(definition, rollbackOf ? after : before);
+  const plan = {
+    name: rule.name, release, ruleId: rule.id, priorRevision: rollbackOf ? revision - 1 : revision,
+    field, before: before[field], after: after[field],
+    preserved: hash([frozen, id, inputRevision, enabled, matchesDigest, workflow]),
+    dispatchAllowed: false,
+  };
+  if (rollbackOf) {
+    assert.ok(revision > 1);
+    assert.deepEqual(plan, rollbackOf, 'rollback preimage changed');
+    return { ...plan, direction: 'rollback', expectedRevision: revision };
+  }
+  return plan;
 }

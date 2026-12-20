@@ -29,9 +29,8 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { automationList, checkRule, checkWorkflow, namedDefinition } from './automation-install-guard.mjs';
 import { MDN_SEARCH_GEO_OPS_WORKSHOP_VIEW } from '../workshop/solution-package.mjs';
-import { mergeProposalPreservingPublishedConfig } from '../capabilities/provision-advanced-capabilities.mjs';
 
 export function buildSeoGeoDataConnections(inputDir) {
   return [
@@ -1519,37 +1518,32 @@ export async function activateSeoGeoOnGateway({
   const wfList = await svc('workflows', {});
   if (wfList.hasMore || !Array.isArray(wfList.items)) throw new Error('SEO 工作流清单不完整');
   const existingWfs = wfList.items;
-  const indexRule = SEO_GEO_AUTOMATE_RULES.find(rule => rule.name === 'rule-seo-index-regression');
-  const prior = existingRules.find(rule => rule.name === indexRule.name);
-  if (prior) {
-    const bindings = existingWfs.filter(w => w.name === indexRule.workflowName);
-    const previousWatch = { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false };
-    if (bindings.length !== 1 || !prior.workflow || prior.workflow !== bindings[0].id ||
-        prior.process || prior.effect || prior.notify || prior.onRemoved ||
-        !isDeepStrictEqual(prior.query, { type: 'WebPage', where: {} }) ||
-        ![previousWatch, indexRule.onModified].some(watch => isDeepStrictEqual(prior.onModified, watch))) {
-      throw new Error('SEO 索引规则或绑定与已知定义不一致');
-    }
+  const drafts = new Map(SEO_GEO_WORKFLOWS.map(def => [def.name, namedDefinition(existingWfs, def.name)]));
+  for (const { workflowName, ...def } of SEO_GEO_AUTOMATE_RULES) {
+    const found = namedDefinition(existingRules, def.name);
+    checkRule(found, workflowName ? { ...def, workflow: drafts.get(workflowName)?.id } : def);
   }
+  const published = await automationList(svc, 'published_workflows');
+  for (const def of SEO_GEO_WORKFLOWS) {
+    // 两个监测工作流和站外提案均以 WebPage 为目标。
+    checkWorkflow(drafts.get(def.name), def, 'WebPage', published);
+  }
+
+  // 已有完整安装不重复执行后续复盘、索引、订阅和评测写入。
+  const bound = SEO_GEO_AUTOMATE_RULES.map(def => namedDefinition(existingRules, def.name));
+  if (bound.every(Boolean) && [...drafts.values()].every(Boolean)) {
+    const summary = ({ id, name }) => ({ id, name });
+    return { skipped: true, reason: 'automation_already_installed',
+      rules: bound.map(summary), workflows: [...drafts.values()].map(summary) };
+  }
+
+  if (bound.some(Boolean) || [...drafts.values()].some(Boolean))
+    throw new Error('SEO 自动化绑定不完整，请单独核实安装状态并走受控迁移');
+
   const workflows = [];
   const workflowIdByName = new Map();
   for (const def of SEO_GEO_WORKFLOWS) {
-    const found = existingWfs.find(w => w.name === def.name);
-    let payload;
-    if (!found) {
-      payload = { ...def, revision: 0 };
-    } else {
-      const mergedProposal = def.proposal
-        ? mergeProposalPreservingPublishedConfig(def.proposal, found.proposal)
-        : undefined;
-      payload = {
-        ...def,
-        ...(mergedProposal ? { proposal: mergedProposal } : {}),
-        id: found.id,
-        revision: found.revision,
-      };
-    }
-    const saved = await svc('save_workflow', payload);
+    const saved = await svc('save_workflow', { ...def, revision: 0 });
     workflows.push({ id: saved.id, name: saved.name });
     workflowIdByName.set(saved.name, saved.id);
   }
@@ -1559,8 +1553,7 @@ export async function activateSeoGeoOnGateway({
   for (const rawDef of SEO_GEO_AUTOMATE_RULES) {
     const { workflowName, ...rest } = rawDef;
     const def = workflowName ? { ...rest, workflow: workflowIdByName.get(workflowName) } : rest;
-    const found = existingRules.find(r => r.name === def.name);
-    const saved = await svc('save_rule', found ? { ...def, id: found.id, revision: found.revision } : { ...def, revision: 0 });
+    const saved = await svc('save_rule', { ...def, revision: 0 });
     rules.push({ id: saved.id, name: saved.name });
   }
 

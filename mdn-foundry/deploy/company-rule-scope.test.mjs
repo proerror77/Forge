@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { register, isSourceObject } from '../implementation.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
-import { SEO_GEO_AUTOMATE_RULES, activateSeoGeoOnGateway } from './activate-v080-seo-geo.mjs';
-import { candidateFor, inspectFrozenRule } from './inspect-frozen-rule-plan.mjs';
+import { FIELD_AUTHORITY_WORKFLOWS, FIELD_AUTHORITY_AUTOMATE_RULES, UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { SEO_GEO_WORKFLOWS, SEO_GEO_AUTOMATE_RULES, activateSeoGeoOnGateway } from './activate-v080-seo-geo.mjs';
+import { candidateFor, inspectFrozenRule, reviewFrozenMigration } from './inspect-frozen-rule-plan.mjs';
 
 const evidenceRule = 'rule-reconcile-evidence-links';
 const seoRule = 'rule-seo-index-regression';
@@ -158,4 +158,114 @@ test('frozen inspection never dispatches, advances cursors or hides canceled/pro
   graph.access.canReturn = async () => false;
   automation.planMatchScan = async () => ({ notificationsToInsert: [], matchesToUnmatch: [], runsToInsert: [] });
   await assert.rejects(inspect());
+});
+
+function installedSeo() {
+  const workflows = SEO_GEO_WORKFLOWS.map((w, i) => ({
+    ...structuredClone(w), id: 'w' + i, revision: 3, publicationGeneration: '5',
+    publication: { revision: 3, targetType: 'WebPage' },
+  }));
+  const published_workflows = workflows.map(({ id, name, description, publication }) => ({
+    id, name, description, ...publication,
+  }));
+  const rules = structuredClone(SEO_GEO_AUTOMATE_RULES).map(({ workflowName, ...r }, i) => ({
+    ...r, id: 'r' + i, revision: 2, error: null, lastScan: '2026-12-10T00:00:00Z',
+    ...(workflowName && { workflow: workflows.find(w => w.name === workflowName).id }),
+    ...(r.query && { query: { where: {}, ...r.query } }),
+  }));
+  return { rules, workflows, published_workflows };
+}
+
+test('SEO existing installation preflights every binding and publication before any write', async t => {
+  let site;
+  const writes = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    const op = url.split('/').pop();
+    if (!Object.hasOwn(site, op)) {
+      writes.push(op);
+      throw new Error('unexpected write');
+    }
+    return Response.json({ items: site[op], hasMore: false });
+  });
+  const activate = () => activateSeoGeoOnGateway({ gatewayUrl: 'http://localhost', token: 'fixture' });
+  site = installedSeo();
+  assert.equal((await activate()).skipped, true);
+  for (const drift of [
+    s => { s.workflows[0].revision = 6; },
+    s => { s.workflows[0].steps[0].action = 'Manual'; },
+    s => { s.workflows[0].steps[0].input = {}; },
+    s => { s.published_workflows[0].revision = 2; },
+    s => { s.published_workflows[0].id = 'other'; },
+    s => { s.published_workflows.pop(); },
+    s => { s.workflows[2].proposal.reviewers = ['other']; },
+    s => { s.rules[0].onModified.watch[0].properties.pop(); },
+    s => { s.rules[0].maxFanOut = 12; },
+    s => { s.rules[1].workflow = 'w0'; },
+    s => { s.rules.pop(); },
+    s => { s.rules.at(-1).enabled = false; },
+    s => { s.rules.at(-1).error = 'blocked'; },
+    s => { s.rules.at(-1).process.dwellSeconds = 30; },
+  ]) {
+    site = installedSeo();
+    drift(site);
+    await assert.rejects(activate(), /定义|指针|冻结|绑定/);
+  }
+  assert.deepEqual(writes, []);
+});
+
+test('SEO fresh installation still creates workflows and binds rules to returned ids', async t => {
+  const saves = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const op = url.split('/').pop();
+    if (['workflows', 'published_workflows', 'rules'].includes(op)) return Response.json({ items: [] });
+    if (op === 'machinery_reviews') throw new Error('finished automatic rules');
+    const input = JSON.parse(options.body);
+    saves.push([op, input]);
+    return Response.json({ ...input, id: 'new-' + input.name, revision: 1 });
+  });
+  await assert.rejects(activateSeoGeoOnGateway({ gatewayUrl: 'http://localhost', token: 'fixture' }),
+    /finished automatic rules/);
+  assert.deepEqual(saves, [
+    ...SEO_GEO_WORKFLOWS.map(w => ['save_workflow', { ...w, revision: 0 }]),
+    ...SEO_GEO_AUTOMATE_RULES.map(({ workflowName, ...r }) =>
+      ['save_rule', { ...r, ...(workflowName && { workflow: 'new-' + workflowName }), revision: 0 }]),
+  ]);
+});
+
+test('offline review accepts only two frozen changes and refuses rollback after cursor, binding or match drift', () => {
+  for (const name of [evidenceRule, seoRule]) {
+    const release = 'a'.repeat(64);
+    const common = { owner: 'operator', ontology: 'MDNCompany' };
+    const { targetType, ...spec } = name === evidenceRule
+      ? FIELD_AUTHORITY_WORKFLOWS.find(w => w.targetType === 'Evidence') : SEO_GEO_WORKFLOWS[0];
+    const workflow = { ...common, id: 'wf', name: spec.name, body: spec, published_body: spec,
+      published_target: targetType ?? 'WebPage', published_release: release, revision: 3, published_revision: 3 };
+    const body = name === evidenceRule ? frozen().body : { name, workflow: 'wf', query: { type: 'WebPage', where: {} },
+      onModified: { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false } };
+    const rule = { ...common, name, id: 'r', revision: 5, enabled: false, body: { ...body, enabled: true },
+      process_cursor: '23', match_commit: '123', match_release: release, match_visibility: 'vis' };
+    const snapshot = { owner: common.owner, release, rule, workflow, matchesDigest: 'b'.repeat(64) };
+    const copy = structuredClone(snapshot);
+    const plan = reviewFrozenMigration(snapshot);
+    assert.deepEqual(copy, snapshot);
+    assert.equal(plan.dispatchAllowed, false);
+    const updated = structuredClone(snapshot);
+    updated.rule.revision++;
+    updated.rule.body[plan.field] = plan.after;
+    assert.equal(reviewFrozenMigration(updated, plan).direction, 'rollback');
+    for (const drift of [
+      s => { s.rule.process_cursor = '24'; },
+      s => { s.rule.match_commit = null; },
+      s => { s.matchesDigest = 'c'.repeat(64); },
+      s => { s.rule.enabled = true; },
+      s => { s.rule.revision++; },
+      s => { s.rule.body.workflow = 'another'; },
+      s => { s.workflow.revision = 6; },
+      s => { s.workflow.published_body = { ...spec, steps: [] }; },
+    ]) {
+      const changed = structuredClone(updated);
+      drift(changed);
+      assert.throws(() => reviewFrozenMigration(changed, plan));
+    }
+  }
 });

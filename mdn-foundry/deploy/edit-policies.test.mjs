@@ -329,7 +329,7 @@ test('重复安装复用发布和绑定，同名人工定义拒绝接管', async
   assert.deepEqual(log, []);
 });
 
-test('旧来源规则按确切定义迁移，冻结和未知定义不接管', async () => {
+test('旧来源规则必须走保留游标的独立迁移，冻结和未知定义不接管', async () => {
   const log = [];
   const gateway = fakeGateway(APPLY_DATA, log);
   await saveFieldAuthorityAutomation(gateway.svc);
@@ -343,14 +343,7 @@ test('旧来源规则按确切定义迁移，冻结和未知定义不接管', as
   await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /同名规则/);
   assert.deepEqual(log, []);
   evidence.query.where = {};
-  const svc = async (op, input) => {
-    if (op !== 'save_rule') return gateway.svc(op, input);
-    assert.equal(input.id, evidence.id);
-    assert.equal(input.revision, evidence.revision);
-    Object.assign(evidence, input, { revision: input.revision + 1, query: { where: {}, ...input.query } });
-    return evidence;
-  };
-  await saveFieldAuthorityAutomation(svc);
-  assert.equal(evidence.query.filter.property, 'id');
-  assert.equal(evidence.revision, 2);
+  await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /保留游标/);
+  assert.equal(evidence.revision, 1);
+  assert.deepEqual(log, []);
 });
