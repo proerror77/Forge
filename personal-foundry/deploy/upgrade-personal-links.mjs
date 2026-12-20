@@ -1,0 +1,599 @@
+// PersonalLife 1.5 → 1.6. Only the Apollo executor may enter the mutation hooks.
+// Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
+import assert from 'node:assert/strict';
+import { evaluateCandidate } from './evaluate-personal-candidate.mjs';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, statSync, renameSync, mkdirSync, mkdtempSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { parseEnv } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+
+const home = join(homedir(), '.mdn-personal');
+const root = join(homedir(), '.local/share/mdn-apollo-local');
+const apolloDir = join(root, 'release/hub-c2f178a-5c9ccc53');
+const installed = join(home, 'installation');
+const syncFile = join(home, 'runtime/sync/sync-personal-life.mjs');
+const syncSource = fileURLToPath(new URL('../sync/sync-personal-life.mjs', import.meta.url));
+const reconcileSource = fileURLToPath(new URL('../../mdn-foundry/sync/wechat-reconcile.mjs', import.meta.url));
+const reconcileFile = join(homedir(), '.mdn-company/runtime/sync/wechat-reconcile.mjs');
+const ontology = 'PersonalLife';
+const owner = 'sonic-personal';
+const schema = 'eigos_personal_v100';
+const manifest = 'installation.json';
+const files = ['ontology.json', 'implementation.mjs', manifest];
+const roles = ['gateway', 'worker', 'indexer'];
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'));
+const hash = data => createHash('sha256').update(data).digest('hex');
+const checksum = path => hash(readFileSync(path));
+const exec = (cmd, args, opts = {}) => execFileSync(cmd, args, { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'], ...opts });
+const save = (path, doc) => writeFileSync(path, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
+const flowNames = new Set(['AutoCompletePastConfirmedEventWorkflow', 'ReportRetractedEvidenceImpactWorkflow', 'ExecuteApprovedExternalSyncWorkflow']);
+
+async function hub(path = '', body) {
+  const token = readFileSync(join(root, 'secrets/operator-token'), 'utf8').trim();
+  const response = await fetch('http://127.0.0.1:8090/api/v1/platform/baselines' + path, {
+    method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(15000),
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  assert(response.ok, 'Apollo Hub ' + path + ' HTTP ' + response.status);
+  return response.json();
+}
+
+export function makeTarget(current, next, heads, syncHash, reconcileHash) {
+  const out = structuredClone(current);
+  const sol = out.solutions.find(s => s.ontology === ontology);
+  assert.equal(sol.version, '1.5.0');
+  assert(!sol.installationId && !sol.apolloInstallationId && !sol.archiveDigest, 'Managed archive requires its own adapter');
+  assert.equal(heads.length, 3);
+  const flows = out.workflows.filter(w => w.ontology === ontology);
+  assert.equal(flows.length, 3);
+  for (const w of flows) {
+    const h = heads.find(row => row.id === w.workflowId);
+    assert(h?.same_body && h.name === w.name && flowNames.has(w.name), 'Workflow body or identity drift');
+    assert.equal(h.revision, h.published_revision);
+    assert.equal(h.published_revision, w.publishedRevision);
+    assert.equal(h.published_release, sol.ontologyRelease);
+    assert.equal(w.publishedRelease, sol.ontologyRelease);
+    assert.equal(String(h.publication_generation), w.generation);
+    w.publishedRelease = next.ontologyRelease;
+    w.generation = String(BigInt(w.generation) + 1n);
+  }
+  Object.assign(sol, next);
+  out.baselineId = 'mdn-prod-personal-160-' + next.ontologyRelease.slice(0, 16);
+  out.name = 'PersonalLife 1.6 · execution evidence and participants';
+  out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash +
+    '. WeChat personal writer SHA256 ' + reconcileHash + '. Business acceptance recorded separately.';
+  delete out.baselineDigest;
+  return out;
+}
+
+export function validatePlan(plan, current, target) {
+  assert.equal(plan.readyToExecute, true, 'Hub plan blocked');
+  assert.equal(plan.currentBaselineDigest, current.baselineDigest);
+  assert.equal(plan.targetBaselineDigest, target.baselineDigest);
+  assert.deepEqual(plan.phases.map(p => p.id), [
+    'P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN', 'P6_SCHEDULES_AND_ACCEPTANCE',
+  ]);
+  assert.deepEqual(plan.phases[1].actions, ['align_and_activate:PersonalLife@1.6.0:release=' +
+    target.solutions.find(s => s.ontology === ontology).ontologyRelease.slice(0, 12)]);
+}
+
+const grantDelta = [
+  { resource: 'PersonalLife/action/BindExecutionContext', permission: 'apply_action' },
+  { resource: 'PersonalLife/function/BindExecutionContextImpl', permission: 'execute_function' },
+];
+export function amendedGrants(prior, remove = []) {
+  const matches = (a, b) => a.resource === b.resource && a.permission === b.permission;
+  if (remove.length) {
+    assert(remove.every(item => grantDelta.some(g => matches(g, item))));
+    return prior.filter(g => !remove.some(item => matches(g, item)));
+  }
+  return [...prior, ...grantDelta.filter(item => !prior.some(g => matches(g, item)))];
+}
+
+function replace(path, bytes, expected) {
+  const tmp = path + '.' + randomUUID();
+  writeFileSync(tmp, bytes, { mode: statSync(path).mode & 0o777, flag: 'wx' });
+  try {
+    assert.equal(checksum(path), expected, 'Concurrent edit of ' + path);
+    renameSync(tmp, path);
+  } catch (e) { unlinkSync(tmp); throw e; }
+}
+
+export function inspectService(role, read = exec) {
+  assert(roles.includes(role));
+  const label = 'gui/' + process.getuid() + '/com.mandonothing.personal-life.' + role;
+  const status = read('launchctl', ['print', label]);
+  const host = join(home, 'runtime/resident-host.mjs');
+  const args = status.match(/arguments = \{([^}]*)\}/)?.[1]?.trim().split(/\s+/);
+  assert(status.startsWith(label + ' = {') && args?.length === 3 &&
+    args[1] === host && args[2] === role, 'Unexpected launchd job: ' + role);
+  const pid = status.match(/^\s*pid = (\d+)/m)?.[1];
+  // KeepAlive can be in crash backoff, with a loaded job and no process.
+  if (!pid || !/^\s*state = running\s*$/m.test(status)) return { label, pid: null };
+  assert.equal(read('ps', ['-p', pid, '-o', 'command=']).trim(), args.join(' '));
+  return { label, pid };
+}
+
+// Only recovery tolerates the narrow launchctl-print / ps race. Every retry
+// validates the complete job label and arguments again before trusting a PID.
+export async function inspectRecoveringService(role, read = exec) {
+  for (let attempt = 0; ; attempt++) {
+    let vanished = false;
+    try {
+      return inspectService(role, (cmd, args) => {
+        try { return read(cmd, args); }
+        catch (error) {
+          vanished = cmd === 'ps' && error.status === 1;
+          throw error;
+        }
+      });
+    } catch (error) {
+      if (!vanished || attempt >= 8) throw error;
+      await delay(150);
+    }
+  }
+}
+
+function service(role) {
+  const rec = inspectService(role);
+  assert(rec.pid, 'Resident not running: ' + role);
+  return rec;
+}
+
+export function checkResidentConnections(pids, lookup = service, read = exec) {
+  for (const role of roles) {
+    const pid = pids[role][1];
+    assert.equal(lookup(role).pid, pid, 'Resident restarted: ' + role);
+    if (role === 'gateway') continue;
+    const sockets = read('/usr/sbin/lsof', ['-nP', '-a', '-p', pid, '-iTCP:5439', '-sTCP:ESTABLISHED']);
+    assert(sockets.includes('->127.0.0.1:5439 (ESTABLISHED)'), 'Resident PostgreSQL unavailable: ' + role);
+  }
+}
+
+async function settleResidents(sol, pids) {
+  // personal_resident_start is logged before checkInstallation and the queue loops.
+  // Observe stable identities and actual DB connections across two idle ticks.
+  checkResidentConnections(pids);
+  await delay(2500);
+  await health(sol);
+  checkResidentConnections(pids);
+}
+
+async function health(sol) {
+  const response = await fetch('http://127.0.0.1:4781/health', { signal: AbortSignal.timeout(3500), redirect: 'error' });
+  assert(response.ok);
+  const h = await response.json();
+  assert.equal(h.status, 'ok');
+  assert.equal(h.ontologyRelease, sol.ontologyRelease);
+  assert.equal(h.definitionDigest, sol.definitionDigest);
+  assert.equal(h.implementationDigest, sol.runtimeId);
+}
+
+async function roll(sol, db, recovering = false) {
+  const pids = {};
+  for (const role of roles) {
+    const log = join(home, 'logs', role + '.out.log');
+    const offset = statSync(log).size;
+    if (role === 'indexer') await blockers(db);
+    const { label, pid } = recovering ? await inspectRecoveringService(role) : service(role);
+    if (pid) {
+      try { exec('launchctl', ['kill', 'SIGTERM', label]); }
+      catch (error) {
+        // A crashing process can exit between print and kill. Never signal a replacement.
+        if (!recovering || (await inspectRecoveringService(role)).pid === pid) throw error;
+      }
+    }
+    // A registered KeepAlive job without a PID will start again under its own
+    // throttle policy. Wait for its fresh digest and identity without unloading it.
+    const deadline = Date.now() + 45000;
+    while (true) {
+      await delay(350);
+      try {
+        const next = service(role);
+        assert.notEqual(next.pid, pid);
+        const entries = readFileSync(log).subarray(offset).toString().split('\n');
+        assert(entries.some(line => {
+          try {
+            const e = JSON.parse(line);
+            return e.event === 'personal_resident_start' && e.role === role && e.definitionDigest === sol.definitionDigest;
+          } catch { return false; }
+        }));
+        await health(sol);
+        await delay(400);
+        assert.equal(service(role).pid, next.pid);
+        pids[role] = [pid, next.pid];
+        break;
+      } catch (e) {
+        if (Date.now() > deadline) throw new Error('Resident did not converge: ' + role, { cause: e });
+      }
+    }
+  }
+  await settleResidents(sol, pids);
+  return pids;
+}
+
+function backup(dir) {
+  assert(exec('docker', ['port', 'mdn-company-pg17', '5432/tcp']).includes('127.0.0.1:5439'));
+  const dump = join(dir, 'personal.dump');
+  const fd = openSync(dump, 'wx', 0o600);
+  try {
+    exec('docker', ['exec', 'mdn-company-pg17', 'sh', '-c',
+      'exec pg_dump -U "$POSTGRES_USER" -d mdn_company -n eigos_personal_v100 -Fc'], {
+      stdio: ['ignore', fd, 'pipe'], timeout: 120000,
+    });
+  } finally { closeSync(fd); }
+  const input = openSync(dump, 'r');
+  try {
+    const toc = exec('docker', ['exec', '-i', 'mdn-company-pg17', 'pg_restore', '-l'], { stdio: [input, 'pipe', 'pipe'] });
+    assert(toc.includes('TABLE DATA eigos_personal_v100 objects') && toc.includes('TABLE DATA eigos_personal_v100 links'));
+  } finally { closeSync(input); }
+  const sqlite = join(dir, 'fleet.sqlite');
+  assert(!sqlite.includes("'"));
+  exec('sqlite3', ['-readonly', join(root, 'state/fleet.sqlite'), ".backup '" + sqlite + "'"]);
+  assert.equal(exec('sqlite3', ['-readonly', sqlite, 'PRAGMA quick_check']).trim(), 'ok');
+  return { schema, dump: checksum(dump), fleet: checksum(sqlite) };
+}
+
+async function heads(db, tx) {
+  return (await db.query(`SELECT id::text, name, revision, published_revision, published_target,
+    published_release, publication_generation::text, body=published_body AS same_body
+    FROM ${db.schema}.workflows WHERE owner=$1 AND ontology=$2 AND published_revision IS NOT NULL ORDER BY id`,
+    [owner, ontology], tx)).rows;
+}
+
+export async function blockers(db, tx) {
+  const result = await db.query(`SELECT
+    (SELECT count(*) FROM ${db.schema}.workflow_runs WHERE ontology=$1 AND state IN ('pending','working','failed','waiting-proposal')) +
+    (SELECT count(*) FROM ${db.schema}.action_effects WHERE ontology=$1 AND state IN ('pending','working')) +
+    (SELECT count(*) FROM ${db.schema}.tasks WHERE ontology=$1 AND state IN ('submitted','working')) +
+    (SELECT count(*) FROM ${db.schema}.index_transactions WHERE ontology=$1 AND state IN ('pending','failed')) AS n`, [ontology], tx);
+  assert.equal(Number(result.rows[0].n), 0, 'Active work or queue blockers');
+}
+
+// Exclusive across preview revalidation, every Apollo hook and all compensation.
+// A process crash leaves an inspectable lock. Never steal it on a timeout.
+export async function withApplyLock(path, fn) {
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    writeFileSync(fd, String(process.pid));
+    return await fn();
+  } finally {
+    closeSync(fd);
+    unlinkSync(path);
+  }
+}
+
+export function ownsPublication(committedRelease, liveRelease, original, target) {
+  if (!committedRelease) {
+    assert.equal(liveRelease, original, 'Unconfirmed publication. Do not revert another execution');
+    return false;
+  }
+  assert.equal(committedRelease, target);
+  assert.equal(liveRelease, committedRelease, 'Concurrent publication. Recovery paused');
+  return true;
+}
+
+// An aborted transaction may already have swapped a subset of files. Check
+// ownership against PostgreSQL before touching them, independently of the Hub.
+export function restoreFiles(dir, changed) {
+  const backups = changed.map(c => {
+    const bytes = readFileSync(join(dir, c.name));
+    assert.equal(hash(bytes), c.before, 'Backup changed: ' + c.name);
+    assert.equal(checksum(c.to), c.after, 'Concurrent edit of ' + c.to);
+    return bytes;
+  });
+  changed.forEach((c, i) => replace(c.to, backups[i], c.after));
+}
+
+export async function recoverPublication(committedRelease, liveRelease, original, target, files, recover) {
+  if (!ownsPublication(committedRelease, liveRelease, original, target)) {
+    files();
+    return;
+  }
+  await recover();
+}
+
+function requireBaseline(observed, expected) {
+  assert(observed?.baselineId === expected.baselineId && observed?.baselineDigest === expected.baselineDigest,
+    'Apollo production baseline changed. Preserve latest registration for operator reconciliation');
+}
+
+// The local apply lock does not serialize unrelated Apollo clients. Re-read
+// immediately before each compensating mutation and verify the final Hub head.
+export async function recoverBaseline(current, read, restore, register) {
+  requireBaseline(await read(), current);
+  const recovered = await restore();
+  if (!recovered) return;
+  requireBaseline(await read(), current);
+  const receipt = await register(recovered);
+  requireBaseline(receipt, recovered);
+  requireBaseline(await read(), recovered);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  assert(args.length === 1 || (args.length === 3 && args[1] === '--apply'), 'Expected candidate directory [--apply previewDigest]');
+  if (args.length === 1) return run(args);
+  return withApplyLock(join(home, 'state/apollo-personal-upgrade.lock'), () => run(args));
+}
+
+async function run(args) {
+  const candidate = resolve(args[0]);
+  const cfg = parseEnv(readFileSync(join(home, 'env'), 'utf8'));
+  const uri = new URL(cfg.DATABASE_URL);
+  assert.equal(uri.host, '127.0.0.1:5439');
+  assert.equal(uri.pathname, '/mdn_company');
+  assert.equal(cfg.EIGOS_PG_SCHEMA, schema);
+  assert.equal(cfg.EIGOS_SOLUTION_MANIFEST, join(installed, manifest));
+  assert.equal(cfg.MDN_FOUNDRY_ENGINE_DIR, join(homedir(), '.mdn-engines/foundry-0.20.2-6d3fcd7-0f464f4a/dist/engine'));
+  Object.assign(process.env, cfg, { FOUNDRY_PG_SCHEMA: schema });
+  const engine = path => import(join(cfg.MDN_FOUNDRY_ENGINE_DIR, 'packages', path + '.js'));
+  const apollo = await import(join(apolloDir, 'platform-baseline.mjs'));
+  const { loadInstallation } = await engine('runtime/installation');
+  const { openInstallation } = await engine('runtime/open-installation');
+  const { canReuseProjectionInPlace } = await engine('runtime/metadata');
+  const { digest } = await engine('core/identity');
+  const { Access, setGrants } = await engine('runtime/access');
+  const { Automation } = await engine('runtime/automation');
+  const baseline = async () => (await hub('?stage=production'))[0].manifest;
+  const current = await baseline();
+  const original = current.solutions.find(s => s.ontology === ontology);
+  const old = await loadInstallation(join(installed, manifest));
+  const next = await loadInstallation(join(candidate, manifest));
+  const { owner: subject, scopes, clientId } = readJson(join(home, 'tokens.json')).tokens.operator;
+  assert.equal(subject, owner);
+  assert(scopes.includes('ontology:write'));
+  const principal = { owner, scopes, clientId };
+  const prior = openInstallation(old);
+  const updated = openInstallation(next);
+  const { db, metadata } = updated;
+  try {
+    assert.equal(db.rawSchema, schema);
+    for (const [dir, pkg, version] of [[installed, old, '1.5.0'], [candidate, next, '1.6.0']]) {
+      const doc = readJson(join(dir, manifest));
+      assert.equal(doc.definition, files[0]);
+      assert.equal(doc.implementation.file, files[1]);
+      assert.equal(pkg.model.document.id, ontology);
+      assert.equal(pkg.model.document.version, version);
+    }
+    const active = await prior.metadata.active();
+    prior.metadata.checkBindings(active, old.assemble(prior.db));
+    assert.equal(active.release, original.ontologyRelease);
+    assert.equal(active.digest, original.definitionDigest);
+    assert.equal(active.digest, old.model.digest);
+    assert.equal(active.runtimeId, original.runtimeId);
+    assert.equal(checksum(join(installed, files[1])), original.implementationSha256);
+    await health(original);
+    roles.forEach(service);
+    const operator = await Access.load(db, principal);
+    operator.require(ontology, 'manage_definition', ontology);
+    operator.action(active, 'BindInteractionContext');
+    const caps = next.assemble(db);
+    assert(canReuseProjectionInPlace(active, next.model), 'Non-additive change requires a different upgrade');
+    assert.equal(next.model.actions.get('BindExecutionContext')?.function, 'BindExecutionContextImpl');
+    assert(next.model.links.has('TaskSupportedByEvidence'));
+    const bindings = caps.describe(next.model);
+    await caps.checkRelease?.(next.model);
+    const release = digest({ definition: next.model.digest, runtime: db.runtimeId, manifest: bindings,
+      projection: active.projection, preparedFrom: active.release });
+    const nextSol = {
+      version: '1.6.0', ontologyRelease: release, runtimeId: db.runtimeId, definitionDigest: next.model.digest,
+      implementationSha256: checksum(join(candidate, files[1])),
+    };
+    const changes = [...files.map(name => ({ name, from: join(candidate, name), to: join(installed, name) })),
+      { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
+      { name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile }].map(item => ({
+      ...item, before: checksum(item.to), after: checksum(item.from),
+    }));
+    const scripts = changes.slice(files.length);
+    const [sync, reconcile] = scripts.map(c => c.after);
+    for (const c of scripts) exec(process.execPath, ['--check', c.from]);
+    const flows = await heads(db);
+    await blockers(db);
+    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, reconcile));
+    const check = await hub('/check', { baseline: target });
+    assert(check.ok, 'Hub check: ' + check.findings.map(f => f.code).join(','));
+    const plan = await hub('/plan', { currentBaseline: current, targetBaseline: target });
+    validatePlan(plan, current, target);
+    assert.equal((await hub('?stage=production')).some(b => b.baselineId === target.baselineId), false, 'Target baseline already registered');
+    const previewDigest = hash(JSON.stringify([plan.planDigest, changes.map(c => [c.before, c.after])]));
+    console.log(JSON.stringify({ previewDigest, planDigest: plan.planDigest, previous: active.release,
+      target: release, workflowCount: flows.length, sync, reconcile, baselineId: target.baselineId }));
+    if (args.length === 1) return;
+    assert.equal(args[2], previewDigest, 'Preview changed. Check deployment inputs again.');
+    const backupRoot = join(home, 'backups');
+    mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(backupRoot, 'apollo-160-'));
+    console.log(JSON.stringify({ backup: dir }));
+    const grantsAdded = [];
+    const changed = [];
+    let committedRelease = null;
+    let pids;
+    let registered = false;
+    const install = c => {
+      const bytes = readFileSync(c.from);
+      assert.equal(hash(bytes), c.after);
+      replace(c.to, bytes, c.before);
+      changed.push(c);
+    };
+
+    async function publish(reverse = false) {
+      const conn = reverse ? prior : updated;
+      const { db: pool, metadata: catalog } = conn;
+      const capabilities = reverse ? old.assemble(pool) : caps;
+      return pool.withOwner(owner, () => pool.transaction(async tx => {
+        const query = (sql, values = []) => pool.query(sql, values, tx);
+        await query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
+        await query("SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'");
+        await query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [pool.lockKey('publication', ontology)]);
+        const live = await catalog.lockSolutionPublication(tx);
+        assert.equal(live.release, reverse ? release : active.release);
+        await blockers(pool, tx);
+        const access = await Access.load(pool, principal, tx);
+        access.require(ontology, 'manage_definition', ontology);
+        const before = await heads(pool, tx);
+        if (!reverse) assert.deepEqual(before, flows);
+        else assert.deepEqual(before, flows.map(h => ({ ...h, published_release: release,
+          publication_generation: String(BigInt(h.publication_generation) + 1n) })));
+        await query(`SELECT id FROM ${pool.schema}.workflows WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE NOWAIT`,
+          [flows.map(h => h.id)]);
+        const prepared = reverse
+          ? await catalog.prepareRollback(active.release, capabilities, access, undefined, undefined, { client: tx })
+          : await catalog.prepare(next.model.document, capabilities, access, undefined, undefined, { client: tx });
+        if (reverse) await catalog.requireLosslessRollback(live, prepared, tx);
+        else {
+          assert.equal(prepared.release, release);
+          assert.equal(prepared.projection, active.projection);
+        }
+        const expectedBundleDigest = await evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine });
+        assert.match(expectedBundleDigest, /^[a-f0-9]{64}$/);
+        const published = await catalog.activate(prepared.release, capabilities, access, tx, { expectedBundleDigest });
+        await query(`LOCK TABLE ${pool.schema}.resource_grants IN SHARE ROW EXCLUSIVE MODE`);
+        const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [owner])).rows;
+        if (!reverse || grantsAdded.length) {
+          const amended = amendedGrants(grants, reverse ? grantsAdded : []);
+          if (!reverse) grantsAdded.push(...amended.slice(grants.length));
+          if (amended.length !== grants.length) await setGrants(pool, owner, amended, tx);
+        }
+        await access.refresh(tx);
+        if (!reverse) {
+          access.action(published, 'BindExecutionContext');
+          access.function(published, 'BindExecutionContextImpl');
+        }
+        const scoped = { schema: pool.schema, transaction: fn => fn(tx),
+          query: (sql, params, client) => { assert.equal(client, tx); return query(sql, params); } };
+        const automation = new Automation(scoped, catalog, undefined);
+        for (const h of before) {
+          const receipt = await automation.publishWorkflow(access, published,
+            { id: h.id, revision: h.published_revision, targetType: h.published_target });
+          assert.equal(receipt.release, published.release);
+        }
+        const after = await heads(pool, tx);
+        assert.deepEqual(after, before.map(h => ({ ...h, published_release: published.release,
+          publication_generation: String(BigInt(h.publication_generation) + 1n) })));
+        if (!reverse) {
+          changes.slice(0, 3).forEach(install);
+          assert.equal((await loadInstallation(join(installed, manifest))).model.digest, next.model.digest);
+        }
+        return published.release;
+      }));
+    }
+
+    async function rollback() {
+      if (registered) throw new Error('Registry changed; keep consistent release for operator reconciliation');
+      const live = await metadata.active();
+      const restore = { ...original };
+      const files = () => restoreFiles(dir, changed);
+      const recover = () => recoverBaseline(current, baseline, async () => {
+        restore.ontologyRelease = await publish(true);
+        files();
+        await roll(restore, prior.db, true);
+        const reverted = structuredClone(current);
+        reverted.baselineId += '-recovered-' + restore.ontologyRelease.slice(0, 10);
+        Object.assign(reverted.solutions.find(s => s.ontology === ontology), restore);
+        for (const w of reverted.workflows.filter(w => w.ontology === ontology)) {
+          w.publishedRelease = restore.ontologyRelease;
+          w.generation = String(BigInt(w.generation) + 2n);
+        }
+        const recovery = apollo.validatePlatformBaseline(reverted);
+        assert((await hub('/check', { baseline: recovery })).ok);
+        return recovery;
+      }, recovery => hub('', recovery));
+      await recoverPublication(committedRelease, live.release, active.release, release, files, recover);
+      return { restored: restore.ontologyRelease };
+    }
+
+    // P3 prewarms the candidate without exposing an unpinned release. P4
+    // commits activation, authorization and workflows under one publication lock.
+    // P6 is operational readback only. Do not submit a business acceptance receipt.
+    const steps = {
+      P0_PREFLIGHT_AND_BACKUP: { apply: async () => {
+        requireBaseline(await baseline(), current);
+        await blockers(db);
+        for (const c of changes) {
+          const bytes = readFileSync(c.to);
+          assert.equal(hash(bytes), c.before);
+          writeFileSync(join(dir, c.name), bytes, { mode: 0o600 });
+        }
+        save(join(dir, 'plan.json'), { current, target, plan, changes });
+        return backup(dir);
+      } },
+      P3_SOLUTIONS_AND_ALIGNMENTS: { apply: async () => {
+        requireBaseline(await baseline(), current);
+        assert.equal((await metadata.active()).release, active.release);
+        roles.forEach(service);
+        const warm = await loadInstallation(join(candidate, manifest));
+        const runtime = warm.assemble(db);
+        assert.deepEqual(runtime.describe(warm.model), bindings);
+        await runtime.checkRelease?.(warm.model);
+        await health(original);
+        return { prewarmed: warm.model.digest, projection: active.projection };
+      } },
+      P4_WORKFLOW_REPIN: {
+        apply: async () => {
+          committedRelease = await publish();
+          pids = await roll(nextSol, db);
+          return { release, workflows: 3, pids, grantsAdded };
+        },
+        rollback,
+      },
+      P6_SCHEDULES_AND_ACCEPTANCE: { apply: async () => {
+        await health(nextSol);
+        metadata.checkBindings(await metadata.active(), caps);
+        assert.equal((await heads(db)).filter(h => h.published_release === release).length, 3);
+        const token = readJson(join(home, 'tokens.json')).tokens.operator.token;
+        const describe = await fetch('http://127.0.0.1:4781/ontology', {
+          headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(15000), redirect: 'error',
+        });
+        assert(describe.ok, 'Operator metadata unavailable');
+        const visible = await describe.json();
+        assert.equal(visible.version, nextSol.version);
+        assert(visible.actionTypes.some(t => t.apiName === 'BindExecutionContext'));
+        assert(visible.linkTypes.some(t => t.apiName === 'TaskSupportedByEvidence'));
+        const probe = await fetch('http://127.0.0.1:4781/ontology/functions', { method: 'POST', redirect: 'error',
+          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+          body: JSON.stringify({ function: 'ListTasks', input: { includeClosed: false } }), signal: AbortSignal.timeout(30000) });
+        assert(probe.ok && Array.isArray((await probe.json()).items), 'ListTasks readback failed');
+        await settleResidents(nextSol, pids);
+        for (const c of scripts) {
+          install(c);
+          assert.equal(checksum(c.to), c.after);
+        }
+        requireBaseline(await baseline(), current);
+        try {
+          const receipt = await hub('', target);
+          registered = true;
+          assert.equal(receipt.baselineDigest, target.baselineDigest);
+        } catch (e) {
+          // An indeterminate network result must not trigger a blind release rollback.
+          registered = true;
+          const observed = await baseline();
+          if (observed.baselineDigest === current.baselineDigest) registered = false;
+          if (observed.baselineDigest !== target.baselineDigest) throw e;
+        }
+        requireBaseline(await baseline(), target);
+        return { baselineId: target.baselineId, sync, reconcile, businessAcceptance: 'pending' };
+      } },
+    };
+    const result = await apollo.executePlatformHotCutover({ plan, steps,
+      onPhase: rec => { console.log(JSON.stringify(rec)); } });
+    save(join(dir, 'result.json'), result);
+    if (!result.ok) throw new Error(JSON.stringify({ status: result.status, phase: result.failedPhaseId,
+      reason: result.error, rollback: result.rollbackReceipts }));
+    console.log(JSON.stringify({ status: result.status, release, backup: dir }));
+  } finally {
+    await Promise.all([db.close(), prior.db.close()]);
+  }
+}
+
+if (resolve(process.argv[1] ?? '.') === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(String(error.message).replace(/postgres(?:ql)?:\/\/[^\s]+/g, '[connection]').slice(0, 1000));
+    process.exitCode = 1;
+  });
+}

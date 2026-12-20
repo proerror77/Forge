@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { createReconcileClient, reconcileMessages } from './wechat-reconcile.mjs';
+import { createReconcileClient, personalInteractionWriter, reconcileMessages } from './wechat-reconcile.mjs';
 import { makePeerFingerprint } from './collect-comm-intake.mjs';
 
 const now = Date.parse('2026-12-15T12:00:00+08:00');
@@ -168,4 +168,26 @@ test('an unreadable or malformed policy cannot fall back to a company claim', as
   await rm(overridesPath);
   await assert.rejects(run({ apply: true }), /override/);
   assert.equal(writes.length, 0);
+});
+
+test('personal import resolves once per run only on the personal client and keeps old writers compatible', async () => {
+  const calls = [];
+  const writer = { async applyAction(...args) { calls.push(args); } };
+  let reads = 0;
+  const record = personalInteractionWriter(writer, async personal => {
+    assert.equal(personal, writer);
+    reads++;
+    return input => [{ type: 'Person', id: 'person-self' }, { type: 'Person', id: 'peer-' + input.sessionKey }];
+  });
+  const input = { sessionKey: 'a' };
+  await record('one', input);
+  await record('two', { sessionKey: 'b' });
+  assert.equal(reads, 1);
+  assert.equal(input.participantRefs, undefined);
+  assert.deepEqual(calls.map(([, , row]) => row.participantRefs[1].id), ['peer-a', 'peer-b']);
+  await personalInteractionWriter(writer, undefined)('three', input);
+  assert.deepEqual(calls[2], ['RecordInteraction', 'three', input]);
+  const fail = personalInteractionWriter(writer, async () => { throw new Error('incomplete'); });
+  await assert.rejects(fail('four', input), /incomplete/);
+  assert.equal(calls.length, 3);
 });

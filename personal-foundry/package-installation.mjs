@@ -4,9 +4,17 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   commitmentMachinery,
+  contactIdentityMachinery,
+  decisionMachinery,
   eventMachinery,
+  evidenceMachinery,
   externalSyncMachinery,
+  matterMachinery,
+  mediaWatchMachinery,
   ontology,
+  personRecordMachinery,
+  preferenceMachinery,
+  relationshipMachinery,
   scenarioMergeAction,
   subscriptionMachinery,
   taskMachinery,
@@ -42,6 +50,14 @@ addProcessLogs(definition, [
   { type: 'Event', property: 'status' },
   { type: 'ExternalSyncRecord', property: 'status' },
   { type: 'Subscription', property: 'status' },
+  { type: 'Matter', property: 'status' },
+  { type: 'Decision', property: 'status' },
+  { type: 'Relationship', property: 'status' },
+  { type: 'Preference', property: 'status' },
+  { type: 'ContactIdentity', property: 'resolutionStatus' },
+  { type: 'Evidence', property: 'status' },
+  { type: 'MediaWatchItem', property: 'watchStatus' },
+  { type: 'Person', property: 'recordStatus' },
 ]);
 
 definition.objectTypes.find(t => t.apiName === 'CommitmentStatusLog').machinery = commitmentMachinery;
@@ -49,6 +65,14 @@ definition.objectTypes.find(t => t.apiName === 'TaskStatusLog').machinery = task
 definition.objectTypes.find(t => t.apiName === 'EventStatusLog').machinery = eventMachinery;
 definition.objectTypes.find(t => t.apiName === 'ExternalSyncRecordStatusLog').machinery = externalSyncMachinery;
 definition.objectTypes.find(t => t.apiName === 'SubscriptionStatusLog').machinery = subscriptionMachinery;
+definition.objectTypes.find(t => t.apiName === 'MatterStatusLog').machinery = matterMachinery;
+definition.objectTypes.find(t => t.apiName === 'DecisionStatusLog').machinery = decisionMachinery;
+definition.objectTypes.find(t => t.apiName === 'RelationshipStatusLog').machinery = relationshipMachinery;
+definition.objectTypes.find(t => t.apiName === 'PreferenceStatusLog').machinery = preferenceMachinery;
+definition.objectTypes.find(t => t.apiName === 'ContactIdentityResolutionStatusLog').machinery = contactIdentityMachinery;
+definition.objectTypes.find(t => t.apiName === 'EvidenceStatusLog').machinery = evidenceMachinery;
+definition.objectTypes.find(t => t.apiName === 'MediaWatchItemWatchStatusLog').machinery = mediaWatchMachinery;
+definition.objectTypes.find(t => t.apiName === 'PersonRecordStatusLog').machinery = personRecordMachinery;
 
 const { document, digest } = new Ontology(definition);
 const implementation = await readFile(new URL('./implementation.mjs', import.meta.url));

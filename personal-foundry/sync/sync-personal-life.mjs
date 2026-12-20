@@ -718,6 +718,7 @@ export function shouldSkipFeishuTaskReadback(
 export async function reconcileFeishuTaskReadback({
   client,
   feishuOpenTasks = [],
+  validEvidenceIds = null,
   existingTasks = [],
   existingSyncRecords = [],
   companyOrgNames = [],
@@ -762,6 +763,11 @@ export async function reconcileFeishuTaskReadback({
       }
       continue;
     }
+    const evidenceId = makeSlugKey('ev-ftask', ft.taskId);
+    if (validEvidenceIds && (ft._evidenceId !== evidenceId || !validEvidenceIds.has(evidenceId))) {
+      stats.unsupportedTasksSkipped = (stats.unsupportedTasksSkipped ?? 0) + 1;
+      continue;
+    }
     const scope = classifyAccessScope(ft.summary, ft.description, companyOrgNames);
     const createInput = compact({
       dedupeKey: fDedupe,
@@ -772,6 +778,7 @@ export async function reconcileFeishuTaskReadback({
       dueAt: ft.dueAt,
       externalTaskId: ft.taskId,
       sourceChannel: 'feishu_task',
+      evidenceRefs: validEvidenceIds ? [{ type: 'Evidence', id: evidenceId }] : undefined,
       accessScope: scope,
     });
     try {
@@ -1719,20 +1726,32 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       const items = [];
       let cursor;
       const seenCursors = new Set();
-      for (let i = 0; i < 25; i += 1) {
+      // Uniqueness requires a complete identity directory. Allow larger directories
+      // without changing the bounds or best-effort semantics of other queries.
+      const requireComplete = type === 'ContactIdentity';
+      const pageLimit = requireComplete ? 250 : 25;
+      for (let i = 0; i < pageLimit; i += 1) {
         const res = await call('/ontology/query', {
           query: { type, ...(where ? { where } : {}), limit: 100, ...(cursor ? { cursor } : {}) },
         });
         if (res.status !== 200) {
           throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
         }
+        if (requireComplete && !Array.isArray(res.data?.items)) {
+          throw new Error(`Incomplete query(${type}): invalid page`);
+        }
         const batch = res.data?.items ?? [];
         items.push(...batch);
         const nextCursor = res.data?.cursor ?? res.data?.nextCursor ?? null;
-        if (!nextCursor || batch.length === 0 || seenCursors.has(nextCursor)) break;
+        if (nextCursor == null || nextCursor === '') return items;
+        if (!nextCursor || batch.length === 0 || seenCursors.has(nextCursor)) {
+          if (requireComplete) throw new Error(`Incomplete query(${type}): pagination stalled`);
+          return items;
+        }
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       }
+      if (requireComplete) throw new Error(`Incomplete query(${type}): page limit reached`);
       return items;
     },
     async applyAction(action, requestId, input) {
@@ -2548,7 +2567,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, dep
         sessionKey: `gmail-thread-${threadId}`,
         threadId,
         subject: desensitize(subject, 160) ?? 'Gmail 邮件',
-        senderEmail: !isAutomatedSender ? sender.email : null,
+        senderEmail: !isAutomatedSender && conv.peerIds?.length === 1 ? sender.email : null,
         senderName: desensitize(conv.peerName || sender.displayName, 80) ?? '发件人',
         isBooking,
         startAt,
@@ -2691,7 +2710,11 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, dep
     };
     if (occurredIso < entry.startAt) entry.startAt = occurredIso;
     if (occurredIso > entry.endAt) entry.endAt = occurredIso;
-    if (!entry.senderEmail && !isAutomatedSender && sender.email) {
+    if (entry.senderEmail && entry.senderEmail !== sender.email) {
+      entry.senderEmail = null;
+      entry.multipleSenders = true;
+    }
+    if (!entry.multipleSenders && !entry.senderEmail && !isAutomatedSender && sender.email) {
       entry.senderEmail = sender.email;
       entry.senderName = desensitize(sender.displayName, 80) ?? entry.senderName;
     }
@@ -3050,6 +3073,96 @@ export function filterPersistedPipelineRows(pipelineRows, ingestResults = []) {
   return pipelineRows;
 }
 
+// Older RecordInteraction imports predate topicTags. Prove the exact
+// backfill shape and thread digest before treating sessionKey as a peer.
+function isPersonalWechatImport(i) {
+  const source = i.sourceRef;
+  if (i.accessScope !== 'PRIVATE' || !/^wx-backfill-[0-9a-f]{36}$/.test(i.dedupeKey) ||
+      i.id !== 'inter-' + i.dedupeKey || source?.sourceSystem !== 'wechat') return false;
+  const thread = sha256Hex('wechat|thread|' + i.sessionKey).slice(0, 12);
+  return source.externalId?.startsWith('wechat-' + thread + '-') &&
+    /^wechat-[0-9a-f]{12}-[0-9a-f]{12}$/.test(source.externalId) &&
+    source.locator?.startsWith('wechat-backfill://' + i.dedupeKey + '/') &&
+    /^wechat-backfill:\/\/wx-backfill-[0-9a-f]{36}\/[0-9a-f]{64}$/.test(source.locator);
+}
+
+// No names, inferred aliases or partial IDs. Duplicate identities and links
+// to merged, missing or multiple people are not evidence of a unique peer.
+export function buildInteractionParticipantResolver({ people, identities, links }) {
+  const props = row => row.properties ?? row;
+  const persons = new Map(people.map(props).map(person => [person.id, person]));
+  const owners = new Map();
+  for (const link of links) {
+    const id = link.to_id ?? link.to?.id;
+    if (!owners.has(id)) owners.set(id, new Set());
+    owners.get(id).add(link.from_id ?? link.from?.id);
+  }
+  const byHandle = new Map();
+  for (const identity of identities.map(props)) {
+    const { id, platform, accountScope, externalId, resolutionStatus } = identity;
+    if (!id || !externalId || resolutionStatus !== 'verified') continue;
+    const key = JSON.stringify([platform, accountScope, externalId]);
+    const ids = owners.get(id);
+    const person = ids?.size === 1 && persons.get([...ids][0]);
+    // Legacy people have a null recordStatus. Retain them unless merged.
+    const active = person?.id && person.isSelf === false && !person.mergedIntoPersonId &&
+      (person.recordStatus == null || person.recordStatus === 'active');
+    byHandle.set(key, !byHandle.has(key) && active ? { id, personId: person.id } : null);
+  }
+  return row => {
+    const i = props(row);
+    let key;
+    if (i.channel === 'wechat') {
+      const id = i.sessionKey;
+      if (typeof id !== 'string' || !id || id.length > 180 || /\s|@chatroom|@openim/i.test(id) ||
+          i.isGroup || (i.topicTags != null && (!Array.isArray(i.topicTags) || i.topicTags.includes('wechat_group')))) return null;
+      if (Array.isArray(i.topicTags) && i.topicTags.includes('wechat_dm')) {
+        if (i.sourceRef && (i.sourceRef.sourceSystem !== 'wechat' || i.sourceRef.externalId !== id)) return null;
+      } else if (!isPersonalWechatImport(i)) return null;
+      key = ['wechat', 'personal_wechat', id];
+    } else if (i.channel === 'gmail' && typeof i.senderEmail === 'string' &&
+        /^[^\s@<>]+@[^\s@<>]+$/.test(i.senderEmail) && i.senderEmail.length <= 180) {
+      key = ['email', 'personal_gmail', i.senderEmail];
+    } else return null;
+    const hit = byHandle.get(JSON.stringify(key));
+    if (!hit || (i._contactIdentityId && hit.id !== i._contactIdentityId)) return null;
+    return { type: 'Person', id: hit.personId };
+  };
+}
+
+// Only the PersonalLife client sees identity data, including during archive
+// reconciliation. Re-read changed people after ResolvePersonIdentity.
+async function loadIdentityContexts(client, people, contexts = new Map()) {
+  for (const p of people) {
+    const ctx = await client.evaluateFunction('GetPersonContext', { personId: p.id });
+    if (ctx?.person?.id !== p.id || !Array.isArray(ctx.identities)) throw new Error('Incomplete personal identity context');
+    contexts.set(p.id, ctx);
+  }
+  return contexts;
+}
+
+async function participantResolver(client, contexts) {
+  const links = [];
+  const people = [];
+  for (const { person, identities } of contexts.values()) {
+    people.push(person);
+    for (const identity of identities) links.push({ from_id: person.id, to_id: identity.id });
+  }
+  return buildInteractionParticipantResolver({ people, identities: await client.queryAll('ContactIdentity'), links });
+}
+
+export async function loadPersonalBackfillParticipants(client) {
+  const { people } = await client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: false });
+  const contexts = await loadIdentityContexts(client, people);
+  const self = people.filter(p => p.isSelf && !p.mergedIntoPersonId);
+  if (self.length !== 1 || self[0].id !== 'person-self') throw new Error('Missing unique personal owner');
+  const resolve = await participantResolver(client, contexts);
+  return input => {
+    const peer = resolve({ ...input, id: 'inter-' + input.dedupeKey });
+    return [{ type: 'Person', id: self[0].id }, ...(peer ? [peer] : [])];
+  };
+}
+
 export async function bindPersistedInteractionContexts({
   client,
   selfRef,
@@ -3059,6 +3172,8 @@ export async function bindPersistedInteractionContexts({
   gmail,
   validInteractionIds,
   validEvidenceIds,
+  validCidIds,
+  resolveParticipant,
 }) {
   const hourTag = String(observedAt ?? '').slice(0, 13);
   const bindings = [
@@ -3071,12 +3186,16 @@ export async function bindPersistedInteractionContexts({
     if (!validInteractionIds.has(item._interactionId) || !validEvidenceIds.has(item._evidenceId)) {
       continue;
     }
+    const peer = validCidIds?.has(item._contactIdentityId) && resolveParticipant?.({
+      ...item,
+      ...(item.channel === 'wechat' ? { topicTags: item.isGroup ? ['wechat_group'] : ['wechat_dm'] } : {}),
+    });
     await client.applyAction(
       'BindInteractionContext',
       `${prefix}-${item._interactionId}-${hourTag}`,
       {
         interaction: { type: 'Interaction', id: item._interactionId },
-        participantRefs: [selfRef],
+        participantRefs: peer ? [selfRef, peer] : [selfRef],
         evidenceRefs: [{ type: 'Evidence', id: item._evidenceId }],
       },
     );
@@ -3351,6 +3470,75 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
 // 3. Semantic Extraction (Active Context Recall + Palantir Guardrails)
 // ===========================================================================
 
+function indexUniqueLabel(labels, label, ref) {
+  const normalized = normalizeTitleFingerprint(label);
+  if (!normalized) return;
+  // Keep an ambiguous label unresolved, even when a third row repeats it.
+  labels.set(normalized, labels.has(normalized) && labels.get(normalized)?.id !== ref.id ? null : ref);
+}
+
+// Only authoritative IDs, dedupe keys and unique recall labels can be shared.
+// Reserve even rejected rows' keys so they cannot fall through to another entity.
+function batchIndex(rows = [], stable, recalledLabels) {
+  const aliases = new Map();
+  const duplicates = new Set();
+  const labels = new Map();
+  for (const row of rows ?? []) {
+    const key = String(row?.key ?? '').trim();
+    if (!key) continue;
+    if (aliases.has(key)) duplicates.add(key);
+    aliases.set(key, undefined);
+  }
+  return {
+    bind(rawKey, ref, label) {
+      const key = String(rawKey ?? '').trim();
+      if (aliases.has(key) && !duplicates.has(key)) aliases.set(key, ref);
+      if (label) indexUniqueLabel(labels, label, ref);
+    },
+    resolve(rawKey) {
+      const key = String(rawKey ?? '').trim();
+      if (!key) return undefined;
+      if (aliases.has(key)) return aliases.get(key);
+      if (stable?.has(key)) return stable.get(key);
+      const normalized = normalizeTitleFingerprint(key);
+      return (labels.has(normalized) ? labels.get(normalized) : recalledLabels?.get(normalized)) ?? undefined;
+    },
+  };
+}
+
+export function createBatchReferences(batch, recall = {}) {
+  return {
+    people: batchIndex(batch.people, recall.people, recall.personNames),
+    matters: batchIndex(batch.matters, recall.matters, recall.matterTitles),
+    commitments: batchIndex(batch.commitments, recall.commitments),
+    events: batchIndex(batch.events),
+  };
+}
+
+// Chunk-local model keys are meaningful only after the corresponding
+// RecordDecision succeeded. A repeated key is ambiguous even if one row failed.
+export function createDecisionOriginIndex(decisions, observations) {
+  const available = new Map();
+  const counts = new Map();
+  for (const { key } of decisions) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return {
+    record(decision, ref, matter) {
+      const key = decision.key;
+      if (typeof key !== 'string' || !key.trim() || counts.get(key) !== 1 ||
+          !observations?.has(decision.evidenceId) || ref?.type !== 'Decision' || !ref.id || !matter?.id) return;
+      available.set(key, { ref, matterId: matter.id, evidenceId: decision.evidenceId });
+    },
+    resolve(item, matter) {
+      const match = available.get(item.originDecisionKey);
+      if (!match || (item.matterKey && !matter) ||
+          (item.evidenceId && !observations?.has(item.evidenceId))) return undefined;
+      // A conflicting matter always wins over a shared transcript.
+      return (matter ? matter.id === match.matterId : item.evidenceId === match.evidenceId)
+        ? match.ref : undefined;
+    },
+  };
+}
+
 export const PALANTIR_EXTRACTION_PROMPT = [
   '你是 Sonic 的个人本体（PersonalOntology v1.0.0）语义提取引擎，严格遵循 Palantir 官方建模原则：',
   '1. 【People & Relationships】：',
@@ -3360,6 +3548,7 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '2. 【Matters & Decisions】：',
   '   - Matter 是 Sonic 持续推进或关注的一项具体个人事务（有明确 purpose 和 personalRole），绝不是笼统复制项目名或剧名清单；严禁从 AI 编程会话（ai_session）、作图/磁盘清理指令或 # AGENTS.md instructions 模板创建 Matter。',
   '   - Decision 仅提取 Sonic 本人已明确拍板采纳的决定（必须附上对应的 _evidenceId）；AI 的单方建议或未定论探讨严禁记为 Decision！',
+  '   - 每个 Decision 必须有本批唯一的 key。仅当原文明确说明 Task、Event 或 Commitment 是该决定的执行结果，且同一事项或同一证据时，填写本批决定的 originDecisionKey。仅时间接近、同会话、同主题或存在多个可能决定时必须为 null。',
   '3. 【Commitments & Activities】：',
   '   - Commitment 仅提取成立的明确承诺（区分 direction="by_self" 我答应对方 与 "to_self" 对方答应我），写明 deliverable 与 fulfillmentCriteria；单方期望不算承诺。',
   '   - Event 是占用具体时间窗口的个人活动安排（包括微信或邮件中已约定的私人约饭/聚餐、看病/理发/按摩等预约、泰拳/私教课/训练课程、朋友聚会/喝咖啡、个人出行/航班/酒店、家庭活动）；请先对照 existingActiveEvents：若是同一活动改期或取消，必须填入 matchedExistingEventId 并设置 operation="reschedule" 或 "cancel"，严禁重复新建！',
@@ -3420,6 +3609,7 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '  }],',
   '  "commitments": [{',
   '    "key": "英文slug",',
+  '    "originDecisionKey": "本批明确来源决定的key或null",',
   '    "direction": "by_self|to_self",',
   '    "counterpartyPersonKey": "关联people的key",',
   '    "matterKey": "关联matter的key或null",',
@@ -3431,6 +3621,7 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '  }],',
   '  "events": [{',
   '    "key": "英文slug",',
+  '    "originDecisionKey": "本批明确来源决定的key或null",',
   '    "operation": "schedule|reschedule|cancel",',
   '    "matchedExistingEventId": "若命中existingActiveEvents填原id否则null",',
   '    "title": "活动标题（不含[公司]前缀）",',
@@ -3447,6 +3638,7 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '  }],',
   '  "tasks": [{',
   '    "key": "英文slug",',
+  '    "originDecisionKey": "本批明确来源决定的key或null",',
   '    "title": "可执行任务标题",',
   '    "description": "说明或null",',
   '    "priority": "high|normal|low",',
@@ -3454,8 +3646,8 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '    "matterKey": "matter的key或null",',
   '    "preparedEventKey": "若专门筹备某event填event的key否则null",',
   '    "supportedCommitmentKey": "若支撑某commitment填commitment的key否则null",',
-  '    "evidenceId": "输入中的_evidenceId"',
-  '    "sourceTimestamp": "原消息行方括号内时间，保持原样"',
+  '    "evidenceId": "输入中的_evidenceId",',
+  '    "sourceTimestamp": "原消息行方括号内时间，保持原样",',
   '    "actionQuote": "只包含单一动作与对象的原文片段"',
   '  }]',
   '}',
@@ -3634,6 +3826,7 @@ async function main() {
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const extractedBatches = [];
   const taskObservations = new Map();
+  const batchContacts = new Map();
   if (opts.classifier === 'llm' && llmConfig.apiKey) {
     const sourceUnits = [
       ...(wechat.threads ?? []).map(t => ({
@@ -3701,6 +3894,9 @@ async function main() {
         if (!r) continue;
         extractedBatches.push(r);
         taskObservations.set(r, new Map(pair[index].map(o => [o._evidenceId, o.transcript])));
+        batchContacts.set(r, new Set(pair[index].filter(o => o._contactIdentityId &&
+          pipelineRows.evidences.some(e => e.id === o._evidenceId) &&
+          pipelineRows.interactions.some(i => i.id === o._interactionId)).map(o => o._contactIdentityId)));
       }
     }
   }
@@ -3896,19 +4092,8 @@ async function main() {
     const delivFp = normalizeTitleFingerprint(ac.deliverable ?? '');
     if (delivFp.length >= 4) activeCommitmentFingerprints.add(delivFp);
   }
-  const eventKeyToRef = new Map();
-
-  // Bind AI Session, WeChat & Personal Gmail Interactions to their Evidence (skipping quarantined/excluded rows)
-  await bindPersistedInteractionContexts({
-    client,
-    selfRef,
-    observedAt,
-    aiSessions,
-    wechat,
-    gmail,
-    validInteractionIds,
-    validEvidenceIds,
-  });
+  const personNames = new Map();
+  const matterTitles = new Map();
 
   // Pre-index existing authoritative Persons & Matters & Relationships for cross-chunk resolution and graph-aware scoping
   // IMPORTANT: Never auto-merge a new ContactIdentity onto a same-name Person with different verified identities!
@@ -3928,23 +4113,20 @@ async function main() {
       const nf = normalizeTitleFingerprint(ep.name);
       normNameCounts.set(nf, (normNameCounts.get(nf) ?? 0) + 1);
       existingPersonByNormNameUnique.set(nf, ep);
-      personKeyToRef.set(ep.name, pRef);
-      personKeyToRef.set(nf, pRef);
+      indexUniqueLabel(personNames, ep.name, pRef);
     }
   }
   for (const [nf, count] of normNameCounts.entries()) {
     if (count > 1) existingPersonByNormNameUnique.delete(nf);
   }
-  // Load existing ContactIdentity -> Person bindings via GetPersonContext for collision-safe resolution
-  for (const ep of existingPeopleRes.people ?? []) {
-    if (!ep?.id || ep.recordStatus === 'merged') continue;
-    try {
-      const ctx = await client.evaluateFunction('GetPersonContext', { personId: ep.id });
-      for (const ident of ctx.identities ?? []) {
-        if (ident?.id) existingIdentityIdToPerson.set(ident.id, ep);
-      }
-    } catch {
-      // Non-fatal
+  const identityContexts = await loadIdentityContexts(client, existingPeopleRes.people ?? []);
+  const changedPeople = new Map();
+  for (const { person, identities } of identityContexts.values()) {
+    for (const ident of identities) {
+      if (!ident?.id) continue;
+      const other = existingIdentityIdToPerson.get(ident.id);
+      if (other && other.id !== person.id) throw new Error('Ambiguous personal identity');
+      existingIdentityIdToPerson.set(ident.id, person);
     }
   }
 
@@ -3985,34 +4167,30 @@ async function main() {
     if (em.title) {
       const nf = normalizeTitleFingerprint(em.title);
       existingMatterByNormTitle.set(nf, em);
-      matterKeyToRef.set(em.title, mRef);
-      matterKeyToRef.set(nf, mRef);
+      indexUniqueLabel(matterTitles, em.title, mRef);
     }
   }
 
-  const resolvePersonRef = rawKey => {
-    if (!rawKey) return null;
-    const k = String(rawKey).trim();
-    return personKeyToRef.get(k) ?? personKeyToRef.get(normalizeTitleFingerprint(k)) ?? null;
+  const recallRefs = {
+    people: personKeyToRef, matters: matterKeyToRef, commitments: commitmentKeyToRef, personNames, matterTitles,
   };
-  const resolveMatterRef = rawKey => {
-    if (!rawKey) return null;
-    const k = String(rawKey).trim();
-    return matterKeyToRef.get(k) ?? matterKeyToRef.get(normalizeTitleFingerprint(k)) ?? null;
-  };
+  const refsByBatch = new Map();
 
-  // =========================================================================
-  // Pass 1 across ALL chunks: People, Relationships, and Matters
-  // (Ensures cross-chunk references from Decisions/Commitments/Events/Tasks never drop!)
-  // =========================================================================
+  // Pass 1 registers the model's aliases only in the batch that declared them.
   for (const batch of extractedBatches) {
+    const refs = createBatchReferences(batch, recallRefs);
+    refsByBatch.set(batch, refs);
     // 1. People & Multi-context Relationships (collision-safe: never blind-merge distinct ContactIdentities by name)
     for (const p of batch.people ?? []) {
       const cleanName = desensitize(p.name, 80);
       if (!cleanName || cleanName === 'Sonic' || cleanName === '我') continue;
       if (companyCtx.orgNames.some(org => org && cleanName.includes(org))) continue;
       const normName = normalizeTitleFingerprint(cleanName);
-      const validCid = p.contactIdentityId && validCidIds.has(p.contactIdentityId) ? p.contactIdentityId : null;
+      // A model cannot claim an excluded identity, the owner or another
+      // chunk's contact. Never turn such a failed match into a name match.
+      const validCid = p.contactIdentityId;
+      if (validCid && (!validCidIds.has(validCid) || !batchContacts.get(batch)?.has(validCid) ||
+          existingIdentityIdToPerson.get(validCid)?.isSelf)) continue;
       const idRefs = validCid ? [{ type: 'ContactIdentity', id: validCid }] : [];
 
       let matchedExisting = null;
@@ -4039,16 +4217,15 @@ async function main() {
           matchBasis: idRefs.length > 0 ? 'exact_handle' : 'interaction_context',
         }),
       );
+      if (validCid) changedPeople.set(pRef.id, pRef);
       if (!matchedExisting) {
         const createdRec = { id: pRef.id, dedupeKey: pKey, name: cleanName };
         existingPersonById.set(pRef.id, createdRec);
         existingPersonByDedupeKey.set(pKey, createdRec);
         if (validCid) existingIdentityIdToPerson.set(validCid, createdRec);
       }
-      if (p.key) personKeyToRef.set(String(p.key), pRef);
+      refs.people.bind(p.key, pRef, cleanName);
       personKeyToRef.set(pRef.id, pRef);
-      personKeyToRef.set(cleanName, pRef);
-      personKeyToRef.set(normName, pRef);
       stats.peopleResolved += 1;
 
       for (const rel of p.relationships ?? []) {
@@ -4155,10 +4332,8 @@ async function main() {
         existingMatterByNormTitle.set(normMatterTitle, { id: mRef.id, dedupeKey: mDedupe, title: mTitle, accessScope: mScope });
       }
       matterScopeById.set(mRef.id, mScope);
-      if (m.key) matterKeyToRef.set(String(m.key), mRef);
+      refs.matters.bind(m.key, mRef, mTitle);
       matterKeyToRef.set(mRef.id, mRef);
-      matterKeyToRef.set(mTitle, mRef);
-      matterKeyToRef.set(normMatterTitle, mRef);
       stats.mattersUpserted += 1;
 
       for (const interId of m.interactionIds ?? []) {
@@ -4176,10 +4351,28 @@ async function main() {
     }
   }
 
+  await loadIdentityContexts(client, changedPeople.values(), identityContexts);
+  // Bind AI Session, WeChat & Personal Gmail Interactions to their Evidence (skipping quarantined/excluded rows)
+  await bindPersistedInteractionContexts({
+    client,
+    selfRef,
+    observedAt,
+    aiSessions,
+    wechat,
+    gmail,
+    validInteractionIds,
+    validEvidenceIds,
+    validCidIds,
+    resolveParticipant: await participantResolver(client, identityContexts),
+  });
+
   // =========================================================================
   // Pass 2 across ALL chunks: Preferences, Decisions, Commitments, Events, Tasks
   // =========================================================================
   for (const batch of extractedBatches) {
+    const refs = refsByBatch.get(batch);
+    const resolvePersonRef = refs.people.resolve;
+    const resolveMatterRef = refs.matters.resolve;
     // 2. Preferences (stated -> active, inferred -> candidate)
     for (const pref of batch.preferences ?? []) {
       if (!VALID_PREF_POLARITIES.has(pref.polarity) || !VALID_PREF_KINDS.has(pref.subjectKind)) {
@@ -4226,14 +4419,16 @@ async function main() {
     }
 
     // 4. Adopted Decisions (resolves existing or cross-chunk Matters!)
+    const observations = taskObservations.get(batch);
+    const origins = createDecisionOriginIndex(batch.decisions ?? [], observations);
     for (const dec of batch.decisions ?? []) {
       const mRef = resolveMatterRef(dec.matterKey);
-      if (!mRef || !dec.evidenceId || !validEvidenceIds.has(dec.evidenceId)) continue;
+      if (!mRef || !observations?.has(dec.evidenceId) || !validEvidenceIds.has(dec.evidenceId)) continue;
       const dTitle = desensitize(dec.title, 160);
       const dStmt = desensitize(dec.decisionStatement, 800);
       if (!dTitle || !dStmt) continue;
       const dDedupe = makeSlugKey('dec', `${mRef.id}|${normalizeTitleFingerprint(dTitle)}`);
-      await client.applyAction(
+      const dRef = await client.applyAction(
         'RecordDecision',
         `dec-${dDedupe}`,
         compact({
@@ -4250,12 +4445,13 @@ async function main() {
           evidenceRefs: [{ type: 'Evidence', id: dec.evidenceId }],
         }),
       );
+      origins.record(dec, dRef, mRef);
       stats.decisionsRecorded += 1;
     }
 
     // 5. Bidirectional Commitments (cross-chunk person/matter resolution + graph-aware accessScope)
     for (const c of batch.commitments ?? []) {
-      if (!c.evidenceId || !validEvidenceIds.has(c.evidenceId)) continue;
+      if (!observations?.has(c.evidenceId) || !validEvidenceIds.has(c.evidenceId)) continue;
       const counterRef = resolvePersonRef(c.counterpartyPersonKey);
       if (!counterRef || counterRef.id === selfRef.id) continue;
       const cTitle = desensitize(c.title, 160);
@@ -4297,10 +4493,11 @@ async function main() {
             personWorkOnly: isPersonWorkOnly(counterRef.id),
           }),
           matter: mRef,
+          originDecision: origins.resolve(c, mRef),
           evidenceRefs: [{ type: 'Evidence', id: c.evidenceId }],
         }),
       );
-      if (c.key) commitmentKeyToRef.set(String(c.key), cRef);
+      refs.commitments.bind(c.key, cRef);
       const newCommTitleFp = normalizeTitleFingerprint(cTitle);
       if (newCommTitleFp.length >= 4) activeCommitmentFingerprints.add(newCommTitleFp);
       const newCommDelivFp = normalizeTitleFingerprint(deliverable);
@@ -4310,6 +4507,7 @@ async function main() {
 
     // 6. Events (Schedule / Reschedule / Cancel with accurate sourceChannel, basisKind & graph-aware scope)
     for (const ev of batch.events ?? []) {
+      if (ev.evidenceId && (!observations?.has(ev.evidenceId) || !validEvidenceIds.has(ev.evidenceId))) continue;
       const evTitle = desensitize(ev.title, 160);
       if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
       if (
@@ -4365,7 +4563,7 @@ async function main() {
             evidenceRefs: evRefs,
           }),
         );
-        if (ev.key) eventKeyToRef.set(String(ev.key), { type: 'Event', id: existingHit.id });
+        refs.events.bind(ev.key, { type: 'Event', id: existingHit.id });
         stats.eventsScheduledOrUpdated += 1;
         continue;
       }
@@ -4412,11 +4610,12 @@ async function main() {
           notes: desensitize(ev.notes, 400),
           accessScope: evScope,
           matter: mRef,
+          originDecision: origins.resolve(ev, mRef),
           participants: partList,
           evidenceRefs: evRefs,
         }),
       );
-      if (ev.key) eventKeyToRef.set(String(ev.key), eRef);
+      refs.events.bind(ev.key, eRef);
       stats.eventsScheduledOrUpdated += 1;
     }
 
@@ -4425,10 +4624,8 @@ async function main() {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
       const mRef = resolveMatterRef(t.matterKey) ?? undefined;
-      const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
-      const commRef = t.supportedCommitmentKey
-        ? commitmentKeyToRef.get(String(t.supportedCommitmentKey))
-        : undefined;
+      const prepRef = refs.events.resolve(t.preparedEventKey);
+      const commRef = refs.commitments.resolve(t.supportedCommitmentKey);
       const plan = planTask(t, tTitle, mRef?.id, taskObservations.get(batch));
       if (plan.reason) {
         if (plan.reason === 'duplicate_task') stats.duplicateTasksSkipped += 1;
@@ -4474,6 +4671,8 @@ async function main() {
             matterScope: mRef ? matterScopeById.get(mRef.id) : undefined,
           }),
           matter: mRef,
+          originDecision: origins.resolve(t, mRef),
+          evidenceRefs: [{ type: 'Evidence', id: t.evidenceId }],
           preparedEvent: prepRef,
           supportedCommitments: commRef ? [{ commitment: commRef }] : undefined,
         }),
@@ -4500,6 +4699,7 @@ async function main() {
   await reconcileFeishuTaskReadback({
     client,
     feishuOpenTasks: feishu.openTasks ?? [],
+    validEvidenceIds,
     existingTasks: allExistingTasks,
     existingSyncRecords: existingSyncRecordsForB2,
     companyOrgNames: companyCtx.orgNames,
