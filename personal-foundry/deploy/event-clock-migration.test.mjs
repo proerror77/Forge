@@ -40,7 +40,13 @@ function fixture() {
 }
 
 test('仅生成本机独立作业配置，不启动排程', () => {
-  const spec = eventClockPlist('/tmp/personal', '/tmp/node');
+  const approved = { release, enabled: false, name: 'ConfirmedEventAutoCompleteRule',
+    id: '11223344-1234-4567-8989-123456789000', revision: 3, workflow: '88888888-2222-3333-4444-555555555555' };
+  assert.throws(() => eventClockPlist('/tmp/personal', '/tmp/node'));
+  assert.throws(() => eventClockPlist('/tmp/personal', '/tmp/node', { ...approved, enabled: true }));
+  const spec = eventClockPlist('/tmp/personal', '/tmp/node', approved);
+  assert(spec.includes(approved.id) && spec.includes(release) && spec.includes(approved.workflow));
+  assert.match(spec, /&quot;revision&quot;:3/);
   assert.match(spec, /event-clock<\/string>/);
   assert.match(spec, /<integer>300<\/integer>/);
   assert.doesNotMatch(spec, /meeting-reminder|morning-brief|process-alerts|life-sync/);

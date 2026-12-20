@@ -36,20 +36,40 @@ function endTime(row) {
   return Date.parse(end);
 }
 
-async function checkRule(client) {
+// 安装器将已批准的终态写入受保护的作业配置。实写不能用当前网关值补齐缺失配置。
+export function eventClockBinding(frozen) {
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+  if (frozen?.enabled !== false || frozen.name !== ruleName || !uuid.test(frozen.id) ||
+      !uuid.test(frozen.workflow) || !Number.isSafeInteger(frozen.revision) || frozen.revision < 1 ||
+      !/^[a-f0-9]{64}$/.test(frozen.release)) throw new Error('缺少有效的日程冻结审批配置');
+  const { release, id, revision, workflow } = frozen;
+  return Object.freeze({ release, id, revision, workflow, enabled: false, name: ruleName });
+}
+
+async function checkBinding(client, pin) {
+  await client.expectRelease(pin.release);
   const rules = await client.service('rules');
   if (!Array.isArray(rules?.items) || rules.hasMore !== false ||
       rules.items.some(r => (r.name === ruleName || (r.process?.type === 'EventStatusLog' &&
         r.process.to === 'confirmed' && (r.workflow || r.effect))) && r.enabled !== false)) {
     throw new Error('旧日程触发仍生效或规则范围不完整');
   }
+  const matched = rules.items.filter(r => r.id === pin.id || r.name === ruleName);
+  const [rule] = matched;
+  if (matched.length !== 1 || rule.id !== pin.id || rule.name !== pin.name || rule.revision !== pin.revision ||
+      rule.workflow !== pin.workflow || rule.enabled !== false || rule.error ||
+      !isDeepStrictEqual(rule.process, { type: 'EventStatusLog', to: 'confirmed', dwellSeconds: 3600 })) {
+    throw new Error('日程冻结规则与审批配置不一致');
+  }
+  await client.expectRelease(pin.release);
 }
 
 // 只从现役 Event 重新计算到期时间。无持久化的待办副本，改期和取消自然失效。
-export async function scanEventClock(client, { apply = false, now = Date.now() } = {}) {
+export async function scanEventClock(client, { apply = false, now = Date.now(), binding } = {}) {
   if (!Number.isFinite(now) || (apply && now > Date.now())) throw new Error('日程扫描时间无效');
-  const release = await client.release();
-  if (apply) await checkRule(client);
+  const pin = apply ? eventClockBinding(binding) : null;
+  const release = pin ? pin.release : await client.release();
+  if (pin) await checkBinding(client, pin);
   const rows = await readEvents(client);
   const due = [], review = [];
   let nextDue = Infinity;
@@ -74,7 +94,7 @@ export async function scanEventClock(client, { apply = false, now = Date.now() }
         result.invalidated++;
         continue;
       }
-      await client.expectRelease(release);
+      await checkBinding(client, pin);
       const requestId = 'event-clock-' + digest([release, ref.id, revision, endTime(current)]);
       // 不传 referenceTime，动作由服务端时钟和 expectedRevision 双重校验。
       const receipt = await client.action('CompleteEventIfPast', requestId,
@@ -85,10 +105,12 @@ export async function scanEventClock(client, { apply = false, now = Date.now() }
           !isDeepStrictEqual(after.properties.window, current.properties.window)) {
         throw new Error('日程完结未获对象版本和状态确认');
       }
+      await checkBinding(client, pin);
       result.verified.push({ requestId, revision: after.revision });
       result.completed++;
     }
   }
-  await client.expectRelease(release);
+  if (pin) await checkBinding(client, pin);
+  else await client.expectRelease(release);
   return result;
 }

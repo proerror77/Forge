@@ -1,6 +1,7 @@
 // 仅由持有维护锁的发布控制器调用。此模块不创建数据库连接、不读取本机凭据、不注册作业。
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { eventClockBinding } from '../sync/event-clock.mjs';
 import { buildScheduledLaunchdPlist } from './setup-personal-resident.mjs';
 
 const ontology = 'PersonalLife';
@@ -10,11 +11,12 @@ const legacy = 'ConfirmedEventAutoCompleteRule';
 const flow = 'AutoCompletePastConfirmedEventWorkflow';
 const trigger = { type: 'EventStatusLog', to: 'confirmed', dwellSeconds: 3600 };
 
-export function eventClockPlist(homeDir, nodeBin) {
+export function eventClockPlist(homeDir, nodeBin, approvedFreeze) {
+  const binding = eventClockBinding(approvedFreeze);
   return buildScheduledLaunchdPlist({
     label: 'com.mandonothing.personal-life.event-clock',
     runnerPath: join(homeDir, 'runtime/run-life-automation.sh'),
-    args: ['--job', 'event-clock', '--apply'], startIntervalSeconds: 300,
+    args: ['--job', 'event-clock', '--apply', '--event-clock-binding', JSON.stringify(binding)], startIntervalSeconds: 300,
     homeDir, logsDir: join(homeDir, 'logs'), logFile: 'event-clock.log', nodeBin,
   });
 }
