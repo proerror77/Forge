@@ -120,6 +120,48 @@ function conversationCues(row, history, lead) {
     lead('events', 'shared_day_without_time', [wish.n, prev.n, n]);
 }
 
+// 每条候选只意味着“值得核实”。不解析人名、地点、编号和承诺内容。
+// 否定、已办结和转述不作为新的未办请求。条件和疑问可表示未确认的提议。
+const CLOSED = /已经|已經|昨日|昨天|(?<!用)不用|不必|(?<!需)不需要|不想|不去|不再|不会|不會|不能|(?<!要)不要我|别让|別讓|没打算|沒打算|无需|無需|取消|算了|放弃|放棄|(?:签|簽|办|辦|做|发|發|寄|订|訂)(?:完|好|过|過|了)|\b(?:already|yesterday|never|cancelled|canceled)\b/i;
+const DUTY = /(?:我(?:还|還)?(?:得|需要|必须|必須|要|该|該)|(?:^|[,。]\s*)(?:还要|還要|得|必须|必須|需要))(?:去|再|先|补|補)?(?:[签簽](?!到|名档|名檔|证|證)|[缴繳][费費]|付款|[递遞]交|[补補]交|[办辦]理|[预預][约約]|[续續][费費]|[报報]名|[还還]款)|([签簽交付办辦还還])(?:还|還)?(?:是要|要|得|必须|必須)\1|\bi (?:need to|have to|must) (?:sign|pay|submit|book|renew|register)\b/iu;
+const DIRECT_REQUEST = /^(?:麻[烦煩](?:你)?|[请請]你|(?:你)?(?:能不能|可不可以|方便|能否|可以)?[帮幫]我)(?:[帮幫]我)?(?:去|先|再)?(?:[签簽]|寄|[发發]|[订訂]|拿|[带帶]|[买買]|[问問]|查|[约約]|[确確][认認]|[预預][约約]|[联聯][络絡]|[办辦]理|[缴繳]|接|送).+|^(?:can|could|would) you (?:please )?(?:send|bring|book|check|pick up|sign|buy|confirm)\b/iu;
+const RIDE_OFFER = /我(?:[开開][车車])?(?:[过過][来來]|去|来|來)?(?:.{0,12}?(?:[机機][场場]|[车車]站|[码碼][头頭]|站))?(?:接|送)(?:一下)?你(?:[吗嗎么麼嘛]|[?？])|(?:要不要|用不用|需不需要|是否需要|需要)我(?:去|来|來)?(?:接|送)你|\b(?:shall i|want me to) (?:pick you up|drive you)\b/iu;
+const SHARED_PLAN = /(?:我[们們]|咱[们們]|一起|一[块塊]).{0,14}(?:吃(?:[个個点點顿頓]?)(?:[饭飯]|[东東]西|火[锅鍋]|晚[餐饭飯]|午[餐饭飯])|聚聚|[见見]面|喝(?:一杯|咖啡|茶)|看[电電]影|打球|爬山)|\b(?:we could|shall we|let[’']s) (?:have (?:dinner|lunch)|meet|grab coffee)\b/iu;
+const OFFER = /(?:如果|要是|不然|不如|要不要|[吗嗎]|[?？]|也行|也可以|可以去|有空|[几幾][点點]|看情况|看情況)|\b(?:if|could|shall)\b/i;
+const INFO_REQUEST = /(?:[给給]我|告[诉訴]我|[发發][给給]我|[发發]我).{0,10}(?:[号號](?:[码碼])?|航班|[车車]次|到[达達][时時][间間])|(?:航班|[车車]次|[几幾][点點]到).{0,6}(?:多少|[发發][给給]我|[?？])/u;
+
+function unresolved(text) {
+  return !INDIRECT.test(text) && !WORK.test(text) && !CLOSED.test(text) &&
+    !/[“”「」"]|(?:朋友|家人|同事)[说說]|示例|举例|舉例/u.test(text);
+}
+
+function candidate(row) {
+  if (!unresolved(row.text)) return null;
+  const { text, self } = row;
+  if (!self && DIRECT_REQUEST.test(text)) return ['tasks', 'unaccepted_request'];
+  if (self && DUTY.test(text)) return ['tasks', 'unresolved_obligation'];
+  if (self && RIDE_OFFER.test(text)) return ['events', 'transport_offer'];
+  if (self && SHARED_PLAN.test(text) && OFFER.test(text)) return ['events', 'shared_proposal'];
+  return null;
+}
+
+// 二次按同一 Evidence 查漏。孤立的“发一下号码”不足以说明出行；即使有
+// 接送提议，也只引用原文而不纠正或猜测编号。无效行、换人、超时均切断上下文。
+function sweepOmissions(rows, evidenceId, leads) {
+  // 只扩展同一条待核，不把编号请求另算一件事。
+  for (let i = 1; i < rows.length; i++) {
+    const offer = rows[i - 1], detail = rows[i];
+    if (!offer?.self || !detail?.self || !close(offer, detail) ||
+        !unresolved(offer.text) || !unresolved(detail.text) ||
+        !RIDE_OFFER.test(offer.text) || !INFO_REQUEST.test(detail.text) ||
+        /[电電][话話]|手机|手機|[账帳賬][号號]|[银銀]行|[证證]件|微信|[验驗][证證][码碼]/u.test(detail.text)) continue;
+    const lead = leads.findLast(r => r.evidenceId === evidenceId &&
+      r.reason === 'transport_offer' && r.sourceNos[0] === offer.n);
+    if (lead) lead.sourceNos.push(detail.n);
+    else leads.push({ kind: 'events', reason: 'transport_offer', evidenceId, sourceNos: [offer.n, detail.n] });
+  }
+}
+
 export function reviewWechatActions(observations) {
   const leads = [];
   let n = 0;
@@ -132,8 +174,8 @@ export function reviewWechatActions(observations) {
     }
     let plan, boundary;
     const history = [];
-    for (const line of lines) {
-      const row = parse(line, ++n);
+    const rows = lines.map(line => parse(line, ++n));
+    for (const row of rows) {
       if (!row) {
         plan = boundary = null;
         history.length = 0;
@@ -144,6 +186,8 @@ export function reviewWechatActions(observations) {
         leads.push({ kind, evidenceId, sourceNos, reason, ...details });
       while (history.length && !close(history[0], row)) history.shift();
       if (!self && history.some(x => !x.self && x.speaker !== speaker)) history.length = 0;
+      const hint = candidate(row);
+      if (hint) lead(...hint);
       travelCues(row, history, lead);
       conversationCues(row, history, lead);
       history.push(row);
@@ -176,6 +220,7 @@ export function reviewWechatActions(observations) {
       if (/(?:^|[,。]\s*)下次我(?:会|會)?(?:直接)?[帮幫]你(?:弄好|处理好|處理好|搞定)[。.!！\s]*$/.test(text))
         lead('commitments', 'unclear_deliverable');
     }
+    sweepOmissions(rows, evidenceId, leads);
   }
   return leads;
 }
@@ -189,6 +234,23 @@ const REVIEW_REASONS = new Map([
 const MODEL_FIELDS = new Set(['kind', 'reason', 'evidenceId', 'sourceNos']);
 const INDIRECT = /转发|轉發|转述|轉述|(?:他|她|对方|對方)[说說]|^(?:他|她|他们|她們)|\b(?:forwarded|said|he|she|they)\b/i;
 const WORK = /商务|商務|谈业务|談業務|客户|客戶|业务|業務|开会|開會|会议|會議|\b(?:business|meeting|client)\b/i;
+
+// 仅有身体状态、宽泛的意愿或聊天回应不足以支持本人过往活动或交付。
+// 对请求与交付，允许同段的一问一答，但每组至少应有一处明确的行动依据。
+const ACTIVITY = /(?:去了|去过|去過|[参參]加|上[课課]|[训訓][练練]|游泳|跑步|打球|打拳|健身|聚餐|聚[会會]|[见見]面|旅行|看[电電]影|演唱[会會]|出[发發]|到[达達]|[骑騎]行|爬山|徒步)|\b(?:went|attended|visited|trained|played|ran|swam|hiked|met)\b/iu;
+const DELIVER = /(?:我(?:下次|稍后|稍後|回头|回頭|明天|等下|会|會|来|來|再|可以|先|答应|答應)?(?:[帮幫]你|[发發][给給]你|[给給]你|[负負][责責]|去[办辦]|[处處]理|[联聯]系|安排|寄|交付|弄好|搞定)|我答[应應]你|我保[证證]|\bi(?:[’']ll| will| promise to)\b)/iu;
+const ASK = /(?:(?:^|[,。]\s*)[请請](?:你)?|[帮幫]我|麻[烦煩]|[记記]得|提醒我|能不能|可不可以|能否|[发發][给給]我|告[诉訴]我|\b(?:please|could you|can you)\b)/iu;
+
+function supportsReview(reason, rows) {
+  if (reason === 'past_activity') return rows.some(r => r.self && ACTIVITY.test(r.text) &&
+    !/[没沒]去|[没沒未][参參]加|如果|要是|假如|明天|下次|打算|[计計][划劃]|[?？]/u.test(r.text));
+  if (reason !== 'pending_request' && reason !== 'unclear_delivery') return true;
+  const direct = r => unresolved(r.text) && (r.self
+    ? DELIVER.test(r.text) || DUTY.test(r.text) || (reason === 'pending_request' && ASK.test(r.text))
+    : REQUEST.test(r.text) || DIRECT_REQUEST.test(r.text));
+  return rows.every((r, i) => direct(r) ||
+    (i > 0 && r.self && ACK.test(r.text) && !rows[i - 1].self && direct(rows[i - 1]) && close(rows[i - 1], r)));
+}
 
 // A review is never an action. Preserve separate, independently attributable
 // signals while discarding any free text or model-provided schedule.
@@ -212,12 +274,12 @@ export function collectWechatReview(chunk, proposals) {
           !Number.isSafeInteger(n) || !lines[n - 1] || lines[n - 1].evidenceId !== evidenceId)) continue;
     const ordered = [...sourceNos].sort((a, b) => a - b);
     const rows = ordered.map(n => lines[n - 1]);
-    if (rows.some(r => INDIRECT.test(r.text) || WORK.test(r.text))) continue;
+    if (rows.some(r => INDIRECT.test(r.text) || WORK.test(r.text)) || !supportsReview(reason, rows)) continue;
     if (reason === 'accepted_boundary') {
       if (!review.some(r => r.origin === 'source' && r.reason === 'boundary_acknowledgment' &&
         r.evidenceId === evidenceId && r.sourceNos.every(n => ordered.includes(n)))) continue;
     } else if (!rows.some(r => r.self && !ACK.test(r.text)) &&
-        !(reason === 'pending_request' && rows.some(r => !r.self && REQUEST.test(r.text)))) continue;
+        !(reason === 'pending_request' && rows.some(r => !r.self && (REQUEST.test(r.text) || DIRECT_REQUEST.test(r.text))))) continue;
     const key = JSON.stringify([kind, reason, ordered]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -247,12 +309,13 @@ export function appendWechatReview(extraction, chunk, review) {
 // Immutable local receipts. A separate resolution marker survives replays of
 // an old Evidence. No model text or user-entered notes belong in this store.
 const SOURCE_REASONS = new Map([
-  ['tasks', new Set(['discussion_proposal', 'unaccepted_request'])],
+  ['tasks', new Set(['discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
   ['decisions', new Set(['unresolved_matter'])],
   ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
   ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
     'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
-    'transport_plan_unconfirmed', 'absence_time_unclear', 'peer_attendance_unclear'])],
+    'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal',
+    'absence_time_unclear', 'peer_attendance_unclear'])],
 ]);
 const ID = /^[a-f0-9]{64}$/;
 const QUEUE = 'wechat-review-queue';
