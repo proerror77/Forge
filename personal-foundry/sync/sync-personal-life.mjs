@@ -4014,6 +4014,24 @@ export function relationshipRequestKey(personId, rel, scope, hour, wechat) {
 
 // Numbering is request-local. Two chunks of the same conversation can share an
 // Interaction and contact, so neither is a safe substitute for the Evidence ID.
+export function planWechatPeer(row, thread, known, identities, orgNames = []) {
+  if (!thread || thread.isGroup || !row.evidenceId || !row.interactionId || !row.contactIdentityId ||
+      thread._evidenceId !== row.evidenceId || thread._interactionId !== row.interactionId ||
+      thread._contactIdentityId !== row.contactIdentityId || !thread.sessionKey ||
+      /\s|@chatroom|@openim/i.test(thread.sessionKey) || thread.sessionKey.length > 180) return null;
+  const candidate = known ? known.name : thread.title;
+  if (typeof candidate !== 'string') return null;
+  const name = candidate.trim();
+  if (!name || name === thread.sessionKey || /^(?:我|本人|sonic|me|self|unknown|微信用户|未知|wxid_.*|gh_.*)$/iu.test(name) ||
+      name !== desensitize(name, 80) || orgNames.some(org => org && name.toLowerCase().includes(org.toLowerCase()))) return null;
+  if (!known) return { name };
+  if (!known.id || known.id === 'person-self' || known.isSelf !== false || known.mergedIntoPersonId ||
+      (known.recordStatus != null && known.recordStatus !== 'active') ||
+      !identities?.some(i => i.id === row.contactIdentityId && i.platform === 'wechat' &&
+        i.accountScope === 'personal_wechat' && i.externalId === thread.sessionKey && i.resolutionStatus === 'verified')) return null;
+  return { name, ref: { type: 'Person', id: known.id } };
+}
+
 export function validateWechatExtraction(result, observations, context = {}) {
   const reject = reason => ({ ok: false, batch: null, held: [{ kind: 'batch', reason }] });
   const batch = emptyExtractionBatch();
@@ -4143,7 +4161,8 @@ export function validateWechatExtraction(result, observations, context = {}) {
           accept(rel, 'relationships', [index, i], source)).map(rel => ({
             ...rel, contextScope: 'personal_' + rel.relationshipType,
           }));
-        batch.people.push({ ...row, relationships });
+        batch.people.push({ ...row, name: source.title, summary: undefined,
+          evidenceId: source._evidenceId, interactionId: source._interactionId, relationships });
       }
     });
   }
@@ -4739,6 +4758,11 @@ async function main() {
   };
   const refsByBatch = new Map();
 
+  const wechatPeerSources = new Map();
+  for (const t of wechat.threads ?? []) {
+    if (!validEvidenceIds.has(t._evidenceId) || !validInteractionIds.has(t._interactionId)) continue;
+    wechatPeerSources.set(t._evidenceId, wechatPeerSources.has(t._evidenceId) ? null : t);
+  }
   // Pass 1 registers the model's aliases only in the batch that declared them.
   for (const batch of extractedBatches) {
     const isWechat = declarations.has(batch);
@@ -4746,7 +4770,11 @@ async function main() {
     refsByBatch.set(batch, refs);
     // 1. People & Multi-context Relationships (collision-safe: never blind-merge distinct ContactIdentities by name)
     for (const p of batch.people ?? []) {
-      const cleanName = desensitize(p.name, 80);
+      const known = existingIdentityIdToPerson.get(p.contactIdentityId);
+      const peer = isWechat && planWechatPeer(p, wechatPeerSources.get(p.evidenceId), known,
+        identityContexts.get(known?.id)?.identities, companyCtx.orgNames);
+      if (isWechat && !peer) continue;
+      const cleanName = isWechat ? peer.name : desensitize(p.name, 80);
       if (!cleanName || cleanName === 'Sonic' || cleanName === '我') continue;
       if (companyCtx.orgNames.some(org => org && cleanName.includes(org))) continue;
       const normName = normalizeTitleFingerprint(cleanName);
@@ -4768,25 +4796,32 @@ async function main() {
       const pKey =
         matchedExisting?.dedupeKey ??
         makeSlugKey('p', validCid ? `cid-${validCid}` : `name-${normName}`);
-      const pRef = await client.applyAction(
+      // Verified WeChat peers need no write. Re-resolving would edit the authoritative profile.
+      const pRef = peer?.ref ?? await client.applyAction(
         'ResolvePersonIdentity',
         `res-p-${pKey}`,
         compact({
           dedupeKey: pKey,
           name: cleanName,
           isSelf: false,
-          summary: desensitize(p.summary, 240),
+          summary: isWechat ? undefined : desensitize(p.summary, 240),
           accessScope: 'PRIVATE',
           identityRefs: idRefs,
           matchBasis: idRefs.length > 0 ? 'exact_handle' : 'interaction_context',
         }),
       );
-      if (validCid) changedPeople.set(pRef.id, pRef);
+      if (validCid && !isWechat) changedPeople.set(pRef.id, pRef);
+      if (isWechat && !matchedExisting) {
+        await loadIdentityContexts(client, [pRef], identityContexts);
+        const ctx = identityContexts.get(pRef.id);
+        existingIdentityIdToPerson.set(validCid, ctx.person);
+        if (!planWechatPeer(p, wechatPeerSources.get(p.evidenceId), ctx.person, ctx.identities, companyCtx.orgNames)) continue;
+      }
       if (!matchedExisting) {
         const createdRec = { id: pRef.id, dedupeKey: pKey, name: cleanName };
         existingPersonById.set(pRef.id, createdRec);
         existingPersonByDedupeKey.set(pKey, createdRec);
-        if (validCid) existingIdentityIdToPerson.set(validCid, createdRec);
+        if (validCid && !isWechat) existingIdentityIdToPerson.set(validCid, createdRec);
       }
       refs.people.bind(p.key, pRef, cleanName);
       personKeyToRef.set(pRef.id, pRef);
