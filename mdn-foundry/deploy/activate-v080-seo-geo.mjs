@@ -479,6 +479,31 @@ export const SEO_GEO_PIPELINES = [
   },
 ];
 
+// Separate immutable successor. The legacy installer must never enable two
+// schedules or rewrite live workflow drafts as a side effect of this migration.
+export function registeredCrawlPipeline() {
+  const { name, targetDatasource, definition } = structuredClone(SEO_GEO_PIPELINES[0]);
+  const normalizer = definition.steps.find(step => step.id === 'norm_site_crawl');
+  const fields = definition.steps.find(step => step.id === 'clean_site_crawl_fields').outputFields;
+  fields.push('httpObservedAt');
+  const outputFields = [...fields, 'htmlSignalsMeasured'];
+  definition.steps = [
+    normalizer,
+    {
+      id: 'verify_registered_observation', kind: 'wasm_row_transform',
+      functionName: 'VerifyRegisteredWebPageCrawl', inputFields: fields, outputFields,
+    },
+    {
+      id: 'omit_unmeasured_tags', kind: 'map_fields', dropUnmapped: true,
+      mappings: outputFields.map(field => ({ sourceField: field, targetField: field, omitEmpty: true })),
+    },
+  ];
+  definition.expectations = definition.expectations.map(check => check.name === 'webpage_http_200'
+    ? { name: 'webpage_verified_response', kind: 'enum_in', field: 'httpStatus', values: [200, 404], onFailure: 'quarantine_row' }
+    : check);
+  return { name, targetDatasource, version: '1.1.0', definition };
+}
+
 export const SEO_GEO_SEMANTIC_INDEXES = [
   {
     name: 'BuyerIntentQuestionEmbedding',

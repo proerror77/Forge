@@ -1,0 +1,78 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { verifyRegisteredWebPageCrawl, deriveEditPolicies } from '../implementation.mjs';
+import { crawlSiteInventory } from '../sync/extract-seo-geo-inputs.mjs';
+import { registeredCrawlPipeline, SEO_GEO_PIPELINES } from './activate-v080-seo-geo.mjs';
+
+const url = 'https://www.mandonothing.com/practice/http/';
+const page = {
+  ref: { type:'WebPage', id:'page-en-http' },
+  properties: { id:'page-en-http', name:'HTTP', url, path:'/practice/http/', locale:'en',
+    pageRole:'p1_commercial', contentIdentity:'self_used_prod', indexStatus:'indexed',
+    dataScope:'public_safe', recordedAt:'2025-01-01T00:00:00.000Z' },
+};
+const context = { objects: { queryAll: async () => [page] } };
+const verified = row => verifyRegisteredWebPageCrawl(row, context);
+async function collect(status, extra = {}, previous, day = 2) {
+  const now = new Date('2026-01-0' + day + 'T00:00:00.000Z');
+  const { rows } = await crawlSiteInventory({
+    existingWebPages:[page], registeredOnly:true, now,
+    previousRowsById:previous && new Map([[previous.id, previous]]),
+    fetcher: async (href, opts) => {
+      assert.equal(opts.method, 'GET');
+      if (href.endsWith('sitemap.xml')) return { ok:true, text:async () => '<urlset></urlset>' };
+      if (!status) throw new Error('offline');
+      return {status, url:href, redirected:false, ok:status===200,
+        text:async () => '<link rel="canonical" href="'+url+'"><link rel="alternate" hreflang="en" href="'+url+'">',
+        ...extra};
+    },
+  });
+  assert.equal(rows.length,1);
+  return rows[0];
+}
+
+test('现役 1.0.0 不动，新管道只接受 200 和 404，保留 GSC 优先级', () => {
+  const initial = structuredClone(SEO_GEO_PIPELINES);
+  const next = registeredCrawlPipeline();
+  assert.equal(next.version,'1.1.0');
+  assert.deepEqual(next.definition.expectations.find(x=>x.field==='httpStatus').values,[200,404]);
+  assert.deepEqual(SEO_GEO_PIPELINES,initial);
+  const policy = deriveEditPolicies().find(x => x.type === 'WebPage');
+  assert.equal(policy.policy,'latest_value');
+  assert.deepEqual(policy.sourcePriorities.indexStatus,['WebPageGscSyncSource','WebPageSiteCrawlSource']);
+});
+
+test('不在站点地图的登记页仍核验直接响应，重复观测去重，旧时间不代表恢复', async () => {
+  const missing = await collect(404);
+  const facts = await verified(missing);
+  assert.equal(facts.httpStatus,404);
+  assert.equal(facts.indexStatus,'indexed');
+  assert.equal(facts.htmlSignalsMeasured,false);
+  assert.equal(facts.canonicalOk,null);
+  assert.equal(facts.hreflangOk,null);
+  assert.deepEqual(await collect(404,{},missing,3),missing);
+  const fresh = await collect(200,{},missing,4);
+  assert.equal((await verified(fresh)).htmlSignalsMeasured,true);
+  await assert.rejects(verifyRegisteredWebPageCrawl(missing, {objects:{queryAll:async () => [
+    {...page,properties:{...page.properties,httpObservedAt:fresh.httpObservedAt,httpStatus:200}},
+  ]}}),/STALE_RESPONSE/);
+});
+
+test('旧快照、跳转、网络失败、未测、空响应及标签异常一律不得代替真实观测', async () => {
+  for (const row of [await collect(0), await collect(503), await collect(404,{redirected:true}),
+    await collect(404,{url:'https://other.invalid/'}),await collect(200,{text:async()=>''}),
+    {...await collect(404),httpObservedAt:undefined}, {...await collect(200),canonicalOk:false},
+    {...await collect(200),hreflangOk:false},{...await collect(404),canonicalOk:false}])
+    await assert.rejects(verified(row));
+});
+
+test('未知页面、后登记别名、改名、伪造来源和 GSC 越权禁止摄入', async () => {
+  const missing = await collect(404);
+  for (const patch of [{id:'page-en-wrong'},{locale:'zh'},{name:'other'},{sourceSystem:'override'},
+    {sourceId:'/different/'},{indexStatus:'indexed'}, {path:'/other/'},{dataScope:'executive_only'},
+    {url:'https://bad@www.mandonothing.com/practice/http/'},{url:'https://other.invalid/practice/http/'}])
+    await assert.rejects(verified({...missing,...patch}));
+  const alias = { ref:{type:'WebPage',id:'page-en-alias'},properties:{...page.properties,id:'page-en-alias',recordedAt:'2026-01-01T00:00:00.000Z'} };
+  await assert.rejects(verifyRegisteredWebPageCrawl({...missing,id:alias.ref.id},
+    {objects:{queryAll:async () => [alias,page]}}),/UNREGISTERED_OWNER/);
+});

@@ -117,7 +117,7 @@ const VERIFIED_INDEX_STATUSES = new Set([
 
 export const SITE_CRAWL_HEADERS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
-  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'httpObservedAt',
   'dataScope', 'http_latency_ms',
   'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
 ]);
@@ -575,6 +575,9 @@ export async function crawlSiteInventory({
       return {
         url,
         httpStatus: res.status,
+        // Never certify a redirect target, an empty 200 response or a transport failure.
+        direct: res.redirected === false && res.url === url &&
+          (res.status === 404 || (res.status === 200 && !!html.trim())),
         latencyMs,
         ...signals,
         error: null,
@@ -638,8 +641,8 @@ export async function crawlSiteInventory({
       pageRole: existing?.pageRole ?? meta.pageRole,
       contentIdentity: existing?.contentIdentity ?? meta.contentIdentity,
       indexStatus,
-      canonicalOk: res.canonicalOk,
-      hreflangOk,
+      canonicalOk: res.httpStatus === 404 ? '' : res.canonicalOk,
+      hreflangOk: res.httpStatus === 404 ? '' : hreflangOk,
       httpStatus: res.httpStatus || 503,
       // lastCrawlAt 归 GSC，deployedSha 归部署回读（ConfirmWebPageDeployment）：巡检不写这两个字段。
       dataScope: existing?.dataScope ?? 'public_safe',
@@ -673,6 +676,18 @@ export async function crawlSiteInventory({
       rowOccurredAt = existing.occurredAt;
     }
 
+    // The legacy CSV cannot attest to a direct response. Re-observe on migration and
+    // whenever an intermediate failed observation interrupted continuity.
+    if (res.direct && existing && pageByUrl.has(res.url)) {
+      const unchanged = prevRow && siteCrawlSemanticKey(prevRow) === semanticKey &&
+        prevRow.httpObservedAt === prevRow.occurredAt && Number.isFinite(Date.parse(prevRow.httpObservedAt)) &&
+        Date.parse(prevRow.httpObservedAt) <= now.getTime();
+      if (!unchanged) {
+        rowOccurredAt = observedAt;
+        rowSourceVersion = defaultSourceVersion;
+      }
+      baseRow.httpObservedAt = rowOccurredAt;
+    }
     rows.push({
       ...baseRow,
       sourceVersion: rowSourceVersion,
