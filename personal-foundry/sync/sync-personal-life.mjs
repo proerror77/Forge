@@ -4110,6 +4110,12 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
     return { batch: null, confirmed: [], held: [{ kind: 'batch', reason: 'missing_receipt' }] };
   }
   const checked = validateWechatExtraction(result, chunk, context);
+  // A misplaced action may belong to either side of the bad reference. Keep
+  // the whole request retryable without applying siblings twice on replay.
+  if (checked.held.some(({ kind, reason }) => Object.hasOwn(WECHAT_ACTION_CLASSES, kind) &&
+      ['wrong_evidence', 'cross_segment', 'invalid_source_numbers'].includes(reason))) {
+    return { ok: false, batch: null, confirmed: [], held: checked.held, auditRows: checked.auditRows };
+  }
   return {
     ...checked,
     // Reserve even withheld aliases so a rejected model key cannot resolve to

@@ -111,6 +111,17 @@ test('missing provider receipt or partial extraction cannot advance the message 
   assert.deepEqual(await run(good(), null), {});
   assert.deepEqual(await run(good(), { id: '' }), {});
   assert.deepEqual(await run({ tasks: [] }, { id: 'provider-id' }), {});
+  for (const change of [{ evidenceId: 'e2' }, { sourceNos: [1, 4] }, { sourceNos: [] }]) {
+    const misplaced = { ...good(), tasks: [{ ...task, ...change }] };
+    assert.deepEqual(await run(misplaced, { id: 'provider-id' }), {});
+    const rejected = await extractPersonalChunk({}, observations, {}, async (_, __, record) => {
+      record({ id: 'provider-id' });
+      return misplaced;
+    });
+    assert.equal(rejected.batch, null);
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.declarations, undefined);
+  }
   assert.deepEqual(await run(good(), { id: 'provider-id' }), { e1: 9, e2: 9 });
 });
 
