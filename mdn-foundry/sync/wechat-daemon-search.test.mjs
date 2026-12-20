@@ -237,3 +237,73 @@ test('a transient whole-batch cache failure gets one read-only retry with the sa
     assert.doesNotMatch(JSON.stringify(result.meta), /private diagnostic/);
   }
 });
+
+const personal = { 'wx:peer': { wechatScope: 'personal' } };
+
+test('personal DM cross-checks a complete tail and traces interior index and search gaps without bodies', async t => {
+  const { run, calls } = fixture(t);
+  const history = [{ ...row, timestamp: ts - 6, content: 'first', server_id: 1 }, { ...row, server_id: 2 }];
+  const cache = [{ ...row, id: 'fts:1', timestamp: ts - 5, content: 'index-only' },
+    { ...row, id: 'fts:2', timestamp: ts - 4, content: 'preview', previewOnly: true }];
+  const search = { meta: { source: 'message_fts' }, results: [
+    { ...row, timestamp: ts - 3, content: 'search-only' },
+    { ...row, timestamp: ts - 2, content: 'ambiguous', sender: 'Shared' },
+    { ...row, username: 'other', timestamp: ts - 1, content: 'wrong-chat' }, row,
+  ] };
+  const trace = [];
+  const options = { history, cache, search, overrides: personal, onWechatTrace: event => trace.push(event) };
+  const result = await run(options);
+  assert.equal(calls.length, 1);
+  assert.equal(result.meta.expansionCalls, 1);
+  assert.equal(result.meta.daemonSearch.recoveredMessages, 1);
+  assert.deepEqual(result.items[0].messages.map(m => m.text), ['first', 'index-only', 'search-only', 'latest']);
+  assert.equal(result.items[0].messages.at(-1).id, 'wx-srv:2');
+  const at = delay => trace.filter(e => e.atMs === (ts - delay) * 1000);
+  assert.deepEqual(at(5).map(e => e.stage), ['index', 'indexAccepted', 'merged', 'final']);
+  assert.deepEqual(at(4).map(e => e.stage), ['index']);
+  assert.deepEqual(at(3).map(e => e.stage), ['search', 'searchAccepted', 'merged', 'final']);
+  assert.deepEqual(at(2).map(e => e.stage), ['search']);
+  assert.deepEqual(at(1), []);
+  assert.deepEqual(at(0).map(e => e.stage), ['history', 'search', 'searchAccepted', 'merged', 'final']);
+  assert.equal(new Set(at(0).map(e => e.fingerprint)).size, 1);
+  for (const event of trace) {
+    assert.match(event.fingerprint, /^[0-9a-f]{64}$/);
+    assert.deepEqual(Object.keys(event).sort(), ['atMs', 'fingerprint', 'stage']);
+  }
+  assert.ok(!JSON.stringify(result.meta).includes(trace[0].fingerprint));
+  assert.deepEqual((await run(options)).items, result.items);
+});
+
+test('personal overlap is one-to-one and preserves adjacent and opposite-direction replies', async t => {
+  const { run } = fixture(t);
+  const first = { ...row, timestamp: ts - 3, content: 'OK' };
+  const history = [{ ...first, server_id: 10 }, { ...row, server_id: 12 }];
+  const cache = [{ ...first, id: 'fts:1' }, { ...first, id: 'fts:2' },
+    { ...first, timestamp: ts - 2, id: 'fts:3' }, { ...first, timestamp: ts - 2, id: 'fts:4', is_self: true }];
+  const reply = { ...first, timestamp: ts - 1 };
+  const search = { meta, results: [reply, reply, { ...reply, sender: 'Self' }, first, row] };
+  const options = { history, cache, search, overrides: personal };
+  const result = await run(options);
+  const messages = result.items[0].messages;
+  assert.deepEqual(messages.slice(0, 4).map(m => m.id).sort(), ['fts:2', 'fts:3', 'fts:4', 'wx-srv:10']);
+  assert.equal(messages.length, 7);
+  assert.deepEqual(messages.slice(4, 6).map(m => m.direction).sort(), ['inbound', 'outbound']);
+  assert.equal(result.meta.daemonSearch.recoveredMessages, 2);
+  assert.deepEqual((await run({ ...options, cache: [...cache].reverse() })).items, result.items);
+});
+
+test('no proactive search for mixed, group or unverifiable owner, no trace for mixed chats', async t => {
+  const { run, calls, cacheDir } = fixture(t);
+  const trace = [];
+  await run({ history: [row], overrides: { 'wx:peer': { wechatScope: 'mixed' } }, onWechatTrace: e => trace.push(e) });
+  assert.deepEqual(trace, []);
+  const user = 'group@chatroom';
+  await run({ history: [{ ...row, username: user }], user, overrides: { ['wx:' + user]: { wechatScope: 'personal' } } });
+  const other = join(cacheDir, 'other', 'db_storage', 'message');
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'message_fts.db'), '');
+  const result = await run({ history: [row], overrides: personal, cache: [{ ...row, timestamp: ts - 1 }] });
+  assert.deepEqual(calls, []);
+  assert.equal(result.items[0].messages.length, 1);
+  assert.equal(result.meta.stale, true);
+});
