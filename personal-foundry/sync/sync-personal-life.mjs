@@ -14,6 +14,7 @@ const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
 import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
+import { appendWechatReview, collectWechatReview } from './wechat-action-review.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -4121,6 +4122,7 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
   }
   return {
     ...checked,
+    review: checked.ok ? collectWechatReview(chunk, result.review) : [],
     // Reserve even withheld aliases so a rejected model key cannot resolve to
     // an unrelated recalled person, matter or previously active commitment.
     declarations: checked.ok ? result : undefined,
@@ -4305,7 +4307,10 @@ async function main() {
   const extractedBatches = [];
   const extractedIds = new Set();
   const declarations = new Map();
-  const extraction = { confirmedSegments: 0, unconfirmedSegments: 0, held: {}, unverifiedActionLabels: 0 };
+  const extraction = {
+    confirmedSegments: 0, unconfirmedSegments: 0, held: {}, unverifiedActionLabels: 0,
+    review: [], excludedWorkMeetings: 0,
+  };
   const taskObservations = new Map();
   const batchContacts = new Map();
   if (opts.classifier === 'llm' && llmConfig.apiKey) {
@@ -4377,6 +4382,7 @@ async function main() {
           WECHAT_ACTION_LABELS.has(row.rawCategory) && row.reason !== 'grounded_action').length;
         const r = result.batch;
         if (!r) continue;
+        if (result.review?.length) appendWechatReview(extraction, pair[index], result.review);
         for (const id of result.confirmed) extractedIds.add(id);
         if (result.declarations) declarations.set(r, result.declarations);
         extractedBatches.push(r);

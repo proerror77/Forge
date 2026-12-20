@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { reviewWechatActions } from './wechat-action-review.mjs';
+import { extractPersonalChunk } from './sync-personal-life.mjs';
+import { reviewWechatActions, collectWechatReview, appendWechatReview } from './wechat-action-review.mjs';
 
 function segment(id, ...lines) {
   return { kind: 'wechat_thread', _evidenceId: id, transcript: lines.map((line, i) =>
@@ -52,4 +53,43 @@ test('不把对方自己的安排、转述、无关回应、假设和未定论�
     '甲: 我等下去健身', '我: 他说明天，下次我帮你弄好', '我: 好的',
     '我: 如果你愿意，下次我直接帮你弄好', '我: 我还没决定', '我: 我等下去游泳？',
     '我: 听完语音跟我说', '我: 我今天想去训练', '甲: 我应该是7点到8点的课')]), []);
+});
+
+test('模型和原文线索分开，回执使用段内序号，只记录工作排除数', async () => {
+  const chunk = [segment('a', '我: I got another meeting at 1500'),
+    segment('b', '甲: 不要再聊我的家庭', '我: 好的', '我: 我今天想去游泳', '我: 我可能是7点到8点的课')];
+  chunk.forEach(o => { o._interactionId = 'day'; });
+  const item = { kind: 'commitments', reason: 'accepted_boundary', evidenceId: 'b', sourceNos: [2, 3] };
+  const empty = { people: [], preferences: [], matters: [], decisions: [], commitments: [], events: [], tasks: [] };
+  const got = await extractPersonalChunk({}, chunk, {}, async (_, __, receipt) => {
+    receipt({ id: 'test' });
+    return { ...empty, audit: Array.from({ length: 5 }, (_, i) => [i + 1, '事实', '描述']),
+      review: [item, { ...item, sourceNos: [3, 2] }, { ...item, evidenceId: 'a' },
+        { ...item, sourceNos: [3] }, { ...item, sourceNos: [1, 2, 3] }, { ...item, title: '随意文本' },
+        { kind: 'events', reason: 'missing_time', evidenceId: 'a', sourceNos: [1] }] };
+  });
+  assert.equal(got.ok, true);
+  assert.deepEqual(got.confirmed, ['a', 'b']);
+  assert.deepEqual(got.batch, empty);
+  assert.deepEqual(got.review.filter(r => r.origin === 'model'), [{ ...item, origin: 'model' }]);
+  const out = { review: [], excludedWorkMeetings: 0 };
+  appendWechatReview(out, chunk, got.review);
+  assert.equal(out.excludedWorkMeetings, 1);
+  assert.deepEqual(out.review.map(r => [r.origin, r.evidenceId, r.sourceNos]),
+    [['source', 'b', [1, 2]], ['source', 'b', [3, 4]], ['model', 'b', [1, 2]]]);
+  assert.equal(out.review[1].startAt, '2026-05-01T19:00:00+08:00');
+  assert.equal(out.review[1].endAt, '2026-05-01T20:00:00+08:00');
+  assert.doesNotMatch(JSON.stringify(out), /随意文本|家庭|meeting|游泳/);
+});
+
+test('群聊、转述、他人活动和非白名单字段均不能混入待核记录', () => {
+  const chunk = [segment('a', '我: 我想去旅行', '甲: 我想去旅行', '我: 他说明天出发'),
+    { ...segment('b', '我: 我想去旅行'), isGroup: true }];
+  const ok = { kind: 'events', reason: 'missing_time', evidenceId: 'a', sourceNos: [1] };
+  const bad = [{ kind: 'tasks' }, { reason: '正文' }, { sourceNos: [0] }, { sourceNos: ['1'] },
+    { sourceNos: [1, 1] }, { sourceNos: [] }, { sourceNos: [2] }, { sourceNos: [3] },
+    { sourceNos: [4], evidenceId: 'b' }, { sourceNos: [5] }, { startAt: '2026-05-01' }];
+  assert.deepEqual(collectWechatReview(chunk, [ok, null, ...bad.map(row => ({ ...ok, ...row }))]),
+    [{ ...ok, origin: 'model' }]);
+  assert.deepEqual(collectWechatReview(chunk, 'no'), []);
 });

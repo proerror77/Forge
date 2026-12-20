@@ -88,3 +88,67 @@ export function reviewWechatActions(observations) {
   }
   return leads;
 }
+
+const REVIEW_REASONS = new Map([
+  ['events', new Set(['tentative_time', 'missing_time', 'past_activity', 'unconfirmed_choice'])],
+  ['commitments', new Set(['unclear_delivery', 'accepted_boundary', 'pending_request'])],
+  ['decisions', new Set(['unconfirmed_choice'])],
+  ['tasks', new Set(['unclear_delivery', 'pending_request', 'unconfirmed_choice'])],
+]);
+const MODEL_FIELDS = new Set(['kind', 'reason', 'evidenceId', 'sourceNos']);
+const INDIRECT = /转发|轉發|转述|轉述|(?:他|她|对方|對方)[说說]|^(?:他|她|他们|她們)|\b(?:forwarded|said|he|she|they)\b/i;
+const WORK = /商务|商務|谈业务|談業務|客户|客戶|业务|業務|开会|開會|会议|會議|\b(?:business|meeting|client)\b/i;
+
+// A review is never an action. Preserve separate, independently attributable
+// signals while discarding any free text or model-provided schedule.
+export function collectWechatReview(chunk, proposals) {
+  const review = reviewWechatActions(chunk).map(row => ({ ...row, origin: 'source' }));
+  if (!Array.isArray(proposals)) return review;
+  const lines = [];
+  for (const obs of chunk) {
+    for (const line of obs.transcript.split('\n')) {
+      const row = parse(line, lines.length + 1);
+      lines.push(row && !obs.isGroup ? { ...row, evidenceId: obs._evidenceId } : null);
+    }
+  }
+  const seen = new Set();
+  for (const item of proposals) {
+    if (!item || typeof item !== 'object' || Object.keys(item).some(k => !MODEL_FIELDS.has(k))) continue;
+    const { kind, reason, evidenceId, sourceNos } = item;
+    if (!REVIEW_REASONS.get(kind)?.has(reason) || !Array.isArray(sourceNos) ||
+        !sourceNos.length || sourceNos.length > lines.length ||
+        new Set(sourceNos).size !== sourceNos.length || sourceNos.some(n =>
+          !Number.isSafeInteger(n) || !lines[n - 1] || lines[n - 1].evidenceId !== evidenceId)) continue;
+    const ordered = [...sourceNos].sort((a, b) => a - b);
+    const rows = ordered.map(n => lines[n - 1]);
+    if (rows.some(r => INDIRECT.test(r.text) || WORK.test(r.text))) continue;
+    if (reason === 'accepted_boundary') {
+      if (!review.some(r => r.origin === 'source' && r.reason === 'boundary_acknowledgment' &&
+        r.evidenceId === evidenceId && r.sourceNos.every(n => ordered.includes(n)))) continue;
+    } else if (!rows.some(r => r.self && !ACK.test(r.text)) &&
+        !(reason === 'pending_request' && rows.some(r => !r.self && REQUEST.test(r.text)))) continue;
+    const key = JSON.stringify([kind, reason, ordered]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    review.push({ kind, reason, evidenceId, sourceNos: ordered, origin: 'model' });
+  }
+  return review;
+}
+
+// Request numbering resets each batch. A local receipt must still identify
+// the same Evidence lines when batching or segment order changes.
+export function appendWechatReview(extraction, chunk, review) {
+  const offsets = new Map();
+  let offset = 0;
+  for (const obs of chunk) {
+    offsets.set(obs._evidenceId, offset);
+    offset += obs.transcript.split('\n').length;
+  }
+  for (const row of review) {
+    if (row.reason === 'work_meeting') {
+      extraction.excludedWorkMeetings++;
+      continue;
+    }
+    extraction.review.push({ ...row, sourceNos: row.sourceNos.map(n => n - offsets.get(row.evidenceId)) });
+  }
+}
