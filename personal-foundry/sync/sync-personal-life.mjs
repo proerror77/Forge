@@ -4452,6 +4452,38 @@ export async function preparePersonalSync({ client, opts, companyCtx, pipelineRo
   return { pipelineIngestion, existingMattersRes, activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters };
 }
 
+// Keep request-wide labels traceable after the next run changes chunk boundaries.
+// Only validated categories and local row numbers enter the receipt.
+export function summarizeWechatEvidence(chunk, result) {
+  if (!result?.ok || !result.batch || !chunk.length || chunk.some(o => o.kind !== 'wechat_thread')) return [];
+  const anchors = new Map(result.peerAnchors.map(a => [a.evidenceId, a.sourceNos]));
+  let offset = 0;
+  const summaries = chunk.map(({ _evidenceId: evidenceId, transcript }) => {
+    const rows = transcript.split('\n').map((_, i) => {
+      const row = result.auditRows[offset++];
+      if (row?.n !== offset || !WECHAT_AUDIT_CLASSES.has(row.category) ||
+          !WECHAT_AUDIT_CLASSES.has(row.rawCategory)) throw new Error('Invalid WeChat audit row');
+      return { n: i + 1, rawCategory: row.rawCategory, category: row.category };
+    });
+    const incoming = anchors.get(evidenceId) ?? [];
+    if (incoming.some(n => !Number.isSafeInteger(n) || n < 1 || n > rows.length))
+      throw new Error('Invalid WeChat participant row');
+    return { evidenceId, rows, incoming: [...incoming] };
+  });
+  if (offset !== result.auditRows.length) throw new Error('WeChat audit count mismatch');
+  return summaries;
+}
+
+// Phase B may append unresolved pointers. Publish only the new suffix, so an
+// earlier durable record is not counted again as a replay of this sync.
+export async function persistNewWechatReviews(stateDir, extraction, offset = 0) {
+  const end = extraction.review.length;
+  const delta = await persistWechatReviewQueue(stateDir, extraction.review.slice(offset, end));
+  const totals = extraction.reviewQueue ?? { added: 0, duplicates: 0 };
+  extraction.reviewQueue = { added: totals.added + delta.added, duplicates: totals.duplicates + delta.duplicates };
+  return end;
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const nowDate = new Date();
@@ -4522,7 +4554,7 @@ async function main() {
   const declarations = new Map();
   const extraction = {
     confirmedSegments: 0, unconfirmedSegments: 0, held: {}, unverifiedActionLabels: 0,
-    review: [], excludedWorkMeetings: 0,
+    review: [], excludedWorkMeetings: 0, evidenceAudit: [],
   };
   const taskObservations = new Map();
   const batchContacts = new Map();
@@ -4595,6 +4627,7 @@ async function main() {
           WECHAT_ACTION_LABELS.has(row.rawCategory) && row.reason !== 'grounded_action').length;
         const r = result.batch;
         if (!r) continue;
+        extraction.evidenceAudit.push(...summarizeWechatEvidence(pair[index], result));
         if (result.review?.length) appendWechatReview(extraction, pair[index], result.review);
         for (const id of result.confirmed) extractedIds.add(id);
         if (result.declarations) declarations.set(r, result.declarations);
@@ -4730,6 +4763,12 @@ async function main() {
     );
     return;
   }
+
+  // Commit extraction pointers before any Phase B action can fail. Dry-run
+  // returns above, and no checkpoint is advanced until both writes succeed.
+  const receiptDir = join(opts.personalHomeDir, 'state');
+  await mkdir(receiptDir, { recursive: true, mode: 0o700 });
+  const persistedReviewCount = await persistNewWechatReviews(receiptDir, extraction);
 
   const validEvidenceIds = new Set(pipelineRows.evidences.map(e => e.id));
   const evidenceIdToChannel = new Map(
@@ -5529,11 +5568,7 @@ async function main() {
     actionUpdates: stats,
   };
 
-  const receiptDir = join(opts.personalHomeDir, 'state');
-  await mkdir(receiptDir, { recursive: true, mode: 0o700 });
-  // Only a successful apply reaches this point. A queue failure must leave
-  // last-sync (including its previous checkpoint) intact for a safe retry.
-  extraction.reviewQueue = await persistWechatReviewQueue(receiptDir, extraction.review);
+  await persistNewWechatReviews(receiptDir, extraction, persistedReviewCount);
   const tmpFile = join(receiptDir, `last-sync.json.tmp.${process.pid}`);
   const finalFile = join(receiptDir, 'last-sync.json');
   const checkpoint = confirmedWindow(wechat, extractedIds, validEvidenceIds, validInteractionIds)
