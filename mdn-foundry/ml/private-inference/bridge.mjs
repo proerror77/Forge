@@ -29,10 +29,10 @@ export function dispatch(slot, requests, engineDigest) {
   });
 }
 
-export function score({ foundry, scope, slot }, task, text) {
+export function score({ foundry, scope, slot }, task, text, id = randomUUID()) {
   const route = foundry.resolveAdapter({ ...scope, task });
   assert.equal(route.releaseDigest, slot.releaseDigest);
-  const request = { ...identity, task, id: randomUUID(), text, adapterDigest: route.adapterDigest };
+  const request = { ...identity, task, id, text, adapterDigest: route.adapterDigest };
   const [response] = dispatch(slot, [request], route.engineDigest);
   assert.equal(response.ok, true);
   assert.equal(response.baseDigest, route.baseDigest);
