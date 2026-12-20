@@ -4382,6 +4382,8 @@ function reportWechatRows(chunk, rows) {
   });
 }
 
+const REVIEW_TASK_ACTION = /(?:交|[缴繳]|付|[拿取]|[买買]|[订訂]|[签簽]|[约約]|[发發]|寄|送|接|[还還]|[办辦]|[带帶]|[领領]|[续續]|[报報]名|[联聯][系絡]|[预預]定|\b(?:submit|send|pay|book|bring|collect|buy|return)\b)/iu;
+
 // An audit label can outlive a missing/rejected object. Preserve a pointer
 // only when the same line independently supports that kind of private action.
 // Never reconstruct a writable object or borrow a quote from another line.
@@ -4403,7 +4405,7 @@ function reconcileWechatReview(chunk, checked, proposals) {
       if (NEGATED.test(text) || FINISHED.test(text) || VAGUE_INTENT.test(text) ||
           /[“”「」"]|转述|轉述|[说說][:：]|举例|舉例|[客用][户戶]|[项項]目|[业業][务務]|公司|[开開][会會]|[会會][议議]|同事|工作|撤回|放[弃棄]|取消|昨天|不[再去了用交付]|\b(?:business|meeting|client|work|example)\b/iu.test(text)) continue;
       const kind = Object.keys(WECHAT_ACTION_CLASSES).find(k => WECHAT_ACTION_CLASSES[k] === rawCategory);
-      if (kind === 'tasks' && !/(?:交|[缴繳]|付|[拿取]|[买買]|[订訂]|[签簽]|[约約]|[发發]|寄|送|接|[还還]|[办辦]|[带帶]|[领領]|[续續]|[报報]名|[联聯][系絡]|[预預]定|\b(?:submit|send|pay|book|bring|collect|buy|return)\b)/iu.test(text)) continue;
+      if (kind === 'tasks' && !REVIEW_TASK_ACTION.test(text)) continue;
       if (!wechatActionAnchor(kind, { actionQuote: text, direction: 'by_self' }, message)) continue;
       review.push({ kind, reason: 'unbound_action', evidenceId: obs._evidenceId, sourceNos: [n], origin: 'source' });
     }
@@ -4439,37 +4441,52 @@ export async function callWechatOmissionReview(segments, config, onUsage) {
 
 const OMISSION_CUES = new Set(['tasks/request', 'tasks/obligation', 'events/appointment',
   'commitments/promise', 'decisions/choice']);
-const REVIEW_VISIT = /来访|來訪|拜[访訪]|[过過][来來去]|去你|去您|[找看]你|[见見]面|一起|陪我|接你|到你|到您|\b(?:visit|come over|meet|join)\b/iu;
-const REVIEW_SERVICE = /[预預][约約]|[订訂]位|[约約]你|[课課]|[训訓][练練]|[营營][业業]|[开開][门門]|有空|有位|[排值]班|上班|在店|[几幾][点點]|\b(?:appointment|class|booking|available)\b/iu;
+const REVIEW_VISIT = /来访|來訪|拜[访訪]|(?:去|到|[找看接])[你您]|[来來]我家|[你您](?:能|可以|要不要|方便)?[过過][来來]|[见見]面|一起|陪我|\b(?:visit (?:me|you)|come over|meet (?:me|you)|join (?:me|us))\b/iu;
+const REVIEW_SERVICE = /[预預][约約]|[订訂]位|[约約]你|[课課]|[训訓][练練]|[营營][业業]|[开開][门門]|有空|有位|[排值]班|上班|在店|\b(?:appointment|class|booking|available)\b/iu;
 const REVIEW_TIME = /(?:[一二三四五六七八九十两兩\d]{1,3}[点點时時]|\d{1,2}:\d\d|上午|下午|傍晚|晚上|\b\d{1,2}\s*[ap]m\b)/iu;
 const REVIEW_HELP = /[帮幫]忙|[帮幫]我|[请請]你|麻[烦煩]|搭把手|求助|\b(?:help me|can you|could you)\b/iu;
 const REVIEW_SETUP = /[设設]置|[调調][试試]|配置|安装|安裝|弄一下|[处處]理|修理|修好|[连連]接|[设設][备備]|\b(?:set up|install|configure)\b/iu;
 const REVIEW_LATER = /找.{0,3}[时時][间間]|改天|[过過]几天|下次|[约約][个個]|抽空|回[头頭]|稍[后後]|晚[点點]|明天|\b(?:tomorrow|later|next time)\b/iu;
 
+// A secondary proposal needs the same evidence safeguards on its context
+// as on the cited line. Bare availability and travel words prove no visit.
+function excludedOmission({ text }) {
+  return SHARED.test(text) || THIRD_PARTY.test(text) || FINISHED.test(text) || BRIEF_REPLY.test(text) ||
+      /(?:朋友|家人|同事|[爸妈媽])[说說]|[说說][:：]|[没沒]有去|不需要|不再|不必|不想|不会|不會|不方便|[别別]再|[别別]去|没法|沒法|否[决決]|不用|无需|無需|不要|不必|不去|不[来來]|不[约約]|不能|不想|取消|算了|撤回|[没沒]去|昨天|已[经經]|[转轉][发發]|[“”「」"]|工作|公司|[会會][议議]|[开開][会會]|同事|[业業][务務]|[客用][户戶]|[项項]目|合同|\b(?:not|never|cancelled|business|meeting|client|work)\b/iu.test(text);
+}
+
 function omissionReason(row, cue, neighbours) {
   const { text, self } = row;
-  if (SHARED.test(text) || THIRD_PARTY.test(text) || FINISHED.test(text) || BRIEF_REPLY.test(text) ||
-      /[没沒]有去|不需要|不再|不必|不想|不会|不會|不方便|[别別]再|[别別]去|没法|沒法|否[决決]|不用|无需|無需|不要|不必|不去|不[来來]|不[约約]|不能|不想|取消|算了|撤回|[没沒]去|昨天|已[经經]|[转轉][发發]|[“”「」"]|工作|公司|[会會][议議]|[开開][会會]|同事|[业業][务務]|[客用][户戶]|[项項]目|合同|\b(?:not|never|cancelled|business|meeting|client|work)\b/iu.test(text)) return;
+  if (excludedOmission(row)) return;
   switch (cue) {
     case 'tasks/request':
       if (!self && (REQUEST.test(text) || REVIEW_HELP.test(text)) && text.length >= 4 &&
           !/如果你|有需要|需要[帮幫]忙[吗嗎]|我[来來]?[帮幫]你/u.test(text)) return 'pending_request';
       break;
     case 'tasks/obligation':
-      if (self && (OBLIGATION.test(text) || (REVIEW_LATER.test(text) && REVIEW_SETUP.test(text)))) return 'pending_request';
+      if (self && !NEGATED.test(text) && !QUESTION.test(text) &&
+          ((OBLIGATION.test(text) && REVIEW_TASK_ACTION.test(text)) ||
+           (REVIEW_LATER.test(text) && REVIEW_SETUP.test(text)))) return 'pending_request';
       break;
     case 'events/appointment':
+      // An incoming time window can qualify a help request without
+      // proposing a second event. Require separate visit intent in that case.
+      if (!self && REVIEW_TIME.test(text) && neighbours.some(r => r.n === row.n - 1 &&
+          r.speaker === row.speaker && !excludedOmission(r) && REVIEW_HELP.test(r.text)) &&
+          !/来访|來訪|拜[访訪]|[见見]面|[找看接][你您]|[来來]我家|到[你您]家|一起/u.test(text)) return;
       if (REVIEW_VISIT.test(text) && (WHEN.test(text) || QUESTION.test(text) || /一[会會]|等下|待[会會]|[约約]|[吗嗎]|在家/u.test(text))) return 'tentative_time';
       if (self && REVIEW_SERVICE.test(text) && (QUESTION.test(text) || WHEN.test(text))) return 'missing_time';
       if (self && REVIEW_TIME.test(text) &&
-          neighbours.some(r => REVIEW_SERVICE.test(r.text) || REVIEW_VISIT.test(r.text))) return 'tentative_time';
+          neighbours.some(r => r.n < row.n && r.ms <= row.ms && !excludedOmission(r) &&
+            (REVIEW_SERVICE.test(r.text) || REVIEW_VISIT.test(r.text)))) return 'tentative_time';
       break;
     case 'commitments/promise':
       if (self && !QUESTION.test(text) && (PROMISED.test(text) ||
           (REVIEW_LATER.test(text) && /[帮幫]你|[给給]你/u.test(text)))) return 'unclear_delivery';
       break;
     case 'decisions/choice':
-      if (self && !QUESTION.test(text) && DECIDED.test(text)) return 'unconfirmed_choice';
+      if (self && !QUESTION.test(text) && !NEGATED.test(text) && DECIDED.test(text) &&
+          !/不|放[弃棄]|撤[销銷]|反悔|作[废廢]/u.test(text)) return 'unconfirmed_choice';
   }
 }
 
@@ -4491,7 +4508,7 @@ async function checkWechatOmissions(chunk, checked, review, reviewer, config, fi
   } catch {
     return 'omission_review_failed';
   }
-  if (typeof receipt?.id !== 'string' || !receipt.id.trim() || receipt.id === firstId)
+  if (typeof receipt?.id !== 'string' || !receipt.id.trim() || receipt.id.trim() === firstId.trim())
     return 'missing_omission_receipt';
   if (!Array.isArray(result?.review)) return 'invalid_omission_review';
   let invalid = false;

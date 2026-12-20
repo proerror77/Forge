@@ -107,3 +107,48 @@ test('已通过任务核验的原文行不重复入队', async () => {
   assert.equal(got.batch.tasks.length, 1);
   assert.deepEqual(got.review, []);
 });
+
+test('对方补充求助时段不重复记为活动，单独来访邀请仍可待核', async () => {
+  const request = '麻烦你帮我搬一下箱子';
+  for (const [text, extra] of [['上午十点过来可以', 0], ['上午10点过来可以', 0], ['你上午10点过来可以', 0], ['上午10点你过来可以', 0], ['明天我到你家看你', 1]]) {
+    const got = await fixture([dm('b', '甲: ' + request, '甲: ' + text)], [
+      { ...visit, n: 2, quote: text },
+      { ...visit, kind: 'tasks', cue: 'request', quote: request },
+    ]);
+    assert.deepEqual(got.review.filter(r => r.kind === 'events').map(r => r.sourceNos), extra ? [[2]] : []);
+    assert.ok(got.review.some(r => r.kind === 'tasks' && r.sourceNos.includes(1)));
+  }
+});
+
+test('对方个人出行、工作、转述、撤销和无关问句不能支持本人的时段', async () => {
+  for (const quote of ['明天公司的会议几点', '不用过来见面了', '我明天过去看妈妈', '朋友说要你明天来访',
+    '明天过去', '今天几点', '他说你明天过来看我']) {
+    const got = await fixture([dm('b', '甲: ' + quote, '我: 下午三点')],
+      [{ ...visit, quote }, { ...visit, n: 2, quote: '下午三点' }]);
+    assert.deepEqual(got.review, [], quote);
+  }
+});
+
+test('义务需要可执行对象，否定、转述和工作不成为决定或任务', async () => {
+  for (const [kind, cue, quote] of [
+    ['tasks', 'obligation', '我需要休息'], ['tasks', 'obligation', '我不需要买票'],
+    ['tasks', 'obligation', '我需要给客户寄东西'], ['decisions', 'choice', '我决定不买票了'],
+    ['decisions', 'choice', '我决定放弃这次出行'], ['decisions', 'choice', '我决定不再参加'],
+  ]) {
+    const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind, cue }]);
+    assert.deepEqual(got.review, [], quote);
+  }
+  const quote = '我需要给孩子交学费';
+  const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind: 'tasks', cue: 'obligation' }]);
+  assert.equal(got.review[0].kind, 'tasks');
+});
+
+test('回执标识不能通过增加空白字符冒充独立请求', async () => {
+  const got = await fixture([source], async (_, __, record) => {
+    record({ id: ' first ' });
+    return { review: [visit] };
+  });
+  assert.equal(got.ok, false);
+  assert.deepEqual(got.confirmed, []);
+  assert.equal(got.held.at(-1).reason, 'missing_omission_receipt');
+});
