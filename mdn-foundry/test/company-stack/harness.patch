@@ -1,0 +1,65 @@
+--- a/scripts/verify-three-repo-foundry-live-e2e.sh
++++ b/scripts/verify-three-repo-foundry-live-e2e.sh
+@@ -289 +289 @@
+-for _ in $(seq 1 60); do
++for _ in $(seq 1 240); do
+@@ -317 +317 @@
+-for _ in $(seq 1 60); do
++for _ in $(seq 1 240); do
+@@ -371 +371 @@
+-for _ in $(seq 1 120); do
++for _ in $(seq 1 480); do
+@@ -484 +484 @@
+-for _ in $(seq 1 90); do
++for _ in $(seq 1 240); do
+@@ -867,2 +867 @@
+-    execution_strategy:"delegated_runtime",
+-    runtime_adapter:"pi",
++    execution_strategy:"native_steps",
+@@ -879 +878 @@
+-          allowed_tool_names:["apply_ontology_action"],
++          allowed_tool_names:["query_ontology","apply_ontology_action"],
+@@ -943,0 +943,13 @@
++READ_RESULT="$(mf_post "/api/tools/mcp.call/execute" "$(jq -n --arg sid "$WF_SESSION_ID" --arg grant "$TASK_GRANT_ID" --arg id "$FOUNDRY_OPP_ID" '{session_id:$sid,task_grant_id:$grant,args:{server:"mdn-foundry-live",tool:"query_ontology",args:{query:{type:"Opportunity",where:{id:$id}}}}}')")"
++READ_APPROVAL="$(jq_req '.approval_id' "$READ_RESULT")"
++READ_CALL="$(mf_post "/api/approvals/$READ_APPROVAL/approve" '{}' "e2e-approver-2" "admin" | jq -er '
++  select(.status=="approved") | .tool_call_id | select(type=="string" and length>0)')"
++mf_get "/api/sessions/${WF_SESSION_ID}/tool-calls" | jq -e \
++  --arg id "$READ_CALL" --arg sid "$WF_SESSION_ID" --arg opp "$FOUNDRY_OPP_ID" '
++  [.[] | select(.id==$id and .session_id==$sid and .status=="completed" and .tool_name=="mcp.call"
++    and .args.tool=="query_ontology" and .args.args.query.type=="Opportunity"
++    and .args.args.query.where.id==$opp and (.result.result.items | length)==1)
++    | .result.result.items[0] as $item
++    | select($item.ref.id==$opp and $item.properties.stage=="lead")
++    | {sessionId:.session_id,callId:.id,tool:.args.tool,status,opportunity:$item.ref.id,stage:$item.properties.stage}]
++  | select(length==1) | .[0]' > "$EVIDENCE_DIR/read.json"
+@@ -992 +1004,7 @@
+-APPROVAL_COMMIT_TOKEN_ID="$(jq_req '[.[] | select(.tool_name == "mcp.call" and .status == "completed")][0].result.approval_commit_token_id' "$WF_TOOL_CALLS")"
++WRITE_CALL="$(jq_req '.tool_call_id' "$APPROVE_RESP")"
++test "$WRITE_CALL" != "$READ_CALL"
++jq -n --arg call "$WRITE_CALL" --arg sid "$WF_SESSION_ID" '{callId:$call,sessionId:$sid}' > "$EVIDENCE_DIR/write.json"
++APPROVAL_COMMIT_TOKEN_ID="$(jq -er --arg id "$WRITE_CALL" '
++  [.[] | select(.id == $id and .tool_name == "mcp.call" and .status == "completed")]
++  | select(length == 1) | .[0].result.approval_commit_token_id | select(type == "string" and length > 0)
++' <<<"$WF_TOOL_CALLS")"
+@@ -1106 +1124 @@
+-      api_key_ref:"vault:llm/e2e-live-replay#api_key"
++      api_key_ref:"vault:llm/e2e-live-replay#api_key", pricing:{per_1k_prompt_tokens_cents:1,per_1k_completion_tokens_cents:1}
+@@ -1256,0 +1275 @@
++source "$ROOT_DIR/ledger.sh"
+--- a/scripts/lib/live-replay-mock-server.mjs
++++ b/scripts/lib/live-replay-mock-server.mjs
+@@ -186,0 +187,4 @@
++        }
++        for(const m of body.messages) if(m.role==='user' && typeof m.content==='string' && m.content.includes('Company audit evidence ')) {
++          const prompt = JSON.parse(m.content).last_user_message;
++          if (prompt?.startsWith('Company audit evidence ')) stats.observed=JSON.parse(prompt.slice('Company audit evidence '.length));
+--- a/scripts/lib/mdn-foundry-e2e-harness.mjs
++++ b/scripts/lib/mdn-foundry-e2e-harness.mjs
+@@ -421,0 +422 @@
++  const crmToken = randomUUID();
+@@ -423,0 +425 @@
++    if (supplied === crmToken) return { ...principal, clientId: "crm-sync-ingest" };
+@@ -472 +474 @@
+-    const syncEnv = { ...process.env, MDN_CRM_SYNC_TOKEN: opts.token };
++    const syncEnv = { ...process.env, MDN_CRM_SYNC_TOKEN: crmToken };
