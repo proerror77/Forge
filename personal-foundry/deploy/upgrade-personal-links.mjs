@@ -121,17 +121,19 @@ export function validateUpgrade(previous, candidate) {
 }
 
 export function scriptFiles(upgrade) {
-  const name = 'wechat-window.mjs';
+  const dependencies = ['wechat-window.mjs', 'wechat-action-review.mjs'];
   const scripts = [
-    { name, from: fileURLToPath(new URL('../sync/' + name, import.meta.url)), to: join(home, 'runtime/sync', name),
-      allowNew: true },
+    ...dependencies.map(name => ({
+      name, from: fileURLToPath(new URL('../sync/' + name, import.meta.url)),
+      to: join(home, 'runtime/sync', name), allowNew: true,
+    })),
     { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
   ];
   if (!upgrade.patch) scripts.push({ name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile });
   return scripts;
 }
 
-export function makeTarget(current, next, heads, syncHash, windowHash, reconcileHash) {
+export function makeTarget(current, next, heads, syncHash, windowHash, reconcileHash, reviewHash) {
   const out = structuredClone(current);
   const sol = out.solutions.find(s => s.ontology === ontology);
   const upgrade = supportedUpgrade(sol.version, next.version);
@@ -154,8 +156,9 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
   out.name = upgrade.patch ? 'PersonalLife 1.6.1 · task queries and WeChat coverage' :
     'PersonalLife 1.6 · execution evidence and participants';
-  assert(syncHash && windowHash && (upgrade.patch || reconcileHash), 'Missing sync script digest');
+  assert(syncHash && windowHash && reviewHash && (upgrade.patch || reconcileHash), 'Missing sync script digest');
   out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash + '. WeChat window SHA256 ' + windowHash +
+    '. WeChat action review SHA256 ' + reviewHash +
     (upgrade.patch ? '' : '. WeChat personal writer SHA256 ' + reconcileHash) +
     '. Business acceptance recorded separately.';
   delete out.baselineDigest;
@@ -585,12 +588,13 @@ async function run(args) {
     const scripts = changes.slice(files.length);
     const sync = scripts.find(c => c.to === syncFile).after;
     const wechatWindow = scripts.find(c => c.name === 'wechat-window.mjs').after;
-    const hashes = { sync, wechatWindow };
+    const wechatActionReview = scripts.find(c => c.name === 'wechat-action-review.mjs').after;
+    const hashes = { sync, wechatWindow, wechatActionReview };
     if (!upgrade.patch) hashes.reconcile = scripts.find(c => c.to === reconcileFile).after;
     for (const c of scripts) exec(process.execPath, ['--check', c.from]);
     const flows = await heads(db);
     await blockers(db);
-    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, wechatWindow, hashes.reconcile));
+    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, wechatWindow, hashes.reconcile, wechatActionReview));
     const check = await hub('/check', { baseline: target });
     assert(check.ok, 'Hub check: ' + check.findings.map(f => f.code).join(','));
     const plan = await hub('/plan', { currentBaseline: current, targetBaseline: target });
