@@ -1,3 +1,8 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+
 // 这里只定位尚待核实的原文，不返回可写对象。每条线索只引用一段 Evidence。
 const SELF = /^(?:我|sonic)$/i;
 const UNCERTAIN = /[?？]|(?:如果|假如|要是|要不要|不去|没去|沒去|取消|昨天|刚刚|剛剛|以前|已经|已經|他说|她说|他說|她說|转发|轉發)|\b(?:if|not|had|yesterday|said|cancelled|canceled)\b/i;
@@ -206,4 +211,131 @@ export function appendWechatReview(extraction, chunk, review) {
     }
     extraction.review.push({ ...row, sourceNos: row.sourceNos.map(n => n - offsets.get(row.evidenceId)) });
   }
+}
+
+// Immutable local receipts. A separate resolution marker survives replays of
+// an old Evidence. No model text or user-entered notes belong in this store.
+const SOURCE_REASONS = new Map([
+  ['tasks', new Set(['discussion_proposal', 'unaccepted_request'])],
+  ['decisions', new Set(['unresolved_matter'])],
+  ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply'])],
+  ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
+    'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time'])],
+]);
+const ID = /^[a-f0-9]{64}$/;
+const QUEUE = 'wechat-review-queue';
+const invalid = () => new Error('Invalid private WeChat review record');
+
+function reviewRecord(row) {
+  const { kind, reason, evidenceId, sourceNos, origin, startAt, endAt } = row;
+  const reasons = origin === 'source' ? SOURCE_REASONS : origin === 'model' ? REVIEW_REASONS : null;
+  if (!reasons?.get(kind)?.has(reason) || typeof evidenceId !== 'string' ||
+      !/^[a-zA-Z0-9._:-]{1,180}$/.test(evidenceId) ||
+      !Array.isArray(sourceNos) || !sourceNos.length || sourceNos.length > 4096 ||
+      sourceNos.some(n => !Number.isSafeInteger(n) || n < 1) ||
+      new Set(sourceNos).size !== sourceNos.length) throw invalid();
+  const fields = { kind, reason, origin, evidenceId, sourceNos: [...sourceNos].sort((a, b) => a - b) };
+  if (startAt !== undefined || endAt !== undefined) {
+    const valid = v => typeof v === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+08:00$/.test(v);
+    if (reason !== 'tentative_class_window' || !valid(startAt) || !valid(endAt) ||
+        !(Date.parse(endAt) > Date.parse(startAt))) throw invalid();
+    Object.assign(fields, { startAt, endAt });
+  }
+  const id = createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+  return { id, ...fields };
+}
+
+async function queueDirectory(stateDir, create) {
+  const dir = join(stateDir, QUEUE);
+  if (create) await mkdir(dir, { recursive: true, mode: 0o700 });
+  let stat;
+  try { stat = await lstat(dir); } catch (err) {
+    if (!create && err.code === 'ENOENT') return null;
+    throw err;
+  }
+  if (!stat.isDirectory() || (stat.mode & 0o077)) throw invalid();
+  return dir;
+}
+
+async function syncDir(dir) {
+  const handle = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY);
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+
+async function readRecord(path, id, resolved = false) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 128 * 1024 || (stat.mode & 0o077)) throw invalid();
+    const data = JSON.parse(await file.readFile('utf8'));
+    const record = resolved ? { id, resolvedAt: data.resolvedAt } : { ...reviewRecord(data), createdAt: data.createdAt };
+    const ts = resolved ? record.resolvedAt : record.createdAt;
+    if (record.id !== id || typeof ts !== 'string' || new Date(ts).toISOString() !== ts ||
+        JSON.stringify(record) !== JSON.stringify(data)) throw invalid();
+    return record;
+  } catch {
+    // JSON parser errors can include fragments of malformed input.
+    throw invalid();
+  } finally { await file.close(); }
+}
+
+// A hard link publishes the complete, fsynced file only if the target is
+// absent. Concurrent writers never replace one another or need a stale lock.
+async function publish(dir, record, resolved = false) {
+  const path = join(dir, record.id + (resolved ? '.done' : '.json'));
+  const tmp = join(dir, '.' + randomUUID() + '.tmp');
+  const handle = await open(tmp, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(record));
+      await handle.sync();
+    } finally { await handle.close(); }
+    try { await link(tmp, path); } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      await readRecord(path, record.id, resolved);
+      return false;
+    }
+    return true;
+  } finally { await unlink(tmp); }
+}
+
+export async function persistWechatReviewQueue(stateDir, rows) {
+  const records = rows.map(reviewRecord);
+  if (!records.length) return { added: 0, duplicates: 0 };
+  const dir = await queueDirectory(stateDir, true);
+  let added = 0;
+  for (const record of records) {
+    if (await publish(dir, { ...record, createdAt: new Date().toISOString() })) added++;
+  }
+  await syncDir(dir);
+  await syncDir(stateDir);
+  return { added, duplicates: rows.length - added };
+}
+
+export async function listPendingWechatReviews(stateDir) {
+  const dir = await queueDirectory(stateDir, false);
+  if (!dir) return [];
+  const pending = [];
+  for (const name of await readdir(dir)) {
+    if (!name.endsWith('.json')) continue;
+    const id = name.slice(0, -5);
+    if (!ID.test(id)) throw invalid();
+    const record = await readRecord(join(dir, name), id);
+    try { await readRecord(join(dir, id + '.done'), id, true); } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+      pending.push(record);
+    }
+  }
+  return pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+}
+
+// Explicit local acknowledgement only. This never dispatches an action.
+export async function resolveWechatReview(stateDir, id) {
+  if (typeof id !== 'string' || !ID.test(id)) throw invalid();
+  const dir = await queueDirectory(stateDir, false);
+  if (!dir) throw invalid();
+  await readRecord(join(dir, id + '.json'), id);
+  const changed = await publish(dir, { id, resolvedAt: new Date().toISOString() }, true);
+  await syncDir(dir);
+  return changed;
 }

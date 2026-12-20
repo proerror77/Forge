@@ -14,7 +14,7 @@ const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
 import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
-import { appendWechatReview, collectWechatReview } from './wechat-action-review.mjs';
+import { appendWechatReview, collectWechatReview, persistWechatReviewQueue } from './wechat-action-review.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -5434,6 +5434,9 @@ async function main() {
 
   const receiptDir = join(opts.personalHomeDir, 'state');
   await mkdir(receiptDir, { recursive: true, mode: 0o700 });
+  // Only a successful apply reaches this point. A queue failure must leave
+  // last-sync (including its previous checkpoint) intact for a safe retry.
+  extraction.reviewQueue = await persistWechatReviewQueue(receiptDir, extraction.review);
   const tmpFile = join(receiptDir, `last-sync.json.tmp.${process.pid}`);
   const finalFile = join(receiptDir, 'last-sync.json');
   const checkpoint = confirmedWindow(wechat, extractedIds, validEvidenceIds, validInteractionIds)
