@@ -235,7 +235,9 @@ function backup(dir) {
   const sqlite = join(dir, 'fleet.sqlite');
   assert(!sqlite.includes("'"));
   exec('sqlite3', ['-readonly', join(root, 'state/fleet.sqlite'), ".backup '" + sqlite + "'"]);
-  assert.equal(exec('sqlite3', ['-readonly', sqlite, 'PRAGMA quick_check']).trim(), 'ok');
+  // SQLite's completed .backup is standalone. A read-only WAL open would
+  // otherwise require sidecars that do not exist on a fresh snapshot.
+  assert.equal(exec('sqlite3', ['-readonly', 'file:' + sqlite + '?immutable=1', 'PRAGMA quick_check']).trim(), 'ok');
   return { schema, dump: checksum(dump), fleet: checksum(sqlite) };
 }
 
