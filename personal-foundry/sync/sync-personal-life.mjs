@@ -4547,6 +4547,21 @@ export async function persistNewWechatReviews(stateDir, extraction, offset = 0) 
   return end;
 }
 
+// A failed model pass cannot confirm a segment. Keep only local source
+// pointers for the same eligible DM Evidence, without accepting model output.
+export function appendSyncChunkReview(extraction, chunk, result) {
+  if (result?.batch) {
+    if (result.review?.length) appendWechatReview(extraction, chunk, result.review);
+    return;
+  }
+  for (const unit of chunk) {
+    if (unit.kind !== 'wechat_thread' || unit.isGroup !== false ||
+        !unit._evidenceId || !unit._interactionId || typeof unit.transcript !== 'string' ||
+        chunk.filter(other => other._evidenceId === unit._evidenceId).length !== 1) continue;
+    appendWechatReview(extraction, [unit], collectWechatReview([unit], []));
+  }
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
   const nowDate = new Date();
@@ -4621,7 +4636,7 @@ async function main() {
   };
   const taskObservations = new Map();
   const batchContacts = new Map();
-  if (opts.classifier === 'llm' && llmConfig.apiKey) {
+  if (opts.classifier === 'llm') {
     const sourceUnits = [
       ...(wechat.threads ?? []).filter(t =>
         pipelineRows.evidences.some(e => e.id === t._evidenceId) &&
@@ -4679,11 +4694,13 @@ async function main() {
     for (let i = 0; i < chunks.length; i += 2) {
       const pair = chunks.slice(i, i + 2);
       const results = await Promise.all(
-        pair.map(chunk =>
-          extractPersonalChunk(recallContext, chunk, llmConfig).catch(() => null),
+        pair.map(chunk => llmConfig.apiKey
+          ? extractPersonalChunk(recallContext, chunk, llmConfig).catch(() => null)
+          : null,
         ),
       );
       for (const [index, result] of results.entries()) {
+        appendSyncChunkReview(extraction, pair[index], result);
         if (!result) continue;
         for (const { reason } of result.held) extraction.held[reason] = (extraction.held[reason] ?? 0) + 1;
         extraction.unverifiedActionLabels += (result.auditRows ?? []).filter(row =>
@@ -4691,7 +4708,6 @@ async function main() {
         const r = result.batch;
         if (!r) continue;
         extraction.evidenceAudit.push(...summarizeWechatEvidence(pair[index], result));
-        if (result.review?.length) appendWechatReview(extraction, pair[index], result.review);
         for (const id of result.confirmed) extractedIds.add(id);
         if (result.declarations) declarations.set(r, result.declarations);
         extractedBatches.push(r);
