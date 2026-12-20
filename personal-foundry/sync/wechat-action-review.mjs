@@ -218,9 +218,9 @@ export function appendWechatReview(extraction, chunk, review) {
 const SOURCE_REASONS = new Map([
   ['tasks', new Set(['discussion_proposal', 'unaccepted_request'])],
   ['decisions', new Set(['unresolved_matter'])],
-  ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply'])],
+  ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
   ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
-    'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time'])],
+    'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer'])],
 ]);
 const ID = /^[a-f0-9]{64}$/;
 const QUEUE = 'wechat-review-queue';

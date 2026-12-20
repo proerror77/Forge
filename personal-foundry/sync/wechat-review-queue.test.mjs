@@ -81,3 +81,34 @@ test('symlink queues and corrupt resolution markers fail closed', async t => {
   await assert.rejects(list(dir));
   await assert.rejects(resolve(dir, first.id));
 });
+
+test('unbound or self-referencing peers leave private segment-local action pointers before checkpointing', async t => {
+  const { actionPeerOrReview } = await import('./sync-personal-life.mjs');
+  const { dir } = await fixture(t);
+  const self = { type: 'Person', id: 'person-self' };
+  const verified = { type: 'Person', id: 'peer' };
+  const observations = new Map([['a', 'one\ntwo'], ['b', 'three\nfour']]);
+  const row = { evidenceId: 'b', sourceNos: [3, 4] };
+  const extraction = { review: [] };
+  for (const kind of ['commitments', 'events']) {
+    const resolvePeer = (peer, target) => actionPeerOrReview(kind, row, 'private-alias', (key, evidenceId) => {
+      assert.equal(key, 'private-alias');
+      assert.equal(evidenceId, 'b');
+      return peer;
+    }, self, observations, target);
+    const count = extraction.review.length;
+    assert.equal(resolvePeer(verified, extraction), verified);
+    assert.equal(resolvePeer(undefined, null), undefined);
+    assert.equal(extraction.review.length, count);
+    for (const peer of [undefined, self]) {
+      assert.equal(resolvePeer(peer, extraction), undefined);
+      assert.deepEqual(extraction.review.at(-1), {
+        kind, reason: 'unresolved_peer', origin: 'source', evidenceId: 'b', sourceNos: [1, 2],
+      });
+    }
+  }
+  assert.deepEqual(await save(dir, extraction.review), { added: 2, duplicates: 2 });
+  const pending = await list(dir);
+  assert.deepEqual(pending.map(item => item.kind).sort(), ['commitments', 'events']);
+  assert.equal(JSON.stringify(pending).includes('private-alias'), false);
+});

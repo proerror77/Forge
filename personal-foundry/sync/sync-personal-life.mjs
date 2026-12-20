@@ -3640,6 +3640,21 @@ export function decisionMatterOrReview(decision, resolve, observations, extracti
   return undefined;
 }
 
+// A valid action can still lack a verified peer after identity resolution.
+// Keep the pointer before the sync advances its checkpoint, never the alias.
+export function actionPeerOrReview(kind, row, key, resolve, selfRef, observations, extraction) {
+  const peer = resolve(key, row.evidenceId);
+  if (peer?.id && peer.id !== selfRef.id) return peer;
+  if (extraction) {
+    const chunk = Array.from(observations, ([_evidenceId, transcript]) => ({ _evidenceId, transcript }));
+    appendWechatReview(extraction, chunk, [{
+      kind, reason: 'unresolved_peer', origin: 'source',
+      evidenceId: row.evidenceId, sourceNos: row.sourceNos,
+    }]);
+  }
+  return undefined;
+}
+
 export function createBatchReferences(batch, recall = {}) {
   const people = batchIndex(batch.people, recall.people, recall.personNames);
   return {
@@ -5177,8 +5192,9 @@ async function main() {
     // 5. Bidirectional Commitments (cross-chunk person/matter resolution + graph-aware accessScope)
     for (const c of batch.commitments ?? []) {
       if (!observations?.has(c.evidenceId) || !validEvidenceIds.has(c.evidenceId)) continue;
-      const counterRef = resolvePersonRef(c.counterpartyPersonKey, c.evidenceId);
-      if (!counterRef || counterRef.id === selfRef.id) continue;
+      const counterRef = actionPeerOrReview('commitments', c, c.counterpartyPersonKey,
+        resolvePersonRef, selfRef, observations, isWechat ? extraction : null);
+      if (!counterRef) continue;
       const cTitle = desensitize(c.title, 160);
       const deliverable = desensitize(c.deliverable, 600);
       if (!cTitle || !deliverable || /^\[(?:公司|company)\]/i.test(cTitle)) continue;
@@ -5234,7 +5250,8 @@ async function main() {
     for (const ev of batch.events ?? []) {
       if (ev.evidenceId && (!observations?.has(ev.evidenceId) || !validEvidenceIds.has(ev.evidenceId))) continue;
       const participantKeys = ev.participantPersonKeys ?? [];
-      if (isWechat && participantKeys.some(key => !resolvePersonRef(key, ev.evidenceId))) continue;
+      if (isWechat && participantKeys.some(key =>
+        !actionPeerOrReview('events', ev, key, resolvePersonRef, selfRef, observations, extraction))) continue;
       const evTitle = desensitize(ev.title, 160);
       if (!evTitle || /^\[(?:公司|company)\]/i.test(evTitle)) continue;
       if (
