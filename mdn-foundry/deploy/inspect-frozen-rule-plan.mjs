@@ -15,6 +15,16 @@ const actions = new Map([
 ]);
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+// Accept only the original watch and the page-role migration. Pin the exact
+// preimage so rollback cannot silently switch between the two histories.
+function legacySeoWatch(input) {
+  const properties = ['indexStatus', 'canonicalOk'];
+  if (input?.watch?.[0]?.properties?.length === 3) properties.push('pageRole');
+  const expected = { watch: [{ path: [], properties }], includeAdded: false };
+  assert.deepEqual(input, expected);
+  return expected;
+}
+
 export function candidateFor(rule) {
   assert.equal(rule.enabled, false, 'rule must be frozen');
   const { name, body } = rule;
@@ -29,7 +39,7 @@ export function candidateFor(rule) {
   }
   if (name === 'rule-seo-index-regression') {
     assert.deepEqual(body.query, { type: 'WebPage', where: {} });
-    assert.deepEqual(body.onModified, { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false });
+    legacySeoWatch(body.onModified);
     change.onModified = structuredClone(SEO_GEO_AUTOMATE_RULES.find(r => r.name === name).onModified);
   }
   return change;
@@ -127,12 +137,12 @@ export function reviewFrozenMigration({ owner, release, rule, workflow, matchesD
   const after = { ...target, workflow: workflow.id, query: { where: {}, ...query } };
   const field = evidence ? 'query' : 'onModified';
   const before = { ...after, [field]: evidence ? { type: 'Evidence', where: {} }
-    : { watch: [{ path: [], properties: ['indexStatus', 'canonicalOk'] }], includeAdded: false } };
+    : legacySeoWatch(rollbackOf ? rollbackOf.before : definition.onModified) };
   assert.deepEqual(definition, rollbackOf ? after : before);
   const plan = {
     name: rule.name, release, ruleId: rule.id, priorRevision: rollbackOf ? revision - 1 : revision,
     field, before: before[field], after: after[field],
-    preserved: hash([frozen, id, inputRevision, enabled, matchesDigest, workflow]),
+    preserved: hash([frozen, id, inputRevision, enabled, matchesDigest, workflow, ...(evidence ? [] : [before[field]])]),
     dispatchAllowed: false,
   };
   if (rollbackOf) {

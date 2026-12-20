@@ -241,6 +241,18 @@ export const seoGeoObjectTypes = [
         required: false,
         renderHints: { group: 'seo' },
       },
+      htmlSignalsMeasured: {
+        description: '本次 HTTP 观测是否可核验 HTML 标签。为 false 时 canonicalOk、hreflangOk 的历史编辑不可作为当前结论',
+        schema: { type: 'boolean' },
+        required: false,
+        renderHints: { group: 'seo' },
+      },
+      httpObservedAt: {
+        description: '最近一次确认当前 HTTP 状态变化的直接 GET 时间，独立于 GSC 抓取时间',
+        schema: { type: 'string', format: 'date-time' },
+        required: false,
+        renderHints: { group: 'seo' },
+      },
       httpStatus: {
         description: '最近一次 HTTP 巡检状态码',
         schema: { type: 'integer', minimum: 100, maximum: 599 },
@@ -1035,6 +1047,8 @@ export const seoGeoDataSources = [
       canonicalOk: 'canonicalOk',
       hreflangOk: 'hreflangOk',
       httpStatus: 'httpStatus',
+      httpObservedAt: 'httpObservedAt',
+      htmlSignalsMeasured: 'htmlSignalsMeasured',
       dataScope: 'dataScope',
       httpLatencyMs: 'http_latency_ms',
       sourceSystem: 'sourceSystem',
@@ -1726,6 +1740,14 @@ function queryFn(apiName, description, properties = {}) {
 }
 
 export const seoGeoFunctionTypes = [
+  {
+    apiName: 'VerifyRegisteredWebPageCrawl',
+    description: '核验已登记站点的直连 HTTP 观测，阻断过期、冒名、未测和非法恢复',
+    parameters: { type: 'object', additionalProperties: true },
+    returns: { type: 'object', additionalProperties: true },
+    typeClasses: [{ kind: 'function-kind', name: 'pipeline-transform' }],
+    renderHints: { category: 'ingestion' },
+  },
   // Action handlers
   mutationFn('RegisterWebPage', '登记官网规范页面与初始 TSP 引用', registerWebPageParams, 'WebPage'),
   mutationFn('RegisterBuyerIntentCluster', '登记买家意图词簇与唯一主承接页链接', registerBuyerIntentClusterParams, 'BuyerIntentCluster'),
