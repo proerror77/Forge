@@ -16,6 +16,13 @@ function check(kind, text, expected, props = {}, speaker = '我') {
   }, [{ kind: 'wechat_thread', _contactIdentityId: 'c', _evidenceId: 'e', _interactionId: 'i',
     transcript: `[${at}] ${speaker}: ${text}\n[${at}] 甲: 文件清单在这里` }], { existingActiveEvents: [{ id: 'evt' }] });
   if (promise && !expected) assert.equal(result.held[0].reason, 'ungrounded_action');
+  // The fixture deliberately lacks target details. Distinguish passing the
+  // language check from permission to mutate an existing calendar entry.
+  if (kind === 'events' && props.operation) {
+    assert.equal(result.batch.events.length, 0);
+    assert.equal(result.held[0].reason, expected ? 'unverified_event_target' : 'ungrounded_action', text);
+    return;
+  }
   assert.equal(result.batch[kind].length, Number(expected), text);
   assert.equal(result.auditRows[0].reason === 'grounded_action', expected, text);
 }
@@ -23,7 +30,7 @@ function check(kind, text, expected, props = {}, speaker = '我') {
 test('a matched event is never enough to authorize an unconfirmed cancellation', () => {
   const cancel = { operation: 'cancel', matchedExistingEventId: 'evt' };
   for (const text of [
-    '禁止取消明天的课', '不能取消', '无法取消', '取消失败', '我打算取消明天的课', '我试着取消了但失败了',
+    '别取消了', '取消了又恢复了', '禁止取消明天的课', '不能取消', '无法取消', '取消失败', '我打算取消明天的课', '我试着取消了但失败了',
     '我取消明天的课还没成功', '明天的课尚未确定是否取消', '课程取消申请已提交', '明天的课取消了吧',
     '我没取消明天的课', '我取消不了明天的课', '我不取消了', 'I cannot cancel it.', "I didn't cancel it.",
     'I will cancel tomorrow.', 'It was almost cancelled.', 'Cancellation failed.', 'It is not cancelled.',

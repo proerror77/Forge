@@ -3815,7 +3815,7 @@ const MOVE = /改期|改到|改为|改為|推迟到|\breschedul(?:e|ed|ing)\b/i;
 // A change verb alone can describe an application, failed attempt or proposal.
 // Keep direct declarations ("我取消明天的课", "我们改到明天七点见")
 // alongside completed changes; forbid tentative or negated modifiers first.
-const EVENT_DOUBT = /禁止|不|没|沒|未|无法|無法|失败|失敗|打算|考虑|考慮|计划|計劃|准备|準備|拟|擬|想|尝试|嘗試|试着|試著|申请|申請|正在|是否|待定|待确认|待確認|待批准|吧[。!！\s]*$|\b(?:cannot|\w+n['’]t|unable|fail(?:ed|s|ure)?|forbidden|prohibited|pending|unconfirmed|tentative(?:ly)?|almost|tried|trying|attempted|considering|yet to|to be|should|may|will)\b/i;
+const EVENT_DOUBT = /别取消|別取消|恢复|恢復|照旧|照舊|撤回|禁止|不|没|沒|未|无法|無法|失败|失敗|打算|考虑|考慮|计划|計劃|准备|準備|拟|擬|想|尝试|嘗試|试着|試著|申请|申請|正在|是否|待定|待确认|待確認|待批准|吧[。!！\s]*$|\b(?:cannot|\w+n['’]t|unable|fail(?:ed|s|ure)?|forbidden|prohibited|pending|unconfirmed|tentative(?:ly)?|almost|tried|trying|attempted|considering|yet to|to be|should|may|will)\b/i;
 const CANCELLED = /已(?:经|經)?取消|取消(?:了|成功|完毕|完畢)|\bcancell?ed\b/i;
 const MOVED = /(?:已(?:经|經)?|确认|確認)(?:改期|改到|改为|改為|推迟到)|改期了|^(?:我|我们|我們|咱们|咱們)(?:改到|改为|改為|推迟到)|\brescheduled\b/i;
 const MEET = /^(?:今天|今晚|明天|明早|明晚|后天|後天|(?:周|週|星期)[一二三四五六日天])(?:上午|下午|晚上|早上)?(?:[一二三四五六七八九十两兩\d]+[点點]半?|\d{1,2}:\d\d)[\p{L}\d]{1,16}(?:碰头|碰頭|见面|見面)[。!！\s]*$/u;
@@ -3848,6 +3848,29 @@ function wechatSource(line) {
 function hasWechatActionQuote(quote) {
   const words = quote.normalize('NFKC').replace(/[^\p{L}\p{N}]/gu, '');
   return [...words].length >= 2 && !/^(?:我|我们|明天|今天|后天|必须|要|需要|会|提醒我|记得|i|we|will|must|need|to|tomorrow|today)+$/iu.test(words);
+}
+
+// Existing-event mutations also affect preparation tasks. Require the original
+// slot and title together, never a model-supplied ID or title by itself.
+function verifiedWechatEventChange(row, text, events) {
+  const stamp = value => value && formatBeijingIso(value)?.slice(0, 16).replace('T', ' ');
+  const matches = events.filter(ev => {
+    const title = ev.title?.normalize('NFKC').trim();
+    return title && text.includes(title);
+  });
+  if (matches.length !== 1 || matches[0].id !== row.matchedExistingEventId) return false;
+  const original = matches[0];
+  const start = stamp(original.window?.startAt);
+  if (!start) return false;
+  const subject = start + ' ' + original.title.normalize('NFKC').trim();
+  const line = text.replace(/[。!！.]$/u, '').trim();
+  if (row.operation === 'cancel') {
+    return line === subject + '已取消' || line === '我已取消' + subject || line === subject + '取消了';
+  }
+  const next = stamp(row.startAt);
+  const end = stamp(row.endAt);
+  return Boolean(next && end && next !== start && next < end &&
+    line === subject + '已改到' + next + '至' + end);
 }
 
 function wechatActionAnchor(kind, row, message) {
@@ -3998,6 +4021,10 @@ export function validateWechatExtraction(result, observations, context = {}) {
       if (kind === 'tasks' && !candidates.length) return hold('wrong_task_line');
       const grounded = candidates.filter(n => wechatActionAnchor(kind, row, lines[n - 1].message));
       if (!grounded.length) return hold('ungrounded_action');
+      if (kind === 'events' && ['cancel', 'reschedule'].includes(row.operation)) {
+        if (grounded.length !== 1 || !verifiedWechatEventChange(row,
+          lines[grounded[0] - 1].message.text, context.existingActiveEvents)) return hold('unverified_event_target');
+      }
       anchors.set(row, grounded);
     }
     return true;

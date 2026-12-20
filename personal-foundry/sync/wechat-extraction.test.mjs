@@ -150,7 +150,10 @@ function verifyOne(kind, text, speaker, overrides = {}) {
     r.people.push({ key: 'peer', contactIdentityId: 'c', sourceNos: [2] });
   }
   return validateWechatExtraction(r, [{ ...first, transcript }], {
-    existingActiveEvents: [{ id: 'evt1' }, { id: 'evt2' }],
+    existingActiveEvents: [
+      { id: 'evt1', title: '游泳课', window: { startAt: at } },
+      { id: 'evt2', title: '牙医复诊', window: { startAt: at } },
+    ],
   });
 }
 
@@ -180,8 +183,10 @@ test('action-specific evidence gates preserve explicit first-person obligations 
     ['tasks', 'I need to pick up the prescription', 'Sonic'],
     ['events', '已订好了明天的游泳课', '我'],
     ['events', 'We booked dinner tomorrow at 7pm.', '甲'],
-    ['events', '我取消明天的课程', '我', { operation: 'cancel', matchedExistingEventId: 'evt1' }],
-    ['events', '我们改到明天七点见', '甲', { operation: 'reschedule', matchedExistingEventId: 'evt2' }],
+    ['events', '我已取消2026-12-18 10:30 游泳课', '我', { operation: 'cancel', matchedExistingEventId: 'evt1' }],
+    ['events', '2026-12-18 10:30 牙医复诊已改到2026-12-19 09:00至2026-12-19 10:00', '我',
+      { operation: 'reschedule', matchedExistingEventId: 'evt2',
+        startAt: '2026-12-19T09:00:00+08:00', endAt: '2026-12-19T10:00:00+08:00' }],
   ]) {
     const checked = verifyOne(kind, text, speaker, props);
     assert.equal(checked.batch[kind].length, 1, text);
@@ -348,5 +353,12 @@ test('only successfully bound, unique WeChat Evidence can authorize the resolved
   assert.equal(refs.resolveWechatPeer('alias', { id: 'foreign' }), undefined);
   for (const key of ['known', 'unbound', '甲', ['alias']]) {
     assert.equal(refs.resolveWechatPeer(key, peer), undefined);
+  }
+});
+
+test('a valid event ID cannot redirect a cancellation to another title or time', () => {
+  for (const text of ['我已取消明天的订单', '我已取消2026-12-18 10:30 游泳课', '我已取消2026-12-19 10:30 牙医复诊']) {
+    const result = verifyOne('events', text, '我', { operation: 'cancel', matchedExistingEventId: 'evt2' });
+    assert.equal(result.held[0].reason, 'unverified_event_target');
   }
 });
