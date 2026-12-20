@@ -36,6 +36,55 @@ function classWindow(row, match) {
   return { startAt, endAt };
 }
 
+const REMIND = /(?:^|[,。]\s*)(?:你|请|請|记得|記得)(?:要|帮我|幫我|记得|記得)?(?:提醒我|点我一下|點我一下|叫我一声|叫我一聲)[。.!！\s]*$/u;
+const WEEKDAY = /(?:周|週|星期|礼拜|禮拜)([一二三四五六日天])/u;
+const CLOCK = /(?:^|\s)((?:[01]\d|2[0-3])[0-5]\d)$/;
+const REPORTED = /如果|假如|想要|可能|打算|还没|還沒|没有|沒有|取消失败|取消失敗|别|別|不再|不用|不要|[?？]|\b(?:if|not|never)\b/i;
+
+// These conversational cues need human interpretation. Keep the two sides of
+// each exchange together, without inventing an owner, target or calendar slot.
+function conversationCues(row, history, lead) {
+  const { text, self, n } = row;
+  if (INDIRECT.test(text) || WORK.test(text) || REPORTED.test(text)) return;
+  const prev = history.at(-1);
+  if (!self) {
+    if (prev?.self && REMIND.test(prev.text) && !UNCERTAIN.test(prev.text) &&
+        (ACK.test(text) || /^嗯[。!！]?$/.test(text)))
+      lead('commitments', 'peer_reminder_reply', [prev.n, n]);
+    if (/(?:^|[。!！,]\s*)(?:机票|機票|航班|车票|車票)(?:已|已经|已經)?取消了?[。.!！\s]*$/.test(text))
+      lead('events', 'peer_cancellation_unmatched');
+    // The name alone does not distinguish a reservation from an order.
+    if (/^[\p{L}]{2,14}(?:订好|訂好|预订好|預訂好)了[。.!！\s]*$/u.test(text) &&
+        !/没|沒|不要|取消|失败|失敗|他|她|明天|今天|昨天/.test(text))
+      lead('events', 'peer_booking_unspecified');
+    return;
+  }
+  if (prev && !prev.self && /[?？吗嗎]$/.test(prev.text) && !WORK.test(prev.text) &&
+      /(?:我们|我們|咱们).{0,10}(?:这次|這次|下次|稍后|稍後|晚点|晚點|回头|回頭).{0,8}(?:讨论|討論|聊聊|商量)/.test(text))
+    lead('tasks', 'discussion_proposal', [prev.n, n]);
+
+  const time = CLOCK.exec(text)?.[1];
+  if (time && /^(?:ok(?:ay)?|好(?:的)?|那就)[\s,👌]*\d{4}$/iu.test(text) && prev && !prev.self &&
+      /(?:appointment|dinner|预约|預約|有约|有約|有事)/i.test(prev.text)) {
+    const offer = history.findLast(x => x.self && /(?:\bcall\b|通话|通話|电话|電話)/i.test(x.text) &&
+      CLOCK.test(x.text) && !INDIRECT.test(x.text) && !REPORTED.test(x.text));
+    const original = offer && CLOCK.exec(offer.text)[1];
+    if (original && original !== time) {
+      const hour = +original.slice(0, 2);
+      const busy = [...prev.text.matchAll(/\b(\d{1,2})(?::\d{2})?\s*(am|pm|点|點)/gi)];
+      if (busy.some(([, h, unit]) => (/pm/i.test(unit) ? +h % 12 + 12 : /am/i.test(unit) ? +h % 12 : +h) === hour))
+        lead('events', 'call_time_unconfirmed', [offer.n, prev.n, n]);
+    }
+  }
+
+  const day = WEEKDAY.exec(text)?.[1];
+  const wish = history.at(-2);
+  if (day && wish && !wish.self && /期待|盼着|盼著/.test(wish.text) && !REPORTED.test(wish.text) &&
+      WEEKDAY.exec(wish.text)?.[1] === day && prev.self && /^(?:me too|我也是|我也期待)[。.!！]*$/i.test(prev.text) &&
+      /有时[间間]|有時間|有空|腾出|騰出|见面|見面/.test(text) && !/\d|[点點]|没|沒|不去/.test(text))
+    lead('events', 'shared_day_without_time', [wish.n, prev.n, n]);
+}
+
 export function reviewWechatActions(observations) {
   const leads = [];
   let n = 0;
@@ -47,15 +96,21 @@ export function reviewWechatActions(observations) {
       continue;
     }
     let plan, boundary;
+    const history = [];
     for (const line of lines) {
       const row = parse(line, ++n);
       if (!row) {
         plan = boundary = null;
+        history.length = 0;
         continue;
       }
       const { text, self, speaker } = row;
       const lead = (kind, reason, sourceNos = [row.n], details = {}) =>
         leads.push({ kind, evidenceId, sourceNos, reason, ...details });
+      while (history.length && !close(history[0], row)) history.shift();
+      if (!self && history.some(x => !x.self && x.speaker !== speaker)) history.length = 0;
+      conversationCues(row, history, lead);
+      history.push(row);
       if (boundary && close(boundary, row) && self && ACK.test(text)) {
         lead('commitments', 'boundary_acknowledgment', [boundary.n, row.n]);
       }

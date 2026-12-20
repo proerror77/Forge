@@ -93,3 +93,31 @@ test('群聊、转述、他人活动和非白名单字段均不能混入待核�
     [{ ...ok, origin: 'model' }]);
   assert.deepEqual(collectWechatReview(chunk, 'no'), []);
 });
+
+test('跨行线索保留双方依据，不能单凭一条短回复指派任务', () => {
+  const samples = [
+    ['peer_reminder_reply', ['我: 下回出发,请提醒我', '甲: 嗯']],
+    ['discussion_proposal', ['甲: 能换个地方吗', '我: 我们下次一起商量']],
+    ['call_time_unconfirmed', ['我: Maybe call at 1300', '甲: I have an appointment at 1pm', '我: OK 1345']],
+    ['shared_day_without_time', ['甲: 期待星期五', '我: 我也是', '我: 周五就有空了']],
+  ];
+  for (const [reason, lines] of samples) {
+    const actual = reviewWechatActions([segment('x', ...lines)]);
+    assert.equal(actual.length, 1);
+    assert.equal(actual[0].reason, reason);
+    assert.deepEqual(actual[0].sourceNos, lines.map((_, i) => i + 1));
+    assert.equal(actual[0].startAt, undefined);
+    assert.deepEqual(reviewWechatActions([segment('x', ...lines.slice(0, -1)), segment('y', lines.at(-1))]), []);
+    assert.deepEqual(reviewWechatActions([{ ...segment('g', ...lines), isGroup: true }]), []);
+  }
+});
+
+test('对方取消或预订仅留线索，不推断本人责任、具体目标或时间', () => {
+  const r = reviewWechatActions([segment('x', '甲: 航班已取消。', '甲: 旅舍预订好了')]);
+  assert.deepEqual(r.map(x => x.reason), ['peer_cancellation_unmatched', 'peer_booking_unspecified']);
+  assert.ok(r.every(x => x.kind === 'events' && !x.startAt));
+  assert.deepEqual(reviewWechatActions([segment('z', '甲: 机票取消失败', '甲: 客房没订好了',
+    '甲: 机票取消了吗', '我: 航班取消了', '甲: 如果订好了', '甲: 嗯', '我: 这次不去',
+    '我: Call at 1300', '甲: I have dinner at 8pm', '我: Okay 1400',
+    '甲: 期待星期三', '我: Me too', '我: 周四有空')]), []);
+});
