@@ -248,6 +248,23 @@ async function heads(db, tx) {
     [owner, ontology], tx)).rows;
 }
 
+export async function lockPublication(db, catalog, tx, expectedRelease) {
+  const query = (sql, values = []) => db.query(sql, values, tx);
+  await query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
+  await query("SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'");
+  // Take the first snapshot while locking exactly the rows activation will move.
+  // New indexer claims use SKIP LOCKED. Never wait here for another publisher
+  // that already holds the advisory lock and may itself need these cursors.
+  await query(`SELECT 1 FROM ${db.schema}.semantic_index_cursors
+    WHERE ontology=$1 AND release=$2 ORDER BY owner, name FOR UPDATE NOWAIT`, [ontology, expectedRelease]);
+  const lock = await query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired',
+    [db.lockKey('publication', ontology)]);
+  assert.equal(lock.rows[0]?.acquired, true, 'Concurrent PersonalLife publication');
+  const live = await catalog.lockSolutionPublication(tx);
+  assert.equal(live.release, expectedRelease);
+  return live;
+}
+
 export async function blockers(db, tx) {
   const result = await db.query(`SELECT
     (SELECT count(*) FROM ${db.schema}.workflow_runs WHERE ontology=$1 AND state IN ('pending','working','failed','waiting-proposal')) +
@@ -430,11 +447,7 @@ async function run(args) {
       const capabilities = reverse ? old.assemble(pool) : caps;
       return pool.withOwner(owner, () => pool.transaction(async tx => {
         const query = (sql, values = []) => pool.query(sql, values, tx);
-        await query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
-        await query("SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'");
-        await query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [pool.lockKey('publication', ontology)]);
-        const live = await catalog.lockSolutionPublication(tx);
-        assert.equal(live.release, reverse ? release : active.release);
+        const live = await lockPublication(pool, catalog, tx, reverse ? release : active.release);
         await blockers(pool, tx);
         const access = await Access.load(pool, principal, tx);
         access.require(ontology, 'manage_definition', ontology);

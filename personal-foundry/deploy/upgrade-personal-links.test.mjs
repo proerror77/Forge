@@ -5,7 +5,7 @@ import { mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { amendedGrants, blockers, checkResidentConnections, inspectService, makeTarget,
-  inspectRecoveringService, ownsPublication, recoverBaseline, recoverPublication, restoreFiles, validatePlan, withApplyLock } from './upgrade-personal-links.mjs';
+  inspectRecoveringService, lockPublication, ownsPublication, recoverBaseline, recoverPublication, restoreFiles, validatePlan, withApplyLock } from './upgrade-personal-links.mjs';
 
 const personal = 'PersonalLife';
 const workflows = ['AutoCompletePastConfirmedEventWorkflow', 'ReportRetractedEvidenceImpactWorkflow', 'ExecuteApprovedExternalSyncWorkflow']
@@ -109,6 +109,41 @@ test('a start log cannot mask a restarted resident or an indexer without Postgre
     /Resident restarted/);
   assert.throws(() => checkResidentConnections(pids, live, (_, args) => args.includes('6') ? '' : connected()),
     /PostgreSQL unavailable: indexer/);
+});
+
+test('activation and rollback pin source cursors at the first snapshot before taking publication locks', async () => {
+  for (const source of ['old', 'new']) {
+    const tx = {};
+    const calls = [];
+    const db = { schema: '"test"', lockKey: (...parts) => parts.join('/'), async query(sql, args, client) {
+      assert.equal(client, tx);
+      calls.push([sql, args]);
+      return { rows: [{ acquired: true }] };
+    } };
+    const catalog = { async lockSolutionPublication(client) {
+      assert.equal(client, tx);
+      assert.equal(calls.length, 4);
+      return { release: source };
+    } };
+    assert.deepEqual(await lockPublication(db, catalog, tx, source), { release: source });
+    assert.match(calls[0][0], /^SET TRANSACTION ISOLATION LEVEL SERIALIZABLE$/);
+    assert.match(calls[1][0], /^SET LOCAL lock_timeout='4s'; SET LOCAL statement_timeout='45s'$/);
+    assert.match(calls[2][0], /^SELECT 1 FROM "test"\.semantic_index_cursors\s+WHERE ontology=\$1 AND release=\$2 ORDER BY owner, name FOR UPDATE NOWAIT$/);
+    assert.deepEqual(calls[2][1], [personal, source]);
+    assert.match(calls[3][0], /^SELECT pg_try_advisory_xact_lock/);
+    assert.deepEqual(calls[3][1], ['publication/PersonalLife']);
+  }
+});
+
+test('a busy cursor or competing publisher aborts before catalog mutation', async () => {
+  for (const busyCursor of [true, false]) {
+    const db = { schema: '"test"', lockKey: () => 'key', async query(sql) {
+      if (busyCursor && sql.includes('semantic_index_cursors')) throw new Error('cursor busy');
+      return { rows: [{ acquired: false }] };
+    } };
+    const catalog = { lockSolutionPublication() { assert.fail('unexpected catalog lock'); } };
+    await assert.rejects(lockPublication(db, catalog, {}, 'old'), busyCursor ? /cursor busy/ : /Concurrent PersonalLife/);
+  }
 });
 
 test('pending and leased external effects block publication, including in the existing transaction', async () => {
