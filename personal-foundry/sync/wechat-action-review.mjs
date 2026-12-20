@@ -145,6 +145,53 @@ function candidate(row) {
   return null;
 }
 
+// 二审直接读原行，不以首轮标签、候选或模型提案为前提。仅为明确的
+// 本人交付、对方请求，或双方相邻的选择与约时回复保留待核指针。
+const REMINDER_REQUEST = /^(?:你|[请請]你?)?(?:[记記]得|[别別]忘了)(?:明天|明早|明晚|今天|今晚|下次|到[时時]候)?(?:把|将|將).{1,24}(?:[发發]|寄|[带帶]|送|拿|[还還]|交)[给給]我[吧哦啊。!\s]*$/u;
+const FOLLOWUP = /^(?:好(?:的)?[,。]\s*)?(?:我(?:明天|明早|明晚|今晚|稍[后後]|等下|回[头頭]|晚[点點]|下次)(?:一定|[会會]|就)?|(?:明天|明早|明晚|今晚|稍[后後]|等下|回[头頭]|晚[点點]|下次)我(?:一定|[会會]|就)?|我(?:一定[会會]?|答[应應]你|[会會]))(?:(?:把|将|將).{1,24}(?:[发發]|寄|[带帶]|送|拿|[还還]|交)[给給]你|[给給]你(?:回[电電][话話]|打[电電][话話]|答[复覆]|回[复覆])|(?:再)?[联聯][系絡]你)[。!\s]*$/u;
+const CHOICE = /^(?:那)?你(?:想|要|打算|[准準][备備])?(?:[选選]|[订訂]|[买買]|住|去|坐|搭).{1,20}[还還]是.{1,20}[?吗嗎]$/u;
+const LEANING = /^(?:那)?我(?:更|比[较較])?(?:[倾傾]向|想[选選]|[暂暫][时時][选選])(?:于|於)?(?:第[一二][个個种種]|前者|[后後]者)[吧。!\s]*$/u;
+const INVITATION = /^(?:今天|今晚|明天|明早|明晚|[后後]天|[周週][一二三四五六日天]|星期[一二三四五六日天])(?:我[们們])?(?:要不要)?一起(?:打球|爬山|跑步|游泳|看[电電]影|喝茶|喝咖啡|吃[饭飯]|聚聚)[吗嗎么麼?吧]+$/u;
+const SLOT = /^(?:那|改到)?(?:上午|中午|下午|晚上|早上)?(?:[一二三四五六七八九十两兩]{1,2}[点點]半?|(?:[01]?\d|2[0-3])(?:[点點]半?|:[0-5]\d))(?:行|可以|方便|好)[吗嗎]?\??$/u;
+
+function eligibleForSweep(row) {
+  return row && unresolved(row.text) &&
+    !/合同|工作|同事|公司|[项項]目|[报報]价|如果|假如|要是|[没沒]有|[别別]人|[转轉]告|[说說]过|完成|[办辦]妥|[发發]完|不行|上次/u.test(row.text);
+}
+
+function reviewOmissions(rows, obs, leads) {
+  const evidenceId = obs._evidenceId;
+  if (obs.isGroup !== false || !obs.title || SELF.test(obs.title) ||
+      /@chatroom|@openim/i.test(obs.sessionKey ?? '') ||
+      rows.some(r => r && !r.self && r.speaker !== obs.title)) return;
+  const covered = new Set(leads.filter(r => r.evidenceId === evidenceId).flatMap(r => r.sourceNos));
+  for (const [i, row] of rows.entries()) {
+    if (!eligibleForSweep(row) || covered.has(row.n)) continue;
+    // 只用紧邻的明确撤回或完成反馈，不能用远处的“好了”消除待核。
+    const next = rows[i + 1];
+    if (next && close(row, next) &&
+        /^(?:算了|不用了|不必了|我已[经經](?:寄|[发發]|交|[带帶])了|[收拿]到了|取消吧)[。!\s]*$/u.test(next.text)) continue;
+    const add = (kind, reason, sourceNos = [row.n]) => {
+      leads.push({ kind, reason, evidenceId, sourceNos });
+      for (const n of sourceNos) covered.add(n);
+    };
+    if (!row.self) {
+      if (REMINDER_REQUEST.test(row.text)) add('tasks', 'unaccepted_request');
+      continue;
+    }
+    if (FOLLOWUP.test(row.text)) {
+      add('commitments', 'promised_followup');
+      continue;
+    }
+    const prev = rows[i - 1];
+    if (!eligibleForSweep(prev) || prev.self || covered.has(prev.n) || !close(prev, row)) continue;
+    if (CHOICE.test(prev.text) && LEANING.test(row.text))
+      add('decisions', 'tentative_selection', [prev.n, row.n]);
+    if (INVITATION.test(prev.text) && SLOT.test(row.text))
+      add('events', 'proposed_slot', [prev.n, row.n]);
+  }
+}
+
 // 二次按同一 Evidence 查漏。孤立的“发一下号码”不足以说明出行；即使有
 // 接送提议，也只引用原文而不纠正或猜测编号。无效行、换人、超时均切断上下文。
 function sweepOmissions(rows, evidenceId, leads) {
@@ -221,6 +268,7 @@ export function reviewWechatActions(observations) {
         lead('commitments', 'unclear_deliverable');
     }
     sweepOmissions(rows, evidenceId, leads);
+    reviewOmissions(rows, obs, leads);
   }
   return leads;
 }
@@ -310,11 +358,11 @@ export function appendWechatReview(extraction, chunk, review) {
 // an old Evidence. No model text or user-entered notes belong in this store.
 const SOURCE_REASONS = new Map([
   ['tasks', new Set(['discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
-  ['decisions', new Set(['unresolved_matter'])],
-  ['commitments', new Set(['unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
+  ['decisions', new Set(['unresolved_matter', 'tentative_selection'])],
+  ['commitments', new Set(['promised_followup', 'unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
   ['events', new Set(['tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
     'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
-    'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal',
+    'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal', 'proposed_slot',
     'absence_time_unclear', 'peer_attendance_unclear'])],
 ]);
 const ID = /^[a-f0-9]{64}$/;
