@@ -14,7 +14,7 @@ const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
 import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
-import { appendWechatReview, collectWechatReview, persistWechatReviewQueue } from './wechat-action-review.mjs';
+import { appendWechatReview, collectWechatReview, persistWechatReviewQueue, reviewRows } from './wechat-action-review.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
@@ -4373,11 +4373,10 @@ function reconcileWechatReview(chunk, checked, proposals) {
   const covered = new Set(review.flatMap(r => r.sourceNos));
   let n = 0;
   for (const obs of chunk) {
-    const direct = obs.isGroup === false && !/@chatroom|@openim/i.test(obs.sessionKey ?? '') &&
-      !WECHAT_SELF.test(obs.title ?? '');
-    for (const line of obs.transcript.split('\n')) {
+    const eligible = reviewRows(obs, n);
+    for (const [index, line] of obs.transcript.split('\n').entries()) {
       const { rawCategory } = checked.auditRows[n++];
-      if (!direct || !WECHAT_ACTION_LABELS.has(rawCategory) || grounded(n) || covered.has(n)) continue;
+      if (!eligible[index]?.self || !WECHAT_ACTION_LABELS.has(rawCategory) || grounded(n) || covered.has(n)) continue;
       const message = wechatSource(line);
       if (!message?.self || !/(?:Z|[+-]\d\d:\d\d)$/.test(message.at) ||
           !Number.isFinite(Date.parse(message.at))) continue;

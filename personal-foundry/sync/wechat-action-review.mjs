@@ -154,6 +154,24 @@ const LEANING = /^(?:那)?我(?:更|比[较較])?(?:[倾傾]向|想[选選]|[暂
 const INVITATION = /^(?:今天|今晚|明天|明早|明晚|[后後]天|[周週][一二三四五六日天]|星期[一二三四五六日天])(?:我[们們])?(?:要不要)?一起(?:打球|爬山|跑步|游泳|看[电電]影|喝茶|喝咖啡|吃[饭飯]|聚聚)[吗嗎么麼?吧]+$/u;
 const SLOT = /^(?:那|改到)?(?:上午|中午|下午|晚上|早上)?(?:[一二三四五六七八九十两兩]{1,2}[点點]半?|(?:[01]?\d|2[0-3])(?:[点點]半?|:[0-5]\d))(?:行|可以|方便|好)[吗嗎]?\??$/u;
 
+// 前一句可交代当前状况，但协助承诺必须有本人的明确延后时间和具体帮助动作。
+const LATER_HELP = /(?:^|[,。!;]\s*)(?:我(?:等一?下|待[会會][儿兒]?|稍[后後]|晚[点點]|一[会會][儿兒]?|回[头頭]|明天)(?:(?:忙|弄|吃|看|做)完[,\s]*我?)?|(?:等一?下|待[会會][儿兒]?|稍[后後]|晚[点點]|明天)我)(?:再|就|[会會])?[帮幫]你(?:看看|查查|[问問][问問]|看|查|[问問]|核[对對]|[确確][认認]|[处處]理|[检檢]查)(?:一下|一遍)?[吧哦啊。!\s]*$/u;
+const ACCOMPANY = /^(?:那|可能)?你(?:[们們])?(?:可能|也[许許]|恐怕|大概|[还還]是)?(?:要|得|需要|能不能|可不可以|方便|可以)(?:一起)?陪我(?:去|[来來]|走|回|到|[跑走]一趟)(?!不了|不成|[过過了]|年|上班|出差)/u;
+// “找”也可表示找物，仅接受指向人的联络指令。回应用于判断上下文，
+// 不把无行动内容的应答或中间解释当作另一条待办。
+const CONTACT_PERSON = /^(?:那|你|你去|麻[烦煩]你)?(?:找|[联聯][系絡])(?:一下)?(?:他|她|家人|朋友|[爸妈媽哥姐弟妹叔姨舅姑爷爺奶伯婶嬸]{1,3}|[老小][\p{Script=Han}]|\[(?:[亲親]友|家人|朋友|[联聯][系絡]人|人名)[\p{L}\d]{0,4}\])(?:吧|[问問][问問])?[。!\s]*$/u;
+const CONTACT_CONTEXT = /手机|手機|[电電][话話]|消息|[联聯][系絡]不上|[没沒]回|不回[复覆]?|不接/u;
+
+function contactAccepted(rows, i) {
+  const request = rows[i], next = rows[i + 1];
+  if (!CONTACT_PERSON.test(request.text) || !next || !close(request, next)) return false;
+  if (next.self) return ACK.test(next.text);
+  const reply = rows[i + 2];
+  return reply && next.speaker === request.speaker && eligibleForSweep(next) && CONTACT_CONTEXT.test(next.text) &&
+    !/[?？]|算了|改[为為]|[别別]找/u.test(next.text) && close(next, reply) &&
+    close(request, reply) && reply.self && ACK.test(reply.text);
+}
+
 function eligibleForSweep(row) {
   return row && unresolved(row.text) &&
     !/合同|工作|同事|公司|[项項]目|[报報]价|如果|假如|要是|[没沒]有|[别別]人|[转轉]告|[说說]过|完成|[办辦]妥|[发發]完|不行|上次/u.test(row.text);
@@ -177,9 +195,14 @@ function reviewOmissions(rows, obs, leads) {
     };
     if (!row.self) {
       if (REMINDER_REQUEST.test(row.text)) add('tasks', 'unaccepted_request');
+      else if (contactAccepted(rows, i)) add('tasks', 'contact_request_acknowledged');
       continue;
     }
-    if (FOLLOWUP.test(row.text)) {
+    if (ACCOMPANY.test(row.text)) {
+      add('events', 'accompaniment_requested');
+      continue;
+    }
+    if (FOLLOWUP.test(row.text) || LATER_HELP.test(row.text)) {
       add('commitments', 'promised_followup');
       continue;
     }
@@ -209,10 +232,11 @@ function sweepOmissions(rows, evidenceId, leads) {
   }
 }
 
-// 两条路径共用同一段的身份和撤回校验。保留空位，避免改变后段的引用编号。
-function reviewRows(obs, offset) {
+// 所有待核路径共用同一段的身份和撤回校验。保留空位，避免改变后段的引用编号。
+export function reviewRows(obs, offset) {
   const lines = (obs.transcript ?? '').split('\n');
-  if (obs.kind !== 'wechat_thread' || obs.isGroup !== false || !obs._evidenceId)
+  if (obs.kind !== 'wechat_thread' || obs.isGroup !== false || !obs._evidenceId ||
+      /@chatroom|@openim/i.test(obs.sessionKey ?? ''))
     return lines.fill(null);
   const rows = lines.map((line, i) => parse(line, offset + i + 1));
   const title = typeof obs.title === 'string' ? obs.title.trim() : '';
@@ -387,10 +411,10 @@ export function appendWechatReview(extraction, chunk, review) {
 // Immutable local receipts. A separate resolution marker survives replays of
 // an old Evidence. No model text or user-entered notes belong in this store.
 const SOURCE_REASONS = new Map([
-  ['tasks', new Set(['unbound_action', 'discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
+  ['tasks', new Set(['contact_request_acknowledged', 'unbound_action', 'discussion_proposal', 'unaccepted_request', 'unresolved_obligation'])],
   ['decisions', new Set(['unbound_action', 'unresolved_matter', 'tentative_selection'])],
   ['commitments', new Set(['unbound_action', 'promised_followup', 'unclear_deliverable', 'boundary_acknowledgment', 'peer_reminder_reply', 'unresolved_peer'])],
-  ['events', new Set(['unbound_action', 'tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
+  ['events', new Set(['accompaniment_requested', 'unbound_action', 'tentative_class_window', 'activity_without_time', 'peer_cancellation_unmatched',
     'peer_booking_unspecified', 'call_time_unconfirmed', 'shared_day_without_time', 'unresolved_peer',
     'transport_plan_unconfirmed', 'transport_offer', 'shared_proposal', 'proposed_slot',
     'absence_time_unclear', 'peer_attendance_unclear'])],
