@@ -1,6 +1,6 @@
 # PersonalLife 日程到期与降级
 
-原触发器按确认后停留一小时判断，可能提前或永远错过日程结束。启用新版 Foundry 后，唯一自动写入路径是 `ConfirmedEventEndAtRule` 调用原 `AutoCompletePastConfirmedEventWorkflow`。只扫描 `status=confirmed` 的 Event，按 `window.endAt` 加 1800 秒到期。动作固定以当前对象、`$revision` 和 30 分钟宽限执行。完结仅表示活动已结束，不证明参加。
+原触发器按确认后停留一小时判断，可能提前或永远错过日程结束。启用新版 Foundry 后，唯一自动写入路径是 `ConfirmedEventEndAtRule` 调用原 `AutoCompletePastConfirmedEventWorkflow`。只扫描 `status=confirmed` 的 Event，按 `window.endAt` 加 1800 秒到期。动作固定以当前对象、`$revision` 和 30 分钟宽限执行。完结仅表示活动已结束，不证明参加。真实执行在对象写事务中再次读取数据库时间，主机时间不参与判定。指定的 referenceTime 只能收紧实时截止时间，独立场景评估仍保留固定基准。原生扫描、动作与只读预览均将结束时间不足毫秒的非零部分向上取整。
 
 旧引擎可运行 `run-life-automation.sh --job event-clock --dry-run` 查看候选、下次到期时间和过期提议的复核摘要。旧补偿的 `--apply` 会被拒绝，安装器不注册补偿作业。生命周期扫描、日历同步和晨报不自动完结日程。原始微信采集与本迁移无关。
 
@@ -15,7 +15,7 @@
 
 ## 降级
 
-沿用双锁和排空顺序，保持原生规则启用直至原索引器排空，停索引器并重新预检。执行 `setNativeEventClock(context, expected, false, archive)`，只关闭已核准的原生规则，保持匹配集、发布、旧规则冻结、原审批和业务结果。确认独立读回后才能启动不支持 dueAt 的旧引擎。旧引擎仅预览。重新升级不得自动清空或重建冻结的规则，需另行复核原生匹配和取消历史。
+沿用双锁和排空顺序，保持原生规则启用直至原索引器排空，停索引器，再使用已批准的原始安装清单调用 `previewNativeEventClockStop(context)` 做仅限停用的预检。原生规则报告扫描错误时仍可停用，原错误保留。预检会核对执行身份、发布、旧规则冻结和在途任务，固定错误、游标、整行和匹配集的摘要，跳过业务候选读取。错误或水位发生变化时重新核实，不自动重试。该预检不能用于开通。执行 `setNativeEventClock(context, expected, false, archive)`，只关闭已核准的原生规则，保持匹配集、发布、旧规则冻结、原审批和业务结果。确认独立读回后才能启动不支持 dueAt 的旧引擎。旧引擎仅预览。重新升级不得自动清空或重建冻结的规则，需另行复核原生匹配和取消历史。
 
 ## 隔离验证
 

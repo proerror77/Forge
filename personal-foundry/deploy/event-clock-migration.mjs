@@ -185,7 +185,7 @@ export async function freezeEventRule(context, expected, archive) {
 }
 
 // binding 来自发布控制器保留的安装清单。只有明确记录 legacyId:null 的新装可无旧规则。
-async function captureNative(query, release, { context, access, model, tx }) {
+async function captureNative(query, release, { context, access, model, tx }, disableOnly = false) {
   const { binding, Objects, db } = context;
   const heads = await query(`
     SELECT id,name,revision,publication_generation::text AS generation,
@@ -209,14 +209,17 @@ async function captureNative(query, release, { context, access, model, tx }) {
   const rows = await query(`
     SELECT id,name,body,enabled,revision,error,coalesce(actor_owner,owner) AS actor,
       encode(sha256(convert_to((to_jsonb(r)-'enabled')::text,'UTF8')),'hex') AS digest,
-      (SELECT count(*)::int FROM ${schema}.rule_matches WHERE rule_id=r.id) AS matches
+      (SELECT count(*)::int FROM ${schema}.rule_matches WHERE rule_id=r.id) AS matches,
+      (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(m) ORDER BY to_jsonb(m))::text,'UTF8')),'hex')
+        FROM ${schema}.rule_matches m WHERE rule_id=r.id) AS "matchDigest"
     FROM ${schema}.object_rules r WHERE ontology=$1 AND owner=$2 AND
       (name IN ($3,$4) OR body->>'workflow'=$5 OR body->'effect'->>'action'='CompleteEventIfPast'
        OR body->'process' @> '{"type":"EventStatusLog","to":"confirmed"}' AND body ? 'workflow'
        OR body->'query'->>'type'='Event' AND body->'dueAt'->>'property'='window.endAt')`,
   [ontology, owner, legacy, clock, head.id]);
   assert.equal(new Set(rows.map(r => r.name)).size, rows.length);
-  for (const r of rows) assert([legacy, clock].includes(r.name) && !r.error && r.actor === owner &&
+  for (const r of rows) assert([legacy, clock].includes(r.name) &&
+    (r.error == null || (disableOnly && r.name === clock)) && r.actor === owner &&
     r.body.workflow === head.id, '额外触发、绑定或执行身份不一致');
   const prior = rows.find(r => r.name === legacy);
   assert.equal(prior?.id ?? null, binding.legacyId, '原规则缺失或遭替换');
@@ -229,6 +232,11 @@ async function captureNative(query, release, { context, access, model, tx }) {
     assert.equal(current.revision, 1);
   }
   assert.equal(current?.id ?? null, binding.nativeId, '原生规则缺失或遭替换');
+  // 故障态只允许停用原绑定。错误和水位保存在整行指纹里，不依赖故障中的候选读取。
+  if (disableOnly) {
+    assert(current, '原生规则不存在，无法停用');
+    return { release, head, frozen, current, disableOnly: true };
+  }
   const graph = new Objects(db, model, access, tx);
   const page = await graph.query({ ...predicate, select: ['status', 'window'], limit: 100 });
   // 首次扫描也会处理已过期的活动。固定对象、版本和时间，避免同样数量掩盖候选替换。
@@ -245,6 +253,8 @@ async function captureNative(query, release, { context, access, model, tx }) {
 }
 
 export const previewNativeEventClock = context => transaction(context, undefined, captureNative);
+const captureStop = (query, release, runtime) => captureNative(query, release, runtime, true);
+export const previewNativeEventClockStop = context => transaction(context, undefined, captureStop);
 
 // requireDrain 须在持有双锁、停止补偿和索引器并清点所有属主在途请求之后返回。
 async function verifyDrain(context) {
@@ -257,6 +267,8 @@ export async function setNativeEventClock(context, expected, enable, archive) {
   assert.equal(typeof enable, 'boolean');
   assert.equal(typeof archive, 'function');
   assert.equal(typeof context.requireDrain, 'function');
+  if (enable) assert(!expected.disableOnly, '停用预检不得用于开通');
+  const read = expected.disableOnly ? captureStop : captureNative;
   const next = { ...context, binding: { ...context.binding } };
   const result = await transaction(next, async (query, before, { access, model, tx }) => {
     assert.deepEqual(before, expected, '预检后绑定或游标发生变化');
@@ -281,8 +293,8 @@ export async function setNativeEventClock(context, expected, enable, archive) {
       assert.equal(after.current.enabled, enable);
       if (enable) assert.equal(after.current.matches, 0);
     };
-  }, captureNative);
-  const actual = await previewNativeEventClock(next);
+  }, read);
+  const actual = await transaction(next, undefined, read);
   assert.deepEqual(actual, result, '原生规则独立读回不一致');
   if (expected.current?.enabled !== enable) await archive('confirmed', actual);
   return actual;

@@ -10,7 +10,7 @@ import test from 'node:test';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareEventClock, previewEventFreeze, freezeEventRule,
-  previewNativeEventClock, setNativeEventClock } from './event-clock-migration.mjs';
+  previewNativeEventClock, previewNativeEventClockStop, setNativeEventClock } from './event-clock-migration.mjs';
 
 const engine = process.env.PERSONAL_CLOCK_TEST_ENGINE;
 test('PG17 PersonalLife 原流程冻结、原生到期、改期取消、重装和降级', { skip: !engine }, async t => {
@@ -84,17 +84,20 @@ test('PG17 PersonalLife 原流程冻结、原生到期、改期取消、重装�
   await assert.rejects(previewNativeEventClock(context), /尚未冻结/);
   const frozen = await freezeEventRule(context, await previewEventFreeze(context), archive);
   const window = year => ({ startAt: year + '-01-01T00:00:00Z', endAt: year + '-01-01T01:00:00Z', timezone: 'UTC' });
-  async function create(year) {
+  async function create(year, times = window(year)) {
     const id = randomUUID(), ref = { type: 'Event', id };
     const now = new Date().toISOString();
-    await graph.create(ref, { id, title: 'synthetic', dedupeKey: id, eventKind: 'personal_activity', window: window(year),
+    await graph.create(ref, { id, title: 'synthetic', dedupeKey: id, eventKind: 'personal_activity', window: times,
       status: 'confirmed', timeStatus: 'confirmed', locationStatus: 'tbd', calendarSyncState: 'skipped',
       rescheduleCount: 0, accessScope: 'PRIVATE', recordedAt: now, updatedAt: now });
     return ref;
   }
   const due = await create(2020), shifted = await create(2021), canceled = await create(2022), future = await create(2100);
+  const dbNow = (await db.query('SELECT clock_timestamp() AS now')).rows[0].now.getTime();
+  const skew = await create(2023, { startAt: new Date(dbNow - 3600000).toISOString(),
+    endAt: new Date(dbNow - 1801000).toISOString(), timezone: 'UTC' });
   const plan = await previewNativeEventClock(context);
-  assert.equal(plan.confirmed, 4);
+  assert.equal(plan.confirmed, 5);
   const installed = await setNativeEventClock(context, plan, true, archive);
   assert.deepEqual(installed.frozen, frozen);
   context.binding = await prepareEventClock(call);
@@ -104,21 +107,51 @@ test('PG17 PersonalLife 原流程冻结、原生到期、改期取消、重装�
   await assert.rejects(previewNativeEventClock(context), /排空|在途/);
   await graph.edit(shifted, 1, { window: window(2100) });
   await graph.edit(canceled, 1, { status: 'cancelled' });
-  for (let i = 0; i < 3; i++) assert.equal(await automation.runOne(), true);
+  // 数据库已过宽限 1 秒，主机时钟则仍差 3 秒。执行后同一版本不得再排队。
+  t.mock.timers.enable({ apis: ['Date'], now: dbNow - 4000 });
+  try {
+    for (let i = 0; i < 4; i++) assert.equal(await automation.runOne(), true);
+  } finally { t.mock.timers.reset(); }
+  const completed = await graph.read(skew);
+  assert.equal(completed.properties.status, 'completed');
+  assert.equal(completed.revision, 2);
+  assert(Date.parse(completed.properties.updatedAt) >= dbNow);
+
   const states = (await db.query('SELECT state FROM ' + db.schema + '.workflow_runs ORDER BY state')).rows.map(r => r.state);
-  assert.deepEqual(states, ['canceled', 'canceled', 'completed']);
+  assert.deepEqual(states, ['canceled', 'canceled', 'completed', 'completed']);
   for (const [ref, status] of [[due, 'completed'], [shifted, 'confirmed'], [canceled, 'cancelled'], [future, 'confirmed']]) {
     assert.equal((await graph.read(ref)).properties.status, status);
   }
   const evidence = await db.transaction(tx => workflowEvidence(db, tx, access, model, automation, { workflowId: fresh.workflowId }));
-  assert.equal(evidence.workflows[0].runs.filter(run => run.executionEvidence?.effect === 'verified').length, 1);
+  assert.equal(evidence.workflows[0].runs.filter(run => run.executionEvidence?.effect === 'verified').length, 2);
   await automation.scanObjectRules(true);
   assert.equal(await automation.runOne(), false);
-  const before = await previewNativeEventClock(context);
+  assert.equal((await graph.read(skew)).revision, 2);
+  const healthy = await previewNativeEventClock(context);
+  assert(healthy.current.enabled);
+  // 合成故障保留原游标，原生扫描器在连续失败不足五次时仍启用规则。
+  const fault = error => db.withOwner(principal.owner, () => db.query(
+    'UPDATE ' + db.schema + '.object_rules SET error=$1,consecutive_failures=1 WHERE id=$2',
+    [error, installed.current.id]));
+  assert.equal((await fault('synthetic-1')).rowCount, 1);
+  await assert.rejects(previewNativeEventClock(context));
+  await assert.rejects(setNativeEventClock(context, healthy, true, archive));
+  const stale = await previewNativeEventClockStop(context);
+  assert.equal(stale.current.error, 'synthetic-1');
+  await fault('synthetic-2');
+  await assert.rejects(setNativeEventClock(context, stale, false, archive), /预检后/);
+  const before = await previewNativeEventClockStop(context);
+  assert.equal(before.current.error, 'synthetic-2');
+  assert.equal(before.current.matchDigest, healthy.current.matchDigest);
+  await assert.rejects(setNativeEventClock(context, before, true, archive), /停用预检/);
   const rollback = await setNativeEventClock(context, before, false, archive);
   assert.deepEqual(rollback, { ...before, current: { ...before.current, enabled: false } });
   assert.deepEqual(rollback.frozen, frozen);
+  assert.deepEqual(await previewNativeEventClockStop(context), rollback);
+  await assert.rejects(prepareEventClock(call), /绑定冲突/);
+  await assert.rejects(setNativeEventClock(context, rollback, true, archive), /停用预检/);
+  await fault(null);
   assert.equal((await prepareEventClock(call)).mode, 'preview');
-  await assert.rejects(setNativeEventClock(context, rollback, true, archive), /禁止自动重置/);
+  await assert.rejects(setNativeEventClock(context, await previewNativeEventClock(context), true, archive), /禁止自动重置/);
   assert.deepEqual(audit.map(row => row.kind), ['intent', 'confirmed', 'intent', 'confirmed', 'intent', 'confirmed']);
 });

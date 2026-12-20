@@ -32,7 +32,8 @@ function endTime(row) {
   if (typeof end !== 'string' || !/(Z|[+-]\d\d:\d\d)$/.test(end) || !Number.isFinite(Date.parse(end))) {
     throw new Error('活动结束时间缺失或无时区');
   }
-  return Date.parse(end);
+  // 与原生 dueAt 一致，非零的毫秒以下部分向上取整。
+  return Date.parse(end) + (/\.\d{3}\d*[1-9]\d*(?:Z|[+-])/.test(end) ? 1 : 0);
 }
 
 // 旧引擎仅预览。旧作业即使拿着已批准的冻结配置也不能与原生时钟并行写入。

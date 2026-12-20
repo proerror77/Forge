@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { prepareEventClock, previewNativeEventClock, setNativeEventClock, freezeEventRule, previewEventFreeze } from './event-clock-migration.mjs';
+import { prepareEventClock, previewNativeEventClock, previewNativeEventClockStop, setNativeEventClock, freezeEventRule, previewEventFreeze } from './event-clock-migration.mjs';
 
 const release = 'a'.repeat(64);
 const owner = 'sonic-personal';
@@ -187,6 +187,39 @@ test('排空凭证、审批绑定、候选版本或冻结证据不匹配，均�
     mutate(f);
     await assert.rejects(setNativeEventClock(f.context, plan, true, f.save));
     assert.equal(f.writes, 0);
+    assert.deepEqual(f.archive, []);
+  }
+});
+
+test('报错时只能按原清单停用，身份、排空、错误、水位和同数匹配集漂移均中止', async () => {
+  for (const mutate of [
+    f => f.context.principal.clientId = 'other',
+    f => f.context.binding.nativeId = 'other',
+    f => f.head.busy = true,
+    f => f.head.published = 'other',
+    f => f.rules[0].error = 'legacy fault',
+    f => f.rules[1].actor = 'other',
+    f => f.rules[1].error = 'new fault',
+    f => f.rules[1].body.dueAt.graceSeconds++,
+    f => f.rules[1].digest = 'new watermark',
+    f => f.rules[1].matchDigest = 'replaced match',
+    f => f.context.requireDrain = async () => ({ inFlight: 1 }),
+  ]) {
+    const f = nativeFixture();
+    f.context.binding.nativeId = 'native';
+    f.rules.push({
+      id: 'native', name: 'ConfirmedEventEndAtRule', actor: owner, revision: 1, enabled: true,
+      error: 'scan fault', matches: 1, matchDigest: 'old match', digest: 'old watermark',
+      body: { name: 'ConfirmedEventEndAtRule', revision: 0, enabled: true, workflow: 'wf',
+        query: { type: 'Event', where: { status: 'confirmed' } }, dueAt: { property: 'window.endAt', graceSeconds: 1800 } },
+    });
+    f.context.Objects = class { constructor() { throw Error('candidate reads unavailable'); } };
+    await assert.rejects(previewNativeEventClock(f.context), /绑定/);
+    const plan = await previewNativeEventClockStop(f.context);
+    await assert.rejects(setNativeEventClock(f.context, plan, true, f.save), /停用预检/);
+    mutate(f);
+    await assert.rejects(setNativeEventClock(f.context, plan, false, f.save));
+    assert.equal(f.statements.filter(sql => sql.startsWith('UPDATE')).length, 0);
     assert.deepEqual(f.archive, []);
   }
 });
