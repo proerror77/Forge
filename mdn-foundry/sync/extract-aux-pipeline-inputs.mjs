@@ -512,6 +512,7 @@ async function fetchFeishuMinutesIntoMap({
   warnings,
   identityIssues,
   fullScan = false,
+  minutesCounts,
   now = new Date(),
 }) {
   let newMinutesCount = 0;
@@ -554,7 +555,7 @@ async function fetchFeishuMinutesIntoMap({
       if (minutesById.has(evId)) continue;
 
       // CLI 1.0.96 列表仅返回展示元数据。串行按 token 读取权威详情，不解析展示日期。
-      const needsMetadata = !m.create_time || !(m.title || m.topic);
+      const needsMetadata = !m.create_time || !(m.title || m.topic) || (fullScan && m.status === undefined);
       let metadata = m;
       if (needsMetadata) {
         try {
@@ -565,7 +566,7 @@ async function fetchFeishuMinutesIntoMap({
           metadata = parsed?.data?.minute;
           // 0 和 1 均有完整详情样本，不据状态推断完成度，后续仍核对身份、标题和内容。
           if (result.ok === false || parsed.ok === false || (parsed.code ?? 0) !== 0 ||
-              metadata?.token !== tokenKey || !metadata.title?.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
+              metadata?.token !== tokenKey || !metadata.title?.trim() ||
               !/^\d{13}$/.test(metadata.create_time) ||
               ((m.title || m.topic) && (m.title || m.topic) !== metadata.title) ||
               (m.create_time && String(m.create_time) !== String(metadata.create_time))) throw new Error();
@@ -576,6 +577,12 @@ async function fetchFeishuMinutesIntoMap({
         }
       }
       const title = String(metadata.title || metadata.topic);
+      if ((fullScan || needsMetadata) && (!title.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
+          (m.status !== undefined && String(m.status) !== String(metadata.status)))) {
+        if (fullScan) throw new Error('妙记元数据核对失败');
+        warnings.push('妙记元数据核对失败');
+        continue;
+      }
       const timestamp = String(metadata.create_time ?? '');
       const milliseconds = /^\d{13}$/.test(timestamp) ? Number(timestamp) :
         /^\d{10}$/.test(timestamp) ? Number(timestamp) * 1000 : NaN;
@@ -601,11 +608,12 @@ async function fetchFeishuMinutesIntoMap({
         const entry = Array.isArray(entries) ? entries[0] : (det?.data ?? det);
         const content = entry?.artifacts ?? entry;
         if ((fullScan || needsMetadata) && (det.ok === false || (det.code ?? 0) !== 0 ||
-            (entries && entries.length !== 1) || content?.summary == null ||
+            (entries && (!Array.isArray(entries) || entries.length !== 1)) ||
+            typeof content?.summary !== 'string' || !content.summary.trim() || !Array.isArray(content.todos) ||
             (entry.minute_token ?? entry.token ?? entry.id) !== tokenKey ||
-            (entry.title != null && entry.title !== title) ||
-            (needsMetadata && (!entry.title || typeof content.summary !== 'string' ||
-              !Array.isArray(content.todos))))) throw new Error('妙记详情核对失败');
+            (entry.status !== undefined && String(entry.status) !== String(metadata.status)) ||
+            (entry.title != null && entry.title !== title) || (needsMetadata && !entry.title)))
+          throw new Error('妙记详情核对失败');
         summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
         todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
       } catch (err) {
@@ -618,6 +626,19 @@ async function fetchFeishuMinutesIntoMap({
       }
 
       const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      if (fullScan) {
+        minutesCounts.total++;
+        if (match.issues.length) {
+          const reason = match.issues[0].reason;
+          if (reason === 'ambiguous_organization') minutesCounts.ambiguousOrganization++;
+          else if (reason === 'ambiguous_opportunity') minutesCounts.ambiguousOpportunity++;
+          else minutesCounts.otherIssue++;
+          // 继续只读扫描其余条目以取得完整计数，任何歧义都会阻断整批签名。
+          continue;
+        }
+        if (match.organizationId) minutesCounts.matched++;
+        else minutesCounts.unmatchedOrganization++;
+      }
       if (!match.organizationId) {
         if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
         continue;
@@ -1238,9 +1259,14 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
   }
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
   const minutesById = new Map(), warnings = [], identityIssues = [];
+  const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
+    ambiguousOrganization: 0, ambiguousOpportunity: 0, otherIssue: 0 };
   await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
-    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true, now });
-  if (warnings.length || identityIssues.length) throw new Error('妙记采集不完整');
+    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true, minutesCounts, now });
+  if (minutesCounts.ambiguousOrganization || minutesCounts.ambiguousOpportunity)
+    throw Object.assign(new Error('妙记归属歧义'), { minutesCounts });
+  if (warnings.length || identityIssues.length || minutesCounts.otherIssue)
+    throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
   // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
   for (const { properties: sc } of events) {
     if (!sc.eventKind || !sc.status) throw new Error('日程缺字段');
@@ -1259,7 +1285,7 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
       throw new Error('历史纪要未获原始来源核实');
   }
   const rows = [...minutesById.values()].sort((a,b) => a.id.localeCompare(b.id));
-  return { complete: true, confirmedEmpty: !rows.length, rows: rows.length, csv: formatCsv(MINUTES_HEADERS, rows) };
+  return { complete: true, confirmedEmpty: !rows.length, rows: rows.length, coverage: minutesCounts, csv: formatCsv(MINUTES_HEADERS, rows) };
 }
 
 function completedMeetingRow(sc, evId, endedIso) {

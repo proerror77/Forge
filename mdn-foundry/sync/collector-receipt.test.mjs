@@ -274,12 +274,12 @@ test('妙记 1.0.96 全量查询固定 UTC 上界并跨页复用，不添加开�
   const runCommand = async (_, args) => {
     if (args[1] === '+detail') {
       const token = args[args.indexOf('--minute-tokens') + 1];
-      return { ok: true, stdout: JSON.stringify({ data: { minute_token: token, summary: 'fixture' } }) };
+      return { ok: true, stdout: JSON.stringify({ data: { minute_token: token, summary: 'fixture', todos: [] } }) };
     }
     pages.push(args);
     const next = args.includes('--page-token');
     return { ok: true, stdout: JSON.stringify({ data: {
-      items: [{ minute_token: next ? 'b' : 'a', create_time: '1760000000', title: 'fixture' }],
+      items: [{ minute_token: next ? 'b' : 'a', create_time: '1760000000', title: 'fixture', status: 0 }],
       has_more: !next, page_token: next ? '' : 'second',
     } }) };
   };
@@ -349,4 +349,51 @@ test('妙记 1.0.96 精确串行核对 search、get 和 detail，展示时间不
     await assert.rejects(read(meta), err => companyFailureCode(err) === 'MINUTES_METADATA_FAILED');
   for (const detail of [{ minute_token: 'wrong' }, { title: 'other' }, { artifacts: {} }])
     await assert.rejects(read({}, detail), err => companyFailureCode(err) === 'MINUTES_DETAIL_FAILED');
+});
+
+test('已有标题和时间的妙记也须核实状态、非空摘要和待办列表', async () => {
+  const read = (status, detail) => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'fixture', fetchImpl: mock([]), runCommand: async (_, args) => {
+      const item = { minute_token: 'legacy', title: '无关联示例', create_time: '1760000000', status };
+      const data = args[1] === '+search' ? { items: [item], has_more: false }
+        : { items: [{ minute_token: 'legacy', summary: '完整摘要', todos: [], ...detail }] };
+      return { ok: true, stdout: JSON.stringify({ data }) };
+    },
+  });
+  await assert.rejects(read(2, { summary: '', todos: undefined }), /元数据核对失败/);
+  await assert.rejects(read(2, {}), /元数据核对失败/);
+  await assert.rejects(read(undefined, {}), /元数据核对失败/);
+  for (const detail of [{ summary: ' ' }, { todos: undefined }, { summary: {} }, { status: 2 }, { status: 1 }])
+    await assert.rejects(read(0, detail), /详情核对失败/);
+  const valid = await read(1, {});
+  assert.equal(valid.coverage.unmatchedOrganization, 1);
+});
+
+test('全量妙记只返回无敏感信息的分类计数，组织或商机歧义独立阻断', async () => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const read = titles => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', fetchImpl: async (_, opts) => {
+      const { type, from } = JSON.parse(opts.body).query;
+      const organizations = [row('Organization', 'org-private-a', { name: '甲方演示' }),
+        row('Organization', 'org-private-b', { name: '乙方演示' })];
+      const items = type === 'Organization' ? (from ? [organizations[0]] : organizations) :
+        type === 'Opportunity' ? [row(type, 'opp-private-a'), row(type, 'opp-private-b')] : [];
+      return Response.json({ items });
+    },
+    runCommand: async (_, args) => {
+      const data = args[1] === '+search' ? { items: titles.map((title, i) => ({
+        minute_token: 'token-private-' + i, title, create_time: '1760000000', status: 0,
+      })), has_more: false } : { items: [{ minute_token: args[args.indexOf('--minute-tokens') + 1],
+        summary: 'private-summary', todos: [] }] };
+      return { ok: true, stdout: JSON.stringify({ data }) };
+    },
+  });
+  await assert.rejects(read(['甲方演示 乙方演示', '未知', '甲方演示', '乙方演示']), err => {
+    assert.equal(companyFailureCode(err), 'MINUTES_IDENTITY_AMBIGUOUS');
+    assert.deepEqual(err.minutesCounts, { total: 4, matched: 1, unmatchedOrganization: 1,
+      ambiguousOrganization: 1, ambiguousOpportunity: 1, otherIssue: 0 });
+    assert.doesNotMatch(JSON.stringify(err), /private|演示|未知/);
+    return true;
+  });
+  await assert.rejects(read(['甲方演示']), err => err.minutesCounts.ambiguousOpportunity === 1);
 });

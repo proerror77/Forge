@@ -115,7 +115,7 @@ test('有历史候选时不能靠近一天空批次推进，核验重叠窗口�
   const collectedAt = '2026-12-20T10:00:00.000Z';
   const priorBilling = '2026-12-16T10:00:00.000Z';
   const from = Date.parse(priorBilling) - 86400000;
-  const read = (prior, omitted = false, recentFailure = false) => verifyBillingSnapshot({
+  const read = (prior, { omitted = false, recentFailure = false, lateFailure = true } = {}) => verifyBillingSnapshot({
     collectedAt, priorBilling: prior, ...bridge(({ q }) => {
       if (q.startsWith('after:')) {
         assert.ok(q.startsWith('after:' + (from / 1000 - 1) + ' '));
@@ -123,20 +123,26 @@ test('有历史候选时不能靠近一天空批次推进，核验重叠窗口�
       }
       return ok({ messages: [{ id: 'old' }, { id: 'new' }] });
     }, id => {
-      const data = JSON.parse(metadata(id, id === 'old' || recentFailure ? 'Payment Failed' : 'Receipt').stdout);
+      const data = JSON.parse(metadata(id, (id === 'old' ? lateFailure : recentFailure) ? 'Payment Failed' : 'Receipt').stdout);
       return ok({ ...data, internalDate: String(from + (id === 'old' ? -99999 : 99999)) });
     }),
   });
   await assert.rejects(read(null), err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED' &&
     err.coverage.historicalCandidates === 1 && !err.coverage.continuous);
-  const result = await read(priorBilling);
+  await assert.rejects(read(priorBilling), err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED' &&
+    err.coverage.historicalCandidates === 1 && err.coverage.periodCandidates === 0 && !err.coverage.continuous);
+  const result = await read(priorBilling, { lateFailure: false });
   assert.ok(result.coverage.continuous);
-  assert.equal(result.coverage.historicalCandidates, 1);
+  assert.equal(result.coverage.historicalCandidates, 0);
   assert.equal(result.coverage.periodCandidates, 0);
   assert.equal(result.coverage.overlapMessages, 1);
-  await assert.rejects(read(priorBilling, true), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
-  await assert.rejects(read(priorBilling, false, true), err => billingFailureCode(err) === 'BILLING_CANDIDATE_PRESENT');
+  await assert.rejects(read(priorBilling, { omitted: true }), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
+  await assert.rejects(read(priorBilling, { lateFailure: false, recentFailure: true }), err => billingFailureCode(err) === 'BILLING_CANDIDATE_PRESENT');
   await assert.rejects(read(collectedAt), err => billingFailureCode(err) === 'BILLING_ANCHOR_INVALID');
+  await assert.rejects(verifyBillingSnapshot({ collectedAt, priorBilling, ...bridge(
+    ({ q }) => ok(q.startsWith('after:') ? { messages: [{ id: 'late' }] } : { resultSizeEstimate: 0 }),
+    id => ok({ ...JSON.parse(metadata(id, 'Payment failed').stdout), internalDate: String(from - 1) }),
+  ) }), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
   assert.equal(billingFailureCode(new Error('sensitive detail')), 'BILLING_UNVERIFIED');
 });
 

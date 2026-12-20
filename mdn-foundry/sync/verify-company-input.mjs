@@ -29,6 +29,7 @@ const reasons = new Map([
   ['采集输入绑定不符', 'BINDING_MISMATCH'],
   ['采集绑定缺失或重复', 'BINDING_MISSING_OR_DUPLICATE'],
   ['妙记采集不完整', 'MINUTES_INCOMPLETE'],
+  ['妙记归属歧义', 'MINUTES_IDENTITY_AMBIGUOUS'],
   ['妙记列表读取失败', 'MINUTES_LIST_FAILED'],
   ['妙记详情核对失败', 'MINUTES_DETAIL_FAILED'],
   ['妙记元数据核对失败', 'MINUTES_METADATA_FAILED'],
@@ -58,7 +59,10 @@ export function companyFailureCode(error) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   verifyCompanyInput(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(err => {
-    console.error('Company 输入采集未通过，保留原回执及健康阈值', companyFailureCode(err));
+    const code = companyFailureCode(err);
+    const diagnostics = code === 'MINUTES_IDENTITY_AMBIGUOUS' || code === 'MINUTES_INCOMPLETE'
+      ? JSON.stringify(err.minutesCounts ?? {}) : '';
+    console.error('Company 输入采集未通过，保留原回执及健康阈值', code, diagnostics);
     process.exitCode = 1;
   });
 }

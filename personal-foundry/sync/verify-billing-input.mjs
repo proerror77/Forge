@@ -27,17 +27,17 @@ export async function verifyBillingSnapshot(options = {}) {
     if (messages.some(m => !(timestamp(m) > 0))) fail('账单区间时间未核实');
     const afterSeconds = Math.floor(from / 1000) - 1;
     const overlap = await readBillingMessages({ ...options, fullScan: true, afterSeconds });
-    const expected = messages.filter(m => timestamp(m) >= from);
-    const actual = new Map(overlap.messages.map(m => [m.id, m]));
-    if (overlap.messages.some(m => !(timestamp(m) > 0)) ||
-        expected.length !== overlap.messages.filter(m => timestamp(m) >= from).length ||
-        expected.some(m => JSON.stringify(actual.get(m.id)) !== JSON.stringify(m))) fail('账单覆盖断档');
+    const full = new Map(messages.map(m => [m.id, m]));
+    const actualIds = new Set(overlap.messages.map(m => m.id));
+    // after: 是秒级边界，额外取到的边界邮件也必须在全量回扫中逐条核对。
+    if (overlap.messages.some(m => !(timestamp(m) > 0) || JSON.stringify(full.get(m.id)) !== JSON.stringify(m)) ||
+        messages.some(m => timestamp(m) >= from && !actualIds.has(m.id))) fail('账单覆盖断档');
     summary.overlapPages = overlap.coverage.pages;
     summary.overlapMessages = overlap.messages.length;
     summary.overlapDigest = overlap.coverage.idDigest;
   }
-  // 从未确证过全量水位时，历史候选必须单列，不能仅靠最近一天为空推进。
-  if (anchor === null && historical.length) fail('账单历史覆盖待核实');
+  // 前次空表只证明当时已看见的集合，无法核销此后才出现、但接收时间更早的邮件。
+  if (historical.length) fail('账单历史覆盖待核实');
   if (summary.periodCandidates) fail('检出扣费失败候选，不能证明空批次');
   summary.continuous = true;
   return { complete: true, confirmedEmpty: true, rows: 0, csv: personalRowsCsv([]), coverage: summary };
