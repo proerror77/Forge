@@ -164,8 +164,8 @@ test('二审保留口语承诺与将来启动计划，拦截同段后续撤回�
   }
   // 2. Peer request withdrawn later in the same DM segment is dropped
   const withdrawn = await fixture(
-    [dm('b', '甲: 要不周末一起去郊外', '甲: 你帮我订两张门票', '我: 我先看看天气情况', '甲: 算了不用了')],
-    [{ ...visit, n: 2, quote: '你帮我订两张门票', kind: 'tasks', cue: 'request' }],
+    [dm('b', '甲: 要不周末一起去郊外', '甲: 你帮我叫辆车', '我: 我先看看天气情况', '甲: 算了不用了')],
+    [{ ...visit, n: 2, quote: '你帮我叫辆车', kind: 'tasks', cue: 'request' }],
   );
   assert.deepEqual(withdrawn.review, []);
   // 3. Verified 1:1 DM allows commitment peer binding even when peer only sent a brief reply
