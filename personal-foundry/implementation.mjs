@@ -471,6 +471,7 @@ function resolvePersonIdentityImpl(
             name: cleanName,
             aliases: mergedAliases,
             summary: summary ?? targetPerson.properties.summary,
+            recordStatus: targetPerson.properties.recordStatus ?? 'active',
             accessScope: accessScope ?? targetPerson.properties.accessScope,
           },
           context,

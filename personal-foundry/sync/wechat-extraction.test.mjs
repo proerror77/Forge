@@ -187,8 +187,12 @@ test('action-specific evidence gates preserve explicit first-person obligations 
   for (const [kind, text, speaker, props] of [
     ['decisions', '已经决定了采用方案甲', '我'],
     ['decisions', '我决定采用周六上午的小班游泳课，不再考虑其他课程。', '我'],
+    ['decisions', '哦，我决定不去上课了', '我'],
     ['decisions', 'I decided to use the evening class.', 'Sonic'],
     ['commitments', '我明天会把文件发给你', '我', { direction: 'by_self' }],
+    ['commitments', '那我寄给你。', '我', { direction: 'by_self' }],
+    ['commitments', '我给你查，我还给你整理一份清单。', '我', { direction: 'by_self' }],
+    ['commitments', '我这两天再查查看有没有备件', '我', { direction: 'by_self' }],
     ['commitments', 'I will send you the form tomorrow.', '甲', { direction: 'to_self' }],
     ['tasks', '我今天得去取药', '我'],
     ['tasks', 'I need to pick up the prescription', 'Sonic'],
@@ -208,7 +212,7 @@ test('action-specific evidence gates preserve explicit first-person obligations 
 test('requests, other speakers, completed work, tentative timing and unsupported decisions do not authorize actions', () => {
   for (const [kind, text, speaker, props] of [
     ['decisions', 'I decided to book a room', '甲'],
-    ['decisions', '我决定不去上课', '我'],
+    ['decisions', '我还没决定去不去上课', '我'],
     ['decisions', '我决定去上课，但后来取消了', '我'],
     ['decisions', '我也在慢慢改变', '我'],
     ['commitments', '你下次要提醒我', '我', { direction: 'by_self' }],

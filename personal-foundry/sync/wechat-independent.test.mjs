@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  extractPersonalChunk, appendSyncChunkReview, persistNewWechatReviews,
+  extractPersonalChunk, appendSyncChunkReview, persistNewWechatReviews, resolveLlmConfig,
   PALANTIR_EXTRACTION_PROMPT, WECHAT_OMISSION_PROMPT,
 } from './sync-personal-life.mjs';
 import { listPendingWechatReviews } from './wechat-action-review.mjs';
@@ -31,19 +31,26 @@ const visit = { kind: 'events', cue: 'appointment', evidenceId: 'b', n: 1, quote
 const source = dm('b', '甲: ' + visit.quote);
 const group = { ...dm('a', '我: 群消息'), isGroup: true };
 
-test('真实提取入口自动二审，仅传单聊局部行，不泄露主模型输出、召回或群聊', async t => {
+test('真实提取入口自动二审，仅传单聊局部行，不泄露主模型输出、召回或群聊，且二审优先使用 omissionModel', async t => {
   const requests = [];
+  const models = [];
   t.mock.method(globalThis, 'fetch', async (_, options) => {
-    const { messages } = JSON.parse(options.body);
+    const { messages, model } = JSON.parse(options.body);
     requests.push(messages);
+    models.push(model);
     const data = requests.length === 1 ? primary(2) : { review: [visit, visit] };
     return { ok: true, json: async () => ({
       id: String(requests.length), choices: [{ message: { content: JSON.stringify(data) } }],
     }) };
   });
   const chunk = [group, source];
-  const got = await extractPersonalChunk({ privateRecall: '不传给二审' }, chunk, { baseUrl: 'https://example.invalid' });
+  const got = await extractPersonalChunk(
+    { privateRecall: '不传给二审' },
+    chunk,
+    { baseUrl: 'https://example.invalid', model: 'deepseek-flash', omissionModel: 'deepseek-chat' },
+  );
   assert.equal(got.ok, true);
+  assert.deepEqual(models, ['deepseek-flash', 'deepseek-chat']);
   assert.deepEqual(requests.map(m => m[0].content), [PALANTIR_EXTRACTION_PROMPT, WECHAT_OMISSION_PROMPT]);
   assert.deepEqual(JSON.parse(requests[1][1].content), [
     { evidenceId: 'b', lines: [{ n: 1, speaker: 'peer', text: visit.quote }] },
@@ -129,18 +136,113 @@ test('对方个人出行、工作、转述、撤销和无关问句不能支持�
   }
 });
 
-test('义务需要可执行对象，否定、转述和工作不成为决定或任务', async () => {
+test('义务需要可执行对象，未决、反悔、转述和工作不成为决定或任务；明确的本人停做决定允许入队', async () => {
   for (const [kind, cue, quote] of [
     ['tasks', 'obligation', '我需要休息'], ['tasks', 'obligation', '我不需要买票'],
-    ['tasks', 'obligation', '我需要给客户寄东西'], ['decisions', 'choice', '我决定不买票了'],
-    ['decisions', 'choice', '我决定放弃这次出行'], ['decisions', 'choice', '我决定不再参加'],
+    ['tasks', 'obligation', '我需要给客户寄东西'], ['decisions', 'choice', '我还没决定买不买票'],
+    ['decisions', 'choice', '我决定去旅行但后来取消了'], ['decisions', 'choice', '我决定和客户签合同'],
   ]) {
     const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind, cue }]);
     assert.deepEqual(got.review, [], quote);
   }
+  for (const quote of ['哦,我决定不买票了', '我决定放弃这次出行', '我决定不再参加']) {
+    const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind: 'decisions', cue: 'choice' }]);
+    assert.equal(got.review.length, 1, quote);
+    assert.equal(got.review[0].kind, 'decisions');
+  }
   const quote = '我需要给孩子交学费';
   const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind: 'tasks', cue: 'obligation' }]);
   assert.equal(got.review[0].kind, 'tasks');
+});
+
+test('二审保留口语承诺与将来启动计划，拦截同段后续撤回的求助，并支持已核验单聊联系人绑定与多气泡活动待核', async () => {
+  // 1. Spoken Chinese commitments + existential "有没有" not treated as negation
+  for (const quote of ['那我寄给你。', '我等下给你确认时间', '忙完我跟你说', '我这两天再查查看有没有备件']) {
+    const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind: 'commitments', cue: 'promise' }]);
+    assert.equal(got.review.length, 1, quote);
+    assert.equal(got.review[0].kind, 'commitments');
+  }
+  // 2. Peer request withdrawn later in the same DM segment is dropped
+  const withdrawn = await fixture(
+    [dm('b', '甲: 要不周末一起去郊外', '甲: 你帮我订两张门票', '我: 我先看看天气情况', '甲: 算了不用了')],
+    [{ ...visit, n: 2, quote: '你帮我订两张门票', kind: 'tasks', cue: 'request' }],
+  );
+  assert.deepEqual(withdrawn.review, []);
+  // 3. Verified 1:1 DM allows commitment peer binding even when peer only sent a brief reply
+  const dmChunk = [dm('b', '甲: 好的', '我: 那我寄给你。')];
+  const bound = await fixture(dmChunk, [], {
+    ...primary(2),
+    audit: [[1, '闲聊', '简短回应'], [2, '承诺', '寄给对方']],
+    people: [{ key: 'peer1', contactIdentityId: 'private-cid', sourceNos: [1] }],
+    commitments: [{ key: 'c1', direction: 'by_self', counterpartyPersonKey: 'peer1', evidenceId: 'b', sourceNos: [2] }],
+  });
+  assert.equal(bound.batch.commitments.length, 1);
+  assert.equal(bound.batch.people.length, 0);
+  // 4. Held multi-bubble Pass-1 event proposal safely routes to private review queue (never batch)
+  const multi = await fixture(
+    [dm('b', '我: 可以帮我约一节游泳课吗', '甲: 今天晚上的那节吗', '我: 是的', '甲: 好的')],
+    [],
+    {
+      ...primary(4),
+      audit: [[1, '待办', '请代订'], [2, '不确定', '问时段'], [3, '活动', '确认上课'], [4, '承诺', '应允']],
+      events: [{ key: 'e1', operation: 'schedule', evidenceId: 'b', sourceNos: [3, 4] }],
+    },
+  );
+  assert.equal(multi.batch.events.length, 0);
+  assert.ok(multi.review.some(r => r.kind === 'events' && r.sourceNos.includes(3)));
+  // 5. Structural-only second pass accepts unseen everyday Chinese without verb whitelists,
+  //    accepts just-booked future events ("刚刚约了..."), and rejects conditional/laughter banter.
+  const plan = await fixture(
+    [dm('b', '我: 以后我要开始训练了')],
+    [{ ...visit, n: 1, quote: '以后我要开始训练了', kind: 'decisions', cue: 'choice' }],
+  );
+  assert.equal(plan.review.length, 1);
+  assert.equal(plan.review[0].kind, 'decisions');
+
+  const unseen = await fixture(
+    [dm('b',
+      '我: 明天顺手把发票塞进你信箱',
+      '我: 我刚刚约了下午三点去洗牙',
+      '甲: 如果有空的话周末顺便来玩',
+      '我: 哈哈哈笑死我了明天一定去',
+    )],
+    [
+      { ...visit, n: 1, quote: '明天顺手把发票塞进你信箱', kind: 'commitments', cue: 'promise' },
+      { ...visit, n: 2, quote: '我刚刚约了下午三点去洗牙', kind: 'events', cue: 'appointment' },
+      { ...visit, n: 3, quote: '如果有空的话周末顺便来玩', kind: 'events', cue: 'appointment' },
+      { ...visit, n: 4, quote: '哈哈哈笑死我了明天一定去', kind: 'commitments', cue: 'promise' },
+    ],
+  );
+  assert.deepEqual(unseen.review.map(r => [r.kind, r.sourceNos]), [
+    ['commitments', [1]],
+    ['events', [2]],
+  ]);
+});
+
+test('resolveLlmConfig 在支持列表含 deepseek-chat 时为二审自动启用 deepseek-chat', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wx-llm-cfg-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const saved = {
+    MDN_AIP_MODEL: process.env.MDN_AIP_MODEL,
+    MDN_AIP_SUPPORTED_MODELS: process.env.MDN_AIP_SUPPORTED_MODELS,
+    MDN_WECHAT_OMISSION_MODEL: process.env.MDN_WECHAT_OMISSION_MODEL,
+  };
+  delete process.env.MDN_AIP_MODEL;
+  delete process.env.MDN_AIP_SUPPORTED_MODELS;
+  delete process.env.MDN_WECHAT_OMISSION_MODEL;
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  await writeFile(join(dir, 'env'), 'MDN_AIP_MODEL=deepseek-flash\nMDN_AIP_SUPPORTED_MODELS=deepseek-flash,deepseek-chat\n');
+  const cfg = resolveLlmConfig(dir);
+  assert.equal(cfg.model, 'deepseek-flash');
+  assert.equal(cfg.omissionModel, 'deepseek-chat');
+
+  await writeFile(join(dir, 'env'), 'MDN_AIP_MODEL=deepseek-flash\nMDN_AIP_SUPPORTED_MODELS=deepseek-flash\n');
+  assert.equal(resolveLlmConfig(dir).omissionModel, 'deepseek-flash');
 });
 
 test('回执标识不能通过增加空白字符冒充独立请求', async () => {

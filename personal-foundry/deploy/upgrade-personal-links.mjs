@@ -1,4 +1,4 @@
-// PersonalLife 1.5 → 1.6 → 1.6.1. Only the Apollo executor may enter the mutation hooks.
+// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2. Only the Apollo executor may enter the mutation hooks.
 // Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
 import assert from 'node:assert/strict';
 import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
@@ -70,10 +70,12 @@ export function personalProjection(source, controlPlane) {
   assert.deepEqual(new Set(workflows.map(w => w.name)), flowNames);
   assert.equal(new Set(workflows.map(w => w.workflowId)).size, 3);
   assert(!schedules.some(s => s.pinnedRelease), 'Pinned personal schedules need explicit migration');
+  const sourceVersion = solutions[0].version || '1.6.0';
+  const sourceTag = sourceVersion.replaceAll('.', '');
   return structuredClone({
     format: source.format, stage: source.stage, channel: source.channel,
-    baselineId: 'mdn-prod-personal-160-source-' + solutions[0].ontologyRelease.slice(0, 16),
-    name: 'PersonalLife 1.6.0 · scoped source', apollo: controlPlane, foundry: source.foundry,
+    baselineId: 'mdn-prod-personal-' + sourceTag + '-source-' + solutions[0].ontologyRelease.slice(0, 16),
+    name: 'PersonalLife ' + sourceVersion + ' · scoped source', apollo: controlPlane, foundry: source.foundry,
     solutions, workflows, schedules, agents: null,
   });
 }
@@ -154,8 +156,11 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   }
   Object.assign(sol, next);
   out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
-  out.name = upgrade.patch ? 'PersonalLife 1.6.1 · task queries and WeChat coverage' :
-    'PersonalLife 1.6 · execution evidence and participants';
+  out.name = upgrade.version === '1.6.2'
+    ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
+    : upgrade.patch
+      ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
+      : 'PersonalLife 1.6 · execution evidence and participants';
   assert(syncHash && windowHash && reviewHash && (upgrade.patch || reconcileHash), 'Missing sync script digest');
   out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash + '. WeChat window SHA256 ' + windowHash +
     '. WeChat action review SHA256 ' + reviewHash +
