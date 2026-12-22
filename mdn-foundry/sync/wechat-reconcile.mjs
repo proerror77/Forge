@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { resolveGatewayOperatorToken } from './foundry-pipeline-trigger.mjs';
 import { createGatewayClient } from './sync-crm-state.mjs';
 import {
-  computeStableLatestRef, desensitizeIntakeText, makePeerFingerprint, makeSafeSourceId,
+  computeStableLatestRef, desensitizeIntakeText, loadTriageOverrides, makePeerFingerprint, makeSafeSourceId,
 } from './collect-comm-intake.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -80,9 +80,10 @@ function prepare(key, message) {
     || typeof m.text !== 'string' || !m.text.trim()) return null;
   const text = safeBody(m.text);
   if (!text) return null;
-  const stableId = 'wx-backfill-' + digest([key, id]).slice(0, 36);
+  const messageHash = digest([key, id]);
+  const stableId = 'wx-backfill-' + messageHash.slice(0, 36);
   return {
-    key, session: key.slice(3), stableId, text, time, at: new Date(time).toISOString(),
+    key, session: key.slice(3), messageHash, stableId, text, time, at: new Date(time).toISOString(),
     version: digest([m.direction, time, m.text.trim()]),
     sourceId: makeSafeSourceId('wechat', key.slice(3), computeStableLatestRef({ messages: [{ ...m, id }] })),
   };
@@ -137,7 +138,7 @@ function containsPersonalMessage(p, m) {
   });
 }
 
-async function history(client, snapshot, key) {
+async function history(client, snapshot, key, forcePrivate) {
   const peerFingerprint = makePeerFingerprint('wechat', key);
   const sessionKey = key.slice(3);
   const [intakes, interactions] = await Promise.all([
@@ -146,6 +147,8 @@ async function history(client, snapshot, key) {
   ]);
   const company = intakes.filter(p => p.peerFingerprint === peerFingerprint && p.channel === 'wechat');
   const personal = interactions.filter(p => p.sessionKey === sessionKey && p.channel === 'wechat');
+  // Owner decisions supersede session-level claims, never message-level duplicate checks.
+  if (forcePrivate) return { owner: 'personal', company, personal };
   const claims = [key, peerFingerprint].map(k => snapshot.companyRoutedRawKeys?.[k]).filter(Boolean);
   if (company.some(p => p.confirmationState === 'confirmed' && ['personal', 'service', 'ads'].includes(p.relationshipClass))
     || claims.some(r => r.channel !== 'wechat' || (r.rawKey && r.rawKey !== key) || !isCompany(r))
@@ -158,22 +161,23 @@ async function history(client, snapshot, key) {
 async function reconcileOne(m, h, client, apply) {
   if (h.status) return h.status;
   const company = h.owner === 'company';
+  const inIntake = h.company.some(p => p.sourceId === m.sourceId || (Date.parse(p.occurredAt) === m.time &&
+    (p.topicSummary === m.text || p.topicSummary?.endsWith('；' + m.text))));
+  if (!company && (inIntake || (await rows(client.company, 'Evidence', { sourceId: m.sourceId })).length)) {
+    return 'conflicts';
+  }
   const dest = destination(m, company);
   const target = client[h.owner];
   const lookup = () => rows(target, dest.type, { id: dest.id });
   const prior = await lookup();
   if (prior.length) return prior.length === 1 && matches(prior[0], m, dest) ? 'verified' : 'conflicts';
   if (company) {
-    const existing = h.company.some(p => p.sourceId === m.sourceId || (Date.parse(p.occurredAt) === m.time &&
-      (p.topicSummary === m.text || p.topicSummary?.endsWith('；' + m.text))));
-    if (existing) return 'verified';
+    if (inIntake) return 'verified';
     const evidence = await rows(target, 'Evidence', { sourceId: m.sourceId });
     if (evidence.length) return evidence.length === 1 && evidence[0].sourceSystem === 'wechat'
       && Date.parse(evidence[0].occurredAt) === m.time && evidence[0].notes === m.text ? 'verified' : 'conflicts';
   } else {
     if (h.personal.some(p => containsPersonalMessage(p, m))) return 'verified';
-    // Earlier company backfills must never be silently copied across the domain boundary.
-    if ((await rows(client.company, 'Evidence', { sourceId: m.sourceId })).length) return 'conflicts';
   }
   if (!apply) return 'planned';
   await target.applyAction(dest.action, m.stableId, dest.input);
@@ -185,7 +189,7 @@ async function reconcileOne(m, h, client, apply) {
 /** Inject { company, personal } with queryAll(type, where) -> [{properties}]
  * and applyAction(action, requestId, input). No writes unless apply === true. */
 export async function reconcileMessages({
-  queuePath, snapshotPath, now = Date.now(), days = 3, apply = false, client = createReconcileClient(),
+  queuePath, snapshotPath, overridesPath, now = Date.now(), days = 3, apply = false, client = createReconcileClient(),
 }) {
   if (![3, 7, 30].includes(days) || !Number.isFinite(now)) throw new Error('invalid_reconcile_window');
   const report = {
@@ -201,6 +205,7 @@ export async function reconcileMessages({
   if (queue?.format !== 'wechat-backfill-v1' || !Array.isArray(queue.channels?.wechat)) {
     throw new Error('invalid_wechat_queue');
   }
+  const overrides = await loadTriageOverrides(overridesPath);
   const snapshot = JSON.parse(await readFile(snapshotPath, 'utf8'));
   if (!Array.isArray(snapshot?.channels?.wechat)) throw new Error('invalid_wechat_snapshot');
   const candidates = new Map(), versions = new Map(), conflicts = new Set(), histories = new Map();
@@ -240,7 +245,12 @@ export async function reconcileMessages({
   for (const m of candidates.values()) {
     if (conflicts.has(m.stableId)) { report.conflicts++; continue; }
     try {
-      if (!histories.has(m.key)) histories.set(m.key, history(client, snapshot, m.key));
+      const rule = overrides[m.key];
+      if (rule?.wechatScope === 'mixed' && !rule.personalMessageHashes?.includes(m.messageHash)) {
+        report.unknown++;
+        continue;
+      }
+      if (!histories.has(m.key)) histories.set(m.key, history(client, snapshot, m.key, Boolean(rule?.wechatScope)));
       const h = await histories.get(m.key);
       const result = await reconcileOne(m, h, client, apply === true);
       if (result === 'created' || result === 'verified') {

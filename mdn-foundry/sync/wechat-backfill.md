@@ -2,6 +2,21 @@
 
 当会话时间继续更新、正文停滞，或采集器报告未知分片时，用这个脚本找出已有备用文件里能补回的消息。脚本只读取本地文件。没有独立来源时，它不能恢复未读到的正文。
 
+## 可选的守护进程补读
+
+现有主机的适配器由运维手工管理。仅在当前账号已运行微信读取守护进程、已有
+`~/.mdn-company/runtime/wx-reader-0.6.4` 和 `~/.wx-cli/daemon.sock` 时启用。
+在 Forge 根目录核对现有文件并备份后，按主机发布流程安装或更新适配器。
+
+```sh
+install -m 700 mdn-foundry/deploy/wx-collector-daemon-only "$HOME/.mdn-company/runtime/wx-collector-daemon-only"
+```
+
+公司采集入口 `run-channel-extract.sh` 检测到可执行的适配器后，在同一轮采集中仅使用已有缓存和守护进程。
+会话时间仍领先时，按会话最多补读 8 条索引文字或可读分享内容。无需增加定时任务。
+从共享快照的 `channelMeta.wechat.daemonSearch` 核对补读、失败和发件人不明的计数。
+群聊中与本人同名的发言跳过。无法读取的分片和未索引的媒体仍需独立来源核账。
+
 ## 操作
 
 先运行检查。默认读取当前用户的公司采集快照。
