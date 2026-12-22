@@ -1,0 +1,224 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readBillingMessages } from './run-life-automation.mjs';
+import { verifyBillingSnapshot } from './verify-billing-input.mjs';
+
+const ok = data => ({ ok: true, stdout: JSON.stringify(data) });
+const metadata = (id, subject = 'Receipt') => ok({ id, payload: { headers: [
+  { name: 'from', value: 'billing@example.invalid' },
+  { name: 'Subject', value: subject },
+  { name: 'DATE', value: '2026-12-01' },
+] } });
+function bridge(list, get = metadata) {
+  return { bridgePath: 'fixture', runCommand: async (cmd, args) => {
+    assert.equal(cmd, 'python3');
+    assert.equal(args[0], 'fixture');
+    const params = JSON.parse(args.at(-1));
+    return args[4] === 'list' ? list(params) : get(params.id);
+  } };
+}
+
+test('账单日常任务遍历第九条之后的数据，独立重采不继承一天的时间窗口', async () => {
+  let fullScan = false;
+  const opts = bridge(({ pageToken, q }) => {
+    assert.equal(q.includes('newer_than:'), !fullScan);
+    return ok(pageToken ? { messages: [{ id: 'ninth' }] } :
+      { messages: Array.from({ length: 8 }, (_, i) => ({ id: 'fixture' + i })), nextPageToken: 'second' });
+  }, id => metadata(id, id === 'ninth' ? 'Payment failed' : 'Receipt'));
+  const { messages, coverage } = await readBillingMessages(opts);
+  assert.equal(messages.length, 9);
+  assert.equal(coverage.pages, 2);
+  assert.equal(coverage.messages, 9);
+  assert.ok(!JSON.stringify(coverage).includes('ninth'));
+  fullScan = true;
+  await assert.rejects(verifyBillingSnapshot(opts), /不能证明空批次/);
+});
+
+test('只有明确空结果或完整读取后无扣费失败的结果可核实空文件', async () => {
+  for (const data of [{ resultSizeEstimate: 0 }, { messages: [{ id: 'test' }] }]) {
+    const result = await verifyBillingSnapshot(bridge(() => ok(data)));
+    assert.equal(result.confirmedEmpty, true);
+    assert.equal(result.csv, 'id,dedupeKey,updatedAt,row_json\n');
+    assert.equal(result.coverage.fullScan, true);
+  }
+});
+
+test('空响应、缺页、重复、伪空、异常退出、缺邮件头与身份错误不能变成空证据', async () => {
+  for (const data of [{}, { messages: [] }, { messages: [], resultSizeEstimate: 2 },
+    { messages: [{ id: 'x' }], nextPageToken: 'loop' }, { messages: [{ id: 'x' }], hasMore: true },
+    { messages: [{ id: 'x' }, { id: 'x' }] }, { messages: [{}] }, { error: {}, resultSizeEstimate: 0 }]) {
+    await assert.rejects(verifyBillingSnapshot(bridge(() => ok(data))));
+  }
+  await assert.rejects(verifyBillingSnapshot(bridge(() => ({ ok: false }))), /列表失败/);
+  const read = () => ok({ messages: [{ id: 'sensitive' }] });
+  for (const get of [() => ok({}), () => metadata('wrong'), () => ({ ok: false }), () => metadata('sensitive', '')])
+    await assert.rejects(verifyBillingSnapshot(bridge(read, get)), /元数据读取失败/);
+});
+
+test('汇总逐条失败的摘要，不暴露消息标识、内容或下游异常明文', async () => {
+  const ids = ['sensitive-a', 'sensitive-b'];
+  await assert.rejects(verifyBillingSnapshot(bridge(() => ok({ messages: ids.map(id => ({ id })) }),
+    () => { throw new Error('sensitive'); })), err => {
+    assert.ok(!err.message.includes('sensitive'));
+    return ids.every(id => err.message.includes(createHash('sha256').update(id).digest('hex').slice(0, 14)));
+  });
+});
+
+test('Gmail 桥接缺失时保留独立提醒预览，失败退出且无外部写入', async t => {
+  const { runLifeAutomation, resolveCliExitCode } = await import('./run-life-automation.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const home = mkdtempSync(join(tmpdir(), 'billing-read-'));
+  const previous = process.env.MDN_GWS_BRIDGE_PATH;
+  process.env.MDN_GWS_BRIDGE_PATH = join(home, 'absent');
+  t.after(() => {
+    rmSync(home, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.MDN_GWS_BRIDGE_PATH;
+    else process.env.MDN_GWS_BRIDGE_PATH = previous;
+  });
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    calls.push([url, JSON.parse(opts.body).function]);
+    return Response.json({ items: [{ id: 's-a', status: 'payment_failed', serviceName: 'fixture' }] });
+  });
+  const result = await runLifeAutomation({ job: 'subs-alert', mode: 'dry-run', personalHomeDir: home,
+    personalGatewayUrl: 'http://mock.invalid', personalToken: 'fixture', companyToken: 'fixture', companyGatewayUrl: 'http://mock.invalid' });
+  assert.equal(resolveCliExitCode(result), 1);
+  assert.equal(result.billingCoverage, null);
+  assert.equal(result.delivery.dispatched, false);
+  assert.deepEqual(calls, [['http://mock.invalid/ontology/functions', 'ListSubscriptions']]);
+});
+
+test('全量读取与首批可写范围独立，拒绝共享词、歧义、多产品和非活动订阅', async () => {
+  const { billingWriteTarget } = await import('./run-life-automation.mjs');
+  const targets = ['Acme Cloud', 'Acme Studio'].map((name, i) => ({ name, id: 's' + i, status: 'active', revision: 1 }));
+  const match = (subject, items = targets) => billingWriteTarget({ originalBatch: true, subject }, items);
+  assert.equal(match('Payment Failed Acme'), null);
+  assert.equal(match('Payment Failed Acme Cloud'), targets[0]);
+  assert.equal(match('Payment Failed Acme Cloud + Acme Studio'), null);
+  assert.equal(match('Payment Failed Acme Cloud', [targets[0], { ...targets[0], id: 's2' }]), null);
+  for (const status of ['paused', 'cancel_pending', 'watch', 'cancelled', 'resolved', 'payment_failed', undefined])
+    assert.equal(match('Acme Cloud Payment Failed', [{ ...targets[0], status }]), null);
+  const opts = bridge(({ pageToken, maxResults }) => {
+    assert.equal(maxResults, 8);
+    return ok(pageToken ? { messages: [{ id: 'b' }] } : { messages: [{ id: 'a' }], nextPageToken: 'next' });
+  }, id => metadata(id, 'Acme Cloud Payment failed'));
+  const { messages } = await readBillingMessages(opts);
+  assert.equal(billingWriteTarget(messages[0], targets), targets[0]);
+  assert.equal(billingWriteTarget(messages[1], targets), null);
+});
+
+test('有历史候选时不能靠近一天空批次推进，核验重叠窗口并拒绝断档和未来水位', async () => {
+  const { billingFailureCode } = await import('./verify-billing-input.mjs');
+  const collectedAt = '2026-12-20T10:00:00.000Z';
+  const priorBilling = '2026-12-16T10:00:00.000Z';
+  const from = Date.parse(priorBilling) - 86400000;
+  const read = (prior, { omitted = false, recentFailure = false, lateFailure = true } = {}) => verifyBillingSnapshot({
+    collectedAt, priorBilling: prior, ...bridge(({ q }) => {
+      if (q.startsWith('after:')) {
+        assert.ok(q.startsWith('after:' + (from / 1000 - 1) + ' '));
+        return ok(omitted ? { resultSizeEstimate: 0 } : { messages: [{ id: 'new' }] });
+      }
+      return ok({ messages: [{ id: 'old' }, { id: 'new' }] });
+    }, id => {
+      const data = JSON.parse(metadata(id, (id === 'old' ? lateFailure : recentFailure) ? 'Payment Failed' : 'Receipt').stdout);
+      return ok({ ...data, internalDate: String(from + (id === 'old' ? -99999 : 99999)) });
+    }),
+  });
+  await assert.rejects(read(null), err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED' &&
+    err.coverage.historicalCandidates === 1 && !err.coverage.continuous);
+  await assert.rejects(read(priorBilling), err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED' &&
+    err.coverage.historicalCandidates === 1 && err.coverage.periodCandidates === 0 && !err.coverage.continuous);
+  const result = await read(priorBilling, { lateFailure: false });
+  assert.ok(result.coverage.continuous);
+  assert.equal(result.coverage.historicalCandidates, 0);
+  assert.equal(result.coverage.periodCandidates, 0);
+  assert.equal(result.coverage.overlapMessages, 1);
+  await assert.rejects(read(priorBilling, { omitted: true }), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
+  await assert.rejects(read(priorBilling, { lateFailure: false, recentFailure: true }), err => billingFailureCode(err) === 'BILLING_CANDIDATE_PRESENT');
+  await assert.rejects(read(collectedAt), err => billingFailureCode(err) === 'BILLING_ANCHOR_INVALID');
+  await assert.rejects(verifyBillingSnapshot({ collectedAt, priorBilling, ...bridge(
+    ({ q }) => ok(q.startsWith('after:') ? { messages: [{ id: 'late' }] } : { resultSizeEstimate: 0 }),
+    id => ok({ ...JSON.parse(metadata(id, 'Payment failed').stdout), internalDate: String(from - 1) }),
+  ) }), err => billingFailureCode(err) === 'BILLING_COVERAGE_GAP');
+  assert.equal(billingFailureCode(new Error('sensitive detail')), 'BILLING_UNVERIFIED');
+});
+
+test('子进程 --personal-home 的账单写入、状态与默认目录隔离，只有唯一活动产品可执行', async t => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { createServer } = await import('node:http');
+  const home = mkdtempSync(join(tmpdir(), 'billing-cli-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const selected = join(home, 'explicit');
+  const fallback = join(home, 'default');
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const payload = JSON.parse(body);
+    const route = payload.action ?? payload.function ?? req.url.split('/').at(-1);
+    calls.push(route);
+    const responses = {
+      ListSubscriptions: { items: ['Acme Cloud', 'Acme Studio', 'Beta', 'Gamma'].map((serviceName, i) =>
+        ({ serviceName, id: 's' + i, revision: 1, status: i === 2 ? 'paused' : 'active' })) },
+      list_pipelines: { items: [{ id: 'billing-pipeline', name: 'personal-subs-billing-evidence-pipeline', version: '1.1.0' }] },
+      capture_input_snapshot: { id: 'snapshot' },
+      run_pipeline: { id: 'build', state: 'succeeded', inputRows: 1, emittedRows: 1, droppedRows: 0, quarantinedRows: 0 },
+      FlagSubscriptionPaymentFailure: { id: 's0' }, RequestSelfSync: { id: 'mock' },
+    };
+    res.writeHead(responses[route] ? 200 : 400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(responses[route] ?? {}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  // 只运行临时的本地桥接模拟，所有网关调用均指向临时回环服务。
+  writeFileSync(join(home, 'python3'), '#!' + process.execPath + '\n' + `
+    const {id, pageToken} = JSON.parse(process.argv.at(-1));
+    const products = {a:'Acme', b:'Acme Cloud Acme Studio', c:'Beta', d:'Acme Cloud', e:'Gamma'};
+    console.log(JSON.stringify(id ? {id, payload:{headers:[
+      {name:'From',value:'billing@example.invalid'}, {name:'Subject',value:products[id]+' payment failed'},
+      {name:'Date',value:'2026-12-20'}]}} : pageToken ? {messages:[{id:'e'}]} :
+      {messages:['a','b','c','d'].map(id=>({id})),nextPageToken:'next'}));
+  `, { mode: 0o700 });
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    fileURLToPath(new URL('./run-life-automation.mjs', import.meta.url)),
+    '--job', 'subs-alert', '--apply', '--personal-token', 'fixture', '--personal-home', selected,
+    '--personal-gateway-url', 'http://127.0.0.1:' + server.address().port,
+  ], { env: { PATH: home, HOME: home, MDN_PERSONAL_HOME: fallback, MDN_GWS_BRIDGE_PATH: join(home, 'python3') } });
+  const result = JSON.parse(stdout);
+  assert.deepEqual(result.flaggedSubscriptionIds, ['s0']);
+  assert.equal(result.billingNeedsReview.length, 4);
+  assert.equal(result.billingCoverage.messages, 5);
+  assert.deepEqual(calls, ['ListSubscriptions', 'list_pipelines', 'capture_input_snapshot', 'run_pipeline',
+    'FlagSubscriptionPaymentFailure', 'RequestSelfSync']);
+  assert.equal(existsSync(fallback), false);
+  assert.ok(existsSync(join(selected, 'state', 'subs-alert-state.json')));
+  assert.match(readFileSync(join(selected, 'pipeline-inputs', 'subs_billing_evidence.csv'), 'utf8'), /messages\/d/);
+});
+
+test('billingFailure 排除 GitHub 仓库/CI 通知误报，同时保留真实 GitHub 与 Anthropic 扣费失败', async () => {
+  const { billingFailure } = await import('./run-life-automation.mjs');
+  assert.equal(billingFailure({
+    from: 'CI Bot <notifications@github.com>',
+    subject: '[owner/repo] PR run failed: CI - Shopify payment tests (abc1234)',
+  }), false);
+  assert.equal(billingFailure({
+    from: 'GitHub Actions <noreply@example.invalid>',
+    subject: '[owner/repo] Workflow run failed: billing integration tests',
+  }), false);
+  assert.equal(billingFailure({
+    from: 'GitHub Billing <billing@github.com>',
+    subject: 'Payment failed for your GitHub subscription',
+  }), true);
+  assert.equal(billingFailure({
+    from: 'Anthropic <invoice@mail.anthropic.com>',
+    subject: 'NT$630.00 payment to Anthropic, PBC was unsuccessful',
+  }), true);
+});
