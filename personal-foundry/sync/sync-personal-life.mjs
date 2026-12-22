@@ -3888,9 +3888,9 @@ const MOVED = /(?:已(?:经|經)?|确认|確認)(?:改期|改到|改为|改為|�
 const MEET = /^(?:今天|今晚|明天|明早|明晚|后天|後天|(?:周|週|星期)[一二三四五六日天])(?:上午|下午|晚上|早上)?(?:[一二三四五六七八九十两兩\d]+[点點]半?|\d{1,2}:\d\d)[\p{L}\d]{1,16}(?:碰头|碰頭|见面|見面)[。!！\s]*$/u;
 const DIRECT_BENEFICIARY = /(?:给|給|帮|幫|替|为|為|向|答应|答應)(?:你|您)(?!的|们|們|家|爸|妈|媽|哥|姐|弟|妹|朋友|同事|同学|同學|孩子|儿子|兒子|女儿|女兒|老公|老婆)|\b(?:promise|help|send|give|call|bring|meet|tell|show|pay|take|to|for) you\b/i;
 const REMINDER_ASIDE = /[,。]\s*(?:记得|記得)提醒我[。!！\s]*$/u;
-const DECIDED = /(?:^|[，,。！!\s])(?:(?:哦|嗯|好|行|那|其实|其實)[，,\s]*)?(?:我|我们|我們)?(?:已经|已經|最终|最終)?(?:决定|決定|选定|選定|确定采用|確定採用|拍板|就选|就選)(?:了)?[^了。，,\s].+|^(?:i|we)(?: have|['’]ve)? (?:decided|chose|selected|settled on)\b.+/i;
+const DECIDED = /(?:^|[，,。！!\s])(?:(?:哦|嗯|好|行|那|其实|其實)[，,\s]*)?(?:我|我们|我們)?(?:已经|已經|最终|最終|现在|現在)?(?:决定|決定|选定|選定|确定采用|確定採用|拍板|就选|就選)(?:了)?[^了。，,\s].+|^(?:i|we)(?: have|['’]ve)? (?:decided|chose|selected|settled on)\b.+/i;
 const DECISION_UNDECIDED = /(?:[没沒]|还[没沒]|尚未|未|不)(?:有)?(?:决定|決定|确定|確定|想好|定好)|\b(?:haven['’]t|have not|not|never) decided\b/i;
-const DECISION_REVERSED = /反悔|撤回|作废|作廢|改主意|改变主意|不算了|(?:但|后来|後來|最终|最終).{0,12}(?:没|沒|不再|不去|取消)|\b(?:reversed|withdrew|changed my mind)\b/i;
+const DECISION_REVERSED = /反悔|撤回|作废|作廢|改主意|改变主意|不算了|(?:(?:但(?:是)?|不[过過])|[，,。.!;！；]\s*(?:[后後][来來]|最[终終]|结果|結果|现在|現在|已[经經]|我))(?!.{0,6}(?:决定|決定|选定|選定|拍板)).{0,16}(?:[没沒]|不(?:再|去|想|打算|用|要|做|[买買]|[选選]|采[纳納]|採[纳納]|考虑|考慮)|放[弃棄]|取消|算了|停了)|\b(?:reversed|withdrew|changed my mind|but (?:gave up|abandoned|dropped|decided against|don['’]t want|no longer))\b/i;
 // Require the speaker ("我") to be the direct actor—never a possessive
 // ("我妈明天给你寄") or delegated/causative subject ("我让同事帮你办").
 const SPOKEN_SELF_ACTOR = '我(?!(?:的|们|們|家|爸|妈|媽|爹|娘|公|婆|爷|爺|奶|哥|姐|弟|妹|叔|姨|舅|姑|伯|婶|嬸|老[公婆爸妈媽]|媳[妇婦]|女[友儿兒]|男[友朋]|朋友|同[事学學]|老[板师師]|助理|秘[书書]|司[机機]|阿姨|保姆|孩子|小孩|[儿兒][子童]|[对對]象|伴[侣侶]|合伙人|房[东東]|[教訓][练練]|[让讓叫请請]|找人|托人))';

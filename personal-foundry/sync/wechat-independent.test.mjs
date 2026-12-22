@@ -140,7 +140,8 @@ test('义务需要可执行对象，未决、反悔、转述和工作不成为�
   for (const [kind, cue, quote] of [
     ['tasks', 'obligation', '我需要休息'], ['tasks', 'obligation', '我不需要买票'],
     ['tasks', 'obligation', '我需要给客户寄东西'], ['decisions', 'choice', '我还没决定买不买票'],
-    ['decisions', 'choice', '我决定去旅行但后来取消了'], ['decisions', 'choice', '我决定和客户签合同'],
+    ['decisions', 'choice', '我决定去旅行但后来取消了'], ['decisions', 'choice', '我决定采用方案甲,但我已经放弃了'],
+    ['decisions', 'choice', '我决定采用方案甲,但现在不想用了'], ['decisions', 'choice', '我决定和客户签合同'],
   ]) {
     const got = await fixture([dm('b', '我: ' + quote)], [{ ...visit, quote, kind, cue }]);
     assert.deepEqual(got.review, [], quote);
