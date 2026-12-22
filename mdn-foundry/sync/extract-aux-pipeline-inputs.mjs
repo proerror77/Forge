@@ -21,7 +21,7 @@ import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.
 import {
   resolveGatewayOperatorToken,
   triggerFoundryPipelines,
-  writeCsvIfChanged,
+  writeCsvIfChanged, formatCsv,
   writeFileIfChanged,
 } from './foundry-pipeline-trigger.mjs';
 import {
@@ -222,6 +222,13 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
       eligible.push({ id, guid });
     }
     eligible.sort((a, b) => a.id.localeCompare(b.id));
+    if (opts.verifySnapshot && (eligible.length > maxTasks ||
+        new Set(allLinked.map(row => row.ref?.id)).size !== allLinked.length || allLinked.some(row =>
+      row.ref?.type !== 'WorkItem' || !row.ref.id || row.properties?.sourceSystem !== 'feishu_task' ||
+      !['todo', 'in_progress', 'blocked', 'done', 'cancelled'].includes(row.properties.status) ||
+      (OPEN_WORK_ITEM_STATUSES.has(row.properties.status) && !eligible.some(x => x.id === row.ref?.id))))) {
+      throw new Error('未核实所有飞书待办绑定');
+    }
     candidates.push(...eligible.slice(0, maxTasks));
   }
 
@@ -269,6 +276,13 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
 
   records.sort((a, b) => a.id.localeCompare(b.id));
 
+  if (opts.verifySnapshot) {
+    if (mode !== 'all_linked' || warnings.length || seenWorkItems.size !== candidates.length) {
+      throw new Error('飞书待办采集不完整');
+    }
+    return { complete: true, confirmedEmpty: records.length === 0, rows: records.length,
+      csv: formatCsv(['id','name','taskGuid','workItemId','eventDigest'], records) };
+  }
   let csvChange = null;
   if (!dryRun) {
     mkdirSync(outputDir, { recursive: true });
@@ -287,20 +301,27 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
 
 async function queryAllObjects(gatewayUrl, token, type, fetchImpl = fetch) {
   const items = [];
+  const seen = new Set();
   let cursor;
   for (let page = 0; page < 50; page++) {
     const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } }),
+      signal: AbortSignal.timeout(35000),
     });
     if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
+    if (!Array.isArray(data.items)) throw new Error('Missing items');
+    const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next) return items;
-    if (next === cursor) throw new Error(`Query ${type} returned a repeated cursor`);
+    if (next == null || next === '') {
+      if (data.hasMore || data.has_more) throw new Error('Missing query cursor');
+      return items;
+    }
+    if (!batch.length || typeof next !== 'string' || !next.trim() || seen.has(next)) throw new Error('Invalid cursor');
+    seen.add(next);
     cursor = next;
   }
   throw new Error(`Query ${type} exceeded the snapshot pagination limit`);
@@ -311,10 +332,13 @@ async function queryLink(gatewayUrl, token, targetType, fromRef, linkName, fetch
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ query: { type: targetType, from: { object: fromRef, link: linkName } } }),
+    signal: AbortSignal.timeout(35000),
   });
   if (!res.ok) throw new Error(`Follow ${fromRef.type}.${linkName} failed: HTTP ${res.status}`);
   const data = await res.json();
-  return Array.isArray(data.items) ? data.items : [];
+  if (!Array.isArray(data.items) || data.hasMore || data.has_more || data.nextCursor || data.cursor)
+    throw new Error('Incomplete organization link query');
+  return data.items;
 }
 
 const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人/i;
@@ -487,27 +511,87 @@ async function fetchFeishuMinutesIntoMap({
   runCommand,
   warnings,
   identityIssues,
+  fullScan = false,
+  minutesCounts,
   now = new Date(),
 }) {
   let newMinutesCount = 0;
   try {
     const startDate = new Date(now.getTime() - 14 * 86400_000).toISOString().slice(0, 10);
-    const searchOut = await runCommand(
-      larkCli,
-      ['minutes', '+search', '--as', 'user', '--start', startDate, '--page-size', '20', '--format', 'json'],
-      { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
-    );
-    if (searchOut && searchOut.ok === false) {
-      throw new Error(searchOut.stderr || 'lark-cli minutes +search failed');
-    }
-    const parsed = JSON.parse(String(searchOut?.stdout ?? '').trim());
-    const items = parsed?.data?.items ?? [];
+    const endDate = now.toISOString();
+    const items = [];
+    let pageToken;
+    const pages = new Set();
+    do {
+      if (pages.size >= 100) throw new Error('妙记分页超限');
+      const searchOut = await runCommand(larkCli, [
+        'minutes', '+search', '--as', 'user', ...(fullScan ? ['--end', endDate] : ['--start', startDate]),
+        '--page-size', '20', '--format', 'json', ...(pageToken ? ['--page-token',pageToken] : []),
+      ], { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
+      if (searchOut?.ok === false) throw new Error('lark-cli minutes +search failed');
+      const parsed = JSON.parse(String(searchOut?.stdout ?? '').trim());
+      const data = parsed?.data;
+      if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) throw new Error('缺失妙记列表');
+      items.push(...data.items);
+      if (!fullScan) break;
+      if (data.has_more === false) {
+        if (data.next_page_token || (Number.isInteger(data.total) && data.total !== items.length)) {
+          throw new Error('妙记总数不符');
+        }
+        break;
+      }
+      pageToken = data.page_token ?? data.next_page_token;
+      if (data.has_more !== true || !data.items.length || typeof pageToken !== 'string' ||
+          !pageToken.trim() || pages.has(pageToken)) throw new Error('妙记分页不完整');
+      pages.add(pageToken);
+    } while (pageToken);
+    const seen = new Set();
     for (const m of items) {
       const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
+      if (fullScan && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
+      seen.add(tokenKey);
       if (!tokenKey) continue;
       const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
       if (minutesById.has(evId)) continue;
 
+      // CLI 1.0.96 列表仅返回展示元数据。串行按 token 读取权威详情，不解析展示日期。
+      const needsMetadata = !m.create_time || !(m.title || m.topic) || (fullScan && m.status === undefined);
+      let metadata = m;
+      if (needsMetadata) {
+        try {
+          const result = await runCommand(larkCli, [
+            'minutes', 'minutes', 'get', '--minute-token', tokenKey, '--as', 'user', '--format', 'json',
+          ], { env, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+          const parsed = JSON.parse(result.stdout);
+          metadata = parsed?.data?.minute;
+          // 0 和 1 均有完整详情样本，不据状态推断完成度，后续仍核对身份、标题和内容。
+          if (result.ok === false || parsed.ok === false || (parsed.code ?? 0) !== 0 ||
+              metadata?.token !== tokenKey || !metadata.title?.trim() ||
+              !/^\d{13}$/.test(metadata.create_time) ||
+              ((m.title || m.topic) && (m.title || m.topic) !== metadata.title) ||
+              (m.create_time && String(m.create_time) !== String(metadata.create_time))) throw new Error();
+        } catch {
+          if (fullScan) throw new Error('妙记元数据核对失败');
+          warnings.push('妙记元数据核对失败');
+          continue;
+        }
+      }
+      const title = String(metadata.title || metadata.topic);
+      if ((fullScan || needsMetadata) && (!title.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
+          (m.status !== undefined && String(m.status) !== String(metadata.status)))) {
+        if (fullScan) throw new Error('妙记元数据核对失败');
+        warnings.push('妙记元数据核对失败');
+        continue;
+      }
+      const timestamp = String(metadata.create_time ?? '');
+      const milliseconds = /^\d{13}$/.test(timestamp) ? Number(timestamp) :
+        /^\d{10}$/.test(timestamp) ? Number(timestamp) * 1000 : NaN;
+      if (!Number.isFinite(milliseconds) || milliseconds <= 0 || (fullScan && milliseconds > now.getTime())) {
+        if (fullScan) throw new Error('妙记时间不完整');
+        warnings.push('妙记时间不完整');
+        continue;
+      }
+      const occurredAt = new Date(milliseconds).toISOString();
       let summaryText = '';
       let todoText = '';
       try {
@@ -520,22 +604,45 @@ async function fetchFeishuMinutesIntoMap({
           throw new Error(detOut.stderr || 'lark-cli minutes +detail failed');
         }
         const det = JSON.parse(String(detOut?.stdout ?? '').trim());
-        const entry = Array.isArray(det?.data?.items) ? det.data.items[0] : (det?.data ?? det);
-        summaryText = typeof entry?.summary === 'string' ? entry.summary : JSON.stringify(entry?.summary ?? '');
-        todoText = Array.isArray(entry?.todos) ? entry.todos.map((t) => t.content || t.title || '').filter(Boolean).join('；') : '';
+        const entries = det?.data?.minutes ?? det?.data?.items;
+        const entry = Array.isArray(entries) ? entries[0] : (det?.data ?? det);
+        const content = entry?.artifacts ?? entry;
+        if ((fullScan || needsMetadata) && (det.ok === false || (det.code ?? 0) !== 0 ||
+            (entries && (!Array.isArray(entries) || entries.length !== 1)) ||
+            typeof content?.summary !== 'string' || !content.summary.trim() || !Array.isArray(content.todos) ||
+            (entry.minute_token ?? entry.token ?? entry.id) !== tokenKey ||
+            (entry.status !== undefined && String(entry.status) !== String(metadata.status)) ||
+            (entry.title != null && entry.title !== title) || (needsMetadata && !entry.title)))
+          throw new Error('妙记详情核对失败');
+        summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
+        todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
       } catch (err) {
+        if (fullScan) throw new Error('妙记详情核对失败');
+        if (needsMetadata) {
+          warnings.push('妙记详情核对失败');
+          continue;
+        }
         warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
       }
 
-      const title = String(m.title || m.topic || `飞书妙记 ${tokenKey}`);
       const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      if (fullScan) {
+        minutesCounts.total++;
+        if (match.issues.length) {
+          const reason = match.issues[0].reason;
+          if (reason === 'ambiguous_organization') minutesCounts.ambiguousOrganization++;
+          else if (reason === 'ambiguous_opportunity') minutesCounts.ambiguousOpportunity++;
+          else minutesCounts.otherIssue++;
+          // 继续只读扫描其余条目以取得完整计数，任何歧义都会阻断整批签名。
+          continue;
+        }
+        if (match.organizationId) minutesCounts.matched++;
+        else minutesCounts.unmatchedOrganization++;
+      }
       if (!match.organizationId) {
         if (match.issues.length) identityIssues.push({ evidenceId: evId, ...match.issues[0] });
         continue;
       }
-      const occurredAt = m.create_time
-        ? new Date(Number(m.create_time) > 1e11 ? Number(m.create_time) : Number(m.create_time) * 1000).toISOString()
-        : '';
       const notes = desensitizeIntakeText(
         `[会议总结] ${summaryText || title}${todoText ? ` | [会中待办] ${todoText}` : ''}`,
         1800,
@@ -561,6 +668,10 @@ async function fetchFeishuMinutesIntoMap({
       newMinutesCount += 1;
     }
   } catch (err) {
+    if (fullScan) {
+      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复'].includes(err.message)) throw err;
+      throw new Error('妙记列表读取失败');
+    }
     warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
   }
   return newMinutesCount;
@@ -983,23 +1094,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     const evId = `ev-cal-${createHash('sha256').update(sc.id).digest('hex').slice(0, 20)}`;
     if (minutesById.has(evId) || priorScheduleEvidence.has(sc.id)) continue;
     const endedIso = new Date(endMs).toISOString();
-    minutesById.set(evId, {
-      id: evId,
-      name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
-      kind: 'outreach_activity',
-      meetingFollowThroughStatus: '',
-      sourceRef: `schedule:${sc.id}`,
-      sourceVersion: `sched:${sc.sourceVersion}`,
-      occurredAt: endedIso,
-      recordedAt: endedIso,
-      sourceSystem: 'mdn_schedule_completion',
-      sourceId: sc.id,
-      confirmationState: 'confirmed',
-      notes: desensitizeIntakeText(`客户日程已结束（${sc.startAt} ~ ${sc.endAt}），由 D1 Pipeline 自动回写接触留痕。`, 500),
-      matchedOrganizationId: sc.matchedOrganizationId,
-      matchedOpportunityId: sc.matchedOpportunityId,
-      relationshipReview: sc.relationshipReview,
-    });
+    minutesById.set(evId, completedMeetingRow(sc, evId, endedIso));
     completedSchedEvCount += 1;
   }
 
@@ -1024,33 +1119,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, SHA-256 versioned)
   // =========================================================================
-  const assetHeaders = [
-    'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
-    'canonicalRef', 'description',
-    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
-  ];
-  const assetRows = [];
-  for (const item of SALES_ASSET_CATALOG) {
-    const fullPath = join(salesDir, item.file);
-    if (!existsSync(fullPath)) continue;
-    const fileSha = createHash('sha256').update(readFileSync(fullPath)).digest('hex').slice(0, 16);
-    const fileMtimeIso = statSync(fullPath).mtime.toISOString();
-    assetRows.push({
-      id: item.id,
-      name: item.name,
-      assetKind: item.assetKind,
-      version: item.version,
-      reuseScope: 'client_reusable',
-      status: 'active',
-      canonicalRef: fullPath,
-      description: item.description,
-      sourceSystem: 'forge_sales_repo',
-      sourceId: item.file,
-      sourceVersion: fileSha,
-      occurredAt: fileMtimeIso,
-      confirmationState: 'confirmed',
-    });
-  }
+  const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
   const assetCsvPath = join(outputDir, 'sales_assets.csv');
   const assetWrite = dryRun
     ? { path: assetCsvPath, changed: false, skipped: true, rows: assetRows.length }
@@ -1134,4 +1203,115 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = parseAuxArgs(process.argv.slice(2));
   const summary = await extractAuxPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));
+}
+
+function readAssetCatalog(salesDir) {
+  const assetHeaders = [
+    'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
+    'canonicalRef', 'description',
+    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+  ];
+  const assetRows = [];
+  for (const item of SALES_ASSET_CATALOG) {
+    const fullPath = join(salesDir, item.file);
+    if (!existsSync(fullPath)) continue;
+    const fileSha = createHash('sha256').update(readFileSync(fullPath)).digest('hex').slice(0, 16);
+    const fileMtimeIso = statSync(fullPath).mtime.toISOString();
+    assetRows.push({
+      id: item.id,
+      name: item.name,
+      assetKind: item.assetKind,
+      version: item.version,
+      reuseScope: 'client_reusable',
+      status: 'active',
+      canonicalRef: fullPath,
+      description: item.description,
+      sourceSystem: 'forge_sales_repo',
+      sourceId: item.file,
+      sourceVersion: fileSha,
+      occurredAt: fileMtimeIso,
+      confirmationState: 'confirmed',
+    });
+  }
+  return { assetHeaders, assetRows };
+}
+
+export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(), now = new Date(),
+  fetchImpl = fetch, runCommand = defaultExecRunner() }) {
+  if (source === 'assets') {
+    const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
+    if (!assetRows.length || assetRows.length !== SALES_ASSET_CATALOG.length) throw new Error('销售资产缺失');
+    return { complete: true, rows: assetRows.length, csv: formatCsv(assetHeaders, assetRows) };
+  }
+  if (source === 'tasks') {
+    const config = resolveFeishuTaskInboundConfig({ allowlistPath: join(homeDir,'state','feishu-task-inbound-allowlist.json') });
+    if (config.mode !== 'all_linked') throw new Error('非全量待办模式');
+    return extractBoundFeishuCompletions(token, { ...config, homeDir, gatewayUrl, verifySnapshot: true, dryRun: true,
+      fetchImpl, runCommand });
+  }
+  if (source !== 'minutes') throw new Error('未知采集类型');
+  const types = ['Organization', 'Opportunity', 'ScheduleEvent', 'Evidence'];
+  const groups = await Promise.all(types.map(t => queryAllObjects(gatewayUrl, token, t, fetchImpl)));
+  const [orgs, opps, events, evidence] = groups;
+  for (const [i, rows] of groups.entries()) {
+    if (rows.some(o => !o.ref?.id || o.ref.type !== types[i] || o.properties?.id !== o.ref.id) ||
+        new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('来源对象身份缺失或重复');
+  }
+  const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
+  const minutesById = new Map(), warnings = [], identityIssues = [];
+  const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
+    ambiguousOrganization: 0, ambiguousOpportunity: 0, otherIssue: 0 };
+  await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
+    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true, minutesCounts, now });
+  if (minutesCounts.ambiguousOrganization || minutesCounts.ambiguousOpportunity)
+    throw Object.assign(new Error('妙记归属歧义'), { minutesCounts });
+  if (warnings.length || identityIssues.length || minutesCounts.otherIssue)
+    throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
+  // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
+  for (const { properties: sc } of events) {
+    if (!sc.eventKind || !sc.status) throw new Error('日程缺字段');
+    if (sc.status === 'cancelled' || !sc.matchedOrganizationId ||
+        !['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
+    const end = Date.parse(sc.endAt);
+    if (!Number.isFinite(end) || !sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview)
+      throw new Error('日程来源不完整');
+    if (end > now.getTime()) continue;
+    const evId = 'ev-cal-' + createHash('sha256').update(sc.id).digest('hex').slice(0, 20);
+    minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
+  }
+  const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
+  for (const [id, old] of seedExistingMinutesMap(evidence)) {
+    const current = minutesById.get(id);
+    if (!current || current.sourceSystem !== old.sourceSystem ||
+        current.sourceId !== old.sourceId || current.sourceVersion !== old.sourceVersion)
+      throw new Error('历史纪要未获原始来源核实');
+    // 会后跟进状态由本体 Action 维护（initial(MeetingMinutesSource)），在原始纪要内容核实一致后予以保留。
+    if (current.sourceSystem === 'feishu_minutes' && old.meetingFollowThroughStatus) {
+      if (!followThroughStatuses.has(old.meetingFollowThroughStatus))
+        throw new Error('历史纪要未获原始来源核实');
+      current.meetingFollowThroughStatus = old.meetingFollowThroughStatus;
+    }
+  }
+  const rows = [...minutesById.values()].sort((a,b) => a.id.localeCompare(b.id));
+  return { complete: true, confirmedEmpty: !rows.length, rows: rows.length, coverage: minutesCounts, csv: formatCsv(MINUTES_HEADERS, rows) };
+}
+
+function completedMeetingRow(sc, evId, endedIso) {
+  return {
+    id: evId,
+    name: desensitizeIntakeText(`[已完成客户会议] ${sc.name}`, 300, '[已完成客户会议]'),
+    kind: 'outreach_activity',
+    meetingFollowThroughStatus: '',
+    sourceRef: `schedule:${sc.id}`,
+    sourceVersion: `sched:${sc.sourceVersion}`,
+    occurredAt: endedIso,
+    recordedAt: endedIso,
+    sourceSystem: 'mdn_schedule_completion',
+    sourceId: sc.id,
+    confirmationState: 'confirmed',
+    notes: desensitizeIntakeText(`客户日程已结束（${sc.startAt} ~ ${sc.endAt}），由 D1 Pipeline 自动回写接触留痕。`, 500),
+    matchedOrganizationId: sc.matchedOrganizationId,
+    matchedOpportunityId: sc.matchedOpportunityId,
+    relationshipReview: sc.relationshipReview,
+  };
 }

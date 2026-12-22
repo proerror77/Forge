@@ -437,3 +437,56 @@ test('Internal approval rejects wrong identity, message, revision, scope and mis
   }
   assert.ok(h.gatewayCalls.every(c => c.path.endsWith('inspect_scenario_review')));
 });
+
+test('Internal approval card callback forwards bound expectedWorkItemId, messageId, operatorId and integer revision end-to-end', async t => {
+  const { buildApprovalCard20, handleCardCallbackEvent } = await import('../sync/feishu-approval-cards.mjs');
+  const diff = internalReview();
+  const h = await internalServer(t, path => {
+    if (path.endsWith('inspect_scenario_review')) return diff;
+    if (path === '/ontology/actions') return { type: 'OntologyScenario', id: diff.id };
+    if (path.endsWith('read_object')) return { ref: diff.objects[0].ref, properties: diff.objects[0].after };
+    throw new Error('unexpected path: ' + path);
+  });
+  const card = buildApprovalCard20({
+    id: diff.id,
+    name: 'CRM 内部集成验收测试',
+    revision: diff.revision,
+    snapshot: diff.snapshot,
+    stagedDispatch: null,
+    conflicts: false,
+    objects: [{ type: 'WorkItem', id: acceptance.expectedWorkItemId, properties: diff.objects[0].after }],
+  });
+  const buttonCol = card.body.elements.find(e => e.tag === 'column_set' && e.columns?.[0]?.elements?.[0]?.tag === 'button');
+  const approveValue = buttonCol.columns[0].elements[0].behaviors[0].value;
+  assert.equal(approveValue.op, 'approve_merge');
+  assert.equal(approveValue.expectedWorkItemId, acceptance.expectedWorkItemId);
+  assert.equal(approveValue.revision, String(acceptance.revision));
+
+  const patched = [];
+  await handleCardCallbackEvent(
+    {
+      type: 'card.action.trigger',
+      operator_id: acceptance.operatorId,
+      message_id: acceptance.messageId,
+      action_value: approveValue,
+    },
+    {
+      gateway: h.baseUrl,
+      selfUserId: acceptance.operatorId,
+      getAuthHeaders: () => ({
+        Authorization: 'Bearer ' + OP_TOKEN,
+        'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN,
+      }),
+      execFileImpl: async (cmd, args) => {
+        patched.push({ cmd, args });
+        return { stdout: '{"ok":true}', stderr: '' };
+      },
+    },
+  );
+
+  assert.equal(h.gatewayCalls.filter(c => c.path === '/ontology/actions').length, 1);
+  assert.equal(h.gatewayCalls.find(c => c.path === '/ontology/actions').body.input.revision, acceptance.revision);
+  assert.equal(h.gatewayCalls.filter(c => c.path.endsWith('read_object')).length, 1);
+  assert.equal(patched.length, 1);
+  assert.equal(JSON.parse(patched[0].args[patched[0].args.indexOf('--params') + 1]).message_id, acceptance.messageId);
+});

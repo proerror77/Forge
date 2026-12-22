@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { prepareEventClock } from './event-clock-migration.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const personalFoundryDir = resolve(scriptDir, '..');
@@ -27,6 +28,35 @@ const LAUNCHD_LABELS = {
   worker: 'com.mandonothing.personal-life.worker',
   indexer: 'com.mandonothing.personal-life.indexer',
 };
+
+export const RETIRED_PERSONAL_SCHEDULED_LABELS = Object.freeze([
+  'com.mandonothing.personal-life.media-fullrun',
+  'com.mandonothing.personal-life.media-hunt',
+  'com.mandonothing.personal-life.media-nightly',
+  'com.mandonothing.personal-life.pansou-audit',
+]);
+
+export async function retirePersonalScheduledJobs({
+  launchAgentsDir,
+  uid,
+  labels = RETIRED_PERSONAL_SCHEDULED_LABELS,
+  runLaunchctl = execFileSync,
+}) {
+  const removedPlists = [];
+  for (const label of labels) {
+    try {
+      runLaunchctl('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' });
+    } catch {
+      // ignore not-loaded retired LaunchAgent
+    }
+    const plistPath = join(launchAgentsDir, `${label}.plist`);
+    if (existsSync(plistPath)) {
+      await rm(plistPath, { force: true });
+      removedPlists.push(plistPath);
+    }
+  }
+  return { retiredLabels: [...labels], removedPlists };
+}
 
 export const PERSONAL_SCHEDULED_JOBS = [
   {
@@ -224,7 +254,7 @@ fi
 `;
 }
 
-function buildScheduledLaunchdPlist({ label, runnerPath, args, intervals, startIntervalSeconds, homeDir, logsDir, logFile, nodeBin }) {
+export function buildScheduledLaunchdPlist({ label, runnerPath, args, intervals, startIntervalSeconds, homeDir, logsDir, logFile, nodeBin }) {
   const home = homedir();
   const pathEnv = [
     dirname(nodeBin),
@@ -328,6 +358,16 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     return data;
   };
 
+  // 日程绑定冲突必须中止安装。其他自动化保留已有的告警交接。
+  const eventClock = await prepareEventClock(call);
+  try {
+    return { eventClock, ...await provisionOtherAutomate(call) };
+  } catch (error) {
+    return { eventClock, warning: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function provisionOtherAutomate(call) {
   const ensureWorkflow = async ({ name, description, targetType, steps }) => {
     const existingWfs = await call('/ontology/services/workflows', {});
     let wf = (existingWfs.items ?? []).find(w => w.name === name);
@@ -496,35 +536,6 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
     },
   });
 
-  // Rule 8: Past confirmed Event -> AutoCompletePastConfirmedEventWorkflow
-  const autoCompleteEventWf = await ensureWorkflow({
-    name: 'AutoCompletePastConfirmedEventWorkflow',
-    description: '当 confirmed 活动超过结束时间（含宽限期）时自动转为 completed，不修改未来或进行中活动',
-    targetType: 'Event',
-    steps: [
-      {
-        name: 'CompleteEventIfPastStep',
-        action: 'CompleteEventIfPast',
-        input: {
-          event: { object: true },
-          expectedRevision: { property: '$revision' },
-          graceMinutes: { literal: 30 },
-        },
-      },
-    ],
-  });
-  const pastEventAutoCompleteRule = await ensureRule({
-    name: 'ConfirmedEventAutoCompleteRule',
-    spec: {
-      process: {
-        type: 'EventStatusLog',
-        to: 'confirmed',
-        dwellSeconds: 3600,
-      },
-      workflow: autoCompleteEventWf.id,
-    },
-  });
-
   // Rule 9: Stale todo Task dwell (14d) -> native Machinery backlog decay notification
   const staleTaskReviewRule = await ensureRule({
     name: 'TaskTodoStaleReviewNotifyRule',
@@ -566,7 +577,6 @@ async function provisionPersonalAutomate(publicUrl, operatorToken) {
       { name: proposedEventDwellRule.name, id: proposedEventDwellRule.id, mode: 'notify' },
       { name: subPayFailDwellRule.name, id: subPayFailDwellRule.id, mode: 'notify' },
       { name: subCancelDwellRule.name, id: subCancelDwellRule.id, mode: 'notify' },
-      { name: pastEventAutoCompleteRule.name, id: pastEventAutoCompleteRule.id, workflowId: autoCompleteEventWf.id },
       { name: staleTaskReviewRule.name, id: staleTaskReviewRule.id, mode: 'notify' },
     ],
   };
@@ -725,6 +735,7 @@ async function main() {
     await chmod(join(runtimeSyncDir, name), 0o644);
   }
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'event-clock.mjs'), join(runtimeSyncDir, 'event-clock.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
   await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
@@ -874,13 +885,10 @@ async function main() {
     }
 
     health = await waitForHealth(PUBLIC_URL, model.digest);
-    try {
-      automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
-    } catch (e) {
-      automate = { warning: e instanceof Error ? e.message : String(e) };
-    }
+    automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
 
-    // 影音任务由 Hermes 独立调度，重装 PersonalLife 时只注册生活任务。
+    // 影音任务由 Hermes 独立调度，重装 PersonalLife 时先退役旧影音 LaunchAgent，再只注册生活任务。
+    await retirePersonalScheduledJobs({ launchAgentsDir, uid });
     for (const job of PERSONAL_SCHEDULED_JOBS) {
       const plistPath = join(launchAgentsDir, `${job.label}.plist`);
       const runnerPath = job.runner === 'life-sync' ? lifeSyncRunnerPath : lifeAutoRunnerPath;

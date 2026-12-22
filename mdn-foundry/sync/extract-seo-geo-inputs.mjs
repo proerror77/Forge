@@ -462,6 +462,7 @@ export function resolveOperatorToken({ token, homeDir } = {}) {
 
 async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const items = [];
+  const seen = new Set();
   let cursor;
   const base = gatewayUrl.replace(/\/+$/, '');
   for (let page = 0; page < 50; page += 1) {
@@ -481,8 +482,13 @@ async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeou
     if (!Array.isArray(data.items)) throw new Error(`Malformed ${type} snapshot`);
     items.push(...data.items);
     const next = data.nextCursor ?? data.cursor;
-    if (!next) return items;
-    if (next === cursor || !data.items.length) throw new Error(`Incomplete ${type} snapshot`);
+    if (next == null || next === '') {
+      if (data.has_more || data.hasMore) throw new Error('Missing query cursor');
+      return items;
+    }
+    if (typeof next !== 'string' || !next.trim() || seen.has(next) || !data.items.length)
+      throw new Error(`Incomplete ${type} snapshot`);
+    seen.add(next);
     cursor = next;
   }
   throw new Error(`Pagination limit reached for ${type}`);
@@ -517,6 +523,7 @@ export async function crawlSiteInventory({
   registeredOnly = false,
   previousRowsById = null,
   previousCsvPath = null,
+  verifySnapshot = false,
   concurrency = DEFAULT_CONCURRENCY,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetcher = fetch,
@@ -537,6 +544,9 @@ export async function crawlSiteInventory({
     }
     const xml = await res.text();
     sitemapUrls = parseSitemapUrls(xml, origin);
+    if (verifySnapshot && (!/<urlset\b/i.test(xml) || !/<\/urlset>\s*$/i.test(xml) ||
+        (xml.match(/<url\b/gi) ?? []).length !== sitemapUrls.length ||
+        (xml.match(/<loc\b/gi) ?? []).length !== sitemapUrls.length)) throw new Error('Sitemap incomplete');
   } catch (err) {
     sitemapError = err instanceof Error ? err.message : String(err);
   }
@@ -568,6 +578,8 @@ export async function crawlSiteInventory({
         signal: AbortSignal.timeout(timeoutMs),
       });
       const html = res.ok ? await res.text() : '';
+      // 真实的 404/5xx 是已收到的 HTTP 响应。不能让异常处理把状态码降为 0。
+      const incompleteBody = verifySnapshot && res.status === 200 && (!html.trim() || res.redirected);
       const latencyMs = Math.max(1, Date.now() - started);
       const signals = res.ok
         ? parseHtmlSeoSignals(html, url)
@@ -577,7 +589,7 @@ export async function crawlSiteInventory({
         httpStatus: res.status,
         latencyMs,
         ...signals,
-        error: null,
+        error: incompleteBody ? 'Page incomplete' : null,
       };
     } catch (err) {
       return {
@@ -3000,7 +3012,8 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
       if (!fRes.ok || (fData.code !== undefined && fData.code !== 0)) {
         throw new Error(`Feishu Bitable fields metadata read failed (HTTP ${fRes.status}, code ${fData.code ?? 'unknown'})`);
       }
-      const fieldItems = Array.isArray(fData?.data?.items) ? fData.data.items : [];
+      if (!Array.isArray(fData?.data?.items)) throw makeIncompletePaginationError('Missing Bitable fields');
+      const fieldItems = fData.data.items;
       for (const field of fieldItems) {
         const fid = String(field?.field_id ?? field?.id ?? '').trim();
         const fname = String(field?.field_name ?? field?.name ?? '').trim();
@@ -3071,8 +3084,8 @@ async function fetchFeishuWebsiteInquiriesViaOpenApi(config, {
       if (!res.ok || (data.code !== undefined && data.code !== 0)) {
         throw new Error(`Feishu Bitable records search failed (HTTP ${res.status}, code ${data.code ?? 'unknown'})`);
       }
-      const items = Array.isArray(data?.data?.items) ? data.data.items : [];
-      for (const item of items) {
+      if (!Array.isArray(data?.data?.items)) throw makeIncompletePaginationError('Missing Bitable records');
+      for (const item of data.data.items) {
         const rawFields = item?.fields && typeof item.fields === 'object' ? item.fields : {};
         const projectedFields = {};
         for (const [colName, fieldId] of safeFieldNameToId.entries()) {
@@ -3364,6 +3377,7 @@ async function resolveActiveHypothesisTargetPaths({
   fetcher = fetch,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   concurrency = 4,
+  strict = false,
 } = {}) {
   const result = new Map();
   if (!gatewayUrl || !token || !Array.isArray(existingHypotheses) || existingHypotheses.length === 0) {
@@ -3397,20 +3411,24 @@ async function resolveActiveHypothesisTargetPaths({
         }),
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('Follow targetPage failed');
       const data = await res.json();
+      if (strict && ((!Array.isArray(data) && !Array.isArray(data?.items)) ||
+          data.hasMore || data.has_more || data.nextCursor || data.cursor)) throw new Error('Incomplete targetPage');
       const targets = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
       const paths = [];
       for (const item of targets) {
         const p = item?.properties ?? item;
         const pageId = String(item?.ref?.id ?? p?.id ?? '').trim();
         const resolvedPath = String(p?.path ?? pagePathById.get(pageId) ?? '').trim();
+        if (strict && (!resolvedPath || pagePathById.get(pageId) !== resolvedPath)) throw new Error('Unknown targetPage');
         if (resolvedPath) paths.push(resolvedPath);
       }
       if (paths.length > 0) {
         result.set(hypId, [...new Set(paths)].sort((a, b) => a.localeCompare(b)));
       }
-    } catch {
+    } catch (err) {
+      if (strict) throw err;
       // Non-fatal: follow_links is optional enrichment for hypothesisId attribution
     }
   });
@@ -3586,6 +3604,54 @@ function parseFunnelAttributionFromEvidence(ev) {
   };
 }
 
+// 普通提取保留历史合并策略；出具凭证前不能靠 newest-wins 或首项消解业务身份。
+function verifyInquiryOwnership(records, mapped, fieldIds, opportunities, evidence) {
+  const byInquiry = new Map();
+  const recordOwners = new Map();
+  const seenRows = new Map();
+  const conflict = () => { throw new Error('询盘归属冲突'); };
+  function claim(inquiry, system, oppId, rowId) {
+    if (!inquiry || !/^[A-Za-z0-9._-]+$/.test(inquiry)) throw new Error('询盘身份缺失');
+    const prior = byInquiry.get(inquiry) ?? { systems: new Set(), owner: '' };
+    if (prior.systems.has(system)) throw new Error('询盘身份重复');
+    if (oppId && prior.owner && oppId !== prior.owner) conflict();
+    if (rowId && seenRows.has(rowId) && seenRows.get(rowId) !== inquiry) conflict();
+    if (rowId) seenRows.set(rowId, inquiry);
+    prior.systems.add(system);
+    if (oppId) prior.owner = oppId;
+    byInquiry.set(inquiry, prior);
+  }
+  for (const { ref: { id }, properties: p } of opportunities) {
+    const sourceId = String(p.sourceId ?? '').trim();
+    if (/^inq_/i.test(sourceId)) claim(sourceId, 'opportunity', id);
+    const aliases = [id, id.replace(/^opp-(?:opp_)?/, ''), sourceId.replace(/^opp_/, ''), p.feishuRecordId];
+    for (const alias of aliases) {
+      if (alias !== id && !/^rec[A-Za-z0-9]+$/.test(alias)) continue;
+      if (recordOwners.has(alias) && recordOwners.get(alias) !== id) conflict();
+      recordOwners.set(alias, id);
+    }
+  }
+  for (const item of evidence) {
+    const parsed = parseFunnelAttributionFromEvidence(item);
+    if (!parsed) continue;
+    const { inquiryId, matchedOpportunityId, id } = parsed;
+    if (matchedOpportunityId && recordOwners.get(matchedOpportunityId) !== matchedOpportunityId) conflict();
+    claim(inquiryId, 'evidence', matchedOpportunityId, id);
+  }
+  if (records.length !== mapped.length) throw new Error('询盘采集不完整');
+  for (const [i, record] of records.entries()) {
+    const rawId = readBitableField(record.fields, 'inquiryId', fieldIds);
+    const raw = readBitableField(record.fields, 'opportunity', fieldIds);
+    const linked = extractBitableLinkedRecordIds(raw);
+    const { id, inquiryId, matchedOpportunityId } = mapped[i].row;
+    if (!inquiryId || inquiryId !== extractBitableText(rawId).trim()) throw new Error('询盘身份缺失');
+    const provided = raw != null && raw !== '' && (!Array.isArray(raw) || raw.length > 0);
+    if (provided && (linked.length !== 1 || recordOwners.get(linked[0]) !== matchedOpportunityId)) conflict();
+    if (byInquiry.get(inquiryId)?.owner && !matchedOpportunityId) conflict();
+    claim(inquiryId, 'feishu', matchedOpportunityId, id);
+  }
+}
+
 export function extractCrmFunnelLinks({
   existingWebPages = [],
   existingOpportunities = [],
@@ -3594,6 +3660,7 @@ export function extractCrmFunnelLinks({
   hypothesisTargetPathsById = null,
   feishuInquiryRecords = [],
   feishuFieldIds = null,
+  verifySnapshot = false,
   now = new Date(),
 } = {}) {
   const registeredPaths = new Set(
@@ -3653,6 +3720,8 @@ export function extractCrmFunnelLinks({
     });
     if (mapped) mappedFeishu.push(mapped);
   }
+  if (verifySnapshot) verifyInquiryOwnership(
+    feishuInquiryRecords, mappedFeishu, feishuFieldIds, existingOpportunities, existingEvidences);
   // Deterministic deduplication ordering: newest occurredAt/recordedAt wins per inquiryId
   mappedFeishu.sort((a, b) =>
     String(b.row.occurredAt).localeCompare(String(a.row.occurredAt)) ||
@@ -4345,4 +4414,44 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const receipt = await extractSeoGeoInputs(opts);
   const { tspPoints: _omitFullPoints, ...compactSummary } = receipt;
   console.log(JSON.stringify(compactSummary, null, 2));
+}
+
+// 只重建当前输入，不运行管道、写时序或回填。普通导出中的降级路径不能提供新鲜度凭证。
+export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher = fetch,
+  siteUrl = process.env.MDN_SITE_URL ?? DEFAULT_SITE_URL,
+  websiteRepoDir = process.env.MDN_WEBSITE_REPO_DIR ?? DEFAULT_WEBSITE_REPO_DIR,
+  readInquiries = fetchFeishuWebsiteInquiries }) {
+  const read = async type => {
+    const rows = await queryAllReadOnly(gatewayUrl, token, type, fetcher);
+    if (rows.some(o => o.ref?.type !== type || !o.ref.id || o.properties?.id !== o.ref.id) ||
+        new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('SEO 来源对象身份缺失或重复');
+    return rows;
+  };
+  const existingWebPages = await read('WebPage');
+  if (!existingWebPages.length || existingWebPages.some(o => !o.properties.path || !o.properties.url ||
+      new URL(o.properties.url).origin !== new URL(siteUrl).origin)) throw new Error('未核实站点登记范围');
+  if (source === 'crawl') {
+    const { rows, stats, sitemapError } = await crawlSiteInventory({ siteUrl, existingWebPages,
+      registeredOnly: true, previousCsvPath: inputPath, verifySnapshot: true, fetcher });
+    if (sitemapError || !stats.sitemapCount) throw new Error('站点巡检地图不完整');
+    if (rows.some(row => row.httpStatus === 404)) throw new Error('站点巡检页面不存在');
+    if (stats.errorCount || stats.http200Count !== rows.length ||
+        rows.length !== canonicalWebPages(existingWebPages).length) throw new Error('站点巡检不完整');
+    return { complete: true, rows: rows.length, csv: formatCsv(SITE_CRAWL_HEADERS, rows) };
+  }
+  if (source !== 'funnel') throw new Error('未知采集类型');
+  const [existingOpportunities, existingEvidences, existingHypotheses] =
+    await Promise.all(['Opportunity', 'Evidence', 'GrowthHypothesis'].map(read));
+  const f = await readInquiries({ websiteRepoDir, fetcher });
+  if (f.status !== 'measured' || !['openapi', 'lark_cli'].includes(f.transport) || f.warning ||
+      f.incompletePagination !== false || !Array.isArray(f.records) || !(f.stats?.pagesFetched > 0) ||
+      f.stats.recordsFetched !== f.records.length || f.records.some(r => !r.record_id?.trim() || !r.fields ||
+      !Object.keys(r.fields).length) || new Set(f.records.map(r => r.record_id)).size !== f.records.length) {
+    throw new Error('询盘采集不完整');
+  }
+  const hypothesisTargetPathsById = await resolveActiveHypothesisTargetPaths({
+    gatewayUrl, token, existingWebPages, existingHypotheses, fetcher, strict: true });
+  const { rows } = extractCrmFunnelLinks({ existingWebPages, existingOpportunities, existingEvidences,
+    existingHypotheses, hypothesisTargetPathsById, feishuInquiryRecords: f.records, feishuFieldIds: f.fieldIds, verifySnapshot: true });
+  return { complete: true, confirmedEmpty: rows.length === 0, rows: rows.length, csv: formatCsv(CRM_FUNNEL_HEADERS, rows) };
 }
