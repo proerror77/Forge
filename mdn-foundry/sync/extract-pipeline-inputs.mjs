@@ -266,10 +266,14 @@ export async function extractPipelineInputs(opts = {}) {
   ];
 
   const byId = new Map();
+  const seenSourceKeys = new Set();
   for (const obj of existingIntakes) {
     const p = obj.properties ?? {};
     const id = String(p.id || obj.ref?.id || '').trim();
     if (!id) continue;
+    const ch = String(p.channel ?? '').trim();
+    const srcId = String(p.sourceId ?? '').trim();
+    if (ch && srcId) seenSourceKeys.add(`${ch}::${srcId}`);
     byId.set(id, {
       id,
       name: p.name ?? '',
@@ -309,8 +313,11 @@ export async function extractPipelineInputs(opts = {}) {
   for (const planned of captureReport?.plannedPayloads ?? []) {
     const inp = planned.input;
     if (!inp || !inp.channel || !inp.sourceId || !inp.projectKey) continue;
+    const sourceKey = `${inp.channel}::${inp.sourceId}`;
+    if (seenSourceKeys.has(sourceKey)) continue; // already tracked under any projectKey/id
     const id = 'comm-in-' + salesKey([inp.channel, inp.sourceId, inp.projectKey]);
     if (byId.has(id)) continue; // already tracked in Ontology; preserve existing state
+    seenSourceKeys.add(sourceKey);
     const version = salesKey([
       inp.name,
       inp.occurredAt,

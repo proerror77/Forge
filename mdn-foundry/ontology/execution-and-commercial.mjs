@@ -11499,6 +11499,16 @@ export const decisionMachinery = {
       "execution": {
         "subject": "decision"
       }
+    },
+    {
+      "from": "pending",
+      "to": "decided",
+      "action": "ProposeCommunicationIntakeConsultation"
+    },
+    {
+      "from": "pending",
+      "to": "pending",
+      "action": "ProposeCommunicationIntakeConsultation"
     }
   ],
   "metrics": {
@@ -11576,6 +11586,11 @@ export const scheduleEventMachinery = {
     {
       "from": null,
       "to": "tentative"
+    },
+    {
+      "from": null,
+      "to": "tentative",
+      "action": "ProposeCommunicationIntakeConsultation"
     },
     {
       "from": null,
@@ -12157,6 +12172,7 @@ export const workItemMachinery = {
   "transitions": [
     ...WORK_ITEM_OPEN_STATUSES.map(to => ({ from: null, to, action: "RecordWorkItem" })),
     { from: null, to: "done", action: "RecordWorkItem" },
+    { from: null, to: "todo", action: "ProposeCommunicationIntakeConsultation" },
     ...WORK_ITEM_OPEN_STATUSES.flatMap(from =>
       WORK_ITEM_ALL_STATUSES.map(to => ({
         from,

@@ -1553,7 +1553,10 @@ export const crmObjectTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "required": false,
@@ -4888,7 +4891,10 @@ export const crmActionTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "consultationSummary": {
@@ -4947,6 +4953,69 @@ export const crmActionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "workItemTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "workItemDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "workItemDueCondition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "workItemProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "collateralKind": {
+          "type": "string",
+          "enum": [
+            "company_intro",
+            "pitch_deck",
+            "capability_sheet",
+            "pilot_proposal",
+            "case_study"
+          ]
+        },
+        "collateralTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleStartAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "scheduleEndAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -8574,7 +8643,10 @@ export const crmFunctionTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "consultationSummary": {
@@ -8633,6 +8705,69 @@ export const crmFunctionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "workItemTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "workItemDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "workItemDueCondition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "workItemProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "collateralKind": {
+          "type": "string",
+          "enum": [
+            "company_intro",
+            "pitch_deck",
+            "capability_sheet",
+            "pilot_proposal",
+            "case_study"
+          ]
+        },
+        "collateralTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleStartAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "scheduleEndAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -12923,6 +13058,40 @@ export const communicationIntakeMachinery = {
       "execution": {
         "subject": "intake"
       }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "signal_submitted",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "archived_noise",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "decision_escalated",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "archived_noise",
+      "action": "ResolveDecision"
+    },
+    {
+      "from": "decision_escalated",
+      "to": "signal_submitted",
+      "action": "ResolveDecision"
     }
   ],
   "subprocesses": [
@@ -13344,6 +13513,11 @@ export const salesCollateralMachinery = {
       "from": null,
       "to": "requested",
       "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": null,
+      "to": "requested",
+      "action": "ProposeCommunicationIntakeConsultation"
     },
     {
       "from": "requested",
