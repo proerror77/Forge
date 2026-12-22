@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -28,6 +28,35 @@ const LAUNCHD_LABELS = {
   worker: 'com.mandonothing.personal-life.worker',
   indexer: 'com.mandonothing.personal-life.indexer',
 };
+
+export const RETIRED_PERSONAL_SCHEDULED_LABELS = Object.freeze([
+  'com.mandonothing.personal-life.media-fullrun',
+  'com.mandonothing.personal-life.media-hunt',
+  'com.mandonothing.personal-life.media-nightly',
+  'com.mandonothing.personal-life.pansou-audit',
+]);
+
+export async function retirePersonalScheduledJobs({
+  launchAgentsDir,
+  uid,
+  labels = RETIRED_PERSONAL_SCHEDULED_LABELS,
+  runLaunchctl = execFileSync,
+}) {
+  const removedPlists = [];
+  for (const label of labels) {
+    try {
+      runLaunchctl('launchctl', ['bootout', `gui/${uid}/${label}`], { stdio: 'ignore' });
+    } catch {
+      // ignore not-loaded retired LaunchAgent
+    }
+    const plistPath = join(launchAgentsDir, `${label}.plist`);
+    if (existsSync(plistPath)) {
+      await rm(plistPath, { force: true });
+      removedPlists.push(plistPath);
+    }
+  }
+  return { retiredLabels: [...labels], removedPlists };
+}
 
 export const PERSONAL_SCHEDULED_JOBS = [
   {
@@ -701,6 +730,10 @@ async function main() {
   await copyFile(join(personalFoundryDir, 'sync', 'boundary-filter.mjs'), join(runtimeSyncDir, 'boundary-filter.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'personal-pipeline-ingest.mjs'), join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), join(runtimeSyncDir, 'wechat-fts-fallback.mjs'));
+  for (const name of ['wechat-window.mjs', 'wechat-action-review.mjs']) {
+    await copyFile(join(personalFoundryDir, 'sync', name), join(runtimeSyncDir, name));
+    await chmod(join(runtimeSyncDir, name), 0o644);
+  }
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'event-clock.mjs'), join(runtimeSyncDir, 'event-clock.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
@@ -854,7 +887,8 @@ async function main() {
     health = await waitForHealth(PUBLIC_URL, model.digest);
     automate = await provisionPersonalAutomate(PUBLIC_URL, tokens.operator.token);
 
-    // 影音任务由 Hermes 独立调度，重装 PersonalLife 时只注册生活任务。
+    // 影音任务由 Hermes 独立调度，重装 PersonalLife 时先退役旧影音 LaunchAgent，再只注册生活任务。
+    await retirePersonalScheduledJobs({ launchAgentsDir, uid });
     for (const job of PERSONAL_SCHEDULED_JOBS) {
       const plistPath = join(launchAgentsDir, `${job.label}.plist`);
       const runnerPath = job.runner === 'life-sync' ? lifeSyncRunnerPath : lifeAutoRunnerPath;

@@ -1,0 +1,37 @@
+name: PersonalLife 离线回归验收
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/personal-foundry-ci.yml'
+      - 'personal-foundry/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  personal-foundry-tests:
+    name: PersonalLife 语法与隔离单测
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+      - name: 校验全部 personal-foundry 模块语法
+        run: |
+          mapfile -t modules < <(find personal-foundry -type f -name '*.mjs' | sort)
+          test "${#modules[@]}" -gt 0
+          for mod in "${modules[@]}"; do
+            node --check "$mod"
+          done
+      - name: 运行全部 personal-foundry 隔离单元测试
+        run: |
+          mapfile -t tests < <(find personal-foundry -type f -name '*.test.mjs' | sort)
+          test "${#tests[@]}" -gt 0
+          node --test "${tests[@]}"

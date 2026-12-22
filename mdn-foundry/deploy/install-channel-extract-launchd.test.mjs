@@ -146,6 +146,8 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup 
     assert.deepEqual(applied.channels, ['wechat', 'feishu_im', 'feishu_mail', 'gmail']);
     assert.equal(existsSync(applied.runnerDst), true);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'collect-comm-intake.mjs')), true);
+    assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'crm-approval-watch.mjs')), true);
+    assert.equal(statSync(join(mdnHome, 'runtime', 'sync', 'crm-approval-watch.mjs')).mode & 0o777, 0o700);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-fts-fallback.mjs')), true);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-backfill.mjs')), true);
 

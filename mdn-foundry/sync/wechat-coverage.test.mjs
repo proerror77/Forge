@@ -557,3 +557,80 @@ test('定时读取无法确认唯一缓存归属时不读补充正文，不能�
   assert.equal(result.meta.ftsFailureCount, 1);
   assert.deepEqual(result.items, []);
 });
+
+test('默认采集保留 296 和 554 条个人消息，另 94 条混合消息只计数，不能进入共享或 Company', async t => {
+  const dir = temp(t);
+  const overridesPath = join(dir, 'overrides.json');
+  const cachePath = join(dir, 'cache.json');
+  const counts = { one: 296, two: 554, isolated_peer: 94 };
+  const sessions = Object.keys(counts).map(username => ({
+    username, chat: username === 'isolated_peer' ? 'isolated_nickname' : username,
+    timestamp: windowEnd, chat_type: 'private',
+  }));
+  writeFileSync(overridesPath, JSON.stringify({
+    'wx:one': { wechatScope: 'personal' }, 'wx:two': { wechatScope: 'personal' },
+    'wx:isolated_peer': { wechatScope: 'mixed' },
+  }));
+  mockGateway(t);
+  const options = {
+    mode: 'dry-run', token: 'synthetic', classifier: 'rules', channels: ['wechat'],
+    windowHours: 72, now: new Date(windowEnd * 1000), busLockPath: join(dir, 'lock'),
+    unifiedCachePath: cachePath, overridesPath, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions, meta: { unknown_shards: ['message/message_1.db'] } }
+        : { messages: [] },
+      ftsFallback: { querySessionBatch: async (requests, { limit }) => requests.map(({ sessionUsername }) => {
+        const isolated = sessionUsername === 'isolated_peer';
+        const rows = busyRows(counts[sessionUsername]).map(row => ({
+          ...row, content: (isolated ? 'isolated_content_' : '') + row.content,
+          timestamp: row.timestamp - (isolated ? 600 : 0),
+        }));
+        return { ok: true, used: true, messages: rows.slice(0, limit * 4) };
+      }) },
+    },
+  };
+  const report = await collectAndIngest(options);
+  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath });
+  assert.deepEqual(snapshot.channels.wechat.map(c => c.messages.length), [296, 554]);
+  assert.equal(report.plannedCount, 0);
+  assert.deepEqual(snapshot.companyRoutedRawKeys, {});
+  const expected = { raw: 944, previews: 0, mixedHeld: 94, personalOnly: 850, other: 0, beyond100: 650, published: 850 };
+  assert.deepEqual(report.channelMeta.wechat.messageCounts, expected);
+  assert.deepEqual(snapshot.channelMeta.wechat.messageCounts, expected);
+  assert.equal(snapshot.channelMeta.wechat.staleChatCount, 1);
+  const output = JSON.stringify([snapshot, report]);
+  assert.doesNotMatch(output, /isolated_peer|isolated_nickname|isolated_content/);
+  assert.ok(!output.includes(makePeerFingerprint('wechat', 'wx:isolated_peer')));
+
+  // A successful read followed by a failed atomic snapshot must report zero published rows.
+  const failed = await collectAndIngest({ ...options, unifiedCachePath: join(cachePath, 'not-a-dir') });
+  assert.equal(failed.unifiedBusSnapshot, null);
+  assert.deepEqual(failed.channelMeta.wechat.messageCounts, { ...expected, published: 0, beyond100: 0 });
+});
+
+test('计数区分摘要占位和普通消息，混合会话读取失败时告警不泄露身份', async t => {
+  const dir = temp(t);
+  const overridesPath = join(dir, 'overrides.json');
+  writeFileSync(overridesPath, JSON.stringify({ 'wx:isolated_peer': { wechatScope: 'mixed' } }));
+  mockGateway(t);
+  const report = await collectAndIngest({
+    mode: 'dry-run', token: 'synthetic', classifier: 'rules', channels: ['wechat'],
+    now: new Date(windowEnd * 1000), busLockPath: join(dir, 'lock'),
+    unifiedCachePath: join(dir, 'cache.json'), overridesPath, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_, args) => {
+        if (args.includes('sessions')) return { sessions: [
+          { username: 'isolated_peer', chat: 'isolated_nickname', timestamp: windowEnd, summary: 'isolated_preview' },
+          samplePeer,
+        ] };
+        if (args[2] === 'isolated_peer') throw new Error('unavailable');
+        return { messages: busyRows(1) };
+      },
+      ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+    },
+  });
+  assert.deepEqual(report.channelMeta.wechat.messageCounts,
+    { raw: 2, previews: 1, mixedHeld: 0, personalOnly: 0, other: 1, beyond100: 0, published: 1 });
+  assert.doesNotMatch(JSON.stringify(report) + readFileSync(join(dir, 'cache.json'), 'utf8'), /isolated_/);
+});
