@@ -13,7 +13,7 @@ install -m 700 mdn-foundry/deploy/wx-collector-daemon-only "$HOME/.mdn-company/r
 ```
 
 公司采集入口 `run-channel-extract.sh` 检测到可执行的适配器后，在同一轮采集中仅使用已有缓存和守护进程。
-会话时间仍领先时，按会话最多补读 8 条索引文字或可读分享内容。无需增加定时任务。
+会话时间仍领先时，按会话最多补读 100 条索引文字或可读分享内容。触及上限的会话计入 `channelMeta.wechat.limitedChatCount`，按部分覆盖处理。无需增加定时任务。
 从共享快照的 `channelMeta.wechat.daemonSearch` 核对补读、失败和发件人不明的计数。
 群聊中与本人同名的发言跳过。无法读取的分片和未索引的媒体仍需独立来源核账。
 

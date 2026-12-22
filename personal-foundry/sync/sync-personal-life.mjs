@@ -78,6 +78,113 @@ export function isDuplicateOfActiveCommitment(taskTitle, activeCommitmentFingerp
   return false;
 }
 
+// Pre-migration tasks carry neither evidence IDs nor source message IDs.
+// Flag potential rewrites only for older messages and corroborating phrases
+// in the title and details. Never edit, merge or close such records.
+function resemblesLegacyTask(prior, title, details) {
+  const previous = (prior.title + ' ' + (prior.description ?? '')).toLowerCase();
+  const terms = text => text.toLowerCase().match(/[a-z]{3,}(?: [a-z]{3,})*|[\p{Script=Han}]{3,}/gu) ?? [];
+  const shared = text => terms(text).flatMap(term => {
+    if (previous.includes(term)) return [term];
+    if (!/\p{Script=Han}/u.test(term)) return [];
+    for (let i = 0; i + 3 <= term.length; i++) {
+      const phrase = term.slice(i, i + 3);
+      if (previous.includes(phrase)) return [phrase];
+    }
+    return [];
+  });
+  const primary = shared(title);
+  return primary.some(a => [...primary, ...shared(details)].some(b => !a.includes(b) && !b.includes(a)));
+}
+
+// Task has no evidenceRefs. Store the source message hash and quote span
+// in dedupeKey, never the raw quote. Title and inferred deadlines may drift.
+export function buildExtractedTaskGuard(existingTasks, evidences) {
+  const sources = new Map(evidences.map(e => [e.id, e.sourceRef]));
+  const spans = new Map();
+  const aliases = new Set();
+  const titleMessages = new Map();
+  const legacy = [];
+  function record(message, start, end, alias, titleAlias) {
+    if (!spans.has(message)) spans.set(message, []);
+    spans.get(message).push([start, end]);
+    if (alias) aliases.add(alias);
+    if (titleAlias) titleMessages.set(titleAlias, message);
+  }
+  for (const item of existingTasks) {
+    const p = item.properties ?? item;
+    const match = /^tsk2-([a-f0-9]{24})-(\d+)-(\d+)(?:-([a-f0-9]{24})(?:-([a-f0-9]{24}))?)?$/.exec(p.dedupeKey);
+    if (match) record(match[1], Number(match[2]), Number(match[3]), match[4], match[5]);
+    else if (p.title) legacy.push(p);
+  }
+
+  return function plan(task, title, matterId, observations) {
+    const source = sources.get(task.evidenceId);
+    const transcript = observations?.get(task.evidenceId);
+    const quote = typeof task.actionQuote === 'string' ? task.actionQuote.trim() : '';
+    const channel = source?.sourceSystem;
+    if (!['wechat', 'gmail'].includes(channel) || !source.externalId || !transcript ||
+        !task.sourceTimestamp || !quote || /[\r\n]/.test(quote)) return { reason: 'missing_evidence' };
+
+    // A quote must be from the message body of this batch, not a sender label,
+    // another observation, a quarantined row or an unrelated evidence type.
+    const matches = [];
+    for (const line of transcript.split('\n')) {
+      const parts = /^\[([^\]]+)\] .*?: (.+)$/.exec(line);
+      if (!parts || !parts[2].includes(quote)) continue;
+      if (parts[1] !== task.sourceTimestamp) continue;
+      matches.push(parts);
+    }
+    const time = matches.length === 1 && normalizeIso(matches[0][1]);
+    const due = normalizeIso(task.dueAt);
+    const action = quote.normalize('NFKC').replace(/[，。！？、,.!?\s]+$/u, '').trim();
+    if (!time || (task.dueAt && !due) || !/[\p{L}\p{N}]/u.test(action)) {
+      return { reason: 'missing_evidence' };
+    }
+    const hash = values => sha256Hex(JSON.stringify(values)).slice(0, 24);
+    // Quote boundaries may shift across runs. Match contained spans or a
+    // substantial shared phrase, not punctuation or a single connector.
+    const body = matches[0][2].normalize('NFKC');
+    const start = body.indexOf(action);
+    if (start < 0 || start !== body.lastIndexOf(action)) return { reason: 'missing_evidence' };
+    const end = start + action.length;
+    const message = hash([channel, source.externalId, time, body]);
+    const day = time.slice(0, 10);
+    const scope = [channel, source.externalId, day, due];
+    const alias = matterId ? hash([matterId, day, action]) : hash([...scope, action]);
+    // A later confirmation may use different words. Only use a matching
+    // title within the same source, date and deadline, across messages.
+    const titleKey = normalizeTitleFingerprint(title);
+    const titleAlias = !matterId && titleKey && hash([...scope, titleKey]);
+    const priorMessage = titleMessages.get(titleAlias);
+    if (aliases.has(alias) || (priorMessage && priorMessage !== message) || spans.get(message)?.some(([a, b]) => {
+      if ((a <= start && b >= end) || (start <= a && end >= b)) return true;
+      const left = Math.max(a, start);
+      const right = Math.min(b, end);
+      return (right - left) * 2 >= Math.min(b - a, end - start) &&
+        (body.slice(left, right).match(/[\p{L}\p{N}]/gu)?.length ?? 0) >= 2;
+    })) {
+      return { reason: 'duplicate_task' };
+    }
+    for (const prior of legacy) {
+      const sameChannel = channel === prior.sourceChannel;
+      const sameTitle = normalizeTitleFingerprint(title) === normalizeTitleFingerprint(prior.title);
+      if (sameTitle && (sameChannel || isClosedPersonalStatus(prior.status, prior.isOpen)) &&
+          due === normalizeIso(prior.dueAt)) return { reason: 'duplicate_task' };
+      if (sameChannel && Date.parse(time) <= Date.parse(prior.recordedAt) &&
+          (sameTitle || resemblesLegacyTask(prior, title, action + ' ' + (task.description ?? '')))) {
+        return { reason: 'possible_duplicate' };
+      }
+    }
+    return {
+      dedupeKey: `tsk2-${message}-${start}-${end}-${alias}` + (titleAlias ? '-' + titleAlias : ''),
+      channel,
+      due,
+      record: () => record(message, start, end, alias, titleAlias),
+    };
+  };
+}
+
 export function shouldSkipExtractedPersonalTask(
   task,
   {
@@ -1782,6 +1889,20 @@ export function buildPersonalWechatSyncReceipt(wechat) {
   };
 }
 
+// Keep complete recent lines, including their timestamp and sender. The same
+// suffix must survive the shorter Evidence/Interaction excerpt budget too.
+function recentWechatTranscript(lines, count, limit = 2600) {
+  const recent = lines.slice(-count);
+  let length = 0;
+  let start = recent.length;
+  while (start > 0) {
+    length += recent[start - 1].length + (length ? 1 : 0);
+    if (length > limit) break;
+    start -= 1;
+  }
+  return recent.slice(start).join('\n');
+}
+
 export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat = 20, deps = {}) {
   const readSnapshot = deps.readSnapshot ?? readFreshUnifiedChannelSnapshot;
   const withLock = deps.withLock ?? withChannelBusLock;
@@ -1841,7 +1962,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         ) {
           continue;
         }
-        const sender = String(m.sender_name || m.sender || (m.direction === 'outbound' ? '我' : chatTitle)).trim();
+        const sender = desensitize(m.sender_name || m.sender || (m.direction === 'outbound' ? '我' : chatTitle), 100);
         cleanLines.push(`[${tIso || ''}] ${sender}: ${desensitize(txt, 220)}`);
       }
       if (cleanLines.length === 0) continue;
@@ -1859,7 +1980,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         isGroup: Boolean(conv.isGroup || username.endsWith('@chatroom')),
         startAt,
         endAt,
-        transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
+        transcript: recentWechatTranscript(cleanLines, msgsPerChat),
       });
     }
     const cachedMeta = unified.channelMeta?.wechat ?? {};
@@ -2078,7 +2199,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       const stableId = extractWechatMessageStableId(m);
       if (stableId && seenMessageIds.has(stableId)) continue;
       if (stableId) seenMessageIds.add(stableId);
-      const sender = String(m?.sender_name ?? m?.sender ?? (m?.is_self ? '我' : chatTitle)).trim();
+      const sender = desensitize(m?.sender_name || m?.sender || (m?.is_self ? '我' : chatTitle), 100);
       cleanLines.push(`[${tDisplay}] ${sender}: ${desensitize(txt, 220)}`);
     }
     if (cleanLines.length === 0) continue;
@@ -2098,7 +2219,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       isGroup: Boolean(s?.is_group || chatType === 'group' || username.endsWith('@chatroom')),
       startAt,
       endAt,
-      transcript: cleanLines.slice(-msgsPerChat).join('\n').slice(0, 2600),
+      transcript: recentWechatTranscript(cleanLines, msgsPerChat),
     });
   }
   const unknownShards = [...unknownShardSet].sort();
@@ -3005,6 +3126,7 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
 
     const dayBucket = th.endAt.slice(0, 10);
     const interId = makeSlugKey('inter-wx', `${th.sessionKey}|${dayBucket}`);
+    const recentExcerpt = desensitize(recentWechatTranscript(th.transcript.split('\n'), Infinity, 1800), 1800) ?? th.title;
     const evHash = sha256Hex(th.transcript).slice(0, 24);
     const evId = makeSlugKey('ev-wx', `${th.sessionKey}|${evHash}`);
     const srcRef = {
@@ -3027,7 +3149,7 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
       },
       sourceRef: srcRef,
       participantSummary: th.isGroup ? `微信群：${th.title}` : `本人 ↔ ${th.title}`,
-      summary: desensitize(th.transcript, 1800) ?? th.title,
+      summary: recentExcerpt,
       topicTags: [th.isGroup ? 'wechat_group' : 'wechat_dm'],
       accessScope: 'PRIVATE',
       recordedAt: observedAt,
@@ -3039,7 +3161,7 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
       title: `微信证据：${th.title} (${dayBucket})`.slice(0, 200),
       dedupeKey: evId,
       sourceRef: srcRef,
-      excerpt: desensitize(th.transcript, 1800) ?? th.title,
+      excerpt: recentExcerpt,
       excerptHash: evHash,
       observedAt: th.endAt,
       status: 'active',
@@ -3244,6 +3366,7 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '   - Event 时间解析：遇到相对日期（如“今天/明天/后天/大后天/本周X/下周X/明晚7点/周六下午3点”），必须以对应消息行的时间戳（而非仅凭 nowBeijingIso）按 Asia/Shanghai (+08:00) 精确推算 startAt 和 endAt；若只给出开始时间则默认时长 90 分钟。',
   '   - Event 确认状态：凡对话中双方已明确敲定具体日期与时间（含预订确认单）的个人安排，必须设置 timeStatus="confirmed"；仅日期或时间尚未敲定时才设 timeStatus="tentative"；纯随口寒暄（如“改天约”“有空再聚”）绝不建 Event。',
   '   - Task 仅在存在 Sonic 本人明确需要亲自执行的具体、可落地个人待办义务时才创建；若专为筹备某场 Event（如订餐厅）则填 preparedEventKey，若支撑某项 Commitment 则填 supportedCommitmentKey。',
+  '   - 每条 Task 必须提供对应消息行的 _evidenceId、方括号内原始时间 sourceTimestamp 和逐字引文 actionQuote。引文只取正文中包含具体动作及对象的最短完整片段，去掉前后语气词，同一动作仅取首次明确成立的原文，不要改写或合并不同动作。无法给出明确证据则不生成 Task。',
   '   - 严禁提取为 Task 的内容：日常闲聊中的随口想法/长期打算（如“完成手上产物后动手写底层引擎”）、每日或周期性生活/照护习惯（如“每天给狗添加护心片/保健品”）、AI 编程/作图/本地清理指令（如生成 hero.png、用 mole 清理磁盘）、被动告警/脚本通知（如【BOSS 投递】验证告警）、或他人未经确认的随口寒暄/婉拒（如微信闲聊中老徐表示不需要某事）。',
   '   - 对照 existingActiveCommitments 与本批提取的 commitments：严禁把已存在的活跃 Commitment 重复创建为一条未关联的重复 Task，除非它是明确的具体子步骤且通过 supportedCommitmentKey 显式关联。',
   '4. 【公司与工程边界隔离（严禁越界）】：',
@@ -3331,7 +3454,9 @@ export const PALANTIR_EXTRACTION_PROMPT = [
   '    "matterKey": "matter的key或null",',
   '    "preparedEventKey": "若专门筹备某event填event的key否则null",',
   '    "supportedCommitmentKey": "若支撑某commitment填commitment的key否则null",',
-  '    "evidenceId": "输入中的_evidenceId或null"',
+  '    "evidenceId": "输入中的_evidenceId"',
+  '    "sourceTimestamp": "原消息行方括号内时间，保持原样"',
+  '    "actionQuote": "只包含单一动作与对象的原文片段"',
   '  }]',
   '}',
   '只输出合法 JSON 对象，不含 Markdown 代码块。',
@@ -3508,6 +3633,7 @@ async function main() {
   // 3. Semantic extraction (chunked LLM with deterministic fallback; ai_session NEVER sent for Task/Matter extraction)
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
   const extractedBatches = [];
+  const taskObservations = new Map();
   if (opts.classifier === 'llm' && llmConfig.apiKey) {
     const sourceUnits = [
       ...(wechat.threads ?? []).map(t => ({
@@ -3571,8 +3697,10 @@ async function main() {
           callLlmExtractor({ context: recallContext, observations: chunk }, llmConfig).catch(() => null),
         ),
       );
-      for (const r of results) {
-        if (r) extractedBatches.push(r);
+      for (const [index, r] of results.entries()) {
+        if (!r) continue;
+        extractedBatches.push(r);
+        taskObservations.set(r, new Map(pair[index].map(o => [o._evidenceId, o.transcript])));
       }
     }
   }
@@ -3734,7 +3862,12 @@ async function main() {
     boundaryFiltered: 0,
     closedTasksSkipped: 0,
     duplicateCommitmentTasksSkipped: 0,
+    unsupportedTasksSkipped: 0,
+    possibleDuplicateTasksSkipped: 0,
+    duplicateTasksSkipped: 0,
   };
+
+  const planTask = buildExtractedTaskGuard(allExistingTasks, pipelineRows.evidences);
 
   // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
   const selfRef = await client.applyAction('ResolvePersonIdentity', `self-${observedAt.slice(0, 13)}`, {
@@ -4291,13 +4424,19 @@ async function main() {
     for (const t of batch.tasks ?? []) {
       const tTitle = desensitize(t.title, 160);
       if (!tTitle || /^\[(?:公司|company)\]/i.test(tTitle)) continue;
-      const tDedupe = makeSlugKey('tsk', normalizeTitleFingerprint(tTitle));
       const mRef = resolveMatterRef(t.matterKey) ?? undefined;
       const prepRef = t.preparedEventKey ? eventKeyToRef.get(String(t.preparedEventKey)) : undefined;
       const commRef = t.supportedCommitmentKey
         ? commitmentKeyToRef.get(String(t.supportedCommitmentKey))
         : undefined;
-      const taskChannel = resolveSourceChannel(t.evidenceId, evidenceIdToChannel, 'manual');
+      const plan = planTask(t, tTitle, mRef?.id, taskObservations.get(batch));
+      if (plan.reason) {
+        if (plan.reason === 'duplicate_task') stats.duplicateTasksSkipped += 1;
+        else if (plan.reason === 'possible_duplicate') stats.possibleDuplicateTasksSkipped += 1;
+        else stats.unsupportedTasksSkipped += 1;
+        continue;
+      }
+      const { dedupeKey: tDedupe, channel: taskChannel } = plan;
 
       const skipCheck = shouldSkipExtractedPersonalTask(
         { title: tTitle, description: t.description },
@@ -4307,7 +4446,9 @@ async function main() {
           hasSupportedCommitment: Boolean(commRef),
           companyOrgNames: companyCtx.orgNames,
           companyWorkItemIndex: companyCtx.workItemIndex,
-          closedTaskIndex,
+          // planTask already checked closed actions and legacy title + due
+          // pairs. A global title-only check would block future occurrences.
+          closedTaskIndex: { ...closedTaskIndex, titleFingerprints: null },
           activeCommitmentFingerprints,
         },
       );
@@ -4327,7 +4468,7 @@ async function main() {
           description: desensitize(t.description, 500),
           status: 'todo',
           priority: ['high', 'normal', 'low'].includes(t.priority) ? t.priority : 'normal',
-          dueAt: normalizeIso(t.dueAt),
+          dueAt: plan.due,
           sourceChannel: taskChannel,
           accessScope: classifyAccessScope(tTitle, t.description, companyCtx.orgNames, {
             matterScope: mRef ? matterScopeById.get(mRef.id) : undefined,
@@ -4337,6 +4478,7 @@ async function main() {
           supportedCommitments: commRef ? [{ commitment: commRef }] : undefined,
         }),
       );
+      plan.record();
       stats.tasksCreatedOrSynced += 1;
     }
   }

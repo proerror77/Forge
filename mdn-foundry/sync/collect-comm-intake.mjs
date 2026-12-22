@@ -92,7 +92,9 @@ export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 
 const FEISHU_SELF_OPEN_ID = process.env.MDN_SELF_FEISHU_USER_ID || '';
 const FEISHU_HERMES_DM_CHAT_ID = process.env.MDN_FEISHU_HERMES_DM_CHAT_ID || '';
-const WECHAT_TOP_N_MSG = 8;
+// The daemon adapter accepts at most 100 scoped search results per chat.
+const WECHAT_TOP_N_MSG = 100;
+const FEISHU_TOP_N_MSG = 8;
 const GMAIL_FETCH_CONCURRENCY = 2;
 const GMAIL_METADATA_HEADERS = [
   'From',
@@ -982,6 +984,20 @@ function retainDaemonSearchIds(conversations, cachePath, ownerFingerprint) {
   }
 }
 
+function wechatMessageTimeMs(message) {
+  for (const value of [message?.timestamp, message?.create_time, message?.occurredAt, message?.time]) {
+    const sec = toUnixSeconds(value);
+    if (sec === null) continue;
+    // Keep millisecond precision for time fences and ordering. Time-only
+    // display strings without an offset follow the reader's Beijing timezone.
+    if (typeof value === 'number') return value > 1e11 ? value : value * 1000;
+    if (/^\d{13}$/.test(value)) return Number(value);
+    if (/T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(value)) return Date.parse(value);
+    return sec * 1000;
+  }
+  return null;
+}
+
 export async function collectWechatChannel({
   startMs,
   nowIso,
@@ -1057,7 +1073,7 @@ export async function collectWechatChannel({
   recordWxUnknownShards(parsed?.meta, unknownShardSet);
   recordWxUnknownShardsFromStderr(sessionsStderr, unknownShardSet);
   const sessions = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.sessions) ? parsed.sessions : null;
-  if (!sessions) {
+  if (!sessions || parsed?.error) {
     throw new Error('wx sessions returned unexpected JSON shape');
   }
 
@@ -1078,6 +1094,17 @@ export async function collectWechatChannel({
       : null;
 
   const cutoffTs = Math.max(0, Math.floor(Number(startMs || 0) / 1000));
+  const endMs = Date.parse(nowIso);
+  const endTs = Math.floor(endMs / 1000);
+  // Filter before dedupe, ranking, OCR and routing. An old history row must not
+  // inherit the timestamp of today's session preview, or suppress a live search.
+  let undatedMessages = 0;
+  let limitedChatCount = 0;
+  const inWindow = message => {
+    const ms = wechatMessageTimeMs(message);
+    if (ms === null) undatedMessages++;
+    return ms !== null && ms >= (startMs ?? 0) && ms <= endMs;
+  };
   const staleChats = [];
   const lagDiagnostics = [];
   let ftsFallbackUsed = false;
@@ -1153,6 +1180,7 @@ export async function collectWechatChannel({
         continue;
       }
       const sortedRawWechat = rawArr
+        .filter(inWindow)
         .map(m => {
           const text = String(m.content ?? m.text ?? '');
           const senderStr = String(m.sender ?? m.from ?? '');
@@ -1161,7 +1189,7 @@ export async function collectWechatChannel({
             m.is_self || m.direction === 'outbound' || senderStr.trim() === '我' ? 'outbound' : 'inbound';
           return {
             m,
-            ts: normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso),
+            ts: new Date(wechatMessageTimeMs(m)).toISOString(),
             id: extractWechatMessageStableId(m),
             contentHash: computeWechatContentHash(text),
             direction,
@@ -1208,7 +1236,9 @@ export async function collectWechatChannel({
     }
 
     const sessionTs = Math.max(sessionTsFromList, toUnixSeconds(hMeta?.session_last_timestamp) ?? 0);
-    const latestHistoryTs = getLatestMessageUnixTs(captured, toUnixSeconds(hMeta?.chat_latest_timestamp) ?? 0);
+    const reportedTs = toUnixSeconds(hMeta?.chat_latest_timestamp);
+    const latestHistoryTs = getLatestMessageUnixTs(captured) ||
+      (reportedTs && reportedTs <= endTs ? reportedTs : 0);
 
     const triggerFts = shouldTriggerWechatFtsFallback({
       unknownShards: [...unknownShardSet],
@@ -1225,11 +1255,19 @@ export async function collectWechatChannel({
 
   const batch = histories.filter(h => h.triggerFts);
   if (batch.length && activeFts?.querySessionBatch) {
-    const results = await activeFts.querySessionBatch(
-      batch.map(h => ({ sessionUsername: h.user, chatTitle: h.chatName || h.user, wxMessages: h.captured })),
-      { cutoffTs, limit: maxMsgsPerChat },
-    );
-    for (const [i, history] of batch.entries()) history.ftsResult = results[i];
+    try {
+      const results = await activeFts.querySessionBatch(
+        batch.map(h => ({ sessionUsername: h.user, chatTitle: h.chatName || h.user, wxMessages: h.captured })),
+        { cutoffTs, limit: maxMsgsPerChat },
+      );
+      // A truncated positional batch cannot be assigned safely to peers.
+      if (Array.isArray(results) && results.length === batch.length) {
+        for (const [i, history] of batch.entries()) history.ftsResult = results[i];
+      }
+    } catch {
+      // Missing results are counted as failures below. Retain independent
+      // history and keep the bounded daemon search available.
+    }
   }
 
   const conversations = [];
@@ -1242,12 +1280,18 @@ export async function collectWechatChannel({
     const msgs = [];
     let finalCaptured = captured;
     let ftsFailed = false;
+    let searchAtLimit = false;
     if (triggerFts && activeFts) {
-      const ftsRes = activeFts.querySessionBatch
-        ? history.ftsResult
-        : await activeFts.querySessionMessages(user, {
+      let ftsRes = history.ftsResult;
+      if (!activeFts.querySessionBatch) {
+        try {
+          ftsRes = await activeFts.querySessionMessages(user, {
             cutoffTs, limit: maxMsgsPerChat, chatTitle: chatName || user, wxMessages: captured,
           });
+        } catch {
+          ftsRes = null;
+        }
+      }
       if (wrongThread(ftsRes, user) || (Array.isArray(ftsRes?.messages) && ftsRes.messages.some(m => wrongThread(m, user)))) {
         identityHolds++;
         continue;
@@ -1258,7 +1302,7 @@ export async function collectWechatChannel({
         ftsFallbackUsed = true;
       }
       if (ftsRes?.ok && Array.isArray(ftsRes.messages) && ftsRes.messages.length > 0) {
-        const merged = mergeWechatHistoryWithFts(captured, ftsRes.messages, {
+        const merged = mergeWechatHistoryWithFts(captured, ftsRes.messages.filter(inWindow), {
           limit: maxMsgsPerChat,
           cutoffTs,
         });
@@ -1271,7 +1315,6 @@ export async function collectWechatChannel({
     if (daemonSearch && s.username === user && sessionTs >= cutoffTs &&
         sessionTs > getLatestMessageUnixTs(finalCaptured)) {
       const limit = Math.min(WECHAT_TOP_N_MSG, maxMsgsPerChat);
-      const endTs = Math.floor(Date.parse(nowIso) / 1000);
       try {
         if (!daemonOwner || !Number.isFinite(endTs) || cutoffTs <= 0) throw new Error('No verified search context');
         daemonSearch.attempted++;
@@ -1284,8 +1327,9 @@ export async function collectWechatChannel({
         if (result?.error || result?.meta?.source !== 'message_fts' || !Array.isArray(result.results)) {
           throw new Error('Invalid WeChat daemon search response');
         }
+        searchAtLimit = result.results.length >= limit;
         const additions = daemonTextMessages(result.results.slice(0, limit), {
-          user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs, endTs,
+          user, isGroup: Boolean(s.is_group || user.endsWith('@chatroom')), cutoffTs: Math.ceil(startMs / 1000), endTs,
           owner: daemonOwner, stats: daemonSearch,
         });
         const merged = mergeDaemonText(finalCaptured, additions, maxMsgsPerChat);
@@ -1300,6 +1344,7 @@ export async function collectWechatChannel({
         daemonSearch.failed++;
       }
     }
+    if (searchAtLimit || finalCaptured.length >= maxMsgsPerChat) limitedChatCount++;
     const recovered = finalCaptured.filter(row => !captured.includes(row));
     const threadRecoveredByFts = recovered.length;
     if (threadRecoveredByFts) {
@@ -1318,10 +1363,11 @@ export async function collectWechatChannel({
       if (!m || typeof m !== 'object') continue;
       const text = String(m?.content ?? m?.text ?? '').trim();
       if (!text) continue;
-      const occurredAt = normalizeIsoTimestamp(m.timestamp ?? m.create_time, sessionTsIso);
+      const timeMs = wechatMessageTimeMs(m);
+      const tsSec = Math.floor(timeMs / 1000);
+      const occurredAt = new Date(timeMs).toISOString();
       const contentHash = computeWechatContentHash(text);
       const stableId = extractWechatMessageStableId(m);
-      const tsSec = toUnixSeconds(m.timestamp ?? m.create_time);
       const senderStr = String(m.sender ?? m.from ?? '');
       const senderIdStr = String(m.sender_id ?? m.from_id ?? '');
       const isOutbound = Boolean(
@@ -1354,14 +1400,16 @@ export async function collectWechatChannel({
         compareStrings(a.text, b.text),
     );
 
-    const effectiveLatestTs = getLatestMessageUnixTs(finalCaptured, latestHistoryTs);
+    // A shard watermark does not establish that an in-window body was read.
+    // Keep old timestamps for lag diagnostics without treating empty history as current.
+    const effectiveLatestTs = getLatestMessageUnixTs(msgs, latestHistoryTs < cutoffTs ? latestHistoryTs : 0);
     const metaStatus = String(hMeta?.status ?? '').trim();
     const previewOnly = msgs.length === 0 && Boolean(s.summary);
     const stillStale = previewOnly || (historyFailed && threadRecoveredByFts === 0) || isSessionStaleAfterMerge({
       sessionTs,
       effectiveLatestTs,
       metaStatus,
-      messageCount: finalCaptured.length,
+      messageCount: msgs.length,
       cutoffTs,
     });
     // 逐会话核对只保留指纹和采集指标。读取器原始状态可能包含私密信息。
@@ -1444,17 +1492,22 @@ export async function collectWechatChannel({
     warnings.push(`wx reported ${staleChatCount} stale chat(s) behind session.db after FTS merge`);
   }
 
+  if (limitedChatCount) warnings.push(`WeChat results reached the per-chat limit in ${limitedChatCount} session(s); coverage may be partial`);
+  if (undatedMessages) warnings.push(`Skipped ${undatedMessages} WeChat message(s) without a valid timestamp`);
   if (identityHolds) warnings.push(`WeChat thread identity unavailable or mismatched for ${identityHolds} session(s)`);
   if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
   if (daemonSearch?.failed) warnings.push(`WeChat daemon search unavailable for ${daemonSearch.failed} session(s)`);
   if (daemonSearch?.ambiguousSenders) warnings.push(`Skipped ${daemonSearch.ambiguousSenders} ambiguous WeChat sender(s)`);
-  const stale = identityHolds > 0 || staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0 ||
+  const stale = limitedChatCount > 0 || undatedMessages > 0 || identityHolds > 0 ||
+    staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0 ||
     Boolean(daemonSearch?.failed || daemonSearch?.ambiguousSenders);
   const meta = {
     stale,
     unknownShards,
     checkedChatCount: histories.length,
     ...(identityHolds ? { identityHolds } : {}),
+    ...(limitedChatCount ? { limitedChatCount } : {}),
+    ...(undatedMessages ? { undatedMessages } : {}),
     staleChatCount,
     staleChats,
     lagDiagnostics,
@@ -1584,7 +1637,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
       displayName = `${chatName}（${partners.slice(0, 4).join('、')}）`;
     }
 
-    const recent = arr.slice(-WECHAT_TOP_N_MSG);
+    const recent = arr.slice(-FEISHU_TOP_N_MSG);
     const msgs = [];
     for (const m of recent) {
       const s = m.sender ?? {};
@@ -4686,6 +4739,8 @@ export async function collectAndIngest(options = {}) {
               stale: Boolean(wechatMeta.stale),
               unknownShards: wechatMeta.unknownShards ?? [],
               checkedChatCount: wechatMeta.checkedChatCount,
+              ...(wechatMeta.limitedChatCount ? { limitedChatCount: wechatMeta.limitedChatCount } : {}),
+              ...(wechatMeta.undatedMessages ? { undatedMessages: wechatMeta.undatedMessages } : {}),
               ...(wechatMeta.identityHolds ? { identityHolds: wechatMeta.identityHolds } : {}),
               staleChatCount: wechatMeta.staleChatCount,
               staleChats: wechatMeta.staleChats,
