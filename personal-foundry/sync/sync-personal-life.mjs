@@ -594,6 +594,10 @@ export function buildFeishuTaskSyncRequest(
   if (operation === 'task_create') {
     const syncId = makeSlugKey('tsknew', taskId);
     const payload = compact({
+      _personalPlan: {
+        id: taskId, revision: task.revision, status: task.status, sourceChannel: task.sourceChannel ?? null,
+        tasklistId: personalTasklistGuid || null, assignee: assignee || null,
+      },
       summary: title.slice(0, 200),
       description: task?.description ? String(task.description).slice(0, 1500) : undefined,
       dueAt: task?.dueAt || undefined,
@@ -633,7 +637,14 @@ export function buildFeishuTaskSyncRequest(
         connector: 'feishu_task',
         operation: 'task_complete',
         targetSummary: `完结飞书任务 ${externalGuid}（本体状态：${task?.status ?? 'done'}）`.slice(0, 200),
-        payloadJson: JSON.stringify({ taskId: externalGuid }),
+        payloadJson: JSON.stringify({
+          _personalPlan: {
+            id: taskId, revision: task.revision, accessScope, sourceChannel: task.sourceChannel ?? null,
+            externalTaskId: task.externalTaskId ?? null,
+            descriptionGuid: extractFeishuTaskGuid({ description: task.description }),
+          },
+          taskId: externalGuid,
+        }),
         rationale: `个人本体任务已结案（${task?.status ?? 'done'}），同步完结关联飞书任务`,
         accessScope,
         task: { type: 'Task', id: taskId },
@@ -964,7 +975,6 @@ export function planPersonalTaskOutboundSync({
     if (!props) continue;
     const taskId = String(raw?.ref?.id ?? props.id ?? '').trim();
     if (!taskId) continue;
-    const revision = Number(raw?.revision ?? props.revision ?? 1);
     const title = String(props.title ?? '').trim();
     const description = String(props.description ?? '').trim();
     const accessScope = String(props.accessScope ?? 'PRIVATE').trim();
@@ -997,7 +1007,7 @@ export function planPersonalTaskOutboundSync({
         continue;
       }
       const req = buildFeishuTaskSyncRequest(
-        { ...props, id: taskId, revision },
+        { ...props, id: taskId, revision: raw?.revision ?? props.revision },
         'task_create',
         { personalTasklistGuid, assignee },
       );
@@ -1035,7 +1045,7 @@ export function planPersonalTaskOutboundSync({
         continue;
       }
       const req = buildFeishuTaskSyncRequest(
-        { ...props, id: taskId, revision, externalTaskId: anchoredGuid },
+        { ...props, id: taskId, revision: raw?.revision ?? props.revision },
         'task_complete',
         { personalTasklistGuid, assignee },
       );
@@ -1176,6 +1186,11 @@ export function buildFeishuCalendarSyncRequest(
   const calLabel = targetCalendarId === 'primary' ? '飞书主日历' : '个人飞书日历';
   const extId = String(ev?.externalCalendarEventId ?? '').trim();
 
+  const calendarPlan = {
+    id: ev.id, revision: ev.revision, calendarId: targetCalendarId,
+    provider: ev.calendarProvider ?? null, eventId: extId,
+    startAt: ev.window?.startAt, endAt: ev.window?.endAt,
+  };
   if (operation === 'calendar_update') {
     const syncId = makeSlugKey('calupd', `${ev.id}-${ev.revision}-${ev.window?.startAt}`);
     return {
@@ -1188,6 +1203,7 @@ export function buildFeishuCalendarSyncRequest(
         targetSummary: `更新${calLabel}事件 ${extId}`.slice(0, 200),
         payloadJson: JSON.stringify(
           compact({
+            _personalPlan: calendarPlan,
             calendarId: targetCalendarId,
             eventId: extId,
             summary: ev.title,
@@ -1215,6 +1231,9 @@ export function buildFeishuCalendarSyncRequest(
         targetSummary: `创建本人${calLabel}事件：${ev.title}`.slice(0, 200),
         payloadJson: JSON.stringify(
           compact({
+            _personalPlan: {
+              ...calendarPlan, accessScope: ev.accessScope ?? 'PRIVATE', sourceChannel: ev.sourceChannel ?? null,
+            },
             calendarId: targetCalendarId,
             summary: ev.title,
             startAt: ev.window?.startAt,
@@ -1240,6 +1259,7 @@ export function buildFeishuCalendarSyncRequest(
         operation: 'calendar_delete',
         targetSummary: `删除本人${calLabel}事件 ${extId}`.slice(0, 200),
         payloadJson: JSON.stringify({
+          _personalPlan: calendarPlan,
           calendarId: targetCalendarId,
           eventId: extId,
         }),
@@ -1355,7 +1375,7 @@ export function planPersonalCalendarOutboundSync({
     const normalizedEv = {
       ...props,
       id: eventId,
-      revision,
+      revision: raw?.revision ?? props.revision,
       externalCalendarEventId: externalCalendarEventId || undefined,
     };
 
