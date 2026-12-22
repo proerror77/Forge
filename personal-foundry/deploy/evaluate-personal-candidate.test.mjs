@@ -165,3 +165,17 @@ test('patch 1.6.2 requires the same static and trial gates and recovery to 1.6.1
     await assert.rejects(fixture(reverse, true, false, { previous: '1.6.0', version: '1.6.2' }).evaluate(), /Unsupported/);
   }
 });
+
+test('patch 1.6.3 requires the same static and trial gates and recovery to 1.6.2', async () => {
+  const patch = supportedUpgrade('1.6.2', '1.6.3');
+  assert.equal(patch.patch, true);
+  assert.equal(patch.tag, '163');
+  for (const reverse of [false, true]) {
+    const { evaluate, records } = fixture(reverse, true, false, patch);
+    assert.equal(await evaluate(), 'candidate');
+    assert.deepEqual(records.map(r => r.checks.length), [2, 4]);
+    assert.equal(records[1].summary.trialBudgetMs, 120_000);
+    await assert.rejects(fixture(reverse, false, false, patch).evaluate(), /bundle gate failed/);
+    await assert.rejects(fixture(reverse, true, false, { previous: '1.6.1', version: '1.6.3' }).evaluate(), /Unsupported/);
+  }
+});

@@ -1,4 +1,4 @@
-// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2. Only the Apollo executor may enter the mutation hooks.
+// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2 → 1.6.3. Only the Apollo executor may enter the mutation hooks.
 // Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
 import assert from 'node:assert/strict';
 import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
@@ -122,6 +122,30 @@ export function validateUpgrade(previous, candidate) {
   return upgrade;
 }
 
+const ENGINE_NAME_RE = /^foundry-0\.20\.\d+-[0-9a-f]{7,40}-([0-9a-f]{8})$/;
+
+export function validateEngineDir(engineDir, foundryBaseline = null, enginesRoot = join(homedir(), '.mdn-engines')) {
+  assert.equal(typeof engineDir, 'string', 'Missing MDN_FOUNDRY_ENGINE_DIR');
+  const normalized = resolve(engineDir);
+  const rootDir = resolve(enginesRoot);
+  const prefix = rootDir.endsWith('/') ? rootDir : rootDir + '/';
+  assert(normalized.startsWith(prefix), 'Engine directory must live under ' + rootDir);
+  const parts = normalized.slice(prefix.length).split('/');
+  assert(parts.length === 3 && parts[1] === 'dist' && parts[2] === 'engine',
+    'Unexpected engine layout: ' + normalized);
+  const [engineName] = parts;
+  const match = ENGINE_NAME_RE.exec(engineName);
+  assert(match, 'Unsupported Foundry engine name: ' + engineName);
+  const { digest } = readJson(join(normalized, 'implementation.json'));
+  assert.match(digest, /^[a-f0-9]{64}$/, 'Invalid engine implementation digest');
+  assert.equal(digest.slice(0, 8), match[1], 'Engine directory digest prefix mismatch');
+  if (foundryBaseline) {
+    assert.equal(foundryBaseline.engineName, engineName, 'Host engine name diverges from Apollo baseline');
+    assert.equal(foundryBaseline.engineDigest, digest, 'Host engine digest diverges from Apollo baseline');
+  }
+  return { engineName, engineDigest: digest };
+}
+
 export function scriptFiles(upgrade) {
   const dependencies = ['wechat-window.mjs', 'wechat-action-review.mjs'];
   const scripts = [
@@ -131,11 +155,21 @@ export function scriptFiles(upgrade) {
     })),
     { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
   ];
+  if (upgrade.version === '1.6.3') {
+    scripts.push(
+      { name: 'event-clock.mjs', from: fileURLToPath(new URL('../sync/event-clock.mjs', import.meta.url)),
+        to: join(home, 'runtime/sync/event-clock.mjs'), allowNew: true },
+      { name: 'run-life-automation.mjs', from: fileURLToPath(new URL('../sync/run-life-automation.mjs', import.meta.url)),
+        to: join(home, 'runtime/sync/run-life-automation.mjs') },
+      { name: 'verify-billing-input.mjs', from: fileURLToPath(new URL('../sync/verify-billing-input.mjs', import.meta.url)),
+        to: join(home, 'runtime/sync/verify-billing-input.mjs'), allowNew: true },
+    );
+  }
   if (!upgrade.patch) scripts.push({ name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile });
   return scripts;
 }
 
-export function makeTarget(current, next, heads, syncHash, windowHash, reconcileHash, reviewHash) {
+export function makeTarget(current, next, heads, syncHash, windowHash, reconcileHash, reviewHash, extra = {}) {
   const out = structuredClone(current);
   const sol = out.solutions.find(s => s.ontology === ontology);
   const upgrade = supportedUpgrade(sol.version, next.version);
@@ -156,14 +190,22 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   }
   Object.assign(sol, next);
   out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
-  out.name = upgrade.version === '1.6.2'
-    ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
-    : upgrade.patch
-      ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
-      : 'PersonalLife 1.6 · execution evidence and participants';
-  assert(syncHash && windowHash && reviewHash && (upgrade.patch || reconcileHash), 'Missing sync script digest');
+  out.name = upgrade.version === '1.6.3'
+    ? 'PersonalLife 1.6.3 · native event clock and external effect receipts'
+    : upgrade.version === '1.6.2'
+      ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
+      : upgrade.patch
+        ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
+        : 'PersonalLife 1.6 · execution evidence and participants';
+  const hasExtra = upgrade.version !== '1.6.3' ||
+    Boolean(extra?.eventClock && extra?.lifeAutomation && extra?.verifyBilling);
+  assert(syncHash && windowHash && reviewHash && hasExtra && (upgrade.patch || reconcileHash), 'Missing sync script digest');
   out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash + '. WeChat window SHA256 ' + windowHash +
     '. WeChat action review SHA256 ' + reviewHash +
+    (upgrade.version === '1.6.3'
+      ? '. Event clock SHA256 ' + extra.eventClock + '. Life automation SHA256 ' + extra.lifeAutomation +
+        '. Billing verifier SHA256 ' + extra.verifyBilling
+      : '') +
     (upgrade.patch ? '' : '. WeChat personal writer SHA256 ' + reconcileHash) +
     '. Business acceptance recorded separately.';
   delete out.baselineDigest;
@@ -528,7 +570,7 @@ async function run(args) {
   assert.equal(uri.pathname, '/mdn_company');
   assert.equal(cfg.EIGOS_PG_SCHEMA, schema);
   assert.equal(cfg.EIGOS_SOLUTION_MANIFEST, join(installed, manifest));
-  assert.equal(cfg.MDN_FOUNDRY_ENGINE_DIR, join(homedir(), '.mdn-engines/foundry-0.20.2-6d3fcd7-0f464f4a/dist/engine'));
+  validateEngineDir(cfg.MDN_FOUNDRY_ENGINE_DIR);
   Object.assign(process.env, cfg, { FOUNDRY_PG_SCHEMA: schema });
   const engine = path => import(join(cfg.MDN_FOUNDRY_ENGINE_DIR, 'packages', path + '.js'));
 
@@ -550,6 +592,7 @@ async function run(args) {
   };
   const head = await baseline();
   const current = upgrade.patch ? apollo.validatePlatformBaseline(personalProjection(head, controlPlane)) : head;
+  validateEngineDir(cfg.MDN_FOUNDRY_ENGINE_DIR, current.foundry);
   const unused = async id => requireUnusedId(await hub('?limit=200'), id);
   const original = current.solutions.find(s => s.ontology === ontology);
   const { owner: subject, scopes, clientId } = readJson(join(home, 'tokens.json')).tokens.operator;
@@ -599,11 +642,18 @@ async function run(args) {
     const wechatWindow = scripts.find(c => c.name === 'wechat-window.mjs').after;
     const wechatActionReview = scripts.find(c => c.name === 'wechat-action-review.mjs').after;
     const hashes = { sync, wechatWindow, wechatActionReview };
+    if (upgrade.version === '1.6.3') {
+      hashes.eventClock = scripts.find(c => c.name === 'event-clock.mjs').after;
+      hashes.lifeAutomation = scripts.find(c => c.name === 'run-life-automation.mjs').after;
+      hashes.verifyBilling = scripts.find(c => c.name === 'verify-billing-input.mjs').after;
+    }
     if (!upgrade.patch) hashes.reconcile = scripts.find(c => c.to === reconcileFile).after;
     for (const c of scripts) exec(process.execPath, ['--check', c.from]);
     const flows = await heads(db);
     await blockers(db);
-    const target = apollo.validatePlatformBaseline(makeTarget(current, nextSol, flows, sync, wechatWindow, hashes.reconcile, wechatActionReview));
+    const target = apollo.validatePlatformBaseline(
+      makeTarget(current, nextSol, flows, sync, wechatWindow, hashes.reconcile, wechatActionReview, hashes),
+    );
     const check = await hub('/check', { baseline: target });
     assert(check.ok, 'Hub check: ' + check.findings.map(f => f.code).join(','));
     const plan = await hub('/plan', { currentBaseline: current, targetBaseline: target });

@@ -52,6 +52,14 @@ export const ALL_SECURITY_GROUPS = Object.freeze([
   'public',
 ]);
 
+export const ALL_SECURITY_MARKINGS = Object.freeze([
+  'client_delivery',
+  'commercial_finance',
+  'contact_pii',
+  'executive_reporting',
+  'external_dispatch',
+]);
+
 export const MACHINERY_RESTRICTED_SERVICES = Object.freeze([
   'machinery_analysis',
   'save_machinery_cases',

@@ -44,8 +44,13 @@ export function trialEvidence(report, release) {
 export function supportedUpgrade(previous, version) {
   assert((previous === '1.5.0' && version === '1.6.0') ||
     (previous === '1.6.0' && version === '1.6.1') ||
-    (previous === '1.6.1' && version === '1.6.2'), 'Unsupported PersonalLife upgrade');
-  return { previous, version, patch: version === '1.6.1' || version === '1.6.2', tag: version.replaceAll('.', '') };
+    (previous === '1.6.1' && version === '1.6.2') ||
+    (previous === '1.6.2' && version === '1.6.3'), 'Unsupported PersonalLife upgrade');
+  return {
+    previous, version,
+    patch: version === '1.6.1' || version === '1.6.2' || version === '1.6.3',
+    tag: version.replaceAll('.', ''),
+  };
 }
 
 export async function evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine, upgrade }) {

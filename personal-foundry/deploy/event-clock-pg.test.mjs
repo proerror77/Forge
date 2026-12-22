@@ -11,6 +11,7 @@ import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareEventClock, previewEventFreeze, freezeEventRule,
   previewNativeEventClock, previewNativeEventClockStop, setNativeEventClock } from './event-clock-migration.mjs';
+import { PERSONAL_SECURITY_MARKINGS } from './setup-personal-resident.mjs';
 
 const engine = process.env.PERSONAL_CLOCK_TEST_ENGINE;
 test('PG17 PersonalLife 原流程冻结、原生到期、改期取消、重装和降级', { skip: !engine }, async t => {
@@ -61,6 +62,12 @@ test('PG17 PersonalLife 原流程冻结、原生到期、改期取消、重装�
   await setGrants(db, 'publisher', [manage]);
   const model = await metadata.publish(installation.model.document, runtime, await Access.load(db, { owner: 'publisher', scopes: [] }));
   await setGrants(db, principal.owner, [...businessGrants(model), manage]);
+  for (const marking of PERSONAL_SECURITY_MARKINGS) {
+    await db.query(
+      `INSERT INTO ${db.schema}.security_memberships(subject, kind, name) VALUES ($1, 'marking', $2) ON CONFLICT DO NOTHING`,
+      [principal.owner, marking],
+    );
+  }
   const access = await Access.load(db, principal);
   const automation = new Automation(db, metadata, runtime.actions);
   const graph = new Objects(db, model, access);

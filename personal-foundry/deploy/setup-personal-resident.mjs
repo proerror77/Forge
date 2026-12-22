@@ -23,6 +23,11 @@ const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
 const PERSONAL_OWNER = 'sonic-personal';
 const PERSONAL_REVIEWER_OWNER = 'sonic-personal-reviewer';
 
+export const PERSONAL_SECURITY_MARKINGS = Object.freeze([
+  'PERSONAL_PRIVATE',
+  'PERSONAL_PII',
+]);
+
 const LAUNCHD_LABELS = {
   gateway: 'com.mandonothing.personal-life.gateway',
   worker: 'com.mandonothing.personal-life.worker',
@@ -737,9 +742,12 @@ async function main() {
   await copyFile(join(personalFoundryDir, 'sync', 'sync-personal-life.mjs'), join(runtimeSyncDir, 'sync-personal-life.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'event-clock.mjs'), join(runtimeSyncDir, 'event-clock.mjs'));
   await copyFile(join(personalFoundryDir, 'sync', 'run-life-automation.mjs'), join(runtimeSyncDir, 'run-life-automation.mjs'));
+  await copyFile(join(personalFoundryDir, 'sync', 'verify-billing-input.mjs'), join(runtimeSyncDir, 'verify-billing-input.mjs'));
   await chmod(join(runtimeSyncDir, 'boundary-filter.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'personal-pipeline-ingest.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'wechat-fts-fallback.mjs'), 0o644);
+  await chmod(join(runtimeSyncDir, 'event-clock.mjs'), 0o644);
+  await chmod(join(runtimeSyncDir, 'verify-billing-input.mjs'), 0o644);
   await chmod(join(runtimeSyncDir, 'sync-personal-life.mjs'), 0o755);
   await chmod(join(runtimeSyncDir, 'run-life-automation.mjs'), 0o755);
 
@@ -843,6 +851,17 @@ async function main() {
           permission: 'apply_action',
         })),
     ]);
+
+    for (const subject of [PERSONAL_OWNER, PERSONAL_REVIEWER_OWNER]) {
+      for (const marking of PERSONAL_SECURITY_MARKINGS) {
+        await db.query(
+          `INSERT INTO ${db.schema}.security_memberships(subject, kind, name)
+           VALUES ($1, 'marking', $2)
+           ON CONFLICT DO NOTHING`,
+          [subject, marking],
+        );
+      }
+    }
   } finally {
     await db.close();
   }
