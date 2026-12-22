@@ -162,13 +162,19 @@ export async function runIntegrity({
     if (changed) event('DataSourceHealth', 'wx-health-' + now, { coverage: health });
     state.health = health;
     state.lastCheckedAt = at;
+    const verifiedScope = typeof probe?.scopeHash === 'string' && probe.scopeHash.trim() &&
+      probe.status !== 'waiting_snapshot' && health.checkedChatCount > 0 && health.expired === false
+      ? probe.scopeHash : null;
     if (health.gap && !state.gap) {
       const openedAt = !state.lastClosedAt && firstObservedAt ? iso(Date.parse(firstObservedAt)) : at;
-      state.gap = { id: 'wx-gap-' + now, openedAt, candidates: 0, scopeHash: probe?.scopeHash ?? null };
+      state.gap = { id: 'wx-gap-' + now, openedAt, candidates: 0, scopeHash: verifiedScope };
       state.batch = state.reconciliation = null;
       event('DataGap', state.gap.id + '-open', {
         gapId: state.gap.id, status: 'open', openedAt, coverage: health,
       });
+    } else if (state.gap && !state.gap.scopeHash && verifiedScope) {
+      // 首次检查若缺少或读取快照失败，待首个未过期且非空的快照到达后一次性补齐作用域；已有非空作用域绝不改写。
+      state.gap.scopeHash = verifiedScope;
     }
     persist();
 

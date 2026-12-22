@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
+import { scanEventClock } from './event-clock.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -22,6 +23,7 @@ const VALID_JOBS = new Set([
   'sync-life-ops',
   'process-alerts',
   'lifecycle-sweep',
+  'event-clock',
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
@@ -358,41 +360,10 @@ async function fetchClosedPersonalIndex(personalClient) {
   };
 }
 
-async function sweepPastConfirmedEvents(personalClient, nowDate, { apply = false, graceMinutes = 30 } = {}) {
-  const nowIso = formatBeijingIso(nowDate);
-  const nowMs = nowDate.getTime();
-  const listed = await personalClient.fn('ListEvents', { includeCancelled: false }).catch(() => ({ items: [] }));
-  const candidates = [];
-  for (const ev of listed?.items ?? []) {
-    if (ev.status !== 'confirmed') continue;
-    const endMs = Date.parse(ev.endAt ?? ev.window?.endAt ?? '');
-    if (Number.isFinite(endMs) && endMs <= nowMs - graceMinutes * 60_000) {
-      candidates.push(ev);
-    }
-  }
-  let completed = 0;
-  if (apply) {
-    for (const ev of candidates) {
-      await personalClient.action(
-        'CompleteEventIfPast',
-        `auto-complete-ev-${ev.id}-${ev.revision}`,
-        {
-          event: { type: 'Event', id: ev.id },
-          expectedRevision: ev.revision,
-          graceMinutes,
-          referenceTime: nowIso,
-        },
-      );
-      completed += 1;
-    }
-  }
-  return { candidateCount: candidates.length, completed };
-}
-
 async function runLifecycleSweep(opts, personalClient, nowDate) {
   const apply = opts.mode === 'apply';
   const [eventSweep, closedIndex, unreadRes, staleBacklog] = await Promise.all([
-    sweepPastConfirmedEvents(personalClient, nowDate, { apply }),
+    scanEventClock(personalClient, { now: nowDate.getTime() }),
     fetchClosedPersonalIndex(personalClient),
     personalClient.service('process_notifications', { unread: true, limit: 50 }).catch(() => ({ items: [] })),
     personalClient.fn('AnalyzeStaleBacklog', { referenceTime: formatBeijingIso(nowDate) }).catch(() => null),
@@ -563,7 +534,7 @@ function resolveToken(homeDir, explicit, envKey) {
   return null;
 }
 
-function createClient(url, token) {
+function createClient(url, token, { eventClock = false } = {}) {
   const base = url.replace(/\/+$/, '');
   async function call(path, body) {
     let lastRes = null;
@@ -571,6 +542,7 @@ function createClient(url, token) {
       if (attempt > 0) await new Promise(r => setTimeout(r, 400 * attempt));
       try {
         const res = await fetch(base + path, {
+          ...(eventClock ? { redirect: 'error' } : {}),
           method: body === undefined ? 'GET' : 'POST',
           headers: {
             authorization: `Bearer ${token}`,
@@ -611,12 +583,12 @@ function createClient(url, token) {
     },
     async action(name, requestId, input) {
       const res = await call('/ontology/actions', { action: name, requestId, input });
-      if (res.status !== 200) throw new Error(`action(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      if (res.status !== 200) throw new Error(eventClock ? '日程动作失败 HTTP ' + res.status : `action(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       return res.data;
     },
     async service(name, input = {}) {
       const res = await call(`/ontology/services/${name}`, input);
-      if (res.status !== 200) throw new Error(`service(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
+      if (res.status !== 200) throw new Error(eventClock ? '日程规则检查失败 HTTP ' + res.status : `service(${name}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
       return res.data;
     },
     // Billing evidence enters PersonalLife only through its Foundry pipeline (personal-pipeline-ingest.mjs).
@@ -1093,10 +1065,6 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     // Optional reviewer digest
   }
 
-  if (opts.mode === 'apply') {
-    await sweepPastConfirmedEvents(personalClient, nowDate, { apply: true }).catch(() => null);
-  }
-
   // Run Company + Feishu reads in parallel with staged PersonalLife reads to avoid exhausting :4781's PG queryPool
   const personalReadsPromise = (async () => {
     const personalBriefing = await personalClient.fn('GetPersonalDailyBriefing', {
@@ -1392,7 +1360,11 @@ export async function runLifeAutomation(opts) {
   const nowDate = opts.nowIso ? new Date(opts.nowIso) : new Date();
   const personalToken = resolveToken(opts.personalHomeDir, opts.personalToken, 'PERSONAL_OPERATOR_TOKEN');
   if (!personalToken) throw new Error(`缺少 PersonalLife 令牌（检查 ${join(opts.personalHomeDir, 'tokens.json')}）`);
-  const personalClient = createClient(opts.personalGatewayUrl, personalToken);
+  const personalClient = createClient(opts.personalGatewayUrl, personalToken, { eventClock: opts.job === 'event-clock' });
+  if (opts.job === 'event-clock') {
+    const report = await scanEventClock(personalClient, { apply: opts.mode === 'apply', now: nowDate.getTime() });
+    return { status: 'ok', job: opts.job, mode: opts.mode, ...report };
+  }
 
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
   const companyClient = companyToken ? createClient(opts.companyGatewayUrl, companyToken) : null;

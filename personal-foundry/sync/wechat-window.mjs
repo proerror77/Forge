@@ -10,6 +10,110 @@ const run = promisify(execFile);
 const hour = 3_600_000;
 const hash = fields => createHash('sha256').update(JSON.stringify(fields)).digest('hex');
 const maxRows = 400;
+const maxSessionLimit = 800;
+
+function sessionTimestampMs(row) {
+  const raw = row?.timestamp;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw > 1e12 ? raw : raw * 1000;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const num = Number(raw.trim());
+    return num > 1e12 ? num : num * 1000;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function withSessionLimit(args, limit) {
+  const next = [...args];
+  const idx = next.indexOf('-n');
+  if (idx >= 0 && idx + 1 < next.length) {
+    next[idx + 1] = String(limit);
+    return next;
+  }
+  return [...next, '-n', String(limit)];
+}
+
+function mergeSessionMeta(prevMeta, nextMeta) {
+  const prevErrors = Number(prevMeta?.source_errors);
+  const nextErrors = Number(nextMeta?.source_errors);
+  const shards = new Set([
+    ...(Array.isArray(prevMeta?.unknown_shards) ? prevMeta.unknown_shards : []),
+    ...(Array.isArray(nextMeta?.unknown_shards) ? nextMeta.unknown_shards : []),
+  ]);
+  const merged = { ...(prevMeta ?? {}), ...(nextMeta ?? {}) };
+  if ((Number.isSafeInteger(prevErrors) && prevErrors > 0) || (Number.isSafeInteger(nextErrors) && nextErrors > 0)) {
+    merged.source_errors = Math.max(Number.isSafeInteger(prevErrors) ? prevErrors : 0, Number.isSafeInteger(nextErrors) ? nextErrors : 0);
+  }
+  if (prevMeta?.status === 'partial' || nextMeta?.status === 'partial') merged.status = 'partial';
+  if (shards.size) merged.unknown_shards = [...shards];
+  return merged;
+}
+
+// Expand unfiltered session pages before restricting to routed personal peers so peers past
+// the initial 200-session page are still discovered without ever fetching unscoped histories.
+export async function readScopedSessions({ cmd, args, allowed, startMs, deadline, runCommand = run, maxSessions = maxSessionLimit }) {
+  const idx = args.indexOf('-n');
+  const initialLimit = idx >= 0 && Number.isSafeInteger(Number(args[idx + 1])) && Number(args[idx + 1]) > 0
+    ? Number(args[idx + 1]) : 200;
+  const fetchPage = async pageArgs => {
+    const left = deadline - Date.now();
+    if (left < 1) throw new Error('WeChat read budget exhausted');
+    const { stdout, stderr } = await runCommand(cmd, pageArgs, { timeout: Math.min(left, 12000), maxBuffer: 8 * 1024 ** 2 });
+    const parsed = JSON.parse(stdout);
+    if (parsed?.error || !Array.isArray(parsed?.sessions)) throw new Error('Invalid session response');
+    return { parsed, stderr };
+  };
+  let { parsed, stderr } = await fetchPage(args);
+  let unfiltered = parsed.sessions;
+  let mergedMeta = parsed.meta;
+  const stderrParts = stderr ? [stderr] : [];
+  let truncated = false;
+  const allAllowedSeen = rows => {
+    const names = new Set(rows.map(r => r?.username).filter(Boolean));
+    for (const id of allowed) if (!names.has(id)) return false;
+    return true;
+  };
+  const crossesFloor = rows => rows.some(row => {
+    const ms = sessionTimestampMs(row);
+    return ms !== null && ms < startMs;
+  });
+  for (let n = initialLimit; unfiltered.length >= n && !allAllowedSeen(unfiltered) && !crossesFloor(unfiltered);) {
+    if (n >= maxSessions) { truncated = true; break; }
+    n = Math.min(n * 2, maxSessions);
+    try {
+      const page = await fetchPage(withSessionLimit(args, n));
+      if (page.stderr) stderrParts.push(page.stderr);
+      mergedMeta = mergeSessionMeta(mergedMeta, page.parsed.meta);
+      const rows = page.parsed.sessions;
+      const names = new Set(rows.map(r => r?.username).filter(Boolean));
+      if (rows.length <= unfiltered.length || !unfiltered.every(r => r?.username && names.has(r.username))) {
+        truncated = true;
+        break;
+      }
+      unfiltered = rows;
+      parsed = page.parsed;
+    } catch {
+      truncated = true;
+      break;
+    }
+  }
+  if (mergedMeta) parsed = { ...parsed, meta: mergedMeta };
+  if (truncated && !allAllowedSeen(unfiltered)) {
+    const existingErrors = Number(parsed.meta?.source_errors);
+    parsed = {
+      ...parsed,
+      meta: {
+        ...(parsed.meta ?? {}),
+        status: 'partial',
+        source_errors: Math.max(1, Number.isSafeInteger(existingErrors) ? existingErrors : 0),
+      },
+    };
+  }
+  return {
+    parsed: { ...parsed, sessions: unfiltered.filter(row => allowed.has(row?.username)) },
+    stderr: stderrParts.join('\n'),
+  };
+}
 
 export async function readRoutedWindow({ peers, startMs, nowMs, limit, deadline }) {
   const runtime = join(homedir(), '.mdn-company/runtime');
@@ -28,14 +132,13 @@ export async function readRoutedWindow({ peers, startMs, nowMs, limit, deadline 
           !(action === 'sessions' || (['history', 'search'].includes(action) && allowed.has(user)))) {
         throw new Error('Unscoped personal WeChat read');
       }
+      if (action === 'sessions') {
+        return readScopedSessions({ cmd, args, allowed, startMs, deadline });
+      }
       const left = deadline - Date.now();
       if (left < 1) throw new Error('WeChat read budget exhausted');
       const { stdout, stderr } = await run(cmd, args, { timeout: Math.min(left, 12000), maxBuffer: 8 * 1024 ** 2 });
       const parsed = JSON.parse(stdout);
-      if (action === 'sessions') {
-        if (parsed.error || !Array.isArray(parsed.sessions)) throw new Error('Invalid session response');
-        parsed.sessions = parsed.sessions.filter(row => allowed.has(row.username));
-      }
       return { parsed, stderr };
     },
   });
@@ -175,6 +278,67 @@ export function selectWechatPeers(peers, maxChats, owner, prior) {
     peers: ordered.slice(0, maxChats).map(key => byKey.get(key)),
     pending: ordered.slice(maxChats),
   };
+}
+
+// Read-only comparison for already routed personal rows. A body match is
+// evidence of storage only, never of LLM extraction or task completion.
+// Input rows and source identifiers must not reach sync logs or checkpoints.
+export function reviewWechatBeforeFloor(owner, candidates, readback) {
+  const indexed = new Map();
+  const sessions = new Set(candidates.map(r => r.sessionKey));
+  const normalized = s => s.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  const bodyKey = (peer, ms, body) => hash([peer, ms, normalized(body)]);
+  const index = (peer, content, source, directTime) => {
+    if (!sessions.has(peer) || typeof content !== 'string') return;
+    const add = (ms, body) => {
+      if (!Number.isFinite(ms) || !body.trim()) return;
+      const id = bodyKey(peer, ms, body);
+      if (!indexed.has(id)) indexed.set(id, new Set());
+      indexed.get(id).add(source);
+    };
+    // Daily summaries may be single-line, even when they cover several messages.
+    for (const line of content.split(/\s+(?=\[\d{4}-\d{2}-\d{2}T)/u)) {
+      const parts = /^\[([^\]]+(?:Z|[+-]\d\d:\d\d))\] [^:：]*[:：]\s*(.*)$/u.exec(line);
+      if (parts) add(Date.parse(parts[1]), parts[2]);
+    }
+    if (directTime) add(Date.parse(directTime), content);
+  };
+  const ready = Boolean(owner && readback?.owner === owner && readback.complete === true &&
+    Array.isArray(readback.evidences) && Array.isArray(readback.interactions));
+  if (ready) {
+    for (const row of readback.evidences) {
+      const p = row?.properties ?? row;
+      if (p?.sourceRef?.sourceSystem === 'wechat' && p.status === 'active') {
+        index(p.sourceRef.externalId, p.excerpt, 'evidence');
+      }
+    }
+    for (const row of readback.interactions) {
+      const p = row?.properties ?? row;
+      if (p?.channel !== 'wechat') continue;
+      const backfill = p.dedupeKey?.startsWith('wx-backfill-');
+      index(p.sessionKey, p.summary, backfill ? 'backfill' : 'interaction',
+        backfill ? p.occurredWindow?.startAt : undefined);
+    }
+  }
+  const summary = { total: candidates.length, covered: 0, pendingReview: 0, uncertain: 0,
+    readback: ready ? 'complete' : 'unavailable' };
+  // The saved transcript cannot distinguish same-body duplicates at the same
+  // second. Never use a single persisted line to confirm multiple messages.
+  const counts = new Map();
+  const keys = candidates.map(c => {
+    const id = bodyKey(c.sessionKey, c.ms, c.text);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    return id;
+  });
+  const receipts = candidates.map((c, i) => {
+    const id = keys[i];
+    const uncertain = !ready || c.redacted || counts.get(id) !== 1;
+    const matches = uncertain ? [] : [...(indexed.get(id) ?? [])];
+    const state = uncertain ? 'uncertain' : matches.length ? 'covered' : 'pendingReview';
+    summary[state]++;
+    return { fingerprint: hash([owner, c.key]), state, matches };
+  });
+  return { summary, receipts };
 }
 
 export function segmentWechat(thread, lines, maxLines, stats, checkpoint) {
