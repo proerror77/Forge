@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   ALL_SECURITY_GROUPS,
+  ALL_SECURITY_MARKINGS,
   applyPerOntologyRuntimeIds,
   buildOpenInstallationOptions,
   configureNativeFoundrySecurity,
@@ -1665,8 +1666,8 @@ async function main() {
     // and security group memberships (`security_memberships`)
     await configureNativeFoundrySecurity(db, ontologyId, {
       memberships: [
-        { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS] },
-        { subject: reviewerOwner, groups: [...ALL_SECURITY_GROUPS] },
+        { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS], markings: [...ALL_SECURITY_MARKINGS] },
+        { subject: reviewerOwner, groups: [...ALL_SECURITY_GROUPS], markings: [...ALL_SECURITY_MARKINGS] },
       ],
     });
 

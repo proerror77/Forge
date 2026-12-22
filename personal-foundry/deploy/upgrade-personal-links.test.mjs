@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { cutoverSteps, recoveryGuard, backupFile, installFile, personalProjection, planFile, probeTasks, requireUnusedId, scriptFiles, validateUpgrade,
+import { cutoverSteps, recoveryGuard, backupFile, installFile, personalProjection, planFile, probeTasks, requireUnusedId, scriptFiles, validateEngineDir, validateUpgrade,
   amendedGrants, blockers, checkResidentConnections, inspectService, makeTarget,
   inspectRecoveringService, lockPublication, ownsPublication, recoverBaseline, recoverPublication, restoreFiles, validatePlan, withApplyLock } from './upgrade-personal-links.mjs';
 
@@ -299,6 +299,64 @@ test('patch release preserves its contract and scopes the Apollo plan to the thr
     'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
   phases162[1].actions = ['align_and_activate:PersonalLife@1.6.2:release=1234567890ab'];
   validatePlan({ readyToExecute: true, currentBaselineDigest: 'scoped161', targetBaselineDigest: 'target162', phases: phases162 }, scoped161, target162);
+
+  const prev162 = { id: personal, version: '1.6.2', links: ['TaskSupportedByEvidence'] };
+  const cand163 = { ...prev162, version: '1.6.3' };
+  const upg163 = validateUpgrade(prev162, cand163);
+  assert.equal(upg163.patch, true);
+  assert.equal(upg163.tag, '163');
+  const scripts163 = scriptFiles(upg163);
+  assert.deepEqual(scripts163.map(s => s.name), [
+    'wechat-window.mjs', 'wechat-action-review.mjs', 'sync-personal-life.mjs',
+    'event-clock.mjs', 'run-life-automation.mjs', 'verify-billing-input.mjs',
+  ]);
+  assert(scripts163.every(s => existsSync(s.from)));
+  const src162 = structuredClone(current);
+  src162.solutions[1].version = '1.6.2';
+  src162.schedules = [{ ontology: personal, id: 'personal-schedule' }];
+  const scoped162 = { ...personalProjection(src162, control), baselineDigest: 'scoped162' };
+  assert.match(scoped162.baselineId, /^mdn-prod-personal-162-source-/);
+  assert.throws(() => makeTarget(scoped162, { ...next, version: '1.6.3' }, heads, 'sync', 'window', undefined, 'review'), /digest/);
+  assert.throws(() => makeTarget(scoped162, { ...next, version: '1.6.3' }, heads, 'sync', 'window', undefined, 'review',
+    { eventClock: 'clk', lifeAutomation: 'auto' }), /digest/);
+  const target163 = {
+    ...makeTarget(scoped162, { ...next, version: '1.6.3' }, heads, 'sync', 'window', undefined, 'review',
+      { eventClock: 'clk', lifeAutomation: 'auto', verifyBilling: 'bill' }),
+    baselineDigest: 'target163',
+  };
+  assert.match(target163.baselineId, /^mdn-prod-personal-163-/);
+  assert.match(target163.name, /1\.6\.3/);
+  assert.match(target163.notes, /sync.*window.*review.*clk.*auto.*bill/);
+  const phases163 = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
+    'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
+  phases163[1].actions = ['align_and_activate:PersonalLife@1.6.3:release=1234567890ab'];
+  validatePlan({ readyToExecute: true, currentBaselineDigest: 'scoped162', targetBaselineDigest: 'target163', phases: phases163 }, scoped162, target163);
+});
+
+test('validateEngineDir enforces packaged engine layout, digest prefix, and Apollo baseline parity', t => {
+  const enginesRoot = mkdtempSync(join(tmpdir(), 'apollo-engines-'));
+  t.after(() => rmSync(enginesRoot, { recursive: true }));
+  const digest = '98f92df550b0e6133cb0fb666b19b1aaba8838870adf1c841be4301dcf26298b';
+  const engineName = 'foundry-0.20.2-049c10b-98f92df5';
+  const engineDir = join(enginesRoot, engineName, 'dist/engine');
+  mkdirSync(engineDir, { recursive: true });
+  writeFileSync(join(engineDir, 'implementation.json'), JSON.stringify({ digest }));
+
+  assert.deepEqual(validateEngineDir(engineDir, null, enginesRoot), { engineName, engineDigest: digest });
+  assert.deepEqual(validateEngineDir(engineDir, { engineName, engineDigest: digest }, enginesRoot),
+    { engineName, engineDigest: digest });
+  assert.throws(() => validateEngineDir('/tmp/dev-worktree/dist/engine', null, enginesRoot), /must live under/);
+  assert.throws(() => validateEngineDir(join(enginesRoot, engineName, 'dist'), null, enginesRoot), /Unexpected engine layout/);
+  assert.throws(() => validateEngineDir(engineDir, { engineName: 'foundry-0.20.2-6d3fcd7-0f464f4a', engineDigest: digest }, enginesRoot),
+    /engine name diverges/);
+  assert.throws(() => validateEngineDir(engineDir, { engineName, engineDigest: '0'.repeat(64) }, enginesRoot),
+    /engine digest diverges/);
+
+  const badName = 'foundry-0.20.2-049c10b-deadbeef';
+  const badDir = join(enginesRoot, badName, 'dist/engine');
+  mkdirSync(badDir, { recursive: true });
+  writeFileSync(join(badDir, 'implementation.json'), JSON.stringify({ digest }));
+  assert.throws(() => validateEngineDir(badDir, null, enginesRoot), /digest prefix mismatch/);
 });
 
 test('the patch stages both checked dependencies and restores the previous importer on rollback', t => {
@@ -318,6 +376,32 @@ test('the patch stages both checked dependencies and restores the previous impor
   assert.equal(readFileSync(files[0].to, 'utf8'), 'prior-window');
   assert.equal(existsSync(files[1].to), false);
   assert.equal(readFileSync(files[2].to, 'utf8'), 'prior-sync');
+});
+
+test('1.6.3 stages event-clock and billing dependencies in order and cleans them on rollback', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'apollo-personal-163-bundle-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const files = scriptFiles({ patch: true, version: '1.6.3' }).map(file => ({ ...file, to: join(dir, 'dest-' + file.name) }));
+  writeFileSync(files[0].to, 'prior-window');
+  writeFileSync(files[1].to, 'prior-review');
+  writeFileSync(files[2].to, 'prior-sync');
+  writeFileSync(files[4].to, 'prior-auto');
+  const changes = [];
+  for (const file of files) {
+    const plan = planFile(file);
+    backupFile(dir, plan);
+    installFile(plan, changes);
+    assert.equal(createHash('sha256').update(readFileSync(file.to)).digest('hex'), plan.after);
+  }
+  assert.equal(existsSync(files[3].to), true);
+  assert.equal(existsSync(files[5].to), true);
+  restoreFiles(dir, changes);
+  assert.equal(readFileSync(files[0].to, 'utf8'), 'prior-window');
+  assert.equal(readFileSync(files[1].to, 'utf8'), 'prior-review');
+  assert.equal(readFileSync(files[2].to, 'utf8'), 'prior-sync');
+  assert.equal(existsSync(files[3].to), false);
+  assert.equal(readFileSync(files[4].to, 'utf8'), 'prior-auto');
+  assert.equal(existsSync(files[5].to), false);
 });
 
 test('first installation and replacement of the WeChat dependency roll back without touching other files', t => {
