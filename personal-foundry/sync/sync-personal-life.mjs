@@ -5069,7 +5069,6 @@ async function main() {
     taskCompletesQueued: 0,
     calendarSyncsQueued: 0,
     calendarDeleteSkippedShared: 0,
-    pastEventsCompleted: 0,
     boundaryFiltered: 0,
     closedTasksSkipped: 0,
     duplicateCommitmentTasksSkipped: 0,
@@ -5777,22 +5776,8 @@ async function main() {
     stats,
   });
 
-  // B4. Auto-complete past confirmed Events (grace 30m, never touching future events)
+  // 只有 event-clock 有权自动完结日程。此处只读取供下游日历对账。
   const allOntEvents = await client.evaluateFunction('ListEvents', { includeCancelled: true });
-  const nowMs = nowDate.getTime();
-  for (const ev of allOntEvents.items ?? []) {
-    if (ev.status !== 'confirmed') continue;
-    const endMs = Date.parse(ev.window?.endAt ?? ev.endAt ?? '');
-    if (Number.isFinite(endMs) && endMs <= nowMs - 30 * 60_000) {
-      await client.applyAction('CompleteEventIfPast', `auto-complete-ev-${ev.id}-${ev.revision}`, {
-        event: { type: 'Event', id: ev.id },
-        expectedRevision: ev.revision,
-        graceMinutes: 30,
-        referenceTime: observedAt,
-      });
-      stats.pastEventsCompleted += 1;
-    }
-  }
 
   // B5. Reconcile confirmed/cancelled Events with calendarSyncState='pending' -> RequestSelfSync(feishu_calendar)
   //     Safety guard: NEVER issue calendar_delete when another non-cancelled Event still owns the same externalCalendarEventId!
