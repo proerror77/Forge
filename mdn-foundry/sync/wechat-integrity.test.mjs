@@ -180,3 +180,44 @@ test('候选先于状态落盘，重跑按现有队列核账', async t => {
   f.health = true;
   assert.equal((await f.tick(30)).status, 'healthy');
 });
+
+test('首次缺快照或读快照失败时延迟绑定首个有效作用域，补全后可关闭且绑定后不可改写', async t => {
+  // 场景 1：首次缺少统一快照（waiting_snapshot / scopeHash=null），后续快照恢复并提供匹配完整导出后可正常关闭并发恢复回执
+  const f = fixture(t);
+  const open = await f.tick(0, {
+    prepare: async () => ({
+      status: 'waiting_snapshot',
+      scopeHash: null,
+      coverage: { gap: true, expired: true, checkedChatCount: 0, staleChatCount: 0, unknownShardCount: 0, ftsFailureCount: 0 },
+    }),
+  });
+  assert.equal(open.status, 'open');
+  await f.tick(60, {
+    prepare: async () => ({
+      status: 'waiting_snapshot',
+      scopeHash: null,
+      coverage: { gap: true, expired: true, checkedChatCount: 0, staleChatCount: 0, unknownShardCount: 0, ftsFailureCount: 0 },
+    }),
+  });
+  assert.deepEqual(f.receipts.map(r => r.kind), ['alert']);
+
+  // 健康快照恢复并携带有效 scopeHash：一次性绑定 scopeHash，通过覆盖证明并关闭缺口、发恢复通知
+  f.health = true;
+  const closed = await f.tick(70);
+  assert.equal(closed.status, 'healthy');
+  assert.equal(closed.batch.completeCoverage, true);
+  assert.deepEqual(f.receipts.map(r => r.kind), ['alert', 'recovery']);
+
+  // 场景 2：首次读取快照抛错（archive_failed），后续有效快照绑定一次后，若作用域再次漂移仍拒绝关闭
+  const g = fixture(t);
+  const failed = await g.tick(0, { prepare: async () => { throw new Error('missing_snapshot'); } });
+  assert.equal(failed.status, 'open');
+  assert.equal(failed.error, 'archive_failed');
+  g.scopeHash = 'bound-scope';
+  await g.tick(30); // 仍不健康，但此时一次性绑定 bound-scope
+  g.health = true;
+  g.scopeHash = 'drifted-scope';
+  const blocked = await g.tick(60);
+  assert.equal(blocked.status, 'open');
+  assert.equal(g.calls.at(-1).expectedScopeHash, 'bound-scope');
+});
