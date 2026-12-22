@@ -397,3 +397,39 @@ test('全量妙记只返回无敏感信息的分类计数，组织或商机歧�
   });
   await assert.rejects(read(['甲方演示']), err => err.minutesCounts.ambiguousOpportunity === 1);
 });
+
+test('妙记内容核实一致后保留本体 Action 维护的 meetingFollowThroughStatus，内容变更或非法状态仍拒绝', async () => {
+  const token = 'minute-ft-1';
+  const evId = 'ev-min-' + createHash('sha256').update(token).digest('hex').slice(0, 20);
+  const title = '合成科技方案对齐';
+  const summary = '合成科技确认下周演示';
+  const notes = `[会议总结] ${summary}`;
+  const sourceVersion = 'min:' + createHash('sha256').update(notes).digest('hex').slice(0, 12);
+  const makeRead = (existingEvidence, upstreamSummary = summary) => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', now: new Date('2026-12-01T01:02:03Z'),
+    fetchImpl: async (_, opts) => {
+      const { type } = JSON.parse(opts.body).query;
+      if (type === 'Organization') return Response.json({ items: [row('Organization', 'org-acc_sample', { name: '合成科技' })] });
+      if (type === 'Evidence') return Response.json({ items: existingEvidence ? [existingEvidence] : [] });
+      return Response.json({ items: [] });
+    },
+    runCommand: async (_, args) => {
+      let data;
+      if (args[1] === '+search') data = { has_more: false, items: [{ token, display_info: { title }, meta_data: {} }] };
+      else if (args[1] === 'minutes') data = { minute: { token, status: 0, title, create_time: '1760000000000', url: 'fixture' } };
+      else data = { minutes: [{ minute_token: token, title, artifacts: { summary: upstreamSummary, todos: [] } }] };
+      return { ok: true, stdout: JSON.stringify({ ok: true, data }) };
+    },
+  });
+  const baseEv = status => row('Evidence', evId, {
+    kind: 'meeting_minutes', sourceSystem: 'feishu_minutes', sourceId: token, sourceVersion,
+    meetingFollowThroughStatus: status, matchedOrganizationId: 'org-acc_sample',
+  });
+  const proposed = await makeRead(baseEv('proposed'));
+  assert.equal(proposed.rows, 1);
+  assert.match(proposed.csv, /,meeting_minutes,proposed,feishu-minute:/);
+  const completed = await makeRead(baseEv('completed'));
+  assert.match(completed.csv, /,meeting_minutes,completed,feishu-minute:/);
+  await assert.rejects(makeRead(baseEv('proposed'), '合成科技改期到下月'), /历史纪要未获原始来源核实/);
+  await assert.rejects(makeRead(baseEv('invalid_state')), /历史纪要未获原始来源核实/);
+});
