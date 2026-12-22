@@ -529,13 +529,22 @@ test('删除预检拒绝分页截断、无主或多主认领和过期时间窗�
   };
   c.ownerPage = { items: [c.source], cursor: 'incomplete' };
   await refused();
+  c.ownerPage = { items: [c.source], nextCursor: 'incomplete' };
+  await refused();
   c.ownerPage = { items: [] };
   await refused();
   delete c.ownerPage;
   c.claimPage = { items: [], cursor: 'incomplete' };
   await refused();
+  c.claimPage = { items: [], nextCursor: 'incomplete' };
+  await refused();
   c.claimPage = { items: [calendarClaim()] };
-  for (const links of [{ items: [] }, { items: [c.source, c.source] }, { items: [c.source], cursor: 'more' }]) {
+  for (const links of [
+    { items: [] },
+    { items: [c.source, c.source] },
+    { items: [c.source], cursor: 'more' },
+    { items: [c.source], nextCursor: 'more' },
+  ]) {
     c.claimLinks = links;
     await refused();
   }

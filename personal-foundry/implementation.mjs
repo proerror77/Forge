@@ -3962,7 +3962,7 @@ function receiptChannel(payload) {
   };
   async function completePage(query, signal) {
     const page = await post('/ontology/query', { query }, signal);
-    if (!Array.isArray(page?.items) || page.cursor != null || page.items.length > query.limit) {
+    if (!Array.isArray(page?.items) || page.cursor != null || page.nextCursor != null || page.items.length > query.limit) {
       throw new PersonalSourceDrift();
     }
     return page.items;
