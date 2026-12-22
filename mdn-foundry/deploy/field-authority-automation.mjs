@@ -38,8 +38,16 @@ export const PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES = triggers.map(({ type, slu
   ...(watch && { onModified: onModified(watch) }),
 }));
 
-export const FIELD_AUTHORITY_AUTOMATE_RULES = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.map(rule => ({
+export const UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.map(rule => ({
   ...rule,
   ...(rule.onModified && { onModified: onModified([...rule.onModified.watch[0].properties, 'relationshipReview']) }),
   ...(rule.query.type === 'Organization' && { onModified: onModified(['confirmationState']) }),
 }));
+
+// Match isSourceObject('Evidence', id) exactly. Other writers own historical Evidence.
+// Keep this independent of implementation.mjs so the deployment bundle stays portable.
+export const FIELD_AUTHORITY_AUTOMATE_RULES = UNFILTERED_FIELD_AUTHORITY_AUTOMATE_RULES.map(rule =>
+  rule.query.type === 'Evidence' ? {
+    ...rule,
+    query: { ...rule.query, filter: { op: 'regex', property: 'id', value: '^ev-(?:min|cal|funnel)-' } },
+  } : rule);
