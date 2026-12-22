@@ -18,6 +18,7 @@ import {
   resolveCompanyFeishuTasklists,
   resolveTargetProjectForTasklist,
   runMdnFeishuTaskSync,
+  writebackExclusion,
 } from './sync-feishu-tasks.mjs';
 
 const PERSONAL_LIST_GUID = 'aaaa1111-bbbb-4ccc-8ddd-eeeeeeee0001';
@@ -287,7 +288,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
         sourceId: GUID_CLOSED_WI_OPEN_FEISHU,
       },
     },
-    // Cancelled WorkItem whose Feishu task is STILL OPEN -> governed RequestSelfExternalAction(task_complete)
+    // Cancelled WorkItem must leave the original Feishu task open
     {
       ref: { type: 'WorkItem', id: 'wi-cancelled-local' },
       revision: 2,
@@ -375,6 +376,9 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
 
   const mockRunCommand = async (cmd, args) => {
     cliCalls.push([cmd, args]);
+    if (args[0] === 'auth' && args[1] === 'status') {
+      return { ok: true, stdout: JSON.stringify({ identities: { user: { openId: 'ou_self' } } }) };
+    }
     // Verify sync helper NEVER executes mutating lark-cli commands directly!
     assert.equal(args.includes('+complete'), false, 'Sync helper must never bypass governance to call task +complete directly');
     assert.equal(args.includes('+create'), false, 'Sync helper must never call task +create directly');
@@ -453,7 +457,10 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
       return {
         ok: true,
         stderr: '',
-        stdout: JSON.stringify({ ok: true, data: { task: { guid: params.task_guid, status: 'todo', completed_at: '0' } } }),
+        stdout: JSON.stringify({ ok: true, data: { task: {
+          guid: params.task_guid, status: 'todo', completed_at: '0',
+          creator: { id: 'ou_self' }, tasklists: [{ tasklist_guid: CRM_LIST_GUID }],
+        } } }),
       };
     }
 
@@ -488,7 +495,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   );
   assert.deepEqual(
     dryRes.outboundCompletions.planned.map(x => x.workItemId),
-    ['wi-done-local', 'wi-cancelled-local'],
+    ['wi-done-local'],
   );
 
   // 2. Apply: invokes ApplyFeishuTaskCompletion, RecordWorkItem, and governed RequestSelfExternalAction
@@ -510,8 +517,8 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   assert.equal(applyRes.status, 'ok');
   assert.equal(applyRes.inboundCompletions.applied.length, 1);
   assert.equal(applyRes.inboundTasklistIngest.applied.length, 2);
-  assert.equal(applyRes.outboundCompletions.applied.length, 2);
-  assert.equal(appliedActions.length, 5);
+  assert.equal(applyRes.outboundCompletions.applied.length, 1);
+  assert.equal(appliedActions.length, 4);
 
   const inboundAct = appliedActions.find(a => a.action === 'ApplyFeishuTaskCompletion');
   assert.deepEqual(inboundAct.input, {
@@ -529,7 +536,7 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   assert.equal(recordActs[1].input.sourceVersion, 'feishu-tasklist:ops');
 
   const outboundActs = appliedActions.filter(a => a.action === 'RequestSelfExternalAction');
-  assert.equal(outboundActs.length, 2);
+  assert.equal(outboundActs.length, 1);
   for (const act of outboundActs) {
     assert.equal(act.input.connector, 'feishu_task');
     assert.equal(act.input.operation, 'task_complete');
@@ -537,8 +544,66 @@ test('runMdnFeishuTaskSync handles dry-run safety, dynamic inbound completion, C
   }
   assert.deepEqual(
     outboundActs.map(a => JSON.parse(a.input.payloadJson).taskId),
-    [GUID_CLOSED_WI_OPEN_FEISHU, GUID_CANCELLED_WI_OPEN_FEISHU],
+    [GUID_CLOSED_WI_OPEN_FEISHU],
   );
+  appliedActions.length = 0;
+  const scoped = {
+    token: 'test-op-token', crmTasklistGuid: CRM_LIST_GUID, opsTasklistGuid: OPS_LIST_GUID,
+    personalTasklistGuid: PERSONAL_LIST_GUID, allowlistPath: null, env: {},
+    fetchImpl: mockFetch, runCommand: mockRunCommand,
+  };
+  for (const type of ['FeishuTaskCompletionSignal', 'ExternalDispatch']) {
+    for (const failure of [{ ok: false, status: 503 }, { ok: true, status: 200 }]) {
+      const failFetch = (url, init) => JSON.parse(init.body).query?.type === type
+        ? { ...failure, text: async () => '{}' } : mockFetch(url, init);
+      await assert.rejects(runMdnFeishuTaskSync({ ...scoped, fetchImpl: failFetch, apply: true }), new RegExp(type));
+      assert.equal(appliedActions.length, 0);
+    }
+  }
+  const audit = await runMdnFeishuTaskSync({ ...scoped, auditBindings: true });
+  assert.deepEqual(audit.writebackBindings.eligible, [{ workItemId: 'wi-still-open', taskGuid: GUID_LINKED_STILL_OPEN }]);
+  assert.ok(audit.writebackBindings.skipped.some(s => s.reason === 'non_unique_binding'));
+  await assert.rejects(runMdnFeishuTaskSync({ ...scoped, auditBindings: true, apply: true }), /read-only/);
+  await assert.rejects(runMdnFeishuTaskSync({ ...scoped, outboundOnly: '', apply: true }), /one WorkItem/);
+  const conflict = await runMdnFeishuTaskSync({
+    ...scoped, outboundOnly: 'wi-done-local', apply: true,
+    env: { MDN_FEISHU_TASK_WRITEBACK_BINDINGS: JSON.stringify({ stale: GUID_CLOSED_WI_OPEN_FEISHU }) },
+  });
+  assert.equal(conflict.outboundCompletions.skipped[0].reason, 'conflicting_approval');
+  await runMdnFeishuTaskSync({ ...scoped, outboundOnly: 'wi-cancelled-local', apply: true });
+  assert.equal(appliedActions.length, 0);
+  await runMdnFeishuTaskSync({ ...scoped, outboundOnly: 'wi-done-local', apply: true });
+  assert.deepEqual(appliedActions.map(a => a.action), ['RequestSelfExternalAction']);
+  assert.equal(JSON.parse(appliedActions[0].input.payloadJson).taskId, GUID_CLOSED_WI_OPEN_FEISHU);
+});
+
+test('writeback needs current positive identity, exact open task, company list and sole responsibility', () => {
+  const config = { personalGuid: PERSONAL_LIST_GUID, tasklists: [{ guid: CRM_LIST_GUID }] };
+  const guid = GUID_LINKED_STILL_OPEN;
+  const base = { guid, creator: { id: 'self' }, status: 'todo', completed_at: '0', tasklists: [{ tasklist_guid: CRM_LIST_GUID }] };
+  const self = { role: 'assignee', id: 'self' };
+  const other = { role: 'assignee', id: 'other' };
+  const check = overrides => writebackExclusion({ ...base, ...overrides }, guid, 'self', config);
+  assert.equal(check({}), null);
+  assert.equal(check({ creator: { id: 'other' }, members: [self] }), null);
+  assert.equal(check({ members: [other] }), 'other_assignee');
+  assert.equal(check({ members: [other, self] }), 'other_assignee');
+  assert.equal(check({ creator: { id: 'other' } }), 'not_self_created');
+  assert.equal(check({ members: [{}] }), 'invalid_members');
+  assert.equal(check({ guid: GUID_DUPLICATE_BINDING }), 'not_verified_open');
+  assert.equal(check({ status: 'done' }), 'not_verified_open');
+  assert.equal(check({ completed_at: undefined }), 'not_verified_open');
+  assert.equal(check({ summary: '[私人] test' }), 'private_prefix_excluded');
+  assert.equal(check({ tasklists: [] }), 'outside_company_lists');
+  assert.equal(check({ tasklists: [...base.tasklists, { tasklist_guid: PERSONAL_LIST_GUID }] }), 'outside_company_lists');
+  assert.equal(writebackExclusion(base, guid, null, config), 'identity_unavailable');
+  const dual = { ...base, tasklists: [...base.tasklists, { tasklist_guid: OPS_LIST_GUID }] };
+  assert.equal(check(dual), 'outside_company_lists');
+  assert.equal(writebackExclusion(dual, guid, 'self', config, true), null);
+  assert.equal(writebackExclusion({ ...dual, members: [other] }, guid, 'self', config, true), 'other_assignee');
+  assert.equal(writebackExclusion({ ...dual, tasklists: [{ tasklist_guid: OPS_LIST_GUID }] }, guid, 'self', config, true), 'outside_company_lists');
+  assert.equal(writebackExclusion({ ...dual, tasklists: [...dual.tasklists, { tasklist_guid: PERSONAL_LIST_GUID }] },
+    guid, 'self', config, true), 'outside_company_lists');
 });
 
 test('run-channel-extract.sh runs dynamic Feishu task completion step without allowlist and runs sync-feishu-tasks.mjs --apply', () => {
@@ -711,5 +776,93 @@ if (args[0] === 'task' && args[1] === '+create') {
     if (savedOps === undefined) delete process.env.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID;
     else process.env.MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID = savedOps;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bound immediate effect checks current authority at delivery and reads back the same original task', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mdn-bound-task-'));
+  const stateFile = join(dir, 'test-state.json');
+  const workItem = { type: 'WorkItem', id: 'wi-bound' };
+  const guid = GUID_NEW_CRM_TASK;
+  const row = {
+    ref: workItem,
+    properties: { status: 'done', sourceSystem: 'feishu_task', sourceId: guid, name: 'company task' },
+  };
+  let owner = 'person-sonic';
+  let workItems = [row];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { query } = JSON.parse(body);
+    const items = query.type === 'Person' && query.from?.object.id === workItem.id && query.from.link === 'ownerPerson'
+      ? [{ ref: { type: 'Person', id: owner } }] : workItems;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ items }));
+  });
+  const snapshot = { ...process.env };
+  try {
+    writeFileSync(join(dir, 'lark-cli'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = ${JSON.stringify(stateFile)};
+const state = JSON.parse(fs.readFileSync(path));
+const args = process.argv.slice(2);
+if (args[0] === 'auth') {
+  console.log(JSON.stringify({ identities: { user: { openId: 'self' } } }));
+} else if (args[1] === 'tasks' && args[2] === 'get') {
+  if (JSON.parse(args[args.indexOf('--params') + 1]).task_guid !== state.task.guid) process.exit(1);
+  state.reads++;
+  const task = state.reads > 1 ? { ...state.task, ...state.change } : state.task;
+  console.log(JSON.stringify({ ok: true, data: { task } }));
+} else if (args[1] === '+complete') {
+  if (args[args.indexOf('--task-id') + 1] !== state.task.guid) process.exit(1);
+  state.writes++;
+  state.task.completed_at = '999';
+  console.log(JSON.stringify({ ok: true }));
+} else process.exit(1);
+fs.writeFileSync(path, JSON.stringify(state));
+`, { mode: 0o755 });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    Object.assign(process.env, {
+      PATH: dir + ':' + snapshot.PATH,
+      MDN_EFFECT_CALLBACK_TOKEN: 'test-only',
+      MDN_EFFECT_CALLBACK_URL: 'http://127.0.0.1:' + server.address().port,
+      MDN_OWNER_PERSON_ID: 'person-sonic',
+      MDN_FEISHU_TASK_WRITEBACK_BINDINGS: JSON.stringify({ [workItem.id]: guid }),
+      MDN_COMPANY_FEISHU_CRM_TASKLIST_GUID: CRM_LIST_GUID,
+      MDN_COMPANY_FEISHU_OPS_TASKLIST_GUID: OPS_LIST_GUID,
+      MDN_PERSONAL_FEISHU_TASKLIST_GUID: PERSONAL_LIST_GUID,
+    });
+    const effect = mdnImpl.register().effects.get('CompleteBoundFeishuWorkItem');
+    const task = {
+      guid, status: 'todo', completed_at: '0', creator: { id: 'self' },
+      tasklists: [{ tasklist_guid: CRM_LIST_GUID }, { tasklist_guid: GUID_NEW_OPS_TASK }],
+    };
+    async function run(change = {}, before = {}) {
+      writeFileSync(stateFile, JSON.stringify({ reads: 0, writes: 0, task: { ...task, ...before }, change }));
+      const result = await effect({ workItem, guid }, {});
+      const { reads, writes } = JSON.parse(readFileSync(stateFile));
+      return { result, reads, writes };
+    }
+    assert.deepEqual(await run(), { result: undefined, reads: 3, writes: 1 });
+    for (const change of [
+      { tasklists: [...task.tasklists, { tasklist_guid: PERSONAL_LIST_GUID }] },
+      { tasklists: [] },
+      { members: [{ id: 'other', role: 'assignee' }] },
+      { members: [{ id: 'self', role: 'assignee' }, { id: 'other', role: 'assignee' }] },
+      { creator: { id: 'other' } },
+      { summary: '[私人] test' },
+    ]) {
+      assert.deepEqual(await run(change), { result: 'canceled', reads: 2, writes: 0 });
+    }
+    owner = 'other';
+    assert.deepEqual(await run(), { result: 'canceled', reads: 1, writes: 0 });
+    assert.deepEqual(await run({}, { completed_at: '123' }), { result: undefined, reads: 1, writes: 0 });
+    workItems = [row, row];
+    assert.deepEqual(await run(), { result: 'canceled', reads: 0, writes: 0 });
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in snapshot)) delete process.env[key];
+    Object.assign(process.env, snapshot);
+    server.close();
+    rmSync(dir, { force: true, recursive: true });
   }
 });

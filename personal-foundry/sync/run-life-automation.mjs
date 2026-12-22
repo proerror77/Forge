@@ -527,9 +527,9 @@ function buildExecEnv() {
   };
 }
 
-async function runCmd(cmd, args, timeoutMs = 120_000) {
+async function runCmd(cmd, args, timeoutMs = 120_000, execute = execFileAsync) {
   try {
-    const { stdout, stderr } = await execFileAsync(cmd, args, {
+    const { stdout, stderr } = await execute(cmd, args, {
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
       env: buildExecEnv(),
@@ -539,6 +539,7 @@ async function runCmd(cmd, args, timeoutMs = 120_000) {
     return {
       ok: false,
       code: typeof err?.code === 'number' ? err.code : 1,
+      timedOut: err?.killed === true && err.signal === 'SIGTERM' && err.code == null,
       stdout: err?.stdout ?? '',
       stderr: err?.stderr ?? (err instanceof Error ? err.message : String(err)),
     };
@@ -1295,6 +1296,9 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
   let output = '';
   let stderrText = '';
   let exitCode = 0;
+  // 周审计会对每个插件执行两轮查询，其他媒体任务仍保留五分钟限制。
+  const timeoutMs = job === 'pansou-audit' ? 30 * 60_000 : 300_000;
+  let auditTimedOut = false;
   if (opts.injectedScriptOutput !== undefined || opts.injectedExitCode !== undefined) {
     output = opts.injectedScriptOutput !== undefined ? String(opts.injectedScriptOutput) : '';
     exitCode =
@@ -1304,15 +1308,16 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
           : 1
         : 0;
   } else {
-    const res = await runCmd(cmd, args, 300_000);
-    exitCode = res.code;
+    const res = await runCmd(cmd, args, timeoutMs, opts.execMediaFile);
+    auditTimedOut = job === 'pansou-audit' && res.timedOut;
+    exitCode = auditTimedOut ? 124 : res.code;
     output = String(res.stdout ?? '').trim();
     stderrText = String(res.stderr ?? '').trim();
   }
 
   const succeeded = exitCode === 0;
   const status = succeeded ? 'ok' : 'error';
-  let trimmed = output.trim();
+  let trimmed = auditTimedOut ? `❌ PanSou 插件周审计超时（${timeoutMs / 60_000} 分钟），未完成审计。` : output.trim();
   if (!trimmed || trimmed === '[SILENT]') {
     if (succeeded) {
       return { status: 'ok', job, exitCode, silent: true };
@@ -1334,7 +1339,7 @@ async function runMediaScriptJob(job, opts, personalClient, nowDate) {
     job,
     exitCode,
     silent: false,
-    ...(succeeded ? {} : { error: `${job} exited with code ${exitCode}` }),
+    ...(succeeded ? {} : { error: auditTimedOut ? `${job} timed out after ${timeoutMs}ms` : `${job} exited with code ${exitCode}` }),
     delivery,
   };
 }

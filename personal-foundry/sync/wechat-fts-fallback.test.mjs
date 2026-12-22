@@ -603,7 +603,7 @@ test('graceful degradation when wx-cli is absent and message_fts.db is missing o
       runCommand: mockRun,
       ftsOptions: { cacheDir: join(tmp, 'empty-cache'), wxCliBin: join(tmp, 'no-wx-cli') },
     });
-    assert.equal(missingRes.status, 'ok');
+    assert.equal(missingRes.status, 'partial');
     assert.equal(missingRes.ftsFallbackUsed, false);
     assert.equal(missingRes.ftsRecoveredMessages, 0);
     assert.equal(missingRes.stale, true);
@@ -620,7 +620,7 @@ test('graceful degradation when wx-cli is absent and message_fts.db is missing o
       runCommand: mockRun,
       ftsOptions: { ftsDbPath: corruptPath, wxCliBin: join(tmp, 'no-wx-cli'), autoRefresh: false },
     });
-    assert.equal(corruptRes.status, 'ok');
+    assert.equal(corruptRes.status, 'partial');
     assert.equal(corruptRes.ftsFallbackUsed, false);
     assert.equal(corruptRes.ftsRecoveredMessages, 0);
     assert.equal(corruptRes.stale, true);

@@ -25,6 +25,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collectAndIngest } from './collect-comm-intake.mjs';
+import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
   triggerFoundryPipelines,
@@ -55,30 +56,57 @@ function salesKey(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+// Each scan gets a shared deadline across pages, including its one read-only 5xx retry.
+const QUERY_MAX_PAGES = 50;
+// The same resident Gateway serves the commitment bridge. Permit one
+// observed 87s event-loop stall without immediately duplicating the request.
+const QUERY_PAGE_TIMEOUT_MS = 120_000;
+const QUERY_SCAN_TIMEOUT_MS = 270_000;
+// 通讯全量构建可能超过 90 秒。仅延长包含通讯构建的批次，避免重放已提交的写入。
+const CRM_PIPELINE_TIMEOUT_MS = 90_000;
+const INTAKE_PIPELINE_TIMEOUT_MS = 240_000;
+const QUERY_RETRYABLE = new Set([500, 502, 503, 504]);
+
 async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   const items = [];
+  const seenCursors = new Set();
+  const budget = AbortSignal.timeout(QUERY_SCAN_TIMEOUT_MS);
   let cursor;
-  for (let page = 0; page < 50; page++) {
-    const body = { query: { type, limit: 100, ...(cursor ? { cursor } : {}) } };
-    const res = await fetcher(`${gatewayUrl}/ontology/query`, {
+  for (let page = 0; page < QUERY_MAX_PAGES; page++) {
+    const body = JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } });
+    const request = () => fetcher(`${gatewayUrl}/ontology/query`, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body,
+      signal: AbortSignal.any([budget, AbortSignal.timeout(QUERY_PAGE_TIMEOUT_MS)]),
     });
-    if (!res.ok) {
-      throw new Error(`Query ${type} failed: HTTP ${res.status}`);
+    // A timed-out read and a 5xx share one retry, never replay a pipeline write.
+    let res;
+    try {
+      res = await request();
+    } catch (error) {
+      if (error?.name !== 'TimeoutError' || budget.aborted) throw error;
     }
+    if (!res || (QUERY_RETRYABLE.has(res.status) && !budget.aborted)) {
+      await res?.body?.cancel().catch(() => {});
+      await new Promise(resolveRetry => setTimeout(resolveRetry, 400));
+      budget.throwIfAborted();
+      res = await request();
+    }
+    if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
+    if (!Array.isArray(data.items)) throw new Error(`Query ${type} returned no items array`);
+    const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (!next) return items;
+    if (batch.length === 0 || seenCursors.has(next)) {
+      throw new Error(`Query ${type} returned incomplete pagination`);
+    }
+    seenCursors.add(next);
     cursor = next;
   }
-  return items;
+  throw new Error(`Query ${type} exceeded ${QUERY_MAX_PAGES} pages; keeping previous snapshot`);
 }
 
 export function parseArgs(argv) {
@@ -357,7 +385,8 @@ export async function extractPipelineInputs(opts = {}) {
         token,
         pipelineNames: pipelinesToTrigger,
         fetcher,
-        timeoutMs: pipelineTimeoutMs,
+        timeoutMs: pipelineTimeoutMs ?? (pipelinesToTrigger.includes('comm-intake-pipeline')
+          ? INTAKE_PIPELINE_TIMEOUT_MS : CRM_PIPELINE_TIMEOUT_MS),
         dryRun,
       })
     : {
@@ -368,6 +397,23 @@ export async function extractPipelineInputs(opts = {}) {
         errors: [],
       };
 
+  // Foundry 允许部分行被隔离的构建成功。保留原始构建回执，同时让定时采集报告失败。
+  const intake = pipelineTrigger.triggered.find(entry => entry.name === 'comm-intake-pipeline');
+  if (intake?.quarantinedRows > 0 && !pipelineTrigger.errors.some(error => error.pipeline === intake.name)) {
+    pipelineTrigger.errors.push({
+      pipeline: intake.name,
+      pipelineId: intake.pipelineId,
+      buildId: intake.buildId,
+      stage: 'run_pipeline',
+      quarantinedRows: intake.quarantinedRows,
+      message: `通讯构建有 ${intake.quarantinedRows} 行被隔离，请核查原构建回执`,
+    });
+    pipelineTrigger.status = pipelineTrigger.triggered.some(entry =>
+      !pipelineTrigger.errors.some(error => error.pipeline === entry.name)) ? 'partial' : 'error';
+  }
+
+  const wechat = captureReport?.channelMeta?.wechat;
+  const wechatCoverage = wechat && summarizeWechatCoverage(wechat);
   return {
     status: 'extracted',
     readOnlyOntologyMode: !captureReport?.personalRoute,
@@ -385,7 +431,9 @@ export async function extractPipelineInputs(opts = {}) {
     pipelineTrigger,
     channelCapture: captureReport
       ? {
-          status: captureReport.status,
+          status: captureReport.status === 'ok' && wechatCoverage?.status === 'partial'
+            ? 'partial_coverage' : captureReport.status,
+          ...(wechatCoverage ? { wechatCoverage } : {}),
           collectedCountsByChannel: captureReport.collectedCountsByChannel,
           plannedCount: captureReport.plannedCount,
           channelErrors: captureReport.channelErrors,
@@ -400,4 +448,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = parseArgs(process.argv.slice(2));
   const summary = await extractPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));
+  if (summary.pipelineTrigger.errors.length > 0) process.exitCode = 1;
 }

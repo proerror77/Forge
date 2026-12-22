@@ -3,6 +3,8 @@
  * MDNCompany Bidirectional Feishu Task Sync Helper (Item #83)
  *
  * Safe `--dry-run` by default; pass `--apply` to commit governed Ontology Actions.
+ * --audit-bindings verifies open items without mutating them or authorizing immediate effects.
+ * --outbound-only <WorkItem ID> scopes a completion run to one item with no ingestion.
  *
  * 1. Input A (Dynamic Inbound Completion Detection):
  *    - Honors `resolveFeishuTaskInboundConfig()` (`all_linked` by default when allowlist is absent
@@ -16,7 +18,7 @@
  *      (never resurrects closed WorkItems; never echoes back outbound ExternalDispatch `task_create` tasks).
  * 3. Output (Outbound Governed Completion Sync):
  *    - When a uniquely bound `WorkItem` (`sourceSystem === 'feishu_task'`, `sourceId = guid`) is
- *      `done` or `cancelled` while its linked Feishu task is confirmed still open, dispatches Tier-1
+ *      `done` and its self-owned company task is confirmed still open, dispatches Tier-1
  *      `RequestSelfExternalAction(connector='feishu_task', operation='task_complete')` through
  *      MDNCompany's governed outbox (never bypassing governance or calling `task +complete` directly).
  */
@@ -38,7 +40,6 @@ const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:4780';
 const DEFAULT_OWNER_PERSON_ID = 'person-sonic';
 
 const OPEN_WORK_ITEM_STATUSES = new Set(['todo', 'in_progress', 'blocked']);
-const CLOSED_WORK_ITEM_STATUSES = new Set(['done', 'cancelled']);
 const PRIVATE_PREFIX_RE = /^\s*\[(?:私人|个人|private)\]/i;
 
 function sha256Hex(val) {
@@ -307,6 +308,29 @@ export async function readFeishuTaskByGuid(guid, { runCommand = defaultRunComman
   return { status: 'error', task: null, error: String(res.stderr || parsed?.error?.message || 'read_failed').slice(0, 200) };
 }
 
+// Only positively identified company tasks can join the periodic writeback path.
+// List membership alone does not imply responsibility. Recheck the exact task on each dispatch.
+export function writebackExclusion(task, guid, selfId, config, approved = false) {
+  if (!selfId || typeof selfId !== 'string') return 'identity_unavailable';
+  if (!task || task.guid !== guid || task.status !== 'todo' || String(task.completed_at) !== '0') {
+    return 'not_verified_open';
+  }
+  if (PRIVATE_PREFIX_RE.test(task.summary)) return 'private_prefix_excluded';
+  const lists = task.tasklists;
+  const companyList = list => config.tasklists.some(t => t.guid === list?.tasklist_guid);
+  // A pre-approved one-to-one binding can also belong to an additional non-personal list.
+  if (!config.personalGuid || !Array.isArray(lists) || !lists.some(companyList) ||
+      lists.some(list => !FEISHU_TASK_GUID_RE.test(list?.tasklist_guid) ||
+        list.tasklist_guid.toLowerCase() === config.personalGuid || (!approved && !companyList(list)))) {
+    return 'outside_company_lists';
+  }
+  const members = task.members === undefined ? [] : task.members;
+  if (!Array.isArray(members) || members.some(m => !m?.id || !m.role)) return 'invalid_members';
+  const assignees = members.filter(m => m.role === 'assignee');
+  if (assignees.length === 0) return task.creator?.id === selfId ? null : 'not_self_created';
+  return assignees.length === 1 && assignees[0].id === selfId ? null : 'other_assignee';
+}
+
 function loadOperatorToken(companyHomeDir, env = process.env) {
   const direct = String(env?.FOUNDRY_DEV_TOKEN || env?.EIGOS_DEV_TOKEN || env?.MDN_OPERATOR_TOKEN || '').trim();
   if (direct) return direct;
@@ -356,10 +380,12 @@ function createCompanyGatewayClient(gatewayUrl, token, fetchImpl = fetch) {
         if (!res.ok) {
           throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
         }
-        const batch = Array.isArray(res.data?.items) ? res.data.items : [];
+        if (!Array.isArray(res.data?.items)) throw new Error('Invalid ' + type + ' query response');
+        const batch = res.data.items;
         items.push(...batch);
         const next = res.data?.nextCursor ?? res.data?.cursor;
-        if (!next || next === cursor || batch.length < 100) break;
+        if (!next) break;
+        if (next === cursor || page === 29) throw new Error('Incomplete ' + type + ' pagination');
         cursor = next;
       }
       return items;
@@ -378,6 +404,12 @@ function createCompanyGatewayClient(gatewayUrl, token, fetchImpl = fetch) {
 }
 
 export async function runMdnFeishuTaskSync(options = {}) {
+  const auditBindings = Boolean(options.auditBindings);
+  const outboundOnly = options.outboundOnly;
+  if (outboundOnly !== undefined && (typeof outboundOnly !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(outboundOnly))) {
+    throw new Error('--outbound-only requires one WorkItem ID');
+  }
+  if (auditBindings && (options.apply || outboundOnly)) throw new Error('Binding audit is read-only and unscoped');
   const apply = Boolean(options.apply);
   const env = options.env ?? process.env;
   const companyHomeDir = resolve(options.companyHomeDir ?? env.MDN_COMPANY_HOME ?? DEFAULT_COMPANY_HOME);
@@ -413,8 +445,8 @@ export async function runMdnFeishuTaskSync(options = {}) {
   const [workItems, projects, dispatches, existingSignals] = await Promise.all([
     client.queryAll('WorkItem'),
     client.queryAll('Project'),
-    client.queryAll('ExternalDispatch').catch(() => []),
-    client.queryAll('FeishuTaskCompletionSignal').catch(() => []),
+    client.queryAll('ExternalDispatch'),
+    client.queryAll('FeishuTaskCompletionSignal'),
   ]);
 
   // 2. Read configured CRM / 业务运营 tasklists (bounded strictly to configured company tasklists!)
@@ -423,7 +455,7 @@ export async function runMdnFeishuTaskSync(options = {}) {
   const tasklistOpenCandidates = [];
   const tasklistsRead = [];
 
-  for (const tl of tasklistConfig.tasklists) {
+  for (const tl of auditBindings || outboundOnly ? [] : tasklistConfig.tasklists) {
     const [openRes, completedRes] = await Promise.all([
       fetchFeishuTasklistTasks(tl.guid, { completed: false, runCommand }),
       fetchFeishuTasklistTasks(tl.guid, { completed: true, runCommand, maxPages: 10 }),
@@ -536,7 +568,7 @@ export async function runMdnFeishuTaskSync(options = {}) {
     skipped: [],
   };
 
-  if (inboundConfig.mode !== 'disabled') {
+  if (!auditBindings && !outboundOnly && inboundConfig.mode !== 'disabled') {
     const allowedSet =
       inboundConfig.mode === 'allowlist' && Array.isArray(inboundConfig.workItems)
         ? new Set(inboundConfig.workItems)
@@ -686,8 +718,16 @@ export async function runMdnFeishuTaskSync(options = {}) {
   }
 
   // =========================================================================
-  // Direction 3 (Output): Closed WorkItem (done/cancelled) -> Tier-1 RequestSelfExternalAction(task_complete)
+  // Direction 3 (Output): Completed WorkItem (done) -> Tier-1 RequestSelfExternalAction(task_complete)
   // =========================================================================
+  const writebackBindings = { eligible: [], skipped: [] };
+  const rawBindings = env.MDN_FEISHU_TASK_WRITEBACK_BINDINGS ??
+    parseEnvFile(join(companyHomeDir, 'env')).MDN_FEISHU_TASK_WRITEBACK_BINDINGS ?? '{}';
+  const approvedBindings = JSON.parse(rawBindings);
+  if (!approvedBindings || typeof approvedBindings !== 'object' || Array.isArray(approvedBindings)) {
+    throw new Error('Invalid company task writeback bindings');
+  }
+  let selfId;
   const outboundCompletions = {
     checked: 0,
     planned: [],
@@ -696,47 +736,58 @@ export async function runMdnFeishuTaskSync(options = {}) {
   };
 
   for (const [guid, boundList] of workItemsByFeishuGuid.entries()) {
+    if (outboundOnly && !boundList.some(w => w.ref.id === outboundOnly)) continue;
+    const skipped = auditBindings ? writebackBindings.skipped : outboundCompletions.skipped;
     if (boundList.length !== 1) {
-      outboundCompletions.skipped.push({ guid, reason: 'non_unique_binding' });
+      skipped.push({ guid, reason: 'non_unique_binding' });
       continue;
     }
     const wi = boundList[0];
     const wiId = wi.ref.id;
     const status = String(wi.properties?.status ?? '');
-    if (!CLOSED_WORK_ITEM_STATUSES.has(status)) continue;
+    if (auditBindings ? !OPEN_WORK_ITEM_STATUSES.has(status) : status !== 'done') continue;
 
     if (PRIVATE_PREFIX_RE.test(String(wi.properties?.name ?? ''))) {
-      outboundCompletions.skipped.push({ workItemId: wiId, guid, reason: 'private_prefix_excluded' });
+      skipped.push({ workItemId: wiId, guid, reason: 'private_prefix_excluded' });
       continue;
     }
     const dedupeKey = `ftask-done-${sha256Hex(`${wiId}|${guid}|${status}`).slice(0, 20)}`;
     if (dispatchedOrQueuedTaskCompleteGuids.has(guid) || existingDispatchDedupeKeys.has(dedupeKey)) {
-      outboundCompletions.skipped.push({ workItemId: wiId, guid, reason: 'already_dispatched_or_queued' });
+      skipped.push({ workItemId: wiId, guid, reason: 'already_dispatched_or_queued' });
       continue;
     }
     if (knownCompletedByGuid.has(guid) || existingCompletionSignalGuids.has(guid)) {
-      outboundCompletions.skipped.push({ workItemId: wiId, guid, reason: 'already_completed_in_feishu' });
+      skipped.push({ workItemId: wiId, guid, reason: 'already_completed_in_feishu' });
       continue;
     }
 
     outboundCompletions.checked += 1;
-    const remote = await verifyRemoteTaskState(guid);
-    if (remote.status !== 'open') {
-      outboundCompletions.skipped.push({
-        workItemId: wiId,
-        guid,
-        reason: remote.status === 'completed' ? 'already_completed_in_feishu' : `remote_${remote.status}`,
-      });
+    if (selfId === undefined) {
+      const auth = await runCommand('lark-cli', ['auth', 'status'], 10_000);
+      selfId = auth.ok ? parseJsonBestEffort(auth.stdout)?.identities?.user?.openId ?? null : null;
+    }
+    const remote = await readFeishuTaskByGuid(guid, { runCommand });
+    const approved = Object.hasOwn(approvedBindings, wiId) && approvedBindings[wiId] === guid &&
+      Object.values(approvedBindings).filter(value => value === guid).length === 1;
+    if (!approved && (Object.hasOwn(approvedBindings, wiId) || Object.values(approvedBindings).includes(guid))) {
+      skipped.push({ workItemId: wiId, guid, reason: 'conflicting_approval' });
       continue;
     }
+    const reason = writebackExclusion(remote.task, guid, selfId, tasklistConfig, approved);
+    if (reason) {
+      skipped.push({ workItemId: wiId, guid, reason: remote.status === 'open' ? reason : 'remote_' + remote.status });
+      continue;
+    }
+    const linkedOwners = await client.queryLink('Person', wi.ref, 'ownerPerson');
+    if (linkedOwners.length !== 1 || linkedOwners[0]?.ref?.id !== ownerPersonId) {
+      skipped.push({ workItemId: wiId, guid, reason: 'owner_mismatch' });
+      continue;
+    }
+    writebackBindings.eligible.push({ workItemId: wiId, taskGuid: guid });
+    if (auditBindings) continue;
 
-    const [linkedOwners, linkedProjects] = await Promise.all([
-      client.queryLink('Person', wi.ref, 'ownerPerson').catch(() => []),
-      client.queryLink('Project', wi.ref, 'project').catch(() => []),
-    ]);
-    const ownerRef = linkedOwners[0]?.ref?.id
-      ? { type: 'Person', id: linkedOwners[0].ref.id }
-      : { type: 'Person', id: ownerPersonId };
+    const ownerRef = { type: 'Person', id: ownerPersonId };
+    const linkedProjects = await client.queryLink('Project', wi.ref, 'project').catch(() => []);
     const projectRef = linkedProjects[0]?.ref?.id
       ? { type: 'Project', id: linkedProjects[0].ref.id }
       : undefined;
@@ -794,6 +845,7 @@ export async function runMdnFeishuTaskSync(options = {}) {
     inboundCompletions,
     inboundTasklistIngest,
     outboundCompletions,
+    writebackBindings,
     warnings,
     errors,
   };
@@ -801,7 +853,16 @@ export async function runMdnFeishuTaskSync(options = {}) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const apply = process.argv.includes('--apply') && !process.argv.includes('--dry-run');
-  runMdnFeishuTaskSync({ apply })
+  const scopeIndex = process.argv.indexOf('--outbound-only');
+  const auditBindings = process.argv.includes('--audit-bindings');
+  const outboundOnly = scopeIndex === -1 ? undefined : process.argv[scopeIndex + 1] ?? '';
+  for (let i = 2; i < process.argv.length; i++) {
+    if (i === scopeIndex) { i++; continue; }
+    if (!['--apply', '--dry-run', '--audit-bindings'].includes(process.argv[i])) {
+      throw new Error('Unexpected argument to Feishu Task Sync');
+    }
+  }
+  runMdnFeishuTaskSync({ apply, auditBindings, outboundOnly })
     .then(res => {
       console.log(JSON.stringify(res, null, 2));
       if (res.errors.length > 0) process.exit(1);

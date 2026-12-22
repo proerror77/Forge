@@ -57,7 +57,7 @@ test('CRM 抽取命令成功退出，摘要与回写文件行数一致', async (
   t.after(() => new Promise(resolve => gateway.close(resolve)));
 
   const script = fileURLToPath(new URL('./extract-pipeline-inputs.mjs', import.meta.url));
-  const { stdout } = await promisify(execFile)(process.execPath, [script, '--crm-only'], {
+  const { stdout } = await promisify(execFile)(process.execPath, [script, '--crm-only', '--no-trigger'], {
     timeout: 10_000,
     env: {
       MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
@@ -75,4 +75,118 @@ test('CRM 抽取命令成功退出，摘要与回写文件行数一致', async (
     assert.equal(csv.trimEnd().split('\n').length - 1, expectedRows);
     assert.doesNotMatch(csv, /(?:org|person)-manual/);
   }
+});
+
+test('采集命令遇到 504 或构建成功但隔离数据时保留回执，非零退出且不重放写入', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mdn-crm-trigger-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const names = ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline'];
+  const writes = [];
+  let intakeResult;
+  const gateway = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    response.setHeader('Content-Type', 'application/json');
+    if (request.url === '/ontology/query') return response.end('{"items":[]}');
+    if (request.url === '/ontology/services/list_pipelines') {
+      return response.end(JSON.stringify({ items: names.map(name => ({ name, id: name, version: '1.0.0' })) }));
+    }
+    if (request.url === '/ontology/services/run_pipeline') {
+      const { pipelineId } = JSON.parse(body);
+      writes.push(pipelineId);
+      if (pipelineId === 'comm-intake-pipeline') {
+        if (intakeResult) return response.end(JSON.stringify(intakeResult));
+        response.writeHead(504).end('{"error":"gateway timeout"}');
+        return;
+      }
+      return response.end('{"id":"build-1","state":"succeeded"}');
+    }
+    response.writeHead(404).end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => new Promise(resolve => gateway.close(resolve)));
+  const script = fileURLToPath(new URL('./extract-pipeline-inputs.mjs', import.meta.url));
+  const run = () => promisify(execFile)(process.execPath, [script, '--crm-only', '--force-trigger'], {
+    timeout: 15_000,
+    env: {
+      MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
+      MDN_PIPELINE_INPUT_DIR: directory,
+      FOUNDRY_DEV_TOKEN: 'synthetic-extractor-token',
+    },
+  });
+  await assert.rejects(run(), error => {
+    assert.equal(error.code, 1);
+    const { pipelineTrigger } = JSON.parse(error.stdout);
+    assert.equal(pipelineTrigger.status, 'partial');
+    assert.equal(pipelineTrigger.errors[0].stage, 'run_pipeline');
+    assert.match(pipelineTrigger.errors[0].message, /504/);
+    return true;
+  });
+  assert.deepEqual(writes.splice(0), names);
+
+  intakeResult = { id: 'build-quarantined', state: 'succeeded', inputRows: 1801, emittedRows: 1408, quarantinedRows: 393 };
+  await assert.rejects(run(), error => {
+    assert.equal(error.code, 1);
+    const { pipelineTrigger } = JSON.parse(error.stdout);
+    assert.equal(pipelineTrigger.status, 'partial');
+    assert.equal(pipelineTrigger.errors.length, 1);
+    const [issue] = pipelineTrigger.errors;
+    assert.equal(issue.pipeline, 'comm-intake-pipeline');
+    assert.equal(issue.buildId, intakeResult.id);
+    assert.equal(issue.quarantinedRows, 393);
+    assert.equal(pipelineTrigger.triggered.at(-1).buildStatus, 'succeeded');
+    assert.equal(pipelineTrigger.triggered.at(-1).emittedRows, 1408);
+    return true;
+  });
+  assert.deepEqual(writes.splice(0), names);
+
+  intakeResult = { id: 'build-ok', state: 'succeeded', quarantinedRows: 0 };
+  const { stdout } = await run();
+  assert.equal(JSON.parse(stdout).pipelineTrigger.status, 'ok');
+  assert.deepEqual(writes, names);
+});
+
+test('读取遇到 5xx 允许一次重试，分页循环时保留上次快照', async (t) => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'mdn-crm-pages-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  let calls = 0;
+  const fetcher = async (_url, { body, signal }) => {
+    assert.ok(signal instanceof AbortSignal);
+    const { query } = JSON.parse(body);
+    if (query.type !== 'Organization') return Response.json({ items: [] });
+    calls++;
+    if (calls === 1) return new Response(null, { status: 503 });
+    return Response.json({ items: [live('Organization', 'org-acc_1')], nextCursor: 'loop' });
+  };
+  await assert.rejects(extractor.extractPipelineInputs({
+    token: 'synthetic-extractor-token', fetcher, outputDir, crmOnly: true, triggerPipelines: false,
+  }), /incomplete pagination/);
+  assert.equal(calls, 3);
+  await assert.rejects(readFile(join(outputDir, 'crm_organizations.csv')), { code: 'ENOENT' });
+});
+
+test('通讯记录读取超时只重试一次，后续 503 不再重放', async t => {
+  const limits = [];
+  const original = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => { limits.push(ms); return original(ms); });
+  const outputDir = await mkdtemp(join(tmpdir(), 'mdn-intake-timeout-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const opts = { token: 'synthetic', outputDir, crmOnly: true, triggerPipelines: false };
+  for (const status of [503, 200]) {
+    const calls = [];
+    const fetcher = async (_url, { body }) => {
+      if (JSON.parse(body).query.type !== 'CommunicationIntake') return Response.json({ items: [] });
+      calls.push(body);
+      if (calls.length === 1) throw new DOMException('timeout', 'TimeoutError');
+      return Response.json({ items: [] }, { status });
+    };
+    const result = extractor.extractPipelineInputs({ ...opts, fetcher });
+    if (status === 503) await assert.rejects(result, /HTTP 503/);
+    else await result;
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0], calls[1]);
+  }
+  assert.ok(limits.includes(120_000));
+  assert.ok(limits.includes(270_000));
 });

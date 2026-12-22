@@ -14,7 +14,7 @@ import {
   scanSensitiveLeakage,
 } from './pii-sanitizer.mjs';
 import { recognizePrivateImages, routePersonalFacts, deliverPersonalFacts, makeProductionPersonalClient, removePrivateScheduleFragments } from './personal-intake-action.mjs';
-import { withChannelBusLock, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
+import { withChannelBusLock, withoutWechatPreviews, writeUnifiedChannelSnapshot } from './unified-channel-bus.mjs';
 import {
   computeWechatContentHash,
   createWechatFtsFallback,
@@ -954,7 +954,9 @@ export async function collectWechatChannel({
     (ftsOptions
       ? createWechatFtsFallback(ftsOptions)
       : allowHostDefaultFts
-        ? createWechatFtsFallback()
+        ? createWechatFtsFallback({
+            ...(process.env.MDN_WECHAT_FTS_CACHE_ONLY === '1' ? { autoRefresh: false } : {}),
+          })
         : null);
 
   // When `wx` falls back to plain `sessions --json` (without `--with-meta`), `wx` omits
@@ -967,12 +969,13 @@ export async function collectWechatChannel({
 
   const cutoffTs = Math.max(0, Math.floor(Number(startMs || 0) / 1000));
   const staleChats = [];
+  const lagDiagnostics = [];
   let ftsFallbackUsed = false;
   let ftsRecoveredThreads = 0;
   let ftsRecoveredMessages = 0;
   let ftsLatestTs = null;
 
-  const conversations = [];
+  const histories = [];
   for (const s of sessions) {
     if (!s || typeof s !== 'object') continue;
     if (isWechatSystemOrServiceAccount(s, { officialAccountUsernames })) continue;
@@ -985,7 +988,6 @@ export async function collectWechatChannel({
     if (s.timestamp && Number.isFinite(sessionMs) && sessionMs < startMs) continue;
 
     const sessionTsFromList = toUnixSeconds(s.timestamp) ?? 0;
-    const msgs = [];
     let captured = [];
     let hMeta = null;
     let histStderr = '';
@@ -1022,16 +1024,11 @@ export async function collectWechatChannel({
       hMeta = historyJson?.meta ?? null;
       recordWxUnknownShards(hMeta, unknownShardSet);
       recordWxUnknownShardsFromStderr(histStderr, unknownShardSet);
-      let arr = historyJson?.messages ?? historyJson?.history ?? [];
-      if ((!Array.isArray(arr) || arr.length === 0) && historyJson && typeof historyJson === 'object') {
-        for (const val of Object.values(historyJson)) {
-          if (Array.isArray(val)) {
-            arr = val;
-            break;
-          }
-        }
-      }
-      const rawArr = Array.isArray(arr) ? arr.filter(m => m && typeof m === 'object') : [];
+      const arr = Array.isArray(historyJson)
+        ? historyJson
+        : historyJson?.messages ?? historyJson?.history ?? historyJson?.data;
+      if (!Array.isArray(arr) || historyJson?.error) throw new Error('Invalid WeChat history response');
+      const rawArr = arr.filter(m => m && typeof m === 'object');
       const sortedRawWechat = rawArr
         .map(m => {
           const text = String(m.content ?? m.text ?? '');
@@ -1090,8 +1087,6 @@ export async function collectWechatChannel({
     const sessionTs = Math.max(sessionTsFromList, toUnixSeconds(hMeta?.session_last_timestamp) ?? 0);
     const latestHistoryTs = getLatestMessageUnixTs(captured, toUnixSeconds(hMeta?.chat_latest_timestamp) ?? 0);
 
-    let finalCaptured = captured;
-    let threadRecoveredByFts = 0;
     const triggerFts = shouldTriggerWechatFtsFallback({
       unknownShards: [...unknownShardSet],
       stderr: histStderr,
@@ -1100,13 +1095,36 @@ export async function collectWechatChannel({
       historyMessageCount: captured.length,
       cutoffTs,
     });
+    histories.push({
+      s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts,
+    });
+  }
+
+  const batch = histories.filter(h => h.triggerFts);
+  if (batch.length && activeFts?.querySessionBatch) {
+    const results = await activeFts.querySessionBatch(
+      batch.map(h => ({ sessionUsername: h.user, chatTitle: h.chatName || h.user, wxMessages: h.captured })),
+      { cutoffTs, limit: maxMsgsPerChat },
+    );
+    for (const [i, history] of batch.entries()) history.ftsResult = results[i];
+  }
+
+  const conversations = [];
+  let ftsFailures = 0;
+  for (const history of histories) {
+    const { s, user, chatName, captured, sessionTsIso, sessionTs, latestHistoryTs, hMeta, historyFailed, triggerFts } = history;
+    const msgs = [];
+    let finalCaptured = captured;
+    let threadRecoveredByFts = 0;
+    let ftsFailed = false;
     if (triggerFts && activeFts) {
-      const ftsRes = await activeFts.querySessionMessages(user, {
-        cutoffTs,
-        limit: maxMsgsPerChat,
-        chatTitle: chatName || user,
-        wxMessages: captured,
-      });
+      const ftsRes = activeFts.querySessionBatch
+        ? history.ftsResult
+        : await activeFts.querySessionMessages(user, {
+            cutoffTs, limit: maxMsgsPerChat, chatTitle: chatName || user, wxMessages: captured,
+          });
+      ftsFailed = !ftsRes?.ok;
+      if (ftsFailed) ftsFailures++;
       if (ftsRes?.used) {
         ftsFallbackUsed = true;
       }
@@ -1129,27 +1147,6 @@ export async function collectWechatChannel({
 
     if (historyFailed && threadRecoveredByFts === 0) {
       warnings.push(`wechat history unavailable for ${desensitizeIntakeText(chatName || 'session', 40)}`);
-    }
-
-    const effectiveLatestTs = getLatestMessageUnixTs(finalCaptured, latestHistoryTs);
-    const metaStatus = String(hMeta?.status ?? '').trim();
-    const stillStale = isSessionStaleAfterMerge({
-      sessionTs,
-      effectiveLatestTs,
-      metaStatus,
-      messageCount: finalCaptured.length,
-      cutoffTs,
-    });
-    if (stillStale && staleChats.length < 20) {
-      staleChats.push(
-        compact({
-          chat: chatName || user,
-          username: user,
-          status: metaStatus || (historyFailed ? 'history_unavailable' : 'possibly_stale'),
-          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, undefined) : undefined,
-          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, undefined) : undefined,
-        }),
-      );
     }
 
     const seenWechatFinalIds = new Set();
@@ -1194,7 +1191,47 @@ export async function collectWechatChannel({
         compareStrings(a.text, b.text),
     );
 
-    if (msgs.length === 0 && s.summary) {
+    const effectiveLatestTs = getLatestMessageUnixTs(finalCaptured, latestHistoryTs);
+    const metaStatus = String(hMeta?.status ?? '').trim();
+    const previewOnly = msgs.length === 0 && Boolean(s.summary);
+    const stillStale = previewOnly || (historyFailed && threadRecoveredByFts === 0) || isSessionStaleAfterMerge({
+      sessionTs,
+      effectiveLatestTs,
+      metaStatus,
+      messageCount: finalCaptured.length,
+      cutoffTs,
+    });
+    // 逐会话核对只保留指纹和采集指标。读取器原始状态可能包含私密信息。
+    if (stillStale) {
+      const status = historyFailed ? 'history_unavailable'
+        : previewOnly ? 'preview_only'
+        : /unknown_shard/i.test(metaStatus) ? 'possibly_stale_unknown_shards'
+        : 'possibly_stale';
+      lagDiagnostics.push({
+        peerFingerprint: makePeerFingerprint('wechat', `wx:${user}`),
+        status,
+        sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, null) : null,
+        historyLatestAt: latestHistoryTs > 0 ? normalizeIsoTimestamp(latestHistoryTs, null) : null,
+        chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, null) : null,
+        lagSeconds: sessionTs > 0 && effectiveLatestTs > 0 ? Math.max(0, sessionTs - effectiveLatestTs) : null,
+        historyFailed,
+        ftsAttempted: Boolean(triggerFts && activeFts),
+        ftsFailed,
+        ftsRecoveredMessages: threadRecoveredByFts,
+        previewOnly,
+      });
+      if (staleChats.length < 20) {
+        staleChats.push(compact({
+          chat: chatName || user,
+          username: user,
+          status,
+          chatLatestAt: effectiveLatestTs > 0 ? normalizeIsoTimestamp(effectiveLatestTs, null) : undefined,
+          sessionLastAt: sessionTs > 0 ? normalizeIsoTimestamp(sessionTs, null) : undefined,
+        }));
+      }
+    }
+
+    if (previewOnly) {
       msgs.push({
         id: String(s.timestamp ?? 'summary'),
         sender: chatName,
@@ -1228,23 +1265,29 @@ export async function collectWechatChannel({
   if (unknownShards.length > 0) {
     if (ftsFallbackUsed && ftsRecoveredMessages > 0) {
       warnings.push(
-        `wx reported unknown_shards [${unknownShards.join(', ')}]; recovered ${ftsRecoveredMessages} message(s) across ${ftsRecoveredThreads} thread(s) via read-only message_fts.db fallback (raw media/XML still requires 'wx init --force')`,
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; recovered ${ftsRecoveredMessages} message(s) across ${ftsRecoveredThreads} thread(s) via read-only message_fts.db fallback, coverage remains partial`,
       );
     } else {
       warnings.push(
-        `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history may be stale until 'wx init --force' is run`,
+        `wx reported unknown_shards [${unknownShards.join(', ')}]; WeChat history coverage remains partial`,
       );
     }
   }
-  if (staleChats.length > 0) {
-    warnings.push(`wx reported ${staleChats.length} stale chat(s) behind session.db after FTS merge`);
+  const staleChatCount = lagDiagnostics.length;
+  if (staleChatCount > 0) {
+    warnings.push(`wx reported ${staleChatCount} stale chat(s) behind session.db after FTS merge`);
   }
 
-  const stale = staleChats.length > 0 || (unknownShards.length > 0 && !ftsFallbackUsed);
+  if (ftsFailures > 0) warnings.push(`WeChat FTS read unavailable for ${ftsFailures} session(s)`);
+  const stale = staleChatCount > 0 || unknownShards.length > 0 || ftsFailures > 0;
   const meta = {
     stale,
     unknownShards,
+    checkedChatCount: histories.length,
+    staleChatCount,
     staleChats,
+    lagDiagnostics,
+    ftsFailureCount: ftsFailures,
     ftsFallbackUsed,
     ftsRecoveredThreads,
     ftsRecoveredMessages,
@@ -1832,6 +1875,7 @@ function normalizeFixtureConversation(raw, fallbackChannel, nowIso) {
           direction: raw.direction ?? 'inbound',
         }
       : {
+          ...(m.fromSessionSummary ? { fromSessionSummary: true } : {}),
           id: String(m.id ?? m.message_id ?? `m${idx + 1}`),
           sender: String(m.sender ?? m.from ?? raw.peerName ?? ''),
           senderId: String(m.senderId ?? m.sender_id ?? ''),
@@ -3356,7 +3400,9 @@ export async function buildIntakePlan({
     };
   };
 
-  for (const conv of conversations) {
+  for (const raw of conversations) {
+    const conv = raw.channel === 'wechat' ? withoutWechatPreviews(raw) : raw;
+    if (!conv) continue;
     const peerFingerprint = makePeerFingerprint(conv.channel, conv.rawKey || conv.peerIds?.[0] || conv.peerName);
     const digest = computeConversationDigest(conv);
     const latestRef = computeStableLatestRef(conv);
@@ -3539,6 +3585,18 @@ async function resolveCrmSyncToken(explicitToken) {
   return null;
 }
 
+// A slow metadata read should not discard the preceding channel capture.
+// Only retry this GET once. All mutation paths keep their original semantics.
+export async function readIntakeHealth(requestJson) {
+  const read = () => requestJson('/health', undefined, 35_000);
+  const { status, data } = await read().catch(error => {
+    if (error?.name !== 'TimeoutError') throw error;
+    return read();
+  });
+  if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
+  return data;
+}
+
 function createLoopbackGatewayClient(gatewayOrigin, token) {
   const headers = {
     authorization: `Bearer ${token}`,
@@ -3563,31 +3621,69 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
     return { status: res.status, data };
   }
 
-  async function health() {
-    const { status, data } = await requestJson('/health', undefined, 5000);
-    if (status !== 200) throw new Error(`Gateway /health HTTP ${status}`);
-    return data;
+  const health = () => readIntakeHealth(requestJson);
+
+  // Retries are confined to graph reads. Never retry an action on an ambiguous timeout.
+  async function readGraph(path, body) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await requestJson(path, body, 120_000);
+        if (attempt || ![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
+      } catch (error) {
+        if (attempt || error?.name !== 'TimeoutError') throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
   }
 
   async function queryAll(querySpec) {
-    const items = [];
+    const items = [], cursors = new Set(), ids = new Set();
     let cursor;
     for (let page = 0; page < MAX_QUERY_PAGES; page += 1) {
-      const { status, data } = await requestJson('/ontology/query', {
-        query: cursor ? { ...querySpec, cursor } : querySpec,
+      const { status, data } = await readGraph('/ontology/query', {
+        query: { ...querySpec, limit: 100, cursor },
       });
       if (status !== 200) {
         const err = new Error(`Gateway query ${querySpec.type} HTTP ${status}`);
         err.httpStatus = status;
-        err.responseData = data;
         throw err;
       }
-      if (Array.isArray(data?.items)) items.push(...data.items);
-      const next = data?.nextCursor ?? data?.cursor;
-      if (!next || next === cursor) break;
+      if (!Array.isArray(data?.items) || data.truncated === true) {
+        throw new Error(`Invalid Gateway page for ${querySpec.type}`);
+      }
+      for (const row of data.items) {
+        const id = row?.ref?.id;
+        if (typeof id !== 'string' || !id || ids.has(id) || !row.properties ||
+            (row.ref.type && row.ref.type !== querySpec.type)) {
+          throw new Error(`Invalid Gateway row for ${querySpec.type}`);
+        }
+        ids.add(id);
+        items.push(row);
+      }
+      const next = data.nextCursor ?? data.cursor;
+      if (next == null) return items;
+      if (typeof next !== 'string' || !next || !data.items.length || cursors.has(next)) {
+        throw new Error(`Incomplete Gateway pagination for ${querySpec.type}`);
+      }
+      cursors.add(next);
       cursor = next;
     }
-    return items;
+    throw new Error(`Exceeded Gateway page limit for ${querySpec.type}`);
+  }
+
+  async function readLinks() {
+    const { status, data } = await readGraph('/api/v2/ontologies/MDNCompany/sql/query', {
+      query: `SELECT 'person' AS kind, from_id, to_id FROM "links"."PersonOrganization"
+              UNION ALL SELECT 'opportunity' AS kind, from_id, to_id FROM "links"."OpportunityOrganization"`,
+      timeoutMs: 30_000, maxRows: 10_000,
+    });
+    // Only an unsupported endpoint permits the older per-object traversal.
+    if (status === 404 || status === 405 || status === 501) return null;
+    if (status !== 200) throw new Error(`Gateway link query HTTP ${status}`);
+    if (!Array.isArray(data?.rows) || data.truncated !== false || data.rowCount !== data.rows.length) {
+      throw new Error('Incomplete Gateway link result');
+    }
+    return data.rows;
   }
 
   async function invokeIngestAction(requestId, input) {
@@ -3642,7 +3738,7 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
     }
   }
 
-  return { health, queryAll, invokeIngestAction, invokeUpsertOutreachThread, lookupEntity };
+  return { health, queryAll, readLinks, invokeIngestAction, invokeUpsertOutreachThread, lookupEntity };
 }
 
 async function mapInBatches(items, batchSize, fn) {
@@ -3654,12 +3750,9 @@ async function mapInBatches(items, batchSize, fn) {
 }
 
 async function loadFoundryGraphFromGateway(client) {
-  const [organizations, persons, opportunities, existingIntakes] = await Promise.all([
-    client.queryAll({ type: 'Organization' }),
-    client.queryAll({ type: 'Person' }),
-    client.queryAll({ type: 'Opportunity' }),
-    client.queryAll({ type: 'CommunicationIntake' }).catch(() => []),
-  ]);
+  const [organizations, persons, opportunities, existingIntakes] = await mapInBatches(
+    ['Organization', 'Person', 'Opportunity', 'CommunicationIntake'], 2, type => client.queryAll({ type }),
+  );
 
   const existingIntakeSourceIds = new Set();
   const existingIntakeMetaBySourceId = new Map();
@@ -3678,31 +3771,36 @@ async function loadFoundryGraphFromGateway(client) {
     }
   }
 
-  const personOrgIds = new Map();
-  await mapInBatches(organizations, 10, async org => {
-    const people = await client.queryAll({
-      type: 'Person',
-      from: { object: org.ref, link: 'people' },
-    });
-    for (const person of people) {
-      const pid = person.ref?.id;
-      if (!pid) continue;
-      if (!personOrgIds.has(pid)) personOrgIds.set(pid, []);
-      const list = personOrgIds.get(pid);
-      if (!list.includes(org.ref.id)) list.push(org.ref.id);
+  const personOrgIds = new Map(), opportunityOrgIds = new Map();
+  const links = organizations.length || opportunities.length ? await client.readLinks() : [];
+  const orgIds = new Set(organizations.map(row => row.ref.id));
+  const personIds = new Set(persons.map(row => row.ref.id));
+  const oppIds = new Set(opportunities.map(row => row.ref.id));
+  function addLink(kind, from, to) {
+    if (!orgIds.has(to) || !(kind === 'person' ? personIds.has(from) :
+        kind === 'opportunity' && oppIds.has(from))) throw new Error('Invalid Gateway link endpoints');
+    if (kind === 'person') {
+      const list = personOrgIds.get(from) ?? [];
+      if (!list.includes(to)) list.push(to);
+      personOrgIds.set(from, list);
+    } else {
+      if (opportunityOrgIds.has(from) && opportunityOrgIds.get(from) !== to)
+        throw new Error('Conflicting Gateway opportunity links');
+      opportunityOrgIds.set(from, to);
     }
-  });
-
-  const opportunityOrgIds = new Map();
-  await mapInBatches(opportunities, 10, async opp => {
-    const orgs = await client.queryAll({
-      type: 'Organization',
-      from: { object: opp.ref, link: 'organization' },
+  }
+  if (links === null) {
+    await mapInBatches(organizations, 2, async org => {
+      const people = await client.queryAll({ type: 'Person', from: { object: org.ref, link: 'people' } });
+      for (const person of people) addLink('person', person.ref.id, org.ref.id);
     });
-    if (orgs[0]?.ref?.id) {
-      opportunityOrgIds.set(opp.ref.id, orgs[0].ref.id);
-    }
-  });
+    await mapInBatches(opportunities, 2, async opp => {
+      const orgs = await client.queryAll({ type: 'Organization', from: { object: opp.ref, link: 'organization' } });
+      for (const org of orgs) addLink('opportunity', opp.ref.id, org.ref.id);
+    });
+  } else {
+    for (const row of links) addLink(row?.kind, row?.from_id, row?.to_id);
+  }
 
   return {
     organizations,
@@ -3849,7 +3947,16 @@ export async function collectAndIngest(options = {}) {
             if (ch === 'wechat') {
               localImages = result.localImages ?? [];
               pendingImages = result.pendingImages ?? 0;
-              wechatMeta = result.meta ?? null;
+              wechatMeta = result.meta ? {
+                ...result.meta,
+                staleChats: (result.meta.staleChats ?? []).map(sc => ({
+                  chat: desensitizeIntakeText(sc.chat, 60) ?? 'session',
+                  peerFingerprint: makePeerFingerprint('wechat', `wx:${sc.username || sc.chat}`),
+                  status: sc.status ?? 'possibly_stale',
+                  chatLatestAt: sc.chatLatestAt ?? null,
+                  sessionLastAt: sc.sessionLastAt ?? null,
+                })),
+              } : null;
             }
             if (result.warnings?.length) {
               channelWarnings[ch] = result.warnings.map(w => desensitizeIntakeText(w, 200)).filter(Boolean);
@@ -3867,6 +3974,9 @@ export async function collectAndIngest(options = {}) {
     }, lockOpts);
   }
 
+  if (collectedByChannel.wechat) {
+    collectedByChannel.wechat = collectedByChannel.wechat.map(withoutWechatPreviews).filter(Boolean);
+  }
   const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
   // Fan out before company matching/classification. No private payload in report.
   let personalRoute = null;
@@ -3937,7 +4047,7 @@ export async function collectAndIngest(options = {}) {
           }
         }
         const entityBindings = new Map();
-        await mapInBatches([...probeKeys.entries()], 12, async ([cacheKey, [src, extId]]) => {
+        await mapInBatches([...probeKeys.entries()], 2, async ([cacheKey, [src, extId]]) => {
           const hit = await client.lookupEntity(src, extId);
           if (hit?.bound && hit.ref) entityBindings.set(cacheKey, hit.ref);
         });
@@ -4348,13 +4458,11 @@ export async function collectAndIngest(options = {}) {
             wechat: {
               stale: Boolean(wechatMeta.stale),
               unknownShards: wechatMeta.unknownShards ?? [],
-              staleChats: (wechatMeta.staleChats ?? []).map(sc => ({
-                chat: desensitizeIntakeText(sc.chat, 60) ?? 'session',
-                peerFingerprint: makePeerFingerprint('wechat', sc.username || sc.chat),
-                status: sc.status ?? 'possibly_stale',
-                chatLatestAt: sc.chatLatestAt ?? null,
-                sessionLastAt: sc.sessionLastAt ?? null,
-              })),
+              checkedChatCount: wechatMeta.checkedChatCount,
+              staleChatCount: wechatMeta.staleChatCount,
+              staleChats: wechatMeta.staleChats,
+              lagDiagnostics: wechatMeta.lagDiagnostics,
+              ftsFailureCount: wechatMeta.ftsFailureCount,
               ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
               ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
               ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),

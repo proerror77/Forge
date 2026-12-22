@@ -49,7 +49,7 @@ function loadCrmAuthHeaders({ includeReviewer = false } = {}) {
 
 function loadState() {
   if (!existsSync(STATE_PATH)) return { pushed: {} };
-  try { return JSON.parse(readFileSync(STATE_PATH, 'utf8')); } catch { return { pushed: {} }; }
+  return JSON.parse(readFileSync(STATE_PATH, 'utf8'));
 }
 function saveState(st) {
   mkdirSync(dirname(STATE_PATH), { recursive: true });
@@ -58,7 +58,19 @@ function saveState(st) {
   renameSync(temp, STATE_PATH);
 }
 
+function internalTestId(review) {
+  const item = review.objects?.find(o => o.type === 'WorkItem' && o.id?.startsWith('wi-crm-acceptance-'));
+  if (!item) return;
+  const p = item.properties;
+  if (review.objects.length !== 1 || review.stagedDispatch || review.conflicts || !review.snapshot ||
+      p?.sourceSystem !== 'internal_test' || p.sourceId !== review.id || p.status !== 'done') {
+    throw new Error('Unsafe internal review');
+  }
+  return item.id;
+}
+
 export function buildApprovalCard20(review, statusOverride = null) {
+  const expectedWorkItemId = internalTestId(review);
   const disp = review.stagedDispatch;
   const deck = review.stagedDeck;
   const payload = disp?.parsedPayload || {};
@@ -87,7 +99,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
           elements: [
             {
               tag: 'markdown',
-              content: `**提案类型**：${review.name}\n**收件对象**：${toStr}\n**邮件主题**：${subjectText}${deckUrl ? `\n**定制 Deck**：[点击预览](${deckUrl})` : ''}`,
+              content: expectedWorkItemId ? `**内部测试**　只登记一条已完成的工作项，绝不联系客户。\n**工作项**　${expectedWorkItemId}` : `**提案类型**：${review.name}\n**收件对象**：${toStr}\n**邮件主题**：${subjectText}${deckUrl ? `\n**定制 Deck**：[点击预览](${deckUrl})` : ''}`,
             },
           ],
         },
@@ -95,7 +107,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     },
     {
       tag: 'markdown',
-      content: `**内容预览**\n${bodyExcerpt}`,
+      content: expectedWorkItemId ? '点「批准合入账本」并确认后，系统将自动核验落账结果并更新本卡。' : `**内容预览**\n${bodyExcerpt}`,
     },
   ];
 
@@ -103,6 +115,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     const approveAction = disp ? 'approve_send' : 'approve_merge';
     const callbackBase = {
       scenarioId: String(review.id),
+      ...(expectedWorkItemId ? { expectedWorkItemId } : {}),
       revision: String(review.revision),
       ...(review.snapshot ? { snapshot: String(review.snapshot) } : {}),
       ...(disp?.id ? { dispatchId: String(disp.id) } : {}),
@@ -180,7 +193,7 @@ export function buildApprovalCard20(review, statusOverride = null) {
     header: {
       template: headerTemplate,
       title: { tag: 'plain_text', content: `MDNCompany 审阅｜${titleText.slice(0, 42)}` },
-      subtitle: { tag: 'plain_text', content: `Scenario ${review.id.slice(0, 8)} · rev ${review.revision} · 一步批准即发` },
+      subtitle: { tag: 'plain_text', content: `Scenario ${review.id.slice(0, 8)} · rev ${review.revision} · ${disp ? '一步批准即发' : '仅合入账本'}` },
       text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: tagText }, color: tagColor }],
     },
     body: {
@@ -432,6 +445,13 @@ export async function pushEligibleDecisions(state, dryRun, deps = {}) {
   return results;
 }
 
+export function confirmedMessageId(stdout) {
+  const response = JSON.parse(stdout);
+  const id = response?.data?.message_id;
+  if (response?.ok !== true || typeof id !== 'string' || !id.trim()) throw new Error('Unconfirmed Feishu approval card');
+  return id;
+}
+
 async function runPush(dryRun = false) {
   const res = await fetch(`${GATEWAY}/api/crm/dashboard`, {
     headers: loadCrmAuthHeaders({ includeReviewer: true }),
@@ -441,46 +461,58 @@ async function runPush(dryRun = false) {
   const dash = await res.json();
   const reviews = dash.pendingReviews ?? [];
   const state = loadState();
-  const sent = [];
-  const skipped = [];
+  const result = await pushScenarioCards(reviews, state, dryRun);
+  for (const id of dash.unavailableReviewIds ?? []) result.errors.push({ id, reason: 'inspection_unavailable' });
+  const decisions = await pushEligibleDecisions(state, dryRun);
+  const partial = result.errors.length > 0 || decisions.some(d => d.mode === 'error');
+  console.log(JSON.stringify({ status: partial ? 'partial_failure' : 'ok', mode: dryRun ? 'dry-run' : 'push',
+    pendingCount: reviews.length, ...result, decisions }, null, 2));
+  if (partial) process.exitCode = 1;
+}
 
+async function sendApprovalCard(card) {
+  const { stdout } = await execFileAsync('lark-cli', [
+    'im', '+messages-send', '--as', 'bot', '--user-id', SELF_FEISHU_USER_ID,
+    '--msg-type', 'interactive', '--content', JSON.stringify(card), '--format', 'json',
+  ], { timeout: 30_000 });
+  return stdout;
+}
+
+export async function pushScenarioCards(reviews, state, dryRun, { send = sendApprovalCard, persist = saveState } = {}) {
+  const sent = [], skipped = [], errors = [];
   for (const rv of reviews) {
     const key = `${rv.id}:rev${rv.revision}`;
-    if (state.pushed[key]) {
+    if (state.pushed[key]?.messageId) {
       skipped.push({ id: rv.id, reason: 'already_pushed' });
       continue;
     }
-    const card = buildApprovalCard20(rv);
-    if (dryRun) {
-      sent.push({ id: rv.id, mode: 'dry-run', cardHeader: card.header.title.content });
+    if (state.pushed[key]) {
+      errors.push({ id: rv.id, reason: 'unconfirmed_check_manually' });
       continue;
     }
-    const { stdout } = await execFileAsync(
-      'lark-cli',
-      [
-        'im', '+messages-send',
-        '--as', 'bot',
-        '--user-id', SELF_FEISHU_USER_ID,
-        '--msg-type', 'interactive',
-        '--content', JSON.stringify(card),
-        '--format', 'json',
-      ],
-      { timeout: 30_000 },
-    );
-    let messageId = null;
-    try { messageId = JSON.parse(stdout)?.data?.message_id ?? null; } catch {}
-    state.pushed[key] = {
-      pushedAt: new Date().toISOString(),
-      scenarioId: rv.id,
-      ...(messageId ? { messageId } : {}),
-      raw: stdout.slice(0, 200),
-    };
-    sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
+    try {
+      const card = buildApprovalCard20(rv);
+      if (dryRun) {
+        sent.push({ id: rv.id, mode: 'dry-run', cardHeader: card.header.title.content });
+        continue;
+      }
+      if (send === sendApprovalCard && !SELF_FEISHU_USER_ID) throw new Error('Missing approved Feishu recipient');
+      // 获取回执前先写入占位。网络状态不明时转本机复核，禁止盲重发。
+      state.pushed[key] = {
+        scenarioId: rv.id, revision: rv.revision, attemptedAt: new Date().toISOString(), snapshot: rv.snapshot,
+        recipientOpenId: SELF_FEISHU_USER_ID, mode: rv.stagedDispatch ? 'send' : 'merge_only',
+        dispatchId: rv.stagedDispatch?.id, expectedWorkItemId: internalTestId(rv),
+      };
+      persist(state);
+      const messageId = confirmedMessageId(await send(card));
+      state.pushed[key] = { ...state.pushed[key], pushedAt: new Date().toISOString(), messageId };
+      persist(state);
+      sent.push({ id: rv.id, mode: 'sent', messageId, cardHeader: card.header.title.content });
+    } catch {
+      errors.push({ id: rv.id, reason: state.pushed[key] ? 'unconfirmed_check_manually' : 'card_not_sent' });
+    }
   }
-
-  if (!dryRun) saveState(state);
-  const decisions = await pushEligibleDecisions(state, dryRun);
-  console.log(JSON.stringify({ status: 'ok', mode: dryRun ? 'dry-run' : 'push', pendingCount: reviews.length, sent, skipped, decisions }, null, 2));
+  return { sent, skipped, errors };
 }
 
 async function runTestCard(dryRun = false) {
@@ -530,9 +562,14 @@ async function runRetireCard(messageId, reason, title, subtitle, dryRun = false)
   console.log(JSON.stringify({ status: 'ok', mode: 'retire-card', messageId, ok: parsed?.ok ?? null }, null, 2));
 }
 
-async function handleCardCallbackEvent(ev) {
+export async function handleCardCallbackEvent(ev, deps = {}) {
+  const selfUserId = deps.selfUserId ?? SELF_FEISHU_USER_ID;
+  const gateway = deps.gateway ?? GATEWAY;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const execFileImpl = deps.execFileImpl ?? execFileAsync;
+  const getAuthHeaders = deps.getAuthHeaders ?? (opts => loadCrmAuthHeaders(opts));
   if (ev?.type !== 'card.action.trigger') return;
-  if (ev.operator_id && ev.operator_id !== SELF_FEISHU_USER_ID) {
+  if (!selfUserId || ev.operator_id !== selfUserId) {
     console.error(`[card-listener] Ignored unauthorized operator ${ev.operator_id}`);
     return;
   }
@@ -550,31 +587,46 @@ async function handleCardCallbackEvent(ev) {
   let finalStatus = null;
   try {
     if (val.op === 'approve_send' || val.op === 'approve_merge') {
-      const r = await fetch(`${GATEWAY}/api/crm/approve-and-send`, {
+      const internal = Object.hasOwn(val, 'expectedWorkItemId');
+      const parsedRev = typeof val.revision === 'string' && /^\d+$/.test(val.revision.trim())
+        ? Number(val.revision.trim()) : val.revision;
+      const body = internal
+        ? {
+            scenarioId: val.scenarioId,
+            revision: parsedRev,
+            snapshot: val.snapshot,
+            expectedWorkItemId: val.expectedWorkItemId,
+            messageId: ev.message_id,
+            operatorId: ev.operator_id,
+            mode: val.op === 'approve_send' ? 'send' : 'merge_only',
+            note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
+          }
+        : {
+            scenarioId: val.scenarioId,
+            revision: val.revision,
+            snapshot: val.snapshot,
+            dispatchId: val.dispatchId,
+            mode: val.op === 'approve_send' ? 'send' : 'merge_only',
+            note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
+          };
+      const r = await fetchImpl(`${gateway}/api/crm/approve-and-send`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...loadCrmAuthHeaders({ includeReviewer: true }),
+          ...getAuthHeaders({ includeReviewer: true }),
         },
-        body: JSON.stringify({
-          scenarioId: val.scenarioId,
-          revision: val.revision,
-          snapshot: val.snapshot,
-          dispatchId: val.dispatchId,
-          mode: val.op === 'approve_send' ? 'send' : 'merge_only',
-          note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
-        }),
+        body: JSON.stringify(body),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
       finalStatus = 'approved';
       console.log(`[card-listener] Approved scenario ${val.scenarioId}:`, JSON.stringify(data));
     } else if (val.op === 'reject') {
-      const r = await fetch(`${GATEWAY}/api/crm/reject`, {
+      const r = await fetchImpl(`${gateway}/api/crm/reject`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...loadCrmAuthHeaders({ includeReviewer: true }),
+          ...getAuthHeaders({ includeReviewer: true }),
         },
         body: JSON.stringify({
           scenarioId: val.scenarioId,
@@ -595,7 +647,7 @@ async function handleCardCallbackEvent(ev) {
         { id: val.scenarioId, name: val.title || 'CRM 提案', revision: val.revision, stagedDispatch: null, stagedDeck: null },
         finalStatus,
       );
-      await execFileAsync(
+      await execFileImpl(
         'lark-cli',
         ['im', 'messages', 'patch', '--as', 'bot', '--params', JSON.stringify({ message_id: ev.message_id }), '--data', JSON.stringify({ content: JSON.stringify(updatedCard) })],
         { timeout: 20_000 },
