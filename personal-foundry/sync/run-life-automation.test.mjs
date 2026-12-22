@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { PERSONAL_SCHEDULED_JOBS } from '../deploy/setup-personal-resident.mjs';
+import {
+  PERSONAL_SCHEDULED_JOBS,
+  RETIRED_PERSONAL_SCHEDULED_LABELS,
+  retirePersonalScheduledJobs,
+} from '../deploy/setup-personal-resident.mjs';
 import { resolveCliExitCode, runLifeAutomation } from './run-life-automation.mjs';
 
 test('PersonalLife 安装器只注册生活任务，保留同步和提醒排程', () => {
@@ -19,6 +23,37 @@ test('PersonalLife 安装器只注册生活任务，保留同步和提醒排程'
     ['com.mandonothing.personal-life.meeting-reminder', ['--job', 'meeting-reminder', '--apply']],
     ['com.mandonothing.personal-life.subs-alert', ['--job', 'subs-alert', '--apply']],
   ]);
+});
+
+test('重装 PersonalLife 时退役四个旧影音 LaunchAgent 并删除旧 plist，不影响活跃生活任务', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'retire-media-agents-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const label of RETIRED_PERSONAL_SCHEDULED_LABELS) {
+    writeFileSync(join(dir, `${label}.plist`), '<plist/>', 'utf8');
+  }
+  const activePlist = join(dir, 'com.mandonothing.personal-life.subs-alert.plist');
+  writeFileSync(activePlist, '<plist/>', 'utf8');
+  const calls = [];
+  const res = await retirePersonalScheduledJobs({
+    launchAgentsDir: dir,
+    uid: 501,
+    runLaunchctl: (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (args[1].endsWith('media-hunt')) throw new Error('not loaded');
+    },
+  });
+  assert.deepEqual(res.retiredLabels, [
+    'com.mandonothing.personal-life.media-fullrun',
+    'com.mandonothing.personal-life.media-hunt',
+    'com.mandonothing.personal-life.media-nightly',
+    'com.mandonothing.personal-life.pansou-audit',
+  ]);
+  assert.equal(calls.length, 4);
+  assert.equal(res.removedPlists.length, 4);
+  for (const label of RETIRED_PERSONAL_SCHEDULED_LABELS) {
+    assert.equal(existsSync(join(dir, `${label}.plist`)), false);
+  }
+  assert.equal(existsSync(activePlist), true);
 });
 
 test('直接调用与命令行都在读取凭据前拒绝影音任务与未知任务', async t => {
