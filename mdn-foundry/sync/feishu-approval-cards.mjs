@@ -562,9 +562,14 @@ async function runRetireCard(messageId, reason, title, subtitle, dryRun = false)
   console.log(JSON.stringify({ status: 'ok', mode: 'retire-card', messageId, ok: parsed?.ok ?? null }, null, 2));
 }
 
-async function handleCardCallbackEvent(ev) {
+export async function handleCardCallbackEvent(ev, deps = {}) {
+  const selfUserId = deps.selfUserId ?? SELF_FEISHU_USER_ID;
+  const gateway = deps.gateway ?? GATEWAY;
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const execFileImpl = deps.execFileImpl ?? execFileAsync;
+  const getAuthHeaders = deps.getAuthHeaders ?? (opts => loadCrmAuthHeaders(opts));
   if (ev?.type !== 'card.action.trigger') return;
-  if (!SELF_FEISHU_USER_ID || ev.operator_id !== SELF_FEISHU_USER_ID) {
+  if (!selfUserId || ev.operator_id !== selfUserId) {
     console.error(`[card-listener] Ignored unauthorized operator ${ev.operator_id}`);
     return;
   }
@@ -582,31 +587,46 @@ async function handleCardCallbackEvent(ev) {
   let finalStatus = null;
   try {
     if (val.op === 'approve_send' || val.op === 'approve_merge') {
-      const r = await fetch(`${GATEWAY}/api/crm/approve-and-send`, {
+      const internal = Object.hasOwn(val, 'expectedWorkItemId');
+      const parsedRev = typeof val.revision === 'string' && /^\d+$/.test(val.revision.trim())
+        ? Number(val.revision.trim()) : val.revision;
+      const body = internal
+        ? {
+            scenarioId: val.scenarioId,
+            revision: parsedRev,
+            snapshot: val.snapshot,
+            expectedWorkItemId: val.expectedWorkItemId,
+            messageId: ev.message_id,
+            operatorId: ev.operator_id,
+            mode: val.op === 'approve_send' ? 'send' : 'merge_only',
+            note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
+          }
+        : {
+            scenarioId: val.scenarioId,
+            revision: val.revision,
+            snapshot: val.snapshot,
+            dispatchId: val.dispatchId,
+            mode: val.op === 'approve_send' ? 'send' : 'merge_only',
+            note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
+          };
+      const r = await fetchImpl(`${gateway}/api/crm/approve-and-send`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...loadCrmAuthHeaders({ includeReviewer: true }),
+          ...getAuthHeaders({ includeReviewer: true }),
         },
-        body: JSON.stringify({
-          scenarioId: val.scenarioId,
-          revision: val.revision,
-          snapshot: val.snapshot,
-          dispatchId: val.dispatchId,
-          mode: val.op === 'approve_send' ? 'send' : 'merge_only',
-          note: 'Approved via Feishu Interactive Card 2.0 (two-person verified)',
-        }),
+        body: JSON.stringify(body),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
       finalStatus = 'approved';
       console.log(`[card-listener] Approved scenario ${val.scenarioId}:`, JSON.stringify(data));
     } else if (val.op === 'reject') {
-      const r = await fetch(`${GATEWAY}/api/crm/reject`, {
+      const r = await fetchImpl(`${gateway}/api/crm/reject`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...loadCrmAuthHeaders({ includeReviewer: true }),
+          ...getAuthHeaders({ includeReviewer: true }),
         },
         body: JSON.stringify({
           scenarioId: val.scenarioId,
@@ -627,7 +647,7 @@ async function handleCardCallbackEvent(ev) {
         { id: val.scenarioId, name: val.title || 'CRM 提案', revision: val.revision, stagedDispatch: null, stagedDeck: null },
         finalStatus,
       );
-      await execFileAsync(
+      await execFileImpl(
         'lark-cli',
         ['im', 'messages', 'patch', '--as', 'bot', '--params', JSON.stringify({ message_id: ev.message_id }), '--data', JSON.stringify({ content: JSON.stringify(updatedCard) })],
         { timeout: 20_000 },
