@@ -190,3 +190,29 @@ test('通讯记录读取超时只重试一次，后续 503 不再重放', async 
   assert.ok(limits.includes(120_000));
   assert.ok(limits.includes(270_000));
 });
+
+test('分页响应体超时只重读当前页，通讯扫描与 CRM 扫描分开', async t => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'mdn-body-timeout-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const attempts = [];
+  let finished = 0;
+  const fetcher = async (_url, { body }) => {
+    const { query } = JSON.parse(body);
+    if (query.type !== 'Organization') {
+      if (query.type === 'CommunicationIntake') assert.equal(finished, 1);
+      return Response.json({ items: [] });
+    }
+    attempts.push(query.cursor);
+    if (!query.cursor) return Response.json({ items: [live('Organization', 'org-acc_1')], nextCursor: 'c' });
+    if (attempts.length === 2) return {
+      ok: true, status: 200, async json() { throw new DOMException('body', 'TimeoutError'); },
+    };
+    finished++;
+    return Response.json({ items: [live('Organization', 'org-acc_2')] });
+  };
+  const report = await extractor.extractPipelineInputs({
+    token: 'synthetic', outputDir, fetcher, crmOnly: true, triggerPipelines: false,
+  });
+  assert.deepEqual(attempts, [undefined, 'c', 'c']);
+  assert.equal(report.files.crm_organizations.rows, 2);
+});

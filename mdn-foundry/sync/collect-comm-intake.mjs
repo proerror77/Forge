@@ -3597,19 +3597,37 @@ export async function readIntakeHealth(requestJson) {
   return data;
 }
 
+// 同一分页扫描共用截止时间，响应体读取超时与临时 HTTP 错误共享一次重试。
+export async function readIntakePage(read, budget) {
+  for (let attempt = 0; ; attempt++) {
+    budget.throwIfAborted();
+    const signal = AbortSignal.any([budget, AbortSignal.timeout(120_000)]);
+    try {
+      const result = await read(signal);
+      signal.throwIfAborted();
+      if (attempt || ![408, 429, 500, 502, 503, 504].includes(result.status)) return result;
+    } catch (error) {
+      budget.throwIfAborted();
+      // Node fetch may surface a body timeout as AbortError after receiving the headers.
+      if (attempt || (error?.name !== 'TimeoutError' && signal.reason?.name !== 'TimeoutError')) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 400));
+  }
+}
+
 function createLoopbackGatewayClient(gatewayOrigin, token) {
   const headers = {
     authorization: `Bearer ${token}`,
     'content-type': 'application/json',
   };
 
-  async function requestJson(path, body, timeoutMs = 20_000) {
+  async function requestJson(path, body, timeoutMs = 20_000, signal = AbortSignal.timeout(timeoutMs)) {
     const res = await fetch(`${gatewayOrigin}${path}`, {
       method: body === undefined ? 'GET' : 'POST',
       redirect: 'error',
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
     const text = await res.text();
     let data = null;
@@ -3623,26 +3641,18 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
 
   const health = () => readIntakeHealth(requestJson);
 
-  // Retries are confined to graph reads. Never retry an action on an ambiguous timeout.
-  async function readGraph(path, body) {
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const response = await requestJson(path, body, 120_000);
-        if (attempt || ![408, 429, 500, 502, 503, 504].includes(response.status)) return response;
-      } catch (error) {
-        if (attempt || error?.name !== 'TimeoutError') throw error;
-      }
-      await new Promise(resolve => setTimeout(resolve, 400));
-    }
+  function readGraph(path, body, budget = AbortSignal.timeout(270_000)) {
+    return readIntakePage(signal => requestJson(path, body, undefined, signal), budget);
   }
 
   async function queryAll(querySpec) {
+    const budget = AbortSignal.timeout(270_000);
     const items = [], cursors = new Set(), ids = new Set();
     let cursor;
     for (let page = 0; page < MAX_QUERY_PAGES; page += 1) {
       const { status, data } = await readGraph('/ontology/query', {
         query: { ...querySpec, limit: 100, cursor },
-      });
+      }, budget);
       if (status !== 200) {
         const err = new Error(`Gateway query ${querySpec.type} HTTP ${status}`);
         err.httpStatus = status;
