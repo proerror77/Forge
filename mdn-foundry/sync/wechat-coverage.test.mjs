@@ -441,3 +441,196 @@ test('共享快照只保留窗口内的独立正文，补读中断仍明确报�
   assert.equal(snapshot.channels.wechat[0].messages.length, 12);
   assert.doesNotMatch(readFileSync(cachePath, 'utf8'), /expired/);
 });
+
+const windowEnd = 1790000000;
+const windowOptions = {
+  nowIso: new Date(windowEnd * 1000).toISOString(),
+  startMs: (windowEnd - 3600) * 1000,
+};
+const samplePeer = { username: 'synthetic-peer', timestamp: windowEnd };
+const busyRows = n => Array.from({ length: n }, (_, index) => ({
+  timestamp: windowEnd - Math.floor(index / 3), local_id: index + 1, content: 'body-' + index,
+}));
+const pageSize = args => Number(args[args.indexOf('-n') + 1]);
+
+test('窗口内跨 100 条与同秒边界的历史完整保留，补页移动时按 ID 去重', async () => {
+  const rows = busyRows(1680);
+  const calls = [];
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => {
+      if (args.includes('sessions')) return { sessions: [samplePeer] };
+      const n = pageSize(args);
+      calls.push(n);
+      const shifted = [{ timestamp: windowEnd + 1, content: 'after capture' }, ...rows];
+      return { username: samplePeer.username, messages: (n === 100 ? rows : shifted).slice(0, n) };
+    },
+  });
+  assert.deepEqual(calls, [100, 400, 1600, 2000]);
+  assert.equal(result.items[0].messages.length, rows.length);
+  assert.equal(new Set(result.items[0].messages.map(m => m.id)).size, rows.length);
+  assert.equal(result.meta.stale, false);
+});
+
+test('补页失败、读取器忽略上限或返回其他会话时保留首批并标记缺口', async () => {
+  for (const readNext of [
+    () => { throw new Error('private failure'); },
+    () => ({ messages: busyRows(100) }),
+    () => ({ username: 'other', messages: busyRows(101) }),
+  ]) {
+    const result = await collectWechatChannel({
+      ...windowOptions,
+      execJson: async (_, args) => args.includes('sessions') ? { sessions: [samplePeer] }
+        : pageSize(args) === 100 ? { messages: busyRows(100) } : readNext(),
+    });
+    assert.equal(result.items[0].messages.length, 100);
+    assert.equal(result.meta.staleChatCount, 0);
+    assert.equal(result.meta.limitedChatCount, 1);
+    assert.equal(result.meta.limitDiagnostics[0].history, true);
+    assert.equal(result.meta.stale, true);
+    assert.doesNotMatch(JSON.stringify(result.meta), /synthetic-peer|private failure/);
+  }
+});
+
+test('批量补读超过旧版 400 条仍可进窗口，禁止把预览和窗口外消息当正文', async () => {
+  const rows = [...busyRows(559), { content: 'private', timestamp: windowEnd, previewOnly: true },
+    { content: 'private', timestamp: windowEnd - 3601 }];
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => args.includes('sessions') ? { sessions: [samplePeer] } : { messages: [] },
+    ftsFallback: {
+      querySessionBatch: async (_, { limit }) => [{ ok: true, used: true, messages: rows.slice(0, 4 * limit) }],
+    },
+  });
+  assert.equal(result.items[0].messages.length, 559);
+  assert.equal(result.meta.limitedChatCount, undefined);
+  assert.equal(result.meta.ignoredPreviews, 1);
+  assert.equal(result.meta.stale, true);
+});
+
+test('会话列表达到 200 条且未到窗口起点时继续读，无法扩展时保留不完整状态', async () => {
+  const page = Array.from({ length: 200 }, (_, j) =>
+    ({ username: 'gh_' + j, timestamp: windowEnd, chat_type: 'official_account' }));
+  for (const saturated of [true, false]) {
+    const result = await collectWechatChannel({
+      ...windowOptions,
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions: pageSize(args) === 200 || saturated ? page : [...page, samplePeer] }
+        : { messages: busyRows(1) },
+    });
+    assert.equal(result.items.length, saturated ? 0 : 1);
+    assert.equal(result.meta.stale, saturated);
+    assert.equal(Boolean(result.meta.sessionsLimited), saturated);
+  }
+});
+
+test('独立记录媒体、系统、最新文本缺口及底层读取异常，窗口外更新不造成假滞后', async () => {
+  const sessions = ['系统', '图片', '文本', '文本'].map((last_msg_type, j) =>
+    ({ username: 'synthetic-' + j, timestamp: windowEnd + Number(j === 3), last_msg_type }));
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    execJson: async (_, args) => args.includes('sessions') ? { sessions, meta: { source_errors: 1 } }
+      : { messages: [{ timestamp: windowEnd - 2, content: 'text' }] },
+  });
+  assert.deepEqual(result.meta.lagDiagnostics.map(d => d.tailKind), ['system', 'media', 'text']);
+  assert.equal(result.meta.newerSessionCount, 1);
+  assert.equal(result.meta.sourceErrors, 1);
+  assert.equal(result.meta.stale, true);
+});
+
+test('定时读取无法确认唯一缓存归属时不读补充正文，不能以昵称重试', async t => {
+  const calls = [];
+  let queried = false;
+  const result = await collectWechatChannel({
+    ...windowOptions,
+    env: { MDN_WX_BIN: '/runtime/wx-collector-daemon-only', MDN_WECHAT_FTS_CACHE_ONLY: '1', MDN_WECHAT_DAEMON_SEARCH: '1' },
+    ftsOptions: { cacheDir: temp(t) },
+    execJson: async (_, args) => {
+      if (args.includes('sessions')) return { sessions: [{ ...samplePeer, chat: 'alias' }] };
+      calls.push(args[2]);
+      throw new Error('unavailable');
+    },
+    ftsFallback: { querySessionBatch: async () => { queried = true; return [{ ok: true, messages: busyRows(1) }]; } },
+  });
+  assert.deepEqual(calls, [samplePeer.username]);
+  assert.equal(queried, false);
+  assert.equal(result.meta.ftsFailureCount, 1);
+  assert.deepEqual(result.items, []);
+});
+
+test('默认采集保留 296 和 554 条个人消息，另 94 条混合消息只计数，不能进入共享或 Company', async t => {
+  const dir = temp(t);
+  const overridesPath = join(dir, 'overrides.json');
+  const cachePath = join(dir, 'cache.json');
+  const counts = { one: 296, two: 554, isolated_peer: 94 };
+  const sessions = Object.keys(counts).map(username => ({
+    username, chat: username === 'isolated_peer' ? 'isolated_nickname' : username,
+    timestamp: windowEnd, chat_type: 'private',
+  }));
+  writeFileSync(overridesPath, JSON.stringify({
+    'wx:one': { wechatScope: 'personal' }, 'wx:two': { wechatScope: 'personal' },
+    'wx:isolated_peer': { wechatScope: 'mixed' },
+  }));
+  mockGateway(t);
+  const options = {
+    mode: 'dry-run', token: 'synthetic', classifier: 'rules', channels: ['wechat'],
+    windowHours: 72, now: new Date(windowEnd * 1000), busLockPath: join(dir, 'lock'),
+    unifiedCachePath: cachePath, overridesPath, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_, args) => args.includes('sessions')
+        ? { sessions, meta: { unknown_shards: ['message/message_1.db'] } }
+        : { messages: [] },
+      ftsFallback: { querySessionBatch: async (requests, { limit }) => requests.map(({ sessionUsername }) => {
+        const isolated = sessionUsername === 'isolated_peer';
+        const rows = busyRows(counts[sessionUsername]).map(row => ({
+          ...row, content: (isolated ? 'isolated_content_' : '') + row.content,
+          timestamp: row.timestamp - (isolated ? 600 : 0),
+        }));
+        return { ok: true, used: true, messages: rows.slice(0, limit * 4) };
+      }) },
+    },
+  };
+  const report = await collectAndIngest(options);
+  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath });
+  assert.deepEqual(snapshot.channels.wechat.map(c => c.messages.length), [296, 554]);
+  assert.equal(report.plannedCount, 0);
+  assert.deepEqual(snapshot.companyRoutedRawKeys, {});
+  const expected = { raw: 944, previews: 0, mixedHeld: 94, personalOnly: 850, other: 0, beyond100: 650, published: 850 };
+  assert.deepEqual(report.channelMeta.wechat.messageCounts, expected);
+  assert.deepEqual(snapshot.channelMeta.wechat.messageCounts, expected);
+  assert.equal(snapshot.channelMeta.wechat.staleChatCount, 1);
+  const output = JSON.stringify([snapshot, report]);
+  assert.doesNotMatch(output, /isolated_peer|isolated_nickname|isolated_content/);
+  assert.ok(!output.includes(makePeerFingerprint('wechat', 'wx:isolated_peer')));
+
+  // A successful read followed by a failed atomic snapshot must report zero published rows.
+  const failed = await collectAndIngest({ ...options, unifiedCachePath: join(cachePath, 'not-a-dir') });
+  assert.equal(failed.unifiedBusSnapshot, null);
+  assert.deepEqual(failed.channelMeta.wechat.messageCounts, { ...expected, published: 0, beyond100: 0 });
+});
+
+test('计数区分摘要占位和普通消息，混合会话读取失败时告警不泄露身份', async t => {
+  const dir = temp(t);
+  const overridesPath = join(dir, 'overrides.json');
+  writeFileSync(overridesPath, JSON.stringify({ 'wx:isolated_peer': { wechatScope: 'mixed' } }));
+  mockGateway(t);
+  const report = await collectAndIngest({
+    mode: 'dry-run', token: 'synthetic', classifier: 'rules', channels: ['wechat'],
+    now: new Date(windowEnd * 1000), busLockPath: join(dir, 'lock'),
+    unifiedCachePath: join(dir, 'cache.json'), overridesPath, knownContactsPath: null,
+    wechatCollectorOptions: {
+      execJson: async (_, args) => {
+        if (args.includes('sessions')) return { sessions: [
+          { username: 'isolated_peer', chat: 'isolated_nickname', timestamp: windowEnd, summary: 'isolated_preview' },
+          samplePeer,
+        ] };
+        if (args[2] === 'isolated_peer') throw new Error('unavailable');
+        return { messages: busyRows(1) };
+      },
+      ftsFallback: { querySessionBatch: async requests => requests.map(() => ({ ok: true, messages: [] })) },
+    },
+  });
+  assert.deepEqual(report.channelMeta.wechat.messageCounts,
+    { raw: 2, previews: 1, mixedHeld: 0, personalOnly: 0, other: 1, beyond100: 0, published: 1 });
+  assert.doesNotMatch(JSON.stringify(report) + readFileSync(join(dir, 'cache.json'), 'utf8'), /isolated_/);
+});

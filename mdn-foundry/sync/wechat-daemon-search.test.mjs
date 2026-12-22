@@ -24,15 +24,16 @@ function fixture(t) {
   db.close();
   const env = { MDN_WECHAT_DAEMON_SEARCH: '1', MDN_WECHAT_FTS_CACHE_ONLY: '1', MDN_WX_BIN: '/runtime/wx-collector-daemon-only' };
   const calls = [];
-  async function run({ history = [], cache = [], search = { meta, results: [row] }, user = 'peer', ...options } = {}) {
+  async function run({ history = [], cache = [], search = { meta, results: [row] }, user = 'peer', lastType, ...options } = {}) {
     return collectWechatChannel({
       startMs: (ts - 3600) * 1000, nowIso: new Date(ts * 1000).toISOString(), env,
       ftsOptions: { cacheDir, driver: 'node:sqlite' },
       ftsFallback: { querySessionBatch: async () => [{ ok: true, used: true, messages: cache }] },
       execJson: async (_cmd, args) => {
-        if (args.includes('sessions')) return { sessions: [{ username: user, timestamp: ts, chat: 'Peer', summary: 'preview' }] };
+        if (args.includes('sessions')) return { sessions: [{ username: user, timestamp: ts, chat: 'Peer', summary: 'preview', last_msg_type: lastType }] };
         if (args.includes('history')) return { messages: history };
         calls.push(args);
+        if (typeof search === 'function') return search();
         if (search instanceof Error) throw search;
         return search;
       },
@@ -217,4 +218,218 @@ test('a sessions error with an empty list is never a successful empty channel', 
   const { run } = fixture(t);
   await assert.rejects(run({ execJson: async () => ({ sessions: [], error: 'unavailable' }) }),
     /wx sessions/);
+});
+
+test('a transient whole-batch cache failure gets one read-only retry with the same unique owner', async t => {
+  const { run, calls } = fixture(t);
+  for (const recover of [true, false]) {
+    let reads = 0;
+    const result = await run({
+      ftsFallback: {
+        querySessionBatch: async () => ++reads === 2 && recover
+          ? [{ ok: true, used: true, messages: [row] }]
+          : [{ ok: false, reason: 'fts_session_query_failed', error: 'private diagnostic' }],
+      },
+    });
+    assert.equal(reads, 2);
+    assert.equal(result.meta.retriedCache, true);
+    assert.equal(result.meta.ftsFailureCount, recover ? 0 : 1);
+    assert.equal(calls.length, recover ? 0 : 1);
+    assert.doesNotMatch(JSON.stringify(result.meta), /private diagnostic/);
+  }
+});
+
+const personal = { 'wx:peer': { wechatScope: 'personal' } };
+
+test('personal DM cross-checks a complete tail and traces interior index and search gaps without bodies', async t => {
+  const { run, calls } = fixture(t);
+  const history = [{ ...row, timestamp: ts - 6, content: 'first', server_id: 1 }, { ...row, server_id: 2 }];
+  const cache = [{ ...row, id: 'fts:1', timestamp: ts - 5, content: 'index-only' },
+    { ...row, id: 'fts:2', timestamp: ts - 4, content: 'preview', previewOnly: true }];
+  const search = { meta: { source: 'message_fts' }, results: [
+    { ...row, timestamp: ts - 3, content: 'search-only' },
+    { ...row, timestamp: ts - 2, content: 'ambiguous', sender: 'Shared' },
+    { ...row, username: 'other', timestamp: ts - 1, content: 'wrong-chat' }, row,
+  ] };
+  const trace = [];
+  const options = { history, cache, search, overrides: personal, onWechatTrace: event => trace.push(event) };
+  const result = await run(options);
+  assert.equal(calls.length, 1);
+  assert.equal(result.meta.expansionCalls, 1);
+  assert.equal(result.meta.daemonSearch.recoveredMessages, 1);
+  assert.deepEqual(result.items[0].messages.map(m => m.text), ['first', 'index-only', 'search-only', 'latest']);
+  assert.equal(result.items[0].messages.at(-1).id, 'wx-srv:2');
+  const at = delay => trace.filter(e => e.atMs === (ts - delay) * 1000);
+  assert.deepEqual(at(5).map(e => e.stage), ['index', 'indexAccepted', 'merged', 'final']);
+  assert.deepEqual(at(4).map(e => e.stage), ['index']);
+  assert.deepEqual(at(3).map(e => e.stage), ['search', 'searchAccepted', 'merged', 'final']);
+  assert.deepEqual(at(2).map(e => e.stage), ['search']);
+  assert.deepEqual(at(1), []);
+  assert.deepEqual(at(0).map(e => e.stage), ['history', 'search', 'searchAccepted', 'merged', 'final']);
+  assert.equal(new Set(at(0).map(e => e.fingerprint)).size, 1);
+  for (const event of trace) {
+    assert.match(event.fingerprint, /^[0-9a-f]{64}$/);
+    assert.deepEqual(Object.keys(event).sort(), ['atMs', 'fingerprint', 'stage']);
+  }
+  assert.ok(!JSON.stringify(result.meta).includes(trace[0].fingerprint));
+  assert.deepEqual((await run(options)).items, result.items);
+});
+
+test('personal overlap is one-to-one and preserves adjacent and opposite-direction replies', async t => {
+  const { run } = fixture(t);
+  const first = { ...row, timestamp: ts - 3, content: 'OK' };
+  const history = [{ ...first, server_id: 10 }, { ...row, server_id: 12 }];
+  const cache = [{ ...first, id: 'fts:1' }, { ...first, id: 'fts:2' },
+    { ...first, timestamp: ts - 2, id: 'fts:3' }, { ...first, timestamp: ts - 2, id: 'fts:4', is_self: true }];
+  const reply = { ...first, timestamp: ts - 1 };
+  const search = { meta, results: [reply, reply, { ...reply, sender: 'Self' }, first, row] };
+  const options = { history, cache, search, overrides: personal };
+  const result = await run(options);
+  const messages = result.items[0].messages;
+  assert.deepEqual(messages.slice(0, 4).map(m => m.id).sort(), ['fts:2', 'fts:3', 'fts:4', 'wx-srv:10']);
+  assert.equal(messages.length, 7);
+  assert.deepEqual(messages.slice(4, 6).map(m => m.direction).sort(), ['inbound', 'outbound']);
+  assert.equal(result.meta.daemonSearch.recoveredMessages, 2);
+  assert.deepEqual((await run({ ...options, cache: [...cache].reverse() })).items, result.items);
+});
+
+test('no proactive search for mixed, group or unverifiable owner, no trace for mixed chats', async t => {
+  const { run, calls, cacheDir } = fixture(t);
+  const trace = [];
+  await run({ history: [row], overrides: { 'wx:peer': { wechatScope: 'mixed' } }, onWechatTrace: e => trace.push(e) });
+  assert.deepEqual(trace, []);
+  const user = 'group@chatroom';
+  await run({ history: [{ ...row, username: user }], user, overrides: { ['wx:' + user]: { wechatScope: 'personal' } } });
+  const other = join(cacheDir, 'other', 'db_storage', 'message');
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'message_fts.db'), '');
+  const result = await run({ history: [row], overrides: personal, cache: [{ ...row, timestamp: ts - 1 }] });
+  assert.deepEqual(calls, []);
+  assert.equal(result.items[0].messages.length, 1);
+  assert.equal(result.meta.stale, true);
+});
+
+test('personal search preserves one indexed app-message separator and deduplicates the cache', async t => {
+  const { run } = fixture(t);
+  const title = { ...row, type_code: 49, type_id: 'appmsg', content: '行程\u0008', timestamp: ts - 3 };
+  const detail = { ...title, content: '文档\u0008摘要\n第二行', timestamp: ts - 1, sender: 'Self' };
+  const options = { overrides: personal, history: [row], search: { meta, results: [detail, title] } };
+  const trace = [];
+  const recovered = await run({ ...options, onWechatTrace: e => trace.push(e) });
+  assert.deepEqual(recovered.items[0].messages.map(m => m.text), [title.content, detail.content, 'latest']);
+  assert.deepEqual(recovered.items[0].messages.map(m => m.direction), ['inbound', 'outbound', 'inbound']);
+  assert.equal(trace.filter(e => e.stage === 'searchAccepted').length, 2);
+  const cache = [{ ...title, id: 'fts:1', direction: 'inbound' }, { ...detail, id: 'fts:2', is_self: true }];
+  const both = await run({ ...options, cache });
+  assert.deepEqual(both.items[0].messages.map(m => m.text), [title.content, detail.content, 'latest']);
+  assert.deepEqual(both.items[0].messages.slice(0, 2).map(m => m.id), ['fts:1', 'fts:2']);
+  assert.equal(both.meta.daemonSearch.recoveredMessages, 0);
+});
+
+test('personal search rejects serialized app-message fields and payloads split across the separator', async t => {
+  const { run } = fixture(t);
+  const bad = [
+    '\u0008detail', '   \u0008detail', 'title\u0008\u0008', 'a\u0008b\u0008c',
+    'title\u0008<msg>bad</msg>', 'title\u0008 {"raw":1}', 'title\u0008 [{"raw":1}]',
+    'title\u0008data:text/plain,raw', 'title\u0008a\u0001b', 'title\u0008\ufffd', 'title\u0008\u000b',
+    'title\u0008a\u007fb', 'title\u0008&lt;msg&gt;', 'title\u0008' + 'a'.repeat(160),
+    'da\u0008ta:text/plain,raw', '&l\u0008t;msg&gt;', '<ms\u0008g>', 'a'.repeat(80) + '\u0008' + 'a'.repeat(80),
+  ];
+  const results = bad.map(content => ({ ...row, type_code: 49, type_id: 'appmsg', content }));
+  results.push({ ...row, type_code: 49, type_id: 'card', content: 'title\u0008detail' });
+  const result = await run({ overrides: personal, search: { meta, results: [...results, row] } });
+  assert.deepEqual(result.items[0].messages.map(m => m.text), ['latest']);
+});
+
+test('app-message separator stays rejected outside an explicitly personal direct chat', async t => {
+  const { run, calls } = fixture(t);
+  for (const [user, scope] of [['peer', 'mixed'], ['peer', null], ['room@chatroom', 'personal']]) {
+    const base = { ...row, username: user };
+    const results = [base, { ...base, type_code: 49, type_id: 'appmsg', content: 'title\u0008detail' }];
+    const overrides = scope ? { ['wx:' + user]: { wechatScope: scope } } : {};
+    const result = await run({ user, overrides, search: { meta, results } });
+    assert.deepEqual(result.items[0].messages.map(m => m.text), ['latest']);
+  }
+  assert.equal(calls.length, 3);
+});
+
+test('late personal text is recovered once without crowding out the first page or duplicating replies', async t => {
+  const { run, calls } = fixture(t);
+  const burst = Array.from({ length: 38 }, (_, i) => ({
+    ...row, timestamp: ts - i - 1, content: 'burst-' + i,
+  }));
+  const trace = [];
+  const result = await run({
+    overrides: personal, lastType: 'text', onWechatTrace: event => trace.push(event),
+    search: () => ({ meta, results: calls.length === 1 ? burst : [
+      { ...row, username: 'other', content: 'foreign' }, { ...row, sender: 'Shared' },
+      { ...row, session_username: 'other', content: 'conflicting' },
+      row, ...burst.slice(0, 9),
+    ] }),
+  });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(result.meta.expansionCalls, 1);
+  assert.equal(result.meta.daemonSearch.tailRetries, 1);
+  assert.equal(result.meta.daemonSearch.tailCaughtUp, 1);
+  assert.equal(result.meta.daemonSearch.recoveredThreads, 1);
+  assert.equal(result.meta.daemonSearch.recoveredMessages, 39);
+  assert.equal(result.meta.staleChatCount, 0);
+  assert.deepEqual(result.meta.unknownShards, [shard]);
+  assert.deepEqual(result.items[0].messages.map(m => m.text), [...burst].reverse().map(b => b.content).concat('latest'));
+  assert.deepEqual(trace.filter(x => x.atMs === ts * 1000).map(x => x.stage),
+    ['searchRetry', 'searchRetry', 'searchRetryAccepted', 'merged', 'final']);
+});
+
+test('failed or still lagging second search keeps accepted bodies and records the unresolved gap', async t => {
+  const { run, calls } = fixture(t);
+  for (const fail of [true, false]) {
+    calls.length = 0;
+    const result = await run({
+      overrides: personal, lastType: '文字',
+      search: () => {
+        if (calls.length > 1 && fail) throw new Error('private error');
+        return { meta, results: [{ ...row, timestamp: ts - 5 }] };
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(result.meta.daemonSearch.tailRetries, 1);
+    assert.equal(result.meta.daemonSearch.tailCaughtUp, undefined);
+    assert.equal(result.meta.daemonSearch.failed, Number(fail));
+    assert.equal(result.meta.daemonSearch.recoveredMessages, 1);
+    assert.equal(result.meta.lagDiagnostics[0].lagSeconds, 5);
+    assert.equal(result.meta.staleChatCount, 1);
+    assert.deepEqual(result.items[0].messages.map(m => m.text), ['latest']);
+    assert.doesNotMatch(JSON.stringify(result.meta), /private error/);
+  }
+});
+
+test('late text recheck requires a successful scoped first read and the same verified owner', async t => {
+  const { run, calls, cacheDir } = fixture(t);
+  for (const changes of [
+    { lastType: 'image' }, { lastType: '系统' }, { lastType: undefined }, { overrides: {} },
+    { overrides: { 'wx:peer': { wechatScope: 'mixed' } } },
+    { user: 'g@chatroom', overrides: { 'wx:g@chatroom': { wechatScope: 'personal' } } },
+    { search: new Error('unavailable') }, { search: { meta: { ...meta, status: 'partial' }, results: [] } },
+    { search: { meta, results: [row] } },
+  ]) {
+    calls.length = 0;
+    const result = await run({ overrides: personal, lastType: '文本', search: { meta, results: [] }, ...changes });
+    assert.equal(calls.length, 1);
+    assert.equal(result.meta.daemonSearch.tailRetries, undefined);
+  }
+  calls.length = 0;
+  const result = await run({
+    overrides: personal, lastType: '文本',
+    search: () => {
+      const other = join(cacheDir, 'other', 'db_storage', 'message');
+      mkdirSync(other, { recursive: true });
+      writeFileSync(join(other, 'message_fts.db'), '');
+      return { meta, results: [{ ...row, timestamp: ts - 10 }] };
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(result.meta.daemonSearch.failed, 1);
+  assert.equal(result.meta.daemonSearch.tailRetries, undefined);
+  assert.equal(result.meta.staleChatCount, 1);
 });

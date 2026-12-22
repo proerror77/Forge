@@ -2905,29 +2905,58 @@ async function listTasks({ includeClosed = false } = {}, { objects }) {
   const filtered = includeClosed
     ? rows
     : rows.filter(r => Boolean(r.properties.isOpen) && !TASK_TERMINAL.has(r.properties.status));
-  const items = await Promise.all(
-    filtered.map(async r => {
-      const [comms, prepEvent, blocks, matter, evidence, decisions] = await Promise.all([
-        objects.follow(r.ref, 'supportedCommitments'),
-        objects.follow(r.ref, 'preparedEvent'),
-        objects.follow(r.ref, 'scheduledBlocks'),
-        objects.follow(r.ref, 'matter'),
-        objects.follow(r.ref, 'evidence'),
-        objects.follow(r.ref, 'originDecision'),
-      ]);
-      return {
-        ...r.properties,
-        revision: r.revision,
-        ref: r.ref,
-        matterTitle: matter[0]?.properties.title ?? null,
-        evidenceIds: evidence.map(e => e.ref.id),
-        originDecisionId: decisions[0]?.ref.id ?? null,
-        preparedEventId: prepEvent[0]?.ref.id ?? null,
-        supportedCommitmentIds: comms.map(c => c.ref.id),
-        scheduledWindows: blocks.map(b => b.properties.window),
-      };
-    }),
-  );
+  if (!filtered.length) return { count: 0, items: [] };
+
+  const refs = filtered.map(r => r.ref);
+  const batch = typeof objects.followBatch === 'function';
+  const scopes = batch ? objects.readScopesForTypes(['Task']) : [];
+  const sourceOwners = new Map();
+  if (scopes.length > 1) {
+    // 多个可读范围可有同 ID 的 Task。按 queryAll 的可见性优先级确认每个来源，
+    // 防止批量扩展将个人任务和被其遮蔽的共享任务归到一起。
+    const remaining = new Set(refs.map(ref => ref.id));
+    for (const scope of scopes) {
+      const scoped = objects.withAllowedScopes([scope]);
+      const visible = await scoped.queryAmong({ type: 'Task' }, [...remaining]);
+      for (const { ref } of visible) {
+        if (remaining.delete(ref.id)) sourceOwners.set(ref.id, scope);
+      }
+      if (!remaining.size) break;
+    }
+    if (remaining.size) throw new Error('任务来源已变更，请重新查询');
+  }
+  async function related(link) {
+    if (!batch) return Promise.all(refs.map(ref => objects.follow(ref, link)));
+    const { bySource, truncated } = await objects.followBatch(
+      refs, link, 'Task', 'Task', sourceOwners.size ? { sourcesVerified: true, sourceOwners } : {},
+    );
+    if (truncated) throw new Error('任务关联结果被截断：' + link);
+    return refs.map(ref => {
+      const targets = bySource.get(ref.id);
+      if (!Array.isArray(targets)) throw new Error('任务关联缺少来源：' + link);
+      return targets;
+    });
+  }
+
+  const [comms, prepEvent, blocks, matter, evidence, decisions] = await Promise.all([
+    related('supportedCommitments'),
+    related('preparedEvent'),
+    related('scheduledBlocks'),
+    related('matter'),
+    related('evidence'),
+    related('originDecision'),
+  ]);
+  const items = filtered.map((r, i) => ({
+    ...r.properties,
+    revision: r.revision,
+    ref: r.ref,
+    matterTitle: matter[i][0]?.properties.title ?? null,
+    evidenceIds: evidence[i].map(e => e.ref.id),
+    originDecisionId: decisions[i][0]?.ref.id ?? null,
+    preparedEventId: prepEvent[i][0]?.ref.id ?? null,
+    supportedCommitmentIds: comms[i].map(c => c.ref.id),
+    scheduledWindows: blocks[i].map(b => b.properties.window),
+  }));
   return { count: items.length, items };
 }
 
