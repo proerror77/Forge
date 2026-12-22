@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   collectWeChatChannel, buildPipelineIngestionRows, buildPersonalWechatSyncReceipt, callLlmExtractor,
 } from './sync-personal-life.mjs';
-import { confirmedWindow } from './wechat-window.mjs';
+import { confirmedWindow, readScopedSessions } from './wechat-window.mjs';
 
 const nowMs = Date.parse('2026-12-20T13:30:00+08:00');
 const iso = offset => new Date(nowMs + offset * 1000).toISOString();
@@ -372,4 +372,52 @@ test('serialized history previews cannot enter ingestion either directly or as d
   const normal = rows(data);
   assert.equal(normal.interactions.length, 1);
   assert.doesNotMatch(normal.interactions[0].summary, /body--60/);
+});
+
+test('readScopedSessions expands unfiltered session pages past 200 before restricting to routed peers', async () => {
+  const startMs = nowMs - 7 * 86400_000;
+  const recentTs = Math.floor((nowMs - 3600_000) / 1000);
+  const allSessions = Array.from({ length: 240 }, (_, i) => ({
+    username: i === 205 ? 'routed-late-peer' : `other-peer-${i}`,
+    timestamp: recentTs - i,
+  }));
+  const requestedLimits = [];
+  const res = await readScopedSessions({
+    cmd: 'wx-adapter',
+    args: ['--with-meta', 'sessions', '-n', '200', '--json'],
+    allowed: new Set(['routed-late-peer']),
+    startMs,
+    deadline: Date.now() + 30_000,
+    runCommand: async (_cmd, args) => {
+      const limit = Number(args[args.indexOf('-n') + 1]);
+      requestedLimits.push(limit);
+      return {
+        stdout: JSON.stringify({ meta: { status: 'ok' }, sessions: allSessions.slice(0, limit) }),
+        stderr: '',
+      };
+    },
+  });
+  assert.deepEqual(requestedLimits, [200, 400]);
+  assert.deepEqual(res.parsed.sessions.map(s => s.username), ['routed-late-peer']);
+  assert.equal(res.parsed.meta?.status, 'ok');
+
+  // Truncation at maxSessions with missing routed peer marks meta partial (fail-closed)
+  const capped = await readScopedSessions({
+    cmd: 'wx-adapter',
+    args: ['--with-meta', 'sessions', '-n', '200', '--json'],
+    allowed: new Set(['missing-deep-peer']),
+    startMs,
+    deadline: Date.now() + 30_000,
+    maxSessions: 200,
+    runCommand: async (_cmd, args) => {
+      const limit = Number(args[args.indexOf('-n') + 1]);
+      return {
+        stdout: JSON.stringify({ meta: { status: 'ok' }, sessions: allSessions.slice(0, limit) }),
+        stderr: '',
+      };
+    },
+  });
+  assert.deepEqual(capped.parsed.sessions, []);
+  assert.equal(capped.parsed.meta?.status, 'partial');
+  assert.ok(capped.parsed.meta?.source_errors >= 1);
 });
