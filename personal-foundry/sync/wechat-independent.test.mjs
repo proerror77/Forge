@@ -139,6 +139,9 @@ test('对方个人出行、工作、转述、撤销和无关问句不能支持�
 test('义务需要可执行对象，未决、反悔、转述和工作不成为决定或任务；明确的本人停做决定允许入队', async () => {
   for (const [kind, cue, quote] of [
     ['tasks', 'obligation', '我需要休息'], ['tasks', 'obligation', '我不需要买票'],
+    ['tasks', 'obligation', "I don't need to renew my passport"],
+    ['commitments', 'promise', "I won't send you the book"],
+    ['commitments', 'promise', '我没有答应给你寄书'],
     ['tasks', 'obligation', '我需要给客户寄东西'], ['decisions', 'choice', '我还没决定买不买票'],
     ['decisions', 'choice', '我决定去旅行但后来取消了'], ['decisions', 'choice', '我决定采用方案甲,但我已经放弃了'],
     ['decisions', 'choice', '我决定采用方案甲,但现在不想用了'], ['decisions', 'choice', '我决定和客户签合同'],
@@ -267,6 +270,30 @@ test('二审保留口语承诺与将来启动计划，拦截同段后续撤回�
     },
   );
   assert.deepEqual(peerSoloAck.review, []);
+
+  // 4c. Withdrawal included inside sourceNos of a Pass-1 proposal must still
+  //     cancel rescue when checking lines after the selected anchor.
+  const withdrawnInSourceNos = await fixture(
+    [dm('b', '甲: 你明天下午来我家打球', '我: 好的', '甲: 算了不用了')],
+    [],
+    {
+      ...primary(3),
+      audit: [[1, '事实', '邀约'], [2, '闲聊', '同意'], [3, '事实', '撤回']],
+      events: [{ key: 'e1', operation: 'schedule', evidenceId: 'b', sourceNos: [1, 2, 3] }],
+    },
+  );
+  assert.deepEqual(withdrawnInSourceNos.review, []);
+
+  const withdrawnCommitInSourceNos = await fixture(
+    [dm('b', '我: 那我寄给你。', '甲: 算了不用了')],
+    [],
+    {
+      ...primary(2),
+      audit: [[1, '事实', '承诺'], [2, '事实', '撤回']],
+      commitments: [{ key: 'c1', direction: 'by_self', evidenceId: 'b', sourceNos: [1, 2] }],
+    },
+  );
+  assert.deepEqual(withdrawnCommitInSourceNos.review, []);
   // 5. Structural-only second pass accepts unseen everyday Chinese without verb whitelists,
   //    accepts just-booked future events ("刚刚约了..."), and rejects conditional/laughter banter.
   const plan = await fixture(

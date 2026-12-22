@@ -4482,17 +4482,22 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
             THIRD_PARTY.test(r.text) || SHARED.test(r.text) || OMISSION_CONDITIONAL.test(r.text) ||
             OMISSION_LAUGHTER.test(r.text))) continue;
         if (rows.some((r, idx) => idx > 0 && !closeSameDay(rows[0], r))) continue;
-        const tailIdx = metas.at(-1).index;
-        const laterRows = obs.transcript.split('\n').map((_, idx) => metas[0].rows[idx])
-          .filter((r, idx) => r && idx > tailIdx && idx - tailIdx <= 6 && closeSameDay(rows.at(-1), r));
-        if (isWithdrawnByLater({ ...rows.at(-1), text: rows.map(r => r.text).join(' ') }, laterRows)) continue;
+        const withdrawnAfter = anchor => {
+          const anchorMeta = metas.find(m => m.eligible === anchor);
+          if (!anchorMeta) return true;
+          const anchorIdx = anchorMeta.index;
+          const afterRows = obs.transcript.split('\n').map((_, idx) => metas[0].rows[idx])
+            .filter((r, idx) => r && idx > anchorIdx && idx - anchorIdx <= 6 && closeSameDay(anchor, r));
+          const subjectText = rows.filter(r => r.n <= anchor.n).map(r => r.text).join(' ');
+          return isWithdrawnByLater({ ...anchor, text: subjectText }, afterRows);
+        };
 
         if (kind === 'commitments') {
           const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !UNSETTLED.test(r.text) &&
-            !REQUEST.test(r.text) && !NEGATED.test(r.text) && !CANCEL.test(r.text) &&
-            !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text) &&
+            !REQUEST.test(r.text) && !NEGATED.test(r.text) && !OMISSION_NEGATED.test(r.text) &&
+            !CANCEL.test(r.text) && !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text) &&
             (PROMISED.test(r.text) || isSpokenCommitment(r.text)));
-          if (anchor) {
+          if (anchor && !withdrawnAfter(anchor)) {
             review.push({ kind: 'commitments', reason: 'unclear_delivery', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
             covered.add(anchor.n);
           }
@@ -4500,7 +4505,7 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
           const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !UNSETTLED.test(r.text) &&
             !REQUEST.test(r.text) && !FINISHED.test(r.text) && !/昨天|\byesterday\b/i.test(r.text) &&
             DECIDED.test(r.text) && !DECISION_UNDECIDED.test(r.text) && !DECISION_REVERSED.test(r.text));
-          if (anchor) {
+          if (anchor && !withdrawnAfter(anchor)) {
             review.push({ kind: 'decisions', reason: 'unconfirmed_choice', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
             covered.add(anchor.n);
           }
@@ -4508,15 +4513,15 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
           if (item.operation === 'cancel' || item.operation === 'reschedule') continue;
           const selfRows = rows.filter(r => r.self);
           if (!selfRows.length) continue;
-          if (selfRows.some(r => NEGATED.test(r.text) || CANCEL.test(r.text) ||
+          if (selfRows.some(r => NEGATED.test(r.text) || OMISSION_NEGATED.test(r.text) || CANCEL.test(r.text) ||
               OMISSION_CANCELLED.test(r.text) || FINISHED.test(r.text))) continue;
           // Gather cited lines plus up to 2 preceding same-exchange lines so a
           // short self confirmation ("是的") inherits the booking & time context.
           const firstIdx = metas[0].index;
           const validEventCtx = r => r && !WORK_OR_QUOTED.test(r.text) && !OMISSION_WORK_OR_QUOTE.test(r.text) &&
             !THIRD_PARTY.test(r.text) && !SHARED.test(r.text) && !OMISSION_CONDITIONAL.test(r.text) &&
-            !OMISSION_LAUGHTER.test(r.text) && !NEGATED.test(r.text) && !CANCEL.test(r.text) &&
-            !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text);
+            !OMISSION_LAUGHTER.test(r.text) && !NEGATED.test(r.text) && !OMISSION_NEGATED.test(r.text) &&
+            !CANCEL.test(r.text) && !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text);
           const contextRows = [
             ...metas[0].rows.slice(Math.max(0, firstIdx - 2), firstIdx).filter(r => closeSameDay(r, rows[0]) && validEventCtx(r)),
             ...rows.filter(validEventCtx),
@@ -4529,8 +4534,10 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
             (MULTI_BUBBLE_ACTIVITY.test(r.text) || REVIEW_VISIT.test(r.text) || MULTI_BUBBLE_CONFIRM.test(r.text)));
           if (hasTime && hasPersonalActivity && selfEngaged) {
             const anchor = selfRows.find(r => !MULTI_BUBBLE_CONFIRM.test(r.text)) ?? selfRows[0];
-            review.push({ kind: 'events', reason: 'tentative_time', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
-            covered.add(anchor.n);
+            if (!withdrawnAfter(anchor)) {
+              review.push({ kind: 'events', reason: 'tentative_time', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
+              covered.add(anchor.n);
+            }
           }
         }
       }
@@ -4611,7 +4618,7 @@ const OMISSION_CONDITIONAL = /(?:如果|假如|要是|的话|的話|\bif\b)/i;
 const OMISSION_LAUGHTER = /哈哈+|笑死|\blol\b|\bhaha/i;
 const OMISSION_WORK_OR_QUOTE = /(?:朋友|家人|同事|[爸妈媽])[说說]|[说說][:：]|[转轉][发發]|[“”「」"]|工作|公司|[会會][议議]|[开開][会會]|同事|[业業][务務]|[客用][户戶]|[项項]目|合同|\b(?:business|meeting|client|work)\b/iu;
 const OMISSION_CANCELLED = /(?:取消|算了|撤回|否[决決]|不必|无需|無需|\b(?:cancelled|canceled|never mind)\b)/iu;
-const OMISSION_NEGATED = /(?:(?<!需)不需要|(?<!用)不用|不必|无需|無需|(?<!要)不要|(?<!能)不能|(?<!会|會)不会|(?<!会|會)不會|(?<!想)不想|不再|(?<!有)(?:没有|沒有)去|不去|不[来來]|不[约約]|不方便|[别別]再|[别別]去|\b(?:not|never)\b)/iu;
+const OMISSION_NEGATED = /(?:(?<!需)不需要|(?<!用)不用|不必|无需|無需|(?<!要)不要|(?<!能)不能|(?<!会|會)不会|(?<!会|會)不會|(?<!想)不想|不再|不打算|不确定|不確定|并未|並未|[还還][没沒]|(?<!有)(?:没有|沒有)|未(?:定|[确確][认認]|[决決]定)|不去|不[来來]|不[约約]|不方便|[别別]再|[别別]去|\b(?:not|never|no longer|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t|can['’]t|cannot|couldn['’]t|shouldn['’]t|haven['’]t|hasn['’]t|isn['’]t|aren['’]t)\b)/iu;
 const OMISSION_PEER_INVOLVES_SELF = /(?:你|您|我[们們]|咱[们們]|一起|一[块塊]|[来來][访訪]|拜[访訪]|[见見]面|碰[头頭]|我家|[你您]家|[过過][来來]|陪你|找你|看你|接你|送你|\b(?:you|we|us|our|together|visit|come over|meet)\b)/iu;
 const OMISSION_BARE_TIME = /^(?:那|改到|大概|大[约約]|可能|[预預][计計]|差不多)?(?:今天|明天|今晚|明[早晚]|早上|上午|中午|下午|傍晚|晚上)?(?:[一二三四五六七八九十两兩\d]{1,3}[点點时時]半?|\d{1,2}:\d\d|\b\d{1,2}\s*[ap]m\b)(?:左右|前后|前後|吧|行[吗嗎]|可以[吗嗎]|行|可以|好|到)?[?？。.!！\s]*$/iu;
 const OMISSION_BARE_REST = /^(?:我(?:很|好|有点|有點|真|太)?(?:累|困|饿|餓|渴|痛)|我(?:需要|想|要|得)(?:休息|睡觉|睡[个個]?[觉覺]|躺[一下会儿會兒]*|放松|放鬆|冷静|冷靜|缓[一缓緩下]|静一静|靜一静))[。!！\s]*$/u;
