@@ -31,6 +31,8 @@ const reasons = new Map([
   ['妙记采集不完整', 'MINUTES_INCOMPLETE'],
   ['妙记归属歧义', 'MINUTES_IDENTITY_AMBIGUOUS'],
   ['妙记空产物需隔离确认', 'MINUTES_EMPTY_ARTIFACTS'],
+  ['妙记裁决无效', 'MINUTES_ADJUDICATION_INVALID'],
+  ['妙记裁决组织无效', 'MINUTES_ADJUDICATION_ORG_INVALID'],
   ['妙记列表读取失败', 'MINUTES_LIST_FAILED'],
   ['妙记详情核对失败', 'MINUTES_DETAIL_FAILED'],
   ['妙记元数据核对失败', 'MINUTES_METADATA_FAILED'],

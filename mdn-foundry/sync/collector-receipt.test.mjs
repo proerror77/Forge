@@ -4,7 +4,7 @@ import { generateKeyPairSync, randomUUID, verify, createHash } from 'node:crypto
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { collectVerifiedInput, withPinnedRelease } from './collector-receipt.mjs';
 import { verifyAuxSnapshot, extractBoundFeishuCompletions } from './extract-aux-pipeline-inputs.mjs';
@@ -473,6 +473,88 @@ test('妙记上游确认空产物走全量无 PII 隔离计数，空白或有待
       err => companyFailureCode(err) === 'MINUTES_DETAIL_FAILED',
     );
   }
+});
+
+test('ASCII 组织别名遵循词边界（CryptoCurrency 不误命中 TOC）且支持 0600 裁决清单', async () => {
+  const { matchScheduleRelationships } = await import('./schedule-identity.mjs');
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const orgs = [
+    row('Organization', 'org-toc', { name: 'TOC（潜在客户）', aliases: ['TOC'], orgRole: 'prospect' }),
+    row('Organization', 'org-sa', { name: '南非车机 TPS 平台', aliases: ['Lucy'], orgRole: 'prospect' }),
+    row('Organization', 'org-partner-a', { name: '美团', orgRole: 'partner' }),
+    row('Organization', 'org-partner-b', { name: 'Uber', orgRole: 'partner' }),
+  ];
+  // CryptoCurrency 不可误命中 TOC，而独立词 ToC 应正常命中
+  assert.equal(matchScheduleRelationships('研究南非 CryptoCurrency 支付方案', orgs, new Map(), { historical: true }).organizationId, undefined);
+  assert.equal(matchScheduleRelationships('老板倾向做 ToC 项目报价', orgs, new Map(), { historical: true }).organizationId, 'org-toc');
+
+  const tmpHome = mkdtempSync(join(realpathSync(tmpdir()), 'mdn-min-adj-'));
+  mkdirSync(join(tmpHome, 'state'), { recursive: true, mode: 0o700 });
+  const adjPath = join(tmpHome, 'state', 'minutes-adjudications.json');
+  const fetchImpl = async (_, opts) => {
+    const { type } = JSON.parse(opts.body).query;
+    return Response.json({ items: type === 'Organization' ? orgs : [] });
+  };
+  const runCommand = async (_, args) => {
+    if (args[1] === '+search') {
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          ok: true,
+          data: {
+            has_more: false,
+            items: [
+              { minute_token: 'tok-multi', title: '新能源业务讨论', create_time: '1761717486416', status: 0 },
+              { minute_token: 'tok-skip', title: '生态杂谈', create_time: '1761717586416', status: 0 },
+              { minute_token: 'tok-blank', title: '新录音', create_time: '1761717686416', status: 0 },
+            ],
+          },
+        }),
+      };
+    }
+    const tok = args[args.indexOf('--minute-tokens') + 1];
+    const details = {
+      'tok-multi': { title: '新能源业务讨论', artifacts: { summary: '对接美团与 Uber 并推进南非项目及 CryptoCurrency', todos: [] } },
+      'tok-skip': { title: '生态杂谈', artifacts: { summary: '提到美团和 Uber 的行业动态', todos: [] } },
+      'tok-blank': { title: '新录音', artifacts: { summary: '', todos: [] } },
+    };
+    return { ok: true, stdout: JSON.stringify({ ok: true, data: { minutes: [{ minute_token: tok, status: 0, ...details[tok] }] } }) };
+  };
+  // 权限过宽（0644）必须拒签
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1, allowEmptyArtifactQuarantine: true,
+    adjudications: { 'tok-multi': { decision: 'assign_organization', organizationId: 'org-sa', reason: '人工核实归属南非项目' } },
+  }), { mode: 0o644 });
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') }),
+    err => companyFailureCode(err) === 'MINUTES_ADJUDICATION_INVALID',
+  );
+  // 正确 0600 裁决清单（1 指定归属 + 1 排除 + 允许空产物隔离）应完整通过
+  chmodSync(adjPath, 0o600);
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1,
+    allowEmptyArtifactQuarantine: true,
+    adjudications: {
+      'tok-multi': { decision: 'assign_organization', organizationId: 'org-sa', reason: '人工核实归属南非项目' },
+      'tok-skip': { decision: 'exclude_non_single_org', reason: '跨生态讨论，非单一客户会议' },
+    },
+  }), { mode: 0o600 });
+  const ok = await verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') });
+  assert.equal(ok.complete, true);
+  assert.equal(ok.rows, 1);
+  assert.match(ok.csv, /org-sa/);
+  assert.equal(ok.coverage.emptyArtifacts, 1);
+  assert.equal(ok.coverage.adjudicatedExcluded, 1);
+  // 裁决指向不存在的组织必须拒签
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1, allowEmptyArtifactQuarantine: true,
+    adjudications: { 'tok-multi': { decision: 'assign_organization', organizationId: 'org-unknown', reason: 'bad' } },
+  }), { mode: 0o600 });
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') }),
+    err => companyFailureCode(err) === 'MINUTES_ADJUDICATION_ORG_INVALID',
+  );
+  rmSync(tmpHome, { recursive: true, force: true });
 });
 
 test('日程核验要求完整分页、个人隔离与窗内历史一致，拒绝缺页、CLI 失败及个人事件泄露', async () => {

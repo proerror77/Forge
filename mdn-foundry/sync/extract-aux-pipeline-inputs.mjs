@@ -12,7 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -436,6 +436,49 @@ function hasNonEmptyMinuteArtifacts(content) {
   }
   return false;
 }
+
+export function loadMinutesPolicy(homeDir) {
+  if (!homeDir) return { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  const filePath = join(resolve(homeDir), 'state', 'minutes-adjudications.json');
+  if (!existsSync(filePath)) return { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    throw new Error('妙记裁决无效');
+  }
+  if (realpathSync(filePath) !== filePath || !st.isFile() || st.nlink !== 1 ||
+      st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+    throw new Error('妙记裁决无效');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    throw new Error('妙记裁决无效');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1 ||
+      typeof parsed.allowEmptyArtifactQuarantine !== 'boolean' ||
+      !parsed.adjudications || typeof parsed.adjudications !== 'object' || Array.isArray(parsed.adjudications)) {
+    throw new Error('妙记裁决无效');
+  }
+  const adjudications = {};
+  for (const [tokenKey, entry] of Object.entries(parsed.adjudications)) {
+    if (!tokenKey.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('妙记裁决无效');
+    }
+    if (!['assign_organization', 'exclude_non_single_org'].includes(entry.decision) ||
+        typeof entry.reason !== 'string' || !entry.reason.trim()) {
+      throw new Error('妙记裁决无效');
+    }
+    if (entry.decision === 'assign_organization' &&
+        (typeof entry.organizationId !== 'string' || !entry.organizationId.trim())) {
+      throw new Error('妙记裁决无效');
+    }
+    adjudications[tokenKey] = entry;
+  }
+  return { allowEmptyArtifactQuarantine: parsed.allowEmptyArtifactQuarantine, adjudications };
+}
 const SALES_ASSET_CATALOG = [
   {
     id: 'asset-sales-pitch-deck-v12',
@@ -608,6 +651,7 @@ async function fetchFeishuMinutesIntoMap({
   fullScan = false,
   minutesCounts,
   emptyArtifactQuarantine = null,
+  adjudications = null,
   now = new Date(),
 }) {
   let newMinutesCount = 0;
@@ -747,7 +791,28 @@ async function fetchFeishuMinutesIntoMap({
         continue;
       }
 
-      const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      const adjudication = adjudications && Object.hasOwn(adjudications, tokenKey) ? adjudications[tokenKey] : null;
+      let match;
+      if (adjudication) {
+        if (adjudication.decision === 'exclude_non_single_org') {
+          if (fullScan) {
+            minutesCounts.total++;
+            minutesCounts.adjudicatedExcluded = (minutesCounts.adjudicatedExcluded ?? 0) + 1;
+          }
+          continue;
+        }
+        const targetOrg = orgs.find(o => o.ref?.id === adjudication.organizationId &&
+          !['internal', 'vendor'].includes(o.properties?.orgRole) && o.properties?.confirmationState !== 'revoked');
+        if (!targetOrg) throw new Error('妙记裁决组织无效');
+        const oppIds = [...new Set((oppByOrgId.get(targetOrg.ref.id) ?? []).filter(Boolean))].sort();
+        match = {
+          organizationId: targetOrg.ref.id,
+          opportunityId: oppIds.length === 1 ? oppIds[0] : undefined,
+          issues: oppIds.length > 1 ? [{ field: 'matchedOpportunityId', reason: 'ambiguous_opportunity', candidateIds: oppIds }] : [],
+        };
+      } else {
+        match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      }
       if (fullScan) {
         minutesCounts.total++;
         if (match.issues.length) {
@@ -791,7 +856,7 @@ async function fetchFeishuMinutesIntoMap({
     }
   } catch (err) {
     if (fullScan) {
-      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复'].includes(err.message)) throw err;
+      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复', '妙记裁决无效', '妙记裁决组织无效'].includes(err.message)) throw err;
       throw new Error('妙记列表读取失败');
     }
     warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
@@ -822,6 +887,7 @@ function collectDuplicateScheduleEvidence(minutesById, blockedSchedules = new Se
 
 export function parseAuxArgs(argv = []) {
   let minutesOnly = false;
+  let minutesFullScan = false;
   let taskCompletionsOnly = false;
   let dryRun = false;
   let triggerPipelines = true;
@@ -829,13 +895,21 @@ export function parseAuxArgs(argv = []) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--minutes-only') minutesOnly = true;
+    else if (a === '--full-minutes') minutesFullScan = true;
     else if (a === '--task-completions-only') taskCompletionsOnly = true;
     else if (a === '--dry-run') dryRun = true;
     else if (a === '--trigger-pipelines') triggerPipelines = true;
     else if (a === '--no-trigger') triggerPipelines = false;
     else if (a === '--force-trigger') forceTrigger = true;
   }
-  return { minutesOnly, taskCompletionsOnly, dryRun, triggerPipelines, forceTrigger };
+  return {
+    minutesOnly,
+    ...(minutesFullScan ? { minutesFullScan } : {}),
+    taskCompletionsOnly,
+    dryRun,
+    triggerPipelines,
+    forceTrigger,
+  };
 }
 
 /**
@@ -870,6 +944,9 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     queryAllObjects(gatewayUrl, token, 'Evidence', fetchImpl),
   ]);
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
+  const minutesPolicy = loadMinutesPolicy(homeDir);
+  const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
+    ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
 
   const minutesById = seedExistingMinutesMap(existingEvidences);
   const newMinutesCount = await fetchFeishuMinutesIntoMap({
@@ -881,6 +958,9 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     runCommand,
     warnings,
     identityIssues,
+    fullScan: Boolean(opts.minutesFullScan),
+    minutesCounts,
+    adjudications: minutesPolicy.adjudications,
     now,
   });
 
@@ -1184,6 +1264,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   // 2. meeting_minutes.csv (Feishu Minutes + completed client schedules + existing meeting Evidence)
   // =========================================================================
+  const minutesPolicy = loadMinutesPolicy(homeDir);
   const minutesById = seedExistingMinutesMap(existingEvidences);
   const newMinutesCount = await fetchFeishuMinutesIntoMap({
     minutesById,
@@ -1194,6 +1275,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     runCommand,
     warnings,
     identityIssues,
+    adjudications: minutesPolicy.adjudications,
     now,
   });
 
@@ -1634,8 +1716,8 @@ export async function verifyScheduleSnapshot({
 }
 
 export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(), now = new Date(),
-  fetchImpl = fetch, runCommand = defaultExecRunner(), allowEmptyArtifactQuarantine = false,
-  personalDenyIds = null, requirePersonalDenyList = true, calendarId = 'primary' }) {
+  fetchImpl = fetch, runCommand = defaultExecRunner(), allowEmptyArtifactQuarantine = undefined,
+  adjudications = undefined, personalDenyIds = null, requirePersonalDenyList = true, calendarId = 'primary' }) {
   if (source === 'assets') {
     const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
     if (!assetRows.length || assetRows.length !== SALES_ASSET_CATALOG.length) throw new Error('销售资产缺失');
@@ -1660,18 +1742,22 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     if (rows.some(o => !o.ref?.id || o.ref.type !== types[i] || o.properties?.id !== o.ref.id) ||
         new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('来源对象身份缺失或重复');
   }
+  const policy = (allowEmptyArtifactQuarantine === undefined || adjudications === undefined)
+    ? loadMinutesPolicy(homeDir) : { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  const effectiveAllowEmpty = allowEmptyArtifactQuarantine ?? policy.allowEmptyArtifactQuarantine;
+  const effectiveAdjudications = adjudications ?? policy.adjudications;
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
   const minutesById = new Map(), warnings = [], identityIssues = [], emptyArtifactQuarantine = [];
   const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
     ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
   await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
     env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true,
-    minutesCounts, emptyArtifactQuarantine, now });
+    minutesCounts, emptyArtifactQuarantine, adjudications: effectiveAdjudications, now });
   if (minutesCounts.ambiguousOrganization || minutesCounts.ambiguousOpportunity)
     throw Object.assign(new Error('妙记归属歧义'), { minutesCounts });
   if (warnings.length || identityIssues.length || minutesCounts.otherIssue)
     throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
-  if (minutesCounts.emptyArtifacts > 0 && !allowEmptyArtifactQuarantine)
+  if (minutesCounts.emptyArtifacts > 0 && !effectiveAllowEmpty)
     throw Object.assign(new Error('妙记空产物需隔离确认'), { minutesCounts, emptyArtifactQuarantine });
   // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
   for (const { properties: sc } of events) {
