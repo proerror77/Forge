@@ -162,12 +162,42 @@ test('二审保留口语承诺与将来启动计划，拦截同段后续撤回�
     assert.equal(got.review.length, 1, quote);
     assert.equal(got.review[0].kind, 'commitments');
   }
-  // 2. Peer request withdrawn later in the same DM segment is dropped
+  // 2. Standalone or same-subject withdrawal drops the candidate, while an unrelated
+  //    later cancellation in the same DM preserves the earlier pending request.
   const withdrawn = await fixture(
     [dm('b', '甲: 要不周末一起去郊外', '甲: 你帮我叫辆车', '我: 我先看看天气情况', '甲: 算了不用了')],
     [{ ...visit, n: 2, quote: '你帮我叫辆车', kind: 'tasks', cue: 'request' }],
   );
   assert.deepEqual(withdrawn.review, []);
+
+  const sameSubjectWithdrawn = await fixture(
+    [dm('b', '甲: 明天帮我带一下书', '甲: 明天的书不用带了')],
+    [{ ...visit, n: 1, quote: '明天帮我带一下书', kind: 'tasks', cue: 'request' }],
+  );
+  assert.deepEqual(sameSubjectWithdrawn.review, []);
+
+  for (const unrelated of ['另外今晚的聚餐我不去了', '今晚的聚餐我不去了']) {
+    const preserved = await fixture(
+      [dm('b', '甲: 明天帮我带一下书', '甲: ' + unrelated)],
+      [{ ...visit, n: 1, quote: '明天帮我带一下书', kind: 'tasks', cue: 'request' }],
+    );
+    assert.equal(preserved.review.length, 1, unrelated);
+    assert.equal(preserved.review[0].kind, 'tasks');
+    assert.deepEqual(preserved.review[0].sourceNos, [1]);
+  }
+
+  const shiftedThenCancelled = await fixture(
+    [dm('b', '甲: 明天帮我带一下书', '甲: 另外今晚的聚餐换个地方吧', '甲: 算了不用了')],
+    [{ ...visit, n: 1, quote: '明天帮我带一下书', kind: 'tasks', cue: 'request' }],
+  );
+  assert.equal(shiftedThenCancelled.review.length, 1);
+  assert.deepEqual(shiftedThenCancelled.review[0].sourceNos, [1]);
+
+  const shiftedThenExplicitSame = await fixture(
+    [dm('b', '甲: 明天帮我带一下书', '甲: 另外今晚的聚餐换个地方吧', '甲: 对了明天的书也不用带了')],
+    [{ ...visit, n: 1, quote: '明天帮我带一下书', kind: 'tasks', cue: 'request' }],
+  );
+  assert.deepEqual(shiftedThenExplicitSame.review, []);
   // 3. Verified 1:1 DM allows commitment peer binding even when peer only sent a brief reply
   const dmChunk = [dm('b', '甲: 好的', '我: 那我寄给你。')];
   const bound = await fixture(dmChunk, [], {

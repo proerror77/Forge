@@ -3892,6 +3892,11 @@ const DECIDED = /(?:^|[，,。！!\s])(?:(?:哦|嗯|好|行|那|其实|其實)[�
 const DECISION_UNDECIDED = /(?:[没沒]|还[没沒]|尚未|未|不)(?:有)?(?:决定|決定|确定|確定|想好|定好)|\b(?:haven['’]t|have not|not|never) decided\b/i;
 const DECISION_REVERSED = /反悔|撤回|作废|作廢|改主意|改变主意|不算了|(?:但|后来|後來|最终|最終).{0,12}(?:没|沒|不再|不去|取消)|\b(?:reversed|withdrew|changed my mind)\b/i;
 const PROMISED_SPOKEN = /(?:我.{0,12}(?:[买買发發寄送拍写寫带帶转轉还還][给給][你您]|[给給帮幫替][你您](?:买|買|发|發|寄|送|拍|写|寫|带|帶|转|轉|还|還|弄|做|查|找|订|訂|约|約|确[定认]|確定|確認|办|辦|准备|準備))|(?:等一?下|待[会會][儿兒]?|稍[后後]|晚[点點]|回[头頭]|明天|明[早晚]|这[两兩]天|這[兩两]天|[弄忙做办辦吃看]完).{0,16}(?:跟[你您][说說]|告[诉訴][你您]|回[复覆]?[你您]|[给給][你您](?:确[定认]|確定|確認|发|發|寄|送|看|回)|再[找查问問发發给給]))/u;
+// Reject completed/past statements (e.g. "我给你寄了两本书", "我把书寄给你了",
+// "我给你寄过去了两本书", "我给你查过价格") while keeping prospective triggers
+// ("弄完我跟你说") and directional complements ("我给你寄过去", "我给你带过来").
+const COMPLETED_SPOKEN_ACTION = /(?:[买買发發寄送拍写寫带帶转轉还還](?:[给給][你您])?(?:[过過][去来來])?(?:[过過](?!去|[来來])|[了啦完]|好[了啦]?)|[给給帮幫替][你您](?:[买買发發寄送拍写寫带帶转轉还還弄做查找订訂约約办辦]|确[定认]|確定|確認|准备|準備)(?:[过過][去来來])?(?:[过過](?!去|[来來])|[了啦完]|好[了啦]?)|(?:[买買发發寄送拍写寫带帶转轉还還][给給][你您]|[给給帮幫替][你您](?:[买買发發寄送拍写寫带帶转轉还還弄做查找订訂约約办辦]|确[定认]|確定|確認|准备|準備))[^，。,.;！!？?\n]{0,16}(?:[过過](?!去|[来來])|[了啦])(?:[，。,.;！!？?\s]|$)|(?:上次|上[周週月]|前[几天兩两]天|前[阵陣]子|刚才|剛才))/u;
+const isSpokenCommitment = text => PROMISED_SPOKEN.test(text) && !COMPLETED_SPOKEN_ACTION.test(text);
 const PROMISED = /(?:^|[，。 ,])我(?:答应|答應|承诺|承諾|保证|保證|负责|負責).{2,}|我.{0,10}(?:会|會|一定).{0,15}(?:给你|給你|帮你|幫你)|^i (?:promise|commit|guarantee)\b.+|^i(?: will|['’]ll)\b.{1,45}\byou\b/i;
 const OBLIGATION = /^(?:我(?:今[天晚]|明[天早晚]|后天|後天)?(?:得|必须|必須|需要|负责|負責|来|來|要去)|记得|記得|要记得|待办|待辦|提醒我|送回|归还|歸還|提交|寄出|缴纳|繳納|领取|領取|取回|预约|預約).{2,}|^i (?:must|need to|have to|am responsible for)\b.+/i;
 const BRIEF_REPLY = /^(?:嗯+|哦+|好[的呀啊]?|是的|知道了?|收到|明白|没问题|沒問題|谢谢|謝謝|抱歉|对不起|對不起|早安|晚安|亲爱的|寶貝|宝贝|老公|老婆|爱你|愛你|(?:我)?(?:也|很|好|很想)?想你(?:哦)?|ok(?:ay)?|yes|no|me too|thanks|love|sorry)[\s\p{P}\p{S}\uFE0F]*$/iu;
@@ -3980,7 +3985,7 @@ function wechatActionAnchor(kind, row, message) {
   if (FINISHED.test(text) || /(?:搞定|弄好|处理|處理|看看|看一下|do it|take care of it)[。.!！\s]*$/i.test(text)) return false;
   if (kind === 'commitments') {
     return row.direction === (self ? 'by_self' : 'to_self') &&
-      (PROMISED.test(text) || (self && PROMISED_SPOKEN.test(text))) &&
+      (PROMISED.test(text) || (self && isSpokenCommitment(text))) &&
       (self || DIRECT_BENEFICIARY.test(text));
   }
   return self && OBLIGATION.test(text);
@@ -4469,11 +4474,11 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
         const tailIdx = metas.at(-1).index;
         const laterRows = obs.transcript.split('\n').map((_, idx) => metas[0].rows[idx])
           .filter((r, idx) => r && idx > tailIdx && idx - tailIdx <= 6 && closeSameDay(rows.at(-1), r));
-        if (laterRows.some(r => LATER_WITHDRAWN.test(r.text))) continue;
+        if (isWithdrawnByLater({ ...rows.at(-1), text: rows.map(r => r.text).join(' ') }, laterRows)) continue;
 
         if (kind === 'commitments') {
           const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !NEGATED.test(r.text) &&
-            !FINISHED.test(r.text) && (PROMISED.test(r.text) || PROMISED_SPOKEN.test(r.text)));
+            !FINISHED.test(r.text) && (PROMISED.test(r.text) || isSpokenCommitment(r.text)));
           if (anchor) {
             review.push({ kind: 'commitments', reason: 'unclear_delivery', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
             covered.add(anchor.n);
@@ -4546,7 +4551,41 @@ const REVIEW_VISIT = /来访|來訪|拜[访訪]|(?:去|到|[找看接])[你您]|
 const REVIEW_SERVICE = /[预預][约約]|[订訂]位|[约約]你|[课課]|[训訓][练練]|[营營][业業]|[开開][门門]|有空|有位|[排值]班|上班|在店|\b(?:appointment|class|booking|available)\b/iu;
 const REVIEW_TIME = /(?:[一二三四五六七八九十两兩\d]{1,3}[点點时時]|\d{1,2}:\d\d|上午|中午|下午|傍晚|晚上|\b\d{1,2}\s*[ap]m\b)/iu;
 const REVIEW_HELP = /[帮幫]忙|[帮幫]我|[请請]你|麻[烦煩]|搭把手|求助|\b(?:help me|can you|could you)\b/iu;
-const LATER_WITHDRAWN = /(?:算了|不用了|不必了|不要了|不用麻[烦煩]了|各玩各的|不去了|不[来來]了|取消吧|取消了|不带也没事|不帶也沒事|\bnever mind\b)/iu;
+const LATER_WITHDRAWN = /(?:算了|不用(?:再)?[\p{Script=Han}]{0,3}了|不必了|不要了|不用麻[烦煩]了|各玩各的|不去了|不[来來]了|取消|撤回|不[带帶]也[没沒]事|[别別](?:[带帶买買寄发發去来來])了|\b(?:never mind|cancel(?:led|ed)?)\b)/iu;
+const STANDALONE_WITHDRAWN = /^(?:(?:那|那就|好吧|好呀|行吧|哦|嗯|其实|其實)[，,\s]*)?(?:算了(?:[，,\s]*(?:算了|不用了|不必了|不要了|不用麻[烦煩]了|各玩各的(?:吧)?|取消[吧了]?|不[带帶]也[没沒]事|那?我?(?:还是|還是)?不(?:去了|去|[来來]了|[来來])))?|不用了|不必了|不要了|不用麻[烦煩]了|各玩各的(?:吧)?|取消[吧了]?|不[带帶]也[没沒]事|那?我?(?:还是|還是)?不(?:去了|去|[来來]了|[来來])|never mind|forget it)[。!！吧啦哦啊~\s]*$/iu;
+const WITHDRAW_TOPIC_SHIFT = /^(?:另外|对了|對了|顺便|順便|还有|還有|话说|話說|不过|不過|by the way\b|btw\b)/iu;
+const WITHDRAW_STOP_PHRASES = /(?:今天|今晚|明天|明早|明晚|后天|後天|周末|週末|上午|中午|下午|晚上|早上|刚才|剛才|等下|一会|一會|一下|一点|一點|一起|一[块塊]|这里|這裏|那里|那裏|这个|這個|那个|那個|我们|我們|你们|你們|他们|他們|大家|自己|如果|假如|要是|另外|对了|對了|顺便|順便|还有|還有|不过|不過|但是|因为|因為|所以|麻烦|麻煩|请问|請問|可以|能够|能夠|方便|需要|想要|打算|准备|準備|已经|已經|没有|沒有|不用|不要|不必|取消|算了|不去|不[来來]|不了|的话|的話)/gu;
+const WITHDRAW_STOP_CHARS = new Set([...'我你您他她它人这這那的了呢吧吗嗎嘛呀啊哦嗯哈就都也还要會会能得去来來在有是不没沒别別把被给給帮幫替和跟与與对對向从從到再先才刚剛太很挺真更最一只个個些天晚早点點时時分秒号號月年周週']);
+const WITHDRAW_STOP_EN = new Set(['the', 'and', 'for', 'you', 'your', 'can', 'could', 'would', 'will', 'please', 'today', 'tomorrow', 'tonight', 'cancel', 'canceled', 'cancelled', 'never', 'mind', 'not', 'this', 'that', 'with', 'from', 'about', 'just']);
+
+function sharedTopicAnchor(a, b) {
+  const clean = s => String(s ?? '').normalize('NFKC').toLowerCase().replace(WITHDRAW_STOP_PHRASES, ' ');
+  const ca = clean(a), cb = clean(b);
+  const enA = new Set((ca.match(/[a-z]{3,}/g) ?? []).filter(w => !WITHDRAW_STOP_EN.has(w)));
+  for (const w of (cb.match(/[a-z]{3,}/g) ?? [])) {
+    if (!WITHDRAW_STOP_EN.has(w) && enA.has(w)) return true;
+  }
+  const han = s => new Set([...(s.match(/\p{Script=Han}/gu) ?? [])].filter(c => !WITHDRAW_STOP_CHARS.has(c)));
+  const ha = han(ca);
+  let overlap = 0;
+  for (const c of han(cb)) {
+    if (ha.has(c) && ++overlap >= 2) return true;
+  }
+  return false;
+}
+
+// Match standalone anaphoric withdrawals before any topic shift, or full-line
+// cancellations that share a concrete subject anchor with the candidate line.
+function isWithdrawnByLater(row, laterRows = []) {
+  let topicShifted = false;
+  for (const r of laterRows) {
+    if (!r?.text) continue;
+    if (WITHDRAW_TOPIC_SHIFT.test(r.text)) topicShifted = true;
+    if (!topicShifted && STANDALONE_WITHDRAWN.test(r.text)) return true;
+    if (LATER_WITHDRAWN.test(r.text) && sharedTopicAnchor(row.text, r.text)) return true;
+  }
+  return false;
+}
 const OMISSION_CONDITIONAL = /(?:如果|假如|要是|的话|的話|\bif\b)/i;
 const OMISSION_LAUGHTER = /哈哈+|笑死|\blol\b|\bhaha/i;
 const OMISSION_WORK_OR_QUOTE = /(?:朋友|家人|同事|[爸妈媽])[说說]|[说說][:：]|[转轉][发發]|[“”「」"]|工作|公司|[会會][议議]|[开開][会會]|同事|[业業][务務]|[客用][户戶]|[项項]目|合同|\b(?:business|meeting|client|work)\b/iu;
@@ -4572,7 +4611,7 @@ function excludedOmission(row) {
 function omissionReason(row, cue, neighbours, laterRows = []) {
   const { text, self } = row;
   if (excludedOmissionBase(row)) return;
-  if (laterRows.some(r => LATER_WITHDRAWN.test(r.text))) return;
+  if (isWithdrawnByLater(row, laterRows)) return;
   if (cue === 'decisions/choice') {
     if (FINISHED.test(text) || /昨天|\byesterday\b/i.test(text)) return;
     if (self && !QUESTION.test(text) && !DECISION_UNDECIDED.test(text) && !DECISION_REVERSED.test(text)) {
