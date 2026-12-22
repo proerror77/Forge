@@ -13,6 +13,19 @@ const companyClasses = new Set(['internal', 'vendor_partner', 'existing_client',
 const isCompany = row => companyClasses.has(row.relationshipClass)
   || (row.relationshipClass === 'lead' && row.actionableSales === true);
 
+// During a rolling upgrade, the prior personal writer supports only
+// the original interaction. Resolve identities strictly on the personal gateway.
+export function personalInteractionWriter(writer, loadParticipants) {
+  let participants;
+  return async (requestId, input) => {
+    if (loadParticipants) {
+      participants ??= loadParticipants(writer);
+      input = { ...input, participantRefs: (await participants)(input) };
+    }
+    return writer.applyAction('RecordInteraction', requestId, input);
+  };
+}
+
 // Do not reuse company credentials for PersonalLife. Neither client is opened until needed.
 export function createReconcileClient() {
   function gateway(personal) {
@@ -51,9 +64,10 @@ export function createReconcileClient() {
           throw new Error('wechat_reconcile_action_forbidden');
         }
         if (personal) {
-          const { createPersonalOntologyClient } = await import(join(homeDir, 'runtime/sync/sync-personal-life.mjs'));
-          writer ??= createPersonalOntologyClient(url, auth());
-          return writer.applyAction(action, requestId, input);
+          const { createPersonalOntologyClient, loadPersonalBackfillParticipants } =
+            await import(join(homeDir, 'runtime/sync/sync-personal-life.mjs'));
+          writer ??= personalInteractionWriter(createPersonalOntologyClient(url, auth()), loadPersonalBackfillParticipants);
+          return writer(requestId, input);
         }
         writer ??= createGatewayClient(url, auth());
         return writer.invokeAction(action, requestId, input);

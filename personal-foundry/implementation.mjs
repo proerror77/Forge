@@ -204,15 +204,76 @@ async function ensureSingleTargetLink(graph, linkType, navName, fromRef, toRef, 
   await graph.link(compact({ type: linkType, from: fromRef, to: toRef, properties: linkProps ? compact(linkProps) : undefined }));
 }
 
-async function ensureSingleSourceLink(graph, linkType, navOnTo, toRef, fromRef) {
-  if (!fromRef) return;
-  await graph.read(fromRef);
-  const existing = await graph.follow(toRef, navOnTo);
-  if (existing.length === 1 && existing[0].ref.id === fromRef.id) return;
-  for (const old of existing) {
-    await graph.unlink({ type: linkType, from: old.ref, to: toRef });
+// 按去重键重放时不一定会再次传入来源。写入对象或替换事项边前，
+// 从变更的一端检查所有已存在的来源关系，避免两端归属不同事项。
+async function assertLinkedMattersCompatible(graph, subject, matter) {
+  if (!matter) return;
+  const relations = subject.type === 'Decision'
+    ? ['spawnedTasks', 'spawnedEvents', 'spawnedCommitments']
+    : ['originDecision'];
+  for (const relation of relations) {
+    for (const linked of await graph.follow(subject, relation)) {
+      const matters = await graph.follow(linked.ref, 'matter');
+      if (matters.some(row => row.ref.id !== matter.id)) {
+        throw new Error('来源 Decision 与执行对象所属事项冲突');
+      }
+    }
   }
-  await graph.link({ type: linkType, from: fromRef, to: toRef });
+}
+
+// 来源决定是单一且不可偷偷替换的因果关系。共用同一段对话本身不构成授权，
+// 上游须明确给出来源决定，此处再校验当前状态、事项和活跃证据。
+async function bindExecutionLinks(graph, target, { originDecision, evidenceRefs = [], matter, supportRole }) {
+  if (!originDecision && !evidenceRefs.length) return;
+  const evidence = new Map();
+  for (const ev of evidenceRefs) {
+    if (evidence.has(ev.id)) continue;
+    const row = await graph.read(ev);
+    if (row.properties.status !== 'active') throw new Error('仅可关联有效的 Evidence');
+    evidence.set(ev.id, ev);
+  }
+  const existing = await graph.follow(target, 'evidence');
+  const known = new Set(existing.map(row => row.ref.id));
+  if (originDecision) {
+    const decision = await graph.read(originDecision);
+    if (decision.properties.status !== 'adopted') throw new Error('来源 Decision 必须仍为已采纳状态');
+    const origins = await graph.follow(target, 'originDecision');
+    if (origins.some(row => row.ref.id !== originDecision.id)) {
+      throw new Error('来源 Decision 与原有关系冲突');
+    }
+    const targetMatter = matter ?? (await graph.follow(target, 'matter'))[0]?.ref;
+    const decisionMatter = (await graph.follow(originDecision, 'matter'))[0]?.ref;
+    if (targetMatter && decisionMatter && targetMatter.id !== decisionMatter.id) {
+      throw new Error('来源 Decision 与执行对象所属事项冲突');
+    }
+    if (!targetMatter || !decisionMatter) {
+      const supporting = await graph.follow(originDecision, 'evidence');
+      if (!supporting.some(row => row.properties.status === 'active' &&
+        (known.has(row.ref.id) || evidence.has(row.ref.id)))) {
+        throw new Error('关联来源 Decision 必须有相同事项或共同有效证据');
+      }
+    }
+    if (!origins.length) {
+      await graph.link({ type: `DecisionSpawns${target.type}`, from: originDecision, to: target });
+    }
+  }
+  for (const ev of evidence.values()) {
+    if (known.has(ev.id) && !supportRole) continue;
+    await ensureLink(graph, `${target.type}SupportedByEvidence`, 'evidence', target, ev,
+      supportRole ? { supportRole } : undefined);
+  }
+}
+
+function bindExecutionContextImpl({ task, event, commitment, originDecision, evidenceRefs = [] }, context) {
+  const targets = [task, event, commitment].filter(Boolean);
+  if (targets.length !== 1) throw new Error('必须且只能指定一个 Task、Event 或 Commitment');
+  if (!originDecision && !evidenceRefs.length) throw new Error('必须提供来源决定或证据');
+  const [target] = targets;
+  return context.edit(target, async graph => {
+    await graph.read(target);
+    await bindExecutionLinks(graph, target, { originDecision, evidenceRefs });
+    return target;
+  });
 }
 
 function parseAndValidateExternalPayload(
@@ -1212,6 +1273,7 @@ function recordDecisionImpl(
         ),
       );
     } else {
+      await assertLinkedMattersCompatible(graph, decRef, matter);
       await graph.edit(
         decRef,
         prior.revision,
@@ -1303,11 +1365,12 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     const ev = await graph.read(evidence);
     if (ev.properties.status !== 'retracted') return evidence;
 
-    const [rels, prefs, decs, comms, events, subs] = await Promise.all([
+    const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
       graph.follow(evidence, 'supportedRelationships'),
       graph.follow(evidence, 'supportedPreferences'),
       graph.follow(evidence, 'supportedDecisions'),
       graph.follow(evidence, 'supportedCommitments'),
+      graph.follow(evidence, 'supportedTasks'),
       graph.follow(evidence, 'supportedEvents'),
       graph.follow(evidence, 'supportedSubscriptions'),
     ]);
@@ -1324,6 +1387,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     }
     for (const c of comms.filter(x => Boolean(x.properties.isOpen))) {
       affectedLines.push(`- [承诺] ${c.properties.title} (${c.properties.status})`);
+    }
+    for (const t of tasks.filter(x => Boolean(x.properties.isOpen))) {
+      affectedLines.push(`- [任务] ${t.properties.title} (${t.properties.status})`);
     }
     for (const e of events.filter(x => !EVENT_TERMINAL.has(x.properties.status))) {
       affectedLines.push(`- [活动] ${e.properties.title} (${e.properties.status})`);
@@ -1391,7 +1457,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
 }
 
 async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }) {
-  const allMatters = await objects.queryAll({ type: 'Matter' });
+  const allMatters = await objects.queryAll(
+    includeClosed ? { type: 'Matter' } : { type: 'Matter', where: { isOpen: true } },
+  );
   const selected = includeClosed
     ? allMatters
     : allMatters.filter(m => Boolean(m.properties.isOpen) && !MATTER_TERMINAL.has(m.properties.status));
@@ -1472,11 +1540,12 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
 
 async function inspectEvidenceImpact({ evidenceId }, { objects }) {
   const ev = await objects.read(ref('Evidence', evidenceId));
-  const [rels, prefs, decs, comms, events, subs] = await Promise.all([
+  const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
     objects.follow(ev.ref, 'supportedRelationships'),
     objects.follow(ev.ref, 'supportedPreferences'),
     objects.follow(ev.ref, 'supportedDecisions'),
     objects.follow(ev.ref, 'supportedCommitments'),
+    objects.follow(ev.ref, 'supportedTasks'),
     objects.follow(ev.ref, 'supportedEvents'),
     objects.follow(ev.ref, 'supportedSubscriptions'),
   ]);
@@ -1486,6 +1555,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     supportedPreferences: prefs.map(p => p.properties),
     supportedDecisions: decs.map(d => d.properties),
     supportedCommitments: comms.map(c => c.properties),
+    supportedTasks: tasks.map(t => t.properties),
     supportedEvents: events.map(e => e.properties),
     supportedSubscriptions: subs.map(s => s.properties),
   };
@@ -1553,6 +1623,7 @@ function makeCommitmentImpl(
         ),
       );
     } else {
+      await assertLinkedMattersCompatible(graph, commRef, matter);
       await graph.edit(
         commRef,
         prior.revision,
@@ -1574,14 +1645,9 @@ function makeCommitmentImpl(
     if (matter) {
       await ensureSingleTargetLink(graph, 'CommitmentConcernsMatter', 'matter', commRef, matter);
     }
-    if (originDecision) {
-      await ensureSingleSourceLink(graph, 'DecisionSpawnsCommitment', 'originDecision', commRef, originDecision);
-    }
-    for (const evRef of evidenceRefs) {
-      await ensureLink(graph, 'CommitmentSupportedByEvidence', 'evidence', commRef, evRef, {
-        supportRole: 'establishment',
-      });
-    }
+    await bindExecutionLinks(graph, commRef, {
+      originDecision, evidenceRefs, matter, supportRole: 'establishment',
+    });
     return commRef;
   });
 }
@@ -1740,6 +1806,7 @@ function createTaskImpl(
     accessScope = 'PRIVATE',
     matter,
     originDecision,
+    evidenceRefs = [],
     preparedEvent,
     supportedCommitments = [],
   },
@@ -1782,6 +1849,7 @@ function createTaskImpl(
         ),
       );
     } else {
+      await assertLinkedMattersCompatible(graph, taskRef, matter);
       await graph.edit(
         taskRef,
         prior.revision,
@@ -1802,9 +1870,7 @@ function createTaskImpl(
     if (matter) {
       await ensureSingleTargetLink(graph, 'TaskForMatter', 'matter', taskRef, matter);
     }
-    if (originDecision) {
-      await ensureSingleSourceLink(graph, 'DecisionSpawnsTask', 'originDecision', taskRef, originDecision);
-    }
+    await bindExecutionLinks(graph, taskRef, { originDecision, evidenceRefs, matter });
     if (preparedEvent) {
       await ensureSingleTargetLink(graph, 'TaskPreparesEvent', 'preparedEvent', taskRef, preparedEvent);
     }
@@ -1994,6 +2060,7 @@ function scheduleEventImpl(
         ),
       );
     } else {
+      await assertLinkedMattersCompatible(graph, evRef, matter);
       const windowChanged =
         prior.properties.window?.startAt !== window.startAt ||
         prior.properties.window?.endAt !== window.endAt;
@@ -2035,9 +2102,9 @@ function scheduleEventImpl(
     if (matter) {
       await ensureSingleTargetLink(graph, 'EventConcernsMatter', 'matter', evRef, matter);
     }
-    if (originDecision) {
-      await ensureSingleSourceLink(graph, 'DecisionSpawnsEvent', 'originDecision', evRef, originDecision);
-    }
+    await bindExecutionLinks(graph, evRef, {
+      originDecision, evidenceRefs, matter, supportRole: status === 'confirmed' ? 'confirmation' : 'proposal',
+    });
     if (allocatedTask) {
       await ensureSingleTargetLink(graph, 'EventAllocatesTaskTime', 'allocatedTask', evRef, allocatedTask);
     }
@@ -2045,11 +2112,6 @@ function scheduleEventImpl(
       await ensureLink(graph, 'EventInvolvesPerson', 'participants', evRef, part.person, {
         attendanceStatus: part.attendanceStatus ?? 'confirmed',
         role: part.role ?? 'participant',
-      });
-    }
-    for (const eRef of evidenceRefs) {
-      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', evRef, eRef, {
-        supportRole: status === 'confirmed' ? 'confirmation' : 'proposal',
       });
     }
     return evRef;
@@ -2745,7 +2807,11 @@ async function analyzeEventContextAndImpact({ eventId }, { objects }) {
 
 async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = false } = {}, { objects }) {
   const refMs = Date.parse(asOfTime ?? new Date().toISOString());
-  const all = await objects.queryAll({ type: 'Commitment' });
+  const all = await objects.queryAll(
+    includeClosed
+      ? { type: 'Commitment', ...(direction ? { where: { direction } } : {}) }
+      : { type: 'Commitment', where: { isOpen: true, ...(direction ? { direction } : {}) } },
+  );
   const filtered = all.filter(c => {
     if (!includeClosed && (!c.properties.isOpen || COMMITMENT_TERMINAL.has(c.properties.status))) return false;
     if (direction && c.properties.direction !== direction) return false;
@@ -2833,23 +2899,29 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
 }
 
 async function listTasks({ includeClosed = false } = {}, { objects }) {
-  const rows = await objects.queryAll({ type: 'Task' });
+  const rows = await objects.queryAll(
+    includeClosed ? { type: 'Task' } : { type: 'Task', where: { isOpen: true } },
+  );
   const filtered = includeClosed
     ? rows
     : rows.filter(r => Boolean(r.properties.isOpen) && !TASK_TERMINAL.has(r.properties.status));
   const items = await Promise.all(
     filtered.map(async r => {
-      const [comms, prepEvent, blocks, matter] = await Promise.all([
+      const [comms, prepEvent, blocks, matter, evidence, decisions] = await Promise.all([
         objects.follow(r.ref, 'supportedCommitments'),
         objects.follow(r.ref, 'preparedEvent'),
         objects.follow(r.ref, 'scheduledBlocks'),
         objects.follow(r.ref, 'matter'),
+        objects.follow(r.ref, 'evidence'),
+        objects.follow(r.ref, 'originDecision'),
       ]);
       return {
         ...r.properties,
         revision: r.revision,
         ref: r.ref,
         matterTitle: matter[0]?.properties.title ?? null,
+        evidenceIds: evidence.map(e => e.ref.id),
+        originDecisionId: decisions[0]?.ref.id ?? null,
         preparedEventId: prepEvent[0]?.ref.id ?? null,
         supportedCommitmentIds: comms.map(c => c.ref.id),
         scheduledWindows: blocks.map(b => b.properties.window),
@@ -2879,8 +2951,8 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
     listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }),
     listTasks({ includeClosed: false }, { objects }),
     getActiveMattersPortfolio({ includeClosed: false }, { objects }),
-    objects.queryAll({ type: 'Preference' }),
-    objects.queryAll({ type: 'Relationship' }),
+    objects.queryAll({ type: 'Preference', where: { status: 'candidate' }, select: ['id', 'status'] }),
+    objects.queryAll({ type: 'Relationship', where: { status: 'candidate' }, select: ['id', 'status'] }),
     listSubscriptions({ includeMuted: true }, { objects }),
     listMediaWatchItems({ trackingOnly: true }, { objects }),
   ]);
@@ -4351,6 +4423,7 @@ export function register() {
     ['ActivateCommitmentImpl', activateCommitmentImpl],
     ['FulfillCommitmentImpl', fulfillCommitmentImpl],
     ['CancelCommitmentImpl', cancelCommitmentImpl],
+    ['BindExecutionContextImpl', bindExecutionContextImpl],
     ['CreateTaskImpl', createTaskImpl],
     ['StartTaskImpl', startTaskImpl],
     ['CompleteTaskImpl', completeTaskImpl],

@@ -421,9 +421,181 @@ export const scenarioMergeAction = {
   result: { type: 'OntologyScenario', id: { parameter: 'scenarioId' } },
 };
 
+export const matterMachinery = {
+  states: [
+    { name: 'active', dwellSeconds: 2592000 },
+    { name: 'waiting', dwellSeconds: 1209600 },
+    { name: 'paused', dwellSeconds: 2592000 },
+    { name: 'completed', terminal: true },
+    { name: 'archived', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'active', action: 'UpsertMatter' },
+    { from: null, to: 'waiting', action: 'UpsertMatter' },
+    { from: null, to: 'paused', action: 'UpsertMatter' },
+    { from: 'active', to: 'waiting', action: 'UpsertMatter' },
+    { from: 'active', to: 'paused', action: 'UpsertMatter' },
+    { from: 'active', to: 'completed', action: 'CompleteMatter', execution: { subject: 'matter' } },
+    { from: 'active', to: 'archived', action: 'ArchiveMatter', execution: { subject: 'matter' } },
+    { from: 'waiting', to: 'active', action: 'UpsertMatter' },
+    { from: 'waiting', to: 'paused', action: 'UpsertMatter' },
+    { from: 'waiting', to: 'completed', action: 'CompleteMatter', execution: { subject: 'matter' } },
+    { from: 'waiting', to: 'archived', action: 'ArchiveMatter', execution: { subject: 'matter' } },
+    { from: 'paused', to: 'active', action: 'UpsertMatter' },
+    { from: 'paused', to: 'waiting', action: 'UpsertMatter' },
+    { from: 'paused', to: 'completed', action: 'CompleteMatter', execution: { subject: 'matter' } },
+    { from: 'paused', to: 'archived', action: 'ArchiveMatter', execution: { subject: 'matter' } },
+  ],
+  metrics: {
+    node: { label: '个人事项数', aggregation: { op: 'count' }, decimals: 0, unit: '项', colors: [{ min: 0, color: 'green' }, { min: 15, color: 'amber' }, { min: 35, color: 'red' }] },
+    edge: { label: '事项流转次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 10, color: 'amber' }, { min: 30, color: 'red' }] },
+  },
+};
+
+export const decisionMachinery = {
+  states: [
+    { name: 'adopted', dwellSeconds: 7776000 },
+    { name: 'superseded', terminal: true },
+    { name: 'revoked', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'adopted', action: 'RecordDecision' },
+    { from: 'adopted', to: 'superseded', action: 'RecordDecision' },
+    { from: 'adopted', to: 'revoked', action: 'RevokeDecision', execution: { subject: 'decision' } },
+  ],
+  metrics: {
+    node: { label: '个人决定数', aggregation: { op: 'count' }, decimals: 0, unit: '项', colors: [{ min: 0, color: 'green' }, { min: 30, color: 'amber' }, { min: 80, color: 'red' }] },
+    edge: { label: '决定流转次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 15, color: 'amber' }, { min: 40, color: 'red' }] },
+  },
+};
+
+export const relationshipMachinery = {
+  states: [
+    { name: 'candidate', dwellSeconds: 604800 },
+    { name: 'active', dwellSeconds: 7776000 },
+    { name: 'historical', terminal: true },
+    { name: 'rejected', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'candidate', action: 'EstablishRelationship' },
+    { from: null, to: 'active', action: 'EstablishRelationship' },
+    { from: 'candidate', to: 'active', action: 'ReviewCandidateRelationship', execution: { subject: 'relationship' } },
+    { from: 'candidate', to: 'historical', action: 'ReviewCandidateRelationship', execution: { subject: 'relationship' } },
+    { from: 'candidate', to: 'rejected', action: 'ReviewCandidateRelationship', execution: { subject: 'relationship' } },
+    { from: 'active', to: 'historical', action: 'ReviewCandidateRelationship', execution: { subject: 'relationship' } },
+    { from: 'active', to: 'historical', action: 'EstablishRelationship' },
+  ],
+  metrics: {
+    node: { label: '关系数', aggregation: { op: 'count' }, decimals: 0, unit: '条', colors: [{ min: 0, color: 'green' }, { min: 40, color: 'amber' }, { min: 100, color: 'red' }] },
+    edge: { label: '关系流转次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 20, color: 'amber' }, { min: 60, color: 'red' }] },
+  },
+};
+
+export const preferenceMachinery = {
+  states: [
+    { name: 'candidate', dwellSeconds: 604800 },
+    { name: 'active', dwellSeconds: 7776000 },
+    { name: 'superseded', terminal: true },
+    { name: 'rejected', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'candidate', action: 'ProposeInferredPreference' },
+    { from: null, to: 'active', action: 'StatePreference' },
+    { from: 'candidate', to: 'active', action: 'ReviewCandidatePreference', execution: { subject: 'preference' } },
+    { from: 'candidate', to: 'superseded', action: 'ReviewCandidatePreference', execution: { subject: 'preference' } },
+    { from: 'candidate', to: 'rejected', action: 'ReviewCandidatePreference', execution: { subject: 'preference' } },
+    { from: 'active', to: 'superseded', action: 'StatePreference' },
+    { from: 'active', to: 'superseded', action: 'ReviewCandidatePreference', execution: { subject: 'preference' } },
+  ],
+  metrics: {
+    node: { label: '偏好数', aggregation: { op: 'count' }, decimals: 0, unit: '条', colors: [{ min: 0, color: 'green' }, { min: 40, color: 'amber' }, { min: 100, color: 'red' }] },
+    edge: { label: '偏好流转次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 20, color: 'amber' }, { min: 60, color: 'red' }] },
+  },
+};
+
+export const contactIdentityMachinery = {
+  states: [
+    { name: 'unresolved', dwellSeconds: 604800 },
+    { name: 'ambiguous', dwellSeconds: 259200 },
+    { name: 'verified', dwellSeconds: 7776000 },
+  ],
+  transitions: [
+    { from: null, to: 'unresolved' },
+    { from: null, to: 'verified', action: 'ResolvePersonIdentity' },
+    { from: null, to: 'ambiguous' },
+    { from: 'unresolved', to: 'verified', action: 'ResolvePersonIdentity' },
+    { from: 'unresolved', to: 'ambiguous', action: 'UnlinkContactIdentity', execution: { subject: 'identity' } },
+    { from: 'ambiguous', to: 'verified', action: 'ResolvePersonIdentity' },
+    { from: 'verified', to: 'unresolved', action: 'UnlinkContactIdentity', execution: { subject: 'identity' } },
+    { from: 'verified', to: 'ambiguous', action: 'UnlinkContactIdentity', execution: { subject: 'identity' } },
+  ],
+  metrics: {
+    node: { label: '跨平台身份数', aggregation: { op: 'count' }, decimals: 0, unit: '个', colors: [{ min: 0, color: 'green' }, { min: 30, color: 'amber' }, { min: 80, color: 'red' }] },
+    edge: { label: '身份消歧次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 15, color: 'amber' }, { min: 40, color: 'red' }] },
+  },
+};
+
+export const evidenceMachinery = {
+  states: [
+    { name: 'active', dwellSeconds: 7776000 },
+    { name: 'retracted', terminal: true },
+    { name: 'superseded', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'active' },
+    { from: null, to: 'active', action: 'RecordInteraction' },
+    { from: 'active', to: 'retracted', action: 'RetractEvidence', execution: { subject: 'evidence' } },
+    { from: 'active', to: 'superseded', action: 'RetractEvidence', execution: { subject: 'evidence' } },
+  ],
+  metrics: {
+    node: { label: '证据条目数', aggregation: { op: 'count' }, decimals: 0, unit: '条', colors: [{ min: 0, color: 'green' }, { min: 200, color: 'amber' }, { min: 600, color: 'red' }] },
+    edge: { label: '证据状态流转', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 50, color: 'amber' }, { min: 200, color: 'red' }] },
+  },
+};
+
+export const mediaWatchMachinery = {
+  states: [
+    { name: 'tracking', dwellSeconds: 2592000 },
+    { name: 'paused', dwellSeconds: 2592000 },
+    { name: 'completed', terminal: true },
+    { name: 'dropped', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'tracking', action: 'UpsertMediaWatchItem' },
+    { from: null, to: 'paused', action: 'UpsertMediaWatchItem' },
+    { from: 'tracking', to: 'tracking', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'tracking', to: 'paused', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'tracking', to: 'completed', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'tracking', to: 'dropped', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'paused', to: 'paused', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'paused', to: 'tracking', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'paused', to: 'completed', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+    { from: 'paused', to: 'dropped', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
+  ],
+  metrics: {
+    node: { label: '追剧条目数', aggregation: { op: 'count' }, decimals: 0, unit: '部', colors: [{ min: 0, color: 'green' }, { min: 20, color: 'amber' }, { min: 50, color: 'red' }] },
+    edge: { label: '追剧状态流转', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 15, color: 'amber' }, { min: 40, color: 'red' }] },
+  },
+};
+
+export const personRecordMachinery = {
+  states: [
+    { name: 'active', dwellSeconds: 7776000 },
+    { name: 'merged', terminal: true },
+  ],
+  transitions: [
+    { from: null, to: 'active', action: 'ResolvePersonIdentity' },
+    { from: 'active', to: 'merged', action: 'MergePerson', execution: { subject: 'sourcePerson' } },
+  ],
+  metrics: {
+    node: { label: '自然人数', aggregation: { op: 'count' }, decimals: 0, unit: '人', colors: [{ min: 0, color: 'green' }, { min: 50, color: 'amber' }, { min: 150, color: 'red' }] },
+    edge: { label: '人物归并次数', aggregation: { op: 'count' }, decimals: 0, unit: '次', colors: [{ min: 0, color: 'green' }, { min: 10, color: 'amber' }, { min: 30, color: 'red' }] },
+  },
+};
+
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.4.0',
+  version: '1.6.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,
