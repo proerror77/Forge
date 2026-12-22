@@ -2285,6 +2285,17 @@ function completeEventImpl({ event, expectedRevision, notes }, context) {
   });
 }
 
+// 跟原生 dueAt 一样，在受锁的对象写事务里读取数据库时钟。调用者只能把判断时间往前收紧。
+async function eventClockMillis(graph) {
+  if (!graph.client || graph.client === graph.db?.pool) throw new Error('缺少日程动作事务');
+  const { rows } = await graph.db.query(
+    'SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint AS ms', [], graph.client,
+  );
+  const ms = Number(rows[0]?.ms);
+  if (rows.length !== 1 || rows[0].ms == null || !Number.isSafeInteger(ms)) throw new Error('日程数据库时间无效');
+  return ms;
+}
+
 function completeEventIfPastImpl(
   { event, expectedRevision, graceMinutes = 30, referenceTime, notes },
   context,
@@ -2294,8 +2305,12 @@ function completeEventIfPastImpl(
     if (row.properties.status !== 'confirmed') {
       return event;
     }
-    const endMs = Date.parse(row.properties.window?.endAt ?? '');
-    const nowMs = Date.parse(referenceTime ?? nowIso(context));
+    const end = row.properties.window?.endAt ?? '';
+    // Date.parse 截去毫秒以下精度，向上取整，避免早于数据库触发边界。
+    const endMs = Date.parse(end) + (/\.\d{3}\d*[1-9]\d*(?:Z|[+-])/.test(end) ? 1 : 0);
+    const clockMs = context.scenarioEvaluation ? Date.parse(nowIso(context)) : await eventClockMillis(graph);
+    const requested = referenceTime == null ? clockMs : Date.parse(referenceTime);
+    const nowMs = context.scenarioEvaluation ? requested : Math.min(clockMs, requested);
     const cutoffMs = nowMs - Math.max(0, Number(graceMinutes ?? 30)) * 60_000;
     if (!Number.isFinite(endMs) || !Number.isFinite(nowMs) || endMs > cutoffMs) {
       // Future or ongoing event: intentionally left untouched.
@@ -2305,13 +2320,11 @@ function completeEventIfPastImpl(
     await graph.edit(
       event,
       expectedRevision,
-      withUpdatedAt(
-        {
-          status: 'completed',
-          notes: appendBoundedNote(row.properties.notes, '[自动完结]', autoNote),
-        },
-        context,
-      ),
+      {
+        status: 'completed',
+        notes: appendBoundedNote(row.properties.notes, '[自动完结]', autoNote),
+        updatedAt: new Date(clockMs).toISOString(),
+      },
     );
     return event;
   });

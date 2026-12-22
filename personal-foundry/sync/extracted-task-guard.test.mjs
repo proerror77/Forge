@@ -40,7 +40,7 @@ test('same matter and same day re-mention is skipped, distinct actions and sourc
 test('missing, quarantined, cross-batch, ambiguous and fabricated quotes cannot plan tasks', () => {
   const guard = buildExtractedTaskGuard([], [source]);
   for (const change of [{ evidenceId: null }, { sourceTimestamp: 'wrong' }, { actionQuote: '我: 我会' },
-    { actionQuote: '换车票' }, { actionQuote: '' }, { actionQuote: '，' }, { dueAt: 'unknown' }]) {
+    { actionQuote: '我' }, { actionQuote: '我会' }, { actionQuote: '换车票' }, { actionQuote: '' }, { actionQuote: '，' }, { dueAt: 'unknown' }]) {
     assert.equal(plan(guard, change).reason, 'missing_evidence');
   }
   assert.equal(plan(buildExtractedTaskGuard([], [])).reason, 'missing_evidence');
