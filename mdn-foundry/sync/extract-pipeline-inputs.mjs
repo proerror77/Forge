@@ -26,6 +26,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collectAndIngest } from './collect-comm-intake.mjs';
 import {
+  formatCsv,
   resolveGatewayOperatorToken,
   triggerFoundryPipelines,
   writeCsvIfChanged,
@@ -57,6 +58,7 @@ function salesKey(parts) {
 
 async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
   const items = [];
+  const seen = new Set();
   let cursor;
   for (let page = 0; page < 50; page++) {
     const body = { query: { type, limit: 100, ...(cursor ? { cursor } : {}) } };
@@ -72,13 +74,21 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
       throw new Error(`Query ${type} failed: HTTP ${res.status}`);
     }
     const data = await res.json();
-    const batch = Array.isArray(data.items) ? data.items : [];
+    if (!Array.isArray(data.items)) throw new Error(`Missing items for ${type}`);
+    const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
-    if (!next || next === cursor || batch.length === 0) break;
+    if (next == null || next === '') {
+      if (data.hasMore || data.has_more) throw new Error('Missing query cursor');
+      return items;
+    }
+    if (typeof next !== 'string' || !next.trim() || seen.has(next) || batch.length === 0) {
+      throw new Error(`Incomplete ${type} snapshot`);
+    }
+    seen.add(next);
     cursor = next;
   }
-  return items;
+  throw new Error(`Query ${type} exceeded snapshot pagination limit`);
 }
 
 export function parseArgs(argv) {
@@ -176,6 +186,22 @@ export function crmPersonRows(persons) {
       occurredAt: p.occurredAt ?? p.updatedAt ?? p.recordedAt ?? '',
     };
   }).filter(row => hasPrefix(CRM_PERSON_ID_PREFIXES, row.id));
+}
+
+export async function verifyCrmSnapshot(source, gateway, token, fetcher = fetch) {
+  const org = source === 'organizations';
+  const type = org ? 'Organization' : 'Person';
+  const items = await queryAllObjects(gateway, token, type, fetcher);
+  if (!['organizations', 'persons'].includes(source) ||
+      items.some(o => !o.ref?.id || o.ref.type !== type || o.properties?.id !== o.ref.id) ||
+      new Set(items.map(o => o.ref.id)).size !== items.length) throw new Error('CRM 对象身份缺失或重复');
+  const rows = (org ? crmOrganizationRows(items) : crmPersonRows(items)).sort((a, b) => a.id.localeCompare(b.id));
+  return {
+    complete: true,
+    confirmedEmpty: rows.length === 0,
+    rows: rows.length,
+    csv: formatCsv(org ? orgHeaders : personHeaders, rows),
+  };
 }
 
 export async function extractPipelineInputs(opts = {}) {

@@ -245,7 +245,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'sourceId', 'sourceVersion', 'occurredAt',
       ]),
       ...owned(fromSources('WebPageGscSyncSource', 'WebPageSiteCrawlSource'), ['indexStatus']),
-      ...owned(fromSource('WebPageSiteCrawlSource'), ['canonicalOk', 'hreflangOk', 'httpStatus', 'httpLatencyMs']),
+      ...owned(fromSource('WebPageSiteCrawlSource'), ['canonicalOk', 'hreflangOk', 'httpStatus', 'httpObservedAt', 'htmlSignalsMeasured', 'httpLatencyMs']),
       ...owned(MDN_OWNED, ['deployedSha', 'observationWindowEnd', 'recordedAt', 'updatedAt', 'confirmationState']),
       ...owned(fromSource('WebPageGscSyncSource'), [
         'lastCrawlAt', 'gscImpressions7d', 'gscClicks7d', 'gscAvgPosition7d', 'gscImpressions28d',
@@ -8633,15 +8633,25 @@ function reconcileGrowthFunnelAttribution({ hypothesis, opportunity, evidence, i
   });
 }
 
-function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason }, context) {
+export function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason }, context) {
   const depId = `dep-seo-index-${webPage.id}`.slice(0, 80);
   const depRef = ref('Dependency', depId);
   return context.edit(depRef, async graph => {
     const pageRow = await graph.read(webPage);
     const p = pageRow.properties;
+    const pages = await context.objects.queryAll({ type: 'WebPage' });
+    if (!pages.some(row => row.ref.id === webPage.id &&
+        row.revision === pageRow.revision)) throw new Error('无法核实 SEO 页面归属');
+    if (!canonicalWebPages(pages).some(row => row.ref.id === webPage.id)) return;
     const isCore = CORE_SEO_PAGE_ROLES.has(p.pageRole);
-    const hasRegression = p.indexStatus !== 'indexed' || p.canonicalOk === false;
+    const measured = p.htmlSignalsMeasured !== false && p.httpStatus !== 404;
+    // HTTP availability has its own alert. Neither open nor close a canonical
+    // regression on the strength of an old HTML observation.
+    if (isCore && !measured && p.indexStatus === 'indexed') return;
+    const hasRegression = p.indexStatus !== 'indexed' || (measured && p.canonicalOk === false);
     const existing = await readIfExists(graph, depRef);
+    if (existing && (existing.properties.sourceSystem !== 'automate:rule-seo-index-regression' ||
+        existing.properties.sourceId !== webPage.id)) throw new Error('SEO 依赖归属不一致');
     const ts = nowIso(context);
     if (!isCore || !hasRegression) {
       if (existing && existing.properties.status === 'active') {
@@ -8653,8 +8663,9 @@ function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason
       }
       return;
     }
-    const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${p.canonicalOk ?? 'unmeasured'}`;
+    const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${measured ? p.canonicalOk ?? 'unmeasured' : 'unmeasured'}`;
     if (existing) {
+      if (existing.properties.status === 'active' && existing.properties.reason === detail.slice(0, 2000)) return;
       await graph.edit(depRef, existing.revision, withUpdatedAt({
         status: 'active',
         reason: detail.slice(0, 2000),
@@ -8737,7 +8748,15 @@ async function listWebPages({ locale, pageRole, indexStatus } = {}, { objects })
     .filter(row => Object.entries(where).every(([field, value]) => row.properties[field] === value));
   return {
     total: rows.length,
-    items: rows.map(r => ({ ref: r.ref, revision: r.revision, ...r.properties })),
+    items: rows.map(r => {
+      const view = { ref: r.ref, revision: r.revision, ...r.properties };
+      // A manual registration can retain a historical edit even when the source omits the field.
+      if (view.htmlSignalsMeasured === false || view.httpStatus === 404) {
+        delete view.canonicalOk;
+        delete view.hreflangOk;
+      }
+      return view;
+    }),
   };
 }
 
@@ -9124,11 +9143,53 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
       geoCitationRateStatus: measuredRuns.length > 0 ? 'measured' : '未测量',
     },
     bottlenecks: {
+      // A current-state, in-app alert. No external action or inference about search indexing.
+      httpNotFound: pages.filter(p => p.properties.httpStatus === 404).map(({ ref, properties }) => ({
+        id: ref.id, path: properties.path, httpStatus: 404, observedAt: properties.httpObservedAt ?? null,
+      })),
       prMergedAwaitingDeploy: hypotheses.filter(h => h.properties.stage === 'pr_merged').map(h => h.ref.id),
       deployedAwaitingRecrawl: hypotheses.filter(h => h.properties.stage === 'deployed').map(h => h.ref.id),
       distributionPendingApproval: distAssets.filter(d => d.properties.status === 'pending_approval').map(d => d.ref.id),
     },
     machineryCompliance: compliance,
+  };
+}
+
+// Executed by the native pipeline before indexing. A registered URL can also have
+// historical alias objects, which must never receive a new observation.
+export async function verifyRegisteredWebPageCrawl(input, { objects }) {
+  const row = normalizePipelineRow(input);
+  const fail = reason => { throw new Error('站点巡检核验失败 ' + reason); };
+  const status = row.httpStatus;
+  if (![200, 404].includes(status)) fail('HTTP_STATUS_UNVERIFIED');
+  if (!isCanonicalHttpsUrl(row.url, row.path)) fail('UNTRUSTED_URL');
+  const url = new URL(row.url);
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(url.origin) ||
+      row.url !== url.origin + url.pathname || row.path !== url.pathname ||
+      row.sourceSystem !== 'pipe-mdn-site-crawl' || row.sourceId !== row.path) fail('UNTRUSTED_URL');
+  const at = Date.parse(row.httpObservedAt);
+  if (!Number.isFinite(at) || new Date(at).toISOString() !== row.httpObservedAt ||
+      at > Date.now() || row.occurredAt !== row.httpObservedAt ||
+      row.sourceVersion !== 'crawl:' + row.httpObservedAt.slice(0, 10)) fail('UNVERIFIED_TIME');
+  const pages = canonicalWebPages(await objects.queryAll({ type: 'WebPage' }));
+  const page = pages.find(p => p.ref.id === row.id);
+  if (!page || ['id', 'url', 'path', 'locale', 'name', 'contentIdentity', 'dataScope', 'pageRole']
+    .some(k => page.properties[k] !== row[k])) fail('UNREGISTERED_OWNER');
+  const old = page.properties;
+  if (old.httpObservedAt && (at < Date.parse(old.httpObservedAt) ||
+      (row.httpObservedAt === old.httpObservedAt && status !== old.httpStatus))) fail('STALE_RESPONSE');
+  if (status === 200 && (row.canonicalOk !== true || row.hreflangOk !== true)) fail('SEO_TAG_MISMATCH');
+  if (status === 404 && (row.canonicalOk !== undefined || row.hreflangOk !== undefined ||
+      row.indexStatus !== 'unknown')) fail('NO_HTML_EXPECTED');
+  if (!['noindex_intended', 'unknown'].includes(row.indexStatus)) fail('GSC_OWNED');
+  // A direct robots directive is crawl evidence. Removing it only establishes
+  // unknown, never indexed. GSC remains first in the WebPage source policy.
+  const indexStatus = status === 200 && (row.indexStatus === 'noindex_intended' || old.indexStatus === 'noindex_intended')
+    ? row.indexStatus : old.indexStatus;
+  return {
+    ...row, indexStatus, htmlSignalsMeasured: status === 200,
+    canonicalOk: status === 404 ? null : true, hreflangOk: status === 404 ? null : true,
+    http_latency_ms: buildDefaultWebPageTspRefs(row.id).httpLatencyMs,
   };
 }
 
@@ -11140,6 +11201,7 @@ export function register() {
     ['ReconcileGrowthFunnelAttribution', reconcileGrowthFunnelAttribution],
     ['HandleSeoIndexRegression', handleSeoIndexRegression],
     ['HandleSeoPipelineAuthStale', handleSeoPipelineAuthStale],
+    ['VerifyRegisteredWebPageCrawl', verifyRegisteredWebPageCrawl],
     ['GetSeoGeoOpsOverview', getSeoGeoOpsOverview],
     ['ListWebPages', listWebPages],
     ['ListBuyerIntentClusters', listBuyerIntentClusters],
@@ -11254,7 +11316,7 @@ export function register() {
       ['WebPageSiteCrawlSource', makeSeoGeoSourceProjection('WebPage', {
         id: 'id', name: 'name', url: 'url', path: 'path', locale: 'locale',
         pageRole: 'pageRole', contentIdentity: 'contentIdentity', indexStatus: 'indexStatus',
-        canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus',
+        canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus', httpObservedAt: 'httpObservedAt', htmlSignalsMeasured: 'htmlSignalsMeasured',
         dataScope: 'dataScope',
         httpLatencyMs: 'http_latency_ms',
         sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion', occurredAt: 'occurredAt',
