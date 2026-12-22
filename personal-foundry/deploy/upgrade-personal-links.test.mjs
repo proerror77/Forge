@@ -280,6 +280,25 @@ test('patch release preserves its contract and scopes the Apollo plan to the thr
   assert.throws(() => requireUnusedId(Array(200).fill(source), target.baselineId), /incomplete/);
   source.schedules[0].pinnedRelease = 'old';
   assert.throws(() => personalProjection(source, control), /explicit migration/);
+
+  const prev161 = { id: personal, version: '1.6.1', links: ['TaskSupportedByEvidence'] };
+  const cand162 = { ...prev161, version: '1.6.2' };
+  const upg162 = validateUpgrade(prev161, cand162);
+  assert.equal(upg162.patch, true);
+  assert.equal(upg162.tag, '162');
+  const src161 = structuredClone(current);
+  src161.solutions[1].version = '1.6.1';
+  src161.schedules = [{ ontology: personal, id: 'personal-schedule' }];
+  const scoped161 = { ...personalProjection(src161, control), baselineDigest: 'scoped161' };
+  assert.match(scoped161.baselineId, /^mdn-prod-personal-161-source-/);
+  const target162 = { ...makeTarget(scoped161, { ...next, version: '1.6.2' }, heads, 'sync', 'window', undefined, 'review'),
+    baselineDigest: 'target162' };
+  assert.match(target162.baselineId, /^mdn-prod-personal-162-/);
+  assert.match(target162.name, /1\.6\.2/);
+  const phases162 = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
+    'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
+  phases162[1].actions = ['align_and_activate:PersonalLife@1.6.2:release=1234567890ab'];
+  validatePlan({ readyToExecute: true, currentBaselineDigest: 'scoped161', targetBaselineDigest: 'target162', phases: phases162 }, scoped161, target162);
 });
 
 test('the patch stages both checked dependencies and restores the previous importer on rollback', t => {

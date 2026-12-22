@@ -176,3 +176,34 @@ for (const action of ['CreateTaskImpl', 'ScheduleEventImpl', 'MakeCommitmentImpl
     assert.deepEqual(await snapshot(), before);
   });
 }
+
+test('ResolvePersonIdentityImpl 将历史无 recordStatus 的 Person 激活为 active，并保留既有状态', async () => {
+  const { run, graph, add } = fixture();
+  const legacy = add('Person', 'person-p-legacy1', {
+    name: '历史联系人',
+    dedupeKey: 'p-legacy1',
+    isSelf: false,
+    recordStatus: null,
+  });
+  const active = add('Person', 'person-p-active1', {
+    name: '正常联系人',
+    dedupeKey: 'p-active1',
+    isSelf: false,
+    recordStatus: 'active',
+  });
+  const res1 = await run('ResolvePersonIdentityImpl', {
+    name: '历史联系人',
+    dedupeKey: 'p-legacy1',
+    identityRefs: [],
+  });
+  assert.deepEqual(res1, legacy);
+  assert.equal((await graph.read(legacy)).properties.recordStatus, 'active');
+
+  const res2 = await run('ResolvePersonIdentityImpl', {
+    name: '正常联系人',
+    dedupeKey: 'p-active1',
+    identityRefs: [],
+  });
+  assert.deepEqual(res2, active);
+  assert.equal((await graph.read(active)).properties.recordStatus, 'active');
+});
