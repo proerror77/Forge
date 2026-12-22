@@ -8,10 +8,11 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import {
-  readFreshUnifiedChannelSnapshot,
-  withChannelBusLock,
-} from '/Users/proerror/.mdn-company/runtime/sync/unified-channel-bus.mjs';
+// Checkouts share the repository module. Installed runtimes are sibling homes.
+const repositoryBus = new URL('../../mdn-foundry/sync/unified-channel-bus.mjs', import.meta.url);
+const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
+  existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
+);
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
