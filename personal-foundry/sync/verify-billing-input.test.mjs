@@ -202,3 +202,23 @@ test('子进程 --personal-home 的账单写入、状态与默认目录隔离，
   assert.ok(existsSync(join(selected, 'state', 'subs-alert-state.json')));
   assert.match(readFileSync(join(selected, 'pipeline-inputs', 'subs_billing_evidence.csv'), 'utf8'), /messages\/d/);
 });
+
+test('billingFailure 排除 GitHub 仓库/CI 通知误报，同时保留真实 GitHub 与 Anthropic 扣费失败', async () => {
+  const { billingFailure } = await import('./run-life-automation.mjs');
+  assert.equal(billingFailure({
+    from: 'CI Bot <notifications@github.com>',
+    subject: '[owner/repo] PR run failed: CI - Shopify payment tests (abc1234)',
+  }), false);
+  assert.equal(billingFailure({
+    from: 'GitHub Actions <noreply@example.invalid>',
+    subject: '[owner/repo] Workflow run failed: billing integration tests',
+  }), false);
+  assert.equal(billingFailure({
+    from: 'GitHub Billing <billing@github.com>',
+    subject: 'Payment failed for your GitHub subscription',
+  }), true);
+  assert.equal(billingFailure({
+    from: 'Anthropic <invoice@mail.anthropic.com>',
+    subject: 'NT$630.00 payment to Anthropic, PBC was unsuccessful',
+  }), true);
+});

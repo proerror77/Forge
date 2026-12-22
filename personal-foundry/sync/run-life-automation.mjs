@@ -776,10 +776,15 @@ async function runMeetingReminder(opts, personalClient, nowDate) {
 // ---------------------------------------------------------------------------
 
 const BILLING_QUERY = '(subject:(Payment Failed OR declined OR 扣款失败 OR 欠费 OR 账单 OR 賬單) OR "payment failed" OR "unsuccessful")';
+const NON_BILLING_CI_FROM = /(?:^|[<\s])notifications@github\.com(?:[>\s]|$)/i;
+const NON_BILLING_CI_SUBJECT = /^\s*(?:Re:\s*)?\[[^\]\s]+\/[^\]\s]+\]\s*(?:PR|Run|Workflow)\b/i;
 
 export function billingFailure({ subject, from }) {
-  return /(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subject) &&
-    /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai)/i.test(from + ' ' + subject);
+  const subj = String(subject ?? '');
+  const frm = String(from ?? '');
+  if (NON_BILLING_CI_FROM.test(frm) || NON_BILLING_CI_SUBJECT.test(subj)) return false;
+  return /(failed|unsuccessful|declined|失败|拒絕|欠费|past due|停服|释放预警)/i.test(subj) &&
+    /(pay|billing|card|invoice|扣|账单|賬單|stripe|dmit|x\.com|apple|openai|anthropic)/i.test(frm + ' ' + subj);
 }
 
 export function billingBridgePath() {
