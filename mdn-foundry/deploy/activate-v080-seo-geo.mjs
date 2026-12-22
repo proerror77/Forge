@@ -504,6 +504,24 @@ export function registeredCrawlPipeline() {
   return { name, targetDatasource, version: '1.1.0', definition };
 }
 
+// Separate immutable successor for pipe-mdn-gsc-sync: preserves strict /hyperframes/*
+// and unregistered URL quarantine while allowing registered retired pages (inSitemap=false)
+// to record GSC observations without triggering false quarantine spikes.
+export function registeredGscSyncPipeline() {
+  const { name, targetDatasource, definition } = structuredClone(SEO_GEO_PIPELINES[1]);
+  const cleanFields = definition.steps.find(step => step.id === 'clean_gsc_fields').outputFields;
+  definition.steps = definition.steps.map(step => step.id === 'quarantine_unregistered_leaked_url'
+    ? {
+        id: 'verify_registered_gsc_page',
+        kind: 'wasm_row_transform',
+        functionName: 'VerifyRegisteredWebPageGsc',
+        inputFields: [...cleanFields, 'inSitemap'],
+        outputFields: cleanFields,
+      }
+    : step);
+  return { name, targetDatasource, version: '1.1.0', definition };
+}
+
 export const SEO_GEO_SEMANTIC_INDEXES = [
   {
     name: 'BuyerIntentQuestionEmbedding',

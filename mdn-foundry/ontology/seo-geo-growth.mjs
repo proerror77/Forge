@@ -1806,6 +1806,14 @@ export const seoGeoFunctionTypes = [
     typeClasses: [{ kind: 'function-kind', name: 'pipeline-transform' }],
     renderHints: { category: 'ingestion' },
   },
+  {
+    apiName: 'VerifyRegisteredWebPageGsc',
+    description: '核验 GSC 同步行归属：保留已登记退役页面而不误判泄漏，继续阻断未登记与 /hyperframes/* 泄漏 URL',
+    parameters: { type: 'object', additionalProperties: true },
+    returns: { type: 'object', additionalProperties: true },
+    typeClasses: [{ kind: 'function-kind', name: 'pipeline-transform' }],
+    renderHints: { category: 'ingestion' },
+  },
   // Action handlers
   mutationFn('RegisterWebPage', '登记官网规范页面与初始 TSP 引用', registerWebPageParams, 'WebPage'),
   mutationFn('RegisterBuyerIntentCluster', '登记买家意图词簇与唯一主承接页链接', registerBuyerIntentClusterParams, 'BuyerIntentCluster'),

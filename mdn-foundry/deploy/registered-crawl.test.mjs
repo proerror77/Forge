@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { verifyRegisteredWebPageCrawl, handleSeoIndexRegression, deriveEditPolicies } from '../implementation.mjs';
+import { verifyRegisteredWebPageCrawl, verifyRegisteredWebPageGsc, handleSeoIndexRegression, deriveEditPolicies } from '../implementation.mjs';
 import { crawlSiteInventory } from '../sync/extract-seo-geo-inputs.mjs';
-import { registeredCrawlPipeline, SEO_GEO_PIPELINES } from './activate-v080-seo-geo.mjs';
+import { registeredCrawlPipeline, registeredGscSyncPipeline, SEO_GEO_PIPELINES } from './activate-v080-seo-geo.mjs';
 
 const url = 'https://www.mandonothing.com/practice/http/';
 const page = {
@@ -121,4 +121,27 @@ test('handleSeoIndexRegression 在 404/htmlSignalsMeasured=false 时不以旧 HT
   );
   assert.equal(creates.length, 1);
   assert.match(creates[0].props.reason, /canonicalOk=unmeasured/);
+});
+
+test('registeredGscSyncPipeline v1.1.0 放行已登记退役页并继续阻断未登记与 /hyperframes/* 泄漏', async () => {
+  const initial = structuredClone(SEO_GEO_PIPELINES);
+  const next = registeredGscSyncPipeline();
+  assert.equal(next.name, 'pipe-mdn-gsc-sync');
+  assert.equal(next.version, '1.1.0');
+  assert.deepEqual(SEO_GEO_PIPELINES, initial);
+  const baseRow = {
+    id: page.ref.id, name: 'HTTP', url, path: '/practice/http/', locale: 'en',
+    indexStatus: 'crawled_not_indexed', inSitemap: false,
+  };
+  const okRetired = await verifyRegisteredWebPageGsc(baseRow, context);
+  assert.equal(okRetired.id, page.ref.id);
+  assert.equal('inSitemap' in okRetired, false);
+  await assert.rejects(
+    verifyRegisteredWebPageGsc({ ...baseRow, id: 'page-en-unregistered', url: 'https://www.mandonothing.com/leak/', path: '/leak/' }, context),
+    /UNREGISTERED_LEAKED_URL/,
+  );
+  await assert.rejects(
+    verifyRegisteredWebPageGsc({ ...baseRow, url: 'https://www.mandonothing.com/hyperframes/demo/', path: '/hyperframes/demo/', inSitemap: true }, context),
+    /HYPERFRAMES_LEAK/,
+  );
 });

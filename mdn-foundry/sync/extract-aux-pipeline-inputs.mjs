@@ -373,7 +373,7 @@ async function loadPersonalCalendarDenyIds(fetchImpl = fetch, { strict = false }
       const res = await fetchImpl(`${personalUrl}/ontology/query`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: { type: 'Event', limit: 200, select: ['eventKind', 'externalCalendarEventId'], ...(cursor ? { cursor } : {}) } }),
+        body: JSON.stringify({ query: { type: 'Event', limit: 100, ...(cursor ? { cursor } : {}) } }),
         signal: AbortSignal.timeout(8_000),
       });
       if (!res.ok) {
@@ -1382,47 +1382,82 @@ export async function verifyScheduleSnapshot({
 
   const windowStartMs = now.getTime() - 7 * 86400_000;
   const windowEndMs = now.getTime() + 14 * 86400_000;
-  const startUnix = String(Math.floor(windowStartMs / 1000));
-  const endUnix = String(Math.floor(windowEndMs / 1000));
+  const startSec = Math.floor(windowStartMs / 1000);
+  const endSec = Math.floor(windowEndMs / 1000);
   const env = buildAugmentedEnv(process.env);
-  const events = [];
-  let pageToken;
-  const pages = new Set();
-  do {
-    if (pages.size >= 50) throw new Error('日程分页超限');
-    const out = await runCommand(larkCli, [
-      'calendar', 'events', 'instance_view',
-      '--calendar-id', calendarId,
-      '--start-time', startUnix,
-      '--end-time', endUnix,
-      '--page-size', '50',
-      '--as', 'user',
-      '--format', 'json',
-      ...(pageToken ? ['--page-token', pageToken] : []),
-    ], { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
-    if (out?.ok === false) throw new Error('日程列表读取失败');
-    let parsed;
-    try {
-      parsed = JSON.parse(String(out?.stdout ?? '').trim());
-    } catch {
-      throw new Error('日程列表读取失败');
-    }
-    const data = parsed?.data;
-    if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) {
-      throw new Error('日程列表读取失败');
-    }
-    events.push(...data.items);
-    if (data.has_more === false) {
-      if (data.next_page_token || data.page_token) throw new Error('日程分页不完整');
-      break;
-    }
-    pageToken = data.page_token ?? data.next_page_token;
-    if (data.has_more !== true || !data.items.length || typeof pageToken !== 'string' ||
-        !pageToken.trim() || pages.has(pageToken)) {
-      throw new Error('日程分页不完整');
-    }
-    pages.add(pageToken);
-  } while (pageToken);
+  const INSTANCE_VIEW_CAP = 1000;
+
+  async function fetchInstanceViewRange(rangeStartSec, rangeEndSec) {
+    const collected = [];
+    let pageToken;
+    const pages = new Set();
+    do {
+      if (pages.size >= 50) throw new Error('日程分页超限');
+      const args = [
+        'calendar', 'events', 'instance_view',
+        '--calendar-id', calendarId,
+        '--start-time', String(rangeStartSec),
+        '--end-time', String(rangeEndSec),
+        '--as', 'user',
+        '--format', 'json',
+        ...(pageToken ? ['--params', JSON.stringify({ page_token: pageToken })] : []),
+      ];
+      let out;
+      try {
+        out = await runCommand(larkCli, args, { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
+      } catch {
+        throw new Error('日程列表读取失败');
+      }
+      if (out?.ok === false) throw new Error('日程列表读取失败');
+      let parsed;
+      try {
+        parsed = JSON.parse(String(out?.stdout ?? '').trim());
+      } catch {
+        throw new Error('日程列表读取失败');
+      }
+      const data = parsed?.data;
+      if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) {
+        throw new Error('日程列表读取失败');
+      }
+      if (data.items.length >= INSTANCE_VIEW_CAP) throw new Error('日程分页不完整');
+      collected.push(...data.items);
+      if (data.has_more === false || data.has_more === undefined) {
+        if (data.next_page_token || data.page_token) throw new Error('日程分页不完整');
+        break;
+      }
+      pageToken = data.page_token ?? data.next_page_token;
+      if (data.has_more !== true || !data.items.length || typeof pageToken !== 'string' ||
+          !pageToken.trim() || pages.has(pageToken)) {
+        throw new Error('日程分页不完整');
+      }
+      pages.add(pageToken);
+    } while (pageToken);
+    return collected;
+  }
+
+  // 飞书 calendar events instance_view 单窗上限 1000 且通常无分页令牌：
+  // 通过整窗（-7d ~ +14d）与三段 7 天子窗交叉比对身份集合，阻断静默截断或边界漏页。
+  const fullWindowEvents = await fetchInstanceViewRange(startSec, endSec);
+  const chunkSpan = 7 * 86400;
+  const chunkEvents = [];
+  for (let s = startSec; s < endSec; s += chunkSpan) {
+    const e = Math.min(endSec, s + chunkSpan);
+    chunkEvents.push(...(await fetchInstanceViewRange(s, e)));
+  }
+  const fullKeys = new Set(fullWindowEvents.map(ev => {
+    const id = calendarIdentity(ev);
+    if (!id.eventId) throw new Error('日程身份缺失或重复');
+    return calendarIdentityKey(id);
+  }));
+  const chunkKeys = new Set(chunkEvents.map(ev => {
+    const id = calendarIdentity(ev);
+    if (!id.eventId) throw new Error('日程身份缺失或重复');
+    return calendarIdentityKey(id);
+  }));
+  if (fullKeys.size !== chunkKeys.size || [...fullKeys].some(k => !chunkKeys.has(k))) {
+    throw new Error('日程分页不完整');
+  }
+  const events = fullWindowEvents;
 
   const scheduleCounts = {
     totalObserved: 0,

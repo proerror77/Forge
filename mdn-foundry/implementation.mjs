@@ -9193,6 +9193,29 @@ export async function verifyRegisteredWebPageCrawl(input, { objects }) {
   };
 }
 
+// Executed by pipe-mdn-gsc-sync v1.1.0 before indexing: keeps /hyperframes/* and
+// unregistered leaked URLs quarantined while letting registered retired pages pass
+// without false sitemap_unregistered_leaked_url quarantine spikes.
+export async function verifyRegisteredWebPageGsc(input, { objects }) {
+  const row = normalizePipelineRow(input);
+  const fail = reason => { throw new Error('站点 GSC 核验失败 ' + reason); };
+  if (typeof row.path !== 'string' || /^\/hyperframes(?:\/|$)/i.test(row.path)) fail('HYPERFRAMES_LEAK');
+  if (!isCanonicalHttpsUrl(row.url, row.path)) fail('UNTRUSTED_URL');
+  const url = new URL(row.url);
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(url.origin) ||
+      row.url !== url.origin + url.pathname || row.path !== url.pathname) fail('UNTRUSTED_URL');
+  const inSitemap = row.inSitemap === true || row.inSitemap === 'true';
+  if (!inSitemap) {
+    const pages = canonicalWebPages(await objects.queryAll({ type: 'WebPage' }));
+    const owner = pages.find(p => p.ref.id === row.id);
+    if (!owner || ['id', 'url', 'path', 'locale'].some(k => owner.properties[k] !== row[k])) {
+      fail('UNREGISTERED_LEAKED_URL');
+    }
+  }
+  const { inSitemap: _omitInSitemap, ...clean } = row;
+  return clean;
+}
+
 function makeSeoGeoSourceProjection(objectType, fieldMapping) {
   return {
     fields: Object.keys(fieldMapping),
@@ -11202,6 +11225,7 @@ export function register() {
     ['HandleSeoIndexRegression', handleSeoIndexRegression],
     ['HandleSeoPipelineAuthStale', handleSeoPipelineAuthStale],
     ['VerifyRegisteredWebPageCrawl', verifyRegisteredWebPageCrawl],
+    ['VerifyRegisteredWebPageGsc', verifyRegisteredWebPageGsc],
     ['GetSeoGeoOpsOverview', getSeoGeoOpsOverview],
     ['ListWebPages', listWebPages],
     ['ListBuyerIntentClusters', listBuyerIntentClusters],

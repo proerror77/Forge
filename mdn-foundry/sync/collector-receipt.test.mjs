@@ -492,33 +492,33 @@ test('日程核验要求完整分页、个人隔离与窗内历史一致，拒�
     ...extra,
   });
   const t0 = Math.floor(Date.parse('2026-12-22T03:00:00Z') / 1000);
+  const allItems = [
+    baseEvent('ev-biz-1', '客户甲方案评审', t0, t0 + 3600),
+    baseEvent('ev-personal-re', '下午去健身房', t0 + 1800, t0 + 3600),
+    baseEvent('ev-personal-deny', '普通标题但命中个人隔离表', t0 + 3600, t0 + 7200),
+    baseEvent('ev-cancelled', '取消的同步会', t0 + 7200, t0 + 9000, { status: 'cancelled' }),
+  ];
   const paginatedRunner = async (_, args) => {
     assert.equal(args[1], 'events');
     assert.equal(args[2], 'instance_view');
-    const isPage2 = args.includes('--page-token');
-    return {
-      ok: true,
-      stdout: JSON.stringify({
+    const s = Number(args[args.indexOf('--start-time') + 1]);
+    const e = Number(args[args.indexOf('--end-time') + 1]);
+    const inRange = allItems.filter(it => Number(it.end_time.timestamp) >= s && Number(it.start_time.timestamp) <= e);
+    const isFull = (e - s) > 8 * 86400;
+    if (isFull) {
+      const isPage2 = args.includes('--params');
+      return {
         ok: true,
-        code: 0,
-        data: isPage2
-          ? {
-              has_more: false,
-              items: [
-                baseEvent('ev-personal-deny', '普通标题但命中个人隔离表', t0 + 3600, t0 + 7200),
-                baseEvent('ev-cancelled', '取消的同步会', t0 + 7200, t0 + 9000, { status: 'cancelled' }),
-              ],
-            }
-          : {
-              has_more: true,
-              page_token: 'p2',
-              items: [
-                baseEvent('ev-biz-1', '客户甲方案评审', t0, t0 + 3600),
-                baseEvent('ev-personal-re', '下午去健身房', t0 + 1800, t0 + 3600),
-              ],
-            },
-      }),
-    };
+        stdout: JSON.stringify({
+          ok: true,
+          code: 0,
+          data: isPage2
+            ? { has_more: false, items: inRange.slice(2) }
+            : { has_more: true, page_token: 'p2', items: inRange.slice(0, 2) },
+        }),
+      };
+    }
+    return { ok: true, stdout: JSON.stringify({ ok: true, code: 0, data: { items: inRange } }) };
   };
   const okRes = await verifyAuxSnapshot('schedules', {
     gatewayUrl, token: 'test', now, fetchImpl,

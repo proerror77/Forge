@@ -106,7 +106,7 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   assert.equal(doc.objectTypes.length, 46, 'Expected 31 v0.7.2 + 5 SEO/GEO + 10 additional ProcessLogs = 46 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 122, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 10 ProcessLog = 122 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
-  assert.equal(doc.functionTypes.length, 159, 'Expected 113 v0.7.2 + 37 SEO/GEO + 4 ML Scoring + 5 release Functions = 159');
+  assert.equal(doc.functionTypes.length, 160, 'Expected 113 v0.7.2 + 38 SEO/GEO + 4 ML Scoring + 5 release Functions = 160');
   assert.equal(doc.dataSources.length, 11, 'Expected 7 v0.7.2 + 4 SEO/GEO DataSources = 11');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
