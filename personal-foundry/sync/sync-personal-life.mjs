@@ -4478,7 +4478,9 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
             metas.some(m => m.obs !== obs || !m.eligible)) continue;
         if (ordered.some(i => grounded(i) || covered.has(i))) continue;
         const rows = metas.map(m => m.eligible);
-        if (rows.some(r => WORK_OR_QUOTED.test(r.text) || THIRD_PARTY.test(r.text) || SHARED.test(r.text))) continue;
+        if (rows.some(r => WORK_OR_QUOTED.test(r.text) || OMISSION_WORK_OR_QUOTE.test(r.text) ||
+            THIRD_PARTY.test(r.text) || SHARED.test(r.text) || OMISSION_CONDITIONAL.test(r.text) ||
+            OMISSION_LAUGHTER.test(r.text))) continue;
         if (rows.some((r, idx) => idx > 0 && !closeSameDay(rows[0], r))) continue;
         const tailIdx = metas.at(-1).index;
         const laterRows = obs.transcript.split('\n').map((_, idx) => metas[0].rows[idx])
@@ -4486,14 +4488,17 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
         if (isWithdrawnByLater({ ...rows.at(-1), text: rows.map(r => r.text).join(' ') }, laterRows)) continue;
 
         if (kind === 'commitments') {
-          const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !NEGATED.test(r.text) &&
-            !FINISHED.test(r.text) && (PROMISED.test(r.text) || isSpokenCommitment(r.text)));
+          const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !UNSETTLED.test(r.text) &&
+            !REQUEST.test(r.text) && !NEGATED.test(r.text) && !CANCEL.test(r.text) &&
+            !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text) &&
+            (PROMISED.test(r.text) || isSpokenCommitment(r.text)));
           if (anchor) {
             review.push({ kind: 'commitments', reason: 'unclear_delivery', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
             covered.add(anchor.n);
           }
         } else if (kind === 'decisions') {
-          const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !FINISHED.test(r.text) &&
+          const anchor = rows.find(r => r.self && !QUESTION.test(r.text) && !UNSETTLED.test(r.text) &&
+            !REQUEST.test(r.text) && !FINISHED.test(r.text) && !/昨天|\byesterday\b/i.test(r.text) &&
             DECIDED.test(r.text) && !DECISION_UNDECIDED.test(r.text) && !DECISION_REVERSED.test(r.text));
           if (anchor) {
             review.push({ kind: 'decisions', reason: 'unconfirmed_choice', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
@@ -4503,19 +4508,26 @@ function reconcileWechatReview(chunk, checked, proposals, rawDeclarations = null
           if (item.operation === 'cancel' || item.operation === 'reschedule') continue;
           const selfRows = rows.filter(r => r.self);
           if (!selfRows.length) continue;
-          if (selfRows.some(r => NEGATED.test(r.text) || CANCEL.test(r.text) || FINISHED.test(r.text))) continue;
+          if (selfRows.some(r => NEGATED.test(r.text) || CANCEL.test(r.text) ||
+              OMISSION_CANCELLED.test(r.text) || FINISHED.test(r.text))) continue;
           // Gather cited lines plus up to 2 preceding same-exchange lines so a
           // short self confirmation ("是的") inherits the booking & time context.
           const firstIdx = metas[0].index;
+          const validEventCtx = r => r && !WORK_OR_QUOTED.test(r.text) && !OMISSION_WORK_OR_QUOTE.test(r.text) &&
+            !THIRD_PARTY.test(r.text) && !SHARED.test(r.text) && !OMISSION_CONDITIONAL.test(r.text) &&
+            !OMISSION_LAUGHTER.test(r.text) && !NEGATED.test(r.text) && !CANCEL.test(r.text) &&
+            !OMISSION_CANCELLED.test(r.text) && !FINISHED.test(r.text);
           const contextRows = [
-            ...metas[0].rows.slice(Math.max(0, firstIdx - 2), firstIdx).filter(r => r && closeSameDay(r, rows[0]) && !WORK_OR_QUOTED.test(r.text) && !THIRD_PARTY.test(r.text)),
-            ...rows,
+            ...metas[0].rows.slice(Math.max(0, firstIdx - 2), firstIdx).filter(r => closeSameDay(r, rows[0]) && validEventCtx(r)),
+            ...rows.filter(validEventCtx),
           ];
           const hasTime = contextRows.some(r => WHEN.test(r.text) || REVIEW_TIME.test(r.text));
-          const hasActivity = contextRows.some(r => MULTI_BUBBLE_ACTIVITY.test(r.text) || REVIEW_VISIT.test(r.text) || REVIEW_SERVICE.test(r.text));
+          const hasPersonalActivity = contextRows.some(r =>
+            (r.self || OMISSION_PEER_INVOLVES_SELF.test(r.text)) &&
+            (MULTI_BUBBLE_ACTIVITY.test(r.text) || REVIEW_VISIT.test(r.text) || REVIEW_SERVICE.test(r.text)));
           const selfEngaged = selfRows.some(r => !QUESTION.test(r.text) &&
             (MULTI_BUBBLE_ACTIVITY.test(r.text) || REVIEW_VISIT.test(r.text) || MULTI_BUBBLE_CONFIRM.test(r.text)));
-          if (hasTime && hasActivity && selfEngaged) {
+          if (hasTime && hasPersonalActivity && selfEngaged) {
             const anchor = selfRows.find(r => !MULTI_BUBBLE_CONFIRM.test(r.text)) ?? selfRows[0];
             review.push({ kind: 'events', reason: 'tentative_time', evidenceId: obs._evidenceId, sourceNos: [anchor.n], origin: 'model' });
             covered.add(anchor.n);

@@ -221,6 +221,52 @@ test('二审保留口语承诺与将来启动计划，拦截同段后续撤回�
   );
   assert.equal(multi.batch.events.length, 0);
   assert.ok(multi.review.some(r => r.kind === 'events' && r.sourceNos.includes(3)));
+
+  // 4b. Conditional / hypothetical Pass-1 proposals and peer-solo acknowledgments
+  //     must never be rescued into the private review queue.
+  const condCommit = await fixture(
+    [dm('b', '我: 如果你需要，我明天会给你寄两本书')],
+    [],
+    {
+      ...primary(1),
+      audit: [[1, '承诺', '条件寄书']],
+      commitments: [{ key: 'c1', direction: 'by_self', evidenceId: 'b', sourceNos: [1] }],
+    },
+  );
+  assert.deepEqual(condCommit.review, []);
+
+  const condDecision = await fixture(
+    [dm('b', '我: 如果明天不下雨的话，我决定去爬山')],
+    [],
+    {
+      ...primary(1),
+      audit: [[1, '决定', '条件爬山']],
+      decisions: [{ key: 'd1', evidenceId: 'b', sourceNos: [1] }],
+    },
+  );
+  assert.deepEqual(condDecision.review, []);
+
+  const condEvent = await fixture(
+    [dm('b', '我: 要是明晚有空的话，我们一起去打球')],
+    [],
+    {
+      ...primary(1),
+      audit: [[1, '活动', '条件打球']],
+      events: [{ key: 'e1', operation: 'schedule', evidenceId: 'b', sourceNos: [1] }],
+    },
+  );
+  assert.deepEqual(condEvent.review, []);
+
+  const peerSoloAck = await fixture(
+    [dm('b', '甲: 明天下午我去打球', '我: 好的')],
+    [],
+    {
+      ...primary(2),
+      audit: [[1, '事实', '对方行程'], [2, '闲聊', '简短回应']],
+      events: [{ key: 'e1', operation: 'schedule', evidenceId: 'b', sourceNos: [1, 2] }],
+    },
+  );
+  assert.deepEqual(peerSoloAck.review, []);
   // 5. Structural-only second pass accepts unseen everyday Chinese without verb whitelists,
   //    accepts just-booked future events ("刚刚约了..."), and rejects conditional/laughter banter.
   const plan = await fixture(
