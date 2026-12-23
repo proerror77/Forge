@@ -86,11 +86,19 @@ function createInMemoryGraph() {
   return { add, run, graph, links, rows };
 }
 
-test('v0.10.0 3-tier Action Governance partitions all 92 compiled Actions and matches mdn-mcp app-scopes.json 1:1', async () => {
-  const { bundle } = await compileMdnCompanyOntology(resolveDefaultFoundryEngineDir());
+test('v0.10.x 3-tier Action Governance partitions all 92 compiled Actions and matches mdn-mcp app-scopes.json 1:1', async () => {
+  const { model, bundle } = await compileMdnCompanyOntology(resolveDefaultFoundryEngineDir());
   const doc = bundle.document;
-  assert.equal(doc.version, '0.10.0');
+  assert.equal(doc.version, '0.10.1');
   assert.equal(doc.actionTypes.length, 92);
+
+  for (const fnName of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
+    const itemProps = doc.functionTypes.find(f => f.apiName === fnName).returns.properties.activeOpportunities.properties.items.items.properties;
+    assert.ok(itemProps.referredByPersonRef, `${fnName} must declare referredByPersonRef`);
+    assert.ok(itemProps.referredByPersonName, `${fnName} must declare referredByPersonName`);
+    assert.ok(itemProps.pipelineTrack, `${fnName} must declare pipelineTrack`);
+  }
+  assert.ok(model);
 
   const byTier = { business_intent: [], system_orchestration: [], hitl_approval_gate: [] };
   for (const action of doc.actionTypes) {
