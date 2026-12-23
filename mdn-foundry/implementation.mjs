@@ -1353,16 +1353,18 @@ function triageCommunicationIntake({ intake }, context) {
       /再出一份|仔细看|一页简历|创始人介绍|企业微信|企微|商业计划书|\bBP\b|\bPPT\b|\bdeck\b|公司\s*Profile|Profile|估值|出让|产品介绍|公司介绍|能力介绍|项目进展|推进|立项|推广|方案|报价|试点|\bSOW\b|合同|对接|约时间|约见|当面沟通|元旦后|碰一次|碰面|拉会|约一下|下周.*约|一起吃个饭/i;
     const intakeCombinedText = `${p.name ?? ''} ${p.topicSummary ?? ''} ${p.peerLabel ?? ''}`;
     const explicitCollectorNoise = COLLECTOR_NOISE_GUARD_RE.test(String(p.triageReason ?? ''));
-    const isNonBusinessClass = ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass);
+    const isHardNoiseClass = ['ads', 'personal', 'service'].includes(p.relationshipClass);
+    const isInternalClass = p.relationshipClass === 'internal';
     const hasCollateralCue =
-      Boolean(p.collateralIntent && p.collateralIntent !== 'none') && !isNonBusinessClass && !explicitCollectorNoise;
+      Boolean(p.collateralIntent && p.collateralIntent !== 'none') && !isHardNoiseClass && !explicitCollectorNoise;
     const hasBusinessActionCue =
-      !isNonBusinessClass && !explicitCollectorNoise && BUSINESS_ACTION_CUE_RE.test(intakeCombinedText);
+      !isHardNoiseClass && !explicitCollectorNoise && BUSINESS_ACTION_CUE_RE.test(intakeCombinedText);
     const isUnclassifiedBusinessAction =
       ['feishu_realtime_bridge', 'feishu_im', 'feishu_mail', 'gmail', 'wechat'].includes(p.sourceSystem || p.channel) &&
-      p.relationshipClass === 'unknown' &&
+      (p.relationshipClass === 'unknown' || isInternalClass) &&
       !SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) &&
       (hasBusinessActionCue || hasCollateralCue);
+    const isNonBusinessClass = isHardNoiseClass || (isInternalClass && !isUnclassifiedBusinessAction);
     const isChurnedOrg = matchedOrg?.properties.customerStatus === 'churned';
     const isSystemOrUnknownNoise =
       SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) ||

@@ -364,6 +364,39 @@ test('P0 #5: Unclassified batch feishu_im business cues escape archived_noise wi
   assert.equal(p2.triageState, 'decision_escalated');
   assert.equal(p2.resultObjectType, 'Decision');
   assert.ok(p2.resultObjectId);
+
+  // Internal collaborator threads with explicit deliverable/profile cues (e.g. live 12/23 Charles Company Profile)
+  // must NOT be dropped to archived_noise, while routine internal chatter still archives cleanly.
+  const internalProfile = makeIntake('comm-in-internal-charles-profile', {
+    relationshipClass: 'internal',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: '飞书单聊·孩子与笔记',
+    topicSummary: 'Charles，这两份是我们的公司 Profile，你可以先拿来参考一下，看看内容或表达上有没有需要调整的地方',
+  });
+  const res3 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', internalProfile.id) }, {
+    objects: [ownerSonic(), internalProfile],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', internalProfile.id), to: ref('Person', 'person-sonic') }],
+  });
+  const p3 = res3.objects.get(`CommunicationIntake/${internalProfile.id}`).properties;
+  assert.equal(p3.triageState, 'decision_escalated');
+  assert.equal(p3.resultObjectType, 'Decision');
+  assert.ok(p3.resultObjectId);
+
+  const internalChatter = makeIntake('comm-in-internal-chatter', {
+    relationshipClass: 'internal',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: '飞书单聊·孩子与笔记',
+    topicSummary: '好的收到，早点休息',
+  });
+  const res4 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', internalChatter.id) }, {
+    objects: [ownerSonic(), internalChatter],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', internalChatter.id), to: ref('Person', 'person-sonic') }],
+  });
+  assert.equal(res4.objects.get(`CommunicationIntake/${internalChatter.id}`).properties.triageState, 'archived_noise');
 });
 
 test('P0 #5: Confirmed commitment enters Commitment with receipt; unconfirmed/tentative requests are rejected; tentative meetings never promote to synced', async () => {
