@@ -9815,11 +9815,13 @@ export async function checkGrowthMachineryCompliance({ referenceTime } = {}, con
     () => objects.queryAll({ type: 'GeoCitationRun' }),
   ]);
 
+  const approvedCasePages = pages.filter(p => p.properties.contentIdentity === 'approved_client_case');
+  const publishedAssets = distAssets.filter(a => ['published', 'verified'].includes(a.properties.status));
   const [hypPageMap, hypEvMap, pageEvMap, distDispMap] = await allOrSerial([
     () => batchFollow(objects, hypotheses, 'targetPage'),
     () => batchFollow(objects, hypotheses, 'evidences'),
-    () => batchFollow(objects, pages, 'evidences'),
-    () => batchFollow(objects, distAssets, 'externalDispatch'),
+    () => batchFollow(objects, approvedCasePages, 'evidences'),
+    () => batchFollow(objects, publishedAssets, 'externalDispatch'),
   ]);
 
   // 1. Release drift: PR merged without deploy confirmation, or deployed without matching direct/batched attested SHA or valid timeline
