@@ -117,15 +117,18 @@ test('RecordOperationalTelemetry stores idempotent sanitized telemetry decoupled
   assert(elapsed < 500, `CanApplyFeishuTaskCompletion should be pure graph check (<500ms), got ${elapsed}ms`);
 });
 
-test('All non-interface MDNCompany actions declare objectParameters for single-type refs', () => {
+test('All required non-interface MDNCompany action single-type refs are declared in objectParameters and optional refs remain Foundry 0.20.2 compatible', () => {
   const skipped = new Set(['RecordDependency']);
   for (const a of ontology.actionTypes) {
     if (skipped.has(a.apiName)) continue;
     const props = a.parameters?.properties || {};
+    const req = new Set(a.parameters?.required || []);
     const objP = a.objectParameters || {};
     for (const [k, s] of Object.entries(props)) {
       if (s?.type === 'object' && s?.properties?.id && s?.properties?.type?.enum?.length === 1) {
-        assert.ok(objP[k], `${a.apiName}.${k} missing from objectParameters`);
+        if (req.has(k)) {
+          assert.ok(objP[k], `Required ref ${a.apiName}.${k} missing from objectParameters`);
+        }
       }
     }
   }

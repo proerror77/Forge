@@ -171,10 +171,12 @@ function enrichActionObjectParameters(actions, validObjectTypes) {
   for (const action of actions) {
     if (INTERFACE_ACTION_PARAM_SKIP.has(action.apiName)) continue;
     const props = action.parameters?.properties;
+    const required = new Set(action.parameters?.required ?? []);
     if (!props || typeof props !== 'object') continue;
     const objParams = { ...(action.objectParameters ?? {}) };
     let changedObj = false;
     for (const [paramName, schema] of Object.entries(props)) {
+      if (!required.has(paramName)) continue;
       const singleTypes = schema?.type === 'object' && schema?.properties?.id ? schema?.properties?.type?.enum : null;
       if (Array.isArray(singleTypes) && singleTypes.length === 1 && validObjectTypes.has(singleTypes[0]) && !objParams[paramName]) {
         objParams[paramName] = singleTypes[0];

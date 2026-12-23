@@ -178,12 +178,7 @@ test('所有操作都经过守卫', () => {
   assert.deepEqual(unguarded, []);
 });
 
-const DERIVED_EDIT_EXEMPTIONS = {
-  SubmitCrmSalesSignal: '新建 Evidence，同名参数描述的是新对象',
-  UpdateCommitmentMetadata: '编辑 Commitment，可选 recipientOrg / ownerPerson 仅用于替换关系链接，不编辑来源组织或联系人属性',
-  UpdateOpportunityDetails: '编辑 Opportunity（已有独立商机字段权威单测覆盖），可选 organization / primaryContact / ownerPerson 仅用于替换关系链接',
-  UpdateProjectDimensions: '编辑 Project，可选组织与人员引用仅用于替换关系链接，不编辑来源组织或联系人属性',
-};
+const DERIVED_EDIT_EXEMPTIONS = { SubmitCrmSalesSignal: '新建 Evidence，同名参数描述的是新对象' };
 const DERIVED_EDIT_CASES = {
   MergeOrganizations: () => ({
     objects: [crmOrg('org-acc_1'), crmOrg('org-acc_2', { name: 'B' }), mergeDecision],
