@@ -517,7 +517,7 @@ test('P0 #4: CorrectEventFlight rebinds terminal completed CX377 -> CX369 preser
     flightNumber: 'CX377',
     carrierCode: 'CX',
     rescheduleCount: 0,
-    calendarProvider: 'feishu_calendar',
+    calendarProvider: 'feishu_primary',
     externalCalendarEventId: '0b18a5f4-5231-4e23-a16e-30043500b7d9_0',
     calendarSyncState: 'synced',
     window: {
@@ -577,6 +577,7 @@ test('P0 #4: CorrectEventFlight rebinds terminal completed CX377 -> CX369 preser
   assert.ok(evLinks.length >= 2, 'New correction audit Evidence must be linked');
 
   // 2. Outbound Feishu calendar sync MUST emit calendar_update for this completed Event (pending writeback!)
+  // AND RequestSelfSyncImpl MUST accept this completed Event calendar_update without PersonalSourceDrift!
   const plan = planPersonalCalendarOutboundSync({
     events: [updated],
     personalCalendarId: 'cal-personal',
@@ -585,6 +586,17 @@ test('P0 #4: CorrectEventFlight rebinds terminal completed CX377 -> CX369 preser
   assert.equal(plan.updates[0].req.input.operation, 'calendar_update');
   assert.equal(plan.updates[0].eventId, 'evt-fcal-83d4462a4404446953');
   assert.equal(plan.updates[0].externalCalendarEventId, '0b18a5f4-5231-4e23-a16e-30043500b7d9_0');
+
+  const deferredEffects = [];
+  const syncRecRef = await register().handlers.get('RequestSelfSyncImpl')(plan.updates[0].req.input, {
+    objects: graph,
+    now: '2026-12-23T04:40:00.000Z',
+    edit: async (_subject, fn) => fn(graph),
+    deferEffect: eff => deferredEffects.push(eff),
+  });
+  assert.equal(syncRecRef.type, 'ExternalSyncRecord');
+  assert.equal(deferredEffects.length, 1);
+  assert.equal(deferredEffects[0].handler, 'FeishuConnectorEffectV2');
 
   // 3. Also test correcting a prematurely completed flight WITHOUT arrival verification -> reopens to confirmed
   await run('CorrectEventFlightImpl', {

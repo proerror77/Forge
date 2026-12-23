@@ -650,7 +650,7 @@ export const personRecordMachinery = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.8.2',
+  version: '1.8.3',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,
