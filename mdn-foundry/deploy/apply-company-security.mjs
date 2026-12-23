@@ -18,9 +18,9 @@ import {
 async function main() {
   const home = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   const cfg = parseEnv(readFileSync(join(home, 'env'), 'utf8'));
-  const schema = cfg.EIGOS_PG_SCHEMA || 'eigos_v030';
+  const schema = cfg.FOUNDRY_PG_SCHEMA || cfg.EIGOS_PG_SCHEMA || 'eigos_v030';
   const engineDir = resolve(cfg.MDN_FOUNDRY_ENGINE_DIR);
-  const manifestPath = resolve(cfg.EIGOS_SOLUTION_MANIFEST);
+  const manifestPath = resolve(cfg.FOUNDRY_SOLUTION_MANIFEST || cfg.EIGOS_SOLUTION_MANIFEST);
   Object.assign(process.env, cfg, { FOUNDRY_PG_SCHEMA: schema });
 
   const fromEngine = rel => import(pathToFileURL(resolve(engineDir, 'packages', rel + '.js')).href);

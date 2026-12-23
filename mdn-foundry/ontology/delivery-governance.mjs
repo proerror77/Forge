@@ -613,7 +613,14 @@ export const deliveryObjectTypes = [
           "prominent": true,
           "group": "delivery"
         }
-      }
+      },
+      "sourceSystem": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceSystem" },
+      "sourceId": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceId" },
+      "sourceVersion": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceVersion" },
+      "occurredAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "occurredAt" },
+      "recordedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "recordedAt" },
+      "updatedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "updatedAt" },
+      "confirmationState": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "confirmationState" }
     },
     "typeClasses": [
       {
@@ -629,7 +636,21 @@ export const deliveryObjectTypes = [
       "group": "delivery",
       "icon": "list-checks"
     },
-    "interfaces": {}
+    "interfaces": {
+      "ProvenanceTracked": {
+        "properties": {
+          "sourceSystem": "sourceSystem",
+          "sourceId": "sourceId",
+          "sourceVersion": "sourceVersion",
+          "occurredAt": "occurredAt",
+          "recordedAt": "recordedAt",
+          "updatedAt": "updatedAt",
+          "confirmationState": "confirmationState"
+        },
+        "links": {},
+        "actions": {}
+      }
+    }
   },
   {
     "apiName": "DeliverableVersion",
@@ -716,7 +737,14 @@ export const deliveryObjectTypes = [
         "renderHints": {
           "group": "governance"
         }
-      }
+      },
+      "sourceSystem": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceSystem" },
+      "sourceId": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceId" },
+      "sourceVersion": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceVersion" },
+      "occurredAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "occurredAt" },
+      "recordedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "recordedAt" },
+      "updatedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "updatedAt" },
+      "confirmationState": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "confirmationState" }
     },
     "typeClasses": [
       {
@@ -732,7 +760,21 @@ export const deliveryObjectTypes = [
       "group": "delivery",
       "icon": "package"
     },
-    "interfaces": {}
+    "interfaces": {
+      "ProvenanceTracked": {
+        "properties": {
+          "sourceSystem": "sourceSystem",
+          "sourceId": "sourceId",
+          "sourceVersion": "sourceVersion",
+          "occurredAt": "occurredAt",
+          "recordedAt": "recordedAt",
+          "updatedAt": "updatedAt",
+          "confirmationState": "confirmationState"
+        },
+        "links": {},
+        "actions": {}
+      }
+    }
   },
   {
     "apiName": "AcceptanceReview",
@@ -810,7 +852,14 @@ export const deliveryObjectTypes = [
         "renderHints": {
           "group": "governance"
         }
-      }
+      },
+      "sourceSystem": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceSystem" },
+      "sourceId": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceId" },
+      "sourceVersion": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceVersion" },
+      "occurredAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "occurredAt" },
+      "recordedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "recordedAt" },
+      "updatedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "updatedAt" },
+      "confirmationState": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "confirmationState" }
     },
     "typeClasses": [
       {
@@ -827,7 +876,21 @@ export const deliveryObjectTypes = [
       "group": "delivery",
       "icon": "shield-check"
     },
-    "interfaces": {}
+    "interfaces": {
+      "ProvenanceTracked": {
+        "properties": {
+          "sourceSystem": "sourceSystem",
+          "sourceId": "sourceId",
+          "sourceVersion": "sourceVersion",
+          "occurredAt": "occurredAt",
+          "recordedAt": "recordedAt",
+          "updatedAt": "updatedAt",
+          "confirmationState": "confirmationState"
+        },
+        "links": {},
+        "actions": {}
+      }
+    }
   },
   {
     "apiName": "ProjectSummary",

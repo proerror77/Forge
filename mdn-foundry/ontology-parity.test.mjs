@@ -102,15 +102,15 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.8');
-  assert.equal(doc.objectTypes.length, 46, 'Expected 31 v0.7.2 + 5 SEO/GEO + 10 additional ProcessLogs = 46 compiled ObjectTypes');
-  assert.equal(doc.linkTypes.length, 122, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 10 ProcessLog = 122 compiled LinkTypes');
-  assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
-  assert.equal(doc.functionTypes.length, 160, 'Expected 113 v0.7.2 + 38 SEO/GEO + 4 ML Scoring + 5 release Functions = 160');
+  assert.equal(doc.version, '0.9.0');
+  assert.equal(doc.objectTypes.length, 47, 'Expected 46 v0.8.8 + OperationalTelemetryRecord = 47 compiled ObjectTypes');
+  assert.equal(doc.linkTypes.length, 124, 'Expected 122 v0.8.8 + CommercialMilestoneOwnerPerson + FeishuTaskCompletionSignalWorkItem = 124 compiled LinkTypes');
+  assert.equal(doc.actionTypes.length, 87, 'Expected 86 v0.8.8 + RecordOperationalTelemetry = 87');
+  assert.equal(doc.functionTypes.length, 161, 'Expected 160 v0.8.8 + RecordOperationalTelemetry = 161');
   assert.equal(doc.dataSources.length, 11, 'Expected 7 v0.7.2 + 4 SEO/GEO DataSources = 11');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
-  assert.equal(doc.typeGroups.length, 6, 'Expected 5 v0.7.2 + 1 SeoGeoGrowth = 6 TypeGroups');
+  assert.equal(doc.typeGroups.length, 7, 'Expected 6 v0.8.8 + OperationalSupport = 7 TypeGroups');
 
   const objNames = new Set(doc.objectTypes.map(o => o.apiName));
   for (const name of [...EXPECTED_V072_OBJECT_TYPES, ...EXPECTED_V080_NEW_OBJECT_TYPES]) {
@@ -384,8 +384,8 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.8');
-  assert.equal(ontology.objectTypes.length, 26);
+  assert.equal(ontology.version, '0.9.0');
+  assert.equal(ontology.objectTypes.length, 27);
   assert.equal(ontology.dataSources.length, 11);
 });
 

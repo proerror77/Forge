@@ -1,5 +1,5 @@
-// Typed, immutable incident events in the existing MDNCompany Evidence ledger.
-// Never attach messages, chat identifiers or sender names to this ledger.
+// Typed, immutable operational telemetry events in MDNCompany OperationalTelemetryRecord.
+// Decoupled from business Evidence in v0.9.0; never attach messages, chat identifiers, or sender names.
 import { createHash } from 'node:crypto';
 
 const labels = {
@@ -21,31 +21,43 @@ function metrics(obj) {
   }
   return out;
 }
-export async function publishEvidence({ type, id, at, details }, client) {
+
+export async function publishOperationalTelemetry({ type, id, at, details }, client) {
   if (!Object.hasOwn(labels, type) || !id || typeof id !== 'string' || !Number.isFinite(Date.parse(at)))
     throw new Error('invalid_integrity_event');
   const key = digest(type + ':' + id);
+  const metricsJson = JSON.stringify({ type, channel: 'wechat', ...metrics(details) });
+  if (metricsJson.length > 2000) throw new Error('event_too_large');
   const input = {
-    id: 'wx-health-' + key, name: '微信' + labels[type] + ' ' + at,
-    kind: 'internal_verification', sourceSystem: 'wechat-integrity.' + type,
-    sourceId: key, sourceRef: 'wechat-integrity/' + type + '/' + key, sourceVersion: '1',
-    occurredAt: new Date(at).toISOString(), confirmationState: 'confirmed',
-    notes: JSON.stringify({ type, channel: 'wechat', ...metrics(details) }),
+    id: 'wx-health-' + key,
+    name: '微信' + labels[type] + ' ' + at,
+    telemetryKind: type,
+    channel: 'wechat',
+    sourceSystem: 'wechat-integrity.' + type,
+    sourceId: key,
+    sourceRef: 'wechat-integrity/' + type + '/' + key,
+    sourceVersion: '1',
+    occurredAt: new Date(at).toISOString(),
+    confirmationState: 'confirmed',
+    metricsJson,
   };
-  if (input.notes.length > 2000) throw new Error('event_too_large');
   const service = client ?? (await (await import('./wechat-reconcile.mjs')).createReconcileClient()).company;
   async function read() {
-    const rows = await service.queryAll('Evidence', {id: input.id});
+    const rows = await service.queryAll('OperationalTelemetryRecord', { id: input.id });
     if (!rows.length) return false;
     const p = rows[0].properties;
     if (rows.length !== 1 || p.id !== input.id || p.sourceSystem !== input.sourceSystem ||
-        p.sourceId !== key || p.notes !== input.notes || Date.parse(p.occurredAt) !== Date.parse(at))
+        p.sourceId !== key || p.metricsJson !== input.metricsJson || Date.parse(p.occurredAt) !== Date.parse(at))
       throw new Error('integrity_event_mismatch');
     return true;
   }
   if (!await read()) {
-    await service.applyAction('RecordEvidence', 'wx-health-' + key, input);
+    await service.applyAction('RecordOperationalTelemetry', 'wx-health-' + key, input);
     if (!await read()) throw new Error('integrity_event_not_found');
   }
   return { verified: true, id: input.id };
+}
+
+export async function publishEvidence(event, client) {
+  return publishOperationalTelemetry(event, client);
 }
