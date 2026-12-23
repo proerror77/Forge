@@ -11622,18 +11622,17 @@ export const scheduleEventMachinery = {
     {
       "from": "tentative",
       "to": "synced",
-      "action": "RecordScheduleObservation",
-      "execution": {
-        "subject": "scheduleEvent"
-      }
+      "action": "RecordScheduleObservation"
     },
     {
       "from": "confirmed",
       "to": "synced",
-      "action": "RecordScheduleObservation",
-      "execution": {
-        "subject": "scheduleEvent"
-      }
+      "action": "RecordScheduleObservation"
+    },
+    {
+      "from": "synced",
+      "to": "synced",
+      "action": "RecordScheduleObservation"
     },
     {
       "from": "tentative",
