@@ -24,6 +24,7 @@ import {
   statusGuard,
   stringArray,
   text,
+  timestamp,
 } from './foundation.mjs';
 
 export const subscriptionStatusSchema = choices(
@@ -77,6 +78,11 @@ export const lifeOperationsObjectTypes = [
         true,
       ),
       priority: prop('处理优先级（P0 / P1 / P2 / normal）', subscriptionPrioritySchema, true),
+      amount: prop('结构化账单金额（数值，可选；与 amountText 并存以支持聚合查询）', { type: 'number', minimum: 0 }, false),
+      currency: prop('结构化账单币种代码（如 USD / CNY / HKD）', { type: 'string', minLength: 1, maxLength: 16 }, false),
+      nextDueAt: prop('结构化下期扣款或到期时间（ISO-8601）', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       amountText: prop('账单金额与币种描述', shortText, false),
       billingCycle: prop('计费周期（如 月付 / 年付 / 按量计费）', shortText, false),
       nextDueText: prop('下期扣款或到期时间说明', shortText, false),
@@ -130,11 +136,24 @@ export const lifeOperationsObjectTypes = [
       notes: prop('排期、复用源与追踪备注', longText, false, {
         classification: CLS_PERSONAL_PRIVATE,
       }),
+      basisKind: prop('条目建立依据类型', basisKindSchema, false),
       accessScope: sharedProp('accessScope', true),
       recordedAt: sharedProp('recordedAt', true),
       updatedAt: sharedProp('updatedAt', true),
     },
-    interfaces: {},
+    interfaces: {
+      EvidencedRecord: {
+        properties: {
+          id: 'id',
+          title: 'title',
+          basisKind: 'basisKind',
+          accessScope: 'accessScope',
+          updatedAt: 'updatedAt',
+        },
+        links: { supportedBy: 'evidence' },
+        actions: {},
+      },
+    },
   },
 ];
 
@@ -159,6 +178,15 @@ export const lifeOperationsLinkTypes = [
     description: '追剧条目关联的个人媒体/内容偏好',
     from: { type: 'MediaWatchItem', name: 'relatedPreferences', cardinality: 'many' },
     to: { type: 'Preference', name: 'watchedMedia', cardinality: 'many' },
+  },
+  {
+    apiName: 'MediaWatchItemSupportedByEvidence',
+    description: '支撑追剧条目登记或状态变更的来源证据',
+    from: { type: 'MediaWatchItem', name: 'evidence', cardinality: 'many' },
+    to: { type: 'Evidence', name: 'supportedMediaWatchItems', cardinality: 'many' },
+    properties: {
+      supportRole: prop('证据用途（discovery / progress_update / user_decision）', shortText, false),
+    },
   },
 ];
 
@@ -216,6 +244,9 @@ export const lifeOperationsActionTypes = [
         serviceName: shortText,
         status: subscriptionStatusSchema,
         priority: subscriptionPrioritySchema,
+        amount: { type: 'number', minimum: 0 },
+        currency: { type: 'string', minLength: 1, maxLength: 16 },
+        nextDueAt: timestamp,
         amountText: shortText,
         billingCycle: shortText,
         nextDueText: shortText,
@@ -234,6 +265,9 @@ export const lifeOperationsActionTypes = [
       [
         'status',
         'priority',
+        'amount',
+        'currency',
+        'nextDueAt',
         'amountText',
         'billingCycle',
         'nextDueText',
@@ -358,8 +392,10 @@ export const lifeOperationsActionTypes = [
         trackedSeasons: stringArray,
         currentProgress: shortText,
         notes: longText,
+        basisKind: basisKindSchema,
         accessScope: accessScopeSchema,
         relatedPreferenceRefs: { type: 'array', items: ref('Preference'), maxItems: 10 },
+        evidenceRefs: { type: 'array', items: ref('Evidence'), maxItems: 20 },
       },
       [
         'originalTitle',
@@ -370,8 +406,10 @@ export const lifeOperationsActionTypes = [
         'trackedSeasons',
         'currentProgress',
         'notes',
+        'basisKind',
         'accessScope',
         'relatedPreferenceRefs',
+        'evidenceRefs',
       ],
     ),
     objectParameters: {},

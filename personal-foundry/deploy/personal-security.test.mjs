@@ -29,8 +29,10 @@ test('PERSONAL_SENSITIVE_PROPERTIES covers every CONFIDENTIAL property declared 
   const configured = PERSONAL_SENSITIVE_PROPERTIES.map(p => `${p.type}.${p.property}`);
   assert.deepEqual(configured.sort(), schemaConfidential.sort());
   const grants = personalPropertySecurityGrants('PersonalLife');
-  assert.equal(grants.length, schemaConfidential.length);
-  assert(grants.every(g => g.permission === 'view_property' && g.resource.startsWith('PersonalLife/property/')));
+  const propGrants = grants.filter(g => g.permission === 'view_property');
+  assert.equal(propGrants.length, schemaConfidential.length);
+  assert(propGrants.every(g => g.resource.startsWith('PersonalLife/property/')));
+  assert(grants.some(g => g.permission === 'execute_function' && g.resource === 'PersonalLife/function/embedTextLocal'));
 });
 
 test('PERSONAL_OBJECT_POLICIES enforces accessScope on every business objectType carrying accessScope', () => {
@@ -69,7 +71,7 @@ test('configurePersonalNativeSecurity provisions property_security, object_polic
   const polCalls = calls.filter(c => c.sql.includes('object_policies'));
   const groupCalls = calls.filter(c => c.sql.includes("'group'"));
   const markingCalls = calls.filter(c => c.sql.includes("'marking'"));
-  assert.equal(grantCalls.length, 2 * PERSONAL_SENSITIVE_PROPERTIES.length);
+  assert.equal(grantCalls.length, 2 * (PERSONAL_SENSITIVE_PROPERTIES.length + 1));
   assert.equal(propCalls.length, PERSONAL_SENSITIVE_PROPERTIES.length);
   assert.equal(polCalls.length, PERSONAL_OBJECT_POLICIES.length);
   assert.equal(groupCalls.length, 2 * PERSONAL_SECURITY_GROUPS.length);

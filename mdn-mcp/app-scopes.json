@@ -247,6 +247,30 @@
           "type": "Commitment",
           "property": "title",
           "description": "承诺标题 / commitment title"
+        },
+        {
+          "name": "TaskTitleSemantic",
+          "type": "Task",
+          "property": "title",
+          "description": "任务标题（本地零外发语义索引）/ task title (local private semantic index)"
+        },
+        {
+          "name": "EventTitleSemantic",
+          "type": "Event",
+          "property": "title",
+          "description": "活动与行程标题（本地零外发语义索引）/ event title (local private semantic index)"
+        },
+        {
+          "name": "InteractionSummarySemantic",
+          "type": "Interaction",
+          "property": "summary",
+          "description": "互动摘要（本地零外发语义索引）/ interaction summary (local private semantic index)"
+        },
+        {
+          "name": "EvidenceExcerptSemantic",
+          "type": "Evidence",
+          "property": "excerpt",
+          "description": "证据原文摘录（本地零外发语义索引）/ evidence excerpt (local private semantic index)"
         }
       ]
     }

@@ -110,7 +110,9 @@ export const peopleObjectTypes = [
         classification: CLS_PERSONAL_PRIVATE,
       }),
       recordStatus: prop('人物记录状态（active 活跃 / merged 已人工合并归档）', personRecordStatusSchema, false),
-      mergedIntoPersonId: prop('若已合并归档，指向合并后的权威 Person ID', id, false),
+      mergedIntoPersonId: prop('若已合并归档，指向合并后的权威 Person ID（已弃用，优先使用 PersonMergedIntoPerson 链接）', id, false, {
+        renderHints: { visibility: 'hidden' },
+      }),
       accessScope: sharedProp('accessScope', true),
       recordedAt: sharedProp('recordedAt', true),
       updatedAt: sharedProp('updatedAt', true),
@@ -245,6 +247,16 @@ export const peopleObjectTypes = [
 ];
 
 export const peopleLinkTypes = [
+  {
+    apiName: 'PersonMergedIntoPerson',
+    description: '已合并归档的人物节点指向合并后的权威 Person 节点',
+    from: { type: 'Person', name: 'mergedInto', cardinality: 'one' },
+    to: { type: 'Person', name: 'mergedAliases', cardinality: 'many' },
+    properties: {
+      mergedAt: prop('合并归档时间', timestamp, false),
+      reason: prop('合并说明', text, false),
+    },
+  },
   {
     apiName: 'PersonHasIdentity',
     description: '自然人拥有的已验证跨平台账号标识',

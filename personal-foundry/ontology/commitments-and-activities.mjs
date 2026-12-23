@@ -310,9 +310,13 @@ export const commitmentsObjectTypes = [
       rationale: prop('触发原因或审批说明', text, false),
       requestedBy: prop('发起主体标识', shortText, true),
       reviewedBy: prop('审批人标识', shortText, false),
-      reviewedAt: prop('审批时间', timestamp, false),
+      reviewedAt: prop('审批时间', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       reviewNotes: prop('审批意见', text, false),
-      dispatchedAt: prop('外部执行完成时间', timestamp, false),
+      dispatchedAt: prop('外部执行完成时间', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       externalResourceId: prop('外部返回资源 ID', id, false),
       externalUrl: prop('外部资源链接', text, false),
       errorMessage: prop('失败错误摘要', longText, false),
@@ -357,6 +361,9 @@ export const commitmentsLinkTypes = [
     description: '直接支撑任务成立的原始证据，可由证据反查任务',
     from: { type: 'Task', name: 'evidence', cardinality: 'many' },
     to: { type: 'Evidence', name: 'supportedTasks', cardinality: 'many' },
+    properties: {
+      supportRole: prop('证据用途（origin 来源依据 / follow_up 跟进补充 / completion 完成佐证 / reference 参考）', shortText, false),
+    },
   },
   {
     apiName: 'TaskSupportsCommitment',

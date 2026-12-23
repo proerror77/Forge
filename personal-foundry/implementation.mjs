@@ -933,6 +933,10 @@ function mergePersonImpl(
         context,
       ),
     );
+    await ensureSingleTargetLink(graph, 'PersonMergedIntoPerson', 'mergedInto', sourcePerson, targetPerson, {
+      mergedAt: nowIso(context),
+      reason,
+    });
     return targetPerson;
   });
 }
@@ -1398,7 +1402,7 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     const ev = await graph.read(evidence);
     if (ev.properties.status !== 'retracted') return evidence;
 
-    const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
+    const [rels, prefs, decs, comms, tasks, events, subs, mediaItems] = await Promise.all([
       graph.follow(evidence, 'supportedRelationships'),
       graph.follow(evidence, 'supportedPreferences'),
       graph.follow(evidence, 'supportedDecisions'),
@@ -1406,6 +1410,7 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
       graph.follow(evidence, 'supportedTasks'),
       graph.follow(evidence, 'supportedEvents'),
       graph.follow(evidence, 'supportedSubscriptions'),
+      graph.follow(evidence, 'supportedMediaWatchItems'),
     ]);
 
     const affectedLines = [];
@@ -1429,6 +1434,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     }
     for (const s of subs.filter(x => !['cancelled', 'resolved'].includes(x.properties.status))) {
       affectedLines.push(`- [订阅] ${s.properties.serviceName} (${s.properties.status})`);
+    }
+    for (const m of mediaItems.filter(x => !['completed', 'dropped'].includes(x.properties.watchStatus))) {
+      affectedLines.push(`- [追剧] ${m.properties.title} (${m.properties.watchStatus})`);
     }
 
     if (affectedLines.length === 0) return evidence;
@@ -1573,7 +1581,7 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
 
 async function inspectEvidenceImpact({ evidenceId }, { objects }) {
   const ev = await objects.read(ref('Evidence', evidenceId));
-  const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
+  const [rels, prefs, decs, comms, tasks, events, subs, mediaItems] = await Promise.all([
     objects.follow(ev.ref, 'supportedRelationships'),
     objects.follow(ev.ref, 'supportedPreferences'),
     objects.follow(ev.ref, 'supportedDecisions'),
@@ -1581,6 +1589,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     objects.follow(ev.ref, 'supportedTasks'),
     objects.follow(ev.ref, 'supportedEvents'),
     objects.follow(ev.ref, 'supportedSubscriptions'),
+    objects.follow(ev.ref, 'supportedMediaWatchItems'),
   ]);
   return {
     evidence: { ...ev.properties, revision: ev.revision },
@@ -1591,6 +1600,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     supportedTasks: tasks.map(t => t.properties),
     supportedEvents: events.map(e => e.properties),
     supportedSubscriptions: subs.map(s => s.properties),
+    supportedMediaWatchItems: mediaItems.map(m => m.properties),
   };
 }
 
@@ -3419,6 +3429,9 @@ function upsertSubscriptionImpl(
     serviceName,
     status = 'active',
     priority = 'normal',
+    amount,
+    currency,
+    nextDueAt,
     amountText,
     billingCycle,
     nextDueText,
@@ -3453,6 +3466,9 @@ function upsertSubscriptionImpl(
             serviceName: cleanName,
             status,
             priority,
+            ...(amount !== undefined ? { amount } : {}),
+            ...(currency !== undefined ? { currency } : {}),
+            ...(nextDueAt !== undefined ? { nextDueAt } : {}),
             amountText,
             billingCycle,
             nextDueText,
@@ -3483,6 +3499,9 @@ function upsertSubscriptionImpl(
             serviceName: cleanName,
             status: effectiveStatus,
             priority: effectivePriority,
+            ...((amount ?? prior.properties.amount) !== undefined ? { amount: amount ?? prior.properties.amount } : {}),
+            ...((currency ?? prior.properties.currency) !== undefined ? { currency: currency ?? prior.properties.currency } : {}),
+            ...((nextDueAt ?? prior.properties.nextDueAt) !== undefined ? { nextDueAt: nextDueAt ?? prior.properties.nextDueAt } : {}),
             amountText: amountText ?? prior.properties.amountText,
             billingCycle: billingCycle ?? prior.properties.billingCycle,
             nextDueText: nextDueText ?? prior.properties.nextDueText,
@@ -3688,8 +3707,10 @@ function upsertMediaWatchItemImpl(
     trackedSeasons,
     currentProgress,
     notes,
+    basisKind,
     accessScope = 'PRIVATE',
     relatedPreferenceRefs = [],
+    evidenceRefs = [],
   },
   context,
 ) {
@@ -3717,6 +3738,7 @@ function upsertMediaWatchItemImpl(
             trackedSeasons,
             currentProgress,
             notes,
+            ...(basisKind !== undefined ? { basisKind } : {}),
             accessScope,
           },
           context,
@@ -3726,6 +3748,11 @@ function upsertMediaWatchItemImpl(
       // Never resurrect terminal (completed / dropped) media items via UpsertMediaWatchItem replay.
       for (const prefRef of relatedPreferenceRefs) {
         await ensureLink(graph, 'MediaWatchItemLinkedPreference', 'relatedPreferences', mediaRef, prefRef);
+      }
+      for (const evRef of evidenceRefs) {
+        await ensureLink(graph, 'MediaWatchItemSupportedByEvidence', 'evidence', mediaRef, evRef, {
+          supportRole: 'progress_update',
+        });
       }
       return mediaRef;
     } else {
@@ -3743,6 +3770,9 @@ function upsertMediaWatchItemImpl(
             trackedSeasons: trackedSeasons ?? prior.properties.trackedSeasons,
             currentProgress: currentProgress ?? prior.properties.currentProgress,
             notes: notes ?? prior.properties.notes,
+            ...((basisKind ?? prior.properties.basisKind) !== undefined
+              ? { basisKind: basisKind ?? prior.properties.basisKind }
+              : {}),
             accessScope: accessScope ?? prior.properties.accessScope,
           },
           context,
@@ -3751,6 +3781,11 @@ function upsertMediaWatchItemImpl(
     }
     for (const prefRef of relatedPreferenceRefs) {
       await ensureLink(graph, 'MediaWatchItemLinkedPreference', 'relatedPreferences', mediaRef, prefRef);
+    }
+    for (const evRef of evidenceRefs) {
+      await ensureLink(graph, 'MediaWatchItemSupportedByEvidence', 'evidence', mediaRef, evRef, {
+        supportRole: 'discovery',
+      });
     }
     return mediaRef;
   });
@@ -4815,6 +4850,104 @@ export async function embedTextExternal({ text }, context = {}) {
 // external syncs sees only its row: no files, network or environment. Source and build:
 // ~/.mdn-components/parse-personal-pipeline-row (its SHA-256 is the definition's implementation.sha256).
 
+// ---------------------------------------------------------------------------
+// Local zero-egress deterministic bilingual feature-hashing embeddings (v1.8.0)
+// ---------------------------------------------------------------------------
+const LOCAL_EMBEDDING_DIMENSIONS = 256;
+const LOCAL_EMBEDDING_MAX_CHARS = 8000;
+const LOCAL_EMBEDDING_IMPLEMENTATION_ID =
+  `mdn-local-bilingual-hash-embedding:${LOCAL_EMBEDDING_DIMENSIONS}:v1`;
+
+export const LOCAL_EMBEDDING_DEFINITION = {
+  apiName: 'embedTextLocal',
+  description:
+    '本地零外发确定性双语（中英）语义特征哈希嵌入函数（256 维单位向量）。纯进程内计算、不访问网络或外部模型，供 PERSONAL_PRIVATE / PERSONAL_PII 受保护对象（Task、Event、Interaction、Evidence）建立本地语义检索索引。',
+  version: '1.0.0',
+  typeClasses: [
+    { kind: 'embedding', name: 'local' },
+    { kind: 'egress', name: 'none' },
+  ],
+  renderHints: {
+    localEmbedding: true,
+    egress: 'none',
+  },
+  parameters: {
+    type: 'object',
+    properties: { text: { type: 'string' } },
+    required: ['text'],
+    additionalProperties: false,
+  },
+  returns: {
+    type: 'array',
+    items: { type: 'number' },
+    minItems: LOCAL_EMBEDDING_DIMENSIONS,
+    maxItems: LOCAL_EMBEDDING_DIMENSIONS,
+  },
+};
+
+function fnv1a32(str, seed = 2166136261) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+export async function embedTextLocal({ text }) {
+  const input = String(text ?? '').normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, LOCAL_EMBEDDING_MAX_CHARS);
+  const vec = new Float64Array(LOCAL_EMBEDDING_DIMENSIONS);
+  if (!input) {
+    vec[0] = 1;
+    return Array.from(vec);
+  }
+  const addFeature = (token, weight) => {
+    const h1 = fnv1a32(token, 2166136261);
+    const h2 = fnv1a32(token, 374761393);
+    const bucket1 = h1 % LOCAL_EMBEDDING_DIMENSIONS;
+    const sign1 = (h1 & 0x80000000) ? -1 : 1;
+    const bucket2 = h2 % LOCAL_EMBEDDING_DIMENSIONS;
+    const sign2 = (h2 & 0x80000000) ? -1 : 1;
+    vec[bucket1] += sign1 * weight;
+    vec[bucket2] += sign2 * (weight * 0.5);
+  };
+
+  // Extract Latin/digit words + character trigrams
+  const words = input.match(/[a-z0-9_]+/g) ?? [];
+  for (const w of words) {
+    addFeature(`w:${w}`, 2.0);
+    if (w.length >= 3) {
+      for (let i = 0; i <= w.length - 3; i += 1) {
+        addFeature(`t:${w.slice(i, i + 3)}`, 0.75);
+      }
+    }
+  }
+  // Extract CJK unigrams + bigrams for Chinese semantic similarity
+  const cjkRuns = input.match(/[\u4e00-\u9fff]+/g) ?? [];
+  for (const run of cjkRuns) {
+    for (let i = 0; i < run.length; i += 1) {
+      addFeature(`c1:${run[i]}`, 1.0);
+      if (i + 1 < run.length) {
+        addFeature(`c2:${run.slice(i, i + 2)}`, 2.2);
+      }
+      if (i + 2 < run.length) {
+        addFeature(`c3:${run.slice(i, i + 3)}`, 1.4);
+      }
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < LOCAL_EMBEDDING_DIMENSIONS; i += 1) normSq += vec[i] * vec[i];
+  if (normSq === 0) {
+    vec[0] = 1;
+    return Array.from(vec);
+  }
+  const invNorm = 1 / Math.sqrt(normSq);
+  const out = new Array(LOCAL_EMBEDDING_DIMENSIONS);
+  for (let i = 0; i < LOCAL_EMBEDDING_DIMENSIONS; i += 1) out[i] = vec[i] * invNorm;
+  return out;
+}
+
 export function register() {
   const evalEntries = [
     // Declarative Submission Criteria Guards
@@ -4933,6 +5066,11 @@ export function register() {
         definition: EXTERNAL_EMBEDDING_DEFINITION,
         implementationId: EXTERNAL_EMBEDDING_IMPLEMENTATION_ID,
         handler: withScenarioEvaluation(embedTextExternal),
+      },
+      {
+        definition: LOCAL_EMBEDDING_DEFINITION,
+        implementationId: LOCAL_EMBEDDING_IMPLEMENTATION_ID,
+        handler: withScenarioEvaluation(embedTextLocal),
       },
     ],
     sources: new Map([

@@ -194,3 +194,18 @@ test('minor 1.7.0 requires scoped static and trial gates and recovery to 1.6.3',
     await assert.rejects(fixture(reverse, true, false, { previous: '1.6.2', version: '1.7.0' }).evaluate(), /Unsupported/);
   }
 });
+
+test('minor 1.8.0 requires scoped static and trial gates and recovery to 1.7.0', async () => {
+  const upgrade = supportedUpgrade('1.7.0', '1.8.0');
+  assert.equal(upgrade.patch, false);
+  assert.equal(upgrade.scoped, true);
+  assert.equal(upgrade.tag, '180');
+  for (const reverse of [false, true]) {
+    const { evaluate, records } = fixture(reverse, true, false, upgrade);
+    assert.equal(await evaluate(), 'candidate');
+    assert.deepEqual(records.map(r => r.checks.length), [2, 4]);
+    assert.equal(records[1].summary.trialBudgetMs, 120_000);
+    await assert.rejects(fixture(reverse, false, false, upgrade).evaluate(), /bundle gate failed/);
+    await assert.rejects(fixture(reverse, true, false, { previous: '1.6.3', version: '1.8.0' }).evaluate(), /Unsupported/);
+  }
+});
