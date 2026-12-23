@@ -331,6 +331,33 @@ test('patch release preserves its contract and scopes the Apollo plan to the thr
     'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
   phases163[1].actions = ['align_and_activate:PersonalLife@1.6.3:release=1234567890ab'];
   validatePlan({ readyToExecute: true, currentBaselineDigest: 'scoped162', targetBaselineDigest: 'target163', phases: phases163 }, scoped162, target163);
+
+  const prev163 = { id: personal, version: '1.6.3', links: ['TaskSupportedByEvidence'] };
+  const cand170 = { ...prev163, version: '1.7.0', machineryUpdated: true };
+  const upg170 = validateUpgrade(prev163, cand170);
+  assert.equal(upg170.patch, false);
+  assert.equal(upg170.scoped, true);
+  assert.equal(upg170.tag, '170');
+  const scripts170 = scriptFiles(upg170);
+  assert.deepEqual(scripts170.map(s => s.name), [
+    'wechat-window.mjs', 'wechat-action-review.mjs', 'sync-personal-life.mjs',
+    'event-clock.mjs', 'run-life-automation.mjs', 'verify-billing-input.mjs',
+  ]);
+  const src163 = structuredClone(current);
+  src163.solutions[1].version = '1.6.3';
+  src163.schedules = [{ ontology: personal, id: 'personal-schedule' }];
+  const scoped163 = { ...personalProjection(src163, control), baselineDigest: 'scoped163' };
+  const target170 = {
+    ...makeTarget(scoped163, { ...next, version: '1.7.0' }, heads, 'sync', 'window', undefined, 'review',
+      { eventClock: 'clk', lifeAutomation: 'auto', verifyBilling: 'bill' }),
+    baselineDigest: 'target170',
+  };
+  assert.match(target170.baselineId, /^mdn-prod-personal-170-/);
+  assert.match(target170.name, /1\.7\.0/);
+  const phases170 = ['P0_PREFLIGHT_AND_BACKUP', 'P3_SOLUTIONS_AND_ALIGNMENTS', 'P4_WORKFLOW_REPIN',
+    'P6_SCHEDULES_AND_ACCEPTANCE'].map(id => ({ id }));
+  phases170[1].actions = ['align_and_activate:PersonalLife@1.7.0:release=1234567890ab'];
+  validatePlan({ readyToExecute: true, currentBaselineDigest: 'scoped163', targetBaselineDigest: 'target170', phases: phases170 }, scoped163, target170);
 });
 
 test('validateEngineDir enforces packaged engine layout, digest prefix, and Apollo baseline parity', t => {

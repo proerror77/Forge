@@ -1,4 +1,4 @@
-// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2 → 1.6.3. Only the Apollo executor may enter the mutation hooks.
+// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2 → 1.6.3 → 1.7.0. Only the Apollo executor may enter the mutation hooks.
 // Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
 import assert from 'node:assert/strict';
 import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
@@ -147,6 +147,7 @@ export function validateEngineDir(engineDir, foundryBaseline = null, enginesRoot
 }
 
 export function scriptFiles(upgrade) {
+  const isScoped = upgrade.scoped ?? upgrade.patch;
   const dependencies = ['wechat-window.mjs', 'wechat-action-review.mjs'];
   const scripts = [
     ...dependencies.map(name => ({
@@ -155,7 +156,7 @@ export function scriptFiles(upgrade) {
     })),
     { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
   ];
-  if (upgrade.version === '1.6.3') {
+  if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0') {
     scripts.push(
       { name: 'event-clock.mjs', from: fileURLToPath(new URL('../sync/event-clock.mjs', import.meta.url)),
         to: join(home, 'runtime/sync/event-clock.mjs'), allowNew: true },
@@ -165,7 +166,7 @@ export function scriptFiles(upgrade) {
         to: join(home, 'runtime/sync/verify-billing-input.mjs'), allowNew: true },
     );
   }
-  if (!upgrade.patch) scripts.push({ name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile });
+  if (!isScoped) scripts.push({ name: 'wechat-reconcile.mjs', from: reconcileSource, to: reconcileFile });
   return scripts;
 }
 
@@ -173,6 +174,7 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   const out = structuredClone(current);
   const sol = out.solutions.find(s => s.ontology === ontology);
   const upgrade = supportedUpgrade(sol.version, next.version);
+  const isScoped = upgrade.scoped ?? upgrade.patch;
   assert(!sol.installationId && !sol.apolloInstallationId && !sol.archiveDigest, 'Managed archive requires its own adapter');
   assert.equal(heads.length, 3);
   const flows = out.workflows.filter(w => w.ontology === ontology);
@@ -190,23 +192,26 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   }
   Object.assign(sol, next);
   out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
-  out.name = upgrade.version === '1.6.3'
-    ? 'PersonalLife 1.6.3 · native event clock and external effect receipts'
-    : upgrade.version === '1.6.2'
-      ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
-      : upgrade.patch
-        ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
-        : 'PersonalLife 1.6 · execution evidence and participants';
-  const hasExtra = upgrade.version !== '1.6.3' ||
+  out.name = upgrade.version === '1.7.0'
+    ? 'PersonalLife 1.7.0 · Machinery conformance, terminal guards and native security'
+    : upgrade.version === '1.6.3'
+      ? 'PersonalLife 1.6.3 · native event clock and external effect receipts'
+      : upgrade.version === '1.6.2'
+        ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
+        : upgrade.patch
+          ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
+          : 'PersonalLife 1.6 · execution evidence and participants';
+  const requiresExtra = upgrade.version === '1.6.3' || upgrade.version === '1.7.0';
+  const hasExtra = !requiresExtra ||
     Boolean(extra?.eventClock && extra?.lifeAutomation && extra?.verifyBilling);
-  assert(syncHash && windowHash && reviewHash && hasExtra && (upgrade.patch || reconcileHash), 'Missing sync script digest');
+  assert(syncHash && windowHash && reviewHash && hasExtra && (isScoped || reconcileHash), 'Missing sync script digest');
   out.notes = 'PersonalLife only. Sync SHA256 ' + syncHash + '. WeChat window SHA256 ' + windowHash +
     '. WeChat action review SHA256 ' + reviewHash +
-    (upgrade.version === '1.6.3'
+    (requiresExtra
       ? '. Event clock SHA256 ' + extra.eventClock + '. Life automation SHA256 ' + extra.lifeAutomation +
         '. Billing verifier SHA256 ' + extra.verifyBilling
       : '') +
-    (upgrade.patch ? '' : '. WeChat personal writer SHA256 ' + reconcileHash) +
+    (isScoped ? '' : '. WeChat personal writer SHA256 ' + reconcileHash) +
     '. Business acceptance recorded separately.';
   delete out.baselineDigest;
   return out;
@@ -583,15 +588,16 @@ async function run(args) {
   const old = await loadInstallation(join(installed, manifest));
   const next = await loadInstallation(join(candidate, manifest));
   const upgrade = validateUpgrade(old.model.document, next.model.document);
-  const apolloDir = upgrade.patch ? patchHub : join(root, 'release/hub-c2f178a-5c9ccc53');
-  const controlPlane = upgrade.patch ? patchControlPlane() : null;
+  const isScoped = upgrade.scoped ?? upgrade.patch;
+  const apolloDir = isScoped ? patchHub : join(root, 'release/hub-c2f178a-5c9ccc53');
+  const controlPlane = isScoped ? patchControlPlane() : null;
   const apollo = await import(join(apolloDir, 'platform-baseline.mjs'));
   const baseline = async () => {
-    if (upgrade.patch) assert.deepEqual(patchControlPlane(), controlPlane);
+    if (isScoped) assert.deepEqual(patchControlPlane(), controlPlane);
     return (await hub('?stage=production'))[0].manifest;
   };
   const head = await baseline();
-  const current = upgrade.patch ? apollo.validatePlatformBaseline(personalProjection(head, controlPlane)) : head;
+  const current = isScoped ? apollo.validatePlatformBaseline(personalProjection(head, controlPlane)) : head;
   validateEngineDir(cfg.MDN_FOUNDRY_ENGINE_DIR, current.foundry);
   const unused = async id => requireUnusedId(await hub('?limit=200'), id);
   const original = current.solutions.find(s => s.ontology === ontology);
@@ -642,12 +648,12 @@ async function run(args) {
     const wechatWindow = scripts.find(c => c.name === 'wechat-window.mjs').after;
     const wechatActionReview = scripts.find(c => c.name === 'wechat-action-review.mjs').after;
     const hashes = { sync, wechatWindow, wechatActionReview };
-    if (upgrade.version === '1.6.3') {
+    if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0') {
       hashes.eventClock = scripts.find(c => c.name === 'event-clock.mjs').after;
       hashes.lifeAutomation = scripts.find(c => c.name === 'run-life-automation.mjs').after;
       hashes.verifyBilling = scripts.find(c => c.name === 'verify-billing-input.mjs').after;
     }
-    if (!upgrade.patch) hashes.reconcile = scripts.find(c => c.to === reconcileFile).after;
+    if (!isScoped) hashes.reconcile = scripts.find(c => c.to === reconcileFile).after;
     for (const c of scripts) exec(process.execPath, ['--check', c.from]);
     const flows = await heads(db);
     await blockers(db);
@@ -702,7 +708,7 @@ async function run(args) {
         const expectedBundleDigest = await evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine, upgrade });
         assert.match(expectedBundleDigest, /^[a-f0-9]{64}$/);
         const published = await catalog.activate(prepared.release, capabilities, access, tx, { expectedBundleDigest });
-        if (!upgrade.patch && (!reverse || grantsAdded.length)) {
+        if (!isScoped && (!reverse || grantsAdded.length)) {
           await query(`LOCK TABLE ${pool.schema}.resource_grants IN SHARE ROW EXCLUSIVE MODE`);
           const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [owner])).rows;
           const amended = amendedGrants(grants, reverse ? grantsAdded : []);
@@ -860,7 +866,7 @@ async function run(args) {
             body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
           assert(response.ok, 'Task readback failed: ' + response.status);
           return response.json();
-        }, upgrade.patch);
+        }, isScoped);
         await settleResidents(nextSol, pids);
         for (const c of scripts) {
           install(c);

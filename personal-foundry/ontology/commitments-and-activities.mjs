@@ -1246,6 +1246,8 @@ export const eventMachinery = {
     { from: 'confirmed', to: 'confirmed', action: 'CompleteEventIfPast', execution: { subject: 'event' } },
     { from: 'proposed', to: 'cancelled', action: 'CancelEvent', execution: { subject: 'event' } },
     { from: 'confirmed', to: 'cancelled', action: 'CancelEvent', execution: { subject: 'event' } },
+    { from: 'proposed', to: 'cancelled', action: 'RecordExternalSyncReceipt' },
+    { from: 'confirmed', to: 'cancelled', action: 'RecordExternalSyncReceipt' },
   ],
   subprocesses: [
     { link: 'preparationTasks', process: 'TaskStatusLog' },

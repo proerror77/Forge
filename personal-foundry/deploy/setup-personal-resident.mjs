@@ -8,6 +8,13 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareEventClock } from './event-clock-migration.mjs';
+import {
+  PERSONAL_SECURITY_MARKINGS,
+  applyPersonalEditPolicies,
+  configurePersonalNativeSecurity,
+  defaultPersonalMemberships,
+  personalPropertySecurityGrants,
+} from './personal-security.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const personalFoundryDir = resolve(scriptDir, '..');
@@ -22,11 +29,7 @@ const GATEWAY_PORT = 4781;
 const PUBLIC_URL = `http://${GATEWAY_HOST}:${GATEWAY_PORT}`;
 const PERSONAL_OWNER = 'sonic-personal';
 const PERSONAL_REVIEWER_OWNER = 'sonic-personal-reviewer';
-
-export const PERSONAL_SECURITY_MARKINGS = Object.freeze([
-  'PERSONAL_PRIVATE',
-  'PERSONAL_PII',
-]);
+export { PERSONAL_SECURITY_MARKINGS };
 
 const LAUNCHD_LABELS = {
   gateway: 'com.mandonothing.personal-life.gateway',
@@ -721,12 +724,14 @@ async function main() {
     'activate-personal-pipelines.mjs',
     'activate-semantic-indexes.mjs',
     'provision-personal-capabilities.mjs',
+    'personal-security.mjs',
+    'apply-personal-security.mjs',
   ]) {
     const src = join(scriptDir, helper);
     if (existsSync(src)) {
       const dst = join(runtimeDir, helper);
       await copyFile(src, dst);
-      await chmod(dst, helper === 'process-diagnostics.mjs' ? 0o644 : 0o755);
+      await chmod(dst, helper === 'process-diagnostics.mjs' || helper === 'personal-security.mjs' ? 0o644 : 0o755);
     }
   }
 
@@ -784,10 +789,12 @@ async function main() {
     { loadInstallation },
     { openInstallation },
     { Access, businessGrants, resource, setGrants },
+    { setConflictPolicy },
   ] = await Promise.all([
     fromEngine('packages/runtime/installation.js'),
     fromEngine('packages/runtime/open-installation.js'),
     fromEngine('packages/runtime/access.js'),
+    fromEngine('packages/runtime/edit-history.js'),
   ]);
 
   const installation = await loadInstallation(manifestPath);
@@ -818,6 +825,7 @@ async function main() {
 
     await setGrants(db, PERSONAL_OWNER, [
       ...businessGrants(model),
+      ...personalPropertySecurityGrants(ontologyId),
       ...model.resolvedDocument.dataSources.map(ds => ({
         resource: resource(ontologyId, 'datasource', ds.apiName),
         permission: 'ingest_source',
@@ -832,6 +840,7 @@ async function main() {
         resource: resource(ontologyId, 'object', t.apiName),
         permission: 'view_objects',
       })),
+      ...personalPropertySecurityGrants(ontologyId),
       ...model.resolvedDocument.functionTypes
         .filter(fn => !fn.edits)
         .map(fn => ({
@@ -852,16 +861,14 @@ async function main() {
         })),
     ]);
 
-    for (const subject of [PERSONAL_OWNER, PERSONAL_REVIEWER_OWNER]) {
-      for (const marking of PERSONAL_SECURITY_MARKINGS) {
-        await db.query(
-          `INSERT INTO ${db.schema}.security_memberships(subject, kind, name)
-           VALUES ($1, 'marking', $2)
-           ON CONFLICT DO NOTHING`,
-          [subject, marking],
-        );
-      }
-    }
+    await configurePersonalNativeSecurity(db, ontologyId, {
+      memberships: defaultPersonalMemberships({
+        owner: PERSONAL_OWNER,
+        reviewerOwner: PERSONAL_REVIEWER_OWNER,
+      }),
+    });
+    const activeModel = await metadata.active();
+    await applyPersonalEditPolicies(db, await Access.load(db, publisher), activeModel, setConflictPolicy);
   } finally {
     await db.close();
   }
