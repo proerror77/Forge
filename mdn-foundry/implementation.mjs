@@ -132,7 +132,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'name', 'roleTitle', 'contactValidity', 'channelRef', 'sourceSystem', 'sourceId', 'sourceVersion',
         'occurredAt',
       ]),
-      ...owned(MDN_OWNED, ['recordedAt', 'updatedAt', 'confirmationState']),
+      ...owned(MDN_OWNED, ['personCategory', 'mergedAliases', 'recordedAt', 'updatedAt', 'confirmationState']),
     },
   },
   Asset: {
@@ -183,7 +183,8 @@ export const FIELD_AUTHORITY = Object.freeze({
         'triageState', 'relationshipClass', 'sellerSide', 'actionableSales', 'proposedNextAction',
       ]),
       ...owned(MDN_OWNED, [
-        'triageOutcome', 'resultObjectType', 'resultObjectId', 'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
+        'triageOutcome', 'resultObjectType', 'resultObjectId', 'peerRelation', 'messageIntent',
+        'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
         'aipConfidence', 'aipModel', 'recordedAt', 'updatedAt', 'lastMlComputeInvocationId',
         'mlPriorityScore', 'mlCalibratedProbability', 'mlRecommendedTriageLane', 'mlModelArtifactDigest',
         'mlScoredAt',
@@ -801,9 +802,11 @@ function recordCommitment({ project, criterion, scopeEvidence, ownerPerson, reci
   });
 }
 
+const COMMITMENT_TERMINAL_STATES = new Set(['fulfilled', 'cancelled']);
+
 async function canAddAcceptanceCriterion({ commitment }, { objects }) {
   const { properties } = await objects.read(commitment);
-  return properties.state !== 'fulfilled';
+  return !COMMITMENT_TERMINAL_STATES.has(properties.state);
 }
 
 function addAcceptanceCriterion({ commitment, id, name, requirement }, context) {
@@ -816,15 +819,49 @@ function addAcceptanceCriterion({ commitment, id, name, requirement }, context) 
 
 async function canUpdateCommitmentMetadata({ commitment }, { objects }) {
   const { properties } = await objects.read(commitment);
-  return properties.state !== 'fulfilled';
+  return !COMMITMENT_TERMINAL_STATES.has(properties.state);
 }
 
 function updateCommitmentMetadata({ commitment, expectedRevision, ownerPerson, recipientOrg, ...updates }, context) {
   const patch = compact(updates);
   return context.edit(commitment, async graph => {
+    const current = await graph.read(commitment);
+    if (COMMITMENT_TERMINAL_STATES.has(current.properties.state)) {
+      throw new Error(`承诺当前处于终态 ${current.properties.state}，禁止修改`);
+    }
     await graph.edit(commitment, expectedRevision, withUpdatedAt(patch));
     await replaceSingleLink(graph, 'CommitmentOwnerPerson', 'ownerPerson', commitment, ownerPerson);
     await replaceSingleLink(graph, 'CommitmentRecipientOrg', 'recipientOrg', commitment, recipientOrg);
+  });
+}
+
+async function canCancelCommitment({ commitment, decision }, { objects }) {
+  const row = await objects.read(commitment);
+  if (COMMITMENT_TERMINAL_STATES.has(row.properties.state)) return false;
+  if (decision) {
+    const dec = await readIfExists(objects, decision);
+    if (!dec || dec.properties.status !== 'decided') return false;
+  }
+  return true;
+}
+
+function cancelCommitment({ commitment, expectedRevision, reason, decision }, context) {
+  return context.edit(commitment, async graph => {
+    const current = await graph.read(commitment);
+    if (COMMITMENT_TERMINAL_STATES.has(current.properties.state)) {
+      throw new Error(`承诺当前已处于终态 ${current.properties.state}，不可重复取消`);
+    }
+    if (decision) {
+      const dec = await graph.read(decision);
+      if (dec.properties.status !== 'decided') throw new Error('关联治理决定尚未处于 decided 状态');
+    }
+    const cleanReason = String(reason ?? '').trim();
+    const prevDue = String(current.properties.dueCondition ?? '').trim();
+    const nextDue = (`[已取消] ${cleanReason}` + (prevDue ? `（原条件：${prevDue}）` : '')).slice(0, 2000);
+    await graph.edit(commitment, expectedRevision, withUpdatedAt({
+      state: 'cancelled',
+      dueCondition: nextDue,
+    }));
   });
 }
 
@@ -947,8 +984,11 @@ function updateOrganizationProfile({ organization, expectedRevision, aliases, me
   return context.edit(organization, async graph => {
     if (patch.customerStatus !== undefined) {
       const current = await graph.read(organization);
-      if (current.properties.customerStatus === 'churned' && patch.customerStatus !== 'churned') {
-        throw new Error(`组织当前处于终态 churned，禁止直接变更为 ${patch.customerStatus}`);
+      if (
+        ['churned', 'disqualified'].includes(current.properties.customerStatus) &&
+        patch.customerStatus !== current.properties.customerStatus
+      ) {
+        throw new Error(`组织当前处于终态 ${current.properties.customerStatus}，禁止直接变更为 ${patch.customerStatus}`);
       }
     }
     await graph.edit(organization, expectedRevision, withUpdatedAt(patch));
@@ -1013,15 +1053,22 @@ async function canRegisterPerson({ id }) {
   return !hasReservedCrmPrefix(id);
 }
 
-function registerPerson({ organization, organizations, ...fields }, context) {
+function registerPerson({ organization, organizations, introducedBy, ...fields }, context) {
   const person = ref('Person', fields.id);
   const orgRefs = dedupeRefs([organization, ...(organizations ?? [])]);
   return context.edit(person, async graph => {
     for (const orgRef of orgRefs) await graph.read(orgRef);
+    if (introducedBy) {
+      if (introducedBy.id === person.id) throw new Error('联系人引荐人不能指向自身');
+      await graph.read(introducedBy);
+    }
     await graph.create(person, withCreateTimestamps(fields));
     await linkBatch(
       graph,
-      orgRefs.map(orgRef => ({ type: 'PersonOrganization', from: person, to: orgRef })),
+      [
+        ...orgRefs.map(orgRef => ({ type: 'PersonOrganization', from: person, to: orgRef })),
+        introducedBy && { type: 'PersonIntroducedByPerson', from: person, to: introducedBy },
+      ],
     );
   });
 }
@@ -1036,10 +1083,14 @@ function updatePersonProfile({
   expectedRevision,
   addOrganizations,
   removeOrganizations,
+  introducedBy,
   ...updates
 }, context) {
   const patch = compact(updates);
   return context.edit(person, async graph => {
+    if (introducedBy && introducedBy.id === person.id) {
+      throw new Error('联系人引荐人不能指向自身');
+    }
     await graph.edit(person, expectedRevision, withUpdatedAt(patch));
     if (addOrganizations?.length) {
       await ensureManyLinks(graph, 'PersonOrganization', 'organizations', person, addOrganizations);
@@ -1049,21 +1100,99 @@ function updatePersonProfile({
         await graph.unlink({ type: 'PersonOrganization', from: person, to: orgRef });
       }
     }
+    await replaceSingleLink(graph, 'PersonIntroducedByPerson', 'introducedBy', person, introducedBy);
+  });
+}
+
+async function canMergePersons({ sourcePerson, targetPerson, decision }, { objects }) {
+  if (sourcePerson.id === targetPerson.id) return false;
+  const src = await readIfExists(objects, sourcePerson);
+  const dst = await readIfExists(objects, targetPerson);
+  if (!src || !dst) return false;
+  if (['superseded', 'revoked'].includes(src.properties.confirmationState)) return false;
+  if (['superseded', 'revoked'].includes(dst.properties.confirmationState)) return false;
+  if (decision) {
+    const dec = await readIfExists(objects, decision);
+    if (!dec || dec.properties.status !== 'decided') return false;
+  }
+  return true;
+}
+
+function mergePersons({
+  sourcePerson,
+  sourceExpectedRevision,
+  targetPerson,
+  targetExpectedRevision,
+  decision,
+  targetPersonCategory,
+  notes,
+}, context) {
+  return context.edit(targetPerson, async graph => {
+    if (sourcePerson.id === targetPerson.id) throw new Error('源联系人与目标联系人不能相同');
+    const src = await graph.read(sourcePerson);
+    const dst = await graph.read(targetPerson);
+    if (['superseded', 'revoked'].includes(src.properties.confirmationState)) {
+      throw new Error('源联系人已归并或作废，不可重复归并');
+    }
+    if (['superseded', 'revoked'].includes(dst.properties.confirmationState)) {
+      throw new Error('目标联系人已归并或作废，不可作为主联系人');
+    }
+    if (decision) {
+      const dec = await graph.read(decision);
+      if (dec.properties.status !== 'decided') throw new Error('关联治理决定尚未处于 decided 状态');
+    }
+    const aliasPool = dedupeStrings([
+      ...(dst.properties.mergedAliases ?? []),
+      ...(src.properties.mergedAliases ?? []),
+      src.properties.name,
+    ].filter(a => a && a !== dst.properties.name));
+    const resolvedCategory =
+      targetPersonCategory ?? dst.properties.personCategory ?? src.properties.personCategory;
+    const isCrmTarget = isSourceObject('Person', dst.ref.id, dst.properties);
+    const targetPatch = compact({
+      mergedAliases: aliasPool.length ? aliasPool : undefined,
+      personCategory: resolvedCategory,
+      ...(!isCrmTarget && notes ? { roleTitle: dst.properties.roleTitle ? `${dst.properties.roleTitle}；${notes}`.slice(0, 2000) : notes } : {}),
+    });
+
+    await graph.edit(sourcePerson, sourceExpectedRevision, withUpdatedAt({
+      confirmationState: 'superseded',
+    }));
+    await graph.edit(targetPerson, targetExpectedRevision, withUpdatedAt(targetPatch));
+    await replaceSingleLink(graph, 'PersonMergedInto', 'mergedInto', sourcePerson, targetPerson);
+    if (decision) {
+      await replaceSingleLink(graph, 'PersonMergeDecision', 'mergeDecision', sourcePerson, decision);
+    }
+    const srcOrgs = await graph.follow(sourcePerson, 'organizations').catch(() => []);
+    if (srcOrgs.length) {
+      await ensureManyLinks(graph, 'PersonOrganization', 'organizations', targetPerson, srcOrgs.map(o => o.ref));
+    }
   });
 }
 
 async function canLinkCrmRelationships({
   person,
   organizations,
+  introducedBy,
   opportunity,
   organization,
   primaryContact,
+  referredByPerson,
 }, { objects }) {
-  const hasPersonOp = person !== undefined || organizations !== undefined;
-  if (hasPersonOp && (person === undefined || organizations === undefined)) return false;
+  const hasPersonOp = person !== undefined || organizations !== undefined || introducedBy !== undefined;
+  if (hasPersonOp && (person === undefined || (organizations === undefined && introducedBy === undefined))) return false;
+  if (person && introducedBy && person.id === introducedBy.id) return false;
 
-  const hasOppOp = opportunity !== undefined || organization !== undefined || primaryContact !== undefined;
-  if (hasOppOp && (opportunity === undefined || (organization === undefined && primaryContact === undefined))) {
+  const hasOppOp =
+    opportunity !== undefined ||
+    organization !== undefined ||
+    primaryContact !== undefined ||
+    referredByPerson !== undefined;
+  if (
+    hasOppOp &&
+    (opportunity === undefined ||
+      (organization === undefined && primaryContact === undefined && referredByPerson === undefined))
+  ) {
     return false;
   }
 
@@ -1072,9 +1201,11 @@ async function canLinkCrmRelationships({
   const refsToCheck = dedupeRefs([
     person,
     ...(organizations ?? []),
+    introducedBy,
     opportunity,
     organization,
     primaryContact,
+    referredByPerson,
   ]);
   for (const r of refsToCheck) {
     if (!(await readIfExists(objects, r))) return false;
@@ -1085,40 +1216,80 @@ async function canLinkCrmRelationships({
 function linkCrmRelationships({
   person,
   organizations,
+  introducedBy,
   opportunity,
   organization,
   primaryContact,
+  referredByPerson,
 }, context) {
   const anchor = person ?? opportunity;
   return context.edit(anchor, async graph => {
-    if (person && organizations !== undefined) {
+    if (person && (organizations !== undefined || introducedBy !== undefined)) {
       await graph.read(person);
-      await replaceManyLinks(graph, 'PersonOrganization', 'organizations', person, organizations);
+      if (organizations !== undefined) {
+        await replaceManyLinks(graph, 'PersonOrganization', 'organizations', person, organizations);
+      }
+      await replaceSingleLink(graph, 'PersonIntroducedByPerson', 'introducedBy', person, introducedBy);
     }
     if (opportunity) {
       await graph.read(opportunity);
       await replaceSingleLink(graph, 'OpportunityOrganization', 'organization', opportunity, organization);
       await replaceSingleLink(graph, 'OpportunityPrimaryContact', 'primaryContact', opportunity, primaryContact);
+      await replaceSingleLink(graph, 'OpportunityReferredByPerson', 'referredByPerson', opportunity, referredByPerson);
     }
   });
 }
 
-async function createOpportunity(graph, opportunity, fields, { organization, primaryContact, ownerPerson }) {
+const OPPORTUNITY_TYPE_TO_PIPELINE_TRACK = Object.freeze({
+  sales: 'client_sales',
+  partnership: 'partner_ecosystem',
+  channel: 'partner_ecosystem',
+  financing: 'fundraising_vc',
+  recruiting: 'talent_recruiting',
+  research: 'internal_other',
+});
+
+const PIPELINE_TRACK_TO_DEFAULT_OPPORTUNITY_TYPE = Object.freeze({
+  client_sales: 'sales',
+  partner_ecosystem: 'partnership',
+  fundraising_vc: 'financing',
+  talent_recruiting: 'recruiting',
+  internal_other: 'research',
+});
+
+function normalizeOpportunityTaxonomy(fields, { isCrmSource = false } = {}) {
+  const out = { ...fields };
+  if (out.opportunityType && !out.pipelineTrack) {
+    const derivedTrack = OPPORTUNITY_TYPE_TO_PIPELINE_TRACK[out.opportunityType];
+    if (derivedTrack) out.pipelineTrack = derivedTrack;
+  } else if (out.pipelineTrack && !out.opportunityType && !isCrmSource) {
+    const derivedType = PIPELINE_TRACK_TO_DEFAULT_OPPORTUNITY_TYPE[out.pipelineTrack];
+    if (derivedType) out.opportunityType = derivedType;
+  }
+  return out;
+}
+
+async function createOpportunity(graph, opportunity, fields, { organization, primaryContact, referredByPerson, ownerPerson }) {
   await graph.read(ownerPerson);
   if (organization) await graph.read(organization);
   if (primaryContact) await graph.read(primaryContact);
-  await graph.create(opportunity, withCreateTimestamps(fields));
+  if (referredByPerson) await graph.read(referredByPerson);
+  const normalized = normalizeOpportunityTaxonomy(fields, {
+    isCrmSource: isSourceObject('Opportunity', opportunity.id, fields),
+  });
+  await graph.create(opportunity, withCreateTimestamps(normalized));
   await linkBatch(graph, [
     { type: 'OpportunityOwnerPerson', from: opportunity, to: ownerPerson },
     organization && { type: 'OpportunityOrganization', from: opportunity, to: organization },
     primaryContact && { type: 'OpportunityPrimaryContact', from: opportunity, to: primaryContact },
+    referredByPerson && { type: 'OpportunityReferredByPerson', from: opportunity, to: referredByPerson },
   ]);
 }
 
-function recordOpportunity({ organization, primaryContact, ownerPerson, ...fields }, context) {
+function recordOpportunity({ organization, primaryContact, referredByPerson, ownerPerson, ...fields }, context) {
   const opportunity = ref('Opportunity', fields.id);
   return context.edit(opportunity, graph =>
-    createOpportunity(graph, opportunity, fields, { organization, primaryContact, ownerPerson }));
+    createOpportunity(graph, opportunity, fields, { organization, primaryContact, referredByPerson, ownerPerson }));
 }
 
 async function canAdvanceOpportunityStage({ opportunity, stage }, { objects }) {
@@ -1167,14 +1338,64 @@ function updateOpportunityDetails({
   expectedRevision,
   organization,
   primaryContact,
+  referredByPerson,
   ownerPerson,
   ...updates
 }, context) {
   return context.edit(opportunity, async graph => {
-    await graph.edit(opportunity, expectedRevision, withUpdatedAt(updates));
+    const existing = await graph.read(opportunity);
+    const normalized = normalizeOpportunityTaxonomy(updates, {
+      isCrmSource: isSourceObject('Opportunity', opportunity.id, existing.properties),
+    });
+    await graph.edit(opportunity, expectedRevision, withUpdatedAt(normalized));
     await replaceSingleLink(graph, 'OpportunityOrganization', 'organization', opportunity, organization);
     await replaceSingleLink(graph, 'OpportunityPrimaryContact', 'primaryContact', opportunity, primaryContact);
+    await replaceSingleLink(graph, 'OpportunityReferredByPerson', 'referredByPerson', opportunity, referredByPerson);
     await replaceSingleLink(graph, 'OpportunityOwnerPerson', 'ownerPerson', opportunity, ownerPerson);
+  });
+}
+
+async function canReopenOpportunity({ opportunity, targetStage, decision }, { objects }) {
+  const row = await readIfExists(objects, opportunity);
+  if (!row) return false;
+  const stage = row.properties.stage;
+  if (!OPPORTUNITY_TERMINAL_STAGES.has(stage)) return false;
+  if (stage === 'won' && !['proposal', 'negotiation'].includes(targetStage)) return false;
+  if (stage === 'lost' && !OPPORTUNITY_ACTIVE_STAGES.includes(targetStage)) return false;
+  if (decision) {
+    const dec = await readIfExists(objects, decision);
+    if (!dec || dec.properties.status !== 'decided') return false;
+  }
+  return true;
+}
+
+function reopenOpportunity({
+  opportunity,
+  expectedRevision,
+  targetStage,
+  reason,
+  nextAction,
+  decision,
+}, context) {
+  return context.edit(opportunity, async graph => {
+    const current = await graph.read(opportunity);
+    const prevStage = current.properties.stage;
+    if (!OPPORTUNITY_TERMINAL_STAGES.has(prevStage)) {
+      throw new Error(`商机当前处于非终态 ${prevStage}，请使用 AdvanceOpportunityStage`);
+    }
+    if (prevStage === 'won' && !['proposal', 'negotiation'].includes(targetStage)) {
+      throw new Error('已赢单（won）商机仅允许受控重开至 proposal 或 negotiation');
+    }
+    if (decision) {
+      const dec = await graph.read(decision);
+      if (dec.properties.status !== 'decided') throw new Error('关联治理决定尚未处于 decided 状态');
+    }
+    const cleanReason = String(reason).trim();
+    const auditAction = `[重开自 ${prevStage}：${cleanReason}] ${String(nextAction).trim()}`.slice(0, 2000);
+    await graph.edit(opportunity, expectedRevision, withUpdatedAt({
+      stage: targetStage,
+      nextAction: auditAction,
+    }));
   });
 }
 
@@ -1365,10 +1586,59 @@ function triageCommunicationIntake({ intake }, context) {
       !SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) &&
       (hasBusinessActionCue || hasCollateralCue);
     const isNonBusinessClass = isHardNoiseClass || (isInternalClass && !isUnclassifiedBusinessAction);
-    const isChurnedOrg = matchedOrg?.properties.customerStatus === 'churned';
+    const isChurnedOrg = ['churned', 'disqualified'].includes(matchedOrg?.properties.customerStatus);
+
+    // v0.10.0 Orthogonal 2D Classification: peerRelation x messageIntent
+    let peerRelation = p.peerRelation;
+    if (!peerRelation) {
+      if (p.relationshipClass === 'existing_client' || matchedOrg?.properties.orgRole === 'client') {
+        peerRelation = 'existing_client';
+      } else if (p.relationshipClass === 'vendor_partner' || matchedOrg?.properties.orgRole === 'vendor') {
+        peerRelation = 'vendor';
+      } else if (matchedOrg?.properties.orgRole === 'partner') {
+        peerRelation = 'partner_candidate';
+      } else if (p.relationshipClass === 'internal') {
+        peerRelation = 'internal_team';
+      } else if (p.relationshipClass === 'personal') {
+        peerRelation = 'personal';
+      } else if (p.relationshipClass === 'lead' || matchedOrg?.properties.orgRole === 'prospect') {
+        peerRelation = 'prospect_lead';
+      } else {
+        peerRelation = 'unknown';
+      }
+    }
+
+    let messageIntent = p.messageIntent;
+    if (!messageIntent) {
+      if (SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) || p.relationshipClass === 'service') {
+        messageIntent = 'system_notification';
+      } else if (p.relationshipClass === 'ads') {
+        messageIntent = 'ads_spam';
+      } else if (p.relationshipClass === 'delivery_issue') {
+        messageIntent = 'delivery_issue';
+      } else if (hasCollateralCue) {
+        messageIntent = 'collateral_request';
+      } else if (/加入.*团队|一起做|合伙|生态合作|global\s*market|FDE.*team/i.test(intakeCombinedText)) {
+        messageIntent = 'partnership_discussion';
+      } else if (/约时间|约见|当面沟通|元旦后|碰一次|碰面|拉会|约一下/i.test(intakeCombinedText) && (p.actionableSales || matchedOpp)) {
+        messageIntent = 'scheduling';
+      } else if (p.actionableSales) {
+        messageIntent = 'sales_inquiry';
+      } else if (explicitCollectorNoise || isNonBusinessClass || (!hasBusinessActionCue && !hasCollateralCue)) {
+        messageIntent = 'casual_chat';
+      } else {
+        messageIntent = 'unknown';
+      }
+    }
+
+    const isPeerCommunityOrCasualOnly =
+      peerRelation === 'peer_community' ||
+      (messageIntent === 'casual_chat' && !p.actionableSales && !hasCollateralCue && p.relationshipClass !== 'delivery_issue');
+
     const isSystemOrUnknownNoise =
       SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) ||
       explicitCollectorNoise ||
+      isPeerCommunityOrCasualOnly ||
       (p.relationshipClass === 'unknown' && !p.actionableSales && !isUnclassifiedBusinessAction) ||
       (['existing_client', 'lead'].includes(p.relationshipClass) &&
         !p.actionableSales &&
@@ -1387,8 +1657,10 @@ function triageCommunicationIntake({ intake }, context) {
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'archived_noise',
         resultObjectType: 'none',
+        peerRelation,
+        messageIntent,
         triageOutcome: isSystemOrUnknownNoise
-          ? '[回执:archived_noise] v0.9.1 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
+          ? '[回执:archived_noise] v0.10.0 二维零噪音门禁：系统通知/群友闲聊/无强商业意图常规沟通自动静默归档，不打扰待决队列'
           : '[回执:archived_noise] 自动归档非商务/非卖方/已流失噪音信号',
       }));
       return;
@@ -1396,11 +1668,14 @@ function triageCommunicationIntake({ intake }, context) {
 
     if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
 
-    // Case B: signal_submitted (never auto-emit directly onto a churned org; escalate to Decision Hub instead)
+    // Case B: signal_submitted (never auto-emit directly onto a churned/disqualified org or non-buyer partner_candidate)
     const isQualifiedSalesSignal =
       p.sellerSide === true &&
       p.actionableSales === true &&
       Number(p.confidence) >= 70 &&
+      peerRelation !== 'partner_candidate' &&
+      peerRelation !== 'peer_community' &&
+      messageIntent !== 'partnership_discussion' &&
       ['existing_client', 'lead'].includes(p.relationshipClass) &&
       Boolean(matchedOrg) &&
       !isChurnedOrg &&
@@ -1492,6 +1767,8 @@ function triageCommunicationIntake({ intake }, context) {
         triageState: 'signal_submitted',
         resultObjectType: emittedColId ? 'SalesCollateralRequest' : 'Evidence',
         resultObjectId: emittedColId || evId,
+        peerRelation,
+        messageIntent,
         triageOutcome: emittedColId
           ? `[回执:Evidence:${evId},SalesCollateralRequest:${emittedColId}] 已自动生成商务信号并触发定制销售物料/Pitch Deck 需求单`
           : `[回执:Evidence:${evId}] 已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机`,
@@ -1552,6 +1829,9 @@ function triageCommunicationIntake({ intake }, context) {
         confirmationState: 'provisional',
       }));
       await link(graph, 'DecisionDeciderPerson', decision, ownerPerson.ref);
+      if (matchedOpp) {
+        await link(graph, 'DecisionOpportunity', decision, matchedOpp.ref);
+      }
     }
     const existingLinkedDec = await graph.follow(intake, 'escalatedDecision');
     if (!existingLinkedDec.some(item => item.ref.id === decId)) {
@@ -1562,6 +1842,8 @@ function triageCommunicationIntake({ intake }, context) {
       triageState: 'decision_escalated',
       resultObjectType: 'Decision',
       resultObjectId: decId,
+      peerRelation,
+      messageIntent,
       triageOutcome: `[回执:Decision:${decId}] 需人工会诊确认，已自动升级为待决事项（Decision）`,
       aipConsultationStatus: 'pending',
     }));
@@ -2041,20 +2323,70 @@ function recordEvidence({ organization, opportunity, ...fields }, context) {
   });
 }
 
+async function canRetractEvidence({ evidence, supersededBy }, { objects }) {
+  const row = await readIfExists(objects, evidence);
+  if (!row) return false;
+  if (isSourceObject('Evidence', evidence.id, row.properties)) return false;
+  if (['revoked', 'superseded'].includes(row.properties.confirmationState)) return false;
+  if (supersededBy) {
+    if (supersededBy.id === evidence.id) return false;
+    const replacement = await readIfExists(objects, supersededBy);
+    if (!replacement || ['revoked', 'superseded'].includes(replacement.properties.confirmationState)) return false;
+  }
+  return true;
+}
+
+function retractEvidence({ evidence, expectedRevision, reason, supersededBy }, context) {
+  return context.edit(evidence, async graph => {
+    const row = await graph.read(evidence);
+    if (isSourceObject('Evidence', evidence.id, row.properties)) {
+      throw new Error('外部管道权威源证据（会议纪要/增长归因）不可在 MDN 内直接撤回');
+    }
+    if (['revoked', 'superseded'].includes(row.properties.confirmationState)) {
+      throw new Error(`证据已处于 ${row.properties.confirmationState} 状态，不可重复撤回`);
+    }
+    if (supersededBy) {
+      if (supersededBy.id === evidence.id) throw new Error('替代证据不能指向自身');
+      await graph.read(supersededBy);
+    }
+    const cleanReason = String(reason).trim();
+    if (hasSensitivePiiLeak(cleanReason)) {
+      throw new Error('撤回原因包含未脱敏敏感信息，已拒绝写入');
+    }
+    const nextState = supersededBy ? 'superseded' : 'revoked';
+    const prefix = supersededBy
+      ? `[已替代 -> ${supersededBy.id}：${cleanReason}]`
+      : `[已撤回：${cleanReason}]`;
+    const prevNotes = String(row.properties.notes ?? '').trim();
+    const mergedNotes = (prevNotes ? `${prefix} ${prevNotes}` : prefix).slice(0, 2000);
+    await graph.edit(evidence, expectedRevision, withUpdatedAt({
+      confirmationState: nextState,
+      notes: mergedNotes,
+      ...(row.properties.leadProcessing === 'pending'
+        ? { leadProcessing: 'applied', salesFollowUpApplied: false }
+        : {}),
+    }));
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Execution, Blockable Dependency & Decision Actions
 // ---------------------------------------------------------------------------
 
-function recordWorkItem({ project, commitment, ownerPerson, status = 'todo', ...fields }, context) {
+function recordWorkItem({ project, commitment, opportunity, contactPerson, ownerPerson, status = 'todo', ...fields }, context) {
   const workItem = ref('WorkItem', fields.id);
   return context.edit(workItem, async graph => {
     await graph.read(ownerPerson);
     if (commitment) await graph.read(commitment);
+    if (opportunity) await graph.read(opportunity);
+    if (contactPerson) await graph.read(contactPerson);
     await graph.create(workItem, withCreateTimestamps({ ...fields, status }));
     await linkBatch(graph, [
       { type: 'WorkItemProject', from: workItem, to: project },
       { type: 'WorkItemOwnerPerson', from: workItem, to: ownerPerson },
       commitment && { type: 'WorkItemCommitment', from: workItem, to: commitment },
+      opportunity && { type: 'WorkItemOpportunity', from: workItem, to: opportunity },
+      contactPerson && { type: 'WorkItemContactPerson', from: workItem, to: contactPerson },
     ]);
   });
 }
@@ -2073,7 +2405,7 @@ function approvedFeishuTaskGuid(workItemId) {
   }
 }
 
-function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...updates }, context) {
+function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, opportunity, contactPerson, ...updates }, context) {
   return context.edit(workItem, async graph => {
     const guid = updates.status === 'done' && !context.scenarioEvaluation && typeof context.deferEffect === 'function'
       ? approvedFeishuTaskGuid(workItem.id)
@@ -2089,6 +2421,8 @@ function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...upda
     const previous = guid ? current : undefined;
     await graph.edit(workItem, expectedRevision, withUpdatedAt(updates));
     await replaceSingleLink(graph, 'WorkItemOwnerPerson', 'ownerPerson', workItem, ownerPerson);
+    await replaceSingleLink(graph, 'WorkItemOpportunity', 'opportunity', workItem, opportunity);
+    await replaceSingleLink(graph, 'WorkItemContactPerson', 'contactPerson', workItem, contactPerson);
     if (previous?.sourceSystem === 'feishu_task' && previous.sourceId === guid &&
         OPEN_WORK_ITEM_STATUSES.has(previous.status)) {
       context.deferEffect({
@@ -2256,15 +2590,17 @@ function resolveDependency({ dependency, expectedRevision, status, resolutionNot
   });
 }
 
-function recordDecision({ project, deciderPerson, ...fields }, context) {
+function recordDecision({ project, opportunity, deciderPerson, ...fields }, context) {
   const decision = ref('Decision', fields.id);
   return context.edit(decision, async graph => {
     await graph.read(deciderPerson);
     if (project) await graph.read(project);
+    if (opportunity) await graph.read(opportunity);
     await graph.create(decision, withCreateTimestamps({ ...fields, status: 'pending' }));
     await linkBatch(graph, [
       { type: 'DecisionDeciderPerson', from: decision, to: deciderPerson },
       project && { type: 'DecisionProject', from: decision, to: project },
+      opportunity && { type: 'DecisionOpportunity', from: decision, to: opportunity },
     ]);
   });
 }
@@ -2989,14 +3325,35 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
   };
 }
 
-async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {}, { objects }) {
+async function listActiveOpportunities({
+  ownerPersonId,
+  ownerName,
+  stage,
+  pipelineTrack,
+  opportunityType,
+  excludeRecruiting = false,
+} = {}, { objects }) {
   const allOpps = await objects.queryAll({ type: 'Opportunity', ...(stage ? { where: { stage } } : {}) });
-  const stageFiltered = allOpps.filter(opp => stage || !OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage));
+  const stageFiltered = allOpps.filter(opp => {
+    if (!stage && OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage)) return false;
+    if (pipelineTrack && opp.properties.pipelineTrack !== pipelineTrack) return false;
+    if (opportunityType && opp.properties.opportunityType !== opportunityType) return false;
+    if (
+      excludeRecruiting &&
+      (opp.properties.opportunityType === 'recruiting' ||
+        opp.properties.pipelineTrack === 'talent_recruiting' ||
+        opp.properties.mlCommercialSegment === 'recruiting_pipeline')
+    ) {
+      return false;
+    }
+    return true;
+  });
 
-  const [orgsByOpp, ownersByOpp, contactsByOpp] = await allOrSerial([
+  const [orgsByOpp, ownersByOpp, contactsByOpp, referrersByOpp] = await allOrSerial([
     () => batchFollow(objects, stageFiltered, 'organization'),
     () => batchFollow(objects, stageFiltered, 'ownerPerson'),
     () => batchFollow(objects, stageFiltered, 'primaryContact'),
+    () => batchFollow(objects, stageFiltered, 'referredByPerson').catch(() => new Map()),
   ]);
 
   const currencyTotals = new Map();
@@ -3005,6 +3362,7 @@ async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {},
     const org = orgsByOpp.get(opp.ref.id)?.[0] ?? null;
     const ownerPerson = ownersByOpp.get(opp.ref.id)?.[0] ?? null;
     const primaryContact = contactsByOpp.get(opp.ref.id)?.[0] ?? null;
+    const referredByPerson = referrersByOpp.get(opp.ref.id)?.[0] ?? null;
     if (ownerPersonId && ownerPerson?.ref.id !== ownerPersonId) continue;
     if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
     const amount = opp.properties.amount ?? null;
@@ -3025,6 +3383,9 @@ async function listActiveOpportunities({ ownerPersonId, ownerName, stage } = {},
       organizationName: org?.properties.name ?? null,
       primaryContactRef: primaryContact?.ref ?? null,
       primaryContactName: primaryContact?.properties.name ?? null,
+      referredByPersonRef: referredByPerson?.ref ?? null,
+      referredByPersonName: referredByPerson?.properties.name ?? null,
+      pipelineTrack: opp.properties.pipelineTrack ?? null,
       opportunityType: opp.properties.opportunityType ?? null,
       amount,
       currency,
@@ -6163,6 +6524,9 @@ function markSalesCollateralDelivered({
   return context.edit(request, async graph => {
     const row = await graph.read(request);
     if (row.properties.status === 'delivered') return;
+    if (row.properties.status === 'rejected') {
+      throw new Error('该销售物料需求单已取消/驳回（rejected），不可标记为已交付');
+    }
     const summaryText = evidenceRef
       ? `${String(deliverySummary).trim()} [evidence: ${String(evidenceRef).trim()}]`
       : String(deliverySummary).trim();
@@ -6175,6 +6539,40 @@ function markSalesCollateralDelivered({
       ...(deliveryChannel ? { deliveryChannel } : {}),
       proposalSummary: summaryText.slice(0, 4000),
     })));
+  });
+}
+
+async function canCancelSalesCollateralRequest({ request }, { objects }) {
+  const row = await readIfExists(objects, request);
+  if (!row) return false;
+  return !['delivered', 'rejected'].includes(row.properties.status);
+}
+
+function cancelSalesCollateralRequest({ request, expectedRevision, reason }, context) {
+  return context.edit(request, async graph => {
+    const row = await graph.read(request);
+    if (['delivered', 'rejected'].includes(row.properties.status)) {
+      throw new Error(`销售物料需求单已处于终态 ${row.properties.status}，不可取消`);
+    }
+    const cleanReason = String(reason ?? '').trim();
+    if (hasSensitivePiiLeak(cleanReason)) {
+      throw new Error('取消原因包含未脱敏敏感信息，已拒绝写入');
+    }
+    const prevSummary = String(row.properties.proposalSummary ?? '').trim();
+    const summaryText = (`[已取消/驳回] ${cleanReason}` + (prevSummary ? `\n${prevSummary}` : '')).slice(0, 4000);
+    await graph.edit(request, expectedRevision, withUpdatedAt({
+      status: 'rejected',
+      proposalSummary: summaryText,
+    }));
+    const dispatches = await graph.follow(request, 'externalDispatch').catch(() => []);
+    for (const disp of dispatches) {
+      if (['draft', 'pending_approval'].includes(disp.properties.status)) {
+        await graph.edit(disp.ref, disp.revision, withUpdatedAt({
+          status: 'cancelled',
+          approvalNote: `[关联物料需求单已取消] ${cleanReason}`.slice(0, 1000),
+        }));
+      }
+    }
   });
 }
 
@@ -11490,8 +11888,10 @@ export function register() {
     ['CanSubmitDeliverable', canSubmitDeliverable],
     ['RecordAcceptance', recordAcceptance],
     ['CanRecordAcceptance', canRecordAcceptance],
+    ['CancelCommitment', cancelCommitment],
+    ['CanCancelCommitment', canCancelCommitment],
 
-    // CRM master data: manual registration, profile editing, link-only sync & org merge
+    // CRM master data: manual registration, profile editing, link-only sync & org/person merge
     ['RegisterOrganization', registerOrganization],
     ['CanRegisterOrganization', canRegisterOrganization],
     ['UpdateOrganizationProfile', updateOrganizationProfile],
@@ -11502,6 +11902,8 @@ export function register() {
     ['CanRegisterPerson', canRegisterPerson],
     ['UpdatePersonProfile', updatePersonProfile],
     ['CanUpdatePersonProfile', canUpdatePersonProfile],
+    ['MergePersons', mergePersons],
+    ['CanMergePersons', canMergePersons],
     ['LinkCrmRelationships', linkCrmRelationships],
     ['CanLinkCrmRelationships', canLinkCrmRelationships],
     ['RecordOpportunity', recordOpportunity],
@@ -11509,7 +11911,11 @@ export function register() {
     ['CanAdvanceOpportunityStage', canAdvanceOpportunityStage],
     ['UpdateOpportunityDetails', updateOpportunityDetails],
     ['CanUpdateOpportunityDetails', canUpdateOpportunityDetails],
+    ['ReopenOpportunity', reopenOpportunity],
+    ['CanReopenOpportunity', canReopenOpportunity],
     ['RecordEvidence', recordEvidence],
+    ['RetractEvidence', retractEvidence],
+    ['CanRetractEvidence', canRetractEvidence],
     ['SubmitCrmSalesSignal', submitCrmSalesSignal],
     ['ApplyCrmSalesSignal', applyCrmSalesSignal],
     ['TriageCommunicationIntake', triageCommunicationIntake],
@@ -11593,6 +11999,8 @@ export function register() {
     // P2: Sales collateral & tailored Pitch Deck automation pipeline
     ['RequestSalesCollateral', requestSalesCollateral],
     ['MarkSalesCollateralDelivered', markSalesCollateralDelivered],
+    ['CancelSalesCollateralRequest', cancelSalesCollateralRequest],
+    ['CanCancelSalesCollateralRequest', canCancelSalesCollateralRequest],
     ['GetSalesCollateralContext', getSalesCollateralContext],
     ['ProposeTailoredSalesCollateral', proposeTailoredSalesCollateral],
     ['ValidateSalesCollateralProposal', validateSalesCollateralProposal],

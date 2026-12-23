@@ -422,6 +422,7 @@ export const crmObjectTypes = [
             "negotiation",
             "signed",
             "paused",
+            "disqualified",
             "churned"
           ]
         },
@@ -640,6 +641,56 @@ export const crmObjectTypes = [
           "group": "crm"
         }
       },
+      "personCategory": {
+        "description": "结构化联系人关系分类（区分客户决策人/联系人、引荐人、潜在合伙或 FDE 团队成员、供应商、行业群友与招聘候选人）",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "required": false,
+        "typeClasses": [
+          {
+            "kind": "hubble",
+            "name": "status"
+          },
+          {
+            "kind": "formatting",
+            "name": "badge"
+          }
+        ],
+        "renderHints": {
+          "prominent": true,
+          "badge": true,
+          "tone": "status",
+          "group": "crm"
+        }
+      },
+      "mergedAliases": {
+        "description": "归并联系人的历史名称或跨渠道昵称清单（MDN 维护）",
+        "schema": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "maxItems": 200
+        },
+        "required": false,
+        "renderHints": {
+          "group": "crm"
+        }
+      },
       "contactValidity": {
         "description": "联系可达性",
         "schema": {
@@ -827,6 +878,7 @@ export const crmObjectTypes = [
           "type": "string",
           "enum": [
             "sales",
+            "partnership",
             "recruiting",
             "financing",
             "channel",
@@ -1067,6 +1119,7 @@ export const crmObjectTypes = [
             "client_sales",
             "partner_ecosystem",
             "fundraising_vc",
+            "talent_recruiting",
             "internal_other"
           ]
         },
@@ -1908,6 +1961,52 @@ export const crmObjectTypes = [
         "required": false,
         "renderHints": {
           "group": "ml_scoring"
+        }
+      },
+      "peerRelation": {
+        "description": "正交二维分类之一：对话方人际/商业关系定位（独立于单次消息意图）",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "existing_client",
+            "prospect_lead",
+            "referrer",
+            "partner_candidate",
+            "vendor",
+            "internal_team",
+            "peer_community",
+            "personal",
+            "unknown"
+          ]
+        },
+        "required": false,
+        "renderHints": {
+          "prominent": true,
+          "badge": true,
+          "group": "triage"
+        }
+      },
+      "messageIntent": {
+        "description": "正交二维分类之二：本次消息实质业务意图（避免因对方是线索/客户而把普通闲聊误判为商机）",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "sales_inquiry",
+            "delivery_issue",
+            "partnership_discussion",
+            "collateral_request",
+            "scheduling",
+            "casual_chat",
+            "system_notification",
+            "ads_spam",
+            "unknown"
+          ]
+        },
+        "required": false,
+        "renderHints": {
+          "prominent": true,
+          "badge": true,
+          "group": "triage"
         }
       }
     },
@@ -3248,6 +3347,114 @@ export const crmLinkTypes = [
       "name": "collateralRequests",
       "cardinality": "many"
     }
+  },
+  {
+    "apiName": "OpportunityReferredByPerson",
+    "description": "商机引荐人（将中间介绍人/生态伙伴与客户买方主联系人 primaryContact 解耦）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "crm"
+      },
+      {
+        "kind": "role",
+        "name": "referral"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "crm"
+    },
+    "from": {
+      "type": "Opportunity",
+      "name": "referredByPerson",
+      "cardinality": "one"
+    },
+    "to": {
+      "type": "Person",
+      "name": "referredOpportunities",
+      "cardinality": "many"
+    }
+  },
+  {
+    "apiName": "PersonIntroducedByPerson",
+    "description": "联系人之间的人际引荐关系（如朋友引荐潜在合作伙伴或关键决策人）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "crm"
+      },
+      {
+        "kind": "role",
+        "name": "referral"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "crm"
+    },
+    "from": {
+      "type": "Person",
+      "name": "introducedBy",
+      "cardinality": "one"
+    },
+    "to": {
+      "type": "Person",
+      "name": "introducedPeople",
+      "cardinality": "many"
+    }
+  },
+  {
+    "apiName": "PersonMergedInto",
+    "description": "重复跨渠道联系人归并指向的主联系人档案",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "crm"
+      },
+      {
+        "kind": "role",
+        "name": "entity-resolution"
+      }
+    ],
+    "renderHints": {
+      "prominent": false,
+      "category": "crm"
+    },
+    "from": {
+      "type": "Person",
+      "name": "mergedInto",
+      "cardinality": "one"
+    },
+    "to": {
+      "type": "Person",
+      "name": "mergedPersons",
+      "cardinality": "many"
+    }
+  },
+  {
+    "apiName": "PersonMergeDecision",
+    "description": "联系人归并关联的治理决定",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "governance"
+      }
+    ],
+    "renderHints": {
+      "prominent": false,
+      "category": "governance"
+    },
+    "from": {
+      "type": "Person",
+      "name": "mergeDecision",
+      "cardinality": "one"
+    },
+    "to": {
+      "type": "Decision",
+      "name": "mergedPersons",
+      "cardinality": "many"
+    }
   }
 ];
 
@@ -3333,6 +3540,7 @@ export const crmActionTypes = [
             "negotiation",
             "signed",
             "paused",
+            "disqualified",
             "churned"
           ]
         },
@@ -3527,6 +3735,7 @@ export const crmActionTypes = [
             "negotiation",
             "signed",
             "paused",
+            "disqualified",
             "churned"
           ]
         },
@@ -3836,6 +4045,41 @@ export const crmActionTypes = [
           "minLength": 1,
           "maxLength": 2000
         },
+        "personCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "contactValidity": {
           "type": "string",
           "enum": [
@@ -3953,6 +4197,41 @@ export const crmActionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "personCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         },
         "contactValidity": {
           "type": "string",
@@ -4161,10 +4440,32 @@ export const crmActionTypes = [
           ],
           "additionalProperties": false
         },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "opportunityType": {
           "type": "string",
           "enum": [
             "sales",
+            "partnership",
             "recruiting",
             "financing",
             "channel",
@@ -4253,6 +4554,7 @@ export const crmActionTypes = [
             "client_sales",
             "partner_ecosystem",
             "fundraising_vc",
+            "talent_recruiting",
             "internal_other"
           ]
         }
@@ -4463,6 +4765,7 @@ export const crmActionTypes = [
           "type": "string",
           "enum": [
             "sales",
+            "partnership",
             "recruiting",
             "financing",
             "channel",
@@ -4558,6 +4861,27 @@ export const crmActionTypes = [
           ],
           "additionalProperties": false
         },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "ownerPerson": {
           "type": "object",
           "properties": {
@@ -4600,6 +4924,7 @@ export const crmActionTypes = [
             "client_sales",
             "partner_ecosystem",
             "fundraising_vc",
+            "talent_recruiting",
             "internal_other"
           ]
         }
@@ -7033,6 +7358,450 @@ export const crmActionTypes = [
     },
     "submissionCriteria": [],
     "function": "RecordOpportunityPriorityScore"
+  },
+  {
+    "apiName": "CancelSalesCollateralRequest",
+    "description": "取消或驳回未交付的定制销售物料需求单（解决自动误触发或过期物料单无法合法退出的问题）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "commercial"
+      },
+      {
+        "kind": "action-kind",
+        "name": "state-transition"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "commercial",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "SalesCollateralRequest"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "request",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "objectParameters": {
+      "request": "SalesCollateralRequest"
+    },
+    "submissionCriteria": [
+      {
+        "function": "CanCancelSalesCollateralRequest",
+        "arguments": {
+          "request": {
+            "parameter": "request"
+          }
+        },
+        "message": "仅尚未终结（非 delivered / rejected）的销售物料需求单可取消或驳回"
+      }
+    ],
+    "function": "CancelSalesCollateralRequest"
+  },
+  {
+    "apiName": "RetractEvidence",
+    "description": "撤回或用新证据替代误录的 MDN 自建证据（保留原记录审计痕迹并阻断未应用的误触发商务信号）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "governance"
+      },
+      {
+        "kind": "action-kind",
+        "name": "state-transition"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "governance",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        },
+        "supersededBy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "evidence",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "objectParameters": {
+      "evidence": "Evidence"
+    },
+    "submissionCriteria": [
+      {
+        "function": "CanRetractEvidence",
+        "arguments": {
+          "evidence": {
+            "parameter": "evidence"
+          },
+          "supersededBy": {
+            "parameter": "supersededBy"
+          }
+        },
+        "message": "外部管道权威源证据（ev-min- / ev-cal- / ev-funnel-）或已撤回/替代证据不可在 MDN 内直接撤回"
+      }
+    ],
+    "function": "RetractEvidence"
+  },
+  {
+    "apiName": "MergePersons",
+    "description": "将跨渠道重复建档的联系人归并至主联系人（保留别名与归并审计边，迁移组织关联）",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "crm"
+      },
+      {
+        "kind": "action-kind",
+        "name": "state-transition"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "crm",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sourcePerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "sourceExpectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "targetPerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetExpectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetPersonCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "sourcePerson",
+        "sourceExpectedRevision",
+        "targetPerson",
+        "targetExpectedRevision"
+      ]
+    },
+    "objectParameters": {
+      "sourcePerson": "Person",
+      "targetPerson": "Person"
+    },
+    "submissionCriteria": [
+      {
+        "function": "CanMergePersons",
+        "arguments": {
+          "sourcePerson": {
+            "parameter": "sourcePerson"
+          },
+          "targetPerson": {
+            "parameter": "targetPerson"
+          },
+          "decision": {
+            "parameter": "decision"
+          }
+        },
+        "message": "联系人归并需指定两个不同的有效联系人，且若提供治理决定须处于 decided 状态"
+      }
+    ],
+    "function": "MergePersons"
+  },
+  {
+    "apiName": "ReopenOpportunity",
+    "description": "对误判终结或客户重启需求的终态商机（lost / won）执行带审计理由的受控重开",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "crm"
+      },
+      {
+        "kind": "action-kind",
+        "name": "state-transition"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "crm",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "targetStage": {
+          "type": "string",
+          "enum": [
+            "research",
+            "lead",
+            "qualified",
+            "proposal",
+            "negotiation"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 2000
+        },
+        "nextAction": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2000
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "opportunity",
+        "expectedRevision",
+        "targetStage",
+        "reason",
+        "nextAction"
+      ]
+    },
+    "objectParameters": {
+      "opportunity": "Opportunity"
+    },
+    "submissionCriteria": [
+      {
+        "function": "CanReopenOpportunity",
+        "arguments": {
+          "opportunity": {
+            "parameter": "opportunity"
+          },
+          "targetStage": {
+            "parameter": "targetStage"
+          },
+          "decision": {
+            "parameter": "decision"
+          }
+        },
+        "message": "仅终态（lost / won）商机可受控重开，且 won 商机仅允许重开至 proposal 或 negotiation"
+      }
+    ],
+    "function": "ReopenOpportunity"
   }
 ];
 
@@ -7099,6 +7868,7 @@ export const crmFunctionTypes = [
             "negotiation",
             "signed",
             "paused",
+            "disqualified",
             "churned"
           ]
         },
@@ -7295,6 +8065,7 @@ export const crmFunctionTypes = [
             "negotiation",
             "signed",
             "paused",
+            "disqualified",
             "churned"
           ]
         },
@@ -7588,6 +8359,41 @@ export const crmFunctionTypes = [
           "minLength": 1,
           "maxLength": 2000
         },
+        "personCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "contactValidity": {
           "type": "string",
           "enum": [
@@ -7707,6 +8513,41 @@ export const crmFunctionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "personCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         },
         "contactValidity": {
           "type": "string",
@@ -7915,10 +8756,32 @@ export const crmFunctionTypes = [
           ],
           "additionalProperties": false
         },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "opportunityType": {
           "type": "string",
           "enum": [
             "sales",
+            "partnership",
             "recruiting",
             "financing",
             "channel",
@@ -8007,6 +8870,7 @@ export const crmFunctionTypes = [
             "client_sales",
             "partner_ecosystem",
             "fundraising_vc",
+            "talent_recruiting",
             "internal_other"
           ]
         }
@@ -8224,6 +9088,7 @@ export const crmFunctionTypes = [
           "type": "string",
           "enum": [
             "sales",
+            "partnership",
             "recruiting",
             "financing",
             "channel",
@@ -8319,6 +9184,27 @@ export const crmFunctionTypes = [
           ],
           "additionalProperties": false
         },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
         "ownerPerson": {
           "type": "object",
           "properties": {
@@ -8361,6 +9247,7 @@ export const crmFunctionTypes = [
             "client_sales",
             "partner_ecosystem",
             "fundraising_vc",
+            "talent_recruiting",
             "internal_other"
           ]
         }
@@ -12717,6 +13604,706 @@ export const crmFunctionTypes = [
         "EvidenceOpportunity"
       ]
     }
+  },
+  {
+    "apiName": "CancelSalesCollateralRequest",
+    "description": "取消或驳回未交付的销售物料需求单并同步关闭未发出的草稿动作单",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "SalesCollateralRequest"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "request",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "CanCancelSalesCollateralRequest",
+    "description": "校验销售物料需求单尚未进入终态（delivered / rejected）",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "SalesCollateralRequest"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "request"
+      ]
+    },
+    "returns": {
+      "type": "boolean"
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "submission-guard"
+      }
+    ],
+    "renderHints": {
+      "category": "guard"
+    }
+  },
+  {
+    "apiName": "RetractEvidence",
+    "description": "撤回或替代 MDN 自建证据并阻断待处理误触发信号",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        },
+        "supersededBy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "evidence",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "CanRetractEvidence",
+    "description": "校验目标证据非外部数据源权威对象且未处于 revoked / superseded",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "supersededBy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Evidence"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "evidence"
+      ]
+    },
+    "returns": {
+      "type": "boolean"
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "submission-guard"
+      }
+    ],
+    "renderHints": {
+      "category": "guard"
+    }
+  },
+  {
+    "apiName": "MergePersons",
+    "description": "归并跨渠道重复联系人并迁移组织关系与历史别名",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sourcePerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "sourceExpectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "targetPerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetExpectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetPersonCategory": {
+          "type": "string",
+          "enum": [
+            "client_contact",
+            "client_decision_maker",
+            "referrer",
+            "partner_candidate",
+            "team_member",
+            "vendor_contact",
+            "peer_community",
+            "candidate",
+            "other"
+          ]
+        },
+        "notes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        }
+      },
+      "required": [
+        "sourcePerson",
+        "sourceExpectedRevision",
+        "targetPerson",
+        "targetExpectedRevision"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "CanMergePersons",
+    "description": "校验源/目标联系人互斥且有效，可选治理决定已定案",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sourcePerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetPerson": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "sourcePerson",
+        "targetPerson"
+      ]
+    },
+    "returns": {
+      "type": "boolean"
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "submission-guard"
+      }
+    ],
+    "renderHints": {
+      "category": "guard"
+    }
+  },
+  {
+    "apiName": "ReopenOpportunity",
+    "description": "对终态商机（lost / won）执行带审计理由的受控重开",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "targetStage": {
+          "type": "string",
+          "enum": [
+            "research",
+            "lead",
+            "qualified",
+            "proposal",
+            "negotiation"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 2000
+        },
+        "nextAction": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 2000
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "opportunity",
+        "expectedRevision",
+        "targetStage",
+        "reason",
+        "nextAction"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "CanReopenOpportunity",
+    "description": "校验商机当前处于终态（lost / won）且目标阶段合法",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opportunity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "targetStage": {
+          "type": "string",
+          "enum": [
+            "research",
+            "lead",
+            "qualified",
+            "proposal",
+            "negotiation"
+          ]
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "opportunity",
+        "targetStage"
+      ]
+    },
+    "returns": {
+      "type": "boolean"
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "submission-guard"
+      }
+    ],
+    "renderHints": {
+      "category": "guard"
+    }
   }
 ];
 
@@ -13085,6 +14672,41 @@ export const opportunityMachinery = {
       "execution": {
         "subject": "opportunity"
       }
+    },
+    {
+      "from": "lost",
+      "to": "research",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "lost",
+      "to": "lead",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "lost",
+      "to": "qualified",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "lost",
+      "to": "proposal",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "lost",
+      "to": "negotiation",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "won",
+      "to": "proposal",
+      "action": "ReopenOpportunity"
+    },
+    {
+      "from": "won",
+      "to": "negotiation",
+      "action": "ReopenOpportunity"
     }
   ],
   "metrics": {
@@ -13741,7 +15363,7 @@ export const salesCollateralMachinery = {
     {
       "from": "requested",
       "to": "rejected",
-      "action": "ProposeTailoredSalesCollateral",
+      "action": "CancelSalesCollateralRequest",
       "execution": {
         "subject": "request"
       }
@@ -13749,7 +15371,23 @@ export const salesCollateralMachinery = {
     {
       "from": "generating",
       "to": "rejected",
-      "action": "ProposeTailoredSalesCollateral",
+      "action": "CancelSalesCollateralRequest",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "proposed",
+      "to": "rejected",
+      "action": "CancelSalesCollateralRequest",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "approved",
+      "to": "rejected",
+      "action": "CancelSalesCollateralRequest",
       "execution": {
         "subject": "request"
       }
@@ -13758,14 +15396,6 @@ export const salesCollateralMachinery = {
       "from": "proposed",
       "to": "rejected",
       "action": "MergeSalesCollateralProposal",
-      "execution": {
-        "subject": "request"
-      }
-    },
-    {
-      "from": "approved",
-      "to": "rejected",
-      "action": "MarkSalesCollateralDelivered",
       "execution": {
         "subject": "request"
       }
@@ -13820,7 +15450,7 @@ export const salesCollateralMachinery = {
 };
 
 const ORG_ACTIVE_STATUSES = ['target', 'contacted', 'proposal_sent', 'negotiation', 'signed', 'paused'];
-const ORG_ALL_STATUSES = [...ORG_ACTIVE_STATUSES, 'churned'];
+const ORG_ALL_STATUSES = [...ORG_ACTIVE_STATUSES, 'disqualified', 'churned'];
 
 export const organizationCustomerMachinery = {
   "states": [
@@ -13830,6 +15460,7 @@ export const organizationCustomerMachinery = {
     { "name": "negotiation", "dwellSeconds": 1209600 },
     { "name": "signed", "dwellSeconds": 7776000 },
     { "name": "paused", "dwellSeconds": 2592000 },
+    { "name": "disqualified", "terminal": true },
     { "name": "churned", "terminal": true }
   ],
   "transitions": [

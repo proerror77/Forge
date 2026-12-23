@@ -784,7 +784,7 @@ export function planOntologyActionsForLead(
         ...(orgId ? { organization: { type: 'Organization', id: orgId } } : {}),
         ...(personId ? { primaryContact: { type: 'Person', id: personId } } : {}),
         opportunityType: lead.leadType === 'company_b2b' ? 'sales' : 'recruiting',
-        pipelineTrack: lead.leadType === 'company_b2b' ? 'client_sales' : 'internal_other',
+        pipelineTrack: lead.leadType === 'company_b2b' ? 'client_sales' : 'talent_recruiting',
         nextAction: nextActionText,
         sourceSystem: 'social_job_leads',
         sourceId,
