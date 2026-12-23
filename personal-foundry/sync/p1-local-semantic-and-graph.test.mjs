@@ -140,14 +140,37 @@ test('PersonalLife 1.8.0 connects MediaWatchItem to EvidencedRecord, links Perso
   assert.equal(sub.properties.nextDueAt, '2027-01-15T00:00:00Z');
 });
 
-test('All PersonalLife action single-object ref parameters are declared in objectParameters', () => {
+import {
+  amendedGrants,
+  grantDeltaForUpgrade,
+  grantSubjectsForUpgrade,
+} from '../deploy/upgrade-personal-links.mjs';
+
+test('All required PersonalLife action single-object ref parameters are in objectParameters and optional refs stay compatible with Foundry 0.20.2', () => {
   for (const a of ontology.actionTypes) {
     const props = a.parameters?.properties || {};
+    const req = new Set(a.parameters?.required || []);
     const objP = a.objectParameters || {};
     for (const [k, s] of Object.entries(props)) {
       if (s?.type === 'object' && s?.properties?.type?.enum && s?.properties?.id) {
-        assert.ok(objP[k], `${a.apiName}.${k} missing from objectParameters`);
+        if (req.has(k)) {
+          assert.ok(objP[k], `Required ref ${a.apiName}.${k} missing from objectParameters`);
+        } else {
+          assert.equal(objP[k], undefined, `Optional ref ${a.apiName}.${k} must not be forced into objectParameters`);
+        }
       }
     }
   }
+});
+
+test('1.8.0 upgrade provisions PersonalLife/function/embedTextLocal for operator and reviewer with symmetric rollback', () => {
+  const upgrade = { previous: '1.7.0', version: '1.8.0', patch: false, scoped: true, tag: '180' };
+  const delta = grantDeltaForUpgrade(upgrade);
+  assert.deepEqual(delta, [{ resource: 'PersonalLife/function/embedTextLocal', permission: 'execute_function' }]);
+  assert.deepEqual(grantSubjectsForUpgrade(upgrade), ['sonic-personal', 'sonic-personal-reviewer']);
+  const prior = [{ resource: 'PersonalLife', permission: 'view_definition' }];
+  const upgraded = amendedGrants(prior, [], delta);
+  assert.equal(upgraded.length, 2);
+  const rolledBack = amendedGrants(upgraded, delta, delta);
+  assert.deepEqual(rolledBack, prior);
 });

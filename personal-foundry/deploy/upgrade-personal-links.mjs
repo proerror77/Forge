@@ -236,13 +236,26 @@ const grantDelta = [
   { resource: 'PersonalLife/action/BindExecutionContext', permission: 'apply_action' },
   { resource: 'PersonalLife/function/BindExecutionContextImpl', permission: 'execute_function' },
 ];
-export function amendedGrants(prior, remove = []) {
+const localEmbeddingGrantDelta = [
+  { resource: 'PersonalLife/function/embedTextLocal', permission: 'execute_function' },
+];
+export function grantDeltaForUpgrade(upgrade) {
+  if (upgrade?.version === '1.8.0') return localEmbeddingGrantDelta;
+  if (!(upgrade?.scoped ?? upgrade?.patch)) return grantDelta;
+  return [];
+}
+export function grantSubjectsForUpgrade(upgrade) {
+  if (upgrade?.version === '1.8.0') return [owner, 'sonic-personal-reviewer'];
+  if (!(upgrade?.scoped ?? upgrade?.patch)) return [owner];
+  return [];
+}
+export function amendedGrants(prior, remove = [], delta = grantDelta) {
   const matches = (a, b) => a.resource === b.resource && a.permission === b.permission;
   if (remove.length) {
-    assert(remove.every(item => grantDelta.some(g => matches(g, item))));
+    assert(remove.every(item => delta.some(g => matches(g, item))));
     return prior.filter(g => !remove.some(item => matches(g, item)));
   }
-  return [...prior, ...grantDelta.filter(item => !prior.some(g => matches(g, item)))];
+  return [...prior, ...delta.filter(item => !prior.some(g => matches(g, item)))];
 }
 
 export function planFile(item) {
@@ -710,17 +723,32 @@ async function run(args) {
         const expectedBundleDigest = await evaluateCandidate({ pool, tx, access, prepared, capabilities, reverse, engine, upgrade });
         assert.match(expectedBundleDigest, /^[a-f0-9]{64}$/);
         const published = await catalog.activate(prepared.release, capabilities, access, tx, { expectedBundleDigest });
-        if (!isScoped && (!reverse || grantsAdded.length)) {
+        const upgradeDelta = grantDeltaForUpgrade(upgrade);
+        const grantSubjects = grantSubjectsForUpgrade(upgrade);
+        if (upgradeDelta.length && (!reverse || grantsAdded.length)) {
           await query(`LOCK TABLE ${pool.schema}.resource_grants IN SHARE ROW EXCLUSIVE MODE`);
-          const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [owner])).rows;
-          const amended = amendedGrants(grants, reverse ? grantsAdded : []);
-          if (!reverse) grantsAdded.push(...amended.slice(grants.length));
-          if (amended.length !== grants.length) await setGrants(pool, owner, amended, tx);
+          for (const subject of grantSubjects) {
+            const grants = (await query(`SELECT resource,permission FROM ${pool.schema}.resource_grants WHERE subject=$1`, [subject])).rows;
+            const removeForSubject = reverse
+              ? grantsAdded.filter(g => (g.subject ?? owner) === subject).map(({ resource, permission }) => ({ resource, permission }))
+              : [];
+            if (reverse && !removeForSubject.length) continue;
+            const amended = amendedGrants(grants, removeForSubject, upgradeDelta);
+            if (!reverse) {
+              for (const added of amended.slice(grants.length)) {
+                grantsAdded.push({ subject, ...added });
+              }
+            }
+            if (amended.length !== grants.length) await setGrants(pool, subject, amended, tx);
+          }
         }
         await access.refresh(tx);
         if (!reverse) {
           access.action(published, 'BindExecutionContext');
           access.function(published, 'BindExecutionContextImpl');
+          if (upgrade.version === '1.8.0') {
+            access.function(published, 'embedTextLocal');
+          }
         }
         const scoped = { schema: pool.schema, transaction: fn => fn(tx),
           query: (sql, params, client) => { assert.equal(client, tx); return query(sql, params); } };

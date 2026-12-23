@@ -568,10 +568,7 @@ export const mattersActionTypes = [
       },
       ['basisKind', 'decidedAt', 'accessScope', 'supersedesDecision'],
     ),
-    objectParameters: {
-      matter: 'Matter',
-      supersedesDecision: 'Decision',
-    },
+    objectParameters: { matter: 'Matter' },
     submissionCriteria: [],
     function: 'RecordDecisionImpl',
   },

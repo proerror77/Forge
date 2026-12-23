@@ -284,7 +284,7 @@ export const lifeOperationsActionTypes = [
         'evidenceRefs',
       ],
     ),
-    objectParameters: { matter: 'Matter' },
+    objectParameters: {},
     submissionCriteria: [],
     function: 'UpsertSubscriptionImpl',
   },

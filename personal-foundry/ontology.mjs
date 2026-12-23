@@ -207,10 +207,7 @@ const hiddenBridgeActionTypes = [
       },
       ['scheduleEvent', 'personalTask'],
     ),
-    objectParameters: {
-      scheduleEvent: 'Event',
-      personalTask: 'Task',
-    },
+    objectParameters: {},
     submissionCriteria: [],
     function: 'RequestPersonalSelfActionBridgeImpl',
   },
