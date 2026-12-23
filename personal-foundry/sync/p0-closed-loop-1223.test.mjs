@@ -600,13 +600,22 @@ test('P0 #4: CorrectEventFlight rebinds terminal completed CX377 -> CX369 preser
   assert.equal(reopened.properties.flightNumber, 'CX365');
 });
 
-test('PersonalLife 1.8.1 Machinery and Apollo upgrade contract cover VerifyFlightArrival and CorrectEventFlight', () => {
+test('PersonalLife 1.8.1/1.8.2 Machinery and Apollo upgrade contract cover VerifyFlightArrival and observational CorrectEventFlight', () => {
   assert(eventMachinery.transitions.some(t => t.from === 'confirmed' && t.to === 'completed' && t.action === 'VerifyFlightArrival'));
-  assert(eventMachinery.transitions.some(t => t.from === 'completed' && t.to === 'completed' && t.action === 'CorrectEventFlight' && !t.execution));
-  assert(eventMachinery.transitions.some(t => t.from === 'completed' && t.to === 'confirmed' && t.action === 'CorrectEventFlight' && !t.execution));
+  const correctTransitions = eventMachinery.transitions.filter(t => t.action === 'CorrectEventFlight');
+  assert.equal(correctTransitions.length, 6);
+  // ALL CorrectEventFlight transitions MUST be observational (no execution binding), otherwise Foundry's
+  // machinery-execution.js blocks terminal completed -> completed/confirmed flight rebinds with 409 CONFLICT!
+  assert(correctTransitions.every(t => !t.execution), 'CorrectEventFlight transitions must all be observational');
+  assert(correctTransitions.some(t => t.from === 'completed' && t.to === 'completed'));
+  assert(correctTransitions.some(t => t.from === 'completed' && t.to === 'confirmed'));
   assert(evidenceMachinery.transitions.some(t => t.from === null && t.to === 'active' && t.action === 'VerifyFlightArrival'));
   assert(evidenceMachinery.transitions.some(t => t.from === null && t.to === 'active' && t.action === 'CorrectEventFlight'));
 
+  const upgrade182 = supportedUpgrade('1.8.1', '1.8.2');
+  assert.equal(upgrade182.scoped, true);
+  assert.equal(upgrade182.patch, false);
+  assert.deepEqual(grantDeltaForUpgrade(upgrade182), []);
   const upgrade = supportedUpgrade('1.8.0', '1.8.1');
   assert.equal(upgrade.scoped, true);
   assert.equal(upgrade.patch, false);
