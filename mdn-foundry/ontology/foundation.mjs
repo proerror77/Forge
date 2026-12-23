@@ -1,11 +1,11 @@
 // ===========================================================================
-// MDNCompany v0.8.7 — Foundation Module
+// MDNCompany v0.8.8 — Foundation Module
 // Shared properties, type groups, core interfaces, schema-level data
 // classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.7";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.8";
 
 /**
  * Schema-level Foundry data protection classifications applied to sensitive
@@ -616,157 +616,74 @@ export const interfaceTypes = [
   }
 ];
 
-export const scenarioMergeAction = {
-  "apiName": "MergeScenarioProposal",
-  "description": "将已审阅批准的 Scenario 变更提案原子合并至 MDNCompany 实时账本",
-  "typeClasses": [
-    {
-      "kind": "domain",
-      "name": "governance"
-    },
-    {
-      "kind": "action-kind",
-      "name": "scenario-merge"
-    },
-    {
-      "kind": "governance",
-      "name": "hitl-gated"
-    },
-    {
-      "kind": "governance",
-      "name": "operator-exclusive"
-    }
-  ],
-  "renderHints": {
-    "prominent": true,
-    "category": "governance",
-    "confirmRequired": true
-  },
-  "parameters": {
-    "type": "object",
-    "properties": {
-      "scenarioId": {
-        "type": "string",
-        "format": "uuid"
+export function buildScenarioMergeAction(objectTypes, linkTypes) {
+  return {
+    "apiName": "MergeScenarioProposal",
+    "description": "将已审阅批准的 Scenario 变更提案原子合并至 MDNCompany 实时账本",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "governance"
       },
-      "expectedRevision": {
-        "type": "integer",
-        "minimum": 1
+      {
+        "kind": "action-kind",
+        "name": "scenario-merge"
+      },
+      {
+        "kind": "governance",
+        "name": "hitl-gated"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
       }
-    },
-    "required": [
-      "scenarioId",
-      "expectedRevision"
     ],
-    "additionalProperties": false
-  },
-  "objectParameters": {},
-  "submissionCriteria": [],
-  "rules": [
-    {
-      "op": "applyScenario",
-      "scenario": {
-        "parameter": "scenarioId"
+    "renderHints": {
+      "prominent": true,
+      "category": "governance",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "scenarioId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        }
       },
-      "expectedRevision": {
-        "parameter": "expectedRevision"
-      },
-      "objectTypes": [
-        "Project",
-        "Commitment",
-        "AcceptanceCriterion",
-        "DeliverableVersion",
-        "Evidence",
-        "AcceptanceReview",
-        "Organization",
-        "Person",
-        "Opportunity",
-        "WorkItem",
-        "Dependency",
-        "Decision",
-        "Asset",
-        "ProjectSummary",
-        "CommercialMilestone",
-        "CommunicationIntake",
-        "ScheduleEvent",
-        "ExternalDispatch"
+      "required": [
+        "scenarioId",
+        "expectedRevision"
       ],
-      "linkTypes": [
-        "CommitmentProject",
-        "CriterionCommitment",
-        "CommitmentScopeEvidence",
-        "CommitmentCurrentDelivery",
-        "DeliveryCommitment",
-        "DeliveryVerification",
-        "ReviewDelivery",
-        "ReviewCriterion",
-        "ReviewEvidence",
-        "PersonOrganization",
-        "OrganizationMergedInto",
-        "OrganizationMergeDecision",
-        "OpportunityOrganization",
-        "OpportunityPrimaryContact",
-        "ProjectOrganization",
-        "ProjectOpportunity",
-        "EvidenceOrganization",
-        "EvidenceSalesOwner",
-        "EvidenceOpportunity",
-        "WorkItemProject",
-        "WorkItemCommitment",
-        "DependencyProject",
-        "DependencyBlockedCommitment",
-        "DependencyBlockedWorkItem",
-        "DependencyBlockedProject",
-        "DependencyBlockedMilestone",
-        "DecisionProject",
-        "DecisionEvidence",
-        "DecisionSupersedes",
-        "AssetProject",
-        "ProjectSummaryProject",
-        "SummarySupersedes",
-        "ProjectSummaryEvidence",
-        "CommercialMilestoneProject",
-        "CommercialMilestoneCommitment",
-        "CommercialMilestoneReceipt",
-        "ProjectBusinessOwnerOrg",
-        "ProjectPrimaryOwnerPerson",
-        "ProjectCommissionerOrg",
-        "ProjectExecutorOrg",
-        "CommitmentOwnerPerson",
-        "CommitmentRecipientOrg",
-        "OpportunityOwnerPerson",
-        "WorkItemOwnerPerson",
-        "DependencyBlockerOwnerPerson",
-        "DecisionDeciderPerson",
-        "AssetOwnerOrg",
-        "AssetMaintainerPerson",
-        "ReviewReviewerPerson",
-        "CommunicationIntakeOrganization",
-        "CommunicationIntakeOpportunity",
-        "CommunicationIntakeOwner",
-        "CommunicationIntakeEvidence",
-        "CommunicationIntakeDecision",
-        "ScheduleEventOwner",
-        "ScheduleEventOrganization",
-        "ScheduleEventOpportunity",
-        "ScheduleEventProject",
-        "ScheduleEventCommitment",
-        "ScheduleEventIntake",
-        "ExternalDispatchOwner",
-        "ExternalDispatchOrganization",
-        "ExternalDispatchOpportunity",
-        "ExternalDispatchProject",
-        "ExternalDispatchScheduleEvent"
-      ]
+      "additionalProperties": false
+    },
+    "objectParameters": {},
+    "submissionCriteria": [],
+    "rules": [
+      {
+        "op": "applyScenario",
+        "scenario": {
+          "parameter": "scenarioId"
+        },
+        "expectedRevision": {
+          "parameter": "expectedRevision"
+        },
+        "objectTypes": [...objectTypes],
+        "linkTypes": [...linkTypes]
+      }
+    ],
+    "result": {
+      "type": "OntologyScenario",
+      "id": {
+        "parameter": "scenarioId"
+      }
     }
-  ],
-  "result": {
-    "type": "OntologyScenario",
-    "id": {
-      "parameter": "scenarioId"
-    }
-  }
-};
+  };
+}
 
 export const communicationIntakeMergeAction = {
   "apiName": "MergeCommunicationIntakeConsultation",

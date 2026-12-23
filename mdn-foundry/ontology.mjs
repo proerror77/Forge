@@ -1,5 +1,5 @@
 // ===========================================================================
-// MDNCompany (v0.8.7) — Root Ontology Composition
+// MDNCompany (v0.8.8) — Root Ontology Composition
 // Grounded in Palantir Official Modeling Principles & MDN Foundry 0.18.0:
 // - 5 Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, TypeGroups, Interfaces,
@@ -79,12 +79,12 @@ import {
   MDN_CLASSIFICATIONS,
   MDN_COMPANY_ONTOLOGY_ID,
   MDN_COMPANY_ONTOLOGY_VERSION,
+  buildScenarioMergeAction,
   communicationIntakeMergeAction,
   foundationFunctionTypes,
   interfaceTypes,
   outreachThreadStateLogLinkType,
   outreachThreadStateLogObjectType,
-  scenarioMergeAction,
   sharedProperties,
   typeGroups,
 } from './ontology/foundation.mjs';
@@ -119,7 +119,6 @@ export {
   projectDeliveryStageMachinery,
   projectSummaryMachinery,
   salesCollateralMachinery,
-  scenarioMergeAction,
   scheduleEventMachinery,
   sharedProperties,
   typeGroups,
@@ -164,6 +163,7 @@ export const dataSources = [
 
 export const businessObjectTypeNames = objectTypes.map(item => item.apiName);
 export const businessLinkTypeNames = linkTypes.map(item => item.apiName);
+export const scenarioMergeAction = buildScenarioMergeAction(businessObjectTypeNames, businessLinkTypeNames);
 
 export const ontology = {
   id: MDN_COMPANY_ONTOLOGY_ID,

@@ -13,7 +13,23 @@ export const DEFAULT_SENSITIVE_PROPERTIES = Object.freeze([
   { type: 'CommercialMilestone', property: 'amount' },
   { type: 'CommercialMilestone', property: 'invoiceRef' },
   { type: 'CommercialMilestone', property: 'paymentEvidenceRef' },
+  { type: 'ExternalDispatch', property: 'payloadJson' },
+  { type: 'Opportunity', property: 'amount' },
   { type: 'Person', property: 'channelRef' },
+]);
+
+const DATA_SCOPE_POLICY_TYPES = Object.freeze([
+  'Project',
+  'CommunicationIntake',
+  'OutreachThread',
+  'SalesCollateralRequest',
+  'ScheduleEvent',
+  'ExternalDispatch',
+  'WebPage',
+  'BuyerIntentCluster',
+  'GeoCitationRun',
+  'DistributionAsset',
+  'GrowthHypothesis',
 ]);
 
 export const DEFAULT_OBJECT_POLICIES = Object.freeze([
@@ -27,8 +43,8 @@ export const DEFAULT_OBJECT_POLICIES = Object.freeze([
       properties: {},
     },
   },
-  {
-    type: 'Project',
+  ...DATA_SCOPE_POLICY_TYPES.map(type => ({
+    type,
     policy: {
       read: {
         all: [],
@@ -39,7 +55,7 @@ export const DEFAULT_OBJECT_POLICIES = Object.freeze([
       },
       properties: {},
     },
-  },
+  })),
 ]);
 
 export const ALL_SECURITY_GROUPS = Object.freeze([
@@ -112,27 +128,20 @@ export async function configureNativeFoundrySecurity(db, ontologyId, options = {
     sensitiveProperties = DEFAULT_SENSITIVE_PROPERTIES,
     objectPolicies = DEFAULT_OBJECT_POLICIES,
     memberships = [],
+    grantSubjects = [],
   } = options;
 
   await db.transaction(async client => {
-    for (const { type, property } of sensitiveProperties) {
-      await db.query(
-        `INSERT INTO ${db.schema}.property_security(ontology, type, property)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (ontology, type, property) DO NOTHING`,
-        [ontologyId, type, property],
-        client,
-      );
-    }
-
-    for (const { type, policy } of objectPolicies) {
-      await db.query(
-        `INSERT INTO ${db.schema}.object_policies(ontology, type, policy)
-         VALUES ($1, $2, $3::jsonb)
-         ON CONFLICT (ontology, type) DO UPDATE SET policy = EXCLUDED.policy`,
-        [ontologyId, type, JSON.stringify(policy)],
-        client,
-      );
+    for (const subject of [...new Set(grantSubjects.filter(Boolean))]) {
+      for (const { type, property } of sensitiveProperties) {
+        await db.query(
+          `INSERT INTO ${db.schema}.resource_grants(subject, resource, permission)
+           VALUES ($1, $2, 'view_property')
+           ON CONFLICT DO NOTHING`,
+          [subject, `${ontologyId}/property/${type}/${property}`],
+          client,
+        );
+      }
     }
 
     for (const entry of memberships) {
@@ -163,6 +172,26 @@ export async function configureNativeFoundrySecurity(db, ontologyId, options = {
           client,
         );
       }
+    }
+
+    for (const { type, property } of sensitiveProperties) {
+      await db.query(
+        `INSERT INTO ${db.schema}.property_security(ontology, type, property)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (ontology, type, property) DO NOTHING`,
+        [ontologyId, type, property],
+        client,
+      );
+    }
+
+    for (const { type, policy } of objectPolicies) {
+      await db.query(
+        `INSERT INTO ${db.schema}.object_policies(ontology, type, policy)
+         VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (ontology, type) DO UPDATE SET policy = EXCLUDED.policy`,
+        [ontologyId, type, JSON.stringify(policy)],
+        client,
+      );
     }
   });
 }

@@ -102,7 +102,7 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.7');
+  assert.equal(doc.version, '0.8.8');
   assert.equal(doc.objectTypes.length, 46, 'Expected 31 v0.7.2 + 5 SEO/GEO + 10 additional ProcessLogs = 46 compiled ObjectTypes');
   assert.equal(doc.linkTypes.length, 122, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 10 ProcessLog = 122 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
@@ -384,7 +384,7 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.7');
+  assert.equal(ontology.version, '0.8.8');
   assert.equal(ontology.objectTypes.length, 26);
   assert.equal(ontology.dataSources.length, 11);
 });

@@ -757,6 +757,15 @@ function updateProjectDimensions({
 }, context) {
   const patch = compact(updates);
   return context.edit(project, async graph => {
+    if (patch.deliveryStage !== undefined) {
+      const current = await graph.read(project);
+      if (
+        ['delivered', 'cancelled'].includes(current.properties.deliveryStage) &&
+        patch.deliveryStage !== current.properties.deliveryStage
+      ) {
+        throw new Error(`项目当前处于终态 ${current.properties.deliveryStage}，禁止重新变更为 ${patch.deliveryStage}`);
+      }
+    }
     await graph.edit(project, expectedRevision, withUpdatedAt(patch));
     await replaceSingleLink(graph, 'ProjectOrganization', 'clientOrganization', project, clientOrganization);
     await replaceSingleLink(graph, 'ProjectOpportunity', 'originOpportunity', project, originOpportunity);
@@ -933,6 +942,12 @@ function updateOrganizationProfile({ organization, expectedRevision, aliases, me
     ...(mergedAliases ? { mergedAliases: dedupeStrings(mergedAliases) } : {}),
   });
   return context.edit(organization, async graph => {
+    if (patch.customerStatus !== undefined) {
+      const current = await graph.read(organization);
+      if (current.properties.customerStatus === 'churned' && patch.customerStatus !== 'churned') {
+        throw new Error(`组织当前处于终态 churned，禁止直接变更为 ${patch.customerStatus}`);
+      }
+    }
     await graph.edit(organization, expectedRevision, withUpdatedAt(patch));
   });
 }
@@ -1967,7 +1982,15 @@ function updateWorkItemStatus({ workItem, expectedRevision, ownerPerson, ...upda
     const guid = updates.status === 'done' && !context.scenarioEvaluation && typeof context.deferEffect === 'function'
       ? approvedFeishuTaskGuid(workItem.id)
       : undefined;
-    const previous = guid ? (await graph.read(workItem)).properties : undefined;
+    const current = (guid || updates.status !== undefined) ? (await graph.read(workItem)).properties : undefined;
+    if (
+      updates.status !== undefined &&
+      ['done', 'cancelled'].includes(current?.status) &&
+      updates.status !== current.status
+    ) {
+      throw new Error(`工作项当前处于终态 ${current.status}，禁止变更为 ${updates.status}`);
+    }
+    const previous = guid ? current : undefined;
     await graph.edit(workItem, expectedRevision, withUpdatedAt(updates));
     await replaceSingleLink(graph, 'WorkItemOwnerPerson', 'ownerPerson', workItem, ownerPerson);
     if (previous?.sourceSystem === 'feishu_task' && previous.sourceId === guid &&
@@ -2466,6 +2489,12 @@ function registerAsset({ project, ownerOrg, maintainerPerson, ...fields }, conte
 
 function updateAsset({ asset, expectedRevision, project, ownerOrg, maintainerPerson, ...updates }, context) {
   return context.edit(asset, async graph => {
+    if (updates.status !== undefined) {
+      const current = await graph.read(asset);
+      if (current.properties.status === 'archived' && updates.status !== 'archived') {
+        throw new Error(`资产当前处于终态 archived，禁止重新激活为 ${updates.status}`);
+      }
+    }
     await graph.edit(asset, expectedRevision, withUpdatedAt(updates));
     await replaceSingleLink(graph, 'AssetProject', 'project', asset, project);
     await replaceSingleLink(graph, 'AssetOwnerOrg', 'ownerOrg', asset, ownerOrg);
@@ -3495,7 +3524,7 @@ function reconcileTargetLinks({ object }, context) {
     // 归并链变化也影响仍引用旧组织的当前日程。历史 Evidence 仍按原 ID 收敛。
     if (object.type === 'Organization') {
       for (const id of ids) {
-        const aliases = await authorizedResolution(() => graph.follow(ref('Organization', id), 'mergedAliases'));
+        const aliases = await authorizedResolution(() => graph.follow(ref('Organization', id), 'mergedOrganizations'));
         for (const alias of aliases ?? []) ids.add(alias.ref.id);
       }
     }
@@ -5158,7 +5187,12 @@ async function reconcileOutreachThreadInGraph(graph, {
   let nextFollowUpAt = prior?.properties.nextFollowUpAt;
   let attempts = Number(prior?.properties.followUpAttemptCount ?? 0);
 
-  if (!replyState) {
+  // Guard terminal closed state: never silently reopen a closed OutreachThread on replay/upsert.
+  if (prior?.properties?.replyState === 'closed') {
+    replyState = 'closed';
+    cadenceStage = 'completed';
+    nextFollowUpAt = undefined;
+  } else if (!replyState) {
     if (inMs > 0 && inMs >= outMs) {
       replyState = 'replied';
       cadenceStage = 'completed';

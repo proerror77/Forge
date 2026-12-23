@@ -2593,7 +2593,7 @@ export const crmLinkTypes = [
     },
     "to": {
       "type": "Organization",
-      "name": "mergedAliases",
+      "name": "mergedOrganizations",
       "cardinality": "many"
     }
   },
@@ -12738,6 +12738,11 @@ export const opportunityMachinery = {
     },
     {
       "from": null,
+      "to": "lead",
+      "action": "ApplyCrmSalesSignal"
+    },
+    {
+      "from": null,
       "to": "qualified",
       "action": "RecordOpportunity"
     },
@@ -13211,6 +13216,11 @@ export const outreachThreadMachinery = {
     },
     {
       "from": null,
+      "to": "follow_up_due",
+      "action": "ScanCrmHygieneAndReferrals"
+    },
+    {
+      "from": null,
       "to": "closed",
       "action": "UpsertOutreachThread"
     },
@@ -13296,6 +13306,16 @@ export const outreachThreadMachinery = {
       "execution": {
         "subject": "thread"
       }
+    },
+    {
+      "from": "follow_up_due",
+      "to": "follow_up_proposed",
+      "action": "MergeOutreachFollowUpProposal"
+    },
+    {
+      "from": "follow_up_due",
+      "to": "dormant",
+      "action": "MergeOutreachFollowUpProposal"
     },
     {
       "from": "follow_up_due",
@@ -13520,6 +13540,11 @@ export const salesCollateralMachinery = {
       "action": "ProposeCommunicationIntakeConsultation"
     },
     {
+      "from": null,
+      "to": "requested",
+      "action": "ProposePostMeetingFollowThrough"
+    },
+    {
       "from": "requested",
       "to": "generating",
       "action": "ProposeTailoredSalesCollateral",
@@ -13566,6 +13591,14 @@ export const salesCollateralMachinery = {
     },
     {
       "from": "proposed",
+      "to": "delivered",
+      "action": "MarkSalesCollateralDelivered",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "requested",
       "to": "delivered",
       "action": "MarkSalesCollateralDelivered",
       "execution": {
