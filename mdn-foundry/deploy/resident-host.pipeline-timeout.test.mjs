@@ -49,7 +49,14 @@ function fixture() {
       assert.equal(handle, db);
       assert.equal(env, options.env);
       assert.deepEqual([meta, caps, driver], ['metadata', 'capabilities', 'driver']);
-      assert.deepEqual(opts.dataConnections, { ...base, wasmRowTransformTimeoutMs: 180000 });
+      assert.equal(opts.configuredWorkflows, true);
+      const expectedAllowLocalHttp = String(env.MDN_COMPUTE_ALLOW_LOCAL_HTTP ?? '').trim().toLowerCase() === '1'
+        || String(env.MDN_COMPUTE_ALLOW_LOCAL_HTTP ?? '').trim().toLowerCase() === 'true';
+      assert.deepEqual(opts.dataConnections, {
+        ...base,
+        wasmRowTransformTimeoutMs: 180000,
+        allowLocalHttp: expectedAllowLocalHttp,
+      });
       assert.equal(opts.dataConnections.secrets, base.secrets);
       return {
         async run() { calls.push('run'); signals.emit('SIGTERM'); },
@@ -65,6 +72,10 @@ test('worker checks owner and installation before scheduling and closes on stop 
   await runResidentWorker(installation, options);
   assert.deepEqual(calls, ['isolation', 'assemble', 'check', 'run', 'stop', 'close']);
   assert.deepEqual(options.signals.eventNames(), []);
+  calls.length = 0;
+  options.env = { MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' };
+  await runResidentWorker(installation, options);
+  assert.deepEqual(calls, ['isolation', 'assemble', 'check', 'run', 'stop', 'close']);
   calls.length = 0;
   options.assertOwnerIsolation = async () => { throw new Error('blocked'); };
   await assert.rejects(runResidentWorker(installation, options), /blocked/);
