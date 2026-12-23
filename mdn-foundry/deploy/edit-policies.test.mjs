@@ -214,7 +214,7 @@ const APPLY_DATA = {
     item('Evidence', 'ev-min-1', { matchedOpportunityId: 'opp-1' }),
     item('Evidence', 'ev-mdn-2', { matchedOpportunityId: 'opp-1' }),
   ],
-  follow: { 'org-acc_1:mergedAliases': [item('Organization', 'org-yi', { name: '乙分公司' }, 2)] },
+  follow: { 'org-acc_1:mergedOrganizations': [item('Organization', 'org-yi', { name: '乙分公司' }, 2)] },
 };
 
 test('上线预先发布工作流，再补合并名称、切换策略、绑定规则和回填', async () => {

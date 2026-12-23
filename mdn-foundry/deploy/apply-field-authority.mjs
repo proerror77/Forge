@@ -314,7 +314,7 @@ export async function applyFieldAuthority({ db, access, model, setConflictPolicy
   const merges = [];
   for (const target of (await gateway.queryAll('Organization')).map(queriedObject)) {
     if (!isSourceObject('Organization', target.id, target.properties)) continue;
-    const merged = (await gateway.follow({ type: 'Organization', id: target.id }, 'mergedAliases', 'Organization')).map(queriedObject);
+    const merged = (await gateway.follow({ type: 'Organization', id: target.id }, 'mergedOrganizations', 'Organization')).map(queriedObject);
     if (merged.length) merges.push({ target, merged });
   }
   const backfill = planMergedAliasBackfill(merges);
