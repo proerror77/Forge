@@ -323,3 +323,53 @@ test('P2-3 & P2-5: sentinel requires MDN_ALERT_FEISHU_USER_ID or MDN_SELF_FEISHU
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sentinel aggregates personal_life_sync direct DeepSeek llm-usage.jsonl alongside Hermes agent.log and alerts on spike without webhook auto-fuse', async () => {
+  const { dir, paths } = makeTempEnv();
+  try {
+    const nowMs = new Date(2026, 11, 23, 18, 0, 0, 0).getTime();
+    const personalUsageLogPath = join(dir, 'personal-llm-usage.jsonl');
+    const entries = [];
+    for (let i = 0; i < 6; i++) {
+      entries.push(JSON.stringify({
+        timestampMs: nowMs - (i + 1) * 60_000,
+        timestampIso: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+        provider: 'deepseek',
+        model: i % 2 === 0 ? 'deepseek-flash' : 'deepseek-chat',
+        platform: 'personal_life_sync',
+        pass: i % 2 === 0 ? 'wechat_primary' : 'wechat_omission_review',
+        requestId: `req-personal-${i}`,
+        inTokens: 10000,
+        outTokens: 500,
+        totalTokens: 10500,
+      }));
+    }
+    writeFileSync(personalUsageLogPath, entries.join('\n') + '\nnot-json-ignored\n', 'utf8');
+    writeFileSync(paths.agentLogPath, '', 'utf8');
+
+    const sent = [];
+    const report = await runTokenSentinel({
+      apply: true,
+      maxCalls1h: 5,
+      nowMs,
+      paths: { ...paths, personalUsageLogPath },
+      env: { MDN_SELF_FEISHU_USER_ID: 'ou_test_self' },
+      sendFeishu: async payload => {
+        sent.push(payload);
+        return { deliveryId: payload.idempotencyKey };
+      },
+    });
+    assert.equal(report.triggered, true);
+    assert.equal(report.webhookDominant, false);
+    assert.equal(report.autoFused, false);
+    assert.equal(report.alertSent, true);
+    assert.equal(sent.length, 1);
+    assert.equal(report.metrics1h.calls, 6);
+    assert.equal(report.metrics1h.deepseekCalls, 6);
+    assert.equal(report.metrics1h.deepseekTokens, 63000);
+    assert.equal(report.metrics1h.byPlatform.personal_life_sync.calls, 6);
+    assert.equal(report.metrics24h.byPlatform.personal_life_sync.tokens, 63000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

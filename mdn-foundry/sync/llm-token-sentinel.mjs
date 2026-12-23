@@ -85,13 +85,53 @@ function saveJsonAtomic(filePath, doc) {
 export function resolveDefaultSentinelPaths(env = process.env) {
   const userHome = env.HOME || homedir();
   const companyHome = env.MDN_COMPANY_HOME || join(userHome, '.mdn-company');
+  const personalHome = env.MDN_PERSONAL_HOME || join(userHome, '.mdn-personal');
   const stateDir = join(companyHome, 'state');
   return {
     agentLogPath: env.HERMES_AGENT_LOG_PATH || join(userHome, '.hermes', 'logs', 'agent.log'),
+    personalUsageLogPath: env.MDN_PERSONAL_LLM_USAGE_LOG || join(personalHome, 'logs', 'llm-usage.jsonl'),
     latestPath: join(stateDir, 'llm-token-sentinel-latest.json'),
     statePath: join(stateDir, 'llm-token-sentinel-state.json'),
     fusePath: env.MDN_ALERT_FUSE_PATH || join(stateDir, 'hermes-alerts-fused.json'),
   };
+}
+
+export function parsePersonalLlmUsageJsonl(text) {
+  const calls = [];
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let doc;
+    try {
+      doc = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!doc || typeof doc !== 'object') continue;
+    const timestampMs = typeof doc.timestampMs === 'number' && Number.isFinite(doc.timestampMs)
+      ? doc.timestampMs
+      : Date.parse(String(doc.timestampIso ?? ''));
+    if (!Number.isFinite(timestampMs)) continue;
+    const inTokens = parseTokenCount(doc.inTokens);
+    const outTokens = parseTokenCount(doc.outTokens);
+    const totalTokens = doc.totalTokens !== undefined ? parseTokenCount(doc.totalTokens) : inTokens + outTokens;
+    const model = String(doc.model || 'unknown').trim() || 'unknown';
+    const provider = String(doc.provider || (model.toLowerCase().includes('deepseek') ? 'deepseek' : 'unknown')).trim() || 'unknown';
+    calls.push({
+      timestampMs,
+      timestampIso: new Date(timestampMs).toISOString(),
+      sessionId: String(doc.requestId || doc.pass || 'personal_life_sync'),
+      pass: String(doc.pass || ''),
+      callNumber: 0,
+      model,
+      provider,
+      inTokens,
+      outTokens,
+      totalTokens,
+      platform: String(doc.platform || 'personal_life_sync').trim() || 'personal_life_sync',
+    });
+  }
+  return calls;
 }
 
 export function parseHermesAgentLogText(text, initialSessionMap = null) {
@@ -346,6 +386,31 @@ function readAgentLogs(agentLogPath) {
   return { calls: deduped, sessionMap, logFilesRead };
 }
 
+function readPersonalUsageLogs(personalUsageLogPath) {
+  if (!personalUsageLogPath) return { calls: [], logFilesRead: [] };
+  const candidates = [`${personalUsageLogPath}.1`, personalUsageLogPath];
+  const logFilesRead = [];
+  const parsed = [];
+  for (const filePath of candidates) {
+    if (!filePath || !existsSync(filePath)) continue;
+    try {
+      parsed.push(...parsePersonalLlmUsageJsonl(readFileSync(filePath, 'utf8')));
+      logFilesRead.push(filePath);
+    } catch {
+      // Ignore unreadable usage log
+    }
+  }
+  const seen = new Set();
+  const deduped = [];
+  for (const c of parsed) {
+    const key = `${c.timestampMs}|${c.sessionId}|${c.pass}|${c.model}|${c.provider}|${c.totalTokens}|${c.platform}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(c);
+  }
+  return { calls: deduped, logFilesRead };
+}
+
 export function readFuseState(fusePath, nowMs = Date.now()) {
   if (!fusePath || !existsSync(fusePath)) {
     return { active: false, corrupt: false, reason: null, fusePath: fusePath ?? null };
@@ -385,6 +450,12 @@ export async function runTokenSentinel(options = {}) {
   const paths = {
     ...defaultPaths,
     ...(options.paths ?? {}),
+    personalUsageLogPath:
+      options.paths && Object.hasOwn(options.paths, 'personalUsageLogPath')
+        ? options.paths.personalUsageLogPath
+        : (options.paths?.agentLogPath && !env?.MDN_PERSONAL_LLM_USAGE_LOG
+            ? null
+            : defaultPaths.personalUsageLogPath),
   };
   const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -415,7 +486,10 @@ export async function runTokenSentinel(options = {}) {
   const feishuUserId = resolveFeishuAlertUserId(options.feishuUserId, env);
   const sendFeishu = options.sendFeishu ?? sendSentinelFeishuAlert;
 
-  const { calls, logFilesRead } = readAgentLogs(paths.agentLogPath);
+  const agentLogs = readAgentLogs(paths.agentLogPath);
+  const personalLogs = readPersonalUsageLogs(paths.personalUsageLogPath);
+  const calls = [...agentLogs.calls, ...personalLogs.calls];
+  const logFilesRead = [...agentLogs.logFilesRead, ...personalLogs.logFilesRead];
   const metrics1h = summarizeWindowMetrics(calls, { nowMs, windowMs: WINDOW_1H_MS });
   const metrics24h = summarizeWindowMetrics(calls, { nowMs, windowMs: WINDOW_24H_MS });
 

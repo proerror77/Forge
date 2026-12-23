@@ -2,7 +2,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
-import { chmod, mkdir, rename, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -2083,6 +2083,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
     for (const conv of expanded.peers) {
       const sessionKey = conv.rawSourceRef.trim();
       const title = String(conv.peerName ?? sessionKey).trim();
+      const isGroup = Boolean(conv.isGroup || sessionKey.endsWith('@chatroom'));
       const lines = [];
       for (const m of conv.messages ?? []) {
         if (m.fromSessionSummary || m.previewOnly) continue;
@@ -2094,7 +2095,18 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
         const txt = String(m.text ?? m.content ?? '').replace(/\s+/g, ' ').trim();
         const isNamedAttachment = /^\[(?:文件附件|PDF附件|图片附件|卡片附件|附件):\s*.+\]$/u.test(txt);
         if (!txt || (!isNamedAttachment && (XML_SNIPPET_RE.test(txt) || /^\[(图片|表情|视频)\]$/.test(txt)))) continue;
-        const sender = wechatSpeaker(m.direction === 'outbound', m.sender_name || m.sender || title);
+        // In a 1:1 DM, WeChat contact remark (`peerName`/`title`) often differs from
+        // the contact's raw WeChat nickname (`sender_name`/`sender`). When the message's
+        // immutable account ID (`senderId`/`sender_id`) matches `sessionKey`, attribute
+        // the inbound DM line to the canonical peer `title` so remark!=nickname never
+        // triggers a false speaker mismatch in reviewEligibility, while keeping group
+        // speakers and unverified/foreign senderIds distinct fail-closed.
+        const inboundSenderId = String(m.senderId ?? m.sender_id ?? m.from_id ?? '').trim();
+        const verifiedDmPeer = !isGroup && Boolean(inboundSenderId) && inboundSenderId === sessionKey;
+        const sender = wechatSpeaker(
+          m.direction === 'outbound',
+          verifiedDmPeer ? title : (m.sender_name || m.sender || title),
+        );
         const text = desensitize(txt, window ? Infinity : 220);
         // Keep earlier messages out of action batches AND dailyLatest. A
         // current-day Interaction must never incidentally replay old content.
@@ -2102,7 +2114,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
           if (checkpoint.owner && !companyOnly[conv.rawKey] && !companyClaims.has(conv.rawKey)) {
             beforeFloorCount++;
             if (deps.historyReadback !== undefined) {
-              historical.push({ sessionKey, title, isGroup: Boolean(conv.isGroup || sessionKey.endsWith('@chatroom')),
+              historical.push({ sessionKey, title, isGroup,
                 at, ms: Date.parse(at), key: m.messageKey, line: `[${at}] ${sender}: ${text}`, text, redacted: text !== txt });
             }
           }
@@ -2113,8 +2125,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
       }
       if (!lines.length) continue;
       lines.sort((a, b) => a.at.localeCompare(b.at));
-      const base = { sourceSystem: 'wechat', channel: 'wechat', sessionKey, title,
-        isGroup: Boolean(conv.isGroup || sessionKey.endsWith('@chatroom')) };
+      const base = { sourceSystem: 'wechat', channel: 'wechat', sessionKey, title, isGroup };
       if (window) {
         window.received += lines.length;
         const segments = segmentWechat(base, lines, msgsPerChat, window, checkpoint);
@@ -4769,7 +4780,12 @@ async function checkWechatOmissions(chunk, checked, review, reviewer, config, fi
   if (!segments.length) return;
   let receipt, result;
   try {
-    result = await reviewer(segments, config, r => { receipt = r; });
+    result = await reviewer(segments, config, async r => {
+      receipt = r;
+      if (typeof config?.onUsage === 'function') {
+        try { await config.onUsage({ ...r, pass: 'wechat_omission_review' }); } catch {}
+      }
+    });
   } catch {
     return 'omission_review_failed';
   }
@@ -4798,13 +4814,163 @@ async function checkWechatOmissions(chunk, checked, review, reviewer, config, fi
   if (invalid) return 'invalid_omission_source';
 }
 
+export const WECHAT_RETRY_BACKOFF_MS = Object.freeze([
+  30 * 60_000,      // 1st failure -> 30m
+  2 * 3_600_000,    // 2nd failure -> 2h
+  6 * 3_600_000,    // 3rd failure -> 6h
+  24 * 3_600_000,   // 4th+ failure -> 24h
+]);
+const RETRY_BACKOFF_TTL_MS = 7 * 86_400_000;
+const GMAIL_EXTRACTED_TTL_MS = 14 * 86_400_000;
+
+export function personalSegmentFingerprint(unit, sessionKey = '') {
+  return createHash('sha256')
+    .update(JSON.stringify([
+      unit?.kind ?? '',
+      String(sessionKey || unit?.sessionKey || ''),
+      String(unit?.startAt ?? ''),
+      String(unit?.endAt ?? ''),
+      String(unit?.transcript ?? ''),
+    ]))
+    .digest('hex');
+}
+
+export function filterRetryBackoffUnits(units, priorBackoff, nowMs, keyFor = u => personalSegmentFingerprint(u)) {
+  const backoff = priorBackoff && typeof priorBackoff === 'object' ? priorBackoff : {};
+  const ready = [];
+  const skipped = [];
+  for (const unit of units) {
+    const key = keyFor(unit);
+    const entry = backoff[key];
+    const nextRetryMs = entry?.nextRetryAt ? Date.parse(entry.nextRetryAt) : NaN;
+    if (Number.isFinite(nextRetryMs) && nowMs < nextRetryMs) {
+      skipped.push(unit);
+    } else {
+      ready.push(unit);
+    }
+  }
+  return { ready, skipped };
+}
+
+export function updateRetryBackoffState(priorBackoff, attemptedKeys, confirmedKeys, reasonByKey, nowMs) {
+  const next = {};
+  const prior = priorBackoff && typeof priorBackoff === 'object' ? priorBackoff : {};
+  for (const [key, entry] of Object.entries(prior)) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (confirmedKeys.has(key)) continue;
+    const lastMs = Date.parse(entry.lastFailedAt ?? entry.firstFailedAt ?? '');
+    if (Number.isFinite(lastMs) && nowMs - lastMs > RETRY_BACKOFF_TTL_MS) continue;
+    next[key] = { ...entry };
+  }
+  const nowIso = new Date(nowMs).toISOString();
+  for (const key of attemptedKeys) {
+    if (confirmedKeys.has(key)) {
+      delete next[key];
+      continue;
+    }
+    const prev = next[key];
+    const attempts = (Number.isSafeInteger(prev?.attempts) && prev.attempts > 0 ? prev.attempts : 0) + 1;
+    const delayMs = WECHAT_RETRY_BACKOFF_MS[Math.min(attempts - 1, WECHAT_RETRY_BACKOFF_MS.length - 1)];
+    next[key] = {
+      attempts,
+      firstFailedAt: prev?.firstFailedAt ?? nowIso,
+      lastFailedAt: nowIso,
+      nextRetryAt: new Date(nowMs + delayMs).toISOString(),
+      lastReason: reasonByKey.get(key) ?? prev?.lastReason ?? 'unconfirmed',
+    };
+  }
+  return next;
+}
+
+export function filterUnextractedGmailThreads(threads, priorExtracted, nowMs) {
+  const seen = priorExtracted && typeof priorExtracted === 'object' ? priorExtracted : {};
+  const ready = [];
+  const skipped = [];
+  for (const thread of threads) {
+    const fp = personalSegmentFingerprint({ ...thread, kind: 'gmail_thread' }, thread.sessionKey);
+    const ts = Number(seen[fp]);
+    if (Number.isFinite(ts) && nowMs - ts <= GMAIL_EXTRACTED_TTL_MS) {
+      skipped.push(thread);
+    } else {
+      ready.push(thread);
+    }
+  }
+  return { ready, skipped };
+}
+
+export function updateGmailExtractedState(priorExtracted, succeededFingerprints, nowMs) {
+  const next = {};
+  const prior = priorExtracted && typeof priorExtracted === 'object' ? priorExtracted : {};
+  for (const [fp, ts] of Object.entries(prior)) {
+    const n = Number(ts);
+    if (Number.isFinite(n) && nowMs - n <= GMAIL_EXTRACTED_TTL_MS) next[fp] = n;
+  }
+  for (const fp of succeededFingerprints) {
+    if (typeof fp === 'string' && fp) next[fp] = nowMs;
+  }
+  return next;
+}
+
+export async function recordPersonalLlmUsage(usageLogPath, entry) {
+  if (!usageLogPath || !entry) return false;
+  const nowMs = Number.isFinite(entry.timestampMs) ? entry.timestampMs : Date.now();
+  const inTokens = Number(entry.usage?.prompt_tokens ?? entry.usage?.input_tokens ?? entry.inTokens ?? 0);
+  const outTokens = Number(entry.usage?.completion_tokens ?? entry.usage?.output_tokens ?? entry.outTokens ?? 0);
+  const rawTotal = Number(entry.usage?.total_tokens ?? entry.totalTokens ?? (inTokens + outTokens));
+  const totalTokens = Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : Math.max(0, inTokens + outTokens);
+  const model = String(entry.model || 'unknown').trim();
+  const provider = String(
+    entry.provider || (model.toLowerCase().includes('deepseek') ? 'deepseek' : 'unknown'),
+  ).trim();
+  const record = {
+    timestampMs: nowMs,
+    timestampIso: new Date(nowMs).toISOString(),
+    provider,
+    model,
+    platform: 'personal_life_sync',
+    pass: String(entry.pass || 'primary'),
+    requestId: typeof entry.id === 'string' ? entry.id.slice(0, 128) : null,
+    inTokens: Number.isFinite(inTokens) && inTokens >= 0 ? inTokens : 0,
+    outTokens: Number.isFinite(outTokens) && outTokens >= 0 ? outTokens : 0,
+    totalTokens,
+  };
+  await mkdir(dirname(usageLogPath), { recursive: true, mode: 0o700 });
+  await appendFile(usageLogPath, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
+  return true;
+}
+
 export async function extractPersonalChunk(context, chunk, config, extract = callLlmExtractor,
   reviewer = extract === callLlmExtractor ? callWechatOmissionReview : null) {
   if (!chunk.length || chunk.some(o => o.kind !== chunk[0].kind)) throw new Error('Invalid extraction scope');
   const wechat = chunk[0].kind === 'wechat_thread';
+  // Fail closed BEFORE spending paid Pass-1 LLM tokens when deterministic
+  // omission input validation would inevitably reject the whole batch afterward.
+  if (wechat && reviewer) {
+    let offset = 0;
+    for (const obs of chunk) {
+      const { rows, invalid } = reviewEligibility(obs, offset);
+      offset += rows.length;
+      if (invalid) {
+        return {
+          ok: false,
+          batch: null,
+          confirmed: [],
+          review: collectWechatReview(chunk, []),
+          retryReview: true,
+          held: [{ kind: 'batch', reason: 'invalid_omission_input' }],
+          auditRows: [],
+        };
+      }
+    }
+  }
   const payload = wechat ? buildWechatExtractionPayload(context, chunk) : { context, observations: chunk };
   let receipt;
-  const result = await extract(payload, config, r => { receipt = r; });
+  const result = await extract(payload, config, async r => {
+    receipt = r;
+    if (typeof config?.onUsage === 'function') {
+      try { await config.onUsage({ ...r, pass: wechat ? 'wechat_primary' : 'gmail_primary' }); } catch {}
+    }
+  });
   if (!wechat) {
     // Gmail has no numbered audit. It still cannot claim an Evidence or
     // Interaction ID from a different request (including a WeChat request).
@@ -5075,20 +5241,45 @@ async function main() {
 
   // 3. Semantic extraction. Never synthesize actions or acknowledge a missing model receipt.
   const llmConfig = resolveLlmConfig(opts.companyHomeDir);
+  const usageLogPath =
+    process.env.MDN_PERSONAL_LLM_USAGE_LOG || join(opts.personalHomeDir, 'logs', 'llm-usage.jsonl');
+  const llmUsage = { calls: 0, inTokens: 0, outTokens: 0, totalTokens: 0 };
+  llmConfig.onUsage = async usageEvent => {
+    const inTok = Number(usageEvent?.usage?.prompt_tokens ?? usageEvent?.usage?.input_tokens ?? 0);
+    const outTok = Number(usageEvent?.usage?.completion_tokens ?? usageEvent?.usage?.output_tokens ?? 0);
+    const totTok = Number(usageEvent?.usage?.total_tokens ?? (inTok + outTok));
+    llmUsage.calls += 1;
+    llmUsage.inTokens += Number.isFinite(inTok) && inTok > 0 ? inTok : 0;
+    llmUsage.outTokens += Number.isFinite(outTok) && outTok > 0 ? outTok : 0;
+    llmUsage.totalTokens += Number.isFinite(totTok) && totTok > 0 ? totTok : 0;
+    await recordPersonalLlmUsage(usageLogPath, { ...usageEvent, timestampMs: Date.now() }).catch(() => {});
+  };
+  const nowMs = nowDate.getTime();
+  const priorRetryBackoff = prior?.channels?.wechat?.retryBackoff ?? {};
+  const priorGmailExtracted = prior?.channels?.gmail?.extractedFingerprints ?? {};
+  const retryKeyByUnit = new WeakMap();
+  const retryKeyByEvidenceId = new Map();
+  const sessionKeyByUnit = new WeakMap();
+  const attemptedRetryKeys = new Set();
+  const confirmedRetryKeys = new Set();
+  const failureReasonByKey = new Map();
+  const succeededGmailFingerprints = new Set();
   const extractedBatches = [];
   const extractedIds = new Set();
   const declarations = new Map();
   const extraction = {
-    confirmedSegments: 0, unconfirmedSegments: 0, held: {}, unverifiedActionLabels: 0,
+    confirmedSegments: 0, unconfirmedSegments: 0, backoffSkipped: 0,
+    invalidOmissionSkipped: 0, gmailCachedSkipped: 0, llmUsage,
+    held: {}, unverifiedActionLabels: 0,
     review: [], excludedWorkMeetings: 0, evidenceAudit: [],
   };
   const taskObservations = new Map();
   const batchContacts = new Map();
   if (opts.classifier === 'llm') {
-    const sourceUnits = [
-      ...(wechat.threads ?? []).filter(t =>
-        pipelineRows.evidences.some(e => e.id === t._evidenceId) &&
-        pipelineRows.interactions.some(i => i.id === t._interactionId)).map(t => ({
+    const allWechatUnits = (wechat.threads ?? []).filter(t =>
+      pipelineRows.evidences.some(e => e.id === t._evidenceId) &&
+      pipelineRows.interactions.some(i => i.id === t._interactionId)).map(t => {
+      const unit = {
         kind: 'wechat_thread',
         title: t.title,
         isGroup: t.isGroup,
@@ -5098,8 +5289,47 @@ async function main() {
         _evidenceId: t._evidenceId,
         _contactIdentityId: t._contactIdentityId,
         transcript: t.transcript,
-      })),
-      ...(gmail.threads ?? []).map(g => ({
+      };
+      const fp = personalSegmentFingerprint(unit, t.sessionKey);
+      retryKeyByUnit.set(unit, fp);
+      if (unit._evidenceId) retryKeyByEvidenceId.set(unit._evidenceId, fp);
+      sessionKeyByUnit.set(unit, t.sessionKey ?? '');
+      return unit;
+    });
+
+    // Isolate deterministically invalid WeChat DM inputs BEFORE batching so one bad
+    // segment never poisons healthy siblings or triggers paid DeepSeek calls.
+    const eligibleWechatUnits = [];
+    for (const unit of allWechatUnits) {
+      if (reviewEligibility({ ...unit, sessionKey: sessionKeyByUnit.get(unit) }, 0).invalid) {
+        extraction.invalidOmissionSkipped += 1;
+        extraction.held.invalid_omission_input = (extraction.held.invalid_omission_input ?? 0) + 1;
+        appendSyncChunkReview(extraction, [unit], {
+          ok: false, batch: null, confirmed: [], review: collectWechatReview([unit], []),
+          retryReview: true, held: [{ kind: 'batch', reason: 'invalid_omission_input' }], auditRows: [],
+        });
+        continue;
+      }
+      eligibleWechatUnits.push(unit);
+    }
+
+    const wechatBackoff = filterRetryBackoffUnits(
+      eligibleWechatUnits,
+      priorRetryBackoff,
+      nowMs,
+      u => retryKeyByUnit.get(u) ?? personalSegmentFingerprint(u),
+    );
+    extraction.backoffSkipped += wechatBackoff.skipped.length;
+    for (const skippedUnit of wechatBackoff.skipped) {
+      appendSyncChunkReview(extraction, [skippedUnit], null);
+    }
+
+    // Skip Gmail threads already extracted for this exact content fingerprint, and apply
+    // the same exponential retry backoff to any Gmail thread that previously failed.
+    const gmailCached = filterUnextractedGmailThreads(gmail.threads ?? [], priorGmailExtracted, nowMs);
+    extraction.gmailCachedSkipped = gmailCached.skipped.length;
+    const allGmailUnits = gmailCached.ready.map(g => {
+      const unit = {
         kind: 'gmail_thread',
         subject: g.subject,
         senderName: g.senderName,
@@ -5110,9 +5340,21 @@ async function main() {
         _evidenceId: g._evidenceId,
         _contactIdentityId: g._contactIdentityId,
         transcript: g.transcript,
-      })),
-    ];
+      };
+      const fp = personalSegmentFingerprint(unit, g.sessionKey);
+      retryKeyByUnit.set(unit, fp);
+      if (unit._evidenceId) retryKeyByEvidenceId.set(unit._evidenceId, fp);
+      return unit;
+    });
+    const gmailBackoff = filterRetryBackoffUnits(
+      allGmailUnits,
+      priorRetryBackoff,
+      nowMs,
+      u => retryKeyByUnit.get(u) ?? personalSegmentFingerprint(u),
+    );
+    extraction.backoffSkipped += gmailBackoff.skipped.length;
 
+    const sourceUnits = [...wechatBackoff.ready, ...gmailBackoff.ready];
     const chunks = chunkPersonalObservations(sourceUnits);
 
     const recallContext = {
@@ -5148,19 +5390,43 @@ async function main() {
         ),
       );
       for (const [index, result] of results.entries()) {
-        appendSyncChunkReview(extraction, pair[index], result);
-        if (!result) continue;
+        const chunk = pair[index];
+        appendSyncChunkReview(extraction, chunk, result);
+        const isGmailChunk = chunk[0]?.kind === 'gmail_thread';
+        const chunkKeys = chunk.map(o => retryKeyByUnit.get(o) ?? personalSegmentFingerprint(o));
+        if (llmConfig.apiKey) {
+          for (const k of chunkKeys) attemptedRetryKeys.add(k);
+        }
+        if (!result) {
+          for (const k of chunkKeys) failureReasonByKey.set(k, 'llm_call_failed');
+          continue;
+        }
         for (const { reason } of result.held) extraction.held[reason] = (extraction.held[reason] ?? 0) + 1;
         extraction.unverifiedActionLabels += (result.auditRows ?? []).filter(row =>
           WECHAT_ACTION_LABELS.has(row.rawCategory) && row.reason !== 'grounded_action').length;
         const r = result.batch;
-        if (!r) continue;
-        extraction.evidenceAudit.push(...summarizeWechatEvidence(pair[index], result));
-        for (const id of result.confirmed) extractedIds.add(id);
+        if (!r) {
+          const reason = result.held?.at(-1)?.reason ?? 'batch_rejected';
+          for (const k of chunkKeys) failureReasonByKey.set(k, reason);
+          continue;
+        }
+        if (isGmailChunk) {
+          for (const k of chunkKeys) {
+            confirmedRetryKeys.add(k);
+            succeededGmailFingerprints.add(k);
+          }
+        } else {
+          extraction.evidenceAudit.push(...summarizeWechatEvidence(chunk, result));
+          for (const id of result.confirmed) {
+            extractedIds.add(id);
+            const k = retryKeyByEvidenceId.get(id);
+            if (k) confirmedRetryKeys.add(k);
+          }
+        }
         if (result.declarations) declarations.set(r, result.declarations);
         extractedBatches.push(r);
-        taskObservations.set(r, new Map(pair[index].map(o => [o._evidenceId, o.transcript])));
-        batchContacts.set(r, new Set(pair[index].filter(o => o._contactIdentityId &&
+        taskObservations.set(r, new Map(chunk.map(o => [o._evidenceId, o.transcript])));
+        batchContacts.set(r, new Set(chunk.filter(o => o._contactIdentityId &&
           pipelineRows.evidences.some(e => e.id === o._evidenceId) &&
           pipelineRows.interactions.some(i => i.id === o._interactionId)).map(o => o._contactIdentityId)));
       }
@@ -6103,8 +6369,22 @@ async function main() {
   const finalFile = join(receiptDir, 'last-sync.json');
   const checkpoint = confirmedWindow(wechat, extractedIds, validEvidenceIds, validInteractionIds)
     ?? prior?.channels?.wechat?.checkpoint;
+  const nextRetryBackoff = updateRetryBackoffState(
+    priorRetryBackoff,
+    attemptedRetryKeys,
+    confirmedRetryKeys,
+    failureReasonByKey,
+    nowMs,
+  );
+  const nextGmailExtracted = updateGmailExtractedState(
+    priorGmailExtracted,
+    succeededGmailFingerprints,
+    nowMs,
+  );
   const diskReceipt = structuredClone(syncReceipt);
   if (checkpoint) diskReceipt.channels.wechat.checkpoint = checkpoint;
+  if (Object.keys(nextRetryBackoff).length) diskReceipt.channels.wechat.retryBackoff = nextRetryBackoff;
+  if (Object.keys(nextGmailExtracted).length) diskReceipt.channels.gmail.extractedFingerprints = nextGmailExtracted;
   await writeFile(tmpFile, JSON.stringify(diskReceipt, null, 2) + '\n', { mode: 0o600 });
   await chmod(tmpFile, 0o600);
   await rename(tmpFile, finalFile);
