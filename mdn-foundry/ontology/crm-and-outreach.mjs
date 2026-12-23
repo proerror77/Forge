@@ -13679,14 +13679,12 @@ export const organizationCustomerMachinery = {
         from,
         to,
         action: "UpdateOrganizationProfile",
-        execution: { subject: "organization" },
       })),
     ),
     ...ORG_ACTIVE_STATUSES.map(from => ({
       from,
       to: "churned",
       action: "MergeOrganizations",
-      execution: { subject: "sourceOrganization" },
     })),
   ],
   "metrics": {

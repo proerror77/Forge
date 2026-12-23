@@ -6445,7 +6445,6 @@ export const projectDeliveryStageMachinery = {
         from,
         to,
         action: "UpdateProjectDimensions",
-        execution: { subject: "project" },
       })),
     ),
   ],
