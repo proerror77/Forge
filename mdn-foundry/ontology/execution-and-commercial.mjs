@@ -3105,6 +3105,39 @@ export const executionLinkTypes = [
     "renderHints": { "visibility": "hidden", "category": "operational-support" },
     "from": { "type": "FeishuTaskCompletionSignal", "name": "workItem", "cardinality": "one" },
     "to": { "type": "WorkItem", "name": "feishuCompletionSignals", "cardinality": "many" }
+  },
+  {
+    "apiName": "WorkItemOpportunity",
+    "description": "工作项关联的商机（支持售前、合伙合作与客户跟进待办直连商机）",
+    "typeClasses": [
+      { "kind": "domain", "name": "commercial" },
+      { "kind": "role", "name": "execution-context" }
+    ],
+    "renderHints": { "prominent": true, "category": "commercial" },
+    "from": { "type": "WorkItem", "name": "opportunity", "cardinality": "one" },
+    "to": { "type": "Opportunity", "name": "workItems", "cardinality": "many" }
+  },
+  {
+    "apiName": "WorkItemContactPerson",
+    "description": "工作项关联的外部对接人或合作方联系人（独立于内部负责人 ownerPerson）",
+    "typeClasses": [
+      { "kind": "domain", "name": "crm" },
+      { "kind": "role", "name": "counterparty" }
+    ],
+    "renderHints": { "prominent": true, "category": "crm" },
+    "from": { "type": "WorkItem", "name": "contactPerson", "cardinality": "one" },
+    "to": { "type": "Person", "name": "relatedWorkItems", "cardinality": "many" }
+  },
+  {
+    "apiName": "DecisionOpportunity",
+    "description": "待决事项关联的商机（使商务分诊与经营决策可直接追溯受影响商机）",
+    "typeClasses": [
+      { "kind": "domain", "name": "governance" },
+      { "kind": "role", "name": "decision-context" }
+    ],
+    "renderHints": { "prominent": true, "category": "governance" },
+    "from": { "type": "Decision", "name": "opportunity", "cardinality": "one" },
+    "to": { "type": "Opportunity", "name": "decisions", "cardinality": "many" }
   }
 ];
 
@@ -3267,6 +3300,48 @@ export const executionActionTypes = [
             "id"
           ],
           "additionalProperties": false
+        },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [],
@@ -3291,6 +3366,12 @@ export const executionActionTypes = [
           },
           "primaryContact": {
             "parameter": "primaryContact"
+          },
+          "referredByPerson": {
+            "parameter": "referredByPerson"
+          },
+          "introducedBy": {
+            "parameter": "introducedBy"
           }
         },
         "message": "CRM 关系链接参数不完整或存在不存在的对象引用"
@@ -3379,6 +3460,48 @@ export const executionActionTypes = [
               "type": "string",
               "enum": [
                 "Commitment"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "contactPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
               ]
             },
             "id": {
@@ -3543,6 +3666,48 @@ export const executionActionTypes = [
           "format": "date-time"
         },
         "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "contactPerson": {
           "type": "object",
           "properties": {
             "type": {
@@ -3898,6 +4063,27 @@ export const executionActionTypes = [
               "type": "string",
               "enum": [
                 "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
               ]
             },
             "id": {
@@ -6378,6 +6564,48 @@ export const executionFunctionTypes = [
             "id"
           ],
           "additionalProperties": false
+        },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [],
@@ -6480,6 +6708,48 @@ export const executionFunctionTypes = [
               "type": "string",
               "enum": [
                 "Commitment"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "contactPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
               ]
             },
             "id": {
@@ -6653,6 +6923,48 @@ export const executionFunctionTypes = [
           "format": "date-time"
         },
         "ownerPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "contactPerson": {
           "type": "object",
           "properties": {
             "type": {
@@ -7012,6 +7324,27 @@ export const executionFunctionTypes = [
               "type": "string",
               "enum": [
                 "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "opportunity": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Opportunity"
               ]
             },
             "id": {
@@ -9285,6 +9618,48 @@ export const executionFunctionTypes = [
             "id"
           ],
           "additionalProperties": false
+        },
+        "referredByPerson": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "introducedBy": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Person"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [],
@@ -9873,6 +10248,30 @@ export const executionFunctionTypes = [
             "won",
             "lost"
           ]
+        },
+        "pipelineTrack": {
+          "type": "string",
+          "enum": [
+            "client_sales",
+            "partner_ecosystem",
+            "fundraising_vc",
+            "talent_recruiting",
+            "internal_other"
+          ]
+        },
+        "opportunityType": {
+          "type": "string",
+          "enum": [
+            "sales",
+            "partnership",
+            "channel",
+            "financing",
+            "recruiting",
+            "research"
+          ]
+        },
+        "excludeRecruiting": {
+          "type": "boolean"
         }
       },
       "required": [],
@@ -10073,6 +10472,46 @@ export const executionFunctionTypes = [
                 ]
               },
               "primaryContactName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "referredByPersonRef": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "enum": [
+                          "Person"
+                        ]
+                      },
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "required": [
+                      "type",
+                      "id"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "referredByPersonName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pipelineTrack": {
                 "type": [
                   "string",
                   "null"
@@ -12036,6 +12475,16 @@ export const externalDispatchMachinery = {
       "execution": {
         "subject": "dispatch"
       }
+    },
+    {
+      "from": "draft",
+      "to": "cancelled",
+      "action": "CancelSalesCollateralRequest"
+    },
+    {
+      "from": "pending_approval",
+      "to": "cancelled",
+      "action": "CancelSalesCollateralRequest"
     },
     {
       "from": "pending_approval",

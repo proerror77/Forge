@@ -1,11 +1,11 @@
 // ===========================================================================
-// MDNCompany v0.9.0 — Foundation Module
+// MDNCompany v0.10.0 — Foundation Module
 // Shared properties, ValueTypes, StructTypes, type groups, core interfaces,
 // schema-level data classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.9.1";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.10.0";
 
 export const valueTypes = [
   {

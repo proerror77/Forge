@@ -1,5 +1,5 @@
 // ===========================================================================
-// MDNCompany (v0.9.0) — Root Ontology Composition
+// MDNCompany (v0.10.0) — Root Ontology Composition
 // Grounded in Palantir Official Modeling Principles & MDN Foundry 0.20.2:
 // - 5 Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, ValueTypes, StructTypes,
@@ -15,8 +15,9 @@
 //     * seo-geo-growth.mjs          — WebPage, BuyerIntentCluster, GeoCitationRun,
 //                                     DistributionAsset, GrowthHypothesis
 // - Compiled with 1 OntologyScenario + 19 Machinery ProcessLogs = 47 ObjectTypes,
-//   124 LinkTypes, 11 DataSources, 5 InterfaceTypes, 10 SharedProperties,
-//   4 ValueTypes, 1 StructType, 7 TypeGroups, 4 AgentProfiles.
+//   131 LinkTypes, 92 ActionTypes, 171 FunctionTypes, 11 DataSources,
+//   5 InterfaceTypes, 10 SharedProperties, 4 ValueTypes, 1 StructType,
+//   7 TypeGroups, 4 AgentProfiles, and 3 disjoint Action Governance Tiers.
 // ===========================================================================
 
 import { resolve } from 'node:path';
@@ -167,6 +168,75 @@ function unifyDataScopeEnums(node) {
 
 const INTERFACE_ACTION_PARAM_SKIP = new Set(['RecordDependency']);
 
+export const SYSTEM_ORCHESTRATION_ACTIONS = Object.freeze([
+  'ApplyCrmSalesSignal',
+  'TriageCommunicationIntake',
+  'ProposeCommunicationIntakeConsultation',
+  'TriageBlockedCommitment',
+  'RunOpportunityQualificationPlaybook',
+  'ScanDueOutreachAndOpportunities',
+  'CheckOutreachSilence',
+  'ScanCrmHygieneAndReferrals',
+  'ReconcileSourceLinks',
+  'ReconcileTargetLinks',
+  'RecordScheduleObservation',
+  'RequestScheduleEventReschedule',
+  'RequestSelfExternalAction',
+  'StageExternalDispatch',
+  'RecordExternalDispatchReceipt',
+  'ApplyFeishuTaskCompletion',
+  'ReconcileFeishuTaskCompletionSignal',
+  'RecordCommunicationIntakePriorityScore',
+  'RecordOpportunityPriorityScore',
+  'RecordOperationalTelemetry',
+  'ReconcileGrowthFunnelAttribution',
+  'HandleSeoIndexRegression',
+  'HandleSeoPipelineAuthStale',
+]);
+
+export const HITL_APPROVAL_GATE_ACTIONS = Object.freeze([
+  'ApproveExternalDispatch',
+  'RejectExternalDispatch',
+  'ExecuteApprovedExternalDispatch',
+  'ApproveScenarioReview',
+  'RejectScenarioReview',
+  'ApproveAndMergeScenarioReview',
+  'MergeScenarioProposal',
+  'MergeOutreachFollowUpProposal',
+  'MergeSalesCollateralProposal',
+  'MergePostMeetingFollowThrough',
+  'MergeExternalDistributionProposal',
+  'MergeCommunicationIntakeConsultation',
+]);
+
+const SYSTEM_ORCHESTRATION_SET = new Set(SYSTEM_ORCHESTRATION_ACTIONS);
+const HITL_APPROVAL_GATE_SET = new Set(HITL_APPROVAL_GATE_ACTIONS);
+
+export function classifyActionGovernanceTier(actionName) {
+  if (HITL_APPROVAL_GATE_SET.has(actionName)) return 'hitl_approval_gate';
+  if (SYSTEM_ORCHESTRATION_SET.has(actionName)) return 'system_orchestration';
+  return 'business_intent';
+}
+
+function stampActionGovernanceTiers(actions) {
+  for (const action of actions) {
+    const tier = classifyActionGovernanceTier(action.apiName);
+    const visibility =
+      tier === 'system_orchestration'
+        ? 'internal'
+        : tier === 'hitl_approval_gate'
+          ? 'approval_gate'
+          : 'primary';
+    const existingClasses = (action.typeClasses ?? []).filter(c => c.kind !== 'action-tier');
+    action.typeClasses = [...existingClasses, { kind: 'action-tier', name: tier }];
+    action.renderHints = {
+      ...(action.renderHints ?? {}),
+      actionTier: tier,
+      visibility: action.renderHints?.visibility ?? visibility,
+    };
+  }
+}
+
 function enrichActionObjectParameters(actions, validObjectTypes) {
   for (const action of actions) {
     if (INTERFACE_ACTION_PARAM_SKIP.has(action.apiName)) continue;
@@ -220,6 +290,7 @@ unifyDataScopeEnums(objectTypes);
 unifyDataScopeEnums(actionTypes);
 unifyDataScopeEnums(functionTypes);
 enrichActionObjectParameters(actionTypes, new Set(objectTypes.map(o => o.apiName)));
+stampActionGovernanceTiers(actionTypes);
 
 export const dataSources = [
   ...crmDataSources,
@@ -320,18 +391,23 @@ export const agentProfiles = [
     actions: [
       'RegisterOrganization',
       'UpdateOrganizationProfile',
+      'MergeOrganizations',
       'RegisterPerson',
       'UpdatePersonProfile',
+      'MergePersons',
       'RecordOpportunity',
       'UpdateOpportunityDetails',
       'AdvanceOpportunityStage',
+      'ReopenOpportunity',
       'SubmitCrmSalesSignal',
+      'DismissCommunicationIntake',
       'LinkCrmRelationships',
       'UpsertOutreachThread',
       'ProposeOutreachFollowUp',
       'RequestSalesCollateral',
       'ProposeTailoredSalesCollateral',
       'MarkSalesCollateralDelivered',
+      'CancelSalesCollateralRequest',
       'ProposePostMeetingFollowThrough',
       'UpdateExternalDispatchDraft',
       'SubmitScenarioReview',
@@ -370,6 +446,7 @@ export const agentProfiles = [
       'RegisterProject',
       'UpdateProjectDimensions',
       'RecordCommitment',
+      'CancelCommitment',
       'AddAcceptanceCriterion',
       'UpdateCommitmentMetadata',
       'SubmitDeliverable',
@@ -381,6 +458,14 @@ export const agentProfiles = [
       'RecordDecision',
       'ResolveDecision',
       'RecordEvidence',
+      'RetractEvidence',
+      'RegisterAsset',
+      'UpdateAsset',
+      'RecordCommercialMilestone',
+      'AdvanceCommercialMilestone',
+      'PublishProjectSummary',
+      'MarkProjectSummaryStale',
+      'RevokeProjectSummary',
       'UpdateScheduleEventStatus',
       'SubmitScenarioReview',
     ],
@@ -518,6 +603,7 @@ export async function compileMdnCompanyOntology(engineDirectory) {
       existingActionNames.add(action.apiName);
     }
   }
+  stampActionGovernanceTiers(definition.actionTypes);
 
   // Attach 18 standard Foundry Machinery ProcessLogs via addProcessLogs
   addProcessLogs(definition, [

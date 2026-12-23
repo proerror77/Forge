@@ -538,7 +538,7 @@ export function classifyBossThread(thread) {
       classification: 'warm_engaged',
       isWarmLead: true,
       priority: 'warm',
-      leadType: /工作室|项目|合作|转型|架构/u.test(incomingJoined) ? 'company_b2b' : 'personal_ai_role',
+      leadType: /工作室|外包|顾问|咨询合作|项目制|接单|企业AI转型/u.test(incomingJoined) ? 'company_b2b' : 'personal_ai_role',
       reason: wechatShared
         ? 'WeChat exchange / contact invite detected without rejection'
         : `${substantiveIncoming.length} substantive incoming reply(s) without rejection`,

@@ -442,7 +442,8 @@ export const deliveryObjectTypes = [
             "open",
             "in_review",
             "needs_changes",
-            "fulfilled"
+            "fulfilled",
+            "cancelled"
           ]
         },
         "required": true,
@@ -3620,6 +3621,109 @@ export const deliveryActionTypes = [
     },
     "submissionCriteria": [],
     "function": "TriageBlockedCommitment"
+  },
+  {
+    "apiName": "CancelCommitment",
+    "description": "当客户取消需求、范围变更豁免或项目终止时，受控中止未完成承诺并记录可审计取消原因与可选治理决定",
+    "typeClasses": [
+      {
+        "kind": "domain",
+        "name": "delivery"
+      },
+      {
+        "kind": "action-kind",
+        "name": "state-transition"
+      },
+      {
+        "kind": "governance",
+        "name": "operator-exclusive"
+      }
+    ],
+    "renderHints": {
+      "prominent": true,
+      "category": "delivery",
+      "confirmRequired": true
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commitment": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Commitment"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "commitment",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "objectParameters": {
+      "commitment": "Commitment"
+    },
+    "submissionCriteria": [
+      {
+        "function": "CanCancelCommitment",
+        "arguments": {
+          "commitment": {
+            "parameter": "commitment"
+          },
+          "decision": {
+            "parameter": "decision"
+          }
+        },
+        "message": "仅处于 open / in_review / needs_changes 的未终结承诺可取消，且若传入治理决定须处于 decided 状态"
+      }
+    ],
+    "function": "CancelCommitment"
   }
 ];
 
@@ -6372,6 +6476,169 @@ export const deliveryFunctionTypes = [
         "DecisionDeciderPerson"
       ]
     }
+  },
+  {
+    "apiName": "CancelCommitment",
+    "description": "受控取消未完成承诺并记录审计原因",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commitment": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Commitment"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 2000
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "commitment",
+        "expectedRevision",
+        "reason"
+      ]
+    },
+    "returns": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "type",
+        "id"
+      ]
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "action-mutation"
+      }
+    ],
+    "renderHints": {
+      "category": "mutation"
+    },
+    "edits": true
+  },
+  {
+    "apiName": "CanCancelCommitment",
+    "description": "校验承诺尚未终结（非 fulfilled / cancelled）且可选关联治理决定已定案",
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "commitment": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Commitment"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Decision"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ]
+        }
+      },
+      "required": [
+        "commitment"
+      ]
+    },
+    "returns": {
+      "type": "boolean"
+    },
+    "typeClasses": [
+      {
+        "kind": "function-kind",
+        "name": "submission-guard"
+      }
+    ],
+    "renderHints": {
+      "category": "guard"
+    }
   }
 ];
 
@@ -6391,6 +6658,10 @@ export const commitmentMachinery = {
     },
     {
       "name": "fulfilled",
+      "terminal": true
+    },
+    {
+      "name": "cancelled",
       "terminal": true
     }
   ],
@@ -6433,6 +6704,30 @@ export const commitmentMachinery = {
       "from": "in_review",
       "to": "fulfilled",
       "action": "RecordAcceptance",
+      "execution": {
+        "subject": "commitment"
+      }
+    },
+    {
+      "from": "open",
+      "to": "cancelled",
+      "action": "CancelCommitment",
+      "execution": {
+        "subject": "commitment"
+      }
+    },
+    {
+      "from": "in_review",
+      "to": "cancelled",
+      "action": "CancelCommitment",
+      "execution": {
+        "subject": "commitment"
+      }
+    },
+    {
+      "from": "needs_changes",
+      "to": "cancelled",
+      "action": "CancelCommitment",
       "execution": {
         "subject": "commitment"
       }
