@@ -27,11 +27,14 @@ export function personalInteractionWriter(writer, loadParticipants) {
 }
 
 // Do not reuse company credentials for PersonalLife. Neither client is opened until needed.
-export function createReconcileClient() {
+export function createReconcileClient(options = {}) {
   function gateway(personal) {
-    const url = 'http://127.0.0.1:' + (personal ? 4781 : 4780);
+    const url = personal
+      ? (options.personalUrl || 'http://127.0.0.1:4781')
+      : (options.companyUrl || 'http://127.0.0.1:4780');
     const homeDir = join(homedir(), personal ? '.mdn-personal' : '.mdn-company');
-    let token, writer;
+    let token = personal ? options.personalToken : options.companyToken;
+    let writer;
     function auth() {
       token ??= resolveGatewayOperatorToken(personal
         ? { token: process.env.PERSONAL_OPERATOR_TOKEN, homeDir, env: {} } : { homeDir });
@@ -60,7 +63,8 @@ export function createReconcileClient() {
         return items;
       },
       async applyAction(action, requestId, input) {
-        if (action !== (personal ? 'RecordInteraction' : 'RecordEvidence')) {
+        const allowedActions = personal ? ['RecordInteraction'] : ['RecordEvidence', 'RecordOperationalTelemetry'];
+        if (!allowedActions.includes(action)) {
           throw new Error('wechat_reconcile_action_forbidden');
         }
         if (personal) {

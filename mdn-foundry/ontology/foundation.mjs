@@ -1,11 +1,65 @@
 // ===========================================================================
-// MDNCompany v0.8.8 — Foundation Module
-// Shared properties, type groups, core interfaces, schema-level data
-// classifications, Scenario merge contracts, and cross-domain functions.
+// MDNCompany v0.9.0 — Foundation Module
+// Shared properties, ValueTypes, StructTypes, type groups, core interfaces,
+// schema-level data classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.8";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.9.0";
+
+export const valueTypes = [
+  {
+    apiName: 'IsoTimestamp',
+    version: '1.0.0',
+    description: '带时区的 ISO-8601 时间戳',
+    schema: { type: 'string', format: 'date-time' },
+    typeClasses: [{ kind: 'temporal', name: 'timestamp' }],
+  },
+  {
+    apiName: 'CurrencyCode',
+    version: '1.0.0',
+    description: 'ISO-4217 货币代码（如 USD / CNY / HKD / EUR）',
+    schema: { type: 'string', minLength: 3, maxLength: 8 },
+    typeClasses: [{ kind: 'commercial', name: 'currency' }],
+  },
+  {
+    apiName: 'DataScope',
+    version: '1.0.0',
+    description: '统一行级披露边界枚举（含 public_safe / company_internal / project_restricted / client_confidential / executive_only）',
+    schema: {
+      type: 'string',
+      enum: ['public_safe', 'company_internal', 'project_restricted', 'client_confidential', 'executive_only'],
+    },
+    typeClasses: [{ kind: 'security', name: 'row-policy-attribute' }],
+  },
+  {
+    apiName: 'ExternalUrl',
+    version: '1.0.0',
+    description: '标准外部 HTTPS/HTTP 资源地址',
+    schema: { type: 'string', format: 'uri', maxLength: 2000 },
+    typeClasses: [{ kind: 'reference', name: 'url' }],
+  },
+];
+
+export const structTypes = [
+  {
+    apiName: 'AuditTrailMetadata',
+    description: '扁平标量来源审计元数据结构（来源系统、外部主键、版本与确认态）',
+    fields: {
+      sourceSystem: { type: 'string', minLength: 1, maxLength: 100 },
+      sourceId: { type: 'string', minLength: 1, maxLength: 200 },
+      sourceVersion: { type: 'string', minLength: 1, maxLength: 200 },
+      occurredAt: { type: 'string', format: 'date-time' },
+      confirmationState: {
+        type: 'string',
+        enum: ['unconfirmed', 'provisional', 'confirmed', 'superseded', 'revoked'],
+      },
+    },
+    required: ['sourceSystem', 'sourceId'],
+    mainField: 'sourceSystem',
+    typeClasses: [{ kind: 'provenance', name: 'audit-trail' }],
+  },
+];
 
 /**
  * Schema-level Foundry data protection classifications applied to sensitive
@@ -339,6 +393,15 @@ export const typeGroups = [
       "GeoCitationRun",
       "DistributionAsset",
       "GrowthHypothesis"
+    ]
+  },
+  {
+    "apiName": "OperationalSupport",
+    "displayName": "运维支持与采集审计（隐藏支撑层）",
+    "description": "默认隐藏的平台内部同步信号与采集完整性遥测审计记录，避免污染业务 Evidence 账本",
+    "objectTypes": [
+      "FeishuTaskCompletionSignal",
+      "OperationalTelemetryRecord"
     ]
   }
 ];

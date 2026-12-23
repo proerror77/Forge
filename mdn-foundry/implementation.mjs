@@ -2018,9 +2018,7 @@ async function uniqueFeishuBinding(graph, workItem, taskGuid) {
   const rows = await graph.queryAll({ type: 'WorkItem', where: { sourceSystem: 'feishu_task', sourceId: taskGuid } });
   return rows.length === 1 && rows[0].ref.id === workItem.id;
 }
-async function canApplyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, { objects, signal }) {
-  const row = await objects.read(workItem);
-  if (!matchesFeishuTask(row, taskGuid, expectedRevision) || !await uniqueFeishuBinding(objects, workItem, taskGuid)) return false;
+async function verifyFeishuTaskCompleted(taskGuid, signal) {
   const { stdout } = await execFileAsync('lark-cli', ['task', 'tasks', 'get', '--as', 'user',
     '--params', JSON.stringify({ task_guid: taskGuid }), '--format', 'json'],
   { env: buildConnectorExecEnv(), timeout: 9000, maxBuffer: 1024 * 1024, signal });
@@ -2028,7 +2026,20 @@ async function canApplyFeishuTaskCompletion({ workItem, expectedRevision, taskGu
   return result?.ok === true && result?.data?.task?.guid?.toLowerCase() === taskGuid &&
     /^[1-9][0-9]{0,15}$/.test(String(result.data.task.completed_at ?? ''));
 }
-function applyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, context) {
+async function canApplyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, { objects }) {
+  const row = await objects.read(workItem);
+  return matchesFeishuTask(row, taskGuid, expectedRevision) && await uniqueFeishuBinding(objects, workItem, taskGuid);
+}
+async function applyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, context) {
+  // Perform external lark-cli read-back verification BEFORE entering context.edit() so neither
+  // submissionCriteria validation nor PG row write locks block on 9s external subprocess I/O.
+  const preRow = await context.objects.read(workItem);
+  if (!matchesFeishuTask(preRow, taskGuid, expectedRevision) || !await uniqueFeishuBinding(context.objects, workItem, taskGuid)) {
+    throw new Error('飞书待办关联已改变或不再开放');
+  }
+  if (!await verifyFeishuTaskCompleted(taskGuid, context.signal)) {
+    throw new Error('飞书待办尚未确认完成，拒绝关闭对应工作项');
+  }
   return context.edit(workItem, async graph => {
     const row = await graph.read(workItem);
     if (!matchesFeishuTask(row, taskGuid, expectedRevision) || !await uniqueFeishuBinding(graph, workItem, taskGuid)) throw new Error('飞书待办关联已改变或不再开放');
@@ -2039,22 +2050,55 @@ function applyFeishuTaskCompletion({ workItem, expectedRevision, taskGuid }, con
 // The event authenticates that a particular source emitted a hint. The provider
 // read supplies current completion evidence; only the exact, unique active
 // WorkItem binding may be updated. Own projections and repeated events no-op.
-async function canReconcileFeishuTaskCompletionSignal({ signal }, { objects, signal: abort }) {
+async function canReconcileFeishuTaskCompletionSignal({ signal }, { objects }) {
   const { taskGuid, workItemId } = (await objects.read(signal)).properties;
   const workItem = ref('WorkItem', workItemId);
   const current = await objects.read(workItem);
   if (current.properties.status === 'done' && current.properties.sourceId === taskGuid &&
       current.properties.sourceSystem === 'feishu_task') return true;
-  return canApplyFeishuTaskCompletion({ workItem, taskGuid, expectedRevision: current.revision }, { objects, signal: abort });
+  return matchesFeishuTask(current, taskGuid, current.revision) && await uniqueFeishuBinding(objects, workItem, taskGuid);
 }
-function reconcileFeishuTaskCompletionSignal({ signal }, context) {
+async function reconcileFeishuTaskCompletionSignal({ signal }, context) {
+  const sigRow = await context.objects.read(signal);
+  const { taskGuid, workItemId } = sigRow.properties;
+  const workItem = ref('WorkItem', workItemId);
+  const preCurrent = await context.objects.read(workItem);
+  const needsCompletion = matchesFeishuTask(preCurrent, taskGuid, preCurrent.revision) &&
+    await uniqueFeishuBinding(context.objects, workItem, taskGuid);
+  if (needsCompletion && !await verifyFeishuTaskCompleted(taskGuid, context.signal)) {
+    throw new Error('飞书待办尚未确认完成，暂不关闭工作项');
+  }
   return context.edit(signal, async graph => {
-    const { taskGuid, workItemId } = (await graph.read(signal)).properties;
-    const workItem = ref('WorkItem', workItemId);
-    if (!FEISHU_TASK_GUID.test(taskGuid) || !await uniqueFeishuBinding(graph, workItem, taskGuid)) return;
-    const current = await graph.read(workItem);
-    if (!matchesFeishuTask(current, taskGuid, current.revision)) return;
-    await graph.edit(workItem, current.revision, withUpdatedAt({ status: 'done', progressRatio: 1 }));
+    const { taskGuid: guid, workItemId: wiId } = (await graph.read(signal)).properties;
+    const wiRef = ref('WorkItem', wiId);
+    if (!FEISHU_TASK_GUID.test(guid) || !await uniqueFeishuBinding(graph, wiRef, guid)) return;
+    await replaceSingleLink(graph, 'FeishuTaskCompletionSignalWorkItem', 'workItem', signal, wiRef);
+    const current = await graph.read(wiRef);
+    if (!matchesFeishuTask(current, guid, current.revision)) return;
+    await graph.edit(wiRef, current.revision, withUpdatedAt({ status: 'done', progressRatio: 1 }));
+  });
+}
+
+function recordOperationalTelemetry(fields, context) {
+  const recordRef = ref('OperationalTelemetryRecord', fields.id);
+  return context.edit(recordRef, async graph => {
+    const existing = await readIfExists(graph, recordRef);
+    if (existing) {
+      if (
+        existing.properties.telemetryKind !== fields.telemetryKind ||
+        existing.properties.sourceSystem !== fields.sourceSystem ||
+        existing.properties.sourceId !== fields.sourceId ||
+        existing.properties.metricsJson !== fields.metricsJson
+      ) {
+        throw new Error('运维遥测记录已存在且内容不一致，拒绝覆写');
+      }
+      return recordRef;
+    }
+    await graph.create(recordRef, withCreateTimestamps({
+      ...fields,
+      confirmationState: fields.confirmationState ?? 'confirmed',
+    }));
+    return recordRef;
   });
 }
 const BLOCKABLE_LINK_BY_TYPE = {
@@ -3065,7 +3109,11 @@ async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, c
 
   const restrictedProjectIds = includeRestricted
     ? new Set()
-    : new Set(allProjects.filter(p => p.properties.dataScope === 'client_confidential').map(p => p.ref.id));
+    : new Set(
+        allProjects
+          .filter(p => p.properties.dataScope === 'client_confidential' || p.properties.dataScope === 'executive_only')
+          .map(p => p.ref.id),
+      );
 
   const [projectsBySummary, projectsByMilestone] = restrictedProjectIds.size > 0
     ? await allOrSerial([
@@ -11368,6 +11416,7 @@ export function register() {
     ['ReconcileFeishuTaskCompletionSignal', reconcileFeishuTaskCompletionSignal],
     ['CanReconcileFeishuTaskCompletionSignal', canReconcileFeishuTaskCompletionSignal],
     ['CanApplyFeishuTaskCompletion', canApplyFeishuTaskCompletion],
+    ['RecordOperationalTelemetry', recordOperationalTelemetry],
     ['RecordDependency', recordDependency],
     ['CanRecordDependency', canRecordDependency],
     ['ResolveDependency', resolveDependency],

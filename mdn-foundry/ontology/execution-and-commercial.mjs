@@ -1298,6 +1298,13 @@ export const executionObjectTypes = [
             }
           }
         }
+      },
+      "Accountable": {
+        "properties": {},
+        "links": {
+          "accountablePerson": "ownerPerson"
+        },
+        "actions": {}
       }
     }
   },
@@ -2075,6 +2082,11 @@ export const executionObjectTypes = [
     "description": "只保留已核验绑定的完成事件引用；不存飞书标题、人员或聊天内容",
     "primaryKey": "id",
     "titleProperty": "name",
+    "renderHints": {
+      "visibility": "hidden",
+      "category": "operational-support",
+      "group": "operational-support"
+    },
     "properties": {
       "id": {
         "description": "Shared property",
@@ -2121,6 +2133,71 @@ export const executionObjectTypes = [
       }
     },
     "interfaces": {}
+  },
+  {
+    "apiName": "OperationalTelemetryRecord",
+    "displayName": "采集与运行态遥测审计记录",
+    "description": "默认隐藏的运维审计记录：承载微信采集健康检查、数据缺口、补录与对账遥测，彻底与业务 Evidence 账本解耦；严禁写入消息正文或个人身份",
+    "primaryKey": "id",
+    "titleProperty": "name",
+    "typeClasses": [
+      { "kind": "domain", "name": "governance" },
+      { "kind": "role", "name": "operational-telemetry" }
+    ],
+    "renderHints": {
+      "visibility": "hidden",
+      "category": "operational-support",
+      "group": "operational-support"
+    },
+    "properties": {
+      "id": { "description": "Shared property", "schema": {}, "required": true, "sharedProperty": "id" },
+      "name": { "description": "Shared property", "schema": {}, "required": true, "sharedProperty": "name" },
+      "telemetryKind": {
+        "description": "遥测事件类别",
+        "schema": {
+          "type": "string",
+          "enum": ["DataSourceHealth", "DataGap", "BackfillRun", "DataReconciliation", "PipelineHealth", "IntegrityAudit"]
+        },
+        "required": true
+      },
+      "channel": {
+        "description": "所属采集通道或子系统",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "required": true
+      },
+      "sourceRef": {
+        "description": "幂等事件定位路径",
+        "schema": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "required": true
+      },
+      "metricsJson": {
+        "description": "已脱敏的数值与枚举遥测指标 JSON",
+        "schema": { "type": "string", "minLength": 2, "maxLength": 4000 },
+        "required": true
+      },
+      "sourceSystem": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceSystem" },
+      "sourceId": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceId" },
+      "sourceVersion": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "sourceVersion" },
+      "occurredAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "occurredAt" },
+      "recordedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "recordedAt" },
+      "updatedAt": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "updatedAt" },
+      "confirmationState": { "description": "Shared property", "schema": {}, "required": false, "sharedProperty": "confirmationState" }
+    },
+    "interfaces": {
+      "ProvenanceTracked": {
+        "properties": {
+          "sourceSystem": "sourceSystem",
+          "sourceId": "sourceId",
+          "sourceVersion": "sourceVersion",
+          "occurredAt": "occurredAt",
+          "recordedAt": "recordedAt",
+          "updatedAt": "updatedAt",
+          "confirmationState": "confirmationState"
+        },
+        "links": {},
+        "actions": {}
+      }
+    }
   }
 ];
 
@@ -3006,6 +3083,28 @@ export const executionLinkTypes = [
       "name": "externalDispatches",
       "cardinality": "many"
     }
+  },
+  {
+    "apiName": "CommercialMilestoneOwnerPerson",
+    "description": "商业节点默认责任人（满足 Accountable 接口契约）",
+    "typeClasses": [
+      { "kind": "domain", "name": "commercial" },
+      { "kind": "role", "name": "accountability" }
+    ],
+    "renderHints": { "prominent": true, "category": "ownership" },
+    "from": { "type": "CommercialMilestone", "name": "ownerPerson", "cardinality": "one" },
+    "to": { "type": "Person", "name": "ownedCommercialMilestones", "cardinality": "many" }
+  },
+  {
+    "apiName": "FeishuTaskCompletionSignalWorkItem",
+    "description": "飞书待办完成信号关联的权威公司工作项",
+    "typeClasses": [
+      { "kind": "domain", "name": "governance" },
+      { "kind": "role", "name": "operational-support" }
+    ],
+    "renderHints": { "visibility": "hidden", "category": "operational-support" },
+    "from": { "type": "FeishuTaskCompletionSignal", "name": "workItem", "cardinality": "one" },
+    "to": { "type": "WorkItem", "name": "feishuCompletionSignals", "cardinality": "many" }
   }
 ];
 
@@ -6128,6 +6227,39 @@ export const executionActionTypes = [
       }
     ],
     "function": "ReconcileFeishuTaskCompletionSignal"
+  },
+  {
+    "apiName": "RecordOperationalTelemetry",
+    "description": "幂等登记已脱敏的采集健康检查、数据缺口、补录与对账遥测记录至 OperationalTelemetryRecord（不写入业务 Evidence）",
+    "typeClasses": [
+      { "kind": "domain", "name": "governance" },
+      { "kind": "action-kind", "name": "operational-telemetry" }
+    ],
+    "renderHints": { "visibility": "hidden", "category": "operational-support" },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "telemetryKind": {
+          "type": "string",
+          "enum": ["DataSourceHealth", "DataGap", "BackfillRun", "DataReconciliation", "PipelineHealth", "IntegrityAudit"]
+        },
+        "channel": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sourceSystem": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceRef": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "sourceVersion": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "occurredAt": { "type": "string", "format": "date-time" },
+        "confirmationState": { "type": "string", "enum": ["unconfirmed", "provisional", "confirmed", "superseded", "revoked"] },
+        "metricsJson": { "type": "string", "minLength": 2, "maxLength": 4000 }
+      },
+      "required": ["id", "name", "telemetryKind", "channel", "sourceRef", "metricsJson"],
+      "additionalProperties": false
+    },
+    "objectParameters": {},
+    "submissionCriteria": [],
+    "function": "RecordOperationalTelemetry"
   }
 ];
 
@@ -11362,6 +11494,43 @@ export const executionFunctionTypes = [
     "renderHints": {
       "category": "ingestion"
     }
+  },
+  {
+    "apiName": "RecordOperationalTelemetry",
+    "description": "写入已脱敏的运维遥测审计记录至 OperationalTelemetryRecord",
+    "edits": true,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "telemetryKind": {
+          "type": "string",
+          "enum": ["DataSourceHealth", "DataGap", "BackfillRun", "DataReconciliation", "PipelineHealth", "IntegrityAudit"]
+        },
+        "channel": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sourceSystem": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "sourceId": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "sourceRef": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "sourceVersion": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "occurredAt": { "type": "string", "format": "date-time" },
+        "confirmationState": { "type": "string", "enum": ["unconfirmed", "provisional", "confirmed", "superseded", "revoked"] },
+        "metricsJson": { "type": "string", "minLength": 2, "maxLength": 4000 }
+      },
+      "required": ["id", "name", "telemetryKind", "channel", "sourceRef", "metricsJson"],
+      "additionalProperties": false
+    },
+    "returns": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["OperationalTelemetryRecord"] },
+        "id": { "type": "string" }
+      },
+      "required": ["type", "id"],
+      "additionalProperties": false
+    },
+    "typeClasses": [{ "kind": "function-kind", "name": "action-edit" }],
+    "renderHints": { "visibility": "hidden", "category": "operational-support" }
   }
 ];
 

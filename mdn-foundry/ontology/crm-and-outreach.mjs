@@ -269,6 +269,13 @@ export const crmObjectTypes = [
         },
         "links": {},
         "actions": {}
+      },
+      "Accountable": {
+        "properties": {},
+        "links": {
+          "accountablePerson": "salesOwner"
+        },
+        "actions": {}
       }
     }
   },

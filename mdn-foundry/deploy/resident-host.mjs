@@ -129,6 +129,7 @@ export async function configureNativeFoundrySecurity(db, ontologyId, options = {
     objectPolicies = DEFAULT_OBJECT_POLICIES,
     memberships = [],
     grantSubjects = [],
+    additiveGrants = [],
   } = options;
 
   await db.transaction(async client => {
@@ -139,6 +140,21 @@ export async function configureNativeFoundrySecurity(db, ontologyId, options = {
            VALUES ($1, $2, 'view_property')
            ON CONFLICT DO NOTHING`,
           [subject, `${ontologyId}/property/${type}/${property}`],
+          client,
+        );
+      }
+    }
+
+    for (const entry of additiveGrants) {
+      const subject = entry?.subject;
+      if (!subject || !Array.isArray(entry.grants)) continue;
+      for (const g of entry.grants) {
+        if (!g?.resource || !g?.permission) continue;
+        await db.query(
+          `INSERT INTO ${db.schema}.resource_grants(subject, resource, permission)
+           VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING`,
+          [subject, g.resource, g.permission],
           client,
         );
       }
