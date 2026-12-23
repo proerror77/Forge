@@ -36,6 +36,9 @@ export const subscriptionStatusSchema = choices(
   'resolved',
 );
 export const SUBSCRIPTION_TERMINAL_STATUSES = new Set(['cancelled', 'resolved']);
+const NON_TERMINAL_SUB_STATUSES = subscriptionStatusSchema.enum.filter(
+  s => !SUBSCRIPTION_TERMINAL_STATUSES.has(s),
+);
 
 export const subscriptionPrioritySchema = choices('P0', 'P1', 'P2', 'normal');
 
@@ -331,7 +334,13 @@ export const lifeOperationsActionTypes = [
       ['lastPaidText', 'muted', 'evidenceRefs'],
     ),
     objectParameters: { subscription: 'Subscription' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard(
+        'subscription',
+        NON_TERMINAL_SUB_STATUSES,
+        '已取消或已了结的终态订阅不可再流转状态',
+      ),
+    ],
     function: 'ResolveSubscriptionImpl',
   },
   {
@@ -383,14 +392,16 @@ export const lifeOperationsActionTypes = [
       ['currentProgress', 'notes'],
     ),
     objectParameters: { mediaItem: 'MediaWatchItem' },
-    submissionCriteria: [],
+    submissionCriteria: [
+      statusGuard(
+        'mediaItem',
+        ['tracking', 'paused'],
+        '已完成或已弃追的终态媒体条目不可再流转状态',
+      ),
+    ],
     function: 'UpdateMediaWatchStatusImpl',
   },
 ];
-
-const NON_TERMINAL_SUB_STATUSES = subscriptionStatusSchema.enum.filter(
-  s => !SUBSCRIPTION_TERMINAL_STATUSES.has(s),
-);
 
 export const subscriptionMachinery = {
   states: subscriptionStatusSchema.enum.map(name => ({

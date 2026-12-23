@@ -366,7 +366,8 @@ function buildPersonalCallbackMeta(syncRecordId) {
 
 async function checkObjectStatusIn({ target, allowedStatuses }, { objects }) {
   const row = await objects.read(target);
-  return Array.isArray(allowedStatuses) && allowedStatuses.includes(String(row.properties.status ?? ''));
+  const current = row.properties.status ?? row.properties.watchStatus ?? '';
+  return Array.isArray(allowedStatuses) && allowedStatuses.includes(String(current));
 }
 
 async function checkPersonMergeAllowed({ sourcePerson, targetPerson }, { objects }) {
@@ -552,8 +553,8 @@ function establishRelationshipImpl(
         ),
       );
     } else {
-      // Respect user's prior explicit rejection when an automated inferred pass retries!
-      if (prior.properties.status === 'rejected' && basisKind === 'inferred') {
+      // Never resurrect terminal (historical / rejected) relationships via upsert; preserve evidence only.
+      if (prior.properties.status === 'historical' || prior.properties.status === 'rejected') {
         for (const evRef of evidenceRefs) {
           await ensureLink(graph, 'RelationshipSupportedByEvidence', 'evidence', relRef, evRef, {
             supportRole: 'additional_observation',
@@ -561,14 +562,21 @@ function establishRelationshipImpl(
         }
         return relRef;
       }
+      // Never downgrade an already-active relationship back to candidate via an inferred/upsert pass.
+      const effectiveStatus =
+        prior.properties.status === 'active' && status === 'candidate'
+          ? 'active'
+          : status;
       await graph.edit(
         relRef,
         prior.revision,
         withUpdatedAt(
           {
             title,
-            status,
-            basisKind,
+            status: effectiveStatus,
+            basisKind: prior.properties.status === 'active' && status === 'candidate'
+              ? prior.properties.basisKind
+              : basisKind,
             effectiveFrom: effectiveFrom ?? prior.properties.effectiveFrom,
             effectiveTo: effectiveTo ?? prior.properties.effectiveTo,
             notes: notes ?? prior.properties.notes,
@@ -647,6 +655,14 @@ function statePreferenceImpl(
           context,
         ),
       );
+    } else if (prior.properties.status === 'rejected' || prior.properties.status === 'superseded') {
+      // Never silently resurrect terminal (rejected / superseded) preferences via StatePreference replay.
+      for (const evRef of evidenceRefs) {
+        await ensureLink(graph, 'PreferenceSupportedByEvidence', 'evidence', prefRef, evRef, {
+          supportRole: 'user_statement',
+        });
+      }
+      return prefRef;
     } else {
       await graph.edit(
         prefRef,
@@ -1055,6 +1071,18 @@ function upsertMatterImpl(
           context,
         ),
       );
+    } else if (prior.properties.status === 'completed' || prior.properties.status === 'archived') {
+      // Never resurrect terminal (completed / archived) matters via UpsertMatter replay.
+      const ts = nowIso(context);
+      for (const part of participants) {
+        await ensureLink(graph, 'PersonParticipatesInMatter', 'matters', part.person, matterRef, {
+          role: part.role,
+          responsibility: part.responsibility,
+          active: part.active ?? true,
+          joinedAt: ts,
+        });
+      }
+      return matterRef;
     } else {
       await graph.edit(
         matterRef,
@@ -3442,6 +3470,10 @@ function upsertSubscriptionImpl(
         ),
       );
     } else {
+      // Never resurrect terminal (cancelled / resolved) subscriptions via UpsertSubscription replay.
+      const priorIsTerminal = prior.properties.status === 'cancelled' || prior.properties.status === 'resolved';
+      const effectiveStatus = priorIsTerminal ? prior.properties.status : status;
+      const effectivePriority = priorIsTerminal ? prior.properties.priority : priority;
       await graph.edit(
         subRef,
         prior.revision,
@@ -3449,8 +3481,8 @@ function upsertSubscriptionImpl(
           {
             title: cleanName,
             serviceName: cleanName,
-            status,
-            priority,
+            status: effectiveStatus,
+            priority: effectivePriority,
             amountText: amountText ?? prior.properties.amountText,
             billingCycle: billingCycle ?? prior.properties.billingCycle,
             nextDueText: nextDueText ?? prior.properties.nextDueText,
@@ -3664,9 +3696,8 @@ function upsertMediaWatchItemImpl(
   const cleanTitle = assertNotCompanyPrefixed(title);
   const mediaId = makeId('media-', dedupeKey);
   const mediaRef = ref('MediaWatchItem', mediaId);
-  const resolvedTracking =
-    isTracking !== undefined ? Boolean(isTracking) : watchStatus ? watchStatus === 'tracking' : true;
-  const resolvedStatus = watchStatus ?? (resolvedTracking ? 'tracking' : 'paused');
+  const resolvedStatus = watchStatus ?? (isTracking === false ? 'paused' : 'tracking');
+  const resolvedTracking = resolvedStatus === 'tracking';
 
   return context.edit(mediaRef, async graph => {
     const [prior] = await graph.queryAll({ type: 'MediaWatchItem', where: { id: mediaId } });
@@ -3691,6 +3722,12 @@ function upsertMediaWatchItemImpl(
           context,
         ),
       );
+    } else if (prior.properties.watchStatus === 'completed' || prior.properties.watchStatus === 'dropped') {
+      // Never resurrect terminal (completed / dropped) media items via UpsertMediaWatchItem replay.
+      for (const prefRef of relatedPreferenceRefs) {
+        await ensureLink(graph, 'MediaWatchItemLinkedPreference', 'relatedPreferences', mediaRef, prefRef);
+      }
+      return mediaRef;
     } else {
       await graph.edit(
         mediaRef,

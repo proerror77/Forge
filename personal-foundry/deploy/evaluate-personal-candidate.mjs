@@ -45,10 +45,12 @@ export function supportedUpgrade(previous, version) {
   assert((previous === '1.5.0' && version === '1.6.0') ||
     (previous === '1.6.0' && version === '1.6.1') ||
     (previous === '1.6.1' && version === '1.6.2') ||
-    (previous === '1.6.2' && version === '1.6.3'), 'Unsupported PersonalLife upgrade');
+    (previous === '1.6.2' && version === '1.6.3') ||
+    (previous === '1.6.3' && version === '1.7.0'), 'Unsupported PersonalLife upgrade');
+  const patch = version === '1.6.1' || version === '1.6.2' || version === '1.6.3';
+  const scoped = patch || version === '1.7.0';
   return {
-    previous, version,
-    patch: version === '1.6.1' || version === '1.6.2' || version === '1.6.3',
+    previous, version, patch, scoped,
     tag: version.replaceAll('.', ''),
   };
 }
@@ -62,7 +64,7 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
   const { schema } = pool;
   const { release, document } = prepared;
   assert.equal(document.id, 'PersonalLife');
-  const { patch } = supportedUpgrade(upgrade.previous, upgrade.version);
+  const { patch, scoped } = supportedUpgrade(upgrade.previous, upgrade.version);
   assert.equal(document.version, reverse ? upgrade.previous : upgrade.version);
   const scope = [access.principal.owner, document.id];
   const bundles = new CandidateBundles(pool);
@@ -94,7 +96,7 @@ export async function evaluateCandidate({ pool, tx, access, prepared, capabiliti
   // Unlike a single gateway call, the publication runs four complete, serial
   // savepoint variants. Allow the patch one gateway-sized budget per variant,
   // in aggregate, including during recovery. Keep PostgreSQL limits independent.
-  const trialBudgetMs = patch ? Object.keys(metrics).length * 30_000 : 15_000;
+  const trialBudgetMs = (scoped ?? patch) ? Object.keys(metrics).length * 30_000 : 15_000;
   let trialElapsedMs;
   class PublicationTrials extends ScenarioEvaluations {
     async trialSnapshot(actor, model, evaluate, candidateBase) {

@@ -228,6 +228,10 @@ externalSyncMachinery.transitions.push(
   { from: null, to: 'queued', action: 'RequestPersonalSelfAction' },
   { from: null, to: 'queued', action: 'ReportRetractedEvidenceImpact' },
 );
+taskMachinery.transitions.push(
+  { from: 'todo', to: 'dropped', action: 'UpdatePersonalScheduleStatus' },
+  { from: 'in_progress', to: 'dropped', action: 'UpdatePersonalScheduleStatus' },
+);
 
 const coreActionTypes = [
   ...peopleActionTypes,
@@ -433,6 +437,7 @@ export const matterMachinery = {
     { from: null, to: 'active', action: 'UpsertMatter' },
     { from: null, to: 'waiting', action: 'UpsertMatter' },
     { from: null, to: 'paused', action: 'UpsertMatter' },
+    { from: null, to: 'completed', action: 'UpsertMatter' },
     { from: 'active', to: 'waiting', action: 'UpsertMatter' },
     { from: 'active', to: 'paused', action: 'UpsertMatter' },
     { from: 'active', to: 'completed', action: 'CompleteMatter', execution: { subject: 'matter' } },
@@ -543,7 +548,7 @@ export const evidenceMachinery = {
   ],
   transitions: [
     { from: null, to: 'active' },
-    { from: null, to: 'active', action: 'RecordInteraction' },
+    { from: null, to: 'active', action: 'FulfillCommitment' },
     { from: 'active', to: 'retracted', action: 'RetractEvidence', execution: { subject: 'evidence' } },
     { from: 'active', to: 'superseded', action: 'RetractEvidence', execution: { subject: 'evidence' } },
   ],
@@ -563,6 +568,16 @@ export const mediaWatchMachinery = {
   transitions: [
     { from: null, to: 'tracking', action: 'UpsertMediaWatchItem' },
     { from: null, to: 'paused', action: 'UpsertMediaWatchItem' },
+    { from: null, to: 'completed', action: 'UpsertMediaWatchItem' },
+    { from: null, to: 'dropped', action: 'UpsertMediaWatchItem' },
+    { from: 'tracking', to: 'tracking', action: 'UpsertMediaWatchItem' },
+    { from: 'tracking', to: 'paused', action: 'UpsertMediaWatchItem' },
+    { from: 'tracking', to: 'completed', action: 'UpsertMediaWatchItem' },
+    { from: 'tracking', to: 'dropped', action: 'UpsertMediaWatchItem' },
+    { from: 'paused', to: 'paused', action: 'UpsertMediaWatchItem' },
+    { from: 'paused', to: 'tracking', action: 'UpsertMediaWatchItem' },
+    { from: 'paused', to: 'completed', action: 'UpsertMediaWatchItem' },
+    { from: 'paused', to: 'dropped', action: 'UpsertMediaWatchItem' },
     { from: 'tracking', to: 'tracking', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
     { from: 'tracking', to: 'paused', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
     { from: 'tracking', to: 'completed', action: 'UpdateMediaWatchStatus', execution: { subject: 'mediaItem' } },
@@ -595,7 +610,7 @@ export const personRecordMachinery = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.6.3',
+  version: '1.7.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,
