@@ -5,7 +5,7 @@
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.10.0";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.10.1";
 
 export const valueTypes = [
   {
@@ -2668,6 +2668,46 @@ export const foundationFunctionTypes = [
                       "null"
                     ]
                   },
+                  "referredByPersonRef": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "Person"
+                            ]
+                          },
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "referredByPersonName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "pipelineTrack": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "opportunityType": {
                     "type": [
                       "string",
@@ -4141,6 +4181,46 @@ export const foundationFunctionTypes = [
                     ]
                   },
                   "primaryContactName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "referredByPersonRef": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "type": {
+                            "type": "string",
+                            "enum": [
+                              "Person"
+                            ]
+                          },
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 200
+                          }
+                        },
+                        "required": [
+                          "type",
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "referredByPersonName": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "pipelineTrack": {
                     "type": [
                       "string",
                       "null"
