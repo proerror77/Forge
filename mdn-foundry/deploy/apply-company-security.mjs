@@ -13,6 +13,7 @@ import {
   DEFAULT_OBJECT_POLICIES,
   DEFAULT_SENSITIVE_PROPERTIES,
   configureNativeFoundrySecurity,
+  datasourceIngestGrants,
 } from './resident-host.mjs';
 
 async function main() {
@@ -24,9 +25,10 @@ async function main() {
   Object.assign(process.env, cfg, { FOUNDRY_PG_SCHEMA: schema });
 
   const fromEngine = rel => import(pathToFileURL(resolve(engineDir, 'packages', rel + '.js')).href);
-  const [{ loadInstallation }, { openInstallation }] = await Promise.all([
+  const [{ loadInstallation }, { openInstallation }, { businessGrants, resource }] = await Promise.all([
     fromEngine('runtime/installation'),
     fromEngine('runtime/open-installation'),
+    fromEngine('runtime/access'),
   ]);
 
   const installation = await loadInstallation(manifestPath);
@@ -39,10 +41,32 @@ async function main() {
     const companyOwner = cfg.MDN_COMPANY_OWNER || 'sonic';
     const reviewerOwner = cfg.MDN_COMPANY_REVIEWER_OWNER || 'sonic-reviewer';
 
+    const companyAdditiveGrants = [
+      ...businessGrants(active),
+      ...datasourceIngestGrants(ontologyId, active),
+    ];
+    const reviewerAdditiveGrants = [
+      { resource: ontologyId, permission: 'view_definition' },
+      ...(active.resolvedDocument?.objectTypes ?? active.document?.objectTypes ?? []).map(t => ({
+        resource: resource(ontologyId, 'object', t.apiName),
+        permission: 'view_objects',
+      })),
+      ...(active.resolvedDocument?.functionTypes ?? active.document?.functionTypes ?? [])
+        .filter(fn => !fn.edits)
+        .map(fn => ({
+          resource: resource(ontologyId, 'function', fn.apiName),
+          permission: 'execute_function',
+        })),
+    ];
+
     await configureNativeFoundrySecurity(db, ontologyId, {
       sensitiveProperties: DEFAULT_SENSITIVE_PROPERTIES,
       objectPolicies: DEFAULT_OBJECT_POLICIES,
       grantSubjects: [companyOwner, reviewerOwner],
+      additiveGrants: [
+        { subject: companyOwner, grants: companyAdditiveGrants },
+        { subject: reviewerOwner, grants: reviewerAdditiveGrants },
+      ],
       memberships: [
         { subject: companyOwner, groups: [...ALL_SECURITY_GROUPS], markings: [...ALL_SECURITY_MARKINGS] },
         { subject: reviewerOwner, groups: [...ALL_SECURITY_GROUPS], markings: [...ALL_SECURITY_MARKINGS] },
@@ -55,6 +79,8 @@ async function main() {
       release: active.release,
       sensitivePropertiesCount: DEFAULT_SENSITIVE_PROPERTIES.length,
       objectPoliciesCount: DEFAULT_OBJECT_POLICIES.length,
+      companyAdditiveGrantsCount: companyAdditiveGrants.length,
+      reviewerAdditiveGrantsCount: reviewerAdditiveGrants.length,
       subjects: [companyOwner, reviewerOwner],
     }, null, 2));
   } finally {

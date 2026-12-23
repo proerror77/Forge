@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createServer } from 'node:http';
 import { register } from '../implementation.mjs';
 import { compileMdnCompanyOntology, ontology } from '../ontology.mjs';
+import { createReconcileClient } from '../sync/wechat-reconcile.mjs';
+import { configureNativeFoundrySecurity } from '../deploy/resident-host.mjs';
 import { resolveDefaultFoundryEngineDir } from '../workshop/solution-package.mjs';
 
 function mockGraph() {
@@ -132,4 +135,84 @@ test('All required non-interface MDNCompany action single-type refs are declared
       }
     }
   }
+});
+
+test('GetExecutiveOverview excludes executive_only projects while GetExecutiveOverviewIncludingRestricted includes them, and createReconcileClient allows RecordOperationalTelemetry', async () => {
+  const handlers = register().handlers;
+  const rows = [
+    { ref: { type: 'Project', id: 'proj-std' }, revision: 1, properties: { id: 'proj-std', name: 'Public Proj', dataScope: 'company_internal', kind: 'owned_product', deliveryStage: 'in_progress' } },
+    { ref: { type: 'Project', id: 'proj-exec' }, revision: 1, properties: { id: 'proj-exec', name: 'Exec Only Proj', dataScope: 'executive_only', kind: 'owned_product', deliveryStage: 'in_progress' } },
+    { ref: { type: 'Decision', id: 'dec-exec' }, revision: 1, properties: { id: 'dec-exec', name: 'Exec Decision', status: 'pending', question: 'Secret?' } },
+  ];
+  const objects = {
+    async queryAll({ type, where = {} }) {
+      return rows.filter(r => r.ref.type === type && Object.entries(where).every(([k, v]) => r.properties[k] === v));
+    },
+    async read(ref) { return rows.find(r => r.ref.type === ref.type && r.ref.id === ref.id); },
+    async follow(ref, linkName) {
+      if (ref.type === 'Decision' && ref.id === 'dec-exec' && linkName === 'project') {
+        return [rows[1]];
+      }
+      return [];
+    },
+  };
+  const std = await handlers.get('GetExecutiveOverview')({}, { objects });
+  assert.equal(std.disclosureContext, 'standard');
+  assert.equal(std.pendingDecisions.count, 0, 'standard overview must exclude executive_only project decisions');
+  assert(!std.ownedProductsAndAssets.ownedProducts.some(p => p.id === 'proj-exec'));
+
+  const restricted = await handlers.get('GetExecutiveOverviewIncludingRestricted')({}, { objects });
+  assert.equal(restricted.disclosureContext, 'restricted_included');
+  assert.equal(restricted.pendingDecisions.count, 1, 'restricted overview must include executive_only project decisions');
+  assert(restricted.ownedProductsAndAssets.ownedProducts.some(p => p.id === 'proj-exec'));
+
+  // Verify createReconcileClient().company permits RecordOperationalTelemetry against an isolated mock server
+  const received = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      received.push({ url: req.url, body: JSON.parse(body || '{}') });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', result: { type: 'OperationalTelemetryRecord', id: 'wx-health-1' } }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const client = createReconcileClient({ companyUrl: `http://127.0.0.1:${port}`, companyToken: 'test-token-1234567890' });
+    await assert.rejects(
+      client.company.applyAction('DeleteEverything', 'req-1', {}),
+      /wechat_reconcile_action_forbidden/,
+    );
+    await client.company.applyAction('RecordOperationalTelemetry', 'req-telemetry-1', { id: 'wx-health-1' });
+    assert.equal(received.length, 1);
+    assert.equal(received[0].body.action, 'RecordOperationalTelemetry');
+  } finally {
+    server.close();
+  }
+
+  // Verify configureNativeFoundrySecurity idempotently inserts additiveGrants (e.g. OperationalTelemetryRecord)
+  const queries = [];
+  const fakeDb = {
+    schema: 'eigos_v030',
+    async transaction(fn) { return fn({}); },
+    async query(sql, params) { queries.push({ sql, params }); return { rows: [] }; },
+  };
+  await configureNativeFoundrySecurity(fakeDb, 'MDNCompany', {
+    sensitiveProperties: [],
+    objectPolicies: [],
+    additiveGrants: [
+      {
+        subject: 'sonic',
+        grants: [
+          { resource: 'MDNCompany/object/OperationalTelemetryRecord', permission: 'view_objects' },
+          { resource: 'MDNCompany/action/RecordOperationalTelemetry', permission: 'apply_action' },
+        ],
+      },
+    ],
+  });
+  assert.equal(queries.length, 2);
+  assert.deepEqual(queries[0].params, ['sonic', 'MDNCompany/object/OperationalTelemetryRecord', 'view_objects']);
+  assert.deepEqual(queries[1].params, ['sonic', 'MDNCompany/action/RecordOperationalTelemetry', 'apply_action']);
 });

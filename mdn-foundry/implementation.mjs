@@ -3109,7 +3109,11 @@ async function buildExecutiveOverview({ referenceTime, withinDays = 14 } = {}, c
 
   const restrictedProjectIds = includeRestricted
     ? new Set()
-    : new Set(allProjects.filter(p => p.properties.dataScope === 'client_confidential').map(p => p.ref.id));
+    : new Set(
+        allProjects
+          .filter(p => p.properties.dataScope === 'client_confidential' || p.properties.dataScope === 'executive_only')
+          .map(p => p.ref.id),
+      );
 
   const [projectsBySummary, projectsByMilestone] = restrictedProjectIds.size > 0
     ? await allOrSerial([
