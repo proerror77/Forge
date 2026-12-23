@@ -86,6 +86,13 @@ test('configurePersonalNativeSecurity provisions property_security, object_polic
 });
 
 test('applyPersonalEditPolicies protects human-curated ContactIdentity and Evidence fields with user_wins', async () => {
+  for (const spec of PERSONAL_EDIT_POLICIES) {
+    const obj = ontology.objectTypes.find(t => t.apiName === spec.type);
+    assert.ok(obj, `Missing objectType ${spec.type} in PersonalLife ontology`);
+    for (const propName of Object.keys(spec.options?.propertyPolicies ?? {})) {
+      assert.ok(obj.properties?.[propName], `Unknown property ${spec.type}.${propName} in PERSONAL_EDIT_POLICIES`);
+    }
+  }
   const recorded = [];
   const fakeSetConflictPolicy = async (db, access, model, type, defaultPolicy, options) => {
     recorded.push({ type, defaultPolicy, options });
@@ -96,12 +103,12 @@ test('applyPersonalEditPolicies protects human-curated ContactIdentity and Evide
     {
       type: 'ContactIdentity',
       defaultPolicy: 'latest_value',
-      options: { propertyPolicies: { resolutionStatus: 'user_wins', notes: 'user_wins' } },
+      options: { propertyPolicies: { resolutionStatus: 'user_wins' } },
     },
     {
       type: 'Evidence',
       defaultPolicy: 'latest_value',
-      options: { propertyPolicies: { status: 'user_wins', retractionReason: 'user_wins' } },
+      options: { propertyPolicies: { status: 'user_wins', retractionReason: 'user_wins', retractedAt: 'user_wins' } },
     },
   ]);
 });

@@ -74,7 +74,6 @@ export const PERSONAL_EDIT_POLICIES = Object.freeze([
     options: {
       propertyPolicies: {
         resolutionStatus: 'user_wins',
-        notes: 'user_wins',
       },
     },
   },
@@ -85,6 +84,7 @@ export const PERSONAL_EDIT_POLICIES = Object.freeze([
       propertyPolicies: {
         status: 'user_wins',
         retractionReason: 'user_wins',
+        retractedAt: 'user_wins',
       },
     },
   },
