@@ -644,7 +644,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
       accessScope: 'PRIVATE',
       externalTaskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
     },
-    // 8. Closed (dropped) personal task with guid= anchor STILL OPEN in Feishu -> task_complete
+    // 8. Closed (dropped) personal task with guid= anchor STILL OPEN in Feishu -> leave untouched
     {
       id: 'task-dropped-desc',
       revision: 2,
@@ -723,7 +723,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
   );
   assert.deepEqual(
     dryPlan.completes.map(c => c.taskId),
-    ['task-done-linked', 'task-dropped-desc'],
+    ['task-done-linked'],
   );
 
   // Verify task_create payload targets 个人 tasklist and links task ref
@@ -734,11 +734,20 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
 
   // Verify task_complete payload targets exact GUID and is keyed by task.id + revision
   assert.deepEqual(JSON.parse(dryPlan.completes[0].req.input.payloadJson), {
+    _personalPlan: {
+      id: 'task-done-linked', revision: 3, sourceChannel: 'wechat', accessScope: 'PRIVATE',
+      externalTaskId: GUID_CLOSED_LOCAL_OPEN_REMOTE, descriptionGuid: null,
+    },
     taskId: GUID_CLOSED_LOCAL_OPEN_REMOTE,
   });
-  assert.deepEqual(JSON.parse(dryPlan.completes[1].req.input.payloadJson), {
-    taskId: GUID_DROPPED_DESC_ANCHOR,
-  });
+  assert.ok(dryPlan.skipped.some(s => s.taskId === 'task-dropped-desc' && s.reason === 'not_completed'));
+  for (const [status, isOpen] of [['dropped', false], ['cancelled', false], ['todo', false], ['done', true]]) {
+    const task = { ...tasks[6], status, isOpen };
+    assert.throws(() => buildFeishuTaskSyncRequest(task, 'task_complete'), /completed personal task/);
+    const plan = planPersonalTaskOutboundSync({ tasks: [task], feishu });
+    assert.deepEqual(plan.completes, []);
+    assert.deepEqual(plan.creates, []);
+  }
   const rev3Id = dryPlan.completes[0].req.input.syncRecordId;
   const rev4Id = buildFeishuTaskSyncRequest(
     { ...tasks[6], revision: 4 },
@@ -779,8 +788,8 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
     stats,
   });
   assert.equal(run1.createsQueued, 2);
-  assert.equal(run1.completesQueued, 2);
-  assert.equal(dispatchedCalls.length, 4);
+  assert.equal(run1.completesQueued, 1);
+  assert.equal(dispatchedCalls.length, 3);
 
   // Second pass with same state must be a 100% no-op (idempotent!)
   const run2 = await reconcilePersonalTasksToFeishu({
@@ -794,7 +803,7 @@ test('Step B6 outbound task_create & task_complete enforce idempotency, 个人 t
   });
   assert.equal(run2.createsQueued, 0);
   assert.equal(run2.completesQueued, 0);
-  assert.equal(dispatchedCalls.length, 4);
+  assert.equal(dispatchedCalls.length, 3);
 });
 
 test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assignee + 个人 tasklist and writes externalTaskId via RecordExternalSyncReceiptImpl', async () => {
@@ -802,6 +811,10 @@ test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assign
   const binDir = join(dir, 'bin');
   const callsPath = join(dir, 'lark-calls.json');
   const receiptActions = [];
+  const records = new Map([
+    ['psync-tsknew-1', { operation: 'task_create', payloadJson: JSON.stringify({ summary: '再次联系律师确认进展', description: '确认进度' }) }],
+    ['psync-tskdone-1', { operation: 'task_complete', payloadJson: JSON.stringify({ taskId: GUID_OPEN_PERSONAL_1 }) }],
+  ]);
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', chunk => { body += chunk; });
@@ -809,11 +822,16 @@ test('PersonalLife FeishuConnectorEffect executes stub lark-cli with self assign
       const parsed = body ? JSON.parse(body) : {};
       if (req.url === '/ontology/query') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ items: [{ ref: { type: 'ExternalSyncRecord', id: parsed.query?.where?.id }, revision: 1 }] }));
+        const id = parsed.query.where.id;
+        const properties = { connector: 'feishu_task', governanceTier: 'tier1_auto', status: 'queued', ...records.get(id) };
+        res.end(JSON.stringify({ items: [{ ref: { type: 'ExternalSyncRecord', id }, properties, revision: properties.status === 'queued' ? 1 : 2 }] }));
         return;
       }
       if (req.url === '/ontology/actions') {
         receiptActions.push(parsed);
+        Object.assign(records.get(parsed.input.syncRecord.id), {
+          status: parsed.input.outcome, externalResourceId: parsed.input.externalResourceId,
+        });
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -844,6 +862,8 @@ if (args[0] === 'task' && args[1] === '+create') {
   console.log(JSON.stringify({ ok: true, identity: 'user', data: { guid: '${GUID_OPEN_PERSONAL_1}', url: 'https://applink.feishu.cn/client/todo/detail?guid=${GUID_OPEN_PERSONAL_1}' } }));
 } else if (args[0] === 'task' && args[1] === '+complete') {
   console.log(JSON.stringify({ ok: true, identity: 'user', data: { status: 'done', completed_at: '1796830000000', already_completed: false } }));
+} else if (args[0] === 'task' && args[1] === 'tasks' && args[2] === 'get') {
+  console.log(JSON.stringify({ ok: true, data: { task: { guid: '${GUID_OPEN_PERSONAL_1}', status: 'done', completed_at: '1796830000000' } } }));
 } else {
   process.exit(1);
 }
@@ -858,7 +878,7 @@ if (args[0] === 'task' && args[1] === '+create') {
     process.env.MDN_PERSONAL_FEISHU_TASKLIST_GUID = PERSONAL_LIST_GUID;
 
     const reg = personalImpl.register();
-    const effectHandler = reg.effects.get('FeishuConnectorEffect');
+    const effectHandler = reg.effects.get('FeishuConnectorEffectV2');
     const receiptImpl = reg.handlers.get('RecordExternalSyncReceiptImpl');
     assert.equal(typeof effectHandler, 'function');
     assert.equal(typeof receiptImpl, 'function');
@@ -868,7 +888,9 @@ if (args[0] === 'task' && args[1] === '+create') {
       {
         operation: 'task_create',
         args: { summary: '再次联系律师确认进展', description: '确认进度' },
+        syncRecordId: 'psync-tsknew-1', connector: 'feishu_task', governanceTier: 'tier1_auto',
         callback: {
+          receiptProtocol: 2,
           syncRecordId: 'psync-tsknew-1',
           homeDir: dir,
           gatewayUrl: `http://127.0.0.1:${port}`,
@@ -883,7 +905,9 @@ if (args[0] === 'task' && args[1] === '+create') {
       {
         operation: 'task_complete',
         args: { taskId: GUID_OPEN_PERSONAL_1 },
+        syncRecordId: 'psync-tskdone-1', connector: 'feishu_task', governanceTier: 'tier1_auto',
         callback: {
+          receiptProtocol: 2,
           syncRecordId: 'psync-tskdone-1',
           homeDir: dir,
           gatewayUrl: `http://127.0.0.1:${port}`,
@@ -894,7 +918,9 @@ if (args[0] === 'task' && args[1] === '+create') {
     assert.equal(completeStatus, 'completed');
 
     const calls = JSON.parse(readFileSync(callsPath, 'utf8'));
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls[2], ['task', 'tasks', 'get', '--as', 'user',
+      '--params', JSON.stringify({ task_guid: GUID_OPEN_PERSONAL_1 }), '--format', 'json']);
     assert.equal(calls[0][calls[0].indexOf('--assignee') + 1], personalImpl.SELF_FEISHU_USER_ID);
     assert.equal(calls[0][calls[0].indexOf('--tasklist-id') + 1], PERSONAL_LIST_GUID);
     assert.equal(calls[1][calls[1].indexOf('--task-id') + 1], GUID_OPEN_PERSONAL_1);
@@ -909,13 +935,20 @@ if (args[0] === 'task' && args[1] === '+create') {
     const taskRow = {
       ref: { type: 'Task', id: 'task-wechat-lawyer' },
       revision: 1,
-      properties: { id: 'task-wechat-lawyer', title: '再次联系律师确认进展', status: 'todo', isOpen: true },
+      properties: { id: 'task-wechat-lawyer', title: '再次联系律师确认进展', description: '确认进度', status: 'todo', isOpen: true },
     };
-    const syncCreateRow = {
-      ref: { type: 'ExternalSyncRecord', id: 'psync-tsknew-1' },
-      revision: 1,
-      properties: { status: 'queued', connector: 'feishu_task', operation: 'task_create', payloadJson: '{}' },
-    };
+    let syncCreateRow;
+    await reg.handlers.get('RequestSelfSyncImpl')({
+      syncRecordId: 'psync-tsknew-1', connector: 'feishu_task', operation: 'task_create',
+      title: '测试个人任务', targetSummary: '测试', task: taskRow.ref,
+      payloadJson: buildFeishuTaskSyncRequest({ ...taskRow.properties, revision: taskRow.revision }, 'task_create').input.payloadJson,
+    }, {
+      edit: (_, apply) => apply({
+        read: async ref => ref.type === 'Task' ? taskRow : syncCreateRow,
+        queryAll: async () => [], follow: async () => [], readLinks: async () => [], link: async () => {},
+        create: async (ref, properties) => { syncCreateRow = { ref, properties, revision: 1 }; },
+      }),
+    });
     const edits = [];
     await receiptImpl(receiptActions[0].input, {
       async edit(_ref, fn) {
@@ -940,7 +973,7 @@ if (args[0] === 'task' && args[1] === '+create') {
       properties: { status: 'queued', connector: 'feishu_task', operation: 'task_complete', payloadJson: '{}' },
     };
     const doneEdits = [];
-    await receiptImpl(receiptActions[1].input, {
+    await assert.rejects(receiptImpl(receiptActions[1].input, {
       async edit(_ref, fn) {
         return fn({
           async read() { return syncDoneRow; },
@@ -948,8 +981,8 @@ if (args[0] === 'task' && args[1] === '+create') {
           async edit(ref, _rev, patch) { doneEdits.push({ ref, patch }); },
         });
       },
-    });
-    assert.equal(doneEdits.some(e => e.ref.type === 'Task'), false, 'task_complete receipt must not overwrite dropped task status');
+    }), /Personal source changed/);
+    assert.equal(doneEdits.length, 0, 'task_complete receipt must not overwrite dropped task status');
     assert.equal(taskRow.properties.status, 'dropped');
   } finally {
     server.close();

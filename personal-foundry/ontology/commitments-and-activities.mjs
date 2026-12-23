@@ -222,6 +222,11 @@ export const commitmentsObjectTypes = [
         links: {},
         actions: {},
       },
+      EvidencedRecord: {
+        properties: { id: 'id', title: 'title', accessScope: 'accessScope', updatedAt: 'updatedAt' },
+        links: { supportedBy: 'evidence' },
+        actions: {},
+      },
     },
   },
   {
@@ -346,6 +351,12 @@ export const commitmentsLinkTypes = [
     properties: {
       supportRole: prop('证据用途（establishment 成立依据 / fulfillment 履约依据 / self_attestation 本人自述履约 / waiver 解除依据）', shortText, false),
     },
+  },
+  {
+    apiName: 'TaskSupportedByEvidence',
+    description: '直接支撑任务成立的原始证据，可由证据反查任务',
+    from: { type: 'Task', name: 'evidence', cardinality: 'many' },
+    to: { type: 'Evidence', name: 'supportedTasks', cardinality: 'many' },
   },
   {
     apiName: 'TaskSupportsCommitment',
@@ -557,8 +568,11 @@ export const commitmentsFunctionTypes = [
       items: { type: 'array', items: { type: 'object' } },
     }),
     dependencies: {
-      objectTypes: ['Task', 'Commitment', 'Event', 'Matter'],
-      linkTypes: ['TaskSupportsCommitment', 'TaskPreparesEvent', 'EventAllocatesTaskTime', 'TaskForMatter'],
+      objectTypes: ['Task', 'Commitment', 'Event', 'Matter', 'Evidence', 'Decision'],
+      linkTypes: [
+        'TaskSupportsCommitment', 'TaskPreparesEvent', 'EventAllocatesTaskTime', 'TaskForMatter',
+        'TaskSupportedByEvidence', 'DecisionSpawnsTask',
+      ],
     },
   },
   {
@@ -593,7 +607,7 @@ export const commitmentsFunctionTypes = [
       activeMediaTrackingCount: nonNegInt,
     }),
     dependencies: {
-      objectTypes: ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Relationship', 'Person', 'Subscription', 'MediaWatchItem'],
+      objectTypes: ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Relationship', 'Person', 'Subscription', 'MediaWatchItem', 'Evidence', 'Decision'],
     },
   },
   {
@@ -718,8 +732,25 @@ export const commitmentsActionTypes = [
     function: 'CancelCommitmentImpl',
   },
   {
+    apiName: 'BindExecutionContext',
+    description: '为一条既有任务、活动或承诺补充原始证据或来源决定。保留原有关系与状态。',
+    parameters: record(
+      {
+        task: ref('Task'),
+        event: ref('Event'),
+        commitment: ref('Commitment'),
+        originDecision: ref('Decision'),
+        evidenceRefs: { type: 'array', items: ref('Evidence'), maxItems: 30 },
+      },
+      ['task', 'event', 'commitment', 'originDecision', 'evidenceRefs'],
+    ),
+    objectParameters: {},
+    submissionCriteria: [],
+    function: 'BindExecutionContextImpl',
+  },
+  {
     apiName: 'CreateTask',
-    description: '创建可执行任务（可关联所属 Matter、支撑的 Commitment、来源 Decision 或专门筹备的 Event）',
+    description: '创建可执行任务（可关联原始 Evidence、所属 Matter、支撑的 Commitment、来源 Decision 或专门筹备的 Event）',
     parameters: record(
       {
         dedupeKey: key,
@@ -733,6 +764,7 @@ export const commitmentsActionTypes = [
         accessScope: accessScopeSchema,
         matter: ref('Matter'),
         originDecision: ref('Decision'),
+        evidenceRefs: { type: 'array', items: ref('Evidence'), maxItems: 30 },
         preparedEvent: ref('Event'),
         supportedCommitments: {
           type: 'array',
@@ -756,6 +788,7 @@ export const commitmentsActionTypes = [
         'accessScope',
         'matter',
         'originDecision',
+        'evidenceRefs',
         'preparedEvent',
         'supportedCommitments',
       ],

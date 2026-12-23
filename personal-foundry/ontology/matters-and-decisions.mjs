@@ -408,7 +408,7 @@ export const mattersFunctionTypes = [
   },
   {
     apiName: 'InspectEvidenceImpact',
-    description: '查询指定 Evidence 支撑了哪些关系、偏好、决定、承诺、活动安排与订阅记录（用于证据核查与撤回影响评估）',
+    description: '查询指定 Evidence 支撑了哪些关系、偏好、决定、承诺、任务、活动安排与订阅记录（用于证据核查与撤回影响评估）',
     parameters: record({ evidenceId: id }),
     returns: record({
       evidence: { type: 'object' },
@@ -416,16 +416,18 @@ export const mattersFunctionTypes = [
       supportedPreferences: { type: 'array', items: { type: 'object' } },
       supportedDecisions: { type: 'array', items: { type: 'object' } },
       supportedCommitments: { type: 'array', items: { type: 'object' } },
+      supportedTasks: { type: 'array', items: { type: 'object' } },
       supportedEvents: { type: 'array', items: { type: 'object' } },
       supportedSubscriptions: { type: 'array', items: { type: 'object' } },
     }),
     dependencies: {
-      objectTypes: ['Evidence', 'Relationship', 'Preference', 'Decision', 'Commitment', 'Event', 'Subscription'],
+      objectTypes: ['Evidence', 'Relationship', 'Preference', 'Decision', 'Commitment', 'Task', 'Event', 'Subscription'],
       linkTypes: [
         'RelationshipSupportedByEvidence',
         'PreferenceSupportedByEvidence',
         'DecisionSupportedByEvidence',
         'CommitmentSupportedByEvidence',
+        'TaskSupportedByEvidence',
         'EventSupportedByEvidence',
         'SubscriptionSupportedByEvidence',
       ],

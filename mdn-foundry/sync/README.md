@@ -206,7 +206,7 @@ node mdn-foundry/sync/sales-lookup.mjs receipt ev-sales-<64-hex>
 
 ### 采集渠道与隔离策略
 
-- **`wechat`**：调用 `wx sessions --json -n 200` 与 `wx history "<user>" --json -n 8`，自动跳过系统号/公众号/折叠号/品牌号；单会话读取失败记录到 `channelWarnings` 而不中断整路，仅列表级失败标记渠道错误。
+- **`wechat`**：调用 `wx sessions --json -n 200` 与 `wx history "<user>" --json -n 100`，自动跳过系统号/公众号/折叠号/品牌号；单会话读取失败记录到 `channelWarnings` 而不中断整路，仅列表级失败标记渠道错误。
 - **`feishu_im`**：调用 `lark-cli im +messages-search --start <iso> --end <iso> --as user --format json --page-size 50 --no-reactions`（自动按 `page_token` 翻页并禁用 CLI 更新提示），排除 Hermes DM 与机器人发送者，按 `chat_id` 聚合会话并从非本人发言者解析对方姓名。
 - **`feishu_mail`**：调用 `lark-cli mail +triage --as user --format json --max 100 --folder INBOX|SENT` 与分批 `lark-cli mail +messages --as user --html=false`，自动剥离引用正文并标记批量/自动回复邮件。
 - **`gmail`**：通过 `python3 ~/.hermes/skills/productivity/google-workspace/scripts/gws_bridge.py` 执行 `messages list` + `get`（`after:<epoch> before:<epoch> -in:spam -in:trash -in:drafts`），解码 `text/plain` / `text/html` 正文、剥离引用与 `auto-submitted`/批量订阅头。

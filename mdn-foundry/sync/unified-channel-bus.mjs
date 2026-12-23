@@ -101,6 +101,34 @@ export async function withChannelBusLock(ownerLabel, fn, options = {}) {
   }
 }
 
+// 老缓存只有样本，无法还原未记录的会话数。
+export function summarizeWechatCoverage(meta) {
+  const unknownShardCount = meta.unknownShards?.length ?? 0;
+  const staleChatCount = meta.staleChatCount ?? null;
+  const partial = meta.stale || unknownShardCount || staleChatCount || meta.staleChats?.length || meta.ftsFailureCount;
+  return {
+    status: partial ? 'partial' : 'complete',
+    unknownShardCount,
+    checkedChatCount: meta.checkedChatCount ?? null,
+    staleChatCount,
+    ftsFailureCount: meta.ftsFailureCount ?? null,
+  };
+}
+
+// A session preview has no reliable message ID, direction or timestamp.
+// Keep it in raw diagnostics only, including when reading older snapshots.
+export function withoutWechatPreviews(conv) {
+  if (!Array.isArray(conv?.messages) || !conv.messages.some(m => m?.fromSessionSummary)) return conv;
+  const messages = conv.messages.filter(m => !m?.fromSessionSummary);
+  if (!messages.length) return null;
+  return {
+    ...conv,
+    messages,
+    occurredAt: messages.at(-1).occurredAt,
+    direction: messages.some(m => m.direction === 'inbound') ? 'inbound' : 'outbound',
+  };
+}
+
 export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
   const cachePath = options.cachePath || DEFAULT_UNIFIED_CACHE_PATH;
   mkdirSync(dirname(cachePath), { recursive: true });
@@ -116,7 +144,8 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
       : {}),
     companyRoutedRawKeys: snapshot.companyRoutedRawKeys || {},
     channels: {
-      wechat: Array.isArray(snapshot.channels?.wechat) ? snapshot.channels.wechat : [],
+      wechat: Array.isArray(snapshot.channels?.wechat)
+        ? snapshot.channels.wechat.map(withoutWechatPreviews).filter(Boolean) : [],
       gmail: Array.isArray(snapshot.channels?.gmail) ? snapshot.channels.gmail : [],
     },
   };
@@ -129,6 +158,7 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
   }
   renameSync(tmpPath, cachePath);
   const wechatMeta = payload.channelMeta?.wechat;
+  const coverage = wechatMeta && summarizeWechatCoverage(wechatMeta);
   return {
     path: cachePath,
     wechatCount: payload.channels.wechat.length,
@@ -136,9 +166,11 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     ...(wechatMeta
       ? {
           wechatTelemetry: {
-            stale: Boolean(wechatMeta.stale),
+            stale: coverage.status === 'partial',
             unknownShards: Array.isArray(wechatMeta.unknownShards) ? wechatMeta.unknownShards : [],
-            staleChatCount: Array.isArray(wechatMeta.staleChats) ? wechatMeta.staleChats.length : 0,
+            checkedChatCount: coverage.checkedChatCount,
+            staleChatCount: coverage.staleChatCount,
+            ftsFailureCount: coverage.ftsFailureCount,
             ftsFallbackUsed: Boolean(wechatMeta.ftsFallbackUsed),
             ftsRecoveredThreads: Number(wechatMeta.ftsRecoveredThreads ?? 0),
             ftsRecoveredMessages: Number(wechatMeta.ftsRecoveredMessages ?? 0),
@@ -163,6 +195,9 @@ export function readFreshUnifiedChannelSnapshot(options = {}) {
     const ageMs = Date.now() - Number(raw.generatedAtMs || 0);
     if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > maxAgeMs) return null;
     if (Number(raw.windowHours || 0) < minWindowHours) return null;
+    if (Array.isArray(raw.channels?.wechat)) {
+      raw.channels.wechat = raw.channels.wechat.map(withoutWechatPreviews).filter(Boolean);
+    }
     return { ...raw, ageMs };
   } catch {
     return null;

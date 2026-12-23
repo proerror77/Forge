@@ -1771,10 +1771,18 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     const evId = 'ev-cal-' + createHash('sha256').update(sc.id).digest('hex').slice(0, 20);
     minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
   }
+  const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
   for (const [id, old] of seedExistingMinutesMap(evidence)) {
     const current = minutesById.get(id);
-    if (!current || current.sourceId !== old.sourceId || current.sourceVersion !== old.sourceVersion)
+    if (!current || current.sourceSystem !== old.sourceSystem ||
+        current.sourceId !== old.sourceId || current.sourceVersion !== old.sourceVersion)
       throw new Error('历史纪要未获原始来源核实');
+    // 会后跟进状态由本体 Action 维护（initial(MeetingMinutesSource)），在原始纪要内容核实一致后予以保留。
+    if (current.sourceSystem === 'feishu_minutes' && old.meetingFollowThroughStatus) {
+      if (!followThroughStatuses.has(old.meetingFollowThroughStatus))
+        throw new Error('历史纪要未获原始来源核实');
+      current.meetingFollowThroughStatus = old.meetingFollowThroughStatus;
+    }
   }
   const rows = [...minutesById.values()].sort((a,b) => a.id.localeCompare(b.id));
   return {

@@ -398,11 +398,19 @@ test('planPersonalCalendarOutboundSync classifies shared skips, real deletes, pa
   );
   const solePayload = JSON.parse(plan.deletes[2].req.input.payloadJson);
   assert.deepEqual(solePayload, {
+    _personalPlan: {
+      id: 'evt-sole-cancel', revision: 2, provider: 'feishu_primary',
+      calendarId: SYNTHETIC_PERSONAL_CAL_ID, eventId: 'fcal-sole-006', startAt: FUTURE_START, endAt: FUTURE_END,
+    },
     calendarId: SYNTHETIC_PERSONAL_CAL_ID,
     eventId: 'fcal-sole-006',
   });
   const dualPayload = JSON.parse(plan.deletes[0].req.input.payloadJson);
   assert.deepEqual(dualPayload, {
+    _personalPlan: {
+      id: 'evt-dual-cancel-a', revision: 4, provider: 'feishu_primary',
+      calendarId: 'primary', eventId: 'fcal-dual-cancelled-007', startAt: FUTURE_START, endAt: FUTURE_END,
+    },
     calendarId: 'primary',
     eventId: 'fcal-dual-cancelled-007',
   });

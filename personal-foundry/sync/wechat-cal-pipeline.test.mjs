@@ -108,13 +108,13 @@ test('collectWeChatChannel ignores skipped unified cache, uses wx --with-meta -n
     },
   });
 
-  assert.equal(res.status, 'ok');
+  assert.equal(res.status, 'partial');
   assert.equal(res.cacheHit, false);
   assert.equal(res.stale, true);
   assert.deepEqual(res.unknownShards, ['message/message_1.db']);
   assert.equal(res.staleChats.length, 1);
   assert.equal(res.staleChats[0].username, 'wxid_friend_alice');
-  assert.ok(res.warnings.some(w => w.includes('message/message_1.db') && w.includes('wx init --force')));
+  assert.ok(res.warnings.some(w => w.includes('message/message_1.db') && w.includes('incomplete')));
 
   // Verify exact CLI flags: --with-meta and -n (never --limit)
   assert.deepEqual(commands[0], ['wx', ['--with-meta', 'sessions', '-n', '120', '--json']]);

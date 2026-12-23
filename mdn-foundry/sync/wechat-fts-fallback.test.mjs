@@ -17,6 +17,7 @@ import {
   isWechatSystemOrServiceAccount,
 } from './collect-comm-intake.mjs';
 import {
+  createWechatFtsFallback,
   extractUnknownShardsFromStderr,
   extractWechatMessageStableId,
   loadWechatOfficialAccountUsernames,
@@ -1263,4 +1264,66 @@ test('P2-5, P2-6 & P2-7: distinct same-second replies are retained, lifestyle+wo
   assert.equal(plan.planned[0].input.relationshipClass, 'lead');
   assert.equal(plan.planned[0].input.actionableSales, true);
   assert.equal(plan.skippedPreFilter.length, 2);
+});
+
+test('微信补读仅一次跨分片查询，按会话截取并隔离发件人，失败不重扫', async t => {
+  const tmp = mkdtempSync(join(tmpdir(), 'mdn-wx-batch-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const ts = 1_790_000_000;
+  const row = (id, n) => ({ c0: 'thread-' + id + '-' + n, c1: n, c2: n, c3: 1, c4: id, c5: 4, c6: ts + n });
+  const db = createSyntheticWechatStorage(tmp, 'test_1111', {
+    name2id: ['first', 'second', 'excluded', 'sender'],
+    shards: {
+      message_fts_v4_0_content: [...Array.from({ length: 70 }, (_, n) => row(1, n)), row(2, -2)],
+      message_fts_v4_1_content: [row(2, 0), row(3, 80), row(1, 70)],
+    },
+  });
+  const sqlite3Bin = join(tmp, 'sqlite-count');
+  writeFileSync(sqlite3Bin, `#!/bin/sh
+case "$*" in
+  *'FROM "message_fts_v4_'*)
+    echo scan >> "$0.log"
+    if [ -e "$0.fail" ]; then exit 1; fi ;;
+esac
+exec sqlite3 "$@"
+`, { mode: 0o700 });
+  const scans = () => readFileSync(sqlite3Bin + '.log', 'utf8').trim().split('\n').length;
+  const ftsOptions = { ...db, autoRefresh: false, driver: 'sqlite3', sqlite3Bin };
+  const fts = createWechatFtsFallback(ftsOptions);
+  const requests = [
+    { sessionUsername: 'first', wxMessages: [{ is_self: true, sender_name: 'sender' }] },
+    { sessionUsername: 'second' }, { sessionUsername: 'absent' },
+  ];
+  const opts = { cutoffTs: ts, limit: 2 };
+  const results = await fts.querySessionBatch(requests, opts);
+  assert.equal(scans(), 1);
+  assert.equal(results[0].messages.length, 60);
+  assert.equal(results[0].messages[0].text, 'thread-1-11');
+  assert.equal(results[0].messages.at(-1).text, 'thread-1-70');
+  assert.equal(results[0].messages.at(-1).is_self, true);
+  assert.deepEqual(results[1].messages.map(m => [m.text, m.is_self]), [['thread-2-0', false]]);
+  assert.equal(results[2].reason, 'session_not_indexed');
+  for (const [i, request] of requests.entries()) {
+    assert.deepEqual(results[i], await fts.querySessionMessages(request.sessionUsername, { ...opts, ...request }));
+  }
+  assert.equal(scans(), 3);
+  const collect = () => collectWechatChannel({
+    nowIso: new Date((ts + 100) * 1000).toISOString(), startMs: ts * 1000,
+    ftsOptions, maxMsgsPerChat: 2,
+    execJson: async (_cmd, args) => args.includes('sessions') ? {
+      meta: { unknown_shards: ['message/message_1.db'] },
+      sessions: ['first', 'second', 'excluded'].map(username => ({
+        username, timestamp: username === 'excluded' ? ts - 1 : ts + 70, chat_type: 'private',
+      })),
+    } : { messages: [] },
+  });
+  const collected = await collect();
+  assert.equal(scans(), 4);
+  assert.deepEqual(collected.items.map(c => c.messages.map(m => m.text)), [['thread-1-69', 'thread-1-70'], ['thread-2-0']]);
+  assert.equal(collected.meta.stale, true);
+  writeFileSync(sqlite3Bin + '.fail', '');
+  const failed = await collect();
+  assert.equal(scans(), 5);
+  assert.deepEqual(failed.items, []);
+  assert.ok(failed.warnings.some(w => w.includes('FTS read unavailable for 2 session(s)')));
 });
