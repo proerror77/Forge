@@ -117,19 +117,15 @@ test('RecordOperationalTelemetry stores idempotent sanitized telemetry decoupled
   assert(elapsed < 500, `CanApplyFeishuTaskCompletion should be pure graph check (<500ms), got ${elapsed}ms`);
 });
 
-test('All non-interface MDNCompany actions declare objectParameters and objectListParameters for single-type refs', () => {
+test('All non-interface MDNCompany actions declare objectParameters for single-type refs', () => {
   const skipped = new Set(['RecordDependency']);
   for (const a of ontology.actionTypes) {
     if (skipped.has(a.apiName)) continue;
     const props = a.parameters?.properties || {};
     const objP = a.objectParameters || {};
-    const listP = a.objectListParameters || {};
     for (const [k, s] of Object.entries(props)) {
       if (s?.type === 'object' && s?.properties?.id && s?.properties?.type?.enum?.length === 1) {
         assert.ok(objP[k], `${a.apiName}.${k} missing from objectParameters`);
-      }
-      if (s?.type === 'array' && s?.items?.type === 'object' && s?.items?.properties?.id && s?.items?.properties?.type?.enum?.length === 1) {
-        assert.ok(listP[k], `${a.apiName}.${k} missing from objectListParameters`);
       }
     }
   }

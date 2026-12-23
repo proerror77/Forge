@@ -173,26 +173,15 @@ function enrichActionObjectParameters(actions, validObjectTypes) {
     const props = action.parameters?.properties;
     if (!props || typeof props !== 'object') continue;
     const objParams = { ...(action.objectParameters ?? {}) };
-    const listParams = { ...(action.objectListParameters ?? {}) };
     let changedObj = false;
-    let changedList = false;
     for (const [paramName, schema] of Object.entries(props)) {
       const singleTypes = schema?.type === 'object' && schema?.properties?.id ? schema?.properties?.type?.enum : null;
       if (Array.isArray(singleTypes) && singleTypes.length === 1 && validObjectTypes.has(singleTypes[0]) && !objParams[paramName]) {
         objParams[paramName] = singleTypes[0];
         changedObj = true;
       }
-      const listTypes =
-        schema?.type === 'array' && schema?.items?.type === 'object' && schema?.items?.properties?.id
-          ? schema?.items?.properties?.type?.enum
-          : null;
-      if (Array.isArray(listTypes) && listTypes.length === 1 && validObjectTypes.has(listTypes[0]) && !listParams[paramName]) {
-        listParams[paramName] = listTypes[0];
-        changedList = true;
-      }
     }
     if (changedObj) action.objectParameters = objParams;
-    if (changedList) action.objectListParameters = listParams;
   }
 }
 
