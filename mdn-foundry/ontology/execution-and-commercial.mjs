@@ -11453,6 +11453,21 @@ export const decisionMachinery = {
       "action": "RecordDecision"
     },
     {
+      "from": null,
+      "to": "pending",
+      "action": "TriageBlockedCommitment"
+    },
+    {
+      "from": null,
+      "to": "pending",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": null,
+      "to": "pending",
+      "action": "ProposeGrowthHypothesis"
+    },
+    {
       "from": "pending",
       "to": "decided",
       "action": "ResolveDecision",
@@ -11603,6 +11618,22 @@ export const scheduleEventMachinery = {
     {
       "from": "confirmed",
       "to": "synced"
+    },
+    {
+      "from": "tentative",
+      "to": "synced",
+      "action": "RecordScheduleObservation",
+      "execution": {
+        "subject": "scheduleEvent"
+      }
+    },
+    {
+      "from": "confirmed",
+      "to": "synced",
+      "action": "RecordScheduleObservation",
+      "execution": {
+        "subject": "scheduleEvent"
+      }
     },
     {
       "from": "tentative",
@@ -11775,6 +11806,36 @@ export const externalDispatchMachinery = {
       "from": null,
       "to": "pending_approval",
       "action": "StageExternalDispatch"
+    },
+    {
+      "from": null,
+      "to": "pending_approval",
+      "action": "ProposeOutreachFollowUp"
+    },
+    {
+      "from": null,
+      "to": "pending_approval",
+      "action": "ProposeTailoredSalesCollateral"
+    },
+    {
+      "from": null,
+      "to": "pending_approval",
+      "action": "ProposePostMeetingFollowThrough"
+    },
+    {
+      "from": null,
+      "to": "pending_approval",
+      "action": "ProposeExternalDistribution"
+    },
+    {
+      "from": null,
+      "to": "pending_approval",
+      "action": "RequestScheduleEventReschedule"
+    },
+    {
+      "from": null,
+      "to": "queued",
+      "action": "RequestScheduleEventReschedule"
     },
     {
       "from": "draft",
@@ -12173,6 +12234,8 @@ export const workItemMachinery = {
     ...WORK_ITEM_OPEN_STATUSES.map(to => ({ from: null, to, action: "RecordWorkItem" })),
     { from: null, to: "done", action: "RecordWorkItem" },
     { from: null, to: "todo", action: "ProposeCommunicationIntakeConsultation" },
+    { from: null, to: "in_progress", action: "TriageBlockedCommitment" },
+    { from: null, to: "todo", action: "RunOpportunityQualificationPlaybook" },
     ...WORK_ITEM_OPEN_STATUSES.flatMap(from =>
       WORK_ITEM_ALL_STATUSES.map(to => ({
         from,
@@ -12186,6 +12249,11 @@ export const workItemMachinery = {
       to: "done",
       action: "ApplyFeishuTaskCompletion",
       execution: { subject: "workItem" },
+    })),
+    ...WORK_ITEM_OPEN_STATUSES.map(from => ({
+      from,
+      to: "done",
+      action: "ReconcileFeishuTaskCompletionSignal",
     })),
   ],
   "metrics": {
@@ -12215,7 +12283,14 @@ export const dependencyMachinery = {
   "transitions": [
     { "from": null, "to": "active", "action": "RecordDependency" },
     { "from": "active", "to": "resolved", "action": "ResolveDependency", "execution": { "subject": "dependency" } },
-    { "from": "active", "to": "waived", "action": "ResolveDependency", "execution": { "subject": "dependency" } }
+    { "from": "active", "to": "waived", "action": "ResolveDependency", "execution": { "subject": "dependency" } },
+    { "from": null, "to": "active", "action": "HandleSeoIndexRegression" },
+    { "from": "active", "to": "active", "action": "HandleSeoIndexRegression" },
+    { "from": "resolved", "to": "active", "action": "HandleSeoIndexRegression" },
+    { "from": "active", "to": "resolved", "action": "HandleSeoIndexRegression" },
+    { "from": null, "to": "active", "action": "HandleSeoPipelineAuthStale" },
+    { "from": "active", "to": "active", "action": "HandleSeoPipelineAuthStale" },
+    { "from": "resolved", "to": "active", "action": "HandleSeoPipelineAuthStale" }
   ],
   "metrics": {
     "node": {

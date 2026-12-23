@@ -6439,7 +6439,7 @@ export const projectDeliveryStageMachinery = {
     { "name": "cancelled", "terminal": true }
   ],
   "transitions": [
-    ...PROJECT_ACTIVE_STAGES.map(to => ({ from: null, to, action: "RegisterProject" })),
+    ...PROJECT_ALL_STAGES.map(to => ({ from: null, to, action: "RegisterProject" })),
     ...PROJECT_ACTIVE_STAGES.flatMap(from =>
       PROJECT_ALL_STAGES.map(to => ({
         from,
