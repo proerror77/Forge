@@ -63,7 +63,22 @@ export async function verifyPersonalFlightArrivals({
   apply = false,
 } = {}) {
   if (!client) throw new Error('PersonalLife client required');
-  const listed = await client.evaluateFunction('ListEvents', { includeCancelled: false });
+  const invokeFunction =
+    typeof client.evaluateFunction === 'function'
+      ? (name, input) => client.evaluateFunction(name, input)
+      : typeof client.fn === 'function'
+        ? (name, input) => client.fn(name, input)
+        : null;
+  const invokeAction =
+    typeof client.applyAction === 'function'
+      ? (name, requestId, input) => client.applyAction(name, requestId, input)
+      : typeof client.action === 'function'
+        ? (name, requestId, input) => client.action(name, requestId, input)
+        : null;
+  if (!invokeFunction || (apply && !invokeAction)) {
+    throw new Error('PersonalLife client must provide evaluateFunction/applyAction or fn/action');
+  }
+  const listed = await invokeFunction('ListEvents', { includeCancelled: false });
   const candidates = selectFlightsDueForVerification(listed?.items ?? [], { nowMs, lookaheadMinutes });
   const results = [];
 
@@ -111,7 +126,7 @@ export async function verifyPersonalFlightArrivals({
             .update(JSON.stringify([item.eventId, item.revision, matched.flightNumber, matched.status, matched.actualArrival ?? matched.estimatedArrival ?? '']))
             .digest('hex')
             .slice(0, 32);
-        await client.applyAction('VerifyFlightArrival', reqKey, payload);
+        await invokeAction('VerifyFlightArrival', reqKey, payload);
       }
 
       results.push({

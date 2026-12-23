@@ -500,6 +500,28 @@ test('P0 #3: VariFlight MCP Streamable HTTP client parses Python-literal respons
   assert.equal(appliedActions[0].input.flightNumber, 'CX369');
   assert.equal(appliedActions[0].input.flightStatus, 'arrived');
   assert.equal(appliedActions[0].input.actualArrivalAt, '2026-12-22T20:50:00+08:00');
+
+  // Also verify compatibility with run-life-automation.mjs createClient ({ fn, action }) interface
+  const autoApplied = [];
+  const automationStyleClient = {
+    async fn(name) {
+      assert.equal(name, 'ListEvents');
+      return { items: dueEvents };
+    },
+    async action(name, requestId, input) {
+      autoApplied.push({ name, requestId, input });
+      return { result: { type: 'Event', id: input.event.id } };
+    },
+  };
+  const autoSummary = await verifyPersonalFlightArrivals({
+    client: automationStyleClient,
+    apply: true,
+    nowMs: Date.parse('2026-12-22T21:15:00+08:00'),
+    fetchFlightStatus: lookup => fetchVariFlightStatus(lookup, { endpoint, apiKey: 'vf_test_key_12345678' }),
+  });
+  assert.equal(autoSummary.status, 'ok');
+  assert.equal(autoSummary.verifiedCompletedCount, 1);
+  assert.equal(autoApplied.length, 1);
 });
 
 test('P0 #4: CorrectEventFlight rebinds terminal completed CX377 -> CX369 preserving Event ID, original Evidence, revision, and Feishu outbound writeback', async () => {
