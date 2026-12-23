@@ -183,7 +183,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'triageState', 'relationshipClass', 'sellerSide', 'actionableSales', 'proposedNextAction',
       ]),
       ...owned(MDN_OWNED, [
-        'triageOutcome', 'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
+        'triageOutcome', 'resultObjectType', 'resultObjectId', 'aipConsultationStatus', 'aipRecommendedDisposition', 'aipConsultationSummary',
         'aipConfidence', 'aipModel', 'recordedAt', 'updatedAt', 'lastMlComputeInvocationId',
         'mlPriorityScore', 'mlCalibratedProbability', 'mlRecommendedTriageLane', 'mlModelArtifactDigest',
         'mlScoredAt',
@@ -777,6 +777,9 @@ function updateProjectDimensions({
 }
 
 function recordCommitment({ project, criterion, scopeEvidence, ownerPerson, recipientOrg, ...fields }, context) {
+  if (fields.confirmationState === 'provisional') {
+    throw new Error('未确认请求（confirmationState=provisional）不可直接记为正式 Commitment，请改记为 WorkItem 或升级 Decision Hub');
+  }
   const commitment = ref('Commitment', fields.id);
   const standard = ref('AcceptanceCriterion', fields.id);
   return context.edit(commitment, async graph => {
@@ -1342,12 +1345,12 @@ function triageCommunicationIntake({ intake }, context) {
       }, context, 'TriageCommunicationIntake');
     };
 
-    // Case A: archived_noise (v0.8.7 Calibrated Zero-Noise Triage Gate)
+    // Case A: archived_noise (v0.9.1 Calibrated Zero-Noise Triage Gate)
     const SYSTEM_NOISE_TEXT_RE =
       /首次登录|Passkey|验证码|verification\s*code|one-time\s*password|security\s*alert|登录提醒|密码重置|reset\s*your\s*password|no-?reply|unsubscribe|退订/i;
     const COLLECTOR_NOISE_GUARD_RE = /预升级零噪音门禁|降级为\s*archived_noise|L1\s*零噪音/i;
     const BUSINESS_ACTION_CUE_RE =
-      /再出一份|仔细看|一页简历|创始人介绍|企业微信|企微|商业计划书|\bBP\b|估值|出让|产品介绍|公司介绍|能力介绍|方案|报价|试点|\bSOW\b|合同|对接|约时间|当面沟通|碰一次|碰面|拉会|约一下|下周.*约|一起吃个饭/i;
+      /再出一份|仔细看|一页简历|创始人介绍|企业微信|企微|商业计划书|\bBP\b|\bPPT\b|\bdeck\b|公司\s*Profile|Profile|估值|出让|产品介绍|公司介绍|能力介绍|项目进展|推进|立项|推广|方案|报价|试点|\bSOW\b|合同|对接|约时间|约见|当面沟通|元旦后|碰一次|碰面|拉会|约一下|下周.*约|一起吃个饭/i;
     const intakeCombinedText = `${p.name ?? ''} ${p.topicSummary ?? ''} ${p.peerLabel ?? ''}`;
     const explicitCollectorNoise = COLLECTOR_NOISE_GUARD_RE.test(String(p.triageReason ?? ''));
     const isNonBusinessClass = ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass);
@@ -1355,16 +1358,16 @@ function triageCommunicationIntake({ intake }, context) {
       Boolean(p.collateralIntent && p.collateralIntent !== 'none') && !isNonBusinessClass && !explicitCollectorNoise;
     const hasBusinessActionCue =
       !isNonBusinessClass && !explicitCollectorNoise && BUSINESS_ACTION_CUE_RE.test(intakeCombinedText);
-    const isRealtimeUnclassifiedBusiness =
-      p.sourceSystem === 'feishu_realtime_bridge' &&
+    const isUnclassifiedBusinessAction =
+      ['feishu_realtime_bridge', 'feishu_im', 'feishu_mail', 'gmail', 'wechat'].includes(p.sourceSystem || p.channel) &&
       p.relationshipClass === 'unknown' &&
       !SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) &&
-      hasBusinessActionCue;
+      (hasBusinessActionCue || hasCollateralCue);
     const isChurnedOrg = matchedOrg?.properties.customerStatus === 'churned';
     const isSystemOrUnknownNoise =
       SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) ||
       explicitCollectorNoise ||
-      (p.relationshipClass === 'unknown' && !p.actionableSales && !isRealtimeUnclassifiedBusiness) ||
+      (p.relationshipClass === 'unknown' && !p.actionableSales && !isUnclassifiedBusinessAction) ||
       (['existing_client', 'lead'].includes(p.relationshipClass) &&
         !p.actionableSales &&
         !matchedOpp &&
@@ -1381,9 +1384,10 @@ function triageCommunicationIntake({ intake }, context) {
     if (isNoise) {
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'archived_noise',
+        resultObjectType: 'none',
         triageOutcome: isSystemOrUnknownNoise
-          ? 'v0.8.7 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
-          : '自动归档非商务/非卖方/已流失噪音信号',
+          ? '[回执:archived_noise] v0.9.1 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
+          : '[回执:archived_noise] 自动归档非商务/非卖方/已流失噪音信号',
       }));
       return;
     }
@@ -1441,6 +1445,7 @@ function triageCommunicationIntake({ intake }, context) {
         await link(graph, 'CommunicationIntakeEvidence', intake, evidence);
       }
 
+      let emittedColId = null;
       // P2 Auto-Trigger: if customer communication explicitly requests intro/Pitch Deck/proposal, create SalesCollateralRequest
       if (p.collateralIntent && p.collateralIntent !== 'none') {
         const reqKindMap = {
@@ -1451,6 +1456,7 @@ function triageCommunicationIntake({ intake }, context) {
         };
         const collateralKind = reqKindMap[p.collateralIntent] || 'pitch_deck';
         const colId = 'colreq-' + salesKey([intake.id, collateralKind]).slice(0, 20);
+        emittedColId = colId;
         const colRef = ref('SalesCollateralRequest', colId);
         const [existingCol] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: colId } });
         if (!existingCol) {
@@ -1482,9 +1488,11 @@ function triageCommunicationIntake({ intake }, context) {
       await syncOutreachThreadIfApplicable();
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'signal_submitted',
-        triageOutcome: p.collateralIntent && p.collateralIntent !== 'none'
-          ? '已自动生成商务信号并触发定制销售物料/Pitch Deck 需求单'
-          : '已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机',
+        resultObjectType: emittedColId ? 'SalesCollateralRequest' : 'Evidence',
+        resultObjectId: emittedColId || evId,
+        triageOutcome: emittedColId
+          ? `[回执:Evidence:${evId},SalesCollateralRequest:${emittedColId}] 已自动生成商务信号并触发定制销售物料/Pitch Deck 需求单`
+          : `[回执:Evidence:${evId}] 已自动生成待处理商务信号并移交 ProcessCrmSalesSignal 推进商机`,
       }));
       if (p.lastMlComputeInvocationId) {
         enqueueMlComputeOutcomeEffect(context, {
@@ -1550,7 +1558,9 @@ function triageCommunicationIntake({ intake }, context) {
     await syncOutreachThreadIfApplicable();
     await graph.edit(intake, row.revision, withUpdatedAt({
       triageState: 'decision_escalated',
-      triageOutcome: '需人工会诊确认，已自动升级为待决事项（Decision）',
+      resultObjectType: 'Decision',
+      resultObjectId: decId,
+      triageOutcome: `[回执:Decision:${decId}] 需人工会诊确认，已自动升级为待决事项（Decision）`,
       aipConsultationStatus: 'pending',
     }));
   });
@@ -1562,6 +1572,7 @@ const AIP_DISPOSITIONS = new Set([
   'keep_decision_pending',
   'escalate_delivery_issue',
   'create_work_item',
+  'create_commitment',
   'request_collateral',
   'schedule_tentative',
 ]);
@@ -1652,6 +1663,12 @@ function proposeCommunicationIntakeConsultation({
   scheduleTitle,
   scheduleStartAt,
   scheduleEndAt,
+  commitmentConfirmed,
+  commitmentTitle,
+  commitmentDeliverable,
+  commitmentDueAt,
+  commitmentCriterion,
+  commitmentProject,
 }, context) {
   return context.edit(intake, async graph => {
     const row = await graph.read(intake);
@@ -1666,7 +1683,7 @@ function proposeCommunicationIntakeConsultation({
     if (cleanSummary.length < 12) {
       throw new Error('AIP 会诊结论摘要过短（至少 12 个字符）');
     }
-    for (const candidateText of [cleanSummary, proposedNextAction, workItemTitle, workItemDueCondition, collateralTitle, scheduleTitle]) {
+    for (const candidateText of [cleanSummary, proposedNextAction, workItemTitle, workItemDueCondition, collateralTitle, scheduleTitle, commitmentTitle, commitmentDeliverable, commitmentCriterion]) {
       if (hasSensitivePiiLeak(candidateText ?? '')) {
         throw new Error('AIP 会诊内容包含未脱敏敏感信息（手机号/邮箱/证件号/密钥），已拒绝写入');
       }
@@ -1712,6 +1729,8 @@ function proposeCommunicationIntakeConsultation({
     });
     const aipConfig = resolveAipDriverConfig();
     const effectiveNextAction = proposedNextAction?.trim() || p.proposedNextAction;
+    let resultObjectType = 'none';
+    let resultObjectId = null;
 
     if (recommendedDisposition === 'submit_sales_signal') {
       if (!effectiveOrg) {
@@ -1728,6 +1747,8 @@ function proposeCommunicationIntakeConsultation({
       }
 
       const evId = 'ev-sales-' + salesKey([p.channel, p.sourceId, effectiveOrg.ref.id, p.projectKey]);
+      resultObjectType = 'Evidence';
+      resultObjectId = evId;
       const evidence = ref('Evidence', evId);
       const effectiveTargetRev =
         effectiveOpp && effectiveNextAction ? effectiveOpp.revision : p.targetOpportunityRevision;
@@ -1775,6 +1796,8 @@ function proposeCommunicationIntakeConsultation({
       if (!targetProject) throw new Error(`关联执行项目不存在: ${targetProjectId}`);
       const wiTitle = String(workItemTitle ?? '').trim() || `[沟通待办] ${p.peerLabel}：${cleanSummary}`.slice(0, 200);
       const wiId = 'wi-intake-' + salesKey([intake.id]).slice(0, 20);
+      resultObjectType = 'WorkItem';
+      resultObjectId = wiId;
       const wiRef = ref('WorkItem', wiId);
       const [existingWi] = await graph.queryAll({ type: 'WorkItem', where: { id: wiId } });
       if (!existingWi) {
@@ -1795,6 +1818,66 @@ function proposeCommunicationIntakeConsultation({
           { type: 'WorkItemOwnerPerson', from: wiRef, to: ownerPerson.ref },
         ]);
       }
+    } else if (recommendedDisposition === 'create_commitment') {
+      if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
+      if (commitmentConfirmed !== true) {
+        throw new Error('未确认请求不可直接转为正式 Commitment（须明确 commitmentConfirmed=true）；未确认诉求请改用 create_work_item 或保留在 Decision Hub');
+      }
+      const UNCONFIRMED_COMMITMENT_CUE_RE = /待确认|暂定|暫定|可能|问一下|是否可以|看下能否|要不要|未确认|未经确认/u;
+      if (UNCONFIRMED_COMMITMENT_CUE_RE.test(`${commitmentTitle ?? ''} ${commitmentDeliverable ?? ''} ${cleanSummary}`)) {
+        throw new Error('会诊摘要或承诺内容包含未确认/暂定措辞，禁止创建正式 Commitment，请改用 create_work_item 或 schedule_tentative');
+      }
+      if (!effectiveOrg || !['client', 'prospect', 'mixed'].includes(effectiveOrg.properties.orgRole) || effectiveOrg.properties.customerStatus === 'churned') {
+        throw new Error('create_commitment 必须关联有效的非流失客户/潜在客户 Organization');
+      }
+      const cleanComTitle = String(commitmentTitle ?? '').trim();
+      const cleanCriterion = String(commitmentCriterion ?? '').trim();
+      if (!cleanComTitle || !cleanCriterion) {
+        throw new Error('create_commitment 必须提供明确的 commitmentTitle 与 commitmentCriterion 验收标准');
+      }
+      const targetProjectId = commitmentProject?.id ?? workItemProject?.id ?? 'proj-company-operations';
+      const [targetProject] = await graph.queryAll({ type: 'Project', where: { id: targetProjectId } });
+      if (!targetProject) throw new Error(`关联执行项目不存在: ${targetProjectId}`);
+      const comId = 'com-intake-' + salesKey([intake.id]).slice(0, 20);
+      resultObjectType = 'Commitment';
+      resultObjectId = comId;
+      const comRef = ref('Commitment', comId);
+      const [existingCom] = await graph.queryAll({ type: 'Commitment', where: { id: comId } });
+      if (!existingCom) {
+        const stdRef = ref('AcceptanceCriterion', comId);
+        const scopeEv = buildEvidenceItem('scope:' + comId, '沟通确认承诺来源', 'confirmed_scope', {
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          notes: (`[已确认承诺] ${cleanSummary}`).slice(0, 2000),
+          confirmationState: 'confirmed',
+        });
+        await createBatch(graph, [
+          {
+            ref: comRef,
+            properties: withCreateTimestamps({
+              id: comId,
+              name: cleanComTitle.slice(0, 500),
+              deliverable: (String(commitmentDeliverable ?? '').trim() || cleanSummary).slice(0, 2000),
+              dueAt: commitmentDueAt,
+              state: 'open',
+              sourceSystem: p.channel,
+              sourceId: p.sourceId,
+              occurredAt: p.occurredAt,
+              confirmationState: 'confirmed',
+            }),
+          },
+          { ref: stdRef, properties: { id: stdRef.id, name: '约定验收标准', requirement: cleanCriterion.slice(0, 1000) } },
+          scopeEv,
+        ]);
+        await linkBatch(graph, [
+          { type: 'CommitmentProject', from: comRef, to: targetProject.ref },
+          { type: 'CriterionCommitment', from: stdRef, to: comRef },
+          { type: 'CommitmentScopeEvidence', from: comRef, to: scopeEv.ref },
+          { type: 'CommitmentOwnerPerson', from: comRef, to: ownerPerson.ref },
+          { type: 'CommitmentRecipientOrg', from: comRef, to: effectiveOrg.ref },
+        ]);
+      }
     } else if (recommendedDisposition === 'request_collateral') {
       if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
       const fallbackKindMap = {
@@ -1808,6 +1891,8 @@ function proposeCommunicationIntakeConsultation({
         throw new Error(`不支持的销售物料类型: ${resolvedKind}`);
       }
       const colId = 'colreq-intake-' + salesKey([intake.id, resolvedKind]).slice(0, 20);
+      resultObjectType = 'SalesCollateralRequest';
+      resultObjectId = colId;
       const colRef = ref('SalesCollateralRequest', colId);
       const [existingCol] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: colId } });
       if (!existingCol) {
@@ -1850,6 +1935,8 @@ function proposeCommunicationIntakeConsultation({
         agendaSummary: cleanSummary,
       });
       const schedId = 'sched-intake-' + salesKey([intake.id]).slice(0, 20);
+      resultObjectType = 'ScheduleEvent';
+      resultObjectId = schedId;
       const schedRef = ref('ScheduleEvent', schedId);
       const [existingSched] = await graph.queryAll({ type: 'ScheduleEvent', where: { id: schedId } });
       if (!existingSched) {
@@ -1886,14 +1973,19 @@ function proposeCommunicationIntakeConsultation({
     const nextTriageState =
       recommendedDisposition === 'archive_noise'
         ? 'archived_noise'
-        : ['submit_sales_signal', 'create_work_item', 'request_collateral', 'schedule_tentative'].includes(recommendedDisposition)
+        : ['submit_sales_signal', 'create_work_item', 'create_commitment', 'request_collateral', 'schedule_tentative'].includes(recommendedDisposition)
           ? 'signal_submitted'
           : 'decision_escalated';
 
     // Annotate or close linked pending Decision cleanly (keeping DecisionStatusLog intact)
     const [escalatedDec] = await graph.follow(intake, 'escalatedDecision');
+    if (resultObjectType === 'none' && nextTriageState === 'decision_escalated' && escalatedDec) {
+      resultObjectType = 'Decision';
+      resultObjectId = escalatedDec.ref.id;
+    }
+    const receiptTag = resultObjectId ? `[回执:${resultObjectType}:${resultObjectId}] ` : `[回执:${recommendedDisposition}] `;
     if (escalatedDec && escalatedDec.properties.status === 'pending') {
-      const aipNote = `[AIP ${aipConfig.model} 会诊=${recommendedDisposition}, 置信度=${Math.round(aipConfidence)}%] ${cleanSummary}`;
+      const aipNote = `[AIP ${aipConfig.model} 会诊=${recommendedDisposition}, 置信度=${Math.round(aipConfidence)}%] ${receiptTag}${cleanSummary}`;
       const existingOpts = escalatedDec.properties.optionsSummary ?? '';
       const mergedOpts = existingOpts.includes('[AIP ')
         ? existingOpts.replace(/\[AIP [^\n]+$/, aipNote)
@@ -1906,7 +1998,7 @@ function proposeCommunicationIntakeConsultation({
         const ts = nowIso(context);
         await graph.edit(escalatedDec.ref, escalatedDec.revision, withUpdatedAt({
           status: 'decided',
-          decisionOutcome: (`[会诊结案·${recommendedDisposition}] ${cleanSummary}`).slice(0, 2000),
+          decisionOutcome: (`[会诊结案·${recommendedDisposition}] ${receiptTag}${cleanSummary}`).slice(0, 2000),
           rationale: aipNote.slice(0, 2000),
           decidedAt: ts,
           decidedBy: actorId(context),
@@ -1927,7 +2019,9 @@ function proposeCommunicationIntakeConsultation({
       aipConfidence: Math.round(aipConfidence * 10) / 10,
       aipModel: aipConfig.model,
       proposedNextAction: effectiveNextAction,
-      triageOutcome: ('[AIP 会诊提案] ' + recommendedDisposition + '：' + cleanSummary).slice(0, 2000),
+      resultObjectType,
+      ...(resultObjectId ? { resultObjectId } : {}),
+      triageOutcome: (receiptTag + '[AIP 会诊提案] ' + recommendedDisposition + '：' + cleanSummary).slice(0, 2000),
     }));
   });
 }
@@ -3424,13 +3518,19 @@ async function validateCommunicationIntakeConsultation({ intake }, { objects }) 
     if (!wi) {
       return { ...base, valid: false, reason: 'create_work_item 建议必须已生成对应的 wi-intake-* 执行工作项' };
     }
+  } else if (p.aipRecommendedDisposition === 'create_commitment') {
+    const comId = 'com-intake-' + salesKey([intake.id]).slice(0, 20);
+    const [com] = await objects.queryAll({ type: 'Commitment', where: { id: comId } }).catch(() => []);
+    if (!com || com.properties?.confirmationState !== 'confirmed') {
+      return { ...base, valid: false, reason: 'create_commitment 建议必须已生成经确认的 com-intake-* Commitment（未确认请求不可建承诺）' };
+    }
   } else if (p.aipRecommendedDisposition === 'request_collateral') {
     if (!colReq) {
       return { ...base, valid: false, reason: 'request_collateral 建议必须已生成关联的 SalesCollateralRequest' };
     }
   } else if (p.aipRecommendedDisposition === 'schedule_tentative') {
-    if (!schedEv || schedEv.properties?.status !== 'tentative') {
-      return { ...base, valid: false, reason: 'schedule_tentative 建议必须已生成关联的待确认 ScheduleEvent(tentative)' };
+    if (!schedEv || schedEv.properties?.status !== 'tentative' || schedEv.properties?.confirmationState !== 'provisional') {
+      return { ...base, valid: false, reason: 'schedule_tentative 建议必须已生成关联的待确认 ScheduleEvent(tentative/provisional)' };
     }
   }
   return { ...base, valid: true, reason: null };
@@ -3617,7 +3717,8 @@ function recordScheduleObservation({ scheduleEvent, expectedRevision, calendar, 
       Object.assign(patch, {
         externalCalendarProvider: 'feishu_primary', externalCalendarId: calendarId,
         externalCalendarEventId: eventId, calendarSyncState: 'synced',
-        ...(row.properties.status === 'confirmed' || row.properties.status === 'tentative' ? { status: 'synced' } : {}),
+        // Tentative/provisional meetings MUST NOT be promoted into formal confirmed/synced client appointments
+        ...(row.properties.status === 'confirmed' ? { status: 'synced' } : {}),
       });
     }
     if (row.revision !== expectedRevision || Object.entries(patch).some(([key, value]) => row.properties[key] !== value)) {
@@ -6933,6 +7034,10 @@ export const AIP_CONSULTATION_SYSTEM_PROMPT = [
   '3. 第二步：结合 ManDoNothing 的真实客户与活跃商机列表做审慎判断：',
   '   - archive_noise：确认是公开技术/开发者交流群、社区互助、广告推销、非我方卖方商务互动，或虽为既有/过往客户组织人员但正文明显仅为日常闲聊、寒暄、口语碎片（无明确业务诉求、无方案/报价/交付故障指向且 opp/delivery 评分极低）时，应果断建议归档噪音，不要仅因对方是老客户人员就机械保留待决制造无效待办；',
   '   - submit_sales_signal：当能明确匹配 organizations 中的真实 client/prospect/mixed 客户组织，且存在可推进的真实商务或售前动作时选用——不仅包括报价、方案、试点、SOW、签约，也包括客户要求在公司简介/官网（ManDoNothing Page）补充行业定制化介绍、专项方案材料（PDF / HTML）、行业案例或实施方法论说明等明确售前物料跟进诉求；选用时必须传入正确的 matchedOrganization（以及对应的 matchedOpportunity 和具体可执行的 proposedNextAction，例如产出某行业专项 PDF/HTML 介绍并同步更新 ManDoNothing 官网内容）；',
+  '   - create_work_item：当线索包含明确的可执行跟进待办（如开通企业微信、审阅资料、跟进 FDE 项目进展）或单方未确认请求时选用，生成可追踪的 wi-intake-* WorkItem；',
+  '   - create_commitment：仅当双方已明确确认交付承诺（commitmentConfirmed=true）且能关联有效非流失客户组织时才可选用；未确认请求绝不可建为 Commitment；',
+  '   - request_collateral：当对方发来模板或明确需要公司简介/产品介绍 PPT/方案资料时选用，生成 SalesCollateralRequest；',
+  '   - schedule_tentative：当沟通中提到暂定会议/待确认约见（如「下周约时间」「1月5日元旦后当面沟通」）时选用，生成 status=tentative、confirmationState=provisional 的待确认日程，绝不记为正式客户约定；',
   '   - escalate_delivery_issue：仅当已建档客户明确报告我方交付系统的故障/报错/验收阻塞时选用；',
   '   - keep_decision_pending：仅当消息存在明确的潜在业务/合作议题或待拍板事项、但上下文尚不足以推进商机阶段、确需负责人人工介入确认时选用；纯日常聊天碎片不选此项。',
   '4. 第三步：调用一次 apply_action，action="ProposeCommunicationIntakeConsultation"，在 input 中传入 intake、recommendedDisposition、consultationSummary（中文简洁结论与依据，至少 20 字，严禁包含手机号/邮箱/身份证/密钥）、aipConfidence（0-100 整数）以及可选的 matchedOrganization / matchedOpportunity / proposedNextAction。',
@@ -7033,7 +7138,7 @@ const FOUNDRY_TOOL_PROTOCOL_ENVELOPES = Object.freeze({
       '2. 第一步：先调用 evaluate_function，function="GetCommunicationIntakeContext"，input={"intake": <用户载荷中的 object>}，读取该沟通线索单及其关联对象、当前所有 CRM 客户组织（organizations）与活跃商机（activeOpportunities）。',
       '3. 第二步：严格遵循下文「MDN-Agents Promoted 业务裁决 SOP」完成判断，并调用一次 apply_action，action="ProposeCommunicationIntakeConsultation"，将裁决结果严格映射到以下 Action 入参（严禁传入未声明字段或值为 null 的可选字段）：',
       '   - intake（必填）：与用户载荷中 object 完全一致的引用对象 {"type":"CommunicationIntake","id":"<线索ID>"}。',
-      '   - recommendedDisposition（必填）：精确四选一 "archive_noise" | "submit_sales_signal" | "keep_decision_pending" | "escalate_delivery_issue"。',
+      '   - recommendedDisposition（必填）：从 "archive_noise" | "submit_sales_signal" | "create_work_item" | "create_commitment" | "request_collateral" | "schedule_tentative" | "keep_decision_pending" | "escalate_delivery_issue" 中精确择一；未确认请求不得选 create_commitment，暂定约见只能选 schedule_tentative。',
       '   - consultationSummary（必填）：中文简洁结论与依据（至少 12 字，遵循下文 SOP 字数控制，严禁包含手机号/邮箱/身份证/密钥）。',
       '   - aipConfidence（必填）：0 到 100 之间的数值。',
       '   - matchedOrganization（可选；仅在匹配到有效组织时传入；无匹配或归档噪音时省略该键，严禁传 null，严禁传 matchedOrganizationId）：对象引用 {"type":"Organization","id":"<组织ID>"}（直接使用上下文 organizations[].ref）。',

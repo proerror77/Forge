@@ -878,7 +878,7 @@ test('reconcileFeishuCalendarReadback (Step B2) skips owned echoes, filters comp
   });
 
   assert.equal(listEventsCalls.length, 1);
-  assert.deepEqual(listEventsCalls[0], { fn: 'ListEvents', input: { includeCancelled: false } });
+  assert.deepEqual(listEventsCalls[0], { fn: 'ListEvents', input: { includeCancelled: true } });
   assert.deepEqual(result, { scheduledOrUpdated: 2, ownedSkipped: 2, boundaryFiltered: 1 });
   assert.equal(stats.calendarReadbackOwnedSkipped, 2);
   assert.equal(stats.eventsScheduledOrUpdated, 2);

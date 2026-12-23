@@ -1,30 +1,82 @@
+const UTC8_AIRPORTS = new Set([
+  'TPE','TSA','PVG','SHA','HKG','MFM','KHH','PEK','PKX','CAN','SZX','CTU','TFU','HGH','NKG','XMN','FOC','SIN','KUL','PER','MNL','DPS',
+]);
+const EN_MONTHS = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+
+function parseSegmentDate(segment, sourceDate, sourceDay) {
+  const cn = segment.match(/^(\d{1,2})\s*月\s*(\d{1,2})\s*日/u);
+  if (cn) {
+    const month = Number(cn[1]), day = Number(cn[2]);
+    return [sourceDate.getUTCFullYear(), sourceDate.getUTCFullYear() + 1]
+      .map(y => new Date(Date.UTC(y, month - 1, day)))
+      .find(t => t.getUTCMonth() + 1 === month && t.getUTCDate() === day && +t >= sourceDay - 86400000 && +t - sourceDay <= 180 * 86400000) ?? null;
+  }
+  const iso = segment.match(/^(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/u);
+  if (iso) {
+    const y = Number(iso[1]), month = Number(iso[2]), day = Number(iso[3]);
+    const t = new Date(Date.UTC(y, month - 1, day));
+    return (t.getUTCFullYear() === y && t.getUTCMonth() + 1 === month && t.getUTCDate() === day && +t >= sourceDay - 86400000 && +t - sourceDay <= 180 * 86400000) ? t : null;
+  }
+  const dmy = segment.match(/^(\d{1,2})\s*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\s*(20\d{2}))?\b/iu);
+  if (dmy) {
+    const day = Number(dmy[1]), month = EN_MONTHS[dmy[2].toLowerCase()];
+    const years = dmy[3] ? [Number(dmy[3])] : [sourceDate.getUTCFullYear(), sourceDate.getUTCFullYear() + 1];
+    return years.map(y => new Date(Date.UTC(y, month - 1, day)))
+      .find(t => t.getUTCMonth() + 1 === month && t.getUTCDate() === day && +t >= sourceDay - 86400000 && +t - sourceDay <= 180 * 86400000) ?? null;
+  }
+  return null;
+}
+
 /** Extract only explicitly labeled, complete flight legs from locally recognized text. */
 export function extractFlightLegs(ocr, sourceTimestamp) {
   const at = new Date(sourceTimestamp);
   if (!Number.isFinite(+at)) return [];
   const sourceDate = new Date(+at + 8 * 3600000);
   const sourceDay = Date.UTC(sourceDate.getUTCFullYear(), sourceDate.getUTCMonth(), sourceDate.getUTCDate());
-  const segments = String(ocr ?? '').normalize('NFKC').split(/(?=\b\d{1,2}\s*月\s*\d{1,2}\s*日)/u);
+  const normalized = String(ocr ?? '').normalize('NFKC');
+  const segments = normalized.split(/(?=(?:\b\d{1,2}\s*月\s*\d{1,2}\s*日|\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}\s*(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b))/iu);
   const legs = [];
   for (const s of segments) {
-    const d = s.match(/^(\d{1,2})\s*月\s*(\d{1,2})\s*日/u);
-    if (!d || !/機票|机票|航班/u.test(s)) continue;
+    const date = parseSegmentDate(s.trim(), sourceDate, sourceDay);
+    if (!date || !/(?:機票|机票|航班|登机|登機|客票|行程单|行程單|flight|boarding|e-?ticket|itinerary|cathay|国泰|國泰)/iu.test(s)) continue;
     const flight = [...new Set((s.match(/\b[A-Z][A-Z0-9]\s*\d{3,4}\b/g) ?? []).map(v => v.replace(/\s/g, '')))];
-    const airports = [...new Set(s.match(/\b[A-Z]{3}\b/g) ?? [])];
+    const airports = [...new Set((s.match(/\b[A-Z]{3}\b/g) ?? []).filter(a => UTC8_AIRPORTS.has(a)))];
     const times = s.match(/\b(?:[01]\d|2[0-3]):[0-5]\d\b/g) ?? [];
     if (flight.length !== 1 || airports.length !== 2 || times.length !== 2 || times[0] >= times[1]) continue;
-    const month = Number(d[1]), day = Number(d[2]);
-    const date = [sourceDate.getUTCFullYear(), sourceDate.getUTCFullYear() + 1]
-      .map(y => new Date(Date.UTC(y, month - 1, day)))
-      .find(t => t.getUTCMonth() + 1 === month && t.getUTCDate() === day && +t >= sourceDay && +t - sourceDay <= 180 * 86400000);
-    if (!date) continue;
-    // Supported only for airport pairs sharing UTC+8; no inference for other routes.
-    if (!airports.every(a => ['TPE','TSA','PVG','SHA','HKG','MFM','KHH','PEK','PKX','CAN','SZX','CTU','TFU','HGH','NKG','XMN','FOC'].includes(a))) continue;
     const iso = date.toISOString().slice(0, 10);
     legs.push({ flight: flight[0], from: airports[0], to: airports[1],
       startAt: iso + 'T' + times[0] + ':00+08:00', endAt: iso + 'T' + times[1] + ':00+08:00' });
   }
   return legs;
+}
+
+/** Extract explicit flight rebooking intent (e.g. CX377 -> CX369) anchored to sourceTimestamp. */
+export function extractFlightRebooking(text, sourceTimestamp) {
+  const value = String(text ?? '').normalize('NFKC').trim();
+  const at = new Date(sourceTimestamp);
+  if (!value || !Number.isFinite(+at)) return null;
+  if (!/(?:改签|改簽|改乘|换乘|換乘|改成|改為|改为|rebook(?:ed)?)/iu.test(value)) return null;
+  if (/[?？]|可能|暂定|暫定|打算|要不要|考虑|考慮/u.test(value)) return null;
+  const codes = [...new Set((value.match(/\b[A-Z][A-Z0-9]\s*\d{3,4}\b/g) ?? []).map(v => v.replace(/\s/g, '')))];
+  if (codes.length === 0 || codes.length > 2) return null;
+  const [fromFlight, toFlight] = codes.length === 2 ? codes : [null, codes[0]];
+  const sourceDate = new Date(+at + 8 * 3600000).toISOString().slice(0, 10);
+  const isoDate = value.match(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  const cnDate = value.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/u);
+  const departureDate = isoDate
+    ? `${isoDate[1]}-${isoDate[2].padStart(2, '0')}-${isoDate[3].padStart(2, '0')}`
+    : cnDate
+      ? `${sourceDate.slice(0, 4)}-${cnDate[1].padStart(2, '0')}-${cnDate[2].padStart(2, '0')}`
+      : sourceDate;
+  return {
+    operation: 'rebind_flight',
+    previousFlightNumber: fromFlight,
+    newFlightNumber: toFlight,
+    departureDate,
+    observedAt: at.toISOString(),
+  };
 }
 
 export function classifyFlightEvidence(leg, adjacentText, channel = 'wechat') {

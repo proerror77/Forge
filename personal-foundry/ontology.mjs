@@ -402,6 +402,18 @@ export const agentProfiles = [
         text: '日程冲突检测仅依据 Event.window 实际时间窗口，不得将 Task.dueAt 截止期限当作占用时段。',
       },
       {
+        action: 'ScheduleEvent',
+        text: '创建或回放活动时必须传入稳定 sourceMessageId 与原始消息时间 sourceOccurredAt，并严格基于原消息时间解析「明天/下周」等相对日期；同一消息回放更新同一 Event，绝不复活已 completed/cancelled 行程。',
+      },
+      {
+        action: 'VerifyFlightArrival',
+        text: '航班类活动不得仅凭计划到达时间自动结案，必须通过 VerifyFlightArrival 匹配实际承运班次与权威抵达证据（ATA）后才转为 completed。',
+      },
+      {
+        action: 'CorrectEventFlight',
+        text: '发现改签或错误结案航班（包括已 completed 的 Event）时，必须通过 CorrectEventFlight 在同一 Event ID 上原地纠正改绑并保留原始证据与飞书回写，严禁用新建行程绕过。',
+      },
+      {
         action: 'CancelEvent',
         text: '取消活动仅影响通过 TaskPreparesEvent 绑定在该活动上的准备任务，不得误取消同次沟通中的独立承诺。',
       },
@@ -575,6 +587,8 @@ export const evidenceMachinery = {
   transitions: [
     { from: null, to: 'active' },
     { from: null, to: 'active', action: 'FulfillCommitment' },
+    { from: null, to: 'active', action: 'VerifyFlightArrival' },
+    { from: null, to: 'active', action: 'CorrectEventFlight' },
     { from: 'active', to: 'retracted', action: 'RetractEvidence', execution: { subject: 'evidence' } },
     { from: 'active', to: 'superseded', action: 'RetractEvidence', execution: { subject: 'evidence' } },
   ],
@@ -636,7 +650,7 @@ export const personRecordMachinery = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.8.0',
+  version: '1.8.1',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,

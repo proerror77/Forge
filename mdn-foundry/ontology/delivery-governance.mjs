@@ -6401,6 +6401,11 @@ export const commitmentMachinery = {
       "action": "RecordCommitment"
     },
     {
+      "from": null,
+      "to": "open",
+      "action": "ProposeCommunicationIntakeConsultation"
+    },
+    {
       "from": "open",
       "to": "in_review",
       "action": "SubmitDeliverable",

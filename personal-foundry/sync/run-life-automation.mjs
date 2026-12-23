@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import { scanEventClock } from './event-clock.mjs';
+import { verifyPersonalFlightArrivals } from './verify-flight-arrivals.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
@@ -24,6 +25,7 @@ const VALID_JOBS = new Set([
   'process-alerts',
   'lifecycle-sweep',
   'event-clock',
+  'flight-verify',
   'meeting-reminder',
   'subs-alert',
   'morning-brief',
@@ -1364,6 +1366,14 @@ export async function runLifeAutomation(opts) {
   if (opts.job === 'event-clock') {
     const report = await scanEventClock(personalClient, { apply: opts.mode === 'apply', now: nowDate.getTime() });
     return { status: 'ok', job: opts.job, mode: opts.mode, ...report };
+  }
+  if (opts.job === 'flight-verify') {
+    const report = await verifyPersonalFlightArrivals({
+      client: personalClient,
+      nowMs: nowDate.getTime(),
+      apply: opts.mode === 'apply',
+    });
+    return { job: opts.job, mode: opts.mode, ...report };
   }
 
   const companyToken = resolveToken(opts.companyHomeDir, opts.companyToken, 'MDN_OPERATOR_TOKEN');
