@@ -49,8 +49,9 @@ export function supportedUpgrade(previous, version) {
     (previous === '1.6.3' && version === '1.7.0') ||
     (previous === '1.7.0' && version === '1.8.0') ||
     (previous === '1.8.0' && version === '1.8.1') ||
-    (previous === '1.8.1' && version === '1.8.2'), 'Unsupported PersonalLife upgrade');
-  const patch = version === '1.6.1' || version === '1.6.2' || version === '1.6.3';
+    (previous === '1.8.1' && version === '1.8.2') ||
+    (previous === '1.8.2' && version === '1.8.3'), 'Unsupported PersonalLife upgrade');
+  const patch = version === '1.6.1' || version === '1.6.2' || version === '1.6.3' || version === '1.8.3';
   const scoped = patch || version === '1.7.0' || version === '1.8.0' || version === '1.8.1' || version === '1.8.2';
   return {
     previous, version, patch, scoped,

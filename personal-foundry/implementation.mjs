@@ -2947,9 +2947,16 @@ function verifyProjectionTarget(operation, args, event, task, connector) {
     }
     if (operation === 'calendar_delete') {
       if (p.status !== 'cancelled') throw new PersonalSourceDrift();
-    } else if (p.status !== 'confirmed' || p.timeStatus !== 'confirmed' || p.title !== args.summary ||
-               p.window?.startAt !== args.startAt || p.window?.endAt !== args.endAt ||
-               (p.notes?.trim() ? p.notes : undefined) !== args.description) throw new PersonalSourceDrift();
+    } else if (
+      (operation === 'calendar_update'
+        ? !['confirmed', 'completed'].includes(p.status)
+        : p.status !== 'confirmed') ||
+      p.timeStatus !== 'confirmed' ||
+      p.title !== args.summary ||
+      p.window?.startAt !== args.startAt ||
+      p.window?.endAt !== args.endAt ||
+      (p.notes?.trim() ? p.notes : undefined) !== args.description
+    ) throw new PersonalSourceDrift();
   }
   if (operation === 'task_create') {
     const p = task?.properties;
