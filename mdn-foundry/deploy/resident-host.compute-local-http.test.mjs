@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildGatewayHostAppOptions } from './resident-host.mjs';
+import { attachLocalHttpComputeRuntime, buildGatewayHostAppOptions } from './resident-host.mjs';
 
 function makePerOntologyDb() {
   return {
@@ -233,4 +233,89 @@ test('buildGatewayHostAppOptions overrides baseConn.allowLocalHttp=false and sup
       allowLocalHttp: true,
     },
   });
+});
+
+test('buildGatewayHostAppOptions forwards workflowLlmDriver when supplied and omits it when null/undefined', () => {
+  const driver = { provider: 'deepseek', model: 'deepseek-chat', supportedModels: () => [] };
+  const onlyDriver = buildGatewayHostAppOptions({
+    env: {},
+    config: {},
+    workflowLlmDriver: driver,
+  });
+  assert.deepEqual(onlyDriver, { workflowLlmDriver: driver });
+
+  const withNullDriver = buildGatewayHostAppOptions({
+    env: {},
+    config: {},
+    workflowLlmDriver: null,
+  });
+  assert.equal(withNullDriver, undefined);
+
+  const combined = buildGatewayHostAppOptions({
+    hostOntologyRuntimeIds: { MDNCompany: 'rt-mdn' },
+    db: makePerOntologyDb(),
+    env: { MDN_COMPUTE_ALLOW_LOCAL_HTTP: '1' },
+    config: {},
+    workflowLlmDriver: driver,
+  });
+  assert.equal(combined.workflowLlmDriver, driver);
+  assert.deepEqual(combined.ontologyRuntimeIds, { MDNCompany: 'rt-mdn' });
+  assert.deepEqual(combined.dataConnections, { allowLocalHttp: true });
+});
+
+test('attachLocalHttpComputeRuntime stays fail-closed by default and wires ComputeRegistry when explicitly enabled', () => {
+  const runtimeDb = { id: 'db-handle' };
+  const attached = [];
+  const constructed = [];
+  const providerResilience = { id: 'resilience' };
+  const secretsObj = { id: 'secrets' };
+  const egressObj = { id: 'egress' };
+
+  class FakeComputeRegistry {
+    constructor(db, opts) {
+      this.db = db;
+      this.opts = opts;
+      constructed.push({ db, opts });
+    }
+  }
+
+  const caps = {
+    functions: {
+      providerResilience,
+      attachRuntime(payload) {
+        attached.push(payload);
+      },
+    },
+  };
+
+  // Fail-closed when allowLocalHttp is false
+  const skipped = attachLocalHttpComputeRuntime(caps, runtimeDb, {
+    allowLocalHttp: false,
+    env: { TEST_KEY: '1' },
+    computeRegistryModule: { ComputeRegistry: FakeComputeRegistry },
+    componentSecretsModule: { configuredComponentSourceSecrets: () => secretsObj },
+    modelEgressModule: { configuredModelEgress: () => egressObj },
+  });
+  assert.equal(skipped, false);
+  assert.equal(attached.length, 0);
+  assert.equal(constructed.length, 0);
+
+  // Wired cleanly when allowLocalHttp is true
+  const wired = attachLocalHttpComputeRuntime(caps, runtimeDb, {
+    allowLocalHttp: true,
+    env: { TEST_KEY: '1' },
+    computeRegistryModule: { ComputeRegistry: FakeComputeRegistry },
+    componentSecretsModule: { configuredComponentSourceSecrets: env => ({ ...secretsObj, env }) },
+    modelEgressModule: { configuredModelEgress: (db, opts) => ({ ...egressObj, db, opts }) },
+  });
+  assert.equal(wired, true);
+  assert.equal(constructed.length, 1);
+  assert.equal(constructed[0].db, runtimeDb);
+  assert.equal(constructed[0].opts.allowLocalHttp, true);
+  assert.equal(constructed[0].opts.resilience, providerResilience);
+  assert.equal(constructed[0].opts.secrets.id, 'secrets');
+  assert.equal(constructed[0].opts.modelEgress.id, 'egress');
+  assert.equal(attached.length, 1);
+  assert.equal(attached[0].db, runtimeDb);
+  assert.ok(attached[0].computeRegistry instanceof FakeComputeRegistry);
 });

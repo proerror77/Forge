@@ -2577,10 +2577,14 @@ export function buildGatewayHostAppOptions({
   env = process.env,
   config = {},
   configuredDataConnectionOptions = null,
+  workflowLlmDriver = null,
 } = {}) {
   const options = {};
   if (hostOntologyRuntimeIds && typeof db?.runtimeIdForOntology === 'function') {
     options.ontologyRuntimeIds = hostOntologyRuntimeIds;
+  }
+  if (workflowLlmDriver) {
+    options.workflowLlmDriver = workflowLlmDriver;
   }
 
   const allowLocalHttp = isComputeAllowLocalHttpEnabled(env);
@@ -3183,6 +3187,46 @@ export function configureResidentPrimaryPool(db, role) {
   }));
 }
 
+export function attachLocalHttpComputeRuntime(
+  caps,
+  runtimeDb,
+  {
+    allowLocalHttp = false,
+    env = process.env,
+    computeRegistryModule = null,
+    componentSecretsModule = null,
+    modelEgressModule = null,
+  } = {},
+) {
+  if (
+    !allowLocalHttp ||
+    typeof computeRegistryModule?.ComputeRegistry !== 'function' ||
+    typeof caps?.functions?.attachRuntime !== 'function'
+  ) {
+    return false;
+  }
+  const secrets =
+    typeof componentSecretsModule?.configuredComponentSourceSecrets === 'function'
+      ? componentSecretsModule.configuredComponentSourceSecrets(env)
+      : undefined;
+  const resilience = caps.resilience ?? caps.functions.providerResilience;
+  const modelEgress =
+    caps.modelEgress ??
+    (typeof modelEgressModule?.configuredModelEgress === 'function'
+      ? modelEgressModule.configuredModelEgress(runtimeDb, { resilience, env })
+      : undefined);
+  caps.functions.attachRuntime({
+    db: runtimeDb,
+    computeRegistry: new computeRegistryModule.ComputeRegistry(runtimeDb, {
+      secrets,
+      allowLocalHttp: true,
+      resilience,
+      modelEgress,
+    }),
+  });
+  return true;
+}
+
 // startWorker does not forward dataConnections. Use the engine's worker factory
 // and the same isolation, installation checks and shutdown path as startWorker.
 export async function runResidentWorker(installation, {
@@ -3191,6 +3235,7 @@ export async function runResidentWorker(installation, {
 }) {
   const baseConn = installation.model.document.id === 'MDNCompany' && typeof createWorker === 'function'
     ? configuredDataConnectionOptions?.(env) : undefined;
+  const allowLocalHttp = isComputeAllowLocalHttpEnabled(env);
   if (!baseConn?.snapshotStorageRoot) return startWorker(installation);
 
   const { db, metadata } = openInstallation(installation);
@@ -3199,7 +3244,12 @@ export async function runResidentWorker(installation, {
     const capabilities = installation.assemble(db);
     await checkInstallation(installation, metadata, capabilities);
     const worker = createWorker(db, metadata, capabilities, installation.driver(), env, {
-      dataConnections: { ...baseConn, wasmRowTransformTimeoutMs: COMPANY_TRANSFORM_TIMEOUT_MS },
+      configuredWorkflows: true,
+      dataConnections: {
+        ...baseConn,
+        wasmRowTransformTimeoutMs: COMPANY_TRANSFORM_TIMEOUT_MS,
+        allowLocalHttp,
+      },
     });
     const stop = () => { void worker.stop(); };
     signals.on('SIGTERM', stop);
@@ -3341,6 +3391,16 @@ async function main() {
     };
     console.log(JSON.stringify(startPayload));
 
+    // Load optional ComputeRegistry + secrets helper when local HTTP compute is explicitly enabled (fail-closed by default).
+    const allowLocalHttp = isComputeAllowLocalHttpEnabled(process.env);
+    const [computeRegistryModule, componentSecretsModule, modelEgressModule] = allowLocalHttp
+      ? await Promise.all([
+          fromEngine('packages/runtime/compute-registry.js').catch(() => ({})),
+          fromEngine('packages/runtime/component-source-secrets.js').catch(() => ({})),
+          fromEngine('packages/runtime/model-egress.js').catch(() => ({})),
+        ])
+      : [{}, {}, {}];
+
     // The engine opens a different DB handle for the long-running role.
     // Install the same per-Ontology bindings on that handle before it serves work.
     const roleInstallation = {
@@ -3357,7 +3417,15 @@ async function main() {
             ),
           }));
         }
-        return installation.assemble(runtimeDb);
+        const caps = installation.assemble(runtimeDb);
+        attachLocalHttpComputeRuntime(caps, runtimeDb, {
+          allowLocalHttp,
+          env: process.env,
+          computeRegistryModule,
+          componentSecretsModule,
+          modelEgressModule,
+        });
+        return caps;
       },
     };
     if (mode === 'worker') {
@@ -3414,6 +3482,7 @@ async function main() {
     env: process.env,
     config,
     configuredDataConnectionOptions,
+    workflowLlmDriver: typeof installation.driver === 'function' ? installation.driver() : null,
   });
   const gateway = createHostApp(config, db, capabilities, ontologyId, verifyToken, undefined, hostAppOptions);
   const startupExtraParity = await verifyInstallationWithExtras({
