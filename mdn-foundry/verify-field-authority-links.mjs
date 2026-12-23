@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createGatewayServer } from '../mdn-mcp/gateway.mjs';
 import { applyFieldAuthority, createGatewayClient, inspectExistingLinks, saveFieldAuthorityAutomation } from './deploy/apply-field-authority.mjs';
 import { LEGACY_SOURCE_LINK_WORKFLOW } from './deploy/field-authority-automation.mjs';
+import { MDN_COMPANY_ONTOLOGY_VERSION } from './ontology/foundation.mjs';
 
 const [engineDir] = process.argv.slice(2);
 const databaseUrl = process.env.MDN_TEST_DATABASE_URL;
@@ -67,7 +68,7 @@ async function verifyUpgrade({ baselinePath, installation }) {
     const [retained] = await current.readLinks(ev, 'organization');
     assert.deepEqual(retained.target.ref, org);
     assert.deepEqual(retained.properties, {});
-    assert.equal(candidate.document.version, '0.8.3');
+    assert.equal(candidate.document.version, MDN_COMPANY_ONTOLOGY_VERSION);
     return { from: old.digest, to: candidate.digest, retainedManualLink: { from: ev, to: org } };
   } finally {
     try { await db.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); } finally { await db.close(); }

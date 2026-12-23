@@ -4,7 +4,7 @@ import { generateKeyPairSync, randomUUID, verify, createHash } from 'node:crypto
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { collectVerifiedInput, withPinnedRelease } from './collector-receipt.mjs';
 import { verifyAuxSnapshot, extractBoundFeishuCompletions } from './extract-aux-pipeline-inputs.mjs';
@@ -391,11 +391,301 @@ test('全量妙记只返回无敏感信息的分类计数，组织或商机歧�
   await assert.rejects(read(['甲方演示 乙方演示', '未知', '甲方演示', '乙方演示']), err => {
     assert.equal(companyFailureCode(err), 'MINUTES_IDENTITY_AMBIGUOUS');
     assert.deepEqual(err.minutesCounts, { total: 4, matched: 1, unmatchedOrganization: 1,
-      ambiguousOrganization: 1, ambiguousOpportunity: 1, otherIssue: 0 });
+      ambiguousOrganization: 1, ambiguousOpportunity: 1, emptyArtifacts: 0, otherIssue: 0 });
     assert.doesNotMatch(JSON.stringify(err), /private|演示|未知/);
     return true;
   });
   await assert.rejects(read(['甲方演示']), err => err.minutesCounts.ambiguousOpportunity === 1);
+});
+
+test('妙记上游确认空产物走全量无 PII 隔离计数，空白或有待办无摘要仍拒签，显式隔离不拿标题充数', async () => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const fetchImpl = async (_, opts) => Response.json({
+    items: JSON.parse(opts.body).query.type === 'Organization' ? [row('Organization', 'org-acc_1', { name: '客户甲' })] : [],
+  });
+  const makeRunner = detailByToken => async (_, args) => {
+    if (args[1] === '+search') {
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          ok: true,
+          data: {
+            has_more: false,
+            items: Object.keys(detailByToken).map(tok => ({
+              minute_token: tok, title: tok === 'tok-ok' ? '客户甲复盘会' : '客户甲短录音', create_time: '1760000000000', status: 1,
+            })),
+          },
+        }),
+      };
+    }
+    const tok = args[args.indexOf('--minute-tokens') + 1];
+    return {
+      ok: true,
+      stdout: JSON.stringify({ ok: true, data: { minutes: [{ minute_token: tok, status: 1, ...detailByToken[tok] }] } }),
+    };
+  };
+  // 默认模式：空产物完成全量扫描并返回 MINUTES_EMPTY_ARTIFACTS，不含标题/token 明文
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', {
+      gatewayUrl, token: 'test', fetchImpl, now: new Date('2026-12-22T01:00:00Z'),
+      runCommand: makeRunner({
+        'tok-empty': { title: '客户甲短录音', artifacts: { summary: '', todos: [] } },
+        'tok-ok': { title: '客户甲复盘会', artifacts: { summary: '客户甲达成下周交付', todos: [] } },
+      }),
+    }),
+    err => {
+      assert.equal(companyFailureCode(err), 'MINUTES_EMPTY_ARTIFACTS');
+      assert.deepEqual(err.minutesCounts, {
+        total: 2, matched: 1, unmatchedOrganization: 0,
+        ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 1, otherIssue: 0,
+      });
+      assert.equal(err.emptyArtifactQuarantine.length, 1);
+      assert.equal(err.emptyArtifactQuarantine[0].reason, 'empty_upstream_artifacts');
+      assert.doesNotMatch(JSON.stringify(err), /tok-empty|短录音|客户甲/);
+      return true;
+    },
+  );
+  // 显式允许空产物隔离：只输出有真实摘要的条目，绝不为短录音捏造 Evidence 或用标题替代摘要
+  const quarantined = await verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', fetchImpl, now: new Date('2026-12-22T01:00:00Z'),
+    allowEmptyArtifactQuarantine: true,
+    runCommand: makeRunner({
+      'tok-empty': { title: '客户甲短录音', artifacts: { summary: '', todos: [] } },
+      'tok-ok': { title: '客户甲复盘会', artifacts: { summary: '客户甲达成下周交付', todos: [] } },
+    }),
+  });
+  assert.equal(quarantined.rows, 1);
+  assert.equal(quarantined.coverage.emptyArtifacts, 1);
+  assert.equal(quarantined.quarantinedEmptyArtifacts.length, 1);
+  assert.doesNotMatch(quarantined.csv, /短录音/);
+  // 有待办或章节但摘要为空，或仅空格摘要：仍必须报 MINUTES_DETAIL_FAILED
+  for (const broken of [
+    { title: '客户甲短录音', artifacts: { summary: '', todos: [{ content: '仍有待办' }] } },
+    { title: '客户甲短录音', artifacts: { summary: '', todos: [], chapters: [{ title: '章节一' }] } },
+    { title: '客户甲短录音', artifacts: { summary: '   ', todos: [] } },
+  ]) {
+    await assert.rejects(
+      verifyAuxSnapshot('minutes', {
+        gatewayUrl, token: 'test', fetchImpl, now: new Date('2026-12-22T01:00:00Z'),
+        allowEmptyArtifactQuarantine: true,
+        runCommand: makeRunner({ 'tok-broken': broken }),
+      }),
+      err => companyFailureCode(err) === 'MINUTES_DETAIL_FAILED',
+    );
+  }
+});
+
+test('ASCII 组织别名遵循词边界（CryptoCurrency 不误命中 TOC）且支持 0600 裁决清单', async () => {
+  const { matchScheduleRelationships } = await import('./schedule-identity.mjs');
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const orgs = [
+    row('Organization', 'org-toc', { name: 'TOC（潜在客户）', aliases: ['TOC'], orgRole: 'prospect' }),
+    row('Organization', 'org-sa', { name: '南非车机 TPS 平台', aliases: ['Lucy'], orgRole: 'prospect' }),
+    row('Organization', 'org-partner-a', { name: '美团', orgRole: 'partner' }),
+    row('Organization', 'org-partner-b', { name: 'Uber', orgRole: 'partner' }),
+  ];
+  // CryptoCurrency 不可误命中 TOC，而独立词 ToC 应正常命中
+  assert.equal(matchScheduleRelationships('研究南非 CryptoCurrency 支付方案', orgs, new Map(), { historical: true }).organizationId, undefined);
+  assert.equal(matchScheduleRelationships('老板倾向做 ToC 项目报价', orgs, new Map(), { historical: true }).organizationId, 'org-toc');
+
+  const tmpHome = mkdtempSync(join(realpathSync(tmpdir()), 'mdn-min-adj-'));
+  mkdirSync(join(tmpHome, 'state'), { recursive: true, mode: 0o700 });
+  const adjPath = join(tmpHome, 'state', 'minutes-adjudications.json');
+  const fetchImpl = async (_, opts) => {
+    const { type } = JSON.parse(opts.body).query;
+    return Response.json({ items: type === 'Organization' ? orgs : [] });
+  };
+  const runCommand = async (_, args) => {
+    if (args[1] === '+search') {
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          ok: true,
+          data: {
+            has_more: false,
+            items: [
+              { minute_token: 'tok-multi', title: '新能源业务讨论', create_time: '1761717486416', status: 0 },
+              { minute_token: 'tok-skip', title: '生态杂谈', create_time: '1761717586416', status: 0 },
+              { minute_token: 'tok-blank', title: '新录音', create_time: '1761717686416', status: 0 },
+            ],
+          },
+        }),
+      };
+    }
+    const tok = args[args.indexOf('--minute-tokens') + 1];
+    const details = {
+      'tok-multi': { title: '新能源业务讨论', artifacts: { summary: '对接美团与 Uber 并推进南非项目及 CryptoCurrency', todos: [] } },
+      'tok-skip': { title: '生态杂谈', artifacts: { summary: '提到美团和 Uber 的行业动态', todos: [] } },
+      'tok-blank': { title: '新录音', artifacts: { summary: '', todos: [] } },
+    };
+    return { ok: true, stdout: JSON.stringify({ ok: true, data: { minutes: [{ minute_token: tok, status: 0, ...details[tok] }] } }) };
+  };
+  // 权限过宽（0644）必须拒签
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1, allowEmptyArtifactQuarantine: true,
+    adjudications: { 'tok-multi': { decision: 'assign_organization', organizationId: 'org-sa', reason: '人工核实归属南非项目' } },
+  }), { mode: 0o644 });
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') }),
+    err => companyFailureCode(err) === 'MINUTES_ADJUDICATION_INVALID',
+  );
+  // 正确 0600 裁决清单（1 指定归属 + 1 排除 + 允许空产物隔离）应完整通过
+  chmodSync(adjPath, 0o600);
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1,
+    allowEmptyArtifactQuarantine: true,
+    adjudications: {
+      'tok-multi': { decision: 'assign_organization', organizationId: 'org-sa', reason: '人工核实归属南非项目' },
+      'tok-skip': { decision: 'exclude_non_single_org', reason: '跨生态讨论，非单一客户会议' },
+    },
+  }), { mode: 0o600 });
+  const ok = await verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') });
+  assert.equal(ok.complete, true);
+  assert.equal(ok.rows, 1);
+  assert.match(ok.csv, /org-sa/);
+  assert.equal(ok.coverage.emptyArtifacts, 1);
+  assert.equal(ok.coverage.adjudicatedExcluded, 1);
+  // 裁决指向不存在的组织必须拒签
+  writeFileSync(adjPath, JSON.stringify({
+    version: 1, allowEmptyArtifactQuarantine: true,
+    adjudications: { 'tok-multi': { decision: 'assign_organization', organizationId: 'org-unknown', reason: 'bad' } },
+  }), { mode: 0o600 });
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') }),
+    err => companyFailureCode(err) === 'MINUTES_ADJUDICATION_ORG_INVALID',
+  );
+  rmSync(tmpHome, { recursive: true, force: true });
+});
+
+test('日程核验要求完整分页、个人隔离与窗内历史一致，拒绝缺页、CLI 失败及个人事件泄露', async () => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const now = new Date('2026-12-22T02:00:00.000Z');
+  const fetchImpl = async (_, opts) => Response.json({
+    items: JSON.parse(opts.body).query.type === 'Organization' ? [org] : [],
+  });
+  const baseEvent = (id, summary, startSec, endSec, extra = {}) => ({
+    event_id: id,
+    organizer_calendar_id: 'feishu.cn_primary_fixture',
+    summary,
+    description: '',
+    status: 'confirmed',
+    start_time: { timestamp: String(startSec) },
+    end_time: { timestamp: String(endSec) },
+    ...extra,
+  });
+  const t0 = Math.floor(Date.parse('2026-12-22T03:00:00Z') / 1000);
+  const allItems = [
+    baseEvent('ev-biz-1', '客户甲方案评审', t0, t0 + 3600),
+    baseEvent('ev-personal-re', '下午去健身房', t0 + 1800, t0 + 3600),
+    baseEvent('ev-personal-deny', '普通标题但命中个人隔离表', t0 + 3600, t0 + 7200),
+    baseEvent('ev-cancelled', '取消的同步会', t0 + 7200, t0 + 9000, { status: 'cancelled' }),
+  ];
+  const paginatedRunner = async (_, args) => {
+    assert.equal(args[1], 'events');
+    assert.equal(args[2], 'instance_view');
+    const s = Number(args[args.indexOf('--start-time') + 1]);
+    const e = Number(args[args.indexOf('--end-time') + 1]);
+    const inRange = allItems.filter(it => Number(it.end_time.timestamp) >= s && Number(it.start_time.timestamp) <= e);
+    const isFull = (e - s) > 8 * 86400;
+    if (isFull) {
+      const isPage2 = args.includes('--params');
+      return {
+        ok: true,
+        stdout: JSON.stringify({
+          ok: true,
+          code: 0,
+          data: isPage2
+            ? { has_more: false, items: inRange.slice(2) }
+            : { has_more: true, page_token: 'p2', items: inRange.slice(0, 2) },
+        }),
+      };
+    }
+    return { ok: true, stdout: JSON.stringify({ ok: true, code: 0, data: { items: inRange } }) };
+  };
+  const okRes = await verifyAuxSnapshot('schedules', {
+    gatewayUrl, token: 'test', now, fetchImpl,
+    personalDenyIds: new Set(['ev-personal-deny']),
+    runCommand: paginatedRunner,
+  });
+  assert.equal(okRes.complete, true);
+  assert.equal(okRes.rows, 1);
+  assert.deepEqual(okRes.coverage, {
+    totalObserved: 4,
+    excludedPersonal: 2,
+    excludedCancelled: 1,
+    companyIncluded: 1,
+    historicalPreserved: 0,
+    identityIssues: 0,
+  });
+  assert.match(okRes.csv, /客户甲方案评审/);
+  assert.doesNotMatch(okRes.csv, /健身|个人隔离表|取消/);
+
+  // 拒绝分页不完整（has_more=true 但无 page_token）
+  await assert.rejects(
+    verifyAuxSnapshot('schedules', {
+      gatewayUrl, token: 'test', now, fetchImpl, personalDenyIds: new Set(),
+      runCommand: async () => ({ ok: true, stdout: JSON.stringify({ ok: true, code: 0, data: { has_more: true, items: [] } }) }),
+    }),
+    err => companyFailureCode(err) === 'SCHEDULE_PAGINATION_INCOMPLETE',
+  );
+  // 拒绝 CLI 失败
+  await assert.rejects(
+    verifyAuxSnapshot('schedules', {
+      gatewayUrl, token: 'test', now, fetchImpl, personalDenyIds: new Set(),
+      runCommand: async () => ({ ok: false, stderr: 'network timeout' }),
+    }),
+    err => companyFailureCode(err) === 'SCHEDULE_LIST_FAILED',
+  );
+  // 拒绝已入库的个人事件泄露
+  await assert.rejects(
+    verifyAuxSnapshot('schedules', {
+      gatewayUrl, token: 'test', now, personalDenyIds: new Set(),
+      fetchImpl: async (_, opts) => Response.json({
+        items: JSON.parse(opts.body).query.type === 'ScheduleEvent'
+          ? [row('ScheduleEvent', 'sc-leak', { name: '周末健身', startAt: '2026-12-22T03:00:00Z', endAt: '2026-12-22T04:00:00Z', sourceVersion: 'v1' })]
+          : [],
+      }),
+      runCommand: async () => ({ ok: true, stdout: JSON.stringify({ ok: true, code: 0, data: { has_more: false, items: [] } }) }),
+    }),
+    err => companyFailureCode(err) === 'SCHEDULE_CONFLICT',
+  );
+  // 拒绝窗内现役 feishu_calendar 日程在上游无端消失
+  await assert.rejects(
+    verifyAuxSnapshot('schedules', {
+      gatewayUrl, token: 'test', now, personalDenyIds: new Set(),
+      fetchImpl: async (_, opts) => Response.json({
+        items: JSON.parse(opts.body).query.type === 'ScheduleEvent'
+          ? [row('ScheduleEvent', 'sc-vanished', {
+              name: '客户甲周会', startAt: '2026-12-22T03:00:00Z', endAt: '2026-12-22T04:00:00Z',
+              sourceSystem: 'feishu_calendar', externalCalendarEventId: 'ev-missing', sourceVersion: 'v1', status: 'synced',
+            })]
+          : [],
+      }),
+      runCommand: async () => ({ ok: true, stdout: JSON.stringify({ ok: true, code: 0, data: { has_more: false, items: [] } }) }),
+    }),
+    err => companyFailureCode(err) === 'SCHEDULE_HISTORY_UNVERIFIED',
+  );
+});
+
+test('站点巡检显式启用 allowVerifiedHttp404 仅放行直连 404，拒绝重定向或 503', async t => {
+  const siteUrl = page.properties.url;
+  const inputPath = join(temp(t), 'crawl.csv');
+  const makeFetcher = (status, redirected = false) => async url =>
+    url.startsWith(gatewayUrl)
+      ? Response.json({ items: [page] })
+      : url.endsWith('.xml')
+        ? new Response('<urlset><url><loc>' + siteUrl + '</loc></url></urlset>')
+        : { status, ok: status === 200, url, redirected, text: async () => (status === 200 ? '<html><title>首页</title></html>' : 'missing') };
+  const allowed = await verifySeoSnapshot('crawl', {
+    inputPath, siteUrl, gatewayUrl, token: 'fixture',
+    fetcher: makeFetcher(404, false), allowVerifiedHttp404: true,
+  });
+  assert.equal(allowed.rows, 1);
+  assert.deepEqual(allowed.coverage, { http200: 0, verifiedHttp404: 1 });
+  await assert.rejects(verifySeoSnapshot('crawl', {
+    inputPath, siteUrl, gatewayUrl, token: 'fixture',
+    fetcher: makeFetcher(404, true), allowVerifiedHttp404: true,
+  }), /站点巡检不完整/);
 });
 
 test('妙记内容核实一致后保留本体 Action 维护的 meetingFollowThroughStatus，内容变更或非法状态仍拒绝', async () => {

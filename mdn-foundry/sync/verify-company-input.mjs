@@ -9,7 +9,7 @@ import { verifyAuxSnapshot } from './extract-aux-pipeline-inputs.mjs';
 import { verifySeoSnapshot } from './extract-seo-geo-inputs.mjs';
 
 export async function verifyCompanyInput([source, flag, ...extra]) {
-  if (!['organizations', 'persons', 'tasks', 'minutes', 'assets', 'crawl', 'funnel'].includes(source) ||
+  if (!['organizations', 'persons', 'tasks', 'minutes', 'schedules', 'assets', 'crawl', 'funnel'].includes(source) ||
       (flag !== undefined && flag !== '--publish') || extra.length) throw new Error('参数无效');
   const homeDir = resolve(process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   const gatewayUrl = 'http://127.0.0.1:4780';
@@ -30,6 +30,9 @@ const reasons = new Map([
   ['采集绑定缺失或重复', 'BINDING_MISSING_OR_DUPLICATE'],
   ['妙记采集不完整', 'MINUTES_INCOMPLETE'],
   ['妙记归属歧义', 'MINUTES_IDENTITY_AMBIGUOUS'],
+  ['妙记空产物需隔离确认', 'MINUTES_EMPTY_ARTIFACTS'],
+  ['妙记裁决无效', 'MINUTES_ADJUDICATION_INVALID'],
+  ['妙记裁决组织无效', 'MINUTES_ADJUDICATION_ORG_INVALID'],
   ['妙记列表读取失败', 'MINUTES_LIST_FAILED'],
   ['妙记详情核对失败', 'MINUTES_DETAIL_FAILED'],
   ['妙记元数据核对失败', 'MINUTES_METADATA_FAILED'],
@@ -41,6 +44,13 @@ const reasons = new Map([
   ['日程缺字段', 'MINUTES_EVENT_MALFORMED'],
   ['日程来源不完整', 'MINUTES_EVENT_UNVERIFIED'],
   ['历史纪要未获原始来源核实', 'MINUTES_HISTORY_UNVERIFIED'],
+  ['日程列表读取失败', 'SCHEDULE_LIST_FAILED'],
+  ['日程分页不完整', 'SCHEDULE_PAGINATION_INCOMPLETE'],
+  ['日程分页超限', 'SCHEDULE_PAGE_LIMIT'],
+  ['日程身份缺失或重复', 'SCHEDULE_ID_INVALID'],
+  ['日程归属或观测冲突', 'SCHEDULE_CONFLICT'],
+  ['个人日程隔离表核验失败', 'SCHEDULE_DENY_LIST_FAILED'],
+  ['历史日程未获原始来源核实', 'SCHEDULE_HISTORY_UNVERIFIED'],
   ['站点巡检不完整', 'CRAWL_INCOMPLETE'],
   ['站点巡检地图不完整', 'CRAWL_SITEMAP_INCOMPLETE'],
   ['站点巡检页面不存在', 'CRAWL_HTTP_404'],
@@ -60,8 +70,10 @@ export function companyFailureCode(error) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   verifyCompanyInput(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(err => {
     const code = companyFailureCode(err);
-    const diagnostics = code === 'MINUTES_IDENTITY_AMBIGUOUS' || code === 'MINUTES_INCOMPLETE'
-      ? JSON.stringify(err.minutesCounts ?? {}) : '';
+    const diagnostics = ['MINUTES_IDENTITY_AMBIGUOUS', 'MINUTES_INCOMPLETE', 'MINUTES_EMPTY_ARTIFACTS'].includes(code)
+      ? JSON.stringify(err.minutesCounts ?? {})
+      : code === 'SCHEDULE_CONFLICT'
+        ? JSON.stringify(err.scheduleCounts ?? {}) : '';
     console.error('Company 输入采集未通过，保留原回执及健康阈值', code, diagnostics);
     process.exitCode = 1;
   });

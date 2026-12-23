@@ -92,6 +92,17 @@ export function buildCalendarIndex(rows, observations) {
   };
 }
 
+const ASCII_ALIAS_RE = /^[a-z0-9][a-z0-9\s.&-]*$/i;
+const escapeRegex = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function aliasMatchesText(lowerText, rawAlias) {
+  const alias = rawAlias.trim().toLowerCase();
+  if (alias.length < 2) return false;
+  if (ASCII_ALIAS_RE.test(alias)) {
+    return new RegExp(`(?<![a-z0-9])${escapeRegex(alias)}(?![a-z0-9])`, 'i').test(lowerText);
+  }
+  return lowerText.includes(alias);
+}
+
 export function matchScheduleRelationships(text, organizations, opportunitiesByOrg, { historical = false } = {}) {
   const lower = String(text ?? '').toLowerCase();
   const organizationIds = uniq(organizations.filter(org => {
@@ -99,7 +110,7 @@ export function matchScheduleRelationships(text, organizations, opportunitiesByO
     return !['internal', 'vendor'].includes(p.orgRole) && p.confirmationState !== 'revoked' &&
       (historical || p.confirmationState !== 'superseded') &&
       organizationNames(historical && p.confirmationState !== 'superseded' ? { ...p, mergedAliases: undefined } : p)
-        .some(name => name.trim().length >= 2 && lower.includes(name.trim().toLowerCase()));
+        .some(name => aliasMatchesText(lower, name));
   }).map(org => cleanReference(org.ref.id)));
   const organizationId = organizationIds.length === 1 ? organizationIds[0] : undefined;
   const opportunityIds = organizationId ? uniq(opportunitiesByOrg.get(organizationId) ?? []) : [];

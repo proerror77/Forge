@@ -262,3 +262,93 @@ test('重复抽取旧快照只遮盖本人指定的私人微信归档记录四�
   await assert.rejects(extractor.extractPipelineInputs(opts), /invalid_wechat_redaction_ids/);
   assert.equal(await readFile(csvPath, 'utf8'), expected);
 });
+
+test('comm_intake 抽取按 (channel, sourceId) 去重，商机建档改变 projectKey 时不再重复入账', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'mdn-comm-dedupe-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const existingIntake = live('CommunicationIntake', 'comm-in-old-chint-id', {
+    name: '孩子与笔记 · feishu_im',
+    channel: 'feishu_im',
+    triageState: 'ingested',
+    relationshipClass: 'internal',
+    projectKey: 'feishu-im-general-old',
+    peerLabel: '孩子与笔记',
+    peerFingerprint: 'peer-0123456789abcdef',
+    topicSummary: '正泰集团AI转型交流',
+    sourceSystem: 'feishu_im',
+    sourceId: 'feishu-im-c7a9833599af-b9bb95eea12b',
+    occurredAt: '2026-12-21T01:44:00.000Z',
+  });
+  const objects = { Organization: [], Person: [], CommunicationIntake: [existingIntake] };
+  const fetcher = async (url, init) => {
+    const body = JSON.parse(init?.body || '{}');
+    const payload = { items: objects[body.query.type] ?? [] };
+    return {
+      ok: true,
+      status: 200,
+      json: async () => payload,
+      text: async () => JSON.stringify(payload),
+    };
+  };
+  const receipt = await extractor.extractPipelineInputs({
+    gatewayUrl: 'http://127.0.0.1:4780',
+    token: 'synthetic-token',
+    outputDir: directory,
+    triggerPipelines: false,
+    fetcher,
+    collectAndIngestFn: async () => ({
+      plannedPayloads: [
+        {
+          input: {
+            channel: 'feishu_im',
+            sourceId: 'feishu-im-c7a9833599af-b9bb95eea12b',
+            projectKey: 'opp-chint-ai-transformation-20261221',
+            name: '孩子与笔记 · feishu_im',
+            relationshipClass: 'lead',
+            sellerSide: true,
+            actionableSales: true,
+            confidence: 85,
+            peerLabel: '孩子与笔记',
+            peerFingerprint: 'peer-0123456789abcdef',
+            topicSummary: '正泰集团AI转型交流',
+            occurredAt: '2026-12-21T01:44:00.000Z',
+          },
+        },
+        {
+          input: {
+            channel: 'feishu_im',
+            sourceId: 'feishu-im-brand-new-001',
+            projectKey: 'intake-new-a',
+            name: '孩子与笔记 · feishu_im',
+            relationshipClass: 'lead',
+            sellerSide: true,
+            actionableSales: false,
+            confidence: 80,
+            peerLabel: '孩子与笔记',
+            peerFingerprint: 'peer-0123456789abcdef',
+            topicSummary: '发来产品介绍并约元旦后沟通',
+            occurredAt: '2026-12-22T05:30:00.000Z',
+          },
+        },
+        {
+          input: {
+            channel: 'feishu_im',
+            sourceId: 'feishu-im-brand-new-001',
+            projectKey: 'intake-new-b',
+            name: '孩子与笔记 · feishu_im',
+            relationshipClass: 'lead',
+            sellerSide: true,
+            actionableSales: false,
+            confidence: 80,
+            peerLabel: '孩子与笔记',
+            peerFingerprint: 'peer-0123456789abcdef',
+            topicSummary: '发来产品介绍并约元旦后沟通',
+            occurredAt: '2026-12-22T05:30:00.000Z',
+          },
+        },
+      ],
+    }),
+  });
+  assert.equal(receipt.files.comm_intake.newlyExtracted, 1);
+  assert.equal(receipt.files.comm_intake.rows, 2);
+});

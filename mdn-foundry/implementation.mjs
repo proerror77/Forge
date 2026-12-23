@@ -245,7 +245,7 @@ export const FIELD_AUTHORITY = Object.freeze({
         'sourceId', 'sourceVersion', 'occurredAt',
       ]),
       ...owned(fromSources('WebPageGscSyncSource', 'WebPageSiteCrawlSource'), ['indexStatus']),
-      ...owned(fromSource('WebPageSiteCrawlSource'), ['canonicalOk', 'hreflangOk', 'httpStatus', 'httpLatencyMs']),
+      ...owned(fromSource('WebPageSiteCrawlSource'), ['canonicalOk', 'hreflangOk', 'httpStatus', 'httpObservedAt', 'htmlSignalsMeasured', 'httpLatencyMs']),
       ...owned(MDN_OWNED, ['deployedSha', 'observationWindowEnd', 'recordedAt', 'updatedAt', 'confirmationState']),
       ...owned(fromSource('WebPageGscSyncSource'), [
         'lastCrawlAt', 'gscImpressions7d', 'gscClicks7d', 'gscAvgPosition7d', 'gscImpressions28d',
@@ -412,6 +412,9 @@ function checkFieldAuthorityCreate(objectRef, properties, { crmSync }) {
   const { type, id } = objectRef ?? {};
   if (!Object.hasOwn(FIELD_AUTHORITY, type) || !isSourceObject(type, id, properties)) return;
   if (type === 'WebPage' || type === 'BuyerIntentCluster') return; // 站点页面与买家意图词簇允许 MDN 登记
+  if (type === 'ScheduleEvent' && String(id).startsWith('sched-intake-') && properties?.status === 'tentative') {
+    return; // 沟通会诊允许创建待确认约见行程
+  }
   if (type === 'Opportunity' && crmSync) return; // CRM 商机由 CRM 同步创建
   throw sourceCreateError(type, id);
 }
@@ -1324,24 +1327,47 @@ function triageCommunicationIntake({ intake }, context) {
       }, context, 'TriageCommunicationIntake');
     };
 
-    // Case A: archived_noise (v0.5.0 Zero-Noise Triage Gate)
+    // Case A: archived_noise (v0.8.7 Calibrated Zero-Noise Triage Gate)
     const SYSTEM_NOISE_TEXT_RE =
       /首次登录|Passkey|验证码|verification\s*code|one-time\s*password|security\s*alert|登录提醒|密码重置|reset\s*your\s*password|no-?reply|unsubscribe|退订/i;
+    const COLLECTOR_NOISE_GUARD_RE = /预升级零噪音门禁|降级为\s*archived_noise|L1\s*零噪音/i;
+    const BUSINESS_ACTION_CUE_RE =
+      /再出一份|仔细看|一页简历|创始人介绍|企业微信|企微|商业计划书|\bBP\b|估值|出让|产品介绍|公司介绍|能力介绍|方案|报价|试点|\bSOW\b|合同|对接|约时间|当面沟通|碰一次|碰面|拉会|约一下|下周.*约|一起吃个饭/i;
     const intakeCombinedText = `${p.name ?? ''} ${p.topicSummary ?? ''} ${p.peerLabel ?? ''}`;
+    const explicitCollectorNoise = COLLECTOR_NOISE_GUARD_RE.test(String(p.triageReason ?? ''));
+    const isNonBusinessClass = ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass);
+    const hasCollateralCue =
+      Boolean(p.collateralIntent && p.collateralIntent !== 'none') && !isNonBusinessClass && !explicitCollectorNoise;
+    const hasBusinessActionCue =
+      !isNonBusinessClass && !explicitCollectorNoise && BUSINESS_ACTION_CUE_RE.test(intakeCombinedText);
+    const isRealtimeUnclassifiedBusiness =
+      p.sourceSystem === 'feishu_realtime_bridge' &&
+      p.relationshipClass === 'unknown' &&
+      !SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) &&
+      hasBusinessActionCue;
+    const isChurnedOrg = matchedOrg?.properties.customerStatus === 'churned';
     const isSystemOrUnknownNoise =
       SYSTEM_NOISE_TEXT_RE.test(intakeCombinedText) ||
-      (p.relationshipClass === 'unknown' && !p.actionableSales) ||
-      (['existing_client', 'lead'].includes(p.relationshipClass) && !p.actionableSales && !matchedOpp);
+      explicitCollectorNoise ||
+      (p.relationshipClass === 'unknown' && !p.actionableSales && !isRealtimeUnclassifiedBusiness) ||
+      (['existing_client', 'lead'].includes(p.relationshipClass) &&
+        !p.actionableSales &&
+        !matchedOpp &&
+        !hasCollateralCue &&
+        !hasBusinessActionCue);
     const isNoise =
-      ['ads', 'personal', 'service', 'internal'].includes(p.relationshipClass) ||
-      (!p.sellerSide && p.relationshipClass !== 'delivery_issue') ||
-      (matchedOrg?.properties.customerStatus === 'churned' && !p.actionableSales) ||
+      isNonBusinessClass ||
+      (!p.sellerSide &&
+        p.relationshipClass !== 'delivery_issue' &&
+        !hasCollateralCue &&
+        !hasBusinessActionCue) ||
+      (isChurnedOrg && !p.actionableSales && !hasCollateralCue && !hasBusinessActionCue) ||
       isSystemOrUnknownNoise;
     if (isNoise) {
       await graph.edit(intake, row.revision, withUpdatedAt({
         triageState: 'archived_noise',
         triageOutcome: isSystemOrUnknownNoise
-          ? 'v0.5.0 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
+          ? 'v0.8.7 零噪音门禁：系统通知/无强商业意图/常规沟通自动静默归档，不打扰待决队列'
           : '自动归档非商务/非卖方/已流失噪音信号',
       }));
       return;
@@ -1349,13 +1375,14 @@ function triageCommunicationIntake({ intake }, context) {
 
     if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
 
-    // Case B: signal_submitted
+    // Case B: signal_submitted (never auto-emit directly onto a churned org; escalate to Decision Hub instead)
     const isQualifiedSalesSignal =
       p.sellerSide === true &&
       p.actionableSales === true &&
       Number(p.confidence) >= 70 &&
       ['existing_client', 'lead'].includes(p.relationshipClass) &&
       Boolean(matchedOrg) &&
+      !isChurnedOrg &&
       ['client', 'prospect', 'mixed'].includes(matchedOrg.properties.orgRole) &&
       (!matchedOpp || !OPPORTUNITY_TERMINAL_STAGES.has(matchedOpp.properties.stage));
 
@@ -1464,9 +1491,10 @@ function triageCommunicationIntake({ intake }, context) {
       return;
     }
 
-    // Case C: decision_escalated (v0.5.0: 7-day same-peer deduplication)
+    // Case C: decision_escalated (v0.8.7: deterministic clock for 7-day same-peer deduplication)
     const peerKey = String(p.peerLabel ?? '').trim().toLowerCase();
-    const sevenDaysAgoMs = Date.now() - 7 * 86400_000;
+    const nowMs = Date.parse(nowIso(context));
+    const sevenDaysAgoMs = (Number.isFinite(nowMs) ? nowMs : Date.now()) - 7 * 86400_000;
     const pendingDecisions = await graph.queryAll({ type: 'Decision', where: { status: 'pending' } });
     const dupDecision = peerKey
       ? pendingDecisions.find(d => {
@@ -1518,6 +1546,16 @@ const AIP_DISPOSITIONS = new Set([
   'submit_sales_signal',
   'keep_decision_pending',
   'escalate_delivery_issue',
+  'create_work_item',
+  'request_collateral',
+  'schedule_tentative',
+]);
+const VALID_COLLATERAL_KINDS = new Set([
+  'company_intro',
+  'pitch_deck',
+  'capability_sheet',
+  'pilot_proposal',
+  'case_study',
 ]);
 
 function hasSensitivePiiLeak(text) {
@@ -1590,6 +1628,15 @@ function proposeCommunicationIntakeConsultation({
   matchedOrganization,
   matchedOpportunity,
   proposedNextAction,
+  workItemTitle,
+  workItemDueAt,
+  workItemDueCondition,
+  workItemProject,
+  collateralKind,
+  collateralTitle,
+  scheduleTitle,
+  scheduleStartAt,
+  scheduleEndAt,
 }, context) {
   return context.edit(intake, async graph => {
     const row = await graph.read(intake);
@@ -1604,8 +1651,10 @@ function proposeCommunicationIntakeConsultation({
     if (cleanSummary.length < 12) {
       throw new Error('AIP 会诊结论摘要过短（至少 12 个字符）');
     }
-    if (hasSensitivePiiLeak(cleanSummary) || hasSensitivePiiLeak(proposedNextAction ?? '')) {
-      throw new Error('AIP 会诊内容包含未脱敏敏感信息（手机号/邮箱/证件号/密钥），已拒绝写入');
+    for (const candidateText of [cleanSummary, proposedNextAction, workItemTitle, workItemDueCondition, collateralTitle, scheduleTitle]) {
+      if (hasSensitivePiiLeak(candidateText ?? '')) {
+        throw new Error('AIP 会诊内容包含未脱敏敏感信息（手机号/邮箱/证件号/密钥），已拒绝写入');
+      }
     }
     if (typeof aipConfidence !== 'number' || !Number.isFinite(aipConfidence) || aipConfidence < 0 || aipConfidence > 100) {
       throw new Error('AIP 会诊置信度必须在 0-100 范围内');
@@ -1704,9 +1753,129 @@ function proposeCommunicationIntakeConsultation({
       if (!existingLinkedEv.some(item => item.ref.id === evId)) {
         await link(graph, 'CommunicationIntakeEvidence', intake, evidence);
       }
+    } else if (recommendedDisposition === 'create_work_item') {
+      if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
+      const targetProjectId = workItemProject?.id ?? 'proj-company-operations';
+      const [targetProject] = await graph.queryAll({ type: 'Project', where: { id: targetProjectId } });
+      if (!targetProject) throw new Error(`关联执行项目不存在: ${targetProjectId}`);
+      const wiTitle = String(workItemTitle ?? '').trim() || `[沟通待办] ${p.peerLabel}：${cleanSummary}`.slice(0, 200);
+      const wiId = 'wi-intake-' + salesKey([intake.id]).slice(0, 20);
+      const wiRef = ref('WorkItem', wiId);
+      const [existingWi] = await graph.queryAll({ type: 'WorkItem', where: { id: wiId } });
+      if (!existingWi) {
+        await graph.create(wiRef, withCreateTimestamps({
+          id: wiId,
+          name: wiTitle.slice(0, 500),
+          status: 'todo',
+          description: (`[来自沟通会诊] ${cleanSummary}`).slice(0, 2000),
+          dueAt: workItemDueAt,
+          dueCondition: workItemDueCondition?.trim() || undefined,
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          confirmationState: 'provisional',
+        }));
+        await linkBatch(graph, [
+          { type: 'WorkItemProject', from: wiRef, to: targetProject.ref },
+          { type: 'WorkItemOwnerPerson', from: wiRef, to: ownerPerson.ref },
+        ]);
+      }
+    } else if (recommendedDisposition === 'request_collateral') {
+      if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
+      const fallbackKindMap = {
+        company_intro: 'company_intro',
+        pitch_deck: 'pitch_deck',
+        proposal_quote: 'pilot_proposal',
+        case_study: 'case_study',
+      };
+      const resolvedKind = collateralKind ?? fallbackKindMap[p.collateralIntent] ?? 'company_intro';
+      if (!VALID_COLLATERAL_KINDS.has(resolvedKind)) {
+        throw new Error(`不支持的销售物料类型: ${resolvedKind}`);
+      }
+      const colId = 'colreq-intake-' + salesKey([intake.id, resolvedKind]).slice(0, 20);
+      const colRef = ref('SalesCollateralRequest', colId);
+      const [existingCol] = await graph.queryAll({ type: 'SalesCollateralRequest', where: { id: colId } });
+      if (!existingCol) {
+        const deliveryCh = p.channel === 'gmail' ? 'gmail' : p.channel === 'feishu_mail' ? 'feishu_mail' : 'feishu_im';
+        const titleTarget = effectiveOrg?.properties?.name || p.peerLabel;
+        const resolvedTitle = String(collateralTitle ?? '').trim() || `[会诊触发] ${titleTarget} — ${resolvedKind}`.slice(0, 500);
+        await graph.create(colRef, withCreateTimestamps({
+          id: colId,
+          name: resolvedTitle,
+          collateralKind: resolvedKind,
+          status: 'requested',
+          targetIndustry: effectiveOrg?.properties?.industry || undefined,
+          painPointsSummary: (`${cleanSummary}\n原摘要：${p.topicSummary ?? ''}`).slice(0, 3800),
+          language: 'zh',
+          deliveryChannel: deliveryCh,
+          dataScope: 'company_internal',
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          confirmationState: 'provisional',
+        }));
+        await linkBatch(graph, [
+          { type: 'SalesCollateralRequestOwner', from: colRef, to: ownerPerson.ref },
+          effectiveOrg && { type: 'SalesCollateralRequestOrganization', from: colRef, to: effectiveOrg.ref },
+          effectiveOpp && { type: 'SalesCollateralRequestOpportunity', from: colRef, to: effectiveOpp.ref },
+          { type: 'SalesCollateralRequestIntake', from: colRef, to: intake },
+        ]);
+      }
+    } else if (recommendedDisposition === 'schedule_tentative') {
+      if (!ownerPerson) throw new Error('沟通摄入单缺少责任人 ownerPerson');
+      if (!scheduleStartAt) throw new Error('schedule_tentative 建议必须提供 scheduleStartAt（ISO-8601 时间）');
+      const startMs = Date.parse(scheduleStartAt);
+      if (!Number.isFinite(startMs)) throw new Error(`无效的 scheduleStartAt: ${scheduleStartAt}`);
+      const resolvedEndAt = scheduleEndAt || new Date(startMs + 3600_000).toISOString();
+      const resolvedSchedName = String(scheduleTitle ?? '').trim() || `[待确认约见] ${effectiveOrg?.properties?.name || p.peerLabel}`;
+      assertValidCompanyScheduleFields({
+        name: resolvedSchedName,
+        startAt: scheduleStartAt,
+        endAt: resolvedEndAt,
+        agendaSummary: cleanSummary,
+      });
+      const schedId = 'sched-intake-' + salesKey([intake.id]).slice(0, 20);
+      const schedRef = ref('ScheduleEvent', schedId);
+      const [existingSched] = await graph.queryAll({ type: 'ScheduleEvent', where: { id: schedId } });
+      if (!existingSched) {
+        const schedChannel = ['wechat', 'feishu_im', 'feishu_mail', 'gmail'].includes(p.channel) ? p.channel : 'manual';
+        await graph.create(schedRef, withCreateTimestamps({
+          id: schedId,
+          name: resolvedSchedName.slice(0, 500),
+          eventKind: effectiveOrg ? 'client_meeting' : 'partner_sync',
+          status: 'tentative',
+          startAt: scheduleStartAt,
+          endAt: resolvedEndAt,
+          agendaSummary: cleanSummary.slice(0, 2000),
+          sourceChannel: schedChannel,
+          calendarSyncState: 'pending',
+          dataScope: 'company_internal',
+          dedupeKey: `intake-sched-${salesKey([intake.id]).slice(0, 20)}`,
+          ownerPersonId: ownerPerson.ref.id,
+          matchedOrganizationId: effectiveOrg?.ref.id,
+          matchedOpportunityId: effectiveOpp?.ref.id,
+          sourceSystem: p.channel,
+          sourceId: p.sourceId,
+          occurredAt: p.occurredAt,
+          confirmationState: 'provisional',
+        }));
+        await linkBatch(graph, [
+          { type: 'ScheduleEventOwner', from: schedRef, to: ownerPerson.ref },
+          effectiveOrg && { type: 'ScheduleEventOrganization', from: schedRef, to: effectiveOrg.ref },
+          effectiveOpp && { type: 'ScheduleEventOpportunity', from: schedRef, to: effectiveOpp.ref },
+          { type: 'ScheduleEventIntake', from: schedRef, to: intake },
+        ]);
+      }
     }
 
-    // Annotate linked pending Decision with the structured AIP consultation brief (keeping DecisionStatusLog intact)
+    const nextTriageState =
+      recommendedDisposition === 'archive_noise'
+        ? 'archived_noise'
+        : ['submit_sales_signal', 'create_work_item', 'request_collateral', 'schedule_tentative'].includes(recommendedDisposition)
+          ? 'signal_submitted'
+          : 'decision_escalated';
+
+    // Annotate or close linked pending Decision cleanly (keeping DecisionStatusLog intact)
     const [escalatedDec] = await graph.follow(intake, 'escalatedDecision');
     if (escalatedDec && escalatedDec.properties.status === 'pending') {
       const aipNote = `[AIP ${aipConfig.model} 会诊=${recommendedDisposition}, 置信度=${Math.round(aipConfidence)}%] ${cleanSummary}`;
@@ -1714,12 +1883,29 @@ function proposeCommunicationIntakeConsultation({
       const mergedOpts = existingOpts.includes('[AIP ')
         ? existingOpts.replace(/\[AIP [^\n]+$/, aipNote)
         : (existingOpts ? existingOpts + '\n' + aipNote : aipNote);
-      await graph.edit(escalatedDec.ref, escalatedDec.revision, withUpdatedAt({
-        optionsSummary: mergedOpts.slice(0, 2000),
-      }));
+      const siblings = await graph.follow(escalatedDec.ref, 'sourceIntakes');
+      const hasOtherOpen = siblings.some(
+        item => item.ref.id !== intake.id && item.properties.triageState === 'decision_escalated',
+      );
+      if (nextTriageState !== 'decision_escalated' && !hasOtherOpen) {
+        const ts = nowIso(context);
+        await graph.edit(escalatedDec.ref, escalatedDec.revision, withUpdatedAt({
+          status: 'decided',
+          decisionOutcome: (`[会诊结案·${recommendedDisposition}] ${cleanSummary}`).slice(0, 2000),
+          rationale: aipNote.slice(0, 2000),
+          decidedAt: ts,
+          decidedBy: actorId(context),
+          optionsSummary: mergedOpts.slice(0, 2000),
+        }));
+      } else {
+        await graph.edit(escalatedDec.ref, escalatedDec.revision, withUpdatedAt({
+          optionsSummary: mergedOpts.slice(0, 2000),
+        }));
+      }
     }
 
     await graph.edit(intake, row.revision, withUpdatedAt({
+      triageState: nextTriageState,
       aipConsultationStatus: 'approved',
       aipRecommendedDisposition: recommendedDisposition,
       aipConsultationSummary: cleanSummary.slice(0, 4000),
@@ -2203,7 +2389,23 @@ function resolveDecision({
   basisEvidence,
 }, context) {
   return context.edit(decision, async graph => {
-    const ts = nowIso();
+    const ts = nowIso(context);
+    const closeLinkedEscalatedIntakes = async outcomeLabel => {
+      if (typeof graph.follow !== 'function') return;
+      const linkedIntakes = await graph.follow(decision, 'sourceIntakes').catch(() => []);
+      for (const intakeRow of linkedIntakes) {
+        if (intakeRow?.properties?.triageState !== 'decision_escalated') continue;
+        const emitted = await graph.follow(intakeRow.ref, 'emittedEvidence').catch(() => []);
+        const nextState = emitted.length > 0 ? 'signal_submitted' : 'archived_noise';
+        const nextConsultStatus =
+          intakeRow.properties.aipConsultationStatus === 'approved' ? 'approved' : 'dismissed';
+        await graph.edit(intakeRow.ref, intakeRow.revision, withUpdatedAt({
+          triageState: nextState,
+          aipConsultationStatus: nextConsultStatus,
+          triageOutcome: (outcomeLabel || '关联待决事项已定案，沟通分诊闭环').slice(0, 2000),
+        }));
+      }
+    };
     if (status === 'decided') {
       await graph.edit(decision, expectedRevision, compact({
         status: 'decided',
@@ -2218,6 +2420,7 @@ function resolveDecision({
         const source = await addEvidence(graph, evidenceId, '决定依据来源', 'confirmed_scope', basisEvidence);
         await replaceSingleLink(graph, 'DecisionEvidence', 'basisEvidence', decision, source);
       }
+      await closeLinkedEscalatedIntakes(decisionOutcome ? `关联决策已定案：${decisionOutcome}` : undefined);
       return;
     }
 
@@ -2238,6 +2441,7 @@ function resolveDecision({
         await link(graph, 'DecisionEvidence', decision, source);
       }
     }
+    await closeLinkedEscalatedIntakes(supersededReason ? `关联决策已替代：${supersededReason}` : '关联决策已被替代，沟通分诊闭环');
   });
 }
 
@@ -3100,9 +3304,11 @@ async function getCommunicationIntakeContext({ intake }, { objects }) {
 async function validateCommunicationIntakeConsultation({ intake }, { objects }) {
   const row = await objects.read(intake);
   const p = row.properties;
-  const [[org], [ev]] = await allOrSerial([
+  const [[org], [ev], [colReq], [schedEv]] = await allOrSerial([
     () => objects.follow(intake, 'matchedOrganization'),
     () => objects.follow(intake, 'emittedEvidence'),
+    () => objects.follow(intake, 'salesCollateralRequests').catch(() => []),
+    () => objects.follow(intake, 'scheduleEvents').catch(() => []),
   ]);
 
   const base = {
@@ -3134,6 +3340,20 @@ async function validateCommunicationIntakeConsultation({ intake }, { objects }) 
     }
     if (!ev || !ev.ref.id.startsWith('ev-sales-')) {
       return { ...base, valid: false, reason: 'submit_sales_signal 建议必须已生成 ev-sales-* 待处理商务信号证据' };
+    }
+  } else if (p.aipRecommendedDisposition === 'create_work_item') {
+    const wiId = 'wi-intake-' + salesKey([intake.id]).slice(0, 20);
+    const [wi] = await objects.queryAll({ type: 'WorkItem', where: { id: wiId } }).catch(() => []);
+    if (!wi) {
+      return { ...base, valid: false, reason: 'create_work_item 建议必须已生成对应的 wi-intake-* 执行工作项' };
+    }
+  } else if (p.aipRecommendedDisposition === 'request_collateral') {
+    if (!colReq) {
+      return { ...base, valid: false, reason: 'request_collateral 建议必须已生成关联的 SalesCollateralRequest' };
+    }
+  } else if (p.aipRecommendedDisposition === 'schedule_tentative') {
+    if (!schedEv || schedEv.properties?.status !== 'tentative') {
+      return { ...base, valid: false, reason: 'schedule_tentative 建议必须已生成关联的待确认 ScheduleEvent(tentative)' };
     }
   }
   return { ...base, valid: true, reason: null };
@@ -4989,6 +5209,12 @@ async function reconcileOutreachThreadInGraph(graph, {
   if (replyState === 'replied') {
     cadenceStage = 'completed';
     nextFollowUpAt = undefined;
+  } else if (
+    ['awaiting_reply', 'follow_up_due', 'follow_up_sent'].includes(replyState) &&
+    ['completed', 'dormant'].includes(cadenceStage)
+  ) {
+    // Reopening a previously replied/dormant thread with new outbound traffic resets cadenceStage
+    cadenceStage = 'initial';
   }
 
   const effDirection = effOutbound && effInbound ? 'bidirectional' : direction;
@@ -8627,15 +8853,25 @@ function reconcileGrowthFunnelAttribution({ hypothesis, opportunity, evidence, i
   });
 }
 
-function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason }, context) {
+export function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason }, context) {
   const depId = `dep-seo-index-${webPage.id}`.slice(0, 80);
   const depRef = ref('Dependency', depId);
   return context.edit(depRef, async graph => {
     const pageRow = await graph.read(webPage);
     const p = pageRow.properties;
+    const pages = await context.objects.queryAll({ type: 'WebPage' });
+    if (!pages.some(row => row.ref.id === webPage.id &&
+        row.revision === pageRow.revision)) throw new Error('无法核实 SEO 页面归属');
+    if (!canonicalWebPages(pages).some(row => row.ref.id === webPage.id)) return;
     const isCore = CORE_SEO_PAGE_ROLES.has(p.pageRole);
-    const hasRegression = p.indexStatus !== 'indexed' || p.canonicalOk === false;
+    const measured = p.htmlSignalsMeasured !== false && p.httpStatus !== 404;
+    // HTTP availability has its own alert. Neither open nor close a canonical
+    // regression on the strength of an old HTML observation.
+    if (isCore && !measured && p.indexStatus === 'indexed') return;
+    const hasRegression = p.indexStatus !== 'indexed' || (measured && p.canonicalOk === false);
     const existing = await readIfExists(graph, depRef);
+    if (existing && (existing.properties.sourceSystem !== 'automate:rule-seo-index-regression' ||
+        existing.properties.sourceId !== webPage.id)) throw new Error('SEO 依赖归属不一致');
     const ts = nowIso(context);
     if (!isCore || !hasRegression) {
       if (existing && existing.properties.status === 'active') {
@@ -8647,8 +8883,9 @@ function handleSeoIndexRegression({ webPage, project, blockerOwnerPerson, reason
       }
       return;
     }
-    const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${p.canonicalOk ?? 'unmeasured'}`;
+    const detail = reason ?? `核心页面 ${p.path} (${p.pageRole}) 索引异常：indexStatus=${p.indexStatus}, canonicalOk=${measured ? p.canonicalOk ?? 'unmeasured' : 'unmeasured'}`;
     if (existing) {
+      if (existing.properties.status === 'active' && existing.properties.reason === detail.slice(0, 2000)) return;
       await graph.edit(depRef, existing.revision, withUpdatedAt({
         status: 'active',
         reason: detail.slice(0, 2000),
@@ -8731,7 +8968,15 @@ async function listWebPages({ locale, pageRole, indexStatus } = {}, { objects })
     .filter(row => Object.entries(where).every(([field, value]) => row.properties[field] === value));
   return {
     total: rows.length,
-    items: rows.map(r => ({ ref: r.ref, revision: r.revision, ...r.properties })),
+    items: rows.map(r => {
+      const view = { ref: r.ref, revision: r.revision, ...r.properties };
+      // A manual registration can retain a historical edit even when the source omits the field.
+      if (view.htmlSignalsMeasured === false || view.httpStatus === 404) {
+        delete view.canonicalOk;
+        delete view.hreflangOk;
+      }
+      return view;
+    }),
   };
 }
 
@@ -9118,12 +9363,77 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
       geoCitationRateStatus: measuredRuns.length > 0 ? 'measured' : '未测量',
     },
     bottlenecks: {
+      // A current-state, in-app alert. No external action or inference about search indexing.
+      httpNotFound: pages.filter(p => p.properties.httpStatus === 404).map(({ ref, properties }) => ({
+        id: ref.id, path: properties.path, httpStatus: 404, observedAt: properties.httpObservedAt ?? null,
+      })),
       prMergedAwaitingDeploy: hypotheses.filter(h => h.properties.stage === 'pr_merged').map(h => h.ref.id),
       deployedAwaitingRecrawl: hypotheses.filter(h => h.properties.stage === 'deployed').map(h => h.ref.id),
       distributionPendingApproval: distAssets.filter(d => d.properties.status === 'pending_approval').map(d => d.ref.id),
     },
     machineryCompliance: compliance,
   };
+}
+
+// Executed by the native pipeline before indexing. A registered URL can also have
+// historical alias objects, which must never receive a new observation.
+export async function verifyRegisteredWebPageCrawl(input, { objects }) {
+  const row = normalizePipelineRow(input);
+  const fail = reason => { throw new Error('站点巡检核验失败 ' + reason); };
+  const status = row.httpStatus;
+  if (![200, 404].includes(status)) fail('HTTP_STATUS_UNVERIFIED');
+  if (!isCanonicalHttpsUrl(row.url, row.path)) fail('UNTRUSTED_URL');
+  const url = new URL(row.url);
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(url.origin) ||
+      row.url !== url.origin + url.pathname || row.path !== url.pathname ||
+      row.sourceSystem !== 'pipe-mdn-site-crawl' || row.sourceId !== row.path) fail('UNTRUSTED_URL');
+  const at = Date.parse(row.httpObservedAt);
+  if (!Number.isFinite(at) || new Date(at).toISOString() !== row.httpObservedAt ||
+      at > Date.now() || row.occurredAt !== row.httpObservedAt ||
+      row.sourceVersion !== 'crawl:' + row.httpObservedAt.slice(0, 10)) fail('UNVERIFIED_TIME');
+  const pages = canonicalWebPages(await objects.queryAll({ type: 'WebPage' }));
+  const page = pages.find(p => p.ref.id === row.id);
+  if (!page || ['id', 'url', 'path', 'locale', 'name', 'contentIdentity', 'dataScope', 'pageRole']
+    .some(k => page.properties[k] !== row[k])) fail('UNREGISTERED_OWNER');
+  const old = page.properties;
+  if (old.httpObservedAt && (at < Date.parse(old.httpObservedAt) ||
+      (row.httpObservedAt === old.httpObservedAt && status !== old.httpStatus))) fail('STALE_RESPONSE');
+  if (status === 200 && (row.canonicalOk !== true || row.hreflangOk !== true)) fail('SEO_TAG_MISMATCH');
+  if (status === 404 && (row.canonicalOk !== undefined || row.hreflangOk !== undefined ||
+      row.indexStatus !== 'unknown')) fail('NO_HTML_EXPECTED');
+  if (!['noindex_intended', 'unknown'].includes(row.indexStatus)) fail('GSC_OWNED');
+  // A direct robots directive is crawl evidence. Removing it only establishes
+  // unknown, never indexed. GSC remains first in the WebPage source policy.
+  const indexStatus = status === 200 && (row.indexStatus === 'noindex_intended' || old.indexStatus === 'noindex_intended')
+    ? row.indexStatus : old.indexStatus;
+  return {
+    ...row, indexStatus, htmlSignalsMeasured: status === 200,
+    canonicalOk: status === 404 ? null : true, hreflangOk: status === 404 ? null : true,
+    http_latency_ms: buildDefaultWebPageTspRefs(row.id).httpLatencyMs,
+  };
+}
+
+// Executed by pipe-mdn-gsc-sync v1.1.0 before indexing: keeps /hyperframes/* and
+// unregistered leaked URLs quarantined while letting registered retired pages pass
+// without false sitemap_unregistered_leaked_url quarantine spikes.
+export async function verifyRegisteredWebPageGsc(input, { objects }) {
+  const row = normalizePipelineRow(input);
+  const fail = reason => { throw new Error('站点 GSC 核验失败 ' + reason); };
+  if (typeof row.path !== 'string' || /^\/hyperframes(?:\/|$)/i.test(row.path)) fail('HYPERFRAMES_LEAK');
+  if (!isCanonicalHttpsUrl(row.url, row.path)) fail('UNTRUSTED_URL');
+  const url = new URL(row.url);
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(url.origin) ||
+      row.url !== url.origin + url.pathname || row.path !== url.pathname) fail('UNTRUSTED_URL');
+  const inSitemap = row.inSitemap === true || row.inSitemap === 'true';
+  if (!inSitemap) {
+    const pages = canonicalWebPages(await objects.queryAll({ type: 'WebPage' }));
+    const owner = pages.find(p => p.ref.id === row.id);
+    if (!owner || ['id', 'url', 'path', 'locale'].some(k => owner.properties[k] !== row[k])) {
+      fail('UNREGISTERED_LEAKED_URL');
+    }
+  }
+  const { inSitemap: _omitInSitemap, ...clean } = row;
+  return clean;
 }
 
 function makeSeoGeoSourceProjection(objectType, fieldMapping) {
@@ -11134,6 +11444,8 @@ export function register() {
     ['ReconcileGrowthFunnelAttribution', reconcileGrowthFunnelAttribution],
     ['HandleSeoIndexRegression', handleSeoIndexRegression],
     ['HandleSeoPipelineAuthStale', handleSeoPipelineAuthStale],
+    ['VerifyRegisteredWebPageCrawl', verifyRegisteredWebPageCrawl],
+    ['VerifyRegisteredWebPageGsc', verifyRegisteredWebPageGsc],
     ['GetSeoGeoOpsOverview', getSeoGeoOpsOverview],
     ['ListWebPages', listWebPages],
     ['ListBuyerIntentClusters', listBuyerIntentClusters],
@@ -11248,7 +11560,7 @@ export function register() {
       ['WebPageSiteCrawlSource', makeSeoGeoSourceProjection('WebPage', {
         id: 'id', name: 'name', url: 'url', path: 'path', locale: 'locale',
         pageRole: 'pageRole', contentIdentity: 'contentIdentity', indexStatus: 'indexStatus',
-        canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus',
+        canonicalOk: 'canonicalOk', hreflangOk: 'hreflangOk', httpStatus: 'httpStatus', httpObservedAt: 'httpObservedAt', htmlSignalsMeasured: 'htmlSignalsMeasured',
         dataScope: 'dataScope',
         httpLatencyMs: 'http_latency_ms',
         sourceSystem: 'sourceSystem', sourceId: 'sourceId', sourceVersion: 'sourceVersion', occurredAt: 'occurredAt',
@@ -11633,7 +11945,7 @@ export function evaluateMdnCompanyRelease(model, bindings) {
       },
       {
         name: 'machinery_process_logs_intact',
-        passed: machineryLogs.length >= 11,
+        passed: machineryLogs.length >= 19,
         detail: `${machineryLogs.length} Machinery ProcessLog ObjectTypes active`,
       },
       {

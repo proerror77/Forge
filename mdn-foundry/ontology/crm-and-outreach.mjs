@@ -1553,7 +1553,10 @@ export const crmObjectTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "required": false,
@@ -4888,7 +4891,10 @@ export const crmActionTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "consultationSummary": {
@@ -4947,6 +4953,69 @@ export const crmActionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "workItemTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "workItemDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "workItemDueCondition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "workItemProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "collateralKind": {
+          "type": "string",
+          "enum": [
+            "company_intro",
+            "pitch_deck",
+            "capability_sheet",
+            "pilot_proposal",
+            "case_study"
+          ]
+        },
+        "collateralTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleStartAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "scheduleEndAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -8574,7 +8643,10 @@ export const crmFunctionTypes = [
             "archive_noise",
             "submit_sales_signal",
             "keep_decision_pending",
-            "escalate_delivery_issue"
+            "escalate_delivery_issue",
+            "create_work_item",
+            "request_collateral",
+            "schedule_tentative"
           ]
         },
         "consultationSummary": {
@@ -8633,6 +8705,69 @@ export const crmFunctionTypes = [
           "type": "string",
           "minLength": 1,
           "maxLength": 2000
+        },
+        "workItemTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "workItemDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "workItemDueCondition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "workItemProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "collateralKind": {
+          "type": "string",
+          "enum": [
+            "company_intro",
+            "pitch_deck",
+            "capability_sheet",
+            "pilot_proposal",
+            "case_study"
+          ]
+        },
+        "collateralTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "scheduleStartAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "scheduleEndAt": {
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [
@@ -12923,6 +13058,40 @@ export const communicationIntakeMachinery = {
       "execution": {
         "subject": "intake"
       }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "signal_submitted",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "archived_noise",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "decision_escalated",
+      "action": "ProposeCommunicationIntakeConsultation",
+      "execution": {
+        "subject": "intake"
+      }
+    },
+    {
+      "from": "decision_escalated",
+      "to": "archived_noise",
+      "action": "ResolveDecision"
+    },
+    {
+      "from": "decision_escalated",
+      "to": "signal_submitted",
+      "action": "ResolveDecision"
     }
   ],
   "subprocesses": [
@@ -12999,7 +13168,7 @@ export const outreachThreadMachinery = {
     },
     {
       "name": "replied",
-      "terminal": true
+      "dwellSeconds": 1209600
     },
     {
       "name": "dormant",
@@ -13022,8 +13191,18 @@ export const outreachThreadMachinery = {
     },
     {
       "from": null,
+      "to": "awaiting_reply",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": null,
       "to": "replied",
       "action": "UpsertOutreachThread"
+    },
+    {
+      "from": null,
+      "to": "replied",
+      "action": "TriageCommunicationIntake"
     },
     {
       "from": null,
@@ -13031,6 +13210,11 @@ export const outreachThreadMachinery = {
       "action": "ScanDueOutreachAndOpportunities"
     },
     {
+      "from": null,
+      "to": "closed",
+      "action": "UpsertOutreachThread"
+    },
+    {
       "from": "awaiting_reply",
       "to": "follow_up_due",
       "action": "ScanDueOutreachAndOpportunities"
@@ -13044,6 +13228,24 @@ export const outreachThreadMachinery = {
       }
     },
     {
+      "from": "awaiting_reply",
+      "to": "awaiting_reply",
+      "action": "CheckOutreachSilence",
+      "execution": {
+        "subject": "thread"
+      }
+    },
+    {
+      "from": "awaiting_reply",
+      "to": "follow_up_sent",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "awaiting_reply",
+      "to": "bounced",
+      "action": "UpsertOutreachThread"
+    },
+    {
       "from": "follow_up_sent",
       "to": "follow_up_due",
       "action": "ScanDueOutreachAndOpportunities"
@@ -13055,6 +13257,29 @@ export const outreachThreadMachinery = {
       "execution": {
         "subject": "thread"
       }
+    },
+    {
+      "from": "follow_up_sent",
+      "to": "follow_up_sent",
+      "action": "CheckOutreachSilence",
+      "execution": {
+        "subject": "thread"
+      }
+    },
+    {
+      "from": "follow_up_sent",
+      "to": "awaiting_reply",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_sent",
+      "to": "bounced",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_sent",
+      "to": "closed",
+      "action": "UpsertOutreachThread"
     },
     {
       "from": "follow_up_due",
@@ -13073,6 +13298,31 @@ export const outreachThreadMachinery = {
       }
     },
     {
+      "from": "follow_up_due",
+      "to": "awaiting_reply",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_due",
+      "to": "awaiting_reply",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": "follow_up_due",
+      "to": "follow_up_sent",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_due",
+      "to": "bounced",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_due",
+      "to": "closed",
+      "action": "UpsertOutreachThread"
+    },
+    {
       "from": "follow_up_proposed",
       "to": "follow_up_sent",
       "action": "RecordExternalDispatchReceipt"
@@ -13083,9 +13333,24 @@ export const outreachThreadMachinery = {
       "action": "UpsertOutreachThread"
     },
     {
+      "from": "follow_up_proposed",
+      "to": "awaiting_reply",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_proposed",
+      "to": "closed",
+      "action": "UpsertOutreachThread"
+    },
+    {
       "from": "awaiting_reply",
       "to": "replied",
       "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "awaiting_reply",
+      "to": "replied",
+      "action": "TriageCommunicationIntake"
     },
     {
       "from": "follow_up_due",
@@ -13093,13 +13358,63 @@ export const outreachThreadMachinery = {
       "action": "UpsertOutreachThread"
     },
     {
+      "from": "follow_up_due",
+      "to": "replied",
+      "action": "TriageCommunicationIntake"
+    },
+    {
       "from": "follow_up_proposed",
+      "to": "replied",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "follow_up_proposed",
+      "to": "replied",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": "follow_up_sent",
       "to": "replied",
       "action": "UpsertOutreachThread"
     },
     {
       "from": "follow_up_sent",
       "to": "replied",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": "replied",
+      "to": "awaiting_reply",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": "replied",
+      "to": "awaiting_reply",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "replied",
+      "to": "follow_up_sent",
+      "action": "TriageCommunicationIntake"
+    },
+    {
+      "from": "replied",
+      "to": "follow_up_sent",
+      "action": "UpsertOutreachThread"
+    },
+    {
+      "from": "replied",
+      "to": "follow_up_due",
+      "action": "ScanDueOutreachAndOpportunities"
+    },
+    {
+      "from": "replied",
+      "to": "dormant",
+      "action": "ScanDueOutreachAndOpportunities"
+    },
+    {
+      "from": "replied",
+      "to": "closed",
       "action": "UpsertOutreachThread"
     },
     {
@@ -13200,6 +13515,27 @@ export const salesCollateralMachinery = {
       "action": "TriageCommunicationIntake"
     },
     {
+      "from": null,
+      "to": "requested",
+      "action": "ProposeCommunicationIntakeConsultation"
+    },
+    {
+      "from": "requested",
+      "to": "generating",
+      "action": "ProposeTailoredSalesCollateral",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "generating",
+      "to": "proposed",
+      "action": "ProposeTailoredSalesCollateral",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
       "from": "requested",
       "to": "proposed",
       "action": "ProposeTailoredSalesCollateral",
@@ -13209,8 +13545,69 @@ export const salesCollateralMachinery = {
     },
     {
       "from": "proposed",
+      "to": "approved",
+      "action": "MergeSalesCollateralProposal",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "approved",
+      "to": "delivered",
+      "action": "MarkSalesCollateralDelivered",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "approved",
       "to": "delivered",
       "action": "RecordExternalDispatchReceipt"
+    },
+    {
+      "from": "proposed",
+      "to": "delivered",
+      "action": "MarkSalesCollateralDelivered",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "proposed",
+      "to": "delivered",
+      "action": "RecordExternalDispatchReceipt"
+    },
+    {
+      "from": "requested",
+      "to": "rejected",
+      "action": "ProposeTailoredSalesCollateral",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "generating",
+      "to": "rejected",
+      "action": "ProposeTailoredSalesCollateral",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "proposed",
+      "to": "rejected",
+      "action": "MergeSalesCollateralProposal",
+      "execution": {
+        "subject": "request"
+      }
+    },
+    {
+      "from": "approved",
+      "to": "rejected",
+      "action": "MarkSalesCollateralDelivered",
+      "execution": {
+        "subject": "request"
+      }
     }
   ],
   "metrics": {
@@ -13257,6 +13654,89 @@ export const salesCollateralMachinery = {
           "color": "red"
         }
       ]
+    }
+  }
+};
+
+const ORG_ACTIVE_STATUSES = ['target', 'contacted', 'proposal_sent', 'negotiation', 'signed', 'paused'];
+const ORG_ALL_STATUSES = [...ORG_ACTIVE_STATUSES, 'churned'];
+
+export const organizationCustomerMachinery = {
+  "states": [
+    { "name": "target", "dwellSeconds": 2592000 },
+    { "name": "contacted", "dwellSeconds": 1209600 },
+    { "name": "proposal_sent", "dwellSeconds": 1209600 },
+    { "name": "negotiation", "dwellSeconds": 1209600 },
+    { "name": "signed", "dwellSeconds": 7776000 },
+    { "name": "paused", "dwellSeconds": 2592000 },
+    { "name": "churned", "terminal": true }
+  ],
+  "transitions": [
+    ...ORG_ALL_STATUSES.map(to => ({ from: null, to })),
+    ...ORG_ALL_STATUSES.map(to => ({ from: null, to, action: "RegisterOrganization" })),
+    ...ORG_ACTIVE_STATUSES.flatMap(from =>
+      ORG_ALL_STATUSES.map(to => ({
+        from,
+        to,
+        action: "UpdateOrganizationProfile",
+      })),
+    ),
+    ...ORG_ACTIVE_STATUSES.map(from => ({
+      from,
+      to: "churned",
+      action: "MergeOrganizations",
+    })),
+  ],
+  "metrics": {
+    "node": {
+      "label": "组织客户状态数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "家",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 30, "color": "amber" }, { "min": 80, "color": "red" }]
+    },
+    "edge": {
+      "label": "客户状态流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 15, "color": "amber" }, { "min": 40, "color": "red" }]
+    }
+  }
+};
+
+export const evidenceMeetingFollowThroughMachinery = {
+  "states": [
+    { "name": "pending", "dwellSeconds": 86400 },
+    { "name": "proposed", "dwellSeconds": 86400 },
+    { "name": "completed", "terminal": true },
+    { "name": "skipped", "terminal": true }
+  ],
+  "transitions": [
+    { "from": null, "to": "pending" },
+    { "from": null, "to": "pending", "action": "RecordEvidence" },
+    { "from": null, "to": "skipped", "action": "RecordEvidence" },
+    { "from": "pending", "to": "proposed", "action": "ProposePostMeetingFollowThrough", "execution": { "subject": "evidence" } },
+    { "from": "proposed", "to": "proposed", "action": "ProposePostMeetingFollowThrough", "execution": { "subject": "evidence" } },
+    { "from": "pending", "to": "skipped", "action": "ProposePostMeetingFollowThrough", "execution": { "subject": "evidence" } },
+    { "from": "pending", "to": "completed", "action": "MergePostMeetingFollowThrough", "execution": { "subject": "evidence" } },
+    { "from": "proposed", "to": "completed", "action": "MergePostMeetingFollowThrough", "execution": { "subject": "evidence" } },
+    { "from": "proposed", "to": "skipped", "action": "MergePostMeetingFollowThrough", "execution": { "subject": "evidence" } }
+  ],
+  "metrics": {
+    "node": {
+      "label": "会后跟进证据数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "条",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 10, "color": "amber" }, { "min": 30, "color": "red" }]
+    },
+    "edge": {
+      "label": "会后跟进流转次数",
+      "aggregation": { "op": "count" },
+      "decimals": 0,
+      "unit": "次",
+      "colors": [{ "min": 0, "color": "green" }, { "min": 5, "color": "amber" }, { "min": 15, "color": "red" }]
     }
   }
 };

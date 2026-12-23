@@ -1,11 +1,11 @@
 // ===========================================================================
-// MDNCompany v0.8.3 — Foundation Module
+// MDNCompany v0.8.7 — Foundation Module
 // Shared properties, type groups, core interfaces, schema-level data
 // classifications, Scenario merge contracts, and cross-domain functions.
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.3";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.8.7";
 
 /**
  * Schema-level Foundry data protection classifications applied to sensitive
@@ -852,7 +852,10 @@ export const communicationIntakeMergeAction = {
         "Evidence",
         "Decision",
         "Organization",
-        "Opportunity"
+        "Opportunity",
+        "WorkItem",
+        "SalesCollateralRequest",
+        "ScheduleEvent"
       ],
       "linkTypes": [
         "CommunicationIntakeOrganization",
@@ -860,7 +863,17 @@ export const communicationIntakeMergeAction = {
         "CommunicationIntakeEvidence",
         "EvidenceOrganization",
         "EvidenceOpportunity",
-        "EvidenceSalesOwner"
+        "EvidenceSalesOwner",
+        "WorkItemProject",
+        "WorkItemOwnerPerson",
+        "SalesCollateralRequestOwner",
+        "SalesCollateralRequestOrganization",
+        "SalesCollateralRequestOpportunity",
+        "SalesCollateralRequestIntake",
+        "ScheduleEventOwner",
+        "ScheduleEventOrganization",
+        "ScheduleEventOpportunity",
+        "ScheduleEventIntake"
       ]
     }
   ],

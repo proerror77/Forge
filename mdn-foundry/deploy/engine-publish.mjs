@@ -1051,6 +1051,7 @@ async function runCli(argv) {
     { ensureColumnOnline, createIndexConcurrently },
     implModule,
     databaseModule,
+    workflowRecordsModule,
   ] = await Promise.all([
     ...[
       'packages/runtime/installation.js',
@@ -1063,6 +1064,7 @@ async function runCli(argv) {
     ].map(from),
     from('packages/runtime/implementation.js').catch(() => ({})),
     from('packages/runtime/database.js').catch(() => ({})),
+    from('packages/runtime/workflow-records.js').catch(() => ({})),
   ]);
   const computeOntologyRuntimeId =
     typeof databaseModule.computeOntologyRuntimeId === 'function' ? databaseModule.computeOntologyRuntimeId : null;
@@ -1124,11 +1126,17 @@ async function runCli(argv) {
         { table: 'tasks', column: 'task_kind', definition: `text NOT NULL DEFAULT 'user'` },
         { table: 'tasks', column: 'first_claimed_at', definition: 'timestamptz' },
         { table: 'tasks', column: 'cooperative_refunds', definition: 'integer NOT NULL DEFAULT 0' },
+        { table: 'workflow_runs', column: 'workflow_revision', definition: 'integer' },
+        { table: 'workflow_runs', column: 'workflow_llm_digest', definition: 'text' },
+        { table: 'workflow_runs', column: 'publication_generation', definition: 'bigint' },
       ];
       const addedTaskCols = [];
       for (const col of taskCols) {
         const res = await ensureColumnOnline(db, col, opts);
         if (res.added) addedTaskCols.push(col.column);
+      }
+      if (typeof workflowRecordsModule.initializeWorkflowRevisions === 'function') {
+        await workflowRecordsModule.initializeWorkflowRevisions(db);
       }
       const linkIndexes = [
         { name: 'links_type_from', table: 'links', definition: '(projection,type,from_type,from_id,owner)' },

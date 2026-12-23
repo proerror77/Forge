@@ -102,11 +102,11 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.8.3');
-  assert.equal(doc.objectTypes.length, 38, 'Expected 31 v0.7.2 + 5 SEO/GEO + 2 ProcessLogs = 38 compiled ObjectTypes');
-  assert.equal(doc.linkTypes.length, 114, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 2 ProcessLog = 114 compiled LinkTypes');
+  assert.equal(doc.version, '0.8.7');
+  assert.equal(doc.objectTypes.length, 46, 'Expected 31 v0.7.2 + 5 SEO/GEO + 10 additional ProcessLogs = 46 compiled ObjectTypes');
+  assert.equal(doc.linkTypes.length, 122, 'Expected 86 v0.7.2 + 26 SEO/GEO/Blockable + 10 ProcessLog = 122 compiled LinkTypes');
   assert.equal(doc.actionTypes.length, 86, 'Expected 66 v0.7.2 + 14 SEO/GEO + 2 ML Scoring + 4 release Actions = 86');
-  assert.equal(doc.functionTypes.length, 158, 'Expected 113 v0.7.2 + 36 SEO/GEO + 4 ML Scoring + 5 release Functions = 158');
+  assert.equal(doc.functionTypes.length, 160, 'Expected 113 v0.7.2 + 38 SEO/GEO + 4 ML Scoring + 5 release Functions = 160');
   assert.equal(doc.dataSources.length, 11, 'Expected 7 v0.7.2 + 4 SEO/GEO DataSources = 11');
   assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
@@ -384,9 +384,45 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.8.3');
+  assert.equal(ontology.version, '0.8.7');
   assert.equal(ontology.objectTypes.length, 26);
   assert.equal(ontology.dataSources.length, 11);
+});
+
+test('All 19 MDNCompany Machinery ProcessLogs have zero unreachable states and zero non-terminal dead-ends', async () => {
+  const engineDir = resolveDefaultFoundryEngineDir();
+  const { bundle } = await compileMdnCompanyOntology(engineDir);
+  const logs = bundle.document.objectTypes.filter(o => o.machinery);
+  assert.equal(logs.length, 19);
+  for (const log of logs) {
+    const { states, transitions } = log.machinery;
+    const stateSet = new Set(states.map(s => s.name));
+    const terminals = new Set(states.filter(s => s.terminal).map(s => s.name));
+    const out = new Map([...stateSet].map(s => [s, new Set()]));
+    const reachable = new Set();
+    const queue = [];
+    for (const t of transitions) {
+      if (t.from === null) {
+        if (!reachable.has(t.to)) {
+          reachable.add(t.to);
+          queue.push(t.to);
+        }
+      } else if (out.has(t.from)) {
+        out.get(t.from).add(t.to);
+      }
+    }
+    while (queue.length) {
+      const cur = queue.shift();
+      for (const nxt of out.get(cur) ?? []) {
+        if (!reachable.has(nxt)) {
+          reachable.add(nxt);
+          queue.push(nxt);
+        }
+      }
+    }
+    assert.deepEqual([...stateSet].filter(s => !reachable.has(s)), [], `${log.apiName} unreachable states`);
+    assert.deepEqual([...stateSet].filter(s => !terminals.has(s) && (out.get(s)?.size ?? 0) === 0), [], `${log.apiName} dead-end states`);
+  }
 });
 
 test('DecisionStatusLog Machinery permits DismissCommunicationIntake on pending and already-decided Decisions', async () => {

@@ -12,7 +12,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -341,7 +341,144 @@ async function queryLink(gatewayUrl, token, targetType, fromRef, linkName, fetch
   return data.items;
 }
 
-const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人/i;
+const PERSONAL_CALENDAR_RE = /健身|泰拳|医院|体检|牙科|理发|私教|家人|聚餐|生日|旅游|休假|电影|演唱会|拳赛|私人|^\s*\[(?:私人|个人|private)\]|PersonalLife\s+ID|(?:^|[\s·•\-（(])(?:爸|妈|爸爸|妈妈|父亲|母亲|父母|爷爷|奶奶|外公|外婆|老婆|媳妇|老公|儿子|女儿|孩子|亲戚|家姐|姐夫|表哥|表姐|表弟|表妹)|接机|送机|桃园|返台|回台北|回台湾/i;
+const PERSONAL_NON_BUSINESS_EVENT_KINDS = new Set([
+  'personal_booking',
+  'personal_appointment',
+  'personal_travel',
+  'personal_activity',
+  'family_event',
+  'social_gathering',
+  'health_fitness',
+]);
+
+async function loadPersonalCalendarDenyIds(fetchImpl = fetch, { strict = false } = {}) {
+  const denyIds = new Set();
+  try {
+    const personalHome = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
+    const tokensPath = join(personalHome, 'tokens.json');
+    if (!existsSync(tokensPath)) {
+      if (strict) throw new Error('个人日程隔离表核验失败');
+      return denyIds;
+    }
+    const token = JSON.parse(readFileSync(tokensPath, 'utf8'))?.tokens?.operator?.token;
+    if (typeof token !== 'string' || token.length < 16) {
+      if (strict) throw new Error('个人日程隔离表核验失败');
+      return denyIds;
+    }
+    const personalUrl = (process.env.PERSONAL_GATEWAY_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
+    const seen = new Set();
+    let cursor;
+    for (let page = 0; page < 50; page += 1) {
+      const res = await fetchImpl(`${personalUrl}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: { type: 'Event', limit: 100, ...(cursor ? { cursor } : {}) } }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) {
+        if (strict) throw new Error('个人日程隔离表核验失败');
+        return denyIds;
+      }
+      const data = await res.json();
+      if (!Array.isArray(data?.items)) {
+        if (strict) throw new Error('个人日程隔离表核验失败');
+        return denyIds;
+      }
+      for (const item of data.items) {
+        const p = item?.properties ?? {};
+        const calId = typeof p.externalCalendarEventId === 'string' ? p.externalCalendarEventId.trim() : '';
+        if (!calId) continue;
+        if (PERSONAL_NON_BUSINESS_EVENT_KINDS.has(p.eventKind)) denyIds.add(calId);
+      }
+      const next = data.nextCursor ?? data.cursor;
+      if (next == null || next === '') {
+        if (strict && (data.hasMore || data.has_more)) throw new Error('个人日程隔离表核验失败');
+        return denyIds;
+      }
+      if (!data.items.length || typeof next !== 'string' || !next.trim() || seen.has(next)) {
+        if (strict) throw new Error('个人日程隔离表核验失败');
+        return denyIds;
+      }
+      seen.add(next);
+      cursor = next;
+    }
+    if (strict) throw new Error('个人日程隔离表核验失败');
+  } catch (err) {
+    if (strict) throw new Error('个人日程隔离表核验失败');
+  }
+  return denyIds;
+}
+
+export function isPersonalCalendarEvent(summary, desc, externalCalendarEventId, personalDenyIds = null) {
+  const calId = typeof externalCalendarEventId === 'string' ? externalCalendarEventId.trim() : '';
+  if (calId && personalDenyIds?.has(calId)) return true;
+  const combined = `${String(summary ?? '').trim()} ${String(desc ?? '').trim()}`.trim();
+  if (!combined) return false;
+  return PERSONAL_CALENDAR_RE.test(combined);
+}
+
+const SCHEDULE_HEADERS = Object.freeze([
+  'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
+  'location', 'agendaSummary', 'sourceChannel',
+  'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
+  'dataScope', 'dedupeKey',
+  'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
+  'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+]);
+
+function hasNonEmptyMinuteArtifacts(content) {
+  if (!content || typeof content !== 'object') return false;
+  for (const key of ['chapters', 'keywords', 'outline', 'highlights', 'action_items', 'topics']) {
+    const val = content[key];
+    if (Array.isArray(val) && val.length > 0) return true;
+    if (typeof val === 'string' && val.trim().length > 0) return true;
+  }
+  return false;
+}
+
+export function loadMinutesPolicy(homeDir) {
+  if (!homeDir) return { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  const filePath = join(resolve(homeDir), 'state', 'minutes-adjudications.json');
+  if (!existsSync(filePath)) return { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    throw new Error('妙记裁决无效');
+  }
+  if (realpathSync(filePath) !== filePath || !st.isFile() || st.nlink !== 1 ||
+      st.uid !== process.getuid() || (st.mode & 0o077) !== 0) {
+    throw new Error('妙记裁决无效');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    throw new Error('妙记裁决无效');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1 ||
+      typeof parsed.allowEmptyArtifactQuarantine !== 'boolean' ||
+      !parsed.adjudications || typeof parsed.adjudications !== 'object' || Array.isArray(parsed.adjudications)) {
+    throw new Error('妙记裁决无效');
+  }
+  const adjudications = {};
+  for (const [tokenKey, entry] of Object.entries(parsed.adjudications)) {
+    if (!tokenKey.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error('妙记裁决无效');
+    }
+    if (!['assign_organization', 'exclude_non_single_org'].includes(entry.decision) ||
+        typeof entry.reason !== 'string' || !entry.reason.trim()) {
+      throw new Error('妙记裁决无效');
+    }
+    if (entry.decision === 'assign_organization' &&
+        (typeof entry.organizationId !== 'string' || !entry.organizationId.trim())) {
+      throw new Error('妙记裁决无效');
+    }
+    adjudications[tokenKey] = entry;
+  }
+  return { allowEmptyArtifactQuarantine: parsed.allowEmptyArtifactQuarantine, adjudications };
+}
 const SALES_ASSET_CATALOG = [
   {
     id: 'asset-sales-pitch-deck-v12',
@@ -513,6 +650,8 @@ async function fetchFeishuMinutesIntoMap({
   identityIssues,
   fullScan = false,
   minutesCounts,
+  emptyArtifactQuarantine = null,
+  adjudications = null,
   now = new Date(),
 }) {
   let newMinutesCount = 0;
@@ -594,6 +733,7 @@ async function fetchFeishuMinutesIntoMap({
       const occurredAt = new Date(milliseconds).toISOString();
       let summaryText = '';
       let todoText = '';
+      let isEmptyUpstreamArtifact = false;
       try {
         const detOut = await runCommand(
           larkCli,
@@ -607,15 +747,24 @@ async function fetchFeishuMinutesIntoMap({
         const entries = det?.data?.minutes ?? det?.data?.items;
         const entry = Array.isArray(entries) ? entries[0] : (det?.data ?? det);
         const content = entry?.artifacts ?? entry;
-        if ((fullScan || needsMetadata) && (det.ok === false || (det.code ?? 0) !== 0 ||
-            (entries && (!Array.isArray(entries) || entries.length !== 1)) ||
-            typeof content?.summary !== 'string' || !content.summary.trim() || !Array.isArray(content.todos) ||
-            (entry.minute_token ?? entry.token ?? entry.id) !== tokenKey ||
-            (entry.status !== undefined && String(entry.status) !== String(metadata.status)) ||
-            (entry.title != null && entry.title !== title) || (needsMetadata && !entry.title)))
+        const baseDetailValid = det.ok !== false && (det.code ?? 0) === 0 &&
+          (!entries || (Array.isArray(entries) && entries.length === 1)) &&
+          typeof content?.summary === 'string' && Array.isArray(content.todos) &&
+          (entry.minute_token ?? entry.token ?? entry.id) === tokenKey &&
+          (entry.status === undefined || String(entry.status) === String(metadata.status)) &&
+          (entry.title == null || entry.title === title) && (!needsMetadata || Boolean(entry.title));
+        // 严格区分：上游确认空产物（summary === '' 且 todos 为空且无章节/关键词等二次产物）走显式隔离计数，
+        // 绝不用标题替代摘要；空白字符串（如 ' '）或有待办/章节却缺摘要仍按详情损坏拒绝。
+        const emptyClipConfirmed = baseDetailValid && content.summary === '' &&
+          content.todos.length === 0 && !hasNonEmptyMinuteArtifacts(content);
+        if ((fullScan || needsMetadata) && (!baseDetailValid || (!content.summary.trim() && !emptyClipConfirmed)))
           throw new Error('妙记详情核对失败');
-        summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
-        todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
+        if (emptyClipConfirmed) {
+          isEmptyUpstreamArtifact = true;
+        } else {
+          summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
+          todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
+        }
       } catch (err) {
         if (fullScan) throw new Error('妙记详情核对失败');
         if (needsMetadata) {
@@ -624,8 +773,46 @@ async function fetchFeishuMinutesIntoMap({
         }
         warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
       }
+      if (isEmptyUpstreamArtifact) {
+        if (fullScan) {
+          minutesCounts.total++;
+          minutesCounts.emptyArtifacts++;
+          if (Array.isArray(emptyArtifactQuarantine)) {
+            emptyArtifactQuarantine.push({
+              tokenSha256: createHash('sha256').update(tokenKey).digest('hex').slice(0, 16),
+              status: String(metadata.status),
+              occurredAt,
+              reason: 'empty_upstream_artifacts',
+            });
+          }
+        } else {
+          warnings.push(`minutes empty upstream artifact quarantined (${createHash('sha256').update(tokenKey).digest('hex').slice(0, 12)})`);
+        }
+        continue;
+      }
 
-      const match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      const adjudication = adjudications && Object.hasOwn(adjudications, tokenKey) ? adjudications[tokenKey] : null;
+      let match;
+      if (adjudication) {
+        if (adjudication.decision === 'exclude_non_single_org') {
+          if (fullScan) {
+            minutesCounts.total++;
+            minutesCounts.adjudicatedExcluded = (minutesCounts.adjudicatedExcluded ?? 0) + 1;
+          }
+          continue;
+        }
+        const targetOrg = orgs.find(o => o.ref?.id === adjudication.organizationId &&
+          !['internal', 'vendor'].includes(o.properties?.orgRole) && o.properties?.confirmationState !== 'revoked');
+        if (!targetOrg) throw new Error('妙记裁决组织无效');
+        const oppIds = [...new Set((oppByOrgId.get(targetOrg.ref.id) ?? []).filter(Boolean))].sort();
+        match = {
+          organizationId: targetOrg.ref.id,
+          opportunityId: oppIds.length === 1 ? oppIds[0] : undefined,
+          issues: oppIds.length > 1 ? [{ field: 'matchedOpportunityId', reason: 'ambiguous_opportunity', candidateIds: oppIds }] : [],
+        };
+      } else {
+        match = matchScheduleRelationships(`${title} ${summaryText} ${todoText}`, orgs, oppByOrgId, { historical: true });
+      }
       if (fullScan) {
         minutesCounts.total++;
         if (match.issues.length) {
@@ -669,7 +856,7 @@ async function fetchFeishuMinutesIntoMap({
     }
   } catch (err) {
     if (fullScan) {
-      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复'].includes(err.message)) throw err;
+      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复', '妙记裁决无效', '妙记裁决组织无效'].includes(err.message)) throw err;
       throw new Error('妙记列表读取失败');
     }
     warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
@@ -700,6 +887,7 @@ function collectDuplicateScheduleEvidence(minutesById, blockedSchedules = new Se
 
 export function parseAuxArgs(argv = []) {
   let minutesOnly = false;
+  let minutesFullScan = false;
   let taskCompletionsOnly = false;
   let dryRun = false;
   let triggerPipelines = true;
@@ -707,13 +895,21 @@ export function parseAuxArgs(argv = []) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--minutes-only') minutesOnly = true;
+    else if (a === '--full-minutes') minutesFullScan = true;
     else if (a === '--task-completions-only') taskCompletionsOnly = true;
     else if (a === '--dry-run') dryRun = true;
     else if (a === '--trigger-pipelines') triggerPipelines = true;
     else if (a === '--no-trigger') triggerPipelines = false;
     else if (a === '--force-trigger') forceTrigger = true;
   }
-  return { minutesOnly, taskCompletionsOnly, dryRun, triggerPipelines, forceTrigger };
+  return {
+    minutesOnly,
+    ...(minutesFullScan ? { minutesFullScan } : {}),
+    taskCompletionsOnly,
+    dryRun,
+    triggerPipelines,
+    forceTrigger,
+  };
 }
 
 /**
@@ -748,6 +944,9 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     queryAllObjects(gatewayUrl, token, 'Evidence', fetchImpl),
   ]);
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
+  const minutesPolicy = loadMinutesPolicy(homeDir);
+  const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
+    ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
 
   const minutesById = seedExistingMinutesMap(existingEvidences);
   const newMinutesCount = await fetchFeishuMinutesIntoMap({
@@ -759,6 +958,9 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     runCommand,
     warnings,
     identityIssues,
+    fullScan: Boolean(opts.minutesFullScan),
+    minutesCounts,
+    adjudications: minutesPolicy.adjudications,
     now,
   });
 
@@ -910,21 +1112,19 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   // 1. schedule_events.csv (Feishu Calendar + existing ScheduleEvents)
   // =========================================================================
-  const scheduleHeaders = [
-    'id', 'name', 'eventKind', 'status', 'startAt', 'endAt',
-    'location', 'agendaSummary', 'sourceChannel',
-    'externalCalendarProvider', 'externalCalendarId', 'externalCalendarEventId', 'calendarSyncState',
-    'dataScope', 'dedupeKey',
-    'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId', 'relationshipReview',
-    'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
-  ];
+  const scheduleHeaders = [...SCHEDULE_HEADERS];
   const scheduleById = new Map();
   const identityIssues = [];
   const blockedSchedules = new Set();
+  const personalDenyIds = await loadPersonalCalendarDenyIds(fetchImpl);
   for (const sc of existingSchedules) {
     const p = sc.properties ?? {};
     const id = sc.ref?.id;
     if (!id) continue;
+    if (isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, personalDenyIds)) {
+      blockedSchedules.add(id);
+      continue;
+    }
     scheduleById.set(id, {
       id,
       name: p.name ?? '',
@@ -983,7 +1183,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     for (const { ev, identity, conflict } of observations.values()) {
       const summary = String(ev.summary || ev.title || '').trim();
       const desc = String(ev.description || '').trim();
-      if (!summary || PERSONAL_CALENDAR_RE.test(`${summary} ${desc}`)) continue;
+      if (!summary || isPersonalCalendarEvent(summary, desc, identity.eventId, personalDenyIds)) continue;
       if (String(ev.status || '').toLowerCase() === 'cancelled') continue;
 
       const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);
@@ -1064,6 +1264,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   // 2. meeting_minutes.csv (Feishu Minutes + completed client schedules + existing meeting Evidence)
   // =========================================================================
+  const minutesPolicy = loadMinutesPolicy(homeDir);
   const minutesById = seedExistingMinutesMap(existingEvidences);
   const newMinutesCount = await fetchFeishuMinutesIntoMap({
     minutesById,
@@ -1074,6 +1275,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     runCommand,
     warnings,
     identityIssues,
+    adjudications: minutesPolicy.adjudications,
     now,
   });
 
@@ -1236,8 +1438,286 @@ function readAssetCatalog(salesDir) {
   return { assetHeaders, assetRows };
 }
 
+export async function verifyScheduleSnapshot({
+  homeDir = resolveDefaultHome(),
+  gatewayUrl = resolveDefaultGatewayUrl(),
+  token,
+  now = new Date(),
+  fetchImpl = fetch,
+  runCommand = defaultExecRunner(),
+  larkCli = resolveDefaultLarkCli(),
+  personalDenyIds = null,
+  requirePersonalDenyList = true,
+  calendarId = 'primary',
+}) {
+  const types = ['Organization', 'Opportunity', 'ScheduleEvent'];
+  const groups = await Promise.all(types.map(t => queryAllObjects(gatewayUrl, token, t, fetchImpl)));
+  const [orgs, opps, existingSchedules] = groups;
+  for (const [i, rows] of groups.entries()) {
+    if (rows.some(o => !o.ref?.id || o.ref.type !== types[i] || o.properties?.id !== o.ref.id) ||
+        new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('来源对象身份缺失或重复');
+  }
+  const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
+  const denyIds = personalDenyIds instanceof Set
+    ? personalDenyIds
+    : (requirePersonalDenyList ? await loadPersonalCalendarDenyIds(fetchImpl, { strict: true }) : new Set());
+
+  const windowStartMs = now.getTime() - 7 * 86400_000;
+  const windowEndMs = now.getTime() + 14 * 86400_000;
+  const startSec = Math.floor(windowStartMs / 1000);
+  const endSec = Math.floor(windowEndMs / 1000);
+  const env = buildAugmentedEnv(process.env);
+  const INSTANCE_VIEW_CAP = 1000;
+
+  async function fetchInstanceViewRange(rangeStartSec, rangeEndSec) {
+    const collected = [];
+    let pageToken;
+    const pages = new Set();
+    do {
+      if (pages.size >= 50) throw new Error('日程分页超限');
+      const args = [
+        'calendar', 'events', 'instance_view',
+        '--calendar-id', calendarId,
+        '--start-time', String(rangeStartSec),
+        '--end-time', String(rangeEndSec),
+        '--as', 'user',
+        '--format', 'json',
+        ...(pageToken ? ['--params', JSON.stringify({ page_token: pageToken })] : []),
+      ];
+      let out;
+      try {
+        out = await runCommand(larkCli, args, { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
+      } catch {
+        throw new Error('日程列表读取失败');
+      }
+      if (out?.ok === false) throw new Error('日程列表读取失败');
+      let parsed;
+      try {
+        parsed = JSON.parse(String(out?.stdout ?? '').trim());
+      } catch {
+        throw new Error('日程列表读取失败');
+      }
+      const data = parsed?.data;
+      if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) {
+        throw new Error('日程列表读取失败');
+      }
+      if (data.items.length >= INSTANCE_VIEW_CAP) throw new Error('日程分页不完整');
+      collected.push(...data.items);
+      if (data.has_more === false || data.has_more === undefined) {
+        if (data.next_page_token || data.page_token) throw new Error('日程分页不完整');
+        break;
+      }
+      pageToken = data.page_token ?? data.next_page_token;
+      if (data.has_more !== true || !data.items.length || typeof pageToken !== 'string' ||
+          !pageToken.trim() || pages.has(pageToken)) {
+        throw new Error('日程分页不完整');
+      }
+      pages.add(pageToken);
+    } while (pageToken);
+    return collected;
+  }
+
+  // 飞书 calendar events instance_view 单窗上限 1000 且通常无分页令牌：
+  // 通过整窗（-7d ~ +14d）与三段 7 天子窗交叉比对身份集合，阻断静默截断或边界漏页。
+  const fullWindowEvents = await fetchInstanceViewRange(startSec, endSec);
+  const chunkSpan = 7 * 86400;
+  const chunkEvents = [];
+  for (let s = startSec; s < endSec; s += chunkSpan) {
+    const e = Math.min(endSec, s + chunkSpan);
+    chunkEvents.push(...(await fetchInstanceViewRange(s, e)));
+  }
+  const fullKeys = new Set(fullWindowEvents.map(ev => {
+    const id = calendarIdentity(ev);
+    if (!id.eventId) throw new Error('日程身份缺失或重复');
+    return calendarIdentityKey(id);
+  }));
+  const chunkKeys = new Set(chunkEvents.map(ev => {
+    const id = calendarIdentity(ev);
+    if (!id.eventId) throw new Error('日程身份缺失或重复');
+    return calendarIdentityKey(id);
+  }));
+  if (fullKeys.size !== chunkKeys.size || [...fullKeys].some(k => !chunkKeys.has(k))) {
+    throw new Error('日程分页不完整');
+  }
+  const events = fullWindowEvents;
+
+  const scheduleCounts = {
+    totalObserved: 0,
+    excludedPersonal: 0,
+    excludedCancelled: 0,
+    companyIncluded: 0,
+    historicalPreserved: 0,
+    identityIssues: 0,
+  };
+
+  const existingById = new Map();
+  for (const sc of existingSchedules) {
+    const p = sc.properties ?? {};
+    const id = sc.ref.id;
+    if (isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, denyIds)) {
+      scheduleCounts.identityIssues += 1;
+      throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+    }
+    existingById.set(id, {
+      id,
+      name: p.name ?? '',
+      eventKind: p.eventKind ?? 'client_meeting',
+      status: p.status ?? 'confirmed',
+      startAt: p.startAt ?? '',
+      endAt: p.endAt ?? '',
+      location: p.location ?? '',
+      agendaSummary: p.agendaSummary ?? '',
+      sourceChannel: p.sourceChannel ?? 'feishu_im',
+      externalCalendarProvider: p.externalCalendarProvider ?? '',
+      externalCalendarId: p.externalCalendarId ?? '',
+      externalCalendarEventId: p.externalCalendarEventId ?? '',
+      calendarSyncState: p.calendarSyncState ?? 'synced',
+      dataScope: p.dataScope ?? 'company_internal',
+      dedupeKey: p.dedupeKey ?? id,
+      ownerPersonId: cleanReference(p.ownerPersonId),
+      matchedOrganizationId: cleanReference(p.matchedOrganizationId),
+      matchedOpportunityId: cleanReference(p.matchedOpportunityId),
+      relationshipReview: p.relationshipReview ?? '',
+      sourceSystem: p.sourceSystem ?? 'feishu_calendar',
+      sourceId: p.sourceId ?? id,
+      sourceVersion: p.sourceVersion ?? `rev-${sc.revision ?? 1}`,
+      occurredAt: p.occurredAt ?? p.startAt ?? '',
+      confirmationState: p.confirmationState ?? 'confirmed',
+    });
+  }
+
+  const index = buildCalendarIndex([...existingById.values()], events);
+  if (index.issues.length || index.blocked.size) {
+    scheduleCounts.identityIssues += index.issues.length || index.blocked.size;
+    throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+  }
+
+  const observations = new Map();
+  for (const ev of events) {
+    const identity = calendarIdentity(ev);
+    if (!identity.eventId) throw new Error('日程身份缺失或重复');
+    const key = calendarIdentityKey(identity);
+    const snapshot = JSON.stringify([ev.summary ?? ev.title, ev.description, ev.start_time ?? ev.start, ev.end_time ?? ev.end, ev.status, ev.location]);
+    const previous = observations.get(key);
+    if (!previous) observations.set(key, { ev, identity, snapshot, conflict: false });
+    else if (previous.snapshot !== snapshot) previous.conflict = true;
+  }
+
+  const verifiedById = new Map();
+  const seenUpstreamIds = new Set();
+  for (const { ev, identity, conflict } of observations.values()) {
+    scheduleCounts.totalObserved += 1;
+    seenUpstreamIds.add(identity.eventId);
+    if (conflict) {
+      scheduleCounts.identityIssues += 1;
+      throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+    }
+    const summary = String(ev.summary || ev.title || '').trim();
+    const desc = String(ev.description || '').trim();
+    if (isPersonalCalendarEvent(summary, desc, identity.eventId, denyIds)) {
+      scheduleCounts.excludedPersonal += 1;
+      continue;
+    }
+    if (String(ev.status || '').toLowerCase() === 'cancelled') {
+      scheduleCounts.excludedCancelled += 1;
+      continue;
+    }
+    if (!summary) throw new Error('日程身份缺失或重复');
+    const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);
+    const endAt = parseFeishuIso(ev.end_time || ev.end || ev.endTime);
+    if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) {
+      throw new Error('日程来源不完整');
+    }
+    const resolved = index.resolve(identity, desc);
+    if (resolved.issue) {
+      scheduleCounts.identityIssues += 1;
+      throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+    }
+    const previous = resolved.row;
+    const id = previous?.id ?? calendarScheduleId(identity);
+    const dedupeKey = previous?.dedupeKey ?? `feishu-cal-${id}`;
+    const isCompleted = Date.parse(endAt) < now.getTime();
+    const isHistorical = previous?.status === 'completed' || previous?.status === 'cancelled';
+    const preserveMatch = isHistorical || (previous && previous.sourceSystem !== 'feishu_calendar');
+    const match = preserveMatch ? {
+      organizationId: previous.matchedOrganizationId, opportunityId: previous.matchedOpportunityId, issues: [],
+    } : matchScheduleRelationships(`${summary} ${desc}`, orgs, oppByOrgId, { historical: isCompleted });
+    if (match.issues.length) {
+      scheduleCounts.identityIssues += match.issues.length;
+      throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+    }
+    const eventKind = previous?.eventKind ?? (match.organizationId
+      ? (/demo|演示|原型/i.test(summary) ? 'sales_demo' : /交付|评审|验收/i.test(summary) ? 'delivery_review' : 'client_meeting')
+      : (/伙伴|合作|生态/i.test(summary) ? 'partner_sync' : /出差|航班|高铁/i.test(summary) ? 'travel_business' : 'internal_meeting'));
+    const safeName = desensitizeIntakeText(summary, 300, '公司日程');
+    const safeLoc = ev.location?.name ? desensitizeIntakeText(String(ev.location.name), 200, '') : '';
+    const safeAgenda = desc ? desensitizeIntakeText(desc, 1200, '') : '';
+    const version = createHash('sha256').update(JSON.stringify([safeName, startAt, endAt, safeLoc, safeAgenda])).digest('hex').slice(0, 16);
+    verifiedById.set(id, {
+      id,
+      name: safeName,
+      eventKind,
+      status: isHistorical ? previous.status : isCompleted ? 'completed' : 'synced',
+      startAt,
+      endAt,
+      location: safeLoc,
+      agendaSummary: safeAgenda,
+      sourceChannel: previous?.sourceChannel ?? 'feishu_im',
+      externalCalendarProvider: identity.provider,
+      externalCalendarId: identity.calendarId,
+      externalCalendarEventId: identity.eventId,
+      calendarSyncState: 'synced',
+      dataScope: 'company_internal',
+      dedupeKey,
+      ownerPersonId: previous?.ownerPersonId ?? 'person-sonic',
+      matchedOrganizationId: match.organizationId ?? '',
+      matchedOpportunityId: match.opportunityId ?? '',
+      relationshipReview: preserveMatch ? previous.relationshipReview : '',
+      sourceSystem: previous?.sourceSystem ?? 'feishu_calendar',
+      sourceId: previous?.sourceId ?? identity.eventId,
+      sourceVersion: `fcal:${version}`,
+      occurredAt: startAt,
+      confirmationState: 'confirmed',
+    });
+    scheduleCounts.companyIncluded += 1;
+  }
+
+  for (const [id, old] of existingById) {
+    if (verifiedById.has(id)) continue;
+    const startMs = Date.parse(old.startAt);
+    const endMs = Date.parse(old.endAt);
+    if (!old.name || !old.sourceVersion || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      throw new Error('历史日程未获原始来源核实');
+    }
+    const overlapsWindow = endMs >= windowStartMs && startMs <= windowEndMs;
+    if (old.sourceSystem === 'feishu_calendar' && overlapsWindow && old.status !== 'cancelled' &&
+        !seenUpstreamIds.has(old.externalCalendarEventId || old.sourceId)) {
+      throw new Error('历史日程未获原始来源核实');
+    }
+    if (!overlapsWindow || old.sourceSystem !== 'feishu_calendar') {
+      verifiedById.set(id, old);
+      scheduleCounts.historicalPreserved += 1;
+    }
+  }
+
+  const finalIndex = buildCalendarIndex([...verifiedById.values()], []);
+  if (finalIndex.issues.length || finalIndex.blocked.size) {
+    scheduleCounts.identityIssues += finalIndex.issues.length || finalIndex.blocked.size;
+    throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
+  }
+  const rows = [...verifiedById.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return {
+    complete: true,
+    confirmedEmpty: !rows.length,
+    rows: rows.length,
+    coverage: scheduleCounts,
+    csv: formatCsv(SCHEDULE_HEADERS, rows),
+  };
+}
+
 export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, salesDir = resolveSalesDir(), now = new Date(),
-  fetchImpl = fetch, runCommand = defaultExecRunner() }) {
+  fetchImpl = fetch, runCommand = defaultExecRunner(), allowEmptyArtifactQuarantine = undefined,
+  adjudications = undefined, personalDenyIds = null, requirePersonalDenyList = true, calendarId = 'primary' }) {
   if (source === 'assets') {
     const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
     if (!assetRows.length || assetRows.length !== SALES_ASSET_CATALOG.length) throw new Error('销售资产缺失');
@@ -1249,6 +1729,11 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     return extractBoundFeishuCompletions(token, { ...config, homeDir, gatewayUrl, verifySnapshot: true, dryRun: true,
       fetchImpl, runCommand });
   }
+  if (source === 'schedules') {
+    return verifyScheduleSnapshot({
+      homeDir, gatewayUrl, token, now, fetchImpl, runCommand, personalDenyIds, requirePersonalDenyList, calendarId,
+    });
+  }
   if (source !== 'minutes') throw new Error('未知采集类型');
   const types = ['Organization', 'Opportunity', 'ScheduleEvent', 'Evidence'];
   const groups = await Promise.all(types.map(t => queryAllObjects(gatewayUrl, token, t, fetchImpl)));
@@ -1257,16 +1742,23 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     if (rows.some(o => !o.ref?.id || o.ref.type !== types[i] || o.properties?.id !== o.ref.id) ||
         new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('来源对象身份缺失或重复');
   }
+  const policy = (allowEmptyArtifactQuarantine === undefined || adjudications === undefined)
+    ? loadMinutesPolicy(homeDir) : { allowEmptyArtifactQuarantine: false, adjudications: {} };
+  const effectiveAllowEmpty = allowEmptyArtifactQuarantine ?? policy.allowEmptyArtifactQuarantine;
+  const effectiveAdjudications = adjudications ?? policy.adjudications;
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
-  const minutesById = new Map(), warnings = [], identityIssues = [];
+  const minutesById = new Map(), warnings = [], identityIssues = [], emptyArtifactQuarantine = [];
   const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
-    ambiguousOrganization: 0, ambiguousOpportunity: 0, otherIssue: 0 };
+    ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
   await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
-    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true, minutesCounts, now });
+    env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true,
+    minutesCounts, emptyArtifactQuarantine, adjudications: effectiveAdjudications, now });
   if (minutesCounts.ambiguousOrganization || minutesCounts.ambiguousOpportunity)
     throw Object.assign(new Error('妙记归属歧义'), { minutesCounts });
   if (warnings.length || identityIssues.length || minutesCounts.otherIssue)
     throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
+  if (minutesCounts.emptyArtifacts > 0 && !effectiveAllowEmpty)
+    throw Object.assign(new Error('妙记空产物需隔离确认'), { minutesCounts, emptyArtifactQuarantine });
   // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
   for (const { properties: sc } of events) {
     if (!sc.eventKind || !sc.status) throw new Error('日程缺字段');
@@ -1293,7 +1785,14 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     }
   }
   const rows = [...minutesById.values()].sort((a,b) => a.id.localeCompare(b.id));
-  return { complete: true, confirmedEmpty: !rows.length, rows: rows.length, coverage: minutesCounts, csv: formatCsv(MINUTES_HEADERS, rows) };
+  return {
+    complete: true,
+    confirmedEmpty: !rows.length,
+    rows: rows.length,
+    coverage: minutesCounts,
+    ...(emptyArtifactQuarantine.length ? { quarantinedEmptyArtifacts: emptyArtifactQuarantine } : {}),
+    csv: formatCsv(MINUTES_HEADERS, rows),
+  };
 }
 
 function completedMeetingRow(sc, evId, endedIso) {

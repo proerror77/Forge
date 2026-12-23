@@ -507,6 +507,45 @@ export function makeSafeKey(parts, fallbackPrefix = 'intake') {
   return candidate;
 }
 
+const INTERMEDIARY_ROLE_RE =
+  /中间人|介绍人|中介|居间|引荐|渠道伙伴|渠道介绍|broker|introducer|intermediary/i;
+
+const HIGH_SIGNAL_SUMMARY_CUE_RE =
+  /一页简历|创始人|产品介绍|公司介绍|能力介绍|资料|企业微信|企微|\bBP\b|估值|出让|报价|方案|试点|\bSOW\b|合同|约.*时间|当面沟通|碰面|下周|PPT/i;
+
+export function isIntermediaryPerson(person) {
+  const props = person?.properties ?? person ?? {};
+  return INTERMEDIARY_ROLE_RE.test(`${props.roleTitle ?? ''} ${props.notes ?? ''}`);
+}
+
+export function isAutoBindableOrg(org) {
+  if (!org) return false;
+  const props = org.properties ?? org;
+  if (props.orgRole === 'internal') return false;
+  if (props.customerStatus === 'churned') return false;
+  return true;
+}
+
+export function buildConversationSummarySeed(sortedMsgs, subject, { maxMessages = 6 } = {}) {
+  const texts = (Array.isArray(sortedMsgs) ? sortedMsgs : [])
+    .map(m => String(m?.text ?? '').trim())
+    .filter(Boolean);
+  if (texts.length === 0) return subject;
+  const deduped = [];
+  for (const t of texts) {
+    if (deduped.length === 0 || deduped[deduped.length - 1] !== t) {
+      deduped.push(t);
+    }
+  }
+  if (deduped.length <= maxMessages) return deduped.join('；');
+  const tailStart = deduped.length - maxMessages;
+  const earlierHighSignal = deduped
+    .slice(0, tailStart)
+    .filter(t => HIGH_SIGNAL_SUMMARY_CUE_RE.test(t))
+    .slice(-2);
+  return [...earlierHighSignal, ...deduped.slice(tailStart)].join('；');
+}
+
 export function buildIngestRequestId(channel, sourceId, projectKey) {
   const digest = createHash('sha256')
     .update(JSON.stringify([channel, sourceId, projectKey]))
@@ -3085,8 +3124,9 @@ export function matchFoundryEntity(conversation, graph) {
       const hit = entityBindings.get(`CrmPersonSource::${k}`);
       if (hit?.type === 'Person' && personById.has(hit.id)) {
         const matchedPerson = personById.get(hit.id);
+        if (isIntermediaryPerson(matchedPerson)) continue;
         const linkedOrgIds = (personOrgIds instanceof Map ? personOrgIds.get(hit.id) : personOrgIds?.[hit.id]) ?? [];
-        const validOrgIds = linkedOrgIds.filter(oid => orgById.has(oid));
+        const validOrgIds = linkedOrgIds.filter(oid => isAutoBindableOrg(orgById.get(oid)));
         if (validOrgIds.length === 1) {
           const orgId = validOrgIds[0];
           const matchedOrganization = orgById.get(orgId);
@@ -3177,14 +3217,12 @@ export function matchFoundryEntity(conversation, graph) {
     if (pid === DEFAULT_OWNER_PERSON_ID) continue;
     if (peerPersonNorms.includes(pname)) {
       matchedPerson = person;
+      if (isIntermediaryPerson(person)) continue;
       const linkedOrgIds =
         (personOrgIds instanceof Map ? personOrgIds.get(pid) : personOrgIds?.[pid]) ??
         person.organizationIds ??
         [];
-      const externalOrgIds = [...linkedOrgIds].filter(oid => {
-        const org = orgById.get(oid);
-        return org && (org.properties ?? org).orgRole !== 'internal';
-      });
+      const externalOrgIds = [...linkedOrgIds].filter(oid => isAutoBindableOrg(orgById.get(oid)));
       if (externalOrgIds.length === 1) {
         addScore(externalOrgIds[0], 90, pname, 'person_unique_org');
       } else if (externalOrgIds.length > 1) {
@@ -3736,7 +3774,7 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
   const safeThreadRef = makeSafeKey([conv.channel, conv.rawSourceRef || conv.rawKey || peerFingerprint], 'thr');
   const collateralIntent = /pitch\s*deck|BP\b|PPT|宣讲|演示稿|路演/i.test(combinedRaw)
     ? 'pitch_deck'
-    : /公司介绍|产品介绍|能力介绍|简介|发.*资料|发一份介绍|capability\s*sheet|company\s*(?:intro|overview|profile)/i.test(combinedRaw)
+    : /公司介绍|产品介绍|能力介绍|一页简历|创始人简介|创始人介绍|简介|发.*资料|发一份介绍|capability\s*sheet|company\s*(?:intro|overview|profile)/i.test(combinedRaw)
       ? 'company_intro'
       : /案例|标杆|case\s*study|客户故事/i.test(combinedRaw)
         ? 'case_study'
@@ -3785,14 +3823,8 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
       : `${peerLabel} · ${bucket.key === 'general' ? conv.channel : bucket.key}`;
   const name = desensitizeIntakeText(rawTitle, 160, '跨渠道沟通线索');
 
-  const summarySeed =
-    sortedMsgs.length > 0
-      ? sortedMsgs
-          .slice(-2)
-          .map(m => m.text)
-          .join('；')
-      : conv.subject;
-  const topicSummary = desensitizeIntakeText(summarySeed, 240, '跨渠道沟通摘要（内容已脱敏）');
+  const summarySeed = buildConversationSummarySeed(sortedMsgs, conv.subject);
+  const topicSummary = desensitizeIntakeText(summarySeed, 600, '跨渠道沟通摘要（内容已脱敏）');
 
   const rawProposedNext = classification.proposedNextAction
     ? desensitizeIntakeText(classification.proposedNextAction, 240)
@@ -4912,7 +4944,7 @@ export async function collectAndIngest(options = {}) {
             : desensitizeIntakeText(conv.subject, 60, null);
       if (!peerLabel || INVALID_PEER_RE.test(peerLabel)) continue;
       const subj = desensitizeIntakeText(conv.subject, 200, `${peerLabel} 沟通跟进`);
-      const summarySeed = msgs.length > 0 ? msgs.slice(-2).map(m => m.text).join('；') : conv.subject;
+      const summarySeed = buildConversationSummarySeed(msgs, conv.subject);
       const matchedOrgId = matchedOrg?.ref?.id ?? matchedOrg?.id;
       const matchedOppId = match?.matchedOpportunity?.ref?.id ?? match?.matchedOpportunity?.id;
       const thrPayload = compact({

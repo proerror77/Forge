@@ -8,6 +8,7 @@ const sources = {
   persons: ['crm-persons-pipeline', 'crm-person-csv', 'crm_persons.csv'],
   tasks: ['feishu-bound-task-completion-pipeline', 'feishu-bound-task-signals-csv', 'feishu_task_completion_signals.csv'],
   minutes: ['meeting-minutes-pipeline', 'meeting-minutes-csv', 'meeting_minutes.csv'],
+  schedules: ['schedule-events-pipeline', 'schedule-events-csv', 'schedule_events.csv'],
   assets: ['sales-assets-pipeline', 'sales-assets-csv', 'sales_assets.csv'],
   crawl: ['pipe-mdn-site-crawl', 'mdn-site-crawl-csv', 'mdn_site_crawl.csv'],
   funnel: ['pipe-mdn-crm-funnel-link', 'mdn-crm-funnel-link-csv', 'mdn_crm_funnel_link.csv'],

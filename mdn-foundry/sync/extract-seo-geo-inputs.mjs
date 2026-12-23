@@ -117,7 +117,7 @@ const VERIFIED_INDEX_STATUSES = new Set([
 
 export const SITE_CRAWL_HEADERS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
-  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'httpObservedAt',
   'dataScope', 'http_latency_ms',
   'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
 ]);
@@ -587,6 +587,9 @@ export async function crawlSiteInventory({
       return {
         url,
         httpStatus: res.status,
+        // Never certify a redirect target, an empty 200 response or a transport failure.
+        direct: res.redirected === false && res.url === url &&
+          (res.status === 404 || (res.status === 200 && !!html.trim())),
         latencyMs,
         ...signals,
         error: incompleteBody ? 'Page incomplete' : null,
@@ -650,8 +653,8 @@ export async function crawlSiteInventory({
       pageRole: existing?.pageRole ?? meta.pageRole,
       contentIdentity: existing?.contentIdentity ?? meta.contentIdentity,
       indexStatus,
-      canonicalOk: res.canonicalOk,
-      hreflangOk,
+      canonicalOk: res.httpStatus === 404 ? '' : res.canonicalOk,
+      hreflangOk: res.httpStatus === 404 ? '' : hreflangOk,
       httpStatus: res.httpStatus || 503,
       // lastCrawlAt 归 GSC，deployedSha 归部署回读（ConfirmWebPageDeployment）：巡检不写这两个字段。
       dataScope: existing?.dataScope ?? 'public_safe',
@@ -683,6 +686,19 @@ export async function crawlSiteInventory({
     ) {
       rowSourceVersion = existing.sourceVersion || `crawl:${String(existing.occurredAt).slice(0, 10)}`;
       rowOccurredAt = existing.occurredAt;
+    }
+
+    // The legacy CSV cannot attest to a direct response. Re-observe on migration and
+    // whenever an intermediate failed observation interrupted continuity.
+    if (res.direct && existing && pageByUrl.has(res.url)) {
+      const unchanged = prevRow && siteCrawlSemanticKey(prevRow) === semanticKey &&
+        prevRow.httpObservedAt === prevRow.occurredAt && Number.isFinite(Date.parse(prevRow.httpObservedAt)) &&
+        Date.parse(prevRow.httpObservedAt) <= now.getTime();
+      if (!unchanged) {
+        rowOccurredAt = observedAt;
+        rowSourceVersion = defaultSourceVersion;
+      }
+      baseRow.httpObservedAt = rowOccurredAt;
     }
 
     rows.push({
@@ -4420,7 +4436,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher = fetch,
   siteUrl = process.env.MDN_SITE_URL ?? DEFAULT_SITE_URL,
   websiteRepoDir = process.env.MDN_WEBSITE_REPO_DIR ?? DEFAULT_WEBSITE_REPO_DIR,
-  readInquiries = fetchFeishuWebsiteInquiries }) {
+  readInquiries = fetchFeishuWebsiteInquiries,
+  allowVerifiedHttp404 = false }) {
   const read = async type => {
     const rows = await queryAllReadOnly(gatewayUrl, token, type, fetcher);
     if (rows.some(o => o.ref?.type !== type || !o.ref.id || o.properties?.id !== o.ref.id) ||
@@ -4434,10 +4451,18 @@ export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, 
     const { rows, stats, sitemapError } = await crawlSiteInventory({ siteUrl, existingWebPages,
       registeredOnly: true, previousCsvPath: inputPath, verifySnapshot: true, fetcher });
     if (sitemapError || !stats.sitemapCount) throw new Error('站点巡检地图不完整');
-    if (rows.some(row => row.httpStatus === 404)) throw new Error('站点巡检页面不存在');
-    if (stats.errorCount || stats.http200Count !== rows.length ||
+    const http404Rows = rows.filter(row => row.httpStatus === 404);
+    if (!allowVerifiedHttp404 && http404Rows.length) throw new Error('站点巡检页面不存在');
+    const verifiedHttp404Count = http404Rows.filter(row => typeof row.httpObservedAt === 'string' && row.httpObservedAt.length > 0).length;
+    const expectedOkCount = allowVerifiedHttp404 ? stats.http200Count + verifiedHttp404Count : stats.http200Count;
+    if (stats.errorCount || expectedOkCount !== rows.length ||
         rows.length !== canonicalWebPages(existingWebPages).length) throw new Error('站点巡检不完整');
-    return { complete: true, rows: rows.length, csv: formatCsv(SITE_CRAWL_HEADERS, rows) };
+    return {
+      complete: true,
+      rows: rows.length,
+      ...(allowVerifiedHttp404 ? { coverage: { http200: stats.http200Count, verifiedHttp404: verifiedHttp404Count } } : {}),
+      csv: formatCsv(SITE_CRAWL_HEADERS, rows),
+    };
   }
   if (source !== 'funnel') throw new Error('未知采集类型');
   const [existingOpportunities, existingEvidences, existingHypotheses] =
