@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ontology } from '../ontology.mjs';
@@ -111,6 +112,23 @@ test('PersonalLife 1.8.0 connects MediaWatchItem to EvidencedRecord, links Perso
     dedupeKey: 'show-ev', title: 'Severance', basisKind: 'stated', evidenceRefs: [ev],
   });
   assert(links.some(l => l.type === 'MediaWatchItemSupportedByEvidence' && l.from.id === mediaRef.id && l.to.id === 'ev-1'));
+
+  // InspectEvidenceImpact and ReportRetractedEvidenceImpact include supportedMediaWatchItems
+  const impact = await run('InspectEvidenceImpact', { evidenceId: 'ev-1' });
+  assert.equal(impact.supportedMediaWatchItems.length, 1);
+  assert.equal(impact.supportedMediaWatchItems[0].title, 'Severance');
+
+  await graph.edit(ev, 1, { status: 'retracted', retractionReason: '误录' });
+  await run('ReportRetractedEvidenceImpactImpl', { evidence: ev });
+  const alertSyncs = await graph.queryAll({ type: 'ExternalSyncRecord' });
+  assert(alertSyncs.some(r => r.properties.payloadJson.includes('Severance')), 'retraction alert must include affected MediaWatchItem');
+
+  // mdn-mcp/app-scopes.json exposes all 4 local private semantic indexes
+  const scopes = JSON.parse(readFileSync(new URL('../../mdn-mcp/app-scopes.json', import.meta.url), 'utf8'));
+  const personalIdxNames = new Set((scopes.ontologies?.personal?.semanticIndexes ?? []).map(x => x.name));
+  for (const name of ['TaskTitleSemantic', 'EventTitleSemantic', 'InteractionSummarySemantic', 'EvidenceExcerptSemantic']) {
+    assert(personalIdxNames.has(name), `mdn-mcp/app-scopes.json missing ${name}`);
+  }
 
   const subRef = await run('UpsertSubscriptionImpl', {
     dedupeKey: 'sub-structured', serviceName: 'iCloud+', amount: 21, currency: 'CNY',

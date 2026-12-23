@@ -1402,7 +1402,7 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     const ev = await graph.read(evidence);
     if (ev.properties.status !== 'retracted') return evidence;
 
-    const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
+    const [rels, prefs, decs, comms, tasks, events, subs, mediaItems] = await Promise.all([
       graph.follow(evidence, 'supportedRelationships'),
       graph.follow(evidence, 'supportedPreferences'),
       graph.follow(evidence, 'supportedDecisions'),
@@ -1410,6 +1410,7 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
       graph.follow(evidence, 'supportedTasks'),
       graph.follow(evidence, 'supportedEvents'),
       graph.follow(evidence, 'supportedSubscriptions'),
+      graph.follow(evidence, 'supportedMediaWatchItems'),
     ]);
 
     const affectedLines = [];
@@ -1433,6 +1434,9 @@ function reportRetractedEvidenceImpactImpl({ evidence }, context) {
     }
     for (const s of subs.filter(x => !['cancelled', 'resolved'].includes(x.properties.status))) {
       affectedLines.push(`- [订阅] ${s.properties.serviceName} (${s.properties.status})`);
+    }
+    for (const m of mediaItems.filter(x => !['completed', 'dropped'].includes(x.properties.watchStatus))) {
+      affectedLines.push(`- [追剧] ${m.properties.title} (${m.properties.watchStatus})`);
     }
 
     if (affectedLines.length === 0) return evidence;
@@ -1577,7 +1581,7 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
 
 async function inspectEvidenceImpact({ evidenceId }, { objects }) {
   const ev = await objects.read(ref('Evidence', evidenceId));
-  const [rels, prefs, decs, comms, tasks, events, subs] = await Promise.all([
+  const [rels, prefs, decs, comms, tasks, events, subs, mediaItems] = await Promise.all([
     objects.follow(ev.ref, 'supportedRelationships'),
     objects.follow(ev.ref, 'supportedPreferences'),
     objects.follow(ev.ref, 'supportedDecisions'),
@@ -1585,6 +1589,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     objects.follow(ev.ref, 'supportedTasks'),
     objects.follow(ev.ref, 'supportedEvents'),
     objects.follow(ev.ref, 'supportedSubscriptions'),
+    objects.follow(ev.ref, 'supportedMediaWatchItems'),
   ]);
   return {
     evidence: { ...ev.properties, revision: ev.revision },
@@ -1595,6 +1600,7 @@ async function inspectEvidenceImpact({ evidenceId }, { objects }) {
     supportedTasks: tasks.map(t => t.properties),
     supportedEvents: events.map(e => e.properties),
     supportedSubscriptions: subs.map(s => s.properties),
+    supportedMediaWatchItems: mediaItems.map(m => m.properties),
   };
 }
 
