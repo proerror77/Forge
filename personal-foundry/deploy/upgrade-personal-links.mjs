@@ -1,4 +1,4 @@
-// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2 → 1.6.3 → 1.7.0. Only the Apollo executor may enter the mutation hooks.
+// PersonalLife 1.5 → 1.6 → 1.6.1 → 1.6.2 → 1.6.3 → 1.7.0 → 1.8.0. Only the Apollo executor may enter the mutation hooks.
 // Usage: node upgrade-personal-links.mjs <packaged directory> [--apply <preview digest>]
 import assert from 'node:assert/strict';
 import { evaluateCandidate, supportedUpgrade } from './evaluate-personal-candidate.mjs';
@@ -156,7 +156,7 @@ export function scriptFiles(upgrade) {
     })),
     { name: 'sync-personal-life.mjs', from: syncSource, to: syncFile },
   ];
-  if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0') {
+  if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0' || upgrade.version === '1.8.0') {
     scripts.push(
       { name: 'event-clock.mjs', from: fileURLToPath(new URL('../sync/event-clock.mjs', import.meta.url)),
         to: join(home, 'runtime/sync/event-clock.mjs'), allowNew: true },
@@ -192,16 +192,18 @@ export function makeTarget(current, next, heads, syncHash, windowHash, reconcile
   }
   Object.assign(sol, next);
   out.baselineId = 'mdn-prod-personal-' + upgrade.tag + '-' + next.ontologyRelease.slice(0, 16);
-  out.name = upgrade.version === '1.7.0'
-    ? 'PersonalLife 1.7.0 · Machinery conformance, terminal guards and native security'
-    : upgrade.version === '1.6.3'
-      ? 'PersonalLife 1.6.3 · native event clock and external effect receipts'
-      : upgrade.version === '1.6.2'
-        ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
-        : upgrade.patch
-          ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
-          : 'PersonalLife 1.6 · execution evidence and participants';
-  const requiresExtra = upgrade.version === '1.6.3' || upgrade.version === '1.7.0';
+  out.name = upgrade.version === '1.8.0'
+    ? 'PersonalLife 1.8.0 · local private semantic search, EvidencedRecord graph and typed objectParameters'
+    : upgrade.version === '1.7.0'
+      ? 'PersonalLife 1.7.0 · Machinery conformance, terminal guards and native security'
+      : upgrade.version === '1.6.3'
+        ? 'PersonalLife 1.6.3 · native event clock and external effect receipts'
+        : upgrade.version === '1.6.2'
+          ? 'PersonalLife 1.6.2 · structural WeChat review and Person activation'
+          : upgrade.patch
+            ? 'PersonalLife 1.6.1 · task queries and WeChat coverage'
+            : 'PersonalLife 1.6 · execution evidence and participants';
+  const requiresExtra = upgrade.version === '1.6.3' || upgrade.version === '1.7.0' || upgrade.version === '1.8.0';
   const hasExtra = !requiresExtra ||
     Boolean(extra?.eventClock && extra?.lifeAutomation && extra?.verifyBilling);
   assert(syncHash && windowHash && reviewHash && hasExtra && (isScoped || reconcileHash), 'Missing sync script digest');
@@ -648,7 +650,7 @@ async function run(args) {
     const wechatWindow = scripts.find(c => c.name === 'wechat-window.mjs').after;
     const wechatActionReview = scripts.find(c => c.name === 'wechat-action-review.mjs').after;
     const hashes = { sync, wechatWindow, wechatActionReview };
-    if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0') {
+    if (upgrade.version === '1.6.3' || upgrade.version === '1.7.0' || upgrade.version === '1.8.0') {
       hashes.eventClock = scripts.find(c => c.name === 'event-clock.mjs').after;
       hashes.lifeAutomation = scripts.find(c => c.name === 'run-life-automation.mjs').after;
       hashes.verifyBilling = scripts.find(c => c.name === 'verify-billing-input.mjs').after;

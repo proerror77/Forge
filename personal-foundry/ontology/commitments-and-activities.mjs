@@ -310,9 +310,13 @@ export const commitmentsObjectTypes = [
       rationale: prop('触发原因或审批说明', text, false),
       requestedBy: prop('发起主体标识', shortText, true),
       reviewedBy: prop('审批人标识', shortText, false),
-      reviewedAt: prop('审批时间', timestamp, false),
+      reviewedAt: prop('审批时间', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       reviewNotes: prop('审批意见', text, false),
-      dispatchedAt: prop('外部执行完成时间', timestamp, false),
+      dispatchedAt: prop('外部执行完成时间', timestamp, false, {
+        valueType: { name: 'IsoTimestamp', version: '1.0.0' },
+      }),
       externalResourceId: prop('外部返回资源 ID', id, false),
       externalUrl: prop('外部资源链接', text, false),
       errorMessage: prop('失败错误摘要', longText, false),
@@ -357,6 +361,9 @@ export const commitmentsLinkTypes = [
     description: '直接支撑任务成立的原始证据，可由证据反查任务',
     from: { type: 'Task', name: 'evidence', cardinality: 'many' },
     to: { type: 'Evidence', name: 'supportedTasks', cardinality: 'many' },
+    properties: {
+      supportRole: prop('证据用途（origin 来源依据 / follow_up 跟进补充 / completion 完成佐证 / reference 参考）', shortText, false),
+    },
   },
   {
     apiName: 'TaskSupportsCommitment',
@@ -669,7 +676,10 @@ export const commitmentsActionTypes = [
     objectParameters: {
       promisedBy: 'Person',
       promisedTo: 'Person',
+      matter: 'Matter',
+      originDecision: 'Decision',
     },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'MakeCommitmentImpl',
   },
@@ -686,6 +696,7 @@ export const commitmentsActionTypes = [
       ['dueAt', 'evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('commitment', ['proposed'], '仅 proposed 状态的承诺可激活为 active'),
     ],
@@ -707,6 +718,7 @@ export const commitmentsActionTypes = [
       ['fulfilledAt', 'attestationMode', 'evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('commitment', ['proposed', 'active'], '仅未终结的承诺可标记为已履行'),
     ],
@@ -726,6 +738,7 @@ export const commitmentsActionTypes = [
       ['evidenceRefs'],
     ),
     objectParameters: { commitment: 'Commitment' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('commitment', ['proposed', 'active'], '仅未终结的承诺可取消或豁免'),
     ],
@@ -744,7 +757,13 @@ export const commitmentsActionTypes = [
       },
       ['task', 'event', 'commitment', 'originDecision', 'evidenceRefs'],
     ),
-    objectParameters: {},
+    objectParameters: {
+      task: 'Task',
+      event: 'Event',
+      commitment: 'Commitment',
+      originDecision: 'Decision',
+    },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'BindExecutionContextImpl',
   },
@@ -793,7 +812,12 @@ export const commitmentsActionTypes = [
         'supportedCommitments',
       ],
     ),
-    objectParameters: {},
+    objectParameters: {
+      matter: 'Matter',
+      originDecision: 'Decision',
+      preparedEvent: 'Event',
+    },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'CreateTaskImpl',
   },
@@ -929,7 +953,12 @@ export const commitmentsActionTypes = [
         'evidenceRefs',
       ],
     ),
-    objectParameters: {},
+    objectParameters: {
+      matter: 'Matter',
+      originDecision: 'Decision',
+      allocatedTask: 'Task',
+    },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'ScheduleEventImpl',
   },
@@ -949,6 +978,7 @@ export const commitmentsActionTypes = [
       ['venue', 'locationText', 'locationStatus', 'notes', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可确认'),
     ],
@@ -972,6 +1002,7 @@ export const commitmentsActionTypes = [
       ['timeStatus', 'venue', 'locationText', 'locationStatus', 'reason', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可改期'),
     ],
@@ -991,6 +1022,7 @@ export const commitmentsActionTypes = [
       ['dropPreparationTasks', 'evidenceRefs'],
     ),
     objectParameters: { event: 'Event' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('event', ['proposed', 'confirmed'], '已结束或已取消的活动不可重复取消'),
     ],
@@ -1068,7 +1100,10 @@ export const commitmentsActionTypes = [
       },
       ['rationale', 'accessScope', 'event', 'task'],
     ),
-    objectParameters: {},
+    objectParameters: {
+      event: 'Event',
+      task: 'Task',
+    },
     submissionCriteria: [],
     function: 'RequestSelfSyncImpl',
   },
@@ -1090,7 +1125,10 @@ export const commitmentsActionTypes = [
       },
       ['rationale', 'accessScope', 'event', 'task'],
     ),
-    objectParameters: {},
+    objectParameters: {
+      event: 'Event',
+      task: 'Task',
+    },
     submissionCriteria: [],
     function: 'StageExternalSyncImpl',
   },

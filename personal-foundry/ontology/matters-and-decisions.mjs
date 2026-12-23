@@ -529,6 +529,10 @@ export const mattersActionTypes = [
       ['participantSummary', 'topicTags', 'accessScope', 'participantRefs', 'matterRefs'],
     ),
     objectParameters: {},
+    objectListParameters: {
+      participantRefs: 'Person',
+      matterRefs: 'Matter',
+    },
     submissionCriteria: [],
     function: 'RecordInteractionImpl',
   },
@@ -545,6 +549,11 @@ export const mattersActionTypes = [
       ['participantRefs', 'matterRefs', 'evidenceRefs'],
     ),
     objectParameters: { interaction: 'Interaction' },
+    objectListParameters: {
+      participantRefs: 'Person',
+      matterRefs: 'Matter',
+      evidenceRefs: 'Evidence',
+    },
     submissionCriteria: [],
     function: 'BindInteractionContextImpl',
   },
@@ -566,7 +575,11 @@ export const mattersActionTypes = [
       },
       ['basisKind', 'decidedAt', 'accessScope', 'supersedesDecision'],
     ),
-    objectParameters: { matter: 'Matter' },
+    objectParameters: {
+      matter: 'Matter',
+      supersedesDecision: 'Decision',
+    },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'RecordDecisionImpl',
   },
@@ -583,6 +596,7 @@ export const mattersActionTypes = [
       ['evidenceRefs'],
     ),
     objectParameters: { decision: 'Decision' },
+    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard('decision', ['adopted'], '仅 adopted 状态的决定可被撤销'),
     ],

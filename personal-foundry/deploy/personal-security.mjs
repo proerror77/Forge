@@ -94,10 +94,13 @@ export function personalPropertySecurityGrants(
   ontologyId = 'PersonalLife',
   sensitiveProperties = PERSONAL_SENSITIVE_PROPERTIES,
 ) {
-  return sensitiveProperties.map(({ type, property }) => ({
-    resource: `${ontologyId}/property/${type}/${property}`,
-    permission: 'view_property',
-  }));
+  return [
+    ...sensitiveProperties.map(({ type, property }) => ({
+      resource: `${ontologyId}/property/${type}/${property}`,
+      permission: 'view_property',
+    })),
+    { resource: `${ontologyId}/function/embedTextLocal`, permission: 'execute_function' },
+  ];
 }
 
 export function defaultPersonalMemberships({
@@ -137,6 +140,13 @@ export async function configurePersonalNativeSecurity(db, ontologyId = 'Personal
           client,
         );
       }
+      await db.query(
+        `INSERT INTO ${db.schema}.resource_grants(subject, resource, permission)
+         VALUES ($1, $2, 'execute_function')
+         ON CONFLICT DO NOTHING`,
+        [subject, `${ontologyId}/function/embedTextLocal`],
+        client,
+      );
     }
 
     for (const entry of memberships) {

@@ -30,6 +30,10 @@ const INDEX_DEFS = [
   { name: 'MatterSummaryEmbedding', type: 'Matter', property: 'currentSummary', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
   { name: 'DecisionStatementEmbedding', type: 'Decision', property: 'decisionStatement', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
   { name: 'CommitmentTitleEmbedding', type: 'Commitment', property: 'title', embeddingFunction: 'embedTextExternal', dimensions: 1024 },
+  { name: 'TaskTitleSemantic', type: 'Task', property: 'title', embeddingFunction: 'embedTextLocal', dimensions: 256 },
+  { name: 'EventTitleSemantic', type: 'Event', property: 'title', embeddingFunction: 'embedTextLocal', dimensions: 256 },
+  { name: 'InteractionSummarySemantic', type: 'Interaction', property: 'summary', embeddingFunction: 'embedTextLocal', dimensions: 256 },
+  { name: 'EvidenceExcerptSemantic', type: 'Evidence', property: 'excerpt', embeddingFunction: 'embedTextLocal', dimensions: 256 },
 ];
 
 async function svc(name, body = {}) {

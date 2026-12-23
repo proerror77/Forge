@@ -207,7 +207,10 @@ const hiddenBridgeActionTypes = [
       },
       ['scheduleEvent', 'personalTask'],
     ),
-    objectParameters: {},
+    objectParameters: {
+      scheduleEvent: 'Event',
+      personalTask: 'Task',
+    },
     submissionCriteria: [],
     function: 'RequestPersonalSelfActionBridgeImpl',
   },
@@ -261,7 +264,7 @@ const platformFunctionTypes = [
   {
     apiName: 'embedTextExternal',
     description:
-      '外部 OpenAI 兼容向量嵌入函数（text-embedding-v4，1024 维，当前由阿里云百炼北京提供）。只用于未受保护的文本；机密或带隔离区的字段不会发往外部（引擎只允许 embedTextLocal 读取受保护文本，个人本体未配置本地嵌入）。更换模型或维度需要发布新的函数版本并重建语义索引。',
+      '外部 OpenAI 兼容向量嵌入函数（text-embedding-v4，1024 维，当前由阿里云百炼北京提供）。只用于未受保护的文本；机密或带隔离区的字段不会发往外部（受保护私有文本改由本地零外发函数 embedTextLocal 处理）。更换模型或维度需要发布新的函数版本并重建语义索引。',
     parameters: {
       type: 'object',
       properties: { text: { type: 'string' } },
@@ -273,6 +276,32 @@ const platformFunctionTypes = [
       items: { type: 'number' },
       minItems: 1024,
       maxItems: 1024,
+    },
+    version: '1.0.0',
+  },
+  {
+    apiName: 'embedTextLocal',
+    description:
+      '本地零外发确定性双语（中英）语义特征哈希嵌入函数（256 维单位向量）。纯进程内计算、不访问网络或外部模型，供 PERSONAL_PRIVATE / PERSONAL_PII 受保护对象（Task、Event、Interaction、Evidence）建立本地语义检索索引。',
+    typeClasses: [
+      { kind: 'embedding', name: 'local' },
+      { kind: 'egress', name: 'none' },
+    ],
+    renderHints: {
+      localEmbedding: true,
+      egress: 'none',
+    },
+    parameters: {
+      type: 'object',
+      properties: { text: { type: 'string' } },
+      required: ['text'],
+      additionalProperties: false,
+    },
+    returns: {
+      type: 'array',
+      items: { type: 'number' },
+      minItems: 256,
+      maxItems: 256,
     },
     version: '1.0.0',
   },
@@ -610,7 +639,7 @@ export const personRecordMachinery = {
 
 export const ontology = {
   id: 'PersonalLife',
-  version: '1.7.0',
+  version: '1.8.0',
   classification: { sensitivity: 'INTERNAL', compartments: [] },
   valueTypes,
   structTypes,
