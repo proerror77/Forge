@@ -4972,15 +4972,28 @@ export async function extractPersonalChunk(context, chunk, config, extract = cal
     }
   });
   if (!wechat) {
-    // Gmail has no numbered audit. It still cannot claim an Evidence or
-    // Interaction ID from a different request (including a WeChat request).
+    // Gmail has no numbered audit. It still must return a valid parsed extraction
+    // object (never a fallback `{}` from truncated/malformed JSON) and cannot claim
+    // an Evidence or Interaction ID from a different request (including WeChat).
+    const GMAIL_BATCH_KEYS = ['people', 'preferences', 'matters', 'decisions', 'commitments', 'events', 'tasks'];
+    const hasReceipt = extract !== callLlmExtractor ||
+      (typeof receipt?.id === 'string' && receipt.id.trim().length > 0);
+    const isPlainObj = Boolean(result && typeof result === 'object' && !Array.isArray(result));
+    const presentKeys = isPlainObj ? GMAIL_BATCH_KEYS.filter(k => Object.hasOwn(result, k)) : [];
+    const schemaValid = isPlainObj && presentKeys.length > 0 && presentKeys.every(k => Array.isArray(result[k]));
+    if (!hasReceipt || !schemaValid) {
+      return { ok: false, batch: null, confirmed: [], held: [{ kind: 'batch', reason: 'invalid_gmail_extraction' }] };
+    }
     const ownEvidence = new Set(chunk.map(o => o._evidenceId));
     const ownInteractions = new Set(chunk.map(o => o._interactionId));
     const foreign = row => row?.evidenceId != null && !ownEvidence.has(row.evidenceId);
-    const mismatch = result?.people?.some(p => p.relationships?.some(foreign)) ||
-      result?.preferences?.some(foreign) ||
-      result?.matters?.some(m => m.interactionIds?.some(id => !ownInteractions.has(id)));
-    return { batch: mismatch ? null : result, confirmed: [], held: [] };
+    const mismatch = result.people?.some(p => p?.relationships?.some(foreign)) ||
+      result.preferences?.some(foreign) ||
+      result.matters?.some(m => m?.interactionIds?.some(id => !ownInteractions.has(id)));
+    if (mismatch) {
+      return { ok: false, batch: null, confirmed: [], held: [{ kind: 'batch', reason: 'foreign_gmail_reference' }] };
+    }
+    return { ok: true, batch: result, confirmed: [], held: [] };
   }
   if (typeof receipt?.id !== 'string' || !receipt.id.trim()) {
     return { batch: null, confirmed: [], held: [{ kind: 'batch', reason: 'missing_receipt' }] };
@@ -5046,7 +5059,9 @@ export async function callLlmExtractor(payload, llmConfig, onUsage) {
   }
   // A failed receipt must not cause a second paid extraction.
   if (onUsage) await onUsage({ model: data.model, id: data.id, usage: data.usage });
-  return parseJsonBestEffort(data?.choices?.[0]?.message?.content ?? '{}') ?? {};
+  if (data?.choices?.[0]?.finish_reason === 'length') return {};
+  const parsed = parseJsonBestEffort(data?.choices?.[0]?.message?.content ?? '');
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
 }
 
 function emptyExtractionBatch() {
@@ -5411,9 +5426,14 @@ async function main() {
           continue;
         }
         if (isGmailChunk) {
-          for (const k of chunkKeys) {
-            confirmedRetryKeys.add(k);
-            succeededGmailFingerprints.add(k);
+          if (result.ok === true) {
+            for (const k of chunkKeys) {
+              confirmedRetryKeys.add(k);
+              succeededGmailFingerprints.add(k);
+            }
+          } else {
+            const reason = result.held?.at(-1)?.reason ?? 'invalid_gmail_extraction';
+            for (const k of chunkKeys) failureReasonByKey.set(k, reason);
           }
         } else {
           extraction.evidenceAudit.push(...summarizeWechatEvidence(chunk, result));

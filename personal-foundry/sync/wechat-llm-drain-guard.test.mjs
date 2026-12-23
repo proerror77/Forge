@@ -149,6 +149,71 @@ test('Gmail extraction fingerprint cache skips unchanged threads, re-extracts on
   assert.deepEqual(pruned, {});
 });
 
+test('malformed or truncated Gmail JSON (e.g. \'{"events":[\') fails closed and is never treated as a valid cached extraction', async t => {
+  const mail = {
+    kind: 'gmail_thread',
+    subject: 'Flight Confirmation',
+    senderName: 'Airline',
+    isBooking: true,
+    startAt: iso(-600),
+    endAt: iso(-300),
+    _evidenceId: 'ev-mail-1',
+    _interactionId: 'int-mail-1',
+    transcript: '[2026-12-23T08:00] Airline: Flight Confirmation',
+  };
+
+  // Truncated completion from real callLlmExtractor -> must return ok=false, batch=null
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    json: async () => ({
+      id: 'req-trunc-1',
+      model: 'deepseek-flash',
+      usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 },
+      choices: [{ message: { content: '{"events":[' } }],
+    }),
+  }));
+  const truncated = await extractPersonalChunk(
+    {},
+    [mail],
+    { baseUrl: 'https://example.invalid', model: 'deepseek-flash', apiKey: 'test-key' },
+  );
+  assert.equal(truncated.ok, false);
+  assert.equal(truncated.batch, null);
+  assert.equal(truncated.held.at(-1)?.reason, 'invalid_gmail_extraction');
+
+  // Length-truncated completion (finish_reason='length') even with partial JSON -> fails closed
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    json: async () => ({
+      id: 'req-len-1',
+      model: 'deepseek-flash',
+      usage: { prompt_tokens: 100, completion_tokens: 4096, total_tokens: 4196 },
+      choices: [{ finish_reason: 'length', message: { content: '{"events":[]}' } }],
+    }),
+  }));
+  const lengthTruncated = await extractPersonalChunk(
+    {},
+    [mail],
+    { baseUrl: 'https://example.invalid', model: 'deepseek-flash', apiKey: 'test-key' },
+  );
+  assert.equal(lengthTruncated.ok, false);
+  assert.equal(lengthTruncated.batch, null);
+  assert.equal(lengthTruncated.held.at(-1)?.reason, 'invalid_gmail_extraction');
+
+  // Empty `{}` or non-array field from custom extractor -> also rejected fail-closed
+  for (const bad of [{}, { events: 'not-an-array' }, { tasks: [], events: null }, null]) {
+    const res = await extractPersonalChunk({}, [mail], {}, async () => bad);
+    assert.equal(res.ok, false);
+    assert.equal(res.batch, null);
+    assert.equal(res.held.at(-1)?.reason, 'invalid_gmail_extraction');
+  }
+
+  // Valid structured Gmail extraction returns ok=true with batch
+  const valid = await extractPersonalChunk({}, [mail], {}, async () => ({ events: [], tasks: [] }));
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.batch, { events: [], tasks: [] });
+});
+
 test('extractPersonalChunk forwards usage telemetry and recordPersonalLlmUsage writes sanitized 0600 JSONL with zero content leakage', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'personal-llm-usage-'));
   const usagePath = join(dir, 'llm-usage.jsonl');
