@@ -12,13 +12,16 @@ import { classifyFlightEvidence, extractFlightLegs } from './wechat-itinerary.mj
 const invoke = promisify(execFile);
 const allowed = new Set(['wechat','feishu_im','feishu_mail','gmail']);
 const flightTitle = /^私人航班 [A-Z][A-Z0-9]\d{3,4}$/u;
-const tripCue = /行程|航班|機票|机票|班機|班机|來上海|来上海|旅遊|旅游|回台北|回台灣|回台湾/u;
-const familyLabel = /^(?:爸(?: Father)?|爸爸|父親|父亲|媽(?: Mother)?|妈妈|母親|母亲)$/iu;
+const tripCue = /行程|航班|機票|机票|班機|班机|改签|改簽|值机|值機|登机|登機|客票|国泰|國泰|航旅|來上海|来上海|香港|浦东|浦東|虹桥|虹橋|机场|機場|旅遊|旅游|回台北|回台灣|回台湾|起飞|起飛|到达|到達|落地|\b(?:CX|MU|CA|CZ|FM|HO|HX|UO|BR|CI)\s*\d{3,4}\b|boarding|itinerary|e-?ticket|flight/iu;
+const familyLabel = /^(?:爸(?: Father)?|爸爸|父親|父亲|媽(?: Mother)?|妈妈|母親|母亲|Serena)$/iu;
+const ATTACHMENT_ROW_RE = /^(?:图片|圖片|image|文件|file|pdf)$/iu;
 
 export async function recognizePrivateImages(chat, capturedRows, budget, minMs, maxMs, wx = 'wx') {
-  const rows = capturedRows.filter((r,i) => /^图片$|^圖片$/u.test(r.type ?? '') &&
+  const rows = capturedRows.filter((r,i) => (ATTACHMENT_ROW_RE.test(r.type ?? '') || Boolean(r.attachment_id)) &&
     Number(r.timestamp)*1000 >= minMs && Number(r.timestamp)*1000 <= maxMs &&
-    (familyLabel.test(chat.name) || capturedRows.slice(Math.max(i-2,0),i+3).some(m=>tripCue.test(String(m.content ?? '')))));
+    (familyLabel.test(chat.name) ||
+      tripCue.test(String(r.file_name ?? r.filename ?? r.content ?? '')) ||
+      capturedRows.slice(Math.max(i-2,0),i+3).some(m=>tripCue.test(String(m.content ?? m.file_name ?? '')))));
   if (!rows.length) return {events:[],pending:0};
   if (process.platform!=='darwin' || budget.count>=8) return {events:[],pending:rows.length};
   const run = async (exe,args) => (await invoke(exe,args,{timeout:20000,maxBuffer:2*1024*1024})).stdout;
@@ -27,23 +30,33 @@ export async function recognizePrivateImages(chat, capturedRows, budget, minMs, 
   catch { return {events:[],pending:rows.length}; }
   const events=[]; let pending=0;
   for(const row of rows) {
-    const matches=(Array.isArray(attachments)?attachments:[]).filter(a=>a.kind==='image'&&Number(a.timestamp)===Number(row.timestamp)&&a.attachment_id);
+    const isFileRow = /^(?:文件|file|pdf)$/iu.test(row.type ?? '') || /\.pdf$/iu.test(String(row.file_name ?? row.filename ?? ''));
+    const allowedKinds = isFileRow ? new Set(['file', 'pdf', 'document']) : new Set(['image']);
+    const matches=(Array.isArray(attachments)?attachments:[]).filter(a=>
+      (row.attachment_id ? a.attachment_id === row.attachment_id : allowedKinds.has(String(a.kind ?? '').toLowerCase()) && Number(a.timestamp)===Number(row.timestamp)) &&
+      a.attachment_id);
     if(matches.length!==1||budget.count>=8){pending++;continue;}
     budget.count++;
     const dir=await mkdtemp(join(tmpdir(),'mdn-flight-vision-'));
     try {
-      await run(wx,['extract',matches[0].attachment_id,'-o',join(dir,'image.jpg')]);
-      const files=(await readdir(dir)).filter(f=>/^image\.(jpg|jpeg|png|webp)$/iu.test(f));
+      const targetName = isFileRow ? 'attachment.pdf' : 'image.jpg';
+      await run(wx,['extract',matches[0].attachment_id,'-o',join(dir,targetName)]);
+      const files=(await readdir(dir)).filter(f=>/^(?:image\.(jpg|jpeg|png|webp)|attachment\.pdf)$/iu.test(f));
       if(files.length!==1){pending++;continue;}
-      const ocr=await run('/usr/bin/swift',[fileURLToPath(new URL('./wechat-itinerary-ocr.swift',import.meta.url)),join(dir,files[0])]);
+      const extractedPath = join(dir, files[0]);
+      const ocr = /\.pdf$/iu.test(files[0])
+        ? await run('/usr/bin/python3', ['-c', 'import sys,re; data=open(sys.argv[1],"rb").read().decode("latin1","ignore"); print(" ".join(re.findall(r"[\\x20-\\x7e\\u4e00-\\u9fff]{3,}", data))[:20000])', extractedPath]).catch(() => '')
+        : await run('/usr/bin/swift',[fileURLToPath(new URL('./wechat-itinerary-ocr.swift',import.meta.url)),extractedPath]);
       const i=capturedRows.indexOf(row);
-      const context=capturedRows.slice(Math.max(i-2,0),i+3).filter(r=>r.type==='文本').map(r=>String(r.content??'')).join(' ');
+      const context=capturedRows.slice(Math.max(i-2,0),i+3).filter(r=>/^(?:文本|text)$/iu.test(r.type ?? '')).map(r=>String(r.content??'')).join(' ');
       const legs=extractFlightLegs(ocr, Number(row.timestamp)*1000);
       if(!legs.length) pending++;
+      const sourceOccurredAt = new Date(Number(row.timestamp)*1000).toISOString();
+      const sourceMessageId = String(row.id ?? row.msg_id ?? row.server_id ?? matches[0].attachment_id ?? '');
       for(const leg of legs) {
-        const fact=classifyFlightEvidence(leg, context+(familyLabel.test(chat.name)?' 家人':'')); 
+        const fact=classifyFlightEvidence(leg, context+(familyLabel.test(chat.name)?' 家人':''));
         if(!fact) pending++;
-        else if(fact.scope==='personal') events.push(fact);
+        else if(fact.scope==='personal') events.push({ ...fact, observedAt: sourceOccurredAt, ...(sourceMessageId ? { sourceMessageId } : {}) });
       }
     } catch { pending++; }
     finally { await rm(dir,{recursive:true,force:true}); }
@@ -126,18 +139,22 @@ export async function deliverPersonalFacts({personalEvents=[],reschedules=[]},{c
       const keyRows=keyRead.data.items;
       if(keyRows.length>1||keyRows.some(x=>x.properties?.accessScope!=='PRIVATE'))throw new Error('personal_key_not_unique');
       const exact=rows.filter(p=>p.dedupeKey===dedupeKey);
-      if(keyRows.length===1&&(!exact.length||keyRows[0].properties?.status==='cancelled')) {
-        result.alreadyPresent++;continue; // superseded/cancelled; do not recreate on replay
+      if(keyRows.length===1&&(!exact.length||['cancelled','completed'].includes(keyRows[0].properties?.status))) {
+        result.alreadyPresent++;continue; // terminal (completed/cancelled) or superseded; do not recreate on replay
       }
       let row;
       if(exact.length) {
         if(exact.length===1&&exactScope(exact[0],dedupeKey,ev)){result.alreadyPresent++;row=exact[0];}
         else {result.pending++;continue;}
       } else {
-        if(rows.some(p=>sameWindow(p,ev)&&p.status!=='cancelled')) {result.pending++;continue;}
+        if(rows.some(p=>sameWindow(p,ev)&&!['cancelled'].includes(p.status))) {result.pending++;continue;}
+        const flightCode = ev.eventKind==='personal_travel' ? (ev.title.match(/\b([A-Z][A-Z0-9]\d{3,4})\b/)?.[1] ?? undefined) : undefined;
         const input={dedupeKey,title:ev.title,eventKind:ev.eventKind,
           window:{startAt:ev.startAt,endAt:ev.endAt,timezone:'Asia/Shanghai'},status:'confirmed',
           timeStatus:'confirmed',basisKind:'observed',sourceChannel:ev.sourceChannel,accessScope:'PRIVATE',
+          ...(ev.sourceMessageId?{sourceMessageId:ev.sourceMessageId}:{}),
+          ...(ev.observedAt?{sourceOccurredAt:ev.observedAt}:{}),
+          ...(flightCode?{flightNumber:flightCode,carrierCode:flightCode.slice(0,2)}:{}),
           ...(ev.eventKind==='personal_travel'?{locationText:ev.location,locationStatus:'confirmed'}:{})};
         await client.applyAction('ScheduleEvent',dedupeKey,input);
         const reread=(await get()).filter(p=>exactScope(p,dedupeKey,ev));

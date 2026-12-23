@@ -1511,7 +1511,7 @@ export const crmObjectTypes = [
         }
       },
       "triageOutcome": {
-        "description": "本体分诊结果摘要",
+        "description": "本体分诊结果摘要（含可追踪业务对象回执 [回执:<ObjectType>:<ObjectId>]）",
         "schema": {
           "type": "string",
           "minLength": 1,
@@ -1520,6 +1520,38 @@ export const crmObjectTypes = [
         "required": false,
         "renderHints": {
           "prominent": true,
+          "group": "intake"
+        }
+      },
+      "resultObjectType": {
+        "description": "分诊或会诊闭环产出的目标业务对象类型（Evidence / WorkItem / Commitment / SalesCollateralRequest / ScheduleEvent / Decision / Opportunity / none）",
+        "schema": {
+          "type": "string",
+          "enum": [
+            "Evidence",
+            "WorkItem",
+            "Commitment",
+            "SalesCollateralRequest",
+            "ScheduleEvent",
+            "Decision",
+            "Opportunity",
+            "none"
+          ]
+        },
+        "required": false,
+        "renderHints": {
+          "group": "intake"
+        }
+      },
+      "resultObjectId": {
+        "description": "分诊或会诊闭环产出的目标业务对象 ID（全链路追踪回执）",
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "required": false,
+        "renderHints": {
           "group": "intake"
         }
       },
@@ -1562,6 +1594,7 @@ export const crmObjectTypes = [
             "keep_decision_pending",
             "escalate_delivery_issue",
             "create_work_item",
+            "create_commitment",
             "request_collateral",
             "schedule_tentative"
           ]
@@ -4900,6 +4933,7 @@ export const crmActionTypes = [
             "keep_decision_pending",
             "escalate_delivery_issue",
             "create_work_item",
+            "create_commitment",
             "request_collateral",
             "schedule_tentative"
           ]
@@ -5023,6 +5057,49 @@ export const crmActionTypes = [
         "scheduleEndAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "commitmentConfirmed": {
+          "type": "boolean"
+        },
+        "commitmentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "commitmentDeliverable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "commitmentDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "commitmentCriterion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "commitmentProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -8652,6 +8729,7 @@ export const crmFunctionTypes = [
             "keep_decision_pending",
             "escalate_delivery_issue",
             "create_work_item",
+            "create_commitment",
             "request_collateral",
             "schedule_tentative"
           ]
@@ -8775,6 +8853,49 @@ export const crmFunctionTypes = [
         "scheduleEndAt": {
           "type": "string",
           "format": "date-time"
+        },
+        "commitmentConfirmed": {
+          "type": "boolean"
+        },
+        "commitmentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "commitmentDeliverable": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "commitmentDueAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "commitmentCriterion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "commitmentProject": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "enum": [
+                "Project"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

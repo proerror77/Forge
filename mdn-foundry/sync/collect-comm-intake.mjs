@@ -287,7 +287,7 @@ const DELIVERY_FAULT_RE =
   /故障|报错|不可用|崩溃|线上异常|生产异常|生产故障|服务中断|接口超时|无法访问|无法登录|500\s*错误|502|503|504|outage|incident|production\s*(?:bug|issue|down)|critical\s*error|service\s*down/i;
 
 const SALES_INTENT_RE =
-  /报价|SOW|试点|方案|联调|需求|演示|合同|推进|立项|预算|排期|签约|续约|二期|Phase\s*\d|POC|评估|报价单|合作方案|商务推进|AI\s*转型|Agent|Ontology|工作坊|workshop|proposal|quote|pricing|pilot|contract|statement\s*of\s*work|follow[- ]?up|next\s*step|下一步|约时间|拉会|公司介绍|产品介绍|能力介绍|案例介绍|企业介绍|业务介绍|介绍材料|介绍文档|pitch\s*deck|company\s*intro|capability\s*sheet|ManDoNothing|Operation\s*Front|商业计划书/i;
+  /报价|SOW|试点|方案|联调|需求|演示|合同|推进|立项|预算|排期|签约|续约|二期|Phase\s*\d|POC|评估|报价单|合作方案|商务推进|AI\s*转型|Agent|Ontology|工作坊|workshop|proposal|quote|pricing|pilot|contract|statement\s*of\s*work|follow[- ]?up|next\s*step|下一步|约时间|约见|拉会|当面沟通|元旦后|公司介绍|产品介绍|能力介绍|案例介绍|企业介绍|业务介绍|介绍材料|介绍文档|公司\s*Profile|一页简历|创始人介绍|企业微信|企微|再出一份|项目进展|推广|估值|出让|pitch\s*deck|\bBP\b|\bPPT\b|\bdeck\b|company\s*intro|capability\s*sheet|ManDoNothing|Operation\s*Front|商业计划书/i;
 
 const AD_PITCH_RE =
   /卖酒|卖茶|代开发票|低价贷款|微商|限时优惠|免费领取|刷单|招商加盟|群发推广|促销活动|优惠券|promotional\s*offer|limited[- ]time\s*discount|cold\s*outreach/i;
@@ -309,7 +309,7 @@ const LIFESTYLE_GROUP_TITLE_RE =
 
 const FAMILY_OR_LEISURE_GROUP_TITLE_RE = LIFESTYLE_GROUP_TITLE_RE;
 
-const WORK_OR_CLIENT_GROUP_OVERRIDE_RE = /(?:对接群|交付群|项目群|商务群|客户群|试点群|合作群|实施群)/u;
+const WORK_OR_CLIENT_GROUP_OVERRIDE_RE = /(?:对接群|交付群|项目群|商务群|客户群|试点群|合作群|实施群|\bFDE\b|project)/iu;
 
 const DIRECT_FAMILY_PEER_RE =
   /^(?:爸(?: Father)?|爸爸|老爸|父親|父亲|媽(?: Mother)?|妈妈|老妈|老媽|母親|母亲|老婆|老公|媳妇|媳婦|爷爷|爺爺|奶奶|外公|外婆|姥姥|姥爷|姥爺)$/iu;
@@ -1057,7 +1057,7 @@ function mergeDaemonText(existing, additions, limit) {
 // shared snapshot. No display-name-only match, historical import or body replay.
 function retainDaemonSearchIds(conversations, cachePath, ownerFingerprint) {
   const snapshot = readFreshUnifiedChannelSnapshot({ cachePath, minWindowHours: 0 });
-  if (snapshot?.source !== 'mdn-company-comm-intake' || snapshot.channelStatus?.wechat !== 'ok' ||
+  if (snapshot?.source !== 'mdn-company-comm-intake' || !['ok', 'partial'].includes(snapshot.channelStatus?.wechat) ||
       snapshot.channelMeta?.wechat?.daemonSearch?.ownerFingerprint !== ownerFingerprint ||
       !Array.isArray(snapshot.channels?.wechat)) return;
   for (const conv of conversations) {
@@ -1076,6 +1076,47 @@ function retainDaemonSearchIds(conversations, cachePath, ownerFingerprint) {
       msg.id = matches[0].id;
     }
   }
+}
+
+function extractWechatAttachmentDescriptor(m) {
+  if (!m || typeof m !== 'object') return null;
+  const rawType = String(m.type ?? m.msg_type ?? m.media_type ?? '').trim();
+  const rawContent = String(m.content ?? m.text ?? '').trim();
+  const fileName = String(m.file_name ?? m.filename ?? m.fileName ?? m.title ?? '').trim();
+  const attachmentId = String(m.attachment_id ?? m.attachmentId ?? '').trim();
+  const xmlTitleMatch = rawContent.match(/<title>(?:<!\[CDATA\[)?([^<\]]+?)(?:\]\]>)?<\/title>/iu);
+  const xmlTitle = xmlTitleMatch ? xmlTitleMatch[1].trim() : '';
+
+  let kind = null;
+  if (/^(?:图片|圖片|image|photo)$/iu.test(rawType) || /^\[(?:图片|圖片|image)\]$/iu.test(rawContent)) {
+    kind = 'image';
+  } else if (/^(?:文件|file|pdf|document|attachment)$/iu.test(rawType) || /\.pdf$/iu.test(fileName || xmlTitle)) {
+    kind = /\.pdf$/iu.test(fileName || xmlTitle) ? 'pdf' : 'file';
+  } else if (/^(?:小程序|链接|連結|link|miniprogram|appmsg|卡片)$/iu.test(rawType) || /<appmsg\b/iu.test(rawContent)) {
+    kind = 'appmsg';
+  } else if (attachmentId || fileName) {
+    kind = 'attachment';
+  }
+  if (!kind) return null;
+
+  const label = fileName || xmlTitle || '';
+  const summary =
+    kind === 'image'
+      ? label ? `[图片附件: ${label}]` : '[图片附件]'
+      : kind === 'pdf'
+        ? label ? `[PDF附件: ${label}]` : '[PDF附件]'
+        : kind === 'file'
+          ? label ? `[文件附件: ${label}]` : '[文件附件]'
+          : kind === 'appmsg'
+            ? label ? `[卡片附件: ${label}]` : '[卡片附件]'
+            : label ? `[附件: ${label}]` : '[附件]';
+
+  return {
+    kind,
+    ...(label ? { fileName: label } : {}),
+    ...(attachmentId ? { attachmentId } : {}),
+    summary,
+  };
 }
 
 function wechatMessageTimeMs(message) {
@@ -1635,7 +1676,10 @@ export async function collectWechatChannel({
     const seenWechatFinalContentKeys = new Set();
     for (const m of finalCaptured) {
       if (!m || typeof m !== 'object') continue;
-      const text = String(m?.content ?? m?.text ?? '').trim();
+      const rawText = String(m?.content ?? m?.text ?? '').trim();
+      const attachment = extractWechatAttachmentDescriptor(m);
+      const isRawXmlOnly = Boolean(attachment) && /^<\?xml|^<msg\b/iu.test(rawText);
+      const text = (!rawText || isRawXmlOnly) ? (attachment?.summary ?? '') : rawText;
       if (!text) continue;
       const timeMs = wechatMessageTimeMs(m);
       const tsSec = Math.floor(timeMs / 1000);
@@ -1665,6 +1709,7 @@ export async function collectWechatChannel({
         text,
         occurredAt,
         direction,
+        ...(attachment ? { attachments: [attachment] } : {}),
       });
     }
     msgs.sort(
@@ -1683,7 +1728,7 @@ export async function collectWechatChannel({
     // The terminal session event can be a system notice or media. It is
     // still a coverage gap, but does not prove that a text body was lost.
     const tailKind = /^(系统|system)$/i.test(s.last_msg_type) ? 'system'
-      : /^(图片|视频|语音|表情|image|video|voice|sticker)$/i.test(s.last_msg_type) ? 'media'
+      : /^(图片|圖片|视频|視頻|语音|語音|表情|文件|file|pdf|链接|連結|link|小程序|miniprogram|appmsg|image|video|voice|sticker)$/i.test(s.last_msg_type) ? 'media'
       : /^(文本|文字|text)$/i.test(s.last_msg_type) ? 'text' : null;
     const stillStale = (tailKind && sessionTs > effectiveLatestTs) || previewOnly ||
       (historyFailed && threadRecoveredByFts === 0) || isSessionStaleAfterMerge({
@@ -3788,7 +3833,9 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
   } else if (matchedOrgId) {
     projectKey = makeSafeKey([matchedOrgId.replace(/^org-/, 'org'), bucket.key], 'proj');
   } else {
-    projectKey = makeSafeKey([conv.channel.replace('_', '-'), bucket.key, peerFingerprint.slice(5, 13)], 'intake');
+    // Anchor unmatched thread projectKey to the stable thread identity (not volatile topic bucket)
+    // so consecutive messages in the same chat never fragment across multiple projectKeys.
+    projectKey = makeSafeKey([conv.channel.replace('_', '-'), 'thread', peerFingerprint.slice(5, 13)], 'intake');
   }
 
   // Deterministically pick a safe sourceId whose derived requestId, CommunicationIntake.id,
@@ -4671,10 +4718,23 @@ export async function collectAndIngest(options = {}) {
 
   // Step 3b: Publish unified raw-channel snapshot & semantic routing table for PersonalLife
   // so PersonalLife reuses fresh WeChat/Gmail captures without duplicate polling or lock contention.
-  // Unselected channels MUST be recorded as 'skipped' (never 'ok') so PersonalLife falls back cleanly.
+  // Unselected channels MUST be recorded as 'skipped' (never 'ok'), and partial WeChat coverage MUST
+  // be recorded as 'partial' (never 'ok') so no downstream consumer mistakes partial capture for complete success.
   let unifiedBusSnapshot = null;
+  const wechatCoveragePartial = Boolean(
+    wechatMeta &&
+      (wechatMeta.stale ||
+        (wechatMeta.unknownShards?.length ?? 0) > 0 ||
+        (wechatMeta.staleChatCount ?? 0) > 0 ||
+        (wechatMeta.staleChats?.length ?? 0) > 0 ||
+        (wechatMeta.ftsFailureCount ?? 0) > 0),
+  );
   const unifiedChannelStatus = buildUnifiedChannelStatus(channels, channelErrors);
-  if (!fixturePath && !fixtureData && (unifiedChannelStatus.wechat === 'ok' || unifiedChannelStatus.gmail === 'ok')) {
+  if (unifiedChannelStatus.wechat === 'ok' && wechatCoveragePartial) {
+    unifiedChannelStatus.wechat = 'partial';
+  }
+  const wechatSnapshotPublishable = ['ok', 'partial'].includes(unifiedChannelStatus.wechat);
+  if (!fixturePath && !fixtureData && (wechatSnapshotPublishable || unifiedChannelStatus.gmail === 'ok')) {
     try {
       const companyRoutedRawKeys = {};
       const COMPANY_CLAIMED = new Set([
@@ -4811,12 +4871,12 @@ export async function collectAndIngest(options = {}) {
           generatedAt: nowIso,
           windowHours,
           channelStatus: unifiedChannelStatus,
-          ...(wechatMeta && unifiedChannelStatus.wechat === 'ok'
+          ...(wechatMeta && wechatSnapshotPublishable
             ? { channelMeta: { wechat: wechatMeta } }
             : {}),
           companyRoutedRawKeys,
           channels: {
-            wechat: unifiedChannelStatus.wechat === 'ok' ? collectedByChannel.wechat ?? [] : [],
+            wechat: wechatSnapshotPublishable ? collectedByChannel.wechat ?? [] : [],
             gmail: unifiedChannelStatus.gmail === 'ok' ? collectedByChannel.gmail ?? [] : [],
           },
         },
@@ -4979,6 +5039,12 @@ export async function collectAndIngest(options = {}) {
     //   all succeeded/pre-filtered items while excluding only the failed peer fingerprints
     //   so succeeded items never re-trigger HTTP 409 idempotency conflicts on the next run.
     if (checkpointPath) {
+      const staleWechatPeers = new Set(
+        [
+          ...(wechatMeta?.lagDiagnostics ?? []).map(d => d?.peerFingerprint),
+          ...(wechatMeta?.staleChats ?? []).map(s => s?.peerFingerprint),
+        ].filter(Boolean),
+      );
       const nextChannels = {};
       // Preserve any previously tracked channels untouched
       for (const [ch, prevState] of Object.entries(checkpoint?.channels ?? {})) {
@@ -4998,12 +5064,23 @@ export async function collectAndIngest(options = {}) {
         const mergedFingerprints = { ...prevFingerprints };
         for (const [fp, entry] of Object.entries(plan.watermarkUpdatesByChannel[ch] ?? {})) {
           if (failedPeers?.has(fp)) continue;
+          // Never advance per-chat watermark for stale/incomplete WeChat sessions
+          if (ch === 'wechat' && staleWechatPeers.has(fp)) continue;
           mergedFingerprints[fp] = entry;
         }
+        const isPartialWechat = ch === 'wechat' && wechatCoveragePartial;
         nextChannels[ch] = {
-          lastCollectedAt: channelsWithIngestErrors.has(ch)
-            ? prevChannel?.lastCollectedAt ?? nowIso
-            : nowIso,
+          lastCollectedAt:
+            channelsWithIngestErrors.has(ch) || isPartialWechat
+              ? prevChannel?.lastCollectedAt ?? null
+              : nowIso,
+          ...(ch === 'wechat'
+            ? {
+                coverageStatus: isPartialWechat ? 'partial' : 'complete',
+                unknownShards: wechatMeta?.unknownShards ?? [],
+                staleChatCount: wechatMeta?.staleChatCount ?? 0,
+              }
+            : {}),
           fingerprints: mergedFingerprints,
         };
       }
@@ -5025,7 +5102,8 @@ export async function collectAndIngest(options = {}) {
 
   const hasErrors = Object.keys(channelErrors).length > 0 || ingestErrors.length > 0;
   const report = {
-    status: hasErrors ? 'partial_error' : 'ok',
+    status: hasErrors ? 'partial_error' : wechatCoveragePartial ? 'partial_coverage' : 'ok',
+    coverageStatus: wechatCoveragePartial ? 'partial' : 'complete',
     mode,
     collectedAt: nowIso,
     windowHours,

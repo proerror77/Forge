@@ -2029,6 +2029,63 @@ function batchArchiveTasksImpl(
   });
 }
 
+const FLIGHT_CODE_RE = /\b([A-Z][A-Z0-9]\d{3,4})\b/g;
+const FLIGHT_CONTEXT_RE =
+  /航班|起飞|起飛|抵达|抵達|落地|浦东|浦東|虹桥|虹橋|香港国际机场|机场|機場|国泰|國泰|东航|東航|南航|国航|國航|吉祥|春秋|华航|華航|长荣|長榮|航站楼|航站樓|\bT[1-4]\b|电子客票|電子客票|机票|機票|值机|值機|登机|登機|flight|boarding|e-?ticket|\b(?:PVG|SHA|HKG|TPE|TSA|PEK|PKX|CAN|SZX|CTU|TFU|NRT|HND|SIN|BKK|KIX|ICN|MFM|KHH)\b/iu;
+const IATA_ROUTE_RE = /\b([A-Z]{3})\s*(?:→|->|—|-|to)\s*([A-Z]{3})\b/u;
+
+function normalizeFlightCode(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toUpperCase().replace(/\s+/g, '');
+  return /^[A-Z][A-Z0-9]\d{3,4}$/.test(cleaned) ? cleaned : null;
+}
+
+function extractFlightIdentity(props = {}) {
+  const explicit = normalizeFlightCode(props.flightNumber);
+  if (explicit) {
+    return {
+      flightNumber: explicit,
+      carrierCode: props.carrierCode || explicit.slice(0, 2),
+      departureAirport: props.departureAirport ?? null,
+      arrivalAirport: props.arrivalAirport ?? null,
+    };
+  }
+  const combined = `${props.title ?? ''} ${props.locationText ?? ''} ${props.notes ?? ''}`;
+  const isTravelKind = props.eventKind === 'personal_travel';
+  if (!isTravelKind && !FLIGHT_CONTEXT_RE.test(combined)) return null;
+  const matches = [...combined.toUpperCase().matchAll(FLIGHT_CODE_RE)].map(m => m[1]);
+  // Filter out common non-flight patterns like T1/T2 or 2026 years (already excluded by leading letter)
+  const code = matches.find(c => !/^V\d{3,4}$/.test(c));
+  if (!code) return null;
+  const route = combined.match(IATA_ROUTE_RE);
+  return {
+    flightNumber: code,
+    carrierCode: props.carrierCode || code.slice(0, 2),
+    departureAirport: props.departureAirport ?? (route ? route[1] : null),
+    arrivalAirport: props.arrivalAirport ?? (route ? route[2] : null),
+  };
+}
+
+async function hasMatchingFlightArrivalEvidence(graph, eventRef, row, flightNumber) {
+  if (
+    row.properties.arrivalVerificationState === 'verified_arrived' &&
+    typeof row.properties.actualArrivalAt === 'string' &&
+    Number.isFinite(Date.parse(row.properties.actualArrivalAt))
+  ) {
+    const activeCode = normalizeFlightCode(row.properties.flightNumber) ?? flightNumber;
+    if (!flightNumber || activeCode === flightNumber) return true;
+  }
+  const linked = await graph.readLinks(eventRef, 'evidence').catch(() => []);
+  return linked.some(edge => {
+    const evProps = edge?.target?.properties;
+    if (!evProps || evProps.status !== 'active') return false;
+    const role = edge?.properties?.supportRole;
+    if (role !== 'arrival_verification') return false;
+    const text = `${evProps.title ?? ''} ${evProps.excerpt ?? ''}`.toUpperCase();
+    return (!flightNumber || text.includes(flightNumber)) && /(ARRIVED|已抵达|已抵達|实际抵达|實際抵達|ATA)/i.test(text);
+  });
+}
+
 function scheduleEventImpl(
   {
     dedupeKey,
@@ -2045,6 +2102,12 @@ function scheduleEventImpl(
     calendarProvider,
     externalCalendarEventId,
     sourceChannel = 'manual',
+    sourceMessageId,
+    sourceOccurredAt,
+    flightNumber,
+    carrierCode,
+    departureAirport,
+    arrivalAirport,
     notes,
     accessScope = 'PRIVATE',
     matter,
@@ -2060,22 +2123,47 @@ function scheduleEventImpl(
     throw new Error('Event.window 结束时间必须晚于开始时间');
   }
   const evId = makeId('evt-', dedupeKey);
-  const evRef = ref('Event', evId);
+  const initialRef = ref('Event', evId);
   const resolvedTimeStatus = timeStatus ?? (status === 'confirmed' ? 'confirmed' : 'tentative');
   const resolvedLocStatus =
     locationStatus ?? (venue?.placeName || locationText ? 'confirmed' : 'tbd');
+  const flightInfo = extractFlightIdentity({
+    title: cleanTitle,
+    eventKind,
+    locationText: locationText ?? venue?.placeName,
+    notes,
+    flightNumber,
+    carrierCode,
+    departureAirport,
+    arrivalAirport,
+  });
 
-  return context.edit(evRef, async graph => {
-    const [prior] = await graph.queryAll({ type: 'Event', where: { id: evId } });
+  return context.edit(initialRef, async graph => {
+    let [prior] = await graph.queryAll({ type: 'Event', where: { id: evId } });
+    // Stable sourceMessageId dedupe: replay of the exact same source message must bind to
+    // the original Event (and never resurrect a terminal Event or spawn a duplicate).
+    if (!prior && sourceMessageId) {
+      const bySource = await graph.queryAll({ type: 'Event', where: { sourceMessageId } });
+      if (bySource.length > 0) {
+        prior = bySource.find(r => EVENT_TERMINAL.has(r.properties.status)) ?? bySource[0];
+      }
+    }
+    if (!prior && externalCalendarEventId) {
+      const byExternal = await graph.queryAll({ type: 'Event', where: { externalCalendarEventId } });
+      if (byExternal.length > 0) {
+        prior = byExternal.find(r => !EVENT_TERMINAL.has(r.properties.status)) ?? byExternal[0];
+      }
+    }
+    const targetRef = prior?.ref ?? initialRef;
     if (prior && EVENT_TERMINAL.has(prior.properties.status)) {
-      return evRef;
+      return targetRef;
     }
     if (!prior) {
       await graph.create(
-        evRef,
+        targetRef,
         withCreateTimestamps(
           {
-            id: evId,
+            id: targetRef.id,
             title: cleanTitle,
             dedupeKey,
             eventKind,
@@ -2096,6 +2184,17 @@ function scheduleEventImpl(
             externalCalendarEventId,
             rescheduleCount: 0,
             sourceChannel,
+            ...(sourceMessageId ? { sourceMessageId } : {}),
+            ...(sourceOccurredAt ? { sourceOccurredAt } : {}),
+            ...(flightInfo
+              ? {
+                  flightNumber: flightInfo.flightNumber,
+                  carrierCode: flightInfo.carrierCode,
+                  ...(flightInfo.departureAirport ? { departureAirport: flightInfo.departureAirport } : {}),
+                  ...(flightInfo.arrivalAirport ? { arrivalAirport: flightInfo.arrivalAirport } : {}),
+                  arrivalVerificationState: 'pending_verification',
+                }
+              : { arrivalVerificationState: 'not_applicable' }),
             notes,
             accessScope,
           },
@@ -2103,16 +2202,20 @@ function scheduleEventImpl(
         ),
       );
     } else {
-      await assertLinkedMattersCompatible(graph, evRef, matter);
+      await assertLinkedMattersCompatible(graph, targetRef, matter);
       const windowChanged =
         prior.properties.window?.startAt !== window.startAt ||
         prior.properties.window?.endAt !== window.endAt;
+      const flightChanged =
+        Boolean(flightInfo?.flightNumber) &&
+        prior.properties.flightNumber &&
+        prior.properties.flightNumber !== flightInfo.flightNumber;
       const nextSyncState =
-        windowChanged && prior.properties.calendarSyncState === 'synced'
+        (windowChanged || flightChanged) && prior.properties.calendarSyncState === 'synced'
           ? 'pending'
           : (calendarSyncState ?? prior.properties.calendarSyncState);
       await graph.edit(
-        evRef,
+        targetRef,
         prior.revision,
         withUpdatedAt(
           {
@@ -2132,8 +2235,21 @@ function scheduleEventImpl(
             calendarSyncState: nextSyncState,
             calendarProvider: calendarProvider ?? prior.properties.calendarProvider,
             externalCalendarEventId: externalCalendarEventId ?? prior.properties.externalCalendarEventId,
+            sourceMessageId: sourceMessageId ?? prior.properties.sourceMessageId,
+            sourceOccurredAt: sourceOccurredAt ?? prior.properties.sourceOccurredAt,
+            ...(flightInfo
+              ? {
+                  flightNumber: flightInfo.flightNumber,
+                  carrierCode: flightInfo.carrierCode,
+                  departureAirport: flightInfo.departureAirport ?? prior.properties.departureAirport,
+                  arrivalAirport: flightInfo.arrivalAirport ?? prior.properties.arrivalAirport,
+                  arrivalVerificationState: flightChanged
+                    ? 'rebound_pending_verification'
+                    : (prior.properties.arrivalVerificationState ?? 'pending_verification'),
+                }
+              : {}),
             rescheduleCount:
-              (prior.properties.rescheduleCount ?? 0) + (windowChanged ? 1 : 0),
+              (prior.properties.rescheduleCount ?? 0) + (windowChanged || flightChanged ? 1 : 0),
             notes: notes ?? prior.properties.notes,
             accessScope: accessScope ?? prior.properties.accessScope,
           },
@@ -2143,21 +2259,21 @@ function scheduleEventImpl(
     }
 
     if (matter) {
-      await ensureSingleTargetLink(graph, 'EventConcernsMatter', 'matter', evRef, matter);
+      await ensureSingleTargetLink(graph, 'EventConcernsMatter', 'matter', targetRef, matter);
     }
-    await bindExecutionLinks(graph, evRef, {
+    await bindExecutionLinks(graph, targetRef, {
       originDecision, evidenceRefs, matter, supportRole: status === 'confirmed' ? 'confirmation' : 'proposal',
     });
     if (allocatedTask) {
-      await ensureSingleTargetLink(graph, 'EventAllocatesTaskTime', 'allocatedTask', evRef, allocatedTask);
+      await ensureSingleTargetLink(graph, 'EventAllocatesTaskTime', 'allocatedTask', targetRef, allocatedTask);
     }
     for (const part of participants) {
-      await ensureLink(graph, 'EventInvolvesPerson', 'participants', evRef, part.person, {
+      await ensureLink(graph, 'EventInvolvesPerson', 'participants', targetRef, part.person, {
         attendanceStatus: part.attendanceStatus ?? 'confirmed',
         role: part.role ?? 'participant',
       });
     }
-    return evRef;
+    return targetRef;
   });
 }
 
@@ -2355,6 +2471,52 @@ function completeEventIfPastImpl(
       // Future or ongoing event: intentionally left untouched.
       return event;
     }
+    const flight = extractFlightIdentity(row.properties);
+    if (flight) {
+      const arrivalVerified = await hasMatchingFlightArrivalEvidence(graph, event, row, flight.flightNumber);
+      if (!arrivalVerified) {
+        const pendingMarker = `[待核航班抵达] ${flight.flightNumber}`;
+        const alreadyMarked =
+          row.properties.arrivalVerificationState === 'pending_verification' &&
+          row.properties.flightNumber === flight.flightNumber &&
+          String(row.properties.notes ?? '').includes(pendingMarker);
+        if (alreadyMarked) {
+          return event;
+        }
+        await graph.edit(
+          event,
+          expectedRevision,
+          {
+            status: 'confirmed',
+            flightNumber: row.properties.flightNumber ?? flight.flightNumber,
+            carrierCode: row.properties.carrierCode ?? flight.carrierCode,
+            ...(flight.departureAirport && !row.properties.departureAirport ? { departureAirport: flight.departureAirport } : {}),
+            ...(flight.arrivalAirport && !row.properties.arrivalAirport ? { arrivalAirport: flight.arrivalAirport } : {}),
+            arrivalVerificationState: 'pending_verification',
+            notes: appendBoundedNote(
+              row.properties.notes,
+              pendingMarker,
+              `计划抵达时间（${row.properties.window?.endAt}）已过，尚无承运航班 ${flight.flightNumber} 实际抵达证据，保持 confirmed 待核（不按时间自动结案）`,
+            ),
+            updatedAt: new Date(clockMs).toISOString(),
+          },
+        );
+        return event;
+      }
+      const verifiedNote = notes ?? `已核实承运航班 ${flight.flightNumber} 抵达证据，自动转为 completed`;
+      await graph.edit(
+        event,
+        expectedRevision,
+        {
+          status: 'completed',
+          arrivalVerificationState: 'verified_arrived',
+          calendarSyncState: row.properties.externalCalendarEventId ? 'pending' : row.properties.calendarSyncState,
+          notes: appendBoundedNote(row.properties.notes, '[航班抵达完结]', verifiedNote),
+          updatedAt: new Date(clockMs).toISOString(),
+        },
+      );
+      return event;
+    }
     const autoNote = notes ?? `活动结束时间（${row.properties.window?.endAt}）已过，自动转为 completed`;
     await graph.edit(
       event,
@@ -2365,6 +2527,286 @@ function completeEventIfPastImpl(
         updatedAt: new Date(clockMs).toISOString(),
       },
     );
+    return event;
+  });
+}
+
+function verifyFlightArrivalImpl(
+  {
+    event,
+    expectedRevision,
+    flightNumber,
+    departureDate,
+    provider = 'variflight',
+    flightStatus,
+    origin,
+    destination,
+    actualDepartureAt,
+    actualArrivalAt,
+    estimatedArrivalAt,
+    observedAt,
+    evidenceSummary,
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const normalizedCode = normalizeFlightCode(flightNumber);
+  if (!normalizedCode) {
+    throw new Error(`VerifyFlightArrival 航班号格式无效: ${flightNumber}`);
+  }
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    if (EVENT_TERMINAL.has(row.properties.status)) {
+      throw new Error(`活动 ${event.id} 已处于终态 (${row.properties.status})，如需修正航班请调用 CorrectEventFlight`);
+    }
+    const ts = observedAt && Number.isFinite(Date.parse(observedAt)) ? observedAt : nowIso(context);
+    const activeFlight = extractFlightIdentity(row.properties);
+    const flightMatches = !activeFlight || activeFlight.flightNumber === normalizedCode;
+    const validAta = typeof actualArrivalAt === 'string' && Number.isFinite(Date.parse(actualArrivalAt));
+
+    const summary =
+      String(evidenceSummary ?? '').trim() ||
+      `[${provider}] 航班 ${normalizedCode}${departureDate ? ` (${departureDate})` : ''}` +
+        `${origin && destination ? ` ${origin}→${destination}` : ''} 状态=${flightStatus}` +
+        `${actualDepartureAt ? ` ATD=${actualDepartureAt}` : ''}` +
+        `${validAta ? ` ATA=${actualArrivalAt}` : estimatedArrivalAt ? ` ETA=${estimatedArrivalAt}` : ''}`;
+    const excerptHash = createHash('sha256').update(summary).digest('hex');
+    const evDedupe = `flt-${event.id.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48)}-${normalizedCode}-${excerptHash.slice(0, 12)}`;
+    const evId = makeId('ev-', evDedupe);
+    const evRef = ref('Evidence', evId);
+    const [existingEv] = await graph.queryAll({ type: 'Evidence', where: { id: evId } });
+    if (!existingEv) {
+      await graph.create(
+        evRef,
+        withCreateTimestamps(
+          {
+            id: evId,
+            title: `航班动态核验：${normalizedCode} (${flightStatus})`.slice(0, 240),
+            dedupeKey: evDedupe,
+            sourceRef: {
+              sourceSystem: provider === 'variflight' ? 'variflight' : 'flight_status',
+              externalId: `${provider}:${normalizedCode}:${departureDate || ts.slice(0, 10)}:${excerptHash.slice(0, 12)}`.slice(0, 200),
+              locator: `flight-status://${provider}/${normalizedCode}/${departureDate || ts.slice(0, 10)}`.slice(0, 500),
+              capturedAt: ts,
+            },
+            excerpt: summary.slice(0, 4000),
+            excerptHash,
+            observedAt: ts,
+            status: 'active',
+            accessScope: row.properties.accessScope ?? 'PRIVATE',
+          },
+          context,
+        ),
+      );
+    }
+    await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, evRef, {
+      supportRole: 'arrival_verification',
+    });
+    for (const extraRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, extraRef, {
+        supportRole: 'arrival_verification',
+      });
+    }
+
+    if (!flightMatches) {
+      await graph.edit(
+        event,
+        expectedRevision,
+        withUpdatedAt(
+          {
+            arrivalVerificationState: 'flight_disrupted',
+            notes: appendBoundedNote(
+              row.properties.notes,
+              '[航班班次冲突待核]',
+              `事件绑定班次 ${activeFlight.flightNumber} 与核验班次 ${normalizedCode} 不一致，禁止自动结案，请通过 CorrectEventFlight 原地改绑`,
+            ),
+          },
+          context,
+        ),
+      );
+      return event;
+    }
+
+    if (flightStatus === 'arrived' && validAta) {
+      await graph.edit(
+        event,
+        expectedRevision,
+        withUpdatedAt(
+          {
+            status: 'completed',
+            flightNumber: normalizedCode,
+            carrierCode: normalizedCode.slice(0, 2),
+            departureAirport: origin ?? row.properties.departureAirport ?? activeFlight?.departureAirport,
+            arrivalAirport: destination ?? row.properties.arrivalAirport ?? activeFlight?.arrivalAirport,
+            arrivalVerificationState: 'verified_arrived',
+            actualArrivalAt,
+            calendarSyncState: row.properties.externalCalendarEventId ? 'pending' : row.properties.calendarSyncState,
+            notes: appendBoundedNote(
+              row.properties.notes,
+              '[航班抵达核验完结]',
+              `${summary}（已凭实际抵达证据自动完结）`,
+            ),
+          },
+          context,
+        ),
+      );
+      return event;
+    }
+
+    const nextVerificationState = ['cancelled', 'diverted', 'returned', 'delayed'].includes(flightStatus)
+      ? 'flight_disrupted'
+      : 'pending_verification';
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          flightNumber: normalizedCode,
+          carrierCode: normalizedCode.slice(0, 2),
+          departureAirport: origin ?? row.properties.departureAirport ?? activeFlight?.departureAirport,
+          arrivalAirport: destination ?? row.properties.arrivalAirport ?? activeFlight?.arrivalAirport,
+          arrivalVerificationState: nextVerificationState,
+          notes: appendBoundedNote(
+            row.properties.notes,
+            nextVerificationState === 'flight_disrupted' ? '[航班异常待核]' : '[航班未抵达待核]',
+            `${summary}（未达完结条件，保持 ${row.properties.status}）`,
+          ),
+        },
+        context,
+      ),
+    );
+    return event;
+  });
+}
+
+function correctEventFlightImpl(
+  {
+    event,
+    expectedRevision,
+    newFlightNumber,
+    reason,
+    title,
+    window,
+    departureAirport,
+    arrivalAirport,
+    locationText,
+    arrivalVerified = false,
+    actualArrivalAt,
+    provider = 'variflight',
+    evidenceSummary,
+    evidenceRefs = [],
+  },
+  context,
+) {
+  const normalizedNew = normalizeFlightCode(newFlightNumber);
+  if (!normalizedNew) {
+    throw new Error(`CorrectEventFlight 新航班号格式无效: ${newFlightNumber}`);
+  }
+  const cleanReason = String(reason ?? '').trim();
+  if (!cleanReason) {
+    throw new Error('CorrectEventFlight 必须提供可审计的纠正原因 reason');
+  }
+  if (window && Date.parse(window.endAt) <= Date.parse(window.startAt)) {
+    throw new Error('CorrectEventFlight 新时间窗口结束时间必须晚于开始时间');
+  }
+  const validAta = typeof actualArrivalAt === 'string' && Number.isFinite(Date.parse(actualArrivalAt));
+  if (arrivalVerified && !validAta) {
+    throw new Error('CorrectEventFlight 标记 arrivalVerified=true 时必须提供有效的 actualArrivalAt（ATA）');
+  }
+  return context.edit(event, async graph => {
+    const row = await graph.read(event);
+    if (row.properties.status === 'cancelled') {
+      throw new Error(`活动 ${event.id} 已取消，不可执行航班纠正改绑`);
+    }
+    const ts = nowIso(context);
+    const prevFlight = extractFlightIdentity(row.properties)?.flightNumber ?? '未绑定';
+    const prevStatus = row.properties.status;
+    const nextWindow = window
+      ? {
+          startAt: window.startAt,
+          endAt: window.endAt,
+          timezone: window.timezone || row.properties.window?.timezone || 'Asia/Shanghai',
+          ...(window.allDay !== undefined ? { allDay: Boolean(window.allDay) } : {}),
+        }
+      : row.properties.window;
+    const nextTitle = title
+      ? assertNotCompanyPrefixed(title)
+      : prevFlight !== '未绑定' && String(row.properties.title ?? '').includes(prevFlight)
+        ? String(row.properties.title).replace(prevFlight, normalizedNew)
+        : row.properties.title;
+    const nextStatus = arrivalVerified ? 'completed' : 'confirmed';
+    const nextVerificationState = arrivalVerified ? 'verified_arrived' : 'rebound_pending_verification';
+    const nextCalendarSyncState =
+      row.properties.externalCalendarEventId || row.properties.calendarSyncState === 'synced'
+        ? 'pending'
+        : row.properties.calendarSyncState;
+
+    const customSummary = String(evidenceSummary ?? '').trim();
+    const auditSummary =
+      `[终态纠正/航班改绑] ${prevFlight} -> ${normalizedNew}（原状态：${prevStatus}，新状态：${nextStatus}）：` +
+      (customSummary ? `${customSummary}；原因：${cleanReason}` : cleanReason) +
+      (validAta ? `；核实抵达 ATA=${actualArrivalAt}（来源：${provider}）` : '');
+    const excerptHash = createHash('sha256').update(auditSummary).digest('hex');
+    const evDedupe = `fltfix-${event.id.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 44)}-${normalizedNew}-${excerptHash.slice(0, 12)}`;
+    const evId = makeId('ev-', evDedupe);
+    const evRef = ref('Evidence', evId);
+    const [existingEv] = await graph.queryAll({ type: 'Evidence', where: { id: evId } });
+    if (!existingEv) {
+      await graph.create(
+        evRef,
+        withCreateTimestamps(
+          {
+            id: evId,
+            title: `航班纠正改绑证据：${prevFlight} → ${normalizedNew}`.slice(0, 240),
+            dedupeKey: evDedupe,
+            sourceRef: {
+              sourceSystem: provider === 'variflight' ? 'variflight' : 'flight_status',
+              externalId: `flight-rebind:${event.id}:${normalizedNew}:${excerptHash.slice(0, 12)}`.slice(0, 200),
+              locator: `flight-correction://${provider}/${event.id}/${normalizedNew}`.slice(0, 500),
+              capturedAt: ts,
+            },
+            excerpt: auditSummary.slice(0, 4000),
+            excerptHash,
+            observedAt: ts,
+            status: 'active',
+            accessScope: row.properties.accessScope ?? 'PRIVATE',
+          },
+          context,
+        ),
+      );
+    }
+
+    await graph.edit(
+      event,
+      expectedRevision,
+      withUpdatedAt(
+        {
+          title: nextTitle,
+          eventKind: row.properties.eventKind === 'personal_appointment' ? 'personal_travel' : row.properties.eventKind,
+          window: nextWindow,
+          flightNumber: normalizedNew,
+          carrierCode: normalizedNew.slice(0, 2),
+          departureAirport: departureAirport ?? row.properties.departureAirport,
+          arrivalAirport: arrivalAirport ?? row.properties.arrivalAirport,
+          locationText: locationText ?? row.properties.locationText,
+          status: nextStatus,
+          arrivalVerificationState: nextVerificationState,
+          actualArrivalAt: arrivalVerified ? actualArrivalAt : undefined,
+          calendarSyncState: nextCalendarSyncState,
+          rescheduleCount: (row.properties.rescheduleCount ?? 0) + 1,
+          notes: appendBoundedNote(row.properties.notes, '[终态纠正/航班改绑]', auditSummary),
+        },
+        context,
+      ),
+    );
+    await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, evRef, {
+      supportRole: arrivalVerified ? 'arrival_verification' : 'flight_rebind',
+    });
+    for (const extraRef of evidenceRefs) {
+      await ensureLink(graph, 'EventSupportedByEvidence', 'evidence', event, extraRef, {
+        supportRole: 'flight_rebind',
+      });
+    }
     return event;
   });
 }
@@ -5011,6 +5453,8 @@ export function register() {
     ['CancelEventImpl', cancelEventImpl],
     ['CompleteEventImpl', completeEventImpl],
     ['CompleteEventIfPastImpl', completeEventIfPastImpl],
+    ['VerifyFlightArrivalImpl', verifyFlightArrivalImpl],
+    ['CorrectEventFlightImpl', correctEventFlightImpl],
     ['MarkEventExternalSyncedImpl', markEventExternalSyncedImpl],
 
     // Module 4: Life Operations (Subscriptions & MediaWatchItem)

@@ -227,7 +227,9 @@
         "ArchiveMatter",
         "CompleteMatter",
         "BatchArchiveTasks",
-        "CompleteEventIfPast"
+        "CompleteEventIfPast",
+        "VerifyFlightArrival",
+        "CorrectEventFlight"
       ],
       "semanticIndexes": [
         {

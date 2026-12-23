@@ -72,6 +72,8 @@ export const sourceSystemSchema = choices(
   'ai_session',
   'mdn_company',
   'hermes_migration',
+  'variflight',
+  'flight_status',
   'manual',
 );
 

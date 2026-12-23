@@ -367,7 +367,8 @@ test('mdn-foundry collectAndIngest writes unified-channel-cache.json telemetry c
       },
     });
 
-    assert.equal(report.status, 'ok');
+    assert.equal(report.status, 'partial_coverage');
+    assert.equal(report.coverageStatus, 'partial');
     assert.equal(report.desensitizationPassed, true);
     assert.deepEqual(report.channelMeta.wechat.unknownShards, ['message/message_1.db']);
     assert.equal(report.channelMeta.wechat.ftsFallbackUsed, true);
@@ -375,11 +376,11 @@ test('mdn-foundry collectAndIngest writes unified-channel-cache.json telemetry c
     assert.equal(report.channelMeta.wechat.ftsRecoveredMessages, 1);
     assert.equal(report.channelMeta.wechat.ftsLatestTs, tNew);
     assert.equal(report.channelMeta.wechat.staleChats.length, 1);
-    assert.doesNotMatch(report.channelMeta.wechat.staleChats[0].chat, /13812345678/);
+    assert.doesNotMatch(JSON.stringify(report.channelMeta.wechat.staleChats[0].chat), /13812345678/);
 
-    // Verify on-disk unified-channel-cache.json persists full WeChat FTS telemetry
+    // Verify on-disk unified-channel-cache.json persists full WeChat FTS telemetry and marks partial coverage honestly
     const rawCache = JSON.parse(readFileSync(cachePath, 'utf8'));
-    assert.equal(rawCache.channelStatus.wechat, 'ok');
+    assert.equal(rawCache.channelStatus.wechat, 'partial');
     assert.deepEqual(rawCache.channelMeta.wechat.unknownShards, ['message/message_1.db']);
     assert.equal(rawCache.channelMeta.wechat.ftsFallbackUsed, true);
     assert.equal(rawCache.channelMeta.wechat.ftsRecoveredThreads, 1);

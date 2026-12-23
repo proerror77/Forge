@@ -328,3 +328,203 @@ test('ResolveDecision closes linked decision_escalated CommunicationIntakes clea
   assert.equal(i2.triageState, 'archived_noise');
   assert.equal(i2.aipConsultationStatus, 'approved');
 });
+
+test('P0 #5: Unclassified batch feishu_im business cues escape archived_noise with traceable Decision receipt', async () => {
+  const batchCharles = makeIntake('comm-in-batch-charles-profile', {
+    relationshipClass: 'unknown',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: '孩子与笔记',
+    topicSummary: '对方建议把 ManDoNothing Company Profile 英文简介整理好，加企业微信后 1月5号面聊',
+  });
+  const res1 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', batchCharles.id) }, {
+    objects: [ownerSonic(), batchCharles],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', batchCharles.id), to: ref('Person', 'person-sonic') }],
+  });
+  const p1 = res1.objects.get(`CommunicationIntake/${batchCharles.id}`).properties;
+  assert.equal(p1.triageState, 'decision_escalated');
+  assert.equal(p1.resultObjectType, 'Decision');
+  assert.ok(p1.resultObjectId, 'Escalated intake must record traceable Decision resultObjectId');
+  assert.match(p1.triageOutcome, new RegExp(`\\[回执:Decision:${p1.resultObjectId}\\]`));
+
+  const batchFde = makeIntake('comm-in-batch-fde-deck', {
+    relationshipClass: 'unknown',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: 'FDE✘project（刘俊、胡子劲）',
+    topicSummary: '收到 BP 与 deck，讨论项目进展并约下周碰一下',
+  });
+  const res2 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', batchFde.id) }, {
+    objects: [ownerSonic(), batchFde],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', batchFde.id), to: ref('Person', 'person-sonic') }],
+  });
+  const p2 = res2.objects.get(`CommunicationIntake/${batchFde.id}`).properties;
+  assert.equal(p2.triageState, 'decision_escalated');
+  assert.equal(p2.resultObjectType, 'Decision');
+  assert.ok(p2.resultObjectId);
+
+  // Internal collaborator threads with explicit deliverable/profile cues (e.g. live 12/23 Charles Company Profile)
+  // must NOT be dropped to archived_noise, while routine internal chatter still archives cleanly.
+  const internalProfile = makeIntake('comm-in-internal-charles-profile', {
+    relationshipClass: 'internal',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: '飞书单聊·孩子与笔记',
+    topicSummary: 'Charles，这两份是我们的公司 Profile，你可以先拿来参考一下，看看内容或表达上有没有需要调整的地方',
+  });
+  const res3 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', internalProfile.id) }, {
+    objects: [ownerSonic(), internalProfile],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', internalProfile.id), to: ref('Person', 'person-sonic') }],
+  });
+  const p3 = res3.objects.get(`CommunicationIntake/${internalProfile.id}`).properties;
+  assert.equal(p3.triageState, 'decision_escalated');
+  assert.equal(p3.resultObjectType, 'Decision');
+  assert.ok(p3.resultObjectId);
+
+  const internalChatter = makeIntake('comm-in-internal-chatter', {
+    relationshipClass: 'internal',
+    sellerSide: false,
+    actionableSales: false,
+    sourceSystem: 'feishu_im',
+    peerLabel: '飞书单聊·孩子与笔记',
+    topicSummary: '好的收到，早点休息',
+  });
+  const res4 = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', internalChatter.id) }, {
+    objects: [ownerSonic(), internalChatter],
+    links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', internalChatter.id), to: ref('Person', 'person-sonic') }],
+  });
+  assert.equal(res4.objects.get(`CommunicationIntake/${internalChatter.id}`).properties.triageState, 'archived_noise');
+});
+
+test('P0 #5: Confirmed commitment enters Commitment with receipt; unconfirmed/tentative requests are rejected; tentative meetings never promote to synced', async () => {
+  const makeEsc = (id, decId) => ({
+    objects: [
+      ownerSonic(),
+      opsProject(),
+      makeIntake(id, { triageState: 'decision_escalated', aipConsultationStatus: 'pending' }),
+      {
+        type: 'Decision',
+        id: decId,
+        properties: { id: decId, name: `[沟通线索待决] ${id}`, status: 'pending', optionsSummary: '' },
+      },
+    ],
+    links: [
+      { type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', id), to: ref('Person', 'person-sonic') },
+      { type: 'CommunicationIntakeDecision', from: ref('CommunicationIntake', id), to: ref('Decision', decId) },
+    ],
+  });
+
+  // 1. RecordCommitment directly rejects provisional confirmationState
+  await assert.rejects(
+    run('RecordCommitment', {
+      project: ref('Project', 'proj-company-operations'),
+      ownerPerson: ref('Person', 'person-sonic'),
+      name: '未确认需求不能当承诺',
+      deliverable: '待定材料',
+      dueCondition: '待定',
+      confirmationState: 'provisional',
+      sourceSystem: 'feishu_im',
+      sourceId: 'src-unconfirmed-1',
+    }, { objects: [ownerSonic(), opsProject()] }),
+    /不可直接记为正式 Commitment/,
+  );
+
+  // 2. ProposeCommunicationIntakeConsultation(create_commitment) rejects commitmentConfirmed !== true
+  await assert.rejects(
+    run('ProposeCommunicationIntakeConsultation', {
+      intake: ref('CommunicationIntake', 'comm-in-unconfirmed-comm'),
+      recommendedDisposition: 'create_commitment',
+      consultationSummary: '对方提议做一个方案，但双方尚未明确答应',
+      aipConfidence: 80,
+      commitmentConfirmed: false,
+      commitmentTitle: '未确认方案',
+      commitmentDeliverable: '方案 PPT',
+      commitmentDueAt: '2027-01-05T10:00:00.000Z',
+    }, makeEsc('comm-in-unconfirmed-comm', 'dec-unconfirmed-comm')),
+    /commitmentConfirmed=true/,
+  );
+
+  // 3. Rejects tentative wording even when commitmentConfirmed is true
+  await assert.rejects(
+    run('ProposeCommunicationIntakeConsultation', {
+      intake: ref('CommunicationIntake', 'comm-in-tentative-comm'),
+      recommendedDisposition: 'create_commitment',
+      consultationSummary: '暂定下周发一版资料，待确认细节',
+      aipConfidence: 82,
+      commitmentConfirmed: true,
+      commitmentTitle: '暂定提交材料',
+      commitmentDeliverable: '方案',
+      commitmentDueAt: '2027-01-05T10:00:00.000Z',
+    }, makeEsc('comm-in-tentative-comm', 'dec-tentative-comm')),
+    /未确认\/暂定/,
+  );
+
+  // 4. Confirmed explicit commitment succeeds and writes traceable Commitment receipt
+  const charlesOrg = {
+    type: 'Organization',
+    id: 'org-charles-prospect',
+    properties: { id: 'org-charles-prospect', name: 'Charles Advisory', orgRole: 'prospect', customerStatus: 'prospect' },
+  };
+  const confirmedEsc = makeEsc('comm-in-confirmed-comm', 'dec-confirmed-comm');
+  confirmedEsc.objects.push(charlesOrg);
+  confirmedEsc.links.push({
+    type: 'CommunicationIntakeOrganization',
+    from: ref('CommunicationIntake', 'comm-in-confirmed-comm'),
+    to: ref('Organization', charlesOrg.id),
+  });
+  const resComm = await run('ProposeCommunicationIntakeConsultation', {
+    intake: ref('CommunicationIntake', 'comm-in-confirmed-comm'),
+    recommendedDisposition: 'create_commitment',
+    consultationSummary: 'Sonic 已明确答应 Charles 在 1 月 4 日前交付新版 ManDoNothing 产品介绍 PPT',
+    aipConfidence: 95,
+    commitmentConfirmed: true,
+    commitmentTitle: '交付新版 ManDoNothing 产品介绍 PPT',
+    commitmentDeliverable: '对照 Charles 模板修订后的产品介绍 PPTX',
+    commitmentDueAt: '2027-01-04T10:00:00.000Z',
+    commitmentCriterion: 'Charles 收到并确认可用于 1 月 5 日前客户沟通',
+  }, confirmedEsc);
+  const ciComm = resComm.objects.get('CommunicationIntake/comm-in-confirmed-comm').properties;
+  assert.equal(ciComm.triageState, 'signal_submitted');
+  assert.equal(ciComm.resultObjectType, 'Commitment');
+  assert.ok(ciComm.resultObjectId?.startsWith('com-intake-'));
+  assert.match(ciComm.triageOutcome, new RegExp(`\\[回执:Commitment:${ciComm.resultObjectId}\\]`));
+  assert.equal(resComm.objects.get('Decision/dec-confirmed-comm').properties.status, 'decided');
+  const createdComm = resComm.objects.get(`Commitment/${ciComm.resultObjectId}`);
+  assert.ok(createdComm);
+  assert.equal(createdComm.properties.confirmationState, 'confirmed');
+  const vComm = await handlers.get('ValidateCommunicationIntakeConsultation')(
+    { intake: ref('CommunicationIntake', 'comm-in-confirmed-comm') },
+    resComm.context,
+  );
+  assert.equal(vComm.valid, true);
+
+  // 5. Tentative ScheduleEvent remains tentative (NEVER promoted to synced) when RecordScheduleObservation updates Feishu sync metadata
+  const resTent = await run('ProposeCommunicationIntakeConsultation', {
+    intake: ref('CommunicationIntake', 'comm-in-jan5-tent'),
+    recommendedDisposition: 'schedule_tentative',
+    consultationSummary: '与 Charles 暂定 1 月 5 日碰面，待对方确认最终时间',
+    aipConfidence: 88,
+    scheduleTitle: '与 Charles 暂定面聊（待确认）',
+    scheduleStartAt: '2027-01-05T06:00:00.000Z',
+    scheduleEndAt: '2027-01-05T07:00:00.000Z',
+  }, makeEsc('comm-in-jan5-tent', 'dec-jan5-tent'));
+  const ciTent = resTent.objects.get('CommunicationIntake/comm-in-jan5-tent').properties;
+  assert.equal(ciTent.resultObjectType, 'ScheduleEvent');
+  assert.ok(ciTent.resultObjectId?.startsWith('sched-intake-'));
+  const schedRef = ref('ScheduleEvent', ciTent.resultObjectId);
+  assert.equal(resTent.objects.get(`ScheduleEvent/${schedRef.id}`).properties.status, 'tentative');
+  assert.equal(resTent.objects.get(`ScheduleEvent/${schedRef.id}`).properties.confirmationState, 'provisional');
+
+  await handlers.get('RecordScheduleObservation')({
+    scheduleEvent: schedRef,
+    expectedRevision: 1,
+    calendar: { calendarId: 'cal-company', eventId: 'fcal-tent-jan5' },
+  }, resTent.context);
+  const afterObs = resTent.objects.get(`ScheduleEvent/${schedRef.id}`).properties;
+  assert.equal(afterObs.status, 'tentative', 'Tentative client meeting MUST NOT be auto-promoted to synced/confirmed');
+  assert.equal(afterObs.calendarSyncState, 'synced');
+  assert.equal(afterObs.externalCalendarEventId, 'fcal-tent-jan5');
+});

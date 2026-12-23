@@ -17,6 +17,10 @@ import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFl
 import { appendWechatReview, collectWechatReview, persistWechatReviewQueue, reviewRows, reviewEligibility } from './wechat-action-review.mjs';
 import { ingestViaPipeline } from './personal-pipeline-ingest.mjs';
 import {
+  extractEmbeddedEventMetadata,
+  extractFlightNumberFromText,
+} from './event-source-identity.mjs';
+import {
   EXCLUDED_COMPANY_UNIFIED_CLASSES,
   FEISHU_TASK_GUID_RE,
   buildClosedTaskIndex,
@@ -1390,7 +1394,7 @@ export function planPersonalCalendarOutboundSync({
       externalCalendarEventId: externalCalendarEventId || undefined,
     };
 
-    if (status === 'confirmed' && props.timeStatus === 'confirmed') {
+    if ((status === 'confirmed' || status === 'completed') && props.timeStatus === 'confirmed') {
       if (externalCalendarEventId) {
         const req = buildFeishuCalendarSyncRequest(normalizedEv, 'calendar_update', {
           personalCalendarId,
@@ -1403,7 +1407,7 @@ export function planPersonalCalendarOutboundSync({
           externalCalendarEventId,
           req,
         });
-      } else if (isFutureOrCurrent && props.sourceChannel !== 'feishu_calendar') {
+      } else if (status === 'confirmed' && isFutureOrCurrent && props.sourceChannel !== 'feishu_calendar') {
         const req = buildFeishuCalendarSyncRequest(normalizedEv, 'calendar_create', {
           personalCalendarId,
           feishuEventCalendarMap,
@@ -1633,8 +1637,18 @@ export async function reconcileFeishuCalendarReadback({
   }
   const existingList = Array.isArray(existingEvents)
     ? existingEvents
-    : (await client.evaluateFunction('ListEvents', { includeCancelled: false }))?.items ?? [];
+    : (await client.evaluateFunction('ListEvents', { includeCancelled: true }))?.items ?? [];
   const ownedFeishuEventIndex = buildOwnedFeishuCalendarEventIndex(existingList);
+  const existingBySourceMessageId = new Map();
+  const existingById = new Map();
+  for (const raw of existingList) {
+    const props = raw?.properties ?? raw;
+    if (!props) continue;
+    const eid = String(raw?.ref?.id ?? props.id ?? '').trim();
+    if (eid) existingById.set(eid, props);
+    const smid = String(props.sourceMessageId ?? '').trim();
+    if (smid) existingBySourceMessageId.set(smid, props);
+  }
 
   let scheduledOrUpdated = 0;
   let ownedSkipped = 0;
@@ -1652,6 +1666,18 @@ export async function reconcileFeishuCalendarReadback({
       stats.boundaryFiltered = (stats.boundaryFiltered ?? 0) + 1;
       continue;
     }
+    const embedded = extractEmbeddedEventMetadata(cal.description);
+    if (embedded.ontologyEventId && existingById.has(embedded.ontologyEventId)) {
+      ownedSkipped += 1;
+      stats.calendarReadbackOwnedSkipped = (stats.calendarReadbackOwnedSkipped ?? 0) + 1;
+      continue;
+    }
+    if (embedded.sourceMessageId && existingBySourceMessageId.has(embedded.sourceMessageId)) {
+      // Same source message already owns an Event (active or terminal); never mint a duplicate evt-fcal-*
+      ownedSkipped += 1;
+      stats.calendarReadbackOwnedSkipped = (stats.calendarReadbackOwnedSkipped ?? 0) + 1;
+      continue;
+    }
     const calDedupe = makeSlugKey('fcal', cal.eventId);
     const readbackCheck = shouldSkipFeishuCalendarReadback(cal, ownedFeishuEventIndex, { calDedupe });
     if (readbackCheck.skip) {
@@ -1660,6 +1686,7 @@ export async function reconcileFeishuCalendarReadback({
       continue;
     }
     const scope = classifyAccessScope(cal.summary, cal.description, companyOrgNames);
+    const detectedFlight = embedded.flightNumber ?? extractFlightNumberFromText(cal.summary, cal.description);
     const evidenceId =
       cal._evidenceId && (!validEvidenceIds || validEvidenceIds.has(cal._evidenceId))
         ? cal._evidenceId
@@ -1670,7 +1697,7 @@ export async function reconcileFeishuCalendarReadback({
       compact({
         dedupeKey: calDedupe,
         title: cal.summary.slice(0, 200),
-        eventKind: scope === 'WORK' ? 'external_meeting' : 'personal_appointment',
+        eventKind: detectedFlight ? 'personal_travel' : scope === 'WORK' ? 'external_meeting' : 'personal_appointment',
         window: { startAt: cal.startAt, endAt: cal.endAt, timezone: 'Asia/Shanghai' },
         locationText: cal.location,
         status: cal.status === 'cancelled' ? 'cancelled' : 'confirmed',
@@ -1681,6 +1708,9 @@ export async function reconcileFeishuCalendarReadback({
         calendarProvider: 'feishu_primary',
         externalCalendarEventId: cal.eventId,
         sourceChannel: 'feishu_calendar',
+        ...(embedded.sourceMessageId ? { sourceMessageId: embedded.sourceMessageId } : {}),
+        ...(embedded.sourceOccurredAt ? { sourceOccurredAt: embedded.sourceOccurredAt } : {}),
+        ...(detectedFlight ? { flightNumber: detectedFlight, carrierCode: detectedFlight.slice(0, 2) } : {}),
         notes: cal.description || undefined,
         accessScope: scope,
         participants: [{ person: selfRef, attendanceStatus: 'confirmed', role: 'host' }],
@@ -1918,6 +1948,22 @@ function recordWxUnknownShards(meta, unknownShardSet) {
   }
 }
 
+export function buildPersonalSyncReceiptStatus(wechatReceipt) {
+  const partial = Boolean(
+    !wechatReceipt ||
+      wechatReceipt.stale ||
+      wechatReceipt.status === 'partial' ||
+      wechatReceipt.status === 'unavailable' ||
+      (wechatReceipt.unknownShards?.length ?? 0) > 0 ||
+      (wechatReceipt.staleChatCount ?? 0) > 0 ||
+      (wechatReceipt.ftsFailureCount ?? 0) > 0,
+  );
+  return {
+    status: partial ? 'partial_coverage' : 'ok',
+    coverageStatus: partial ? 'partial' : 'complete',
+  };
+}
+
 export function buildPersonalWechatSyncReceipt(wechat) {
   return {
     status: wechat.status,
@@ -1985,7 +2031,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   }
   const unified = readFresh();
   const wechatTransport = unified?.channelStatus?.wechat;
-  if ((wechatTransport === 'ok' || (sharedOnly && wechatTransport === 'partial')) && Array.isArray(unified.channels?.wechat)) {
+  if ((wechatTransport === 'ok' || wechatTransport === 'partial') && Array.isArray(unified.channels?.wechat)) {
     const companyOnly = unified.companyRoutedRawKeys ?? {};
     const EXCLUDED_COMPANY_CLASSES = EXCLUDED_COMPANY_UNIFIED_CLASSES;
     const peers = [];
@@ -2046,7 +2092,8 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
           continue;
         }
         const txt = String(m.text ?? m.content ?? '').replace(/\s+/g, ' ').trim();
-        if (!txt || XML_SNIPPET_RE.test(txt) || /^\[(图片|表情|视频)\]/.test(txt)) continue;
+        const isNamedAttachment = /^\[(?:文件附件|PDF附件|图片附件|卡片附件|附件):\s*.+\]$/u.test(txt);
+        if (!txt || (!isNamedAttachment && (XML_SNIPPET_RE.test(txt) || /^\[(图片|表情|视频)\]$/.test(txt)))) continue;
         const sender = wechatSpeaker(m.direction === 'outbound', m.sender_name || m.sender || title);
         const text = desensitize(txt, window ? Infinity : 220);
         // Keep earlier messages out of action batches AND dailyLatest. A
@@ -6026,11 +6073,14 @@ async function main() {
     stats,
   });
 
+  const wechatReceipt = buildPersonalWechatSyncReceipt(wechat);
+  const receiptStatus = buildPersonalSyncReceiptStatus(wechatReceipt);
   const syncReceipt = {
-    status: 'ok',
+    status: receiptStatus.status,
+    coverageStatus: receiptStatus.coverageStatus,
     syncedAt: observedAt,
     channels: {
-      wechat: { ...buildPersonalWechatSyncReceipt(wechat), extraction },
+      wechat: { ...wechatReceipt, extraction },
       feishu: {
         status: feishu.status,
         calendarsRead: feishu.calendarsRead ?? ['primary'],
