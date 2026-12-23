@@ -285,7 +285,6 @@ export const lifeOperationsActionTypes = [
       ],
     ),
     objectParameters: { matter: 'Matter' },
-    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [],
     function: 'UpsertSubscriptionImpl',
   },
@@ -304,7 +303,6 @@ export const lifeOperationsActionTypes = [
       ['recommendedAction', 'priority', 'evidenceRefs'],
     ),
     objectParameters: { subscription: 'Subscription' },
-    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard(
         'subscription',
@@ -370,7 +368,6 @@ export const lifeOperationsActionTypes = [
       ['lastPaidText', 'muted', 'evidenceRefs'],
     ),
     objectParameters: { subscription: 'Subscription' },
-    objectListParameters: { evidenceRefs: 'Evidence' },
     submissionCriteria: [
       statusGuard(
         'subscription',
@@ -416,10 +413,6 @@ export const lifeOperationsActionTypes = [
       ],
     ),
     objectParameters: {},
-    objectListParameters: {
-      relatedPreferenceRefs: 'Preference',
-      evidenceRefs: 'Evidence',
-    },
     submissionCriteria: [],
     function: 'UpsertMediaWatchItemImpl',
   },

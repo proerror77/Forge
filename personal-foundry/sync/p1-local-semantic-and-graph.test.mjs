@@ -140,17 +140,13 @@ test('PersonalLife 1.8.0 connects MediaWatchItem to EvidencedRecord, links Perso
   assert.equal(sub.properties.nextDueAt, '2027-01-15T00:00:00Z');
 });
 
-test('All PersonalLife action ref and ref-array parameters are declared in objectParameters and objectListParameters', () => {
+test('All PersonalLife action single-object ref parameters are declared in objectParameters', () => {
   for (const a of ontology.actionTypes) {
     const props = a.parameters?.properties || {};
     const objP = a.objectParameters || {};
-    const listP = a.objectListParameters || {};
     for (const [k, s] of Object.entries(props)) {
       if (s?.type === 'object' && s?.properties?.type?.enum && s?.properties?.id) {
         assert.ok(objP[k], `${a.apiName}.${k} missing from objectParameters`);
-      }
-      if (s?.type === 'array' && s?.items?.type === 'object' && s?.items?.properties?.type?.enum) {
-        assert.ok(listP[k], `${a.apiName}.${k} missing from objectListParameters`);
       }
     }
   }
