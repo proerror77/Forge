@@ -63,3 +63,5 @@ node mdn-foundry/ml/outcome-feedback.mjs analyze-and-retrain --candidate-version
 node --test mdn-foundry/ml/ml-scoring-loop.test.mjs
 node mdn-foundry/ml/verify-ml-e2e.mjs
 ```
+
+[私有推理隔离演练](private-inference/README.md) 使用独立合成样本，验证离线发布、双适配器路由与回退，不参与上述真实数据训练。
