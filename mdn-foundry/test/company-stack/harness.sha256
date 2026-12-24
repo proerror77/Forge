@@ -1,0 +1,3 @@
+859cdc7b5fc34831f3774106af00b2b3139d0b924398bad1b032c2e096122a3c  scripts/verify-three-repo-foundry-live-e2e.sh
+9e6364c4586670353dcf692c7a8b2964b37a90009daae448af63863e5741d2e4  scripts/lib/live-replay-mock-server.mjs
+e124d32ce8124a1ce46057745278d16b9a7d7bb5d942b30725927ae5057049b4  scripts/lib/mdn-foundry-e2e-harness.mjs
