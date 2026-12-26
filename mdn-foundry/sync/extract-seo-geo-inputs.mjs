@@ -34,7 +34,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -855,34 +855,50 @@ function loadGscConfig(websiteRepoDir) {
   };
 }
 
-function resolveGscAccessToken(gscConfig) {
+// gcloud 的错误可能包含令牌、用户路径或网址。仅在内存内分类，不把原文写进采集回执。
+function gscAdcFailure(res) {
+  const stderr = res.stderr ?? '';
+  const denied = /invalid[ _-](?:grant|scope|client|rapt|config|credentials)|(?:permission|access)[ _-]denied|forbidden|unauth(?:orized|enticated)|\bre[-_ ]?auth/i;
+  const scopeError = /insufficient[ _-](?:authentication[ _-])?(?:scope|permission)|scope[ _-]insufficient|expired or revoked|\b(?:400|401|403)\b/i;
+  if (denied.test(stderr) || scopeError.test(stderr)) return 'authorization_or_config';
+  if (res.error) return res.error.code === 'ETIMEDOUT' ? 'timeout' : 'cli_error';
+  const networkError = /\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN|ConnectionResetError|(?:Read|Connect)Timeout(?:Error)?)\b/i;
+  const networkMessage = /\b(?:connection reset|(?:connection|read) timed out|temporary failure in name resolution)\b/i;
+  if (res.status === 1 && (networkError.test(stderr) || networkMessage.test(stderr))) return 'transport';
+  return 'cli_error';
+}
+
+async function resolveGscAccessToken(gscConfig) {
   if (process.env.GSC_ACCESS_TOKEN && process.env.GSC_ACCESS_TOKEN.trim()) {
     return { ok: true, token: process.env.GSC_ACCESS_TOKEN.trim(), source: 'env' };
   }
-  if (!gscConfig.gcloudConfigDir || !existsSync(gscConfig.gcloudConfigDir)) {
-    return {
-      ok: false,
-      error: `GSC gcloud config directory unavailable (${gscConfig.gcloudConfigDir || 'unset'})`,
-    };
+  const configDir = gscConfig.gcloudConfigDir;
+  const unavailable = { ok: false, error: 'GSC gcloud config directory unavailable (dep-gsc-oauth)' };
+  try {
+    if (typeof configDir !== 'string' || !statSync(configDir).isDirectory()) return unavailable;
+  } catch {
+    return unavailable;
   }
-  const res = spawnSync(
-    'gcloud',
-    ['auth', 'application-default', 'print-access-token'],
-    {
+
+  // 页面和查询共享本轮的最终结果。仅瞬态读取失败重试一次，最多等待 2 × 20 秒 + 500 毫秒。
+  let reason;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await defaultSleep(500);
+    const res = spawnSync('gcloud', ['auth', 'application-default', 'print-access-token'], {
       encoding: 'utf8',
       timeout: 20_000,
+      killSignal: 'SIGKILL',
       maxBuffer: 1024 * 1024,
-      env: { ...process.env, CLOUDSDK_CONFIG: gscConfig.gcloudConfigDir },
-    },
-  );
-  if (res.status !== 0 || !res.stdout?.trim()) {
-    const stderrHint = String(res.stderr ?? '').trim().split('\n')[0]?.slice(0, 180) || 'no access token returned';
-    return {
-      ok: false,
-      error: `GSC OAuth access token unavailable (dep-gsc-oauth): ${stderrHint}`,
-    };
+      env: { ...process.env, CLOUDSDK_CONFIG: configDir },
+    });
+    const token = res.stdout?.trim();
+    if (!res.error && res.status === 0 && token && !/\s/.test(token)) {
+      return { ok: true, token, source: 'gcloud_adc' };
+    }
+    reason = gscAdcFailure(res);
+    if (reason !== 'transport' && reason !== 'timeout') break;
   }
-  return { ok: true, token: res.stdout.trim(), source: 'gcloud_adc' };
+  return { ok: false, error: `GSC OAuth access token unavailable (dep-gsc-oauth): ${reason}` };
 }
 
 function formatUtcDate(date) {
@@ -1379,7 +1395,7 @@ export async function extractGscSync({
     ...(siteUrl ? { siteUrl } : {}),
     ...(gscConfigOverride ?? {}),
   };
-  const tokenRes = tokenResolver(gscConfig);
+  const tokenRes = await tokenResolver(gscConfig);
   if (!tokenRes?.ok || !tokenRes.token) {
     // CRITICAL INVARIANT: NEVER fabricate 0 values or overwrite existing TSP on OAuth failure!
     return {
@@ -1860,7 +1876,7 @@ export async function extractGscQueries({
     ...(gscConfigOverride ?? {}),
   };
 
-  const tokenRes = resolvedToken ?? tokenResolver(gscConfig);
+  const tokenRes = await (resolvedToken ?? tokenResolver(gscConfig));
   if (!tokenRes?.ok || !tokenRes.token) {
     return {
       status: 'auth_unavailable',
