@@ -15,12 +15,10 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_GATEWAY_URL,
-  followObjectLinks,
   INTAKE_MODEL_NAME,
   mapWithConcurrency,
   OPPORTUNITY_MODEL_NAME,
   postGatewayJson,
-  queryAllObjects,
   readJsonFile,
   resolveGatewayToken,
   resolveMlArtifactsDir,
@@ -309,22 +307,134 @@ export async function listAllComputeOutcomes(gatewayUrl, { token, fetcher = fetc
   return all;
 }
 
+const QUERY = '/ontology/query';
+const LINKS = '/ontology/services/follow_links';
+const OUTCOMES = '/ontology/services/list_compute_outcomes';
+const TRANSIENT_READ_CODES = new Set([
+  'ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
+function transientReadFailure(err, signal) {
+  if (err?.status != null || err?.statusCode != null || err?.response) return false;
+  // 只有本次请求的计时器终止了响应正文时，才将 AbortError 识别为超时。
+  if (err?.name === 'AbortError') return signal?.reason?.name === 'TimeoutError';
+  return err?.name === 'TimeoutError' || TRANSIENT_READ_CODES.has(err?.cause?.code ?? err?.code);
+}
+
+function validLogTimestamp(value) {
+  if (typeof value !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value) ||
+      parseIsoMs(value) === null) return false;
+  // Date.parse 会把 11 月 31 日归一化到 12 月，按原始时区的日期部分再校验一次。
+  const day = value.slice(0, 10);
+  return new Date(day).toISOString().slice(0, 10) === day;
+}
+
+function validReadItem(path, fields, item) {
+  if (path === OUTCOMES) {
+    return item?.invocationId === fields.invocationId &&
+      [item.outcomeLabel, item.linkedObjectId].every(v => v === null || (typeof v === 'string' && v.length > 0));
+  }
+  if (!item?.properties || typeof item.properties !== 'object' || Array.isArray(item.properties)) return false;
+  const type = path === LINKS ? 'OutreachThread' : fields.type;
+  if (item.ref?.type !== type || typeof item.ref.id !== 'string' || !item.ref.id.trim()) return false;
+  if (!fields.where) return true;
+  const { processId, newState, timestamp } = item.properties;
+  // ProcessLog 允许显式 null 状态。保留该日志，避免把没有匹配转换误当作没有日志。
+  return processId === fields.where.processId &&
+    (newState === null || (typeof newState === 'string' && newState.trim().length > 0)) &&
+    validLogTimestamp(timestamp);
+}
+
+// 仅限同步回写前的三种只读请求。按页重试一次，全批最多额外等待两次超时。
+function outcomeReader(gatewayUrl, { token, fetcher }) {
+  let retriesLeft = 2;
+  let failure;
+
+  async function readPage(path, body) {
+    if (![QUERY, LINKS, OUTCOMES].includes(path)) throw new Error('非只读请求');
+    for (let attempt = 0; ; attempt++) {
+      if (failure) throw failure;
+      let signal;
+      let rejectedStatus;
+      try {
+        return await postGatewayJson(gatewayUrl, path, body, {
+          token,
+          timeoutMs: path === LINKS ? 15_000 : 20_000,
+          fetcher: async (url, init) => {
+            signal = init.signal;
+            const response = await fetcher(url, init);
+            if (!response.ok) rejectedStatus = response.status;
+            return response;
+          },
+        });
+      } catch (err) {
+        // 收到 HTTP 拒绝后即使读取错误正文超时，也不能重新请求。
+        if (rejectedStatus != null && err?.status == null) {
+          throw Object.assign(new Error(`下游读取被拒绝 (HTTP ${rejectedStatus})`, { cause: err }), { status: rejectedStatus });
+        }
+        if (failure || attempt > 0 || retriesLeft === 0 || !transientReadFailure(err, signal)) throw err;
+        retriesLeft--;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+  }
+
+  async function readAll(path, fields) {
+    const items = [];
+    const seen = new Set();
+    let cursor;
+    try {
+      for (let page = 0; page < 100; page++) {
+        const params = { ...fields, limit: 100, ...(cursor ? { cursor } : {}) };
+        const data = await readPage(path, path === QUERY ? { query: params } : params);
+        const batch = path === LINKS && Array.isArray(data) ? data : data?.items;
+        if (!Array.isArray(batch) || data.ok === false || data.error != null ||
+            !batch.every(item => validReadItem(path, fields, item))) {
+          throw new Error('下游结果同步读取失败或响应无效');
+        }
+        items.push(...batch);
+        const next = data.nextCursor ?? data.cursor;
+        if (next == null && !data.truncated && !data.hasMore) return items;
+        if (!batch.length || typeof next !== 'string' || !next || seen.has(next)) {
+          throw new Error('下游结果同步分页证据不完整');
+        }
+        seen.add(next);
+        cursor = next;
+      }
+      throw new Error('下游结果同步超过分页上限');
+    } catch (err) {
+      // 同批尚未发出的读取停止，不能让缺失日志进入 updatedAt 的业务回退分支。
+      failure = err;
+      throw err;
+    }
+  }
+
+  return {
+    query: (type, processId) => readAll(QUERY, { type, ...(processId ? { where: { processId } } : {}) }),
+    outcomes: invocationId => readAll(OUTCOMES, { invocationId }),
+    threads: object => readAll(LINKS, { object, link: 'outreachThreads' }),
+  };
+}
+
 export async function syncDownstreamOutcomes({
   gatewayUrl = process.env.MDN_COMPANY_URL || DEFAULT_GATEWAY_URL,
   token,
   tokenAlias = 'operator',
   dryRun = false,
-  concurrency = 8,
+  concurrency = 2,
   fetcher = fetch,
 } = {}) {
   const authToken = resolveGatewayToken({ token, tokenAlias });
   if (!authToken) throw new Error('Missing Foundry gateway token');
   const opts = { token: authToken, fetcher };
 
-  const [intakes, opportunities] = await Promise.all([
-    queryAllObjects(gatewayUrl, 'CommunicationIntake', opts),
-    queryAllObjects(gatewayUrl, 'Opportunity', opts),
-  ]);
+  if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('无效的同步读取并发数');
+  const read = outcomeReader(gatewayUrl, opts);
+  const [intakes, opportunities] = await mapWithConcurrency(
+    ['CommunicationIntake', 'Opportunity'], concurrency, type => read.query(type),
+  );
 
   const scoredIntakes = intakes.filter(
     i => i.properties?.lastMlComputeInvocationId && UUID_RE.test(i.properties.lastMlComputeInvocationId),
@@ -340,24 +450,13 @@ export async function syncDownstreamOutcomes({
       ...scoredOpps.map(o => o.properties.lastMlComputeInvocationId),
     ]),
   ];
-  const existingPerInvocation = await mapWithConcurrency(uniqueInvocationIds, concurrency, async invocationId => {
-    const res = await postGatewayJson(
-      gatewayUrl,
-      '/ontology/services/list_compute_outcomes',
-      { invocationId, limit: 100 },
-      opts,
-    );
-    return Array.isArray(res.items) ? res.items : [];
-  });
+  const existingPerInvocation = await mapWithConcurrency(uniqueInvocationIds, concurrency, read.outcomes);
   const existingOutcomes = existingPerInvocation.flat();
 
-  // Fetch state logs ONLY for scored objects so pre-scoring state transitions are strictly rejected
+  // 每个工作单元只保留一个在途请求，阶段日志与关联读取共用同一并发上限。
   const intakeTriageLogsById = new Map();
   await mapWithConcurrency(scoredIntakes, concurrency, async ci => {
-    const logs = await queryAllObjects(gatewayUrl, 'CommunicationIntakeTriageStateLog', {
-      ...opts,
-      where: { processId: ci.ref.id },
-    }).catch(() => []);
+    const logs = await read.query('CommunicationIntakeTriageStateLog', ci.ref.id);
     intakeTriageLogsById.set(ci.ref.id, logs);
   });
 
@@ -365,21 +464,13 @@ export async function syncDownstreamOutcomes({
   const outreachThreadsByOppId = new Map();
   const outreachThreadLogsById = new Map();
   await mapWithConcurrency(scoredOpps, concurrency, async opp => {
-    const [stageLogs, threads] = await Promise.all([
-      queryAllObjects(gatewayUrl, 'OpportunityStageLog', {
-        ...opts,
-        where: { processId: opp.ref.id },
-      }).catch(() => []),
-      followObjectLinks(gatewayUrl, opp.ref, 'outreachThreads', opts).catch(() => []),
-    ]);
+    const stageLogs = await read.query('OpportunityStageLog', opp.ref.id);
+    const threads = await read.threads(opp.ref);
     opportunityStageLogsById.set(opp.ref.id, stageLogs);
     outreachThreadsByOppId.set(opp.ref.id, threads);
     for (const th of threads) {
       if (outreachThreadLogsById.has(th.ref.id)) continue;
-      const thLogs = await queryAllObjects(gatewayUrl, 'OutreachThreadStateLog', {
-        ...opts,
-        where: { processId: th.ref.id },
-      }).catch(() => []);
+      const thLogs = await read.query('OutreachThreadStateLog', th.ref.id);
       outreachThreadLogsById.set(th.ref.id, thLogs);
     }
   });
