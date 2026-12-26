@@ -119,7 +119,7 @@ export const SITE_CRAWL_HEADERS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
   'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'httpObservedAt',
   'dataScope', 'http_latency_ms',
-  'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt',
+  'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'redirectTargetPath',
 ]);
 
 export const GSC_SYNC_HEADERS = Object.freeze([
@@ -232,7 +232,7 @@ function loadPreviousCsvRowsById(csvPath) {
 
 const SITE_CRAWL_SEMANTIC_FIELDS = Object.freeze([
   'id', 'name', 'url', 'path', 'locale', 'pageRole', 'contentIdentity',
-  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus',
+  'indexStatus', 'canonicalOk', 'hreflangOk', 'httpStatus', 'redirectTargetPath',
   'dataScope', 'http_latency_ms', 'sourceSystem', 'sourceId',
 ]);
 
@@ -517,6 +517,77 @@ export function siteCrawlIndexStatus(res) {
   return res?.noindex ? 'noindex_intended' : 'unknown';
 }
 
+// 两个制品独立部署。只认同源、同语言且已实测的规范目标，拒绝路径规范化造成的歧义。
+function registeredLocalePage(origin, entry, now) {
+  const p = entry?.properties;
+  return !!p?.id && entry.ref?.type === 'WebPage' && entry.ref.id === p.id && p.dataScope === 'public_safe' &&
+    typeof p.recordedAt === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(p.recordedAt) && Date.parse(p.recordedAt) <= now &&
+    typeof p.path === 'string' && p.path.startsWith('/') && !p.path.includes('//') &&
+    !/[^a-zA-Z0-9_./~-]/.test(p.path) && !p.path.split('/').some(s => s === '.' || s === '..') &&
+    p.url === origin + p.path && p.locale === (/^\/zh(?:\/|$)/.test(p.path) ? 'zh' : 'en');
+}
+
+// 新登记、历史 404 或未测的目标必须先单页独立直连核实 200 和标签，再经原生登记、预览确认。
+// 不可用 301 响应、当前候选行或手填状态替代既有观测。
+function registeredRedirectIssue(origin, from, to, path, now) {
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(origin) ||
+      !registeredLocalePage(origin, from, now) || !registeredLocalePage(origin, to, now) ||
+      from.ref.id === to.ref.id || from.properties.locale !== to.properties.locale ||
+      to.properties.path !== path || from.properties.path === path) return 'REDIRECT_TARGET_UNVERIFIED';
+  const target = to.properties;
+  if (target.httpStatus !== 200 || target.htmlSignalsMeasured !== true ||
+      target.canonicalOk !== true || target.hreflangOk !== true ||
+      typeof target.httpObservedAt !== 'string' || !(Date.parse(target.httpObservedAt) <= now) ||
+      !(Date.parse(target.httpObservedAt) >= Date.parse(target.recordedAt))) return 'TARGET_PRIOR_OBSERVATION_REQUIRED';
+}
+
+// 禁止根据 Location 再次发起请求。目标必须已经在本批次独立返回合格的 HTML。
+function verifyRedirect(res, origin, pages, responses, reciprocal, now) {
+  const invalid = { issue: 'REDIRECT_TARGET_UNVERIFIED' };
+  if (!res.direct || typeof res.location !== 'string' || !res.location) return invalid;
+  const path = res.location.startsWith(origin + '/') ? res.location.slice(origin.length) : res.location;
+  const target = origin + path;
+  const issue = registeredRedirectIssue(origin, pages.get(res.url), pages.get(target), path, now);
+  if (issue) return { issue };
+
+  // 两页必须各自直连，均有符合登记语言的自链和指向对方的语言链接。x-default 不能替代语言链接。
+  const locale = pages.get(target).properties.locale;
+  const other = locale === 'en' ? 'zh' : 'en';
+  const validPage = (url, lang) => {
+    const html = responses.get(url);
+    return registeredLocalePage(origin, pages.get(url), now) && pages.get(url).properties.locale === lang &&
+      html?.direct && html.httpStatus === 200 && html.canonicalOk && reciprocal.get(url) &&
+      html.lang?.toLowerCase().split('-')[0] === lang;
+  };
+  const links = (url, lang) => new Set(responses.get(url).hreflangs
+    .filter(link => link.hreflang.toLowerCase().split('-')[0] === lang).map(link => link.href));
+  if (!validPage(target, locale)) return invalid;
+  const alternates = links(target, other);
+  const [alternate] = alternates;
+  if (alternates.size !== 1 || !validPage(alternate, other)) return invalid;
+  for (const url of [target, alternate]) {
+    const own = links(url, locale);
+    const peer = links(url, other);
+    if (own.size !== 1 || !own.has(target) || peer.size !== 1 || !peer.has(alternate)) return invalid;
+  }
+  return { path };
+}
+
+// 诊断与原生核验保持一致。保留失败页的实际状态和标签，但不得推送必然被隔离的行。
+function registeredCrawlIssue(row) {
+  if (row.httpStatus === 301 && !row.redirectTargetPath) return 'REDIRECT_TARGET_UNVERIFIED';
+  if (!row.httpObservedAt) return 'HTTP_RESPONSE_UNVERIFIED';
+  if (row.httpStatus === 200 && (row.canonicalOk !== true || row.hreflangOk !== true)) return 'SEO_TAG_MISMATCH';
+  if (![200, 301, 404].includes(row.httpStatus)) return 'HTTP_STATUS_UNVERIFIED';
+}
+
+function completeRegisteredCrawl({ rows, stats, sitemapError }, registry) {
+  return !sitemapError && stats.sitemapCount > 0 && !stats.errorCount &&
+    rows.length > 0 && rows.length === canonicalWebPages(registry).length &&
+    new Set(rows.map(row => row.id)).size === rows.length &&
+    !rows.some(registeredCrawlIssue);
+}
+
 export async function crawlSiteInventory({
   siteUrl = DEFAULT_SITE_URL,
   existingWebPages = [],
@@ -536,10 +607,11 @@ export async function crawlSiteInventory({
   try {
     const res = await fetcher(sitemapUrl, {
       method: 'GET',
+      redirect: registeredOnly ? 'manual' : 'follow',
       headers: { Accept: 'application/xml,text/xml,*/*' },
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) {
+    if (!res.ok || (registeredOnly && (res.redirected || (res.url && res.url !== sitemapUrl)))) {
       throw new Error(`Sitemap HTTP ${res.status}`);
     }
     const xml = await res.text();
@@ -556,21 +628,24 @@ export async function crawlSiteInventory({
   for (const row of canonicalWebPages(existingWebPages)) {
     const p = row?.properties ?? row;
     if (!p?.url) continue;
-    pageByUrl.set(p.url, p);
+    pageByUrl.set(p.url, row);
     if (p.path) pageByPath.set(p.path, p);
   }
 
   const targetUrls = [...new Set([
     ...sitemapUrls,
     ...existingWebPages.map(r => (r?.properties ?? r)?.url).filter(Boolean),
-  ])].sort();
+  ])].filter(url => {
+    if (!registeredOnly) return true;
+    try { return url === origin + new URL(url).pathname; } catch { return false; }
+  }).sort();
 
   const crawledResults = await mapWithConcurrency(targetUrls, concurrency, async url => {
     const started = Date.now();
     try {
       const res = await fetcher(url, {
         method: 'GET',
-        redirect: 'follow',
+        redirect: registeredOnly ? 'manual' : 'follow',
         headers: {
           Accept: 'text/html,application/xhtml+xml,*/*',
           'User-Agent': 'MDNCompany-SEO-Extractor/0.8.1 (+https://www.mandonothing.com/)',
@@ -578,6 +653,8 @@ export async function crawlSiteInventory({
         signal: AbortSignal.timeout(timeoutMs),
       });
       const html = res.ok ? await res.text() : '';
+      const contentType = registeredOnly && res.status === 200 && res.headers?.get?.('content-type');
+      const nonHtml = contentType && !/^(?:text\/html|application\/xhtml\+xml)(?:\s*;|$)/i.test(contentType);
       // 真实的 404/5xx 是已收到的 HTTP 响应。不能让异常处理把状态码降为 0。
       const incompleteBody = verifySnapshot && res.status === 200 && (!html.trim() || res.redirected);
       const latencyMs = Math.max(1, Date.now() - started);
@@ -587,12 +664,13 @@ export async function crawlSiteInventory({
       return {
         url,
         httpStatus: res.status,
-        // Never certify a redirect target, an empty 200 response or a transport failure.
+        lang: parseTagAttributes(/<html\b[^>]*>/i.exec(html)?.[0] ?? '').lang,
+        location: res.status === 301 ? res.headers?.get('location') : undefined,
         direct: res.redirected === false && res.url === url &&
-          (res.status === 404 || (res.status === 200 && !!html.trim())),
+          (res.status === 404 || res.status === 301 || (res.status === 200 && !nonHtml && !!html.trim())),
         latencyMs,
         ...signals,
-        error: incompleteBody ? 'Page incomplete' : null,
+        error: nonHtml ? '响应并非 HTML' : incompleteBody ? 'Page incomplete' : null,
       };
     } catch (err) {
       return {
@@ -621,6 +699,8 @@ export async function crawlSiteInventory({
   const rows = [];
   const tspPoints = [];
   let http200Count = 0;
+  let verifiedHttp301Count = 0;
+  const unverifiedPages = [];
   let canonicalOkCount = 0;
   let hreflangOkCount = 0;
   let errorCount = 0;
@@ -634,15 +714,21 @@ export async function crawlSiteInventory({
       pendingRegistration.push(parsed.pathname);
       continue;
     }
-    const existing = pageByUrl.get(res.url) ?? pageByPath.get(parsed.pathname);
+    const registered = pageByUrl.get(res.url);
+    const existing = registered?.properties ?? registered ?? pageByPath.get(parsed.pathname);
     const meta = existing ?? deriveFallbackPageMeta(res.url);
     const hreflangOk = hreflangOkByUrl.get(res.url) ?? false;
     const indexStatus = siteCrawlIndexStatus(res);
+    const redirect = registeredOnly && res.httpStatus === 301
+      ? verifyRedirect(res, origin, pageByUrl, crawlByUrl, hreflangOkByUrl, now.getTime())
+      : undefined;
 
+    const redirectTargetPath = redirect?.path;
     if (res.httpStatus === 200) http200Count += 1;
+    if (redirectTargetPath) verifiedHttp301Count += 1;
     if (res.canonicalOk) canonicalOkCount += 1;
     if (hreflangOk) hreflangOkCount += 1;
-    if (res.error) errorCount += 1;
+    if (res.error || (registeredOnly && res.httpStatus === 301 && !redirectTargetPath)) errorCount += 1;
 
     const baseRow = {
       id: meta.id,
@@ -653,9 +739,11 @@ export async function crawlSiteInventory({
       pageRole: existing?.pageRole ?? meta.pageRole,
       contentIdentity: existing?.contentIdentity ?? meta.contentIdentity,
       indexStatus,
-      canonicalOk: res.httpStatus === 404 ? '' : res.canonicalOk,
-      hreflangOk: res.httpStatus === 404 ? '' : hreflangOk,
-      httpStatus: res.httpStatus || 503,
+      canonicalOk: res.httpStatus === 404 || res.httpStatus === 301 ? '' : res.canonicalOk,
+      hreflangOk: res.httpStatus === 404 || res.httpStatus === 301 ? '' : hreflangOk,
+      ...(redirectTargetPath ? { redirectTargetPath } : {}),
+      // 登记页发生传输错误时只保留内部诊断值 0，不能冒充服务器返回的 503。
+      httpStatus: registeredOnly ? res.httpStatus : res.httpStatus || 503,
       // lastCrawlAt 归 GSC，deployedSha 归部署回读（ConfirmWebPageDeployment）：巡检不写这两个字段。
       dataScope: existing?.dataScope ?? 'public_safe',
       http_latency_ms: buildTspRef('mdn-site-crawl', meta.id, 'http_latency_ms', 'ms'),
@@ -690,9 +778,17 @@ export async function crawlSiteInventory({
 
     // The legacy CSV cannot attest to a direct response. Re-observe on migration and
     // whenever an intermediate failed observation interrupted continuity.
-    if (res.direct && existing && pageByUrl.has(res.url)) {
+    const ownerMatches = existing?.id && existing.path === parsed.pathname &&
+      (!registered?.ref || (registered.ref.type === 'WebPage' && registered.ref.id === existing.id));
+    if (res.direct && registered && ownerMatches && (res.httpStatus !== 301 || redirectTargetPath)) {
       const unchanged = prevRow && siteCrawlSemanticKey(prevRow) === semanticKey &&
         prevRow.httpObservedAt === prevRow.occurredAt && Number.isFinite(Date.parse(prevRow.httpObservedAt)) &&
+        new Date(prevRow.httpObservedAt).toISOString() === prevRow.httpObservedAt &&
+        prevRow.sourceVersion === 'crawl:' + prevRow.httpObservedAt.slice(0, 10) &&
+        (!existing.httpObservedAt || Date.parse(prevRow.httpObservedAt) > Date.parse(existing.httpObservedAt) ||
+          (prevRow.httpObservedAt === existing.httpObservedAt && existing.httpStatus === res.httpStatus)) &&
+        (!redirectTargetPath || (Date.parse(prevRow.httpObservedAt) >= Date.parse(existing.recordedAt) &&
+          Date.parse(prevRow.httpObservedAt) >= Date.parse(pageByUrl.get(origin + redirectTargetPath).properties.recordedAt))) &&
         Date.parse(prevRow.httpObservedAt) <= now.getTime();
       if (!unchanged) {
         rowOccurredAt = observedAt;
@@ -706,6 +802,10 @@ export async function crawlSiteInventory({
       sourceVersion: rowSourceVersion,
       occurredAt: rowOccurredAt,
     });
+
+    const issue = registeredOnly && (redirect?.issue ?? registeredCrawlIssue(baseRow));
+    if (issue) unverifiedPages.push({ path: baseRow.path, httpStatus: baseRow.httpStatus, reason: issue,
+      canonicalOk: baseRow.canonicalOk, hreflangOk: baseRow.hreflangOk });
 
     if (res.httpStatus > 0) {
       tspPoints.push({
@@ -727,6 +827,8 @@ export async function crawlSiteInventory({
       pendingRegistration,
       sitemapCount: sitemapUrls.length,
       http200Count,
+      verifiedHttp301Count,
+      ...(unverifiedPages.length ? { unverifiedPages } : {}),
       canonicalOkCount,
       hreflangOkCount,
       errorCount,
@@ -3845,6 +3947,59 @@ export function extractCrmFunnelLinks({
   };
 }
 
+function checkCrawlPipeline(pipeline, binding) {
+  const inputs = pipeline?.definition?.inputs;
+  if (pipeline?.name !== 'pipe-mdn-site-crawl' || pipeline.version !== '1.2.0' ||
+      pipeline.targetDatasource !== 'WebPageSiteCrawlSource' || pipeline.definition?.primaryInput !== 'crawl' ||
+      inputs?.length !== 1 || inputs[0].alias !== 'crawl' || inputs[0].connectionName !== 'mdn-site-crawl-csv' ||
+      binding.pipelineId !== pipeline.id || binding.definitionDigest !== pipeline.definitionDigest ||
+      pipeline.owner !== binding.owner || pipeline.ontology !== binding.ontology) throw new Error('巡检管道与安装清单不符');
+}
+
+// 含 301 的 CSV 必须先通过独立重抓和签名，即便关闭了即时触发，定时任务也不能看到候选行。
+async function publishRedirectCrawl({ inputPath, prior, rows, homeDir, gatewayUrl, token, siteUrl, fetcher, timeoutMs }) {
+  if (prior === undefined || inputPath !== join(homeDir, 'pipeline-inputs', 'mdn_site_crawl.csv'))
+    throw new Error('巡检正式输入路径或前像不符');
+  const { collectVerifiedInput, withPinnedRelease, checkPinnedRelease } = await import('./collector-receipt.mjs');
+  const { resolveFoundryPipeline } = await import('./foundry-pipeline-trigger.mjs');
+  const dir = mkdtempSync(join(dirname(inputPath), '.registered-crawl-'));
+  const path = join(dir, 'candidate.csv');
+  try {
+    const csv = formatCsv(SITE_CRAWL_HEADERS, rows);
+    const sha256 = createHash('sha256').update(csv).digest('hex');
+    writeFileSync(path, csv, { flag: 'wx', mode: 0o600, flush: true });
+    let binding;
+    const signed = await collectVerifiedInput(homeDir, 'crawl', async ctx => {
+      binding = ctx.binding;
+      return withPinnedRelease(gatewayUrl, ctx.release, async () => {
+        const fresh = await verifySeoSnapshot('crawl', { inputPath: path, gatewayUrl, token, siteUrl, fetcher });
+        const pipeline = await resolveFoundryPipeline({ gatewayUrl, token, name: 'pipe-mdn-site-crawl', fetcher, timeoutMs });
+        checkCrawlPipeline(pipeline, binding);
+        return fresh;
+      }, fetcher);
+    }, { publish: true, stagedCrawl: { inputPath, path, prior, sha256, rows: rows.length } });
+    const write = { path: inputPath, sha256, previousSha256: prior?.sha256 ?? null, changed: prior?.sha256 !== sha256,
+      bytes: Buffer.byteLength(csv), rows: rows.length };
+    return {
+      write,
+      async verifyCapture(pipeline, captured) {
+        checkCrawlPipeline(pipeline, binding);
+        const [snapshot] = captured;
+        if (captured.length !== 1 || typeof snapshot.id !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(snapshot.id) ||
+            snapshot.connectionName !== 'mdn-site-crawl-csv' || snapshot.connectionId !== binding.connectionId ||
+            snapshot.owner !== binding.owner || snapshot.ontology !== binding.ontology || snapshot.schema?.format !== 'csv' ||
+            snapshot.completeInput !== true || snapshot.snapshotDigest !== signed.contentSha256 || snapshot.rowCount !== signed.rows)
+          throw new Error('巡检捕获快照与签名输入不符');
+        await checkPinnedRelease(gatewayUrl, binding.release, fetcher);
+        signed.assertPublished();
+      },
+    };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function extractSeoGeoInputs(options = {}) {
   const homeDir = resolve(options.homeDir ?? process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company'));
   const outputDir = resolve(
@@ -3904,6 +4059,15 @@ export async function extractSeoGeoInputs(options = {}) {
 
   // 1. mdn_site_crawl.csv
   const siteCrawlPath = join(outputDir, 'mdn_site_crawl.csv');
+  let priorCrawl;
+  if (!options.skipCrawl) {
+    try {
+      const { crawlInputState } = await import('./collector-receipt.mjs');
+      priorCrawl = crawlInputState(siteCrawlPath);
+    } catch {
+      // 无法核实前像时禁止发布 301 批次，其他来源仍可独立采集。
+    }
+  }
   const crawlResult = options.skipCrawl
     ? { sitemapUrls: [], sitemapError: null, rows: [], tspPoints: [], stats: { totalUrls: 0, sitemapCount: 0, http200Count: 0, canonicalOkCount: 0, hreflangOkCount: 0, errorCount: 0 } }
     : await crawlSiteInventory({
@@ -3911,15 +4075,34 @@ export async function extractSeoGeoInputs(options = {}) {
         existingWebPages,
         registeredOnly: true,
         previousCsvPath: siteCrawlPath,
+        verifySnapshot: true,
         concurrency,
         timeoutMs,
         fetcher,
         now,
       });
 
-  const siteCrawlWrite = options.skipCrawl
-    ? { path: siteCrawlPath, changed: false, skipped: true, rows: 0 }
-    : writeCsvIfChanged(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
+  const hasRedirects = crawlResult.rows.some(row => row.httpStatus === 301);
+  const missingPages = hasRedirects ? crawlResult.rows.filter(row => row.httpStatus === 404 && row.httpObservedAt) : [];
+  const skipWrite = reason => ({ path: siteCrawlPath, changed: false, skipped: true,
+    preserved: existsSync(siteCrawlPath), reason, rows: 0 });
+  let siteCrawlWrite, signedCrawl;
+  if (options.skipCrawl) siteCrawlWrite = skipWrite('skip_crawl');
+  else if (missingPages.length) siteCrawlWrite = skipWrite('CRAWL_HTTP_404');
+  else if (!completeRegisteredCrawl(crawlResult, existingWebPages)) siteCrawlWrite = skipWrite('crawl_incomplete');
+  else if (!hasRedirects) siteCrawlWrite = writeCsvIfChanged(siteCrawlPath, SITE_CRAWL_HEADERS, crawlResult.rows);
+  else if (dryRun) siteCrawlWrite = skipWrite('dry_run');
+  else {
+    try {
+      signedCrawl = await publishRedirectCrawl({ inputPath: siteCrawlPath, prior: priorCrawl, rows: crawlResult.rows,
+        homeDir, gatewayUrl, token, siteUrl, fetcher, timeoutMs });
+      siteCrawlWrite = signedCrawl.write;
+    } catch (err) {
+      siteCrawlWrite = skipWrite(err?.message === '站点巡检页面不存在' ? 'CRAWL_HTTP_404' : 'crawl_verification_failed');
+    }
+  }
+  const crawlIncomplete = !options.skipCrawl && siteCrawlWrite.skipped && siteCrawlWrite.reason !== 'dry_run';
+  let crawlPoints = siteCrawlWrite.skipped ? [] : crawlResult.tspPoints;
 
   // 2. mdn_gsc_sync.csv & 2b. mdn_gsc_queries.csv (sharing one OAuth token resolution per sync window)
   const gscSyncPath = join(outputDir, 'mdn_gsc_sync.csv');
@@ -4114,46 +4297,28 @@ export async function extractSeoGeoInputs(options = {}) {
   //    CRITICAL INVARIANT: ONLY ingest real observed points; NEVER zero-fill unmeasured pages
   //    or ingest GSC points when GSC status !== 'measured' (e.g. OAuth failure / API error).
   const observedGscTspPoints = gscResult.status === 'measured' ? (gscResult.tspPoints ?? []) : [];
-  const allTspEntries = [
-    ...(crawlResult.tspPoints ?? []),
-    ...observedGscTspPoints,
-  ];
-  let tspIngest;
-  if (options.skipGateway) {
-    tspIngest = {
-      status: 'skipped',
-      reason: 'skip_gateway',
-      seriesAttempted: allTspEntries.length,
-      seriesSucceeded: 0,
-      seriesFailed: 0,
-      pointsIngested: 0,
-      errors: [],
+  const triggerCrawl = !siteCrawlWrite.skipped && (siteCrawlWrite.changed || forceTrigger);
+  const bindCrawl = triggerCrawl && crawlResult.stats.verifiedHttp301Count > 0 &&
+    triggerPipelines && !options.skipGateway && !dryRun;
+  const ingestSeries = () => {
+    const seriesEntries = [...crawlPoints, ...observedGscTspPoints];
+    if (options.skipGateway || !ingestTsp) return {
+      status: 'skipped', reason: options.skipGateway ? 'skip_gateway' : 'tsp_ingest_disabled',
+      seriesAttempted: seriesEntries.length, seriesSucceeded: 0, seriesFailed: 0, pointsIngested: 0, errors: [],
     };
-  } else if (!ingestTsp) {
-    tspIngest = {
-      status: 'skipped',
-      reason: 'tsp_ingest_disabled',
-      seriesAttempted: allTspEntries.length,
-      seriesSucceeded: 0,
-      seriesFailed: 0,
-      pointsIngested: 0,
-      errors: [],
-    };
-  } else {
-    tspIngest = await ingestFoundryTimeSeries({
-      gatewayUrl,
-      token,
-      seriesEntries: allTspEntries,
-      fetcher,
-      concurrency: tspConcurrency,
-      timeoutMs: options.tspTimeoutMs ?? timeoutMs,
-      dryRun,
+    return ingestFoundryTimeSeries({
+      gatewayUrl, token, seriesEntries, fetcher, concurrency: tspConcurrency,
+      timeoutMs: options.tspTimeoutMs ?? timeoutMs, dryRun,
     });
+  };
+  let tspIngest;
+  if (!bindCrawl) {
+    tspIngest = await ingestSeries();
   }
 
   // 5. Immediate native Foundry D1 `run_pipeline` trigger in exact dependency order
   const pipelinesToTrigger = [];
-  if (!options.skipCrawl && (siteCrawlWrite.changed || forceTrigger)) {
+  if (triggerCrawl) {
     pipelinesToTrigger.push('pipe-mdn-site-crawl');
   }
   if (!options.skipGsc && (gscSyncWrite.changed || forceTrigger)) {
@@ -4188,10 +4353,24 @@ export async function extractSeoGeoInputs(options = {}) {
       gatewayUrl,
       token,
       pipelineNames: pipelinesToTrigger,
+      beforeRun: bindCrawl ? async ({ pipeline, captured }) => {
+        if (pipeline.name !== 'pipe-mdn-site-crawl') return;
+        try {
+          await signedCrawl.verifyCapture(pipeline, captured);
+        } catch {
+          throw new Error('巡检签名或快照绑定失败，请核对安装清单、发布版本、直连响应和输入摘要');
+        }
+      } : undefined,
       fetcher,
       timeoutMs: options.pipelineTimeoutMs ?? Math.max(timeoutMs, 30_000),
       dryRun,
     });
+  }
+
+  const crawlBlocked = bindCrawl && !pipelineTrigger.triggered.some(entry => entry.name === 'pipe-mdn-site-crawl');
+  if (bindCrawl) {
+    if (crawlBlocked) crawlPoints = [];
+    tspIngest = await ingestSeries();
   }
 
   // 5b. Ingest cluster-level GSC 7d/28d TSP observations into Foundry native TimeSeries
@@ -4253,6 +4432,7 @@ export async function extractSeoGeoInputs(options = {}) {
   const intentSignalSyncDegraded = ['error', 'unconfirmed'].includes(intentSignalSync.status);
 
   const overallStatus =
+    crawlIncomplete ||
     gscResult.status === 'auth_unavailable' ||
     gscResult.status === 'api_error' ||
     gscQueriesFailed ||
@@ -4297,8 +4477,15 @@ export async function extractSeoGeoInputs(options = {}) {
       siteUrl,
       sitemapError: crawlResult.sitemapError,
       ...crawlResult.stats,
-      rowsEmitted: crawlResult.rows.length,
-      tspPointCount: crawlResult.tspPoints.length,
+      ...(missingPages.length ? { missingPaths: missingPages.map(row => row.path) } : {}),
+      warning: siteCrawlWrite.reason === 'CRAWL_HTTP_404' ? '301 批次中存在直连 404，整批拒签。请核实缺失页面后重新采集。'
+        : siteCrawlWrite.reason === 'crawl_verification_failed' ? '301 批次发布核验失败，请核对前像、安装清单、发布版本、重抓结果和签名。'
+        : crawlResult.stats.unverifiedPages?.some(p => p.reason === 'TARGET_PRIOR_OBSERVATION_REQUIRED')
+        ? '请先独立核实 301 目标页直连 200 和标签，再通过原生登记与预览确认观测。不得手填或合成状态。'
+        : crawlIncomplete ? '站点巡检不完整，未更新快照。请核对站点地图、登记页直连响应、canonical、hreflang 和 301 目标。'
+        : crawlBlocked ? '巡检构建未确认，已跳过巡检时序写入。请核对管道、快照和构建记录，确认未执行后用 --force-trigger 重试。' : null,
+      rowsEmitted: siteCrawlWrite.rows,
+      tspPointCount: crawlPoints.length,
     },
     gsc: {
       status: gscResult.status,
@@ -4345,7 +4532,7 @@ export async function extractSeoGeoInputs(options = {}) {
     pipelineTrigger,
     intentSignalSync,
     tspPoints: {
-      httpLatencyMs: crawlResult.tspPoints,
+      httpLatencyMs: crawlPoints,
       gsc: gscResult.tspPoints,
     },
   };
@@ -4416,6 +4603,7 @@ export function parseCliArgs(argv) {
         '  --trigger-pipelines                 Trigger changed D1 pipelines immediately (default: enabled)',
         '  --no-trigger                        Disable immediate D1 run_pipeline triggers',
         '  --force-trigger                     Trigger all 4 SEO/GEO D1 pipelines even when CSVs are unchanged',
+        '  TARGET_PRIOR_OBSERVATION_REQUIRED   新登记或旧 404 目标须先单页独立核实直接 200 和标签，再经原生登记和预览确认，不可合成观测。',
       ].join('\n'));
       process.exit(0);
     } else {
@@ -4448,19 +4636,24 @@ export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, 
   if (!existingWebPages.length || existingWebPages.some(o => !o.properties.path || !o.properties.url ||
       new URL(o.properties.url).origin !== new URL(siteUrl).origin)) throw new Error('未核实站点登记范围');
   if (source === 'crawl') {
-    const { rows, stats, sitemapError } = await crawlSiteInventory({ siteUrl, existingWebPages,
+    const result = await crawlSiteInventory({ siteUrl, existingWebPages,
       registeredOnly: true, previousCsvPath: inputPath, verifySnapshot: true, fetcher });
+    const { rows, stats, sitemapError } = result;
     if (sitemapError || !stats.sitemapCount) throw new Error('站点巡检地图不完整');
     const http404Rows = rows.filter(row => row.httpStatus === 404);
-    if (!allowVerifiedHttp404 && http404Rows.length) throw new Error('站点巡检页面不存在');
+    if (http404Rows.length && (!allowVerifiedHttp404 || rows.some(row => row.httpStatus === 301))) throw new Error('站点巡检页面不存在');
     const verifiedHttp404Count = http404Rows.filter(row => typeof row.httpObservedAt === 'string' && row.httpObservedAt.length > 0).length;
-    const expectedOkCount = allowVerifiedHttp404 ? stats.http200Count + verifiedHttp404Count : stats.http200Count;
-    if (stats.errorCount || expectedOkCount !== rows.length ||
-        rows.length !== canonicalWebPages(existingWebPages).length) throw new Error('站点巡检不完整');
+    if (stats.unverifiedPages?.some(p => p.reason === 'TARGET_PRIOR_OBSERVATION_REQUIRED'))
+      throw new Error('TARGET_PRIOR_OBSERVATION_REQUIRED');
+    if (!completeRegisteredCrawl(result, existingWebPages)) throw new Error('站点巡检不完整');
     return {
       complete: true,
       rows: rows.length,
-      ...(allowVerifiedHttp404 ? { coverage: { http200: stats.http200Count, verifiedHttp404: verifiedHttp404Count } } : {}),
+      ...(allowVerifiedHttp404 || stats.verifiedHttp301Count ? { coverage: {
+        http200: stats.http200Count,
+        ...(stats.verifiedHttp301Count ? { verifiedHttp301: stats.verifiedHttp301Count } : {}),
+        ...(allowVerifiedHttp404 ? { verifiedHttp404: verifiedHttp404Count } : {}),
+      } } : {}),
       csv: formatCsv(SITE_CRAWL_HEADERS, rows),
     };
   }

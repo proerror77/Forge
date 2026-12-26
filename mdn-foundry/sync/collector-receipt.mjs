@@ -1,7 +1,7 @@
 // 仅供单域采集进程使用。绑定来自经核验的安装清单，不从 CSV、日志或任务输入推断。
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const sources = {
   organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
@@ -35,7 +35,19 @@ function canonical(value) {
   return value;
 }
 
-export async function collectVerifiedInput(home, source, collect, { publish = false } = {}) {
+// 除内容外还核对文件身份，避免同内容被另一轮替换后误判前像未变。
+export function crawlInputState(path) {
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!st) return null;
+  return { identity: [st.dev, st.ino, st.mtimeNs, st.ctimeNs].join('/'), sha256: hash(readFileSync(checked(path))) };
+}
+
+function unchanged(path, prior) {
+  const current = crawlInputState(path);
+  return current?.identity === prior?.identity && current?.sha256 === prior?.sha256;
+}
+
+export async function collectVerifiedInput(home, source, collect, { publish = false, stagedCrawl } = {}) {
   check(Object.hasOwn(sources, source), '未知采集类型');
   const [pipeline, connection, file] = sources[source];
   const ontology = source === 'billing' ? 'PersonalLife' : 'MDNCompany';
@@ -58,6 +70,12 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
   const collectedAt = new Date().toISOString(); // 最保守地使用真实读取开始时间
   const path = join(output, scheduleId + '.json');
   const scope = { version: 1, owner, ontology, release, pipelineId, definitionDigest, scheduleId, actor };
+  if (stagedCrawl) {
+    check(source === 'crawl' && publish && stagedCrawl.inputPath === inputPath &&
+      dirname(checked(dirname(stagedCrawl.path), true, true)) === checked(dirname(inputPath), true) &&
+      digest.test(stagedCrawl.sha256), '巡检暂存路径或绑定不符');
+  }
+  const priorReceipt = stagedCrawl && crawlInputState(path);
   let priorBilling = null;
   if (source === 'billing' && existsSync(path)) {
     // 不能拿文件时间、健康检查或人工输入的时间当作连续采集锚点。
@@ -76,16 +94,19 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
       throw new Error('账单连续采集锚点无效');
     }
   }
-  const snapshot = await collect({ inputPath, release, collectedAt, priorBilling });
+  const snapshot = await collect({ inputPath, release, collectedAt, priorBilling,
+    ...(source === 'crawl' ? { binding: { ...scope, connectionId } } : {}) });
   check(snapshot?.complete === true && typeof snapshot.csv === 'string' && snapshot.csv.length > 0 &&
     Number.isSafeInteger(snapshot.rows) && snapshot.rows >= 0 &&
     (snapshot.rows > 0 || snapshot.confirmedEmpty === true), '缺少完整上游采集证据');
   const contentSha256 = hash(snapshot.csv);
-  function compare() {
+  function compare(file = inputPath) {
     check(readFileSync(checked(manifest, false, true), 'utf8') === raw &&
-      hash(readFileSync(checked(inputPath))) === contentSha256, '实际文件与采集结果或绑定不一致');
+      hash(readFileSync(checked(file, false, file !== inputPath))) === contentSha256, '实际文件与采集结果或绑定不一致');
   }
-  compare();
+  if (stagedCrawl) check(snapshot.rows === stagedCrawl.rows && stagedCrawl.sha256 === contentSha256,
+    '巡检重抓结果与首轮不一致');
+  compare(stagedCrawl?.path);
   const payload = { ...scope,
     inputs: [{ connectionId, contentSha256, rows: snapshot.rows, collectedAt, complete: true }] };
   const summary = { source, pipeline, collectedAt, rows: snapshot.rows, contentSha256, publish };
@@ -97,26 +118,60 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
   const bytes = Buffer.from(JSON.stringify(canonical(payload)));
   const signature = sign(null, bytes, key);
   check(verify(null, bytes, pem, signature), '签名与部署公钥不符');
+  const receipt = JSON.stringify({ payload, signature: signature.toString('base64') });
   const temp = path + '.' + randomUUID();
+  const lock = join(signer, '.crawl-publish.lock');
+  let locked = false;
   try {
-    writeFileSync(temp, JSON.stringify({ payload, signature: signature.toString('base64') }),
-      { flag: 'wx', mode: 0o600, flush: true });
-    compare();
+    writeFileSync(temp, receipt, { flag: 'wx', mode: 0o600, flush: true });
+    if (source === 'crawl') {
+      writeFileSync(lock, String(process.pid), { flag: 'wx', mode: 0o600 });
+      locked = true;
+    }
+    compare(stagedCrawl?.path);
+    const previous = priorReceipt && readFileSync(checked(path));
+    if (stagedCrawl) {
+      check(unchanged(path, priorReceipt) && unchanged(inputPath, stagedCrawl.prior),
+        '巡检正式文件或回执已被其他任务修改');
+    }
+    // 先使已核实的签名可见，再用同一文件系统内的原子改名切换 CSV。两个操作之间不等待网络。
     renameSync(temp, path);
+    if (stagedCrawl) {
+      try {
+        check(unchanged(inputPath, stagedCrawl.prior), '巡检正式文件已被其他任务修改');
+        if (stagedCrawl.prior?.sha256 !== contentSha256) renameSync(stagedCrawl.path, inputPath);
+      } catch (err) {
+        // CSV 尚未切换时若发生磁盘异常，只恢复本次刚替换的回执。
+        if (readFileSync(checked(path), 'utf8') === receipt) {
+          if (previous) {
+            writeFileSync(temp, previous, { flag: 'wx', mode: 0o600, flush: true });
+            renameSync(temp, path);
+          } else rmSync(path);
+        }
+        throw err;
+      }
+      summary.assertPublished = () => {
+        compare();
+        check(readFileSync(checked(path, false, true), 'utf8') === receipt, '巡检回执已变更');
+      };
+      summary.assertPublished();
+    }
   } finally {
+    if (locked) rmSync(lock, { force: true });
     rmSync(temp, { force: true });
   }
   return summary;
 }
 
+export async function checkPinnedRelease(gateway, release, fetcher = fetch) {
+  const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal: AbortSignal.timeout(10000) });
+  const data = res.ok && await res.json();
+  check(data?.status === 'ok' && data.ontologyRelease === release, '采集期间发布版本未通过核验');
+}
+
 export async function withPinnedRelease(gateway, release, collect, fetcher = fetch) {
-  const probe = async () => {
-    const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal: AbortSignal.timeout(10000) });
-    const data = res.ok && await res.json();
-    check(data?.status === 'ok' && data.ontologyRelease === release, '采集期间发布版本未通过核验');
-  };
-  await probe();
+  await checkPinnedRelease(gateway, release, fetcher);
   const snapshot = await collect();
-  await probe();
+  await checkPinnedRelease(gateway, release, fetcher);
   return snapshot;
 }

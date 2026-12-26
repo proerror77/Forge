@@ -99,7 +99,8 @@ test('Production crawl and GSC hold new sitemap pages until registration, then u
       if (u.includes('/searchAnalytics/query')) return Response.json({
         rows: [url, next].map(key => ({ keys: [key], impressions: 3, clicks: 1, position: 3 })),
       });
-      return new Response('<link rel="canonical" href="' + u + '">');
+      const html = '<link rel="canonical" href="' + u + '"><link rel="alternate" hreflang="en" href="' + u + '">';
+      return Object.defineProperty(new Response(html, { headers: { 'content-type': 'text/html' } }), 'url', { value: u });
     },
   });
   const held = await run();

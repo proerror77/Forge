@@ -9964,13 +9964,37 @@ async function getSeoGeoOpsOverview({ referenceTime } = {}, context) {
   };
 }
 
+// 两个制品独立部署。只认同源、同语言且已实测的规范目标，拒绝路径规范化造成的歧义。
+function registeredLocalePage(origin, entry, now) {
+  const p = entry?.properties;
+  return !!p?.id && entry.ref?.type === 'WebPage' && entry.ref.id === p.id && p.dataScope === 'public_safe' &&
+    typeof p.recordedAt === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(p.recordedAt) && Date.parse(p.recordedAt) <= now &&
+    typeof p.path === 'string' && p.path.startsWith('/') && !p.path.includes('//') &&
+    !/[^a-zA-Z0-9_./~-]/.test(p.path) && !p.path.split('/').some(s => s === '.' || s === '..') &&
+    p.url === origin + p.path && p.locale === (/^\/zh(?:\/|$)/.test(p.path) ? 'zh' : 'en');
+}
+
+// 新登记、历史 404 或未测的目标必须先单页独立直连核实 200 和标签，再经原生登记、预览确认。
+// 不可用 301 响应、当前候选行或手填状态替代既有观测。
+function registeredRedirectIssue(origin, from, to, path, now) {
+  if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(origin) ||
+      !registeredLocalePage(origin, from, now) || !registeredLocalePage(origin, to, now) ||
+      from.ref.id === to.ref.id || from.properties.locale !== to.properties.locale ||
+      to.properties.path !== path || from.properties.path === path) return 'REDIRECT_TARGET_UNVERIFIED';
+  const target = to.properties;
+  if (target.httpStatus !== 200 || target.htmlSignalsMeasured !== true ||
+      target.canonicalOk !== true || target.hreflangOk !== true ||
+      typeof target.httpObservedAt !== 'string' || !(Date.parse(target.httpObservedAt) <= now) ||
+      !(Date.parse(target.httpObservedAt) >= Date.parse(target.recordedAt))) return 'TARGET_PRIOR_OBSERVATION_REQUIRED';
+}
+
 // Executed by the native pipeline before indexing. A registered URL can also have
 // historical alias objects, which must never receive a new observation.
 export async function verifyRegisteredWebPageCrawl(input, { objects }) {
   const row = normalizePipelineRow(input);
   const fail = reason => { throw new Error('站点巡检核验失败 ' + reason); };
   const status = row.httpStatus;
-  if (![200, 404].includes(status)) fail('HTTP_STATUS_UNVERIFIED');
+  if (![200, 301, 404].includes(status)) fail('HTTP_STATUS_UNVERIFIED');
   if (!isCanonicalHttpsUrl(row.url, row.path)) fail('UNTRUSTED_URL');
   const url = new URL(row.url);
   if (!['https://www.mandonothing.com', 'https://mandonothing.com'].includes(url.origin) ||
@@ -9987,8 +10011,19 @@ export async function verifyRegisteredWebPageCrawl(input, { objects }) {
   const old = page.properties;
   if (old.httpObservedAt && (at < Date.parse(old.httpObservedAt) ||
       (row.httpObservedAt === old.httpObservedAt && status !== old.httpStatus))) fail('STALE_RESPONSE');
+  const { redirectTargetPath, ...observation } = row;
+  if (status === 301) {
+    if (typeof redirectTargetPath !== 'string' || input.redirectTargetPath !== redirectTargetPath) fail('REDIRECT_TARGET_UNVERIFIED');
+    const target = pages.find(p => p.properties.url === url.origin + redirectTargetPath);
+    const issue = registeredRedirectIssue(url.origin, page, target, redirectTargetPath, Date.now());
+    if (issue) fail(issue);
+    if (at < Date.parse(old.recordedAt) || at < Date.parse(target.properties.recordedAt)) {
+      fail('REDIRECT_TARGET_UNVERIFIED');
+    }
+  } else if (redirectTargetPath !== undefined) fail('UNEXPECTED_REDIRECT_TARGET');
   if (status === 200 && (row.canonicalOk !== true || row.hreflangOk !== true)) fail('SEO_TAG_MISMATCH');
-  if (status === 404 && (row.canonicalOk !== undefined || row.hreflangOk !== undefined ||
+  if (status !== 200 && (row.canonicalOk !== undefined || row.hreflangOk !== undefined ||
+      (row.htmlSignalsMeasured !== undefined && row.htmlSignalsMeasured !== false) ||
       row.indexStatus !== 'unknown')) fail('NO_HTML_EXPECTED');
   if (!['noindex_intended', 'unknown'].includes(row.indexStatus)) fail('GSC_OWNED');
   // A direct robots directive is crawl evidence. Removing it only establishes
@@ -9996,8 +10031,8 @@ export async function verifyRegisteredWebPageCrawl(input, { objects }) {
   const indexStatus = status === 200 && (row.indexStatus === 'noindex_intended' || old.indexStatus === 'noindex_intended')
     ? row.indexStatus : old.indexStatus;
   return {
-    ...row, indexStatus, htmlSignalsMeasured: status === 200,
-    canonicalOk: status === 404 ? null : true, hreflangOk: status === 404 ? null : true,
+    ...observation, indexStatus, htmlSignalsMeasured: status === 200,
+    canonicalOk: status === 200 ? true : null, hreflangOk: status === 200 ? true : null,
     http_latency_ms: buildDefaultWebPageTspRefs(row.id).httpLatencyMs,
   };
 }
