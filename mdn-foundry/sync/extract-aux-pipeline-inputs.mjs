@@ -106,6 +106,28 @@ export function resolveFeishuTaskInboundConfig({
   return { mode: 'all_linked', workItems: null, source: 'default' };
 }
 
+// 仅重读同一条待办。execFile 超时会主动发 SIGTERM，超出输出上限则另有错误码。
+// 只认无业务响应的传输错误，不根据错误文案推测权限、认证或数据问题。
+async function readFeishuTask(runCommand, cli, guid, timeout) {
+  let failure;
+  try {
+    const response = await runCommand(
+      cli,
+      ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: guid }), '--format', 'json'],
+      { env: buildAugmentedEnv(), timeout, maxBuffer: 1024 * 1024 },
+    );
+    if (response?.ok === true) return response;
+    if (response?.ok === false) failure = response;
+  } catch (error) {
+    failure = error;
+  }
+  const retryable = !failure?.stdout && !failure?.stderr && (
+    (failure?.killed === true && failure.signal === 'SIGTERM' && failure.code === null) ||
+    ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN'].includes(failure?.code)
+  );
+  return { ok: false, retryable };
+}
+
 // Fallback while Feishu's completion events are not subscribed. Use this
 // existing read-only transport, not another daemon. A Foundry D1 schedule
 // independently ingests this bounded snapshot and decides whether to act.
@@ -131,14 +153,8 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
   const maxTasks = Math.max(1, Number(opts.maxTasks ?? 100));
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const runCommand = opts.runCommand ?? (async (cmd, args, execOpts) => {
-    try {
-      const { stdout, stderr } = await execFileAsync(cmd, args, execOpts);
-      return { ok: true, stdout: stdout ?? '', stderr: stderr ?? '' };
-    } catch (err) {
-      return { ok: false, stdout: err?.stdout ?? '', stderr: err?.stderr ?? String(err) };
-    }
-  });
+  const runCommand = opts.runCommand ?? defaultExecRunner();
+  const larkCli = opts.larkCli ?? resolveDefaultLarkCli();
   const dryRun = Boolean(opts.dryRun);
 
   // Share one budget across pagination and all allowlist identity checks.
@@ -233,35 +249,37 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   }
 
   const records = [];
-  const warnings = [];
   const seenWorkItems = new Set();
+  // 每条最多一次，全批额外等待预算最多 40 秒。
+  let retriesLeft = 2;
 
   for (const { id, guid } of candidates) {
     if (seenWorkItems.has(id)) continue;
     seenWorkItems.add(id);
-    const res = await runCommand(
-      opts.larkCli ?? resolveDefaultLarkCli(),
-      ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: guid }), '--format', 'json'],
-      { env: buildAugmentedEnv(), timeout: 8000, maxBuffer: 1024 * 1024 },
-    );
-    if (!res.ok) {
-      warnings.push(`Feishu task get failed for ${id} (${guid})`);
-      continue;
+    let res = await readFeishuTask(runCommand, larkCli, guid, 8_000);
+    if (!res.ok && res.retryable && retriesLeft > 0) {
+      retriesLeft -= 1;
+      res = await readFeishuTask(runCommand, larkCli, guid, 20_000);
     }
+    // 提前退出，避免部分结果覆盖已核实的 CSV 或被强制触发的管道消费。
+    if (!res.ok) throw new Error('飞书待办采集不完整');
     let result;
     try {
       result = JSON.parse(res.stdout);
     } catch {
-      warnings.push(`Feishu task get invalid JSON for ${id} (${guid})`);
-      continue;
+      throw new Error('飞书待办采集不完整');
     }
     const task = result?.data?.task;
-    const completedAtRaw = String(task?.completed_at ?? '').trim();
-    if (result?.ok !== true || task?.guid?.toLowerCase() !== guid || !/^\d{1,16}$/.test(completedAtRaw)) {
-      warnings.push(`Bound Feishu task not verified for ${id} (${guid})`);
-      continue;
+    // 与下游完成动作核验一致，禁止把非规范时间或矛盾状态转换成有效信号。
+    const completedAtRaw = typeof task?.completed_at === 'string' ? task.completed_at
+      : Number.isSafeInteger(task?.completed_at) ? String(task.completed_at) : '';
+    const pending = completedAtRaw === '0';
+    if (result?.ok !== true || typeof task?.guid !== 'string' || task.guid.toLowerCase() !== guid ||
+        (!pending && !/^[1-9][0-9]{0,15}$/.test(completedAtRaw)) ||
+        (task.status !== undefined && task.status !== (pending ? 'todo' : 'done'))) {
+      throw new Error('飞书待办采集不完整');
     }
-    if (Number(completedAtRaw) === 0 && String(task?.status ?? '').toLowerCase() !== 'done') continue;
+    if (pending) continue;
     const eventDigest = createHash('sha256')
       .update(JSON.stringify(['feishu-exact-read', guid, completedAtRaw]))
       .digest('hex');
@@ -277,7 +295,7 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   records.sort((a, b) => a.id.localeCompare(b.id));
 
   if (opts.verifySnapshot) {
-    if (mode !== 'all_linked' || warnings.length || seenWorkItems.size !== candidates.length) {
+    if (mode !== 'all_linked' || seenWorkItems.size !== candidates.length) {
       throw new Error('飞书待办采集不完整');
     }
     return { complete: true, confirmedEmpty: records.length === 0, rows: records.length,
@@ -295,7 +313,6 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
     scopedWorkItems: candidates.length,
     completedWorkItems: records.map(r => r.workItemId),
     csvChange,
-    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
@@ -1048,7 +1065,7 @@ export async function extractTaskCompletionsOnly(opts = {}) {
   });
   const csvChange = taskCompletionSignals?.csvChange ?? null;
   const pipelinesToTrigger =
-    csvChange?.changed || forceTrigger ? ['feishu-bound-task-completion-pipeline'] : [];
+    csvChange?.changed || (forceTrigger && taskCompletionSignals) ? ['feishu-bound-task-completion-pipeline'] : [];
   const pipelineTrigger = triggerPipelines
     ? await triggerFoundryPipelines({
         gatewayUrl,
