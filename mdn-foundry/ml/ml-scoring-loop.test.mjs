@@ -1271,6 +1271,247 @@ test('[P1-2] Track 2 ignores post-outcome mutable fields & Track 1 excludes in-p
   assert.equal(trained.artifact.splitAudit.counts.mutatedInPlacePrivateOnlyExcluded, 1);
 });
 
+function outcomeLog(type, processId, newState, timestamp = '2026-11-01T01:30:00Z') {
+  const id = `log-${processId}-${newState}`;
+  return { ref: { type, id }, properties: { id, processId, newState, timestamp, recordedAt: timestamp } };
+}
+
+function outcomeReadFixture(intercept = () => {}) {
+  const intakeId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
+  const oppId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
+  const scored = (type, id, invocation, fields) => ({
+    ref: { type, id },
+    properties: {
+      lastMlComputeInvocationId: invocation, mlScoredAt: '2026-11-01T00:00:00Z',
+      updatedAt: '2026-11-01T02:00:00Z', ...fields,
+    },
+  });
+  const calls = [];
+  let active = 0;
+  let peak = 0;
+  const fetcher = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const op = body.query?.type ?? new URL(url).pathname.split('/').at(-1);
+    const call = { op, body, signal: init.signal };
+    calls.push(call);
+    peak = Math.max(peak, ++active);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      const override = await intercept(call);
+      if (override) return override;
+      switch (op) {
+        case 'CommunicationIntake':
+          return Response.json({ items: [scored(op, 'ci', intakeId, { triageState: 'signal_submitted' })] });
+        case 'Opportunity':
+          return Response.json({ items: [scored(op, 'opp', oppId, { stage: 'qualified' })] });
+        case 'follow_links':
+          return Response.json([{ ref: { type: 'OutreachThread', id: 'th' },
+            properties: { replyState: 'replied', updatedAt: '2026-11-01T03:00:00Z' } }]);
+        case 'record_compute_outcome':
+          return Response.json({ id: 'recorded' });
+        default:
+          return Response.json({ items: [] });
+      }
+    } finally {
+      active -= 1;
+    }
+  };
+  return {
+    run: options => syncDownstreamOutcomes({ token: 'offline', gatewayUrl: 'http://fixture.invalid', fetcher, ...options }),
+    calls: op => calls.filter(call => call.op === op),
+    peak: () => peak,
+  };
+}
+
+test('下游回写只重试超时或断开的当前页，使用新超时信号，完成逐调用分页去重后才写入', async () => {
+  const transient = new Set();
+  const fixture = outcomeReadFixture(({ op, body }) => {
+    if (op === 'CommunicationIntake' && !transient.has(op)) {
+      transient.add(op);
+      throw new DOMException('timed out', 'TimeoutError');
+    }
+    if (op === 'list_compute_outcomes' && body.invocationId.endsWith('1')) {
+      const item = { invocationId: body.invocationId, linkedObjectId: 'ci' };
+      if (!body.cursor) return Response.json({ items: [{ ...item, outcomeLabel: 'other' }], cursor: 'p2' });
+      if (!transient.has(op)) {
+        transient.add(op);
+        throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
+      }
+      return Response.json({ items: [{ ...item, outcomeLabel: 'sales_signal_submitted' }] });
+    }
+  });
+  const result = await fixture.run();
+  assert.equal(result.ok, true);
+  assert.equal(result.recordedCount, 2);
+  const [first, second] = fixture.calls('CommunicationIntake');
+  assert.ok(first.signal instanceof AbortSignal);
+  assert.notEqual(first.signal, second.signal);
+  assert.deepEqual(fixture.calls('list_compute_outcomes').filter(c => c.body.invocationId.endsWith('1'))
+    .map(c => c.body.cursor), [undefined, 'p2', 'p2']);
+  assert.deepEqual(fixture.calls('record_compute_outcome').map(c => c.body.outcomeLabel),
+    ['opportunity_stage_qualified', 'outreach_replied']);
+});
+
+test('下游翻页读取后续日志发生超时，重新读取同一游标并保留前一页证据', async () => {
+  let timeout = true;
+  const fixture = outcomeReadFixture(({ op, body }) => {
+    if (op !== 'OpportunityStageLog') return;
+    const log = newState => outcomeLog(op, 'opp', newState);
+    if (!body.query.cursor) return Response.json({ items: [log('qualified')], nextCursor: 'more' });
+    if (timeout) {
+      timeout = false;
+      throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+    }
+    return Response.json({ items: [log('lead')] });
+  });
+  const result = await fixture.run({ dryRun: true });
+  assert.deepEqual(fixture.calls('OpportunityStageLog').map(c => c.body.query.cursor), [undefined, 'more', 'more']);
+  assert.ok(fixture.calls('OpportunityStageLog').every(c => c.body.query.where.processId === 'opp'));
+  assert.equal(result.payloads.find(p => p.outcomeLabel === 'opportunity_stage_qualified').observedAt, '2026-11-01T01:30:00.000Z');
+  assert.equal(fixture.calls('record_compute_outcome').length, 0);
+});
+
+test('下游同步的日志和关联读取失败、拒绝、取消均中止整批，不得把缺失证据作为空日志', async () => {
+  for (const op of ['CommunicationIntakeTriageStateLog', 'OpportunityStageLog', 'follow_links', 'OutreachThreadStateLog']) {
+    const fixture = outcomeReadFixture(call => {
+      if (call.op === op) return Response.json({ error: 'denied' }, { status: 403 });
+    });
+    await assert.rejects(fixture.run(), { status: 403 });
+    assert.equal(fixture.calls(op).length, 1);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+  for (const cause of [
+    new DOMException('cancelled', 'AbortError'), new Error('business failure'),
+    Object.assign(new Error('HTTP rejection'), { status: 429, code: 'ETIMEDOUT' }),
+  ]) {
+    const fixture = outcomeReadFixture(({ op }) => { if (op === 'list_compute_outcomes') throw cause; });
+    await assert.rejects(fixture.run({ concurrency: 1 }), error => error === cause);
+    assert.equal(fixture.calls('list_compute_outcomes').length, 1);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+});
+
+test('下游读取 HTTP 拒绝正文超时仍保留拒绝状态，残缺或错配的去重结果不允许写入', async () => {
+  const denied = outcomeReadFixture(({ op }) => {
+    if (op === 'list_compute_outcomes') {
+      return { ok: false, status: 401, async text() { throw new DOMException('expired', 'TimeoutError'); } };
+    }
+  });
+  await assert.rejects(denied.run({ concurrency: 1 }), { status: 401 });
+  assert.equal(denied.calls('list_compute_outcomes').length, 1);
+  assert.equal(denied.calls('record_compute_outcome').length, 0);
+  for (const malformed of [{}, { invocationId: 'wrong', outcomeLabel: null, linkedObjectId: null }]) {
+    const fixture = outcomeReadFixture(({ op, body }) => {
+      if (op === 'list_compute_outcomes') return Response.json({ items: [{ invocationId: body.invocationId, ...malformed }] });
+    });
+    await assert.rejects(fixture.run({ concurrency: 1 }), /响应无效/);
+    assert.equal(fixture.calls('list_compute_outcomes').length, 1);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+});
+
+test('下游读取单页最多重试一次，全批共享两次重试预算，用尽后零写入', async () => {
+  const repeated = outcomeReadFixture(({ op }) => {
+    if (op === 'CommunicationIntakeTriageStateLog') throw new DOMException('expired', 'TimeoutError');
+  });
+  await assert.rejects(repeated.run(), { name: 'TimeoutError' });
+  assert.equal(repeated.calls('CommunicationIntakeTriageStateLog').length, 2);
+  assert.equal(repeated.calls('record_compute_outcome').length, 0);
+  const seen = new Set();
+  const run = outcomeReadFixture(({ op }) => {
+    if (!seen.has(op)) {
+      seen.add(op);
+      throw Object.assign(new Error('unavailable'), { code: 'EAI_AGAIN' });
+    }
+  });
+  await assert.rejects(run.run({ concurrency: 1 }), { code: 'EAI_AGAIN' });
+  assert.deepEqual(['CommunicationIntake', 'Opportunity', 'list_compute_outcomes'].map(op => run.calls(op).length), [2, 2, 1]);
+  assert.equal(run.calls('record_compute_outcome').length, 0);
+});
+
+test('下游读取响应损坏、业务失败或分页未完成时不重试，不得写入', async () => {
+  for (const response of [
+    () => new Response('not-json'), () => Response.json({ ok: false, error: 'rejected', items: [] }),
+    () => Response.json({ items: [], truncated: true }),
+    () => Response.json({ items: [outcomeLog('OpportunityStageLog', 'opp', 'qualified')], cursor: 'loop' }),
+  ]) {
+    const fixture = outcomeReadFixture(({ op }) => { if (op === 'OpportunityStageLog') return response(); });
+    await assert.rejects(fixture.run());
+    assert.ok(fixture.calls('OpportunityStageLog').length <= 2);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+});
+
+test('下游日志归属、状态或时间无效时整批停写，禁止用 recordedAt 或 updatedAt 补推', async () => {
+  for (const [type, id, state] of [
+    ['CommunicationIntakeTriageStateLog', 'ci', 'signal_submitted'],
+    ['OpportunityStageLog', 'opp', 'qualified'],
+    ['OutreachThreadStateLog', 'th', 'replied'],
+  ]) {
+    for (const [part, key, value] of [
+      ['ref', 'type', 'OtherLog'], ['ref', 'id', ''], ['ref', 'id', '  '], ['ref', 'id', undefined],
+      ['properties', 'processId', 'other'], ['properties', 'processId', null], ['properties', 'processId', undefined],
+      ['properties', 'newState', undefined], ['properties', 'newState', 1], ['properties', 'newState', '  '],
+      ['properties', 'timestamp', null], ['properties', 'timestamp', undefined], ['properties', 'timestamp', 'bad'],
+      ['properties', 'timestamp', '2026-11-01'], ['properties', 'timestamp', '2026-11-31T02:00:00Z'],
+    ]) {
+      const row = outcomeLog(type, id, state);
+      row[part][key] = value;
+      const fixture = outcomeReadFixture(({ op }) => {
+        if (op === type) return Response.json({ items: [row] });
+      });
+      await assert.rejects(fixture.run(), /响应无效/, `${type} ${part}.${key}=${value}`);
+      assert.equal(fixture.calls(type).length, 1);
+      assert.equal(fixture.calls('record_compute_outcome').length, 0);
+    }
+  }
+});
+
+test('下游完整空页才允许回退，原生 null 状态不产生归因，带时区的时间按真实时点核对', async () => {
+  const fixture = outcomeReadFixture(({ op }) => {
+    if (op === 'OpportunityStageLog') return Response.json({ items: [outcomeLog(op, 'opp', null)] });
+    if (op === 'OutreachThreadStateLog') {
+      return Response.json({ items: [outcomeLog(op, 'th', 'replied', '2026-11-01T09:12:13.123456+08:00')] });
+    }
+  });
+  const { payloads } = await fixture.run({ dryRun: true });
+  assert.deepEqual(payloads.map(p => [p.outcomeLabel, p.observedAt]), [
+    ['sales_signal_submitted', '2026-11-01T02:00:00.000Z'],
+    ['outreach_replied', '2026-11-01T01:12:13.123Z'],
+  ]);
+});
+
+test('下游默认并发为二，关联读取与阶段日志共用同一上限', async () => {
+  const fixture = outcomeReadFixture(({ op }) => {
+    if (op !== 'Opportunity') return;
+    return Response.json({ items: [1, 2, 3].map(n => ({
+      ref: { type: 'Opportunity', id: 'opp-' + n },
+      properties: { lastMlComputeInvocationId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb' + n },
+    })) });
+  });
+  await fixture.run({ dryRun: true });
+  assert.equal(fixture.calls('list_compute_outcomes').length, 4);
+  assert.equal(fixture.calls('follow_links').length, 3);
+  assert.equal(fixture.peak(), 2);
+  assert.equal(fixture.calls('record_compute_outcome').length, 0);
+});
+
+test('下游只读验证限制实际请求并发，写入超时保留失败且不重发', async () => {
+  const fixture = outcomeReadFixture(({ op }) => {
+    if (op === 'record_compute_outcome') throw new DOMException('write timed out', 'TimeoutError');
+  });
+  const check = await fixture.run({ dryRun: true, concurrency: 1 });
+  assert.equal(check.pendingCount, 3);
+  assert.equal(check.recordedCount, 0);
+  assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  assert.equal(fixture.peak(), 1);
+  const result = await fixture.run();
+  assert.equal(result.ok, false);
+  assert.equal(result.failedCount, 3);
+  assert.equal(fixture.calls('record_compute_outcome').length, 3);
+  assert.equal(fixture.peak(), 2);
+});
+
 test('[P1-3] Outcome reconciler gates strictly on post-scoring timestamps, skips keep_decision_pending, and uses per-invocation dedupe past 500 rows', async () => {
   const invPre = '88888888-8888-4888-8888-888888888888';
   const invKeep = '99999999-9999-4999-8999-999999999999';
@@ -1343,7 +1584,7 @@ test('[P1-3] Outcome reconciler gates strictly on post-scoring timestamps, skips
         });
       }
       if (q.type === 'CommunicationIntakeTriageStateLog') {
-        return jsonRes({ items: [{ properties: { newState: 'signal_submitted', timestamp: '2026-11-01T02:00:00.000Z' } }] });
+        return jsonRes({ items: [outcomeLog(q.type, 'ci-old-inv', 'signal_submitted', '2026-11-01T02:00:00.000Z')] });
       }
       return jsonRes({ items: [] });
     }
