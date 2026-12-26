@@ -212,6 +212,13 @@ test('Contract A: deterministic IDs, locale derivation, brand-nav classification
   assert.ok(hyperRow, 'Leaked /hyperframes/* row MUST pass to CSV for native Foundry Quarantine');
 });
 
+// GSC 写入页面快照前必须先读到真实结构的 WebPage 登记表。
+function registryRows(type) {
+  return type === 'WebPage' ? [fixtureObject('WebPage', 'page-en-ontology', {
+    url: 'https://www.mandonothing.com/ontology/', path: '/ontology/', locale: 'en', pageRole: 'decision_guide',
+  })] : [];
+}
+
 test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow preserves prior CSV with zero fake 0s & triggers no pipeline', async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'mdn-gsc-queries-failclosed-'));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
@@ -254,7 +261,7 @@ test('Contract A: fail-closed on GSC API failure/auth error/pagination overflow 
     }
     if (req.url === '/ontology/query') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ items: [] }));
+      res.end(JSON.stringify({ items: registryRows(body.query.type) }));
       return;
     }
     if (req.url === '/ontology/services/ingest_time_series') {
@@ -1074,12 +1081,21 @@ test('Contract B: promoted candidate preservation, homepage/multi-cluster path a
   const existingCsvPath = join(outDir, 'mdn_gsc_queries.csv');
   const priorCsv = `${GSC_QUERIES_HEADERS.join(',')}\ngscq:28d:0123456789abcdef,test,test,en,https://www.mandonothing.com/,/,28d,10,1,0.1,5,false,pipe-mdn-gsc-queries,gsc-queries:2026-12-13,2026-12-13T23:59:59Z\n`;
   writeFileSync(join(tmpDir, 'placeholder'), '');
+  const readOnlyRegistry = {
+    token: 'fixture',
+    triggerPipelines: false,
+    ingestTsp: false,
+    fetcher: async (url, init) => {
+      assert.ok(url.endsWith('/ontology/query'));
+      return Response.json({ items: registryRows(JSON.parse(init.body).query.type) });
+    },
+  };
   const rFirst = await extractSeoGeoInputs({
     outputDir: outDir,
     statusFile: join(tmpDir, 'status.json'),
     skipCrawl: true,
     skipFunnel: true,
-    skipGateway: true,
+    ...readOnlyRegistry,
     gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: false, error: 'OAuth token expired' }),
     now: new Date('2026-12-14T01:10:00Z'),
@@ -1094,7 +1110,7 @@ test('Contract B: promoted candidate preservation, homepage/multi-cluster path a
     statusFile: join(tmpDir, 'status.json'),
     skipCrawl: true,
     skipFunnel: true,
-    skipGateway: true,
+    ...readOnlyRegistry,
     gscConfigOverride: { siteUrl: 'https://www.mandonothing.com/', gscProperty: 'sc-domain:mandonothing.com' },
     gscTokenResolver: () => ({ ok: false, error: 'OAuth token expired' }),
     now: new Date('2026-12-14T01:15:00Z'),
