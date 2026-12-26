@@ -124,7 +124,7 @@ test('resolveFeishuTaskInboundConfig supports default all_linked, explicit all_l
   }
 });
 
-test('extractBoundFeishuCompletions dynamically checks >10 all_linked open WorkItems, enforces 1:1 binding, and writes CSV atomically', async () => {
+test('全量读取超过十项的唯一绑定，网络重试通过后原子写入完整 CSV', async () => {
   const outDir = mkdtempSync(join(tmpdir(), 'mdn-feishu-signals-'));
   try {
     // Build 12 open uniquely-bound WorkItems + 2 duplicate-GUID WorkItems + 1 already-done WorkItem
@@ -169,7 +169,8 @@ test('extractBoundFeishuCompletions dynamically checks >10 all_linked open WorkI
       '33333333-4444-4555-8666-000000000002',
       '33333333-4444-4555-8666-000000000011',
     ]);
-    const failingGuid = '33333333-4444-4555-8666-000000000005';
+    const retryGuid = '33333333-4444-4555-8666-000000000005';
+    let attempts = 0;
 
     const res = await extractBoundFeishuCompletions('test-token', {
       mode: 'all_linked',
@@ -184,8 +185,8 @@ test('extractBoundFeishuCompletions dynamically checks >10 all_linked open WorkI
       runCommand: async (_cmd, args) => {
         const params = JSON.parse(args[args.indexOf('--params') + 1]);
         const guid = params.task_guid;
-        if (guid === failingGuid) {
-          return { ok: false, stdout: '', stderr: 'transient error' };
+        if (guid === retryGuid && ++attempts === 1) {
+          return { ok: false, stdout: '', stderr: '', code: 'ECONNRESET' };
         }
         return {
           ok: true,
@@ -208,7 +209,8 @@ test('extractBoundFeishuCompletions dynamically checks >10 all_linked open WorkI
     assert.equal(res.scopedWorkItems, 12, 'Must check all 12 unique open WorkItems (> old cap of 10) and skip duplicates');
     assert.equal(res.rows, 2);
     assert.deepEqual(res.completedWorkItems, ['wi-linked-2', 'wi-linked-11']);
-    assert.equal(res.warnings.length, 1);
+    assert.equal(attempts, 2);
+    assert.equal(res.warnings, undefined);
 
     const csvPath = join(outDir, 'feishu_task_completion_signals.csv');
     assert.equal(existsSync(csvPath), true);

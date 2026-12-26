@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { extractBoundFeishuCompletions } from './extract-aux-pipeline-inputs.mjs';
+import { extractAuxPipelineInputs, extractBoundFeishuCompletions, verifyAuxSnapshot } from './extract-aux-pipeline-inputs.mjs';
 
 const row = id => ({
   ref: { type: 'WorkItem', id },
@@ -52,4 +52,139 @@ test('incomplete WorkItem scans cannot overwrite an existing completion snapshot
     }), /WorkItem/);
     assert.equal(readFileSync(file, 'utf8'), 'previous');
   }
+});
+
+const taskResult = (guid, completed_at = '0', status) => ({
+  ok: true, stdout: JSON.stringify({ ok: true, data: { task: { guid, completed_at, status } } }),
+});
+const taskRows = ['1', '2', '3'].map(n => {
+  const item = row('wi-' + n);
+  item.properties.sourceId = item.properties.sourceId.slice(0, -1) + n;
+  return item;
+});
+
+test('回执核验在子进程超时后仅重读原任务，确认空快照须成功读回', async t => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'task-verify-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const previous = process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS;
+  process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS = 'all_linked';
+  t.after(() => {
+    if (previous === undefined) delete process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS;
+    else process.env.MDN_FEISHU_TASK_PILOT_WORK_ITEMS = previous;
+  });
+  const guid = taskRows[0].properties.sourceId;
+  const calls = [];
+  const result = await verifyAuxSnapshot('tasks', {
+    ...options(() => ({ items: [taskRows[0]] })), homeDir, token: 'test',
+    runCommand: async (cmd, args, { timeout }) => {
+      calls.push({ cmd, args, timeout });
+      if (calls.length === 1) throw Object.assign(new Error('超时'), { killed: true, signal: 'SIGTERM', code: null });
+      return taskResult(guid);
+    },
+  });
+  assert.deepEqual(calls.map(c => c.timeout), [8000, 20000]);
+  assert.equal(calls[1].cmd, calls[0].cmd);
+  for (const { args } of calls) assert.deepEqual(args,
+    ['task', 'tasks', 'get', '--as', 'user', '--params', JSON.stringify({ task_guid: guid }), '--format', 'json']);
+  assert.equal(result.complete, true);
+  assert.equal(result.confirmedEmpty, true);
+  assert.equal(result.rows, 0);
+});
+
+test('每批最多两次额外读取，额度耗尽后拒绝签发部分任务回执', async () => {
+  const timeouts = [];
+  await assert.rejects(extractBoundFeishuCompletions('test', {
+    ...options(() => ({ items: taskRows })), verifySnapshot: true,
+    runCommand: async (_, args, { timeout }) => {
+      timeouts.push(timeout);
+      if (timeout === 8000) return { ok: false, code: 'ETIMEDOUT' };
+      return taskResult(JSON.parse(args[args.indexOf('--params') + 1]).task_guid, '1796812345000');
+    },
+  }), /飞书待办采集不完整/);
+  assert.deepEqual(timeouts, [8000, 20000, 8000, 20000, 8000]);
+});
+
+test('权限、异常输出和任务身份不符均不重试，重读失败也不接受部分结果', async () => {
+  const guid = taskRows[0].properties.sourceId;
+  const timeout = { ok: false, code: 'ETIMEDOUT' };
+  for (const responses of [
+    [{ ok: false, code: 'EACCES' }],
+    [{ ok: false, code: 1, stderr: 'unauthorized' }],
+    [{ ok: false, code: 'ETIMEDOUT', stdout: '{"ok":false}' }],
+    [{ ok: false, code: 'ETIMEDOUT', stderr: 'permission denied' }],
+    [{ ok: false, killed: true, signal: 'SIGTERM', code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }],
+    [{ ok: false, stderr: 'transient error' }],
+    [{ ok: true, stdout: '{' }],
+    [{ ok: true, stdout: '{"ok":false}' }],
+    [taskResult(guid, ['123'])],
+    [taskResult(guid, '0', ['done'])],
+    [taskResult(taskRows[1].properties.sourceId)],
+    [timeout, taskResult(taskRows[1].properties.sourceId)],
+    [timeout, timeout],
+  ]) {
+    let calls = 0;
+    await assert.rejects(extractBoundFeishuCompletions('test', {
+      ...options(() => ({ items: [taskRows[0]] })), verifySnapshot: true,
+      runCommand: async () => responses[calls++],
+    }), /飞书待办采集不完整/);
+    assert.equal(calls, responses.length);
+  }
+});
+
+test('首次读取和超时重读均要求完成时间规范、状态一致，兼容未提供状态的响应', async () => {
+  const guid = taskRows[0].properties.sourceId;
+  for (const retry of [false, true]) {
+    for (const [timestamp, status, expectedRows] of [
+      ['0', 'done'], ['12', 'todo'], ['00'], ['012'], ['1 '], [' 0'], ['1\n'], ['12345678901234567'],
+      ['0', null], ['1', 'unknown'], [Number.MAX_SAFE_INTEGER + 1],
+      ['0', 'todo', 0], [0, undefined, 0], ['1', undefined, 1], [100, 'done', 1], ['9999999999999999', 'done', 1],
+    ]) {
+      let calls = 0;
+      const read = extractBoundFeishuCompletions('test', {
+        ...options(() => ({ items: [taskRows[0]] })), verifySnapshot: true,
+        runCommand: async () => ++calls === 1 && retry
+          ? { ok: false, code: 'ETIMEDOUT' } : taskResult(guid, timestamp, status),
+      });
+      if (expectedRows === undefined) await assert.rejects(read, /飞书待办采集不完整/);
+      else assert.equal((await read).rows, expectedRows);
+      assert.equal(calls, retry ? 2 : 1);
+    }
+  }
+});
+
+test('部分任务读回失败时保留原 CSV，即使强制触发也不调用管道', async t => {
+  const outputDir = mkdtempSync(join(tmpdir(), 'task-partial-'));
+  t.after(() => rmSync(outputDir, { recursive: true, force: true }));
+  const file = join(outputDir, 'feishu_task_completion_signals.csv');
+  writeFileSync(file, 'previous');
+  const urls = [];
+  let reads = 0;
+  await assert.rejects(extractAuxPipelineInputs({
+    homeDir: outputDir, outputDir, gatewayUrl: 'http://127.0.0.1:4780', token: 'test',
+    inboundConfig: { mode: 'all_linked' }, forceTrigger: true, taskCompletionsOnly: true,
+    fetchImpl: async url => {
+      urls.push(url);
+      return Response.json({ items: taskRows.slice(0, 2) });
+    },
+    runCommand: async () => ++reads === 1 ? taskResult(taskRows[0].properties.sourceId, '1796812345000')
+      : { ok: false, code: 'ETIMEDOUT' },
+  }), /飞书待办采集不完整/);
+  assert.equal(reads, 3);
+  assert.deepEqual(urls, ['http://127.0.0.1:4780/ontology/query']);
+  assert.equal(readFileSync(file, 'utf8'), 'previous');
+});
+
+test('空白名单禁止以强制触发重播上一份快照', async t => {
+  const homeDir = mkdtempSync(join(tmpdir(), 'task-allowlist-'));
+  t.after(() => rmSync(homeDir, { recursive: true, force: true }));
+  const calls = [];
+  const result = await extractAuxPipelineInputs({
+    homeDir, gatewayUrl: 'http://127.0.0.1:4780', token: 'test', taskCompletionsOnly: true,
+    inboundConfig: { mode: 'allowlist', workItems: [] }, forceTrigger: true,
+    fetchImpl: async url => { calls.push(url); return Response.json({ items: [] }); },
+    runCommand: async cmd => { calls.push(cmd); return { ok: false }; },
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(result.taskCompletionSignals, null);
+  assert.equal(result.pipelineTrigger.status, 'no_change');
 });
