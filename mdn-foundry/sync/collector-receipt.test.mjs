@@ -1,15 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID, verify, createHash } from 'node:crypto';
+import crypto, { generateKeyPairSync, randomUUID, verify, createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+import fs, {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { collectVerifiedInput, withPinnedRelease } from './collector-receipt.mjs';
 import { verifyAuxSnapshot, extractBoundFeishuCompletions } from './extract-aux-pipeline-inputs.mjs';
 import { verifyCrmSnapshot } from './extract-pipeline-inputs.mjs';
-import { verifySeoSnapshot } from './extract-seo-geo-inputs.mjs';
+import { extractSeoGeoInputs, verifySeoSnapshot } from './extract-seo-geo-inputs.mjs';
 
 const gatewayUrl = 'http://mock.invalid';
 const row = (type, id, props = {}) => ({ ref: { type, id }, properties: { id, ...props } });
@@ -165,13 +166,412 @@ test('重抓登记页面和 sitemap，拒绝 HTTP 失败及分页不完整', asy
   const read = status => verifySeoSnapshot('crawl', { gatewayUrl, token: 'test', inputPath, siteUrl,
     fetcher: async url => url.startsWith(gatewayUrl) ? Response.json({ items: [page] }) :
       url.endsWith('.xml') ? new Response('<urlset><url><loc>' + siteUrl + '</loc></url></urlset>') :
-        new Response('<html><title>首页</title></html>', { status }) });
+        Object.defineProperty(new Response('<link rel="canonical" href="/"><link rel="alternate" hreflang="en" href="/">',
+          { status, headers: { 'content-type': 'text/html' } }), 'url', { value: url }) });
   const first = await read(200);
   writeFileSync(inputPath, first.csv);
   assert.equal((await read(200)).csv, first.csv);
   await assert.rejects(read(503), /巡检/);
   await assert.rejects(verifySeoSnapshot('crawl', { gatewayUrl, token: 'test', siteUrl,
     fetcher: async () => Response.json({ items: [page], hasMore: true }) }), /cursor/);
+});
+
+function redirectFixture(t) {
+  const f = fixture(t);
+  const inputPath = join(f.home, 'pipeline-inputs', 'mdn_site_crawl.csv');
+  Object.assign(f.binding, { pipeline: 'pipe-mdn-site-crawl', connection: 'mdn-site-crawl-csv', inputPath });
+  f.save();
+  f.install();
+  const origin = 'https://www.mandonothing.com';
+  const siteUrl = origin + '/';
+  const pages = ['en', 'zh'].flatMap(locale => Array.from({ length: 22 }, (_, i) => {
+    const path = (locale === 'zh' ? '/zh' : '') + '/example-' + i + '/';
+    return row('WebPage', 'page-' + locale + '-' + i, {
+      name: '合成页面 ' + i, locale, url: origin + path, path, dataScope: 'public_safe',
+      pageRole: 'decision_guide', contentIdentity: 'self_used_prod', indexStatus: 'indexed',
+      recordedAt: '2025-01-01T00:00:00.000Z', httpObservedAt: '2025-02-01T00:00:00.000Z',
+      httpStatus: i ? 200 : 404, htmlSignalsMeasured: !!i, canonicalOk: !!i, hreflangOk: !!i,
+    });
+  }));
+  const sitemap = '<urlset>' + pages.filter(p => p.properties.httpStatus === 200)
+    .map(p => '<url><loc>' + p.properties.url + '</loc></url>').join('') + '</urlset>';
+  const { binding, manifest } = f;
+  const pipeline = { name: binding.pipeline, id: binding.pipelineId, definitionDigest: binding.definitionDigest,
+    owner: manifest.owner, ontology: manifest.ontology, version: '1.2.0', targetDatasource: 'WebPageSiteCrawlSource',
+    definition: { primaryInput: 'crawl', inputs: [{ alias: 'crawl', connectionName: binding.connection }] } };
+  const unexpected = [];
+  let failure;
+  const fetcher = async (url, opts) => {
+    if (url === gatewayUrl + '/health?strict=1') return Response.json({ status: 'ok', ontologyRelease: manifest.release });
+    if (url.endsWith('list_pipelines')) return Response.json({ items: [pipeline] });
+    if (url === gatewayUrl + '/ontology/query') return Response.json({
+      items: JSON.parse(opts.body).query.type === 'WebPage' ? pages : [],
+    });
+    if (url.includes('/searchAnalytics/query')) return Response.json({
+      rows: [{ keys: [pages[1].properties.url], impressions: 4, clicks: 1, position: 3 }],
+    });
+    if (url === siteUrl + 'sitemap.xml') return new Response(failure === 'sitemap' ? '<urlset>' : sitemap);
+    const p = pages.find(p => p.properties.url === url)?.properties;
+    if (!p || opts.redirect !== 'manual') {
+      unexpected.push(url);
+      throw new Error('不应请求该地址');
+    }
+    if (failure === 'offline') throw new Error('断网');
+    if (p.path.endsWith('/example-0/')) {
+      const location = failure === 'unknown' ? '/not-registered/' : p.path.replace('-0/', '-1/');
+      return { url, status: 301, redirected: false, headers: new Headers({ location }) };
+    }
+    if (failure === 'missing' && p.id === 'page-zh-20') return { url, status: 404, redirected: false };
+    if (failure === 'unavailable' && p.id === 'page-zh-20') return { url, status: 503, redirected: false };
+    const issue = p.id === 'page-en-12' && failure;
+    const canonical = '<link rel="canonical" href="' + url + '">';
+    const en = p.path.replace(/^\/zh\//, '/');
+    const alternate = '<link rel="alternate" hreflang="en" href="' + en + '">' +
+      '<link rel="alternate" hreflang="zh-Hans" href="/zh' + en + '">';
+    return { url, status: 200, ok: true, redirected: false,
+      headers: new Headers({ 'content-type': issue === 'non-html' ? 'application/json' : 'text/html' }),
+      text: async () => '<html lang="' + p.locale + '">' +
+        (issue === 'hreflang' ? canonical : issue === 'canonical' ? alternate : canonical + alternate) + '</html>' };
+  };
+  const options = { gatewayUrl, token: 'fixture', siteUrl, fetcher, homeDir: f.home,
+    outputDir: join(f.home, 'pipeline-inputs'), websiteRepoDir: f.home, skipGsc: true, skipFunnel: true,
+    skipFeishuInquiries: true, skipIntentSignalSync: true, skipGscQueries: true, skipUrlInspection: true };
+  return { f, pages, pipeline, inputPath, siteUrl, options, unexpected, setFailure: kind => { failure = kind; } };
+}
+
+test('44 页私有快照重抓后签名，未证实 301 或网络故障时保留原文件和凭证并阻断强制构建', async t => {
+  const { f, pages, inputPath, siteUrl, options, unexpected, setFailure } = redirectFixture(t);
+  const publish = () => collectVerifiedInput(f.home, 'crawl',
+    () => verifySeoSnapshot('crawl', { ...options, inputPath }), { publish: true });
+  const collect = () => extractSeoGeoInputs({ ...options, ingestTsp: false, triggerPipelines: false });
+  const daily = await collect();
+  assert.equal(daily.siteCrawl.rowsEmitted, 44);
+  assert.equal(daily.siteCrawl.verifiedHttp301Count, 2);
+  assert.equal((await collect()).csvChanges.siteCrawl.changed, false);
+  const csv = readFileSync(inputPath, 'utf8');
+  assert.equal(csv.trimEnd().split('\n').length, 45);
+  assert.match(csv, /,redirectTargetPath\n/);
+  assert.match(csv, /^page-en-0,.*,,,301,.*?,\/example-1\/$/m);
+  assert.match(csv, /^page-zh-0,.*,,,301,.*?,\/zh\/example-1\/$/m);
+  assert.deepEqual((await publish()).coverage, { http200: 42, verifiedHttp301: 2 });
+  const prior = readFileSync(f.path, 'utf8');
+  const { payload, signature } = JSON.parse(prior);
+  assert.equal(payload.inputs[0].rows, 44);
+  assert.equal(payload.inputs[0].contentSha256, createHash('sha256').update(csv).digest('hex'));
+  const keys = [...Object.keys(payload), ...Object.keys(payload.inputs[0])].sort();
+  assert.ok(verify(null, Buffer.from(JSON.stringify(payload, keys)), f.publicKey, Buffer.from(signature, 'base64')));
+  writeFileSync(inputPath, csv.replace(',/example-1/\n', ',/example-2/\n'));
+  await assert.rejects(publish(), /不一致/);
+  writeFileSync(inputPath, csv);
+  for (const failure of ['unknown', 'offline', 'unavailable', 'sitemap', 'non-html', 'canonical', 'hreflang']) {
+    setFailure(failure);
+    const bad = await extractSeoGeoInputs({ ...options, forceTrigger: true });
+    assert.equal(bad.status, 'ok_with_warnings');
+    assert.equal(bad.csvChanges.siteCrawl.reason, 'crawl_incomplete');
+    assert.match(bad.siteCrawl.warning, /巡检不完整/);
+    assert.equal(bad.siteCrawl.rowsEmitted, 0);
+    assert.deepEqual(bad.tspPoints.httpLatencyMs, []);
+    assert.equal(bad.pipelineTrigger.status, 'no_change');
+    await assert.rejects(publish(), /巡检/);
+    assert.equal(readFileSync(f.path, 'utf8'), prior);
+    assert.equal(readFileSync(inputPath, 'utf8'), csv);
+  }
+  setFailure('offline');
+  const other = await extractSeoGeoInputs({ ...options, skipGsc: false, dryRun: true, forceTrigger: true,
+    gscConfigOverride: { siteUrl, gscProperty: 'sc-domain:mandonothing.com' },
+    gscTokenResolver: () => ({ ok: true, token: 'fixture' }) });
+  assert.deepEqual(other.pipelineTrigger.skipped, ['pipe-mdn-gsc-sync']);
+  assert.equal(other.gsc.status, 'measured');
+  assert.equal(other.gsc.rowsEmitted, pages.length);
+  assert.ok(other.tspPoints.gsc.length);
+  assert.deepEqual(other.tspPoints.httpLatencyMs, []);
+  assert.deepEqual(unexpected, []);
+});
+
+test('合格双语 301 试运行不签名、不改 CSV 和回执，也不捕获、构建或写时序', async t => {
+  const { f, inputPath, options, pages, unexpected } = redirectFixture(t);
+  await extractSeoGeoInputs({ ...options, triggerPipelines: false, ingestTsp: false });
+  const state = () => [inputPath, f.path].map(path => [statSync(path).ino, readFileSync(path)]);
+  const prior = state();
+  pages[10].properties.name = '仅供试运行的变更';
+  const calls = [];
+  const signing = t.mock.method(crypto, 'sign');
+  syncBuiltinESMExports();
+  try {
+    const result = await extractSeoGeoInputs({ ...options, forceTrigger: true, dryRun: true,
+      fetcher: async (url, opts) => {
+        if (url.startsWith(gatewayUrl) && !url.endsWith('/ontology/query')) calls.push(url);
+        return options.fetcher(url, opts);
+      } });
+    assert.equal(result.siteCrawl.http200Count, 42);
+    assert.equal(result.siteCrawl.verifiedHttp301Count, 2);
+    assert.equal(result.csvChanges.siteCrawl.reason, 'dry_run');
+    assert.equal(result.siteCrawl.rowsEmitted, 0);
+    assert.deepEqual(result.tspPoints.httpLatencyMs, []);
+    assert.deepEqual(result.pipelineTrigger.triggered, []);
+    assert.equal(signing.mock.callCount(), 0);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(state(), prior);
+  } finally {
+    signing.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('301 发布锁被占用时保留其他任务的锁、CSV 和回执，清除本轮暂存文件', async t => {
+  const { f, inputPath, options, pages, unexpected } = redirectFixture(t);
+  await extractSeoGeoInputs({ ...options, triggerPipelines: false, ingestTsp: false });
+  const lock = join(f.receipt, 'signer', '.crawl-publish.lock');
+  writeFileSync(lock, 'other-worker', { mode: 0o600, flag: 'wx' });
+  const state = () => [lock, inputPath, f.path].map(path => [statSync(path).ino, readFileSync(path)]);
+  const prior = state();
+  pages[10].properties.name = '发布冲突';
+  const result = await extractSeoGeoInputs({ ...options, forceTrigger: true });
+  assert.equal(result.csvChanges.siteCrawl.reason, 'crawl_verification_failed');
+  assert.deepEqual(result.tspPoints.httpLatencyMs, []);
+  assert.deepEqual(result.pipelineTrigger.triggered, []);
+  assert.deepEqual(state(), prior);
+  assert.deepEqual(readdirSync(options.outputDir), ['mdn_site_crawl.csv']);
+  assert.deepEqual(readdirSync(join(f.receipt, 'verified')), [f.binding.scheduleId + '.json']);
+  assert.deepEqual(unexpected, []);
+});
+
+test('回执已改名但 CSV 切换失败时恢复原签名，保留原 CSV 并释放本轮锁', async t => {
+  const { f, inputPath, options, pages, unexpected } = redirectFixture(t);
+  await extractSeoGeoInputs({ ...options, triggerPipelines: false, ingestTsp: false });
+  const prior = readFileSync(f.path);
+  const old = readFileSync(inputPath);
+  pages[10].properties.name = '模拟切换异常';
+  const original = fs.renameSync;
+  const events = [];
+  let signedDigest, candidateDigest;
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === f.path) events.push('receipt');
+    if (to === inputPath) {
+      events.push('csv');
+      signedDigest = JSON.parse(readFileSync(f.path)).payload.inputs[0].contentSha256;
+      candidateDigest = createHash('sha256').update(readFileSync(from)).digest('hex');
+      throw Object.assign(new Error('模拟磁盘写入异常'), { code: 'EIO' });
+    }
+    return original(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = await extractSeoGeoInputs({ ...options, forceTrigger: true });
+    assert.equal(result.csvChanges.siteCrawl.reason, 'crawl_verification_failed');
+    assert.deepEqual(result.pipelineTrigger.triggered, []);
+    assert.deepEqual(result.tspPoints.httpLatencyMs, []);
+  } finally {
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(events, ['receipt', 'csv', 'receipt']);
+  assert.equal(signedDigest, candidateDigest);
+  assert.notEqual(signedDigest, JSON.parse(prior).payload.inputs[0].contentSha256);
+  assert.deepEqual(readFileSync(inputPath), old);
+  assert.deepEqual(readFileSync(f.path), prior);
+  assert.equal(existsSync(join(f.receipt, 'signer', '.crawl-publish.lock')), false);
+  assert.deepEqual(readdirSync(options.outputDir), ['mdn_site_crawl.csv']);
+  assert.deepEqual(unexpected, []);
+});
+
+test('301 与直连 404 混批拒签，不覆盖任何正式输入或凭证', async t => {
+  const { f, inputPath, options, setFailure } = redirectFixture(t);
+  const daily = await extractSeoGeoInputs({ ...options, triggerPipelines: false, ingestTsp: false });
+  assert.equal(daily.siteCrawl.rowsEmitted, 44);
+  const old = readFileSync(inputPath);
+  const prior = readFileSync(f.path);
+  setFailure('missing');
+  const rejected = await extractSeoGeoInputs({ ...options, forceTrigger: true });
+  assert.equal(rejected.csvChanges.siteCrawl.reason, 'CRAWL_HTTP_404');
+  assert.deepEqual(rejected.siteCrawl.missingPaths, ['/zh/example-20/']);
+  assert.match(rejected.siteCrawl.warning, /404/);
+  assert.deepEqual(rejected.tspPoints.httpLatencyMs, []);
+  assert.equal(rejected.pipelineTrigger.status, 'no_change');
+  await assert.rejects(verifySeoSnapshot('crawl', { ...options, inputPath, allowVerifiedHttp404: true }), /页面不存在/);
+  assert.deepEqual(readFileSync(inputPath), old);
+  assert.deepEqual(readFileSync(f.path), prior);
+});
+
+test('仅在暂存区核验新内容，关闭触发和强制触发均不能跳过重抓、签名和前像检查', async t => {
+  const { f, options, pages, inputPath, setFailure } = redirectFixture(t);
+  const collect = extra => extractSeoGeoInputs({ ...options, triggerPipelines: false, ingestTsp: false, ...extra });
+  await collect();
+  const old = readFileSync(inputPath, 'utf8');
+  const prior = readFileSync(f.path);
+  const before = statSync(inputPath).ino;
+  pages[10].properties.name = '候选内容';
+  const staged = () => readdirSync(options.outputDir).filter(name => name.startsWith('.registered-crawl-'));
+  for (const issue of ['offline', 'missing', 'candidate', 'key', 'race']) {
+    setFailure(null);
+    const checks = [];
+    const failed = await collect({ forceTrigger: true, triggerPipelines: issue !== 'offline', fetcher: async (url, opts) => {
+      if (url.endsWith('/health?strict=1') && !checks.length) {
+        const path = join(options.outputDir, staged()[0], 'candidate.csv');
+        checks.push({ csv: readFileSync(inputPath, 'utf8'), receipt: readFileSync(f.path),
+          candidate: readFileSync(path, 'utf8'), mode: statSync(path).mode & 0o777 });
+        if (issue === 'offline' || issue === 'missing') setFailure(issue);
+        if (issue === 'candidate') writeFileSync(path, 'id\nchanged\n');
+        if (issue === 'key') chmodSync(join(f.receipt, 'signer', 'collector.pem'), 0o644);
+        if (issue === 'race') {
+          writeFileSync(inputPath + '.other', old);
+          renameSync(inputPath + '.other', inputPath);
+        }
+      }
+      return options.fetcher(url, opts);
+    } });
+    assert.equal(checks.length, 1);
+    assert.equal(checks[0].csv, old);
+    assert.equal(checks[0].mode, 0o600);
+    assert.deepEqual(checks[0].receipt, prior);
+    assert.match(checks[0].candidate, /候选内容/);
+    assert.equal(failed.csvChanges.siteCrawl.skipped, true);
+    assert.equal(failed.csvChanges.siteCrawl.reason, issue === 'missing' ? 'CRAWL_HTTP_404' : 'crawl_verification_failed');
+    assert.equal(failed.siteCrawl.rowsEmitted, 0);
+    assert.deepEqual(failed.tspPoints.httpLatencyMs, []);
+    assert.deepEqual(failed.pipelineTrigger.triggered, []);
+    assert.equal(readFileSync(inputPath, 'utf8'), old);
+    if (issue !== 'race') assert.equal(statSync(inputPath).ino, before);
+    assert.deepEqual(readFileSync(f.path), prior);
+    assert.deepEqual(staged(), []);
+    if (issue === 'key') chmodSync(join(f.receipt, 'signer', 'collector.pem'), 0o600);
+  }
+  const retried = await collect();
+  assert.equal(retried.csvChanges.siteCrawl.changed, true);
+  assert.match(readFileSync(inputPath, 'utf8'), /候选内容/);
+  assert.equal(statSync(inputPath).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).payload.inputs[0].contentSha256,
+    createHash('sha256').update(readFileSync(inputPath)).digest('hex'));
+  assert.deepEqual(staged(), []);
+});
+
+test('登记目标尚未核实直接 200 时明确要求独立观测，不签发候选快照', async t => {
+  const { f, pages, inputPath, options } = redirectFixture(t);
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  for (const status of [undefined, 404]) {
+    pages[1].properties.httpStatus = status;
+    const result = await extractSeoGeoInputs({ ...options, forceTrigger: true });
+    assert.equal(result.siteCrawl.unverifiedPages[0].reason, 'TARGET_PRIOR_OBSERVATION_REQUIRED');
+    await assert.rejects(verifySeoSnapshot('crawl', { ...options, inputPath }),
+      e => companyFailureCode(e) === 'TARGET_PRIOR_OBSERVATION_REQUIRED');
+    assert.equal(existsSync(f.path), false);
+    assert.equal(existsSync(inputPath), false);
+  }
+});
+
+test('即时 301 构建只消费签名约束的同一份不可变快照，捕获失败保留已签数据并可安全重试', async t => {
+  const { f, pages, pipeline, options, inputPath, setFailure, siteUrl } = redirectFixture(t);
+  const { binding, manifest } = f;
+  const snapshot = { id: randomUUID(), connectionId: binding.connectionId, connectionName: binding.connection,
+    ontology: manifest.ontology, owner: manifest.owner, rowCount: 44, completeInput: true, schema: { format: 'csv' } };
+  const gsc = { name: 'pipe-mdn-gsc-sync', id: randomUUID(), definition: { inputs: [] } };
+  let events, requests, series, receiptAtRun;
+  const run = async ({ plan = {}, snap = {}, issue, other = false, homeDir = f.home, forceTrigger = true } = {}) => {
+    events = []; requests = []; series = []; receiptAtRun = undefined;
+    setFailure(null);
+    return extractSeoGeoInputs({ ...options, homeDir, forceTrigger,
+      skipGsc: !other, gscConfigOverride: { siteUrl, gscProperty: 'sc-domain:mandonothing.com' },
+      gscTokenResolver: () => ({ ok: true, token: 'fixture' }),
+      fetcher: async (url, opts) => {
+        if (url === gatewayUrl + '/health?strict=1') {
+          const after = events.includes('health');
+          events.push('health');
+          if (issue === 'refetch') setFailure('unknown');
+          const changed = (issue === 'release' && after) || (issue === 'late-release' && events.includes('capture'));
+          return Response.json({ status: 'ok', ontologyRelease: changed ? 'changed' : manifest.release });
+        }
+        if (url.endsWith('sitemap.xml')) events.push('sitemap');
+        if (!url.startsWith(gatewayUrl + '/ontology/services/')) return options.fetcher(url, opts);
+        const body = JSON.parse(opts.body);
+        if (url.endsWith('list_pipelines')) {
+          const changed = issue === 'plan-switch' && events.includes('list');
+          events.push('list');
+          return Response.json({ items: [{ ...pipeline, ...plan, ...(changed ? { id: randomUUID() } : {}) }, gsc] });
+        }
+        if (url.endsWith('capture_input_snapshot')) {
+          events.push('capture');
+          const snapshotDigest = createHash('sha256').update(readFileSync(inputPath)).digest('hex');
+          if (issue === 'file') writeFileSync(inputPath, 'id\nchanged\n');
+          if (JSON.parse(readFileSync(f.path, 'utf8')).payload.inputs[0].contentSha256 === snapshotDigest)
+            events.push('signed');
+          return Response.json({ ...snapshot, snapshotDigest, ...snap });
+        }
+        if (url.endsWith('run_pipeline')) {
+          events.push('run');
+          requests.push(body);
+          if (body.pipelineId === pipeline.id && existsSync(f.path)) receiptAtRun = readFileSync(f.path, 'utf8');
+          return Response.json({ id: randomUUID(), state: 'succeeded' });
+        }
+        if (url.endsWith('ingest_time_series')) {
+          series.push(body.seriesId);
+          return Response.json({ status: 'ok' });
+        }
+        throw new Error('未预期的服务');
+      } });
+  };
+  const ok = await run();
+  assert.deepEqual(events, ['sitemap', 'health', 'sitemap', 'list', 'health', 'list', 'capture', 'signed', 'health', 'run']);
+  assert.deepEqual(requests, [{ pipelineId: pipeline.id, mode: 'full', inputSnapshots: { crawl: snapshot.id } }]);
+  assert.equal(series.length, 44);
+  assert.equal(JSON.parse(receiptAtRun).payload.inputs[0].contentSha256, ok.csvChanges.siteCrawl.sha256);
+  const prior = receiptAtRun;
+  for (const mismatch of [
+    { plan: { version: '1.1.0' } }, { plan: { id: randomUUID() } }, { plan: { definitionDigest: 'c'.repeat(64) } },
+    { plan: { owner: 'other' } }, { plan: { ontology: 'PersonalLife' } }, { plan: { definition: { inputs: [] } } },
+    { issue: 'release' }, { issue: 'refetch' }, { homeDir: temp(t) },
+  ]) {
+    const bad = await run(mismatch);
+    assert.equal(bad.status, 'ok_with_warnings');
+    assert.equal(bad.csvChanges.siteCrawl.reason, 'crawl_verification_failed');
+    assert.deepEqual(requests, []);
+    assert.deepEqual(series, []);
+    assert.equal(readFileSync(f.path, 'utf8'), prior);
+  }
+  for (const mismatch of [
+    { snap: { connectionId: randomUUID() } }, { snap: { connectionName: 'other' } }, { snap: { owner: 'other' } },
+    { snap: { snapshotDigest: 'd'.repeat(64) } }, { snap: { completeInput: false } }, { snap: { rowCount: 43 } },
+    { snap: { schema: { format: 'json' } } }, { issue: 'plan-switch' }, { issue: 'late-release' }, { issue: 'file' },
+  ]) {
+    const bad = await run(mismatch);
+    assert.equal(bad.status, 'ok_with_warnings');
+    assert.equal(bad.pipelineTrigger.errors[0].stage, 'verify_input_snapshot');
+    assert.deepEqual(requests, []);
+    assert.deepEqual(series, []);
+    assert.match(bad.siteCrawl.warning, /--force-trigger/);
+  }
+  pages[1].properties.name = '内容变更后捕获失败';
+  const failed = await run({ other: true, snap: { rowCount: 0 }, forceTrigger: false });
+  assert.deepEqual(requests.map(body => body.pipelineId), [gsc.id]);
+  assert.ok(series.length && series.every(id => id.includes(':gsc_')));
+  assert.equal(failed.csvChanges.siteCrawl.changed, true);
+  assert.equal(JSON.parse(readFileSync(f.path, 'utf8')).payload.inputs[0].contentSha256,
+    createHash('sha256').update(readFileSync(inputPath)).digest('hex'));
+  const retry = await run();
+  assert.equal(retry.csvChanges.siteCrawl.changed, false);
+  assert.equal(requests.length, 1);
+  assert.equal(series.length, 44);
+});
+
+test('仅有直连 200 和 404 的日常巡检沿用 1.1，严格验签仍默认拒绝 404', async t => {
+  const { options, inputPath, f } = redirectFixture(t);
+  const calls = [];
+  const fetcher = async (url, opts) => {
+    if (url.endsWith('/example-0/')) return { url, status: 404, redirected: false };
+    if (!url.includes('/ontology/services/')) return options.fetcher(url, opts);
+    calls.push(url.split('/').at(-1));
+    if (url.endsWith('list_pipelines')) return Response.json({ items: [{ name: f.binding.pipeline,
+      id: f.binding.pipelineId, version: '1.1.0', definition: { inputs: [{ alias: 'crawl', connectionName: f.binding.connection }] } }] });
+    return Response.json({ id: randomUUID() });
+  };
+  const result = await extractSeoGeoInputs({ ...options, fetcher, ingestTsp: false });
+  assert.equal(result.siteCrawl.rowsEmitted, 44);
+  assert.equal(result.pipelineTrigger.status, 'ok');
+  assert.deepEqual(calls, ['list_pipelines', 'capture_input_snapshot', 'run_pipeline']);
+  assert.equal(existsSync(f.path), false);
+  await assert.rejects(verifySeoSnapshot('crawl', { ...options, fetcher, inputPath }), /页面不存在/);
+  const signed = await verifySeoSnapshot('crawl', { ...options, fetcher, inputPath, allowVerifiedHttp404: true });
+  assert.deepEqual(signed.coverage, { http200: 42, verifiedHttp404: 2 });
 });
 
 test('空漏斗须确认 Bitable 完整分页，拒绝降级与关联读取失败', async () => {
@@ -525,6 +925,7 @@ test('ASCII 组织别名遵循词边界（CryptoCurrency 不误命中 TOC）且�
     version: 1, allowEmptyArtifactQuarantine: true,
     adjudications: { 'tok-multi': { decision: 'assign_organization', organizationId: 'org-sa', reason: '人工核实归属南非项目' } },
   }), { mode: 0o644 });
+  chmodSync(adjPath, 0o644);
   await assert.rejects(
     verifyAuxSnapshot('minutes', { homeDir: tmpHome, gatewayUrl, token: 'test', fetchImpl, runCommand, now: new Date('2026-12-22T01:00:00Z') }),
     err => companyFailureCode(err) === 'MINUTES_ADJUDICATION_INVALID',

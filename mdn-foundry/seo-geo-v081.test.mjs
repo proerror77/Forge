@@ -52,6 +52,10 @@ import {
 // Deliverable 2: Batched-Deploy Ancestor SHA Compliance Fix
 // ---------------------------------------------------------------------------
 
+function directHtml(url, body) {
+  return Object.defineProperty(new Response(body, { headers: { 'content-type': 'text/html' } }), 'url', { value: url });
+}
+
 test('Deliverable 2: direct single-PR match clears release_drift', () => {
   const drift = evaluateGrowthReleaseDrift({
     hyp: {
@@ -1521,11 +1525,11 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
       return new Response(`<urlset><url><loc>${pageHome}</loc></url><url><loc>${pageAbout}</loc></url></urlset>`);
     }
     if (s === pageHome) {
-      return new Response(`<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
+      return directHtml(s, `<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
     }
     if (s === pageAbout) {
       const canonHref = aboutCanonicalOk ? pageAbout : 'https://www.mandonothing.com/wrong-canonical/';
-      return new Response(`<html><head><title>About</title><link rel="canonical" href="${canonHref}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
+      return directHtml(s, `<html><head><title>About</title><link rel="canonical" href="${canonHref}"/><link rel="alternate" hreflang="en" href="${pageAbout}"/></head></html>`);
     }
     if (s.includes('/searchAnalytics/query')) {
       const body = JSON.parse(init.body);
@@ -1669,9 +1673,10 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     assert.equal(statSync(join(outDir, f)).mtimeMs, pinned.getTime());
   }
 
-  // Run 2c: Genuine crawl semantic change (canonicalOk flips to false) -> ONLY mdn_site_crawl.csv updates & triggers pipe-mdn-site-crawl
+  // 登记巡检的原生核验拒绝 canonical 错误。只保留诊断，其他数据源继续更新。
   aboutCanonicalOk = false;
   pipelineRunCalls.length = 0;
+  tspIngestedCalls.length = 0;
   const r2c = await extractSeoGeoInputs({
     outputDir: outDir,
     statusFile,
@@ -1683,10 +1688,19 @@ test('Wave 2 Track A E2E: SEO/GEO ingests real http_latency_ms & gsc_* TSP point
     fetcher: hybridFetcher,
     now: new Date(fixedNow.getTime() + 180_000),
   });
-  assert.equal(r2c.csvChanges.siteCrawl.changed, true);
+  assert.equal(r2c.csvChanges.siteCrawl.changed, false);
+  assert.equal(r2c.csvChanges.siteCrawl.preserved, true);
+  assert.equal(readFileSync(join(outDir, 'mdn_site_crawl.csv'), 'utf8'), beforeSkipContents['mdn_site_crawl.csv']);
+  assert.equal(statSync(join(outDir, 'mdn_site_crawl.csv')).mtimeMs, pinned.getTime());
+  assert.deepEqual(r2c.siteCrawl.unverifiedPages, [
+    { path: '/about/', httpStatus: 200, reason: 'SEO_TAG_MISMATCH', canonicalOk: false, hreflangOk: true },
+  ]);
+  assert.equal(tspIngestedCalls.length, 4);
+  assert.ok(tspIngestedCalls.every(c => c.seriesId.includes(':gsc_')));
   assert.equal(r2c.csvChanges.gscSync.changed, false);
   assert.equal(r2c.csvChanges.crmFunnelLink.changed, false);
-  assert.deepEqual(r2c.pipelineTrigger.triggered.map((x) => x.name), ['pipe-mdn-site-crawl']);
+  assert.deepEqual(r2c.pipelineTrigger.triggered, []);
+  assert.deepEqual(pipelineRunCalls, []);
   aboutCanonicalOk = true;
 
   // Run 3: GSC OAuth failure -> ZERO GSC TSP points posted (only real crawl http_latency_ms!)
@@ -2361,10 +2375,10 @@ test('Item #176 Phase 1 E2E: real dual loopback HTTP (Gateway + Feishu OpenAPI) 
       return new Response(`<urlset><url><loc>${pageHome}</loc></url><url><loc>${pageOnt}</loc></url></urlset>`);
     }
     if (s === pageHome) {
-      return new Response(`<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
+      return directHtml(s, `<html><head><title>MDN</title><link rel="canonical" href="${pageHome}"/><link rel="alternate" hreflang="en" href="${pageHome}"/></head></html>`);
     }
     if (s === pageOnt) {
-      return new Response(`<html><head><title>Ontology</title><link rel="canonical" href="${pageOnt}"/><link rel="alternate" hreflang="en" href="${pageOnt}"/></head></html>`);
+      return directHtml(s, `<html><head><title>Ontology</title><link rel="canonical" href="${pageOnt}"/><link rel="alternate" hreflang="en" href="${pageOnt}"/></head></html>`);
     }
     if (s.includes('/searchAnalytics/query')) {
       const body = JSON.parse(init.body);

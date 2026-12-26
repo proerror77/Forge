@@ -52,6 +52,7 @@ const reasons = new Map([
   ['个人日程隔离表核验失败', 'SCHEDULE_DENY_LIST_FAILED'],
   ['历史日程未获原始来源核实', 'SCHEDULE_HISTORY_UNVERIFIED'],
   ['站点巡检不完整', 'CRAWL_INCOMPLETE'],
+  ['TARGET_PRIOR_OBSERVATION_REQUIRED', 'TARGET_PRIOR_OBSERVATION_REQUIRED'],
   ['站点巡检地图不完整', 'CRAWL_SITEMAP_INCOMPLETE'],
   ['站点巡检页面不存在', 'CRAWL_HTTP_404'],
   ['未核实站点登记范围', 'SITE_REGISTRY_UNVERIFIED'],

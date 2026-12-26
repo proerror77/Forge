@@ -258,6 +258,11 @@ function selectLatestPipeline(items, name) {
   })[0];
 }
 
+export async function resolveFoundryPipeline({ gatewayUrl, token, name, fetcher, timeoutMs }) {
+  const list = await postFoundryService({ gatewayUrl, token, serviceName: 'list_pipelines', body: {}, fetcher, timeoutMs });
+  return selectLatestPipeline(list?.items ?? list, name);
+}
+
 async function readResponseData(res) {
   if (typeof res.text === 'function') {
     const text = await res.text();
@@ -328,6 +333,7 @@ export async function triggerFoundryPipelines({
   dryRun = false,
   mode = 'full',
   observedAt,
+  beforeRun,
 } = {}) {
   const orderedNames = [];
   const seen = new Set();
@@ -413,6 +419,7 @@ export async function triggerFoundryPipelines({
     let currentStage = 'capture_input_snapshot';
     try {
       const inputDefs = Array.isArray(pipeline.definition?.inputs) ? pipeline.definition.inputs : [];
+      const captured = [];
       const runBody = {
         pipelineId: pipeline.id,
         mode,
@@ -440,10 +447,16 @@ export async function triggerFoundryPipelines({
             throw new Error(`capture_input_snapshot returned no snapshot id for ${inp.connectionName}`);
           }
           inputSnapshots[inp.alias] = snap.id;
+          captured.push(snap);
         }
         runBody.inputSnapshots = inputSnapshots;
       }
 
+      // 使用即将提交的同一批不可变快照。核验失败只阻断该管道，不重新捕获或改选其他版本。
+      if (beforeRun) {
+        currentStage = 'verify_input_snapshot';
+        await beforeRun({ pipeline, captured });
+      }
       currentStage = 'run_pipeline';
       const build = await postFoundryService({
         gatewayUrl,

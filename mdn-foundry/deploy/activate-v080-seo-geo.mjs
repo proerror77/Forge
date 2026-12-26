@@ -504,6 +504,17 @@ export function registeredCrawlPipeline() {
   return { name, targetDatasource, version: '1.1.0', definition };
 }
 
+// 目标路径只进入原生核验函数。写入对象的字段、旧版本和既有调度均保持不变。
+export function registeredRedirectCrawlPipeline() {
+  const pipeline = registeredCrawlPipeline();
+  pipeline.version = '1.2.0';
+  pipeline.definition.steps.find(step => step.id === 'verify_registered_observation')
+    .inputFields.push('redirectTargetPath');
+  pipeline.definition.expectations.find(check => check.name === 'webpage_verified_response')
+    .values.push(301);
+  return pipeline;
+}
+
 // Separate immutable successor for pipe-mdn-gsc-sync: preserves strict /hyperframes/*
 // and unregistered URL quarantine while allowing registered retired pages (inSitemap=false)
 // to record GSC observations without triggering false quarantine spikes.
