@@ -1432,6 +1432,8 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'sync-crm-state.mjs'), runtimeSyncDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'submit-sales-signal.mjs'), runtimeSubmitSalesSignalDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), runtimeSalesLookupDst);
+  await copyFile(join(mdnFoundryDir, 'sync', 'comm-archive-suppression.mjs'), join(runtimeSyncDir, 'comm-archive-suppression.mjs'));
+  await chmod(join(runtimeSyncDir, 'comm-archive-suppression.mjs'), 0o600);
   await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'unified-channel-bus.mjs'), runtimeUnifiedBusDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);

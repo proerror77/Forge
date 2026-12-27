@@ -24,6 +24,7 @@ import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { loadArchiveSuppression } from './comm-archive-suppression.mjs';
 import { collectAndIngest, loadTriageOverrides, makePeerFingerprint, readIntakePage } from './collect-comm-intake.mjs';
 import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
@@ -84,6 +85,7 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
     }, budget);
     if (status !== 200) throw new Error(`Query ${type} failed: HTTP ${status}`);
     if (!Array.isArray(data.items)) throw new Error(`Query ${type} returned no items array`);
+    if (data.truncated === true) throw new Error(`Query ${type} truncated`);
     const batch = data.items;
     items.push(...batch);
     const next = data.nextCursor ?? data.cursor;
@@ -242,10 +244,10 @@ export async function extractPipelineInputs(opts = {}) {
     collectAndIngestFn = collectAndIngest,
   } = opts;
   const homeDir = resolve(opts.homeDir ?? resolveDefaultHome());
+  const archive = loadArchiveSuppression(homeDir);
   const outputDir = resolve(opts.outputDir ?? resolveDefaultOutputDir(homeDir));
   const gatewayUrl = (opts.gatewayUrl ?? resolveDefaultGatewayUrl()).replace(/\/+$/, '');
   const token = loadOperatorToken({ token: opts.token, homeDir });
-  mkdirSync(outputDir, { recursive: true });
 
   // 1. Export CRM Organizations & Persons for the D1 writeback (strictly read-only query; CRM objects only)
   // Avoid scheduling the large intake scan alongside two CRM scans on the same gateway.
@@ -253,21 +255,22 @@ export async function extractPipelineInputs(opts = {}) {
     queryAllObjects(gatewayUrl, token, 'Organization', fetcher),
     queryAllObjects(gatewayUrl, token, 'Person', fetcher),
   ]);
-  const existingIntakes = await queryAllObjects(gatewayUrl, token, 'CommunicationIntake', fetcher);
+  const current = await queryAllObjects(gatewayUrl, token, 'CommunicationIntake', fetcher);
+  const existingIntakes = current.filter(obj => !archive.existing(obj));
+  archive.assertCurrent();
 
   const orgRows = crmOrganizationRows(orgs).sort((a, b) => a.id.localeCompare(b.id));
   const orgCsvPath = join(outputDir, 'crm_organizations.csv');
-  const orgWrite = writeCsvIfChanged(orgCsvPath, orgHeaders, orgRows);
 
   const personRows = crmPersonRows(persons).sort((a, b) => a.id.localeCompare(b.id));
   const personCsvPath = join(outputDir, 'crm_persons.csv');
-  const personWrite = writeCsvIfChanged(personCsvPath, personHeaders, personRows);
 
   // 2. Capture live 4-channel communications in strict dry-run mode (ZERO Ontology writes)
   let captureReport = null;
   if (!crmOnly) {
     captureReport = await collectAndIngestFn({
       mode: 'dry-run',
+      homeDir,
       gatewayUrl,
       gatewayExplicit: true,
       token,
@@ -351,6 +354,7 @@ export async function extractPipelineInputs(opts = {}) {
   for (const planned of captureReport?.plannedPayloads ?? []) {
     const inp = planned.input;
     if (!inp || !inp.channel || !inp.sourceId || !inp.projectKey) continue;
+    if (archive.planned(inp)) continue;
     const sourceKey = `${inp.channel}::${inp.sourceId}`;
     if (seenSourceKeys.has(sourceKey)) continue; // already tracked under any projectKey/id
     const id = 'comm-in-' + salesKey([inp.channel, inp.sourceId, inp.projectKey]);
@@ -414,6 +418,11 @@ export async function extractPipelineInputs(opts = {}) {
     (a, b) => String(b.occurredAt).localeCompare(String(a.occurredAt)) || String(a.id).localeCompare(String(b.id)),
   );
   const commCsvPath = join(outputDir, 'comm_intake.csv');
+  // 全部来源核对完成后再发布，冲突时三份上次快照均保持原样。
+  archive.assertCurrent();
+  mkdirSync(outputDir, { recursive: true });
+  const orgWrite = writeCsvIfChanged(orgCsvPath, orgHeaders, orgRows);
+  const personWrite = writeCsvIfChanged(personCsvPath, personHeaders, personRows);
   const commWrite = writeCsvIfChanged(commCsvPath, commHeaders, commRows);
 
   // 4. Immediately trigger changed Foundry D1 pipelines in strict dependency order
@@ -427,7 +436,10 @@ export async function extractPipelineInputs(opts = {}) {
         gatewayUrl,
         token,
         pipelineNames: pipelinesToTrigger,
-        fetcher,
+        fetcher: (...args) => {
+          archive.assertCurrent();
+          return fetcher(...args);
+        },
         timeoutMs: pipelineTimeoutMs ?? (pipelinesToTrigger.includes('comm-intake-pipeline')
           ? INTAKE_PIPELINE_TIMEOUT_MS : CRM_PIPELINE_TIMEOUT_MS),
         dryRun,
@@ -440,6 +452,7 @@ export async function extractPipelineInputs(opts = {}) {
         errors: [],
       };
 
+  archive.assertCurrent();
   // Foundry 允许部分行被隔离的构建成功。保留原始构建回执，同时让定时采集报告失败。
   const intake = pipelineTrigger.triggered.find(entry => entry.name === 'comm-intake-pipeline');
   if (intake?.quarantinedRows > 0 && !pipelineTrigger.errors.some(error => error.pipeline === intake.name)) {
