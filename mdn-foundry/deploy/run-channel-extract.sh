@@ -161,6 +161,10 @@ if (( NOW_EPOCH - LAST_EPOCH >= 10800 )); then
     if ! run_step "extract_aux_pipeline_inputs" \
       "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs"; then
       AUX_OK=0
+    elif [[ -f "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs" || -e "$MDN_COMPANY_HOME/pipeline-receipts/signer/bindings.json" ]]; then
+      # 核验失败纳入本次汇总，不改变已成功的辅助采集节流或阻断后续工作。
+      run_step "verify_aux_receipts" \
+        "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs" || true
     fi
   fi
   if (( AUX_OK == 1 )); then

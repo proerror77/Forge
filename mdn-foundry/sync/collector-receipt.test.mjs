@@ -1192,3 +1192,134 @@ test('妙记内容核实一致后保留本体 Action 维护的 meetingFollowThro
   await assert.rejects(makeRead(baseEv('proposed'), '合成科技改期到下月'), /历史纪要未获原始来源核实/);
   await assert.rejects(makeRead(baseEv('invalid_state')), /历史纪要未获原始来源核实/);
 });
+
+test('日程只认成功 user 首页面的精确空对象，并要求整窗和分段独立吻合', async () => {
+  const now = new Date('2026-12-22T02:00:00.000Z');
+  const events = [1, 2, 3, 15].map(day => {
+    const start = now.getTime() / 1000 + (day - 7) * 86400 + 3600;
+    return { event_id: 'ev-' + day, summary: '项目会', organizer_calendar_id: 'cal-a',
+      start_time: { timestamp: String(start) }, end_time: { timestamp: String(start + 900) } };
+  });
+  const list = items => ({ ok: true, identity: 'user', data: { items } });
+  const empty = { ok: true, identity: 'user', data: {} };
+  const verify = pages => verifyAuxSnapshot('schedules', {
+    gatewayUrl, token: 'test', now, fetchImpl: mock([]), personalDenyIds: new Set(),
+    runCommand: async () => ({ ok: true, stdout: JSON.stringify(pages.shift()) }),
+  });
+  const good = [list(events), list(events.slice(0, 3)), empty, list(events.slice(3))];
+  assert.equal((await verify([...good])).rows, 4);
+  assert.equal((await verify([list([]), empty, empty, list([])])).confirmedEmpty, true);
+  await assert.rejects(verify(Array(4).fill(empty)), /日程列表读取失败|日程分页不完整/);
+  await assert.rejects(verify(good.with(1, empty)), /日程分页不完整/);
+  await assert.rejects(verify([{ ...empty, data: { items: events, has_more: true, page_token: 'p2' } }, empty]),
+    /日程列表读取失败|日程分页不完整/);
+  for (const invalid of [
+    { ok: true, data: {} }, { ...empty, identity: 'bot' }, { ...empty, ok: false },
+    { ...empty, error: 'invalid' }, { ...empty, code: 1 }, { ...empty, has_more: true },
+    { ...empty, data: null }, { ...empty, data: [] }, { ...empty, data: { has_more: false } },
+    { ...empty, data: { page_token: 'p' } }, { ...empty, data: undefined },
+    { ...list([]), identity: 'bot' }, { ...list([]), error: 'invalid' }, { ...list([]), has_more: true },
+    { ...list([]), data: { items: [], hasMore: true } }, { ...list([]), data: { items: [], error: 'failed' } },
+  ]) await assert.rejects(verify(good.with(2, invalid)), /日程列表读取失败|日程分页不完整/);
+});
+
+test('公司对象和关联拒绝截断、越域、分页冲突与数量漂移，允许有完整下一页的结果', async () => {
+  const read = fetchImpl => verifyAuxSnapshot('schedules', { gatewayUrl, token: 'test', fetchImpl,
+    personalDenyIds: new Set(), runCommand: async () => ({ ok: true, stdout: '{"data":{"items":[]}}' }) });
+  for (const bad of [{ partial: true }, { truncated: true }, { error: 'failed' }, { ok: false },
+    { complete: false }, { ontology: 'PersonalLife' }, { total: 1 }, { hasMore: false, nextCursor: 'p' },
+    { nextCursor: 'p', cursor: 'q' }, { next_cursor: 'p' }, { meta: { partial: true } }, { meta: { nextCursor: 'unread' } },
+    { status: 'failed' }, { identity: 'tenant' }]) {
+    for (const link of [false, true]) {
+      await assert.rejects(read(async (_, { body }) => {
+        const { type, from } = JSON.parse(body).query;
+        if (link && type === 'Opportunity') return Response.json({ items: [row('Opportunity', 'opp-a')] });
+        return Response.json({ items: [], ...(link === Boolean(from) ? bad : {}) });
+      }));
+    }
+  }
+  const pages = total => async (_, { body }) => {
+    const { type, cursor } = JSON.parse(body).query;
+    if (type !== 'Organization') return Response.json({ items: [] });
+    return Response.json(cursor ? { items: [row('Organization', 'org-2')], total } :
+      { items: [org], total: 2, hasMore: true, nextCursor: 'p' });
+  };
+  assert.equal((await read(pages(2))).rows, 0);
+  await assert.rejects(read(pages(3)));
+});
+
+test('妙记 search/get/detail 逐层拒绝明确的身份、执行和完整性冲突，允许尾页有 page_token', async () => {
+  const read = (step, change) => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', fetchImpl: mock([]), runCommand: async (_, args) => {
+      const action = args[1];
+      const token = args.includes('--page-token') ? 'b' : 'a';
+      const data = action === '+search'
+        ? { has_more: token === 'a', items: [{ token }], page_token: token === 'a' ? 'second' : 'tail' }
+        : action === 'minutes' ? { minute: { token: args[args.indexOf('--minute-token') + 1],
+          create_time: '1760000000000', status: 1, title: '项目' } }
+          : { minutes: [{ minute_token: args[args.indexOf('--minute-tokens') + 1], title: '项目',
+            artifacts: { summary: '讨论', todos: [] } }] };
+      const envelope = { ok: true, identity: 'user', data, meta: {}, _notice: 'fixture' };
+      const command = { ok: true };
+      if (action === step) change(envelope, command);
+      return { ...command, stdout: JSON.stringify(envelope) };
+    },
+  });
+  assert.equal((await read()).coverage.total, 2);
+  for (const step of ['+search', 'minutes', '+detail']) {
+    for (const change of [
+      v => { v.identity = 'tenant'; }, v => { v.status = 'failed'; }, v => { v.error = 'invalid'; }, v => { v.data.partial = true; },
+      v => { v.meta.truncated = true; }, v => { v.data.total = 5; }, v => { v.data.nextCursor = 'p'; },
+      (_, c) => { c.signal = 'SIGTERM'; }, (_, c) => { c.timedOut = true; }, (_, c) => { c.code = 1; },
+    ]) await assert.rejects(read(step, change));
+  }
+  await assert.rejects(read('+search', v => { v.data.next_page_token = 'wrong'; }));
+});
+
+test('日程整窗或任一独立分段出现截断和矛盾不签收', async () => {
+  const good = { ok: true, identity: 'user', data: { items: [] } };
+  for (const invalid of [{ ...good, partial: true }, { ...good, data: { items: [], total: 1 } },
+    { ...good, meta: { truncated: true } }, { ...good, data: { items: [], next_cursor: 'x' } }]) {
+    for (const index of [0, 2]) {
+      const pages = Array(4).fill(good).with(index, invalid);
+      await assert.rejects(verifyAuxSnapshot('schedules', { gatewayUrl, token: 'test', fetchImpl: mock([]),
+        personalDenyIds: new Set(), runCommand: async () => ({ ok: true, stdout: JSON.stringify(pages.shift()) }) }));
+    }
+  }
+});
+
+test('日程整窗和分段须核对实际观测，允许别名及同值跨段重叠，单窗跨页也不得重复', async () => {
+  const event = { calendarId: 'cal', eventId: 'a', title: '项目会', description: '方案', location: { name: '办公室', floor: 1 },
+    startTime: { datetime: '2026-12-22T10:00:00+08:00', timezone: 'Asia/Shanghai' },
+    endTime: { datetime: '2026-12-22T11:00:00+08:00', timezone: 'Asia/Shanghai' } };
+  const alias = { calendar_id: 'cal', event_id: 'a', summary: '项目会', description: '方案', location: { floor: 1, name: '办公室' },
+    start_time: { timezone: 'Asia/Shanghai', datetime: '2026-12-22T10:00:00+08:00' }, end: '2026-12-22T03:00:00Z' };
+  const read = (...pages) => verifyAuxSnapshot('schedules', {
+    gatewayUrl, token: 'test', now: new Date('2026-12-22T02:00:00Z'), fetchImpl: mock([]), personalDenyIds: new Set(),
+    runCommand: async () => {
+      const page = pages.shift() ?? [];
+      return { ok: true, stdout: JSON.stringify({ ok: true, identity: 'user', data: Array.isArray(page) ? { items: page } : page }) };
+    },
+  });
+  assert.equal((await read([event], [alias], [event])).rows, 1);
+  for (const change of [{ title: '私人' }, { title: '项目会延期' }, { description: '新方案' }, { status: 'cancelled' },
+    { location: { name: '会客厅' } }, { startTime: '2026-12-22T02:05:00Z' }, { endTime: '2026-12-22T03:05:00Z' }]) {
+    await assert.rejects(read([event], [{ ...event, ...change }]), /日程归属或观测冲突/);
+  }
+  const allDay = [{ ...event, startTime: { date: '2026-12-22' }, endTime: { date: '2026-12-23' } }];
+  assert.match((await read(allDay, allDay)).csv, /2026-12-22T09:00:00\+08:00/);
+  for (const change of [{ title: undefined }, { eventId: undefined }]) {
+    const invalid = [{ ...event, ...change }];
+    await assert.rejects(read(invalid, invalid), /日程身份缺失或重复/);
+  }
+  const page = { items: [event], has_more: true, page_token: 'next' };
+  for (const pages of [[[event, event], [event]], [[event], [event, alias]], [page, [event], [event]], [[event], page, [event]]]) {
+    await assert.rejects(read(...pages), /日程身份缺失或重复/);
+  }
+  for (const change of [{ startTime: { date: 'bad' } }, { startTime: { date: '2026-02-30' } },
+    { endTime: { datetime: '2026-12-22T25:00:00Z' } }, { startTime: { timestamp: 'NaN' } },
+    { endTime: event.startTime }, { startTime: '2026-12-23T02:00:00Z' }]) {
+    const invalid = [{ ...event, ...change }];
+    await assert.rejects(read(invalid, invalid), /日程来源不完整/);
+  }
+});
