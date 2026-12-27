@@ -7,17 +7,17 @@ import { join } from 'node:path';
 import { preparePersonalSync } from './sync-personal-life.mjs';
 import { clearPipelineCache, ingestViaPipeline, personalRowsCsv, PERSONAL_STREAM_PIPELINES } from './personal-pipeline-ingest.mjs';
 
-function fixture(t) {
+function fixture(t, key = 'evidences') {
   clearPipelineCache();
   const inputDir = mkdtempSync(join(tmpdir(), 'personal-receipts-'));
   t.after(() => rmSync(inputDir, { recursive: true, force: true }));
   const rows = ['a', 'b', 'c'].map(id => ({ id, title: '聚会', excerpt: '吃饭，聊天', dedupeKey: id, updatedAt: '2026-12-25T12:00:00Z' }));
-  const spec = PERSONAL_STREAM_PIPELINES.evidences;
+  const spec = PERSONAL_STREAM_PIPELINES[key];
   const path = join(inputDir, spec.file);
   const scope = { owner: 'test-owner', ontology: 'PersonalLife' };
   const pipeline = { ...scope, id: 'pipe', name: spec.pipelineName, version: '1.0.0', targetDatasource: spec.datasource,
     definition: { primaryInput: spec.alias } };
-  const snapshot = { ...scope, id: 'snap', connectionName: spec.connectionName, completeInput: true, schema: { format: 'csv' },
+  const snapshot = { ...scope, id: 'snap', connectionId: 'conn', connectionName: spec.connectionName, completeInput: true, schema: { format: 'csv' },
     rowCount: 3, snapshotDigest: createHash('sha256').update(personalRowsCsv(rows)).digest('hex') };
   const build = { ...scope, id: 'build', release: 'release', pipelineId: pipeline.id, mode: 'full', state: 'succeeded',
     inputSnapshotIds: [snapshot.id], inputRows: 3, emittedRows: 2, quarantinedRows: 1, droppedRows: 0, mergedRows: 0,
@@ -27,6 +27,8 @@ function fixture(t) {
   const status = { source: spec.datasource, release: build.release, state: 'applied', offset: '3', applied_offset: '3', appliedAt: '2026-12-25T12:01:00Z' };
   const readback = { visibility: { state: 'applied', appliedAt: status.appliedAt } };
   const calls = [];
+  const requests = [];
+  const runErrors = [];
   const polls = [];
   const replies = [];
   const service = async (name, input) => {
@@ -35,11 +37,19 @@ function fixture(t) {
       case 'list_pipelines': return { items: [pipeline] };
       case 'capture_input_snapshot': return snapshot;
       case 'list_input_snapshots': return { items: [snapshot] };
-      case 'preview_pipeline': return { sample: [] };
-      case 'run_pipeline': return build;
-      case 'get_pipeline_build':
+      case 'preview_pipeline':
+        assert.equal(Object.hasOwn(input, 'reuseScheduledBuild'), false);
+        return { sample: [] };
+      case 'run_pipeline':
+        requests.push(input);
+        if (runErrors.length) throw runErrors.shift();
+        return build;
+      case 'get_pipeline_build': {
         assert.deepEqual(input, { buildId: build.id });
-        return { ...build, ...readback };
+        const record = { ...build };
+        delete record.reusedInput;
+        return { ...record, ...readback };
+      }
       case 'index_status':
         polls.push(input.id);
         return { id: input.id, ...status, ...replies.shift() };
@@ -47,9 +57,87 @@ function fixture(t) {
       default: assert.fail('未知操作 ' + name);
     }
   };
-  const run = opts => ingestViaPipeline(service, 'evidences', rows, { inputDir, waitAppliedMs: 0, ...opts });
-  return { inputDir, rows, path, pipeline, snapshot, build, quarantine, status, calls, polls, replies, run, readback, service };
+  const run = opts => ingestViaPipeline(service, key, rows, { inputDir, waitAppliedMs: 0, ...opts });
+  return { inputDir, rows, path, pipeline, snapshot, build, quarantine, status, calls, requests, runErrors, polls, replies, run, readback, service };
 }
+
+function sharedFixture(t, key) {
+  const f = fixture(t, key);
+  f.build.inputSnapshotIds = ['original'];
+  f.build.reusedInput = { requestedSnapshotId: f.snapshot.id, sourceSnapshotId: 'original',
+    snapshotDigest: f.snapshot.snapshotDigest, connectionId: f.snapshot.connectionId };
+  f.quarantine[0].inputSnapshotId = 'original';
+  return f;
+}
+
+test('只有三个同步流请求复用，普通新构建仍严格对齐捕获的快照', async t => {
+  for (const key of ['contactIdentities', 'interactions', 'evidences', 'subsBillingEvidence']) {
+    const f = fixture(t, key);
+    assert.equal((await f.run()).snapshotId, f.snapshot.id);
+    assert.deepEqual(f.requests, [{ pipelineId: f.pipeline.id, mode: 'full',
+      inputSnapshots: { [f.pipeline.definition.primaryInput]: f.snapshot.id },
+      ...(key === 'subsBillingEvidence' ? {} : { reuseScheduledBuild: true }) }]);
+    assert.ok(!f.calls.includes('list_input_snapshots'));
+  }
+});
+
+test('复用时以原始构建的快照核对投影和隔离，仍报告本次捕获的快照', async t => {
+  for (const key of ['contactIdentities', 'interactions', 'evidences']) {
+    const f = sharedFixture(t, key);
+    const receipt = await f.run();
+    assert.equal(receipt.snapshotId, f.snapshot.id);
+    assert.equal(receipt.buildId, f.build.id);
+    assert.deepEqual(receipt.quarantinedIds, ['b']);
+    assert.deepEqual(f.calls, ['list_pipelines', 'capture_input_snapshot', 'run_pipeline',
+      'list_quarantined_rows', 'index_status', 'index_status', 'get_pipeline_build']);
+  }
+  await assert.rejects(sharedFixture(t, 'subsBillingEvidence').run(), /构建/);
+});
+
+test('复用证明缺项、错配、多余或伪装为本次快照时停止，不回退重跑', async t => {
+  for (const change of [
+    f => { delete f.build.reusedInput; },
+    ...[null, false, [], 'proof'].map(value => f => { f.build.reusedInput = value; }),
+    ...['requestedSnapshotId', 'sourceSnapshotId', 'connectionId', 'snapshotDigest'].flatMap(field => [
+      f => { delete f.build.reusedInput[field]; },
+      f => { f.build.reusedInput[field] = 'other'; },
+    ]),
+    f => { f.build.reusedInput.extra = true; },
+    f => { f.build.reusedInput = Object.assign(Object.create(f.build.reusedInput), { a: 1, b: 2, c: 3, d: 4 }); },
+    f => { f.snapshot.connectionId = f.build.reusedInput.connectionId = ''; },
+    f => { f.build.inputSnapshotIds[0] = f.build.reusedInput.sourceSnapshotId = ''; },
+    f => { f.build.inputSnapshotIds[0] = f.build.reusedInput.sourceSnapshotId = f.snapshot.id; },
+    f => { f.build.inputSnapshotIds.push('extra'); },
+  ]) {
+    const f = sharedFixture(t);
+    change(f);
+    await assert.rejects(f.run(), /构建/);
+    assert.deepEqual(f.calls, ['list_pipelines', 'capture_input_snapshot', 'run_pipeline']);
+  }
+});
+
+test('复用的隔离或回读快照错位、证明改写和服务错误均阻止后续读取', async t => {
+  for (const change of [
+    f => { f.quarantine[0].inputSnapshotId = f.snapshot.id; },
+    f => { f.quarantine[0].rawRow.row_json = '{}'; },
+    f => { f.readback.inputSnapshotIds = [f.snapshot.id]; },
+    f => { f.readback.reusedInput = { ...f.build.reusedInput, sourceSnapshotId: 'changed' }; },
+    f => { f.readback.visibility = { state: 'superseded' }; },
+    f => { f.runErrors.push(new Error('构建冲突')); },
+  ]) {
+    const f = sharedFixture(t);
+    change(f);
+    const read = async () => assert.fail('不得读取下游');
+    await assert.rejects(preparePersonalSync({
+      client: { service: f.service, evaluateFunction: read, queryAll: read },
+      opts: { apply: true, personalHomeDir: f.inputDir },
+      companyCtx: { orgNames: [] },
+      pipelineRows: { contactIdentities: [], interactions: [], evidences: f.rows },
+    }), /构建|隔离|投影/);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].reuseScheduledBuild, true);
+  }
+});
 
 test('逐笔确认写入并排除真实的单条隔离', async t => {
   const f = fixture(t);
@@ -181,17 +269,18 @@ test('全部索引已确认也须回读原构建，未进入投影时不允许�
   }
 });
 
-test('零产出只有全量隔离且构建确认无变更时才允许继续', async t => {
-  const f = fixture(t);
-  Object.assign(f.build, { emittedRows: 0, quarantinedRows: 3, indexTxIds: [] });
-  f.quarantine.splice(0, 1, ...f.rows.map((row, i) => ({
-    ...f.quarantine[0], id: 'q' + i, rowLocator: 'csv:line=' + (i + 2),
-    rawRow: { id: row.id, row_json: JSON.stringify(row) },
-  })));
-  await assert.rejects(f.run(), /构建|投影/);
-  f.readback.visibility = { state: 'no_change', appliedAt: null };
-  const result = await f.run();
-  assert.deepEqual(result.quarantinedIds, ['a', 'b', 'c']);
-  assert.deepEqual(f.polls, []);
-  assert.equal(f.calls.at(-1), 'get_pipeline_build');
+test('新建和复用时，零产出只有全量隔离且构建确认无变更才允许继续', async t => {
+  for (const f of [fixture(t), sharedFixture(t)]) {
+    Object.assign(f.build, { emittedRows: 0, quarantinedRows: 3, indexTxIds: [] });
+    f.quarantine.splice(0, 1, ...f.rows.map((row, i) => ({
+      ...f.quarantine[0], id: 'q' + i, rowLocator: 'csv:line=' + (i + 2),
+      rawRow: { id: row.id, row_json: JSON.stringify(row) },
+    })));
+    await assert.rejects(f.run(), /构建|投影/);
+    f.readback.visibility = { state: 'no_change', appliedAt: null };
+    const result = await f.run();
+    assert.deepEqual(result.quarantinedIds, ['a', 'b', 'c']);
+    assert.deepEqual(f.polls, []);
+    assert.equal(f.calls.at(-1), 'get_pipeline_build');
+  }
 });

@@ -129,13 +129,27 @@ async function findPipeline(service, name) {
 const validId = id => typeof id === 'string' && id !== '' && id === id.trim() && id === id.normalize('NFC');
 const sameScope = (record, pipeline) => record?.owner === pipeline.owner && record.ontology === pipeline.ontology;
 
-function checkBuild(build, snapshot, pipeline) {
+function checkBuild(build, snapshot, pipeline, reuseScheduledBuild = false) {
   if (build?.state !== 'succeeded') throw new Error('管道构建未成功');
   const { inputRows, emittedRows, mergedRows, droppedRows, quarantinedRows, indexTxIds } = build;
+  let sourceSnapshotId = snapshot.id;
+  // 只有主动请求复用的 run_pipeline 能证明两次捕获等价。后续回读必须直接匹配原始快照。
+  if (Object.hasOwn(build, 'reusedInput')) {
+    const proof = build.reusedInput;
+    const fields = ['requestedSnapshotId', 'sourceSnapshotId', 'snapshotDigest', 'connectionId'];
+    if (!reuseScheduledBuild || !proof || typeof proof !== 'object' || Array.isArray(proof) ||
+        Object.keys(proof).length !== fields.length || !fields.every(field => Object.hasOwn(proof, field)) ||
+        !validId(proof.sourceSnapshotId) || proof.sourceSnapshotId === snapshot.id ||
+        proof.requestedSnapshotId !== snapshot.id || proof.snapshotDigest !== snapshot.snapshotDigest ||
+        !validId(snapshot.connectionId) || proof.connectionId !== snapshot.connectionId) {
+      throw new Error('管道构建的复用证明与输入快照不一致');
+    }
+    sourceSnapshotId = proof.sourceSnapshotId;
+  }
   // 已按标识去重。合并或丢弃时仅凭计数无法证明哪些行可用于后续动作。
   if (!validId(build.id) || !validId(build.release) || !sameScope(build, pipeline) ||
       build.mode !== 'full' || build.pipelineId !== pipeline.id || !Array.isArray(build.inputSnapshotIds) ||
-      build.inputSnapshotIds.length !== 1 || build.inputSnapshotIds[0] !== snapshot.id ||
+      build.inputSnapshotIds.length !== 1 || build.inputSnapshotIds[0] !== sourceSnapshotId ||
       ![inputRows, emittedRows, quarantinedRows].every(n => Number.isSafeInteger(n) && n >= 0) ||
       inputRows !== snapshot.rowCount || mergedRows !== 0 || droppedRows !== 0 ||
       emittedRows + quarantinedRows !== inputRows || !Array.isArray(indexTxIds) ||
@@ -143,6 +157,7 @@ function checkBuild(build, snapshot, pipeline) {
       !indexTxIds.every(validId) || new Set(indexTxIds).size !== indexTxIds.length) {
     throw new Error('管道构建回执与输入或产出不一致');
   }
+  return sourceSnapshotId;
 }
 
 async function quarantineIds(service, build, byId, datasource) {
@@ -319,11 +334,14 @@ export async function ingestViaPipeline(
       preview: result,
     };
   }
-  const build = await service('run_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full' });
-  checkBuild(build, snapshot, pipeline);
+  const reuseScheduledBuild = ['contactIdentities', 'interactions', 'evidences'].includes(key);
+  const build = await service('run_pipeline', {
+    pipelineId: pipeline.id, inputSnapshots, mode: 'full', ...(reuseScheduledBuild ? { reuseScheduledBuild: true } : {}),
+  });
+  const sourceSnapshotId = checkBuild(build, snapshot, pipeline, reuseScheduledBuild);
   const quarantinedIds = await quarantineIds(service, build, byId, spec.datasource);
   await waitApplied(service, build, spec.datasource, waitAppliedMs);
-  await verifyProjection(service, build, snapshot, pipeline);
+  await verifyProjection(service, build, { id: sourceSnapshotId, rowCount: snapshot.rowCount }, pipeline);
   return {
     pipeline: spec.pipelineName,
     buildId: build.id,
