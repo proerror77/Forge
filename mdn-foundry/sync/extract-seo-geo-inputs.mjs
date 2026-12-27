@@ -2456,13 +2456,76 @@ export async function ingestIntentClusterTspSeries({
   };
 }
 
+const LOCAL_INTENT_GATEWAY = 'http://127.0.0.1:4780';
+
+function retryableIntentResponse({ status, headers }, text) {
+  if (![500, 502, 503, 504].includes(status)) return false;
+  let details;
+  try { details = JSON.parse(text); }
+  catch {
+    // 代理可返回纯文本或空的 502/503/504，损坏的 JSON 不应触发重试。
+    return status !== 500 && !/json/i.test(headers?.get?.('content-type')) && !/^\s*[[{]/.test(text);
+  }
+  const flags = [details?.retryable, details?.error?.retryable];
+  return !flags.includes(false) && (status !== 500 || flags.includes(true));
+}
+
+// 仅重读本机的只读函数。固定观察时刻和请求体，提交及索引确认在循环之外。
+async function readIntentSignals({ base, local, token, body, timeoutMs, fetcher }) {
+  const attemptMs = Math.max(timeoutMs, local ? 40_000 : 20_000);
+  const deadline = performance.now() + Math.max(90_000, attemptMs);
+  const name = 'SynthesizeIntentClusterPainSignals';
+  for (let attempt = 0; ; attempt++) {
+    const retry = local && attempt === 0;
+    if (attempt) await delay(200);
+    const start = performance.now();
+    const ms = attempt ? Math.min(attemptMs, Math.ceil(deadline - start)) : attemptMs;
+    if (ms <= 0) throw new Error(`${name} timeout`);
+    const signal = AbortSignal.timeout(ms);
+    let res, text;
+    try {
+      res = await fetcher(`${base}/ontology/functions`, {
+        method: 'POST', body, signal, ...(local ? { redirect: 'error' } : {}),
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      });
+      if (local && res.redirected) throw new Error('redirect');
+      if (res.status === 404) return null;
+      text = await res.text();
+    } catch (err) {
+      if (!local) throw err;
+      // 响应体超时也可能显示为 AbortError，外部主动取消不重试。
+      const timedOut = (!res || res.ok) &&
+        (err?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError');
+      if (retry && timedOut) continue;
+      throw new Error(`${name} ${timedOut ? 'timeout' : 'read failed'}`);
+    }
+    if (!res.ok) {
+      if (retry && retryableIntentResponse(res, text)) continue;
+      throw new Error(`${name} HTTP ${res.status}${local ? '' : ': ' + text}`);
+    }
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error(`${name} invalid JSON`); }
+    if (!Array.isArray(data?.sourceRows) || data.error || data.ok === false ||
+        (data.scannedPainSignals !== undefined && (!Number.isSafeInteger(data.scannedPainSignals) || data.scannedPainSignals < 0)) ||
+        data.sourceRows.some(row => typeof row?.id !== 'string' || !row.id.trim())) {
+      throw new Error(`${name} invalid response`);
+    }
+    if (local && signal.aborted && signal.reason?.name !== 'TimeoutError') throw new Error(`${name} read failed`);
+    if (local && (signal.aborted || performance.now() >= Math.min(start + ms, deadline))) {
+      if (retry) continue;
+      throw new Error(`${name} timeout`);
+    }
+    return data;
+  }
+}
+
 /**
  * Operational hook for CRM-only pain candidates & GEO-only citation gap updates:
  * invokes Foundry `SynthesizeIntentClusterPainSignals` and submits non-empty `sourceRows`
  * via native `submit_index` (`BuyerIntentClusterRefreshSource`) with zero sidecar services.
  */
 export async function syncIntentClusterSignals({
-  gatewayUrl = DEFAULT_GATEWAY_URL,
+  gatewayUrl = LOCAL_INTENT_GATEWAY,
   token = '',
   referenceTime = new Date().toISOString(),
   minPainFrequency = 2,
@@ -2481,30 +2544,16 @@ export async function syncIntentClusterSignals({
   const base = gatewayUrl.replace(/\/+$/, '');
   let synth;
   try {
-    const res = await fetcher(`${base}/ontology/functions`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    synth = await readIntentSignals({
+      base, local: gatewayUrl === LOCAL_INTENT_GATEWAY, token, timeoutMs, fetcher,
       body: JSON.stringify({
         function: 'SynthesizeIntentClusterPainSignals',
         input: { minPainFrequency, referenceTime },
       }),
-      signal: AbortSignal.timeout(Math.max(timeoutMs, 20_000)),
     });
-    if (res.status === 404) {
+    if (synth === null) {
       return { status: 'unsupported', reason: 'function_not_available', sourceRowsSubmitted: 0, provisionalCandidates: 0, geoGapUpdates: 0, crmMatchedUpdates: 0, warning: null };
     }
-    const text = await res.text();
-    if (!res.ok) {
-      return {
-        status: 'error',
-        sourceRowsSubmitted: 0,
-        provisionalCandidates: 0,
-        geoGapUpdates: 0,
-        crmMatchedUpdates: 0,
-        warning: sanitizeErrorMessage(`SynthesizeIntentClusterPainSignals HTTP ${res.status}: ${text}`, token),
-      };
-    }
-    synth = text ? JSON.parse(text) : {};
   } catch (err) {
     return {
       status: 'error',
@@ -2516,7 +2565,7 @@ export async function syncIntentClusterSignals({
     };
   }
 
-  const sourceRows = Array.isArray(synth?.sourceRows) ? synth.sourceRows : [];
+  const { sourceRows } = synth;
   const geoGapUpdates = Array.isArray(synth?.geoCitationGapUpdates) ? synth.geoCitationGapUpdates.length : 0;
   const crmMatchedUpdates = Array.isArray(synth?.crmMatchedClusterUpdates) ? synth.crmMatchedClusterUpdates.length : 0;
   const provisionalCandidates = Array.isArray(synth?.provisionalCandidates) ? synth.provisionalCandidates.length : 0;
