@@ -37,6 +37,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import {
   ingestFoundryTimeSeries,
@@ -56,6 +57,9 @@ const DEFAULT_FEISHU_MAX_PAGES = 50;
 const MAX_EVIDENCE_NOTES_CHARS = 2000;
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_TIMEOUT_MS = 12_000;
+const REGISTRY_ATTEMPT_MS = 45_000;
+const REGISTRY_BUDGET_MS = 180_000;
+const VERIFY_REGISTRY_BUDGET_MS = 60_000;
 const DEFAULT_URL_INSPECTION_CONCURRENCY = 4;
 const DEFAULT_URL_INSPECTION_TIMEOUT_MS = 25_000;
 const DEFAULT_URL_INSPECTION_MAX_RETRIES = 2;
@@ -460,30 +464,77 @@ export function resolveOperatorToken({ token, homeDir } = {}) {
   return resolveGatewayOperatorToken({ token, homeDir, env: process.env });
 }
 
-async function queryAllReadOnly(gatewayUrl, token, type, fetcher = fetch, timeoutMs = DEFAULT_TIMEOUT_MS) {
+// Only the local read-only inventory can retry. Share one deadline across
+// types, pages and retry waits, and stop sibling reads on the first failure.
+function registryReader({ gatewayUrl, token, fetcher, timeoutMs }, budgetMs, validate) {
+  const url = gatewayUrl.replace(/\/+$/, '') + '/ontology/query';
+  const attemptMs = Math.min(Number(timeoutMs ?? REGISTRY_ATTEMPT_MS), REGISTRY_ATTEMPT_MS);
+  const stopped = new AbortController();
+  const budget = AbortSignal.any([stopped.signal, AbortSignal.timeout(budgetMs)]);
+  const deadline = performance.now() + budgetMs;
+
+  async function readPage(type, cursor) {
+    const body = JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } });
+    const checkDeadline = () => {
+      if (budget.aborted || performance.now() >= deadline) throw new Error(`Registry ${type} deadline exceeded`);
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt) {
+        checkDeadline();
+        await delay(200, undefined, { signal: budget }).catch(checkDeadline);
+      }
+      checkDeadline();
+      const signal = AbortSignal.any([budget, AbortSignal.timeout(attemptMs)]);
+      let response;
+      try {
+        response = await fetcher(url, {
+          method: 'POST', redirect: 'error', body, signal,
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        });
+        if (response.ok) {
+          const data = await response.json();
+          signal.throwIfAborted();
+          checkDeadline();
+          return data;
+        }
+      } catch (err) {
+        checkDeadline();
+        // Fetch may report AbortError instead of TimeoutError while reading the body.
+        const timedOut = err?.name === 'TimeoutError' ||
+          (err?.name === 'AbortError' && signal.reason?.name === 'TimeoutError');
+        if (!timedOut) throw new Error(`Registry ${type} read failed`);
+        if (attempt) throw new Error(`Registry ${type} timeout`);
+        continue;
+      }
+      response.body?.cancel().catch(() => {});
+      if (attempt || ![502, 503, 504].includes(response.status))
+        throw new Error(`Read-only query ${type} failed: HTTP ${response.status}`);
+    }
+  }
+
+  return async type => {
+    try {
+      const rows = await queryAllReadOnly(type, readPage);
+      validate?.(type, rows);
+      return rows;
+    } catch (err) {
+      stopped.abort(err);
+      throw stopped.signal.reason;
+    }
+  };
+}
+
+async function queryAllReadOnly(type, readPage) {
   const items = [];
   const seen = new Set();
   let cursor;
-  const base = gatewayUrl.replace(/\/+$/, '');
   for (let page = 0; page < 50; page += 1) {
-    const res = await fetcher(`${base}/ontology/query`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      throw new Error(`Read-only query ${type} failed: HTTP ${res.status}`);
-    }
-    const data = await res.json();
-    if (!Array.isArray(data.items)) throw new Error(`Malformed ${type} snapshot`);
+    const data = await readPage(type, cursor);
+    if (!Array.isArray(data?.items)) throw new Error(`Malformed ${type} snapshot`);
     items.push(...data.items);
     const next = data.nextCursor ?? data.cursor;
     if (next == null || next === '') {
-      if (data.has_more || data.hasMore) throw new Error('Missing query cursor');
+      if (data.has_more || data.hasMore) throw new Error(`Missing ${type} query cursor`);
       return items;
     }
     if (typeof next !== 'string' || !next.trim() || seen.has(next) || !data.items.length)
@@ -3973,7 +4024,8 @@ function checkCrawlPipeline(pipeline, binding) {
 }
 
 // 含 301 的 CSV 必须先通过独立重抓和签名，即便关闭了即时触发，定时任务也不能看到候选行。
-async function publishRedirectCrawl({ inputPath, prior, rows, homeDir, gatewayUrl, token, siteUrl, fetcher, timeoutMs }) {
+async function publishRedirectCrawl({ inputPath, prior, rows, homeDir, gatewayUrl, token, siteUrl, fetcher,
+  timeoutMs, registryTimeoutMs }) {
   if (prior === undefined || inputPath !== join(homeDir, 'pipeline-inputs', 'mdn_site_crawl.csv'))
     throw new Error('巡检正式输入路径或前像不符');
   const { collectVerifiedInput, withPinnedRelease, checkPinnedRelease } = await import('./collector-receipt.mjs');
@@ -3988,7 +4040,8 @@ async function publishRedirectCrawl({ inputPath, prior, rows, homeDir, gatewayUr
     const signed = await collectVerifiedInput(homeDir, 'crawl', async ctx => {
       binding = ctx.binding;
       return withPinnedRelease(gatewayUrl, ctx.release, async () => {
-        const fresh = await verifySeoSnapshot('crawl', { inputPath: path, gatewayUrl, token, siteUrl, fetcher });
+        const fresh = await verifySeoSnapshot('crawl', { inputPath: path, gatewayUrl, token, siteUrl, fetcher,
+          timeoutMs: registryTimeoutMs });
         const pipeline = await resolveFoundryPipeline({ gatewayUrl, token, name: 'pipe-mdn-site-crawl', fetcher, timeoutMs });
         checkCrawlPipeline(pipeline, binding);
         return fresh;
@@ -4044,12 +4097,9 @@ export async function extractSeoGeoInputs(options = {}) {
 
   if (!options.skipGateway && token) {
     try {
-      [existingWebPages, existingOpportunities, existingEvidences, existingHypotheses] = await Promise.all([
-        queryAllReadOnly(gatewayUrl, token, 'WebPage', fetcher, timeoutMs),
-        queryAllReadOnly(gatewayUrl, token, 'Opportunity', fetcher, timeoutMs),
-        queryAllReadOnly(gatewayUrl, token, 'Evidence', fetcher, timeoutMs),
-        queryAllReadOnly(gatewayUrl, token, 'GrowthHypothesis', fetcher, timeoutMs),
-      ]);
+      const read = registryReader({ gatewayUrl, token, fetcher, timeoutMs: options.timeoutMs }, REGISTRY_BUDGET_MS);
+      [existingWebPages, existingOpportunities, existingEvidences, existingHypotheses] =
+        await mapWithConcurrency(['WebPage', 'Opportunity', 'Evidence', 'GrowthHypothesis'], 2, read);
     } catch (err) {
       gatewayReadStatus = 'unavailable';
       gatewayWarning = sanitizeSecret(err, token);
@@ -4064,6 +4114,11 @@ export async function extractSeoGeoInputs(options = {}) {
   const writingPageSnapshots = !options.skipCrawl || !options.skipGsc;
   if (writingPageSnapshots && (gatewayReadStatus !== 'ok' || !existingWebPages.length)) {
     throw new Error(`SEO extraction requires a complete WebPage registry: ${gatewayWarning ?? 'empty registry'}`);
+  }
+  // Funnel-only runs also depend on the registry. An explicit offline skip
+  // is distinct from a failed read and still supports local fixtures.
+  if (!options.skipFunnel && gatewayReadStatus === 'unavailable') {
+    throw new Error(`CRM funnel extraction requires a complete registry: ${gatewayWarning}`);
   }
   const dryRun = Boolean(options.dryRun);
   const ingestTsp = options.ingestTsp !== false;
@@ -4111,7 +4166,7 @@ export async function extractSeoGeoInputs(options = {}) {
   else {
     try {
       signedCrawl = await publishRedirectCrawl({ inputPath: siteCrawlPath, prior: priorCrawl, rows: crawlResult.rows,
-        homeDir, gatewayUrl, token, siteUrl, fetcher, timeoutMs });
+        homeDir, gatewayUrl, token, siteUrl, fetcher, timeoutMs, registryTimeoutMs: options.timeoutMs });
       siteCrawlWrite = signedCrawl.write;
     } catch (err) {
       siteCrawlWrite = skipWrite(err?.message === '站点巡检页面不存在' ? 'CRAWL_HTTP_404' : 'crawl_verification_failed');
@@ -4601,7 +4656,7 @@ export function parseCliArgs(argv) {
         '  --website-repo <dir>                Local mandonothingpage repo dir for watchwords.json GSC config',
         '  --seo-crm-config <path>             Explicit seo-crm.json path for Feishu Website Inquiries Bitable config',
         '  --concurrency <n>                   Bounded crawl concurrency (default 6)',
-        '  --timeout-ms <ms>                   Per-request timeout in ms for crawl/gateway/analytics (default 12000)',
+        '  --timeout-ms <ms>                   Per-request timeout for crawl/gateway/analytics (default 12000 ms, registry reads default/cap 45000 ms)',
         '  --tsp-concurrency <n>               Bounded concurrency for native ingest_time_series calls (default 4)',
         '  --url-inspection-concurrency <n>    Bounded GSC URL Inspection concurrency (default 4)',
         '  --url-inspection-timeout-ms <ms>    Per-request GSC URL Inspection timeout in ms (default 25000)',
@@ -4637,17 +4692,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 }
 
 // 只重建当前输入，不运行管道、写时序或回填。普通导出中的降级路径不能提供新鲜度凭证。
-export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher = fetch,
+export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, fetcher = fetch, timeoutMs,
   siteUrl = process.env.MDN_SITE_URL ?? DEFAULT_SITE_URL,
   websiteRepoDir = process.env.MDN_WEBSITE_REPO_DIR ?? DEFAULT_WEBSITE_REPO_DIR,
   readInquiries = fetchFeishuWebsiteInquiries,
   allowVerifiedHttp404 = false }) {
-  const read = async type => {
-    const rows = await queryAllReadOnly(gatewayUrl, token, type, fetcher);
-    if (rows.some(o => o.ref?.type !== type || !o.ref.id || o.properties?.id !== o.ref.id) ||
+  const read = registryReader({ gatewayUrl, token, fetcher, timeoutMs }, VERIFY_REGISTRY_BUDGET_MS, (type, rows) => {
+    if (rows.some(o => o?.ref?.type !== type || !o.ref.id || o.properties?.id !== o.ref.id) ||
         new Set(rows.map(o => o.ref.id)).size !== rows.length) throw new Error('SEO 来源对象身份缺失或重复');
-    return rows;
-  };
+  });
   const existingWebPages = await read('WebPage');
   if (!existingWebPages.length || existingWebPages.some(o => !o.properties.path || !o.properties.url ||
       new URL(o.properties.url).origin !== new URL(siteUrl).origin)) throw new Error('未核实站点登记范围');
@@ -4675,7 +4728,7 @@ export async function verifySeoSnapshot(source, { inputPath, gatewayUrl, token, 
   }
   if (source !== 'funnel') throw new Error('未知采集类型');
   const [existingOpportunities, existingEvidences, existingHypotheses] =
-    await Promise.all(['Opportunity', 'Evidence', 'GrowthHypothesis'].map(read));
+    await mapWithConcurrency(['Opportunity', 'Evidence', 'GrowthHypothesis'], 2, read);
   const f = await readInquiries({ websiteRepoDir, fetcher });
   if (f.status !== 'measured' || !['openapi', 'lark_cli'].includes(f.transport) || f.warning ||
       f.incompletePagination !== false || !Array.isArray(f.records) || !(f.stats?.pagesFetched > 0) ||
