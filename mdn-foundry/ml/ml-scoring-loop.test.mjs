@@ -36,7 +36,9 @@ import { createMlScoringServer } from './ml-scoring-server.mjs';
 import {
   analyzeRecordedOutcomes,
   derivePendingOutcomePayloads,
+  formatOutcomeSyncError,
   listAllComputeOutcomes,
+  outcomeSyncCliResult,
   syncDownstreamOutcomes,
 } from './outcome-feedback.mjs';
 import {
@@ -1322,6 +1324,137 @@ function outcomeReadFixture(intercept = () => {}) {
     peak: () => peak,
   };
 }
+
+test('结果同步窗口逐页筛选已评分对象，慢页只读取可能产生回写的通讯，保留商机及关联证据', async t => {
+  const timers = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    timers.push(ms);
+    return new AbortController().signal;
+  });
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const intakes = [
+    { aipConsultationStatus: 'dismissed', triageState: 'signal_submitted' },
+    { aipConsultationStatus: 'approved', aipRecommendedDisposition: 'archive_noise' },
+    { aipConsultationStatus: 'approved', aipRecommendedDisposition: 'submit_sales_signal' },
+    { triageState: 'signal_submitted' },
+    { aipConsultationStatus: 'approved', aipRecommendedDisposition: 'keep_decision_pending', triageState: 'signal_submitted' },
+    { triageState: 'ingested' },
+  ].map((p, i) => ({
+    ref: { type: 'CommunicationIntake', id: 'ci-' + i },
+    properties: {
+      ...p, lastMlComputeInvocationId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc' + i,
+      mlScoredAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T02:00:00Z',
+    },
+  }));
+  const fixture = outcomeReadFixture(({ op, body }) => {
+    if (op === 'CommunicationIntake') {
+      if (!body.query.cursor) return Response.json({ items: intakes.slice(0, 2), cursor: 'second' });
+      return Response.json({ items: intakes.slice(2) });
+    }
+    if (op === 'Opportunity') now += 43_790;
+  });
+  const { payloads } = await fixture.run({ dryRun: true });
+  for (const op of ['CommunicationIntake', 'Opportunity']) {
+    for (const { body } of fixture.calls(op)) {
+      assert.deepEqual(body.query.filter, { op: 'ne', property: 'lastMlComputeInvocationId', value: null });
+    }
+  }
+  assert.deepEqual(fixture.calls('CommunicationIntake').map(c => c.body.query.cursor), [undefined, 'second']);
+  assert.deepEqual(fixture.calls('list_compute_outcomes').map(c => c.body.invocationId), [
+    ...intakes.slice(0, 4).map(r => r.properties.lastMlComputeInvocationId), 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+  ]);
+  const logs = fixture.calls('CommunicationIntakeTriageStateLog');
+  assert.deepEqual(logs.map(c => c.body.query.where.processId), ['ci-0', 'ci-1', 'ci-2', 'ci-3']);
+  assert.ok(logs.every(c => !c.body.query.filter));
+  assert.deepEqual(payloads.filter(p => p.linkedObjectType === 'CommunicationIntake'), derivePendingOutcomePayloads({ intakes }));
+  assert.deepEqual(payloads.map(p => p.outcomeLabel), [
+    'consultation_dismissed', 'consultation_merged_archive_noise', 'consultation_merged_submit_sales_signal',
+    'sales_signal_submitted', 'opportunity_stage_qualified', 'outreach_replied',
+  ]);
+  assert.deepEqual(timers.slice(0, 4), [3_600_000, 90_000, 90_000, 90_000]);
+  assert.ok(timers.length > 4 && timers.slice(4).every(ms => ms === 60_000));
+});
+
+test('结果同步窗口拒绝无游标的 has_more 及 HTTP 拒绝正文，不泄露内容', async () => {
+  for (const [response, message] of [
+    [Response.json({ items: [], has_more: true }), /分页/],
+    [Response.json({ error: 'sensitive-body' }, { status: 403 }), /Opportunity.*403/],
+  ]) {
+    const fixture = outcomeReadFixture(({ op }) => op === 'Opportunity' && response);
+    await assert.rejects(fixture.run(), err => message.test(err.message) && !String(err.stack).includes('sensitive-body'));
+    assert.equal(fixture.calls('Opportunity').length, 1);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+});
+
+test('结果同步窗口仅报告固定来源和分类，调用方异常及正文中的敏感内容不进入命令行', async () => {
+  const failure = Object.freeze(new Error('sensitive-url', { cause: new Error('sensitive-cause') }));
+  for (const phase of ['transport', 'body']) {
+    const fixture = outcomeReadFixture(({ op }) => {
+      if (op !== 'Opportunity') return;
+      if (phase === 'transport') throw failure;
+      return { ok: true, async text() { throw failure; } };
+    });
+    await assert.rejects(fixture.run({ concurrency: 1 }), err => err === failure);
+    assert.equal(formatOutcomeSyncError(failure), '下游同步 Opportunity 读取失败');
+    assert.equal(fixture.calls('Opportunity').length, 1);
+    assert.equal(fixture.calls('record_compute_outcome').length, 0);
+  }
+  assert.equal(formatOutcomeSyncError(new Error('sensitive-token')), '下游结果同步失败');
+});
+
+test('结果同步命令行在部分写入失败时退出非零，保留身份并隐藏错误正文，不改变调用结果', async () => {
+  const fixture = outcomeReadFixture(({ op, body }) => {
+    if (op === 'record_compute_outcome' && body.outcomeLabel === 'sales_signal_submitted') {
+      throw new Error('fixture-raw-write-error');
+    }
+  });
+  const result = await fixture.run();
+  const { exitCode, report } = outcomeSyncCliResult(result);
+  assert.equal(exitCode, 1);
+  assert.equal(fixture.calls('record_compute_outcome').length, 3);
+  assert.equal(report.recordedCount, 2);
+  assert.equal(report.failedCount, 1);
+  assert.equal(result.failed[0].error, 'fixture-raw-write-error');
+  assert.deepEqual(report, { ...result, failed: [{ ...result.failed[0], error: '下游结果写入失败' }] });
+  const success = outcomeReadFixture();
+  for (const dryRun of [true, false]) {
+    const ok = await success.run({ dryRun });
+    assert.deepEqual(outcomeSyncCliResult(ok), { exitCode: 0, report: ok });
+  }
+});
+
+test('结果同步窗口识别超时来源，超时后只重读同一页一次', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const fixture = outcomeReadFixture(({ op }) => {
+    if (op === 'Opportunity') now += 90_001;
+  });
+  await assert.rejects(fixture.run({ concurrency: 1 }), { name: 'TimeoutError', message: /Opportunity/ });
+  assert.equal(fixture.calls('Opportunity').length, 2);
+  assert.equal(fixture.calls('list_compute_outcomes').length, 0);
+  assert.equal(fixture.calls('record_compute_outcome').length, 0);
+});
+
+test('结果同步窗口读完最后一页仍检查总期限，开始回写后不再使用读取期限', async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (const late of ['OutreachThreadStateLog', 'record_compute_outcome']) {
+    const fixture = outcomeReadFixture(({ op }) => {
+      if (op === late) now += 3_600_001;
+    });
+    if (late === 'record_compute_outcome') {
+      assert.equal((await fixture.run()).recordedCount, 3);
+    } else {
+      for (const dryRun of [true, false]) {
+        await assert.rejects(fixture.run({ dryRun }), { name: 'TimeoutError' });
+      }
+      assert.equal(fixture.calls(late).length, 2);
+      assert.equal(fixture.calls('record_compute_outcome').length, 0);
+    }
+  }
+});
 
 test('下游回写只重试超时或断开的当前页，使用新超时信号，完成逐调用分页去重后才写入', async () => {
   const transient = new Set();

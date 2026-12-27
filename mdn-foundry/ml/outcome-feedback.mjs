@@ -12,6 +12,7 @@
  *     builds a new candidate immutable SHA-256 artifact with baseline-vs-candidate diff.
  */
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_GATEWAY_URL,
@@ -347,36 +348,74 @@ function validReadItem(path, fields, item) {
     validLogTimestamp(timestamp);
 }
 
-// 仅限同步回写前的三种只读请求。按页重试一次，全批最多额外等待两次超时。
+// 仅在盘点主对象时筛选已评分记录。历史日志的归属由 processId 单独核验。
+const scoredFilter = { op: 'ne', property: 'lastMlComputeInvocationId', value: null };
+const READ_BUDGET_MS = 60 * 60_000;
+const readFailureSources = new WeakMap();
+
+// 保留调用方的异常对象。命令行只写入固定来源和分类，不输出请求、正文、堆栈或 cause。
+export function formatOutcomeSyncError(err) {
+  const source = readFailureSources.get(err);
+  if (!source) return '下游结果同步失败';
+  const status = err.status;
+  const reason = Number.isInteger(status) && status >= 400 && status <= 599 ? `HTTP ${status}`
+    : err.name === 'TimeoutError' ? '超时' : err.name === 'AbortError' ? '已取消' : '读取失败';
+  return `下游同步 ${source} ${reason}`;
+}
+
+// 所有源、分页和退避共用读取期限。每页最多重试一次，全批最多重试两次。
 function outcomeReader(gatewayUrl, { token, fetcher }) {
   let retriesLeft = 2;
-  let failure;
+  const stopped = new AbortController();
+  const deadline = performance.now() + READ_BUDGET_MS;
+  const budget = AbortSignal.any([stopped.signal, AbortSignal.timeout(READ_BUDGET_MS)]);
+
+  function checkBudget(source) {
+    stopped.signal.throwIfAborted();
+    if (budget.aborted || performance.now() >= deadline) {
+      throw new DOMException(`下游同步读取总时限已到 (${source})`, 'TimeoutError');
+    }
+  }
 
   async function readPage(path, body) {
     if (![QUERY, LINKS, OUTCOMES].includes(path)) throw new Error('非只读请求');
+    const source = body.query?.type ?? path;
+    const timeoutMs = body.query?.filter === scoredFilter ? 90_000 : 60_000;
     for (let attempt = 0; ; attempt++) {
-      if (failure) throw failure;
+      checkBudget(source);
+      const attemptEnd = performance.now() + timeoutMs;
       let signal;
       let rejectedStatus;
       try {
-        return await postGatewayJson(gatewayUrl, path, body, {
-          token,
-          timeoutMs: path === LINKS ? 15_000 : 20_000,
+        const data = await postGatewayJson(gatewayUrl, path, body, {
+          token, timeoutMs,
           fetcher: async (url, init) => {
-            signal = init.signal;
-            const response = await fetcher(url, init);
+            signal = AbortSignal.any([budget, init.signal]);
+            const response = await fetcher(url, { ...init, signal, redirect: 'error' });
             if (!response.ok) rejectedStatus = response.status;
             return response;
           },
         });
+        checkBudget(source);
+        // 事件循环繁忙时，响应正文可能先于定时器回调完成。
+        signal.throwIfAborted();
+        if (performance.now() >= attemptEnd) throw new DOMException('读取超时', 'TimeoutError');
+        return data;
       } catch (err) {
-        // 收到 HTTP 拒绝后即使读取错误正文超时，也不能重新请求。
-        if (rejectedStatus != null && err?.status == null) {
-          throw Object.assign(new Error(`下游读取被拒绝 (HTTP ${rejectedStatus})`, { cause: err }), { status: rejectedStatus });
+        // 即使错误正文超时也保留拒绝状态，避免重试或把正文写入日志。
+        if (rejectedStatus != null) {
+          throw Object.assign(new Error(`下游读取 ${source} 被拒绝 (HTTP ${rejectedStatus})`), { status: rejectedStatus });
         }
-        if (failure || attempt > 0 || retriesLeft === 0 || !transientReadFailure(err, signal)) throw err;
+        checkBudget(source);
+        if (!transientReadFailure(err, signal)) throw err;
+        if (attempt > 0 || retriesLeft === 0) {
+          if (err.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError') {
+            throw new DOMException(`下游读取 ${source} 超时`, 'TimeoutError');
+          }
+          throw Object.assign(new Error(`下游读取 ${source} 连接中断`), { code: err.cause?.code ?? err.code });
+        }
         retriesLeft--;
-        await new Promise(resolve => setTimeout(resolve, 250));
+        await delay(250, undefined, { signal: budget }).catch(() => checkBudget(source));
       }
     }
   }
@@ -396,8 +435,8 @@ function outcomeReader(gatewayUrl, { token, fetcher }) {
         }
         items.push(...batch);
         const next = data.nextCursor ?? data.cursor;
-        if (next == null && !data.truncated && !data.hasMore) return items;
-        if (!batch.length || typeof next !== 'string' || !next || seen.has(next)) {
+        if (next == null && !data.truncated && !data.hasMore && !data.has_more) return items;
+        if (!batch.length || typeof next !== 'string' || !next.trim() || seen.has(next)) {
           throw new Error('下游结果同步分页证据不完整');
         }
         seen.add(next);
@@ -406,16 +445,29 @@ function outcomeReader(gatewayUrl, { token, fetcher }) {
       throw new Error('下游结果同步超过分页上限');
     } catch (err) {
       // 同批尚未发出的读取停止，不能让缺失日志进入 updatedAt 的业务回退分支。
-      failure = err;
-      throw err;
+      if (!stopped.signal.aborted && err instanceof Error) readFailureSources.set(err, fields.type ?? path);
+      stopped.abort(err);
+      throw stopped.signal.reason;
     }
   }
 
   return {
-    query: (type, processId) => readAll(QUERY, { type, ...(processId ? { where: { processId } } : {}) }),
+    checkBudget,
+    inventory: type => readAll(QUERY, { type, filter: scoredFilter }),
+    query: (type, processId) => readAll(QUERY, { type, where: { processId } }),
     outcomes: invocationId => readAll(OUTCOMES, { invocationId }),
     threads: object => readAll(LINKS, { object, link: 'outreachThreads' }),
   };
+}
+
+// 与 derivePendingOutcomePayloads 的分支顺序一致。待决审批不能回落到销售线索分支。
+function mayYieldIntakeOutcome({ properties: p }) {
+  if (!p.lastMlComputeInvocationId || !UUID_RE.test(p.lastMlComputeInvocationId)) return false;
+  if (p.aipConsultationStatus === 'dismissed') return true;
+  if (p.aipConsultationStatus === 'approved') {
+    return p.aipRecommendedDisposition === 'archive_noise' || p.aipRecommendedDisposition === 'submit_sales_signal';
+  }
+  return p.triageState === 'signal_submitted';
 }
 
 export async function syncDownstreamOutcomes({
@@ -433,12 +485,10 @@ export async function syncDownstreamOutcomes({
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('无效的同步读取并发数');
   const read = outcomeReader(gatewayUrl, opts);
   const [intakes, opportunities] = await mapWithConcurrency(
-    ['CommunicationIntake', 'Opportunity'], concurrency, type => read.query(type),
+    ['CommunicationIntake', 'Opportunity'], concurrency, read.inventory,
   );
 
-  const scoredIntakes = intakes.filter(
-    i => i.properties?.lastMlComputeInvocationId && UUID_RE.test(i.properties.lastMlComputeInvocationId),
-  );
+  const scoredIntakes = intakes.filter(mayYieldIntakeOutcome);
   const scoredOpps = opportunities.filter(
     o => o.properties?.lastMlComputeInvocationId && UUID_RE.test(o.properties.lastMlComputeInvocationId),
   );
@@ -485,6 +535,7 @@ export async function syncDownstreamOutcomes({
     existingOutcomes,
   });
 
+  read.checkBudget('回写前核验');
   if (dryRun) {
     return {
       ok: true,
@@ -781,6 +832,13 @@ export async function runErrorAnalysisAndRetrain({
   };
 }
 
+// 命令行保留已写入结果和失败记录的身份，不把网关错误正文写入任务日志。
+export function outcomeSyncCliResult(result) {
+  if (result.ok) return { exitCode: 0, report: result };
+  const failed = result.failed.map(item => ({ ...item, error: '下游结果写入失败' }));
+  return { exitCode: 1, report: { ...result, failed } };
+}
+
 function parseArgs(argv) {
   const [subcommand, ...rest] = argv;
   const args = { subcommand };
@@ -802,8 +860,14 @@ function parseArgs(argv) {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = parseArgs(process.argv.slice(2));
   if (args.subcommand === 'sync-outcomes') {
-    const res = await syncDownstreamOutcomes(args);
-    console.log(JSON.stringify(res, null, 2));
+    try {
+      const { exitCode, report } = outcomeSyncCliResult(await syncDownstreamOutcomes(args));
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = exitCode;
+    } catch (err) {
+      console.error(formatOutcomeSyncError(err));
+      process.exitCode = 1;
+    }
   } else if (args.subcommand === 'analyze-and-retrain') {
     const res = await runErrorAnalysisAndRetrain(args);
     console.log(JSON.stringify({
