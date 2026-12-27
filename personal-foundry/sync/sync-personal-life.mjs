@@ -5123,7 +5123,7 @@ export function parseCliArgs(argv) {
 
 // Phase A persists source evidence independently of semantic recall. A failed
 // recall still stops extraction and every operational action in Phase B.
-export async function preparePersonalSync({ client, opts, companyCtx, pipelineRows, ingest = ingestViaPipeline }) {
+export async function preparePersonalSync({ client, opts, companyCtx, pipelineRows, observedAt, ingest = ingestViaPipeline }) {
   let pipelineIngestion;
   if (opts.apply) {
     const pipelineService = (name, input) => client.service(name, input);
@@ -5131,6 +5131,17 @@ export async function preparePersonalSync({ client, opts, companyCtx, pipelineRo
       inputDir: join(opts.personalHomeDir, 'pipeline-inputs'),
       companyOrgNames: companyCtx.orgNames,
     };
+    if (observedAt !== undefined) {
+      // 同一轮采集只读一次完整发布摘要，不能用请求标识里的八位缩写。
+      let health;
+      pipelineOptions.capture = {
+        collectedAt: observedAt,
+        async activeRelease() {
+          const result = await (health ??= client.call('/health'));
+          if (result.status === 200 && result.data?.status === 'ok') return result.data.ontologyRelease;
+        },
+      };
+    }
     const [contactIdentities, interactions, evidences] = await Promise.all([
       ingest(pipelineService, 'contactIdentities', pipelineRows.contactIdentities, pipelineOptions),
       ingest(pipelineService, 'interactions', pipelineRows.interactions, pipelineOptions),
@@ -5262,7 +5273,7 @@ async function main() {
 
   const {
     pipelineIngestion, existingMattersRes, activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters,
-  } = await preparePersonalSync({ client, opts, companyCtx, pipelineRows });
+  } = await preparePersonalSync({ client, opts, companyCtx, pipelineRows, observedAt });
   const closedTaskIndex = buildClosedTaskIndex(allExistingTasks);
   const archivedMatterDedupeKeys = new Set();
   const archivedMatterTitleFps = new Set();

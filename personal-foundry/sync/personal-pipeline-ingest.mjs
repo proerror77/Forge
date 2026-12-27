@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { shouldExcludeFromPersonalLife } from './boundary-filter.mjs';
 
 export const PERSONAL_STREAM_PIPELINES = Object.freeze({
@@ -232,6 +233,90 @@ async function verifyProjection(service, build, snapshot, pipeline) {
   } else if (visibility?.state !== 'no_change' || visibility.appliedAt !== null) {
     throw new Error('全量隔离的构建未确认无变更');
   }
+  return current;
+}
+
+// 采集时钟只接受带时区的实际日期，不能让 Date.parse 将 2 月 30 日等输入自动顺延。
+function clockMs(value) {
+  if (typeof value !== 'string' ||
+      !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(value)) return NaN;
+  const day = value.slice(0, 10);
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(day).toISOString().startsWith(day) ? ms : NaN;
+}
+
+// 只替换本次生产者注入的时钟再做完整比较。邮件、微信和 AI 的 observedAt 是业务事实。
+function sameObservation(key, row, old, collectedAt, observedAt) {
+  const recorded = clockMs(old?.recordedAt);
+  if (!old || row.recordedAt !== collectedAt || row.updatedAt !== collectedAt ||
+      old.updatedAt !== old.recordedAt || !(recorded <= observedAt && recorded < clockMs(collectedAt))) return false;
+  const next = { ...old, recordedAt: collectedAt, updatedAt: collectedAt };
+  if (key !== 'contactIdentities') {
+    if (old.sourceRef?.capturedAt !== old.recordedAt) return false;
+    next.sourceRef = { ...old.sourceRef, capturedAt: collectedAt };
+    const source = old.sourceRef.sourceSystem;
+    if (key === 'evidences' && ((source === 'feishu_calendar' && old.id.startsWith('ev-fcal-')) ||
+        (source === 'feishu_task' && old.id.startsWith('ev-ftask-')))) {
+      if (old.observedAt !== old.recordedAt) return false;
+      next.observedAt = collectedAt;
+    }
+  }
+  return isDeepStrictEqual(row, next);
+}
+
+function uniqueKeys(rows) {
+  return rows.every(r => validId(r.dedupeKey)) && new Set(rows.map(r => r.dedupeKey)).size === rows.length;
+}
+
+async function recentBuilds(service, pipeline) {
+  const { items } = await service('list_pipeline_builds', { pipelineId: pipeline.id, limit: 2 });
+  // 网关在 SQL LIMIT 之后才过滤不可见记录。只返回一条时无法证明它就是最新构建。
+  if (!Array.isArray(items) || items.length !== 2) return;
+  const [build, previous] = items;
+  const start = clockMs(build.startedAt);
+  if (!(start <= Date.now()) || !sameScope(previous, pipeline) || previous.pipelineId !== pipeline.id ||
+      !validId(previous.id) || previous.id === build.id || !(clockMs(previous.startedAt) < start)) return;
+  return items;
+}
+
+// 这一层仅允许复用时间。任何证明不可用时仍须按当次原始行走完整的写入和回读。
+async function priorCapture(service, pipeline, spec, rows, capture) {
+  const { inputs, primaryInput } = pipeline.definition;
+  if (primaryInput !== spec.alias || !Array.isArray(inputs) || inputs.length !== 1 || inputs[0].alias !== spec.alias ||
+      inputs[0].connectionName !== spec.connectionName || rows.length > 200 || !uniqueKeys(rows)) return;
+  const recent = await recentBuilds(service, pipeline);
+  const build = recent?.[0];
+  // 最多核验一页和一笔索引，不能将截断预览或部分成功当作整批收据。
+  if (!build || build.parentBuildId !== null || build.inputRows < 1 || build.inputRows > 200 ||
+      build.quarantinedRows !== 0 || build.indexTxIds?.length !== 1 ||
+      build.visibility?.state !== 'applied' || !(clockMs(build.visibility.appliedAt) <= Date.now()) ||
+      !(clockMs(build.finishedAt) <= Date.now()) || !(clockMs(build.startedAt) <= clockMs(build.finishedAt)) ||
+      !validId(build.startedBy) || !/^[a-f0-9]{64}$/.test(build.release) ||
+      build.release !== await capture.activeRelease()) return;
+  const snapshotId = build.inputSnapshotIds[0];
+  if (!validId(snapshotId)) return;
+  checkBuild(build, { id: snapshotId, rowCount: build.inputRows }, pipeline);
+  const { snapshot, rows: preview } = await service('preview_input_snapshot', { snapshotId, limit: 200 });
+  const observedAt = clockMs(snapshot.observedAt);
+  if (!sameScope(snapshot, pipeline) || snapshot.id !== snapshotId || !validId(snapshot.connectionId) ||
+      snapshot.connectionName !== spec.connectionName || snapshot.createdBy !== build.startedBy ||
+      snapshot.completeInput !== true || snapshot.schema?.format !== 'csv' ||
+      !(observedAt <= Date.now()) || !(clockMs(snapshot.createdAt) <= Date.now()) ||
+      !Array.isArray(preview) || preview.length !== snapshot.rowCount || snapshot.rowCount !== build.inputRows) return;
+  const old = new Map();
+  for (const cell of preview) {
+    const row = JSON.parse(cell.row_json);
+    if (Object.keys(cell).length !== 4 || !validId(row.id) || old.has(row.id) ||
+        cell.id !== row.id || cell.dedupeKey !== row.dedupeKey || cell.updatedAt !== row.updatedAt ||
+        JSON.stringify(row) !== cell.row_json) return;
+    old.set(row.id, row);
+  }
+  const ordered = [...old.values()];
+  if (!uniqueKeys(ordered) || createHash('sha256').update(personalRowsCsv(ordered)).digest('hex') !== snapshot.snapshotDigest) return;
+  await waitApplied(service, build, spec.datasource, 0);
+  if (!isDeepStrictEqual(build, await verifyProjection(service, build, snapshot, pipeline)) ||
+      !isDeepStrictEqual(recent, await recentBuilds(service, pipeline))) return;
+  return { old, build, snapshot, observedAt };
 }
 
 async function publishCsv(path, csv) {
@@ -255,7 +340,7 @@ export async function ingestViaPipeline(
   service,
   key,
   rows,
-  { inputDir, waitAppliedMs = 30_000, preview = false, bypassBoundaryFilter = false, companyOrgNames = [] } = {},
+  { inputDir, waitAppliedMs = 30_000, preview = false, bypassBoundaryFilter = false, companyOrgNames = [], capture } = {},
 ) {
   const spec = PERSONAL_STREAM_PIPELINES[key];
   if (!spec) throw new Error(`Unknown personal stream pipeline: ${key}`);
@@ -287,7 +372,7 @@ export async function ingestViaPipeline(
     }
     byId.set(row.id, row);
   }
-  const deduped = [...byId.values()];
+  let deduped = [...byId.values()];
   const excludedIds = [...excludedIdSet];
   if (!deduped.length) {
     return {
@@ -304,6 +389,24 @@ export async function ingestViaPipeline(
   if (!validId(pipeline.id) || !validId(pipeline.owner) || pipeline.ontology !== 'PersonalLife' ||
       pipeline.targetDatasource !== spec.datasource) throw new Error('管道归属或目标不一致');
 
+  const reuseScheduledBuild = ['contactIdentities', 'interactions', 'evidences'].includes(key);
+  const trackCapture = !preview && !bypassBoundaryFilter && reuseScheduledBuild && capture !== undefined;
+  let prior, reusedClockRows = 0;
+  if (trackCapture) {
+    if (!(clockMs(capture.collectedAt) <= Date.now())) throw new Error('本次采集时间无效');
+    prior = await priorCapture(service, pipeline, spec, deduped, capture).catch(() => undefined);
+    if (prior) {
+      for (const row of deduped) {
+        const old = prior.old.get(row.id);
+        if (!sameObservation(key, row, old, capture.collectedAt, prior.observedAt)) continue;
+        byId.set(row.id, old);
+        reusedClockRows++;
+      }
+      // 整批相同则连同行序沿用。增删或业务变化时以当前输入为准。
+      deduped = reusedClockRows === deduped.length && prior.old.size === deduped.length
+        ? [...prior.old.values()] : [...byId.values()];
+    }
+  }
   const csv = personalRowsCsv(deduped);
   const digest = createHash('sha256').update(csv).digest('hex');
   const matches = snap => validId(snap?.id) && sameScope(snap, pipeline) &&
@@ -318,9 +421,18 @@ export async function ingestViaPipeline(
   } else {
     await mkdir(inputDir, { recursive: true, mode: 0o700 });
     await publishCsv(join(inputDir, spec.file), csv);
+    if (trackCapture) connection.observedAt = new Date().toISOString();
     snapshot = await service('capture_input_snapshot', connection);
   }
   if (!matches(snapshot)) throw new Error('缺少与本批 CSV 完全一致的输入快照');
+  if (trackCapture) {
+    // observedAt 必须精确匹配。本次请求的数据库创建时刻可能只保留到秒。
+    const created = clockMs(snapshot.createdAt);
+    if (snapshot.duplicate !== false || snapshot.observedAt !== connection.observedAt ||
+        !(created >= Date.parse(connection.observedAt) - 1000 && created <= Date.now() + 1000) ||
+        (reusedClockRows && (snapshot.id === prior.snapshot.id || snapshot.connectionId !== prior.snapshot.connectionId ||
+          snapshot.createdBy !== prior.snapshot.createdBy))) throw new Error('本次采集的独立快照回执不一致');
+  }
   const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
   if (preview) {
     const result = await service('preview_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full', sampleLimit: 3 });
@@ -334,11 +446,13 @@ export async function ingestViaPipeline(
       preview: result,
     };
   }
-  const reuseScheduledBuild = ['contactIdentities', 'interactions', 'evidences'].includes(key);
   const build = await service('run_pipeline', {
     pipelineId: pipeline.id, inputSnapshots, mode: 'full', ...(reuseScheduledBuild ? { reuseScheduledBuild: true } : {}),
   });
   const sourceSnapshotId = checkBuild(build, snapshot, pipeline, reuseScheduledBuild);
+  if (reusedClockRows && (build.release !== prior.build.release || build.startedBy !== prior.build.startedBy)) {
+    throw new Error('沿用采集时间的构建版本或身份已变化');
+  }
   const quarantinedIds = await quarantineIds(service, build, byId, spec.datasource);
   await waitApplied(service, build, spec.datasource, waitAppliedMs);
   await verifyProjection(service, build, { id: sourceSnapshotId, rowCount: snapshot.rowCount }, pipeline);
@@ -346,6 +460,10 @@ export async function ingestViaPipeline(
     pipeline: spec.pipelineName,
     buildId: build.id,
     snapshotId: snapshot.id,
+    ...(trackCapture && {
+      collectedAt: capture.collectedAt, snapshotObservedAt: snapshot.observedAt, snapshotCreatedAt: snapshot.createdAt,
+      sourceSnapshotId, reusedClockRows, ...(reusedClockRows && { clockBuildId: prior.build.id }),
+    }),
     submitted: deduped.length,
     inputRows: build.inputRows,
     emitted: build.emittedRows,
