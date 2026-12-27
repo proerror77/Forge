@@ -3630,15 +3630,16 @@ async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = 
     return true;
   });
 
+  const links = ['promisedBy', 'promisedTo', 'matter', 'supportingTasks', 'evidence'];
+  const related = typeof objects.followBatch === 'function'
+    ? await readRelationships(objects, joinReads, 'Commitment', filtered, links)
+    : null;
   const items = await joinReads(
     filtered.map(async c => {
-      const [promisedBy, promisedTo, matters, tasks, evidence] = await joinReads([
-        objects.follow(c.ref, 'promisedBy'),
-        objects.follow(c.ref, 'promisedTo'),
-        objects.follow(c.ref, 'matter'),
-        objects.follow(c.ref, 'supportingTasks'),
-        objects.follow(c.ref, 'evidence'),
-      ]);
+      // 旧引擎按承诺逐行发起读取，保留并发时的调用与报错顺序。
+      const [promisedBy, promisedTo, matters, tasks, evidence] = related
+        ? links.map(link => related.get(c.ref.id)[link])
+        : await joinReads(links.map(link => objects.follow(c.ref, link)));
       const dueMs = c.properties.dueAt ? Date.parse(c.properties.dueAt) : null;
       const isOverdue = Boolean(c.properties.isOpen && dueMs && Number.isFinite(dueMs) && dueMs < refMs);
       return {
@@ -4200,9 +4201,12 @@ async function listSubscriptions(
     return true;
   });
 
+  const related = typeof objects.followBatch === 'function'
+    ? await readRelationships(objects, joinReads, 'Subscription', filtered, ['matter'])
+    : null;
   const items = await joinReads(
     filtered.map(async r => {
-      const matters = await objects.follow(r.ref, 'matter');
+      const matters = related ? related.get(r.ref.id).matter : await objects.follow(r.ref, 'matter');
       return {
         ...r.properties,
         revision: r.revision,
