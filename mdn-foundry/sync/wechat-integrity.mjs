@@ -5,12 +5,13 @@ import {
   lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { prepareBackfill } from './wechat-archive.mjs';
 import { reconcileMessages } from './wechat-reconcile.mjs';
 import { publishEvidence } from './wechat-integrity-evidence.mjs';
+import { beginAudit, syncDirectory } from './wechat-integrity-audit.mjs';
 import { sendOwnerReceipt } from './wechat-health-receipt.mjs';
 
 const home = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
@@ -69,6 +70,7 @@ function save(file, state) {
   try {
     writeFileSync(tmp, JSON.stringify(state) + '\n', { mode: 0o600, flag: 'wx', flush: true });
     renameSync(tmp, file);
+    syncDirectory(dirname(file));
   } finally {
     rmSync(tmp, { force: true });
   }
@@ -150,7 +152,14 @@ export async function runIntegrity({
   try {
     const state = load(file);
     const persist = () => save(file, state);
+    if (now < Date.parse(state.lastCheckedAt)) throw new Error('integrity_clock_regression');
+    const audits = beginAudit(dir, state, persist, now);
     const at = iso(now);
+    // 同一毫秒的重试只补投原队列，避免重复执行和产生同 ID 异文。
+    if (state.lastCheckedAt === at && (state.gap?.lastRun === now || state.error)) {
+      await deliver(state, persist, notify, publish, now);
+      return report(state);
+    }
     const event = (type, id, details) => state.outbox.push({ type, id, at, details });
     const options = { dir, snapshotPath, inbox, now };
     state.error = null;
@@ -159,12 +168,13 @@ export async function runIntegrity({
     catch { state.error = 'archive_failed'; }
     const health = coverage(probe);
     const changed = JSON.stringify(state.health) !== JSON.stringify(health);
-    if (changed) event('DataSourceHealth', 'wx-health-' + now, { coverage: health });
-    state.health = health;
-    state.lastCheckedAt = at;
     const verifiedScope = typeof probe?.scopeHash === 'string' && probe.scopeHash.trim() &&
       probe.status !== 'waiting_snapshot' && health.checkedChatCount > 0 && health.expired === false
       ? probe.scopeHash : null;
+    audits.observe(changed, verifiedScope);
+    if (changed) event('DataSourceHealth', 'wx-health-' + now, { coverage: health });
+    state.health = health;
+    state.lastCheckedAt = at;
     if (health.gap && !state.gap) {
       const openedAt = !state.lastClosedAt && firstObservedAt ? iso(Date.parse(firstObservedAt)) : at;
       state.gap = { id: 'wx-gap-' + now, openedAt, candidates: 0, scopeHash: verifiedScope };
@@ -191,29 +201,41 @@ export async function runIntegrity({
       const days = gap.week !== week ? 30 : gap.day !== day ? 7 : 3;
       if (probe && (days > 3 || now - gap.lastRun >= HALF_HOUR || (changed && !health.gap))) {
         const queuePath = join(dir, gapId + '-candidates.json');
+        let batch, result;
         try {
-          const batch = await prepare({ ...options, days, run: true, activeGap: true, queuePath,
+          batch = await prepare({ ...options, days, run: true, activeGap: true, queuePath,
             gapOpenedAt: openedAt, expectedScopeHash: gap.scopeHash,
             sinceMs: Math.max(0, Date.parse(openedAt) - HALF_HOUR) });
+          if (!batch) state.error = 'backfill_failed';
+        } catch { state.error = 'backfill_failed'; }
+        if (!state.error) {
           const stats = counts(batch, 'sourceCount candidates staged invalid unknownChat outsideWindow ambiguous conflicts');
           const status = ['waiting_snapshot', 'waiting_source', 'staged', 'no_change'].includes(batch.status)
             ? batch.status : 'invalid';
           state.batch = { days, status, completeCoverage: batch.completeCoverage === true, ...stats };
-          event('BackfillRun', gapId + '-batch-' + now, { gapId, ...state.batch });
           gap.lastRun = now;
           gap.day = day;
           gap.week = week;
           if (count(batch.queueCount) !== null) gap.candidates = Math.max(gap.candidates, batch.queueCount);
-          persist();
-          const result = await reconcile({ queuePath, snapshotPath, now, days, apply: true });
+          audits.record({ type: 'BackfillRun', id: gapId + '-batch-' + now, at, details: { gapId, ...state.batch } });
+          try { result = await reconcile({ queuePath, snapshotPath, now, days, apply: true }); }
+          catch { state.error = 'reconcile_failed'; }
+        }
+        if (state.error) {
+          audits.record({ type: state.error === 'reconcile_failed' ? 'DataReconciliation' : 'BackfillRun',
+            id: gapId + '-failed-' + now, at, details: { gapId, days, status: state.error } });
+          audits.finish();
+        } else {
+          const { status } = state.batch;
           const audit = counts(result, 'total verified created pending conflicts company personal invalid unknown failed expired');
           state.reconciliation = audit;
-          event('DataReconciliation', gapId + '-audit-' + now, { gapId, days, ...audit });
+          audits.record({ type: 'DataReconciliation', id: gapId + '-audit-' + now, at, details: { gapId, days, ...audit } });
+          audits.finish(batch, result, verifiedScope);
           const verified = audit.total > 0 && audit.verified === audit.total && audit.total === gap.candidates &&
             ['pending', 'conflicts', 'invalid', 'unknown', 'failed', 'expired'].every(k => audit[k] === 0);
-          const clean = ['invalid', 'unknownChat', 'ambiguous', 'conflicts', 'outsideWindow'].every(k => stats[k] === 0);
+          const clean = ['invalid', 'unknownChat', 'ambiguous', 'conflicts', 'outsideWindow'].every(k => state.batch[k] === 0);
           if (verified && clean && state.batch.completeCoverage && !health.gap && !coverage(batch).gap &&
-              ['staged', 'no_change'].includes(status) && stats.sourceCount > 0 && gap.scopeHash &&
+              ['staged', 'no_change'].includes(status) && state.batch.sourceCount > 0 && gap.scopeHash &&
               now - Date.parse(openedAt) <= days * DAY) {
             event('DataGap', gapId + '-closed', { gapId, status: 'closed', openedAt, closedAt: at,
               coverage: health, reconciliation: audit });
@@ -221,10 +243,6 @@ export async function runIntegrity({
             state.lastClosedAt = at;
             state.gap = null;
           }
-        } catch {
-          state.error = state.batch && gap.lastRun === now ? 'reconcile_failed' : 'backfill_failed';
-          event(state.error === 'reconcile_failed' ? 'DataReconciliation' : 'BackfillRun',
-            gapId + '-failed-' + now, { gapId, days, status: state.error });
         }
       }
       if (state.gap && !gap.alert && now - Date.parse(openedAt) >= 2 * HALF_HOUR) {
