@@ -2587,6 +2587,14 @@ export function buildGatewayHostAppOptions({
     options.workflowLlmDriver = workflowLlmDriver;
   }
 
+  // 仅为同机部署的公司桥接预留繁忙时的响应时间，连接与鉴权仍由 Foundry 解析。
+  if (ontologyId === 'MDNCompany' && typeof env?.FOUNDRY_AIFDE_URL === 'string') {
+    const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/?$/.exec(env.FOUNDRY_AIFDE_URL)?.[1];
+    if (port && Number(port) <= 65535) {
+      options.aiFde = { timeoutMs: 45_000, statusTimeoutMs: 12_000 };
+    }
+  }
+
   const allowLocalHttp = isComputeAllowLocalHttpEnabled(env);
   const companyPipeline = ontologyId === 'MDNCompany' && config?.EIGOS_PIPELINE_SNAPSHOT_DIR;
   if (allowLocalHttp || companyPipeline) {
