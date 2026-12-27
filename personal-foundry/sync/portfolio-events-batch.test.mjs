@@ -445,3 +445,157 @@ test('日简报八项读取的发起顺序、并行上限和汇总保持不变',
     });
   }
 });
+
+// 模拟支持边属性的引擎。目标用独立副本，映射插入顺序与 bySource 不同。
+function withParticipantEdges(context, change = () => {}) {
+  const batch = context.objects.followBatch;
+  context.objects.followBatch = async (...args) => {
+    const result = await batch(...args);
+    const [refs, link, type, , options] = args;
+    if (type === 'Matter' && link === 'participants' && options.includeLinkProperties === true) {
+      result.edgesBySource = new Map(refs.map(({ id }) => [
+        id, result.bySource.get(id).length ? structuredClone(details) : [],
+      ]));
+      change(result, options, refs);
+    }
+    return result;
+  };
+  return context;
+}
+
+test('日简报仅对事项参与人请求边属性，保留各来源优先级、同人不同角色与脱敏值', async () => {
+  const rows = ['m2', 's1', 'm3', 'm1'].map(id => row('Matter', id, { isOpen: true }));
+  const roles = {
+    owner: { m2: { role: 'owner', active: false }, m3: { role: null, active: null } },
+    shared: { m2: { role: '不可回填' }, s1: { role: 'advisor' } },
+  };
+  const current = withParticipantEdges(graph([], { scopes: ['owner', 'shared'] }), (result, options) => {
+    assert.equal(options.sourcesVerified, true);
+    for (const [id, edges] of result.edgesBySource) {
+      if (edges.length) edges[0].properties = roles[options.sourceOwners.get(id)][id];
+    }
+  });
+  const legacy = graph([], { batch: false });
+  legacy.objects.readLinks = async ({ id }) => id === 'm1' ? [] : [
+    { target: people[0], properties: roles.owner[id] ?? roles.shared[id] }, details[1],
+  ];
+  for (const context of [legacy, current]) {
+    context.objects.queryAll = async ({ type }) => type === 'Matter' ? rows : type === 'Event' ? eventRows : [];
+  }
+  const run = context => handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context);
+  const daily = await run(current);
+  assert.deepEqual(daily, await run(legacy));
+  assert.deepEqual(daily.activeMatters.map(m => m.participants.map(p => p.role)), [
+    ['owner', 'advisor'], ['advisor', 'advisor'], [null, 'advisor'], [],
+  ]);
+  assert.deepEqual(current.reads.details, []);
+  assert.deepEqual(current.reads.single, []);
+  assert.ok(current.reads.max <= 4);
+  for (const { type, link, options } of current.reads.batches) {
+    if (type === 'Matter' && link === 'participants') assert.equal(options.includeLinkProperties, true);
+    else assert.ok(!Object.hasOwn(options, 'includeLinkProperties'));
+  }
+});
+
+test('参与人整批为空时也必须提供来源对应的空数组', async () => {
+  const rows = [matters[1]];
+  const empty = withParticipantEdges(graph(rows));
+  assert.deepEqual(await portfolio({}, empty), await portfolio({}, graph(rows, { batch: false })));
+  assert.deepEqual(empty.reads.details, []);
+  const missing = withParticipantEdges(graph(rows), result => result.edgesBySource.clear());
+  await assert.rejects(portfolio({}, missing), /参与人/);
+  assert.deepEqual(missing.reads.details, []);
+});
+
+test('跨批按来源配对，只有未提供边属性的批次回退，空关联不补读', async () => {
+  const rows = Array.from({ length: 1025 }, (_, i) => row('Matter', i === 513 ? 'm1' : 'x' + i, { isOpen: true }));
+  const current = withParticipantEdges(graph(rows), (result, options, refs) => {
+    if (refs[0].id === 'x512') delete result.edgesBySource;
+    if (refs[0].id === 'x1024') result.edgesBySource.get('x1024')[0].properties = {};
+  });
+  const legacy = graph(rows);
+  const read = legacy.objects.readLinks;
+  legacy.objects.readLinks = async (ref, link) => ref.id === 'x1024'
+    ? [{ target: people[0], properties: {} }, details[1]] : read(ref, link);
+  const result = await portfolio({}, current);
+  assert.deepEqual(result, await portfolio({}, legacy));
+  assert.deepEqual(current.reads.batches.filter(b => b.link === 'participants').map(b => b.ids.length), [512, 512, 1]);
+  assert.deepEqual(current.reads.details, rows.slice(512, 1024).filter(r => r.ref.id !== 'm1').map(r => [r.ref.id, 'participants']));
+  assert.deepEqual(result.matters.at(-1).participants[0], { id: 'a', name: null });
+  assert.ok(current.reads.max <= 4);
+});
+
+test('显式边映射有误时拒绝整批，不能逐项补读或丢弃多余内容', async () => {
+  for (const [reason, corrupt] of Object.entries({
+    截断: r => { r.truncated = true; },
+    未定义: r => { r.edgesBySource = undefined; },
+    空值: r => { r.edgesBySource = null; },
+    伪映射: r => { r.edgesBySource = Object.fromEntries(r.edgesBySource); },
+    来源缺失: r => r.edgesBySource.delete('m1'),
+    多余来源: r => r.edgesBySource.set('m0', []),
+    多余目标来源: r => r.bySource.set('m0', []),
+    来源数量一致但键不同: r => {
+      r.edgesBySource.delete('m1');
+      r.edgesBySource.set('m0', []);
+    },
+    非数组: r => r.edgesBySource.set('m1', {}),
+    空关联不符: r => r.edgesBySource.set('m1', details),
+    少边: (r, edges) => edges.pop(),
+    多边: (r, edges) => edges.push(edges[0]),
+    错序: (r, edges) => edges.reverse(),
+    空洞: (r, edges) => { delete edges[0]; },
+    目标版本变化: (r, edges) => { edges[0].target.revision++; },
+    目标属性变化: (r, edges) => { edges[0].target.properties.name = '非可见值'; },
+    目标类型错误: (r, edges) => {
+      edges[0].target.ref.type = 'Matter';
+      r.bySource.set('m2', edges.map(e => e.target));
+    },
+    同一来源重复参与人: (r, edges) => {
+      edges[1] = edges[0];
+      r.bySource.set('m2', edges.map(e => e.target));
+    },
+    目标版本错误: (r, edges) => {
+      edges[0].target.revision = -1;
+      r.bySource.set('m2', edges.map(e => e.target));
+    },
+    缺少属性: (r, edges) => { delete edges[0].properties; },
+    属性为空: (r, edges) => { edges[0].properties = null; },
+    属性为数组: (r, edges) => { edges[0].properties = []; },
+    属性为映射: (r, edges) => { edges[0].properties = new Map(); },
+    属性类型错误: (r, edges) => { edges[0].properties.role = {}; },
+    在任标志类型错误: (r, edges) => { edges[0].properties.active = 'false'; },
+    属性覆盖姓名: (r, edges) => { edges[0].properties.name = '非可见值'; },
+    属性覆盖身份: (r, edges) => { edges[0].properties.id = '其他'; },
+  })) {
+    const context = withParticipantEdges(graph(matters), r => corrupt(r, r.edgesBySource.get('m2')));
+    await assert.rejects(portfolio({}, context), /参与人|participants/, reason);
+    assert.deepEqual(context.reads.single, [], reason);
+    assert.deepEqual(context.reads.details, [], reason);
+  }
+});
+
+test('参与人边映射异常时等待同组其余关联结束并保留原始错误', async () => {
+  const context = withParticipantEdges(graph(matters), result => result.edgesBySource.delete('m1'));
+  const read = context.objects.followBatch;
+  const resume = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let settled = false;
+  context.objects.followBatch = async (...args) => {
+    const result = await read(...args);
+    if (args[1] !== 'participants') {
+      started.resolve();
+      await resume.promise;
+      throw new Error('稍后失败的读取');
+    }
+    return result;
+  };
+  const response = portfolio({}, context).catch(error => error).finally(() => { settled = true; });
+  await started.promise;
+  await turn();
+  const early = settled;
+  resume.resolve();
+  const error = await response;
+  assert.match(error.message, /参与人|participants/);
+  assert.equal(early, false);
+  assert.deepEqual(context.reads.details, []);
+});

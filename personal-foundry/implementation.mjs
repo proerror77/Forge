@@ -1551,6 +1551,36 @@ function relationshipGroup() {
 // 原有独立查询保留失败即返回的行为，只有日简报会向这些分支传入同一组等待逻辑。
 const joinNormally = reads => Promise.all(reads);
 
+// 参与人属性已由引擎脱敏。只接受与本批可见目标逐项相符的边，不跨来源按人员 ID 合并。
+function validParticipantBatch(group, bySource, edgesBySource) {
+  if (!(bySource instanceof Map) || !(edgesBySource instanceof Map)
+    || bySource.size !== group.length || edgesBySource.size !== group.length) return false;
+  const record = value => value !== null && typeof value === 'object'
+    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+  for (const { id } of group) {
+    const targets = bySource.get(id);
+    const edges = edgesBySource.get(id);
+    if (!Array.isArray(targets) || !Array.isArray(edges) || edges.length !== targets.length) return false;
+    const seen = new Set();
+    for (let i = 0; i < targets.length; i++) {
+      const person = targets[i];
+      const edge = edges[i];
+      if (!record(person) || !record(person.ref) || person.ref.type !== 'Person'
+        || typeof person.ref.id !== 'string' || !person.ref.id || seen.has(person.ref.id)
+        || !Number.isSafeInteger(person.revision) || person.revision < 0 || !record(person.properties)
+        || !record(edge) || !isDeepStrictEqual(edge.target, person)) return false;
+      seen.add(person.ref.id);
+      const props = edge.properties;
+      if (!record(props) || Object.hasOwn(props, 'id') || Object.hasOwn(props, 'name')) return false;
+      for (const key of ['role', 'responsibility', 'joinedAt', 'active']) {
+        if (Object.hasOwn(props, key) && props[key] !== null
+          && typeof props[key] !== (key === 'active' ? 'boolean' : 'string')) return false;
+      }
+    }
+  }
+  return true;
+}
+
 async function readRelationships(objects, joinReads, type, rows, links, edgeLink) {
   const refs = [...new Map(rows.map(r => [r.ref.id, r.ref])).values()];
   const related = new Map(refs.map(r => [r.id, {}]));
@@ -1558,22 +1588,33 @@ async function readRelationships(objects, joinReads, type, rows, links, edgeLink
   for (let i = 0; i < refs.length; i += RELATION_SOURCE_BATCH_SIZE) {
     const group = refs.slice(i, i + RELATION_SOURCE_BATCH_SIZE);
     const options = batch && await relationshipOptions(objects, type, group);
+    let needDetails = batch && Boolean(edgeLink);
     await joinReads(links.map(async link => {
       if (!batch) {
         return joinReads(group.map(async r => {
           related.get(r.id)[link] = link === edgeLink ? await objects.readLinks(r, link) : await objects.follow(r, link);
         }));
       }
-      const { bySource, truncated } = await objects.followBatch(group, link, type, type, options);
-      if (truncated !== false) throw new Error(type + ' 关联结果不完整：' + link);
+      const result = await objects.followBatch(
+        group, link, type, type, link === edgeLink ? { ...options, includeLinkProperties: true } : options,
+      );
+      if (result.truncated !== false) throw new Error(type + ' 关联结果不完整：' + link);
+      const { bySource } = result;
+      if (link === edgeLink && 'edgesBySource' in result) {
+        const { edgesBySource } = result;
+        if (!validParticipantBatch(group, bySource, edgesBySource)) throw new Error('事项参与人关联结果不一致，请重新查询');
+        for (const r of group) related.get(r.id)[link] = edgesBySource.get(r.id);
+        needDetails = false;
+        return;
+      }
       for (const r of group) {
         const targets = bySource.get(r.id);
         if (!Array.isArray(targets)) throw new Error(type + ' 关联缺少来源：' + link);
         related.get(r.id)[link] = targets;
       }
     }));
-    if (batch && edgeLink) {
-      // 只有 readLinks 会按字段权限返回边属性。空关联不再查询，其余必须与预读的可见目标完整一致。
+    if (needDetails) {
+      // 旧版或当前范围不支持批量边属性时，非空关联仍逐项核验可见目标。
       await joinReads(group.map(async r => {
         const entry = related.get(r.id);
         if (!entry[edgeLink].length) return;
