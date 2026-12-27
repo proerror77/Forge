@@ -304,7 +304,7 @@ function parseAndValidateExternalPayload(
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('payloadJson 必须为 JSON 对象');
   }
-  if (Object.hasOwn(parsed, '_personalSources')) throw new Error('Reserved personal source metadata');
+  if (Object.hasOwn(parsed, '_personalSources') || Object.hasOwn(parsed, '_personalBefore')) throw new Error('Reserved personal source metadata');
   const hasExternalAttendees =
     (Array.isArray(parsed.attendeeIds) && parsed.attendeeIds.length > 0) ||
     (Array.isArray(parsed.attendees) && parsed.attendees.length > 0);
@@ -3045,9 +3045,82 @@ async function verifyDeleteOwners(event, eventId, connector, query, follow) {
   }
 }
 
+// 手动日程和普通日程共用 SelfSync，隔离标识只出现在本人飞书的投影上。
+// 这里必须用本体原件重建全部字段，不能直接信任同步器提交的标题或说明。
+const manualCalendarKey = /^pcal-(?:create|upd|del)-/;
+// 单号可能经 makeId 规范化，必须与持久化的原始键一致。旧单没有来源时不能补造证明。
+function verifyManualCalendarRecord(row, args) {
+  const { id, dedupeKey, operation, connector, accessScope } = row.properties;
+  if (!guardedCalendarOps.has(operation) ||
+      (!manualCalendarKey.test(dedupeKey) && !manualCalendarKey.test(row.ref.id.replace(/^psync-/, '')))) return false;
+  if (!manualCalendarKey.test(dedupeKey) || id !== row.ref.id || makeId('psync-', dedupeKey) !== id ||
+      connector !== 'feishu_calendar' || accessScope !== 'PRIVATE' || !Array.isArray(args._personalSources) ||
+      args._personalSources.length !== 1 || args._personalSources[0]?.type !== 'Event') {
+    throw new PersonalSourceDrift();
+  }
+  return true;
+}
+
+function manualCalendarProjection(operation, args, event, connector, dedupeKey) {
+  const p = event?.properties;
+  const target = process.env.MDN_OWN_FEISHU_CALENDAR_ID?.trim();
+  const prefix = { calendar_create: 'pcal-create-', calendar_update: 'pcal-upd-', calendar_delete: 'pcal-del-' };
+  const allowed = ['calendarId', '_personalPlan', '_personalSources'];
+  if (operation !== 'calendar_create') allowed.push('eventId', '_personalBefore');
+  if (operation !== 'calendar_delete') allowed.push('summary', 'startAt', 'endAt', 'description');
+  if (!p || !dedupeKey.startsWith(prefix[operation]) || p.id !== event.ref.id ||
+      p.accessScope !== 'PRIVATE' || connector !== 'feishu_calendar' ||
+      Object.keys(args).some(key => !allowed.includes(key)) ||
+      !(args.calendarId === 'primary' || (target && args.calendarId === target)) ||
+      (operation !== 'calendar_create' && (p.calendarProvider !== 'feishu_primary' ||
+        p.externalCalendarEventId !== args.eventId))) throw new PersonalSourceDrift();
+  if (operation !== 'calendar_create') {
+    const prior = args._personalBefore;
+    if (!prior || prior.revision !== event.revision - 1 || !/^[a-f0-9]{64}$/.test(prior.digest) ||
+        !guardedWindow(prior.startAt, prior.endAt)) throw new PersonalSourceDrift();
+  }
+  if (operation === 'calendar_delete') return;
+  if (p.status !== 'confirmed' || !p.title?.trim() || !p.dedupeKey || !p.sourceChannel ||
+      /^\[(?:公司|company)\]/i.test(p.title.trim())) throw new PersonalSourceDrift();
+  return manualEventText(p);
+}
+
+function manualEventText(p) {
+  const lines = [
+    '**类型**：私人行程（独立个人本体 PersonalLife 物理隔离）',
+    `**PersonalLife ID**：\`${p.id}\``,
+  ];
+  if (p.locationText) lines.push(`**地点**：${p.locationText}`);
+  if (p.notes) lines.push(`\n**说明**：${p.notes}`);
+  lines.push(`\n---\n*来源渠道：${p.sourceChannel}｜个人隔离键：\`${p.dedupeKey}\`*`);
+  return { summary: `[私人] ${p.title}`, description: lines.join('\n') };
+}
+
+// 只保留原窗口及投影摘要。旧标题、归属和来源从同一个 Event 重建，备注只允许追加本次动作原因。
+function pinManualPrevious(operation, args, row, prior) {
+  const p = row.properties;
+  const deleting = operation === 'calendar_delete';
+  const reason = deleting ? '已取消：' : '改期原因：';
+  if (!prior || !Number.isSafeInteger(prior.revision) || prior.revision < 1 || prior.revision !== row.revision - 1 ||
+      !guardedWindow(prior.startAt, prior.endAt) || typeof prior.allDay !== 'boolean' ||
+      !['default', 'private'].includes(prior.visibility) ||
+      (prior.locationText !== null && typeof prior.locationText !== 'string') ||
+      (prior.notes !== null && typeof prior.notes !== 'string') ||
+      ((p.notes ?? null) !== prior.notes && !p.notes?.startsWith((prior.notes ? prior.notes + ' | ' : '') + reason)) ||
+      (deleting && ((p.locationText ?? null) !== prior.locationText ||
+        Date.parse(prior.startAt) !== Date.parse(p.window?.startAt) || Date.parse(prior.endAt) !== Date.parse(p.window?.endAt)))) {
+    throw new PersonalSourceDrift();
+  }
+  const old = manualEventText({ ...p, notes: prior.notes, locationText: prior.locationText });
+  args._personalBefore = { revision: prior.revision, startAt: prior.startAt, endAt: prior.endAt,
+    digest: sha256Short(JSON.stringify([old.summary, old.description, prior.visibility, prior.allDay]), 64) };
+}
+
 // A receipt can arrive from a prior deployment. A revision pin alone is not
 // proof that the original operation was valid against that revision.
-function verifyProjectionTarget(operation, args, event, task, connector) {
+function verifyProjectionTarget(operation, args, event, task, connector, dedupeKey) {
+  const manual = manualCalendarKey.test(dedupeKey) && guardedCalendarOps.has(operation)
+    ? manualCalendarProjection(operation, args, event, connector, dedupeKey) : undefined;
   if (args.guard === 'shared-private-calendar-v1') return;
   if (operation === 'task_complete' || (operation === 'task_reopen' && task)) {
     const p = task?.properties;
@@ -3074,10 +3147,10 @@ function verifyProjectionTarget(operation, args, event, task, connector) {
         ? !['confirmed', 'completed'].includes(p.status)
         : p.status !== 'confirmed') ||
       p.timeStatus !== 'confirmed' ||
-      p.title !== args.summary ||
+      (manual ? manual.summary : p.title) !== args.summary ||
       p.window?.startAt !== args.startAt ||
       p.window?.endAt !== args.endAt ||
-      (p.notes?.trim() ? p.notes : undefined) !== args.description
+      (manual ? manual.description : p.notes?.trim() ? p.notes : undefined) !== args.description
     ) throw new PersonalSourceDrift();
   }
   if (operation === 'task_create') {
@@ -3093,10 +3166,11 @@ function verifyProjectionTarget(operation, args, event, task, connector) {
 
 // Compare the planner's observation before creating the durable source pins.
 // A fresh pin alone could bless an old request against a different current row.
-async function verifyPersonalPlan(operation, args, event, task, connector, scope, graph, now) {
+async function verifyPersonalPlan(operation, args, event, task, connector, scope, graph, now, dedupeKey) {
   const plan = args._personalPlan;
   if (operation === 'task_reopen') verifyProjectionTarget(operation, args, event, task, connector);
   const calendar = ['calendar_create', 'calendar_update', 'calendar_delete'].includes(operation);
+  if (calendar && manualCalendarKey.test(dedupeKey) && (args.guard !== undefined || task)) throw new PersonalSourceDrift();
   if (args.guard === 'shared-private-calendar-v1' || (!calendar && !['task_create', 'task_complete'].includes(operation))) {
     if (plan !== undefined) throw new PersonalSourceDrift();
     return;
@@ -3106,7 +3180,10 @@ async function verifyPersonalPlan(operation, args, event, task, connector, scope
   if (!p || !plan || row.ref?.type !== (calendar ? 'Event' : 'Task') ||
       plan.id !== row.ref.id || !Number.isSafeInteger(plan.revision) || plan.revision !== row.revision ||
       scope !== (p.accessScope ?? 'PRIVATE') || scope === 'WORK') throw new PersonalSourceDrift();
-  verifyProjectionTarget(operation, args, event, task, connector);
+  if (calendar && manualCalendarKey.test(dedupeKey) && operation !== 'calendar_create') {
+    pinManualPrevious(operation, args, row, plan.previous);
+  }
+  verifyProjectionTarget(operation, args, event, task, connector, dedupeKey);
   if (calendar) {
     if (plan.provider !== (p.calendarProvider ?? null) || plan.calendarId !== args.calendarId ||
         plan.eventId !== (args.eventId ?? '') || plan.startAt !== p.window?.startAt || plan.endAt !== p.window?.endAt ||
@@ -3225,7 +3302,7 @@ function requestSelfSyncImpl(
     for (const linkedRef of [event, task].filter(Boolean)) {
       await rejectUnresolvedCreates(graph, linkedRef, connector, operation, parsedPayload.guard === 'shared-private-calendar-v1');
     }
-    await verifyPersonalPlan(operation, parsedPayload, linked, linkedTask, connector, accessScope, graph, nowIso(context));
+    await verifyPersonalPlan(operation, parsedPayload, linked, linkedTask, connector, accessScope, graph, nowIso(context), syncRecordId);
     protectSourcePins(operation, parsedPayload, linked, linkedTask);
 
     await graph.create(
@@ -3433,6 +3510,10 @@ function recordExternalSyncReceiptImpl(
     const syncPayload=JSON.parse(row.properties.payloadJson || '{}');
     const { operation, connector } = row.properties;
     if (outcome === 'dispatched') {
+      if (verifyManualCalendarRecord(row, syncPayload) &&
+          (typeof externalResourceId !== 'string' || !externalResourceId || externalResourceId.trim() !== externalResourceId)) {
+        throw new PersonalSourceDrift();
+      }
       verifyReceiptTarget(operation, syncPayload, externalResourceId);
       if (isTaskTransition(operation) && row.properties.status === 'dispatched') {
         verifyReceiptTarget(operation, syncPayload, row.properties.externalResourceId);
@@ -3442,7 +3523,7 @@ function recordExternalSyncReceiptImpl(
       row.properties.status==='failed'&&outcome==='dispatched')) return syncRecord;
     const [linkedEvent, linkedTask] = await verifySourceLinks(syncPayload, link => graph.follow(syncRecord, link));
     if (outcome === 'dispatched') {
-      verifyProjectionTarget(operation, syncPayload, linkedEvent, linkedTask, connector);
+      verifyProjectionTarget(operation, syncPayload, linkedEvent, linkedTask, connector, row.properties.dedupeKey);
     }
     const ts = nowIso(context);
     await graph.edit(
@@ -4635,10 +4716,11 @@ function receiptChannel(payload) {
         !Number.isSafeInteger(row.revision) || row.revision < 1 || !p ||
         p.operation !== operation || p.connector !== connector || p.governanceTier !== governanceTier ||
         !isDeepStrictEqual(JSON.parse(p.payloadJson), args)) throw new Error('External sync identity mismatch');
+    verifyManualCalendarRecord(row, args);
     if (p.status === 'queued' && args._personalSources) {
       const [event, task] = await verifySourceLinks(args, (link, type) =>
         completePage({ type, from: { object: row.ref, link }, limit: 2 }, signal));
-      verifyProjectionTarget(operation, args, event, task, connector);
+      verifyProjectionTarget(operation, args, event, task, connector, p.dedupeKey);
       linkedEvent = event;
     }
     return row;
@@ -4681,7 +4763,7 @@ function receiptChannel(payload) {
 
 // 单机部署。跨进程重领同一单只能补交已知回执。占位后崩溃须由人工对账。
 // 文件仅含绑定摘要及规范化结果，不存发送内容、令牌或原始错误。
-async function reserveDelivery(payload, key, beforeSend) {
+async function reserveDelivery(payload, key, beforeSend, manualCalendar) {
   if (!key || typeof key !== 'string') throw new Error('Missing effect identity');
   const digest = value => createHash('sha256').update(value).digest('hex');
   const dir = join(payload.callback.homeDir, 'effect-receipts-v2');
@@ -4690,6 +4772,7 @@ async function reserveDelivery(payload, key, beforeSend) {
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error('Unsafe delivery directory');
   const path = join(dir, digest(payload.syncRecordId));
   const binding = digest(JSON.stringify([payload.syncRecordId, payload.connector, payload.operation, key]));
+  const calendarProof = resourceId => digest(JSON.stringify([binding, payload.args, resourceId]));
   const store = (file, value) => {
     const fd = openSync(file, 'wx', 0o600);
     try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
@@ -4706,6 +4789,9 @@ async function reserveDelivery(payload, key, beforeSend) {
           !saved.receipt.externalResourceId.trim()))) throw new Error('Delivery identity mismatch');
     if (saved.receipt.outcome === 'dispatched') {
       verifyReceiptTarget(payload.operation, payload.args, saved.receipt.externalResourceId);
+      if (manualCalendar && saved.calendarProof !== calendarProof(saved.receipt.externalResourceId)) {
+        throw new Error('Unverified manual calendar receipt. Reconcile without sending');
+      }
       // Legacy successes could have echoed the request GUID with no provider proof.
       if (isTaskTransition(payload.operation) && saved.taskConfirmed !== true) {
         throw new Error('Unverified task receipt. Reconcile without sending');
@@ -4721,6 +4807,8 @@ async function reserveDelivery(payload, key, beforeSend) {
     store(path, { binding });
     return { save: receipt => store(path + '.receipt', {
       binding, receipt,
+      ...(manualCalendar && receipt.outcome === 'dispatched'
+        ? { calendarProof: calendarProof(receipt.externalResourceId) } : {}),
       ...(isTaskTransition(payload.operation) && receipt.outcome === 'dispatched' ? { taskConfirmed: true } : {}),
     }) };
   } catch (e) {
@@ -4729,7 +4817,7 @@ async function reserveDelivery(payload, key, beforeSend) {
   }
 }
 
-async function deliverOnce(payload, key, signal, send) {
+async function deliverOnce(payload, key, signal, send, checkCalendar) {
   const channel = receiptChannel(payload);
   const deadline = AbortSignal.timeout(5000);
   const check = signal ? AbortSignal.any([deadline, signal]) : deadline;
@@ -4745,12 +4833,22 @@ async function deliverOnce(payload, key, signal, send) {
     }
   }
   const row = await preflight(channel.read);
-  const entry = await reserveDelivery(payload, key, () => preflight(channel.beforeSend));
+  const manualCalendar = verifyManualCalendarRecord(row, payload.args);
+  const entry = await reserveDelivery(payload, key, async () => {
+    await preflight(channel.beforeSend);
+    if (manualCalendar) {
+      // 先核验飞书，再确认本体排队单没有变化。失败时尚未占位，更不会发出写命令。
+      await checkCalendar();
+      const recheck = AbortSignal.timeout(5000);
+      const latest = await channel.read(signal ? AbortSignal.any([signal, recheck]) : recheck);
+      if (latest.revision !== row.revision || latest.properties.status !== 'queued') throw new PersonalSourceDrift();
+    }
+  }, manualCalendar);
   let receipt = entry.receipt;
   if (!receipt) {
     if (row.properties.status !== 'queued') throw new Error('Sync record not queued');
     try {
-      const { resourceId, url } = await send();
+      const { resourceId, url } = await send(manualCalendar);
       if (typeof resourceId !== 'string' || !resourceId.trim() || resourceId.length > 180) {
         throw new Error('Missing provider result');
       }
@@ -4931,6 +5029,41 @@ async function confirmTaskTransition(parsed, operation, taskId, run) {
   return { resourceId: proof.guid };
 }
 
+async function checkManualCalendarTarget(operation, args, run) {
+  const common = ['--as', 'user', '--calendar-id', args.calendarId, '--format', 'json'];
+  const positive = value => value?.ok === true && !value.error && (value.code == null || Number(value.code) === 0);
+  const cal = await run(['calendar', 'calendars', 'get', ...common]);
+  const calendar = cal?.data?.calendar ?? cal?.data;
+  const id = calendar?.calendar_id;
+  if (!positive(cal) || !id || (id !== args.calendarId &&
+      !(args.calendarId === 'primary' && id === process.env.MDN_OWN_FEISHU_CALENDAR_ID?.trim())) ||
+      calendar.role !== 'owner' || calendar.permissions !== 'private' || calendar.is_deleted || calendar.deleted) {
+    throw new PersonalSourceDrift();
+  }
+  // 新建同样要确认仍是本人的私有日历，此时没有可读取的既有事件。
+  if (operation === 'calendar_create') return;
+  const target = [...common, '--event-id', args.eventId];
+  const previous = args._personalBefore;
+  const list = await run(['calendar', '+list-attendees', ...target]);
+  if (!positive(list) || list.data?.has_more !== false || list.data.page_token || list.data.next_page_token ||
+      !Array.isArray(list.data.attendees) || list.data.attendees.length) throw new PersonalSourceDrift();
+  const response = await run(['calendar', '+get', ...target]);
+  const event = guardedRow(response);
+  const day = t => t?.date && !t.datetime ? Date.parse(t.date + 'T09:00:00+08:00') : guardedMillis(t);
+  const allDay = Boolean(event?.start_time?.date && !event.start_time.datetime);
+  if (!positive(response) || response.data?.has_more || response.data?.items || response.data?.events ||
+      response.data?.is_deleted || response.data?.deleted || response.data?.is_cancelled ||
+      (response.data?.status !== undefined && response.data.status !== 'confirmed') ||
+      event?.event_id !== args.eventId || event.calendar_id !== id ||
+      event.organizer_calendar_id !== id || event.is_organizer === false || event.status !== 'confirmed' ||
+      event.is_deleted || event.deleted || event.is_cancelled || event.recurrence || event.recurring_event_id ||
+      event.is_exception || event.is_recurring || event.has_more_attendees || event.attendees?.length ||
+      day(event.start_time) !== Date.parse(previous.startAt) || day(event.end_time) !== Date.parse(previous.endAt) ||
+      sha256Short(JSON.stringify([event.summary, event.description, event.visibility, allDay]), 64) !== previous.digest) {
+    throw new PersonalSourceDrift();
+  }
+}
+
 async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal }) {
   const { operation, args = {} } = payload ?? {};
   const env = buildConnectorExecEnv();
@@ -5073,21 +5206,49 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       throw new Error(`Personal FeishuConnectorEffect 不支持的操作: ${operation}`);
   }
 
-  return deliverOnce(payload, idempotencyKey, signal, async () => {
-    const guarded=args.guard==='shared-private-calendar-v1';
-    const run=async argv=>{
-      try { return parseJsonBestEffort((await execFileAsync('lark-cli',argv,{env,timeout:40_000,signal,maxBuffer:8*1024*1024})).stdout); }
-      catch(error) {
-        const parsed=parseJsonBestEffort(error.stdout || error.stderr);
-        if(guarded&&guardedAbsent(parsed))return parsed;
-        throw error;
-      }
-    };
+  const guarded=args.guard==='shared-private-calendar-v1';
+  const run=async argv=>{
+    try { return parseJsonBestEffort((await execFileAsync('lark-cli',argv,{env,timeout:40_000,signal,maxBuffer:8*1024*1024})).stdout); }
+    catch(error) {
+      const parsed=parseJsonBestEffort(error.stdout || error.stderr);
+      if(guarded&&guardedAbsent(parsed))return parsed;
+      throw error;
+    }
+  };
+  return deliverOnce(payload, idempotencyKey, signal, async manualCalendar => {
     const parsed=guarded?await applyGuardedPersonalCalendar(operation,args,idempotencyKey,run):await run(cliArgs);
     if (parsed?.ok !== true || parsed.error || (parsed.code != null && Number(parsed.code) !== 0)) {
       throw new Error('Missing positive Feishu acknowledgement');
     }
     if (isTaskTransition(operation)) return confirmTaskTransition(parsed, operation, args.taskId, run);
+    // 手动日程只能使用提供方明确返回的事件 ID。请求本身和其他资源的 ID 都不是回执。
+    if (manualCalendar) {
+      const data = parsed.data;
+      const resourceId = data?.event?.event_id ?? data?.event_id;
+      const ownId = process.env.MDN_OWN_FEISHU_CALENDAR_ID?.trim();
+      const matchesCalendar = id => id === undefined || id === args.calendarId ||
+        (args.calendarId === 'primary' && ownId && id === ownId);
+      if (typeof resourceId !== 'string' || !resourceId || resourceId.trim() !== resourceId ||
+          (data.event_id !== undefined && data.event_id !== resourceId) ||
+          (data.event?.event_id !== undefined && data.event.event_id !== resourceId) ||
+          (data.deleted !== undefined && data.deleted !== (operation === 'calendar_delete')) ||
+          !matchesCalendar(data.calendar_id) || !matchesCalendar(data.event?.calendar_id)) {
+        throw new Error('私人日程缺失确切提供方回执');
+      }
+      // 成功响应中的 ID 也可能只是请求回显。创建和改期须核实完整投影，删除须有明确删除结果。
+      const event = data.event ?? data;
+      const deleting = operation === 'calendar_delete';
+      const states = [data.status, event.status].filter(status => status !== undefined);
+      if (!event.event_id || !(event.calendar_id ?? data.calendar_id) ||
+          states.some(status => deleting ? !['deleted', 'cancelled'].includes(status) : status !== 'confirmed') ||
+          (deleting ? data.deleted !== true || event.deleted === false || data.is_deleted === false || event.is_deleted === false
+            : event.status !== 'confirmed' || event.deleted || event.is_deleted || event.is_cancelled ||
+              data.is_deleted || data.is_cancelled || event.summary !== args.summary || event.description !== args.description ||
+              !guardedSame(event, args.startAt, args.endAt))) {
+        throw new Error('私人日程提供方状态或内容与操作不一致');
+      }
+      return { resourceId, url: data.url };
+    }
     const createdTaskGuid = parsed?.data?.task?.guid ?? parsed?.data?.guid ?? null;
     if (operation === 'task_create' && !createdTaskGuid) {
       throw new Error('Feishu task_create returned no task guid');
@@ -5105,7 +5266,7 @@ async function executeFeishuConnectorEffect(payload, { idempotencyKey, signal })
       (['calendar_update', 'calendar_delete'].includes(operation) ? args.eventId : undefined) ??
       (operation === 'drive_share' ? args.token : undefined);
     return { resourceId, url: parsed?.data?.url ?? parsed?.data?.document?.url };
-  });
+  }, () => checkManualCalendarTarget(operation, args, run));
 }
 
 function buildRawRfc2822Email({ to, cc, subject, body }) {

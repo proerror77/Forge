@@ -706,7 +706,7 @@ export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOK
   }
   const parsed = parseJsonSafe(res.stdout);
   const rawEvents = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? parsed?.data?.events ?? parsed?.items);
-  if (parsed?.ok === false || !Array.isArray(rawEvents)) {
+  if (parsed?.ok === false || parsed?.error || (parsed?.code != null && Number(parsed.code) !== 0) || !Array.isArray(rawEvents)) {
     return { status: 'error', error: '飞书日历快照无有效事件列表', events: [] };
   }
   const events = rawEvents.map(ev => ({
@@ -717,9 +717,16 @@ export async function fetchFeishuAgenda(nowDate, daysAhead = DEFAULT_AGENDA_LOOK
     startAt: normalizeBeijingIso(ev?.start_time?.datetime ?? ev?.start_time?.date ?? ev?.start_time),
     endAt: normalizeBeijingIso(ev?.end_time?.datetime ?? ev?.end_time?.date ?? ev?.end_time),
     status: String(ev?.status ?? '').toLowerCase(),
+    visibility: ev?.visibility,
+    // 不把参与人信息带出快照。缺少组织者或参与人清单时，不能证明是本人独占的单次活动。
+    ownedSingleEvent: Boolean(ev?.calendar_id && ev.organizer_calendar_id === ev.calendar_id &&
+      ev.is_organizer !== false && Array.isArray(ev.attendees) && ev.attendees.length === 0 &&
+      !ev.has_more_attendees && !ev.recurrence && !ev.recurring_event_id && !ev.is_exception &&
+      !ev.is_deleted && !ev.deleted && !ev.is_cancelled && !ev.is_recurring && ['default', 'private'].includes(ev.visibility)),
     isAllDay: Boolean(ev?.start_time?.date && !ev?.start_time?.datetime),
   }));
-  return { status: 'ok', events };
+  const partial = [parsed, parsed?.data].some(page => page?.has_more === true || page?.page_token);
+  return { status: 'ok', events, partial };
 }
 
 export function findMatchingFeishuEvent(candidate, agendaEvents, dedupeKey) {
@@ -1000,9 +1007,12 @@ async function loadPersonalContext(personalClient) {
     const res = await personalClient.evaluateFunction('ListEvents', {
       includeCancelled: true,
     });
+    if (!Array.isArray(res?.items) || res.count !== res.items.length) {
+      throw new Error('个人日程清单不完整');
+    }
     return {
       available: true,
-      existingSchedules: (res?.items ?? []).map(ev => ({
+      existingSchedules: res.items.map(ev => ({
         ...ev,
         name: ev.title,
         startAt: ev.window?.startAt ?? ev.startAt ?? null,
@@ -1249,7 +1259,25 @@ export function classifyCandidatesWithRules({ candidates, companyContext, nowDat
 // Sanitization & Partitioning (Create / Cancel / Reschedule × Company / Personal)
 // ---------------------------------------------------------------------------
 
-export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agendaEvents = []) {
+function privateCalendarKeys(agenda, personal = []) {
+  const ids = new Set();
+  for (const row of personal) {
+    if (row.externalCalendarEventId && row.calendarProvider !== 'google_primary') ids.add(row.externalCalendarEventId.trim());
+    for (const sync of row.externalSyncs ?? []) {
+      if (sync.connector === 'feishu_calendar' && sync.status === 'dispatched' && sync.externalResourceId) {
+        ids.add(sync.externalResourceId.trim());
+      }
+    }
+  }
+  return new Set(agenda.filter(event =>
+    /^\s*\[(?:私人|个人|private)\]/i.test(event.summary) ||
+    /PersonalLife ID|个人隔离键|Personal Life ref:/.test(event.description) ||
+    (calendarIdentity(event).provider === 'feishu_primary' && ids.has(event.eventId))
+  ).map(event => calendarIdentityKey(calendarIdentity(event))));
+}
+
+export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agendaEvents = [],
+  privateKeys = privateCalendarKeys(agendaEvents)) {
   const companyEvents = [];
   const personalEvents = [];
   const companyMutations = [];
@@ -1298,10 +1326,9 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
         ignoredEvents.push({ reason: `unknown_targetCalendarEventId(${targetId})`, title: item.title ?? '' });
         continue;
       }
-      const mutKey = JSON.stringify([operation, targetEvent.calendarId, targetId]);
-      if (seenMutationTargets.has(mutKey)) continue;
-      seenMutationTargets.add(mutKey);
-
+      if (/^\s*\[(?:私人|个人|private)\]/i.test(item.title)) {
+        privateKeys.add(calendarIdentityKey(calendarIdentity(targetEvent)));
+      }
       const rawTitle = String(item.title || targetEvent.summary || '')
         .replace(/^\[(?:公司|私人|个人|company|private)\]\s*/i, '')
         .trim();
@@ -1321,6 +1348,11 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
         }
       }
 
+      // 同一目标的不同改期不能提前合并；保留所有冲突，写入前统一拦截。
+      const mutKey = JSON.stringify([scope, operation, targetEvent.calendarId, targetId,
+        ...(scope === 'personal' && operation === 'reschedule' ? [startAt, endAt, location] : [])]);
+      if (seenMutationTargets.has(mutKey)) continue;
+      seenMutationTargets.add(mutKey);
       const mutation = {
         operation,
         scope,
@@ -1328,6 +1360,7 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
         targetCalendarId: targetEvent.calendarId,
         targetSummary: targetEvent.summary,
         targetStartAt: targetEvent.startAt,
+        ...(scope === 'personal' ? { targetEndAt: targetEvent.endAt } : {}),
         title,
         calendarSummary: scope === 'company' ? `[公司] ${title}` : `[私人] ${title}`,
         startAt,
@@ -1372,6 +1405,10 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
     seenDedupeKeys.add(dedupeKey);
 
     if (scope === 'company') {
+      if (/^\s*\[(?:私人|个人|private)\]/i.test(item.title)) {
+        ignoredEvents.push({ reason: 'calendar_domain_conflict' });
+        continue;
+      }
       const eventKind = COMPANY_EVENT_KINDS.has(item.eventKind) ? item.eventKind : 'client_meeting';
       const match = matchScheduleRelationships(`${title} ${notes ?? ''}`, companyContext.organizationsSource, companyContext.opportunitiesByOrg);
       const organizationId = match.organizationId ?? null;
@@ -1424,7 +1461,21 @@ export function sanitizeAndSplitExtractedEvents(rawEvents, companyContext, agend
     }
   }
 
-  return { companyEvents, personalEvents, companyMutations, personalMutations, ignoredEvents };
+  // 先统一核对两域的完整目标身份。冲突时不向公司传递私人标题、原因、事件 ID 或待审批动作。
+  const key = intent => calendarIdentityKey(calendarIdentity({
+    eventId: intent.targetCalendarEventId, calendarId: intent.targetCalendarId,
+  }));
+  const companyTargets = new Set(companyMutations.map(key));
+  for (const intent of personalMutations) privateKeys.add(key(intent));
+  const permitted = (intent, blocked) => {
+    if (!blocked.has(key(intent))) return true;
+    ignoredEvents.push({ reason: 'calendar_domain_conflict' });
+    return false;
+  };
+  return { companyEvents, personalEvents, ignoredEvents,
+    companyMutations: companyMutations.filter(intent => permitted(intent, privateKeys)),
+    personalMutations: personalMutations.filter(intent => permitted(intent, companyTargets)),
+  };
 }
 
 function buildCompanyCalendarDescription(ev, scheduleEventId, companyContext) {
@@ -1454,15 +1505,79 @@ function buildCompanyCalendarDescription(ev, scheduleEventId, companyContext) {
   return lines.join('\n');
 }
 
-function buildPersonalCalendarDescription(ev, personalScheduleId = null) {
+function buildPersonalCalendarDescription(ev) {
   const lines = [
-    `**类型**：私人行程（独立个人本体 PersonalLife 物理隔离）`,
-    ...(personalScheduleId ? [`**PersonalLife ID**：\`${personalScheduleId}\``] : []),
+    '**类型**：私人行程（独立个人本体 PersonalLife 物理隔离）',
+    `**PersonalLife ID**：\`${ev.id}\``,
   ];
-  if (ev.location) lines.push(`**地点**：${ev.location}`);
+  if (ev.locationText) lines.push(`**地点**：${ev.locationText}`);
   if (ev.notes) lines.push(`\n**说明**：${ev.notes}`);
   lines.push(`\n---\n*来源渠道：${ev.sourceChannel}｜个人隔离键：\`${ev.dedupeKey}\`*`);
   return lines.join('\n');
+}
+
+function ownCalendar(calendarId) {
+  return calendarId === DEFAULT_CALENDAR_ID ||
+    (Boolean(calendarId) && calendarId === process.env.MDN_OWN_FEISHU_CALENDAR_ID?.trim());
+}
+
+// 只读回刚落账的这一个对象，不能用分类模型、旧列表或自行递增的版本生成同步证明。
+async function readPersonalEvent(client, ref) {
+  if (ref?.type !== 'Event' || !ref.id) throw new Error('个人日程动作没有返回 Event');
+  const row = await client.service('read_object', { object: ref });
+  const p = row?.properties;
+  if (row?.ref?.type !== 'Event' || row.ref.id !== ref.id || p?.id !== ref.id ||
+      !Number.isSafeInteger(row.revision) || row.revision < 1 || p.accessScope !== 'PRIVATE' ||
+      (p.calendarProvider && p.calendarProvider !== 'feishu_primary')) {
+    throw new Error('个人日程来源、权限或版本不符');
+  }
+  return row;
+}
+
+export function buildPersonalCalendarPayload(row, operation, calendarId, eventId = '', before, target) {
+  const p = row.properties;
+  const create = operation === 'calendar_create';
+  const cancel = operation === 'calendar_delete';
+  if ((!create && !cancel && operation !== 'calendar_update') || !ownCalendar(calendarId) ||
+      p.accessScope !== 'PRIVATE' || p.calendarSyncState !== 'pending' ||
+      (create ? p.externalCalendarEventId || eventId || (p.calendarProvider && p.calendarProvider !== 'feishu_primary')
+        : !eventId || p.externalCalendarEventId !== eventId || p.calendarProvider !== 'feishu_primary') ||
+      (cancel ? p.status !== 'cancelled' : p.status !== 'confirmed' || p.timeStatus !== 'confirmed') ||
+      !(Date.parse(p.window?.endAt) > Date.parse(p.window?.startAt))) {
+    throw new Error('个人日程状态或目标不符，禁止派发');
+  }
+  if (!create && (before?.revision !== row.revision - 1 || before.ref.id !== row.ref.id ||
+      target?.eventId !== eventId || target.calendarId !== calendarId ||
+      !personalTargetIsExact(target, calendarId, before.properties))) {
+    throw new Error('缺少变更前的个人日程投影');
+  }
+  const { startAt, endAt } = p.window;
+  return {
+    _personalPlan: {
+      ...(!create && { previous: {
+        revision: before.revision, startAt: target.startAt, endAt: target.endAt,
+        locationText: before.properties.locationText ?? null, notes: before.properties.notes ?? null,
+        visibility: target.visibility, allDay: target.isAllDay,
+      } }),
+      id: row.ref.id, revision: row.revision, calendarId, eventId, provider: p.calendarProvider ?? null,
+      startAt, endAt,
+      ...(create && { accessScope: p.accessScope, sourceChannel: p.sourceChannel ?? null }),
+    },
+    calendarId,
+    ...(!create && { eventId }),
+    ...(!cancel && { summary: `[私人] ${p.title}`, startAt, endAt, description: buildPersonalCalendarDescription(p) }),
+  };
+}
+
+function personalTargetIsExact(event, calendarId, source) {
+  return event?.eventId && event.ownedSingleEvent && ownCalendar(event.calendarId) &&
+    (calendarId === DEFAULT_CALENDAR_ID || calendarId === event.calendarId) &&
+    event.status === 'confirmed' && source?.accessScope === 'PRIVATE' && source.status === 'confirmed' &&
+    source.timeStatus === 'confirmed' && source.dedupeKey && source.id && source.sourceChannel &&
+    !/^\s*\[(?:公司|company)\]/i.test(source.title) &&
+    event.summary === `[私人] ${source.title}` && event.description === buildPersonalCalendarDescription(source) &&
+    Date.parse(event.startAt) === Date.parse(source.window?.startAt) &&
+    Date.parse(event.endAt) === Date.parse(source.window?.endAt) && Date.parse(event.endAt) > Date.parse(event.startAt);
 }
 
 // ---------------------------------------------------------------------------
@@ -1715,13 +1830,14 @@ export async function runScheduleSync(opts) {
   }
 
   // 4. Sanitize & strictly partition create vs cancel/reschedule × company vs personal
+  const privateKeys = privateCalendarKeys(agendaEvents, personalContext.existingSchedules);
   const {
     companyEvents,
     personalEvents,
     companyMutations,
     personalMutations,
     ignoredEvents,
-  } = sanitizeAndSplitExtractedEvents(classification.events, companyContext, agendaEvents);
+  } = sanitizeAndSplitExtractedEvents(classification.events, companyContext, agendaEvents, privateKeys);
 
   // 5A. 新建或匹配公司日程。来源 Indexing 成功后才允许提交日历 Action。
   const companyResults = [];
@@ -1748,6 +1864,10 @@ export async function runScheduleSync(opts) {
     const calendar = identity && calendarIndex.resolve(identity, event.description);
     const existing = prior[0] ?? calendar?.row;
     const previousIdentity = existing?.externalCalendarEventId ? calendarIdentity(existing) : null;
+    if ([identity, previousIdentity].some(id => id && privateKeys.has(calendarIdentityKey(id)))) {
+      ignoredEvents.push({ reason: 'calendar_domain_conflict' });
+      continue;
+    }
     const bindingConflict = identity && previousIdentity &&
       (previousIdentity.eventId !== identity.eventId || previousIdentity.provider !== identity.provider ||
         (previousIdentity.calendarId && previousIdentity.calendarId !== identity.calendarId));
@@ -1865,6 +1985,10 @@ export async function runScheduleSync(opts) {
       organizationId: row.organizationId, opportunityId: row.opportunityId, projectId: row.projectId, commitmentId: row.commitmentId,
     };
     const matching = matchCompanyCalendar(candidate, agendaEvents, opts.calendarId);
+    if ([matching.event, row].some(item => item && privateKeys.has(calendarIdentityKey(calendarIdentity(item))))) {
+      ignoredEvents.push({ reason: 'calendar_domain_conflict' });
+      continue;
+    }
     const matched = matching.event && calendarIndex.resolve(calendarIdentity(matching.event), matching.event.description);
     const issue = matching.issue ?? matched?.issue ??
       (calendarIndex.blocked.has(row.id) || (matched?.row && matched.row.id !== row.id) || byDedupe.get(row.dedupeKey)?.length > 1
@@ -1889,17 +2013,22 @@ export async function runScheduleSync(opts) {
     );
   }
 
+  if (opts.mode === 'apply' && (personalEvents.length || personalMutations.length) &&
+      (!personalContext.available || !ownCalendar(opts.calendarId) ||
+       feishuAgendaRes.status !== 'ok' || feishuAgendaRes.partial)) {
+    throw new Error('个人日程或本人日历快照不完整，禁止派发');
+  }
+
   const personalResults = [];
   const personalByDedupe = new Map(personalContext.existingSchedules.map(e => [e.dedupeKey, e]));
-  const personalByCalId = new Map(
-    personalContext.existingSchedules
-      .filter(e => e.externalCalendarEventId)
-      .map(e => [e.externalCalendarEventId, e]),
-  );
+  const personalOwners = id => personalContext.existingSchedules.filter(e =>
+    e.externalCalendarEventId?.trim() === id || e.externalSyncs?.some(sync =>
+      sync.connector === 'feishu_calendar' && sync.status === 'dispatched' && sync.externalResourceId?.trim() === id));
 
   for (const ev of personalEvents) {
     const existingPersonal = personalByDedupe.get(ev.dedupeKey) ?? null;
-    const matchedCal = findMatchingFeishuEvent(ev, agendaEvents, ev.dedupeKey);
+    const matches = agendaEvents.filter(item => findMatchingFeishuEvent(ev, [item], ev.dedupeKey));
+    const matchedCal = matches[0];
     const personalScheduleId = `psched-${ev.dedupeKey}`.slice(0, 80);
 
     if (opts.mode === 'dry-run') {
@@ -1919,7 +2048,17 @@ export async function runScheduleSync(opts) {
       continue;
     }
 
-    const pschedRef = await personalClient.applyAction(
+    const owners = matchedCal ? personalOwners(matchedCal.eventId) : [];
+    if ((existingPersonal && (existingPersonal.accessScope !== 'PRIVATE' ||
+          (existingPersonal.calendarProvider && existingPersonal.calendarProvider !== 'feishu_primary') ||
+          (existingPersonal.externalCalendarEventId && existingPersonal.externalCalendarEventId !== matchedCal?.eventId))) ||
+        (matchedCal && (matches.length !== 1 || owners.length !== 1 || owners[0].id !== existingPersonal?.id ||
+          companyContext.existingSchedules.some(e => e.externalCalendarEventId === matchedCal.eventId) ||
+          !personalTargetIsExact(matchedCal, opts.calendarId, existingPersonal)))) {
+      personalResults.push({ operation: 'create', calendarAction: 'pending_review', isolatedFromMdnCompany: true });
+      continue;
+    }
+    const pschedRef = existingPersonal?.ref ?? await personalClient.applyAction(
       'ScheduleEvent',
       `psched-rec-${ev.dedupeKey}`,
       compact({
@@ -1939,23 +2078,31 @@ export async function runScheduleSync(opts) {
       }),
     );
 
-    const latestPersonal = await personalClient.evaluateFunction('ListEvents', {
-      includeCancelled: true,
-    });
-    const currentPersonal = (latestPersonal.items ?? []).find(x => x.id === pschedRef.id);
-    const calendarEventId = currentPersonal?.externalCalendarEventId ?? matchedCal?.eventId ?? null;
+    const current = await readPersonalEvent(personalClient, pschedRef);
+    const currentPersonal = current.properties;
+    const calendarEventId = currentPersonal.externalCalendarEventId ?? matchedCal?.eventId ?? null;
     let calendarAction = 'already_synced';
     let dispatchId = null;
 
-    if (currentPersonal && currentPersonal.calendarSyncState !== 'synced') {
-      if (calendarEventId) {
+    if (currentPersonal.status !== 'confirmed' ||
+        (existingPersonal && current.revision !== existingPersonal.revision) ||
+        currentPersonal.dedupeKey !== ev.dedupeKey || currentPersonal.title !== ev.title ||
+        currentPersonal.window?.startAt !== ev.startAt || currentPersonal.window?.endAt !== ev.endAt ||
+        (calendarEventId && (calendarEventId !== matchedCal?.eventId ||
+          !personalTargetIsExact(matchedCal, opts.calendarId, currentPersonal))) ||
+        (currentPersonal.calendarSyncState === 'synced' && !currentPersonal.externalCalendarEventId)) {
+      calendarAction = 'pending_review';
+    } else if (currentPersonal.calendarSyncState !== 'synced') {
+      if (currentPersonal.calendarSyncState !== 'pending') {
+        calendarAction = 'pending_review';
+      } else if (calendarEventId) {
         calendarAction = 'linked_existing_feishu_event';
         await personalClient.applyAction(
           'MarkEventExternalSynced',
-          `psched-sync-${ev.dedupeKey}-${currentPersonal.revision}`,
+          `psched-sync-${ev.dedupeKey}-${current.revision}`,
           {
             event: pschedRef,
-            expectedRevision: currentPersonal.revision,
+            expectedRevision: current.revision,
             calendarProvider: 'feishu_primary',
             externalCalendarEventId: calendarEventId,
             calendarSyncState: 'synced',
@@ -1972,13 +2119,7 @@ export async function runScheduleSync(opts) {
             connector: 'feishu_calendar',
             operation: 'calendar_create',
             targetSummary: `${ev.calendarSummary} (${ev.startAt} ~ ${ev.endAt})`.slice(0, 200),
-            payloadJson: JSON.stringify({
-              calendarId: opts.calendarId,
-              summary: ev.calendarSummary,
-              startAt: ev.startAt,
-              endAt: ev.endAt,
-              description: buildPersonalCalendarDescription(ev, pschedRef.id),
-            }),
+            payloadJson: JSON.stringify(buildPersonalCalendarPayload(current, 'calendar_create', opts.calendarId)),
             accessScope: 'PRIVATE',
             event: pschedRef,
           }),
@@ -2009,7 +2150,37 @@ export async function runScheduleSync(opts) {
   //     HARD PRIVACY INVARIANT: ZERO calls to MDNCompany PostgreSQL!
   const personalMutationResults = [];
   for (const mut of personalMutations) {
-    const linkedPersonal = personalByCalId.get(mut.targetCalendarEventId) ?? null;
+    const owners = personalOwners(mut.targetCalendarEventId);
+    const linkedPersonal = owners[0];
+    const targets = agendaEvents.filter(e => e.eventId === mut.targetCalendarEventId);
+    const target = targets[0];
+    const pending = { operation: mut.operation, targetCalendarEventId: mut.targetCalendarEventId,
+      calendarAction: 'pending_review', isolatedFromMdnCompany: true };
+    // 分类只表明意图，不能赋予归属。失联时不按标题或时间创造一条新绑定。
+    if (targets.length !== 1 || owners.length !== 1 ||
+        personalMutations.some(other => other !== mut && other.targetCalendarEventId === target.eventId) ||
+        companyContext.existingSchedules.some(e => e.externalCalendarEventId === target.eventId) ||
+        !personalTargetIsExact(target, opts.calendarId, linkedPersonal) ||
+        linkedPersonal.calendarProvider !== 'feishu_primary' || linkedPersonal.calendarSyncState !== 'synced' ||
+        linkedPersonal.externalCalendarEventId !== target.eventId) {
+      personalMutationResults.push(pending);
+      continue;
+    }
+    const pschedRef = linkedPersonal.ref;
+    const before = await readPersonalEvent(personalClient, pschedRef);
+    const original = before.properties;
+    if (before.revision !== linkedPersonal.revision || original.calendarSyncState !== 'synced' ||
+        original.calendarProvider !== 'feishu_primary' || original.externalCalendarEventId !== target.eventId ||
+        !personalTargetIsExact(target, opts.calendarId, original)) {
+      personalMutationResults.push(pending);
+      continue;
+    }
+    if (mut.operation === 'reschedule' && Date.parse(mut.startAt) === Date.parse(original.window.startAt) &&
+        Date.parse(mut.endAt) === Date.parse(original.window.endAt) &&
+        (mut.location == null || mut.location === original.locationText)) {
+      personalMutationResults.push({ ...pending, calendarAction: 'already_synced', linkedPersonalScheduleId: pschedRef.id });
+      continue;
+    }
     if (opts.mode === 'dry-run') {
       personalMutationResults.push({
         operation: mut.operation,
@@ -2029,89 +2200,51 @@ export async function runScheduleSync(opts) {
       continue;
     }
 
-    const nowIso = formatBeijingIso(nowDate);
-    let pschedRef = linkedPersonal?.ref ?? null;
-    let personalOntologyAction = 'recorded_personal_mutation';
-    if (linkedPersonal && !['completed', 'cancelled'].includes(linkedPersonal.status)) {
-      if (mut.operation === 'cancel') {
-        await personalClient.applyAction(
-          'CancelEvent',
-          `psched-cancel-${linkedPersonal.id}-${linkedPersonal.revision}`,
-          {
-            event: linkedPersonal.ref,
-            expectedRevision: linkedPersonal.revision,
-            reason: desensitizeIntakeText(mut.reason ?? '外部对话确认取消', 600),
-          },
-        );
-        personalOntologyAction = 'marked_personal_ontology_cancelled';
-      } else {
-        await personalClient.applyAction(
-          'RescheduleEvent',
-          `psched-resched-${linkedPersonal.id}-${linkedPersonal.revision}-${mut.startAt}`,
-          compact({
-            event: linkedPersonal.ref,
-            expectedRevision: linkedPersonal.revision,
-            window: {
-              startAt: mut.startAt,
-              endAt: mut.endAt,
-              timezone: 'Asia/Shanghai',
-            },
-            locationText: mut.location ?? linkedPersonal.location ?? undefined,
-            reason: desensitizeIntakeText(mut.reason ?? '外部对话确认改期', 600),
-          }),
-        );
-        personalOntologyAction = 'updated_personal_ontology_schedule';
-      }
-    } else if (!linkedPersonal) {
-      const dedupeKey = makeScheduleDedupeKey('personal', mut.targetSummary, mut.targetStartAt || nowIso);
-      const fallbackStart = mut.operation === 'reschedule' ? mut.startAt : (mut.targetStartAt || nowIso);
-      const fallbackEnd =
-        mut.operation === 'reschedule' && mut.endAt
-          ? mut.endAt
-          : formatBeijingIso(Date.parse(fallbackStart) + 3600_000);
-      pschedRef = await personalClient.applyAction(
-        'ScheduleEvent',
-        `psched-mut-rec-${dedupeKey}`,
+    let personalOntologyAction;
+    if (mut.operation === 'cancel') {
+      await personalClient.applyAction(
+        'CancelEvent',
+        `psched-cancel-${linkedPersonal.id}-${linkedPersonal.revision}`,
+        {
+          event: linkedPersonal.ref,
+          expectedRevision: linkedPersonal.revision,
+          reason: desensitizeIntakeText(mut.reason ?? '外部对话确认取消', 600),
+        },
+      );
+      personalOntologyAction = 'marked_personal_ontology_cancelled';
+    } else {
+      await personalClient.applyAction(
+        'RescheduleEvent',
+        `psched-resched-${linkedPersonal.id}-${linkedPersonal.revision}-${mut.startAt}`,
         compact({
-          dedupeKey,
-          title: mut.title,
-          eventKind: 'personal_activity',
+          event: linkedPersonal.ref,
+          expectedRevision: linkedPersonal.revision,
           window: {
-            startAt: fallbackStart,
-            endAt: fallbackEnd,
+            startAt: mut.startAt,
+            endAt: mut.endAt,
             timezone: 'Asia/Shanghai',
           },
-          locationText: mut.location,
-          notes: mut.operation === 'cancel' ? `已取消：${mut.reason}` : mut.notes,
-          sourceChannel: mut.sourceChannel,
-          status: mut.operation === 'cancel' ? 'cancelled' : 'confirmed',
-          calendarProvider: 'feishu_primary',
-          externalCalendarEventId: mut.targetCalendarEventId,
-          calendarSyncState: mut.operation === 'cancel' ? 'cancelled' : 'synced',
-          accessScope: 'PRIVATE',
+          locationText: mut.location ?? linkedPersonal.location ?? undefined,
+          reason: desensitizeIntakeText(mut.reason ?? '外部对话确认改期', 600),
         }),
       );
-      personalOntologyAction = mut.operation === 'cancel'
-        ? 'recorded_cancelled_personal_schedule'
-        : 'recorded_rescheduled_personal_schedule';
+      personalOntologyAction = 'updated_personal_ontology_schedule';
     }
 
     let calendarAction = 'skipped_calendar_write';
     let dispatchId = null;
     if (!opts.skipCalendarWrite) {
-      const mutHash = sha256Hex(`${mut.operation}|${mut.targetCalendarEventId}|${mut.startAt ?? ''}`).slice(0, 16);
+      const current = await readPersonalEvent(personalClient, pschedRef);
       const isCancel = mut.operation === 'cancel';
+      if (current.revision <= linkedPersonal.revision ||
+          Date.parse(current.properties.window?.startAt) !== Date.parse(isCancel ? mut.targetStartAt : mut.startAt) ||
+          Date.parse(current.properties.window?.endAt) !== Date.parse(isCancel ? mut.targetEndAt : mut.endAt)) {
+        throw new Error('个人日程变更尚未落账或已被覆盖');
+      }
+      const operation = isCancel ? 'calendar_delete' : 'calendar_update';
+      const payload = buildPersonalCalendarPayload(current, operation, target.calendarId, target.eventId, before, target);
+      const mutHash = sha256Hex(JSON.stringify([operation, payload._personalPlan])).slice(0, 20);
       const dispatchDedupe = isCancel ? `pcal-del-${mutHash}` : `pcal-upd-${mutHash}`;
-      const payload = isCancel
-        ? { calendarId: opts.calendarId, eventId: mut.targetCalendarEventId }
-        : compact({
-            calendarId: opts.calendarId,
-            eventId: mut.targetCalendarEventId,
-            summary: mut.calendarSummary,
-            startAt: mut.startAt,
-            endAt: mut.endAt,
-            description: mut.notes ? `${mut.notes}\n\n*自动改期原因：${mut.reason}*` : undefined,
-          });
       const dispatchRef = await personalClient.applyAction(
         'RequestSelfSync',
         `psched-mut-${dispatchDedupe}`,
@@ -2119,11 +2252,11 @@ export async function runScheduleSync(opts) {
           syncRecordId: dispatchDedupe,
           title: `${isCancel ? '取消' : '改期'}飞书私人日程：${mut.title}`.slice(0, 120),
           connector: 'feishu_calendar',
-          operation: isCancel ? 'calendar_delete' : 'calendar_update',
+          operation,
           targetSummary: `${mut.targetSummary} (${mut.targetCalendarEventId})`.slice(0, 200),
           payloadJson: JSON.stringify(payload),
           accessScope: 'PRIVATE',
-          event: pschedRef ?? undefined,
+          event: pschedRef,
         }),
       );
       dispatchId = dispatchRef.id;
