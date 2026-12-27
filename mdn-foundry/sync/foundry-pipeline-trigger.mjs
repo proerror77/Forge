@@ -8,6 +8,8 @@
  *   - POST /ontology/services/list_pipelines
  *   - POST /ontology/services/capture_input_snapshot
  *   - POST /ontology/services/run_pipeline
+ *   - POST /ontology/services/index_status, get_pipeline_build
+ *   - GET /health?strict=1
  *   - POST /ontology/services/ingest_time_series
  *
  * Strictly fail-safe / non-fatal:
@@ -19,7 +21,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 const DEFAULT_PIPELINE_TIMEOUT_MS = 30_000;
 const DEFAULT_TSP_TIMEOUT_MS = 15_000;
@@ -328,9 +331,181 @@ export async function triggerFoundryPipelines(options = {}) {
   return trigger(options, false);
 }
 
-// 仅供完整辅助自动采集使用，其他调用沿用原有状态兼容规则。
-export function triggerAutomaticAuxPipelines(options) {
-  return trigger(options, true);
+// 仅两个自动提取器持有本轮的写入回执。手动入口不会转发复用参数。
+export function triggerAutomaticIntakePipelines(options, write) {
+  return trigger(options, false, { write, name: 'comm-intake-pipeline', alias: 'comm',
+    connection: 'comm-intake-csv', source: 'CommIntakeSource', file: 'comm_intake.csv' });
+}
+
+export function triggerAutomaticAuxPipelines(options, write) {
+  // 兼容原单参数调用。新采集器显式传入第二参数时，缺少有效回执一律阻断。
+  if (arguments.length === 1) return trigger(options, true);
+  return trigger(options, true, { write, name: 'schedule-events-pipeline', alias: 'schedules',
+    connection: 'schedule-events-csv', source: 'ScheduleEventSource', file: 'schedule_events.csv' });
+}
+
+const uuid = value => typeof value === 'string' &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const completePart = data => data && !data.error && !data.partial && !data.truncated && !data.timedOut &&
+  !data.failed && !data.incomplete && !data.hasMore && !data.has_more && !data.nextCursor && !data.cursor &&
+  ['ok', 'complete', 'success'].every(key => data[key] === undefined || data[key] === true) &&
+  (data.status === undefined || data.status === (data.state ?? 'ok'));
+const complete = data => completePart(data) && (data.meta === undefined || completePart(data.meta));
+const requireReceipt = (ok, message) => { if (!ok) throw new Error(message); };
+
+function verifyDefinition(spec, pipeline, list) {
+  const { inputs, primaryInput } = pipeline.definition ?? {};
+  const validVersion = v => typeof v === 'string' && /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(v);
+  requireReceipt(complete(list) && Array.isArray(list.items) && complete(pipeline) &&
+    list.items.every(p => p?.name !== spec.name || (uuid(p.id) && validVersion(p.version))) &&
+    list.items.filter(p => p?.id === pipeline.id).length === 1 &&
+    list.items.filter(p => p?.name === spec.name && p.version === pipeline.version).length === 1 &&
+    digest(pipeline.definitionDigest) && pipeline.ontology === 'MDNCompany' &&
+    typeof pipeline.owner === 'string' && pipeline.owner.trim() && pipeline.owner === pipeline.createdBy &&
+    pipeline.targetDatasource === spec.source && primaryInput === spec.alias &&
+    Array.isArray(inputs) && inputs.length === 1 && inputs[0]?.alias === spec.alias &&
+    inputs[0].connectionName === spec.connection && inputs[0].kind !== 'dataset', '自动采集的管道或唯一输入不匹配');
+}
+
+function verifyCsv({ write, file }) {
+  requireReceipt(write?.changed === true && basename(write.path) === file && Number.isSafeInteger(write.rows) &&
+    write.rows >= 0 && digest(write.sha256) && sha256Hex(readFileSync(write.path)) === write.sha256,
+    '自动采集的 CSV 已变化或缺少本次写入回执');
+}
+
+function verifySnapshot(spec, pipeline, snap) {
+  verifyCsv(spec);
+  requireReceipt(complete(snap) && uuid(snap.id) && uuid(snap.connectionId) && snap.connectionName === spec.connection &&
+    snap.ontology === pipeline.ontology && snap.owner === pipeline.owner && snap.createdBy === pipeline.createdBy &&
+    snap.completeInput === true && snap.schema?.format === 'csv' && snap.rowCount === spec.write.rows &&
+    snap.snapshotDigest === spec.write.sha256 && isValidIsoTimestamp(snap.observedAt) &&
+    typeof snap.classification?.sensitivity === 'string' && Array.isArray(snap.classification.compartments),
+    '自动采集的全量输入快照与 CSV 或身份不符');
+}
+
+// 先验证原生终态与归属，再判断业务是否成功。不把未知响应的编号记到本次采集中。
+function verifyTerminalBuild(build, pipeline, snap, release) {
+  let sourceId = snap.id;
+  if (Object.hasOwn(build, 'reusedInput')) {
+    const proof = build.reusedInput;
+    requireReceipt(proof && typeof proof === 'object' && !Array.isArray(proof) && Object.keys(proof).length === 4 &&
+      proof.requestedSnapshotId === snap.id && uuid(proof.sourceSnapshotId) && proof.sourceSnapshotId !== snap.id &&
+      proof.snapshotDigest === snap.snapshotDigest && proof.connectionId === snap.connectionId, '自动采集的复用证明无效');
+    sourceId = proof.sourceSnapshotId;
+  }
+  const aborted = build.state === 'aborted';
+  requireReceipt(complete(build) && uuid(build.id) && (aborted || build.state === 'succeeded') && build.mode === 'full' &&
+    build.pipelineId === pipeline.id && build.ontology === pipeline.ontology && build.owner === pipeline.owner &&
+    build.startedBy === snap.createdBy && build.release === release && build.parentBuildId === null &&
+    isValidIsoTimestamp(build.startedAt) && isValidIsoTimestamp(build.finishedAt) &&
+    Array.isArray(build.expectationReport) && isDeepStrictEqual(build.inputSnapshotIds, [sourceId]) &&
+    isDeepStrictEqual(build.outputClassification, snap.classification) &&
+    (build.buildId === undefined || build.buildId === build.id), '自动采集未获得同一发布、身份和快照的终态构建');
+  const { inputRows, emittedRows, droppedRows, mergedRows, quarantinedRows, indexTxIds, visibility } = build;
+  // 原生标准写入按千行分块，历史批量写入按万行分块。两种都必须完整。
+  requireReceipt(inputRows === snap.rowCount && [emittedRows, mergedRows, droppedRows, quarantinedRows]
+    .every(count => Number.isSafeInteger(count) && count >= 0) &&
+    emittedRows + mergedRows + droppedRows + quarantinedRows === inputRows && Array.isArray(indexTxIds) &&
+    [1000, 10000].some(width => Math.ceil(emittedRows / width) === indexTxIds.length) &&
+    indexTxIds.every(uuid) && new Set(indexTxIds).size === indexTxIds.length, '自动采集的构建行数或索引不完整');
+  requireReceipt(complete(visibility) && isValidIsoTimestamp(visibility.capturedAt) &&
+    (sourceId !== snap.id || visibility.capturedAt === snap.observedAt) &&
+    isDeepStrictEqual(visibility.failedTransactionIds, []) && isDeepStrictEqual(visibility.retryableTransactionIds, []) &&
+    (visibility.state === 'applied' ? isValidIsoTimestamp(visibility.appliedAt) : visibility.appliedAt === null),
+    '自动采集的构建可见性不完整');
+  if (aborted) {
+    // 期望校验中止只可能来自本次新构建，原生会把待发出和待合并的行转为丢弃。
+    requireReceipt(sourceId === snap.id && emittedRows === 0 && mergedRows === 0 && visibility.state === 'aborted',
+      '中止构建的来源、产出或投影状态矛盾');
+  } else {
+    requireReceipt(emittedRows > 0 ? ['waiting', 'partial', 'applied'].includes(visibility.state) :
+      visibility.state === 'no_change', '自动采集的构建可见性不完整');
+  }
+  return { buildId: build.id, buildStatus: build.state, sourceSnapshotId: sourceId, inputRows, emittedRows,
+    droppedRows, mergedRows, quarantinedRows };
+}
+
+// 只有投影回读可以确认本次构建真正写入。偏移已前进也可能表示旧快照已被取代。
+async function verifyScheduledProjection(build, spec, service, remaining) {
+  let applied = null;
+  const pending = new Set(build.indexTxIds);
+  const decimal = value => typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value);
+  while (pending.size) {
+    for (const id of pending) {
+      const index = await service('index_status', { id });
+      requireReceipt(complete(index) && index.id === id && index.release === build.release &&
+        index.source === spec.source && index.mode === 'batch' && index.stream === 'pipeline:' + spec.name &&
+        index.provenance === 'authenticated_producer', '索引与本次构建不匹配');
+      if (index.state === 'pending') continue;
+      requireReceipt(index.state === 'applied' && isValidIsoTimestamp(index.appliedAt) && decimal(index.offset) &&
+        decimal(index.applied_offset) && BigInt(index.applied_offset) >= BigInt(index.offset), '索引未确认应用或游标未到达');
+      pending.delete(id);
+      applied = Math.max(applied ?? -Infinity, Date.parse(index.appliedAt));
+    }
+    if (pending.size) await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining())));
+  }
+  const { visibility, ...current } = await service('get_pipeline_build', { buildId: build.id });
+  // 复用证明只存在于首次响应。回读的完整原始构建必须直接绑定源快照。
+  const { visibility: initial, reusedInput, ...original } = build;
+  requireReceipt(isDeepStrictEqual(current, original) && complete(visibility) && visibility.capturedAt === initial.capturedAt &&
+    isDeepStrictEqual(visibility.failedTransactionIds, []) && isDeepStrictEqual(visibility.retryableTransactionIds, []) &&
+    (applied === null ? visibility.state === 'no_change' && visibility.appliedAt === null :
+      visibility.state === 'applied' && isValidIsoTimestamp(visibility.appliedAt) &&
+      Date.parse(visibility.appliedAt) === applied && (initial.state !== 'applied' || initial.appliedAt === visibility.appliedAt)),
+    '回读的原始构建或投影应用回执不一致');
+}
+
+// 每条管道在原有预算内仅捕获和提交一次。未取得确定结果时只报错，不重试写入。
+async function scheduledRun({ spec, pipeline, list, gatewayUrl, token, fetcher, timeoutMs, attempt }) {
+  const deadline = performance.now() + Math.max(50, Number.isFinite(timeoutMs) ? timeoutMs : DEFAULT_PIPELINE_TIMEOUT_MS);
+  const remaining = () => {
+    const ms = Math.floor(deadline - performance.now());
+    requireReceipt(ms > 0, '自动采集的构建或索引回读超时');
+    return ms;
+  };
+  const service = async (serviceName, body) => {
+    attempt.stage = serviceName;
+    const ms = remaining();
+    const result = await postFoundryService({ gatewayUrl, token, serviceName, body, timeoutMs: ms,
+      fetcher: (url, init) => fetcher(url, { ...init, redirect: 'error',
+        signal: AbortSignal.any([init.signal, AbortSignal.timeout(ms)]) }) });
+    remaining();
+    return result;
+  };
+  const readRelease = async () => {
+    attempt.stage = 'verify_release';
+    const budget = Math.min(gatewayUrl === 'http://127.0.0.1:4780' ? 35_000 : 10_000, remaining());
+    const end = performance.now() + budget;
+    const signal = AbortSignal.timeout(budget);
+    const res = await fetcher(gatewayUrl.replace(/\/+$/, '') + '/health?strict=1', { redirect: 'error', signal });
+    const data = res.ok && await res.json();
+    remaining();
+    requireReceipt(!signal.aborted && performance.now() < end && complete(data) && data.status === 'ok' && digest(data.ontologyRelease),
+      '自动采集的发布版本不可用');
+    return data.ontologyRelease;
+  };
+  attempt.stage = 'resolve_pipeline';
+  verifyDefinition(spec, pipeline, list);
+  verifyCsv(spec);
+  const release = await readRelease();
+  const snapshot = await service('capture_input_snapshot', { connectionName: spec.connection });
+  attempt.stage = 'verify_input_snapshot';
+  verifySnapshot(spec, pipeline, snapshot);
+  const inputSnapshots = { [spec.alias]: snapshot.id };
+  const build = await service('run_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full', reuseScheduledBuild: true });
+  Object.assign(attempt, verifyTerminalBuild(build, pipeline, snapshot, release));
+  const { sourceSnapshotId, inputRows, emittedRows, quarantinedRows } = attempt;
+  requireReceipt(build.state === 'succeeded', '自动采集构建已中止，请核查原构建回执');
+  requireReceipt(build.mergedRows === 0 && build.droppedRows === 0, '自动采集存在合并或丢弃，请核查原构建回执');
+  if (!quarantinedRows) {
+    await verifyScheduledProjection(build, spec, service, remaining);
+    requireReceipt(await readRelease() === release, '自动采集期间发布版本变化');
+    verifyCsv(spec);
+    remaining();
+  }
+  return { name: spec.name, pipelineId: pipeline.id, version: pipeline.version, buildId: build.id,
+    buildStatus: build.state, inputSnapshots, sourceSnapshotId, inputRows, emittedRows, quarantinedRows };
 }
 
 async function trigger({
@@ -343,7 +518,7 @@ async function trigger({
   mode = 'full',
   observedAt,
   beforeRun,
-} = {}, strictAux) {
+} = {}, strictAux, automatic) {
   const orderedNames = [];
   const seen = new Set();
   for (const rawName of Array.isArray(pipelineNames) ? pipelineNames : []) {
@@ -378,9 +553,9 @@ async function trigger({
     };
   }
 
-  let listedPipelines;
+  let listedPipelines, listResp;
   try {
-    const listResp = await postFoundryService({
+    listResp = await postFoundryService({
       gatewayUrl,
       token,
       serviceName: 'list_pipelines',
@@ -425,6 +600,23 @@ async function trigger({
     }
 
     const startedAt = Date.now();
+    if (automatic?.name === name) {
+      const attempt = { pipeline: name, pipelineId: pipeline.id };
+      try {
+        requireReceipt(mode === 'full' && observedAt === undefined && !beforeRun, '自动采集只允许本次全量输入');
+        const entry = await scheduledRun({ spec: automatic, pipeline, list: listResp, gatewayUrl,
+          token, fetcher, timeoutMs, attempt });
+        triggered.push({ ...entry, durationMs: Math.max(0, Date.now() - startedAt) });
+        // 保留原始隔离构建回执，不能把部分行成功计入整条管道成功。
+        if (entry.quarantinedRows) {
+          errors.push({ ...attempt,
+            message: `自动采集有 ${entry.quarantinedRows} 行被隔离，请核查原构建回执` });
+        } else succeededCount++;
+      } catch (err) {
+        errors.push({ ...attempt, message: sanitizeSecret(err, token) });
+      }
+      continue;
+    }
     let currentStage = 'capture_input_snapshot';
     try {
       const inputDefs = Array.isArray(pipeline.definition?.inputs) ? pipeline.definition.inputs : [];

@@ -29,7 +29,7 @@ import { collectAndIngest, loadTriageOverrides, makePeerFingerprint, readIntakeP
 import { summarizeWechatCoverage } from './unified-channel-bus.mjs';
 import {
   resolveGatewayOperatorToken,
-  triggerFoundryPipelines,
+  triggerFoundryPipelines, triggerAutomaticIntakePipelines,
   writeCsvIfChanged, formatCsv,
 } from './foundry-pipeline-trigger.mjs';
 
@@ -431,8 +431,9 @@ export async function extractPipelineInputs(opts = {}) {
   if (personWrite.changed || forceTrigger) pipelinesToTrigger.push('crm-persons-pipeline');
   if (commWrite.changed || forceTrigger) pipelinesToTrigger.push('comm-intake-pipeline');
 
+  const automatic = commWrite.changed && !forceTrigger && !dryRun;
   const pipelineTrigger = triggerPipelines
-    ? await triggerFoundryPipelines({
+    ? await (automatic ? triggerAutomaticIntakePipelines : triggerFoundryPipelines)({
         gatewayUrl,
         token,
         pipelineNames: pipelinesToTrigger,
@@ -443,7 +444,7 @@ export async function extractPipelineInputs(opts = {}) {
         timeoutMs: pipelineTimeoutMs ?? (pipelinesToTrigger.includes('comm-intake-pipeline')
           ? INTAKE_PIPELINE_TIMEOUT_MS : CRM_PIPELINE_TIMEOUT_MS),
         dryRun,
-      })
+      }, commWrite)
     : {
         status: 'skipped',
         reason: 'trigger_disabled',

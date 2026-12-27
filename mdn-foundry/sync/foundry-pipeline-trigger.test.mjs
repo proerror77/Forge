@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmodSync,
@@ -57,6 +57,10 @@ async function startMockFoundryGateway(t, config = {}) {
   let buildSeq = 0;
 
   const expectedToken = config.expectedToken ?? 'tok-wave2-secret-operator-999';
+  const scope = { owner: 'operator', ontology: 'MDNCompany' };
+  const release = 'a'.repeat(64);
+  const snapshots = new Map(), builds = new Map(), indexes = new Map();
+  const classification = { sensitivity: 'INTERNAL', compartments: [] };
   const pipelines = config.pipelines ?? [
     {
       id: '11111111-1111-4111-8111-111111111101',
@@ -73,6 +77,7 @@ async function startMockFoundryGateway(t, config = {}) {
     {
       id: '11111111-1111-4111-8111-111111111103',
       name: 'comm-intake-pipeline',
+      ...scope, createdBy: scope.owner, targetDatasource: 'CommIntakeSource', definitionDigest: 'b'.repeat(64),
       version: '1.0.0',
       definition: { primaryInput: 'comm', inputs: [{ alias: 'comm', connectionName: 'comm-intake-csv' }] },
     },
@@ -92,6 +97,7 @@ async function startMockFoundryGateway(t, config = {}) {
     {
       id: '22222222-2222-4222-8222-222222222201',
       name: 'schedule-events-pipeline',
+      ...scope, createdBy: scope.owner, targetDatasource: 'ScheduleEventSource', definitionDigest: 'b'.repeat(64),
       version: '1.0.1',
       definition: { primaryInput: 'schedules', inputs: [{ alias: 'schedules', connectionName: 'schedule-events-csv' }] },
     },
@@ -116,6 +122,13 @@ async function startMockFoundryGateway(t, config = {}) {
     const auth = req.headers.authorization || '';
     requests.push({ method: req.method, url: req.url, auth, body });
 
+    if (req.url === '/health?strict=1') {
+      assert.equal(req.method, 'GET');
+      assert.equal(auth, '');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', ontologyRelease: release }));
+      return;
+    }
     if (auth !== `Bearer ${expectedToken}`) {
       res.writeHead(401, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: `Unauthorized for ${auth}` }));
@@ -152,7 +165,17 @@ async function startMockFoundryGateway(t, config = {}) {
       snapSeq += 1;
       const snapId = `aaaaaaaa-aaaa-4aaa-8aaa-${String(snapSeq).padStart(12, '0')}`;
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ id: snapId, connectionName: body.connectionName, rowCount: 1 }));
+      const file = { 'comm-intake-csv': 'comm_intake.csv', 'schedule-events-csv': 'schedule_events.csv' }[body.connectionName];
+      const snap = { id: snapId, connectionName: body.connectionName, rowCount: 1 };
+      if (file && config.outputDir) {
+        const csv = readFileSync(join(config.outputDir, file));
+        // 本组回环样本每个记录一行。正文内折行另由公司复用测试覆盖。
+        Object.assign(snap, scope, { connectionId: randomUUID(), schema: { format: 'csv' }, classification,
+          rowCount: csv.toString().split('\n').length - 2, snapshotDigest: createHash('sha256').update(csv).digest('hex'),
+          createdBy: scope.owner, observedAt: new Date().toISOString(), completeInput: true, duplicate: false });
+        snapshots.set(snapId, snap);
+      }
+      res.end(JSON.stringify(snap));
       return;
     }
 
@@ -162,15 +185,32 @@ async function startMockFoundryGateway(t, config = {}) {
       buildSeq += 1;
       const buildId = `bbbbbbbb-bbbb-4bbb-8bbb-${String(buildSeq).padStart(12, '0')}`;
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        id: buildId,
-        pipelineId: body.pipelineId,
-        mode: body.mode ?? 'full',
-        state: 'succeeded',
-        inputRows: 2,
-        emittedRows: 2,
-        quarantinedRows: 0,
-      }));
+      const build = { id: buildId, pipelineId: body.pipelineId, mode: body.mode ?? 'full',
+        state: 'succeeded', inputRows: 2, emittedRows: 2, quarantinedRows: 0 };
+      if (body.reuseScheduledBuild === true) {
+        const p = pipelines.find(item => item.id === body.pipelineId);
+        const snap = snapshots.get(body.inputSnapshots[p.definition.primaryInput]);
+        const appliedAt = snap.rowCount ? new Date().toISOString() : null;
+        const indexTxIds = snap.rowCount ? [randomUUID()] : [];
+        const visibility = { state: snap.rowCount ? 'applied' : 'no_change', capturedAt: snap.observedAt,
+          appliedAt, failedTransactionIds: [], retryableTransactionIds: [] };
+        Object.assign(build, scope, { release, inputSnapshotIds: [snap.id], parentBuildId: null, visibility,
+          inputRows: snap.rowCount, emittedRows: snap.rowCount, droppedRows: 0, mergedRows: 0, indexTxIds,
+          outputClassification: classification, startedBy: scope.owner, startedAt: snap.observedAt,
+          finishedAt: new Date().toISOString(), expectationReport: [] });
+        builds.set(buildId, build);
+        for (const id of indexTxIds) indexes.set(id, { id, release, source: p.targetDatasource, mode: 'batch',
+          stream: 'pipeline:' + p.name, provenance: 'authenticated_producer', state: 'applied',
+          offset: '1', applied_offset: '1', appliedAt });
+      }
+      res.end(JSON.stringify({ ...build, ...config.buildOverride?.(body, build) }));
+      return;
+    }
+
+    if (req.url === '/ontology/services/index_status' || req.url === '/ontology/services/get_pipeline_build') {
+      const data = req.url.endsWith('index_status') ? indexes.get(body.id) : builds.get(body.buildId);
+      res.writeHead(data ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(data));
       return;
     }
 
@@ -561,7 +601,7 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
       { ref: { type: 'CommunicationIntake', id: 'comm-in-existing' }, revision: 1, properties: { id: 'comm-in-existing', name: 'Existing', channel: 'wechat', triageState: 'ingested', occurredAt: '2026-12-10T00:00:00Z' } },
     ],
   };
-  const gw = await startMockFoundryGateway(t, { objects });
+  const gw = await startMockFoundryGateway(t, { objects, outputDir: dir });
 
   assert.deepEqual(parseArgs(['--no-trigger', '--force-trigger', '--crm-only', '--dry-run']), {
     windowHours: 72,
@@ -588,6 +628,8 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
     ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline'],
   );
   assert.ok(!JSON.stringify(r1).includes(gw.token), 'Operator token MUST NEVER appear in receipt');
+  assert.deepEqual(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).map(r => r.body.reuseScheduledBuild),
+    [undefined, undefined, true]);
 
   // Pin mtimes of all 3 CSVs
   const pinned = new Date('2025-02-02T00:00:00.000Z');
@@ -687,6 +729,8 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
     ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline'],
   );
 
+  assert.ok(gw.requests.every(r => !Object.hasOwn(r.body, 'reuseScheduledBuild')));
+  assert.ok(gw.requests.every(r => !r.url.includes('/health')));
   // Run 5: --no-trigger skips triggering even with forceTrigger
   gw.clearRequests();
   const r5 = await extractPipelineInputs({
@@ -892,7 +936,7 @@ test('P1-2 & P2-3: completed schedule evidence uses deterministic recordedAt acr
     ],
     WorkItem: [],
   };
-  const gw = await startMockFoundryGateway(t, { objects });
+  const gw = await startMockFoundryGateway(t, { objects, outputDir: outDir });
   const emptyRunner = async () => ({ ok: true, stderr: '', stdout: JSON.stringify({ ok: true, data: { items: [] } }) });
 
   const t1 = new Date('2026-12-10T03:00:00.000Z');
@@ -1011,7 +1055,7 @@ test('extractAuxPipelineInputs full mode triggers changed aux pipelines in exact
       { ref: { type: 'WorkItem', id: 'wi-test-1' }, properties: { name: '测试待办', status: 'todo', sourceSystem: 'feishu_task', sourceId: guid } },
     ],
   };
-  const gw = await startMockFoundryGateway(t, { objects });
+  const gw = await startMockFoundryGateway(t, { objects, outputDir: outDir });
 
   const mockRunCommand = async (_cmd, args) => {
     if (args[0] === 'calendar') {
@@ -1051,6 +1095,8 @@ test('extractAuxPipelineInputs full mode triggers changed aux pipelines in exact
     'sales-assets-pipeline',
   ]);
 
+  assert.deepEqual(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).map(r => r.body.reuseScheduledBuild),
+    [undefined, undefined, true, undefined]);
   // Run 2 (later timestamp, NO data or file changes): sales_assets.csv uses file mtime (NOT nowIso),
   // so ALL 4 CSVs remain unchanged -> ZERO run_pipeline calls!
   gw.clearRequests();
@@ -1301,18 +1347,14 @@ test('只有自动完整采集要求有效原生 ID、明确成功并且无隔�
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await personalCalendarFixture(t, dir);
   let override = {};
-  const gw = await startMockFoundryGateway(t, {
-    customHandler(req, res, body) {
-      if (!req.url.endsWith('/run_pipeline')) return false;
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ id: randomUUID(), pipelineId: body.pipelineId, mode: 'full', state: 'succeeded',
-        quarantinedRows: 0, ...override }));
-      return true;
-    },
-  });
-  const run = (forceTrigger = false) => extractAuxPipelineInputs({ homeDir: dir, outputDir: join(dir, randomUUID()),
-    salesDir: dir, gatewayUrl: gw.url, token: gw.token, forceTrigger, inboundConfig: { mode: 'disabled' },
-    runCommand: async () => ({ ok: true, stdout: '{"ok":true,"data":{"items":[]}}' }) });
+  const outputDir = join(dir, 'pipeline-inputs');
+  const gw = await startMockFoundryGateway(t, { outputDir, buildOverride: () => override });
+  const run = (forceTrigger = false) => {
+    rmSync(outputDir, { recursive: true, force: true });
+    return extractAuxPipelineInputs({ homeDir: dir, outputDir,
+      salesDir: dir, gatewayUrl: gw.url, token: gw.token, forceTrigger, inboundConfig: { mode: 'disabled' },
+      runCommand: async () => ({ ok: true, stdout: '{"ok":true,"data":{"items":[]}}' }) });
+  };
   assert.equal((await run()).pipelineTrigger.status, 'ok');
   for (override of [{ state: undefined }, { quarantinedRows: undefined }, { quarantinedRows: '0' },
     { state: 'running' }, { status: 'failed' }, { id: 'invalid' }, { pipelineId: randomUUID() }, { partial: true },
@@ -1326,7 +1368,7 @@ test('自动采集即使输入未变化也须报告日历和妙记失败，不�
   const dir = mkdtempSync(join(tmpdir(), 'aux-warning-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await personalCalendarFixture(t, dir);
-  const gw = await startMockFoundryGateway(t);
+  const gw = await startMockFoundryGateway(t, { outputDir: join(dir, 'pipeline-inputs') });
   const lark = join(dir, 'lark');
   const output = join(dir, 'pipeline-inputs');
   const invoke = () => execFileAsync(process.execPath, [join(import.meta.dirname, 'extract-aux-pipeline-inputs.mjs')], {
@@ -1366,7 +1408,7 @@ test('已授权空产物和独立任务提示不阻断采集，但未裁决空�
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aux-approved-empty-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await personalCalendarFixture(t, dir);
-  const gw = await startMockFoundryGateway(t);
+  const gw = await startMockFoundryGateway(t, { outputDir: join(dir, 'pipeline-inputs') });
   const outputDir = join(dir, 'pipeline-inputs');
   const state = join(dir, 'state');
   mkdirSync(state);
@@ -1402,7 +1444,7 @@ test('自动日历遇到残缺、无效时间或冲突观测须非零退出并�
   const dir = mkdtempSync(join(tmpdir(), 'aux-agenda-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   await personalCalendarFixture(t, dir);
-  const gw = await startMockFoundryGateway(t);
+  const gw = await startMockFoundryGateway(t, { outputDir: join(dir, 'pipeline-inputs') });
   const lark = join(dir, 'lark');
   const output = join(dir, 'pipeline-inputs');
   const invoke = events => {
@@ -1435,4 +1477,70 @@ else echo '{"ok":true,"identity":"user","data":{"items":[],"has_more":false}}'; 
     for (const path of paths) assert.equal(readFileSync(path, 'utf8'), 'previous');
   }
   assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 0);
+});
+
+test('通讯隔离时保留 CRM 成功和原构建，辅助采集失败时独立资产仍只运行一次', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'company-trigger-partial-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outputDir = join(dir, 'pipeline-inputs');
+  const objects = { CommunicationIntake: [{ ref: { type: 'CommunicationIntake', id: 'communication-1' },
+    properties: { id: 'communication-1', name: '入站', channel: 'wechat', triageState: 'ingested' } }] };
+  const gw = await startMockFoundryGateway(t, {
+    outputDir, objects,
+    buildOverride: (body, build) => body.inputSnapshots.comm ? { emittedRows: 0, quarantinedRows: 1, indexTxIds: [],
+      visibility: { ...build.visibility, state: 'no_change', appliedAt: null } } :
+      body.inputSnapshots.schedules ? { release: 'e'.repeat(64) } : {},
+  });
+  const opts = { homeDir: dir, outputDir, gatewayUrl: gw.url, token: gw.token };
+  const comm = await extractPipelineInputs({ ...opts, crmOnly: true });
+  assert.equal(comm.pipelineTrigger.status, 'partial');
+  assert.equal(comm.pipelineTrigger.triggered.length, 3);
+  assert.equal(comm.pipelineTrigger.errors.length, 1);
+  assert.equal(comm.pipelineTrigger.errors[0].buildId, comm.pipelineTrigger.triggered[2].buildId);
+  assert.equal(comm.pipelineTrigger.errors[0].quarantinedRows, 1);
+  assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 3);
+  gw.clearRequests();
+  await personalCalendarFixture(t, dir);
+  const aux = { ...opts, salesDir: dir, inboundConfig: { mode: 'disabled' },
+    runCommand: async () => ({ ok: true, stdout: '{"ok":true,"data":{"items":[]}}' }) };
+  const partial = await extractAuxPipelineInputs(aux);
+  assert.equal(partial.pipelineTrigger.status, 'partial');
+  assert.deepEqual(partial.pipelineTrigger.errors.map(e => e.pipeline), ['schedule-events-pipeline']);
+  assert.deepEqual(partial.pipelineTrigger.triggered.map(e => e.name), ['meeting-minutes-pipeline', 'sales-assets-pipeline']);
+  assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 3);
+  gw.clearRequests();
+  const forced = await extractAuxPipelineInputs({ ...aux, forceTrigger: true });
+  assert.equal(forced.pipelineTrigger.status, 'ok');
+  assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 3);
+  assert.ok(gw.requests.every(r => !Object.hasOwn(r.body, 'reuseScheduledBuild') && !r.url.includes('/health')));
+});
+
+test('混合批次的通讯中止有失败回执，两个 CRM 成功均保留，通讯不确认投影', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'company-trigger-aborted-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outputDir = join(dir, 'pipeline-inputs');
+  const objects = { CommunicationIntake: [{ ref: { type: 'CommunicationIntake', id: 'communication-1' },
+    properties: { id: 'communication-1', name: '入站', channel: 'wechat', triageState: 'ingested' } }] };
+  let original;
+  const gw = await startMockFoundryGateway(t, { outputDir, objects,
+    buildOverride(body, build) {
+      if (!body.inputSnapshots.comm) return {};
+      original = build;
+      return { state: 'aborted', emittedRows: 0, quarantinedRows: 1, indexTxIds: [],
+        visibility: { ...build.visibility, state: 'aborted', appliedAt: null } };
+    },
+  });
+  const { pipelineTrigger } = await extractPipelineInputs({ homeDir: dir, outputDir, gatewayUrl: gw.url,
+    token: gw.token, crmOnly: true });
+  assert.equal(pipelineTrigger.status, 'partial');
+  assert.deepEqual(pipelineTrigger.triggered.map(i => i.name), ['crm-organizations-pipeline', 'crm-persons-pipeline']);
+  assert.equal(pipelineTrigger.errors.length, 1);
+  const [issue] = pipelineTrigger.errors;
+  assert.equal(issue.pipeline, 'comm-intake-pipeline');
+  assert.equal(issue.buildId, original.id);
+  assert.equal(issue.buildStatus, 'aborted');
+  assert.equal(issue.sourceSnapshotId, original.inputSnapshotIds[0]);
+  assert.equal(issue.quarantinedRows, 1);
+  assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 3);
+  assert.ok(gw.requests.at(-1).url.endsWith('/run_pipeline'));
 });
