@@ -1425,7 +1425,7 @@ else echo '{"ok":true,"identity":"user","data":{"items":[],"has_more":false}}'; 
   for (const path of paths) writeFileSync(path, 'previous');
   gw.clearRequests();
   for (const events of [[{}], [event, { ...event, title: '私人' }], [event, { ...event, endTime: '2026-12-22T04:00:00Z' }],
-    ...[{ eventId: undefined }, { title: undefined }, { startTime: undefined }, { endTime: undefined },
+    ...[{ calendarId: undefined }, { eventId: undefined }, { title: undefined }, { startTime: undefined }, { endTime: undefined },
       { startTime: { date: 'bad' } }, { startTime: { date: '2026-02-30' } }, { endTime: { timestamp: 'NaN' } },
       { endTime: event.startTime }, { startTime: '2026-12-23T02:00:00Z' }].map(change => [{ ...event, ...change }])]) {
     await assert.rejects(invoke(events), err => {

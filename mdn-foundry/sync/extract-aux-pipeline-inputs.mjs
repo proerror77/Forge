@@ -651,6 +651,7 @@ function calendarObservations(events, denyIds, mode) {
     const startAt = skipTime ? null : parseTime(ev.start_time || ev.start || ev.startTime);
     const endAt = skipTime ? null : parseTime(ev.end_time || ev.end || ev.endTime);
     if (!manual && !personal && !cancelled) {
+      if (mode === 'agenda' && !identity.calendarId) throw new Error('日程归属或观测冲突');
       if (!summary || typeof title !== 'string') throw new Error('日程身份缺失或重复');
       if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) throw new Error('日程来源不完整');
     }
