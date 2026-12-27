@@ -8,7 +8,8 @@
  * ids of quarantined rows so callers skip work that depends on them.
  * Registration: ../activate-personal-pipelines.mjs
  */
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { shouldExcludeFromPersonalLife } from './boundary-filter.mjs';
 
@@ -109,46 +110,132 @@ export function personalRowsCsv(rows) {
   return `${lines.join('\n')}\n`;
 }
 
-const pipelineCache = new Map();
+let pipelineCache = new WeakMap();
 export function clearPipelineCache() {
-  pipelineCache.clear();
+  pipelineCache = new WeakMap();
 }
 async function findPipeline(service, name) {
-  if (pipelineCache.has(name)) return pipelineCache.get(name);
+  const cache = pipelineCache.get(service) ?? new Map();
+  if (cache.has(name)) return cache.get(name);
   const items = (await service('list_pipelines', {})).items ?? [];
   const versions = items.filter(p => p.name === name);
   if (!versions.length) throw new Error(`Pipeline ${name} is not registered; run runtime/activate-personal-pipelines.mjs`);
   const pipeline = [...versions].sort((a, b) => comparePipelineVersions(b.version, a.version))[0];
-  pipelineCache.set(name, pipeline);
+  cache.set(name, pipeline);
+  pipelineCache.set(service, cache);
   return pipeline;
 }
 
-const quarantinedRowId = item => {
-  const raw = item?.rawRow ?? item?.raw_row ?? item?.row ?? {};
-  const id = typeof raw === 'string' ? JSON.parse(raw)?.id : raw?.id;
-  return typeof id === 'string' && id.trim() ? id.trim() : null;
-};
+const validId = id => typeof id === 'string' && id !== '' && id === id.trim() && id === id.normalize('NFC');
+const sameScope = (record, pipeline) => record?.owner === pipeline.owner && record.ontology === pipeline.ontology;
 
-async function waitApplied(service, txIds, waitAppliedMs) {
-  const deadline = Date.now() + waitAppliedMs;
-  const pending = new Set(txIds);
-  while (pending.size) {
-    for (const id of [...pending]) {
-      const status = await service('index_status', { id });
-      if (status?.state === 'applied') pending.delete(id);
-      else if (status?.state === 'failed') throw new Error(`Indexing transaction ${id} failed: ${status.error ?? 'unknown error'}`);
-    }
-    if (!pending.size) break;
-    if (Date.now() > deadline) return 'pending_indexer';
-    await new Promise(resolve => setTimeout(resolve, 200));
+function checkBuild(build, snapshot, pipeline) {
+  if (build?.state !== 'succeeded') throw new Error('管道构建未成功');
+  const { inputRows, emittedRows, mergedRows, droppedRows, quarantinedRows, indexTxIds } = build;
+  // 已按标识去重。合并或丢弃时仅凭计数无法证明哪些行可用于后续动作。
+  if (!validId(build.id) || !validId(build.release) || !sameScope(build, pipeline) ||
+      build.mode !== 'full' || build.pipelineId !== pipeline.id || !Array.isArray(build.inputSnapshotIds) ||
+      build.inputSnapshotIds.length !== 1 || build.inputSnapshotIds[0] !== snapshot.id ||
+      ![inputRows, emittedRows, quarantinedRows].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      inputRows !== snapshot.rowCount || mergedRows !== 0 || droppedRows !== 0 ||
+      emittedRows + quarantinedRows !== inputRows || !Array.isArray(indexTxIds) ||
+      (emittedRows > 0) !== (indexTxIds.length > 0) || indexTxIds.length > emittedRows ||
+      !indexTxIds.every(validId) || new Set(indexTxIds).size !== indexTxIds.length) {
+    throw new Error('管道构建回执与输入或产出不一致');
   }
-  return 'applied';
 }
 
-/**
- * Writes the rows as the pipeline's CSV input, snapshots it, runs (or previews) the pipeline and waits
- * for indexing. `service(name, input)` calls a PersonalLife gateway service and throws on HTTP errors.
- */
+async function quarantineIds(service, build, byId, datasource) {
+  if (!build.quarantinedRows) return [];
+  const { items } = await service('list_quarantined_rows', { buildId: build.id }) ?? {};
+  if (!Array.isArray(items) || items.length !== build.quarantinedRows) throw new Error('隔离明细不完整');
+  const receipts = new Set();
+  const ids = new Set();
+  for (const item of items) {
+    const id = item?.rawRow?.id;
+    if (!validId(item?.id) || receipts.has(item.id) || !sameScope(item, build) ||
+        item.state !== 'open' || item.buildId !== build.id || item.datasource !== datasource ||
+        item.inputSnapshotId !== build.inputSnapshotIds[0] || !byId.has(id) || ids.has(id) ||
+        item.rawRow.row_json !== JSON.stringify(byId.get(id))) {
+      throw new Error('隔离明细与本批输入不一致');
+    }
+    receipts.add(item.id);
+    ids.add(id);
+  }
+  return [...ids];
+}
+
+// 数据库返回 Date，网关返回 ISO 字符串。偏移量是 PostgreSQL bigint 的十进制字符串。
+function validAppliedAt(appliedAt) {
+  const at = appliedAt instanceof Date ? appliedAt.getTime()
+    : typeof appliedAt === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(appliedAt)
+      ? Date.parse(appliedAt) : NaN;
+  return Number.isFinite(at);
+}
+
+function appliedReceipt({ appliedAt, offset, applied_offset }) {
+  const decimal = value => typeof value === 'string' && /^\d{1,19}$/.test(value);
+  return validAppliedAt(appliedAt) && decimal(offset) && decimal(applied_offset) && BigInt(applied_offset) >= BigInt(offset);
+}
+
+async function waitApplied(service, build, datasource, waitAppliedMs) {
+  const deadline = Date.now() + waitAppliedMs;
+  const pending = new Set(build.indexTxIds);
+  while (pending.size) {
+    for (const id of pending) {
+      const status = await service('index_status', { id });
+      if (status?.id !== id || status.source !== datasource || status.release !== build.release) {
+        throw new Error('索引回执与构建不一致');
+      }
+      if (status.state === 'applied') {
+        if (!appliedReceipt(status)) throw new Error('索引回执缺少应用时刻或游标未到达');
+        pending.delete(id);
+      } else if (status.state !== 'pending') throw new Error('索引事务失败、取消或状态未知');
+    }
+    if (!pending.size) break;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error('索引待处理，停止后续同步');
+    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 200)));
+  }
+}
+
+async function verifyProjection(service, build, snapshot, pipeline) {
+  // 旧输入被更新的全量快照覆盖时，索引偏移仍可获确认。必须回读这一构建的投影结果。
+  const current = await service('get_pipeline_build', { buildId: build.id });
+  checkBuild(current, snapshot, pipeline);
+  if (current.id !== build.id || current.release !== build.release ||
+      current.emittedRows !== build.emittedRows || current.quarantinedRows !== build.quarantinedRows ||
+      current.indexTxIds.length !== build.indexTxIds.length ||
+      current.indexTxIds.some((id, i) => id !== build.indexTxIds[i])) {
+    throw new Error('回读的构建与提交时不一致');
+  }
+  const { visibility } = current;
+  if (current.emittedRows > 0) {
+    if (visibility?.state !== 'applied' || !validAppliedAt(visibility.appliedAt)) {
+      throw new Error('构建尚未确认全部写入投影');
+    }
+  } else if (visibility?.state !== 'no_change' || visibility.appliedAt !== null) {
+    throw new Error('全量隔离的构建未确认无变更');
+  }
+}
+
+async function publishCsv(path, csv) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const file = await open(temporary, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(csv);
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    await unlink(temporary);
+    throw error;
+  }
+}
+
+/** 写入后核对不可变快照、构建、隔离明细和每笔索引回执。预览只允许读取已有快照。 */
 export async function ingestViaPipeline(
   service,
   key,
@@ -158,12 +245,13 @@ export async function ingestViaPipeline(
   const spec = PERSONAL_STREAM_PIPELINES[key];
   if (!spec) throw new Error(`Unknown personal stream pipeline: ${key}`);
   if (!inputDir) throw new Error('ingestViaPipeline needs inputDir');
+  if (!Number.isSafeInteger(waitAppliedMs) || waitAppliedMs < 0) throw new Error('索引等待时间无效');
   const byId = new Map();
   let excludedByBoundary = 0;
   const excludedIdSet = new Set();
   const applyBoundaryGuard = !bypassBoundaryFilter && (key === 'interactions' || key === 'evidences');
   for (const row of rows ?? []) {
-    if (!row || typeof row.id !== 'string' || !row.id) continue;
+    if (!validId(row?.id)) throw new Error('输入行标识无效');
     if (
       applyBoundaryGuard &&
       shouldExcludeFromPersonalLife(
@@ -174,14 +262,18 @@ export async function ingestViaPipeline(
         { companyOrgNames },
       )
     ) {
+      if (byId.has(row.id)) throw new Error('同一行标识跨越隔离边界');
       excludedByBoundary += 1;
       excludedIdSet.add(row.id);
       continue;
     }
+    if (excludedIdSet.has(row.id) || (byId.has(row.id) && JSON.stringify(byId.get(row.id)) !== JSON.stringify(row))) {
+      throw new Error('同一行标识对应不同输入');
+    }
     byId.set(row.id, row);
   }
   const deduped = [...byId.values()];
-  const excludedIds = [...excludedIdSet].filter(id => !byId.has(id));
+  const excludedIds = [...excludedIdSet];
   if (!deduped.length) {
     return {
       pipeline: spec.pipelineName,
@@ -193,14 +285,27 @@ export async function ingestViaPipeline(
     };
   }
 
-  await mkdir(inputDir, { recursive: true, mode: 0o700 });
-  const path = join(inputDir, spec.file);
-  const temporary = `${path}.${process.pid}.tmp`;
-  await writeFile(temporary, personalRowsCsv(deduped), { mode: 0o600 });
-  await rename(temporary, path);
-
   const pipeline = await findPipeline(service, spec.pipelineName);
-  const snapshot = await service('capture_input_snapshot', { connectionName: spec.connectionName });
+  if (!validId(pipeline.id) || !validId(pipeline.owner) || pipeline.ontology !== 'PersonalLife' ||
+      pipeline.targetDatasource !== spec.datasource) throw new Error('管道归属或目标不一致');
+
+  const csv = personalRowsCsv(deduped);
+  const digest = createHash('sha256').update(csv).digest('hex');
+  const matches = snap => validId(snap?.id) && sameScope(snap, pipeline) &&
+    snap.connectionName === spec.connectionName && snap.completeInput === true && snap.schema?.format === 'csv' &&
+    snap.rowCount === deduped.length && snap.snapshotDigest === digest;
+  const connection = { connectionName: spec.connectionName };
+  let snapshot;
+  if (preview) {
+    // 共享 CSV 由定时任务读取，预览不能替换它或创建新的调度输入。
+    const listed = await service('list_input_snapshots', connection);
+    snapshot = listed?.items?.find(matches);
+  } else {
+    await mkdir(inputDir, { recursive: true, mode: 0o700 });
+    await publishCsv(join(inputDir, spec.file), csv);
+    snapshot = await service('capture_input_snapshot', connection);
+  }
+  if (!matches(snapshot)) throw new Error('缺少与本批 CSV 完全一致的输入快照');
   const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
   if (preview) {
     const result = await service('preview_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full', sampleLimit: 3 });
@@ -215,7 +320,11 @@ export async function ingestViaPipeline(
     };
   }
   const build = await service('run_pipeline', { pipelineId: pipeline.id, inputSnapshots, mode: 'full' });
-  const summary = {
+  checkBuild(build, snapshot, pipeline);
+  const quarantinedIds = await quarantineIds(service, build, byId, spec.datasource);
+  await waitApplied(service, build, spec.datasource, waitAppliedMs);
+  await verifyProjection(service, build, snapshot, pipeline);
+  return {
     pipeline: spec.pipelineName,
     buildId: build.id,
     snapshotId: snapshot.id,
@@ -225,17 +334,10 @@ export async function ingestViaPipeline(
     merged: build.mergedRows,
     dropped: build.droppedRows,
     quarantined: build.quarantinedRows,
-    txIds: build.indexTxIds ?? [],
+    txIds: build.indexTxIds,
+    excludedByBoundary,
+    excludedIds,
+    quarantinedIds,
+    state: 'applied',
   };
-  if (build.state !== 'succeeded') {
-    const failed = (build.expectationReport ?? []).filter(check => !check.passed).map(check => check.name);
-    throw new Error(`Pipeline ${spec.pipelineName} build ${build.id} ${build.state}${failed.length ? `: ${failed.join(', ')}` : ''}`);
-  }
-  let quarantinedIds = [];
-  if (Number(build.quarantinedRows) > 0) {
-    const listed = await service('list_quarantined_rows', { buildId: build.id });
-    quarantinedIds = (listed.items ?? []).map(quarantinedRowId).filter(Boolean);
-  }
-  const state = await waitApplied(service, summary.txIds, waitAppliedMs);
-  return { ...summary, excludedByBoundary, excludedIds, quarantinedIds, state };
 }

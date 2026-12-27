@@ -3553,23 +3553,22 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
   }
 
   // 2B) Personal Gmail Threads -> ContactIdentity (email) + Interaction (gmail) + Evidence (gmail)
+  // 以完整规范邮箱归并联系人，保留每条线程自己的显示名、互动和证据。
+  const gmailContacts = new Map();
   for (const gm of gmail?.threads ?? []) {
-    let cidId = null;
-    if (gm.senderEmail) {
-      cidId = makeSlugKey('cid-em', gm.senderEmail);
-      contactIdentities.push({
-        id: cidId,
-        title: `email:${gm.senderName}`.slice(0, 200),
-        dedupeKey: cidId,
-        platform: 'email',
-        accountScope: 'personal_gmail',
-        externalId: gm.senderEmail.slice(0, 180),
-        displayName: gm.senderName.slice(0, 180),
-        resolutionStatus: 'unresolved',
-        accessScope: 'PRIVATE',
-        recordedAt: observedAt,
-        updatedAt: observedAt,
-      });
+    const email = gm.senderEmail?.trim().toLowerCase();
+    const cidId = email ? makeSlugKey('cid-em', email) : null;
+    if (email) {
+      // 邮件头解析会用邮箱前缀补缺。优先使用明确的姓名，其次选最近的线程，同一时间按姓名排序。
+      const name = gm.senderName;
+      const fallback = name === email.split('@')[0] || name === '发件人';
+      const end = Date.parse(gm.endAt);
+      const time = Number.isFinite(end) ? end : -Infinity;
+      const prev = gmailContacts.get(email);
+      if (!prev || (prev.fallback && !fallback) ||
+          (prev.fallback === fallback && (time > prev.time || (time === prev.time && name < prev.name)))) {
+        gmailContacts.set(email, { id: cidId, name, fallback, time });
+      }
     }
 
     const interId = makeSlugKey('inter-gm', gm.threadId);
@@ -3619,6 +3618,22 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
     gm._interactionId = interId;
     gm._evidenceId = evId;
     gm._contactIdentityId = cidId;
+  }
+
+  for (const [email, { id, name }] of gmailContacts) {
+    contactIdentities.push({
+      id,
+      title: `email:${name}`.slice(0, 200),
+      dedupeKey: id,
+      platform: 'email',
+      accountScope: 'personal_gmail',
+      externalId: email.slice(0, 180),
+      displayName: name.slice(0, 180),
+      resolutionStatus: 'unresolved',
+      accessScope: 'PRIVATE',
+      recordedAt: observedAt,
+      updatedAt: observedAt,
+    });
   }
 
   // 3) Feishu Calendar & Tasks -> Evidence anchors for provenance
@@ -5122,6 +5137,13 @@ export async function preparePersonalSync({ client, opts, companyCtx, pipelineRo
       ingest(pipelineService, 'evidences', pipelineRows.evidences, pipelineOptions),
     ]);
     pipelineIngestion = { contactIdentities, interactions, evidences };
+    for (const [key, receipt] of Object.entries(pipelineIngestion)) {
+      if (receipt?.state === 'applied') continue;
+      const excluded = new Set(receipt?.excludedIds);
+      if (receipt?.state === 'skipped_empty' && receipt.submitted === 0 &&
+          pipelineRows[key].every(row => excluded.has(row.id))) continue;
+      throw new Error(`个人同步流 ${key} 的写入回执未确认`);
+    }
     // Excluded and quarantined rows must never participate in later bindings.
     filterPersistedPipelineRows(pipelineRows, Object.values(pipelineIngestion));
   }

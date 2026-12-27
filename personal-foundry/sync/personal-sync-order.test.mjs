@@ -28,6 +28,7 @@ function fixture({ apply = true, failAt } = {}) {
       calls.push('persisted:' + name);
       return {
         pipeline: name,
+        state: 'applied',
         excludedIds: name === 'interactions' ? ['excluded'] : [],
         quarantinedIds: name === 'evidences' ? ['quarantined'] : [],
       };
@@ -64,4 +65,28 @@ test('apply retains all pipeline receipts and refuses incomplete closed-item sca
   for (const failAt of ['Matter', 'Task']) {
     await assert.rejects(preparePersonalSync(fixture({ failAt }).options), /gateway timeout/);
   }
+});
+
+test('任一流回执未完成时不允许召回与后续动作', async () => {
+  for (const state of ['pending_indexer', 'previewed', 'skipped_empty', undefined]) {
+    const { calls, options } = fixture();
+    const ingest = options.ingest;
+    options.ingest = async (...args) => {
+      const result = await ingest(...args);
+      if (args[1] === 'evidences') result.state = state;
+      return result;
+    };
+    await assert.rejects(preparePersonalSync(options), /回执/);
+    assert.deepEqual(calls, persisted);
+  }
+});
+
+test('已排除全部输入的空流不会阻断其他已确认的流', async () => {
+  const { options, pipelineRows } = fixture();
+  const ingest = options.ingest;
+  options.ingest = (...args) => args[1] === 'evidences'
+    ? { state: 'skipped_empty', submitted: 0, excludedIds: ['evidence', 'quarantined'], quarantinedIds: [] }
+    : ingest(...args);
+  await preparePersonalSync(options);
+  assert.deepEqual(pipelineRows.evidences, []);
 });
