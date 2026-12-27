@@ -119,6 +119,72 @@ test('发布读回变化、CRM 缺页或身份冲突均拒绝', async () => {
   assert.equal((await verifyCrmSnapshot('persons', gatewayUrl, 'test', mock([row('Person', 'person-con_1')]))).rows, 1);
 });
 
+test('仅公司本机的严格版本读回允许 11 秒延迟，采集前后各查一次', async t => {
+  const local = 'http://127.0.0.1:4780';
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const timeout = t.mock.method(AbortSignal, 'timeout', ms => ms <= 11_000
+    ? AbortSignal.abort(new DOMException('超时', 'TimeoutError')) : new AbortController().signal);
+  const requests = [];
+  const fetcher = async (url, opts) => {
+    requests.push({ url, opts });
+    opts.signal.throwIfAborted();
+    return Response.json({ status: 'ok', ontologyRelease: 'a' });
+  };
+  let collections = 0;
+  const run = url => withPinnedRelease(url, 'a', () => ++collections, fetcher);
+  assert.equal(await run(local), 1);
+  for (const other of ['http://127.0.0.1:4781', 'http://localhost:4780', local + '/', gatewayUrl]) {
+    await assert.rejects(run(other), err => companyFailureCode(err) === 'RELEASE_CHECK_TIMEOUT');
+  }
+  assert.equal(collections, 1);
+  assert.deepEqual(timeout.mock.calls.map(c => c.arguments[0]), [35_000, 35_000, 10_000, 10_000, 10_000, 10_000]);
+  assert.equal(requests.length, 6);
+  for (const { url, opts } of requests.slice(0, 2)) {
+    assert.equal(url, local + '/health?strict=1');
+    assert.deepEqual(Object.keys(opts).sort(), ['redirect', 'signal']);
+    assert.equal(opts.redirect, 'error');
+    assert.ok(opts.signal instanceof AbortSignal);
+  }
+  assert.notEqual(requests[0].opts.signal, requests[1].opts.signal);
+});
+
+test('严格读回区分超时、不可用和版本变化，失败不得重采或覆盖回执', async t => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const f = fixture(t);
+  f.install();
+  const snapshot = { complete: true, csv: 'id\na\n', rows: 1 };
+  writeFileSync(f.inputPath, snapshot.csv);
+  await collectVerifiedInput(f.home, 'organizations', () => snapshot, { publish: true });
+  const old = readFileSync(f.path);
+  let now = 0, timer;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(AbortSignal, 'timeout', () => (timer = new AbortController()).signal);
+  const healthy = { status: 'ok', ontologyRelease: f.manifest.release };
+  for (const [code, fail] of [
+    ['RELEASE_CHECK_TIMEOUT', () => { throw new DOMException('敏感信息', 'TimeoutError'); }],
+    ['RELEASE_CHECK_TIMEOUT', () => ({ ok: true, json() { now += 35_000; return healthy; } })],
+    ['RELEASE_CHECK_TIMEOUT', () => ({ ok: true, json() { timer.abort(); throw new Error('敏感信息'); } })],
+    ['RELEASE_CHECK_UNAVAILABLE', () => new Response('敏感信息', { status: 503 })],
+    ['RELEASE_CHECK_UNAVAILABLE', () => { throw new TypeError('敏感信息'); }],
+    ['RELEASE_CHECK_UNAVAILABLE', () => new Response('敏感信息')],
+    ['RELEASE_CHECK_UNAVAILABLE', () => Response.json({ status: 'ok' })],
+    ['RELEASE_CHECK_UNAVAILABLE', () => Response.json({ ...healthy, status: 'degraded' })],
+    ['RELEASE_MISMATCH', () => Response.json({ ...healthy, ontologyRelease: 'b'.repeat(64) })],
+  ]) {
+    for (const attempt of [1, 2]) {
+      let reads = 0, collections = 0;
+      const run = ({ release }) => withPinnedRelease('http://127.0.0.1:4780', release,
+        () => { collections++; return snapshot; }, () => ++reads === attempt ? fail() : Response.json(healthy));
+      await assert.rejects(collectVerifiedInput(f.home, 'organizations', run, { publish: true }),
+        err => companyFailureCode(err) === code && !err.message.includes('敏感信息'));
+      assert.equal(reads, attempt);
+      assert.equal(collections, attempt - 1);
+      assert.deepEqual(readFileSync(f.path), old);
+      assert.equal(readFileSync(f.inputPath, 'utf8'), snapshot.csv);
+    }
+  }
+});
+
 test('资产缺文件拒绝，内容变化反映在重新构建的摘要中', async t => {
   const salesDir = temp(t);
   const read = () => verifyAuxSnapshot('assets', { salesDir });
@@ -478,6 +544,7 @@ test('即时 301 构建只消费签名约束的同一份不可变快照，捕获
           const after = events.includes('health');
           events.push('health');
           if (issue === 'refetch') setFailure('unknown');
+          if (issue === 'late-timeout' && events.includes('capture')) throw new DOMException('超时', 'TimeoutError');
           const changed = (issue === 'release' && after) || (issue === 'late-release' && events.includes('capture'));
           return Response.json({ status: 'ok', ontologyRelease: changed ? 'changed' : manifest.release });
         }
@@ -531,7 +598,8 @@ test('即时 301 构建只消费签名约束的同一份不可变快照，捕获
   for (const mismatch of [
     { snap: { connectionId: randomUUID() } }, { snap: { connectionName: 'other' } }, { snap: { owner: 'other' } },
     { snap: { snapshotDigest: 'd'.repeat(64) } }, { snap: { completeInput: false } }, { snap: { rowCount: 43 } },
-    { snap: { schema: { format: 'json' } } }, { issue: 'plan-switch' }, { issue: 'late-release' }, { issue: 'file' },
+    { snap: { schema: { format: 'json' } } }, { issue: 'plan-switch' }, { issue: 'late-release' },
+    { issue: 'late-timeout' }, { issue: 'file' },
   ]) {
     const bad = await run(mismatch);
     assert.equal(bad.status, 'ok_with_warnings');

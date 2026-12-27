@@ -25,6 +25,8 @@ export async function verifyCompanyInput([source, flag, ...extra]) {
 
 const reasons = new Map([
   ['实际文件与采集结果或绑定不一致', 'SNAPSHOT_MISMATCH'],
+  ['采集期间发布版本读取超时', 'RELEASE_CHECK_TIMEOUT'],
+  ['采集期间发布版本读取不可用', 'RELEASE_CHECK_UNAVAILABLE'],
   ['采集期间发布版本未通过核验', 'RELEASE_MISMATCH'],
   ['采集输入绑定不符', 'BINDING_MISMATCH'],
   ['采集绑定缺失或重复', 'BINDING_MISSING_OR_DUPLICATE'],

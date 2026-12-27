@@ -164,9 +164,21 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
 }
 
 export async function checkPinnedRelease(gateway, release, fetcher = fetch) {
-  const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal: AbortSignal.timeout(10000) });
-  const data = res.ok && await res.json();
-  check(data?.status === 'ok' && data.ontologyRelease === release, '采集期间发布版本未通过核验');
+  const timeoutMs = gateway === 'http://127.0.0.1:4780' ? 35_000 : 10_000;
+  const deadline = performance.now() + timeoutMs;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let data, timedOut = false;
+  try {
+    const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal });
+    if (res.ok) data = await res.json();
+  } catch (err) {
+    timedOut = err?.name === 'TimeoutError';
+  }
+  // 事件循环繁忙时超时信号可能延迟，在正文解析后再核对本次读取的时限。
+  check(!timedOut && !signal.aborted && performance.now() < deadline, '采集期间发布版本读取超时');
+  check(data?.status === 'ok' && typeof data.ontologyRelease === 'string' && data.ontologyRelease.trim(),
+    '采集期间发布版本读取不可用');
+  check(data.ontologyRelease === release, '采集期间发布版本未通过核验');
 }
 
 export async function withPinnedRelease(gateway, release, collect, fetcher = fetch) {
