@@ -161,6 +161,17 @@ async function startDeepSeekScheduleStub() {
                 reason: `客户确认改期至 ${movedDay.label} 16:00`,
               });
             }
+          } else if (text.includes('私人晚餐改期')) {
+            const target = baseline.find(e => e.summary === '[私人] 兰心餐厅晚宴订座');
+            if (target) events.push({
+              operation: 'reschedule', targetCalendarEventId: target.eventId, scope: 'personal',
+              title: '模型中的候选简称', startAt: dueDay.at('19:30'), endAt: dueDay.at('21:00'),
+              notes: '未落账的候选说明', sourceChannel: s.channel, confidence: 96, reason: '本人确认晚餐改期',
+            });
+            if (target && text.includes('两个域')) events.push({ ...events.at(-1), scope: 'company' });
+            if (target && text.includes('两个时间')) {
+              events.push({ ...events.at(-1), startAt: dueDay.at('20:00') });
+            }
           } else if (text.includes('不在上海打了') && text.includes('取消了')) {
             const target = baseline.find(e => e.summary.includes('ONE 174'));
             if (target) {
@@ -297,6 +308,21 @@ function getFlag(name) {
   return idx >= 0 ? args[idx + 1] : null;
 }
 
+if (args[0] === 'calendar' && args[1] === 'calendars' && args[2] === 'get') {
+  const calendar_id = getFlag('--calendar-id');
+  if (calendar_id !== 'primary') throw new Error('Not the synthetic primary calendar');
+  console.log(JSON.stringify({ ok: true, data: { calendar: { calendar_id, role: 'owner', permissions: 'private' } } }));
+  process.exit(0);
+}
+if (args[0] === 'calendar' && ['+get', '+list-attendees'].includes(args[1])) {
+  const targets = db.events.filter(e => e.event_id === getFlag('--event-id') && e.calendar_id === getFlag('--calendar-id'));
+  if (targets.length !== 1) throw new Error('Not a unique synthetic event');
+  const [event] = targets;
+  const data = args[1] === '+get' ? { event } : { attendees: event.attendees, has_more: false };
+  console.log(JSON.stringify({ ok: true, data }));
+  process.exit(0);
+}
+
 if (args[0] === 'calendar' && args[1] === '+agenda') {
   console.log(JSON.stringify({ ok: true, identity: 'user', data: db.events }));
   process.exit(0);
@@ -317,6 +343,8 @@ if (args[0] === 'calendar' && args[1] === '+create') {
   const record = {
     event_id: eventId,
     calendar_id: calendarId,
+    organizer_calendar_id: calendarId,
+    visibility: 'private', status: 'confirmed', attendees: [],
     summary,
     description,
     start_time: { datetime: start, timezone: 'Asia/Shanghai' },
@@ -337,10 +365,12 @@ if (args[0] === 'calendar' && args[1] === '+delete') {
     console.error('+delete requires --yes');
     process.exit(1);
   }
-  db.events = db.events.filter(e => e.event_id !== eventId);
+  const targets = db.events.filter(e => e.event_id === eventId && e.calendar_id === calendarId);
+  if (targets.length !== 1) throw new Error('Cannot delete absent or ambiguous calendar event');
+  db.events = db.events.filter(e => e !== targets[0]);
   db.deleteCalls.push({ eventId, calendarId, hasYes });
   writeFileSync(dbPath, JSON.stringify(db, null, 2));
-  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event_id: eventId, deleted: true } }));
+  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event_id: targets[0].event_id, calendar_id: targets[0].calendar_id, deleted: true } }));
   process.exit(0);
 }
 
@@ -351,16 +381,16 @@ if (args[0] === 'calendar' && args[1] === '+update') {
   const start = getFlag('--start');
   const end = getFlag('--end');
   const description = getFlag('--description');
-  const ev = db.events.find(e => e.event_id === eventId);
-  if (ev) {
-    if (summary) ev.summary = summary;
-    if (start) ev.start_time = { datetime: start, timezone: 'Asia/Shanghai' };
-    if (end) ev.end_time = { datetime: end, timezone: 'Asia/Shanghai' };
-    if (description) ev.description = description;
-  }
+  const targets = db.events.filter(e => e.event_id === eventId && e.calendar_id === calendarId);
+  if (targets.length !== 1) throw new Error('Cannot update absent or ambiguous calendar event');
+  const [ev] = targets;
+  if (summary) ev.summary = summary;
+  if (start) ev.start_time = { datetime: start, timezone: 'Asia/Shanghai' };
+  if (end) ev.end_time = { datetime: end, timezone: 'Asia/Shanghai' };
+  if (description) ev.description = description;
   db.updateCalls.push({ eventId, calendarId, summary, start, end, description });
   writeFileSync(dbPath, JSON.stringify(db, null, 2));
-  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event: ev ?? { event_id: eventId } } }));
+  console.log(JSON.stringify({ ok: true, identity: 'user', data: { event: ev } }));
   process.exit(0);
 }
 
@@ -381,6 +411,7 @@ const savedEnv = {
   MDN_AIP_API_KEY: process.env.MDN_AIP_API_KEY,
   MDN_EFFECT_CALLBACK_URL: process.env.MDN_EFFECT_CALLBACK_URL,
   MDN_EFFECT_CALLBACK_TOKEN: process.env.MDN_EFFECT_CALLBACK_TOKEN,
+  MDN_PERSONAL_HOME: process.env.MDN_PERSONAL_HOME,
   PERSONAL_EFFECT_CALLBACK_URL: process.env.PERSONAL_EFFECT_CALLBACK_URL,
   PERSONAL_EFFECT_CALLBACK_TOKEN: process.env.PERSONAL_EFFECT_CALLBACK_TOKEN,
 };
@@ -735,6 +766,7 @@ async function verify() {
 
   await mkdir(homeDir, { recursive: true, mode: 0o700 });
   await mkdir(personalHomeDir, { recursive: true, mode: 0o700 });
+  process.env.MDN_PERSONAL_HOME = personalHomeDir;
   await installStubLarkCli(binDir, calendarDbPath);
   process.env.PATH = `${binDir}:${originalPath}`;
   process.env.FOUNDRY_PIPELINE_INPUT_ROOTS = homeDir;
@@ -841,12 +873,21 @@ async function verify() {
         if (!indexed && !scanned && !reconciled) await delay(20);
       }
     })();
+    let result;
     try {
-      return await Promise.race([work(), worker]);
+      result = await Promise.race([work(), worker]);
     } finally {
       stop.abort();
       await worker;
     }
+    // 索引 applied 时，来源字段可能已可见，负责人等关系仍在各自的自动化队列中。
+    // 与 verify-field-authority-links 一致，先停并发消费者，再等扫描和执行同时空闲。
+    for (let cycle = 0; cycle < 250; cycle += 1) {
+      const scanned = await automation.scanObjectRules(true);
+      const ran = await automation.runOne();
+      if (!scanned && !ran) return result;
+    }
+    throw new Error('合成日程的来源关系规则未收敛');
   }
   const runWithIndex = options => withIndexWorker(() => runScheduleSync(options));
 
@@ -889,7 +930,15 @@ async function verify() {
   await personalMetadata.publish(personalModel.document, personalCapabilities, await Access.load(personalDb, personalPub));
 
   const personalOwner = 'sonic-personal';
-  await setGrants(personalDb, personalOwner, [...businessGrants(personalModel)]);
+  // 与 PersonalLife 常驻端使用相同的字段和行权限。仅有业务授权会将回执原件和备注脱敏成 null。
+  const { configurePersonalNativeSecurity, defaultPersonalMemberships, personalPropertySecurityGrants } =
+    await import('../../personal-foundry/deploy/personal-security.mjs');
+  await setGrants(personalDb, personalOwner, [
+    ...businessGrants(personalModel), ...personalPropertySecurityGrants(personalOntologyId),
+  ]);
+  await configurePersonalNativeSecurity(personalDb, personalOntologyId, {
+    memberships: defaultPersonalMemberships({ owner: personalOwner }).filter(row => row.subject === personalOwner),
+  });
   const personalPrincipals = new Map([
     ['tok-personal-operator', { owner: personalOwner, scopes: ['ontology:read', 'ontology:write', 'tasks:read', 'tasks:write'], clientId: 'personal-operator' }],
   ]);
@@ -1124,10 +1173,46 @@ async function verify() {
 
   // CRITICAL PROOF: Before Foundry indexer runs Effects, ZERO direct CLI calendar writes happened!
   const calBeforeEffects = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  const privateEvents = async () => {
+    const response = await personalApiCall('/ontology/functions', {
+      function: 'ListEvents', input: { includeCancelled: true },
+    });
+    assert.equal(response.status, 200);
+    return response.data.items;
+  };
+  const queuedCreate = (await privateEvents()).find(e => e.id === applyRun1.personal.items[0].personalScheduleId);
+  assert.equal(queuedCreate?.calendarSyncState, 'pending');
+  assert.equal(queuedCreate.externalCalendarEventId ?? null, null);
+  async function verifyQueuedSource(dispatchId, source, operation) {
+    const query = async input => {
+      const page = await personalApiCall('/ontology/query', { query: { ...input, limit: 2 } });
+      assert.equal(page.status, 200, `个人来源核验 ${input.type} HTTP ${page.status}`);
+      assert.equal(page.data.nextCursor ?? null, null);
+      return page.data.items;
+    };
+    const rows = await query({ type: 'ExternalSyncRecord', where: { id: dispatchId } });
+    assert.equal(rows.length, 1);
+    const { properties, ref } = rows[0];
+    assert.equal(properties.operation, operation);
+    assert.equal(properties.connector, 'feishu_calendar');
+    assert.equal(properties.governanceTier, 'tier1_auto');
+    assert.equal(properties.status, 'queued');
+    assert.equal(typeof properties.payloadJson, 'string', '私人回执原文不可见时禁止继续');
+    const payload = JSON.parse(properties.payloadJson);
+    assert.equal(payload._personalPlan, undefined);
+    assert.equal(payload._personalSources.length, 1);
+    assert.equal(payload._personalSources[0].id, source.id);
+    assert.equal(payload._personalSources[0].revision, source.revision);
+    const linked = await query({ type: 'Event', from: { object: ref, link: 'event' } });
+    assert.equal(linked.length, 1);
+    assert.equal(linked[0].ref.id, source.id);
+    assert.equal(linked[0].revision, source.revision);
+    assert.equal((await query({ type: 'Task', from: { object: ref, link: 'task' } })).length, 0);
+  }
+  await verifyQueuedSource(applyRun1.personal.items[0].dispatchId, queuedCreate, 'calendar_create');
   assert.equal(calBeforeEffects.createCalls.length, 0, 'sync-schedules 严禁直调 lark-cli 写入，必须经 Foundry action_effects 投递');
 
   // Now drain BOTH MDNCompany & PersonalLife Foundry Effects queues (exact same as resident indexers)!
-  while ((await automation.scanObjectRules(true)) || (await automation.runOne())) { /* 等待来源关系收敛 */ }
   const drained1 = await drainAllEffects();
   assert.equal(drained1, 2, 'MDNCompany 与 PersonalLife 应各执行 1 条 FeishuConnectorEffect');
 
@@ -1239,6 +1324,21 @@ async function verify() {
     input: {},
   });
   assert.equal(listedAfterRun2.data.count, 1, '二次运行严禁重复写入 ScheduleEvent');
+  // 保留标题、窗口和隔离键，单独替换 PersonalLife ID 不得确认同一活动。
+  const bookingSnapshot = async () => (await privateEvents()).find(e => e.id === queuedCreate.id);
+  const originalBooking = await bookingSnapshot();
+  const forgedCalendar = structuredClone(calAfterApply2);
+  const forged = forgedCalendar.events.find(e => e.event_id === privCalCall.eventId);
+  forged.description = forged.description.replace(queuedCreate.id, 'evt-wrong');
+  assert.notEqual(forged.description, privCalCall.description);
+  await writeFile(calendarDbPath, JSON.stringify(forgedCalendar));
+  const forgedRun = await runWithIndex({ ...baseSyncOpts, mode: 'apply', hours: 8,
+    channels: ['wechat', 'sms'], classifier: 'deepseek', nowIso: today.at('14:06'), candidatesFile: candidatesPath });
+  assert.equal(forgedRun.personal.items[0].calendarAction, 'pending_review');
+  assert.equal((await bookingSnapshot()).revision, originalBooking.revision);
+  assert.equal(await drainAllEffects(), 0);
+  assert.deepEqual(JSON.parse(await readFile(calendarDbPath, 'utf8')), forgedCalendar);
+  await writeFile(calendarDbPath, JSON.stringify(calAfterApply2));
   verifiedCases.push('10.4-idempotent-rerun-zero-duplicates');
 
   // =========================================================================
@@ -1379,6 +1479,47 @@ async function verify() {
     ),
   );
 
+  // 相同标题和时间不能建立私人绑定。在隔离个人域补上真实来源后，才允许测试取消。
+  const oneOnly = join(fixture, 'one-only.json');
+  await writeFile(oneOnly, JSON.stringify(JSON.parse(await readFile(mutationCandidatesPath, 'utf8')).slice(0, 1)));
+  const oneOpts = { ...baseSyncOpts, mode: 'apply', hours: 8, channels: ['wechat'], classifier: 'deepseek',
+    nowIso: today.at('14:30'), candidatesFile: oneOnly };
+  const detached = await runWithIndex(oneOpts);
+  assert.equal(detached.personal.mutations[0].calendarAction, 'pending_review');
+  assert.equal((await privateEvents()).some(e => e.externalCalendarEventId === 'feishu_evt_one174'), false);
+  assert.equal(await drainAllEffects(), 0);
+  const oneRecord = await personalApiCall('/ontology/actions', {
+    action: 'ScheduleEvent', requestId: 'g10-one-owner',
+    input: {
+      dedupeKey: 'g10-one', title: 'ONE 174 上海（ONE 冠军赛）', eventKind: 'personal_activity',
+      window: { startAt: scenarioDay(12).at('09:00'), endAt: scenarioDay(13).at('09:00'), timezone: 'Asia/Shanghai' },
+      accessScope: 'PRIVATE', sourceChannel: 'wechat', status: 'confirmed', calendarProvider: 'feishu_primary',
+      externalCalendarEventId: 'feishu_evt_one174', calendarSyncState: 'synced',
+    },
+  });
+  assert.equal(oneRecord.status, 200, JSON.stringify(oneRecord.data));
+  const oneOwner = (await privateEvents()).find(e => e.externalCalendarEventId === 'feishu_evt_one174');
+  const oneCalendar = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  const oneTarget = oneCalendar.events.find(e => e.event_id === 'feishu_evt_one174');
+  Object.assign(oneTarget, {
+    organizer_calendar_id: 'primary', status: 'confirmed', attendees: [], visibility: 'private',
+    summary: '[私人] ' + oneOwner.title,
+    description: '**类型**：私人行程（独立个人本体 PersonalLife 物理隔离）\n**PersonalLife ID**：`' + oneOwner.id +
+      '`\n\n---\n*来源渠道：wechat｜个人隔离键：`g10-one`*',
+  });
+  for (const change of [{ organizer_calendar_id: 'invitation' }, { attendees: [{ id: 'guest' }] },
+    { recurrence: 'FREQ=DAILY' }, { description: oneTarget.description + '改动' }]) {
+    const changed = structuredClone(oneCalendar);
+    Object.assign(changed.events.find(e => e.event_id === oneTarget.event_id), change);
+    await writeFile(calendarDbPath, JSON.stringify(changed));
+    const skipped = await runWithIndex(oneOpts);
+    assert.equal(skipped.personal.mutations[0].calendarAction, 'pending_review');
+    assert.equal((await privateEvents()).find(e => e.id === oneOwner.id).revision, oneOwner.revision);
+    assert.equal(await drainAllEffects(), 0);
+    assert.equal(JSON.parse(await readFile(calendarDbPath, 'utf8')).deleteCalls.length, 0);
+  }
+  await writeFile(calendarDbPath, JSON.stringify(oneCalendar));
+
   const mutRun = await runWithIndex({
     ...baseSyncOpts,
     mode: 'apply',
@@ -1392,6 +1533,12 @@ async function verify() {
   assert.equal(mutRun.personal.mutationsCount, 1, '应识别并派发 1 条私人行程取消 Action（ONE 174）');
   assert.equal(mutRun.personal.mutations[0].operation, 'cancel');
   assert.equal(mutRun.personal.mutations[0].calendarAction, 'dispatched_personal_feishu_delete_action');
+  const pendingDelete = (await privateEvents()).find(e => e.externalCalendarEventId === 'feishu_evt_one174');
+  await verifyQueuedSource(mutRun.personal.mutations[0].dispatchId, pendingDelete, 'calendar_delete');
+  assert.equal(pendingDelete?.status, 'cancelled');
+  assert.equal(pendingDelete.calendarSyncState, 'pending', '尚未收到飞书回执时不可标为已删除');
+  assert.equal(Date.parse(pendingDelete.endAt) - Date.parse(pendingDelete.startAt), 86400_000,
+    '沿用原始飞书窗口，不得臆造一小时');
   assert.equal(mutRun.company.mutationsCount, 1, '应识别并派发 1 条公司行程改期 Action（美设国际物流）');
   assert.equal(mutRun.company.mutations[0].operation, 'reschedule');
   assert.equal(mutRun.company.mutations[0].calendarAction, 'dispatched_calendar_reschedule');
@@ -1422,8 +1569,15 @@ async function verify() {
   const pgAfterMut = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
   const pgAfterMutJson = JSON.stringify(pgAfterMut.data.items);
   assert(!pgAfterMutJson.includes('ONE 174'), 'ONE 174 私人取消记录严禁进入 MDNCompany PostgreSQL');
-  const rescheduledMeishe = pgAfterMut.data.items.find(i => i.properties.name === '美设国际物流货代方案评审');
-  assert.equal(rescheduledMeishe?.ref.id, compEvt.id, '改期之后读回同一公司日程');
+  // 改期摄入后名称来自飞书的带标识标题，身份以原日程和提供方目标为准。
+  const rescheduled = pgAfterMut.data.items.filter(i => i.properties.externalCalendarEventId === compEvt.externalCalendarEventId);
+  assert.equal(rescheduled.length, 1);
+  const [rescheduledMeishe] = rescheduled;
+  assert.equal(rescheduledMeishe.ref.id, compEvt.id, '改期之后读回同一公司日程');
+  assert.equal(rescheduledMeishe.properties.externalCalendarProvider, 'feishu_primary');
+  assert.equal(rescheduledMeishe.properties.externalCalendarId, 'primary');
+  assert.equal(calAfterMut.updateCalls[0].summary, '[公司] 美设国际物流货代方案评审');
+  assert.equal(rescheduledMeishe.properties.name, calAfterMut.updateCalls[0].summary);
   assert.equal(
     Date.parse(rescheduledMeishe.properties.startAt),
     Date.parse(movedDay.at('16:00')),
@@ -1436,7 +1590,86 @@ async function verify() {
   });
   const cancelledOne = personalAfterMut.data.items.find(e => e.externalCalendarEventId === 'feishu_evt_one174');
   assert(cancelledOne && cancelledOne.status === 'cancelled', 'PersonalLife 中应记录 ONE 174 已取消状态');
+  assert.equal(cancelledOne.calendarSyncState, 'cancelled');
   verifiedCases.push('10.6-llm-native-action-effect-cancel-private-and-reschedule-company');
+
+  // 真实双域动作和队列，提供端只有临时的模拟飞书。
+  const movedBookingPath = join(fixture, 'private-reschedule.json');
+  await writeFile(movedBookingPath, JSON.stringify([{
+    channel: 'wechat', occurredAt: today.at('15:00'), text: '私人晚餐改期', sender: '我', chatKind: '单聊',
+  }]));
+  const moveOptions = {
+    ...baseSyncOpts, mode: 'apply', hours: 8, channels: ['wechat'], classifier: 'deepseek',
+    nowIso: today.at('15:01'), candidatesFile: movedBookingPath,
+  };
+  // 同一事件被同时判到两个域时，任一域都不应产生写入，更不能在公司待审批单中留下私人内容。
+  const crossDomain = join(fixture, 'private-cross-domain.json');
+  await writeFile(crossDomain, JSON.stringify([{
+    channel: 'wechat', occurredAt: today.at('15:00'), text: '私人晚餐改期，两个域', sender: '我', chatKind: '单聊',
+  }]));
+  const companyDispatches = async () => {
+    const result = await apiCall('/ontology/query', { query: { type: 'ExternalDispatch', limit: 100 } });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.nextCursor ?? null, null);
+    return result.data.items.sort((a, b) => a.ref.id.localeCompare(b.ref.id));
+  };
+  const dispatchesBefore = await companyDispatches();
+  const mixed = await runWithIndex({ ...moveOptions, candidatesFile: crossDomain });
+  assert.equal(mixed.company.mutationsCount, 0);
+  assert.equal(mixed.personal.mutationsCount, 0);
+  assert.equal(mixed.ignoredCount, 2);
+  assert.equal((await bookingSnapshot()).revision, originalBooking.revision);
+  assert.equal(await drainAllEffects(), 0);
+  const dispatchesAfter = await companyDispatches();
+  assert.deepEqual(dispatchesAfter, dispatchesBefore);
+  assert.doesNotMatch(JSON.stringify([mixed.company, dispatchesAfter]), /兰心餐厅|模型中的候选简称|私人晚餐/);
+  assert.deepEqual(JSON.parse(await readFile(calendarDbPath, 'utf8')), calAfterMut);
+  const conflictingPath = join(fixture, 'private-conflicting-reschedule.json');
+  await writeFile(conflictingPath, JSON.stringify([{
+    channel: 'wechat', occurredAt: today.at('15:00'), text: '私人晚餐改期，两个时间', sender: '我', chatKind: '单聊',
+  }]));
+  const conflicts = await runWithIndex({ ...moveOptions, candidatesFile: conflictingPath });
+  assert.deepEqual(conflicts.personal.mutations.map(m => m.calendarAction), ['pending_review', 'pending_review']);
+  assert.equal((await bookingSnapshot()).revision, originalBooking.revision);
+  assert.equal(await drainAllEffects(), 0);
+  const move = await runWithIndex(moveOptions);
+  const mutation = move.personal.mutations[0];
+  assert.equal(mutation.calendarAction, 'dispatched_personal_feishu_update_action');
+  assert.equal(mutation.linkedPersonalScheduleId, queuedCreate.id);
+  const pendingUpdate = await bookingSnapshot();
+  await verifyQueuedSource(mutation.dispatchId, pendingUpdate, 'calendar_update');
+  assert.equal(pendingUpdate.calendarSyncState, 'pending');
+  assert.equal(pendingUpdate.title, '兰心餐厅晚宴订座');
+  assert.equal(pendingUpdate.window.startAt, dueDay.at('19:30'));
+  assert.equal(JSON.parse(await readFile(calendarDbPath, 'utf8')).updateCalls.length, 1);
+  assert.equal(await drainAllEffects(), 1);
+  const updated = await bookingSnapshot();
+  assert.equal(updated.calendarSyncState, 'synced');
+  assert.equal(updated.externalCalendarEventId, privCalCall.eventId);
+  const finalCalendar = JSON.parse(await readFile(calendarDbPath, 'utf8'));
+  assert.equal(finalCalendar.updateCalls.length, 2);
+  const sent = finalCalendar.updateCalls[1];
+  assert.equal(sent.calendarId, 'primary');
+  assert.equal(sent.eventId, privCalCall.eventId);
+  assert.equal(sent.summary, '[私人] 兰心餐厅晚宴订座');
+  assert.equal(sent.start, dueDay.at('19:30'));
+  assert.equal(sent.end, dueDay.at('21:00'));
+  assert.ok(sent.description.includes(queuedCreate.id) && sent.description.includes(updated.notes) &&
+    !sent.description.includes('未落账的候选说明'));
+  const repeated = await runWithIndex(moveOptions);
+  assert.equal(repeated.personal.mutations[0].calendarAction, 'already_synced');
+  assert.equal(await drainAllEffects(), 0);
+  const unchanged = await bookingSnapshot();
+  const byId = rows => [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  assert.deepEqual(byId(unchanged.externalSyncs), byId(updated.externalSyncs));
+  for (const key of ['revision', 'notes', 'rescheduleCount']) {
+    assert.deepEqual(unchanged[key], updated[key], '已达成的改期不得改变 ' + key);
+  }
+  assert.deepEqual(JSON.parse(await readFile(calendarDbPath, 'utf8')), finalCalendar);
+  const companyAfterUpdate = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
+  assert.equal(companyAfterUpdate.status, 200);
+  assert.doesNotMatch(JSON.stringify(companyAfterUpdate.data.items), /兰心餐厅|私人晚餐|模型中的候选简称/);
+  verifiedCases.push('10.7-private-reschedule-readback-event-revision-and-provider-receipt');
 
   console.log(
     JSON.stringify(
@@ -1448,7 +1681,7 @@ async function verify() {
         deepSeekStubRequests: deepSeekStub.getRequestCount(),
         feishuCalendarCreateCalls: calAfterMut.createCalls.length,
         feishuCalendarDeleteCalls: calAfterMut.deleteCalls.length,
-        feishuCalendarUpdateCalls: calAfterMut.updateCalls.length,
+        feishuCalendarUpdateCalls: finalCalendar.updateCalls.length,
         verifiedCases,
       },
       null,
