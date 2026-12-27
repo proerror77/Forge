@@ -170,6 +170,26 @@ test('上海跨日、跨周、间隔满一小时、健康或作用域变化保�
   }
 });
 
+// 只读原状态和 CLI 隔离副本。两者均不得推进草稿或改变待投递数量。
+async function assertReadOnlyError(f, expected) {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const original = readFileSync(f.file);
+  const report = await f.tick(101, { apply: false });
+  assert.equal(report.error, expected);
+  assert.equal(report.evidencePending, JSON.parse(original).outbox.length);
+  assert.deepEqual(readFileSync(f.file), original);
+  const dir = join(f.dir, 'state', 'wechat-integrity');
+  const file = join(dir, 'state.json');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(file, original, { flag: 'wx', mode: 0o600 });
+  const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./wechat-integrity.mjs', import.meta.url))],
+    { env: { HOME: f.dir, TMPDIR: f.dir, MDN_COMPANY_HOME: f.dir }, timeout: 10_000 });
+  assert.equal(cli.status, 1, String(cli.stderr));
+  assert.equal(JSON.parse(cli.stdout).error, expected);
+  assert.deepEqual(readFileSync(file), original);
+}
+
 test('首步或第二步发布后进程退出、归档磁盘满，从草稿恢复全部原始证据且不重做业务', async t => {
   const { spawnSync } = await import('node:child_process');
   for (const kind of ['batch', 'audit', 'disk', 'unresolved', 'preparing']) {
@@ -246,7 +266,10 @@ test('首步或第二步发布后进程退出、归档磁盘满，从草稿恢�
       assert.deepEqual(f.calls, [30, 3, 3]);
       continue;
     }
-    if (kind === 'disk') assert.equal(statSync(f.path(90, 'audit'), { throwIfNoEntry: false }), undefined);
+    if (kind === 'disk') {
+      assert.equal(statSync(f.path(90, 'audit'), { throwIfNoEntry: false }), undefined);
+      await assertReadOnlyError(f, 'integrity_evidence_pending');
+    }
     const batch = JSON.parse(readFileSync(f.path(90))).event;
     if (kind === 'batch') assert.equal(batch.at, draft.at);
     else assert.deepEqual(batch, draft.events[0]);
@@ -597,6 +620,7 @@ test('真实补录队列已替换或补录报错后，首份状态写、重命�
     assert.equal(batch.status, 'staged');
     assert.equal(batch.queueCount, 1);
     assert.equal(f.state().auditDraft.value.phase, fault === 'archive' ? (failed ? 'recorded' : 'prepared') : 'preparing');
+    if (failed && fault === 'archive') await assertReadOnlyError(f, 'backfill_failed');
     const report = await f.tick(0);
     assert.deepEqual(f.calls, []);
     assert.equal(report.error, failed ? 'backfill_failed' : null);
@@ -667,16 +691,7 @@ test('续办对账失败即使发布成功仍明确报错，清掉过期计数�
     assert.equal(report.error, 'reconcile_failed');
     if (n === 31) {
       assert.equal(report.reconciliation, null);
-      // 同一 CLI 退出判据，只读隔离副本，不调用任何生产者、发布器和通知器。
-      const { spawnSync } = await import('node:child_process');
-      const { fileURLToPath } = await import('node:url');
-      const dir = join(f.dir, 'state', 'wechat-integrity');
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(dir, 'state.json'), JSON.stringify(f.state()), { flag: 'wx', mode: 0o600 });
-      const cli = spawnSync(process.execPath, [fileURLToPath(new URL('./wechat-integrity.mjs', import.meta.url))],
-        { env: { HOME: f.dir, TMPDIR: f.dir, MDN_COMPANY_HOME: f.dir }, timeout: 10_000 });
-      assert.equal(cli.status, 1, String(cli.stderr));
-      assert.equal(JSON.parse(cli.stdout).error, 'reconcile_failed');
+      await assertReadOnlyError(f, 'reconcile_failed');
     } else assert.equal(report.reconciliation.created, 1);
     assert.equal(f.series().filter(e => e.details.status === 'reconcile_failed').length, 1);
     assert.equal((await f.tick(n + 1)).error, null);

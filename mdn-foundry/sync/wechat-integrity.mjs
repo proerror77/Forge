@@ -83,6 +83,11 @@ function save(file, state) {
 }
 
 function report(state) {
+  const phase = state.auditDraft?.value?.phase;
+  let { error } = state;
+  if (phase === 'preparing') error ??= 'integrity_backfill_pending';
+  if (phase === 'prepared' || phase === 'running') error ??= 'integrity_reconciliation_pending';
+  if (phase === 'recorded') error ??= 'integrity_evidence_pending';
   return {
     status: state.gap ? 'open' : state.lastCheckedAt ? 'healthy' : 'not_checked',
     lastCheckedAt: state.lastCheckedAt, coverage: state.health, gapId: state.gap?.id,
@@ -91,8 +96,7 @@ function report(state) {
     evidencePending: state.outbox.length, receiptsPending: state.receipts.length,
     uncertain: state.receipts.filter(r => r.uncertain).length,
     lastReceipt: state.lastReceipt?.kind,
-    error: state.auditDraft?.value?.phase === 'preparing' ? 'integrity_backfill_pending' :
-      ['prepared', 'running'].includes(state.auditDraft?.value?.phase) ? 'integrity_reconciliation_pending' : state.error,
+    error,
   };
 }
 
