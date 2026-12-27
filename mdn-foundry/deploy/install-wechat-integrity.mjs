@@ -11,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 const label = 'com.mandonothing.mdn-company.wechat-integrity';
-const modules = ['backfill', 'archive', 'health-receipt', 'integrity-evidence', 'reconcile', 'integrity']
+const modules = ['backfill', 'archive', 'health-receipt', 'integrity-evidence', 'integrity-audit', 'reconcile', 'integrity']
   .map(name => 'wechat-' + name + '.mjs');
 const dependencies = ['foundry-pipeline-trigger', 'sync-crm-state', 'collect-comm-intake'];
 const xml = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');

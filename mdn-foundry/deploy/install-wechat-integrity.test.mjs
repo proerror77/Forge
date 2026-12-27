@@ -46,7 +46,10 @@ test('预演不写入，分阶段安装仅复制指定文件和有效的私有 p
   assert.equal(statSync(plist).mode & 0o777, 0o600);
   for (const sub of ['logs', 'state/wechat-integrity', 'backfill-input'])
     assert.equal(statSync(join(home, '.mdn-company', sub)).mode & 0o777, 0o700);
-  assert.equal(modules.length, 6);
+  assert.deepEqual(modules, [
+    'wechat-backfill.mjs', 'wechat-archive.mjs', 'wechat-health-receipt.mjs',
+    'wechat-integrity-evidence.mjs', 'wechat-integrity-audit.mjs', 'wechat-reconcile.mjs', 'wechat-integrity.mjs',
+  ]);
   for (const file of modules) {
     assert.equal(readFileSync(join(runtime, file), 'utf8'), file);
     assert.equal(statSync(join(runtime, file)).mode & 0o777, 0o700);
@@ -60,6 +63,18 @@ test('缺件或冲突参数不改运行文件', t => {
   rmSync(join(source, 'wechat-integrity.mjs'));
   assert.throws(() => install('--apply'), { code: 'ENOENT' });
   assert.equal(existsSync(join(runtime, 'wechat-archive.mjs')), false);
+  assert.equal(existsSync(plist), false);
+  assert.deepEqual(calls, []);
+});
+
+test('缺少审计模块时保留原入口，拒绝部分安装', t => {
+  const { install, source, runtime, plist, calls } = fixture(t);
+  const entry = join(runtime, 'wechat-integrity.mjs');
+  writeFileSync(entry, '原入口');
+  rmSync(join(source, 'wechat-integrity-audit.mjs'), { force: true });
+  assert.throws(() => install('--apply', '--stage-only'), { code: 'ENOENT' });
+  assert.equal(readFileSync(entry, 'utf8'), '原入口');
+  assert.equal(readFileSync(join(runtime, 'wechat-backfill.mjs'), 'utf8'), 'existing');
   assert.equal(existsSync(plist), false);
   assert.deepEqual(calls, []);
 });
