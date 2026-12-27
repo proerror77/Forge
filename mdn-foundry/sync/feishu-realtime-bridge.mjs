@@ -22,9 +22,9 @@ import { spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   assertNoSensitiveLeakage,
   DEFAULT_OWNER_PERSON_ID,
@@ -286,7 +286,7 @@ export async function deliverToFoundryListener({
     body = { raw: text.slice(0, 300) };
   }
   if (!res.ok) {
-    throw new Error(`Foundry listener HTTP ${res.status}: ${JSON.stringify(body).slice(0, 300)}`);
+    throw new Error(`Foundry listener HTTP ${res.status}`);
   }
   return {
     ok: true,
@@ -321,8 +321,33 @@ export class BoundedDedupeSet {
   }
 }
 
+// 源码位于 sync，常驻桥位于 runtime；部署时必须从同一公司目录加载标记和状态。
+const bridgeDir = dirname(fileURLToPath(import.meta.url));
+const runtimeHome = basename(bridgeDir) === 'runtime' ? dirname(bridgeDir) : null;
+
+function companyHome() {
+  const home = resolve(process.env.MDN_COMPANY_HOME || runtimeHome || join(homedir(), '.mdn-company'));
+  if (runtimeHome && runtimeHome !== home) throw new Error('invalid_comm_archive');
+  return home;
+}
+
+async function archiveCheck() {
+  const base = new URL(runtimeHome ? './sync/' : './', import.meta.url);
+  const { loadArchiveSuppression } = await import(new URL('comm-archive-suppression.mjs', base));
+  const archive = loadArchiveSuppression(companyHome());
+  const collector = archive.active ? await import(new URL('collect-comm-intake.mjs', base)) : null;
+  archive.assertCurrent();
+  return mapped => {
+    archive.assertCurrent();
+    if (!archive.active) return false;
+    const { chatId, messageId } = mapped;
+    const alias = collector.unmatchedIntakeIdentity('feishu_im', 'fs:' + chatId, chatId, messageId);
+    return archive.planned(mapped.payload.rows[0]) || archive.planned(alias);
+  };
+}
+
 export function parseCliArgs(argv) {
-  const home = process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company');
+  const home = companyHome();
   const opts = {
     eventKey: DEFAULT_EVENT_KEY,
     asIdentity: 'bot',
@@ -357,6 +382,7 @@ function writeStatusReceipt(statusPath, state) {
 }
 
 export async function runBridge(opts, { spawnImpl = spawn, fetcher = fetch } = {}) {
+  const archived = await archiveCheck();
   const listenerConfig = loadListenerConfig(opts.listenerStatePath);
   const dedupe = new BoundedDedupeSet();
 
@@ -408,7 +434,7 @@ export async function runBridge(opts, { spawnImpl = spawn, fetcher = fetch } = {
   let resolveReady;
   const readyPromise = new Promise((res) => { resolveReady = res; });
 
-  const stderrLines = [];
+  let sawStderr = false;
   const stderrRl = readline.createInterface({ input: child.stderr });
   stderrRl.on('line', (line) => {
     const trimmed = line.trim();
@@ -420,34 +446,51 @@ export async function runBridge(opts, { spawnImpl = spawn, fetcher = fetch } = {
       resolveReady(true);
       return;
     }
-    if (stderrLines.length < 20) stderrLines.push(trimmed);
+    sawStderr = true;
     if (trimmed.startsWith('{') && trimmed.includes('"ok":false')) {
       stats.errors += 1;
-      stats.lastError = trimmed.slice(0, 300);
+      stats.lastError = 'lark_event_error';
       writeStatusReceipt(opts.statusPath, stats);
     }
   });
 
+  let archiveFailure = null;
   const inFlight = [];
   const stdoutRl = readline.createInterface({ input: child.stdout });
   stdoutRl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    let evt;
+    let mapped;
     try {
-      evt = JSON.parse(trimmed);
-    } catch (err) {
+      mapped = mapLarkImEventToCommIntake(JSON.parse(trimmed));
+    } catch {
       stats.errors += 1;
-      stats.lastError = `Invalid JSON line: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
+      stats.lastError = 'invalid_feishu_event';
       writeStatusReceipt(opts.statusPath, stats);
       return;
     }
     stats.received += 1;
     stats.lastEventAt = new Date().toISOString();
-    const mapped = mapLarkImEventToCommIntake(evt);
     if (!mapped || mapped.skipped) {
       stats.skipped += 1;
       writeStatusReceipt(opts.statusPath, stats);
+      return;
+    }
+    // 同步核对后才能占用去重键，归档或故障均不确认投递。
+    try {
+      if (archiveFailure) return;
+      if (archived(mapped)) {
+        stats.skipped += 1;
+        writeStatusReceipt(opts.statusPath, stats);
+        return;
+      }
+    } catch (error) {
+      archiveFailure = error?.message === 'comm_archive_reconciliation_required'
+        ? 'comm_archive_reconciliation_required' : 'invalid_comm_archive';
+      stats.errors += 1;
+      stats.lastError = archiveFailure;
+      writeStatusReceipt(opts.statusPath, stats);
+      if (!child.killed) child.kill('SIGTERM');
       return;
     }
     // Reserve messageId synchronously BEFORE async delivery to prevent concurrent duplicate POSTs
@@ -472,7 +515,7 @@ export async function runBridge(opts, { spawnImpl = spawn, fetcher = fetch } = {
       } catch (err) {
         dedupe.delete(mapped.messageId);
         stats.errors += 1;
-        stats.lastError = err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300);
+        stats.lastError = 'listener_delivery_failed';
         writeStatusReceipt(opts.statusPath, stats);
       }
     })();
@@ -489,11 +532,10 @@ export async function runBridge(opts, { spawnImpl = spawn, fetcher = fetch } = {
 
   await readyPromise;
   await Promise.allSettled(inFlight);
-  if (exitCode !== 0 && !stats.lastError && stderrLines.length > 0) {
-    stats.lastError = stderrLines.join(' | ').slice(0, 300);
-  }
+  if (exitCode !== 0 && !stats.lastError && sawStderr) stats.lastError = 'lark_event_exited';
+  if (archiveFailure) stats.lastError = archiveFailure;
   stats.exitedAt = new Date().toISOString();
-  stats.exitCode = exitCode;
+  stats.exitCode = archiveFailure ? 1 : exitCode;
   writeStatusReceipt(opts.statusPath, stats);
   return stats;
 }
@@ -506,7 +548,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       if (stats.exitCode !== 0) process.exit(stats.exitCode);
     })
     .catch((err) => {
-      console.error(err instanceof Error ? err.stack ?? err.message : String(err));
+      console.error(err?.message === 'invalid_comm_archive' ? 'invalid_comm_archive' : 'feishu_bridge_failed');
       process.exit(1);
     });
 }

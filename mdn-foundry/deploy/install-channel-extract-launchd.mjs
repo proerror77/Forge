@@ -41,6 +41,8 @@ const RUNNER_SRC = join(SCRIPT_DIR, 'run-channel-extract.sh');
 const SYNC_DIR = resolve(SCRIPT_DIR, '../sync');
 
 const RUNTIME_SYNC_FILES = Object.freeze([
+  { name: 'comm-archive-suppression.mjs', mode: 0o600 },
+  { name: 'foundry-pipeline-trigger.mjs', mode: 0o600 },
   { name: 'extract-pipeline-inputs.mjs', mode: 0o600 },
   { name: 'collect-comm-intake.mjs', mode: 0o700 },
   { name: 'crm-approval-watch.mjs', mode: 0o700 },
@@ -296,7 +298,7 @@ export function installChannelExtractLaunchd({
     };
   }
 
-  mkdirSync(runtimeSyncDir, { recursive: true });
+  mkdirSync(runtimeSyncDir, { recursive: true, mode: 0o700 });
   mkdirSync(logsDir, { recursive: true });
   mkdirSync(dirname(plistPath), { recursive: true });
 

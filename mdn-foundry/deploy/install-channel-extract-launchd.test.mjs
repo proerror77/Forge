@@ -88,7 +88,7 @@ test('installChannelExtractLaunchd refuses ephemeral worktree paths and defaults
   }
 });
 
-test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup dir + 0600 backup, writes 0600 validated plist, preserves extra env & XML chars, and handles binary plists', () => {
+test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup dir + 0600 backup, writes 0600 validated plist, preserves extra env & XML chars, and handles binary plists', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'mdn-channel-extract-apply-'));
   try {
     const fakeHome = join(tmp, 'home');
@@ -145,7 +145,9 @@ test('installChannelExtractLaunchd --apply --skip-bootstrap creates 0700 backup 
     assert.equal(applied.bootstrapped, false);
     assert.deepEqual(applied.channels, ['wechat', 'feishu_im', 'feishu_mail', 'gmail']);
     assert.equal(existsSync(applied.runnerDst), true);
-    assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'collect-comm-intake.mjs')), true);
+    const runtime = join(mdnHome, 'runtime', 'sync');
+    assert.equal(typeof (await import(join(runtime, 'collect-comm-intake.mjs'))).collectAndIngest, 'function');
+    assert.equal(typeof (await import(join(runtime, 'extract-pipeline-inputs.mjs'))).extractPipelineInputs, 'function');
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'crm-approval-watch.mjs')), true);
     assert.equal(statSync(join(mdnHome, 'runtime', 'sync', 'crm-approval-watch.mjs')).mode & 0o777, 0o700);
     assert.equal(existsSync(join(mdnHome, 'runtime', 'sync', 'wechat-fts-fallback.mjs')), true);

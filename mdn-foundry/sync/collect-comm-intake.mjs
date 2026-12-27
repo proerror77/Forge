@@ -30,6 +30,7 @@ import {
   shouldTriggerWechatFtsFallback,
   toUnixSeconds,
 } from './wechat-fts-fallback.mjs';
+import { loadArchiveSuppression } from './comm-archive-suppression.mjs';
 import { organizationNames } from './organization-names.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -3772,6 +3773,41 @@ function computeConversationDigest(conv) {
   return sha256Hex(stableJson({ channel: conv.channel, subject: conv.subject ?? '', messages: normalizedMsgs }));
 }
 
+// 批采、未匹配时的历史身份和实时消息必须使用同一套加盐规则。
+function deriveIntakeIdentity(conv, peerFingerprint, latestRef, matchedOrgId, matchedOppId, bucket) {
+  let projectKey;
+  if (matchedOppId) {
+    projectKey = makeSafeKey([matchedOppId.replace(/^opp-/, 'opp')], 'opp');
+  } else if (matchedOrgId) {
+    projectKey = makeSafeKey([matchedOrgId.replace(/^org-/, 'org'), bucket.key], 'proj');
+  } else {
+    // Anchor unmatched thread projectKey to the stable thread identity (not volatile topic bucket)
+    // so consecutive messages in the same chat never fragment across multiple projectKeys.
+    projectKey = makeSafeKey([conv.channel.replace('_', '-'), 'thread', peerFingerprint.slice(5, 13)], 'intake');
+  }
+
+  // Deterministically pick a safe sourceId whose derived requestId, CommunicationIntake.id,
+  // and Evidence.id digests never contain accidental 11-digit CN mobile substrings.
+  for (let salt = 0; ; salt += 1) {
+    const saltedLatestRef = salt === 0 ? latestRef : `${latestRef}#h${salt}`;
+    const candidateSourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, saltedLatestRef);
+    const candidateRequestId = buildIngestRequestId(conv.channel, candidateSourceId, projectKey);
+    const intakeDigest = candidateRequestId.slice('comm-intake-'.length);
+    const derivedIds = [candidateSourceId, candidateRequestId, `comm-in-${intakeDigest}`];
+    if (matchedOrgId) {
+      const evDigest = sha256Hex(JSON.stringify([conv.channel, candidateSourceId, matchedOrgId, projectKey]));
+      derivedIds.push(`ev-sales-${evDigest}`);
+    }
+    if (derivedIds.every(val => scanSensitiveLeakage(val).length === 0)) {
+      return { channel: conv.channel, projectKey, sourceId: candidateSourceId, requestId: candidateRequestId };
+    }
+  }
+}
+
+export function unmatchedIntakeIdentity(channel, rawKey, rawSourceRef, latestRef) {
+  return deriveIntakeIdentity({ channel, rawKey, rawSourceRef }, makePeerFingerprint(channel, rawKey), latestRef);
+}
+
 export function buildIntakePayload(conv, match, classification, { ownerPersonId = DEFAULT_OWNER_PERSON_ID } = {}) {
   const sortedMsgs = sortConversationMessages(conv.messages);
   const normalizedConv = { ...conv, messages: sortedMsgs };
@@ -3827,37 +3863,9 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
           ? 'proposal_quote'
           : 'none';
 
-  let projectKey;
-  if (matchedOppId) {
-    projectKey = makeSafeKey([matchedOppId.replace(/^opp-/, 'opp')], 'opp');
-  } else if (matchedOrgId) {
-    projectKey = makeSafeKey([matchedOrgId.replace(/^org-/, 'org'), bucket.key], 'proj');
-  } else {
-    // Anchor unmatched thread projectKey to the stable thread identity (not volatile topic bucket)
-    // so consecutive messages in the same chat never fragment across multiple projectKeys.
-    projectKey = makeSafeKey([conv.channel.replace('_', '-'), 'thread', peerFingerprint.slice(5, 13)], 'intake');
-  }
-
-  // Deterministically pick a safe sourceId whose derived requestId, CommunicationIntake.id,
-  // and Evidence.id digests never contain accidental 11-digit CN mobile substrings.
-  let sourceId;
-  let requestId;
-  for (let salt = 0; ; salt += 1) {
-    const saltedLatestRef = salt === 0 ? latestRef : `${latestRef}#h${salt}`;
-    const candidateSourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, saltedLatestRef);
-    const candidateRequestId = buildIngestRequestId(conv.channel, candidateSourceId, projectKey);
-    const intakeDigest = candidateRequestId.slice('comm-intake-'.length);
-    const derivedIds = [candidateSourceId, candidateRequestId, `comm-in-${intakeDigest}`];
-    if (matchedOrgId) {
-      const evDigest = sha256Hex(JSON.stringify([conv.channel, candidateSourceId, matchedOrgId, projectKey]));
-      derivedIds.push(`ev-sales-${evDigest}`);
-    }
-    if (derivedIds.every(val => scanSensitiveLeakage(val).length === 0)) {
-      sourceId = candidateSourceId;
-      requestId = candidateRequestId;
-      break;
-    }
-  }
+  const { projectKey, sourceId, requestId } = deriveIntakeIdentity(
+    conv, peerFingerprint, latestRef, matchedOrgId, matchedOppId, bucket,
+  );
 
   const peerLabel =
     desensitizeIntakeText(conv.peerName, 120) ??
@@ -3959,7 +3967,12 @@ export function buildIntakePayload(conv, match, classification, { ownerPersonId 
   };
 }
 
-export async function buildIntakePlan({
+export async function buildIntakePlan(options) {
+  return planIntakes(options);
+}
+
+// 复核上下文只在本次采集内存中保留，按原始会话对象关联，不改公开计划或快照格式。
+async function planIntakes({
   conversations = [],
   graph = {},
   checkpoint = null,
@@ -3969,7 +3982,7 @@ export async function buildIntakePlan({
   classifier = 'auto',
   allowRemoteJev = false,
   ownerPersonId = DEFAULT_OWNER_PERSON_ID,
-} = {}) {
+} = {}, records, archive) {
   const skippedCheckpoint = [];
   const skippedPreFilter = [];
   const preEvaluated = [];
@@ -3977,7 +3990,10 @@ export async function buildIntakePlan({
   const classifierWarnings = [];
   const watermarkUpdatesByChannel = {};
 
-  const recordWatermark = (channel, peerFingerprint, digest, sourceId, occurredAt, meta = null) => {
+  const recordWatermark = (conv, peerFingerprint, digest, sourceId, occurredAt, meta = null) => {
+    const { channel } = conv;
+    // 同一联系人可能有多个来源。合并进度之前就排除归档线程，避免覆盖有效水位。
+    if (records && (archive.source(channel, sourceId) || archive.source(channel, records.get(conv).original.sourceId))) return;
     if (!watermarkUpdatesByChannel[channel]) watermarkUpdatesByChannel[channel] = {};
     watermarkUpdatesByChannel[channel][peerFingerprint] = {
       digest,
@@ -4002,17 +4018,23 @@ export async function buildIntakePlan({
     const digest = computeConversationDigest(conv);
     const latestRef = computeStableLatestRef(conv);
     const sourceId = makeSafeSourceId(conv.channel, conv.rawSourceRef || conv.rawKey, latestRef);
+    records?.set(conv, {
+      raw, peerFingerprint, latestRef, original: deriveIntakeIdentity(conv, peerFingerprint, latestRef),
+    });
     const prevChannelState = checkpoint?.channels?.[conv.channel];
     const prevFp = prevChannelState?.fingerprints?.[peerFingerprint];
-    if (prevFp && (prevFp.digest === digest || (prevFp.sourceId && prevFp.sourceId === sourceId))) {
+    // 旧归档来源的摘要不能代表同一联系人下的其他线程已处理。
+    const sameDigest = prevFp?.digest === digest && !(records && archive.source(conv.channel, prevFp.sourceId));
+    if (sameDigest || prevFp?.sourceId === sourceId) {
       skippedCheckpoint.push({
         channel: conv.channel,
         peerFingerprint,
         sourceId: prevFp.sourceId || sourceId,
         ...(prevFp.relationshipClass ? { relationshipClass: prevFp.relationshipClass } : {}),
         ...(typeof prevFp.actionableSales === 'boolean' ? { actionableSales: prevFp.actionableSales } : {}),
-        reason: prevFp.digest === digest ? 'unchanged_digest' : 'unchanged_latest_ref',
+        reason: sameDigest ? 'unchanged_digest' : 'unchanged_latest_ref',
       });
+      if (records) records.get(conv).skipped = skippedCheckpoint.at(-1);
       continue;
     }
 
@@ -4026,8 +4048,9 @@ export async function buildIntakePlan({
         sourceId,
         reason: 'already_ingested',
       });
+      if (records) records.get(conv).skipped = skippedCheckpoint.at(-1);
       recordWatermark(
-        conv.channel,
+        conv,
         peerFingerprint,
         digest,
         sourceId,
@@ -4046,7 +4069,7 @@ export async function buildIntakePlan({
         reason: layer1.reasonCode,
       });
       recordWatermark(
-        conv.channel,
+        conv,
         peerFingerprint,
         digest,
         sourceId,
@@ -4072,7 +4095,7 @@ export async function buildIntakePlan({
           reason: groupPreFilter.reasonCode,
         });
         recordWatermark(
-          conv.channel,
+          conv,
           peerFingerprint,
           digest,
           sourceId,
@@ -4109,8 +4132,9 @@ export async function buildIntakePlan({
   const planned = [];
   for (const item of preEvaluated) {
     const built = buildIntakePayload(item.conv, item.match, item.classification, { ownerPersonId });
+    if (records) records.get(item.conv).built = built;
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+    recordWatermark(item.conv, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
       relationshipClass: built.input.relationshipClass,
       actionableSales: Boolean(built.input.actionableSales),
     });
@@ -4118,8 +4142,9 @@ export async function buildIntakePlan({
   for (const item of needsClassifier) {
     const classification = jevResults.get(item.conv.rawKey) ?? classifyConversationRules(item.conv, item.match);
     const built = buildIntakePayload(item.conv, item.match, classification, { ownerPersonId });
+    if (records) records.get(item.conv).built = built;
     planned.push(built);
-    recordWatermark(built.channel, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
+    recordWatermark(item.conv, built.peerFingerprint, built.digest, built.input.sourceId, built.input.occurredAt, {
       relationshipClass: built.input.relationshipClass,
       actionableSales: Boolean(built.input.actionableSales),
     });
@@ -4158,12 +4183,12 @@ export function assertLoopbackGatewayUrl(rawUrl) {
   return parsed.origin;
 }
 
-async function resolveCrmSyncToken(explicitToken) {
+async function resolveCrmSyncToken(explicitToken, companyHome) {
   if (explicitToken && explicitToken.trim()) return explicitToken.trim();
   const envToken = process.env.MDN_CRM_SYNC_TOKEN?.trim();
   if (envToken) return envToken;
 
-  const homeDir = process.env.MDN_COMPANY_HOME ?? join(homedir(), '.mdn-company');
+  const homeDir = companyHome ?? (process.env.MDN_COMPANY_HOME || join(homedir(), '.mdn-company'));
   const homeTokensPath = resolve(join(homeDir, 'tokens.json'));
   const relTokensPath = resolve(fileURLToPath(new URL('../../tokens.json', import.meta.url)));
   const candidates = homeTokensPath === relTokensPath ? [homeTokensPath] : [homeTokensPath, relTokensPath];
@@ -4266,7 +4291,10 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
         items.push(row);
       }
       const next = data.nextCursor ?? data.cursor;
-      if (next == null) return items;
+      if (next == null) {
+        if (data.hasMore || data.has_more) throw new Error(`Incomplete Gateway pagination for ${querySpec.type}`);
+        return items;
+      }
       if (typeof next !== 'string' || !next || !data.items.length || cursors.has(next)) {
         throw new Error(`Incomplete Gateway pagination for ${querySpec.type}`);
       }
@@ -4354,7 +4382,7 @@ async function mapInBatches(items, batchSize, fn) {
   return out;
 }
 
-async function loadFoundryGraphFromGateway(client) {
+async function loadFoundryGraphFromGateway(client, archive) {
   const [organizations, persons, opportunities, existingIntakes] = await mapInBatches(
     ['Organization', 'Person', 'Opportunity', 'CommunicationIntake'], 2, type => client.queryAll({ type }),
   );
@@ -4362,6 +4390,7 @@ async function loadFoundryGraphFromGateway(client) {
   const existingIntakeSourceIds = new Set();
   const existingIntakeMetaBySourceId = new Map();
   for (const intake of existingIntakes) {
+    archive.existing(intake);
     const p = intake?.properties ?? {};
     const ch = p.channel;
     const sid = p.sourceId;
@@ -4473,6 +4502,34 @@ function routeWechatMessages(items, overrides) {
   return { conversations, counts };
 }
 
+function reconcileArchivedConversations(archive, records, graph, plan) {
+  const suppressed = new Set();
+  if (!records) return suppressed;
+  const hidden = new Set();
+  for (const [conv, { raw, peerFingerprint, latestRef, original, built, skipped }] of records) {
+    // 预过滤、已入账或命中检查点时没有计划行，仍需核对新关联及原项目身份。
+    const match = built?.input ?? matchFoundryEntity(conv, graph);
+    const org = match.matchedOrganization;
+    const opp = match.matchedOpportunity;
+    let actual = built?.input ?? original;
+    if (!built && org) {
+      const text = [conv.subject ?? '', ...sortConversationMessages(conv.messages).map(m => m.text)].join(' ');
+      actual = deriveIntakeIdentity(conv, peerFingerprint, latestRef,
+        org.ref?.id ?? org.id, opp?.ref?.id ?? opp?.id, detectTopicBucket(text));
+    }
+    const direct = archive.planned(actual);
+    if (!direct && !archive.planned(original)) continue;
+    const signal = built?.input ?? { ...match, ...classifyConversationRules(conv, match) };
+    archive.planned({ ...signal, ...(direct ? actual : original) });
+    suppressed.add(raw);
+    if (built) hidden.add(built);
+    if (skipped) hidden.add(skipped);
+  }
+  plan.planned = plan.planned.filter(item => !hidden.has(item));
+  plan.skippedCheckpoint = plan.skippedCheckpoint.filter(item => !hidden.has(item));
+  return suppressed;
+}
+
 export async function collectAndIngest(options = {}) {
   const {
     mode = 'dry-run',
@@ -4496,6 +4553,7 @@ export async function collectAndIngest(options = {}) {
     now = new Date(),
   } = options;
 
+  const archive = loadArchiveSuppression(options.homeDir);
   const gatewayOrigin = assertLoopbackGatewayUrl(gatewayUrl || DEFAULT_GATEWAY_URL);
   const nowDate = now instanceof Date ? now : new Date(now);
   const nowIso = nowDate.toISOString();
@@ -4617,13 +4675,15 @@ export async function collectAndIngest(options = {}) {
   const capturedConversations = channels.flatMap(ch => collectedByChannel[ch] ?? []);
   // Fan out before company matching/classification. No private payload in report.
   let personalRoute = null;
+  archive.assertCurrent();
   if(personalEnabled){
     const routed=routePersonalFacts(capturedConversations,localImages,new Date(personalFrom).toISOString(),nowIso);
     try {
       const personalClient = (routed.personalEvents.length || routed.reschedules.length) ? await makeProductionPersonalClient():null;
+      archive.assertCurrent();
       const counts=await deliverPersonalFacts(routed,{client:personalClient,now:endMs,calendarFrom:process.env.MDN_PERSONAL_CALENDAR_SINCE});
       personalRoute={...counts,pendingImages,status:counts.failed?'partial_error':'ok'};
-    } catch { personalRoute={status:'personal_action_unavailable',failed:routed.personalEvents.length,pending:routed.reschedules.length,pendingImages}; }
+    } catch { archive.assertCurrent(); personalRoute={status:'personal_action_unavailable',failed:routed.personalEvents.length,pending:routed.reschedules.length,pendingImages}; }
   }
   // Filter before entity lookups, classifier, checkpoint claims and the independent OutreachThread writer.
   const companyCandidates = capturedConversations.filter(conv =>
@@ -4631,7 +4691,7 @@ export async function collectAndIngest(options = {}) {
   const allConversations = personalEnabled ? removePrivateScheduleFragments(companyCandidates) : companyCandidates;
 
   // Step 2: Resolve token & connect to live loopback Foundry Gateway for Layer 2 graph matching (and --apply writes)
-  const resolvedToken = await resolveCrmSyncToken(explicitToken);
+  const resolvedToken = await resolveCrmSyncToken(explicitToken, options.homeDir);
   if (mode === 'apply' && !resolvedToken) {
     throw new Error('--apply requires --token, MDN_CRM_SYNC_TOKEN, or ~/.mdn-company/tokens.json (tokens["crm-sync"].token)');
   }
@@ -4652,7 +4712,7 @@ export async function collectAndIngest(options = {}) {
       client = candidateClient;
       gatewayConnected = true;
       gatewayRelease = h?.ontologyRelease ?? h?.definitionDigest ?? null;
-      graph = await loadFoundryGraphFromGateway(client);
+      graph = await loadFoundryGraphFromGateway(client, archive);
       if (typeof client.lookupEntity === 'function' && allConversations.length > 0) {
         const probeKeys = new Map();
         for (const conv of allConversations) {
@@ -4694,7 +4754,7 @@ export async function collectAndIngest(options = {}) {
         graph.entityBindings = entityBindings;
       }
     } catch (error) {
-      if (mode === 'apply' || gatewayExplicit) {
+      if (archive.active || mode === 'apply' || gatewayExplicit) {
         throw error;
       }
       channelWarnings.gateway = [
@@ -4704,7 +4764,8 @@ export async function collectAndIngest(options = {}) {
   }
 
   // Step 3: Build deterministic intake plan (Layers 1 -> 4)
-  const plan = await buildIntakePlan({
+  const records = archive.active ? new Map() : null;
+  const plan = await planIntakes({
     conversations: allConversations,
     graph,
     checkpoint,
@@ -4714,7 +4775,9 @@ export async function collectAndIngest(options = {}) {
     classifier,
     allowRemoteJev: !fixturePath && !fixtureData,
     ownerPersonId,
-  });
+  }, records, archive);
+
+  archive.assertCurrent();
 
   // Step 3b: Publish unified raw-channel snapshot & semantic routing table for PersonalLife
   // so PersonalLife reuses fresh WeChat/Gmail captures without duplicate polling or lock contention.
@@ -4889,6 +4952,8 @@ export async function collectAndIngest(options = {}) {
     }
   }
 
+  // 原始快照与路由使用完整计划。归档冲突须在任何公司写入、回填及检查点之前报告。
+  const suppressed = reconcileArchivedConversations(archive, records, graph, plan);
   // Step 4: Execute IngestCommunicationIntake in --apply mode
   const executedIngests = [];
   const ingestErrors = [];
@@ -4897,6 +4962,7 @@ export async function collectAndIngest(options = {}) {
 
   if (mode === 'apply') {
     for (const item of plan.planned) {
+      archive.assertCurrent();
       try {
         const result = await client.invokeIngestAction(item.requestId, item.input);
         executedIngests.push({
@@ -4927,6 +4993,7 @@ export async function collectAndIngest(options = {}) {
             latestIntake: result?.type === 'CommunicationIntake' ? result : undefined,
           });
           const thrReqId = `outreach-sync-${sha256Hex(JSON.stringify([item.outreachMeta.channel, item.outreachMeta.threadRef, item.digest])).slice(0, 40)}`;
+          archive.assertCurrent();
           await client.invokeUpsertOutreachThread(thrReqId, thrPayload).catch(err => {
             if (!channelWarnings[item.channel]) channelWarnings[item.channel] = [];
             channelWarnings[item.channel].push(
@@ -4935,6 +5002,7 @@ export async function collectAndIngest(options = {}) {
           });
         }
       } catch (error) {
+        archive.assertCurrent();
         const errMsg = error instanceof Error ? error.message : String(error);
         if (error?.httpStatus === 409 && /Request ID already used/i.test(errMsg)) {
           plan.skippedCheckpoint.push({
@@ -4964,7 +5032,7 @@ export async function collectAndIngest(options = {}) {
     const syncedThreadKeys = new Set();
     const INVALID_PEER_RE = /^(?:Sonic|我|飞书单聊|飞书会话|未知|外部联系人)$/i;
     for (const conv of allConversations) {
-      if (conv.automated || conv.isGroup) continue;
+      if (suppressed.has(conv) || conv.automated || conv.isGroup) continue;
       if (/FDE✘|马渭刚|蒋臻|and \d+ more/i.test(String(conv.peerName ?? ''))) continue;
       const msgs = Array.isArray(conv.messages) ? conv.messages : [];
       let lastOut;
@@ -5024,6 +5092,7 @@ export async function collectAndIngest(options = {}) {
         occurredAt: normalizeIsoTimestamp(conv.occurredAt),
       });
       const thrReqId = `outreach-backfill-${sha256Hex(JSON.stringify([conv.channel, safeThreadRef, lastOut ?? '', lastIn ?? ''])).slice(0, 40)}`;
+      archive.assertCurrent();
       await client.invokeUpsertOutreachThread(thrReqId, thrPayload).catch(err => {
         const msg = err instanceof Error ? err.message : String(err);
         if (!/Request ID already used/i.test(msg)) {
@@ -5063,7 +5132,7 @@ export async function collectAndIngest(options = {}) {
         const failedPeers = failedPeerKeysByChannel.get(ch);
         const mergedFingerprints = { ...prevFingerprints };
         for (const [fp, entry] of Object.entries(plan.watermarkUpdatesByChannel[ch] ?? {})) {
-          if (failedPeers?.has(fp)) continue;
+          if (failedPeers?.has(fp) || archive.source(ch, entry.sourceId)) continue;
           // Never advance per-chat watermark for stale/incomplete WeChat sessions
           if (ch === 'wechat' && staleWechatPeers.has(fp)) continue;
           mergedFingerprints[fp] = entry;
@@ -5089,10 +5158,12 @@ export async function collectAndIngest(options = {}) {
         updatedAt: nowIso,
         channels: nextChannels,
       };
+      archive.assertCurrent();
       await saveCheckpoint(checkpointPath, nextCheckpoint);
     }
   }
 
+  archive.assertCurrent();
   const collectedCountsByChannel = {};
   const plannedCountsByChannel = {};
   for (const ch of channels) {

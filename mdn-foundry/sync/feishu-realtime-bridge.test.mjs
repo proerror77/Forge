@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildSuppressionFiles } from './comm-archive-suppression.mjs';
+import { makeSafeSourceId } from './collect-comm-intake.mjs';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
@@ -248,4 +250,82 @@ test('mapLarkImEventToCommIntake emits schema-valid CommunicationIntake rows (no
       assert.ok(Number.isInteger(value), `${field}=${value} is not integer`);
     }
   }
+});
+
+test('部署目录的飞书桥按批采身份拦截迟到首投与加盐重放，标记失效后不投递，错误回执不含原文', async t => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'rt-archive-'));
+  const previous = process.env.MDN_COMPANY_HOME;
+  process.env.MDN_COMPANY_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.MDN_COMPANY_HOME;
+    else process.env.MDN_COMPANY_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  });
+  const runtime = join(home, 'runtime');
+  const sync = join(runtime, 'sync');
+  const state = join(home, 'state');
+  const archive = join(state, 'comm-intake-archive');
+  for (const dir of [sync, archive]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (const name of ['feishu-realtime-bridge', 'pii-sanitizer']) {
+    copyFileSync(new URL(name + '.mjs', import.meta.url), join(runtime, name + '.mjs'));
+  }
+  for (const name of ['comm-archive-suppression', 'collect-comm-intake', 'pii-sanitizer', 'personal-intake-action',
+    'unified-channel-bus', 'wechat-fts-fallback', 'organization-names', 'route-dual-intake', 'wechat-itinerary']) {
+    copyFileSync(new URL(name + '.mjs', import.meta.url), join(sync, name + '.mjs'));
+  }
+  const { runBridge: run } = await import(join(runtime, 'feishu-realtime-bridge.mjs'));
+  const marker = join(sync, 'comm-intake-archive.required.json');
+  const files = buildSuppressionFiles([
+    { id: 'old', channel: 'feishu_im', sourceId: makeSafeSourceId('feishu_im', 'oc_test', 'om_x') },
+    { id: 'salted', channel: 'feishu_im', sourceId: 'feishu-im-87a747de2148-5617e67f56fb' },
+  ]);
+  writeFileSync(join(archive, 'ledger.json'), files.ledger, { mode: 0o600 });
+  writeFileSync(join(state, 'comm-intake-archive.anchor.json'), files.anchor, { mode: 0o600 });
+  writeFileSync(marker, files.marker, { mode: 0o600 });
+  const listenerStatePath = join(state, 'listener.json');
+  const statusPath = join(state, 'status.json');
+  writeFileSync(listenerStatePath, JSON.stringify({ listenerId: TEST_LISTENER_ID, stream: 'test',
+    authKind: 'hmac_sha256', endpoint: 'http://127.0.0.1:4780/ingest/listeners/' + TEST_LISTENER_ID, secret: TEST_SECRET }));
+  const posted = [];
+  const receipts = [];
+  const spawnImpl = () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() { this.killed = true; } });
+    setImmediate(() => {
+      child.stderr.write('[event] ready event_key=im.message.receive_v1\n');
+      const send = message_id => child.stdout.write(JSON.stringify({ chat_id: 'oc_test', message_id,
+        sender_type: 'user', content: 'private-contents' }) + '\n');
+      send('om_x');
+      send('om_test5');
+      send('om_new');
+      child.stderr.write('{"ok":false,"details":"private-contents"}\n');
+      receipts.push(readFileSync(statusPath, 'utf8'));
+      child.stdout.write('private-contents is not JSON\n');
+      receipts.push(readFileSync(statusPath, 'utf8'));
+      rmSync(marker);
+      send('om_later');
+      child.stdout.end();
+      child.stderr.end();
+      setImmediate(() => child.emit('close', 0));
+    });
+    return child;
+  };
+  const fetcher = async (_, { headers }) => {
+    posted.push(headers['x-foundry-delivery-id']);
+    return Response.json({ state: 'enqueued' });
+  };
+  const opts = { listenerStatePath, statusPath, eventKey: 'im.message.receive_v1' };
+  process.env.MDN_COMPANY_HOME = join(home, 'other');
+  await assert.rejects(run(opts, { spawnImpl: () => { throw new Error('should_not_start'); } }), /invalid_comm_archive/);
+  delete process.env.MDN_COMPANY_HOME;
+  const result = await run(opts, { spawnImpl, fetcher });
+  assert.deepEqual(posted, ['lark-im:om_new']);
+  assert.equal(result.delivered, 1);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.errors, 3);
+  assert.equal(result.lastError, 'invalid_comm_archive');
+  assert.equal(result.exitCode, 1);
+  assert.deepEqual(receipts.map(text => JSON.parse(text).lastError), ['lark_event_error', 'invalid_feishu_event']);
+  assert.doesNotMatch(receipts.join(' '), /private-contents|om_x|om_new|oc_test|secret-material/);
+  assert.doesNotMatch(readFileSync(statusPath, 'utf8'), /private-contents|om_x|om_later|om_new|oc_test|secret-material/);
+  await assert.rejects(run(opts, { spawnImpl: () => { throw new Error('should_not_start'); } }), /invalid_comm_archive/);
 });
