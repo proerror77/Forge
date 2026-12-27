@@ -237,7 +237,8 @@ test('完整采集和复核共享个人隔离检查，失败或重复页均不�
     [{ items: [valid, valid] }], [{ items: [null] }], [{ items: [{ ...valid, ref: { type: 'Wrong', id: 'event-a' } }] }],
     ...[{ id: 'other' }, { eventKind: undefined }, { eventKind: 'unknown' }, { externalCalendarEventId: null },
       { externalCalendarEventId: null, calendarProvider: null }, { calendarProvider: null },
-      { externalCalendarEventId: null, calendarProvider: 'feishu_primary', calendarSyncState: 'pending' },
+      { externalCalendarEventId: null, calendarProvider: 'unknown', calendarSyncState: 'pending' },
+      { externalCalendarEventId: null, calendarProvider: 'feishu_primary', calendarSyncState: 'synced' },
       { externalCalendarEventId: null, calendarSyncState: 'pending' }, { calendarProvider: 42 },
       { externalCalendarEventId: '' }, { externalCalendarEventId: undefined, calendarProvider: 'feishu_primary' }]
       .map(changes => [{ items: [{ ...valid, properties: { ...valid.properties, ...changes } }] }]),
@@ -250,7 +251,11 @@ test('完整采集和复核共享个人隔离检查，失败或重复页均不�
     ref: { type: 'Event', id: calendarSyncState }, properties: { ...unlinked.properties, id: calendarSyncState,
       externalCalendarEventId: null, calendarProvider: null, calendarSyncState },
   }));
-  const pages = [{ items: [unlinked, ...projected], nextCursor: 'b' }, { items: [valid] }];
+  const targets = ['feishu_primary', 'google_primary'].map((calendarProvider, i) => ({
+    ref: { type: 'Event', id: calendarProvider }, properties: { ...unlinked.properties, id: calendarProvider,
+      calendarProvider, ...(i ? {} : { externalCalendarEventId: null }) },
+  }));
+  const pages = [{ items: [unlinked, ...projected, ...targets], nextCursor: 'b' }, { items: [valid] }];
   const result = await extractAuxPipelineInputs({ ...opts([...pages]), triggerPipelines: false });
   assert.equal(result.files.schedule_events.rows, 0);
   assert.doesNotMatch(readFileSync(schedule, 'utf8'), /cal-id|普通会面/);

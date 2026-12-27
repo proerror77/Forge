@@ -422,14 +422,14 @@ async function loadPersonalCalendarDenyIds(fetchImpl) {
       const personal = PERSONAL_NON_BUSINESS_EVENT_KINDS.has(p?.eventKind);
       if (p?.id !== ref.id || (!personal && !['external_meeting', 'work_block'].includes(p.eventKind)) ||
           !['pending', 'synced', 'skipped', 'failed', 'cancelled'].includes(p.calendarSyncState)) throw new Error();
-      // 未关联时数据库会省略两列，网关也可能显式投影成两个 null。两种写法都不能掩盖半条关联。
+      // 未同步时可先选目标日历，也可省略两列或投影为两个 null。已同步时必须有外部 ID。
       const id = p.externalCalendarEventId;
+      const knownProvider = ['feishu_primary', 'google_primary'].includes(p.calendarProvider);
       if (id == null) {
-        if (p.calendarSyncState === 'synced' || id !== p.calendarProvider) throw new Error();
+        if (p.calendarSyncState === 'synced' || (!knownProvider && id !== p.calendarProvider)) throw new Error();
         continue;
       }
-      if (typeof id !== 'string' || !id.trim() ||
-          (p.calendarProvider !== undefined && !['feishu_primary', 'google_primary'].includes(p.calendarProvider)))
+      if (typeof id !== 'string' || !id.trim() || (p.calendarProvider !== undefined && !knownProvider))
         throw new Error();
       if (personal) denyIds.add(id.trim());
     }
