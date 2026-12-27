@@ -406,7 +406,7 @@ test('日程和事项为空时，偏好查询先失败也必须等任务的跨�
 
 for (const branch of ['Task', 'Commitment', 'Subscription']) {
   test('日简报等待分支内部的在途关联读取 ' + branch, async () => {
-    const context = graph([]);
+    const context = graph([], { batch: branch === 'Task' });
     let issued = 0;
     await verifyDrain(() => handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context), ({ pending, fail }) => {
       context.objects.queryAll = async ({ type }) => type === branch
