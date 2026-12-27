@@ -1533,16 +1533,34 @@ async function relationshipOptions(objects, type, refs) {
   return scopes.length === 1 ? {} : { sourcesVerified: true, sourceOwners };
 }
 
-async function readRelationships(objects, type, rows, links, edgeLink) {
+// 范围受限的子图不经过外层引擎的在途登记。查询失败时等待同组读取结束，
+// 各层共用第一次失败，避免后到的错误在等待期间覆盖原始原因。
+function relationshipGroup() {
+  let firstFailure;
+  return async reads => {
+    try {
+      return await Promise.all(reads);
+    } catch (error) {
+      firstFailure ??= { error };
+      await Promise.allSettled(reads);
+      throw firstFailure.error;
+    }
+  };
+}
+
+// 原有独立查询保留失败即返回的行为，只有日简报会向这些分支传入同一组等待逻辑。
+const joinNormally = reads => Promise.all(reads);
+
+async function readRelationships(objects, joinReads, type, rows, links, edgeLink) {
   const refs = [...new Map(rows.map(r => [r.ref.id, r.ref])).values()];
   const related = new Map(refs.map(r => [r.id, {}]));
   const batch = typeof objects.followBatch === 'function';
   for (let i = 0; i < refs.length; i += RELATION_SOURCE_BATCH_SIZE) {
     const group = refs.slice(i, i + RELATION_SOURCE_BATCH_SIZE);
     const options = batch && await relationshipOptions(objects, type, group);
-    await Promise.all(links.map(async link => {
+    await joinReads(links.map(async link => {
       if (!batch) {
-        return Promise.all(group.map(async r => {
+        return joinReads(group.map(async r => {
           related.get(r.id)[link] = link === edgeLink ? await objects.readLinks(r, link) : await objects.follow(r, link);
         }));
       }
@@ -1556,7 +1574,7 @@ async function readRelationships(objects, type, rows, links, edgeLink) {
     }));
     if (batch && edgeLink) {
       // 只有 readLinks 会按字段权限返回边属性。空关联不再查询，其余必须与预读的可见目标完整一致。
-      await Promise.all(group.map(async r => {
+      await joinReads(group.map(async r => {
         const entry = related.get(r.id);
         if (!entry[edgeLink].length) return;
         const edges = await objects.readLinks(r, edgeLink);
@@ -1570,7 +1588,7 @@ async function readRelationships(objects, type, rows, links, edgeLink) {
   return related;
 }
 
-async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }) {
+async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objects }, joinReads = relationshipGroup()) {
   const allMatters = await objects.queryAll(
     includeClosed ? { type: 'Matter' } : { type: 'Matter', where: { isOpen: true } },
   );
@@ -1579,7 +1597,7 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
     : allMatters.filter(m => Boolean(m.properties.isOpen) && !MATTER_TERMINAL.has(m.properties.status));
 
   const related = await readRelationships(
-    objects, 'Matter', selected, ['participants', 'decisions', 'commitments', 'tasks', 'events'], 'participants',
+    objects, joinReads, 'Matter', selected, ['participants', 'decisions', 'commitments', 'tasks', 'events'], 'participants',
   );
   const groups = selected.map(m => {
     const linked = related.get(m.ref.id);
@@ -1590,9 +1608,9 @@ async function getActiveMattersPortfolio({ includeClosed = false } = {}, { objec
       adopted: linked.decisions.filter(d => d.properties.status === 'adopted'),
     };
   });
-  const [promisors, spawned] = await Promise.all([
-    readRelationships(objects, 'Commitment', groups.flatMap(g => g.waiting), ['promisedBy']),
-    readRelationships(objects, 'Decision', groups.flatMap(g => g.adopted), ['spawnedCommitments', 'spawnedTasks', 'spawnedEvents']),
+  const [promisors, spawned] = await joinReads([
+    readRelationships(objects, joinReads, 'Commitment', groups.flatMap(g => g.waiting), ['promisedBy']),
+    readRelationships(objects, joinReads, 'Decision', groups.flatMap(g => g.adopted), ['spawnedCommitments', 'spawnedTasks', 'spawnedEvents']),
   ]);
   const enriched = groups.map(({ matter: m, linked, waiting, adopted }) => {
     const participants = linked.participants.map(pl => ({
@@ -3599,7 +3617,7 @@ async function analyzeEventContextAndImpact({ eventId }, { objects }) {
   };
 }
 
-async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = false } = {}, { objects }) {
+async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = false } = {}, { objects }, joinReads = joinNormally) {
   const refMs = Date.parse(asOfTime ?? new Date().toISOString());
   const all = await objects.queryAll(
     includeClosed
@@ -3612,9 +3630,9 @@ async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = 
     return true;
   });
 
-  const items = await Promise.all(
+  const items = await joinReads(
     filtered.map(async c => {
-      const [promisedBy, promisedTo, matters, tasks, evidence] = await Promise.all([
+      const [promisedBy, promisedTo, matters, tasks, evidence] = await joinReads([
         objects.follow(c.ref, 'promisedBy'),
         objects.follow(c.ref, 'promisedTo'),
         objects.follow(c.ref, 'matter'),
@@ -3649,7 +3667,7 @@ async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = 
   return { count: items.length, items };
 }
 
-async function listEvents({ includeCancelled = false, startAfter, startBefore } = {}, { objects }) {
+async function listEvents({ includeCancelled = false, startAfter, startBefore } = {}, { objects }, joinReads = relationshipGroup()) {
   const rows = await objects.queryAll({ type: 'Event' });
   const afterMs = startAfter ? Date.parse(startAfter) : null;
   const beforeMs = startBefore ? Date.parse(startBefore) : null;
@@ -3662,7 +3680,7 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
     return true;
   });
 
-  const related = await readRelationships(objects, 'Event', filtered, ['participants', 'matter', 'externalSyncRecords']);
+  const related = await readRelationships(objects, joinReads, 'Event', filtered, ['participants', 'matter', 'externalSyncRecords']);
   const items = filtered.map(r => {
     const { participants, matter: matters, externalSyncRecords: syncRecs } = related.get(r.ref.id);
     return {
@@ -3687,7 +3705,7 @@ async function listEvents({ includeCancelled = false, startAfter, startBefore } 
   return { count: items.length, items };
 }
 
-async function listTasks({ includeClosed = false } = {}, { objects }) {
+async function listTasks({ includeClosed = false } = {}, { objects }, joinReads = joinNormally) {
   const rows = await objects.queryAll(
     includeClosed ? { type: 'Task' } : { type: 'Task', where: { isOpen: true } },
   );
@@ -3715,7 +3733,7 @@ async function listTasks({ includeClosed = false } = {}, { objects }) {
     if (remaining.size) throw new Error('任务来源已变更，请重新查询');
   }
   async function related(link) {
-    if (!batch) return Promise.all(refs.map(ref => objects.follow(ref, link)));
+    if (!batch) return joinReads(refs.map(ref => objects.follow(ref, link)));
     const { bySource, truncated } = await objects.followBatch(
       refs, link, 'Task', 'Task', sourceOwners.size ? { sourcesVerified: true, sourceOwners } : {},
     );
@@ -3727,7 +3745,7 @@ async function listTasks({ includeClosed = false } = {}, { objects }) {
     });
   }
 
-  const [comms, prepEvent, blocks, matter, evidence, decisions] = await Promise.all([
+  const [comms, prepEvent, blocks, matter, evidence, decisions] = await joinReads([
     related('supportedCommitments'),
     related('preparedEvent'),
     related('scheduledBlocks'),
@@ -3764,14 +3782,16 @@ async function getPersonalDailyBriefing({ referenceTime } = {}, { objects }) {
   const refMs = Date.parse(refIso);
   const shanghaiDatePrefix = new Date(refMs + 8 * 3600_000).toISOString().slice(0, 10);
 
-  const [eventsRes, commsRes, tasksRes, mattersRes, prefs, rels, subsRes, mediaRes] = await Promise.all([
-    listEvents({ includeCancelled: false }, { objects }),
-    listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }),
-    listTasks({ includeClosed: false }, { objects }),
-    getActiveMattersPortfolio({ includeClosed: false }, { objects }),
+  // 八个分支均只读。维持原有并行顺序，所有内层读取都用同一组错误和结束边界。
+  const joinReads = relationshipGroup();
+  const [eventsRes, commsRes, tasksRes, mattersRes, prefs, rels, subsRes, mediaRes] = await joinReads([
+    listEvents({ includeCancelled: false }, { objects }, joinReads),
+    listOpenCommitmentsLedger({ asOfTime: refIso, includeClosed: false }, { objects }, joinReads),
+    listTasks({ includeClosed: false }, { objects }, joinReads),
+    getActiveMattersPortfolio({ includeClosed: false }, { objects }, joinReads),
     objects.queryAll({ type: 'Preference', where: { status: 'candidate' }, select: ['id', 'status'] }),
     objects.queryAll({ type: 'Relationship', where: { status: 'candidate' }, select: ['id', 'status'] }),
-    listSubscriptions({ includeMuted: true }, { objects }),
+    listSubscriptions({ includeMuted: true }, { objects }, joinReads),
     listMediaWatchItems({ trackingOnly: true }, { objects }),
   ]);
 
@@ -4153,6 +4173,7 @@ function resolveSubscriptionImpl(
 async function listSubscriptions(
   { status, includeMuted = true, attentionOnly = false } = {},
   { objects },
+  joinReads = joinNormally,
 ) {
   const rows = await objects.queryAll({ type: 'Subscription' });
   const mutedPatterns = [
@@ -4179,7 +4200,7 @@ async function listSubscriptions(
     return true;
   });
 
-  const items = await Promise.all(
+  const items = await joinReads(
     filtered.map(async r => {
       const matters = await objects.follow(r.ref, 'matter');
       return {

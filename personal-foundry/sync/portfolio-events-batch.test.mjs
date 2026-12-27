@@ -253,3 +253,195 @@ test('按原生来源可读性回执选择个人或共享日程，按优先级�
     for (const id of ids) assert.equal(options.sourceOwners.get(id), id === 'e1' ? 'shared' : 'owner');
   }
 });
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+// 用两道信号控制读请求的先后，不依赖延时猜测。后到的异常不能替换第一个错误。
+async function verifyDrain(run, install) {
+  const started = Promise.withResolvers();
+  const failed = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const first = new Error('先失败的读取');
+  let settled = false;
+  const late = [];
+  let active = 0;
+  const pending = async label => {
+    if (settled) late.push(label);
+    active++;
+    started.resolve();
+    try {
+      await resume.promise;
+    } finally {
+      active--;
+    }
+  };
+  const fail = async () => {
+    await started.promise;
+    failed.resolve();
+    throw first;
+  };
+  install({ pending, fail });
+  const result = run().catch(error => error).finally(() => { settled = true; });
+  await failed.promise;
+  await turn();
+  const early = settled;
+  const pendingAtFailure = active;
+  resume.resolve();
+  const error = await result;
+  await turn();
+  assert.equal(error, first);
+  assert.ok(pendingAtFailure > 0);
+  assert.equal(early, false);
+  assert.equal(active, 0);
+  assert.deepEqual(late, []);
+}
+
+test('事项的承诺核验失败时等待决定的后续范围读取结束，保留首次异常', async () => {
+  const context = graph(matters, { scopes: ['owner', 'shared'] });
+  const checked = [];
+  await verifyDrain(() => portfolio({}, context), ({ pending, fail }) => {
+    context.objects.withAllowedScopes = ([scope]) => ({
+      async batchCheckLiveReadable(refs) {
+        const { type } = refs[0];
+        if (type === 'Matter') return new Set(refs.map(r => JSON.stringify([type, r.id])));
+        if (type === 'Commitment') return fail();
+        checked.push([type, scope]);
+        await pending(scope);
+        if (scope === 'shared') throw new Error('后到的读取失败');
+        return new Set();
+      },
+    });
+  });
+  assert.deepEqual(checked, [['Decision', 'owner'], ['Decision', 'shared']]);
+});
+
+test('日简报其它分支先失败时也等待日程和事项的范围读取结束', async () => {
+  const briefing = handlers.get('GetPersonalDailyBriefing');
+  const context = graph([], { scopes: ['owner', 'shared'] });
+  const checked = [];
+  await verifyDrain(() => briefing({ referenceTime: at(12) }, context), ({ pending, fail }) => {
+    context.objects.queryAll = async ({ type }) => {
+      if (type === 'Preference') return fail();
+      if (type === 'Event') return eventRows;
+      if (type === 'Matter') return matters;
+      return [];
+    };
+    context.objects.withAllowedScopes = ([scope]) => ({
+      async batchCheckLiveReadable(refs) {
+        checked.push(refs[0].type + '-' + scope);
+        await pending(scope);
+        return new Set();
+      },
+    });
+  });
+  assert.deepEqual(checked.sort(), ['Event-owner', 'Event-shared', 'Matter-owner', 'Matter-shared']);
+});
+
+for (const method of ['followBatch', 'readLinks', 'follow']) {
+  test('关联读取失败后等待本组在途和排队读取结束 ' + method, async () => {
+    const rows = Array.from({ length: 9 }, (_, i) => row('Matter', 'x' + i, { isOpen: true }));
+    const context = graph(rows, { batch: method !== 'follow' });
+    let issued = 0;
+    await verifyDrain(() => portfolio({}, context), ({ pending, fail }) => {
+      context.objects[method] = async () => {
+        if (++issued === 1) return fail();
+        await pending(method);
+        throw new Error('后到的读取失败');
+      };
+    });
+    assert.equal(issued, method === 'followBatch' ? 5 : method === 'readLinks' ? rows.length : rows.length * 4);
+  });
+}
+
+test('日简报等待日程的同组读取时，不把稍后失败的偏好查询当作首个错误', async () => {
+  const context = graph([]);
+  const failed = Promise.withResolvers();
+  const later = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const first = new Error('日程参与人读取失败');
+  context.objects.queryAll = async ({ type }) => {
+    if (type === 'Event') return eventRows;
+    if (type === 'Preference') {
+      await failed.promise;
+      await turn();
+      later.resolve();
+      throw new Error('稍后失败的偏好查询');
+    }
+    return [];
+  };
+  context.objects.followBatch = async (refs, link) => {
+    if (link === 'participants') {
+      failed.resolve();
+      throw first;
+    }
+    await resume.promise;
+    return { bySource: new Map(refs.map(r => [r.id, []])), truncated: false };
+  };
+  const result = handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context).catch(e => e);
+  await later.promise;
+  await turn();
+  resume.resolve();
+  assert.equal(await result, first);
+});
+
+test('日程和事项为空时，偏好查询先失败也必须等任务的跨范围核验结束', async () => {
+  const context = graph([], { scopes: ['owner', 'shared'] });
+  const checked = [];
+  await verifyDrain(() => handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context), ({ pending, fail }) => {
+    context.objects.queryAll = async ({ type }) => {
+      if (type === 'Preference') return fail();
+      return type === 'Task' ? [row(type, 't1', { isOpen: true })] : [];
+    };
+    context.objects.withAllowedScopes = ([scope]) => ({
+      async queryAmong({ type }) {
+        checked.push([type, scope]);
+        await pending(scope);
+        return [];
+      },
+    });
+  });
+  assert.deepEqual(checked, [['Task', 'owner'], ['Task', 'shared']]);
+  assert.equal(context.reads.batches.length, 0);
+});
+
+for (const branch of ['Task', 'Commitment', 'Subscription']) {
+  test('日简报等待分支内部的在途关联读取 ' + branch, async () => {
+    const context = graph([]);
+    let issued = 0;
+    await verifyDrain(() => handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context), ({ pending, fail }) => {
+      context.objects.queryAll = async ({ type }) => type === branch
+        ? ['a', 'b'].map(id => row(type, id, { isOpen: true, serviceName: id })) : [];
+      context.objects[branch === 'Task' ? 'followBatch' : 'follow'] = async () => {
+        if (++issued === 1) return fail();
+        await pending(branch);
+        throw new Error('后续关联读取错误');
+      };
+    });
+  });
+}
+
+test('日简报八项读取的发起顺序、并行上限和汇总保持不变', async () => {
+  for (const dedicated of [false, true]) {
+    const context = graph([], { dedicated });
+    const order = [];
+    let active = 0, peak = 0;
+    context.objects.queryAll = async ({ type }) => {
+      order.push(type);
+      peak = Math.max(peak, ++active);
+      await turn();
+      active--;
+      if (type === 'Preference' || type === 'Relationship') return [row(type, 'p', { status: 'candidate' })];
+      if (type === 'MediaWatchItem') return [row(type, 'w', { isTracking: true })];
+      if (type === 'Subscription') return [row(type, 's', { status: 'payment_failed' })];
+      return [];
+    };
+    const result = await handlers.get('GetPersonalDailyBriefing')({ referenceTime: at(12) }, context);
+    assert.equal(peak, dedicated ? 1 : 4);
+    assert.deepEqual(order, ['Event', 'Commitment', 'Task', 'Matter', 'Preference', 'Relationship', 'Subscription', 'MediaWatchItem']);
+    assert.deepEqual(result, {
+      referenceTime: at(12), todayEvents: [], upcomingEvents: [], myDueCommitments: [], waitingOnOthersCommitments: [],
+      openTasks: [], activeMatters: [], candidatePreferencesCount: 1, candidateRelationshipsCount: 1,
+      tbdLocationUpcomingEvents: [], attentionSubscriptionsCount: 1, activeMediaTrackingCount: 1,
+    });
+  }
+});
