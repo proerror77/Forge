@@ -1465,7 +1465,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
         fetcher: fetchImpl,
         timeoutMs: pipelineTimeoutMs,
         dryRun,
-      })
+      }, scheduleWrite)
     : {
         status: 'skipped',
         reason: 'trigger_disabled',
