@@ -62,6 +62,12 @@ function load(file) {
   const state = JSON.parse(readFileSync(file, 'utf8'));
   if (state.version !== 1 || !Array.isArray(state.outbox) || !Array.isArray(state.receipts) ||
       (state.gap && !/^wx-gap-\d+$/.test(state.gap.id))) throw new Error('invalid_state');
+  const { gap, health, receipts } = state;
+  if ((gap && (!Number.isFinite(Date.parse(gap.openedAt)) || count(gap.candidates) === null ||
+      (gap.alert !== undefined && typeof gap.alert !== 'boolean') || !health ||
+      !['staleChatCount', 'unknownShardCount'].every(k => health[k] === null || count(health[k]) !== null))) ||
+      receipts.some(r => !['alert', 'recovery'].includes(r?.kind) || !/^wx-gap-\d+$/.test(r.gapId) ||
+        !Number.isFinite(Date.parse(r.openedAt)))) throw new Error('invalid_state');
   return state;
 }
 
@@ -84,7 +90,9 @@ function report(state) {
     batch: state.batch, reconciliation: state.reconciliation,
     evidencePending: state.outbox.length, receiptsPending: state.receipts.length,
     uncertain: state.receipts.filter(r => r.uncertain).length,
-    lastReceipt: state.lastReceipt?.kind, error: state.error,
+    lastReceipt: state.lastReceipt?.kind,
+    error: state.auditDraft?.value?.phase === 'preparing' ? 'integrity_backfill_pending' :
+      ['prepared', 'running'].includes(state.auditDraft?.value?.phase) ? 'integrity_reconciliation_pending' : state.error,
   };
 }
 
@@ -99,8 +107,9 @@ function coverage(result) {
 
 // A failed readback retains the original delivery. A send with unknown outcome
 // must be inspected rather than retried after the provider dedup window.
-async function deliver(state, saveState, notify, publish, now) {
+async function deliverReceipts(state, saveState, notify, now, alertsOnly = false) {
   for (const receipt of [...state.receipts]) {
+    if (alertsOnly && receipt.kind !== 'alert') continue;
     if (receipt.uncertain || (receipt.kind === 'recovery' && state.outbox.length)) continue;
     // A process crash during a send must not trigger a second send.
     if (!receipt.previous) {
@@ -124,6 +133,10 @@ async function deliver(state, saveState, notify, publish, now) {
     }
     saveState();
   }
+}
+
+async function deliver(state, saveState, notify, publish, now) {
+  await deliverReceipts(state, saveState, notify, now);
   // Bound work after an outage. Failed events keep their original IDs and timestamps.
   for (const event of state.outbox.slice(0, 24)) {
     try {
@@ -132,6 +145,44 @@ async function deliver(state, saveState, notify, publish, now) {
     state.outbox.shift();
     saveState();
   }
+}
+
+function queueReceipt(state, gap, kind) {
+  state.receipts.push({
+    gapId: gap.id, kind, openedAt: gap.openedAt, staleChatCount: state.health.staleChatCount,
+    unknownShardCount: state.health.unknownShardCount, recoveredCount: gap.candidates,
+  });
+}
+
+function dueAlert(state, now) {
+  const gap = state.gap;
+  if (!gap || gap.alert || now - Date.parse(gap.openedAt) < 2 * HALF_HOUR) return false;
+  gap.alert = true;
+  queueReceipt(state, gap, 'alert');
+  return true;
+}
+
+// 状态必须能独立读回。审计或写入故障时只允许原有告警，不用内存中的未提交结果。
+async function pendingAlerts(file, notify, now) {
+  const state = load(file);
+  const persist = () => save(file, state);
+  if (dueAlert(state, now)) persist();
+  await deliverReceipts(state, persist, notify, now, true);
+}
+
+async function reconcileBatch(batch, dir, snapshotPath, reconcile) {
+  const { at, details: { gapId, days } } = batch;
+  const now = Date.parse(at);
+  let result;
+  try {
+    result = await reconcile({ queuePath: join(dir, gapId + '-candidates.json'), snapshotPath, now, days, apply: true });
+  } catch {
+    return { event: { type: 'DataReconciliation', id: gapId + '-failed-' + now, at,
+      details: { gapId, days, status: 'reconcile_failed' } } };
+  }
+  const audit = counts(result, 'total verified created pending conflicts company personal invalid unknown failed expired');
+  return { result, event: { type: 'DataReconciliation', id: gapId + '-audit-' + now, at,
+    details: { gapId, days, ...audit } } };
 }
 
 export async function runIntegrity({
@@ -149,14 +200,17 @@ export async function runIntegrity({
   if (!info.isDirectory() || info.mode & 0o077) throw new Error('unsafe_directory');
   const release = acquire(lock);
   if (!release) return { status: 'busy' };
+  let handlingAudit = false;
   try {
     const state = load(file);
     const persist = () => save(file, state);
     if (now < Date.parse(state.lastCheckedAt)) throw new Error('integrity_clock_regression');
-    const audits = beginAudit(dir, state, persist, now);
+    handlingAudit = true;
+    const audits = await beginAudit(dir, state, persist, now, batch => reconcileBatch(batch, dir, snapshotPath, reconcile));
     const at = iso(now);
     // 同一毫秒的重试只补投原队列，避免重复执行和产生同 ID 异文。
     if (state.lastCheckedAt === at && (state.gap?.lastRun === now || state.error)) {
+      handlingAudit = false;
       await deliver(state, persist, notify, publish, now);
       return report(state);
     }
@@ -191,16 +245,13 @@ export async function runIntegrity({
     const gap = state.gap;
     if (gap) {
       const gapId = gap.id, openedAt = gap.openedAt;
-      const receipt = kind => state.receipts.push({
-        gapId, kind, openedAt, staleChatCount: health.staleChatCount,
-        unknownShardCount: health.unknownShardCount, recoveredCount: gap.candidates,
-      });
       // Calendar boundaries are in Shanghai. Monday begins a new week.
       const day = Math.floor((now + 8 * 3600_000) / DAY);
       const week = Math.floor((day + 3) / 7);
       const days = gap.week !== week ? 30 : gap.day !== day ? 7 : 3;
       if (probe && (days > 3 || now - gap.lastRun >= HALF_HOUR || (changed && !health.gap))) {
         const queuePath = join(dir, gapId + '-candidates.json');
+        audits.start(days);
         let batch, result;
         try {
           batch = await prepare({ ...options, days, run: true, activeGap: true, queuePath,
@@ -212,25 +263,17 @@ export async function runIntegrity({
           const stats = counts(batch, 'sourceCount candidates staged invalid unknownChat outsideWindow ambiguous conflicts');
           const status = ['waiting_snapshot', 'waiting_source', 'staged', 'no_change'].includes(batch.status)
             ? batch.status : 'invalid';
-          state.batch = { days, status, completeCoverage: batch.completeCoverage === true, ...stats };
-          gap.lastRun = now;
-          gap.day = day;
-          gap.week = week;
-          if (count(batch.queueCount) !== null) gap.candidates = Math.max(gap.candidates, batch.queueCount);
-          audits.record({ type: 'BackfillRun', id: gapId + '-batch-' + now, at, details: { gapId, ...state.batch } });
-          try { result = await reconcile({ queuePath, snapshotPath, now, days, apply: true }); }
-          catch { state.error = 'reconcile_failed'; }
-        }
-        if (state.error) {
-          audits.record({ type: state.error === 'reconcile_failed' ? 'DataReconciliation' : 'BackfillRun',
-            id: gapId + '-failed-' + now, at, details: { gapId, days, status: state.error } });
-          audits.finish();
+          audits.record({ type: 'BackfillRun', id: gapId + '-batch-' + now, at,
+            details: { gapId, days, status, completeCoverage: batch.completeCoverage === true, ...stats } }, count(batch.queueCount));
+          result = await audits.reconcile();
         } else {
+          audits.record({ type: 'BackfillRun', id: gapId + '-failed-' + now, at,
+            details: { gapId, days, status: state.error } });
+        }
+        audits.finish(batch, result, verifiedScope);
+        if (!state.error) {
           const { status } = state.batch;
-          const audit = counts(result, 'total verified created pending conflicts company personal invalid unknown failed expired');
-          state.reconciliation = audit;
-          audits.record({ type: 'DataReconciliation', id: gapId + '-audit-' + now, at, details: { gapId, days, ...audit } });
-          audits.finish(batch, result, verifiedScope);
+          const audit = state.reconciliation;
           const verified = audit.total > 0 && audit.verified === audit.total && audit.total === gap.candidates &&
             ['pending', 'conflicts', 'invalid', 'unknown', 'failed', 'expired'].every(k => audit[k] === 0);
           const clean = ['invalid', 'unknownChat', 'ambiguous', 'conflicts', 'outsideWindow'].every(k => state.batch[k] === 0);
@@ -239,22 +282,24 @@ export async function runIntegrity({
               now - Date.parse(openedAt) <= days * DAY) {
             event('DataGap', gapId + '-closed', { gapId, status: 'closed', openedAt, closedAt: at,
               coverage: health, reconciliation: audit });
-            if (gap.alert) receipt('recovery');
+            if (gap.alert) queueReceipt(state, gap, 'recovery');
             state.lastClosedAt = at;
             state.gap = null;
           }
         }
       }
-      if (state.gap && !gap.alert && now - Date.parse(openedAt) >= 2 * HALF_HOUR) {
-        gap.alert = true;
-        receipt('alert');
-      }
+      dueAlert(state, now);
     }
+    state.error ??= audits.recoveredError;
     persist();
+    handlingAudit = false;
     const pendingClose = state.outbox.length && state.receipts.some(r => r.kind === 'recovery');
     await deliver(state, persist, notify, publish, now);
     if (pendingClose && !state.outbox.length) await deliver(state, persist, notify, publish, now);
     return report(state);
+  } catch (error) {
+    if (handlingAudit) await pendingAlerts(file, notify, now);
+    throw error;
   } finally {
     release();
   }
@@ -266,8 +311,9 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
     const result = await runIntegrity({ apply: values.apply, firstObservedAt: values['first-observed-at'] });
     console.log(JSON.stringify(result));
     if (result.error || result.evidencePending || result.receiptsPending) process.exitCode = 1;
-  } catch {
-    console.error(JSON.stringify({ status: 'integrity_check_failed' }));
+  } catch (error) {
+    const pending = ['integrity_backfill_unresolved', 'integrity_queue_unresolved', 'integrity_reconciliation_unresolved'];
+    console.error(JSON.stringify({ status: pending.includes(error?.message) ? error.message : 'integrity_check_failed' }));
     process.exitCode = 1;
   }
 }

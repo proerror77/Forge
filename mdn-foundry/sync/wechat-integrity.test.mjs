@@ -23,7 +23,14 @@ function fixture(t) {
       const coverage = { gap: !env.health, expired: false, checkedChatCount: 9, staleChatCount: env.health ? 0 : 1,
         ftsFailureCount: 0, unknownShardCount: env.health ? 0 : 1 };
       const staged = args.run && env.sources && !queues.has(args.queuePath) ? 1 : 0;
-      if (staged) queues.add(args.queuePath);
+      if (staged) {
+        writeFileSync(args.queuePath, JSON.stringify({ format: 'wechat-backfill-v1', channels: { wechat: [
+          { channel: 'wechat', rawKey: 'wx:fixture', messages: [
+            { id: 'one', text: '合成', direction: 'inbound', occurredAt: new Date(args.now).toISOString() },
+          ] },
+        ] } }), { flag: 'wx', mode: 0o600 });
+        queues.add(args.queuePath);
+      }
       return { coverage, scopeHash: env.scopeHash ?? 'test-scope',
         completeCoverage: !!args.gapOpenedAt && args.expectedScopeHash === (env.scopeHash ?? 'test-scope'),
         sourceCount: env.sources, invalid: 0, unknownChat: 0, outsideWindow: 0, ambiguous: 0,
