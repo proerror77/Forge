@@ -61,6 +61,8 @@ test('CRM 抽取命令成功退出，摘要与回写文件行数一致', async (
   const { stdout } = await promisify(execFile)(process.execPath, [script, '--crm-only', '--no-trigger'], {
     timeout: 10_000,
     env: {
+      HOME: directory,
+      MDN_COMPANY_HOME: directory,
       MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
       MDN_PIPELINE_INPUT_DIR: directory,
       FOUNDRY_DEV_TOKEN: 'synthetic-extractor-token',
@@ -111,6 +113,8 @@ test('采集命令遇到 504 或构建成功但隔离数据时保留回执，非
   const run = () => promisify(execFile)(process.execPath, [script, '--crm-only', '--force-trigger'], {
     timeout: 15_000,
     env: {
+      HOME: directory,
+      MDN_COMPANY_HOME: directory,
       MDN_GATEWAY_URL: `http://127.0.0.1:${gateway.address().port}`,
       MDN_PIPELINE_INPUT_DIR: directory,
       FOUNDRY_DEV_TOKEN: 'synthetic-extractor-token',

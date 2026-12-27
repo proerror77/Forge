@@ -40,3 +40,36 @@ if [[ "$1" == */extract-pipeline-inputs.mjs ]]; then exit "$RC"; fi
   assert.deepEqual(run(0), [intake, 'sync-feishu-tasks.mjs:::']);
   assert.equal(status().status, 'ok');
 });
+
+test('仅在完整辅助提取成功后核验一次，核验失败仍保留提取节流并运行后续步骤', t => {
+  const home = mkdtempSync(join(tmpdir(), 'mdn-aux-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const sync = join(home, 'runtime', 'sync');
+  mkdirSync(sync, { recursive: true });
+  const fakeNode = join(home, 'node');
+  writeFileSync(fakeNode, `#!/bin/bash
+echo "\${1##*/}:\${2:-}" >> "$HOME/steps"
+if [[ "$1" == */extract-aux-pipeline-inputs.mjs && -z "\${2:-}" ]]; then exit "$AUX"; fi
+if [[ "$1" == */verify-aux-receipts.mjs ]]; then exit "$VERIFY"; fi
+`, { mode: 0o700 });
+  for (const file of ['verify-aux-receipts.mjs', 'run-pre-meeting-brief.mjs']) writeFileSync(join(sync, file), '');
+  const run = (aux, verify) => {
+    writeFileSync(join(home, 'steps'), '');
+    const result = spawnSync('bash', [join(import.meta.dirname, 'run-channel-extract.sh')], {
+      env: { PATH: '/bin:/usr/bin', HOME: home, MDN_COMPANY_HOME: home, NODE_BIN: fakeNode, AUX: String(aux), VERIFY: String(verify) },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, aux || verify ? 1 : 0, result.stderr);
+    return readFileSync(join(home, 'steps'), 'utf8').trim().split('\n');
+  };
+  const primary = 'extract-pipeline-inputs.mjs:--window-hours';
+  const brief = 'run-pre-meeting-brief.mjs:--apply';
+  assert.deepEqual(run(0, 0), [primary, brief]);
+  rmSync(join(home, 'state', 'last-3h-sync.ts'), { force: true });
+  writeFileSync(join(sync, 'extract-aux-pipeline-inputs.mjs'), '');
+  const prefix = ['extract-aux-pipeline-inputs.mjs:--task-completions-only', primary];
+  assert.deepEqual(run(2, 0), [...prefix, 'extract-aux-pipeline-inputs.mjs:', brief]);
+  assert.deepEqual(run(0, 1), [...prefix, 'extract-aux-pipeline-inputs.mjs:', 'verify-aux-receipts.mjs:', brief]);
+  assert.equal(JSON.parse(readFileSync(join(home, 'state', 'channel-extract-last-run.json'))).failedSteps, 'verify_aux_receipts:1');
+  assert.deepEqual(run(0, 0), prefix);
+});

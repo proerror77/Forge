@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { extractAuxPipelineInputs, extractBoundFeishuCompletions, verifyAuxSnapshot } from './extract-aux-pipeline-inputs.mjs';
@@ -187,4 +187,82 @@ test('空白名单禁止以强制触发重播上一份快照', async t => {
   assert.deepEqual(calls, []);
   assert.equal(result.taskCompletionSignals, null);
   assert.equal(result.pipelineTrigger.status, 'no_change');
+});
+
+test('完整采集和复核共享个人隔离检查，失败或重复页均不得替换日程或强制触发', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aux-deny-')));
+  const old = process.env.MDN_PERSONAL_HOME;
+  process.env.MDN_PERSONAL_HOME = dir;
+  t.after(() => {
+    if (old === undefined) delete process.env.MDN_PERSONAL_HOME;
+    else process.env.MDN_PERSONAL_HOME = old;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const schedule = join(dir, 'schedule_events.csv');
+  const tokens = join(dir, 'tokens.json');
+  const valid = { ref: { type: 'Event', id: 'event-a' },
+    properties: { id: 'event-a', eventKind: 'personal_booking', calendarSyncState: 'synced', externalCalendarEventId: 'cal-id' } };
+  const event = { event_id: 'cal-id', summary: '普通会面', organizer_calendar_id: 'cal-a',
+    start_time: { timestamp: '1798124400' }, end_time: { timestamp: '1798128000' } };
+  const calls = [];
+  const opts = pages => ({
+    homeDir: dir, salesDir: dir, outputDir: dir, gatewayUrl: 'http://mock.invalid', token: 'company',
+    inboundConfig: { mode: 'disabled' }, forceTrigger: true,
+    fetchImpl: async (url, { body }) => {
+      if (!url.endsWith('/ontology/query')) calls.push('trigger');
+      if (JSON.parse(body).query?.type !== 'Event') return Response.json({ items: [] });
+      if (!pages.length) throw new Error('sensitive downstream error');
+      return Response.json(pages.shift());
+    },
+    runCommand: async (_, args) => {
+      calls.push('cli');
+      return { ok: true, stdout: JSON.stringify({ ok: true,
+        data: { items: args[0] === 'calendar' ? [event] : [] } }) };
+    },
+  });
+  writeFileSync(schedule, 'previous');
+  const blocked = async pages => {
+    for (const work of [extractAuxPipelineInputs, params => verifyAuxSnapshot('schedules', params)]) {
+      await assert.rejects(work(opts([...pages])), { message: '个人日程隔离表核验失败' });
+      assert.equal(readFileSync(schedule, 'utf8'), 'previous');
+      assert.deepEqual(calls, []);
+    }
+  };
+  await blocked([{ items: [] }]);
+  writeFileSync(tokens, JSON.stringify({ tokens: { operator: { token: 'synthetic-personal-operator' } } }), { mode: 0o600 });
+  for (const pages of [
+    [], [{}], [{ items: [], hasMore: true }], [{ items: [], nextCursor: 'a' }],
+    [{ items: [valid], nextCursor: 'a' }, { items: [valid] }],
+    [{ items: [valid], nextCursor: 'a', hasMore: false }], [{ items: [], total: 1 }],
+    [{ items: [valid, valid] }], [{ items: [null] }], [{ items: [{ ...valid, ref: { type: 'Wrong', id: 'event-a' } }] }],
+    ...[{ id: 'other' }, { eventKind: undefined }, { eventKind: 'unknown' }, { externalCalendarEventId: null },
+      { externalCalendarEventId: null, calendarProvider: null }, { calendarProvider: null },
+      { externalCalendarEventId: null, calendarProvider: 'unknown', calendarSyncState: 'pending' },
+      { externalCalendarEventId: null, calendarProvider: 'feishu_primary', calendarSyncState: 'synced' },
+      { externalCalendarEventId: null, calendarSyncState: 'pending' }, { calendarProvider: 42 },
+      { externalCalendarEventId: '' }, { externalCalendarEventId: undefined, calendarProvider: 'feishu_primary' }]
+      .map(changes => [{ items: [{ ...valid, properties: { ...valid.properties, ...changes } }] }]),
+  ]) await blocked(pages);
+  chmodSync(tokens, 0o644);
+  await blocked([{ items: [] }]);
+  chmodSync(tokens, 0o600);
+  const unlinked = { ref: { type: 'Event', id: 'event-b' }, properties: { id: 'event-b', eventKind: 'personal_activity', calendarSyncState: 'pending' } };
+  const projected = ['pending', 'skipped', 'cancelled'].map(calendarSyncState => ({
+    ref: { type: 'Event', id: calendarSyncState }, properties: { ...unlinked.properties, id: calendarSyncState,
+      externalCalendarEventId: null, calendarProvider: null, calendarSyncState },
+  }));
+  const targets = ['feishu_primary', 'google_primary'].map((calendarProvider, i) => ({
+    ref: { type: 'Event', id: calendarProvider }, properties: { ...unlinked.properties, id: calendarProvider,
+      calendarProvider, ...(i ? {} : { externalCalendarEventId: null }) },
+  }));
+  const pages = [{ items: [unlinked, ...projected, ...targets], nextCursor: 'b' }, { items: [valid] }];
+  const result = await extractAuxPipelineInputs({ ...opts([...pages]), triggerPipelines: false });
+  assert.equal(result.files.schedule_events.rows, 0);
+  assert.doesNotMatch(readFileSync(schedule, 'utf8'), /cal-id|普通会面/);
+  const snapshot = await verifyAuxSnapshot('schedules', opts(pages));
+  assert.equal(snapshot.coverage.excludedPersonal, 1);
+  assert.equal(snapshot.csv, readFileSync(schedule, 'utf8'));
+  const empty = await extractAuxPipelineInputs({ ...opts([{ items: [] }]), triggerPipelines: false });
+  assert.equal(empty.files.schedule_events.rows, 1);
+  assert.equal((await verifyAuxSnapshot('schedules', opts([{ items: [] }]))).csv, readFileSync(schedule, 'utf8'));
 });

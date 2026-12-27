@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createGatewayClient, saveFieldAuthorityAutomation } from '../deploy/apply-field-authority.mjs';
 import {
   ALL_SECURITY_GROUPS,
+  ALL_SECURITY_MARKINGS,
   configureNativeFoundrySecurity,
   createDbPolicyReader,
   createPolicyMiddleware,
@@ -110,6 +111,22 @@ async function ensurePostgres() {
   return { url, containerId };
 }
 
+// 双域验收的私人新建和取消必须仍在真实可执行窗口内。一次固定北京时间的日期，跨午夜不漂移。
+// 公司独立和关联改期仍使用原场景日期，避免改变其历史回放。
+const scenarioBase = process.argv.includes('--company-only') || process.argv.includes('--linked-reschedule-only')
+  ? '2026-11-30' : new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+function scenarioDay(offset) {
+  const day = new Date(Date.parse(scenarioBase) + offset * 86400_000);
+  const date = day.toISOString().slice(0, 10);
+  return {
+    date,
+    label: `${day.getUTCMonth() + 1}月${day.getUTCDate()}日`,
+    weekday: '周' + '日一二三四五六'[day.getUTCDay()],
+    at: hhmm => `${date}T${hhmm}:00+08:00`,
+  };
+}
+const [today, reviewDay, movedDay, backlogDay, dueDay] = [0, 2, 3, 4, 5].map(scenarioDay);
+
 async function startDeepSeekScheduleStub() {
   let requestCount = 0;
   const server = http.createServer((req, res) => {
@@ -127,7 +144,7 @@ async function startDeepSeekScheduleStub() {
 
         for (const s of snippets) {
           const text = String(s.text ?? '');
-          if (text.includes('美设') && text.includes('改到 12月3日 16:00')) {
+          if (text.includes('美设') && text.includes(`改到 ${movedDay.label} 16:00`)) {
             const target = baseline.find(e => e.summary.includes('美设国际物流'));
             if (target) {
               events.push({
@@ -135,13 +152,13 @@ async function startDeepSeekScheduleStub() {
                 targetCalendarEventId: target.eventId,
                 scope: 'company',
                 title: '美设国际物流货代方案评审',
-                startAt: '2026-12-03T16:00:00+08:00',
-                endAt: '2026-12-03T17:00:00+08:00',
+                startAt: movedDay.at('16:00'),
+                endAt: movedDay.at('17:00'),
                 location: '飞书线上会议',
-                notes: '客户改期至周四下午 16:00 评审货代方案',
+                notes: `客户改期至${movedDay.weekday}下午 16:00 评审货代方案`,
                 sourceChannel: s.channel,
                 confidence: 95,
-                reason: '客户确认改期至 12月3日 16:00',
+                reason: `客户确认改期至 ${movedDay.label} 16:00`,
               });
             }
           } else if (text.includes('不在上海打了') && text.includes('取消了')) {
@@ -167,8 +184,8 @@ async function startDeepSeekScheduleStub() {
               scope: 'company',
               title: '美设国际物流货代方案评审',
               eventKind: 'sales_demo',
-              startAt: '2026-12-02T15:00:00+08:00',
-              endAt: '2026-12-02T16:00:00+08:00',
+              startAt: reviewDay.at('15:00'),
+              endAt: reviewDay.at('16:00'),
               location: '飞书线上会议',
               notes: '与美设国际物流对接货代专题 PDF/HTML 及 ManDoNothing 官网介绍更新',
               sourceChannel: s.channel,
@@ -185,8 +202,8 @@ async function startDeepSeekScheduleStub() {
               scope: 'personal',
               title: '兰心餐厅晚宴订座',
               eventKind: 'personal_booking',
-              startAt: '2026-12-03T19:00:00+08:00',
-              endAt: '2026-12-03T20:30:00+08:00',
+              startAt: movedDay.at('19:00'),
+              endAt: movedDay.at('20:30'),
               location: '静安区进贤路',
               notes: '大众点评订座确认（私人晚餐，绝不进入公司本体）',
               sourceChannel: s.channel,
@@ -256,8 +273,8 @@ async function installStubLarkCli(binDir, calendarDbPath) {
             calendar_id: 'primary',
             summary: 'ONE 174 上海（ONE 冠军赛）',
             description: 'ONE Championship 编号赛 ONE 174 上海站',
-            start_time: { date: '2026-12-12', timezone: 'UTC' },
-            end_time: { date: '2026-12-12', timezone: 'UTC' },
+            start_time: { date: scenarioDay(12).date, timezone: 'UTC' },
+            end_time: { date: scenarioDay(13).date, timezone: 'UTC' },
           },
         ],
         createCalls: [],
@@ -286,7 +303,7 @@ if (args[0] === 'calendar' && args[1] === '+agenda') {
 }
 
 if (args[0] === 'minutes' && args[1] === '+search') {
-  console.log(JSON.stringify({ ok: true, data: { items: [] } }));
+  console.log(JSON.stringify({ ok: true, identity: 'user', data: { items: [], has_more: false } }));
   process.exit(0);
 }
 
@@ -355,7 +372,7 @@ process.exit(1);
   return larkPath;
 }
 
-const fixture = await mkdtemp(join(tmpdir(), 'mdn-gate10-sched-'));
+const fixture = await realpath(await mkdtemp(join(tmpdir(), 'mdn-gate10-sched-')));
 const originalPath = process.env.PATH ?? '';
 const savedEnv = {
   MDN_AIP_PROVIDER: process.env.MDN_AIP_PROVIDER,
@@ -427,6 +444,64 @@ async function verifyLinkedReschedule({ gatewayUrl, metadata, capabilities, cale
     [calendarId, eventId, times[1].startAt],
   ]);
   console.log(JSON.stringify({ status: 'PASS', gate: 'linked-reschedule', calendarId, updates: updateCalls.length }));
+}
+
+// 两种验收都只让导出子进程读取本轮的合成 Event。每次导出必须且只能读一次。
+async function extractAndActivateCalendar({ homeDir, gatewayUrl, withIndexWorker, bookingId }) {
+  const child = promisify(execFile);
+  const env = {
+    HOME: homeDir, TMPDIR: fixture, PATH: [join(fixture, 'bin'), dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    MDN_COMPANY_HOME: homeDir, MDN_GATEWAY_URL: gatewayUrl, FOUNDRY_DEV_TOKEN: 'tok-operator',
+    MDN_PIPELINE_INPUT_DIR: join(homeDir, 'pipeline-inputs'), FORGE_SALES_DIR: join(homeDir, 'sales'),
+    MDN_LARK_CLI_PATH: join(fixture, 'bin', 'lark-cli'), MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'disabled',
+  };
+  const personalHome = await mkdtemp(join(fixture, 'extract-personal-'));
+  const token = randomUUID();
+  await writeFile(join(personalHome, 'tokens.json'), JSON.stringify({ tokens: { operator: { token } } }),
+    { mode: 0o600, flag: 'wx' });
+  const items = ['feishu_evt_one174', ...(bookingId ? [bookingId] : [])].map((externalCalendarEventId, index) => {
+    const id = 'event-synthetic-' + index;
+    return { ref: { type: 'Event', id }, properties: {
+      id, eventKind: index ? 'personal_booking' : 'personal_activity',
+      calendarProvider: 'feishu_primary', externalCalendarEventId,
+      calendarSyncState: bookingId && !index ? 'cancelled' : 'synced',
+    } };
+  });
+  let requests = 0;
+  const server = http.createServer(async (req, res) => {
+    requests++;
+    try {
+      if (requests !== 1 || req.method !== 'POST' || req.url !== '/ontology/query' ||
+          req.headers.authorization !== 'Bearer ' + token) return res.writeHead(403).end();
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      assert.deepEqual(JSON.parse(body), { query: { type: 'Event', limit: 100 } });
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ontology: 'PersonalLife', items }));
+    } catch {
+      res.writeHead(400).end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const { stdout } = await child(process.execPath, [join(scriptDir, 'extract-aux-pipeline-inputs.mjs'), '--no-trigger'], {
+      env: { ...env, MDN_PERSONAL_HOME: personalHome, PERSONAL_GATEWAY_URL: 'http://127.0.0.1:' + server.address().port },
+      timeout: 90_000,
+    });
+    assert.equal(requests, 1);
+    const report = JSON.parse(stdout);
+    assert.equal(report.pipelineTrigger.reason, 'trigger_disabled');
+    assert.deepEqual(report.warnings, []);
+    assert.equal(report.files.feishu_task_completion_signals, undefined);
+    const csv = await readFile(join(env.MDN_PIPELINE_INPUT_DIR, 'schedule_events.csv'), 'utf8');
+    for (const { properties } of items) assert.ok(!csv.includes(properties.externalCalendarEventId));
+  } finally {
+    await new Promise(resolveClose => server.close(resolveClose));
+    await rm(personalHome, { recursive: true, force: true });
+  }
+  const activation = await withIndexWorker(() => child(process.execPath,
+    [join(mdnFoundryDir, 'deploy/activate-d1-pipelines.mjs'), '--calendar-only'], { env, timeout: 90_000 }));
+  return JSON.parse(activation.stdout);
 }
 
 async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir, calendarDbPath, candidatesPath,
@@ -586,18 +661,9 @@ async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir
     });
   }
   await writeCalendar(current);
-  const child = promisify(execFile);
-  const env = {
-    ...process.env,
-    MDN_COMPANY_HOME: homeDir, MDN_GATEWAY_URL: gatewayUrl, FOUNDRY_DEV_TOKEN: 'tok-operator',
-    MDN_LARK_CLI_PATH: join(fixture, 'bin', 'lark-cli'), MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'disabled',
-  };
-  const run = (file, ...args) => child(process.execPath, [join(mdnFoundryDir, file), ...args], { env, timeout: 90_000 });
   const legacyPipelines = [];
   for (let iteration = 0; iteration < 2; iteration += 1) {
-    await run('sync/extract-aux-pipeline-inputs.mjs');
-    const activation = await withIndexWorker(() => run('deploy/activate-d1-pipelines.mjs', '--calendar-only'));
-    const result = JSON.parse(activation.stdout);
+    const result = await extractAndActivateCalendar({ homeDir, gatewayUrl, withIndexWorker });
     assert.deepEqual(result.pipelines.map(item => item.version), ['1.0.1', '1.0.1']);
     assert.ok(result.builds.every(item => item.state === 'succeeded' && item.conservationOk && item.quarantinedRows === 0));
     if (iteration === 0) {
@@ -621,6 +687,7 @@ async function verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir
   assert.deepEqual(await follow(schedule, 'organization'), [org.id]);
   const schedules = await gateway.queryAll('ScheduleEvent');
   const forExternalId = id => schedules.filter(item => item.properties.externalCalendarEventId === id);
+  assert.equal(forExternalId('feishu_evt_one174').length, 0);
   assert.deepEqual(forExternalId('old-calendar-1').map(item => item.ref.id), [legacyMatched.id]);
   assert.deepEqual(forExternalId('two-calendars-event').map(item => item.properties.externalCalendarId).sort(), ['synthetic-primary', 'synthetic-secondary']);
   const reviews = JSON.parse(await readFile(join(homeDir, 'pipeline-inputs', 'calendar-identity-review.json'), 'utf8'));
@@ -716,7 +783,7 @@ async function verify() {
     { resource: ontologyId, permission: 'edit_definition' },
   ]);
   await configureNativeFoundrySecurity(db, ontologyId, {
-    memberships: [{ subject: owner, groups: [...ALL_SECURITY_GROUPS] }],
+    memberships: [{ subject: owner, groups: [...ALL_SECURITY_GROUPS], markings: [...ALL_SECURITY_MARKINGS] }],
   });
 
   const principals = new Map([
@@ -784,6 +851,9 @@ async function verify() {
   const runWithIndex = options => withIndexWorker(() => runScheduleSync(options));
 
   if (process.argv.includes('--company-only')) {
+    // runScheduleSync 在无显式个人令牌时会回退到环境变量。公司验收不得连接宿主个人服务。
+    delete process.env.PERSONAL_SCHEDULE_SYNC_TOKEN;
+    delete process.env.PERSONAL_OPERATOR_TOKEN;
     await verifyCompanyRelease({ gateway, gatewayUrl, capabilities, homeDir, calendarDbPath, candidatesPath,
       emptyCandidatesPath, runWithIndex, withIndexWorker });
     return;
@@ -807,6 +877,13 @@ async function verify() {
   await personalDb.initialize();
   const personalPub = { owner: 'personal-fixture-publisher', scopes: [] };
   await setGrants(personalDb, personalPub.owner, [{ resource: personalOntologyId, permission: 'manage_definition' }]);
+  // 完整双域验收使用独立的空数据库，发布前须装入该模型指定的行解析组件。
+  const parser = personalModel.document.functionTypes.find(fn => fn.apiName === 'ParsePersonalPipelineRow');
+  assert.equal(parser?.implementation?.kind, 'component');
+  const wasm = await readFile(join(homedir(), '.mdn-components', 'parse-personal-pipeline-row', 'dist', 'parse_personal_pipeline_row.wasm'));
+  assert.equal(createHash('sha256').update(wasm).digest('hex'), parser.implementation.sha256, '个人行解析组件与本次发布模型不符');
+  const { ComponentFunctions } = await fromEngine('packages/runtime/component-functions.js');
+  await new ComponentFunctions(personalDb).upload(wasm, personalPub);
   const personalCapabilities = personalInstallation.assemble(personalDb);
   const personalMetadata = new Metadata(personalDb, personalOntologyId);
   await personalMetadata.publish(personalModel.document, personalCapabilities, await Access.load(personalDb, personalPub));
@@ -927,13 +1004,13 @@ async function verify() {
     name: '交付货代专题 PDF/HTML 介绍与官网更新',
     ownerPerson: { type: 'Person', id: 'person-sonic' },
     recipientOrg: { type: 'Organization', id: 'org-meishe-test' },
-    dueCondition: '12月上旬完成方案评审',
+    dueCondition: `${dueDay.label}前完成方案评审`,
     criterion: '完成货代行业 PDF/HTML 专题介绍并经美设国际物流确认',
-    dueAt: '2026-12-05T18:00:00+08:00',
+    dueAt: dueDay.at('18:00'),
     scopeEvidence: {
       sourceRef: 'wechat:meishe-franziska-feedback',
       sourceVersion: 'v1',
-      occurredAt: '2026-11-30T10:00:00+08:00',
+      occurredAt: today.at('10:00'),
     },
   });
 
@@ -944,23 +1021,23 @@ async function verify() {
       chatTitle: 'Franziska（美设国际物流）',
       sender: 'Franziska',
       chatKind: '单聊',
-      occurredAt: '2026-11-30T13:00:00+08:00',
-      text: '确认周三 12月2日 15:00 飞书线上评审美设国际物流货代专题 PDF/HTML 方案，请准时参加。',
+      occurredAt: today.at('13:00'),
+      text: `确认${reviewDay.weekday} ${reviewDay.label} 15:00 飞书线上评审美设国际物流货代专题 PDF/HTML 方案，请准时参加。`,
     },
     {
       channel: 'sms',
       chatTitle: '短信 大众点评',
       sender: '10690001',
       chatKind: '短信',
-      occurredAt: '2026-11-30T12:30:00+08:00',
-      text: '【大众点评】您已成功预订兰心餐厅（进贤路店）12月3日 19:00 2人桌位，请准时到店。',
+      occurredAt: today.at('12:30'),
+      text: `【大众点评】您已成功预订兰心餐厅（进贤路店）${movedDay.label} 19:00 2人桌位，请准时到店。`,
     },
     {
       channel: 'wechat',
       chatTitle: '老朋友阿凯',
       sender: '阿凯',
       chatKind: '单聊',
-      occurredAt: '2026-11-30T12:00:00+08:00',
+      occurredAt: today.at('12:00'),
       text: '改天约饭啊，哪天有空聊聊，最近有个客户要聊聊看情况。',
     },
     {
@@ -968,7 +1045,7 @@ async function verify() {
       chatTitle: '短信 银行',
       sender: '95555',
       chatKind: '短信',
-      occurredAt: '2026-11-30T11:30:00+08:00',
+      occurredAt: today.at('11:30'),
       text: '您的登录验证码为 884210，5分钟内有效，请勿泄露给他人。',
     },
   ];
@@ -999,7 +1076,7 @@ async function verify() {
     hours: 8,
     channels: ['wechat', 'sms'],
     classifier: 'deepseek',
-    nowIso: '2026-11-30T14:00:00+08:00',
+    nowIso: today.at('14:00'),
     candidatesFile: candidatesPath,
   });
   assert.equal(dryRun.status, 'ok');
@@ -1029,7 +1106,7 @@ async function verify() {
     hours: 8,
     channels: ['wechat', 'sms'],
     classifier: 'deepseek',
-    nowIso: '2026-11-30T14:00:00+08:00',
+    nowIso: today.at('14:00'),
     candidatesFile: candidatesPath,
   });
   assert.equal(applyRun1.company.count, 1);
@@ -1122,8 +1199,8 @@ async function verify() {
       title: '[公司] 客户商务评审',
       eventKind: 'personal_activity',
       window: {
-        startAt: '2026-12-04T09:00:00+08:00',
-        endAt: '2026-12-04T10:00:00+08:00',
+        startAt: backlogDay.at('09:00'),
+        endAt: backlogDay.at('10:00'),
         timezone: 'Asia/Shanghai',
       },
       sourceChannel: 'wechat',
@@ -1149,7 +1226,7 @@ async function verify() {
     hours: 8,
     channels: ['wechat', 'sms'],
     classifier: 'deepseek',
-    nowIso: '2026-11-30T14:05:00+08:00',
+    nowIso: today.at('14:05'),
     candidatesFile: candidatesPath,
   });
   assert.equal(applyRun2.company.items[0].calendarAction, 'already_synced');
@@ -1174,7 +1251,7 @@ async function verify() {
       observedAt: new Date().toISOString(), deleted: [],
       rows: [{
         id, name: fields.name, eventKind: 'internal_meeting', status: 'confirmed',
-        startAt: '2026-12-04T10:00:00+08:00', endAt: '2026-12-04T11:00:00+08:00', sourceChannel: 'manual',
+        startAt: backlogDay.at('10:00'), endAt: backlogDay.at('11:00'), sourceChannel: 'manual',
         dataScope: 'company_internal', calendarSyncState: 'pending', dedupeKey: id,
         ownerPersonId: 'person-sonic', sourceSystem: 'manual', sourceId: id, ...fields,
       }],
@@ -1185,13 +1262,13 @@ async function verify() {
   };
   const manualPending = await sourceSchedule('evt-manual-backlog', { name: 'Operation Front 周度经营例会' });
   const matchedId = await sourceSchedule('evt-historical-match', {
-    name: '已存在公司进度会', startAt: '2026-12-05T10:00:00+08:00', endAt: '2026-12-05T11:00:00+08:00',
+    name: '已存在公司进度会', startAt: dueDay.at('10:00'), endAt: dueDay.at('11:00'),
     externalCalendarEventId: 'feishu-historical-0', externalCalendarProvider: 'feishu_primary',
   });
   const calendarFixture = JSON.parse(await readFile(calendarDbPath, 'utf8'));
   calendarFixture.events.push({
     event_id: 'feishu-historical-0', calendar_id: 'primary', summary: '[公司] 已存在公司进度会',
-    start_time: { datetime: '2026-12-05T10:00:00+08:00' }, end_time: { datetime: '2026-12-05T11:00:00+08:00' },
+    start_time: { datetime: dueDay.at('10:00') }, end_time: { datetime: dueDay.at('11:00') },
   });
   await writeFile(calendarDbPath, JSON.stringify(calendarFixture));
 
@@ -1201,7 +1278,7 @@ async function verify() {
     hours: 8,
     channels: ['wechat'],
     classifier: 'rules',
-    nowIso: '2026-11-30T14:10:00+08:00',
+    nowIso: today.at('14:10'),
     candidatesFile: emptyCandidatesPath,
   });
   assert.equal(backlogRun.company.backlogSyncedCount, 2, '应分别补登和绑定已有日程');
@@ -1285,16 +1362,16 @@ async function verify() {
           chatTitle: 'MZ',
           sender: '我',
           chatKind: '单聊',
-          occurredAt: '2026-11-30T10:09:00+08:00',
-          text: '[11-30 10:08] 对方: 还是不在上海比了\n[11-30 10:09] 我: 不在上海打了 好像内部的问题。反正这场比赛取消了 估计是没人来',
+          occurredAt: today.at('10:09'),
+          text: `[${today.date.slice(5)} 10:08] 对方: 还是不在上海比了\n[${today.date.slice(5)} 10:09] 我: 不在上海打了 好像内部的问题。反正这场比赛取消了 估计是没人来`,
         },
         {
           channel: 'wechat',
           chatTitle: 'Franziska（美设国际物流）',
           sender: 'Franziska',
           chatKind: '单聊',
-          occurredAt: '2026-11-30T14:20:00+08:00',
-          text: '美设货代方案评审改到 12月3日 16:00 飞书线上开会，谢谢！',
+          occurredAt: today.at('14:20'),
+          text: `美设货代方案评审改到 ${movedDay.label} 16:00 飞书线上开会，谢谢！`,
         },
       ],
       null,
@@ -1308,7 +1385,7 @@ async function verify() {
     hours: 8,
     channels: ['wechat'],
     classifier: 'deepseek',
-    nowIso: '2026-11-30T14:30:00+08:00',
+    nowIso: today.at('14:30'),
     candidatesFile: mutationCandidatesPath,
   });
 
@@ -1336,19 +1413,10 @@ async function verify() {
   assert.equal(calAfterMut.deleteCalls[0].eventId, 'feishu_evt_one174');
   assert(!calAfterMut.events.some(e => e.event_id === 'feishu_evt_one174'), 'ONE 174 必须已通过 PersonalLife Effect 从飞书日历删除');
   assert.equal(calAfterMut.updateCalls.length, 1);
-  assert.equal(calAfterMut.updateCalls[0].start, '2026-12-03T16:00:00+08:00');
+  assert.equal(calAfterMut.updateCalls[0].start, movedDay.at('16:00'));
 
   // Hard privacy check: ONE 174 cancellation MUST stay strictly in PersonalLife, NEVER in MDNCompany PG!
-  const Child = promisify(execFile);
-  const pipelineEnv = {
-    ...process.env,
-    MDN_COMPANY_HOME: homeDir, MDN_GATEWAY_URL: gatewayUrl, FOUNDRY_DEV_TOKEN: 'tok-operator',
-    MDN_LARK_CLI_PATH: join(fixture, 'bin', 'lark-cli'), MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'disabled',
-  };
-  const runScript = (path, ...args) => Child(process.execPath, [join(mdnFoundryDir, path), ...args], { env: pipelineEnv, timeout: 90_000 });
-  await runScript('sync/extract-aux-pipeline-inputs.mjs');
-  const activation = await withIndexWorker(() => runScript('deploy/activate-d1-pipelines.mjs', '--calendar-only'));
-  const pipelineReport = JSON.parse(activation.stdout);
+  const pipelineReport = await extractAndActivateCalendar({ homeDir, gatewayUrl, withIndexWorker, bookingId: privCalCall.eventId });
   assert.deepEqual(pipelineReport.pipelines.map(item => item.version), ['1.0.1', '1.0.1']);
   assert.ok(pipelineReport.builds.every(item => item.state === 'succeeded' && item.conservationOk));
   const pgAfterMut = await apiCall('/ontology/query', { query: { type: 'ScheduleEvent' } });
@@ -1358,7 +1426,7 @@ async function verify() {
   assert.equal(rescheduledMeishe?.ref.id, compEvt.id, '改期之后读回同一公司日程');
   assert.equal(
     Date.parse(rescheduledMeishe.properties.startAt),
-    Date.parse('2026-12-03T16:00:00+08:00'),
+    Date.parse(movedDay.at('16:00')),
     '美设国际物流公司行程在本体中的开始时间必须已同步更新',
   );
 

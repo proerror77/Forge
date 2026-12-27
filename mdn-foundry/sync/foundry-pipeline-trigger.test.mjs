@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmodSync,
@@ -8,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   readFileSync,
   rmSync,
   statSync,
@@ -203,6 +205,23 @@ async function startMockFoundryGateway(t, config = {}) {
     getMaxInFlightTsp: () => maxInFlightTsp,
     clearRequests: () => { requests.length = 0; },
   };
+}
+
+// 真实走同一分页入口，测试只连接本轮隔离的模拟个人域。
+async function personalCalendarFixture(t, dir) {
+  const home = join(realpathSync(dir), 'personal');
+  mkdirSync(home, { mode: 0o700 });
+  const gw = await startMockFoundryGateway(t, { expectedToken: 'synthetic-personal-operator', objects: { Event: [] } });
+  writeFileSync(join(home, 'tokens.json'), JSON.stringify({ tokens: { operator: { token: gw.token } } }), { mode: 0o600 });
+  for (const [key, value] of Object.entries({ MDN_PERSONAL_HOME: home, PERSONAL_GATEWAY_URL: gw.url })) {
+    const prior = process.env[key];
+    process.env[key] = value;
+    t.after(() => {
+      if (prior === undefined) delete process.env[key];
+      else process.env[key] = prior;
+    });
+  }
+  return gw;
 }
 
 // ---------------------------------------------------------------------------
@@ -877,6 +896,7 @@ test('P1-2 & P2-3: completed schedule evidence uses deterministic recordedAt acr
   const emptyRunner = async () => ({ ok: true, stderr: '', stdout: JSON.stringify({ ok: true, data: { items: [] } }) });
 
   const t1 = new Date('2026-12-10T03:00:00.000Z');
+  const personal = await personalCalendarFixture(t, dir);
   const full1 = await extractAuxPipelineInputs({
     homeDir: dir,
     outputDir: outDir,
@@ -904,6 +924,7 @@ test('P1-2 & P2-3: completed schedule evidence uses deterministic recordedAt acr
     inboundConfig: { mode: 'disabled', workItems: [], source: 'test' },
     now: new Date(t1.getTime() + 60_000),
   });
+  assert.deepEqual(personal.requests.map(r => r.url), ['/ontology/query', '/ontology/query']);
   assert.equal(full2.csvChanges.meeting_minutes.changed, false);
   assert.equal(full2.pipelineTrigger.status, 'no_change');
   assert.equal(gw.requests.filter((r) => r.url.includes('/ontology/services/')).length, 0);
@@ -1011,6 +1032,7 @@ test('extractAuxPipelineInputs full mode triggers changed aux pipelines in exact
 
   // Run 1: all 4 CSVs newly written -> triggered in exact order:
   // feishu-bound-task-completion -> meeting-minutes -> schedule-events -> sales-assets
+  const personal = await personalCalendarFixture(t, dir);
   const r1 = await extractAuxPipelineInputs({
     homeDir: dir,
     outputDir: outDir,
@@ -1042,6 +1064,7 @@ test('extractAuxPipelineInputs full mode triggers changed aux pipelines in exact
     inboundConfig: { mode: 'all_linked', workItems: null, source: 'test' },
     now: new Date('2026-12-10T06:00:00Z'),
   });
+  assert.deepEqual(personal.requests.map(r => r.url), ['/ontology/query', '/ontology/query']);
   assert.equal(r2.csvChanges.feishu_task_completion_signals.changed, false);
   assert.equal(r2.csvChanges.meeting_minutes.changed, false);
   assert.equal(r2.csvChanges.schedule_events.changed, false);
@@ -1242,4 +1265,174 @@ console.log(JSON.stringify({
   const p3 = JSON.parse(out3);
   assert.equal(p3.envPreExported, false, 'Runner MUST NOT shadow tokens.json by pre-exporting env');
   assert.equal(p3.resolvedMatchesRotated, true, 'resolveGatewayOperatorToken MUST pick rotated tokens.json over env');
+});
+
+test('完整自动采集的触发失败和部分成功均返回失败，不改变显式单独采集与手工行为', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aux-trigger-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await personalCalendarFixture(t, dir);
+  const lark = join(dir, 'lark');
+  writeFileSync(lark, `#!/bin/bash
+echo '{"ok":true,"data":{"items":[]}}'
+`, { mode: 0o700 });
+  const invoke = (gateway, args = []) => execFileAsync(process.execPath,
+    [join(import.meta.dirname, 'extract-aux-pipeline-inputs.mjs'), ...args], {
+      timeout: 15_000,
+      env: { ...process.env, MDN_COMPANY_HOME: dir, MDN_GATEWAY_URL: gateway.url,
+        MDN_PIPELINE_INPUT_DIR: join(dir, randomUUID()), MDN_OPERATOR_TOKEN: gateway.token,
+        MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'none', FORGE_SALES_DIR: dir, MDN_LARK_CLI_PATH: lark },
+    });
+  const failed = await startMockFoundryGateway(t, { pipelines: [] });
+  const partial = await startMockFoundryGateway(t, { pipelines: [
+    { name: 'meeting-minutes-pipeline', version: '1.0.0', id: randomUUID(), definition: {
+      inputs: [{ alias: 'minutes', connectionName: 'meeting-minutes-csv' }] } },
+  ] });
+  for (const [gateway, expected] of [[failed, 'error'], [partial, 'partial']]) {
+    await assert.rejects(invoke(gateway), err => err.code === 1 &&
+      JSON.parse(err.stdout).pipelineTrigger.status === expected && !err.stdout.includes(gateway.token));
+  }
+  assert.equal(JSON.parse((await invoke(failed, ['--no-trigger'])).stdout).pipelineTrigger.status, 'skipped');
+  assert.equal(JSON.parse((await invoke(failed, ['--force-trigger'])).stdout).pipelineTrigger.status, 'error');
+  assert.equal(JSON.parse((await invoke(failed, ['--minutes-only'])).stdout).pipelineTrigger.status, 'error');
+});
+
+test('只有自动完整采集要求有效原生 ID、明确成功并且无隔离的回执', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aux-build-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await personalCalendarFixture(t, dir);
+  let override = {};
+  const gw = await startMockFoundryGateway(t, {
+    customHandler(req, res, body) {
+      if (!req.url.endsWith('/run_pipeline')) return false;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: randomUUID(), pipelineId: body.pipelineId, mode: 'full', state: 'succeeded',
+        quarantinedRows: 0, ...override }));
+      return true;
+    },
+  });
+  const run = (forceTrigger = false) => extractAuxPipelineInputs({ homeDir: dir, outputDir: join(dir, randomUUID()),
+    salesDir: dir, gatewayUrl: gw.url, token: gw.token, forceTrigger, inboundConfig: { mode: 'disabled' },
+    runCommand: async () => ({ ok: true, stdout: '{"ok":true,"data":{"items":[]}}' }) });
+  assert.equal((await run()).pipelineTrigger.status, 'ok');
+  for (override of [{ state: undefined }, { quarantinedRows: undefined }, { quarantinedRows: '0' },
+    { state: 'running' }, { status: 'failed' }, { id: 'invalid' }, { pipelineId: randomUUID() }, { partial: true },
+    { state: undefined, quarantinedRows: undefined, pipelineId: undefined, mode: undefined }]) {
+    assert.equal((await run()).pipelineTrigger.status, 'error');
+  }
+  assert.equal((await run(true)).pipelineTrigger.status, 'ok');
+});
+
+test('自动采集即使输入未变化也须报告日历和妙记失败，不替换失败源文件或触发其构建', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aux-warning-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await personalCalendarFixture(t, dir);
+  const gw = await startMockFoundryGateway(t);
+  const lark = join(dir, 'lark');
+  const output = join(dir, 'pipeline-inputs');
+  const invoke = () => execFileAsync(process.execPath, [join(import.meta.dirname, 'extract-aux-pipeline-inputs.mjs')], {
+    timeout: 15_000, env: { ...process.env, MDN_COMPANY_HOME: dir, MDN_GATEWAY_URL: gw.url,
+      MDN_PIPELINE_INPUT_DIR: output, MDN_OPERATOR_TOKEN: gw.token, MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'none',
+      FORGE_SALES_DIR: dir, MDN_LARK_CLI_PATH: lark },
+  });
+  const stub = (source, failure) => writeFileSync(lark, `#!/bin/bash
+if [[ "$1" == ${source} ]]; then
+  ${failure}
+elif [[ "$1" == calendar ]]; then echo '{"ok":true,"identity":"user","data":[],"meta":{}}'
+else echo '{"ok":true,"identity":"user","data":{"items":[],"has_more":false,"page_token":"tail"}}'
+fi
+`, { mode: 0o700 });
+  stub('never', 'exit 1');
+  await invoke();
+  assert.equal(JSON.parse((await invoke()).stdout).pipelineTrigger.status, 'no_change');
+  for (const [source, file] of [['calendar', 'schedule_events.csv'], ['minutes', 'meeting_minutes.csv']]) {
+    const path = join(output, file);
+    const before = readFileSync(path);
+    for (const failure of ['echo private-message >&2; exit 1', 'echo \'{"ok":true,"data":{"items":[],"truncated":true}}\'']) {
+      stub(source, failure);
+      gw.clearRequests();
+      await assert.rejects(invoke(), err => err.code === 1 && !err.stdout.includes('private-message') &&
+        !err.stderr.includes('private-message') && JSON.parse(err.stdout).pipelineTrigger.status === 'no_change');
+      assert.deepEqual(readFileSync(path), before);
+      writeFileSync(path, 'prior');
+      await assert.rejects(invoke(), err => err.code === 1);
+      assert.equal(readFileSync(path, 'utf8'), 'prior');
+      assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 0);
+      writeFileSync(path, before);
+    }
+  }
+});
+
+test('已授权空产物和独立任务提示不阻断采集，但未裁决空产物必须保留原文件', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aux-approved-empty-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await personalCalendarFixture(t, dir);
+  const gw = await startMockFoundryGateway(t);
+  const outputDir = join(dir, 'pipeline-inputs');
+  const state = join(dir, 'state');
+  mkdirSync(state);
+  writeFileSync(join(state, 'feishu-task-inbound-allowlist.json'), '{"invalid":true}');
+  const allow = allowEmptyArtifactQuarantine => writeFileSync(join(state, 'minutes-adjudications.json'),
+    JSON.stringify({ version: 1, allowEmptyArtifactQuarantine, adjudications: {} }), { mode: 0o600 });
+  const run = () => extractAuxPipelineInputs({ homeDir: dir, outputDir, salesDir: dir, gatewayUrl: gw.url, token: gw.token,
+    runCommand: async (_, args) => {
+      const data = args[0] === 'calendar' ? [] : args[1] === '+search'
+        ? { items: [{ token: 'minute-a' }], has_more: false, page_token: 'last' }
+        : args[1] === 'minutes' ? { minute: { token: 'minute-a', create_time: '1760000000000', title: '讨论', status: 0 } }
+          : { minutes: [{ minute_token: 'minute-a', title: '讨论', artifacts: { summary: '', todos: [] } }] };
+      return { ok: true, stdout: JSON.stringify({ ok: true, identity: 'user', data, meta: {}, _notice: 'fixture' }) };
+    } });
+  allow(true);
+  const result = await run();
+  assert.equal(result.pipelineTrigger.status, 'ok');
+  assert.equal(result.csvChanges.meeting_minutes.changed, true);
+  assert.equal(result.warnings.length, 2);
+  assert.match(result.warnings[0], /empty upstream artifact/);
+  assert.match(result.warnings[1], /task status unverified/);
+  allow(false);
+  const path = join(outputDir, 'meeting_minutes.csv');
+  writeFileSync(path, 'prior');
+  writeFileSync(join(dir, '01-capability-sheet.md'), 'fixture');
+  const blocked = await run();
+  assert.equal(readFileSync(path, 'utf8'), 'prior');
+  assert.equal(blocked.csvChanges.meeting_minutes.skipped, true);
+  assert.deepEqual(blocked.pipelineTrigger.triggered.map(build => build.name), ['sales-assets-pipeline']);
+});
+
+test('自动日历遇到残缺、无效时间或冲突观测须非零退出并保留日程和妙记', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aux-agenda-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await personalCalendarFixture(t, dir);
+  const gw = await startMockFoundryGateway(t);
+  const lark = join(dir, 'lark');
+  const output = join(dir, 'pipeline-inputs');
+  const invoke = events => {
+    writeFileSync(lark, `#!/bin/bash
+if [[ "$1" == calendar ]]; then echo '${JSON.stringify({ ok: true, identity: 'user', data: events, meta: {} })}'
+else echo '{"ok":true,"identity":"user","data":{"items":[],"has_more":false}}'; fi
+`, { mode: 0o700 });
+    return execFileAsync(process.execPath, [join(import.meta.dirname, 'extract-aux-pipeline-inputs.mjs')], {
+      timeout: 15_000, env: { ...process.env, MDN_COMPANY_HOME: dir, MDN_GATEWAY_URL: gw.url,
+        MDN_PIPELINE_INPUT_DIR: output, MDN_OPERATOR_TOKEN: gw.token, MDN_FEISHU_TASK_PILOT_WORK_ITEMS: 'none',
+        FORGE_SALES_DIR: dir, MDN_LARK_CLI_PATH: lark },
+    });
+  };
+  const event = { calendarId: 'cal', eventId: 'a', title: '项目会',
+    startTime: { datetime: '2026-12-22T10:00:00+08:00', timezone: 'Asia/Shanghai' },
+    endTime: { datetime: '2026-12-22T11:00:00+08:00', timezone: 'Asia/Shanghai' } };
+  const result = await invoke([event, { eventId: 'b', title: '私人' }, { eventId: 'c', status: 'cancelled' }]);
+  assert.equal(JSON.parse(result.stdout).csvChanges.schedule_events.rows, 1);
+  const paths = ['schedule_events.csv', 'meeting_minutes.csv'].map(file => join(output, file));
+  for (const path of paths) writeFileSync(path, 'previous');
+  gw.clearRequests();
+  for (const events of [[{}], [event, { ...event, title: '私人' }], [event, { ...event, endTime: '2026-12-22T04:00:00Z' }],
+    ...[{ calendarId: undefined }, { eventId: undefined }, { title: undefined }, { startTime: undefined }, { endTime: undefined },
+      { startTime: { date: 'bad' } }, { startTime: { date: '2026-02-30' } }, { endTime: { timestamp: 'NaN' } },
+      { endTime: event.startTime }, { startTime: '2026-12-23T02:00:00Z' }].map(change => [{ ...event, ...change }])]) {
+    await assert.rejects(invoke(events), err => {
+      const changes = JSON.parse(err.stdout).csvChanges;
+      return err.code === 1 && changes.schedule_events.skipped && changes.meeting_minutes.skipped;
+    });
+    for (const path of paths) assert.equal(readFileSync(path, 'utf8'), 'previous');
+  }
+  assert.equal(gw.requests.filter(r => r.url.endsWith('/run_pipeline')).length, 0);
 });

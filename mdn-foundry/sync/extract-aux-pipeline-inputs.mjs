@@ -20,7 +20,7 @@ import { promisify } from 'node:util';
 import { buildAugmentedEnv, desensitizeIntakeText } from './collect-comm-intake.mjs';
 import {
   resolveGatewayOperatorToken,
-  triggerFoundryPipelines,
+  triggerFoundryPipelines, triggerAutomaticAuxPipelines,
   writeCsvIfChanged, formatCsv,
   writeFileIfChanged,
 } from './foundry-pipeline-trigger.mjs';
@@ -316,45 +316,81 @@ export async function extractBoundFeishuCompletions(token, configOrOptions = nul
   };
 }
 
-async function queryAllObjects(gatewayUrl, token, type, fetchImpl = fetch) {
-  const items = [];
-  const seen = new Set();
-  let cursor;
-  for (let page = 0; page < 50; page++) {
-    const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: { type, limit: 100, ...(cursor ? { cursor } : {}) } }),
-      signal: AbortSignal.timeout(35000),
-    });
-    if (!res.ok) throw new Error(`Query ${type} failed: HTTP ${res.status}`);
-    const data = await res.json();
-    if (!Array.isArray(data.items)) throw new Error('Missing items');
-    const batch = data.items;
-    items.push(...batch);
-    const next = data.nextCursor ?? data.cursor;
-    if (next == null || next === '') {
-      if (data.hasMore || data.has_more) throw new Error('Missing query cursor');
-      return items;
+// 只接受无冲突的成功响应。老版网关和 CLI 可能省略部分状态字段。
+function incomplete(value) {
+  return value && (value.error || value.errors?.length || value.partial || value.truncated || value.timedOut ||
+    value.timeout === true || value.killed || value.signal || value.incomplete || value.failed ||
+    ['error', 'failed', 'failure', 'timeout', 'partial', 'truncated'].includes(value.status) ||
+    (value.ok !== undefined && value.ok !== true) || (value.success !== undefined && value.success !== true) ||
+    (value.complete !== undefined && value.complete !== true) || (value.code !== undefined && value.code !== 0));
+}
+
+function checkTotal(prior, count, more, message, ...parts) {
+  for (const part of parts) {
+    for (const total of [part?.total, part?.total_count, part?.totalCount]) {
+      if (total === undefined) continue;
+      if (!Number.isSafeInteger(total) || total < 0 || (prior !== undefined && prior !== total)) throw new Error(message);
+      prior = total;
     }
-    if (!batch.length || typeof next !== 'string' || !next.trim() || seen.has(next)) throw new Error('Invalid cursor');
+  }
+  if (prior !== undefined && (more ? prior <= count : prior !== count)) throw new Error(message);
+  return prior;
+}
+
+async function queryPage(gatewayUrl, token, query, fetchImpl, ids) {
+  const ontology = query.type === 'Event' ? 'PersonalLife' : 'MDNCompany';
+  const signal = AbortSignal.timeout(ontology === 'PersonalLife' ? 8_000 : 35_000);
+  const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
+    method: 'POST', redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query }), signal,
+  });
+  if (res.ok !== true || (res.status !== undefined && res.status !== 200)) throw new Error('对象读取失败');
+  const data = await res.json();
+  if (signal.aborted || !Array.isArray(data?.items) || data.items.length > 100) throw new Error('对象读取不完整');
+  for (const part of [data, data.meta]) {
+    if (incomplete(part) || (part?.ontology !== undefined && part.ontology !== ontology) ||
+        (part?.identity !== undefined && !['operator', 'user'].includes(part.identity))) throw new Error('对象读取不完整');
+  }
+  for (const item of data.items) {
+    const ref = item?.ref;
+    if (incomplete(item) || ref?.type !== query.type || typeof ref.id !== 'string' || !ref.id.trim() || ids.has(ref.id) ||
+        (ref.ontology !== undefined && ref.ontology !== ontology) ||
+        (item.properties?.id !== undefined && item.properties.id !== ref.id)) throw new Error('来源对象身份缺失或重复');
+    ids.add(ref.id);
+  }
+  const next = data.nextCursor ?? data.cursor;
+  const more = next != null && next !== '';
+  for (const part of [data, data.meta]) {
+    if ([part?.hasMore, part?.has_more].some(flag => flag !== undefined && flag !== more) ||
+        [part?.nextCursor, part?.cursor].some(cursor => cursor != null && cursor !== next) ||
+        part?.next_cursor || part?.next_page_token || part?.page_token) throw new Error('对象读取分页不完整');
+  }
+  if (more && (query.from || !data.items.length || typeof next !== 'string' || !next.trim()))
+    throw new Error('对象读取分页不完整');
+  return { data, next: more ? next : undefined };
+}
+
+async function queryAllObjects(gatewayUrl, token, type, fetchImpl = fetch) {
+  const items = [], seen = new Set(), ids = new Set();
+  let cursor, total;
+  for (let page = 0; page < 50; page++) {
+    const { data, next } = await queryPage(gatewayUrl, token,
+      { type, limit: 100, ...(cursor ? { cursor } : {}) }, fetchImpl, ids);
+    items.push(...data.items);
+    total = checkTotal(total, items.length, Boolean(next), '对象总数不符', data, data.meta);
+    if (!next) return items;
+    if (seen.has(next)) throw new Error('对象读取分页重复');
     seen.add(next);
     cursor = next;
   }
-  throw new Error(`Query ${type} exceeded the snapshot pagination limit`);
+  throw new Error('对象读取分页超限');
 }
 
 async function queryLink(gatewayUrl, token, targetType, fromRef, linkName, fetchImpl = fetch) {
-  const res = await fetchImpl(`${gatewayUrl}/ontology/query`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query: { type: targetType, from: { object: fromRef, link: linkName } } }),
-    signal: AbortSignal.timeout(35000),
-  });
-  if (!res.ok) throw new Error(`Follow ${fromRef.type}.${linkName} failed: HTTP ${res.status}`);
-  const data = await res.json();
-  if (!Array.isArray(data.items) || data.hasMore || data.has_more || data.nextCursor || data.cursor)
-    throw new Error('Incomplete organization link query');
+  const { data } = await queryPage(gatewayUrl, token,
+    { type: targetType, from: { object: fromRef, link: linkName } }, fetchImpl, new Set());
+  checkTotal(undefined, data.items.length, false, '关联总数不符', data, data.meta);
   return data.items;
 }
 
@@ -369,62 +405,39 @@ const PERSONAL_NON_BUSINESS_EVENT_KINDS = new Set([
   'health_fitness',
 ]);
 
-async function loadPersonalCalendarDenyIds(fetchImpl = fetch, { strict = false } = {}) {
+// 日常导出与签名复核使用同一隔离条件。只有确实读完的空表才能放行。
+async function loadPersonalCalendarDenyIds(fetchImpl) {
   const denyIds = new Set();
   try {
     const personalHome = process.env.MDN_PERSONAL_HOME || join(homedir(), '.mdn-personal');
     const tokensPath = join(personalHome, 'tokens.json');
-    if (!existsSync(tokensPath)) {
-      if (strict) throw new Error('个人日程隔离表核验失败');
-      return denyIds;
-    }
+    const st = lstatSync(tokensPath);
+    if (realpathSync(tokensPath) !== tokensPath || !st.isFile() || st.nlink !== 1 ||
+        st.uid !== process.getuid() || (st.mode & 0o077)) throw new Error();
     const token = JSON.parse(readFileSync(tokensPath, 'utf8'))?.tokens?.operator?.token;
-    if (typeof token !== 'string' || token.length < 16) {
-      if (strict) throw new Error('个人日程隔离表核验失败');
-      return denyIds;
-    }
+    if (typeof token !== 'string' || token.trim().length < 16) throw new Error();
     const personalUrl = (process.env.PERSONAL_GATEWAY_URL || 'http://127.0.0.1:4781').replace(/\/+$/, '');
-    const seen = new Set();
-    let cursor;
-    for (let page = 0; page < 50; page += 1) {
-      const res = await fetchImpl(`${personalUrl}/ontology/query`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: { type: 'Event', limit: 100, ...(cursor ? { cursor } : {}) } }),
-        signal: AbortSignal.timeout(8_000),
-      });
-      if (!res.ok) {
-        if (strict) throw new Error('个人日程隔离表核验失败');
-        return denyIds;
+    const events = await queryAllObjects(personalUrl, token, 'Event', fetchImpl);
+    for (const { ref, properties: p } of events) {
+      const personal = PERSONAL_NON_BUSINESS_EVENT_KINDS.has(p?.eventKind);
+      if (p?.id !== ref.id || (!personal && !['external_meeting', 'work_block'].includes(p.eventKind)) ||
+          !['pending', 'synced', 'skipped', 'failed', 'cancelled'].includes(p.calendarSyncState)) throw new Error();
+      // 未同步时可先选目标日历，也可省略两列或投影为两个 null。已同步时必须有外部 ID。
+      const id = p.externalCalendarEventId;
+      const knownProvider = ['feishu_primary', 'google_primary'].includes(p.calendarProvider);
+      if (id == null) {
+        if (p.calendarSyncState === 'synced' || (!knownProvider && id !== p.calendarProvider)) throw new Error();
+        continue;
       }
-      const data = await res.json();
-      if (!Array.isArray(data?.items)) {
-        if (strict) throw new Error('个人日程隔离表核验失败');
-        return denyIds;
-      }
-      for (const item of data.items) {
-        const p = item?.properties ?? {};
-        const calId = typeof p.externalCalendarEventId === 'string' ? p.externalCalendarEventId.trim() : '';
-        if (!calId) continue;
-        if (PERSONAL_NON_BUSINESS_EVENT_KINDS.has(p.eventKind)) denyIds.add(calId);
-      }
-      const next = data.nextCursor ?? data.cursor;
-      if (next == null || next === '') {
-        if (strict && (data.hasMore || data.has_more)) throw new Error('个人日程隔离表核验失败');
-        return denyIds;
-      }
-      if (!data.items.length || typeof next !== 'string' || !next.trim() || seen.has(next)) {
-        if (strict) throw new Error('个人日程隔离表核验失败');
-        return denyIds;
-      }
-      seen.add(next);
-      cursor = next;
+      if (typeof id !== 'string' || !id.trim() || (p.calendarProvider !== undefined && !knownProvider))
+        throw new Error();
+      if (personal) denyIds.add(id.trim());
     }
-    if (strict) throw new Error('个人日程隔离表核验失败');
-  } catch (err) {
-    if (strict) throw new Error('个人日程隔离表核验失败');
+    return denyIds;
+  } catch {
+    // 不传播网关、凭据文件或上游响应中的原始错误。
+    throw new Error('个人日程隔离表核验失败');
   }
-  return denyIds;
 }
 
 export function isPersonalCalendarEvent(summary, desc, externalCalendarEventId, personalDenyIds = null) {
@@ -598,6 +611,62 @@ function parseFeishuIso(val) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
+// Date.parse 会将 2 月 30 日滚入下月，且会把某些非日期字符串解析为日期。
+function checkedCalendarTime(value) {
+  const raw = value?.timestamp ?? value?.datetime ?? value?.date ?? value;
+  if (!['string', 'number'].includes(typeof raw)) return null;
+  const text = String(raw).trim();
+  const epoch = /^\d{10,13}$/.test(text);
+  if (value.timestamp != null && !epoch) return null;
+  if (value.date != null && !value.datetime && !value.timestamp && !/^\d{4}-\d{2}-\d{2}$/.test(text)) return null;
+  if (!epoch) {
+    const date = /^(\d{4}-\d{2}-\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?$/.exec(text)?.[1];
+    if (!date || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) return null;
+  }
+  const iso = parseFeishuIso(value);
+  return Number.isFinite(Date.parse(iso)) ? iso : null;
+}
+
+// 核验和自动提取按实际参与隔离、关联和写入的值比较，忽略上游键顺序及字段别名。
+function calendarObservations(events, denyIds, mode) {
+  const manual = mode === 'manual';
+  const parseTime = manual ? parseFeishuIso : checkedCalendarTime;
+  const observations = new Map();
+  for (const ev of events) {
+    const identity = calendarIdentity(ev);
+    const key = calendarIdentityKey(identity);
+    const previous = observations.get(key);
+    if (mode === 'window' && previous) throw new Error('日程身份缺失或重复');
+    const title = ev.summary || ev.title || '';
+    const summary = String(title).trim();
+    const desc = String(ev.description || '').trim();
+    const status = String(ev.status || '').toLowerCase();
+    const personal = isPersonalCalendarEvent(summary, desc, identity.eventId, denyIds);
+    const cancelled = status === 'cancelled';
+    if (!manual && !identity.eventId) {
+      if (mode === 'agenda' && (personal || cancelled)) continue;
+      throw new Error('日程身份缺失或重复');
+    }
+    const skipTime = manual && (previous || !summary || personal || cancelled);
+    const startAt = skipTime ? null : parseTime(ev.start_time || ev.start || ev.startTime);
+    const endAt = skipTime ? null : parseTime(ev.end_time || ev.end || ev.endTime);
+    if (!manual && !personal && !cancelled) {
+      if (mode === 'agenda' && !identity.calendarId) throw new Error('日程归属或观测冲突');
+      if (!summary || typeof title !== 'string') throw new Error('日程身份缺失或重复');
+      if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) throw new Error('日程来源不完整');
+    }
+    const snapshot = manual
+      ? JSON.stringify([ev.summary ?? ev.title, ev.description, ev.start_time ?? ev.start, ev.end_time ?? ev.end, ev.status, ev.location])
+      : JSON.stringify([summary, desc, startAt, endAt, status, String(ev.location?.name || '')]);
+    if (!previous) observations.set(key, { ev, identity, snapshot, summary, desc, personal, cancelled, startAt, endAt, conflict: false });
+    else if (previous.snapshot !== snapshot) {
+      if (!manual) throw new Error('日程归属或观测冲突');
+      previous.conflict = true;
+    }
+  }
+  return observations;
+}
+
 const MINUTES_HEADERS = Object.freeze([
   'id', 'name', 'kind', 'meetingFollowThroughStatus',
   'sourceRef', 'sourceVersion', 'occurredAt', 'recordedAt',
@@ -656,6 +725,26 @@ function defaultExecRunner() {
   };
 }
 
+function larkResponse(command) {
+  if (!command || incomplete(command) || (typeof command.status === 'number' && command.status !== 0)) throw new Error('飞书读取失败');
+  const body = JSON.parse(command.stdout);
+  const { data, meta } = body;
+  for (const part of [body, meta, data]) {
+    if (incomplete(part) || (part?.identity !== undefined && part.identity !== 'user') ||
+        part?.nextCursor || part?.next_cursor || part?.cursor || part?.hasMore ||
+        (part !== data && (part?.has_more || part?.page_token || part?.next_page_token)))
+      throw new Error('飞书响应不完整');
+  }
+  return body;
+}
+
+function singleLarkResult(body, count) {
+  const { data, meta } = body;
+  if ((data?.has_more !== undefined && data.has_more !== false) || data?.page_token || data?.next_page_token)
+    throw new Error('飞书分页未完成');
+  checkTotal(undefined, count, false, '飞书总数不符', body, meta, data);
+}
+
 async function fetchFeishuMinutesIntoMap({
   minutesById,
   orgs,
@@ -666,6 +755,8 @@ async function fetchFeishuMinutesIntoMap({
   warnings,
   identityIssues,
   fullScan = false,
+  automatic = false,
+  allowEmpty = false,
   minutesCounts,
   emptyArtifactQuarantine = null,
   adjudications = null,
@@ -676,7 +767,7 @@ async function fetchFeishuMinutesIntoMap({
     const startDate = new Date(now.getTime() - 14 * 86400_000).toISOString().slice(0, 10);
     const endDate = now.toISOString();
     const items = [];
-    let pageToken;
+    let pageToken, reported;
     const pages = new Set();
     do {
       if (pages.size >= 100) throw new Error('妙记分页超限');
@@ -684,58 +775,60 @@ async function fetchFeishuMinutesIntoMap({
         'minutes', '+search', '--as', 'user', ...(fullScan ? ['--end', endDate] : ['--start', startDate]),
         '--page-size', '20', '--format', 'json', ...(pageToken ? ['--page-token',pageToken] : []),
       ], { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
-      if (searchOut?.ok === false) throw new Error('lark-cli minutes +search failed');
-      const parsed = JSON.parse(String(searchOut?.stdout ?? '').trim());
-      const data = parsed?.data;
-      if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) throw new Error('缺失妙记列表');
+      const parsed = larkResponse(searchOut);
+      const data = parsed.data;
+      if (!Array.isArray(data?.items)) throw new Error('缺失妙记列表');
       items.push(...data.items);
-      if (!fullScan) break;
-      if (data.has_more === false) {
-        if (data.next_page_token || (Number.isInteger(data.total) && data.total !== items.length)) {
-          throw new Error('妙记总数不符');
-        }
+      if (!fullScan && !automatic) break;
+      reported = checkTotal(reported, items.length, data.has_more === true, '妙记总数不符', parsed, parsed.meta, data);
+      // +search 末页可能保留非空 page_token，只有明确 has_more=false 才允许该形态。
+      if (data.has_more === false || (!fullScan && data.has_more === undefined && !data.page_token)) {
+        if (data.next_page_token || (data.page_token != null && typeof data.page_token !== 'string'))
+          throw new Error('妙记分页不完整');
         break;
       }
       pageToken = data.page_token ?? data.next_page_token;
       if (data.has_more !== true || !data.items.length || typeof pageToken !== 'string' ||
-          !pageToken.trim() || pages.has(pageToken)) throw new Error('妙记分页不完整');
+          !pageToken.trim() || pages.has(pageToken) ||
+          (data.next_page_token && data.next_page_token !== pageToken)) throw new Error('妙记分页不完整');
       pages.add(pageToken);
     } while (pageToken);
     const seen = new Set();
     for (const m of items) {
+      if (incomplete(m)) throw new Error('妙记列表读取失败');
       const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
-      if (fullScan && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
+      if ((fullScan || automatic) && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
       seen.add(tokenKey);
       if (!tokenKey) continue;
       const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
       if (minutesById.has(evId)) continue;
 
       // CLI 1.0.96 列表仅返回展示元数据。串行按 token 读取权威详情，不解析展示日期。
-      const needsMetadata = !m.create_time || !(m.title || m.topic) || (fullScan && m.status === undefined);
+      const needsMetadata = !m.create_time || !(m.title || m.topic) || ((fullScan || automatic) && m.status === undefined);
       let metadata = m;
       if (needsMetadata) {
         try {
           const result = await runCommand(larkCli, [
             'minutes', 'minutes', 'get', '--minute-token', tokenKey, '--as', 'user', '--format', 'json',
           ], { env, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
-          const parsed = JSON.parse(result.stdout);
+          const parsed = larkResponse(result);
+          singleLarkResult(parsed, 1);
           metadata = parsed?.data?.minute;
           // 0 和 1 均有完整详情样本，不据状态推断完成度，后续仍核对身份、标题和内容。
-          if (result.ok === false || parsed.ok === false || (parsed.code ?? 0) !== 0 ||
-              metadata?.token !== tokenKey || !metadata.title?.trim() ||
+          if (incomplete(metadata) || metadata?.token !== tokenKey || !metadata.title?.trim() ||
               !/^\d{13}$/.test(metadata.create_time) ||
               ((m.title || m.topic) && (m.title || m.topic) !== metadata.title) ||
               (m.create_time && String(m.create_time) !== String(metadata.create_time))) throw new Error();
         } catch {
-          if (fullScan) throw new Error('妙记元数据核对失败');
+          if (fullScan || automatic) throw new Error('妙记元数据核对失败');
           warnings.push('妙记元数据核对失败');
           continue;
         }
       }
       const title = String(metadata.title || metadata.topic);
-      if ((fullScan || needsMetadata) && (!title.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
+      if ((fullScan || automatic || needsMetadata) && (!title.trim() || ![0, 1, '0', '1'].includes(metadata.status) ||
           (m.status !== undefined && String(m.status) !== String(metadata.status)))) {
-        if (fullScan) throw new Error('妙记元数据核对失败');
+        if (fullScan || automatic) throw new Error('妙记元数据核对失败');
         warnings.push('妙记元数据核对失败');
         continue;
       }
@@ -743,7 +836,7 @@ async function fetchFeishuMinutesIntoMap({
       const milliseconds = /^\d{13}$/.test(timestamp) ? Number(timestamp) :
         /^\d{10}$/.test(timestamp) ? Number(timestamp) * 1000 : NaN;
       if (!Number.isFinite(milliseconds) || milliseconds <= 0 || (fullScan && milliseconds > now.getTime())) {
-        if (fullScan) throw new Error('妙记时间不完整');
+        if (fullScan || automatic) throw new Error('妙记时间不完整');
         warnings.push('妙记时间不完整');
         continue;
       }
@@ -757,14 +850,12 @@ async function fetchFeishuMinutesIntoMap({
           ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
           { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
         );
-        if (detOut && detOut.ok === false) {
-          throw new Error(detOut.stderr || 'lark-cli minutes +detail failed');
-        }
-        const det = JSON.parse(String(detOut?.stdout ?? '').trim());
+        const det = larkResponse(detOut);
+        singleLarkResult(det, 1);
         const entries = det?.data?.minutes ?? det?.data?.items;
         const entry = Array.isArray(entries) ? entries[0] : (det?.data ?? det);
         const content = entry?.artifacts ?? entry;
-        const baseDetailValid = det.ok !== false && (det.code ?? 0) === 0 &&
+        const baseDetailValid = !incomplete(entry) && !incomplete(content) &&
           (!entries || (Array.isArray(entries) && entries.length === 1)) &&
           typeof content?.summary === 'string' && Array.isArray(content.todos) &&
           (entry.minute_token ?? entry.token ?? entry.id) === tokenKey &&
@@ -774,7 +865,7 @@ async function fetchFeishuMinutesIntoMap({
         // 绝不用标题替代摘要；空白字符串（如 ' '）或有待办/章节却缺摘要仍按详情损坏拒绝。
         const emptyClipConfirmed = baseDetailValid && content.summary === '' &&
           content.todos.length === 0 && !hasNonEmptyMinuteArtifacts(content);
-        if ((fullScan || needsMetadata) && (!baseDetailValid || (!content.summary.trim() && !emptyClipConfirmed)))
+        if ((fullScan || automatic || needsMetadata) && (!baseDetailValid || (!content.summary.trim() && !emptyClipConfirmed)))
           throw new Error('妙记详情核对失败');
         if (emptyClipConfirmed) {
           isEmptyUpstreamArtifact = true;
@@ -782,15 +873,16 @@ async function fetchFeishuMinutesIntoMap({
           summaryText = typeof content?.summary === 'string' ? content.summary : JSON.stringify(content?.summary ?? '');
           todoText = Array.isArray(content?.todos) ? content.todos.map(t => t.content || t.title || t.text || '').filter(Boolean).join('；') : '';
         }
-      } catch (err) {
-        if (fullScan) throw new Error('妙记详情核对失败');
+      } catch {
+        if (fullScan || automatic) throw new Error('妙记详情核对失败');
         if (needsMetadata) {
           warnings.push('妙记详情核对失败');
           continue;
         }
-        warnings.push(`minutes detail skipped (${tokenKey}): ${err instanceof Error ? err.message.slice(0, 100) : 'error'}`);
+        warnings.push('minutes detail skipped');
       }
       if (isEmptyUpstreamArtifact) {
+        if (automatic && !allowEmpty) throw new Error('妙记空产物需隔离确认');
         if (fullScan) {
           minutesCounts.total++;
           minutesCounts.emptyArtifacts++;
@@ -876,7 +968,8 @@ async function fetchFeishuMinutesIntoMap({
       if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复', '妙记裁决无效', '妙记裁决组织无效'].includes(err.message)) throw err;
       throw new Error('妙记列表读取失败');
     }
-    warnings.push(`feishu minutes read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
+    if (automatic) throw new Error('妙记采集不完整');
+    warnings.push('feishu minutes read warning');
   }
   return newMinutesCount;
 }
@@ -1129,6 +1222,8 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   // 1. schedule_events.csv (Feishu Calendar + existing ScheduleEvents)
   // =========================================================================
+  const automatic = triggerPipelines && !forceTrigger && !dryRun;
+  let calendarFailed = false, minutesFailed = false;
   const scheduleHeaders = [...SCHEDULE_HEADERS];
   const scheduleById = new Map();
   const identityIssues = [];
@@ -1179,35 +1274,17 @@ export async function extractAuxPipelineInputs(opts = {}) {
       ['calendar', '+agenda', '--as', 'user', '--start', startIso, '--end', endIso, '--format', 'json'],
       { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
     );
-    if (calOut && calOut.ok === false) {
-      throw new Error(calOut.stderr || 'lark-cli calendar +agenda failed');
-    }
-    const parsed = JSON.parse(String(calOut?.stdout ?? '').trim());
+    const parsed = larkResponse(calOut);
     const events = Array.isArray(parsed?.data) ? parsed.data : (parsed?.data?.items ?? parsed?.data?.events ?? parsed?.items);
-    if (parsed?.ok === false || !Array.isArray(events)) throw new Error('飞书日历快照无有效事件列表');
+    if (!Array.isArray(events) || events.some(incomplete)) throw new Error('飞书日历快照无有效事件列表');
+    singleLarkResult(parsed, events.length);
     const index = buildCalendarIndex([...scheduleById.values()], events);
     index.blocked.forEach(id => blockedSchedules.add(id));
     identityIssues.push(...index.issues);
-    const observations = new Map();
-    for (const ev of events) {
-      const identity = calendarIdentity(ev);
-      const key = calendarIdentityKey(identity);
-      const snapshot = JSON.stringify([ev.summary ?? ev.title, ev.description, ev.start_time ?? ev.start, ev.end_time ?? ev.end, ev.status, ev.location]);
-      const previous = observations.get(key);
-      if (!previous) observations.set(key, { ev, identity, snapshot, conflict: false });
-      else if (previous.snapshot !== snapshot) previous.conflict = true;
-    }
-    for (const { ev, identity, conflict } of observations.values()) {
-      const summary = String(ev.summary || ev.title || '').trim();
-      const desc = String(ev.description || '').trim();
-      if (!summary || isPersonalCalendarEvent(summary, desc, identity.eventId, personalDenyIds)) continue;
-      if (String(ev.status || '').toLowerCase() === 'cancelled') continue;
-
-      const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);
-      const endAt = parseFeishuIso(ev.end_time || ev.end || ev.endTime);
-      if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) continue;
-
-      if (!identity.eventId) continue;
+    const observations = calendarObservations(events, personalDenyIds, automatic ? 'agenda' : 'manual');
+    for (const { ev, identity, conflict, summary, desc, personal, cancelled, startAt, endAt } of observations.values()) {
+      if (!summary || personal || cancelled) continue;
+      if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt) || !identity.eventId) continue;
       const resolved = index.resolve(identity, desc);
       if (conflict || resolved.issue) {
         identityIssues.push(resolved.issue ?? { reason: 'conflicting_calendar_observations', ...identity });
@@ -1261,8 +1338,9 @@ export async function extractAuxPipelineInputs(opts = {}) {
       });
       feishuCalCount += 1;
     }
-  } catch (err) {
-    warnings.push(`feishu calendar read warning: ${err instanceof Error ? err.message.slice(0, 160) : String(err)}`);
+  } catch {
+    calendarFailed = automatic;
+    warnings.push('feishu calendar read warning');
   }
 
   const historicalIndex = buildCalendarIndex([...scheduleById.values()], []);
@@ -1274,7 +1352,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     .filter(row => !blockedSchedules.has(row.id))
     .sort((a, b) => a.id.localeCompare(b.id));
   const scheduleCsvPath = join(outputDir, 'schedule_events.csv');
-  const scheduleWrite = dryRun
+  const scheduleWrite = dryRun || calendarFailed
     ? { path: scheduleCsvPath, changed: false, skipped: true, rows: scheduleRows.length }
     : writeCsvIfChanged(scheduleCsvPath, scheduleHeaders, scheduleRows);
 
@@ -1283,18 +1361,16 @@ export async function extractAuxPipelineInputs(opts = {}) {
   // =========================================================================
   const minutesPolicy = loadMinutesPolicy(homeDir);
   const minutesById = seedExistingMinutesMap(existingEvidences);
-  const newMinutesCount = await fetchFeishuMinutesIntoMap({
-    minutesById,
-    orgs,
-    oppByOrgId,
-    larkCli,
-    env,
-    runCommand,
-    warnings,
-    identityIssues,
-    adjudications: minutesPolicy.adjudications,
-    now,
-  });
+  let newMinutesCount = 0;
+  try {
+    newMinutesCount = await fetchFeishuMinutesIntoMap({
+      minutesById, orgs, oppByOrgId, larkCli, env, runCommand, warnings, identityIssues, automatic,
+      adjudications: minutesPolicy.adjudications, allowEmpty: minutesPolicy.allowEmptyArtifactQuarantine, now,
+    });
+  } catch {
+    minutesFailed = true;
+    warnings.push('feishu minutes read warning');
+  }
 
   // Also emit recently completed external client schedules as outreach_activity Evidence
   const nowMs = now.getTime();
@@ -1327,7 +1403,8 @@ export async function extractAuxPipelineInputs(opts = {}) {
     .filter(row => !blockedEvidence.has(row.id))
     .sort((a, b) => a.id.localeCompare(b.id));
   const minutesCsvPath = join(outputDir, 'meeting_minutes.csv');
-  const minutesWrite = dryRun
+  // 妙记 CSV 还包含日程派生行。任一来源不完整时保留原件，独立的任务和资产照常处理。
+  const minutesWrite = dryRun || calendarFailed || minutesFailed
     ? { path: minutesCsvPath, changed: false, skipped: true, rows: minutesRows.length }
     : writeCsvIfChanged(minutesCsvPath, MINUTES_HEADERS, minutesRows);
   const reviewPath = join(outputDir, 'calendar-identity-review.json');
@@ -1381,7 +1458,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
   }
 
   const pipelineTrigger = triggerPipelines
-    ? await triggerFoundryPipelines({
+    ? await (automatic ? triggerAutomaticAuxPipelines : triggerFoundryPipelines)({
         gatewayUrl,
         token,
         pipelineNames: pipelinesToTrigger,
@@ -1422,6 +1499,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const args = parseAuxArgs(process.argv.slice(2));
   const summary = await extractAuxPipelineInputs(args);
   console.log(JSON.stringify(summary, null, 2));
+  // 调度器仅在完整自动提取成功后才可核验，不能把部分触发或待定构建当成功。
+  if (!args.minutesOnly && !args.taskCompletionsOnly && !args.dryRun && !args.forceTrigger && args.triggerPipelines) {
+    if (summary.csvChanges.schedule_events.skipped || summary.csvChanges.meeting_minutes.skipped ||
+        !['ok', 'no_change'].includes(summary.pipelineTrigger.status)) process.exitCode = 1;
+  }
 }
 
 function readAssetCatalog(salesDir) {
@@ -1477,7 +1559,7 @@ export async function verifyScheduleSnapshot({
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
   const denyIds = personalDenyIds instanceof Set
     ? personalDenyIds
-    : (requirePersonalDenyList ? await loadPersonalCalendarDenyIds(fetchImpl, { strict: true }) : new Set());
+    : (requirePersonalDenyList ? await loadPersonalCalendarDenyIds(fetchImpl) : new Set());
 
   const windowStartMs = now.getTime() - 7 * 86400_000;
   const windowEndMs = now.getTime() + 14 * 86400_000;
@@ -1485,10 +1567,11 @@ export async function verifyScheduleSnapshot({
   const endSec = Math.floor(windowEndMs / 1000);
   const env = buildAugmentedEnv(process.env);
   const INSTANCE_VIEW_CAP = 1000;
+  let explicitList = false;
 
   async function fetchInstanceViewRange(rangeStartSec, rangeEndSec) {
     const collected = [];
-    let pageToken;
+    let pageToken, reported;
     const pages = new Set();
     do {
       if (pages.size >= 50) throw new Error('日程分页超限');
@@ -1507,19 +1590,25 @@ export async function verifyScheduleSnapshot({
       } catch {
         throw new Error('日程列表读取失败');
       }
-      if (out?.ok === false) throw new Error('日程列表读取失败');
       let parsed;
       try {
-        parsed = JSON.parse(String(out?.stdout ?? '').trim());
+        parsed = larkResponse(out);
       } catch {
         throw new Error('日程列表读取失败');
       }
       const data = parsed?.data;
-      if (parsed?.ok === false || (parsed?.code ?? 0) !== 0 || !Array.isArray(data?.items)) {
-        throw new Error('日程列表读取失败');
-      }
-      if (data.items.length >= INSTANCE_VIEW_CAP) throw new Error('日程分页不完整');
+      // instance_view 的成功空窗可能恰好返回 data: {}，仅承认 user 首页面的原始形态。
+      if (!pageToken && out?.ok === true && parsed?.ok === true && parsed.identity === 'user' &&
+          Object.keys(parsed).length === 3 && data && typeof data === 'object' &&
+          !Array.isArray(data) && !Object.keys(data).length) return [];
+      if (!Array.isArray(data?.items)) throw new Error('日程列表读取失败');
+      explicitList = true;
+      if (data.items.some(incomplete)) throw new Error('日程列表读取失败');
+      if (data.items.length >= INSTANCE_VIEW_CAP ||
+          (data.page_token && data.next_page_token && data.page_token !== data.next_page_token))
+        throw new Error('日程分页不完整');
       collected.push(...data.items);
+      reported = checkTotal(reported, collected.length, data.has_more === true, '日程分页不完整', parsed, parsed.meta, data);
       if (data.has_more === false || data.has_more === undefined) {
         if (data.next_page_token || data.page_token) throw new Error('日程分页不完整');
         break;
@@ -1535,28 +1624,21 @@ export async function verifyScheduleSnapshot({
   }
 
   // 飞书 calendar events instance_view 单窗上限 1000 且通常无分页令牌：
-  // 通过整窗（-7d ~ +14d）与三段 7 天子窗交叉比对身份集合，阻断静默截断或边界漏页。
-  const fullWindowEvents = await fetchInstanceViewRange(startSec, endSec);
+  // 每窗（含所有分页）内身份必须唯一。相邻子窗可重复观测跨界事件，但都须与整窗逐项一致。
+  const events = await fetchInstanceViewRange(startSec, endSec);
+  const observations = calendarObservations(events, denyIds, 'window');
   const chunkSpan = 7 * 86400;
-  const chunkEvents = [];
+  const seen = new Set();
   for (let s = startSec; s < endSec; s += chunkSpan) {
-    const e = Math.min(endSec, s + chunkSpan);
-    chunkEvents.push(...(await fetchInstanceViewRange(s, e)));
+    const chunk = await fetchInstanceViewRange(s, Math.min(endSec, s + chunkSpan));
+    for (const [key, item] of calendarObservations(chunk, denyIds, 'window')) {
+      const full = observations.get(key);
+      if (!full) throw new Error('日程分页不完整');
+      if (item.snapshot !== full.snapshot) throw new Error('日程归属或观测冲突');
+      seen.add(key);
+    }
   }
-  const fullKeys = new Set(fullWindowEvents.map(ev => {
-    const id = calendarIdentity(ev);
-    if (!id.eventId) throw new Error('日程身份缺失或重复');
-    return calendarIdentityKey(id);
-  }));
-  const chunkKeys = new Set(chunkEvents.map(ev => {
-    const id = calendarIdentity(ev);
-    if (!id.eventId) throw new Error('日程身份缺失或重复');
-    return calendarIdentityKey(id);
-  }));
-  if (fullKeys.size !== chunkKeys.size || [...fullKeys].some(k => !chunkKeys.has(k))) {
-    throw new Error('日程分页不完整');
-  }
-  const events = fullWindowEvents;
+  if (!explicitList || seen.size !== observations.size) throw new Error('日程分页不完整');
 
   const scheduleCounts = {
     totalObserved: 0,
@@ -1609,41 +1691,18 @@ export async function verifyScheduleSnapshot({
     throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
   }
 
-  const observations = new Map();
-  for (const ev of events) {
-    const identity = calendarIdentity(ev);
-    if (!identity.eventId) throw new Error('日程身份缺失或重复');
-    const key = calendarIdentityKey(identity);
-    const snapshot = JSON.stringify([ev.summary ?? ev.title, ev.description, ev.start_time ?? ev.start, ev.end_time ?? ev.end, ev.status, ev.location]);
-    const previous = observations.get(key);
-    if (!previous) observations.set(key, { ev, identity, snapshot, conflict: false });
-    else if (previous.snapshot !== snapshot) previous.conflict = true;
-  }
-
   const verifiedById = new Map();
   const seenUpstreamIds = new Set();
-  for (const { ev, identity, conflict } of observations.values()) {
+  for (const { ev, identity, summary, desc, personal, cancelled, startAt, endAt } of observations.values()) {
     scheduleCounts.totalObserved += 1;
     seenUpstreamIds.add(identity.eventId);
-    if (conflict) {
-      scheduleCounts.identityIssues += 1;
-      throw Object.assign(new Error('日程归属或观测冲突'), { scheduleCounts });
-    }
-    const summary = String(ev.summary || ev.title || '').trim();
-    const desc = String(ev.description || '').trim();
-    if (isPersonalCalendarEvent(summary, desc, identity.eventId, denyIds)) {
+    if (personal) {
       scheduleCounts.excludedPersonal += 1;
       continue;
     }
-    if (String(ev.status || '').toLowerCase() === 'cancelled') {
+    if (cancelled) {
       scheduleCounts.excludedCancelled += 1;
       continue;
-    }
-    if (!summary) throw new Error('日程身份缺失或重复');
-    const startAt = parseFeishuIso(ev.start_time || ev.start || ev.startTime);
-    const endAt = parseFeishuIso(ev.end_time || ev.end || ev.endTime);
-    if (!startAt || !endAt || Date.parse(endAt) <= Date.parse(startAt)) {
-      throw new Error('日程来源不完整');
     }
     const resolved = index.resolve(identity, desc);
     if (resolved.issue) {

@@ -324,7 +324,16 @@ async function postFoundryService({ gatewayUrl, token, serviceName, body, fetche
  * entry via `capture_input_snapshot` (as required by Foundry's `runPipelineSchema`),
  * and executes `run_pipeline`. Non-fatal on HTTP / timeout errors.
  */
-export async function triggerFoundryPipelines({
+export async function triggerFoundryPipelines(options = {}) {
+  return trigger(options, false);
+}
+
+// 仅供完整辅助自动采集使用，其他调用沿用原有状态兼容规则。
+export function triggerAutomaticAuxPipelines(options) {
+  return trigger(options, true);
+}
+
+async function trigger({
   gatewayUrl,
   token,
   pipelineNames = [],
@@ -334,7 +343,7 @@ export async function triggerFoundryPipelines({
   mode = 'full',
   observedAt,
   beforeRun,
-} = {}) {
+} = {}, strictAux) {
   const orderedNames = [];
   const seen = new Set();
   for (const rawName of Array.isArray(pipelineNames) ? pipelineNames : []) {
@@ -468,6 +477,13 @@ export async function triggerFoundryPipelines({
       });
 
       const durationMs = Math.max(0, Date.now() - startedAt);
+      if (strictAux && (typeof build?.id !== 'string' ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(build.id) ||
+          build.pipelineId !== pipeline.id || build.mode !== 'full' || build.state !== 'succeeded' ||
+          build.quarantinedRows !== 0 || build.error || build.partial || build.truncated || build.timedOut ||
+          build.ok === false || build.success === false || build.complete === false ||
+          (build.buildId !== undefined && build.buildId !== build.id) ||
+          (build.status !== undefined && build.status !== build.state))) throw new Error('辅助采集未获完整成功回执');
       const buildId = build?.id ?? build?.buildId ?? null;
       const buildStatus = build?.state ?? build?.status ?? 'succeeded';
       const entry = {
