@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -31,6 +32,51 @@ import {
   buildPipelineSpec,
 } from '../deploy/activate-personal-pipelines.mjs';
 import { syncPersonalPipelineSchedules } from '../deploy/provision-personal-capabilities.mjs';
+
+// 用写入的 CSV 生成与 Foundry 一致的快照、构建和索引回执。
+function pipelineService(inputDir, pipelines, onRun = () => {}) {
+  const scope = { owner: 'test-owner', ontology: 'PersonalLife' };
+  const specs = Object.values(PERSONAL_STREAM_PIPELINES);
+  const snapshots = new Map();
+  const builds = new Map();
+  return async (name, input) => {
+    if (name === 'list_pipelines') {
+      return { items: pipelines.map(p => ({ ...scope, ...p, targetDatasource: specs.find(s => s.pipelineName === p.name).datasource })) };
+    }
+    if (name === 'capture_input_snapshot') {
+      const spec = specs.find(s => s.connectionName === input.connectionName);
+      const csv = readFileSync(join(inputDir, spec.file));
+      const snapshot = {
+        ...scope, id: 'snap-' + spec.alias, connectionName: spec.connectionName, completeInput: true,
+        schema: { format: 'csv' }, rowCount: csv.toString().trimEnd().split('\n').length - 1,
+        snapshotDigest: createHash('sha256').update(csv).digest('hex'),
+      };
+      snapshots.set(snapshot.id, snapshot);
+      return snapshot;
+    }
+    if (name === 'run_pipeline') {
+      onRun(input);
+      const inputSnapshotIds = Object.values(input.inputSnapshots);
+      const inputRows = snapshots.get(inputSnapshotIds[0]).rowCount;
+      const build = {
+        ...scope, id: 'bld-' + input.pipelineId, release: 'test-release', pipelineId: input.pipelineId, mode: input.mode,
+        inputSnapshotIds, state: 'succeeded', inputRows, emittedRows: inputRows, mergedRows: 0, droppedRows: 0,
+        quarantinedRows: 0, indexTxIds: ['tx-' + input.pipelineId],
+      };
+      builds.set(build.id, build);
+      return build;
+    }
+    if (name === 'get_pipeline_build') {
+      return { ...builds.get(input.buildId), visibility: { state: 'applied', appliedAt: '2026-12-09T05:03:00Z' } };
+    }
+    if (name === 'index_status') {
+      const pipeline = pipelines.find(p => 'tx-' + p.id === input.id);
+      const spec = specs.find(s => s.pipelineName === pipeline.name);
+      return { id: input.id, state: 'applied', source: spec.datasource, release: 'test-release', offset: '1', applied_offset: '1', appliedAt: '2026-12-09T05:03:00Z' };
+    }
+    throw new Error('未知管道服务 ' + name);
+  };
+}
 
 const PERSONAL_CAL_ID = 'feishu.cn_testPersonalCal00000001@group.calendar.feishu.cn';
 
@@ -500,22 +546,10 @@ test('personal-subs-billing-evidence-pipeline@1.1.0 allows 0-row CSV batches and
     clearPipelineCache();
     let ranPipelineId = null;
     const ingestRes = await ingestViaPipeline(
-      async (name, input) => {
-        if (name === 'list_pipelines') {
-          return {
-            items: [
-              { id: 'pipe-subs-100', name: 'personal-subs-billing-evidence-pipeline', version: '1.0.0', definition: { primaryInput: 'billing' } },
-              { id: 'pipe-subs-110', name: 'personal-subs-billing-evidence-pipeline', version: '1.1.0', definition: { primaryInput: 'billing' } },
-            ],
-          };
-        }
-        if (name === 'capture_input_snapshot') return { id: 'snap-1', rowCount: 1 };
-        if (name === 'run_pipeline') {
-          ranPipelineId = input.pipelineId;
-          return { id: 'bld-1', state: 'succeeded', inputRows: 1, emittedRows: 1, mergedRows: 0, droppedRows: 0, quarantinedRows: 0, indexTxIds: [] };
-        }
-        throw new Error(`Unexpected ${name}`);
-      },
+      pipelineService(tmpInputDir, [
+        { id: 'pipe-subs-100', name: 'personal-subs-billing-evidence-pipeline', version: '1.0.0', definition: { primaryInput: 'billing' } },
+        { id: 'pipe-subs-110', name: 'personal-subs-billing-evidence-pipeline', version: '1.1.0', definition: { primaryInput: 'billing' } },
+      ], input => { ranPipelineId = input.pipelineId; }),
       'subsBillingEvidence',
       [
         {
@@ -535,6 +569,72 @@ test('personal-subs-billing-evidence-pipeline@1.1.0 allows 0-row CSV batches and
   } finally {
     rmSync(tmpInputDir, { recursive: true, force: true });
   }
+});
+
+test('同一 Gmail 邮箱只生成一个联系人，保留各线程的互动、证据和绑定', async t => {
+  const inputDir = mkdtempSync(join(tmpdir(), 'personal-gmail-'));
+  clearPipelineCache();
+  t.after(() => {
+    clearPipelineCache();
+    rmSync(inputDir, { recursive: true, force: true });
+  });
+  const observedAt = '2026-12-09T11:15:00+08:00';
+  const email = 'alice@example.test';
+  const cid = 'cid-em-' + createHash('sha256').update(email).digest('hex').slice(0, 18);
+  const thread = (threadId, senderName, endAt, senderEmail = email) => ({
+    threadId, sessionKey: 'gmail-thread-' + threadId, channel: 'gmail', senderEmail, senderName,
+    startAt: '2026-12-09T09:00:00+08:00', endAt, subject: threadId, transcript: senderName + ' ' + threadId,
+  });
+  const build = threads => buildPipelineIngestionRows({ wechat: {}, feishu: {}, aiSessions: {}, gmail: { threads }, observedAt });
+  const first = thread('tennis', 'Alice', '2026-12-09T09:10:00+08:00');
+  const last = thread('dinner', 'alice', '2026-12-09T10:10:00+08:00');
+  const gmail = { threads: [first, last] };
+  const rows = build(gmail.threads);
+  const service = pipelineService(inputDir, [
+    { id: 'pipe-cid', name: 'personal-contact-identities-pipeline', version: '1.0.0', definition: { primaryInput: 'identities' } },
+  ]);
+  const receipt = await ingestViaPipeline(service, 'contactIdentities', rows.contactIdentities, { inputDir });
+  assert.equal(receipt.state, 'applied');
+  assert.equal(receipt.submitted, 2); // 飞书本人和一个邮箱
+  const contacts = rows.contactIdentities.filter(row => row.platform === 'email');
+  assert.equal(contacts.length, 1);
+  assert.equal(contacts[0].id, cid);
+  assert.equal(contacts[0].externalId, email);
+  assert.equal(contacts[0].displayName, 'Alice');
+  assert.equal(contacts[0].title, 'email:Alice');
+  assert.deepEqual(build([last, first]).contactIdentities, rows.contactIdentities);
+  assert.deepEqual(rows.interactions.map(row => row.participantSummary), ['Sonic ↔ Alice', 'Sonic ↔ alice']);
+  assert.deepEqual(rows.evidences.map(row => row.excerpt), [first.transcript, last.transcript]);
+  const bound = [];
+  const peer = { type: 'Person', id: 'friend' };
+  await bindPersistedInteractionContexts({
+    client: { applyAction: async (_action, _id, input) => bound.push(input) },
+    selfRef: { type: 'Person', id: 'self' }, observedAt, gmail, resolveParticipant: () => peer,
+    validCidIds: new Set([cid]),
+    validInteractionIds: new Set(rows.interactions.map(row => row.id)),
+    validEvidenceIds: new Set(rows.evidences.map(row => row.id)),
+  });
+  assert.equal(bound.length, 2);
+  assert.notEqual(first._interactionId, last._interactionId);
+  assert.notEqual(first._evidenceId, last._evidenceId);
+  for (const [i, item] of gmail.threads.entries()) {
+    assert.equal(item._contactIdentityId, cid);
+    assert.equal(bound[i].interaction.id, item._interactionId);
+    assert.equal(bound[i].evidenceRefs[0].id, item._evidenceId);
+    assert.deepEqual(bound[i].participantRefs[1], peer);
+  }
+
+  const renamed = thread('trip', 'Alice Li', last.endAt, ' Alice@EXAMPLE.test ');
+  const tagged = thread('travel', 'Alice Li', last.endAt, 'alice+trip@example.test');
+  const distinct = build([first, renamed, tagged]).contactIdentities.filter(row => row.platform === 'email');
+  assert.deepEqual(distinct.map(row => row.externalId), [email, tagged.senderEmail]);
+  assert.equal(distinct[0].displayName, 'Alice Li');
+  assert.notEqual(distinct[0].id, distinct[1].id);
+  const tied = thread('cinema', 'Alice Ma', renamed.endAt);
+  assert.deepEqual(build([tied, renamed]).contactIdentities, build([renamed, tied]).contactIdentities);
+  await assert.rejects(ingestViaPipeline(service, 'contactIdentities', [
+    distinct[0], { ...distinct[1], id: cid, dedupeKey: cid },
+  ], { inputDir }), /同一行标识对应不同输入/);
 });
 
 test('ingestViaPipeline propagates excludedIds so boundary-excluded interactions never reach BindInteractionContext', async () => {
@@ -583,31 +683,11 @@ test('ingestViaPipeline propagates excludedIds so boundary-excluded interactions
     assert.ok(wxInteractionId && gmInteractionId && gmEvidenceId);
 
     clearPipelineCache();
-    const mockSvc = async (name) => {
-      if (name === 'list_pipelines') {
-        return {
-          items: [
-            { id: 'pipe-cid', name: 'personal-contact-identities-pipeline', version: '1.0.0', definition: { primaryInput: 'identities' } },
-            { id: 'pipe-int', name: 'personal-interactions-pipeline', version: '1.0.0', definition: { primaryInput: 'interactions' } },
-            { id: 'pipe-ev', name: 'personal-evidence-pipeline', version: '1.0.0', definition: { primaryInput: 'evidence' } },
-          ],
-        };
-      }
-      if (name === 'capture_input_snapshot') return { id: 'snap-1', rowCount: 1 };
-      if (name === 'run_pipeline') {
-        return {
-          id: 'bld-1',
-          state: 'succeeded',
-          inputRows: 1,
-          emittedRows: 1,
-          mergedRows: 0,
-          droppedRows: 0,
-          quarantinedRows: 0,
-          indexTxIds: [],
-        };
-      }
-      throw new Error(`Unexpected pipeline service ${name}`);
-    };
+    const mockSvc = pipelineService(tmpInputDir, [
+      { id: 'pipe-cid', name: 'personal-contact-identities-pipeline', version: '1.0.0', definition: { primaryInput: 'identities' } },
+      { id: 'pipe-int', name: 'personal-interactions-pipeline', version: '1.0.0', definition: { primaryInput: 'interactions' } },
+      { id: 'pipe-ev', name: 'personal-evidence-pipeline', version: '1.0.0', definition: { primaryInput: 'evidence' } },
+    ]);
 
     const opts = { inputDir: tmpInputDir, companyOrgNames: ['AcmeCorp'] };
     const [cidIngest, interIngest, evIngest] = await Promise.all([

@@ -154,6 +154,15 @@ test('子进程 --personal-home 的账单写入、状态与默认目录隔离，
   const { join } = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const { createServer } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const scope = { owner: 'test-owner', ontology: 'PersonalLife' };
+  const source = 'EvidenceStreamSource';
+  const appliedAt = '2026-12-20T12:30:00Z';
+  const build = {
+    ...scope, id: 'build', pipelineId: 'billing-pipeline', inputSnapshotIds: ['snapshot'], release: 'test-release',
+    mode: 'full', state: 'succeeded', inputRows: 1, emittedRows: 1, droppedRows: 0, mergedRows: 0,
+    quarantinedRows: 0, indexTxIds: ['billing-transaction'],
+  };
   const home = mkdtempSync(join(tmpdir(), 'billing-cli-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const selected = join(home, 'explicit');
@@ -168,11 +177,21 @@ test('子进程 --personal-home 的账单写入、状态与默认目录隔离，
     const responses = {
       ListSubscriptions: { items: ['Acme Cloud', 'Acme Studio', 'Beta', 'Gamma'].map((serviceName, i) =>
         ({ serviceName, id: 's' + i, revision: 1, status: i === 2 ? 'paused' : 'active' })) },
-      list_pipelines: { items: [{ id: 'billing-pipeline', name: 'personal-subs-billing-evidence-pipeline', version: '1.1.0' }] },
-      capture_input_snapshot: { id: 'snapshot' },
-      run_pipeline: { id: 'build', state: 'succeeded', inputRows: 1, emittedRows: 1, droppedRows: 0, quarantinedRows: 0 },
+      list_pipelines: { items: [{ ...scope, id: build.pipelineId, name: 'personal-subs-billing-evidence-pipeline',
+        version: '1.1.0', targetDatasource: source, definition: { primaryInput: 'billing' } }] },
+      run_pipeline: build,
+      index_status: { id: build.indexTxIds[0], state: 'applied', appliedAt, source, release: build.release, offset: '1', applied_offset: '1' },
+      get_pipeline_build: { ...build, visibility: { state: 'applied', appliedAt } },
       FlagSubscriptionPaymentFailure: { id: 's0' }, RequestSelfSync: { id: 'mock' },
     };
+    if (route === 'capture_input_snapshot') {
+      const csv = readFileSync(join(selected, 'pipeline-inputs', 'subs_billing_evidence.csv'));
+      responses.capture_input_snapshot = {
+        ...scope, id: 'snapshot', connectionName: 'personal-subs-billing-evidence-csv', schema: { format: 'csv' },
+        rowCount: csv.toString().trimEnd().split('\n').length - 1, completeInput: true,
+        snapshotDigest: createHash('sha256').update(csv).digest('hex'),
+      };
+    }
     res.writeHead(responses[route] ? 200 : 400, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(responses[route] ?? {}));
   });
@@ -197,7 +216,7 @@ test('子进程 --personal-home 的账单写入、状态与默认目录隔离，
   assert.equal(result.billingNeedsReview.length, 4);
   assert.equal(result.billingCoverage.messages, 5);
   assert.deepEqual(calls, ['ListSubscriptions', 'list_pipelines', 'capture_input_snapshot', 'run_pipeline',
-    'FlagSubscriptionPaymentFailure', 'RequestSelfSync']);
+    'index_status', 'get_pipeline_build', 'FlagSubscriptionPaymentFailure', 'RequestSelfSync']);
   assert.equal(existsSync(fallback), false);
   assert.ok(existsSync(join(selected, 'state', 'subs-alert-state.json')));
   assert.match(readFileSync(join(selected, 'pipeline-inputs', 'subs_billing_evidence.csv'), 'utf8'), /messages\/d/);
