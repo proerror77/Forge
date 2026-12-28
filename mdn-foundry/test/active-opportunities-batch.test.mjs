@@ -150,3 +150,100 @@ test('旧环境四条关系共用四个逐条读取名额，场景评估依旧�
     }
   }
 });
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+async function assertStopsAfterFailure(source, createScope) {
+  const { objects } = fixture();
+  const timeout = new Error(source + ' timeout');
+  const started = [];
+  const settled = [];
+  const gate = Promise.withResolvers();
+  if (source !== 'followBatch') delete objects.followBatch;
+  if (source === 'follow') delete objects.linkedTargets;
+  if (source === 'linkedTargets') {
+    objects.linkedTargets = async (_, link) => {
+      if (link === 'referredByPerson') await gate.promise;
+      return undefined;
+    };
+  }
+  if (source === 'followBatch') {
+    objects.followBatch = async () => gate.promise;
+    delete objects.linkedTargets;
+  }
+  const drain = Promise.withResolvers();
+  objects.follow = async (ref, link) => {
+    const index = started.push(link + ':' + ref.id);
+    try {
+      if (source === 'follow' && index === 1) await gate.promise;
+      await drain.promise;
+      if (index === 2) throw new Error('在途读取晚到的错误');
+      return [];
+    } finally {
+      settled.push(index);
+    }
+  };
+  const scope = createScope?.(objects);
+  const run = list({}, { objects: scope?.objects ?? objects });
+  const failed = assert.rejects(run.finally(() => scope?.close()), error => error === timeout);
+  await nextTurn();
+  const initial = started.length;
+  gate.reject(timeout);
+  await nextTurn();
+  drain.resolve();
+  await failed;
+  await nextTurn();
+  assert.equal(initial, scope && source !== 'follow' ? 3 : 4);
+  assert.equal(started.length, initial, source + ' 失败后不得开新请求');
+  assert.equal(settled.length, initial);
+}
+
+test('首个逐条或批量读取失败后停止同组排队请求，保留首错并允许在途结算', async () => {
+  for (const source of ['follow', 'linkedTargets', 'followBatch']) await assertStopsAfterFailure(source);
+});
+
+if (process.env.MDN_FOUNDRY_ENGINE_DIR) {
+  test('Foundry 限流器关闭时不再启动排队的关联读取', async () => {
+    const { pathToFileURL } = await import('node:url');
+    const { resolve } = await import('node:path');
+    const runtime = pathToFileURL(resolve(process.env.MDN_FOUNDRY_ENGINE_DIR, 'packages/runtime/functions.js'));
+    const { createBoundedReadsScope } = await import(runtime.href);
+    for (const source of ['follow', 'linkedTargets', 'followBatch']) {
+      await assertStopsAfterFailure(source, createBoundedReadsScope);
+    }
+  });
+}
+
+test('批量读取先失败，稍后才确定需降级的关联不再启动', async () => {
+  for (const source of ['linkedTargets', 'followBatch']) {
+    const { objects } = fixture();
+    const failure = new Error('首个批量读取超时');
+    if (source === 'linkedTargets') delete objects.followBatch;
+    else objects.followBatch = async () => { throw failure; };
+    objects.linkedTargets = async (_, link) => {
+      if (link === 'organization') throw failure;
+      return undefined;
+    };
+    let calls = 0;
+    objects.follow = async () => { calls++; return []; };
+    await assert.rejects(list({}, { objects }), error => error === failure);
+    await nextTurn();
+    assert.equal(calls, 0);
+  }
+});
+
+test('外联上下文的单条可选组织关联失败时仍能返回商机', async () => {
+  const thread = row('OutreachThread', 't', { channel: 'email' });
+  const objects = {
+    async read() { return thread; },
+    async queryAll({ type }) { return type === 'Opportunity' ? [opportunities[0]] : []; },
+    async follow(ref, link) {
+      if (ref.type === 'Opportunity' && link === 'organization') throw new Error('可选关联不可用');
+      return [];
+    },
+  };
+  const context = register().handlers.get('GetOutreachFollowUpContext');
+  const result = await context({ thread: thread.ref }, { objects });
+  assert.equal(result.opportunity.id, '0');
+  assert.equal(result.organization, null);
+});

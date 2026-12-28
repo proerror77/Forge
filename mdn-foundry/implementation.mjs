@@ -505,7 +505,7 @@ async function allOrSerial(tasks) {
 function withScenarioEvaluation(fn) {
   const wrapped = (input, context) => {
     const inEval = Boolean(context?.scenarioEvaluation);
-    const scope = { scenarioEvaluation: inEval, active: 0, waiting: [] };
+    const scope = { scenarioEvaluation: inEval, follows: followGroup() };
     const nextContext =
       inEval && typeof context?.edit === 'function'
         ? {
@@ -675,22 +675,37 @@ async function addEvidence(graph, id, name, kind, source) {
   return item.ref;
 }
 
-// 同一次函数调用的所有关联共用四个名额。场景评估仍按 allOrSerial 的顺序逐项读取。
-async function limitedFollow(objects, source, link) {
-  const scope = functionScope.getStore();
-  if (!scope || scope.scenarioEvaluation) return objects.follow(source, link);
-  if (scope.active < 4) scope.active++;
-  else await new Promise(resolve => scope.waiting.push(resolve));
+// 同一次函数调用的必需关联共用四个名额。场景评估仍由 allOrSerial 串行读取。
+function followGroup() {
+  return { active: 0, waiting: [] };
+}
+
+function stopFollows(group, error) {
+  group.failure ??= { error };
+  for (const waiter of group.waiting.splice(0)) waiter.reject(group.failure.error);
+  throw group.failure.error;
+}
+
+async function limitedFollow(group, read, checkedRows) {
+  if (group.failure) throw group.failure.error;
+  if (group.active < 4) group.active++;
+  else await new Promise((resolve, reject) => group.waiting.push({ resolve, reject }));
   try {
-    return await objects.follow(source, link);
+    // 成功释放名额与恢复执行之间，另一条并行读取可能已经失败。
+    if (group.failure) throw group.failure.error;
+    return checkedRows(await read());
+  } catch (error) {
+    stopFollows(group, error);
   } finally {
-    const next = scope.waiting.shift();
-    if (next) next();
-    else scope.active--;
+    const next = group.waiting.shift();
+    if (next) next.resolve();
+    else group.active--;
   }
 }
 
-async function batchFollow(objects, items, linkName, strict = false) {
+async function batchFollow(
+  objects, items, linkName, strict = false, group = functionScope.getStore()?.follows ?? followGroup(),
+) {
   function checkedRows(rows) {
     if (strict && (!Array.isArray(rows) || rows.some(item => !item?.ref?.id || !item.properties))) {
       throw new Error(`Incomplete Ontology link read: ${linkName}`);
@@ -700,19 +715,25 @@ async function batchFollow(objects, items, linkName, strict = false) {
   const result = new Map();
   if (!items.length) return result;
   const unique = dedupeRefs(items.map(item => item.ref ?? item));
+  if (group.failure) throw group.failure.error;
   if (typeof objects.linkedTargets === 'function') {
-    const map = await objects.linkedTargets(unique, linkName);
-    if (map) {
-      const values = [...map.values()];
-      for (let i = 0; i < unique.length; i += 1) {
-        result.set(unique[i].id, checkedRows(values[i]));
+    try {
+      const map = await objects.linkedTargets(unique, linkName);
+      if (map) {
+        const values = [...map.values()];
+        for (let i = 0; i < unique.length; i += 1) {
+          result.set(unique[i].id, checkedRows(values[i]));
+        }
+        return result;
       }
-      return result;
+    } catch (error) {
+      stopFollows(group, error);
     }
   }
-  const followed = await allOrSerial(unique.map(r => () => limitedFollow(objects, r, linkName)));
+  const followed = await allOrSerial(unique.map(r => () =>
+    limitedFollow(group, () => objects.follow(r, linkName), checkedRows)));
   for (let i = 0; i < unique.length; i += 1) {
-    result.set(unique[i].id, checkedRows(followed[i]));
+    result.set(unique[i].id, followed[i]);
   }
   return result;
 }
@@ -3347,10 +3368,20 @@ async function opportunityOrganizations(objects, opportunities) {
     return batchFollow(objects, opportunities, 'organization');
   }
   if (!opportunities.length) return new Map();
+  const group = functionScope.getStore()?.follows ?? followGroup();
+  if (group.failure) throw group.failure.error;
   const refs = dedupeRefs(opportunities.map(opp => opp.ref));
-  const result = await objects.followBatch(refs, 'organization', 'Opportunity', 'Opportunity', {
-    targetFields: ['name'],
-  });
+  try {
+    const result = await objects.followBatch(refs, 'organization', 'Opportunity', 'Opportunity', {
+      targetFields: ['name'],
+    });
+    return checkedOrganizations(result, refs);
+  } catch (error) {
+    stopFollows(group, error);
+  }
+}
+
+function checkedOrganizations(result, refs) {
   const bySource = result?.bySource;
   if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
     throw new Error('商机组织关联结果不完整');
@@ -6076,7 +6107,8 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
   const contactPool = [];
   let effectiveOrg = org;
   if (!effectiveOrg && opp) {
-    const oppOrgs = await batchFollow(objects, [opp], 'organization').catch(() => new Map());
+    // 此处的单条组织关联是可选信息，失败不取消其他必需读取。
+    const oppOrgs = await batchFollow(objects, [opp], 'organization', false, followGroup()).catch(() => new Map());
     effectiveOrg = oppOrgs.get(opp.ref.id)?.[0] ?? null;
   }
   if (effectiveOrg) {
