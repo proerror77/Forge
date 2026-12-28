@@ -46,6 +46,61 @@ const SECRET_KEY_RE = /token|secret|password|authorization|api[_-]?key|credentia
 const SECRET_VALUE_RE = /^(Bearer\s+\S+|mdn_mcp_\S+|(?:mdn|pers)_[A-Za-z0-9_-]{24,})/i;
 const RESTRICTED_PA_CLIENT_RE = /^(pa-|crm-sync|geo-bot)|-reviewer$/i;
 
+// Bound only expensive reads. Point reads, health, actions and scenario operations stay independent.
+const HEAVY_READS = new Set([
+  'query_ontology', 'evaluate_ontology', 'query_ontology_sql', 'ontology_semantic_search',
+  'ontology_follow_links', 'ontology_evaluate_set', 'ontology_aggregate_set',
+]);
+const READ_CONCURRENCY = 2;
+const READ_QUEUE_LIMIT = 12;
+const READ_QUEUE_WAIT_MS = 2_000;
+
+class ReadBusyError extends Error {}
+
+class ReadQueue {
+  active = 0;
+  waiting = [];
+
+  async acquire(ctx) {
+    if (this.active < READ_CONCURRENCY) {
+      this.active++;
+      return;
+    }
+    const started = performance.now();
+    const remaining = Math.min(
+      READ_QUEUE_WAIT_MS - ctx.queueWaitMs,
+      (ctx.linkDeadline ?? Infinity) - started,
+    );
+    if (this.waiting.length >= READ_QUEUE_LIMIT || remaining <= 0) throw new ReadBusyError();
+    try {
+      await new Promise((resolve, reject) => {
+        const waiter = { resolve, reject, deadline: started + remaining };
+        waiter.timer = setTimeout(() => {
+          this.waiting.splice(this.waiting.indexOf(waiter), 1);
+          reject(new ReadBusyError());
+        }, remaining);
+        this.waiting.push(waiter);
+      });
+    } finally {
+      ctx.queueWaitMs += performance.now() - started;
+    }
+  }
+
+  release() {
+    while (this.waiting.length) {
+      const waiter = this.waiting.shift();
+      clearTimeout(waiter.timer);
+      // A stalled event loop can delay the timeout callback past the deadline.
+      if (performance.now() < waiter.deadline) {
+        waiter.resolve(); // Transfer this slot directly to the oldest live waiter.
+        return;
+      }
+      waiter.reject(new ReadBusyError());
+    }
+    this.active--;
+  }
+}
+
 export class GatewayAuthzError extends Error {
   constructor(status, code, message) {
     super(message);
@@ -1102,6 +1157,7 @@ export function createGatewayServer(options = {}) {
     scheduling: 'lifo',
   });
 
+  const readQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue()]));
   const fileCache = new Map();
   let compiledCache = null;
   const compiledByDigest = new Map(); // releaseDigest -> compiled catalog (LRU-capped)
@@ -1583,8 +1639,15 @@ export function createGatewayServer(options = {}) {
       auditCtx.upstreamAliasUsed = upstreamAliasUsed;
     }
 
+    const queue = HEAVY_READS.has(params.name) ||
+      (params.name === 'ontology_read_object' && auditCtx?.withLinks)
+      ? readQueues.get(up.key) : null;
+    if (queue) await queue.acquire(auditCtx);
     let res;
     try {
+      const timeoutMs = auditCtx?.linkDeadline
+        ? auditCtx.linkDeadline - performance.now() : config.upstreamTimeoutMs;
+      if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
       res = await pooledHttpRequest(up.mcpUrl, {
         method: 'POST',
         headers: {
@@ -1595,12 +1658,14 @@ export function createGatewayServer(options = {}) {
           'x-mdn-caller-role': principal.role,
         },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-        timeoutMs: config.upstreamTimeoutMs,
+        timeoutMs,
       });
     } catch (err) {
       // Active transport/timeout failure: immediately invalidate cached health so /health re-probes
       invalidateUpstreamHealth(up.key);
       throw err;
+    } finally {
+      queue?.release();
     }
 
     const text = res.text();
@@ -2357,9 +2422,12 @@ export function createGatewayServer(options = {}) {
     return visible;
   }
 
-  function emitToolAudit({ principal, tool, ontology, upstreamAliasUsed, allowed, isError, args }) {
+  function writeToolAudit(ctx, { principal, tool, ontology, upstreamAliasUsed, allowed, isError, args }) {
     auditLogger({
       event: 'mdn_omcp_tool_call',
+      durationMs: Math.round(performance.now() - ctx.started),
+      queueWaitMs: Math.round(ctx.queueWaitMs),
+      overloaded: ctx.overloaded,
       timestamp: new Date().toISOString(),
       clientId: principal?.clientId ?? null,
       role: principal?.role ?? null,
@@ -2374,6 +2442,11 @@ export function createGatewayServer(options = {}) {
 
   async function handleToolCall(name, rawArgs = {}, principal) {
     const args = isPlainObject(rawArgs) ? rawArgs : {};
+    const auditCtx = {
+      started: performance.now(), queueWaitMs: 0, overloaded: false, upstreamAliasUsed: null,
+      withLinks: Array.isArray(args.followLinks) && args.followLinks.length > 0,
+    };
+    const emitToolAudit = entry => writeToolAudit(auditCtx, entry);
     if (!principal || !VALID_ROLE_SET.has(principal.role)) {
       const res = jsonTextResult(
         { status: 401, error: 'Unauthorized: valid caller principal is required.' },
@@ -2436,7 +2509,6 @@ export function createGatewayServer(options = {}) {
     }
 
     const activePort = getActivePort();
-    const auditCtx = { upstreamAliasUsed: null };
 
     try {
       if (route.kind === 'whoami') {
@@ -2691,39 +2763,46 @@ export function createGatewayServer(options = {}) {
         // During a release switch, do not translate names using another release's ends.
         const live = await fetchUpstreamHealth(up, { fresh: true });
         const navigations = route.linksBySource.get(objectType) ?? [];
-        const linkEntries = await Promise.all(
-          args.followLinks.slice(0, 10).map(async linkName => {
-            const matches = navigations.filter(link => link.apiName === linkName || link.end === linkName);
-            if (matches.length > 1 || (matches.length && navigations.filter(link => link.end === matches[0].end).length > 1)) {
-              return [linkName, { error: { status: 400, error: `Ambiguous relationship ${objectType}.${linkName}` } }];
-            }
-            const [navigation] = matches;
-            if (!navigation || !route.allowedObjectSet.has(navigation.targetType)) {
-              return [linkName, { error: { status: 400, error: `Unknown or unavailable relationship ${objectType}.${linkName}` } }];
-            }
-            if (!live.ok || !route.definitionDigest || live.definitionDigest !== route.definitionDigest) {
-              return [linkName, { error: { status: 503, error: 'Link schema does not match the active Ontology release' } }];
-            }
-            const followArgs = { object: { type: objectType, id }, link: navigation.end };
-            if (typeof args._scenarioId === 'string') followArgs.scenarioId = args._scenarioId;
-            const lr = await callUpstreamMcp(
-              up,
-              'tools/call',
-              { name: 'ontology_follow_links', arguments: followArgs },
-              principal,
-              auditCtx,
-            );
-            const parsed = parseUpstreamTextJson(lr);
-            if (lr?.isError) {
-              return [linkName, { error: parsed }];
-            }
-            const items = Array.isArray(parsed) ? parsed : parsed?.items;
-            if (!Array.isArray(items)) {
-              return [linkName, { error: { status: 502, error: 'Invalid upstream relationship response' } }];
-            }
-            return [linkName, items.filter(item => (item?.ref?.type ?? item?.type) === navigation.targetType)];
-          }),
-        );
+        // Stop on admission failure instead of dispatching sibling reads after returning an error.
+        const follow = async linkName => {
+          const matches = navigations.filter(link => link.apiName === linkName || link.end === linkName);
+          if (matches.length > 1 || (matches.length && navigations.filter(link => link.end === matches[0].end).length > 1)) {
+            return [linkName, { error: { status: 400, error: `Ambiguous relationship ${objectType}.${linkName}` } }];
+          }
+          const [navigation] = matches;
+          if (!navigation || !route.allowedObjectSet.has(navigation.targetType)) {
+            return [linkName, { error: { status: 400, error: `Unknown or unavailable relationship ${objectType}.${linkName}` } }];
+          }
+          if (!live.ok || !route.definitionDigest || live.definitionDigest !== route.definitionDigest) {
+            return [linkName, { error: { status: 503, error: 'Link schema does not match the active Ontology release' } }];
+          }
+          const followArgs = { object: { type: objectType, id }, link: navigation.end };
+          if (typeof args._scenarioId === 'string') followArgs.scenarioId = args._scenarioId;
+          const lr = await callUpstreamMcp(
+            up,
+            'tools/call',
+            { name: 'ontology_follow_links', arguments: followArgs },
+            principal,
+            auditCtx,
+          );
+          const parsed = parseUpstreamTextJson(lr);
+          if (lr?.isError) {
+            return [linkName, { error: parsed }];
+          }
+          const items = Array.isArray(parsed) ? parsed : parsed?.items;
+          if (!Array.isArray(items)) {
+            return [linkName, { error: { status: 502, error: 'Invalid upstream relationship response' } }];
+          }
+          return [linkName, items.filter(item => (item?.ref?.type ?? item?.type) === navigation.targetType)];
+        };
+        // Serial traversal shares the original parallel fan-out's single timeout budget.
+        if (Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0) {
+          auditCtx.linkDeadline = performance.now() + config.upstreamTimeoutMs;
+        }
+        const linkEntries = [];
+        for (const linkName of new Set(args.followLinks.slice(0, 10))) {
+          linkEntries.push(await follow(linkName));
+        }
         const linksOut = Object.fromEntries(linkEntries);
         const res = jsonTextResult({
           object: parseUpstreamTextJson(objRes),
@@ -3128,6 +3207,7 @@ export function createGatewayServer(options = {}) {
         });
         return denied;
       }
+      auditCtx.overloaded = err instanceof ReadBusyError;
       emitToolAudit({
         principal,
         tool: name,
@@ -3137,6 +3217,12 @@ export function createGatewayServer(options = {}) {
         isError: true,
         args,
       });
+      if (auditCtx.overloaded) {
+        return jsonTextResult({
+          status: 429, code: 'ONTOLOGY_READ_BUSY', retryable: true,
+          error: 'Ontology read capacity reached. Retry later.',
+        }, true);
+      }
       throw err;
     }
   }
