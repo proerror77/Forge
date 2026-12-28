@@ -1795,23 +1795,30 @@ export function createPersonalOntologyClient(gatewayUrl, token, ontologyId = 'Pe
       const items = [];
       let cursor;
       const seenCursors = new Set();
-      // Uniqueness requires a complete identity directory. Allow larger directories
-      // without changing the bounds or best-effort semantics of other queries.
-      const requireComplete = type === 'ContactIdentity';
+      // 不完整的身份或事项目录会让已存在的记录被误判为新对象。
+      const requireComplete = type === 'ContactIdentity' || type === 'Matter';
       const pageLimit = requireComplete ? 250 : 25;
       for (let i = 0; i < pageLimit; i += 1) {
         const res = await call('/ontology/query', {
           query: { type, ...(where ? { where } : {}), limit: 100, ...(cursor ? { cursor } : {}) },
         });
         if (res.status !== 200) {
+          if (type === 'Matter') throw new Error(`query(Matter) HTTP ${res.status}`);
           throw new Error(`query(${type}) HTTP ${res.status}: ${JSON.stringify(res.data)}`);
         }
         if (requireComplete && !Array.isArray(res.data?.items)) {
           throw new Error(`Incomplete query(${type}): invalid page`);
         }
         const batch = res.data?.items ?? [];
-        items.push(...batch);
         const nextCursor = res.data?.cursor ?? res.data?.nextCursor ?? null;
+        // 事项目录有后续记录时才会返回游标，续页为空说明目录不完整。
+        if (type === 'Matter' && (batch.length > 100 || (i > 0 && batch.length === 0) ||
+            Object.keys(res.data).some(k => !['items', 'cursor', 'nextCursor'].includes(k)) ||
+            (res.data.cursor != null && res.data.nextCursor != null && res.data.cursor !== res.data.nextCursor) ||
+            (nextCursor !== null && (typeof nextCursor !== 'string' || !nextCursor.trim())))) {
+          throw new Error('Incomplete query(Matter): invalid page');
+        }
+        items.push(...batch);
         if (nextCursor == null || nextCursor === '') return items;
         if (!nextCursor || batch.length === 0 || seenCursors.has(nextCursor)) {
           if (requireComplete) throw new Error(`Incomplete query(${type}): pagination stalled`);
@@ -5121,6 +5128,29 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
+// 同一份有权限的事项目录兼顾归档去重和活跃召回。必需字段被遮蔽时停止，
+// 不从引用补写身份，也不把未知状态当成开放事项。
+function activeMatterRecall(rows) {
+  if (!Array.isArray(rows)) throw new Error('Incomplete query(Matter): invalid directory');
+  const seen = new Set();
+  const matters = [];
+  for (const row of rows) {
+    const { id, title, dedupeKey, accessScope, externalProjectRef, status, isOpen } = row?.properties ?? {};
+    if (row?.ref?.type !== 'Matter' || row.ref.id !== id || seen.has(id) ||
+        ![id, title, dedupeKey].every(value => typeof value === 'string' && value.trim()) ||
+        !['PRIVATE', 'SHARED', 'WORK'].includes(accessScope) ||
+        !['active', 'waiting', 'paused', 'completed', 'archived'].includes(status) ||
+        typeof isOpen !== 'boolean') {
+      throw new Error('Incomplete query(Matter): invalid or duplicate item');
+    }
+    seen.add(id);
+    if (isOpen && status !== 'completed' && status !== 'archived') {
+      matters.push({ id, title, dedupeKey, accessScope, externalProjectRef });
+    }
+  }
+  return { count: matters.length, matters };
+}
+
 // Phase A persists source evidence independently of semantic recall. A failed
 // recall still stops extraction and every operational action in Phase B.
 export async function preparePersonalSync({ client, opts, companyCtx, pipelineRows, observedAt, ingest = ingestViaPipeline }) {
@@ -5159,14 +5189,13 @@ export async function preparePersonalSync({ client, opts, companyCtx, pipelineRo
     filterPersistedPipelineRows(pipelineRows, Object.values(pipelineIngestion));
   }
 
-  // The portfolio scan competes with the other reads for the same gateway.
-  // Do not treat a failed scan as an empty list of closed or archived items.
-  const existingMattersRes = await client.evaluateFunction('GetActiveMattersPortfolio', { includeClosed: false });
-  const [activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters] = await Promise.all([
+  // 召回只使用事项字段，不需要汇总函数额外读取参与人、决策、承诺、任务和日程。
+  const allExistingMatters = await client.queryAll('Matter');
+  const existingMattersRes = activeMatterRecall(allExistingMatters);
+  const [activeRecall, existingPeopleRes, allExistingTasks] = await Promise.all([
     client.evaluateFunction('MatchActiveEventsAndCommitments', {}),
     client.evaluateFunction('ListPeopleAndRelationships', { includeCandidates: true }),
     client.queryAll('Task'),
-    client.queryAll('Matter'),
   ]);
   return { pipelineIngestion, existingMattersRes, activeRecall, existingPeopleRes, allExistingTasks, allExistingMatters };
 }
