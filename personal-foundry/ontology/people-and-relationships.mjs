@@ -344,15 +344,20 @@ export const peopleFunctionTypes = [
   {
     apiName: 'ListPeopleAndRelationships',
     description: '查询个人本体中的自然人、跨平台身份、多语境关系与个人偏好摘要',
-    parameters: record({ includeCandidates: bool }, ['includeCandidates']),
+    parameters: record({ includeCandidates: bool, includeIdentityLinks: bool }, ['includeCandidates', 'includeIdentityLinks']),
     returns: record({
       peopleCount: nonNegInt,
       people: { type: 'array', items: { type: 'object' } },
       relationships: { type: 'array', items: { type: 'object' } },
       preferences: { type: 'array', items: { type: 'object' } },
-    }),
+      identityLinks: {
+        type: 'array',
+        items: record({ personId: id, identities: { type: 'array', items: { type: 'object' } } }),
+      },
+    }, ['identityLinks']),
     dependencies: {
       objectTypes: ['Person', 'ContactIdentity', 'Relationship', 'Preference'],
+      linkTypes: ['PersonHasIdentity'],
     },
   },
 ];

@@ -426,13 +426,25 @@ function resolvePersonIdentityImpl(
 ) {
   const cleanName = assertNotCompanyPrefixed(name);
   const fallbackId = isSelf ? 'person-self' : makeId('person-', dedupeKey);
+  if (!isSelf && (fallbackId === 'person-self' || dedupeKey === 'self-owner')) {
+    throw new Error('普通联系人不能使用本人锚点');
+  }
 
   return context.edit(ref('Person', fallbackId), async graph => {
     // Check if any supplied ContactIdentity is already verified against an existing Person
     let targetPerson = null;
     for (const identRef of identityRefs) {
-      await graph.read(identRef);
+      const identity = (await graph.read(identRef)).properties;
+      const selfAccount = identity.platform === 'feishu' && identity.accountScope === 'mdn_feishu' &&
+        identity.externalId === SELF_FEISHU_USER_ID;
+      if (identRef.id === 'cid-feishu-self' || identity.dedupeKey === 'feishu-mdn-self' || selfAccount) {
+        if (!isSelf || identRef.id !== 'cid-feishu-self' || identity.id !== identRef.id ||
+            identity.dedupeKey !== 'feishu-mdn-self' || !selfAccount || identity.resolutionStatus !== 'verified') {
+          throw new Error('本人飞书身份来源或归属冲突');
+        }
+      }
       const linkedPeople = await graph.follow(identRef, 'person');
+      if (linkedPeople.length > 1) throw new Error('同一身份归属多名自然人');
       if (linkedPeople.length > 0) {
         if (targetPerson && targetPerson.ref.id !== linkedPeople[0].ref.id) {
           throw new Error(
@@ -453,6 +465,21 @@ function resolvePersonIdentityImpl(
     }
 
     const personRef = targetPerson ? targetPerson.ref : ref('Person', fallbackId);
+    // 必须先核实目标，再改姓名、访问范围或身份状态，避免把错绑的普通联系人改成本人。
+    if ((personRef.id === 'person-self') !== isSelf ||
+        (targetPerson && (targetPerson.properties.isSelf !== isSelf ||
+          (targetPerson.properties.dedupeKey === 'self-owner') !== isSelf))) {
+      throw new Error('自然人归属与本人锚点冲突');
+    }
+    if (isSelf) {
+      const owners = await graph.queryAll({ type: 'Person', where: { isSelf: true } });
+      if (owners.length !== (targetPerson ? 1 : 0) || (targetPerson &&
+          (owners[0].ref.id !== personRef.id || targetPerson.properties.id !== personRef.id ||
+           targetPerson.properties.mergedIntoPersonId ||
+           (targetPerson.properties.recordStatus != null && targetPerson.properties.recordStatus !== 'active')))) {
+        throw new Error('本人锚点不唯一或已合并');
+      }
+    }
     const mergedAliases = targetPerson
       ? [...new Set([...(targetPerson.properties.aliases ?? []), ...(aliases ?? [])])]
       : aliases;
@@ -1009,7 +1036,38 @@ async function getPersonContext({ personId }, { objects }) {
   };
 }
 
-async function listPeopleAndRelationships({ includeCandidates = true } = {}, { objects }) {
+async function identityLinksForPeople(objects, people) {
+  const ids = new Set();
+  for (const row of people) {
+    const id = row?.properties?.id;
+    if (row?.ref?.type !== 'Person' || typeof id !== 'string' || !id.trim() || row.ref.id !== id || ids.has(id)) {
+      throw new Error('身份关联的人员来源不完整');
+    }
+    ids.add(id);
+  }
+  const related = await readRelationships(objects, relationshipGroup(), 'Person', people, ['identities']);
+  const assigned = new Set();
+  return people.map(({ properties: { id: personId, identityCount } }) => {
+    const targets = related.get(personId).identities;
+    // 人物上的可见身份数和关联读取若有变化，不能把缺失的归属当成空列表。
+    if (identityCount !== targets.length) throw new Error('身份关联数量不一致');
+    const identities = targets.map(target => {
+      const id = target?.properties?.id;
+      if (target?.ref?.type !== 'ContactIdentity' || typeof id !== 'string' || !id.trim() ||
+          target.ref.id !== id || assigned.has(id)) throw new Error('身份归属缺失或重复');
+      assigned.add(id);
+      return target.properties;
+    });
+    return { personId, identities };
+  });
+}
+
+async function listPeopleAndRelationships({ includeCandidates = true, includeIdentityLinks = false } = {}, { objects }) {
+  if (includeIdentityLinks) {
+    // 沿用原逐人详情的函数权限，关联和字段权限由同一调用者的对象图核验。
+    objects.access.function(objects.model, 'GetPersonContext');
+    if (typeof objects.followBatch !== 'function') throw new Error('无法批量核验身份关联');
+  }
   const [people, relationships, preferences] = await Promise.all([
     objects.queryAll({ type: 'Person' }),
     objects.queryAll({ type: 'Relationship' }),
@@ -1029,6 +1087,7 @@ async function listPeopleAndRelationships({ includeCandidates = true } = {}, { o
     people: activePeople.map(p => ({ ...p.properties, revision: p.revision })),
     relationships: filteredRels.map(r => ({ ...r.properties, revision: r.revision })),
     preferences: filteredPrefs.map(p => ({ ...p.properties, revision: p.revision })),
+    ...(includeIdentityLinks ? { identityLinks: await identityLinksForPeople(objects, activePeople) } : {}),
   };
 }
 
@@ -1600,6 +1659,9 @@ async function readRelationships(objects, joinReads, type, rows, links, edgeLink
       );
       if (result.truncated !== false) throw new Error(type + ' 关联结果不完整：' + link);
       const { bySource } = result;
+      if (link === 'identities' && (!(bySource instanceof Map) || bySource.size !== group.length)) {
+        throw new Error('身份关联来源不完整');
+      }
       if (link === edgeLink && 'edgesBySource' in result) {
         const { edgesBySource } = result;
         if (!validParticipantBatch(group, bySource, edgesBySource)) throw new Error('事项参与人关联结果不一致，请重新查询');

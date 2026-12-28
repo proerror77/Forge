@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 // Checkouts share the repository module. Installed runtimes are sibling homes.
 const repositoryBus = new URL('../../mdn-foundry/sync/unified-channel-bus.mjs', import.meta.url);
 const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
@@ -3332,13 +3332,127 @@ export function buildInteractionParticipantResolver({ people, identities, links 
 
 // Only the PersonalLife client sees identity data, including during archive
 // reconciliation. Re-read changed people after ResolvePersonIdentity.
-async function loadIdentityContexts(client, people, contexts = new Map()) {
+export async function loadIdentityContexts(client, people, contexts = new Map()) {
   for (const p of people) {
     const ctx = await client.evaluateFunction('GetPersonContext', { personId: p.id });
     if (ctx?.person?.id !== p.id || !Array.isArray(ctx.identities)) throw new Error('Incomplete personal identity context');
     contexts.set(p.id, ctx);
   }
   return contexts;
+}
+
+// 旧网关不会在 400 中指出多余的字段。只凭当前身份可见的旧契约确认兼容路径。
+function legacyPeopleContract({ status, data }) {
+  if (status !== 200 || data?.id !== 'PersonalLife' || !Array.isArray(data.functionTypes)) return false;
+  const functions = data.functionTypes.filter(f => f?.apiName === 'ListPeopleAndRelationships');
+  const rows = { type: 'array', items: { type: 'object' } };
+  return functions.length === 1 && isDeepStrictEqual(functions[0].parameters, {
+    type: 'object', properties: { includeCandidates: { type: 'boolean' } }, required: [], additionalProperties: false,
+  }) && isDeepStrictEqual(functions[0].returns, {
+    type: 'object', additionalProperties: false, required: ['peopleCount', 'people', 'relationships', 'preferences'],
+    properties: { peopleCount: { type: 'integer', minimum: 0 }, people: rows, relationships: rows, preferences: rows },
+  });
+}
+
+// 采集与写后核验共用同一个来源定义，不依赖会随展示内容或采集时间变化的字段。
+const selfFeishuIdentity = Object.freeze({
+  id: 'cid-feishu-self',
+  dedupeKey: 'feishu-mdn-self',
+  platform: 'feishu',
+  accountScope: 'mdn_feishu',
+  externalId: 'ou_4b8ba6507b5ea5139fd994fe470d47e0',
+  resolutionStatus: 'verified',
+});
+
+export async function resolveSyncOwner(client, observedAt) {
+  const result = await client.applyAction('ResolvePersonIdentity', `self-${observedAt.slice(0, 13)}`, {
+    dedupeKey: 'self-owner',
+    name: 'Sonic',
+    isSelf: true,
+    summary: 'PersonalOntology 所有者本人',
+    accessScope: 'PRIVATE',
+    identityRefs: [{ type: 'ContactIdentity', id: selfFeishuIdentity.id }],
+    matchBasis: 'self_declared',
+  });
+  if (result?.type !== 'Person' || result.id !== 'person-self') throw new Error('本人锚点写入回执错误');
+  return result;
+}
+
+// 第一次名单只用于语义提取。写入本人锚点后，在原先逐人核验的位置重新读取身份归属。
+export async function loadSyncIdentityContexts(client, people) {
+  const ids = new Set();
+  const valid = value => typeof value === 'string' && value.trim().length > 0;
+  if (!Array.isArray(people)) throw new Error('身份核验缺少人员名单');
+  for (const p of people) {
+    if (!valid(p?.id) || ids.has(p.id)) throw new Error('身份核验的人员名单有误');
+    ids.add(p.id);
+  }
+  ids.add('person-self');
+  const { status, data } = await client.call('/ontology/functions', {
+    function: 'ListPeopleAndRelationships', input: { includeCandidates: true, includeIdentityLinks: true },
+  });
+  let contexts;
+  const invalidInput = status === 400 && isDeepStrictEqual(data, {
+    status: 400, code: 'INVALID_INPUT', error: 'Invalid request', retryable: false,
+  });
+  if (invalidInput && legacyPeopleContract(await client.call('/ontology'))) {
+    contexts = await loadIdentityContexts(client, [...ids].map(id => ({ id })));
+  } else {
+    if (status !== 200) throw new Error(`身份关联读取失败 HTTP ${status}`);
+    if (data?.peopleCount !== ids.size || !Array.isArray(data.people) || data.people.length !== ids.size ||
+        !Array.isArray(data.relationships) || !Array.isArray(data.preferences) ||
+        Object.keys(data).some(k => !['peopleCount', 'people', 'relationships', 'preferences', 'identityLinks'].includes(k)) ||
+        !Array.isArray(data.identityLinks) || data.identityLinks.length !== ids.size) {
+      throw new Error('身份关联读取不完整');
+    }
+    contexts = new Map();
+    for (const [i, person] of data.people.entries()) {
+      const link = data.identityLinks[i];
+      if (!ids.has(person?.id) || contexts.has(person.id) || link?.personId !== person.id ||
+          Object.keys(link).some(k => k !== 'personId' && k !== 'identities')) {
+        throw new Error('身份关联与人员名单不符');
+      }
+      contexts.set(person.id, { person, identities: link.identities });
+    }
+  }
+  const assigned = new Set();
+  const handles = new Set();
+  for (const { person, identities } of contexts.values()) {
+    if ((person.recordStatus != null && person.recordStatus !== 'active') || person.mergedIntoPersonId || !valid(person.name) ||
+        person.isSelf !== (person.id === 'person-self') ||
+        !Array.isArray(identities) || person.identityCount !== identities.length) {
+      throw new Error('身份核验未取得完整人员信息');
+    }
+    for (const identity of identities) {
+      if (![identity?.id, identity?.accountScope, identity?.externalId].every(valid) ||
+          !['wechat', 'feishu', 'email', 'phone', 'github', 'ai_agent', 'other'].includes(identity.platform) ||
+          !['verified', 'unresolved'].includes(identity.resolutionStatus) || assigned.has(identity.id)) {
+        throw new Error('身份信息缺失或归属不唯一');
+      }
+      const handle = JSON.stringify([identity.platform, identity.accountScope, identity.externalId]);
+      if (handles.has(handle)) throw new Error('身份账号归属不唯一');
+      handles.add(handle);
+      assigned.add(identity.id);
+    }
+  }
+  // 上面已经验证了所有可见身份的 ID 和平台账号分别唯一。两种读取路径都必须证明本人归属。
+  const owner = contexts.get('person-self');
+  const self = owner.identities.find(identity => identity.id === selfFeishuIdentity.id);
+  if (owner.person.dedupeKey !== 'self-owner' || !self ||
+      !Object.entries(selfFeishuIdentity).every(([key, value]) => self[key] === value)) {
+    throw new Error('本人飞书身份缺失、错绑或来源未核实');
+  }
+  // 列表会把详情中缺省的可选属性投影为 null。两路只保留身份匹配需要的可见值，
+  // 不从旧名单补字段，也不把未设置的 recordStatus 推断为 active。
+  const fields = ['id', 'name', 'isSelf', 'dedupeKey', 'recordStatus', 'mergedIntoPersonId'];
+  return new Map([...ids].map(id => {
+    const { person, identities } = contexts.get(id);
+    const visible = {};
+    for (const key of fields) {
+      if (Object.hasOwn(person, key) && person[key] != null) visible[key] = person[key];
+    }
+    return [id, { person: visible, identities }];
+  }));
 }
 
 async function participantResolver(client, contexts) {
@@ -3419,14 +3533,14 @@ export function buildPipelineIngestionRows({ wechat, feishu, gmail, aiSessions, 
   }
   const contactIdentities = [
     {
-      id: 'cid-feishu-self',
+      id: selfFeishuIdentity.id,
       title: 'feishu:Sonic (本人)',
-      dedupeKey: 'feishu-mdn-self',
-      platform: 'feishu',
-      accountScope: 'mdn_feishu',
-      externalId: 'ou_4b8ba6507b5ea5139fd994fe470d47e0',
+      dedupeKey: selfFeishuIdentity.dedupeKey,
+      platform: selfFeishuIdentity.platform,
+      accountScope: selfFeishuIdentity.accountScope,
+      externalId: selfFeishuIdentity.externalId,
       displayName: 'Sonic',
-      resolutionStatus: 'verified',
+      resolutionStatus: selfFeishuIdentity.resolutionStatus,
       accessScope: 'SHARED',
       recordedAt: observedAt,
       updatedAt: observedAt,
@@ -5692,15 +5806,7 @@ async function main() {
   const planTask = buildExtractedTaskGuard(allExistingTasks, pipelineRows.evidences);
 
   // B1. Ensure Self Person anchor (`person-self`) linked to Feishu self identity
-  const selfRef = await client.applyAction('ResolvePersonIdentity', `self-${observedAt.slice(0, 13)}`, {
-    dedupeKey: 'self-owner',
-    name: 'Sonic',
-    isSelf: true,
-    summary: 'PersonalOntology 所有者本人',
-    accessScope: 'PRIVATE',
-    identityRefs: [{ type: 'ContactIdentity', id: 'cid-feishu-self' }],
-    matchBasis: 'self_declared',
-  });
+  const selfRef = await resolveSyncOwner(client, observedAt);
   stats.peopleResolved += 1;
 
   // Bind AI Session Interactions to Self (NEVER create workspace Matters or Tasks from ai_session!)
@@ -5745,7 +5851,7 @@ async function main() {
   for (const [nf, count] of normNameCounts.entries()) {
     if (count > 1) existingPersonByNormNameUnique.delete(nf);
   }
-  const identityContexts = await loadIdentityContexts(client, existingPeopleRes.people ?? []);
+  const identityContexts = await loadSyncIdentityContexts(client, existingPeopleRes.people);
   const changedPeople = new Map();
   for (const { person, identities } of identityContexts.values()) {
     for (const ident of identities) {
