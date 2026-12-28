@@ -487,14 +487,14 @@ const createBatch = (graph, items) => {
 };
 const actorId = context => context.principal.clientId ?? context.principal.owner;
 const SCENARIO_EVAL_TIMESTAMP = '2026-01-01T00:00:00.000Z';
-const scenarioEvalClock = new AsyncLocalStorage();
+const functionScope = new AsyncLocalStorage();
 const nowIso = context =>
-  context?.scenarioEvaluation || scenarioEvalClock.getStore()
+  context?.scenarioEvaluation || functionScope.getStore()?.scenarioEvaluation
     ? SCENARIO_EVAL_TIMESTAMP
     : new Date().toISOString();
 
 async function allOrSerial(tasks) {
-  if (scenarioEvalClock.getStore()) {
+  if (functionScope.getStore()?.scenarioEvaluation) {
     const out = [];
     for (const task of tasks) out.push(await task());
     return out;
@@ -505,15 +505,16 @@ async function allOrSerial(tasks) {
 function withScenarioEvaluation(fn) {
   const wrapped = (input, context) => {
     const inEval = Boolean(context?.scenarioEvaluation);
+    const scope = { scenarioEvaluation: inEval, active: 0, waiting: [] };
     const nextContext =
       inEval && typeof context?.edit === 'function'
         ? {
             ...context,
             edit: (result, write) =>
-              context.edit(result, graph => scenarioEvalClock.run(true, () => write(graph))),
+              context.edit(result, graph => functionScope.run(scope, () => write(graph))),
           }
         : context;
-    return scenarioEvalClock.run(inEval, () => fn(input, nextContext));
+    return functionScope.run(scope, () => fn(input, nextContext));
   };
   wrapped.scenarioEvaluation = true;
   return wrapped;
@@ -674,6 +675,21 @@ async function addEvidence(graph, id, name, kind, source) {
   return item.ref;
 }
 
+// 同一次函数调用的所有关联共用四个名额。场景评估仍按 allOrSerial 的顺序逐项读取。
+async function limitedFollow(objects, source, link) {
+  const scope = functionScope.getStore();
+  if (!scope || scope.scenarioEvaluation) return objects.follow(source, link);
+  if (scope.active < 4) scope.active++;
+  else await new Promise(resolve => scope.waiting.push(resolve));
+  try {
+    return await objects.follow(source, link);
+  } finally {
+    const next = scope.waiting.shift();
+    if (next) next();
+    else scope.active--;
+  }
+}
+
 async function batchFollow(objects, items, linkName, strict = false) {
   function checkedRows(rows) {
     if (strict && (!Array.isArray(rows) || rows.some(item => !item?.ref?.id || !item.properties))) {
@@ -694,7 +710,7 @@ async function batchFollow(objects, items, linkName, strict = false) {
       return result;
     }
   }
-  const followed = await allOrSerial(unique.map(r => () => objects.follow(r, linkName)));
+  const followed = await allOrSerial(unique.map(r => () => limitedFollow(objects, r, linkName)));
   for (let i = 0; i < unique.length; i += 1) {
     result.set(unique[i].id, checkedRows(followed[i]));
   }
@@ -3325,6 +3341,34 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
   };
 }
 
+async function opportunityOrganizations(objects, opportunities) {
+  // 旧引擎可能忽略 targetFields，保留原有的来源选择和读取方式。
+  if (objects.supportsFollowBatchTargetFields !== true || typeof objects.followBatch !== 'function') {
+    return batchFollow(objects, opportunities, 'organization');
+  }
+  if (!opportunities.length) return new Map();
+  const refs = dedupeRefs(opportunities.map(opp => opp.ref));
+  const result = await objects.followBatch(refs, 'organization', 'Opportunity', 'Opportunity', {
+    targetFields: ['name'],
+  });
+  const bySource = result?.bySource;
+  if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
+    throw new Error('商机组织关联结果不完整');
+  }
+  for (const { id } of refs) {
+    const targets = bySource.get(id);
+    if (!Array.isArray(targets)) throw new Error('商机组织关联缺少来源');
+    for (const org of targets) {
+      if (org?.ref?.type !== 'Organization' || typeof org.ref.id !== 'string' || !org.ref.id ||
+          !org.properties || typeof org.properties !== 'object' || Array.isArray(org.properties) ||
+          (org.properties.name != null && typeof org.properties.name !== 'string')) {
+        throw new Error('商机组织关联目标无效');
+      }
+    }
+  }
+  return bySource;
+}
+
 async function listActiveOpportunities({
   ownerPersonId,
   ownerName,
@@ -3350,10 +3394,10 @@ async function listActiveOpportunities({
   });
 
   const [orgsByOpp, ownersByOpp, contactsByOpp, referrersByOpp] = await allOrSerial([
-    () => batchFollow(objects, stageFiltered, 'organization'),
+    () => opportunityOrganizations(objects, stageFiltered),
     () => batchFollow(objects, stageFiltered, 'ownerPerson'),
     () => batchFollow(objects, stageFiltered, 'primaryContact'),
-    () => batchFollow(objects, stageFiltered, 'referredByPerson').catch(() => new Map()),
+    () => batchFollow(objects, stageFiltered, 'referredByPerson', true),
   ]);
 
   const currencyTotals = new Map();

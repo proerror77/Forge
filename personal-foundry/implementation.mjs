@@ -3668,13 +3668,27 @@ function recordExternalSyncReceiptImpl(
 // 5. Module 3 Domain Queries (Conflict Check, Active Recall, Impact & Briefing)
 // ===========================================================================
 
+// 用引擎的时区感知重叠查询缩小候选集，保留遮蔽或不完整窗口，再按各函数原有条件复核。
+function eventCandidates({ includeCancelled = false, from, until } = {}) {
+  const query = { type: 'Event' };
+  if (!includeCancelled) query.filter = { op: 'ne', property: 'status', value: 'cancelled' };
+  if (Number.isFinite(from) && Number.isFinite(until) && from < until &&
+      from >= Date.parse('0001-01-01T00:00:00Z') && until <= Date.parse('9999-12-31T23:59:59.999Z')) {
+    query.intervalOverlap = {
+      start: 'window.startAt', end: 'window.endAt', includeUnknown: true,
+      from: new Date(from).toISOString(), until: new Date(until).toISOString(),
+    };
+  }
+  return query;
+}
+
 async function checkScheduleConflicts({ startAt, endAt, excludeEventId }, { objects }) {
   const startMs = Date.parse(startAt);
   const endMs = Date.parse(endAt);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
     throw new Error('无效的时间窗口');
   }
-  const allEvents = await objects.queryAll({ type: 'Event' });
+  const allEvents = await objects.queryAll(eventCandidates({ from: startMs, until: endMs }));
   const conflicts = allEvents
     .filter(ev => {
       if (excludeEventId && ev.ref.id === excludeEventId) return false;
@@ -3701,10 +3715,12 @@ async function checkScheduleConflicts({ startAt, endAt, excludeEventId }, { obje
 }
 
 async function matchActiveEventsAndCommitments({ personId, matterId } = {}, { objects }) {
-  let events = (await objects.queryAll({ type: 'Event' })).filter(
+  let events = (await objects.queryAll({
+    type: 'Event', filter: { op: 'not', predicate: { op: 'in', property: 'status', values: [...EVENT_TERMINAL] } },
+  })).filter(
     ev => !EVENT_TERMINAL.has(ev.properties.status),
   );
-  let commitments = (await objects.queryAll({ type: 'Commitment' })).filter(c =>
+  let commitments = (await objects.queryAll({ type: 'Commitment', where: { isOpen: true } })).filter(c =>
     Boolean(c.properties.isOpen),
   );
 
@@ -3853,9 +3869,12 @@ async function listOpenCommitmentsLedger({ direction, asOfTime, includeClosed = 
 }
 
 async function listEvents({ includeCancelled = false, startAfter, startBefore } = {}, { objects }, joinReads = relationshipGroup()) {
-  const rows = await objects.queryAll({ type: 'Event' });
   const afterMs = startAfter ? Date.parse(startAfter) : null;
   const beforeMs = startBefore ? Date.parse(startBefore) : null;
+  // startBefore 包含边界，重叠查询的上界不包含。沿用原函数对 0 和未提供边界的处理。
+  const rows = await objects.queryAll(eventCandidates({
+    includeCancelled, from: afterMs || null, until: beforeMs ? beforeMs + 1 : null,
+  }));
 
   const filtered = rows.filter(r => {
     if (!includeCancelled && r.properties.status === 'cancelled') return false;
@@ -3953,7 +3972,7 @@ async function listTasks({ includeClosed = false } = {}, { objects }, joinReads 
 }
 
 async function listExternalSyncRecords({ status } = {}, { objects }) {
-  const rows = await objects.queryAll({ type: 'ExternalSyncRecord' });
+  const rows = await objects.queryAll({ type: 'ExternalSyncRecord', ...(status ? { where: { status } } : {}) });
   const filtered = status ? rows.filter(r => r.properties.status === status) : rows;
   return {
     count: filtered.length,
