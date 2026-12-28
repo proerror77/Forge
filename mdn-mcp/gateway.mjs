@@ -16,6 +16,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
 import { createOAuth21Controller } from './oauth21.mjs';
 
@@ -24,6 +25,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const COMPRESSION_MIN_BYTES = 1024;
 const DEFAULT_HEALTH_CACHE_TTL_MS = 3_000;
 const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 const DEFAULT_UPSTREAM_KEEPALIVE_MS = 30_000;
 const DEFAULT_UPSTREAM_MAX_SOCKETS = 64;
 const DEFAULT_UPSTREAM_MAX_FREE_SOCKETS = 16;
@@ -46,13 +48,15 @@ const SECRET_KEY_RE = /token|secret|password|authorization|api[_-]?key|credentia
 const SECRET_VALUE_RE = /^(Bearer\s+\S+|mdn_mcp_\S+|(?:mdn|pers)_[A-Za-z0-9_-]{24,})/i;
 const RESTRICTED_PA_CLIENT_RE = /^(pa-|crm-sync|geo-bot)|-reviewer$/i;
 
-// Bound only expensive reads. Point reads, health, actions and scenario operations stay independent.
+// 点读和重查询各自限流，健康探针、写入和场景操作不占读取名额。
 const HEAVY_READS = new Set([
   'query_ontology', 'evaluate_ontology', 'query_ontology_sql', 'ontology_semantic_search',
   'ontology_follow_links', 'ontology_evaluate_set', 'ontology_aggregate_set',
 ]);
 const READ_CONCURRENCY = 2;
 const READ_QUEUE_LIMIT = 12;
+const POINT_CONCURRENCY = 8;
+const POINT_QUEUE_LIMIT = 64;
 const READ_QUEUE_WAIT_MS = 2_000;
 
 class ReadBusyError extends Error {}
@@ -61,17 +65,22 @@ class ReadQueue {
   active = 0;
   waiting = [];
 
+  constructor(concurrency, queueLimit) {
+    this.concurrency = concurrency;
+    this.queueLimit = queueLimit;
+  }
+
   async acquire(ctx) {
-    if (this.active < READ_CONCURRENCY) {
+    if (this.active < this.concurrency) {
       this.active++;
       return;
     }
     const started = performance.now();
     const remaining = Math.min(
       READ_QUEUE_WAIT_MS - ctx.queueWaitMs,
-      (ctx.linkDeadline ?? Infinity) - started,
+      (ctx.linkDeadline ?? ctx.request?.deadline ?? Infinity) - started,
     );
-    if (this.waiting.length >= READ_QUEUE_LIMIT || remaining <= 0) throw new ReadBusyError();
+    if (this.waiting.length >= this.queueLimit || remaining <= 0) throw new ReadBusyError();
     try {
       await new Promise((resolve, reject) => {
         const waiter = { resolve, reject, deadline: started + remaining };
@@ -270,6 +279,8 @@ function validateStringArrayOrEmpty(value, label) {
   if (value.length === 0) return [];
   return validateStringArray(value, label);
 }
+
+const tokenDigest = value => createHash('sha256').update(value).digest('hex');
 
 function extractTokenValue(rec) {
   if (typeof rec === 'string') return rec.trim() || null;
@@ -974,7 +985,7 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
   const personalHealthUrl =
     overrides.personalHealthUrl ?? env.MDN_PERSONAL_HEALTH_URL ?? 'http://127.0.0.1:4781/health';
   const upstreamTimeoutMs = Number(
-    overrides.upstreamTimeoutMs ?? env.MDN_MCP_UPSTREAM_TIMEOUT_MS ?? 60_000,
+    overrides.upstreamTimeoutMs ?? env.MDN_MCP_UPSTREAM_TIMEOUT_MS ?? DEFAULT_UPSTREAM_TIMEOUT_MS,
   );
   const rawHealthCacheTtlMs = Number(
     overrides.healthCacheTtlMs ?? env.MDN_MCP_HEALTH_CACHE_TTL_MS ?? DEFAULT_HEALTH_CACHE_TTL_MS,
@@ -1157,7 +1168,8 @@ export function createGatewayServer(options = {}) {
     scheduling: 'lifo',
   });
 
-  const readQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue()]));
+  const readQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(READ_CONCURRENCY, READ_QUEUE_LIMIT)]));
+  const pointQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(POINT_CONCURRENCY, POINT_QUEUE_LIMIT)]));
   const fileCache = new Map();
   let compiledCache = null;
   const compiledByDigest = new Map(); // releaseDigest -> compiled catalog (LRU-capped)
@@ -1298,9 +1310,19 @@ export function createGatewayServer(options = {}) {
     }
 
     // 2) Static Bearer tokens from ~/.mdn-mcp/tokens.json
-    let doc;
+    let match;
     try {
-      doc = readJsonCached(config.tokensFile);
+      const entry = readJsonEntryCached(config.tokensFile);
+      // 索引随文件缓存一起失效。只索引配置中的记录，重复值沿用最后一条。
+      if (!entry.tokenIndex) {
+        const index = new Map();
+        for (const [alias, rec] of Object.entries(entry.data?.tokens ?? {})) {
+          const candidate = extractTokenValue(rec);
+          if (candidate) index.set(tokenDigest(candidate), { alias, rec });
+        }
+        entry.tokenIndex = index;
+      }
+      match = entry.tokenIndex.get(tokenDigest(token));
     } catch {
       return {
         status: 'error',
@@ -1310,22 +1332,12 @@ export function createGatewayServer(options = {}) {
       };
     }
 
-    let matchedAlias = null;
-    let matchedRec = null;
-    for (const [alias, rec] of Object.entries(doc?.tokens ?? {})) {
-      const candidate = extractTokenValue(rec);
-      if (candidate && safeTokenMatch(token, candidate)) {
-        matchedAlias = alias;
-        matchedRec = rec;
-      }
-    }
-
-    if (matchedAlias === null) {
+    if (!match || !safeTokenMatch(token, extractTokenValue(match.rec))) {
       return { status: 'invalid_token', principal: null, error: 'Invalid Bearer token' };
     }
 
     try {
-      const principal = applyRouteModeConstraints(parsePrincipalFromRecord(matchedAlias, matchedRec), {
+      const principal = applyRouteModeConstraints(parsePrincipalFromRecord(match.alias, match.rec), {
         requiredMode,
         isPublic,
       });
@@ -1634,31 +1646,42 @@ export function createGatewayServer(options = {}) {
   }
 
   async function callUpstreamMcp(up, method, params = {}, principal, auditCtx = null) {
-    const { token, upstreamAliasUsed } = getUpstreamToken(up, principal);
-    if (auditCtx) {
-      auditCtx.upstreamAliasUsed = upstreamAliasUsed;
-    }
+    const request = auditCtx?.request;
+    if (request?.deadline <= performance.now()) throw new ReadBusyError();
+    const binding = getUpstreamToken(up, principal);
+    if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
 
-    const queue = HEAVY_READS.has(params.name) ||
-      (params.name === 'ontology_read_object' && auditCtx?.linkDeadline)
-      ? readQueues.get(up.key) : null;
+    const pointRead = params.name === 'ontology_read_object' && !auditCtx?.linkDeadline;
+    const heavyRead = HEAVY_READS.has(params.name) || (params.name === 'ontology_read_object' && !pointRead);
+    const queue = pointRead ? pointQueues.get(up.key) : heavyRead ? readQueues.get(up.key) : null;
     if (queue) await queue.acquire(auditCtx);
     let res;
+    let dispatched = false;
     try {
+      if (pointRead && request) {
+        if (request.response.destroyed) throw new Error('Client disconnected');
+        request.reauthorize();
+        if (auditCtx.queueWaitMs > 0 && (getCompiledCatalog().routes.get(auditCtx.tool) !== auditCtx.route ||
+            !isDeepStrictEqual(getUpstreamToken(up, principal), binding))) {
+          throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Point read authorization changed');
+        }
+      }
       if (params.name === 'ontology_read_object' && auditCtx?.linkDeadline) {
         // Probe only after admission, before the object read. A cached or in-flight probe
         // could belong to a different release window.
         auditCtx.linkStart = await probeUpstreamHealth(up, auditCtx.linkDeadline);
       }
-      const timeoutMs = auditCtx?.linkDeadline
-        ? auditCtx.linkDeadline - performance.now() : config.upstreamTimeoutMs;
+      const deadline = auditCtx?.linkDeadline ?? request?.deadline;
+      const timeoutMs = deadline ? Math.ceil(deadline - performance.now()) : config.upstreamTimeoutMs;
+      if (request?.deadline && timeoutMs <= 0) throw new ReadBusyError();
       if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
+      dispatched = true;
       res = await pooledHttpRequest(up.mcpUrl, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${token}`,
+          authorization: `Bearer ${binding.token}`,
           'x-mdn-caller-client-id': principal.clientId,
           'x-mdn-caller-role': principal.role,
         },
@@ -1667,7 +1690,7 @@ export function createGatewayServer(options = {}) {
       });
     } catch (err) {
       // Active transport/timeout failure: immediately invalidate cached health so /health re-probes
-      invalidateUpstreamHealth(up.key);
+      if (dispatched) invalidateUpstreamHealth(up.key);
       throw err;
     } finally {
       queue?.release();
@@ -2433,7 +2456,7 @@ export function createGatewayServer(options = {}) {
     auditLogger({
       event: 'mdn_omcp_tool_call',
       durationMs: Math.round(performance.now() - ctx.started),
-      queueWaitMs: Math.round(ctx.queueWaitMs),
+      queueWaitMs: Math.round(ctx.queueWaitMs + ctx.batchWaitMs),
       overloaded: ctx.overloaded,
       timestamp: new Date().toISOString(),
       clientId: principal?.clientId ?? null,
@@ -2447,10 +2470,13 @@ export function createGatewayServer(options = {}) {
     });
   }
 
-  async function handleToolCall(name, rawArgs = {}, principal) {
+  async function handleToolCall(name, rawArgs = {}, principal, request) {
     const args = isPlainObject(rawArgs) ? rawArgs : {};
+    const now = performance.now();
+    const started = request?.batchStarted ?? now;
     const auditCtx = {
-      started: performance.now(), queueWaitMs: 0, overloaded: false, upstreamAliasUsed: null,
+      started, batchWaitMs: now - started, queueWaitMs: 0, overloaded: false, upstreamAliasUsed: null,
+      request,
     };
     const emitToolAudit = entry => writeToolAudit(auditCtx, entry);
     if (!principal || !VALID_ROLE_SET.has(principal.role)) {
@@ -2472,7 +2498,8 @@ export function createGatewayServer(options = {}) {
 
     const catalog = getCompiledCatalog();
     const route = catalog.routes.get(name);
-    if (!route) {
+    // 目录刷新后，延后执行的点读不能改为其他操作或切到另一域。
+    if (!route || (request?.pointDomain && (route.kind !== 'get_object' || route.ontKey !== request.pointDomain))) {
       const res = jsonTextResult(
         {
           status: 403,
@@ -2763,6 +2790,8 @@ export function createGatewayServer(options = {}) {
         }
         const readArgs = { object: { type: objectType, id } };
         if (typeof args._scenarioId === 'string') readArgs.scenarioId = args._scenarioId;
+        auditCtx.tool = name;
+        auditCtx.route = route;
         const objRes = await callUpstreamMcp(
           up,
           'tools/call',
@@ -3242,7 +3271,7 @@ export function createGatewayServer(options = {}) {
     }
   }
 
-  async function handleJsonRpcMessage(msg, principal) {
+  async function handleJsonRpcMessage(msg, principal, request) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
       return {
         jsonrpc: '2.0',
@@ -3281,6 +3310,7 @@ export function createGatewayServer(options = {}) {
             msg.params?.name,
             msg.params?.arguments ?? {},
             principal,
+            request,
           );
           return { jsonrpc: '2.0', id: msg.id, result };
         }
@@ -3304,6 +3334,39 @@ export function createGatewayServer(options = {}) {
         error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
       };
     }
+  }
+
+  async function handleBatch(messages, principal, request) {
+    // 仅对纯点读大批次分域按需取下一项。实际调用仍逐条核对权限和当前发布。
+    const batchStarted = performance.now();
+    const deadline = batchStarted + (Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
+      ? config.upstreamTimeoutMs : DEFAULT_UPSTREAM_TIMEOUT_MS);
+    const dispatchAll = () => Promise.all(messages.map(m => handleJsonRpcMessage(m, principal, request)));
+    if (messages.length <= POINT_CONCURRENCY) return dispatchAll();
+    const groups = new Map();
+    for (const [i, msg] of messages.entries()) {
+      const route = compiledCache?.routes.get(msg?.params?.name);
+      if (msg?.method !== 'tools/call' || route?.kind !== 'get_object' || msg.params.arguments?.followLinks?.length) {
+        return dispatchAll();
+      }
+      if (!groups.has(route.ontKey)) groups.set(route.ontKey, []);
+      groups.get(route.ontKey).push(i);
+    }
+    const results = new Array(messages.length);
+    const workers = [];
+    for (const [pointDomain, indices] of groups) {
+      const context = { ...request, pointDomain, batchStarted, deadline };
+      let next = 0;
+      const run = async () => {
+        while (!request.response.destroyed && next < indices.length) {
+          const i = indices[next++];
+          results[i] = await handleJsonRpcMessage(messages[i], principal, context);
+        }
+      };
+      for (let i = 0; i < Math.min(POINT_CONCURRENCY, indices.length); i++) workers.push(run());
+    }
+    await Promise.all(workers);
+    return results;
   }
 
   const server = createServer({ noDelay: true, keepAlive: true }, async (req, res) => {
@@ -3448,6 +3511,15 @@ export function createGatewayServer(options = {}) {
         return;
       }
       const principal = auth.principal;
+      const request = {
+        response: res,
+        reauthorize() {
+          const current = inspectAuth(req, { requiredMode: routeMode });
+          if (current.status !== 'authenticated' || !isDeepStrictEqual(current.principal, principal)) {
+            throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Point read authorization changed');
+          }
+        },
+      };
 
       let rawBody;
       try {
@@ -3480,9 +3552,8 @@ export function createGatewayServer(options = {}) {
           });
           return;
         }
-        const results = (
-          await Promise.all(parsed.map(m => handleJsonRpcMessage(m, principal)))
-        ).filter(Boolean);
+        const results = (await handleBatch(parsed, principal, request)).filter(Boolean);
+        if (res.destroyed) return;
         if (results.length === 0) {
           res.writeHead(202);
           res.end();
@@ -3492,7 +3563,7 @@ export function createGatewayServer(options = {}) {
         return;
       }
 
-      const response = await handleJsonRpcMessage(parsed, principal);
+      const response = await handleJsonRpcMessage(parsed, principal, request);
       if (response === null) {
         res.writeHead(202);
         res.end();
