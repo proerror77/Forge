@@ -82,7 +82,7 @@ async function queryAllObjects(gatewayUrl, token, type, fetcher = fetch) {
         return { status: res.status };
       }
       return { status: res.status, data: await res.json() };
-    }, budget);
+    }, budget, gatewayUrl);
     if (status !== 200) throw new Error(`Query ${type} failed: HTTP ${status}`);
     if (!Array.isArray(data.items)) throw new Error(`Query ${type} returned no items array`);
     if (data.truncated === true) throw new Error(`Query ${type} truncated`);

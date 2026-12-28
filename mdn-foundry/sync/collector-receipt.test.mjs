@@ -138,14 +138,85 @@ test('仅公司本机的严格版本读回允许 11 秒延迟，采集前后各�
   }
   assert.equal(collections, 1);
   assert.deepEqual(timeout.mock.calls.map(c => c.arguments[0]), [35_000, 35_000, 10_000, 10_000, 10_000, 10_000]);
-  assert.equal(requests.length, 6);
-  for (const { url, opts } of requests.slice(0, 2)) {
+  assert.equal(requests.length, 2); // 其他域的预算已耗尽，不再发出请求。
+  for (const { url, opts } of requests) {
     assert.equal(url, local + '/health?strict=1');
     assert.deepEqual(Object.keys(opts).sort(), ['redirect', 'signal']);
     assert.equal(opts.redirect, 'error');
     assert.ok(opts.signal instanceof AbortSignal);
   }
   assert.notEqual(requests[0].opts.signal, requests[1].opts.signal);
+});
+
+test('公司严格核验重试 502 不重采，恢复后仍拒绝漂移、缺失及不可用并保留原文件', async t => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  const f = fixture(t);
+  f.install();
+  const snapshot = { complete: true, csv: 'id\na\n', rows: 1 };
+  writeFileSync(f.inputPath, snapshot.csv);
+  await collectVerifiedInput(f.home, 'organizations', () => snapshot, { publish: true });
+  const old = readFileSync(f.path);
+  const healthy = { status: 'ok', ontologyRelease: f.manifest.release };
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  for (const [after, code] of [
+    [healthy, null],
+    [{ ...healthy, ontologyRelease: 'b'.repeat(64) }, 'RELEASE_MISMATCH'],
+    [{ status: 'ok' }, 'RELEASE_CHECK_UNAVAILABLE'],
+    [null, 'RELEASE_CHECK_UNAVAILABLE'],
+  ]) {
+    const started = Date.now(), times = [], errors = [], signals = [];
+    const collect = t.mock.fn(() => snapshot);
+    const run = ({ release }) => withPinnedRelease('http://127.0.0.1:4780', release, collect, (url, opts) => {
+      assert.equal(url, 'http://127.0.0.1:4780/health?strict=1');
+      signals.push(opts.signal);
+      if (!collect.mock.callCount()) return Response.json(healthy);
+      times.push(Date.now() - started);
+      if (after && times.at(-1) >= 25_000) return Response.json(after);
+      const response = new Response('private', { status: 502 });
+      errors.push(response);
+      return response;
+    });
+    const result = collectVerifiedInput(f.home, 'organizations', run, { publish: !!code });
+    for (const delay of [400, 3_600, 8_000, 14_000]) {
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(delay);
+    }
+    if (code) await assert.rejects(result, err => companyFailureCode(err) === code);
+    else assert.equal((await result).rows, 1);
+    assert.deepEqual(times, [0, 400, 4_000, 12_000, 26_000]);
+    assert.notEqual(signals[0], signals[1]);
+    assert.ok(signals.slice(1).every(signal => signal === signals[1]));
+    assert.ok(errors.every(res => res.bodyUsed));
+    assert.equal(collect.mock.callCount(), 1);
+    assert.deepEqual(readFileSync(f.path), old);
+    assert.equal(readFileSync(f.inputPath, 'utf8'), snapshot.csv);
+  }
+});
+
+test('严格核验仅限公司本机 502，退避期间取消或到期后不再请求', async t => {
+  const { companyFailureCode } = await import('./verify-company-input.mjs');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  t.mock.method(performance, 'now', () => Date.now());
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+  const local = 'http://127.0.0.1:4780';
+  const collect = t.mock.fn();
+  for (const gateway of ['http://127.0.0.1:4781', 'http://localhost:4780', local + '/', gatewayUrl]) {
+    const fetcher = t.mock.fn(() => new Response(null, { status: 502 }));
+    await assert.rejects(withPinnedRelease(gateway, 'a', collect, fetcher), /读取不可用/);
+    assert.equal(fetcher.mock.callCount(), 1);
+  }
+  for (const abort of [false, true]) {
+    const fetcher = t.mock.fn(() => new Response(null, { status: 502 }));
+    const result = withPinnedRelease(local, 'a', collect, fetcher);
+    await new Promise(resolve => setImmediate(resolve));
+    if (abort) controller.abort();
+    else t.mock.timers.tick(35_000);
+    await assert.rejects(result, err => companyFailureCode(err) === 'RELEASE_CHECK_TIMEOUT');
+    assert.equal(fetcher.mock.callCount(), 1);
+  }
+  assert.equal(collect.mock.callCount(), 0);
 });
 
 test('严格读回区分超时、不可用和版本变化，失败不得重采或覆盖回执', async t => {
@@ -164,6 +235,7 @@ test('严格读回区分超时、不可用和版本变化，失败不得重采�
     ['RELEASE_CHECK_TIMEOUT', () => { throw new DOMException('敏感信息', 'TimeoutError'); }],
     ['RELEASE_CHECK_TIMEOUT', () => ({ ok: true, json() { now += 35_000; return healthy; } })],
     ['RELEASE_CHECK_TIMEOUT', () => ({ ok: true, json() { timer.abort(); throw new Error('敏感信息'); } })],
+    ['RELEASE_CHECK_UNAVAILABLE', () => new Response('敏感信息', { status: 403 })],
     ['RELEASE_CHECK_UNAVAILABLE', () => new Response('敏感信息', { status: 503 })],
     ['RELEASE_CHECK_UNAVAILABLE', () => { throw new TypeError('敏感信息'); }],
     ['RELEASE_CHECK_UNAVAILABLE', () => new Response('敏感信息')],
