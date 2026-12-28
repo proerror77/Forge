@@ -5,6 +5,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import timers from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
@@ -4217,21 +4218,29 @@ export async function readIntakeHealth(requestJson) {
   return data;
 }
 
-// 同一分页扫描共用截止时间，响应体读取超时与临时 HTTP 错误共享一次重试。
-export async function readIntakePage(read, budget) {
+// 同一分页扫描共用截止时间。只有从首次读取起连续 502 才延长退避，覆盖本机网关重启。
+const PAGE_RETRY_MS = [400, 3_600, 8_000, 14_000, 16_000];
+export async function readIntakePage(read, budget, gatewayUrl = undefined) {
+  let restarting = false;
   for (let attempt = 0; ; attempt++) {
     budget.throwIfAborted();
     const signal = AbortSignal.any([budget, AbortSignal.timeout(120_000)]);
     try {
       const result = await read(signal);
       signal.throwIfAborted();
-      if (attempt || ![408, 429, 500, 502, 503, 504].includes(result.status)) return result;
+      if (!attempt) restarting = gatewayUrl === DEFAULT_GATEWAY_URL && result.status === 502;
+      if (restarting) {
+        if (result.status !== 502 || attempt >= PAGE_RETRY_MS.length) return result;
+      } else if (attempt || ![408, 429, 500, 502, 503, 504].includes(result.status)) return result;
     } catch (error) {
       budget.throwIfAborted();
       // Node fetch may surface a body timeout as AbortError after receiving the headers.
       if (attempt || (error?.name !== 'TimeoutError' && signal.reason?.name !== 'TimeoutError')) throw error;
     }
-    await new Promise(resolve => setTimeout(resolve, 400));
+    await timers.setTimeout(PAGE_RETRY_MS[attempt], undefined, { signal: budget }).catch(error => {
+      budget.throwIfAborted();
+      throw error;
+    });
   }
 }
 
@@ -4262,7 +4271,7 @@ function createLoopbackGatewayClient(gatewayOrigin, token) {
   const health = () => readIntakeHealth(requestJson);
 
   function readGraph(path, body, budget = AbortSignal.timeout(270_000)) {
-    return readIntakePage(signal => requestJson(path, body, undefined, signal), budget);
+    return readIntakePage(signal => requestJson(path, body, undefined, signal), budget, gatewayOrigin);
   }
 
   async function queryAll(querySpec) {

@@ -171,6 +171,52 @@ test('读取遇到 5xx 允许一次重试，分页循环时保留上次快照', 
   await assert.rejects(readFile(join(outputDir, 'crm_organizations.csv')), { code: 'ENOENT' });
 });
 
+test('网关重启 38 秒只重读 Organization 当前页，持续 502 保留上次快照', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const outputDir = await mkdtemp(join(tmpdir(), 'mdn-restart-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const file = join(outputDir, 'crm_organizations.csv');
+  const local = 'http://127.0.0.1:4780';
+  for (const [gatewayUrl, recover] of [
+    [local, true], [local, false], ['http://127.0.0.1:4781', false], ['https://mock.invalid', false],
+  ]) {
+    await writeFile(file, 'prior');
+    const started = Date.now(), times = [], bodies = [];
+    let firstPages = 0;
+    const fetcher = async (url, { body }) => {
+      assert.ok(url.endsWith('/ontology/query'));
+      const { type, cursor } = JSON.parse(body).query;
+      if (type !== 'Organization') return Response.json({ items: [] });
+      if (!cursor) {
+        firstPages++;
+        return Response.json({ items: [live(type, 'org-acc_1')], nextCursor: 'next' });
+      }
+      assert.equal(cursor, 'next');
+      times.push(Date.now() - started);
+      if (recover && times.at(-1) >= 38_000) return Response.json({ items: [live(type, 'org-acc_2')] });
+      const response = new Response('unavailable', { status: 502 });
+      bodies.push(response);
+      return response;
+    };
+    const result = extractor.extractPipelineInputs({
+      token: 'synthetic', homeDir: outputDir, gatewayUrl, outputDir, fetcher, crmOnly: true, triggerPipelines: false,
+    });
+    const delays = gatewayUrl === local ? [400, 3_600, 8_000, 14_000, 16_000] : [400];
+    for (const delay of delays) {
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(delay);
+    }
+    if (recover) assert.equal((await result).files.crm_organizations.rows, 2);
+    else {
+      await assert.rejects(result, /Organization.*HTTP 502/);
+      assert.equal(await readFile(file, 'utf8'), 'prior');
+    }
+    assert.equal(firstPages, 1);
+    assert.deepEqual(times, gatewayUrl === local ? [0, 400, 4_000, 12_000, 26_000, 42_000] : [0, 400]);
+    assert.ok(bodies.every(res => res.bodyUsed));
+  }
+});
+
 test('通讯记录读取超时只重试一次，后续 503 不再重放', async t => {
   const limits = [];
   const original = AbortSignal.timeout.bind(AbortSignal);

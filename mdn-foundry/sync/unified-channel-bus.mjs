@@ -10,7 +10,7 @@
  *      personal/friend threads remain isolated in PersonalLife.
  */
 
-import { chmodSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -22,83 +22,124 @@ function sleepMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+// 保留已打开的文件描述符，避免把后来者替换的同名文件当作自己的锁。
+function removeIfUnchanged(lockPath, fd, expected) {
+  if (expected !== undefined && readFileSync(lockPath, 'utf8') !== expected) return false;
+  const original = fstatSync(fd);
+  const current = statSync(lockPath, { throwIfNoEntry: false });
+  if (current?.dev !== original.dev || current.ino !== original.ino) return false;
+  unlinkSync(lockPath);
+  return true;
+}
+
+function confirmedDead(pid) {
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (err) {
-    return err?.code === 'EPERM';
+    return err?.code === 'ESRCH';
   }
 }
 
-function tryClearStaleLock(lockPath, staleMs) {
-  try {
-    const raw = readFileSync(lockPath, 'utf8');
-    const info = JSON.parse(raw);
-    const ageMs = Date.now() - Number(info?.acquiredAtMs || 0);
-    if (ageMs > staleMs || (info?.pid && !isPidAlive(Number(info.pid)))) {
-      unlinkSync(lockPath);
-      return true;
-    }
-  } catch {
+// 仅回收旧锁时竞争同一 inode 的资格。符号链接原子记录 PID，不留空标记窗口。
+// 回收者中断时，后继者竞争下一位置，不能直接拔掉前一个标记再抢占。
+function recoverStale(lockPath, fd, raw, pid, staleMs) {
+  const { dev, ino } = fstatSync(fd);
+  const abandoned = [];
+  for (;;) {
+    const claim = `${lockPath}.reap-${dev}-${ino}-${abandoned.length}`;
     try {
-      const st = statSync(lockPath);
-      if (Date.now() - st.mtimeMs > staleMs) {
-        unlinkSync(lockPath);
-        return true;
-      }
-    } catch {
-      return false;
+      symlinkSync(String(process.pid), claim);
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      const reaper = Number(readlinkSync(claim));
+      if (!Number.isInteger(reaper) || reaper <= 0 || !confirmedDead(reaper)) return false;
+      abandoned.push(claim);
+      continue;
+    }
+    try {
+      if (pid ? !confirmedDead(pid) : Date.now() - fstatSync(fd).mtimeMs <= staleMs) return false;
+      if (!removeIfUnchanged(lockPath, fd, raw)) return false;
+      for (const previous of abandoned) unlinkSync(previous);
+      return true;
+    } finally {
+      unlinkSync(claim);
     }
   }
-  return false;
+}
+
+function inspectHolder(lockPath, staleMs) {
+  let fd;
+  try {
+    fd = openSync(lockPath, 'r');
+    const raw = readFileSync(fd, 'utf8');
+    let info;
+    try { info = JSON.parse(raw); } catch { /* 新锁可能还未写完 */ }
+    const pid = Number(info?.pid);
+    if (Number.isInteger(pid) && pid > 0) {
+      if (!confirmedDead(pid)) return { owner: info.owner };
+      return { cleared: recoverStale(lockPath, fd, raw, pid, staleMs) };
+    }
+    if (Date.now() - fstatSync(fd).mtimeMs > staleMs) {
+      return { cleared: recoverStale(lockPath, fd, raw, null, staleMs) };
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+    // 创建失败后原持有者已释放，沿用当前预算重试。悬空链接仍须退避。
+    return { cleared: !lstatSync(lockPath, { throwIfNoEntry: false })?.isSymbolicLink() };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 export async function withChannelBusLock(ownerLabel, fn, options = {}) {
   const lockPath = options.lockPath || DEFAULT_BUS_LOCK_PATH;
-  const timeoutMs = Number(options.timeoutMs ?? 120_000);
   const staleMs = Number(options.staleMs ?? 600_000);
   mkdirSync(dirname(lockPath), { recursive: true });
 
-  const deadline = Date.now() + timeoutMs;
-  let acquired = false;
-  while (Date.now() < deadline) {
+  const start = performance.now();
+  let timeoutMs = Number(options.timeoutMs ?? 120_000);
+  let delayMs = 350;
+  while (performance.now() - start < timeoutMs) {
+    let fd;
     try {
-      const fd = openSync(lockPath, 'wx', 0o600);
-      writeFileSync(
-        fd,
-        JSON.stringify({
-          pid: process.pid,
-          owner: String(ownerLabel || 'unknown'),
-          acquiredAt: new Date().toISOString(),
-          acquiredAtMs: Date.now(),
-        }),
-        'utf8',
-      );
-      closeSync(fd);
-      acquired = true;
-      break;
+      fd = openSync(lockPath, 'wx', 0o600);
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      tryClearStaleLock(lockPath, staleMs);
-      await sleepMs(350);
+      const holder = inspectHolder(lockPath, staleMs);
+      if (holder?.cleared) continue;
+      if (options.timeoutMs == null && ownerLabel === 'personal-life-wechat-window') {
+        timeoutMs = holder?.owner === 'mdn-company-comm-intake' ? 300_000 : 120_000;
+      }
+      const remaining = timeoutMs - (performance.now() - start);
+      if (remaining <= 0) break;
+      await sleepMs(Math.min(delayMs, remaining));
+      delayMs = Math.min(delayMs * 2, 5000);
+      continue;
     }
-  }
 
-  if (!acquired) {
-    throw new Error(`Channel bus lock timed out after ${timeoutMs}ms (${lockPath})`);
-  }
-
-  try {
-    return await fn();
-  } finally {
+    let written;
     try {
-      unlinkSync(lockPath);
-    } catch {
-      // ignore if already removed
+      const raw = JSON.stringify({
+        pid: process.pid,
+        owner: String(ownerLabel || 'unknown'),
+        acquiredAt: new Date().toISOString(),
+        acquiredAtMs: Date.now(),
+      });
+      writeFileSync(fd, raw, 'utf8');
+      written = raw;
+      return await fn();
+    } finally {
+      try {
+        removeIfUnchanged(lockPath, fd, written);
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      } finally {
+        closeSync(fd);
+      }
     }
   }
+  throw new Error(`Channel bus lock timed out after ${timeoutMs}ms (${lockPath})`);
 }
 
 // 老缓存只有样本，无法还原未记录的会话数。

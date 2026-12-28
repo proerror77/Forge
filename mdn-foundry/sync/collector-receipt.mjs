@@ -2,6 +2,7 @@
 import { createHash, createPrivateKey, createPublicKey, randomUUID, sign, verify } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import timers from 'node:timers/promises';
 
 const sources = {
   organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
@@ -164,13 +165,24 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
 }
 
 export async function checkPinnedRelease(gateway, release, fetcher = fetch) {
-  const timeoutMs = gateway === 'http://127.0.0.1:4780' ? 35_000 : 10_000;
+  const localCompany = gateway === 'http://127.0.0.1:4780';
+  const timeoutMs = localCompany ? 35_000 : 10_000;
+  const backoff = localCompany ? [400, 3_600, 8_000, 14_000] : [];
   const deadline = performance.now() + timeoutMs;
   const signal = AbortSignal.timeout(timeoutMs);
   let data, timedOut = false;
   try {
-    const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal });
-    if (res.ok) data = await res.json();
+    // 仅重读本机公司网关的 502，所有尝试与退避共用本次核验的时限。
+    for (let attempt = 0; !signal.aborted && performance.now() < deadline; attempt++) {
+      const res = await fetcher(gateway + '/health?strict=1', { redirect: 'error', signal });
+      if (res.ok) {
+        data = await res.json();
+        break;
+      }
+      res.body?.cancel().catch(() => {});
+      if (res.status !== 502 || attempt >= backoff.length || performance.now() >= deadline) break;
+      await timers.setTimeout(backoff[attempt], undefined, { signal });
+    }
   } catch (err) {
     timedOut = err?.name === 'TimeoutError';
   }
