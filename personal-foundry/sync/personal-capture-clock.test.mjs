@@ -215,7 +215,7 @@ for (const phase of ['首次读取', '提交前复核']) {
       assert.equal(f.calls.filter(name => name === 'list_pipeline_builds').length, phase === '首次读取' ? 1 : 2);
       assert.equal(f.calls.filter(name => name === 'run_pipeline').length, 1);
       assert.deepEqual(f.calls.slice(-4), ['capture_input_snapshot', 'run_pipeline', 'index_status', 'get_pipeline_build']);
-      assert.equal(f.downstream.length, 5);
+      assert.deepEqual(f.downstream, ['Matter', 'MatchActiveEventsAndCommitments', 'ListPeopleAndRelationships', 'Task']);
     }
   });
 }
@@ -310,7 +310,7 @@ test('拒绝多输入、重复旧键、非最新投影和超限历史，故障�
     change(f);
     assert.equal((await f.run()).reusedClockRows, 0, String(change));
     assert.equal(readFileSync(f.path, 'utf8'), personalRowsCsv(f.rows));
-    assert.equal(f.downstream.length, 5);
+    assert.deepEqual(f.downstream, ['Matter', 'MatchActiveEventsAndCommitments', 'ListPeopleAndRelationships', 'Task']);
   }
 });
 

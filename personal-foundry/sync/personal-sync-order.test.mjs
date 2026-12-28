@@ -39,29 +39,31 @@ function fixture({ apply = true, failAt } = {}) {
 
 const persisted = ['persisted:contactIdentities', 'persisted:interactions', 'persisted:evidences'];
 
-test('portfolio timeout leaves filtered source rows persisted and stops the remaining sync', async () => {
-  const { calls, options, pipelineRows } = fixture({ failAt: 'GetActiveMattersPortfolio' });
+test('事项读取超时保留已落账行并阻止其他同步步骤', async () => {
+  const { calls, options, pipelineRows } = fixture({ failAt: 'Matter' });
   await assert.rejects(preparePersonalSync(options), /gateway timeout/);
-  assert.deepEqual(calls, [...persisted, 'GetActiveMattersPortfolio']);
+  assert.deepEqual(calls, [...persisted, 'Matter']);
   assert.deepEqual(pipelineRows.interactions, [{ id: 'wx' }]);
   assert.deepEqual(pipelineRows.evidences, [{ id: 'evidence' }]);
 });
 
-test('dry run never persists, and the portfolio finishes before other scans', async () => {
+test('预演不写入，先完整读取事项再开始其他扫描', async () => {
   const { calls, options, pipelineRows } = fixture({ apply: false });
   const result = await preparePersonalSync(options);
   assert.equal(result.pipelineIngestion, undefined);
   assert.equal(calls.some(call => call.startsWith('persisted:')), false);
   assert.equal(pipelineRows.interactions.length, 2);
-  assert.deepEqual(calls.slice(0, 2), ['GetActiveMattersPortfolio', 'done:GetActiveMattersPortfolio']);
-  assert.ok(calls.includes('Task') && calls.includes('Matter'));
+  assert.deepEqual(calls.slice(0, 2), ['Matter', 'done:Matter']);
+  assert.deepEqual(calls.filter(name => !name.startsWith('done:')), [
+    'Matter', 'MatchActiveEventsAndCommitments', 'ListPeopleAndRelationships', 'Task',
+  ]);
 });
 
-test('apply retains all pipeline receipts and refuses incomplete closed-item scans', async () => {
+test('保留三条管线回执，拒绝不完整的关闭事项与任务扫描', async () => {
   const { calls, options } = fixture();
   const { pipelineIngestion } = await preparePersonalSync(options);
   assert.deepEqual(Object.keys(pipelineIngestion), ['contactIdentities', 'interactions', 'evidences']);
-  assert.deepEqual(calls.slice(0, 5), [...persisted, 'GetActiveMattersPortfolio', 'done:GetActiveMattersPortfolio']);
+  assert.deepEqual(calls.slice(0, 5), [...persisted, 'Matter', 'done:Matter']);
   for (const failAt of ['Matter', 'Task']) {
     await assert.rejects(preparePersonalSync(fixture({ failAt }).options), /gateway timeout/);
   }
