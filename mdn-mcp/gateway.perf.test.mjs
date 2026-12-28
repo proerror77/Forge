@@ -728,6 +728,175 @@ async function callBatch(h, calls, token = h.OPERATOR_TOKEN) {
   return JSON.parse(res.bodyBuffer.toString('utf8'));
 }
 
+test('静态身份随配置轮换、撤销与权限变更立即更新，重复值沿用最后一条', async t => {
+  const h = await createPerfHarness(t);
+  const authenticate = token => h.gw.authenticateRequest({ headers: { authorization: `Bearer ${token}` } });
+  const save = tokens => writeFileSync(h.gw.config.tokensFile, JSON.stringify({ tokens }));
+  assert.equal(authenticate(h.OPERATOR_TOKEN).role, 'operator');
+  const profiles = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [
+    `agent-${i}`, { token: `test-profile-${i}`, role: 'viewer', ontologies: ['company'] },
+  ]));
+  save({ ...profiles, operator: h.OPERATOR_TOKEN, last: { token: ` ${h.OPERATOR_TOKEN} `, role: 'viewer', ontologies: ['personal'] } });
+  for (const i of [0, 2453, 4999]) assert.equal(authenticate(`test-profile-${i}`).alias, `agent-${i}`);
+  const restricted = authenticate(h.OPERATOR_TOKEN);
+  assert.equal(restricted.role, 'viewer');
+  assert.deepEqual(restricted.ontologies, ['personal']);
+  assert.equal(authenticate(h.VIEWER_TOKEN), null);
+  save({ operator: h.OPERATOR_TOKEN, invalid: { token: h.OPERATOR_TOKEN, role: 'invalid' } });
+  assert.equal(authenticate(h.OPERATOR_TOKEN), null);
+  save({ operator: h.REVIEWER_TOKEN });
+  assert.equal(authenticate(h.OPERATOR_TOKEN), null);
+  assert.equal(authenticate(h.REVIEWER_TOKEN).role, 'operator');
+  writeFileSync(h.gw.config.tokensFile, '{');
+  assert.equal(authenticate(h.REVIEWER_TOKEN), null);
+});
+
+const point = ['company_get_object', { objectType: 'Organization', id: 'o' }];
+const personalPoint = ['personal_get_object', { objectType: 'Person', id: 'p' }];
+
+test('千条点读按需启动，保持顺序、逐条权限与通知语义', async t => {
+  const h = await createPerfHarness(t);
+  let active = 0, peak = 0;
+  h.companyMock.state.onMcp = async () => {
+    peak = Math.max(peak, ++active);
+    await sleep(2);
+    active--;
+  };
+  const messages = Array.from({ length: 1000 }, (_, id) => ({
+    jsonrpc: '2.0', id, method: 'tools/call', params: { name: point[0], arguments: { ...point[1], id: String(id) } },
+  }));
+  delete messages[1].id;
+  messages[2].params = { name: personalPoint[0], arguments: personalPoint[1] };
+  const response = await rawHttpRequest(h.info.mcpUrl, {
+    method: 'POST', headers: { authorization: `Bearer ${h.VIEWER_TOKEN}` }, body: JSON.stringify(messages),
+  });
+  const rows = JSON.parse(response.bodyBuffer);
+  assert.equal(response.status, 200);
+  assert.deepEqual(rows.map(r => r.id), messages.filter(m => m.id !== undefined).map(m => m.id));
+  assert.equal(rows[1].result.structuredContent.status, 403);
+  assert.ok(rows.every(r => r.id === 2 || r.result.structuredContent.caller === 'pa-perf-viewer'));
+  assert.equal(h.personalMock.state.mcpRequests.length, 0);
+  assert.equal(h.companyMock.state.mcpRequests.length, 998);
+  assert.equal(peak, 8);
+});
+
+test('批次执行中目录切换时拒绝将剩余点读改为动作', async t => {
+  const h = await createPerfHarness(t);
+  const routes = h.gw.getCompiledCatalog().routes;
+  const state = h.companyMock.state;
+  state.onMcp = async () => {
+    if (state.mcpRequests.length === 1) routes.set(point[0], routes.get('company_RegisterProject'));
+  };
+  const rows = await callBatch(h, Array(12).fill(point));
+  assert.equal(state.mcpRequests.length, 8);
+  assert.ok(rows.slice(8).every(r => r.result.structuredContent.status === 403));
+});
+
+test('首波派发后撤销身份或收窄范围，未派发与排队中的点读均重新核对权限', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
+  const original = readFileSync(h.gw.config.tokensFile, 'utf8');
+  const state = h.companyMock.state;
+  for (const queued of [false, true]) {
+    writeFileSync(h.gw.config.tokensFile, original);
+    state.mcpRequests.length = 0;
+    state.onMcp = async () => {
+      if (state.mcpRequests.length !== 1) return;
+      const config = JSON.parse(original);
+      if (queued) config.tokens.viewer.ontologies = [];
+      else delete config.tokens.viewer;
+      writeFileSync(h.gw.config.tokensFile, JSON.stringify(config));
+    };
+    const calls = Array(12).fill(point);
+    // 混合批次直接入队，第 9 至 12 条需在取得名额后重新核对。
+    if (queued) calls.push(['mdn_whoami', {}]);
+    const rows = await callBatch(h, calls, h.VIEWER_TOKEN);
+    assert.equal(state.mcpRequests.length, 8);
+    assert.ok(rows.slice(0, 8).every(r => r.result.structuredContent.caller === 'pa-perf-viewer'));
+    assert.ok(rows.slice(8, 12).every(r => r.result.isError && r.result.structuredContent.status === 403));
+  }
+  assert.equal(audit.filter(a => !a.allowed && a.isError).length, 8);
+  assert.ok(!JSON.stringify(audit).includes(h.VIEWER_TOKEN));
+});
+
+test('慢点读大批次共享上游超时，到期后不再派发且计入等待时间', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { upstreamTimeoutMs: 200, auditLogger: entry => audit.push(entry) });
+  const state = h.companyMock.state;
+  state.onMcp = () => sleep(350);
+  const rows = await callBatch(h, Array(100).fill(point));
+  assert.equal(state.mcpRequests.length, 8);
+  assert.equal(rows.length, 100);
+  assert.ok(rows.slice(0, 8).every(r => r.error?.message.includes('timed out')));
+  assert.ok(rows.slice(8).every(r => r.result?.structuredContent.code === 'ONTOLOGY_READ_BUSY'));
+  const expired = audit.filter(a => a.overloaded);
+  assert.equal(expired.length, 92);
+  assert.ok(expired.every(a => a.queueWaitMs >= 190 && a.durationMs >= a.queueWaitMs));
+  state.onMcp = null;
+  assert.equal((await callBatch(h, [point]))[0].result.structuredContent.upstream, 'company');
+});
+
+test('点读满载时保留其他域、重查询、写入和健康探针，释放后恢复', { timeout: 10000 }, async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: row => audit.push(row) });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let reads = 0;
+  h.companyMock.state.onMcp = async ({ name }) => {
+    if (name !== 'ontology_read_object') return;
+    if (++reads === 8) entered.resolve();
+    await release.promise;
+  };
+  const query = ['company_query_objects', { objectType: 'Organization' }];
+  const mixed = callBatch(h, [...Array(73).fill(point), query]);
+  try {
+    await entered.promise;
+    const [busy, personal, heavy, action] = await callBatch(h, [point, personalPoint, query, ['company_RegisterProject', {}]]);
+    assert.equal(busy.result.structuredContent.status, 429);
+    assert.equal(busy.result.structuredContent.retryable, true);
+    assert.equal(personal.result.structuredContent.upstream, 'personal');
+    assert.equal(heavy.result.structuredContent.upstream, 'company');
+    assert.equal(action.result.structuredContent.upstream, 'company');
+    assert.equal((await rawHttpRequest(h.info.healthUrl)).status, 200);
+    assert.equal(reads, 8);
+  } finally {
+    release.resolve();
+  }
+  const rows = await mixed;
+  assert.equal(rows[72].result.structuredContent.code, 'ONTOLOGY_READ_BUSY');
+  assert.equal(reads, 72);
+  assert.equal(audit.filter(a => a.overloaded && a.allowed && a.isError).length, 2);
+  assert.ok(audit.some(a => a.queueWaitMs > 0));
+  assert.equal((await callBatch(h, [point]))[0].result.structuredContent.upstream, 'company');
+});
+
+test('客户端断开后不继续派发大批次点读', { timeout: 10000 }, async t => {
+  const drained = Promise.withResolvers(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let finished = 0;
+  const h = await createPerfHarness(t, { auditLogger: () => { if (++finished === 8) drained.resolve(); } });
+  const { state } = h.companyMock;
+  state.onMcp = async () => {
+    if (state.mcpRequests.length === 8) entered.resolve();
+    await release.promise;
+  };
+  const closed = Promise.withResolvers();
+  h.gw.server.once('request', (_req, res) => res.once('close', closed.resolve));
+  const request = httpRequest(h.info.mcpUrl, { method: 'POST', headers: { authorization: `Bearer ${h.OPERATOR_TOKEN}` } });
+  request.on('error', () => {});
+  request.end(JSON.stringify(Array.from({ length: 100 }, (_, id) => ({
+    jsonrpc: '2.0', id, method: 'tools/call', params: { name: point[0], arguments: point[1] },
+  }))));
+  try {
+    await entered.promise;
+    request.destroy();
+    await closed.promise;
+  } finally {
+    release.resolve();
+  }
+  await drained.promise;
+  await callBatch(h, [point]);
+  assert.equal(state.mcpRequests.length, 9);
+});
+
 test('Concurrent RPC batches bound reads per ontology and preserve caller identity and link results', async t => {
   const audit = [];
   const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
