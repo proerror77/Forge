@@ -1640,11 +1640,16 @@ export function createGatewayServer(options = {}) {
     }
 
     const queue = HEAVY_READS.has(params.name) ||
-      (params.name === 'ontology_read_object' && auditCtx?.withLinks)
+      (params.name === 'ontology_read_object' && auditCtx?.linkDeadline)
       ? readQueues.get(up.key) : null;
     if (queue) await queue.acquire(auditCtx);
     let res;
     try {
+      if (params.name === 'ontology_read_object' && auditCtx?.linkDeadline) {
+        // Probe only after admission, before the object read. A cached or in-flight probe
+        // could belong to a different release window.
+        auditCtx.linkStart = await probeUpstreamHealth(up, auditCtx.linkDeadline);
+      }
       const timeoutMs = auditCtx?.linkDeadline
         ? auditCtx.linkDeadline - performance.now() : config.upstreamTimeoutMs;
       if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
@@ -1690,13 +1695,15 @@ export function createGatewayServer(options = {}) {
     return payload.result;
   }
 
-  async function probeUpstreamHealth(up) {
+  async function probeUpstreamHealth(up, deadline = undefined) {
+    const timeoutMs = Math.min(config.healthProbeTimeoutMs, (deadline ?? Infinity) - performance.now());
+    if (timeoutMs <= 0) return { ok: false };
     try {
       const res = await pooledHttpRequest(up.healthUrl, {
         method: 'GET',
         headers: { accept: 'application/json' },
-        timeoutMs: config.healthProbeTimeoutMs,
-        retryOnStaleSocket: true,
+        timeoutMs,
+        retryOnStaleSocket: deadline === undefined,
       });
       let body = null;
       try {
@@ -2444,7 +2451,6 @@ export function createGatewayServer(options = {}) {
     const args = isPlainObject(rawArgs) ? rawArgs : {};
     const auditCtx = {
       started: performance.now(), queueWaitMs: 0, overloaded: false, upstreamAliasUsed: null,
-      withLinks: Array.isArray(args.followLinks) && args.followLinks.length > 0,
     };
     const emitToolAudit = entry => writeToolAudit(auditCtx, entry);
     if (!principal || !VALID_ROLE_SET.has(principal.role)) {
@@ -2737,6 +2743,24 @@ export function createGatewayServer(options = {}) {
           });
           return res;
         }
+        const navigations = route.linksBySource.get(objectType) ?? [];
+        const names = Array.isArray(args.followLinks) ? args.followLinks.slice(0, 10) : [];
+        const links = [...new Set(names)].map(linkName => {
+          const matches = navigations.filter(link => link.apiName === linkName || link.end === linkName);
+          if (matches.length > 1 || (matches.length && navigations.filter(link => link.end === matches[0].end).length > 1)) {
+            return { linkName, error: { status: 400, error: `Ambiguous relationship ${objectType}.${linkName}` } };
+          }
+          const [navigation] = matches;
+          if (!navigation || !route.allowedObjectSet.has(navigation.targetType)) {
+            return { linkName, error: { status: 400, error: `Unknown or unavailable relationship ${objectType}.${linkName}` } };
+          }
+          return { linkName, navigation };
+        });
+        if (links.some(link => link.navigation)) {
+          // One budget for both release probes, the object and all of its relationships.
+          auditCtx.linkDeadline = Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
+            ? performance.now() + config.upstreamTimeoutMs : Infinity;
+        }
         const readArgs = { object: { type: objectType, id } };
         if (typeof args._scenarioId === 'string') readArgs.scenarioId = args._scenarioId;
         const objRes = await callUpstreamMcp(
@@ -2746,7 +2770,7 @@ export function createGatewayServer(options = {}) {
           principal,
           auditCtx,
         );
-        if (objRes?.isError || !Array.isArray(args.followLinks) || args.followLinks.length === 0) {
+        if (objRes?.isError || !links.length) {
           emitToolAudit({
             principal,
             tool: name,
@@ -2759,21 +2783,11 @@ export function createGatewayServer(options = {}) {
           return objRes;
         }
 
-        // The catalog and navigation come from the same installation bundle.
-        // During a release switch, do not translate names using another release's ends.
-        const live = await fetchUpstreamHealth(up, { fresh: true });
-        const navigations = route.linksBySource.get(objectType) ?? [];
-        // Stop on admission failure instead of dispatching sibling reads after returning an error.
-        const follow = async linkName => {
-          const matches = navigations.filter(link => link.apiName === linkName || link.end === linkName);
-          if (matches.length > 1 || (matches.length && navigations.filter(link => link.end === matches[0].end).length > 1)) {
-            return [linkName, { error: { status: 400, error: `Ambiguous relationship ${objectType}.${linkName}` } }];
-          }
-          const [navigation] = matches;
-          if (!navigation || !route.allowedObjectSet.has(navigation.targetType)) {
-            return [linkName, { error: { status: 400, error: `Unknown or unavailable relationship ${objectType}.${linkName}` } }];
-          }
-          if (!live.ok || !route.definitionDigest || live.definitionDigest !== route.definitionDigest) {
+        const start = auditCtx.linkStart;
+        const canFollow = start?.ok && route.definitionDigest && start.definitionDigest === route.definitionDigest;
+        const follow = async ({ linkName, navigation, error }) => {
+          if (error) return [linkName, { error }];
+          if (!canFollow) {
             return [linkName, { error: { status: 503, error: 'Link schema does not match the active Ontology release' } }];
           }
           const followArgs = { object: { type: objectType, id }, link: navigation.end };
@@ -2795,26 +2809,27 @@ export function createGatewayServer(options = {}) {
           }
           return [linkName, items.filter(item => (item?.ref?.type ?? item?.type) === navigation.targetType)];
         };
-        // Serial traversal shares the original parallel fan-out's single timeout budget.
-        if (Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0) {
-          auditCtx.linkDeadline = performance.now() + config.upstreamTimeoutMs;
-        }
         const linkEntries = [];
-        for (const linkName of new Set(args.followLinks.slice(0, 10))) {
-          linkEntries.push(await follow(linkName));
-        }
-        const linksOut = Object.fromEntries(linkEntries);
-        const res = jsonTextResult({
-          object: parseUpstreamTextJson(objRes),
-          links: linksOut,
-        });
+        for (const link of links) linkEntries.push(await follow(link));
+        // Discard the entire traversal if either the definition or its active release changed.
+        // Older hosts may omit the release ID on both probes, but must still prove the digest.
+        const end = canFollow ? await probeUpstreamHealth(up, auditCtx.linkDeadline) : null;
+        const changed = canFollow && (!end.ok || start.releaseId !== end.releaseId ||
+          start.definitionDigest !== end.definitionDigest || performance.now() >= auditCtx.linkDeadline);
+        if (changed) invalidateUpstreamHealth(up.key);
+        const res = changed
+          ? jsonTextResult({
+              status: 503, code: 'ONTOLOGY_RELEASE_CHANGED', retryable: true,
+              error: 'Could not verify a single Ontology release for the object and its links. Retry later.',
+            }, true)
+          : jsonTextResult({ object: parseUpstreamTextJson(objRes), links: Object.fromEntries(linkEntries) });
         emitToolAudit({
           principal,
           tool: name,
           ontology: route.ontKey,
           upstreamAliasUsed: auditCtx.upstreamAliasUsed,
           allowed: true,
-          isError: false,
+          isError: Boolean(res.isError),
           args,
         });
         return res;

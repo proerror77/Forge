@@ -111,6 +111,7 @@ function rawHttpRequest(urlStr, { method = 'GET', headers = {}, body = null, age
 async function startInstrumentedUpstream(ontKey, { releaseId, definitionDigest }) {
   const state = {
     healthy: true,
+    release: { ontologyRelease: releaseId, definitionDigest },
     healthDelayMs: 0,
     mcpFailStatus: null,
     mcpRequests: [],
@@ -141,8 +142,7 @@ async function startInstrumentedUpstream(ontKey, { releaseId, definitionDigest }
         JSON.stringify({
           ok: true,
           status: 'ok',
-          ontologyRelease: releaseId,
-          definitionDigest,
+          ...state.release,
         }),
       );
       return;
@@ -830,4 +830,49 @@ test('Serial link traversal shares one upstream deadline and releases slots on t
   const query = ['company_query_objects', { objectType: 'Organization' }];
   const recovered = await callBatch(h, [query, query]);
   assert.ok(recovered.every(row => row.result?.structuredContent?.upstream === 'company'));
+});
+
+test('Object and link reads reject a release change even if the definition stays the same', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
+  const state = h.companyMock.state;
+  const original = state.release;
+  const read = async followLinks => {
+    const [row] = await callBatch(h, [
+      ['company_get_object', { objectType: 'Project', id: 'p', followLinks }],
+    ]);
+    return row.result;
+  };
+  await read([]);
+  const unknown = await read(['outOfScope']);
+  assert.equal(unknown.structuredContent.links.outOfScope.error.status, 400);
+  assert.equal(state.healthRequests.length, 0);
+
+  for (const [step, next] of [
+    ['ontology_read_object', { ...original, ontologyRelease: 'new-release' }],
+    ['ontology_follow_links', { ...original, definitionDigest: 'new-definition' }],
+    ['ontology_follow_links', { definitionDigest: original.definitionDigest, releaseId: 'new-release' }],
+    ['ontology_follow_links', { definitionDigest: original.definitionDigest }],
+  ]) {
+    state.release = original;
+    const before = state.healthRequests.length;
+    state.onMcp = async ({ name }) => {
+      if (name === step) state.release = next;
+    };
+    const result = await read(companyLinks);
+    assert.equal(state.healthRequests.length - before, 2);
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.status, 503);
+    assert.equal(result.structuredContent.retryable, true);
+    assert.equal(result.structuredContent.object, undefined);
+    assert.equal(result.structuredContent.links, undefined);
+    assert.equal(audit.at(-1).isError, true);
+    assert.equal(audit.at(-1).overloaded, false);
+  }
+
+  state.onMcp = null;
+  state.release = { definitionDigest: original.definitionDigest };
+  const legacy = await read(companyLinks);
+  assert.deepEqual(Object.keys(legacy.structuredContent.links), companyLinks);
+  assert.equal(h.personalMock.state.healthRequests.length, 0);
 });
