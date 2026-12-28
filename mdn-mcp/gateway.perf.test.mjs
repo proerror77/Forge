@@ -18,6 +18,8 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+const companyLinks = ['alpha', 'beta', 'gamma', 'delta'];
+
 function buildSyntheticOntologyFixture(ontKey, { version, releaseDigest }) {
   const scope = APP_SCOPES_DOC.ontologies[ontKey];
   const objectTypes = scope.allowedObjectTypes.map(apiName => ({
@@ -50,7 +52,9 @@ function buildSyntheticOntologyFixture(ontKey, { version, releaseDigest }) {
   const linkTypes =
     ontKey === 'personal'
       ? [{ apiName: 'MatterHasTask', from: 'Matter', to: 'Task' }]
-      : [{ apiName: 'ProjectCommitment', from: 'Project', to: 'Commitment' }];
+      : companyLinks.map(name => ({
+          apiName: name, from: { type: 'Project', name }, to: { type: 'Organization', name: 'owner' + name },
+        }));
 
   return {
     version,
@@ -107,6 +111,7 @@ function rawHttpRequest(urlStr, { method = 'GET', headers = {}, body = null, age
 async function startInstrumentedUpstream(ontKey, { releaseId, definitionDigest }) {
   const state = {
     healthy: true,
+    release: { ontologyRelease: releaseId, definitionDigest },
     healthDelayMs: 0,
     mcpFailStatus: null,
     mcpRequests: [],
@@ -137,8 +142,7 @@ async function startInstrumentedUpstream(ontKey, { releaseId, definitionDigest }
         JSON.stringify({
           ok: true,
           status: 'ok',
-          ontologyRelease: releaseId,
-          definitionDigest,
+          ...state.release,
         }),
       );
       return;
@@ -154,6 +158,7 @@ async function startInstrumentedUpstream(ontKey, { releaseId, definitionDigest }
         rpc: parsed,
       });
 
+      if (state.onMcp) await state.onMcp(parsed.params);
       if (state.mcpFailStatus) {
         res.writeHead(state.mcpFailStatus, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ error: 'Injected upstream failure' }));
@@ -708,4 +713,166 @@ test('Perf 5: native node:zlib gzip/brotli compression (>= 1024 B) and Vary: Acc
   console.log(
     `[perf-bench] tools/list compression: raw=${plainRes.bodyBuffer.length}B | gzip=${gzipRes.bodyBuffer.length}B (${((1 - gzipRes.bodyBuffer.length / plainRes.bodyBuffer.length) * 100).toFixed(1)}% saved) | br=${brRes.bodyBuffer.length}B (${((1 - brRes.bodyBuffer.length / plainRes.bodyBuffer.length) * 100).toFixed(1)}% saved)`,
   );
+});
+
+async function callBatch(h, calls, token = h.OPERATOR_TOKEN) {
+  const res = await rawHttpRequest(h.info.mcpUrl, {
+    method: 'POST',
+    agent: h.clientAgent,
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+    body: JSON.stringify(calls.map(([name, args], id) => ({
+      jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args },
+    }))),
+  });
+  assert.equal(res.status, 200);
+  return JSON.parse(res.bodyBuffer.toString('utf8'));
+}
+
+test('Concurrent RPC batches bound reads per ontology and preserve caller identity and link results', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
+  const links = companyLinks;
+  const state = h.companyMock.state;
+  let active = 0;
+  let peak = 0;
+  state.onMcp = async () => {
+    peak = Math.max(peak, ++active);
+    await sleep(20);
+    active--;
+  };
+  const calls = [
+    ['company_get_object', { objectType: 'Project', id: 'p', followLinks: [...links, links[0]] }],
+    ['company_query_objects', { objectType: 'Organization' }],
+    ['company_ListActiveOpportunities', {}],
+    ['company_ListActiveOpportunities', {}],
+  ];
+  const batches = await Promise.all([h.VIEWER_TOKEN, h.OPERATOR_TOKEN].map(token => callBatch(h, calls, token)));
+  assert.equal(peak, 2);
+  for (const [i, batch] of batches.entries()) {
+    const caller = i ? 'mdn-perf-operator' : 'pa-perf-viewer';
+    assert.deepEqual(Object.keys(batch[0].result.structuredContent.links), links);
+    assert.equal(batch[0].result.structuredContent.object.caller, caller);
+    for (const link of links) assert.equal(batch[0].result.structuredContent.links[link].length, 1);
+    for (const row of batch.slice(1)) assert.equal(row.result.structuredContent.caller, caller);
+    assert.equal(state.mcpRequests.filter(r => r.callerClientId === caller).length, 8);
+  }
+  assert.equal(audit.length, 8);
+  assert.ok(audit.some(a => a.queueWaitMs > 0));
+  assert.ok(audit.every(a => !a.overloaded && a.durationMs >= a.queueWaitMs));
+});
+
+test('A full or expired read queue fails explicitly without retrying or blocking other operations', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const state = h.companyMock.state;
+  let reads = 0;
+  state.onMcp = async ({ name }) => {
+    if (name !== 'query_ontology') return;
+    if (++reads === 2) entered.resolve();
+    await release.promise;
+  };
+  const query = ['company_query_objects', { objectType: 'Organization' }];
+  const batch = callBatch(h, Array(15).fill(query));
+  try {
+    await entered.promise;
+    const other = await callBatch(h, [
+      ['personal_ListEvents', {}],
+      ['company_get_object', { objectType: 'Organization', id: 'o' }],
+      ['company_RegisterProject', {}],
+    ]);
+    assert.ok(other.every(row => row.result?.structuredContent?.caller === 'mdn-perf-operator'));
+    assert.equal((await rawHttpRequest(h.info.healthUrl)).status, 200);
+    const [denied] = await callBatch(h, [['personal_ListEvents', {}]], h.VIEWER_TOKEN);
+    assert.equal(denied.result.structuredContent.status, 403);
+    const [busy] = await callBatch(h, [query]);
+    assert.equal(busy.result.structuredContent.status, 429);
+    assert.equal(reads, 2);
+    await sleep(2_050);
+  } finally {
+    release.resolve();
+  }
+  const results = await batch;
+  assert.equal(reads, 2);
+  for (const row of results.slice(2)) {
+    assert.equal(row.result.isError, true);
+    assert.equal(row.result.structuredContent.code, 'ONTOLOGY_READ_BUSY');
+    assert.equal(row.result.structuredContent.retryable, true);
+  }
+  const overloaded = audit.filter(a => a.overloaded);
+  assert.equal(overloaded.length, 14);
+  assert.equal(overloaded.filter(a => a.queueWaitMs === 0).length, 2);
+  assert.ok(overloaded.every(a => a.isError && a.allowed));
+  state.mcpFailStatus = 503;
+  const failures = await callBatch(h, [query, query, query]);
+  assert.ok(failures.every(row => row.error?.message.includes('HTTP 503')));
+  state.mcpFailStatus = null;
+  const recovered = await callBatch(h, [query, query, query]);
+  assert.ok(recovered.every(row => row.result?.structuredContent?.upstream === 'company'));
+  assert.equal(reads, 8);
+});
+
+test('Serial link traversal shares one upstream deadline and releases slots on transport timeout', async t => {
+  const h = await createPerfHarness(t, { upstreamTimeoutMs: 400 });
+  let followed = 0;
+  h.companyMock.state.onMcp = async ({ name }) => {
+    if (name === 'ontology_follow_links') {
+      followed++;
+      await sleep(170);
+    }
+  };
+  const [result] = await callBatch(h, [
+    ['company_get_object', { objectType: 'Project', id: 'p', followLinks: companyLinks }],
+  ]);
+  assert.match(result.error.message, /timed out/);
+  assert.ok(followed > 0 && followed < companyLinks.length);
+  const query = ['company_query_objects', { objectType: 'Organization' }];
+  const recovered = await callBatch(h, [query, query]);
+  assert.ok(recovered.every(row => row.result?.structuredContent?.upstream === 'company'));
+});
+
+test('Object and link reads reject a release change even if the definition stays the same', async t => {
+  const audit = [];
+  const h = await createPerfHarness(t, { auditLogger: entry => audit.push(entry) });
+  const state = h.companyMock.state;
+  const original = state.release;
+  const read = async followLinks => {
+    const [row] = await callBatch(h, [
+      ['company_get_object', { objectType: 'Project', id: 'p', followLinks }],
+    ]);
+    return row.result;
+  };
+  await read([]);
+  const unknown = await read(['outOfScope']);
+  assert.equal(unknown.structuredContent.links.outOfScope.error.status, 400);
+  assert.equal(state.healthRequests.length, 0);
+
+  for (const [step, next] of [
+    ['ontology_read_object', { ...original, ontologyRelease: 'new-release' }],
+    ['ontology_follow_links', { ...original, definitionDigest: 'new-definition' }],
+    ['ontology_follow_links', { definitionDigest: original.definitionDigest, releaseId: 'new-release' }],
+    ['ontology_follow_links', { definitionDigest: original.definitionDigest }],
+  ]) {
+    state.release = original;
+    const before = state.healthRequests.length;
+    state.onMcp = async ({ name }) => {
+      if (name === step) state.release = next;
+    };
+    const result = await read(companyLinks);
+    assert.equal(state.healthRequests.length - before, 2);
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.status, 503);
+    assert.equal(result.structuredContent.retryable, true);
+    assert.equal(result.structuredContent.object, undefined);
+    assert.equal(result.structuredContent.links, undefined);
+    assert.equal(audit.at(-1).isError, true);
+    assert.equal(audit.at(-1).overloaded, false);
+  }
+
+  state.onMcp = null;
+  state.release = { definitionDigest: original.definitionDigest };
+  const legacy = await read(companyLinks);
+  assert.deepEqual(Object.keys(legacy.structuredContent.links), companyLinks);
+  assert.equal(h.personalMock.state.healthRequests.length, 0);
 });
