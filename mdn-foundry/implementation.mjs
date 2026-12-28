@@ -3325,6 +3325,34 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
   };
 }
 
+async function opportunityOrganizations(objects, opportunities) {
+  // 旧引擎可能忽略 targetFields，保留原有的来源选择和读取方式。
+  if (objects.supportsFollowBatchTargetFields !== true || typeof objects.followBatch !== 'function') {
+    return batchFollow(objects, opportunities, 'organization');
+  }
+  if (!opportunities.length) return new Map();
+  const refs = dedupeRefs(opportunities.map(opp => opp.ref));
+  const result = await objects.followBatch(refs, 'organization', 'Opportunity', 'Opportunity', {
+    targetFields: ['name'],
+  });
+  const bySource = result?.bySource;
+  if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
+    throw new Error('商机组织关联结果不完整');
+  }
+  for (const { id } of refs) {
+    const targets = bySource.get(id);
+    if (!Array.isArray(targets)) throw new Error('商机组织关联缺少来源');
+    for (const org of targets) {
+      if (org?.ref?.type !== 'Organization' || typeof org.ref.id !== 'string' || !org.ref.id ||
+          !org.properties || typeof org.properties !== 'object' || Array.isArray(org.properties) ||
+          (org.properties.name != null && typeof org.properties.name !== 'string')) {
+        throw new Error('商机组织关联目标无效');
+      }
+    }
+  }
+  return bySource;
+}
+
 async function listActiveOpportunities({
   ownerPersonId,
   ownerName,
@@ -3350,7 +3378,7 @@ async function listActiveOpportunities({
   });
 
   const [orgsByOpp, ownersByOpp, contactsByOpp, referrersByOpp] = await allOrSerial([
-    () => batchFollow(objects, stageFiltered, 'organization'),
+    () => opportunityOrganizations(objects, stageFiltered),
     () => batchFollow(objects, stageFiltered, 'ownerPerson'),
     () => batchFollow(objects, stageFiltered, 'primaryContact'),
     () => batchFollow(objects, stageFiltered, 'referredByPerson').catch(() => new Map()),
