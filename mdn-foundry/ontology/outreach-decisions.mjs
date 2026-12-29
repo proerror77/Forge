@@ -63,12 +63,13 @@ export async function evaluateOutreachReply({ decision, observation }, { objects
   const t = row.properties;
   const [dispatch] = await objects.queryAll({
     type: 'ExternalDispatch', from: { object: thread, link: 'externalDispatches' }, where: { id: dispatchId },
-    select: ['id', 'status', 'operation', 'connector', 'sourceSystem', 'sourceId', 'governanceTier', 'confirmationState', 'updatedAt'],
+    select: ['id', 'status', 'operation', 'connector', 'sourceSystem', 'sourceId', 'governanceTier',
+      'confirmationState', 'updatedAt', 'externalResourceId'],
   });
   const d = dispatch?.properties;
   requireEvidence(dispatch?.ref.id === dispatchId && dispatch.revision === dispatchRevision &&
     isFollowUp(d, thread.id) && d.status === 'dispatched' && d.confirmationState === 'confirmed' &&
-    channelOf(d) === t.channel);
+    channelOf(d) === t.channel && present(d.externalResourceId));
   const [intake] = await objects.queryAll({
     type: 'CommunicationIntake', from: { object: thread, link: 'latestIntake' },
     select: ['id', 'channel', 'threadRef', 'peerFingerprint', 'direction', 'sourceSystem', 'sourceId',
@@ -78,7 +79,8 @@ export async function evaluateOutreachReply({ decision, observation }, { objects
   requireEvidence(intake?.ref.id === intakeId && intake.revision === intakeRevision &&
     i.direction === 'inbound' && i.confirmationState === 'confirmed' && i.channel === t.channel &&
     present(t.threadRef) && t.threadRef === i.threadRef && present(t.peerFingerprint) && t.peerFingerprint === i.peerFingerprint &&
-    i.sourceId === sourceId && i.sourceSystem === 'synthetic' && i.sourceId !== dispatchId);
+    i.sourceId === sourceId && i.sourceSystem === 'synthetic' && i.sourceId.trim() !== dispatchId.trim() &&
+    i.sourceId.trim() !== d.externalResourceId.trim());
   const sent = Date.parse(t.lastOutboundAt);
   const reply = Date.parse(i.occurredAt);
   requireEvidence(Date.parse(decision.approvedAt) <= Date.parse(d.updatedAt) && Date.parse(d.updatedAt) <= sent &&

@@ -22,12 +22,13 @@ function fixture() {
   const rows = {
     OutreachThread: { ref: thread, properties: { ...channel, lastOutboundAt: time(3), replyState: 'replied' } },
     ExternalDispatch: { ref: dispatch, revision: 3,
-      properties: { ...after, status: 'dispatched', confirmationState: 'confirmed', updatedAt: time(2) } },
+      properties: { ...after, status: 'dispatched', externalResourceId: 'outgoing', confirmationState: 'confirmed', updatedAt: time(2) } },
     CommunicationIntake: { ref: intake, revision: 1, properties: { ...channel, direction: 'inbound', occurredAt: time(4),
       sourceSystem: 'synthetic', sourceId: 'incoming', confirmationState: 'confirmed' } },
   };
   const objects = { async queryAll({ type, where, from, select }) {
     assert.equal(select.some(key => ['payloadJson', 'topicSummary', 'lastMessageSummary', 'dispatchReceipt'].includes(key)), false);
+    if (type === dispatch.type) assert.ok(select.includes('externalResourceId'));
     if (type === thread.type) assert.deepEqual(where, { id: thread.id });
     else assert.deepEqual(from, { object: thread, link: type === intake.type ? 'latestIntake' : 'externalDispatches' });
     return rows[type] ? [rows[type]] : [];
@@ -75,6 +76,18 @@ test('复核只回传已核对的同线程入站事实，不传正文或采信�
   f.observation.metrics.saleWon = true;
   const { sourceId, saleWon, ...references } = f.observation.metrics;
   assert.deepEqual(await evaluateOutreachReply(f, f), { ...references, channel: 'gmail', repliedAt: time(4) });
+});
+
+test('外发消息标识缺失或与入站同源不能确认独立回复', async () => {
+  for (const externalResourceId of ['incoming', ' incoming ', undefined, null, '', '  ']) {
+    const f = fixture();
+    f.rows.ExternalDispatch.properties.externalResourceId = externalResourceId;
+    await assert.rejects(evaluateOutreachReply(f, f), /未能核实/);
+  }
+  const f = fixture();
+  f.observation.metrics.sourceId = ' outgoing ';
+  f.rows.CommunicationIntake.properties.sourceId = ' outgoing ';
+  await assert.rejects(evaluateOutreachReply(f, f), /未能核实/);
 });
 
 test('只有线程状态、派发或其他渠道记录时不能确认，缺字段、版本过期和时间倒置也应拒绝', async () => {

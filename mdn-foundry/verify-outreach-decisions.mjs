@@ -130,7 +130,17 @@ try {
   await assert.rejects(loop.confirmOutcome(reviewer, model, confirmation), error => error.code === 'NOT_FOUND');
   await assert.rejects(loop.confirmOutcome(author, model, confirmation), /未能核实/);
   assert.equal((await graph.read(decision.ref)).properties.state, 'ready_for_review');
-  await graph.edit(observation, (await graph.read(observation)).revision, { metrics });
+  // 即使观测与入站记录完全一致，复用外发消息标识也不能算独立回复。
+  const setIntakeSource = async sourceId => {
+    await graph.edit(intake, (await graph.read(intake)).revision, { sourceId });
+    await graph.edit(observation, (await graph.read(observation)).revision, {
+      metrics: { ...metrics, sourceId, intakeRevision: (await graph.read(intake)).revision },
+    });
+  };
+  await setIntakeSource('synthetic-outbound');
+  await assert.rejects(loop.confirmOutcome(author, model, confirmation), /未能核实/);
+  assert.equal((await graph.read(decision.ref)).properties.state, 'ready_for_review');
+  await setIntakeSource(metrics.sourceId);
   const verified = await loop.confirmOutcome(author, model, confirmation);
   assert.equal(verified.properties.reviewer, reviewer.principal.owner);
   assert.equal(verified.properties.outcome.reviewer, author.principal.owner);
