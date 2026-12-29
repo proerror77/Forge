@@ -5074,7 +5074,7 @@ function resolveVaultRecipients(args = {}, homeDir) {
 }
 
 async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, subject, body, externalResourceId }, signal) {
-  if (!callbackMeta || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') return;
+  if (!callbackMeta?.dispatchId || process.env.MDN_EFFECT_CALLBACK_SKIP === '1') return;
   const gatewayUrl = (process.env.MDN_EFFECT_CALLBACK_URL || callbackMeta.gatewayUrl || '').replace(/\/+$/, '');
   const token = resolveCallbackOperatorToken(callbackMeta.homeDir);
   if (!gatewayUrl || !token) return;
@@ -5096,48 +5096,43 @@ async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, sub
 
     // 1. Inspect the dispatched ExternalDispatch and its linked Organization / Opportunity / source OutreachThread
     let existingThread = null;
-    let linkedOrgRef;
-    let linkedOppRef;
-    if (callbackMeta.dispatchId) {
-      const dRes = await gwPost('/ontology/query', {
-        query: { type: 'ExternalDispatch', where: { id: callbackMeta.dispatchId } },
-      });
-      const dispatchRow = dRes?.items?.[0];
-      if (dispatchRow) {
-        const srcId = String(dispatchRow.properties?.sourceId ?? '');
-        const threadSource = srcId && (dispatchRow.properties.sourceSystem === 'aip_outreach_followup' || srcId.startsWith('outreach-'));
-        if (threadSource && dispatchRow.properties.status === 'dispatched') {
-          // 仅在派发回执已落账且链接指向同一来源线程时，跳过重复同步。
-          const linked = await gwPost('/ontology/query', {
-            query: { type: 'OutreachThread', from: { object: dispatchRow.ref, link: 'outreachThread' }, select: ['id'] },
-          });
-          if (linked?.items?.some(item => item.ref.id === srcId)) return;
-        }
-        const [orgRes, oppRes] = await Promise.all([
-          gwPost('/ontology/query', { query: { type: 'Organization', from: { object: dispatchRow.ref, link: 'organization' } } }).catch(() => null),
-          gwPost('/ontology/query', { query: { type: 'Opportunity', from: { object: dispatchRow.ref, link: 'opportunity' } } }).catch(() => null),
-        ]);
-        if (orgRes?.items?.[0]?.ref) linkedOrgRef = orgRes.items[0].ref;
-        if (oppRes?.items?.[0]?.ref) linkedOppRef = oppRes.items[0].ref;
+    const dRes = await gwPost('/ontology/query', {
+      query: { type: 'ExternalDispatch', where: { id: callbackMeta.dispatchId } },
+    });
+    const dispatchRow = dRes?.items?.[0];
+    if (dRes?.items?.length !== 1 || dispatchRow?.properties?.status !== 'dispatched') return;
 
-        // Direct match if dispatch was staged by OutreachFollowUpProposalWorkflow (sourceId = thread.id)
-        if (threadSource) {
-          const tRes = await gwPost('/ontology/query', { query: { type: 'OutreachThread', where: { id: srcId } } });
-          if (tRes?.items?.[0]) existingThread = tRes.items[0];
-        }
-        // Fallback match: open OutreachThread linked to the same Organization on the same channel
-        if (!existingThread && linkedOrgRef) {
-          const tRes = await gwPost('/ontology/query', {
-            query: { type: 'OutreachThread', from: { object: linkedOrgRef, link: 'outreachThreads' } },
-          }).catch(() => null);
-          existingThread =
-            (tRes?.items ?? []).find(
-              t =>
-                t.properties.channel === channel &&
-                ['awaiting_reply', 'follow_up_due', 'follow_up_proposed', 'follow_up_sent'].includes(t.properties.replyState),
-            ) ?? null;
-        }
-      }
+    // 回执已关联的线程优先于来源及组织猜测。仅在确认没有关联时补录。
+    const linked = await gwPost('/ontology/query', {
+      query: { type: 'OutreachThread', from: { object: dispatchRow.ref, link: 'outreachThread' }, select: ['id'] },
+    });
+    if (linked?.items?.length !== 0) return;
+
+    const srcId = String(dispatchRow.properties.sourceId ?? '');
+    const threadSource = srcId && (dispatchRow.properties.sourceSystem === 'aip_outreach_followup' || srcId.startsWith('outreach-'));
+    const [orgRes, oppRes] = await Promise.all([
+      gwPost('/ontology/query', { query: { type: 'Organization', from: { object: dispatchRow.ref, link: 'organization' } } }).catch(() => null),
+      gwPost('/ontology/query', { query: { type: 'Opportunity', from: { object: dispatchRow.ref, link: 'opportunity' } } }).catch(() => null),
+    ]);
+    const linkedOrgRef = orgRes?.items?.[0]?.ref;
+    const linkedOppRef = oppRes?.items?.[0]?.ref;
+
+    // Direct match if dispatch was staged by OutreachFollowUpProposalWorkflow (sourceId = thread.id)
+    if (threadSource) {
+      const tRes = await gwPost('/ontology/query', { query: { type: 'OutreachThread', where: { id: srcId } } });
+      if (tRes?.items?.[0]) existingThread = tRes.items[0];
+    }
+    // Fallback match: open OutreachThread linked to the same Organization on the same channel
+    if (!existingThread && linkedOrgRef) {
+      const tRes = await gwPost('/ontology/query', {
+        query: { type: 'OutreachThread', from: { object: linkedOrgRef, link: 'outreachThreads' } },
+      }).catch(() => null);
+      existingThread =
+        (tRes?.items ?? []).find(
+          t =>
+            t.properties.channel === channel &&
+            ['awaiting_reply', 'follow_up_due', 'follow_up_proposed', 'follow_up_sent'].includes(t.properties.replyState),
+        ) ?? null;
     }
 
     // 2. If updating an existing OutreachThread, reuse its EXACT (channel, threadRef) and omit forceReplyState
@@ -5769,13 +5764,16 @@ async function reconcileOutreachThreadInGraph(graph, {
 
   const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
 
+  // 同一快照中的收发时间可能各自滞后。等值时保留原表示，避免时区差异被当成新消息。
+  const later = (previous, observed) =>
+    !previous || (observed && Date.parse(observed) > Date.parse(previous)) ? observed : previous;
   const priorOutbound = prior?.properties.lastOutboundAt;
-  const observedOutbound = lastOutboundAt || (direction === 'outbound' ? nowIso : priorOutbound);
-  const effOutbound = priorOutbound && Date.parse(observedOutbound) <= Date.parse(priorOutbound)
-    ? priorOutbound : observedOutbound;
-  const effInbound = lastInboundAt || (direction === 'inbound' ? nowIso : prior?.properties.lastInboundAt);
+  const priorInbound = prior?.properties.lastInboundAt;
+  const effOutbound = later(priorOutbound, lastOutboundAt || (direction === 'outbound' ? nowIso : undefined));
+  const effInbound = later(priorInbound, lastInboundAt || (direction === 'inbound' ? nowIso : undefined));
   const outMs = effOutbound ? Date.parse(effOutbound) : 0;
   const inMs = effInbound ? Date.parse(effInbound) : 0;
+  const newActivity = !prior || (inMs >= outMs ? effInbound !== priorInbound : effOutbound !== priorOutbound);
 
   let replyState = forceReplyState;
   let cadenceStage = prior?.properties.cadenceStage ?? 'initial';
@@ -5850,7 +5848,7 @@ async function reconcileOutreachThreadInGraph(graph, {
   const safeName = (name || `${peerLabel} · ${channel} · ${subject}`).slice(0, 500);
 
   const reconcileCrossChannelReplies = async () => {
-    if (inMs <= 0 || (!opportunity && !organization)) return;
+    if (inMs <= 0 || effInbound === priorInbound || (!opportunity && !organization)) return;
     const scopeThreads = opportunity
       ? await graph.follow(opportunity, 'outreachThreads').catch(() => [])
       : await graph.follow(organization, 'outreachThreads').catch(() => []);
@@ -5940,9 +5938,14 @@ async function reconcileOutreachThreadInGraph(graph, {
 
   const prevReplyState = prior.properties?.replyState ?? null;
   await graph.edit(threadObjRef, prior.revision, withUpdatedAt({
-    name: safeName,
-    peerLabel: String(peerLabel).slice(0, 200),
-    subject: String(subject).slice(0, 500),
+    ...(newActivity && {
+      name: safeName,
+      peerLabel: String(peerLabel).slice(0, 200),
+      subject: String(subject).slice(0, 500),
+      lastMessageSummary: lastMessageSummary ? String(lastMessageSummary).slice(0, 2000) : undefined,
+      targetRecipientHint: targetRecipientHint ? String(targetRecipientHint).slice(0, 500) : undefined,
+      occurredAt: later(prior.properties.occurredAt, nowIso),
+    }),
     direction: effDirection,
     replyState,
     cadenceStage,
@@ -5950,9 +5953,6 @@ async function reconcileOutreachThreadInGraph(graph, {
     ...(effInbound ? { lastInboundAt: effInbound } : {}),
     followUpAttemptCount: attempts,
     ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
-    ...(lastMessageSummary ? { lastMessageSummary: String(lastMessageSummary).slice(0, 2000) } : {}),
-    ...(targetRecipientHint ? { targetRecipientHint: String(targetRecipientHint).slice(0, 500) } : {}),
-    occurredAt: nowIso,
   }));
   if (organization) {
     await replaceSingleLink(graph, 'OutreachThreadOrganization', 'organization', threadObjRef, organization);
@@ -5960,7 +5960,7 @@ async function reconcileOutreachThreadInGraph(graph, {
   if (opportunity) {
     await replaceSingleLink(graph, 'OutreachThreadOpportunity', 'opportunity', threadObjRef, opportunity);
   }
-  if (latestIntake) {
+  if (latestIntake && newActivity) {
     await replaceSingleLink(graph, 'OutreachThreadLatestIntake', 'latestIntake', threadObjRef, latestIntake);
   }
   await reconcileCrossChannelReplies();

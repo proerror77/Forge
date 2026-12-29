@@ -119,6 +119,62 @@ test('已有提案只在更新的外发事实到达时计次，同一时间的�
   assert.equal(properties.followUpAttemptCount, 1);
 });
 
+test('双向旧快照和单向补录分别合并收发时间，历史活动不覆盖最新摘要或线索', async () => {
+  const current = { type: 'CommunicationIntake', id: 'current' };
+  const stale = { type: 'CommunicationIntake', id: 'stale' };
+  const { context, graph } = makeFakeContext({
+    objects: [owner, current, stale].map(ref => ({ ...ref, properties: {} })),
+  });
+  const upsert = fields => handlers.get('UpsertOutreachThread')({
+    ...outbound, ownerPerson: owner, direction: 'bidirectional', lastOutboundAt: newer, ...fields,
+  }, context);
+  const reply = '2026-12-27T00:00:00.000Z';
+  const sent = '2026-12-28T00:00:00.000Z';
+  const ref = await upsert({ lastInboundAt: reply, occurredAt: reply, lastMessageSummary: '最新回复', latestIntake: current });
+  for (const fields of [
+    { lastOutboundAt: '2026-12-21T00:00:00Z', lastInboundAt: '2026-12-22T00:00:00Z' },
+    { direction: 'inbound', lastOutboundAt: undefined, lastInboundAt: '2026-12-27T08:00:00+08:00' },
+    { direction: 'outbound', lastOutboundAt: older },
+  ]) {
+    await upsert({ ...fields, occurredAt: older, lastMessageSummary: '历史摘要', latestIntake: stale });
+    const { properties } = await graph.read(ref);
+    assert.equal(properties.replyState, 'replied');
+    assert.equal(properties.lastOutboundAt, newer);
+    assert.equal(properties.lastInboundAt, reply);
+    assert.equal(properties.occurredAt, reply);
+    assert.equal(properties.lastMessageSummary, '最新回复');
+    assert.deepEqual((await graph.follow(ref, 'latestIntake')).map(row => row.ref), [current]);
+  }
+  await upsert({ lastOutboundAt: sent, lastInboundAt: older, occurredAt: sent, lastMessageSummary: '新邮件' });
+  const { properties } = await graph.read(ref);
+  assert.equal(properties.replyState, 'awaiting_reply');
+  assert.equal(properties.lastInboundAt, reply);
+  assert.equal(properties.lastOutboundAt, sent);
+  assert.equal(properties.lastMessageSummary, '新邮件');
+  assert.equal(properties.occurredAt, sent);
+});
+
+test('单向补录能补齐历史收发事实，缺少消息时间的新回复使用其活动时间', async () => {
+  const { context, graph } = makeFakeContext({ objects: [{ ...owner, properties: {} }] });
+  const upsert = fields => handlers.get('UpsertOutreachThread')({
+    ...outbound, ownerPerson: owner, lastOutboundAt: undefined, ...fields,
+  }, context);
+  const ref = await upsert({ occurredAt: newer, lastMessageSummary: '已发出' });
+  await upsert({ direction: 'inbound', occurredAt: older, lastMessageSummary: '历史来信' });
+  const { properties } = await graph.read(ref);
+  assert.equal(properties.lastInboundAt, older);
+  assert.equal(properties.lastOutboundAt, newer);
+  assert.equal(properties.replyState, 'awaiting_reply');
+  assert.equal(properties.lastMessageSummary, '已发出');
+  const reply = '2026-12-27T00:00:00Z';
+  await upsert({ direction: 'inbound', occurredAt: reply, lastMessageSummary: '客户已回复' });
+  const after = (await graph.read(ref)).properties;
+  assert.equal(after.lastInboundAt, reply);
+  assert.equal(after.lastOutboundAt, newer);
+  assert.equal(after.replyState, 'replied');
+  assert.equal(after.lastMessageSummary, '客户已回复');
+});
+
 test('只读取关联线程的可见派发事实，按更新时间和 ID 稳定排序，不推断客户回复', async () => {
   const rows = [
     ['old', { operation: 'mail_send', updatedAt: older, confirmationState: 'confirmed' }],
@@ -158,7 +214,7 @@ test('只读取关联线程的可见派发事实，按更新时间和 ID 稳定�
   }
 });
 
-test('邮件同步核对派发状态及真实线程链接，已处理的回执无需再次 Upsert', async t => {
+function stubMail(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mdn-connector-stub-'));
   const env = process.env;
   t.after(() => {
@@ -167,6 +223,46 @@ test('邮件同步核对派发状态及真实线程链接，已处理的回执�
   });
   writeFileSync(join(dir, 'lark-cli'), '#!/bin/sh\necho \'{"ok":true,"data":{"message_id":"demo"}}\'\n', { mode: 0o700 });
   process.env = { ...env, PATH: dir, MDN_EFFECT_CALLBACK_TOKEN: 'local-stub', MDN_EFFECT_CALLBACK_SKIP: '0', MDN_EFFECT_CALLBACK_URL: 'http://127.0.0.1' };
+  return () => effects.get('FeishuConnectorEffect')({
+    operation: 'mail_send', args: { to: ['synthetic@example.invalid'], subject: '示例', body: '测试' },
+    callback: { homeDir: dir, dispatchId: dispatch.id },
+  }, { idempotencyKey: 'local' });
+}
+
+test('首次发信回执已建线程和关联时，无组织、非跟进来源的邮件同步也不重复创建', async t => {
+  const send = stubMail(t);
+  const { context, graph } = makeFakeContext({
+    objects: [
+      { ...dispatch, properties: { status: 'queued', operation: 'mail_send', connector: 'feishu_mail',
+        sourceId: 'proposal-demo', name: '邮件', targetSummary: '示例' } },
+      { ...owner, id: 'person-sonic', properties: {} },
+      { ...owner, properties: {} },
+    ],
+    links: [linked('ExternalDispatchOwner', owner)],
+  });
+  const actions = [];
+  const queries = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const { query, action, input } = JSON.parse(body);
+    if (query) {
+      queries.push(query.type);
+      return Response.json({ items: await graph.queryAll(query) });
+    }
+    actions.push(action);
+    await handlers.get(action)(input, context);
+    return Response.json({});
+  });
+  assert.equal(await send(), 'completed');
+  const [first] = await graph.follow(dispatch, 'outreachThread');
+  assert.equal(first.properties.threadRef, 'demo');
+  const rows = await graph.queryAll({ type: 'OutreachThread' });
+  assert.deepEqual(rows.map(row => row.properties.threadRef), ['demo']);
+  assert.deepEqual(actions, ['RecordExternalDispatchReceipt']);
+  assert.deepEqual(queries, ['ExternalDispatch', 'ExternalDispatch', 'OutreachThread']);
+});
+
+test('邮件同步核对派发状态及真实线程链接，已处理的回执无需再次 Upsert', async t => {
+  const send = stubMail(t);
   const actions = [];
   let linked;
   let status;
@@ -179,6 +275,7 @@ test('邮件同步核对派发状态及真实线程链接，已处理的回执�
       { ref: dispatch, revision: 2, properties: { ...source, status } },
     ] });
     if (query?.type === 'OutreachThread') {
+      if (linked === null && query.from) return new Response(null, { status: 503 });
       const found = !query.from || (linked && query.from.object.id === dispatch.id && query.from.link === 'outreachThread');
       return Response.json({ items: found ? [{ ref: { ...thread, id: source.sourceId }, properties: { ...outbound, replyState: state } }] : [] });
     }
@@ -189,17 +286,16 @@ test('邮件同步核对派发状态及真实线程链接，已处理的回执�
     [true, 'dispatched', 'follow_up_sent', false, { sourceSystem: 'aip_outreach_followup', sourceId: 'custom-id' }],
     [true, 'dispatched', 'replied', false],
     [false, 'dispatched', 'follow_up_proposed', true],
-    [true, 'queued', 'follow_up_proposed', true],
+    [true, 'queued', 'follow_up_proposed', false],
+    [false, 'failed', 'follow_up_proposed', false],
+    [null, 'dispatched', 'follow_up_proposed', false],
   ]) {
     actions.length = 0;
     source = origin ?? { sourceId: thread.id };
     linked = hasLink;
     status = dispatchState;
     state = replyState;
-    await effects.get('FeishuConnectorEffect')({
-      operation: 'mail_send', args: { to: ['synthetic@example.invalid'], subject: '示例', body: '测试' },
-      callback: { homeDir: dir, dispatchId: dispatch.id },
-    }, { idempotencyKey: 'local' });
+    await send();
     assert.deepEqual(actions, update ? ['RecordExternalDispatchReceipt', 'UpsertOutreachThread'] : ['RecordExternalDispatchReceipt']);
   }
 });
