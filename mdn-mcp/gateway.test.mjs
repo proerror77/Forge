@@ -121,6 +121,7 @@ function buildSyntheticOntologyFixture(ontKey, { version, releaseDigest }) {
 async function startMockUpstream(ontKey, { releaseId, definitionDigest }) {
   const mcpRequests = [];
   const healthRequests = [];
+  let onProbe;
 
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -128,6 +129,7 @@ async function startMockUpstream(ontKey, { releaseId, definitionDigest }) {
     const rawBody = Buffer.concat(chunks).toString('utf8');
 
     if (req.url === '/health' && req.method === 'GET') {
+      onProbe?.();
       healthRequests.push({
         method: req.method,
         url: req.url,
@@ -212,6 +214,8 @@ async function startMockUpstream(ontKey, { releaseId, definitionDigest }) {
     healthUrl: `http://127.0.0.1:${port}/health`,
     mcpRequests,
     healthRequests,
+    setProbe(callback) { onProbe = callback; },
+    setDigest(value) { definitionDigest = value; },
     reset() {
       mcpRequests.length = 0;
       healthRequests.length = 0;
@@ -666,6 +670,127 @@ test('Test 3: viewer token never escalates to upstream operator token; uses view
   assert.equal(misconfigPaRes.isError, true);
   assert.equal(misconfigPaRes.structuredContent?.status, 403);
   assert.equal(h.companyMock.mcpRequests.length, 3);
+});
+
+test('任务启动按身份提供对象、接口属性、有向路径与允许的动作绑定', async t => {
+  const op = 'mdn_mcp_orientation_operator_111111111111';
+  const limited = 'mdn_mcp_orientation_limited_2222222222222';
+  const viewer = 'mdn_mcp_orientation_viewer_33333333333333';
+  const catalogOnly = 'mdn_mcp_orientation_catalog_444444444444';
+  const h = await createTestHarness(t, {
+    gatewayTokens: {
+      operator: { token: op, role: 'operator', ontologies: ['company'] },
+      limited: { token: limited, role: 'operator', ontologies: ['company'], deniedTools: ['company_AdvanceOpportunityStage'] },
+      viewer: { token: viewer, role: 'viewer', ontologies: ['company'] },
+      catalogOnly: { token: catalogOnly, role: 'viewer', ontologies: ['company'], allowedTools: ['mdn_ontology_overview'] },
+    },
+    companyTokens: { operator: { token: 'synthetic-operator' } }, personalTokens: {},
+  });
+  const installed = JSON.parse(readFileSync(h.companyOntologyFile, 'utf8'));
+  const { document } = installed;
+  document.interfaceTypes = [{
+    apiName: 'Commercial', properties: { phase: {}, internal: {} },
+    links: { customer: {}, internalLink: {} }, actions: { advance: {}, hidden: {} },
+  }];
+  const opp = document.objectTypes.find(x => x.apiName === 'Opportunity');
+  opp.properties.internal = { renderHints: { visibility: 'hidden' } };
+  opp.interfaces = {
+    Commercial: {
+      properties: { phase: 'status', internal: 'internal' },
+      links: { customer: 'organization', internalLink: 'private' },
+      actions: { advance: { action: 'AdvanceOpportunityStage' }, hidden: { action: 'PrivateAction' } },
+    },
+  };
+  document.actionTypes.find(x => x.apiName === 'AdvanceOpportunityStage').objectParameters = {
+    opportunity: 'Opportunity', internal: 'ExternalSyncRecord',
+  };
+  installed.digest = 'updated-synthetic';
+  h.companyMock.setDigest(installed.digest);
+  writeFileSync(h.companyOntologyFile, JSON.stringify(installed));
+  const init = await h.rpc(op, 'initialize');
+  assert.match(init.instructions, /Start each task with mdn_ontology_overview/);
+  assert.match(init.instructions, /company_.*MDNCompany/);
+  assert.doesNotMatch(init.instructions, /personal_|PersonalLife/);
+  const list = await h.rpc(op, 'tools/list');
+  const action = list.tools.find(x => x.name === 'company_AdvanceOpportunityStage');
+  assert.match(action.description, /opportunity → Opportunity/);
+  assert.doesNotMatch(action.description, /ExternalSyncRecord/);
+  const overview = async (token, includePropertyDetails = true) =>
+    (await h.rpc(token, 'tools/call', { name: 'mdn_ontology_overview', arguments: { includePropertyDetails } }))
+      .structuredContent.ontologies.company;
+  const catalog = await overview(op);
+  assert.equal(catalog.definitionDigest, installed.digest);
+  const entry = (catalog, type) => catalog.objectTypes.find(x => x.apiName === type);
+  const item = entry(catalog, 'Opportunity');
+  assert.deepEqual(item.interfaces.Commercial, {
+    properties: { phase: 'status' }, links: { customer: 'organization' },
+    actions: { advance: 'company_AdvanceOpportunityStage' },
+  });
+  assert.ok(!item.properties.includes('internal'));
+  assert.deepEqual(item.paths.find(p => p.end === 'organization'), {
+    link: 'OpportunityOrganization', direction: 'out', end: 'organization', targetType: 'Organization',
+  });
+  const org = entry(catalog, 'Organization');
+  assert.equal(org.paths.find(p => p.end === 'opportunities').targetType, 'Opportunity');
+  assert.equal(org.paths.find(p => p.end === 'mergedInto').direction, 'in');
+  assert.doesNotMatch(JSON.stringify(catalog), /ExternalSyncRecord|EvidenceInternal|PrivateAction/);
+  for (const token of [limited, viewer]) {
+    const scoped = await overview(token);
+    assert.deepEqual(entry(scoped, 'Opportunity').interfaces.Commercial.actions, {});
+    assert.doesNotMatch(JSON.stringify(scoped), /AdvanceOpportunityStage/);
+  }
+  assert.deepEqual((await overview(catalogOnly)).objectTypes, []);
+  const compact = entry(await overview(op, false), 'Opportunity');
+  assert.deepEqual(Object.keys(compact).sort(), ['apiName', 'description']);
+  assert.equal(h.companyMock.mcpRequests.length, 0);
+  assert.equal(h.personalMock.healthRequests.length, 0);
+});
+
+test('直接写入前核实当前本体定义，拒绝缓存过期、未提供摘要和检查过程中路由漂移', async t => {
+  const token = 'mdn_mcp_probe_operator_777777777777777';
+  const h = await createTestHarness(t, {
+    gatewayTokens: { operator: { token, role: 'operator', ontologies: ['company'] } },
+    companyTokens: { operator: { token: 'synthetic-operator' } }, personalTokens: {},
+  });
+  const call = name => h.rpc(token, 'tools/call', { name, arguments: { note: 'synthetic' } });
+  const action = 'company_UpdateProjectDimensions';
+  await call('mdn_ontology_overview');
+  for (const digest of ['different-definition', null]) {
+    h.companyMock.setDigest(digest);
+    for (const name of [action, 'company_create_scenario']) {
+      const denied = await call(name);
+      assert.equal(denied.isError, true);
+      assert.equal(denied.structuredContent.code, 'ONTOLOGY_DEFINITION_UNAVAILABLE');
+      assert.equal(h.companyMock.mcpRequests.length, 0);
+    }
+  }
+  const installed = JSON.parse(readFileSync(h.companyOntologyFile, 'utf8'));
+  h.companyMock.setDigest(installed.digest);
+  h.companyMock.setProbe(() => {
+    writeFileSync(h.companyOntologyFile, JSON.stringify({ ...installed, digest: 'new-definition' }));
+  });
+  const stale = await call(action);
+  assert.equal(stale.structuredContent.code, 'FORBIDDEN_TOOL');
+  assert.equal(h.companyMock.mcpRequests.length, 0);
+  h.companyMock.setProbe(undefined);
+  h.companyMock.setDigest('new-definition');
+  assert.notEqual((await call(action)).isError, true);
+  assert.equal(h.companyMock.mcpRequests.length, 1);
+  assert.equal(h.companyMock.mcpRequests[0].rpc.params.name, 'apply_ontology_action');
+  const local = {
+    role: 'operator', alias: 'operator', clientId: 'local-test', ontologies: ['company'],
+    allowedTools: null, deniedTools: new Set(),
+  };
+  assert.notEqual((await h.gw.handleToolCall(action, {}, local)).isError, true);
+  assert.equal(h.companyMock.mcpRequests.length, 2);
+  h.companyMock.setProbe(() => {
+    const doc = JSON.parse(readFileSync(h.gatewayTokensFile, 'utf8'));
+    doc.tokens.operator.deniedTools = [action];
+    writeFileSync(h.gatewayTokensFile, JSON.stringify(doc));
+  });
+  assert.equal((await call(action)).structuredContent.code, 'FORBIDDEN_TOOL');
+  assert.equal(h.companyMock.mcpRequests.length, 2);
+  assert.equal(h.personalMock.healthRequests.length, 0);
 });
 
 test('catalog Link apiNames and relationship ends traverse the scoped source type', async t => {
@@ -1195,7 +1320,7 @@ test('Test 7: geo-bot (pa_geo_agent) end-to-end least-privilege OMCP + resident-
 
     if (urlObj.pathname === '/health' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, status: 'ok', ontologyRelease: 'rel-v080', definitionDigest: 'dig-v080' }));
+      res.end(JSON.stringify({ ok: true, status: 'ok', ontologyRelease: 'rel-v082', definitionDigest: 'dig-v082' }));
       return;
     }
 

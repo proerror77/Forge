@@ -1,6 +1,16 @@
 # MDN Ontology MCP Gateway (`mdn` — Palantir OMCP Architecture)
 
-遵循 **Palantir Ontology MCP (OMCP)** 架构设计的统一本机 MCP 网关（`http://127.0.0.1:4782/mcp`），将两套物理隔离的 Foundry Ontology（`MDNCompany 0.3.0` 与 `PersonalLife 1.0.0`）以**声明式 App Scope + 调用方身份传播 + 非提权上游凭据绑定**暴露给 **Hermes**、**Codex** 及最小权限 PA 客户端。
+遵循 **Palantir Ontology MCP (OMCP)** 架构设计的统一本机 MCP 网关（`http://127.0.0.1:4782/mcp`），将两套物理隔离的 Foundry Ontology（`MDNCompany` 与 `PersonalLife`）以**声明式 App Scope + 调用方身份传播 + 非提权上游凭据绑定**暴露给 **Hermes**、**Codex** 及最小权限 PA 客户端。
+
+## 每个任务先看本体
+
+初始化说明按调用身份列出可用域和安装版本。先调用 `mdn_ontology_overview` 并指定任务对应的域，核对 `definitionDigest` 和上游 `health.definitionDigest`。无目录权限时，只按 `tools/list` 给出的工具和绑定工作。缺少当前对象或必要依据时停止写入。
+
+- `objectTypes[].paths` 给出关系名、方向、目标类型和可直接用于 `get_object.followLinks` 的端名 `end`。例如从商机沿 `organization` 到组织，从组织沿 `opportunities` 返回商机。
+- `objectTypes[].interfaces` 列出本对象的接口属性、关系端和当前身份能使用的动作映射。跨类型 SQL 查询仍以 `sqlTool.interfaces` 为准。目录只含定义，行和属性值权限由上游在读取时检查。
+- `actionTools[].bindings` 和工具描述提示对象参数的目标类型。先读当前业务事实，再按具体工具的参数约束和审批要求执行。启用 `includePropertyDetails: false` 时省略属性、路径和接口明细。
+
+网关在每次派发业务动作或创建 Scenario 前，单独请求对应上游的健康信息，重新核对本地路由及上游凭据，HTTP 请求还会复核调用身份。不能确认活动定义与安装定义一致时返回 `503 ONTOLOGY_DEFINITION_UNAVAILABLE`，不派发写入。这个检查无需额外的对象查询或新的调用参数。发现和执行分属两次请求，网关无法证明外部模型读过返回值，也不能替代上游提交时的权限与版本校验。
 
 ## 核心安全与架构边界
 
