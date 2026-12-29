@@ -3366,7 +3366,7 @@ function opportunityOrganizations(objects, opportunities) {
   return followStoredField(objects, opportunities, 'organization', 'Organization', 'name', false);
 }
 
-// 仅用于需要一个已存储字符串字段的关联。权限和掩码由引擎判断，不补读隐藏值。
+// 只读取指定的已存储字符串字段。权限和掩码由引擎判断，不补读隐藏值。
 async function followStoredField(objects, items, link, targetType, field, strict = true) {
   if (objects.supportsFollowBatchTargetFields !== true || typeof objects.followBatch !== 'function') {
     return batchFollow(objects, items, link, strict);
@@ -3378,7 +3378,8 @@ async function followStoredField(objects, items, link, targetType, field, strict
   const sourceType = refs[0].type;
   const label = link === 'organization' ? '商机组织关联' : link;
   try {
-    const result = await objects.followBatch(refs, link, sourceType, sourceType, { targetFields: [field] });
+    const targetFields = Array.isArray(field) ? field : [field];
+    const result = await objects.followBatch(refs, link, sourceType, sourceType, { targetFields });
     const bySource = result?.bySource;
     if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
       throw new Error(`${label}结果不完整`);
@@ -3390,7 +3391,7 @@ async function followStoredField(objects, items, link, targetType, field, strict
       for (const item of targets) {
         if (item?.ref?.type !== targetType || typeof item.ref.id !== 'string' || !item.ref.id ||
             !item.properties || typeof item.properties !== 'object' || Array.isArray(item.properties) ||
-            (item.properties[field] != null && typeof item.properties[field] !== 'string')) {
+            targetFields.some(key => item.properties[key] != null && typeof item.properties[key] !== 'string')) {
           throw new Error(`${label}目标无效`);
         }
       }
@@ -3400,6 +3401,42 @@ async function followStoredField(objects, items, link, targetType, field, strict
   } catch (error) {
     stopFollows(group, error);
   }
+}
+
+// 只累计调用者确实可见的数字金额，不把隐藏或未定价金额按零元披露。
+function opportunityTotals(items) {
+  const totals = new Map();
+  for (const { amount, currency } of items) {
+    if (typeof amount !== 'number') continue;
+    const key = currency ?? 'UNSPECIFIED';
+    totals.set(key, (totals.get(key) ?? 0) + amount);
+  }
+  return [...totals].sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
+}
+
+function summarizeOpportunities(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const pipelineTrack = item.pipelineTrack ?? 'unknown';
+    const { confirmationState } = item;
+    const key = pipelineTrack + ':' + confirmationState;
+    if (!groups.has(key)) groups.set(key, { pipelineTrack, confirmationState, rows: [] });
+    groups.get(key).rows.push(item);
+  }
+  const byTrackAndConfirmation = [...groups].sort(([a], [b]) => a.localeCompare(b))
+    .map(([, { pipelineTrack, confirmationState, rows }]) => ({
+      pipelineTrack, confirmationState, count: rows.length, totalsByCurrency: opportunityTotals(rows),
+    }));
+  const sales = byTrackAndConfirmation.find(group =>
+    group.pipelineTrack === 'client_sales' && group.confirmationState === 'confirmed');
+  return {
+    count: items.length,
+    totalsByCurrency: opportunityTotals(items),
+    confirmedClientSales: { count: sales?.count ?? 0, totalsByCurrency: sales?.totalsByCurrency ?? [] },
+    byTrackAndConfirmation,
+    items,
+  };
 }
 
 async function listActiveOpportunities({
@@ -3433,7 +3470,6 @@ async function listActiveOpportunities({
     () => batchFollow(objects, stageFiltered, 'referredByPerson', true),
   ]);
 
-  const currencyTotals = new Map();
   const items = [];
   for (const opp of stageFiltered) {
     const org = orgsByOpp.get(opp.ref.id)?.[0] ?? null;
@@ -3444,10 +3480,6 @@ async function listActiveOpportunities({
     if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
     const amount = opp.properties.amount ?? null;
     const currency = opp.properties.currency ?? null;
-    if (typeof amount === 'number') {
-      const bucket = currency ?? 'UNSPECIFIED';
-      currencyTotals.set(bucket, (currencyTotals.get(bucket) ?? 0) + amount);
-    }
     items.push({
       id: opp.ref.id,
       ref: opp.ref,
@@ -3463,6 +3495,7 @@ async function listActiveOpportunities({
       referredByPersonRef: referredByPerson?.ref ?? null,
       referredByPersonName: referredByPerson?.properties.name ?? null,
       pipelineTrack: opp.properties.pipelineTrack ?? null,
+      confirmationState: opp.properties.confirmationState ?? 'unknown',
       opportunityType: opp.properties.opportunityType ?? null,
       amount,
       currency,
@@ -3475,10 +3508,7 @@ async function listActiveOpportunities({
     });
   }
   items.sort((a, b) => (b.amount ?? -1) - (a.amount ?? -1) || a.id.localeCompare(b.id));
-  const totalsByCurrency = [...currencyTotals.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
-  return { count: items.length, totalsByCurrency, items };
+  return summarizeOpportunities(items);
 }
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {
@@ -7296,6 +7326,14 @@ async function validatePostMeetingFollowThrough({ evidence }, { objects }) {
   };
 }
 
+// 旧评分曾同时推进 updatedAt。在时间戳完全重合时退回可核实的业务时间，
+// 不按近似时间窗口吞掉评分前后的真实编辑。关联证据在分析时单独计算。
+function opportunityBusinessTime(p) {
+  return Date.parse(p.updatedAt) === Date.parse(p.mlScoredAt)
+    ? p.recordedAt ?? p.occurredAt
+    : p.updatedAt ?? p.recordedAt ?? p.occurredAt;
+}
+
 async function analyzeCrmPipelineHygiene({
   asOfIso,
   leadStagnantDays = 30,
@@ -7307,11 +7345,15 @@ async function analyzeCrmPipelineHygiene({
     () => objects.queryAll({ type: 'Evidence' }),
   ]);
 
+  const [opportunitiesByEvidence, organizationsByOpp] = await allOrSerial([
+    () => followStoredField(objects, allEvs, 'opportunity', 'Opportunity', 'id'),
+    () => followStoredField(objects, opps, 'organization', 'Organization', ['name', 'orgRole']),
+  ]);
   const latestEvByOpp = new Map();
   for (const ev of allEvs) {
-    const [opp] = await objects.follow(ev.ref, 'opportunity').catch(() => []);
+    const [opp] = opportunitiesByEvidence.get(ev.ref.id);
     if (!opp) continue;
-    const ms = Date.parse(ev.properties.occurredAt || ev.properties.recordedAt || 0);
+    const ms = Date.parse(ev.properties.occurredAt || ev.properties.recordedAt);
     if (!Number.isFinite(ms)) continue;
     const prev = latestEvByOpp.get(opp.ref.id) ?? 0;
     if (ms > prev) latestEvByOpp.set(opp.ref.id, ms);
@@ -7322,10 +7364,10 @@ async function analyzeCrmPipelineHygiene({
 
   for (const opp of opps) {
     const p = opp.properties;
-    const [org] = await objects.follow(opp.ref, 'organization').catch(() => []);
+    const [org] = organizationsByOpp.get(opp.ref.id);
     const lastActivityMs = Math.max(
       latestEvByOpp.get(opp.ref.id) ?? 0,
-      Date.parse(p.updatedAt || p.recordedAt || 0) || 0,
+      Date.parse(opportunityBusinessTime(p)) || 0,
     );
     const silentDays = Math.max(0, Math.floor((nowMs - lastActivityMs) / 86400_000));
 
@@ -7333,7 +7375,7 @@ async function analyzeCrmPipelineHygiene({
     if (p.pipelineTrack && p.pipelineTrack !== 'client_sales') {
       continue;
     }
-    if (p.stage === 'lead' && silentDays >= leadStagnantDays) {
+    if (lastActivityMs && p.stage === 'lead' && silentDays >= leadStagnantDays) {
       stagnantOpportunities.push({
         id: opp.ref.id,
         name: p.name,
@@ -7343,7 +7385,7 @@ async function analyzeCrmPipelineHygiene({
         silentDays,
         recommendedAction: '建议二选一：附新白皮书/案例换切入点重启，或标记 lost 休眠清理管道',
       });
-    } else if (p.stage === 'qualified' && silentDays >= qualifiedStagnantDays) {
+    } else if (lastActivityMs && p.stage === 'qualified' && silentDays >= qualifiedStagnantDays) {
       stagnantOpportunities.push({
         id: opp.ref.id,
         name: p.name,
@@ -11887,14 +11929,17 @@ async function recordOpportunityPriorityScore(params, context) {
   const ts = nowIso(context);
   return context.edit(params.opportunity, async graph => {
     const row = await graph.read(params.opportunity);
-    await graph.edit(params.opportunity, row.revision, withUpdatedAt(compact({
+    // 仅校正旧评分覆盖的时间，正常评分保留原业务更新时间。
+    const businessTime = opportunityBusinessTime(row.properties);
+    await graph.edit(params.opportunity, row.revision, compact({
+      updatedAt: row.properties.updatedAt && businessTime !== row.properties.updatedAt ? businessTime : undefined,
       lastMlComputeInvocationId: scored.computeInvocationId,
       mlPriorityScore: scored.priorityScore,
       mlEngagementProb: scored.engagementProb,
       mlCommercialSegment: scored.commercialSegment,
       mlModelArtifactDigest: /^[a-f0-9]{64}$/i.test(scored.artifactDigest) ? scored.artifactDigest.toLowerCase() : undefined,
       mlScoredAt: ts,
-    })));
+    }));
   });
 }
 
