@@ -94,6 +94,9 @@
     border-radius: 7px; padding: 8px 10px; font-size: 13px; font-family: inherit;
   }
   textarea { min-height: 110px; resize: vertical; }
+  .judgment { margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+  .judgment summary { cursor: pointer; color: var(--accent-hover); }
+  .judgment label { margin-top: 8px; }
   .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
   .track-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
   @media (max-width: 960px) { .track-grid { grid-template-columns: 1fr; } .field-grid { grid-template-columns: 1fr; } }
@@ -203,6 +206,13 @@ const STORAGE_KEYS = {
 };
 
 let STATE = null;
+let dashboardRequest = 0;
+
+function clearReviewState() {
+  dashboardRequest++;
+  STATE = null;
+  document.getElementById('tab-approvals').innerHTML = '';
+}
 
 function getOpToken() {
   return (sessionStorage.getItem(STORAGE_KEYS.operator) || '').trim();
@@ -244,6 +254,7 @@ async function saveTokens() {
     toast('请先填写 Operator Token', true);
     return;
   }
+  if (op !== getOpToken() || rev !== getRevToken()) clearReviewState();
   sessionStorage.setItem(STORAGE_KEYS.operator, op);
   if (rev) sessionStorage.setItem(STORAGE_KEYS.reviewer, rev);
   else sessionStorage.removeItem(STORAGE_KEYS.reviewer);
@@ -254,7 +265,7 @@ async function saveTokens() {
 function clearTokens() {
   sessionStorage.removeItem(STORAGE_KEYS.operator);
   sessionStorage.removeItem(STORAGE_KEYS.reviewer);
-  STATE = null;
+  clearReviewState();
   updateAuthBadges();
   document.getElementById('last-sync').textContent = '凭证已清除';
   document.getElementById('kpi-row').innerHTML = '';
@@ -310,6 +321,7 @@ async function apiPost(path, body, opts = {}) {
   let d = {};
   try { d = await r.json(); } catch {}
   if (r.status === 401 || r.status === 403) {
+    clearReviewState();
     openAuthModal();
   }
   if (!r.ok) throw new Error(d.error || `请求失败 (HTTP ${r.status})`);
@@ -317,13 +329,16 @@ async function apiPost(path, body, opts = {}) {
 }
 
 async function loadDashboard() {
+  const request = ++dashboardRequest;
   updateAuthBadges();
   try {
     const headers = buildAuthHeaders({ includeOptionalReviewer: true });
     const r = await fetch('/api/crm/dashboard', { headers });
     let d = {};
     try { d = await r.json(); } catch {}
+    if (request !== dashboardRequest) return;
     if (r.status === 401 || r.status === 403) {
+      clearReviewState();
       openAuthModal();
       throw new Error(d.error || `鉴权失败 (HTTP ${r.status})`);
     }
@@ -356,9 +371,31 @@ function renderKpis() {
   ).join('');
 }
 
+function judgmentFields(memory, idx) {
+  if (!memory) return '';
+  const labels = { supported: '判断获支持', refuted: '判断被否定', insufficient: '证据不足，仅供参考' };
+  return `<details class="judgment">
+    <summary>历史复盘（${memory.prior.length}）与本次判断（选填）</summary>
+    ${memory.prior.map((item, i) => `<p>${i+1}. ${labels[item.assessment]} · ${esc(item.lesson)}<br>适用条件 · ${esc(item.appliesWhen)}</p>`).join('')}
+    ${memory.prior.length ? `<label for="sc-lesson-${idx}">采纳历史经验</label>
+      <select id="sc-lesson-${idx}" autocomplete="off">
+        <option value="">不采纳</option>
+        ${memory.prior.map((item, i) => item.assessment === 'insufficient' ? '' :
+          `<option value="${i}">第 ${i+1} 条 · ${labels[item.assessment]}</option>`).join('')}
+      </select>` : ''}
+    <p>如需记录判断，请填写以下三项。留空可直接沿用原审批流程。</p>
+    <label for="sc-reason-${idx}">批准理由</label>
+    <input id="sc-reason-${idx}" maxlength="1000" autocomplete="off">
+    <label for="sc-alternative-${idx}">考虑过的替代方案</label>
+    <input id="sc-alternative-${idx}" maxlength="1000" autocomplete="off">
+    <label for="sc-rejectedBecause-${idx}">未选择替代方案的原因</label>
+    <input id="sc-rejectedBecause-${idx}" maxlength="1000" autocomplete="off">
+  </details>`;
+}
+
 function renderApprovals() {
   const root = document.getElementById('tab-approvals');
-  const reviews = STATE.pendingReviews || [];
+  const reviews = STATE.reviewerAuthenticated ? STATE.pendingReviews || [] : [];
   const dispatches = STATE.pendingDispatches || [];
   const decisions = STATE.decisions || [];
   let html = '';
@@ -422,8 +459,11 @@ function renderApprovals() {
             <textarea id="sc-body-${i}">${esc(p.body || '')}</textarea>
           </div>
         ` : `<pre style="font-size:12px;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(rv.objects.map(o => ({type:o.type,id:o.id,note:o.properties?.consultationNote||o.properties?.triageOutcome})), null, 2))}</pre>`}
+        ${judgmentFields(rv.decisionMemory, i)}
         <div class="card-actions">
-          ${disp
+          ${rv.conflicts || rv.evidenceChanged
+            ? '<span class="pill pill-amber">提案有冲突或证据已变化，已暂停批准，请刷新后重新审阅</span>'
+            : disp
             ? `<button class="btn btn-success" onclick="approveScenario(${i}, 'send')">✓ 双人复核批准并发送</button>
                <button class="btn" onclick="approveScenario(${i}, 'draft')">批准并存草稿箱</button>`
             : `<button class="btn btn-success" onclick="approveScenario(${i}, 'merge_only')">✓ 批准合入账本</button>`}
@@ -474,6 +514,21 @@ async function approveScenario(idx, mode) {
   const rv = STATE.pendingReviews[idx];
   const disp = rv.stagedDispatch;
   const body = { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot, mode };
+  if (rv.decisionMemory) {
+    const values = ['reason', 'alternative', 'rejectedBecause'].map(key =>
+      document.getElementById('sc-' + key + '-' + idx).value.trim());
+    const selected = document.getElementById('sc-lesson-' + idx)?.value;
+    if (selected || values.some(Boolean)) {
+      if (!values.every(Boolean)) return toast('记录判断需要填写批准理由、替代方案和未选择的原因', true);
+      const [reason, alternative, rejectedBecause] = values;
+      body.decisionPolicy = rv.decisionMemory.policy;
+      body.decision = { reason, alternative, rejectedBecause };
+      if (selected) {
+        const { decision, version } = rv.decisionMemory.prior[selected];
+        body.decision.adoptedLesson = { decision, version };
+      }
+    }
+  }
   if (disp) {
     body.dispatchId = disp.id;
     const toRaw = document.getElementById('sc-to-' + idx)?.value.trim();

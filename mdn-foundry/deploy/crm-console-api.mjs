@@ -138,6 +138,48 @@ function saveVault(vaultPath, doc) {
   try { chmodSync(vaultPath, 0o600); } catch {}
 }
 
+function reviewConflicts(diff) {
+  return Array.isArray(diff.conflicts) ? diff.conflicts.length > 0 : Boolean(diff.conflicts);
+}
+
+// 只使用本次审阅身份获准查看的经验，不回传历史判断、指标或匹配上下文。
+function reviewMemory(diff) {
+  const memory = diff.decisionMemory;
+  const name = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9]{0,79}$/.test(value);
+  if (!name(memory?.policy) || !name(memory.decisionType) || !Array.isArray(memory.prior)) return;
+  const prior = [];
+  for (const item of memory.prior) {
+    if (item?.decision?.type !== memory.decisionType || typeof item.decision.id !== 'string' ||
+        !item.decision.id || item.decision.id.length > 200 ||
+        typeof item.version !== 'string' || !/^[a-f0-9]{64}$/.test(item.version) ||
+        !['supported', 'refuted', 'insufficient'].includes(item.assessment) ||
+        typeof item.lesson !== 'string' || typeof item.appliesWhen !== 'string') continue;
+    const { decision: { type, id }, version, assessment, lesson, appliesWhen } = item;
+    prior.push({ decision: { type, id }, version, assessment, lesson, appliesWhen });
+  }
+  return { policy: memory.policy, prior };
+}
+
+function approvalJudgment(input, memory) {
+  const fields = ['reason', 'alternative', 'rejectedBecause'];
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some(key => !fields.includes(key) && key !== 'adoptedLesson')) return;
+  const judgment = {};
+  for (const key of fields) {
+    if (typeof input[key] !== 'string' || !input[key].trim() || input[key].trim().length > 1000) return;
+    judgment[key] = input[key].trim();
+  }
+  if (Object.hasOwn(input, 'adoptedLesson')) {
+    const ref = input.adoptedLesson;
+    const current = memory.prior.find(item => item.assessment !== 'insufficient' &&
+      item.version === ref?.version && item.decision.type === ref?.decision?.type &&
+      item.decision.id === ref?.decision?.id);
+    if (!current) return;
+    judgment.adoptedLesson = { decision: current.decision, version: current.version };
+  }
+  return judgment;
+}
+
 export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, fetchImpl = fetch, ownerFeishuUserId }) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const opToken = typeof tokensDoc?.tokens?.operator?.token === 'string' ? tokensDoc.tokens.operator.token : '';
@@ -387,12 +429,16 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           const stagedDispatch = stagedObjects.find(o => o.type === 'ExternalDispatch') ?? null;
           const stagedDeck = stagedObjects.find(o => o.type === 'SalesCollateralRequest') ?? null;
           const stagedThread = stagedObjects.find(o => o.type === 'OutreachThread') ?? null;
+          const conflicts = reviewConflicts(diff);
+          const evidenceChanged = Boolean(diff.evidenceChanged);
           enrichedReviews.push({
             id: diff?.id ?? sc.id,
             name: diff?.name ?? sc.name,
             revision: diff?.revision ?? sc.revision,
             snapshot: diff?.snapshot ?? sc.snapshot ?? null,
-            conflicts: Boolean(diff?.conflicts?.length),
+            conflicts,
+            evidenceChanged,
+            decisionMemory: conflicts || evidenceChanged ? undefined : reviewMemory(diff),
             stagedDispatch,
             stagedDeck,
             stagedThread,
@@ -610,6 +656,11 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       return res.status(400).json({ error: 'scenarioId or dispatchId is required' });
     }
 
+    const hasJudgment = Object.hasOwn(req.body, 'decision') || Object.hasOwn(req.body, 'decisionPolicy');
+    if (hasJudgment && (internal || !scenarioId)) {
+      return res.status(400).json({ error: '审阅判断仅适用于普通场景审批' });
+    }
+
     try {
       if (internal) return await mergeInternalCard(req.body, auth, res);
       const steps = [];
@@ -621,6 +672,20 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             (o.ref.id?.startsWith('wi-crm-acceptance-') || o.after?.sourceSystem === 'internal_test'))) {
           return res.status(409).json({ error: 'Internal test requires bound approval card' });
         }
+        if (reviewConflicts(diff) || diff.evidenceChanged) {
+          return res.status(409).json({ error: '提案有冲突或证据已变化，请刷新后重新审阅' });
+        }
+        let decision;
+        if (hasJudgment) {
+          const memory = reviewMemory(diff);
+          if (!memory || memory.policy !== req.body.decisionPolicy || diff.id !== scenarioId ||
+              !Number.isSafeInteger(revision) || revision !== diff.revision ||
+              !snapshot || snapshot !== diff.snapshot) {
+            return res.status(409).json({ error: '提案或决策策略已变更，请刷新后重新审阅' });
+          }
+          decision = approvalJudgment(req.body.decision, memory);
+          if (!decision) return res.status(400).json({ error: '请填写完整判断，并核对所选经验是否仍可采纳' });
+        }
         const rev = Number(revision || diff.revision);
         const snap = String(snapshot || diff.snapshot);
         if (!targetDispatchId) {
@@ -631,6 +696,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           id: scenarioId,
           revision: rev,
           snapshot: snap,
+          ...(decision && { decision }),
         }, auth.verifiedRevToken);
         steps.push({ step: 'approve_scenario_review', result: approved });
       }

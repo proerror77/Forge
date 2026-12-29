@@ -245,6 +245,104 @@ test('Strict dual-identity separation: operator-only never injects revToken or a
   assert.equal(revDashboard.status, 403);
 });
 
+function decisionFixture() {
+  const decisionType = 'CommercialDecisionRecord';
+  const prior = ['supported', 'refuted', 'insufficient'].map((assessment, i) => ({
+    decision: { type: decisionType, id: 'decision-' + i },
+    version: String(i).repeat(64),
+    assessment, lesson: '核对上一轮证据', appliesWhen: '同一线程',
+    judgment: { reason: 'PRIVATE' }, outcome: { actualMetrics: { detail: 'PRIVATE' } },
+  }));
+  const memory = { policy: 'OutreachPolicy', decisionType, matchKey: 'PRIVATE', context: { note: 'PRIVATE' }, prior };
+  const review = { id: 'sc-1', revision: 2, snapshot: 'snap-2', objects: [], conflicts: false, decisionMemory: memory };
+  const gatewayResponse = path => {
+    if (path.endsWith('/pending_scenario_reviews')) return { items: [{ id: review.id }] };
+    if (path.endsWith('/inspect_scenario_review')) return review;
+    return { items: [] };
+  };
+  const judgment = { reason: '同一线程有明确进展', alternative: '等待', rejectedBecause: '已到约定时间' };
+  const request = { scenarioId: review.id, revision: review.revision, snapshot: review.snapshot, mode: 'merge_only' };
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN };
+  return { review, memory, gatewayResponse, judgment, request, headers };
+}
+
+test('双身份审阅只展示当前策略返回的复盘结论，不传判断原文、指标或匹配条件', async t => {
+  const { memory, gatewayResponse, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  const dashboard = async auth => (await fetch(h.baseUrl + '/api/crm/dashboard', { headers: auth })).json();
+  assert.deepEqual((await dashboard({ Authorization: headers.Authorization })).pendingReviews, []);
+  const prior = memory.prior.map(({ decision, version, assessment, lesson, appliesWhen }) =>
+    ({ decision, version, assessment, lesson, appliesWhen }));
+  memory.prior.push({ ...prior[0], version: 'bad-version' });
+  const [item] = (await dashboard(headers)).pendingReviews;
+  assert.deepEqual(item.decisionMemory, { policy: memory.policy, prior });
+  assert.doesNotMatch(JSON.stringify(item), /PRIVATE/);
+  memory.policy = '';
+  assert.equal((await dashboard(headers)).pendingReviews[0].decisionMemory, undefined);
+});
+
+test('判断与采纳版本按审阅人最新快照提交，旧审批参数不变', async t => {
+  const { memory, review, gatewayResponse, judgment, request, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  const post = (body, auth = headers) => fetch(h.baseUrl + '/api/crm/approve-and-send', {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const submit = decision => ({ ...request, decisionPolicy: memory.policy, decision });
+  const ref = ({ decision, version }) => ({ decision, version });
+  const approvals = () => h.gatewayCalls.filter(call => call.path.endsWith('/approve_scenario_review'));
+  const base = { id: review.id, revision: review.revision, snapshot: review.snapshot };
+  for (const input of [request, submit(judgment), ...memory.prior.slice(0, 2).map(item =>
+    submit({ ...judgment, adoptedLesson: ref(item) }))]) {
+    assert.equal((await post(input)).status, 200);
+    const approval = approvals().at(-1);
+    assert.equal(approval.authHeader, 'Bearer ' + REV_TOKEN);
+    assert.deepEqual(approval.body, input.decision ? { ...base, decision: input.decision } : base);
+  }
+  h.gatewayCalls.length = 0;
+  const valid = submit(judgment);
+  assert.equal((await post(valid, { Authorization: headers.Authorization })).status, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+  for (const bad of [
+    { ...valid, revision: 1 }, { ...valid, snapshot: 'stale' }, { ...valid, snapshot: undefined },
+    { ...valid, decisionPolicy: 'ChangedPolicy' }, { ...valid, scenarioId: null, dispatchId: 'standalone' },
+    submit(null), submit({ ...judgment, alternative: '  ' }), submit({ ...judgment, reason: 'r'.repeat(1001) }),
+    submit({ ...judgment, rejectedBecause: undefined }), submit({ ...judgment, outcome: {} }),
+    submit({ ...judgment, adoptedLesson: ref(memory.prior[2]) }),
+    submit({ ...judgment, adoptedLesson: { ...ref(memory.prior[0]), version: 'a'.repeat(64) } }),
+    submit({ ...judgment, adoptedLesson: { ...ref(memory.prior[0]), decision: memory.prior[1].decision } }),
+  ]) assert.ok([400, 409].includes((await post(bad)).status));
+  review.evidenceChanged = true;
+  assert.equal((await post(valid)).status, 409);
+  review.evidenceChanged = false;
+  delete review.decisionMemory;
+  assert.equal((await post(valid)).status, 409);
+  assert.equal(approvals().length, 0);
+  assert.ok(h.gatewayCalls.every(call => call.path.endsWith('/inspect_scenario_review')));
+});
+
+test('冲突和证据变化禁止审批，兼容布尔冲突标记与旧版列表', async t => {
+  const { review, memory, gatewayResponse, judgment, request, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  for (const [conflicts, evidenceChanged, blocked] of [
+    [[], false, false], [true, false, true], [['changed'], false, true], [false, true, true],
+  ]) {
+    Object.assign(review, { conflicts, evidenceChanged });
+    const dashboard = await fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+    const [item] = dashboard.pendingReviews;
+    assert.equal(item.conflicts || item.evidenceChanged, blocked);
+    if (blocked) assert.equal(item.decisionMemory, undefined);
+    const response = await fetch(h.baseUrl + '/api/crm/approve-and-send', {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, decisionPolicy: memory.policy, decision: judgment }),
+    });
+    assert.equal(response.status, blocked ? 409 : 200);
+  }
+  assert.equal(h.gatewayCalls.filter(call => call.path.endsWith('/approve_scenario_review')).length, 1);
+});
+
 test('Cross-origin Origin, Sec-Fetch-Site, Referer, and DNS rebinding Host headers are rejected with HTTP 403', async t => {
   const h = await startCrmTestServer();
   t.after(() => h.close());
