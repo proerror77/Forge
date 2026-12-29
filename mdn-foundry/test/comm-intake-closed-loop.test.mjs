@@ -125,7 +125,8 @@ test('TriageCommunicationIntake still archives community/ads/personal and collec
   assert.equal(res2.objects.get(`CommunicationIntake/${collectorGuarded.id}`).properties.triageState, 'archived_noise');
 });
 
-test('TriageCommunicationIntake blocks auto-emitting sales signal onto churned org & uses deterministic context.now for 7d dedupe', async () => {
+test('TriageCommunicationIntake 不向流失客户自动提交商机，并在七天内复用同一联系人的决策', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-22T12:00:00.000Z') });
   const churnedOrg = {
     type: 'Organization',
     id: 'org-acc_changsha',
@@ -145,11 +146,10 @@ test('TriageCommunicationIntake blocks auto-emitting sales signal onto churned o
       { type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', intake.id), to: ref('Person', 'person-sonic') },
       { type: 'CommunicationIntakeOrganization', from: ref('CommunicationIntake', intake.id), to: ref('Organization', churnedOrg.id) },
     ],
-    now: '2026-12-22T12:00:00.000Z',
   });
   assert.equal(res.objects.get(`CommunicationIntake/${intake.id}`).properties.triageState, 'decision_escalated');
 
-  // Verify deterministic 7-day Decision dedupe via context.now
+  // 用例时钟固定在 12 月 22 日，12 月 10 日的旧记录不应命中。
   const oldDec = {
     type: 'Decision',
     id: 'dec-intake-old',
@@ -176,7 +176,6 @@ test('TriageCommunicationIntake blocks auto-emitting sales signal onto churned o
   const resDedupe = await run('TriageCommunicationIntake', { intake: ref('CommunicationIntake', intake2.id) }, {
     objects: [ownerSonic(), oldDec, recentDec, intake2],
     links: [{ type: 'CommunicationIntakeOwner', from: ref('CommunicationIntake', intake2.id), to: ref('Person', 'person-sonic') }],
-    now: '2026-12-22T12:00:00.000Z',
   });
   const linkedDecs = resDedupe.links.filter(
     e => e.type === 'CommunicationIntakeDecision' && e.from.id === intake2.id,
