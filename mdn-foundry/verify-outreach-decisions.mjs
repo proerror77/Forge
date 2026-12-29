@@ -30,9 +30,22 @@ const base = new Ontology(installed.document);
 assert.equal(base.document.id, 'MDNCompany');
 assert.equal(base.document.version, '0.10.8');
 assert.equal(base.digest, installed.digest);
-const db = new Database(MDN_TEST_DATABASE_URL, 'eigos_synthetic_' + randomUUID().replaceAll('-', ''),
-  'synthetic-outreach-decisions', undefined, false, true);
-try {
+// 各自从同一份合成场景出发，每次只更正一处，防止上个案例的失效掩盖下个案例。
+const staleSources = ['CommunicationIntake', 'ExternalDispatch', 'CommercialDecisionObservation'];
+const results = [];
+for (const source of staleSources) {
+  const db = new Database(MDN_TEST_DATABASE_URL, 'eigos_synthetic_' + randomUUID().replaceAll('-', ''),
+    'synthetic-outreach-decisions', undefined, false, true);
+  try {
+    results.push(await verifyCorrection(db, source));
+  } finally {
+    try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); } finally { await db.close(); }
+  }
+}
+for (const result of results) assert.deepEqual(result, results[0]);
+console.log(JSON.stringify({ ...results[0], staleSources }));
+
+async function verifyCorrection(db, source) {
   await db.initialize();
   const { document, handlers } = outreachDecisionSandbox(base.document, db);
   const candidate = new Ontology(document);
@@ -57,6 +70,7 @@ try {
     return Access.load(db, { owner, scopes: ['ontology:read', 'ontology:write'] });
   };
   const author = await actor('synthetic-author'), reviewer = await actor('synthetic-reviewer');
+  const unrelated = await actor('synthetic-unrelated');
   const graph = new Objects(db, model, author);
   const scenarios = new Scenarios(db, runtime.scenarioDecisions);
   const loop = new DecisionLoopEngine(db, runtime.functions);
@@ -126,9 +140,9 @@ try {
   assert.equal(ready.properties.state, 'ready_for_review');
   const confirmation = { ...bound, revision: ready.revision, assessment: 'supported',
     lesson: '仅确认同线程存在后续入站，不作因果推断', appliesWhen: '同一线程再次审阅' };
-  // 审阅人只能在已授权的审阅上下文中看到决策。确认服务直接按调用者数据域查找记录。
-  await assert.rejects(loop.confirmOutcome(reviewer, model, confirmation), error => error.code === 'NOT_FOUND');
-  await assert.rejects(loop.confirmOutcome(author, model, confirmation), /未能核实/);
+  // 审阅人仅能经原审批关系确认。该关系不开放作者域中的直接读取。
+  await assert.rejects(new Objects(db, model, reviewer).read(decision.ref), error => error.code === 'NOT_FOUND');
+  await assert.rejects(loop.confirmOutcome(reviewer, model, confirmation), /未能核实/);
   assert.equal((await graph.read(decision.ref)).properties.state, 'ready_for_review');
   // 即使观测与入站记录完全一致，复用外发消息标识也不能算独立回复。
   const setIntakeSource = async sourceId => {
@@ -138,14 +152,27 @@ try {
     });
   };
   await setIntakeSource('synthetic-outbound');
-  await assert.rejects(loop.confirmOutcome(author, model, confirmation), /未能核实/);
+  await assert.rejects(loop.confirmOutcome(reviewer, model, confirmation), /未能核实/);
   assert.equal((await graph.read(decision.ref)).properties.state, 'ready_for_review');
   await setIntakeSource(metrics.sourceId);
-  const verified = await loop.confirmOutcome(author, model, confirmation);
+  for (const actor of [unrelated, author]) {
+    await assert.rejects(loop.confirmOutcome(actor, model, confirmation),
+      error => ['NOT_FOUND', 'FORBIDDEN'].includes(error.code));
+    assert.deepEqual(await graph.read(decision.ref), ready);
+    assert.deepEqual(await graph.follow(decision.ref, 'observation'), []);
+  }
+  const confirmed = await loop.confirmOutcome(reviewer, model, confirmation);
+  const verified = await graph.read(decision.ref);
+  assert.equal(verified.revision, confirmed.revision);
   assert.equal(verified.properties.reviewer, reviewer.principal.owner);
-  assert.equal(verified.properties.outcome.reviewer, author.principal.owner);
+  assert.equal(verified.properties.outcome.reviewer, reviewer.principal.owner);
   assert.equal(verified.properties.state, 'verified');
-  assert.equal(verified.properties.outcome.actualMetrics.intakeId, intake.id);
+  assert.deepEqual(verified.properties.outcome.actualMetrics.evidenceRefs, [
+    { ref: dispatch, revision: (await graph.read(dispatch)).revision },
+    { ref: intake, revision: (await graph.read(intake)).revision },
+  ]);
+  const [linked] = await graph.follow(decision.ref, 'observation');
+  assert.deepEqual(linked.ref, observation);
   // 新一轮合成外发后才进入新的沉默检查，不跟进已经回复的上一轮。
   await sync('outbound', { sourceId: 'synthetic-next' });
   await apply(model, 'CheckOutreachSilence', { thread, asOfIso: (await graph.read(thread)).properties.nextFollowUpAt });
@@ -158,17 +185,23 @@ try {
   const next = await readDecision(second);
   const [parent] = await graph.follow(next.ref, 'adoptedFrom');
   assert.deepEqual(parent.ref, decision.ref);
-  await graph.edit(observation, (await graph.read(observation)).revision, { metrics: {} });
+  const [target, patch] = {
+    CommunicationIntake: [intake, { sourceId: 'synthetic-corrected-inbound' }],
+    ExternalDispatch: [dispatch, { externalResourceId: 'synthetic-corrected-outbound' }],
+    CommercialDecisionObservation: [observation, { metrics: {} }],
+  }[source];
+  const previous = await graph.read(target);
+  await graph.edit(target, previous.revision, patch);
+  assert.ok((await graph.read(target)).revision > previous.revision);
+  if (target !== observation) assert.deepEqual(await graph.read(observation), linked);
   assert.deepEqual((await inspect(second.id)).decisionMemory.prior, []);
   await assert.rejects(approve(second, { adoptedLesson }), /no longer applicable or verified/);
   await assert.rejects(apply(model, 'MergeOutreachFollowUpProposal', {
     thread, scenarioId: second.id, revision: second.revision,
   }), /requires approval/i);
   assert.equal(effectCalls, 0);
-  console.log(JSON.stringify({ synthetic: true, definition: base.digest, policy: first.decisionMemory.policy,
+  return { synthetic: true, definition: base.digest, policy: first.decisionMemory.policy,
     approvedBy: verified.properties.reviewer, confirmedBy: verified.properties.outcome.reviewer,
     verified: verified.properties.state, recalled: second.decisionMemory.prior.length,
-    adopted: parent.ref.id === decision.ref.id, staleBlocked: true, effectCalls }));
-} finally {
-  try { await db.query('DROP SCHEMA IF EXISTS ' + db.schema + ' CASCADE'); } finally { await db.close(); }
+    adopted: parent.ref.id === decision.ref.id, staleBlocked: true, effectCalls };
 }

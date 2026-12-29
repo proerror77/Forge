@@ -74,8 +74,12 @@ test('仅匹配有确定目标且新增了邮件或即时消息草稿的跟进�
 test('复核只回传已核对的同线程入站事实，不传正文或采信自报指标', async () => {
   const f = fixture();
   f.observation.metrics.saleWon = true;
-  const { sourceId, saleWon, ...references } = f.observation.metrics;
-  assert.deepEqual(await evaluateOutreachReply(f, f), { ...references, channel: 'gmail', repliedAt: time(4) });
+  f.observation.metrics.evidenceRefs = [{ ref: thread, revision: 999 }];
+  assert.deepEqual(await evaluateOutreachReply(f, f), {
+    dispatchId: dispatch.id, dispatchRevision: 3, intakeId: intake.id, intakeRevision: 1,
+    channel: 'gmail', repliedAt: time(4),
+    evidenceRefs: [{ ref: dispatch, revision: 3 }, { ref: intake, revision: 1 }],
+  });
 });
 
 test('外发消息标识缺失或与入站同源不能确认独立回复', async () => {

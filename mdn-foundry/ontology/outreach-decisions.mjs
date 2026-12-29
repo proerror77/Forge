@@ -85,7 +85,9 @@ export async function evaluateOutreachReply({ decision, observation }, { objects
   const reply = Date.parse(i.occurredAt);
   requireEvidence(Date.parse(decision.approvedAt) <= Date.parse(d.updatedAt) && Date.parse(d.updatedAt) <= sent &&
     sent < reply && reply === Date.parse(observation.observedAt) && reply <= Date.parse(decision.verifyBy) && reply <= Date.now());
-  return { dispatchId, dispatchRevision, intakeId, intakeRevision, channel: i.channel, repliedAt: i.occurredAt };
+  // 只绑定本次已核实的两条业务事实。正常的新一轮跟进会更新线程，不应使旧经验失效。
+  const evidenceRefs = [dispatch, intake].map(({ ref, revision }) => ({ ref, revision }));
+  return { dispatchId, dispatchRevision, intakeId, intakeRevision, channel: i.channel, repliedAt: i.occurredAt, evidenceRefs };
 }
 
 export function outreachDecisionSandbox(document, db) {
