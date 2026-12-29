@@ -557,8 +557,11 @@ async function approveScenario(idx, mode) {
     };
   }
   try {
-    await apiPost('/api/crm/approve-and-send', body, { requireReviewer: true });
-    toast(mode === 'send' ? '已批准并触发自动发送（已接入 OutreachThread 追踪）' : '已批准完成');
+    const result = await apiPost('/api/crm/approve-and-send', body, { requireReviewer: true });
+    if (result.status === 'merge_pending') toast('提案已批准，正在等待合并，请稍后刷新');
+    else if (result.steps?.some(s => s.step === 'approve_external_dispatch')) toast('已提交派发审批，请查看执行回执');
+    else if (result.steps?.some(s => s.step === 'approve_scenario_review')) toast('提案已批准');
+    else toast('审批结果尚未确认，请刷新核对', true);
     await loadDashboard();
   } catch (err) {
     toast('操作失败: ' + err.message, true);

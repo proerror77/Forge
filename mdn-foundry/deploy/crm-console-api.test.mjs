@@ -446,6 +446,8 @@ test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预�
   const html = readFileSync(new URL('./crm-console.html', import.meta.url), 'utf8');
   const root = {};
   const calls = [];
+  const review = { step: 'approve_scenario_review' };
+  let result, message;
   const { request } = decisionFixture();
   const rv = { id: request.scenarioId, revision: request.revision, snapshot: request.snapshot };
   const STATE = { reviewerAuthenticated: true, pendingReviews: [rv] };
@@ -454,20 +456,32 @@ test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预�
     '({renderApprovals, approveScenario, rejectScenario, approveStandaloneDispatch, rejectStandaloneDispatch})', {
       STATE,
       document: { getElementById: id => id === 'tab-approvals' ? root : { value: id === 'sc-conn-0' ? 'feishu_mail' : '编辑' } },
-      apiPost: (route, body) => calls.push(JSON.parse(JSON.stringify(body))), toast() {}, loadDashboard() {},
+      apiPost(route, body) { calls.push(JSON.parse(JSON.stringify(body))); return result; },
+      toast(text) { message = text; }, loadDashboard() {},
     });
   for (const properties of [im, task, mail]) {
     rv.stagedDispatch = { id: 'ext-test', properties, parsedPayload: JSON.parse(properties.payloadJson) };
     ui.renderApprovals();
     if (properties === mail) {
       assert.match(root.innerHTML, /id="sc-conn-0"/);
-      await ui.approveScenario(0, 'send');
-      assert.equal(calls.at(-1).editedPayload.subject, '编辑');
+      for (const [response, expected] of [
+        [{}, '审批结果尚未确认，请刷新核对'],
+        [{ status: 'merge_pending', steps: [review] }, '提案已批准，正在等待合并，请稍后刷新'],
+        [{ status: 'ok', steps: [review] }, '提案已批准'],
+        [{ status: 'ok', steps: [review, { step: 'approve_external_dispatch' }] }, '已提交派发审批，请查看执行回执'],
+      ]) {
+        result = response;
+        await ui.approveScenario(0, 'send');
+        assert.equal(message, expected);
+        assert.equal(calls.at(-1).editedPayload.subject, '编辑');
+      }
     } else {
       assert.match(root.innerHTML, properties === im ? /&lt;查收&gt;/ : /微信确认/);
       assert.doesNotMatch(root.innerHTML, /sc-(conn|to|subj|body)-0|'send'|'draft'/);
       assert.match(root.innerHTML, /'merge_only'/);
+      result = { status: 'ok', steps: [review] };
       await ui.approveScenario(0, 'merge_only');
+      assert.equal(message, '提案已批准');
       assert.deepEqual(calls.at(-1), request);
       await ui.rejectScenario(0);
       assert.deepEqual(calls.at(-1), { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot });
