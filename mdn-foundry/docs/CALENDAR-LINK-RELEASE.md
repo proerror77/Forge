@@ -12,6 +12,10 @@ node mdn-foundry/deploy/apply-field-authority.mjs --report --home '<MDNCompany �
 
 活动 ScheduleEvent 仅沿 `mergedInto` 和关联的已定案 `mergeDecision` 解析有效组织，保留原始来源 ID。已完成或取消的 ScheduleEvent 和 Evidence 保留观察时的组织关系。归并链读不完整时进入待确认。对账规则同时响应来源变化、目标新增和组织状态变化。
 
+支持规则冷却的引擎上，新建的 ScheduleEvent、Evidence、Organization 修改对账规则设置 `cooldownSeconds=0`，避免连续更改在冷却期内被忽略。Person 和 Opportunity 仅在新增时触发。所有规则仍受引擎的频率、并发、每日上限和风暴保护约束。
+
+安装器只复用已启用、无异常且定义匹配的现有规则。遇到暂停、停用、异常、旧绑定或修改规则的有效冷却非零时，预检停止。当前引擎重新保存已有规则会清空匹配记录，可能重放存量对象。此时需单独安排保留原观测、运行身份和自定义限制的迁移，不要删除重建或直接重新保存。
+
 ## 日程和来源身份
 
 日程实例按提供方、日历 ID、外部事件 ID 识别。旧 `evt-` 和 `sched-` 有唯一实例映射时沿用原主键。跨日历同号独立处理。既有重号、无法确认日历的旧记录、同一实例的矛盾快照和多个实例认领同一条待同步日程，均由 `pipeline-inputs/calendar-identity-review.json` 列出。待确认的日程及其完成证据暂停出现在新的来源快照中，供审批后再处理。管道使用 upsert，缺席的行继续留存。

@@ -10,9 +10,10 @@ export const LEGACY_SOURCE_LINK_WORKFLOW = {
 };
 
 const triggers = [
+  // 空库先装不需要冷却选项的新增规则，通过 rules 读回引擎支持的保护参数。
+  { type: 'Person', slug: 'person' },
   { type: 'ScheduleEvent', slug: 'schedule-event', watch: ['ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId'] },
   { type: 'Evidence', slug: 'evidence', watch: ['matchedOrganizationId', 'matchedOpportunityId'] },
-  { type: 'Person', slug: 'person' },
   { type: 'Organization', slug: 'organization' },
   { type: 'Opportunity', slug: 'opportunity' },
 ];

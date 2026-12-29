@@ -142,7 +142,7 @@ test('合并名称回填只处理 CRM 目标，并保留已写进 aliases 的旧
   ]);
 });
 
-function fakeGateway(data, log) {
+function fakeGateway(data, log, { guardrails = false } = {}) {
   const ids = { workflow: 0, rule: 0 };
   const saved = { workflows: [], rules: [] };
   return {
@@ -168,6 +168,9 @@ function fakeGateway(data, log) {
       return input.organization ?? input.object;
     },
     async svc(op, body = {}) {
+      if (op === 'rules' && guardrails) return { items: saved.rules.map(rule => ({
+        ...rule, guardrails: { cooldownSeconds: rule.cooldownSeconds ?? 10 },
+      })) };
       if (op === 'workflows' || op === 'rules') return { items: saved[op] };
       if (op === 'workbench_access') return { canPublishWorkflows: true };
       if (op === 'published_workflows') return { items: saved.workflows.filter(w => w.publication)
@@ -186,6 +189,7 @@ function fakeGateway(data, log) {
         return body;
       }
       if (op === 'save_rule') {
+        if (!guardrails) assert.equal(Object.hasOwn(body, 'cooldownSeconds'), false);
         log.push(`svc:save_rule:${body.name}`);
         const workflow = saved.workflows.find(w => w.id === body.workflow);
         assert.equal(workflow.publication?.targetType, body.query.type);
@@ -327,4 +331,43 @@ test('重复安装复用发布和绑定，同名人工定义拒绝接管', async
   workflow.steps = [{ name: 'manual', action: 'UpdateOrganizationProfile', input: {} }];
   await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), /同名工作流的定义不同/);
   assert.deepEqual(log, []);
+});
+
+test('只为连续修改触发的三条内部对账规则关闭冷却，保留其他保护参数和观测', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log, { guardrails: true });
+  const first = await saveFieldAuthorityAutomation(gateway.svc);
+  for (const rule of gateway.saved.rules) {
+    if (['ScheduleEvent', 'Evidence', 'Organization'].includes(rule.query.type)) assert.equal(rule.cooldownSeconds, 0);
+    else assert.equal(Object.hasOwn(rule, 'cooldownSeconds'), false);
+    for (const field of ['rateLimit', 'dailyRunLimit', 'stormBreaker', 'maxInFlightRuns']) {
+      assert.equal(Object.hasOwn(rule, field), false);
+    }
+  }
+  const source = gateway.saved.rules.find(rule => rule.query.type === 'ScheduleEvent');
+  Object.assign(source, { dailyRunLimit: 8, rateLimit: { maxTriggers: 3 }, lastScan: AT });
+  log.length = 0;
+  assert.deepEqual(await saveFieldAuthorityAutomation(gateway.svc), first);
+  assert.deepEqual(log, []);
+});
+
+test('停用、暂停、异常、旧定义及非零冷却规则在任何写入前拒绝，避免重新启用或重放', async () => {
+  const log = [];
+  const gateway = fakeGateway(APPLY_DATA, log, { guardrails: true });
+  await saveFieldAuthorityAutomation(gateway.svc);
+  log.length = 0;
+  const index = gateway.saved.rules.findIndex(item => item.query.type === 'Organization');
+  const original = gateway.saved.rules[index];
+  for (const [change, error] of [
+    [{ enabled: false }, /停用/],
+    [{ status: 'paused', pauseReason: 'storm_breaker' }, /暂停/],
+    [{ error: 'held' }, /异常/],
+    [{ onModified: undefined }, /保留已有观测/],
+    [{ cooldownSeconds: undefined }, /cooldownSeconds=0/],
+    [{ cooldownSeconds: 15 }, /cooldownSeconds=0/],
+  ]) {
+    gateway.saved.rules[index] = { ...original, ...change };
+    await assert.rejects(saveFieldAuthorityAutomation(gateway.svc), error);
+    assert.deepEqual(log, []);
+  }
 });
