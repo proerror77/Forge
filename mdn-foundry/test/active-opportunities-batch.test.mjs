@@ -402,12 +402,15 @@ test('读取证据或组织关系失败时不生成停滞结论，也不能创�
   }
 });
 
-test('重复评分不刷新业务活动时间，旧评分与更新时间完全重合时回退到业务记录，保留近邻真实编辑', async () => {
+test('重复评分只写模型字段，保留与评分同刻及同一毫秒内的真实业务编辑', async () => {
   const rows = [
     lead('old'), lead('legacy', { updatedAt: recent, mlScoredAt: recent }),
     lead('edited', { updatedAt: '2026-12-28T12:00:00.001Z', mlScoredAt: recent }),
     lead('no-time', { recordedAt: undefined, updatedAt: undefined }),
     lead('recorded-only', { updatedAt: undefined }),
+    lead('microsecond-edit', {
+      updatedAt: '2026-12-28T01:00:00.000513Z', mlScoredAt: '2026-12-28T01:00:00.000100Z',
+    }),
   ];
   const objects = {
     async queryAll({ type }) { return type === 'Opportunity' ? rows : [row('Evidence', 'undated', {})]; },
@@ -416,6 +419,7 @@ test('重复评分不刷新业务活动时间，旧评分与更新时间完全�
     async edit(ref, revision, patch) {
       const item = await objects.read(ref);
       assert.equal(revision, item.revision++);
+      assert.equal(Object.hasOwn(patch, 'updatedAt'), false);
       Object.assign(item.properties, patch);
     },
   };
@@ -426,7 +430,7 @@ test('重复评分不刷新业务活动时间，旧评分与更新时间完全�
     },
   };
   const check = async () => assert.deepEqual(
-    (await hygiene({ asOfIso }, { objects })).stagnantOpportunities.map(item => item.id).sort(), ['legacy', 'old', 'recorded-only']);
+    (await hygiene({ asOfIso }, { objects })).stagnantOpportunities.map(item => item.id).sort(), ['old', 'recorded-only']);
   await check();
   for (let i = 0; i < 2; i++) {
     for (const item of rows) {
@@ -440,4 +444,6 @@ test('重复评分不刷新业务活动时间，旧评分与更新时间完全�
   assert.equal(rows[0].properties.updatedAt, old);
   assert.equal(rows[2].properties.updatedAt, '2026-12-28T12:00:00.001Z');
   assert.equal(rows[4].properties.updatedAt, undefined);
+  assert.equal(rows[1].properties.updatedAt, recent);
+  assert.equal(rows[5].properties.updatedAt, '2026-12-28T01:00:00.000513Z');
 });

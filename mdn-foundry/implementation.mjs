@@ -7326,14 +7326,6 @@ async function validatePostMeetingFollowThrough({ evidence }, { objects }) {
   };
 }
 
-// 旧评分曾同时推进 updatedAt。在时间戳完全重合时退回可核实的业务时间，
-// 不按近似时间窗口吞掉评分前后的真实编辑。关联证据在分析时单独计算。
-function opportunityBusinessTime(p) {
-  return Date.parse(p.updatedAt) === Date.parse(p.mlScoredAt)
-    ? p.recordedAt ?? p.occurredAt
-    : p.updatedAt ?? p.recordedAt ?? p.occurredAt;
-}
-
 async function analyzeCrmPipelineHygiene({
   asOfIso,
   leadStagnantDays = 30,
@@ -7367,7 +7359,7 @@ async function analyzeCrmPipelineHygiene({
     const [org] = organizationsByOpp.get(opp.ref.id);
     const lastActivityMs = Math.max(
       latestEvByOpp.get(opp.ref.id) ?? 0,
-      Date.parse(opportunityBusinessTime(p)) || 0,
+      Date.parse(p.updatedAt ?? p.recordedAt ?? p.occurredAt) || 0,
     );
     const silentDays = Math.max(0, Math.floor((nowMs - lastActivityMs) / 86400_000));
 
@@ -11929,10 +11921,8 @@ async function recordOpportunityPriorityScore(params, context) {
   const ts = nowIso(context);
   return context.edit(params.opportunity, async graph => {
     const row = await graph.read(params.opportunity);
-    // 仅校正旧评分覆盖的时间，正常评分保留原业务更新时间。
-    const businessTime = opportunityBusinessTime(row.properties);
+    // 时间戳相同也无法辨别旧业务编辑和评分的先后。评分只写模型字段。
     await graph.edit(params.opportunity, row.revision, compact({
-      updatedAt: row.properties.updatedAt && businessTime !== row.properties.updatedAt ? businessTime : undefined,
       lastMlComputeInvocationId: scored.computeInvocationId,
       mlPriorityScore: scored.priorityScore,
       mlEngagementProb: scored.engagementProb,
