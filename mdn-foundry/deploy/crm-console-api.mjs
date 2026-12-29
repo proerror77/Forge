@@ -310,7 +310,29 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
   }
 
-  function approvalWatch() {
+  // 值班快照必须与操作员本次可见、仍待跟进的线程求交，不能只看第一页。
+  async function outreachThreads(token) {
+    const threads = new Map();
+    const cursors = new Set();
+    let cursor;
+    do {
+      const page = await gw('/ontology/query', { query: {
+        type: 'OutreachThread', limit: 100, cursor,
+        select: ['channel', 'peerLabel', 'subject', 'replyState', 'direction', 'lastOutboundAt', 'lastInboundAt',
+          'followUpAttemptCount', 'nextFollowUpAt'],
+      } }, token);
+      if (!Array.isArray(page?.items)) throw new Error('Invalid outreach response');
+      for (const thread of page.items) threads.set(thread.ref.id, thread);
+      cursor = page.nextCursor ?? page.cursor;
+      if (cursor == null) break;
+      if (typeof cursor !== 'string' || !cursor || cursors.has(cursor) || cursors.size >= 99)
+        throw new Error('Invalid outreach cursor');
+      cursors.add(cursor);
+    } while (cursor);
+    return { items: [...threads.values()] };
+  }
+
+  function approvalWatch(activeThreads) {
     const path = join(homeDir, 'state', 'crm-approval-watch.json');
     if (!existsSync(path)) return null;
     const watch = JSON.parse(readFileSync(path, 'utf8'));
@@ -318,7 +340,19 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       item.state !== 'expired' || Date.parse(item.updated) >= Date.now() - 7 * 86400000
     )).map(({ id, workflow, assignedTo, reason, deadline, hasCard }) =>
       ({ id, workflow, assignedTo, reason, deadline, hasCard }));
-    return { checkedAt: watch.checkedAt, items, counts: watch.counts };
+    const queue = watch.outreach;
+    let outreach = null;
+    if (queue?.owner && queue.owner === tokensDoc.tokens.operator.owner &&
+        queue.reviewer && queue.reviewer === tokensDoc.tokens['operator-reviewer'].owner && queue.reviewer !== queue.owner) {
+      const byId = new Map(queue.items.map(item => [item.threadId, item]));
+      outreach = activeThreads.filter(thread => thread.replyState === 'follow_up_due').map(({ id }) => {
+        const record = byId.get(id);
+        if (!record) return { threadId: id, state: 'not_checked' };
+        const { state, runId, active, hasDispatch, dispatched } = record;
+        return { threadId: id, state, runId, active, hasDispatch, dispatched };
+      });
+    }
+    return { checkedAt: watch.checkedAt, items, counts: watch.counts, outreach };
   }
 
   app.get('/api/crm/dashboard', async (req, res) => {
@@ -345,7 +379,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           : Promise.resolve({ items: [] }),
         gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'OutreachThread' } }, verifiedOpToken),
+        outreachThreads(verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Decision', where: { status: 'pending' } } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'ExternalDispatch' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'SalesCollateralRequest' } }, verifiedOpToken),
@@ -483,7 +517,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           machineryReviews: (reviewsRes.items ?? []).length,
           unreadNotifications: (notifsRes.items ?? []).length,
         },
-        approvalWatch: reviewerAuth.token ? approvalWatch() : null,
+        approvalWatch: reviewerAuth.token ? approvalWatch(activeThreads) : null,
         pendingReviews: enrichedReviews,
         unavailableReviewIds,
         pendingDispatches,

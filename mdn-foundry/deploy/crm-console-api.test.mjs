@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { readDueOutreach } from '../sync/crm-approval-watch.mjs';
 import { resolveDefaultFoundryEngineDir } from '../workshop/solution-package.mjs';
 import { constantTimeTokenEqual, extractBearerToken, mountCrmConsoleRoutes } from './crm-console-api.mjs';
 
@@ -83,8 +84,8 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pa
     port,
     tokensDoc: {
       tokens: {
-        operator: { token: opToken },
-        'operator-reviewer': { token: revToken },
+        operator: { token: opToken, owner: 'company' },
+        'operator-reviewer': { token: revToken, owner: 'reviewer' },
       },
     },
     express,
@@ -489,4 +490,82 @@ test('Internal approval card callback forwards bound expectedWorkItemId, message
   assert.equal(h.gatewayCalls.filter(c => c.path.endsWith('read_object')).length, 1);
   assert.equal(patched.length, 1);
   assert.equal(JSON.parse(patched[0].args[patched[0].args.indexOf('--params') + 1]).message_id, acceptance.messageId);
+});
+
+test('审批值班仅展示双身份本次可见且仍待跟进的线程，支持后续页、去重和旧快照', async t => {
+  const thread = (id, replyState = 'follow_up_due') => ({ ref: { type: 'OutreachThread', id }, properties: { replyState } });
+  const h = await startCrmTestServer({ gatewayResponse: (path, body) => {
+    if (body.query?.type !== 'OutreachThread') return { items: [] };
+    return body.query.cursor
+      ? { items: [thread('old', 'closed'), thread('current'), thread('new')] }
+      : { items: [thread('old', 'closed'), thread('current')], nextCursor: 'next' };
+  } });
+  t.after(() => h.close());
+  const dir = join(h.homeDir, 'state');
+  mkdirSync(dir);
+  const save = owner => writeFileSync(join(dir, 'crm-approval-watch.json'), JSON.stringify({
+    checkedAt: new Date(), counts: {}, records: {},
+    outreach: { owner, reviewer: 'reviewer', items: ['old', 'hidden', 'current'].map(threadId => ({
+      threadId, runId: 'a', state: 'canceled', secret: 'hidden', dispatched: true, hasDispatch: true, active: false,
+    })) },
+  }));
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN };
+  const load = () => fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+  save('company');
+  assert.equal((await load()).approvalWatch, null);
+  headers['X-Reviewer-Authorization'] = 'Bearer ' + REV_TOKEN;
+  assert.deepEqual((await load()).approvalWatch.outreach, [
+    { threadId: 'current', runId: 'a', state: 'canceled', dispatched: true, hasDispatch: true, active: false },
+    { threadId: 'new', state: 'not_checked' },
+  ]);
+  save('other');
+  assert.equal((await load()).approvalWatch.outreach, null);
+  assert.ok(h.gatewayCalls.every(c => !c.path.includes('/actions')));
+});
+
+test('值班按公司当前投影列出全部待跟进线程，跨发布读取最近提案且不把历史派发当成完成', {
+  skip: !process.env.MDN_TEST_DATABASE_URL,
+}, async t => {
+  const url = new URL(process.env.MDN_TEST_DATABASE_URL);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.password, 'synthetic-only');
+  const { Client } = createRequire(resolve(resolveDefaultFoundryEngineDir(), '../../package.json'))('pg');
+  const db = new Client({ connectionString: url.href });
+  await db.connect();
+  t.after(() => db.end());
+  await db.query(`
+    CREATE TEMP TABLE ontology AS SELECT 'MDNCompany' AS id,'new' AS release;
+    CREATE TEMP TABLE releases AS SELECT 'new' AS digest,'current' AS projection;
+    CREATE TEMP TABLE objects AS SELECT 'current' AS projection,'company' AS owner,'OutreachThread' AS type,
+      't'||i AS id,'{"replyState":"follow_up_due"}'::jsonb AS properties FROM generate_series(1,110) i;
+    INSERT INTO objects VALUES ('current','company','ExternalDispatch','out','{"status":"dispatched"}'),
+      ('current','company','ExternalDispatch','draft','{"status":"draft"}'),
+      ('current','company','OutreachThread','done','{"replyState":"closed"}'),
+      ('old','company','OutreachThread','old','{"replyState":"follow_up_due"}'),
+      ('current','other','OutreachThread','other','{"replyState":"follow_up_due"}');
+    CREATE TEMP TABLE links AS SELECT 'current' AS projection,'company' AS owner,'ExternalDispatchOutreachThread' AS type,
+      'ExternalDispatch' AS from_type,'OutreachThread' AS to_type, null::text AS from_owner,null::text AS to_owner,
+      d AS from_id,'t1' AS to_id FROM (VALUES ('out'),('draft')) v(d);
+    INSERT INTO links SELECT projection,owner,type,from_type,to_type,'other',null,'out','t2' FROM links LIMIT 1;
+    CREATE TEMP TABLE workflows AS SELECT 'flow' AS id,'MDNCompany' AS ontology,'company' AS owner,
+      'OutreachFollowUpProposalWorkflow' AS name;
+    CREATE TEMP TABLE workflow_runs AS SELECT id,'flow' AS workflow_id,owner,ontology,created AS created_at,
+      jsonb_build_object('type','OutreachThread','id',thread) AS object_ref,state,'{}'::jsonb AS body,
+      'old' AS release, null::text AS rule_id FROM (VALUES
+       ('1','company','MDNCompany',1,'t1','expired'),('2','company','MDNCompany',2,'t1','canceled'),
+       ('3','other','MDNCompany',3,'t1','completed'),('4','company','PersonalLife',4,'t1','completed'),
+       ('5','company','MDNCompany',5,'t2','waiting-approval'),('6','company','MDNCompany',6,'t2','expired'),
+       ('7','company','MDNCompany',7,'t110','waiting-proposal')) x(id,owner,ontology,created,thread,state);
+    BEGIN READ ONLY;
+  `);
+  const rows = await readDueOutreach({ schema: 'pg_temp', query: db.query.bind(db) }, 'company');
+  assert.equal(rows.length, 110);
+  assert.deepEqual(rows.find(r => r.threadId === 't1'), {
+    threadId: 't1', runId: '2', state: 'canceled', active: false, hasDispatch: true, dispatched: true,
+  });
+  assert.deepEqual(rows.find(r => r.threadId === 't2'), {
+    threadId: 't2', runId: '6', state: 'expired', active: true, hasDispatch: false, dispatched: false,
+  });
+  assert.equal(rows.find(r => r.threadId === 't110').state, 'waiting-proposal');
+  assert.equal(rows.filter(r => r.state === 'missing').length, 107);
 });

@@ -369,10 +369,13 @@ function renderApprovals() {
     html += `<div class="card"><div class="pill pill-amber">以下提议详情暂不可用，已暂停处理，请稍后刷新</div>
       <p>${STATE.unavailableReviewIds.map(id => esc(id)).join('、')}</p></div>`;
   } else if (reviews.length === 0 && dispatches.length === 0) {
-    html += `<div class="card"><div class="empty">当前待审阅 Scenario 与待发邮件队列已清空，Machinery 正在后台持续监控外联与商机节奏。</div></div>`;
+    html += `<div class="card"><div class="empty">当前没有待审批的提议或待发邮件。外联跟进状态请另看复核清单。</div></div>`;
   }
 
   const watch = STATE.approvalWatch;
+  if (STATE.reviewerAuthenticated && !watch) {
+    html += '<div class="card">尚无本机审批值班快照，暂时无法核对外联进度。</div>';
+  }
   if (STATE.reviewerAuthenticated && watch) {
     const labels = { missing_card: '缺卡片回执', remind_reviewer: '距截止不足 8 小时',
       escalate_owner: '负责人升级，剩余不足 2 小时', past_deadline: '已超时待核',
@@ -382,6 +385,28 @@ function renderApprovals() {
       <p>过期记录不自动重发。需要继续跟进时先核对最新业务状态，再提交新提议供人工审批。</p>
       ${watch.items.map(item => `<p>${esc(labels[item.reason] || item.reason)} · ${esc(item.assignedTo)} · ${esc(item.workflow)} · ${esc(new Date(item.deadline).toLocaleString('zh-CN'))} · ${item.hasCard ? '卡片有回执' : '卡片未确认'} · ${esc(item.id)}</p>`).join('')}
     </details></div>`;
+    if (watch.outreach?.length) {
+      const actions = {
+        canceled: '已取消，保留停止决定，核对是否结案',
+        expired: '已过期，先核对业务进展，仍需跟进须重新提审',
+        failed: '流程失败，核对失败原因与已执行步骤',
+        completed: '流程完成，核对业务回执与线程状态',
+        missing: '未找到提案，核对规则及人工处理记录',
+        'waiting-approval': '等待独立审阅，请查看原提案',
+        'waiting-proposal': '等待提案生成，请查看原任务',
+        pending: '已排队，请查看原流程', working: '执行中，请查看原流程',
+        not_checked: '本次值班尚未核对，请等待下一轮',
+      };
+      html += `<div class="card"><details><summary>外联复核 · 仍待跟进 ${watch.outreach.length} 条 · ${stale ? '监测已滞后，请先刷新' : esc(new Date(watch.checkedAt).toLocaleString('zh-CN'))}</summary>
+        <p>由业务负责人逐条核对。任务完成或历史派发都不能证明本次跟进已完成。请保留取消决定，禁止直接重发。</p>
+        ${watch.outreach.map(t => `<p>线程 ${esc(t.threadId)} · ${esc(actions[t.state] ?? '状态待核实')}
+          ${t.runId ? ' · 流程 ' + esc(t.runId) : ''}
+          ${t.active ? ' · 有未结束流程，勿重复提审' : ''}
+          ${t.dispatched ? ' · 存在历史已派发记录，请先核对回执' : t.hasDispatch ? ' · 有关联派发单，请先查状态' : ''}</p>`).join('')}
+      </details></div>`;
+    } else if (watch.outreach == null) {
+      html += '<div class="card">外联复核清单暂不可用，请检查审批值班版本和身份配置。</div>';
+    }
   }
 
   reviews.forEach((rv, i) => {
