@@ -86,6 +86,60 @@ test('首次成功发信且没有已有线程时仍创建真实关联', async ()
   assert.equal(first.properties.followUpAttemptCount, 0);
 });
 
+test('首封邮件建立关联后，后续提案仅沿用单一明确、可见的邮件地址', async () => {
+  const organization = { type: 'Organization', id: 'org-demo' };
+  const email = 'original@example.invalid';
+  for (const to of [[email], [email, 'other@example.invalid'], ['o***@example.invalid'], ['示例公司'], ['pending@example.invalid'], null]) {
+    const { graph, context } = makeFakeContext({
+      objects: [
+        { ...dispatch, properties: { status: 'queued', operation: 'mail_send', connector: 'feishu_mail',
+          name: '邮件', targetSummary: '示例', payloadJson: to ? JSON.stringify({ to }) : undefined } },
+        { ...owner, properties: {} }, { ...organization, properties: { name: '示例公司' } },
+      ],
+      links: [linked('ExternalDispatchOwner', owner), linked('ExternalDispatchOrganization', organization)],
+    });
+    await receipt({ ...input, externalResourceId: 'initial' }, context);
+    const [first] = await graph.follow(dispatch, 'outreachThread');
+    const followUp = { thread: first.ref, cadenceStage: 'd3_nudge', strategyAction: 'send_follow_up',
+      followUpStrategySummary: '同一线程根据此前邮件进行人工复核', draftSubject: 'Follow-up', draftBody: 'Please reply by email.' };
+    const visible = await history({ thread: first.ref }, context);
+    assert.doesNotMatch(JSON.stringify(visible), /@example/);
+    if (to?.length !== 1 || to[0] !== email) {
+      await assert.rejects(handlers.get('ProposeOutreachFollowUp')(followUp, context), /明确指定跟进收件人/);
+      assert.equal((await graph.read(first.ref)).properties.replyState, 'awaiting_reply');
+      followUp.recipientAddressOrChatId = 'confirmed@example.invalid';
+    }
+    await handlers.get('ProposeOutreachFollowUp')(followUp, context);
+    const [draft] = await graph.queryAll({ type: 'ExternalDispatch', where: { status: 'pending_approval' } });
+    assert.deepEqual(JSON.parse(draft.properties.payloadJson).to, [followUp.recipientAddressOrChatId || email]);
+  }
+});
+
+test('原始邮件目标按真实派发关系取值，查询出错不能推断收件人', async () => {
+  const { graph, context } = makeFakeContext({
+    objects: [{ ...owner, properties: {} }, { ...dispatch, properties: {
+      status: 'dispatched', operation: 'mail_send', connector: 'feishu_mail',
+      payloadJson: JSON.stringify({ to: ['unrelated@example.invalid'] }),
+    } }],
+  });
+  const ref = await handlers.get('UpsertOutreachThread')({ ...outbound, channel: 'feishu_mail',
+    ownerPerson: owner, sourceId: dispatch.id, peerLabel: '原联系人' }, context);
+  const propose = () => handlers.get('ProposeOutreachFollowUp')({
+    thread: ref, cadenceStage: 'd3_nudge', strategyAction: 'send_follow_up',
+    followUpStrategySummary: '沿用原有联系人标识，草稿等待人工确认', draftSubject: 'Update', draftBody: 'Please reply by email.',
+  }, context);
+  const query = graph.queryAll;
+  graph.queryAll = async args => {
+    if (args.select?.includes('payloadJson')) throw new Error('回查失败');
+    return query(args);
+  };
+  await assert.rejects(propose(), /回查失败/);
+  graph.queryAll = query;
+  await propose();
+  const [draft] = await graph.queryAll({ type: 'ExternalDispatch', where: { status: 'pending_approval' } });
+  assert.deepEqual(JSON.parse(draft.properties.payloadJson).to, ['原联系人']);
+});
+
 test('日历回执仍更新绑定日程', async () => {
   const schedule = { type: 'ScheduleEvent', id: 's' };
   const { graph, context } = makeFakeContext({
@@ -173,6 +227,56 @@ test('单向补录能补齐历史收发事实，缺少消息时间的新回复�
   assert.equal(after.lastOutboundAt, newer);
   assert.equal(after.replyState, 'replied');
   assert.equal(after.lastMessageSummary, '客户已回复');
+});
+
+test('同一最新入站补齐缺失关联时才重查对应范围，旧线索不能改写现有关联', async () => {
+  const current = { type: 'CommunicationIntake', id: 'current' };
+  const stale = { type: 'CommunicationIntake', id: 'stale' };
+  for (const scope of ['organization', 'opportunity']) {
+    const target = { type: scope === 'organization' ? 'Organization' : 'Opportunity', id: 'current' };
+    const other = { ...target, id: 'other' };
+    const { context, graph } = makeFakeContext({
+      objects: [owner, current, stale, target, other].map(ref => ({ ...ref, properties: {} })),
+    });
+    const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, ...fields }, context);
+    const mail = await upsert({ [scope]: target, lastOutboundAt: newer });
+    const incoming = { channel: 'feishu_im', direction: 'inbound', lastOutboundAt: undefined, occurredAt: '2026-12-27T00:00:00Z' };
+    const im = await upsert(incoming);
+    const follow = graph.follow;
+    let scans = 0;
+    graph.follow = async (ref, name) => {
+      if (name === 'outreachThreads') scans++;
+      return follow(ref, name);
+    };
+    await upsert({ ...incoming, occurredAt: older, [scope]: other, latestIntake: stale });
+    assert.equal((await graph.follow(im, 'latestIntake')).length, 0);
+    assert.equal((await graph.follow(im, scope)).length, 0);
+    await upsert({ ...incoming, occurredAt: '2026-12-27T08:00:00+08:00', [scope]: target, latestIntake: current });
+    assert.equal((await graph.read(mail)).properties.replyState, 'replied');
+    await upsert({ ...incoming, [scope]: target, latestIntake: current });
+    await upsert({ ...incoming, [scope]: other, latestIntake: stale });
+    await upsert({ ...incoming, occurredAt: older, [scope]: other, latestIntake: stale });
+    assert.equal(scans, 1);
+    assert.deepEqual((await graph.follow(im, scope)).map(row => row.ref), [target]);
+    assert.deepEqual((await graph.follow(im, 'latestIntake')).map(row => row.ref), [current]);
+  }
+});
+
+test('重放旧外发或等时外发不会唤醒休眠和退信线程，新活动和明确人工状态仍生效', async () => {
+  for (const replyState of ['dormant', 'bounced']) {
+    const { context, graph } = makeFakeContext({ objects: [{ ...owner, properties: {} }] });
+    const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, ...fields }, context);
+    const ref = await upsert({ lastOutboundAt: newer, forceReplyState: replyState });
+    for (const lastOutboundAt of [older, '2026-12-26T08:00:00+08:00']) {
+      await upsert({ lastOutboundAt });
+      assert.equal((await graph.read(ref)).properties.replyState, replyState);
+    }
+    await upsert({ lastOutboundAt: newer, forceReplyState: 'awaiting_reply' });
+    assert.equal((await graph.read(ref)).properties.replyState, 'awaiting_reply');
+    await upsert({ lastOutboundAt: newer, forceReplyState: replyState });
+    await upsert({ lastOutboundAt: '2026-12-27T00:00:00Z' });
+    assert.equal((await graph.read(ref)).properties.replyState, 'awaiting_reply');
+  }
 });
 
 test('只读取关联线程的可见派发事实，按更新时间和 ID 稳定排序，不推断客户回复', async () => {

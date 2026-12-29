@@ -5032,12 +5032,13 @@ async function reportDispatchReceipt(callbackMeta, { status, externalResourceId,
   }
 }
 
+const RECIPIENT_PLACEHOLDER_RE = /^(?:待补|pending|tbd|unknown|none|n\/a|未配置|person-|org-)/i;
+
 function resolveVaultRecipients(args = {}, homeDir) {
-  const PLACEHOLDER_RE = /^(?:待补|pending|tbd|unknown|none|n\/a|未配置|person-|org-)/i;
   const rawList = Array.isArray(args.to) ? args.to : (args.to ? [args.to] : []);
   const cleanEmails = rawList
     .map(v => String(v ?? '').trim())
-    .filter(v => v && v.includes('@') && !PLACEHOLDER_RE.test(v));
+    .filter(v => v && v.includes('@') && !RECIPIENT_PLACEHOLDER_RE.test(v));
   if (cleanEmails.length > 0) return cleanEmails;
 
   // Lookup verified external address in local 0600 Reachability Vault (never exposed to LLM)
@@ -5769,8 +5770,10 @@ async function reconcileOutreachThreadInGraph(graph, {
     !previous || (observed && Date.parse(observed) > Date.parse(previous)) ? observed : previous;
   const priorOutbound = prior?.properties.lastOutboundAt;
   const priorInbound = prior?.properties.lastInboundAt;
-  const effOutbound = later(priorOutbound, lastOutboundAt || (direction === 'outbound' ? nowIso : undefined));
-  const effInbound = later(priorInbound, lastInboundAt || (direction === 'inbound' ? nowIso : undefined));
+  const observedOutbound = lastOutboundAt || (direction === 'outbound' ? nowIso : undefined);
+  const observedInbound = lastInboundAt || (direction === 'inbound' ? nowIso : undefined);
+  const effOutbound = later(priorOutbound, observedOutbound);
+  const effInbound = later(priorInbound, observedInbound);
   const outMs = effOutbound ? Date.parse(effOutbound) : 0;
   const inMs = effInbound ? Date.parse(effInbound) : 0;
   const newActivity = !prior || (inMs >= outMs ? effInbound !== priorInbound : effOutbound !== priorOutbound);
@@ -5785,6 +5788,8 @@ async function reconcileOutreachThreadInGraph(graph, {
     replyState = 'closed';
     cadenceStage = 'completed';
     nextFollowUpAt = undefined;
+  } else if (!replyState && !newActivity && ['dormant', 'bounced'].includes(prior.properties.replyState)) {
+    replyState = prior.properties.replyState;
   } else if (!replyState) {
     if (inMs > 0 && inMs >= outMs) {
       replyState = 'replied';
@@ -5847,8 +5852,8 @@ async function reconcileOutreachThreadInGraph(graph, {
   const effDirection = effOutbound && effInbound ? 'bidirectional' : direction;
   const safeName = (name || `${peerLabel} · ${channel} · ${subject}`).slice(0, 500);
 
-  const reconcileCrossChannelReplies = async () => {
-    if (inMs <= 0 || effInbound === priorInbound || (!opportunity && !organization)) return;
+  const reconcileCrossChannelReplies = async (scopeAdded = false) => {
+    if (inMs <= 0 || (effInbound === priorInbound && !scopeAdded) || (!opportunity && !organization)) return;
     const scopeThreads = opportunity
       ? await graph.follow(opportunity, 'outreachThreads').catch(() => [])
       : await graph.follow(organization, 'outreachThreads').catch(() => []);
@@ -5954,16 +5959,25 @@ async function reconcileOutreachThreadInGraph(graph, {
     followUpAttemptCount: attempts,
     ...(nextFollowUpAt ? { nextFollowUpAt } : {}),
   }));
-  if (organization) {
-    await replaceSingleLink(graph, 'OutreachThreadOrganization', 'organization', threadObjRef, organization);
+  // 同一条最新消息可补齐迟到的关联，旧快照和相同时间的其他线索不能改写已有归属。
+  const sameInbound = inMs >= outMs && Date.parse(observedInbound) === inMs;
+  const sameActivity = sameInbound || (outMs > inMs && Date.parse(observedOutbound) === outMs);
+  const reconcileLink = async (target, type, end) => {
+    if (!target || (!newActivity && !sameActivity)) return false;
+    if (newActivity) {
+      await replaceSingleLink(graph, type, end, threadObjRef, target);
+      return false;
+    }
+    if ((await graph.follow(threadObjRef, end)).length) return false;
+    await link(graph, type, threadObjRef, target);
+    return true;
+  };
+  const addedOrg = await reconcileLink(organization, 'OutreachThreadOrganization', 'organization');
+  const addedOpp = await reconcileLink(opportunity, 'OutreachThreadOpportunity', 'opportunity');
+  await reconcileLink(latestIntake, 'OutreachThreadLatestIntake', 'latestIntake');
+  if (newActivity || sameInbound) {
+    await reconcileCrossChannelReplies(sameInbound && (opportunity ? addedOpp : addedOrg));
   }
-  if (opportunity) {
-    await replaceSingleLink(graph, 'OutreachThreadOpportunity', 'opportunity', threadObjRef, opportunity);
-  }
-  if (latestIntake && newActivity) {
-    await replaceSingleLink(graph, 'OutreachThreadLatestIntake', 'latestIntake', threadObjRef, latestIntake);
-  }
-  await reconcileCrossChannelReplies();
   await maybeEmitOutreachMlOutcome(prevReplyState, replyState);
   return threadObjRef;
 }
@@ -6239,6 +6253,30 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
   };
 }
 
+// 首封邮件回执创建的线程沿用原派发中唯一的可见收件人。地址只进待审草稿，不复制到线程或模型上下文。
+async function originalMailRecipient(graph, thread, sourceId, connector) {
+  const [source] = await graph.queryAll({
+    type: 'ExternalDispatch', from: { object: thread, link: 'externalDispatches' }, where: { id: sourceId },
+    select: ['id', 'connector', 'operation', 'status', 'payloadJson'],
+  });
+  // 采集线程的 sourceId 也可能是普通消息 ID。没有对应派发关系时保持原提案流程。
+  if (!source) return;
+  const p = source.properties;
+  if (source.ref.id === sourceId && p.connector === connector && p.operation === 'mail_send' && p.status === 'dispatched') {
+    let payload;
+    try { payload = JSON.parse(p.payloadJson); } catch {}
+    const to = payload?.to;
+    if (Array.isArray(to) && to.length === 1 && typeof to[0] === 'string' && !payload.cc?.length && !payload.bcc?.length) {
+      const address = to[0].trim();
+      if (address.length <= 254 && !RECIPIENT_PLACEHOLDER_RE.test(address) &&
+          /^[a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*@[a-z0-9]+(?:-[a-z0-9]+)*(?:\.[a-z0-9]+(?:-[a-z0-9]+)*)+$/i.test(address)) {
+        return address;
+      }
+    }
+  }
+  throw new Error('无法核实原派发的唯一邮件收件人，请明确指定跟进收件人');
+}
+
 function proposeOutreachFollowUp({
   thread,
   strategyAction,
@@ -6285,6 +6323,15 @@ function proposeOutreachFollowUp({
     const nextDays = nextFollowUpDays ?? (cadenceStage === 'd1_receipt_check' ? 2 : cadenceStage === 'd3_nudge' ? 5 : cadenceStage === 'd7_value_add' ? 7 : 14);
     const nextFollowUpAt = isDormant ? null : addDaysIso(nowIso, nextDays);
 
+    const connector = dispatchConnector || (p.channel === 'gmail' ? 'gws_gmail' : p.channel === 'feishu_im' ? 'feishu_im' : 'feishu_mail');
+    const operation = dispatchOperation || (connector === 'feishu_task' ? 'task_create' : connector === 'feishu_im' ? 'im_send' : 'mail_send');
+    let targetHint = recipientAddressOrChatId || p.targetRecipientHint;
+    if (!isDormant && !targetHint && ['mail_send', 'mail_draft'].includes(operation) &&
+        p.sourceSystem === connector && p.sourceId) {
+      targetHint = await originalMailRecipient(graph, thread, p.sourceId, connector);
+    }
+    targetHint ||= p.peerLabel;
+
     await graph.edit(thread, row.revision, withUpdatedAt({
       replyState: isDormant ? 'dormant' : 'follow_up_proposed',
       cadenceStage: isDormant ? 'dormant' : cadenceStage,
@@ -6301,8 +6348,6 @@ function proposeOutreachFollowUp({
         lastMessageSummary: p.lastMessageSummary,
         peerLabel: p.peerLabel,
       });
-      const connector = dispatchConnector || (p.channel === 'gmail' ? 'gws_gmail' : p.channel === 'feishu_im' ? 'feishu_im' : 'feishu_mail');
-      const operation = dispatchOperation || (connector === 'feishu_task' ? 'task_create' : connector === 'feishu_im' ? 'im_send' : 'mail_send');
       if (preferredLang === 'en' && operation !== 'task_create') {
         if (/[\u4e00-\u9fff]/.test(`${draftSubject} ${draftBody}`)) {
           throw new Error('该外联线程对方使用英文（preferredReplyLanguage=en），draftSubject 与 draftBody 必须 100% 使用地道自然英文撰写，禁止出现任何中文字符（包括括号备注）；仅内部策略摘要 followUpStrategySummary 用中文。请改写为纯英文后重新调用 ProposeOutreachFollowUp。');
@@ -6311,7 +6356,6 @@ function proposeOutreachFollowUp({
       if (operation !== 'task_create' && /\b(?:short\s+call|quick\s+call|jump\s+on\s+a\s+call|hop\s+on\s+a\s+call|phone\s+call)\b|约个?电话|打个?电话|语音通话/i.test(String(draftBody))) {
         throw new Error('根据负责人沟通偏好，跟进邮件默认保持纯邮件异步沟通，禁止主动提议打电话/short call/quick call/jump on a call。请改为引导对方直接回复邮件交流后重新调用 ProposeOutreachFollowUp。');
       }
-      const targetHint = recipientAddressOrChatId || p.targetRecipientHint || p.peerLabel;
       const crmTasklistId = resolveCompanyFeishuTasklistId({ tasklistKind: 'crm' });
       const payloadObj = operation === 'task_create'
         ? {
