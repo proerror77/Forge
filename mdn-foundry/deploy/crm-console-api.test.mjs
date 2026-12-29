@@ -327,7 +327,7 @@ const im = { connector: 'feishu_im', operation: 'im_send', payloadJson: '{"chatI
 const task = { connector: 'feishu_task', operation: 'task_create', payloadJson: '{"summary":"人工跟进","description":"微信确认","tasklistKind":"crm"}' };
 const mail = { connector: 'feishu_mail', operation: 'mail_send', payloadJson: '{"to":["test@example.invalid"],"subject":"跟进","body":"正文"}' };
 
-async function dispatchFixture(t, live) {
+async function dispatchFixture(t, live, editedRevision = 4) {
   const { review, request, headers, gatewayResponse, judgment, memory } = decisionFixture();
   const ref = { type: 'ExternalDispatch', id: 'ext-test' };
   const staged = { ref, after: im };
@@ -335,7 +335,7 @@ async function dispatchFixture(t, live) {
   let updated;
   const h = await startCrmTestServer({ gatewayResponse(path, body) {
     if (path === '/ontology/query' && body.query.type === 'ExternalDispatch') {
-      return { items: [{ ref, revision: 3, properties: { status: 'pending_approval', ...staged.after, ...updated, ...live } }] };
+      return { items: [{ ref, revision: updated ? editedRevision : 3, properties: { status: 'pending_approval', ...staged.after, ...updated, ...live } }] };
     }
     if (body.action === 'UpdateExternalDispatchDraft') updated = body.input;
     return gatewayResponse(path);
@@ -355,7 +355,7 @@ test('非邮件场景仅合入时保留判断，原飞书卡片和独立派发�
     assert.equal((await post({ ...request, decision: judgment, decisionPolicy: memory.policy })).status, 200);
     assert.deepEqual(h.gatewayCalls.map(c => c.path), ['/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review']);
     assert.deepEqual(h.gatewayCalls[1].body.decision, judgment);
-    for (const scope of [request, {}]) {
+    for (const scope of [request, { revision: 3 }]) {
       h.gatewayCalls.length = 0;
       assert.equal((await post({ ...scope, dispatchId, mode: 'send' })).status, 200);
       const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
@@ -387,7 +387,7 @@ test('渠道、操作、编辑和提案绑定错误在审批前拒绝，不写�
 
 test('邮件仍可按邮件渠道编辑并存草稿，独立非邮件拒绝邮件编辑', async t => {
   const { h, staged, request, post, dispatchId } = await dispatchFixture(t);
-  assert.equal((await post({ dispatchId, mode: 'send', editedPayload: { subject: '错误' } })).status, 400);
+  assert.equal((await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { subject: '错误' } })).status, 400);
   assert.ok(h.gatewayCalls.every(c => c.path === '/ontology/query'));
   staged.after = mail;
   assert.equal((await post({ ...request, dispatchId, mode: 'draft', editedConnector: 'gws_gmail', editedPayload: { body: '修改' } })).status, 200);
@@ -395,6 +395,43 @@ test('邮件仍可按邮件渠道编辑并存草稿，独立非邮件拒绝邮�
   assert.equal(edit.connector, 'gws_gmail');
   assert.equal(edit.operation, 'mail_draft');
   assert.deepEqual(JSON.parse(edit.payloadJson), { ...JSON.parse(mail.payloadJson), body: '修改' });
+});
+
+test('预览 IM 后变为邮件或缺失独立版本时，不能编辑、批准或驳回当前派发', async t => {
+  const { h, post, dispatchId } = await dispatchFixture(t, mail);
+  for (const revision of [2, undefined, '3']) {
+    const request = { dispatchId, revision, mode: 'send' };
+    for (const response of [await post(request), await post({ ...request, editedPayload: { body: '编辑' } }),
+      await post(request, 'reject')]) {
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error, /刷新/);
+    }
+  }
+  assert.ok(h.gatewayCalls.every(c => c.path === '/ontology/query'));
+});
+
+test('独立派发不能批准草稿或失败记录，仅草稿仍可驳回', async t => {
+  for (const status of ['draft', 'failed']) {
+    const { h, post, dispatchId } = await dispatchFixture(t, { status });
+    const request = { dispatchId, revision: 3, mode: 'send' };
+    const response = await post(request);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /批准/);
+    assert.equal((await post(request, 'reject')).status, status === 'draft' ? 200 : 409);
+    const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+    assert.deepEqual(actions.map(c => c.body.action), status === 'draft' ? ['RejectExternalDispatch'] : []);
+  }
+});
+
+test('独立邮件编辑只允许批准本次编辑生成的版本，额外的修改需要重新审阅', async t => {
+  for (const revision of [5, 4]) {
+    const { h, post, staged, dispatchId } = await dispatchFixture(t, undefined, revision);
+    staged.after = mail;
+    const response = await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { body: '新正文' } });
+    assert.equal(response.status, revision === 4 ? 200 : 409);
+    const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+    assert.deepEqual(actions.map(c => c.body.input.expectedRevision), revision === 4 ? [3, 4] : [3]);
+  }
 });
 
 test('合入后渠道变化时停止，不编辑或批准其他动作', async t => {
@@ -414,7 +451,7 @@ test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预�
   const STATE = { reviewerAuthenticated: true, pendingReviews: [rv] };
   const ui = runInNewContext(html.slice(html.indexOf('function esc('), html.indexOf('function toast(')) +
     html.slice(html.indexOf('function judgmentFields('), html.indexOf('async function closeDecision(')) +
-    '({renderApprovals, approveScenario, rejectScenario, approveStandaloneDispatch})', {
+    '({renderApprovals, approveScenario, rejectScenario, approveStandaloneDispatch, rejectStandaloneDispatch})', {
       STATE,
       document: { getElementById: id => id === 'tab-approvals' ? root : { value: id === 'sc-conn-0' ? 'feishu_mail' : '编辑' } },
       apiPost: (route, body) => calls.push(JSON.parse(JSON.stringify(body))), toast() {}, loadDashboard() {},
@@ -434,13 +471,28 @@ test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预�
       assert.deepEqual(calls.at(-1), request);
       await ui.rejectScenario(0);
       assert.deepEqual(calls.at(-1), { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot });
-      STATE.pendingDispatches = [{ id: 'ext-test', ...properties, parsedPayload: rv.stagedDispatch.parsedPayload }];
-      ui.renderApprovals();
-      assert.doesNotMatch(root.innerHTML, /dp-(to|subj|body)-0|'draft'/);
-      await ui.approveStandaloneDispatch(0, 'send');
-      assert.deepEqual(calls.at(-1), { dispatchId: 'ext-test', mode: 'send' });
-      STATE.pendingDispatches = [];
     }
+    STATE.pendingDispatches = [{ id: 'ext-test', revision: 2, status: 'pending_approval', ...properties, parsedPayload: rv.stagedDispatch.parsedPayload }];
+    ui.renderApprovals();
+    assert.match(root.innerHTML, /approveStandaloneDispatch/);
+    if (properties !== mail) assert.doesNotMatch(root.innerHTML, /dp-(to|subj|body)-0|'draft'/);
+    await ui.approveStandaloneDispatch(0, 'send');
+    if (properties === mail) {
+      assert.equal(calls.at(-1).editedPayload.body, '编辑');
+      assert.equal(calls.at(-1).revision, 2);
+    } else {
+      assert.deepEqual(calls.at(-1), { dispatchId: 'ext-test', revision: 2, mode: 'send' });
+    }
+    await ui.rejectStandaloneDispatch(0);
+    assert.deepEqual(calls.at(-1), { dispatchId: 'ext-test', revision: 2 });
+    for (const status of ['draft', 'failed']) {
+      STATE.pendingDispatches[0].status = status;
+      ui.renderApprovals();
+      assert.doesNotMatch(root.innerHTML, /approveStandaloneDispatch|dp-(to|subj|body)-0/);
+      assert.equal(root.innerHTML.includes('rejectStandaloneDispatch'), status === 'draft');
+      if (properties === mail) assert.match(root.innerHTML, /test@example.invalid\n跟进\n正文/);
+    }
+    STATE.pendingDispatches = [];
   }
 });
 

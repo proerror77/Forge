@@ -484,6 +484,7 @@ function renderApprovals() {
 
   dispatches.forEach((d, i) => {
     const mail = isMailDispatch(d);
+    const canApprove = d.status === 'pending_approval';
     const p = d.parsedPayload || {};
     const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
     html += `
@@ -496,16 +497,20 @@ function renderApprovals() {
           <span class="pill">${esc(d.status)}</span>
         </div>
         ${d.dispatchReceipt ? `<div style="font-size:12px;color:#fca5a5;margin-bottom:8px;">上次执行回执：${esc(d.dispatchReceipt)}</div>` : ''}
-        ${mail ? `<div class="field-grid">
+        ${mail && canApprove ? `<div class="field-grid">
           <div><label>收件人邮箱</label><input id="dp-to-${i}" value="${esc(toVal)}" placeholder="client@company.com"></div>
           <div><label>主题</label><input id="dp-subj-${i}" value="${esc(p.subject || '')}"></div>
         </div>
-        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>` : dispatchPreview(d, p)}
+        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>` : mail
+          ? `<pre style="white-space:pre-wrap">${esc([toVal, p.subject, p.body].filter(Boolean).join('\n'))}</pre>`
+          : dispatchPreview(d, p)}
         <div class="card-actions">
-          ${mail ? `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
+          ${!canApprove ? '<span class="pill pill-amber">当前状态不可批准</span>'
+            : mail ? `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
           <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>`
             : `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">批准原动作</button>`}
-          <button class="btn btn-danger" onclick="rejectStandaloneDispatch('${esc(d.id)}')">✕ 驳回</button>
+          ${canApprove || d.status === 'draft'
+            ? `<button class="btn btn-danger" onclick="rejectStandaloneDispatch(${i})">✕ 驳回</button>` : ''}
         </div>
       </div>`;
   });
@@ -577,6 +582,7 @@ async function approveStandaloneDispatch(idx, mode) {
   try {
     await apiPost('/api/crm/approve-and-send', {
       dispatchId: d.id,
+      revision: d.revision,
       mode,
       ...(isMailDispatch(d) && { editedPayload: {
         ...(toRaw ? { to: toRaw.split(/[,;\s]+/).filter(Boolean) } : {}),
@@ -591,9 +597,10 @@ async function approveStandaloneDispatch(idx, mode) {
   }
 }
 
-async function rejectStandaloneDispatch(dispatchId) {
+async function rejectStandaloneDispatch(idx) {
+  const d = STATE.pendingDispatches[idx];
   try {
-    await apiPost('/api/crm/reject', { dispatchId });
+    await apiPost('/api/crm/reject', { dispatchId: d.id, revision: d.revision });
     toast('已驳回对外动作单');
     await loadDashboard();
   } catch (err) {

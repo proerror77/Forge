@@ -146,6 +146,10 @@ function scenarioDispatch(diff) {
 const mailConnectors = ['feishu_mail', 'gws_gmail'];
 const mailOperations = ['mail_send', 'mail_draft'];
 
+function matchesDispatchPreview(row, id, revision) {
+  return Number.isSafeInteger(revision) && revision > 0 && row?.ref?.id === id && row.revision === revision;
+}
+
 function validDispatchRequest(props, body, mode) {
   const { editedConnector, editedOperation, editedPayload } = body;
   const edits = ['editedConnector', 'editedOperation', 'editedPayload'].some(key => Object.hasOwn(body, key));
@@ -689,6 +693,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     try {
       if (internal) return await mergeInternalCard(req.body, auth, res);
       if (!['merge_only', 'draft', 'send'].includes(mode)) return res.status(400).json({ error: '未知审批模式' });
+      if (!scenarioId && mode === 'merge_only') return res.status(400).json({ error: '独立派发不支持合入提案' });
       const steps = [];
       let targetDispatchId = dispatchId || null;
       let staged;
@@ -740,6 +745,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           const q = await gw('/ontology/query', {
             query: { type: 'ExternalDispatch', where: { id: targetDispatchId } },
           }, auth.verifiedOpToken);
+          if (!scenarioId && !matchesDispatchPreview(q.items?.[0], targetDispatchId, revision)) {
+            return res.status(409).json({ error: '派发版本与预览不符，请刷新后重新审阅' });
+          }
           if (q.items?.[0]) {
             row = q.items[0];
             break;
@@ -759,6 +767,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         if (row.ref?.id !== targetDispatchId || (staged && (staged.properties.connector !== row.properties.connector ||
             staged.properties.operation !== row.properties.operation))) {
           return res.status(409).json({ error: '派发渠道或动作已变更，请重新审阅' });
+        }
+        if (!scenarioId && row.properties.status !== 'pending_approval') {
+          return res.status(409).json({ error: '当前状态不允许批准派发，请刷新后核对' });
         }
         if (!validDispatchRequest(row.properties, req.body, mode)) {
           return res.status(400).json({ error: '审批方式或编辑内容与当前派发的渠道不匹配' });
@@ -789,9 +800,11 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             query: { type: 'ExternalDispatch', where: { id: targetDispatchId } },
           }, auth.verifiedOpToken);
           const edited = q2.items?.[0];
-          if (edited?.ref?.id !== targetDispatchId || edited.properties.operation !== desiredOp ||
+          // UpdateExternalDispatchDraft 仅编辑一次，后续变更需要重新预览。
+          if (!matchesDispatchPreview(edited, targetDispatchId, row.revision + 1) ||
+              edited.properties.status !== row.properties.status || edited.properties.operation !== desiredOp ||
               edited.properties.connector !== (editedConnector ?? row.properties.connector)) {
-            return res.status(409).json({ error: '编辑后的派发渠道或动作未确认，请重新审阅' });
+            return res.status(409).json({ error: '编辑后的派发已变化，请刷新后重新审阅' });
           }
           row = edited;
         }
@@ -846,6 +859,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       if (dispatchId) {
         const q = await gw('/ontology/query', { query: { type: 'ExternalDispatch', where: { id: dispatchId } } }, auth.verifiedOpToken);
         const row = q.items?.[0];
+        if (!scenarioId && !matchesDispatchPreview(row, dispatchId, revision)) {
+          return res.status(409).json({ error: '派发版本与预览不符，请刷新后重新审阅' });
+        }
         if (row && ['pending_approval', 'draft'].includes(row.properties.status)) {
           const rejD = await gw('/ontology/actions', {
             action: 'RejectExternalDispatch',
@@ -853,6 +869,8 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             input: { dispatch: row.ref, expectedRevision: row.revision, approvalNote: note },
           }, auth.verifiedOpToken);
           steps.push({ step: 'reject_external_dispatch', result: rejD });
+        } else if (!scenarioId) {
+          return res.status(409).json({ error: '当前状态不允许驳回派发，请刷新后核对' });
         }
       }
       res.json({ status: 'ok', steps });
