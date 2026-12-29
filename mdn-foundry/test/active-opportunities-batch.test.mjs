@@ -65,6 +65,52 @@ test('47 条商机按来源 ID 一次读取组织，保留排序、币种汇总�
   assert.equal(result.items.find(item => item.id === '46').organizationName, '组织46');
 });
 
+test('通信上下文仅一次批量取活跃商机组织，保留清单投影、掩码和直接匹配', async () => {
+  const context = register().handlers.get('GetCommunicationIntakeContext');
+  const intake = row('CommunicationIntake', 'ci', {});
+  const orgs = [
+    row('Organization', 'internal', { name: '内部组织', orgRole: 'internal' }),
+    row('Organization', 'client', { name: '客户', orgRole: 'client', aliases: Array(10).fill('别名') }),
+  ];
+  function setup() {
+    const run = fixture();
+    const follow = run.objects.follow;
+    run.objects.read = async () => intake;
+    run.objects.follow = (ref, link) => {
+      if (link === 'matchedOrganization') return [orgs[0]];
+      if (link === 'escalatedDecision') return [];
+      return follow(ref, link);
+    };
+    run.objects.queryAll = async ({ type, from, select }) => {
+      if (from) return [];
+      if (type === 'Opportunity') return all;
+      assert.equal(type, 'Organization');
+      run.selected = select;
+      if (!run.objects.supportsFollowBatchTargetFields) return orgs;
+      return orgs.map(item => ({
+        ...item,
+        properties: Object.fromEntries(select.map(field => [field, item.properties[field] ?? null])),
+      }));
+    };
+    return run;
+  }
+  const old = setup();
+  delete old.objects.supportsFollowBatchTargetFields;
+  const expected = await context({ intake: intake.ref }, old);
+  assert.equal(old.singles.length, 47);
+  const current = setup();
+  const result = await context({ intake: intake.ref }, current);
+  assert.deepEqual(result, expected);
+  assert.deepEqual(current.singles, []);
+  assert.deepEqual(current.batches, [opportunities.map(opp => opp.ref)]);
+  assert.deepEqual(current.selected, ['name', 'orgRole', 'customerStatus', 'aliases']);
+  assert.equal(result.intake.matchedOrganizationId, 'internal');
+  assert.deepEqual(result.organizations.map(org => org.id), ['client']);
+  assert.equal(result.organizations[0].aliases.length, 8);
+  assert.equal(result.organizations[0].customerStatus, null);
+  assert.equal(result.activeOpportunities.find(opp => opp.id === '1').organizationName, null);
+});
+
 test('过滤后才扩展关联，兼容没有 followBatch 的环境，空集不查询', async () => {
   const previous = fixture();
   delete previous.objects.followBatch;

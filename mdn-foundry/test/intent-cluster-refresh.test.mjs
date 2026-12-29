@@ -1609,6 +1609,79 @@ test('缺测和保密记录不能清除已有 GEO 摘要', async () => {
   assert.deepEqual(sourceRows, []);
 });
 
+test('意向关联按来源 ID 批读，反序回包、隐藏字段和保密排除与逐条结果一致', async () => {
+  const project = fixtureObject('Project', 'p', { dataScope: 'client_confidential' });
+  const restricted = fixtureObject('Opportunity', 'restricted');
+  const intakes = [1, 2, 3, 4].map(i => fixtureObject('CommunicationIntake', 'ci' + i, {
+    triageState: 'signal_submitted', topicSummary: 'synthetic delivery ' + i,
+  }));
+  const ev = fixtureObject('Evidence', 'ev');
+  const other = fixtureObject('Evidence', 'other');
+  const commitment = fixtureObject('Commitment', 'c');
+  const links = {
+    'Project:p:originOpportunity': [restricted],
+    'CommunicationIntake:ci1:matchedOpportunity': [restricted],
+    'CommunicationIntake:ci2:emittedEvidence': [ev],
+    'Evidence:ev:opportunity': [restricted],
+    'CommunicationIntake:ci3:emittedEvidence': [other],
+    'Evidence:other:confirmedCommitment': [commitment],
+    'Commitment:c:project': [fixtureObject('Project', 'linked', { dataScope: 'executive_only' })],
+  };
+  const fields = { originOpportunity: 'id', matchedOpportunity: 'id', opportunity: 'id', project: 'dataScope' };
+  const graph = createMockObjectsGraph({ objectsByType: { Project: [project], CommunicationIntake: intakes }, links });
+  const singles = [];
+  const batches = [];
+  const objects = {
+    ...graph,
+    linkedTargets(refs, link) {
+      if (!(link in fields)) return graph.linkedTargets(refs, link);
+    },
+    follow(ref, link) {
+      singles.push(link);
+      return graph.follow(ref, link);
+    },
+    async followBatch(refs, link, type, view, options) {
+      assert.equal(type, refs[0].type);
+      assert.equal(view, type);
+      assert.deepEqual(options, { targetFields: [fields[link]] });
+      batches.push([link, refs.length]);
+      const bySource = new Map();
+      for (const ref of [...refs].reverse()) {
+        const rows = await graph.follow(ref, link);
+        // 即使 id 属性被遮蔽，引用仍由引擎返回。
+        bySource.set(ref.id, rows.map(({ ref, properties }) => ({
+          ref, properties: link === 'project' ? { dataScope: properties.dataScope } : {},
+        })));
+      }
+      return { bySource, truncated: false };
+    },
+  };
+  const run = () => synthesizeIntentClusterPainSignals({ referenceTime: '2026-12-29T00:00:00Z' }, { objects });
+  const expected = await run();
+  assert.equal(expected.scannedPainSignals, 1);
+  assert.equal(singles.length, 8);
+  singles.length = 0;
+  objects.supportsFollowBatchTargetFields = true;
+  assert.deepEqual(await run(), expected);
+  assert.deepEqual(singles, []);
+  assert.deepEqual(batches, [['originOpportunity', 1], ['matchedOpportunity', 4], ['opportunity', 2], ['project', 1]]);
+  const valid = objects.followBatch;
+  for (const damage of [
+    result => { result.truncated = true; },
+    result => { result.bySource.delete('ci1'); result.bySource.set('extra', []); },
+    result => { result.bySource.set('ci1', [project]); },
+    () => { throw new Error('拒绝访问'); },
+  ]) {
+    objects.followBatch = async (...args) => {
+      const result = await valid(...args);
+      if (args[1] === 'matchedOpportunity') damage(result);
+      return result;
+    };
+    await assert.rejects(run(), /matchedOpportunity|拒绝访问/);
+    assert.deepEqual(singles, []);
+  }
+});
+
 test('受限承诺同时排除证据和原始通信，无商机也不能为低曝光查询佐证', async () => {
   const set = SEO_GEO_OBJECT_SETS.find(s => s.name === 'ConfirmedBuyerPainSignals').set;
   const intakeBranch = set.sets.find(s => s.left.query?.type === 'CommunicationIntake');

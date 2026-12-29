@@ -3362,42 +3362,44 @@ async function listAttentionCommitments({ projectId, withinDays = 14, referenceT
   };
 }
 
-async function opportunityOrganizations(objects, opportunities) {
-  // 旧引擎可能忽略 targetFields，保留原有的来源选择和读取方式。
+function opportunityOrganizations(objects, opportunities) {
+  return followStoredField(objects, opportunities, 'organization', 'Organization', 'name', false);
+}
+
+// 仅用于需要一个已存储字符串字段的关联。权限和掩码由引擎判断，不补读隐藏值。
+async function followStoredField(objects, items, link, targetType, field, strict = true) {
   if (objects.supportsFollowBatchTargetFields !== true || typeof objects.followBatch !== 'function') {
-    return batchFollow(objects, opportunities, 'organization');
+    return batchFollow(objects, items, link, strict);
   }
-  if (!opportunities.length) return new Map();
+  if (!items.length) return new Map();
   const group = functionScope.getStore()?.follows ?? followGroup();
   if (group.failure) throw group.failure.error;
-  const refs = dedupeRefs(opportunities.map(opp => opp.ref));
+  const refs = dedupeRefs(items.map(item => item.ref));
+  const sourceType = refs[0].type;
+  const label = link === 'organization' ? '商机组织关联' : link;
   try {
-    const result = await objects.followBatch(refs, 'organization', 'Opportunity', 'Opportunity', {
-      targetFields: ['name'],
-    });
-    return checkedOrganizations(result, refs);
+    const result = await objects.followBatch(refs, link, sourceType, sourceType, { targetFields: [field] });
+    const bySource = result?.bySource;
+    if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
+      throw new Error(`${label}结果不完整`);
+    }
+    const ordered = new Map();
+    for (const { id } of refs) {
+      const targets = bySource.get(id);
+      if (!Array.isArray(targets)) throw new Error(`${label}缺少来源`);
+      for (const item of targets) {
+        if (item?.ref?.type !== targetType || typeof item.ref.id !== 'string' || !item.ref.id ||
+            !item.properties || typeof item.properties !== 'object' || Array.isArray(item.properties) ||
+            (item.properties[field] != null && typeof item.properties[field] !== 'string')) {
+          throw new Error(`${label}目标无效`);
+        }
+      }
+      ordered.set(id, targets);
+    }
+    return ordered;
   } catch (error) {
     stopFollows(group, error);
   }
-}
-
-function checkedOrganizations(result, refs) {
-  const bySource = result?.bySource;
-  if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
-    throw new Error('商机组织关联结果不完整');
-  }
-  for (const { id } of refs) {
-    const targets = bySource.get(id);
-    if (!Array.isArray(targets)) throw new Error('商机组织关联缺少来源');
-    for (const org of targets) {
-      if (org?.ref?.type !== 'Organization' || typeof org.ref.id !== 'string' || !org.ref.id ||
-          !org.properties || typeof org.properties !== 'object' || Array.isArray(org.properties) ||
-          (org.properties.name != null && typeof org.properties.name !== 'string')) {
-        throw new Error('商机组织关联目标无效');
-      }
-    }
-  }
-  return bySource;
 }
 
 async function listActiveOpportunities({
@@ -3821,7 +3823,7 @@ async function getCommunicationIntakeContext({ intake }, { objects }) {
       select: ['id'],
     }),
     () => objects.follow(intake, 'escalatedDecision'),
-    () => objects.queryAll({ type: 'Organization' }),
+    () => objects.queryAll({ type: 'Organization', select: ['name', 'orgRole', 'customerStatus', 'aliases'] }),
     () => objects.queryAll({
       type: 'Opportunity',
       select: ['id', 'name', 'stage', 'nextAction'],
@@ -3829,7 +3831,7 @@ async function getCommunicationIntakeContext({ intake }, { objects }) {
   ]);
 
   const activeOpps = allOpps.filter(item => !OPPORTUNITY_TERMINAL_STAGES.has(item.properties.stage));
-  const orgsByOpp = await batchFollow(objects, activeOpps, 'organization');
+  const orgsByOpp = await opportunityOrganizations(objects, activeOpps);
 
   const organizations = allOrgs
     .filter(item => item.properties.orgRole !== 'internal')
@@ -10822,7 +10824,7 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     () => readLinks(clusters, 'primaryPage'),
     () => readLinks(geoRuns, 'cluster'),
     () => readLinks(activeOpportunities, 'evidences'),
-    () => readLinks(confidentialProjects, 'originOpportunity'),
+    () => followStoredField(objects, confidentialProjects, 'originOpportunity', 'Opportunity', 'id'),
   ]);
 
   const confidentialOppIds = new Set();
@@ -10855,16 +10857,16 @@ async function loadIntentClusterRefreshContext(objects, { minPainFrequency = INT
     () => readLinks(commIntakes, 'emittedEvidence'),
     () => readLinks(confidentialProjects, 'commitments'),
     () => readLinks(targets(originOppsByConfidentialProjectId), 'communicationIntakes'),
-    () => readLinks(commIntakes, 'matchedOpportunity'),
+    () => followStoredField(objects, commIntakes, 'matchedOpportunity', 'Opportunity', 'id'),
   ]);
   const restrictedEvidence = await readLinks(targets(restrictedCommitments), 'scopeEvidence');
   const allEvidence = [...safeEvidenceList, ...targets(emitted), ...targets(restrictedEvidence)];
   const [evidenceSourceIntakesMap, evidenceCommitmentsMap, evidenceOpportunities] = await allOrSerial([
     () => readLinks(allEvidence, 'sourceIntake'),
     () => readLinks(allEvidence, 'confirmedCommitment'),
-    () => readLinks(allEvidence, 'opportunity'),
+    () => followStoredField(objects, allEvidence, 'opportunity', 'Opportunity', 'id'),
   ]);
-  const projectsByCommitment = await readLinks(targets(evidenceCommitmentsMap), 'project');
+  const projectsByCommitment = await followStoredField(objects, targets(evidenceCommitmentsMap), 'project', 'Project', 'dataScope');
   const excludedEvidenceIds = ids(targets(restrictedEvidence));
   const excludedIntakeIds = ids(targets(originIntakes));
   // ApplyCrmSalesSignal 新建商机时只链接证据，不回填通信的 matchedOpportunity。
