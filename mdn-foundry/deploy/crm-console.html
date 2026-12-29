@@ -393,6 +393,15 @@ function judgmentFields(memory, idx) {
   </details>`;
 }
 
+function isMailDispatch(props) {
+  return ['feishu_mail', 'gws_gmail'].includes(props?.connector) && ['mail_send', 'mail_draft'].includes(props?.operation);
+}
+
+function dispatchPreview(props, payload) {
+  const preview = [payload.chatId || payload.userId, payload.text, payload.summary, payload.description].filter(Boolean);
+  return `<div>${esc(props.connector)} / ${esc(props.operation)}</div><pre style="white-space:pre-wrap">${esc(preview.join('\n'))}</pre>`;
+}
+
 function renderApprovals() {
   const root = document.getElementById('tab-approvals');
   const reviews = STATE.reviewerAuthenticated ? STATE.pendingReviews || [] : [];
@@ -423,6 +432,7 @@ function renderApprovals() {
 
   reviews.forEach((rv, i) => {
     const disp = rv.stagedDispatch;
+    const mail = isMailDispatch(disp?.properties);
     const p = disp?.parsedPayload || {};
     const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
     const deck = rv.stagedDeck;
@@ -436,7 +446,7 @@ function renderApprovals() {
           <span class="pill">rev ${rv.revision}</span>
         </div>
         ${deck ? `<div style="margin-bottom:10px;font-size:13px;">定制物料预览：<a href="/generated-decks/${esc(deck.id)}.html" target="_blank">打开定制 Pitch Deck / 公司介绍 HTML →</a></div>` : ''}
-        ${disp ? `
+        ${mail ? `
           <div class="field-grid">
             <div>
               <label>收件人邮箱（留空则自动按本地触达库解析）</label>
@@ -458,12 +468,12 @@ function renderApprovals() {
             <label>邮件正文（可直接修改后发送）</label>
             <textarea id="sc-body-${i}">${esc(p.body || '')}</textarea>
           </div>
-        ` : `<pre style="font-size:12px;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(rv.objects.map(o => ({type:o.type,id:o.id,note:o.properties?.consultationNote||o.properties?.triageOutcome})), null, 2))}</pre>`}
+        ` : disp ? dispatchPreview(disp.properties, p) : `<pre style="font-size:12px;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(rv.objects.map(o => ({type:o.type,id:o.id,note:o.properties?.consultationNote||o.properties?.triageOutcome})), null, 2))}</pre>`}
         ${judgmentFields(rv.decisionMemory, i)}
         <div class="card-actions">
           ${rv.conflicts || rv.evidenceChanged
             ? '<span class="pill pill-amber">提案有冲突或证据已变化，已暂停批准，请刷新后重新审阅</span>'
-            : disp
+            : mail
             ? `<button class="btn btn-success" onclick="approveScenario(${i}, 'send')">✓ 双人复核批准并发送</button>
                <button class="btn" onclick="approveScenario(${i}, 'draft')">批准并存草稿箱</button>`
             : `<button class="btn btn-success" onclick="approveScenario(${i}, 'merge_only')">✓ 批准合入账本</button>`}
@@ -473,6 +483,7 @@ function renderApprovals() {
   });
 
   dispatches.forEach((d, i) => {
+    const mail = isMailDispatch(d);
     const p = d.parsedPayload || {};
     const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
     html += `
@@ -485,14 +496,15 @@ function renderApprovals() {
           <span class="pill">${esc(d.status)}</span>
         </div>
         ${d.dispatchReceipt ? `<div style="font-size:12px;color:#fca5a5;margin-bottom:8px;">上次执行回执：${esc(d.dispatchReceipt)}</div>` : ''}
-        <div class="field-grid">
+        ${mail ? `<div class="field-grid">
           <div><label>收件人邮箱</label><input id="dp-to-${i}" value="${esc(toVal)}" placeholder="client@company.com"></div>
           <div><label>主题</label><input id="dp-subj-${i}" value="${esc(p.subject || '')}"></div>
         </div>
-        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>
+        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>` : dispatchPreview(d, p)}
         <div class="card-actions">
-          <button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
-          <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>
+          ${mail ? `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
+          <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>`
+            : `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">批准原动作</button>`}
           <button class="btn btn-danger" onclick="rejectStandaloneDispatch('${esc(d.id)}')">✕ 驳回</button>
         </div>
       </div>`;
@@ -529,7 +541,7 @@ async function approveScenario(idx, mode) {
       }
     }
   }
-  if (disp) {
+  if (isMailDispatch(disp?.properties) && mode !== 'merge_only') {
     body.dispatchId = disp.id;
     const toRaw = document.getElementById('sc-to-' + idx)?.value.trim();
     body.editedConnector = document.getElementById('sc-conn-' + idx)?.value;
@@ -566,13 +578,13 @@ async function approveStandaloneDispatch(idx, mode) {
     await apiPost('/api/crm/approve-and-send', {
       dispatchId: d.id,
       mode,
-      editedPayload: {
+      ...(isMailDispatch(d) && { editedPayload: {
         ...(toRaw ? { to: toRaw.split(/[,;\s]+/).filter(Boolean) } : {}),
         subject: document.getElementById('dp-subj-' + idx)?.value,
         body: document.getElementById('dp-body-' + idx)?.value,
-      },
+      } }),
     });
-    toast(mode === 'send' ? '已批准并直接发送！' : '已写入草稿箱！');
+    toast(mode === 'send' ? '已提交派发审批' : '已提交草稿审批');
     await loadDashboard();
   } catch (err) {
     toast('发送失败: ' + err.message, true);
