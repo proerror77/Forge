@@ -5962,21 +5962,30 @@ async function reconcileOutreachThreadInGraph(graph, {
   // 同一条最新消息可补齐迟到的关联，旧快照和相同时间的其他线索不能改写已有归属。
   const sameInbound = inMs >= outMs && Date.parse(observedInbound) === inMs;
   const sameActivity = sameInbound || (outMs > inMs && Date.parse(observedOutbound) === outMs);
-  const reconcileLink = async (target, type, end) => {
-    if (!target || (!newActivity && !sameActivity)) return false;
-    if (newActivity) {
-      await replaceSingleLink(graph, type, end, threadObjRef, target);
-      return false;
+  const links = [
+    [organization, 'OutreachThreadOrganization', 'organization'],
+    [opportunity, 'OutreachThreadOpportunity', 'opportunity'],
+    [latestIntake, 'OutreachThreadLatestIntake', 'latestIntake'],
+  ];
+  if (newActivity) {
+    for (const [target, type, end] of links) await replaceSingleLink(graph, type, end, threadObjRef, target);
+    await reconcileCrossChannelReplies();
+  } else if (sameActivity) {
+    // 同一时间可能有多条消息。先核对整组归属，避免把不同消息的关联拼到同一线程。
+    const missing = [];
+    for (const [target, type, end] of links) {
+      if (!target) continue;
+      const existing = await graph.follow(threadObjRef, end);
+      if (existing.some(({ ref }) => ref.type !== target.type || ref.id !== target.id)) {
+        missing.length = 0;
+        break;
+      }
+      if (!existing.length) missing.push({ type, from: threadObjRef, to: target });
     }
-    if ((await graph.follow(threadObjRef, end)).length) return false;
-    await link(graph, type, threadObjRef, target);
-    return true;
-  };
-  const addedOrg = await reconcileLink(organization, 'OutreachThreadOrganization', 'organization');
-  const addedOpp = await reconcileLink(opportunity, 'OutreachThreadOpportunity', 'opportunity');
-  await reconcileLink(latestIntake, 'OutreachThreadLatestIntake', 'latestIntake');
-  if (newActivity || sameInbound) {
-    await reconcileCrossChannelReplies(sameInbound && (opportunity ? addedOpp : addedOrg));
+    if (missing.length) await linkBatch(graph, missing);
+    if (sameInbound && missing.some(({ to }) => to === (opportunity || organization))) {
+      await reconcileCrossChannelReplies(true);
+    }
   }
   await maybeEmitOutreachMlOutcome(prevReplyState, replyState);
   return threadObjRef;
@@ -6265,7 +6274,7 @@ async function originalMailRecipient(graph, thread, sourceId, connector) {
   if (source.ref.id === sourceId && p.connector === connector && p.operation === 'mail_send' && p.status === 'dispatched') {
     let payload;
     try { payload = JSON.parse(p.payloadJson); } catch {}
-    const to = payload?.to;
+    const to = typeof payload?.to === 'string' ? [payload.to] : payload?.to;
     if (Array.isArray(to) && to.length === 1 && typeof to[0] === 'string' && !payload.cc?.length && !payload.bcc?.length) {
       const address = to[0].trim();
       if (address.length <= 254 && !RECIPIENT_PLACEHOLDER_RE.test(address) &&

@@ -89,7 +89,7 @@ test('首次成功发信且没有已有线程时仍创建真实关联', async ()
 test('首封邮件建立关联后，后续提案仅沿用单一明确、可见的邮件地址', async () => {
   const organization = { type: 'Organization', id: 'org-demo' };
   const email = 'original@example.invalid';
-  for (const to of [[email], [email, 'other@example.invalid'], ['o***@example.invalid'], ['示例公司'], ['pending@example.invalid'], null]) {
+  for (const to of [email, [email], email + ',other@example.invalid', [email, 'other@example.invalid'], ['o***@example.invalid'], ['示例公司'], ['pending@example.invalid'], null]) {
     const { graph, context } = makeFakeContext({
       objects: [
         { ...dispatch, properties: { status: 'queued', operation: 'mail_send', connector: 'feishu_mail',
@@ -104,7 +104,7 @@ test('首封邮件建立关联后，后续提案仅沿用单一明确、可见�
       followUpStrategySummary: '同一线程根据此前邮件进行人工复核', draftSubject: 'Follow-up', draftBody: 'Please reply by email.' };
     const visible = await history({ thread: first.ref }, context);
     assert.doesNotMatch(JSON.stringify(visible), /@example/);
-    if (to?.length !== 1 || to[0] !== email) {
+    if (to !== email && (to?.length !== 1 || to[0] !== email)) {
       await assert.rejects(handlers.get('ProposeOutreachFollowUp')(followUp, context), /明确指定跟进收件人/);
       assert.equal((await graph.read(first.ref)).properties.replyState, 'awaiting_reply');
       followUp.recipientAddressOrChatId = 'confirmed@example.invalid';
@@ -260,6 +260,30 @@ test('同一最新入站补齐缺失关联时才重查对应范围，旧线索�
     assert.deepEqual((await graph.follow(im, scope)).map(row => row.ref), [target]);
     assert.deepEqual((await graph.follow(im, 'latestIntake')).map(row => row.ref), [current]);
   }
+});
+
+test('等时补录先核对整组归属，任何冲突都不能补入其他商机或把其邮件判为已回复', async () => {
+  const [orgA, orgB] = ['a', 'b'].map(id => ({ type: 'Organization', id }));
+  const [oppA, oppB] = ['a', 'b'].map(id => ({ type: 'Opportunity', id }));
+  const [intakeA, intakeB] = ['a', 'b'].map(id => ({ type: 'CommunicationIntake', id }));
+  const { context, graph } = makeFakeContext({
+    objects: [owner, orgA, orgB, oppA, oppB, intakeA, intakeB].map(ref => ({ ...ref, properties: {} })),
+  });
+  const upsert = fields => handlers.get('UpsertOutreachThread')({ ...outbound, ownerPerson: owner, ...fields }, context);
+  const mailB = await upsert({ opportunity: oppB });
+  const mailA = await upsert({ threadRef: 'mail-a', opportunity: oppA });
+  const incoming = { channel: 'feishu_im', direction: 'inbound', lastOutboundAt: undefined, occurredAt: newer,
+    organization: orgA, latestIntake: intakeA };
+  const im = await upsert(incoming);
+  for (const conflict of [{ organization: orgB, latestIntake: intakeB }, { organization: orgB }, { latestIntake: intakeB }]) {
+    await upsert({ ...incoming, opportunity: oppB, ...conflict });
+    assert.deepEqual(await graph.follow(im, 'opportunity'), []);
+    assert.equal((await graph.read(mailB)).properties.replyState, 'awaiting_reply');
+  }
+  await upsert({ ...incoming, opportunity: oppA });
+  assert.deepEqual((await graph.follow(im, 'opportunity')).map(row => row.ref), [oppA]);
+  assert.equal((await graph.read(mailA)).properties.replyState, 'replied');
+  assert.equal((await graph.read(mailB)).properties.replyState, 'awaiting_reply');
 });
 
 test('重放旧外发或等时外发不会唤醒休眠和退信线程，新活动和明确人工状态仍生效', async () => {
