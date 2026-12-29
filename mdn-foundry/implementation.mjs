@@ -4773,20 +4773,16 @@ function recordExternalDispatchReceipt({
       }
     }
 
-    // P1/P2 Auto-Hook: when an outbound mail_send / im_send (or linked cross-channel follow-up task_create) succeeds, update or create OutreachThread & close SalesCollateralRequest
-    if (
-      status === 'dispatched' &&
-      (row.properties.operation === 'mail_send' ||
-        row.properties.operation === 'im_send' ||
-        row.properties.operation === 'task_create')
-    ) {
+    // 创建人工待办只证明任务已建，实际触达须由消息派发或后续通信事实确认。
+    if (status === 'dispatched' && ['mail_send', 'im_send'].includes(row.properties.operation)) {
       const nowIso = new Date().toISOString();
       const [linkedThread] = await graph.follow(dispatch, 'outreachThread');
       const [ownerPerson] = await graph.follow(dispatch, 'ownerPerson');
       const [linkedOrg] = await graph.follow(dispatch, 'organization');
       const [linkedOpp] = await graph.follow(dispatch, 'opportunity');
 
-      if (linkedThread) {
+      // 迟到回执不能覆盖已回复、已结束等更新的状态。
+      if (linkedThread?.properties.replyState === 'follow_up_proposed') {
         const tp = linkedThread.properties;
         const nextAttempts = Number(tp.followUpAttemptCount ?? 0) + 1;
         const cadenceDays = tp.cadenceStage === 'd1_receipt_check'
@@ -4804,7 +4800,7 @@ function recordExternalDispatchReceipt({
           followUpAttemptCount: nextAttempts,
           nextFollowUpAt,
         }));
-      } else if (ownerPerson && (row.properties.operation === 'mail_send' || row.properties.operation === 'im_send')) {
+      } else if (!linkedThread && ownerPerson) {
         const ch = row.properties.connector === 'gws_gmail'
           ? 'gmail'
           : row.properties.connector === 'feishu_mail'
@@ -4869,15 +4865,13 @@ function recordExternalDispatchReceipt({
         }
       }
 
-      if (row.properties.operation === 'mail_send' || row.properties.operation === 'im_send') {
-        const linkedColReqs = await graph.follow(dispatch, 'collateralRequests');
-        for (const colReq of linkedColReqs) {
-          if (colReq.properties.status !== 'delivered' && colReq.properties.status !== 'rejected') {
-            await graph.edit(colReq.ref, colReq.revision, withUpdatedAt({
-              status: 'delivered',
-              confirmationState: 'confirmed',
-            }));
-          }
+      const linkedColReqs = await graph.follow(dispatch, 'collateralRequests');
+      for (const colReq of linkedColReqs) {
+        if (colReq.properties.status !== 'delivered' && colReq.properties.status !== 'rejected') {
+          await graph.edit(colReq.ref, colReq.revision, withUpdatedAt({
+            status: 'delivered',
+            confirmationState: 'confirmed',
+          }));
         }
       }
     }
@@ -5110,6 +5104,15 @@ async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, sub
       });
       const dispatchRow = dRes?.items?.[0];
       if (dispatchRow) {
+        const srcId = String(dispatchRow.properties?.sourceId ?? '');
+        const threadSource = srcId && (dispatchRow.properties.sourceSystem === 'aip_outreach_followup' || srcId.startsWith('outreach-'));
+        if (threadSource && dispatchRow.properties.status === 'dispatched') {
+          // 仅在派发回执已落账且链接指向同一来源线程时，跳过重复同步。
+          const linked = await gwPost('/ontology/query', {
+            query: { type: 'OutreachThread', from: { object: dispatchRow.ref, link: 'outreachThread' }, select: ['id'] },
+          });
+          if (linked?.items?.some(item => item.ref.id === srcId)) return;
+        }
         const [orgRes, oppRes] = await Promise.all([
           gwPost('/ontology/query', { query: { type: 'Organization', from: { object: dispatchRow.ref, link: 'organization' } } }).catch(() => null),
           gwPost('/ontology/query', { query: { type: 'Opportunity', from: { object: dispatchRow.ref, link: 'opportunity' } } }).catch(() => null),
@@ -5118,8 +5121,7 @@ async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, sub
         if (oppRes?.items?.[0]?.ref) linkedOppRef = oppRes.items[0].ref;
 
         // Direct match if dispatch was staged by OutreachFollowUpProposalWorkflow (sourceId = thread.id)
-        const srcId = String(dispatchRow.properties?.sourceId ?? '');
-        if (srcId.startsWith('outreach-')) {
+        if (threadSource) {
           const tRes = await gwPost('/ontology/query', { query: { type: 'OutreachThread', where: { id: srcId } } });
           if (tRes?.items?.[0]) existingThread = tRes.items[0];
         }
@@ -5143,6 +5145,7 @@ async function syncDispatchedOutreachThread(callbackMeta, { channel, toList, sub
     //    and advances nextFollowUpAt cleanly WITHOUT creating a duplicate thread!
     if (existingThread) {
       const ep = existingThread.properties;
+      if (['replied', 'closed', 'dormant', 'bounced'].includes(ep.replyState)) return;
       await gwPost('/ontology/actions', {
         action: 'UpsertOutreachThread',
         requestId: `eff-outreach-upd-${callbackMeta.dispatchId}-${Date.now()}`,
@@ -5766,7 +5769,10 @@ async function reconcileOutreachThreadInGraph(graph, {
 
   const [prior] = await graph.queryAll({ type: 'OutreachThread', where: { id: threadId } });
 
-  const effOutbound = lastOutboundAt || (direction === 'outbound' ? nowIso : prior?.properties.lastOutboundAt);
+  const priorOutbound = prior?.properties.lastOutboundAt;
+  const observedOutbound = lastOutboundAt || (direction === 'outbound' ? nowIso : priorOutbound);
+  const effOutbound = priorOutbound && Date.parse(observedOutbound) <= Date.parse(priorOutbound)
+    ? priorOutbound : observedOutbound;
   const effInbound = lastInboundAt || (direction === 'inbound' ? nowIso : prior?.properties.lastInboundAt);
   const outMs = effOutbound ? Date.parse(effOutbound) : 0;
   const inMs = effInbound ? Date.parse(effInbound) : 0;
@@ -5787,11 +5793,11 @@ async function reconcileOutreachThreadInGraph(graph, {
       cadenceStage = 'completed';
       nextFollowUpAt = undefined;
     } else if (outMs > 0) {
-      if (prior && prior.properties.replyState === 'follow_up_proposed') {
+      if (prior && ['follow_up_due', 'follow_up_proposed'].includes(prior.properties.replyState) && priorOutbound === effOutbound) {
+        replyState = prior.properties.replyState;
+      } else if (prior?.properties.replyState === 'follow_up_proposed') {
         replyState = 'follow_up_sent';
         attempts += 1;
-      } else if (prior && ['follow_up_due', 'follow_up_proposed'].includes(prior.properties.replyState) && prior.properties.lastOutboundAt === effOutbound) {
-        replyState = prior.properties.replyState;
       } else {
         replyState = attempts > 0 ? 'follow_up_sent' : 'awaiting_reply';
       }
@@ -6087,6 +6093,14 @@ function scanDueOutreachAndOpportunities({
   });
 }
 
+function dispatchHistoryTime({ updatedAt, recordedAt }) {
+  for (const stamp of [updatedAt, recordedAt]) {
+    const time = Date.parse(stamp);
+    if (Number.isFinite(time)) return time;
+  }
+  return -Infinity;
+}
+
 async function getOutreachFollowUpContext({ thread }, { objects }) {
   const row = await objects.read(thread);
   const [[org], [opp], [latestIntake], dispatches, salesAssets] = await allOrSerial([
@@ -6100,7 +6114,7 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
     () => objects.queryAll({
       type: 'ExternalDispatch',
       from: { object: thread, link: 'externalDispatches' },
-      select: ['id', 'name', 'status', 'operation', 'targetSummary'],
+      select: ['id', 'name', 'status', 'operation', 'targetSummary', 'recordedAt', 'updatedAt', 'confirmationState'],
     }),
     () => objects.queryAll({ type: 'Asset' }),
   ]);
@@ -6208,7 +6222,19 @@ async function getOutreachFollowUpContext({ thread }, { objects }) {
     },
     latestIntake: latestIntake ? { id: latestIntake.ref.id, channel: latestIntake.properties.channel, topicSummary: latestIntake.properties.topicSummary, occurredAt: latestIntake.properties.occurredAt } : null,
     recentIntakes,
-    priorDispatches: dispatches.map(d => ({ id: d.ref.id, name: d.properties.name, status: d.properties.status, operation: d.properties.operation, targetSummary: d.properties.targetSummary })),
+    // 派发完成只代表对应操作已执行，不能据此判断客户是否收到或回复。
+    priorDispatches: dispatches.map(({ ref, properties: p }) => {
+      let dispatchOutcome = null;
+      if (p.status === 'dispatched') {
+        if (p.operation === 'task_create') dispatchOutcome = 'task_created';
+        if (['mail_send', 'im_send'].includes(p.operation)) dispatchOutcome = 'message_dispatched';
+      }
+      return {
+        id: ref.id, name: p.name, status: p.status, operation: p.operation, targetSummary: p.targetSummary,
+        recordedAt: p.recordedAt ?? null, updatedAt: p.updatedAt ?? null,
+        confirmationState: p.confirmationState ?? null, dispatchOutcome,
+      };
+    }).sort((a, b) => dispatchHistoryTime(b) - dispatchHistoryTime(a) || a.id.localeCompare(b.id)),
     salesCollateralAssets: collateralAssets,
   };
 }
