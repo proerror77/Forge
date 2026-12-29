@@ -54,41 +54,78 @@ const HEAVY_READS = new Set([
   'ontology_follow_links', 'ontology_evaluate_set', 'ontology_aggregate_set',
 ]);
 const READ_CONCURRENCY = 2;
-const READ_QUEUE_LIMIT = 12;
+const READ_PER_CLIENT = 12;
 const POINT_CONCURRENCY = 8;
-const POINT_QUEUE_LIMIT = 64;
+const POINT_PER_CLIENT = 64;
+// 每域每类保留两份单客户等候额度，单个请求体最多 4 MiB。
+const QUEUED_BYTES_PER_CLIENT = 2 * MAX_BODY_BYTES;
 const READ_QUEUE_WAIT_MS = 2_000;
 
 class ReadBusyError extends Error {}
 
 class ReadQueue {
   active = 0;
-  waiting = [];
+  clients = new Map();
+  queued = 0;
+  bytes = 0;
 
-  constructor(concurrency, queueLimit) {
+  constructor(concurrency, perClient) {
     this.concurrency = concurrency;
-    this.queueLimit = queueLimit;
+    this.perClient = perClient;
   }
 
-  async acquire(ctx) {
+  async acquire(ctx, clientId) {
+    const { request } = ctx;
+    if (request?.response.destroyed) throw new Error('Client disconnected');
     if (this.active < this.concurrency) {
       this.active++;
       return;
     }
     const started = performance.now();
-    const remaining = Math.min(
-      READ_QUEUE_WAIT_MS - ctx.queueWaitMs,
-      (ctx.linkDeadline ?? ctx.request?.deadline ?? Infinity) - started,
+    const deadline = Math.min(
+      started + READ_QUEUE_WAIT_MS - ctx.queueWaitMs,
+      ctx.linkDeadline ?? request?.deadline ?? Infinity,
     );
-    if (this.waiting.length >= this.queueLimit || remaining <= 0) throw new ReadBusyError();
+    const client = this.clients.get(clientId) ?? { waiting: new Set(), bodies: new Map(), bytes: 0 };
+    // 同一 HTTP 批次在该队列只计一次请求体，最后一项离开时归还。
+    const body = request?.response;
+    const refs = client.bodies.get(body) ?? 0;
+    const bytes = request?.bodyBytes ?? 0;
+    if (deadline <= started || client.waiting.size >= this.perClient || this.queued >= 2 * this.perClient ||
+        (!refs && (client.bytes + bytes > QUEUED_BYTES_PER_CLIENT || this.bytes + bytes > 2 * QUEUED_BYTES_PER_CLIENT))) {
+      throw new ReadBusyError();
+    }
+    ctx.queued = true;
     try {
       await new Promise((resolve, reject) => {
-        const waiter = { resolve, reject, deadline: started + remaining };
-        waiter.timer = setTimeout(() => {
-          this.waiting.splice(this.waiting.indexOf(waiter), 1);
-          reject(new ReadBusyError());
-        }, remaining);
-        this.waiting.push(waiter);
+        const finish = error => {
+          if (!client.waiting.delete(waiter)) return;
+          clearTimeout(timer);
+          request?.pending.delete(cancel);
+          this.queued--;
+          const remaining = client.bodies.get(body) - 1;
+          if (remaining) client.bodies.set(body, remaining);
+          else {
+            client.bodies.delete(body);
+            client.bytes -= bytes;
+            this.bytes -= bytes;
+          }
+          if (!client.waiting.size) this.clients.delete(clientId);
+          if (error) reject(error);
+          else resolve();
+        };
+        const cancel = () => finish(new Error('Client disconnected'));
+        const waiter = { deadline, finish };
+        const timer = setTimeout(() => finish(new ReadBusyError()), Math.ceil(deadline - started));
+        this.clients.set(clientId, client);
+        client.bodies.set(body, refs + 1);
+        if (!refs) {
+          client.bytes += bytes;
+          this.bytes += bytes;
+        }
+        this.queued++;
+        client.waiting.add(waiter);
+        request?.pending.add(cancel);
       });
     } finally {
       ctx.queueWaitMs += performance.now() - started;
@@ -96,15 +133,20 @@ class ReadQueue {
   }
 
   release() {
-    while (this.waiting.length) {
-      const waiter = this.waiting.shift();
-      clearTimeout(waiter.timer);
-      // A stalled event loop can delay the timeout callback past the deadline.
-      if (performance.now() < waiter.deadline) {
-        waiter.resolve(); // Transfer this slot directly to the oldest live waiter.
-        return;
+    // 身份间轮转，同一身份按到达顺序。定时器即使延迟，也不派发过期项。
+    while (this.clients.size) {
+      const [id, client] = this.clients.entries().next().value;
+      const waiter = client.waiting.values().next().value;
+      if (performance.now() >= waiter.deadline) {
+        waiter.finish(new ReadBusyError());
+        continue;
       }
-      waiter.reject(new ReadBusyError());
+      waiter.finish();
+      if (client.waiting.size) {
+        this.clients.delete(id);
+        this.clients.set(id, client);
+      }
+      return;
     }
     this.active--;
   }
@@ -1168,8 +1210,10 @@ export function createGatewayServer(options = {}) {
     scheduling: 'lifo',
   });
 
-  const readQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(READ_CONCURRENCY, READ_QUEUE_LIMIT)]));
-  const pointQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(POINT_CONCURRENCY, POINT_QUEUE_LIMIT)]));
+  const readTimeoutMs = Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
+    ? config.upstreamTimeoutMs : null;
+  const readQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(READ_CONCURRENCY, READ_PER_CLIENT)]));
+  const pointQueues = new Map(VALID_ONTOLOGIES.map(key => [key, new ReadQueue(POINT_CONCURRENCY, POINT_PER_CLIENT)]));
   const fileCache = new Map();
   let compiledCache = null;
   const compiledByDigest = new Map(); // releaseDigest -> compiled catalog (LRU-capped)
@@ -1645,36 +1689,42 @@ export function createGatewayServer(options = {}) {
     }
   }
 
+  function recheckRead(up, principal, ctx, binding) {
+    if (ctx.request.response.destroyed) throw new Error('Client disconnected');
+    ctx.request.reauthorize();
+    if ((ctx.queued || ctx.linkDeadline) &&
+        (getCompiledCatalog().routes.get(ctx.tool) !== ctx.route ||
+         !isDeepStrictEqual(getUpstreamToken(up, principal), binding))) {
+      throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Read authorization changed');
+    }
+  }
+
   async function callUpstreamMcp(up, method, params = {}, principal, auditCtx = null) {
     const request = auditCtx?.request;
-    if (request?.deadline <= performance.now()) throw new ReadBusyError();
-    const binding = getUpstreamToken(up, principal);
-    if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
-
     const pointRead = params.name === 'ontology_read_object' && !auditCtx?.linkDeadline;
     const heavyRead = HEAVY_READS.has(params.name) || (params.name === 'ontology_read_object' && !pointRead);
     const queue = pointRead ? pointQueues.get(up.key) : heavyRead ? readQueues.get(up.key) : null;
-    if (queue) await queue.acquire(auditCtx);
+    const deadline = auditCtx?.linkDeadline ?? (queue && request?.deadline);
+    if (deadline && deadline <= performance.now()) throw new ReadBusyError();
+    const binding = auditCtx?.linkBinding ?? getUpstreamToken(up, principal);
+    if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
+    if (queue) await queue.acquire(auditCtx, principal.clientId);
     let res;
     let dispatched = false;
     try {
-      if (pointRead && request) {
-        if (request.response.destroyed) throw new Error('Client disconnected');
-        request.reauthorize();
-        if (auditCtx.queueWaitMs > 0 && (getCompiledCatalog().routes.get(auditCtx.tool) !== auditCtx.route ||
-            !isDeepStrictEqual(getUpstreamToken(up, principal), binding))) {
-          throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Point read authorization changed');
-        }
-      }
       if (params.name === 'ontology_read_object' && auditCtx?.linkDeadline) {
         // Probe only after admission, before the object read. A cached or in-flight probe
         // could belong to a different release window.
+        if (request && auditCtx.queued) recheckRead(up, principal, auditCtx, binding);
+        auditCtx.linkBinding = binding;
         auditCtx.linkStart = await probeUpstreamHealth(up, auditCtx.linkDeadline);
       }
-      const deadline = auditCtx?.linkDeadline ?? request?.deadline;
-      const timeoutMs = deadline ? Math.ceil(deadline - performance.now()) : config.upstreamTimeoutMs;
-      if (request?.deadline && timeoutMs <= 0) throw new ReadBusyError();
+      if (queue && request) recheckRead(up, principal, auditCtx, binding);
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
+      const now = performance.now();
+      const timeoutMs = deadline ? Math.ceil(deadline - now) : config.upstreamTimeoutMs;
       if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
+      if (deadline && timeoutMs <= 0) throw new ReadBusyError();
       dispatched = true;
       res = await pooledHttpRequest(up.mcpUrl, {
         method: 'POST',
@@ -1685,7 +1735,7 @@ export function createGatewayServer(options = {}) {
           'x-mdn-caller-client-id': principal.clientId,
           'x-mdn-caller-role': principal.role,
         },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+        body,
         timeoutMs,
       });
     } catch (err) {
@@ -2498,8 +2548,10 @@ export function createGatewayServer(options = {}) {
 
     const catalog = getCompiledCatalog();
     const route = catalog.routes.get(name);
-    // 目录刷新后，延后执行的点读不能改为其他操作或切到另一域。
-    if (!route || (request?.pointDomain && (route.kind !== 'get_object' || route.ontKey !== request.pointDomain))) {
+    auditCtx.tool = name;
+    auditCtx.route = route;
+    // 目录刷新后，延后执行的读取不能改为其他操作或切到另一域。
+    if (!route || (request?.expectedRoute && route !== request.expectedRoute)) {
       const res = jsonTextResult(
         {
           status: 403,
@@ -2785,13 +2837,10 @@ export function createGatewayServer(options = {}) {
         });
         if (links.some(link => link.navigation)) {
           // One budget for both release probes, the object and all of its relationships.
-          auditCtx.linkDeadline = Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
-            ? performance.now() + config.upstreamTimeoutMs : Infinity;
+          auditCtx.linkDeadline = request?.deadline ?? (performance.now() + (readTimeoutMs ?? Infinity));
         }
         const readArgs = { object: { type: objectType, id } };
         if (typeof args._scenarioId === 'string') readArgs.scenarioId = args._scenarioId;
-        auditCtx.tool = name;
-        auditCtx.route = route;
         const objRes = await callUpstreamMcp(
           up,
           'tools/call',
@@ -3337,33 +3386,53 @@ export function createGatewayServer(options = {}) {
   }
 
   async function handleBatch(messages, principal, request) {
-    // 仅对纯点读大批次分域按需取下一项。实际调用仍逐条核对权限和当前发布。
-    const batchStarted = performance.now();
-    const deadline = batchStarted + (Number.isFinite(config.upstreamTimeoutMs) && config.upstreamTimeoutMs > 0
-      ? config.upstreamTimeoutMs : DEFAULT_UPSTREAM_TIMEOUT_MS);
-    const dispatchAll = () => Promise.all(messages.map(m => handleJsonRpcMessage(m, principal, request)));
-    if (messages.length <= POINT_CONCURRENCY) return dispatchAll();
-    const groups = new Map();
-    for (const [i, msg] of messages.entries()) {
-      const route = compiledCache?.routes.get(msg?.params?.name);
-      if (msg?.method !== 'tools/call' || route?.kind !== 'get_object' || msg.params.arguments?.followLinks?.length) {
-        return dispatchAll();
-      }
-      if (!groups.has(route.ontKey)) groups.set(route.ontKey, []);
-      groups.get(route.ontKey).push(i);
+    if (messages.length <= POINT_CONCURRENCY) {
+      return Promise.all(messages.map(m => handleJsonRpcMessage(m, principal, request)));
     }
+    const batchStarted = performance.now();
     const results = new Array(messages.length);
     const workers = [];
-    for (const [pointDomain, indices] of groups) {
-      const context = { ...request, pointDomain, batchStarted, deadline };
+    const groups = new Map();
+    let routes;
+    let onlyPoints = true;
+    for (const [i, msg] of messages.entries()) {
+      if (!routes && msg?.method === 'tools/call') {
+        try {
+          routes = getCompiledCatalog().routes;
+        } catch {
+          // 预分类只用于调度。禁用分组，由每条 RPC 自行读取当前目录、核验权限或返回错误。
+          routes = new Map();
+        }
+      }
+      const route = msg?.method === 'tools/call' && routes.get(msg.params?.name);
+      const point = route?.kind === 'get_object' && !msg.params.arguments?.followLinks?.length;
+      if (!point) onlyPoints = false;
+      const queue = point ? pointQueues.get(route.ontKey)
+        : ['get_object', 'query_objects', 'query_function', 'sql_query', 'semantic_search'].includes(route?.kind)
+          ? readQueues.get(route.ontKey) : null;
+      if (!queue) {
+        // 写入、场景和协议消息不等待任一域的读取。
+        workers.push(handleJsonRpcMessage(msg, principal, request).then(row => { results[i] = row; }));
+        continue;
+      }
+      if (!groups.has(queue)) groups.set(queue, []);
+      groups.get(queue).push({ i, route });
+    }
+    const deadline = request.deadline ?? (onlyPoints ? batchStarted + DEFAULT_UPSTREAM_TIMEOUT_MS : undefined);
+    for (const [queue, entries] of groups) {
+      // 纯点读按活动名额取下一项。混合批次多给一个工位返回原有的 429，
+      // 避免整个大批次同时创建读取 Promise，也不在队列外另等一轮。
+      const width = onlyPoints ? queue.concurrency : queue.concurrency + queue.perClient + 1;
       let next = 0;
       const run = async () => {
-        while (!request.response.destroyed && next < indices.length) {
-          const i = indices[next++];
-          results[i] = await handleJsonRpcMessage(messages[i], principal, context);
+        while (!request.response.destroyed && next < entries.length) {
+          const { i, route } = entries[next++];
+          results[i] = await handleJsonRpcMessage(messages[i], principal, {
+            ...request, expectedRoute: route, batchStarted, deadline,
+          });
         }
       };
-      for (let i = 0; i < Math.min(POINT_CONCURRENCY, indices.length); i++) workers.push(run());
+      for (let i = 0; i < Math.min(width, entries.length); i++) workers.push(run());
     }
     await Promise.all(workers);
     return results;
@@ -3513,10 +3582,11 @@ export function createGatewayServer(options = {}) {
       const principal = auth.principal;
       const request = {
         response: res,
+        pending: new Set(),
         reauthorize() {
           const current = inspectAuth(req, { requiredMode: routeMode });
           if (current.status !== 'authenticated' || !isDeepStrictEqual(current.principal, principal)) {
-            throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Point read authorization changed');
+            throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Read authorization changed');
           }
         },
       };
@@ -3543,6 +3613,12 @@ export function createGatewayServer(options = {}) {
         return;
       }
 
+      if (readTimeoutMs) request.deadline = performance.now() + readTimeoutMs;
+      request.bodyBytes = Buffer.byteLength(rawBody);
+      res.once('close', () => {
+        for (const cancel of request.pending) cancel();
+      });
+      if (res.destroyed) return;
       if (Array.isArray(parsed)) {
         if (parsed.length === 0) {
           respondJson(400, {
@@ -3564,6 +3640,7 @@ export function createGatewayServer(options = {}) {
       }
 
       const response = await handleJsonRpcMessage(parsed, principal, request);
+      if (res.destroyed) return;
       if (response === null) {
         res.writeHead(202);
         res.end();
