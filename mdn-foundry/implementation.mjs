@@ -8355,33 +8355,49 @@ export function createPromotedPromptLoader(loaderOptions = {}) {
 export const AIP_TOOL_NUDGE = '请使用工具完成操作：先读取上下文，调用对应发布 Action 暂存提案，最后调 submit_workflow_proposal({})。';
 
 export function resolveSystemPromptForWorkflow(promptText) {
-  const text = String(promptText ?? '');
-  if (text.includes('GetMeetingFollowThroughContext') || text.includes('ProposePostMeetingFollowThrough')) {
+  const text = String(promptText ?? '').trimEnd();
+  // Foundry 在末行传递任务载荷。目录和用户文本中提到的工作流并不代表本次分配。
+  const line = text.slice(text.lastIndexOf('\n') + 1);
+  let task;
+  if (line.startsWith('{')) {
+    try { task = JSON.parse(line); } catch { /* 旧版纯文本提示 */ }
+  }
+  if (task && Object.hasOwn(task, 'userRequest')) {
+    return {
+      workflowKey: 'unmapped',
+      systemPrompt: '你是 MDNCompany 助手。先根据本次授权的 Ontology 确认目标对象、接口属性和关系路径，再按用户请求选择可用工具。只读任务只做查询。执行变更前先确认已发布的 Action 合约及授权，信息不足时请求澄清。',
+      nudge: '请根据当前 Ontology 和任务权限选择工具完成用户请求，缺少必要信息时请求澄清。',
+    };
+  }
+
+  // 旧提示及历史迁移探针没有同时提供 Scenario 和目录，保留原有匹配方式。
+  const scoped = task?.scenarioId && Object.hasOwn(task, 'ontology');
+  const has = (items, name) => Array.isArray(items) && items.some(item => item?.apiName === name);
+  const matches = (type, fn, action) => scoped
+    ? task.object?.type === type && has(task.ontology?.functions, fn) && has(task.ontology?.actions, action)
+    : text.includes(fn) || text.includes(action) || (type !== 'Evidence' && text.includes(type));
+  if (matches('Evidence', 'GetMeetingFollowThroughContext', 'ProposePostMeetingFollowThrough')) {
     return {
       workflowKey: 'post_meeting',
       systemPrompt: AIP_POST_MEETING_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetMeetingFollowThroughContext)，再调 apply_action(ProposePostMeetingFollowThrough)，最后调 submit_workflow_proposal({})。',
     };
   }
-  if (text.includes('GetOutreachFollowUpContext') || text.includes('ProposeOutreachFollowUp') || text.includes('OutreachThread')) {
+  if (matches('OutreachThread', 'GetOutreachFollowUpContext', 'ProposeOutreachFollowUp')) {
     return {
       workflowKey: 'outreach',
       systemPrompt: AIP_OUTREACH_FOLLOWUP_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetOutreachFollowUpContext)，再调 apply_action(ProposeOutreachFollowUp)，最后调 submit_workflow_proposal({})。',
     };
   }
-  if (text.includes('GetSalesCollateralContext') || text.includes('ProposeTailoredSalesCollateral') || text.includes('SalesCollateralRequest')) {
+  if (matches('SalesCollateralRequest', 'GetSalesCollateralContext', 'ProposeTailoredSalesCollateral')) {
     return {
       workflowKey: 'sales_collateral',
       systemPrompt: AIP_SALES_COLLATERAL_SYSTEM_PROMPT,
       nudge: '请使用工具完成操作：先调 evaluate_function(GetSalesCollateralContext)，再调 apply_action(ProposeTailoredSalesCollateral)，最后调 submit_workflow_proposal({})。',
     };
   }
-  if (
-    text.includes('GetCommunicationIntakeContext') ||
-    text.includes('ProposeCommunicationIntakeConsultation') ||
-    text.includes('CommunicationIntake')
-  ) {
+  if (matches('CommunicationIntake', 'GetCommunicationIntakeContext', 'ProposeCommunicationIntakeConsultation')) {
     return {
       workflowKey: 'consultation',
       systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
@@ -8390,7 +8406,9 @@ export function resolveSystemPromptForWorkflow(promptText) {
   }
   return {
     workflowKey: 'unmapped',
-    systemPrompt: AIP_CONSULTATION_SYSTEM_PROMPT,
+    systemPrompt: scoped
+      ? '仅在分配的 Scenario 内，按本次目标和 Ontology 中获准的函数、动作处理指定对象。读取结果后提交提案供独立审阅，不得自行选择其他工作流。'
+      : AIP_CONSULTATION_SYSTEM_PROMPT,
     nudge: AIP_TOOL_NUDGE,
   };
 }

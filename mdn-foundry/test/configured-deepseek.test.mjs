@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { createDeepSeekAgentDriver } from '../implementation.mjs';
+import { createDeepSeekAgentDriver, resolveSystemPromptForWorkflow } from '../implementation.mjs';
 
 const token = 'synthetic-driver-token';
 const model = { provider: 'deepseek', name: 'deepseek-flash' };
@@ -22,6 +22,29 @@ function completion(tool, args) {
     { id: 'call-' + tool, type: 'function', function: { name: tool, arguments: JSON.stringify(args) } },
   ] } }] };
 }
+
+test('认知任务只按目标、获准的读取函数和提案动作选择专用提示', () => {
+  const routes = [
+    ['Evidence', 'GetMeetingFollowThroughContext', 'ProposePostMeetingFollowThrough', 'post_meeting'],
+    ['OutreachThread', 'GetOutreachFollowUpContext', 'ProposeOutreachFollowUp', 'outreach'],
+    ['SalesCollateralRequest', 'GetSalesCollateralContext', 'ProposeTailoredSalesCollateral', 'sales_collateral'],
+    ['CommunicationIntake', 'GetCommunicationIntakeContext', 'ProposeCommunicationIntakeConsultation', 'consultation'],
+  ];
+  const route = (type, functions, actions) => resolveSystemPromptForWorkflow('Instructions\n' + JSON.stringify({
+    scenarioId: 'assigned', object: { type, id: 'one' }, goal: '提及 GetMeetingFollowThroughContext 和 OutreachThread',
+    ontology: { functions, actions, objects: routes.map(([apiName]) => ({ apiName })) },
+  }));
+  for (const [type, fn, action, expected] of routes) {
+    const functions = [{ apiName: fn, description: 'GetMeetingFollowThroughContext' }];
+    const actions = [{ apiName: action }];
+    assert.equal(route(type, functions, actions).workflowKey, expected);
+    for (const decision of [route(type, [], actions), route(type, functions, []), route('Other', functions, actions)]) {
+      assert.equal(decision.workflowKey, 'unmapped');
+      assert.match(decision.systemPrompt, /Scenario/);
+      assert.doesNotMatch(decision.systemPrompt + decision.nudge, /GetCommunicationIntakeContext|Propose[A-Z]/);
+    }
+  }
+});
 
 test('configured driver controls every HTTP turn and retains exact prompt and goal', async t => {
   const requests = [];
@@ -211,6 +234,25 @@ test('configured driver controls every HTTP turn and retains exact prompt and go
   assert.equal(overlayReads, 0);
   assert.deepEqual(provenance, []);
   assert.deepEqual(driver.getPromptProvenanceHistory(), []);
+
+  for (const userRequest of ['经营总览', '商机管线', '客户', '查询 ProposePostMeetingFollowThrough 的定义']) {
+    const ordinary = 'Use the authorized Ontology\n' + JSON.stringify({
+      taskId: 'task', userRequest, ontology: {
+        objects: [{ apiName: 'OutreachThread' }], functions: [{ apiName: 'GetMeetingFollowThroughContext' }],
+      },
+    });
+    requests.length = 0;
+    process.env.MDN_AIP_MAX_TURNS = '4';
+    await legacyDriver.run(ordinary, tools, signal);
+    const first = requests[0].body.messages;
+    assert.equal(first[1].content, ordinary);
+    assert.match(first[0].content, /Ontology/);
+    assert.match(requests[1].body.messages.at(-1).content, /Ontology/);
+    for (const { body } of requests) {
+      const prompts = body.messages.filter((_, i) => i !== 1).map(m => m.content).join(' ');
+      assert.doesNotMatch(prompts, /GetMeetingFollowThroughContext|OutreachThread|submit_workflow_proposal|Propose[A-Z]/);
+    }
+  }
 });
 
 test('configured driver honors multi-model supportedModels, fails closed on unsupported models, and retires default overlay with legacy_prompt_mapping logs', async t => {
