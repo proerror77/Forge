@@ -225,7 +225,14 @@ export async function runIntegrity({
     try { probe = await prepare({ ...options, run: false }); }
     catch { state.error = 'archive_failed'; }
     const health = coverage(probe);
-    const changed = JSON.stringify(state.health) !== JSON.stringify(health);
+    const prevHealth = state.health;
+    const changed = JSON.stringify(prevHealth) !== JSON.stringify(health);
+    const healthStrictlyImproved =
+      !health.gap ||
+      (prevHealth && count(prevHealth.unknownShardCount) !== null && count(health.unknownShardCount) !== null &&
+        health.unknownShardCount < prevHealth.unknownShardCount) ||
+      (prevHealth && count(prevHealth.ftsFailureCount) !== null && count(health.ftsFailureCount) !== null &&
+        health.ftsFailureCount < prevHealth.ftsFailureCount);
     const verifiedScope = typeof probe?.scopeHash === 'string' && probe.scopeHash.trim() &&
       probe.status !== 'waiting_snapshot' && health.checkedChatCount > 0 && health.expired === false
       ? probe.scopeHash : null;
@@ -235,14 +242,19 @@ export async function runIntegrity({
     state.lastCheckedAt = at;
     if (health.gap && !state.gap) {
       const openedAt = !state.lastClosedAt && firstObservedAt ? iso(Date.parse(firstObservedAt)) : at;
-      state.gap = { id: 'wx-gap-' + now, openedAt, candidates: 0, scopeHash: verifiedScope };
+      state.gap = { id: 'wx-gap-' + now, openedAt, candidates: 0, scopeHash: verifiedScope, stalledBackfills: 0 };
       state.batch = state.reconciliation = null;
       event('DataGap', state.gap.id + '-open', {
         gapId: state.gap.id, status: 'open', openedAt, coverage: health,
       });
-    } else if (state.gap && !state.gap.scopeHash && verifiedScope) {
-      // 首次检查若缺少或读取快照失败，待首个未过期且非空的快照到达后一次性补齐作用域；已有非空作用域绝不改写。
-      state.gap.scopeHash = verifiedScope;
+    } else if (state.gap) {
+      if (!state.gap.scopeHash && verifiedScope) {
+        // 首次检查若缺少或读取快照失败，待首个未过期且非空的快照到达后一次性补齐作用域；已有非空作用域绝不改写。
+        state.gap.scopeHash = verifiedScope;
+      }
+      if (healthStrictlyImproved) {
+        state.gap.stalledBackfills = 0;
+      }
     }
     persist();
 
@@ -252,8 +264,22 @@ export async function runIntegrity({
       // Calendar boundaries are in Shanghai. Monday begins a new week.
       const day = Math.floor((now + 8 * 3600_000) / DAY);
       const week = Math.floor((day + 3) / 7);
-      const days = gap.week !== week ? 30 : gap.day !== day ? 7 : 3;
-      if (probe && (days > 3 || now - gap.lastRun >= HALF_HOUR || (changed && !health.gap))) {
+      const baseDays = gap.week !== week ? 30 : gap.day !== day ? 7 : 3;
+      const gapSpanDays = Math.ceil((now - Date.parse(openedAt)) / DAY) + 1;
+      const days = !health.gap && gapSpanDays > baseDays
+        ? Math.min(90, Math.max(baseDays, gapSpanDays))
+        : baseDays;
+      const stalledCount = count(gap.stalledBackfills) ?? 0;
+      const stalledStaticGap =
+        health.gap &&
+        (health.ftsFailureCount > 0 || state.batch?.status === 'waiting_snapshot' || gap.lastFailedAt === gap.lastRun) &&
+        ((state.batch ? state.batch.candidates : gap.candidates) ?? 0) === 0;
+      const retryInterval = stalledStaticGap && stalledCount > 0
+        ? Math.min(6 * 3600_000, HALF_HOUR * (2 ** Math.min(4, stalledCount)))
+        : HALF_HOUR;
+      const dueByCalendarSweep =
+        days > 3 && !(gap.lastFailedAt === gap.lastRun && gap.lastRun !== undefined && now - gap.lastRun < retryInterval);
+      if (probe && (dueByCalendarSweep || (gap.lastRun !== undefined && now - gap.lastRun >= retryInterval) || (changed && !health.gap))) {
         const queuePath = join(dir, gapId + '-candidates.json');
         audits.start(days);
         let batch, result;
@@ -270,9 +296,15 @@ export async function runIntegrity({
           audits.record({ type: 'BackfillRun', id: gapId + '-batch-' + now, at,
             details: { gapId, days, status, completeCoverage: batch.completeCoverage === true, ...stats } }, count(batch.queueCount));
           result = await audits.reconcile();
+          if ((stats.candidates ?? 0) > 0 || healthStrictlyImproved) {
+            gap.stalledBackfills = 0;
+          } else if (health.gap && (health.ftsFailureCount > 0 || status === 'waiting_snapshot')) {
+            gap.stalledBackfills = (count(gap.stalledBackfills) ?? 0) + 1;
+          }
         } else {
           audits.record({ type: 'BackfillRun', id: gapId + '-failed-' + now, at,
             details: { gapId, days, status: state.error } });
+          gap.stalledBackfills = (count(gap.stalledBackfills) ?? 0) + 1;
         }
         audits.finish(batch, result, verifiedScope);
         if (!state.error) {

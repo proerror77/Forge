@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createGatewayConfig, createGatewayServer } from './gateway.mjs';
 import { buildProvisionedTokensDoc, GEO_BOT_ALLOWED_TOOLS } from './setup-mdn-mcp.mjs';
+import { deliveryObjectTypes } from '../mdn-foundry/ontology/delivery-governance.mjs';
+import { interfaceTypes } from '../mdn-foundry/ontology/foundation.mjs';
 import {
   createPolicyMiddleware,
   createTokenVerifier,
@@ -793,6 +795,54 @@ test('直接写入前核实当前本体定义，拒绝缓存过期、未提供�
   assert.equal(h.personalMock.healthRequests.length, 0);
 });
 
+test('接口动作写入前核实活动定义和当前身份，摘要缺失或变更时禁止派发', async t => {
+  const token = 'mdn_mcp_interface_operator_777777777777777';
+  const h = await createTestHarness(t, {
+    gatewayTokens: { operator: { token, role: 'operator', ontologies: ['company'] } },
+    companyTokens: { operator: { token: 'synthetic-operator' } }, personalTokens: {},
+  });
+  const installed = JSON.parse(readFileSync(h.companyOntologyFile, 'utf8'));
+  installed.digest = 'synthetic-blockable';
+  h.companyMock.setDigest(installed.digest);
+  const project = deliveryObjectTypes.find(x => x.apiName === 'Project');
+  installed.document.interfaceTypes = interfaceTypes.filter(x => x.apiName === 'Blockable');
+  installed.document.objectTypes.find(x => x.apiName === 'Project').interfaces = {
+    Blockable: project.interfaces.Blockable,
+  };
+  writeFileSync(h.companyOntologyFile, JSON.stringify(installed));
+  const name = 'company_execute_interface_action';
+  const args = {
+    interface: 'Blockable', action: 'recordBlocker', object: { type: 'Project', id: 'synthetic-project' },
+    parameters: { id: 'synthetic-dependency', name: '等待评审', kind: 'external_wait', reason: '等待评审' },
+  };
+  const call = () => h.rpc(token, 'tools/call', { name, arguments: args });
+  await h.rpc(token, 'tools/call', { name: 'mdn_ontology_overview', arguments: {} });
+  for (const digest of [undefined, 'changed-definition']) {
+    h.companyMock.setDigest(digest);
+    const result = await call();
+    assert.equal(h.companyMock.mcpRequests.length, 0);
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent.code, 'ONTOLOGY_DEFINITION_UNAVAILABLE');
+  }
+
+  h.companyMock.setDigest(installed.digest);
+  assert.notEqual((await call()).isError, true);
+  assert.equal(h.companyMock.mcpRequests.length, 1);
+  const dispatched = h.companyMock.mcpRequests[0].rpc.params;
+  assert.equal(dispatched.name, 'ontology_execute_interface_action');
+  assert.equal(dispatched.arguments.interface, 'Blockable');
+  assert.equal(dispatched.arguments.action, 'recordBlocker');
+  assert.deepEqual(dispatched.arguments.object, args.object);
+
+  h.companyMock.setProbe(() => {
+    const doc = JSON.parse(readFileSync(h.gatewayTokensFile, 'utf8'));
+    doc.tokens.operator.deniedTools = [name];
+    writeFileSync(h.gatewayTokensFile, JSON.stringify(doc));
+  });
+  assert.equal((await call()).structuredContent.code, 'FORBIDDEN_TOOL');
+  assert.equal(h.companyMock.mcpRequests.length, 1);
+});
+
 test('catalog Link apiNames and relationship ends traverse the scoped source type', async t => {
   const token = 'mdn_mcp_link_operator_777777777777777';
   const h = await createTestHarness(t, {
@@ -1021,8 +1071,14 @@ test('Test 5: caller readback (whoami & overview), /health redaction, reviewer s
 
   // 5c. Legacy operator backward compatibility + exact caller readback in mdn_whoami & mdn_ontology_overview
   const opTools = await h.rpc(LEGACY_OPERATOR_TOKEN, 'tools/list', {});
-  assert.equal(opTools.tools.length, 157);
+  assert.equal(opTools.tools.length, 163);
   const opToolNames = new Set(opTools.tools.map(t => t.name));
+  assert.equal(opToolNames.has('company_evaluate_object_set'), true);
+  assert.equal(opToolNames.has('company_aggregate_object_set'), true);
+  assert.equal(opToolNames.has('company_analyze_scenario_impact'), true);
+  assert.equal(opToolNames.has('personal_evaluate_object_set'), true);
+  assert.equal(opToolNames.has('personal_aggregate_object_set'), true);
+  assert.equal(opToolNames.has('personal_analyze_scenario_impact'), true);
   assert.equal(opToolNames.has('company_RegisterWebPage'), true);
   assert.equal(opToolNames.has('company_ProposeExternalDistribution'), true);
   assert.equal(opToolNames.has('company_GetSeoGeoOpsOverview'), true);

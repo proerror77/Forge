@@ -43,12 +43,14 @@ async function registerSingleTrack({
   endpointName,
   endpointVersion,
   endpointUrl,
+  healthUrl,
   inputSchema,
   outputSchema,
   boundFunctions,
   artifact,
   artifactUri,
   secretRef,
+  bundleDigest,
   transition = 'bind',
   reason,
 }) {
@@ -62,6 +64,7 @@ async function registerSingleTrack({
     kind: 'ml_model',
     executionMode: 'sync',
     endpointUrl,
+    ...(healthUrl ? { healthUrl } : {}),
     timeoutMs: 5000,
     maxResponseBytes: 262_144,
     classification: INTERNAL_CLASSIFICATION,
@@ -198,6 +201,7 @@ async function registerSingleTrack({
       endpointId: endpoint.id,
       artifactId: modelArtifact.id,
       artifactDigest: artifact.artifactDigest,
+      ...(bundleDigest ? { bundleDigest } : {}),
       transition,
       reason:
         reason ||
@@ -232,6 +236,7 @@ export async function registerAndBindDualTrackModels({
   opportunityArtifactPath,
   opportunityArtifactUri,
   secretRef,
+  bundleDigest,
   transition = 'bind',
   reason,
   fetcher = fetch,
@@ -276,12 +281,14 @@ export async function registerAndBindDualTrackModels({
     endpointName: INTAKE_ENDPOINT_NAME,
     endpointVersion,
     endpointUrl: `${mlBase}/score/intake`,
+    healthUrl: `${mlBase}/health/intake`,
     inputSchema: INTAKE_INPUT_SCHEMA,
     outputSchema: INTAKE_OUTPUT_SCHEMA,
     boundFunctions: BOUND_INTAKE_FUNCTIONS,
     artifact: loadedIntake,
     artifactUri: finalIntakeUri,
     secretRef,
+    bundleDigest,
     transition,
     reason,
   });
@@ -293,12 +300,14 @@ export async function registerAndBindDualTrackModels({
     endpointName: OPPORTUNITY_ENDPOINT_NAME,
     endpointVersion,
     endpointUrl: `${mlBase}/score/opportunity`,
+    healthUrl: `${mlBase}/health/opportunity`,
     inputSchema: OPPORTUNITY_INPUT_SCHEMA,
     outputSchema: OPPORTUNITY_OUTPUT_SCHEMA,
     boundFunctions: BOUND_OPPORTUNITY_FUNCTIONS,
     artifact: loadedOpp,
     artifactUri: finalOppUri,
     secretRef,
+    bundleDigest,
     transition,
     reason,
   });
@@ -326,6 +335,7 @@ function parseArgs(argv) {
     else if (tok === '--opportunity-artifact') args.opportunityArtifactPath = argv[++i];
     else if (tok === '--endpoint-version') args.endpointVersion = argv[++i];
     else if (tok === '--secret-ref') args.secretRef = argv[++i];
+    else if (tok === '--bundle-digest') args.bundleDigest = argv[++i];
     else if (tok === '--transition') args.transition = argv[++i];
     else if (tok === '--reason') args.reason = argv[++i];
   }

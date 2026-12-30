@@ -612,7 +612,7 @@ case "${1:-}" in
     "$(find_node)" "$MDN_COMPANY_HOME/runtime/sync/llm-token-sentinel.mjs" ${1+"$@"}
     ;;
   crm-console)
-    echo "http://127.0.0.1:4780/crm-console"
+    echo "http://localhost:4780/crm-console"
     ;;
   machinery-status)
     shift

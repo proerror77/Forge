@@ -9,10 +9,24 @@
  * Registration: ../activate-personal-pipelines.mjs
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, rename, unlink } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { shouldExcludeFromPersonalLife } from './boundary-filter.mjs';
+
+export const PERSONAL_FRESHNESS_KEEPALIVE_MS = 12 * 3600_000;
+
+function countPersonalCsvLogicalRows(raw) {
+  let quoted = false;
+  let rows = -1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code === 34) quoted = !quoted;
+    else if (!quoted && code === 10) rows += 1;
+  }
+  return !quoted && raw.endsWith('\n') ? rows : -1;
+}
 
 export const PERSONAL_STREAM_PIPELINES = Object.freeze({
   contactIdentities: {
@@ -374,7 +388,72 @@ export async function ingestViaPipeline(
   }
   let deduped = [...byId.values()];
   const excludedIds = [...excludedIdSet];
+  const reuseScheduledBuild = ['contactIdentities', 'interactions', 'evidences'].includes(key);
+  const trackCapture = !preview && !bypassBoundaryFilter && reuseScheduledBuild && capture !== undefined;
+  const refNowMs = trackCapture && Number.isFinite(clockMs(capture?.collectedAt))
+    ? clockMs(capture.collectedAt)
+    : Date.now();
+
   if (!deduped.length) {
+    const existingCsvPath = join(inputDir, spec.file);
+    if (!preview && existsSync(existingCsvPath)) {
+      try {
+        const diskCsv = await readFile(existingCsvPath, 'utf8');
+        const diskRows = countPersonalCsvLogicalRows(diskCsv);
+        if (diskRows >= spec.minRows) {
+          const pipeline = await findPipeline(service, spec.pipelineName);
+          if (validId(pipeline.id) && validId(pipeline.owner) && pipeline.ontology === 'PersonalLife' &&
+              pipeline.targetDatasource === spec.datasource) {
+            const buildsRes = await service('list_pipeline_builds', { pipelineId: pipeline.id, limit: 2 });
+            const latest = Array.isArray(buildsRes?.items)
+              ? buildsRes.items.find(b => b?.state === 'succeeded')
+              : null;
+            const latestFinishedMs = clockMs(latest?.finishedAt);
+            if (latest && Number.isFinite(latestFinishedMs) && refNowMs - latestFinishedMs >= PERSONAL_FRESHNESS_KEEPALIVE_MS) {
+              const diskDigest = createHash('sha256').update(diskCsv).digest('hex');
+              const connection = {
+                connectionName: spec.connectionName,
+                ...(trackCapture ? { observedAt: new Date().toISOString() } : {}),
+              };
+              const snapshot = await service('capture_input_snapshot', connection);
+              if (validId(snapshot?.id) && sameScope(snapshot, pipeline) &&
+                  snapshot.connectionName === spec.connectionName &&
+                  snapshot.completeInput === true && snapshot.schema?.format === 'csv' &&
+                  snapshot.rowCount === diskRows && snapshot.snapshotDigest === diskDigest) {
+                const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
+                const build = await service('run_pipeline', {
+                  pipelineId: pipeline.id,
+                  inputSnapshots,
+                  mode: 'full',
+                });
+                const sourceSnapshotId = checkBuild(build, snapshot, pipeline, false);
+                await waitApplied(service, build, spec.datasource, waitAppliedMs);
+                await verifyProjection(service, build, { id: sourceSnapshotId, rowCount: snapshot.rowCount }, pipeline);
+                return {
+                  pipeline: spec.pipelineName,
+                  buildId: build.id,
+                  snapshotId: snapshot.id,
+                  submitted: 0,
+                  inputRows: build.inputRows,
+                  emitted: build.emittedRows,
+                  merged: build.mergedRows,
+                  dropped: build.droppedRows,
+                  quarantined: build.quarantinedRows,
+                  txIds: build.indexTxIds,
+                  excludedByBoundary,
+                  excludedIds,
+                  quarantinedIds: [],
+                  keepAliveRefreshed: true,
+                  state: 'keepalive_refreshed',
+                };
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to skipped_empty when gateway build listing or keep-alive snapshot is unavailable
+      }
+    }
     return {
       pipeline: spec.pipelineName,
       submitted: 0,
@@ -389,8 +468,6 @@ export async function ingestViaPipeline(
   if (!validId(pipeline.id) || !validId(pipeline.owner) || pipeline.ontology !== 'PersonalLife' ||
       pipeline.targetDatasource !== spec.datasource) throw new Error('管道归属或目标不一致');
 
-  const reuseScheduledBuild = ['contactIdentities', 'interactions', 'evidences'].includes(key);
-  const trackCapture = !preview && !bypassBoundaryFilter && reuseScheduledBuild && capture !== undefined;
   let prior, reusedClockRows = 0;
   if (trackCapture) {
     if (!(clockMs(capture.collectedAt) <= Date.now())) throw new Error('本次采集时间无效');
@@ -446,10 +523,15 @@ export async function ingestViaPipeline(
       preview: result,
     };
   }
+  const priorFinishedMs = prior ? clockMs(prior.build?.finishedAt) : NaN;
+  const forceFreshKeepAlive = Boolean(
+    prior && Number.isFinite(priorFinishedMs) && refNowMs - priorFinishedMs >= PERSONAL_FRESHNESS_KEEPALIVE_MS,
+  );
+  const effectiveReuseScheduledBuild = reuseScheduledBuild && !forceFreshKeepAlive;
   const build = await service('run_pipeline', {
-    pipelineId: pipeline.id, inputSnapshots, mode: 'full', ...(reuseScheduledBuild ? { reuseScheduledBuild: true } : {}),
+    pipelineId: pipeline.id, inputSnapshots, mode: 'full', ...(effectiveReuseScheduledBuild ? { reuseScheduledBuild: true } : {}),
   });
-  const sourceSnapshotId = checkBuild(build, snapshot, pipeline, reuseScheduledBuild);
+  const sourceSnapshotId = checkBuild(build, snapshot, pipeline, effectiveReuseScheduledBuild);
   if (reusedClockRows && (build.release !== prior.build.release || build.startedBy !== prior.build.startedBy)) {
     throw new Error('沿用采集时间的构建版本或身份已变化');
   }
