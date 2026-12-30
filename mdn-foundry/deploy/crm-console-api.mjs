@@ -131,6 +131,87 @@ function loadVault(vaultPath) {
   return loadContactRoutingVault(vaultPath);
 }
 
+function scenarioDispatch(diff) {
+  const obj = diff.objects?.find(o => (o.ref?.type ?? o.type) === 'ExternalDispatch');
+  if (obj) return { id: obj.ref?.id ?? obj.id, properties: obj.after ?? obj.properties };
+}
+
+const mailConnectors = ['feishu_mail', 'gws_gmail'];
+const mailOperations = ['mail_send', 'mail_draft'];
+
+function matchesDispatchPreview(row, id, revision) {
+  return Number.isSafeInteger(revision) && revision > 0 && row?.ref?.id === id && row.revision === revision;
+}
+
+function matchesStagedDispatch(row, staged) {
+  const expected = staged.properties;
+  const actual = row.properties;
+  return row.ref?.id === staged.id && Number.isSafeInteger(row.revision) && row.revision > 0 &&
+    typeof expected?.payloadJson === 'string' && actual?.payloadJson === expected.payloadJson &&
+    actual.targetSummary === expected.targetSummary && actual.status === expected.status &&
+    actual.connector === expected.connector && actual.operation === expected.operation;
+}
+
+function validDispatchRequest(props, body, mode) {
+  const { editedConnector, editedOperation, editedPayload } = body;
+  const edits = ['editedConnector', 'editedOperation', 'editedPayload'].some(key => Object.hasOwn(body, key));
+  if (mode === 'merge_only' || !props) return !edits;
+  if (!props.connector || !props.operation) return false;
+  const mail = mailConnectors.includes(props.connector);
+  if (mail !== mailOperations.includes(props.operation)) return false;
+  // 保留旧飞书卡片和独立派发按原动作审批的入口，禁止通过邮件编辑器改写非邮件动作。
+  if (!mail) return !edits && mode === 'send' && (!body.scenarioId || (body.dispatchId && body.mode === 'send'));
+  if (editedConnector !== undefined && !mailConnectors.includes(editedConnector)) return false;
+  if (editedOperation !== undefined && editedOperation !== (mode === 'draft' ? 'mail_draft' : 'mail_send')) return false;
+  if (editedPayload === undefined) return true;
+  return editedPayload && typeof editedPayload === 'object' && !Array.isArray(editedPayload) &&
+    Object.entries(editedPayload).every(([key, value]) => key === 'to'
+      ? Array.isArray(value) && value.every(address => typeof address === 'string')
+      : ['subject', 'body'].includes(key) && typeof value === 'string');
+}
+
+function reviewConflicts(diff) {
+  return Array.isArray(diff.conflicts) ? diff.conflicts.length > 0 : Boolean(diff.conflicts);
+}
+
+// 只使用本次审阅身份获准查看的经验，不回传历史判断、指标或匹配上下文。
+function reviewMemory(diff) {
+  const memory = diff.decisionMemory;
+  const name = value => typeof value === 'string' && /^[A-Za-z][A-Za-z0-9]{0,79}$/.test(value);
+  if (!name(memory?.policy) || !name(memory.decisionType) || !Array.isArray(memory.prior)) return;
+  const prior = [];
+  for (const item of memory.prior) {
+    if (item?.decision?.type !== memory.decisionType || typeof item.decision.id !== 'string' ||
+        !item.decision.id || item.decision.id.length > 200 ||
+        typeof item.version !== 'string' || !/^[a-f0-9]{64}$/.test(item.version) ||
+        !['supported', 'refuted', 'insufficient'].includes(item.assessment) ||
+        typeof item.lesson !== 'string' || typeof item.appliesWhen !== 'string') continue;
+    const { decision: { type, id }, version, assessment, lesson, appliesWhen } = item;
+    prior.push({ decision: { type, id }, version, assessment, lesson, appliesWhen });
+  }
+  return { policy: memory.policy, prior };
+}
+
+function approvalJudgment(input, memory) {
+  const fields = ['reason', 'alternative', 'rejectedBecause'];
+  if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some(key => !fields.includes(key) && key !== 'adoptedLesson')) return;
+  const judgment = {};
+  for (const key of fields) {
+    if (typeof input[key] !== 'string' || !input[key].trim() || input[key].trim().length > 1000) return;
+    judgment[key] = input[key].trim();
+  }
+  if (Object.hasOwn(input, 'adoptedLesson')) {
+    const ref = input.adoptedLesson;
+    const current = memory.prior.find(item => item.assessment !== 'insufficient' &&
+      item.version === ref?.version && item.decision.type === ref?.decision?.type &&
+      item.decision.id === ref?.decision?.id);
+    if (!current) return;
+    judgment.adoptedLesson = { decision: current.decision, version: current.version };
+  }
+  return judgment;
+}
+
 export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, fetchImpl = fetch, ownerFeishuUserId, sendFeishuCard }) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const opToken = typeof tokensDoc?.tokens?.operator?.token === 'string' ? tokensDoc.tokens.operator.token : '';
@@ -524,12 +605,16 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           const stagedDispatch = stagedObjects.find(o => o.type === 'ExternalDispatch') ?? null;
           const stagedDeck = stagedObjects.find(o => o.type === 'SalesCollateralRequest') ?? null;
           const stagedThread = stagedObjects.find(o => o.type === 'OutreachThread') ?? null;
+          const conflicts = reviewConflicts(diff);
+          const evidenceChanged = Boolean(diff.evidenceChanged);
           enrichedReviews.push({
             id: diff?.id ?? sc.id,
             name: diff?.name ?? sc.name,
             revision: diff?.revision ?? sc.revision,
             snapshot: diff?.snapshot ?? sc.snapshot ?? null,
-            conflicts: Boolean(diff?.conflicts?.length),
+            conflicts,
+            evidenceChanged,
+            decisionMemory: conflicts || evidenceChanged ? undefined : reviewMemory(diff),
             stagedDispatch,
             stagedDeck,
             stagedThread,
@@ -731,7 +816,6 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       snapshot,
       dispatchId,
       editedPayload,
-      editedOperation,
       editedConnector,
       mode = 'send',
       note = 'Approved via Unified CRM Console',
@@ -747,10 +831,18 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       return res.status(400).json({ error: 'scenarioId or dispatchId is required' });
     }
 
+    const hasJudgment = Object.hasOwn(req.body, 'decision') || Object.hasOwn(req.body, 'decisionPolicy');
+    if (hasJudgment && (internal || !scenarioId)) {
+      return res.status(400).json({ error: '审阅判断仅适用于普通场景审批' });
+    }
+
     try {
       if (internal) return await mergeInternalCard(req.body, auth, res);
+      if (!['merge_only', 'draft', 'send'].includes(mode)) return res.status(400).json({ error: '未知审批模式' });
+      if (!scenarioId && mode === 'merge_only') return res.status(400).json({ error: '独立派发不支持合入提案' });
       const steps = [];
       let targetDispatchId = dispatchId || null;
+      let staged;
 
       if (scenarioId) {
         const diff = await gw('/ontology/services/inspect_scenario_review', { id: scenarioId }, auth.verifiedRevToken);
@@ -758,16 +850,36 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             (o.ref.id?.startsWith('wi-crm-acceptance-') || o.after?.sourceSystem === 'internal_test'))) {
           return res.status(409).json({ error: 'Internal test requires bound approval card' });
         }
+        if (reviewConflicts(diff) || diff.evidenceChanged) {
+          return res.status(409).json({ error: '提案有冲突或证据已变化，请刷新后重新审阅' });
+        }
+        let decision;
+        if (hasJudgment) {
+          const memory = reviewMemory(diff);
+          if (!memory || memory.policy !== req.body.decisionPolicy || diff.id !== scenarioId ||
+              !Number.isSafeInteger(revision) || revision !== diff.revision ||
+              !snapshot || snapshot !== diff.snapshot) {
+            return res.status(409).json({ error: '提案或决策策略已变更，请刷新后重新审阅' });
+          }
+          decision = approvalJudgment(req.body.decision, memory);
+          if (!decision) return res.status(400).json({ error: '请填写完整判断，并核对所选经验是否仍可采纳' });
+        }
         const rev = Number(revision || diff.revision);
         const snap = String(snapshot || diff.snapshot);
-        if (!targetDispatchId) {
-          const dObj = (diff.objects ?? []).find(o => (o.ref?.type ?? o.type) === 'ExternalDispatch');
-          if (dObj) targetDispatchId = dObj.ref?.id ?? dObj.id;
+        staged = scenarioDispatch(diff);
+        if (diff.id !== scenarioId || (dispatchId != null && dispatchId !== staged?.id) ||
+            (staged && (!staged.id || !staged.properties))) {
+          return res.status(409).json({ error: '派发与当前提案不匹配，请刷新后重新审阅' });
         }
+        if (!validDispatchRequest(staged?.properties, req.body, mode)) {
+          return res.status(400).json({ error: '审批方式或编辑内容与当前提案的渠道不匹配' });
+        }
+        targetDispatchId = staged?.id ?? null;
         const approved = await gw('/ontology/services/approve_scenario_review', {
           id: scenarioId,
           revision: rev,
           snapshot: snap,
+          ...(decision && { decision }),
         }, auth.verifiedRevToken);
         steps.push({ step: 'approve_scenario_review', result: approved });
 
@@ -791,6 +903,9 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           const q = await gw('/ontology/query', {
             query: { type: 'ExternalDispatch', where: { id: targetDispatchId } },
           }, auth.verifiedOpToken);
+          if (!scenarioId && !matchesDispatchPreview(q.items?.[0], targetDispatchId, revision)) {
+            return res.status(409).json({ error: '派发版本与预览不符，请刷新后重新审阅' });
+          }
           if (q.items?.[0]) {
             row = q.items[0];
             break;
@@ -807,19 +922,26 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         }
         steps.push({ step: 'merge_confirmed', dispatchId: targetDispatchId, revision: row.revision, status: row.properties.status });
 
-        const desiredOp = editedOperation || (mode === 'draft' ? 'mail_draft' : 'mail_send');
-        const needsDraftEdit = Boolean(
-          editedPayload ||
-          editedConnector ||
-          (row.properties.operation !== desiredOp && ['mail_draft', 'mail_send'].includes(row.properties.operation)),
-        );
+        if (staged && !matchesStagedDispatch(row, staged)) {
+          return res.status(409).json({ error: '派发与提案预览不符，请刷新后重新审阅' });
+        }
+        if (row.properties.status !== 'pending_approval') {
+          return res.status(409).json({ error: '当前状态不允许批准派发，请刷新后核对' });
+        }
+        if (!validDispatchRequest(row.properties, req.body, mode)) {
+          return res.status(400).json({ error: '审批方式或编辑内容与当前派发的渠道不匹配' });
+        }
+        const desiredOp = mailOperations.includes(row.properties.operation)
+          ? (mode === 'draft' ? 'mail_draft' : 'mail_send') : row.properties.operation;
+        const needsDraftEdit = editedPayload || editedConnector || row.properties.operation !== desiredOp;
 
-        if (needsDraftEdit && ['pending_approval', 'draft'].includes(row.properties.status)) {
+        if (needsDraftEdit) {
           let mergedPayload = {};
           try { mergedPayload = JSON.parse(row.properties.payloadJson || '{}'); } catch {}
           if (editedPayload && typeof editedPayload === 'object') {
             mergedPayload = { ...mergedPayload, ...editedPayload };
           }
+          const payloadJson = JSON.stringify(mergedPayload);
           await gw('/ontology/actions', {
             action: 'UpdateExternalDispatchDraft',
             requestId: `crm-edit-${targetDispatchId}-${Date.now()}`,
@@ -828,28 +950,34 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
               expectedRevision: row.revision,
               ...(editedConnector ? { connector: editedConnector } : {}),
               ...(desiredOp ? { operation: desiredOp } : {}),
-              payloadJson: JSON.stringify(mergedPayload),
+              payloadJson,
             },
           }, auth.verifiedOpToken);
           steps.push({ step: 'update_dispatch_draft', operation: desiredOp });
           const q2 = await gw('/ontology/query', {
             query: { type: 'ExternalDispatch', where: { id: targetDispatchId } },
           }, auth.verifiedOpToken);
-          row = q2.items?.[0];
+          const edited = q2.items?.[0];
+          // UpdateExternalDispatchDraft 仅编辑一次，后续变更需要重新预览。
+          if (!matchesDispatchPreview(edited, targetDispatchId, row.revision + 1) ||
+              edited.properties.payloadJson !== payloadJson || edited.properties.targetSummary !== row.properties.targetSummary ||
+              edited.properties.status !== row.properties.status || edited.properties.operation !== desiredOp ||
+              edited.properties.connector !== (editedConnector ?? row.properties.connector)) {
+            return res.status(409).json({ error: '编辑后的派发已变化，请刷新后重新审阅' });
+          }
+          row = edited;
         }
 
-        if (row && row.properties.status === 'pending_approval') {
-          const appr = await gw('/ontology/actions', {
-            action: 'ApproveExternalDispatch',
-            requestId: `crm-appr-${targetDispatchId}-${Date.now()}`,
-            input: {
-              dispatch: row.ref,
-              expectedRevision: row.revision,
-              approvalNote: note,
-            },
-          }, auth.verifiedOpToken);
-          steps.push({ step: 'approve_external_dispatch', result: appr });
-        }
+        const appr = await gw('/ontology/actions', {
+          action: 'ApproveExternalDispatch',
+          requestId: `crm-appr-${targetDispatchId}-${Date.now()}`,
+          input: {
+            dispatch: row.ref,
+            expectedRevision: row.revision,
+            approvalNote: note,
+          },
+        }, auth.verifiedOpToken);
+        steps.push({ step: 'approve_external_dispatch', result: appr });
       }
 
       res.json({ status: 'ok', mode, dispatchId: targetDispatchId, steps });
@@ -871,8 +999,13 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
 
     try {
       const steps = [];
+      let staged;
       if (scenarioId) {
         const diff = await gw('/ontology/services/inspect_scenario_review', { id: scenarioId }, auth.verifiedRevToken);
+        staged = scenarioDispatch(diff);
+        if (diff.id !== scenarioId || (dispatchId != null && dispatchId !== staged?.id)) {
+          return res.status(409).json({ error: '派发与当前提案不匹配，请刷新后重新审阅' });
+        }
         const rev = Number(revision || diff.revision);
         const snap = String(snapshot || diff.snapshot);
         let rej = null;
@@ -925,6 +1058,10 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       if (dispatchId) {
         const q = await gw('/ontology/query', { query: { type: 'ExternalDispatch', where: { id: dispatchId } } }, auth.verifiedOpToken);
         const row = q.items?.[0];
+        if ((staged && row && !matchesStagedDispatch(row, staged)) ||
+            (!scenarioId && !matchesDispatchPreview(row, dispatchId, revision))) {
+          return res.status(409).json({ error: '派发版本与预览不符，请刷新后重新审阅' });
+        }
         if (row && ['pending_approval', 'draft'].includes(row.properties.status)) {
           const rejD = await gw('/ontology/actions', {
             action: 'RejectExternalDispatch',
@@ -932,6 +1069,8 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             input: { dispatch: row.ref, expectedRevision: row.revision, approvalNote: note },
           }, auth.verifiedOpToken);
           steps.push({ step: 'reject_external_dispatch', result: rejD });
+        } else if (!scenarioId) {
+          return res.status(409).json({ error: '当前状态不允许驳回派发，请刷新后核对' });
         }
       }
       res.json({ status: 'ok', steps });

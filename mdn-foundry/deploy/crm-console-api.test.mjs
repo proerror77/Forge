@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -47,7 +48,7 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pa
         name: 'Test Proposal',
         revision: 1,
         snapshot: 'snap-1',
-        objects: [{ ref: { type: 'ExternalDispatch', id: 'disp-1' }, properties: { status: 'pending_approval', operation: 'mail_send', payloadJson: '{}' } }],
+        objects: [{ ref: { type: 'ExternalDispatch', id: 'disp-1' }, properties: { status: 'pending_approval', operation: 'mail_send', connector: 'feishu_mail', payloadJson: '{}' } }],
       };
     } else if (parsed.pathname === '/ontology/services/approve_scenario_review') {
       responseData = { status: 'approved', id: body.id };
@@ -244,6 +245,361 @@ test('Strict dual-identity separation: operator-only never injects revToken or a
     headers: { Authorization: `Bearer ${REV_TOKEN}` },
   });
   assert.equal(revDashboard.status, 403);
+});
+
+function decisionFixture() {
+  const decisionType = 'CommercialDecisionRecord';
+  const prior = ['supported', 'refuted', 'insufficient'].map((assessment, i) => ({
+    decision: { type: decisionType, id: 'decision-' + i },
+    version: String(i).repeat(64),
+    assessment, lesson: '核对上一轮证据', appliesWhen: '同一线程',
+    judgment: { reason: 'PRIVATE' }, outcome: { actualMetrics: { detail: 'PRIVATE' } },
+  }));
+  const memory = { policy: 'OutreachPolicy', decisionType, matchKey: 'PRIVATE', context: { note: 'PRIVATE' }, prior };
+  const review = { id: 'sc-1', revision: 2, snapshot: 'snap-2', objects: [], conflicts: false, decisionMemory: memory };
+  const gatewayResponse = path => {
+    if (path.endsWith('/pending_scenario_reviews')) return { items: [{ id: review.id }] };
+    if (path.endsWith('/inspect_scenario_review')) return review;
+    return { items: [] };
+  };
+  const judgment = { reason: '同一线程有明确进展', alternative: '等待', rejectedBecause: '已到约定时间' };
+  const request = { scenarioId: review.id, revision: review.revision, snapshot: review.snapshot, mode: 'merge_only' };
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN, 'X-Reviewer-Authorization': 'Bearer ' + REV_TOKEN };
+  return { review, memory, gatewayResponse, judgment, request, headers };
+}
+
+test('双身份审阅只展示当前策略返回的复盘结论，不传判断原文、指标或匹配条件', async t => {
+  const { memory, gatewayResponse, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  const dashboard = async auth => (await fetch(h.baseUrl + '/api/crm/dashboard', { headers: auth })).json();
+  assert.deepEqual((await dashboard({ Authorization: headers.Authorization })).pendingReviews, []);
+  const prior = memory.prior.map(({ decision, version, assessment, lesson, appliesWhen }) =>
+    ({ decision, version, assessment, lesson, appliesWhen }));
+  memory.prior.push({ ...prior[0], version: 'bad-version' });
+  const [item] = (await dashboard(headers)).pendingReviews;
+  assert.deepEqual(item.decisionMemory, { policy: memory.policy, prior });
+  assert.doesNotMatch(JSON.stringify(item), /PRIVATE/);
+  memory.policy = '';
+  assert.equal((await dashboard(headers)).pendingReviews[0].decisionMemory, undefined);
+});
+
+test('判断与采纳版本按审阅人最新快照提交，旧审批参数不变', async t => {
+  const { memory, review, gatewayResponse, judgment, request, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  const post = (body, auth = headers) => fetch(h.baseUrl + '/api/crm/approve-and-send', {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const submit = decision => ({ ...request, decisionPolicy: memory.policy, decision });
+  const ref = ({ decision, version }) => ({ decision, version });
+  const approvals = () => h.gatewayCalls.filter(call => call.path.endsWith('/approve_scenario_review'));
+  const base = { id: review.id, revision: review.revision, snapshot: review.snapshot };
+  for (const input of [request, submit(judgment), ...memory.prior.slice(0, 2).map(item =>
+    submit({ ...judgment, adoptedLesson: ref(item) }))]) {
+    assert.equal((await post(input)).status, 200);
+    const approval = approvals().at(-1);
+    assert.equal(approval.authHeader, 'Bearer ' + REV_TOKEN);
+    assert.deepEqual(approval.body, input.decision ? { ...base, decision: input.decision } : base);
+  }
+  h.gatewayCalls.length = 0;
+  const valid = submit(judgment);
+  assert.equal((await post(valid, { Authorization: headers.Authorization })).status, 403);
+  assert.equal(h.gatewayCalls.length, 0);
+  for (const bad of [
+    { ...valid, revision: 1 }, { ...valid, snapshot: 'stale' }, { ...valid, snapshot: undefined },
+    { ...valid, decisionPolicy: 'ChangedPolicy' }, { ...valid, scenarioId: null, dispatchId: 'standalone' },
+    submit(null), submit({ ...judgment, alternative: '  ' }), submit({ ...judgment, reason: 'r'.repeat(1001) }),
+    submit({ ...judgment, rejectedBecause: undefined }), submit({ ...judgment, outcome: {} }),
+    submit({ ...judgment, adoptedLesson: ref(memory.prior[2]) }),
+    submit({ ...judgment, adoptedLesson: { ...ref(memory.prior[0]), version: 'a'.repeat(64) } }),
+    submit({ ...judgment, adoptedLesson: { ...ref(memory.prior[0]), decision: memory.prior[1].decision } }),
+  ]) assert.ok([400, 409].includes((await post(bad)).status));
+  review.evidenceChanged = true;
+  assert.equal((await post(valid)).status, 409);
+  review.evidenceChanged = false;
+  delete review.decisionMemory;
+  assert.equal((await post(valid)).status, 409);
+  assert.equal(approvals().length, 0);
+  assert.ok(h.gatewayCalls.every(call => call.path.endsWith('/inspect_scenario_review')));
+});
+
+const im = { status: 'pending_approval', connector: 'feishu_im', operation: 'im_send', payloadJson: '{"chatId":"oc_test","text":"<查收>"}' };
+const task = { status: 'pending_approval', connector: 'feishu_task', operation: 'task_create', payloadJson: '{"summary":"人工跟进","description":"微信确认","tasklistKind":"crm"}' };
+const mail = { status: 'pending_approval', connector: 'feishu_mail', operation: 'mail_send', payloadJson: '{"to":["test@example.invalid"],"subject":"跟进","body":"正文"}' };
+
+async function dispatchFixture(t, live, editedRevision = 4) {
+  const { review, request, headers, gatewayResponse, judgment, memory } = decisionFixture();
+  const ref = { type: 'ExternalDispatch', id: 'ext-test' };
+  const staged = { ref, after: im };
+  review.objects.push(staged);
+  let updated;
+  const h = await startCrmTestServer({ gatewayResponse(path, body) {
+    if (path === '/ontology/query' && body.query.type === 'ExternalDispatch') {
+      return { items: [{ ref, revision: updated ? editedRevision : 3, properties: { ...staged.after, ...updated, ...live } }] };
+    }
+    if (body.action === 'UpdateExternalDispatchDraft') updated = body.input;
+    return gatewayResponse(path);
+  } });
+  t.after(() => h.close());
+  const post = (body, route = 'approve-and-send') => fetch(h.baseUrl + '/api/crm/' + route, {
+    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  return { h, review, staged, request, post, judgment, memory, dispatchId: ref.id };
+}
+
+test('非邮件场景仅合入时保留判断，原飞书卡片和独立派发仍按原动作审批', async t => {
+  const { h, staged, request, post, judgment, memory, dispatchId } = await dispatchFixture(t);
+  for (const props of [im, task]) {
+    staged.after = props;
+    h.gatewayCalls.length = 0;
+    assert.equal((await post({ ...request, decision: judgment, decisionPolicy: memory.policy })).status, 200);
+    assert.deepEqual(h.gatewayCalls.map(c => c.body.action ?? c.path), [
+      '/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review', 'MergeScenarioProposal',
+    ]);
+    assert.deepEqual(h.gatewayCalls[1].body.decision, judgment);
+    assert.equal(h.gatewayCalls[1].authHeader, 'Bearer ' + REV_TOKEN);
+    assert.equal(h.gatewayCalls[2].authHeader, 'Bearer ' + OP_TOKEN);
+    assert.deepEqual(h.gatewayCalls[2].body.input, { scenarioId: request.scenarioId, expectedRevision: request.revision });
+    for (const scope of [request, { revision: 3 }]) {
+      h.gatewayCalls.length = 0;
+      assert.equal((await post({ ...scope, dispatchId, mode: 'send' })).status, 200);
+      const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+      assert.deepEqual(actions.map(c => c.body.action), scope.scenarioId
+        ? ['MergeScenarioProposal', 'ApproveExternalDispatch'] : ['ApproveExternalDispatch']);
+      assert.deepEqual(actions.at(-1).body.input.dispatch, staged.ref);
+    }
+  }
+});
+
+test('渠道、操作、编辑和提案绑定错误在审批前拒绝，不写入任何上游变更', async t => {
+  const { h, review, staged, request, post, dispatchId } = await dispatchFixture(t);
+  const send = { ...request, dispatchId, mode: 'send' };
+  for (const bad of [{ editedConnector: 'feishu_mail' }, { editedOperation: 'mail_send' },
+    { editedPayload: { subject: '错误编辑' } }, { mode: 'draft' }, { dispatchId: undefined }]) {
+    assert.equal((await post({ ...send, ...bad })).status, 400);
+  }
+  assert.equal((await post({ ...send, dispatchId: 'other' })).status, 409);
+  assert.equal((await post({ ...send, dispatchId: 'other' }, 'reject')).status, 409);
+  staged.after = mail;
+  for (const bad of [{ editedConnector: 'feishu_im' }, { editedOperation: 'im_send' },
+    { editedOperation: 'mail_draft' }, { mode: 'merge_only', editedPayload: {} }, { editedPayload: { text: 'IM' } }]) {
+    assert.equal((await post({ ...send, ...bad })).status, 400);
+  }
+  review.objects = [];
+  assert.equal((await post(send)).status, 409);
+  assert.equal((await post({ ...request, editedPayload: {} })).status, 400);
+  assert.ok(h.gatewayCalls.every(c => c.path.endsWith('/inspect_scenario_review')));
+});
+
+test('邮件仍可按邮件渠道编辑并存草稿，独立非邮件拒绝邮件编辑', async t => {
+  const { h, staged, request, post, dispatchId } = await dispatchFixture(t);
+  assert.equal((await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { subject: '错误' } })).status, 400);
+  assert.ok(h.gatewayCalls.every(c => c.path === '/ontology/query'));
+  staged.after = mail;
+  assert.equal((await post({ ...request, dispatchId, mode: 'draft', editedConnector: 'gws_gmail', editedPayload: { body: '修改' } })).status, 200);
+  const edit = h.gatewayCalls.find(c => c.body.action === 'UpdateExternalDispatchDraft').body.input;
+  assert.equal(edit.connector, 'gws_gmail');
+  assert.equal(edit.operation, 'mail_draft');
+  assert.deepEqual(JSON.parse(edit.payloadJson), { ...JSON.parse(mail.payloadJson), body: '修改' });
+});
+
+test('预览 IM 后变为邮件或缺失独立版本时，不能编辑、批准或驳回当前派发', async t => {
+  const { h, post, dispatchId } = await dispatchFixture(t, mail);
+  for (const revision of [2, undefined, '3']) {
+    const request = { dispatchId, revision, mode: 'send' };
+    for (const response of [await post(request), await post({ ...request, editedPayload: { body: '编辑' } }),
+      await post(request, 'reject')]) {
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error, /刷新/);
+    }
+  }
+  assert.ok(h.gatewayCalls.every(c => c.path === '/ontology/query'));
+});
+
+test('独立派发不能批准草稿或失败记录，仅草稿仍可驳回', async t => {
+  for (const status of ['draft', 'failed']) {
+    const { h, post, dispatchId } = await dispatchFixture(t, { status });
+    const request = { dispatchId, revision: 3, mode: 'send' };
+    const response = await post(request);
+    assert.equal(response.status, 409);
+    assert.match((await response.json()).error, /批准/);
+    assert.equal((await post(request, 'reject')).status, status === 'draft' ? 200 : 409);
+    const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+    assert.deepEqual(actions.map(c => c.body.action), status === 'draft' ? ['RejectExternalDispatch'] : []);
+  }
+});
+
+test('独立邮件编辑只允许批准本次编辑生成的版本，额外的修改需要重新审阅', async t => {
+  for (const revision of [5, 4]) {
+    const { h, post, staged, dispatchId } = await dispatchFixture(t, undefined, revision);
+    staged.after = mail;
+    const response = await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { body: '新正文' } });
+    assert.equal(response.status, revision === 4 ? 200 : 409);
+    const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+    assert.deepEqual(actions.map(c => c.body.input.expectedRevision), revision === 4 ? [3, 4] : [3]);
+  }
+});
+
+test('驳回同一提案的派发时绑定已核对的派发版本', async t => {
+  const { h, post, request, dispatchId } = await dispatchFixture(t);
+  assert.equal((await post({ ...request, dispatchId }, 'reject')).status, 200);
+  const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+  assert.deepEqual(actions.map(c => [c.body.action, c.body.input.expectedRevision]), [['RejectExternalDispatch', 3]]);
+});
+
+for (const [reason, preview, live] of [
+  ['群聊', im, { payloadJson: '{"chatId":"oc_other","text":"<查收>"}' }],
+  ['消息正文', im, { payloadJson: '{"chatId":"oc_test","text":"未审阅"}' }],
+  ['邮件收件人', mail, { payloadJson: '{"to":["other@example.invalid"],"subject":"跟进","body":"正文"}' }],
+  ['目标摘要', mail, { targetSummary: '另一个客户' }],
+  ['审批状态', mail, { status: 'draft' }],
+]) {
+  test(`合入后${reason}变化时不编辑、批准或驳回派发`, async t => {
+    const { h, staged, request, post, dispatchId } = await dispatchFixture(t, live);
+    staged.after = { ...preview, targetSummary: '原客户' };
+    const send = { ...request, dispatchId, mode: 'send' };
+    if (preview === mail) send.editedPayload = { body: '已审阅修改' };
+    assert.equal((await post(send)).status, 409);
+    assert.equal((await post({ ...request, dispatchId }, 'reject')).status, 409);
+    assert.deepEqual(h.gatewayCalls.filter(c => c.path === '/ontology/actions').map(c => c.body.action),
+      ['MergeScenarioProposal']);
+  });
+}
+
+test('编辑回读的版本匹配但内容不符时不批准派发', async t => {
+  const { h, post, dispatchId } = await dispatchFixture(t, mail);
+  const response = await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { body: '新正文' } });
+  assert.equal(response.status, 409);
+  assert.deepEqual(h.gatewayCalls.filter(c => c.path === '/ontology/actions').map(c => c.body.action),
+    ['UpdateExternalDispatchDraft']);
+});
+
+test('合入后渠道变化时停止，不编辑或批准其他动作', async t => {
+  const { h, request, post, dispatchId } = await dispatchFixture(t, mail);
+  assert.equal((await post({ ...request, dispatchId, mode: 'send' })).status, 409);
+  assert.deepEqual(h.gatewayCalls.map(c => c.body.action ?? c.path), [
+    '/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review', 'MergeScenarioProposal', '/ontology/query',
+  ]);
+});
+
+function consoleUi(fixture, document) {
+  const html = readFileSync(new URL('./crm-console.html', import.meta.url), 'utf8');
+  const script = html.slice(html.lastIndexOf('<script>') + '<script>'.length, html.lastIndexOf('</script>'));
+  const ui = { fixture, document, location: { hostname: '127.0.0.1' } };
+  runInNewContext(script + '\nSTATE = fixture;', ui);
+  return ui;
+}
+
+test('退出会话后，迟到的旧审批数据不能重新出现在页面', async () => {
+  const root = { innerHTML: '先前的审批记录' };
+  const ui = consoleUi({}, { getElementById: id => id === 'tab-approvals' ? root : {} });
+  let finish;
+  ui.fetch = () => new Promise(resolve => { finish = resolve; });
+  ui.apiPost = async () => ({});
+  ui.fetchAuthStatus = ui.openAuthModal = () => {};
+  ui.renderKpis = ui.renderTracks = ui.renderOutreach = ui.renderDecks = ui.renderMachinery = () => {};
+  ui.toast = message => assert.fail(message);
+  const pending = ui.loadDashboard();
+  await ui.logoutSession();
+  finish(Response.json({ reviewerAuthenticated: true, pendingReviews: [{ id: 'stale' }] }));
+  await pending;
+  assert.match(root.innerHTML, /已退出安全会话/);
+  assert.doesNotMatch(root.innerHTML, /stale|先前的审批记录/);
+});
+
+test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预览、合入或驳回', async () => {
+  const root = {};
+  const calls = [];
+  const review = { step: 'approve_scenario_review' };
+  let result, message;
+  const { request } = decisionFixture();
+  const rv = { id: request.scenarioId, revision: request.revision, snapshot: request.snapshot };
+  const STATE = { reviewerAuthenticated: true, pendingReviews: [rv] };
+  const ui = consoleUi(STATE, {
+    getElementById: id => id === 'tab-approvals' ? root : { value: id === 'sc-conn-0' ? 'feishu_mail' : '编辑' },
+  });
+  ui.apiPost = (route, body) => { calls.push(JSON.parse(JSON.stringify(body))); return result; };
+  ui.toast = text => { message = text; };
+  ui.loadDashboard = () => {};
+  rv.objects = [{ type: 'CommunicationIntake', properties: { triageState: 'archived_noise' } }];
+  rv.decisionMemory = decisionFixture().memory;
+  ui.renderApprovals();
+  assert.match(root.innerHTML, /采纳建议（归档为噪音）/);
+  assert.match(root.innerHTML, /核对上一轮证据/);
+  assert.doesNotMatch(root.innerHTML, /<option value="2">/);
+  delete rv.objects;
+  delete rv.decisionMemory;
+  for (const properties of [im, task, mail]) {
+    rv.stagedDispatch = { id: 'ext-test', properties, parsedPayload: JSON.parse(properties.payloadJson) };
+    ui.renderApprovals();
+    if (properties === mail) {
+      assert.match(root.innerHTML, /id="sc-conn-0"/);
+      for (const [response, expected] of [
+        [{}, '审批结果尚未确认，请刷新核对'],
+        [{ status: 'merge_pending', steps: [review] }, '提案已批准，正在等待合并，请稍后刷新'],
+        [{ status: 'ok', steps: [review] }, '提案已批准'],
+        [{ status: 'ok', steps: [review, { step: 'approve_external_dispatch' }] }, '已提交派发审批，请查看执行回执'],
+      ]) {
+        result = response;
+        await ui.approveScenario(0, 'send');
+        assert.equal(message, expected);
+        assert.equal(calls.at(-1).editedPayload.subject, '编辑');
+      }
+    } else {
+      assert.match(root.innerHTML, properties === im ? /&lt;查收&gt;/ : /微信确认/);
+      assert.doesNotMatch(root.innerHTML, /sc-(conn|to|subj|body)-0|'send'|'draft'/);
+      assert.match(root.innerHTML, /'merge_only'/);
+      result = { status: 'ok', steps: [review] };
+      await ui.approveScenario(0, 'merge_only');
+      assert.equal(message, '提案已批准');
+      assert.deepEqual(calls.at(-1), request);
+      await ui.rejectScenario(0);
+      assert.deepEqual(calls.at(-1), { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot });
+    }
+    STATE.pendingDispatches = [{ id: 'ext-test', revision: 2, status: 'pending_approval', ...properties, parsedPayload: rv.stagedDispatch.parsedPayload }];
+    ui.renderApprovals();
+    assert.match(root.innerHTML, /approveStandaloneDispatch/);
+    if (properties !== mail) assert.doesNotMatch(root.innerHTML, /dp-(to|subj|body)-0|'draft'/);
+    await ui.approveStandaloneDispatch(0, 'send');
+    if (properties === mail) {
+      assert.equal(calls.at(-1).editedPayload.body, '编辑');
+      assert.equal(calls.at(-1).revision, 2);
+    } else {
+      assert.deepEqual(calls.at(-1), { dispatchId: 'ext-test', revision: 2, mode: 'send' });
+    }
+    await ui.rejectStandaloneDispatch(0);
+    assert.deepEqual(calls.at(-1), { dispatchId: 'ext-test', revision: 2 });
+    for (const status of ['draft', 'failed']) {
+      STATE.pendingDispatches[0].status = status;
+      ui.renderApprovals();
+      assert.doesNotMatch(root.innerHTML, /approveStandaloneDispatch|dp-(to|subj|body)-0/);
+      assert.equal(root.innerHTML.includes('rejectStandaloneDispatch'), status === 'draft');
+      if (properties === mail) assert.match(root.innerHTML, /test@example.invalid\n跟进\n正文/);
+    }
+    STATE.pendingDispatches = [];
+  }
+});
+
+test('冲突和证据变化禁止审批，兼容布尔冲突标记与旧版列表', async t => {
+  const { review, memory, gatewayResponse, judgment, request, headers } = decisionFixture();
+  const h = await startCrmTestServer({ gatewayResponse });
+  t.after(() => h.close());
+  for (const [conflicts, evidenceChanged, blocked] of [
+    [[], false, false], [true, false, true], [['changed'], false, true], [false, true, true],
+  ]) {
+    Object.assign(review, { conflicts, evidenceChanged });
+    const dashboard = await fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+    const [item] = dashboard.pendingReviews;
+    assert.equal(item.conflicts || item.evidenceChanged, blocked);
+    if (blocked) assert.equal(item.decisionMemory, undefined);
+    const response = await fetch(h.baseUrl + '/api/crm/approve-and-send', {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, decisionPolicy: memory.policy, decision: judgment }),
+    });
+    assert.equal(response.status, blocked ? 409 : 200);
+  }
+  assert.equal(h.gatewayCalls.filter(call => call.path.endsWith('/approve_scenario_review')).length, 1);
 });
 
 test('Cross-origin Origin, Sec-Fetch-Site, Referer, and DNS rebinding Host headers are rejected with HTTP 403', async t => {

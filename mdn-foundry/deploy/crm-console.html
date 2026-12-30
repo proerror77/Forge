@@ -109,6 +109,9 @@
     border-radius: 7px; padding: 8px 10px; font-size: 13px; font-family: inherit;
   }
   textarea { min-height: 110px; resize: vertical; }
+  .judgment { margin-top: 12px; font-size: 13px; overflow-wrap: anywhere; }
+  .judgment summary { cursor: pointer; color: var(--accent-hover); }
+  .judgment label { margin-top: 8px; }
   .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; align-items: center; }
   .track-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
   @media (max-width: 960px) { .track-grid { grid-template-columns: 1fr; } .field-grid { grid-template-columns: 1fr; } }
@@ -270,6 +273,14 @@ try {
 } catch {}
 
 let STATE = null;
+let dashboardRequest = 0;
+
+function clearReviewState() {
+  dashboardRequest++;
+  STATE = null;
+  document.getElementById('tab-approvals').innerHTML = '';
+}
+
 let AUTH = { authenticated: false, passkeyCount: 0, passkeys: [], feishuAvailable: true };
 let FEISHU_POLL_TIMER = null;
 const AUTH_CHANNEL = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('mdn_crm_auth') : null;
@@ -425,6 +436,7 @@ async function apiPost(path, body = {}, { openModalOn401 = true } = {}) {
   });
   let d = {};
   try { d = await r.json(); } catch {}
+  if (r.status === 401 || r.status === 403) clearReviewState();
   if (r.status === 401 && openModalOn401) {
     await fetchAuthStatus();
     openAuthModal();
@@ -641,7 +653,7 @@ async function logoutSession() {
   try {
     await apiPost('/api/crm/auth/logout', {}, { openModalOn401: false });
   } catch {}
-  STATE = null;
+  clearReviewState();
   await fetchAuthStatus();
   document.getElementById('last-sync').textContent = '已退出登录';
   document.getElementById('kpi-row').innerHTML = '';
@@ -712,11 +724,14 @@ function focusHashScenario() {
 }
 
 async function loadDashboard() {
+  const request = ++dashboardRequest;
   try {
     const r = await fetch('/api/crm/dashboard', { credentials: 'same-origin' });
     let d = {};
     try { d = await r.json(); } catch {}
+    if (request !== dashboardRequest) return;
     if (r.status === 401 || r.status === 403) {
+      clearReviewState();
       await fetchAuthStatus();
       openAuthModal();
       return;
@@ -751,9 +766,40 @@ function renderKpis() {
   ).join('');
 }
 
+function judgmentFields(memory, idx) {
+  if (!memory) return '';
+  const labels = { supported: '判断获支持', refuted: '判断被否定', insufficient: '证据不足，仅供参考' };
+  return `<details class="judgment">
+    <summary>历史复盘（${memory.prior.length}）与本次判断（选填）</summary>
+    ${memory.prior.map((item, i) => `<p>${i+1}. ${labels[item.assessment]} · ${esc(item.lesson)}<br>适用条件 · ${esc(item.appliesWhen)}</p>`).join('')}
+    ${memory.prior.length ? `<label for="sc-lesson-${idx}">采纳历史经验</label>
+      <select id="sc-lesson-${idx}" autocomplete="off">
+        <option value="">不采纳</option>
+        ${memory.prior.map((item, i) => item.assessment === 'insufficient' ? '' :
+          `<option value="${i}">第 ${i+1} 条 · ${labels[item.assessment]}</option>`).join('')}
+      </select>` : ''}
+    <p>如需记录判断，请填写以下三项。留空可直接沿用原审批流程。</p>
+    <label for="sc-reason-${idx}">批准理由</label>
+    <input id="sc-reason-${idx}" maxlength="1000" autocomplete="off">
+    <label for="sc-alternative-${idx}">考虑过的替代方案</label>
+    <input id="sc-alternative-${idx}" maxlength="1000" autocomplete="off">
+    <label for="sc-rejectedBecause-${idx}">未选择替代方案的原因</label>
+    <input id="sc-rejectedBecause-${idx}" maxlength="1000" autocomplete="off">
+  </details>`;
+}
+
+function isMailDispatch(props) {
+  return ['feishu_mail', 'gws_gmail'].includes(props?.connector) && ['mail_send', 'mail_draft'].includes(props?.operation);
+}
+
+function dispatchPreview(props, payload) {
+  const preview = [payload.chatId || payload.userId, payload.text, payload.summary, payload.description].filter(Boolean);
+  return `<div>${esc(props.connector)} / ${esc(props.operation)}</div><pre style="white-space:pre-wrap">${esc(preview.join('\n'))}</pre>`;
+}
+
 function renderApprovals() {
   const root = document.getElementById('tab-approvals');
-  const reviews = STATE.pendingReviews || [];
+  const reviews = STATE.reviewerAuthenticated ? STATE.pendingReviews || [] : [];
   const dispatches = STATE.pendingDispatches || [];
   const decisions = STATE.decisions || [];
   let html = '';
@@ -806,6 +852,7 @@ function renderApprovals() {
 
   reviews.forEach((rv, i) => {
     const disp = rv.stagedDispatch;
+    const mail = isMailDispatch(disp?.properties);
     const p = disp?.parsedPayload || {};
     const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
     const deck = rv.stagedDeck;
@@ -819,7 +866,7 @@ function renderApprovals() {
           <span class="pill">Scenario ${esc(rv.id.slice(0, 8))} · rev ${rv.revision}</span>
         </div>
         ${deck ? `<div style="margin-bottom:10px;font-size:13px;">定制物料预览：<a href="/generated-decks/${esc(deck.id)}.html" target="_blank">打开定制 Pitch Deck / 公司介绍 HTML →</a></div>` : ''}
-        ${disp ? `
+        ${mail ? `
           <div class="field-grid">
             <div>
               <label>收件人邮箱（留空则自动按本地触达库解析）</label>
@@ -841,9 +888,12 @@ function renderApprovals() {
             <label>邮件正文（可直接修改后发送）</label>
             <textarea id="sc-body-${i}">${esc(p.body || '')}</textarea>
           </div>
-        ` : renderLedgerScenarioDetail(rv)}
+        ` : disp ? dispatchPreview(disp.properties, p) : renderLedgerScenarioDetail(rv)}
+        ${judgmentFields(rv.decisionMemory, i)}
         <div class="card-actions">
-          ${disp
+          ${rv.conflicts || rv.evidenceChanged
+            ? '<span class="pill pill-amber">提案有冲突或证据已变化，已暂停批准，请刷新后重新审阅</span>'
+            : mail
             ? `<button class="btn btn-success" onclick="approveScenario(${i}, 'send')">✓ 双人复核批准并发送</button>
                <button class="btn" onclick="approveScenario(${i}, 'draft')">批准并存草稿箱</button>`
             : `<button class="btn btn-success" onclick="approveScenario(${i}, 'merge_only')">${esc(resolveMergeActionLabel(rv))}</button>`}
@@ -853,6 +903,8 @@ function renderApprovals() {
   });
 
   dispatches.forEach((d, i) => {
+    const mail = isMailDispatch(d);
+    const canApprove = d.status === 'pending_approval';
     const p = d.parsedPayload || {};
     const toVal = Array.isArray(p.to) ? p.to.join(', ') : (p.to || '');
     html += `
@@ -865,15 +917,20 @@ function renderApprovals() {
           <span class="pill">${esc(d.status)}</span>
         </div>
         ${d.dispatchReceipt ? `<div style="font-size:12px;color:#fca5a5;margin-bottom:8px;">上次执行回执：${esc(d.dispatchReceipt)}</div>` : ''}
-        <div class="field-grid">
+        ${mail && canApprove ? `<div class="field-grid">
           <div><label>收件人邮箱</label><input id="dp-to-${i}" value="${esc(toVal)}" placeholder="client@company.com"></div>
           <div><label>主题</label><input id="dp-subj-${i}" value="${esc(p.subject || '')}"></div>
         </div>
-        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>
+        <div><label>正文</label><textarea id="dp-body-${i}">${esc(p.body || '')}</textarea></div>` : mail
+          ? `<pre style="white-space:pre-wrap">${esc([toVal, p.subject, p.body].filter(Boolean).join('\n'))}</pre>`
+          : dispatchPreview(d, p)}
         <div class="card-actions">
-          <button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
-          <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>
-          <button class="btn btn-danger" onclick="rejectStandaloneDispatch('${esc(d.id)}')">✕ 驳回</button>
+          ${!canApprove ? '<span class="pill pill-amber">当前状态不可批准</span>'
+            : mail ? `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">✓ 批准并直接发送</button>
+          <button class="btn" onclick="approveStandaloneDispatch(${i}, 'draft')">存入邮箱草稿箱</button>`
+            : `<button class="btn btn-success" onclick="approveStandaloneDispatch(${i}, 'send')">批准原动作</button>`}
+          ${canApprove || d.status === 'draft'
+            ? `<button class="btn btn-danger" onclick="rejectStandaloneDispatch(${i})">✕ 驳回</button>` : ''}
         </div>
       </div>`;
   });
@@ -894,7 +951,22 @@ async function approveScenario(idx, mode) {
   const rv = STATE.pendingReviews[idx];
   const disp = rv.stagedDispatch;
   const body = { scenarioId: rv.id, revision: rv.revision, snapshot: rv.snapshot, mode };
-  if (disp) {
+  if (rv.decisionMemory) {
+    const values = ['reason', 'alternative', 'rejectedBecause'].map(key =>
+      document.getElementById('sc-' + key + '-' + idx).value.trim());
+    const selected = document.getElementById('sc-lesson-' + idx)?.value;
+    if (selected || values.some(Boolean)) {
+      if (!values.every(Boolean)) return toast('记录判断需要填写批准理由、替代方案和未选择的原因', true);
+      const [reason, alternative, rejectedBecause] = values;
+      body.decisionPolicy = rv.decisionMemory.policy;
+      body.decision = { reason, alternative, rejectedBecause };
+      if (selected) {
+        const { decision, version } = rv.decisionMemory.prior[selected];
+        body.decision.adoptedLesson = { decision, version };
+      }
+    }
+  }
+  if (isMailDispatch(disp?.properties) && mode !== 'merge_only') {
     body.dispatchId = disp.id;
     const toRaw = document.getElementById('sc-to-' + idx)?.value.trim();
     body.editedConnector = document.getElementById('sc-conn-' + idx)?.value;
@@ -905,8 +977,11 @@ async function approveScenario(idx, mode) {
     };
   }
   try {
-    await apiPost('/api/crm/approve-and-send', body);
-    toast(mode === 'send' ? '已批准并触发自动发送（已接入 OutreachThread 追踪）' : '已批准完成');
+    const result = await apiPost('/api/crm/approve-and-send', body);
+    if (result.status === 'merge_pending') toast('提案已批准，正在等待合并，请稍后刷新');
+    else if (result.steps?.some(s => s.step === 'approve_external_dispatch')) toast('已提交派发审批，请查看执行回执');
+    else if (result.steps?.some(s => s.step === 'approve_scenario_review')) toast('提案已批准');
+    else toast('审批结果尚未确认，请刷新核对', true);
     await loadDashboard();
   } catch (err) {
     toast('操作失败: ' + err.message, true);
@@ -930,23 +1005,25 @@ async function approveStandaloneDispatch(idx, mode) {
   try {
     await apiPost('/api/crm/approve-and-send', {
       dispatchId: d.id,
+      revision: d.revision,
       mode,
-      editedPayload: {
+      ...(isMailDispatch(d) && { editedPayload: {
         ...(toRaw ? { to: toRaw.split(/[,;\s]+/).filter(Boolean) } : {}),
         subject: document.getElementById('dp-subj-' + idx)?.value,
         body: document.getElementById('dp-body-' + idx)?.value,
-      },
+      } }),
     });
-    toast(mode === 'send' ? '已批准并直接发送！' : '已写入草稿箱！');
+    toast(mode === 'send' ? '已提交派发审批' : '已提交草稿审批');
     await loadDashboard();
   } catch (err) {
     toast('发送失败: ' + err.message, true);
   }
 }
 
-async function rejectStandaloneDispatch(dispatchId) {
+async function rejectStandaloneDispatch(idx) {
+  const d = STATE.pendingDispatches[idx];
   try {
-    await apiPost('/api/crm/reject', { dispatchId });
+    await apiPost('/api/crm/reject', { dispatchId: d.id, revision: d.revision });
     toast('已驳回对外动作单');
     await loadDashboard();
   } catch (err) {
@@ -1060,6 +1137,7 @@ async function saveVaultContact() {
 }
 
 async function refreshAuthAndLoad() {
+  clearReviewState();
   const st = await fetchAuthStatus();
   if (st.authenticated) {
     await loadDashboard();
