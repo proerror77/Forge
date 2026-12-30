@@ -662,15 +662,16 @@ test('Phase 1 driver baseline preserves promoted and inline routing, model and p
   assert.equal(syncBase.systemPrompt, AIP_CONSULTATION_SYSTEM_PROMPT);
 
   // These digests freeze the system messages sent by the legacy driver for synthetic inputs.
+  // 4ac3e2b (#87) 增加了会诊处置方式，同时改变了会诊内联提示和叠加提示的字节内容。
   const fixtures = [
     {
       workflow: 'AipCommunicationIntakeConsultationWorkflow',
       key: 'consultation',
       type: 'CommunicationIntake',
       goal: 'Use GetCommunicationIntakeContext then ProposeCommunicationIntakeConsultation.',
-      inlineDigest: 'sha256:b0508f1707827ad23d830a6355a8febc5961a7d794e532f963aef893e1f02912',
+      inlineDigest: 'sha256:d4450425692212770a1c11818595ee53e55a746a0c0e5c06afce487ddba4f6e2',
       promoted: SAMPLE_PROMOTED_CONSULTATION_PROMPT,
-      promotedDigest: 'sha256:d2984042ba937a8c1332405d15add932123cd7fb09ac8e8bde9818f76ed012b8',
+      promotedDigest: 'sha256:2ae161d8fe3735914f2a9f410eff603e534ff53fb7539b6c4ead0d7f2bb083af',
       releaseId: '00000000-0000-4000-8000-000000000001',
       versionId: '00000000-0000-4000-8000-000000000002',
     },
@@ -690,7 +691,7 @@ test('Phase 1 driver baseline preserves promoted and inline routing, model and p
       key: 'unmapped',
       type: 'WebPage',
       goal: SEO_GEO_WORKFLOWS.find(({ name }) => name === 'ExternalDistributionProposalWorkflow').proposal.goal,
-      inlineDigest: 'sha256:b0508f1707827ad23d830a6355a8febc5961a7d794e532f963aef893e1f02912',
+      inlineDigest: 'sha256:d4450425692212770a1c11818595ee53e55a746a0c0e5c06afce487ddba4f6e2',
     },
   ];
   const digest = sha256('synthetic-candidate');
