@@ -20,7 +20,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { deriveEditPolicies, FIELD_AUTHORITY, fieldOwner, inspectSourceLinksInGraph, isSourceObject, mergeOrganizationAliases } from '../implementation.mjs';
 import { applyEditPolicies } from './edit-policies.mjs';
 import { parseEnvFile } from './engine-publish.mjs';
-import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS, LEGACY_SOURCE_LINK_WORKFLOW, PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES } from './field-authority-automation.mjs';
+import { FIELD_AUTHORITY_AUTOMATE_RULES, FIELD_AUTHORITY_WORKFLOWS } from './field-authority-automation.mjs';
 
 /** 写入引擎策略的类型。商机没有数据源，它的值都经操作写入，不在报告和策略之列。 */
 const POLICY_TYPES = Object.freeze(deriveEditPolicies().map(({ type }) => type));
@@ -199,10 +199,23 @@ function matchesWorkflow(found, def) {
     isDeepStrictEqual(found.steps, def.steps);
 }
 
-function matchesRule(found, def) {
-  return !found.process && !found.effect && !found.notify && !found.onRemoved &&
-    isDeepStrictEqual(found.query, { where: {}, ...def.query }) &&
-    isDeepStrictEqual(found.onModified, def.onModified);
+// 新引擎的 rules 对所有规则都返回有效保护参数；老引擎严格拒绝未知字段。
+function supportsCooldown(rule) {
+  return Number.isInteger(rule.guardrails?.cooldownSeconds);
+}
+
+function checkInstalledRule(found, def, workflow, hasCooldown) {
+  if (!found.enabled || found.error || (found.status && found.status !== 'active')) {
+    throw new Error(`对账规则已停用、暂停或异常，请负责人检查：${def.name}`);
+  }
+  // save_rule 更新时会清空 rule_matches，导致 includeAdded 重放存量对象。
+  if (!workflow || found.workflow !== workflow || found.process || found.effect || found.notify || found.onRemoved ||
+      !isDeepStrictEqual(found.query, { where: {}, ...def.query }) || !isDeepStrictEqual(found.onModified, def.onModified)) {
+    throw new Error(`同名规则绑定了不同定义，请保留已有观测记录并单独迁移：${def.name}`);
+  }
+  if (def.onModified && hasCooldown && found.guardrails?.cooldownSeconds !== 0) {
+    throw new Error(`对账规则冷却会遗漏连续修改，请保留已有观测记录并单独迁移至 cooldownSeconds=0：${def.name}`);
+  }
 }
 
 async function automationList(svc, operation) {
@@ -220,7 +233,7 @@ async function prepareFieldAuthorityAutomation(svc) {
   ]);
   if (!access.canPublishWorkflows) throw new Error('当前操作身份没有发布对账工作流的权限');
 
-  // 先检查所有名称与绑定。只直接接管旧安装器保存的确切定义。
+  // 先检查所有名称与绑定。已有规则只读复用，保留观测记录、运行身份和自定义保护参数。
   const planned = FIELD_AUTHORITY_WORKFLOWS.map(({ targetType, ...def }) => {
     const found = namedDefinition(existingWorkflows, def.name);
     if (found && !matchesWorkflow(found, def)) throw new Error(`同名工作流的定义不同：${def.name}`);
@@ -229,16 +242,11 @@ async function prepareFieldAuthorityAutomation(svc) {
     }
     return { targetType, def, found };
   });
+  let hasCooldown = existingRules.some(supportsCooldown);
   const bindings = FIELD_AUTHORITY_AUTOMATE_RULES.map(({ workflowName, ...def }) => {
     const plan = planned.find(item => item.def.name === workflowName);
     const found = namedDefinition(existingRules, def.name);
-    if (found) {
-      const legacy = def.onModified && namedDefinition(existingWorkflows, LEGACY_SOURCE_LINK_WORKFLOW.name);
-      const ownsBinding = found.workflow === plan.found?.id ||
-        (legacy?.id === found.workflow && matchesWorkflow(legacy, LEGACY_SOURCE_LINK_WORKFLOW));
-      const prior = PREVIOUS_FIELD_AUTHORITY_AUTOMATE_RULES.find(rule => rule.name === def.name);
-      if ((!matchesRule(found, def) && !matchesRule(found, prior)) || !ownsBinding) throw new Error(`同名规则绑定了不同定义：${def.name}`);
-    }
+    if (found) checkInstalledRule(found, def, plan.found?.id, hasCooldown);
     return { def, workflowName, found };
   });
 
@@ -265,18 +273,24 @@ async function prepareFieldAuthorityAutomation(svc) {
     const rules = [];
     for (const { def, workflowName, found } of bindings) {
       const workflow = workflows.find(item => item.name === workflowName).id;
-      const saved = found?.enabled && !found.error && found.workflow === workflow && matchesRule(found, def)
-        ? found
-        : await svc('save_rule', { ...def, workflow, ...(found ? { id: found.id, revision: found.revision } : { revision: 0 }) });
+      const saved = found ?? await svc('save_rule', {
+        ...def, workflow, revision: 0,
+        ...(def.onModified && hasCooldown && { cooldownSeconds: 0 }),
+      });
       rules.push({ id: saved.id, name: saved.name, revision: saved.revision, workflow });
+      if (!existingRules.length && rules.length === 1) {
+        const sample = namedDefinition(await automationList(svc, 'rules'), saved.name);
+        if (sample?.id !== saved.id) throw new Error('无法读回新增规则以确认引擎冷却能力');
+        hasCooldown = supportsCooldown(sample);
+      }
     }
     const installed = await automationList(svc, 'rules');
     for (const rule of rules) {
       const found = namedDefinition(installed, rule.name);
-      if (found?.id !== rule.id || found.revision !== rule.revision || found.workflow !== rule.workflow ||
-          !found.enabled || found.error || !matchesRule(found, bindings.find(item => item.def.name === rule.name).def)) {
+      if (found?.id !== rule.id || found.revision !== rule.revision) {
         throw new Error(`无法确认已启用的对账规则：${rule.name}@${rule.revision}`);
       }
+      checkInstalledRule(found, bindings.find(item => item.def.name === rule.name).def, rule.workflow, hasCooldown);
     }
     return { workflows, rules };
   };
