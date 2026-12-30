@@ -1422,19 +1422,21 @@ export async function ensureSeoGeoEvaluationSuite({
   queryAll,
   activeGrowthHypothesesSetId,
   runSuite = true,
+  requireSetCases = false,
+  existingSuite = null,
 }) {
   const [orgs, persons, projects, clusters, pages] = await Promise.all([
-    queryAll({ type: 'Organization', limit: 100 }),
-    queryAll({ type: 'Person', limit: 100 }),
-    queryAll({ type: 'Project', limit: 100 }),
-    queryAll({ type: 'BuyerIntentCluster', limit: 20 }),
-    queryAll({ type: 'WebPage', limit: 20 }),
+    queryAll({ type: 'Organization', limit: 200 }),
+    queryAll({ type: 'Person', limit: 200 }),
+    queryAll({ type: 'Project', limit: 200 }),
+    queryAll({ type: 'BuyerIntentCluster', limit: 200 }),
+    queryAll({ type: 'WebPage', limit: 200 }),
   ]);
 
   const mdnOrg = orgs.find(o => o.ref.id === 'org-mandonothing') ?? orgs[0];
   const sonicPerson = persons.find(p => p.ref.id === 'person-sonic') ?? persons[0];
   const growthProject = projects.find(p => p.ref.id === 'proj-mdn-website-growth') ?? projects.find(p => p.properties?.dataScope !== 'client_confidential') ?? projects[0];
-  const sampleCluster = clusters[0];
+  const sampleCluster = clusters.find(c => c.ref.id === 'intent-A01') ?? clusters[0];
   const sampleWebPage = pages.find(p => p.ref.id === 'page-en-home') ?? pages[0];
 
   if (!mdnOrg || !sonicPerson || !growthProject || !sampleCluster || !sampleWebPage) {
@@ -1450,8 +1452,12 @@ export async function ensureSeoGeoEvaluationSuite({
         limit: 4,
       });
       setCases = fromSet?.cases ?? [];
-    } catch {
+    } catch (err) {
+      if (requireSetCases) throw err;
       setCases = [];
+    }
+    if (requireSetCases && setCases.length === 0) {
+      throw new Error(`Machinery Object Set ${activeGrowthHypothesesSetId} returned 0 evaluation cases for ${SEO_GEO_EVALUATION_SUITE_SPEC.name}`);
     }
   }
 
@@ -1464,8 +1470,9 @@ export async function ensureSeoGeoEvaluationSuite({
     setCases,
   });
 
-  const suitesRes = await svc('evaluation_suites', {});
-  const existing = (suitesRes?.suites ?? []).find(s => s.name === SEO_GEO_EVALUATION_SUITE_SPEC.name);
+  const existing = existingSuite ?? ((await svc('evaluation_suites', {}))?.suites ?? []).find(
+    s => s.name === SEO_GEO_EVALUATION_SUITE_SPEC.name,
+  );
 
   let savedSuite;
   let action;
@@ -1543,15 +1550,29 @@ export async function activateSeoGeoOnGateway({
   }
 
   async function queryAll(query) {
-    const res = await fetch(`${base}/ontology/query`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query }),
-    });
-    const text = await res.text();
-    const data = text ? JSON.parse(text) : {};
-    if (!res.ok) throw new Error(`query ${query.type} HTTP ${res.status}: ${text}`);
-    return data.items ?? [];
+    const maxItems = query?.limit ?? 200;
+    const pageLimit = Math.min(maxItems, 100);
+    const items = [];
+    let cursor;
+    do {
+      const res = await fetch(`${base}/ontology/query`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: {
+            ...query,
+            limit: pageLimit,
+            ...(cursor ? { cursor } : {}),
+          },
+        }),
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : {};
+      if (!res.ok) throw new Error(`query ${query.type} HTTP ${res.status}: ${text}`);
+      items.push(...(data.items ?? []));
+      cursor = data.nextCursor ?? undefined;
+    } while (cursor && items.length < maxItems);
+    return items.slice(0, maxItems);
   }
 
   // 编辑冲突策略不在这里设置：HTTP edit_policy 只接受总策略，会清空字段策略与来源优先级。

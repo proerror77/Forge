@@ -507,18 +507,40 @@ async function requireNativePreparedRecovery(client, activeRelease, approval, { 
   }));
 }
 
+function allowLiveApprovalsEnabled() {
+  return Boolean(
+    loadedConfig?.allowLiveApprovals === true ||
+    loadedConfig?.production?.allowLiveApprovals === true ||
+    input?.allowLiveApprovals === true,
+  );
+}
+
 function validRuntimeQueue(queue) {
   return Boolean(queue && typeof queue === 'object' && !Array.isArray(queue) &&
     ['blockers', 'tasks', 'indexTransactions', 'workflowRuns', 'actionEffects'].every(key =>
       Number.isSafeInteger(queue[key]) && queue[key] >= 0) &&
-    queue.blockers === queue.tasks + queue.indexTransactions + queue.workflowRuns + queue.actionEffects);
+    queue.blockers === queue.tasks + queue.indexTransactions + queue.workflowRuns + queue.actionEffects &&
+    (queue.migratableWaitingApprovals === undefined ||
+      (Number.isSafeInteger(queue.migratableWaitingApprovals) &&
+        queue.migratableWaitingApprovals >= 0 &&
+        queue.migratableWaitingApprovals <= queue.workflowRuns)));
 }
 
 function assertEmptyRuntimeQueue(catalog) {
   if (!validRuntimeQueue(catalog?.runtimeQueue)) {
     throw Object.assign(new Error('MAINTENANCE_RUNTIME_QUEUE_UNAVAILABLE'), { failedStage: 'runtime_queue_guard' });
   }
-  if (catalog.runtimeQueue.blockers > 0) {
+  const allowApprovals = allowLiveApprovalsEnabled();
+  const migratableApprovals = allowApprovals
+    ? (Number.isSafeInteger(catalog.runtimeQueue.migratableWaitingApprovals)
+        ? catalog.runtimeQueue.migratableWaitingApprovals
+        : -1)
+    : 0;
+  if (allowApprovals && migratableApprovals < 0) {
+    throw Object.assign(new Error('MAINTENANCE_RUNTIME_QUEUE_UNAVAILABLE'), { failedStage: 'runtime_queue_guard' });
+  }
+  const effectiveBlockers = catalog.runtimeQueue.blockers - migratableApprovals;
+  if (effectiveBlockers > 0) {
     queueState = catalog.runtimeQueue;
     throw Object.assign(new Error('RUNTIME_QUEUE_NOT_EMPTY'), { failedStage: 'runtime_queue_guard' });
   }
@@ -838,8 +860,11 @@ async function apply(client, config, resolved, pkg, overlay, payload, state, per
         receiptContains(activated.installation, expected.id, expected.release, expected.bundle),
       'PREPARED_RECOVERY_ACTIVATION_RECEIPT_MISMATCH');
     } else {
-      await client.candidate('activate_solution_upgrade', { installationId: expected.id,
-        ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
+      await client.candidate('activate_solution_upgrade', {
+        installationId: expected.id,
+        ...(evaluationEvidenceIds && { evaluationEvidenceIds }),
+        ...(allowLiveApprovalsEnabled() && { online: true, allowLiveApprovals: true }),
+      });
     }
     installed = await client.installed();
   }
@@ -1074,8 +1099,11 @@ async function restore(client, config, state, persist) {
     await assertPhaseState(client, config, expected, expected.release, slots);
     await requireEmptyRuntimeQueue(client, expected.release, config.production?.backupStorageId);
     try {
-      await client.previous('activate_solution_upgrade', { installationId: recovered.id,
-        ...(evaluationEvidenceIds && {evaluationEvidenceIds}) });
+      await client.previous('activate_solution_upgrade', {
+        installationId: recovered.id,
+        ...(evaluationEvidenceIds && { evaluationEvidenceIds }),
+        ...(allowLiveApprovalsEnabled() && { online: true, allowLiveApprovals: true }),
+      });
     } catch (error) {
       if (!isRollbackDataConflict(error, state.evaluation)) throw error;
       await assertOwnedPublication(client, expected);
