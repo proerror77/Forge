@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,17 +7,72 @@ import { readBillingMessages, billingFailure } from './run-life-automation.mjs';
 import { personalRowsCsv } from './personal-pipeline-ingest.mjs';
 
 const DAY_MS = 86400000;
+
+function parseExistingBillingCsv(inputPath) {
+  if (!inputPath || !existsSync(inputPath)) return [];
+  const raw = readFileSync(inputPath, 'utf8');
+  if (raw === personalRowsCsv([])) return [];
+  const rows = [];
+  let inQuotes = false;
+  let cell = '';
+  let current = [];
+  const lines = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '"') {
+      if (inQuotes && raw[i + 1] === '"') {
+        cell += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      current.push(cell);
+      cell = '';
+    } else if (ch === '\n' && !inQuotes) {
+      current.push(cell);
+      cell = '';
+      lines.push(current);
+      current = [];
+    } else if (ch !== '\r' || inQuotes) {
+      cell += ch;
+    }
+  }
+  if (inQuotes || cell.length > 0 || current.length > 0 || lines[0]?.join(',') !== 'id,dedupeKey,updatedAt,row_json') {
+    throw new Error('实际文件与采集结果或绑定不一致');
+  }
+  for (let idx = 1; idx < lines.length; idx += 1) {
+    const cols = lines[idx];
+    if (cols.length !== 4) throw new Error('实际文件与采集结果或绑定不一致');
+    const parsed = JSON.parse(cols[3]);
+    if (!parsed?.id || cols[0] !== parsed.id || cols[1] !== parsed.dedupeKey || cols[2] !== parsed.updatedAt) {
+      throw new Error('实际文件与采集结果或绑定不一致');
+    }
+    rows.push(parsed);
+  }
+  if (personalRowsCsv(rows) !== raw) {
+    throw new Error('实际文件与采集结果或绑定不一致');
+  }
+  return rows;
+}
+
 export async function verifyBillingSnapshot(options = {}) {
-  const { priorBilling, collectedAt = new Date().toISOString() } = options;
+  const { inputPath, priorBilling, collectedAt = new Date().toISOString() } = options;
   const through = Date.parse(collectedAt);
   const anchor = priorBilling == null ? null : Date.parse(priorBilling);
   if (!Number.isFinite(through) || (anchor !== null && (!Number.isFinite(anchor) || anchor >= through)))
     throw new Error('账单连续采集锚点无效');
+  const existingRows = parseExistingBillingCsv(inputPath);
+  const existingExternalIds = new Set(
+    existingRows
+      .map(r => (r?.sourceRef?.sourceSystem === 'gmail' ? String(r.sourceRef.externalId ?? '') : ''))
+      .filter(Boolean),
+  );
   // 完整回扫供独立对账。确认过的时间点向前重叠一天，跨天漏跑不丢弃中间区间。
   const { messages, coverage } = await readBillingMessages({ ...options, fullScan: true, afterSeconds: null });
   const from = (anchor ?? through) - DAY_MS;
   const timestamp = m => /^\d{1,15}$/.test(String(m.internalDate)) ? Number(m.internalDate) : NaN;
-  const failures = messages.filter(billingFailure);
+  const failures = messages.filter(m => billingFailure(m) && !existingExternalIds.has(String(m.id)));
   const historical = failures.filter(m => timestamp(m) < from);
   const summary = { ...coverage, priorVerifiedAt: priorBilling ?? null, through: collectedAt,
     queryFrom: new Date(from).toISOString(), historicalCandidates: historical.length,
@@ -36,11 +91,17 @@ export async function verifyBillingSnapshot(options = {}) {
     summary.overlapMessages = overlap.messages.length;
     summary.overlapDigest = overlap.coverage.idDigest;
   }
-  // 前次空表只证明当时已看见的集合，无法核销此后才出现、但接收时间更早的邮件。
+  // 前次快照外的未核销候选一律阻断。
   if (historical.length) fail('账单历史覆盖待核实');
   if (summary.periodCandidates) fail('检出扣费失败候选，不能证明空批次');
   summary.continuous = true;
-  return { complete: true, confirmedEmpty: true, rows: 0, csv: personalRowsCsv([]), coverage: summary };
+  return {
+    complete: true,
+    confirmedEmpty: existingRows.length === 0,
+    rows: existingRows.length,
+    csv: personalRowsCsv(existingRows),
+    coverage: summary,
+  };
 }
 
 const codes = new Map([
@@ -58,18 +119,30 @@ export function billingFailureCode(error) {
   return codes.get(error?.message) ?? 'BILLING_UNVERIFIED';
 }
 
-async function main(args) {
+export async function verifyBillingInput(args = [], options = {}) {
   if (args.length && (args.length !== 1 || args[0] !== '--publish')) throw new Error('参数无效');
   const local = new URL('./collector-receipt.mjs', import.meta.url);
   const { collectVerifiedInput, withPinnedRelease } = await import(
     existsSync(local) ? local : new URL('../../mdn-foundry/sync/collector-receipt.mjs', import.meta.url));
-  const home = resolve(process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
-  return collectVerifiedInput(home, 'billing', ({ release, priorBilling, collectedAt }) =>
-    withPinnedRelease('http://127.0.0.1:4781', release, () => verifyBillingSnapshot({ priorBilling, collectedAt })), { publish: args.length === 1 });
+  const home = resolve(options.homeDir ?? process.env.MDN_PERSONAL_HOME ?? join(homedir(), '.mdn-personal'));
+  const gatewayUrl = (options.gatewayUrl ?? process.env.PERSONAL_GATEWAY_URL ?? 'http://127.0.0.1:4781').replace(/\/+$/, '');
+  const fetcher = options.fetcher ?? fetch;
+  return collectVerifiedInput(
+    home,
+    'billing',
+    ({ inputPath, release, priorBilling, collectedAt }) =>
+      withPinnedRelease(
+        gatewayUrl,
+        release,
+        () => verifyBillingSnapshot({ ...options, inputPath, priorBilling, collectedAt }),
+        fetcher,
+      ),
+    { publish: args.length === 1 },
+  );
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  main(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(err => {
+  verifyBillingInput(process.argv.slice(2)).then(summary => console.log(JSON.stringify(summary))).catch(err => {
     console.error('账单输入未核实，保留原回执及阈值', billingFailureCode(err),
       err.coverage ? JSON.stringify(err.coverage) : '');
     process.exitCode = 1;

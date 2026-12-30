@@ -440,12 +440,42 @@ async function runProcessAlerts(opts, personalClient, nowDate) {
     };
   }
 
-  const lines = [`🔔 **PersonalLife 自动治理提醒（${items.length} 条未读流程告警）**`, ''];
+  const humanizePersonalAlert = async (n) => {
+    const objType = n.object?.type || '';
+    const objId = n.object?.id || '';
+    const rawMsg = String(n.message || '').trim();
+    if (objType === 'DataHealthCheck' || rawMsg.includes('[data_health:')) {
+      const mQuar = /Quarantined rows for ontology (\S+) reached (\d+) \(critical threshold (\d+)\)/i.exec(rawMsg);
+      if (mQuar) {
+        return `- **个人数据隔离行偏多（严重）**：个人数据同步出现 **${mQuar[2]}** 条异常隔离记录（阈值 ${mQuar[3]}），建议在 Mac 上排查最新一次个人同步日志。`;
+      }
+      const mFail = /Pipeline ([^\s]+) has (\d+) recent failed build/i.exec(rawMsg);
+      if (mFail) {
+        return `- **个人数据流水线构建失败（预警）**：\`${mFail[1]}\` 最近有 **${mFail[2]}** 次构建失败，建议检查输入数据与日志。`;
+      }
+      const mStale = /STALE_DATA:\s*([^\s]+)/i.exec(rawMsg);
+      if (mStale) {
+        return `- **数据同步延迟**：\`${mStale[1]}\` 超过预期时间未更新，建议检查定时任务是否正常运行。`;
+      }
+      const cleanHealth = rawMsg.replace(/^\[data_health:[^\]]+\]\s*/i, '');
+      return `- **数据健康提醒**：${cleanHealth || '请检查个人系统数据同步健康状态'}`;
+    }
+    let displayTitle = '';
+    if (objType && objId) {
+      const obj = await personalClient.service('read_object', { object: { type: objType, id: objId } })
+        .then(r => (r?.item ?? r)?.properties ?? null)
+        .catch(() => null);
+      displayTitle = obj?.title || obj?.name || '';
+    }
+    const typeCn = { Commitment: '双向承诺', Task: '个人任务', Event: '日程活动', Matter: '个人事项', Subscription: '订阅服务' }[objType] || '个人事项';
+    const titlePart = displayTitle ? `「${displayTitle}」` : '';
+    const msg = rawMsg || '状态停留超过预期时间，请确认是否已完成或需跟进';
+    return `- **${typeCn}超时提醒**${titlePart}：${msg}`;
+  };
+
+  const lines = [`🔔 **个人助理提醒（${items.length} 条待关注）**`, ''];
   for (const n of items) {
-    const refLabel = n.object ? `${n.object.type}/${n.object.id}` : 'unknown';
-    const procLabel = n.process?.type ? `${n.process.type}→${n.process.to ?? '*'}` : 'process';
-    const msg = n.message || '状态停留超时，请核查处理';
-    lines.push(`- **[${procLabel}]** \`${refLabel}\`\n  · ${msg}`);
+    lines.push(await humanizePersonalAlert(n));
   }
 
   const dk = `procalert-${formatBeijingIso(nowDate).slice(0, 10)}-${sha256Hex(items.map(x => x.id).sort().join(',')).slice(0, 12)}`;
@@ -1011,10 +1041,43 @@ async function runSubsAlert(opts, personalClient, nowDate) {
     lines.push('\n🚨 **近 24h 新扣费失败/欠费邮件**', ...failHits);
   }
 
+  let billingReceiptRefresh = null;
+  if (
+    opts.mode === 'apply' &&
+    !opts.skipGmail &&
+    !billingReadFailure &&
+    flaggedSubscriptionIds.length === 0 &&
+    billingWriteFailures.length === 0 &&
+    billingNeedsReview.length === 0 &&
+    existsSync(join(opts.personalHomeDir, 'pipeline-receipts', 'signer', 'bindings.json'))
+  ) {
+    try {
+      const { verifyBillingInput } = await import('./verify-billing-input.mjs');
+      const pub = await verifyBillingInput(['--publish'], {
+        homeDir: opts.personalHomeDir,
+        gatewayUrl: opts.personalGatewayUrl,
+        bridgePath,
+      });
+      billingReceiptRefresh = {
+        status: 'published',
+        collectedAt: pub.collectedAt,
+        rows: pub.rows,
+        contentSha256: pub.contentSha256,
+      };
+    } catch (err) {
+      const { billingFailureCode } = await import('./verify-billing-input.mjs');
+      billingReceiptRefresh = {
+        status: 'error',
+        code: billingFailureCode(err),
+      };
+    }
+  }
+
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
   const summary = { status: billingReadFailure || billingWriteFailures.length ? 'error' : 'ok',
     job: 'subs-alert', sourceMode, billingCoverage, billingReadFailure, billingWriteFailures, billingNeedsReview,
+    ...(billingReceiptRefresh ? { billingReceiptRefresh } : {}),
     subscriptionsChecked: items.length, flaggedSubscriptionIds };
   if (lines.length === 0) return { ...summary, silent: true };
 
@@ -1189,35 +1252,49 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     const decCount = companyDecisions?.count ?? companyOverview.pendingDecisions?.count ?? 0;
     const pendDisp = companyPendingDispatches?.count ?? 0;
     const reviewItems = Array.isArray(companyPendingReviews?.items) ? companyPendingReviews.items : [];
+    const reviewCn = {
+      AipCommunicationIntakeConsultation: '消息分诊',
+      OutreachFollowUpProposal: '客户跟进',
+      TailoredSalesCollateralProposal: '定制物料',
+      GenerateTailoredPitchDeck: '定制 Deck',
+      PostMeetingFollowThroughProposal: '会后跟进',
+      PostMeetingFollowThrough: '会后跟进',
+    };
+    const deckStatusCn = { requested: '待制作', in_progress: '制作中', delivered: '已生成待发', approved: '已批准' };
     md.push(
-      `- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审阅 Scenario：**${reviewItems.length}**｜待审批对外草稿：**${pendDisp}**`,
+      `- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审提案：**${reviewItems.length}**｜待发外联草稿：**${pendDisp}**`,
     );
     md.push(formatOutreachSnapshot(companyOutreach));
     if (reviewItems.length > 0) {
       const byWf = {};
-      for (const rv of reviewItems) byWf[rv.name] = (byWf[rv.name] ?? 0) + 1;
-      const wfBreakdown = Object.entries(byWf).map(([k, v]) => `${k}×${v}`).join('、');
-      md.push(`  · [待审阅提案] ${wfBreakdown}（命令行查看：\`~/.mdn-company/runtime/mdn-company-ctl.sh reviews-detail\`）`);
+      for (const rv of reviewItems) {
+        const label = reviewCn[rv.name] || rv.name;
+        byWf[label] = (byWf[label] ?? 0) + 1;
+      }
+      const wfBreakdown = Object.entries(byWf).map(([k, v]) => `${k} ${v} 条`).join('、');
+      md.push(`  · 待审提案：${wfBreakdown}（可直接看飞书审批卡或本机驾驶舱）`);
     }
-    const decks = (companyCollateral?.items ?? []).filter(c => c.status !== 'sent' && c.status !== 'archived');
+    const decks = (companyCollateral?.items ?? []).filter(
+      c => !['sent', 'archived', 'rejected', 'canceled', 'cancelled'].includes(c.status),
+    );
     for (const dk of decks.slice(0, 4)) {
-      md.push(`  · [定制 Deck·${dk.status}] ${dk.name}${dk.previewUrl ? ` → ${dk.previewUrl}` : ''}`);
+      md.push(`  · 定制物料（${deckStatusCn[dk.status] || dk.status}）：${dk.name}`);
     }
     const machReviews = Array.isArray(companyMachineryReviews?.items) ? companyMachineryReviews.items : [];
     const machNotifs = Array.isArray(companyMachineryNotifs?.items) ? companyMachineryNotifs.items : [];
-    if (machReviews.length > 0 || machNotifs.length > 0) {
-      md.push(`  · [Machinery 流程运营] 定期审视 **${machReviews.length}** 项｜未读超时告警 **${machNotifs.length}** 条`);
+    if (machNotifs.length > 0) {
+      md.push(`  · 流程超时提醒：**${machNotifs.length}** 条`);
       for (const mn of machNotifs.slice(0, 3)) {
-        md.push(`    - [Machinery] ${mn.object?.type ?? 'Object'}/${mn.object?.id ?? ''}：${mn.message ?? '状态停留超时'}`);
+        md.push(`    - ${mn.message ?? '流程停留超时，请核查'}`);
       }
     }
     const stagnantCount = companyHygiene?.stagnantOpportunities?.length ?? 0;
     const referralCount = companyHygiene?.partnerReferralUpdates?.length ?? 0;
     if (stagnantCount > 0 || referralCount > 0) {
-      md.push(`  · [商机卫生与引荐] 停滞待清理商机 **${stagnantCount}** 条｜伙伴/VC 进展可同步 **${referralCount}** 条`);
+      md.push(`  · 商机跟进提示：停滞待清理 **${stagnantCount}** 条｜伙伴/VC 进展可同步 **${referralCount}** 条`);
     }
     for (const d of (companyDecisions?.items ?? []).slice(0, 5)) {
-      md.push(`  · [Decision] ${d.name}`);
+      md.push(`  · 待拍板：${String(d.name || '').replace(/^\[待决\]\s*/, '')}`);
     }
   } else {
     md.push('- （MDNCompany 暂未读取到摘要）');
@@ -1272,26 +1349,28 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     );
   }
   for (const al of procAlerts.slice(0, 4)) {
-    md.push(`  · [Automate] ${al.object?.type ?? 'Object'}/${al.object?.id ?? ''}：${al.message ?? '状态停留超时'}`);
+    md.push(`  · 流程提醒：${al.message ?? '状态停留超时，请核查'}`);
   }
   for (const ev of tbdEvents.slice(0, 4)) {
-    md.push(`  · [待定地点] ${ev.title}（${String(ev.startAt ?? '').slice(5, 16).replace('T', ' ')}｜locationStatus=tbd）`);
+    md.push(`  · 地点待定：${ev.title}（${String(ev.startAt ?? '').slice(5, 16).replace('T', ' ')}）`);
   }
+  const matterStatusCn = { active: '推进中', waiting: '等待反馈', paused: '已暂停' };
   for (const m of activeMatters.slice(0, 4)) {
-    md.push(`  · [事项] ${m.title}（状态：${m.status}）`);
+    md.push(`  · 事项（${matterStatusCn[m.status] || m.status}）：${m.title}`);
   }
   for (const c of myDueCommitments.slice(0, 4)) {
-    md.push(`  · [承诺->${c.promisedToName ?? '对方'}] ${c.title}${c.dueAt ? `（期限 ${String(c.dueAt).slice(5, 16).replace('T', ' ')}）` : ''}`);
+    md.push(`  · 我答应 ${c.promisedToName ?? '对方'}：${c.title}${c.dueAt ? `（截止 ${String(c.dueAt).slice(5, 16).replace('T', ' ')}）` : ''}`);
   }
   for (const w of waitingCommitments.slice(0, 4)) {
-    md.push(`  · [等待<-${w.promisedByName ?? '对方'}] ${w.title}`);
+    md.push(`  · 等 ${w.promisedByName ?? '对方'} 兑现：${w.title}`);
   }
 
   const subAlerts = subsItems.filter(s => !s.muted && ['cancel_pending', 'payment_failed'].includes(s.status));
-  md.push('', '### 4. 生活运维域（PersonalLife LifeOperations：订阅台账 / 夸克追剧）');
-  md.push(`- 订阅台账待处理：**${subAlerts.length}** 项｜在追剧集：**${quarkStats.activeShows}** 部`);
+  const subStatusCn = { cancel_pending: '待取消', payment_failed: '扣款失败' };
+  md.push('', '### 4. 生活运维（订阅台账 / 夸克追剧）');
+  md.push(`- 订阅待处理：**${subAlerts.length}** 项｜在追剧集：**${quarkStats.activeShows}** 部`);
   for (const s of subAlerts.slice(0, 4)) {
-    md.push(`  · [订阅告警] ${s.name}（${s.status}）：${s.recommendedAction ?? ''}`);
+    md.push(`  · 订阅提醒（${subStatusCn[s.status] || s.status}）：${s.name}${s.recommendedAction ? ` — ${s.recommendedAction}` : ''}`);
   }
 
   md.push('', '### 5. 未完成飞书待办（前 8 项）');

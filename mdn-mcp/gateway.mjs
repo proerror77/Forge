@@ -24,6 +24,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const COMPRESSION_MIN_BYTES = 1024;
 const DEFAULT_HEALTH_CACHE_TTL_MS = 3_000;
+const DEFAULT_READ_CACHE_TTL_MS = 5_000;
+const DEFAULT_READ_CACHE_MAX_ENTRIES = 256;
+const DEFAULT_WATERMARK_CACHE_MAX_ENTRIES = 64;
 const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5_000;
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 const DEFAULT_UPSTREAM_KEEPALIVE_MS = 30_000;
@@ -485,6 +488,147 @@ export function sqlEvidenceViolations(evidence, route) {
     ...list(evidence.interfaces).filter(t => !route.allowedInterfaceSet.has(t)),
     ...list(evidence.linkTypes).filter(t => !route.allowedLinkSet.has(t)).map(t => `links.${t}`),
   ];
+}
+
+/**
+ * Recursively verify that a composable Foundry ObjectSet expression (`SetExpression`) touches ONLY
+ * ObjectTypes, Interfaces, LinkTypes/relationship ends, and Shared Properties approved by this OMCP App Scope.
+ * Opaque set references (`saved`, `machinery`) or malformed AST nodes fail closed.
+ */
+export function setExpressionAppScopeViolations(rawSet, route) {
+  const hits = new Set();
+  let nodes = 0;
+
+  function visit(rawNode, depth) {
+    if (++nodes > 5000 || depth > 32) {
+      hits.add('(object set expression exceeds size or nesting bounds)');
+      return;
+    }
+    if (!isPlainObject(rawNode)) {
+      hits.add('(invalid object set expression)');
+      return;
+    }
+    const op = rawNode.op ?? (rawNode.kind === 'sharedProperty' ? 'sharedProperty' : undefined);
+    if (typeof op !== 'string') {
+      hits.add('(missing object set op)');
+      return;
+    }
+
+    if (op === 'query') {
+      const q = rawNode.query;
+      if (!isPlainObject(q)) {
+        hits.add('(invalid query node)');
+        return;
+      }
+      const hasType = typeof q.type === 'string' && q.type.length > 0;
+      const hasIface = typeof q.interface === 'string' && q.interface.length > 0;
+      if (hasType === hasIface) {
+        hits.add('(query must specify type)');
+        return;
+      }
+      if (hasType && !route.allowedObjectSet.has(q.type) && !route.allowedInterfaceSet.has(q.type)) {
+        hits.add(q.type);
+      }
+      if (hasIface && !route.allowedInterfaceSet.has(q.interface)) {
+        hits.add(`interface:${q.interface}`);
+      }
+      return;
+    }
+
+    if (op === 'refs') {
+      if (!Array.isArray(rawNode.objects)) {
+        hits.add('(refs.objects must be an array)');
+        return;
+      }
+      for (const item of rawNode.objects) {
+        if (!isPlainObject(item) || typeof item.type !== 'string' || !item.type) {
+          hits.add('(invalid object reference in refs)');
+        } else if (!route.allowedObjectSet.has(item.type)) {
+          hits.add(item.type);
+        }
+      }
+      return;
+    }
+
+    if (op === 'union' || op === 'intersection') {
+      if (!Array.isArray(rawNode.sets) || rawNode.sets.length < 2) {
+        hits.add(`(${op}.sets must contain at least 2 child sets)`);
+        return;
+      }
+      for (const child of rawNode.sets) visit(child, depth + 1);
+      return;
+    }
+
+    if (op === 'difference') {
+      visit(rawNode.left, depth + 1);
+      visit(rawNode.right, depth + 1);
+      return;
+    }
+
+    if (op === 'traverse') {
+      visit(rawNode.set, depth + 1);
+      if (!Array.isArray(rawNode.path) || rawNode.path.length === 0) {
+        hits.add('(traverse.path must be a non-empty array)');
+        return;
+      }
+      for (const hop of rawNode.path) {
+        if (!isPlainObject(hop) || typeof hop.link !== 'string' || !hop.link.trim()) {
+          hits.add('(invalid traverse hop)');
+          continue;
+        }
+        let constrainedInScope = false;
+        if (hop.as !== undefined) {
+          if (
+            typeof hop.as !== 'string' ||
+            (!route.allowedObjectSet.has(hop.as) && !route.allowedInterfaceSet.has(hop.as))
+          ) {
+            hits.add(`as:${String(hop.as)}`);
+            continue;
+          }
+          constrainedInScope = true;
+        }
+        const linkInfo = route.linkScopeByToken?.get(hop.link);
+        if (!linkInfo || linkInfo.inScopeCount === 0) {
+          hits.add(`link:${hop.link}`);
+        } else if (linkInfo.outOfScopeTargets.size > 0 && !constrainedInScope) {
+          hits.add(`link:${hop.link}->${[...linkInfo.outOfScopeTargets].join('|')}`);
+        }
+      }
+      return;
+    }
+
+    if (op === 'sharedProperty') {
+      const sp = typeof rawNode.sharedProperty === 'string' ? rawNode.sharedProperty : '';
+      if (!sp) {
+        hits.add('(missing sharedProperty name)');
+        return;
+      }
+      if (Array.isArray(rawNode.types) && rawNode.types.length > 0) {
+        for (const t of rawNode.types) {
+          if (typeof t !== 'string' || !route.allowedObjectSet.has(t)) {
+            hits.add(String(t));
+          }
+        }
+      } else {
+        const impls = route.implementersBySharedProperty?.get(sp) ?? [];
+        if (impls.length === 0) {
+          hits.add(`sharedProperty:${sp}`);
+        } else {
+          for (const t of impls) {
+            if (!route.allowedObjectSet.has(t)) {
+              hits.add(`${t} (via sharedProperty:${sp}; pass 'types' restricted to App-approved ObjectTypes)`);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    hits.add(`op:${op} (not permitted in OMCP App Scope)`);
+  }
+
+  visit(rawSet, 0);
+  return [...hits];
 }
 
 function readRequestBody(req) {
@@ -1036,6 +1180,29 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     Number.isFinite(rawHealthCacheTtlMs) && rawHealthCacheTtlMs >= 0
       ? rawHealthCacheTtlMs
       : DEFAULT_HEALTH_CACHE_TTL_MS;
+  const rawReadCacheTtlMs = Number(
+    overrides.readCacheTtlMs ?? env.MDN_MCP_READ_CACHE_TTL_MS ?? DEFAULT_READ_CACHE_TTL_MS,
+  );
+  const readCacheTtlMs =
+    Number.isFinite(rawReadCacheTtlMs) && rawReadCacheTtlMs >= 0
+      ? rawReadCacheTtlMs
+      : DEFAULT_READ_CACHE_TTL_MS;
+  const rawReadCacheMaxEntries = Number(
+    overrides.readCacheMaxEntries ?? env.MDN_MCP_READ_CACHE_MAX_ENTRIES ?? DEFAULT_READ_CACHE_MAX_ENTRIES,
+  );
+  const readCacheMaxEntries =
+    Number.isInteger(rawReadCacheMaxEntries) && rawReadCacheMaxEntries > 0
+      ? rawReadCacheMaxEntries
+      : DEFAULT_READ_CACHE_MAX_ENTRIES;
+  const rawWatermarkCacheMaxEntries = Number(
+    overrides.watermarkCacheMaxEntries ??
+      env.MDN_MCP_WATERMARK_CACHE_MAX_ENTRIES ??
+      DEFAULT_WATERMARK_CACHE_MAX_ENTRIES,
+  );
+  const watermarkCacheMaxEntries =
+    Number.isInteger(rawWatermarkCacheMaxEntries) && rawWatermarkCacheMaxEntries > 0
+      ? rawWatermarkCacheMaxEntries
+      : DEFAULT_WATERMARK_CACHE_MAX_ENTRIES;
   const rawHealthProbeTimeoutMs = Number(
     overrides.healthProbeTimeoutMs ??
       env.MDN_MCP_HEALTH_PROBE_TIMEOUT_MS ??
@@ -1080,6 +1247,18 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
       ? rawUpstreamMaxFreeSockets
       : DEFAULT_UPSTREAM_MAX_FREE_SOCKETS;
 
+  function safeResolveWatermarksUrl(explicitUrl, baseHealthUrl) {
+    if (explicitUrl !== undefined && explicitUrl !== null) {
+      const s = String(explicitUrl).trim();
+      return s || null;
+    }
+    try {
+      return new URL('/ontology/watermarks', baseHealthUrl).href;
+    } catch {
+      return null;
+    }
+  }
+
   const upstreams = {
     company: {
       key: 'company',
@@ -1087,6 +1266,10 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
       healthUrl: companyHealthUrl,
       tokensFile: companyTokensFile,
       ontologyFile: companyOntologyFile,
+      watermarksUrl: safeResolveWatermarksUrl(
+        overrides.companyWatermarksUrl ?? env.MDN_COMPANY_WATERMARKS_URL,
+        companyHealthUrl,
+      ),
       tokenAlias: overrides.companyTokenAlias ?? env.MDN_COMPANY_TOKEN_ALIAS ?? 'operator',
     },
     personal: {
@@ -1095,6 +1278,10 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
       healthUrl: personalHealthUrl,
       tokensFile: personalTokensFile,
       ontologyFile: personalOntologyFile,
+      watermarksUrl: safeResolveWatermarksUrl(
+        overrides.personalWatermarksUrl ?? env.MDN_PERSONAL_WATERMARKS_URL,
+        personalHealthUrl,
+      ),
       tokenAlias: overrides.personalTokenAlias ?? env.MDN_PERSONAL_TOKEN_ALIAS ?? 'operator',
     },
   };
@@ -1146,6 +1333,9 @@ export function createGatewayConfig(overrides = {}, env = process.env) {
     appScopesFile,
     upstreamTimeoutMs,
     healthCacheTtlMs,
+    readCacheTtlMs,
+    readCacheMaxEntries,
+    watermarkCacheMaxEntries,
     healthProbeTimeoutMs,
     compressionMinBytes,
     upstreamKeepAliveMsecs,
@@ -1221,6 +1411,66 @@ export function createGatewayServer(options = {}) {
   const healthEpoch = new Map(); // ontKey -> monotonically increasing invalidation epoch
   const healthInFlight = new Map(); // ontKey -> Promise<HealthStatus>
   const freshHealthInFlight = new Map(); // ontKey -> Promise<HealthStatus>
+  const readCache = new Map(); // fullKey -> { ontKey, result, expiresAt }
+  const readInFlight = new Map(); // flightKey -> Promise<McpResult>
+  const watermarkCache = new Map(); // `${ontKey}:${tokenSha}` -> { token } (LRU-capped at config.watermarkCacheMaxEntries)
+  const watermarkBatchState = new Map(); // `${ontKey}:${tokenSha}` -> { active: Promise<string|null>|null, pending: { promise: Promise<string|null> }|null }
+  const watermarkUnsupportedUntil = new Map(); // ontKey -> epochMs (negative cache for 404/405/501)
+  const writeEpochByOntology = new Map(VALID_ONTOLOGIES.map(k => [k, 0]));
+
+  function getWatermarkCached(wmKey) {
+    const entry = watermarkCache.get(wmKey);
+    if (!entry) return undefined;
+    watermarkCache.delete(wmKey);
+    watermarkCache.set(wmKey, entry);
+    return entry;
+  }
+
+  function setWatermarkCached(wmKey, entry) {
+    if (watermarkCache.has(wmKey)) {
+      watermarkCache.delete(wmKey);
+    } else if (watermarkCache.size >= config.watermarkCacheMaxEntries) {
+      const oldestKey = watermarkCache.keys().next().value;
+      if (oldestKey !== undefined) watermarkCache.delete(oldestKey);
+    }
+    watermarkCache.set(wmKey, entry);
+  }
+
+  const CACHEABLE_READ_UPSTREAM_TOOLS = new Set([
+    'query_ontology',
+    'ontology_read_object',
+    'ontology_follow_links',
+    'ontology_semantic_search',
+    'query_ontology_sql',
+    'evaluate_ontology',
+    'ontology_evaluate_set',
+    'ontology_aggregate_set',
+  ]);
+
+  function stableCanonicalJson(val) {
+    if (val === null || typeof val !== 'object') return JSON.stringify(val);
+    if (Array.isArray(val)) return '[' + val.map(stableCanonicalJson).join(',') + ']';
+    const keys = Object.keys(val).sort();
+    return '{' + keys.map(k => JSON.stringify(k) + ':' + stableCanonicalJson(val[k])).join(',') + '}';
+  }
+
+  function invalidateOntologyReads(ontKey) {
+    if (ontKey) {
+      writeEpochByOntology.set(ontKey, (writeEpochByOntology.get(ontKey) ?? 0) + 1);
+      for (const k of watermarkCache.keys()) {
+        if (k.startsWith(`${ontKey}:`)) watermarkCache.delete(k);
+      }
+      for (const [k, entry] of readCache.entries()) {
+        if (entry.ontKey === ontKey) readCache.delete(k);
+      }
+    } else {
+      for (const k of VALID_ONTOLOGIES) {
+        writeEpochByOntology.set(k, (writeEpochByOntology.get(k) ?? 0) + 1);
+      }
+      watermarkCache.clear();
+      readCache.clear();
+    }
+  }
 
   function readJsonEntryCached(filePath) {
     const st = statSync(filePath);
@@ -1561,10 +1811,13 @@ export function createGatewayServer(options = {}) {
   }
 
   function invalidateUpstreamHealth(ontKey) {
+    invalidateOntologyReads(ontKey);
     if (ontKey) {
+      watermarkUnsupportedUntil.delete(ontKey);
       healthEpoch.set(ontKey, (healthEpoch.get(ontKey) ?? 0) + 1);
       healthCache.delete(ontKey);
     } else {
+      watermarkUnsupportedUntil.clear();
       for (const k of VALID_ONTOLOGIES) {
         healthEpoch.set(k, (healthEpoch.get(k) ?? 0) + 1);
       }
@@ -1699,18 +1952,182 @@ export function createGatewayServer(options = {}) {
     }
   }
 
-  async function callUpstreamMcp(up, method, params = {}, principal, auditCtx = null) {
+  async function resolveCausalWatermarkToken(up, bearerToken, tokenSha, deadline = undefined) {
+    if (!up.watermarksUrl) return null;
+    const wmKey = `${up.key}:${tokenSha}`;
+    let state = watermarkBatchState.get(wmKey);
+    if (!state) {
+      state = { active: null, pending: null };
+      watermarkBatchState.set(wmKey, state);
+    }
+
+    // Only coalesce callers that arrive BEFORE a watermark HTTP probe is dispatched onto the wire.
+    // Callers arriving while an earlier probe is already on the wire join `state.pending` (next batch),
+    // which waits for `state.active` to settle (preserving 1-in-flight rate limiting) and then dispatches
+    // a fresh probe initiated strictly after their arrival (preserving linearizable read-after-write visibility).
+    if (state.pending) {
+      return await awaitWithRequestBudget(state.pending.promise, deadline);
+    }
+
+    const batch = { promise: null };
+    state.pending = batch;
+
+    batch.promise = (async () => {
+      // Yield one macrotask turn so synchronous/microtask burst callers coalesce into this batch,
+      // and serialize behind any currently in-flight wire probe to cap probe concurrency at 1 per wmKey.
+      await new Promise(r => setImmediate(r));
+      while (state.active) {
+        const prev = state.active;
+        try {
+          await prev;
+        } catch {
+          // ignore previous batch error; this batch will run its own probe
+        }
+      }
+
+      // Seal this batch BEFORE dispatching the HTTP probe onto the wire: any request arriving
+      // after this line enters a new `state.pending` batch and will observe commits made before its arrival.
+      if (state.pending === batch) {
+        state.pending = null;
+      }
+
+      const startWriteEpoch = writeEpochByOntology.get(up.key) ?? 0;
+      const priorToken = getWatermarkCached(wmKey)?.token ?? null;
+      const wirePromise = (async () => {
+        try {
+          const headers = {
+            accept: 'application/json',
+            authorization: `Bearer ${bearerToken}`,
+          };
+          if (priorToken) headers['if-none-match'] = priorToken;
+          const res = await pooledHttpRequest(up.watermarksUrl, {
+            method: 'GET',
+            headers,
+            timeoutMs: Math.min(config.healthProbeTimeoutMs, 3_000),
+          });
+          if (res.status === 404 || res.status === 405 || res.status === 501) {
+            watermarkUnsupportedUntil.set(up.key, Date.now() + 30_000);
+            return null;
+          }
+          if (res.status === 304 && priorToken) {
+            return priorToken;
+          }
+          if (res.ok) {
+            watermarkUnsupportedUntil.delete(up.key);
+            const doc = res.json();
+            if (typeof doc?.watermarkToken === 'string' && doc.watermarkToken) {
+              if ((writeEpochByOntology.get(up.key) ?? 0) === startWriteEpoch) {
+                setWatermarkCached(wmKey, { token: doc.watermarkToken });
+              }
+              return doc.watermarkToken;
+            }
+          }
+        } catch {
+          // Never fall back to static /health release digests for data read caching.
+        }
+        return null;
+      })();
+
+      state.active = wirePromise;
+      try {
+        return await wirePromise;
+      } finally {
+        if (state.active === wirePromise) {
+          state.active = null;
+        }
+        if (!state.active && !state.pending && watermarkBatchState.get(wmKey) === state) {
+          watermarkBatchState.delete(wmKey);
+        }
+      }
+    })();
+
+    return await awaitWithRequestBudget(batch.promise, deadline);
+  }
+
+  function verifyCallerReadStillAuthorized(up, principal, auditCtx, binding) {
+    const reqCtx = auditCtx?.request;
+    if (!reqCtx) return;
+    if (reqCtx.response?.destroyed) throw new Error('Client disconnected');
+    if (typeof reqCtx.reauthorize === 'function') reqCtx.reauthorize();
+    if (
+      (auditCtx.route && getCompiledCatalog().routes.get(auditCtx.tool) !== auditCtx.route) ||
+      !isDeepStrictEqual(getUpstreamToken(up, principal), binding)
+    ) {
+      throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Read authorization changed');
+    }
+  }
+
+  async function awaitWithRequestBudget(promise, deadline, reqCtx = null) {
+    if (reqCtx?.response?.destroyed) throw new Error('Client disconnected');
+    const now = performance.now();
+    const waitMs = deadline !== undefined
+      ? Math.ceil(deadline - now)
+      : config.upstreamTimeoutMs;
+    if (Number.isFinite(waitMs) && waitMs <= 0) {
+      throw deadline !== undefined ? new ReadBusyError() : new Error('Upstream request timed out');
+    }
+    let timer = null;
+    let onClose = null;
+    try {
+      const guards = [promise];
+      if (Number.isFinite(waitMs) && waitMs > 0) {
+        guards.push(
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              reject(deadline !== undefined ? new ReadBusyError() : new Error(`Upstream request timed out after ${waitMs}ms`));
+            }, waitMs);
+            timer.unref?.();
+          }),
+        );
+      }
+      if (reqCtx?.response) {
+        guards.push(
+          new Promise((_, reject) => {
+            onClose = () => reject(new Error('Client disconnected'));
+            reqCtx.response.once('close', onClose);
+          }),
+        );
+      }
+      return await Promise.race(guards);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (onClose && reqCtx?.response) reqCtx.response.removeListener('close', onClose);
+    }
+  }
+
+  async function callUpstreamMcpRaw(up, method, params = {}, principal, binding, requestedProfile, auditCtx = null) {
     const request = auditCtx?.request;
     const pointRead = params.name === 'ontology_read_object' && !auditCtx?.linkDeadline;
     const heavyRead = HEAVY_READS.has(params.name) || (params.name === 'ontology_read_object' && !pointRead);
     const queue = pointRead ? pointQueues.get(up.key) : heavyRead ? readQueues.get(up.key) : null;
     const deadline = auditCtx?.linkDeadline ?? (queue && request?.deadline);
     if (deadline && deadline <= performance.now()) throw new ReadBusyError();
-    const binding = auditCtx?.linkBinding ?? getUpstreamToken(up, principal);
     if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
+    const headers = {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${binding.token}`,
+      'x-mdn-caller-client-id': principal.clientId,
+      'x-mdn-caller-role': principal.role,
+    };
+    if (requestedProfile) {
+      let urlSpecifiesProfile = false;
+      try {
+        const parsedUrl = new URL(up.mcpUrl);
+        urlSpecifiesProfile =
+          /^\/mcp\/[^/]+\/?$/.test(parsedUrl.pathname) || parsedUrl.searchParams.has('profile');
+      } catch {
+        urlSpecifiesProfile = false;
+      }
+      if (!urlSpecifiesProfile) {
+        headers['x-foundry-mcp-profile'] = requestedProfile;
+      }
+    }
+
     if (queue) await queue.acquire(auditCtx, principal.clientId);
     let res;
     let dispatched = false;
+    let dispatchedTightCallerDeadline = false;
     try {
       if (params.name === 'ontology_read_object' && auditCtx?.linkDeadline) {
         // Probe only after admission, before the object read. A cached or in-flight probe
@@ -1726,21 +2143,19 @@ export function createGatewayServer(options = {}) {
       if (auditCtx?.linkDeadline && timeoutMs <= 0) throw new Error('Upstream link traversal timed out');
       if (deadline && timeoutMs <= 0) throw new ReadBusyError();
       dispatched = true;
+      dispatchedTightCallerDeadline = Boolean(deadline && timeoutMs < config.upstreamTimeoutMs);
       res = await pooledHttpRequest(up.mcpUrl, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${binding.token}`,
-          'x-mdn-caller-client-id': principal.clientId,
-          'x-mdn-caller-role': principal.role,
-        },
+        headers,
         body,
         timeoutMs,
       });
     } catch (err) {
+      if (dispatchedTightCallerDeadline && err?.code === 'ETIMEDOUT' && err && typeof err === 'object') {
+        err.leaderTightDeadlineAbort = true;
+      }
       // Active transport/timeout failure: immediately invalidate cached health so /health re-probes
-      if (dispatched) invalidateUpstreamHealth(up.key);
+      if (dispatched && !err?.leaderTightDeadlineAbort) invalidateUpstreamHealth(up.key);
       throw err;
     } finally {
       queue?.release();
@@ -1766,6 +2181,142 @@ export function createGatewayServer(options = {}) {
       throw new Error(`Upstream ${up.key} MCP error (${payload.error.code ?? -32000}): ${msg}`);
     }
     return payload.result;
+  }
+
+  async function callUpstreamMcp(up, method, params = {}, principal, auditCtx = null, options = {}) {
+    const binding = auditCtx?.linkBinding ?? getUpstreamToken(up, principal);
+    if (auditCtx) auditCtx.upstreamAliasUsed = binding.upstreamAliasUsed;
+    const requestedProfile =
+      typeof options?.mcpProfile === 'string' ? options.mcpProfile.trim() : '';
+
+    const isEligibleRead =
+      method === 'tools/call' &&
+      CACHEABLE_READ_UPSTREAM_TOOLS.has(params?.name) &&
+      !auditCtx?.linkDeadline;
+
+    if (!isEligibleRead) {
+      return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+    }
+
+    const hasScenario = Boolean(params?.arguments?.scenarioId);
+    const tokenSha = createHash('sha256').update(binding.token, 'utf8').digest('hex').slice(0, 24);
+    const catalogKey = compiledCache?.cacheKey ?? '';
+    const baseKey = createHash('sha256')
+      .update(
+        stableCanonicalJson({
+          ont: up.key,
+          mcpUrl: up.mcpUrl,
+          catalogKey,
+          clientId: principal.clientId,
+          role: principal.role,
+          alias: binding.upstreamAliasUsed,
+          tokenSha,
+          profile: requestedProfile,
+          tool: params.name,
+          args: params.arguments ?? {},
+        }),
+        'utf8',
+      )
+      .digest('hex');
+
+    const reqDeadline = auditCtx?.request?.deadline;
+    const startWriteEpoch = writeEpochByOntology.get(up.key) ?? 0;
+    const wmKey = `${up.key}:${tokenSha}`;
+    if (hasScenario || config.readCacheTtlMs <= 0 || !up.watermarksUrl) {
+      return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+    }
+    const unsupportedUntil = watermarkUnsupportedUntil.get(up.key) ?? 0;
+    if (unsupportedUntil > Date.now()) {
+      return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+    }
+    if (!getWatermarkCached(wmKey)) {
+      // Cold watermark state: run the read immediately on the pooled socket (preserving
+      // synchronous ReadQueue admission), then warm `/ontology/watermarks` on the released socket.
+      const result = await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+      await resolveCausalWatermarkToken(up, binding.token, tokenSha).catch(() => null);
+      return result;
+    }
+    const wmToken = await resolveCausalWatermarkToken(up, binding.token, tokenSha, reqDeadline);
+
+    // Without a verified live data commit watermark (`/ontology/watermarks`), NEVER share or cache
+    // results across requests; every request runs its own queue admission and per-request authz recheck.
+    if (!wmToken) {
+      return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+    }
+
+    const cacheKey = `${baseKey}::${wmToken}::ep${startWriteEpoch}`;
+
+    if (config.readCacheTtlMs > 0) {
+      const hit = readCache.get(cacheKey);
+      if (hit) {
+        if (Date.now() < hit.expiresAt && (writeEpochByOntology.get(up.key) ?? 0) === startWriteEpoch) {
+          verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+          readCache.delete(cacheKey);
+          readCache.set(cacheKey, hit);
+          if (auditCtx) auditCtx.readCacheHit = true;
+          return structuredClone(hit.result);
+        }
+        readCache.delete(cacheKey);
+      }
+    }
+
+    const existingFlight = readInFlight.get(cacheKey);
+    if (existingFlight) {
+      verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+      try {
+        const coalescedResult = await awaitWithRequestBudget(existingFlight, reqDeadline, auditCtx?.request);
+        verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+        if (auditCtx) auditCtx.singleFlightCoalesced = true;
+        return structuredClone(coalescedResult);
+      } catch (err) {
+        const isLeaderOrCallerLocalError =
+          err instanceof ReadBusyError ||
+          err instanceof GatewayAuthzError ||
+          err?.message === 'Client disconnected' ||
+          err?.leaderTightDeadlineAbort === true;
+        if (!isLeaderOrCallerLocalError) {
+          throw err;
+        }
+        verifyCallerReadStillAuthorized(up, principal, auditCtx, binding);
+        if (reqDeadline !== undefined && reqDeadline <= performance.now()) {
+          throw new ReadBusyError();
+        }
+        return await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+      }
+    }
+
+    const flightPromise = (async () => {
+      const result = await callUpstreamMcpRaw(up, method, params, principal, binding, requestedProfile, auditCtx);
+      const latestKnownWm = getWatermarkCached(`${up.key}:${tokenSha}`)?.token ?? wmToken;
+      if (
+        config.readCacheTtlMs > 0 &&
+        result &&
+        !result.isError &&
+        latestKnownWm === wmToken &&
+        (writeEpochByOntology.get(up.key) ?? 0) === startWriteEpoch
+      ) {
+        if (readCache.size >= config.readCacheMaxEntries) {
+          const oldest = readCache.keys().next().value;
+          if (oldest !== undefined) readCache.delete(oldest);
+        }
+        readCache.set(cacheKey, {
+          ontKey: up.key,
+          result: structuredClone(result),
+          expiresAt: Date.now() + config.readCacheTtlMs,
+        });
+      }
+      return result;
+    })();
+
+    readInFlight.set(cacheKey, flightPromise);
+    try {
+      const leaderResult = await flightPromise;
+      return structuredClone(leaderResult);
+    } finally {
+      if (readInFlight.get(cacheKey) === flightPromise) {
+        readInFlight.delete(cacheKey);
+      }
+    }
   }
 
   async function probeUpstreamHealth(up, deadline = undefined) {
@@ -2140,6 +2691,165 @@ export function createGatewayServer(options = {}) {
       const allowedLinkSet = new Set(
         (doc.linkTypes ?? []).filter(l => linkEnds(l).every(t => allowedObjectSet.has(t))).map(l => l.apiName),
       );
+      const implementersBySharedProperty = new Map();
+      for (const o of doc.objectTypes ?? []) {
+        for (const propDef of Object.values(o.properties ?? {})) {
+          const sp = isPlainObject(propDef) && typeof propDef.sharedProperty === 'string' ? propDef.sharedProperty : null;
+          if (!sp) continue;
+          if (!implementersBySharedProperty.has(sp)) implementersBySharedProperty.set(sp, []);
+          implementersBySharedProperty.get(sp).push(o.apiName);
+        }
+      }
+      const linkScopeByToken = new Map();
+      const recordLinkToken = (token, sourceType, targetType) => {
+        if (typeof token !== 'string' || !token) return;
+        if (!linkScopeByToken.has(token)) {
+          linkScopeByToken.set(token, { inScopeCount: 0, outOfScopeTargets: new Set() });
+        }
+        const rec = linkScopeByToken.get(token);
+        if (allowedObjectSet.has(sourceType) && allowedObjectSet.has(targetType)) {
+          rec.inScopeCount += 1;
+        } else if (allowedObjectSet.has(sourceType) && targetType && !allowedObjectSet.has(targetType)) {
+          rec.outOfScopeTargets.add(targetType);
+        }
+      };
+      for (const l of doc.linkTypes ?? []) {
+        const [fromType, toType] = linkEnds(l);
+        if (fromType && toType) {
+          recordLinkToken(l.apiName, fromType, toType);
+          recordLinkToken(l.apiName, toType, fromType);
+          if (isPlainObject(l.from) && typeof l.from.name === 'string') {
+            recordLinkToken(l.from.name, fromType, toType);
+          }
+          if (isPlainObject(l.to) && typeof l.to.name === 'string') {
+            recordLinkToken(l.to.name, toType, fromType);
+          }
+        }
+      }
+      for (const iface of doc.interfaceTypes ?? []) {
+        if (!allowedInterfaceSet.has(iface.apiName)) continue;
+        for (const [linkAlias, linkSpec] of Object.entries(iface.links ?? {})) {
+          const target = isPlainObject(linkSpec) ? linkSpec.target : null;
+          for (const implType of implementersByInterface.get(iface.apiName) ?? []) {
+            if (typeof target === 'string') {
+              if (allowedObjectSet.has(target)) {
+                recordLinkToken(linkAlias, implType, target);
+              } else if (allowedInterfaceSet.has(target)) {
+                for (const targetImpl of implementersByInterface.get(target) ?? []) {
+                  recordLinkToken(linkAlias, implType, targetImpl);
+                }
+              } else {
+                recordLinkToken(linkAlias, implType, target);
+              }
+            }
+          }
+        }
+      }
+
+      // 2a-ii. Scoped ObjectSet evaluation & aggregation tools (OSv2 set algebra & multi-hop traversal)
+      const evaluateObjectSetName = `${scope.prefix}evaluate_object_set`;
+      tools.push({
+        name: evaluateObjectSetName,
+        description: `[${scope.label} · ObjectSet Reader] Evaluate a composable Foundry ObjectSet expression (query by ObjectType or Interface [${[...allowedInterfaceSet].join(', ') || 'none'}], explicit refs, multi-hop link traverse, union, intersection, difference, or sharedProperty) strictly within App-approved ObjectTypes.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            set: {
+              type: 'object',
+              description:
+                'Composable ObjectSet AST node ({ op: "query" | "refs" | "traverse" | "union" | "intersection" | "difference" | "sharedProperty", ... }).',
+              additionalProperties: true,
+            },
+            view: {
+              type: 'string',
+              description: 'Optional saved ObjectView name.',
+            },
+            limit: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 100,
+              default: 50,
+            },
+            cursor: {
+              type: 'string',
+              description: 'Optional pagination cursor.',
+            },
+            _scenarioId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Optional Scenario UUID to evaluate against staged What-If edits.',
+            },
+          },
+          required: ['set'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      const objectSetScopeRoute = {
+        ontKey,
+        allowedObjectSet,
+        allowedInterfaceSet,
+        allowedLinkSet,
+        implementersBySharedProperty,
+        linkScopeByToken,
+      };
+      routes.set(evaluateObjectSetName, {
+        kind: 'evaluate_object_set',
+        ...objectSetScopeRoute,
+      });
+
+      const aggregateObjectSetName = `${scope.prefix}aggregate_object_set`;
+      tools.push({
+        name: aggregateObjectSetName,
+        description: `[${scope.label} · ObjectSet Aggregator] Group and aggregate an App-approved composable ObjectSet expression (supports count, sum, min, max, avg over stored or derived properties, up to 5 groupBy fields, and What-If _scenarioId).`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            set: {
+              type: 'object',
+              description:
+                'Composable ObjectSet AST node ({ op: "query" | "refs" | "traverse" | "union" | "intersection" | "difference" | "sharedProperty", ... }).',
+              additionalProperties: true,
+            },
+            groupBy: {
+              type: 'array',
+              maxItems: 5,
+              items: { type: 'string', minLength: 1 },
+              description: 'Optional property names to group by (including Derived Properties).',
+            },
+            metrics: {
+              type: 'object',
+              description:
+                'Named aggregation metrics map, e.g. { "total": { "op": "count" }, "amountSum": { "op": "sum", "property": "amount" } }.',
+              additionalProperties: {
+                type: 'object',
+                properties: {
+                  op: { type: 'string', enum: ['count', 'sum', 'min', 'max', 'avg'] },
+                  property: { type: 'string', minLength: 1 },
+                },
+                required: ['op'],
+                additionalProperties: false,
+              },
+            },
+            view: {
+              type: 'string',
+              description: 'Optional saved ObjectView name.',
+            },
+            _scenarioId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Optional Scenario UUID to aggregate against staged What-If edits.',
+            },
+          },
+          required: ['set', 'metrics'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      routes.set(aggregateObjectSetName, {
+        kind: 'aggregate_object_set',
+        ...objectSetScopeRoute,
+      });
       const sqlQueryName = `${scope.prefix}sql_query`;
       tools.push({
         name: sqlQueryName,
@@ -2240,9 +2950,19 @@ export function createGatewayServer(options = {}) {
 
       // 3. Compiled Strongly-Typed Query Function Tools
       const compiledQueries = [];
-      for (const fnApiName of scope.exposedQueries ?? []) {
+      const querySpecs = [
+        ...(scope.exposedQueries ?? []).map(fnApiName => ({ fnApiName, required: true })),
+        ...(scope.optionalExposedQueries ?? []).map(fnApiName => ({ fnApiName, required: false })),
+      ];
+      const seenQueryNames = new Set();
+      for (const { fnApiName, required } of querySpecs) {
+        if (seenQueryNames.has(fnApiName)) continue;
         const fn = functionMap.get(fnApiName);
-        if (!fn) throw new Error(`App Scope references unknown query function ${scope.id}.${fnApiName}`);
+        if (!fn) {
+          if (required) throw new Error(`App Scope references unknown query function ${scope.id}.${fnApiName}`);
+          continue;
+        }
+        seenQueryNames.add(fnApiName);
         const toolName = `${scope.prefix}${fn.apiName}`;
         const restricted = restrictedQueriesSet.has(fn.apiName);
         tools.push({
@@ -2362,6 +3082,183 @@ export function createGatewayServer(options = {}) {
       });
       routes.set(inspectScenarioName, { kind: 'scenario_op', ontKey, upstreamTool: 'inspect_scenario' });
 
+      const analyzeScenarioImpactName = `${scope.prefix}analyze_scenario_impact`;
+      tools.push({
+        name: analyzeScenarioImpactName,
+        description: `[${scope.label} · Scenario What-If Impact] Analyze a ${scope.id} Scenario against the live Ontology baseline, computing upstream/downstream Derived Property deltas across relationships and Machinery process state transitions for App-approved ObjectTypes.`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            scenarioId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Scenario UUID to analyze.',
+            },
+            revision: {
+              type: 'integer',
+              minimum: 1,
+              description: 'Optional Scenario revision check.',
+            },
+            maxAffectedObjects: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 500,
+              default: 200,
+              description: 'Maximum impacted objects to inspect (default 200).',
+            },
+            includeUnchangedDerived: {
+              type: 'boolean',
+              default: false,
+              description: 'Include unchanged derived properties on affected objects.',
+            },
+          },
+          required: ['scenarioId'],
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: true, idempotentHint: true },
+      });
+      routes.set(analyzeScenarioImpactName, {
+        kind: 'analyze_scenario_impact',
+        ontKey,
+        allowedObjectSet,
+      });
+
+      // 6. Polymorphic Interface Action Execution Tool (compiled when an allowed Interface maps every implementer to an exposed business Action)
+      const exposedActionSet = new Set(
+        (scope.exposedActions ?? []).filter(a => !SCENARIO_SUBMISSION_ACTIONS.has(a)),
+      );
+      const allowedInterfaceActions = [];
+      const interfaceActionMap = new Map();
+      for (const iface of doc.interfaceTypes ?? []) {
+        if (!allowedInterfaceSet.has(iface.apiName)) continue;
+        const implTypes = implementersByInterface.get(iface.apiName) ?? [];
+        if (implTypes.length === 0) continue;
+        for (const [ifaceActionName, ifaceActionDef] of Object.entries(iface.actions ?? {})) {
+          const allMappedExposed = implTypes.every(implType => {
+            const obj = objectMap.get(implType);
+            const mappedAction = obj?.interfaces?.[iface.apiName]?.actions?.[ifaceActionName]?.action;
+            return typeof mappedAction === 'string' && exposedActionSet.has(mappedAction);
+          });
+          if (!allMappedExposed) continue;
+          const key = `${iface.apiName}.${ifaceActionName}`;
+          allowedInterfaceActions.push({
+            interface: iface.apiName,
+            action: ifaceActionName,
+            implementers: implTypes,
+            parameters: ifaceActionDef?.parameters ?? { type: 'object', properties: {} },
+          });
+          interfaceActionMap.set(key, {
+            interface: iface.apiName,
+            action: ifaceActionName,
+            implementers: implTypes,
+          });
+        }
+      }
+
+      let executeInterfaceActionName = null;
+      if (allowedInterfaceActions.length > 0) {
+        executeInterfaceActionName = `${scope.prefix}execute_interface_action`;
+        const allowedIfaceNames = [...new Set(allowedInterfaceActions.map(x => x.interface))];
+        const allowedIfaceActionNames = [...new Set(allowedInterfaceActions.map(x => x.action))];
+        const summaryPairs = allowedInterfaceActions
+          .map(x => `${x.interface}.${x.action} (${x.implementers.join(', ')})`)
+          .join('; ');
+        const buildIfaceActionInputSchema = ({ requireScenarioId = false } = {}) => {
+          const properties = {
+            interface: {
+              type: 'string',
+              enum: allowedIfaceNames,
+              description: 'Authorized Interface apiName.',
+            },
+            action: {
+              type: 'string',
+              enum: allowedIfaceActionNames,
+              description: 'Authorized Interface Action apiName.',
+            },
+            object: {
+              type: 'object',
+              properties: {
+                type: { type: 'string', enum: allowedObjectTypes },
+                id: { type: 'string', minLength: 1, maxLength: 200 },
+              },
+              required: ['type', 'id'],
+              additionalProperties: false,
+              description: 'Single target object reference (mutually exclusive with objects and set).',
+            },
+            objects: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 200,
+              items: {
+                type: 'object',
+                properties: {
+                  type: { type: 'string', enum: allowedObjectTypes },
+                  id: { type: 'string', minLength: 1, maxLength: 200 },
+                },
+                required: ['type', 'id'],
+                additionalProperties: false,
+              },
+              description: 'Batch target object references (mutually exclusive with object and set).',
+            },
+            set: {
+              type: 'object',
+              additionalProperties: true,
+              description: 'Composable ObjectSet target selector (mutually exclusive with object and objects).',
+            },
+            maxObjects: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 200,
+              default: 100,
+            },
+            parameters: {
+              type: 'object',
+              default: {},
+              additionalProperties: true,
+              description: 'Interface Action parameters forwarded to each concrete mapped Action.',
+            },
+            _requestId: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 116,
+              description: 'Optional idempotency key prefix (auto-generated UUID if omitted).',
+            },
+            _scenarioId: {
+              type: 'string',
+              format: 'uuid',
+              description: 'Optional persisted Scenario UUID to stage polymorphic edits instead of mutating live state.',
+            },
+          };
+          const required = ['interface', 'action'];
+          if (requireScenarioId) required.push('_scenarioId');
+          return {
+            type: 'object',
+            properties,
+            required,
+            additionalProperties: false,
+          };
+        };
+
+        const ifaceTool = {
+          name: executeInterfaceActionName,
+          description: `[${scope.label} · Polymorphic Interface Action] Dispatch an App-approved Interface Action polymorphically across a single object, a list of objects, or a matched ObjectSet (${summaryPairs}).`,
+          inputSchema: buildIfaceActionInputSchema({ requireScenarioId: false }),
+          annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+        };
+        const reviewerIfaceTool = {
+          ...ifaceTool,
+          inputSchema: buildIfaceActionInputSchema({ requireScenarioId: true }),
+        };
+        tools.push(ifaceTool);
+        routes.set(executeInterfaceActionName, {
+          kind: 'execute_interface_action',
+          ...objectSetScopeRoute,
+          interfaceActionMap,
+          allowedPairs: allowedInterfaceActions.map(x => `${x.interface}.${x.action}`),
+          reviewerTool: reviewerIfaceTool,
+        });
+      }
+
       catalogMeta[ontKey] = {
         id: doc.id ?? scope.id,
         version: doc.version ?? ontRaw.version ?? null,
@@ -2381,6 +3278,14 @@ export function createGatewayServer(options = {}) {
         }),
         queryTools: compiledQueries,
         actionTools: compiledActions,
+        objectSetTools: [evaluateObjectSetName, aggregateObjectSetName],
+        scenarioImpactTool: analyzeScenarioImpactName,
+        interfaceActionTool: executeInterfaceActionName,
+        interfaceActions: allowedInterfaceActions.map(({ interface: iface, action, implementers }) => ({
+          interface: iface,
+          action,
+          implementers,
+        })),
         sqlTool: sqlQueryName,
         sqlInterfaces: [...allowedInterfaceSet],
         semanticTool: semanticIndexes.length > 0 ? `${scope.prefix}semantic_search` : null,
@@ -2425,7 +3330,13 @@ export function createGatewayServer(options = {}) {
       };
     }
     if (principal.role === 'viewer') {
-      if (route.kind === 'action' || route.kind === 'scenario_op' || route.kind === 'hermes_handoff') {
+      if (
+        route.kind === 'action' ||
+        route.kind === 'execute_interface_action' ||
+        route.kind === 'scenario_op' ||
+        route.kind === 'analyze_scenario_impact' ||
+        route.kind === 'hermes_handoff'
+      ) {
         return {
           allowed: false,
           reason: `Forbidden (403): role 'viewer' is read-only and cannot execute tool '${toolName}'`,
@@ -2494,6 +3405,15 @@ export function createGatewayServer(options = {}) {
             inputSchema: compileActionInputSchema(route.rawParams, { requireScenarioId: true }),
           },
         );
+        continue;
+      }
+
+      if (
+        route.kind === 'execute_interface_action' &&
+        principal.role === 'reviewer' &&
+        !principal.allowLiveActions
+      ) {
+        visible.push(route.reviewerTool ?? tool);
         continue;
       }
 
@@ -2687,6 +3607,15 @@ export function createGatewayServer(options = {}) {
               .filter(qt => visibleToolSet.has(qt.tool))
               .map(({ tool, apiName, description }) => ({ tool, apiName, description })),
             actionTools: m.actionTools.filter(at => visibleToolSet.has(at.tool)),
+            objectSetTools: (m.objectSetTools ?? []).filter(t => visibleToolSet.has(t)),
+            scenarioImpactTool:
+              m.scenarioImpactTool && visibleToolSet.has(m.scenarioImpactTool)
+                ? m.scenarioImpactTool
+                : null,
+            interfaceActionTool:
+              m.interfaceActionTool && visibleToolSet.has(m.interfaceActionTool)
+                ? { tool: m.interfaceActionTool, actions: m.interfaceActions }
+                : null,
             sqlTool: visibleToolSet.has(m.sqlTool)
               ? { tool: m.sqlTool, interfaces: m.sqlInterfaces }
               : null,
@@ -2719,10 +3648,10 @@ export function createGatewayServer(options = {}) {
       }
 
       if (
-        route.kind === 'action' &&
+        (route.kind === 'action' || route.kind === 'execute_interface_action') &&
         principal.role === 'reviewer' &&
         !principal.allowLiveActions &&
-        !SCENARIO_SUBMISSION_ACTIONS.has(route.actionName)
+        (route.kind !== 'action' || !SCENARIO_SUBMISSION_ACTIONS.has(route.actionName))
       ) {
         if (typeof args._scenarioId !== 'string' || args._scenarioId.trim().length === 0) {
           const res = jsonTextResult(
@@ -3053,12 +3982,16 @@ export function createGatewayServer(options = {}) {
           input: fnInput,
         };
         if (typeof _scenarioId === 'string') upstreamArgs.scenarioId = _scenarioId;
+        // Foundry >=0.20.2 defaults bare /mcp to the least-privilege 'agent-core' profile,
+        // which omits 'evaluate_ontology'. Request 'admin' via header on /mcp (preserving
+        // upstream /mcp policy gates & App Scope function allowlists) strictly for compiled queries.
         const result = await callUpstreamMcp(
           up,
           'tools/call',
           { name: 'evaluate_ontology', arguments: upstreamArgs },
           principal,
           auditCtx,
+          { mcpProfile: 'admin' },
         );
         emitToolAudit({
           principal,
@@ -3213,6 +4146,281 @@ export function createGatewayServer(options = {}) {
         });
       }
 
+      if (route.kind === 'evaluate_object_set' || route.kind === 'aggregate_object_set') {
+        const violations = setExpressionAppScopeViolations(args.set, route);
+        if (violations.length > 0) {
+          const denied = jsonTextResult(
+            {
+              status: 403,
+              code: 'OBJECT_SET_APP_SCOPE_DENIED',
+              error: `ObjectSet expression references ${route.ontKey} resources outside this OMCP App Scope: ${violations.join(', ')}`,
+              allowedObjectTypes: [...route.allowedObjectSet],
+              allowedInterfaces: [...route.allowedInterfaceSet],
+            },
+            true,
+          );
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: null,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return denied;
+        }
+
+        if (route.kind === 'evaluate_object_set') {
+          const upstreamArgs = { set: args.set };
+          if (typeof args.view === 'string' && args.view) upstreamArgs.view = args.view;
+          if (Number.isInteger(args.limit)) upstreamArgs.limit = Math.min(Math.max(args.limit, 1), 100);
+          if (typeof args.cursor === 'string' && args.cursor) upstreamArgs.cursor = args.cursor;
+          if (typeof args._scenarioId === 'string' && args._scenarioId) {
+            upstreamArgs.scenarioId = args._scenarioId;
+          }
+          const result = await callUpstreamMcp(
+            up,
+            'tools/call',
+            { name: 'ontology_evaluate_set', arguments: upstreamArgs },
+            principal,
+            auditCtx,
+          );
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+            allowed: true,
+            isError: Boolean(result?.isError),
+            args,
+          });
+          if (result?.isError) return result;
+          const parsed = parseUpstreamTextJson(result);
+          if (isPlainObject(parsed) && Array.isArray(parsed.items)) {
+            const kept = parsed.items.filter(it =>
+              route.allowedObjectSet.has(it?.ref?.type ?? it?.type),
+            );
+            if (kept.length < parsed.items.length) {
+              return jsonTextResult({
+                ...parsed,
+                items: kept,
+                withheldOutsideAppScope: parsed.items.length - kept.length,
+              });
+            }
+          }
+          return result;
+        }
+
+        const upstreamArgs = {
+          set: args.set,
+          metrics: isPlainObject(args.metrics) ? args.metrics : {},
+        };
+        if (Array.isArray(args.groupBy) && args.groupBy.length > 0) upstreamArgs.groupBy = args.groupBy;
+        if (typeof args.view === 'string' && args.view) upstreamArgs.view = args.view;
+        if (typeof args._scenarioId === 'string' && args._scenarioId) {
+          upstreamArgs.scenarioId = args._scenarioId;
+        }
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: 'ontology_aggregate_set', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        return result;
+      }
+
+      if (route.kind === 'analyze_scenario_impact') {
+        const upstreamArgs = { scenarioId: args.scenarioId };
+        if (Number.isInteger(args.revision)) upstreamArgs.revision = args.revision;
+        if (Number.isInteger(args.maxAffectedObjects)) {
+          upstreamArgs.maxAffectedObjects = Math.min(Math.max(args.maxAffectedObjects, 1), 500);
+        }
+        if (typeof args.includeUnchangedDerived === 'boolean') {
+          upstreamArgs.includeUnchangedDerived = args.includeUnchangedDerived;
+        }
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: 'ontology_analyze_scenario_impact', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        if (result?.isError) return result;
+        const parsed = parseUpstreamTextJson(result);
+        if (!isPlainObject(parsed)) return result;
+        const rawDerived = Array.isArray(parsed.derivedImpacts) ? parsed.derivedImpacts : [];
+        const rawMachinery = Array.isArray(parsed.machineryTransitions) ? parsed.machineryTransitions : [];
+        const derivedImpacts = rawDerived.filter(d => route.allowedObjectSet.has(d?.ref?.type));
+        const machineryTransitions = rawMachinery.filter(m => route.allowedObjectSet.has(m?.ref?.type));
+        const withheld =
+          rawDerived.length - derivedImpacts.length + (rawMachinery.length - machineryTransitions.length);
+        if (withheld === 0) return result;
+        return jsonTextResult({
+          ...parsed,
+          derivedImpacts,
+          machineryTransitions,
+          derivedPropertyChangeCount: derivedImpacts.reduce(
+            (sum, d) => sum + (Array.isArray(d?.properties) ? d.properties.length : 0),
+            0,
+          ),
+          machineryTransitionCount: machineryTransitions.length,
+          withheldOutsideAppScope: withheld,
+        });
+      }
+
+      if (route.kind === 'execute_interface_action') {
+        const pairKey = `${String(args.interface ?? '')}.${String(args.action ?? '')}`;
+        if (!route.interfaceActionMap.has(pairKey)) {
+          const denied = jsonTextResult(
+            {
+              status: 403,
+              code: 'INTERFACE_ACTION_NOT_IN_SCOPE',
+              error: `Interface action "${pairKey}" is not approved in this OMCP App Scope for ${route.ontKey}.`,
+              allowedInterfaceActions: route.allowedPairs,
+            },
+            true,
+          );
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: null,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return denied;
+        }
+
+        const selectorCount =
+          Number(args.object !== undefined) +
+          Number(args.objects !== undefined) +
+          Number(args.set !== undefined);
+        if (selectorCount !== 1) {
+          const bad = jsonTextResult(
+            {
+              status: 400,
+              code: 'INVALID_INTERFACE_TARGET_SELECTOR',
+              error: 'Select exactly one target selector: "object", "objects", or "set".',
+            },
+            true,
+          );
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: null,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return bad;
+        }
+
+        const targetViolations = [];
+        if (args.object !== undefined) {
+          if (!isPlainObject(args.object) || typeof args.object.type !== 'string') {
+            targetViolations.push('(invalid object reference)');
+          } else if (!route.allowedObjectSet.has(args.object.type)) {
+            targetViolations.push(args.object.type);
+          }
+        } else if (args.objects !== undefined) {
+          if (!Array.isArray(args.objects) || args.objects.length === 0) {
+            targetViolations.push('(objects must be a non-empty array)');
+          } else {
+            for (const obj of args.objects) {
+              if (!isPlainObject(obj) || typeof obj.type !== 'string') {
+                targetViolations.push('(invalid object reference)');
+              } else if (!route.allowedObjectSet.has(obj.type)) {
+                targetViolations.push(obj.type);
+              }
+            }
+          }
+        } else if (args.set !== undefined) {
+          targetViolations.push(...setExpressionAppScopeViolations(args.set, route));
+        }
+
+        if (targetViolations.length > 0) {
+          const denied = jsonTextResult(
+            {
+              status: 403,
+              code: 'INTERFACE_TARGET_APP_SCOPE_DENIED',
+              error: `Target selector references ${route.ontKey} resources outside this OMCP App Scope: ${[...new Set(targetViolations)].join(', ')}`,
+              allowedObjectTypes: [...route.allowedObjectSet],
+            },
+            true,
+          );
+          emitToolAudit({
+            principal,
+            tool: name,
+            ontology: route.ontKey,
+            upstreamAliasUsed: null,
+            allowed: false,
+            isError: true,
+            args,
+          });
+          return denied;
+        }
+
+        const requestId =
+          typeof args._requestId === 'string' && args._requestId.trim().length > 0
+            ? args._requestId.trim().slice(0, 116)
+            : `mdn-omcp-if-${randomUUID()}`;
+        const upstreamArgs = {
+          interface: args.interface,
+          action: args.action,
+          parameters: isPlainObject(args.parameters) ? args.parameters : {},
+          requestId,
+        };
+        if (args.object !== undefined) upstreamArgs.object = args.object;
+        if (args.objects !== undefined) upstreamArgs.objects = args.objects;
+        if (args.set !== undefined) upstreamArgs.set = args.set;
+        if (Number.isInteger(args.maxObjects)) {
+          upstreamArgs.maxObjects = Math.min(Math.max(args.maxObjects, 1), 200);
+        }
+        if (typeof args._scenarioId === 'string' && args._scenarioId) {
+          upstreamArgs.scenarioId = args._scenarioId;
+        }
+        const result = await callUpstreamMcp(
+          up,
+          'tools/call',
+          { name: 'ontology_execute_interface_action', arguments: upstreamArgs },
+          principal,
+          auditCtx,
+        );
+        invalidateOntologyReads(route.ontKey);
+        emitToolAudit({
+          principal,
+          tool: name,
+          ontology: route.ontKey,
+          upstreamAliasUsed: auditCtx.upstreamAliasUsed,
+          allowed: true,
+          isError: Boolean(result?.isError),
+          args,
+        });
+        return result;
+      }
+
       if (route.kind === 'scenario_op') {
         const up = config.upstreams[route.ontKey];
         const result = await callUpstreamMcp(
@@ -3222,6 +4430,9 @@ export function createGatewayServer(options = {}) {
           principal,
           auditCtx,
         );
+        if (route.upstreamTool !== 'list_scenarios' && route.upstreamTool !== 'inspect_scenario') {
+          invalidateOntologyReads(route.ontKey);
+        }
         emitToolAudit({
           principal,
           tool: name,
@@ -3253,6 +4464,7 @@ export function createGatewayServer(options = {}) {
           principal,
           auditCtx,
         );
+        invalidateOntologyReads(route.ontKey);
         emitToolAudit({
           principal,
           tool: name,
@@ -3408,7 +4620,7 @@ export function createGatewayServer(options = {}) {
       const point = route?.kind === 'get_object' && !msg.params.arguments?.followLinks?.length;
       if (!point) onlyPoints = false;
       const queue = point ? pointQueues.get(route.ontKey)
-        : ['get_object', 'query_objects', 'query_function', 'sql_query', 'semantic_search'].includes(route?.kind)
+        : ['get_object', 'query_objects', 'query_function', 'sql_query', 'semantic_search', 'evaluate_object_set', 'aggregate_object_set'].includes(route?.kind)
           ? readQueues.get(route.ontKey) : null;
       if (!queue) {
         // 写入、场景和协议消息不等待任一域的读取。
@@ -3690,6 +4902,10 @@ export function createGatewayServer(options = {}) {
     healthCache.clear();
     healthInFlight.clear();
     freshHealthInFlight.clear();
+    readCache.clear();
+    readInFlight.clear();
+    watermarkCache.clear();
+    watermarkBatchState.clear();
     return new Promise((resolveClose, rejectClose) => {
       if (!server.listening) {
         resolveClose();
@@ -3708,6 +4924,7 @@ export function createGatewayServer(options = {}) {
     getToolsForPrincipal,
     getUpstreamToken,
     invalidateUpstreamHealth,
+    invalidateOntologyReads,
     handleToolCall,
     handleJsonRpcMessage,
     listen,

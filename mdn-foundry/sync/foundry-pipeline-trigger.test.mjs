@@ -81,6 +81,13 @@ async function startMockFoundryGateway(t, config = {}) {
       version: '1.0.0',
       definition: { primaryInput: 'comm', inputs: [{ alias: 'comm', connectionName: 'comm-intake-csv' }] },
     },
+    {
+      id: '11111111-1111-4111-8111-111111111104',
+      name: 'comm-intake-wechat-pipeline',
+      ...scope, createdBy: scope.owner, targetDatasource: 'CommIntakeSource', definitionDigest: 'c'.repeat(64),
+      version: '1.0.0',
+      definition: { primaryInput: 'comm_wechat', inputs: [{ alias: 'comm_wechat', connectionName: 'comm-intake-wechat-csv' }] },
+    },
     // Multiple versions of meeting-minutes-pipeline to verify latest semver selection
     {
       id: '22222222-2222-4222-8222-222222222100',
@@ -165,7 +172,11 @@ async function startMockFoundryGateway(t, config = {}) {
       snapSeq += 1;
       const snapId = `aaaaaaaa-aaaa-4aaa-8aaa-${String(snapSeq).padStart(12, '0')}`;
       res.writeHead(200, { 'content-type': 'application/json' });
-      const file = { 'comm-intake-csv': 'comm_intake.csv', 'schedule-events-csv': 'schedule_events.csv' }[body.connectionName];
+      const file = {
+        'comm-intake-csv': 'comm_intake.csv',
+        'comm-intake-wechat-csv': 'comm_intake_wechat.csv',
+        'schedule-events-csv': 'schedule_events.csv',
+      }[body.connectionName];
       const snap = { id: snapId, connectionName: body.connectionName, rowCount: 1 };
       if (file && config.outputDir) {
         const csv = readFileSync(join(config.outputDir, file));
@@ -598,7 +609,7 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
       { ref: { type: 'Person', id: 'person-con_1' }, revision: 2, properties: { id: 'person-con_1', name: 'Alice', occurredAt: '2026-12-10T00:00:00Z' } },
     ],
     CommunicationIntake: [
-      { ref: { type: 'CommunicationIntake', id: 'comm-in-existing' }, revision: 1, properties: { id: 'comm-in-existing', name: 'Existing', channel: 'wechat', triageState: 'ingested', occurredAt: '2026-12-10T00:00:00Z' } },
+      { ref: { type: 'CommunicationIntake', id: 'comm-in-existing' }, revision: 1, properties: { id: 'comm-in-existing', name: 'Existing', channel: 'feishu_im', triageState: 'ingested', occurredAt: '2026-12-10T00:00:00Z' } },
     ],
   };
   const gw = await startMockFoundryGateway(t, { objects, outputDir: dir });
@@ -659,7 +670,7 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
   const runCallsR2 = gw.requests.filter((r) => r.url.includes('/ontology/services/'));
   assert.equal(runCallsR2.length, 0, 'Zero Foundry service calls on unchanged CSVs');
 
-  // Run 3: Only comm_intake has a new item (including missing occurredAt -> deterministic '', no volatile Date.now)
+  // Run 3: Only comm_intake_wechat has a new WeChat item (decoupled from cloud comm_intake.csv)
   gw.clearRequests();
   const makeCapture = async () => ({
     status: 'dry-run',
@@ -692,11 +703,13 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
   });
   assert.equal(r3.csvChanges.crm_organizations.changed, false);
   assert.equal(r3.csvChanges.crm_persons.changed, false);
-  assert.equal(r3.csvChanges.comm_intake.changed, true);
+  assert.equal(r3.csvChanges.comm_intake.changed, false);
+  assert.equal(r3.csvChanges.comm_intake_wechat.changed, true);
   assert.equal(statSync(join(dir, 'crm_organizations.csv')).mtimeMs, mtimesBefore['crm_organizations.csv']);
   assert.equal(statSync(join(dir, 'crm_persons.csv')).mtimeMs, mtimesBefore['crm_persons.csv']);
+  assert.equal(statSync(join(dir, 'comm_intake.csv')).mtimeMs, mtimesBefore['comm_intake.csv']);
   assert.equal(r3.pipelineTrigger.status, 'ok');
-  assert.deepEqual(r3.pipelineTrigger.triggered.map((x) => x.name), ['comm-intake-pipeline']);
+  assert.deepEqual(r3.pipelineTrigger.triggered.map((x) => x.name), ['comm-intake-wechat-pipeline']);
 
   // Run 3b (P2-1): Re-running with same undated capture later produces identical CSV (changed === false, 0 triggers)
   gw.clearRequests();
@@ -709,10 +722,11 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
     collectAndIngestFn: makeCapture,
   });
   assert.equal(r3b.csvChanges.comm_intake.changed, false);
+  assert.equal(r3b.csvChanges.comm_intake_wechat.changed, false);
   assert.equal(r3b.pipelineTrigger.status, 'no_change');
   assert.equal(gw.requests.filter((r) => r.url.includes('/ontology/services/')).length, 0);
 
-  // Run 4: --force-trigger on unchanged data triggers all 3 in order without rewriting CSVs
+  // Run 4: --force-trigger with crmOnly reverts transient Run 3 wechat row and triggers all 4 in order
   gw.clearRequests();
   const r4 = await extractPipelineInputs({
     outputDir: dir,
@@ -721,12 +735,11 @@ test('extractPipelineInputs skips unchanged CSVs/triggers and runs changed pipel
     crmOnly: true,
     forceTrigger: true,
   });
-  // Restore existing intake state so comm_intake.csv doesn't revert
   assert.equal(r4.csvChanges.crm_organizations.changed, false);
   assert.equal(r4.csvChanges.crm_persons.changed, false);
   assert.deepEqual(
     r4.pipelineTrigger.triggered.map((x) => x.name),
-    ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline'],
+    ['crm-organizations-pipeline', 'crm-persons-pipeline', 'comm-intake-pipeline', 'comm-intake-wechat-pipeline'],
   );
 
   assert.ok(gw.requests.every(r => !Object.hasOwn(r.body, 'reuseScheduledBuild')));
@@ -1484,7 +1497,7 @@ test('通讯隔离时保留 CRM 成功和原构建，辅助采集失败时独立
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const outputDir = join(dir, 'pipeline-inputs');
   const objects = { CommunicationIntake: [{ ref: { type: 'CommunicationIntake', id: 'communication-1' },
-    properties: { id: 'communication-1', name: '入站', channel: 'wechat', triageState: 'ingested' } }] };
+    properties: { id: 'communication-1', name: '入站', channel: 'feishu_im', triageState: 'ingested' } }] };
   const gw = await startMockFoundryGateway(t, {
     outputDir, objects,
     buildOverride: (body, build) => body.inputSnapshots.comm ? { emittedRows: 0, quarantinedRows: 1, indexTxIds: [],
@@ -1520,7 +1533,7 @@ test('混合批次的通讯中止有失败回执，两个 CRM 成功均保留，
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const outputDir = join(dir, 'pipeline-inputs');
   const objects = { CommunicationIntake: [{ ref: { type: 'CommunicationIntake', id: 'communication-1' },
-    properties: { id: 'communication-1', name: '入站', channel: 'wechat', triageState: 'ingested' } }] };
+    properties: { id: 'communication-1', name: '入站', channel: 'feishu_im', triageState: 'ingested' } }] };
   let original;
   const gw = await startMockFoundryGateway(t, { outputDir, objects,
     buildOverride(body, build) {

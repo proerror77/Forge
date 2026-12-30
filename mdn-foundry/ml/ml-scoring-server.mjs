@@ -104,12 +104,13 @@ function readJsonBody(req, maxBytes = MAX_REQUEST_BYTES) {
   });
 }
 
-function sendJson(res, statusCode, payload, { closeConnection = false } = {}) {
+function sendJson(res, statusCode, payload, { closeConnection = false, extraHeaders = {} } = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body, 'utf8'),
     'cache-control': 'no-store',
+    ...extraHeaders,
     ...(closeConnection ? { connection: 'close' } : {}),
   });
   res.end(body);
@@ -279,6 +280,35 @@ export function createMlScoringServer(options = {}) {
             },
           },
         });
+        return;
+      }
+
+      if (req.method === 'GET' && (url.pathname === '/health/intake' || url.pathname === '/health/opportunity')) {
+        const track = url.pathname === '/health/intake' ? 'intake' : 'opportunity';
+        const activeArtifact = track === 'intake' ? intakeArtifact : opportunityArtifact;
+        sendJson(
+          res,
+          200,
+          {
+            status: 'ok',
+            healthy: true,
+            loopbackOnly: true,
+            host,
+            port: server.address()?.port ?? port,
+            track,
+            modelName: activeArtifact.modelName,
+            modelVersion: activeArtifact.modelVersion,
+            activeArtifactDigest: activeArtifact.artifactDigest,
+            artifactDigest: activeArtifact.artifactDigest,
+            datasetSnapshotDigest: activeArtifact.datasetSnapshotDigest,
+            uptimeSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(2)),
+          },
+          {
+            extraHeaders: {
+              'x-mdn-active-model-digest': activeArtifact.artifactDigest,
+            },
+          },
+        );
         return;
       }
 
