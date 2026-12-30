@@ -1703,4 +1703,147 @@ test('Codex Item 4 regressions: Gmail metadata timeout blocks receipt, dry-run/s
   const countAfter15d = wx15RunDays.length;
   await tick15(15 * 24 * 60 + 10); // 10 minutes later -> must NOT re-scan due to widened days > 3!
   assert.equal(wx15RunDays.length, countAfter15d, '15d widened window must NOT trigger 10-minute rescan loop');
+
+  // 4.6: Partial-channel writeUnifiedChannelSnapshot MUST NOT launder top-level generatedAtMs / windowHours onto unpolled WeChat,
+  // and incomplete Gmail --apply MUST NOT advance checkpoint.channels.gmail.lastCollectedAt!
+  const { prepareBackfill } = await import('./wechat-archive.mjs');
+  const perChCache = join(dir, 'per-channel-bus.json');
+  const t0 = Date.parse('2026-12-30T00:00:00.000Z');
+  const t45 = t0 + 45 * 60_000;
+  writeUnifiedChannelSnapshot(
+    {
+      generatedAt: new Date(t0).toISOString(),
+      windowHours: 48,
+      channelStatus: { wechat: 'ok', gmail: 'ok' },
+      channelMeta: {
+        wechat: { stale: false, checkedChatCount: 5, staleChatCount: 0, unknownShards: [], ftsFailureCount: 0 },
+      },
+      channels: {
+        wechat: [{ channel: 'wechat', rawKey: 'wx:peer_t0', messages: [{ id: 'w-t0', text: 't0 msg', direction: 'inbound', occurredAt: new Date(t0).toISOString() }] }],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t0', messages: [{ id: 'g-t0', text: 't0 mail', direction: 'inbound', occurredAt: new Date(t0).toISOString() }] }],
+      },
+    },
+    { cachePath: perChCache, nowMs: t0 },
+  );
+
+  // 45 minutes later, Gmail runs alone (wechat === 'skipped', windowHours: 72) during a WeChat outage
+  writeUnifiedChannelSnapshot(
+    {
+      generatedAt: new Date(t45).toISOString(),
+      windowHours: 72,
+      channelStatus: { wechat: 'skipped', gmail: 'ok' },
+      channels: {
+        wechat: [],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t45', messages: [{ id: 'g-t45', text: 't45 mail', direction: 'inbound', occurredAt: new Date(t45).toISOString() }] }],
+      },
+    },
+    { cachePath: perChCache, nowMs: t45 },
+  );
+
+  const rawSaved = JSON.parse(readFileSync(perChCache, 'utf8'));
+  assert.equal(rawSaved.channelGeneratedAtMs?.wechat, t0, 'Preserved WeChat MUST keep its original t0 generatedAtMs');
+  assert.equal(rawSaved.channelGeneratedAtMs?.gmail, t45, 'Polled Gmail MUST stamp t45 generatedAtMs');
+  assert.equal(rawSaved.channelWindowHours?.wechat, 48, 'Preserved WeChat MUST keep its original 48h windowHours');
+  assert.equal(rawSaved.channelWindowHours?.gmail, 72, 'Polled Gmail MUST stamp 72h windowHours');
+
+  assert.equal(
+    readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'wechat', maxAgeMs: 30 * 60_000, nowMs: t45 }),
+    null,
+    '45m-old preserved WeChat MUST NOT return fresh for channel: "wechat" (maxAgeMs=30m)',
+  );
+  const freshGmail = readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'gmail', maxAgeMs: 30 * 60_000, minWindowHours: 72, nowMs: t45 });
+  assert.ok(freshGmail && freshGmail.channelStatus.gmail === 'ok', 'Polled Gmail at t45 MUST be fresh for channel: "gmail"');
+  assert.equal(
+    readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'wechat', maxAgeMs: 60 * 60_000, minWindowHours: 72, nowMs: t45 }),
+    null,
+    '48h-window preserved WeChat MUST NOT satisfy minWindowHours=72',
+  );
+  const omittedChannelSnap = readFreshUnifiedChannelSnapshot({ cachePath: perChCache, maxAgeMs: 30 * 60_000, nowMs: t45 });
+  assert.notEqual(
+    omittedChannelSnap?.channelStatus?.wechat,
+    'ok',
+    'Omitted-channel snapshot reader MUST NOT expose 45m-expired preserved WeChat as status "ok"',
+  );
+
+  const bfDir = join(dir, 'wx-bf-outage');
+  mkdirSync(bfDir, { mode: 0o700 });
+  const bfCheck = await prepareBackfill({
+    snapshotPath: perChCache,
+    dir: bfDir,
+    now: t45,
+    run: false,
+  });
+  assert.equal(bfCheck.coverage.expired, true, 'prepareBackfill MUST detect 45m WeChat outage even after a t45 Gmail snapshot write');
+  assert.equal(bfCheck.coverage.gap, true, 'prepareBackfill MUST report gap: true on 45m-stale preserved WeChat');
+
+  // Checkpoint non-advancement when Gmail metadata fetch fails during --apply
+  const cpHome = join(dir, 'cp-home');
+  mkdirSync(join(cpHome, 'state'), { recursive: true, mode: 0o700 });
+  const cpPath = join(cpHome, 'state', 'comm-checkpoint.json');
+  const priorCollectedIso = '2026-12-29T00:00:00.000Z';
+  writeFileSync(
+    cpPath,
+    JSON.stringify({
+      version: 1,
+      updatedAt: priorCollectedIso,
+      channels: { gmail: { lastCollectedAt: priorCollectedIso, processedThreads: {} } },
+    }),
+    { mode: 0o600 },
+  );
+  const mockGwsFailMeta = join(dir, 'mock-gws-fail-meta.py');
+  writeFileSync(
+    mockGwsFailMeta,
+    [
+      'import json, sys',
+      'args = sys.argv[1:]',
+      'if "getProfile" in args:',
+      '    print(json.dumps({"emailAddress": "ops@mandonothing.com"}))',
+      'elif "list" in args:',
+      '    print(json.dumps({"messages": [{"id": "gm-timeout-apply-1"}]}))',
+      'else:',
+      '    sys.stderr.write("ETIMEDOUT\\n")',
+      '    sys.exit(1)',
+    ].join('\n') + '\n',
+    { mode: 0o644 },
+  );
+  const mockApplyGw = createServer((req, res) => {
+    if (req.url.startsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', ontologyRelease: 'a'.repeat(64) }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ items: [] }));
+  });
+  await new Promise(r => mockApplyGw.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => mockApplyGw.close(r)));
+
+  const prevGwsEnv = process.env.MDN_GWS_BRIDGE;
+  process.env.MDN_GWS_BRIDGE = mockGwsFailMeta;
+  try {
+    const applyRes = await collectAndIngest({
+      mode: 'apply',
+      homeDir: cpHome,
+      gatewayUrl: `http://127.0.0.1:${mockApplyGw.address().port}`,
+      token: 'tok_apply_cp',
+      channels: ['gmail'],
+      classifier: 'rules',
+      checkpointPath: cpPath,
+      unifiedCachePath: join(cpHome, 'state', 'unified.json'),
+      busLockPath: join(cpHome, 'state', 'bus.lock'),
+      overridesPath: null,
+      knownContactsPath: null,
+      now: new Date(t45),
+    });
+    assert.equal(applyRes.channelMeta?.gmail?.complete, false);
+  } finally {
+    if (prevGwsEnv === undefined) delete process.env.MDN_GWS_BRIDGE;
+    else process.env.MDN_GWS_BRIDGE = prevGwsEnv;
+  }
+  const savedCp = JSON.parse(readFileSync(cpPath, 'utf8'));
+  assert.equal(
+    savedCp.channels?.gmail?.lastCollectedAt,
+    priorCollectedIso,
+    'Incomplete Gmail --apply run MUST NOT advance checkpoint.channels.gmail.lastCollectedAt past missed messages',
+  );
 });

@@ -2026,6 +2026,7 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   //    Scheduled sync uses the shared bus only; a missing source does not imply no messages.
   const sharedOnly = deps.sharedOnly ?? process.env.MDN_WECHAT_SHARED_ONLY === '1';
   const readFresh = () => readSnapshot({
+    channel: 'wechat',
     maxAgeMs: 30 * 60_000,
     minWindowHours: Math.min(days * 24, 72),
   });
@@ -2778,6 +2779,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, dep
   const hasGwsBridge = deps.hasGwsBridge ?? existsSync(DEFAULT_GWS_BRIDGE_PATH);
   const nowMs = Number.isFinite(deps.nowMs) ? deps.nowMs : Date.now();
   const unified = readSnapshot({
+    channel: 'gmail',
     maxAgeMs: 30 * 60_000,
     minWindowHours: Math.min(days * 24, 72),
   });

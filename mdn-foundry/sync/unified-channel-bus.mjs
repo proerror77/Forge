@@ -242,12 +242,49 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     ? prevDoc.channels.gmail
     : (Array.isArray(snapshot.channels?.gmail) ? snapshot.channels.gmail : []);
 
+  const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
+  const nowIso = snapshot.generatedAt || new Date(nowMs).toISOString();
+  const winHours = Number(snapshot.windowHours ?? 48);
+
+  const resolveChannelProvenance = (ch, preserved) => {
+    if (preserved) {
+      const prevAt = prevDoc?.channelGeneratedAt?.[ch] ?? prevDoc?.generatedAt ?? null;
+      const rawPrevMs = prevDoc?.channelGeneratedAtMs?.[ch] ?? prevDoc?.generatedAtMs;
+      const prevMs = rawPrevMs !== null && rawPrevMs !== undefined && Number.isFinite(Number(rawPrevMs))
+        ? Number(rawPrevMs)
+        : null;
+      const rawPrevWin = prevDoc?.channelWindowHours?.[ch] ?? prevDoc?.windowHours;
+      const prevWin = rawPrevWin !== null && rawPrevWin !== undefined && Number.isFinite(Number(rawPrevWin))
+        ? Number(rawPrevWin)
+        : null;
+      return { generatedAt: prevAt, generatedAtMs: prevMs, windowHours: prevWin };
+    }
+    if (snapshot.channelStatus?.[ch] === 'skipped') {
+      return { generatedAt: null, generatedAtMs: null, windowHours: null };
+    }
+    return { generatedAt: nowIso, generatedAtMs: nowMs, windowHours: winHours };
+  };
+  const wechatProv = resolveChannelProvenance('wechat', preserveWechat);
+  const gmailProv = resolveChannelProvenance('gmail', preserveGmail);
+
   const payload = {
     version: 1,
     snapshotSeq: prevSeq + 1,
-    generatedAt: snapshot.generatedAt || new Date().toISOString(),
-    generatedAtMs: Date.now(),
-    windowHours: Number(snapshot.windowHours ?? 48),
+    generatedAt: nowIso,
+    generatedAtMs: nowMs,
+    windowHours: winHours,
+    channelGeneratedAt: {
+      wechat: wechatProv.generatedAt,
+      gmail: gmailProv.generatedAt,
+    },
+    channelGeneratedAtMs: {
+      wechat: wechatProv.generatedAtMs,
+      gmail: gmailProv.generatedAtMs,
+    },
+    channelWindowHours: {
+      wechat: wechatProv.windowHours,
+      gmail: gmailProv.windowHours,
+    },
     source: snapshot.source || 'mdn-company-comm-intake',
     channelStatus: incomingStatus,
     ...(Object.keys(mergedChannelMeta).length > 0 ? { channelMeta: mergedChannelMeta } : {}),
@@ -313,13 +350,79 @@ export function readFreshUnifiedChannelSnapshot(options = {}) {
   const cachePath = options.cachePath || DEFAULT_UNIFIED_CACHE_PATH;
   const maxAgeMs = Number(options.maxAgeMs ?? 30 * 60_000);
   const minWindowHours = Number(options.minWindowHours ?? 24);
+  const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
+  const requestedChannel = typeof options.channel === 'string' && options.channel.trim()
+    ? options.channel.trim()
+    : null;
   if (!existsSync(cachePath)) return null;
   try {
     const raw = JSON.parse(readFileSync(cachePath, 'utf8'));
     if (raw?.version !== 1) return null;
-    const ageMs = Date.now() - Number(raw.generatedAtMs || 0);
+
+    const evaluateChannel = ch => {
+      if (raw.channelStatus?.[ch] === 'skipped') {
+        return { fresh: false, ageMs: Infinity };
+      }
+      const hasPerChTs = Boolean(
+        raw.channelGeneratedAtMs && Object.prototype.hasOwnProperty.call(raw.channelGeneratedAtMs, ch),
+      );
+      const chGenMs = hasPerChTs ? raw.channelGeneratedAtMs[ch] : raw.generatedAtMs;
+      if (chGenMs === null || chGenMs === undefined || !Number.isFinite(Number(chGenMs))) {
+        return { fresh: false, ageMs: Infinity };
+      }
+      const chAgeMs = nowMs - Number(chGenMs);
+      const hasPerChWin = Boolean(
+        raw.channelWindowHours && Object.prototype.hasOwnProperty.call(raw.channelWindowHours, ch),
+      );
+      const chWin = hasPerChWin ? raw.channelWindowHours[ch] : raw.windowHours;
+      if (chWin === null || chWin === undefined || !Number.isFinite(Number(chWin))) {
+        return { fresh: false, ageMs: chAgeMs };
+      }
+      const fresh = Number.isFinite(chAgeMs) && chAgeMs >= 0 && chAgeMs <= maxAgeMs && Number(chWin) >= minWindowHours;
+      return { fresh, ageMs: chAgeMs };
+    };
+
+    const scrubExpiredChannel = ch => {
+      const hasPerChMeta = Boolean(
+        (raw.channelGeneratedAtMs && Object.prototype.hasOwnProperty.call(raw.channelGeneratedAtMs, ch)) ||
+        (raw.channelWindowHours && Object.prototype.hasOwnProperty.call(raw.channelWindowHours, ch)),
+      );
+      if (!hasPerChMeta) return;
+      if (evaluateChannel(ch).fresh) return;
+      raw.channelStatus = {
+        ...(raw.channelStatus || {}),
+        [ch]: raw.channelStatus?.[ch] === 'skipped' ? 'skipped' : 'expired',
+      };
+      raw.channels = {
+        ...(raw.channels || {}),
+        [ch]: [],
+      };
+      if (ch === 'wechat' && raw.channelMeta?.wechat) {
+        raw.channelMeta = {
+          ...raw.channelMeta,
+          wechat: { ...raw.channelMeta.wechat, stale: true, expired: true },
+        };
+      }
+    };
+
+    if (requestedChannel !== null) {
+      if (requestedChannel !== 'wechat' && requestedChannel !== 'gmail') return null;
+      const chEval = evaluateChannel(requestedChannel);
+      if (!chEval.fresh) return null;
+      for (const sibling of ['wechat', 'gmail']) {
+        if (sibling !== requestedChannel) scrubExpiredChannel(sibling);
+      }
+      if (Array.isArray(raw.channels?.wechat)) {
+        raw.channels.wechat = raw.channels.wechat.map(withoutWechatPreviews).filter(Boolean);
+      }
+      return { ...raw, ageMs: chEval.ageMs };
+    }
+
+    const ageMs = nowMs - Number(raw.generatedAtMs || 0);
     if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > maxAgeMs) return null;
     if (Number(raw.windowHours || 0) < minWindowHours) return null;
+    scrubExpiredChannel('wechat');
+    scrubExpiredChannel('gmail');
     if (Array.isArray(raw.channels?.wechat)) {
       raw.channels.wechat = raw.channels.wechat.map(withoutWechatPreviews).filter(Boolean);
     }

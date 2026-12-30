@@ -533,8 +533,8 @@ test('Wave 2 [P1-2] & [P2-4]: OMCP readInFlight follower falls back when leader 
     params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 9 } },
   });
 
-  const blockerGate = Promise.withResolvers();
-  const blockersEntered = Promise.withResolvers();
+  let blockerGate = Promise.withResolvers();
+  let blockersEntered = Promise.withResolvers();
   let activeBlockers = 0;
   onMcpHook = async rpc => {
     const lim = rpc.params?.arguments?.query?.limit ?? rpc.params?.arguments?.limit;
@@ -606,8 +606,8 @@ test('Codex Item 6: 8 concurrent identical reads coalesce upstream 403 into 1 PO
   let watermarkDelayMs = 0;
   let mcpMode = 'ok'; // 'ok' | '403' | '500' | 'hold_blockers'
   let mcpPostCount = 0;
-  const blockerGate = Promise.withResolvers();
-  const blockersEntered = Promise.withResolvers();
+  let blockerGate = Promise.withResolvers();
+  let blockersEntered = Promise.withResolvers();
   let enteredBlockers = 0;
 
   const upstream = createServer(async (req, res) => {
@@ -633,7 +633,7 @@ test('Codex Item 6: 8 concurrent identical reads coalesce upstream 403 into 1 PO
     if (req.url === '/mcp') {
       const rpc = JSON.parse(raw);
       const lim = rpc.params?.arguments?.query?.limit ?? rpc.params?.arguments?.limit;
-      if (mcpMode === 'hold_blockers' && (lim === 901 || lim === 902)) {
+      if (mcpMode === 'hold_blockers' && lim >= 901 && lim <= 904) {
         enteredBlockers += 1;
         if (enteredBlockers === 2) blockersEntered.resolve();
         await blockerGate.promise;
@@ -850,4 +850,84 @@ test('Codex Item 6: 8 concurrent identical reads coalesce upstream 403 into 1 PO
     params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 88 } },
   });
   assert.equal(mcpPostCount, 2, 'Distinct token/identity MUST NOT reuse another identity single-flight or readCache entry');
+
+  // 5. Queued Leader #1 tight request.deadline expiry inside ReadQueue.acquire:
+  // Warm tokB first so tokB blockers take the warm path immediately.
+  await rawRpcPost(info.mcpUrl, tokB, {
+    jsonrpc: '2.0',
+    id: 499,
+    method: 'tools/call',
+    params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 3 } },
+  });
+
+  // Leader #1 (tokA) arrives at t=0 (deadline=250ms) and spends 150ms in /ontology/watermarks;
+  // at t=60ms, tokB blockers b3 & b4 occupy ReadQueue (deadline=310ms);
+  // at t=150ms, Leader #1 queues in ReadQueue.acquire with ~100ms left (deadline=250ms);
+  // at t=180ms, 7 Followers (tokA, deadline=430ms) coalesce onto Leader #1;
+  // at t=250ms, Leader #1 expires inside ReadQueue.acquire (ONTOLOGY_READ_BUSY), while b3 & b4 still hold slots;
+  // once b3 & b4 release at ~t=265ms, the 7 healthy Followers MUST re-elect 1 shared flight and succeed!
+  enteredBlockers = 0;
+  blockersEntered = Promise.withResolvers();
+  blockerGate = Promise.withResolvers();
+  mcpMode = 'hold_blockers';
+  mcpPostCount = 0;
+
+  watermarkDelayMs = 150;
+  const queuedLeaderPromise = rawRpcPost(info.mcpUrl, tokA, {
+    jsonrpc: '2.0',
+    id: 500,
+    method: 'tools/call',
+    params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 77 } },
+  });
+
+  await new Promise(r => setTimeout(r, 60));
+  watermarkDelayMs = 0;
+  const b3 = rawRpcPost(info.mcpUrl, tokB, {
+    jsonrpc: '2.0',
+    id: 903,
+    method: 'tools/call',
+    params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 903 } },
+  });
+  const b4 = rawRpcPost(info.mcpUrl, tokB, {
+    jsonrpc: '2.0',
+    id: 904,
+    method: 'tools/call',
+    params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 904 } },
+  });
+  await blockersEntered.promise;
+
+  // Wait until t=180ms (Leader #1 has entered ReadQueue.acquire at t=150ms and is waiting on its ~70ms timer)
+  await new Promise(r => setTimeout(r, 115));
+  const queuedFollowersPromise = Promise.all(
+    Array.from({ length: 7 }, (_, idx) =>
+      rawRpcPost(info.mcpUrl, tokA, {
+        jsonrpc: '2.0',
+        id: 501 + idx,
+        method: 'tools/call',
+        params: { name: 'company_query_objects', arguments: { objectType: 'Organization', limit: 77 } },
+      }),
+    ),
+  );
+
+  // Wait for Leader #1 to time out inside ReadQueue.acquire (~t=250ms)
+  const queuedLeaderRes = await queuedLeaderPromise;
+  assert.equal(queuedLeaderRes.json.result?.isError, true, 'Expired queued Leader #1 must receive ONTOLOGY_READ_BUSY');
+
+  // Now release the 2 ReadQueue blockers (~t=260ms, well within b3/b4 310ms deadline)
+  mcpMode = 'ok';
+  blockerGate.resolve();
+  await Promise.all([b3, b4]);
+
+  const queuedFollowerResults = await queuedFollowersPromise;
+  assert.equal(
+    mcpPostCount,
+    1,
+    '7 healthy followers MUST re-elect 1 shared flight after queued Leader #1 request.deadline expires in ReadQueue',
+  );
+  assert.ok(
+    queuedFollowerResults.every(
+      r => r.status === 200 && r.json.result?.structuredContent?.items?.[0]?.id === 'org-lim-77',
+    ),
+    'All 7 healthy followers MUST succeed via the re-elected flight instead of failing with Leader #1 ReadBusyError',
+  );
 });

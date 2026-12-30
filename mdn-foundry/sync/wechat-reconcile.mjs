@@ -7,6 +7,7 @@ import { createGatewayClient } from './sync-crm-state.mjs';
 import {
   computeStableLatestRef, desensitizeIntakeText, loadTriageOverrides, makePeerFingerprint, makeSafeSourceId,
 } from './collect-comm-intake.mjs';
+import { isValidBackfillWindowDays } from './wechat-archive.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const companyClasses = new Set(['internal', 'vendor_partner', 'existing_client', 'delivery_issue', 'sales_lead']);
@@ -209,7 +210,7 @@ async function reconcileOne(m, h, client, apply) {
 export async function reconcileMessages({
   queuePath, snapshotPath, overridesPath, now = Date.now(), days = 3, apply = false, client = createReconcileClient(),
 }) {
-  if (![3, 7, 30].includes(days) || !Number.isFinite(now)) throw new Error('invalid_reconcile_window');
+  if (!isValidBackfillWindowDays(days) || !Number.isFinite(now)) throw new Error('invalid_reconcile_window');
   const report = {
     total: 0, verified: 0, created: 0, pending: 0, conflicts: 0, company: 0, personal: 0,
     invalid: 0, unknown: 0, failed: 0, expired: 0, planned: 0, duplicates: 0,

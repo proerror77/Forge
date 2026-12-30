@@ -362,6 +362,60 @@ test('Codex Item 5.2: 无已验签前序回执时拒绝 Gmail 零消息+本地�
   });
   assert.equal(r1Retained.rows, 1);
 
+  await new Promise(r => setTimeout(r, 10));
+
+  // Cumulative growth after historical row1 aged out of Gmail:
+  // [row1] is proven by Ed25519 prior receipt (rows=1), while genuine new [row2Live] ('gm-bill-2') is live in Gmail -> MUST succeed and sign rows=2!
+  const row2Live = {
+    id: 'ev-bill-live-2',
+    dedupeKey: 'ev-bill-live-2',
+    updatedAt: '2026-12-30T02:00:00.000Z',
+    excerpt: 'Payment failed for OpenAI',
+    excerptHash: 'b'.repeat(64),
+    status: 'captured',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-bill-2', capturedAt: '2026-12-30T02:00:00.000Z' },
+  };
+  writeFileSync(inputPath, personalRowsCsv([row1, row2Live]), { mode: 0o644 });
+  const r2Cumulative = await verifyBillingInput(['--publish'], {
+    homeDir: home,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    fetcher: healthFetcher,
+    ...bridge(
+      () => ok({ messages: [{ id: 'gm-bill-2' }] }),
+      id => ok({
+        ...JSON.parse(metadata(id, 'Payment failed for OpenAI').stdout),
+        internalDate: String(Date.now() - 30_000),
+      }),
+    ),
+  });
+  assert.equal(r2Cumulative.rows, 2, 'Historical Ed25519-verified prefix [row1] + live Gmail tail [row2Live] MUST succeed');
+
+  await new Promise(r => setTimeout(r, 10));
+
+  // Appending an unverified tail row [row1, row2Live, fakeRow3] where fakeRow3 is NOT in live Gmail MUST still fail closed!
+  const fakeRow3 = {
+    ...row2Live,
+    id: 'ev-bill-fake-3',
+    dedupeKey: 'ev-bill-fake-3',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-fake-3', capturedAt: '2026-12-30T03:00:00.000Z' },
+  };
+  writeFileSync(inputPath, personalRowsCsv([row1, row2Live, fakeRow3]), { mode: 0o644 });
+  await assert.rejects(
+    verifyBillingInput(['--publish'], {
+      homeDir: home,
+      gatewayUrl: 'http://127.0.0.1:4781',
+      fetcher: healthFetcher,
+      ...bridge(
+        () => ok({ messages: [{ id: 'gm-bill-2' }] }),
+        id => ok({
+          ...JSON.parse(metadata(id, 'Payment failed for OpenAI').stdout),
+          internalDate: String(Date.now() - 30_000),
+        }),
+      ),
+    }),
+    err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED',
+  );
+
   // Bug 5.2C: When billing receipt verification fails during subs-alert --apply, summary.status MUST be 'error' (ok: false) and CLI exit code === 1!
   // Tamper with CSV so it has an unverified 2nd row while Gmail is empty -> receipt refresh fails with BILLING_HISTORY_UNVERIFIED
   const row2Unverified = {

@@ -85,10 +85,9 @@ class ReadQueue {
       return;
     }
     const started = performance.now();
-    const deadline = Math.min(
-      started + READ_QUEUE_WAIT_MS - ctx.queueWaitMs,
-      ctx.linkDeadline ?? request?.deadline ?? Infinity,
-    );
+    const queueDeadline = started + READ_QUEUE_WAIT_MS - ctx.queueWaitMs;
+    const callerDeadline = Math.min(ctx.linkDeadline ?? Infinity, request?.deadline ?? Infinity);
+    const deadline = Math.min(queueDeadline, callerDeadline);
     const client = this.clients.get(clientId) ?? { waiting: new Set(), bodies: new Map(), bytes: 0 };
     // 同一 HTTP 批次在该队列只计一次请求体，最后一项离开时归还。
     const body = request?.response;
@@ -97,7 +96,7 @@ class ReadQueue {
     if (deadline <= started || client.waiting.size >= this.perClient || this.queued >= 2 * this.perClient ||
         (!refs && (client.bytes + bytes > QUEUED_BYTES_PER_CLIENT || this.bytes + bytes > 2 * QUEUED_BYTES_PER_CLIENT))) {
       const busyErr = new ReadBusyError();
-      if (deadline <= started && (ctx.linkDeadline !== undefined || request?.deadline !== undefined)) {
+      if (deadline <= started && callerDeadline <= started && queueDeadline > started) {
         busyErr.leaderLocalDeadline = true;
       }
       throw busyErr;
@@ -122,8 +121,15 @@ class ReadQueue {
           else resolve();
         };
         const cancel = () => finish(new Error('Client disconnected'));
-        const waiter = { deadline, finish };
-        const timer = setTimeout(() => finish(new ReadBusyError()), Math.ceil(deadline - started));
+        const waiter = { deadline, queueDeadline, callerDeadline, finish };
+        const timer = setTimeout(() => {
+          const nowPerf = Math.max(performance.now(), deadline);
+          const busyErr = new ReadBusyError();
+          if (callerDeadline <= nowPerf && queueDeadline > nowPerf) {
+            busyErr.leaderLocalDeadline = true;
+          }
+          finish(busyErr);
+        }, Math.ceil(deadline - started));
         this.clients.set(clientId, client);
         client.bodies.set(body, refs + 1);
         if (!refs) {
@@ -144,8 +150,13 @@ class ReadQueue {
     while (this.clients.size) {
       const [id, client] = this.clients.entries().next().value;
       const waiter = client.waiting.values().next().value;
-      if (performance.now() >= waiter.deadline) {
-        waiter.finish(new ReadBusyError());
+      const nowPerf = performance.now();
+      if (nowPerf >= waiter.deadline) {
+        const busyErr = new ReadBusyError();
+        if (waiter.callerDeadline <= nowPerf && waiter.queueDeadline > nowPerf) {
+          busyErr.leaderLocalDeadline = true;
+        }
+        waiter.finish(busyErr);
         continue;
       }
       waiter.finish();

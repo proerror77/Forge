@@ -98,19 +98,34 @@ export async function verifyBillingSnapshot(options = {}) {
     summary.overlapDigest = overlap.coverage.idDigest;
   }
   if (existingRows.length > 0) {
-    const allExistingInLiveGmail =
-      existingExternalIds.size === existingRows.length &&
-      existingRows.every(
-        r => r?.sourceRef?.sourceSystem === 'gmail' && liveFailureIds.has(String(r.sourceRef.externalId ?? '')),
-      );
-    const provedByVerifiedPriorReceipt = Boolean(
+    if (existingExternalIds.size !== existingRows.length) {
+      fail('账单历史覆盖待核实');
+    }
+    let verifiedPrefixRows = 0;
+    if (
       priorBillingInput &&
       priorBillingInput[VERIFIED_PRIOR_BILLING_SYMBOL] === true &&
       priorBillingInput.complete === true &&
-      priorBillingInput.rows === existingRows.length &&
-      priorBillingInput.contentSha256 === diskSha256,
-    );
-    if (!allExistingInLiveGmail && !provedByVerifiedPriorReceipt) {
+      Number.isSafeInteger(priorBillingInput.rows) &&
+      priorBillingInput.rows >= 0 &&
+      priorBillingInput.rows <= existingRows.length
+    ) {
+      const prefixCsv =
+        priorBillingInput.rows === existingRows.length
+          ? diskCsv
+          : personalRowsCsv(existingRows.slice(0, priorBillingInput.rows));
+      const prefixSha256 = createHash('sha256').update(prefixCsv).digest('hex');
+      if (prefixSha256 === priorBillingInput.contentSha256) {
+        verifiedPrefixRows = priorBillingInput.rows;
+      }
+    }
+    const tailRows = existingRows.slice(verifiedPrefixRows);
+    const allTailInLiveGmail = tailRows.every(r => {
+      const srcSys = r?.sourceRef?.sourceSystem ?? r?.sourceSystem;
+      const extId = String(r?.sourceRef?.externalId ?? r?.externalId ?? '').trim();
+      return srcSys === 'gmail' && extId.length > 0 && liveFailureIds.has(extId);
+    });
+    if (!allTailInLiveGmail) {
       fail('账单历史覆盖待核实');
     }
   }

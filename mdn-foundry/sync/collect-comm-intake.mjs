@@ -1077,7 +1077,7 @@ function mergeDaemonText(existing, additions, limit) {
 // Reuse only an unambiguous direct-message search ID from this account's last
 // shared snapshot. No display-name-only match, historical import or body replay.
 function retainDaemonSearchIds(conversations, cachePath, ownerFingerprint) {
-  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath, minWindowHours: 0 });
+  const snapshot = readFreshUnifiedChannelSnapshot({ cachePath, minWindowHours: 0, channel: 'wechat' });
   if (snapshot?.source !== 'mdn-company-comm-intake' || !['ok', 'partial'].includes(snapshot.channelStatus?.wechat) ||
       snapshot.channelMeta?.wechat?.daemonSearch?.ownerFingerprint !== ownerFingerprint ||
       !Array.isArray(snapshot.channels?.wechat)) return;
@@ -5340,9 +5340,10 @@ export async function collectAndIngest(options = {}) {
           mergedFingerprints[fp] = entry;
         }
         const isPartialWechat = ch === 'wechat' && wechatCoveragePartial;
+        const isIncompleteChannel = isPartialWechat || channelMetaByChannel[ch]?.complete === false;
         nextChannels[ch] = {
           lastCollectedAt:
-            channelsWithIngestErrors.has(ch) || isPartialWechat
+            channelsWithIngestErrors.has(ch) || isIncompleteChannel
               ? prevChannel?.lastCollectedAt ?? null
               : nowIso,
           ...(ch === 'wechat'
