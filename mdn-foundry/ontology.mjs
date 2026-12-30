@@ -1,7 +1,7 @@
 // ===========================================================================
-// MDNCompany (v0.10.0) — Root Ontology Composition
+// MDNCompany — Root Ontology Composition
 // Grounded in Palantir Official Modeling Principles & MDN Foundry 0.20.2:
-// - 5 Modular Domain Files under ./ontology/:
+// - Modular Domain Files under ./ontology/:
 //     * foundation.mjs              — SharedProperties, ValueTypes, StructTypes,
 //                                     TypeGroups, Interfaces, Schema Classifications,
 //                                     Scenario Merge, Cross-Domain Fns
@@ -14,14 +14,12 @@
 //                                     FeishuTaskCompletionSignal, OperationalTelemetryRecord
 //     * seo-geo-growth.mjs          — WebPage, BuyerIntentCluster, GeoCitationRun,
 //                                     DistributionAsset, GrowthHypothesis
-// - Compiled with 1 OntologyScenario + 19 Machinery ProcessLogs = 47 ObjectTypes,
-//   131 LinkTypes, 92 ActionTypes, 171 FunctionTypes, 11 DataSources,
-//   5 InterfaceTypes, 10 SharedProperties, 4 ValueTypes, 1 StructType,
-//   7 TypeGroups, 4 AgentProfiles, and 3 disjoint Action Governance Tiers.
+//     * commercial-contracts.mjs — 商业决策、派生属性和 SQL 汇总
 // ===========================================================================
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { addCommercialContracts } from './ontology/commercial-contracts.mjs';
 import {
   EXTERNAL_DISPATCH_TERMINAL_STATUSES,
   MILESTONE_LEGAL_TRANSITIONS,
@@ -607,10 +605,12 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     { Ontology },
     { addProcessLogs },
     { scenarioInterface, scenarioObjectType, scenarioReviewDefinitions },
+    { decisionInterfaces },
   ] = await Promise.all([
     fromEngine('packages/ontology/model.js'),
     fromEngine('packages/ontology/process-definition.js'),
     fromEngine('packages/ontology/scenario-definition.js'),
+    fromEngine('packages/ontology/decision-definition.js'),
   ]);
 
   const definition = structuredClone(ontology);
@@ -695,6 +695,8 @@ export async function compileMdnCompanyOntology(engineDirectory) {
     obj.machinery = structuredClone(machinery);
   }
 
+  // 决策由 Foundry 管理，不能加入通用 Scenario 的可写对象范围。
+  addCommercialContracts(definition, decisionInterfaces);
   const compiled = new Ontology(definition);
   return {
     model: compiled,

@@ -5,7 +5,7 @@
 // ===========================================================================
 
 export const MDN_COMPANY_ONTOLOGY_ID = "MDNCompany";
-export const MDN_COMPANY_ONTOLOGY_VERSION = "0.10.1";
+export const MDN_COMPANY_ONTOLOGY_VERSION = "0.10.9";
 
 export const valueTypes = [
   {
