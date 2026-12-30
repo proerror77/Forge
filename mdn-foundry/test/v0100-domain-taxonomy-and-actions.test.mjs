@@ -89,7 +89,7 @@ function createInMemoryGraph() {
 test('v0.10.x 3-tier Action Governance partitions all 92 compiled Actions and matches mdn-mcp app-scopes.json 1:1', async () => {
   const { model, bundle } = await compileMdnCompanyOntology(resolveDefaultFoundryEngineDir());
   const doc = bundle.document;
-  assert.equal(doc.version, '0.10.1');
+  assert.equal(doc.version, '0.10.9');
   assert.equal(doc.actionTypes.length, 92);
 
   for (const fnName of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {

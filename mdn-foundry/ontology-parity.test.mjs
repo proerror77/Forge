@@ -102,13 +102,13 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   const doc = bundle.document;
 
   assert.equal(doc.id, 'MDNCompany');
-  assert.equal(doc.version, '0.10.1');
-  assert.equal(doc.objectTypes.length, 47, 'Expected 46 v0.8.8 + OperationalTelemetryRecord = 47 compiled ObjectTypes');
-  assert.equal(doc.linkTypes.length, 131, 'Expected 124 v0.9.0 + 7 v0.10.0 referral/person-merge/execution-context LinkTypes = 131 compiled LinkTypes');
+  assert.equal(doc.version, '0.10.9');
+  assert.equal(doc.objectTypes.length, 49);
+  assert.equal(doc.linkTypes.length, 133);
   assert.equal(doc.actionTypes.length, 92, 'Expected 87 v0.9.0 + 5 v0.10.0 lifecycle-closure ActionTypes = 92');
-  assert.equal(doc.functionTypes.length, 171, 'Expected 161 v0.9.0 + 5 mutation fns + 5 submission guards = 171');
+  assert.equal(doc.functionTypes.length, 173);
   assert.equal(doc.dataSources.length, 11, 'Expected 7 v0.7.2 + 4 SEO/GEO DataSources = 11');
-  assert.equal(doc.interfaceTypes.length, 5, 'Expected 5 InterfaceTypes');
+  assert.equal(doc.interfaceTypes.length, 7);
   assert.equal(doc.sharedProperties.length, 10, 'Expected 10 SharedProperties');
   assert.equal(doc.typeGroups.length, 7, 'Expected 6 v0.8.8 + OperationalSupport = 7 TypeGroups');
 
@@ -144,14 +144,29 @@ test('Modular mdn-foundry/ontology.mjs compiles cleanly with 100% v0.7.2 additiv
   assert.deepEqual(MDN_CLASSIFICATIONS.redactedSummary.compartments, []);
   assert.ok(MDN_CLASSIFICATIONS.communications.sensitivity === 'CONFIDENTIAL');
 
-  // Verify every compiled FunctionType is bound in implementation.mjs
+  for (const [name, fields] of Object.entries({
+    Organization: ['activeOpportunityCount', 'openPipelineAmount', 'silentOutreachCount', 'accountCommercialTier'],
+    Project: ['openCommitmentCount', 'openWorkItemCount', 'activeBlockerCount', 'deliveryHealthTier'],
+    Opportunity: ['pendingDispatchCount'],
+  })) {
+    for (const field of fields) assert.ok(objByName.get(name).properties[field]?.derived, name + '.' + field);
+  }
+  assert.ok(objByName.get('CommercialDecisionRecord').interfaces.DecisionRecord);
+  assert.ok(objByName.get('CommercialDecisionObservation').interfaces.DecisionOutcomeObservation);
+  const matrix = JSON.parse(readFileSync(new URL('./pa/mcp-permissions-matrix.json', import.meta.url), 'utf8'));
+  assert.equal(matrix.ontology.version, doc.version);
+  assert.equal(matrix.ontology.definitionDigest, bundle.digest);
+
+  // 两个 SQL 查询由引擎执行，其余函数都必须有业务实现。
+  const sql = doc.functionTypes.filter(f => f.implementation?.kind === 'ontology_sql');
+  assert.deepEqual(sql.map(f => f.apiName).sort(), ['SummarizeOutreachCadenceSql', 'SummarizePipelineByStageSql']);
   const reg = impl.register();
   const boundFunctions = new Set([
     ...reg.handlers.keys(),
     ...reg.functions.map(f => f.definition.apiName),
   ]);
-  const unbound = doc.functionTypes.map(f => f.apiName).filter(name => !boundFunctions.has(name));
-  assert.deepEqual(unbound, [], 'Every compiled FunctionType must have a bound handler in implementation.mjs');
+  const unbound = doc.functionTypes.filter(f => !sql.includes(f) && !boundFunctions.has(f.apiName)).map(f => f.apiName);
+  assert.deepEqual(unbound, [], '非 SQL 函数缺少业务实现');
 
   // Verify evaluateMdnCompanyRelease passes all 12 checks (10 v0.7.2 + 2 v0.8.0 SEO/GEO)
   const evalReport = impl.evaluateMdnCompanyRelease(model, {
@@ -384,7 +399,7 @@ test('run-channel-extract.sh tracks step failures and writes last-3h-sync.ts ONL
 
 test('ontology.mjs source exports remain valid and consistent', () => {
   assert.equal(ontology.id, 'MDNCompany');
-  assert.equal(ontology.version, '0.10.1');
+  assert.equal(ontology.version, '0.10.9');
   assert.equal(ontology.objectTypes.length, 27);
   assert.equal(ontology.dataSources.length, 11);
 });
