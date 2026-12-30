@@ -29,7 +29,7 @@ async function main() {
   const [
     { loadInstallation },
     { openInstallation },
-    { Access },
+    { Access, businessGrants },
     { setConflictPolicy },
   ] = await Promise.all([
     fromEngine('runtime/installation'),
@@ -61,6 +61,17 @@ async function main() {
       objectPolicies: PERSONAL_OBJECT_POLICIES,
       memberships: defaultPersonalMemberships(),
       grantSubjects: [PERSONAL_OWNER, PERSONAL_REVIEWER_OWNER],
+    });
+    await db.transaction(async client => {
+      for (const grant of businessGrants(active)) {
+        await db.query(
+          `INSERT INTO ${db.schema}.resource_grants(subject, resource, permission)
+           VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING`,
+          [PERSONAL_OWNER, grant.resource, grant.permission],
+          client,
+        );
+      }
     });
 
     const access = await Access.load(db, principal);

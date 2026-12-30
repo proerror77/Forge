@@ -11,6 +11,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { createCrmAuthController } from './crm-console-auth.mjs';
 
 const decisionCardsUrl = existsSync(new URL('./sync/feishu-decision-cards.mjs', import.meta.url))
   ? new URL('./sync/feishu-decision-cards.mjs', import.meta.url)
@@ -71,7 +72,7 @@ function assertLoopback(req, res, next) {
   return res.status(403).json({ error: 'CRM Console API is strictly loopback-only' });
 }
 
-function createLoopbackHostAndOriginGuard(configuredPort) {
+function createLoopbackHostAndOriginGuard(configuredPort, { allowTopLevelNavigate = false } = {}) {
   return function assertLoopbackHostAndOrigin(req, res, next) {
     const effectivePort = Number(configuredPort) || Number(req.socket?.localPort);
     const { hosts, origins } = buildAllowedLoopbackSets(effectivePort);
@@ -79,6 +80,10 @@ function createLoopbackHostAndOriginGuard(configuredPort) {
     const hostHeader = String(req.get('host') || '').trim().toLowerCase();
     if (!hostHeader || !hosts.has(hostHeader)) {
       return res.status(403).json({ error: 'Forbidden: non-loopback Host header' });
+    }
+
+    if (allowTopLevelNavigate && req.method === 'GET') {
+      return next();
     }
 
     const originHeader = req.get('origin');
@@ -120,22 +125,10 @@ function setApiSecurityHeaders(_req, res, next) {
   next();
 }
 
-function loadVault(vaultPath) {
-  if (!existsSync(vaultPath)) return { version: 1, updatedAt: null, contacts: [] };
-  try {
-    return JSON.parse(readFileSync(vaultPath, 'utf8'));
-  } catch {
-    return { version: 1, updatedAt: null, contacts: [] };
-  }
-}
+import { loadContactRoutingVault, upsertVaultContact } from './lib/contact-routing-vault.mjs';
 
-function saveVault(vaultPath, doc) {
-  mkdirSync(dirname(vaultPath), { recursive: true });
-  writeFileSync(vaultPath, JSON.stringify({ ...doc, version: 1, updatedAt: new Date().toISOString() }, null, 2) + '\n', {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  try { chmodSync(vaultPath, 0o600); } catch {}
+function loadVault(vaultPath) {
+  return loadContactRoutingVault(vaultPath);
 }
 
 function scenarioDispatch(diff) {
@@ -148,6 +141,15 @@ const mailOperations = ['mail_send', 'mail_draft'];
 
 function matchesDispatchPreview(row, id, revision) {
   return Number.isSafeInteger(revision) && revision > 0 && row?.ref?.id === id && row.revision === revision;
+}
+
+function matchesStagedDispatch(row, staged) {
+  const expected = staged.properties;
+  const actual = row.properties;
+  return row.ref?.id === staged.id && Number.isSafeInteger(row.revision) && row.revision > 0 &&
+    typeof expected?.payloadJson === 'string' && actual?.payloadJson === expected.payloadJson &&
+    actual.targetSummary === expected.targetSummary && actual.status === expected.status &&
+    actual.connector === expected.connector && actual.operation === expected.operation;
 }
 
 function validDispatchRequest(props, body, mode) {
@@ -210,7 +212,7 @@ function approvalJudgment(input, memory) {
   return judgment;
 }
 
-export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, fetchImpl = fetch, ownerFeishuUserId }) {
+export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, fetchImpl = fetch, ownerFeishuUserId, sendFeishuCard }) {
   const baseUrl = `http://127.0.0.1:${port}`;
   const opToken = typeof tokensDoc?.tokens?.operator?.token === 'string' ? tokensDoc.tokens.operator.token : '';
   const revToken = typeof tokensDoc?.tokens?.['operator-reviewer']?.token === 'string'
@@ -220,6 +222,8 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
   const vaultPath = join(homeDir, 'state', 'contact-routing-vault.json');
   const htmlPath = join(homeDir, 'runtime', 'crm-console.html');
   const assertLoopbackHostAndOrigin = createLoopbackHostAndOriginGuard(port);
+  const assertHtmlNavigationHost = createLoopbackHostAndOriginGuard(port, { allowTopLevelNavigate: true });
+  const owner = ownerFeishuUserId ?? process.env.MDN_SELF_FEISHU_USER_ID ?? '';
 
   function sendUnauthorized(res, message = 'Authentication required') {
     res.setHeader('WWW-Authenticate', 'Bearer realm="mdn-crm-console"');
@@ -234,7 +238,17 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return Boolean(distinctReviewerConfigured && token && constantTimeTokenEqual(token, revToken));
   }
 
-  function requireOperatorAuth(req, res) {
+  const authCtrl = createCrmAuthController({
+    homeDir,
+    port,
+    distinctReviewerConfigured,
+    verifyOperatorToken,
+    verifyReviewerToken,
+    ownerFeishuUserId: owner,
+    ...(sendFeishuCard ? { sendFeishuCard } : {}),
+  });
+
+  function requireBearerOnlyOperatorAuth(req, res) {
     const primary = extractBearerToken(req.get('authorization'));
     if (!primary) {
       sendUnauthorized(res, 'Missing or malformed Bearer token');
@@ -251,20 +265,63 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return null;
   }
 
+  function requireOperatorAuth(req, res) {
+    if (req.get('authorization') !== undefined) {
+      return requireBearerOnlyOperatorAuth(req, res);
+    }
+    const cookieSess = authCtrl.verifyCookieSession(req);
+    if (cookieSess?.csrfBlocked) {
+      res.status(403).json({ error: 'Forbidden: missing X-CRM-Session header' });
+      return null;
+    }
+    if (cookieSess?.operator && opToken) {
+      return opToken;
+    }
+    sendUnauthorized(res, 'Missing or malformed Bearer token');
+    return null;
+  }
+
   function extractVerifiedOptionalReviewer(req, res) {
     const rawHeader = req.get('x-reviewer-authorization');
-    if (rawHeader === undefined || String(rawHeader).trim() === '') {
-      return { present: false, token: null, ok: true };
+    if (rawHeader !== undefined && String(rawHeader).trim() !== '') {
+      const candidate = extractBearerToken(rawHeader);
+      if (!candidate || !verifyReviewerToken(candidate)) {
+        res.status(403).json({ error: 'Forbidden: invalid reviewer credential in X-Reviewer-Authorization' });
+        return { present: true, token: null, ok: false };
+      }
+      return { present: true, token: candidate, ok: true };
     }
-    const candidate = extractBearerToken(rawHeader);
-    if (!candidate || !verifyReviewerToken(candidate)) {
-      res.status(403).json({ error: 'Forbidden: invalid reviewer credential in X-Reviewer-Authorization' });
-      return { present: true, token: null, ok: false };
+    if (req.get('authorization') === undefined) {
+      const cookieSess = authCtrl.verifyCookieSession(req);
+      if (cookieSess && !cookieSess.csrfBlocked && cookieSess.reviewer && revToken) {
+        return { present: true, token: revToken, ok: true };
+      }
     }
-    return { present: true, token: candidate, ok: true };
+    return { present: false, token: null, ok: true };
   }
 
   function resolveDualOrSingleAuth(req, res, { needOperator, needReviewer }) {
+    if (req.get('authorization') === undefined) {
+      const cookieSess = authCtrl.verifyCookieSession(req);
+      if (cookieSess?.csrfBlocked) {
+        res.status(403).json({ error: 'Forbidden: missing X-CRM-Session header' });
+        return null;
+      }
+      if (cookieSess) {
+        const verifiedOpToken = cookieSess.operator && opToken ? opToken : null;
+        const verifiedRevToken = cookieSess.reviewer && revToken ? revToken : null;
+        if (needOperator && !verifiedOpToken) {
+          res.status(403).json({ error: 'Forbidden: operator credential required' });
+          return null;
+        }
+        if (needReviewer && !verifiedRevToken) {
+          res.status(403).json({ error: 'Forbidden: distinct reviewer credential required' });
+          return null;
+        }
+        return { verifiedOpToken, verifiedRevToken };
+      }
+    }
+
     const primary = extractBearerToken(req.get('authorization'));
     if (!primary) {
       sendUnauthorized(res, 'Missing or malformed Bearer token');
@@ -296,6 +353,13 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return { verifiedOpToken, verifiedRevToken };
   }
 
+  function requireAnyOwnerAuth(req, res, { operatorOnlyAllowed = false } = {}) {
+    if (operatorOnlyAllowed) {
+      return Boolean(requireOperatorAuth(req, res));
+    }
+    return Boolean(resolveDualOrSingleAuth(req, res, { needOperator: true, needReviewer: true }));
+  }
+
   async function gw(path, body, callerToken, timeout = 30_000) {
     if (!callerToken) {
       const err = new Error('Missing verified caller token for gateway call');
@@ -323,7 +387,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     return data;
   }
 
-  app.get('/crm-console', assertLoopback, assertLoopbackHostAndOrigin, (_req, res) => {
+  app.get('/crm-console', assertLoopback, assertHtmlNavigationHost, (_req, res) => {
     if (!existsSync(htmlPath)) {
       return res.status(404).send('crm-console.html not found');
     }
@@ -340,12 +404,12 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
   });
 
   app.use('/api/crm', assertLoopback, assertLoopbackHostAndOrigin, setApiSecurityHeaders, express.json({ limit: '2mb' }));
+  authCtrl.mountAuthRoutes(app, { requireAnyOwnerAuth });
 
   // Only the existing local Feishu callback relay may submit this route.
   // The card binding, owner, revision and graph result are verified independently.
-  const owner = ownerFeishuUserId ?? process.env.MDN_SELF_FEISHU_USER_ID ?? '';
   app.post('/api/crm/decision-card', async (req, res) => {
-    const verifiedOpToken = requireOperatorAuth(req, res);
+    const verifiedOpToken = requireBearerOnlyOperatorAuth(req, res);
     if (!verifiedOpToken) return;
     const { key, disposition, operatorId, messageId, chatId } = req.body ?? {};
     if (!/^om_[A-Za-z0-9]+$/.test(messageId || '') || !/^oc_[A-Za-z0-9]+$/.test(chatId || '')) {
@@ -382,7 +446,59 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     }
   }
 
-  function approvalWatch() {
+  async function findWorkflowRunIdForScenario(scenarioId) {
+    if (!scenarioId) return null;
+    try {
+      const watchPath = join(homeDir, 'state', 'crm-approval-watch.json');
+      if (existsSync(watchPath)) {
+        const watchDoc = JSON.parse(readFileSync(watchPath, 'utf8'));
+        for (const [key, r] of Object.entries(watchDoc?.records ?? {})) {
+          if (r?.scenario === scenarioId && r?.state === 'waiting-approval') {
+            return r.id || key;
+          }
+        }
+      }
+    } catch {}
+    try {
+      const approvalWatchUrl = existsSync(new URL('./sync/crm-approval-watch.mjs', import.meta.url))
+        ? new URL('./sync/crm-approval-watch.mjs', import.meta.url)
+        : null;
+      const envPath = join(homeDir, 'env');
+      if (approvalWatchUrl && existsSync(envPath)) {
+        const { parseEnv } = await import('node:util');
+        const { readProposals } = await import(approvalWatchUrl.href);
+        const envVars = { ...parseEnv(readFileSync(envPath, 'utf8')), ...process.env };
+        const { rows } = await readProposals(envVars);
+        const hit = (rows ?? []).find(r => r.scenario === scenarioId && r.state === 'waiting-approval');
+        if (hit?.id) return hit.id;
+      }
+    } catch {}
+    return null;
+  }
+
+  // 值班快照必须与操作员本次可见、仍待跟进的线程求交，不能只看第一页。
+  async function outreachThreads(token) {
+    const threads = new Map();
+    const cursors = new Set();
+    let cursor;
+    do {
+      const page = await gw('/ontology/query', { query: {
+        type: 'OutreachThread', limit: 100, cursor,
+        select: ['channel', 'peerLabel', 'subject', 'replyState', 'direction', 'lastOutboundAt', 'lastInboundAt',
+          'followUpAttemptCount', 'nextFollowUpAt'],
+      } }, token);
+      if (!Array.isArray(page?.items)) throw new Error('Invalid outreach response');
+      for (const thread of page.items) threads.set(thread.ref.id, thread);
+      cursor = page.nextCursor ?? page.cursor;
+      if (cursor == null) break;
+      if (typeof cursor !== 'string' || !cursor || cursors.has(cursor) || cursors.size >= 99)
+        throw new Error('Invalid outreach cursor');
+      cursors.add(cursor);
+    } while (cursor);
+    return { items: [...threads.values()] };
+  }
+
+  function approvalWatch(activeThreads) {
     const path = join(homeDir, 'state', 'crm-approval-watch.json');
     if (!existsSync(path)) return null;
     const watch = JSON.parse(readFileSync(path, 'utf8'));
@@ -390,7 +506,19 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       item.state !== 'expired' || Date.parse(item.updated) >= Date.now() - 7 * 86400000
     )).map(({ id, workflow, assignedTo, reason, deadline, hasCard }) =>
       ({ id, workflow, assignedTo, reason, deadline, hasCard }));
-    return { checkedAt: watch.checkedAt, items, counts: watch.counts };
+    const queue = watch.outreach;
+    let outreach = null;
+    if (queue?.owner && queue.owner === tokensDoc.tokens.operator.owner &&
+        queue.reviewer && queue.reviewer === tokensDoc.tokens['operator-reviewer'].owner && queue.reviewer !== queue.owner) {
+      const byId = new Map(queue.items.map(item => [item.threadId, item]));
+      outreach = activeThreads.filter(thread => thread.replyState === 'follow_up_due').map(({ id }) => {
+        const record = byId.get(id);
+        if (!record) return { threadId: id, state: 'not_checked' };
+        const { state, runId, active, hasDispatch, dispatched } = record;
+        return { threadId: id, state, runId, active, hasDispatch, dispatched };
+      });
+    }
+    return { checkedAt: watch.checkedAt, items, counts: watch.counts, outreach };
   }
 
   app.get('/api/crm/dashboard', async (req, res) => {
@@ -402,6 +530,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
     try {
       const [
         pendingScenarios,
+        rejectedScenariosRes,
         orgsRes,
         oppsRes,
         threadsRes,
@@ -415,9 +544,12 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         reviewerAuth.token
           ? pendingScenariosFor(reviewerAuth.token)
           : Promise.resolve({ items: [] }),
+        reviewerAuth.token
+          ? gw('/ontology/query', { query: { type: 'OntologyScenario', where: { reviewStatus: 'rejected' } } }, verifiedOpToken).catch(() => ({ items: [] }))
+          : Promise.resolve({ items: [] }),
         gw('/ontology/query', { query: { type: 'Organization' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Opportunity' } }, verifiedOpToken),
-        gw('/ontology/query', { query: { type: 'OutreachThread' } }, verifiedOpToken),
+        outreachThreads(verifiedOpToken),
         gw('/ontology/query', { query: { type: 'Decision', where: { status: 'pending' } } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'ExternalDispatch' } }, verifiedOpToken),
         gw('/ontology/query', { query: { type: 'SalesCollateralRequest' } }, verifiedOpToken),
@@ -430,17 +562,23 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       const orgsById = new Map((orgsRes.items ?? []).map(o => [o.ref.id, o]));
 
       // Enrich pending Scenarios ONLY when caller explicitly supplied a verified reviewer credential
+      const rejectedScenarioIds = new Set(
+        (rejectedScenariosRes?.items ?? [])
+          .map(s => s?.ref?.id ?? s?.properties?.id)
+          .filter(Boolean),
+      );
       const enrichedReviews = [];
       const unavailableReviewIds = [];
       if (reviewerAuth.token) {
         for (const sc of pendingScenarios.items ?? []) {
+          if (rejectedScenarioIds.has(sc.id)) continue;
           const diff = await gw('/ontology/services/inspect_scenario_review', { id: sc.id }, reviewerAuth.token)
             .catch(() => null);
           if (!diff || diff.id !== sc.id || !Array.isArray(diff.objects) || !diff.snapshot || !diff.revision) {
             unavailableReviewIds.push(sc.id);
             continue;
           }
-          const stagedObjects = (diff?.objects ?? []).map(o => {
+          const stagedObjects = await Promise.all((diff?.objects ?? []).map(async o => {
             const objType = o.ref?.type ?? o.type;
             const objId = o.ref?.id ?? o.id;
             const props = o.after ?? o.properties ?? {};
@@ -448,14 +586,22 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
             if (objType === 'ExternalDispatch' && typeof props.payloadJson === 'string') {
               try { parsedPayload = JSON.parse(props.payloadJson); } catch {}
             }
+            let baseProperties = null;
+            if (objType === 'CommunicationIntake' && objId) {
+              const baseRes = await gw('/ontology/services/read_object', {
+                object: { type: 'CommunicationIntake', id: objId },
+              }, verifiedOpToken).catch(() => null);
+              baseProperties = (baseRes?.item ?? baseRes)?.properties ?? null;
+            }
             return {
               type: objType,
               id: objId,
               action: o.action ?? o.change ?? (o.before ? 'modified' : 'created'),
               properties: props,
+              ...(baseProperties ? { baseProperties } : {}),
               parsedPayload,
             };
-          });
+          }));
           const stagedDispatch = stagedObjects.find(o => o.type === 'ExternalDispatch') ?? null;
           const stagedDeck = stagedObjects.find(o => o.type === 'SalesCollateralRequest') ?? null;
           const stagedThread = stagedObjects.find(o => o.type === 'OutreachThread') ?? null;
@@ -559,7 +705,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           machineryReviews: (reviewsRes.items ?? []).length,
           unreadNotifications: (notifsRes.items ?? []).length,
         },
-        approvalWatch: reviewerAuth.token ? approvalWatch() : null,
+        approvalWatch: reviewerAuth.token ? approvalWatch(activeThreads) : null,
         pendingReviews: enrichedReviews,
         unavailableReviewIds,
         pendingDispatches,
@@ -736,6 +882,18 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           ...(decision && { decision }),
         }, auth.verifiedRevToken);
         steps.push({ step: 'approve_scenario_review', result: approved });
+
+        if (auth.verifiedOpToken) {
+          const merged = await gw('/ontology/actions', {
+            action: 'MergeScenarioProposal',
+            requestId: `crm-merge-prop-${scenarioId}-rev${rev}`,
+            input: {
+              scenarioId,
+              expectedRevision: rev,
+            },
+          }, auth.verifiedOpToken);
+          steps.push({ step: 'merge_scenario_proposal', result: merged });
+        }
       }
 
       if (targetDispatchId && mode !== 'merge_only') {
@@ -764,11 +922,10 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         }
         steps.push({ step: 'merge_confirmed', dispatchId: targetDispatchId, revision: row.revision, status: row.properties.status });
 
-        if (row.ref?.id !== targetDispatchId || (staged && (staged.properties.connector !== row.properties.connector ||
-            staged.properties.operation !== row.properties.operation))) {
-          return res.status(409).json({ error: '派发渠道或动作已变更，请重新审阅' });
+        if (staged && !matchesStagedDispatch(row, staged)) {
+          return res.status(409).json({ error: '派发与提案预览不符，请刷新后重新审阅' });
         }
-        if (!scenarioId && row.properties.status !== 'pending_approval') {
+        if (row.properties.status !== 'pending_approval') {
           return res.status(409).json({ error: '当前状态不允许批准派发，请刷新后核对' });
         }
         if (!validDispatchRequest(row.properties, req.body, mode)) {
@@ -778,12 +935,13 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           ? (mode === 'draft' ? 'mail_draft' : 'mail_send') : row.properties.operation;
         const needsDraftEdit = editedPayload || editedConnector || row.properties.operation !== desiredOp;
 
-        if (needsDraftEdit && ['pending_approval', 'draft'].includes(row.properties.status)) {
+        if (needsDraftEdit) {
           let mergedPayload = {};
           try { mergedPayload = JSON.parse(row.properties.payloadJson || '{}'); } catch {}
           if (editedPayload && typeof editedPayload === 'object') {
             mergedPayload = { ...mergedPayload, ...editedPayload };
           }
+          const payloadJson = JSON.stringify(mergedPayload);
           await gw('/ontology/actions', {
             action: 'UpdateExternalDispatchDraft',
             requestId: `crm-edit-${targetDispatchId}-${Date.now()}`,
@@ -792,7 +950,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
               expectedRevision: row.revision,
               ...(editedConnector ? { connector: editedConnector } : {}),
               ...(desiredOp ? { operation: desiredOp } : {}),
-              payloadJson: JSON.stringify(mergedPayload),
+              payloadJson,
             },
           }, auth.verifiedOpToken);
           steps.push({ step: 'update_dispatch_draft', operation: desiredOp });
@@ -802,6 +960,7 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           const edited = q2.items?.[0];
           // UpdateExternalDispatchDraft 仅编辑一次，后续变更需要重新预览。
           if (!matchesDispatchPreview(edited, targetDispatchId, row.revision + 1) ||
+              edited.properties.payloadJson !== payloadJson || edited.properties.targetSummary !== row.properties.targetSummary ||
               edited.properties.status !== row.properties.status || edited.properties.operation !== desiredOp ||
               edited.properties.connector !== (editedConnector ?? row.properties.connector)) {
             return res.status(409).json({ error: '编辑后的派发已变化，请刷新后重新审阅' });
@@ -809,18 +968,16 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
           row = edited;
         }
 
-        if (row && row.properties.status === 'pending_approval') {
-          const appr = await gw('/ontology/actions', {
-            action: 'ApproveExternalDispatch',
-            requestId: `crm-appr-${targetDispatchId}-${Date.now()}`,
-            input: {
-              dispatch: row.ref,
-              expectedRevision: row.revision,
-              approvalNote: note,
-            },
-          }, auth.verifiedOpToken);
-          steps.push({ step: 'approve_external_dispatch', result: appr });
-        }
+        const appr = await gw('/ontology/actions', {
+          action: 'ApproveExternalDispatch',
+          requestId: `crm-appr-${targetDispatchId}-${Date.now()}`,
+          input: {
+            dispatch: row.ref,
+            expectedRevision: row.revision,
+            approvalNote: note,
+          },
+        }, auth.verifiedOpToken);
+        steps.push({ step: 'approve_external_dispatch', result: appr });
       }
 
       res.json({ status: 'ok', mode, dispatchId: targetDispatchId, steps });
@@ -842,24 +999,67 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
 
     try {
       const steps = [];
+      let staged;
       if (scenarioId) {
         const diff = await gw('/ontology/services/inspect_scenario_review', { id: scenarioId }, auth.verifiedRevToken);
-        if (diff.id !== scenarioId || (dispatchId != null && dispatchId !== scenarioDispatch(diff)?.id)) {
+        staged = scenarioDispatch(diff);
+        if (diff.id !== scenarioId || (dispatchId != null && dispatchId !== staged?.id)) {
           return res.status(409).json({ error: '派发与当前提案不匹配，请刷新后重新审阅' });
         }
         const rev = Number(revision || diff.revision);
         const snap = String(snapshot || diff.snapshot);
-        const rej = await gw('/ontology/services/reject_scenario_review', {
-          id: scenarioId,
-          revision: rev,
-          snapshot: snap,
-        }, auth.verifiedRevToken);
-        steps.push({ step: 'reject_scenario_review', result: rej });
+        let rej = null;
+        let alreadyDecided = false;
+        try {
+          rej = await gw('/ontology/services/reject_scenario_review', {
+            id: scenarioId,
+            revision: rev,
+            snapshot: snap,
+          }, auth.verifiedRevToken);
+        } catch (svcErr) {
+          const msg = String(svcErr?.message || '');
+          if (svcErr?.httpStatus === 409 && /rejection Action is unavailable/i.test(msg)) {
+            try {
+              rej = await gw('/ontology/actions', {
+                action: 'RejectScenarioReview',
+                requestId: `crm-rej-sc-${scenarioId}-rev${rev}`,
+                input: {
+                  id: scenarioId,
+                  revision: rev,
+                  snapshot: snap,
+                },
+              }, auth.verifiedRevToken);
+            } catch (actErr) {
+              if (actErr?.httpStatus === 409 && /already has a review decision/i.test(String(actErr?.message || '')) && auth.verifiedOpToken) {
+                alreadyDecided = true;
+              } else {
+                throw actErr;
+              }
+            }
+          } else if (svcErr?.httpStatus === 409 && /already has a review decision/i.test(msg) && auth.verifiedOpToken) {
+            alreadyDecided = true;
+          } else {
+            throw svcErr;
+          }
+        }
+        steps.push({ step: 'reject_scenario_review', result: rej ?? { status: 'already_decided_canceling_workflow' } });
+
+        if (auth.verifiedOpToken) {
+          const wfRunId = await findWorkflowRunIdForScenario(scenarioId);
+          if (wfRunId) {
+            const canceled = await gw('/ontology/services/cancel_workflow', { id: wfRunId }, auth.verifiedOpToken)
+              .catch(err => (alreadyDecided ? Promise.reject(err) : { warning: String(err?.message || err) }));
+            steps.push({ step: 'cancel_workflow', workflowRunId: wfRunId, result: canceled });
+          } else if (alreadyDecided) {
+            throw Object.assign(new Error('This Scenario revision already has a review decision'), { httpStatus: 409 });
+          }
+        }
       }
       if (dispatchId) {
         const q = await gw('/ontology/query', { query: { type: 'ExternalDispatch', where: { id: dispatchId } } }, auth.verifiedOpToken);
         const row = q.items?.[0];
-        if (!scenarioId && !matchesDispatchPreview(row, dispatchId, revision)) {
+        if ((staged && row && !matchesStagedDispatch(row, staged)) ||
+            (!scenarioId && !matchesDispatchPreview(row, dispatchId, revision))) {
           return res.status(409).json({ error: '派发版本与预览不符，请刷新后重新审阅' });
         }
         if (row && ['pending_approval', 'draft'].includes(row.properties.status)) {
@@ -910,9 +1110,6 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
       if (!cleanEmail || !cleanEmail.includes('@')) {
         return res.status(400).json({ error: '请填写有效的邮箱地址' });
       }
-      const vault = loadVault(vaultPath);
-      const list = Array.isArray(vault.contacts) ? vault.contacts : [];
-      const idx = list.findIndex(c => String(c.email ?? '').toLowerCase() === cleanEmail);
       const record = {
         email: cleanEmail,
         name: String(name || cleanEmail.split('@')[0]).trim(),
@@ -922,10 +1119,10 @@ export function mountCrmConsoleRoutes(app, { homeDir, port, tokensDoc, express, 
         source: 'crm_console_manual',
         aliases: [name, orgName, cleanEmail.split('@')[0]].filter(Boolean),
       };
-      if (idx >= 0) list[idx] = { ...list[idx], ...record };
-      else list.push(record);
-      saveVault(vaultPath, { ...vault, contacts: list });
-      res.json({ status: 'ok', count: list.length, record });
+      const updated = await upsertVaultContact(vaultPath, record, {
+        ownerLabel: 'crm-console-api',
+      });
+      res.json({ status: 'ok', count: updated.contacts.length, revision: updated.revision, record });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }

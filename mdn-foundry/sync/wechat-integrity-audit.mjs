@@ -19,6 +19,8 @@ const batchKeys = new Set([...batchCounts, 'completeCoverage', 'status', 'covera
 const auditKeys = new Set([...auditCounts, 'expired', 'planned', 'duplicates']);
 const coverageKeys = new Set(['gap', 'expired', 'checkedChatCount', 'staleChatCount', 'unknownShardCount', 'ftsFailureCount']);
 
+const validGapDays = d => [3, 7, 30].includes(d) || (Number.isSafeInteger(d) && d > 30 && d <= 90);
+
 function check(ok) {
   if (!ok) throw new Error('invalid_integrity_audit');
 }
@@ -86,7 +88,7 @@ function emptyKey(batch, result, scope, days, health) {
       health.archiveSkipped || ![...coverageKeys].every(k => batch.coverage[k] === health[k]) ||
       !validCount(health.staleChatCount) || !validCount(health.unknownShardCount) || health.ftsFailureCount !== 0 ||
       !batchCounts.every(k => batch[k] === 0) || !auditCounts.every(k => result[k] === 0) ||
-      !validCount(result.expired) || ![3, 7, 30].includes(days) ||
+      !validCount(result.expired) || !validGapDays(days) ||
       ('queueCount' in batch && !validCount(batch.queueCount)) ||
       ['historySourceCount', 'inboxSourceCount', 'duplicates'].some(k => k in batch && batch[k] !== 0) ||
       ['planned', 'duplicates'].some(k => k in result && result[k] !== 0)) return null;
@@ -223,13 +225,18 @@ export async function beginAudit(dir, state, persist, now, reconcileBatch) {
   }
   function rememberBatch(event, binding) {
     const { gapId, ...batch } = event.details;
+    const gap = state.gap;
     if (batch.status === 'backfill_failed') {
       state.error = batch.status;
+      if (gap) {
+        gap.lastRun = Date.parse(event.at);
+        gap.lastFailedAt = gap.lastRun;
+      }
       return;
     }
     state.batch = batch;
-    const gap = state.gap;
     gap.lastRun = Date.parse(event.at);
+    delete gap.lastFailedAt;
     gap.day = day(gap.lastRun);
     gap.week = Math.floor((gap.day + 3) / 7);
     if (binding.queueCount !== null) gap.candidates = Math.max(gap.candidates, binding.queueCount);
@@ -269,7 +276,7 @@ export async function beginAudit(dir, state, persist, now, reconcileBatch) {
     let draft = unseal(state.auditDraft);
     if (draft.phase === 'preparing') {
       check(draft.gapId === state.gap?.id && draft.at === state.lastCheckedAt &&
-        [3, 7, 30].includes(draft.days) && typeof draft.token === 'string');
+        validGapDays(draft.days) && typeof draft.token === 'string');
       try { draft = readPreparation(root, draft); }
       catch { throw new Error('integrity_backfill_unresolved'); }
       rememberBatch(draft.events[0], draft.binding);
@@ -282,7 +289,7 @@ export async function beginAudit(dir, state, persist, now, reconcileBatch) {
     for (const e of events) archive(root, e, true, e === first ? binding : undefined);
     if (phase === 'prepared' || phase === 'running') {
       check(events.length === 1 && first.type === 'BackfillRun' && first.details.days === state.batch?.days &&
-        [3, 7, 30].includes(first.details.days) && Date.parse(first.at) === state.gap.lastRun &&
+        validGapDays(first.details.days) && Date.parse(first.at) === state.gap.lastRun &&
         first.id === state.gap.id + '-batch-' + state.gap.lastRun);
       if (phase === 'prepared') await reconcile(draft, true);
       else {

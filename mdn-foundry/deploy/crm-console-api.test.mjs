@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { readDueOutreach } from '../sync/crm-approval-watch.mjs';
 import { resolveDefaultFoundryEngineDir } from '../workshop/solution-package.mjs';
 import { constantTimeTokenEqual, extractBearerToken, mountCrmConsoleRoutes } from './crm-console-api.mjs';
 
@@ -84,8 +85,8 @@ async function startCrmTestServer({ opToken = OP_TOKEN, revToken = REV_TOKEN, pa
     port,
     tokensDoc: {
       tokens: {
-        operator: { token: opToken },
-        'operator-reviewer': { token: revToken },
+        operator: { token: opToken, owner: 'company' },
+        'operator-reviewer': { token: revToken, owner: 'reviewer' },
       },
     },
     express,
@@ -323,9 +324,9 @@ test('判断与采纳版本按审阅人最新快照提交，旧审批参数不�
   assert.ok(h.gatewayCalls.every(call => call.path.endsWith('/inspect_scenario_review')));
 });
 
-const im = { connector: 'feishu_im', operation: 'im_send', payloadJson: '{"chatId":"oc_test","text":"<查收>"}' };
-const task = { connector: 'feishu_task', operation: 'task_create', payloadJson: '{"summary":"人工跟进","description":"微信确认","tasklistKind":"crm"}' };
-const mail = { connector: 'feishu_mail', operation: 'mail_send', payloadJson: '{"to":["test@example.invalid"],"subject":"跟进","body":"正文"}' };
+const im = { status: 'pending_approval', connector: 'feishu_im', operation: 'im_send', payloadJson: '{"chatId":"oc_test","text":"<查收>"}' };
+const task = { status: 'pending_approval', connector: 'feishu_task', operation: 'task_create', payloadJson: '{"summary":"人工跟进","description":"微信确认","tasklistKind":"crm"}' };
+const mail = { status: 'pending_approval', connector: 'feishu_mail', operation: 'mail_send', payloadJson: '{"to":["test@example.invalid"],"subject":"跟进","body":"正文"}' };
 
 async function dispatchFixture(t, live, editedRevision = 4) {
   const { review, request, headers, gatewayResponse, judgment, memory } = decisionFixture();
@@ -335,7 +336,7 @@ async function dispatchFixture(t, live, editedRevision = 4) {
   let updated;
   const h = await startCrmTestServer({ gatewayResponse(path, body) {
     if (path === '/ontology/query' && body.query.type === 'ExternalDispatch') {
-      return { items: [{ ref, revision: updated ? editedRevision : 3, properties: { status: 'pending_approval', ...staged.after, ...updated, ...live } }] };
+      return { items: [{ ref, revision: updated ? editedRevision : 3, properties: { ...staged.after, ...updated, ...live } }] };
     }
     if (body.action === 'UpdateExternalDispatchDraft') updated = body.input;
     return gatewayResponse(path);
@@ -353,14 +354,20 @@ test('非邮件场景仅合入时保留判断，原飞书卡片和独立派发�
     staged.after = props;
     h.gatewayCalls.length = 0;
     assert.equal((await post({ ...request, decision: judgment, decisionPolicy: memory.policy })).status, 200);
-    assert.deepEqual(h.gatewayCalls.map(c => c.path), ['/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review']);
+    assert.deepEqual(h.gatewayCalls.map(c => c.body.action ?? c.path), [
+      '/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review', 'MergeScenarioProposal',
+    ]);
     assert.deepEqual(h.gatewayCalls[1].body.decision, judgment);
+    assert.equal(h.gatewayCalls[1].authHeader, 'Bearer ' + REV_TOKEN);
+    assert.equal(h.gatewayCalls[2].authHeader, 'Bearer ' + OP_TOKEN);
+    assert.deepEqual(h.gatewayCalls[2].body.input, { scenarioId: request.scenarioId, expectedRevision: request.revision });
     for (const scope of [request, { revision: 3 }]) {
       h.gatewayCalls.length = 0;
       assert.equal((await post({ ...scope, dispatchId, mode: 'send' })).status, 200);
       const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
-      assert.deepEqual(actions.map(c => c.body.action), ['ApproveExternalDispatch']);
-      assert.deepEqual(actions[0].body.input.dispatch, staged.ref);
+      assert.deepEqual(actions.map(c => c.body.action), scope.scenarioId
+        ? ['MergeScenarioProposal', 'ApproveExternalDispatch'] : ['ApproveExternalDispatch']);
+      assert.deepEqual(actions.at(-1).body.input.dispatch, staged.ref);
     }
   }
 });
@@ -434,16 +441,74 @@ test('独立邮件编辑只允许批准本次编辑生成的版本，额外的�
   }
 });
 
+test('驳回同一提案的派发时绑定已核对的派发版本', async t => {
+  const { h, post, request, dispatchId } = await dispatchFixture(t);
+  assert.equal((await post({ ...request, dispatchId }, 'reject')).status, 200);
+  const actions = h.gatewayCalls.filter(c => c.path === '/ontology/actions');
+  assert.deepEqual(actions.map(c => [c.body.action, c.body.input.expectedRevision]), [['RejectExternalDispatch', 3]]);
+});
+
+for (const [reason, preview, live] of [
+  ['群聊', im, { payloadJson: '{"chatId":"oc_other","text":"<查收>"}' }],
+  ['消息正文', im, { payloadJson: '{"chatId":"oc_test","text":"未审阅"}' }],
+  ['邮件收件人', mail, { payloadJson: '{"to":["other@example.invalid"],"subject":"跟进","body":"正文"}' }],
+  ['目标摘要', mail, { targetSummary: '另一个客户' }],
+  ['审批状态', mail, { status: 'draft' }],
+]) {
+  test(`合入后${reason}变化时不编辑、批准或驳回派发`, async t => {
+    const { h, staged, request, post, dispatchId } = await dispatchFixture(t, live);
+    staged.after = { ...preview, targetSummary: '原客户' };
+    const send = { ...request, dispatchId, mode: 'send' };
+    if (preview === mail) send.editedPayload = { body: '已审阅修改' };
+    assert.equal((await post(send)).status, 409);
+    assert.equal((await post({ ...request, dispatchId }, 'reject')).status, 409);
+    assert.deepEqual(h.gatewayCalls.filter(c => c.path === '/ontology/actions').map(c => c.body.action),
+      ['MergeScenarioProposal']);
+  });
+}
+
+test('编辑回读的版本匹配但内容不符时不批准派发', async t => {
+  const { h, post, dispatchId } = await dispatchFixture(t, mail);
+  const response = await post({ dispatchId, revision: 3, mode: 'send', editedPayload: { body: '新正文' } });
+  assert.equal(response.status, 409);
+  assert.deepEqual(h.gatewayCalls.filter(c => c.path === '/ontology/actions').map(c => c.body.action),
+    ['UpdateExternalDispatchDraft']);
+});
+
 test('合入后渠道变化时停止，不编辑或批准其他动作', async t => {
   const { h, request, post, dispatchId } = await dispatchFixture(t, mail);
   assert.equal((await post({ ...request, dispatchId, mode: 'send' })).status, 409);
-  assert.deepEqual(h.gatewayCalls.map(c => c.path), [
-    '/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review', '/ontology/query',
+  assert.deepEqual(h.gatewayCalls.map(c => c.body.action ?? c.path), [
+    '/ontology/services/inspect_scenario_review', '/ontology/services/approve_scenario_review', 'MergeScenarioProposal', '/ontology/query',
   ]);
 });
 
-test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预览、合入或驳回', async () => {
+function consoleUi(fixture, document) {
   const html = readFileSync(new URL('./crm-console.html', import.meta.url), 'utf8');
+  const script = html.slice(html.lastIndexOf('<script>') + '<script>'.length, html.lastIndexOf('</script>'));
+  const ui = { fixture, document, location: { hostname: '127.0.0.1' } };
+  runInNewContext(script + '\nSTATE = fixture;', ui);
+  return ui;
+}
+
+test('退出会话后，迟到的旧审批数据不能重新出现在页面', async () => {
+  const root = { innerHTML: '先前的审批记录' };
+  const ui = consoleUi({}, { getElementById: id => id === 'tab-approvals' ? root : {} });
+  let finish;
+  ui.fetch = () => new Promise(resolve => { finish = resolve; });
+  ui.apiPost = async () => ({});
+  ui.fetchAuthStatus = ui.openAuthModal = () => {};
+  ui.renderKpis = ui.renderTracks = ui.renderOutreach = ui.renderDecks = ui.renderMachinery = () => {};
+  ui.toast = message => assert.fail(message);
+  const pending = ui.loadDashboard();
+  await ui.logoutSession();
+  finish(Response.json({ reviewerAuthenticated: true, pendingReviews: [{ id: 'stale' }] }));
+  await pending;
+  assert.match(root.innerHTML, /已退出安全会话/);
+  assert.doesNotMatch(root.innerHTML, /stale|先前的审批记录/);
+});
+
+test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预览、合入或驳回', async () => {
   const root = {};
   const calls = [];
   const review = { step: 'approve_scenario_review' };
@@ -451,14 +516,20 @@ test('网页只为邮件渲染和提交邮件字段，IM 与人工待办可预�
   const { request } = decisionFixture();
   const rv = { id: request.scenarioId, revision: request.revision, snapshot: request.snapshot };
   const STATE = { reviewerAuthenticated: true, pendingReviews: [rv] };
-  const ui = runInNewContext(html.slice(html.indexOf('function esc('), html.indexOf('function toast(')) +
-    html.slice(html.indexOf('function judgmentFields('), html.indexOf('async function closeDecision(')) +
-    '({renderApprovals, approveScenario, rejectScenario, approveStandaloneDispatch, rejectStandaloneDispatch})', {
-      STATE,
-      document: { getElementById: id => id === 'tab-approvals' ? root : { value: id === 'sc-conn-0' ? 'feishu_mail' : '编辑' } },
-      apiPost(route, body) { calls.push(JSON.parse(JSON.stringify(body))); return result; },
-      toast(text) { message = text; }, loadDashboard() {},
-    });
+  const ui = consoleUi(STATE, {
+    getElementById: id => id === 'tab-approvals' ? root : { value: id === 'sc-conn-0' ? 'feishu_mail' : '编辑' },
+  });
+  ui.apiPost = (route, body) => { calls.push(JSON.parse(JSON.stringify(body))); return result; };
+  ui.toast = text => { message = text; };
+  ui.loadDashboard = () => {};
+  rv.objects = [{ type: 'CommunicationIntake', properties: { triageState: 'archived_noise' } }];
+  rv.decisionMemory = decisionFixture().memory;
+  ui.renderApprovals();
+  assert.match(root.innerHTML, /采纳建议（归档为噪音）/);
+  assert.match(root.innerHTML, /核对上一轮证据/);
+  assert.doesNotMatch(root.innerHTML, /<option value="2">/);
+  delete rv.objects;
+  delete rv.decisionMemory;
   for (const properties of [im, task, mail]) {
     rv.stagedDispatch = { id: 'ext-test', properties, parsedPayload: JSON.parse(properties.payloadJson) };
     ui.renderApprovals();
@@ -775,4 +846,82 @@ test('Internal approval card callback forwards bound expectedWorkItemId, message
   assert.equal(h.gatewayCalls.filter(c => c.path.endsWith('read_object')).length, 1);
   assert.equal(patched.length, 1);
   assert.equal(JSON.parse(patched[0].args[patched[0].args.indexOf('--params') + 1]).message_id, acceptance.messageId);
+});
+
+test('审批值班仅展示双身份本次可见且仍待跟进的线程，支持后续页、去重和旧快照', async t => {
+  const thread = (id, replyState = 'follow_up_due') => ({ ref: { type: 'OutreachThread', id }, properties: { replyState } });
+  const h = await startCrmTestServer({ gatewayResponse: (path, body) => {
+    if (body.query?.type !== 'OutreachThread') return { items: [] };
+    return body.query.cursor
+      ? { items: [thread('old', 'closed'), thread('current'), thread('new')] }
+      : { items: [thread('old', 'closed'), thread('current')], nextCursor: 'next' };
+  } });
+  t.after(() => h.close());
+  const dir = join(h.homeDir, 'state');
+  mkdirSync(dir);
+  const save = owner => writeFileSync(join(dir, 'crm-approval-watch.json'), JSON.stringify({
+    checkedAt: new Date(), counts: {}, records: {},
+    outreach: { owner, reviewer: 'reviewer', items: ['old', 'hidden', 'current'].map(threadId => ({
+      threadId, runId: 'a', state: 'canceled', secret: 'hidden', dispatched: true, hasDispatch: true, active: false,
+    })) },
+  }));
+  const headers = { Authorization: 'Bearer ' + OP_TOKEN };
+  const load = () => fetch(h.baseUrl + '/api/crm/dashboard', { headers }).then(r => r.json());
+  save('company');
+  assert.equal((await load()).approvalWatch, null);
+  headers['X-Reviewer-Authorization'] = 'Bearer ' + REV_TOKEN;
+  assert.deepEqual((await load()).approvalWatch.outreach, [
+    { threadId: 'current', runId: 'a', state: 'canceled', dispatched: true, hasDispatch: true, active: false },
+    { threadId: 'new', state: 'not_checked' },
+  ]);
+  save('other');
+  assert.equal((await load()).approvalWatch.outreach, null);
+  assert.ok(h.gatewayCalls.every(c => !c.path.includes('/actions')));
+});
+
+test('值班按公司当前投影列出全部待跟进线程，跨发布读取最近提案且不把历史派发当成完成', {
+  skip: !process.env.MDN_TEST_DATABASE_URL,
+}, async t => {
+  const url = new URL(process.env.MDN_TEST_DATABASE_URL);
+  assert.equal(url.hostname, '127.0.0.1');
+  assert.equal(url.password, 'synthetic-only');
+  const { Client } = createRequire(resolve(resolveDefaultFoundryEngineDir(), '../../package.json'))('pg');
+  const db = new Client({ connectionString: url.href });
+  await db.connect();
+  t.after(() => db.end());
+  await db.query(`
+    CREATE TEMP TABLE ontology AS SELECT 'MDNCompany' AS id,'new' AS release;
+    CREATE TEMP TABLE releases AS SELECT 'new' AS digest,'current' AS projection;
+    CREATE TEMP TABLE objects AS SELECT 'current' AS projection,'company' AS owner,'OutreachThread' AS type,
+      't'||i AS id,'{"replyState":"follow_up_due"}'::jsonb AS properties FROM generate_series(1,110) i;
+    INSERT INTO objects VALUES ('current','company','ExternalDispatch','out','{"status":"dispatched"}'),
+      ('current','company','ExternalDispatch','draft','{"status":"draft"}'),
+      ('current','company','OutreachThread','done','{"replyState":"closed"}'),
+      ('old','company','OutreachThread','old','{"replyState":"follow_up_due"}'),
+      ('current','other','OutreachThread','other','{"replyState":"follow_up_due"}');
+    CREATE TEMP TABLE links AS SELECT 'current' AS projection,'company' AS owner,'ExternalDispatchOutreachThread' AS type,
+      'ExternalDispatch' AS from_type,'OutreachThread' AS to_type, null::text AS from_owner,null::text AS to_owner,
+      d AS from_id,'t1' AS to_id FROM (VALUES ('out'),('draft')) v(d);
+    INSERT INTO links SELECT projection,owner,type,from_type,to_type,'other',null,'out','t2' FROM links LIMIT 1;
+    CREATE TEMP TABLE workflows AS SELECT 'flow' AS id,'MDNCompany' AS ontology,'company' AS owner,
+      'OutreachFollowUpProposalWorkflow' AS name;
+    CREATE TEMP TABLE workflow_runs AS SELECT id,'flow' AS workflow_id,owner,ontology,created AS created_at,
+      jsonb_build_object('type','OutreachThread','id',thread) AS object_ref,state,'{}'::jsonb AS body,
+      'old' AS release, null::text AS rule_id FROM (VALUES
+       ('1','company','MDNCompany',1,'t1','expired'),('2','company','MDNCompany',2,'t1','canceled'),
+       ('3','other','MDNCompany',3,'t1','completed'),('4','company','PersonalLife',4,'t1','completed'),
+       ('5','company','MDNCompany',5,'t2','waiting-approval'),('6','company','MDNCompany',6,'t2','expired'),
+       ('7','company','MDNCompany',7,'t110','waiting-proposal')) x(id,owner,ontology,created,thread,state);
+    BEGIN READ ONLY;
+  `);
+  const rows = await readDueOutreach({ schema: 'pg_temp', query: db.query.bind(db) }, 'company');
+  assert.equal(rows.length, 110);
+  assert.deepEqual(rows.find(r => r.threadId === 't1'), {
+    threadId: 't1', runId: '2', state: 'canceled', active: false, hasDispatch: true, dispatched: true,
+  });
+  assert.deepEqual(rows.find(r => r.threadId === 't2'), {
+    threadId: 't2', runId: '6', state: 'expired', active: true, hasDispatch: false, dispatched: false,
+  });
+  assert.equal(rows.find(r => r.threadId === 't110').state, 'waiting-proposal');
+  assert.equal(rows.filter(r => r.state === 'missing').length, 107);
 });
