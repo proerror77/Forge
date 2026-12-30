@@ -56,6 +56,7 @@ const HEAVY_READS = new Set([
   'query_ontology', 'evaluate_ontology', 'query_ontology_sql', 'ontology_semantic_search',
   'ontology_follow_links', 'ontology_evaluate_set', 'ontology_aggregate_set',
 ]);
+const ONTOLOGY_WRITES = new Set(['apply_ontology_action', 'ontology_execute_interface_action', 'create_scenario']);
 const READ_CONCURRENCY = 2;
 const READ_PER_CLIENT = 12;
 const POINT_CONCURRENCY = 8;
@@ -164,20 +165,24 @@ export class GatewayAuthzError extends Error {
   }
 }
 
-const SERVER_INSTRUCTIONS = [
-  'Palantir Ontology MCP (OMCP) Gateway for MDN (`MDNCompany` + `PersonalLife`).',
-  'Architecture: Business-consumption OMCP only — strongly-typed domain Query Function tools, strongly-typed governed Action Type tools, and App-Scoped Object Read tools.',
-  'Effective Permission Model: Caller Permission ∩ App Scope ∩ Upstream Authorization (fail-closed, non-escalating).',
-  'Namespaces (separate PostgreSQL schemas & Foundry gateways; call `mdn_ontology_overview` for live versions):',
-  '- `company_*`: MDNCompany (organizations, people, opportunities, outreach threads, sales collateral, projects, commitments, deliverables, milestones, decisions, company schedules, external dispatches, scenarios).',
-  '- `personal_*`: PersonalLife (people, multi-context relationships, preferences, matters, interactions, decisions, evidence, bidirectional commitments, tasks, events, subscriptions, media watch).',
-  'Call `mdn_whoami` to verify caller identity (`clientId`, `role`, `ontologies`) or `mdn_ontology_overview` to inspect authorized ObjectTypes and compiled Query/Action tools.',
-  'Prefer dedicated typed Query tools (e.g. `company_GetExecutiveOverview`, `personal_GetPersonalDailyBriefing`) and typed Action tools (e.g. `personal_ScheduleEvent`, `company_UpdateOpportunityDetails`) directly.',
-  'For counts, joins, grouping or trends across App-approved ObjectTypes, operators can run read-only Ontology SQL with `company_sql_query` / `personal_sql_query` (one ontology per query; quote type and property names with double quotes, e.g. SELECT "stage", count(*) FROM "Opportunity" GROUP BY "stage").',
-  'To find records by meaning rather than exact values, operators can call `company_semantic_search` / `personal_semantic_search` (offered for each ontology with approved semantic indexes; see `mdn_ontology_overview`).',
-  'In Proposal Editor (`reviewer`) mode, create a Scenario first (`company_create_scenario` / `personal_create_scenario`), pass `_scenarioId` on business Actions to stage edits, then submit via `SubmitScenarioReview` / `SubmitScenarioReviewForMerge`. To escalate or hand off a task to Sonic\'s local Hermes PA, call `mdn_handoff_to_hermes_pa`.',
-  'Strict isolation rule: NEVER write or leak private PersonalLife facts into MDNCompany records.',
-].join('\n');
+// 不在初始化说明里硬编码其他域或调用方已被禁用的工具。
+function ontologyInstructions(principal, visible, catalog) {
+  const names = new Set(visible.map(tool => tool.name));
+  const domains = principal.ontologies.map(key => {
+    const { id, version, prefix } = catalog.catalogMeta[key];
+    return `${prefix}* ${id} ${version}`;
+  });
+  return [
+    `MDN Ontology MCP. Authorized namespaces: ${domains.join(', ') || 'none'}.`,
+    names.has('mdn_ontology_overview')
+      ? 'Start each task with mdn_ontology_overview for its namespace. Check the active definition, object and interface attributes, named link paths and permitted actions before choosing a tool.'
+      : 'Start each task by inspecting tools/list and the object bindings of the permitted tools.',
+    'Read the current target and relevant linked facts before an action. Never guess a path or act on missing evidence. Refresh discovery after a definition change.',
+    'Use only tools listed for this caller. Keep facts isolated between namespaces.',
+    principal.role === 'reviewer' && !principal.allowLiveActions
+      ? 'Stage business edits in the assigned Scenario with _scenarioId and submit for independent review.' : '',
+  ].filter(Boolean).join('\n');
+}
 
 export function redactSecrets(value, depth = 0) {
   if (depth > 6) return '[TRUNCATED]';
@@ -435,6 +440,7 @@ function linkNavigations(linkTypes) {
         // The catalog advertises the outgoing end of a self-link. Its inverse
         // is available explicitly by relationship name.
         apiName: forward || source.type !== target.type ? link.apiName : null,
+        link: link.apiName,
         end: source.name,
         targetType: target.type,
         forward,
@@ -1942,13 +1948,13 @@ export function createGatewayServer(options = {}) {
     }
   }
 
-  function recheckRead(up, principal, ctx, binding) {
-    if (ctx.request.response.destroyed) throw new Error('Client disconnected');
-    ctx.request.reauthorize();
-    if ((ctx.queued || ctx.linkDeadline) &&
+  function recheckDispatch(up, principal, ctx, binding, write = false) {
+    if (ctx.request?.response.destroyed) throw new Error('Client disconnected');
+    ctx.request?.reauthorize();
+    if ((write || ctx.queued || ctx.linkDeadline) &&
         (getCompiledCatalog().routes.get(ctx.tool) !== ctx.route ||
          !isDeepStrictEqual(getUpstreamToken(up, principal), binding))) {
-      throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Read authorization changed');
+      throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Tool authorization changed');
     }
   }
 
@@ -2132,11 +2138,22 @@ export function createGatewayServer(options = {}) {
       if (params.name === 'ontology_read_object' && auditCtx?.linkDeadline) {
         // Probe only after admission, before the object read. A cached or in-flight probe
         // could belong to a different release window.
-        if (request && auditCtx.queued) recheckRead(up, principal, auditCtx, binding);
+        if (request && auditCtx.queued) recheckDispatch(up, principal, auditCtx, binding);
         auditCtx.linkBinding = binding;
         auditCtx.linkStart = await probeUpstreamHealth(up, auditCtx.linkDeadline);
       }
-      if (queue && request) recheckRead(up, principal, auditCtx, binding);
+      if (queue && request) recheckDispatch(up, principal, auditCtx, binding);
+      if (ONTOLOGY_WRITES.has(params.name)) {
+        // 单独检查本次写入，不能复用发现阶段的缓存或更早开始的探针。
+        const health = await probeUpstreamHealth(up, request?.deadline);
+        recheckDispatch(up, principal, auditCtx, binding, true);
+        const digest = auditCtx.route.definitionDigest;
+        if (!health.ok || typeof digest !== 'string' || !digest.trim() || health.definitionDigest !== digest) {
+          invalidateUpstreamHealth(up.key);
+          throw new GatewayAuthzError(503, 'ONTOLOGY_DEFINITION_UNAVAILABLE',
+            'Cannot verify the active Ontology definition. Refresh discovery before acting.');
+        }
+      }
       const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method, params });
       const now = performance.now();
       const timeoutMs = deadline ? Math.ceil(deadline - now) : config.upstreamTimeoutMs;
@@ -2444,19 +2461,19 @@ export function createGatewayServer(options = {}) {
     tools.push({
       name: 'mdn_ontology_overview',
       description:
-        'Inspect the Palantir OMCP App Scope catalog for your authorized ontologies (`MDNCompany` and/or `PersonalLife`): caller identity, live health, active release IDs, allowed ObjectTypes with key properties & outgoing Links, and compiled typed Query & Action tools.',
+        'Start here before acting. Inspect authorized object and interface attributes, named directional paths, action bindings and the active release for the task namespace.',
       inputSchema: {
         type: 'object',
         properties: {
           ontology: {
             type: 'string',
             enum: ['all', 'company', 'personal'],
-            description: 'Filter overview to "company", "personal", or "all" (default).',
+            description: 'Select one authorized namespace or all (default).',
           },
           includePropertyDetails: {
             type: 'boolean',
             description:
-              'Include property names and link names for each allowed ObjectType (default true).',
+              'Include attributes, directional link paths and interface mappings for each allowed ObjectType (default true).',
           },
         },
         additionalProperties: false,
@@ -2677,7 +2694,8 @@ export function createGatewayServer(options = {}) {
           implementersByInterface.get(ifaceName).push(o.apiName);
         }
       }
-      const interfaceNames = (doc.interfaceTypes ?? []).map(i => i.apiName ?? i.name).filter(Boolean);
+      const interfaceMap = new Map((doc.interfaceTypes ?? []).map(i => [i.apiName ?? i.name, i]));
+      const interfaceNames = [...interfaceMap.keys()].filter(Boolean);
       // Scenario metadata is not queryable through Ontology SQL; leave it out of the SQL tables offered.
       const scenarioMetadataTypes = new Set(implementersByInterface.get('Scenario') ?? []);
       const allowedInterfaceSet = new Set(
@@ -2993,9 +3011,14 @@ export function createGatewayServer(options = {}) {
         const backingFn = functionMap.get(act.function ?? act.apiName);
         const rawParams = act.parameters ?? backingFn?.parameters;
         const toolName = `${scope.prefix}${act.apiName}`;
+        const bindings = Object.fromEntries(Object.entries({ ...act.objectParameters, ...act.objectListParameters })
+          .filter(([, type]) => allowedObjectSet.has(type) || allowedInterfaceSet.has(type)));
+        const targets = Object.entries(bindings).map(([param, type]) => `${param} → ${type}`);
+        if (allowedObjectSet.has(act.result?.type)) targets.push(`result → ${act.result.type}`);
         const tool = {
           name: toolName,
-          description: `[${scope.label} · Action] ${act.description ?? `Apply governed ${scope.id} action ${act.apiName}.`}`,
+          description: `[${scope.label} · Action] ${act.description ?? `Apply governed ${scope.id} action ${act.apiName}.`}` +
+            (targets.length ? ` Verify bindings before acting (${targets.join(', ')}).` : ''),
           inputSchema: compileActionInputSchema(rawParams),
           annotations: {
             readOnlyHint: false,
@@ -3014,6 +3037,7 @@ export function createGatewayServer(options = {}) {
           kind: 'action',
           ontKey,
           actionName: act.apiName,
+          definitionDigest: ontRaw.digest,
           rawParams,
           reviewerTool,
         });
@@ -3021,6 +3045,7 @@ export function createGatewayServer(options = {}) {
           tool: toolName,
           apiName: act.apiName,
           description: act.description ?? '',
+          bindings,
         });
       }
 
@@ -3049,7 +3074,7 @@ export function createGatewayServer(options = {}) {
         },
         annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       });
-      routes.set(createScenarioName, { kind: 'scenario_op', ontKey, upstreamTool: 'create_scenario' });
+      routes.set(createScenarioName, { kind: 'scenario_op', ontKey, upstreamTool: 'create_scenario', definitionDigest: ontRaw.digest });
 
       const listScenariosName = `${scope.prefix}list_scenarios`;
       tools.push({
@@ -3253,6 +3278,7 @@ export function createGatewayServer(options = {}) {
         routes.set(executeInterfaceActionName, {
           kind: 'execute_interface_action',
           ...objectSetScopeRoute,
+          definitionDigest: ontRaw.digest,
           interfaceActionMap,
           allowedPairs: allowedInterfaceActions.map(x => `${x.interface}.${x.action}`),
           reviewerTool: reviewerIfaceTool,
@@ -3267,13 +3293,28 @@ export function createGatewayServer(options = {}) {
         prefix: scope.prefix,
         allowedObjectTypes: allowedObjectTypes.map(name => {
           const obj = objectMap.get(name);
+          const properties = Object.keys(obj.properties ?? {}).filter(key => obj.properties[key]?.renderHints?.visibility !== 'hidden');
+          const paths = (linksBySource.get(name) ?? []).filter(l => allowedObjectSet.has(l.targetType))
+            .map(({ link, end, targetType, forward }) => ({ link, end, targetType, direction: forward ? 'out' : 'in' }));
+          // 单个可见实现的映射不代表有权查询该接口的所有实现。
+          const interfaces = Object.create(null);
+          for (const [iface, mapping] of Object.entries(obj.interfaces ?? {})) {
+            const def = interfaceMap.get(iface);
+            if (!def || def.renderHints?.visibility === 'hidden') continue;
+            interfaces[iface] = {
+              properties: Object.fromEntries(Object.entries(mapping.properties ?? {})
+                .filter(([key, field]) => Object.hasOwn(def.properties ?? {}, key) && properties.includes(field))),
+              links: Object.fromEntries(Object.entries(mapping.links ?? {})
+                .filter(([key, end]) => Object.hasOwn(def.links ?? {}, key) && paths.some(path => path.end === end))),
+              actions: Object.fromEntries(Object.entries(mapping.actions ?? {})
+                .filter(([key, value]) => Object.hasOwn(def.actions ?? {}, key) && actionMap.has(value.action))
+                .map(([key, value]) => [key, scope.prefix + value.action])),
+            };
+          }
           return {
-            apiName: name,
-            description: obj?.description ?? '',
-            properties: Object.keys(obj?.properties ?? {}),
-            outgoingLinks: (linksBySource.get(name) ?? [])
-              .filter(l => l.forward && allowedObjectSet.has(l.targetType))
-              .map(l => l.apiName),
+            apiName: name, description: obj.description ?? '', properties,
+            outgoingLinks: paths.filter(path => path.direction === 'out').map(path => path.link),
+            paths, interfaces,
           };
         }),
         queryTools: compiledQueries,
@@ -3594,15 +3635,23 @@ export function createGatewayServer(options = {}) {
         const ontologies = {};
         for (const k of keys) {
           const m = catalog.catalogMeta[k];
+          const canNavigate = visibleToolSet.has(m.prefix + 'get_object') || visibleToolSet.has(m.sqlTool);
+          const canReadObjects = canNavigate || visibleToolSet.has(m.prefix + 'query_objects');
           ontologies[k] = {
             id: m.id,
             version: m.version,
             label: m.label,
             namespacePrefix: m.prefix,
             health: healthByKey[k],
-            objectTypes: includeProps
-              ? m.allowedObjectTypes
-              : m.allowedObjectTypes.map(o => ({ apiName: o.apiName, description: o.description })),
+            definitionDigest: m.digest,
+            objectTypes: !canReadObjects ? [] : m.allowedObjectTypes.map(o => {
+              if (!includeProps) return { apiName: o.apiName, description: o.description };
+              const interfaces = Object.fromEntries(Object.entries(o.interfaces).map(([key, mapping]) => [
+                key, { ...mapping, links: canNavigate ? mapping.links : {}, actions: Object.fromEntries(Object.entries(mapping.actions)
+                  .filter(([, tool]) => visibleToolSet.has(tool))) },
+              ]));
+              return { ...o, interfaces, ...(!canNavigate && { paths: [], outgoingLinks: [] }) };
+            }),
             queryTools: m.queryTools
               .filter(qt => visibleToolSet.has(qt.tool))
               .map(({ tool, apiName, description }) => ({ tool, apiName, description })),
@@ -4546,6 +4595,7 @@ export function createGatewayServer(options = {}) {
     try {
       switch (msg.method) {
         case 'initialize': {
+          const catalog = getCompiledCatalog();
           const reqVer = msg.params?.protocolVersion;
           const supported = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
           return {
@@ -4555,7 +4605,7 @@ export function createGatewayServer(options = {}) {
               protocolVersion: supported.has(reqVer) ? reqVer : '2025-03-26',
               capabilities: { tools: { listChanged: true } },
               serverInfo: { name: 'mdn', version: '2.0.0' },
-              instructions: SERVER_INSTRUCTIONS,
+              instructions: ontologyInstructions(principal, getToolsForPrincipal(principal, catalog), catalog),
             },
           };
         }
@@ -4798,7 +4848,7 @@ export function createGatewayServer(options = {}) {
         reauthorize() {
           const current = inspectAuth(req, { requiredMode: routeMode });
           if (current.status !== 'authenticated' || !isDeepStrictEqual(current.principal, principal)) {
-            throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Read authorization changed');
+            throw new GatewayAuthzError(403, 'FORBIDDEN_TOOL', 'Tool authorization changed');
           }
         },
       };
