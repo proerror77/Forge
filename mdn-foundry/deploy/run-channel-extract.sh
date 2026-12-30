@@ -8,8 +8,7 @@
 #          for Foundry native D1 DataConnections / Pipelines (WeChat, Gmail, 1:1 Feishu fallback & CRM master data)
 #          + refreshes `unified-channel-cache.json` for PersonalLife.
 #       2. Cross-ontology PersonalLife -> MDNCompany commitment bridge, silence check & Feishu approval cards.
-#   - Every 3 hours (throttled via `~/.mdn-company/state/last-3h-sync.ts`, written ONLY after aux extract succeeds):
-#       3. Auxiliary pipeline extraction (`extract-aux-pipeline-inputs.mjs`) + pre-meeting brief generation.
+#       3. Auxiliary pipeline extraction (`extract-aux-pipeline-inputs.mjs`) + 6h receipt refresh (`verify-aux-receipts.mjs`).
 set -euo pipefail
 
 export HOME="${HOME:?HOME must be set}"
@@ -44,6 +43,13 @@ done
 PATH="$NEW_PATH"
 export PATH
 
+# 仅在命中本机原装 npm 入口时，让只读采集直接调用同包的可执行文件。
+lark_package="$HOME/.local/lib/node_modules/@larksuite/cli"
+if [[ -z "${MDN_LARK_CLI_PATH:-}" && "$(command -v lark-cli || true)" -ef "$lark_package/scripts/run.js" &&
+      -f "$lark_package/bin/lark-cli" && -x "$lark_package/bin/lark-cli" ]]; then
+  export MDN_LARK_CLI_PATH="$lark_package/bin/lark-cli"
+fi
+
 NODE_BIN="${NODE_BIN:-$HOME/.hermes/node/bin/node}"
 if [[ ! -x "$NODE_BIN" ]]; then
   NODE_BIN="$(command -v node)"
@@ -52,6 +58,27 @@ fi
 STEP_FAILURES=()
 STEP_STATUS_LOG="$MDN_COMPANY_HOME/state/channel-extract-last-run.json"
 mkdir -p "$MDN_COMPANY_HOME/state"
+
+# Non-blocking single-instance kernel flock (in-place exec preserves launchd PID).
+LOCK_FILE="$MDN_COMPANY_HOME/state/channel-extract.flock"
+PYTHON3_BIN="$(command -v python3 || true)"
+if [[ -n "$PYTHON3_BIN" && "${MDN_CHANNEL_EXTRACT_FLOCK:-}" != "$LOCK_FILE" ]]; then
+  export MDN_CHANNEL_EXTRACT_FLOCK="$LOCK_FILE"
+  exec "$PYTHON3_BIN" -c '
+import datetime, errno, fcntl, json, os, sys
+lock_path, prog = sys.argv[1], sys.argv[2]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError as e:
+    if e.errno in (errno.EACCES, errno.EAGAIN):
+        sys.stderr.write(json.dumps({"event": "channel_extract_skipped_already_running", "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}) + "\n")
+        sys.exit(0)
+    raise
+os.set_inheritable(fd, True)
+os.execv("/bin/bash", ["/bin/bash", prog, *sys.argv[3:]])
+' "$LOCK_FILE" "$0" "$@"
+fi
 
 write_failure_summary() {
   local FINISHED_AT FAILED_CSV
@@ -91,6 +118,10 @@ if [[ -f "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" ]]; th
   run_step "extract_feishu_task_completions" \
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" --task-completions-only || true
 fi
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/verify-company-input.mjs" ]]; then
+  run_step "verify_feishu_task_completion_receipt" \
+    "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/verify-company-input.mjs" tasks --publish || true
+fi
 
 # 1. Read-only multi-channel + CRM CSV export for Foundry native D1 DataConnections (required step)
 PERSONAL_ROUTE_MARKER="$MDN_COMPANY_HOME/state/shared-personal-action-enabled-since"
@@ -123,9 +154,12 @@ if [[ -f "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mj
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/bridge-personal-business-commitments.mjs" --apply || true
 fi
 
-# 2b. Bidirectional MDNCompany Feishu Task Sync (CRM/业务运营 tasklists <-> WorkItem + governed completion)
+# 2b. Company Feishu Tasklist ingestion & outbound governed completion outbox:
+#     Disable Input A inbound completion here (`MDN_FEISHU_TASK_PILOT_WORK_ITEMS=disabled`)
+#     because Foundry D1 Pipeline (step 0) is the sole authoritative inbound completion owner.
 if [[ -f "$MDN_COMPANY_HOME/runtime/sync/sync-feishu-tasks.mjs" ]]; then
   run_step "sync_feishu_tasks" \
+    env MDN_FEISHU_TASK_PILOT_WORK_ITEMS=disabled \
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/sync-feishu-tasks.mjs" --apply || true
 fi
 
@@ -147,33 +181,58 @@ if [[ -f "$MDN_COMPANY_HOME/runtime/sync/dispatch-machinery-to-hermes.mjs" ]]; t
     "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/dispatch-machinery-to-hermes.mjs" --apply || true
 fi
 
-# 5. Consolidated 3-hour read-only auxiliary extractor for Foundry D1 Pipelines
+# 5. High-frequency (every 10-min cycle) read-only auxiliary extractor for Foundry D1 Pipelines
 #    Write `last-3h-sync.ts` ONLY when `extract-aux-pipeline-inputs.mjs` succeeds!
 STAMP_FILE="$MDN_COMPANY_HOME/state/last-3h-sync.ts"
+BRIEF_STAMP_FILE="$MDN_COMPANY_HOME/state/last-pre-meeting-brief.ts"
+MINUTES_BACKFILL_STAMP_FILE="$MDN_COMPANY_HOME/state/last-minutes-full-backfill.ts"
 NOW_EPOCH="$(date +%s)"
-LAST_EPOCH=0
-if [[ -f "$STAMP_FILE" ]]; then
-  LAST_EPOCH="$(cat "$STAMP_FILE" 2>/dev/null || echo 0)"
+AUX_OK=1
+if [[ -f "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" ]]; then
+  if ! run_step "extract_aux_pipeline_inputs" \
+    env MDN_FEISHU_TASK_PILOT_WORK_ITEMS=disabled \
+    "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs"; then
+    AUX_OK=0
+  elif [[ -f "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs" || -e "$MDN_COMPANY_HOME/pipeline-receipts/signer/bindings.json" ]]; then
+    # 核验失败纳入本次汇总，不改变已成功的辅助采集节流或阻断后续工作。
+    # 若因新登记组织匹配到 14 天以前的历史妙记导致 minutes:SNAPSHOT_MISMATCH，按 6h 冷却（21600s）执行一次全量妙记回填后复核。
+    verify_aux_with_minutes_backfill() {
+      local out rc=0 last_backfill=0
+      out="$("$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs")" || rc=$?
+      printf '%s\n' "$out"
+      if (( rc != 0 )) && [[ "$out" == *'"minutes":"SNAPSHOT_MISMATCH"'* ]]; then
+        if [[ -f "$MINUTES_BACKFILL_STAMP_FILE" ]]; then
+          last_backfill="$(cat "$MINUTES_BACKFILL_STAMP_FILE" 2>/dev/null || echo 0)"
+        fi
+        if (( NOW_EPOCH - last_backfill >= 21600 )); then
+          printf '%s\n' "$NOW_EPOCH" > "$MINUTES_BACKFILL_STAMP_FILE"
+          if env MDN_FEISHU_TASK_PILOT_WORK_ITEMS=disabled \
+            "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" --minutes-only --full-minutes; then
+            rc=0
+            out="$("$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs")" || rc=$?
+            printf '%s\n' "$out"
+          fi
+        fi
+      fi
+      return "$rc"
+    }
+    run_step "verify_aux_receipts" verify_aux_with_minutes_backfill || true
+  fi
 fi
-if (( NOW_EPOCH - LAST_EPOCH >= 10800 )); then
-  AUX_OK=1
-  if [[ -f "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs" ]]; then
-    if ! run_step "extract_aux_pipeline_inputs" \
-      "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/extract-aux-pipeline-inputs.mjs"; then
-      AUX_OK=0
-    elif [[ -f "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs" || -e "$MDN_COMPANY_HOME/pipeline-receipts/signer/bindings.json" ]]; then
-      # 核验失败纳入本次汇总，不改变已成功的辅助采集节流或阻断后续工作。
-      run_step "verify_aux_receipts" \
-        "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/verify-aux-receipts.mjs" || true
-    fi
-  fi
-  if (( AUX_OK == 1 )); then
-    mkdir -p "$(dirname "$STAMP_FILE")"
-    printf '%s\n' "$NOW_EPOCH" > "$STAMP_FILE"
-  fi
+if (( AUX_OK == 1 )); then
+  mkdir -p "$(dirname "$STAMP_FILE")"
+  printf '%s\n' "$NOW_EPOCH" > "$STAMP_FILE"
+fi
+LAST_BRIEF_EPOCH=0
+if [[ -f "$BRIEF_STAMP_FILE" ]]; then
+  LAST_BRIEF_EPOCH="$(cat "$BRIEF_STAMP_FILE" 2>/dev/null || echo 0)"
+fi
+if (( NOW_EPOCH - LAST_BRIEF_EPOCH >= 1800 )); then
   if [[ -f "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" ]]; then
-    run_step "run_pre_meeting_brief" \
-      "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" --apply || true
+    if run_step "run_pre_meeting_brief" \
+      "$NODE_BIN" "$MDN_COMPANY_HOME/runtime/sync/run-pre-meeting-brief.mjs" --apply; then
+      printf '%s\n' "$NOW_EPOCH" > "$BRIEF_STAMP_FILE"
+    fi
   fi
 fi
 

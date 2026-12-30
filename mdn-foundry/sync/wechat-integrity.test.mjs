@@ -135,7 +135,7 @@ test('旧队列、缺少来源、窗口滚过、覆盖不明、过期及冲突�
     else if (issue === 'coverage') f.batch = { coverage: { gap: false } };
     else if (issue === 'outsideWindow') f.batch = { outsideWindow: 1 };
     else if (issue === 'archiveSkipped') f.batch = { archiveSkipped: true };
-    const report = await f.tick(issue === 'rolled' ? 31 * 24 * 60 : 30);
+    const report = await f.tick(issue === 'rolled' ? 91 * 24 * 60 : 30);
     assert.equal(report.status, 'open', issue);
   }
 });

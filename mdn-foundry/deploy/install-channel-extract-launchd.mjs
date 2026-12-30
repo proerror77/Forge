@@ -40,10 +40,23 @@ const TEMPLATE_PATH = join(SCRIPT_DIR, `${CHANNEL_EXTRACT_LABEL}.plist.template`
 const RUNNER_SRC = join(SCRIPT_DIR, 'run-channel-extract.sh');
 const SYNC_DIR = resolve(SCRIPT_DIR, '../sync');
 
+const LIB_DIR = join(SCRIPT_DIR, 'lib');
+
+const RUNTIME_LIB_FILES = Object.freeze([
+  { name: 'atomic-store.mjs', mode: 0o600 },
+  { name: 'contact-routing-vault.mjs', mode: 0o600 },
+]);
+
 const RUNTIME_SYNC_FILES = Object.freeze([
   { name: 'comm-archive-suppression.mjs', mode: 0o600 },
+  { name: 'collector-receipt.mjs', mode: 0o600 },
   { name: 'foundry-pipeline-trigger.mjs', mode: 0o600 },
   { name: 'extract-pipeline-inputs.mjs', mode: 0o600 },
+  { name: 'extract-aux-pipeline-inputs.mjs', mode: 0o600 },
+  { name: 'extract-seo-geo-inputs.mjs', mode: 0o600 },
+  { name: 'schedule-identity.mjs', mode: 0o644 },
+  { name: 'verify-company-input.mjs', mode: 0o600 },
+  { name: 'verify-aux-receipts.mjs', mode: 0o600 },
   { name: 'collect-comm-intake.mjs', mode: 0o700 },
   { name: 'crm-approval-watch.mjs', mode: 0o700 },
   { name: 'wechat-fts-fallback.mjs', mode: 0o644 },
@@ -298,6 +311,8 @@ export function installChannelExtractLaunchd({
     };
   }
 
+  const runtimeLibDir = join(mdnCompanyHome, 'runtime', 'lib');
+  mkdirSync(runtimeLibDir, { recursive: true, mode: 0o700 });
   mkdirSync(runtimeSyncDir, { recursive: true, mode: 0o700 });
   mkdirSync(logsDir, { recursive: true });
   mkdirSync(dirname(plistPath), { recursive: true });
@@ -315,6 +330,14 @@ export function installChannelExtractLaunchd({
 
   copyFileSync(RUNNER_SRC, runnerDst);
   chmodSync(runnerDst, 0o700);
+  for (const f of RUNTIME_LIB_FILES) {
+    const src = join(LIB_DIR, f.name);
+    const dst = join(runtimeLibDir, f.name);
+    if (existsSync(src)) {
+      copyFileSync(src, dst);
+      chmodSync(dst, f.mode);
+    }
+  }
   for (const f of RUNTIME_SYNC_FILES) {
     const src = join(SYNC_DIR, f.name);
     const dst = join(runtimeSyncDir, f.name);

@@ -101,6 +101,13 @@ const CONNECTIONS = [
     syncMode: 'snapshot',
   },
   {
+    name: 'comm-intake-wechat-csv',
+    kind: 'file_csv',
+    datasource: 'CommIntakeSource',
+    config: { path: join(INPUT_DIR, 'comm_intake_wechat.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+    syncMode: 'snapshot',
+  },
+  {
     name: 'schedule-events-csv',
     kind: 'file_csv',
     datasource: 'ScheduleEventSource',
@@ -284,7 +291,7 @@ const PIPELINES = [
           name: 'intake_channel_valid',
           kind: 'enum_in',
           field: 'channel',
-          values: ['wechat', 'feishu_im', 'feishu_mail', 'gmail'],
+          values: ['feishu_im', 'feishu_mail', 'gmail'],
           onFailure: 'quarantine_row',
         },
         {
@@ -295,7 +302,76 @@ const PIPELINES = [
           onFailure: 'quarantine_row',
         },
         { name: 'intake_confidence_range', kind: 'range', field: 'confidence', min: 0, max: 100, onFailure: 'quarantine_row' },
-        { name: 'intake_non_empty_batch', kind: 'row_count_bounds', minRows: 1, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
+        { name: 'intake_quarantine_guard', kind: 'row_count_bounds', minRows: 0, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
+      ],
+    },
+  },
+  {
+    name: 'comm-intake-wechat-pipeline',
+    version: '1.0.0',
+    targetDatasource: 'CommIntakeSource',
+    scheduleIntervalSeconds: 600,
+    definition: {
+      fullSyncBehavior: 'upsert',
+      primaryInput: 'comm_wechat',
+      inputs: [{ alias: 'comm_wechat', connectionName: 'comm-intake-wechat-csv' }],
+      steps: [
+        {
+          id: 'norm_scalars',
+          kind: 'normalize',
+          rules: [
+            { field: 'id', trim: true, unicodeNfc: true },
+            { field: 'channel', trim: true, lowercase: true },
+            { field: 'triageState', trim: true, lowercase: true },
+            { field: 'relationshipClass', trim: true, lowercase: true },
+            { field: 'sellerSide', parseBoolean: true },
+            { field: 'actionableSales', parseBoolean: true },
+            { field: 'confidence', parseNumber: true },
+          ],
+        },
+        {
+          id: 'dedup_intake_id',
+          kind: 'deduplicate',
+          keys: ['id'],
+          orderBy: { field: 'occurredAt', direction: 'desc' },
+          onDuplicate: 'merge_into_winner',
+          reason: 'duplicate_comm_intake_id',
+        },
+        {
+          id: 'clean_typed_fields',
+          kind: 'wasm_row_transform',
+          functionName: 'NormalizePipelineRow',
+          outputFields: [
+            'id', 'name', 'channel', 'triageState', 'relationshipClass',
+            'sellerSide', 'actionableSales', 'confidence', 'projectKey',
+            'peerLabel', 'peerFingerprint', 'topicSummary', 'classifierMode',
+            'dataScope', 'proposedNextAction', 'targetOpportunityRevision', 'triageReason',
+            'direction', 'threadRef', 'lastOutboundAt', 'lastInboundAt',
+            'replyState', 'collateralIntent',
+            'ownerPersonId', 'matchedOrganizationId', 'matchedOpportunityId',
+            'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
+          ],
+        },
+      ],
+      expectations: [
+        { name: 'intake_pk_unique', kind: 'primary_key', field: 'id', onFailure: 'quarantine_row' },
+        { name: 'intake_name_required', kind: 'not_null', field: 'name', onFailure: 'quarantine_row' },
+        {
+          name: 'intake_channel_valid',
+          kind: 'enum_in',
+          field: 'channel',
+          values: ['wechat'],
+          onFailure: 'quarantine_row',
+        },
+        {
+          name: 'intake_triage_state_valid',
+          kind: 'enum_in',
+          field: 'triageState',
+          values: ['ingested', 'signal_submitted', 'decision_escalated', 'archived_noise'],
+          onFailure: 'quarantine_row',
+        },
+        { name: 'intake_confidence_range', kind: 'range', field: 'confidence', min: 0, max: 100, onFailure: 'quarantine_row' },
+        { name: 'intake_quarantine_guard', kind: 'row_count_bounds', minRows: 0, maxQuarantineRatio: 0.25, onFailure: 'abort_build' },
       ],
     },
   },
@@ -465,8 +541,17 @@ const PIPELINES = [
 
 const calendarTargets = new Set(['ScheduleEventSource', 'MeetingMinutesSource']);
 const calendarOnly = process.argv.includes('--calendar-only');
-const pipelines = calendarOnly ? PIPELINES.filter(item => calendarTargets.has(item.targetDatasource)) : PIPELINES;
-const connections = calendarOnly ? CONNECTIONS.filter(item => calendarTargets.has(item.datasource)) : CONNECTIONS;
+const wechatIntakeOnly = process.argv.includes('--wechat-intake-only');
+const pipelines = calendarOnly
+  ? PIPELINES.filter(item => calendarTargets.has(item.targetDatasource))
+  : wechatIntakeOnly
+    ? PIPELINES.filter(item => item.name === 'comm-intake-wechat-pipeline')
+    : PIPELINES;
+const connections = calendarOnly
+  ? CONNECTIONS.filter(item => calendarTargets.has(item.datasource))
+  : wechatIntakeOnly
+    ? CONNECTIONS.filter(item => item.name === 'comm-intake-wechat-csv')
+    : CONNECTIONS;
 
 async function confirmCalendarIndex(build) {
   if (build.state !== 'succeeded' || build.quarantinedRows) {

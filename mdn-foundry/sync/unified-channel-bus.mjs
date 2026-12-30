@@ -10,7 +10,7 @@
  *      personal/friend threads remain isolated in PersonalLife.
  */
 
-import { chmodSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, closeSync, readFileSync, readlinkSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -95,12 +95,13 @@ function inspectHolder(lockPath, staleMs) {
 export async function withChannelBusLock(ownerLabel, fn, options = {}) {
   const lockPath = options.lockPath || DEFAULT_BUS_LOCK_PATH;
   const staleMs = Number(options.staleMs ?? 600_000);
+  const nonBlocking = Boolean(options.nonBlocking);
   mkdirSync(dirname(lockPath), { recursive: true });
 
   const start = performance.now();
   let timeoutMs = Number(options.timeoutMs ?? 120_000);
   let delayMs = 350;
-  while (performance.now() - start < timeoutMs) {
+  while (nonBlocking || performance.now() - start < timeoutMs) {
     let fd;
     try {
       fd = openSync(lockPath, 'wx', 0o600);
@@ -108,6 +109,9 @@ export async function withChannelBusLock(ownerLabel, fn, options = {}) {
       if (err?.code !== 'EEXIST') throw err;
       const holder = inspectHolder(lockPath, staleMs);
       if (holder?.cleared) continue;
+      if (nonBlocking) {
+        return { acquired: false, holderOwner: holder?.owner ?? 'unknown' };
+      }
       if (options.timeoutMs == null && ownerLabel === 'personal-life-wechat-window') {
         timeoutMs = holder?.owner === 'mdn-company-comm-intake' ? 300_000 : 120_000;
       }
@@ -127,8 +131,10 @@ export async function withChannelBusLock(ownerLabel, fn, options = {}) {
         acquiredAtMs: Date.now(),
       });
       writeFileSync(fd, raw, 'utf8');
+      fsyncSync(fd);
       written = raw;
-      return await fn();
+      const value = await fn();
+      return nonBlocking ? { acquired: true, value } : value;
     } finally {
       try {
         removeIfUnchanged(lockPath, fd, written);
@@ -140,6 +146,10 @@ export async function withChannelBusLock(ownerLabel, fn, options = {}) {
     }
   }
   throw new Error(`Channel bus lock timed out after ${timeoutMs}ms (${lockPath})`);
+}
+
+export async function tryWithChannelBusLock(ownerLabel, fn, options = {}) {
+  return await withChannelBusLock(ownerLabel, fn, { ...options, nonBlocking: true });
 }
 
 // 老缓存只有样本，无法还原未记录的会话数。
@@ -173,8 +183,16 @@ export function withoutWechatPreviews(conv) {
 export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
   const cachePath = options.cachePath || DEFAULT_UNIFIED_CACHE_PATH;
   mkdirSync(dirname(cachePath), { recursive: true });
+  let prevSeq = 0;
+  if (existsSync(cachePath)) {
+    try {
+      const prev = JSON.parse(readFileSync(cachePath, 'utf8'));
+      if (Number.isSafeInteger(prev?.snapshotSeq) && prev.snapshotSeq >= 0) prevSeq = prev.snapshotSeq;
+    } catch {}
+  }
   const payload = {
     version: 1,
+    snapshotSeq: prevSeq + 1,
     generatedAt: snapshot.generatedAt || new Date().toISOString(),
     generatedAtMs: Date.now(),
     windowHours: Number(snapshot.windowHours ?? 48),
@@ -191,13 +209,30 @@ export function writeUnifiedChannelSnapshot(snapshot, options = {}) {
     },
   };
   const tmpPath = `${cachePath}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+  const fd = openSync(tmpPath, 'w', 0o600);
+  try {
+    writeFileSync(fd, JSON.stringify(payload), 'utf8');
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
   try {
     chmodSync(tmpPath, 0o600);
   } catch {
     // ignore
   }
   renameSync(tmpPath, cachePath);
+  let dirFd;
+  try {
+    dirFd = openSync(dirname(cachePath), constants.O_RDONLY | (constants.O_DIRECTORY ?? 0));
+    fsyncSync(dirFd);
+  } catch {
+    // Best-effort parent directory fsync
+  } finally {
+    if (dirFd !== undefined) {
+      try { closeSync(dirFd); } catch {}
+    }
+  }
   const wechatMeta = payload.channelMeta?.wechat;
   const coverage = wechatMeta && summarizeWechatCoverage(wechatMeta);
   return {

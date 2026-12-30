@@ -285,6 +285,9 @@ acceptance: try {
   const runtimePath=join(fixture,'signed-runtime.json');
   const runtimeFiles={
     'runtime/mcp-permissions-matrix.json':'mdn-foundry/pa/mcp-permissions-matrix.json',
+    'runtime/lib/atomic-store.mjs':'mdn-foundry/deploy/lib/atomic-store.mjs',
+    'runtime/lib/contact-routing-vault.mjs':'mdn-foundry/deploy/lib/contact-routing-vault.mjs',
+    'runtime/sync/collector-receipt.mjs':'mdn-foundry/sync/collector-receipt.mjs',
     'runtime/sync/extract-pipeline-inputs.mjs':'mdn-foundry/sync/extract-pipeline-inputs.mjs',
     'omcp/runtime/gateway.mjs':'mdn-mcp/gateway.mjs','omcp/runtime/app-scopes.json':'mdn-mcp/app-scopes.json',
     'omcp/runtime/oauth21.mjs':'mdn-mcp/oauth21.mjs',

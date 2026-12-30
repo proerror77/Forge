@@ -16,6 +16,7 @@ WITH active AS (
 ), eligible AS (
   SELECT * FROM active WHERE created_by = :'actor' AND skip_unchanged AND (
     (ontology = 'MDNCompany' AND pipeline IN (
+      'comm-intake-pipeline', 'comm-intake-wechat-pipeline',
       'crm-organizations-pipeline', 'crm-persons-pipeline', 'feishu-bound-task-completion-pipeline',
       'meeting-minutes-pipeline', 'schedule-events-pipeline', 'sales-assets-pipeline', 'pipe-mdn-site-crawl', 'pipe-mdn-crm-funnel-link'
     )) OR (ontology = 'PersonalLife' AND pipeline = 'personal-subs-billing-evidence-pipeline')
@@ -30,7 +31,7 @@ WITH active AS (
   ) AS bindings
   FROM eligible GROUP BY owner, ontology, created_by, release
   HAVING count(*) = count(DISTINCT pipeline) AND count(*) = count(DISTINCT connection_id)
-    AND count(*) = CASE ontology WHEN 'MDNCompany' THEN 8 ELSE 1 END
+    AND ((ontology = 'MDNCompany' AND count(*) IN (8, 9, 10)) OR (ontology = 'PersonalLife' AND count(*) = 1))
 ), health AS (
   SELECT jsonb_build_object(
     'name', 'freshness-pipe-mdn-intent-cluster-refresh', 'kind', 'freshness',

@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Operation Front</title>
+<meta name="description" content="Operation Front — AI-Native 研发导入与交付体系构建。ManDoNothing 帮助软件企业建立可治理、可规模化的 AI 交付系统。">
+<style>
+/* v4 — follows the ManDoNothing landing page (mandonothing.com, main CSS):
+   near-white cool paper, Helvetica Neue / PingFang SC, weight-500 headings with tight tracking,
+   muted grey copy, 12–24px rounded frames, 1px rules, black pill buttons. v6: monochrome on warm paper (#F7F4EF); white cards, deeper paper panels, black 1px border + black pill = emphasis. */
+:root{
+  --paper:#F7F4EF; --panel:#EDE8DF; --white:#FFFFFF;
+  --ink:#0C0D0E; --ink-2:#2F3133; --muted:#54565A; --rule:#DAD6CE; --rule-mid:#C3BEB5; --rule-strong:#8E8A84;
+  --font:"Helvetica Neue",Helvetica,Arial,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC","Noto Sans SC","Source Han Sans SC",sans-serif;
+  --pad-x:80px;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;background:var(--paper);overflow:hidden}
+body{color:var(--ink);font-family:var(--font);-webkit-font-smoothing:antialiased;user-select:none;font-variant-numeric:tabular-nums}
+
+.stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform-origin:center center;background:var(--paper);overflow:hidden}
+.deck{position:absolute;inset:0}
+
+.slide{position:absolute;inset:0;padding:122px var(--pad-x) 104px;display:flex;flex-direction:column;opacity:0;pointer-events:none;transition:opacity .45s ease}
+.slide.active{opacity:1;pointer-events:all}
+.slide-meta{position:absolute;top:40px;right:var(--pad-x);height:48px;display:flex;align-items:center;font-size:16px;color:var(--muted)}
+
+.head{display:flex;align-items:flex-end;justify-content:space-between;gap:64px;flex:none;margin-bottom:40px}
+.title-block{display:flex;flex-direction:column;gap:16px;min-width:0}
+.kicker{font-size:17px;font-weight:400;color:var(--muted);letter-spacing:.01em}
+h2{font-weight:500;font-size:66px;line-height:1.14;letter-spacing:-.04em;color:var(--ink)}
+.context-note{flex:0 0 560px;font-size:22px;line-height:1.65;color:var(--muted)}
+.context-note p+p{margin-top:10px}
+.body{flex:1;min-height:0;display:flex;flex-direction:column}
+
+.card{background:var(--white);border:1px solid var(--rule);border-radius:16px}
+.soft{background:var(--white);border:1px solid var(--rule);border-radius:16px}
+.em{background:var(--panel);border:1px solid var(--ink);border-radius:16px}
+.pill{display:inline-flex;align-items:center;height:36px;padding:0 18px;border-radius:999px;background:var(--ink);color:var(--paper);font-size:16px;font-weight:500;white-space:nowrap}
+.nowrap{white-space:nowrap}
+
+/* chrome: site-header style */
+.brand{position:absolute;top:40px;left:var(--pad-x);height:48px;display:flex;align-items:center;gap:14px;z-index:50;pointer-events:none;font-size:20px;font-weight:500;letter-spacing:-.02em;color:var(--ink)}
+.brand img{height:46px;width:auto;display:block}
+.brand span{white-space:nowrap}
+.controls{position:absolute;left:0;right:0;bottom:0;height:68px;padding:0 var(--pad-x);display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--rule);background:var(--paper);z-index:60}
+.progress{position:absolute;left:0;bottom:67px;height:2px;background:var(--ink);z-index:61;transition:width .3s ease}
+.nav{display:flex;gap:10px;align-items:center}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--rule-mid);cursor:pointer;transition:all .3s}
+.dot.active{background:var(--ink);width:30px;border-radius:5px}
+.pager{display:flex;align-items:center;gap:12px}
+.counter{font-size:16px;color:var(--muted);min-width:90px;text-align:center}
+.arrow{width:46px;height:40px;border:1px solid var(--rule-strong);border-radius:999px;background:transparent;display:flex;align-items:center;justify-content:center;cursor:pointer;color:var(--ink);font-size:17px;transition:all .2s}
+.arrow:hover{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+
+/* S1 cover — hero panel */
+#s1{padding-top:112px}
+.cover{flex:1;min-height:0;display:grid;grid-template-columns:860px 1fr;grid-template-rows:1fr auto;column-gap:56px;row-gap:28px}
+.cover-hero{grid-column:1/-1;grid-row:1;display:grid;grid-template-columns:700px 1fr;column-gap:56px;background:var(--panel);border-radius:20px;padding:56px 64px;min-height:0}
+.cover-left{display:flex;flex-direction:column;justify-content:center}
+.cover-left .kicker{margin-bottom:26px}
+.cover-left h1{font-weight:500;font-size:146px;line-height:1.04;letter-spacing:-.055em;color:var(--ink)}
+.cover-sub-v2{font-size:31px;font-weight:500;letter-spacing:-.01em;line-height:1.4;color:var(--ink);margin-top:34px}
+.cover-left .sub{font-size:23px;line-height:1.65;color:var(--muted);margin-top:12px;max-width:720px}
+.cover-right{display:flex;flex-direction:column;justify-content:center;gap:16px}
+.cover-note{padding:34px 34px;background:var(--white);border-radius:16px;border:1px solid var(--rule)}
+.cover-note .kicker{color:var(--ink);font-weight:500;margin-bottom:18px}
+.cover-title{font-size:34px;font-weight:500;line-height:1.38;letter-spacing:-.02em}
+.cover-points{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.cover-point{padding:24px 26px;background:var(--white);border-radius:16px;border:1px solid var(--rule)}
+.cover-point .kicker{margin-bottom:10px}
+.cover-point-text{font-size:21px;line-height:1.6;color:var(--ink)}
+.stats{grid-column:1/-1;grid-row:2;display:grid;grid-template-columns:repeat(3,1fr);gap:40px}
+.stat{border-top:1px solid var(--rule-strong);padding-top:20px}
+.stat-n{font-size:84px;font-weight:500;line-height:1.15;letter-spacing:-.045em;color:var(--ink)}
+.stat:first-child .stat-n{color:var(--ink)}
+.stat-l{font-size:21px;color:var(--muted);margin-top:6px}
+
+/* S2 */
+.silos{flex:1;min-height:0;display:grid;grid-template-columns:repeat(4,1fr);gap:24px}
+.silo{display:flex;flex-direction:column;padding:40px 36px}
+.silo .big-n{font-size:120px;font-weight:300;line-height:1.15;letter-spacing:-.05em;color:var(--rule-strong)}
+.silo .item-title{font-size:42px;font-weight:500;letter-spacing:-.03em;line-height:1.25;margin-top:auto}
+.silo .item-desc{font-size:25px;line-height:1.6;color:var(--muted);margin-top:24px;min-height:170px;padding-top:22px;border-top:1px solid var(--rule-mid)}
+.silo.em .big-n{color:var(--ink)}
+.silo.em .item-desc{color:var(--ink-2);border-color:var(--ink)}
+
+/* S3 */
+.sys-grid{flex:1;min-height:0;display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:1fr 1fr;gap:24px}
+.sys-cell{padding:32px 36px;display:flex;flex-direction:column}
+.sys-n{font-size:17px;font-weight:500;color:var(--ink);letter-spacing:.02em}
+.sys-name{font-size:40px;font-weight:500;letter-spacing:-.03em;line-height:1.28;margin-top:16px}
+.sys-desc{font-size:24px;line-height:1.55;color:var(--muted);margin-top:auto;padding-top:18px;border-top:1px solid var(--rule)}
+
+/* S4 */
+.process{flex:1;min-height:0;display:grid;grid-template-columns:1fr 480px;gap:32px}
+.stage-list{display:flex;flex-direction:column;gap:12px;min-height:0}
+.stage-row{flex:1;display:grid;grid-template-columns:130px 1fr 170px;gap:28px;align-items:center;padding:0 32px}
+.stage-label{font-size:17px;color:var(--muted)}
+.stage-name{font-size:27px;font-weight:500;letter-spacing:-.02em;line-height:1.3}
+.stage-desc{font-size:19px;line-height:1.5;color:var(--muted);margin-top:6px}
+.stage-dur{font-size:24px;font-weight:500;text-align:right;white-space:nowrap;color:var(--ink)}
+.stage-row.entry{flex:1.15}
+.stage-row.entry .stage-label{justify-self:start}
+.stage-row.entry .stage-name{font-size:38px;letter-spacing:-.03em}
+.stage-row.entry .stage-desc{color:var(--ink-2);font-size:21px}
+.stage-row.entry .stage-dur{font-size:58px;letter-spacing:-.04em;color:var(--ink)}
+.stage-row.hl{border-color:var(--rule-strong)}
+.side{display:flex;flex-direction:column;gap:20px;min-height:0}
+.side .lead{font-size:23px;line-height:1.65;color:var(--ink-2)}
+.focus-strip{padding:34px 34px;flex:1;display:flex;flex-direction:column;justify-content:center;background:var(--panel);border-radius:16px}
+.focus-strip .kicker{color:var(--ink);font-weight:500;margin-bottom:16px}
+.focus-text{font-size:30px;line-height:1.55;font-weight:500;letter-spacing:-.02em}
+
+/* S5 */
+.deliv{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.deliv-row{flex:1;display:grid;grid-template-columns:110px 560px 1fr;gap:32px;align-items:center;padding:0 40px;border-top:1px solid var(--rule)}
+.deliv-row:first-child{border-top:0}
+.deliv-row .big-n{font-size:44px;font-weight:300;line-height:1.15;letter-spacing:-.04em;color:var(--rule-strong)}
+.deliv-row .item-title{font-size:31px;font-weight:500;letter-spacing:-.02em;line-height:1.3}
+.deliv-row .item-desc{font-size:23px;line-height:1.55;color:var(--muted)}
+.deliv-row.highlight{background:var(--panel)}
+.deliv-row.highlight+.deliv-row.highlight{border-top-color:var(--rule-mid)}
+.deliv-row.highlight .big-n{color:var(--ink);font-weight:400}
+
+/* S6 */
+.proof-grid{flex:1;min-height:0;display:grid;grid-template-columns:1.25fr 1fr;grid-template-rows:auto 1fr;gap:24px}
+.proof{padding:36px 40px;display:flex;flex-direction:column}
+.proof.wide{grid-column:1/-1;display:grid;grid-template-columns:560px 1fr;gap:44px;align-items:center}
+.proof .kicker{margin-bottom:14px}
+.proof-title{font-size:28px;font-weight:500;letter-spacing:-.02em;line-height:1.35}
+.proof-text{font-size:23px;line-height:1.6;color:var(--muted)}
+.proof.em .kicker{color:var(--ink);font-weight:500}
+.proof.em .proof-text{color:var(--ink-2);margin-top:auto}
+.contrast{display:flex;align-items:baseline;gap:26px;flex-wrap:wrap;margin:auto 0}
+.contrast .before{font-size:46px;font-weight:400;letter-spacing:-.03em;color:var(--muted);white-space:nowrap}
+.contrast .arrow-r{font-size:40px;color:var(--ink)}
+.contrast .after{font-size:100px;font-weight:500;color:var(--ink);white-space:nowrap;line-height:1.2;letter-spacing:-.05em}
+.proof:not(.wide) .proof-title{font-size:48px;letter-spacing:-.035em;margin:auto 0}
+.compare-line{flex:none;margin-top:24px;padding:18px 0 0;border-top:1px solid var(--rule-mid);font-size:20px;line-height:1.6;color:var(--muted);display:flex;align-items:center;flex-wrap:wrap}
+.compare-line b{font-weight:500;color:var(--ink)}
+.compare-line .sep{color:var(--rule-mid);margin:0 14px}
+.compare-line .us{color:var(--paper);background:var(--ink);padding:6px 20px;border-radius:999px;font-weight:500}
+.compare-line .us b{color:var(--paper)}
+
+/* S7 */
+.pricing{flex:1;min-height:0;display:grid;grid-template-columns:1fr 440px;gap:32px}
+.price-table{display:flex;flex-direction:column;min-height:0}
+.price-row{display:grid;grid-template-columns:1fr 130px 300px;column-gap:24px;align-items:center;padding:0 32px;flex:1;border-top:1px solid var(--rule)}
+.price-row.head{flex:none;padding:0 32px 12px;border-top:0}
+.price-row.head div{font-size:16px;color:var(--muted)}
+.price-row.head div:last-child{text-align:right}
+.price-rows{flex:1;display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:8px}
+.price-rows .price-row:not(.entry){padding:0 24px}
+.price-tag{font-size:15px;color:var(--muted);letter-spacing:.03em;margin-bottom:6px}
+.price-name{font-size:25px;font-weight:500;letter-spacing:-.02em;line-height:1.3}
+.price-desc{font-size:18px;line-height:1.5;color:var(--muted);margin-top:4px}
+.price-period{font-size:21px;color:var(--ink)}
+.price-cell{text-align:right}
+.price-n{font-size:38px;font-weight:500;white-space:nowrap;line-height:1.2;letter-spacing:-.035em}
+.price-s{font-size:16px;color:var(--muted);margin-top:2px}
+.price-row.entry{flex:1.35;border-top:0;padding:0 24px}
+.price-row.entry .price-tag{display:inline-flex;height:32px;align-items:center;padding:0 14px;border-radius:999px;background:var(--ink);color:var(--paper);font-size:15px;font-weight:500;letter-spacing:0;margin-bottom:10px}
+.price-row.entry .price-name{font-size:30px}
+.price-row.entry .price-desc{color:var(--ink-2)}
+.price-row.entry .price-n{font-size:64px;color:var(--ink);letter-spacing:-.045em}
+.price-row.entry .price-s{color:var(--ink)}
+.price-row.main{flex:1.15;border-top:0}
+.price-row.main .price-n{font-size:56px}
+.price-row.main .price-name{font-size:28px}
+.price-aside{display:flex;flex-direction:column;gap:20px}
+.price-topline{padding:32px;background:var(--panel);border-radius:16px}
+.price-topline .kicker{margin-bottom:14px;color:var(--ink);font-weight:500}
+.price-topline-title{font-size:31px;font-weight:500;letter-spacing:-.02em;line-height:1.42}
+.price-aside .lead{font-size:21px;line-height:1.65;color:var(--ink-2);padding:0 4px}
+.price-footer-note{margin-top:auto;padding:22px 4px 0;border-top:1px solid var(--rule-strong)}
+.price-footer-copy{font-size:19px;line-height:1.65;color:var(--muted)}
+
+/* S8 */
+.next{flex:1;min-height:0;display:grid;grid-template-columns:1fr 560px;gap:32px}
+.steps{display:flex;flex-direction:column;gap:12px;min-height:0}
+.step{flex:1;display:grid;grid-template-columns:100px 1fr;gap:24px;align-items:center;padding:0 36px}
+.step .big-n{font-size:44px;font-weight:300;line-height:1.15;letter-spacing:-.04em;color:var(--rule-strong)}
+.step .item-title{font-size:30px;font-weight:500;letter-spacing:-.02em;line-height:1.3}
+.step .item-desc{font-size:21px;line-height:1.55;color:var(--muted);margin-top:6px}
+.step.highlight{flex:1.2}
+.step.highlight .big-n{color:var(--ink);font-weight:400}
+.step.highlight .item-title{font-size:38px;letter-spacing:-.03em}
+.step.highlight .item-desc{color:var(--ink-2);font-size:22px}
+.next-side{display:flex;flex-direction:column;gap:20px}
+.next-side .lead{font-size:23px;line-height:1.65;color:var(--ink-2);padding:4px 4px 0}
+.cta-block{flex:1;padding:44px;display:flex;flex-direction:column;background:var(--white);border:1px solid var(--rule-strong);border-radius:24px}
+.cta-block img{height:84px;width:auto;align-self:flex-start;margin-bottom:auto}
+.cta-kicker{font-size:17px;color:var(--muted);margin:32px 0 12px}
+.cta-name{font-size:50px;font-weight:500;letter-spacing:-.04em;margin-bottom:14px}
+.cta-lines{font-size:24px;color:var(--muted);line-height:1.8}
+
+/* ── v7: editorial photography (GPT Image 2.5 via Codex image_gen), monochrome-friendly ── */
+.photo{margin:0;border-radius:14px;overflow:hidden;background:var(--panel);min-height:0;position:relative}
+.photo img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;filter:saturate(.82) contrast(.98)}
+/* cover: photo fills the right half of the hero, text cards overlay its lower part */
+.cover-hero{padding:56px 64px}
+.cover-right.has-photo{position:relative;margin:-36px -44px -36px 0;display:block}
+.cover-right.has-photo .cover-photo{position:absolute;inset:0}
+.cover-overlay{position:absolute;left:22px;right:22px;bottom:22px;display:flex;flex-direction:column;gap:14px}
+.cover-overlay .cover-note{box-shadow:0 18px 48px rgba(12,13,14,.10)}
+/* split layouts */
+.split{flex:1;min-height:0;display:grid;gap:24px}
+.split.img-left{grid-template-columns:500px 1fr}
+.split.img-right{grid-template-columns:1fr 440px}
+.split.img-left-narrow{grid-template-columns:420px 1fr}
+/* S2 in 2×2 */
+.split .silos{grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:24px}
+.split .silo{padding:32px 36px;display:grid;grid-template-columns:auto 1fr;grid-template-rows:auto 1fr;column-gap:28px;align-content:start}
+.split .silo .big-n{line-height:1;grid-row:1;grid-column:1}
+.split .silo .item-title{grid-row:1;grid-column:2;align-self:end;margin-top:0;padding-bottom:10px}
+.split .silo .item-desc{grid-row:2;grid-column:1/-1;min-height:0;align-self:start}
+/* S3 */
+.split .sys-grid{gap:20px}
+.split .sys-cell{padding:28px 32px}
+/* S4 side column */
+#s4 .side .photo{flex:1}
+#s4 .focus-strip{flex:none;padding:28px 32px}
+/* S5 */
+.split .deliv-row{grid-template-columns:84px 400px 1fr;gap:28px;padding:0 32px}
+/* S6 three-up bottom row */
+#s6 .proof-grid{grid-template-columns:1.15fr .85fr 1fr}
+#s6 .proof-grid .proof.em{grid-row:2;grid-column:1}
+#s6 .proof-grid .photo{grid-row:2;grid-column:2}
+#s6 .proof-grid .proof.card:not(.wide){grid-row:2;grid-column:3}
+/* S8 */
+#s8 .next-side .photo{flex:1}
+#s8 .cta-block{flex:none;padding:34px 40px}
+#s8 .cta-block img{height:56px;margin-bottom:0}
+#s8 .cta-kicker{margin:22px 0 10px}
+
+/* v7 cover: photo + 核心判断 card in hero; points + stats share the bottom row */
+.cover-bottom{grid-column:1/-1;grid-row:2;display:grid;grid-template-columns:1.25fr 1fr;gap:40px;align-items:stretch}
+.cover-bottom .cover-points{gap:32px}
+.cover-bottom .cover-point{background:transparent;border:0;border-top:1px solid var(--rule-strong);border-radius:0;padding:20px 0 0}
+.cover-bottom .stats{grid-column:auto;grid-row:auto;gap:32px}
+#s6 .proof-grid{grid-template-columns:1.4fr .72fr .88fr}
+.split .silo .big-n{line-height:1.08}
+
+/* v8 slide 6 */
+#s6 .context-note .cred{font-size:19px;color:var(--ink-2)}
+.why-grid{flex:1;min-height:0;display:grid;grid-template-columns:1fr .94fr 1.18fr;grid-template-rows:1fr auto;gap:24px}
+.pf{padding:30px 34px;display:flex;flex-direction:column;min-height:0}
+.pf-a{grid-row:1/3;grid-column:1}.pf-b{grid-row:1/3;grid-column:2}.pf-c{grid-row:1;grid-column:3}.pf-d{grid-row:2;grid-column:3}
+.pf .kicker{margin-bottom:10px}
+.pf.em .kicker{color:var(--ink);font-weight:500}
+.pf-t{font-size:30px;font-weight:500;letter-spacing:-.02em;line-height:1.3;color:var(--ink)}
+.pf-rows{display:flex;flex-direction:column;gap:18px;padding-top:26px}
+.pf-b .pf-rows{margin-top:auto}
+.pf-c .pf-rows,.pf-d .pf-rows{padding-top:18px;gap:12px}
+.pf-c,.pf-d{padding:26px 34px}
+.pf-row{display:grid;grid-template-columns:52px 1fr;gap:14px;font-size:21px;line-height:1.55;color:var(--muted)}
+.pf-row b{font-weight:500;color:var(--ink);font-size:18px;line-height:1.8}
+.pf.em .pf-row{color:var(--ink-2)}
+.pf .contrast{margin:22px 0 0;gap:6px 16px;display:flex;flex-wrap:wrap;align-items:baseline}
+.pf .contrast .before{font-size:36px}
+.pf .contrast .arrow-r{font-size:34px}
+.pf .contrast .after{font-size:76px;line-height:1.05;flex-basis:100%}
+#s6 .head{margin-bottom:22px}
+#s6 .compare-line{margin-top:18px;padding-top:14px}
+#s6 .why-grid{grid-template-columns:.92fr 1fr 1.22fr;gap:20px}
+#s6 .pf-b .contrast{margin-top:14px}
+#s6 .pf .contrast .before{font-size:30px}
+#s6 .pf .contrast .after{font-size:62px}
+#s6 .pf-rows{gap:14px;padding-top:20px}
+#s6 .pf-c .pf-rows,#s6 .pf-d .pf-rows{padding-top:12px;gap:8px}
+#s6 .pf-c,#s6 .pf-d{padding:22px 32px 24px}
+#s6 .pf-c .kicker,#s6 .pf-d .kicker{margin-bottom:6px}
+/* v10 thumbnails */
+#s2 .silos{grid-template-columns:repeat(4,1fr);gap:24px}
+#s2 .silo{padding:14px 14px 32px}
+#s2 .silo .thumb{aspect-ratio:4/3;flex:none;border-radius:12px;margin-bottom:10px}
+#s2 .silo .big-n,#s2 .silo .item-title,#s2 .silo .item-desc{margin-left:22px;margin-right:22px}
+#s2 .silo .item-title{margin-top:auto}
+#s2 .silo .item-desc{min-height:103px}
+#s3 .sys-arch{flex:1;min-height:0;display:flex;flex-direction:column;gap:22px}
+#s3 .arch-fig{flex:1;min-height:0;margin:0;position:relative}
+#s3 .arch-fig img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;object-position:center}
+#s3 .sys-legend{display:grid;grid-template-columns:repeat(6,1fr);gap:24px}
+#s3 .sys-key{display:flex;flex-direction:column;border-top:1.5px solid var(--ink);padding-top:16px}
+#s3 .sys-key .sys-n{font-size:15px}
+#s3 .sys-key .sys-name{font-size:26px;line-height:1.3;margin-top:8px}
+#s3 .sys-key .sys-desc{font-size:19px;line-height:1.5;margin-top:12px;padding-top:0;border-top:0}
+#s3 .sys-cell{display:grid;grid-template-columns:1fr 230px;grid-template-rows:1fr auto;column-gap:22px;padding:24px 24px 26px 30px}
+#s3 .sys-head{grid-row:1;grid-column:1;display:flex;flex-direction:column}
+#s3 .sys-cell .thumb{grid-row:1;grid-column:2;border-radius:12px}
+#s3 .sys-desc{grid-row:2;grid-column:1/-1;margin-top:20px}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+<div class="brand"><img src="../brand/assets/logo-primary.svg" alt="ManDoNothing logo"><span>ManDoNothing · Operation Front</span></div>
+<div class="deck">
+
+<!-- S1: Cover -->
+<div class="slide active" id="s1">
+  <div class="slide-meta">Confidential · 2026</div>
+  <div class="cover">
+    <div class="cover-hero"><div class="cover-left">
+      <div class="kicker">Enterprise Advisory</div>
+      <h1>Operation<br>Front</h1>
+      <p class="cover-sub-v2">AI-Native 研发导入与交付体系构建</p>
+      <p class="sub">帮助软件企业建立 AI 可参与、可治理、可规模化、可复制的交付操作系统</p>
+    </div>
+    <div class="cover-right has-photo">
+      <figure class="photo cover-photo"><img src="assets/opfront/s1-cover-v11.jpg" alt="Illustrative photo: two leads at a wall of task cards, moving one card into the final approved column" style="object-position:center 6%"></figure>
+      <div class="cover-overlay">
+      <div class="cover-note">
+        <div class="kicker">核心判断</div>
+        <div class="cover-title">不是 AI 培训，<br>是让团队稳定交付的软件交付系统。</div>
+      </div>
+      
+      </div>
+    </div>
+    </div>
+    <div class="cover-bottom">
+      <div class="cover-points">
+        <div class="cover-point">
+          <div class="kicker">进入方式</div>
+          <div class="cover-point-text">2 周完成 POC，再决定是否长期建设。</div>
+        </div>
+        <div class="cover-point">
+          <div class="kicker">前 90 天</div>
+          <div class="cover-point-text">落地 1–2 套关键系统，完成真实 Pilot，建立 <span class="nowrap">Governance v1。</span></div>
+        </div>
+      </div>
+    <div class="stats">
+      <div class="stat"><div class="stat-n">2 周</div><div class="stat-l">完成一个真实 POC</div></div>
+      <div class="stat"><div class="stat-n">90 天</div><div class="stat-l">落地 1–2 套关键系统</div></div>
+      <div class="stat"><div class="stat-n">6 套</div><div class="stat-l">交付系统</div></div>
+    </div>
+    </div>
+  </div>
+</div>
+
+<!-- S2: Problem -->
+<div class="slide" id="s2">
+  <div class="slide-meta">02 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">The Problem</div>
+      <h2>团队已在用 AI，问题随之而来</h2>
+    </div>
+  </div>
+  <div class="body">
+    <div class="silos">
+      <div class="silo soft"><figure class="photo thumb"><img src="assets/opfront/s2-01-nostandards-v11.jpg" alt="Illustrative photo: one shared table split into mismatched tool kits"></figure><div class="big-n">01</div><div class="item-title">没有统一规范</div><div class="item-desc">工具各自为政，边界无人定义</div></div>
+      <div class="silo soft"><figure class="photo thumb"><img src="assets/opfront/s2-02-noqa-v11.jpg" alt="Illustrative photo: an in-tray overflowing with unreviewed change sheets"></figure><div class="big-n">02</div><div class="item-title">质量没有保障</div><div class="item-desc">产出变快，review 跟不上，责任不清</div></div>
+      <div class="silo em"><figure class="photo thumb"><img src="assets/opfront/s2-03-pilot-v11.jpg" alt="Illustrative photo: one small pilot pod amid unchanged rows of desks"></figure><div class="big-n">03</div><div class="item-title">Pilot 无法制度化</div><div class="item-desc">Pilot 结束，团队回到旧做法</div></div>
+      <div class="silo soft"><figure class="photo thumb"><img src="assets/opfront/s2-04-measure-v11.jpg" alt="Illustrative photo: a manager's hands holding a report of sparse, disconnected charts"></figure><div class="big-n">04</div><div class="item-title">管理层无从度量</div><div class="item-desc">缺少切入点，也无法衡量效果</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- S3: Six Systems -->
+<div class="slide" id="s3">
+  <div class="slide-meta">03 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">Our Approach</div>
+      <h2>六个系统，让 AI 可靠工作</h2>
+    </div>
+    <div class="context-note"><p>不是工具推荐或培训课程，是让 AI coding 在企业稳定运转的作业体系。</p></div>
+  </div>
+  <div class="body">
+    <div class="sys-arch">
+      <figure class="arch-fig"><img src="assets/opfront/s3-architecture-v12.jpg" alt="Architecture diagram: Harness and Context form the foundation under the AI Agent; delivery flows through Review Pipeline, CI/CD and Feature Flag to Production; Observability watches Production and feeds back to the foundation"></figure>
+      <div class="sys-legend">
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 01</div><div class="sys-name">Harness<br>约束系统</div></div><div class="sys-desc">规则写进代码库，AI 自动遵守</div></div>
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 02</div><div class="sys-name">Context<br>上下文系统</div></div><div class="sys-desc">AI 读懂架构，不靠猜测</div></div>
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 03</div><div class="sys-name">Review Pipeline<br>审查流水线</div></div><div class="sys-desc">三路并行 AI review，人只看关键风险</div></div>
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 04</div><div class="sys-name">CI/CD<br>交付流水线</div></div><div class="sys-desc">六阶段强制 pipeline，结果可预期</div></div>
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 05</div><div class="sys-name">Observability<br>可观测系统</div></div><div class="sys-desc">AI 诊断，工程师确认修复</div></div>
+<div class="sys-key"><div class="sys-head"><div class="sys-n">SYS 06</div><div class="sys-name">Feature Flag<br>发布控制</div></div><div class="sys-desc">每个功能可即时关闭</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S4: Process -->
+<div class="slide" id="s4">
+  <div class="slide-meta">04 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">The Process</div>
+      <h2>场景导入，中期系统化，后期托管运营</h2>
+    </div>
+  </div>
+  <div class="body">
+    <div class="process">
+      <div class="stage-list">
+        <div class="stage-row entry em">
+          <div class="stage-label pill">入口</div>
+          <div><div class="stage-name">POC Sprint</div><div class="stage-desc">现状诊断 + 1 个 POC，依结果决定续签</div></div>
+          <div class="stage-dur">2 周</div>
+        </div>
+        <div class="stage-row hl card">
+          <div class="stage-label">Phase 1</div>
+          <div><div class="stage-name">场景导入 + SDD/TDD Pilot</div><div class="stage-desc">Month 1 高强度场景导入 · Pilot 选题 · SDD/TDD 工作流 · Review Pipeline v1 · Governance v1</div></div>
+          <div class="stage-dur">Month 1–3</div>
+        </div>
+        <div class="stage-row card">
+          <div class="stage-label">Phase 2</div>
+          <div><div class="stage-name">AI-Assisted Delivery System + Agent System Design</div><div class="stage-desc">交付系统审查 · Governance v2 · Agent System Design · Adoption Scorecard · Improvement Backlog</div></div>
+          <div class="stage-dur">Month 4–6</div>
+        </div>
+        <div class="stage-row card">
+          <div class="stage-label">Phase 3</div>
+          <div><div class="stage-name">Agent OS Pilot Implementation</div><div class="stage-desc">Agent OS workspace · connector · workflow · approval gate · audit model · readiness package</div></div>
+          <div class="stage-dur">Month 7–9</div>
+        </div>
+        <div class="stage-row card">
+          <div class="stage-label">Optional</div>
+          <div><div class="stage-name">Managed Agent OS Retainer</div><div class="stage-desc">Agent OS Health Review · governance update · 小范围 workflow 调整 · quarterly roadmap review</div></div>
+          <div class="stage-dur">Month 10–15</div>
+        </div>
+      </div>
+      <div class="side">
+        <p class="lead">六个系统是完整目标架构。Phase 1 重点：用真实 Pilot 完成首条闭环。</p>
+        <figure class="photo"><img src="assets/opfront/s4-process-v11.jpg" alt="Illustrative photo: a consultant and the client team mapping the current workflow on sticky notes"></figure>
+        <div class="focus-strip sand">
+          <div class="kicker">核心判断</div>
+          <div class="focus-text">首月导入真实 repo、Issue、CI/CD 与 review 流程，再转入 Agent OS Pilot。</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S5: First 90 Days Deliverables -->
+<div class="slide" id="s5">
+  <div class="slide-meta">05 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">Deliverables</div>
+      <h2>前 90 天交付成果</h2>
+    </div>
+    <div class="context-note"><p>不止原则上支持 AI，已按新流程完成一次真实交付。</p></div>
+  </div>
+  <div class="body">
+    <div class="split img-left-narrow">
+    <figure class="photo"><img src="assets/opfront/s5-deliverables-v11.jpg" alt="Illustrative photo: handing the diagnostic report and SOP binders to management"></figure>
+    <div class="deliv card">
+      <div class="deliv-row highlight"><div class="big-n">01</div><div class="item-title">诊断报告与 Pilot 范围</div><div class="item-desc">当前工程状态诊断、AI Readiness、Pilot 范围与成功标准，供管理层决策</div></div>
+      <div class="deliv-row highlight"><div class="big-n">02</div><div class="item-title">Pilot Repo 内可运行的工作流</div><div class="item-desc">1–2 套关键系统已落地，完成一条真实 AI-assisted 交付闭环</div></div>
+      <div class="deliv-row"><div class="big-n">03</div><div class="item-title">Governance Framework v1</div><div class="item-desc">使用边界、权限模型、审查机制、审计留痕，治理从第一天建立</div></div>
+      <div class="deliv-row"><div class="big-n">04</div><div class="item-title">SOP、模板包与培训材料</div><div class="item-desc">AI Coding SOP v1、Prompt/Spec 模板、培训录屏，团队可自行维护与复制</div></div>
+      <div class="deliv-row"><div class="big-n">05</div><div class="item-title">第一批量化数据</div><div class="item-desc">可复盘的 Pilot 成效报告与能力转移报告，以数据呈现</div></div>
+    </div>
+    </div>
+  </div>
+</div>
+
+<!-- S6: Why Us -->
+<div class="slide" id="s6">
+  <div class="slide-meta">06 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">Why Us</div>
+      <h2>代表性交付实践</h2>
+    </div>
+    <div class="context-note" style="flex-basis:900px"><p>客户项目、自有产品重建与自研系统三类实践，均在真实代码库中验证。</p><p class="cred">ManDoNothing 为 OpenAI Select Partner · 交付负责人 Sonic</p></div>
+  </div>
+  <div class="body">
+    <div class="why-grid">
+      <div class="pf card pf-a">
+        <div class="kicker">客户项目 · 某保险科技公司 · 2026 · 约 4 个月 · 项目制</div>
+        <div class="pf-t">企业 AI 导入与研发试点</div>
+        <div class="pf-rows">
+          <div class="pf-row"><b>背景</b><span>保险科技研发与 FWA（欺诈、浪费与滥用）场景。</span></div>
+          <div class="pf-row"><b>实施</b><span>重构研发流程（Spec → Agent Plan → 分支实现 → 测试 → MR → CI → Review → 验收 → 复盘），配套 SDD/TDD 模板；三场主要培训；真实 Pilot 中指导前端重写；提出私有 GitLab、CI/CD、Kubernetes 与访问、合并、部署权限的治理方案。</span></div>
+          <div class="pf-row"><b>成果</b><span>五类阶段交付材料；真实试点识别出代码生成之后 CI、权限与验收的衔接问题，并给出分阶段改进建议。</span></div>
+        </div>
+      </div>
+      <div class="pf em pf-b">
+        <div class="kicker">自有项目 · 负责人主导</div>
+        <div class="pf-t">遗留社交产品核心功能重建</div>
+        <div class="contrast"><span class="before">30 人 · 8 个月</span><span class="arrow-r">→</span><span class="after">2 人 · 4 个月</span></div>
+        <div class="pf-rows">
+          <div class="pf-row"><b>背景</b><span>既有社交产品与遗留代码，人力有限。</span></div>
+          <div class="pf-row"><b>实施</b><span>基于 Claude Code 与 Codex 设 Planner / Coder / Reviewer / Tester 四类 Agent 职责；Git、自动化测试、CI 与人工审查控制质量；架构、产品与发布由人决策。</span></div>
+          <div class="pf-row"><b>成果</b><span>2 人、4 个月完成原约 30 人、8 个月开发的核心功能重建与交付。</span></div>
+        </div>
+      </div>
+      <div class="pf card pf-c">
+        <div class="kicker">自研平台 · 2026.05 至今</div>
+        <div class="pf-t">面向业务流程的 Agentic 系统</div>
+        <div class="pf-rows">
+          <div class="pf-row"><b>背景</b><span>面向企业流程改造的 Agent 运行与治理体系。</span></div>
+          <div class="pf-row"><b>实施</b><span>Rust 运行时（任务租约与恢复）；RBAC、工具白名单、高风险动作审批与审计；接入 Codex CLI、Claude Code 与 MCP；Ontology Builder。</span></div>
+          <div class="pf-row"><b>成果</b><span>为 Phase 3 Agent OS 提供底层能力，处于持续迭代与受控试点阶段。</span></div>
+        </div>
+      </div>
+      <div class="pf card pf-d">
+        <div class="kicker">自研系统 · 受控执行</div>
+        <div class="pf-t">受控研究系统</div>
+        <div class="pf-rows">
+          <div class="pf-row"><b>背景</b><span>明确研究自动化与风险执行的权限边界。</span></div>
+          <div class="pf-row"><b>实施</b><span>研究建议与确定性执行分离；不可变输入、回放、滚动评估与签名交接。</span></div>
+          <div class="pf-row"><b>成果</b><span>可追踪、可恢复的系统边界与受控执行。</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="compare-line"><b>内部自行推进：</b>缺方法与治理<span class="sep">｜</span><b>采购 AI 工具：</b>缺流程配套<span class="sep">｜</span><b>外部培训：</b>缺落地跟进<span class="sep">｜</span><span class="us"><b>ManDoNothing：</b>在客户代码库中完成体系建设</span></div>
+  </div>
+</div>
+
+<!-- S7: Pricing -->
+<div class="slide" id="s7">
+  <div class="slide-meta">07 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">Investment</div>
+      <h2>透明定价，按阶段推进，不按工时</h2>
+    </div>
+  </div>
+  <div class="body">
+    <div class="pricing">
+      <div class="price-table">
+        <div class="price-row head"><div>阶段 · 交付成果</div><div>周期</div><div>费用（USD）</div></div>
+        <div class="price-rows card">
+          <div class="price-row entry em">
+            <div><div class="price-tag">入口 · 可单独购买</div><div class="price-name">AI 交付诊断 + POC Sprint</div><div class="price-desc">现状诊断 · 在客户 repo 完成 1 个 POC · 团队上手引导 · 续签主项目全额抵扣</div></div>
+            <div class="price-period">2 周</div>
+            <div class="price-cell"><div class="price-n">$15K–20K</div><div class="price-s">可不续约</div></div>
+          </div>
+          <div class="price-row main">
+            <div><div class="price-tag">INITIAL PROGRAM</div><div class="price-name">SDD/TDD + Agent OS Adoption</div><div class="price-desc">Phase 1–3 · 场景导入 · Pilot · Agent OS Pilot</div></div>
+            <div class="price-period">9 个月</div>
+            <div class="price-cell"><div class="price-n">$135,000</div><div class="price-s">$15,000 / 月</div></div>
+          </div>
+          <div class="price-row minor">
+            <div><div class="price-tag">OPTIONAL PHASE 4</div><div class="price-name">Managed Agent OS Retainer</div><div class="price-desc">持续治理 · Agent 行为审查 · 轻量维护 · 路线图审查</div></div>
+            <div class="price-period">6 个月</div>
+            <div class="price-cell"><div class="price-n">$60,000</div><div class="price-s">$10,000 / 月</div></div>
+          </div>
+          <div class="price-row minor">
+            <div><div class="price-tag">SEPARATE SOW</div><div class="price-name">Microservice Assessment</div><div class="price-desc">Service inventory · dependency map · risk classification · roadmap</div></div>
+            <div class="price-period">2–4 周</div>
+            <div class="price-cell"><div class="price-n">$10K–20K</div><div class="price-s">separate</div></div>
+          </div>
+          <div class="price-row minor">
+            <div><div class="price-tag">SEPARATE SOW</div><div class="price-name">Refactoring Implementation</div><div class="price-desc">微服务整合 · 数据库迁移 · 架构级重构 · 生产迁移</div></div>
+            <div class="price-period">按项目</div>
+            <div class="price-cell"><div class="price-n">$20K–250K+</div><div class="price-s">by scope</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="price-aside">
+        <p class="lead">9 个月主项目建立 AI-native 研发作业系统；Retainer 作为可选托管运营阶段。</p>
+        <div class="price-topline sand">
+          <div class="kicker">投入路线图</div>
+          <div class="price-topline-title">2 周 POC Sprint + 9 个月主项目 + 6 个月可选 Retainer。</div>
+        </div>
+        <div class="price-footer-note"><div class="price-footer-copy">2 周 POC 验证，再依序导入、系统化、平台化、托管运营；不按工时，大型重构另报价。</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- S8: Next Steps -->
+<div class="slide" id="s8">
+  <div class="slide-meta">08 / 08</div>
+  <div class="head">
+    <div class="title-block">
+      <div class="kicker">Next Steps</div>
+      <h2>从 2 周 POC 开始</h2>
+    </div>
+  </div>
+  <div class="body">
+    <div class="next">
+      <div class="steps">
+        <div class="step highlight em"><div class="big-n">01</div><div><div class="item-title">启动 2 周 POC Sprint</div><div class="item-desc">诊断现状，在真实 repo 完成 POC，带团队上手</div></div></div>
+        <div class="step card"><div class="big-n">02</div><div><div class="item-title">依结果决定</div><div class="item-desc">是否进入 9 个月主项目，POC 费用全额抵扣</div></div></div>
+        <div class="step card"><div class="big-n">03</div><div><div class="item-title">签署 MSA + SOW，启动 Phase 1</div><div class="item-desc">进入真实 repo、Issue、CI/CD、测试和 review 流程，形成 SDD/TDD Workflow Pack、Review Pipeline v1 和 Governance v1</div></div></div>
+        <div class="step card"><div class="big-n">04</div><div><div class="item-title">进入 9 个月主项目</div><div class="item-desc">Phase 2–3 逐步系统化、平台化；Retainer 另行书面确认</div></div></div>
+      </div>
+      <div class="next-side">
+        <p class="lead">先在真实 repo 完成 POC，再决定是否长期建设。</p>
+        <figure class="photo"><img src="assets/opfront/s8-kickoff-v11.jpg" alt="Illustrative photo: POC kickoff handshake"></figure>
+        <div class="cta-block">
+          <img src="../brand/assets/logo-primary.svg" alt="ManDoNothing logo">
+          <div class="cta-kicker">Contact</div>
+          <div class="cta-name">Sonic Shih</div>
+          <div class="cta-lines">Proerror@gmail.com<br>Independent Advisor</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+</div><!-- /deck -->
+
+<div class="progress" id="progress" style="width:12.5%"></div>
+<div class="controls">
+  <div class="nav" id="nav">
+    <div class="dot active" onclick="goTo(0)"></div>
+    <div class="dot" onclick="goTo(1)"></div>
+    <div class="dot" onclick="goTo(2)"></div>
+    <div class="dot" onclick="goTo(3)"></div>
+    <div class="dot" onclick="goTo(4)"></div>
+    <div class="dot" onclick="goTo(5)"></div>
+    <div class="dot" onclick="goTo(6)"></div>
+    <div class="dot" onclick="goTo(7)"></div>
+  </div>
+  <div class="pager arrows">
+    <div class="arrow" onclick="prev()">←</div>
+    <div class="counter" id="counter">01 / 08</div>
+    <div class="arrow" onclick="next()">→</div>
+  </div>
+</div>
+</div><!-- /stage -->
+
+<script>
+let cur = 0;
+const total = 8;
+function fit() {
+  const s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
+  document.getElementById('stage').style.transform = 'translate(-50%,-50%) scale(' + s + ')';
+}
+function goTo(n) {
+  document.querySelectorAll('.slide')[cur].classList.remove('active');
+  document.querySelectorAll('.dot')[cur].classList.remove('active');
+  cur = n;
+  document.querySelectorAll('.slide')[cur].classList.add('active');
+  document.querySelectorAll('.dot')[cur].classList.add('active');
+  document.getElementById('counter').textContent =
+    String(cur+1).padStart(2,'0') + ' / ' + String(total).padStart(2,'0');
+  document.getElementById('progress').style.width = ((cur+1) / total * 100) + '%';
+}
+function next() { if (cur < total-1) goTo(cur+1); }
+function prev() { if (cur > 0) goTo(cur-1); }
+document.addEventListener('keydown', e => {
+  if (e.key==='ArrowRight'||e.key===' ') { e.preventDefault(); next(); }
+  if (e.key==='ArrowLeft') prev();
+});
+window.addEventListener('resize', fit);
+fit();
+// Optional deep link for review/export: #slide-3 opens slide 3
+const m = location.hash.match(/^#slide-(\d+)$/);
+if (m) { const n = Math.min(total, Math.max(1, +m[1])) - 1; document.querySelectorAll('.slide').forEach(s=>s.style.transition='none'); document.getElementById('progress').style.transition='none'; goTo(n); }
+</script>
+</body>
+</html>

@@ -293,7 +293,7 @@ test('全量妙记和日程派生行需外部核实，拒绝分页缺失、部�
   const event = row('ScheduleEvent', 'sc-a', { name: '会议', matchedOrganizationId: 'org-acc_1', status: 'completed',
     eventKind: 'client_meeting', startAt: '2020-01-01T01:00:00Z', endAt: '2020-01-01T02:00:00Z', sourceVersion: 'v1' });
   const fetchImpl = async (_, opts) => Response.json({ items: ({ ScheduleEvent: [event], Organization: [org] })[JSON.parse(opts.body).query.type] ?? [] });
-  assert.equal((await read({ fetchImpl })).rows, 1);
+  assert.equal((await read({ fetchImpl, now: new Date('2020-01-05T00:00:00Z') })).rows, 1);
   await assert.rejects(read({ fetchImpl: async (_, opts) => Response.json({ items:
     JSON.parse(opts.body).query.type === 'Evidence' ? [row('Evidence', 'ev-min-1', { kind: 'meeting_minutes' })] : [] }) }), /历史/);
 });

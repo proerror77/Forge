@@ -1127,6 +1127,15 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         }
         return next();
       }
+      if (req.method === 'GET' && reqPath === '/ontology/watermarks') {
+        if (req.query?.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query?.ontology ?? ontologyId}'`);
+        }
+        if (scopedOrg && req.query?.organization !== scopedOrg) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${req.query?.organization ?? '<none>'}'`);
+        }
+        return next();
+      }
       if (req.method === 'POST' && (reqPath === '/ontology/query' || reqPath === '/ontology/actions' || reqPath === '/ontology/sql')) {
         if (req.body?.ontology !== scopedOnt) {
           return denyHttp(`Policy role '${roleName}' is denied ontology '${req.body?.ontology ?? ontologyId}'`);
@@ -2066,6 +2075,11 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
     // Prevent switching ontology away from pinned ontologyId on restricted profiles
     if (typeof req.query?.ontology === 'string' && req.query.ontology !== ontologyId) {
       return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query.ontology}'`);
+    }
+
+    // 1b. GET /ontology/watermarks -> pass through without response wrapping so ETag / 304 Not Modified are preserved
+    if (req.method === 'GET' && reqPath === '/ontology/watermarks') {
+      return next();
     }
 
     // 2. GET /ontology -> filter returned Ontology document to role's minimal subset
