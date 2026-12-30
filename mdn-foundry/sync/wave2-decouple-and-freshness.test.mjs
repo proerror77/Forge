@@ -108,6 +108,8 @@ test('Wave 2 [P0-2]: decoupled cloud comm vs wechat comm_wechat CSVs, quiet-tick
 
   let watermarkToken = 'wm-seq-100';
   let advanceMidReceiptCheck = false;
+  let loseWatermark = false;
+  let advanceOnBuild = false;
   let watermarkCalls = 0;
   const triggeredPipelines = [];
 
@@ -191,6 +193,7 @@ test('Wave 2 [P0-2]: decoupled cloud comm vs wechat comm_wechat CSVs, quiet-tick
     }
     if (req.url === '/ontology/watermarks') {
       watermarkCalls += 1;
+      if (loseWatermark && watermarkCalls >= 2) return res.writeHead(503).end();
       if (advanceMidReceiptCheck && watermarkCalls >= 2) {
         watermarkToken = 'wm-seq-advanced-999';
       }
@@ -239,6 +242,7 @@ test('Wave 2 [P0-2]: decoupled cloud comm vs wechat comm_wechat CSVs, quiet-tick
     if (req.url === '/ontology/services/run_pipeline') {
       const p = pipelineDefs.find(x => x.id === body.pipelineId);
       triggeredPipelines.push(p.name);
+      if (advanceOnBuild) watermarkToken = 'wm-after-own-write';
       const snap = snapshots.get(body.inputSnapshots[p.definition.primaryInput]);
       const appliedAt = snap.rowCount ? new Date().toISOString() : null;
       const indexTxIds = snap.rowCount ? [randomUUID()] : [];
@@ -409,6 +413,27 @@ test('Wave 2 [P0-2]: decoupled cloud comm vs wechat comm_wechat CSVs, quiet-tick
   assert.equal(r5.receiptVerification.comm.status, 'error');
   assert.equal(r5.receiptVerification.comm.code, 'WATERMARK_ADVANCED');
   advanceMidReceiptCheck = false;
+
+  // 只有微信文件变化，本轮写入会推进整个本体的水位。
+  advanceOnBuild = true;
+  writeFileSync(join(fx.inputDir, 'comm_intake_wechat.csv'), 'previous\n');
+  const refresh = () => extractPipelineInputs({
+    homeDir: fx.home, outputDir: fx.inputDir, gatewayUrl, token, overridesPath: null,
+    collectAndIngestFn: makeCapture({ wechatPartial: true }),
+    nowMs: Date.now() + 3 * QUIET_INTAKE_RECEIPT_MAX_AGE_MS,
+  });
+  const changed = await refresh();
+  assert.deepEqual(changed.pipelineTrigger.triggered.map(p => p.name), ['comm-intake-wechat-pipeline']);
+  assert.equal(changed.receiptVerification.comm.status, 'published');
+  assert.equal(changed.receiptVerification.comm_wechat.reason, 'csv_changed_fresh_build');
+  assert.equal(watermarkToken, 'wm-after-own-write');
+
+  // 读取失败不能当作并发变更，更不能补签。
+  loseWatermark = true;
+  watermarkCalls = 0;
+  const unavailable = await refresh();
+  assert.equal(unavailable.receiptVerification.comm.code, 'WATERMARK_UNAVAILABLE');
+  loseWatermark = false;
 
   // verifyCompanyInput('comm' | 'comm_wechat' | unknown)
   assert.equal(companyFailureCode(new Error('未知采集类型')), 'UNKNOWN_SOURCE');
