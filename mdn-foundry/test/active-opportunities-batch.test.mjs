@@ -344,6 +344,48 @@ test('清单和两份首页区分确认状态、业务轨道和币种，汇总�
   assert.ok(masked.byTrackAndConfirmation.every(group => group.totalsByCurrency.length === 0));
 });
 
+function confirmedSalesFixture(overrides) {
+  const rows = overrides.map((fields, i) => row('Opportunity', String(i), {
+    name: '商机' + i, stage: 'lead', pipelineTrack: 'client_sales', confirmationState: 'confirmed',
+    currency: 'CNY', ...fields,
+  }));
+  return {
+    async queryAll({ type }) { return type === 'Opportunity' ? rows : []; },
+    async follow() { return []; },
+  };
+}
+
+test('明确未定价时不累计旧金额，保留可见的零金额和历史报价', async () => {
+  const objects = confirmedSalesFixture([
+    { amount: 700, pricingStatus: 'unpriced' }, { amount: 20 }, { amount: 0, currency: 'USD' }, {},
+  ]);
+  const result = await list({}, { objects });
+  const totals = [{ currency: 'CNY', totalAmount: 20 }, { currency: 'USD', totalAmount: 0 }];
+  assert.deepEqual(result.totalsByCurrency, totals);
+  assert.deepEqual(result.byTrackAndConfirmation[0].totalsByCurrency, totals);
+  assert.deepEqual(result.confirmedClientSales, { count: 4, totalsByCurrency: totals });
+});
+
+test('已确认销售排除与销售轨道冲突的招聘标识，全量和原轨道分组保留这些记录', async () => {
+  const objects = confirmedSalesFixture([
+    { amount: 20 }, { amount: 40, opportunityType: 'recruiting' },
+    { amount: 60, mlCommercialSegment: 'recruiting_pipeline' },
+  ]);
+  const result = await list({}, { objects });
+  assert.deepEqual(result.confirmedClientSales, { count: 1, totalsByCurrency: [{ currency: 'CNY', totalAmount: 20 }] });
+  assert.equal(result.count, 3);
+  assert.deepEqual(result.byTrackAndConfirmation, [{
+    pipelineTrack: 'client_sales', confirmationState: 'confirmed', count: 3,
+    totalsByCurrency: [{ currency: 'CNY', totalAmount: 120 }],
+  }]);
+  assert.ok(result.items.every(item => !Object.hasOwn(item, 'mlCommercialSegment')));
+  const filtered = await list({ excludeRecruiting: true }, { objects });
+  assert.deepEqual(filtered.items.map(item => item.id), ['0']);
+  for (const name of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
+    assert.deepEqual((await register().handlers.get(name)({}, { objects })).activeOpportunities, result);
+  }
+});
+
 const hygiene = register().handlers.get('AnalyzeCrmPipelineHygiene');
 const asOfIso = '2026-12-29T12:00:00.000Z';
 const old = '2026-11-01T12:00:00.000Z';

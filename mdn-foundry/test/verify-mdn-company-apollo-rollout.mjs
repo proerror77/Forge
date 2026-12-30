@@ -5,7 +5,7 @@ import { prepareBackup } from './prepare-mdn-test-backup.mjs';
 import { execFile } from 'node:child_process';
 import { createServer, request as forwardHttp } from 'node:http';
 import { once } from 'node:events';
-import { chmod, copyFile, readFile, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, readFile, realpath, mkdir, readdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -285,6 +285,20 @@ acceptance: try {
   const runtimePath=join(fixture,'signed-runtime.json');
   const runtimeFiles={
     'runtime/mcp-permissions-matrix.json':'mdn-foundry/pa/mcp-permissions-matrix.json',
+    'runtime/lib/atomic-store.mjs':'mdn-foundry/deploy/lib/atomic-store.mjs',
+    'runtime/lib/contact-routing-vault.mjs':'mdn-foundry/deploy/lib/contact-routing-vault.mjs',
+    'runtime/sync/collector-receipt.mjs':'mdn-foundry/sync/collector-receipt.mjs',
+    'runtime/sync/comm-archive-suppression.mjs':'mdn-foundry/sync/comm-archive-suppression.mjs',
+    'runtime/sync/collect-comm-intake.mjs':'mdn-foundry/sync/collect-comm-intake.mjs',
+    'runtime/sync/unified-channel-bus.mjs':'mdn-foundry/sync/unified-channel-bus.mjs',
+    'runtime/sync/foundry-pipeline-trigger.mjs':'mdn-foundry/sync/foundry-pipeline-trigger.mjs',
+    'runtime/sync/pii-sanitizer.mjs':'mdn-foundry/sync/pii-sanitizer.mjs',
+    'runtime/sync/personal-intake-action.mjs':'mdn-foundry/sync/personal-intake-action.mjs',
+    'runtime/sync/wechat-fts-fallback.mjs':'mdn-foundry/sync/wechat-fts-fallback.mjs',
+    'runtime/sync/organization-names.mjs':'mdn-foundry/sync/organization-names.mjs',
+    'runtime/sync/route-dual-intake.mjs':'mdn-foundry/sync/route-dual-intake.mjs',
+    'runtime/sync/wechat-itinerary.mjs':'mdn-foundry/sync/wechat-itinerary.mjs',
+    'runtime/sync/wechat-itinerary-ocr.swift':'mdn-foundry/sync/wechat-itinerary-ocr.swift',
     'runtime/sync/extract-pipeline-inputs.mjs':'mdn-foundry/sync/extract-pipeline-inputs.mjs',
     'omcp/runtime/gateway.mjs':'mdn-mcp/gateway.mjs','omcp/runtime/app-scopes.json':'mdn-mcp/app-scopes.json',
     'omcp/runtime/oauth21.mjs':'mdn-mcp/oauth21.mjs',
@@ -797,6 +811,10 @@ acceptance: try {
   await symlink(oldSlot,activeSlot);
 
   const applied=requireResult(await run('apply',release),0,'applied');
+  const stagedSlotDir=await realpath(activeSlot);
+  const stagedExtractor=await import(pathToFileURL(join(stagedSlotDir,'runtime/sync/extract-pipeline-inputs.mjs')).href);
+  assert.equal(typeof stagedExtractor.extractPipelineInputs,'function');
+  assert.equal(typeof stagedExtractor.verifyCommSnapshot,'function');
   assert.deepEqual(applied.alignment,(await reader.getSolutionInstallationAlignment(anchor.id)).alignment);
   const active=await reader.getSolutionInstallation(applied.installationId);
   const upgradeProjection=(await independent.active()).projection===actual.projection?'in-place':'rebuilt';

@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 // Checkouts share the repository module. Installed runtimes are sibling homes.
 const repositoryBus = new URL('../../mdn-foundry/sync/unified-channel-bus.mjs', import.meta.url);
-const { readFreshUnifiedChannelSnapshot, withChannelBusLock } = await import(
+const { readFreshUnifiedChannelSnapshot, withChannelBusLock, tryWithChannelBusLock } = await import(
   existsSync(repositoryBus) ? repositoryBus.href : join(homedir(), '.mdn-company/runtime/sync/unified-channel-bus.mjs')
 );
 import { actionWindow, confirmedWindow, extendWechatWindow, reviewWechatBeforeFloor, segmentWechat, selectWechatPeers } from './wechat-window.mjs';
@@ -2033,8 +2033,35 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
   // or absent route never authorizes an independent all-account scan.
   const supplement = sharedOnly && (!deps.readSnapshot || deps.readWindow);
   if (supplement && !deps.windowLocked) {
-    return withLock('personal-life-wechat-window',
-      () => collectWeChatChannel(days, maxChats, msgsPerChat, { ...deps, windowLocked: true }));
+    if (deps.withLock) {
+      return deps.withLock('personal-life-wechat-window',
+        () => collectWeChatChannel(days, maxChats, msgsPerChat, { ...deps, windowLocked: true }));
+    }
+    const tryLock = deps.tryWithLock ?? tryWithChannelBusLock;
+    const attempt = await tryLock(
+      'personal-life-wechat-window',
+      () => collectWeChatChannel(days, maxChats, msgsPerChat, { ...deps, windowLocked: true }),
+    );
+    if (attempt.acquired) return attempt.value;
+    return {
+      status: 'unavailable',
+      cacheHit: false,
+      busBusy: true,
+      busHolderOwner: attempt.holderOwner,
+      stale: true,
+      unknownShards: [],
+      ...(deps.incremental ? { checkpoint: actionWindow(null, deps.prior, nowMs, cutoffMs) } : {}),
+      checkedChatCount: null,
+      staleChatCount: null,
+      ftsFailureCount: null,
+      staleChats: [],
+      ftsFallbackUsed: false,
+      ftsRecoveredThreads: 0,
+      ftsRecoveredMessages: 0,
+      ftsLatestTs: null,
+      warnings: [`Unified channel bus busy (${attempt.holderOwner}); deferred WeChat window supplement without blocking.`],
+      threads: [],
+    };
   }
   const unified = readFresh();
   const wechatTransport = unified?.channelStatus?.wechat;
@@ -2246,8 +2273,8 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
     };
   }
 
-  // 2. Fallback: acquire shared bus lock before calling wx directly
-  return withLock('personal-life-wechat', async () => {
+  // 2. Fallback: acquire shared bus lock non-blockingly before calling wx directly
+  const runDirectWechatFallback = async () => {
   const sessionsRes = await runCommand('wx', ['--with-meta', 'sessions', '-n', '120', '--json'], 30_000);
   const parsed = sessionsRes.ok ? parseJsonBestEffort(sessionsRes.stdout) : null;
   const rawSessions = Array.isArray(parsed) ? parsed : parsed?.sessions ?? parsed?.data;
@@ -2477,7 +2504,31 @@ export async function collectWeChatChannel(days = 7, maxChats = 30, msgsPerChat 
     warnings,
     threads,
   };
-  });
+  };
+  if (deps.withLock) {
+    return deps.withLock('personal-life-wechat', runDirectWechatFallback);
+  }
+  const tryLock = deps.tryWithLock ?? tryWithChannelBusLock;
+  const directAttempt = await tryLock('personal-life-wechat', runDirectWechatFallback);
+  if (directAttempt.acquired) return directAttempt.value;
+  return {
+    status: 'unavailable',
+    cacheHit: false,
+    busBusy: true,
+    busHolderOwner: directAttempt.holderOwner,
+    stale: true,
+    checkedChatCount: null,
+    staleChatCount: null,
+    ftsFailureCount: null,
+    unknownShards: [],
+    staleChats: [],
+    ftsFallbackUsed: false,
+    ftsRecoveredThreads: 0,
+    ftsRecoveredMessages: 0,
+    ftsLatestTs: null,
+    warnings: [`Unified channel bus busy (${directAttempt.holderOwner}); skipped overlapping direct wx collection.`],
+    threads: [],
+  };
 }
 
 export async function collectFeishuCalendarAndTasksChannel(nowDate, options = {}) {
@@ -2783,7 +2834,7 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, dep
     return { status: 'unavailable', cacheHit: false, error: 'gws_bridge.py not found', threads: [] };
   }
 
-  return withLock('personal-life-gmail', async () => {
+  const runDirectGmailFallback = async () => {
   const primaryQuery = `newer_than:${days}d -category:promotions -category:social -category:forums -category:updates`;
   const bookingQuery = `newer_than:${days}d (reservation OR booking OR itinerary OR flight OR hotel OR ticket OR 机票 OR 酒店 OR 预约 OR 订座)`;
 
@@ -2934,7 +2985,21 @@ export async function collectPersonalGmailChannel(days = 7, maxThreads = 15, dep
     }));
 
   return { status: 'ok', cacheHit: false, totalMatched: orderedMsgs.length, threads };
-  });
+  };
+  if (deps.withLock) {
+    return deps.withLock('personal-life-gmail', runDirectGmailFallback);
+  }
+  const tryLock = deps.tryWithLock ?? tryWithChannelBusLock;
+  const gmailAttempt = await tryLock('personal-life-gmail', runDirectGmailFallback);
+  if (gmailAttempt.acquired) return gmailAttempt.value;
+  return {
+    status: 'unavailable',
+    cacheHit: false,
+    busBusy: true,
+    busHolderOwner: gmailAttempt.holderOwner,
+    error: `Unified channel bus busy (${gmailAttempt.holderOwner})`,
+    threads: [],
+  };
 }
 
 function readBoundedFileHeadAndTail(filePath, maxBytes = 196_608) {

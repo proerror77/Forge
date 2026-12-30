@@ -29,15 +29,18 @@ async function sandbox(t) {
   const ledger = join(dir, 'ledger.json');
   const anchor = join(state, 'comm-intake-archive.anchor.json');
   const marker = join(code, 'comm-intake-archive.required.json');
+  const libDir = join(homeDir, 'lib');
   mkdirSync(code, { mode: 0o700 });
   mkdirSync(state, { mode: 0o700 });
+  mkdirSync(libDir, { mode: 0o700 });
   for (const name of ['comm-archive-suppression', 'collect-comm-intake', 'extract-pipeline-inputs']) {
     copyFileSync(new URL(name + '.mjs', import.meta.url), join(code, name + '.mjs'));
   }
   for (const name of ['pii-sanitizer', 'personal-intake-action', 'unified-channel-bus',
-    'wechat-fts-fallback', 'organization-names', 'foundry-pipeline-trigger']) {
+    'wechat-fts-fallback', 'organization-names', 'foundry-pipeline-trigger', 'collector-receipt']) {
     symlinkSync(new URL(name + '.mjs', import.meta.url), join(code, name + '.mjs'));
   }
+  symlinkSync(new URL('../deploy/lib/atomic-store.mjs', import.meta.url), join(libDir, 'atomic-store.mjs'));
   const load = name => import(pathToFileURL(join(code, name + '.mjs')));
   const { loadArchiveSuppression } = await load('comm-archive-suppression');
   const { collectAndIngest } = await load('collect-comm-intake');

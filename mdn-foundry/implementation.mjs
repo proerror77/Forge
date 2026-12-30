@@ -3406,8 +3406,8 @@ async function followStoredField(objects, items, link, targetType, field, strict
 // 只累计调用者确实可见的数字金额，不把隐藏或未定价金额按零元披露。
 function opportunityTotals(items) {
   const totals = new Map();
-  for (const { amount, currency } of items) {
-    if (typeof amount !== 'number') continue;
+  for (const { amount, currency, pricingStatus } of items) {
+    if (pricingStatus === 'unpriced' || typeof amount !== 'number') continue;
     const key = currency ?? 'UNSPECIFIED';
     totals.set(key, (totals.get(key) ?? 0) + amount);
   }
@@ -3415,7 +3415,13 @@ function opportunityTotals(items) {
     .map(([currency, totalAmount]) => ({ currency, totalAmount }));
 }
 
-function summarizeOpportunities(items) {
+function isRecruitingOpportunity(properties) {
+  return properties.opportunityType === 'recruiting' ||
+    properties.pipelineTrack === 'talent_recruiting' ||
+    properties.mlCommercialSegment === 'recruiting_pipeline';
+}
+
+function summarizeOpportunities(items, sales) {
   const groups = new Map();
   for (const item of items) {
     const pipelineTrack = item.pipelineTrack ?? 'unknown';
@@ -3428,12 +3434,10 @@ function summarizeOpportunities(items) {
     .map(([, { pipelineTrack, confirmationState, rows }]) => ({
       pipelineTrack, confirmationState, count: rows.length, totalsByCurrency: opportunityTotals(rows),
     }));
-  const sales = byTrackAndConfirmation.find(group =>
-    group.pipelineTrack === 'client_sales' && group.confirmationState === 'confirmed');
   return {
     count: items.length,
     totalsByCurrency: opportunityTotals(items),
-    confirmedClientSales: { count: sales?.count ?? 0, totalsByCurrency: sales?.totalsByCurrency ?? [] },
+    confirmedClientSales: { count: sales.length, totalsByCurrency: opportunityTotals(sales) },
     byTrackAndConfirmation,
     items,
   };
@@ -3452,14 +3456,7 @@ async function listActiveOpportunities({
     if (!stage && OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage)) return false;
     if (pipelineTrack && opp.properties.pipelineTrack !== pipelineTrack) return false;
     if (opportunityType && opp.properties.opportunityType !== opportunityType) return false;
-    if (
-      excludeRecruiting &&
-      (opp.properties.opportunityType === 'recruiting' ||
-        opp.properties.pipelineTrack === 'talent_recruiting' ||
-        opp.properties.mlCommercialSegment === 'recruiting_pipeline')
-    ) {
-      return false;
-    }
+    if (excludeRecruiting && isRecruitingOpportunity(opp.properties)) return false;
     return true;
   });
 
@@ -3471,6 +3468,7 @@ async function listActiveOpportunities({
   ]);
 
   const items = [];
+  const sales = [];
   for (const opp of stageFiltered) {
     const org = orgsByOpp.get(opp.ref.id)?.[0] ?? null;
     const ownerPerson = ownersByOpp.get(opp.ref.id)?.[0] ?? null;
@@ -3478,6 +3476,10 @@ async function listActiveOpportunities({
     const referredByPerson = referrersByOpp.get(opp.ref.id)?.[0] ?? null;
     if (ownerPersonId && ownerPerson?.ref.id !== ownerPersonId) continue;
     if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
+    if (opp.properties.pipelineTrack === 'client_sales' && opp.properties.confirmationState === 'confirmed' &&
+        !isRecruitingOpportunity(opp.properties)) {
+      sales.push(opp.properties);
+    }
     const amount = opp.properties.amount ?? null;
     const currency = opp.properties.currency ?? null;
     items.push({
@@ -3508,7 +3510,7 @@ async function listActiveOpportunities({
     });
   }
   items.sort((a, b) => (b.amount ?? -1) - (a.amount ?? -1) || a.id.localeCompare(b.id));
-  return summarizeOpportunities(items);
+  return summarizeOpportunities(items, sales);
 }
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {

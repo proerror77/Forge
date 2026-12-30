@@ -1423,7 +1423,17 @@ async function main() {
   const nodeBin = process.execPath;
   assertNoTempWorktreeRef('nodeBin', nodeBin);
 
+  const runtimeLibDir = join(runtimeDir, 'lib');
+  await mkdir(runtimeLibDir, { recursive: true, mode: 0o700 });
+  await copyFile(join(scriptDir, 'lib', 'atomic-store.mjs'), join(runtimeLibDir, 'atomic-store.mjs'));
+  await copyFile(join(scriptDir, 'lib', 'contact-routing-vault.mjs'), join(runtimeLibDir, 'contact-routing-vault.mjs'));
+  await chmod(join(runtimeLibDir, 'atomic-store.mjs'), 0o600);
+  await chmod(join(runtimeLibDir, 'contact-routing-vault.mjs'), 0o600);
+
   await copyFile(join(scriptDir, 'resident-host.mjs'), runtimeHostDst);
+  await copyFile(join(scriptDir, 'crm-console-api.mjs'), join(runtimeDir, 'crm-console-api.mjs'));
+  await copyFile(join(scriptDir, 'crm-console-auth.mjs'), join(runtimeDir, 'crm-console-auth.mjs'));
+  await copyFile(join(scriptDir, 'crm-console.html'), join(runtimeDir, 'crm-console.html'));
   await copyFile(join(scriptDir, 'engine-publish.mjs'), runtimeEnginePublishDst);
   await copyFile(join(scriptDir, 'upgrade-engine.sh'), runtimeUpgradeEngineDst);
   await copyFile(join(mdnFoundryDir, 'pa', 'mcp-permissions-matrix.json'), runtimePolicyPath);
@@ -1434,6 +1444,8 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'sales-lookup.mjs'), runtimeSalesLookupDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'comm-archive-suppression.mjs'), join(runtimeSyncDir, 'comm-archive-suppression.mjs'));
   await chmod(join(runtimeSyncDir, 'comm-archive-suppression.mjs'), 0o600);
+  await copyFile(join(mdnFoundryDir, 'sync', 'collector-receipt.mjs'), join(runtimeSyncDir, 'collector-receipt.mjs'));
+  await chmod(join(runtimeSyncDir, 'collector-receipt.mjs'), 0o600);
   await copyFile(join(mdnFoundryDir, 'sync', 'collect-comm-intake.mjs'), runtimeCommIntakeDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'unified-channel-bus.mjs'), runtimeUnifiedBusDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-fts-fallback.mjs'), runtimeWechatFtsDst);
@@ -1442,11 +1454,17 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'organization-names.mjs'), runtimeOrganizationNamesDst);
   await copyFile(join(mdnFoundryDir, 'sync', 'schedule-identity.mjs'), join(runtimeSyncDir, 'schedule-identity.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'foundry-pipeline-trigger.mjs'), join(runtimeSyncDir, 'foundry-pipeline-trigger.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'extract-pipeline-inputs.mjs'), join(runtimeSyncDir, 'extract-pipeline-inputs.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'extract-aux-pipeline-inputs.mjs'), join(runtimeSyncDir, 'extract-aux-pipeline-inputs.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'extract-seo-geo-inputs.mjs'), join(runtimeSyncDir, 'extract-seo-geo-inputs.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'verify-company-input.mjs'), join(runtimeSyncDir, 'verify-company-input.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'verify-aux-receipts.mjs'), join(runtimeSyncDir, 'verify-aux-receipts.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'pii-sanitizer.mjs'), join(runtimeSyncDir, 'pii-sanitizer.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'personal-intake-action.mjs'), join(runtimeSyncDir, 'personal-intake-action.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'route-dual-intake.mjs'), join(runtimeSyncDir, 'route-dual-intake.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-itinerary.mjs'), join(runtimeSyncDir, 'wechat-itinerary.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'wechat-itinerary-ocr.swift'), join(runtimeSyncDir, 'wechat-itinerary-ocr.swift'));
+  await chmod(join(runtimeSyncDir, 'wechat-itinerary-ocr.swift'), 0o600);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimeEnginePublishDst, 0o755);
   await chmod(runtimeUpgradeEngineDst, 0o755);

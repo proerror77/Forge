@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import timers from 'node:timers/promises';
 
 const sources = {
+  comm: ['comm-intake-pipeline', 'comm-intake-csv', 'comm_intake.csv'],
+  comm_wechat: ['comm-intake-wechat-pipeline', 'comm-intake-wechat-csv', 'comm_intake_wechat.csv'],
   organizations: ['crm-organizations-pipeline', 'crm-org-csv', 'crm_organizations.csv'],
   persons: ['crm-persons-pipeline', 'crm-person-csv', 'crm_persons.csv'],
   tasks: ['feishu-bound-task-completion-pipeline', 'feishu-bound-task-signals-csv', 'feishu_task_completion_signals.csv'],
@@ -19,6 +21,16 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const digest = /^[0-9a-f]{64}$/;
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
+
+// 与 formatCsv 对齐，双引号内的换行不是行边界，成对的双引号不改变引用状态。
+export function rowCount(bytes) {
+  let quoted = false, rows = -1;
+  for (const byte of bytes) {
+    if (byte === 34) quoted = !quoted;
+    if (!quoted && byte === 10) rows++;
+  }
+  return !quoted && bytes.at(-1) === 10 ? rows : -1;
+}
 
 function checked(path, directory = false, secret = false) {
   const st = lstatSync(path);
@@ -84,9 +96,11 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
       const { payload, signature } = JSON.parse(readFileSync(checked(path), 'utf8'));
       const [prior] = payload.inputs;
       const publicKey = createPublicKey(readFileSync(checked(join(dir, 'collector-public.pem'))));
+      const priorBytes = readFileSync(checked(inputPath));
       check(publicKey.asymmetricKeyType === 'ed25519' && Object.entries(scope).every(([k, v]) => payload[k] === v) && payload.inputs.length === 1 &&
-        prior.connectionId === connectionId && prior.complete === true && prior.rows === 0 &&
-        prior.contentSha256 === hash(readFileSync(checked(inputPath))) &&
+        prior.connectionId === connectionId && prior.complete === true &&
+        Number.isSafeInteger(prior.rows) && prior.rows >= 0 && prior.rows === rowCount(priorBytes) &&
+        prior.contentSha256 === hash(priorBytes) &&
         new Date(prior.collectedAt).toISOString() === prior.collectedAt && prior.collectedAt < collectedAt &&
         verify(null, Buffer.from(JSON.stringify(canonical(payload))), publicKey, Buffer.from(signature, 'base64')),
         '账单连续采集锚点无效');

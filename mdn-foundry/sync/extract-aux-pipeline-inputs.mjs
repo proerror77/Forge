@@ -10,7 +10,7 @@
  * Consumed natively by Foundry D1 Pipelines (`schedule-events-pipeline`, `meeting-minutes-pipeline`, `sales-assets-pipeline`)
  * with SHA-256 InputSnapshots, Data Expectations, Normalization, Indexing (`user_wins`) & Lineage.
  */
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -745,6 +745,21 @@ function singleLarkResult(body, count) {
   checkTotal(undefined, count, false, '飞书总数不符', body, meta, data);
 }
 
+const LARK_MINUTES_ATTEMPT_TIMEOUT_MS = 25_000;
+
+export function isTransientLarkMinutesFailure(errOrOut) {
+  if (!errOrOut || typeof errOrOut !== 'object') return false;
+  if (errOrOut.killed === true || errOrOut.signal === 'SIGTERM') return true;
+  const code = String(errOrOut.code ?? '').trim();
+  if (['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'SIGTERM'].includes(code)) return true;
+  const haystack = [errOrOut.message, errOrOut.stderr, errOrOut.stdout]
+    .filter(v => typeof v === 'string' && v.length > 0)
+    .join(' ');
+  return /\b(?:ETIMEDOUT|ECONNRESET|EAI_AGAIN|SIGTERM)\b/i.test(haystack) ||
+    /(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?|http[_\s-]*status|["']?(?:http_?status|status_?code|status)["']?\s*[:=])\s*(?:429|502|503|504)\b/i.test(haystack) ||
+    /\b(?:429\s+Too\s+Many\s+Requests|502\s+Bad\s+Gateway|503\s+Service\s+Unavailable|504\s+Gateway\s+Timeout)\b/i.test(haystack);
+}
+
 async function fetchFeishuMinutesIntoMap({
   minutesById,
   orgs,
@@ -761,8 +776,34 @@ async function fetchFeishuMinutesIntoMap({
   emptyArtifactQuarantine = null,
   adjudications = null,
   now = new Date(),
+  retryDelayMs = 1500,
 }) {
   let newMinutesCount = 0;
+  const runLarkMinutesCmd = async (args, opts = {}) => {
+    const boundedOpts = {
+      ...opts,
+      timeout: Math.min(Number(opts.timeout) || LARK_MINUTES_ATTEMPT_TIMEOUT_MS, LARK_MINUTES_ATTEMPT_TIMEOUT_MS),
+    };
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await runCommand(larkCli, args, boundedOpts);
+        if (res && res.ok === false && isTransientLarkMinutesFailure(res) && attempt < 2) {
+          if (retryDelayMs > 0) await new Promise(r => setTimeout(r, retryDelayMs * (attempt + 1)));
+          continue;
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2 && isTransientLarkMinutesFailure(err)) {
+          if (retryDelayMs > 0) await new Promise(r => setTimeout(r, retryDelayMs * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  };
   try {
     const startDate = new Date(now.getTime() - 14 * 86400_000).toISOString().slice(0, 10);
     const endDate = now.toISOString();
@@ -771,10 +812,10 @@ async function fetchFeishuMinutesIntoMap({
     const pages = new Set();
     do {
       if (pages.size >= 100) throw new Error('妙记分页超限');
-      const searchOut = await runCommand(larkCli, [
+      const searchOut = await runLarkMinutesCmd([
         'minutes', '+search', '--as', 'user', ...(fullScan ? ['--end', endDate] : ['--start', startDate]),
         '--page-size', '20', '--format', 'json', ...(pageToken ? ['--page-token',pageToken] : []),
-      ], { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 });
+      ], { env, timeout: LARK_MINUTES_ATTEMPT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
       const parsed = larkResponse(searchOut);
       const data = parsed.data;
       if (!Array.isArray(data?.items)) throw new Error('缺失妙记列表');
@@ -808,9 +849,9 @@ async function fetchFeishuMinutesIntoMap({
       let metadata = m;
       if (needsMetadata) {
         try {
-          const result = await runCommand(larkCli, [
+          const result = await runLarkMinutesCmd([
             'minutes', 'minutes', 'get', '--minute-token', tokenKey, '--as', 'user', '--format', 'json',
-          ], { env, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+          ], { env, timeout: LARK_MINUTES_ATTEMPT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
           const parsed = larkResponse(result);
           singleLarkResult(parsed, 1);
           metadata = parsed?.data?.minute;
@@ -845,10 +886,9 @@ async function fetchFeishuMinutesIntoMap({
       let todoText = '';
       let isEmptyUpstreamArtifact = false;
       try {
-        const detOut = await runCommand(
-          larkCli,
+        const detOut = await runLarkMinutesCmd(
           ['minutes', '+detail', '--as', 'user', '--minute-tokens', tokenKey, '--summary', '--todo', '--format', 'json'],
-          { env, timeout: 45_000, maxBuffer: 8 * 1024 * 1024 },
+          { env, timeout: LARK_MINUTES_ATTEMPT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
         );
         const det = larkResponse(detOut);
         singleLarkResult(det, 1);
@@ -1048,17 +1088,22 @@ export async function extractMeetingMinutesOnly(opts = {}) {
 
   if (!dryRun) mkdirSync(outputDir, { recursive: true });
 
-  const [orgs, opps, existingEvidences] = await Promise.all([
+  const fullScan = Boolean(opts.minutesFullScan);
+  const [orgs, opps, existingEvidences, existingSchedules] = await Promise.all([
     queryAllObjects(gatewayUrl, token, 'Organization', fetchImpl),
     queryAllObjects(gatewayUrl, token, 'Opportunity', fetchImpl),
     queryAllObjects(gatewayUrl, token, 'Evidence', fetchImpl),
+    fullScan ? queryAllObjects(gatewayUrl, token, 'ScheduleEvent', fetchImpl) : Promise.resolve([]),
   ]);
   const oppByOrgId = await buildOppByOrgId(gatewayUrl, token, opps, fetchImpl);
   const minutesPolicy = loadMinutesPolicy(homeDir);
   const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
     ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
 
-  const minutesById = seedExistingMinutesMap(existingEvidences);
+  const existingMinutes = seedExistingMinutesMap(existingEvidences);
+  // In --full-minutes mode, rebuild feishu_minutes from upstream so opportunity/org attribution changes heal cleanly,
+  // while preserving valid action-owned meetingFollowThroughStatus and emitting schedule-derived ev-cal-* rows.
+  const minutesById = fullScan ? new Map() : existingMinutes;
   const newMinutesCount = await fetchFeishuMinutesIntoMap({
     minutesById,
     orgs,
@@ -1068,11 +1113,51 @@ export async function extractMeetingMinutesOnly(opts = {}) {
     runCommand,
     warnings,
     identityIssues,
-    fullScan: Boolean(opts.minutesFullScan),
+    fullScan,
+    allowEmpty: minutesPolicy.allowEmptyArtifactQuarantine,
     minutesCounts,
     adjudications: minutesPolicy.adjudications,
     now,
+    ...(opts.minutesRetryDelayMs !== undefined ? { retryDelayMs: opts.minutesRetryDelayMs } : {}),
   });
+
+  if (fullScan) {
+    const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
+    for (const [id, row] of minutesById) {
+      const old = existingMinutes.get(id);
+      if (row.sourceSystem === 'feishu_minutes' && old?.sourceSystem === 'feishu_minutes' &&
+          followThroughStatuses.has(old.meetingFollowThroughStatus)) {
+        row.meetingFollowThroughStatus = old.meetingFollowThroughStatus;
+      }
+    }
+    const personalDenyIds = opts.personalDenyIds instanceof Set
+      ? opts.personalDenyIds
+      : (opts.requirePersonalDenyList === false
+          ? new Set()
+          : await loadPersonalCalendarDenyIds(fetchImpl).catch(() => new Set()));
+    for (const scObj of existingSchedules) {
+      const p = scObj?.properties ?? {};
+      const scId = scObj?.ref?.id ?? p.id ?? '';
+      if (!scId || isPersonalCalendarEvent(p.name, p.agendaSummary, p.externalCalendarEventId, personalDenyIds)) continue;
+      const sc = {
+        ...p,
+        id: scId,
+        matchedOrganizationId: cleanReference(p.matchedOrganizationId),
+        matchedOpportunityId: cleanReference(p.matchedOpportunityId),
+        relationshipReview: p.relationshipReview ?? '',
+      };
+      if (!sc.eventKind || !sc.status) continue;
+      if (sc.status === 'cancelled' || !sc.matchedOrganizationId ||
+          !['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
+      const end = Date.parse(sc.endAt);
+      if (!Number.isFinite(end)) continue;
+      if (end > now.getTime()) continue;
+      const evId = 'ev-cal-' + createHash('sha256').update(sc.id).digest('hex').slice(0, 20);
+      if (now.getTime() - end > 14 * 86400_000 && !existingMinutes.has(evId)) continue;
+      if (!sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview) continue;
+      minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
+    }
+  }
 
   const { blockedEvidence } = collectDuplicateScheduleEvidence(minutesById);
   const minutesRows = [...minutesById.values()]
@@ -1413,13 +1498,22 @@ export async function extractAuxPipelineInputs(opts = {}) {
   }
 
   // =========================================================================
-  // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, SHA-256 versioned)
+  // 3. sales_assets.csv (Local ~/Documents/Forge/sales/ catalog, pinned Git commit SHA)
   // =========================================================================
-  const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
   const assetCsvPath = join(outputDir, 'sales_assets.csv');
-  const assetWrite = dryRun
-    ? { path: assetCsvPath, changed: false, skipped: true, rows: assetRows.length }
-    : writeCsvIfChanged(assetCsvPath, assetHeaders, assetRows);
+  let assetWrite;
+  let assetRowCount = 0;
+  try {
+    const { assetHeaders, assetRows } = readAssetCatalog(salesDir);
+    assetRowCount = assetRows.length;
+    assetWrite = dryRun
+      ? { path: assetCsvPath, changed: false, skipped: true, rows: assetRows.length }
+      : writeCsvIfChanged(assetCsvPath, assetHeaders, assetRows);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    warnings.push(`Sales assets Git HEAD snapshot unverified (${msg}); retained existing sales_assets.csv`);
+    assetWrite = { path: assetCsvPath, changed: false, skipped: true, reason: msg, rows: 0 };
+  }
 
   let taskCompletionSignals = null;
   try {
@@ -1481,7 +1575,7 @@ export async function extractAuxPipelineInputs(opts = {}) {
     files: {
       schedule_events: { path: scheduleCsvPath, rows: scheduleRows.length, feishuCalendarExtracted: feishuCalCount },
       meeting_minutes: { path: minutesCsvPath, rows: minutesRows.length, newMinutes: newMinutesCount, completedScheduleEvidences: completedSchedEvCount },
-      sales_assets: { path: assetCsvPath, rows: assetRows.length },
+      sales_assets: { path: assetCsvPath, rows: assetRowCount },
       ...(taskCompletionSignals ? { feishu_task_completion_signals: taskCompletionSignals } : {}),
     },
     csvChanges: {
@@ -1506,18 +1600,132 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
 }
 
-function readAssetCatalog(salesDir) {
+function hasGitWorktreeAncestor(startDir) {
+  let cur = resolve(startDir);
+  for (;;) {
+    if (existsSync(join(cur, '.git'))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+function pinForgeGitSnapshotContext(salesDir, gitExec = execFileSync) {
+  const allowDirty = process.env.MDN_FORGE_ALLOW_DIRTY_SALES === '1';
+  if (allowDirty) return { mode: 'disk' };
+  const inGitAncestor = hasGitWorktreeAncestor(salesDir);
+  let repoRoot;
+  try {
+    repoRoot = gitExec('git', ['-C', salesDir, 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim();
+  } catch (err) {
+    if (inGitAncestor) {
+      throw Object.assign(
+        new Error(`Forge Git worktree detected at ${salesDir} but git rev-parse failed: ${err?.message ?? err}`),
+        { code: 'FORGE_GIT_SNAPSHOT_UNVERIFIED' },
+      );
+    }
+    return { mode: 'disk' };
+  }
+  if (!repoRoot) {
+    if (inGitAncestor) {
+      throw Object.assign(new Error(`Empty git toplevel for ${salesDir}`), { code: 'FORGE_GIT_SNAPSHOT_UNVERIFIED' });
+    }
+    return { mode: 'disk' };
+  }
+  let headCommit;
+  try {
+    headCommit = gitExec('git', ['-C', repoRoot, 'rev-parse', '--verify', 'HEAD^{commit}'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim();
+  } catch (err) {
+    throw Object.assign(
+      new Error(`Forge Git HEAD commit unverified in ${repoRoot}: ${err?.message ?? err}`),
+      { code: 'FORGE_GIT_SNAPSHOT_UNVERIFIED' },
+    );
+  }
+  const realSales = existsSync(salesDir) ? realpathSync(salesDir) : resolve(salesDir);
+  const realRepo = existsSync(repoRoot) ? realpathSync(repoRoot) : resolve(repoRoot);
+  if (realSales !== realRepo && !realSales.startsWith(realRepo + '/')) {
+    throw Object.assign(
+      new Error(`Sales directory ${realSales} escaped Git root ${realRepo}`),
+      { code: 'FORGE_GIT_SNAPSHOT_UNVERIFIED' },
+    );
+  }
+  const prefix = realSales === realRepo ? '' : realSales.slice(realRepo.length + 1) + '/';
+  const lsOut = gitExec('git', ['-C', realRepo, 'ls-tree', '-r', '-z', headCommit, ...(prefix ? ['--', prefix] : [])], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 5000,
+  });
+  const trackedSet = new Set();
+  for (const entry of lsOut.split('\0')) {
+    if (!entry) continue;
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx > 0) trackedSet.add(entry.slice(tabIdx + 1));
+  }
+  return { mode: 'git', realRepo, headCommit, prefix, trackedSet, gitExec };
+}
+
+function resolvePublishedForgeAssetSnapshot(salesDir, relativeFile, ctx) {
+  const fullPath = join(salesDir, relativeFile);
+  if (ctx.mode === 'git') {
+    const repoRel = (ctx.prefix + relativeFile).replace(/\\/g, '/');
+    if (!ctx.trackedSet.has(repoRel)) {
+      return null;
+    }
+    try {
+      const committedBytes = ctx.gitExec('git', ['-C', ctx.realRepo, 'show', `${ctx.headCommit}:${repoRel}`], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 5000,
+      });
+      const committedIso = ctx.gitExec('git', ['-C', ctx.realRepo, 'log', '-1', '--format=%cI', ctx.headCommit, '--', repoRel], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }).trim();
+      if (!committedIso) {
+        throw new Error(`Missing commit timestamp for ${ctx.headCommit}:${repoRel}`);
+      }
+      return {
+        bytes: committedBytes,
+        occurredAt: committedIso,
+        canonicalRef: fullPath,
+      };
+    } catch (err) {
+      throw Object.assign(
+        new Error(`Failed reading pinned Git blob ${ctx.headCommit}:${repoRel}: ${err?.message ?? err}`),
+        { code: 'FORGE_GIT_SNAPSHOT_UNVERIFIED' },
+      );
+    }
+  }
+  if (!existsSync(fullPath)) return null;
+  return {
+    bytes: readFileSync(fullPath),
+    occurredAt: statSync(fullPath).mtime.toISOString(),
+    canonicalRef: fullPath,
+  };
+}
+
+export function readAssetCatalog(salesDir, options = {}) {
   const assetHeaders = [
     'id', 'name', 'assetKind', 'version', 'reuseScope', 'status',
     'canonicalRef', 'description',
     'sourceSystem', 'sourceId', 'sourceVersion', 'occurredAt', 'confirmationState',
   ];
+  const ctx = pinForgeGitSnapshotContext(salesDir, options.gitExec ?? execFileSync);
   const assetRows = [];
   for (const item of SALES_ASSET_CATALOG) {
-    const fullPath = join(salesDir, item.file);
-    if (!existsSync(fullPath)) continue;
-    const fileSha = createHash('sha256').update(readFileSync(fullPath)).digest('hex').slice(0, 16);
-    const fileMtimeIso = statSync(fullPath).mtime.toISOString();
+    const snap = resolvePublishedForgeAssetSnapshot(salesDir, item.file, ctx);
+    if (!snap) continue;
+    const fileSha = createHash('sha256').update(snap.bytes).digest('hex').slice(0, 16);
     assetRows.push({
       id: item.id,
       name: item.name,
@@ -1525,16 +1733,16 @@ function readAssetCatalog(salesDir) {
       version: item.version,
       reuseScope: 'client_reusable',
       status: 'active',
-      canonicalRef: fullPath,
+      canonicalRef: snap.canonicalRef,
       description: item.description,
       sourceSystem: 'forge_sales_repo',
       sourceId: item.file,
       sourceVersion: fileSha,
-      occurredAt: fileMtimeIso,
+      occurredAt: snap.occurredAt,
       confirmationState: 'confirmed',
     });
   }
-  return { assetHeaders, assetRows };
+  return { assetHeaders, assetRows, headCommit: ctx.headCommit ?? null };
 }
 
 export async function verifyScheduleSnapshot({
@@ -1835,20 +2043,30 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
     throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
   if (minutesCounts.emptyArtifacts > 0 && !effectiveAllowEmpty)
     throw Object.assign(new Error('妙记空产物需隔离确认'), { minutesCounts, emptyArtifactQuarantine });
+  const existingMinutes = seedExistingMinutesMap(evidence);
   // 全量核对日程派生证据。只从当前 ScheduleEvent 重建，历史 Evidence 仅用于拒绝遗漏。
-  for (const { properties: sc } of events) {
+  for (const { properties: rawSc, ref } of events) {
+    const sc = {
+      ...rawSc,
+      id: rawSc?.id ?? ref?.id ?? '',
+      matchedOrganizationId: cleanReference(rawSc?.matchedOrganizationId),
+      matchedOpportunityId: cleanReference(rawSc?.matchedOpportunityId),
+      relationshipReview: rawSc?.relationshipReview ?? '',
+    };
     if (!sc.eventKind || !sc.status) throw new Error('日程缺字段');
     if (sc.status === 'cancelled' || !sc.matchedOrganizationId ||
         !['client_meeting', 'sales_demo', 'delivery_review', 'partner_sync'].includes(sc.eventKind)) continue;
     const end = Date.parse(sc.endAt);
-    if (!Number.isFinite(end) || !sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview)
-      throw new Error('日程来源不完整');
+    if (!Number.isFinite(end)) throw new Error('日程来源不完整');
     if (end > now.getTime()) continue;
     const evId = 'ev-cal-' + createHash('sha256').update(sc.id).digest('hex').slice(0, 20);
+    if (now.getTime() - end > 14 * 86400_000 && !existingMinutes.has(evId)) continue;
+    if (!sc.startAt || !sc.sourceVersion || !sc.name || sc.relationshipReview)
+      throw new Error('日程来源不完整');
     minutesById.set(evId, completedMeetingRow(sc, evId, new Date(end).toISOString()));
   }
   const followThroughStatuses = new Set(['pending', 'proposed', 'completed', 'skipped']);
-  for (const [id, old] of seedExistingMinutesMap(evidence)) {
+  for (const [id, old] of existingMinutes) {
     const current = minutesById.get(id);
     if (!current || current.sourceSystem !== old.sourceSystem ||
         current.sourceId !== old.sourceId || current.sourceVersion !== old.sourceVersion)

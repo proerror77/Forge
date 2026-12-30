@@ -1,8 +1,19 @@
 import { createHash } from 'node:crypto';
 
 const labels = { private_only: '这是私人事项', no_action: '无需继续跟进' };
+const channelNames = { wechat: '微信', feishu_im: '飞书消息', feishu_mail: '飞书邮件', gmail: 'Gmail', unknown: '未知渠道' };
 const choices = Object.keys(labels);
 const hash = s => createHash('sha256').update(s).digest('hex').slice(0, 40);
+
+function cleanSnippet(raw, maxLen = 140) {
+  const s = String(raw ?? '')
+    .replace(/\b(?:wxid_|oc_|ou_|om_)[A-Za-z0-9_-]+\b/gi, '')
+    .replace(/\bdec-intake-[a-f0-9]+\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '';
+  return s.length > maxLen ? s.slice(0, maxLen - 1) + '…' : s;
+}
 
 export function makeDecisionBinding(decision, linked) {
   if (decision?.ref?.type !== 'Decision' || decision.properties?.status !== 'pending' ||
@@ -13,26 +24,60 @@ export function makeDecisionBinding(decision, linked) {
       !Number.isSafeInteger(intake.revision) || intake.revision < 1) return null;
   const { id } = decision.ref;
   const key = hash(JSON.stringify([id, decision.revision, intake.ref.id, intake.revision]));
-  return { key, decision: decision.ref, intake: intake.ref,
+  const ip = intake.properties || {};
+  const dp = decision.properties || {};
+  return {
+    key, decision: decision.ref, intake: intake.ref,
     revision: decision.revision, intakeRevision: intake.revision, kind: 'intake-disposition',
-    channel: ['wechat','feishu_im','feishu_mail','gmail'].includes(intake.properties.channel) ? intake.properties.channel : 'unknown',
-    date: /^\d{4}-\d{2}-\d{2}/.test(intake.properties.occurredAt || '') ? intake.properties.occurredAt.slice(0,10) : null };
+    channel: ['wechat', 'feishu_im', 'feishu_mail', 'gmail'].includes(ip.channel) ? ip.channel : 'unknown',
+    date: /^\d{4}-\d{2}-\d{2}/.test(ip.occurredAt || '') ? ip.occurredAt.slice(0, 10) : null,
+    peerLabel: cleanSnippet(ip.peerLabel || ip.name || '', 48) || null,
+    topicSummary: cleanSnippet(ip.topicSummary || dp.question || dp.name || '', 150) || null,
+    decisionTitle: cleanSnippet(dp.name || '', 64) || null,
+  };
 }
 
 export function buildDecisionCard(binding, disposition = null) {
   const done = disposition !== null;
   if (done && !choices.includes(disposition)) throw new Error('unknown Decision disposition');
+  const isAcceptance = binding.intake.id.startsWith('feishu-decision-acceptance-');
+  const chName = channelNames[binding.channel] || binding.channel || '消息渠道';
+  const who = binding.peerLabel || '未命名会话';
+  const headerTitle = isAcceptance
+    ? '【系统验收】Foundry Decision 卡片'
+    : `CRM 待核实｜${who.slice(0, 32)}`;
+  const infoLines = [
+    `**来源**：${chName} · ${who}${binding.date ? `（${binding.date}）` : ''}`,
+  ];
+  if (binding.topicSummary) infoLines.push(`**消息摘要**：${binding.topicSummary}`);
+  infoLines.push('**说明**：系统无法确定这条沟通是否属于公司商机，请确认归类（**仅更新内部账本，不会发任何消息**）。');
   return {
-    schema: '2.0', config: { update_multi: true },
-    header: { template: done ? 'green' : 'blue', title: { tag: 'plain_text', content: binding.intake.id.startsWith('feishu-decision-acceptance-') ? '【系统验收】Foundry Decision 卡片' : 'MDN Company｜沟通待决' } },
-    body: { elements: [
-      { tag: 'markdown', content: done ? `已在 Foundry 核验：${labels[disposition]}` :
-        `**沟通归档待核实** · ${binding.decision.id}\n来源：${binding.channel || 'unknown'}${binding.date ? ' · ' + binding.date : ''}\n这条线索的归属仍不确定。仅在确认后选择；其他情况留在 Foundry 处理。不会发送消息。` },
-      ...(!done ? choices.map(choice => ({
-        tag: 'button', type: 'default', text: { tag: 'plain_text', content: labels[choice] },
-        behaviors: [{ type: 'callback', value: { mdn_crm_action: 'mdn_decision_disposition', op: 'mdn_decision_disposition', key: binding.key, disposition: choice } }],
-      })) : []),
-    ] },
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      summary: { content: `[${done ? '已核实' : '待核实'}] ${who}（${chName}）` },
+    },
+    header: {
+      template: done ? 'green' : 'blue',
+      title: { tag: 'plain_text', content: headerTitle },
+      subtitle: { tag: 'plain_text', content: done ? `已核实 · ${labels[disposition]}` : '沟通归属待确认 · 不对外发消息' },
+      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: done ? '已处理' : '待确认' }, color: done ? 'green' : 'blue' }],
+    },
+    body: {
+      direction: 'vertical',
+      vertical_spacing: 'medium',
+      padding: '12px 12px 16px 12px',
+      elements: [
+        {
+          tag: 'markdown',
+          content: done ? `**已归档确认**：${labels[disposition]}（${chName} · ${who}）` : infoLines.join('\n'),
+        },
+        ...(!done ? choices.map(choice => ({
+          tag: 'button', type: 'default', width: 'fill', text: { tag: 'plain_text', content: labels[choice] },
+          behaviors: [{ type: 'callback', value: { mdn_crm_action: 'mdn_decision_disposition', op: 'mdn_decision_disposition', key: binding.key, disposition: choice } }],
+        })) : []),
+      ],
+    },
   };
 }
 
