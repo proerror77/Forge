@@ -1095,6 +1095,13 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 // Job 3: morning-brief (Dual-Ontology Daily 08:00 Brief)
 // ---------------------------------------------------------------------------
 
+export function formatOpportunitySnapshot(overview) {
+  const all = overview.activeOpportunities?.count ?? overview.summary?.activeOpportunities ??
+    overview.counts?.activeOpportunities;
+  const sales = overview.activeOpportunities?.confirmedClientSales?.count;
+  return `已确认客户销售商机 **${sales ?? '未提供'}**｜全部活跃机会（含招聘等） **${all ?? '未提供'}**`;
+}
+
 // Keep these buckets disjoint and explicitly based on the same Foundry reply-state snapshot.
 function formatOutreachSnapshot(snapshot) {
   const total = snapshot?.total;
@@ -1244,11 +1251,6 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
 
   md.push('', '### 2. 公司经营动态（MDNCompany Ontology）');
   if (companyOverview) {
-    const oppCount =
-      companyOverview.activeOpportunities?.count ??
-      companyOverview.summary?.activeOpportunities ??
-      companyOverview.counts?.activeOpportunities ??
-      0;
     const decCount = companyDecisions?.count ?? companyOverview.pendingDecisions?.count ?? 0;
     const pendDisp = companyPendingDispatches?.count ?? 0;
     const reviewItems = Array.isArray(companyPendingReviews?.items) ? companyPendingReviews.items : [];
@@ -1262,7 +1264,7 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
     };
     const deckStatusCn = { requested: '待制作', in_progress: '制作中', delivered: '已生成待发', approved: '已批准' };
     md.push(
-      `- 活跃商机：**${oppCount}**｜待拍板决定：**${decCount}**｜待审提案：**${reviewItems.length}**｜待发外联草稿：**${pendDisp}**`,
+      `- ${formatOpportunitySnapshot(companyOverview)}｜待拍板决定：**${decCount}**｜待审提案：**${reviewItems.length}**｜待发外联草稿：**${pendDisp}**`,
     );
     md.push(formatOutreachSnapshot(companyOutreach));
     if (reviewItems.length > 0) {
@@ -1288,9 +1290,11 @@ async function runMorningBrief(opts, personalClient, companyClient, nowDate) {
         md.push(`    - ${mn.message ?? '流程停留超时，请核查'}`);
       }
     }
-    const stagnantCount = companyHygiene?.stagnantOpportunities?.length ?? 0;
-    const referralCount = companyHygiene?.partnerReferralUpdates?.length ?? 0;
-    if (stagnantCount > 0 || referralCount > 0) {
+    const stagnantCount = companyHygiene?.stagnantCount ?? companyHygiene?.stagnantOpportunities?.length ?? 0;
+    const referralCount = companyHygiene?.referralSyncCount ?? companyHygiene?.partnerReferralUpdates?.length ?? 0;
+    if (!companyHygiene) {
+      md.push('  · 商机停滞检查未返回结果，需稍后核对。');
+    } else if (stagnantCount > 0 || referralCount > 0) {
       md.push(`  · 商机跟进提示：停滞待清理 **${stagnantCount}** 条｜伙伴/VC 进展可同步 **${referralCount}** 条`);
     }
     for (const d of (companyDecisions?.items ?? []).slice(0, 5)) {

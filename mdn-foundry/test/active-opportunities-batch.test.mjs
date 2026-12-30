@@ -121,7 +121,10 @@ test('过滤后才扩展关联，兼容没有 followBatch 的环境，空集不�
   assert.deepEqual(await list(input, current), expected);
   assert.deepEqual(current.batches[0].map(ref => ref.id), previous.singles);
   assert.ok(!previous.singles.includes('2'));
-  assert.deepEqual(await list({ stage: 'lost' }, current), { count: 0, totalsByCurrency: [], items: [] });
+  assert.deepEqual(await list({ stage: 'lost' }, current), {
+    count: 0, totalsByCurrency: [], items: [],
+    byTrackAndConfirmation: [], confirmedClientSales: { count: 0, totalsByCurrency: [] },
+  });
   assert.equal(current.batches.length, 1);
 });
 
@@ -292,4 +295,197 @@ test('外联上下文的单条可选组织关联失败时仍能返回商机', as
   const result = await context({ thread: thread.ref }, { objects });
   assert.equal(result.opportunity.id, '0');
   assert.equal(result.organization, null);
+});
+
+test('清单和两份首页区分确认状态、业务轨道和币种，汇总只包含可见的筛选结果', async () => {
+  const { ontology } = await import('../ontology.mjs');
+  const rows = [
+    ['a', 'client_sales', 'confirmed', 100, 'CNY'],
+    ['b', 'client_sales', 'provisional', 900, 'CNY'],
+    ['c', 'talent_recruiting', 'confirmed', 35, 'USD'],
+    ['d', undefined, undefined, null, null],
+    ['e', 'client_sales', 'confirmed', 0, 'USD'],
+  ].map(([id, pipelineTrack, confirmationState, amount, currency]) =>
+    row('Opportunity', id, { name: id, stage: 'lead', pipelineTrack, confirmationState, amount, currency }));
+  const objects = {
+    async queryAll({ type }) { return type === 'Opportunity' ? rows : []; },
+    async follow() { return []; },
+  };
+  const selected = await list({}, { objects });
+  assert.equal(selected.count, 5);
+  assert.deepEqual(selected.totalsByCurrency, [
+    { currency: 'CNY', totalAmount: 1000 }, { currency: 'USD', totalAmount: 35 },
+  ]);
+  assert.deepEqual(selected.confirmedClientSales, {
+    count: 2, totalsByCurrency: [{ currency: 'CNY', totalAmount: 100 }, { currency: 'USD', totalAmount: 0 }],
+  });
+  assert.equal(selected.items.find(item => item.id === 'd').confirmationState, 'unknown');
+  assert.deepEqual(selected.byTrackAndConfirmation, [
+    { pipelineTrack: 'client_sales', confirmationState: 'confirmed', ...selected.confirmedClientSales },
+    { pipelineTrack: 'client_sales', confirmationState: 'provisional', count: 1, totalsByCurrency: [{ currency: 'CNY', totalAmount: 900 }] },
+    { pipelineTrack: 'talent_recruiting', confirmationState: 'confirmed', count: 1, totalsByCurrency: [{ currency: 'USD', totalAmount: 35 }] },
+    { pipelineTrack: 'unknown', confirmationState: 'unknown', count: 1, totalsByCurrency: [] },
+  ]);
+  const contract = name => ontology.functionTypes.find(f => f.apiName === name).returns;
+  const schema = contract('ListActiveOpportunities');
+  assert.ok(schema.properties.items.items.required.includes('confirmationState'));
+  assert.deepEqual(Object.keys(schema.properties).sort(), Object.keys(selected).sort());
+  for (const name of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
+    assert.deepEqual(contract(name).properties.activeOpportunities, schema);
+    assert.deepEqual((await register().handlers.get(name)({}, { objects })).activeOpportunities, selected);
+  }
+  const recruiting = await list({ pipelineTrack: 'talent_recruiting' }, { objects });
+  assert.deepEqual(recruiting.confirmedClientSales, { count: 0, totalsByCurrency: [] });
+  assert.equal(recruiting.byTrackAndConfirmation.length, 1);
+  for (const item of rows) delete item.properties.amount;
+  const masked = await list({}, { objects });
+  assert.deepEqual(masked.totalsByCurrency, []);
+  assert.deepEqual(masked.confirmedClientSales.totalsByCurrency, []);
+  assert.ok(masked.byTrackAndConfirmation.every(group => group.totalsByCurrency.length === 0));
+});
+
+function confirmedSalesFixture(overrides) {
+  const rows = overrides.map((fields, i) => row('Opportunity', String(i), {
+    name: '商机' + i, stage: 'lead', pipelineTrack: 'client_sales', confirmationState: 'confirmed',
+    currency: 'CNY', ...fields,
+  }));
+  return {
+    async queryAll({ type }) { return type === 'Opportunity' ? rows : []; },
+    async follow() { return []; },
+  };
+}
+
+test('明确未定价时不累计旧金额，保留可见的零金额和历史报价', async () => {
+  const objects = confirmedSalesFixture([
+    { amount: 700, pricingStatus: 'unpriced' }, { amount: 20 }, { amount: 0, currency: 'USD' }, {},
+  ]);
+  const result = await list({}, { objects });
+  const totals = [{ currency: 'CNY', totalAmount: 20 }, { currency: 'USD', totalAmount: 0 }];
+  assert.deepEqual(result.totalsByCurrency, totals);
+  assert.deepEqual(result.byTrackAndConfirmation[0].totalsByCurrency, totals);
+  assert.deepEqual(result.confirmedClientSales, { count: 4, totalsByCurrency: totals });
+});
+
+test('已确认销售排除与销售轨道冲突的招聘标识，全量和原轨道分组保留这些记录', async () => {
+  const objects = confirmedSalesFixture([
+    { amount: 20 }, { amount: 40, opportunityType: 'recruiting' },
+    { amount: 60, mlCommercialSegment: 'recruiting_pipeline' },
+  ]);
+  const result = await list({}, { objects });
+  assert.deepEqual(result.confirmedClientSales, { count: 1, totalsByCurrency: [{ currency: 'CNY', totalAmount: 20 }] });
+  assert.equal(result.count, 3);
+  assert.deepEqual(result.byTrackAndConfirmation, [{
+    pipelineTrack: 'client_sales', confirmationState: 'confirmed', count: 3,
+    totalsByCurrency: [{ currency: 'CNY', totalAmount: 120 }],
+  }]);
+  assert.ok(result.items.every(item => !Object.hasOwn(item, 'mlCommercialSegment')));
+  const filtered = await list({ excludeRecruiting: true }, { objects });
+  assert.deepEqual(filtered.items.map(item => item.id), ['0']);
+  for (const name of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
+    assert.deepEqual((await register().handlers.get(name)({}, { objects })).activeOpportunities, result);
+  }
+});
+
+const hygiene = register().handlers.get('AnalyzeCrmPipelineHygiene');
+const asOfIso = '2026-12-29T12:00:00.000Z';
+const old = '2026-11-01T12:00:00.000Z';
+const recent = '2026-12-28T12:00:00.000Z';
+const lead = (id, extra = {}) => row('Opportunity', id, {
+  id, name: id, stage: 'lead', pipelineTrack: 'client_sales', recordedAt: old, updatedAt: old, ...extra,
+});
+
+test('917 条证据和 76 个商机按来源 ID 做两次批量关联，保留最新联系与伙伴角色', async () => {
+  const opps = Array.from({ length: 76 }, (_, i) => lead('o' + i, { stage: i === 1 ? 'qualified' : 'lead' }));
+  const evidence = Array.from({ length: 917 }, (_, i) => row('Evidence', 'e' + i, { occurredAt: i === 0 ? recent : old }));
+  const links = {
+    opportunity: id => id === 'e0' || id === 'e916' ? [opps[0]] : [],
+    organization: id => id === 'o1' ? [row('Organization', 'partner', { name: '合作伙伴', orgRole: 'partner' })] : [],
+  };
+  const calls = [];
+  const objects = {
+    supportsFollowBatchTargetFields: true,
+    async queryAll({ type }) { return type === 'Opportunity' ? opps : evidence; },
+    async followBatch(refs, link, type, view, { targetFields }) {
+      assert.equal(type, view);
+      calls.push([link, refs.length, targetFields]);
+      return { truncated: false, bySource: new Map([...refs].reverse().map(({ id }) => [id, links[link](id)])) };
+    },
+  };
+  const actual = await hygiene({ asOfIso }, { objects });
+  assert.deepEqual(calls, [['opportunity', 917, ['id']], ['organization', 76, ['name', 'orgRole']]]);
+  assert.equal(actual.stagnantCount, 75);
+  assert.equal(actual.stagnantOpportunities.length, 20);
+  assert.ok(!actual.stagnantOpportunities.some(item => item.id === 'o0'));
+  assert.deepEqual(actual.partnerReferralUpdates.map(item => item.id), ['o1']);
+  let singles = 0;
+  const legacy = { queryAll: objects.queryAll, async follow(ref, link) { singles++; return links[link](ref.id); } };
+  assert.deepEqual(await hygiene({ asOfIso }, { objects: legacy }), actual);
+  assert.equal(singles, 993);
+});
+
+test('读取证据或组织关系失败时不生成停滞结论，也不能创建跟进任务', async () => {
+  const failure = new Error('关系读取失败');
+  for (const broken of ['opportunity', 'organization']) {
+    const objects = {
+      async read() { return {}; },
+      async queryAll({ type }) { return type === 'Opportunity' ? [lead('o')] : [row('Evidence', 'ev', { occurredAt: recent })]; },
+      async follow(_, link) { if (link === broken) throw failure; return []; },
+      async create() { assert.fail('不能创建待办'); },
+    };
+    await assert.rejects(hygiene({ asOfIso }, { objects }), e => e === failure);
+    await assert.rejects(register().handlers.get('ScanCrmHygieneAndReferrals')(
+      { asOfIso, ownerPerson: { type: 'Person', id: 'owner' } }, { edit: (_, write) => write(objects) }),
+      e => e === failure);
+    objects.supportsFollowBatchTargetFields = true;
+    objects.followBatch = async (refs, link) => ({
+      bySource: new Map(refs.map(ref => [ref.id, []])), truncated: link === broken,
+    });
+    await assert.rejects(hygiene({ asOfIso }, { objects }), /不完整/);
+  }
+});
+
+test('重复评分只写模型字段，保留与评分同刻及同一毫秒内的真实业务编辑', async () => {
+  const rows = [
+    lead('old'), lead('legacy', { updatedAt: recent, mlScoredAt: recent }),
+    lead('edited', { updatedAt: '2026-12-28T12:00:00.001Z', mlScoredAt: recent }),
+    lead('no-time', { recordedAt: undefined, updatedAt: undefined }),
+    lead('recorded-only', { updatedAt: undefined }),
+    lead('microsecond-edit', {
+      updatedAt: '2026-12-28T01:00:00.000513Z', mlScoredAt: '2026-12-28T01:00:00.000100Z',
+    }),
+  ];
+  const objects = {
+    async queryAll({ type }) { return type === 'Opportunity' ? rows : [row('Evidence', 'undated', {})]; },
+    async read(ref) { return rows.find(item => item.ref.id === ref.id); },
+    async follow(ref) { return ref.type === 'Evidence' ? [rows[3]] : []; },
+    async edit(ref, revision, patch) {
+      const item = await objects.read(ref);
+      assert.equal(revision, item.revision++);
+      assert.equal(Object.hasOwn(patch, 'updatedAt'), false);
+      Object.assign(item.properties, patch);
+    },
+  };
+  const compute = {
+    async invoke() {
+      return { status: 'succeeded', invocationId: '11111111-1111-4111-8111-111111111111',
+        result: { priorityScore: 0.8, engagementProb: 0.7, priorityBand: 'high' } };
+    },
+  };
+  const check = async () => assert.deepEqual(
+    (await hygiene({ asOfIso }, { objects })).stagnantOpportunities.map(item => item.id).sort(), ['old', 'recorded-only']);
+  await check();
+  for (let i = 0; i < 2; i++) {
+    for (const item of rows) {
+      await register().handlers.get('RecordOpportunityPriorityScore')({ opportunity: item.ref }, {
+        objects, compute, edit: (_, write) => write(objects),
+      });
+      assert.equal(item.properties.mlPriorityScore, 0.8);
+    }
+    await check();
+  }
+  assert.equal(rows[0].properties.updatedAt, old);
+  assert.equal(rows[2].properties.updatedAt, '2026-12-28T12:00:00.001Z');
+  assert.equal(rows[4].properties.updatedAt, undefined);
+  assert.equal(rows[1].properties.updatedAt, recent);
+  assert.equal(rows[5].properties.updatedAt, '2026-12-28T01:00:00.000513Z');
 });

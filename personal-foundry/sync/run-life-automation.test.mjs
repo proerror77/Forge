@@ -12,7 +12,18 @@ import {
   RETIRED_PERSONAL_SCHEDULED_LABELS,
   retirePersonalScheduledJobs,
 } from '../deploy/setup-personal-resident.mjs';
-import { resolveCliExitCode, runLifeAutomation } from './run-life-automation.mjs';
+import { formatOpportunitySnapshot, resolveCliExitCode, runLifeAutomation } from './run-life-automation.mjs';
+
+test('晨报区分已确认客户销售与全部机会，老版摘要的总数不能推算已确认数量', () => {
+  const current = formatOpportunitySnapshot({ activeOpportunities: { count: 47, confirmedClientSales: { count: 1 } } });
+  assert.match(current, /已确认客户销售商机 \*\*1\*\*.*全部活跃机会.*47/);
+  assert.match(formatOpportunitySnapshot({ activeOpportunities: { count: 8, confirmedClientSales: { count: 0 } } }),
+    /已确认客户销售商机 \*\*0\*\*/);
+  for (const legacy of [{ activeOpportunities: { count: 47 } }, { summary: { activeOpportunities: 47 } },
+    { counts: { activeOpportunities: 47 } }]) {
+    assert.match(formatOpportunitySnapshot(legacy), /已确认客户销售商机 \*\*未提供\*\*.*全部活跃机会.*47/);
+  }
+});
 
 test('PersonalLife 安装器只注册生活任务，保留同步和提醒排程', () => {
   assert.deepEqual(PERSONAL_SCHEDULED_JOBS.map(job => [job.label, job.args]), [

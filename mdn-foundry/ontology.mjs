@@ -286,6 +286,36 @@ const functionTypes = structuredClone([
   ...seoGeoFunctionTypes,
 ]);
 
+// 三个查询共享同一份经营口径，保留原 count 和 totalsByCurrency 供旧调用方使用。
+const opportunityList = functionTypes.find(fn => fn.apiName === 'ListActiveOpportunities').returns;
+const confirmationState = {
+  type: 'string',
+  enum: [...sharedProperties.find(p => p.apiName === 'confirmationState').schema.enum, 'unknown'],
+};
+const { count, totalsByCurrency, items } = opportunityList.properties;
+const salesSummary = {
+  type: 'object',
+  properties: { count, totalsByCurrency },
+  required: ['count', 'totalsByCurrency'],
+  additionalProperties: false,
+};
+opportunityList.description = 'count 和 totalsByCurrency 包含筛选后的全部记录，含招聘及暂定记录。已确认客户销售请看 confirmedClientSales。';
+items.items.properties.confirmationState = confirmationState;
+items.items.required.push('confirmationState');
+opportunityList.properties.confirmedClientSales = salesSummary;
+opportunityList.properties.byTrackAndConfirmation = {
+  type: 'array',
+  items: {
+    ...salesSummary,
+    properties: { pipelineTrack: { type: 'string' }, confirmationState, count, totalsByCurrency },
+    required: ['pipelineTrack', 'confirmationState', 'count', 'totalsByCurrency'],
+  },
+};
+opportunityList.required.push('confirmedClientSales', 'byTrackAndConfirmation');
+for (const name of ['GetExecutiveOverview', 'GetExecutiveOverviewIncludingRestricted']) {
+  functionTypes.find(fn => fn.apiName === name).returns.properties.activeOpportunities = structuredClone(opportunityList);
+}
+
 unifyDataScopeEnums(objectTypes);
 unifyDataScopeEnums(actionTypes);
 unifyDataScopeEnums(functionTypes);

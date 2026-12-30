@@ -3366,7 +3366,7 @@ function opportunityOrganizations(objects, opportunities) {
   return followStoredField(objects, opportunities, 'organization', 'Organization', 'name', false);
 }
 
-// 仅用于需要一个已存储字符串字段的关联。权限和掩码由引擎判断，不补读隐藏值。
+// 只读取指定的已存储字符串字段。权限和掩码由引擎判断，不补读隐藏值。
 async function followStoredField(objects, items, link, targetType, field, strict = true) {
   if (objects.supportsFollowBatchTargetFields !== true || typeof objects.followBatch !== 'function') {
     return batchFollow(objects, items, link, strict);
@@ -3378,7 +3378,8 @@ async function followStoredField(objects, items, link, targetType, field, strict
   const sourceType = refs[0].type;
   const label = link === 'organization' ? '商机组织关联' : link;
   try {
-    const result = await objects.followBatch(refs, link, sourceType, sourceType, { targetFields: [field] });
+    const targetFields = Array.isArray(field) ? field : [field];
+    const result = await objects.followBatch(refs, link, sourceType, sourceType, { targetFields });
     const bySource = result?.bySource;
     if (result?.truncated !== false || !(bySource instanceof Map) || bySource.size !== refs.length) {
       throw new Error(`${label}结果不完整`);
@@ -3390,7 +3391,7 @@ async function followStoredField(objects, items, link, targetType, field, strict
       for (const item of targets) {
         if (item?.ref?.type !== targetType || typeof item.ref.id !== 'string' || !item.ref.id ||
             !item.properties || typeof item.properties !== 'object' || Array.isArray(item.properties) ||
-            (item.properties[field] != null && typeof item.properties[field] !== 'string')) {
+            targetFields.some(key => item.properties[key] != null && typeof item.properties[key] !== 'string')) {
           throw new Error(`${label}目标无效`);
         }
       }
@@ -3400,6 +3401,46 @@ async function followStoredField(objects, items, link, targetType, field, strict
   } catch (error) {
     stopFollows(group, error);
   }
+}
+
+// 只累计调用者确实可见的数字金额，不把隐藏或未定价金额按零元披露。
+function opportunityTotals(items) {
+  const totals = new Map();
+  for (const { amount, currency, pricingStatus } of items) {
+    if (pricingStatus === 'unpriced' || typeof amount !== 'number') continue;
+    const key = currency ?? 'UNSPECIFIED';
+    totals.set(key, (totals.get(key) ?? 0) + amount);
+  }
+  return [...totals].sort(([a], [b]) => a.localeCompare(b))
+    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
+}
+
+function isRecruitingOpportunity(properties) {
+  return properties.opportunityType === 'recruiting' ||
+    properties.pipelineTrack === 'talent_recruiting' ||
+    properties.mlCommercialSegment === 'recruiting_pipeline';
+}
+
+function summarizeOpportunities(items, sales) {
+  const groups = new Map();
+  for (const item of items) {
+    const pipelineTrack = item.pipelineTrack ?? 'unknown';
+    const { confirmationState } = item;
+    const key = pipelineTrack + ':' + confirmationState;
+    if (!groups.has(key)) groups.set(key, { pipelineTrack, confirmationState, rows: [] });
+    groups.get(key).rows.push(item);
+  }
+  const byTrackAndConfirmation = [...groups].sort(([a], [b]) => a.localeCompare(b))
+    .map(([, { pipelineTrack, confirmationState, rows }]) => ({
+      pipelineTrack, confirmationState, count: rows.length, totalsByCurrency: opportunityTotals(rows),
+    }));
+  return {
+    count: items.length,
+    totalsByCurrency: opportunityTotals(items),
+    confirmedClientSales: { count: sales.length, totalsByCurrency: opportunityTotals(sales) },
+    byTrackAndConfirmation,
+    items,
+  };
 }
 
 async function listActiveOpportunities({
@@ -3415,14 +3456,7 @@ async function listActiveOpportunities({
     if (!stage && OPPORTUNITY_TERMINAL_STAGES.has(opp.properties.stage)) return false;
     if (pipelineTrack && opp.properties.pipelineTrack !== pipelineTrack) return false;
     if (opportunityType && opp.properties.opportunityType !== opportunityType) return false;
-    if (
-      excludeRecruiting &&
-      (opp.properties.opportunityType === 'recruiting' ||
-        opp.properties.pipelineTrack === 'talent_recruiting' ||
-        opp.properties.mlCommercialSegment === 'recruiting_pipeline')
-    ) {
-      return false;
-    }
+    if (excludeRecruiting && isRecruitingOpportunity(opp.properties)) return false;
     return true;
   });
 
@@ -3433,8 +3467,8 @@ async function listActiveOpportunities({
     () => batchFollow(objects, stageFiltered, 'referredByPerson', true),
   ]);
 
-  const currencyTotals = new Map();
   const items = [];
+  const sales = [];
   for (const opp of stageFiltered) {
     const org = orgsByOpp.get(opp.ref.id)?.[0] ?? null;
     const ownerPerson = ownersByOpp.get(opp.ref.id)?.[0] ?? null;
@@ -3442,12 +3476,12 @@ async function listActiveOpportunities({
     const referredByPerson = referrersByOpp.get(opp.ref.id)?.[0] ?? null;
     if (ownerPersonId && ownerPerson?.ref.id !== ownerPersonId) continue;
     if (ownerName && ownerPerson?.properties.name !== ownerName) continue;
+    if (opp.properties.pipelineTrack === 'client_sales' && opp.properties.confirmationState === 'confirmed' &&
+        !isRecruitingOpportunity(opp.properties)) {
+      sales.push(opp.properties);
+    }
     const amount = opp.properties.amount ?? null;
     const currency = opp.properties.currency ?? null;
-    if (typeof amount === 'number') {
-      const bucket = currency ?? 'UNSPECIFIED';
-      currencyTotals.set(bucket, (currencyTotals.get(bucket) ?? 0) + amount);
-    }
     items.push({
       id: opp.ref.id,
       ref: opp.ref,
@@ -3463,6 +3497,7 @@ async function listActiveOpportunities({
       referredByPersonRef: referredByPerson?.ref ?? null,
       referredByPersonName: referredByPerson?.properties.name ?? null,
       pipelineTrack: opp.properties.pipelineTrack ?? null,
+      confirmationState: opp.properties.confirmationState ?? 'unknown',
       opportunityType: opp.properties.opportunityType ?? null,
       amount,
       currency,
@@ -3475,10 +3510,7 @@ async function listActiveOpportunities({
     });
   }
   items.sort((a, b) => (b.amount ?? -1) - (a.amount ?? -1) || a.id.localeCompare(b.id));
-  const totalsByCurrency = [...currencyTotals.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([currency, totalAmount]) => ({ currency, totalAmount }));
-  return { count: items.length, totalsByCurrency, items };
+  return summarizeOpportunities(items, sales);
 }
 
 async function listPendingAcceptances({ projectId } = {}, { objects }) {
@@ -7307,11 +7339,15 @@ async function analyzeCrmPipelineHygiene({
     () => objects.queryAll({ type: 'Evidence' }),
   ]);
 
+  const [opportunitiesByEvidence, organizationsByOpp] = await allOrSerial([
+    () => followStoredField(objects, allEvs, 'opportunity', 'Opportunity', 'id'),
+    () => followStoredField(objects, opps, 'organization', 'Organization', ['name', 'orgRole']),
+  ]);
   const latestEvByOpp = new Map();
   for (const ev of allEvs) {
-    const [opp] = await objects.follow(ev.ref, 'opportunity').catch(() => []);
+    const [opp] = opportunitiesByEvidence.get(ev.ref.id);
     if (!opp) continue;
-    const ms = Date.parse(ev.properties.occurredAt || ev.properties.recordedAt || 0);
+    const ms = Date.parse(ev.properties.occurredAt || ev.properties.recordedAt);
     if (!Number.isFinite(ms)) continue;
     const prev = latestEvByOpp.get(opp.ref.id) ?? 0;
     if (ms > prev) latestEvByOpp.set(opp.ref.id, ms);
@@ -7322,10 +7358,10 @@ async function analyzeCrmPipelineHygiene({
 
   for (const opp of opps) {
     const p = opp.properties;
-    const [org] = await objects.follow(opp.ref, 'organization').catch(() => []);
+    const [org] = organizationsByOpp.get(opp.ref.id);
     const lastActivityMs = Math.max(
       latestEvByOpp.get(opp.ref.id) ?? 0,
-      Date.parse(p.updatedAt || p.recordedAt || 0) || 0,
+      Date.parse(p.updatedAt ?? p.recordedAt ?? p.occurredAt) || 0,
     );
     const silentDays = Math.max(0, Math.floor((nowMs - lastActivityMs) / 86400_000));
 
@@ -7333,7 +7369,7 @@ async function analyzeCrmPipelineHygiene({
     if (p.pipelineTrack && p.pipelineTrack !== 'client_sales') {
       continue;
     }
-    if (p.stage === 'lead' && silentDays >= leadStagnantDays) {
+    if (lastActivityMs && p.stage === 'lead' && silentDays >= leadStagnantDays) {
       stagnantOpportunities.push({
         id: opp.ref.id,
         name: p.name,
@@ -7343,7 +7379,7 @@ async function analyzeCrmPipelineHygiene({
         silentDays,
         recommendedAction: '建议二选一：附新白皮书/案例换切入点重启，或标记 lost 休眠清理管道',
       });
-    } else if (p.stage === 'qualified' && silentDays >= qualifiedStagnantDays) {
+    } else if (lastActivityMs && p.stage === 'qualified' && silentDays >= qualifiedStagnantDays) {
       stagnantOpportunities.push({
         id: opp.ref.id,
         name: p.name,
@@ -11905,14 +11941,15 @@ async function recordOpportunityPriorityScore(params, context) {
   const ts = nowIso(context);
   return context.edit(params.opportunity, async graph => {
     const row = await graph.read(params.opportunity);
-    await graph.edit(params.opportunity, row.revision, withUpdatedAt(compact({
+    // 时间戳相同也无法辨别旧业务编辑和评分的先后。评分只写模型字段。
+    await graph.edit(params.opportunity, row.revision, compact({
       lastMlComputeInvocationId: scored.computeInvocationId,
       mlPriorityScore: scored.priorityScore,
       mlEngagementProb: scored.engagementProb,
       mlCommercialSegment: scored.commercialSegment,
       mlModelArtifactDigest: /^[a-f0-9]{64}$/i.test(scored.artifactDigest) ? scored.artifactDigest.toLowerCase() : undefined,
       mlScoredAt: ts,
-    })));
+    }));
   });
 }
 
