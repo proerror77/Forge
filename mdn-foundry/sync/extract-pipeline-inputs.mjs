@@ -766,7 +766,8 @@ async function maybeRefreshQuietIntakeReceipts({
                 throw new Error('实际文件与采集结果或绑定不一致');
               }
               const afterWm = await fetchOntologyWatermarkToken(gatewayUrl, token, fetcher);
-              if (!afterWm || afterWm.watermarkToken !== beforeWatermark.watermarkToken) {
+              if (!afterWm) throw new Error('采集期间本体水位不可用');
+              if (afterWm.watermarkToken !== beforeWatermark.watermarkToken) {
                 throw new Error('采集期间本体水位已推进');
               }
               return {
@@ -1019,6 +1020,28 @@ export async function extractPipelineInputs(opts = {}) {
     } catch {}
   }
 
+  // 本轮构建也会推进本体水位。先核验未变化的输入，变化的文件仍由构建确认。
+  const wechat = captureReport?.channelMeta?.wechat;
+  const wechatCoverage = wechat && summarizeWechatCoverage(wechat);
+  const receiptVerification = await maybeRefreshQuietIntakeReceipts({
+    homeDir,
+    outputDir,
+    gatewayUrl,
+    token,
+    fetcher,
+    dryRun,
+    crmOnly,
+    channels,
+    captureReport,
+    wechatCoverage,
+    archive,
+    beforeWatermark: liveWm,
+    commState: { changed: commWrite.changed, sha256: commWrite.sha256, rows: cloudRows.length },
+    wechatState: { changed: wechatWrite.changed, sha256: wechatWrite.sha256, rows: wechatRows.length },
+    nowMs,
+  });
+  archive.assertCurrent();
+
   // 4. Immediately trigger changed Foundry D1 pipelines in strict dependency order
   const pipelinesToTrigger = [];
   if (orgWrite.changed || forceTrigger) pipelinesToTrigger.push('crm-organizations-pipeline');
@@ -1069,26 +1092,6 @@ export async function extractPipelineInputs(opts = {}) {
         !pipelineTrigger.errors.some(error => error.pipeline === entry.name)) ? 'partial' : 'error';
     }
   }
-
-  const wechat = captureReport?.channelMeta?.wechat;
-  const wechatCoverage = wechat && summarizeWechatCoverage(wechat);
-  const receiptVerification = await maybeRefreshQuietIntakeReceipts({
-    homeDir,
-    outputDir,
-    gatewayUrl,
-    token,
-    fetcher,
-    dryRun,
-    crmOnly,
-    channels,
-    captureReport,
-    wechatCoverage,
-    archive,
-    beforeWatermark: liveWm,
-    commState: { changed: commWrite.changed, sha256: commWrite.sha256, rows: cloudRows.length },
-    wechatState: { changed: wechatWrite.changed, sha256: wechatWrite.sha256, rows: wechatRows.length },
-    nowMs,
-  });
 
   return {
     status: 'extracted',

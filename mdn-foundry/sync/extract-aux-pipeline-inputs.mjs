@@ -796,6 +796,7 @@ async function fetchFeishuMinutesIntoMap({
   warnings,
   identityIssues,
   fullScan = false,
+  requiredHistory,
   automatic = false,
   allowEmpty = false,
   minutesCounts,
@@ -861,11 +862,21 @@ async function fetchFeishuMinutesIntoMap({
       pages.add(pageToken);
     } while (pageToken);
     const seen = new Set();
-    for (const m of items) {
+    const readToken = m => {
       if (incomplete(m)) throw new Error('妙记列表读取失败');
       const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
       if ((fullScan || automatic) && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
       seen.add(tokenKey);
+      return tokenKey;
+    };
+    const tokens = requiredHistory ? items.map(readToken) : null;
+    // 仅全量签收要求历史飞书来源仍在完整列表中。先检查覆盖，再付出逐项读取详情的成本。
+    for (const old of requiredHistory ?? []) {
+      if (old.sourceSystem === 'feishu_minutes' && !seen.has(old.sourceId))
+        throw new Error('历史纪要未获原始来源核实');
+    }
+    for (const [i, m] of items.entries()) {
+      const tokenKey = tokens ? tokens[i] : readToken(m);
       if (!tokenKey) continue;
       const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
       if (minutesById.has(evId)) continue;
@@ -1031,7 +1042,7 @@ async function fetchFeishuMinutesIntoMap({
     }
   } catch (err) {
     if (fullScan) {
-      if (['妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复', '妙记裁决无效', '妙记裁决组织无效'].includes(err.message)) throw err;
+      if (['历史纪要未获原始来源核实', '妙记元数据核对失败', '妙记时间不完整', '妙记详情核对失败', '妙记分页超限', '妙记总数不符', '妙记分页不完整', '妙记 ID 缺失或重复', '妙记裁决无效', '妙记裁决组织无效'].includes(err.message)) throw err;
       throw new Error('妙记列表读取失败');
     }
     if (automatic) throw new Error('妙记采集不完整');
@@ -2068,16 +2079,16 @@ export async function verifyAuxSnapshot(source, { homeDir, gatewayUrl, token, sa
   const minutesById = new Map(), warnings = [], identityIssues = [], emptyArtifactQuarantine = [];
   const minutesCounts = { total: 0, matched: 0, unmatchedOrganization: 0,
     ambiguousOrganization: 0, ambiguousOpportunity: 0, emptyArtifacts: 0, otherIssue: 0 };
+  const existingMinutes = seedExistingMinutesMap(evidence);
   await fetchFeishuMinutesIntoMap({ minutesById, orgs, oppByOrgId, larkCli: resolveDefaultLarkCli(),
     env: buildAugmentedEnv(process.env), runCommand, warnings, identityIssues, fullScan: true,
-    minutesCounts, emptyArtifactQuarantine, adjudications: effectiveAdjudications, now });
+    requiredHistory: existingMinutes.values(), minutesCounts, emptyArtifactQuarantine, adjudications: effectiveAdjudications, now });
   if (minutesCounts.ambiguousOrganization || minutesCounts.ambiguousOpportunity)
     throw Object.assign(new Error('妙记归属歧义'), { minutesCounts });
   if (warnings.length || identityIssues.length || minutesCounts.otherIssue)
     throw Object.assign(new Error('妙记采集不完整'), { minutesCounts });
   if (minutesCounts.emptyArtifacts > 0 && !effectiveAllowEmpty)
     throw Object.assign(new Error('妙记空产物需隔离确认'), { minutesCounts, emptyArtifactQuarantine });
-  const existingMinutes = seedExistingMinutesMap(evidence);
   const needsMinutesPersonalDenyList =
     requirePersonalDenyList === true ||
     (requirePersonalDenyList !== false && events.some(e => hasScheduleExternalCalendarId(e?.properties)));

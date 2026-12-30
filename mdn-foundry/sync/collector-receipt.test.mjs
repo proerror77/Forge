@@ -1229,6 +1229,32 @@ test('站点巡检显式启用 allowVerifiedHttp404 仅放行直连 404，拒绝
   }), /站点巡检不完整/);
 });
 
+test('妙记核验读完分页再校验历史 ID，缺失时不读详情，不把可直达原件视为仍在列表', async () => {
+  const token = 'minute-old';
+  const id = 'ev-min-' + createHash('sha256').update(token).digest('hex').slice(0, 20);
+  const calls = [];
+  const read = last => verifyAuxSnapshot('minutes', {
+    gatewayUrl, token: 'test', now: new Date('2026-12-01T01:02:03Z'),
+    fetchImpl: async (_, opts) => Response.json({ items: JSON.parse(opts.body).query.type === 'Evidence'
+      ? [row('Evidence', id, { kind: 'meeting_minutes', sourceSystem: 'feishu_minutes', sourceId: token })] : [] }),
+    runCommand: async (_, args) => {
+      calls.push(args[1]);
+      const data = args.includes('--page-token')
+        ? { has_more: false, items: [{ token: last }] }
+        : { has_more: true, page_token: 'next', items: [{ token: 'minute-new' }] };
+      return { ok: true, stdout: JSON.stringify({ ok: true, data }) };
+    },
+  });
+  await assert.rejects(read('minute-other'), /历史纪要未获原始来源核实/);
+  assert.deepEqual(calls, ['+search', '+search']);
+  calls.length = 0;
+  await assert.rejects(read(token), /妙记元数据核对失败/);
+  assert.deepEqual(calls, ['+search', '+search', 'minutes']);
+  calls.length = 0;
+  await assert.rejects(read('minute-new'), /ID 缺失或重复/);
+  assert.deepEqual(calls, ['+search', '+search']);
+});
+
 test('妙记内容核实一致后保留本体 Action 维护的 meetingFollowThroughStatus，内容变更或非法状态仍拒绝', async () => {
   const token = 'minute-ft-1';
   const evId = 'ev-min-' + createHash('sha256').update(token).digest('hex').slice(0, 20);
