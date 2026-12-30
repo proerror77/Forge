@@ -598,6 +598,23 @@ function formatOffsetIso(date, offsetMinutes = 480) {
 // Strict Layer 4 PII Desensitization & Invariant Guard
 // ---------------------------------------------------------------------------
 
+export function normalizeRichMessageTags(value) {
+  if (value === undefined || value === null) return '';
+  return String(value)
+    .replace(/<file\b[^>]*\bname=["']([^"']+)["'][^>]*\/?>/gi, ' [文件: $1] ')
+    .replace(/<file\b[^>]*\/?>/gi, ' [文件] ')
+    .replace(/<img\b[^>]*\/?>/gi, ' [图片] ')
+    .replace(/<media\b[^>]*\/?>/gi, ' [视频] ')
+    .replace(/<audio\b[^>]*\/?>/gi, ' [语音] ')
+    .replace(/<folder\b[^>]*\bname=["']([^"']+)["'][^>]*\/?>/gi, ' [文件夹: $1] ')
+    .replace(/<folder\b[^>]*\/?>/gi, ' [文件夹] ')
+    .replace(/<at(?:\s+[^>]*)?>([\s\S]*?)<\/at>/gi, '$1')
+    .replace(/<a\s+[^>]*>([\s\S]*?)<\/a>/gi, '$1')
+    .replace(/<\/?(?:p|div|br|span|b|i|u|strong|em|figure)\b[^>]*>/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 export function desensitizeIntakeText(value, maxLength = 240, fallback = undefined) {
   if (value === undefined || value === null) return fallback;
   let text = String(value);
@@ -606,6 +623,8 @@ export function desensitizeIntakeText(value, maxLength = 240, fallback = undefin
   if (quoteIdx > 0) {
     text = text.slice(0, quoteIdx);
   }
+  // Normalize Feishu/IM rich XML tags (<file>, <img>, <media>, <audio>, <at>) before URL/phone regexes
+  text = normalizeRichMessageTags(text);
   // Strip URLs (including query params, authuser emails, tokens)
   text = text.replace(/https?:\/\/[^\s<>)"']+/gi, '[链接已脱敏]');
   // Strip angle-bracketed emails or message IDs like <foo@bar.com>
@@ -1995,7 +2014,7 @@ export async function collectFeishuImChannel({ startDate, endDate, nowIso, env, 
       } else if (content && typeof content === 'object' && typeof content.text === 'string') {
         content = content.text;
       }
-      const text = String(content ?? '').trim();
+      const text = normalizeRichMessageTags(content);
       if (!text) continue;
       msgs.push({
         id: String(m.message_id ?? m.id ?? m.create_time ?? ''),
@@ -2605,6 +2624,58 @@ export function evaluatePreEscalationNoiseGuard(
   const bodyText = msgText || String(conv?.topicSummary ?? '').trim();
   const titleText = [subject, peerName].filter(Boolean).join(' ');
   const allText = `${titleText} ${bodyText}`.trim();
+  const SELF_MEMO_PEER_RE =
+    /^(?:飞书单聊[·\s-]*)?(?:文件传输助手|File\s*Transfer|我的笔记|个人备忘|个人笔记|随手记|备忘录)$/i;
+
+  if (SELF_MEMO_PEER_RE.test(peerName) || SELF_MEMO_PEER_RE.test(subject)) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'self_memo_or_file_transfer_noise',
+      classification: {
+        relationshipClass: 'personal',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 96,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：个人笔记/文件传输备忘会话，直接归档为 archived_noise',
+      },
+    };
+  }
+
+  const hasInboundMessage =
+    !Array.isArray(conv?.messages) ||
+    conv.messages.length === 0 ||
+    conv.messages.some(m => m?.direction === 'inbound');
+  const isUnmatchedNonClientClass = ['unknown', 'personal', 'ambiguous', 'internal', 'service', ''].includes(
+    String(relationshipClass ?? ''),
+  );
+  if (
+    !hasInboundMessage &&
+    conv?.direction === 'outbound' &&
+    isUnmatchedNonClientClass &&
+    !proposedNextAction &&
+    (typeof oppVal !== 'number' || oppVal < 0.25) &&
+    (typeof deliveryVal !== 'number' || deliveryVal < 0.20)
+  ) {
+    return {
+      isNoise: true,
+      triageState: 'archived_noise',
+      reasonCode: 'self_memo_or_outbound_only_noise',
+      classification: {
+        relationshipClass: 'personal',
+        sellerSide: false,
+        actionableSales: false,
+        confidence: 93,
+        classifierMode: 'deterministic_rule',
+        proposedNextAction: undefined,
+        triageState: 'archived_noise',
+        triageReason: '预升级零噪音门禁：无对端回复且未命中客户主体的单向发送/个人备忘，直接归档为 archived_noise',
+      },
+    };
+  }
 
   if (AUTH_VERIFICATION_NOISE_RE.test(allText)) {
     return {
@@ -2773,7 +2844,41 @@ export function evaluatePreEscalationNoiseGuard(
     typeof deliveryVal === 'number' &&
     Number.isFinite(deliveryVal)
   ) {
-    const hasExplicitCommercialAction = Boolean(proposedNextAction) || SALES_INTENT_RE.test(allText);
+    // When Jev already read the full conversation and scored commercial/delivery signal < 0.18
+    // on an unmatched/non-client contact with no actionable next step, do NOT let surface regex
+    // keywords (like casual mentions of "方案" or "合同") override Jev and spam human approval cards.
+    if (
+      oppVal < 0.18 &&
+      deliveryVal < 0.18 &&
+      !proposedNextAction &&
+      isUnmatchedNonClientClass
+    ) {
+      const normalizedRel =
+        !relationshipClass || relationshipClass === 'unknown' || relationshipClass === 'ambiguous'
+          ? 'personal'
+          : relationshipClass;
+      return {
+        isNoise: true,
+        triageState: 'archived_noise',
+        reasonCode: 'low_signal_chatter_noise',
+        classification: {
+          relationshipClass: normalizedRel,
+          sellerSide: false,
+          actionableSales: false,
+          confidence: 91,
+          classifierMode: 'jev_structured',
+          proposedNextAction: undefined,
+          triageState: 'archived_noise',
+          triageReason: `预升级零噪音门禁：未命中客户主体的低信号闲聊（opp=${oppVal.toFixed(2)}<0.18, delivery=${deliveryVal.toFixed(2)}<0.18），直接归档为 archived_noise`,
+        },
+      };
+    }
+
+    // For internal-only groups where Jev already read the full text and scored opp < 0.25 & delivery < 0.20,
+    // casual colleague mentions of words like "合同" should not override Jev and spam approval cards.
+    const hasExplicitCommercialAction =
+      Boolean(proposedNextAction) ||
+      (relationshipClass !== 'internal' && SALES_INTENT_RE.test(allText));
     if (
       oppVal < 0.25 &&
       deliveryVal < 0.20 &&
@@ -2888,6 +2993,22 @@ export function evaluateLayer1PreFilter(conv, { overrides = {}, knownContacts = 
 
   for (const name of rawPeerCandidates) {
     const cleaned = String(name).replace(/^飞书单聊·/, '').trim();
+    if (/^(?:文件传输助手|File\s*Transfer|我的笔记|个人备忘|个人笔记|随手记|备忘录)$/i.test(cleaned)) {
+      return {
+        matched: true,
+        skipByDefault: true,
+        reasonCode: 'self_memo_or_file_transfer_noise',
+        classification: {
+          relationshipClass: 'personal',
+          sellerSide: false,
+          actionableSales: false,
+          confidence: 96,
+          classifierMode: 'deterministic_rule',
+          triageState: 'archived_noise',
+          triageReason: '硬规则过滤：个人笔记/文件传输助手会话，非外部销售线索',
+        },
+      };
+    }
     const norm = normalizeNameForMatch(cleaned);
     if (INTERNAL_COLLEAGUE_EXACT_NAMES.has(norm)) {
       return {

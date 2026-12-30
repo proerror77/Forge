@@ -2,17 +2,18 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   companyPublicationCatalogPrivileges,
   mountCompanyCatalogProbe,
   runtimeQueueBlockerStates,
 } from './mdn-company-catalog-probe.mjs';
+import { buildSuppressionFiles } from '../sync/comm-archive-suppression.mjs';
 
 const runnerPath = fileURLToPath(new URL('./mdn-company-apollo-rollout.mjs', import.meta.url));
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -1300,4 +1301,98 @@ test('unwritable auditLogPath preserves committed receipts and blocked rejection
   assert.equal(appliedWithWidened.auditErrorCode, 'AUDIT_LOG_UNSAFE_FILE');
   assert.equal(await readFile(widenedLog, 'utf8'), '');
   assert.ok(!appliedWithWidened.stderr.includes(widenedLog), 'stderr must not leak widened audit log path');
+});
+
+test('apollo slot staging permits runtime/sync/comm-intake-archive.required.json + .swift with 0600 modes and resolves extract-pipeline-inputs.mjs from isolated temp slot', async t => {
+  const h = await setupRolloutHarness(t);
+  const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+  const suppression = buildSuppressionFiles([
+    { id: 'comm-in-archived-001', channel: 'wechat', sourceId: 'wx-archived-001' },
+  ]);
+
+  const realSlotFiles = {
+    'runtime/mcp-permissions-matrix.json': Buffer.from(
+      JSON.stringify({ ontology: { version: '0.8.3', definitionDigest: h.baseInput.expected.definitionDigest } }),
+    ).toString('base64'),
+    'runtime/lib/atomic-store.mjs': (await readFile(join(repoRoot, 'mdn-foundry/deploy/lib/atomic-store.mjs'))).toString('base64'),
+    'runtime/lib/contact-routing-vault.mjs': (await readFile(join(repoRoot, 'mdn-foundry/deploy/lib/contact-routing-vault.mjs'))).toString('base64'),
+    'runtime/sync/collector-receipt.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/collector-receipt.mjs'))).toString('base64'),
+    'runtime/sync/comm-archive-suppression.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/comm-archive-suppression.mjs'))).toString('base64'),
+    'runtime/sync/comm-intake-archive.required.json': Buffer.from(suppression.marker, 'utf8').toString('base64'),
+    'runtime/sync/collect-comm-intake.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/collect-comm-intake.mjs'))).toString('base64'),
+    'runtime/sync/unified-channel-bus.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/unified-channel-bus.mjs'))).toString('base64'),
+    'runtime/sync/foundry-pipeline-trigger.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/foundry-pipeline-trigger.mjs'))).toString('base64'),
+    'runtime/sync/pii-sanitizer.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/pii-sanitizer.mjs'))).toString('base64'),
+    'runtime/sync/personal-intake-action.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/personal-intake-action.mjs'))).toString('base64'),
+    'runtime/sync/wechat-fts-fallback.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/wechat-fts-fallback.mjs'))).toString('base64'),
+    'runtime/sync/organization-names.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/organization-names.mjs'))).toString('base64'),
+    'runtime/sync/route-dual-intake.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/route-dual-intake.mjs'))).toString('base64'),
+    'runtime/sync/wechat-itinerary.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/wechat-itinerary.mjs'))).toString('base64'),
+    'runtime/sync/wechat-itinerary-ocr.swift': (await readFile(join(repoRoot, 'mdn-foundry/sync/wechat-itinerary-ocr.swift'))).toString('base64'),
+    'runtime/sync/extract-pipeline-inputs.mjs': (await readFile(join(repoRoot, 'mdn-foundry/sync/extract-pipeline-inputs.mjs'))).toString('base64'),
+    'omcp/runtime/gateway.mjs': Buffer.from('export const gw = 1;\n').toString('base64'),
+    'omcp/runtime/app-scopes.json': Buffer.from('{}\n').toString('base64'),
+    'omcp/runtime/oauth21.mjs': Buffer.from('export const oauth = 1;\n').toString('base64'),
+  };
+
+  const overlaySha = sha(await readFile(h.baseInput.overlayPath));
+  await writeFile(
+    h.baseInput.runtimePath,
+    JSON.stringify({
+      format: 'mdn-company-runtime-files-v1',
+      overlaySha256: overlaySha,
+      files: realSlotFiles,
+    }),
+  );
+  const updatedRuntimeSha = sha(await readFile(h.baseInput.runtimePath));
+  await h.writeConfig(h.plans.planDigestR3, { runtimeFiles: Object.keys(realSlotFiles) });
+
+  const applied = await h.runPhase('apply', {
+    ...h.baseInput,
+    expected: { ...h.baseInput.expected, runtimeSha256: updatedRuntimeSha },
+  });
+  assert.equal(applied.code, 0, JSON.stringify(applied));
+  assert.equal(applied.status, 'applied');
+
+  const stagedSlot = join(h.stateDir, h.baseInput.digest);
+  const archiveSt = await stat(join(stagedSlot, 'runtime/sync/comm-intake-archive.required.json'));
+  const swiftSt = await stat(join(stagedSlot, 'runtime/sync/wechat-itinerary-ocr.swift'));
+  const syncDirSt = await stat(join(stagedSlot, 'runtime/sync'));
+  assert.equal(archiveSt.mode & 0o777, 0o600, 'comm-intake-archive.required.json must be staged 0o600');
+  assert.equal(swiftSt.mode & 0o777, 0o600, 'wechat-itinerary-ocr.swift must be staged 0o600');
+  assert.equal(syncDirSt.mode & 0o777, 0o700, 'runtime/sync directory must be staged 0o700');
+
+  // Dynamic import from isolated os.tmpdir() slot (outside repo tree so Node cannot resolve repo files!)
+  const importedExtractor = await import(
+    pathToFileURL(join(stagedSlot, 'runtime/sync/extract-pipeline-inputs.mjs')).href
+  );
+  assert.equal(typeof importedExtractor.extractPipelineInputs, 'function');
+  assert.equal(typeof importedExtractor.verifyCommSnapshot, 'function');
+
+  // Verify staged comm-archive-suppression.mjs resolves co-located comm-intake-archive.required.json when anchor exists!
+  const importedSuppression = await import(
+    pathToFileURL(join(stagedSlot, 'runtime/sync/comm-archive-suppression.mjs')).href
+  );
+  const anchorHome = join(h.root, 'company-anchor-home');
+  const archiveDir = join(anchorHome, 'state', 'comm-intake-archive');
+  await mkdir(archiveDir, { recursive: true, mode: 0o700 });
+  await chmod(anchorHome, 0o700);
+  await chmod(join(anchorHome, 'state'), 0o700);
+  await chmod(archiveDir, 0o700);
+  await writeFile(join(archiveDir, 'ledger.json'), suppression.ledger, { mode: 0o600 });
+  await writeFile(join(anchorHome, 'state', 'comm-intake-archive.anchor.json'), suppression.anchor, { mode: 0o600 });
+  const loadedArchive = importedSuppression.loadArchiveSuppression(anchorHome);
+  assert.equal(loadedArchive.active, true);
+  assert.equal(
+    loadedArchive.existing({
+      ref: { type: 'CommunicationIntake', id: 'comm-in-archived-001' },
+      properties: {
+        id: 'comm-in-archived-001',
+        channel: 'wechat',
+        sourceId: 'wx-archived-001',
+        triageState: 'archived_noise',
+      },
+    }),
+    true,
+  );
 });

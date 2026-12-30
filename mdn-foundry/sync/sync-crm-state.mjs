@@ -348,13 +348,22 @@ export function sanitizeText(value, maxLength = 1900) {
 }
 
 const SAFE_CRYPTO_TOKEN_RE = /^(?:[0-9a-f]{12}|[0-9a-f]{16}|[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const SAFE_HEX_SEGMENT_RE = /^[0-9a-f]{16,64}$/i;
 
 function isInsideSafeCryptoToken(text, matchStart, matchLength) {
   let left = matchStart;
   while (left > 0 && /[0-9A-Za-z_-]/.test(text[left - 1])) left -= 1;
   let right = matchStart + matchLength;
   while (right < text.length && /[0-9A-Za-z_-]/.test(text[right])) right += 1;
-  return SAFE_CRYPTO_TOKEN_RE.test(text.slice(left, right));
+  const token = text.slice(left, right);
+  if (SAFE_CRYPTO_TOKEN_RE.test(token)) return true;
+  // Also recognize prefixed hex hashes such as `wx-health-<32hex>`, `wx-backfill-<36hex>`, `comm-in-<64hex>`
+  let hLeft = matchStart;
+  while (hLeft > 0 && /[0-9A-Fa-f]/.test(text[hLeft - 1])) hLeft -= 1;
+  let hRight = matchStart + matchLength;
+  while (hRight < text.length && /[0-9A-Fa-f]/.test(text[hRight])) hRight += 1;
+  const hexSeg = text.slice(hLeft, hRight);
+  return SAFE_HEX_SEGMENT_RE.test(hexSeg) && /[a-f]/i.test(hexSeg);
 }
 
 export function scanSensitiveLeakage(value, path = '$', findings = []) {

@@ -4437,17 +4437,72 @@ export async function extractSeoGeoInputs(options = {}) {
   }
 
   // 5. Immediate native Foundry D1 `run_pipeline` trigger in exact dependency order
+  //    (plus 20h daily freshness keep-alive for GSC pipelines across reporting plateaus, without reuseScheduledBuild)
+  const GSC_DAILY_KEEPALIVE_MS = 20 * 3600_000;
+  let listedPipelinesForKeepAlive = null;
+  const shouldRefreshStaleGscBuild = async (pipelineName) => {
+    if (options.skipGateway || !triggerPipelines || dryRun || forceTrigger || !token) return false;
+    try {
+      if (!listedPipelinesForKeepAlive) {
+        const listRes = await fetcher(`${gatewayUrl.replace(/\/+$/, '')}/ontology/services/list_pipelines`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: AbortSignal.timeout(Math.min(timeoutMs, 15_000)),
+        });
+        if (!listRes.ok) return false;
+        const listDoc = await listRes.json();
+        listedPipelinesForKeepAlive = Array.isArray(listDoc?.items) ? listDoc.items : [];
+      }
+      const candidates = listedPipelinesForKeepAlive.filter(p => p?.name === pipelineName && p?.id);
+      if (!candidates.length) return false;
+      const latestDef = candidates.sort((a, b) => String(b.version ?? '').localeCompare(String(a.version ?? ''), 'en', { numeric: true }))[0];
+      const buildsRes = await fetcher(`${gatewayUrl.replace(/\/+$/, '')}/ontology/services/list_pipeline_builds`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pipelineId: latestDef.id, limit: 5 }),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 15_000)),
+      });
+      if (!buildsRes.ok) return false;
+      const buildsDoc = await buildsRes.json();
+      if (!Array.isArray(buildsDoc?.items)) return false;
+      const latestSucceeded = buildsDoc.items.find(b => b?.state === 'succeeded');
+      if (!latestSucceeded) return true;
+      const finishedMs = Date.parse(latestSucceeded.finishedAt || latestSucceeded.startedAt || '');
+      return Number.isFinite(finishedMs) && (now.getTime() - finishedMs >= GSC_DAILY_KEEPALIVE_MS);
+    } catch {
+      return false;
+    }
+  };
+
+  const gscSyncDailyRefresh =
+    !options.skipGsc &&
+    !gscSyncWrite.skipped &&
+    !gscSyncWrite.changed &&
+    gscResult.status === 'measured' &&
+    existsSync(gscSyncPath) &&
+    await shouldRefreshStaleGscBuild('pipe-mdn-gsc-sync');
+
+  const gscQueriesDailyRefresh =
+    !skipGscQueriesEffective &&
+    !gscQueriesFailed &&
+    !gscQueriesWrite.skipped &&
+    !gscQueriesWrite.changed &&
+    gscQueriesResult.status === 'measured' &&
+    existsSync(gscQueriesPath) &&
+    await shouldRefreshStaleGscBuild('pipe-mdn-intent-cluster-refresh');
+
   const pipelinesToTrigger = [];
   if (triggerCrawl) {
     pipelinesToTrigger.push('pipe-mdn-site-crawl');
   }
-  if (!options.skipGsc && (gscSyncWrite.changed || forceTrigger)) {
+  if (!options.skipGsc && (gscSyncWrite.changed || forceTrigger || gscSyncDailyRefresh)) {
     pipelinesToTrigger.push('pipe-mdn-gsc-sync');
   }
   if (!options.skipFunnel && !feishuIncompletePagination && (funnelWrite.changed || (forceTrigger && !preserveExistingFunnelOnDegraded))) {
     pipelinesToTrigger.push('pipe-mdn-crm-funnel-link');
   }
-  if (!skipGscQueriesEffective && !gscQueriesFailed && (gscQueriesWrite.changed || forceTrigger)) {
+  if (!skipGscQueriesEffective && !gscQueriesFailed && (gscQueriesWrite.changed || forceTrigger || gscQueriesDailyRefresh)) {
     pipelinesToTrigger.push('pipe-mdn-intent-cluster-refresh');
   }
 
@@ -4538,6 +4593,87 @@ export async function extractSeoGeoInputs(options = {}) {
       indexApplyTimeoutMs: options.indexApplyTimeoutMs ?? 5_000,
       dryRun,
     });
+  }
+
+  // 5d. Refresh collector receipts on unchanged crawl (!hasRedirects && !siteCrawlWrite.changed) and funnel (!funnelWrite.changed)
+  const receiptVerification = {};
+  const bindingsManifestPath = join(homeDir, 'pipeline-receipts', 'signer', 'bindings.json');
+  if (
+    !dryRun &&
+    !options.skipGateway &&
+    triggerPipelines &&
+    token &&
+    resolve(outputDir) === resolve(homeDir, 'pipeline-inputs') &&
+    existsSync(bindingsManifestPath)
+  ) {
+    const { collectVerifiedInput, withPinnedRelease } = await import('./collector-receipt.mjs');
+    if (!options.skipCrawl && !crawlIncomplete && !hasRedirects && !siteCrawlWrite.skipped && !siteCrawlWrite.changed) {
+      try {
+        const pub = await collectVerifiedInput(
+          homeDir,
+          'crawl',
+          ({ inputPath, release }) =>
+            withPinnedRelease(
+              gatewayUrl,
+              release,
+              () => verifySeoSnapshot('crawl', { inputPath, gatewayUrl, token, fetcher, timeoutMs, siteUrl, websiteRepoDir }),
+              fetcher,
+            ),
+          { publish: true },
+        );
+        receiptVerification.crawl = { status: 'published', collectedAt: pub.collectedAt, rows: pub.rows, contentSha256: pub.contentSha256 };
+      } catch (err) {
+        receiptVerification.crawl = { status: 'error', message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (
+      !options.skipFunnel &&
+      !feishuIncompletePagination &&
+      !feishuInquiriesDegraded &&
+      !funnelWrite.skipped &&
+      !funnelWrite.preserved &&
+      !funnelWrite.changed
+    ) {
+      try {
+        const pub = await collectVerifiedInput(
+          homeDir,
+          'funnel',
+          ({ inputPath, release }) =>
+            withPinnedRelease(
+              gatewayUrl,
+              release,
+              () =>
+                verifySeoSnapshot('funnel', {
+                  inputPath,
+                  gatewayUrl,
+                  token,
+                  fetcher,
+                  timeoutMs,
+                  siteUrl,
+                  websiteRepoDir,
+                  readInquiries: ({ websiteRepoDir: wr, fetcher: ft }) =>
+                    fetchFeishuWebsiteInquiries({
+                      websiteRepoDir: wr,
+                      seoCrmConfigPath: options.seoCrmConfigPath,
+                      feishuConfigOverride: options.feishuConfigOverride,
+                      skipFeishuInquiries: Boolean(options.skipFeishuInquiries),
+                      feishuInquiriesFetcher: options.feishuInquiriesFetcher,
+                      larkCliRunner: options.larkCliRunner,
+                      fetcher: ft,
+                      timeoutMs,
+                      maxPages: options.feishuMaxPages,
+                      env: options.env ?? process.env,
+                    }),
+                }),
+              fetcher,
+            ),
+          { publish: true },
+        );
+        receiptVerification.funnel = { status: 'published', collectedAt: pub.collectedAt, rows: pub.rows, contentSha256: pub.contentSha256 };
+      } catch (err) {
+        receiptVerification.funnel = { status: 'error', message: err instanceof Error ? err.message : String(err) };
+      }
+    }
   }
 
   const urlInspectionDegraded =
@@ -4651,6 +4787,7 @@ export async function extractSeoGeoInputs(options = {}) {
     clusterTspIngest,
     pipelineTrigger,
     intentSignalSync,
+    ...(Object.keys(receiptVerification).length > 0 ? { receiptVerification } : {}),
     tspPoints: {
       httpLatencyMs: crawlPoints,
       gsc: gscResult.tspPoints,

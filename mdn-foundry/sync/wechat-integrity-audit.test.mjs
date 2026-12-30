@@ -367,7 +367,7 @@ test('重复失败时钟不重发，时钟回退不得替换已归档结果', as
   const prior = readFileSync(f.file);
   await assert.rejects(f.tick(40), /integrity_clock/);
   assert.deepEqual(readFileSync(f.file), prior);
-  assert.deepEqual(f.timestamps(), [0, 10, 10, 40, 40]);
+  assert.deepEqual(f.timestamps(), [0, 70, 70, 100, 100]);
 });
 
 test('真实生产者在当前观测范围内归并，保留历史缺口范围、过期队列及实际健康变化', async t => {

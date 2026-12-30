@@ -284,7 +284,8 @@ test('重复抽取旧快照只遮盖本人指定的私人微信归档记录四�
     { triageState: 'ingested' }, { peerFingerprint: makePeerFingerprint('wechat', 'wx:other') },
     { peerFingerprint: makePeerFingerprint('wechat', 'wx:mixed') }, {},
   ].map((props, i) => live('CommunicationIntake', 'comm-in-' + i, { ...raw, ...props }));
-  const csvPath = join(outputDir, 'comm_intake.csv');
+  const cloudCsvPath = join(outputDir, 'comm_intake.csv');
+  const csvPath = join(outputDir, 'comm_intake_wechat.csv');
   const opts = {
     outputDir, overridesPath, token: 'synthetic', triggerPipelines: false, crmOnly: true,
     fetcher: async (_url, { body }) => Response.json({
@@ -293,6 +294,7 @@ test('重复抽取旧快照只遮盖本人指定的私人微信归档记录四�
   };
   await writeFile(overridesPath, '{}');
   await extractor.extractPipelineInputs(opts);
+  const originalCloud = await readFile(cloudCsvPath, 'utf8');
   const original = await readFile(csvPath, 'utf8');
   const [header, first, ...rest] = original.split('\n');
   const expected = [header, first.replace('旧标题', '微信私人群聊（已遮盖）')
@@ -307,10 +309,12 @@ test('重复抽取旧快照只遮盖本人指定的私人微信归档记录四�
     await extractor.extractPipelineInputs({ ...opts, crmOnly, channels: ['gmail'],
       collectAndIngestFn: async () => ({ plannedPayloads: [] }) });
     assert.equal(await readFile(csvPath, 'utf8'), expected);
+    assert.equal(await readFile(cloudCsvPath, 'utf8'), originalCloud);
   }
   await writeFile(overridesPath, JSON.stringify({ [peer]: { wechatScope: 'personal', redactIntakeIds: 'all' } }));
   await assert.rejects(extractor.extractPipelineInputs(opts), /invalid_wechat_redaction_ids/);
   assert.equal(await readFile(csvPath, 'utf8'), expected);
+  assert.equal(await readFile(cloudCsvPath, 'utf8'), originalCloud);
 });
 
 test('comm_intake 抽取按 (channel, sourceId) 去重，商机建档改变 projectKey 时不再重复入账', async (t) => {
