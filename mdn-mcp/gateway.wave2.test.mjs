@@ -154,7 +154,11 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
     }
     return out;
   };
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const parsedBody = rawBody ? JSON.parse(rawBody) : {};
     const urlObj = new URL(req.url, 'http://127.0.0.1');
     const exprReq = {
       method: req.method,
@@ -162,31 +166,41 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
       url: req.url,
       headers: req.headers,
       query: parseExpressQuery(urlObj),
-      body: {},
+      body: parsedBody,
     };
     const exprRes = {
       statusCode: 200,
       headers: {},
+      headersSent: false,
       setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
+      getHeader(k) { return this.headers[k.toLowerCase()]; },
       getHeaders() { return { ...this.headers }; },
       getHeaderNames() { return Object.keys(this.headers); },
       removeHeader(k) { delete this.headers[k.toLowerCase()]; },
       status(code) { this.statusCode = code; return this; },
-      writeHead(code, h) {
+      writeHead(code, reasonOrHeaders, maybeHeaders) {
         this.statusCode = code;
+        const h = typeof reasonOrHeaders === 'string' ? maybeHeaders : reasonOrHeaders;
         if (h) for (const [k, v] of Object.entries(h)) this.headers[k.toLowerCase()] = v;
+        if (!res.headersSent) res.writeHead(this.statusCode, this.headers);
+        this.headersSent = true;
         return this;
       },
+      write(chunk) {
+        if (!res.headersSent) res.writeHead(this.statusCode, this.headers);
+        this.headersSent = true;
+        return res.write(chunk);
+      },
       json(obj) {
-        res.writeHead(this.statusCode, { ...this.headers, 'content-type': 'application/json' });
-        res.end(JSON.stringify(obj));
+        this.setHeader('content-type', 'application/json');
+        this.end(JSON.stringify(obj));
       },
       send(payload) {
-        res.writeHead(this.statusCode, this.headers);
-        res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
+        this.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
       },
       end(chunk) {
-        res.writeHead(this.statusCode, this.headers);
+        if (!res.headersSent) res.writeHead(this.statusCode, this.headers);
+        this.headersSent = true;
         res.end(chunk);
       },
     };
@@ -204,6 +218,19 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
       if (urlObj.pathname === '/ontology') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ id: 'MDNCompany', version: '0.10.1', objectTypes: [], actionTypes: [], functionTypes: [], linkTypes: [] }));
+        return;
+      }
+      if (urlObj.pathname === '/mcp' && req.method === 'POST') {
+        const payload = { items: [] };
+        const rpcRes = {
+          jsonrpc: '2.0',
+          id: exprReq.body?.id ?? 1,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
+            structuredContent: payload,
+          },
+        };
+        exprRes.status(200).json(rpcRes);
         return;
       }
       res.writeHead(404).end();
@@ -287,6 +314,35 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
       403,
       `${restrictedProfile} x-foundry-ontology: MondayV2 -> 403`,
     );
+
+    // POST /mcp tools/call query_ontology org-override checks (must reject organization, _organization='', organizationId, _organizationId)
+    const allowedType = restrictedProfile === 'pa_geo_agent' ? 'WebPage' : 'Organization';
+    for (const badOrgArgs of [
+      { organization: 'monday', query: { type: allowedType } },
+      { _organization: '', query: { type: allowedType } },
+      { organizationId: 'monday', query: { type: allowedType } },
+      { _organizationId: 'monday', query: { type: allowedType } },
+    ]) {
+      const mcpDenied = await rawRpcPost(`${baseUrl}/mcp`, tok, {
+        jsonrpc: '2.0',
+        id: 501,
+        method: 'tools/call',
+        params: { name: 'query_ontology', arguments: badOrgArgs },
+      });
+      assert.equal(mcpDenied.status, 200);
+      assert.equal(mcpDenied.json.result?.isError, true, `${restrictedProfile} POST /mcp org override ${JSON.stringify(badOrgArgs)} must be denied`);
+      assert.equal(mcpDenied.json.result?.structuredContent?.status, 403);
+    }
+
+    const mcpAllowed = await rawRpcPost(`${baseUrl}/mcp`, tok, {
+      jsonrpc: '2.0',
+      id: 502,
+      method: 'tools/call',
+      params: { name: 'query_ontology', arguments: { query: { type: allowedType } } },
+    });
+    assert.equal(mcpAllowed.status, 200);
+    assert.notEqual(mcpAllowed.json.result?.isError, true, `${restrictedProfile} POST /mcp query_ontology without org override -> allowed`);
+    assert.deepEqual(mcpAllowed.json.result?.structuredContent, { items: [] });
   }
 
   // nativeRbacScope (MondayV2 / org:monday): unscoped, wrong org, conflicting orgs, or duplicate ontology array must 403;

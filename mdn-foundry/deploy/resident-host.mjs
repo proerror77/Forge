@@ -2346,11 +2346,21 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         if (
           (toolArgs._ontology !== undefined && (typeof toolArgs._ontology !== 'string' || toolArgs._ontology !== ontologyId)) ||
           (toolArgs.ontology !== undefined && (typeof toolArgs.ontology !== 'string' || toolArgs.ontology !== ontologyId)) ||
-          (toolArgs._organization !== undefined && toolArgs._organization !== '')
+          toolArgs._organization !== undefined ||
+          toolArgs.organization !== undefined ||
+          toolArgs._organizationId !== undefined ||
+          toolArgs.organizationId !== undefined
         ) {
           return buildMcpDenyPayload(
             rpc.id,
-            `Policy role '${roleName}' is denied ontology or organization override '${String(toolArgs._ontology ?? toolArgs.ontology ?? toolArgs._organization)}'`,
+            `Policy role '${roleName}' is denied ontology or organization override '${String(
+              toolArgs._ontology ??
+                toolArgs.ontology ??
+                toolArgs._organization ??
+                toolArgs.organization ??
+                toolArgs._organizationId ??
+                toolArgs.organizationId,
+            )}'`,
           );
         }
         if (toolName === 'apply_ontology_action' || toolName === 'ontology_validate_action') {
