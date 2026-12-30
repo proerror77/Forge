@@ -107,3 +107,34 @@ test('internal approval pins only the reviewed WorkItem and cannot include a dis
   assert.equal(unsafe.errors.length,1);
   assert.equal(sent.length,1);
 });
+
+test('待跟进独立于 Agent 完成，取消和过期仅提醒负责人一次，原流程在审时不重复通知', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-outreach-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const outreach = ['canceled', 'expired', 'failed', 'completed', 'waiting-approval', 'missing'].map((state, i) => ({
+    threadId: 'thread-' + i, runId: state === 'missing' ? null : 'run-' + i,
+    active: state === 'waiting-approval', state, hasDispatch: !i, dispatched: !i,
+  }));
+  const rows = [{ ...row, id: 'run-1', state: 'expired' }];
+  const notices = [];
+  const run = (days, apply = true) => monitor({
+    source: () => ({ ...context, rows, outreach }), env: { MDN_COMPANY_HOME: dir },
+    now: now + days * 24 * hour, apply, sendLocal: due => notices.push(due.map(r => r.reason)),
+  });
+  assert.equal((await run(0, false)).outreachReview, 5);
+  assert.deepEqual(notices, []);
+  assert.equal((await run(0)).submitted, 5);
+  assert.deepEqual(notices, [['expired_review', ...Array(4).fill('outreach_review')]]);
+  assert.equal((await run(0)).submitted, 0);
+  assert.equal((await run(8)).submitted, 0);
+  const queue = () => JSON.parse(readFileSync(join(dir, 'state/crm-approval-watch.json'))).outreach.items;
+  assert.equal(queue().length, 6);
+  assert.equal(queue()[0].dispatched, true);
+  outreach[0] = { ...outreach[0], runId: 'new', state: 'waiting-approval', active: true };
+  outreach.splice(1);
+  assert.equal((await run(8)).submitted, 0);
+  assert.equal(queue().length, 1);
+  Object.assign(outreach[0], { state: 'expired', active: false });
+  assert.equal((await run(9)).submitted, 1);
+  assert.equal((await run(9)).submitted, 0);
+});
