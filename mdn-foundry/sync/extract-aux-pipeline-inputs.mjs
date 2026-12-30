@@ -862,20 +862,21 @@ async function fetchFeishuMinutesIntoMap({
       pages.add(pageToken);
     } while (pageToken);
     const seen = new Set();
-    const tokens = items.map(m => {
+    const readToken = m => {
       if (incomplete(m)) throw new Error('妙记列表读取失败');
       const tokenKey = String(m.minute_token || m.token || m.id || '').trim();
       if ((fullScan || automatic) && (!tokenKey || seen.has(tokenKey))) throw new Error('妙记 ID 缺失或重复');
       seen.add(tokenKey);
       return tokenKey;
-    });
+    };
+    const tokens = requiredHistory ? items.map(readToken) : null;
     // 仅全量签收要求历史飞书来源仍在完整列表中。先检查覆盖，再付出逐项读取详情的成本。
     for (const old of requiredHistory ?? []) {
       if (old.sourceSystem === 'feishu_minutes' && !seen.has(old.sourceId))
         throw new Error('历史纪要未获原始来源核实');
     }
     for (const [i, m] of items.entries()) {
-      const tokenKey = tokens[i];
+      const tokenKey = tokens ? tokens[i] : readToken(m);
       if (!tokenKey) continue;
       const evId = `ev-min-${createHash('sha256').update(tokenKey).digest('hex').slice(0, 20)}`;
       if (minutesById.has(evId)) continue;

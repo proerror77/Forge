@@ -669,6 +669,21 @@ test('Wave 2 [P0-3]: extractMeetingMinutesOnly --full-minutes heals opportunity 
   });
   assert.equal(verified.csv, onDiskCsv, '--minutes-only --full-minutes CSV MUST match verifyAuxSnapshot("minutes") byte-for-byte');
 
+  // 增量读取仍按条处理。后续坏行不应吞掉已经核实的新记录。
+  const partial = await extractMeetingMinutesOnly({
+    homeDir: dir, outputDir, gatewayUrl: 'http://127.0.0.1:4780', token: 'tok_minutes',
+    dryRun: true, triggerPipelines: false, fetchImpl, now,
+    runCommand: async (...args) => {
+      const result = await runCommand(...args);
+      const payload = JSON.parse(result.stdout);
+      payload.data.items[0].minute_token = 'new-minute';
+      if (args[1][1] === '+search') payload.data.items.push({ error: 'failed' });
+      return { ...result, stdout: JSON.stringify(payload) };
+    },
+  });
+  assert.equal(partial.files.meeting_minutes.newMinutes, 1);
+  assert.ok(partial.warnings.includes('feishu minutes read warning'));
+
   // Verify permanent (non-transient) error fails fast in 1 attempt without retrying!
   assert.equal(isTransientLarkMinutesFailure(Object.assign(new Error('HTTP 503 Service Unavailable'), {})), true);
   assert.equal(isTransientLarkMinutesFailure(Object.assign(new Error('Permission denied 403'), {})), false);
