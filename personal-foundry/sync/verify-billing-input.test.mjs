@@ -241,3 +241,223 @@ test('billingFailure 排除 GitHub 仓库/CI 通知误报，同时保留真实 G
     subject: 'NT$630.00 payment to Anthropic, PBC was unsuccessful',
   }), true);
 });
+
+test('Codex Item 5.2: 无已验签前序回执时拒绝 Gmail 零消息+本地非空 CSV；CSV 合法新增账单行后可更新回执并凭已验签回执保持连续性；回执刷新失败时 subs-alert 返回 error 且退出码非零', async t => {
+  const { generateKeyPairSync, randomUUID } = await import('node:crypto');
+  const { createServer } = await import('node:http');
+  const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { personalRowsCsv } = await import('./personal-pipeline-ingest.mjs');
+  const { billingFailureCode, verifyBillingInput, verifyBillingSnapshot } = await import('./verify-billing-input.mjs');
+  const { resolveCliExitCode, runLifeAutomation } = await import('./run-life-automation.mjs');
+
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'billing-item52-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const inputDir = join(home, 'pipeline-inputs');
+  const receiptsDir = join(home, 'pipeline-receipts');
+  const signerDir = join(receiptsDir, 'signer');
+  const verifiedDir = join(receiptsDir, 'verified');
+  mkdirSync(inputDir, { mode: 0o755 });
+  mkdirSync(receiptsDir, { mode: 0o755 });
+  mkdirSync(signerDir, { mode: 0o700 });
+  mkdirSync(verifiedDir, { mode: 0o700 });
+
+  const kp = generateKeyPairSync('ed25519');
+  writeFileSync(join(receiptsDir, 'collector-public.pem'), kp.publicKey.export({ type: 'spki', format: 'pem' }), { mode: 0o644 });
+  writeFileSync(join(signerDir, 'collector.pem'), kp.privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+
+  const release = 'e'.repeat(64);
+  const inputPath = join(inputDir, 'subs_billing_evidence.csv');
+  writeFileSync(
+    join(signerDir, 'bindings.json'),
+    JSON.stringify({
+      owner: 'sonic',
+      actor: 'operator',
+      ontology: 'PersonalLife',
+      release,
+      bindings: [{
+        pipeline: 'personal-subs-billing-evidence-pipeline',
+        connection: 'personal-subs-billing-evidence-csv',
+        inputPath,
+        definitionDigest: 'f'.repeat(64),
+        scheduleId: randomUUID(),
+        pipelineId: randomUUID(),
+        connectionId: randomUUID(),
+      }],
+    }),
+    { mode: 0o600 },
+  );
+
+  const row1 = {
+    id: 'ev-bill-live-1',
+    dedupeKey: 'ev-bill-live-1',
+    updatedAt: '2026-12-29T10:00:00.000Z',
+    excerpt: 'Payment failed for Anthropic',
+    excerptHash: 'a'.repeat(64),
+    status: 'captured',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-bill-1', capturedAt: '2026-12-29T10:00:00.000Z' },
+  };
+
+  // Bug 5.2A: NO prior verified receipt + Gmail returns 0 messages + local CSV has 1 row -> MUST FAIL CLOSED!
+  writeFileSync(inputPath, personalRowsCsv([row1]), { mode: 0o644 });
+  await assert.rejects(
+    verifyBillingSnapshot({
+      inputPath,
+      collectedAt: '2026-12-30T01:00:00.000Z',
+      ...bridge(() => ok({ resultSizeEstimate: 0 })),
+    }),
+    err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED',
+  );
+
+  const healthFetcher = async () => Response.json({ status: 'ok', ontologyRelease: release });
+  await assert.rejects(
+    verifyBillingInput(['--publish'], {
+      homeDir: home,
+      gatewayUrl: 'http://127.0.0.1:4781',
+      fetcher: healthFetcher,
+      ...bridge(() => ok({ resultSizeEstimate: 0 })),
+    }),
+    err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED',
+  );
+
+  // Step 1: Publish a valid initial 0-row receipt when both local CSV and Gmail have 0 billing failures
+  writeFileSync(inputPath, personalRowsCsv([]), { mode: 0o644 });
+  const r0 = await verifyBillingInput(['--publish'], {
+    homeDir: home,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    fetcher: healthFetcher,
+    ...bridge(() => ok({ resultSizeEstimate: 0 })),
+  });
+  assert.equal(r0.rows, 0);
+
+  // Wait 5ms so new collectedAt > prior.collectedAt
+  await new Promise(r => setTimeout(r, 10));
+
+  // Bug 5.2B: Genuine CSV growth! Local CSV now has row1 (gm-bill-1) AND live Gmail contains gm-bill-1 -> MUST sign new 1-row receipt!
+  writeFileSync(inputPath, personalRowsCsv([row1]), { mode: 0o644 });
+  const nowMs = Date.now();
+  const r1 = await verifyBillingInput(['--publish'], {
+    homeDir: home,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    fetcher: healthFetcher,
+    ...bridge(
+      () => ok({ messages: [{ id: 'gm-bill-1' }] }),
+      id => ok({
+        ...JSON.parse(metadata(id, 'Payment failed for Anthropic').stdout),
+        internalDate: String(nowMs - 60_000),
+      }),
+    ),
+  });
+  assert.equal(r1.rows, 1);
+
+  await new Promise(r => setTimeout(r, 10));
+
+  // Continuity retention: now gm-bill-1 is archived from Gmail (0 messages), while local CSV matches the Ed25519-verified 1-row receipt -> MUST succeed!
+  const r1Retained = await verifyBillingInput(['--publish'], {
+    homeDir: home,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    fetcher: healthFetcher,
+    ...bridge(() => ok({ resultSizeEstimate: 0 })),
+  });
+  assert.equal(r1Retained.rows, 1);
+
+  await new Promise(r => setTimeout(r, 10));
+
+  // Cumulative growth after historical row1 aged out of Gmail:
+  // [row1] is proven by Ed25519 prior receipt (rows=1), while genuine new [row2Live] ('gm-bill-2') is live in Gmail -> MUST succeed and sign rows=2!
+  const row2Live = {
+    id: 'ev-bill-live-2',
+    dedupeKey: 'ev-bill-live-2',
+    updatedAt: '2026-12-30T02:00:00.000Z',
+    excerpt: 'Payment failed for OpenAI',
+    excerptHash: 'b'.repeat(64),
+    status: 'captured',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-bill-2', capturedAt: '2026-12-30T02:00:00.000Z' },
+  };
+  writeFileSync(inputPath, personalRowsCsv([row1, row2Live]), { mode: 0o644 });
+  const r2Cumulative = await verifyBillingInput(['--publish'], {
+    homeDir: home,
+    gatewayUrl: 'http://127.0.0.1:4781',
+    fetcher: healthFetcher,
+    ...bridge(
+      () => ok({ messages: [{ id: 'gm-bill-2' }] }),
+      id => ok({
+        ...JSON.parse(metadata(id, 'Payment failed for OpenAI').stdout),
+        internalDate: String(Date.now() - 30_000),
+      }),
+    ),
+  });
+  assert.equal(r2Cumulative.rows, 2, 'Historical Ed25519-verified prefix [row1] + live Gmail tail [row2Live] MUST succeed');
+
+  await new Promise(r => setTimeout(r, 10));
+
+  // Appending an unverified tail row [row1, row2Live, fakeRow3] where fakeRow3 is NOT in live Gmail MUST still fail closed!
+  const fakeRow3 = {
+    ...row2Live,
+    id: 'ev-bill-fake-3',
+    dedupeKey: 'ev-bill-fake-3',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-fake-3', capturedAt: '2026-12-30T03:00:00.000Z' },
+  };
+  writeFileSync(inputPath, personalRowsCsv([row1, row2Live, fakeRow3]), { mode: 0o644 });
+  await assert.rejects(
+    verifyBillingInput(['--publish'], {
+      homeDir: home,
+      gatewayUrl: 'http://127.0.0.1:4781',
+      fetcher: healthFetcher,
+      ...bridge(
+        () => ok({ messages: [{ id: 'gm-bill-2' }] }),
+        id => ok({
+          ...JSON.parse(metadata(id, 'Payment failed for OpenAI').stdout),
+          internalDate: String(Date.now() - 30_000),
+        }),
+      ),
+    }),
+    err => billingFailureCode(err) === 'BILLING_HISTORY_UNVERIFIED',
+  );
+
+  // Bug 5.2C: When billing receipt verification fails during subs-alert --apply, summary.status MUST be 'error' (ok: false) and CLI exit code === 1!
+  // Tamper with CSV so it has an unverified 2nd row while Gmail is empty -> receipt refresh fails with BILLING_HISTORY_UNVERIFIED
+  const row2Unverified = {
+    ...row1,
+    id: 'ev-bill-phantom-2',
+    dedupeKey: 'ev-bill-phantom-2',
+    sourceRef: { sourceSystem: 'gmail', externalId: 'gm-phantom-2', capturedAt: '2026-12-29T11:00:00.000Z' },
+  };
+  writeFileSync(inputPath, personalRowsCsv([row1, row2Unverified]), { mode: 0o644 });
+  const mockBridge = join(home, 'mock-gws-empty.py');
+  writeFileSync(mockBridge, 'import json; print(json.dumps({"resultSizeEstimate": 0}))\n', { mode: 0o644 });
+
+  const srv = createServer(async (req, res) => {
+    if (req.url.startsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', ontologyRelease: release }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ items: [] }));
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => srv.close(r)));
+
+  const prevBridgeEnv = process.env.MDN_GWS_BRIDGE_PATH;
+  process.env.MDN_GWS_BRIDGE_PATH = mockBridge;
+  t.after(() => {
+    if (prevBridgeEnv === undefined) delete process.env.MDN_GWS_BRIDGE_PATH;
+    else process.env.MDN_GWS_BRIDGE_PATH = prevBridgeEnv;
+  });
+
+  const subsResult = await runLifeAutomation({
+    job: 'subs-alert',
+    mode: 'apply',
+    personalHomeDir: home,
+    personalGatewayUrl: `http://127.0.0.1:${srv.address().port}`,
+    personalToken: 'fixture_tok_123456',
+    companyGatewayUrl: `http://127.0.0.1:${srv.address().port}`,
+    companyToken: 'fixture_tok_123456',
+  });
+  assert.equal(subsResult.billingReceiptRefresh?.status, 'error');
+  assert.equal(subsResult.status, 'error', 'Receipt refresh failure MUST surface status: "error"');
+  assert.equal(subsResult.ok, false, 'Receipt refresh failure MUST set ok: false');
+  assert.equal(resolveCliExitCode(subsResult), 1, 'Receipt refresh failure MUST produce non-zero CLI exit code');
+});

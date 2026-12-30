@@ -397,61 +397,71 @@ export async function ingestViaPipeline(
   if (!deduped.length) {
     const existingCsvPath = join(inputDir, spec.file);
     if (!preview && existsSync(existingCsvPath)) {
+      let keepAliveCandidate = null;
       try {
         const diskCsv = await readFile(existingCsvPath, 'utf8');
         const diskRows = countPersonalCsvLogicalRows(diskCsv);
-        if (diskRows >= spec.minRows) {
+        if (diskRows >= Math.max(1, spec.minRows)) {
           const pipeline = await findPipeline(service, spec.pipelineName);
           if (validId(pipeline.id) && validId(pipeline.owner) && pipeline.ontology === 'PersonalLife' &&
               pipeline.targetDatasource === spec.datasource) {
             const buildsRes = await service('list_pipeline_builds', { pipelineId: pipeline.id, limit: 2 });
-            const latest = Array.isArray(buildsRes?.items)
-              ? buildsRes.items.find(b => b?.state === 'succeeded')
-              : null;
+            const items = Array.isArray(buildsRes?.items) && buildsRes.items.length > 0 ? buildsRes.items : null;
+            const latest = items ? items.find(b => b?.state === 'succeeded') : null;
             const latestFinishedMs = clockMs(latest?.finishedAt);
             if (latest && Number.isFinite(latestFinishedMs) && refNowMs - latestFinishedMs >= PERSONAL_FRESHNESS_KEEPALIVE_MS) {
-              const diskDigest = createHash('sha256').update(diskCsv).digest('hex');
-              const connection = {
-                connectionName: spec.connectionName,
-                ...(trackCapture ? { observedAt: new Date().toISOString() } : {}),
-              };
-              const snapshot = await service('capture_input_snapshot', connection);
-              if (validId(snapshot?.id) && sameScope(snapshot, pipeline) &&
-                  snapshot.connectionName === spec.connectionName &&
-                  snapshot.completeInput === true && snapshot.schema?.format === 'csv' &&
-                  snapshot.rowCount === diskRows && snapshot.snapshotDigest === diskDigest) {
-                const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
-                const build = await service('run_pipeline', {
-                  pipelineId: pipeline.id,
-                  inputSnapshots,
-                  mode: 'full',
-                });
-                const sourceSnapshotId = checkBuild(build, snapshot, pipeline, false);
-                await waitApplied(service, build, spec.datasource, waitAppliedMs);
-                await verifyProjection(service, build, { id: sourceSnapshotId, rowCount: snapshot.rowCount }, pipeline);
-                return {
-                  pipeline: spec.pipelineName,
-                  buildId: build.id,
-                  snapshotId: snapshot.id,
-                  submitted: 0,
-                  inputRows: build.inputRows,
-                  emitted: build.emittedRows,
-                  merged: build.mergedRows,
-                  dropped: build.droppedRows,
-                  quarantined: build.quarantinedRows,
-                  txIds: build.indexTxIds,
-                  excludedByBoundary,
-                  excludedIds,
-                  quarantinedIds: [],
-                  keepAliveRefreshed: true,
-                  state: 'keepalive_refreshed',
-                };
-              }
+              keepAliveCandidate = { diskCsv, diskRows, pipeline };
             }
           }
         }
       } catch {
-        // Fall through to skipped_empty when gateway build listing or keep-alive snapshot is unavailable
+        // Pre-commit readiness check only: if pipeline/builds listing is not configured, fall through to skipped_empty.
+      }
+
+      if (keepAliveCandidate) {
+        const { diskCsv, diskRows, pipeline } = keepAliveCandidate;
+        const diskDigest = createHash('sha256').update(diskCsv).digest('hex');
+        const connection = {
+          connectionName: spec.connectionName,
+          ...(trackCapture ? { observedAt: new Date().toISOString() } : {}),
+        };
+        const snapshot = await service('capture_input_snapshot', connection);
+        const matchesKeepAlive = validId(snapshot?.id) && sameScope(snapshot, pipeline) &&
+          snapshot.connectionName === spec.connectionName &&
+          snapshot.completeInput === true && snapshot.schema?.format === 'csv' &&
+          snapshot.rowCount === diskRows && snapshot.snapshotDigest === diskDigest;
+        if (!matchesKeepAlive) {
+          throw new Error('缺少与保活 CSV 完全一致的输入快照');
+        }
+        const inputSnapshots = { [pipeline.definition?.primaryInput ?? spec.alias]: snapshot.id };
+        const build = await service('run_pipeline', {
+          pipelineId: pipeline.id,
+          inputSnapshots,
+          mode: 'full',
+        });
+        const sourceSnapshotId = checkBuild(build, snapshot, pipeline, false);
+        if (build.quarantinedRows !== 0) {
+          throw new Error('保活构建包含隔离行');
+        }
+        await waitApplied(service, build, spec.datasource, waitAppliedMs);
+        await verifyProjection(service, build, { id: sourceSnapshotId, rowCount: snapshot.rowCount }, pipeline);
+        return {
+          pipeline: spec.pipelineName,
+          buildId: build.id,
+          snapshotId: snapshot.id,
+          submitted: 0,
+          inputRows: build.inputRows,
+          emitted: build.emittedRows,
+          merged: build.mergedRows,
+          dropped: build.droppedRows,
+          quarantined: build.quarantinedRows,
+          txIds: build.indexTxIds,
+          excludedByBoundary,
+          excludedIds,
+          quarantinedIds: [],
+          keepAliveRefreshed: true,
+          state: 'keepalive_refreshed',
+        };
       }
     }
     return {

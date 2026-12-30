@@ -284,3 +284,152 @@ test('新建和复用时，零产出只有全量隔离且构建确认无变更�
     assert.equal(f.calls.at(-1), 'get_pipeline_build');
   }
 });
+
+test('12h 空输入保活构建：索引或投影失败必须抛出（绝不伪装为 skipped_empty），通过核验后 preparePersonalSync 正常放行 keepalive_refreshed', async t => {
+  clearPipelineCache();
+  const home = mkdtempSync(join(tmpdir(), 'personal-keepalive-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const inputDir = join(home, 'pipeline-inputs');
+  mkdirSync(inputDir, { recursive: true, mode: 0o700 });
+
+  const staleIso = new Date(Date.now() - 13 * 3600_000).toISOString();
+  const appliedIso = new Date().toISOString();
+  const persistedRows = [{
+    id: 'ci-keepalive-1',
+    dedupeKey: 'ci-keepalive-1',
+    platform: 'wechat',
+    externalId: 'wxid_keep_1',
+    accountScope: 'personal',
+    resolutionStatus: 'resolved',
+    recordedAt: staleIso,
+    updatedAt: staleIso,
+  }];
+  const diskCsv = personalRowsCsv(persistedRows);
+  writeFileSync(join(inputDir, 'contact_identities.csv'), diskCsv, { mode: 0o600 });
+  const diskDigest = createHash('sha256').update(diskCsv).digest('hex');
+
+  const scope = { owner: 'test-owner', ontology: 'PersonalLife' };
+  const makeService = ({ failIndex = false, failProjection = false } = {}) => {
+    const pipes = Object.values(PERSONAL_STREAM_PIPELINES).map((sp, i) => ({
+      ...scope,
+      id: `pipe-${i}`,
+      name: sp.pipelineName,
+      version: sp.version,
+      targetDatasource: sp.datasource,
+      definition: { primaryInput: sp.alias },
+    }));
+    const ciPipe = pipes[0];
+    return async (name, input) => {
+      if (name === 'list_pipelines') return { items: pipes };
+      if (name === 'list_pipeline_builds') {
+        return {
+          items: [{
+            ...scope,
+            id: 'build-old-1',
+            pipelineId: ciPipe.id,
+            state: 'succeeded',
+            startedAt: staleIso,
+            finishedAt: staleIso,
+          }],
+        };
+      }
+      if (name === 'capture_input_snapshot') {
+        return {
+          ...scope,
+          id: 'snap-ka-1',
+          connectionId: 'conn-ci',
+          connectionName: input.connectionName,
+          completeInput: true,
+          schema: { format: 'csv' },
+          rowCount: 1,
+          snapshotDigest: diskDigest,
+        };
+      }
+      if (name === 'run_pipeline') {
+        return {
+          ...scope,
+          id: 'build-ka-new',
+          release: 'rel-ka-1',
+          pipelineId: ciPipe.id,
+          mode: 'full',
+          state: 'succeeded',
+          inputSnapshotIds: ['snap-ka-1'],
+          inputRows: 1,
+          emittedRows: 1,
+          mergedRows: 0,
+          droppedRows: 0,
+          quarantinedRows: 0,
+          indexTxIds: ['tx-ka-1'],
+        };
+      }
+      if (name === 'index_status') {
+        return {
+          id: input.id,
+          source: 'ContactIdentityStreamSource',
+          release: 'rel-ka-1',
+          state: failIndex ? 'failed' : 'applied',
+          offset: '1',
+          applied_offset: '1',
+          appliedAt: appliedIso,
+        };
+      }
+      if (name === 'get_pipeline_build') {
+        return {
+          ...scope,
+          id: 'build-ka-new',
+          release: 'rel-ka-1',
+          pipelineId: ciPipe.id,
+          mode: 'full',
+          state: 'succeeded',
+          inputSnapshotIds: ['snap-ka-1'],
+          inputRows: 1,
+          emittedRows: 1,
+          mergedRows: 0,
+          droppedRows: 0,
+          quarantinedRows: 0,
+          indexTxIds: ['tx-ka-1'],
+          visibility: failProjection
+            ? { state: 'superseded', appliedAt: null }
+            : { state: 'applied', appliedAt: appliedIso },
+        };
+      }
+      throw new Error(`Unexpected service ${name}`);
+    };
+  };
+
+  // 1. Post-commit index failure MUST rethrow (never return skipped_empty!)
+  await assert.rejects(
+    ingestViaPipeline(makeService({ failIndex: true }), 'contactIdentities', [], { inputDir, waitAppliedMs: 0 }),
+    /索引/,
+  );
+
+  // 2. Post-commit projection failure MUST rethrow in preparePersonalSync!
+  await assert.rejects(
+    preparePersonalSync({
+      client: {
+        service: makeService({ failProjection: true }),
+        queryAll: async () => [],
+        evaluateFunction: async () => ({ items: [] }),
+      },
+      opts: { apply: true, personalHomeDir: home },
+      companyCtx: { orgNames: [] },
+      pipelineRows: { contactIdentities: [], interactions: [], evidences: [] },
+    }),
+    /投影|构建/,
+  );
+
+  // 3. Verified keepalive_refreshed MUST be accepted by preparePersonalSync!
+  const okSync = await preparePersonalSync({
+    client: {
+      service: makeService(),
+      queryAll: async () => [],
+      evaluateFunction: async () => ({ items: [] }),
+    },
+    opts: { apply: true, personalHomeDir: home },
+    companyCtx: { orgNames: [] },
+    pipelineRows: { contactIdentities: [], interactions: [], evidences: [] },
+  });
+  assert.equal(okSync.pipelineIngestion.contactIdentities.state, 'keepalive_refreshed');
+  assert.equal(okSync.pipelineIngestion.interactions.state, 'skipped_empty');
+  assert.equal(okSync.pipelineIngestion.evidences.state, 'skipped_empty');
+});

@@ -441,14 +441,22 @@ export async function verifyCommSnapshot({
     includeNoise: false,
     overridesPath,
     personalRouteSince: null,
+    publishUnifiedSnapshot: false,
+    busLockPath: join(effectiveHome, 'state', 'unified-channel-bus.lock'),
   });
 
   const channelErrors = captureReport?.channelErrors ?? {};
   const counts = captureReport?.collectedCountsByChannel ?? {};
+  const incompleteSet = new Set(Array.isArray(captureReport?.incompleteChannels) ? captureReport.incompleteChannels : []);
   if (
     !captureReport ||
     captureReport.status === 'error' ||
-    requiredChannels.some(ch => Object.hasOwn(channelErrors, ch) || !Object.hasOwn(counts, ch))
+    requiredChannels.some(
+      ch =>
+        Object.hasOwn(channelErrors, ch) ||
+        !Object.hasOwn(counts, ch) ||
+        (ch !== 'wechat' && (captureReport.channelMeta?.[ch]?.complete === false || incompleteSet.has(ch))),
+    )
   ) {
     throw new Error('沟通渠道采集不完整');
   }
@@ -457,7 +465,13 @@ export async function verifyCommSnapshot({
   if (channelScope === 'wechat') {
     const wechatMeta = captureReport?.channelMeta?.wechat;
     const wechatCoverage = wechatMeta ? summarizeWechatCoverage(wechatMeta) : null;
-    if (!wechatCoverage || wechatCoverage.status !== 'complete') {
+    if (
+      !wechatCoverage ||
+      wechatCoverage.status !== 'complete' ||
+      !(Number(wechatCoverage.checkedChatCount) > 0) ||
+      captureReport.channelMeta?.wechat?.complete === false ||
+      incompleteSet.has('wechat')
+    ) {
       throw new Error('微信沟通覆盖不完整');
     }
     coverage = wechatCoverage;
@@ -678,11 +692,17 @@ async function maybeRefreshQuietIntakeReceipts({
   const channelErrors = captureReport.channelErrors ?? {};
   const counts = captureReport.collectedCountsByChannel;
   const hasCountsObject = counts && typeof counts === 'object' && Object.keys(counts).length > 0;
+  const incompleteSet = new Set(Array.isArray(captureReport.incompleteChannels) ? captureReport.incompleteChannels : []);
 
   const cloudChannelsComplete =
     captureReport.status !== 'error' &&
     CLOUD_INTAKE_CHANNELS.every(
-      ch => polledSet.has(ch) && !Object.hasOwn(channelErrors, ch) && (!hasCountsObject || Object.hasOwn(counts, ch)),
+      ch =>
+        polledSet.has(ch) &&
+        !Object.hasOwn(channelErrors, ch) &&
+        (!hasCountsObject || Object.hasOwn(counts, ch)) &&
+        captureReport.channelMeta?.[ch]?.complete !== false &&
+        !incompleteSet.has(ch),
     );
 
   const wechatChannelComplete =
@@ -690,7 +710,9 @@ async function maybeRefreshQuietIntakeReceipts({
     polledSet.has('wechat') &&
     !Object.hasOwn(channelErrors, 'wechat') &&
     (!hasCountsObject || Object.hasOwn(counts, 'wechat')) &&
-    Boolean(wechatCoverage && wechatCoverage.status === 'complete');
+    captureReport.channelMeta?.wechat?.complete !== false &&
+    !incompleteSet.has('wechat') &&
+    Boolean(wechatCoverage && wechatCoverage.status === 'complete' && Number(wechatCoverage.checkedChatCount) > 0);
 
   const outcomes = {};
   for (const [source, spec] of [
@@ -846,7 +868,10 @@ export async function extractPipelineInputs(opts = {}) {
       classifier: 'auto',
       includeNoise: false,
       overridesPath: opts.overridesPath,
-      personalRouteSince: process.env.MDN_PERSONAL_ROUTE_SINCE || null,
+      personalRouteSince: dryRun ? null : (process.env.MDN_PERSONAL_ROUTE_SINCE || null),
+      publishUnifiedSnapshot: !dryRun,
+      unifiedCachePath: join(homeDir, 'state', 'unified-channel-cache.json'),
+      busLockPath: join(homeDir, 'state', 'unified-channel-bus.lock'),
     });
   }
 

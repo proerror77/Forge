@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { prepareBackfill } from './wechat-archive.mjs';
+import { normalizeBackfillWindowDays, prepareBackfill } from './wechat-archive.mjs';
 import { reconcileMessages } from './wechat-reconcile.mjs';
 import { publishEvidence } from './wechat-integrity-evidence.mjs';
 import { beginAudit, syncDirectory } from './wechat-integrity-audit.mjs';
@@ -228,7 +228,7 @@ export async function runIntegrity({
     const prevHealth = state.health;
     const changed = JSON.stringify(prevHealth) !== JSON.stringify(health);
     const healthStrictlyImproved =
-      !health.gap ||
+      (Boolean(prevHealth?.gap) && !health.gap) ||
       (prevHealth && count(prevHealth.unknownShardCount) !== null && count(health.unknownShardCount) !== null &&
         health.unknownShardCount < prevHealth.unknownShardCount) ||
       (prevHealth && count(prevHealth.ftsFailureCount) !== null && count(health.ftsFailureCount) !== null &&
@@ -267,18 +267,20 @@ export async function runIntegrity({
       const baseDays = gap.week !== week ? 30 : gap.day !== day ? 7 : 3;
       const gapSpanDays = Math.ceil((now - Date.parse(openedAt)) / DAY) + 1;
       const days = !health.gap && gapSpanDays > baseDays
-        ? Math.min(90, Math.max(baseDays, gapSpanDays))
+        ? normalizeBackfillWindowDays(Math.max(baseDays, gapSpanDays))
         : baseDays;
       const stalledCount = count(gap.stalledBackfills) ?? 0;
       const stalledStaticGap =
         health.gap &&
-        (health.ftsFailureCount > 0 || state.batch?.status === 'waiting_snapshot' || gap.lastFailedAt === gap.lastRun) &&
+        (health.ftsFailureCount > 0 ||
+          state.batch?.status === 'waiting_snapshot' ||
+          gap.lastFailedAt === gap.lastRun) &&
         ((state.batch ? state.batch.candidates : gap.candidates) ?? 0) === 0;
       const retryInterval = stalledStaticGap && stalledCount > 0
         ? Math.min(6 * 3600_000, HALF_HOUR * (2 ** Math.min(4, stalledCount)))
         : HALF_HOUR;
       const dueByCalendarSweep =
-        days > 3 && !(gap.lastFailedAt === gap.lastRun && gap.lastRun !== undefined && now - gap.lastRun < retryInterval);
+        baseDays > 3 && !(gap.lastFailedAt === gap.lastRun && gap.lastRun !== undefined && now - gap.lastRun < retryInterval);
       if (probe && (dueByCalendarSweep || (gap.lastRun !== undefined && now - gap.lastRun >= retryInterval) || (changed && !health.gap))) {
         const queuePath = join(dir, gapId + '-candidates.json');
         audits.start(days);

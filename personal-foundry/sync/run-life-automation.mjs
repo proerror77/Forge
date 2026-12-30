@@ -1075,7 +1075,12 @@ async function runSubsAlert(opts, personalClient, nowDate) {
 
   if (opts.mode === 'apply') await saveJsonState(statePath, state);
 
-  const summary = { status: billingReadFailure || billingWriteFailures.length ? 'error' : 'ok',
+  const hasSubsError = Boolean(
+    billingReadFailure ||
+    billingWriteFailures.length ||
+    billingReceiptRefresh?.status === 'error',
+  );
+  const summary = { status: hasSubsError ? 'error' : 'ok', ok: !hasSubsError,
     job: 'subs-alert', sourceMode, billingCoverage, billingReadFailure, billingWriteFailures, billingNeedsReview,
     ...(billingReceiptRefresh ? { billingReceiptRefresh } : {}),
     subscriptionsChecked: items.length, flaggedSubscriptionIds };

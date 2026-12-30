@@ -125,6 +125,19 @@ test('missing queue is a no-op and window validation happens before any access',
   const r = await reconcileMessages({ queuePath: absent, now, days: 30 });
   assert.equal(r.total, 0);
   await assert.rejects(reconcileMessages({ queuePath: absent, now, days: 365 }), /window/);
+  await assert.rejects(reconcileMessages({ queuePath: absent, now, days: 16 }), /invalid_reconcile_window/);
+  await assert.rejects(reconcileMessages({ queuePath: absent, now, days: 91 }), /invalid_reconcile_window/);
+});
+
+test('reconcileMessages accepts widened 31..90-day backfill windows (e.g. days=46) and reconciles 40d-old gaps', async t => {
+  const msg40d = msg('m-40d', '40天前历史补齐', { occurredAt: new Date(now - 40 * 86400000).toISOString() });
+  const msg50d = msg('m-50d', '50天前超窗消息', { occurredAt: new Date(now - 50 * 86400000).toISOString() });
+  const { run, writes } = await fixture(t, [chat('biz', msg40d, msg50d)], { 'wx:biz': claim });
+  const res = await run({ days: 46, apply: true });
+  assert.equal(res.created, 1, '40d-old message inside 46d window MUST reconcile and create Evidence');
+  assert.equal(res.verified, 1);
+  assert.equal(res.expired, 1, '50d-old message outside 46d window MUST be marked expired');
+  assert.equal(writes.length, 1);
 });
 
 test('owner scope supersedes stale claims, mixed chats only accept reviewed IDs with the right peer', async t => {

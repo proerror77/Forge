@@ -626,8 +626,15 @@ async function ensurePipeline(svc, spec) {
 }
 
 async function confirmPipelineIndex(svc, build, label = '管道') {
-  if (build.state !== 'succeeded' || build.quarantinedRows) {
-    throw new Error(`${label} ${build.id} 状态 ${build.state}，隔离行 ${build.quarantinedRows}，保留旧调度：${build.error ?? JSON.stringify(build.expectationReport)}`);
+  const conservationOk =
+    Number.isSafeInteger(build?.inputRows) &&
+    build.inputRows ===
+      (build.emittedRows ?? 0) + (build.mergedRows ?? 0) + (build.droppedRows ?? 0) + (build.quarantinedRows ?? 0);
+  const expectationsPassed = (build?.expectationReport || []).every(e => Boolean(e?.passed));
+  if (build?.state !== 'succeeded' || build.quarantinedRows || !conservationOk || !expectationsPassed) {
+    throw new Error(
+      `${label} ${build?.id} 状态 ${build?.state}，隔离行 ${build?.quarantinedRows}，守恒=${conservationOk}，校验=${expectationsPassed}，保留旧调度：${build?.error ?? JSON.stringify(build?.expectationReport)}`,
+    );
   }
   for (const id of build.indexTxIds ?? []) {
     for (const deadline = Date.now() + 60_000; ; await delay(250)) {
@@ -761,7 +768,9 @@ export async function activateD1Pipelines({
     };
   }
 
-  // Step 2: Register immutable Pipelines, preview, run live builds, configure sync schedules, and retire 1.0.0 schedules
+  // Step 2: Register immutable Pipelines, preview, run live builds, and confirm EVERY build + index apply
+  // BEFORE enabling new sync schedules, migrating health checks, or retiring 1.0.0 schedules!
+  const verifiedPipelineRuns = [];
   for (const pSpec of pipelines) {
     const { scheduleIntervalSeconds, ...registerBody } = pSpec;
     const reg = await ensurePipeline(svc, registerBody);
@@ -783,16 +792,20 @@ export async function activateD1Pipelines({
       mode: 'full',
     });
 
+    await confirmPipelineIndex(
+      svc,
+      build,
+      calendarTargets.has(pipeline.targetDatasource) ? '日历管道' : pipeline.name,
+    );
+
+    verifiedPipelineRuns.push({ pSpec, reg, pipeline, preview, build, scheduleIntervalSeconds });
+  }
+
+  // Step 3: Only after ALL builds and index transactions succeeded cleanly, enable schedules and retire 1.0.0 schedules
+  for (const { reg, pipeline, preview, build, scheduleIntervalSeconds } of verifiedPipelineRuns) {
     const replacesV100Pipeline =
       (calendarTargets.has(pipeline.targetDatasource) || pipeline.name === 'comm-intake-pipeline') &&
       pipeline.version === '1.0.1';
-    if (replacesV100Pipeline) {
-      await confirmPipelineIndex(
-        svc,
-        build,
-        calendarTargets.has(pipeline.targetDatasource) ? '日历管道' : '沟通线索管道',
-      );
-    }
     const schedule = await svc('configure_pipeline_sync_schedule', {
       pipelineId: pipeline.id,
       intervalSeconds: scheduleIntervalSeconds,

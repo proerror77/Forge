@@ -19,6 +19,7 @@ const sources = {
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^[0-9a-f]{64}$/;
+export const VERIFIED_PRIOR_BILLING_SYMBOL = Symbol.for('mdn.collectorReceipt.verifiedPriorBilling');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 
@@ -90,26 +91,36 @@ export async function collectVerifiedInput(home, source, collect, { publish = fa
   }
   const priorReceipt = stagedCrawl && crawlInputState(path);
   let priorBilling = null;
+  let priorBillingInput = null;
   if (source === 'billing' && existsSync(path)) {
     // 不能拿文件时间、健康检查或人工输入的时间当作连续采集锚点。
+    // 这里独立验签前一份回执的真实性、绑定与完成态；新快照与当前磁盘 CSV 的一致性在 collect 之后由 compare() 校验，
+    // 从而在 CSV 合法新增账单行时仍能推进并签发新回执。
     try {
       const { payload, signature } = JSON.parse(readFileSync(checked(path), 'utf8'));
       const [prior] = payload.inputs;
       const publicKey = createPublicKey(readFileSync(checked(join(dir, 'collector-public.pem'))));
-      const priorBytes = readFileSync(checked(inputPath));
       check(publicKey.asymmetricKeyType === 'ed25519' && Object.entries(scope).every(([k, v]) => payload[k] === v) && payload.inputs.length === 1 &&
         prior.connectionId === connectionId && prior.complete === true &&
-        Number.isSafeInteger(prior.rows) && prior.rows >= 0 && prior.rows === rowCount(priorBytes) &&
-        prior.contentSha256 === hash(priorBytes) &&
+        Number.isSafeInteger(prior.rows) && prior.rows >= 0 &&
+        digest.test(prior.contentSha256) &&
         new Date(prior.collectedAt).toISOString() === prior.collectedAt && prior.collectedAt < collectedAt &&
         verify(null, Buffer.from(JSON.stringify(canonical(payload))), publicKey, Buffer.from(signature, 'base64')),
         '账单连续采集锚点无效');
       priorBilling = prior.collectedAt;
+      priorBillingInput = Object.freeze({
+        connectionId: prior.connectionId,
+        contentSha256: prior.contentSha256,
+        rows: prior.rows,
+        collectedAt: prior.collectedAt,
+        complete: true,
+        [VERIFIED_PRIOR_BILLING_SYMBOL]: true,
+      });
     } catch {
       throw new Error('账单连续采集锚点无效');
     }
   }
-  const snapshot = await collect({ inputPath, release, collectedAt, priorBilling,
+  const snapshot = await collect({ inputPath, release, collectedAt, priorBilling, priorBillingInput,
     ...(source === 'crawl' ? { binding: { ...scope, connectionId } } : {}) });
   check(snapshot?.complete === true && typeof snapshot.csv === 'string' && snapshot.csv.length > 0 &&
     Number.isSafeInteger(snapshot.rows) && snapshot.rows >= 0 &&

@@ -21,11 +21,18 @@ import {
   activateD1Pipelines,
   COMM_INTAKE_SEED_HEADERS,
 } from '../deploy/activate-d1-pipelines.mjs';
+import { collectAndIngest, collectGmailChannel } from './collect-comm-intake.mjs';
 import {
   commHeaders,
   extractPipelineInputs,
   QUIET_INTAKE_RECEIPT_MAX_AGE_MS,
+  verifyCommSnapshot,
 } from './extract-pipeline-inputs.mjs';
+import {
+  readFreshUnifiedChannelSnapshot,
+  summarizeWechatCoverage,
+  writeUnifiedChannelSnapshot,
+} from './unified-channel-bus.mjs';
 import {
   extractMeetingMinutesOnly,
   isTransientLarkMinutesFailure,
@@ -617,6 +624,7 @@ test('Wave 2 [P0-3]: extractMeetingMinutesOnly --full-minutes heals opportunity 
     homeDir: dir,
     gatewayUrl: 'http://127.0.0.1:4780',
     token: 'tok_minutes',
+    requirePersonalDenyList: false,
     fetchImpl: async (url, init) => {
       const body = JSON.parse(init.body);
       if (body.query?.type === 'Evidence') {
@@ -1342,4 +1350,500 @@ test('Wave 2 [P1-5], [P1-6], [P2-2]: PersonalLife 12h keep-alive & non-empty bil
   const closedReport = await tickWx(45 * 24 * 60);
   assert.equal(closedReport.status, 'healthy', '45-day gap (<= 90d) MUST close cleanly when complete coverage arrives');
   assert.equal(runCallsAtMin.at(-1).days, 46);
+});
+
+test('Codex Item 4 regressions: Gmail metadata timeout blocks receipt, dry-run/subset preserves sibling bus snapshot, WeChat checkedChatCount===0 fails closed, activateD1Pipelines guards all builds before retiring 1.0.0, personal calendar deny list fails closed with parity, and 15d WeChat window snaps to 30 without 10m rescan', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mdn-item4-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 4.1A: Gmail single-message metadata timeout MUST mark meta.complete = false and block comm receipt signing
+  const nowDate = new Date('2026-12-30T02:00:00.000Z');
+  const startDate = new Date(nowDate.getTime() - 24 * 3600_000);
+  const gmailRes = await collectGmailChannel({
+    startDate,
+    endDate: nowDate,
+    startMs: startDate.getTime(),
+    endMs: nowDate.getTime(),
+    nowIso: nowDate.toISOString(),
+    execJson: async (_cmd, args) => {
+      if (args.includes('getProfile')) return { emailAddress: 'ops@mandonothing.com' };
+      if (args.includes('list')) return { messages: [{ id: 'gm-timeout-1' }] };
+      throw new Error('ETIMEDOUT fetching gmail metadata');
+    },
+  });
+  assert.equal(gmailRes.items.length, 0);
+  assert.equal(gmailRes.meta?.complete, false, 'Gmail metadata timeout MUST mark channel meta.complete = false');
+
+  await assert.rejects(
+    verifyCommSnapshot({
+      homeDir: dir,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'tok_item4',
+      channelScope: 'cloud',
+      overridesPath: null,
+      fetcher: async () => Response.json({ items: [] }),
+      collectAndIngestFn: async () => ({
+        status: 'partial_coverage',
+        collectedCountsByChannel: { feishu_im: 0, feishu_mail: 0, gmail: 0 },
+        channelErrors: {},
+        channelMeta: {
+          feishu_im: { complete: true },
+          feishu_mail: { complete: true },
+          gmail: gmailRes.meta,
+        },
+        incompleteChannels: ['gmail'],
+        plannedPayloads: [],
+      }),
+    }),
+    /沟通渠道采集不完整/,
+  );
+
+  // 4.1B: Subset/dry-run snapshot publishing MUST NOT wipe unverified sibling channel in unified-channel-cache.json
+  const sharedCachePath = join(dir, 'unified-channel-cache.json');
+  writeUnifiedChannelSnapshot(
+    {
+      channelStatus: { wechat: 'ok', gmail: 'ok' },
+      channelMeta: { wechat: { stale: false, checkedChatCount: 4, staleChatCount: 0, unknownShards: [], ftsFailureCount: 0 } },
+      companyRoutedRawKeys: { 'wx:client_1': { channel: 'wechat', rawKey: 'wx:client_1', relationshipClass: 'existing_client' } },
+      channels: {
+        wechat: [{ channel: 'wechat', rawKey: 'wx:client_1', messages: [{ id: 'w1', text: '报价确认', direction: 'inbound', occurredAt: nowDate.toISOString() }] }],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t1', messages: [{ id: 'g1', text: 'invoice', direction: 'inbound', occurredAt: nowDate.toISOString() }] }],
+      },
+    },
+    { cachePath: sharedCachePath },
+  );
+  // Subset gmail-only write (wechat === 'skipped') MUST preserve existing wechat conversations, status, meta, and routed keys!
+  writeUnifiedChannelSnapshot(
+    {
+      channelStatus: { wechat: 'skipped', gmail: 'ok' },
+      companyRoutedRawKeys: { 'gm:t2': { channel: 'gmail', rawKey: 'gm:t2', relationshipClass: 'lead' } },
+      channels: {
+        wechat: [],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t2', messages: [{ id: 'g2', text: 'new lead', direction: 'inbound', occurredAt: nowDate.toISOString() }] }],
+      },
+    },
+    { cachePath: sharedCachePath },
+  );
+  const mergedCache = readFreshUnifiedChannelSnapshot({ cachePath: sharedCachePath });
+  assert.equal(mergedCache.channelStatus.wechat, 'ok', 'Subset gmail update must NOT overwrite wechat status with skipped');
+  assert.equal(mergedCache.channels.wechat.length, 1, 'Subset gmail update must NOT wipe existing wechat messages');
+  assert.equal(mergedCache.channels.gmail[0].rawKey, 'gm:t2');
+  assert.ok(mergedCache.companyRoutedRawKeys['wx:client_1'], 'Subset gmail update must preserve wechat companyRoutedRawKeys');
+  assert.ok(mergedCache.companyRoutedRawKeys['gm:t2']);
+
+  // Also verify dry-run without explicit unifiedCachePath does NOT write state/unified-channel-cache.json on disk!
+  const dryHome = join(dir, 'dry-home');
+  mkdirSync(join(dryHome, 'state'), { recursive: true, mode: 0o700 });
+  await collectAndIngest({
+    mode: 'dry-run',
+    homeDir: dryHome,
+    channels: ['gmail'],
+    classifier: 'rules',
+    overridesPath: null,
+    knownContactsPath: null,
+    fixtureData: { channels: { gmail: [] } },
+  });
+  assert.equal(existsSync(join(dryHome, 'state', 'unified-channel-cache.json')), false, 'dry-run must NOT mutate shared snapshot on disk');
+
+  // 4.2: WeChat checkedChatCount === 0 MUST NOT be classified as complete
+  const zeroChatCov = summarizeWechatCoverage({
+    stale: false,
+    checkedChatCount: 0,
+    staleChatCount: 0,
+    unknownShards: [],
+    ftsFailureCount: 0,
+  });
+  assert.notEqual(zeroChatCov.status, 'complete', 'checkedChatCount === 0 must never be complete');
+  assert.equal(zeroChatCov.reason, 'zero_checked_chats');
+
+  await assert.rejects(
+    verifyCommSnapshot({
+      homeDir: dir,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'tok_item4',
+      channelScope: 'wechat',
+      overridesPath: null,
+      fetcher: async () => Response.json({ items: [] }),
+      collectAndIngestFn: async () => ({
+        status: 'ok',
+        collectedCountsByChannel: { wechat: 0 },
+        channelErrors: {},
+        channelMeta: {
+          wechat: { stale: false, checkedChatCount: 0, staleChatCount: 0, unknownShards: [], ftsFailureCount: 0 },
+        },
+        plannedPayloads: [],
+      }),
+    }),
+    /微信沟通覆盖不完整/,
+  );
+
+  // 4.3: activateD1Pipelines MUST validate ALL pipeline builds & index apply BEFORE enabling schedules or retiring 1.0.0!
+  const actHome = join(dir, 'act-home');
+  const actInputDir = join(actHome, 'pipeline-inputs');
+  mkdirSync(actInputDir, { recursive: true, mode: 0o700 });
+  const oldCommSchedule = { id: 'sched-comm-100', pipelineId: 'pipe-comm-100', enabled: true };
+  const actPipes = [
+    {
+      id: 'pipe-comm-100',
+      name: 'comm-intake-pipeline',
+      version: '1.0.0',
+      targetDatasource: 'CommIntakeSource',
+      definition: { primaryInput: 'comm', inputs: [{ alias: 'comm', connectionName: 'comm-intake-csv' }] },
+    },
+  ];
+  const actConns = [];
+  const actSnaps = new Map();
+  const actGw = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : {};
+    const op = req.url.replace('/ontology/services/', '');
+    const json = obj => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (op === 'list_data_connections') return json({ items: actConns });
+    if (op === 'register_data_connection') { const c = { id: randomUUID(), ...body }; actConns.push(c); return json(c); }
+    if (op === 'probe_data_connection') return json({ schema: { columns: COMM_INTAKE_SEED_HEADERS.map(name => ({ name })) }, rowCount: 0 });
+    if (op === 'capture_input_snapshot') {
+      const s = { id: randomUUID(), connectionName: body.connectionName, rowCount: 0, contentSha256: '0'.repeat(64) };
+      actSnaps.set(s.id, s);
+      return json(s);
+    }
+    if (op === 'list_pipelines') return json({ items: actPipes });
+    if (op === 'register_pipeline') { const p = { id: randomUUID(), ...body }; actPipes.push(p); return json(p); }
+    if (op === 'preview_pipeline') return json({ samples: [] });
+    if (op === 'run_pipeline') {
+      const p = actPipes.find(x => x.id === body.pipelineId);
+      const isWechat = p.name === 'comm-intake-wechat-pipeline';
+      return json({
+        id: randomUUID(),
+        pipelineId: p.id,
+        state: 'succeeded',
+        inputRows: isWechat ? 1 : 0,
+        emittedRows: 0,
+        mergedRows: 0,
+        droppedRows: 0,
+        quarantinedRows: isWechat ? 1 : 0, // WeChat build quarantines a row -> MUST abort cutover BEFORE retiring comm@1.0.0!
+        indexTxIds: [],
+        expectationReport: [{ name: 'guard', passed: !isWechat }],
+      });
+    }
+    if (op === 'index_status') return json({ id: body.id, state: 'applied' });
+    if (op === 'list_pipeline_sync_schedules') return json({ items: [oldCommSchedule] });
+    if (op === 'configure_pipeline_sync_schedule') return json({ id: randomUUID(), ...body });
+    if (op === 'set_pipeline_sync_schedule_enabled') {
+      oldCommSchedule.enabled = body.enabled;
+      return json(oldCommSchedule);
+    }
+    res.writeHead(404).end();
+  });
+  actGw.listen(0, '127.0.0.1');
+  await once(actGw, 'listening');
+  t.after(() => new Promise(r => actGw.close(r)));
+
+  await assert.rejects(
+    activateD1Pipelines({
+      homeDir: actHome,
+      inputDir: actInputDir,
+      gatewayUrl: `http://127.0.0.1:${actGw.address().port}`,
+      token: 'tok_act_fail',
+      argv: ['--comm-intake-decouple'],
+    }),
+  );
+  assert.equal(oldCommSchedule.enabled, true, 'comm-intake-pipeline@1.0.0 schedule MUST stay active when comm-intake-wechat-pipeline build fails/quarantines');
+
+  // 4.4: extractMeetingMinutesOnly --full-minutes & verifyAuxSnapshot('minutes') MUST fail closed when personal deny list is unreadable,
+  // and share exact personal calendar isolation parity (including external ID in sourceId)!
+  const minOutDir = join(dir, 'min-out');
+  mkdirSync(minOutDir, { recursive: true, mode: 0o700 });
+  const minFetch = async (url, init) => {
+    if (String(url).includes(':4781')) throw new Error('personal gateway unreachable');
+    const body = JSON.parse(init.body);
+    if (body.query?.from) return Response.json({ items: [] });
+    if (body.query?.type === 'Organization') {
+      return Response.json({ items: [{ ref: { type: 'Organization', id: 'org-1' }, properties: { id: 'org-1', name: 'Org 1', orgRole: 'client' } }] });
+    }
+    if (body.query?.type === 'ScheduleEvent') {
+      return Response.json({
+        items: [
+          {
+            ref: { type: 'ScheduleEvent', id: 'sched-personal-extonly' },
+            properties: {
+              id: 'sched-personal-extonly',
+              name: 'Org 1 Followup',
+              eventKind: 'client_meeting',
+              status: 'completed',
+              startAt: '2026-12-29T02:00:00.000Z',
+              endAt: '2026-12-29T03:00:00.000Z',
+              externalCalendarEventId: '',
+              sourceSystem: 'feishu_calendar',
+              sourceId: 'feishu_evt_personal_secret_99',
+              sourceVersion: 'fcal:1234',
+              matchedOrganizationId: 'org-1',
+              matchedOpportunityId: '',
+              relationshipReview: '',
+            },
+          },
+        ],
+      });
+    }
+    return Response.json({ items: [] });
+  };
+  const emptyMinutesCmd = async () => ({
+    ok: true,
+    stdout: JSON.stringify({ ok: true, identity: 'user', data: { items: [], has_more: false } }),
+  });
+
+  await assert.rejects(
+    extractMeetingMinutesOnly({
+      homeDir: dir,
+      outputDir: minOutDir,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'tok_min',
+      minutesFullScan: true,
+      requirePersonalDenyList: true,
+      triggerPipelines: false,
+      fetchImpl: minFetch,
+      runCommand: emptyMinutesCmd,
+      now: nowDate,
+    }),
+    /个人日程隔离表核验失败/,
+  );
+  await assert.rejects(
+    verifyAuxSnapshot('minutes', {
+      homeDir: dir,
+      gatewayUrl: 'http://127.0.0.1:4780',
+      token: 'tok_min',
+      requirePersonalDenyList: true,
+      fetchImpl: minFetch,
+      runCommand: emptyMinutesCmd,
+      now: nowDate,
+    }),
+    /个人日程隔离表核验失败/,
+  );
+
+  const sharedDenySet = new Set(['feishu_evt_personal_secret_99']);
+  const exMin = await extractMeetingMinutesOnly({
+    homeDir: dir,
+    outputDir: minOutDir,
+    gatewayUrl: 'http://127.0.0.1:4780',
+    token: 'tok_min',
+    minutesFullScan: true,
+    personalDenyIds: sharedDenySet,
+    triggerPipelines: false,
+    fetchImpl: minFetch,
+    runCommand: emptyMinutesCmd,
+    now: nowDate,
+  });
+  const verMin = await verifyAuxSnapshot('minutes', {
+    homeDir: dir,
+    gatewayUrl: 'http://127.0.0.1:4780',
+    token: 'tok_min',
+    personalDenyIds: sharedDenySet,
+    fetchImpl: minFetch,
+    runCommand: emptyMinutesCmd,
+    now: nowDate,
+  });
+  assert.equal(exMin.files.meeting_minutes.rows, 0, 'Personal event matched by sourceId MUST be isolated from extractMeetingMinutesOnly');
+  assert.equal(verMin.rows, 0, 'Personal event matched by sourceId MUST be isolated from verifyAuxSnapshot("minutes")');
+
+  // 4.5: wechat-integrity 15-day gap MUST snap window to 30 (valid in wechat-archive), preserve open gap on empty source,
+  // and NOT re-scan 10 minutes later!
+  const wx15Dir = join(dir, 'wx-15d');
+  mkdirSync(wx15Dir, { mode: 0o700 });
+  const tStart = Date.parse('2026-11-01T00:00:00.000Z');
+  let wx15Healthy = false;
+  const wx15RunDays = [];
+  const tick15 = min =>
+    runIntegrity({
+      dir: wx15Dir,
+      apply: true,
+      now: tStart + min * 60_000,
+      publish: async () => ({ verified: true }),
+      notify: async () => ({ verified: true, messageId: `m15-${min}` }),
+      reconcile: async () => ({
+        total: 0, verified: 0, created: 0, pending: 0, conflicts: 0,
+        company: 0, personal: 0, invalid: 0, unknown: 0, failed: 0, expired: 0,
+      }),
+      prepare: async ({ run, days = 3 }) => {
+        // Enforce the exact check from wechat-archive.mjs:190!
+        assert.ok(
+          [3, 7, 30].includes(days) || (Number.isSafeInteger(days) && days > 30 && days <= 90),
+          `Invalid prepareBackfill days=${days}`,
+        );
+        const cov = wx15Healthy
+          ? { gap: false, expired: false, checkedChatCount: 8, staleChatCount: 0, unknownShardCount: 0, ftsFailureCount: 0 }
+          : { gap: true, expired: false, checkedChatCount: 8, staleChatCount: 2, unknownShardCount: 1, ftsFailureCount: 1 };
+        if (!run) return { status: 'ok', scopeHash: 'scope-15d', coverage: cov, archiveSkipped: false };
+        wx15RunDays.push({ min, days });
+        return {
+          status: 'waiting_source',
+          scopeHash: 'scope-15d',
+          completeCoverage: false,
+          coverage: cov,
+          archiveSkipped: false,
+          sourceCount: 0,
+          candidates: 0,
+          staged: 0,
+          queueCount: 0,
+          invalid: 0,
+          unknownChat: 0,
+          outsideWindow: 0,
+          ambiguous: 0,
+          conflicts: 0,
+        };
+      },
+    });
+
+  await tick15(0); // opens gap
+  wx15Healthy = true;
+  const r15 = await tick15(15 * 24 * 60); // 15 days later -> must snap to 30 (NOT 16!) and stay open on sourceCount=0
+  assert.equal(r15.error, null, '15-day gap must NOT fail prepareBackfill with invalid days=16');
+  assert.equal(r15.status, 'open', 'Existing gap must stay open when sourceCount === 0');
+  assert.equal(wx15RunDays.at(-1).days, 30);
+
+  const countAfter15d = wx15RunDays.length;
+  await tick15(15 * 24 * 60 + 10); // 10 minutes later -> must NOT re-scan due to widened days > 3!
+  assert.equal(wx15RunDays.length, countAfter15d, '15d widened window must NOT trigger 10-minute rescan loop');
+
+  // 4.6: Partial-channel writeUnifiedChannelSnapshot MUST NOT launder top-level generatedAtMs / windowHours onto unpolled WeChat,
+  // and incomplete Gmail --apply MUST NOT advance checkpoint.channels.gmail.lastCollectedAt!
+  const { prepareBackfill } = await import('./wechat-archive.mjs');
+  const perChCache = join(dir, 'per-channel-bus.json');
+  const t0 = Date.parse('2026-12-30T00:00:00.000Z');
+  const t45 = t0 + 45 * 60_000;
+  writeUnifiedChannelSnapshot(
+    {
+      generatedAt: new Date(t0).toISOString(),
+      windowHours: 48,
+      channelStatus: { wechat: 'ok', gmail: 'ok' },
+      channelMeta: {
+        wechat: { stale: false, checkedChatCount: 5, staleChatCount: 0, unknownShards: [], ftsFailureCount: 0 },
+      },
+      channels: {
+        wechat: [{ channel: 'wechat', rawKey: 'wx:peer_t0', messages: [{ id: 'w-t0', text: 't0 msg', direction: 'inbound', occurredAt: new Date(t0).toISOString() }] }],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t0', messages: [{ id: 'g-t0', text: 't0 mail', direction: 'inbound', occurredAt: new Date(t0).toISOString() }] }],
+      },
+    },
+    { cachePath: perChCache, nowMs: t0 },
+  );
+
+  // 45 minutes later, Gmail runs alone (wechat === 'skipped', windowHours: 72) during a WeChat outage
+  writeUnifiedChannelSnapshot(
+    {
+      generatedAt: new Date(t45).toISOString(),
+      windowHours: 72,
+      channelStatus: { wechat: 'skipped', gmail: 'ok' },
+      channels: {
+        wechat: [],
+        gmail: [{ channel: 'gmail', rawKey: 'gm:t45', messages: [{ id: 'g-t45', text: 't45 mail', direction: 'inbound', occurredAt: new Date(t45).toISOString() }] }],
+      },
+    },
+    { cachePath: perChCache, nowMs: t45 },
+  );
+
+  const rawSaved = JSON.parse(readFileSync(perChCache, 'utf8'));
+  assert.equal(rawSaved.channelGeneratedAtMs?.wechat, t0, 'Preserved WeChat MUST keep its original t0 generatedAtMs');
+  assert.equal(rawSaved.channelGeneratedAtMs?.gmail, t45, 'Polled Gmail MUST stamp t45 generatedAtMs');
+  assert.equal(rawSaved.channelWindowHours?.wechat, 48, 'Preserved WeChat MUST keep its original 48h windowHours');
+  assert.equal(rawSaved.channelWindowHours?.gmail, 72, 'Polled Gmail MUST stamp 72h windowHours');
+
+  assert.equal(
+    readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'wechat', maxAgeMs: 30 * 60_000, nowMs: t45 }),
+    null,
+    '45m-old preserved WeChat MUST NOT return fresh for channel: "wechat" (maxAgeMs=30m)',
+  );
+  const freshGmail = readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'gmail', maxAgeMs: 30 * 60_000, minWindowHours: 72, nowMs: t45 });
+  assert.ok(freshGmail && freshGmail.channelStatus.gmail === 'ok', 'Polled Gmail at t45 MUST be fresh for channel: "gmail"');
+  assert.equal(
+    readFreshUnifiedChannelSnapshot({ cachePath: perChCache, channel: 'wechat', maxAgeMs: 60 * 60_000, minWindowHours: 72, nowMs: t45 }),
+    null,
+    '48h-window preserved WeChat MUST NOT satisfy minWindowHours=72',
+  );
+  const omittedChannelSnap = readFreshUnifiedChannelSnapshot({ cachePath: perChCache, maxAgeMs: 30 * 60_000, nowMs: t45 });
+  assert.notEqual(
+    omittedChannelSnap?.channelStatus?.wechat,
+    'ok',
+    'Omitted-channel snapshot reader MUST NOT expose 45m-expired preserved WeChat as status "ok"',
+  );
+
+  const bfDir = join(dir, 'wx-bf-outage');
+  mkdirSync(bfDir, { mode: 0o700 });
+  const bfCheck = await prepareBackfill({
+    snapshotPath: perChCache,
+    dir: bfDir,
+    now: t45,
+    run: false,
+  });
+  assert.equal(bfCheck.coverage.expired, true, 'prepareBackfill MUST detect 45m WeChat outage even after a t45 Gmail snapshot write');
+  assert.equal(bfCheck.coverage.gap, true, 'prepareBackfill MUST report gap: true on 45m-stale preserved WeChat');
+
+  // Checkpoint non-advancement when Gmail metadata fetch fails during --apply
+  const cpHome = join(dir, 'cp-home');
+  mkdirSync(join(cpHome, 'state'), { recursive: true, mode: 0o700 });
+  const cpPath = join(cpHome, 'state', 'comm-checkpoint.json');
+  const priorCollectedIso = '2026-12-29T00:00:00.000Z';
+  writeFileSync(
+    cpPath,
+    JSON.stringify({
+      version: 1,
+      updatedAt: priorCollectedIso,
+      channels: { gmail: { lastCollectedAt: priorCollectedIso, processedThreads: {} } },
+    }),
+    { mode: 0o600 },
+  );
+  const mockGwsFailMeta = join(dir, 'mock-gws-fail-meta.py');
+  writeFileSync(
+    mockGwsFailMeta,
+    [
+      'import json, sys',
+      'args = sys.argv[1:]',
+      'if "getProfile" in args:',
+      '    print(json.dumps({"emailAddress": "ops@mandonothing.com"}))',
+      'elif "list" in args:',
+      '    print(json.dumps({"messages": [{"id": "gm-timeout-apply-1"}]}))',
+      'else:',
+      '    sys.stderr.write("ETIMEDOUT\\n")',
+      '    sys.exit(1)',
+    ].join('\n') + '\n',
+    { mode: 0o644 },
+  );
+  const mockApplyGw = createServer((req, res) => {
+    if (req.url.startsWith('/health')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', ontologyRelease: 'a'.repeat(64) }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ items: [] }));
+  });
+  await new Promise(r => mockApplyGw.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => mockApplyGw.close(r)));
+
+  const prevGwsEnv = process.env.MDN_GWS_BRIDGE;
+  process.env.MDN_GWS_BRIDGE = mockGwsFailMeta;
+  try {
+    const applyRes = await collectAndIngest({
+      mode: 'apply',
+      homeDir: cpHome,
+      gatewayUrl: `http://127.0.0.1:${mockApplyGw.address().port}`,
+      token: 'tok_apply_cp',
+      channels: ['gmail'],
+      classifier: 'rules',
+      checkpointPath: cpPath,
+      unifiedCachePath: join(cpHome, 'state', 'unified.json'),
+      busLockPath: join(cpHome, 'state', 'bus.lock'),
+      overridesPath: null,
+      knownContactsPath: null,
+      now: new Date(t45),
+    });
+    assert.equal(applyRes.channelMeta?.gmail?.complete, false);
+  } finally {
+    if (prevGwsEnv === undefined) delete process.env.MDN_GWS_BRIDGE;
+    else process.env.MDN_GWS_BRIDGE = prevGwsEnv;
+  }
+  const savedCp = JSON.parse(readFileSync(cpPath, 'utf8'));
+  assert.equal(
+    savedCp.channels?.gmail?.lastCollectedAt,
+    priorCollectedIso,
+    'Incomplete Gmail --apply run MUST NOT advance checkpoint.channels.gmail.lastCollectedAt past missed messages',
+  );
 });
