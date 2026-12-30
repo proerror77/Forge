@@ -1089,32 +1089,53 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       const ontologyHeaders = ['x-foundry-ontology', 'x-ontology', 'x-mdn-ontology', 'x-eigos-ontology'];
       for (const headerName of ontologyHeaders) {
         const headerVal = req.headers?.[headerName];
-        if (headerVal !== undefined && headerVal !== '' && headerVal !== scopedOnt) {
+        if (headerVal !== undefined && (typeof headerVal !== 'string' || (headerVal !== '' && headerVal !== scopedOnt))) {
           return denyHttp(`Policy role '${roleName}' is denied ontology header '${headerName}'`);
         }
       }
-      if (scopedOrg) {
-        const orgHeaders = ['x-foundry-organization', 'x-organization', 'x-mdn-organization', 'x-eigos-organization'];
-        for (const headerName of orgHeaders) {
-          const headerVal = req.headers?.[headerName];
-          if (headerVal !== undefined && headerVal !== '' && headerVal !== scopedOrg) {
+      const seenOrgValues = new Set();
+      const orgHeaders = [
+        'x-foundry-organization',
+        'x-organization',
+        'x-mdn-organization',
+        'x-eigos-organization',
+        'x-foundry-organization-id',
+        'x-organization-id',
+      ];
+      for (const headerName of orgHeaders) {
+        const headerVal = req.headers?.[headerName];
+        if (headerVal !== undefined) {
+          if (typeof headerVal !== 'string') {
             return denyHttp(`Policy role '${roleName}' is denied organization header '${headerName}'`);
+          }
+          if (headerVal !== '') {
+            if (!scopedOrg || headerVal !== scopedOrg) {
+              return denyHttp(`Policy role '${roleName}' is denied organization header '${headerName}'`);
+            }
+            seenOrgValues.add(headerVal);
           }
         }
       }
       for (const qKey of ['ontology', '_ontology']) {
         const qVal = req.query?.[qKey];
-        if (qVal !== undefined && qVal !== scopedOnt) {
+        if (qVal !== undefined && (typeof qVal !== 'string' || qVal !== scopedOnt)) {
           return denyHttp(`Policy role '${roleName}' is denied ontology query '${String(qVal)}'`);
         }
       }
-      if (scopedOrg) {
-        for (const qKey of ['organization', '_organization']) {
-          const qVal = req.query?.[qKey];
-          if (qVal !== undefined && qVal !== scopedOrg) {
+      for (const qKey of ['organization', '_organization', 'organizationId', '_organizationId']) {
+        const qVal = req.query?.[qKey];
+        if (qVal !== undefined) {
+          if (typeof qVal !== 'string') {
             return denyHttp(`Policy role '${roleName}' is denied organization query '${String(qVal)}'`);
           }
+          if (!scopedOrg || qVal !== scopedOrg) {
+            return denyHttp(`Policy role '${roleName}' is denied organization query '${String(qVal)}'`);
+          }
+          seenOrgValues.add(qVal);
         }
+      }
+      if (seenOrgValues.size > 1) {
+        return denyHttp(`Policy role '${roleName}' is denied conflicting organization parameters`);
       }
 
       const reqPath = normalizePath(req.path);
@@ -1122,17 +1143,22 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
         return next();
       }
       if (req.method === 'GET' && reqPath === '/ontology') {
-        if (req.query?.ontology !== scopedOnt) {
-          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query?.ontology ?? ontologyId}'`);
+        if (typeof req.query?.ontology !== 'string' || req.query.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${String(req.query?.ontology ?? ontologyId)}'`);
         }
         return next();
       }
       if (req.method === 'GET' && reqPath === '/ontology/watermarks') {
-        if (req.query?.ontology !== scopedOnt) {
-          return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query?.ontology ?? ontologyId}'`);
+        if (typeof req.query?.ontology !== 'string' || req.query.ontology !== scopedOnt) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${String(req.query?.ontology ?? ontologyId)}'`);
         }
-        if (scopedOrg && req.query?.organization !== scopedOrg) {
-          return denyHttp(`Policy role '${roleName}' is denied organization '${req.query?.organization ?? '<none>'}'`);
+        if (scopedOrg) {
+          const hasScopedOrg = req.query?.organization === scopedOrg || req.query?.organizationId === scopedOrg;
+          if (!hasScopedOrg) {
+            return denyHttp(
+              `Policy role '${roleName}' is denied organization '${String(req.query?.organizationId ?? req.query?.organization ?? '<none>')}'`,
+            );
+          }
         }
         return next();
       }
@@ -2072,9 +2098,52 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
       return denyHttp(`Policy role '${roleName}' is not allowlisted for endpoint '${req.method} ${reqPath}'`);
     }
 
-    // Prevent switching ontology away from pinned ontologyId on restricted profiles
-    if (typeof req.query?.ontology === 'string' && req.query.ontology !== ontologyId) {
-      return denyHttp(`Policy role '${roleName}' is denied ontology '${req.query.ontology}'`);
+    // Prevent switching ontology away from pinned ontologyId (including duplicate/array query params & headers)
+    // and prevent shared-owner cross-organization probing on restricted profiles.
+    for (const headerName of ['x-foundry-ontology', 'x-ontology', 'x-mdn-ontology', 'x-eigos-ontology']) {
+      const headerVal = req.headers?.[headerName];
+      if (headerVal !== undefined && (typeof headerVal !== 'string' || (headerVal !== '' && headerVal !== ontologyId))) {
+        return denyHttp(`Policy role '${roleName}' is denied ontology header '${headerName}'`);
+      }
+    }
+    for (const qKey of ['ontology', '_ontology']) {
+      const qVal = req.query?.[qKey];
+      if (qVal !== undefined && (typeof qVal !== 'string' || qVal !== ontologyId)) {
+        return denyHttp(`Policy role '${roleName}' is denied ontology '${String(qVal)}'`);
+      }
+    }
+    for (const headerName of [
+      'x-foundry-organization',
+      'x-organization',
+      'x-mdn-organization',
+      'x-eigos-organization',
+      'x-foundry-organization-id',
+      'x-organization-id',
+    ]) {
+      const headerVal = req.headers?.[headerName];
+      if (headerVal !== undefined && (typeof headerVal !== 'string' || headerVal !== '')) {
+        return denyHttp(`Policy role '${roleName}' is denied organization header '${headerName}'`);
+      }
+    }
+    for (const qKey of ['organization', '_organization', 'organizationId', '_organizationId']) {
+      const qVal = req.query?.[qKey];
+      if (qVal !== undefined) {
+        return denyHttp(`Policy role '${roleName}' is denied organization '${String(qVal)}'`);
+      }
+    }
+    if (reqPath !== '/mcp' && req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      for (const bKey of ['ontology', '_ontology']) {
+        const bVal = req.body[bKey];
+        if (bVal !== undefined && (typeof bVal !== 'string' || bVal !== ontologyId)) {
+          return denyHttp(`Policy role '${roleName}' is denied ontology '${String(bVal)}'`);
+        }
+      }
+      for (const bKey of ['organization', '_organization', 'organizationId', '_organizationId']) {
+        const bVal = req.body[bKey];
+        if (bVal !== undefined) {
+          return denyHttp(`Policy role '${roleName}' is denied organization '${String(bVal)}'`);
+        }
+      }
     }
 
     // 1b. GET /ontology/watermarks -> pass through without response wrapping so ETag / 304 Not Modified are preserved
@@ -2275,12 +2344,13 @@ export function createPolicyMiddleware(verifyToken, matrix, ontologyId, ontology
           return buildMcpDenyPayload(rpc.id, `Policy role '${roleName}' is denied MCP tool '${toolName ?? '<unspecified>'}'`);
         }
         if (
-          (typeof toolArgs._ontology === 'string' && toolArgs._ontology !== ontologyId) ||
-          (typeof toolArgs.ontology === 'string' && toolArgs.ontology !== ontologyId)
+          (toolArgs._ontology !== undefined && (typeof toolArgs._ontology !== 'string' || toolArgs._ontology !== ontologyId)) ||
+          (toolArgs.ontology !== undefined && (typeof toolArgs.ontology !== 'string' || toolArgs.ontology !== ontologyId)) ||
+          (toolArgs._organization !== undefined && toolArgs._organization !== '')
         ) {
           return buildMcpDenyPayload(
             rpc.id,
-            `Policy role '${roleName}' is denied ontology '${toolArgs._ontology ?? toolArgs.ontology}'`,
+            `Policy role '${roleName}' is denied ontology or organization override '${String(toolArgs._ontology ?? toolArgs.ontology ?? toolArgs._organization)}'`,
           );
         }
         if (toolName === 'apply_ontology_action' || toolName === 'ontology_validate_action') {

@@ -17,7 +17,15 @@ import { join } from 'node:path';
 import test from 'node:test';
 
 import { readSafeJsonSync, writeAtomicJsonSync } from '../deploy/lib/atomic-store.mjs';
-import { extractPipelineInputs, QUIET_INTAKE_RECEIPT_MAX_AGE_MS } from './extract-pipeline-inputs.mjs';
+import {
+  activateD1Pipelines,
+  COMM_INTAKE_SEED_HEADERS,
+} from '../deploy/activate-d1-pipelines.mjs';
+import {
+  commHeaders,
+  extractPipelineInputs,
+  QUIET_INTAKE_RECEIPT_MAX_AGE_MS,
+} from './extract-pipeline-inputs.mjs';
 import {
   extractMeetingMinutesOnly,
   isTransientLarkMinutesFailure,
@@ -146,7 +154,7 @@ test('Wave 2 [P0-2]: decoupled cloud comm vs wechat comm_wechat CSVs, quiet-tick
     {
       id: '11111111-1111-4111-8111-111111111103',
       name: 'comm-intake-pipeline',
-      version: '1.0.0',
+      version: '1.0.1',
       ...scope,
       createdBy: scope.owner,
       targetDatasource: 'CommIntakeSource',
@@ -648,6 +656,212 @@ test('Wave 2 [P0-3]: extractMeetingMinutesOnly --full-minutes heals opportunity 
     now,
   });
   assert.equal(permAttempts, 1, 'Non-transient 403 error must NOT retry');
+});
+
+test('Wave 2 [P0-2 Cutover]: activateD1Pipelines --comm-intake-decouple seeds missing CSV headers without overwriting existing CSVs, registers comm-intake-pipeline@1.0.1 + comm-intake-wechat-pipeline@1.0.0, migrates health checks, and retires 1.0.0 schedule', async t => {
+  assert.deepEqual(COMM_INTAKE_SEED_HEADERS, commHeaders, 'Seed headers MUST match extract-pipeline-inputs commHeaders exactly');
+
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'mdn-wave2-activate-')));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const inputDir = join(home, 'pipeline-inputs');
+  mkdirSync(inputDir, { mode: 0o700 });
+
+  // Pre-existing comm_intake.csv with 1 real row -> MUST NOT be overwritten!
+  // comm_intake_wechat.csv is intentionally ABSENT -> MUST be seeded with exact 31-column header before probe!
+  const existingCloudRow = commHeaders.map((h, idx) => (h === 'id' ? 'comm-in-existing-1' : h === 'channel' ? 'feishu_im' : h === 'name' ? 'Existing Lead' : h === 'triageState' ? 'ingested' : h === 'confidence' ? '80' : `v${idx}`)).join(',');
+  const existingCloudCsv = `${commHeaders.join(',')}\n${existingCloudRow}\n`;
+  writeFileSync(join(inputDir, 'comm_intake.csv'), existingCloudCsv, { mode: 0o600 });
+  assert.equal(existsSync(join(inputDir, 'comm_intake_wechat.csv')), false);
+
+  const oldV100Id = '11111111-1111-4111-8111-000000000100';
+  const connections = [
+    {
+      id: randomUUID(),
+      name: 'comm-intake-csv',
+      kind: 'file_csv',
+      datasource: 'CommIntakeSource',
+      config: { path: join(inputDir, 'comm_intake.csv'), delimiter: ',', hasHeader: true, encoding: 'utf8' },
+      syncMode: 'snapshot',
+    },
+  ];
+  const pipelines = [
+    {
+      id: oldV100Id,
+      name: 'comm-intake-pipeline',
+      version: '1.0.0',
+      targetDatasource: 'CommIntakeSource',
+      definition: { primaryInput: 'comm', inputs: [{ alias: 'comm', connectionName: 'comm-intake-csv' }] },
+    },
+  ];
+  const schedules = [
+    {
+      id: 'sched-comm-100',
+      pipelineId: oldV100Id,
+      intervalSeconds: 600,
+      mode: 'full',
+      enabled: true,
+      skipUnchanged: true,
+      nextRunAt: '2026-12-30T01:00:00.000Z',
+    },
+  ];
+  const healthChecks = [
+    {
+      id: randomUUID(),
+      name: 'freshness-comm-intake-pipeline',
+      description: 'Cloud comm intake freshness',
+      kind: 'freshness',
+      target: { kind: 'pipeline', pipelineId: oldV100Id },
+      config: { maxStalenessSeconds: 3600, alertOnSchedulePaused: true },
+      cooldownSeconds: 900,
+      evalIntervalSeconds: 300,
+      enabled: true,
+      egressTarget: null,
+    },
+  ];
+  const snapshots = new Map();
+  const callOrder = [];
+
+  const gw = createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = raw ? JSON.parse(raw) : {};
+    const op = req.url.replace('/ontology/services/', '');
+    callOrder.push(op);
+
+    const json = obj => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+
+    if (op === 'list_data_connections') return json({ items: connections });
+    if (op === 'register_data_connection') {
+      const created = { id: randomUUID(), ...body };
+      connections.push(created);
+      return json(created);
+    }
+    if (op === 'probe_data_connection') {
+      const conn = connections.find(c => c.name === body.connectionName);
+      // Crash on missing file just like real Foundry file_csv probe!
+      const disk = readFileSync(conn.config.path, 'utf8').trimEnd().split('\n');
+      const cols = disk[0].split(',').map(name => ({ name }));
+      return json({ schema: { columns: cols }, rowCount: disk.length - 1 });
+    }
+    if (op === 'capture_input_snapshot') {
+      const conn = connections.find(c => c.name === body.connectionName);
+      const bytes = readFileSync(conn.config.path);
+      const lines = bytes.toString('utf8').trimEnd().split('\n');
+      const snap = {
+        id: randomUUID(),
+        connectionName: conn.name,
+        rowCount: lines.length - 1,
+        contentSha256: createHash('sha256').update(bytes).digest('hex'),
+      };
+      snapshots.set(snap.id, snap);
+      return json(snap);
+    }
+    if (op === 'list_pipelines') return json({ items: pipelines });
+    if (op === 'register_pipeline') {
+      const created = { id: randomUUID(), ...body };
+      pipelines.push(created);
+      return json(created);
+    }
+    if (op === 'preview_pipeline') return json({ samples: [] });
+    if (op === 'run_pipeline') {
+      const p = pipelines.find(x => x.id === body.pipelineId);
+      const alias = p.definition.primaryInput;
+      const snap = snapshots.get(body.inputSnapshots[alias]);
+      return json({
+        id: randomUUID(),
+        pipelineId: p.id,
+        state: 'succeeded',
+        inputRows: snap.rowCount,
+        emittedRows: snap.rowCount,
+        mergedRows: 0,
+        droppedRows: 0,
+        quarantinedRows: 0,
+        indexTxIds: snap.rowCount > 0 ? ['tx-comm-101'] : [],
+        expectationReport: [{ name: 'intake_quarantine_guard', passed: true }],
+      });
+    }
+    if (op === 'index_status') return json({ id: body.id, state: 'applied' });
+    if (op === 'configure_pipeline_sync_schedule') {
+      let sched = schedules.find(s => s.pipelineId === body.pipelineId);
+      if (!sched) {
+        sched = { id: randomUUID(), pipelineId: body.pipelineId };
+        schedules.push(sched);
+      }
+      Object.assign(sched, {
+        intervalSeconds: body.intervalSeconds,
+        mode: body.mode,
+        enabled: body.enabled,
+        skipUnchanged: body.skipUnchanged,
+        nextRunAt: '2026-12-30T01:10:00.000Z',
+      });
+      return json(sched);
+    }
+    if (op === 'list_data_health_checks') return json({ items: healthChecks, cursor: null });
+    if (op === 'register_data_health_check') {
+      const existing = healthChecks.find(h => h.name === body.name);
+      if (existing) Object.assign(existing, body);
+      else healthChecks.push({ id: randomUUID(), ...body });
+      return json(existing ?? healthChecks.at(-1));
+    }
+    if (op === 'list_pipeline_sync_schedules') return json({ items: schedules });
+    if (op === 'set_pipeline_sync_schedule_enabled') {
+      const sched = schedules.find(s => s.pipelineId === body.pipelineId);
+      // Verify health check was ALREADY migrated away from 1.0.0 BEFORE pausing 1.0.0's schedule!
+      if (body.pipelineId === oldV100Id && body.enabled === false) {
+        assert.notEqual(
+          healthChecks[0].target.pipelineId,
+          oldV100Id,
+          'freshness-comm-intake-pipeline MUST migrate to 1.0.1 BEFORE 1.0.0 schedule is paused',
+        );
+      }
+      sched.enabled = body.enabled;
+      return json(sched);
+    }
+    res.writeHead(404).end();
+  });
+  gw.listen(0, '127.0.0.1');
+  await once(gw, 'listening');
+  t.after(() => new Promise(r => gw.close(r)));
+
+  const report = await activateD1Pipelines({
+    homeDir: home,
+    inputDir,
+    gatewayUrl: `http://127.0.0.1:${gw.address().port}`,
+    token: 'tok_activate_cutover',
+    argv: ['--comm-intake-decouple'],
+  });
+
+  // 1. Missing comm_intake_wechat.csv was seeded with exact 31-column header; existing comm_intake.csv untouched!
+  assert.deepEqual(report.seededInputs, [join(inputDir, 'comm_intake_wechat.csv')]);
+  assert.equal(readFileSync(join(inputDir, 'comm_intake.csv'), 'utf8'), existingCloudCsv);
+  assert.equal(readFileSync(join(inputDir, 'comm_intake_wechat.csv'), 'utf8'), `${commHeaders.join(',')}\n`);
+
+  // 2. comm-intake-pipeline@1.0.1 + comm-intake-wechat-pipeline@1.0.0 registered & built cleanly
+  assert.deepEqual(
+    report.pipelines.map(p => `${p.name}@${p.version}`),
+    ['comm-intake-pipeline@1.0.1', 'comm-intake-wechat-pipeline@1.0.0'],
+  );
+  const v101 = pipelines.find(p => p.name === 'comm-intake-pipeline' && p.version === '1.0.1');
+  assert.ok(v101);
+  assert.deepEqual(
+    v101.definition.expectations.find(e => e.name === 'intake_channel_valid').values,
+    ['feishu_im', 'feishu_mail', 'gmail'],
+  );
+  assert.equal(
+    v101.definition.expectations.find(e => e.name === 'intake_quarantine_guard').minRows,
+    0,
+  );
+
+  // 3. Health check re-pointed to 1.0.1 AND 1.0.0 schedule retired -> unique enabled schedule per pipeline name!
+  assert.equal(healthChecks[0].target.pipelineId, v101.id);
+  assert.equal(schedules.find(s => s.pipelineId === oldV100Id).enabled, false);
+  const enabledSchedules = schedules.filter(s => s.enabled);
+  assert.equal(enabledSchedules.length, 2);
+  assert.equal(report.schedules[0].replacedScheduleId, 'sched-comm-100');
+  assert.deepEqual(report.schedules[0].migratedHealthChecks, ['freshness-comm-intake-pipeline']);
 });
 
 test('Wave 2 [P1-5], [P1-6], [P2-2]: PersonalLife 12h keep-alive & non-empty billing receipt, SEO 20h GSC keep-alive, wechat-integrity backoff & 45d gap closure, and atomic-store fsync', async t => {

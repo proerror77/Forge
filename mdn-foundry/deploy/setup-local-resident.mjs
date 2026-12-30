@@ -1463,6 +1463,8 @@ async function main() {
   await copyFile(join(mdnFoundryDir, 'sync', 'personal-intake-action.mjs'), join(runtimeSyncDir, 'personal-intake-action.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'route-dual-intake.mjs'), join(runtimeSyncDir, 'route-dual-intake.mjs'));
   await copyFile(join(mdnFoundryDir, 'sync', 'wechat-itinerary.mjs'), join(runtimeSyncDir, 'wechat-itinerary.mjs'));
+  await copyFile(join(mdnFoundryDir, 'sync', 'wechat-itinerary-ocr.swift'), join(runtimeSyncDir, 'wechat-itinerary-ocr.swift'));
+  await chmod(join(runtimeSyncDir, 'wechat-itinerary-ocr.swift'), 0o600);
   await chmod(runtimeHostDst, 0o644);
   await chmod(runtimeEnginePublishDst, 0o755);
   await chmod(runtimeUpgradeEngineDst, 0o755);

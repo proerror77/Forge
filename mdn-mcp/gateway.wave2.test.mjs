@@ -143,6 +143,17 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
   });
 
   const currentEtag = '"wm:MDNCompany:seq-42"';
+  const parseExpressQuery = urlObj => {
+    const out = {};
+    for (const [k, v] of urlObj.searchParams) {
+      if (Object.hasOwn(out, k)) {
+        out[k] = Array.isArray(out[k]) ? [...out[k], v] : [out[k], v];
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
   const server = createServer((req, res) => {
     const urlObj = new URL(req.url, 'http://127.0.0.1');
     const exprReq = {
@@ -150,7 +161,7 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
       path: urlObj.pathname,
       url: req.url,
       headers: req.headers,
-      query: Object.fromEntries(urlObj.searchParams.entries()),
+      query: parseExpressQuery(urlObj),
       body: {},
     };
     const exprRes = {
@@ -190,6 +201,11 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
         res.end(JSON.stringify({ watermarkToken: currentEtag, maxCommitSeq: 42 }));
         return;
       }
+      if (urlObj.pathname === '/ontology') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'MDNCompany', version: '0.10.1', objectTypes: [], actionTypes: [], functionTypes: [], linkTypes: [] }));
+        return;
+      }
       res.writeHead(404).end();
     });
   });
@@ -219,7 +235,62 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
     assert.equal(rCross.status, 403, `${profile} cross-ontology watermark probe must 403`);
   }
 
-  // nativeRbacScope (MondayV2 / org:monday): unscoped or wrong org must 403; exact ontology+org must 200
+  // Adversarial query-array & shared-owner cross-org checks on restricted MDNCompany profiles
+  for (const restrictedProfile of ['pa_sales_readonly', 'pa_geo_agent']) {
+    const tok = tokens[restrictedProfile].token;
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      200,
+      `${restrictedProfile} GET /ontology/watermarks -> 200`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks?ontology=MDNCompany`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      200,
+      `${restrictedProfile} GET /ontology/watermarks?ontology=MDNCompany -> 200`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&ontology=MondayV2`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      403,
+      `${restrictedProfile} duplicate MondayV2 array query on /ontology/watermarks -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks?ontology=MDNCompany&ontology=MondayV2`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      403,
+      `${restrictedProfile} mixed array query on /ontology/watermarks -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology?ontology=MondayV2&ontology=MondayV2`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      403,
+      `${restrictedProfile} duplicate MondayV2 array query on /ontology -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks?organization=monday`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      403,
+      `${restrictedProfile} ?organization=monday on /ontology/watermarks -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks?organizationId=monday`, { headers: { authorization: `Bearer ${tok}` } })).status,
+      403,
+      `${restrictedProfile} ?organizationId=monday on /ontology/watermarks -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks`, {
+        headers: { authorization: `Bearer ${tok}`, 'x-foundry-organization': 'monday' },
+      })).status,
+      403,
+      `${restrictedProfile} x-foundry-organization: monday -> 403`,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/ontology/watermarks`, {
+        headers: { authorization: `Bearer ${tok}`, 'x-foundry-ontology': 'MondayV2' },
+      })).status,
+      403,
+      `${restrictedProfile} x-foundry-ontology: MondayV2 -> 403`,
+    );
+  }
+
+  // nativeRbacScope (MondayV2 / org:monday): unscoped, wrong org, conflicting orgs, or duplicate ontology array must 403;
+  // exact ontology + organization OR organizationId must 200
   const mondayTok = tokens.monday_research.token;
   assert.equal(
     (await fetch(`${baseUrl}/ontology/watermarks`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
@@ -233,10 +304,26 @@ test('Wave 2 [P1-1]: resident-host permits GET /ontology/watermarks across all 8
     (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&organization=other`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
     403,
   );
-  const mondayOk = await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&organization=monday`, {
-    headers: { authorization: `Bearer ${mondayTok}` },
-  });
-  assert.equal(mondayOk.status, 200);
+  assert.equal(
+    (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&organization=monday`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
+    200,
+    'monday_research_agent ?ontology=MondayV2&organization=monday -> 200',
+  );
+  assert.equal(
+    (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&organizationId=monday`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
+    200,
+    'monday_research_agent ?ontology=MondayV2&organizationId=monday -> 200',
+  );
+  assert.equal(
+    (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&organization=monday&organizationId=other`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
+    403,
+    'monday_research_agent conflicting organization & organizationId -> 403',
+  );
+  assert.equal(
+    (await fetch(`${baseUrl}/ontology/watermarks?ontology=MondayV2&ontology=MondayV2&organization=monday`, { headers: { authorization: `Bearer ${mondayTok}` } })).status,
+    403,
+    'monday_research_agent duplicate ?ontology= array -> 403',
+  );
 });
 
 test('Wave 2 [P1-2] & [P2-4]: OMCP readInFlight follower falls back when leader disconnects or times out on tight batch budget, and watermarkCache evicts past maxEntries', { timeout: 10_000 }, async t => {

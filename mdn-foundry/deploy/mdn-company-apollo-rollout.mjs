@@ -275,7 +275,7 @@ function runtimePayload(config, pkg) {
     keys.includes('runtime/mcp-permissions-matrix.json') && keys.includes('omcp/runtime/gateway.mjs') &&
     keys.includes('omcp/runtime/app-scopes.json'), 'RUNTIME_INVENTORY_MISMATCH');
   const files = new Map(keys.map(key => {
-    requireCondition(/^(?:runtime\/(?:(?:sync|lib)\/[\w.-]+\.mjs|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u.test(key),
+    requireCondition(/^(?:runtime\/(?:(?:sync|lib)\/[\w.-]+\.mjs|sync\/(?:comm-intake-archive\.required\.json|[\w.-]+\.swift)|mcp-permissions-matrix\.json)|omcp\/runtime\/(?:gateway\.mjs|app-scopes\.json|oauth21\.mjs))$/u.test(key),
       'INVALID_RUNTIME_FILE_PATH');
     const value = descriptor.files[key];
     requireCondition(typeof value === 'string', 'INVALID_RUNTIME_FILE');
